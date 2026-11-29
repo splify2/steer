@@ -116,7 +116,17 @@ for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done
 comp "$W/plug" $(cat "$W/plug.lst")
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
-comm -12 "$W/n1defs" "$W/n1undef" | grep -v '^s2p_' > "$W/n1need" || true
+# VLESS до 2.2.3 вызывал эти функции при чтении Xray JSON. Новый модуль делегирует
+# разбор целиком net1, а опубликованные символы остаются частью ABI 1.
+n1_compat="sl_post_range sl_xh_setting_bad"
+for symbol in $n1_compat; do
+    grep -qx "$symbol" "$W/n1defs" || {
+        echo "libs-exports: потерян совместимый символ s2p_$symbol" >&2
+        exit 1
+    }
+done
+{ comm -12 "$W/n1defs" "$W/n1undef"; printf '%s\n' $n1_compat; } |
+    grep -v '^s2p_' | sort -u > "$W/n1need"
 
 # ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
 # Что берут из ngtcp2 обёртки QUIC libsteer и net1 (исходник один, но net1 собирает свой набор NET1_QUIC_SRC).
