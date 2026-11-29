@@ -303,6 +303,11 @@ static void t_mem_budget(void) {
 #ifdef STACK_RC_QEXPIRED
     printf("  учтено %zu КиБ из бюджета %zu (доля источника %zu)\n", g_mem_kib, g_lim.mem_budget_kib,
            g_lim.mem_src_kib);
+    struct src_ent source = { .mem_kib = g_lim.mem_src_kib / 4 * 3 - 3 };
+    check(mem_limit_locked(&source, source.mem_kib, 4, 1) == MEM_SOURCE,
+          "T2: общий бюджет ещё свободен, срабатывает лимит одного клиента");
+    check(mem_limit_locked(NULL, g_lim.mem_budget_kib / 4 * 3 - 3, 4, 1) == MEM_PROCESS,
+          "T2: при наличии места у клиента срабатывает общий лимит");
     check(g_mem_kib <= g_lim.mem_budget_kib + RTX_CAP / 1024,
           "T2: учтённая память туннеля не выходит за бюджет (с запасом в одно кольцо)");
     check(refused > 0 && g_refused_mem > 0, "T2: сверх доли источника новые соединения получают RST, отказ сосчитан");

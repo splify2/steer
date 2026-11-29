@@ -1133,14 +1133,14 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             if (s->prepared && (pk->res_ports || pk->res_queues) &&
                 plugin_alloc_lookup(s, pk, o.name, &o.plg.ports, &o.plg.ports_n, &o.plg.queues,
                                     &o.plg.queues_n) != 0)
-                return fail(x, val, "spec.resources_not_allocated", "%s: ресурсы выхода не выданы (alloc.json) — нужен reload", where);
+                return fail(x, val, "spec.resources_not_allocated", "%s: ядро не выделило порты или очереди выхода. Примените конфигурацию заново (steer apply)", where);
             /* Выход вида с разворотом или ресурсами в неподготовленной спеке не готов: хук ещё не
              * исполнен, номера не выданы. Спека человека (LOAD_HUMAN) читается как написана. */
             if ((pk->expand.prog || pk->res_ports || pk->res_queues) && !s->prepared &&
                 !(s->load_flags & LOAD_HUMAN)) {
                 if (s->load_flags & LOAD_STRICT)
-                    return fail(x, val, "spec.not_prepared", "%s: спека не подготовлена — нужен reload", where);
-                if (out_make_unavail(s, &o, "спека не подготовлена — нужен reload", pk->owner->id, pk->name) != 0)
+                    return fail(x, val, "spec.not_prepared", "%s: плагин ещё не подготовил выход. Примените конфигурацию заново (steer apply)", where);
+                if (out_make_unavail(s, &o, "плагин ещё не подготовил выход. Примените конфигурацию заново", pk->owner->id, pk->name) != 0)
                     return fail(x, val, "spec.no_memory", "%s: недостаточно памяти для спеки", where);
                 kd = &kind_unavail;
             }

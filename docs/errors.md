@@ -145,7 +145,7 @@
 | `spec.no_url` | `1` | {1}: нет url |
 | `spec.no_version` | — | нет version: 2 |
 | `spec.no_version_yaml` | — | нет version: 2 — спека YAML — это спека v2 (docs/spec-v2.md); спека v1 — JSON-объект со schema |
-| `spec.not_prepared` | `1` | {1}: спека не подготовлена — нужен reload |
+| `spec.not_prepared` | `1` | {1}: плагин ещё не подготовил выход. Примените конфигурацию заново (steer apply) |
 | `spec.obfs_listen_form` | `1` | outputs.{1}: obfs.listen должен быть вида адрес:порт |
 | `spec.obfs_listen_name` | `1` | outputs.{1}: obfs.listen должен быть адресом, а не именем |
 | `spec.obfs_mode` | `1` | outputs.{1}: неизвестный obfs.mode (сейчас есть только wg-over-tcp) |
@@ -180,7 +180,7 @@
 | `spec.quic_no_443` | `1` | правило {1}: quic: block, а порты списка не содержат 443 |
 | `spec.quic_phone` | `1` | правило {1}: quic: block действует на трафик клиентов раздачи, а не самого телефона (uid, self) |
 | `spec.quic_tcp_list` | `1` | правило {1}: quic: block, а список только tcp — QUIC это UDP |
-| `spec.resources_not_allocated` | `1` | {1}: ресурсы выхода не выданы (alloc.json) — нужен reload |
+| `spec.resources_not_allocated` | `1` | {1}: ядро не выделило порты или очереди выхода. Примените конфигурацию заново (steer apply) |
 | `spec.rule_all_alone` | `1` | правило {1}: all — весь трафик; другие списки рядом с ним ничего не значат |
 | `spec.rule_client_missing` | `1`, `2` | правило {1}: клиента «{2}» нет в clients |
 | `spec.rule_client_twice` | `1`, `2` | правило {1}: клиент {2} указан дважды |
