@@ -487,6 +487,25 @@ int main(void) {
     }
 
     {
+        struct h2 h;
+        struct fake_io io = {0};
+        struct h2_io ops = { &io, fake_write, fake_read };
+        static char uplink[5001];
+        memset(uplink, 'Y', sizeof(uplink) - 1);
+        const struct h2_header headers[] = { {"x-session", "fixture"}, {"x-data-0", uplink}, {0} };
+        check("xhttp: первый запрос с большой выгрузкой в заголовках",
+              0, h2_start_header_only(&h, &ops, "example.org", "/x?seq=0", H2_GET, headers));
+        size_t off = io.sent_n;
+        check("xhttp: следующий пакет без расхода окна DATA",
+              0, h2_next_header_only(&h, "example.org", "/x?seq=1", H2_GET, headers));
+        check("xhttp: один HEADERS нового потока", FR_HEADERS, io.sent[off + 3]);
+        check("xhttp: END_STREAM сразу на HEADERS", FLAG_END_HEADERS | FLAG_END_STREAM, io.sent[off + 4]);
+        check("xhttp: следующий поток — 3", 3, (int)get32(io.sent + off + 5));
+        check("xhttp: HPACK использует метод GET", 0x82, io.sent[off + 9]);
+        check("xhttp: окно данных соединения сохранено", 65535, h.send_win_conn);
+    }
+
+    {
         /* ---- PADDED и PRIORITY (I-325) -------------------------------------------
          *
          * DATA и HEADERS вправе нести набивку (PADDED: байт длины впереди, набивка в конце),
