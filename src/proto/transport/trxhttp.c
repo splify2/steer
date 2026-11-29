@@ -18,6 +18,23 @@
 #include <sys/random.h>
 
 #include "transport.h"
+#include "sublink.h"
+
+/* Пакет, переданный заголовками, ограничен до кодирования base64. Даже с набивкой
+ * и псевдозаголовками он помещается в один HEADERS меньше начального предела 16 КиБ. */
+enum { XH_HEADER_PAYLOAD = 4000, XH_HEADER_CHUNK = 3500 };
+
+struct xh_header_state {
+    struct sl_xh_headers options;
+    char session[40];
+};
+
+static const struct xh_header_state *header_state(const struct xh_state *x) {
+    if (!x->node_mem || !x->node.headers ||
+        strncmp(x->node.headers, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1))
+        return NULL;
+    return (const void *)x->node_mem;
+}
 
 /* Путь xhttp: с ведущим и завершающим слэшем.
  *
@@ -95,6 +112,98 @@ static int xhttp_referer(char *out, size_t cap, const char *authority, const cha
     memset(out + k, 'X', pad);
     out[k + pad] = '\0';
     return 0;
+}
+
+/* RFC 7541, приложение B: tokenish использует Base62, а целевая длина измеряется
+ * после кодирования Хаффмана. Останавливаемся на первом символе, округляющем до цели. */
+static int header_padding(char *out, size_t cap, size_t target, char method) {
+    if (method == 'x') {
+        if (target >= cap) return H2_ETOOBIG;
+        memset(out, 'X', target);
+        out[target] = 0;
+        return 0;
+    }
+    static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static const unsigned char bits[] = {
+        5,5,5,6,6,6,6,6,6,6, 6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,7,8,
+        5,6,5,6,5,6,6,6,5,7,7,6,6,6,5,6,7,6,5,5,6,7,7,7,7,7
+    };
+    size_t len = 0, bit_count = 0;
+    while ((bit_count + 7) / 8 < target) {
+        unsigned char random[256];
+        if (getrandom(random, sizeof(random), 0) != (ssize_t)sizeof(random)) return H2_EIO;
+        for (size_t i = 0; i < sizeof(random) && (bit_count + 7) / 8 < target; i++) {
+            if (random[i] >= 248) continue;
+            if (len + 1 >= cap) return H2_ETOOBIG;
+            size_t index = random[i] % 62;
+            out[len++] = alphabet[index];
+            bit_count += bits[index];
+        }
+    }
+    out[len] = 0;
+    return 0;
+}
+
+static size_t header_base64(char *out, const unsigned char *raw, size_t length) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t n = 0;
+    unsigned bits = 0, acc = 0;
+    for (size_t i = 0; i < length; i++) {
+        acc = (acc << 8) | raw[i];
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out[n++] = alphabet[(acc >> bits) & 63];
+        }
+    }
+    if (bits) out[n++] = alphabet[(acc << (6 - bits)) & 63];
+    out[n] = 0;
+    return n;
+}
+
+/* GET загрузки и пакеты выгрузки делят sessionID в HTTP-заголовке. Номер куска
+ * служит серверу признаком выгрузки, даже когда её метод — GET. */
+static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *io,
+                         unsigned long long seq, const unsigned char *raw, size_t length) {
+    if (length > XH_HEADER_PAYLOAD) return H2_ETOOBIG;
+    const struct xh_header_state *profile = header_state(x);
+    const struct sl_xh_headers *opts = &profile->options;
+    char path[352], channel[2048], value[1601], key[2][36];
+    static __thread char payload[(XH_HEADER_PAYLOAD + 2) / 3 * 4 + 2];
+    int n;
+    if (raw)
+        n = snprintf(path, sizeof(path), "%s%c%s=%llu", x->up_path, strchr(x->up_path, '?') ? '&' : '?',
+                     opts->seq, seq);
+    else
+        n = snprintf(path, sizeof(path), "%s", x->up_path);
+    if (n < 0 || (size_t)n >= sizeof(path)) return H2_ETOOBIG;
+
+    unsigned char pick;
+    if (getrandom(&pick, 1, 0) != 1) return H2_EIO;
+    size_t lo = x->pad_to ? x->pad_from : 100, hi = x->pad_to ? x->pad_to : 1000;
+    size_t target = lo + (size_t)pick * (hi - lo + 1) / 256;
+    int rc = header_padding(value, sizeof(value), target, opts->pad_method);
+    if (rc) return rc;
+    n = snprintf(channel, sizeof(channel), "https://%s%.*s?%s=%s", x->authority,
+                 (int)strcspn(x->up_path, "?"), x->up_path, opts->padding, value);
+    if (n < 0 || (size_t)n >= sizeof(channel)) return H2_ETOOBIG;
+
+    struct h2_header fields[5] = { {opts->session, profile->session}, {opts->padding_header, channel} };
+    if (raw) {
+        size_t encoded = header_base64(payload, raw, length);
+        snprintf(key[0], sizeof(key[0]), "%s-0", opts->uplink);
+        fields[2] = (struct h2_header){key[0], payload};
+        if (encoded > XH_HEADER_CHUNK) {
+            memmove(payload + XH_HEADER_CHUNK + 1, payload + XH_HEADER_CHUNK,
+                    encoded - XH_HEADER_CHUNK + 1);
+            payload[XH_HEADER_CHUNK] = 0;
+            snprintf(key[1], sizeof(key[1]), "%s-1", opts->uplink);
+            fields[3] = (struct h2_header){key[1], payload + XH_HEADER_CHUNK + 1};
+        }
+    }
+    int method = !raw || opts->method == 'g' ? H2_GET : H2_POST;
+    if (io) return h2_start_header_only(h, io, x->authority, path, method, fields);
+    return h2_next_header_only(h, x->authority, path, method, fields);
 }
 
 /* ---- вторая связь: под выгрузку ------------------------------------------------------- */
@@ -175,15 +284,19 @@ static int up_drain(struct xh_state *x) {
 
 /* Копия строк узла в одном выделении: нужна, чтобы позже переоткрыть вторую связь (up_reopen).
  * 0 — готово, иначе -1 (нет памяти). */
-static int node_keep(struct xh_state *x, const struct tr_node *n) {
+static int node_keep(struct xh_state *x, const struct tr_node *n,
+                     const struct xh_header_state *profile) {
     const char *const *src[] = { &n->host, &n->type, &n->security, &n->sni, &n->fp, &n->pbk,
                                  &n->sid, &n->path, &n->http_host, &n->headers, &n->service,
                                  &n->mode, &n->pqv, &n->pcs, &n->pks, &n->vcn, &n->ech,
                                  &n->encryption };
     size_t cnt = sizeof(src) / sizeof(src[0]), total = 0;
     for (size_t i = 0; i < cnt; i++) if (*src[i]) total += strlen(*src[i]) + 1;
-    char *mem = malloc(total ? total : 1), *w = mem;
+    size_t extra = profile ? sizeof(*profile) : 0;
+    char *mem = malloc(total + extra ? total + extra : 1);
     if (!mem) return -1;
+    char *w = mem + extra;
+    if (profile) memcpy(mem, profile, extra);
     x->node = *n;
     /* Те же поля, в том же порядке, но уже в копии: сдвиг указателя в x->node равен сдвигу
      * соответствующего поля в n. */
@@ -222,10 +335,15 @@ static int up_connect(struct transport *t, const struct tr_node *n, int timeout_
 
 /* Открыть очередной запрос выгрузки. seq < 0 — постоянный поток stream-up (номера у него
  * нет), иначе номер куска packet-up. */
-static int up_request(struct transport *t, long long seq) {
+static int up_request(struct transport *t, long long seq, const unsigned char *raw, size_t length) {
     struct xh_state *x = &t->xh;
     struct xh_up *u = &x->up;
     struct h2_io io = { .ctx = u, .write = up_write, .read = up_read };
+    if (header_state(x)) {
+        int rc = header_packet(x, &u->h2, u->started ? NULL : &io, (unsigned long long)seq, raw, length);
+        if (!rc) u->started = 1;
+        return rc;
+    }
     char path[320];
     if (seq < 0) snprintf(path, sizeof(path), "%s", x->up_path);
     else         snprintf(path, sizeof(path), "%s/%lld", x->up_path, seq);
@@ -262,7 +380,7 @@ static int up_open(struct transport *t, const struct tr_node *n, int timeout_s) 
      * его до того, как кусок появился, значило бы держать на сервере пустую выгрузку —
      * причём с номером 0, который потом пришлось бы пропустить. Первый запрос откроется в
      * первой же отправке. */
-    if (t->xh.mode == XH_STREAM_UP) return up_request(t, -1);
+    if (t->xh.mode == XH_STREAM_UP) return up_request(t, -1, NULL, 0);
     t->xh.seq = 0;
     return 0;
 }
@@ -293,7 +411,17 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     /* Режим определяется ЗДЕСЬ, один раз: дальше он читается и при открытии потоков, и при
      * каждой отправке, и три независимых разбора строки разошлись бы. */
     x->mode = xhttp_mode_of(n);
-    xhttp_path(n, path, sizeof(path));
+    struct xh_header_state profile = {0};
+    int with_headers = sl_xh_headers_decode(n->headers, &profile.options);
+    if (with_headers < 0 || (with_headers && (x->mode != XH_PACKET_UP || n->pad_to > 1000 ||
+                                           n->pad_from > n->pad_to)))
+        return H2_EPROTO;
+    if (with_headers) {
+        const char *base = n->path[0] ? n->path : "/";
+        snprintf(path, sizeof(path), "%s%s", base[0] == '/' ? "" : "/", base);
+    } else {
+        xhttp_path(n, path, sizeof(path));
+    }
     memcpy(x->authority, authority, authority_n + 1);
     x->pad_from = n->pad_from;
     x->pad_to = n->pad_to;
@@ -303,6 +431,8 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
      * отправке (post_pick). */
     x->post_min = n->post_to ? n->post_from : XH_POST_DEFAULT;
     x->post_max = n->post_to ? n->post_to : XH_POST_DEFAULT;
+    if (with_headers && x->post_max > XH_HEADER_PAYLOAD) x->post_max = XH_HEADER_PAYLOAD;
+    if (x->post_min > x->post_max) x->post_min = x->post_max;
     x->node_mem = NULL;
     x->open_timeout = timeout_s;
     if (getrandom(&x->post_rng, sizeof x->post_rng, 0) != (ssize_t)sizeof x->post_rng)
@@ -322,7 +452,15 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
                            H2_POST, 0, 1);
     }
 
-    if (node_keep(x, n)) return TR_ESOCK;
+    if (with_headers) session_id(profile.session, sizeof(profile.session));
+    if (node_keep(x, n, with_headers ? &profile : NULL)) return TR_ESOCK;
+
+    if (with_headers) {
+        if (snprintf(x->up_path, sizeof(x->up_path), "%s", path) >= (int)sizeof(x->up_path))
+            return H2_ETOOBIG;
+        int rc = header_packet(x, &t->h2, &io, 0, NULL, 0);
+        return rc ? rc : up_open(t, n, timeout_s);
+    }
 
     /* Два оставшихся режима начинаются одинаково: сессия получает имя, и по этому имени
      * сервер потом свяжет с ней запросы выгрузки. Имя дописывается к пути — так у Xray
@@ -350,7 +488,7 @@ static size_t post_floor(const struct xh_state *x) {
     if (!x->post_max) return 0;
     size_t lo = x->post_min && x->post_min < x->post_max ? x->post_min : x->post_max;
     long win = x->up.started ? x->up.h2.peer_init_win : 65535;
-    if (win > 0 && (size_t)win < lo) lo = (size_t)win;
+    if (!header_state(x) && win > 0 && (size_t)win < lo) lo = (size_t)win;
     return lo;
 }
 
@@ -362,7 +500,7 @@ static size_t post_pick(struct xh_state *x) {
     size_t lo = post_floor(x);
     size_t hi = x->post_max;
     long win = x->up.started ? x->up.h2.peer_init_win : 65535;
-    if (win > 0 && (size_t)win < hi) hi = (size_t)win;
+    if (!header_state(x) && win > 0 && (size_t)win < hi) hi = (size_t)win;
     if (hi <= lo) return lo;
     uint64_t r = x->post_rng ? x->post_rng : 0x9E3779B97F4A7C15ull;
     r ^= r >> 12; r ^= r << 25; r ^= r >> 27;
@@ -499,7 +637,9 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             /* Куски этой записи обязаны уместиться среди неотвеченных; запись, которой одной нужно
              * больше PACKET_INFLIGHT (крошечный scMaxEachPostBytes), никого не ждёт. */
             int pieces = (int)((n + piece - 1) / piece);
-#define PACKET_FITS() ((long)piece <= packet_room(&x->up) && (long)n <= packet_conn_room(&x->up) && \
+            int in_headers = header_state(x) != NULL;
+#define PACKET_FITS() ((in_headers || ((long)piece <= packet_room(&x->up) && \
+                                      (long)n <= packet_conn_room(&x->up))) && \
                        (packet_slots(&x->up) >= pieces || \
                         (pieces > PACKET_INFLIGHT && !h2_open_streams(&x->up.h2))))
             if (!PACKET_FITS()) up_drain(x);
@@ -509,9 +649,9 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             for (size_t off = 0; off < n && !rc; ) {
                 size_t m = post_pick(x);
                 if (!m || m > n - off) m = n - off;
-                rc = up_request(t, (long long)x->seq);
-                if (!rc) rc = h2_write(&x->up.h2, d + off, m);
-                if (!rc) rc = h2_end_stream(&x->up.h2);
+                rc = up_request(t, (long long)x->seq, d + off, m);
+                if (!rc && !in_headers) rc = h2_write(&x->up.h2, d + off, m);
+                if (!rc && !in_headers) rc = h2_end_stream(&x->up.h2);
                 if (!rc) x->seq++;
                 /* «Всё или ничего»: окна проверены до первого куска, но если запись всё же
                  * отказала «окно закрыто» ПОСЛЕ того, как часть кусков ушла, повторять её целиком
@@ -597,8 +737,9 @@ static long xhttp_room_win(struct transport *t) {
              * выпали случайные размеры; без предела у узла — по 64 КБ, окну по умолчанию. */
             if (packet_room(&x->up) < UP_ROOM_LOW || packet_slots(&x->up) <= PACKET_INFLIGHT / 2)
                 up_drain(x);
-            long r = packet_room(&x->up);
             long slots = packet_slots(&x->up);
+            if (header_state(x)) return slots > 0 ? slots * (long)post_floor(x) : 0;
+            long r = packet_room(&x->up);
             size_t fl = post_floor(x);
             long per = fl ? (long)fl : 65536;
             if (slots < 0) slots = 0;

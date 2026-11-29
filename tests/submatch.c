@@ -1132,6 +1132,38 @@ int main(void) {
         check_n("extra: downloadSettings — пропущен", 1, vless_parse_url(url, &n));
     }
     {
+        const char *profile =
+            "\"xPaddingObfsMode\":true,\"xPaddingPlacement\":\"queryInHeader\","
+            "\"sessionIDPlacement\":\"header\",\"seqPlacement\":\"query\","
+            "\"uplinkDataPlacement\":\"header\",\"uplinkHTTPMethod\":\"GET\","
+            "\"xPaddingMethod\":\"tokenish\",\"sessionIDKey\":\"Test-Session\",\"seqKey\":\"seq\","
+            "\"xPaddingHeader\":\"Referer\",\"scMaxEachPostBytes\":4000";
+        const char *base = "vless://u@node.example:443?type=xhttp&security=tls&sni=node.example";
+        struct vless_node n;
+        struct sl_xh_headers fields = {0};
+        char url[900], config[1200];
+        snprintf(url, sizeof url, "%s&mode=packet-up&extra={%s}#fixture", base, profile);
+        check_n("extra: пакетная выгрузка в HTTP-заголовках", 0, vless_parse_url(url, &n));
+        check_n("extra: сетевой профиль сохранился", 1, sl_xh_headers_decode(n.headers, &fields));
+        check_n("extra: выбор GET", 'g', fields.method);
+        check_n("extra: выбор tokenish", 't', fields.pad_method);
+        check("extra: заголовок сессии приведён к HTTP/2", "test-session", fields.session);
+        check("extra: имя query не изменено", "seq", fields.seq);
+        check("extra: ключ загрузки по умолчанию", "x-data", fields.uplink);
+        check_n("extra: размер пакета доехал", 4000, (int)n.post_to);
+        snprintf(url, sizeof url, "%s&mode=stream-up&extra={%s}#fixture", base, profile);
+        check_n("extra: заголовочная выгрузка требует packet-up", 1, vless_parse_url(url, &n));
+
+        snprintf(config, sizeof config,
+                 "[{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":["
+                 "{\"address\":\"node.example\",\"port\":443,\"users\":[{\"id\":\"u\"}]}]},"
+                 "\"streamSettings\":{\"network\":\"xhttp\",\"security\":\"tls\","
+                 "\"xhttpSettings\":{\"mode\":\"packet-up\",%s}}}]}]", profile);
+        check_n("Xray JSON: тот же профиль xhttp", 1, (int)vless_parse_sub(config, &n, 1, NULL));
+        check("Xray JSON: те же имена заголовков", "referer",
+                sl_xh_headers_decode(n.headers, &fields) == 1 ? fields.padding_header : "");
+    }
+    {
         /* ---- режимы xhttp -------------------------------------------------------
          *
          * Пригодность режима решается ЗДЕСЬ, а не при подключении: непригодный узел не

@@ -73,11 +73,17 @@ ClientHello семейства Chrome. Отдельные отпечатки, м
 | Clash / Mihomo YAML | `proxies` с `type: vless`, блоком и потоком `{…}`: `network`, `tls`, `servername`, `client-fingerprint`, `flow`, `encryption`, `reality-opts`, `ws-opts` (включая `v2ray-http-upgrade`), `grpc-opts`, `xhttp-opts`; якоря `&` отбрасываются, алиасы `*` пропускаются |
 
 Узел, который клиент не умеет, но который сервер требует, получает причину при разборе:
-`tcp headerType=http`, обфускация xhttp (`downloadSettings`, размещения `sessionID`/`seq`/данных,
-`xPaddingObfsMode`), `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Длинные
+`tcp headerType=http`, неподдерживаемые размещения параметров xhttp, отдельный сервер скачивания
+(`downloadSettings`), `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Длинные
 значения (`encryption`, `pqv`) хранятся не в узле, а в общей таблице, которая растёт по числу значений
 (одинаковые значения — один экземпляр); в списке узлов (`vless-nodes`) видны режим шифрования и признак
 `pqv`, ключи не выводятся.
+
+Для XHTTP `packet-up` Steer поддерживает конфигурацию Xray с `sessionIDPlacement: header`,
+`seqPlacement: query`, `uplinkDataPlacement: header` и `xPaddingObfsMode: true`.
+Набивка `tokenish` или `repeat-x` передаётся через `queryInHeader`. Используются имена полей
+из подписки и указанный метод `GET` или `POST`. На запрос приходится до 4000 байт до кодирования,
+с учётом меньшего лимита узла `scMaxEachPostBytes`. Диапазон набивки поддерживается до 1000 байт.
 
 Какие из пригодных узлов брать в кандидаты, решает выход: `nodes` (номера), `transport` (транспорт
 узла), `exclude` (страна по флагу-эмодзи в имени), `only` (брать только узлы этих стран) и `exclude_name` (кусок имени) —

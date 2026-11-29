@@ -16,6 +16,7 @@
 #ifndef STEER_SUBLINK_H
 #define STEER_SUBLINK_H
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +97,23 @@ void sl_pad_range(struct vless_node *n, const char *v);
 void sl_post_range(struct vless_node *n, const char *v);
 /* 1: значение этой настройки xhttp требует запросов, которых клиент не делает (см. sublink.c). */
 int sl_xh_setting_bad(const char *key, const char *val);
+/* Для xhttp поле headers несёт проверенные настройки пакетной выгрузки. Строковая форма
+ * сохраняет размер vless_node и ABI tr_node. Для ws/httpupgrade headers по-прежнему HTTP. */
+#define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
+struct sl_xh_headers {
+    char session[32], seq[32], uplink[32], padding[32], padding_header[32];
+    char method, pad_method;  /* g/p — GET/POST, t/x — tokenish/repeat-x */
+};
+static inline int sl_xh_headers_decode(const char *stored, struct sl_xh_headers *out) {
+    char tail;
+    if (!stored || strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1))
+        return 0;
+    return sscanf(stored + sizeof(SL_XH_HEADERS_PREFIX) - 1, "%c%c %31s %31s %31s %31s %31s %c",
+                  &out->method, &out->pad_method, out->session, out->seq, out->uplink,
+                  out->padding, out->padding_header, &tail) == 7 &&
+           (out->method == 'g' || out->method == 'p') &&
+           (out->pad_method == 't' || out->pad_method == 'x') ? 1 : -1;
+}
 void sl_parse_extra(struct vless_node *n, const char *extra);
 
 /* ---- ссылка целиком ------------------------------------------------------------------------- */

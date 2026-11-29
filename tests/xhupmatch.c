@@ -129,7 +129,7 @@ static void t_stream_up(unsigned char hpack, int want_refused, const char *what)
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);                        /* как up_open: POST открыт сразу */
+    int ro = up_request(&c, -1, NULL, 0);                        /* как up_open: POST открыт сразу */
     srv_drain();
     srv_headers(1, hpack, 0);
     int rc = transport_write(&c, piece, sizeof(piece));
@@ -292,7 +292,7 @@ static void t_room_drains_up_link(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);
+    int ro = up_request(&c, -1, NULL, 0);
     srv_drain();
     srv_window_update(0);
     srv_window_update(1);
@@ -411,7 +411,7 @@ static void t_aux(void) {
     /* stream-up наблюдается так же, stream-one второй связи не имеет. */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);
+    int ro = up_request(&c, -1, NULL, 0);
     srv_drain();
     check(ro == 0 && transport_aux_fd(&c) == fd, "stream-up: связь выгрузки названа для слежки");
     close(g_srv); g_srv = -1;
@@ -452,7 +452,7 @@ static void t_packet_up_goaway(void) {
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    check(node_keep(&c.xh, &n) == 0, "I-468: копия узла для переоткрытия снята");
+    check(node_keep(&c.xh, &n, NULL) == 0, "I-468: копия узла для переоткрытия снята");
     n.host = "стёрто";                                  /* узел вызывающего пережить открытие не обязан */
 
     int rc0 = transport_write(&c, piece, sizeof(piece));     /* кусок 0, поток 1 */
@@ -493,7 +493,7 @@ static void t_packet_up_goaway(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    node_keep(&c.xh, &n);
+    node_keep(&c.xh, &n, NULL);
     n.host = "127.0.0.1";
     transport_write(&c, piece, sizeof(piece));
     srv_drain();

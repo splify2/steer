@@ -165,6 +165,14 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
 int h2_next(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method);
 
+/* Короткий запрос с метаданными и данными в заголовках. Список заканчивается именем NULL.
+ * В обоих случаях HEADERS закрывает запрос сразу, без DATA. */
+struct h2_header { const char *name, *value; };
+int h2_start_header_only(struct h2 *h, const struct h2_io *io, const char *authority,
+                         const char *path, int method, const struct h2_header *headers);
+int h2_next_header_only(struct h2 *h, const char *authority, const char *path,
+                        int method, const struct h2_header *headers);
+
 /* Закрыть свою половину текущего потока: пустой DATA с END_STREAM. */
 int h2_end_stream(struct h2 *h);
 

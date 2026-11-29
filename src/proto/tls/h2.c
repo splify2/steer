@@ -205,6 +205,8 @@ uint32_t h2_oldest_open(const struct h2 *h) {
     return m;
 }
 
+#define H2_PACKET_HEADERS_MAX 9216
+
 /* HEADERS одного запроса. Псевдозаголовки обязаны идти первыми и в этом порядке.
  *
  * Вынесено из h2_start потому, что запросов на соединении стало больше одного: packet-up
@@ -213,13 +215,13 @@ uint32_t h2_oldest_open(const struct h2 *h) {
  * сервер, который на первый запрос отвечает, а на второй нет. */
 static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
                        const char *path, const char *content_type, const char *referer,
-                       int method, int end_stream) {
+                       int method, int end_stream, const struct h2_header *headers) {
     const int browser = h->browser;
     /* 4 КБ, а не 2: облик браузера — это дюжина заголовков, и рядом с ними едет Referer с
      * набивкой до 1400 байт. В прежние 2 КБ они вместе не влезали, а отказ по размеру
      * выглядел бы как «узел не работает». Буфер свой на поток, платится он один раз. */
-    static __thread unsigned char hb[4096];
-    struct wbuf hp = { hb, 0, sizeof(hb) };
+    static __thread unsigned char hb[H2_PACKET_HEADERS_MAX];
+    struct wbuf hp = { hb, 0, headers ? sizeof(hb) : 4096 };
     hp_indexed(&hp, method == H2_GET ? HP_METHOD_GET : HP_METHOD_POST);
     hp_indexed(&hp, HP_SCHEME_HTTPS);
     hp_field(&hp, HP_PATH, path);
@@ -250,7 +252,9 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
         hp_new(&hp, "te", "trailers");
         hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
     }
-    if (hp.n > sizeof(hb)) return -1;
+    for (const struct h2_header *f = headers; f && f->name; f++)
+        hp_new(&hp, f->name, f->value);
+    if (hp.n > hp.cap) return -1;
 
     /* END_STREAM по требованию вызывающего. У постоянного потока его нет: тело запроса —
      * это канал наверх, и он живёт всё соединение. У GET-запроса скачивания тела нет вовсе,
@@ -267,9 +271,9 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
     return 0;
 }
 
-int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
+static int start_headers(struct h2 *h, const struct h2_io *io, const char *authority,
                 const char *path, const char *content_type, const char *referer,
-                int method, int end_stream, int browser) {
+                int method, int end_stream, int browser, const struct h2_header *headers) {
     memset(h, 0, sizeof(*h));
     h->io = *io;
     h->browser = browser;
@@ -280,8 +284,8 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
     h->send_win_conn = 65535;
     h->peer_init_win = 65535;            /* то же умолчание, от него считается сдвиг */
 
-    static __thread unsigned char buf[4096];
-    struct wbuf b = { buf, 0, sizeof(buf) };
+    static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
+    struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
 
     /* Преамбула. Байт в байт из RFC 7540 §3.5 — сервер сверяет её дословно. */
     wb(&b, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
@@ -309,10 +313,10 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
         wb(&b, wu, 4);
     }
 
-    if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream) != 0)
+    if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream, headers) != 0)
         return H2_ETOOBIG;
 
-    if (b.n > sizeof(buf)) return H2_ETOOBIG;
+    if (b.n > b.cap) return H2_ETOOBIG;
     /* Всё одной записью: преамбула, настройки и запрос уезжают вместе, как это делает
      * любой браузер. Порознь они дали бы три записи подряд характерных длин.
      *
@@ -323,6 +327,17 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
     return h->io.write(h->io.ctx, buf, b.n);
 }
 
+int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
+                const char *path, const char *content_type, const char *referer,
+                int method, int end_stream, int browser) {
+    return start_headers(h, io, authority, path, content_type, referer, method, end_stream, browser, NULL);
+}
+
+int h2_start_header_only(struct h2 *h, const struct h2_io *io, const char *authority,
+                         const char *path, int method, const struct h2_header *headers) {
+    return start_headers(h, io, authority, path, NULL, NULL, method, 1, 1, headers);
+}
+
 int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
              const char *path, const char *content_type, const char *referer) {
     /* Прежнее поведение слово в слово: POST с открытым телом. Так ходят grpc, xhttp в
@@ -330,8 +345,9 @@ int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
     return h2_start_ex(h, io, authority, path, content_type, referer, H2_POST, 0, 0);
 }
 
-int h2_next(struct h2 *h, const char *authority, const char *path,
-            const char *content_type, const char *referer, int method) {
+static int next_headers(struct h2 *h, const char *authority, const char *path,
+            const char *content_type, const char *referer, int method,
+                        const struct h2_header *headers) {
     if (!h->started) return H2_EPROTO;
     /* После GOAWAY сервер новых потоков не принимает (RFC 9113 §6.8): запрос ушёл бы в пустоту, а
      * ответ на него никогда не пришёл. Отказ сейчас — это переподключение сразу, а не по таймауту. */
@@ -365,12 +381,22 @@ int h2_next(struct h2 *h, const char *authority, const char *path,
     /* Столько же, сколько у h2_start_ex: заголовки те же (облик браузера и Referer с
      * набивкой до 1400 байт), и в 2 КБ второй кусок с длинным путём узла не влезал, хотя
      * первый с теми же заголовками уходил. */
-    static __thread unsigned char buf[4096];
-    struct wbuf b = { buf, 0, sizeof(buf) };
-    if (put_headers(h, &b, authority, path, content_type, referer, method, 0) != 0)
+    static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
+    struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
+    if (put_headers(h, &b, authority, path, content_type, referer, method, headers != NULL, headers) != 0)
         return H2_ETOOBIG;
-    if (b.n > sizeof(buf)) return H2_ETOOBIG;
+    if (b.n > b.cap) return H2_ETOOBIG;
     return h->io.write(h->io.ctx, buf, b.n);
+}
+
+int h2_next(struct h2 *h, const char *authority, const char *path,
+            const char *content_type, const char *referer, int method) {
+    return next_headers(h, authority, path, content_type, referer, method, NULL);
+}
+
+int h2_next_header_only(struct h2 *h, const char *authority, const char *path,
+                        int method, const struct h2_header *headers) {
+    return next_headers(h, authority, path, NULL, NULL, method, headers);
 }
 
 int h2_end_stream(struct h2 *h) {
