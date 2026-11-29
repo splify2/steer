@@ -246,6 +246,7 @@ jobs:
             exit 1; }
 
       - name: Зафиксировать версию в репозитории
+        id: release_source
         run: |
           set -eu
           # Чтобы репозиторий и релиз не расходились: тег vX.Y.Z должен указывать на
@@ -257,6 +258,7 @@ jobs:
             git commit -m "Версия ${VERSION}"
             git push
           fi
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Выложить пакеты роутера в ветку dist
         env:
@@ -398,7 +400,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ steps.release_source.outputs.commit }}
           name: steer ${{ env.VERSION }}
           prerelease: ${{ inputs.prerelease }}
           files: |
