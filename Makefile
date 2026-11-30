@@ -91,6 +91,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/gen.sh
 	@sh tests/snapshot.sh
 	@sh tests/v2match.sh
+	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
 	@sh tests/tgwsmatch.sh
 	@BUILD=$(BUILD) sh tests/obfsserver.sh
