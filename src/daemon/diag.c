@@ -729,12 +729,13 @@ static void diag_mesh_clients(const struct spec *sp, const struct groups *gr) {
     while (i < gr->n && (!gr->g[i].domains || gr->g[i].from_n)) i++;
     if (i == gr->n) return;
 
-    struct if_nameindex *ifs = if_nameindex();
-    if (!ifs) return;
-    for (const struct if_nameindex *iface = ifs; iface->if_index; iface++) {
-        const char *name = iface->if_name;
+    struct ifaddrs *ifs;
+    if (getifaddrs(&ifs) != 0) return;
+    for (const struct ifaddrs *iface = ifs; iface; iface = iface->ifa_next) {
+        if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_PACKET) continue;
+        const char *name = iface->ifa_name;
         if (strncmp(name, "tailscale", 9) != 0 && strncmp(name, "zt", 2) != 0) continue;
-        if (!name_ok(name)) continue;
+        if (name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")]) continue;
         size_t j = 0;
         while (j < sp->lan_dev_n && strcmp(sp->lan_dev[j], name) != 0) j++;
         if (j < sp->lan_dev_n) continue;
@@ -744,7 +745,7 @@ static void diag_mesh_clients(const struct spec *sp, const struct groups *gr) {
         diag("mesh_client_ingress", "warn", what,
              "Добавьте интерфейс в «Устройства клиентов» (lan.devices) и примените настройки");
     }
-    if_freenameindex(ifs);
+    freeifaddrs(ifs);
 }
 
 int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
