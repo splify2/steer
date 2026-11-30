@@ -232,6 +232,7 @@ contains "  с причиной (HTTP-ответ маскировки)" "$out" '
 echo "2. TCP и UDP"
 write_sub "$URI#ok"
 if [ "${1:-}" = smoke ]; then
+    unset STEER_TUN_TCP_HALFCLOSE
     start_client || { echo "run-hy2 smoke: клиент не поднялся"; cat "$WORK/client.log"; exit 1; }
     got="$(nsc curl -fsS -m 15 "http://$TARGET/big.bin" | sha256sum | cut -d' ' -f1)"
     check "TCP: файл 1 МиБ целиком через пакетный helper" "$WANT_SHA" "$got"
@@ -245,6 +246,17 @@ except OSError: print("missing")
 PY
 )"
     check "UDP: ответ эха через пакетный helper" "same" "$got"
+    got="$(nsc python3 - "$TARGET" <<'PYFIX'
+import socket
+import sys
+payload = b"steer-hy2-delayed"
+with socket.create_connection((sys.argv[1], 7601), 5) as stream:
+    stream.sendall(payload)
+    stream.shutdown(socket.SHUT_WR)
+    print("same" if stream.makefile("rb").read(len(payload)) == payload else "missing")
+PYFIX
+)"
+    check "TCP: ответ после локального FIN при настройках по умолчанию" "same" "$got"
     if [ "$fail" != 0 ]; then
         echo "run-hy2 smoke: журнал клиента:"
         tail -n 40 "$WORK/client.log"
