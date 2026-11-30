@@ -3,6 +3,12 @@
 Раздел версии отсюда попадает в текст выпуска на GitHub и в
 [splify2/releases](https://github.com/splify2/releases) (`release.yml`, шаг «Текст выпуска»).
 
+## 2.2.4
+
+- Диагностика Tailscale и ZeroTier подсказывает, когда DNS перехватывается, а интерфейс отсутствует в списке устройств клиентов для доменных правил LAN. Для Tailscale exit node добавьте `tailscale0` в `lan.devices` и примените настройку.
+- VLESS использует `fp=chrome`, `firefox`, `safari` или `random` при построении ClientHello для TLS и REALITY.
+- `net1` 1.6.0 добавляет API TCP half-close с сохранением совместимости плагинов 2.2.3. Для VLESS и Hysteria2 передачу FIN узлу можно включить через `STEER_TUN_TCP_HALFCLOSE=1` с совместимым сервером. По умолчанию сохраняется ожидание ответа после локального FIN.
+
 ## 2.2.3
 
 - VLESS принимает TLS/XHTTP-узлы с пакетной выгрузкой в HTTP-заголовках. Steer учитывает имена полей и метод из конфигурации Xray, передаёт номер пакета в query и поддерживает набивку tokenish через queryInHeader.

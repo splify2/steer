@@ -51,7 +51,7 @@ CC="$CC" AR="${AR:-ar}" CFLAGS="-O0 -w -fPIC" sh build/ngtcp2/build.sh "$NSRC" "
 NGCFLAGS="$(cat "$W/libngtcp2.a.cflags")"
 comp() {  # ДЕЛО КАТАЛОГ ФАЙЛЫ…
     d="$1"; shift
-    printf '%s\n' "$@" | OD="$d" CCF="$F" xargs -P "$(nproc 2>/dev/null || echo 4)" -I{} \
+    printf '%s\n' "$@" | OD="$d" CCF="$F" xargs -P "${STEER_EXPORT_JOBS:-$(nproc 2>/dev/null || echo 4)}" -I{} \
         sh -c '$CC $CCF -c "$1" -o "$OD/$(echo "$1" | tr / _).o"' _ {}
 }
 export CC
@@ -116,16 +116,15 @@ for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done
 comp "$W/plug" $(cat "$W/plug.lst")
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
-# VLESS до 2.2.3 вызывал эти функции при чтении Xray JSON. Новый модуль делегирует
-# разбор целиком net1, а опубликованные символы остаются частью ABI 1.
-n1_compat="sl_post_range sl_xh_setting_bad"
-for symbol in $n1_compat; do
-    grep -qx "$symbol" "$W/n1defs" || {
-        echo "libs-exports: потерян совместимый символ s2p_$symbol" >&2
-        exit 1
-    }
-done
-{ comm -12 "$W/n1defs" "$W/n1undef"; printf '%s\n' $n1_compat; } |
+# Сохраняем ранее опубликованные имена даже после миграции текущих потребителей.
+sed '/^s2p_net_abi$/d; s/^s2p_//' build/net1/exports.lst > "$W/n1published"
+comm -23 "$W/n1published" "$W/n1defs" > "$W/n1missing"
+if [ -s "$W/n1missing" ]; then
+    echo "libs-exports: потеряны опубликованные символы net1:" >&2
+    cat "$W/n1missing" >&2
+    exit 1
+fi
+{ comm -12 "$W/n1defs" "$W/n1undef"; cat "$W/n1published"; } |
     grep -v '^s2p_' | sort -u > "$W/n1need"
 
 # ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
@@ -193,6 +192,7 @@ emit_libsteer > "$W/libsteer.map"
 emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
 emit_wolfssl > "$W/libsteer-wolfssl.map"
 emit_net1 > "$W/libs2p-net.map"
+sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
 
 case "$MODE" in
 gen)
@@ -201,12 +201,14 @@ gen)
     cp "$W/libsteer-ngtcp2.map" build/ngtcp2/libsteer-ngtcp2.map
     mkdir -p build/net1
     cp "$W/libs2p-net.map" build/net1/libs2p-net.map
+    cp "$W/exports.lst" build/net1/exports.lst
     echo "libs-exports: libsteer.map — $(wc -l < "$W/need") символов, libsteer-wolfssl.map — $(wc -l < "$W/wneed"), libsteer-ngtcp2.map — $(wc -l < "$W/ngneed"), libs2p-net.map — $(($(wc -l < "$W/n1need") + 1))"
     ;;
 check)
     bad=0
     for pair in libsteer.map:build/libsteer.map libsteer-wolfssl.map:build/wolfssl/libsteer-wolfssl.map \
-                libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map; do
+                libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map \
+                exports.lst:build/net1/exports.lst; do
         gen="$W/${pair%%:*}"; have="${pair#*:}"
         if ! diff -u "$have" "$gen" > "$W/diff" 2>&1; then
             echo "libs-exports: $have разошёлся с кодом (sh build/libs-exports.sh gen):"

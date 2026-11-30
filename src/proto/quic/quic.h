@@ -250,6 +250,11 @@ size_t qc_stream_buffered(const struct qc *q, int64_t sid);
 size_t qc_stream_room(const struct qc *q, int64_t sid);
 /* Отменить поток (RESET_STREAM и STOP_SENDING с кодом). */
 int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
+/* Only available inside the matching on_stream_close callback. A reset can carry code 0. */
+#define QC_STREAM_TERMINAL_AVAILABLE 1u
+#define QC_STREAM_RX_RESET 2u
+#define QC_STREAM_TX_RESET 4u
+unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);

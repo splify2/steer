@@ -7,6 +7,7 @@
 #include "hy2wire.h"
 #include "quic.h"
 int hy2c_test_response(const uint8_t *,size_t,size_t,uint8_t *,size_t,size_t *);
+int hy2c_test_terminal_ex(int, unsigned, uint64_t, uint64_t, uint64_t);
 void stack_sess_ready(void *session,int result) { (void)session;(void)result; }
 void stack_sess_rx(void *session) { (void)session; }
 void stack_sess_room(void *session) { (void)session; }
@@ -40,5 +41,10 @@ int main(void) {
         assert(!hy2c_test_response(healthy,sizeof healthy,2,out,65536,&got));
         assert(got==2&&!memcmp(out,"ok",2));
     }
+    assert(hy2c_test_terminal_ex(1, 0, 0, 0, 0) == 0);
+    assert(hy2c_test_terminal_ex(0, 0, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_RX_RESET, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_TX_RESET, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_RX_RESET, 7, 0, 7) == 1);
     free(wire);free(out);puts("hy2respmatch: coalesced/fragmented response + payload PASS");return 0;
 }

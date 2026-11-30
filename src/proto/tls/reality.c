@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/random.h>
 #include <stdlib.h>
 #if defined(__aarch64__)
@@ -198,6 +199,32 @@ static void ext(struct buf *b, unsigned type, const void *body, size_t n) {
 
 /* Обёртка ради неизменности внешнего вызова: клиент VLESS зовёт её и ничего не знает про
  * носителя. Байты при этом те же, что были до его появления (tests/hellofreeze.c). */
+enum hello_profile { HELLO_CHROME, HELLO_FIREFOX, HELLO_SAFARI };
+
+static const enum hello_profile random_profiles[] = { HELLO_CHROME, HELLO_FIREFOX, HELLO_SAFARI };
+static enum hello_profile random_profile;
+static pthread_once_t random_profile_once = PTHREAD_ONCE_INIT;
+
+static void pick_random_profile(void) {
+    unsigned char choice;
+    /* Reject the one remainder so all three profiles have equal probability. */
+    do {
+        if (fill_random(&choice, 1) != 0) return;
+    } while (choice == 255);
+    random_profile = random_profiles[choice % (sizeof(random_profiles) / sizeof(random_profiles[0]))];
+}
+
+static enum hello_profile hello_profile_of(const char *fp) {
+    if (!fp) return HELLO_CHROME;
+    if (!strcmp(fp, "firefox")) return HELLO_FIREFOX;
+    if (!strcmp(fp, "safari")) return HELLO_SAFARI;
+    if (!strcmp(fp, "random")) {
+        pthread_once(&random_profile_once, pick_random_profile);
+        return random_profile;
+    }
+    return HELLO_CHROME;
+}
+
 int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
                         unsigned char *out, size_t out_n, size_t *out_len) {
     return reality_build_hello_carry(cfg, st, NULL, out, out_n, out_len);
@@ -208,6 +235,8 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
                               unsigned char *out, size_t out_n, size_t *out_len) {
     unsigned char pbk[32], sid[16];
     int sid_n = 0;
+    enum hello_profile profile = hello_profile_of(cfg->fp);
+    int grease = profile != HELLO_FIREFOX;
     /* Вызывающие объявляют struct reality_state без инициализации, а authkey (и shared при plain)
      * заполняются не на каждом пути: носитель (car->fill_sid) считает аутентификатор сам и выходит
      * раньше. Без обнуления поле оставалось мусором со стека, и вызывающий, который однажды
@@ -331,10 +360,25 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         0x1303, 0x1301, 0x1302, 0xCCA9, 0xCCA8, 0xC02B, 0xC02F, 0xC02C, 0xC030,
         0xC013, 0xC014, 0x009C, 0x009D, 0x002F, 0x0035,
     };
+    static const unsigned suites_firefox[] = {
+        0x1301, 0x1303, 0x1302, 0xC02B, 0xC02F, 0xCCA9, 0xCCA8, 0xC02C, 0xC030,
+        0xC00A, 0xC009, 0xC014, 0xC013, 0x009C, 0x009D, 0x002F, 0x0035,
+    };
+    static const unsigned suites_safari[] = {
+        0x1302, 0x1303, 0x1301, 0xC02C, 0xC02B, 0xCCA9, 0xC030, 0xC02F, 0xCCA8,
+        0xC00A, 0xC009, 0xC014, 0xC013, 0x009D, 0x009C, 0x0035, 0x002F, 0xC008, 0xC012, 0x000A,
+    };
     const unsigned *suites = cpu_has_aes() ? suites_aes : suites_chacha;
     size_t nsuites = sizeof(suites_aes) / sizeof(suites_aes[0]);
-    put16(&b, (unsigned)(nsuites + 1) * 2);
-    put16(&b, g_cipher);
+    if (profile == HELLO_FIREFOX) {
+        suites = suites_firefox;
+        nsuites = sizeof(suites_firefox) / sizeof(suites_firefox[0]);
+    } else if (profile == HELLO_SAFARI) {
+        suites = suites_safari;
+        nsuites = sizeof(suites_safari) / sizeof(suites_safari[0]);
+    }
+    put16(&b, (unsigned)(nsuites + grease) * 2);
+    if (grease) put16(&b, g_cipher);
     for (size_t i = 0; i < nsuites; i++) put16(&b, suites[i]);
 
     put8(&b, 1); put8(&b, 0);  /* compression: null */
@@ -371,8 +415,10 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * (1216 байт), и на стеке в этой функции ему место — она не рекурсивная и вызывается раз на
      * рукопожатие. */
     static __thread unsigned char b_pq[REALITY_MLKEM_SHARE];
-    unsigned char b_sni[300], b_alpn[16], b_cc[4], b_ech[220], b_alps[8], b_reneg[1];
-    unsigned char b_ocsp[5], b_vers[8], b_sigs[20], b_grp[12], b_pskm[2];
+    unsigned char b_sni[300], b_alpn[16], b_cc[7], b_ech[288], b_alps[8], b_reneg[1];
+    unsigned char b_ocsp[5], b_vers[8], b_sigs[24], b_grp[16], b_pskm[2];
+    static const unsigned char record_limit[] = { 0x40, 0x01 };
+    static const unsigned char delegated[] = { 0, 8, 4, 3, 5, 3, 6, 3, 2, 3 };
     /* key_share вырос: с постквантовым обменом его тело — больше килобайта, и на стеке в этой
      * функции ему уже не место (она вызывается из потоков-соединителей, у которых стек скромный).
      * __thread, а не общий static: рукопожатия идут параллельно, и общий буфер один перетирал бы
@@ -381,7 +427,7 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     unsigned char b_ecpf[2], b_last[1];
 
     /* Первым — GREASE, пустой. */
-    px[pn].type = g_ext_a; px[pn].body = NULL; px[pn].n = 0; pn++;
+    if (grease) px[pn++] = (struct pend){ g_ext_a, NULL, 0 };
 
     /* server_name: список(2) + тип(1) + длина(2) + имя.
      *
@@ -440,7 +486,13 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * Байты Reality-Hello при этом не меняются ни на бит, и это стережёт hellofreeze.c. */
     if (!cfg->plain) {
         struct buf cb = { b_cc, 0, sizeof(b_cc) };
-        put8(&cb, 2); put16(&cb, 0x0002);
+        if (profile == HELLO_FIREFOX) {
+            put8(&cb, 6);
+            put16(&cb, 1); put16(&cb, 2); put16(&cb, 3);
+        } else {
+            put8(&cb, 2);
+            put16(&cb, profile == HELLO_SAFARI ? 1 : 2);
+        }
         px[pn].type = 0x001B; px[pn].body = b_cc; px[pn].n = cb.len; pn++;
     }
 
@@ -454,9 +506,10 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * Раскладка: тип(1)=0 внешний, kdf(2)=HKDF-SHA256, aead(2)=AES-128-GCM, номер
      * конфигурации(1), длина enc(2)=32 и сам enc, длина payload(2)=176 и payload.
      * Итого 1+2+2+1+2+32+2+176 = 218 байт — столько же, сколько у эталона. */
-    {
-        unsigned char noise[209];
-        if (fill_random(noise, sizeof(noise)) != 0) return REALITY_ECRYPTO;
+    if (profile != HELLO_SAFARI || (car && car->fill_ech)) {
+        unsigned char noise[33 + 239];
+        size_t payload_n = profile == HELLO_FIREFOX ? 239 : 176;
+        if (fill_random(noise, 33 + payload_n) != 0) return REALITY_ECRYPTO;
         /* Носитель заполняет ровно те 176 байт, которые уедут полезной нагрузкой ECH.
          * Заполняется ЗДЕСЬ, а не после сборки, по двум причинам: набивка входит в байты,
          * которые потом подписывает session_id, и указатель `noise + 33` — это буквально
@@ -471,13 +524,13 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         put8(&eb, noise[0]);
         put16(&eb, 32);
         put(&eb, noise + 1, 32);
-        put16(&eb, 176);
-        put(&eb, noise + 33, 176);
+        put16(&eb, (unsigned)payload_n);
+        put(&eb, noise + 33, payload_n);
         px[pn].type = 0xFE0D; px[pn].body = b_ech; px[pn].n = eb.len; pn++;
     }
 
     /* application_settings (ALPS), новый номер 0x44cd: список из одного "h2". */
-    if (!(car && car->no_alps)) {           /* no_alps — DoH по HTTP/2, см. reality.h */
+    if (profile == HELLO_CHROME && !(car && car->no_alps)) {           /* no_alps — DoH по HTTP/2, см. reality.h */
       struct buf ab = { b_alps, 0, sizeof(b_alps) };
       put16(&ab, 3); put8(&ab, 2); put(&ab, "h2", 2);
       px[pn].type = 0x44CD; px[pn].body = b_alps; px[pn].n = ab.len; pn++; }
@@ -486,7 +539,7 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     px[pn].type = 0xFF01; px[pn].body = b_reneg; px[pn].n = 1; pn++;
 
     px[pn].type = 0x0017; px[pn].body = NULL; px[pn].n = 0; pn++;   /* extended_master_secret */
-    px[pn].type = 0x0023; px[pn].body = NULL; px[pn].n = 0; pn++;   /* session_ticket */
+    if (profile == HELLO_CHROME) px[pn++] = (struct pend){ 0x0023, NULL, 0 }; /* session_ticket */
 
     /* status_request: OCSP, пустые списки. */
     { struct buf ob = { b_ocsp, 0, sizeof(b_ocsp) };
@@ -499,18 +552,37 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * но Reality — это строго 1.3, и сервер выберет 1.3; если вдруг нет, разбор ServerHello
      * не найдёт key_share и вернёт ENOKEYSHARE, то есть ошибку, а не молчание. */
     { struct buf vb = { b_vers, 0, sizeof(b_vers) };
-      put8(&vb, 6); put16(&vb, g_version); put16(&vb, 0x0304); put16(&vb, 0x0303);
+      put8(&vb, grease ? 6 : 4);
+      if (grease) put16(&vb, g_version);
+      put16(&vb, 0x0304); put16(&vb, 0x0303);
       px[pn].type = 0x002B; px[pn].body = b_vers; px[pn].n = vb.len; pn++; }
 
     px[pn].type = 0x0012; px[pn].body = NULL; px[pn].n = 0; pn++;   /* signed_cert_timestamp */
 
-    /* signature_algorithms: восемь, в порядке Chrome. */
-    { static const unsigned sigs[] = { 0x0403, 0x0804, 0x0401, 0x0503,
-                                       0x0805, 0x0501, 0x0806, 0x0601 };
-      struct buf sb = { b_sigs, 0, sizeof(b_sigs) };
-      put16(&sb, (unsigned)(sizeof(sigs) / sizeof(sigs[0])) * 2);
-      for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) put16(&sb, sigs[i]);
-      px[pn].type = 0x000D; px[pn].body = b_sigs; px[pn].n = sb.len; pn++; }
+    {
+        static const unsigned sigs_chrome[] = {
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        };
+        static const unsigned sigs_firefox[] = {
+            0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+        };
+        static const unsigned sigs_safari[] = {
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+        };
+        const unsigned *sigs = sigs_chrome;
+        size_t nsigs = sizeof(sigs_chrome) / sizeof(sigs_chrome[0]);
+        if (profile == HELLO_FIREFOX) {
+            sigs = sigs_firefox;
+            nsigs = sizeof(sigs_firefox) / sizeof(sigs_firefox[0]);
+        } else if (profile == HELLO_SAFARI) {
+            sigs = sigs_safari;
+            nsigs = sizeof(sigs_safari) / sizeof(sigs_safari[0]);
+        }
+        struct buf sb = { b_sigs, 0, sizeof(b_sigs) };
+        put16(&sb, (unsigned)nsigs * 2);
+        for (size_t i = 0; i < nsigs; i++) put16(&sb, sigs[i]);
+        px[pn++] = (struct pend){ 0x000D, b_sigs, sb.len };
+    }
 
     /* key_share: GREASE-группа с одним нулевым байтом, затем — у современного Chrome —
      * постквантовый ключ, и только потом наша половина X25519. Номер GREASE-группы тот же, что в
@@ -522,11 +594,11 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * reality.h. */
     { struct buf kb = { b_ks, 0, sizeof(b_ks) };
       int want_pq = (car && car->pq) || cfg->pq;
-      unsigned body = 2 + 2 + 1;                       /* GREASE */
+      unsigned body = grease ? 2 + 2 + 1 : 0;
       if (want_pq) body += 2 + 2 + REALITY_MLKEM_SHARE;
       body += 2 + 2 + 32;                              /* x25519 */
       put16(&kb, body);
-      put16(&kb, g_group); put16(&kb, 1); put8(&kb, 0);
+      if (grease) { put16(&kb, g_group); put16(&kb, 1); put8(&kb, 0); }
       if (want_pq) {
           put16(&kb, REALITY_GROUP_MLKEM); put16(&kb, REALITY_MLKEM_SHARE);
           if (cfg->pq) {
@@ -549,10 +621,13 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * ровно набор Chrome. Прежние FFDHE 0x0100..0x0104 браузер не предлагает вовсе. */
     { struct buf gb = { b_grp, 0, sizeof(b_grp) };
       int want_pq = (car && car->pq) || cfg->pq;
-      put16(&gb, want_pq ? 10 : 8);
-      put16(&gb, g_group);
+      unsigned extra = profile == HELLO_FIREFOX ? 3 : profile == HELLO_SAFARI ? 1 : 0;
+      put16(&gb, (3 + grease + want_pq + extra) * 2);
+      if (grease) put16(&gb, g_group);
       if (want_pq) put16(&gb, REALITY_GROUP_MLKEM);
       put16(&gb, 0x001D); put16(&gb, 0x0017); put16(&gb, 0x0018);
+      if (extra) put16(&gb, 0x0019);
+      if (profile == HELLO_FIREFOX) { put16(&gb, 0x0100); put16(&gb, 0x0101); }
       px[pn].type = 0x000A; px[pn].body = b_grp; px[pn].n = gb.len; pn++; }
 
     b_pskm[0] = 1; b_pskm[1] = 1;
@@ -563,11 +638,16 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
 
     /* Последним — второй GREASE, с одним нулевым байтом. */
     b_last[0] = 0;
-    px[pn].type = g_ext_b; px[pn].body = b_last; px[pn].n = 1; pn++;
+    if (grease) px[pn++] = (struct pend){ g_ext_b, b_last, 1 };
+    if (profile == HELLO_FIREFOX) {
+        px[pn++] = (struct pend){ 0x001C, record_limit, sizeof(record_limit) };
+        if (!cfg->plain)
+            px[pn++] = (struct pend){ 0x0022, delegated, sizeof(delegated) };
+    }
 
     /* Перемешиваем всё, кроме первого и последнего. Тасование Фишера — Йетса на случайных
      * байтах: без него порядок был бы постоянным, то есть отличимым. */
-    if (pn > 3) {
+    if (profile == HELLO_CHROME && pn > 3) {
         unsigned char sh[20];
         if (fill_random(sh, sizeof(sh)) != 0) return REALITY_ECRYPTO;
         for (size_t i = pn - 2; i > 1; i--) {
@@ -575,7 +655,30 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
             struct pend t = px[i]; px[i] = px[j]; px[j] = t;
         }
     }
-    for (size_t i = 0; i < pn; i++) ext(&b, px[i].type, px[i].body, px[i].n);
+    if (profile == HELLO_CHROME) {
+        for (size_t i = 0; i < pn; i++) ext(&b, px[i].type, px[i].body, px[i].n);
+    } else {
+        static const unsigned firefox_order[] = {
+            0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0010, 0x0005, 0x0022, 0x0012,
+            0x0033, 0x002B, 0x000D, 0x001C, 0x001B, 0xFE0D,
+        };
+        static const unsigned safari_order[] = {
+            0x0000, 0x0017, 0xFF01, 0x000A, 0x000B, 0x0010, 0x0005, 0x000D,
+            0x0012, 0x0033, 0x002D, 0x002B, 0x001B, 0xFE0D,
+        };
+        const unsigned *order = profile == HELLO_FIREFOX ? firefox_order : safari_order;
+        size_t count = profile == HELLO_FIREFOX ? sizeof(firefox_order) / sizeof(firefox_order[0])
+                                               : sizeof(safari_order) / sizeof(safari_order[0]);
+        if (grease) ext(&b, g_ext_a, NULL, 0);
+        for (size_t i = 0; i < count; i++) {
+            for (size_t j = 0; j < pn; j++) {
+                if (px[j].type != order[i]) continue;
+                ext(&b, px[j].type, px[j].body, px[j].n);
+                break;
+            }
+        }
+        if (grease) ext(&b, g_ext_b, b_last, 1);
+    }
 
     if (b.len > b.cap) return REALITY_ETOOBIG;
 

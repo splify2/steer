@@ -71,6 +71,7 @@
 #include <sys/socket.h>
 
 #include "dialer.h"
+#include "stack.h"
 #include "hy2conn.h"
 #include "quic.h"
 #include "roots.h"
@@ -793,13 +794,20 @@ static void flow_down(struct hy2_flow *f, const uint8_t *d, size_t n) {
  * переписывал весь остаток — квадрат по объёму. */
 static void flow_up_flush(struct hy2_flow *f) {
     struct hq *h = f->q;
-    if (!f->up_n || f->gone || f->sclosed) return;
-    ssize_t k = qc_stream_send(h->qc, f->sid, f->up + f->up_off, f->up_n, 0);
-    if (k < 0) { flow_kill(f, 0); return; }
-    h->tx_bytes += (uint64_t)k;
-    f->up_off += (size_t)k;
-    f->up_n -= (size_t)k;
-    if (!f->up_n) f->up_off = 0;   /* буфер остаётся до конца потока: следующий остаток ляжет без malloc */
+    if (f->gone || f->sclosed) return;
+    if (f->up_n) {
+        ssize_t sent = qc_stream_send(h->qc, f->sid, f->up + f->up_off, f->up_n, 0);
+        if (sent < 0) { flow_kill(f, 0); return; }
+        h->tx_bytes += (uint64_t)sent;
+        f->up_off += (size_t)sent;
+        f->up_n -= (size_t)sent;
+        if (f->up_n) return;
+        f->up_off = 0;   /* Буфер остаётся до конца потока для следующего остатка. */
+    }
+    if (f->tx_fin_requested && !f->tx_fin_queued) {
+        if (qc_stream_send(h->qc, f->sid, NULL, 0, 1) < 0) flow_kill(f, 0);
+        else f->tx_fin_queued = 1;
+    }
 }
 
 /* Положить в остаток n байт. Места не хватает: снятое начало не меньше остатка — сдвиг (переносится
@@ -857,6 +865,7 @@ int hy2c_send(struct hy2_flow *f, const unsigned char *d, size_t n) {
     struct hq *h = f->q;
     if (!h || !h->qc || h->dead || f->gone || f->sclosed || f->state != FL_OPEN) return SEND_FATAL;
     if (f->udp) return udp_send(f, d, n);
+    if (f->tx_fin_requested) return SEND_FATAL;
     if (!n) return SEND_OK;         /* запрос потока ушёл при открытии: серверу, говорящему первым, нечего добавить */
     if (f->up_n) {
         /* Остаток ещё ждёт места: порядок байт дороже скорости, новое — за ним. */
@@ -932,7 +941,23 @@ int hy2c_aborted(const struct hy2_flow *f) {
 }
 
 void hy2c_close(struct hy2_flow *f) {
-    flow_release(f, 1);
+    /* Successful bidirectional EOF detaches only the application. qc_stream
+     * owns retained chunks/FIN independently until ngtcp2 ACK/stream close;
+     * resetting here would preempt retransmission of the final packet. */
+    int graceful=!f->udp&&f->tx_fin_queued&&f->rx_fin&&!f->aborted&&!f->up_n;
+    flow_release(f, !graceful);
+}
+
+int hy2c_shutdown_write(struct hy2_flow *f) {
+    struct hq *h=f->q;
+    if(f->udp) return SEND_UNSUPPORTED;
+    if(f->tx_fin_queued) return SEND_OK;
+    if(!h||!h->qc||h->dead||f->gone||f->sclosed||f->state!=FL_OPEN) return SEND_FATAL;
+    f->tx_fin_requested=1;
+    flow_up_flush(f);
+    if(f->aborted||f->gone) return SEND_FATAL;
+    if(!f->tx_fin_queued) { act_add(h,f);return SEND_AGAIN; }
+    return SEND_OK;
 }
 
 /* ---- сроки и жизнь соединения: объявления ------------------------------------------------------ */
@@ -1140,6 +1165,19 @@ static void on_stream_data(void *u, int64_t sid, const uint8_t *d, size_t n, int
 }
 
 #ifdef STEER_HY2_RESPONSE_TEST
+int hy2c_test_graceful(struct qc *qc,int64_t sid,const uint8_t *data,size_t n) {
+    struct hq h={0};struct hy2_flow f={0};int result;
+    h.qc=qc;h.state=S_UP;h.nflows=1;
+    f.q=&h;f.sid=sid;f.state=FL_OPEN;f.rx_fin=1;
+    list_add(&h,&f);sid_add(&h,&f);
+    result=hy2c_send(&f,data,n);
+    if(result==SEND_OK) result=hy2c_shutdown_write(&f);
+    if(result==SEND_OK&&!f.tx_fin_queued) result=SEND_FATAL;
+    hy2c_close(&f);
+    return result;
+}
+/* Source-linked regression seam: exercise the real FL_RESP callback and queue,
+ * without exposing private hq state or including this translation unit in tests. */
 int hy2c_test_response(const uint8_t *wire,size_t length,size_t split,uint8_t *out,size_t capacity,size_t *got) {
     struct hq h={0};struct hy2_flow f={0};int result;
     if(split>length) return -1;
@@ -1162,7 +1200,7 @@ int hy2c_test_response(const uint8_t *wire,size_t length,size_t split,uint8_t *o
 #endif
 static void on_stream_close(void *u, int64_t sid, uint64_t err) {
     struct hq *h = u;
-    (void)err;
+    unsigned terminal=qc_stream_terminal_flags(h->qc,sid);
     struct hy2_flow *f = flow_by_sid(h, sid);
     if (!f) return;
     f->sclosed = 1;                         /* потока QUIC больше нет: ни слать, ни сбрасывать */
@@ -1171,11 +1209,30 @@ static void on_stream_close(void *u, int64_t sid, uint64_t err) {
         flow_fail(f, HY2E_DENIED, "сервер закрыл поток, не ответив", 0);
         return;
     }
-    /* Закрыт с обеих сторон: клиенту остался конец потока (после очереди), и стек ответит FIN. */
-    f->rx_fin = 1;
+    /* Transport closure is not evidence of STREAM FIN: RESET_STREAM code0 is
+     * also terminal. Only the data callback can establish a clean peer EOF. */
+    if(err||!f->rx_fin||(terminal&(QC_STREAM_RX_RESET|QC_STREAM_TX_RESET))) { flow_kill(f,0);return; }
     stack_sess_rx(f);
 }
 
+#ifdef STEER_HY2_RESPONSE_TEST
+extern int qc_test_terminal(unsigned,uint64_t,uint64_t,void (*)(void *,struct qc *,uint64_t),void *);
+struct terminal_case { struct hq *h;uint64_t expected;int failed; };
+static void terminal_case_done(void *user,struct qc *q,uint64_t error) {
+    struct terminal_case *test=user;test->h->qc=q;
+    if(error!=test->expected)test->failed=1;
+    on_stream_close(test->h,0,error);test->h->qc=NULL;
+}
+int hy2c_test_terminal_ex(int peer_fin,unsigned flags,uint64_t rx,uint64_t tx,uint64_t expected) {
+    struct hq h={0};struct hy2_flow f={0};struct terminal_case test={&h,expected,0};
+    h.state=S_UP;h.nflows=1;f.q=&h;f.sid=0;f.state=FL_OPEN;
+    list_add(&h,&f);sid_add(&h,&f);
+    if(peer_fin)on_stream_data(&h,0,NULL,0,1);
+    int result=qc_test_terminal(flags,rx,tx,terminal_case_done,&test);
+    int aborted=f.aborted;flow_release(&f,0);
+    return result||test.failed?-1:aborted;
+}
+#endif
 static void on_datagram(void *u, const uint8_t *d, size_t n) {
     struct hq *h = u;
     struct hy2_udp_msg m;
@@ -1335,7 +1392,7 @@ static void expire(struct hq *h, uint64_t now) {
 static void act_run(struct hq *h) {
     for (struct hy2_flow *f = h->act, *nx; f; f = nx) {
         nx = f->anx;
-        if (f->up_n) flow_up_flush(f);
+        if (f->up_n || (f->tx_fin_requested&&!f->tx_fin_queued)) flow_up_flush(f);
         stack_sess_room(f);
         if (f->act && !f->up_n && (f->gone || f->sclosed || qc_stream_buffered(h->qc, f->sid) == 0))
             act_del(h, f);

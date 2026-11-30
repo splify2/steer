@@ -148,6 +148,8 @@ struct qc {
     int       hs_done;
     int       closed;           /* on_closed уже вызвано */
     int       in_cb;            /* внутри колбэка потребителя: qc_free запрещён */
+    int64_t terminal_stream;
+    unsigned terminal_flags;
     int       brutal;
     int       flow_manual;      /* окна приёма продлевает потребитель (qc_stream_consumed) */
     int       credit_dirty;     /* окна продлены, а пакет с их обновлением ещё не уходил (qc_flush_credit) */
@@ -494,17 +496,52 @@ static int acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t sid, uint64_t 
 static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint64_t rx_err,
                            uint64_t tx_err, void *ud, void *sud) {
     struct qc *q = ud;
-    (void)conn; (void)sud; (void)tx_err;
-    uint64_t err = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) ? rx_err : 0;
+    (void)conn;
+    (void)sud;
+    (void)tx_err;
+    uint64_t err = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) ? rx_err : 0;
     struct qc_stream *s = stream_find(q, sid);
     if (s) stream_drop(q, s);
     if (q->ops.on_stream_close) {
+        int64_t previous_stream=q->terminal_stream;unsigned previous_flags=q->terminal_flags;
+        q->terminal_stream=sid;q->terminal_flags=QC_STREAM_TERMINAL_AVAILABLE;
+        if(flags&NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_RX_RESET;
+        if(flags&NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_TX_RESET;
         q->in_cb++;
         q->ops.on_stream_close(q->user, sid, err);
         q->in_cb--;
+        q->terminal_stream=previous_stream;q->terminal_flags=previous_flags;
     }
     return 0;
 }
+unsigned qc_stream_terminal_flags(const struct qc *q,int64_t sid) {
+    return q&&q->terminal_stream==sid?q->terminal_flags:0;
+}
+#ifdef STEER_HY2_RESPONSE_TEST
+struct terminal_test { struct qc *q;void (*done)(void *,struct qc *,uint64_t);void *user;int nested,failed; };
+static void terminal_test_close(void *user,int64_t sid,uint64_t error) {
+    struct terminal_test *t=user;unsigned flags=qc_stream_terminal_flags(t->q,sid);
+    if(!(flags&QC_STREAM_TERMINAL_AVAILABLE))t->failed=1;
+    if(t->nested) {
+        if(flags!=(QC_STREAM_TERMINAL_AVAILABLE|QC_STREAM_TX_RESET)||qc_stream_terminal_flags(t->q,0))t->failed=1;
+        return;
+    }
+    if(qc_stream_terminal_flags(t->q,4))t->failed=1;
+    t->nested=1;
+    (void)stream_close_cb(NULL,NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET,4,0,3,t->q,NULL);
+    t->nested=0;
+    if(qc_stream_terminal_flags(t->q,sid)!=flags)t->failed=1;
+    t->done(t->user,t->q,error);
+}
+int qc_test_terminal(unsigned flags,uint64_t rx,uint64_t tx,void (*done)(void *,struct qc *,uint64_t),void *user) {
+    struct qc q={0};struct terminal_test t={.q=&q,.done=done,.user=user};uint32_t ngflags=0;
+    q.ops.on_stream_close=terminal_test_close;q.user=&t;
+    if(flags&QC_STREAM_RX_RESET)ngflags|=NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET;
+    if(flags&QC_STREAM_TX_RESET)ngflags|=NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET;
+    (void)stream_close_cb(NULL,ngflags,0,rx,tx,&q,NULL);
+    return t.failed||qc_stream_terminal_flags(&q,0)?-1:0;
+}
+#endif
 
 static int extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t sid, uint64_t max, void *ud, void *sud) {
     struct qc *q = ud;

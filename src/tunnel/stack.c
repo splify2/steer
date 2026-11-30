@@ -260,8 +260,8 @@ struct conn {
     int fd;                   /* копия сокета сессии: нужна при снятии с epoll */
     int done;                 /* установщик закончил: читать только с ACQUIRE */
     int rc;                   /* его результат: 0 или код ошибки дайлера */
-    /* Когда сервер закрылся: предел ожидания, пока сокет клиента примет остаток кольца (CLOSE_DRAIN_MS);
-     * потом закрываем всё равно — клиент мог уйти совсем. */
+    /* EOF узла или последнее продвижение хвоста клиенту. CLOSE_DRAIN_MS мерит
+     * отсутствие прогресса; недописанный хвост по сроку требует RST, не FIN. */
     uint64_t closed_at;
     /* ---- ранние данные клиента ----
      *
@@ -284,6 +284,9 @@ struct conn {
     /* Клиент прислал FIN и принят он по порядку: от клиента больше данных не будет, но
      * ответ сервера ему ещё идёт (I-319). */
     uint8_t client_fin;
+    uint8_t tx_fin; /* 0 pending, 1 accepted, 2 unsupported legacy */
+    uint8_t rx_fin_sent;
+    uint8_t flow_checked;
     /* Связь с узлом оборвана, а не закрыта (ядро не дождалось узла, узел сбросил связь) или узел
      * соединения больше не активен (dialer_ops.stale): клиенту — RST из общего прохода, а не FIN.
      * FIN сказал бы «ответ кончился», и обрезанная закачка выглядела бы целой. Ставится вместе с
@@ -550,6 +553,13 @@ static __thread size_t g_tab_off_live, g_tab_off_free, g_tab_off_sess, g_tab_pag
 /* Дайлер процесса: таблица протокола и узел. Задаётся в stack_run до запуска потоков и дальше
  * только читается — потому и не __thread: установщикам он нужен тот же, что циклу. */
 static const struct dialer *g_dl;
+static __thread const struct stack_flow_extensions *g_flow_ext;
+static int conn_halfclose(const struct conn *c) {
+    return !c->is_udp && c->flow_checked && g_flow_ext && g_flow_ext->shutdown_write &&
+           g_flow_ext->read_end && c->tx_fin != 2;
+}
+
+
 /* Дайлер живёт в цикле рабочего (DC_INLOOP): у соединения клиента нет дескриптора, а установщика нет вовсе.
  * Задаётся в stack_setup вместе с g_dl. */
 static int g_inloop;
@@ -2075,7 +2085,7 @@ static struct conn *conn_new(const struct tun_dev *tun) {
         /* Закрытые сервером — первые кандидаты в любом возрасте: они уже ничего не принесут,
          * а живут только чтобы додать клиенту остаток. */
         if (c->pending) continue;        /* установщик пишет в эту запись — не трогать */
-        int cheap = c->srv_closed != 0;
+        int cheap = c->srv_closed && !conn_halfclose(c);
         /* Остальные — только если ДЕЙСТВИТЕЛЬНО простаивают. Порог не осторожность, а
          * исправление: без него вытеснялось самое давнее из ЖИВЫХ, и это оказалось хуже
          * прежнего молчаливого отказа. Каждый новый SYN стоит блокирующего рукопожатия
@@ -2095,8 +2105,8 @@ static struct conn *conn_new(const struct tun_dev *tun) {
          * мест нет и иначе пришлось бы отказать. */
         int dns_done = c->is_udp && c->key.dport == 53 && now - c->last >= DNS_IDLE_S;
         if (!cheap && !dns_done && now - c->last < IDLE_EVICT_S) continue;
-        if (!old || cheap > (old->srv_closed != 0) ||
-            (cheap == (old->srv_closed != 0) && c->last < old->last))
+        if (!old || cheap > (old->srv_closed && !conn_halfclose(old)) ||
+            (cheap == (old->srv_closed && !conn_halfclose(old)) && c->last < old->last))
             old = c;
     }
     if (!old) {
@@ -2183,6 +2193,15 @@ static long conn_room(const struct conn *c) {
 /* Связь соединения отдана циклу: запись узлу больше не ждёт сокета (dialer_ops.live, I-534). */
 static void conn_live(struct conn *c) {
     if (g_dl->ops->live) g_dl->ops->live(SESS(c));
+}
+
+static void conn_flow_init(struct conn *c) {
+    if (c->flow_checked || c->pending) return;
+    c->flow_checked = 1;
+    if (!g_flow_ext || !g_flow_ext->shutdown_write || !g_flow_ext->read_end ||
+        !g_flow_ext->can_halfclose ||
+        g_flow_ext->can_halfclose(g_flow_ext->context, g_dl->ctx, SESS(c)) != 1)
+        c->tx_fin = 2;
 }
 
 /* Сколько байт связь ещё не отправила узлу (dialer_ops.out_pending). */
@@ -2406,7 +2425,12 @@ static int sock_flush(struct conn *c) {
         if (first > c->rtx.len) first = c->rtx.len;
         struct iovec iov[2] = { { c->rtx.buf + c->rtx.head, first }, { c->rtx.buf, c->rtx.len - first } };
         ssize_t w = writev(conn_cfd(c), iov, iov[1].iov_len ? 2 : 1);
-        if (w > 0) { rtx_drop(&c->rtx, (uint32_t)w); c->last = g_now_s; continue; }
+        if (w > 0) {
+            rtx_drop(&c->rtx, (uint32_t)w);
+            c->last = g_now_s;
+            if (c->srv_closed) c->closed_at = g_now_ns;
+            continue;
+        }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { c->carmed &= (uint8_t)~CWR; return 0; }
         c->client_gone = 1;
@@ -2811,6 +2835,17 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         return;
     }
 
+    if (c && c->srv_closed) {
+        /* Terminal UDP sessions cannot carry the next packet, even if the
+         * deadline sweep has not run yet. Never free a connector-owned slot. */
+        if (c->pending) {
+            if (g_stats) g_st.udp_drops++;
+            return;
+        }
+        conn_drop(c);
+        c = NULL;
+    }
+
     if (!c) {
         if (flow_rejected(k, 1)) {
             udp_refuse(tun, pkt, n);
@@ -3157,6 +3192,7 @@ static void drain_conn(struct conn *c, const struct tun_dev *tun) {
 }
 
 static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
+    conn_flow_init(c);
     const struct dialer_ops *d = g_dl->ops;
     void *s = SESS(c);
     int reads = 0;
@@ -3171,7 +3207,10 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             c->srv_closed = 1;
             c->closed_at = g_now_ns;
             /* Оборвана, а не закрыта — клиенту RST из общего прохода (поле aborted). */
-            if (conn_node_lost(c) && !c->is_udp) c->aborted = 1;
+            if (conn_halfclose(c)) {
+                if (g_flow_ext->read_end(g_flow_ext->context, s) != STACK_FLOW_END_EOF)
+                    c->aborted = 1;
+            } else if (conn_node_lost(c) && !c->is_udp) c->aborted = 1;
             TR("сервер закрыл conn#%ld, ждём подтверждения %u байт\n",
                (long)(c - g_conns), c->rtx.len);
             return;
@@ -3305,6 +3344,7 @@ static void sock_read(struct conn *c, const struct tun_dev *tun);
 static inline int sock_want_read(const struct conn *c);
 
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
+    conn_flow_init(c);
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
      * дослать. Новых данных клиента может и не быть — досылать больше некому. */
     if (c->early && early_flush(c) < 0) {
@@ -3353,27 +3393,53 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         return 1;
     }
 
+    /* FIN follows every accepted application byte, including an early tail. */
+    if (c->client_fin && !c->early && conn_halfclose(c) && !c->tx_fin) {
+        if (!c->sent_any) {
+            int sr = upstream_send(c, NULL, 0);
+            if (sr == SEND_AGAIN) return 0;
+            if (sr != SEND_OK) { conn_reset(c, tun); return 1; }
+        }
+        int rc = g_flow_ext->shutdown_write(g_flow_ext->context, g_dl->ctx, SESS(c));
+        if (rc == SEND_FATAL) { conn_reset(c, tun); return 1; }
+        if (rc == SEND_OK) c->tx_fin = 1;
+        else if (rc == SEND_UNSUPPORTED) c->tx_fin = 2;
+        else if (rc != SEND_AGAIN) { conn_reset(c, tun); return 1; }
+    }
+
     /* Клиент закрыл свою половину и замолчал, а сервер своей не закрывает (узнать
      * о FIN клиента ему неоткуда): дальше ждать нечего — закрываем тем же путём,
      * что и после сервера. */
-    if (c->client_fin && !c->srv_closed && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
+    if (!conn_halfclose(c) && c->client_fin && !c->srv_closed && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
 
-    /* Закрытые сервером: как только клиенту дописано всё — закрываем (FIN). Если сокет не принял
-     * остаток за отведённое время, закрываем всё равно: клиент мог уйти совсем. */
+    /* После EOF узла ждём продвижения хвоста, а не общего времени загрузки.
+     * Чистый FIN допустим только после передачи ВСЕГО кольца ядру клиента. */
     if (c->srv_closed) {
-        if (c->cfd1 && c->rtx.len && sock_flush(c) < 0) { conn_drop(c); return 1; }
+        if (c->cfd1 && c->rtx.len && sock_flush(c) < 0) { conn_reset(c, tun); return 1; }
         int drained = c->rtx.len == 0;
         if (!drained && (now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
-        if (!drained)
+        if (!drained) {
             TR("conn#%ld: клиенту не дописано %u байт за %d мс, закрываю\n",
                (long)(c - g_conns), c->rtx.len, CLOSE_DRAIN_MS);
+            conn_reset(c, tun);
+            return 1;
+        }
+        if (conn_halfclose(c) && c->cfd1) {
+            if (!c->rx_fin_sent) {
+                if (shutdown(conn_cfd(c), SHUT_WR) != 0) { conn_reset(c, tun); return 1; }
+                c->rx_fin_sent = 1;
+            }
+            if (!c->client_fin || !c->tx_fin || c->early || conn_out_pending(c) ||
+                (g_dl->ops->aux_pending && g_dl->ops->aux_pending(SESS(c)))) goto housekeeping;
+        }
         conn_drop(c);                       /* FIN клиенту посылает само закрытие сокета */
         return 1;
     }
 
+housekeeping:
     /* Пустое кольцо отдаём обратно системе. Соединение при этом полностью рабочее:
      * при следующих данных кольцо появится снова. Именно после простоя, а не сразу по
      * опустошении, — иначе на каждом залпе подтверждений шли бы malloc и free. */
@@ -3825,10 +3891,11 @@ static int kaccept(int lfd, const struct tun_dev *tun) {
  * открытого текста). Прежде чтение было ровно UP_MAX = 16400 байт, на 16 больше записи: каждые 16 КБ
  * уходили двумя записями TLS и двумя write (122 вызова write на МБ против 64 у пути через TUN). */
 static void sock_read(struct conn *c, const struct tun_dev *tun) {
+    conn_flow_init(c);
     static __thread unsigned char buf[SOCK_READ_MAX];
     size_t got = 0;
     while (got < SOCK_READ_BUDGET && c->used && (c->carmed & CRD) && !c->early && !c->client_fin &&
-           !c->srv_closed) {
+           (!c->srv_closed || conn_halfclose(c))) {
         size_t chunk = conn_up_max(c);
         if (chunk > SOCK_SEND_CHUNK && chunk <= UP_MAX) chunk = SOCK_SEND_CHUNK;   /* больше UP_MAX — свой предел дайлера */
         size_t cap = sizeof(buf);
@@ -3872,11 +3939,12 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
 
 /* Читать ли сокет клиента сейчас: фронт не дочитан, узел принимает, обе стороны открыты. */
 static inline int sock_want_read(const struct conn *c) {
-    return (c->carmed & CRD) && !c->early && !c->client_fin && !c->srv_closed && conn_room(c) != 0;
+    return (c->carmed & CRD) && !c->early && !c->client_fin && (!c->srv_closed || conn_halfclose(c)) && conn_room(c) != 0;
 }
 
 struct worker {
     struct tun_dev tun;
+    const struct stack_flow_extensions *extensions;
     int id;
     /* Кольцо и почта этого рабочего; NULL — прежний путь: поток сам читает свою очередь TUN. В
      * режиме с читателем дескриптор TUN общий и принадлежит читателю: рабочий только пишет в него и
@@ -3894,6 +3962,7 @@ struct worker {
 
 static void *worker_loop(void *arg) {
     struct worker *w = arg;
+    g_flow_ext = w->extensions;
     struct tun_dev tun = w->tun;
     int tun_fd = tun.fd;
     g_stat_tun = &tun;
@@ -4065,7 +4134,7 @@ static void *worker_loop(void *arg) {
              * нечего ставить: события потока приходят из loop_poll (stack_sess_rx). EPOLLOUT (по уровню) — только
              * пока узел не принял данные клиента сокета: SEND_AGAIN у дайлера без своего окна (room -1, сокет
              * узла полон) ждёт записи узла событием, а не опросом (R-152). */
-            unsigned arm = ARM_IN | (((c->cfd1 && c->early && conn_room(c) < 0) || outp) ? ARM_OUT : 0u);
+            unsigned arm = ARM_IN | (((c->cfd1 && (c->early || (c->client_fin && conn_halfclose(c) && !c->tx_fin)) && conn_room(c) < 0) || outp) ? ARM_OUT : 0u);
             if (!g_inloop && arm != c->armed) {
                 struct epoll_event e = { .events = EPOLLIN | EPOLLET | (arm & ARM_OUT ? EPOLLOUT : 0u),
                                          .data = { .u32 = (uint32_t)(c - g_conns) } };
@@ -4371,6 +4440,7 @@ static void *worker_loop(void *arg) {
             /* Узел не забирает ответы — отложить до EPOLLOUT (conn_node_backlog). */
             if (conn_node_backlog(c)) { c->rx_ready = 1; continue; }
             drain_conn(c, &tun);
+            if (c->used && c->rx_ready && !c->srv_closed) rx_dirty = 1;
         }
 
         /* Соединения, у которых данные уже лежат в буфере или у сокета, но читать было нельзя или нечем
@@ -4648,7 +4718,9 @@ static unsigned long stack_nofile_raise(void) {
 /* host_fd < 0 — устройство заводит и поднимает сам стек (stack_run); иначе это готовый TUN хоста
  * (stack_run_fd), и ни очередей, ни адреса, ни программы раздачи стек не трогает. */
 static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack_ready_fn ready, void *arg,
-                          int host_fd) {
+                          int host_fd, const struct stack_flow_extensions *extensions) {
+    if (extensions && (extensions->size < sizeof(*extensions) ||
+                       extensions->version != STACK_FLOW_EXT_VERSION)) return 1;
     const char *dev = o->device;
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     g_stats = getenv("STEER_TUN_STATS") != NULL;
@@ -4756,6 +4828,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
         /* Прежний путь: один поток читает устройство сам, читателя и колец нет. Ничем не отличается от
          * того, что было до R-146 (STEER_TUN_THREADS=1 и одноядерные). */
         workers[0].tun = q0;
+        workers[0].extensions = extensions;
         workers[0].id = 0;
         workers[0].rw = NULL;
     } else {
@@ -4787,6 +4860,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
                 w->tun.rx = NULL;           /* читает только читатель: у рабочих буфера склейки нет */
                 w->tun.rx_gso = 0;
             }
+            w->extensions = extensions;
             w->id = made;
             w->rw = rw;
             int failed = pthread_create(&tids[made], &at, worker_loop, w) != 0;
@@ -4889,7 +4963,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
 }
 
 int stack_run(const struct tun_out *o, const struct dialer *d, stack_ready_fn ready, void *arg) {
-    return stack_run_impl(o, d, ready, arg, -1);
+    return stack_run_ex(o, d, NULL, ready, arg);
 }
 
 int stack_run_fd(const struct tun_out *o, const struct dialer *d, int fd, stack_ready_fn ready, void *arg) {
@@ -4897,5 +4971,15 @@ int stack_run_fd(const struct tun_out *o, const struct dialer *d, int fd, stack_
         fprintf(stderr, LOG_W "%s: дескриптор устройства от хоста не задан (%d)\n", o->device, fd);
         return 1;
     }
-    return stack_run_impl(o, d, ready, arg, fd);
+    return stack_run_fd_ex(o, d, fd, NULL, ready, arg);
+}
+
+int stack_run_ex(const struct tun_out *o, const struct dialer *d,
+ const struct stack_flow_extensions *extensions, stack_ready_fn ready, void *arg) {
+ return stack_run_impl(o, d, ready, arg, -1, extensions);
+}
+int stack_run_fd_ex(const struct tun_out *o, const struct dialer *d, int fd,
+ const struct stack_flow_extensions *extensions, stack_ready_fn ready, void *arg) {
+ if (fd < 0) return 1;
+ return stack_run_impl(o, d, ready, arg, fd, extensions);
 }
