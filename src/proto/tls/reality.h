@@ -18,7 +18,7 @@ struct reality_cfg {
     const char *sni;   /* маскировочный домен: он же SNI, он же соль для authkey */
     const char *pbk;   /* публичный ключ сервера, base64url */
     const char *sid;   /* short id, hex; может быть пустым */
-    const char *fp;    /* отпечаток браузера — пока влияет только на набор расширений */
+    const char *fp;    /* профиль ClientHello: chrome, firefox, safari, random */
     /* Протокол для ALPN, или NULL — тогда расширения нет вовсе.
      *
      * NULL по умолчанию не из лени: Hello без ALPN проверен на живых узлах и работает, а

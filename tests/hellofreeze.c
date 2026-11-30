@@ -126,6 +126,50 @@ static void emit(const char *name, const unsigned char *b, size_t n) {
     printf("\";\n\n");
 }
 
+static unsigned hello_u16(const unsigned char *bytes) {
+    return (unsigned)bytes[0] << 8 | bytes[1];
+}
+
+static int profile_matches(const char *name, unsigned first_cipher,
+                           const unsigned *order, size_t norder) {
+    struct reality_cfg cfg = CFG_PQ;
+    cfg.fp = name;
+    unsigned char wire[4096];
+    size_t n = build_cfg(&cfg, "aes", wire, sizeof(wire));
+    if (n < 81) return 0;
+    size_t p = 44 + wire[43];
+    if (p + 4 > n) return 0;
+    unsigned suites = hello_u16(wire + p);
+    p += 2;
+    if (p + suites + 4 > n) return 0;
+    if (order[0] == 0x0a0a) {
+        if ((hello_u16(wire + p) & 0x0f0f) != 0x0a0a) return 0;
+        if (hello_u16(wire + p + 2) != first_cipher) return 0;
+    } else if (hello_u16(wire + p) != first_cipher) return 0;
+    p += suites;
+    if (wire[p++] != 1 || wire[p++] != 0) return 0;
+    if (p + 2 + hello_u16(wire + p) != n) return 0;
+    p += 2;
+    int hybrid = 0;
+    size_t i = 0;
+    while (p + 4 <= n) {
+        unsigned type = hello_u16(wire + p), length = hello_u16(wire + p + 2);
+        p += 4;
+        if (length > n - p || i == norder) return 0;
+        if ((type & 0x0f0f) == 0x0a0a && (type >> 8) == (type & 255)) type = 0x0a0a;
+        if (type != order[i++]) return 0;
+        if (type == 0x0033 && length >= 6) {
+            size_t share = p + 2;
+            if ((hello_u16(wire + share) & 0x0f0f) == 0x0a0a) share += 5;
+            hybrid = share + 4 + REALITY_MLKEM_SHARE <= p + length &&
+                hello_u16(wire + share) == REALITY_GROUP_MLKEM &&
+                hello_u16(wire + share + 2) == REALITY_MLKEM_SHARE;
+        }
+        p += length;
+    }
+    return p == n && i == norder && hybrid;
+}
+
 int main(int argc, char **argv) {
     unsigned char a[4096], c[4096];
     if (argc > 2 && !strcmp(argv[1], "--raw-pq")) {           /* для сверки с uTLS (tests/hello-diff.py) */
@@ -204,6 +248,22 @@ int main(int argc, char **argv) {
     } else {
         printf("%-62s ok\n", "порядок наборов шифров зависит от процессора");
     }
+    static const unsigned firefox[] = {
+        0, 0x17, 0xff01, 0xa, 0xb, 0x10, 5, 0x22, 0x12, 0x33, 0x2b, 0xd, 0x1c, 0x1b, 0xfe0d,
+    };
+    static const unsigned safari[] = {
+        0xa0a, 0, 0x17, 0xff01, 0xa, 0xb, 0x10, 5, 0xd, 0x12, 0x33, 0x2d, 0x2b, 0x1b, 0xa0a,
+    };
+    int firefox_ok = profile_matches("firefox", 0x1301, firefox, sizeof(firefox) / sizeof(*firefox));
+    int safari_ok = profile_matches("safari", 0x1302, safari, sizeof(safari) / sizeof(*safari));
+    struct reality_cfg cfg = CFG;
+    cfg.fp = "unknown";
+    size_t fallback = build_cfg(&cfg, "aes", c, sizeof(c));
+    int fallback_ok = fallback == an && !memcmp(a, c, an);
+    printf("Firefox ClientHello и гибридный key_share: %s\n", firefox_ok ? "ok" : "FAIL");
+    printf("Safari ClientHello и гибридный key_share: %s\n", safari_ok ? "ok" : "FAIL");
+    printf("Незнакомый fp сохраняет Chrome: %s\n", fallback_ok ? "ok" : "FAIL");
+    fails += !firefox_ok + !safari_ok + !fallback_ok;
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;
 }
