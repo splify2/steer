@@ -22,8 +22,21 @@ BLOCK = bytes(range(256)) * 128
 BLOCKS = 512
 
 
-def sample(pid):
+async def sample(pid, ctl):
     p = Path("/proc") / str(pid)
+    # control() reads a length-framed reply. The core may still own the
+    # accepted AF_UNIX fd between sending its last byte and close_control().
+    # No new control requests are issued during a sample. Wait passively for
+    # just the listener (SO_ACCEPTCON) at our private path; never discount an fd.
+    deadline = time.monotonic() + 2
+    while True:
+        rows = [line.split(maxsplit=7) for line in (p / "net/unix").read_text().splitlines()]
+        endpoints = [r for r in rows if len(r) == 8 and r[7] == str(ctl)]
+        if len(endpoints) == 1 and int(endpoints[0][3], 16) & 0x10000:
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(("control socket did not quiesce", pid, str(ctl), endpoints))
+        await asyncio.sleep(.005)
     fields = {s.split(":")[0]: int(s.split()[1]) for s in
               (p / "smaps_rollup").read_text().splitlines() if s.startswith(("Rss:", "Pss:"))}
     return dict(fd=len(list((p / "fd").iterdir())), **fields)
@@ -118,11 +131,11 @@ async def wait_budget(ctl, pid, fd, *, active=0, retained=1):
         code, st = control(ctl, "STATUS")
         assert code == 200
         if st["activeClients"] == active and st["retainedGenerations"] == retained:
-            snap = sample(pid)
+            snap = await sample(pid, ctl)
             if snap["fd"] == fd:
                 return snap
         await asyncio.sleep(.02)
-    raise AssertionError((f"expected active={active}, retained={retained}, fd={fd}", st, sample(pid)))
+    raise AssertionError((f"expected active={active}, retained={retained}, fd={fd}", st, await sample(pid, ctl)))
 
 
 async def sparse_refill(ctl, doc, pid, peers, target, echo, idle_fd):
@@ -132,12 +145,11 @@ async def sparse_refill(ctl, doc, pid, peers, target, echo, idle_fd):
         holes.update((63, 64))
     kept = [i for i in range(n) if i not in holes]
 
-    # Pin the refilled cohort to the old generation. Probe a peer before
-    # sampling so the APPLY control connection is no longer in the FD count.
+    # Pin the refilled cohort to the old generation and verify it still relays.
     rev, _ = timed(ctl, "APPLY", doc, 3)
     assert rev["revision"] == 4
     await exchange(peers[0], 0, 4)
-    full_fd = sample(pid)["fd"]
+    full_fd = (await sample(pid, ctl))["fd"]
     for i in holes:
         peers[i][1].close()
     await wait_budget(ctl, pid, full_fd - 2*len(holes), active=len(kept), retained=2)
@@ -181,7 +193,7 @@ def timed(ctl, *request):
 
 
 async def exercise(ctl, doc, pid, n, target, echo):
-    baseline = sample(pid)
+    baseline = await sample(pid, ctl)
     st, _ = timed(ctl, "STATUS")
     assert st["persistence"] and st["tcpClientLimit"] == n
     rev, idle_apply = timed(ctl, "APPLY", doc, 1)
@@ -201,8 +213,8 @@ async def exercise(ctl, doc, pid, n, target, echo):
             await excess(port)
         st, _ = timed(ctl, "STATUS")
         assert st["activeClients"] == n
-        peak = sample(pid)
-        assert peak["fd"] == baseline["fd"] + 2*n
+        peak = await sample(pid, ctl)
+        assert peak["fd"] == baseline["fd"] + 2*n, (baseline["fd"], n, peak["fd"])
 
         # A bounded producer on flow zero, upstream deliberately not reading.
         r, w = peers[0]
@@ -256,7 +268,7 @@ async def exercise(ctl, doc, pid, n, target, echo):
             st, ms = await asyncio.to_thread(timed, ctl, "STATUS")
             statuses.append(ms)
             assert st["generation"] == 3 and st["retainedGenerations"] == 2 and st["activeClients"] == n
-            pinned = sample(pid)
+            pinned = await sample(pid, ctl)
         finally:
             stop = True
             echo.resume_slow.set()
