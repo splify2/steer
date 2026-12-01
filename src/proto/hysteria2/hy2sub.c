@@ -532,6 +532,85 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     return node_check(n);
 }
 
+/* sing-box: import only settings whose semantics we can preserve. In particular,
+ * never turn a custom CA, pin or routed detour into an ordinary direct dial. */
+static int sb_fields(const struct js *j, int obj, const char *const *keys, size_t count) {
+    if (obj < 0 || j->t[obj].type != J_OBJ) return 0;
+    unsigned seen = 0;
+    int k = obj + 1;
+    for (int c = 0; c < j->t[obj].size; c++, k = j_next(j, k+1)) {
+        size_t n = (size_t)(j->t[k].end - j->t[k].start), i = 0;
+        while (i < count && (strlen(keys[i]) != n || memcmp(j->s+j->t[k].start, keys[i], n))) i++;
+        if (i == count || (seen & (1u << i))) return 0;
+        seen |= 1u << i;
+    }
+    return 1;
+}
+
+static int sb_uint(const struct js *j, int t, unsigned max, unsigned *out) {
+    if (t < 0 || j->t[t].type != J_PRIM) return -1;
+    unsigned v = 0;
+    for (int i = j->t[t].start; i < j->t[t].end; i++) {
+        unsigned d = (unsigned)(j->s[i] - '0');
+        if (d > 9 || v > (max - d) / 10) return -1;
+        v = v * 10 + d;
+    }
+    *out = v; return 0;
+}
+
+static int sb_bool(const struct js *j, int t) {
+    if (t < 0 || j->t[t].type != J_PRIM) return -1;
+    int n = j->t[t].end-j->t[t].start;
+    const char *v = j->s+j->t[t].start;
+    return n == 4 && !memcmp(v,"true",4) ? 1 : n == 5 && !memcmp(v,"false",5) ? 0 : -1;
+}
+
+static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
+    static const char *const keys[] = {"type","tag","server","server_port","password","tls","obfs","up_mbps","down_mbps"};
+    static const char *const tlskeys[] = {"enabled","server_name","insecure"};
+    static const char *const obkeys[] = {"type","password"};
+    char type[32];
+    if (j_get_str(j, ob, "type", type, sizeof type) || strcmp(type, "hysteria2")) return -1;
+    memset(n,0,sizeof *n);
+    n->hop_s = 30;
+    j_get_str(j, ob, "tag", n->name, sizeof n->name);
+    int tls = j_get(j, ob, "tls"), obfs = j_get(j, ob, "obfs");
+    if (!sb_fields(j,ob,keys,sizeof keys/sizeof *keys) ||
+        !sb_fields(j,tls,tlskeys,sizeof tlskeys/sizeof *tlskeys) || sb_bool(j,j_get(j,tls,"enabled")) != 1)
+        goto unsupported;
+    int insecure = j_get(j,tls,"insecure");
+    if (insecure >= 0) {
+        int v = sb_bool(j,insecure); if (v < 0) goto unsupported;
+        n->insecure = (uint8_t)v;
+    }
+    unsigned v;
+    if (sb_uint(j,j_get(j,ob,"server_port"),65535,&v) || !v) goto unsupported;
+    n->port = (uint16_t)v;
+    int host = j_get(j,ob,"server"), pw = j_get(j,ob,"password"), sni = j_get(j,tls,"server_name");
+    if (host < 0 || j->t[host].type != J_STR || pw < 0 || j->t[pw].type != J_STR ||
+        (sni >= 0 && j->t[sni].type != J_STR)) goto unsupported;
+    j_fld(j, ob,"server",n,n->host,sizeof n->host);
+    j_fld(j, ob,"password",n,n->auth,sizeof n->auth);
+    j_fld(j, tls,"server_name",n,n->sni,sizeof n->sni);
+    for (int down = 0; down < 2; down++) {
+        int t = j_get(j,ob,down ? "down_mbps" : "up_mbps");
+        if (t < 0) continue;
+        if (sb_uint(j,t,32000,&v)) goto unsupported;
+        if (down) n->down_bps = (uint64_t)v * 125000; else n->up_bps = (uint64_t)v * 125000;
+    }
+    if (obfs >= 0) {
+        if (!sb_fields(j,obfs,obkeys,sizeof obkeys/sizeof *obkeys) ||
+            j_get_str(j,obfs,"type",type,sizeof type) || strcmp(type,"salamander")) goto unsupported;
+        int t = j_get(j,obfs,"password"); if (t < 0 || j->t[t].type != J_STR) goto unsupported;
+        n->obfs = 1; j_fld(j,obfs,"password",n,n->obfs_pass,sizeof n->obfs_pass);
+    }
+    finish_name(n);
+    return node_check(n);
+unsupported:
+    snprintf(n->skip_reason,sizeof n->skip_reason,"sing-box: unsupported outbound or TLS options");
+    return 1;
+}
+
 /* ---- подписка -------------------------------------------------------------------------------- */
 
 static void skip_note(struct hy2_sub_stats *st, const struct hy2_node *n) {
@@ -549,14 +628,28 @@ static void skip_note(struct hy2_sub_stats *st, const struct hy2_node *n) {
     }
 }
 
-static void take(struct hy2_node *out, size_t max, size_t *cnt, struct hy2_node *n, int rc,
-                 struct hy2_sub_stats *st) {
-    if (rc == 0) { if (*cnt < max) out[(*cnt)++] = *n; }
-    else if (rc == 1) skip_note(st, n);
+struct node_list {
+    struct hy2_node *out;
+    size_t n, cap;
+    int grow, failed;
+};
+
+static void take(struct node_list *list, struct hy2_node *n, int rc, struct hy2_sub_stats *st) {
+    if (rc == 1) { skip_note(st, n); return; }
+    if (rc != 0 || list->failed) return;
+    if (list->n == list->cap) {
+        if (!list->grow) return;
+        size_t cap = list->cap ? list->cap * 2 : 4;
+        if (cap < list->cap || cap > SIZE_MAX / sizeof(*n)) { list->failed = 1; return; }
+        struct hy2_node *out = realloc(list->out, cap * sizeof(*n));
+        if (!out) { list->failed = 1; return; }
+        list->out = out;
+        list->cap = cap;
+    }
+    list->out[list->n++] = *n;
 }
 
-static void parse_xray_doc(const char *text, struct hy2_node *out, size_t max, size_t *cnt,
-                           struct hy2_sub_stats *st) {
+static void parse_json_doc(const char *text, struct node_list *list, struct hy2_sub_stats *st) {
     struct js j = { text, NULL, 0, 0 };
     const char *p = text, *e = text + strlen(text);
     if (j_value(&j, &p, e, 0) < 0) {
@@ -570,50 +663,41 @@ static void parse_xray_doc(const char *text, struct hy2_node *out, size_t max, s
         free(j.t);
         return;
     }
-    /* Корень — объект конфига (outbounds внутри), массив конфигов или массив outbound. Обходим
-     * оба уровня.
-     *
-     * ИМЯ — ИЗ remarks КОНФИГА, как у VLESS (xray_remarks и xray_name в src/proto/vless/sub.c): панель
-     * отдаёт клиенту Happ массив конфигов, у которых tag исходящего — одно слово «proxy», а различает
-     * их только remarks («🇳🇱 Амстердам 3»). По tag все узлы hysteria2 такой подписки назывались
-     * «proxy», и человек не находил в списке ни одного своего сервера. Второй и дальше узел hysteria2
-     * того же конфига получает номер в скобках; конфиг без remarks — прежнее имя из tag. Токены
-     * лежат в порядке документа, поэтому конфиг всегда встречается раньше своих исходящих. */
-    int cfg_end = -1;
-    char remarks[sizeof(((struct hy2_node *)0)->name)] = "";
-    size_t ord = 0;
-    for (int i = 0; i < j.n; i++) {
-        if (j.t[i].type != J_OBJ) continue;
-        int obs = j_get(&j, i, "outbounds");
-        if (obs >= 0 && j.t[obs].type == J_ARR) {
-            cfg_end = j_next(&j, i);
-            j_get_str(&j, i, "remarks", remarks, sizeof remarks);
-            utf8_trim(remarks);
-            ord = 0;
-            continue;
+    /* Root outbound, array of outbounds/configs, or an explicit outbounds
+     * array. Never import an inbound or an arbitrary nested object. */
+    int top_array = j.t[0].type == J_ARR;
+    int root = top_array ? 1 : 0;
+    for (int a = 0; a < (top_array ? j.t[0].size : 1); a++, root = j_next(&j, root)) {
+        int arr = j_get(&j, root, "outbounds");
+        if (arr >= 0 && j.t[arr].type != J_ARR) continue;
+        char remarks[sizeof(((struct hy2_node *)0)->name)] = "";
+        if (arr >= 0) j_get_str(&j,root,"remarks",remarks,sizeof remarks);
+        int i = arr >= 0 ? arr + 1 : root;
+        size_t ord = 0;
+        for (int k = 0; k < (arr >= 0 ? j.t[arr].size : 1); k++, i = j_next(&j,i)) {
+            struct hy2_node nd;
+            int rc = xray_outbound(&j,i,&nd);
+            if (rc < 0) rc = sb_outbound(&j,i,&nd);
+            if (rc < 0) continue;
+            if (remarks[0]) {
+                if (!ord) snprintf(nd.name,sizeof nd.name,"%s",remarks);
+                else snprintf(nd.name,sizeof nd.name,"%s (%zu)",remarks,ord+1);
+                utf8_trim(nd.name);
+            }
+            ord++;
+            take(list, &nd, rc, st);
         }
-        struct hy2_node nd;
-        int rc = xray_outbound(&j, i, &nd);
-        if (rc < 0) continue;
-        if (i < cfg_end && remarks[0]) {
-            if (ord == 0) snprintf(nd.name, sizeof nd.name, "%s", remarks);
-            else snprintf(nd.name, sizeof nd.name, "%s (%zu)", remarks, ord + 1);
-            utf8_trim(nd.name);
-        }
-        if (i < cfg_end) ord++;
-        take(out, max, cnt, &nd, rc, st);
     }
     free(j.t);
 }
 
-size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct hy2_sub_stats *st) {
+static void parse_sub(const char *text, struct node_list *list, struct hy2_sub_stats *st) {
     memset(st, 0, sizeof *st);
-    size_t cnt = 0;
     const char *s = text;
     while (isspace((unsigned char)*s)) s++;
     if (*s == '{' || *s == '[') {
-        parse_xray_doc(s, out, max, &cnt, st);
-        return cnt;
+        parse_json_doc(s, list, st);
+        return;
     }
     /* Список ссылок: разделители — перевод строки и пробел. */
     while (*s) {
@@ -631,7 +715,7 @@ size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct 
                 struct hy2_node nd;
                 int rc = hy2_parse_url(line, &nd);
                 if (rc < 0) { if (strstr(line, "://")) st->foreign++; }
-                else take(out, max, &cnt, &nd, rc, st);
+                else take(list, &nd, rc, st);
                 if (line != sbuf) free(line);
             } else if (strstr(s, "://") && strstr(s, "://") < e) {
                 st->foreign++;
@@ -639,7 +723,12 @@ size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct 
         }
         s = e;
     }
-    return cnt;
+}
+
+size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct hy2_sub_stats *st) {
+    struct node_list list = {.out=out, .cap=max};
+    parse_sub(text, &list, st);
+    return list.n;
 }
 
 /* base64 (обычный и URL-безопасный алфавиты, с набивкой и без). */
@@ -670,19 +759,24 @@ static size_t b64(const char *in, size_t n, char *out, size_t cap) {
 }
 
 const char *hy2_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n) {
-    (void)raw_n;
+    if (raw_n >= 3 && !memcmp(raw, "\xef\xbb\xbf", 3)) { raw += 3; raw_n -= 3; }
     if (strstr(raw, "://")) return raw;
     const char *s = raw;
     while (isspace((unsigned char)*s)) s++;
     if (*s == '{' || *s == '[') return raw;
-    size_t o = b64(raw, strlen(raw), dec, dec_n);
-    if (o && (strstr(dec, "://") || dec[0] == '{' || dec[0] == '[')) return dec;
+    size_t o = b64(raw, raw_n, dec, dec_n);
+    if (o) {
+        char *text = dec;
+        if (o >= 3 && !memcmp(text, "\xef\xbb\xbf", 3)) text += 3;
+        s = text;
+        while (isspace((unsigned char)*s)) s++;
+        if (strstr(text, "://") || *s == '{' || *s == '[') return text;
+    }
     return raw;
 }
 
 /* Подписка из файла целиком: буферы и массив узлов — в куче по размеру файла и числу узлов в нём
- * (как vless_load_sub). Мест под узлы — по числу «://» и объектов Xray («"protocol"») в тексте:
- * верхняя граница числа узлов. Потолок файла — 64 МиБ: защита от файла-не-подписки под этим
+ * (как vless_load_sub). Массив растёт только для пригодных узлов. Потолок файла — 64 МиБ: защита от файла-не-подписки под этим
  * именем, а не размер подписки (тысяча узлов — сотни килобайт). NULL — файл не открылся, слишком
  * велик или нет памяти; иначе массив (free), *cnt — пригодных узлов. */
 #define HY2_SUB_FILE_MAX ((size_t)64 << 20)
@@ -703,13 +797,15 @@ struct hy2_node *hy2_load_sub(const char *path, size_t *cnt, struct hy2_sub_stat
     raw[n] = '\0';
     dec[0] = '\0';
     const char *text = hy2_sub_text(raw, n, dec, sz + 16);
-    size_t hint = 1;
-    for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
-    for (const char *q = text; (q = strstr(q, "\"protocol\"")); q += 10) hint++;
-    struct hy2_node *nodes = calloc(hint, sizeof(*nodes));
+    /* Grow only for supported nodes. A mixed feed need not reserve one large
+     * hy2_node for every foreign URL (or every nested JSON type field). */
     struct hy2_sub_stats tmp;
-    if (nodes) *cnt = hy2_parse_sub(text, nodes, hint, st ? st : &tmp);
+    struct node_list list = {.grow=1};
+    parse_sub(text, &list, st ? st : &tmp);
+    if (list.failed) { free(list.out); list.out = NULL; }
+    else if (!list.out) list.out = calloc(1, sizeof(*list.out)); /* empty, not I/O failure */
+    else *cnt = list.n;
     free(raw);
     free(dec);
-    return nodes;
+    return list.out;
 }

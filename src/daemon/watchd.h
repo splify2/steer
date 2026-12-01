@@ -43,9 +43,11 @@ void watchd_enable(struct watchd *w, int on);
 void watchd_release(struct watchd *w);
 /* Спека в памяти демона сменилась (apply, reload, SIGHUP): внеочередной проход. */
 void watchd_spec_changed(struct watchd *w);
-/* Помощник выхода (--supervise) поднялся или упал: внеочередной проход, как по событию сети.
+/* Помощник изменил устройство/члена: внеочередной проход, как по событию сети.
  * NULL — сторожа нет, ничего. */
 void watchd_helper_changed(struct watchd *w);
+/* Confirmed helper health (up/down), not a topology change. */
+void watchd_helper_ready(struct watchd *w);
 /* Демон уходит: идущий проход прерывается (правило пробы снимается, команда оживления
  * убивается). */
 void watchd_stop(struct watchd *w);

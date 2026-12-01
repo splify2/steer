@@ -416,10 +416,9 @@ static void *nw_thread(void *arg) {
             retry = NW_RETRY_S;
             nw_down(why);
             fprintf(stderr, LOG_W2 "узел %s не отвечает: %s — проверяю узлы\n", cur->name, why);
-            due = nw_now_ms() + retry * 1000ull;
-            continue;
-        }
-        if (hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
+            /* Два отказа уже получены. Не ждать backoff и третьей пробы того же
+             * узла перед первой проверкой свободных кандидатов. */
+        } else if (hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
             up = 1;
             pthread_mutex_lock(&g_nw.mu);
             g_nw.streak = 0;
@@ -439,14 +438,21 @@ static void *nw_thread(void *arg) {
             struct pool_race pr = { .n = on, .ids = others, .probe = hy_race_probe, .arg = (void *)g_nw.nodes };
             int w = on ? pool_race_first(&pr, why, sizeof(why)) : -1;
             free(others);
+            if (hy2c_alive()) {
+                /* Пока проверяли запасной, рабочее соединение восстановилось. */
+                up = 1;
+                nw_up(1);
+                due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
+                continue;
+            }
             if (w >= 0) {
                 fprintf(stderr, LOG_W2 "узел %s не отвечает, а %s отвечает — выхожу, чтобы выбрать "
                                 "узел заново\n", cur->name, g_nw.nodes[w].name);
                 exit(0);
             }
         }
-        retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
         due = nw_now_ms() + retry * 1000ull;
+        retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
     }
     return NULL;
 }

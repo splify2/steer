@@ -2248,6 +2248,11 @@ static size_t conn_up_max(const struct conn *c) {
     return m > SOCK_READ_MAX ? SOCK_READ_MAX : m;
 }
 
+static size_t sock_up_chunk(const struct conn *c) {
+    size_t m = conn_up_max(c);
+    return m > UP_MAX ? m : SOCK_SEND_CHUNK;
+}
+
 /* Отправить узлу данные клиента. Форма — заголовок запроса, обёртки, упаковка транспорта —
  * дело дайлера (dialer_ops.send); итог — SEND_* (dialer.h). */
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
@@ -2300,7 +2305,7 @@ static int early_flush(struct conn *c) {
         size_t chunk = c->early_n - c->early_off;
         /* Запас под заголовок запроса и обёртку (у VLESS — кадр Vision): дайлер клеит их в один буфер
          * TUNNEL_BUF. У сокета клиента — порция под одну запись TLS (SOCK_SEND_CHUNK, см. sock_read). */
-        size_t lim = c->cfd1 ? SOCK_SEND_CHUNK : TUNNEL_BUF - 2048;
+        size_t lim = c->cfd1 ? sock_up_chunk(c) : UP_MAX;
         if (chunk > lim) chunk = lim;
         int sr = upstream_send(c, c->early + c->early_off, chunk);
         if (sr == SEND_AGAIN) return 1;
@@ -3697,8 +3702,7 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
     size_t got = 0;
     while (got < SOCK_READ_BUDGET && c->used && (c->carmed & CRD) && !c->early && !c->client_fin &&
            (!c->srv_closed || conn_halfclose(c))) {
-        size_t chunk = conn_up_max(c);
-        if (chunk > SOCK_SEND_CHUNK && chunk <= UP_MAX) chunk = SOCK_SEND_CHUNK;   /* больше UP_MAX — свой предел дайлера */
+        size_t chunk = sock_up_chunk(c);
         size_t cap = sizeof(buf);
         long room = conn_room(c);
         if (room >= 0 && (size_t)room < cap) cap = (size_t)room;

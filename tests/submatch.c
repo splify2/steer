@@ -1488,6 +1488,15 @@ int main(void) {
         n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/x\"},"
                                "\"wsSettings\":{\"path\":\"/w\"}}"), nodes, 4, &st);
         check("конфиг xhttp с чужим wsSettings: путь xhttp", "/x", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"network\":\"splithttp\",\"splithttpSettings\":{\"path\":\"/split\"}}"), nodes, 4, &st);
+        check("Xray splithttp: path", "/split", n ? nodes[0].path : "");
+        struct vless_node nd;
+        check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
+        check("link splithttp: transport", "xhttp", nd.type);
+        char dec[64];
+        const char bom[] = "\xef\xbb\xbf[]";
+        check("UTF-8 BOM", "[]", vless_sub_text(bom, sizeof(bom)-1, dec, sizeof dec));
+        check("base64 UTF-8 BOM", "[]", vless_sub_text("77u/W10=", 8, dec, sizeof dec));
 #undef XO
     }
     /* ---- ссылка: порт и границы имени --------------------------------------- */

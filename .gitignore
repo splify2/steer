@@ -178,3 +178,8 @@ build/pkmatch
 build/pmkindmatch
 build/foprobematch
 build/nldonematch
+
+build/vlessprobematch
+build/watchreadymatch
+build/hy2watchmatch
+build/ext-ci/

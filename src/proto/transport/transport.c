@@ -158,7 +158,11 @@ static int tcp_read(struct transport *t, unsigned char *d, size_t cap, size_t *g
     return tr_link_read(&t->link, d, cap, got);
 }
 
+/* Plain TCP writes directly to the live socket/outq, with no record framing. */
+static int tcp_big_write(const struct transport *t) { return t->link.plain; }
+
 const struct transport_ops tr_tcp = {
+    .big_write = tcp_big_write,
     .name = "tcp", .alpn = NULL, .zc = 1,
     .open = NULL, .write = tcp_write, .read = tcp_read, .moved = NULL, .close = NULL,
 };

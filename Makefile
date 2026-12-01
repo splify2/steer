@@ -929,6 +929,7 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
+	rm -f $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
@@ -979,3 +980,22 @@ policy-test: $(BUILD)/policy-test
 prototype-test: $(BUILD)/steer-prototype
 	python3 experimental/provider/prototype_test.py $(BUILD)/steer-prototype
 .PHONY: prototype-test
+
+.PHONY: vless-probe-stream-test
+test: vless-probe-stream-test
+vless-probe-stream-test: $(BUILD)/vlessprobematch
+	@$(BUILD)/vlessprobematch
+$(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll -o $@ $(filter %.c,$^)
+
+.PHONY: switch-ready-test
+switch-ready-test: $(BUILD)/watchreadymatch $(BUILD)/hy2watchmatch
+	@$(BUILD)/watchreadymatch && $(BUILD)/hy2watchmatch
+test: switch-ready-test
+$(BUILD)/watchreadymatch: tests/watchreadymatch.c src/daemon/watchd.c $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+$(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wildcard src/proto/hysteria2/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $< -lpthread

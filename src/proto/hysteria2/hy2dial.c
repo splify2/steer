@@ -74,6 +74,12 @@ static int h2_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     return hy2c_send(sess, d, n);
 }
 
+/* QUIC segments TCP stream writes; datagrams never use up_max. */
+static size_t h2_up_max(const void *ctx, void *sess) {
+    (void)ctx; (void)sess;
+    return TUNNEL_GATHER_MAX;
+}
+
 static long h2_room(const void *ctx, void *sess) {
     (void)ctx;
     return hy2c_room(sess);
@@ -142,6 +148,7 @@ const struct dialer_ops hy2_dialer = {
     .has_data = h2_has_data,
     .flow_open = h2_flow_open,
     .send = h2_send,
+    .up_max = h2_up_max,
     .room = h2_room,
     .dgram_frame = h2_dgram_frame,
     .dgram_max = UDP_DGRAM_ABS,

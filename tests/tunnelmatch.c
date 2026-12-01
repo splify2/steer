@@ -2000,6 +2000,17 @@ static void t_sock_chunks(void) {
           memcmp(g_sent, d, sizeof d) == 0,
           "порции узлу: packet-up без flow — 60000 байт одной отправкой, байт в байт");
 
+    /* Backpressure: the saved tail must use the same gather size once writable. */
+    g_send_rc = H2_EWINDOW;
+    cli_put(c, d, sizeof d);
+    cli_pump(c);
+    check(c->early_n == sizeof d, "большая запись: удержан весь хвост");
+    g_send_rc = 0;
+    calls = g_send_calls;
+    g_sent_n = 0;
+    check(!early_flush(c) && g_send_calls == calls + 1 && g_sent_n == sizeof d &&
+          !memcmp(g_sent, d, sizeof d), "большая запись: хвост одной отправкой без потери байтов");
+
     /* Транспорт без большой записи: порции SOCK_SEND_CHUNK. */
     g_big_write = 0;
     g_sent_n = 0;
