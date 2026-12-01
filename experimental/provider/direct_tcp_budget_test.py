@@ -155,6 +155,24 @@ async def sparse_refill(ctl, doc, pid, peers, target, echo, idle_fd):
     await asyncio.gather(*(exchange(peers[i], i, 7) for i in holes))
 
 
+async def close_before_route(ctl, pid, idle_fd):
+    # No relay traffic to wake the host: EOF and the handshake deadline must
+    # each schedule their own completion/cleanup before the slot is reusable.
+    _, early = await asyncio.open_connection("127.0.0.1", PORTS[0])
+    try:
+        reader, idle = await asyncio.open_connection("127.0.0.1", PORTS[1])
+        try:
+            await wait_budget(ctl, pid, idle_fd + 2, active=2)
+            early.close()
+            await wait_budget(ctl, pid, idle_fd + 1, active=1)
+            assert await asyncio.wait_for(reader.read(1), 8) == b""
+            await wait_budget(ctl, pid, idle_fd)
+        finally:
+            idle.close()
+    finally:
+        early.close()
+
+
 def timed(ctl, *request):
     start = time.monotonic_ns()
     code, body = control(ctl, *request)
@@ -256,6 +274,8 @@ async def exercise(ctl, doc, pid, n, target, echo):
         for _, writer in peers:
             writer.close()
     final = await wait_budget(ctl, pid, baseline["fd"])
+    if n > 32:
+        await close_before_route(ctl, pid, baseline["fd"])
     assert not echo.errors
     return dict(n=n, socks=n//2, vless=n//2, simultaneous_echo_before_after_refill=gates,
                 rejected_extra=2, traffic_rounds=rounds, blocked_after_bytes=blocked_bytes,

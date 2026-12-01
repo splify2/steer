@@ -1058,7 +1058,7 @@ LAB_LOOPBACK_SRC := experimental/provider/loopback_host.c experimental/provider/
     experimental/spec/spec.c $(YAML_SRC) src/lib/err.c src/lib/jsonw.c \
     ../steer-protocols/src/socks5/codec.c ../steer-protocols/src/vless/inbound.c
 LAB_LOOPBACK_HDR := experimental/provider/loopback_host.h experimental/provider/stream.h \
-    experimental/provider/client_slots.h \
+    experimental/provider/client_slots.h experimental/provider/client_ready.h \
     experimental/provider/buffers.h experimental/provider/operations.h experimental/provider/route_dial.h experimental/provider/resolver.h \
     experimental/provider/policy.h experimental/provider/policy_route.h experimental/provider/prototype_config.h experimental/provider/prototype_prepare.h \
     experimental/provider/prototype_store.h experimental/spec/spec.h src/daemon/loop.h \

@@ -24,6 +24,7 @@
 #include "prototype_store.h"
 #include "control_get.h"
 #include "client_slots.h"
+#include "client_ready.h"
 #ifdef STEER_PROTOTYPE_WG_NETNS
 #include "prototype_wg.h"
 #include "prototype_linked_wg.h"
@@ -218,7 +219,8 @@ struct host {
     struct loop_timer *work;
     struct client *clients;
     struct steer_client_slots slots;
-    unsigned client_limit, chunk, work_cursor;
+    struct steer_client_ready ready_clients;
+    unsigned client_limit, chunk;
     int stopping;
     int control_fd;
     char control_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -293,6 +295,21 @@ static void set_socks_admission(struct generation *g, int active)
     if (g) for (unsigned i = 0; i < LISTENERS; ++i)
         g->socks[i].admitting = active && g->socks[i].generation != 0;
 }
+/* Completion callbacks transfer ownership back but must return before advance
+ * releases the operation. Only expanded direct TCP uses indexed readiness;
+ * the original 32-slot pump also handles out-of-band UDP lifecycle events. */
+static void wake_client(struct client *c)
+{
+    struct host *h = c->host;
+    if (h->client_limit > CLIENTS) {
+        int can_close = c->phase == CLOSING && !c->release_failed &&
+            !c->route_pending && !c->directions[0].pending && !c->directions[1].pending;
+        if (!can_close && !c->route_completed &&
+            !c->directions[0].completed && !c->directions[1].completed) return;
+        steer_client_ready_mark(&h->ready_clients, (unsigned)(c - h->clients));
+    }
+    loop_timer_set(h->work, 0);
+}
 static void close_client(struct client *c)
 {
     if (!c->live || c->phase == CLOSING) return;
@@ -304,7 +321,7 @@ static void close_client(struct client *c)
     if (c->route_pending) c->route.operation.api->cancel(c->route.operation.handle);
     if (c->down.handle) c->down.api->close(c->down.handle);
     if (c->up.handle) c->up.api->close(c->up.handle);
-    loop_timer_set(c->host->work, 0);
+    wake_client(c);
 }
 static void deadline(struct loop *l, struct loop_timer *t, void *arg)
 {
@@ -318,13 +335,13 @@ static void done(void *arg, struct steer_pv1_error e,
      * must wait until the streamservice has returned from this callback. */
     d->buffer = buffer; d->error = e.code; d->bytes = bytes;
     d->completed = 1;
-    loop_timer_set(d->client->host->work, 0);
+    wake_client(d->client);
 }
 static void finish_done(void *arg, struct steer_pv1_error error)
 {
     struct direction *d = arg;
     d->error = error.code; d->bytes = 0; d->completed = 1;
-    loop_timer_set(d->client->host->work, 0);
+    wake_client(d->client);
 }
 static int submit(struct direction *d, struct steer_pv1_stream_ref stream,
                   int writing, uint32_t offset, uint32_t length)
@@ -400,7 +417,7 @@ static void route_done(void *arg, struct steer_pv1_error error,
         memcpy(c->bound.bytes, bound->address.data, bound->address.len);
     }
     if (c->phase == CLOSING && stream.handle) stream.api->close(stream.handle);
-    loop_timer_set(c->host->work, 0);
+    wake_client(c);
 }
 static uint8_t route_reply_code(uint32_t error, uint32_t failure)
 {
@@ -668,7 +685,11 @@ static void advance(struct client *c)
         if (c->socks) c->generation->socks_sessions--;
         else c->generation->references--;
         c->live = 0; c->host->live--;
-        steer_client_slot_return(&c->host->slots, (unsigned)(c - c->host->clients));
+        unsigned slot = (unsigned)(c - c->host->clients);
+        /* close_client may have marked this slot again inside advance. */
+        if (c->host->client_limit > CLIENTS)
+            steer_client_ready_clear(&c->host->ready_clients, slot);
+        steer_client_slot_return(&c->host->slots, slot);
     }
 }
 static void work(struct loop *l, struct loop_timer *t, void *arg)
@@ -678,18 +699,11 @@ static void work(struct loop *l, struct loop_timer *t, void *arg)
     if (h->client_limit == CLIENTS) {
         for (i = 0; i < CLIENTS; ++i) if (h->clients[i].live) advance(&h->clients[i]);
     } else {
-        /* Expanded TCP only. Bound callback work, rotate past the last served
-         * slot and let epoll deliver control/worker events between batches. */
-        unsigned advanced = 0;
-        for (i = 0; i < h->client_limit && h->live; ++i) {
-            struct client *c = &h->clients[h->work_cursor++];
-            if (h->work_cursor == h->client_limit) h->work_cursor = 0;
-            if (!c->live || !(c->route_completed || c->directions[0].completed ||
-                c->directions[1].completed || (c->phase == CLOSING && !c->release_failed &&
-                !c->route_pending && !c->directions[0].pending && !c->directions[1].pending))) continue;
-            advance(c);
-            if (++advanced == CLIENTS) { loop_timer_set(h->work, 0); break; }
-        }
+        /* Select before dispatch: re-marking from advance is for the next
+         * turn. No accept can reuse a slot in the middle of this callback. */
+        unsigned batch[CLIENTS];
+        unsigned count = steer_client_ready_batch(&h->ready_clients, batch, CLIENTS);
+        for (i = 0; i < count; ++i) advance(&h->clients[batch[i]]);
     }
 #ifdef STEER_PROTOTYPE_HY2
     int pending=reap_hy2_listeners(h);
@@ -710,6 +724,8 @@ static void work(struct loop *l, struct loop_timer *t, void *arg)
             loop_timer_set(h->work, 10); /* cancelled NSS still owns bounded job */
         } else loop_stop(l, 0);
     }
+    if (h->client_limit > CLIENTS && steer_client_ready_pending(&h->ready_clients))
+        loop_timer_set(h->work, 0);
 }
 static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
 {

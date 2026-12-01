@@ -13,6 +13,25 @@ struct steer_client_slots {
     unsigned nonempty;
 };
 
+/* Shared bitmap primitives: index < 64 * STEER_CLIENT_SLOT_WORDS;
+ * first_bit requires a nonzero mask. */
+static inline uint64_t steer_client_slot_bit(unsigned index)
+{
+    return UINT64_C(1) << (index % 64);
+}
+
+static inline unsigned steer_client_first_bit(uint64_t bits)
+{
+    return (unsigned)__builtin_ctzll(bits);
+}
+
+static inline void steer_client_slots_set_bit(struct steer_client_slots *s, unsigned index)
+{
+    unsigned w = index / 64;
+    s->words[w] |= steer_client_slot_bit(index);
+    s->nonempty |= 1u << w;
+}
+
 static inline int steer_client_slots_init(struct steer_client_slots *s, unsigned limit)
 {
     if (!limit || limit > 64u * STEER_CLIENT_SLOT_WORDS) return 0;
@@ -29,9 +48,9 @@ static inline int steer_client_slots_init(struct steer_client_slots *s, unsigned
 static inline int steer_client_slot_take(struct steer_client_slots *s)
 {
     if (!s->nonempty) return -1;
-    unsigned w = (unsigned)__builtin_ctz(s->nonempty);
+    unsigned w = steer_client_first_bit(s->nonempty);
     uint64_t bits = s->words[w];
-    unsigned bit = (unsigned)__builtin_ctzll(bits);
+    unsigned bit = steer_client_first_bit(bits);
     s->words[w] = bits & (bits - 1);
     if (!s->words[w]) s->nonempty &= ~(1u << w);
     return (int)(64 * w + bit);
@@ -40,8 +59,6 @@ static inline int steer_client_slot_take(struct steer_client_slots *s)
 /* Only for an index obtained from take, after its last callback and release. */
 static inline void steer_client_slot_return(struct steer_client_slots *s, unsigned index)
 {
-    unsigned w = index / 64;
-    s->words[w] |= UINT64_C(1) << (index % 64);
-    s->nonempty |= 1u << w;
+    steer_client_slots_set_bit(s, index);
 }
 #endif
