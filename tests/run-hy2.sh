@@ -606,14 +606,17 @@ stop_client
 # клиента: каждый байт делал круг стек → пара → поток → пара → стек (замер 2026-10-11: скачивание одним
 # потоком 5,58 с процессора на ГиБ против 3,27 у sing-box). Теперь сокет QUIC стоит в epoll рабочего, а
 # потоки клиента ложатся прямо в сессию стека. Проверяется устройство, а не скорость: задач у процесса —
-# читатель/главный, NW рабочих и поток состояния, и их число не растёт с соединениями клиента (установщики
-# и мультиплексор не заводятся); пар сокетов unix у процесса нет вовсе; у соединения клиента — только его
+# главная, NW рабочих, состояние и снимок Fake-IP (включён TCP-порт). Разовый geo-запрос может ещё идти.
+# Соединения клиента не заводят новых задач; пар сокетов unix у процесса нет вовсе; у соединения — только его
 # сокет (R-152), и после закрытия соединений дескрипторов снова столько же, сколько в покое.
 echo "10. устройство: QUIC в цикле рабочего"
 start_server "" || exit 1
 write_sub "$URI#loop"
-start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; }
-tasks() { ls "/proc/$CLI_PID/task" 2>/dev/null | wc -l; }
+start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; exit 1; }
+# start_client ждёт только первую авторизацию. Снимаем базу после запуска всех рабочих и их QUIC-сокетов.
+for _ in $(seq 40); do [ "$(auths)" -ge "$NW" ] && break; sleep 0.1; done
+[ "$(auths)" -ge "$NW" ] || { echo "  не все рабочие прошли авторизацию"; exit 1; }
+tasks() { LC_ALL=C ls -1 "/proc/$CLI_PID/task"; }
 fds() { ls "/proc/$CLI_PID/fd" 2>/dev/null | wc -l; }
 # Сокеты unix процесса: их номера (inode) в /proc/net/unix сетевого пространства клиента.
 unix_socks() {
@@ -621,8 +624,10 @@ unix_socks() {
     [ -n "$_ino" ] || { echo 0; return; }
     nsc cat /proc/net/unix | awk -v list="$_ino" 'BEGIN { n = split(list, a, "\n"); for (i = 1; i <= n; i++) w[a[i]] = 1 } NR > 1 && ($7 in w) { c++ } END { print c + 0 }'
 }
-idle_tasks="$(tasks)"; idle_fds="$(fds)"
-check "в покое: задач $((NW + 2)) (главная, $NW рабочих, поток состояния)" "$((NW + 2))" "$idle_tasks"
+tasks > "$WORK/tids.idle" || exit 1
+base_tasks=$((NW + 3)); idle_tasks="$(wc -l < "$WORK/tids.idle")"; idle_fds="$(fds)"
+[ "$idle_tasks" -ge "$base_tasks" ] && [ "$idle_tasks" -le $((base_tasks + 1)) ] && r=ok || r="задач $idle_tasks"
+check "в покое: $base_tasks постоянных задач и не более одного geo-запроса (всего $idle_tasks)" "ok" "$r"
 check "  пар сокетов unix нет" "0" "$(unix_socks)"
 # Двадцать соединений клиента к цели разом, медленно — чтобы они все были открыты на момент замера.
 # Прямым `ip netns exec`, а не через nsc: у функции в фоне $! — подоболочка, а не curl.
@@ -632,7 +637,11 @@ for i in $(seq 20); do
     SLOW_PIDS="$SLOW_PIDS $!"
 done
 sleep 4
-check "20 соединений клиента: задач столько же ($((NW + 2)))" "$((NW + 2))" "$(tasks)"
+tasks > "$WORK/tids.load" || exit 1
+load_tasks="$(wc -l < "$WORK/tids.load")"
+new_tids="$(LC_ALL=C comm -13 "$WORK/tids.idle" "$WORK/tids.load")" || exit 1
+[ "$load_tasks" -ge "$base_tasks" ] && [ -z "$new_tids" ] && r=ok || r="задач $load_tasks; новые TID: $new_tids"
+check "20 соединений клиента не создают новых задач (было $idle_tasks, стало $load_tasks)" "ok" "$r"
 check "  пар сокетов unix нет" "0" "$(unix_socks)"
 # TCP клиента завершает ядро и отдаёт модулю сокетом (R-152): у каждого открытого соединения — ровно его
 # сокет, и больше ничего (потоки QUIC дескрипторов не заводят). После закрытия соединений — снова покой:
