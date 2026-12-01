@@ -264,6 +264,7 @@ $CC -O1 -g -w $STEER_INC -o "$BUILD/vencprobe" tests/vencprobe.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
 	src/proto/tls/reality.c src/proto/tls/h2.c src/tunnel/tun.c src/tunnel/rtx.c src/proto/vless/sub.c src/proto/vless/sublink.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
+python3 tests/vless-probe-ready.py "$BUILD/vencprobe"
 BUILD="$BUILD" sh tests/venc.sh
 
 # xudpprobe + xudp.sh — UDP к vision-записи (Mux.Cool и XUDP поверх Vision) против настоящих серверов:
