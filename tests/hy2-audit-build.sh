@@ -17,7 +17,7 @@ find src -type d -print | sed 's|.*|"-I&"|' > "$OUT/includes.rsp"
 NGFLAGS=$(cat "$NGLIB.cflags")
 WFLAGS=$(cat "$WLIB.cflags")
 FLAGS='-O1 -g -std=c11 -Wall -Wextra -Werror'
-if [ "${SANITIZE:-0}" = 1 ]; then FLAGS="$FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"; fi
+if [ "${SANITIZE:-0}" = 1 ]; then FLAGS="$FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"; fi
 # shellcheck disable=SC2086
 $CC $FLAGS -Isrc/proto/hysteria2 tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c \
     -pthread -Wl,--wrap=malloc,--wrap=calloc -o "$OUT/hy2rasmbudget"
