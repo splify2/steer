@@ -409,7 +409,8 @@ static void *nw_thread(void *arg) {
              * прибавили бы, а узлу — лишнее соединение каждую минуту. Проба — когда соединения
              * нет или узел замолчал. */
             int first = g_nw.initial;
-            int ok = hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0;
+            int ok = hy2c_alive() || (first ? hy2_probe_initial(cur, NW_TIMEOUT_S, why, sizeof(why))
+                                            : hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs)) == 0;
             /* Пока отдельная проба ждала ответа, рабочий мог уже пройти авторизацию. */
             if (!ok && first) ok = hy2c_alive();
             if (!ok && ++fails < 2) { due = nw_now_ms() + NW_CONFIRM_S * 1000ull; continue; }

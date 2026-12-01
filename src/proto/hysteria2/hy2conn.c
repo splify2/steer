@@ -520,7 +520,8 @@ static void p_closed(void *u, int reason, const char *why) {
     if (p->stage != 2) p->stage = -1;
 }
 
-int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms) {
+static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms,
+                 int initial_watch) {
     char ip[64];
     if (resolve_ip(n, ip, sizeof ip) != 0) {
         snprintf(why, why_n, "адрес узла %s не разрешился", n->host);
@@ -546,6 +547,12 @@ int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, 
     uint64_t t0 = mono_ms(), lim = t0 + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
     int ret = -1;
     while (!pr->closed && pr->stage >= 0 && pr->stage != 2) {
+        /* Только начальная проверка текущего узла. Перебор и замер handshake
+         * других узлов должны получить собственный ответ на /auth. */
+        if (initial_watch && n == g_node && hy2c_alive()) {
+            ret = 0;
+            break;
+        }
         uint64_t t = mono_ms();
         if (t >= lim) { snprintf(pr->why, sizeof pr->why, "узел не ответил за %d с", timeout_s); break; }
         if (qc_run(pr->q, (int)(lim - t > 200 ? 200 : lim - t)) == QC_ECLOSED) break;
@@ -553,15 +560,22 @@ int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, 
     if (pr->stage == 2) {
         ret = 0;
         if (hs_ms) *hs_ms = (int)(mono_ms() - t0);
-        why[0] = '\0';
-    } else {
-        snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
     }
+    if (!ret) why[0] = '\0';
+    else snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
     if (!pr->closed) qc_close(pr->q, 0x100);
     qc_free(pr->q);
     hy2_gecko_free(&ob.gk);
     free(pr);
     return ret;
+}
+
+int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms) {
+    return probe(n, timeout_s, why, why_n, hs_ms, 0);
+}
+
+int hy2_probe_initial(const struct hy2_node *n, int timeout_s, char *why, size_t why_n) {
+    return probe(n, timeout_s, why, why_n, NULL, 1);
 }
 
 /* ---- таблицы потоков --------------------------------------------------------------------------- */
@@ -1113,6 +1127,7 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n) {
     h->st.hs_ms = (uint32_t)(now_ms() - h->hs_start_ms);
     h->st.err[0] = '\0';
     pthread_mutex_unlock(&g_mu);
+    hy2_watch_seen(0); /* Если первая проба уже вернулась с отказом, не ждём паузу подтверждения. */
     char who[24] = "";
     if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
     fprintf(stderr, LOG_I2 "hysteria2: узел %s принял авторизацию за %u мс (%s%s%s%s)%s\n",

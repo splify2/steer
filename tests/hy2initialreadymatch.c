@@ -30,6 +30,11 @@ static void at(char c) { assert(get(step[0]) == c); }
 static void answer(int yes) { put(reply[1], yes ? 'Y' : 'N'); }
 
 int hy2c_alive(void) { return ask('A'); }
+int hy2_probe_initial(const struct hy2_node *n, int secs, char *why, size_t cap) {
+    assert(n == &node && secs > 0);
+    snprintf(why, cap, "no auth");
+    return ask('F') ? 0 : -1;
+}
 int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs) {
     assert(n == &node && secs > 0);
     *hs = 1;
@@ -74,7 +79,7 @@ static void expect_events(const char *want) {
 static void kick(void) { for (int i = 0; i < 3; i++) hy2_watch_seen(-1); }
 static void miss(void) { at('A'); answer(0); at('P'); answer(0); }
 
-enum scenario { COLD_PROBE, COLD_WORKER, COLD_DOWN, CHECKED, NO_WATCHER };
+enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, NO_WATCHER };
 static void run(enum scenario scenario) {
     alarm(5); /* A blocked ready or a lost signal fails the fixture. */
     assert(pipe(step) == 0 && pipe(reply) == 0 && pipe2(events, O_NONBLOCK) == 0);
@@ -92,14 +97,16 @@ static void run(enum scenario scenario) {
         at('I'); /* No extra probe on startup. */
     } else {
         at('A'); answer(0);
-        at('P'); expect_events(""); /* ready returned, auth still held. */
+        at('F'); expect_events(""); /* Initial path only; auth still held. */
         answer(0);
         at('A'); answer(scenario == COLD_WORKER); /* Worker authenticated during the probe? */
         if (scenario != COLD_WORKER) {
             at('C'); expect_events(""); /* One failure is not down. */
-            hy2_watch_seen(0);          /* Flow evidence wakes a recheck, not an up. */
-            at('A'); expect_events(""); answer(0);
-            at('P'); expect_events(""); answer(scenario == COLD_PROBE);
+            hy2_watch_seen(0); /* Auth or flow evidence wakes a recheck, not an up. */
+            at('A'); expect_events(""); answer(scenario == COLD_CONFIRM);
+            if (scenario != COLD_CONFIRM) {
+                at('F'); expect_events(""); answer(scenario == COLD_PROBE);
+            }
             if (scenario == COLD_DOWN) {
                 at('A'); answer(0);
                 at('P'); expect_events(down); answer(1); /* First up is a recovery. */
