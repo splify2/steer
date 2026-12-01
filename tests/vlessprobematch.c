@@ -12,7 +12,8 @@
 struct event { int at, end; };
 static const struct event *events;
 static int ms, start, part, opens, closes, live;
-static const unsigned char response[] = {0, 2, 0x0a, 0, 'H'};
+static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
+static int vision;
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
     assert(clk == CLOCK_MONOTONIC);
@@ -72,6 +73,7 @@ const char *transport_strerror(int rc) { (void)rc; return "transport"; }
 
 static int run(const char *name, const struct event *seq, int expected, int attempts, int elapsed) {
     struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
+    if (vision) strcpy(node.flow, "xtls-rprx-vision");
     int ttfb;
     char why[128];
     ms = opens = closes = 0;
@@ -86,13 +88,27 @@ static int run(const char *name, const struct event *seq, int expected, int atte
 int main(void) {
     const struct event whole[] = {{73, 5}, {73, -1}};
     const struct event split[] = {{73, 1}, {300, 3}, {600, 5}, {600, -1}};
+    const struct event header_only[] = {{73, 4}, {300, -1}};
+    const struct event delayed_payload[] = {{73, 4}, {880, 5}, {880, -1}};
     const struct event eof[] = {{73, 1}, {300, -1}};
     /* Последний кусок позже срока от запроса, но раньше срока от первого байта. */
     const struct event late[] = {{73, 1}, {1020, 5}, {1020, -1}};
     int fail = run("whole", whole, 0, 1, 73);
     fail |= run("split", split, 0, 1, 600);
     /* Штатная повторная цель получает собственное соединение и бюджет. */
+    fail |= run("header only", header_only, TR_ECLOSED, 2, 600);
+    fail |= run("delayed payload", delayed_payload, 0, 1, 880);
     fail |= run("eof", eof, TR_ECLOSED, 2, 600);
     fail |= run("timeout", late, TR_EIO, 2, 2000);
+    /* VLESS header, first Vision frame (UUID + CONTINUE, zero data, two
+     * padding bytes), then an END frame carrying one actual byte. */
+    const unsigned char framed[] = {0,0, 0,0,0,0,0,0,0x40,0,0x80,0,0,0,0,0,0,1,
+                                    0,0,0,0,2,0,0, 1,0,1,0,0,'H'};
+    memcpy(response, framed, sizeof framed);
+    vision = 1;
+    const struct event padded[] = {{73, 25}, {870, sizeof framed}, {870, -1}};
+    const struct event padding_only[] = {{73, 25}, {400, -1}};
+    fail |= run("Vision padding then payload", padded, 0, 1, 870);
+    fail |= run("Vision padding only", padding_only, TR_ECLOSED, 2, 800);
     return fail;
 }

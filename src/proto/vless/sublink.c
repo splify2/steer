@@ -777,6 +777,7 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
         /* Те же вторые имена, что у конфига Xray (sub.c): raw — каноническое имя tcp с Xray 24.9.30,
          * websocket — ws. Без этого ссылка с type=raw отсеивалась «транспорт raw не поддержан». */
         if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
+        else if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
         else if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
     }
     else if (klen == 8 && !strncmp(k, "security", 8)) SL_SET(n, security, v, vlen);

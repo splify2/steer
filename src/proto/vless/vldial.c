@@ -786,8 +786,8 @@ static long vl_room(const void *ctx, void *sess) {
     return r > 0 ? r : 0;
 }
 
-/* Сколько байт клиента собирать в одну отправку (dialer_ops.up_max). Больше обычного — только у
- * xhttp packet-up, который режет запись на POST сам (transport_big_write), и только когда vl_send
+/* Сколько байт клиента собирать в одну отправку (dialer_ops.up_max). Больше обычного — у plain TCP и
+ * xhttp packet-up (transport_big_write), и только когда vl_send
  * ничего не клеит к данным: заголовок запроса уже ушёл (иначе он и данные копируются в out, а это
  * TUNNEL_BUF) и у узла нет flow. Vision кладёт перед данными кадр с набивкой и держит их в одной
  * записи — у него потолок прежний; узел xhttp с flow отсеивается ещё при разборе ссылки, а это

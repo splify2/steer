@@ -399,7 +399,7 @@ void transport_live(struct transport *t);
 size_t transport_out_pending(const struct transport *t);
 int transport_out_flush(struct transport *t);
 /* Принимает ли запись ЛЮБОЙ длины одним вызовом, без своих ограничений на неё и без лишней копии
- * на стороне вызывающего (packet-up: запись режется на POST сама). 1 — да; у stream-up и
+ * на стороне вызывающего (plain TCP либо packet-up, который режет запись на POST сам). 1 — да; у stream-up и
  * stream-one запись упирается в окно одного потока и кадры, у остальных — в запись TLS, и стек
  * собирает для них не больше TUNNEL_BUF. Шифрование VLESS (enc) переупаковывает записи — для него 0. */
 int transport_big_write(const struct transport *t);

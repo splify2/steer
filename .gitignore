@@ -55,6 +55,9 @@ build/fwmatch
 build/obfsmatch
 build/visionmatch
 build/vlessprobematch
+build/watchreadymatch
+build/hy2watchmatch
+build/ext-ci/
 build/tlsprobematch
 build/specmatch-ext
 build/awgmatch

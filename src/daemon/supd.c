@@ -234,7 +234,7 @@ static void emit_state(struct supd *s, const struct helper *h, const char *ev, c
 static void wake_watch(struct supd *s, const struct helper *h) {
     if (!s->d->watch || !s->d->have || h->service) return;
     const struct output *o = out_by_name(s->d->sp, h->name);
-    if (o && out_engine_managed(o)) watchd_helper_changed(s->d->watch);
+    if (o && out_engine_managed(o)) watchd_helper_ready(s->d->watch);
 }
 
 /* up с устройством (поле dev, evline.h): помощник выхода поднял TUN — привязать к нему маршрут

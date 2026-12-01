@@ -373,6 +373,7 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
             sj_str(j, n->type, sizeof(n->type));
             /* raw — каноническое имя tcp у Xray с 24.9.30; панели пишут его всё чаще. */
             if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
+            if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
             /* websocket — второе имя ws у Xray (infra/conf: case "ws", "websocket"). */
             if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
         }
@@ -1528,13 +1529,14 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
  *
  * Возвращает raw или dec; ни то, ни другое не освобождается — буферы вызывающего. */
 const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n) {
+    if (raw_n >= 3 && !memcmp(raw, "\xef\xbb\xbf", 3)) { raw += 3; raw_n -= 3; }
     const char *p = raw;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     if (*p == '[' || *p == '{') return raw;
     if (looks_clash(p)) return raw;
     if (strstr(raw, "://")) return raw;
-    b64_decode(raw, raw_n, dec, dec_n);
-    return dec;
+    size_t n = b64_decode(raw, raw_n, dec, dec_n);
+    return n >= 3 && !memcmp(dec, "\xef\xbb\xbf", 3) ? dec + 3 : dec;
 }
 
 /* Подписка из файла целиком: буферы и массив узлов — в куче по размеру файла и числу узлов в нём.

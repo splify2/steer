@@ -912,7 +912,7 @@ clean:
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
-	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch out
+	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
 
 $(BUILD)/hy2rasmbudget: tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h
 	@mkdir -p $(BUILD)
@@ -969,3 +969,14 @@ dns-prepare-fault-test: $(BUILD)/dns-prepare-fault/steer
 	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_prepare_fault_test.py --binary "$(abspath $(BUILD)/dns-prepare-fault/steer)"'
 plugin-reopen-test:
 	sh tests/pluginmgr-reopen.sh
+
+.PHONY: switch-ready-test
+switch-ready-test: $(BUILD)/watchreadymatch $(BUILD)/hy2watchmatch
+	@$(BUILD)/watchreadymatch && $(BUILD)/hy2watchmatch
+test: switch-ready-test
+$(BUILD)/watchreadymatch: tests/watchreadymatch.c src/daemon/watchd.c $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+$(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wildcard src/proto/hysteria2/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $< -lpthread

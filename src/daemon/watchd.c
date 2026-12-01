@@ -89,8 +89,8 @@
  * здоровья помощника в памяти (fostate.h), — а не из файлов probe-* и xsteer-*.json, которые
  * помощники с трубой событий и не пишут; обфускатор выхода interface оживляется перезапуском в
  * супервизоре демона (supd_restart), а не сигналом экземпляру procd через ubus. Смена состояния
- * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход через
- * WATCH_SETTLE_S, как событие сети: упавший туннель не ждёт периода. Клиент vless, следящий за
+ * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход без ожидания
+ * стабилизации сети: упавший туннель не ждёт периода. Клиент vless, следящий за
  * узлом сам (up с watch), говорит down и о потерянном узле — и выход уходит в отказ или группа на
  * другого члена тем же проходом, без пробы TCP (fostate.h). Без --supervise источник — прежние
  * файлы.
@@ -310,6 +310,9 @@ struct wev {
     char out[48], from[48], to[48], why[24], of[16], member[48];
     char *alive;                  /* имена живых членов через запятую — в куче, любой длины */
 };
+
+/* Keep a confirmed helper/latency event when netlink also asks for a follow-up. */
+enum { WATCH_PENDING_SETTLE = 1, WATCH_PENDING_READY = 2 };
 
 struct watchd {
     struct steerd *d;
@@ -563,7 +566,7 @@ static void watchd_nl(struct loop *l, int fd, uint32_t ev, void *arg) {
      * выбрасывается; чужое — настоящее, и после прохода нужен ещё один (шапка, «СОБЫТИЯ ВО
      * ВРЕМЯ ПРОХОДА»). На телефоне сторож интерфейсы не трогает — там настоящее любое. */
     if (w->run) {
-        if (!plat()->netifd || w->foreign) w->pending = 1;
+        if (!plat()->netifd || w->foreign) w->pending |= WATCH_PENDING_SETTLE;
         w->foreign = 0;
         return;
     }
@@ -577,12 +580,33 @@ void watchd_spec_changed(struct watchd *w) {
      * РАЗДАЧИ»). Только при открытом сокете: без него событий и не будет. */
     if (w->nl >= 0) watchd_lan_seed(w);
     if (watchd_dormant(w)) return;
-    if (w->run) w->pending = 1;
+    if (w->run) w->pending |= WATCH_PENDING_SETTLE;
     else watchd_settle(w);
 }
 
 void watchd_helper_changed(struct watchd *w) {
     watchd_spec_changed(w);
+}
+
+/* No topology debounce for a confirmed result. A running pass owns its spec
+ * and probes: never abort it; coalesce one immediate pass after completion. */
+void watchd_helper_ready(struct watchd *w) {
+    if (!w || watchd_dormant(w)) return;
+    if (w->run) { w->pending |= WATCH_PENDING_READY; return; }
+    w->eventful = 1;
+    w->settling = 1;
+    loop_timer_set(w->tm, 0);
+}
+
+static void watchd_schedule_next(struct watchd *w) {
+    if (w->pending) {
+        int ready = w->pending & WATCH_PENDING_READY;
+        w->pending = 0;
+        if (ready) watchd_helper_ready(w);
+        else watchd_settle(w);
+    } else {
+        watchd_period(w);
+    }
 }
 
 /* ---- проход ------------------------------------------------------------------------------ */
@@ -696,16 +720,11 @@ static void watchd_after(struct watchd *w) {
      * интерфейс не мгновенно), — повод пройти ещё раз и вернуть выход. */
     if (plat()->netifd) {
         watchd_drain(w);
-        if (w->foreign) w->pending = 1;
+        if (w->foreign) w->pending |= WATCH_PENDING_SETTLE;
     }
     w->foreign = 0;
     w->rev_n = 0;
-    if (w->pending) {
-        w->pending = 0;
-        watchd_settle(w);
-    } else {
-        watchd_period(w);
-    }
+    watchd_schedule_next(w);
 }
 
 /* Итог FO_PASS_REVIVE — член группы v2 молчал, и его оживление отложено (fo_pass_defer_revive):
@@ -714,7 +733,7 @@ static void watchd_pass_done(void *arg, int res) {
     struct watchd *w = arg;
     if (res & FO_PASS_REVIVE) {
         w->revive_next = 1;
-        w->pending = 1;
+        w->pending |= WATCH_PENDING_SETTLE;
     }
     if (res & FO_PASS_RETRY) w->retry = 1;
     watchd_after(w);
@@ -817,9 +836,7 @@ static void watchd_lat_kick(void *arg, const char *group) {
     if (watchd_dormant(w)) return;
     fprintf(stderr, "steer[info] watch: %s: по замеру быстрее другой член — внеочередной проход\n",
             group);
-    if (w->run) { w->pending = 1; return; }
-    w->settling = 1;
-    loop_timer_set(w->tm, 0);
+    watchd_helper_ready(w);
 }
 
 static void watchd_pass_start(struct watchd *w) {

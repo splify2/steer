@@ -397,6 +397,22 @@ static void test_sub(void) {
     n = hy2_parse_sub(js2, nodes, 8, &st);
     CHECK(n == 1 && nodes[0].obfs == 2 && nodes[0].gecko_min == 600 && nodes[0].gecko_max == 1100);
 
+    const char *sb = "{\"inbounds\":[{\"type\":\"hysteria2\",\"password\":\"ignored\"}],\"outbounds\":["
+        "{\"type\":\"hysteria2\",\"server\":\"a.example\",\"server_port\":443,\"password\":\"p\","
+        "\"tls\":{\"enabled\":true,\"server_name\":\"s.example\"},\"up_mbps\":12,\"down_mbps\":50,"
+        "\"obfs\":{\"type\":\"salamander\",\"password\":\"salt\"}},"
+        "{\"type\":\"hysteria2\",\"tls\":{\"enabled\":true,\"insecure\":true,\"certificate_path\":\"custom.pem\"}},"
+        "{\"type\":\"hysteria2\",\"detour\":\"underlay\"},"
+        "{\"type\":\"hysteria2\",\"server\":\"b.example\",\"server_port\":8443,\"password\":\"p2\",\"tls\":{\"enabled\":true,\"insecure\":true}}]}";
+    n = hy2_parse_sub(sb, nodes, 8, &st);
+    CHECK(n == 2 && st.skipped == 2 && !strcmp(nodes[0].sni,"s.example") && !nodes[0].insecure);
+    CHECK(nodes[0].up_bps == 1500000 && nodes[0].down_bps == 6250000 && nodes[0].obfs == 1);
+    CHECK(nodes[1].insecure && nodes[1].port == 8443 && !strcmp(nodes[1].auth,"p2"));
+    char bomdec[128];
+    const char bomurl[] = "\xef\xbb\xbfhy2://p@h:443/";
+    CHECK(hy2_parse_sub(hy2_sub_text(bomurl, sizeof(bomurl)-1, bomdec, sizeof bomdec), nodes, 8, &st) == 1);
+    const char b64json[] = "77u/ICB7fQ==";  /* BOM + two spaces + {} */
+    CHECK(!strcmp(hy2_sub_text(b64json, sizeof(b64json)-1, bomdec, sizeof bomdec), "  {}"));
     /* Тело подписки в base64 разворачивается. */
     char dec[1024];
     const char *b64 = "aHlzdGVyaWEyOi8vcHdAaC5leGFtcGxlOjQ0My8/c25pPWguZXhhbXBsZSNuYW1l";

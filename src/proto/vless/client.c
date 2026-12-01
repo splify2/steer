@@ -48,8 +48,8 @@ static int64_t now_ms(void) {
  * признали и мы разговариваем с настоящим сайтом: соединение при этом рабочее, страница
  * откроется, и без этой проверки узел выглядел бы полностью здоровым.
  *
- * Обращаемся к чужому адресу и ждём хоть какой-то ответ: цель не проверить интернет, а
- * получить от СЕРВЕРА подтверждение, что он понял запрос VLESS. Побочно это и есть
+ * Обращаемся к чужому адресу и ждём хоть какой-то ответ: признания запроса сервером мало:
+ * за заголовком должны прийти данные от цели. Побочно это и есть
  * измерение задержки — тот же путь, по которому пойдёт настоящий трафик. */
 
 /* КУДА ПРОСИТЬСЯ — ДВА АДРЕСА, А НЕ ОДИН, И ЭТО НЕ ПЕРЕСТРАХОВКА.
@@ -156,8 +156,8 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * совпадал), брал следующие 5 байт как команду и длины — а там была версия VLESS и
      * начало UUID из заголовка. Длины выходили бессмысленные, и сервер закрывал
      * соединение: read возвращал -11, то есть выглядело как отказ по ключу. */
+    struct vision vis;
     if (node->flow[0]) {
-        struct vision vis;
         vless_uuid_parse(node->uuid, uuid);
         vision_init(&vis, uuid);
         static __thread unsigned char framed[8192];
@@ -213,7 +213,23 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
             received += got;
             size_t skip;
             pr = vless_response_feed(&response, buf, got, &skip);
-            if (pr != VLESS_EAGAIN) break;
+            if (pr == VLESS_EPROTO) break;
+            /* Заголовок подтверждает только VLESS-сервер, но не соединение с целью.
+             * У Vision и служебный кадр без полезных байтов ещё не ответ цели. */
+            if (pr == 0 && skip < got) {
+                if (!node->flow[0]) break;
+                size_t payload_n = 0;
+                while (skip < got) {
+                    const unsigned char *payload;
+                    size_t used;
+                    int vr = vision_unwrap(&vis, buf + skip, got - skip, &used, &payload, &payload_n);
+                    if (vr < 0) { rc = TR_EIO; break; }
+                    if (payload_n || !used) break;
+                    skip += used;
+                }
+                if (rc || payload_n) break;
+            }
+            pr = VLESS_EAGAIN;
             continue;
         }
         if (transport_has_data(&c)) continue;
@@ -234,7 +250,8 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
         return VLESS_CONN_EREJECTED;
     }
     if (pr == VLESS_EAGAIN) {
-        snprintf(why, why_n, "ответ слишком короткий (%zu байт)", received);
+        if (response.done) snprintf(why, why_n, "заголовок VLESS получен, данных от цели нет");
+        else snprintf(why, why_n, "ответ слишком короткий (%zu байт)", received);
         return TR_EIO;
     }
     snprintf(why, why_n, "ok, ответ VLESS (%zu байт)", received);
