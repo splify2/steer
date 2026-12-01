@@ -30,7 +30,7 @@ struct loop_timer {
     struct loop_timer *next;
     struct loop *l;
     int64_t due;              /* срок, мс CLOCK_MONOTONIC; 0 — не заведён */
-    uint64_t ready_epoch;      /* due occurrence captured before timer callbacks */
+    struct loop_timer *ready_next, **ready_prev; /* linked only during a due snapshot */
     loop_timer_cb cb;
     void *arg;
 };
@@ -58,7 +58,8 @@ struct loop {
     int64_t armed;                    /* на какой срок взведён timerfd; 0 — снят */
     int stop, code;
     int reap_dead;                    /* в ios есть снятые записи */
-    uint64_t timer_epoch;
+    struct loop_timer *first;         /* candidate for earliest deadline */
+    int64_t other_min;                /* lower bound for all other deadlines; 0 = none */
 };
 
 /* Маркеры для data.ptr своих дескрипторов — сравниваются по адресу. */
@@ -182,31 +183,59 @@ struct loop_timer *loop_timer_new(struct loop *l, loop_timer_cb cb, void *arg) {
     return t;
 }
 
-void loop_timer_set(struct loop_timer *t, long ms) {
-    int64_t due = steer_mono_after(loop_now_ms(),ms);
-    t->due = due > 0 ? due : 1;
-    t->ready_epoch = 0;                    /* rescheduled work belongs to a later turn */
+/* A stop or postponement can leave other_min too early, never too late.
+ * Repair it only when it can affect the sleep deadline or the due snapshot. */
+static void timer_consider(struct loop *l, struct loop_timer *t) {
+    if (t == l->first) return;
+    if (!l->first || !l->first->due || t->due < l->first->due) {
+        struct loop_timer *old = l->first;
+        l->first = t;
+        t = old;
+    }
+    if (t && t->due && (!l->other_min || t->due < l->other_min)) l->other_min = t->due;
 }
 
-void loop_timer_stop(struct loop_timer *t) { if (t) { t->due = 0; t->ready_epoch = 0; } }
+/* ready_prev points to the link that owns t, including the snapshot's head.
+ * Cancel the old occurrence even if set() gives it exactly the same deadline. */
+static void timer_unready(struct loop_timer *t) {
+    if (!t->ready_prev) return;
+    *t->ready_prev = t->ready_next;
+    if (t->ready_next) t->ready_next->ready_prev = t->ready_prev;
+    t->ready_prev = NULL;
+}
+
+void loop_timer_set(struct loop_timer *t, long ms) {
+    int64_t due = steer_mono_after(loop_now_ms(),ms);
+    timer_unready(t);
+    t->due = due > 0 ? due : 1;
+    timer_consider(t->l, t);
+}
+
+void loop_timer_stop(struct loop_timer *t) { if (t) { timer_unready(t); t->due = 0; } }
 
 int loop_timer_armed(const struct loop_timer *t) { return t && t->due != 0; }
 
 void loop_timer_free(struct loop_timer *t) {
     if (!t) return;
     struct loop *l = t->l;
+    timer_unready(t);
+    if (l->first == t) l->first = NULL;
     for (struct loop_timer **pp = &l->timers; *pp; pp = &(*pp)->next)
         if (*pp == t) { *pp = t->next; break; }
     free(t);
 }
 
 /* Взвести timerfd на самый ранний срок — перед каждым сном. Ни одного заведённого — снять:
- * тогда сон действительно бессрочный. Пересчёт дешёвый (таймеров единицы), а системный
- * вызов делается, только если срок изменился. */
+ * тогда сон действительно бессрочный. Пока кандидат не позже остальных, обход не нужен. */
 static void timers_arm(struct loop *l) {
-    int64_t first = 0;
-    for (struct loop_timer *t = l->timers; t; t = t->next)
-        if (t->due && (!first || t->due < first)) first = t->due;
+    int64_t first = l->first ? l->first->due : 0;
+    if (l->other_min && (!first || first > l->other_min)) {
+        l->first = NULL;
+        l->other_min = 0;
+        for (struct loop_timer *t = l->timers; t; t = t->next)
+            if (t->due) timer_consider(l, t);
+        first = l->first ? l->first->due : 0;
+    }
     if (first == l->armed) return;
     struct itimerspec its;
     memset(&its, 0, sizeof(its));
@@ -219,27 +248,41 @@ static void timers_arm(struct loop *l) {
 }
 
 /* Capture due occurrences before invoking callbacks. Rearmed/new work waits for
- * another epoll turn; a zero-delay chain cannot starve fds/signals. Re-search the
- * live list after every callback: neighbors may have been freed or rescheduled. */
+ * another epoll turn; a zero-delay chain cannot starve fds/signals. */
 #define LOOP_TIMER_BATCH 64u
 static void timers_fire(struct loop *l) {
     uint64_t n;
     while (read(l->tfd, &n, sizeof(n)) > 0) {}
     l->armed = -1;                         /* взведённого больше нет — пересчитать перед сном */
     int64_t now = loop_now_ms();
-    uint64_t epoch = ++l->timer_epoch;
-    if (!epoch) epoch = ++l->timer_epoch;
-    for (struct loop_timer *t = l->timers; t; t = t->next)
-        t->ready_epoch = t->due && t->due <= now ? epoch : 0;
-    for (unsigned fired = 0; fired < LOOP_TIMER_BATCH && !l->stop; fired++) {
-        struct loop_timer *due = NULL;
-        for (struct loop_timer *t = l->timers; t; t = t->next)
-            if (t->ready_epoch == epoch && t->due && t->due <= now && (!due || t->due < due->due)) due = t;
-        if (!due) break;
-        due->due = 0;
-        due->ready_epoch = 0;
+    if (!l->other_min || l->other_min > now) {
+        struct loop_timer *due = l->first;
+        if (due && due->due && due->due <= now) {
+            loop_timer_stop(due);
+            due->cb(l, due, due->arg);
+        }
+        return;
+    }
+
+    /* Only the snapshot is searched between callbacks; keep registration
+     * order for ties. Mutators unlink pending occurrences in O(1). */
+    struct loop_timer *ready = NULL, **tail = &ready;
+    for (struct loop_timer *t = l->timers; t; t = t->next) {
+        if (!t->due || t->due > now) continue;
+        timer_unready(t);                  /* transfer if loop_run was reentered */
+        *tail = t;
+        t->ready_prev = tail;
+        tail = &t->ready_next;
+    }
+    *tail = NULL;
+    for (unsigned fired = 0; ready && fired < LOOP_TIMER_BATCH && !l->stop; fired++) {
+        struct loop_timer *due = ready;
+        for (struct loop_timer *t = ready->ready_next; t; t = t->ready_next)
+            if (t->due < due->due) due = t;
+        loop_timer_stop(due);
         due->cb(l, due, due->arg);
     }
+    while (ready) timer_unready(ready);    /* the rest stay armed for the next turn */
 }
 
 /* ---- сигналы и дети ------------------------------------------------------------------- */
