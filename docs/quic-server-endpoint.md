@@ -97,6 +97,10 @@ automatically adds `WOLFSSL_VALIDATE_ECC_IMPORT` for private/public EC key
 correspondence validation. Server profile gates require both in `.cflags`; default
 client/minimal builds define NO_WOLFSSL_SERVER. Consequently a new endpoint
 object cannot be linked against the existing client-only wolfSSL artifact.
+The router's `libsteer-wolfssl.map` is generated from client consumers only.
+For an explicitly server-enabled archive, the shared-library build selects
+`libsteer-wolfssl-server.map` from the archive's `.cflags`; it adds the server
+symbols without enabling or advertising a TLS server in client packages.
 Shipping a Linux server profile requires explicit server capability and size
 verification; it must not silently replace a minimal client/OpenWrt profile.
 

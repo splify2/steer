@@ -93,18 +93,19 @@ comm -12 "$W/defs" "$W/undef" > "$W/need"
 # (wc_ChaCha20Poly1305_*_ex): символы «не зависят от архитектуры» только если взять оба набора.
 # shellcheck disable=SC2086
 $CC $F -DSTEER_CP_OWN -c $CRYPTO -o "$W/scrypto-own.o"
-# Optional server backend has additional public dependencies. The map is the
-# union of actual client/server consumers; profile capability still decides
-# whether server code is built, never a promise manufactured by this map.
+# The client archive has no TLS server method. Keep the optional server
+# requirements in a separate map instead of advertising them on routers.
 $CC $F $NGCFLAGS -DQC_WITH_SERVER -DSTEER_WOLFSSL_SERVER -DWOLFSSL_VALIDATE_ECC_IMPORT \
     -DSTEER_WOLFSSL_POSIX_TIME_SAFE=1 -c "$(profile_var QUIC_SSL_SRC)" -o "$W/qcssl-server.o"
 {
-    nm -u "$W/lib/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/lib/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o" "$W/qcssl-server.o"
+    nm -u "$W/lib/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/lib/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
     nm -u "$W/libngtcp2.a"
     # Published compatibility symbol: current callers use the backend-owned
     # init seam, but migrating a caller must not silently remove the old export.
     printf '%s\n' '                 U wolfSSL_Init'
 } | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
+{ cat "$W/wneed"; nm -u "$W/qcssl-server.o" | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}'; } \
+    | sort -u > "$W/wneed-server"
 
 # ---- net1: libs2p-net.so.1 -------------------------------------------------------------------
 # Экспорт net1 — то, что плагины протоколов на ней (PLUGINS_NET1) берут из её исходников; имена — с
@@ -192,7 +193,7 @@ emit_wolfssl() {
     echo "{"
     echo "  global:"
     echo "    steer_wolfssl_abi;"
-    sed 's/$/;/; s/^/    /' "$W/wneed"
+    sed 's/$/;/; s/^/    /' "$1"
     echo "  local:"
     echo "    *;"
     echo "};"
@@ -210,13 +211,15 @@ emit_ngtcp2() {
 }
 emit_libsteer > "$W/libsteer.map"
 emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
-emit_wolfssl > "$W/libsteer-wolfssl.map"
+emit_wolfssl "$W/wneed" > "$W/libsteer-wolfssl.map"
+emit_wolfssl "$W/wneed-server" > "$W/libsteer-wolfssl-server.map"
 emit_net1 > "$W/libs2p-net.map"
 
 case "$MODE" in
 gen)
     cp "$W/libsteer.map" build/libsteer.map
     cp "$W/libsteer-wolfssl.map" build/wolfssl/libsteer-wolfssl.map
+    cp "$W/libsteer-wolfssl-server.map" build/wolfssl/libsteer-wolfssl-server.map
     cp "$W/libsteer-ngtcp2.map" build/ngtcp2/libsteer-ngtcp2.map
     mkdir -p build/net1
     cp "$W/libs2p-net.map" build/net1/libs2p-net.map
@@ -226,6 +229,7 @@ gen)
 check)
     bad=0
     for pair in libsteer.map:build/libsteer.map libsteer-wolfssl.map:build/wolfssl/libsteer-wolfssl.map \
+                libsteer-wolfssl-server.map:build/wolfssl/libsteer-wolfssl-server.map \
                 libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map exports.lst:build/net1/exports.lst; do
         gen="$W/${pair%%:*}"; have="${pair#*:}"
         if ! diff -u "$have" "$gen" > "$W/diff" 2>&1; then

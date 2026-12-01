@@ -72,7 +72,12 @@ if command -v nm >/dev/null 2>&1; then
     check "в .dynsym libsteer — ровно список build/libsteer.map" "$want" "$have"
     check "  и в нём нет ни libyaml, ни wolfSSL" "0" \
         "$(printf '%s\n' "$have" | grep -c '^yaml_\|^wc_\|^wolfSSL_')"
-    wwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' build/wolfssl/libsteer-wolfssl.map | sort)"
+    wmap=build/wolfssl/libsteer-wolfssl.map
+    wtag="$(echo "$CC" | tr -c 'a-zA-Z0-9' '_')"
+    if grep -Eq '(^| )-DSTEER_WOLFSSL_SERVER( |$)' "$L/wolfssl-pic/$wtag/libwolfssl.a.cflags"; then
+        wmap=build/wolfssl/libsteer-wolfssl-server.map
+    fi
+    wwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' "$wmap" | sort)"
     whave="$(nm -D --defined-only "$WSO" | awk '$2 ~ /^[TDBRVW]$/ {sub(/@.*/, "", $3); print $3}' | sort)"
     check "в .dynsym libsteer-wolfssl — ровно список её карты" "$wwant" "$whave"
     ngwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' build/ngtcp2/libsteer-ngtcp2.map | sort)"

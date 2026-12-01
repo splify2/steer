@@ -1102,6 +1102,8 @@ check "libsteer.map: экспорт списком, остальное лока�
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/wolfssl/libsteer-wolfssl.map)"
+check "метод TLS-сервера есть только в карте серверного профиля" "0 1" \
+    "$(grep -c '^    wolfTLSv1_3_server_method;$' build/wolfssl/libsteer-wolfssl.map) $(grep -c '^    wolfTLSv1_3_server_method;$' build/wolfssl/libsteer-wolfssl-server.map)"
 check "build-libs.sh линкует libsteer с version-script и SONAME по версии движка" "1 1" \
     "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c 'LIB_MAP=build/libsteer.map ;;') \
 $(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c -- '-soname,"libsteer.so.$VERSION"')"
