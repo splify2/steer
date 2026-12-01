@@ -25,8 +25,8 @@ struct steer_draft_stream_runtime {
 struct steer_pv1_stream {
     struct steer_draft_stream_runtime *runtime;
     struct io *read, *write;
-    uint32_t live;
-    int fd, watching, write_closed;
+    uint32_t live, armed_events; /* last successful socket interest; zero if unregistered */
+    int fd, write_closed;
 };
 struct io {
     struct steer_pv1_stream *stream;
@@ -48,19 +48,24 @@ static void wake(struct steer_draft_stream_runtime *r) {
     do { n = write(r->wake, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
     /* EAGAIN means an unread wake already exists. All calls are same-shard. */
 }
+static void disarm(struct steer_pv1_stream *s) {
+    if (s->armed_events) loop_fd_del(s->runtime->loop, s->fd);
+    s->armed_events = 0;
+}
 static int arm(struct steer_pv1_stream *s) {
     uint32_t events = 0;
     if (s->read && !s->read->detached) events |= EPOLLIN | EPOLLRDHUP;
     if (s->write && !s->write->detached) events |= EPOLLOUT;
     if (!events || s->fd < 0) {
-        if (s->watching) loop_fd_del(s->runtime->loop, s->fd);
-        s->watching = 0;
+        disarm(s);
         return 0;
     }
-    if (s->watching) return loop_fd_mod(s->runtime->loop, s->fd, events);
-    if (loop_fd_add(s->runtime->loop, s->fd, events, ready, s)) return -1;
-    s->watching = 1;
-    return 0;
+    /* This stream owns a level-triggered watch; unchanged interest needs no rearm. */
+    if (events == s->armed_events) return 0;
+    int rc = s->armed_events ? loop_fd_mod(s->runtime->loop, s->fd, events) :
+                               loop_fd_add(s->runtime->loop, s->fd, events, ready, s);
+    if (!rc) s->armed_events = events;
+    return rc;
 }
 static void finish(struct io *io, uint32_t code, uint32_t bytes) {
     if (io->detached) return;
@@ -171,8 +176,7 @@ static struct steer_pv1_error STEER_PV1_CALL shutdown_stream(struct steer_pv1_st
 }
 static void STEER_PV1_CALL close_stream(struct steer_pv1_stream *s) {
     if (!s || s->fd < 0) return;
-    if (s->watching) loop_fd_del(s->runtime->loop, s->fd);
-    s->watching = 0;
+    disarm(s);
     close(s->fd); s->fd = -1;
     if (s->read) finish(s->read, STEER_PV1_CANCELLED, 0);
     if (s->write) finish(s->write, STEER_PV1_CANCELLED, 0);

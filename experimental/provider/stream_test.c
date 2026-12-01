@@ -3,6 +3,7 @@
 #include "buffers.h"
 #include "loop.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -135,6 +136,130 @@ static void fairness_test(void) {
  loop_timer_free(f.work); loop_timer_free(guard);
  ba->release(f.host,f.buffer); assert(!steer_draft_buffers_destroy(f.host).code); loop_free(f.loop);
 }
+
+/* Observe only the adopted socket. Fail a selected real ctl with EBADF
+ * without disturbing the live registration or the runtime wake fd. */
+static struct {
+ int fd, fail;
+ uint32_t fail_mask, applied;
+ unsigned adds, mods, dels;
+} watch={.fd=-1};
+int __real_epoll_ctl(int,int,int,struct epoll_event *);
+int __wrap_epoll_ctl(int ep,int op,int fd,struct epoll_event *ev) {
+ if(fd!=watch.fd) return __real_epoll_ctl(ep,op,fd,ev);
+ switch(op) {
+ case EPOLL_CTL_ADD: watch.adds++; break;
+ case EPOLL_CTL_MOD: watch.mods++; break;
+ case EPOLL_CTL_DEL: watch.dels++; break;
+ default: assert(0);
+ }
+ if(op==watch.fail) { assert(ev && ev->events==watch.fail_mask); watch.fail=0; ep=-1; }
+ int rc=__real_epoll_ctl(ep,op,fd,ev);
+ if(!rc) watch.applied=op==EPOLL_CTL_DEL?0:ev->events;
+ return rc;
+}
+
+enum { READ_MASK=EPOLLIN|EPOLLRDHUP, WRITE_BURST=32 };
+struct mask_case {
+ struct fixture f;
+ struct steer_pv1_async_start reader;
+ struct steer_pv1_buffer *returned;
+ unsigned writes, before, burst_mods;
+};
+static void mask_done(void *arg,struct steer_pv1_error e,struct steer_pv1_buffer *b,uint32_t n) {
+ struct mask_case *m=arg;
+ assert(!m->returned); /* exactly one deferred completion per step */
+ m->returned=b; m->f.code=e.code; m->f.bytes=n;
+ loop_timer_set(m->f.next,0);
+}
+static void mask_step(struct loop *l,struct loop_timer *t,void *arg) {
+ struct mask_case *m=arg;
+ struct fixture *f=&m->f;
+ char data[4096]={0};
+ const uint32_t both=READ_MASK|EPOLLOUT;
+ (void)t;
+ if(f->phase) f->op.operation.api->release(f->op.operation.handle);
+ switch(f->phase++) {
+ case 0: /* failed ADD, then retry with exactly the same interest */
+  watch.fail=EPOLL_CTL_ADD; watch.fail_mask=READ_MASK;
+  f->op=api->read(f->stream,f->b,0,1,mask_done,m); pending(f->op);
+  assert(!watch.fail && !watch.applied && !watch.dels); break;
+ case 1:
+  assert(m->returned==f->b && f->code==STEER_PV1_IO && !f->bytes);
+  m->reader=api->read(f->stream,f->b,0,1,mask_done,m); pending(m->reader);
+  assert(watch.adds==2 && watch.applied==READ_MASK);
+  /* Force the next write to EAGAIN, so adding OUT really requires a MOD. */
+  while(send(f->pair[0],data,sizeof(data),MSG_DONTWAIT)>0) {}
+  assert(errno==EAGAIN || errno==EWOULDBLOCK);
+  watch.fail=EPOLL_CTL_MOD; watch.fail_mask=both;
+  f->op=api->write(f->stream,f->other,0,1,mask_done,m); pending(f->op);
+  assert(!watch.fail && watch.applied==READ_MASK); break;
+ case 2:
+  assert(m->returned==f->other && f->code==STEER_PV1_IO && !f->bytes);
+  f->op=api->write(f->stream,f->other,0,1,mask_done,m); pending(f->op);
+  assert(watch.applied==both); /* failed expansion was not cached */
+  watch.fail=EPOLL_CTL_MOD; watch.fail_mask=READ_MASK;
+  f->op.operation.api->cancel(f->op.operation.handle);
+  assert(!watch.fail && watch.applied==both); break;
+ case 3:
+  assert(m->returned==f->other && f->code==STEER_PV1_CANCELLED && !f->bytes);
+  while(recv(f->pair[1],data,sizeof(data),MSG_DONTWAIT)>0) {}
+  assert(errno==EAGAIN || errno==EWOULDBLOCK);
+  f->op=api->write(f->stream,f->other,0,1,mask_done,m); pending(f->op);
+  assert(watch.applied==READ_MASK); /* finish retried the failed shrink */
+  break;
+ case 4:
+  assert(m->returned==f->other && !f->code && f->bytes==1);
+  assert(recv(f->pair[1],data,1,MSG_DONTWAIT)==1 && data[0]=='w');
+  if(!m->writes) m->before=watch.mods;
+  if(m->writes<WRITE_BURST) {
+   m->writes++; f->phase=4;
+   f->op=api->write(f->stream,f->other,0,1,mask_done,m); pending(f->op);
+  } else {
+   m->burst_mods=watch.mods-m->before;
+   f->op=m->reader;
+   assert(send(f->pair[1],"r",1,0)==1);
+  }
+  break;
+ case 5: {
+  struct steer_pv1_mut_span v;
+  assert(m->returned==f->b && !f->code && f->bytes==1);
+  assert(!ba->writable(f->host,f->b,&v).code && v.data[0]=='r');
+  assert(!watch.applied && watch.dels==1);
+  f->op=api->read(f->stream,f->b,0,1,mask_done,m); pending(f->op);
+  assert(watch.adds==3 && watch.applied==READ_MASK); /* re-ADD after DEL */
+  api->close(f->stream); api->close(f->stream); break;
+ }
+ case 6:
+  assert(m->returned==f->b && f->code==STEER_PV1_CANCELLED && !f->bytes);
+  assert(!watch.applied && watch.dels==2);
+  loop_stop(l,0); break;
+ default: assert(0);
+ }
+ m->returned=NULL;
+}
+static void mask_test(void) {
+ struct mask_case m={0}; struct fixture *f=&m.f;
+ struct steer_draft_buffer_limits limits={4096,2,1};
+ struct steer_pv1_mut_span v;
+ f->loop=loop_new(); assert(f->loop);
+ assert(!steer_draft_buffers_create(&limits,NULL,&f->host).code);
+ assert(!steer_draft_stream_runtime_create(f->loop,f->host,1,2,2,&f->runtime).code);
+ assert(!socketpair(AF_UNIX,SOCK_STREAM,0,f->pair));
+ assert(!steer_draft_stream_adopt(f->runtime,f->pair[0],&f->stream).code);
+ assert(!ba->allocate(f->host,1,&f->b).code && !ba->allocate(f->host,1,&f->other).code);
+ assert(!ba->writable(f->host,f->other,&v).code); v.data[0]='w';
+ f->next=loop_timer_new(f->loop,mask_step,&m);
+ struct loop_timer *guard=loop_timer_new(f->loop,timeout,NULL); assert(f->next && guard);
+ watch.fd=f->pair[0]; loop_timer_set(guard,3000); loop_timer_set(f->next,0);
+ assert(!loop_run(f->loop) && f->phase==7); watch.fd=-1;
+ assert(!api->release(f->stream).code && !steer_draft_stream_runtime_destroy(f->runtime).code);
+ close(f->pair[1]); ba->release(f->host,f->b); ba->release(f->host,f->other);
+ assert(!steer_draft_buffers_destroy(f->host).code); loop_free(f->loop);
+ fprintf(stderr,"owner socket: %u immediate writes: %u MOD; total ADD/MOD/DEL=%u/%u/%u (1 ADD, 2 MOD forced failures)\n",
+         m.writes,m.burst_mods,watch.adds,watch.mods,watch.dels);
+ assert(m.burst_mods==0 && watch.mods==4);
+}
 int main(void) {
  struct fixture f={0}; struct steer_draft_buffer_limits limits={4000000,16,4}; struct loop_timer *guard;
  api=steer_draft_stream_api(); ba=steer_draft_buffers_api(); f.loop=loop_new(); assert(f.loop);
@@ -147,5 +272,5 @@ int main(void) {
  loop_timer_set(f.next,0); loop_timer_set(guard,3000);
  assert(!loop_run(f.loop)); assert(f.phase==7);
  loop_timer_free(f.next); loop_timer_free(guard); assert(!steer_draft_buffers_destroy(f.host).code);
- loop_free(f.loop); fairness_test(); puts("stream tests passed"); return 0;
+ loop_free(f.loop); fairness_test(); mask_test(); puts("stream tests passed"); return 0;
 }

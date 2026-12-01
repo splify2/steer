@@ -46,7 +46,7 @@ $(BUILD)/inbound-tls-test: inbound_tls.c inbound_tls_test.c inbound_tls.h | $(BU
 $(BUILD)/lifecycle-test: buffers.c operations.c admission.c lifecycle_fixture.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG buffers.c operations.c admission.c lifecycle_fixture.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/stream-test: $(STREAM_SRC) stream_test.c stream.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(STREAM_SRC) stream_test.c $(LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(STREAM_SRC) stream_test.c -Wl,--wrap=epoll_ctl $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/stream-backend-test: $(STREAM_SRC) stream_backend.c stream_backend_test.c stream_backend.h $(SDK)/include/steer/draft/stream_backend_v1.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(STREAM_SRC) stream_backend.c stream_backend_test.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/stream-backend-fairness-test: $(STREAM_SRC) stream_backend.c stream_backend_fairness_test.c stream_backend.h $(SDK)/include/steer/draft/stream_backend_v1.h | $(BUILD)
