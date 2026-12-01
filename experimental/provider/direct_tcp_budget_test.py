@@ -113,16 +113,46 @@ async def excess(port):
         w.close()
 
 
-async def drained(ctl, pid, baseline):
+async def wait_budget(ctl, pid, fd, *, active=0, retained=1):
     for _ in range(200):
         code, st = control(ctl, "STATUS")
         assert code == 200
-        if st["activeClients"] == 0 and st["retainedGenerations"] == 1:
+        if st["activeClients"] == active and st["retainedGenerations"] == retained:
             snap = sample(pid)
-            if snap["fd"] == baseline["fd"]:
+            if snap["fd"] == fd:
                 return snap
         await asyncio.sleep(.02)
-    raise AssertionError(("drain", st, sample(pid)))
+    raise AssertionError((f"expected active={active}, retained={retained}, fd={fd}", st, sample(pid)))
+
+
+async def sparse_refill(ctl, doc, pid, peers, target, echo, idle_fd):
+    n = len(peers)
+    holes = {0, n//2 - 1, n//2, n - 1}
+    if n > 64:
+        holes.update((63, 64))
+    kept = [i for i in range(n) if i not in holes]
+
+    # Pin the refilled cohort to the old generation. Probe a peer before
+    # sampling so the APPLY control connection is no longer in the FD count.
+    rev, _ = timed(ctl, "APPLY", doc, 3)
+    assert rev["revision"] == 4
+    await exchange(peers[0], 0, 4)
+    full_fd = sample(pid)["fd"]
+    for i in holes:
+        peers[i][1].close()
+    await wait_budget(ctl, pid, full_fd - 2*len(holes), active=len(kept), retained=2)
+    await asyncio.gather(*(exchange(peers[i], i, 5) for i in kept))
+
+    for i in sorted(holes):
+        peers[i] = await dial(i ^ 1, target)  # opposite protocol to the retired peer
+    await wait_budget(ctl, pid, full_fd, active=n, retained=2)
+    await echo.barrier(peers, 6)
+
+    # Retire the last old peers without draining the replacement generation.
+    for i in kept:
+        peers[i][1].close()
+    await wait_budget(ctl, pid, idle_fd + 2*len(holes), active=len(holes), retained=1)
+    await asyncio.gather(*(exchange(peers[i], i, 7) for i in holes))
 
 
 def timed(ctl, *request):
@@ -138,7 +168,7 @@ async def exercise(ctl, doc, pid, n, target, echo):
     assert st["persistence"] and st["tcpClientLimit"] == n
     rev, idle_apply = timed(ctl, "APPLY", doc, 1)
     assert rev["revision"] == 2
-    await drained(ctl, pid, baseline)
+    await wait_budget(ctl, pid, baseline["fd"])
     if n != 32:
         mixed = copy.deepcopy(doc)
         mixed["outbounds"]["proxy"] = outbound(target)
@@ -217,14 +247,15 @@ async def exercise(ctl, doc, pid, n, target, echo):
         for _, writer in peers:
             writer.close()
         peers.clear()
-        released = await drained(ctl, pid, baseline)
+        released = await wait_budget(ctl, pid, baseline["fd"])
         for i in range(n):
             peers.append(await dial(i, target))
         gates.append(await echo.barrier(peers, 3))
+        await sparse_refill(ctl, doc, pid, peers, target, echo, baseline["fd"])
     finally:
         for _, writer in peers:
             writer.close()
-    final = await drained(ctl, pid, baseline)
+    final = await wait_budget(ctl, pid, baseline["fd"])
     assert not echo.errors
     return dict(n=n, socks=n//2, vless=n//2, simultaneous_echo_before_after_refill=gates,
                 rejected_extra=2, traffic_rounds=rounds, blocked_after_bytes=blocked_bytes,

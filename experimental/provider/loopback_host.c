@@ -23,6 +23,7 @@
 #include "resolver.h"
 #include "prototype_store.h"
 #include "control_get.h"
+#include "client_slots.h"
 #ifdef STEER_PROTOTYPE_WG_NETNS
 #include "prototype_wg.h"
 #include "prototype_linked_wg.h"
@@ -216,6 +217,7 @@ struct host {
     struct listener listeners[LISTENERS];
     struct loop_timer *work;
     struct client *clients;
+    struct steer_client_slots slots;
     unsigned client_limit, chunk, work_cursor;
     int stopping;
     int control_fd;
@@ -666,6 +668,7 @@ static void advance(struct client *c)
         if (c->socks) c->generation->socks_sessions--;
         else c->generation->references--;
         c->live = 0; c->host->live--;
+        steer_client_slot_return(&c->host->slots, (unsigned)(c - c->host->clients));
     }
 }
 static void work(struct loop *l, struct loop_timer *t, void *arg)
@@ -711,7 +714,7 @@ static void work(struct loop *l, struct loop_timer *t, void *arg)
 static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
 {
     struct listener *listener = arg;
-    struct host *h = listener->host; unsigned attempt, i;
+    struct host *h = listener->host; unsigned attempt;
     (void)events;
     for (attempt = 0; attempt < CLIENTS; ++attempt) {
         struct client *c;
@@ -729,9 +732,9 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             socks = &g->socks[listener - h->listeners];
             if (!socks->admitting) { close(accepted); continue; }
         } else if (listener->spec.protocol != STEER_PROTOTYPE_VLESS) { close(accepted); continue; }
-        if (h->live == h->client_limit) { close(accepted); continue; }
-        for (i = 0; h->clients[i].live; ++i) {}
-        c = &h->clients[i]; memset(c, 0, sizeof(*c));
+        int slot = steer_client_slot_take(&h->slots);
+        if (slot < 0) { close(accepted); continue; }
+        c = &h->clients[slot]; memset(c, 0, sizeof(*c));
         c->host = h; c->live = 1; h->live++;
         c->generation = g; c->socks = socks;
 #ifdef STEER_PROTOTYPE_WG_NETNS
@@ -1145,6 +1148,7 @@ static int initialize_host(struct host *h, struct client *clients)
     h->control_fd = -1;
     h->writer.wake = -1;
     for (i = 0; i < LISTENERS; ++i) h->listeners[i].fd = -1;
+    if (!steer_client_slots_init(&h->slots, n)) return 0;
     h->clients = n == CLIENTS ? clients : calloc(n, sizeof(*clients));
     if (!h->clients) return 0;
     h->buffer_api = steer_draft_buffers_api();
