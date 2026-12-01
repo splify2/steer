@@ -457,6 +457,14 @@ static void *nw_thread(void *arg) {
     return NULL;
 }
 
+#ifdef STEER_WATCH_FIXTURE
+/* Synchronous entry to the actual monitor, without a TUN or a live server. */
+void hy2_watch_fixture(const struct hy2_node *nodes, const int *sel, size_t count) {
+    g_nw.nodes = nodes; g_nw.sel = sel; g_nw.sel_n = count; g_nw.cur = sel[0];
+    nw_thread(NULL);
+}
+#endif
+
 static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel_n, int cur,
                         int checked, const char *dev) {
     snprintf(g_nw.dev, sizeof(g_nw.dev), "%s", dev ? dev : "");
