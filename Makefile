@@ -120,7 +120,7 @@ vless-probe-stream-test: $(BUILD)/vlessprobematch
 $(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
                           $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk -o $@ $(filter %.c,$^)
 
 # Два бинарника, как в пакете (docs/architecture.md, раздел 4а, «Бинарники»): build/steerd — весь
 # движок, build/steer — клиент сокета. Стенды зовут ./build/steer, как звали всегда: команды,

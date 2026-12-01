@@ -36,6 +36,13 @@ int __wrap_poll(struct pollfd *p, nfds_t n, int timeout) {
     return 0;
 }
 
+/* With fortified glibc the call may pass through __poll_chk rather than poll.
+ * Both paths must drive the same clock, including in sanitizer builds. */
+int __wrap___poll_chk(struct pollfd *p, nfds_t n, int timeout, size_t bytes) {
+    assert(n <= bytes / sizeof(*p));
+    return __wrap_poll(p, n, timeout);
+}
+
 int transport_open(struct transport *t, const struct tr_node *node, int timeout) {
     (void)node;
     assert(!live && timeout == 1);
