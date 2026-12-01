@@ -721,6 +721,33 @@ static int diag_dup_device(const struct spec *sp, size_t i) {
     return 0;
 }
 
+/* DNS interception and channel selection use different ingress rules. Reports
+ * are limited to existing mesh devices and domains that select LAN by device. */
+static void diag_mesh_clients(const struct spec *sp, const struct groups *gr) {
+    if (!sp->dns.mesh_clients) return;
+    size_t i = 0;
+    while (i < gr->n && (!gr->g[i].domains || gr->g[i].from_n)) i++;
+    if (i == gr->n) return;
+
+    struct ifaddrs *ifs;
+    if (getifaddrs(&ifs) != 0) return;
+    for (const struct ifaddrs *iface = ifs; iface; iface = iface->ifa_next) {
+        if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_PACKET) continue;
+        const char *name = iface->ifa_name;
+        if (strncmp(name, "tailscale", 9) != 0 && strncmp(name, "zt", 2) != 0) continue;
+        if (name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")]) continue;
+        size_t j = 0;
+        while (j < sp->lan_dev_n && strcmp(sp->lan_dev[j], name) != 0) j++;
+        if (j < sp->lan_dev_n) continue;
+
+        char what[128];
+        snprintf(what, sizeof(what), "%s: DNS перехватывается, интерфейс не выбран для доменных правил LAN", name);
+        diag("mesh_client_ingress", "warn", what,
+             "Добавьте интерфейс в «Устройства клиентов» (lan.devices) и примените настройки");
+    }
+    freeifaddrs(ifs);
+}
+
 int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
     g_diag_out = out;
     g_diag_first = 1;
@@ -795,6 +822,8 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
                  "(у Tailscale и ZeroTier устройство появляется вместе со своим демоном)");
         }
     }
+
+    if (table) diag_mesh_clients(sp, gr);
 
     /* 3b. br_netfilter: кадры, ходящие ВНУТРИ моста, проходят через ip-хуки netfilter.
      *

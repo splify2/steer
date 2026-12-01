@@ -1332,12 +1332,16 @@ static void pend_release(struct conn *c) {
     src_pend_give(&c->key, c->is_udp);
 }
 
-/* Можно ли источнику e взять ещё add КиБ при занятых used: бюджет процесса и доля источника, для нового
- * соединения (open) — по три четверти от каждого (см. «два порога» у бюджета памяти). Под g_src.mu. */
-static int mem_allow_locked(const struct src_ent *e, size_t used, size_t add, int open) {
+enum mem_limit { MEM_OK, MEM_PROCESS, MEM_SOURCE, MEM_ACCOUNTING };
+
+/* Какой предел не даёт взять ещё add КиБ. Для нового соединения (open) берутся три четверти
+ * каждого лимита. Вызывается под g_src.mu. */
+static enum mem_limit mem_limit_locked(const struct src_ent *e, size_t used, size_t add, int open) {
     size_t lim = open ? g_lim.mem_budget_kib / 4 * 3 : g_lim.mem_budget_kib;
     size_t share = open ? g_lim.mem_src_kib / 4 * 3 : g_lim.mem_src_kib;
-    return used + add <= lim && (e ? e->mem_kib : 0) + add <= share;
+    if (used + add > lim) return MEM_PROCESS;
+    if ((e ? e->mem_kib : 0) + add > share) return MEM_SOURCE;
+    return MEM_OK;
 }
 
 /* Даст ли бюджет кольцу соединения с ключом k вырасти на add_bytes. Без замка там, где ответ ясен по счёту
@@ -1353,7 +1357,7 @@ static int mem_room(const struct flow_key *k, size_t add_bytes) {
         struct src_key s;
         src_key_of(k, &s);
         pthread_mutex_lock(&g_src.mu);
-        ok = mem_allow_locked(src_get(&s, 0), __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED), add, 0);
+        ok = mem_limit_locked(src_get(&s, 0), __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED), add, 0) == MEM_OK;
         pthread_mutex_unlock(&g_src.mu);
     }
     if (!ok) {
@@ -1383,10 +1387,11 @@ static size_t conn_mem_now(const struct conn *c) {
     return kib > 0xFFFF ? 0xFFFF : kib;
 }
 
-/* Учесть память соединения: kib — сколько оно держит теперь. force — учесть и сверх бюджета (память уже
- * взята или без неё соединение сломается: ранние данные, кольцо после проверки client_can_take_record);
- * иначе это открытие соединения: 0 — учтено, -1 — порог приёма бюджета или доли не даёт (ничего не учтено). */
-static int conn_charge(struct conn *c, size_t kib, int force) {
+struct mem_denial { size_t process, source, needed; };
+
+/* Учесть память соединения. При открытии denial получает значения на момент отказа.
+ * Без denial память уже выделена и учитывается даже сверх бюджета. */
+static enum mem_limit conn_charge(struct conn *c, size_t kib, struct mem_denial *denial) {
     lim_ready();
     if (kib == c->mem_kib) return 0;
     struct src_key s;
@@ -1395,10 +1400,15 @@ static int conn_charge(struct conn *c, size_t kib, int force) {
     struct src_ent *e = src_get(&s, 1);
     if (kib > c->mem_kib) {
         size_t add = kib - c->mem_kib;
-        if (!force && (!e || !mem_allow_locked(e, __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED), add, 1))) {
-            if (e) src_tidy(e);
-            pthread_mutex_unlock(&g_src.mu);
-            return -1;
+        if (denial) {
+            size_t used = __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED);
+            enum mem_limit limit = e ? mem_limit_locked(e, used, add, 1) : MEM_ACCOUNTING;
+            if (limit != MEM_OK) {
+                *denial = (struct mem_denial){ used, e ? e->mem_kib : 0, add };
+                if (e) src_tidy(e);
+                pthread_mutex_unlock(&g_src.mu);
+                return limit;
+            }
         }
         __atomic_add_fetch(&g_mem_kib, add, __ATOMIC_RELAXED);
         if (e) e->mem_kib += add;
@@ -1415,28 +1425,27 @@ static int conn_charge(struct conn *c, size_t kib, int force) {
 /* Память соединения изменилась (кольцо, ранние данные): учесть, не спрашивая бюджета. */
 static void conn_mem_sync(struct conn *c) {
     size_t kib = conn_mem_now(c);
-    if (kib != c->mem_kib) conn_charge(c, kib, 1);
+    if (kib != c->mem_kib) conn_charge(c, kib, NULL);
 }
 
 /* Взять память под новое соединение (сессия и запись). 0 — взята; -1 — бюджет или доля не дают, в журнал —
  * числа (не чаще раза в пять секунд на рабочего), в счётчик — отказ. */
 static int conn_mem_open(struct conn *c, int udp) {
-    if (conn_charge(c, conn_mem_now(c), 0) == 0) return 0;
+    struct mem_denial denial;
+    enum mem_limit limit = conn_charge(c, conn_mem_now(c), &denial);
+    if (limit == MEM_OK) return 0;
     unsigned long long tot = __atomic_add_fetch(&g_refused_mem, 1, __ATOMIC_RELAXED);
     static __thread time_t said;
     if (g_now_s - said >= 5) {
         said = g_now_s;
         char a[INET6_ADDRSTRLEN];
-        struct src_key s;
-        src_key_of(&c->key, &s);
-        pthread_mutex_lock(&g_src.mu);
-        struct src_ent *e = src_get(&s, 0);
-        size_t mine = e ? e->mem_kib : 0;
-        pthread_mutex_unlock(&g_src.mu);
-        fprintf(stderr, LOG_W "память туннеля на пределе: занято %zu КиБ из %zu (новые — до %zu), у %s — %zu КиБ "
+        const char *reason = limit == MEM_SOURCE ? "лимит одного клиента" :
+                             limit == MEM_PROCESS ? "общий лимит" : "нет памяти для учёта клиентов";
+        fprintf(stderr, LOG_W "память туннеля: %s, новому потоку нужно %zu КиБ; "
+                        "всего занято %zu КиБ из %zu (новые — до %zu), у %s — %zu КиБ "
                         "из доли %zu (новые — до %zu) — %s отклонено (%s); всего отклонено %llu\n",
-                __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED), g_lim.mem_budget_kib, g_lim.mem_budget_kib / 4 * 3,
-                src_str(&c->key, a, sizeof(a)), mine, g_lim.mem_src_kib, g_lim.mem_src_kib / 4 * 3,
+                reason, denial.needed, denial.process, g_lim.mem_budget_kib, g_lim.mem_budget_kib / 4 * 3,
+                src_str(&c->key, a, sizeof(a)), denial.source, g_lim.mem_src_kib, g_lim.mem_src_kib / 4 * 3,
                 udp ? "новый поток UDP" : "новое соединение", udp ? "ICMP" : "RST", tot);
     }
     return -1;
@@ -2171,7 +2180,7 @@ static void conn_drop(struct conn *c) {
     TR("закрываю conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
     /* Доля источника и бюджет — до затирания записи: ключ источника нужен обоим. */
     pend_release(c);
-    if (c->mem_kib) conn_charge(c, 0, 1);
+    if (c->mem_kib) conn_charge(c, 0, NULL);
     if (c->used) {
         g_dl->ops->close(SESS(c));
         conn_unlink(c);

@@ -6,6 +6,7 @@
 
   TCP :80    GET /big.bin — файл заданного размера (случайное, но одно и то же содержимое: по нему
              сверяется хеш), PUT /up — принимает тело и отвечает числом принятых байт;
+  TCP :7601  отложенное эхо после фиксированного числа байтов;
   UDP :53    ответчик DNS: на любой запрос типа A отвечает 192.0.2.53 (разбор вопроса — руками);
   UDP :7     эхо: возвращает датаграмму как есть (проверка фрагментации: 3000 байт не влезают в один
              датаграмм QUIC);
@@ -18,8 +19,10 @@ import hashlib
 import http.server
 import os
 import socket
+import socketserver
 import struct
 import threading
+import time
 
 
 def dns_answer(q):
@@ -43,6 +46,15 @@ def udp_loop(ip, port, fn):
         r = fn(d)
         if r:
             s.sendto(r, a)
+
+
+class DelayedEcho(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        payload = self.rfile.read(len(b"steer-hy2-delayed"))
+        if payload:
+            time.sleep(0.3)
+            self.wfile.write(payload)
 
 
 def main():
@@ -89,6 +101,8 @@ def main():
     threading.Thread(target=udp_loop, args=(a.ip, 7, lambda d: d), daemon=True).start()
     threading.Thread(target=udp_loop, args=(a.ip, 9, lambda d: hashlib.sha256(d).hexdigest().encode()
                                             + b" %d" % len(d)), daemon=True).start()
+    echo = socketserver.ThreadingTCPServer((a.ip, 7601), DelayedEcho)
+    threading.Thread(target=echo.serve_forever, daemon=True).start()
     print("targets: ready", flush=True)
     threading.Event().wait()
 

@@ -11,6 +11,7 @@
  * Переезда связи (take) поэтому нет: стек его не зовёт без пула. */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dialer.h"
@@ -170,5 +171,8 @@ int hy2_tunnel_run(const struct tun_out *o, const struct hy2_node *node,
     static struct dialer d;
     d.ops = &hy2_dialer;
     d.ctx = node;
-    return stack_run_ex(o, &d, hy2_flow_extensions(), ready, arg);
+    const char *halfclose = getenv("STEER_TUN_TCP_HALFCLOSE");
+    const struct stack_flow_extensions *extensions =
+        halfclose && !strcmp(halfclose, "1") ? hy2_flow_extensions() : NULL;
+    return stack_run_ex(o, &d, extensions, ready, arg);
 }

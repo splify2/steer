@@ -26,7 +26,7 @@ FROM alpine:3.20
 ARG ZIG_VERSION=0.13.0
 ARG ZIG_SHA256=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
 
-RUN apk add --no-cache curl xz \
+RUN apk add --no-cache curl xz python3 openssl binutils \
  && curl -fsSL -o /tmp/zig.tar.xz \
       "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" \
  && echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - \
@@ -34,6 +34,10 @@ RUN apk add --no-cache curl xz \
  && ln -s "/opt/zig-linux-x86_64-${ZIG_VERSION}/zig" /usr/local/bin/zig \
  && rm /tmp/zig.tar.xz \
  && zig version
+
+# Zig 0.13: libc.S использует PTR32 для экспортов time64, но задаёт только PTR64.
+# Определяем его в 32-битной ветке импортной libc; сам libc роутера не меняется.
+RUN sed -i '/^#define WEAK64 \.globl$/i #define PTR32' "/opt/zig-linux-x86_64-${ZIG_VERSION}/lib/libc/musl/libc.S"
 
 # ВЕРСИЯ wolfSSL И ЕЁ СУММА ЗАПИСАНЫ НЕ ЗДЕСЬ, а в build/wolfssl/fetch.sh — одном месте на все
 # сборки (образ, стенды на хосте, проверку под телефон): образ копирует скрипт и зовёт его. Скрипт
@@ -53,7 +57,7 @@ RUN sh /opt/steer-wolfssl-fetch.sh /opt/wolfssl \
 # патчи. Другая версия или другой патч — другой слой, образ пересобирается сам. Утилита patch в
 # базовом Alpine отсутствует (busybox собран без неё), поэтому ставится пакетом. Готовых .a нет
 # по той же причине, что у wolfSSL: рецепт build/ngtcp2/build.sh собирает под нужную цель.
-RUN apk add --no-cache patch
+RUN apk add --no-cache patch make
 COPY ngtcp2/fetch.sh /opt/steer-ngtcp2/fetch.sh
 COPY ngtcp2/patches /opt/steer-ngtcp2/patches
 RUN sh /opt/steer-ngtcp2/fetch.sh /opt/ngtcp2 \

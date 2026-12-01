@@ -26,6 +26,9 @@ build/gcm-size
 # менялся в каждом коммите, который трогал tgws.c: собранный файл в истории — это
 # бинарный дифф на ровном месте и лишний повод для конфликта (I-237).
 build/httpmatch
+build/hy2rasmbudget
+build/clock64match
+build/loopfairmatch
 build/httpsget
 build/sigmatch
 build/tarmatch
@@ -51,6 +54,10 @@ build/subfetchmatch
 build/fwmatch
 build/obfsmatch
 build/visionmatch
+build/vlessprobematch
+build/watchreadymatch
+build/hy2watchmatch
+build/ext-ci/
 build/tlsprobematch
 build/specmatch-ext
 build/awgmatch
@@ -183,3 +190,6 @@ build/vlessprobematch
 build/watchreadymatch
 build/hy2watchmatch
 build/ext-ci/
+# Release backport verification binaries
+build/dns-prepare-fault/
+build/table-ack-test

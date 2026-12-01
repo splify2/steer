@@ -50,5 +50,10 @@ int main(void) {
         assert(!hy2c_test_response(healthy,sizeof healthy,2,out,65536,&got));
         assert(got==2&&!memcmp(out,"ok",2));
     }
+    assert(hy2c_test_terminal_ex(1, 0, 0, 0, 0) == 0);
+    assert(hy2c_test_terminal_ex(0, 0, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_RX_RESET, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_TX_RESET, 0, 0, 0) == 1);
+    assert(hy2c_test_terminal_ex(1, QC_STREAM_RX_RESET, 7, 0, 7) == 1);
     free(wire);free(out);puts("hy2respmatch: coalesced/fragmented response + payload PASS");return 0;
 }

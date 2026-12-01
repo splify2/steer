@@ -795,20 +795,19 @@ static void flow_down(struct hy2_flow *f, const uint8_t *d, size_t n) {
 static void flow_up_flush(struct hy2_flow *f) {
     struct hq *h = f->q;
     if (f->gone || f->sclosed) return;
-    if (!f->up_n) {
-        if(f->tx_fin_requested&&!f->tx_fin_queued) {
-            if(qc_stream_send(h->qc,f->sid,NULL,0,1)<0) flow_kill(f,0);
-            else f->tx_fin_queued=1;
-        }
-        return;
+    if (f->up_n) {
+        ssize_t sent = qc_stream_send(h->qc, f->sid, f->up + f->up_off, f->up_n, 0);
+        if (sent < 0) { flow_kill(f, 0); return; }
+        h->tx_bytes += (uint64_t)sent;
+        f->up_off += (size_t)sent;
+        f->up_n -= (size_t)sent;
+        if (f->up_n) return;
+        f->up_off = 0;   /* Буфер остаётся до конца потока для следующего остатка. */
     }
-    ssize_t k = qc_stream_send(h->qc, f->sid, f->up + f->up_off, f->up_n, 0);
-    if (k < 0) { flow_kill(f, 0); return; }
-    h->tx_bytes += (uint64_t)k;
-    f->up_off += (size_t)k;
-    f->up_n -= (size_t)k;
-    if (!f->up_n) f->up_off = 0;   /* буфер остаётся до конца потока: следующий остаток ляжет без malloc */
-    if(!f->up_n&&f->tx_fin_requested) flow_up_flush(f);
+    if (f->tx_fin_requested && !f->tx_fin_queued) {
+        if (qc_stream_send(h->qc, f->sid, NULL, 0, 1) < 0) flow_kill(f, 0);
+        else f->tx_fin_queued = 1;
+    }
 }
 
 /* Положить в остаток n байт. Места не хватает: снятое начало не меньше остатка — сдвиг (переносится
@@ -1367,7 +1366,7 @@ static void teardown(struct hq *h, const char *why) {
         f->gone = 1;
         f->aborted = 1;
         f->rx_fin = 1;
-        if(f->ux) hy2_rasm_free(&f->ux->ras);
+        if (f->ux) hy2_rasm_free(&f->ux->ras);
         act_del(h, f);
         stack_sess_rx(f);
     }

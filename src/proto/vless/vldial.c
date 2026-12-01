@@ -767,7 +767,10 @@ int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     /* Узлы соединений выбирает пул (src/tunnel/pool.c): активных может быть несколько, у каждого
      * соединения свой, и замена умершего — без перезапуска процесса. */
-    return pool_run_ex(o, pc, vless_flow_extensions(), ready, arg);
+    const char *halfclose = getenv("STEER_TUN_TCP_HALFCLOSE");
+    const struct stack_flow_extensions *extensions =
+        halfclose && !strcmp(halfclose, "1") ? vless_flow_extensions() : NULL;
+    return pool_run_ex(o, pc, extensions, ready, arg);
 }
 
 /* Что примет vl_send сейчас (dialer_ops.room): место у транспорта без того, что vl_send ставит

@@ -435,51 +435,23 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
                 else sj_skip(j);
             }
         } else if (!strcmp(k, "xhttpSettings") || !strcmp(k, "splithttpSettings")) {
-            /* splithttpSettings — прежнее имя того же транспорта; панели с ним ещё живут. */
+            sj_ws(j);
+            const char *settings = j->p;
             int f2 = 1;
             char k2[64];
             while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
                 if (!strcmp(k2, "path")) sj_str(j, n->path, sizeof(n->path));
                 else if (!strcmp(k2, "mode")) sj_str(j, n->mode, sizeof(n->mode));
-                /* В конфигурации это поле лежит прямо здесь, а не в `extra`: `extra` — форма
-                 * ССЫЛКИ, в которую те же настройки заворачивают, когда конфигурации нет. */
-                else if (!strcmp(k2, "xPaddingBytes")) {
-                    char pb[32];
-                    sj_str(j, pb, sizeof(pb));
-                    sl_pad_range(n, pb);
-                }
-                /* Число или строка «от-до»: сырое слово, разбирается как в ссылке. */
-                else if (!strcmp(k2, "scMaxEachPostBytes")) {
-                    sj_ws(j);
-                    const char *b = j->p;
-                    sj_skip(j);
-                    char raw[48];
-                    size_t l = (size_t)(j->p - b);
-                    if (l < sizeof raw) { memcpy(raw, b, l); raw[l] = 0; sl_post_range(n, raw); }
-                }
-                else if (!strcmp(k2, "extra")) {
-                    /* Вложенный extra (форма ссылки внутри конфига): тот же просмотр, что у ссылки. */
-                    const char *b = j->p;
-                    sj_skip(j);
-                    size_t l = (size_t)(j->p - b);
-                    char *cp = malloc(l + 1);
-                    if (cp) { memcpy(cp, b, l); cp[l] = 0; sl_parse_extra(n, cp); free(cp); }
-                }
-                else if (!strcmp(k2, "downloadSettings")) {
-                    sj_ws(j);
-                    if (strncmp(j->p, "null", 4) != 0) n->xh_extra = 1;
-                    sj_skip(j);
-                }
-                else if (!strcmp(k2, "sessionPlacement") || !strcmp(k2, "sessionIDPlacement") ||
-                         !strcmp(k2, "seqPlacement") || !strcmp(k2, "uplinkDataPlacement") ||
-                         !strcmp(k2, "xPaddingMethod")) {
-                    char v[32] = "";
-                    sj_ws(j);
-                    if (*j->p == '"') sj_str(j, v, sizeof v); else sj_skip(j);
-                    if (sl_xh_setting_bad(k2, v)) n->xh_extra = 1;
-                }
-                else if (!strcmp(k2, "xPaddingObfsMode")) { if (sj_bool(j)) n->xh_extra = 1; }
+                else if (!strcmp(k2, "host")) sj_str(j, n->http_host, sizeof(n->http_host));
                 else sj_skip(j);
+            }
+            size_t len = (size_t)(j->p - settings);
+            char *raw = strndup(settings, len);
+            if (raw) {
+                sl_parse_extra(n, raw);
+                free(raw);
+            } else {
+                n->xh_extra = 1;
             }
         } else sj_skip(j);
     }

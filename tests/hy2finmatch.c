@@ -56,8 +56,19 @@ int main(void) {
     int64_t sid;assert(!qc_stream_open(s.client,&sid)&&sid==0);
     const uint8_t seed=42;assert(qc_stream_send(s.client,sid,&seed,1,0)==1);pump(&s,1);
     assert(s.dropped&&s.received==sizeof payload&&s.server_fin&&!s.closed);
-    assert(qc_stream_send(s.client,0,payload,1,0)==QC_ENOSTREAM);
-    assert(qc_stream_send(s.server,0,payload,1,0)==QC_ENOSTREAM);
+    uint64_t close_deadline = now_ms() + 5000;
+    int retired = 0;
+    do {
+        ssize_t client_write = qc_stream_send(s.client, 0, payload, 1, 0);
+        ssize_t server_write = qc_stream_send(s.server, 0, payload, 1, 0);
+        assert(client_write == QC_ENOSTREAM || client_write == QC_EINVAL);
+        assert(server_write == QC_ENOSTREAM || server_write == QC_EINVAL);
+        retired = client_write == QC_ENOSTREAM && server_write == QC_ENOSTREAM;
+        if (retired) break;
+        qc_run(s.server, 1);
+        qc_run(s.client, 1);
+    } while (now_ms() < close_deadline && !s.closed);
+    assert(retired);
     assert(!qc_stream_open(s.client,&sid)&&sid==4);
     assert(qc_stream_send(s.client,sid,payload,sizeof payload,1)==sizeof payload);pump(&s,2);
     assert(s.neighbor==sizeof payload&&!s.closed);

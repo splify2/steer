@@ -317,36 +317,114 @@ int sl_xh_setting_bad(const char *key, const char *val) {
     return 0;
 }
 
+/* Строки ключей этого профиля не могут содержать escape или пробелы. Остальные значения
+ * нужны только как признак сформированного JSON-объекта или для проверки умолчаний. */
+static int xh_value(const char *json, const char *key, char *out, size_t cap) {
+    char field[48];
+    snprintf(field, sizeof(field), "\"%s\"", key);
+    const char *k = strstr(json, field);
+    if (!k) { out[0] = 0; return 0; }
+    k += strlen(field);
+    k += strspn(k, " \t\r\n");
+    if (*k++ != ':') return -1;
+    k += strspn(k, " \t\r\n");
+    size_t len;
+    if (*k == '"') {
+        const char *value = ++k;
+        while (*k && *k != '"' && *k != '\\' && (unsigned char)*k >= 0x20) k++;
+        if (*k != '"') return -1;
+        len = (size_t)(k - value);
+        k = value;
+    } else if (*k == '{' || *k == '[') {
+        len = 1;
+    } else {
+        len = strcspn(k, ",} \t\r\n");
+        if (!len) return -1;
+    }
+    if (len >= cap) return -1;
+    memcpy(out, k, len);
+    out[len] = 0;
+    return 1;
+}
+
 static int xh_extra_bad(const char *json) {
     static const char *const keys[] = { "downloadSettings", "sessionPlacement", "sessionIDPlacement",
                                         "seqPlacement", "uplinkDataPlacement", "xPaddingMethod",
                                         "xPaddingObfsMode" };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-        char q[32];
-        snprintf(q, sizeof q, "\"%s\"", keys[i]);
-        const char *k = strstr(json, q);
-        if (!k || !(k = strchr(k + strlen(q), ':'))) continue;
-        k++;
-        while (*k == ' ') k++;
-        /* Значение: содержимое строки или голое слово (true, null, скобка объекта). */
         char v[32];
-        size_t l = 0;
-        if (*k == '"') {
-            k++;
-            while (k[l] && k[l] != '"' && l < sizeof v - 1) l++;
-        } else {
-            while (k[l] && k[l] != ',' && k[l] != '}' && k[l] != ' ' && l < sizeof v - 1) l++;
-            if (*k == '{') l = 1;
-        }
-        memcpy(v, k, l);
-        v[l] = 0;
-        if (sl_xh_setting_bad(keys[i], v)) return 1;
+        if (xh_value(json, keys[i], v, sizeof v) < 0 || sl_xh_setting_bad(keys[i], v))
+            return 1;
     }
     return 0;
 }
 
+static int xh_is_value(const char *json, const char *key, const char *value) {
+    char v[32];
+    return xh_value(json, key, v, sizeof v) >= 0 && !strcmp(v, value);
+}
+
+static int xh_key(const char *json, const char *option, const char *fallback, char key[32], int header) {
+    if (xh_value(json, option, key, 32) < 0) return -1;
+    if (!key[0]) snprintf(key, 32, "%s", fallback);
+    for (char *p = key; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') {
+            if (header) *p += 'a' - 'A';
+        } else if (!(*p >= 'a' && *p <= 'z') && !(*p >= '0' && *p <= '9') &&
+                   *p != '_' && *p != '-' && *p != '.') {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int xh_header_forbidden(const char *name) {
+    const char *const forbidden[] = { "connection", "content-length", "host", "keep-alive",
+                                      "proxy-connection", "te", "transfer-encoding", "upgrade" };
+    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; i++)
+        if (!strcmp(name, forbidden[i])) return 1;
+    return 0;
+}
+
+static int xh_header_settings(struct vless_node *n, const char *json) {
+    if (!xh_is_value(json, "xPaddingObfsMode", "true") ||
+        !xh_is_value(json, "xPaddingPlacement", "queryInHeader") ||
+        !xh_is_value(json, "sessionIDPlacement", "header") ||
+        !xh_is_value(json, "seqPlacement", "query") ||
+        !xh_is_value(json, "uplinkDataPlacement", "header"))
+        return -1;
+    char v[32];
+    if (xh_value(json, "downloadSettings", v, sizeof v) < 0 || (v[0] && strcmp(v, "null")))
+        return -1;
+    struct sl_xh_headers h;
+    if (xh_value(json, "xPaddingMethod", v, sizeof v) < 0) return -1;
+    if (!strcmp(v, "tokenish")) h.pad_method = 't';
+    else if (!v[0] || !strcmp(v, "repeat-x")) h.pad_method = 'x';
+    else return -1;
+    if (xh_value(json, "uplinkHTTPMethod", v, sizeof v) < 0) return -1;
+    if (!strcasecmp(v, "GET")) h.method = 'g';
+    else if (!v[0] || !strcasecmp(v, "POST")) h.method = 'p';
+    else return -1;
+    if (xh_key(json, "sessionIDKey", "x-session", h.session, 1) ||
+        xh_key(json, "seqKey", "x_seq", h.seq, 0) ||
+        xh_key(json, "uplinkDataKey", "x-data", h.uplink, 1) ||
+        xh_key(json, "xPaddingKey", "x_padding", h.padding, 0) ||
+        xh_key(json, "xPaddingHeader", "x-padding", h.padding_header, 1))
+        return -1;
+    if (xh_header_forbidden(h.session) || xh_header_forbidden(h.padding_header) ||
+        !strcmp(h.session, h.padding_header))
+        return -1;
+    size_t uplink_len = strlen(h.uplink);
+    if ((!strncmp(h.session, h.uplink, uplink_len) && h.session[uplink_len] == '-') ||
+        (!strncmp(h.padding_header, h.uplink, uplink_len) && h.padding_header[uplink_len] == '-'))
+        return -1;
+    int len = snprintf(n->headers, sizeof(n->headers), SL_XH_HEADERS_PREFIX "%c%c %s %s %s %s %s",
+                       h.method, h.pad_method, h.session, h.seq, h.uplink, h.padding, h.padding_header);
+    return len < 0 || (size_t)len >= sizeof(n->headers) ? -1 : 0;
+}
+
 void sl_parse_extra(struct vless_node *n, const char *extra) {
-    if (xh_extra_bad(extra)) n->xh_extra = 1;
+    if (xh_extra_bad(extra) && xh_header_settings(n, extra)) n->xh_extra = 1;
     const char *k = strstr(extra, "\"xPaddingBytes\"");
     if (k && (k = strchr(k + 15, ':'))) sl_pad_range(n, k + 1);
     k = strstr(extra, "\"scMaxEachPostBytes\"");
@@ -862,6 +940,12 @@ int sl_link_usable_pre(struct vless_node *n) {
     if (n->tcp_http && !strcmp(n->type, "tcp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "tcp headerType=http не поддержан");
         return 1;
+    }
+    if (!strcmp(n->type, "xhttp") && !strncmp(n->headers, SL_XH_HEADERS_PREFIX,
+                                                sizeof(SL_XH_HEADERS_PREFIX) - 1)) {
+        int packet = !strcmp(n->mode, "packet-up") ||
+                     ((!n->mode[0] || !strcmp(n->mode, "auto")) && strcmp(n->security, "reality"));
+        if (!packet || n->pad_to > 1000) n->xh_extra = 1;
     }
     if (n->xh_extra && !strcmp(n->type, "xhttp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "xhttp: обфускация не поддержана");

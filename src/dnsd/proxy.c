@@ -1,4 +1,5 @@
 #include "dnsd_int.h"
+#include "table_ack.h"
 #include "sindex.h"
 #include "nftnl.h"
 #include "tabfmt.h"
@@ -314,6 +315,9 @@ static void on_sigterm(int sig) { (void)sig; g_running = 0; }
  * старое решение к новым правилам — это класс ошибок, который снаружи не
  * виден вовсе. */
 static unsigned g_rules_gen;
+/* Cache keys contain table-local upstream indices. A retained transport may
+ * complete after its index has acquired a different meaning in a new table. */
+static uint64_t g_cache_gen;
 
 /* Перечитать списки всех каналов.
  *
@@ -362,6 +366,7 @@ static void reload_rules(void) {
 /* Апстримы и кэш из свежей таблицы (dup.h, dcache.c). Кэш сбрасывается всегда: номера апстримов в
  * ключе — номера этой таблицы, и в новой они могли означать другие серверы. */
 static void apply_upstreams(void) {
+    g_cache_gen++;
     dup_apply(g_dup_cfg, g_dup_cfg_n);
     dcache_config(&g_dcache_cfg);
     if (g_dup_cfg_n || g_dcache_cfg.entries)
@@ -406,18 +411,40 @@ static void reassert_routes(void) {
 }
 
 /* Труба таблицы (--table-fd) стала читаемой: дочитать её до EAGAIN (неблокирующая, как и
- * остальные сокеты цикла) и применить каждую полную таблицу, которая в ней собралась — тем же
- * путём, каким SIGHUP применяет новые файлы правил (reload_rules выше): набор каналов уже
- * заменён (tabfmt_feed сама зовёт tabfmt_parse), и reload_rules остаётся загрузить содержимое
- * их файлов и поднять g_rules_gen — благодаря чему ожидания, уже стоящие в g_pending, досчитают
+ * остальные сокеты цикла) и применить каждую полную таблицу вместе с файлами правил
+ * в одном снимке (tabfmt_feed). Только успешная публикация поднимает
+ * g_rules_gen — благодаря чему ожидания, уже стоящие в g_pending, досчитают
  * ответ по СТАРОМУ совпадению (см. rules_gen у struct pending, dnsd_int.h), а не будут молча
  * пересчитаны под таблицу, которой на момент их запроса ещё не было. Ни один считает их
  * протухшими и не трогает — это не в зоне ответственности замены таблицы вовсе.
  *
  * Возвращает 1 — труба открыта и дочитана; 0 — демон её закрыл (EOF: он вышел или убит, см.
- * table_pipe_lost ниже); -1 — труба сломалась не по контракту (испорченный текст): резолверу
- * верить больше нечему, вызывающий обязан завершиться. */
+ * table_pipe_lost ниже). При повреждённом framing граница следующего кадра неизвестна:
+ * труба закрывается, а последняя таблица остаётся действующей на время ожидания демона. */
+static int table_frames(int rc) {
+    int got=0;
+    while (rc == 1 || rc == 2) {
+        if (rc == 1) {
+            fprintf(stderr, "steer dnsd: таблица от демона: %zu доменных канал(ов)\n", g_dch_n);
+            g_rules_gen++;
+            apply_upstreams();
+        } else {
+            fprintf(stderr, "steer[warn] dnsd: таблица отклонена, сохранена прежняя\n");
+        }
+        got=1;
+        if (table_ack_emit(g_table_fd, rc) != 0) return 0;
+        rc = tabfmt_feed(&g_table_feed, NULL, 0);
+    }
+    if (got) reassert_routes();
+    if (rc < 0) {
+        fprintf(stderr, "steer[warn] dnsd: труба таблицы: испорченный текст\n");
+        return 0;
+    }
+    return 1;
+}
 static int table_pipe_readable(void) {
+    /* tabfmt_read_first can have already buffered further complete frames. */
+    if (!table_frames(tabfmt_feed(&g_table_feed,NULL,0))) return 0;
     for (;;) {
         char chunk[4096];
         ssize_t r = read(g_table_fd, chunk, sizeof(chunk));
@@ -428,26 +455,7 @@ static int table_pipe_readable(void) {
             return 0;
         }
         if (r == 0) return 0;
-        int rc = tabfmt_feed(&g_table_feed, chunk, (size_t)r);
-        if (rc < 0) {
-            fprintf(stderr, "steer[warn] dnsd: труба таблицы: испорченный текст\n");
-            return -1;
-        }
-        /* rc == 1 может повториться без нового чтения — демон вправе прислать две таблицы
-         * подряд одной записью, а следующая уже целиком лежит в g_table_feed. */
-        int got = 0;
-        while (rc == 1) {
-            fprintf(stderr, "steer dnsd: таблица от демона: %zu доменных канал(ов)\n", g_dch_n);
-            reload_rules();
-            apply_upstreams();
-            got = 1;
-            rc = tabfmt_feed(&g_table_feed, NULL, 0);
-        }
-        if (got) reassert_routes();
-        if (rc < 0) {
-            fprintf(stderr, "steer[warn] dnsd: труба таблицы: испорченный текст\n");
-            return -1;
-        }
+        if (!table_frames(tabfmt_feed(&g_table_feed,chunk,(size_t)r))) return 0;
     }
 }
 
@@ -473,7 +481,8 @@ static void table_pipe_lost(void) {
     epoll_ctl(g_epfd, EPOLL_CTL_DEL, g_table_fd, NULL);
     close(g_table_fd);
     g_table_fd = -1;
-    g_table_feed.len = 0;             /* недописанная таблица умершего демона — не наша */
+    table_ack_reset(-1);
+    tabfmt_feed_reset(&g_table_feed);  /* недописанная таблица умершего демона — не наша */
     if (!g_running) return;           /* SIGTERM уже пришёл: это остановка, а не пропажа */
     if (g_orphan_sec <= 0 || g_adopt_fd < 0) {
         fprintf(stderr, "steer dnsd: труба таблицы закрыта родителем — выходим\n");
@@ -505,7 +514,8 @@ int table_pipe_take(int fd, long *waited) {
     tev.data.ptr = &g_table_fd;
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &tev) != 0) return -1;
     g_table_fd = fd;
-    g_table_feed.len = 0;
+    table_ack_reset(fd);
+    tabfmt_feed_reset(&g_table_feed);
     *waited = g_orphan_since ? (long)(mono_sec() - g_orphan_since) : 0;
     g_orphan_since = 0;
     return 0;
@@ -629,6 +639,7 @@ static void pending_arm(struct pending *p, const struct sockaddr_storage *from, 
     p->sconn = -1;
     p->cput = 0;
     p->cup = 0;
+    p->cache_gen = g_cache_gen;
     p->qfp = 0;
     p->qsec_end = 0;
     p->quiet = quiet;
@@ -1079,6 +1090,7 @@ static void forward_old(struct pending *p, uint8_t *buf, size_t n, size_t qend,
     p->sconn = -1;
     p->cput = (uint8_t)cacheable;
     p->cup = cup;
+    p->cache_gen = g_cache_gen;
     p->quiet = quiet;
     p->hit = hit;
     p->sets = sets;
@@ -1183,9 +1195,11 @@ static void fakeip_refuse(struct pending *p, const uint8_t *buf, size_t qend, in
 /* Ответ сверху, уже сверенный со своим ожиданием, — один путь для UDP и TCP: доменные каналы,
  * fakeip, наборы, ответ клиенту. Кому отвечать, решает g_tcp_cur (см. reply_client). */
 static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
-    /* Настоящий ответ апстрима — в кэш (dcache.c), пока он ещё не переписан. Из кэша выданный ответ
-     * сюда приходит с cput == 0 и заново не кладётся. */
-    if (p->cput && n > 0) dcache_put(p->cup, buf, (size_t)n, (long)mono_sec());
+    /* Настоящий ответ — в кэш до переписывания. Номер upstream принадлежит таблице,
+     * в которой начат запрос: сохранённый транспорт может ответить после её замены.
+     * Из кэша выданный ответ приходит с cput == 0 и заново не кладётся. */
+    if (p->cput && p->cache_gen == g_cache_gen && n > 0)
+        dcache_put(p->cup, buf, (size_t)n, (long)mono_sec());
     /* Номер клиента возвращается на место ДО любой отправки вниз: клиент сопоставляет
      * ответ с запросом именно по нему, а дальше буфер уходит клиенту и как есть, и
      * переписанным. */
@@ -1379,7 +1393,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
             int maprc = nft_map_set_element6(g_fakeip6_map, f6, r6, known);
             if (maprc == 0) {
                 g_map_fail_since = 0;
-                fakeip_entry_set_real6(qname, r6);
+                fakeip_entry_set_real6(qname, r6, time(NULL));
                 fakeip_route_set6(qname, dch_fakeip_only(sets));
                 if (quiet) return 1;
                 uint8_t out[512];
@@ -1464,7 +1478,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                 g_map_fail_since = 0;               /* серия отказов ядра окончена */
                 /* Record the real backend so a post-restart rehydrate can rebuild
                  * the DNAT map from state without re-resolving every domain. */
-                fakeip_entry_set_real(qname, real_host);
+                fakeip_entry_set_real(qname, real_host, time(NULL));
 
                 /* Route the fake IP into its channel's set as a PERMANENT element.
                  * This replaces the old `nft_add_element(..., ips[0].ttl)`: a TTL
@@ -2459,8 +2473,10 @@ int run_proxy(int listen_port, int upstream_port) {
     int nk_open = nftlk_open();
     g_nk_open = nk_open;
 
-    reload_rules();
+    if (g_table_fd < 0) reload_rules();
     apply_upstreams();
+    if (g_table_fd >= 0 && table_ack_emit(g_table_fd, 1) != 0) return 1;
+    if (g_table_fd >= 0 && g_table_feed.len && !table_pipe_readable()) table_pipe_lost();
     if (g_fakeip_state_path) fakeip_state_load(g_fakeip_state_path);
 
     /* Rehydrate the DNAT map AND the channel sets after a (re)start. fw4 reload /

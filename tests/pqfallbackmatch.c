@@ -21,7 +21,7 @@ extern long tr_nopq_ttl_s;      /* шов trsec.c */
 
 /* ---- заглушки -------------------------------------------------------------------- */
 static char g_cur[64];
-static int g_dials, g_hs, g_last_pq;
+static int g_dials, g_hs, g_last_pq, g_short_hello_profile;
 
 int tr_dial(const char *host, uint16_t port, int timeout_s) {
     (void)port; (void)timeout_s;
@@ -42,6 +42,7 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
     memset(st, 0, sizeof *st);
     st->pq = cfg->pq;
     g_last_pq = cfg->pq;
+    g_short_hello_profile = !cfg->plain && !strcmp(cfg->sni, "www.example.com") && !cfg->alpn;
     *out_len = cfg->pq ? 1760 : 537;
     memset(out, 0x16, *out_len);
     return 0;
@@ -56,7 +57,9 @@ int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_
     (void)t; (void)fd; (void)ch; (void)ss; (void)auth;
     g_hs++;
     if (!strcmp(g_cur, "dead.invalid")) return TLS13_ETIMEOUT;
-    if ((!strcmp(g_cur, "dpi.invalid") || !strcmp(g_cur, "exp.invalid")) && n > 1400) return TLS13_ETIMEOUT;
+    if (!strcmp(g_cur, "responded.invalid")) return TLS13_EHS_TIMEOUT;
+    if ((!strcmp(g_cur, "dpi.invalid") || !strcmp(g_cur, "exp.invalid")) && g_short_hello_profile && n > 1400)
+        return TLS13_ETIMEOUT;
     return 0;
 }
 const char *tls13_verify_reason(void) { return ""; }
@@ -78,16 +81,21 @@ static void check(const char *what, long want, long got) {
 }
 
 /* Открыть связь к узлу; вернуть код, в dials/hs — сколько соединений и рукопожатий это стоило. */
-static int open_to(const char *host, const char *sec, int *dials, int *hs, int *pq) {
+static int open_profile(const char *host, const char *sec, const char *sni, const char *alpn,
+                        int *dials, int *hs, int *pq) {
     struct tr_node n = { .host = host, .port = 443, .type = "tcp", .security = sec,
-                         .sni = "www.example.com", .fp = "chrome",
+                         .sni = sni, .fp = "chrome",
                          .pbk = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", .sid = "0123456789abcdef" };
     struct tr_link l;
     g_dials = g_hs = 0;
-    int rc = tr_link_open(&l, &n, NULL, 1);
+    int rc = tr_link_open(&l, &n, alpn, 1);
     if (rc == 0) close(l.fd);
     *dials = g_dials; *hs = g_hs; *pq = g_last_pq;
     return rc;
+}
+
+static int open_to(const char *host, const char *sec, int *dials, int *hs, int *pq) {
+    return open_profile(host, sec, "www.example.com", NULL, dials, hs, pq);
 }
 
 int main(void) {
@@ -117,9 +125,21 @@ int main(void) {
     check("dpi, второй раз: удалось", 0, open_to("dpi.invalid", "reality", &d, &h, &pq));
     check("dpi, второй раз: одно соединение", 1, d);
     check("dpi, второй раз: сразу без гибрида", 0, pq);
+    check("та же пара адрес/порт, другое имя: удалось", 0,
+          open_profile("dpi.invalid", "reality", "other.example.com", NULL, &d, &h, &pq));
+    check("другое имя: гибрид с первой попытки", 11, d * 10 + pq);
+    check("та же пара адрес/порт, обычный TLS: удалось", 0, open_to("dpi.invalid", "tls", &d, &h, &pq));
+    check("TLS: гибрид с первой попытки", 11, d * 10 + pq);
+    check("та же пара адрес/порт, HTTP/1.1: удалось", 0,
+          open_profile("dpi.invalid", "reality", "www.example.com", "http/1.1", &d, &h, &pq));
+    check("HTTP/1.1: гибрид с первой попытки", 11, d * 10 + pq);
     /* Память — по узлу: другой узел за тем же посредником не наследует решение. */
     check("другой узел: гибрид, как был", 0, open_to("ok.invalid", "tls", &d, &h, &pq));
     check("другой узел: гибрид предложен", 1, pq);
+
+    check("начавшийся ответ не считается потерянным ClientHello", TLS13_EHS_TIMEOUT,
+          open_to("responded.invalid", "reality", &d, &h, &pq));
+    check("таймаут после начала ответа: повтора без гибрида нет", 11, d * 10 + pq);
 
     /* Мёртвый узел: один повтор, не цикл, и в память не попадает. */
     check("dead: отказ таймаутом", TLS13_ETIMEOUT, open_to("dead.invalid", "reality", &d, &h, &pq));

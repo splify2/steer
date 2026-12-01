@@ -13,6 +13,10 @@ int main(int argc,char **argv) {
         .security="tls",.sni="localhost",.fp="chrome",.insecure=1,.path="/lab",.mode=argv[2]};
     if(!strcmp(argv[2],"tcp"))node.type="tcp";
     if(!strcmp(argv[2],"grpc")){node.type="grpc";node.mode="gun";node.service="lab";}
+    const char *fp = getenv("STEER_TEST_FP");
+    if (fp) node.fp = fp;
+    const char *reality_key = getenv("STEER_TEST_REALITY_KEY");
+    if (reality_key) { node.security="reality"; node.pbk=reality_key; node.sid="abcd"; }
     struct transport initial;int rc=transport_open(&initial,&node,5);
     if(rc){fprintf(stderr,"open error %d\n",rc);return 1;}
     /* Same ownership transfer as vl_take: one owner survives, io.ctx rebased. */

@@ -254,6 +254,8 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
     snprintf(nm, sizeof nm, "%s: клиент знает, что рукопожатие завершено", tag);
     check(nm, 1, qc_handshake_done(c.q));
     if (c.hs) {
+        snprintf(nm, sizeof nm, "%s: stale stream cannot close connection", tag);
+        check(nm, QC_ENOSTREAM, qc_stream_send(c.q, 1000000, (const uint8_t *)"x", 1, 0));
         struct qc_stats st;
         qc_stats_get(c.q, &st);
         snprintf(nm, sizeof nm, "%s: алгоритм перегрузки — %s", tag, cli_brutal ? "Brutal" : "не Brutal");
@@ -264,10 +266,12 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
         qc_stats_get(c.q, &st);
         snprintf(nm, sizeof nm, "%s: статистика идёт (отправлено > 300 КБ, RTT задан)", tag);
         check(nm, 1, st.bytes_sent > STREAM_N && st.rtt_us > 0);
-        /* Пакетный ввод-вывод: вызовов UDP заметно меньше, чем пакетов (раньше — по вызову на пакет). */
+        /* CUBIC на петле отправляет крупными пачками. У Brutal число пакетов, готовых к
+         * одному вызову, зависит от pacing и времени пробуждения runner. Проверяем, что
+         * batching действительно сработал, а конкретные границы пачек сверяет qcbatch. */
         snprintf(nm, sizeof nm, "%s: отправка пачками (вызовов %llu на %llu пакетов)", tag,
                  (unsigned long long)st.tx_calls, (unsigned long long)st.pkt_sent);
-        check(nm, 1, st.tx_calls * 2 < st.pkt_sent);
+        check(nm, 1, (cli_brutal ? st.tx_calls : st.tx_calls * 2) < st.pkt_sent);
         snprintf(nm, sizeof nm, "%s: приём пачками (вызовов %llu на %llu пакетов)", tag,
                  (unsigned long long)st.rx_calls, (unsigned long long)st.pkt_recv);
         check(nm, 1, st.rx_calls * 2 < st.pkt_recv);

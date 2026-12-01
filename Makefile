@@ -90,15 +90,17 @@ $(BUILD)/steer-android: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -DSTEER_DEFAULT_PLATFORM=android -o $@ $(CORE_SRC)
 
-test: $(BUILD)/loopfairmatch $(BUILD)/fakeipadmissionmatch $(BUILD)/clock64match $(BUILD)/tunreadermatch
+test: $(BUILD)/loopfairmatch $(BUILD)/fakeipadmissionmatch $(BUILD)/clock64match $(BUILD)/tunreadermatch $(BUILD)/hy2rasmbudget
 test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
 	@$(BUILD)/loopfairmatch
 	@$(BUILD)/clock64match
 	@$(BUILD)/fakeipadmissionmatch
+	@$(BUILD)/hy2rasmbudget
 	@sh tests/run.sh
 	@sh tests/gen.sh
 	@sh tests/snapshot.sh
 	@sh tests/v2match.sh
+	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
 	@sh tests/tgwsmatch.sh
 	@BUILD=$(BUILD) sh tests/obfsserver.sh
@@ -136,6 +138,8 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/buildmatch.sh
 	@sh tests/abimatch.sh
 	@sh tests/srsmatch.sh
+	@sh tests/fit-output.sh
+	@python3 tests/fit-waste.py
 	@$(BUILD)/srsunit
 	@$(BUILD)/procscanmatch
 	@$(BUILD)/modelmatch
@@ -473,7 +477,7 @@ $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daem
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.
 $(BUILD)/pluginmodel: tests/pluginmodel.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pluginmodel.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/pluginmodel.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Обход /proc (src/lib/procscan.c): хвост длинной командной строки.
 $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c src/lib/procscan.h
@@ -651,12 +655,11 @@ $(BUILD)/tls13readmatch: tests/tls13readmatch.c tests/unit.h src/proto/tls/tls13
 	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/tls13readmatch.c src/proto/tls/tls13.c \
 	      -Wl,--unresolved-symbols=ignore-all -ldl
 
-# Общий срок установления связи с узлом (аудит 2.1.0, F1): сервер, капающий ответ по байту, не держит
-# рукопожатие бесконечно — tr_watch_begin в trdial.c закрывает сокет по сроку. Настоящие tr_dial и tls13.c,
-# криптография не нужна (до неё не доходит; хеш транскрипта заглушен в стенде), сеть — петля.
-$(BUILD)/hsdlmatch: tests/hsdlmatch.c tests/unit.h src/proto/transport/trdial.c src/proto/transport/transport.h src/proto/tls/tls13.c src/proto/tls/tls13.h
+# Общий срок: настоящий tr_dial регистрирует socketpair через тестовый шов;
+# TLS использует frozen ClientHello, хеш транскрипта заглушен.
+$(BUILD)/hsdlmatch: tests/hsdlmatch.c tests/unit.h tests/chello-frozen.h src/proto/transport/trdial.c src/proto/transport/transport.h src/proto/tls/tls13.c src/proto/tls/tls13.h src/proto/tls/tls13_offered.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -Isrc/proto/transport -Itests -o $@ tests/hsdlmatch.c \
+	$(CC) $(CFLAGS) -DSTEER_HSDL_TEST -Isrc/lib -Isrc/proto/tls -Isrc/proto/transport -Itests -o $@ tests/hsdlmatch.c \
 	      src/proto/transport/trdial.c src/proto/tls/tls13.c -Wl,--unresolved-symbols=ignore-all -lpthread -ldl
 
 # Запасной путь при потере длинного ClientHello (tr_link_open): TLS и Reality — заглушки стенда, трогается
@@ -938,7 +941,7 @@ clean:
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
-	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/socks-loopback $(BUILD)/vless-loopback out
+	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch $(BUILD)/socks-loopback $(BUILD)/vless-loopback out
 
 # Explicit disposable Linux lab targets; absent from production/all/test lists.
 LAB_LOOPBACK_SRC := experimental/provider/loopback_host.c experimental/provider/stream.c \
@@ -981,6 +984,16 @@ prototype-test: $(BUILD)/steer-prototype
 	python3 experimental/provider/prototype_test.py $(BUILD)/steer-prototype
 .PHONY: prototype-test
 
+$(BUILD)/hy2rasmbudget: tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c -pthread -Wl,--wrap=malloc,--wrap=calloc
+
+.PHONY: protocol-test
+protocol-test:
+	python3 tests/tls13abi.py --baseline v2.1.4
+	python3 tests/tls13post.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --sanitize
+	python3 tests/hy2response_build.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --ngtcp2-library "$(NGTCP2_LIBRARY)" --sanitize
+
 .PHONY: vless-probe-stream-test
 test: vless-probe-stream-test
 vless-probe-stream-test: $(BUILD)/vlessprobematch
@@ -988,6 +1001,44 @@ vless-probe-stream-test: $(BUILD)/vlessprobematch
 $(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll -o $@ $(filter %.c,$^)
+
+.PHONY: dns-cache-generation-test
+dns-cache-generation-test: all
+	unshare -n sh -c 'ip link set lo up && python3 tests/dns_reused_upstream_cache_test.py --binary $(BUILD)/steer'
+
+.PHONY: registry-test
+test: registry-test
+registry-test: $(BUILD)/steerd-registry-test
+	@python3 tests/registrymatch.py $<
+$(BUILD)/steerd-registry-test: tests/registry-backend.c $(CORE_SRC) $(CORE_HDR) VERSION
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DEFS) -o $@ $(CORE_SRC) $< -Wl,--wrap=socket,--wrap=steer_rt_tables_dir,--wrap=steer_tmp_template
+
+.PHONY: apply-rule-fault-test
+apply-rule-fault-test: $(BUILD)/steerd-rule-fault
+	sh tests/apply-rule-fault.sh
+	RULE_TEST_MODE=blackhole4 sh tests/apply-rule-fault.sh
+$(BUILD)/steerd-rule-fault: $(CORE_SRC) $(CORE_HDR) tests/apply-rule-fault.c VERSION
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=sendto,--wrap=socket -o $@ $(CORE_SRC) tests/apply-rule-fault.c
+
+.PHONY: dns-table-ack-test dns-prepare-fault-test plugin-reopen-test
+dns-table-ack-test: $(BUILD)/table-ack-test $(BUILD)/steerd
+	$(BUILD)/table-ack-test
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/table_ack_integration.py --steerd "$(abspath $(BUILD)/steerd)"'
+$(BUILD)/table-ack-test: tests/table_ack_test.c src/dnsd/table_ack.c src/dnsd/table_ack.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/dnsd -o $@ tests/table_ack_test.c src/dnsd/table_ack.c
+$(BUILD)/dns-prepare-fault/steerd: $(CORE_SRC) $(CORE_HDR) tests/dns_prepare_fault_wrap.c VERSION
+	@mkdir -p $(BUILD)/dns-prepare-fault
+	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=tabfmt_feed,--wrap=dch_rules_load,--wrap=strdup -o $@ $(CORE_SRC) tests/dns_prepare_fault_wrap.c
+$(BUILD)/dns-prepare-fault/steer: $(CLIENT_SRC) src/platform/platform.h | $(BUILD)/dns-prepare-fault/steerd
+	@mkdir -p $(BUILD)/dns-prepare-fault
+	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
+dns-prepare-fault-test: $(BUILD)/dns-prepare-fault/steer
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_prepare_fault_test.py --binary "$(abspath $(BUILD)/dns-prepare-fault/steer)"'
+plugin-reopen-test:
+	sh tests/pluginmgr-reopen.sh
 
 .PHONY: switch-ready-test
 switch-ready-test: $(BUILD)/watchreadymatch $(BUILD)/hy2watchmatch
