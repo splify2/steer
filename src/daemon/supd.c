@@ -25,7 +25,7 @@
  * каждого запуска: события прежнего экземпляра не спутать с событиями нового.
  *
  * СТОРОЖУ (демон ещё и с --watch) это состояние — источник здоровья выходов vless и xsteer
- * (fostate.h, watchd.c): смена up/down будит его внеочередным проходом (watchd_helper_changed), а
+ * (fostate.h, watchd.c): смена up/down будит его внеочередным проходом (wake_watch), а
  * обфускатор выхода interface он оживляет не сигналом procd, а просьбой сюда — supd_restart:
  * помощник гасится и поднимается сразу, без паузы падения, с причиной «перезапуск: выход не
  * отвечает» у helper-down. Ход перебора узлов vless отсюда же берут status демона (в процессе,
@@ -234,9 +234,17 @@ static void emit_state(struct supd *s, const struct helper *h, const char *ev, c
  * устройство выхода создаёт наш процесс (vless, xsteer). Обфускатор и мост сторож о здоровье не
  * спрашивает — будить его их событиями незачем. */
 static void wake_watch(struct supd *s, const struct helper *h) {
-    if (!s->d->watch || !s->d->have || h->service) return;
+    if (!s->d->watch || !s->d->have || h->service || h->gone) return;
     const struct output *o = out_by_name(s->d->sp, h->name);
-    if (o && out_engine_managed(o)) watchd_helper_changed(s->d->watch);
+    if (!o || !out_engine_managed(o)) return;
+    const struct plugin_kind *pk = out_plugin_kind(o);
+    /* down (в том числе отвергнутый или вышедший процесс) — выход точно не готов.
+     * up без слежки — лишь устройство, кроме видов с явным health: events (рукопожатие
+     * xsteer). При заказанном перезапуске ждём успокоения, как раньше. */
+    if (!h->restart && (!h->st.up || h->st.watch || (pk && pk->health_events)))
+        watchd_helper_confirmed(s->d->watch);
+    else
+        watchd_helper_changed(s->d->watch);
 }
 
 /* up с устройством (поле dev, evline.h): помощник выхода поднял TUN — привязать к нему маршрут
@@ -266,20 +274,21 @@ static void wake_watch(struct supd *s, const struct helper *h) {
  * Вызывается ДО helper-up подписчикам и до внеочередного прохода: проход, которого будит этот up,
  * видит уже привязанный маршрут, а подписчик, получивший helper-up, — выход, по которому идёт
  * трафик. */
-static void route_up(struct supd *s, struct helper *h, const char *dev) {
+static int route_up(struct supd *s, struct helper *h, const char *dev) {
     struct helper_state *st = &h->st;
-    if (!s->d->have || !dev[0] || !strcmp(st->bound, dev)) return;
+    if (!s->d->have || !dev[0] || !strcmp(st->bound, dev)) return 0;
     struct output *o = out_by_name(s->d->sp, h->name);
-    if (!o || !out_engine_managed(o) || !o->mark || !o->table) return;
+    if (!o || !out_engine_managed(o) || !o->mark || !o->table) return 0;
     if (strcmp(dev, o->device) != 0) {
         fprintf(stderr, LOG_SW "%s %s сообщил устройство %.15s, а у выхода — %s: маршрут не "
                         "привязан\n", h->cmd, h->name, dev, o->device);
-        return;
+        return 0;
     }
-    if (bind_device(o, dev)) return;
+    if (bind_device(o, dev)) return 0;
     snprintf(st->bound, sizeof(st->bound), "%s", dev);
     fprintf(stderr, "steer[info] supervise: %s %s — %s поднят, маршрут выхода привязан "
                     "(таблица %d)\n", h->cmd, h->name, dev, o->table);
+    return 1;
 }
 
 /* health (мост tgws): путь до ДЦ отставлен — оценка пути, а не помощника целиком, поэтому
@@ -469,10 +478,12 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     if (h->service && strcmp(e.ev, "up") && strcmp(e.ev, "down") && strcmp(e.ev, "state") && strcmp(e.ev, "ready"))
         return;
     if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
+        int watch = evline_int(&e, "watch", &v) && v == 1;
+        int changed = !st->up || st->watch != watch;
         st->up = 1;
         st->known = 1;
         st->said_down = 0;
-        st->watch = evline_int(&e, "watch", &v) && v == 1;
+        st->watch = watch;
         /* Клиент, который сам следит за узлом, о потере узла скажет down — status обязан назвать её
          * (node_down, probe_mem), даже если перебора не было: узел, названный в спеке одним номером
          * (nodes: [N]), клиент берёт без перебора и событий node не шлёт. Без этого выход с таким узлом
@@ -482,10 +493,11 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
         st->why[0] = '\0';
         st->why_code[0] = st->why_args[0] = '\0';
         const char *dev = evline_str(&e, "dev");
-        if (dev && !h->service) route_up(s, h, dev);
+        if (dev && !h->service && route_up(s, h, dev)) changed = 1;
         emit_state(s, h, "helper-up", NULL);
-        wake_watch(s, h);
+        if (changed) wake_watch(s, h);
     } else if (!strcmp(e.ev, "down")) {
+        int changed = !st->known || st->up;
         const char *why = evline_str(&e, "why");
         st->up = 0;
         st->known = 1;
@@ -493,7 +505,7 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
         st->since = (long)time(NULL);
         why_set(st, NULL, NULL, "%s", why ? why : "");
         emit_state(s, h, "helper-down", st->why);
-        wake_watch(s, h);
+        if (changed) wake_watch(s, h);
     } else if (!strcmp(e.ev, "node")) {
         if (!evline_int(&e, "n", &v) || !evline_int(&e, "total", &t)) return;
         h->picks = 1;
@@ -542,6 +554,13 @@ static void ev_line(struct supd *s, struct helper *h, const char *line) {
     ev_dispatch(s, h, &e);
     evline_free(&e);
 }
+
+#ifdef STEER_WATCH_FIXTURE
+void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
+    struct supd s = { .d = d };
+    ev_line(&s, h, line);
+}
+#endif
 
 /* Дочитать трубу помощника. 1 — открыта, 0 — конец (закрыта здесь же). */
 static int ev_drain(struct supd *s, struct helper *h) {

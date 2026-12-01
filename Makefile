@@ -108,6 +108,16 @@ $(BUILD)/capabilitiesmatch: tests/capabilitiesmatch.c src/platform/capabilities.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/platform -o $@ tests/capabilitiesmatch.c src/platform/capabilities.c
 
+.PHONY: watch-confirm-test
+test: watch-confirm-test
+watch-confirm-test: $(BUILD)/watchconfirmmatch
+	@$(BUILD)/watchconfirmmatch
+$(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections,--wrap=loop_timer_set -o $@ tests/watchconfirmmatch.c \
+		$(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+
 .PHONY: hy2-initial-ready-test
 test: hy2-initial-ready-test
 hy2-initial-ready-test:
@@ -1048,7 +1058,7 @@ clean:
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
 	       $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
-	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/vlessprobematch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
+	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/vlessprobematch $(BUILD)/watchconfirmmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
 	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/socks-loopback $(BUILD)/vless-loopback out

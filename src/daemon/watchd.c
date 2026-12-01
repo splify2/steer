@@ -88,9 +88,9 @@
  * знает по событиям из трубы (helpers.h, helper_state_of). Проход берёт его отсюда — источник
  * здоровья помощника в памяти (fostate.h), — а не из файлов probe-* и xsteer-*.json, которые
  * помощники с трубой событий и не пишут; обфускатор выхода interface оживляется перезапуском в
- * супервизоре демона (supd_restart), а не сигналом экземпляру procd через ubus. Смена состояния
- * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход через
- * WATCH_SETTLE_S, как событие сети: упавший туннель не ждёт периода. Клиент vless, следящий за
+ * супервизоре демона (supd_restart), а не сигналом экземпляру procd через ubus. Приговор помощника
+ * (watch, health: events или известный down) зовёт проход сразу, а если идут пробы — один раз
+ * после их конца. Один лишь подъём устройства по-прежнему ждёт WATCH_SETTLE_S. Клиент vless, следящий за
  * узлом сам (up с watch), говорит down и о потерянном узле — и выход уходит в отказ или группа на
  * другого члена тем же проходом, без пробы TCP (fostate.h). Без --supervise источник — прежние
  * файлы.
@@ -311,6 +311,8 @@ struct wev {
     char *alive;                  /* имена живых членов через запятую — в куче, любой длины */
 };
 
+enum watch_wake { WAKE_NONE, WAKE_SETTLE, WAKE_NOW };  /* раньше поставленного срока, не позже */
+
 struct watchd {
     struct steerd *d;
     struct loop *l;
@@ -318,8 +320,8 @@ struct watchd {
     int nl;                       /* netlink; -1 — живём одним периодом */
     struct loop_timer *tm;        /* следующий проход: период или успокоение после события */
     struct loop_timer *kill_tm;   /* срок идущего прохода */
-    int settling;                 /* tm стоит на успокоении, а не на периоде */
-    int pending;                  /* после идущего прохода нужен ещё один */
+    enum watch_wake armed;        /* внеочередной срок tm; WAKE_NONE — период или таймер снят */
+    enum watch_wake pending;      /* запрос, пришедший во время прохода */
     int revive_next;              /* ...и в нём члены групп оживляются (FO_PASS_REVIVE) */
     int eventful;                 /* проход идёт по событию сети или смене спеки */
     int on;                       /* движок включён: без этого ни таймера, ни сокета событий */
@@ -511,16 +513,20 @@ static int watchd_dormant(const struct watchd *w) {
     return !w->on || w->hold;
 }
 
-static void watchd_settle(struct watchd *w) {
-    w->eventful = 1;
+static void watchd_request(struct watchd *w, enum watch_wake when) {
     if (watchd_dormant(w)) return;
-    if (w->settling) return;      /* пачка уже ждёт своего прохода — срок не отодвигаем */
-    w->settling = 1;
-    loop_timer_set(w->tm, WATCH_SETTLE_S * 1000L);
+    if (w->run) {
+        if (when > w->pending) w->pending = when;
+        return;
+    }
+    w->eventful = 1;
+    if (when <= w->armed) return;
+    w->armed = when;
+    loop_timer_set(w->tm, when == WAKE_NOW ? 0 : WATCH_SETTLE_S * 1000L);
 }
 
 static void watchd_period(struct watchd *w) {
-    w->settling = 0;
+    w->armed = WAKE_NONE;
     if (watchd_dormant(w)) { loop_timer_stop(w->tm); return; }
     /* Серия молчания у выхода (FO_PASS_RETRY) — следующий проход раньше; период короче
      * WATCH_RETRY_S (стенды) остаётся периодом. */
@@ -533,21 +539,21 @@ static void watchd_period(struct watchd *w) {
 static void watchd_timer(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct watchd *w = arg;
-    w->settling = 0;
+    w->armed = WAKE_NONE;
     if (w->run) return;           /* не бывает: таймер снят на время прохода */
     /* Спеки нет — проходить нечем, и тикать впустую незачем: прочитанная спека (apply, reload,
      * SIGHUP) сама позовёт проход через watchd_spec_changed. Выключатель сменился без
      * reload — сторож засыпает сам, а не проверяет его раз в период. */
     if (!w->d->have) return;
     if (w->cf.enabled && !w->cf.enabled()) { watchd_enable(w, 0); return; }
-    if (w->cf.busy && w->cf.busy(w->cf.busy_arg)) { watchd_settle(w); return; }
+    if (w->cf.busy && w->cf.busy(w->cf.busy_arg)) { watchd_request(w, WAKE_SETTLE); return; }
     /* Набор правил против ядра — перед каждым проходом (шапка, «СВЕРКА НАБОРА ПРАВИЛ»): сейчас,
      * когда своей изменяющей команды нет. Нашлось расхождение — починка встала в очередь и,
      * скорее всего, уже идёт; проход тогда откладывается, как при любой изменяющей команде:
      * он и она пишут одни и те же таблицы. */
     if (w->cf.kcheck) {
         w->cf.kcheck(w->cf.busy_arg);
-        if (w->cf.busy && w->cf.busy(w->cf.busy_arg)) { watchd_settle(w); return; }
+        if (w->cf.busy && w->cf.busy(w->cf.busy_arg)) { watchd_request(w, WAKE_SETTLE); return; }
     }
     watchd_drain(w);                         /* пачка, ради которой ждали, — в этот проход */
     watchd_pass_start(w);
@@ -562,13 +568,8 @@ static void watchd_nl(struct loop *l, int fd, uint32_t ev, void *arg) {
     /* Во время прохода: событие об устройстве, которое проход сам оживляет, — след его работы и
      * выбрасывается; чужое — настоящее, и после прохода нужен ещё один (шапка, «СОБЫТИЯ ВО
      * ВРЕМЯ ПРОХОДА»). На телефоне сторож интерфейсы не трогает — там настоящее любое. */
-    if (w->run) {
-        if (!plat()->netifd || w->foreign) w->pending = 1;
-        w->foreign = 0;
-        return;
-    }
+    if (!w->run || !plat()->netifd || w->foreign) watchd_request(w, WAKE_SETTLE);
     w->foreign = 0;
-    watchd_settle(w);
 }
 
 void watchd_spec_changed(struct watchd *w) {
@@ -576,13 +577,15 @@ void watchd_spec_changed(struct watchd *w) {
     /* Устройства раздачи новой спеки — с номерами, какие есть сейчас (шапка, «УСТРОЙСТВА
      * РАЗДАЧИ»). Только при открытом сокете: без него событий и не будет. */
     if (w->nl >= 0) watchd_lan_seed(w);
-    if (watchd_dormant(w)) return;
-    if (w->run) w->pending = 1;
-    else watchd_settle(w);
+    watchd_request(w, WAKE_SETTLE);
 }
 
 void watchd_helper_changed(struct watchd *w) {
     watchd_spec_changed(w);
+}
+
+void watchd_helper_confirmed(struct watchd *w) {
+    if (w) watchd_request(w, WAKE_NOW);
 }
 
 /* ---- проход ------------------------------------------------------------------------------ */
@@ -696,13 +699,14 @@ static void watchd_after(struct watchd *w) {
      * интерфейс не мгновенно), — повод пройти ещё раз и вернуть выход. */
     if (plat()->netifd) {
         watchd_drain(w);
-        if (w->foreign) w->pending = 1;
+        if (w->foreign && !w->pending) w->pending = WAKE_SETTLE;
     }
     w->foreign = 0;
     w->rev_n = 0;
     if (w->pending) {
-        w->pending = 0;
-        watchd_settle(w);
+        enum watch_wake when = w->pending;
+        w->pending = WAKE_NONE;
+        watchd_request(w, when);
     } else {
         watchd_period(w);
     }
@@ -714,11 +718,22 @@ static void watchd_pass_done(void *arg, int res) {
     struct watchd *w = arg;
     if (res & FO_PASS_REVIVE) {
         w->revive_next = 1;
-        w->pending = 1;
+        watchd_request(w, WAKE_SETTLE);
     }
     if (res & FO_PASS_RETRY) w->retry = 1;
     watchd_after(w);
 }
+
+#ifdef STEER_WATCH_FIXTURE
+/* Без netlink и процессов: входные события и конец прохода идут обычным путём. */
+struct watchd *watchd_fixture(struct steerd *d, int on, int hold, int running) {
+    static struct watchd w;
+    w = (struct watchd){ .d = d, .nl = -1, .on = on, .hold = hold, .cf.period_s = 60 };
+    if (running) w.run = (void *)&w;
+    return &w;
+}
+void watchd_fixture_done(struct watchd *w, int res) { watchd_pass_done(w, res); }
+#endif
 
 static void watchd_kill(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
@@ -817,8 +832,9 @@ static void watchd_lat_kick(void *arg, const char *group) {
     if (watchd_dormant(w)) return;
     fprintf(stderr, "steer[info] watch: %s: по замеру быстрее другой член — внеочередной проход\n",
             group);
-    if (w->run) { w->pending = 1; return; }
-    w->settling = 1;
+    if (w->run) { watchd_request(w, WAKE_SETTLE); return; }
+    if (w->armed == WAKE_NOW) return;
+    w->armed = WAKE_NOW;
     loop_timer_set(w->tm, 0);
 }
 
@@ -951,7 +967,7 @@ void watchd_enable(struct watchd *w, int on) {
     if (on) {
         watchd_nl_up(w);
         w->eventful = 1;
-        w->settling = 0;
+        w->armed = WAKE_NONE;
         if (!w->hold) loop_timer_set(w->tm, 0);
         return;
     }
@@ -964,7 +980,7 @@ void watchd_enable(struct watchd *w, int on) {
     }
     loop_timer_stop(w->kill_tm);
     loop_timer_stop(w->tm);
-    w->settling = w->pending = 0;
+    w->armed = w->pending = WAKE_NONE;
     watchd_nl_down(w);
     /* И замеры групп: выключенный движок — ни одного пробуждения. */
     folat_stop(w->lat);
@@ -975,7 +991,7 @@ void watchd_release(struct watchd *w) {
     w->hold = 0;
     if (!w->on || w->run) return;
     w->eventful = 1;
-    w->settling = 0;
+    w->armed = WAKE_NONE;
     loop_timer_set(w->tm, 0);
 }
 
@@ -985,16 +1001,12 @@ void watchd_preempt(struct watchd *w) {
     w->run = NULL;
     wev_clear(w);
     loop_timer_stop(w->kill_tm);
-    w->pending = 0;
+    w->pending = WAKE_NONE;
     /* Следующий проход — после успокоения (он сверит всё заново по ядру и памяти); таймер периода
      * был снят на время прохода. */
-    watchd_settle(w);
+    watchd_request(w, WAKE_SETTLE);
 }
 
 void watchd_stop(struct watchd *w) {
-    if (w && w->run) {
-        fo_pass_abort(w->run);
-        w->run = NULL;
-    }
-    if (w) folat_stop(w->lat);
+    watchd_enable(w, 0);
 }
