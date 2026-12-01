@@ -609,6 +609,24 @@ static void watchd_schedule_next(struct watchd *w) {
     }
 }
 
+#ifdef STEER_WATCH_FIXTURE
+/* Drive the scheduler without opening the real watcher's netlink socket. */
+struct watchd *watchd_fixture(int on, int hold, int running) {
+    static struct watchd w;
+    w = (struct watchd){ .on = on, .hold = hold, .nl = -1 };
+    if (running) w.run = (void *)&w;
+    return &w;
+}
+void watchd_fixture_network_event(struct watchd *w) {
+    if (w->run) w->pending |= WATCH_PENDING_SETTLE;
+    else watchd_settle(w);
+}
+void watchd_fixture_complete(struct watchd *w) {
+    w->run = NULL;
+    watchd_schedule_next(w);
+}
+#endif
+
 /* ---- проход ------------------------------------------------------------------------------ */
 
 /* Событие прохода — в очередь до конца прохода. */

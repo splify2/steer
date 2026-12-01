@@ -976,7 +976,7 @@ switch-ready-test: $(BUILD)/watchreadymatch $(BUILD)/hy2watchmatch
 test: switch-ready-test
 $(BUILD)/watchreadymatch: tests/watchreadymatch.c src/daemon/watchd.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $<
+	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^)
 $(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wildcard src/proto/hysteria2/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $< -lpthread
+	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $(filter %.c,$^) -lpthread
