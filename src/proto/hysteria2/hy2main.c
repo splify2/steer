@@ -9,7 +9,7 @@
  * рукопожатием QUIC и авторизацией, — но НЕ мешает живому соединению: проба идёт своим сокетом, а
  * решение «узел потерян» принимает только после двух неудач подряд.
  *
- * Под демоном (evline_enabled) клиент говорит `up` с dev при появлении устройства, `down` с
+ * Под демоном слежка говорит `up` с watch и dev, когда есть устройство и узел проверен, `down` с
  * причиной, когда узел перестал отвечать, и снова `up`, когда ответил; демон привязывает маршрут
  * по dev и принимает слово клиента о здоровье узла (docs/ctl.md). Смена узла на ходу невозможна —
  * соединение одно и несёт параметры одного узла, — поэтому, когда свой узел молчит, а другой
@@ -317,7 +317,7 @@ static struct {
     const struct hy2_node *nodes;
     const int *sel;
     size_t sel_n;
-    int cur, checked;
+    int cur, initial;          /* до первого приговора по узлу, взятому без пробы */
     char dev[16];
 } g_nw = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -336,8 +336,14 @@ static void nw_up(int watch) {
 void hy2_watch_seen(int rc) {
     if (!__atomic_load_n(&g_nw.on, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_nw.mu);
-    if (rc == 0) g_nw.streak = 0;
-    else if (++g_nw.streak >= NW_STREAK) {
+    int kick;
+    if (rc == 0) {
+        g_nw.streak = 0;
+        kick = g_nw.initial;   /* не приговор: разбудить слежку, пусть сверит QUIC */
+    } else {
+        kick = ++g_nw.streak >= NW_STREAK;
+    }
+    if (kick) {
         g_nw.kick = 1;
         pthread_cond_signal(&g_nw.cv);
     }
@@ -390,7 +396,7 @@ static void *nw_thread(void *arg) {
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
     int up = 1, fails = 0;
     uint64_t retry = NW_RETRY_S;
-    uint64_t due = nw_now_ms() + (g_nw.checked ? (uint64_t)g_nw_period_s * 1000ull : 0);
+    uint64_t due = nw_now_ms() + (g_nw.initial ? 0 : (uint64_t)g_nw_period_s * 1000ull);
     char why[256];
     int hs;
     for (;;) {
@@ -402,15 +408,21 @@ static void *nw_thread(void *arg) {
              * ответ проверки: отдельное рукопожатие и авторизация раз в interval ничего к нему не
              * прибавили бы, а узлу — лишнее соединение каждую минуту. Проба — когда соединения
              * нет или узел замолчал. */
-            if (hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
+            int first = g_nw.initial;
+            int ok = hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0;
+            /* Пока отдельная проба ждала ответа, рабочий мог уже пройти авторизацию. */
+            if (!ok && first) ok = hy2c_alive();
+            if (!ok && ++fails < 2) { due = nw_now_ms() + NW_CONFIRM_S * 1000ull; continue; }
+            pthread_mutex_lock(&g_nw.mu);
+            g_nw.initial = 0;
+            if (ok) g_nw.streak = 0;
+            pthread_mutex_unlock(&g_nw.mu);
+            if (ok) {
+                if (first) nw_up(1);
                 fails = 0;
-                pthread_mutex_lock(&g_nw.mu);
-                g_nw.streak = 0;
-                pthread_mutex_unlock(&g_nw.mu);
                 due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
                 continue;
             }
-            if (++fails < 2) { due = nw_now_ms() + NW_CONFIRM_S * 1000ull; continue; }
             up = 0;
             fails = 0;
             retry = NW_RETRY_S;
@@ -464,7 +476,7 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
     g_nw.sel = sel;
     g_nw.sel_n = sel_n;
     g_nw.cur = cur;
-    g_nw.checked = checked;
+    g_nw.initial = !checked;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, thread_stack(512 * 1024));
@@ -477,13 +489,21 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
         pthread_mutex_unlock(&g_nw.mu);
         fprintf(stderr, LOG_W2 "поток слежки за узлом не создался (%s) — потерю узла клиент "
                         "не заметит\n", strerror(err));
+        /* Готово устройство, не обязательно узел: без watch здоровье проверяет демон. */
         nw_up(0);
         return;
     }
     __atomic_store_n(&g_nw.on, 1, __ATOMIC_RELEASE);
-    nw_up(1);
+    if (checked) nw_up(1);
     pthread_mutex_unlock(&g_nw.mu);
 }
+
+#ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_watch_start(const struct hy2_node *nodes, const int *sel, size_t n, int cur,
+                          int checked, const char *dev) {
+    watch_start(nodes, sel, n, cur, checked, dev);
+}
+#endif
 
 /* ---- подъём выхода ---------------------------------------------------------------------------- */
 
@@ -502,7 +522,7 @@ struct ready_arg {
     int cur, checked;
 };
 
-/* Устройство поднято: сказать демону up и завести слежку. Маршрут выхода ставит демон по dev
+/* Устройство поднято: завести слежку, не дожидаясь в ready проверки узла. Маршрут ставит демон по dev
  * (docs/ctl.md); без демона его не ставит никто — об этом одна строка в журнал. */
 static void h2_ready(void *arg, const char *dev) {
     const struct ready_arg *ra = arg;

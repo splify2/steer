@@ -108,6 +108,11 @@ $(BUILD)/capabilitiesmatch: tests/capabilitiesmatch.c src/platform/capabilities.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/platform -o $@ tests/capabilitiesmatch.c src/platform/capabilities.c
 
+.PHONY: hy2-initial-ready-test
+test: hy2-initial-ready-test
+hy2-initial-ready-test:
+	@CC="$(CC)" sh tests/hy2initialreadymatch.sh
+
 .PHONY: vless-probe-stream-test
 test: vless-probe-stream-test
 vless-probe-stream-test: $(BUILD)/vlessprobematch
