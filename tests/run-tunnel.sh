@@ -119,6 +119,11 @@ fi
 #
 # Скачиваем В ФАЙЛ и сверяем размер: «код возврата 0» без проверки длины однажды уже
 # показал 3200 Мбит/с за ноль секунд, то есть измерил не то.
+# Считаем вызовы во время передачи. Регистрация постоянных дескрипторов при
+# старте зависит от числа рабочих потоков и не относится к обработке окна.
+if [ -n "$TRACE" ]; then
+    trace_start=$(grep -c 'epoll_ctl(' "$WORK/ctl.txt" || true)
+fi
 s=$(date +%s.%N)
 pids=""
 i=1; while [ "$i" -le "$STREAMS" ]; do
@@ -141,7 +146,9 @@ dropped=0
     sed -n 's/.*packets \([0-9]*\).*/\1/p' | head -1)
 
 if [ -n "$TRACE" ]; then
-    ctl=$(wc -l < "$WORK/ctl.txt")
+    trace_end=$(grep -c 'epoll_ctl(' "$WORK/ctl.txt" || true)
+    ctl=$((trace_end - trace_start))
+    [ "$ctl" -gt 0 ] || { echo "ОШИБКА: strace не увидел epoll_ctl при открытии потока"; exit 1; }
     echo "  epoll_ctl за прогон: $ctl"
     if [ "$ctl" -gt 32 ]; then
         echo "  ОШИБКА: epoll_ctl $ctl раз за $MB МБ (ждали не больше 32): подписка дескрипторов снова перестраивается на каждом проходе"
