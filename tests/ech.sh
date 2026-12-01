@@ -11,8 +11,8 @@
 #   отказ:    сервер без ECH, чужой ключ — оба дают «сервер не принял ECH» (TLS13_EECH), а не молчаливое
 #             рукопожатие с открытым именем; испорченный список и значение «домен+https://…» (запрос из DNS) —
 #             узел не годен с названной причиной.
-# Успех рукопожатия отличается от отказа по тексту ответа vencprobe; проба VLESS после него зависит от сети у
-# сервера (запрос к 1.1.1.1:80) и при её отсутствии заканчивается иначе — это не отказ ECH и не провал стенда.
+# После рукопожатия Xray направляет запрос пробы на HTTP-сервер стенда: успех требует ответа цели
+# через VLESS, внешняя сеть не нужна. Отказы ECH и разбора ссылки различаются по причине и коду выхода.
 #
 # Чего нет — громкий пропуск (echo + выход 0), как у xudp.sh и venc.sh.
 set -eu
@@ -32,6 +32,7 @@ trap cleanup EXIT INT TERM
 
 BASE=$((23000 + $$ % 20000))
 P_ECH=$((BASE + 1)); P_NOECH=$((BASE + 2)); P_CHACHA=$((BASE + 3))
+P_HTTP=$((BASE + 4))
 U=00000000-0000-0000-0000-000000000001
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$W/k.pem" -out "$W/c.pem" \
@@ -60,6 +61,9 @@ print(base64.b64encode(struct.pack(">H", 32) + priv + struct.pack(">H", len(cfg)
 PY
 CLIST=$(sed -n 1p "$W/chacha.txt"); CKEYS=$(sed -n 2p "$W/chacha.txt")
 
+mkdir "$W/origin"
+(cd "$W/origin" && exec python3 -m http.server "$P_HTTP" --bind 127.0.0.1) >"$W/http.log" 2>&1 &
+PIDS="$PIDS $!"
 cat > "$W/x.json" <<EOF
 {"log": {"loglevel": "warning"},
  "inbounds": [
@@ -75,7 +79,8 @@ cat > "$W/x.json" <<EOF
    "settings": {"clients": [{"id": "$U"}], "decryption": "none"},
    "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"echServerKeys": "$CKEYS",
      "certificates": [{"certificateFile": "$W/c.pem", "keyFile": "$W/k.pem"}]}}}],
- "outbounds": [{"protocol": "freedom"}]}
+ "outbounds": [{"protocol": "freedom", "settings": {"redirect": "127.0.0.1:$P_HTTP",
+                "finalRules": [{"action": "allow"}]}}]}
 EOF
 "$XRAY" run -c "$W/x.json" >"$W/x.log" 2>&1 &
 PIDS="$PIDS $!"
@@ -87,12 +92,13 @@ FAILS=0
 # узел — по имени localhost: разбор подписки отбрасывает узлы 127.0.0.0/8 («отвечать некому»).
 probe() { # название порт ожидание(принят|отказ|негоден) список
 	name=$1; port=$2; want=$3; lst=$4
-	out=$("$PROBE" probe "vless://$U@localhost:$port?type=tcp&security=tls&sni=test.example&pcs=$PCS${lst:+&ech=$(urlenc "$lst")}" 1 2>&1 | tr '\n' ' ') || true
-	case "$out" in
-		*"не принял ECH"*) got=отказ ;;
-		*"узел не годен"*) got=негоден ;;
-		*"ECH:"*|*"доказал"*|*"испорчен"*|*"закрыт"*) got="ошибка ($out)" ;;
-		*) got=принят ;;
+	rc=0
+	out=$("$PROBE" probe "vless://$U@localhost:$port?type=tcp&security=tls&sni=test.example&pcs=$PCS${lst:+&ech=$(urlenc "$lst")}" 1 2>&1) || rc=$?
+	case "$rc:$out" in
+		0:*) got=принят ;;
+		1:*"не принял ECH"*) got=отказ ;;
+		2:*"узел не годен"*) got=негоден ;;
+		*) got="ошибка (rc=$rc)" ;;
 	esac
 	if [ "$got" = "$want" ]; then echo "  ok   $name"; else echo "  FAIL $name: ожидали $want, получили $got [$out]"; FAILS=$((FAILS + 1)); fi
 }
