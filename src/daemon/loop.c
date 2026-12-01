@@ -49,15 +49,20 @@ struct loop_sig {
     void *arg;
 };
 
+/* At most 127 extra pointers per loop, independent of max fd. A prime
+ * bucket count also spreads out common power-of-two fd strides. */
+enum { IO_SMALL_LIMIT = 16, IO_BUCKETS = 127 };
+
 struct loop {
     int ep, sfd, tfd;
-    struct loop_io *ios;
+    struct loop_io *ios, **io_buckets; /* live: one small list OR fixed hash chains */
+    struct loop_io *retired;           /* unlinked from lookup, still visible to this batch */
+    size_t nio;
     struct loop_timer *timers;
     struct loop_kid *kids;
     struct loop_sig sigs[3];          /* SIGHUP, SIGTERM, SIGINT */
     int64_t armed;                    /* на какой срок взведён timerfd; 0 — снят */
     int stop, code;
-    int reap_dead;                    /* в ios есть снятые записи */
     struct loop_timer *first;         /* candidate for earliest deadline */
     int64_t other_min;                /* lower bound for all other deadlines; 0 = none */
 };
@@ -102,9 +107,18 @@ fail:
     return NULL;
 }
 
+static void io_list_free(struct loop_io *io) {
+    while (io) { struct loop_io *next = io->next; free(io); io = next; }
+}
+
 void loop_free(struct loop *l) {
     if (!l) return;
-    while (l->ios) { struct loop_io *n = l->ios->next; free(l->ios); l->ios = n; }
+    io_list_free(l->ios);
+    if (l->io_buckets) {
+        for (size_t i = 0; i < IO_BUCKETS; i++) io_list_free(l->io_buckets[i]);
+        free(l->io_buckets);
+    }
+    io_list_free(l->retired);
     while (l->timers) { struct loop_timer *n = l->timers->next; free(l->timers); l->timers = n; }
     while (l->kids) { struct loop_kid *n = l->kids->next; free(l->kids); l->kids = n; }
     if (l->ep >= 0) close(l->ep);
@@ -120,10 +134,38 @@ void loop_stop(struct loop *l, int code) {
 
 /* ---- дескрипторы ---------------------------------------------------------------------- */
 
-static struct loop_io *io_find(struct loop *l, int fd) {
-    for (struct loop_io *io = l->ios; io; io = io->next)
-        if (io->fd == fd && !io->dead) return io;
-    return NULL;
+static struct loop_io **io_bucket(struct loop *l, int fd) {
+    return l->io_buckets ? &l->io_buckets[(unsigned)fd % IO_BUCKETS] : &l->ios;
+}
+
+static void io_push(struct loop_io **head, struct loop_io *io) {
+    io->next = *head;
+    *head = io;
+}
+
+static void io_promote(struct loop *l) {
+    l->io_buckets = calloc(IO_BUCKETS, sizeof(*l->io_buckets));
+    if (!l->io_buckets) return; /* optional; crossing the threshold again may retry */
+
+    /* close without DEL followed by reuse can leave several live records for
+     * the same number. Reinsert oldest first so MOD/DEL still pick the newest. */
+    struct loop_io *oldest = NULL;
+    while (l->ios) {
+        struct loop_io *io = l->ios;
+        l->ios = io->next;
+        io_push(&oldest, io);
+    }
+    while (oldest) {
+        struct loop_io *io = oldest;
+        oldest = io->next;
+        io_push(io_bucket(l, io->fd), io);
+    }
+}
+
+static struct loop_io **io_find(struct loop *l, int fd) {
+    struct loop_io **p = io_bucket(l, fd);
+    while (*p && (*p)->fd != fd) p = &(*p)->next;
+    return p;
 }
 
 int loop_fd_add(struct loop *l, int fd, uint32_t events, loop_fd_cb cb, void *arg) {
@@ -137,13 +179,14 @@ int loop_fd_add(struct loop *l, int fd, uint32_t events, loop_fd_cb cb, void *ar
     ev.events = events;
     ev.data.ptr = io;
     if (epoll_ctl(l->ep, EPOLL_CTL_ADD, fd, &ev) != 0) { free(io); return -1; }
-    io->next = l->ios;
-    l->ios = io;
+    if (l->nio == IO_SMALL_LIMIT && !l->io_buckets) io_promote(l);
+    io_push(io_bucket(l, fd), io);
+    l->nio++;
     return 0;
 }
 
 int loop_fd_mod(struct loop *l, int fd, uint32_t events) {
-    struct loop_io *io = io_find(l, fd);
+    struct loop_io *io = *io_find(l, fd);
     if (!io) { errno = ENOENT; return -1; }
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -153,21 +196,20 @@ int loop_fd_mod(struct loop *l, int fd, uint32_t events) {
 }
 
 void loop_fd_del(struct loop *l, int fd) {
-    struct loop_io *io = io_find(l, fd);
+    struct loop_io **p = io_find(l, fd);
+    struct loop_io *io = *p;
     if (!io) return;
     epoll_ctl(l->ep, EPOLL_CTL_DEL, fd, NULL);
+    *p = io->next;
+    l->nio--;
     io->dead = 1;
-    l->reap_dead = 1;
+    io_push(&l->retired, io);
 }
 
 static void io_reap(struct loop *l) {
-    if (!l->reap_dead) return;
-    struct loop_io **pp = &l->ios;
-    while (*pp) {
-        if ((*pp)->dead) { struct loop_io *d = *pp; *pp = d->next; free(d); }
-        else pp = &(*pp)->next;
-    }
-    l->reap_dead = 0;
+    if (!l->retired) return;
+    io_list_free(l->retired);
+    l->retired = NULL;
 }
 
 /* ---- таймеры -------------------------------------------------------------------------- */
