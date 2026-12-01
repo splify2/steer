@@ -205,6 +205,7 @@ struct host {
     struct steer_prototype_socks_vpn_allowlist socks_vpn;
 #ifdef STEER_PROTOTYPE_HY2
     struct steer_draft_hy2_datagram_budget datagram_budget;
+    unsigned hy2_tcp_limit;
 #endif
     int store_busy, durability_uncertain;
     int experimental_durable_split, split_fenced;
@@ -950,6 +951,7 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
 #endif
 #ifdef STEER_PROTOTYPE_HY2
         case STEER_PROTOTYPE_HYSTERIA2:
+            if(steer_hy2_profile_set_tcp_limit(credentials[i].hy2,h->hy2_tcp_limit))return 0;
             if (steer_hy2_stream_backend_create(h->loop,h->buffers,credentials[i].hy2,
                 g->number,i+1,4*CLIENTS,2*CLIENTS*CAPACITY,16*CLIENTS,
                 STEER_PROTOTYPE_HY2_OUTBOUND_DRAIN_MS,generation_retired,g,&g->hy2_out[i]).code)return 0;
@@ -1944,6 +1946,13 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
         if(used+1>=capacity)return 0;
         out[used++]=']';
     }
+#ifdef STEER_PROTOTYPE_HY2
+    if(h->client_limit==CLIENTS) {
+        n=snprintf(out+used,capacity-used,",\"hy2TcpFlowsPerOutbound\":%u",h->hy2_tcp_limit);
+        if(n<0||(size_t)n>=capacity-used)return 0;
+        used+=(size_t)n;
+    }
+#endif
     n=snprintf(out+used,capacity-used,",\"capabilities\":{\"spec_v3_profile\":\"linked-socks-v1\",\"spec_v3_vless_tcp\":true,"
         "%s%s\"spec_v3_socks_tcp_userpass\":true,\"spec_v3_socks_vpn_bind\":{\"auth\":\"userpass\",\"addresses\":[",wg_cap,inbound_cap);
     if(n<0||(size_t)n>=capacity-used)return 0;
@@ -2438,6 +2447,12 @@ int steer_prototype_main(int argc, char **argv)
         }
 #endif
 #if defined(STEER_PROTOTYPE_WG_NETNS) && defined(STEER_PROTOTYPE_HY2)
+        else if(!strcmp(argv[i],"--hy2-outbound-tcp-flows") && i+1<argc && !h.hy2_tcp_limit){
+            if(!strcmp(argv[i+1],"16"))h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
+            else if(!strcmp(argv[i+1],"24"))h.hy2_tcp_limit=STEER_HY2_EXPANDED_TCP_FLOWS;
+            else return 2;
+            i+=2;
+        }
         else if(!strcmp(argv[i],"--direct-tcp-clients") && i+1<argc && !h.client_limit){
             if(!strcmp(argv[i+1],"100"))h.client_limit=100;
             else if(!strcmp(argv[i+1],"1000"))h.client_limit=1000;
@@ -2459,6 +2474,10 @@ int steer_prototype_main(int argc, char **argv)
         else return 2;
     }
     if(h.experimental_durable_split&&!state_dir)return 2;
+#ifdef STEER_PROTOTYPE_HY2
+    if(h.hy2_tcp_limit&&(h.client_limit||linked_wg||inbound_validate||inbound_runtime))return 2;
+    if(!h.hy2_tcp_limit)h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
+#endif
     if(h.client_limit&&(linked_wg||inbound_validate||inbound_runtime))return 2;
     if(h.experimental_durable_split&&(linked_wg||inbound_validate))return 2;
     if(inbound_runtime&&(linked_wg||inbound_validate||!state_dir))return 2;

@@ -6,6 +6,7 @@
 #include <sys/types.h>
 
 struct steer_hy2_profile;
+enum { STEER_HY2_DEFAULT_FLOWS = 16, STEER_HY2_EXPANDED_TCP_FLOWS = 24 };
 struct steer_hy2_tcp;
 enum steer_hy2_state {
     STEER_HY2_OPENING, STEER_HY2_READY, STEER_HY2_FINISHED,
@@ -19,6 +20,9 @@ enum steer_hy2_state {
 int steer_hy2_profile_prepare(uint64_t generation, const char *upstream,
     uint16_t port, const char *tls_name, const char *ca_path, const char *password,
     struct steer_hy2_profile **out);
+/* Owner only, before handing the prepared TCP profile to the backend.
+ * Datagram admission keeps its original bound. */
+int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *, unsigned limit);
 void steer_hy2_profile_retire(struct steer_hy2_profile *);
 /* NULL is a no-op. Returns -1 (without consuming) while any flow owns it. */
 int steer_hy2_profile_destroy(struct steer_hy2_profile *);

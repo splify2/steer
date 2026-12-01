@@ -9,6 +9,7 @@ from pathlib import Path
 import select
 import socket
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -16,6 +17,8 @@ import time
 
 from hy2_tcp_client_test import certificate, Echo
 from hy2_adapter_test import line
+from hy2_udp_client_test import owned_udp
+from managed_baseline import proc_stats
 from prototype_prepare_fault_test import receive, start_request
 from prototype_socks_outbound_test import original
 from prototype_test import control, core, free_port, roundtrip
@@ -31,11 +34,39 @@ def peer(binary, crt, key, target, env):
         assert select.select([process.stdout], [], [], 5)[0], "Hysteria server readiness"
         port = process.stdout.readline().strip()
         assert port.isdecimal(), "Hysteria server exited before readiness"
-        yield int(port)
+        yield int(port), process.pid
         assert process.poll() is None
     finally:
         process.terminate()
         process.communicate(timeout=5)
+
+
+@contextlib.contextmanager
+def cli_peer(binary, crt, key, env):
+    """The upstream CLI takes a config; unlike the Go lab peer it does not print a port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    config = crt.parent / "capacity-server.yaml"
+    config.write_text(f"listen: 127.0.0.1:{port}\ntls:\n  cert: {crt}\n  key: {key}\n"
+                      f"auth:\n  type: password\n  password: {env['STEER_LAB_HY2_TOKEN']}\n"
+                      "disableUDP: true\n")
+    process = subprocess.Popen([binary, "--disable-update-check", "-c", str(config), "server"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        until = time.monotonic() + 5
+        while not owned_udp(process.pid, port):
+            assert process.poll() is None and time.monotonic() < until, "upstream CLI not listening"
+            time.sleep(.02)
+        yield port, process.pid
+        assert process.poll() is None, "upstream CLI exited during capacity test"
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
 
 @contextlib.contextmanager
@@ -47,7 +78,8 @@ def flow(port, target, code=0, domain=None):
         else:
             name = domain.encode("ascii")
             sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + target.to_bytes(2, "big"))
-        assert response(sock) == code
+        reply = response(sock)
+        assert reply == code, f"SOCKS CONNECT reply {reply}, expected {code}"
         yield sock
 
 
@@ -56,10 +88,132 @@ def count(echo):
         return echo.accepted
 
 
+def peer_echo_sockets(pid, target):
+    """Established connections *from the oracle*, not the echo server's accepted fds."""
+    proc = Path(f"/proc/{pid}")
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            sockets.add(os.readlink(fd))
+        except FileNotFoundError:  # an unrelated fd may close during enumeration
+            pass
+    connections = set()
+    for table in ("tcp", "tcp6"):
+        for row in (proc / "net" / table).read_text().splitlines()[1:]:
+            fields = row.split()
+            if (fields[3] == "01" and int(fields[2].split(":")[1], 16) == target
+                    and f"socket:[{fields[9]}]" in sockets):
+                connections.add(fields[9])
+    return connections
+
+
+def core_pid(path):
+    with socket.socket(socket.AF_UNIX) as ctl:
+        ctl.settimeout(3)
+        ctl.connect(str(path))
+        pid, _, _ = struct.unpack("3i", ctl.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        ctl.sendall(b"STATUS\n")
+        while ctl.recv(8192):  # sample idle after the core closes this control fd
+            pass
+        return pid
+
+
+def capacity(path, socks, echo, oracle_pid, n):
+    target = echo.server_address[1]
+    pid = core_pid(path)
+
+    def settled(clients, accepted, fd=None):
+        until = time.monotonic() + 5
+        while True:
+            code, status = control(path, "STATUS")
+            assert code == 200 and status["capabilities"]["spec_v3_hysteria2_tcp_outbound"]
+            limit = status.get("hy2TcpFlowsPerOutbound")
+            assert type(limit) is int and limit == n, f"STATUS.hy2TcpFlowsPerOutbound: {limit!r}, expected {n}"
+            assert status["generation"] == status["retainedGenerations"] == 1
+            sockets = peer_echo_sockets(oracle_pid, target)
+            stats = proc_stats(pid)
+            observed = status["activeClients"], len(sockets), count(echo)
+            if observed == (clients, clients, accepted) and (fd is None or stats["fd"] == fd):
+                return sockets, dict(stats, flows=clients)
+            assert time.monotonic() < until, (clients, accepted, fd, observed, stats)
+            time.sleep(.02)
+
+    def finish(sock):
+        sock.shutdown(socket.SHUT_WR)
+        assert sock.recv(1) == b"", "expected EOF after final echo"
+        sock.close()
+
+    start = time.monotonic()
+    _, idle = settled(0, 0)
+    with contextlib.ExitStack() as stack:
+        def admitted(i):
+            sock = stack.enter_context(flow(socks, target))
+            roundtrip(sock, f"admitted:{i}".encode())
+            return sock
+
+        held = [admitted(i) for i in range(n)]
+        original_sockets, peak = settled(n, n)
+        assert peak["fd"] > idle["fd"]
+        with flow(socks, target, code=1):  # numeric echo would be reachable via direct
+            pass
+        sockets, _ = settled(n, n)
+        assert sockets == original_sockets, "rejection disturbed an admitted flow"
+
+        finish(held.pop(n // 2))
+        survivors, _ = settled(n - 1, n)
+        assert survivors < original_sockets
+        new = admitted(n)
+        for i, sock in enumerate(held):
+            roundtrip(sock, f"survivor:{i}".encode())
+        roundtrip(new, b"replacement")
+        sockets, _ = settled(n, n + 1)
+        assert survivors < sockets, "replacement displaced an old connection"
+        for sock in [*held, new]:
+            finish(sock)
+    _, release = settled(0, n + 1, fd=idle["fd"])
+    return {"idle": idle, "peak": peak, "release": release, "echo_accepts": n + 1,
+            "rejected": 1, "survivors": n - 1, "elapsed_ms": round((time.monotonic() - start) * 1000, 1)}
+
+
 def apply(path, doc, rev):
     code, body = control(path, "APPLY", doc, rev)
     assert code == 200 and body["revision"] == rev + 1, (code, body)
     return rev + 1
+
+
+def capacity_after_apply(path, socks, echo, oracle_pid, doc, n, idle_fd):
+    """Keep an old QUIC flow usable while the new generation fills its own budget."""
+    pid, target = core_pid(path), echo.server_address[1]
+    accepted = count(echo)
+
+    def wait_state(live, generations):
+        end = time.monotonic() + 5
+        while True:
+            code, st = control(path, "STATUS")
+            assert code == 200 and st["generation"] == 2 and st["hy2TcpFlowsPerOutbound"] == n
+            seen = (st["activeClients"], st["retainedGenerations"], len(peer_echo_sockets(oracle_pid, target)))
+            if seen == (live, generations, live) and (live or proc_stats(pid)["fd"] == idle_fd):
+                return
+            assert time.monotonic() < end, (seen, live, generations, proc_stats(pid))
+            time.sleep(.02)
+
+    with contextlib.ExitStack() as peers:
+        with flow(socks, target) as old:
+            roundtrip(old, b"before apply")
+            apply(path, doc, 1)
+            new = [peers.enter_context(flow(socks, target)) for _ in range(n)]
+            wait_state(n + 1, 2)
+            with flow(socks, target, code=1):
+                pass
+            assert count(echo) == accepted + 1 + n
+            roundtrip(old, b"after new generation is full")
+            old.shutdown(socket.SHUT_WR)
+            assert old.recv(1) == b""
+        wait_state(n, 1)
+        for i, sock in enumerate(new):
+            roundtrip(sock, f"new generation:{i}".encode())
+    wait_state(0, 1)
+    return {"old_survivors": 1, "new_flows": n, "release_fd": idle_fd}
 
 
 def blocked_ca(binary, directory, staged, rotated, env, target, socks):
@@ -110,8 +264,9 @@ def run(args, echo, directory):
            "STEER_TEST_HY2_CA": str(ca), "STEER_TEST_HY2_OTHER_CA": str(other),
            "STEER_TEST_HY2_BROKEN_CA": str(broken)}
     target = echo.server_address[1]
-    with peer(args.server, crt, key, target, env) as upstream, \
-            peer(args.server, crt, key, target, env) as replacement:
+    with contextlib.ExitStack() as peers:
+        upstream, oracle_pid = peers.enter_context(cli_peer(args.hysteria_cli, crt, key, env)
+            if args.hysteria_cli else peer(args.server, crt, key, target, env))
         socks, direct = free_port(), free_port()
         base = original(socks, direct)
         staged = copy.deepcopy(base)
@@ -135,6 +290,15 @@ def run(args, echo, directory):
         }
         staged["routing"]["rules"].append({"name": "via-hy2", "match": {"inbound": ["via"]},
                                             "outbound": "hy"})
+        if args.capacity:
+            extra = ("--hy2-outbound-tcp-flows", "24") if args.capacity == 24 else ()
+            with core(args.core, directory, staged, extra_env=env, extra_args=extra) as path:
+                result = capacity(path, socks, echo, oracle_pid, args.capacity)
+                if args.capacity == 24:
+                    result["after_apply"] = capacity_after_apply(
+                        path, socks, echo, oracle_pid, staged, args.capacity, result["idle"]["fd"])
+                return result
+        replacement, _ = peers.enter_context(peer(args.server, crt, key, target, env))
         rotated = copy.deepcopy(staged)
         rotated["outbounds"]["hy"]["endpoint"]["port"] = replacement
         rotated["outbounds"]["hy"]["security"]["server_name"] = "127.0.0.1"
@@ -252,12 +416,22 @@ def run(args, echo, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", required=True)
-    parser.add_argument("--server", required=True)
+    upstream = parser.add_mutually_exclusive_group(required=True)
+    upstream.add_argument("--server", help="Go lab server built from tests/hy2_outbound_oracle.go")
+    upstream.add_argument("--hysteria-cli", help="independent upstream hysteria CLI (capacity only)")
+    parser.add_argument("--capacity", nargs="?", const=16, type=int, choices=(16, 24),
+                        help="only run the capacity regression (loopback netns): default 16, or opt in to 24")
     parser.add_argument("--minimal", help="non-HY2 core or Nano binary")
     parser.add_argument("--fault-core", help="optional steer-prototype-hy2-fault with a CA read barrier")
     parser.add_argument("--drain-wait", type=float, default=35)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="managed-hy2-out-", dir="/tmp/opencode") as temp, \
+    if args.hysteria_cli and not args.capacity:
+        parser.error("--hysteria-cli requires --capacity")
+    if args.capacity and (not __debug__ or socket.if_nameindex() != [(1, "lo")]):
+        parser.error("--capacity requires assertions enabled and a loopback-only netns")
+    if args.capacity and (args.minimal or args.fault_core):
+        parser.error("--minimal and --fault-core are smoke checks, not capacity checks")
+    with tempfile.TemporaryDirectory(prefix="managed-hy2-out-", dir=None if args.capacity else "/tmp/opencode") as temp, \
             socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo:
         echo.lock = threading.Lock()
         echo.accepted = 0
@@ -265,8 +439,11 @@ if __name__ == "__main__":
         thread = threading.Thread(target=echo.serve_forever, daemon=True)
         thread.start()
         try:
-            run(args, echo, Path(temp))
+            result = run(args, echo, Path(temp))
         finally:
             echo.shutdown()
             thread.join(timeout=5)
-    print("PASS HY2 managed outbound: validation, TCP, trust/name/auth, no fallback, drain, restart")
+    if args.capacity:
+        print("PASS HY2 named TCP outbound capacity:", json.dumps(result, sort_keys=True))
+    else:
+        print("PASS HY2 managed outbound: validation, TCP, trust/name/auth, no fallback, drain, restart")

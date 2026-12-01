@@ -55,7 +55,8 @@ SOCKS UDP и WG device. Это не матрица комбинаций прот
 * За пределами opt-in сохраняются отдельные лимиты: у named VLESS TCP —
   32 backend streams; у named SOCKS — 32 pending opens; у HY2 inbound —
   8 QUIC-соединений и 32 flow на слушатель; у HY2 outbound — 16 flow на
-  профиль. Общий UDP-бюджет Full — 8 receive slots, 256 КиБ upload, 64
+  профиль по умолчанию. [Отдельная опция Full для 24 TCP-потоков HY2](named-hy2-tcp-budget.md)
+  не совмещается с расширенным `direct`. Общий UDP-бюджет Full — 8 receive slots, 256 КиБ upload, 64
   пакета. У WG свои допуск, привязка и жизненный цикл устройства.
 
 ### Измерение
@@ -178,7 +179,7 @@ Full). Нужны GCC, Python 3.9+, Linux `/proc`, util-linux, iproute2 и пр�
 создание namespaces/mount. Перед запуском убедиться, что доступны CPU 0,1.
 
 ```sh
-R=$(mktemp -d /tmp/opencode/direct-tcp.XXXXXX)
+R=$(mktemp -d "${TMPDIR:-/tmp}/steer-direct-tcp.XXXXXX")
 make -C experimental/provider CC=gcc BUILD="$R/bin" SDK="$SDK" PROTOCOLS="$PROTOCOLS" \
   NGTCP2_LIB="$LIB/libngtcp2.a" WOLFSSL_SERVER_LIB="$LIB/libwolfssl-server.a" \
   "$R/bin/steer-prototype-hy2-wg-netns" >"$R/build-full.log" 2>&1 &&
@@ -192,5 +193,6 @@ taskset -c 0,1 sh experimental/provider/direct_tcp_budget_test.sh \
 `steer-protocols` `ff827a1ce5b736a66c4027da659e7d4f91048385`, база core
 `fe636fd`. Стенд сам создаёт отдельные net/PID/mount namespaces с единственным
 `lo`, затем запускает обе стороны с UID 65534. Результат — четыре строки
-отрицательных проверок запуска и четыре строки измерений, включая отдельные
+отрицательных проверок запуска direct, одна строка проверок несовместимых
+опций HY2 и четыре строки измерений, включая отдельные
 снимки с закреплённым поколением и после повторного освобождения.

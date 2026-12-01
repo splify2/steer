@@ -301,6 +301,12 @@ async def run(binary, profile, n):
             state = Path(tmp) / "state"
             state.mkdir(mode=0o700)
             with core(binary, tmp, doc, state_directory=state, extra_args=args) as ctl:
+                status = control(ctl, "STATUS")[1]
+                if profile == "Full" and n == 32:
+                    # Keep this direct-TCP gate usable against pre-option builds.
+                    assert status.get("hy2TcpFlowsPerOutbound", 16) == 16
+                else:
+                    assert "hy2TcpFlowsPerOutbound" not in status
                 pid, = map(int, Path(f"/proc/self/task/{os.getpid()}/children").read_text().split())
                 data = await asyncio.wait_for(exercise(ctl, doc, pid, n, port, echo), 90)
                 print(json.dumps(dict(profile=profile, nofile=resource.getrlimit(resource.RLIMIT_NOFILE),
@@ -320,6 +326,16 @@ def negative(full, nano, tmp):
             assert str(limit+1).encode() in r.stderr
         print(json.dumps(dict(rejected_option=value, binary=binary, nofile=limit, rc=r.returncode,
                               diagnostic=r.stderr.decode().strip())), flush=True)
+    hy = "--hy2-outbound-tcp-flows"
+    direct = ["--direct-tcp-clients", "100"]
+    cases = [(nano, [hy, "24"]), (full, [hy]), (full, [hy, "0"]), (full, [hy, "25"]),
+             (full, [hy, "24", hy, "16"]), (full, [hy, "24", *direct]),
+             (full, [*direct, hy, "24"]), (full, [hy, "24", "--allow-wg-stream-netns"])]
+    for binary, args in cases:
+        r = subprocess.run([binary, "--config", str(cfg), "--control", tmp+"/ctl", *args],
+                           capture_output=True, timeout=5)
+        assert r.returncode == 2 and not r.stdout, (binary, args, r)
+    print(json.dumps(dict(rejected_hy2_budget_cases=len(cases))), flush=True)
 
 
 def main(full, nano):

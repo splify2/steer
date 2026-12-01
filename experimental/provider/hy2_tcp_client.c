@@ -16,7 +16,6 @@
 
 #define WINDOW (64u * 1024u)
 #define CA_MAX (1024u * 1024u)
-#define MAX_FLOWS 16u
 #define PASSWORD_MAX 256u
 #define NAME_MAX_BYTES 254u
 
@@ -25,7 +24,7 @@ struct steer_hy2_profile {
     struct qc_tls *tls;
     char upstream[INET6_ADDRSTRLEN], name[NAME_MAX_BYTES + 1], password[PASSWORD_MAX + 1];
     uint16_t port;
-    unsigned live, retired;
+    unsigned live, retired, tcp_limit;
 };
 
 enum stage { TLS, AUTH_START, AUTH_RESPONSE, REQUEST, RESPONSE, PAYLOAD };
@@ -128,7 +127,15 @@ int steer_hy2_profile_prepare(uint64_t generation,const char *upstream,uint16_t 
     memcpy(p->password,password,n+1);
     p->port=port;
     p->generation=generation;
+    p->tcp_limit=STEER_HY2_DEFAULT_FLOWS;
     *out=p;
+    return 0;
+}
+
+int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *p,unsigned limit) {
+    if(!p||p->live||p->retired||
+       (limit!=STEER_HY2_DEFAULT_FLOWS&&limit!=STEER_HY2_EXPANDED_TCP_FLOWS))return -1;
+    p->tcp_limit=limit;
     return 0;
 }
 
@@ -253,7 +260,7 @@ int steer_hy2_tcp_open(struct steer_hy2_profile *p,uint64_t generation,const cha
     uint16_t port,uint64_t now,uint64_t deadline,struct steer_hy2_tcp **out) {
     if(!out) return -1;
     *out=NULL;
-    if(!p||p->generation!=generation||p->retired||p->live>=MAX_FLOWS||
+    if(!p||p->generation!=generation||p->retired||p->live>=p->tcp_limit||
        !name(target,1)||!port||deadline<=now) return -1;
     struct steer_hy2_tcp *f=calloc(1,sizeof *f);
     if(!f) return -1;
@@ -433,7 +440,7 @@ int steer_hy2_udp_open(struct steer_hy2_profile *p, uint64_t generation, const c
     uint8_t ip[16];
     char canonical[INET6_ADDRSTRLEN];
     int family = target ? numeric(target, ip) : 0;
-    if (!p || p->generation != generation || p->retired || p->live >= MAX_FLOWS ||
+    if (!p || p->generation != generation || p->retired || p->live >= STEER_HY2_DEFAULT_FLOWS ||
         !family || !inet_ntop(family, ip, canonical, sizeof canonical) || !peer_address(canonical) ||
         !port || deadline <= now) return -1;
     struct steer_hy2_udp *f = calloc(1, sizeof *f);
