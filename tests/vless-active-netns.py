@@ -2,7 +2,10 @@
 """Offline packaged VLESS pool test: python3 tests/vless-active-netns.py PACKAGE XRAY.
 
 Needs Linux private mount/net/PID namespaces, TUN, nft, iproute2 and Python 3.
-Tests node identities and publications, not concurrent user streams or WAN speed.
+Default: 70 node identities/publications. For the packaged watch index and TCP byte gate:
+  ... PACKAGE XRAY --heap-slots 1024   # threshold; 1056 also crosses a 4096-byte PIPE_BUF
+Needs a hard RLIMIT_NOFILE of at least slots + 256; raises only the fixture's soft limit.
+The large gate reads the helper's status file and independent Xray access log. No WAN.
 """
 import argparse
 from collections import Counter
@@ -17,12 +20,18 @@ import tempfile
 import time
 
 
-N, BASE, ADDR = 70, 18000, '10.77.0.1'
+BASE, ADDR = 18000, '10.77.0.1'
 UUID = '8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124'
 PEER = ['ip', 'netns', 'exec', 'relay']
 
 
-def inner(pkg, xray, logs, baseline):
+def inner(pkg, xray, logs, baseline, heap_slots):
+    N = heap_slots or 70
+    started = time.monotonic()
+    if heap_slots:
+        import vless_watch_heap as heap
+        heap.limit(N)
+
     def run(*cmd, **kw):
         return sp.run(cmd, check=True, timeout=10, **kw)
 
@@ -70,7 +79,7 @@ def inner(pkg, xray, logs, baseline):
                       'settings': {'decryption': 'none', 'clients': [{'id': UUID}]}}
                      for i in range(N + 1)],
         'outbounds': [{'tag': 'origin', 'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}]}))
-    start('xray', [*PEER, xray, 'run', '-c', config], env={**os.environ, 'GOMAXPROCS': '2'})
+    xray_proc = start('xray', [*PEER, xray, 'run', '-c', config], env={**os.environ, 'GOMAXPROCS': '2'})
     want_ports = {str(BASE + i) for i in range(N + 1)} | {'80'}
     wait('all Xray listeners and origin',
          lambda: want_ports <= {l.split()[3].rsplit(':', 1)[-1] for l in
@@ -85,15 +94,20 @@ def inner(pkg, xray, logs, baseline):
     conf.write_text(json.dumps({
         'api': '1.5', 'plugin': {'id': 'vless', 'version': 'fixture'},
         'output': {'name': 'vl', 'kind': 'tunnel:vless', 'device': 'vl',
-                   'keys': {'subscription': str(sub), 'nodes': list(range(N + 1)), 'active': N, 'interval': 2},
+                   'keys': {'subscription': str(sub), 'active': N, 'interval': 2,
+                            **({'by': 'site'} if heap_slots else {'nodes': list(range(N + 1))})},
                    'mark': '0x00100000', 'mark_mask': '0x0ff00000', 'table': 100, 'sock_mark': '0',
                    'sock_mark_required': False, 'ipv6': False, 'tcp_port': 9480}, 'paths': {'plugin_state': '/run'}}))
     rd, wr = os.pipe()
-    os.set_blocking(rd, False)
+    if not heap_slots:
+        os.set_blocking(rd, False)
     helper = start('vless', [pkg / 'plugins/vless/bin/vless', 'vless', 'vl', '--conf', conf],
                    pass_fds=(wr,), env={**os.environ, 'LD_LIBRARY_PATH': str(pkg),
-                                       'STEER_TUN_THREADS': '1', 'STEER_EVENT_FD': str(wr)})
+                                       'STEER_TUN_THREADS': '1', 'STEER_EVENT_FD': str(wr),
+                                       **({'STEER_TUN_SPARES': '0'} if heap_slots else {})})
     os.close(wr)
+    if heap_slots:
+        return heap.exercise(N, logs, helper, xray_proc, rd, access, BASE, run, wait, PEER, started)
     buf, active, health = bytearray(), [], []
     path = Path('/run/vl.status.json')
 
@@ -126,6 +140,8 @@ def inner(pkg, xray, logs, baseline):
         state = json.loads(path.read_text()) if path.exists() else {}
         if not active or not state.get('up') or not state.get('active'):
             return
+        if 'watch_index' in state:
+            raise RuntimeError('small pool unexpectedly published watch_index')
         items = state['active']
         ids = [x['index'] for x in items]
         published = 64 if baseline else N
@@ -165,7 +181,10 @@ if __name__ == '__main__':
     parser.add_argument('pkg', type=Path)
     parser.add_argument('xray', type=Path)
     parser.add_argument('--baseline-64', action='store_true', help='require the historical truncation instead')
+    parser.add_argument('--heap-slots', type=int, choices=(1024, 1056), help='opt-in guarded scheduler + real data gate')
     args = parser.parse_args()
+    if args.heap_slots and args.baseline_64:
+        parser.error('--heap-slots is incompatible with --baseline-64')
     pkg, xray = (p.resolve(strict=True) for p in (args.pkg, args.xray))
     ns = [os.readlink('/proc/self/ns/' + k) for k in ('net', 'mnt', 'pid')]
     if 'VLESS_ACTIVE_PARENT' not in os.environ:
@@ -177,4 +196,4 @@ if __name__ == '__main__':
     logs, net, mnt, pid = json.loads(os.environ['VLESS_ACTIVE_PARENT'])
     if os.getpid() != 1 or any(a == b for a, b in zip(ns, (net, mnt, pid))) or socket.if_nameindex() != [(1, 'lo')]:
         sys.exit('refusing to run outside fresh net/mount/PID namespaces')
-    inner(pkg, xray, Path(logs), args.baseline_64)
+    inner(pkg, xray, Path(logs), args.baseline_64, args.heap_slots)

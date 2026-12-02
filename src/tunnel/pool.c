@@ -136,6 +136,7 @@ int geo_trace(const char *dev, char cc[3], char *why, size_t wn) __attribute__((
  * PL_STREAK отказов подряд), после которых узел всё равно мёртв. */
 #define PL_UNPROVEN    2
 #define PL_TIMEOUT_S   8
+#define PL_HEAP_MIN    1024
 /* Обрыв соединения зовёт проверку не чаще, чем раз в столько: обрывы приходят пачкой (все соединения
  * умершего узла рвутся по одному сроку), а проверке хватает одной. */
 #define PL_LOST_GAP_MS 5000
@@ -403,6 +404,8 @@ static void pl_publish_locked(void) {
     char why[sizeof g_pl.why];
     pthread_mutex_lock(&g_pl.mu);
     if (!g_pl.live_valid) pl_index_live();
+    /* Setup-time watch index, not a health verdict. Omit for small pools. */
+    const char *watch_index = g_pl.n < PL_HEAP_MIN ? NULL : (g_pl.heap ? "heap" : "scan");
     int pending = g_pl.initial_pending;
     int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n;
     int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
@@ -482,6 +485,7 @@ static void pl_publish_locked(void) {
             fputs(",\"geo_failed\":true", f);
         }
     }
+    if (watch_index) fprintf(f, ",\"watch_index\":\"%s\"", watch_index);
     if (g_pl.cf.proto->extra) fprintf(f, ",%s", g_pl.cf.proto->extra);
     fprintf(f, ",\"want\":%d,\"slots\":%d,\"by\":\"%s\",\"active\":[", g_pl.cf.active, g_pl.n,
             pl_by_name(g_pl.cf.by));
@@ -697,7 +701,6 @@ int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
 /* Watch scheduler. Do not index the common small pool. A heap entry is a SLOT
  * (including down/empty), not a node. An eligible kick compares by slot only;
  * otherwise compare (due, slot), exactly as the ascending scan below. */
-#define PL_HEAP_MIN 1024
 static int pl_urgent(int i) {
     const struct pl_slot *s = &g_pl.slot[i];
     return s->kick && s->up && s->node >= 0;
