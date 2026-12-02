@@ -425,16 +425,16 @@ static int emit_room(void *arg, const unsigned char *p, size_t n) {
 /* Гоняет ответ сервера так, как гоняет стек: read при непустом, deliver, снова — пока не
  * кончится вход и не опустеет has_data. Возвращает 0 либо код отказа дайлера. */
 static int pump_down(const struct dialer_ops *ops, const struct px_node *n, void *sess,
-                     const unsigned char *rx, size_t rxn) {
-    static unsigned char buf[TUNNEL_BUF];
+                     const unsigned char *rx, size_t rxn, size_t read_cap) {
+    static unsigned char buf[64 * 1024];
     feed_reset(rx, rxn);
-    g_rx_chunk = TUNNEL_BUF;
+    g_rx_chunk = read_cap;
     g_big_n = 0; g_pass_max = 0; g_overflow = 0;
     int rc = 0;
     for (int guard = 0; guard < 100000 && (g_rx_off < g_rx_n || ops->has_data(sess)); guard++) {
         const unsigned char *data = buf; size_t got = 0;
         g_pass_n = 0;
-        if (ops->read(sess, buf, sizeof buf, &data, &got)) { rc = -2; break; }
+        if (ops->read(sess, buf, read_cap, &data, &got)) { rc = -2; break; }
         if (got && (rc = ops->deliver(n, sess, 0, data, got, emit_room, NULL)) != 0) break;
     }
     g_rx_chunk = 4096;
@@ -471,7 +471,7 @@ static size_t ss_stream(unsigned char *rx, unsigned char *want, size_t *want_n, 
     return o;
 }
 
-static void ss_down_case(const char *name, int method, int is2022, int nch, size_t plen) {
+static void ss_down_case(const char *name, int method, int is2022, int nch, size_t plen, size_t read_cap) {
     const struct dialer_ops *ops = &proxy_ss_dialer;
     struct px_node n; memset(&n, 0, sizeof n);
     n.proto = PX_SS; n.ss_method = method; n.ss_key_n = 16;
@@ -486,7 +486,7 @@ static void ss_down_case(const char *name, int method, int is2022, int nch, size
     unsigned char *rx = malloc(nch * (plen + 40) + 200), *want = malloc((size_t)nch * plen);
     size_t want_n, rxn = ss_stream(rx, want, &want_n, is2022, reqsalt, nch, plen);
     char t[160];
-    int rc = pump_down(ops, &n, sess, rx, rxn);
+    int rc = pump_down(ops, &n, sess, rx, rxn, read_cap);
     snprintf(t, sizeof t, "%s: поток цел при месте в кольце TUNNEL_BUF+1024 за проход", name);
     check(t, 0, rc);
     snprintf(t, sizeof t, "%s: отказов emit из-за места нет", name);
@@ -499,11 +499,14 @@ static void ss_down_case(const char *name, int method, int is2022, int nch, size
 }
 
 static void test_ss_down_room(void) {
-    ss_down_case("ss aes-gcm, куски 8158 (Xray)", SS_AES128_GCM, 0, 40, 8158);
-    ss_down_case("ss aes-gcm, куски 16383", SS_AES128_GCM, 0, 20, 0x3FFF);
-    ss_down_case("ss 2022, куски 8158", SS_2022_AES128, 1, 40, 8158);
-    ss_down_case("ss 2022, кусок 40000 больше кольца за проход", SS_2022_AES128, 1, 4, 40000);
-    ss_down_case("ss 2022, кусок 65535 (предел SIP022)", SS_2022_AES128, 1, 3, 0xFFFF);
+    ss_down_case("ss aes-gcm, куски 8158 (Xray)", SS_AES128_GCM, 0, 40, 8158, TUNNEL_BUF);
+    ss_down_case("ss aes-gcm, куски 16383", SS_AES128_GCM, 0, 20, 0x3FFF, TUNNEL_BUF);
+    ss_down_case("ss 2022, куски 8158", SS_2022_AES128, 1, 40, 8158, TUNNEL_BUF);
+    ss_down_case("ss 2022, кусок 40000 больше кольца за проход", SS_2022_AES128, 1, 4, 40000, TUNNEL_BUF);
+    ss_down_case("ss 2022, кусок 65535 (предел SIP022)", SS_2022_AES128, 1, 3, 0xFFFF, TUNNEL_BUF);
+    /* Размер read в downstream_pump. Несколько полных кадров приходят за один read. */
+    ss_down_case("ss aes-gcm, чтение 64 КиБ", SS_AES128_GCM, 0, 40, 8158, 64 * 1024);
+    ss_down_case("ss 2022, чтение 64 КиБ", SS_2022_AES128, 1, 40, 8158, 64 * 1024);
 }
 
 static void test_vmess_down_room(void) {
@@ -529,7 +532,7 @@ static void test_vmess_down_room(void) {
         put_pat(rx + o, PL, (unsigned char)i); put_pat(want + wn, PL, (unsigned char)i);
         o += PL; wn += PL; memset(rx + o, 0, 16); o += 16;
     }
-    int rc = pump_down(ops, &n, sess, rx, o);
+    int rc = pump_down(ops, &n, sess, rx, o, TUNNEL_BUF);
     check("vmess: поток цел при месте в кольце TUNNEL_BUF+1024 за проход", 0, rc);
     check("vmess: отказов emit из-за места нет", 0, g_overflow);
     check("vmess: нагрузка без искажений и в порядке", 1, g_big_n == wn && !memcmp(g_big, want, wn));

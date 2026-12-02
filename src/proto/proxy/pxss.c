@@ -405,6 +405,9 @@ static int ss_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
         return -1;
     }
+    /* ss_tcp_down отдаёт до TUNNEL_BUF байт за проход. Если взять больше из TCP, после
+     * второго кадра может остаться шифротекст, для которого уже нет места в acc. */
+    if (s->has_enc && cap > TUNNEL_BUF) cap = TUNNEL_BUF;
     if (s->out_off < s->out_n) {                      /* остаток прошлого куска — раньше сокета */
         size_t k = s->out_n - s->out_off;
         if (k > cap) k = cap;
