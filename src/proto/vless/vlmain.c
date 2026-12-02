@@ -21,6 +21,7 @@
 #include "vldial.h"
 #include "vlcmd.h"
 #include "pool.h"
+#include "poolstart.h"
 #include "evline.h"
 #include "jsonw.h"
 #include "pktun.h"
@@ -358,11 +359,13 @@ static const char *vl_pool_name(const void *node) {
 }
 
 /* Проверка узла наперегонки (pool_race_first): имя выхода — для строки состояния, номер проверки — «k из n». */
-static const char *out_name_race;
+static struct pool_start_checks startup;
 static int vl_race_probe(void *arg, int id, char *why, size_t n) {
+    pool_start_check(&startup);
     return vless_probe(&((const struct vless_node *)arg)[id], 8, why, n);
 }
 static void vl_race_start(void *arg, int id, size_t k, size_t n) {
+    startup.phase = POOL_START_LAUNCH;
     (void)arg; (void)id;
     vl_probe_report("running", (int)k, (int)n);
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
@@ -493,7 +496,6 @@ int cmd_vless(const struct pk_out *po) {
         /* Кандидаты — наперегонки (pool_race_first, I-535): первый ответивший побеждает, а мёртвые первые
          * узлы не держат подъём по 8 с на каждый. Порядок предпочтения — порядок запуска. */
         char why[256];
-        out_name_race = out_name;
         struct pool_race pr = { .n = sel_n, .ids = sel, .probe = vl_race_probe, .arg = g_nodes,
                                 .on_start = vl_race_start, .on_fail = vl_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
@@ -501,9 +503,10 @@ int cmd_vless(const struct pk_out *po) {
     }
     if (chosen < 0) {
         vl_probe_report("failed", 0, (int)sel_n);
-        evline_emit("down", "why", EVLINE_STR, "ни один узел подписки не отвечает",
-                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "ни один узел подписки не отвечает\n");
+        char msg[POOL_START_REASON_CAP];
+        const char *reason = pool_start_down(&startup, sel_n, msg);
+        evline_emit("down", "why", EVLINE_STR, reason, (const char *)NULL);
+        fprintf(stderr, LOG_W2 "не удалось выбрать узел: %s\n", reason);
         return 1;
     }
     /* Узел выбран — устройство сейчас появится, и дальше о состоянии выхода говорит само

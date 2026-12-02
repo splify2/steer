@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Linux root integration gate. PKG XRAY {vless,socks} [--auto|--initial-down].
 Also: --down-data {drop,direct} [--second-retry]: measure the real all-down LAN path.
+Opt-in: --race-launch {allow,deny,ordinary,limit,term} (native C compiler for the helper-only interposer).
 Supervised native packages, private LAN and peer netns; only the real proxy can reach either origin.
-Run under taskset -c 6,7. No external peers/downloads. Keeps logs on error as well as success.
+Pin to any one or two available CPUs. No external peers/downloads. Keeps logs on error as well as success.
 """
 import argparse
 import ast
@@ -101,10 +102,21 @@ def gate(a):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dest)
         note('package', file=str(p), sha256=hashlib.sha256(dest.read_bytes()).hexdigest())
+    if a.race_launch:
+        root = SELF.parents[1]
+        inc = run('sh', '-ec', '. build/sources.sh; profile_var INC_DIRS', cwd=root,
+                  capture_output=True, text=True).stdout.split()
+        run('cc', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', *['-I'+i for i in inc],
+            SELF.with_name('pool-race-launch-fault.c'), '-o', WORK/'fault.so', '-ldl', '-pthread', cwd=root)
     version = (SELF.parents[1] / 'VERSION').read_text().strip()
     for mod in (plugin, 'net1'):
         meta = SELF.parents[1] / 'plugins' / mod
         manifest = (meta / 'plugin.json').read_text()
+        if a.race_launch and mod == plugin:
+            meta_json = json.loads(manifest)
+            target, = [k['helper'] for k in meta_json['steer']['kinds'] if k['name'] == 'tunnel:' + a.protocol]
+            target.setdefault('env', {}).update(LD_PRELOAD=str(WORK/'fault.so'), POOL_RACE_TEST=a.race_launch)
+            manifest = json.dumps(meta_json)
         (helpers / mod / 'plugin.json').write_text(manifest.replace('@VERSION@', version))
     shutil.copytree(SELF.parents[1] / 'plugins' / plugin / 'kinds', helpers / plugin / 'kinds')
     shutil.copy2(a.xray, WORK / 'xray')
@@ -169,6 +181,10 @@ def gate(a):
     sub = uri + '#named\n'
     if a.down_data:
         sub += uri.replace(':10443', ':10444') + '#second\n' + uri.replace(':10443', ':10445') + '#reserve\n'
+    if a.race_launch:
+        # Only 10443 listens: live second (or live third, beyond the inline budget).
+        ports = [10442,10441,10443,10450,10451,10452,10453,10454,10455] if a.race_launch == 'limit' else [10442,10443]
+        sub = ''.join(uri.replace(':10443', ':'+str(port)) + f'#pick-{i}\n' for i,port in enumerate(ports))
     (etc/'sub').write_text(sub)
     (etc / 'targets').write_text(TARGET + '/32\n')
     nodes = '' if a.auto else 'nodes: [0], '
@@ -249,6 +265,39 @@ rules: [{ name: body, to: targets, out: path }]
     if a.down_data:
         exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl)
         return
+    if a.race_launch:
+        # Capture the daemon's event, not last_down *after* child exit (then it
+        # legitimately describes exit status). Subscribe before releasing the race.
+        launch('notices', [exe, 'ctl', '--socket', ctl, 'subscribe'], env=env)
+        def notices():
+            lines = (LOG/'notices.log').read_bytes().split(b'\n')[:-1]
+            return [json.loads(line) for line in lines]
+        wait('subscription acknowledged', lambda: any(e.get('cmd') == 'subscribe' and e.get('code') == 0 for e in notices()))
+        (WORK/'race-pid.tmp').write_text(str(pid))
+        (WORK/'race-pid.tmp').replace(WORK/'race-go')
+        def marks(kind):
+            rows = re.findall(rb'^RACE-'+kind+rb' (\d+) (\d+) (\d+)$', (LOG/'daemon.log').read_bytes(), re.M)
+            require(all(int(p) == pid for p,_,_ in rows), 'injected into a different helper')
+            return [(int(k),int(v)) for _,k,v in rows]
+        def before_exit():
+            wait('original race returned without a winner', lambda: marks(b'DONE') == [(0, 0)])
+            require(child(daemon, helper) == pid and not health(), 'original PID already published or exited')
+        def down(why):
+            (WORK/'verdict-read').touch()
+            h = wait('down from same helper pipe', health)
+            require(h == [{'ev':'down', 'why':why}], h)
+            # The pipe and the real daemon consumer must agree, byte for byte.
+            observed = wait('consumer helper-down', lambda: [e['why'] for e in notices() if
+                            e.get('ev') == 'helper-down' and e.get('out') == 'path' and e.get('helper') == plugin])
+            require(observed[0] == why, observed)
+            require(dev not in dict(socket.if_nameindex()).values(), 'unexpected TUN')
+            return h
+        if a.race_launch == 'limit':
+            before_exit()
+            require(marks(b'JOB') == [(1,1),(2,1),(3,1)] and marks(b'PROBE') == [(0,0),(1,0)]
+                    and not probes() and not (LOG/'access.log').read_bytes(), 'wrong cap or relay usage')
+            h = down(f'не удалось запустить проверку: проверены 2 из {len(ports)}')
+            note('PASS limited', pid=pid, health=h); return
     wait('first probe at target', probes)
     up = {'ev': 'up', 'dev': dev, 'watch': 1}
     if a.auto:
@@ -266,6 +315,33 @@ rules: [{ name: body, to: targets, out: path }]
         fetch()
         require(not health() and (not info()['up']) and (not status()['up']), 'traffic was mistaken for a probe')
         require([e for e in events() if e['ev'] == 'pool-device'] == [{'ev': 'pool-device', 'dev': dev}], events())
+    if a.race_launch:
+        rejected = int(a.race_launch != 'ordinary')
+        require(marks(b'JOB') == [(1,rejected),(2,rejected)] and status().get('up') is False
+                and not info()['up'] and not health(), 'incorrect faults or early UP')
+        note('held', pid=pid, jobs=marks(b'JOB'), health=health())
+        if a.race_launch == 'term':
+            t = time.monotonic(); os.kill(pid, signal.SIGTERM)
+            wait('original helper terminated', lambda: not Path(f'/proc/{pid}').exists(), 2)
+            def retired():
+                for fd in Path(f'/proc/{daemon}/fd').iterdir():
+                    try:
+                        if os.readlink(fd) == pipe:
+                            return False
+                    except FileNotFoundError:
+                        pass
+                return True
+            wait('consumer closed original pipe', retired, 2)
+            require(not health() and marks(b'PROBE') == [(0,0)] and marks(b'JOB') == [(1,1),(2,1)],
+                    'terminated probe produced a verdict or fault escaped original PID')
+            note('PASS SIGTERM', pid=pid, elapsed=time.monotonic()-t); return
+        if a.race_launch in ('deny', 'ordinary'):
+            mode('deny')
+            before_exit()
+            require(sorted(marks(b'PROBE')) == [(0,0),(1,0)] and probes() == (2 if proto == 'vless' else 1)
+                    and b'PRIVATE 192.0.2.77' in (LOG/'daemon.log').read_bytes(), 'missing actual negative control')
+            h = down('ни один узел подписки не отвечает')
+            note('PASS exhausted', pid=pid, health=h); return
     initial = []
     def reject_and_recover(prior):
         def refused():
@@ -317,6 +393,8 @@ rules: [{ name: body, to: targets, out: path }]
     time.sleep(0.15)
     require(child(daemon, helper) == pid and info()['restarts'] == 0 and (health() == initial + [up]), health())
     require(sum(e['ev'] == 'pool-device' for e in events()) == int(not a.auto), 'duplicate device event')
+    if a.race_launch:
+        require(marks(b'PROBE') == [(0,0),(1,1)] and [v['index'] for v in status()['active']] == [1], status())
     note('PASS', health=health(), pid=pid)
 
 
@@ -466,9 +544,12 @@ if __name__ == '__main__':
     g = p.add_mutually_exclusive_group()
     g.add_argument('--down-data', choices=['drop', 'direct'], help='measure the supervised all-down datapath with this on_fail')
     p.add_argument('--second-retry', action='store_true', help='also fail the first 15 s rescan before measuring')
+    g.add_argument('--race-launch', choices=['allow','deny','ordinary','limit','term'])
     g.add_argument('--auto', action='store_true')
     g.add_argument('--initial-down', action='store_true')
     a = p.parse_args()
+    if a.race_launch:
+        a.auto = True
     if a.second_retry and not a.down_data:
         p.error('--second-retry requires --down-data')
     require(len(os.sched_getaffinity(0)) <= 2, 'pin to at most two CPUs')

@@ -562,7 +562,7 @@ static void pl_publish_locked(void) {
 struct race_ctx {
     pthread_mutex_t mu;
     pthread_cond_t cv;                  /* на CLOCK_MONOTONIC: ждём срока следующего старта */
-    size_t n, started, finished;
+    size_t running;
     int *ids;
     int (*probe)(void *arg, int id, char *why, size_t why_n);
     void (*on_fail)(void *arg, int id, const char *why);
@@ -588,16 +588,12 @@ static void race_unref(struct race_ctx *rc) {
     free(rc);
 }
 
-static void *race_thread(void *p) {
-    struct race_job *j = p;
-    struct race_ctx *rc = j->rc;
-    int id = rc->ids[j->k];
-    free(j);
+static void race_probe_one(struct race_ctx *rc, int id) {
     char why[256];
     why[0] = '\0';
     int ok = rc->probe(rc->arg, id, why, sizeof why) == 0;
     pthread_mutex_lock(&rc->mu);
-    rc->finished++;
+    rc->running--;
     if (ok && rc->winner < 0) {
         if (!rc->claim || rc->claim(rc->claim_arg, id)) {
             rc->winner = id;
@@ -611,6 +607,14 @@ static void *race_thread(void *p) {
     pthread_cond_broadcast(&rc->cv);
     pthread_mutex_unlock(&rc->mu);
     if (!ok && rc->on_fail) rc->on_fail(rc->arg, id, why);
+}
+
+static void *race_thread(void *p) {
+    struct race_job *j = p;
+    struct race_ctx *rc = j->rc;
+    int id = rc->ids[j->k];
+    free(j);
+    race_probe_one(rc, id);
     race_unref(rc);
     return NULL;
 }
@@ -626,9 +630,12 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     if (why_n) why[0] = '\0';
     if (!r->n) return -1;
     struct race_ctx *rc = calloc(1, sizeof(*rc));
-    if (!rc) return -1;
-    rc->ids = malloc(r->n * sizeof(*rc->ids));
-    if (!rc->ids) { free(rc); return -1; }
+    if (rc && r->n <= SIZE_MAX / sizeof(*rc->ids)) rc->ids = malloc(r->n * sizeof(*rc->ids));
+    if (!rc || !rc->ids) {
+        if (why_n) snprintf(why, why_n, "нет памяти для гонки проверок");
+        free(rc);
+        return -1;
+    }
     memcpy(rc->ids, r->ids, r->n * sizeof(*rc->ids));
     pthread_mutex_init(&rc->mu, NULL);
     pthread_condattr_t ca;
@@ -636,7 +643,6 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     pthread_cond_init(&rc->cv, &ca);
     pthread_condattr_destroy(&ca);
-    rc->n = r->n;
     rc->probe = r->probe;
     rc->on_fail = r->on_fail;
     rc->arg = r->arg;
@@ -653,33 +659,47 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     uint64_t next = 0;
     pthread_mutex_lock(&rc->mu);
-    while (rc->winner < 0 && rc->finished < rc->n) {
-        size_t running = rc->started - rc->finished;
-        uint64_t now = race_now_ms();
-        if (rc->started < rc->n && running < par && (running == 0 || now >= next)) {
-            size_t k = rc->started++;
+    /* Одна неудача запуска не держит следующий старт. Но не откладываем реальную
+     * пробу пропущенного до конца длинной подписки: смотрим вперёд на один старт,
+     * затем даём текущим работникам победить или освободить место для пробы здесь.
+     * При постоянном отказе бюджет синхронных проб общий на всю гонку. */
+    enum { INLINE_MAX = 2 };
+    size_t cursor = 0, deferred[INLINE_MAX];
+    int saved = 0, tried = 0, limited = 0;
+    while (rc->winner < 0) {
+        int catch_up = tried < saved && (saved == INLINE_MAX || cursor - deferred[tried] >= 2);
+        if (cursor == r->n || limited || catch_up) {
+            if (rc->running) { pthread_cond_wait(&rc->cv, &rc->mu); continue; }
+            if (tried < saved) {
+                int id = rc->ids[deferred[tried++]];
+                rc->running++;
+                pthread_mutex_unlock(&rc->mu);
+                race_probe_one(rc, id);      /* вызывающий держит свою ссылку; claim тот же */
+                pthread_mutex_lock(&rc->mu);
+                continue;
+            }
+            if (limited) snprintf(rc->why, sizeof rc->why,
+                                  "не удалось запустить проверку: проверены %zu из %zu", cursor - 1, r->n);
+            break;
+        }
+        if (rc->running < par && (!rc->running || race_now_ms() >= next)) {
+            size_t k = cursor++;
             struct race_job *j = malloc(sizeof(*j));
             pthread_t t;
-            int err = j ? 0 : -1;
-            if (j) {
-                j->rc = rc;
-                j->k = k;
-                rc->refs++;
-                pthread_mutex_unlock(&rc->mu);
-                if (r->on_start) r->on_start(r->arg, rc->ids[k], k + 1, rc->n);
-                err = pthread_create(&t, &a, race_thread, j);
-                pthread_mutex_lock(&rc->mu);
-            }
-            if (err != 0) {
-                /* Потока нет — кандидат считается отказавшим (память, лимит потоков), гонка идёт дальше. */
-                if (j) { free(j); rc->refs--; }
-                rc->finished++;
-                snprintf(rc->why, sizeof rc->why, "не удалось запустить проверку");
+            if (j) { j->rc = rc; j->k = k; rc->refs++; rc->running++; }
+            pthread_mutex_unlock(&rc->mu);
+            if (r->on_start) r->on_start(r->arg, rc->ids[k], k + 1, r->n);
+            int err = !j || pthread_create(&t, &a, race_thread, j) != 0;
+            pthread_mutex_lock(&rc->mu);
+            if (err) {
+                if (j) { free(j); rc->refs--; rc->running--; }
+                if (saved < INLINE_MAX) deferred[saved++] = k;
+                else limited = 1;
             }
             next = race_now_ms() + (uint64_t)stagger;
             continue;
         }
-        if (rc->started < rc->n && running < par) {
+        if (rc->running < par) {
             struct timespec ts;
             uint64_t at = next;
             ts.tv_sec = (time_t)(at / 1000ull);
