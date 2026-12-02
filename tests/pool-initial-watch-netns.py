@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Linux root integration gate. PKG XRAY {vless,socks} [--auto|--initial-down].
+Also: --down-data {drop,direct} [--second-retry]: measure the real all-down LAN path.
 Supervised native packages, private LAN and peer netns; only the real proxy can reach either origin.
 Run under taskset -c 6,7. No external peers/downloads. Keeps logs on error as well as success.
 """
@@ -10,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 import signal
@@ -24,7 +26,7 @@ SELF = Path(__file__).resolve()
 WORK = Path('/run/gate')
 LOG = WORK / 'logs'
 PEER, LAN = (['ip', 'netns', 'exec', name] for name in ('peer', 'lan'))
-NODE, TARGET = ('192.0.2.2', '203.0.113.7')
+TARGET = '203.0.113.7'
 PROBES = ('1.1.1.1', '8.8.8.8')
 UUID = '8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124'
 BODY = hashlib.shake_256(b'pool-initial-watch').digest(65536)
@@ -58,6 +60,9 @@ def origin():
         def do_GET(self):
             dst = self.connection.getsockname()[0]
             if dst == TARGET and self.path == '/body':
+                if (WORK/'body-denied').exists():
+                    print('body refused', flush=True)
+                    return
                 b = BODY
             elif dst in PROBES and self.path == '/' and self.headers['Host'] == dst:
                 print('probe', dst, flush=True)
@@ -116,7 +121,10 @@ def gate(a):
     state = Path('/var/lib/steer')
     state.mkdir(parents=True)
     run('ip', 'link', 'set', 'lo', 'up')
-    for name, dev, prefix in [('lan','br-lan','10.17.0'),('peer','underlay','192.0.2')]:
+    # Xray's independent plaintext VLESS client only permits a private relay address.
+    underlay = '10.83.0' if a.down_data else '192.0.2'
+    node = underlay + '.2'
+    for name, dev, prefix in [('lan','br-lan','10.17.0'),('peer','underlay',underlay)]:
         run('ip', 'netns', 'add', name)
         run('ip', 'link', 'add', dev, 'type', 'veth', 'peer', 'name', 'eth0', 'netns', name)
         run('ip', 'addr', 'add', prefix + '.1/24', 'dev', dev)
@@ -126,7 +134,7 @@ def gate(a):
             run('ip', '-n', name, 'link', 'set', iface, 'up')
     for addr in (*PROBES, TARGET):
         run(*PEER, 'ip', 'addr', 'add', addr + '/32', 'dev', 'lo')
-    run(*PEER, 'ip', 'route', 'add', '10.17.0.0/24', 'via', '192.0.2.1')
+    run(*PEER, 'ip', 'route', 'add', '10.17.0.0/24', 'via', underlay+'.1')
     run(*PEER, 'nft', '-f', '-', input=(b'table inet guard { chain input { type filter hook input '
                                          b'priority -100; policy accept; iifname != "lo" tcp dport 80 '
                                          b'counter reject with tcp reset;\n}\n}\n'))
@@ -136,30 +144,36 @@ def gate(a):
     settings = {'decryption': 'none', 'clients': [{'id': UUID}]} if proto == 'vless' else {'auth': 'noauth'}
     (WORK / 'x.json').write_text(json.dumps({
         'log': {'access': str(LOG / 'access.log')},
-        'inbounds': [{'listen': NODE, 'port': 10443, 'protocol': proto, 'settings': settings}],
-        'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}],
+        'inbounds': [{'tag': f'node-{i}', 'listen': node, 'port': 10443 + i, 'protocol': proto,
+                      'settings': settings} for i in range(3 if a.down_data else 1)],
+        'outbounds': [{'tag': 'origin', 'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}],
     }))
     launch('xray', [*PEER, WORK / 'xray', 'run', '-c', WORK / 'x.json'])
     wait('peer listening', lambda: run(*PEER, 'ss', '-Hln4t', 'sport = :10443', capture_output=True).stdout)
     def mode(v):
         (WORK / 'next').write_text(v)
         (WORK / 'next').replace(WORK / 'mode')
-    mode('hold')
+    mode('open' if a.down_data else 'hold')
     launch('origin', [*PEER, sys.executable, '-Bu', WORK / 'fixture.py', '--origin'])
     wait('origin listening', lambda: run(*PEER, 'ss', '-Hln4t', 'sport = :80', capture_output=True).stdout)
     url = f'http://{TARGET}/body'
     curl = ['curl', '-q', '--noproxy', '*', '--max-time', '4', '-fsS']
     # The production redirection checks FIB daddr type before NAT; make the private
     # target routable in main, but its peer ingress guard forbids plaintext delivery.
-    run('ip', 'route', 'add', TARGET + '/32', 'via', NODE)
+    run('ip', 'route', 'add', TARGET + '/32', 'via', node)
     direct = sp.run([*LAN, *curl, url], capture_output=True)
     require(direct.returncode == 7 and (not direct.stdout), (direct.returncode, direct.stderr))
     guard = run(*PEER, 'nft', 'list', 'chain', 'inet', 'guard', 'input', capture_output=True).stdout
     require(re.search(b'counter packets [1-9]', guard), 'direct control missed the guard')
-    uri = f'vless://{UUID}@{NODE}:10443?security=none&type=tcp' if proto == 'vless' else f'socks5://{NODE}:10443'
-    (etc/'sub').write_text(uri+'#named\n')
+    uri = f'vless://{UUID}@{node}:10443?security=none&type=tcp' if proto == 'vless' else f'socks5://{node}:10443'
+    sub = uri + '#named\n'
+    if a.down_data:
+        sub += uri.replace(':10443', ':10444') + '#second\n' + uri.replace(':10443', ':10445') + '#reserve\n'
+    (etc/'sub').write_text(sub)
     (etc / 'targets').write_text(TARGET + '/32\n')
     nodes = '' if a.auto else 'nodes: [0], '
+    if a.down_data:
+        nodes = f'nodes: [0, 1, 2], active: 2, on_fail: {a.down_data}, '
     (etc / 'spec.yaml').write_text('''version: 2
 lan: { devices: [br-lan] }
 lists: { targets: { prefixes_file: /etc/steer/targets } }
@@ -188,7 +202,7 @@ rules: [{ name: body, to: targets, out: path }]
     conf = json.loads((folder / 'path.json').read_text())
     dev = conf['output']['device']
     (LOG / 'conf.json').write_text(json.dumps(conf))
-    require(conf['output']['keys'].get('nodes', []) == ([] if a.auto else [0]), conf['output']['keys'])
+    require(conf['output']['keys'].get('nodes', []) == ([] if a.auto else ([0, 1, 2] if a.down_data else [0])), conf['output']['keys'])
     def events():
         # Read the same child's actual pipe at the consumer, not just the CLI (which omits watch).
         pattern = r'read\(\d+<' + re.escape(pipe) + r'>, ("(?:\\.|[^"\\])*"), \d+\)\s+= (\d+)'
@@ -232,6 +246,9 @@ rules: [{ name: body, to: targets, out: path }]
         require(reply == BODY + b'200', 'bad HTTP status, length or content')
         wait('exactly one proxy GET', lambda: accepts() == old + 1)
         note('LAN GET', size=len(BODY), sha256=hashlib.sha256(reply[:-3]).hexdigest())
+    if a.down_data:
+        exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl)
+        return
     wait('first probe at target', probes)
     up = {'ev': 'up', 'dev': dev, 'watch': 1}
     if a.auto:
@@ -303,6 +320,141 @@ rules: [{ name: body, to: targets, out: path }]
     note('PASS', health=health(), pid=pid)
 
 
+def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl):
+    start = time.monotonic()
+    out = json.loads((LOG/'conf.json').read_text())['output']
+
+    def stamp(stage, **kw):
+        note(stage, elapsed=round(time.monotonic() - start, 3), **kw)
+
+    def down():
+        s = status()
+        return (s.get('pid') == pid and s.get('up') is False and s.get('active') == []
+                and not s.get('health_pending') and not info()['up'])
+
+    def accesses():
+        return (LOG/'access.log').read_text().splitlines()
+
+    def counts():
+        lines = accesses()
+        return [sum(f'[node-{i} ' in line and any(f' accepted tcp:{ip}:80 ' in line for ip in PROBES)
+                    for line in lines) for i in range(3)]
+
+    def bodies():
+        return [line for line in accesses() if f' accepted tcp:{TARGET}:80 ' in line]
+
+    def refusals():
+        return (LOG/'origin.log').read_text().count('refused ')
+
+    def policy():
+        # Same kernel queried by the daemon. A listening helper and an empty active list alone prove neither path.
+        redir = run('nft', 'list', 'map', 'inet', 'steer', 'tcp_redir', capture_output=True, text=True).stdout
+        route = sp.run(['ip', '-4', 'route', 'list', 'table', str(out['table'])], capture_output=True, text=True)
+        require(route.returncode == 0 or 'FIB table does not exist' in route.stderr, route.stderr)
+        rules = run('ip', '-N', '-4', 'rule', 'show', capture_output=True, text=True).stdout
+        marked = any('fwmark ' in line and line.rstrip().endswith(f'lookup {out["table"]}') for line in rules.splitlines())
+        bound = f': {out["tcp_port"]}' in redir
+        if bound or (a.down_data == 'drop' and (not marked or 'blackhole default' not in route.stdout)):
+            return
+        if a.down_data == 'direct' and (marked or route.stdout.strip()):
+            return
+        return {'redir': redir, 'route': route.stdout, 'rules': rules}
+
+    wait('two confirmed slots', lambda: len(status().get('active', [])) == 2 and info()['up'])
+    fetch()
+    first = status()
+    occupied = [item['index'] for item in first['active']]
+    require(first['slots'] == 2 and len(set(occupied)) == 2 and set(occupied) < {0, 1, 2}, first)
+    old = occupied[0]
+    stamp('healthy', pid=pid, snapshot=first)
+
+    # Separate peer-side client to the exact same old inbound. Its success is ONLY a control;
+    # it never uses the LAN path or changes its FIB/NAT. No default route or external server.
+    server = {'address': node, 'port': 10443 + old}
+    if a.protocol == 'vless':
+        server['users'] = [{'id': UUID, 'encryption': 'none'}]
+    key = 'vnext' if a.protocol == 'vless' else 'servers'
+    cfg = WORK/'control.json'
+    cfg.write_text(json.dumps({
+        'inbounds': [{'listen': '127.0.0.1', 'port': 17890, 'protocol': 'socks', 'settings': {'auth': 'noauth'}}],
+        'outbounds': [{'protocol': a.protocol, 'settings': {key: [server]}}],
+    }))
+    launch('control-client', [*PEER, WORK/'xray', 'run', '-c', cfg])
+    wait('control client listening', lambda: run(*PEER, 'ss', '-Hln4t', 'sport = :17890', capture_output=True).stdout)
+
+    def control():
+        return sp.run([*PEER, 'curl', '-q', '--noproxy', '', '--socks5', '127.0.0.1:17890',
+                       '--max-time', '3', '-fsS', url], capture_output=True, timeout=5)
+
+    before = counts()
+    (WORK/'body-denied').touch()
+    mode('deny')
+    failed = control()
+    require(failed.returncode and not failed.stdout and 'body refused' in (LOG/'origin.log').read_text(),
+            'old relay negative control did not reach a silent target')
+    wait('two confirmed down slots', down, 35)
+    verdicts = health()
+    require([e['ev'] for e in verdicts] == ['up', 'down'] and verdicts[0].get('watch') == 1, verdicts)
+    # VLESS tries both destinations when the relay is reachable but the target sends nothing; SOCKS tries one.
+    per_probe = 2 if a.protocol == 'vless' else 1
+    attempts = [v - b for v, b in zip(counts(), before)]
+    require(min(attempts) >= per_probe and refusals() >= sum(attempts), ('missing relay/target refusal', attempts))
+    stamp('down', attempts=attempts, status=status(), events=verdicts)
+    if a.second_retry:
+        after_failure, refused = counts(), refusals()
+        # Each of the two dead slots retries its OWN old node plus the shared reserve. One reserve
+        # attempt is not a full failed round; its second in-flight attempt would fake an early wake.
+        need = [per_probe * (1 if i in occupied else 2) for i in range(3)]
+        wait('both retry races refused', lambda: all(v - b >= k for v, b, k in zip(counts(), after_failure, need))
+             and refusals() >= refused + sum(need), 35)
+    applied = wait('converged on_fail', policy)
+    require(down(), 'not down after failed rounds')
+    n = probes()
+    listener = run('ss', '-Hlntp', f'sport = :{out["tcp_port"]}', capture_output=True, text=True).stdout
+    require(f'pid={pid},' in listener, 'expected the same live helper to own the local TCP listener')
+    stamp('failed-round', probes=n, attempts=[v-b for v, b in zip(counts(), before)], policy=applied, listener=listener)
+
+    before_control = len(bodies())
+    mode('hold')  # the next ordinary probe can connect, but cannot obtain target bytes yet
+    (WORK/'body-denied').unlink()
+    sent = time.monotonic()
+    r = control()
+    require(r.returncode == 0 and r.stdout == BODY, ('independent old relay GET', r.stderr))
+    got_body = time.monotonic()
+    wait('independent verified inbound', lambda: len(bodies()) == before_control + 1)
+    require(f'[node-{old} ' in bodies()[-1], 'wrong relay')
+    require(down() and probes() == n, 'inconclusive: restoration raced a retry')
+    stamp('old relay carries new GET', inbound=bodies()[-1], size=len(r.stdout), sha256=hashlib.sha256(r.stdout).hexdigest())
+
+    if a.down_data == 'direct':
+        # Permit plaintext at the peer only now. A real, successful fail-open GET isn't a pool payload.
+        run(*PEER, 'nft', 'insert', 'rule', 'inet', 'guard', 'input', 'iifname', 'eth0', 'ip', 'daddr', TARGET,
+            'tcp', 'dport', '80', 'counter', 'accept')
+    before_lan = len(bodies())
+    with ThreadPoolExecutor(max_workers=4) as clients:
+        jobs = [clients.submit(sp.run, [*LAN, *curl, url], capture_output=True, timeout=6) for _ in range(4)]
+        replies = [job.result() for job in jobs]
+    for r in replies:
+        ok = (r.returncode != 0 and not r.stdout) if a.down_data == 'drop' else (r.returncode == 0 and r.stdout == BODY)
+        require(ok, ('down LAN GET', r.returncode, len(r.stdout), r.stderr))
+    stamp('new LAN requests', rc=[r.returncode for r in replies], sizes=[len(r.stdout) for r in replies],
+          xray_accepts=len(bodies()) - before_lan)
+    require(len(bodies()) == before_lan and down(), 'LAN reached pool or falsely announced up')
+    require(probes() == n, 'inconclusive: LAN requests overlapped a retry')
+    wait('ordinary retry reaches held target', lambda: probes() > n, 36)
+    retry = time.monotonic()
+    require(down() and health() == verdicts and len(bodies()) == before_lan, 'connect or held probe changed verdict')
+    mode('open')
+    wait('verified up', lambda: status().get('up') and info()['up'])
+    up_at = time.monotonic()
+    fetch()  # new LAN GET, verified bytes and one relay accept, not the independent peer control
+    h = health()
+    require(info()['restarts'] == 0 and status()['pid'] == pid and h[:-1] == verdicts
+            and h[-1]['ev'] == 'up' and h[-1].get('watch') == 1, 'unexpected restart or health')
+    # Remaining wait from a real response, not the nominal duration of a dead-slot timer or an SLA.
+    stamp('PASS all-down path', body_to_probe_s=round(retry - got_body, 3), body_to_up_s=round(up_at - got_body, 3),
+          body_to_lan_ok_s=round(time.monotonic() - got_body, 3), control_get_s=round(got_body - sent, 3), pid=pid, events=h)
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['--origin']:
         origin()
@@ -312,9 +464,13 @@ if __name__ == '__main__':
     p.add_argument('xray', type=Path)
     p.add_argument('protocol', choices=['vless', 'socks'])
     g = p.add_mutually_exclusive_group()
+    g.add_argument('--down-data', choices=['drop', 'direct'], help='measure the supervised all-down datapath with this on_fail')
+    p.add_argument('--second-retry', action='store_true', help='also fail the first 15 s rescan before measuring')
     g.add_argument('--auto', action='store_true')
     g.add_argument('--initial-down', action='store_true')
     a = p.parse_args()
+    if a.second_retry and not a.down_data:
+        p.error('--second-retry requires --down-data')
     require(len(os.sched_getaffinity(0)) <= 2, 'pin to at most two CPUs')
     a.pkg = a.pkg.resolve()
     a.xray = a.xray.resolve()
