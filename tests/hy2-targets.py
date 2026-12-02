@@ -6,6 +6,7 @@
 
   TCP :80    GET /big.bin — файл заданного размера (случайное, но одно и то же содержимое: по нему
              сверяется хеш), PUT /up — принимает тело и отвечает числом принятых байт;
+             PUT /up-sha256 — также возвращает SHA-256 фактически принятого тела;
   TCP :8108  без запроса отправляет первые 256 КиБ файла и закрывает соединение;
   UDP :53    ответчик DNS: на любой запрос типа A отвечает 192.0.2.53 (разбор вопроса — руками);
   UDP :7     эхо: возвращает датаграмму как есть (проверка фрагментации: 3000 байт не влезают в один
@@ -75,12 +76,15 @@ def main():
         def do_PUT(self):
             n = int(self.headers.get("Content-Length", "0"))
             got = 0
+            digest = hashlib.sha256() if self.path == "/up-sha256" else None
             while got < n:
                 b = self.rfile.read(min(65536, n - got))
                 if not b:
                     break
                 got += len(b)
-            body = ("%d\n" % got).encode()
+                if digest is not None:
+                    digest.update(b)
+            body = (f"{got} {digest.hexdigest()}\n" if digest is not None else f"{got}\n").encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

@@ -28,7 +28,7 @@
 # сервера (HY2_SERVER, иначе извлекается из образа tobyxdd/hysteria:v2 через docker create/cp).
 # Клиент — раскладка libs (LIBS, по умолчанию build/libs-host; её собирает tests/libs-test.sh).
 #
-# Использование: tests/run-hy2.sh [smoke|bulk|bench]; bulk — короткий gate целых 8-МиБ ответов.
+# Использование: tests/run-hy2.sh [smoke|bulk|netem|bench]; netem — только замер с потерями.
 set -u
 cd "$(dirname "$0")/.."
 
@@ -278,6 +278,8 @@ PY
 
 URI="hysteria2://hunter2@$SIP:4433/?insecure=1"
 echo "run-hy2: сервер $("$HY2" version 2>/dev/null | grep -i '^version' | head -1)"
+case "${1:-}" in netem|bench) . tests/hy2-netem.sh ;; esac
+if [ "${1:-}" = netem ]; then hy2_netem; exit $?; fi
 
 # ---- 1. проба и авторизация -------------------------------------------------------------------
 echo "1. авторизация"
@@ -731,27 +733,7 @@ stop_client
 
 # ---- замер на потерях -------------------------------------------------------------------------
 if [ "${1:-}" = bench ]; then
-    echo "7. замер: 5% потерь, задержка 20 мс в каждую сторону"
-    start_server "" || exit 1
-    for ns in "$NSC" "$NSS"; do
-        d=hy2-c; [ "$ns" = "$NSS" ] && d=hy2-s
-        ip netns exec "$ns" tc qdisc replace dev "$d" root netem delay 20ms loss 5%
-    done
-    bench() {  # ИМЯ ССЫЛКА
-        write_sub "$2"
-        start_client
-        d="$(nsc curl -s -m 120 -o /dev/null -w '%{speed_download}' "http://$TARGET/big.bin")"
-        u="$(nsc curl -s -m 120 -o /dev/null -w '%{speed_upload}' -T "$WORK/up.bin" "http://$TARGET/up")"
-        awk -v n="$1" -v d="$d" -v u="$u" 'BEGIN{printf "  %-34s загрузка %7.2f Мбит/с   выгрузка %7.2f Мбит/с\n", n, d*8/1e6, u*8/1e6}'
-        stop_client
-    }
-    bench "BBR (up не задан)" "$URI#bbr"
-    bench "Brutal up=down=100 Мбит/с" "$URI&up=100&down=100#br100"
-    bench "Brutal up=down=20 Мбит/с" "$URI&up=20&down=20#br20"
-    for ns in "$NSC" "$NSS"; do
-        d=hy2-c; [ "$ns" = "$NSS" ] && d=hy2-s
-        ip netns exec "$ns" tc qdisc del dev "$d" root 2>/dev/null
-    done
+    hy2_netem || exit 1
 fi
 
 echo
