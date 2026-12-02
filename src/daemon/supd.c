@@ -583,6 +583,15 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
         if (dev && !h->service && route_up(s, h, dev)) changed = 1;
         emit_state(s, h, "helper-up", NULL);
         if (changed) wake_watch(s, h);
+    } else if (!strcmp(e.ev, EVLINE_POOL_DEVICE)) {
+        /* До первой пробы: путь к TUN нужен уже сейчас, но не будить сторожа с UP
+         * и не переводить st в known/up/watch. Обычный up позже привяжет идемпотентно. */
+        const char *dev = evline_str(&e, "dev");
+        if (dev && *dev && !h->gone && !h->restart && !st->known && h->hello &&
+            (!strcmp(h->plugin, "vless") || !strcmp(h->plugin, "proxy"))) {
+            h->picks = 1;    /* первый подтверждённый down — PROBE_FAILED, не PROBE_LOST */
+            route_up(s, h, dev);
+        }
     } else if (!strcmp(e.ev, "down")) {
         if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         int changed = !st->known || st->up;

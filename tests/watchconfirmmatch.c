@@ -62,8 +62,42 @@ static void why_text(void) {
     check_str("invalid text byte and escaped newline stay inside one JSON string", "\"x�\\n\"", buf);
 }
 
+/* A present device is neither a failed probe nor a health verdict. In particular,
+ * DOWN retains the watch value of the last UP; it does not set watch itself. */
+static void pool_device(void) {
+    reset(1, 0, 0);
+    strcpy(h.plugin, "vless");
+    h.hello = 1;
+    h.gone = 1;
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    h.gone = 0;
+    h.restart = 1;
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    h.restart = 0;
+    event("{\"ev\":\"pool-device\",\"dev\":\"\"}");
+    strcpy(h.plugin, "other");
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    check("retired helpers, empty device and unrelated kinds cannot claim a pool device", 1,
+          !h.picks && !h.st.known && !arms);
+    strcpy(h.plugin, "vless");
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    check("pool device: no health, no wake", 1,
+          h.picks && !h.st.known && !h.st.up && !h.st.watch && !arms);
+    event(DOWN);
+    check("initial confirmed failure is not loss of a watched UP", 1,
+          h.st.known && !h.st.up && !h.st.watch && h.st.said_down && delay == 0);
+    event(UP);
+    check("first proven UP assumes watch", 1, h.st.up && h.st.watch && !h.st.said_down);
+    event(DOWN);
+    check("subsequent DOWN retains watch", 1, !h.st.up && h.st.watch && h.st.said_down);
+    event(UP);
+    check("recovery clears said_down", 1, h.st.up && h.st.watch && !h.st.said_down);
+    watchd_fixture_done(d.watch, 0);
+}
+
 int main(void) {
     plat_select("openwrt");
+    pool_device();
     why_text();
     reset(1, 0, 0);
     event(TUN);

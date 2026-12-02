@@ -187,7 +187,9 @@ static struct {
     int live_valid, live_n, first_assigned;
     int n;                      /* слотов: active, но не больше кандидатов */
     unsigned rr;                /* круг запасных связей */
-    int said_up;                /* демону последним сказано up (а не down) */
+    int said_up;                /* -1: явный узел ждёт первого приговора, 0: down, 1: up; g_pub_mu */
+    int initial_pending;        /* слот доступен для трафика, но ещё не проверен; g_pl.mu */
+    int watch_failed;           /* нет потока слежки — не обещать watch; g_pub_mu */
     char why[256];              /* причина последней неудачной проверки — для down; под mu */
     char dev[16];
     /* Снимок номеров УЗЛОВ в порядке слотов, под g_pub_mu. Для обычного пула куча не нужна. */
@@ -310,6 +312,10 @@ static void pl_bind(struct pl_sess *s, int slot) {
 /* ---- слежка: события и файл состояния -------------------------------------------------------- */
 
 static void pl_up_event(void) {
+    if (g_pl.watch_failed) {
+        evline_emit("up", "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
+        return;
+    }
     if (g_pl.dev[0])
         evline_emit("up", "watch", EVLINE_INT, 1L, "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     else
@@ -366,7 +372,7 @@ static void pl_publish(void) {
  * не собираем снимок и не пишем файл. Путь открытия соединения сюда вовсе не заходит. */
 static void pl_publish_if_down(void) {
     pthread_mutex_lock(&g_pub_mu);
-    if (!g_pl.said_up || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
+    if (g_pl.said_up != 1 || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
 }
 
@@ -397,7 +403,8 @@ static void pl_publish_locked(void) {
     char why[sizeof g_pl.why];
     pthread_mutex_lock(&g_pl.mu);
     if (!g_pl.live_valid) pl_index_live();
-    int ni = g_pl.live_n, moved = ni != g_pl.pub_n;
+    int pending = g_pl.initial_pending;
+    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n;
     int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
     if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
         idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
@@ -409,13 +416,16 @@ static void pl_publish_locked(void) {
             moved = 1;
         }
     }
-    if (!ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
+    if (!pending && !ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
     pthread_mutex_unlock(&g_pl.mu);
 
-    if (ni && !g_pl.said_up) {
+    /* A first confirmed failure has the same empty active list as the pending
+     * snapshot. Rewrite the file even though no slot number changed. */
+    int first_down = !pending && !ni && g_pl.said_up < 0;
+    if (ni && g_pl.said_up != 1) {
         g_pl.said_up = 1;
         pl_up_event();
-    } else if (!ni && g_pl.said_up) {
+    } else if (!pending && !ni && g_pl.said_up) {
         g_pl.said_up = 0;
         pl_down_event(why);
     }
@@ -433,7 +443,7 @@ static void pl_publish_locked(void) {
      * ушёл бы на любой из нескольких. */
     if (moved && ni == 1) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
+    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
     g_pl.sig_round = round;
     g_pl.sig_geo = gver;
     if (moved) pl_active_event(idx, ni);
@@ -453,6 +463,7 @@ static void pl_publish_locked(void) {
     if (!f) return;
     fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
+    if (pending) fputs(",\"health_pending\":true", f);
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
      * проверка не вышла, geo_mismatch — они разошлись. Поля аддитивны: прежний читатель их пропускает. */
@@ -893,6 +904,7 @@ static void pl_check(int i) {
      * случай — только счёт, второй подряд, без удачного соединения между, — приговор. */
     int unproven = rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
     if (rc == 0 && !unproven) {
+        g_pl.initial_pending = 0;
         sl->fails = sl->streak = 0;
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
         pl_rescheduled(i);
@@ -912,6 +924,7 @@ static void pl_check(int i) {
         return;
     }
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
+    g_pl.initial_pending = 0;
     pl_slot_set(sl, node, 0);
     pl_rescheduled(i);
     sl->fails = 0;
@@ -953,6 +966,10 @@ static int pl_next(void) {
 
 static void *pl_thread(void *arg) {
     (void)arg;
+    /* pl_ready_cb сначала публикует начальный снимок (при checked — выбранный
+     * при запуске узел), затем разрешает проверять/заполнять слоты. */
+    pthread_mutex_lock(&g_pub_mu);
+    pthread_mutex_unlock(&g_pub_mu);
     for (;;) {
         pthread_mutex_lock(&g_pl.mu);
         int i = pl_next();
@@ -1440,12 +1457,14 @@ static struct dialer_ops g_pl_ops;
 
 struct pl_ready { stack_ready_fn ready; void *arg; };
 
-/* Устройство поднято: up демону и слежка. up — до потока слежки: первая проверка узла, названного
- * человеком (его при подъёме не проверяли), идёт сразу, и её down не должен обогнать up в трубе. */
+/* Явный узел принимает соединения сразу. Привязка маршрута — не приговор здоровью:
+ * up с watch будет только после пробы и лишь при работающем потоке слежки. */
 static void pl_ready_cb(void *arg, const char *dev) {
     const struct pl_ready *r = arg;
     snprintf(g_pl.dev, sizeof g_pl.dev, "%s", dev ? dev : "");
-    pl_publish();
+    pthread_mutex_lock(&g_pub_mu);
+    if (g_pl.initial_pending)
+        evline_emit(EVLINE_POOL_DEVICE, "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     pthread_attr_t a;
     pthread_attr_init(&a);
     /* Проверка держит соединение (struct transport, ~40 КБ) на своём стеке. */
@@ -1455,11 +1474,12 @@ static void pl_ready_cb(void *arg, const char *dev) {
     int err = pthread_create(&t, &a, pl_thread, NULL);
     pthread_attr_destroy(&a);
     if (err) {
-        /* Без слежки up — прежний, без watch: сторож демона тогда пробует устройство сам. */
         fprintf(stderr, PL_LOG_W "поток слежки за узлами не создался (%s) — потерю узла клиент не "
                         "заметит\n", strerror(err));
-        evline_emit("up", "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     }
+    g_pl.watch_failed = err != 0;
+    pl_publish_locked();
+    pthread_mutex_unlock(&g_pub_mu);
     if (g_pl.cf.pick == POOL_PICK_LATENCY && pl_lat_start() != 0)
         fprintf(stderr, PL_LOG_W "поток замера узлов не создался — узлы выбираются по порядку\n");
     if (r->ready) r->ready(r->arg, dev);
@@ -1475,6 +1495,9 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    g_pl.initial_pending = !pc->checked && pc->sel_n == 1;
+    g_pl.said_up = g_pl.initial_pending ? -1 : 0;
+    g_pl.watch_failed = 0;
     free(g_pl.pub_large);
     g_pl.pub_large = NULL;
     g_pl.pub_n = -1;

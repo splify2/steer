@@ -12,6 +12,9 @@
  * not a node selection. Old daemons ignore it; a lost frame costs only backoff. */
 #define EVLINE_HY2_RESELECT "hy2-reselect"
 
+/* Готов TUN явного узла пула: привязать маршрут, но не менять здоровье помощника. */
+#define EVLINE_POOL_DEVICE "pool-device"
+
 /* ФОРМАТ СОБЫТИЙ ПОМОЩНИКОВ — контракт между демоном steerd (читает daemon/supd.c, демон с
  * --supervise, docs/architecture.md, «4а», «Дети и здоровье») и
  * помощниками, которых он поднимает (клиент VLESS, клиент xsteer, мост tgws, обфускатор obfs).
@@ -55,6 +58,8 @@
  *                                                    трогает. vless пишет up только после
  *                                                    подъёма устройства (стек зовёт его
  *                                                    ready), xsteer — после рукопожатия
+ *   pool-device dev (строка)    vless, proxy        устройство явного узла готово до результата
+ *                                                    пробы: разрешает route_up, но НЕ helper-up.
  *   down     why (строка)      vless, xsteer,      узел/сессия/мост отказали или упали;
  *                                tgws, obfs          why — короткая причина, для человека.
  *                                                    У vless — и при подъёме (узлов нет, ни
