@@ -229,6 +229,10 @@ named-hy2-terminal-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
 	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_hy2_terminal_test.py \
 	    --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --terminal-peer "$(abspath $(word 2,$^))"'
+.PHONY: named-hy2-trust-reload-test
+named-hy2-trust-reload-test: $(BUILD)/steer-prototype-hy2-wg-netns
+	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	$(PYTHON) -B named_hy2_trust_reload_test.py --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))"
 .PHONY: named-hy2-capacity-test
 named-hy2-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/hy2-udp-client-test
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }

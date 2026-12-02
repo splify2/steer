@@ -60,6 +60,15 @@ applies never overwrite that source file. Initial commit must follow the same
 fallible-runtime-prepare / disk-commit / no-fail-publication order. Without the
 state option, existing ephemeral behavior remains unchanged.
 
+A byte-identical document is not a no-op: a certificate file referenced by
+the document may have changed without changing its path. For a named HY2
+outbound, `VALIDATE` checks but does not publish that material; a successful
+`APPLY` with the current revision prepares new trust for new connections.
+Established connections keep their generation. On restart the host resolves
+the references again, not a persisted copy of the old CA. The isolated
+`named-hy2-trust-reload-test` checks both successful and rejected handshakes
+against two real peers before and after restart.
+
 IO is synchronous and bounded in bytes, but fsync latency is not bounded. The
 host runs durable applies on one writer thread, allowing only one pending apply.
 Startup initialization runs before traffic dispatch. The store module itself
