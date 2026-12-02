@@ -463,6 +463,88 @@ int supd_member_verdict(const struct steerd *d, const char *out) {
     return -1;
 }
 
+static int active_digit(char c) { return c >= '0' && c <= '9'; }
+
+/* Вызывается ПОСЛЕ evline_parse: структура плоского объекта и границы строк уже проверены.
+ * Для active не теряем различия, которые общий разбор разрешает/стирает: +1/01, повтор ev,
+ * висящая запятая, хвост после объекта, NUL или не-побайтовый \uXXXX, подменяющий имя/значение. */
+static int active_wire_ok(const char *p, size_t len, int fields) {
+    if (len >= EVLINE_LINE_MAX) return 0;  /* len не включает LF */
+    const char *end = p + len;
+    int members = 0;
+    for (; *p; ++p) {
+        if (*p == '"') {
+            for (++p; *p != '"'; ++p) {
+                if ((unsigned char)*p < 0x20) return 0;
+                if (*p == '\\') {
+                    if (*++p == 'u') {
+                        if (strncmp(p + 1, "00", 2) || !strncmp(p + 3, "00", 2)) return 0;
+                        p += 4;
+                    }
+                } else if ((unsigned char)*p >= 0x80) {
+                    size_t n = utf8_multibyte((const unsigned char *)p);
+                    if (!n) return 0;
+                    p += n - 1;
+                }
+            }
+        } else if (*p == ':') {
+            ++members;
+            const char *v = p + 1 + strspn(p + 1, " \t");
+            if (*v == '"') continue;
+            if (*v == '-') ++v;
+            if (!active_digit(*v) || (*v == '0' && active_digit(v[1]))) return 0;
+        } else if (*p == ',' && p[1 + strspn(p + 1, " \t")] == '}') {
+            return 0;
+        } else if (*p == '}') {
+            return members == fields + 1 && p + 1 + strspn(p + 1, " \t") == end;
+        }
+    }
+    return 0;
+}
+
+/* helper вставляет CSV в JSON-массив без кавычек. Только полные неотрицательные индексы int,
+ * без пустых токенов, ведущих нулей и знаков. Пустая строка — известный пустой массив. */
+static int active_csv_ok(const char *p) {
+    if (!*p) return 1;
+    for (;;) {
+        if (!active_digit(*p) || (*p == '0' && active_digit(p[1]))) return 0;
+        char *end;
+        errno = 0;
+        long id = strtol(p, &end, 10);
+        if (errno == ERANGE || id > INT_MAX) return 0;
+        if (!*end) return 1;
+        if (*end != ',') return 0;
+        p = end + 1;
+    }
+}
+
+static void ev_active(struct helper_state *st, const struct evline *e) {
+    const struct evline_field *nodes = NULL, *incomplete = NULL, *count = NULL;
+    for (int i = 0; i < e->n; ++i) {
+        const struct evline_field *f = &e->f[i], **field;
+        if (!strcmp(f->key, "nodes")) field = &nodes;
+        else if (!strcmp(f->key, "incomplete")) field = &incomplete;
+        else if (!strcmp(f->key, "count")) field = &count;
+        else continue;                /* будущие независимые поля */
+        if (*field) return;           /* дубликат, в том числе другого типа */
+        *field = f;
+    }
+    if (nodes) {
+        if (incomplete || count || nodes->type != EVLINE_STR ||
+            strlen(nodes->v.s) >= sizeof st->active || !active_csv_ok(nodes->v.s)) return;
+        strcpy(st->active, nodes->v.s);
+        st->active_known = 1;
+        st->active_incomplete_count = 0;
+    } else {
+        /* 1..65536 — диапазон active в схемах packaged VLESS/proxy; 0 передаётся nodes:"". */
+        if (!incomplete || incomplete->type != EVLINE_INT || incomplete->v.i != 1 ||
+            !count || count->type != EVLINE_INT || count->v.i < 1 || count->v.i > 65536) return;
+        st->active[0] = '\0';
+        st->active_known = 0;
+        st->active_incomplete_count = (int)count->v.i;
+    }
+}
+
 static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *ep) {
     const struct evline e = *ep;
     struct helper_state *st = &h->st;
@@ -544,13 +626,7 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     } else if (!strcmp(e.ev, "member")) {
         ev_member(s, h, &e);
     } else if (!strcmp(e.ev, "active")) {
-        /* Активные узлы пула: только цифры и запятые — строка ложится в JSON массивом как есть
-         * (helper ниже), поэтому чужое в ней отвергается целиком. */
-        const char *nodes = evline_str(&e, "nodes");
-        if (!nodes || strspn(nodes, "0123456789,") != strlen(nodes) ||
-            strlen(nodes) >= sizeof(st->active)) return;
-        snprintf(st->active, sizeof(st->active), "%s", nodes);
-        st->active_known = 1;
+        ev_active(st, &e);
     }
 }
 
@@ -570,7 +646,7 @@ static void ev_line(struct supd *s, struct helper *h, const char *line, size_t l
     }
     struct evline e;
     if (evline_parse(line, &e) != 0) return;
-    ev_dispatch(s, h, &e);
+    if (strcmp(e.ev, "active") || active_wire_ok(line, len, e.n)) ev_dispatch(s, h, &e);
     evline_free(&e);
 }
 
@@ -1511,6 +1587,7 @@ static int start_one(struct helper *h, void *arg) {
         h->st.health_n = 0;
         h->st.active[0] = '\0';
         h->st.active_known = 0;
+        h->st.active_incomplete_count = 0;
         h->st.started = (long)time(NULL);
         helper_started(h, pid);
     }
@@ -1956,6 +2033,8 @@ int supd_helper_json(const struct supd *s, const char *name, FILE *out) {
                     st->total);
         /* Активные узлы пула (номера среди пригодных, как у vless-nodes) — когда клиент сказал. */
         if (st->active_known) fprintf(out, ",\"active\":[%s]", st->active);
+        else if (st->active_incomplete_count)
+            fprintf(out, ",\"active_incomplete\":true,\"active_count\":%d", st->active_incomplete_count);
         if (h->paths || st->health_n) {
             fputs(",\"paths_down\":", out);
             health_json(out, st, now);

@@ -188,7 +188,10 @@ static struct {
     int said_up;                /* демону последним сказано up (а не down) */
     char why[256];              /* причина последней неудачной проверки — для down; под mu */
     char dev[16];
-    char sig[512];              /* последний опубликованный состав — писать только на перемене */
+    /* Снимок номеров УЗЛОВ в порядке слотов, под g_pub_mu. Для обычного пула куча не нужна. */
+    int pub_small[64], *pub_large, pub_n; /* pub_n == -1: полного снимка ещё нет */
+    int oom_count;              /* нет памяти на снимок: сказали incomplete, повторить на проверке */
+    int state_pending;          /* файл не заменён целиком, не считать его записанным */
     int *lat;                   /* pick: latency — оценка узла по последнему кругу, мс; -1 не ответил, -2 не мерили */
     int *smp;                   /* пробы круга: lat_n * PL_LAT_SAMPLES, мс; -1 — проба не прошла */
     struct pl_lstat { int ms, jitter, loss; } *lst;    /* среднее, джиттер (мс) и потери (%) узла */
@@ -357,52 +360,81 @@ static void pl_publish(void) {
     pthread_mutex_unlock(&g_pub_mu);
 }
 
-/* Удачная проверка живого узла: если демону последним сказано down (пусть и неверно — снимок
- * разошёлся с жизнью, гонка до g_pub_mu или потерянное событие), сказать up сейчас, а не ждать
- * следующей перемены. Сказано up — ничего: публикация по каждой проверке (раз в interval) писала бы
- * файл состояния зря. said_up читается под тем же замком, под которым меняется. */
+/* На удачной проверке поправить down или повторить незавершённую публикацию. В обычном случае
+ * не собираем снимок и не пишем файл. Путь открытия соединения сюда вовсе не заходит. */
 static void pl_publish_if_down(void) {
     pthread_mutex_lock(&g_pub_mu);
-    if (!g_pl.said_up) pl_publish_locked();
+    if (!g_pl.said_up || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
 }
 
-static void pl_publish_locked(void) {
-    char nodes[480] = "";
-    char why[sizeof g_pl.why];
-    size_t nn = 0;
-    int any = 0;
-    pthread_mutex_lock(&g_pl.mu);
-    int idx[64], ni = 0;
-    for (int i = 0; i < g_pl.n && ni < 64; i++)
-        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) { idx[ni++] = g_pl.slot[i].node; any = 1; }
-    if (!any && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
-    pthread_mutex_unlock(&g_pl.mu);
-    for (int i = 0; i < ni && nn + 12 < sizeof nodes; i++)
-        nn += (size_t)snprintf(nodes + nn, sizeof nodes - nn, "%s%d", i ? "," : "", idx[i]);
+/* Поле nodes всегда ПОЛНОЕ; "" значит ровно ноль живых. Когда CSV не помещается с обрамлением
+ * или нет снимка из-за OOM, nodes отсутствует. Новый читатель сбрасывает прежний список и хранит
+ * count до следующего полного active; прежний читатель маркер пропускает (его список устаревает).
+ * Полный файл не ограничен трубой. Ни размер сообщения, ни OOM не меняют здоровье выхода. */
+static void pl_active_incomplete(int ni) {
+    evline_emit("active", "incomplete", EVLINE_INT, 1L, "count", EVLINE_INT, (long)ni, (const char *)NULL);
+}
 
-    if (any && !g_pl.said_up) {
+static void pl_active_event(const int *idx, int ni) {
+    if (!evline_enabled()) return;
+    /* Только десятичные цифры и запятые: evline_emit ничего в CSV не экранирует. */
+    char nodes[EVLINE_LINE_MAX - (sizeof("{\"ev\":\"active\",\"nodes\":\"\"}\n") - 1) + 1];
+    if ((size_t)ni > sizeof nodes / 2) { pl_active_incomplete(ni); return; } /* даже однозначные не влезут */
+    size_t n = 0;
+    nodes[0] = '\0';
+    for (int i = 0; i < ni; i++) {
+        int k = snprintf(nodes + n, sizeof nodes - n, "%s%d", i ? "," : "", idx[i]);
+        if (k < 0 || (size_t)k >= sizeof nodes - n) { pl_active_incomplete(ni); return; }
+        n += (size_t)k;
+    }
+    evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
+}
+
+static void pl_publish_locked(void) {
+    char why[sizeof g_pl.why];
+    pthread_mutex_lock(&g_pl.mu);
+    if (!g_pl.live_valid) pl_index_live();
+    int ni = g_pl.live_n, moved = ni != g_pl.pub_n;
+    int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
+    if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
+        idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
+    if (idx) {
+        for (int i = 0; i < ni; i++) {
+            int node = g_pl.slot[g_pl.live[i]].node;
+            if (!moved && idx[i] == node) continue;
+            idx[i] = node;
+            moved = 1;
+        }
+    }
+    if (!ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
+    pthread_mutex_unlock(&g_pl.mu);
+
+    if (ni && !g_pl.said_up) {
         g_pl.said_up = 1;
         pl_up_event();
-    } else if (!any && g_pl.said_up) {
+    } else if (!ni && g_pl.said_up) {
         g_pl.said_up = 0;
         pl_down_event(why);
     }
-    char sig[512];
-    snprintf(sig, sizeof sig, "%d|%s", any, nodes);
+    if (!idx) {
+        if (!g_pl.oom_count) fprintf(stderr, PL_LOG_W "нет памяти под снимок активных узлов — повторим публикацию\n");
+        if (ni != g_pl.oom_count) pl_active_incomplete(ni);
+        g_pl.oom_count = ni;
+        g_pl.pub_n = -1;        /* даже возврат к прежнему составу должен снять incomplete */
+        return;
+    }
+    g_pl.oom_count = 0;
+    g_pl.pub_n = ni;
     unsigned round = __atomic_load_n(&g_pl.lat_round, __ATOMIC_RELAXED);
-    int moved = strcmp(sig, g_pl.sig) != 0;
     /* Страна выхода проверяется на перемене состава, и только когда активный узел один: запрос
      * ушёл бы на любой из нескольких. */
-    if (moved && any && ni == 1) pl_geo_kick();
+    if (moved && ni == 1) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && round == g_pl.sig_round && gver == g_pl.sig_geo) return;   /* файл — и по кругу замера, и по стране */
+    if (!moved && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
     g_pl.sig_round = round;
     g_pl.sig_geo = gver;
-    if (moved) {
-        snprintf(g_pl.sig, sizeof g_pl.sig, "%s", sig);
-        evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
-    }
+    if (moved) pl_active_event(idx, ni);
 
     /* Файл состояния одной строкой: {"pid","up","node","want","slots","by","active":[{"index","name"}]}
      * (pick: latency — ещё "pick" и "latency")
@@ -410,13 +442,14 @@ static void pl_publish_locked(void) {
      * файла proxy-*: один узел); want — сколько просили (active), slots — сколько держим (не больше
      * кандидатов). Верен, пока жив pid (как у hy2-*): kill -9 убрать за собой не даст. */
     if (!g_pl.cf.out || !g_pl.cf.proto->tag) return;
+    g_pl.state_pending = 1;
     char path[4096], tmp[4200];
     if (g_status_path) snprintf(path, sizeof path, "%s", g_status_path);
     else snprintf(path, sizeof path, "%s/%s-%.32s", steer_state_dir(), g_pl.cf.proto->tag, g_pl.cf.out);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), any ? "true" : "false");
+    fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
@@ -497,7 +530,9 @@ static void pl_publish_locked(void) {
         fputc('}', f);
     }
     fputs("]}\n", f);
-    if (fclose(f) != 0 || rename(tmp, path) != 0) { unlink(tmp); return; }
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed || rename(tmp, path) != 0) { unlink(tmp); return; }
+    g_pl.state_pending = 0;
     /* Помощник плагина говорит ядру, что файл состояния переписан (событие state, steer-api.md 2.2). */
     if (g_status_path) evline_emit("state", (const char *)NULL);
 }
@@ -1357,6 +1392,10 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    free(g_pl.pub_large);
+    g_pl.pub_large = NULL;
+    g_pl.pub_n = -1;
+    g_pl.oom_count = g_pl.state_pending = 0;
     g_pl.in = pc->proto->ops;
     if (g_pl.cf.interval_s <= 0)
         g_pl.cf.interval_s = g_pl.cf.pick == POOL_PICK_LATENCY ? POOL_LAT_INTERVAL_S : POOL_INTERVAL_S;

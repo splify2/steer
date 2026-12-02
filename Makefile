@@ -127,6 +127,11 @@ hy2-watch-recovery-test:
 hy2-supervised-reselect-test:
 	@CC="$(CC)" sh tests/supd-hy2-reselect.sh
 
+.PHONY: pool-active-consumer-test
+test: pool-active-consumer-test
+pool-active-consumer-test: $(BUILD)/steer $(BUILD)/pkhooks
+	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
+
 .PHONY: vless-probe-stream-test
 test: vless-probe-stream-test
 vless-probe-stream-test: $(BUILD)/vlessprobematch

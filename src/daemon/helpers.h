@@ -77,10 +77,12 @@ struct helper_state {
     struct helper_health health[HELPER_HEALTH_MAX];
     size_t health_n;
     /* Клиент туннеля по подписке: номера активных живых узлов пула через запятую (событие active,
-     * evline.h; src/tunnel/pool.c), «» — живых нет; active_known — событие было. Сбрасывается с
-     * новым процессом. */
+     * evline.h; src/tunnel/pool.c). active_known — список полный (в том числе пустой).
+     * Вместо него incomplete сообщает только положительное количество. Оба признака 0 — сведений
+     * нет (в том числе при запуске нового процесса). */
     char active[EVLINE_LINE_MAX]; /* событие не длиннее трубы, строка узлов — тем более */
     int active_known;
+    int active_incomplete_count;
 };
 
 struct helper {

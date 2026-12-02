@@ -2204,7 +2204,6 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     if (geo_busy) { check(0, "pool fixture: geo worker quiesced"); abort(); }
     free(g_pl.slot);
     memset(&g_pl.cf, 0, sizeof g_pl.cf);
-    g_pl.sig[0] = '\0';
     g_pl.said_up = 0;
     g_pl.why[0] = '\0';
     struct pool_cfg pc = {
@@ -2250,6 +2249,156 @@ static void t_down_snapshot(void) {
     if (!pid) _exit(down_snapshot_child());
     check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
           "состав слотов и причина down публикуются одним снимком");
+}
+
+/* Exact wire (including framing) and on-disk oracle; no probes, threads or device.
+ * Put the live nodes in the LAST slots: live[] contains slot numbers, not node IDs. */
+struct active_shape { int n, base, tail; }; /* nonzero tail replaces only the last ID */
+static int active_id(struct active_shape s, int i) {
+    return s.tail && i == s.n - 1 ? s.tail : s.base + i;
+}
+
+static void active_set(struct active_shape s) {
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < g_pl.n; i++) {
+        int j = i - (g_pl.n - s.n);
+        pl_slot_set(&g_pl.slot[i], j >= 0 ? active_id(s, j) : -1, j >= 0);
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static int active_wire(int fd, struct active_shape s, const char *health, int incomplete, int state) {
+    char *want = NULL, got[2 * EVLINE_LINE_MAX];
+    size_t len = 0;
+    FILE *f = open_memstream(&want, &len);
+    if (!f) abort();
+    fputs(health, f);
+    if (incomplete) fprintf(f, "{\"ev\":\"active\",\"incomplete\":1,\"count\":%d}\n", s.n);
+    else {
+        fputs("{\"ev\":\"active\",\"nodes\":\"", f);
+        for (int i = 0; i < s.n; i++) fprintf(f, "%s%d", i ? "," : "", active_id(s, i));
+        fputs("\"}\n", f);
+    }
+    if (state) fputs("{\"ev\":\"state\"}\n", f);
+    if (fclose(f)) abort();
+    ssize_t n = read(fd, got, sizeof got);
+    int ok = n >= 0 && (size_t)n == len && !memcmp(got, want, len);
+    free(want);
+    return ok;
+}
+
+static int active_file(const char *path, struct active_shape s) {
+    char *line = NULL;
+    size_t cap = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = getline(&line, &cap, f) > 0 && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    char *p = ok ? strstr(line, "\"active\":[") : NULL;
+    ok = p && strstr(line, s.n ? "\"up\":true," : "\"up\":false,");
+    if (ok) p += strlen("\"active\":[");
+    for (int i = 0; ok && i < s.n; i++) {
+        char entry[96];
+        int id = active_id(s, i);
+        int n = snprintf(entry, sizeof entry, "%s{\"index\":%d,\"name\":\"n%d\"}", i ? "," : "", id, id);
+        ok = !strncmp(p, entry, (size_t)n);
+        if (ok) p += n;
+    }
+    char diag[256];
+    snprintf(diag, sizeof diag, "],\"diag\":[{\"id\":\"nodes\",\"verdict\":\"%s\",\"what\":"
+             "\"выход test: активных узлов %d из %d\"", s.n == g_pl.n ? "ok" : "warn", s.n, g_pl.n);
+    ok = ok && !strncmp(p, diag, strlen(diag));
+    free(line);
+    return ok;
+}
+
+static int active_child(void) {
+    int p[2];
+    char dir[] = "/tmp/pool-active.XXXXXX", path[128], fd[32];
+    if (pipe2(p, O_NONBLOCK) || !mkdtemp(dir)) return 1;
+    snprintf(fd, sizeof fd, "%d", p[1]);
+    if (setenv("STEER_EVENT_FD", fd, 1)) return 1;
+    snprintf(path, sizeof path, "%s/out.status.json", dir);
+    pool_set_status_path(path);
+    int n = 65536, ncand = 100070;
+    int *sel = malloc((size_t)ncand * sizeof *sel);
+    struct fnode *nodes = calloc((size_t)ncand, sizeof *nodes);
+    if (!sel || !nodes) abort();
+    for (int i = 0; i < ncand; i++) {
+        sel[i] = i;
+        snprintf(nodes[i].name, sizeof nodes[i].name, "n%d", i);
+    }
+    struct pool_cfg pc = { .proto = &f_proto, .nodes = nodes, .stride = sizeof *nodes, .sel = sel,
+                           .sel_n = (size_t)ncand, .active = n, .out = "test" };
+    if (!pool_setup(&pc)) abort();
+    struct active_shape small = {2, 0, 0}, wide = {70, 100000, 0};
+    active_set(small);
+    pool_fail_at = 1;
+    pl_publish();
+    int wire_ok = active_wire(p[0], small, "{\"ev\":\"up\",\"watch\":1}\n", 0, 1);
+    check(pool_fail_at == 1 && wire_ok && active_file(path, small), "small snapshot needs no pool allocation");
+    active_set(wide);
+    pl_publish();  /* Inject the first allocation for the large snapshot. */
+    wire_ok = active_wire(p[0], wide, "", 1, 0);
+    check(!pool_fail_at && wire_ok && active_file(path, small),
+          "snapshot OOM: exact count, no partial file, no false down");
+    pool_fail_at = 0;
+    nodes[wide.base].alive = 1;
+    pl_check(n - wide.n); /* Successful routine probe; no further slot change to trigger publication. */
+    check(active_wire(p[0], wide, "", 0, 1) && active_file(path, wide),
+          "snapshot OOM recovery: all 70 six-digit IDs and names");
+
+    static const struct { struct active_shape s; int incomplete; const char *title; } cases[] = {
+        {{70, 0, 0}, 0, "70 IDs in original slot order"},
+        {{70, 0, 43210}, 0, "only node 70 replaced: exact event, file and diag"},
+        {{1000, 0, 0}, 0, "1000 IDs fit including JSON and newline"},
+        {{1036, 0, 0}, 0, "exactly PIPE_BUF: complete event"},
+        {{1036, 0, 10000}, 1, "PIPE_BUF + 1: count only, all 1036 IDs in file"},
+        {{65536, 0, 0}, 1, "65536 live nodes: full state and ok diag"},
+        {{65536, 0, 100069}, 1, "overflow tail-only change with same count still publishes"},
+        {{1036, 0, 0}, 0, "overflow recovery: complete event at the boundary again"},
+        {{0, 0, 0}, 0, "actual last loss: down, empty CSV and empty state"},
+        {{2, 0, 0}, 0, "actual recovery: up and complete CSV"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        struct active_shape s = cases[i].s;
+        active_set(s);
+        pl_publish();
+        const char *health = !s.n ? "{\"ev\":\"down\",\"why\":\"узел не отвечает\"}\n" :
+                             i && !cases[i-1].s.n ? "{\"ev\":\"up\",\"watch\":1}\n" : "";
+        wire_ok = active_wire(p[0], s, health, cases[i].incomplete, 1);
+        int file_ok = active_file(path, s);
+        check(wire_ok && file_ok, cases[i].title);
+        pl_publish();
+        char c;
+        check(read(p[0], &c, 1) == -1 && errno == EAGAIN, "unchanged: no active or state event");
+    }
+    /* No space to create the temporary file. The event and file have independent commit points. */
+    char tmp[140], wire[64];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (mkdir(tmp, 0700)) abort();
+    active_set(wide);
+    pl_publish();
+    check(active_wire(p[0], wide, "", 0, 0) && active_file(path, small),
+          "failed file replacement preserves last whole file and sends no state");
+    if (rmdir(tmp)) abort();
+    pl_check(n - wide.n);
+    const char state[] = "{\"ev\":\"state\"}\n";
+    check(read(p[0], wire, sizeof wire) == sizeof state - 1 && !memcmp(wire, state, sizeof state - 1) &&
+          active_file(path, wide), "file retry on healthy probe: state only, all 70 IDs");
+    free(sel);
+    free(nodes);
+    close(p[0]); close(p[1]); unlink(path); rmdir(dir);
+    return g_fail;
+}
+
+static void t_active_publish(void) {
+    int status;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) { int rc = active_child(); fflush(stdout); _exit(rc); }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "pool active publication");
 }
 
 /* TCP, пришедший в устройство, — только для проверки сброса (R-152): соединения клиентов приходят сокетом. */
@@ -4678,6 +4827,8 @@ static void t_vless_resp_split(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
+    if (argc == 1) t_active_publish();
     t_down_snapshot();
     if (argc == 2 && !strcmp(argv[1], "--pool-pick")) { t_pool_pick_changes(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;
