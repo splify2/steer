@@ -306,7 +306,43 @@ check "без offload для клиента: известный пир прих�
 send tcp-http-get 42102
 check "без offload для клиента: обычный TCP остаётся в туннеле" "T" "$(where "$p")"
 
+# Для любого P2P (в том числе незнакомого или шифрованного) выделяют устройство.
+# Оно идёт напрямую уже по первому пакету, и сохранение маршрута в flowtable безопасно.
+nft flush chain inet torrent_test_flow forward
+nft add rule inet torrent_test_flow forward 'meta l4proto { tcp, udp } flow add @ft counter'
+$IC ip addr add 192.168.1.3/24 dev c0
+cat > "$tmp/p2p.yaml" <<EOF
+version: 2
+lan: { devices: [br-lan] }
+clients:
+  p2p: { addr: [192.168.1.2] }
+outputs:
+  tun: { kind: interface, device: t0, on_fail: drop }
+  wan: { kind: direct }
+rules:
+  - { name: general, to: all, out: tun }
+  - { name: p2p-wan, scope: device, for: p2p, to: all, out: wan }
+EOF
+"$BIN" apply --spec "$tmp/p2p.yaml" --state-dir "$tmp/st" >"$tmp/p2p-apply.out" 2>&1
+check "применён отдельный direct для устройства P2P" "0" "$?"
+check "diag не предупреждает о torrent при правиле direct без сниффинга" "0" \
+    "$("$BIN" diag --spec "$tmp/p2p.yaml" --state-dir "$tmp/st" 2>/dev/null | grep -c '"torrent_flow_offload"')"
+send_bt_after_ack 32504
+check "устройство P2P: TCP идёт напрямую даже с flow offload" "W" "$(where 32504)"
+$IC python3 -c "
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind(('192.168.1.2', 32505))
+    sock.sendto(b'opaque payload', ('203.0.113.9', 42103))
+with socket.create_connection(('203.0.113.9', 42104), 2, ('192.168.1.3', 32506)) as conn:
+    conn.sendall(b'ordinary traffic')
+" </dev/null >/dev/null 2>&1
+check "устройство P2P: UDP без известной сигнатуры идёт напрямую" "W" "$(where 32505)"
+check "другой клиент остаётся в туннеле" "T" "$(where 32506)"
+
 nft delete table inet torrent_test_flow
+"$BIN" apply --spec "$tmp/s.yaml" --state-dir "$tmp/st" >/dev/null 2>&1
+check "возвращено правило с политикой torrent" "0" "$?"
 check "после удаления flow offload предупреждение исчезает" "0" "$(flow_diag)"
 
 echo "inner: $pass ok, $fail failed"
