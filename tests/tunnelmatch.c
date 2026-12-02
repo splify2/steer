@@ -2178,6 +2178,7 @@ static int f_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
     *got = 0;
     ssize_t r = recv(s->fd, buf, cap, MSG_DONTWAIT);
     if (r > 0) { *data = buf; *got = (size_t)r; return 0; }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;
 }
 static int f_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
@@ -2239,6 +2240,61 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     stack_setup(d);
 }
 
+/* Deliver the protocol verdict only after two real latency rebalances. This
+ * fixes the interleaving at the unlocked probe, without timers or a second watcher. */
+static struct pl_slot watch_returned;
+static int watch_return_probe(const void *p, int t, char *why, size_t n) {
+    int rc = f_probe(p, t, why, n);
+    struct pl_slot *sl = &g_pl.slot[0];
+    unsigned gen = sl->gen;
+    check(p == &g_fn[0] && sl->node == 0, "watch: проверка началась на A");
+    for (int target = 1; target >= 0; --target) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.lat[target] = 1;
+        g_pl.lat[1-target] = 200;
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_lat_rebalance();
+        check(sl->up && sl->node == target && sl->gen == ++gen,
+              target ? "watch: слот пересел A → B" : "watch: слот вернулся B → A в новом поколении");
+    }
+    watch_returned = *sl;
+    return rc;
+}
+
+static void t_pool_watch_generation(void) {
+    static const struct pool_proto proto = { .ops = &f_ops, .probe = watch_return_probe, .name = f_name };
+    int saved_pick = g_pick;
+    g_pick = POOL_PICK_LATENCY;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pick = saved_pick;
+    struct pl_slot *sl = &g_pl.slot[0];
+    g_pl.cf.proto = &proto;
+    for (int ok = 0; ok <= 1; ++ok) {
+        g_fn[0].alive = ok;
+        pthread_mutex_lock(&g_pl.mu);
+        pl_kick(0); /* A successful kicked check would increment unproven, even in the same ms. */
+        int i = pl_next();
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_check(i);
+        check(sl->node == 0 && sl->up && sl->gen == watch_returned.gen &&
+              !sl->fails && !sl->unproven && sl->due == watch_returned.due &&
+              sl->checked_at == watch_returned.checked_at,
+              ok ? "watch: поздний успех не приписан вернувшемуся A" :
+                   "watch: поздний отказ не приписан вернувшемуся A");
+    }
+    /* No rebind: on the very same returned generation a failure schedules
+     * confirmation, then a success clears it and restores the normal interval. */
+    g_pl.cf.proto = &f_proto;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && sl->fails == 1 &&
+          sl->due == sl->checked_at + PL_CONFIRM_S * 1000ull, "watch: текущий отказ требует подтверждения");
+    g_fn[0].alive = 1;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && !sl->fails &&
+          sl->due == sl->checked_at + g_pl.cf.interval_s * 1000ull, "watch: текущий успех снимает отказ");
+}
+
 static int down_snapshot_child(void) {
     alarm(5);
     int p[2];
@@ -2272,6 +2328,68 @@ static void t_down_snapshot(void) {
     if (!pid) _exit(down_snapshot_child());
     check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
           "состав слотов и причина down публикуются одним снимком");
+}
+
+/* Имя в сообщении о сроке должно быть именем сессии, а не первого слота.
+ * Вызов нижнего протокола не должен удерживать замок пула даже при отсутствии привязки. */
+static const void *deadline_named;
+static const char *deadline_peer_name(const void *node) {
+    if (!pthread_mutex_trylock(&g_pl.mu)) {
+        pthread_mutex_unlock(&g_pl.mu);
+        deadline_named = node;
+    } else deadline_named = NULL;
+    return f_peer(node);
+}
+static void *peer_reassign(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2048; ++i) {
+        pthread_mutex_lock(&g_pl.mu);
+        pl_slot_set(&g_pl.slot[0], i % 2, 1);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    return NULL;
+}
+static int deadline_peer_child(void) {
+    struct dialer_ops ops = f_ops;
+    ops.peer = deadline_peer_name;
+    pool_new(2, BY_SITE, 2, NULL);
+    g_pl.in = &ops;
+    _Alignas(max_align_t) unsigned char storage[PL_HDR + sizeof(struct fsess)];
+    struct pl_sess *s = (void *)storage;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[1], 1, 1);
+    pl_bind(s, 1);
+    strcpy(g_fn[0].host, "first.test");
+    strcpy(g_fn[1].host, "bound.test");
+    g_fn[1].alive = 0; /* f_connect вернёт отказ без сокета */
+    g_watch_fire = 1;
+    int rc = connect_timed(s);
+    if (rc != STACK_RC_HSDEADLINE || deadline_named != &g_fn[1]) return 1;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[0], -1, 0);
+    pl_slot_set(&g_pl.slot[1], 1, 0); /* для диагностики пригоден и назначенный мёртвый узел */
+    deadline_named = NULL;
+    if (strcmp(pl_peer_of(NULL, s), "bound.test") || deadline_named != &g_fn[1]) return 1;
+    pl_slot_set(&g_pl.slot[1], -1, 0);
+    if (strcmp(pl_peer_of(NULL, s), "?")) return 1;
+    /* Установщик без привязки одновременно с переносом слота (в том числе под TSan). */
+    g_pl.in = &f_ops;
+    pl_slot_set(&g_pl.slot[0], 0, 1);
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, peer_reassign, NULL)) return 1;
+    int bad = 0;
+    for (int i = 0; i < 2048; ++i) {
+        const char *name = pl_peer_of(NULL, s);
+        if (strcmp(name, "first.test") && strcmp(name, "bound.test")) bad = 1;
+    }
+    return pthread_join(writer, NULL) != 0 || bad;
+}
+static void t_pool_deadline_peer(void) {
+    int status;
+    pid_t pid = fork();
+    if (!pid) _exit(deadline_peer_child());
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "pool: handshake deadline names the bound peer, not the first slot");
 }
 
 /* Exact wire (including framing) and on-disk oracle; no probes, threads or device.
@@ -3018,6 +3136,82 @@ static void t_pool_spares(void) {
     g_fn[0].alive = 1;
 }
 
+/* Между выбором слота в pl_flow_open и выдачей запасной тот же узел умер и вернулся.
+ * Подменён только протокол: проверку, соединение к узлу и выдачу выполняет сам пул. */
+static _Alignas(max_align_t) unsigned char epoch_spare[PL_HDR + sizeof(struct fsess)];
+static int epoch_rotate;
+static int epoch_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+    int rc = f_flow_open(ctx, sess, k, udp);
+    if (rc || !epoch_rotate) return rc;
+    epoch_rotate = 0;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    g_fn[0].alive = 1;
+    pl_check(0);
+    if (!g_pl.slot[0].up || pl_connect(NULL, epoch_spare, 1)) return -1;
+    g_spares[0] = (struct spare){ .sess = epoch_spare, .born_ns = spare_now(), .state = SPARE_READY };
+    g_spare_want = 1;
+    g_spare_syn_ns = 0; /* выдать подготовленную связь без фонового пополнения */
+    return 0;
+}
+
+static void t_pool_spare_epoch(void) {
+    pool_new(1, BY_SITE, 1, NULL);
+    struct conn *old = pm_open(50321, htonl(0x5db80101u));
+    if (!old) { check(0, "spare epoch: original TCP connect"); return; }
+    int old_client = cli_fd(old), old_origin = pm_srv_of(old);
+    unsigned seen = __atomic_load_n(&g_nodes_epoch, __ATOMIC_ACQUIRE);
+    struct spare saved = g_spares[0];
+    int want = g_spare_want;
+    uint64_t syn = g_spare_syn_ns;
+    struct dialer_ops test_ops = f_ops;
+    test_ops.flow_open = epoch_open;
+    epoch_rotate = 1;
+    pl_clear(epoch_spare);
+    g_pl.in = &test_ops;
+    struct conn *fresh = sock_conn_tcp(50322, htonl(0x5db80102u));
+    g_pl.in = &f_ops;
+    int taken = !epoch_rotate && g_spares[0].state == SPARE_EMPTY && pl_fd(epoch_spare) == -1;
+    g_spares[0] = saved;
+    g_spare_want = want;
+    g_spare_syn_ns = syn;
+    pl_close(epoch_spare);
+    int server = fresh && !fresh->pending ? pm_srv_of(fresh) : -1;
+    check(taken && old_origin >= 0 && server >= 0 && old_origin != server,
+          "spare epoch: new TCP client takes a distinct connected spare to the same node");
+    if (server >= 0) {
+        const struct fsess *inner = INNER(SESS(fresh));
+        check(inner->flow_opens == 1, "spare epoch: protocol flow opened only once");
+        nodes_sweep(&seen, now_ns());
+        check(old->aborted && !fresh->aborted, "spare epoch: reset old transport only");
+        conn_deadlines(old, &g_tun, now_ns());
+        check(cli_end(old_client) == 2, "spare epoch: old client sees RST");
+        if (!fresh->aborted) {
+            unsigned char buf[5];
+            cli_put(fresh, "hello", 5);
+            cli_pump(fresh);
+            net_wait_pending(server, 5);
+            check(recv(server, buf, sizeof buf, MSG_DONTWAIT) == 5 && !memcmp(buf, "hello", 5),
+                  "spare epoch: new upstream receives checked bytes");
+            int sent = send(server, "fresh", 5, MSG_NOSIGNAL) == 5;
+            net_wait_pending(fresh->fd, 5);
+            drain_conn(fresh, &g_tun);
+            check(sent && cli_get(cli_fd(fresh), buf, sizeof buf) == 5 && !memcmp(buf, "fresh", 5),
+                  "spare epoch: new client receives checked bytes");
+            check(!fresh->srv_closed && !fresh->aborted && !conn_deadlines(fresh, &g_tun, now_ns()),
+                  "spare epoch: live TCP survives an idle read and deadline pass");
+            g_pl.slot[0].checked_at = 0;
+            pl_lost(NULL, SESS(fresh));
+            check(g_pl.slot[0].lost && g_pl.slot[0].kick, "spare epoch: loss reaches current generation");
+        }
+    }
+    if (old->used) conn_drop(old);
+    if (fresh && fresh->used) conn_drop(fresh);
+    if (old_origin >= 0) close(old_origin);
+    if (server >= 0 && server != old_origin) close(server);
+}
+
 /* Серия отказов установления зовёт проверку узла один раз, а не на каждый следующий отказ: пока
  * клиенты повторяют соединения к молчащему узлу, проверки (каждая — соединение к узлу) шли бы одна
  * за другой. */
@@ -3605,7 +3799,9 @@ static int pool_part(void) {
     t_pool_many();
     t_pool_refill();
     t_pool_dead_recovery();
+    t_pool_watch_generation();
     t_pool_spares();
+    t_pool_spare_epoch();
     t_pool_kick_once();
     t_pool_unproven();
     t_pool_retry_cap();
@@ -4907,8 +5103,10 @@ static int t_spare_clock(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
+    if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
-    if (argc == 1) t_active_publish();
+    if (argc == 2 && !strcmp(argv[1], "--pool-deadline-peer")) return deadline_peer_child();
+    if (argc == 1) { t_pool_deadline_peer(); t_active_publish(); }
     t_down_snapshot();
     if (argc == 2 && !strcmp(argv[1], "--pool-pick")) { t_pool_pick_changes(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;

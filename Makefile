@@ -1091,3 +1091,17 @@ vless-heap-netns-test:
 	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1024
 	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1056
 	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --latency
+
+.PHONY: pool-race-launch-test pool-spare-rr-test pool-race-netns-test
+test: pool-race-launch-test pool-spare-rr-test
+pool-race-launch-test:
+	@CC="$(CC)" sh tests/poolracelaunch.sh
+	@CC="$(CC)" sh tests/poolstartreason.sh
+pool-spare-rr-test:
+	@CC="$(CC)" sh tests/poolspare.sh
+pool-race-netns-test:
+	@set -e; for protocol in vless socks; do \
+	    for mode in allow deny ordinary limit term; do \
+	        python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" --race-launch "$$mode"; \
+	    done; \
+	done

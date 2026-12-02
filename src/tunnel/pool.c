@@ -273,6 +273,17 @@ static void pl_index_live(void) {
     g_pl.live_valid = 1;
 }
 
+/* First live slot at or after at, wrapping to the first. Valid, nonempty index; under mu. */
+static int pl_live_from(int at, int nl) {
+    int lo = 0, hi = nl;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_pl.live[mid] < at) lo = mid + 1;
+        else hi = mid;
+    }
+    return g_pl.live[lo == nl ? 0 : lo];
+}
+
 /* Слот нового соединения по раздаче. Под замком. -1 — ни у одного слота нет узла. Живых нет — мёртвый
  * слот с узлом: соединение откажет быстро (RST), а выход к этому времени уже в отказе у демона. */
 static int pl_pick(const struct flow_key *k) {
@@ -293,13 +304,7 @@ static int pl_pick(const struct flow_key *k) {
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     /* Слот сайта мёртв или пуст — следующий живой по кругу: сайты живых слотов остаются на месте. */
     if (g_pl.slot[at].node >= 0 && g_pl.slot[at].up) return at;
-    int lo = 0, hi = nl;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (g_pl.live[mid] < at) lo = mid + 1;
-        else hi = mid;
-    }
-    return g_pl.live[lo == nl ? 0 : lo];
+    return pl_live_from(at, nl);
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
@@ -562,7 +567,7 @@ static void pl_publish_locked(void) {
 struct race_ctx {
     pthread_mutex_t mu;
     pthread_cond_t cv;                  /* на CLOCK_MONOTONIC: ждём срока следующего старта */
-    size_t n, started, finished;
+    size_t running;
     int *ids;
     int (*probe)(void *arg, int id, char *why, size_t why_n);
     void (*on_fail)(void *arg, int id, const char *why);
@@ -588,16 +593,12 @@ static void race_unref(struct race_ctx *rc) {
     free(rc);
 }
 
-static void *race_thread(void *p) {
-    struct race_job *j = p;
-    struct race_ctx *rc = j->rc;
-    int id = rc->ids[j->k];
-    free(j);
+static void race_probe_one(struct race_ctx *rc, int id) {
     char why[256];
     why[0] = '\0';
     int ok = rc->probe(rc->arg, id, why, sizeof why) == 0;
     pthread_mutex_lock(&rc->mu);
-    rc->finished++;
+    rc->running--;
     if (ok && rc->winner < 0) {
         if (!rc->claim || rc->claim(rc->claim_arg, id)) {
             rc->winner = id;
@@ -611,6 +612,14 @@ static void *race_thread(void *p) {
     pthread_cond_broadcast(&rc->cv);
     pthread_mutex_unlock(&rc->mu);
     if (!ok && rc->on_fail) rc->on_fail(rc->arg, id, why);
+}
+
+static void *race_thread(void *p) {
+    struct race_job *j = p;
+    struct race_ctx *rc = j->rc;
+    int id = rc->ids[j->k];
+    free(j);
+    race_probe_one(rc, id);
     race_unref(rc);
     return NULL;
 }
@@ -626,9 +635,12 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     if (why_n) why[0] = '\0';
     if (!r->n) return -1;
     struct race_ctx *rc = calloc(1, sizeof(*rc));
-    if (!rc) return -1;
-    rc->ids = malloc(r->n * sizeof(*rc->ids));
-    if (!rc->ids) { free(rc); return -1; }
+    if (rc && r->n <= SIZE_MAX / sizeof(*rc->ids)) rc->ids = malloc(r->n * sizeof(*rc->ids));
+    if (!rc || !rc->ids) {
+        if (why_n) snprintf(why, why_n, "нет памяти для гонки проверок");
+        free(rc);
+        return -1;
+    }
     memcpy(rc->ids, r->ids, r->n * sizeof(*rc->ids));
     pthread_mutex_init(&rc->mu, NULL);
     pthread_condattr_t ca;
@@ -636,7 +648,6 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     pthread_cond_init(&rc->cv, &ca);
     pthread_condattr_destroy(&ca);
-    rc->n = r->n;
     rc->probe = r->probe;
     rc->on_fail = r->on_fail;
     rc->arg = r->arg;
@@ -653,33 +664,47 @@ static int race_first(const struct pool_race *r, char *why, size_t why_n,
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     uint64_t next = 0;
     pthread_mutex_lock(&rc->mu);
-    while (rc->winner < 0 && rc->finished < rc->n) {
-        size_t running = rc->started - rc->finished;
-        uint64_t now = race_now_ms();
-        if (rc->started < rc->n && running < par && (running == 0 || now >= next)) {
-            size_t k = rc->started++;
+    /* Одна неудача запуска не держит следующий старт. Но не откладываем реальную
+     * пробу пропущенного до конца длинной подписки: смотрим вперёд на один старт,
+     * затем даём текущим работникам победить или освободить место для пробы здесь.
+     * При постоянном отказе бюджет синхронных проб общий на всю гонку. */
+    enum { INLINE_MAX = 2 };
+    size_t cursor = 0, deferred[INLINE_MAX];
+    int saved = 0, tried = 0, limited = 0;
+    while (rc->winner < 0) {
+        int catch_up = tried < saved && (saved == INLINE_MAX || cursor - deferred[tried] >= 2);
+        if (cursor == r->n || limited || catch_up) {
+            if (rc->running) { pthread_cond_wait(&rc->cv, &rc->mu); continue; }
+            if (tried < saved) {
+                int id = rc->ids[deferred[tried++]];
+                rc->running++;
+                pthread_mutex_unlock(&rc->mu);
+                race_probe_one(rc, id);      /* вызывающий держит свою ссылку; claim тот же */
+                pthread_mutex_lock(&rc->mu);
+                continue;
+            }
+            if (limited) snprintf(rc->why, sizeof rc->why,
+                                  "не удалось запустить проверку: проверены %zu из %zu", cursor - 1, r->n);
+            break;
+        }
+        if (rc->running < par && (!rc->running || race_now_ms() >= next)) {
+            size_t k = cursor++;
             struct race_job *j = malloc(sizeof(*j));
             pthread_t t;
-            int err = j ? 0 : -1;
-            if (j) {
-                j->rc = rc;
-                j->k = k;
-                rc->refs++;
-                pthread_mutex_unlock(&rc->mu);
-                if (r->on_start) r->on_start(r->arg, rc->ids[k], k + 1, rc->n);
-                err = pthread_create(&t, &a, race_thread, j);
-                pthread_mutex_lock(&rc->mu);
-            }
-            if (err != 0) {
-                /* Потока нет — кандидат считается отказавшим (память, лимит потоков), гонка идёт дальше. */
-                if (j) { free(j); rc->refs--; }
-                rc->finished++;
-                snprintf(rc->why, sizeof rc->why, "не удалось запустить проверку");
+            if (j) { j->rc = rc; j->k = k; rc->refs++; rc->running++; }
+            pthread_mutex_unlock(&rc->mu);
+            if (r->on_start) r->on_start(r->arg, rc->ids[k], k + 1, r->n);
+            int err = !j || pthread_create(&t, &a, race_thread, j) != 0;
+            pthread_mutex_lock(&rc->mu);
+            if (err) {
+                if (j) { free(j); rc->refs--; rc->running--; }
+                if (saved < INLINE_MAX) deferred[saved++] = k;
+                else limited = 1;
             }
             next = race_now_ms() + (uint64_t)stagger;
             continue;
         }
-        if (rc->started < rc->n && running < par) {
+        if (rc->running < par) {
             struct timespec ts;
             uint64_t at = next;
             ts.tv_sec = (time_t)(at / 1000ull);
@@ -916,6 +941,7 @@ static void pl_check(int i) {
     pthread_mutex_lock(&g_pl.mu);
     struct pl_slot *sl = &g_pl.slot[i];
     int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick;
+    unsigned gen = sl->gen;
     sl->kick = sl->lost = 0;
     if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
@@ -924,7 +950,8 @@ static void pl_check(int i) {
     char why[256];
     int rc = pl_probe(node, why, sizeof why);
     pthread_mutex_lock(&g_pl.mu);
-    if (sl->node != node) { pthread_mutex_unlock(&g_pl.mu); return; }   /* пересел, пока проверялся */
+    /* Пока шла проба, слот мог пересесть и вернуться на тот же узел. */
+    if (sl->node != node || sl->gen != gen) { pthread_mutex_unlock(&g_pl.mu); return; }
     sl->checked_at = pl_now_ms();
     /* Проверку позвала серия отказов установления, а она прошла: узел принимает проверку и не несёт
      * соединения (сервер с ограничением соединений отвечает на одиночный запрос и молчит на
@@ -1327,9 +1354,15 @@ static int pl_lat_start(void) {
 
 static const char *pl_peer(const void *ctx) {
     (void)ctx;
-    for (int i = 0; i < g_pl.n; i++)
-        if (g_pl.slot[i].node >= 0) return g_pl.in->peer(pl_node(g_pl.slot[i].node));
-    return "?";
+    const void *node = NULL;
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < g_pl.n; i++) {
+        int id = g_pl.slot[i].node;
+        if (id >= 0) { node = pl_node(id); break; }
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    /* Слот меняется, узлы в конфигурации неизменны. Не звать протокол под замком. */
+    return node ? g_pl.in->peer(node) : "?";
 }
 
 static const char *pl_peer_of(const void *ctx, const void *sess) {
@@ -1374,6 +1407,24 @@ static void pl_seen(const struct pl_sess *s, int rc) {
     pthread_mutex_unlock(&g_pl.mu);
 }
 
+/* Slow path for a spare, under mu. A valid index can skip the gap. A dirty
+ * one must not cause a full rebuild: stop as soon as the next live slot is met. */
+static int pl_spare_tail(unsigned d, unsigned i) {
+    unsigned n = (unsigned)g_pl.n, rr = g_pl.rr;
+    if (g_pl.live_valid && rr <= n) { /* normally rr == last pick + 1 */
+        int nl = g_pl.live_n;
+        return nl ? pl_live_from((int)i, nl) : -1;
+    }
+    /* Continue (rr + d) % n without dividing at every remaining slot. Preserve
+     * unsigned overflow before modulo even for an out-of-range initial rr. */
+    rr += d;
+    while (++d < n) {
+        if (++rr == 0 || ++i == n) i = 0;
+        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) return (int)i;
+    }
+    return -1;
+}
+
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     struct pl_sess *s = sess;
@@ -1384,6 +1435,10 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
         for (int d = 0; d < g_pl.n && pick < 0; d++) {
             int i = (int)((g_pl.rr + (unsigned)d) % (unsigned)g_pl.n);
             if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) pick = i;
+            else if (d == 3) { /* keep the common short walk */
+                pick = pl_spare_tail((unsigned)d, (unsigned)i);
+                break;
+            }
         }
         if (pick >= 0) {
             g_pl.rr = (unsigned)pick + 1;
@@ -1401,14 +1456,15 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
  * него: состояние потока заводится заново под новый узел (у VLESS — UUID и Vision), потом связь. */
 static void pl_take(void *dst, void *src) {
     struct pl_sess *d = dst, *s = src;
-    if (d->node != s->node) {
-        d->node = s->node;
-        d->slot = s->slot;
-        d->gen = s->gen;
-        d->ep = s->ep;
-        d->nidx = s->nidx;
-        if (d->opened) g_pl.in->flow_open(d->node, INNER(d), &d->k, d->udp);
-    }
+    int changed_node = d->node != s->node;
+    /* Это поколение взятой связи, не первоначального выбора потока:
+     * между flow_open и выдачей запасной тот же узел мог умереть и вернуться. */
+    d->node = s->node;
+    d->slot = s->slot;
+    d->gen = s->gen;
+    d->ep = s->ep;
+    d->nidx = s->nidx;
+    if (changed_node && d->opened) g_pl.in->flow_open(d->node, INNER(d), &d->k, d->udp);
     g_pl.in->take(INNER(d), INNER(s));
     s->node = NULL;
     s->slot = -1;

@@ -1464,6 +1464,11 @@ static int connjob_stale(const struct connjob *j) {
     return 0;
 }
 
+static const char *session_peer(const void *sess) {
+    const struct dialer_ops *d = g_dl->ops;
+    return d->peer_of ? d->peer_of(g_dl->ctx, sess) : d->peer(g_dl->ctx);
+}
+
 /* Соединение к узлу со сроком на всё установление (CONNECT_TOTAL_MS): срок держит слой сокетов, если он
  * собран (tr_watch_begin); вышел — исход STACK_RC_HSDEADLINE, что бы ни ответил дайлер (сокеты связи уже
  * закрыты на чтение и запись). */
@@ -1478,7 +1483,7 @@ static int connect_timed(void *sess) {
             __atomic_store_n(&said, now, __ATOMIC_RELAXED);
             fprintf(stderr, LOG_W "рукопожатие с узлом %s не уложилось в %d мс — связь закрыта (узел или посредник "
                             "отдаёт ответ по капле); всего %llu\n",
-                    g_dl->ops->peer(g_dl->ctx), CONNECT_TOTAL_MS, tot);
+                    session_peer(sess), CONNECT_TOTAL_MS, tot);
         }
         rc = STACK_RC_HSDEADLINE;
     }
@@ -3295,7 +3300,7 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
         /* С причиной, а не «не открылся»: код различает «TCP не соединился»,
          * «сервер не признал ключ» и «сервер не согласился на HTTP/2». */
         fprintf(stderr, LOG_W "поток к %s не открылся: %s (rc=%d)\n",
-                d->peer_of ? d->peer_of(g_dl->ctx, SESS(c)) : d->peer(g_dl->ctx),
+                session_peer(SESS(c)),
                 d->strerror(c->rc), c->rc);
         /* RST, а не молчание: клиент иначе ждёт до таймаута. Молчать я пробовал —
          * страница с видео перестала открываться вовсе, потому что браузер
