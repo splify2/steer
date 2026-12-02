@@ -2155,6 +2155,7 @@ static int f_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
     *got = 0;
     ssize_t r = recv(s->fd, buf, cap, MSG_DONTWAIT);
     if (r > 0) { *data = buf; *got = (size_t)r; return 0; }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;
 }
 static int f_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
@@ -3175,6 +3176,8 @@ static void t_pool_spare_epoch(void) {
             drain_conn(fresh, &g_tun);
             check(sent && cli_get(cli_fd(fresh), buf, sizeof buf) == 5 && !memcmp(buf, "fresh", 5),
                   "spare epoch: new client receives checked bytes");
+            check(!fresh->srv_closed && !fresh->aborted && !conn_deadlines(fresh, &g_tun, now_ns()),
+                  "spare epoch: live TCP survives an idle read and deadline pass");
             g_pl.slot[0].checked_at = 0;
             pl_lost(NULL, SESS(fresh));
             check(g_pl.slot[0].lost && g_pl.slot[0].kick, "spare epoch: loss reaches current generation");
