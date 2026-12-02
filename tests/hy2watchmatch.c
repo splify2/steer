@@ -13,7 +13,7 @@
 void hy2_watch_fixture(const struct hy2_node *, const int *, size_t);
 static struct hy2_node nodes[2];
 static const int ids[] = {0,1};
-static int now, probes, races, down, scenario;
+static int now, probes, races, down, scenario, in_race;
 int __wrap_clock_gettime(clockid_t c, struct timespec *t) {
     assert(c == CLOCK_MONOTONIC); t->tv_sec = now; t->tv_nsec = 0; return 0;
 }
@@ -22,13 +22,21 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const s
 }
 int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *ms) {
     (void)ms; assert(n == nodes && secs > 0);
-    if (++probes == 3) { assert(scenario == 2 && now == 3 + 15); _exit(3); }
+    if (!in_race) probes++;
     snprintf(why, cap, "test failure"); return -1;
 }
+int hy2_probe_initial(const struct hy2_node *n, int secs, char *why, size_t cap) {
+    return hy2_probe(n, secs, why, cap, NULL);
+}
+
 int hy2c_alive(void) { return (scenario == 1 || scenario == 3) && races; }
 int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
-    (void)why; (void)cap; assert(down && probes == 2 && now == 3 && r->n == 1 && r->ids[0] == 1);
-    races++; return scenario >= 2 ? -1 : 1;
+    (void)why; (void)cap; assert(down && probes == 2 && (now == 3 || (scenario == 2 && now == 18)) && r->n == 2 && r->ids[0] == 0 && r->ids[1] == 1);
+    if (++races == 2) { assert(scenario == 2 && now == 18); _exit(3); }
+    in_race = 1;
+    assert(r->probe(r->arg, 0, why, cap) == -1);
+    in_race = 0;
+    return scenario >= 2 ? -1 : 1;
 }
 void evline_emit(const char *event, ...) {
     if (!strcmp(event,"down")) { down++; return; }
@@ -36,6 +44,8 @@ void evline_emit(const char *event, ...) {
 }
 void __wrap_exit(int status) { assert(status == 0 && scenario == 0 && races == 1); _exit(1); }
 int main(void) {
+    strcpy(nodes[0].host, "current");
+    strcpy(nodes[1].host, "spare");
     for (scenario = 0; scenario < 4; scenario++) {
         pid_t p = fork();
         assert(p >= 0);

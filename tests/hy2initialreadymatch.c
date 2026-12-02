@@ -1,0 +1,140 @@
+/* Real watch_start, detached watcher, condition signal and helper event pipe.
+ * The controller releases each network answer explicitly; no wall-clock sleeps. */
+#define _GNU_SOURCE
+#include "hy2conn.h"
+#include "pool.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int, const char *);
+
+static int step[2], reply[2], events[2];
+static int fail_create;
+static time_t now;
+static const struct hy2_node node = {.name = "local"};
+static const int id = 0;
+static const char up[] = "{\"ev\":\"up\",\"watch\":1,\"dev\":\"hy\"}\n";
+static const char down[] = "{\"ev\":\"down\",\"why\":\"no auth\"}\n";
+
+static void put(int fd, char c) { assert(write(fd, &c, 1) == 1); }
+static char get(int fd) { char c; assert(read(fd, &c, 1) == 1); return c; }
+static int ask(char c) { put(step[1], c); return get(reply[0]) == 'Y'; }
+static void at(char c) { assert(get(step[0]) == c); }
+static void answer(int yes) { put(reply[1], yes ? 'Y' : 'N'); }
+
+int hy2c_alive(void) { return ask('A'); }
+int hy2_probe_initial(const struct hy2_node *n, int secs, char *why, size_t cap) {
+    assert(n == &node && secs > 0);
+    snprintf(why, cap, "no auth");
+    return ask('F') ? 0 : -1;
+}
+int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs) {
+    assert(n == &node && secs > 0);
+    *hs = 1;
+    snprintf(why, cap, "no auth");
+    return ask('P') ? 0 : -1;
+}
+int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
+    (void)r; (void)why; (void)cap;
+    abort(); /* Only the named node is eligible. */
+}
+
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*run)(void *), void *arg) {
+    return fail_create ? EAGAIN : __real_pthread_create(tid, attr, run, arg);
+}
+int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
+    assert(clock == CLOCK_MONOTONIC);
+    *t = (struct timespec){.tv_sec = now};
+    return 0;
+}
+int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
+    assert(t->tv_sec > now);
+    if (t->tv_sec - now == 15) { /* Down: advance the recovery deadline. */
+        now = t->tv_sec;
+        return ETIMEDOUT;
+    }
+    put(step[1], t->tv_sec - now == 3 ? 'C' : 'I');
+    return pthread_cond_wait(cv, mu); /* The watcher still owns mu until this wait. */
+}
+
+static void expect_events(const char *want) {
+    char buf[512];
+    ssize_t n = read(events[0], buf, sizeof(buf) - 1);
+    if (n < 0 && errno == EAGAIN) n = 0;
+    assert(n >= 0);
+    buf[n] = 0;
+    if (strcmp(want, buf)) {
+        fprintf(stderr, "expected events <%s>, got <%s>\n", want, buf);
+        exit(1);
+    }
+}
+static void kick(void) { for (int i = 0; i < 3; i++) hy2_watch_seen(-1); }
+static void miss(void) { at('A'); answer(0); at('P'); answer(0); }
+
+enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, NO_WATCHER };
+static void run(enum scenario scenario) {
+    alarm(5); /* A blocked ready or a lost signal fails the fixture. */
+    assert(pipe(step) == 0 && pipe(reply) == 0 && pipe2(events, O_NONBLOCK) == 0);
+    char fd[32];
+    snprintf(fd, sizeof(fd), "%d", events[1]);
+    assert(setenv("STEER_EVENT_FD", fd, 1) == 0);
+    fail_create = scenario == NO_WATCHER;
+    hy2_test_watch_start(&node, &id, 1, 0, scenario == CHECKED, "hy");
+    if (fail_create) {
+        expect_events("{\"ev\":\"up\",\"dev\":\"hy\"}\n"); /* Device only; no watch verdict. */
+        hy2_watch_seen(0); kick(); expect_events("");
+        return;
+    }
+    if (scenario == CHECKED) {
+        at('I'); /* No extra probe on startup. */
+    } else {
+        at('A'); answer(0);
+        at('F'); expect_events(""); /* Initial path only; auth still held. */
+        answer(0);
+        at('A'); answer(scenario == COLD_WORKER); /* Worker authenticated during the probe? */
+        if (scenario != COLD_WORKER) {
+            at('C'); expect_events(""); /* One failure is not down. */
+            hy2_watch_seen(0); /* Auth or flow evidence wakes a recheck, not an up. */
+            at('A'); expect_events(""); answer(scenario == COLD_CONFIRM);
+            if (scenario != COLD_CONFIRM) {
+                at('F'); expect_events(""); answer(scenario == COLD_PROBE);
+            }
+            if (scenario == COLD_DOWN) {
+                at('A'); answer(0);
+                at('P'); expect_events(down); answer(1); /* First up is a recovery. */
+            }
+        }
+        at('I');
+    }
+    expect_events(up);
+    kick(); at('A'); answer(1); at('I');
+    expect_events(""); /* Live QUIC: no probe, no duplicate, no restart. */
+    kick(); miss(); at('C'); expect_events("");
+    kick(); miss(); at('P'); expect_events(down);
+    answer(1); at('I'); expect_events(up);
+    kick(); at('A'); answer(1); at('I'); expect_events("");
+}
+
+int main(void) {
+    for (enum scenario s = COLD_PROBE; s <= NO_WATCHER; s++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) { run(s); _exit(0); }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+            fprintf(stderr, "hy2initialreadymatch: scenario=%d status=%d\n", s, status);
+            return 1;
+        }
+    }
+    puts("hy2initialreadymatch: ok");
+    return 0;
+}

@@ -118,6 +118,9 @@ int hy2c_alive(void);
 /* Разовая проверка узла: рукопожатие QUIC и авторизация, без потоков. 0 — узел принял; иначе
  * причина в why (для журнала и статуса). *hs_ms — сколько ушло на рукопожатие и авторизацию. */
 int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms);
+/* Только первый приговор сторожа: авторизованный рабочий этого же узла
+ * может заменить ещё не завершившуюся пробу. Не измеряет время handshake. */
+int hy2_probe_initial(const struct hy2_node *n, int timeout_s, char *why, size_t why_n);
 
 /* Сообщение слежке за узлом об исходе открытия потока (hy2main.c). */
 void hy2_watch_seen(int rc);

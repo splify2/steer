@@ -9,7 +9,7 @@
  * рукопожатием QUIC и авторизацией, — но НЕ мешает живому соединению: проба идёт своим сокетом, а
  * решение «узел потерян» принимает только после двух неудач подряд.
  *
- * Под демоном (evline_enabled) клиент говорит `up` с dev при появлении устройства, `down` с
+ * Под демоном слежка говорит `up` с watch и dev, когда есть устройство и узел проверен, `down` с
  * причиной, когда узел перестал отвечать, и снова `up`, когда ответил; демон привязывает маршрут
  * по dev и принимает слово клиента о здоровье узла (docs/ctl.md). Смена узла на ходу невозможна —
  * соединение одно и несёт параметры одного узла, — поэтому, когда свой узел молчит, а другой
@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -307,6 +308,7 @@ static int g_nw_period_s = NW_PERIOD_S;
 #define NW_CONFIRM_S   3
 #define NW_RETRY_S     15
 #define NW_RETRY_MAX_S 300
+#define NW_EARLY_COOLDOWN_S 60
 #define NW_STREAK      3
 #define NW_TIMEOUT_S   8
 
@@ -317,7 +319,7 @@ static struct {
     const struct hy2_node *nodes;
     const int *sel;
     size_t sel_n;
-    int cur, checked;
+    int cur, initial;          /* до первого приговора по узлу, взятому без пробы */
     char dev[16];
 } g_nw = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -336,8 +338,14 @@ static void nw_up(int watch) {
 void hy2_watch_seen(int rc) {
     if (!__atomic_load_n(&g_nw.on, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_nw.mu);
-    if (rc == 0) g_nw.streak = 0;
-    else if (++g_nw.streak >= NW_STREAK) {
+    int kick;
+    if (rc == 0) {
+        g_nw.streak = 0;
+        kick = g_nw.initial;   /* не приговор: разбудить слежку, пусть сверит QUIC */
+    } else {
+        kick = ++g_nw.streak >= NW_STREAK;
+    }
+    if (kick) {
         g_nw.kick = 1;
         pthread_cond_signal(&g_nw.cv);
     }
@@ -381,16 +389,80 @@ static void nw_down(const char *why) {
 /* Проверка узла наперегонки (pool_race_first, I-535). Рукопожатие и авторизацию в мс несёт строка why. */
 static int hy_race_probe(void *arg, int id, char *why, size_t n) {
     int hs = 0;
-    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], 8, why, n, &hs);
+    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], NW_TIMEOUT_S, why, n, &hs);
     if (rc == 0) snprintf(why, n, "рукопожатие и авторизация %d мс", hs);
     return rc;
 }
+
+/* Не результат /auth, а только факт запуска: при отказе выделения памяти/потока
+ * в самом пуле не оставляем прежний узел без проверки и не повторяем уже сделанную. */
+static int nw_cur_tried;
+static int nw_race_probe(void *nodes, int id, char *why, size_t n) {
+    if (id == g_nw.cur) __atomic_store_n(&nw_cur_tried, 1, __ATOMIC_RELAXED);
+    return hy_race_probe(nodes, id, why, n);
+}
+
+/* Прежнему узлу — первый старт, остальным — порядок sel без повторов.
+ * NULL: нет запасного или памяти на список; свой узел проверяется без гонки. */
+static int *nw_race_ids(size_t *count) {
+    size_t n = g_nw.sel_n;
+    int cur = g_nw.cur, max = cur;
+    if (!n || (n == 1 && g_nw.sel[0] == cur) || n >= SIZE_MAX / sizeof(int)) return NULL;
+    for (size_t i = 0; i < n; i++)
+        if (g_nw.sel[i] > max) max = g_nw.sel[i];
+    int *ids = malloc((n + 1) * sizeof(*ids));
+    if (!ids) return NULL;
+    unsigned char *seen = calloc((size_t)max + 1, 1);
+    if (!seen) { free(ids); return NULL; }
+    size_t k = 0;
+    ids[k++] = cur;
+    seen[cur] = 1;
+    for (size_t i = 0; i < n; i++) {
+        int id = g_nw.sel[i];
+        if (seen[id]) continue;
+        ids[k++] = id;
+        seen[id] = 1;
+    }
+    free(seen);
+    if (k == 1) { free(ids); return NULL; }
+    *count = k;
+    return ids;
+}
+
+static int nw_recover(char *why, size_t cap) {
+    size_t count;
+    int *ids = nw_race_ids(&count);
+    if (ids) {
+        /* Пул копирует ids; проигравшим остаются только узлы, живущие до конца процесса.
+         * До следующего круга доживают лишь запасные: победа не своего ведёт к exit. */
+        struct pool_race pr = { .n = count, .ids = ids, .probe = nw_race_probe, .arg = (void *)g_nw.nodes };
+        __atomic_store_n(&nw_cur_tried, 0, __ATOMIC_RELAXED);
+        int w = pool_race_first(&pr, why, cap);
+        free(ids);
+        if (w >= 0 || __atomic_load_n(&nw_cur_tried, __ATOMIC_RELAXED)) return w;
+    }
+    /* Один узел или не хватило ресурсов даже на его старт в гонке. */
+    return hy_race_probe((void *)g_nw.nodes, g_nw.cur, why, cap) == 0 ? g_nw.cur : -1;
+}
+
+/* sel already contains only usable, selected, non-excluded subscription IDs.
+ * A repeated ID or another label on the same configured endpoint is not a
+ * reason to accelerate. No DNS, probing or change to normal race membership. */
+static int nw_has_spare(const struct hy2_node *cur) {
+    for (size_t i = 0; i < g_nw.sel_n; i++) {
+        const struct hy2_node *n = &g_nw.nodes[g_nw.sel[i]];
+        if (n != cur && (n->port != cur->port || strcasecmp(n->host, cur->host))) return 1;
+    }
+    return 0;
+}
+
 static void *nw_thread(void *arg) {
     (void)arg;
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
     int up = 1, fails = 0;
     uint64_t retry = NW_RETRY_S;
-    uint64_t due = nw_now_ms() + (g_nw.checked ? (uint64_t)g_nw_period_s * 1000ull : 0);
+    uint64_t early_after = 0;  /* monotonic ms, deliberately not reset on up */
+    uint64_t due = nw_now_ms() + (g_nw.initial ? 0 : (uint64_t)g_nw_period_s * 1000ull);
     char why[256];
     int hs;
     for (;;) {
@@ -402,23 +474,39 @@ static void *nw_thread(void *arg) {
              * ответ проверки: отдельное рукопожатие и авторизация раз в interval ничего к нему не
              * прибавили бы, а узлу — лишнее соединение каждую минуту. Проба — когда соединения
              * нет или узел замолчал. */
-            if (hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
+            int first = g_nw.initial;
+            int ok = hy2c_alive() || (first ? hy2_probe_initial(cur, NW_TIMEOUT_S, why, sizeof(why))
+                                            : hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs)) == 0;
+            /* Пока отдельная проба ждала ответа, рабочий мог уже пройти авторизацию. */
+            if (!ok && first) ok = hy2c_alive();
+            if (!ok && ++fails < 2) { due = nw_now_ms() + NW_CONFIRM_S * 1000ull; continue; }
+            pthread_mutex_lock(&g_nw.mu);
+            g_nw.initial = 0;
+            if (ok) g_nw.streak = 0;
+            pthread_mutex_unlock(&g_nw.mu);
+            if (ok) {
+                if (first) nw_up(1);
                 fails = 0;
-                pthread_mutex_lock(&g_nw.mu);
-                g_nw.streak = 0;
-                pthread_mutex_unlock(&g_nw.mu);
                 due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
                 continue;
             }
-            if (++fails < 2) { due = nw_now_ms() + NW_CONFIRM_S * 1000ull; continue; }
             up = 0;
             fails = 0;
-            retry = NW_RETRY_S;
             nw_down(why);
             fprintf(stderr, LOG_W2 "узел %s не отвечает: %s — проверяю узлы\n", cur->name, why);
-            /* Два отказа уже получены. Не ждать backoff и третьей пробы того же
-             * узла перед первой проверкой свободных кандидатов. */
-        } else if (hy2c_alive() || hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
+            due = nw_now_ms();
+            retry = NW_RETRY_S;
+            if (due >= early_after && nw_has_spare(cur)) {
+                early_after = due + NW_EARLY_COOLDOWN_S * 1000ull;
+                retry = 0;  /* one extra race, not a new retry interval */
+            }
+            due += retry * 1000ull;
+            continue;
+        }
+        int w = nw_recover(why, sizeof(why));
+        /* Рабочий QUIC мог ожить, пока шли отдельные пробы. Не рвать его
+         * и открытые потоки, даже если запасной ответил первым. */
+        if (w == g_nw.cur || hy2c_alive()) {
             up = 1;
             pthread_mutex_lock(&g_nw.mu);
             g_nw.streak = 0;
@@ -429,38 +517,26 @@ static void *nw_thread(void *arg) {
             due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
             continue;
         }
-        {
-            /* Остальные кандидаты — наперегонки: ответил хоть один — выходим, чтобы выбрать узел заново. */
-            int *others = malloc((g_nw.sel_n ? g_nw.sel_n : 1) * sizeof(*others));
-            size_t on = 0;
-            for (size_t k = 0; others && k < g_nw.sel_n; k++)
-                if (g_nw.sel[k] != g_nw.cur) others[on++] = g_nw.sel[k];
-            struct pool_race pr = { .n = on, .ids = others, .probe = hy_race_probe, .arg = (void *)g_nw.nodes };
-            int w = on ? pool_race_first(&pr, why, sizeof(why)) : -1;
-            free(others);
-            if (hy2c_alive()) {
-                /* Пока проверяли запасной, рабочее соединение восстановилось. */
-                up = 1;
-                nw_up(1);
-                due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
-                continue;
-            }
-            if (w >= 0) {
-                fprintf(stderr, LOG_W2 "узел %s не отвечает, а %s отвечает — выхожу, чтобы выбрать "
-                                "узел заново\n", cur->name, g_nw.nodes[w].name);
-                exit(0);
-            }
+        if (w >= 0) {
+            fprintf(stderr, LOG_W2 "вместо %s ответил %s — выхожу, чтобы выбрать узел заново\n",
+                    cur->name, g_nw.nodes[w].name);
+            /* Only the winner of this DOWN round, after its own successful /auth.
+             * No up and no winning node passed on: the replacement must probe anew. */
+            if (getenv("STEER_SUPD")) evline_emit(EVLINE_HY2_RESELECT, (const char *)NULL);
+            exit(0);
         }
+        if (!retry) retry = NW_RETRY_S;
+        else retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
         due = nw_now_ms() + retry * 1000ull;
-        retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
     }
     return NULL;
 }
 
 #ifdef STEER_WATCH_FIXTURE
-/* Synchronous entry to the actual monitor, without a TUN or a live server. */
+/* Синхронный запуск настоящего сторожа без устройства и сервера. */
 void hy2_watch_fixture(const struct hy2_node *nodes, const int *sel, size_t count) {
     g_nw.nodes = nodes; g_nw.sel = sel; g_nw.sel_n = count; g_nw.cur = sel[0];
+    g_nw.initial = 1;
     nw_thread(NULL);
 }
 #endif
@@ -478,7 +554,7 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
     g_nw.sel = sel;
     g_nw.sel_n = sel_n;
     g_nw.cur = cur;
-    g_nw.checked = checked;
+    g_nw.initial = !checked;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, thread_stack(512 * 1024));
@@ -491,13 +567,21 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
         pthread_mutex_unlock(&g_nw.mu);
         fprintf(stderr, LOG_W2 "поток слежки за узлом не создался (%s) — потерю узла клиент "
                         "не заметит\n", strerror(err));
+        /* Готово устройство, не обязательно узел: без watch здоровье проверяет демон. */
         nw_up(0);
         return;
     }
     __atomic_store_n(&g_nw.on, 1, __ATOMIC_RELEASE);
-    nw_up(1);
+    if (checked) nw_up(1);
     pthread_mutex_unlock(&g_nw.mu);
 }
+
+#ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_watch_start(const struct hy2_node *nodes, const int *sel, size_t n, int cur,
+                          int checked, const char *dev) {
+    watch_start(nodes, sel, n, cur, checked, dev);
+}
+#endif
 
 /* ---- подъём выхода ---------------------------------------------------------------------------- */
 
@@ -516,7 +600,7 @@ struct ready_arg {
     int cur, checked;
 };
 
-/* Устройство поднято: сказать демону up и завести слежку. Маршрут выхода ставит демон по dev
+/* Устройство поднято: завести слежку, не дожидаясь в ready проверки узла. Маршрут ставит демон по dev
  * (docs/ctl.md); без демона его не ставит никто — об этом одна строка в журнал. */
 static void h2_ready(void *arg, const char *dev) {
     const struct ready_arg *ra = arg;

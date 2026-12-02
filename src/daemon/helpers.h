@@ -126,9 +126,13 @@ struct helper {
     int gone;             /* выход убран из спеки: не перезапускать */
     int restart;          /* погашен ради новых параметров: поднять сразу, без паузы */
     int revive;           /* ...и не ради параметров, а по просьбе сторожа (supd_restart) */
+    /* This PID only: expiry of the optional HY2 reselect hint. 0 = absent;
+     * -1 = retired generation; never authorize its exit. */
+    int64_t reselect_until_ms;
 
     /* Демон: труба событий (конец чтения; -1 — нет) и недочитанная строка. */
     int evfd;
+    int ev_discard;              /* слишком длинная строка: пропускать до её LF */
     size_t evlen;
     char evbuf[EVLINE_LINE_MAX + 2];   /* строка события и \n: длиннее трубы не бывает */
     struct helper_state st;
@@ -221,6 +225,18 @@ int64_t helpers_now_ms(void);
 
 struct steerd;
 struct supd;
+
+#ifdef STEER_HY2_RESELECT_FIXTURE
+#include "loop.h"
+struct supd_hy2_fixture {
+    struct helper_set *set;
+    struct loop_timer *timer;
+    loop_timer_cb tick;
+    loop_fd_cb read_pipe;
+    loop_child_cb exited;
+};
+struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f);
+#endif
 
 struct supd_conf {
     /* Включён ли движок (выключатель телефона). NULL — всегда. Выключен — помощников и резолвера

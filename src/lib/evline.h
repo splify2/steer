@@ -8,6 +8,10 @@
  * выбранное число; событие длиннее не пишется, и помощник называет его длину в журнале. */
 #define EVLINE_LINE_MAX PIPE_BUF
 
+/* Private, advisory final frame from a supervised Hysteria2 watcher. Not health,
+ * not a node selection. Old daemons ignore it; a lost frame costs only backoff. */
+#define EVLINE_HY2_RESELECT "hy2-reselect"
+
 /* ФОРМАТ СОБЫТИЙ ПОМОЩНИКОВ — контракт между демоном steerd (читает daemon/supd.c, демон с
  * --supervise, docs/architecture.md, «4а», «Дети и здоровье») и
  * помощниками, которых он поднимает (клиент VLESS, клиент xsteer, мост tgws, обфускатор obfs).

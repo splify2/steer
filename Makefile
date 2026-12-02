@@ -1027,3 +1027,24 @@ $(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $
 		-Wl,--gc-sections -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
 supervisor-events-test: all $(BUILD)/pkhooks
 	STEER=$(BUILD)/steer sh tests/supdmatch.sh
+
+.PHONY: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
+test: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
+hy2-initial-ready-test:
+	@CC="$(CC)" sh tests/hy2initialreadymatch.sh
+hy2-watch-recovery-test:
+	@CC="$(CC)" sh tests/hy2watchrecovery.sh
+hy2-supervised-reselect-test:
+	@CC="$(CC)" sh tests/supd-hy2-reselect.sh
+
+# PKG — раскладка build/build-libs.sh; HY2_SERVER — независимый сервер hysteria.
+PKG ?= $(BUILD)/libs-host
+.PHONY: hy2-ready-netns-test hy2-recovery-netns-test
+hy2-ready-netns-test:
+	sh tests/hy2-initial-ready-netns.sh "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-initial-ready-netns.sh --worker-ready candidate "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+hy2-recovery-netns-test:
+	sh tests/hy2-initial-ready-netns.sh --recover candidate "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-initial-ready-netns.sh --recover deny "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-supervised-recovery-netns.sh positive "$(PKG)" "$(HY2_SERVER)"
+	sh tests/hy2-supervised-recovery-netns.sh negative "$(PKG)" "$(HY2_SERVER)"

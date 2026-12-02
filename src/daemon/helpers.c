@@ -293,6 +293,7 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
             if (same_helper(&h[i], &fresh[k])) keep = 1;
         if (!keep && !h[i].gone) {
             h[i].gone = 1;
+            h[i].reselect_until_ms = -1;  /* even if re-added before this PID exits */
             if (h[i].pid) kill(h[i].pid, SIGTERM);
         }
     }
@@ -336,6 +337,8 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
     for (size_t i = 0; i < s->n; i++) {
         struct helper *h = &s->h[i];
         if (h->pid != pid) continue;
+        int64_t reselect_until = h->reselect_until_ms;
+        h->reselect_until_ms = 0;
         h->pid = 0;
         /* Погашен нами ради новых параметров (или по просьбе сторожа, supd_restart) — поднять
          * сразу: это не падение, и ни пауза, ни её рост к нему не относятся. */
@@ -357,6 +360,17 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         int64_t lived = now - h->started_ms;
         long cap = h->st.said_down ? HELPERS_DELAY_DOWN_MAX_MS : HELPERS_DELAY_MAX_MS;
         if (lived >= HELPERS_STABLE_MS) h->delay_ms = HELPERS_DELAY_MS;
+        /* First generation or one which itself lived a full stable interval.
+         * A succession of short-lived replacements cannot bypass crash backoff,
+         * even with valid hints every time. Never transfer readiness to the child. */
+        if (reselect_until > 0 && now <= reselect_until && !h->gone && !h->rejected &&
+            WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+            (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
+            h->next_ms = 0;
+            fprintf(stderr, "steer[info] supervise: %s — подтверждён запасной узел, запускаю перевыбор\n",
+                    hname(h, nb, sizeof(nb)));
+            return h;
+        }
         if (h->delay_ms > cap) h->delay_ms = cap;
         h->next_ms = now + h->delay_ms;
         if (!h->gone)
@@ -398,6 +412,7 @@ long helpers_due(struct helper_set *s, helper_start_fn start, void *arg) {
 }
 
 void helper_started(struct helper *h, pid_t pid) {
+    h->reselect_until_ms = 0;
     h->pid = pid;
     h->started_ms = helpers_now_ms();
     char nb[48];
