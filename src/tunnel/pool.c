@@ -1127,37 +1127,116 @@ static void pl_lat_measure(void) {
     pthread_mutex_unlock(&g_pl.mu);
 }
 
+/* One latency round owns these optional tournament trees. The root is the
+ * smallest (rank, original position); ties never depend on the layout of the
+ * tree, including non-power-of-two sizes. No index is kept on the flow path. */
+#define PL_LAT_INDEX_MIN 128
+#define PL_LAT_INDEX_MAX 65536
+struct pl_lat_ref { int pos1, holders; }; /* first preference position + 1; down owners also count */
+struct pl_lat_index { uint64_t *worst, *best; struct pl_lat_ref *ref; };
+
+static int pl_lat_slot_score(int i) {
+    const struct pl_slot *sl = &g_pl.slot[i];
+    int lm = sl->up && sl->node >= 0 ? pl_lat_of(sl->node) : -1;
+    return lm == -2 ? -1 : lm < 0 ? INT32_MAX : lm;
+}
+
+static uint64_t pl_lat_key(int rank, int pos) {
+    return ((uint64_t)(unsigned)rank << 32) | (unsigned)pos;
+}
+static uint64_t pl_lat_min(const uint64_t *t, int i) {
+    return t[2*i] < t[2*i+1] ? t[2*i] : t[2*i+1];
+}
+static void pl_lat_update(uint64_t *t, int leaf, uint64_t value) {
+    for (;;) {
+        if (t[leaf] == value) break;
+        t[leaf] = value;
+        if (leaf == 1) break;
+        leaf /= 2;
+        value = pl_lat_min(t, leaf);
+    }
+}
+
+/* Config sizes are immutable. Allocate outside the common lock and keep a
+ * hard scratch bound even for a sparse subscription. OOM uses the old scan. */
+static struct pl_lat_index pl_lat_alloc(void) {
+    struct pl_lat_index x = {0};
+    size_t n = (size_t)g_pl.n, m = g_pl.cf.sel_n, ids = g_pl.lat_n;
+    if (n < PL_LAT_INDEX_MIN || m < PL_LAT_INDEX_MIN || !ids ||
+        n > PL_LAT_INDEX_MAX || m > PL_LAT_INDEX_MAX || ids > PL_LAT_INDEX_MAX) return x;
+    x.worst = calloc(1, 2 * (n + m) * sizeof *x.worst + ids * sizeof *x.ref);
+    if (x.worst) {
+        x.best = x.worst + 2*n;
+        x.ref = (void *)(x.best + 2*m);
+    }
+    return x;
+}
+
+/* Initialize while holding mu: all assignments and scores belong to one round. */
+static void pl_lat_build(struct pl_lat_index *x) {
+    int n = g_pl.n, m = (int)g_pl.cf.sel_n;
+    for (int i = 0; i < n; ++i) {
+        int id = g_pl.slot[i].node, score = pl_lat_slot_score(i);
+        if ((size_t)id < g_pl.lat_n) ++x->ref[id].holders;
+        x->worst[n+i] = score < 0 ? UINT64_MAX : pl_lat_key(INT32_MAX - score, i);
+    }
+    for (int j = 0; j < m; ++j) {
+        int id = g_pl.cf.sel[j], score = pl_lat_of(id);
+        x->best[m+j] = UINT64_MAX;
+        if (score < 0 || x->ref[id].pos1) continue;
+        x->ref[id].pos1 = j+1;
+        if (!x->ref[id].holders) x->best[m+j] = pl_lat_key(score, j);
+    }
+    for (int i = n - 1; i > 0; --i) x->worst[i] = pl_lat_min(x->worst, i);
+    for (int i = m - 1; i > 0; --i) x->best[i] = pl_lat_min(x->best, i);
+}
+
+static void pl_lat_moved(struct pl_lat_index *x, int ws, int old, int best) {
+    int m = (int)g_pl.cf.sel_n;
+    ++x->ref[best].holders;
+    pl_lat_update(x->best, m + x->ref[best].pos1 - 1, UINT64_MAX);
+    if ((size_t)old < g_pl.lat_n && !--x->ref[old].holders && x->ref[old].pos1) {
+        int j = x->ref[old].pos1 - 1;
+        pl_lat_update(x->best, m+j, pl_lat_key(pl_lat_of(old), j));
+    }
+    pl_lat_update(x->worst, g_pl.n+ws, pl_lat_key(INT32_MAX - pl_lat_of(best), ws));
+}
+
 /* Пересадить слоты на самых быстрых: худший слот (не отвечающий или пустой — худший всех) получает
- * лучшего свободного кандидата, если тот быстрее больше чем на допуск. Поколение не меняется —
- * соединения прежнего узла доживают на нём. */
+ * лучшего свободного кандидата, если тот быстрее больше чем на допуск. Поколение слота меняется,
+ * но прежний узел не помечается мёртвым — его открытые соединения доживают на нём. */
 static void pl_lat_rebalance(void) {
     int tol = g_pl.cf.tolerance_ms >= 0 ? g_pl.cf.tolerance_ms : POOL_LAT_TOLERANCE_MS;
     char msg[4][320];
     int nmsg = 0, changed = 0;
+    struct pl_lat_index x = pl_lat_alloc();
     pthread_mutex_lock(&g_pl.mu);
+    if (x.worst) pl_lat_build(&x);
     for (int round = 0; round < g_pl.n; round++) {
-        int ws = -1;
-        long wms = -1;
-        for (int i = 0; i < g_pl.n; i++) {
-            const struct pl_slot *sl = &g_pl.slot[i];
-            int lm = sl->node >= 0 && sl->up ? pl_lat_of(sl->node) : -1;
-            if (lm == -2) continue;                 /* узел не мерили — сравнить не с чем */
-            long ms = lm < 0 ? 0x7fffffffL : lm;
-            if (ms > wms) { wms = ms; ws = i; }
-        }
-        int best = -1;
-        for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
-            int c = g_pl.cf.sel[k], lc = pl_lat_of(c);
-            if (lc < 0 || pl_taken(c, -1)) continue;
-            if (best < 0 || lc < pl_lat_of(best)) best = c;
+        int ws = -1, wms = -1, best = -1;
+        if (x.worst) {
+            if (x.worst[1] == UINT64_MAX || x.best[1] == UINT64_MAX) break;
+            ws = (int)(uint32_t)x.worst[1];
+            wms = pl_lat_slot_score(ws);
+            best = g_pl.cf.sel[(uint32_t)x.best[1]];
+        } else {
+            for (int i = 0; i < g_pl.n; i++) {
+                int score = pl_lat_slot_score(i);
+                if (score > wms) { wms = score; ws = i; }
+            }
+            for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
+                int c = g_pl.cf.sel[k], lc = pl_lat_of(c);
+                if (lc < 0 || pl_taken(c, -1)) continue;
+                if (best < 0 || lc < pl_lat_of(best)) best = c;
+            }
         }
         if (ws < 0 || best < 0) break;
-        if (wms != 0x7fffffffL && pl_lat_of(best) + tol >= wms) break;
+        if (wms != INT32_MAX && wms - pl_lat_of(best) <= tol) break;
         struct pl_slot *sl = &g_pl.slot[ws];
         int old = sl->node;
         if (nmsg < 4) {
-            if (old >= 0 && wms != 0x7fffffffL)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %ld мс → %.60s: %d мс (новые соединения)",
+            if (old >= 0 && wms != INT32_MAX)
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %d мс → %.60s: %d мс (новые соединения)",
                          g_pl.cf.proto->name(pl_node(old)), wms, g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else if (old >= 0)
@@ -1177,9 +1256,11 @@ static void pl_lat_rebalance(void) {
         sl->checked_at = pl_now_ms();
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
         pl_rescheduled(ws);
+        if (x.worst) pl_lat_moved(&x, ws, old, best);
         changed = 1;
     }
     pthread_mutex_unlock(&g_pl.mu);
+    free(x.worst);
     for (int i = 0; i < nmsg; i++) fprintf(stderr, PL_LOG_I "%s\n", msg[i]);
     if (changed) {
         stack_nodes_changed();      /* запасные связи к прежнему узлу — выбросить */
