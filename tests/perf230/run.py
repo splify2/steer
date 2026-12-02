@@ -18,7 +18,7 @@ from pathlib import Path
 
 from lab import MTU, Lab, cell_protocol, custody, need, private_mounts, save, stage
 from matrix import MODES, P2P_MODES, direct, p2p
-from reliability import FALSE, TRUE, PROTOCOLS, failover, resources
+from reliability import FALSE, TRUE, PROTOCOLS, IDLE_SAMPLE_S, failover, resources
 
 SUITES = dict(direct=direct, p2p=p2p, failover=failover, resources=resources)
 UNSHARE = ('unshare', '--net', '--mount', '--pid', '--fork', '--kill-child', '--mount-proc',
@@ -196,8 +196,9 @@ def arguments(argv):
 
 def meta(a, cells):
     return dict(schema=1, plan=cells, cpus=sorted(os.sched_getaffinity(0))[:2], mtu=MTU,
-                settings={k: getattr(a, k) for k in ('duration', 'udp_pps', 'flows', 'observe', 'fault_timeout',
-                                                     'idle', 'settle', 'bulk_mib')},
+                settings={**{k: getattr(a, k) for k in ('duration', 'udp_pps', 'flows', 'observe', 'fault_timeout',
+                                                        'idle', 'settle', 'bulk_mib')},
+                          'idle_sample_s': IDLE_SAMPLE_S},
                 inputs={**{k: str(getattr(a, k)) for k in ('steer_bin', 'pkg', 'xray', 'hy2')},
                         'plugin_meta': str(a.plugin_meta) if a.plugin_meta else None})
 

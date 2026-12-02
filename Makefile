@@ -1137,6 +1137,9 @@ STEER_BIN ?= $(PKG)/steerd
 XRAY ?= /root/.cache/xray/26.11.9/xray
 HY2 ?= /root/.cache/upstream/hysteria-linux-amd64
 PERF230_ARGS ?=
+# $(value ...) сохраняет $ в командной строке make, экспорт не подставляет regex в shell-код.
+PERF230_ONLY ?=
 .PHONY: perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all
+perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all: export PERF230_ONLY_LITERAL := $(value PERF230_ONLY)
 perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
-	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" $(PERF230_ARGS)
+	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)

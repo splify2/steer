@@ -15,6 +15,7 @@ from matrix import rows
 FALSE = ('one-probe-packet', 'first-target-down', 'both-targets-down', 'slow-first-byte', 'cpu-busy')
 TRUE = ('node-down', 'link-down', 'pool-recovery')
 PROTOCOLS = ('vless', 'hysteria2')
+IDLE_SAMPLE_S = .1
 
 
 def target_services(lab):
@@ -301,32 +302,86 @@ def proc(pid):
     base = Path('/proc')/str(pid)
     status = (base/'status').read_text()
     mem = (base/'smaps_rollup').read_text()
-    sched = [0, 0, 0]
-    for item in (base/'task').glob('*/schedstat'):
-        try:
-            for i, n in enumerate(map(int, item.read_text().split())):
-                sched[i] += n
-        except FileNotFoundError:
-            pass  # Короткоживущий поток; CPU процесса всё равно остаётся в /proc/PID/stat.
     def field(txt, key):
         return int(re.search(rf'^{key}:\s+(\d+)', txt, re.M)[1])
-    return dict(cpu_s=cpu_ticks(pid)/os.sysconf('SC_CLK_TCK'), sched_runtime_ns=sched[0],
-                sched_wait_ns=sched[1], sched_slices=sched[2],
-                voluntary_cs=field(status, 'voluntary_ctxt_switches') + sum_voluntary_other_threads(pid),
+    return dict(cpu_s=cpu_ticks(pid)/os.sysconf('SC_CLK_TCK'),
                 rss_kib=field(mem, 'Rss'), pss_kib=field(mem, 'Pss'),
                 threads=field(status, 'Threads'), fd=len(list((base/'fd').iterdir())))
 
 
-def sum_voluntary_other_threads(pid):
-    total = 0
-    for p in (Path('/proc')/str(pid)/'task').glob('*/status'):
-        if p.parent.name == str(pid):
-            continue
+def task_counters(pid):
+    """Срез живых нитей. starttime из stat различает повторное использование TID."""
+    result = {}
+    for task in (Path('/proc')/str(pid)/'task').iterdir():
+        def identity():
+            fields = (task/'stat').read_text().rsplit(')', 1)[1].split()
+            return int(task.name), int(fields[19])  # поле 22: ticks от загрузки
         try:
-            total += int(re.search(r'^voluntary_ctxt_switches:\s+(\d+)', p.read_text(), re.M)[1])
-        except FileNotFoundError:
-            pass
-    return total
+            key = identity()
+            status = (task/'status').read_text()
+            voluntary = int(re.search(r'^voluntary_ctxt_switches:\s+(\d+)', status, re.M)[1])
+            slices = int((task/'schedstat').read_text().split()[2])
+            if key == identity():
+                result[key] = (voluntary, slices)
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # Нить уже вышла; накопленные дельты остаются в IdleCounters.
+    return result
+
+
+class IdleCounters:
+    def __init__(self, ticks):
+        self.start_ticks = ticks
+        self.last = {}
+        self.first = set()
+        self.live = set()
+        self.delta = {}
+        self.last_seen = {}
+        self.samples = 0
+
+    def update(self, tasks, elapsed):
+        if not self.samples:
+            self.first = set(tasks)
+        for key, counts in tasks.items():
+            _, birth = key
+            # У рождённой в окне нити все уже набранные переключения относятся к idle.
+            # starttime округлён до jiffy: пограничный tick считаем консервативно.
+            old = self.last.get(key, (0, 0) if self.samples and birth > self.start_ticks else counts)
+            delta = tuple(now-prev for now, prev in zip(counts, old, strict=True))
+            need(min(delta) >= 0, ('немонотонный счётчик нити', key, old, counts))
+            self.delta[key] = tuple(x+y for x, y in zip(self.delta.get(key, (0, 0)), delta, strict=True))
+            self.last_seen[key] = elapsed
+            self.last[key] = counts
+        self.live = set(tasks)
+        self.samples += 1
+
+    def report(self):
+        return {'observed_voluntary_cs': sum(v[0] for v in self.delta.values()),
+                'observed_sched_slices': sum(v[1] for v in self.delta.values()),
+                'samples': self.samples,
+                'threads': [{'tid': k[0], 'start_ticks': k[1], 'at_start': k in self.first,
+                             'at_end': k in self.live, 'last_seen_s': self.last_seen[k],
+                             'voluntary_cs': v[0], 'sched_slices': v[1]}
+                            for k, v in sorted(self.delta.items())]}
+
+
+def observe_idle(pids, seconds):
+    start = time.monotonic()
+    ticks = int(time.clock_gettime(time.CLOCK_BOOTTIME)*os.sysconf('SC_CLK_TCK'))
+    counters = {name: IdleCounters(ticks) for name in pids}
+    gap, previous = 0., start
+    while True:
+        now = time.monotonic()
+        gap, previous = max(gap, now-previous), now
+        for name, pid in pids.items():
+            tasks = task_counters(pid)
+            need(any(tid == pid for tid, _ in tasks), f'{name}: потерян лидер PID {pid} в idle')
+            counters[name].update(tasks, now-start)
+        left = start+seconds-time.monotonic()
+        if now >= start+seconds:
+            break
+        time.sleep(max(0, min(IDLE_SAMPLE_S, left)))
+    return {'interval_s': IDLE_SAMPLE_S, 'elapsed_s': now-start, 'max_gap_s': gap,
+            'processes': {k: v.report() for k, v in counters.items()}}
 
 
 def kernel():
@@ -388,7 +443,7 @@ def resources(lab, a, case):
     p, stop, verify, opened = open_sessions('hold')
     evidence = {'sessions_origin_nft': lab.evidence(before, 'node04') if count else {}}
     pre_idle = snapshot()
-    time.sleep(a.idle)
+    idle_sched = observe_idle({'vless': pid, 'steerd': lab.daemon.pid}, a.idle)
     post_idle = snapshot()
     need(p.poll() is None, 'клиент sessions потерян до bulk')
     before = lab.counts()
@@ -420,15 +475,16 @@ def resources(lab, a, case):
         def delta(a1, a0, key):
             return a1[who][key]-a0[who][key]
         idle_window = post_idle['at']-pre_idle['at']
-        vcs = delta(post_idle, pre_idle, 'voluntary_cs')
-        need(vcs >= 0, f'{who}: сменился состав потоков в idle; счётчик переключений неоднозначен')
+        sched = idle_sched['processes'][who]
+        sampled_seconds = idle_sched['elapsed_s']
         metrics.update({f'{who}_cpu_s_gib': delta(post_bulk, post_idle, 'cpu_s')/(got/1024**3),
                         f'{who}_idle_cpu_s_per_s': delta(post_idle, pre_idle, 'cpu_s')/idle_window,
-                        f'{who}_idle_voluntary_cs_per_s': vcs/idle_window,
-                        f'{who}_idle_sched_slices_per_s': delta(post_idle, pre_idle, 'sched_slices')/idle_window})
+                        f'{who}_idle_voluntary_cs_per_s': sched['observed_voluntary_cs']/sampled_seconds,
+                        f'{who}_idle_sched_slices_per_s': sched['observed_sched_slices']/sampled_seconds,
+                        f'{who}_idle_departed_threads': sum(not t['at_end'] for t in sched['threads'])})
         for name in ('fd', 'threads', 'pss_kib', 'rss_kib'):
             metrics[f'{who}_{name}_peak'] = max(s[who][name] for s in snapshots)
             metrics[f'{who}_{name}_residual'] = delta(final, baseline, name)
     need(lab.counts()['wan4'] == 0, 'утечка ресурсов в WAN')
     return {'metrics': metrics, 'proof': dict(evidence, baseline=baseline, idle_start=pre_idle,
-            idle_end=post_idle, bulk_end=post_bulk, cycles=cycles, after_churn=final, worker_log=log.name)}
+            idle_end=post_idle, idle_sched=idle_sched, bulk_end=post_bulk, cycles=cycles, after_churn=final, worker_log=log.name)}

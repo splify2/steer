@@ -250,20 +250,27 @@ def packet(dst, port, sport, name, repeat, sync=None, go=None):
     emit(dict(replies=replies, errors=errors, source_port=sport, destination_port=port))
 
 
-def udp_load(dst, port, seconds, pps, sync):
+def udp_load(dst, port, seconds, pps, sync, go):
     with udp(dst) as s:
         s.connect((dst, port))
-        s.settimeout(1)
-        for _ in range(10):
+        # Одна 5-tuple с начала roundtrip до конца измерения. Пока родитель снимает
+        # conntrack, посылать только прогрев: ACK успевает сделать запись двусторонней.
+        deadline = time.monotonic() + 15
+        ready = Path(sync)
+        while not Path(go).exists():
+            require(time.monotonic() < deadline,
+                    'не открыт затвор UDP' if ready.exists() else 'warmup UDP not confirmed')
             s.send(b'warmup')
+            s.settimeout(.2)
             try:
                 require(s.recv(64) == b'ready', 'wrong UDP responder')
-                break
             except TimeoutError:
-                pass
-        else:
-            raise RuntimeError('warmup UDP not confirmed')
-        Path(sync).write_text(str(s.getsockname()[1]))
+                continue
+            if not ready.exists():
+                tmp = ready.with_suffix('.tmp')
+                tmp.write_text(str(s.getsockname()[1]))
+                tmp.replace(ready)
+            time.sleep(.025)
         start = time.monotonic()
         n = missed = 0
         s.setblocking(False)
@@ -279,9 +286,16 @@ def udp_load(dst, port, seconds, pps, sync):
                 time.sleep(max(0, min(.001, start+(n/pps)-time.monotonic())))
         elapsed = time.monotonic()-start
         time.sleep(.25)  # дать уже отправленным пакетам дойти до счётчика приёмника
-        s.settimeout(1)
         s.send(b'report')
-        received = int(s.recv(64))
+        deadline = time.monotonic() + 2
+        while True:
+            left = deadline - time.monotonic()
+            require(left > 0, 'нет UDP-отчёта получателя')
+            s.settimeout(left)
+            data = s.recv(64)
+            if data != b'ready':  # Поздний ответ прогрева вне измерения.
+                received = int(data)
+                break
         require(0 < received <= n and n > 0, (n, received))
         emit(dict(sent=n, received=received, sender_eagain=missed, seconds=elapsed,
                   received_pps=received/elapsed, loss_pct=100*(n-received)/n))
@@ -403,7 +417,7 @@ def main(argv):
     elif mode == 'packet':
         packet(a[0], int(a[1]), int(a[2]), a[3], int(a[4]), *a[5:])
     elif mode == 'udp-load':
-        udp_load(a[0], int(a[1]), float(a[2]), int(a[3]), a[4])
+        udp_load(a[0], int(a[1]), float(a[2]), int(a[3]), *a[4:])
     elif mode == 'p2p-load':
         p2p_load(a[0], int(a[1]), int(a[2]), float(a[3]), *a[4:])
     elif mode == 'sessions':

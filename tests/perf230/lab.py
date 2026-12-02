@@ -15,9 +15,11 @@ HERE = Path(__file__).resolve().parent
 ORIGIN = {4: '203.0.113.7', 6: '2001:db8:99::7'}
 OTHER = {4: '203.0.113.8', 6: '2001:db8:99::8'}
 CLIENT = {4: '10.17.0.2', 6: 'fd00:17::2'}
+WAN_SOURCE6 = 'fd00:18::1'
 PROBES = ('1.1.1.1', '8.8.8.8')
 UUID = '8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124'
 MTU, PORT = 1500, 10443
+BRIDGE_MAC = '02:00:00:00:00:01'
 
 
 def need(ok, problem):
@@ -80,6 +82,10 @@ def node_ip(i):
 
 def origin_source(i):
     return f'10.{30+i}.0.1'
+
+
+def veth_mac(sub, side):
+    return f'02:00:00:00:{sub:02x}:{side:02x}'
 
 
 def custody():
@@ -237,14 +243,7 @@ class Lab:
     def __exit__(self, typ, val, tb):
         try:
             if typ:
-                for label, cmd in {'nft': ('nft', 'list', 'ruleset'), 'route': ('ip', 'route', 'show', 'table', 'all'),
-                                   'route6': ('ip', '-6', 'route', 'show', 'table', 'all'),
-                                   'listen': ('ss', '-Hlnptu'), 'links': ('ip', '-d', 'link', 'show')}.items():
-                    with (self.log/f'error-{label}.log').open('wb') as f:
-                        try:
-                            sp.run(cmd, stdout=f, stderr=sp.STDOUT, timeout=5, check=False)
-                        except (OSError, sp.SubprocessError) as e:
-                            f.write((str(e)+'\n').encode())  # Не заслонять исходный отказ снимком диагностики.
+                self.diagnostics()
         finally:
             # Убиваем и потомков steerd, прежде чем удалять ns/сокеты. PID 1 — последний барьер.
             pids = {p.pid for p in self.procs if p.poll() is None}
@@ -270,13 +269,45 @@ class Lab:
             run('conntrack', '-F', stdout=sp.DEVNULL, stderr=sp.DEVNULL)
             shutil.rmtree(self.tmp)
 
+    def diagnostics(self):
+        def capture(f, *cmd):
+            f.write(('\n$ '+' '.join(cmd)+'\n').encode())
+            f.flush()
+            try:
+                sp.run(cmd, stdout=f, stderr=sp.STDOUT, timeout=5, check=False)
+            except (OSError, sp.SubprocessError) as e:
+                f.write((str(e)+'\n').encode())  # Не заслонять исходный отказ снимком диагностики.
+
+        for label, cmd in {'nft': ('nft', 'list', 'ruleset'), 'route': ('ip', 'route', 'show', 'table', 'all'),
+                           'route6': ('ip', '-6', 'route', 'show', 'table', 'all'),
+                           'listen': ('ss', '-Hlnptu'), 'links': ('ip', '-d', 'link', 'show')}.items():
+            with (self.log/f'error-{label}.log').open('wb') as f:
+                capture(f, *cmd)
+        with (self.log/'error-ipv6-peers.log').open('wb') as f:
+            for ns in ('', *self.names):
+                for args in (('-br', '-6', 'addr'), ('-6', 'route', 'show', 'table', 'all'),
+                             ('-6', 'rule'), ('-6', 'neigh'), ('-s', 'link')):
+                    capture(f, *net(ns), 'ip', *args)
+                capture(f, *net(ns), 'sysctl', 'net.ipv6.conf.all.forwarding', 'net.ipv6.conf.all.disable_ipv6')
+            capture(f, 'sysctl', 'net.bridge.bridge-nf-call-ip6tables')
+            capture(f, 'conntrack', '-L', '-f', 'ipv6', '-p', 'tcp', '-d', OTHER[6], '--dport', '9100')
+
     def setup(self):
         run('ip', 'link', 'set', 'lo', 'up')
         for name in ('lan', 'wan', 'internet', *(f'node{i}' for i in range(self.n))):
             run('ip', 'netns', 'add', name)
             self.names.append(name)
             run('ip', '-n', name, 'link', 'set', 'lo', 'up')
-        run('ip', 'link', 'add', 'br-lan', 'type', 'bridge', 'stp_state', '0')
+        # У стенда статическая топология. Не зависеть от RA, MLD, первого
+        # таймера NDP и наличия загруженного на хосте br_netfilter.
+        for ns in ('', *self.names):
+            run(*net(ns), 'sysctl', '-qw', 'net.ipv6.conf.all.disable_ipv6=0',
+                'net.ipv6.conf.default.disable_ipv6=0', 'net.ipv6.conf.all.accept_ra=0',
+                'net.ipv6.conf.default.accept_ra=0')
+        if Path('/proc/sys/net/bridge/bridge-nf-call-ip6tables').exists():
+            run('sysctl', '-qw', 'net.bridge.bridge-nf-call-ip6tables=0')
+        run('ip', 'link', 'add', 'br-lan', 'address', BRIDGE_MAC,
+            'type', 'bridge', 'stp_state', '0', 'forward_delay', '0', 'mcast_snooping', '0')
         self.link('', 'lan', 'lan0', 'eth0', 17, bridge=True)
         self.link('', 'wan', 'wan0', 'edge0', 18)
         self.link('wan', 'internet', 'net0', 'eth0', 19)
@@ -288,6 +319,9 @@ class Lab:
             if self.mirror:
                 for fam, addr in ORIGIN.items():
                     self.addr(f'node{i}', addr, fam, 'edge0')
+                # Для on-link policy route Steer соседом служит зеркальный
+                # адрес origin, не адрес обычного gateway этого veth.
+                self.neigh6('', f'node{i}', ORIGIN[6], veth_mac(20+i, 2))
                 run(*net(f'node{i}'), 'ip', 'route', 'add', '10.17.0.0/24', 'via', f'10.{20+i}.0.1')
                 run(*net(f'node{i}'), 'ip', '-6', 'route', 'add', 'fd00:17::/64', 'via', f'fd00:{20+i}::1')
         for ns in ('', 'wan'):
@@ -312,27 +346,38 @@ class Lab:
         run(*net(ns), 'ip', '-6' if ':' in addr else '-4', 'route', 'add', addr, 'via', gateway)
 
     @staticmethod
+    def neigh6(ns, dev, peer, mac):
+        run(*net(ns), 'ip', '-6', 'neigh', 'replace', peer, 'lladdr', mac, 'nud', 'permanent', 'dev', dev)
+
+    @staticmethod
     def link(a, b, d, e, sub, bridge=False):
         run(*net(a), 'ip', 'link', 'add', d, 'type', 'veth', 'peer', 'name', e, 'netns', b)
         if bridge:
             run('ip', 'link', 'set', d, 'master', 'br-lan')
             run('ip', 'link', 'set', 'br-lan', 'mtu', str(MTU), 'up')
-        for ns, dev, side in ((a, d, 1), (b, e, 2)):
-            run(*net(ns), 'ip', 'link', 'set', dev, 'mtu', str(MTU), 'up')
-            addrdev = 'br-lan' if bridge and ns == a else dev
+        for ns, dev, addrdev, side in ((a, d, 'br-lan' if bridge else d, 1), (b, e, e, 2)):
+            run(*net(ns), 'ip', 'link', 'set', dev, 'address', veth_mac(sub, side), 'mtu', str(MTU), 'up')
             run(*net(ns), 'ip', 'addr', 'add', f'10.{sub}.0.{side}/24', 'dev', addrdev)
             run(*net(ns), 'ip', '-6', 'addr', 'add', f'fd00:{sub}::{side}/64', 'dev', addrdev, 'nodad')
+        Lab.neigh6(a, 'br-lan' if bridge else d, f'fd00:{sub}::2', veth_mac(sub, 2))
+        Lab.neigh6(b, e, f'fd00:{sub}::1', BRIDGE_MAC if bridge else veth_mac(sub, 1))
 
-    def firewall(self, offload, exclude=None):
+    def firewall(self, offload, exclude=None, software_tunnel=False, original_only=False):
         present = sp.run(['nft', 'list', 'table', 'inet', 'perf'], capture_output=True).returncode == 0
         devices = ', '.join(['br-lan', 'wan0', *(['node0'] if self.mirror else [])])
         # Не исключаем весь LAN; при protected P2P исключается адрес назначения в обоих направлениях.
         guard = '' if exclude is None else (
             f'ip saddr != {ORIGIN[4]} ip daddr != {ORIGIN[4]} ' if exclude == 4 else
             f'ip6 saddr != {ORIGIN[6]} ip6 daddr != {ORIGIN[6]} ')
-        rules = ['meta l4proto { tcp, udp } flow add @fast counter'] if exclude is None else [
-            guard + 'meta l4proto { tcp, udp } flow add @fast counter',
-            f'meta nfproto ipv{10-exclude} meta l4proto {{ tcp, udp }} flow add @fast counter']
+        # Inner VLESS должен остаться в TUN, а контрольный WAN — по-прежнему
+        # выгружаться. Наличие/отсутствие TUN в devices само по себе этого не доказывает.
+        tunnel_guard = 'ct mark & 0x0ff00000 == 0 ' if software_tunnel else ''
+        # В IPv6 relay исходный пакет несёт метку policy route, ответ — нет.
+        # Добавляем двустороннюю запись по исходному пакету, не по ответу.
+        direction = 'ct direction original ' if original_only else ''
+        flow_add = direction + 'meta l4proto { tcp, udp } flow add @fast counter'
+        rules = [tunnel_guard + flow_add] if exclude is None else [
+            guard + flow_add, f'meta nfproto ipv{10-exclude} ' + flow_add]
         nft('', ('delete table inet perf\n' if present else '') + f'''table inet perf {{
         {f'flowtable fast {{ hook ingress priority 0; devices = {{ {devices} }}; }}' if offload else ''}
         chain forward {{ type filter hook forward priority 0; policy accept;
@@ -340,7 +385,7 @@ class Lab:
         }}
         chain nat {{ type nat hook postrouting priority srcnat + 5; policy accept;
             oifname "wan0" ip saddr 10.17.0.0/24 masquerade
-            oifname "wan0" ip6 saddr fd00:17::/64 masquerade
+            oifname "wan0" ip6 saddr fd00:17::/64 snat ip6 to {WAN_SOURCE6}
         }}
         }}''')
 

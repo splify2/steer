@@ -67,17 +67,25 @@ regex по ключу, а `--filter` сохранён как псевдоним.
 ```sh
 # Только четыре VLESS-контроля DIRECT.
 sudo make perf230-direct PKG="$CAND" STEER_BIN="$CAND/steerd" XRAY="$XRAY" \
-  PERF230_ARGS='--repeats 1 --only ^direct-v[46]-vless- --output /tmp/perf230-vless-retry.json'
+  PERF230_ONLY='^direct-v[46]-vless-(off|on)$' \
+  PERF230_ARGS='--repeats 1 --output /tmp/perf230-vless-retry.json'
 # Только одна проблемная ячейка, без root показать план.
-python3 -B tests/perf230/run.py --suite direct --only '^direct-v4-vless-off$' --list
+make perf230-direct PERF230_ONLY='^direct-v4-vless-off$' PERF230_ARGS='--list'
 ```
 
+Под `make` передавайте шаблон через `PERF230_ONLY`: `$` остаётся якорем
+регулярного выражения. При прямом запуске Python используйте `--only`.
 Список параметров: `python3 -B tests/perf230/run.py --help`. Отчёт повторного
 выбора не дописывается в прежнюю серию.
 
 В каждом повторе свежие PID/mount/netns и частный `/run`, `/etc`, `/var`, `/tmp`.
 `lan → br-lan/router → WAN → internet`; у узлов свои линк до роутера и линк до
-того же `internet`. Из пространства нет маршрута на хост. MTU veth/bridge
+того же `internet`. Из пространства нет маршрута на хост. Для IPv6 используются
+статические адреса и записи соседей на veth/bridge, без ожидания NDP/MLD на
+WAN-контроле. IPv6 bridge-netfilter (если загружен) отключён только в
+private netns роутера; nft в IP-тракте и его flowtable остаются. При сбое
+`error-ipv6-peers.log` сохраняет адреса, маршруты, соседей, счётчики интерфейсов
+и conntrack WAN-контроля до удаления netns. MTU veth/bridge
 1500; весь стенд, включая наблюдателей и генераторы, под `taskset` на первых
 двух разрешённых CPU, как в `tests/fixture-cpus.sh`. Чтобы выбрать конкретную
 пару, например CPU 2 и 3, начинайте обе команды с `sudo taskset -c 2,3 make …`.
@@ -109,7 +117,9 @@ python3 -B tests/perf230/run.py --suite direct --only '^direct-v4-vless-off$' --
 20 ячеек: `bare`, `ip`, `realip`, `fakeip`, контроль `vless` × off/on × IPv4/IPv6.
 От `ingressns.sh` взят принцип того же NAT и проверки `[OFFLOAD]`, но здесь
 WAN отделён от origin, а у VLESS работает независимый Xray. Bare и DIRECT
-форвардят через один и тот же software firewall и masquerade IPv4/IPv6.
+форвардят через один и тот же software firewall: masquerade IPv4 и
+детерминированный SNAT IPv6 к `fd00:18::1`. Для IPv6 WAN-контроль требует
+этот адрес в ответном tuple conntrack (не просто успешный TCP).
 
 - `tcp_{up,down}_p{1,8}_mbit_s` — принятая скорость iperf3 TCP, обычный и `-R`.
 - `udp_received_pps`, `udp_loss_pct` — уникальные датаграммы с **64 байтами
@@ -127,6 +137,10 @@ WAN отделён от origin, а у VLESS работает независим�
   либо рост `TUN tx` для UDP. DIRECT приходит через **WAN**, а не через узел.
   Conntrack берётся во время активных потоков; `[OFFLOAD]` проверяется на
   измеряемом сокете и на отдельном WAN-контроле (VLESS inner не offloaded).
+  UDP сначала подтверждает roundtrip и публикует source port; замер начинается
+  на том же сокете только после снимка `udp-conntrack.json`. В VLESS flowtable
+  не принимает поток с меткой туннельного выхода, но WAN-контроль по-прежнему
+  обязан подтвердить offload в ячейке `on`.
 
 `pct_of_bare` сравнивает медиану и p95 с `bare` той же семьи и offload. Цели
 по медиане: **TCP ≥97%**, **UDP pps ≥95%**; VLESS — контроль, не порог DIRECT.
@@ -143,6 +157,12 @@ flowtable без исключения и flowtable с двусторонним �
 адреса. `[OFFLOAD]` сверяется на TCP **до payload**, а другой LAN-поток
 остаётся в fast path при исключении. Тракт `kind: interface` воспроизводит
 классификацию в ядре, не смешивая её с TCP `REDIRECT` userspace-туннеля.
+В IPv6 P2P стенд явно направляет обратный маршрут к LAN-префиксу в `main`
+даже при lookup с fwmark: без этого `default dev node0` в таблице relay
+может поглотить ответы выгруженного потока. Двусторонняя запись flowtable
+создаётся только по исходному пакету: создание по ответу без метки может
+закэшировать маршрут образца через WAN. Обе меры сохраняют offload и не
+меняют правила классификации Steer.
 
 `TP/FP/FN/TN` — по доставке первого payload и дельте счётчика
 `steer-torrent:block`. `partial-rejected` означает, что префикс утёк, и для
@@ -207,7 +227,13 @@ GET около 150 мс, один запрос может ждать до 400 м
   входят в эту цену. `*_idle_cpu_s_per_s` — та же цена на секунду idle.
 - `*_idle_voluntary_cs_per_s` — добровольные переключения по нитям как
   **proxy**, не прямой счётчик wakeup; `*_idle_sched_slices_per_s` — срезы CPU
-  из `schedstat`. Сырые счётчики и время окна в снимках.
+  из `schedstat`. Каждые ~100 мс суммируются дельты по `(TID, starttime)`;
+  уже наблюдённый вклад завершившейся нити не пропадает.
+  `*_idle_departed_threads` и `proof.idle_sched` показывают исчезнувшие нити,
+  их последний срез и фактические интервалы опроса. Это **нижняя оценка**:
+  хвост после последнего среза завершившейся нити и нить целиком между
+  срезами могут не попасть в сумму. Для A/B снимайте обе версии обновлённым
+  стендом; старый отчёт по двум мгновенным снимкам несовместим.
 - `*_peak`, `*_residual` — максимум наблюдавшихся снимков и разность
   пост-churn минус старт, для PSS/RSS (КиБ), FD, потоков и conntrack.
   `host_slab` из `/proc/slabinfo` **глобален**; выделенные кэши `nf_conntrack`

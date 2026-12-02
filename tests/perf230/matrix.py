@@ -5,7 +5,8 @@ import subprocess as sp
 import sys
 import time
 
-from lab import CLIENT, ORIGIN, OTHER, PROBES, comments, need, net, nft, nft_json, offloaded, run, save, text, wait
+from lab import (CLIENT, ORIGIN, OTHER, PROBES, WAN_SOURCE6,
+                 comments, need, net, nft, nft_json, offloaded, run, save, text, wait)
 from traffic import corpus
 
 MODES = ('bare', 'ip', 'realip', 'fakeip', 'vless')
@@ -29,6 +30,10 @@ def witness(lab, fam, on):
     wait('контрольный TCP', lambda: need(p.poll() is None, 'нет контрольного TCP') or ready.exists())
     sample = lambda: lab.ct(fam, 'tcp', dst, 9100, CLIENT[fam])
     lines = wait('conntrack контрольного TCP', lambda: ct if bool(offloaded(ct := sample())) == on else [])
+    save(lab.log/'wan-witness.json', {'ipv': fam, 'expect_offload': on, 'entries': lines})
+    if fam == 6:
+        need(any(line.split().count(f'dst={WAN_SOURCE6}') == 1 for line in lines),
+             f'контрольный TCP IPv6 не подтвердил NAT66: {lines}')
     stop.touch()
     need(p.wait(timeout=5) == 0, 'witness TCP')
     return lines
@@ -69,7 +74,7 @@ def end_path(lab, fam, mode, before, previous_rules, previous_tun=None, udp=Fals
 def direct(lab, a, case):
     fam, mode, on = case['ipv'], case['mode'], case['offload']
     dst = ORIGIN[fam]
-    lab.firewall(on)
+    lab.firewall(on, software_tunnel=mode == 'vless')
     lab.counters(guard=mode == 'vless')
     dnslog = lab.log/'dns.jsonl'
     lab.service('internet', 'dns', OTHER[4], 53, dnslog)
@@ -156,18 +161,27 @@ def direct(lab, a, case):
     lab.service('internet', 'pps', dst, 5202, '-')
     b, rules = lab.counts(), steer()
     tun = lab.tun('vless') if mode == 'vless' else None
-    sync = lab.tmp/'udp.sport'
+    sync, go = lab.tmp/'udp.sport', lab.tmp/'udp.go'
     p = lab.start('lan', 'udp-load', sys.executable, '-Bu', lab.work/'traffic.py', 'udp-load', address, '5202',
-                  str(a.duration), str(a.udp_pps), sync)
-    wait('UDP roundtrip', lambda: need(p.poll() is None, 'udp-load завершился до roundtrip') or sync.exists())
+                  str(a.duration), str(a.udp_pps), sync, go)
+    wait('UDP roundtrip', lambda: need(p.poll() is None, 'udp-load завершился до roundtrip') or sync.exists(), 5)
+    sport = int(sync.read_text())
+    seen = []
+
     def tracked_udp():
-        need(p.poll() is None, 'udp-load завершился до снимка conntrack')
-        ct = lab.ct(fam, 'udp', address, 5202, CLIENT[fam])
-        return ct if ct and bool(offloaded(ct)) == (on and mode != 'vless') else None
-    ct = wait('активный UDP в conntrack', tracked_udp, a.duration+5)
+        nonlocal seen
+        need(p.poll() is None, 'udp-load завершился в фазе прогрева')
+        seen = [line for line in lab.ct(fam, 'udp', address, 5202, CLIENT[fam])
+                if f' sport={sport} dport=5202 ' in line]
+        return seen if seen and bool(offloaded(seen)) == (on and mode != 'vless') else None
+
+    try:
+        ct = wait('активный UDP в conntrack до замера', tracked_udp, 5)
+    finally:
+        save(lab.log/'udp-conntrack.json', {'sport': sport, 'expect_offload': on and mode != 'vless', 'entries': seen})
+    go.touch()
     need(p.wait(timeout=a.duration+15) == 0, 'udp-load завершился с ошибкой')
     udp = json.loads((lab.log/f'{lab.serial:03}-udp-load.log').read_text())
-    need(f'sport={sync.read_text()} dport=5202' in ' '.join(ct), 'conntrack UDP не соответствует сокету генератора')
     proof['udp'] = dict(end_path(lab, fam, mode, b, rules, tun, udp=True, address=address), conntrack=ct, traffic=udp)
     metrics.update(udp_received_pps=udp['received_pps'], udp_loss_pct=udp['loss_pct'])
     return data
@@ -189,7 +203,7 @@ def p2p(lab, a, case):
     fam, mode = case['ipv'], case['mode']
     on = mode != 'off'
     dst = ORIGIN[fam]
-    lab.firewall(on, fam if mode == 'protected' else None)
+    lab.firewall(on, fam if mode == 'protected' else None, original_only=fam == 6)
     lab.counters()
     lab.service('', 'dns', '127.0.0.1', 53, lab.log/'dns.jsonl')
     corpus_rows = corpus()
@@ -200,6 +214,11 @@ def p2p(lab, a, case):
     lab.apply({'lists': {'bench': lab.targets(dst)}, 'outputs': {'relay': {'kind': 'interface', 'device': 'node0',
                          'on_fail': 'drop'}},
                'rules': [{'name': 'bench', 'to': 'bench', 'out': 'relay', 'torrent': 'block', 'family': fam}]}, watch=False)
+    if fam == 6:
+        # IPv6 flowtable ищет обратный путь с fwmark исходного пакета. В
+        # искусственном relay без SNAT default dev node0 тогда затеняет LAN.
+        # После apply: Steer ставит своё правило раньше найденных правил.
+        run('ip', '-6', 'rule', 'add', 'pref', '1', 'to', 'fd00:17::/64', 'lookup', 'main')
     # Check before the corpus, independent of status output of any version of Steer.
     witness_ct = witness(lab, fam, on)
     metrics = dict(tp=0, fp=0, fn=0, tn=0, supported_fn=0, prefix_delivered=0)

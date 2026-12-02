@@ -5,13 +5,16 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from unittest.mock import patch
 
 import run
-from lab import redir_binding
+from lab import redir_binding, wait
+from reliability import IdleCounters
 from traffic import corpus
 
 
@@ -63,6 +66,57 @@ def continuation():
     assert not redir_binding('elements = { 0x00200000 : 9480 }', 0x100000, 9480)
 
 
+def retired_threads():
+    sched = IdleCounters(100)
+    sched.update({(10, 52): (17, 20), (11, 80): (91, 95)}, 0)
+    sched.update({(10, 52): (19, 23), (11, 80): (94, 99)}, .1)
+    sched.update({(10, 52): (20, 24), (11, 105): (2, 3)}, .2)
+    sched.update({(10, 52): (20, 25), (11, 105): (3, 5)}, .3)
+    got = sched.report()
+    assert got['observed_voluntary_cs'] == 9 and got['observed_sched_slices'] == 14
+    old, new = [t for t in got['threads'] if t['tid'] == 11]
+    assert old['at_start'] and not old['at_end'] and old['voluntary_cs'] == 3
+    assert not new['at_start'] and new['at_end'] and new['sched_slices'] == 5
+
+
+def udp_gate():
+    with TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(('127.0.0.1', 0))
+        receiver.settimeout(3)
+        ready, go = Path(tmp)/'sport', Path(tmp)/'go'
+        with subprocess.Popen([sys.executable, '-B', Path(__file__).with_name('traffic.py'), 'udp-load',
+                               '127.0.0.1', str(receiver.getsockname()[1]), '.1', '100', ready, go],
+                              stdout=subprocess.PIPE, text=True) as p:
+            try:
+                data, peer = receiver.recvfrom(64)
+                assert data == b'warmup'
+                receiver.sendto(b'ready', peer)
+                assert int(wait('UDP source port', lambda: ready.read_text() if ready.exists() else None)) == peer[1]
+                hold = time.monotonic() + .2  # дольше всего измерения
+                while time.monotonic() < hold:
+                    data, addr = receiver.recvfrom(64)
+                    assert (data, addr) == (b'warmup', peer)
+                    receiver.sendto(b'ready', peer)
+                go.touch()
+                got = 0
+                while True:
+                    data, addr = receiver.recvfrom(64)
+                    assert addr == peer
+                    if data == b'report':
+                        receiver.sendto(str(got).encode(), peer)
+                        break
+                    if data == b'warmup':
+                        receiver.sendto(b'ready', peer)
+                    else:
+                        assert len(data) == 64 and data.startswith(b'P230')
+                        got += 1
+                output, _ = p.communicate(timeout=3)
+                assert p.returncode == 0 and json.loads(output)['received'] == got > 0
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+
 def main():
     with patch('os.geteuid', return_value=65534), patch('subprocess.Popen', side_effect=AssertionError('spawn')):
         for suite, n in [('direct', 20), ('p2p', 6), ('failover', 16), ('resources', 9), ('all', 51)]:
@@ -100,7 +154,9 @@ def main():
     assert len(a['mse-first'][1][0]) == 113
     assert all(not a[k][3] for k in ('quic-initial', 'https-clienthello', 'dns-plain', 'rtp-voip', 'game-udp'))
     continuation()
-    print('perf230: планы, корпус, агрегация, проверка карты и продолжение после ошибки — без сети')
+    retired_threads()
+    udp_gate()
+    print('perf230: планы, корпус, агрегация, продолжение после ошибки, idle и UDP-барьер — без root/netns')
 
 
 if __name__ == '__main__':
