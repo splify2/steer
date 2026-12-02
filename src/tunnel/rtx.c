@@ -1,12 +1,20 @@
 /* Кольцо неподтверждённых байт. Зачем отдельным файлом — в rtx.h. */
-#include <stdlib.h>
+#define _GNU_SOURCE
 #include <string.h>
+#include <sys/mman.h>
 
 #include "rtx.h"
 
+/* Кольца разных размеров и сроков жизни не смешиваются с кучей дайлера.
+ * Даже стартовые 32 КиБ берут физические страницы только по записи. */
+static unsigned char *rtx_alloc(uint32_t cap) {
+    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
 int rtx_init(struct rtx *r, uint32_t cap) {
-    r->buf = malloc(cap);
-    r->cap = cap;
+    r->buf = rtx_alloc(cap);
+    r->cap = r->buf ? cap : 0;
     r->len = 0;
     r->head = 0;
     return r->buf ? 0 : -1;
@@ -14,7 +22,7 @@ int rtx_init(struct rtx *r, uint32_t cap) {
 
 int rtx_grow(struct rtx *r, uint32_t cap) {
     if (cap <= r->cap) return -1;
-    unsigned char *nb = malloc(cap);
+    unsigned char *nb = rtx_alloc(cap);
     if (!nb) return -1;
     if (!r->buf) {                      /* кольца ещё не было — просто берём буфер */
         r->buf = nb; r->cap = cap; r->len = 0; r->head = 0;
@@ -29,7 +37,7 @@ int rtx_grow(struct rtx *r, uint32_t cap) {
     if (first > r->len) first = r->len;
     memcpy(nb, r->buf + r->head, first);
     if (r->len > first) memcpy(nb + first, r->buf, r->len - first);
-    free(r->buf);
+    munmap(r->buf, r->cap);
     r->buf = nb;
     r->cap = cap;
     r->head = 0;
@@ -37,7 +45,7 @@ int rtx_grow(struct rtx *r, uint32_t cap) {
 }
 
 void rtx_done(struct rtx *r) {
-    free(r->buf);
+    if (r->buf) munmap(r->buf, r->cap);
     r->buf = NULL;
     r->cap = r->len = r->head = 0;
 }

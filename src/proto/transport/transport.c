@@ -198,10 +198,20 @@ static int tr_venc_after(struct transport *t, const struct tr_node *n, int timeo
 /* ---- сборка ярусов -------------------------------------------------------------------- */
 
 int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    memset(t, 0, sizeof(*t));
     /* Транспорт определяется ЗДЕСЬ, один раз: дальше он читается и при открытии, и при каждой
      * отправке, и независимые разборы строки разошлись бы. */
-    t->fr = transport_of(n->type);
+    const struct transport_ops *fr = transport_of(n->type);
+    if (fr == &tr_tcp && !strcmp(n->security, "none") &&
+        (!n->encryption || !n->encryption[0])) {
+        /* Не притрагиваемся к буферам TLS, HTTP/2 и второй связи: plain TCP их не читает.
+         * plain нужен и на отказе dial: последующий close не должен освобождать TLS. */
+        memset(&t->link, 0, offsetof(struct tr_link, tls));
+        t->link.plain = 1;
+        t->enc = NULL;
+    } else {
+        memset(t, 0, sizeof(*t));
+    }
+    t->fr = fr;
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);
     if (rc) return rc;
     if (!t->fr->open) return tr_venc_after(t, n, timeout_s);

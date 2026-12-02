@@ -1879,7 +1879,7 @@ static void t_tx_batch(void) {
     check(c->rtx.len == 0, "склейка: клиент принял всё — кольцо пусто");
     pos += got;
 
-    /* Следующие порции — пока одна не ляжет через конец кольца (кольцо выросло до RTX_CAP). */
+    /* Следующие порции — пока одна не ляжет через конец кольца; 40 КБ не требуют максимума. */
     uint32_t head = 0;
     int all_ok = 1, wrapped = 0;
     for (int k = 0; k < 64 && !wrapped; k++) {
@@ -1893,7 +1893,7 @@ static void t_tx_batch(void) {
         pos += got;
     }
     check(all_ok, "склейка: порция через конец кольца уходит одной записью и без порчи");
-    check(wrapped && c->rtx.head < head && c->rtx.cap == RTX_CAP,
+    check(wrapped && c->rtx.head < head && c->rtx.cap == 2 * RTX_START,
           "склейка: проверка идёт через край кольца");
 
     /* Договор дайлера: за проход не больше запаса кольца (CLIENT_ROOM_RESERVE). Верная раздача — тишина,
@@ -4524,6 +4524,76 @@ static void t_table_grow(void) {
     check(res[5] == GROW_N, "I-529: после закрытия все слоты вернулись в свободные");
 }
 
+static int sess_page_resident(const struct conn *c) {
+    uintptr_t addr = ((uintptr_t)SESS(c) + g_sess_stride / 2) & ~(uintptr_t)(g_tab_page - 1);
+    unsigned char v;
+    return mincore((void *)addr, g_tab_page, &v) == 0 ? (v & 1) : -1;
+}
+
+static void t_sess_reap(void) {
+    struct conn *cs[CONN_CHUNK + 1];
+    struct flow_key key = cli_key();
+    int n = 0;
+    for (; n <= CONN_CHUNK; n++) {
+        struct conn *c = ready_conn(sock_conn(key.sport, key.dst));
+        if (!c) break;
+        cs[n] = c;
+        ((unsigned char *)SESS(c))[g_sess_stride / 2] = 0x5a;
+        key.sport++;
+    }
+    if (n <= CONN_CHUNK) {
+        check(0, "освобождение страниц: не открылись две группы слотов");
+        while (n) conn_drop(cs[--n]);
+        return;
+    }
+    struct conn *live = cs[CONN_CHUNK];
+    check(sess_page_resident(cs[0]) == 1, "страница сессии занята до закрытия");
+    for (int i = 0; i < CONN_CHUNK; i++) {
+        int idx = (int)(cs[i] - g_conns);
+        conn_drop(cs[i]);
+        close(g_cfd[idx]);
+        g_cfd[idx] = -1;
+        if (i == 0) {
+            conn_sess_reap();
+            if (g_sess_stride >= 2 * g_tab_page)
+                check(sess_page_resident(cs[0]) == 0, "страница закрытого слота возвращена в непустой группе");
+            check(((unsigned char *)SESS(cs[1]))[g_sess_stride / 2] == 0x5a,
+                  "соседний слот той же группы не сброшен");
+        }
+    }
+    conn_sess_reap();
+    check(sess_page_resident(cs[0]) == 0, "пустая группа отдаёт страницу ядру при живом соседе");
+    check(live->used && ((unsigned char *)SESS(live))[g_sess_stride / 2] == 0x5a,
+          "страницы живого слота не сброшены");
+    conn_drop(live);
+    conn_sess_reap();
+    check(sess_page_resident(live) == 0, "последняя сессия тоже отдаёт страницы ядру");
+    struct conn *again = open_conn();
+    check(again == live && again->used && again->fd >= 0, "слот после сброса страниц переиспользуется");
+    if (again) conn_drop(again);
+}
+
+static void t_ring_idle(void) {
+    static unsigned char payload[2 * RTX_START + 1];
+    struct conn *c = open_conn();
+    if (!c) { check(0, "простое кольцо: тестовое соединение не открылось"); return; }
+    check(c->rtx.cap == RTX_START, "короткий ответ держит только стартовое кольцо");
+    check(emit_to_client(c, payload, sizeof(payload)) == 0 && c->rtx.cap == 4 * RTX_START,
+          "кольцо растёт до ближайшей ступени, а не до потолка");
+    time_t saved = g_now_s;
+    g_now_s += 6;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && c->rtx.len == sizeof(payload),
+          "простой не выбрасывает недописанные байты");
+    check(sock_flush(c) == 0 && !c->rtx.len, "буфер дописан в сокет");
+    g_now_s += 6;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && c->used && !c->rtx.buf && !c->rtx.cap &&
+          c->mem_kib == conn_mem_now(c), "простой возвращает пустое кольцо и бюджет, поток жив");
+    check(emit_to_client(c, payload, 1) == 0 && c->rtx.cap == RTX_START,
+          "после простоя ответ снова начинает с малого кольца");
+    conn_drop(c);
+    g_now_s = saved;
+}
+
 /* I-529: очередь установки без предела. Сто заявок разом при медленном узле: ни одна не отклонена, установщиков
  * заведено сверх постоянных четырёх (иначе 100 заявок по 150 мс на 4 потока — 3,75 с), и все исполнены. */
 static int g_slow_run, g_slow_max, g_slow_done;
@@ -5133,6 +5203,7 @@ int main(int argc, char **argv) {
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
 
     t_no_connectors();
+    t_sess_reap();
     t_hs_deadline();
     t_node_backlog();
     t_flow_filter();
@@ -5169,6 +5240,7 @@ int main(int argc, char **argv) {
     t_aux_wake();
     t_aux_out();
     t_tx_batch();
+    t_ring_idle();
     t_empty_read();
     t_sock_chunks();
     t_udp_early_bounds();
