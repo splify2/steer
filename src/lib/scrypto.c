@@ -40,6 +40,9 @@
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+#include <wolfssl/wolfcrypt/asn.h> /* KEYUSE_KEY_CERT_SIGN */
+#endif
 #include <wolfssl/wolfcrypt/hash.h>
 #include <wolfssl/wolfcrypt/memory.h>
 #include <wolfssl/wolfcrypt/wc_mlkem.h>
@@ -961,6 +964,21 @@ __attribute__((constructor)) static void sc_abi_check(void) {
     }
 }
 
+
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+/* Loading a provisioned trust anchor is NOT evidence that its certificate
+ * permits acting as a CA. Check its role before the named profile publishes it. */
+int sc_check_signing_ca_pem(const unsigned char *pem, size_t n) {
+    if (!pem || !n || n > INT32_MAX) return SC_EINVAL;
+    if (wolfSSL_steer_init() != 0) return SC_ECRYPTO;
+    WOLFSSL_X509 *x = wolfSSL_X509_load_certificate_buffer(pem, (int)n, WOLFSSL_FILETYPE_PEM);
+    if (!x) return SC_EPARSE;
+    /* get_key_usage returns all bits when the optional extension is absent. */
+    int ca = wolfSSL_X509_get_isCA(x) && (wolfSSL_X509_get_key_usage(x) & KEYUSE_KEY_CERT_SIGN);
+    wolfSSL_X509_free(x);
+    return ca ? 0 : SC_EPARSE;
+}
+#endif
 
 int sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n) {
     *out = NULL;

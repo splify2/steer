@@ -55,6 +55,9 @@ struct steer_prototype_config {
  * Each address has exactly one operator-provisioned credential pair. */
 struct steer_prototype_socks_vpn_allowlist {
     unsigned count;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    int named_vless_tls; /* exclusive volatile startup profile */
+#endif
     int wg_stream; /* host-only linked WG permission, not a document field */
     int wg_inbound_validate; /* opt-in validation only; no device runtime */
     struct {

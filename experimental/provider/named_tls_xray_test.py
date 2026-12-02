@@ -27,7 +27,7 @@ def data(n, salt):
 UP, DOWN = data(65539, 19), data(98317, 137)
 
 
-def certs(d):
+def certs(d, name="origin.test"):
     def ssl(*args):
         subprocess.run(['openssl', *args], cwd=d, capture_output=True, check=True, timeout=15)
     for ca in ('good', 'wrong'):
@@ -36,7 +36,7 @@ def certs(d):
             '-keyout', ca+'.key', '-out', ca+'.pem')
     ssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=unused.invalid',
         '-keyout', 'leaf.key', '-out', 'leaf.csr')
-    (d/'ext').write_text('basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:origin.test\n'
+    (d/'ext').write_text(f'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:{name}\n'
                          'extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\n')
     ssl('x509', '-req', '-days', '1', '-in', 'leaf.csr', '-CA', 'good.pem', '-CAkey', 'good.key',
         '-set_serial', '17', '-extfile', 'ext', '-out', 'leaf.pem')

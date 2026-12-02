@@ -5,6 +5,9 @@
 #include "loop.h"
 #include "reality.h"
 #include "tls13.h"
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+#include "scrypto.h"
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -737,6 +740,10 @@ struct steer_pv1_error steer_draft_named_tls_prepare(struct steer_pv1_span name,
     struct steer_pv1_span pem,struct steer_draft_named_tls **out){
     if(out)*out=NULL;
     if(!out||!named_tls_dns(name)||!named_tls_pem(pem))return error(STEER_PV1_INVALID);
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    /* Both parses use the same bounded snapshot; never reopen the CA path. */
+    if(sc_check_signing_ca_pem(pem.data,pem.len))return error(STEER_PV1_INVALID);
+#endif
     struct steer_draft_named_tls *p=calloc(1,sizeof(*p));
     if(!p)return error(STEER_PV1_RESOURCE_EXHAUSTED);
     if(cert_trust_prepare_pem(pem.data,pem.len,&p->roots)){free(p);return error(STEER_PV1_INVALID);}

@@ -297,6 +297,10 @@ int sc_cert_verify_sig(const unsigned char *cert_der, size_t cert_n,
  * пропускаются: требовать идеального разбора значило бы остаться без корней целиком из-за
  * одного экзотического. Ни одного корня — SC_EPARSE. */
 struct sc_roots;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+/* Role check on the single PEM envelope already validated by the named profile. */
+int sc_check_signing_ca_pem(const unsigned char *pem, size_t n);
+#endif
 int  sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n);
 /* Хранилище из одного сертификата DER (закреплённый центр); не годится в центры — SC_EPARSE. */
 int  sc_roots_load_der(struct sc_roots **out, const unsigned char *der, size_t n);

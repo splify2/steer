@@ -134,8 +134,10 @@ ClientHello fingerprint или поддержки REALITY объявляется
 а также один явно переданный CA в PEM (до 64 КиБ). Подготовка не читает файлы
 и не открывает соединений. Успешный bind передаёт владение CA адаптеру до
 завершения его внутренних задач; при отказе bind профиль остаётся у вызывающего.
-Это интерфейс между компонентами, **не поддержка TLS-выхода в конфигурации
-managed Full** и не расширение лимита plain VLESS на 48/96 соединений.
+Сам по себе этот интерфейс не регистрирует TLS-выход в спеках. Его использует
+[отдельный volatile-профиль managed Full](../experimental/provider/named-vless-verified-tls.md):
+нужны специальная сборка и флаг запуска. Обычный Full, Nano и лимиты plain
+VLESS на 48/96 соединений не изменены.
 
 `tests/transportprobe_build.py --named-tls-probe` собирает стенд без подмены
 транспорта. `experimental/provider/named_tls_xray_test.py --probe PROBE

@@ -14,6 +14,9 @@ struct steer_prototype_prepared_input {
     uint8_t certificate_hash[STEER_PROTOTYPE_MAX_LISTENERS][32];
     uint8_t private_key_hash[STEER_PROTOTYPE_MAX_LISTENERS][32];
 #endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    struct steer_draft_named_tls *verified;
+#endif
     uint64_t expected,serial,deadline_ms;
     unsigned control_index;
     int validate,error; /* HTTP-style error;499 means cancelled, never published */
@@ -22,6 +25,9 @@ struct steer_prototype_prepared_input {
 /* Worker or bootstrap only. The environment is immutable for this process. */
 int steer_prototype_prepare_hy2_outbound(const struct steer_prototype_stream_outbound *,
     uint64_t generation,struct steer_hy2_profile **);
+#endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+int steer_prototype_prepare_verified(const struct steer_prototype_stream_outbound *,struct steer_draft_named_tls **);
 #endif
 /* Callback runs on owner loop after synchronized immutable result handoff.
  * Borrowed result is disposed after return: take ownership by clearing fields.

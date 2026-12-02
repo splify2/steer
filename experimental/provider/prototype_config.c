@@ -353,6 +353,13 @@ static int v3_vless_options(void *unused,const struct ynode *options){
     return v3_auth_options(options,"principal_id uuid","uuid",principal);
 }
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+static int v3_verified_options(void *unused,const struct ynode *options){
+    (void)unused;
+    return keys(options,"uuid ca_bundle") && v3_secret_id(ynode_get(options,"uuid")) &&
+        v3_secret_id(ynode_get(options,"ca_bundle"));
+}
+#endif
 static int v3_vless_outbound_options(void *unused,const struct ynode *options){
     (void)unused;
     return keys(options,"uuid")&&v3_secret_id(ynode_get(options,"uuid"));
@@ -383,6 +390,16 @@ static int v3_stream_outbound(const struct steer_spec_node_view *node,const stru
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
     if(!strncmp(node->provider,"vless:",6)){
         if(!v3_env_ref(secrets,ynode_get(node->options,"uuid"),"uuid",out->uuid_ref))return 0;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+        if(node->security){
+            uint32_t verify;
+            if(!keys(node->security,"type server_name verify") || !eq(ynode_get(node->security,"type"),"tls") ||
+               !flag(ynode_get(node->security,"verify"),1,&verify) || !verify ||
+               !copy(ynode_get(node->security,"server_name"),out->tls_name,sizeof out->tls_name) ||
+               !v3_env_ref(secrets,ynode_get(node->options,"ca_bundle"),"certificate",out->ca_ref) ||
+               (node->transport && (!keys(node->transport,"type") || !eq(ynode_get(node->transport,"type"),"tcp"))))return 0;
+        }
+#endif
         out->protocol=STEER_PROTOTYPE_VLESS;
     }
 #endif
@@ -421,6 +438,9 @@ static int v3_stream_outbound(const struct steer_spec_node_view *node,const stru
     }else
 #endif
     if(!keys(node->intent,
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+             out->protocol==STEER_PROTOTYPE_VLESS && out->ca_ref[0]?"plugin flow endpoint options transport security":
+#endif
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
              out->socks_datagram?"label enabled plugin flow endpoint options variant":
 #endif
@@ -580,8 +600,12 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
         |((allow&&allow->wg_inbound_validate)?STEER_SPEC_FLOW_DEVICE:0)
 #endif
         ;
-    enum { alias_requirements=14 };
-    struct steer_spec_capability inventory[1+sizeof(core)/sizeof(core[0])+alias_requirements*STEER_PROTOTYPE_MAX_LISTENERS];
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    enum { alias_requirements=15, extra_core=2 };
+#else
+    enum { alias_requirements=14, extra_core=1 };
+#endif
+    struct steer_spec_capability inventory[extra_core+sizeof(core)/sizeof(core[0])+alias_requirements*STEER_PROTOTYPE_MAX_LISTENERS];
     size_t count=sizeof(core)/sizeof(core[0]);
     char requirements[STEER_PROTOTYPE_MAX_LISTENERS][alias_requirements][128];
     struct steer_policy_rule all[STEER_PROTOTYPE_MAX_RULES]={0},active[STEER_PROTOTYPE_MAX_RULES]={0};
@@ -595,6 +619,16 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
         (secrets&&(secrets->kind!=YN_MAP||secrets->len>STEER_PROTOTYPE_MAX_LISTENERS))||
         !keys(routing,"default rules")||!rules||rules->kind!=YN_SEQ||rules->len>STEER_PROTOTYPE_MAX_RULES)return result;
     memcpy(inventory,core,sizeof(core));
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    int verified=allow && allow->named_vless_tls;
+    if(verified){
+        /* Exactly one classifier-free route; no direct/disabled/hidden peer,
+         * anonymous wildcard listener, inline options or unused secrets. */
+        if(inbounds->len!=1 || outbounds->len!=1 || plugins->len!=1 || !secrets || secrets->len!=2 || rules->len ||
+           !keys(ynode_val_at(inbounds,0),"plugin listen options flow"))return result;
+        inventory[count++]=(struct steer_spec_capability){"core.transport.tcp",STEER_SPEC_READY,NULL,NULL};
+    }
+#endif
 #ifdef STEER_PROTOTYPE_WG_NETNS
     int wg_allowed=allow&&allow->wg_stream;
     int wg_inbound_validate=allow&&allow->wg_inbound_validate;
@@ -643,6 +677,12 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
         inventory[count++]=(struct steer_spec_capability){requirements[i][11],STEER_SPEC_READY,v3_hy2_outbound_options,NULL};
 #endif
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+        if(verified){
+            snprintf(requirements[i][14],sizeof requirements[i][14],"provider.vless:%s/outbound/stream/tcp/tls/default",alias->str);
+            inventory[count++]=(struct steer_spec_capability){requirements[i][14],STEER_SPEC_READY,v3_verified_options,NULL};
+        }
+#endif
         snprintf(requirements[i][5],sizeof(requirements[i][5]),"provider.vless:%s/outbound/stream/tcp/none/default",alias->str);
         inventory[count++]=(struct steer_spec_capability){requirements[i][5],STEER_SPEC_READY,v3_vless_outbound_options,NULL};
 #endif
@@ -764,6 +804,12 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
        c->listeners[0].protocol!=STEER_PROTOTYPE_SOCKS||!c->listeners[0].enabled||
        c->stream_outbound_count||rules->len||fallback!=STEER_POLICY_DIRECT))goto done;
 #endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(verified && (c->listener_count!=1 || !c->listeners[0].enabled || c->listeners[0].protocol!=STEER_PROTOTYPE_SOCKS ||
+       c->listeners[0].auth!=STEER_PROTOTYPE_AUTH_NONE || c->listeners[0].socks_udp_associate ||
+       c->stream_outbound_count!=1 || c->stream_outbounds[0].protocol!=STEER_PROTOTYPE_VLESS ||
+       !c->stream_outbounds[0].ca_ref[0] || fallback!=STEER_POLICY_STREAM_BINDING_BASE))goto done;
+#endif
     /* The v3 graph has already required that default and named targets
      * support every selected ingress class, including HY2's datagrams. */
     for(uint32_t i=0;i<rules->len;i++){
@@ -813,6 +859,9 @@ struct steer_pv1_error steer_prototype_config_parse_with_vpn(const char*data,siz
         if(e.code)goto done;
         goto serialize;
     }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(allow&&allow->named_vless_tls)goto done;
+#endif
     if((allow&&allow->count)||!keys(root,"prototype listeners routing")||
         !eq(ynode_get(root,"prototype"),"steer-linux-v1"))goto done;
     c->format=STEER_STORE_FORMAT_PROTOTYPE;

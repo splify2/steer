@@ -204,10 +204,23 @@ $(BUILD)/steer-prototype-hy2-fault: HY2_TEST_EXTRA = -DSTEER_PREPARE_WRAP_READ p
 $(BUILD)/steer-prototype-hy2-fault: prepare_read_fault.c
 # Combined acceptance binary with explicit netns gates. Never part of all/Nano.
 HY2_WG_TEST_HOSTS = $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-peak-probe $(BUILD)/named-hy2-rx-probe
-$(HY2_WG_TEST_HOSTS): WG_BUILD_FLAGS = -DSTEER_PROTOTYPE_WG_NETNS -ffunction-sections -fdata-sections
-$(HY2_WG_TEST_HOSTS): WG_BUILD_SRC = $(WG_NETNS_SRC)
-$(HY2_WG_TEST_HOSTS): WG_LINK_FLAGS = -Wl,--gc-sections
-$(HY2_WG_TEST_HOSTS): $(WG_NETNS_SRC)
+# Separate branch-only Full executable. Neither linking this target nor the
+# document alone grants the named TLS tuple; startup opt-in is also required.
+NAMED_TLS_HOST = $(BUILD)/steer-prototype-named-vless-tls
+NAMED_TLS_PAUSE = $(BUILD)/named-vless-tls-pause-test
+NAMED_TLS_SRC = host_worker.c tls_stream_backend.c $(addprefix ../../src/proto/tls/,tls13.c certverify.c reality.c chello.c ech.c)
+$(BUILD)/named-tls-crypto.o: ../../src/lib/scrypto.c ../../src/lib/scrypto.h $(WOLFSSL_SERVER_LIB) $(WOLFSSL_SERVER_LIB).cflags | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) -ffunction-sections -fdata-sections -Wno-switch \
+	    $$(cat "$(WOLFSSL_SERVER_LIB).cflags") -c $< -o $@
+$(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE) $(BUILD)/named-tls-crypto.o: private CPPFLAGS += -DSTEER_PROTOTYPE_NAMED_VLESS_TLS
+$(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): $(NAMED_TLS_SRC) $(BUILD)/named-tls-crypto.o $(NGTCP2_LIB).cflags
+$(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): NAMED_TLS_INPUTS = $(NAMED_TLS_SRC) $(BUILD)/named-tls-crypto.o
+$(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_BUILD_FLAGS = -DSTEER_PROTOTYPE_WG_NETNS -ffunction-sections -fdata-sections
+$(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_BUILD_SRC = $(WG_NETNS_SRC)
+$(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_LINK_FLAGS = -Wl,--gc-sections
+$(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): $(WG_NETNS_SRC)
+$(NAMED_TLS_PAUSE): named_vless_verified_pause.c
+$(NAMED_TLS_PAUSE): HY2_TEST_EXTRA = named_vless_verified_pause.c -Wl,--wrap=cert_verify_server_prepared,--wrap=steer_draft_vless_stream_backend_create
 $(BUILD)/named-hy2-peak-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_peak_probe.c -Wl,--wrap=steer_hy2_tcp_write,--wrap=qc_stream_send,--wrap=qc_free
 $(BUILD)/named-hy2-peak-probe: named_hy2_peak_probe.c
 # Instrument allocations in the native client only, never inside QUIC, TLS, or libc.
@@ -218,7 +231,7 @@ $(BUILD)/named-hy2-rx-probe: HY2_TCP_SRC := $(subst hy2_tcp_client.c,$(BUILD)/rx
 $(BUILD)/named-hy2-rx-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_rx32_observer.c \
     -Wl,--wrap=qc_open,--wrap=steer_hy2_tcp_open,--wrap=steer_hy2_tcp_read,--wrap=steer_hy2_tcp_destroy,--wrap=qc_stream_grow_rx
 $(BUILD)/named-hy2-rx-probe: named_hy2_rx32_observer.c $(BUILD)/rx32-client.o
-HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(HY2_WG_TEST_HOSTS)
+HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE)
 $(BUILD)/named-hy2-terminal-peer: named_hy2_terminal_peer.c ../../src/proto/quic/quic.c ../../src/proto/quic/qcssl.c \
     ../../src/proto/quic/quic.h ../../src/proto/quic/qcssl.h $(NGTCP2_LIB) $(WOLFSSL_SERVER_LIB) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) -DQC_WITH_ENDPOINT -UNDEBUG \
@@ -260,6 +273,30 @@ named-hy2-rx32-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-rx
 	done; \
 	sh named_hy2_rx32_netns.sh --core "$(abspath $(word 2,$^))" --hysteria-cli "$(abspath $(HY2_SERVER))" \
 	    --case long --oom --diag adaptive --events "$$dir/oom"
+# Opt-in only. Each fixture has its own loopback network and /proc PID view;
+# kill-child also cleans up descendants on timeout. No host-network fallback.
+NAMED_TLS_TEST_NS = timeout --kill-after=5s 180s unshare --net --mount --pid --fork --mount-proc \
+    --propagation private --kill-child sh -ec 'ip link set lo up; exec "$$@"' sh
+.PHONY: named-vless-verified-test named-vless-verified-xray-test named-vless-verified-guard-test \
+    named-vless-verified-prereqs named-vless-verified-nano-prereq
+named-vless-verified-test: named-vless-verified-xray-test named-vless-verified-guard-test
+named-vless-verified-prereqs:
+	@test -f "$(XRAY)" && test -x "$(XRAY)" || { echo 'set XRAY to a local Xray executable' >&2; exit 2; }
+	@test -r "$(SDK)/include/steer/draft/provider_v1.h" && test -r "$(PROTOCOLS)/src/vless/outbound.c" || \
+	    { echo 'set SDK and PROTOCOLS to the linked source checkouts' >&2; exit 2; }
+	@for a in "$(NGTCP2_LIB)" "$(WOLFSSL_SERVER_LIB)"; do test -f "$$a" && test -r "$$a.cflags" || \
+	    { echo 'NGTCP2_LIB and WOLFSSL_SERVER_LIB must name local archives with .cflags' >&2; exit 2; }; done
+	@for cmd in "$(PYTHON)" openssl ip unshare timeout; do command -v "$$cmd" >/dev/null || \
+	    { echo "missing prerequisite: $$cmd" >&2; exit 2; }; done
+	@$(PYTHON) -EB -c 'import resource, sys; sys.exit(0 if resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 128 else "need soft NOFILE >= 128")'
+named-vless-verified-nano-prereq:
+	@test -f "$(NANO_BIN)" && test -x "$(NANO_BIN)" || { echo 'set NANO_BIN to the local steer-nano executable' >&2; exit 2; }
+named-vless-verified-xray-test: named-vless-verified-prereqs named-vless-verified-nano-prereq $(NAMED_TLS_HOST) $(BUILD)/steer-prototype-hy2-wg-netns
+	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_vless_verified_test.py --core "$(abspath $(NAMED_TLS_HOST))" \
+	    --base "$(abspath $(BUILD)/steer-prototype-hy2-wg-netns)" --nano "$(abspath $(NANO_BIN))" --xray "$(abspath $(XRAY))"
+named-vless-verified-guard-test: named-vless-verified-prereqs $(NAMED_TLS_PAUSE)
+	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_vless_verified_guard_test.py --probe "$(abspath $(NAMED_TLS_PAUSE))" --xray "$(abspath $(XRAY))"
+
 .PHONY: named-vless-capacity-test
 named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns
 	@test -x "$(XRAY)" -a -x "$(NANO_BIN)" || { echo 'set XRAY and NANO_BIN to local binaries' >&2; exit 2; }
@@ -272,7 +309,7 @@ $(HY2_HOSTS): $(HOST_SRC) $(HY2_SRC) prototype_main.c $(wildcard *.h) | $(BUILD)
 	@grep -Eq -- '(^|[[:space:]])-DSTEER_WOLFSSL_POSIX_TIME_SAFE=1([[:space:]]|$$)' "$(WOLFSSL_SERVER_LIB).cflags" || { echo 'rebuild wolfSSL archive with current POSIX time-safe profile' >&2; exit 2; }
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) $(WG_BUILD_FLAGS) -DSTEER_PROTOTYPE_HY2 -DSTEER_PROTOTYPE_SOCKS_UDP -DQC_WITH_ENDPOINT \
 	    $$(cat "$(NGTCP2_LIB).cflags" "$(WOLFSSL_SERVER_LIB).cflags") \
-	    $(HOST_SRC) $(HY2_SRC) $(WG_BUILD_SRC) prototype_main.c "$(NGTCP2_LIB)" "$(WOLFSSL_SERVER_LIB)" \
+	    $(HOST_SRC) $(HY2_SRC) $(WG_BUILD_SRC) prototype_main.c $(NAMED_TLS_INPUTS) "$(NGTCP2_LIB)" "$(WOLFSSL_SERVER_LIB)" \
 	    $(HY2_TEST_EXTRA) $(WG_LINK_FLAGS) $(LDFLAGS) $(LDLIBS) -lm -o $@
 .PHONY: socks-managed-udp-test
 socks-managed-udp-test: $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype

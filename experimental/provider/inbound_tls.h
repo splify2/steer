@@ -13,5 +13,9 @@ struct steer_draft_tls_material {
  * material, including failures. This is bounded synchronous preparation IO;
  * O_NONBLOCK prevents FIFO open hangs, not regular-file latency. */
 int steer_draft_tls_material_load(const char *,const char *,struct steer_draft_tls_material *);
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+/* One explicitly provisioned CA file; caller owns the returned bytes. */
+int steer_draft_tls_ca_load(const char *,uint8_t **,size_t *);
+#endif
 void steer_draft_tls_material_clear(struct steer_draft_tls_material *);
 #endif

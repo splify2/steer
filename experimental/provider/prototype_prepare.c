@@ -7,6 +7,9 @@
 #include "quic.h"
 #include "qcssl.h"
 #endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+#include "tls_stream_backend.h"
+#endif
 #include "loop.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -30,6 +33,9 @@ static int interrupted(struct job *job) {
 }
 static void dispose(struct job *job) {
     if(!job)return;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    steer_draft_named_tls_discard(job->result.verified);
+#endif
 #ifdef STEER_PROTOTYPE_HY2
     for(unsigned i=0;i<STEER_POLICY_STREAM_BINDINGS_MAX;i++) {
         (void)steer_hy2_profile_destroy(job->result.hy2_out[i]);
@@ -50,12 +56,31 @@ int steer_prototype_prepare_hy2_outbound(const struct steer_prototype_stream_out
         getenv(spec->ca_ref+4),getenv(spec->password_ref+4),out);
 }
 #endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+int steer_prototype_prepare_verified(const struct steer_prototype_stream_outbound *out,struct steer_draft_named_tls **p){
+    uint8_t *pem;size_t len;
+    *p=NULL;
+    if(steer_draft_tls_ca_load(getenv(out->ca_ref+4),&pem,&len))return 422;
+    struct steer_pv1_error e=steer_draft_named_tls_prepare(
+        (struct steer_pv1_span){(const uint8_t *)out->tls_name,(uint32_t)strlen(out->tls_name)},
+        (struct steer_pv1_span){pem,(uint32_t)len},p);
+    free(pem);
+    return !e.code?0:e.code==STEER_PV1_RESOURCE_EXHAUSTED?503:422;
+}
+#endif
 static void prepare(struct job *job,const struct steer_prototype_socks_vpn_allowlist *socks_vpn) {
     struct steer_prototype_prepared_input *r=&job->result;
     r->error=interrupted(job);if(r->error)return;
     uint32_t code=steer_prototype_config_parse_with_vpn(job->document,job->length,job->generation,socks_vpn,&r->config).code;
     if(code) { r->error=code==STEER_PV1_RESOURCE_EXHAUSTED?503:422;return; }
 #ifdef STEER_PROTOTYPE_HY2
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(socks_vpn && socks_vpn->named_vless_tls){
+        r->error=steer_prototype_prepare_verified(&r->config->stream_outbounds[0],&r->verified);
+        if(!r->error)r->error=interrupted(job);
+        return;
+    }
+#endif
     for(unsigned i=0;i<r->config->stream_outbound_count;i++){
         const struct steer_prototype_stream_outbound *spec=&r->config->stream_outbounds[i];
         if(spec->protocol!=STEER_PROTOTYPE_HYSTERIA2)continue;

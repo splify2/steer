@@ -11,6 +11,11 @@
 #include "route_dial.h"
 #include "route_stream.h"
 #include "native_stream_backend.h"
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+#include "tls_stream_backend.h"
+#define VERIFIED_CLIENTS 4u
+#define VERIFIED_GENERATIONS 2u
+#endif
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
 #include "vless_stream_backend.h"
 #include "vless/outbound.h"
@@ -123,6 +128,9 @@ struct generation {
     struct steer_draft_routes *routes;
     struct steer_draft_stream_routes *streams;
     struct steer_draft_native_stream_backend *native;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    struct steer_draft_tls_stream_backend *verified;
+#endif
 #ifdef STEER_PROTOTYPE_WG_NETNS
     struct steer_draft_native_stream_backend *wg_native;
     struct steer_draft_wg_stream *wg_stream;
@@ -209,6 +217,10 @@ struct host {
 #endif
     struct store_writer writer;
     struct steer_prototype_prepare *preparer;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    struct steer_draft_host_worker *tls_worker;
+    int tls_worker_stopping;
+#endif
     struct steer_prototype_socks_vpn_allowlist socks_vpn;
 #ifdef STEER_PROTOTYPE_HY2
     struct steer_draft_hy2_datagram_budget datagram_budget;
@@ -239,6 +251,13 @@ struct host {
     unsigned live;
     uint64_t next_admission_epoch;
 };
+static unsigned admission_limit(const struct host *h)
+{
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls)return VERIFIED_CLIENTS;
+#endif
+    return h->client_limit;
+}
 static int expanded_vless(const struct host *h)
 {
 #ifdef FULL_TCP_BUDGETS
@@ -739,6 +758,13 @@ static void advance(struct client *c)
         steer_client_slot_return(&c->host->slots, slot);
     }
 }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+static void tls_worker_drained(void *arg)
+{
+    struct host *h=arg;
+    loop_timer_set(h->work,0); /* destroy after notification returns */
+}
+#endif
 static void work(struct loop *l, struct loop_timer *t, void *arg)
 {
     struct host *h = arg; unsigned i;
@@ -769,7 +795,18 @@ static void work(struct loop *l, struct loop_timer *t, void *arg)
         for (i = 0; i < GENERATIONS; ++i) generations += h->generations[i].number != 0;
         if (generations || (h->resolver && steer_draft_resolver_jobs(h->resolver))) {
             loop_timer_set(h->work, 10); /* cancelled NSS still owns bounded job */
-        } else loop_stop(l, 0);
+        }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+        else if(h->tls_worker){
+            if(!h->tls_worker_stopping){
+                h->tls_worker_stopping=1;
+                steer_draft_host_worker_stop(h->tls_worker);
+            }else if(!steer_draft_host_worker_destroy(h->tls_worker).code){
+                h->tls_worker=NULL;loop_stop(l,0);
+            }
+        }
+#endif
+        else loop_stop(l, 0);
     }
     if (h->client_limit > CLIENTS && steer_client_ready_pending(&h->ready_clients))
         loop_timer_set(h->work, 0);
@@ -928,6 +965,16 @@ static struct steer_pv1_error select_stream(void *context,
     }
     return error;
 }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+static struct steer_pv1_error select_verified(void *ctx,const struct steer_pv1_flow_metadata *flow,uint32_t *index)
+{
+    /* Only the first named outbound exists in this registry. Never expose
+     * the private native or TLS connector as a selectable direct route. */
+    struct steer_pv1_error error=select_stream(ctx,flow,index);
+    *index=!error.code && *index==1 ? 0 : STEER_DRAFT_STREAM_ROUTE_BLOCK;
+    return error;
+}
+#endif
 #ifdef STEER_PROTOTYPE_WG_NETNS
 static struct steer_pv1_error select_wg_stream(void *context,const struct steer_pv1_flow_metadata *flow,
     uint32_t *index){
@@ -946,6 +993,9 @@ static void generation_retired(void *arg)
 struct outbound_credentials {
     uint8_t uuid[16];
     struct steer_pv1_span username, password;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    struct steer_draft_named_tls *verified;
+#endif
 #ifdef STEER_PROTOTYPE_HY2
     struct steer_hy2_profile *hy2;
     struct steer_hy2_profile *hy2_udp;
@@ -985,7 +1035,15 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
         case STEER_PROTOTYPE_VLESS: {
             unsigned n = expanded_vless(h) ? h->client_limit : CLIENTS;
-            if (steer_draft_vless_stream_backend_create(h->loop, h->buffers, &bindings[0],
+            const struct steer_draft_stream_binding *lower=&bindings[0];
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+            if(h->socks_vpn.named_vless_tls || cfg->ca_ref[0]){
+                if(!h->tls_worker || i!=0 || !cfg->ca_ref[0] || steer_draft_named_tls_bind(h->loop,h->buffers,
+                    h->tls_worker,lower,&credentials[i].verified,g->number,i+2,generation_retired,g,&g->verified).code)return 0;
+                lower=steer_draft_tls_stream_binding(g->verified);n=VERIFIED_CLIENTS;
+            }
+#endif
+            if (steer_draft_vless_stream_backend_create(h->loop, h->buffers, lower,
                 &upstream, credentials[i].uuid, g->number, i + 1, n, 2*n, 2*n*CAPACITY,
                 16*CLIENTS, generation_retired, g, &g->vless[i]).code) return 0;
             bindings[count++] = *steer_draft_vless_stream_binding(g->vless[i]);
@@ -1016,6 +1074,11 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
     }
 #else
     (void)credentials;
+#endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls)return count==2 && g->verified &&
+        !steer_draft_stream_routes_create(h->loop,g->number,VERIFIED_CLIENTS,VERIFIED_CLIENTS,
+            bindings+1,1,select_verified,g->policy,NULL,&g->streams).code;
 #endif
 #ifdef STEER_PROTOTYPE_WG_NETNS
     if(h->wg)return !steer_draft_stream_routes_create(h->loop,g->number,CLIENTS,CLIENTS,
@@ -1145,6 +1208,15 @@ static int destroy_generation(struct generation *g)
 #endif
         g->prepared_outbounds--;
     }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    /* Also covers failure between TLS bind and upper create (count still 0).
+     * Do not release the generation slot on public close or mere retire. */
+    if(g->verified){
+        (void)steer_draft_tls_stream_backend_retire(g->verified);
+        if(steer_draft_tls_stream_backend_destroy(g->verified).code)return 0;
+        g->verified=NULL;
+    }
+#endif
     if (g->native) {
         (void)steer_draft_native_stream_backend_retire(g->native);
         if (steer_draft_native_stream_backend_destroy(g->native).code) return 0;
@@ -1192,6 +1264,7 @@ static int initialize_host(struct host *h, struct client *clients)
 {
     unsigned i;
     unsigned n = h->client_limit ? h->client_limit : CLIENTS;
+    unsigned slots = n;
     h->client_limit = n;
     h->chunk = n == CLIENTS || expanded_vless(h) ? CAPACITY : DIRECT_CHUNK;
     struct steer_draft_buffer_limits limits = steer_draft_prototype_buffer_limits(n,h->chunk,0);
@@ -1218,7 +1291,18 @@ static int initialize_host(struct host *h, struct client *clients)
     h->control_fd = -1;
     h->writer.wake = -1;
     for (i = 0; i < LISTENERS; ++i) h->listeners[i].fd = -1;
-    if (!steer_client_slots_init(&h->slots, n)) return 0;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls){
+        /* Shared buffer domain. Allow for private TLS contexts still draining
+         * after public release in BOTH generations, plus upper handshake buffers. */
+        unsigned contexts=VERIFIED_GENERATIONS*VERIFIED_CLIENTS;
+        slots=VERIFIED_CLIENTS;
+        limits=steer_draft_prototype_buffer_limits(VERIFIED_CLIENTS,h->chunk,0);
+        limits.max_buffers+=3*contexts;
+        limits.max_bytes+=contexts*(2*(16384+256ULL)+VL_REQUEST_TCP_MAX+256ULL);
+    }
+#endif
+    if (!steer_client_slots_init(&h->slots, slots)) return 0;
     h->clients = n == CLIENTS ? clients : calloc(n, sizeof(*clients));
     if (!h->clients) return 0;
     h->buffer_api = steer_draft_buffers_api();
@@ -1230,6 +1314,14 @@ static int initialize_host(struct host *h, struct client *clients)
     if (!h->work) return 0;
     if (steer_draft_backend_runtime_create(h->loop, 2*n, 2*n + 2*CLIENTS,
                                           2*n*h->chunk, &h->backend_runtime).code) return 0;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls){
+        const struct steer_draft_host_worker_limits wl={1,4,65536,131072};
+        if(steer_draft_host_worker_create(h->loop,&wl,&h->tls_worker).code)return 0;
+        /* Fresh owner-local service, no previous registration. */
+        if(steer_draft_host_worker_on_drained(h->tls_worker,tls_worker_drained,h).code)abort();
+    }
+#endif
     (void)loop_signal(h->loop, SIGTERM, stop, h); (void)loop_signal(h->loop, SIGINT, stop, h);
     return 1;
 }
@@ -1413,10 +1505,16 @@ static void cleanup_host(struct host *h)
     h->current = NULL;
     unsigned pending = 0;
     for (i = 0; i < GENERATIONS; ++i) pending += !destroy_generation(&h->generations[i]);
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    pending+=h->tls_worker!=NULL; /* including bootstrap rejection before first binding */
+#endif
     if (pending && h->work) {
         h->stopping = 1; loop_timer_set(h->work, 0);
         (void)loop_run(h->loop);
     }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->tls_worker)abort(); /* never tear down a live borrowed owner loop */
+#endif
     loop_timer_free(h->work);
     if (h->resolver && steer_draft_resolver_destroy(h->resolver).code) abort();
     if (h->store && steer_prototype_store_close(h->store).code) abort();
@@ -1693,6 +1791,17 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
 #endif
     for (i = 0; i < config->stream_outbound_count; ++i) {
         const struct steer_prototype_stream_outbound *out=&config->stream_outbounds[i];
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+        if(h->socks_vpn.named_vless_tls){
+            if(inputs){
+                credentials[i].verified=inputs->verified;inputs->verified=NULL;
+                if(!credentials[i].verified)goto cleanup;
+            }else{
+                int rc=steer_prototype_prepare_verified(out,&credentials[i].verified);
+                if(rc){result=rc;goto cleanup;}
+            }
+        }
+#endif
         if (out->protocol==STEER_PROTOTYPE_VLESS&&!parse_uuid(getenv(out->uuid_ref+4),credentials[i].uuid))
             goto cleanup;
 #ifdef STEER_PROTOTYPE_SOCKS_OUTBOUND
@@ -1755,7 +1864,11 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
 #ifdef STEER_PROTOTYPE_WG_NETNS
     if(h->linked_wg&&h->wg_retire_error){result=503;goto cleanup;}
 #endif
-    for (i = 0; i < GENERATIONS; ++i) if (!h->generations[i].number) { g = &h->generations[i]; break; }
+    unsigned slots=GENERATIONS;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls)slots=VERIFIED_GENERATIONS;
+#endif
+    for (i = 0; i < slots; ++i) if (!h->generations[i].number) { g = &h->generations[i]; break; }
     if (!g) { result = 503; goto cleanup; }
     g->number = next; g->preparing = 1;
     g->host=h;
@@ -1806,7 +1919,7 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
     }
     if (!prepare_stream_routes(h, g, credentials)) { result = 503; goto cleanup; }
 #ifdef STEER_PROTOTYPE_HY2
-    if (h->client_limit == CLIENTS && !prepare_datagram_routes(h, g, credentials)) { result = 503; goto cleanup; }
+    if (admission_limit(h) == CLIENTS && !prepare_datagram_routes(h, g, credentials)) { result = 503; goto cleanup; }
 #endif
     for (i = 0; i < g->config->listener_count; ++i) {
         const struct steer_prototype_listener *spec = &g->config->listeners[i];
@@ -1864,6 +1977,9 @@ cleanup:
         (void)steer_hy2_profile_destroy(credentials[i].hy2_udp);
     }
     for(i=0;i<STEER_PROTOTYPE_MAX_LISTENERS;i++)qc_server_tls_release(contexts[i]);
+#endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    steer_draft_named_tls_discard(credentials[0].verified);
 #endif
     explicit_bzero(credentials, sizeof credentials);
     if (result != 200) for (i = 0; i < LISTENERS; ++i) if (prepared_state->created[i]) close_listener(h, &h->listeners[i]);
@@ -1959,7 +2075,7 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
     else snprintf(revision,sizeof revision,"%llu",(unsigned long long)(h->selected_document?h->selected_revision:h->current->number));
     int n = snprintf(out, capacity, "{\"prototype\":\"steer-linux-v1\",\"generation\":%llu,\"revision\":%s,\"runtimeReady\":%s,\"persistence\":%s,\"durability_uncertain\":%s,\"activeClients\":%u,\"tcpClientLimit\":%u,\"retainedGenerations\":%u,\"listeners\":[",
         (unsigned long long)h->current->number, revision,
-        ready?"true":"false",h->store ? "true" : "false", h->durability_uncertain ? "true" : "false", active_clients,h->client_limit,retained);
+        ready?"true":"false",h->store ? "true" : "false", h->durability_uncertain ? "true" : "false", active_clients,admission_limit(h),retained);
     if (n < 0 || (size_t)n >= capacity) return 0;
     used = (size_t)n;
     for (i = 0; i < LISTENERS; ++i) if (listener_bound(&h->listeners[i]) && h->listeners[i].active) {
@@ -1989,6 +2105,13 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
 #endif
 #ifdef STEER_PROTOTYPE_HY2
     hy2="true";hy2_udp=h->current&&h->current->datagrams?"true":"false";provider=",\"hysteria2\"";
+#endif
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h->socks_vpn.named_vless_tls){
+        n=snprintf(out+used,capacity-used,"],\"capabilities\":{\"spec_v3_profile\":\"named-vless-verified-tls-v1\","
+            "\"spec_v3_vless_tcp_verified_tls_outbound\":true,\"providers\":[\"socks\",\"vless\"]},\"drainingListeners\":[]}");
+        return n<0||(size_t)n>=capacity-used?0:used+(size_t)n;
+    }
 #endif
     if(h->experimental_durable_split){
         n=snprintf(out+used,capacity-used,"],\"selectedRevision\":%s",revision);
@@ -2522,6 +2645,11 @@ int steer_prototype_main(int argc, char **argv)
         }
 #endif
 #ifdef FULL_TCP_BUDGETS
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+        else if(!strcmp(argv[i],"--named-vless-verified-tls")&&!h.socks_vpn.named_vless_tls){
+            h.socks_vpn.named_vless_tls=1;i++;
+        }
+#endif
         else if(!strcmp(argv[i],"--hy2-outbound-tcp-flows") && i+1<argc && !h.hy2_tcp_limit){
             if(!strcmp(argv[i+1],"16"))h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
             else if(!strcmp(argv[i+1],"24"))h.hy2_tcp_limit=STEER_HY2_EXPANDED_TCP_FLOWS;
@@ -2550,6 +2678,12 @@ int steer_prototype_main(int argc, char **argv)
 #endif
         else return 2;
     }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    if(h.socks_vpn.named_vless_tls){
+        struct rlimit lim;
+        if(argc!=6 || getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<TCP_FD_RESERVE)return 2;
+    }
+#endif
     if(h.experimental_durable_split&&!state_dir)return 2;
 #ifdef STEER_PROTOTYPE_HY2
     if(h.hy2_tcp_limit&&(h.client_limit||linked_wg||inbound_validate||inbound_runtime))return 2;
@@ -2589,6 +2723,10 @@ int steer_prototype_main(int argc, char **argv)
 #endif
     }
     if (!initialize_host(&h, clients)) goto cleanup;
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+    /* VLESS carries the target address. Its own numeric peer needs no DNS. */
+    if(!h.socks_vpn.named_vless_tls)
+#endif
     if (steer_draft_resolver_create(h.loop, 2, 64, NULL, NULL, &h.resolver).code) goto cleanup;
     if (state_dir) {
         if (steer_prototype_store_open(state_dir, &h.store).code) goto cleanup;

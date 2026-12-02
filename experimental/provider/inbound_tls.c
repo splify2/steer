@@ -27,6 +27,12 @@ fail:
     if(data) { erase(data,(size_t)st.st_size);free(data); }
     close(fd);return -1;
 }
+#ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
+int steer_draft_tls_ca_load(const char *path,uint8_t **out,size_t *length) {
+    *out=NULL;*length=0;
+    return path && path[0]=='/' ? read_file(path,65536,out,length) : -1;
+}
+#endif
 void steer_draft_tls_material_clear(struct steer_draft_tls_material *m) {
     if(!m)return;
     if(m->private_key) { erase(m->private_key,m->private_key_length);free(m->private_key); }
