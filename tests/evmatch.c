@@ -59,7 +59,7 @@ static int run_child(void (*fn)(int), int arg) {
     for (;;) {
         int status = 0;
         pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) return 0;
+        if (w == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
         if (time(NULL) >= deadline) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
@@ -97,19 +97,22 @@ static void child_bad_closed(int wfd) {
 
 /* ---- сценарий 3: труба открыта по-настоящему — запись и разбор дают то же событие */
 
+static const char why_text[] = "сервер \"замолчал\" — é🚀";
+/* Невалидный старт, продолжение, overlong, UTF-8 суррогата, > U+10FFFF,
+ * разрыв перед валидной буквой и оборванный в конце четырёхбайтовый знак. */
+static const char mixed[] = "\n\\\x7f\xff\x80\xc0\xaf\xe0\x9f\x80\xed\xa0\x80"
+                            "\xf4\x90\x80\x80\xe2" "я" "\xf0\x9f\x9a";
 static void child_roundtrip(int wfd) {
     char envbuf[16];
     snprintf(envbuf, sizeof envbuf, "%d", wfd);
     setenv("STEER_EVENT_FD", envbuf, 1);
-    /* Кавычка и байт вне ASCII в одной строке: жду экранирования и того, и другого, а не
-     * только удобного случая из пары «\\» да «латиница». */
-    evline_emit("down", "why", EVLINE_STR, "сервер \"замолчал\" — совсем",
-                 "n", EVLINE_INT, 3L, (const char *)NULL);
+    evline_emit("down", "why", EVLINE_STR, why_text,
+                "байты", EVLINE_STR, mixed, "n", EVLINE_INT, 3L, (const char *)NULL);
 }
 
 /* ---- сценарий 5: длинное событие (список узлов пула) — выше прежних 480 байт, до PIPE_BUF */
 
-static char g_nodes[8192];
+static char g_nodes[EVLINE_LINE_MAX + 1];
 static void child_long(int wfd) {
     char envbuf[16];
     snprintf(envbuf, sizeof envbuf, "%d", wfd);
@@ -171,32 +174,39 @@ int main(void) {
     {
         int p[2];
         if (pipe(p) != 0) { perror("pipe"); return 1; }
-        run_child(child_roundtrip, p[1]);
+        check("потомок записал событие", 0, run_child(child_roundtrip, p[1]));
         char buf[512];
         size_t n = drain(p[0], buf, sizeof buf);
         check("событие с трубой ушло", 1, n > 0 ? 1 : 0);
 
-        /* Сама строка на проводе экранирует и кавычку, и байт вне ASCII — это то, что
-         * jsonw_str_ascii обязана сделать, и то, ради чего evline_emit зовёт именно её. */
-        int has_escaped_quote = strstr(buf, "\\\"") != NULL;
-        int has_u00 = strstr(buf, "\\u00") != NULL;
-        check("why: кавычка экранирована (\\\")", 1, has_escaped_quote);
-        check("why: байт вне ASCII экранирован (\\u00XX)", 1, has_u00);
-        check("строка кончается переводом строки", 1, n > 0 && buf[n - 1] == '\n' ? 1 : 0);
+        /* Одного roundtrip недостаточно: свой читатель обращал побайтовое \u00xx,
+         * а в обычном JSON те же escape означают отдельные кодовые точки. */
+        check_str("на проводе — текст UTF-8, негодные байты экранированы по одному",
+                  "{\"ev\":\"down\",\"why\":\"сервер \\\"замолчал\\\" — é🚀\","
+                  "\"байты\":\"\\u000a\\\\\\u007f\\u00ff\\u0080\\u00c0\\u00af\\u00e0\\u009f\\u0080"
+                  "\\u00ed\\u00a0\\u0080\\u00f4\\u0090\\u0080\\u0080\\u00e2я\\u00f0\\u009f\\u009a\","
+                  "\"n\":3}\n", buf);
 
         struct evline e;
         char *nl = strchr(buf, '\n');
         if (nl) *nl = 0;
         int rc = evline_parse(buf, &e);
         check("evline_parse разобрал строку", 0, rc);
-        check_str("ev — \"down\"", "down", e.ev);
+        check_str("ev — \"down\"", "down", e.ev ? e.ev : "(нет)");
         const char *why = evline_str(&e, "why");
         check_str("why дошёл ПОБАЙТОВО, кавычка и не-ASCII восстановлены",
-                   "сервер \"замолчал\" — совсем", why ? why : "(нет поля)");
+                  why_text, why ? why : "(нет поля)");
+        const char *bytes = evline_str(&e, "байты");
+        check_str("включая некорректные байты и оборванный хвост", mixed, bytes ? bytes : "(нет)");
         long nval = -1;
         int has_n = evline_int(&e, "n", &nval);
         check("поле n нашлось", 1, has_n);
         check("поле n — число 3", 3, nval);
+        evline_free(&e);
+        check("событие старого писателя разобрано", 0,
+              evline_parse("{\"ev\":\"down\",\"why\":\"\\u00d1\\u0081\\u00ff\"}", &e));
+        why = evline_str(&e, "why");
+        check_str("старые \\u00xx по-прежнему байты", "с\xff", why ? why : "(нет)");
         evline_free(&e);
         close(p[0]); close(p[1]);
     }
@@ -251,7 +261,7 @@ int main(void) {
         size_t o = 0;
         for (int i = 1; i <= 1000 && o < 3500; i++) o += (size_t)snprintf(g_nodes + o, sizeof g_nodes - o, "%s%d", i > 1 ? "," : "", i);
         run_child(child_long, p[1]);
-        static char buf[8192];
+        static char buf[EVLINE_LINE_MAX + 2];
         size_t n = drain(p[0], buf, sizeof buf);
         check("событие в 3 КиБ ушло целиком (прежний предел 480)", 1, n > 3000 ? 1 : 0);
         if (n) buf[n - 1] = 0;
@@ -260,11 +270,18 @@ int main(void) {
         const char *nodes = evline_str(&e, "nodes");
         check_str("список узлов дошёл без обрезки", g_nodes, nodes ? nodes : "(нет)");
         evline_free(&e);
-        /* больше PIPE_BUF — теряется целиком, обрубка в трубе нет */
-        memset(g_nodes, '7', 4500); g_nodes[4500] = 0;
-        run_child(child_long, p[1]);
+        /* Граница по длине на проводе, включая экранирование байта и конечный \n. */
+        size_t pad = EVLINE_LINE_MAX - (sizeof("{\"ev\":\"active\",\"nodes\":\"🚀\\u00ff\"}\n") - 1);
+        memset(g_nodes, '7', pad);
+        strcpy(g_nodes + pad, "🚀\xff");
+        check("потомок вернулся на границе", 0, run_child(child_long, p[1]));
         n = drain(p[0], buf, sizeof buf);
-        check("событие длиннее PIPE_BUF в трубу не попало", 0, (long)n);
+        check("ровно PIPE_BUF — вся строка с переводом строки", EVLINE_LINE_MAX, (long)n);
+        check("хвост цел", 1, n && strstr(buf, "🚀\\u00ff\"}\n") != NULL);
+        strcat(g_nodes, "7");
+        check("потомок вернулся при переполнении", 0, run_child(child_long, p[1]));
+        n = drain(p[0], buf, sizeof buf);
+        check("PIPE_BUF+1 — ни одного байта в трубе", 0, (long)n);
         close(p[0]); close(p[1]);
     }
 

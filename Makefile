@@ -907,7 +907,7 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # Формат событий помощников (src/lib/evline.h): запись в трубу, разбор обратно, выключенность
 # без STEER_EVENT_FD, неблокирующая потеря на полной трубе, экранирование why. Каждый сценарий —
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
-$(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/jsonw.c src/lib/jsonw.h
+$(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
 
@@ -1017,3 +1017,13 @@ dns-late-upstream-test: all
 	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_late_upstream_test.py --binary "$(abspath $(BUILD)/steer)"'
 dns-tcpc-cost-test: all
 	sh tests/dns-tcpc-cost.sh "$(abspath $(BUILD)/steerd)"
+
+.PHONY: watch-confirm-test supervisor-events-test
+test: watch-confirm-test
+watch-confirm-test: $(BUILD)/watchconfirmmatch
+	@$(BUILD)/watchconfirmmatch
+$(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
+	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+supervisor-events-test: all $(BUILD)/pkhooks
+	STEER=$(BUILD)/steer sh tests/supdmatch.sh

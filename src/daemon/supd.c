@@ -115,6 +115,7 @@
 #include "platform.h"
 #include "spec.h"
 #include "evline.h"
+#include "utf8text.h"
 #include "plugin.h"
 #include "tabfmt.h"
 #include "daemon.h"
@@ -203,10 +204,13 @@ static struct helper *by_fd(struct supd *s, int fd) {
 static void why_set(struct helper_state *st, const char *code, const char *args, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
 static void why_set(struct helper_state *st, const char *code, const char *args, const char *fmt, ...) {
+    /* Look ahead by one complete UTF-8 scalar beyond the destination. */
+    char text[sizeof st->why + 4];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(st->why, sizeof(st->why), fmt, ap);
+    int n = vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    utf8_text_copy(st->why, sizeof st->why, n < 0 ? "" : text);
     snprintf(st->why_code, sizeof(st->why_code), "%s", code ? code : "");
     snprintf(st->why_args, sizeof(st->why_args), "%s", args ? args : "");
 }
@@ -540,6 +544,13 @@ static void ev_line(struct supd *s, struct helper *h, const char *line) {
     ev_dispatch(s, h, &e);
     evline_free(&e);
 }
+
+#ifdef STEER_WATCH_FIXTURE
+void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
+    struct supd s = { .d = d };
+    ev_line(&s, h, line);
+}
+#endif
 
 /* Дочитать трубу помощника. 1 — открыта, 0 — конец (закрыта здесь же). */
 static int ev_drain(struct supd *s, struct helper *h) {
@@ -1786,7 +1797,7 @@ static int probe_mem(const char *out, struct probe_status *ps) {
         ps->why[0] = '\0';
         if (ps->state == PROBE_LOST) {
             ps->since = h->st.since;
-            snprintf(ps->why, sizeof(ps->why), "%.*s", (int)sizeof(ps->why) - 1, h->st.why);
+            utf8_text_copy(ps->why, sizeof ps->why, h->st.why);
         }
         return 0;
     }
