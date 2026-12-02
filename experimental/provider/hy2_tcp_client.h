@@ -6,7 +6,8 @@
 #include <sys/types.h>
 
 struct steer_hy2_profile;
-enum { STEER_HY2_DEFAULT_FLOWS = 16, STEER_HY2_EXPANDED_TCP_FLOWS = 24 };
+enum { STEER_HY2_DEFAULT_FLOWS = 16, STEER_HY2_EXPANDED_TCP_FLOWS = 24,
+       STEER_HY2_MAX_TCP_FLOWS = 32 };
 struct steer_hy2_tcp;
 enum steer_hy2_state {
     STEER_HY2_OPENING, STEER_HY2_READY, STEER_HY2_FINISHED,

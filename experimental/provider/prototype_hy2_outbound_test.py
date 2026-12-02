@@ -107,15 +107,36 @@ def peer_echo_sockets(pid, target):
     return connections
 
 
-def core_pid(path):
+def closed_status(path):
+    """Wait for the server to close the sampling connection before counting its fds."""
     with socket.socket(socket.AF_UNIX) as ctl:
         ctl.settimeout(3)
         ctl.connect(str(path))
         pid, _, _ = struct.unpack("3i", ctl.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         ctl.sendall(b"STATUS\n")
-        while ctl.recv(8192):  # sample idle after the core closes this control fd
+        data = bytearray()
+        while chunk := ctl.recv(8192):
+            data.extend(chunk)
+            assert len(data) <= 1024 * 1024
+        header, body = data.split(b"\n", 1)
+        assert header == b"OK " + str(len(body)).encode(), header
+        return pid, json.loads(body)
+
+
+def core_pid(path):
+    return closed_status(path)[0]
+
+
+def rejected(socks, target, total):
+    if total < 32:  # per-outbound limit; the frontend can still accept the greeting
+        with flow(socks, target, code=1):
+            return
+    with connect(socks) as sock:
+        try:
+            sock.sendall(b"\x05\x01\x00")
+            assert sock.recv(1) == b"", "full relay admitted a greeting"
+        except ConnectionResetError:
             pass
-        return pid
 
 
 def capacity(path, socks, echo, oracle_pid, n):
@@ -125,8 +146,9 @@ def capacity(path, socks, echo, oracle_pid, n):
     def settled(clients, accepted, fd=None):
         until = time.monotonic() + 5
         while True:
-            code, status = control(path, "STATUS")
-            assert code == 200 and status["capabilities"]["spec_v3_hysteria2_tcp_outbound"]
+            status_pid, status = closed_status(path)
+            assert status_pid == pid and status["capabilities"]["spec_v3_hysteria2_tcp_outbound"]
+            assert status["tcpClientLimit"] == 32
             limit = status.get("hy2TcpFlowsPerOutbound")
             assert type(limit) is int and limit == n, f"STATUS.hy2TcpFlowsPerOutbound: {limit!r}, expected {n}"
             assert status["generation"] == status["retainedGenerations"] == 1
@@ -154,8 +176,7 @@ def capacity(path, socks, echo, oracle_pid, n):
         held = [admitted(i) for i in range(n)]
         original_sockets, peak = settled(n, n)
         assert peak["fd"] > idle["fd"]
-        with flow(socks, target, code=1):  # numeric echo would be reachable via direct
-            pass
+        rejected(socks, target, n)
         sockets, _ = settled(n, n)
         assert sockets == original_sockets, "rejection disturbed an admitted flow"
 
@@ -182,38 +203,68 @@ def apply(path, doc, rev):
 
 
 def capacity_after_apply(path, socks, echo, oracle_pid, doc, n, idle_fd):
-    """Keep an old QUIC flow usable while the new generation fills its own budget."""
+    """Apply at saturation, change the route, then reclaim slots without moving old TCP."""
     pid, target = core_pid(path), echo.server_address[1]
     accepted = count(echo)
+    other = doc["inbounds"]["direct"]["listen"]["port"]
+    revised = copy.deepcopy(doc)
+    revised["routing"] = {"default": "deny", "rules": [
+        {"name": "new-hy2", "match": {"inbound": ["direct"]}, "outbound": "hy"}]}
 
     def wait_state(live, generations):
         end = time.monotonic() + 5
         while True:
-            code, st = control(path, "STATUS")
-            assert code == 200 and st["generation"] == 2 and st["hy2TcpFlowsPerOutbound"] == n
+            status_pid, st = closed_status(path)
+            assert status_pid == pid and st["generation"] == 2 and st["hy2TcpFlowsPerOutbound"] == n
+            assert st["tcpClientLimit"] == 32
             seen = (st["activeClients"], st["retainedGenerations"], len(peer_echo_sockets(oracle_pid, target)))
-            if seen == (live, generations, live) and (live or proc_stats(pid)["fd"] == idle_fd):
-                return
+            stats = proc_stats(pid)
+            if seen == (live, generations, live) and (live or stats["fd"] == idle_fd):
+                return stats
             assert time.monotonic() < end, (seen, live, generations, proc_stats(pid))
             time.sleep(.02)
 
     with contextlib.ExitStack() as peers:
-        with flow(socks, target) as old:
-            roundtrip(old, b"before apply")
-            apply(path, doc, 1)
-            new = [peers.enter_context(flow(socks, target)) for _ in range(n)]
-            wait_state(n + 1, 2)
-            with flow(socks, target, code=1):
-                pass
-            assert count(echo) == accepted + 1 + n
-            roundtrip(old, b"after new generation is full")
-            old.shutdown(socket.SHUT_WR)
-            assert old.recv(1) == b""
-        wait_state(n, 1)
+        with contextlib.ExitStack() as previous:
+            held = [previous.enter_context(flow(socks, target)) for _ in range(n)]
+            for i, old in enumerate(held):
+                roundtrip(old, f"before apply:{i}".encode())
+            identities = peer_echo_sockets(oracle_pid, target)
+            assert len(identities) == n
+            apply(path, revised, 1)
+            pinned = wait_state(n, 2)
+            for i, old in enumerate(held):
+                roundtrip(old, f"old route after apply:{i}".encode())
+            assert peer_echo_sockets(oracle_pid, target) == identities
+            if n == 32:
+                rejected(other, target, n)
+            for old in held[1:]:
+                old.shutdown(socket.SHUT_WR)
+                assert old.recv(1) == b""
+                old.close()
+            wait_state(1, 2)
+            with flow(socks, target, code=2):
+                pass  # new connection on the original listener is blocked by revision 2
+            room = min(n, 31)  # old + new share 32 frontend slots
+            new = [peers.enter_context(flow(other, target)) for _ in range(room)]
+            wait_state(room + 1, 2)
+            before = peer_echo_sockets(oracle_pid, target)
+            rejected(other, target, room + 1)
+            assert count(echo) == accepted + n + room
+            assert peer_echo_sockets(oracle_pid, target) == before
+            roundtrip(held[0], b"after new generation is full")
+            held[0].shutdown(socket.SHUT_WR)
+            assert held[0].recv(1) == b""
+        wait_state(room, 1)
+        if room < n:
+            new.append(peers.enter_context(flow(other, target)))
+            wait_state(n, 1)
         for i, sock in enumerate(new):
             roundtrip(sock, f"new generation:{i}".encode())
     wait_state(0, 1)
-    return {"old_survivors": 1, "new_flows": n, "release_fd": idle_fd}
+    assert count(echo) == accepted + 2*n
+    return {"old_survivors": n, "new_while_one_old": room, "new_flows": n,
+            "pinned": pinned, "release_fd": idle_fd}
 
 
 def blocked_ca(binary, directory, staged, rotated, env, target, socks):
@@ -291,10 +342,10 @@ def run(args, echo, directory):
         staged["routing"]["rules"].append({"name": "via-hy2", "match": {"inbound": ["via"]},
                                             "outbound": "hy"})
         if args.capacity:
-            extra = ("--hy2-outbound-tcp-flows", "24") if args.capacity == 24 else ()
+            extra = ("--hy2-outbound-tcp-flows", str(args.capacity)) if args.capacity != 16 else ()
             with core(args.core, directory, staged, extra_env=env, extra_args=extra) as path:
                 result = capacity(path, socks, echo, oracle_pid, args.capacity)
-                if args.capacity == 24:
+                if args.capacity > 16:
                     result["after_apply"] = capacity_after_apply(
                         path, socks, echo, oracle_pid, staged, args.capacity, result["idle"]["fd"])
                 return result
@@ -419,8 +470,8 @@ if __name__ == "__main__":
     upstream = parser.add_mutually_exclusive_group(required=True)
     upstream.add_argument("--server", help="Go lab server built from tests/hy2_outbound_oracle.go")
     upstream.add_argument("--hysteria-cli", help="independent upstream hysteria CLI (capacity only)")
-    parser.add_argument("--capacity", nargs="?", const=16, type=int, choices=(16, 24),
-                        help="only run the capacity regression (loopback netns): default 16, or opt in to 24")
+    parser.add_argument("--capacity", nargs="?", const=16, type=int, choices=(16, 24, 32),
+                        help="run the capacity regression (loopback netns): default 16, opt in to 24 or 32")
     parser.add_argument("--minimal", help="non-HY2 core or Nano binary")
     parser.add_argument("--fault-core", help="optional steer-prototype-hy2-fault with a CA read barrier")
     parser.add_argument("--drain-wait", type=float, default=35)

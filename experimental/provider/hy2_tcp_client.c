@@ -136,7 +136,8 @@ int steer_hy2_profile_prepare(uint64_t generation,const char *upstream,uint16_t 
 
 int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *p,unsigned limit) {
     if(!p||p->live||p->retired||
-       (limit!=STEER_HY2_DEFAULT_FLOWS&&limit!=STEER_HY2_EXPANDED_TCP_FLOWS))return -1;
+       (limit!=STEER_HY2_DEFAULT_FLOWS&&limit!=STEER_HY2_EXPANDED_TCP_FLOWS&&
+        limit!=STEER_HY2_MAX_TCP_FLOWS))return -1;
     p->tcp_limit=limit;
     return 0;
 }

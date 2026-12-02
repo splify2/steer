@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixed-target HY2 UDP client against a separate upstream server; loopback only."""
 import argparse
+from contextlib import closing
 import os
 from pathlib import Path
 import socket
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 
+from hy2_adapter_test import Echo
 from hy2_tcp_client_test import certificate
 
 
@@ -34,9 +36,13 @@ def main():
     parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--server", required=True, type=Path,
                         help="independent upstream hysteria CLI")
+    parser.add_argument("--quota", type=int, choices=(16, 24, 32),
+                        help="only check mixed admission on one real profile at this TCP limit")
     args = parser.parse_args()
+    if args.quota and (not __debug__ or socket.if_nameindex() != [(1, "lo")]):
+        parser.error("--quota requires assertions enabled and a loopback-only netns")
     client, server = args.client.resolve(strict=True), args.server.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="hy2-udp-out-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hy2-udp-out-") as tmp:
         root = Path(tmp)
         ca, _, cert, key = certificate(root)
         token = "temporary-loopback-fixture"
@@ -59,13 +65,20 @@ def main():
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 got = []
 
+                stop = threading.Event()
+
                 def receive():
-                    try:
-                        data, address = receiver.recvfrom(2048)
+                    while not stop.is_set():
+                        try:
+                            data, address = receiver.recvfrom(2048)
+                        except socket.timeout:
+                            if args.quota:
+                                continue
+                            return
                         got.append((data, address, owned_udp(peer.pid, address[1])))
                         receiver.sendto(data, address)
-                    except socket.timeout:
-                        pass
+                        if not args.quota:
+                            return
 
                 t = threading.Thread(target=receive)
                 try:
@@ -73,7 +86,18 @@ def main():
                     while not owned_udp(peer.pid, port):
                         assert peer.poll() is None and time.monotonic() < end, "upstream readiness"
                         time.sleep(.02)
+                    if args.quota:
+                        receiver.settimeout(.1)
                     t.start()
+                    if args.quota:
+                        with closing(Echo()) as tcp:
+                            subprocess.run([str(client), str(port), str(ca), str(target), "quota",
+                                            str(tcp.listener.getsockname()[1]), str(args.quota)],
+                                           env=env, check=True, timeout=25)
+                            assert tcp.count() == args.quota - 14, "unexpected number of TCP accepts"
+                        assert got and all(owned for _, _, owned in got), "UDP sender not owned by upstream"
+                        print(f"PASS oracle: {tcp.count()} TCP accepts; {len(got)} upstream-owned UDP echoes")
+                        return
                     mode = "no-udp" if disabled else "success"
                     subprocess.run([str(client), str(port), str(ca), str(receiver.getsockname()[1]), mode],
                                    env=dict(env, STEER_TEST_UDP_TARGET=target_text), check=True, timeout=10)
@@ -89,11 +113,14 @@ def main():
                         assert not t.is_alive() and not got, "disabled UDP reached destination"
                         print("PASS UDP negotiation refusal without target traffic")
                 finally:
+                    stop.set()
                     peer.terminate()
                     peer.wait(timeout=5)
                     if t.is_alive():
                         t.join(6)
             run(False)
+            if args.quota:
+                return
             run(True)
             with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as echo6:
                 echo6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)

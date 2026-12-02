@@ -274,7 +274,7 @@ if __name__ == '__main__':
     parser.add_argument('--core', required=True)
     parser.add_argument('--hysteria-cli', required=True)
     parser.add_argument('--terminal-peer', required=True)
-    parser.add_argument('--capacity', type=int, choices=(16, 24), default=16)
+    parser.add_argument('--capacity', type=int, choices=(16, 24, 32), default=16)
     args = parser.parse_args()
     if not __debug__ or socket.if_nameindex() != [(1, 'lo')]:
         parser.error('run with assertions in a loopback-only netns')

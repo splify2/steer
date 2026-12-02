@@ -75,6 +75,9 @@
 #define CAPACITY 16384
 #define DIRECT_CHUNK 4096 /* expanded direct: one in-flight slice per direction */
 #define TCP_FD_RESERVE 128 /* control, listeners, generations and transient opens */
+#ifdef FULL_TCP_BUDGETS
+_Static_assert(STEER_HY2_MAX_TCP_FLOWS == CLIENTS, "HY2 must fit the shared relay slots");
+#endif
 #define GENERATIONS 8
 #define LISTENERS 32 /* 16 published plus 16 transactionally prepared */
 #define HY2_DRAIN_MS 30000u /* host-owned monotonic retirement policy */
@@ -2522,6 +2525,7 @@ int steer_prototype_main(int argc, char **argv)
         else if(!strcmp(argv[i],"--hy2-outbound-tcp-flows") && i+1<argc && !h.hy2_tcp_limit){
             if(!strcmp(argv[i+1],"16"))h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
             else if(!strcmp(argv[i+1],"24"))h.hy2_tcp_limit=STEER_HY2_EXPANDED_TCP_FLOWS;
+            else if(!strcmp(argv[i+1],"32"))h.hy2_tcp_limit=STEER_HY2_MAX_TCP_FLOWS;
             else return 2;
             i+=2;
         }
@@ -2552,11 +2556,12 @@ int steer_prototype_main(int argc, char **argv)
 #endif
     if(h.client_limit&&(linked_wg||inbound_validate||inbound_runtime))return 2;
 #ifdef FULL_TCP_BUDGETS
-    if(h.client_limit){
+    if(h.client_limit || h.hy2_tcp_limit==STEER_HY2_MAX_TCP_FLOWS){
         struct rlimit lim;
-        unsigned need=2*h.client_limit + TCP_FD_RESERVE;
+        unsigned need=2*(h.client_limit ? h.client_limit : CLIENTS) + TCP_FD_RESERVE;
         if(getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<need){
             fprintf(stderr,"%s requires soft NOFILE >= %u\n",
+                !h.client_limit ? "--hy2-outbound-tcp-flows" :
                 h.vless_only ? "--vless-outbound-tcp-flows" : "--direct-tcp-clients",need);
             return 2;
         }

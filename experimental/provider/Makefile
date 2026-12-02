@@ -218,6 +218,15 @@ named-hy2-terminal-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
 	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_hy2_terminal_test.py \
 	    --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --terminal-peer "$(abspath $(word 2,$^))"'
+.PHONY: named-hy2-capacity-test
+named-hy2-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/hy2-udp-client-test
+	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	@set -e; for n in 16 24 32; do \
+	    unshare -n sh -ec 'ip link set lo up; ulimit -n 192; $(PYTHON) -B prototype_hy2_outbound_test.py \
+	        --core "$$1" --hysteria-cli "$$2" --capacity "$$3"; exec $(PYTHON) -B hy2_udp_client_test.py \
+	        --client "$$4" --server "$$2" --quota "$$3"' sh "$(abspath $<)" "$(abspath $(HY2_SERVER))" "$$n" \
+	        "$(abspath $(word 2,$^))"; \
+	done
 .PHONY: named-vless-capacity-test
 named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns
 	@test -x "$(XRAY)" -a -x "$(NANO_BIN)" || { echo 'set XRAY and NANO_BIN to local binaries' >&2; exit 2; }

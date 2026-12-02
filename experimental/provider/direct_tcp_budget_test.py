@@ -342,12 +342,19 @@ def negative(full, nano, tmp):
     direct = ["--direct-tcp-clients", "100"]
     cases = [(nano, [hy, "24"]), (full, [hy]), (full, [hy, "0"]), (full, [hy, "25"]),
              (full, [hy, "24", hy, "16"]), (full, [hy, "24", *direct]),
-             (full, [*direct, hy, "24"]), (full, [hy, "24", "--allow-wg-stream-netns"])]
+             (full, [*direct, hy, "24"]), (full, [hy, "24", "--allow-wg-stream-netns"]),
+             (nano, [hy, "32"]), (full, [hy, "33"]), (full, [hy, "32", hy, "32"]),
+             (full, [hy, "32", "--vless-outbound-tcp-flows", "48"]),
+             (full, [*direct, hy, "32"]), (full, [hy, "32", "--allow-wg-stream-netns"])]
     for binary, args in cases:
         r = subprocess.run([binary, "--config", str(cfg), "--control", tmp+"/ctl", *args],
                            capture_output=True, timeout=5)
         assert r.returncode == 2 and not r.stdout, (binary, args, r)
     print(json.dumps(dict(rejected_hy2_budget_cases=len(cases))), flush=True)
+    r = subprocess.run([full, "--config", str(cfg), "--control", tmp+"/ctl", hy, "32"],
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (191, 191)),
+                       capture_output=True, timeout=5)
+    assert r.returncode == 2 and not r.stdout and b"soft NOFILE >= 192" in r.stderr, r
 
 
 def main(full, nano):
