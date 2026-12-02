@@ -150,7 +150,16 @@ int run_quiet(const char *const argv[]) {
 #include "vldial.h"
 #include "vless_proto.h"
 #include "client.h"
+/* Fault injection only in the calling thread, only for pool.c. */
+static _Thread_local int pool_fail_at;
+static int pool_oom(void) { return pool_fail_at > 0 && --pool_fail_at == 0; }
+static void *pool_test_malloc(size_t n) { return pool_oom() ? NULL : malloc(n); }
+static void *pool_test_calloc(size_t n, size_t s) { return pool_oom() ? NULL : calloc(n, s); }
+#define malloc pool_test_malloc
+#define calloc pool_test_calloc
 #include "../src/tunnel/pool.c"
+#undef malloc
+#undef calloc
 
 /* ---- подменённое соединение с узлом -------------------------------------------- */
 
@@ -2500,6 +2509,166 @@ static void t_pool_refill(void) {
     check(!ids, "два живых слота на одном узле не бывают");
 }
 
+/* A dead slot, not the health-check or startup race. The old probe fails at its
+ * real timeout on baseline; if refill returns first we release it with a LATE
+ * success. No sleep/poll to guess whether a detached probe has finished. */
+static pthread_mutex_t refill_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t refill_cv = PTHREAD_COND_INITIALIZER;
+static struct {
+    int calls[3], ok[3], slow, release, done, move, take;
+    uint64_t start[3];
+} trace;
+
+static int refill_probe(const void *p, int timeout, char *why, size_t n) {
+    int id = (int)((const struct fnode *)p - g_fn);
+    pthread_mutex_lock(&refill_mu);
+    trace.calls[id]++;
+    trace.start[id] = pl_now_ms();
+    int ok = g_fn[id].alive;
+    if (trace.slow && id == 1) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += timeout;
+        while (!trace.release && !pthread_cond_timedwait(&refill_cv, &refill_mu, &until)) {}
+        ok = trace.release;
+        trace.done = 1;
+        pthread_cond_broadcast(&refill_cv);
+    }
+    if (trace.move && id == 0) pl_lat_rebalance(); /* changed slot before probe result */
+    if (trace.take && id == 1) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[1].node = 1;                   /* another slot took the winner */
+        g_pl.slot[1].up = 1;
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    trace.ok[id] += ok;
+    pthread_mutex_unlock(&refill_mu);
+    if (!ok) snprintf(why, n, "no reply from %d", id);
+    return ok ? 0 : -1;
+}
+
+static const struct pool_proto refill_proto = { .ops = &f_ops, .probe = refill_probe, .name = f_name };
+
+static void t_pool_dead_recovery(void) {
+    for (int i = 0; i < 3; i++) g_fn[i].alive = 0;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    struct pl_slot *sl = g_pl.slot;
+    struct pl_sess tail, old, fresh;
+    pl_bind(&tail, 0);                          /* healthy connection on 0, before a latency move */
+    g_pl.lat[0] = 100; g_pl.lat[1] = 1;
+    pl_lat_rebalance();
+    pl_bind(&old, 0);
+    pl_check(0);
+    pl_check(0);                                /* death + no spare in the immediate (own=0) round */
+    unsigned gen = sl->gen, deaths = g_pl.deaths;
+    check(!sl->up && sl->node == 1 && old.gen + 1 == gen && pl_stale(NULL, &old),
+          "refill: прежний узел уже мёртв, его поколение уже сброшено");
+
+    memset(&trace, 0, sizeof trace);
+    g_pl.cf.proto = &refill_proto;
+    g_pl.cf.sel_n = 1;                          /* [0]: prev=1 needs an EXTRA place */
+    trace.slow = 1;
+    g_fn[0].alive = 1;
+    sl->unproven = PL_UNPROVEN;
+    uint64_t begin = pl_now_ms();
+    int rc = pl_refill(0, 1);
+    uint64_t elapsed = pl_now_ms() - begin;
+    pthread_mutex_lock(&refill_mu);
+    printf("dead-refill: return_ms=%llu prev_start_ms=%lld spare_start_ms=%lld "
+           "spare_ok=%d prev_done_at_return=%d node=%d\n", (unsigned long long)elapsed,
+           (long long)(trace.start[1] - begin), (long long)(trace.start[0] - begin),
+           trace.ok[0], trace.done, sl->node);
+    check(rc && sl->up && sl->node == 0 && trace.calls[0] == 1 && trace.ok[0] == 1,
+          "refill: запасной проверен успешно, слот на нём");
+    check(trace.calls[1] == 1 && !trace.done && trace.start[0] >= trace.start[1] &&
+          trace.start[0] >= begin + POOL_RACE_STAGGER_MS,
+          "refill: запасной стартовал со stagger и выбран до конца медленной проверки прежнего");
+    trace.release = 1;
+    pthread_cond_broadcast(&refill_cv);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += PL_TIMEOUT_S;
+    while (!trace.done && !pthread_cond_timedwait(&refill_cv, &refill_mu, &until)) {}
+    if (!trace.done) { check(0, "refill fixture: прежняя проба не завершилась"); abort(); }
+    pthread_mutex_unlock(&refill_mu);
+    pl_bind(&fresh, 0);
+    check(sl->gen == gen + 1 && !sl->unproven && sl->retry == PL_RETRY_S && g_pl.deaths == deaths &&
+          pl_stale(NULL, &old) && !pl_stale(NULL, &tail) && !pl_stale(NULL, &fresh) &&
+          pl_match(NULL, &fresh, &tail) == -1 && pl_match(NULL, &fresh, &fresh) == 1,
+          "refill: новое поколение, запасные не перепутаны, хвост живого узла не в сброс");
+
+    static const int dup[] = { 1, 0, 0, 1 };
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    sl = g_pl.slot;
+    sl->up = 0;
+    g_pl.cf.sel = dup; g_pl.cf.sel_n = 4;
+    g_pl.cf.proto = &refill_proto;
+    memset(&trace, 0, sizeof trace);
+    g_fn[0].alive = 0;
+    begin = pl_now_ms();
+    check(!pl_refill(0, 1) && !sl->up && !sl->gen && sl->retry == PL_RETRY_S * 2 &&
+          sl->due >= begin + PL_RETRY_S * 1000 && !g_pl.said_up,
+          "refill: никто не ответил — без up и смены поколения, с backoff");
+    check(trace.calls[0] == 1 && trace.calls[1] == 1, "refill: каждый id проверен один раз");
+    sl->unproven = PL_UNPROVEN;
+    g_fn[0].alive = g_fn[1].alive = 1;
+    memset(&trace, 0, sizeof trace);
+    check(pl_refill(0, 1) && sl->up && sl->node == 0 && trace.ok[0] == 1 && !trace.calls[1] &&
+          !sl->gen && sl->unproven == PL_UNPROVEN && sl->retry == PL_RETRY_S * 2,
+          "refill: прежний ожил быстро — без старта запасного, сброса unproven, retry или gen");
+    sl->up = 0;
+    g_pl.cf.sel_n = 0;                         /* named first need not occur in sel */
+    memset(&trace, 0, sizeof trace);
+    rc = pl_refill(0, 1);
+    check(rc && sl->up && trace.ok[0] == 1 && !sl->gen && sl->retry == PL_RETRY_S * 2,
+          "refill: единственный прежний (даже вне sel) — только по успешной пробе");
+
+    /* Fail successive allocations: candidate list, membership map, race context,
+     * race's private ids. On list OOM the caller can still try prev in place;
+     * a race that could not start is not a successful health check. */
+    g_pl.cf.sel = g_sel; g_pl.cf.sel_n = 2;
+    for (int fault = 1; fault <= 4; fault++) {
+        sl->up = 0;
+        g_fn[0].alive = fault <= 2;
+        memset(&trace, 0, sizeof trace);
+        pool_fail_at = fault;
+        rc = pl_refill(0, 1);
+        int injected = !pool_fail_at;
+        pool_fail_at = 0;
+        printf("refill-oom: fault=%d injected=%d prev_ok=%d spare_ok=%d up=%d\n",
+               fault, injected, trace.ok[0], trace.ok[1], sl->up);
+        check(!sl->gen && sl->unproven == PL_UNPROVEN && sl->node == 0 &&
+              (fault <= 2 ? rc && sl->up && trace.ok[0] == 1 :
+                            injected && !rc && !sl->up && !trace.ok[0] && !trace.calls[1]),
+              "refill OOM: только подтверждённый прежний или слот остаётся мёртвым");
+    }
+
+    pool_new(2, BY_CONNECTION, 3, NULL);
+    g_pl.cf.proto = &refill_proto;
+    sl = g_pl.slot;
+    sl->up = 0;
+    g_fn[0].alive = 0; g_fn[1].alive = g_fn[2].alive = 1;
+    memset(&trace, 0, sizeof trace);
+    trace.take = 1;
+    check(pl_refill(0, 1) && sl->node == 2 && sl[1].node == 1 && trace.ok[1] && trace.ok[2] &&
+          trace.calls[0] == 1, "refill: победителя заняли — другой проверенный узел, без повторных проб");
+
+    for (int ok = 0; ok <= 1; ok++) {
+        pool_new(1, BY_CONNECTION, 2, NULL);
+        sl = g_pl.slot;
+        sl->up = 0;
+        g_pl.lat[1] = 1;
+        g_pl.cf.proto = &refill_proto;
+        memset(&trace, 0, sizeof trace);
+        trace.move = 1;
+        g_fn[0].alive = ok; g_fn[1].alive = 0;
+        pl_refill(0, 1);
+        check(sl->up && sl->node == 1 && sl->gen == 1 && sl->retry == PL_RETRY_S &&
+              sl->due == sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000,
+              "refill: поздний результат не заменяет слот замера и не ставит ему backoff");
+    }
+}
+
 static void t_pool_spares(void) {
     for (int i = 0; i < 5; i++) g_fn[i].alive = 1;
     pool_new(2, BY_SITE, 3, NULL);
@@ -3153,6 +3322,7 @@ static int pool_part(void) {
     t_pool_pick();
     t_pool_many();
     t_pool_refill();
+    t_pool_dead_recovery();
     t_pool_spares();
     t_pool_kick_once();
     t_pool_unproven();
@@ -4397,7 +4567,11 @@ static void t_vless_resp_split(void) {
     free(vs);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pool-recovery")) {
+        t_pool_dead_recovery();
+        return g_fail;
+    }
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0 || pipe(g_sess_pipe) != 0) return 2;
     if (write(g_sess_pipe[1], "x", 1) != 1) return 2;
