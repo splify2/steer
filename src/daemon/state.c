@@ -8,6 +8,7 @@
 #include <fcntl.h>
 
 #include "state.h"
+#include "utf8text.h"
 #include "err.h"
 #include "registry.h"
 #include "plugin.h"
@@ -108,11 +109,15 @@ void steerd_json_str(char *buf, size_t n, const char *s) {
     size_t k = 0;
     if (n < 3) { if (n) buf[0] = '\0'; return; }
     buf[k++] = '"';
-    for (; *s; s++) {
+    while (*s) {
         unsigned char c = (unsigned char)*s;
         char e[8];
-        size_t el;
-        if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; el = 2; }
+        size_t el, consumed = 1;
+        if (c >= 0x80) {
+            size_t bytes = utf8_multibyte((const unsigned char *)s);
+            if (bytes) { memcpy(e, s, bytes); el = consumed = bytes; }
+            else { memcpy(e, "\xef\xbf\xbd", 3); el = 3; }
+        } else if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; el = 2; }
         else if (c == '\n') { memcpy(e, "\\n", 2); el = 2; }
         else if (c == '\t') { memcpy(e, "\\t", 2); el = 2; }
         else if (c < 0x20 || c == 0x7f) { el = (size_t)snprintf(e, sizeof(e), "\\u%04x", c); }
@@ -120,15 +125,7 @@ void steerd_json_str(char *buf, size_t n, const char *s) {
         if (k + el + 2 > n) break;
         memcpy(buf + k, e, el);
         k += el;
-    }
-    /* Обрезанный посреди символа UTF-8 хвост — срезать целиком: разборщик подписчика заменил
-     * бы его мусором. */
-    size_t i = k, cont = 0;
-    while (i > 1 && cont < 4 && ((unsigned char)buf[i - 1] & 0xC0) == 0x80) { i--; cont++; }
-    if (i > 1 && cont) {
-        unsigned char lead = (unsigned char)buf[i - 1];
-        size_t need = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
-        if (need != cont) k = lead >= 0xC0 ? i - 1 : k;
+        s += consumed;
     }
     buf[k++] = '"';
     buf[k] = '\0';

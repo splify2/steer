@@ -1,6 +1,7 @@
 /* Формат целиком — в шапке evline.h. Здесь — запись (сторона помощника) и разбор (сторона
  * демона) одной и той же строки. */
 #include "evline.h"
+#include "utf8text.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -69,21 +70,6 @@ int evline_enabled(void) {
  * резали список активных узлов пула уже на сотне узлов — теперь событие, не влезшее и в
  * четыре килобайта, теряется целиком, но с длиной в журнале (stderr помощника). */
 #define EVLINE_WRITE_MAX EVLINE_LINE_MAX
-
-/* Длина одного многобайтового знака UTF-8 или 0. Продолжения проверяем по
- * порядку: на оборванном знаке остановимся на NUL, не читая за ним. */
-static size_t utf8_multibyte(const unsigned char *p) {
-    unsigned c = p[0];
-    if (c < 0xc2 || c > 0xf4) return 0;
-    unsigned b = p[1];
-    if ((c == 0xe0 && b < 0xa0) || (c == 0xf0 && b < 0x90) ||   /* overlong */
-        (c == 0xed && b >= 0xa0) || (c == 0xf4 && b >= 0x90))    /* surrogate, > U+10FFFF */
-        return 0;
-    size_t n = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    for (size_t i = 1; i < n; i++)
-        if ((p[i] & 0xc0) != 0x80) return 0;
-    return n;
-}
 
 /* Не jsonw_str_ascii: у DNS строка байтов, у события — текст. Старый читатель
  * копирует сырой UTF-8 как есть, а \u00xx обращает в один исходный байт. */

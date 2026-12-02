@@ -96,6 +96,10 @@ while :; do
         rm -f "$tmp/lost.\$2"
         printf '{"ev":"up","watch":1}\n{"ev":"down","why":"стенд: узел молчит"}\n' >&9
     fi
+    if [ -f "$tmp/reason.\$2" ]; then
+        mv "$tmp/reason.\$2" "$tmp/sent.\$2"
+        cat "$tmp/sent.\$2" >&9
+    fi
     if [ -e "$tmp/found.\$2" ]; then
         rm -f "$tmp/found.\$2"
         printf '{"ev":"up","watch":1}\n' >&9
@@ -299,6 +303,14 @@ check "клиент без перебора, следящий за узлом: n
 touch "$tmp/lost.t"
 wait_for '[ "$(tnd)" = "стенд: узел молчит|True" ]' 5
 check "  узел потерян — node_down с причиной клиента" "стенд: узел молчит|True" "$(tnd)"
+# The same valid text crosses both byte limits in the middle of a letter.
+python3 -c 'import json; print(json.dumps({"ev":"down","why":"с"*110}, ensure_ascii=False))' > "$tmp/reason.tmp"
+mv "$tmp/reason.tmp" "$tmp/reason.t"
+prefix79="$(python3 -c 'print("с"*79)')"
+wait_for '[ "$(tnd)" = "$prefix79|True" ]' 5
+check "  status: 159 байт не обрывают букву и весь JSON" "$prefix79|True" "$(tnd)"
+check "  helper: 199 байт сохраняют целый префикс той же причины" "$(python3 -c 'print("с"*99)')" \
+    "$(ctl helper t | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["stdout"])["last_down"])')"
 touch "$tmp/found.t"
 wait_for '[ "$(tnd)" = "-|False" ]' 5
 check "  узел снова отвечает — node_down нет" "-|False" "$(tnd)"

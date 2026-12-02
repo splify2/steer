@@ -1039,7 +1039,7 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # Формат событий помощников (src/lib/evline.h): запись в трубу, разбор обратно, выключенность
 # без STEER_EVENT_FD, неблокирующая потеря на полной трубе, экранирование why. Каждый сценарий —
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
-$(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/jsonw.c src/lib/jsonw.h
+$(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
 

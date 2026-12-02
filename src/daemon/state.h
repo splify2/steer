@@ -94,7 +94,8 @@ void steerd_sub_del(struct steerd *d, struct steerd_sub *s);
  * запятой впереди (",\"spec\":\"…\""), или NULL. Строка собирается один раз. */
 void steerd_emit(struct steerd *d, const char *ev, const char *fields);
 
-/* Строку s — в JSON-строку (с кавычками) в buf; обрезается по размеру buf целым символом. */
+/* Строку s — в JSON-строку (с кавычками) в buf; обрезается по размеру buf
+ * целым символом/escape-последовательностью. Некорректный байт текста — U+FFFD. */
 void steerd_json_str(char *buf, size_t n, const char *s);
 
 #endif

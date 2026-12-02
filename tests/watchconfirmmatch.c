@@ -40,8 +40,31 @@ static void reset(int on, int hold, int running) {
 #define TUN   "{\"ev\":\"up\",\"watch\":0,\"dev\":\"tun0\"}"
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
 
+static void why_text(void) {
+    /* A valid reason must stay valid at the fixed-size boundaries in ctl. */
+    char text[241], line[300];
+    for (size_t i = 0; i < sizeof text - 1; i += 2) memcpy(text + i, "с", 2);
+    text[sizeof text - 1] = 0;
+    reset(1, 0, 0);
+    snprintf(line, sizeof line, "{\"ev\":\"down\",\"why\":\"%s\"}", text);
+    event(line);
+    text[(sizeof h.st.why - 1) & ~(size_t)1] = 0;
+    check_str("stored down reason ends on a complete scalar", text, h.st.why);
+    event("{\"ev\":\"down\",\"why\":\"до\\u00ffпосле\"}");
+    check_str("invalid legacy byte is visible in ctl without breaking UTF-8", "до�после", h.st.why);
+
+    char buf[16];
+    for (size_t cap = 3; cap <= 7; cap++) {
+        steerd_json_str(buf, cap, "🚀");
+        check_str("bounded JSON never writes part of a four-byte scalar", cap == 7 ? "\"🚀\"" : "\"\"", buf);
+    }
+    steerd_json_str(buf, sizeof buf, "x\xff\n");
+    check_str("invalid text byte and escaped newline stay inside one JSON string", "\"x�\\n\"", buf);
+}
+
 int main(void) {
     plat_select("openwrt");
+    why_text();
     reset(1, 0, 0);
     event(TUN);
     check("watch=0: device alone needs settle and a probe", WATCH_SETTLE_S * 1000, delay);
