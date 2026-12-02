@@ -11,16 +11,16 @@
  * это правило, и правило выше своих торрентов не теряет. Условия «протокол» у списков нет вовсе — его
  * пришлось бы протащить через наборы, резолвер и слияние групп ради одного случая.
  *
- * ГДЕ РАСПОЗНАЁТСЯ — в nftables (prerouting_mark, до метки правила), полезной нагрузкой `@ih`
- * (полезная нагрузка над заголовком L4; ядро OpenWrt 25.12, Linux 6.12, её принимает — стенд QEMU):
+ * ГДЕ РАСПОЗНАЁТСЯ — в nftables (prerouting_mark, до метки правила), полезной нагрузкой `@th`
+ * (смещения от заголовка L4; `@ih` не переносим на Linux 5.15):
  * так ключ работает у всех выходов разом — у устройств
  * ядра (WireGuard, AmneziaWG, WARP) и у туннелей с пользовательским стеком (vless, hysteria2, прокси),
  * — и пакет не доходит до выхода вовсе.
  *
- * ЧТО РАСПОЗНАЁТСЯ. Эталон — снифферы серверной стороны, по которым банят: всё, что Xray-core
- * (common/protocol/bittorrent: SniffBittorrent, SniffUTP) или sing-box (common/sniff/bittorrent.go:
- * BitTorrent, UTP, UDPTracker) назовут bittorrent, распознаётся и здесь; сверх них — DHT и трекеры по
- * HTTP. Правила — torrent_sig ниже, по одному на признак, с доводами у каждого.
+ * ЧТО РАСПОЗНАЁТСЯ. Образцы — из снифферов серверной стороны, по которым банят: Xray-core
+ * (common/protocol/bittorrent: SniffBittorrent, SniffUTP) и sing-box (common/sniff/bittorrent.go:
+ * BitTorrent, UTP, UDPTracker). Сверх них — DHT и трекеры по HTTP. Проверяем начало потока;
+ * это не сборка TCP и не разбор шифрованных протоколов.
  *
  * ЗАПОМИНАНИЕ. Один признак ловит малую часть: uTP после SYN, шифрованный MSE/PE и ответы DHT по
  * содержимому не узнать. Поэтому признак запоминается на TORRENT_TTL (каждое совпадение продлевает):
@@ -71,24 +71,42 @@ static struct nft_set *dyn_set(struct nft_table *t, const char *name, const char
     return s;
 }
 
-/* Признаки по содержимому — в цепочку распознавания политики (pc), с переходом в её цепочку
- * запоминания пира (peer) или сразу в цепочку вердикта (hit). Все правила — по первому байту
- * полезной нагрузки и длине: дешёвые сравнения, и до поиска в наборах доходит только похожее. */
-static void torrent_sig(struct nft_chain *pc, const char *peer, const char *hit) {
+/* @th со статическим смещением работает и на Linux 5.15. TCP data offset
+ * (5..15 32-битных слов) выбирает ровно одну ветку, включая заголовки с опциями. */
+static void torrent_tcp(struct nft_table *t, struct nft_chain *pc, const char *name, const char *peer) {
+    const char *map = "";
+    for (unsigned doff = 5; doff <= 15; doff++) {
+        unsigned off = doff * 32;
+        const char *tcp = ir_printf(t->rs, "%s_tcp%u", name, doff);
+        const char *tail = ir_printf(t->rs, "%s_tail%u", name, doff);
+        if (!tcp || !tail) return;
+        map = ir_printf(t->rs, "%s%s%u : goto %s", map, doff == 5 ? "" : ", ", doff, tcp);
+        if (!map) return;
+        struct nft_chain *c = ir_chain_add(t, tcp);
+        /* HTTP-трекеры (включая announce.php); HTTPS по содержимому не виден. */
+        ir_x(ir_rule(c), "@th,%u,104 0x474554202f616e6e6f756e6365 goto %s", off, peer);
+        ir_x(ir_rule(c), "@th,%u,88 0x474554202f736372617065 goto %s", off, peer);
+        ir_x(ir_rule(c), "@th,%u,128 0x13426974546f7272656e742070726f74 goto %s", off, tail);
+        c = ir_chain_add(t, tail);
+        /* BEP 3: полный префикс либо его первые 16..19 байт. Несовпадающий
+         * байт suffix отвергает гипотезу, а чтение за границей сегмента
+         * прерывает только правило (NFT_BREAK). TCP-поток не собираем. */
+        static const char suffix[] = "ocol";
+        for (unsigned i = 0; i < sizeof(suffix) - 1; i++)
+            ir_x(ir_rule(c), "@th,%u,8 != 0x%02x return", off + 128 + i * 8, (unsigned)suffix[i]);
+        ir_x(ir_rule(c), "goto %s", peer);
+    }
+    ir_x(ir_rule(pc), "meta l4proto tcp tcp doff vmap { %s }", map);
+}
+
+static void torrent_udp(struct nft_chain *pc, const char *peer, const char *learn) {
     struct nft_rule *r;
-    /* Рукопожатие BitTorrent по TCP (BEP 3): 0x13 и «BitTorrent protocol» — первые 20 байт потока.
-     * Xray (SniffBittorrent) и sing-box (BitTorrent) проверяют ровно их, первым пакетом данных. Здесь —
-     * в любом пакете TCP: строка из 20 байт в начале сегмента иначе не встречается. */
-    r = ir_rule(pc);
-    ir_x(r, "meta l4proto tcp");
-    ir_x(r, "@ih,0,128 0x13426974546f7272656e742070726f74 @ih,128,32 0x6f636f6c");
-    ir_x(r, "goto %s", peer);
     /* SYN uTP (BEP 29) без расширений, как его узнаёт Xray (SniffUTP): тип 4 версии 1 (0x41),
      * расширения нет, timestamp_difference нулевой, датаграмма — ровно заголовок (20 байт). На любом
      * порту и в любом состоянии: правило sing-box ниже не смотрит на порт 53. */
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp");
-    ir_x(r, "udp length 28 @ih,0,16 0x4100 @ih,64,32 0x00000000");
+    ir_x(r, "udp length 28 @th,64,16 0x4100 @th,128,32 0x00000000");
     ir_x(r, "goto %s", peer);
     /* uTP, как его узнаёт sing-box (UTP): любой тип 0..4 версии 1 и цепочка расширений; sing-box
      * смотрит ПЕРВУЮ датаграмму потока, после DNS, QUIC и STUN. Первая датаграмма — `ct state new`
@@ -100,34 +118,25 @@ static void torrent_sig(struct nft_chain *pc, const char *peer, const char *hit)
      * правило шире sing-box, а не уже. Расширения Xray (1 и 2) — частный случай. */
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp ct state new udp dport != 53 udp length >= 28");
-    ir_x(r, "@ih,0,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @ih,32,32 != 0x2112a442 @ih,8,8 0x00");
+    ir_x(r, "@th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 0x00");
     ir_x(r, "goto %s", peer);
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp ct state new udp dport != 53 udp length >= 30");
-    ir_x(r, "@ih,0,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @ih,32,32 != 0x2112a442 @ih,8,8 != 0x00 @ih,160,8 <= 0x04");
+    ir_x(r, "@th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 != 0x00 @th,224,8 <= 0x04");
     ir_x(r, "goto %s", peer);
     /* Connect к UDP-трекеру (BEP 15), как его узнаёт sing-box (UDPTracker): protocol_id
      * 0x41727101980 и action 0 (connect), не короче 16 байт. */
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp udp length >= 24");
-    ir_x(r, "@ih,0,64 0x0000041727101980 @ih,64,32 0x00000000");
+    ir_x(r, "@th,64,64 0x0000041727101980 @th,128,32 0x00000000");
     ir_x(r, "goto %s", peer);
     /* Сверх Xray и sing-box. DHT (BEP 5): запрос `d1:ad2:id20:` и ответ `d1:rd2:id20:` — словарь
      * bencode с ключами по порядку, id узла первым. Пиром узел DHT не запоминается: их тысячи, а
      * сокет клиента запоминает вердикт. */
     r = ir_rule(pc);
     ir_x(r, "meta l4proto udp");
-    ir_x(r, "@ih,0,96 { 0x64313a6164323a696432303a, 0x64313a7264323a696432303a }");
-    ir_x(r, "goto %s", hit);
-    /* Трекер по HTTP: `GET /announce` (и announce.php) и `GET /scrape`. По HTTPS не виден. */
-    r = ir_rule(pc);
-    ir_x(r, "meta l4proto tcp");
-    ir_x(r, "@ih,0,104 0x474554202f616e6e6f756e6365");
-    ir_x(r, "goto %s", peer);
-    r = ir_rule(pc);
-    ir_x(r, "meta l4proto tcp");
-    ir_x(r, "@ih,0,88 0x474554202f736372617065");
-    ir_x(r, "goto %s", peer);
+    ir_x(r, "@th,64,96 { 0x64313a6164323a696432303a, 0x64313a7264323a696432303a }");
+    ir_x(r, "goto %s", learn);
 }
 
 static void torrent_policy(struct nft_table *t, int pol) {
@@ -177,7 +186,8 @@ static void torrent_policy(struct nft_table *t, int pol) {
     r = ir_rule(pc);
     ir_x(r, "ct mark and 0x%08x == 0 ct mark set ct mark or 0x%08x",
          TORRENT_OFFLOAD_BIT, TORRENT_OFFLOAD_BIT);
-    torrent_sig(pc, peer, hit);
+    torrent_tcp(t, pc, pc_name, peer);
+    torrent_udp(pc, peer, hit);
 
     /* Запомнить пира и — к вердикту. update отдельным правилом: переполненный набор обрывает правило
      * на update, и вердикт за ним не случился бы. */
