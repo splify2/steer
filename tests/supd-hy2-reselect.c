@@ -152,6 +152,35 @@ static void backoff(void) {
     send_text(HINT "\n" HINT "\n"); /* cannot extend expired request */
     reap(0, HELPERS_DELAY_MS); teardown();
 }
+/* A maximal atomic event includes the newline. A damaged diagnostic is one
+ * record, regardless of read boundaries; the next healthy record still counts. */
+static void framing(void) {
+    char line[EVLINE_LINE_MAX + 1];
+    const char prefix[] = "{\"ev\":\"down\",\"why\":\"", end[] = "\"}\n";
+    for (size_t n = EVLINE_LINE_MAX; n <= sizeof(line); n++) {
+        memcpy(line, prefix, sizeof(prefix)-1);
+        memset(line + sizeof(prefix)-1, 'a', n - (sizeof(prefix)-1) - (sizeof(end)-1));
+        memcpy(line + n - (sizeof(end)-1), end, sizeof(end)-1);
+        setup(); send_text(HELLO UP); read_pipe();
+        for (size_t pos = 0; pos < n;) {
+            size_t k = n-pos < 127 ? n-pos : 127;
+            send_bytes(line + pos, k); read_pipe(); pos += k;
+        }
+        assert(slot()->st.up == (n > EVLINE_LINE_MAX));
+        teardown();
+    }
+    setup(); send_text(ROUND); read_pipe();
+    memset(line, 'x', sizeof(line));
+    for (int i = 0; i < 3; i++) {
+        for (size_t pos = 0; pos < sizeof(line);) {
+            size_t n = sizeof(line)-pos < 127 ? sizeof(line)-pos : 127;
+            send_bytes(line+pos, n); read_pipe(); pos += n;
+        }
+    }
+    send_text("\n" HINT "\n"); read_pipe();
+    assert(!slot()->st.up && slot()->reselect_until_ms > 0);
+    reap(0, 0); teardown();
+}
 static void repeated(void) {
     setup(); send_text(WIN); reap(0, 0);
     for (long delay = HELPERS_DELAY_MS; delay <= HELPERS_DELAY_MS*4; delay *= 2) {
@@ -217,7 +246,7 @@ static void reloads(void) {
     }
 }
 int main(void) {
-    orders(); backoff(); repeated(); scopes(); reloads();
+    framing(); orders(); backoff(); repeated(); scopes(); reloads();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;
 }

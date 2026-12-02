@@ -599,17 +599,19 @@ static int ev_drain(struct supd *s, struct helper *h) {
         h->evbuf[h->evlen] = '\0';
         char *p = h->evbuf, *nl;
         while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
+            size_t len = (size_t)(nl - p);
             *nl = '\0';
-            ev_line(s, h, p, (size_t)(nl - p));
+            /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
+             * хвост слишком длинной строки как самостоятельное событие. */
+            if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
+                ev_line(s, h, p, len);
+            h->ev_discard = 0;
             p = nl + 1;
         }
         size_t rest = h->evlen - (size_t)(p - h->evbuf);
-        /* Строка длиннее буфера — не наша (evline пишет короткие): выбросить. */
-        if (rest == sizeof(h->evbuf) - 1) {
-            h->reselect_until_ms = -1;  /* a suffix is not a standalone restart hint */
-            rest = 0;
-        }
-        memmove(h->evbuf, p, rest);
+        if (rest >= EVLINE_LINE_MAX) h->ev_discard = 1;
+        if (h->ev_discard) rest = 0;
+        else memmove(h->evbuf, p, rest);
         h->evlen = rest;
     }
 }
@@ -1499,6 +1501,7 @@ static int start_one(struct helper *h, void *arg) {
         fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
         h->evfd = p[0];
         h->evlen = 0;
+        h->ev_discard = 0;
         if (loop_fd_add(s->l, h->evfd, EPOLLIN, ev_cb, s) != 0) { close(h->evfd); h->evfd = -1; }
         if (h->st.started) h->st.restarts++;
         h->st.running = 1;
