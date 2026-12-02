@@ -1818,9 +1818,8 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
                     credentials[i].hy2_udp=inputs->hy2_udp_out[i];inputs->hy2_udp_out[i]=NULL;
                     if(!credentials[i].hy2_udp)goto cleanup;
                 }
-            }else if(steer_prototype_prepare_hy2_outbound(out,next,&credentials[i].hy2))goto cleanup;
-            if(!inputs&&out->hy2_datagram&&
-               steer_prototype_prepare_hy2_outbound(out,next,&credentials[i].hy2_udp))goto cleanup;
+            }else if(steer_prototype_prepare_hy2_outbound(out,next,&credentials[i].hy2,
+                out->hy2_datagram?&credentials[i].hy2_udp:NULL))goto cleanup;
         }
 #endif
     }

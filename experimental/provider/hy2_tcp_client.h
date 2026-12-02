@@ -21,6 +21,12 @@ enum steer_hy2_state {
 int steer_hy2_profile_prepare(uint64_t generation, const char *upstream,
     uint16_t port, const char *tls_name, const char *ca_path, const char *password,
     struct steer_hy2_profile **out);
+/* An optional second profile gets independent admission and retirement but
+ * shares the first profile's immutable identity and already-parsed CA. Destroy
+ * in either order. Errors publish neither output. */
+int steer_hy2_profile_prepare_pair(uint64_t generation, const char *upstream,
+    uint16_t port, const char *tls_name, const char *ca_path, const char *password,
+    struct steer_hy2_profile **out, struct steer_hy2_profile **datagram);
 /* Owner only, before handing the prepared TCP profile to the backend.
  * Datagram admission keeps its original bound. */
 int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *, unsigned limit);

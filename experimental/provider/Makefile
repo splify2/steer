@@ -242,6 +242,12 @@ named-hy2-terminal-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
 	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_hy2_terminal_test.py \
 	    --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --terminal-peer "$(abspath $(word 2,$^))"'
+# Opt-in: deterministic CA-read pause on the actual prepare worker, two real transports.
+.PHONY: named-hy2-prepare-pair-test
+named-hy2-prepare-pair-test: $(BUILD)/steer-prototype-hy2-fault
+	@test -f "$(HY2_SERVER)" && test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	timeout --kill-after=5s 90s unshare -n sh -ec 'ip link set lo up; exec "$$@"' sh \
+	    "$(PYTHON)" -EB named_hy2_prepare_pair_test.py --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))"
 .PHONY: named-hy2-trust-reload-test
 named-hy2-trust-reload-test: $(BUILD)/steer-prototype-hy2-wg-netns
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }

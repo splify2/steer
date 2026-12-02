@@ -21,12 +21,20 @@
 #define PASSWORD_MAX 256u
 #define NAME_MAX_BYTES 254u
 
+/* Quotas and retirement are per backend. The two optional views of one
+ * outbound pin exactly the same worker-prepared credentials until both drain. */
+struct hy2_identity;
 struct steer_hy2_profile {
+    struct hy2_identity *identity;
+    unsigned live, retired, tcp_limit;
+};
+struct hy2_identity {
     uint64_t generation;
     struct qc_tls *tls;
     char upstream[INET6_ADDRSTRLEN], name[NAME_MAX_BYTES + 1], password[PASSWORD_MAX + 1];
     uint16_t port;
-    unsigned live, retired, tcp_limit;
+    unsigned owners; /* synchronized worker handoff, then owner-loop access only */
+    struct steer_hy2_profile profiles[];
 };
 
 enum stage { TLS, AUTH_START, AUTH_RESPONSE, REQUEST, RESPONSE, PAYLOAD };
@@ -109,10 +117,13 @@ end:
     return tls;
 }
 
-int steer_hy2_profile_prepare(uint64_t generation,const char *upstream,uint16_t port,
-    const char *tls_name,const char *ca_path,const char *password,struct steer_hy2_profile **out) {
+int steer_hy2_profile_prepare_pair(uint64_t generation,const char *upstream,uint16_t port,
+    const char *tls_name,const char *ca_path,const char *password,struct steer_hy2_profile **out,
+    struct steer_hy2_profile **datagram) {
+    if(datagram) *datagram=NULL;
     if(!out) return -1;
     *out=NULL;
+    if(out==datagram) return -1;
     if(!generation||!upstream||strnlen(upstream,INET6_ADDRSTRLEN)>=INET6_ADDRSTRLEN||
        !peer_address(upstream)||!port||!name(tls_name,0)||!password) return -1;
     size_t n=strnlen(password,PASSWORD_MAX+1);
@@ -122,18 +133,29 @@ int steer_hy2_profile_prepare(uint64_t generation,const char *upstream,uint16_t 
      * handing off to qc/wolfSSL's regular getrandom calls on the owner. */
     uint8_t ready;
     if(getrandom(&ready,1,GRND_NONBLOCK)!=1) return -1;
-    struct steer_hy2_profile *p=calloc(1,sizeof *p);
-    if(!p) return -1;
-    p->tls=load_ca(ca_path);
-    if(!p->tls) { free(p);return -1; }
-    strcpy(p->upstream,upstream);
-    strcpy(p->name,tls_name);
-    memcpy(p->password,password,n+1);
-    p->port=port;
-    p->generation=generation;
-    p->tcp_limit=STEER_HY2_DEFAULT_FLOWS;
-    *out=p;
+    unsigned count=datagram?2:1;
+    struct hy2_identity *id=calloc(1,sizeof *id + count*sizeof id->profiles[0]);
+    if(!id) return -1;
+    id->tls=load_ca(ca_path);
+    if(!id->tls) { free(id);return -1; }
+    strcpy(id->upstream,upstream);
+    strcpy(id->name,tls_name);
+    memcpy(id->password,password,n+1);
+    id->port=port;
+    id->generation=generation;
+    id->owners=count;
+    for(unsigned i=0;i<count;i++) {
+        id->profiles[i].identity=id;
+        id->profiles[i].tcp_limit=STEER_HY2_DEFAULT_FLOWS;
+    }
+    *out=&id->profiles[0];
+    if(datagram) *datagram=&id->profiles[1];
     return 0;
+}
+
+int steer_hy2_profile_prepare(uint64_t generation,const char *upstream,uint16_t port,
+    const char *tls_name,const char *ca_path,const char *password,struct steer_hy2_profile **out) {
+    return steer_hy2_profile_prepare_pair(generation,upstream,port,tls_name,ca_path,password,out,NULL);
 }
 
 int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *p,unsigned limit) {
@@ -150,9 +172,14 @@ void steer_hy2_profile_retire(struct steer_hy2_profile *p) {
 int steer_hy2_profile_destroy(struct steer_hy2_profile *p) {
     if(!p) return 0;
     if(p->live) return -1;
-    qc_tls_free(p->tls);
-    explicit_bzero(p->password,sizeof p->password);
-    free(p);
+    struct hy2_identity *id=p->identity;
+    p->retired=1;
+    p->identity=NULL;
+    if(!--id->owners) {
+        qc_tls_free(id->tls);
+        explicit_bzero(id->password,sizeof id->password);
+        free(id);
+    }
     return 0;
 }
 
@@ -255,7 +282,7 @@ static void advance(struct steer_hy2_tcp *f) {
         result=qc_stream_open(f->quic,&f->auth_sid);
         if(result==QC_EAGAIN) return;
         if(result) goto broken;
-        size_t n=hy2_auth_request(wire,sizeof wire,f->profile->password,0,64);
+        size_t n=hy2_auth_request(wire,sizeof wire,f->profile->identity->password,0,64);
         ssize_t accepted=n?qc_stream_send(f->quic,f->auth_sid,wire,n,1):-1;
         explicit_bzero(wire,sizeof wire);
         if(accepted<0||(size_t)accepted!=n) goto broken;
@@ -277,7 +304,7 @@ int steer_hy2_tcp_open(struct steer_hy2_profile *p,uint64_t generation,const cha
     uint16_t port,uint64_t now,uint64_t deadline,struct steer_hy2_tcp **out) {
     if(!out) return -1;
     *out=NULL;
-    if(!p||p->generation!=generation||p->retired||p->live>=p->tcp_limit||
+    if(!p||p->retired||p->identity->generation!=generation||p->live>=p->tcp_limit||
        !name(target,1)||!port||deadline<=now) return -1;
     struct steer_hy2_tcp *f=calloc(1,sizeof *f);
     if(!f) return -1;
@@ -287,7 +314,8 @@ int steer_hy2_tcp_open(struct steer_hy2_profile *p,uint64_t generation,const cha
     f->port=port;
     strcpy(f->target,target);
     f->sid=f->control_sid=f->auth_sid=-1;
-    struct qc_cfg cfg={.host=p->upstream,.port=p->port,.sni=p->name,.alpn="h3",.tls=p->tls,
+    const struct hy2_identity *id=p->identity;
+    struct qc_cfg cfg={.host=id->upstream,.port=id->port,.sni=id->name,.alpn="h3",.tls=id->tls,
         .flow_manual=1,.bbr=1,.keepalive_ms=10000,.max_data=2*WINDOW,.max_stream_data=WINDOW,
         .send_buf=TCP_SEND_LIMIT};
     if(qc_open(&cfg,&ops,f,&f->quic)) { free(f);return -1; }
@@ -475,7 +503,7 @@ static void udp_advance(struct steer_hy2_udp *f) {
     result = qc_stream_open(f->quic, &f->auth_sid);
     if (result == QC_EAGAIN) return;
     if (result) goto broken;
-    size_t n = hy2_auth_request(wire, sizeof wire, f->profile->password, 0, 64);
+    size_t n = hy2_auth_request(wire, sizeof wire, f->profile->identity->password, 0, 64);
     ssize_t accepted = n ? qc_stream_send(f->quic, f->auth_sid, wire, n, 1) : -1;
     explicit_bzero(wire, sizeof wire);
     if (accepted < 0 || (size_t)accepted != n) goto broken;
@@ -493,7 +521,7 @@ int steer_hy2_udp_open(struct steer_hy2_profile *p, uint64_t generation, const c
     uint8_t ip[16];
     char canonical[INET6_ADDRSTRLEN];
     int family = target ? numeric(target, ip) : 0;
-    if (!p || p->generation != generation || p->retired || p->live >= STEER_HY2_DEFAULT_FLOWS ||
+    if (!p || p->retired || p->identity->generation != generation || p->live >= STEER_HY2_DEFAULT_FLOWS ||
         !family || !inet_ntop(family, ip, canonical, sizeof canonical) || !peer_address(canonical) ||
         !port || deadline <= now) return -1;
     struct steer_hy2_udp *f = calloc(1, sizeof *f);
@@ -505,7 +533,8 @@ int steer_hy2_udp_open(struct steer_hy2_profile *p, uint64_t generation, const c
         free(f); return -1;
     }
     f->profile = p; f->deadline = deadline; f->auth_sid = f->control_sid = -1;
-    struct qc_cfg cfg = { .host=p->upstream, .port=p->port, .sni=p->name, .alpn="h3", .tls=p->tls,
+    const struct hy2_identity *id=p->identity;
+    struct qc_cfg cfg = { .host=id->upstream, .port=id->port, .sni=id->name, .alpn="h3", .tls=id->tls,
         .flow_manual=1, .bbr=1, .keepalive_ms=10000, .max_data=2*WINDOW, .max_stream_data=WINDOW,
         .send_buf=WINDOW, .datagram_max=1200 };
     if (qc_open(&cfg, &udp_ops, f, &f->quic)) { free(f); return -1; }

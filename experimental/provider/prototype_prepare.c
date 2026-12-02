@@ -47,13 +47,14 @@ static void dispose(struct job *job) {
 }
 #ifdef STEER_PROTOTYPE_HY2
 int steer_prototype_prepare_hy2_outbound(const struct steer_prototype_stream_outbound *spec,
-    uint64_t generation,struct steer_hy2_profile **out) {
+    uint64_t generation,struct steer_hy2_profile **out,struct steer_hy2_profile **datagram) {
     char address[INET6_ADDRSTRLEN];
     int family=spec->endpoint_tag==STEER_PV1_ENDPOINT_IPV4?AF_INET:AF_INET6;
     *out=NULL;
+    if(datagram)*datagram=NULL;
     if(!inet_ntop(family,spec->address,address,sizeof address))return -1;
-    return steer_hy2_profile_prepare(generation,address,spec->port,spec->tls_name,
-        getenv(spec->ca_ref+4),getenv(spec->password_ref+4),out);
+    return steer_hy2_profile_prepare_pair(generation,address,spec->port,spec->tls_name,
+        getenv(spec->ca_ref+4),getenv(spec->password_ref+4),out,datagram);
 }
 #endif
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
@@ -85,16 +86,8 @@ static void prepare(struct job *job,const struct steer_prototype_socks_vpn_allow
         const struct steer_prototype_stream_outbound *spec=&r->config->stream_outbounds[i];
         if(spec->protocol!=STEER_PROTOTYPE_HYSTERIA2)continue;
         r->error=interrupted(job);if(r->error)return;
-        if(steer_prototype_prepare_hy2_outbound(spec,job->generation,&r->hy2_out[i])){
-            r->error=422;
-            return;
-        }
-        if(spec->hy2_datagram) {
-            r->error=interrupted(job);if(r->error)return;
-            if(steer_prototype_prepare_hy2_outbound(spec,job->generation,&r->hy2_udp_out[i])) {
-                r->error=422;return;
-            }
-        }
+        if(steer_prototype_prepare_hy2_outbound(spec,job->generation,&r->hy2_out[i],
+                spec->hy2_datagram?&r->hy2_udp_out[i]:NULL)) { r->error=422;return; }
     }
     for(unsigned i=0;i<r->config->listener_count;i++) {
         const struct steer_prototype_listener *spec=&r->config->listeners[i];struct steer_draft_tls_material material;

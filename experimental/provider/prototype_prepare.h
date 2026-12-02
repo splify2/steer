@@ -24,7 +24,7 @@ struct steer_prototype_prepared_input {
 #ifdef STEER_PROTOTYPE_HY2
 /* Worker or bootstrap only. The environment is immutable for this process. */
 int steer_prototype_prepare_hy2_outbound(const struct steer_prototype_stream_outbound *,
-    uint64_t generation,struct steer_hy2_profile **);
+    uint64_t generation,struct steer_hy2_profile **,struct steer_hy2_profile **datagram);
 #endif
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
 int steer_prototype_prepare_verified(const struct steer_prototype_stream_outbound *,struct steer_draft_named_tls **);

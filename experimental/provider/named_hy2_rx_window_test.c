@@ -74,8 +74,32 @@ static void failed(void) {
     assert(steer_hy2_tcp_state(flow)==STEER_HY2_UNAVAILABLE);
     assert(steer_hy2_tcp_read(flow,out,1)==-1 && credit==read_bytes);
 }
+/* The fake qc_tls_new rejects a second parse while the first context is live.
+ * Exercise both destruction orders and the same busy contract as each backend. */
+static void paired_profiles(const char *ca) {
+    for(int first=0;first<2;first++) {
+        struct steer_hy2_profile *views[2];
+        assert(!steer_hy2_profile_prepare_pair(7,"127.0.0.1",443,"localhost",ca,"pw",&views[0],&views[1]));
+        assert(views[0] && views[1] && views[0]!=views[1] && tls.live);
+        steer_hy2_profile_retire(views[first]);
+        assert(steer_hy2_profile_set_tcp_limit(views[first],24));
+        assert(!steer_hy2_profile_destroy(views[first]) && tls.live);
+        struct steer_hy2_profile *kept=views[1-first];
+        assert(!steer_hy2_profile_set_tcp_limit(kept,24));
+        assert(!steer_hy2_tcp_open(kept,7,"127.0.0.1",80,1,100,&flow));
+        steer_hy2_profile_retire(kept);
+        assert(steer_hy2_profile_destroy(kept) && tls.live);
+        steer_hy2_tcp_destroy(flow);
+        assert(!steer_hy2_profile_destroy(kept) && !tls.live);
+    }
+    struct steer_hy2_profile *a=(void *)&tls,*b=a;
+    assert(steer_hy2_profile_prepare_pair(7,"127.0.0.1",443,"localhost","","pw",&a,&b) && !a && !b && !tls.live);
+    assert(steer_hy2_profile_prepare_pair(7,"127.0.0.1",443,"localhost",ca,"pw",&a,&a) && !a && !tls.live);
+    puts("PASS paired profiles: parse once, independent retire, last live owner retains trust in both orders");
+}
 int main(int argc,char **argv) {
     assert(argc==3); const char *test=argv[1];
+    if(!strcmp(test,"paired")) { paired_profiles(argv[2]);return 0; }
     int early=!strcmp(test,"early-fin"), small=!strcmp(test,"initial+1"), big=!strcmp(test,"grown+1");
     deny_alloc=!strcmp(test,"oom")||!strcmp(test,"oom+1");deny_grant=!strcmp(test,"grant-fail");
     int exact=!strcmp(test,"exact");

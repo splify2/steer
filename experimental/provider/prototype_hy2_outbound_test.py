@@ -42,7 +42,7 @@ def peer(binary, crt, key, target, env):
 
 
 @contextlib.contextmanager
-def cli_peer(binary, crt, key, env):
+def cli_peer(binary, crt, key, env, *, udp=False):
     """The upstream CLI takes a config; unlike the Go lab peer it does not print a port."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -50,7 +50,7 @@ def cli_peer(binary, crt, key, env):
     config = crt.parent / "capacity-server.yaml"
     config.write_text(f"listen: 127.0.0.1:{port}\ntls:\n  cert: {crt}\n  key: {key}\n"
                       f"auth:\n  type: password\n  password: {env['STEER_LAB_HY2_TOKEN']}\n"
-                      "disableUDP: true\n")
+                      f"disableUDP: {str(not udp).lower()}\n")
     process = subprocess.Popen([binary, "--disable-update-check", "-c", str(config), "server"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -267,8 +267,9 @@ def capacity_after_apply(path, socks, echo, oracle_pid, doc, n, idle_fd):
             "pinned": pinned, "release_fd": idle_fd}
 
 
-def blocked_ca(binary, directory, staged, rotated, env, target, socks):
-    """A read barrier deliberately stalls the outbound CA loader, not the owner."""
+@contextlib.contextmanager
+def ca_gate(binary, directory, staged, env):
+    """Pause this process at the first read of an already-open outbound CA file."""
     arm, config, path = (directory / name for name in ("arm", "config.json", "core.sock"))
     config.write_text(json.dumps(staged), encoding="utf-8")
     notify_r, notify_w = os.pipe()
@@ -283,6 +284,19 @@ def blocked_ca(binary, directory, staged, rotated, env, target, socks):
                                    env=fault_env, pass_fds=(notify_w, release_r),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert line(process).startswith("READY ")
+        yield path, arm, notify_r, release_w, process.pid
+    finally:
+        if process:
+            os.write(release_w, b"g")
+            process.terminate()
+            out, err = process.communicate(timeout=8)
+            assert process.returncode == 0 and not out and not err, (process.returncode, err)
+        for fd in (notify_r, notify_w, release_r, release_w):
+            os.close(fd)
+
+
+def blocked_ca(binary, directory, staged, rotated, env, target, socks):
+    with ca_gate(binary, directory, staged, env) as (path, arm, notify_r, release_w, _):
         with flow(socks, target) as held:
             arm.write_bytes(b"1")
             with start_request(path, "APPLY", rotated, 1) as pending:
@@ -296,14 +310,6 @@ def blocked_ca(binary, directory, staged, rotated, env, target, socks):
                     roundtrip(fresh, b"active-context-pinned")
                 os.write(release_w, b"g")
                 assert receive(pending)[1]["revision"] == 2
-    finally:
-        if process:
-            os.write(release_w, b"g")
-            process.terminate()
-            out, err = process.communicate(timeout=8)
-            assert process.returncode == 0 and not out and not err, (process.returncode, err)
-        for fd in (notify_r, notify_w, release_r, release_w):
-            os.close(fd)
 
 
 def run(args, echo, directory):
