@@ -127,8 +127,8 @@ hy2-watch-recovery-test:
 hy2-supervised-reselect-test:
 	@CC="$(CC)" sh tests/supd-hy2-reselect.sh
 
-.PHONY: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test
-test: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test
+.PHONY: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test
+test: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test
 pool-active-consumer-test: $(BUILD)/steer $(BUILD)/pkhooks
 	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
 pool-watch-scheduler-test:
@@ -137,6 +137,8 @@ pool-watch-fault-test:
 	@CC="$(CC)" sh tests/poolwatchfaultmatch.sh
 pool-latency-rebalance-test:
 	@CC="$(CC)" sh tests/poollatrankmatch.sh
+pool-latency-publication-test:
+	@CC="$(CC)" sh tests/poollatpublishmatch.sh
 
 .PHONY: vless-probe-stream-test
 test: vless-probe-stream-test

@@ -218,7 +218,7 @@ static const void *pl_node(int i) {
     return (const unsigned char *)g_pl.cf.nodes + (size_t)i * g_pl.cf.stride;
 }
 
-/* Последний замер узла, мс; -1 — не ответил, -2 — не мерили. Под замком. */
+/* Последний замер узла, мс; -1 — не ответил, -2 — не мерили. Под g_pl.mu или g_scores_mu. */
 static int pl_lat_of(int node) {
     return node >= 0 && (size_t)node < g_pl.lat_n ? g_pl.lat[node] : -2;
 }
@@ -362,6 +362,11 @@ static int pl_node_cc(int node, char cc[3]) {
  * узла публикации не зовёт, и поправить это было некому до следующей перемены (снаружи это видно как
  * «туннель отвечает, а выход выключен», панель перезапускала службу). */
 static pthread_mutex_t g_pub_mu = PTHREAD_MUTEX_INITIALIZER;
+/* The sampler writes computed scores while holding scores_mu then g_pl.mu.
+ * Flow selection reads under g_pl.mu; file output reads under scores_mu. Never
+ * wait for publication or scores_mu with the flow lock held. Raw probe samples
+ * remain independent and may be collected during status formatting. */
+static pthread_mutex_t g_scores_mu = PTHREAD_MUTEX_INITIALIZER;
 static void pl_publish_locked(void);
 static void pl_publish(void) {
     pthread_mutex_lock(&g_pub_mu);
@@ -502,20 +507,18 @@ static void pl_publish_locked(void) {
          * Объект, а не список с "index": по "index" diag считает активные узлы (tunpool.h). */
         fputs(",\"pick\":\"latency\",\"latency\":{", f);
         int first = 1;
-        pthread_mutex_lock(&g_pl.mu);
+        pthread_mutex_lock(&g_scores_mu);
         for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
             int c = g_pl.cf.sel[k], l = pl_lat_of(c);
             if (l == -2) continue;
             fprintf(f, "%s\"%d\":%d", first ? "" : ",", c, l);
             first = 0;
         }
-        pthread_mutex_unlock(&g_pl.mu);
         fputc('}', f);
         /* Из чего сложена оценка: среднее и джиттер ответивших проб (мс) и потери (%) по узлам;
          * samples — проб на узел за круг. */
         fprintf(f, ",\"lat_stat\":{\"samples\":%d,\"nodes\":{", PL_LAT_SAMPLES);
         first = 1;
-        pthread_mutex_lock(&g_pl.mu);
         for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
             int c = g_pl.cf.sel[k];
             if (pl_lat_of(c) == -2) continue;
@@ -523,7 +526,7 @@ static void pl_publish_locked(void) {
                     g_pl.lst[c].ms, g_pl.lst[c].jitter, g_pl.lst[c].loss);
             first = 0;
         }
-        pthread_mutex_unlock(&g_pl.mu);
+        pthread_mutex_unlock(&g_scores_mu);
         fputs("}}", f);
     }
     /* diag ядра для этого выхода (steer-api.md, 2.3): строки протокола и своя — сколько узлов держим. */
@@ -1124,10 +1127,12 @@ static void pl_lat_measure(void) {
     if (!nt) pl_lat_worker(NULL);
     for (size_t i = 0; i < nt; i++) pthread_join(t[i], NULL);
     free(t);
+    pthread_mutex_lock(&g_scores_mu);
     pthread_mutex_lock(&g_pl.mu);
     for (size_t k = 0; k < g_pl.cf.sel_n; k++)
         if ((size_t)g_pl.cf.sel[k] < g_pl.lat_n) pl_lat_score(g_pl.cf.sel[k]);
     pthread_mutex_unlock(&g_pl.mu);
+    pthread_mutex_unlock(&g_scores_mu);
 }
 
 /* One latency round owns these optional tournament trees. The root is the
