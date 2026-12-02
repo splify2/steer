@@ -3,6 +3,8 @@
 
   taskset -c 2,3 python3 tests/vless-bulk-bench-netns.py PACKAGE --xray /path/to/xray
   ... --negative --mib 4    # equal-length corruption, both directions must reject
+  ... --get-mode strict --mib 128   # last body byte and actual EOF on the same socket
+  ... --get-mode mixed             # 24 independent GETs, including a stalled reader
   ... --trace --mib 16      # separate diagnostic, strace only the Steer helper
   ... --netem --mib 16      # fixed egress shaping on both ends of the private veth (needs tc)
 
@@ -168,6 +170,7 @@ def bench(args, log):
     size = args.mib * 1024**2
     if payload.stat().st_size != size or sha256(payload) != digest:
         raise RuntimeError('invalid origin fixture')
+    corrupt_digest = None
     if args.negative:
         with payload.open('r+b') as f:
             first = f.read(1)[0]
@@ -182,11 +185,14 @@ def bench(args, log):
         raise RuntimeError(f'direct origin control: curl exit {direct.returncode}, expected 7')
 
     access = log / 'access.log'
-    save('xray.json', {'log': {'loglevel': 'warning', 'access': str(access)},
+    xray_conf = {'log': {'loglevel': 'warning', 'access': str(access)},
                        'inbounds': [{'listen': NODE, 'port': 10443, 'protocol': 'vless',
                                      'settings': {'decryption': 'none', 'clients': [{'id': UUID}]},
                                      'streamSettings': {'network': 'tcp', 'security': 'none'}}],
-                       'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}]})
+                       'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}]}
+    if args.get_mode == 'mixed-long-halfclose':
+        xray_conf['policy'] = {'levels': {'0': {'downlinkOnly': 30}}}
+    save('xray.json', xray_conf)
     peer = start('xray', [*PEER, args.xray, 'run', '-c', log / 'xray.json'],
                  GOMAXPROCS=str(len(os.sched_getaffinity(0))))
     wait_for('Xray listener', lambda: run(*PEER, 'ss', '-Hln4t', 'sport = :10443',
@@ -220,6 +226,14 @@ def bench(args, log):
     def accepts():
         return sum(line.split(' accepted ', 1)[-1].split()[:1] == [f'tcp:{ORIGIN}:80']
                    for line in access.read_text().splitlines() if ' accepted ' in line)
+
+    if args.get_mode:
+        import vless_get_gate as gate
+        if args.get_mode == 'strict':
+            gate.strict_body(size, digest, corrupt_digest, accepts)
+        else:
+            gate.mixed(log, client, peer, payload, args.get_mode == 'mixed-long-halfclose')
+        return
 
     scores = []
     pairs = [1] if args.negative or args.trace else ['warmup', 1, 2, 3]
@@ -297,12 +311,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('pkg', type=Path)
     ap.add_argument('--xray', type=Path, default=shutil.which('xray'))
-    ap.add_argument('--mib', type=int, default=256)
+    ap.add_argument('--get-mode', choices=('strict', 'mixed', 'mixed-long-halfclose'))
+    ap.add_argument('--mib', type=int)
     ap.add_argument('--netem', action='store_true', help='enable fixed netem profile: ' + NETEM_DESC)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--negative', action='store_true')
     mode.add_argument('--trace', action='store_true')
     args = ap.parse_args()
+    mixed = args.get_mode in ('mixed', 'mixed-long-halfclose')
+    if args.mib is None:
+        args.mib = 16 if mixed else 256
+    if args.get_mode and (not __debug__ or args.netem or args.trace):
+        ap.error('GET modes require assertions and unshaped/untraced connections')
+    if mixed and (args.negative or args.mib != 16):
+        ap.error('mixed modes require a clean 16 MiB origin')
+    if args.get_mode == 'strict' and args.mib > 512:
+        ap.error('strict buffers at most 512 MiB')
     if not args.xray or not args.xray.is_file() or not 1 <= args.mib <= 1024:
         ap.error('need a local Xray and 1..1024 MiB')
     if len(os.sched_getaffinity(0)) > 2:
