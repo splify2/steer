@@ -1,9 +1,10 @@
 /* Optional CPU benchmark. Build via poolpickbench.sh, which can compile this
  * exact driver against a reference checkout too. One topology per process. */
-#ifndef POOL_SOURCE
-#define POOL_SOURCE "../src/tunnel/pool.c"
-#endif
-#include POOL_SOURCE
+/* Like tunfloodmatch, reuse the existing tunnel fixture rather than including
+ * another production .c. The runner selects the fixture from the measured tree. */
+#define main tunnelmatch_suite_main
+#include "tunnelmatch.c"
+#undef main
 
 int main(int argc, char **argv) {
     if (argc != 5) return 2;
