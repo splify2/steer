@@ -2251,6 +2251,68 @@ static void t_down_snapshot(void) {
           "состав слотов и причина down публикуются одним снимком");
 }
 
+/* Имя в сообщении о сроке должно быть именем сессии, а не первого слота.
+ * Вызов нижнего протокола не должен удерживать замок пула даже при отсутствии привязки. */
+static const void *deadline_named;
+static const char *deadline_peer_name(const void *node) {
+    if (!pthread_mutex_trylock(&g_pl.mu)) {
+        pthread_mutex_unlock(&g_pl.mu);
+        deadline_named = node;
+    } else deadline_named = NULL;
+    return f_peer(node);
+}
+static void *peer_reassign(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2048; ++i) {
+        pthread_mutex_lock(&g_pl.mu);
+        pl_slot_set(&g_pl.slot[0], i % 2, 1);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    return NULL;
+}
+static int deadline_peer_child(void) {
+    struct dialer_ops ops = f_ops;
+    ops.peer = deadline_peer_name;
+    pool_new(2, BY_SITE, 2, NULL);
+    g_pl.in = &ops;
+    _Alignas(max_align_t) unsigned char storage[PL_HDR + sizeof(struct fsess)];
+    struct pl_sess *s = (void *)storage;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[1], 1, 1);
+    pl_bind(s, 1);
+    strcpy(g_fn[0].host, "first.test");
+    strcpy(g_fn[1].host, "bound.test");
+    g_fn[1].alive = 0; /* f_connect вернёт отказ без сокета */
+    g_watch_fire = 1;
+    int rc = connect_timed(s);
+    if (rc != STACK_RC_HSDEADLINE || deadline_named != &g_fn[1]) return 1;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[0], -1, 0);
+    pl_slot_set(&g_pl.slot[1], 1, 0); /* для диагностики пригоден и назначенный мёртвый узел */
+    deadline_named = NULL;
+    if (strcmp(pl_peer_of(NULL, s), "bound.test") || deadline_named != &g_fn[1]) return 1;
+    pl_slot_set(&g_pl.slot[1], -1, 0);
+    if (strcmp(pl_peer_of(NULL, s), "?")) return 1;
+    /* Установщик без привязки одновременно с переносом слота (в том числе под TSan). */
+    g_pl.in = &f_ops;
+    pl_slot_set(&g_pl.slot[0], 0, 1);
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, peer_reassign, NULL)) return 1;
+    int bad = 0;
+    for (int i = 0; i < 2048; ++i) {
+        const char *name = pl_peer_of(NULL, s);
+        if (strcmp(name, "first.test") && strcmp(name, "bound.test")) bad = 1;
+    }
+    return pthread_join(writer, NULL) != 0 || bad;
+}
+static void t_pool_deadline_peer(void) {
+    int status;
+    pid_t pid = fork();
+    if (!pid) _exit(deadline_peer_child());
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "pool: handshake deadline names the bound peer, not the first slot");
+}
+
 /* Exact wire (including framing) and on-disk oracle; no probes, threads or device.
  * Put the live nodes in the LAST slots: live[] contains slot numbers, not node IDs. */
 struct active_shape { int n, base, tail; }; /* nonzero tail replaces only the last ID */
@@ -4903,7 +4965,8 @@ static void t_vless_resp_split(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
-    if (argc == 1) t_active_publish();
+    if (argc == 2 && !strcmp(argv[1], "--pool-deadline-peer")) return deadline_peer_child();
+    if (argc == 1) { t_pool_deadline_peer(); t_active_publish(); }
     t_down_snapshot();
     if (argc == 2 && !strcmp(argv[1], "--pool-pick")) { t_pool_pick_changes(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;

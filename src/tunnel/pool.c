@@ -1347,9 +1347,15 @@ static int pl_lat_start(void) {
 
 static const char *pl_peer(const void *ctx) {
     (void)ctx;
-    for (int i = 0; i < g_pl.n; i++)
-        if (g_pl.slot[i].node >= 0) return g_pl.in->peer(pl_node(g_pl.slot[i].node));
-    return "?";
+    const void *node = NULL;
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < g_pl.n; i++) {
+        int id = g_pl.slot[i].node;
+        if (id >= 0) { node = pl_node(id); break; }
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    /* Слот меняется, узлы в конфигурации неизменны. Не звать протокол под замком. */
+    return node ? g_pl.in->peer(node) : "?";
 }
 
 static const char *pl_peer_of(const void *ctx, const void *sess) {
