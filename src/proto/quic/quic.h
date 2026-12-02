@@ -273,6 +273,9 @@ size_t qc_datagram_max(const struct qc *q);
 /* Вернуть окна приёма (только при cfg.flow_manual): n байт потока sid отданы дальше. Ставит
  * обновление окна в очередь; пакет с ним уходит при следующей отправке или после qc_flush_credit. */
 void qc_stream_consumed(struct qc *q, int64_t sid, size_t n);
+/* Manual RX: grant additional, already backed stream capacity. Not consumption:
+ * does not extend connection credit. Caller flushes as for consumed bytes. */
+int qc_stream_grow_rx(struct qc *q, int64_t sid, size_t n);
 /* Отправить обновления окон, которые поставил qc_stream_consumed, если они ещё не ушли. Зовёт
  * потребитель из своей линии событий (не из колбэка: там она ничего не делает — обновление уйдёт
  * концом qc_on_readable) — один раз за проход, а не после каждого куска. */

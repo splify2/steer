@@ -118,8 +118,10 @@ $(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $
 		-Wl,--gc-sections,--wrap=loop_timer_set -o $@ tests/watchconfirmmatch.c \
 		$(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
 
-.PHONY: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
-test: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
+.PHONY: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test named-hy2-rx-ring-test
+test: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test named-hy2-rx-ring-test
+named-hy2-rx-ring-test:
+	@CC="$(CC)" sh experimental/provider/named_hy2_rx_window_test.sh
 hy2-initial-ready-test:
 	@CC="$(CC)" sh tests/hy2initialreadymatch.sh
 hy2-watch-recovery-test:

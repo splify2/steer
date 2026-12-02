@@ -497,6 +497,13 @@ void qc_stream_consumed(struct qc *q, int64_t sid, size_t n) {
     q->credit_dirty = 1;
 }
 
+int qc_stream_grow_rx(struct qc *q, int64_t sid, size_t n) {
+    if (!q || !q->conn || q->closed || !q->flow_manual || !stream_find(q, sid)) return QC_EINVAL;
+    if (ngtcp2_conn_extend_max_stream_offset(q->conn, sid, n)) return QC_EQUIC;
+    q->credit_dirty = 1;
+    return 0;
+}
+
 int qc_set_cc(struct qc *q, uint64_t brutal_bps) {
     if (!q || !q->conn || q->closed) return QC_EINVAL;
     /* Тот же потолок, что при открытии (settings_fill): bps * RTT не должно переполнять 64 бита. */

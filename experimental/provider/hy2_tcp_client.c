@@ -15,8 +15,7 @@
 #include <unistd.h>
 
 #define WINDOW (64u * 1024u)
-/* QUIC retains accepted upload bytes until ACK. Two RX windows of TX backlog
- * are allocated on demand; do not enlarge receive credit or the UDP profile. */
+/* QUIC retains accepted upload bytes until ACK, independently of RX. */
 #define TCP_SEND_LIMIT (128u * 1024u)
 #define CA_MAX (1024u * 1024u)
 #define PASSWORD_MAX 256u
@@ -44,8 +43,8 @@ struct steer_hy2_tcp {
     char target[NAME_MAX_BYTES + 1];
     uint16_t port;
     struct hy2_tcp_response_stream response;
-    size_t auth_len, head, used;
-    uint8_t auth[8192], rx[WINDOW];
+    size_t auth_len, head, used, rx_cap, until_grow;
+    uint8_t auth[8192], rx[WINDOW], *extra_rx;
 };
 
 static int numeric(const char *s, uint8_t ip[16]) {
@@ -188,6 +187,13 @@ static void stream_closed(void *user,int64_t sid,uint64_t error) {
          qc_stream_terminal_tx_acked(f->quic,sid)))) f->state=STEER_HY2_FINISHED;
     else fail(f,STEER_HY2_UNAVAILABLE);
 }
+/* Return the contiguous part of a logical ring range. The second segment
+ * exists only after growth; neither a read nor a write assumes adjacency. */
+static size_t rx_piece(struct steer_hy2_tcp *f,size_t pos,size_t n,uint8_t **p) {
+    size_t off=pos&(WINDOW-1);
+    *p=(pos<WINDOW?f->rx:f->extra_rx)+off;
+    return n<WINDOW-off?n:WINDOW-off;
+}
 static void stream_data(void *user,int64_t sid,const uint8_t *d,size_t n,int fin) {
     struct steer_hy2_tcp *f=user;
     if(f->state>STEER_HY2_READY) return;
@@ -217,14 +223,14 @@ static void stream_data(void *user,int64_t sid,const uint8_t *d,size_t n,int fin
         if(consumed) d+=consumed;
         n-=consumed;
     }
-    if(f->stage!=PAYLOAD||n>WINDOW-f->used) { fail(f,STEER_HY2_UNAVAILABLE);return; }
-    if(n) {
-        size_t tail=(f->head+f->used)%WINDOW,first=WINDOW-tail;
-        if(first>n) first=n;
-        memcpy(f->rx+tail,d,first);
-        memcpy(f->rx,d+first,n-first);
-        f->used+=n;
+    if(f->stage!=PAYLOAD||n>f->rx_cap-f->used) { fail(f,STEER_HY2_UNAVAILABLE);return; }
+    for(size_t done=0;done<n;) {
+        uint8_t *dst;
+        size_t pos=(f->head+f->used+done)&(f->rx_cap-1);
+        size_t part=rx_piece(f,pos,n-done,&dst);
+        memcpy(dst,d+done,part);done+=part;
     }
+    f->used+=n;
     if(fin) f->rx_fin=1;
 }
 static const struct qc_ops ops={
@@ -275,6 +281,7 @@ int steer_hy2_tcp_open(struct steer_hy2_profile *p,uint64_t generation,const cha
        !name(target,1)||!port||deadline<=now) return -1;
     struct steer_hy2_tcp *f=calloc(1,sizeof *f);
     if(!f) return -1;
+    f->rx_cap=f->until_grow=WINDOW;
     f->profile=p;
     f->deadline=deadline;
     f->port=port;
@@ -309,6 +316,22 @@ enum steer_hy2_state steer_hy2_tcp_state(const struct steer_hy2_tcp *f) { return
 size_t steer_hy2_tcp_room(const struct steer_hy2_tcp *f) {
     return f->state==STEER_HY2_READY&&f->tx==TX_OPEN?qc_stream_room(f->quic,f->sid):0;
 }
+/* One optional stream-only grant after a window of useful reads. Back it
+ * first. A failed allocation keeps the small ring, without retrying per read. */
+static int maybe_grow_rx(struct steer_hy2_tcp *f,size_t n) {
+    if(!f->until_grow||f->rx_fin) return 0;
+    if(n<f->until_grow) { f->until_grow-=n;return 0; }
+    f->until_grow=0;
+    uint8_t *rx=malloc(WINDOW);
+    if(!rx) return 0;
+    /* A wrapped unread suffix used to start at offset zero. In the larger
+     * ring the same suffix follows the first segment; copy only that suffix. */
+    size_t end=f->head+f->used;
+    if(end>WINDOW) memcpy(rx,f->rx,end-WINDOW);
+    f->extra_rx=rx;
+    f->rx_cap=2*WINDOW;
+    return qc_stream_grow_rx(f->quic,f->sid,WINDOW);
+}
 ssize_t steer_hy2_tcp_read(struct steer_hy2_tcp *f,void *out,size_t cap) {
     if(!out||!cap||f->state>STEER_HY2_FINISHED) return -1;
     if(!f->used) {
@@ -319,13 +342,16 @@ ssize_t steer_hy2_tcp_read(struct steer_hy2_tcp *f,void *out,size_t cap) {
            (f->tx==TX_WAIT_CLOSE || qc_stream_buffered(f->quic,f->sid))) return -2;
         return 0;
     }
-    size_t n=f->used<cap?f->used:cap,first=WINDOW-f->head;
-    if(first>n) first=n;
-    memcpy(out,f->rx+f->head,first);
-    memcpy((uint8_t *)out+first,f->rx,n-first);
-    f->head=(f->head+n)%WINDOW;
+    size_t n=f->used<cap?f->used:cap;
+    for(size_t done=0;done<n;) {
+        uint8_t *src;
+        size_t part=rx_piece(f,f->head,n-done,&src);
+        memcpy((uint8_t *)out+done,src,part);
+        f->head=(f->head+part)&(f->rx_cap-1);done+=part;
+    }
     f->used-=n;
     if(f->state==STEER_HY2_READY) {
+        if(maybe_grow_rx(f,n)) { fail(f,STEER_HY2_UNAVAILABLE);return -1; }
         qc_stream_consumed(f->quic,f->sid,n);
         qc_flush_credit(f->quic);
     }
@@ -356,6 +382,7 @@ void steer_hy2_tcp_destroy(struct steer_hy2_tcp *f) {
     qc_close(f->quic,0);
     qc_free(f->quic);
     f->profile->live--;
+    free(f->extra_rx);
     free(f);
 }
 

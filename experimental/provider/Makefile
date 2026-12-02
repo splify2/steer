@@ -203,13 +203,21 @@ $(BUILD)/hy2-udp-client-test: hy2_udp_client_test.c hy2_datagram_backend_io.c hy
 $(BUILD)/steer-prototype-hy2-fault: HY2_TEST_EXTRA = -DSTEER_PREPARE_WRAP_READ prepare_read_fault.c -Wl,--wrap=read -Wl,--wrap=__read_chk
 $(BUILD)/steer-prototype-hy2-fault: prepare_read_fault.c
 # Combined acceptance binary with explicit netns gates. Never part of all/Nano.
-HY2_WG_TEST_HOSTS = $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-peak-probe
+HY2_WG_TEST_HOSTS = $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-peak-probe $(BUILD)/named-hy2-rx-probe
 $(HY2_WG_TEST_HOSTS): WG_BUILD_FLAGS = -DSTEER_PROTOTYPE_WG_NETNS -ffunction-sections -fdata-sections
 $(HY2_WG_TEST_HOSTS): WG_BUILD_SRC = $(WG_NETNS_SRC)
 $(HY2_WG_TEST_HOSTS): WG_LINK_FLAGS = -Wl,--gc-sections
 $(HY2_WG_TEST_HOSTS): $(WG_NETNS_SRC)
 $(BUILD)/named-hy2-peak-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_peak_probe.c -Wl,--wrap=steer_hy2_tcp_write,--wrap=qc_stream_send,--wrap=qc_free
 $(BUILD)/named-hy2-peak-probe: named_hy2_peak_probe.c
+# Instrument allocations in the native client only, never inside QUIC, TLS, or libc.
+$(BUILD)/rx32-client.o: hy2_tcp_client.c hy2_tcp_client.h ../../src/proto/hysteria2/hy2wire.h ../../src/proto/quic/quic.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) -ffunction-sections -fdata-sections \
+	    -Dmalloc=rx32_malloc -Dcalloc=rx32_calloc -c $< -o $@
+$(BUILD)/named-hy2-rx-probe: HY2_TCP_SRC := $(subst hy2_tcp_client.c,$(BUILD)/rx32-client.o,$(HY2_TCP_SRC))
+$(BUILD)/named-hy2-rx-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_rx32_observer.c \
+    -Wl,--wrap=qc_open,--wrap=steer_hy2_tcp_open,--wrap=steer_hy2_tcp_read,--wrap=steer_hy2_tcp_destroy,--wrap=qc_stream_grow_rx
+$(BUILD)/named-hy2-rx-probe: named_hy2_rx32_observer.c $(BUILD)/rx32-client.o
 HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(HY2_WG_TEST_HOSTS)
 $(BUILD)/named-hy2-terminal-peer: named_hy2_terminal_peer.c ../../src/proto/quic/quic.c ../../src/proto/quic/qcssl.c \
     ../../src/proto/quic/quic.h ../../src/proto/quic/qcssl.h $(NGTCP2_LIB) $(WOLFSSL_SERVER_LIB) | $(BUILD)
@@ -231,12 +239,23 @@ named-hy2-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/hy2-udp-
 	        "$(abspath $(word 2,$^))"; \
 	done
 .PHONY: named-hy2-window-test
-named-hy2-window-test: $(HY2_WG_TEST_HOSTS)
+named-hy2-window-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-peak-probe
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
 	@set -e; for n in 16 24 32; do \
 	    sh named_hy2_peak.sh --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --n $$n --tx-kib 128; \
 	    sh named_hy2_peak.sh --core "$(abspath $(word 2,$^))" --hysteria-cli "$(abspath $(HY2_SERVER))" --n $$n --tx-kib 128 --probe; \
 	done
+.PHONY: named-hy2-rx32-test
+named-hy2-rx32-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-rx-probe
+	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for cohort in short long; do \
+	    sh named_hy2_rx32_netns.sh --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --case "$$cohort"; \
+	    sh named_hy2_rx32_netns.sh --core "$(abspath $(word 2,$^))" --hysteria-cli "$(abspath $(HY2_SERVER))" \
+	        --case "$$cohort" --diag adaptive --events "$$dir/$$cohort"; \
+	done; \
+	sh named_hy2_rx32_netns.sh --core "$(abspath $(word 2,$^))" --hysteria-cli "$(abspath $(HY2_SERVER))" \
+	    --case long --oom --diag adaptive --events "$$dir/oom"
 .PHONY: named-vless-capacity-test
 named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns
 	@test -x "$(XRAY)" -a -x "$(NANO_BIN)" || { echo 'set XRAY and NANO_BIN to local binaries' >&2; exit 2; }
