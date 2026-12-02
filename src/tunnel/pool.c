@@ -178,6 +178,8 @@ struct pl_slot {
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    int *heap;                  /* [n] slot IDs, then [n] inverse positions; optional, under mu */
+    uint64_t wait_due;          /* absolute monotonic deadline while the single watcher sleeps */
     struct pool_cfg cf;
     const struct dialer_ops *in;
     struct pl_slot *slot;
@@ -681,6 +683,71 @@ int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
     return race_first(r, why, why_n, NULL, NULL);
 }
 
+/* Watch scheduler. Do not index the common small pool. A heap entry is a SLOT
+ * (including down/empty), not a node. An eligible kick compares by slot only;
+ * otherwise compare (due, slot), exactly as the ascending scan below. */
+#define PL_HEAP_MIN 1024
+static int pl_urgent(int i) {
+    const struct pl_slot *s = &g_pl.slot[i];
+    return s->kick && s->up && s->node >= 0;
+}
+
+static int pl_before(int a, int b) {
+    int ka = pl_urgent(a), kb = pl_urgent(b);
+    if (ka != kb) return ka > kb;
+    if (!ka && g_pl.slot[a].due != g_pl.slot[b].due) return g_pl.slot[a].due < g_pl.slot[b].due;
+    return a < b;
+}
+
+static void pl_heap_put(int pos, int i) {
+    g_pl.heap[pos] = i;
+    (g_pl.heap + g_pl.n)[i] = pos;
+}
+
+static void pl_sift_down(int pos, int i) {
+    while (pos < g_pl.n / 2) {
+        int c = 2 * pos + 1;
+        if (c + 1 < g_pl.n && pl_before(g_pl.heap[c+1], g_pl.heap[c])) ++c;
+        if (!pl_before(g_pl.heap[c], i)) break;
+        pl_heap_put(pos, g_pl.heap[c]);
+        pos = c;
+    }
+    pl_heap_put(pos, i);
+}
+
+static void pl_heap_fix(int i) {
+    int pos = (g_pl.heap + g_pl.n)[i];
+    if (pos && pl_before(i, g_pl.heap[(pos-1)/2])) {
+        do {
+            int parent = (pos-1)/2;
+            pl_heap_put(pos, g_pl.heap[parent]);
+            pos = parent;
+        } while (pos && pl_before(i, g_pl.heap[(pos-1)/2]));
+        pl_heap_put(pos, i);
+    } else pl_sift_down(pos, i);
+}
+
+/* Once, with the final initial keys, before starting the watcher. Allocation
+ * failure is not a pool failure: use scan for this run; never retry on a flow. */
+static void pl_heap_setup(void) {
+    free(g_pl.heap);
+    g_pl.heap = NULL;
+    size_t n = (size_t)g_pl.n;
+    if (n < PL_HEAP_MIN || n > SIZE_MAX / 2 / sizeof(int)) return;
+    g_pl.heap = malloc(2 * n * sizeof(int));
+    if (!g_pl.heap) return;
+    for (int i = 0; i < g_pl.n; ++i) pl_heap_put(i, i);
+    for (int i = g_pl.n / 2; i-- > 0;) pl_sift_down(i, g_pl.heap[i]);
+}
+
+/* Commit the completed (node, up, kick, due) mutation under mu. A writer
+ * outside the watcher can advance a deadline even without setting kick. */
+static void pl_rescheduled(int i) {
+    if (g_pl.heap) pl_heap_fix(i);
+    if (g_pl.wait_due && (pl_urgent(i) || g_pl.slot[i].due < g_pl.wait_due))
+        pthread_cond_signal(&g_pl.cv);
+}
+
 /* ---- слежка: проверки ---------------------------------------------------------------------------- */
 
 static int pl_probe(int node, char *why, size_t n) {
@@ -733,6 +800,7 @@ static int pl_claim(void *arg, int c) {
     if (!sl->unproven) sl->retry = PL_RETRY_S;
     sl->checked_at = pl_now_ms();
     sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+    pl_rescheduled(r->i);
     r->installed = 1;
     pthread_mutex_unlock(&g_pl.mu);
     return 1;
@@ -794,6 +862,7 @@ static int pl_refill(int i, int own) {
     if (missed) {
         if (*why && (first || !g_pl.why[0])) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
         sl->due = pl_now_ms() + sl->retry * 1000ull;
+        pl_rescheduled(i);
         sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
     }
     pthread_mutex_unlock(&g_pl.mu);
@@ -808,6 +877,7 @@ static void pl_check(int i) {
     struct pl_slot *sl = &g_pl.slot[i];
     int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick;
     sl->kick = sl->lost = 0;
+    if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
     if (node < 0 || !up) { pl_refill(i, 1); return; }
 
@@ -825,6 +895,7 @@ static void pl_check(int i) {
     if (rc == 0 && !unproven) {
         sl->fails = sl->streak = 0;
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+        pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
         pl_publish_if_down();
         return;
@@ -836,11 +907,13 @@ static void pl_check(int i) {
      * ядром, первая неудача уже подтверждает: узел и так молчал дольше порога silence. */
     if (!unproven && ++sl->fails < 2 && !lost) {
         sl->due = sl->checked_at + PL_CONFIRM_S * 1000ull;
+        pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
         return;
     }
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
     pl_slot_set(sl, node, 0);
+    pl_rescheduled(i);
     sl->fails = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
     pl_mark_dead(node);
@@ -861,14 +934,20 @@ static int pl_next(void) {
     for (;;) {
         uint64_t now = pl_now_ms(), due = UINT64_MAX;
         int best = -1;
-        for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.heap) {
+            best = g_pl.heap[0];
+            if (pl_urgent(best)) return best;
+            due = g_pl.slot[best].due;
+        } else for (int i = 0; i < g_pl.n; i++) {
             const struct pl_slot *sl = &g_pl.slot[i];
-            if (sl->kick && sl->up && sl->node >= 0) return i;
+            if (pl_urgent(i)) return i;
             if (sl->due < due) { due = sl->due; best = i; }
         }
         if (best >= 0 && due <= now) return best;
         struct timespec ts = { .tv_sec = (time_t)(due / 1000), .tv_nsec = (long)(due % 1000) * 1000000L };
+        g_pl.wait_due = due;
         pthread_cond_timedwait(&g_pl.cv, &g_pl.mu, &ts);
+        g_pl.wait_due = 0;
     }
 }
 
@@ -885,7 +964,10 @@ static void *pl_thread(void *arg) {
 
 /* Проверить слот сейчас (исход соединения или обрыв). Под замком. */
 static void pl_kick(int i) {
-    g_pl.slot[i].kick = 1;
+    if (!g_pl.slot[i].kick) {
+        g_pl.slot[i].kick = 1;
+        if (g_pl.heap) pl_heap_fix(i);
+    }
     pthread_cond_signal(&g_pl.cv);
 }
 
@@ -1077,6 +1159,7 @@ static void pl_lat_rebalance(void) {
         sl->retry = PL_RETRY_S;
         sl->checked_at = pl_now_ms();
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+        pl_rescheduled(ws);
         changed = 1;
     }
     pthread_mutex_unlock(&g_pl.mu);
@@ -1480,6 +1563,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     d.ops = &g_pl_ops;
     d.ctx = &g_pl;
     d.silence_s = pc->silence_s;
+    pl_heap_setup();
     return &d;
 }
 
