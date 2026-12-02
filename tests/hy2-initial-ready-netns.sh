@@ -5,12 +5,17 @@
 # --worker-ready additionally needs cc, Linux filter headers and a dynamically linked net1 helper.
 # Run once with "baseline" (reference behavior) and once with "candidate" (regression gate).
 set -eu
-usage() { echo "Usage: $0 [--worker-ready baseline|candidate] HELPER HY2_SERVER [LIBDIR ...]"; }
+usage() {
+    echo "Usage: $0 [--worker-ready {baseline|candidate} | --recover {baseline|candidate|deny}] HELPER HY2_SERVER [LIBDIR ...]"
+}
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
 mode="" interposer=""
 if [ "${1:-}" = --worker-ready ]; then
     case "${2:-}" in baseline|candidate) mode=$2;; *) usage >&2; exit 2;; esac
     interposer=$(realpath -e -- "$(dirname -- "$0")/hy2-worker-ready-netns.c")
+    shift 2
+elif [ "${1:-}" = --recover ]; then
+    case "${2:-}" in baseline|candidate|deny) mode=recover-$2;; *) usage >&2; exit 2;; esac
     shift 2
 fi
 [ "$#" -ge 2 ] || { usage >&2; exit 2; }
@@ -31,6 +36,7 @@ done
 exec unshare --net --mount --pid --fork --kill-child --mount-proc --propagation private \
     python3 - "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" \
     "$helper" "$server" "$libs" "$mode" "$interposer" <<'PY'
+import http.server
 import json
 import os
 import re
@@ -61,12 +67,12 @@ sp.run(["ip", "link", "set", "lo", "up"], check=True)
 port = 24433
 
 
-def queued():
+def queued(listen_port=port):
     # This namespace has only our loopback server on this port. Inspect its RX queue without
     # sending any readiness datagram of our own.
     for row in Path("/proc/net/udp").read_text().splitlines()[1:]:
         fields = row.split()
-        if int(fields[1].split(":")[1], 16) == port:
+        if int(fields[1].split(":")[1], 16) == listen_port:
             return int(fields[4].split(":")[1], 16)
     return -1
 
@@ -76,8 +82,8 @@ def stop(proc):
     proc.wait(timeout=5)
 
 
-def wait_for(what, predicate, *children):
-    deadline = time.monotonic() + 12
+def wait_for(what, predicate, *children, timeout=12):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for child in children:
             if child.poll() is not None:
@@ -182,17 +188,20 @@ def worker_gate(work, srv, cli, health, authenticated):
 
 def gate(work, stack):
     env = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work)}
+    recovery = mode.startswith("recover-")
     sp.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "cert.pem"],
            cwd=work, env=env, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
-    (work / "server.yaml").write_text(f"listen: 127.0.0.1:{port}\n"
-                                      "tls: {cert: cert.pem, key: key.pem}\n"
-                                      "auth: {type: password, password: local-only}\n")
-    (work / "sub").write_text(f"hysteria2://local-only@127.0.0.1:{port}/?insecure=1#local\n")
+    subscription = f"hysteria2://local-only@127.0.0.1:{port}/?insecure=1#local\n"
+    keys = {"subscription": str(work / "sub"), "nodes": [0], "insecure": True}
+    if recovery:
+        subscription += f"hysteria2://local-only@127.0.0.1:{port + 1}/?insecure=1#spare\n"
+        keys.update(nodes=[0, 1], interval=1, silence=5)
+    (work / "sub").write_text(subscription)
     (work / "conf").write_text(json.dumps({
         "api": "1.5", "plugin": {"id": "hysteria2", "version": "fixture"},
         "output": {"name": "hy", "kind": "tunnel:hysteria2", "device": "hy",
-                   "keys": {"subscription": str(work / "sub"), "nodes": [0], "insecure": True},
+                   "keys": keys,
                    "mark": "0x00100000", "mark_mask": "0x0ff00000", "table": 100, "tcp_port": 9480,
                    "sock_mark": "0", "sock_mark_required": False, "ipv6": False},
         "paths": {"plugin_state": str(work)}}))
@@ -204,16 +213,62 @@ def gate(work, stack):
         stack.callback(stop, proc)
         return proc
 
-    srv = launch([server, "server", "-c", "server.yaml"], "server", env)
-    wait_for("server socket", lambda: queued() == 0, srv)
-    srv.send_signal(signal.SIGSTOP)
-    wait_for("server stopped", lambda: os.WIFSTOPPED(os.waitpid(
-        srv.pid, os.WUNTRACED | os.WNOHANG)[1]), srv)
+    def serve(name, listen_port, auth):
+        config = work / f"{name}.yaml"
+        config.write_text(f"listen: 127.0.0.1:{listen_port}\n"
+                          "tls: {cert: cert.pem, key: key.pem}\n"
+                          f"auth: {auth}\n")
+        proc = launch([server, "server", "-c", str(config)], name, env)
+        wait_for(f"{name} socket", lambda: queued(listen_port) >= 0, proc)
+        return proc
+
+    def pause(proc):
+        proc.send_signal(signal.SIGSTOP)
+        wait_for("server stopped", lambda: os.WIFSTOPPED(os.waitpid(
+            proc.pid, os.WUNTRACED | os.WNOHANG)[1]), proc)
+
+    srv = serve("server", port, "{type: password, password: local-only}")
+    if recovery:
+        # A listening UDP socket and even a completed handshake are not /auth.
+        # The independent Hysteria server awaits this HTTP verdict before 233.
+        class Auth(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.connection.settimeout(4)
+                n = int(self.headers["Content-Length"])
+                if (self.path != "/auth" or not 0 < n <= 4096 or
+                        json.loads(self.rfile.read(n)).get("auth") != "local-only"):
+                    raise ValueError("unexpected authentication request")
+                time.sleep(.4)
+                if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
+                    raise RuntimeError("helper switched before the spare's auth verdict")
+                self.server.saw_auth = True
+                body = (b'{"ok":false}' if mode == "recover-deny"
+                        else b'{"ok":true,"id":"verified-spare"}')
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        class AuthServer(http.server.HTTPServer):
+            def handle_error(self, *_):
+                raise  # Don't let socketserver hide a failed assertion in the synchronous handler.
+
+        auth = stack.enter_context(AuthServer(("127.0.0.1", 0), Auth))
+        auth.saw_auth = False
+        auth.timeout = 5
+        url = f"http://127.0.0.1:{auth.server_port}/auth"
+        spare = serve("spare", port + 1, f'{{type: http, http: {{url: "{url}"}}}}')
+        pause(spare)
+    else:
+        pause(srv)
 
     r, w = os.pipe2(os.O_NONBLOCK)
     stack.callback(os.close, r)
     client_env = dict(env, STEER_EVENT_FD=str(w), STEER_TUN_THREADS="1")
-    if mode:
+    if interposer:
         so = work / "probe.so"
         sp.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                 interposer, "-o", str(so), "-ldl"], cwd=work, env=env, check=True, timeout=30)
@@ -234,6 +289,8 @@ def gate(work, stack):
             except BlockingIOError:
                 break
             if not chunk:
+                if recovery and cli.poll() is not None:
+                    break  # Expected only for a confirmed switch via the supervisor.
                 raise RuntimeError("helper closed the event pipe")
             events.extend(chunk)
         # evline writes one complete JSON line per atomic pipe write.
@@ -243,13 +300,55 @@ def gate(work, stack):
         links = json.loads(sp.check_output(["ip", "-j", "link", "show", "up"]))
         return any(link["ifname"] == "hy" for link in links)
 
-    wait_for("TUN up and QUIC datagram queued", lambda: queued() > 0 and tun_up(), srv, cli)
     status = work / "hy.status.json"  # Atomic helper snapshot, independent of the watch event.
 
     def authenticated():
         return status.is_file() and json.loads(status.read_text()).get("up") is True
 
-    if mode:
+    if recovery:
+        wait_for("authenticated primary and watched up", lambda: authenticated() and health(), srv, cli)
+        watched_up(health())
+        if queued(port + 1) != 0:
+            raise RuntimeError("spare was already probed during startup")
+        stop(srv)
+        bad = serve("reject", port, "{type: password, password: wrong-password}")
+        wait_for("down after auth rejection", lambda: any(e["ev"] == "down" for e in health()),
+                 bad, cli, timeout=40)
+        down = time.monotonic()
+        pause(bad)  # This time the old endpoint accepts no handshake at all.
+        wait_for("first UDP datagram at stopped spare", lambda: queued(port + 1) > 0,
+                 spare, cli, timeout=35)
+        delay = time.monotonic() - down
+        if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
+            raise RuntimeError("helper switched without successful spare authentication")
+        spare.send_signal(signal.SIGCONT)
+        auth.handle_request()
+        if not auth.saw_auth:
+            raise RuntimeError("spare did not request an auth verdict")
+        # Includes the unchanged 15s retry. The baseline then also waited for the old handshake.
+        if not (18 <= delay < 35 if mode == "recover-baseline" else 14 <= delay < 18):
+            raise RuntimeError(f"{mode}: first spare datagram after {delay:.3f}s")
+        if mode == "recover-deny":
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
+                    raise RuntimeError("rejected spare auth was treated as successful")
+                if spare.poll() is not None:
+                    raise RuntimeError("spare server died during rejection check")
+                time.sleep(.025)
+            if "client connected" in (work / "spare.log").read_text():
+                raise RuntimeError("spare unexpectedly accepted the denied attempt")
+            print(f"PASS {mode}: down→spare {delay:.3f}s, no exit or up in 6s after auth rejection")
+            return
+        wait_for("exit to supervisor", lambda: cli.poll() is not None, spare)
+        exit_delay = time.monotonic() - down
+        if cli.returncode or [e["ev"] for e in health()] != ["up", "down"]:
+            raise RuntimeError("no confirmed spare switch or the old helper claimed up")
+        wait_for("server accepted spare", lambda: "client connected" in (work / "spare.log").read_text(), spare)
+        print(f"PASS {mode}: down→spare {delay:.3f}s, down→exit {exit_delay:.3f}s; no early up")
+        return
+    wait_for("TUN up and QUIC datagram queued", lambda: queued() > 0 and tun_up(), srv, cli)
+    if interposer:
         worker_gate(work, srv, cli, health, authenticated)
         return
     before = health()

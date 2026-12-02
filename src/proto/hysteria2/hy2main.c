@@ -387,10 +387,62 @@ static void nw_down(const char *why) {
 /* Проверка узла наперегонки (pool_race_first, I-535). Рукопожатие и авторизацию в мс несёт строка why. */
 static int hy_race_probe(void *arg, int id, char *why, size_t n) {
     int hs = 0;
-    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], 8, why, n, &hs);
+    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], NW_TIMEOUT_S, why, n, &hs);
     if (rc == 0) snprintf(why, n, "рукопожатие и авторизация %d мс", hs);
     return rc;
 }
+
+/* Не результат /auth, а только факт запуска: при отказе выделения памяти/потока
+ * в самом пуле не оставляем прежний узел без проверки и не повторяем уже сделанную. */
+static int nw_cur_tried;
+static int nw_race_probe(void *nodes, int id, char *why, size_t n) {
+    if (id == g_nw.cur) __atomic_store_n(&nw_cur_tried, 1, __ATOMIC_RELAXED);
+    return hy_race_probe(nodes, id, why, n);
+}
+
+/* Прежнему узлу — первый старт, остальным — порядок sel без повторов.
+ * NULL: нет запасного или памяти на список; свой узел проверяется без гонки. */
+static int *nw_race_ids(size_t *count) {
+    size_t n = g_nw.sel_n;
+    int cur = g_nw.cur, max = cur;
+    if (!n || (n == 1 && g_nw.sel[0] == cur) || n >= SIZE_MAX / sizeof(int)) return NULL;
+    for (size_t i = 0; i < n; i++)
+        if (g_nw.sel[i] > max) max = g_nw.sel[i];
+    int *ids = malloc((n + 1) * sizeof(*ids));
+    if (!ids) return NULL;
+    unsigned char *seen = calloc((size_t)max + 1, 1);
+    if (!seen) { free(ids); return NULL; }
+    size_t k = 0;
+    ids[k++] = cur;
+    seen[cur] = 1;
+    for (size_t i = 0; i < n; i++) {
+        int id = g_nw.sel[i];
+        if (seen[id]) continue;
+        ids[k++] = id;
+        seen[id] = 1;
+    }
+    free(seen);
+    if (k == 1) { free(ids); return NULL; }
+    *count = k;
+    return ids;
+}
+
+static int nw_recover(char *why, size_t cap) {
+    size_t count;
+    int *ids = nw_race_ids(&count);
+    if (ids) {
+        /* Пул копирует ids; проигравшим остаются только узлы, живущие до конца процесса.
+         * До следующего круга доживают лишь запасные: победа не своего ведёт к exit. */
+        struct pool_race pr = { .n = count, .ids = ids, .probe = nw_race_probe, .arg = (void *)g_nw.nodes };
+        __atomic_store_n(&nw_cur_tried, 0, __ATOMIC_RELAXED);
+        int w = pool_race_first(&pr, why, cap);
+        free(ids);
+        if (w >= 0 || __atomic_load_n(&nw_cur_tried, __ATOMIC_RELAXED)) return w;
+    }
+    /* Один узел или не хватило ресурсов даже на его старт в гонке. */
+    return hy_race_probe((void *)g_nw.nodes, g_nw.cur, why, cap) == 0 ? g_nw.cur : -1;
+}
+
 static void *nw_thread(void *arg) {
     (void)arg;
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
@@ -432,7 +484,8 @@ static void *nw_thread(void *arg) {
             due = nw_now_ms() + retry * 1000ull;
             continue;
         }
-        if (hy2_probe(cur, NW_TIMEOUT_S, why, sizeof(why), &hs) == 0) {
+        int w = nw_recover(why, sizeof(why));
+        if (w == g_nw.cur) {
             up = 1;
             pthread_mutex_lock(&g_nw.mu);
             g_nw.streak = 0;
@@ -443,20 +496,10 @@ static void *nw_thread(void *arg) {
             due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
             continue;
         }
-        {
-            /* Остальные кандидаты — наперегонки: ответил хоть один — выходим, чтобы выбрать узел заново. */
-            int *others = malloc((g_nw.sel_n ? g_nw.sel_n : 1) * sizeof(*others));
-            size_t on = 0;
-            for (size_t k = 0; others && k < g_nw.sel_n; k++)
-                if (g_nw.sel[k] != g_nw.cur) others[on++] = g_nw.sel[k];
-            struct pool_race pr = { .n = on, .ids = others, .probe = hy_race_probe, .arg = (void *)g_nw.nodes };
-            int w = on ? pool_race_first(&pr, why, sizeof(why)) : -1;
-            free(others);
-            if (w >= 0) {
-                fprintf(stderr, LOG_W2 "узел %s не отвечает, а %s отвечает — выхожу, чтобы выбрать "
-                                "узел заново\n", cur->name, g_nw.nodes[w].name);
-                exit(0);
-            }
+        if (w >= 0) {
+            fprintf(stderr, LOG_W2 "вместо %s ответил %s — выхожу, чтобы выбрать узел заново\n",
+                    cur->name, g_nw.nodes[w].name);
+            exit(0);
         }
         retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
         due = nw_now_ms() + retry * 1000ull;

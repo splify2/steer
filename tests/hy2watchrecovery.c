@@ -1,0 +1,157 @@
+/* Real DOWN watcher and pool (including detached losers). Only the watcher's
+ * clock is virtual; a held probe can be overtaken only by another probe. */
+#define _GNU_SOURCE
+#include "evline.h"
+#include "hy2conn.h"
+#include "pool.h"
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int, const char *);
+
+enum { CURRENT, BACKUP, ALL_FAIL, OOM_IDS, OOM_SEEN, OOM_POOL, NO_CUR_THREAD, CASES };
+static int mode;
+enum { CUR = 2, ALT = 0 };
+static const struct hy2_node nodes[] = {{.name = "backup"}, {.name = "other"}, {.name = "current"}};
+static const int sel[] = {ALT, 1, CUR, ALT, CUR, 1};
+static int ups, downs, direct, races, injected, launching;
+static atomic_int probes[3], backup_auth;
+static sem_t started, release, drained;
+static pthread_key_t loser;
+static void finished(void *p) { assert(p == &drained && sem_post(&drained) == 0); }
+static _Thread_local int watcher;
+static time_t now;
+
+int evline_enabled(void) { return 1; }
+void evline_emit(const char *ev, ...) {
+    if (!strcmp(ev, "up")) { assert(ups == downs); ups++; }
+    else { assert(!strcmp(ev, "down") && ups == downs + 1); downs++; }
+}
+int hy2c_alive(void) { assert(ups == downs + 1); return 0; } /* Never credit worker auth in DOWN. */
+int hy2_probe_initial(const struct hy2_node *n, int s, char *why, size_t cap) {
+    (void)n; (void)s; (void)why; (void)cap; abort();
+}
+int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs) {
+    assert(secs == 8);
+    snprintf(why, cap, "no auth");
+    *hs = 7; /* A finished handshake is not a successful /auth. */
+    if (watcher) {
+        assert(n == nodes + CUR);
+        direct++;
+        if (ups != downs) return -1; /* Two ordinary misses. */
+        assert(mode >= OOM_IDS && injected); /* No serial current timeout before the race. */
+        return mode == OOM_POOL ? -1 : 0; /* Even the fallback needs its own /auth. */
+    }
+    int id = (int)(n - nodes);
+    assert(id >= 0 && id < 3);
+    int attempt = ++probes[id];
+    if (mode == CURRENT && attempt == 1) {
+        if (id == CUR) { assert(sem_wait(&started) == 0); return 0; }
+        if (id == ALT) {
+            assert(pthread_setspecific(loser, &drained) == 0);
+            assert(sem_post(&started) == 0 && sem_wait(&release) == 0);
+            return 0; /* Successful loser from the previous outage. */
+        }
+    }
+    if (mode == CURRENT && id == CUR && attempt == 2) {
+        assert(sem_post(&release) == 0 && sem_wait(&drained) == 0);
+    }
+    if (mode == BACKUP) {
+        if (id == CUR) { assert(sem_post(&started) == 0 && sem_wait(&release) == 0); abort(); }
+        if (id == ALT) { assert(sem_wait(&started) == 0); backup_auth = 1; return 0; }
+    }
+    return -1;
+}
+
+int __real_pool_race_first(const struct pool_race *, char *, size_t);
+int __wrap_pool_race_first(const struct pool_race *r, char *why, size_t cap) {
+    const int want[] = {CUR, ALT, 1};
+    assert(r->n == 3 && !memcmp(r->ids, want, sizeof want));
+    assert(!r->stagger_ms && !r->max_par);
+    races++;
+    launching = 1;
+    int w = __real_pool_race_first(r, why, cap);
+    launching = 0;
+    return w;
+}
+void *__real_malloc(size_t);
+void *__wrap_malloc(size_t n) {
+    if (watcher && mode == OOM_IDS && !launching && downs && !injected) { injected = 1; return NULL; }
+    return __real_malloc(n);
+}
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (watcher && downs && mode == (launching ? OOM_POOL : OOM_SEEN) && !injected) { injected = 1; return NULL; }
+    return __real_calloc(n, size);
+}
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *p) {
+    if (watcher && launching && mode == NO_CUR_THREAD && !injected) { injected = 1; return EAGAIN; }
+    return __real_pthread_create(t, a, fn, p);
+}
+
+int watch_clock(clockid_t clk, struct timespec *ts) {
+    assert(clk == CLOCK_MONOTONIC);
+    watcher = 1;
+    *ts = (struct timespec){.tv_sec = now};
+    return 0;
+}
+int watch_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
+    (void)cv; (void)mu;
+    int delay = (int)(ts->tv_sec - now);
+    now = ts->tv_sec;
+    if (ups > downs) {
+        if (mode >= OOM_IDS && ups == 2) {
+            assert(mode != OOM_POOL && delay == 60 && injected && direct == 3 && downs == 1);
+            assert(races == (mode >= OOM_POOL));
+            _exit(0);
+        }
+        assert(delay == (direct % 2 ? 3 : 60));
+    } else if (delay == 15) {
+        assert(direct == 2 * downs && races == downs - 1);
+    } else if (mode == OOM_POOL) {
+        assert(delay == 30 && injected && direct == 3 && downs == 1 && races == 1);
+        _exit(0);
+    } else {
+        assert(delay == 30 && (mode == CURRENT || mode == ALL_FAIL));
+        assert(downs == (mode == CURRENT ? 2 : 1) && direct == downs * 2 && races == downs);
+        assert(probes[CUR] == downs && probes[ALT] == downs && probes[1] >= 1);
+        _exit(0); /* No up or supervisor exit for the failed round. */
+    }
+    return ETIMEDOUT;
+}
+
+/* A premature exit(0) must fail, not pass the child test. */
+static void supervisor_exit(void) {
+    assert(mode == BACKUP && backup_auth && races == 1 && direct == 2 && ups == 1 && downs == 1);
+}
+int main(void) {
+    const char *names[] = {"current + stale backup", "backup", "all fail", "OOM ids", "OOM seen",
+                           "OOM pool", "no current thread"};
+    for (mode = 0; mode < CASES; mode++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            alarm(6);
+            assert(atexit(supervisor_exit) == 0);
+            assert(pthread_key_create(&loser, finished) == 0);
+            assert(sem_init(&started, 0, 0) == 0 && sem_init(&release, 0, 0) == 0 &&
+                   sem_init(&drained, 0, 0) == 0);
+            hy2_test_watch_start(nodes, sel, sizeof sel / sizeof *sel, CUR, 1, "hy");
+            for (;;) pause();
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid);
+        fprintf(stderr, "hy2watchrecovery: %s: %s\n", names[mode], status ? "FAIL" : "ok");
+        if (status) return 1;
+    }
+    return 0;
+}
