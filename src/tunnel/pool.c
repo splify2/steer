@@ -1421,14 +1421,15 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
  * него: состояние потока заводится заново под новый узел (у VLESS — UUID и Vision), потом связь. */
 static void pl_take(void *dst, void *src) {
     struct pl_sess *d = dst, *s = src;
-    if (d->node != s->node) {
-        d->node = s->node;
-        d->slot = s->slot;
-        d->gen = s->gen;
-        d->ep = s->ep;
-        d->nidx = s->nidx;
-        if (d->opened) g_pl.in->flow_open(d->node, INNER(d), &d->k, d->udp);
-    }
+    int changed_node = d->node != s->node;
+    /* Это поколение взятой связи, не первоначального выбора потока:
+     * между flow_open и выдачей запасной тот же узел мог умереть и вернуться. */
+    d->node = s->node;
+    d->slot = s->slot;
+    d->gen = s->gen;
+    d->ep = s->ep;
+    d->nidx = s->nidx;
+    if (changed_node && d->opened) g_pl.in->flow_open(d->node, INNER(d), &d->k, d->udp);
     g_pl.in->take(INNER(d), INNER(s));
     s->node = NULL;
     s->slot = -1;

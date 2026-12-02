@@ -2995,6 +2995,80 @@ static void t_pool_spares(void) {
     g_fn[0].alive = 1;
 }
 
+/* Между выбором слота в pl_flow_open и выдачей запасной тот же узел умер и вернулся.
+ * Подменён только протокол: проверку, соединение к узлу и выдачу выполняет сам пул. */
+static _Alignas(max_align_t) unsigned char epoch_spare[PL_HDR + sizeof(struct fsess)];
+static int epoch_rotate;
+static int epoch_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+    int rc = f_flow_open(ctx, sess, k, udp);
+    if (rc || !epoch_rotate) return rc;
+    epoch_rotate = 0;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    g_fn[0].alive = 1;
+    pl_check(0);
+    if (!g_pl.slot[0].up || pl_connect(NULL, epoch_spare, 1)) return -1;
+    g_spares[0] = (struct spare){ .sess = epoch_spare, .born_ns = spare_now(), .state = SPARE_READY };
+    g_spare_want = 1;
+    g_spare_syn_ns = 0; /* выдать подготовленную связь без фонового пополнения */
+    return 0;
+}
+
+static void t_pool_spare_epoch(void) {
+    pool_new(1, BY_SITE, 1, NULL);
+    struct conn *old = pm_open(50321, htonl(0x5db80101u));
+    if (!old) { check(0, "spare epoch: original TCP connect"); return; }
+    int old_client = cli_fd(old), old_origin = pm_srv_of(old);
+    unsigned seen = __atomic_load_n(&g_nodes_epoch, __ATOMIC_ACQUIRE);
+    struct spare saved = g_spares[0];
+    int want = g_spare_want;
+    uint64_t syn = g_spare_syn_ns;
+    struct dialer_ops test_ops = f_ops;
+    test_ops.flow_open = epoch_open;
+    epoch_rotate = 1;
+    pl_clear(epoch_spare);
+    g_pl.in = &test_ops;
+    struct conn *fresh = sock_conn_tcp(50322, htonl(0x5db80102u));
+    g_pl.in = &f_ops;
+    int taken = !epoch_rotate && g_spares[0].state == SPARE_EMPTY && pl_fd(epoch_spare) == -1;
+    g_spares[0] = saved;
+    g_spare_want = want;
+    g_spare_syn_ns = syn;
+    pl_close(epoch_spare);
+    int server = fresh && !fresh->pending ? pm_srv_of(fresh) : -1;
+    check(taken && old_origin >= 0 && server >= 0 && old_origin != server,
+          "spare epoch: new TCP client takes a distinct connected spare to the same node");
+    if (server >= 0) {
+        const struct fsess *inner = INNER(SESS(fresh));
+        check(inner->flow_opens == 1, "spare epoch: protocol flow opened only once");
+        nodes_sweep(&seen, now_ns());
+        check(old->aborted && !fresh->aborted, "spare epoch: reset old transport only");
+        conn_deadlines(old, &g_tun, now_ns());
+        check(cli_end(old_client) == 2, "spare epoch: old client sees RST");
+        if (!fresh->aborted) {
+            unsigned char buf[5];
+            cli_put(fresh, "hello", 5);
+            cli_pump(fresh);
+            net_wait_pending(server, 5);
+            check(recv(server, buf, sizeof buf, MSG_DONTWAIT) == 5 && !memcmp(buf, "hello", 5),
+                  "spare epoch: new upstream receives checked bytes");
+            int sent = send(server, "fresh", 5, MSG_NOSIGNAL) == 5;
+            net_wait_pending(fresh->fd, 5);
+            drain_conn(fresh, &g_tun);
+            check(sent && cli_get(cli_fd(fresh), buf, sizeof buf) == 5 && !memcmp(buf, "fresh", 5),
+                  "spare epoch: new client receives checked bytes");
+            g_pl.slot[0].checked_at = 0;
+            pl_lost(NULL, SESS(fresh));
+            check(g_pl.slot[0].lost && g_pl.slot[0].kick, "spare epoch: loss reaches current generation");
+        }
+    }
+    if (old->used) conn_drop(old);
+    if (fresh && fresh->used) conn_drop(fresh);
+    if (old_origin >= 0) close(old_origin);
+    if (server >= 0 && server != old_origin) close(server);
+}
+
 /* Серия отказов установления зовёт проверку узла один раз, а не на каждый следующий отказ: пока
  * клиенты повторяют соединения к молчащему узлу, проверки (каждая — соединение к узлу) шли бы одна
  * за другой. */
@@ -3583,6 +3657,7 @@ static int pool_part(void) {
     t_pool_refill();
     t_pool_dead_recovery();
     t_pool_spares();
+    t_pool_spare_epoch();
     t_pool_kick_once();
     t_pool_unproven();
     t_pool_retry_cap();
