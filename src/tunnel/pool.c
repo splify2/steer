@@ -48,7 +48,7 @@
  *     плановая проверка — до минуты;
  *   - мёртвый узел: соединения слота — в сброс (поколение), и сразу поиск замены среди свободных
  *     кандидатов по порядку предпочтения. Нашёлся — слот на новом узле. Не нашёлся — круг через 15 с:
- *     сперва свой прежний узел, потом свободные кандидаты, с каждым пустым кругом вдвое дольше, до 30 с.
+ *     прежний узел стартует первым в общей гонке со свободными; с каждым пустым кругом вдвое дольше, до 30 с.
  *     Пустой слот (кандидатов при подъёме ответило меньше `active`) ищет узел тем же кругом.
  *
  * ДЕМОНУ — как прежде (evline.h): up с dev и watch, когда устройство поднято; down с причиной, когда
@@ -181,13 +181,17 @@ static struct {
     struct pool_cfg cf;
     const struct dialer_ops *in;
     struct pl_slot *slot;
-    int *live;                  /* запас pl_pick: индексы живых слотов, по числу слотов; под замком */
+    int *live;                  /* индексы живых слотов по возрастанию; всё под mu */
+    int live_valid, live_n, first_assigned;
     int n;                      /* слотов: active, но не больше кандидатов */
     unsigned rr;                /* круг запасных связей */
     int said_up;                /* демону последним сказано up (а не down) */
-    char why[256];              /* причина последней неудачной проверки — для down */
+    char why[256];              /* причина последней неудачной проверки — для down; под mu */
     char dev[16];
-    char sig[512];              /* последний опубликованный состав — писать только на перемене */
+    /* Снимок номеров УЗЛОВ в порядке слотов, под g_pub_mu. Для обычного пула куча не нужна. */
+    int pub_small[64], *pub_large, pub_n; /* pub_n == -1: полного снимка ещё нет */
+    int oom_count;              /* нет памяти на снимок: сказали incomplete, повторить на проверке */
+    int state_pending;          /* файл не заменён целиком, не считать его записанным */
     int *lat;                   /* pick: latency — оценка узла по последнему кругу, мс; -1 не ответил, -2 не мерили */
     int *smp;                   /* пробы круга: lat_n * PL_LAT_SAMPLES, мс; -1 — проба не прошла */
     struct pl_lstat { int ms, jitter, loss; } *lst;    /* среднее, джиттер (мс) и потери (%) узла */
@@ -245,17 +249,32 @@ static unsigned pl_rand(void) {
     return x;
 }
 
+/* Назначение узла слоту и его доступность после запуска менять только здесь, под mu.
+ * Пока состав не менялся, все новые соединения используют тот же индекс. */
+static void pl_slot_set(struct pl_slot *sl, int node, int up) {
+    g_pl.live_valid = 0;
+    sl->node = node;
+    sl->up = up;
+}
+
+static void pl_index_live(void) {
+    g_pl.live_n = 0;
+    g_pl.first_assigned = -1;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.slot[i].node < 0) continue;
+        if (g_pl.first_assigned < 0) g_pl.first_assigned = i;
+        if (g_pl.slot[i].up) g_pl.live[g_pl.live_n++] = i;
+    }
+    g_pl.live_valid = 1;
+}
+
 /* Слот нового соединения по раздаче. Под замком. -1 — ни у одного слота нет узла. Живых нет — мёртвый
  * слот с узлом: соединение откажет быстро (RST), а выход к этому времени уже в отказе у демона. */
 static int pl_pick(const struct flow_key *k) {
-    int *live = g_pl.live, nl = 0, any = -1;
-    for (int i = 0; i < g_pl.n; i++) {
-        if (g_pl.slot[i].node < 0) continue;
-        if (any < 0) any = i;
-        if (g_pl.slot[i].up) live[nl++] = i;
-    }
-    if (!nl) return any;
-    if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return live[pl_rand() % (unsigned)nl];
+    if (!g_pl.live_valid) pl_index_live();
+    int nl = g_pl.live_n;
+    if (!nl) return g_pl.first_assigned;
+    if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return g_pl.live[pl_rand() % (unsigned)nl];
     /* IPv6: слова адреса сворачиваются исключением в одно число, дальше хэш тот же. */
     uint32_t sa = k->src, da = k->dst;
     if (k->v6) {
@@ -268,11 +287,14 @@ static int pl_pick(const struct flow_key *k) {
     uint32_t h = g_pl.cf.by == POOL_BY_SITE_CLIENT ? pl_mix(sa * 0x9e3779b1u) ^ da : da;
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     /* Слот сайта мёртв или пуст — следующий живой по кругу: сайты живых слотов остаются на месте. */
-    for (int d = 0; d < g_pl.n; d++) {
-        const struct pl_slot *sl = &g_pl.slot[(at + d) % g_pl.n];
-        if (sl->node >= 0 && sl->up) return (at + d) % g_pl.n;
+    if (g_pl.slot[at].node >= 0 && g_pl.slot[at].up) return at;
+    int lo = 0, hi = nl;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_pl.live[mid] < at) lo = mid + 1;
+        else hi = mid;
     }
-    return any;
+    return g_pl.live[lo == nl ? 0 : lo];
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
@@ -338,50 +360,81 @@ static void pl_publish(void) {
     pthread_mutex_unlock(&g_pub_mu);
 }
 
-/* Удачная проверка живого узла: если демону последним сказано down (пусть и неверно — снимок
- * разошёлся с жизнью, гонка до g_pub_mu или потерянное событие), сказать up сейчас, а не ждать
- * следующей перемены. Сказано up — ничего: публикация по каждой проверке (раз в interval) писала бы
- * файл состояния зря. said_up читается под тем же замком, под которым меняется. */
+/* На удачной проверке поправить down или повторить незавершённую публикацию. В обычном случае
+ * не собираем снимок и не пишем файл. Путь открытия соединения сюда вовсе не заходит. */
 static void pl_publish_if_down(void) {
     pthread_mutex_lock(&g_pub_mu);
-    if (!g_pl.said_up) pl_publish_locked();
+    if (!g_pl.said_up || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
 }
 
-static void pl_publish_locked(void) {
-    char nodes[480] = "";
-    size_t nn = 0;
-    int any = 0;
-    pthread_mutex_lock(&g_pl.mu);
-    int idx[64], ni = 0;
-    for (int i = 0; i < g_pl.n && ni < 64; i++)
-        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) { idx[ni++] = g_pl.slot[i].node; any = 1; }
-    pthread_mutex_unlock(&g_pl.mu);
-    for (int i = 0; i < ni && nn + 12 < sizeof nodes; i++)
-        nn += (size_t)snprintf(nodes + nn, sizeof nodes - nn, "%s%d", i ? "," : "", idx[i]);
+/* Поле nodes всегда ПОЛНОЕ; "" значит ровно ноль живых. Когда CSV не помещается с обрамлением
+ * или нет снимка из-за OOM, nodes отсутствует. Новый читатель сбрасывает прежний список и хранит
+ * count до следующего полного active; прежний читатель маркер пропускает (его список устаревает).
+ * Полный файл не ограничен трубой. Ни размер сообщения, ни OOM не меняют здоровье выхода. */
+static void pl_active_incomplete(int ni) {
+    evline_emit("active", "incomplete", EVLINE_INT, 1L, "count", EVLINE_INT, (long)ni, (const char *)NULL);
+}
 
-    if (any && !g_pl.said_up) {
+static void pl_active_event(const int *idx, int ni) {
+    if (!evline_enabled()) return;
+    /* Только десятичные цифры и запятые: evline_emit ничего в CSV не экранирует. */
+    char nodes[EVLINE_LINE_MAX - (sizeof("{\"ev\":\"active\",\"nodes\":\"\"}\n") - 1) + 1];
+    if ((size_t)ni > sizeof nodes / 2) { pl_active_incomplete(ni); return; } /* даже однозначные не влезут */
+    size_t n = 0;
+    nodes[0] = '\0';
+    for (int i = 0; i < ni; i++) {
+        int k = snprintf(nodes + n, sizeof nodes - n, "%s%d", i ? "," : "", idx[i]);
+        if (k < 0 || (size_t)k >= sizeof nodes - n) { pl_active_incomplete(ni); return; }
+        n += (size_t)k;
+    }
+    evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
+}
+
+static void pl_publish_locked(void) {
+    char why[sizeof g_pl.why];
+    pthread_mutex_lock(&g_pl.mu);
+    if (!g_pl.live_valid) pl_index_live();
+    int ni = g_pl.live_n, moved = ni != g_pl.pub_n;
+    int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
+    if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
+        idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
+    if (idx) {
+        for (int i = 0; i < ni; i++) {
+            int node = g_pl.slot[g_pl.live[i]].node;
+            if (!moved && idx[i] == node) continue;
+            idx[i] = node;
+            moved = 1;
+        }
+    }
+    if (!ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
+    pthread_mutex_unlock(&g_pl.mu);
+
+    if (ni && !g_pl.said_up) {
         g_pl.said_up = 1;
         pl_up_event();
-    } else if (!any && g_pl.said_up) {
+    } else if (!ni && g_pl.said_up) {
         g_pl.said_up = 0;
-        pl_down_event(g_pl.why);
+        pl_down_event(why);
     }
-    char sig[512];
-    snprintf(sig, sizeof sig, "%d|%s", any, nodes);
+    if (!idx) {
+        if (!g_pl.oom_count) fprintf(stderr, PL_LOG_W "нет памяти под снимок активных узлов — повторим публикацию\n");
+        if (ni != g_pl.oom_count) pl_active_incomplete(ni);
+        g_pl.oom_count = ni;
+        g_pl.pub_n = -1;        /* даже возврат к прежнему составу должен снять incomplete */
+        return;
+    }
+    g_pl.oom_count = 0;
+    g_pl.pub_n = ni;
     unsigned round = __atomic_load_n(&g_pl.lat_round, __ATOMIC_RELAXED);
-    int moved = strcmp(sig, g_pl.sig) != 0;
     /* Страна выхода проверяется на перемене состава, и только когда активный узел один: запрос
      * ушёл бы на любой из нескольких. */
-    if (moved && any && ni == 1) pl_geo_kick();
+    if (moved && ni == 1) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && round == g_pl.sig_round && gver == g_pl.sig_geo) return;   /* файл — и по кругу замера, и по стране */
+    if (!moved && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
     g_pl.sig_round = round;
     g_pl.sig_geo = gver;
-    if (moved) {
-        snprintf(g_pl.sig, sizeof g_pl.sig, "%s", sig);
-        evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
-    }
+    if (moved) pl_active_event(idx, ni);
 
     /* Файл состояния одной строкой: {"pid","up","node","want","slots","by","active":[{"index","name"}]}
      * (pick: latency — ещё "pick" и "latency")
@@ -389,13 +442,14 @@ static void pl_publish_locked(void) {
      * файла proxy-*: один узел); want — сколько просили (active), slots — сколько держим (не больше
      * кандидатов). Верен, пока жив pid (как у hy2-*): kill -9 убрать за собой не даст. */
     if (!g_pl.cf.out || !g_pl.cf.proto->tag) return;
+    g_pl.state_pending = 1;
     char path[4096], tmp[4200];
     if (g_status_path) snprintf(path, sizeof path, "%s", g_status_path);
     else snprintf(path, sizeof path, "%s/%s-%.32s", steer_state_dir(), g_pl.cf.proto->tag, g_pl.cf.out);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), any ? "true" : "false");
+    fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
@@ -476,7 +530,9 @@ static void pl_publish_locked(void) {
         fputc('}', f);
     }
     fputs("]}\n", f);
-    if (fclose(f) != 0 || rename(tmp, path) != 0) { unlink(tmp); return; }
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed || rename(tmp, path) != 0) { unlink(tmp); return; }
+    g_pl.state_pending = 0;
     /* Помощник плагина говорит ядру, что файл состояния переписан (событие state, steer-api.md 2.2). */
     if (g_status_path) evline_emit("state", (const char *)NULL);
 }
@@ -491,6 +547,9 @@ struct race_ctx {
     int (*probe)(void *arg, int id, char *why, size_t why_n);
     void (*on_fail)(void *arg, int id, const char *why);
     void *arg;
+    /* Только до выбора победителя, под mu: claim_arg нужен лишь до возврата из гонки. */
+    int (*claim)(void *, int);
+    void *claim_arg;
     int winner;                         /* id победителя; -1 — пока нет */
     char why[256];
     int refs;                           /* вызывающий и каждый поток пробы */
@@ -520,8 +579,12 @@ static void *race_thread(void *p) {
     pthread_mutex_lock(&rc->mu);
     rc->finished++;
     if (ok && rc->winner < 0) {
-        rc->winner = id;
-        snprintf(rc->why, sizeof rc->why, "%s", why);
+        if (!rc->claim || rc->claim(rc->claim_arg, id)) {
+            rc->winner = id;
+            snprintf(rc->why, sizeof rc->why, "%s", why);
+        } else {
+            snprintf(rc->why, sizeof rc->why, "узел уже занят другим слотом");
+        }
     } else if (!ok && rc->winner < 0) {
         snprintf(rc->why, sizeof rc->why, "%s", why);
     }
@@ -538,7 +601,8 @@ static uint64_t race_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
+static int race_first(const struct pool_race *r, char *why, size_t why_n,
+                      int (*claim)(void *, int), void *claim_arg) {
     if (why_n) why[0] = '\0';
     if (!r->n) return -1;
     struct race_ctx *rc = calloc(1, sizeof(*rc));
@@ -556,6 +620,8 @@ int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
     rc->probe = r->probe;
     rc->on_fail = r->on_fail;
     rc->arg = r->arg;
+    rc->claim = claim;
+    rc->claim_arg = claim_arg;
     rc->winner = -1;
     rc->refs = 1;
     int stagger = r->stagger_ms > 0 ? r->stagger_ms : POOL_RACE_STAGGER_MS;
@@ -611,6 +677,10 @@ int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
     return w;
 }
 
+int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
+    return race_first(r, why, why_n, NULL, NULL);
+}
+
 /* ---- слежка: проверки ---------------------------------------------------------------------------- */
 
 static int pl_probe(int node, char *why, size_t n) {
@@ -639,96 +709,97 @@ static int pl_taken(int c, int except) {
     return 0;
 }
 
-/* Слоту i — живой узел: свой прежний (если own), потом свободные кандидаты по порядку. 1 — нашёлся.
- * Проверки — без замка (до восьми секунд каждая); после каждой неудачной — публикация: если живых
- * не осталось, демон узнаёт об этом сразу, а не после всего круга. */
+struct pl_recovery { int i, prev; unsigned gen; int installed; };
+
+/* Снимок ещё наш? Замер мог занять слот, пока шли пробы. Под замком. */
+static int pl_still_dead(const struct pl_slot *sl, const struct pl_recovery *r) {
+    return !sl->up && sl->node == r->prev && sl->gen == r->gen;
+}
+
+/* Успешная проба и занятие слота — один выбор победителя. Если кандидат теперь занят,
+ * та же гонка продолжится: вторая гонка дублировала бы ещё идущие пробы первой. */
+static int pl_claim(void *arg, int c) {
+    struct pl_recovery *r = arg;
+    struct pl_slot *sl = &g_pl.slot[r->i];
+    pthread_mutex_lock(&g_pl.mu);
+    if (!pl_still_dead(sl, r)) { pthread_mutex_unlock(&g_pl.mu); return 1; } /* уже не наш круг */
+    if (pl_taken(c, r->i)) { pthread_mutex_unlock(&g_pl.mu); return 0; }
+    pl_slot_set(sl, c, 1);
+    if (c != r->prev) {
+        __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
+        sl->unproven = 0;
+    }
+    sl->fails = sl->streak = sl->kick = sl->lost = 0;
+    if (!sl->unproven) sl->retry = PL_RETRY_S;
+    sl->checked_at = pl_now_ms();
+    sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+    r->installed = 1;
+    pthread_mutex_unlock(&g_pl.mu);
+    return 1;
+}
+
+/* Повторный круг: прежнему узлу — первый старт, а не отдельный таймаут перед запасными.
+ * В первом круге после смерти (own=0) он по-прежнему не проверяется. */
 static int pl_refill(int i, int own) {
-    char why[256];
-    int prev = g_pl.slot[i].node;
-    if (own && prev >= 0) {
-        if (pl_probe(prev, why, sizeof why) == 0) {
-            pthread_mutex_lock(&g_pl.mu);
-            struct pl_slot *sl = &g_pl.slot[i];
-            if (sl->node != prev) { pthread_mutex_unlock(&g_pl.mu); return 1; }
-            sl->up = 1;
-            sl->fails = sl->streak = sl->kick = sl->lost = 0;
-            if (!sl->unproven) sl->retry = PL_RETRY_S;     /* оживал без соединений — пауза не сбрасывается */
-            sl->checked_at = pl_now_ms();
-            sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
-            pthread_mutex_unlock(&g_pl.mu);
-            fprintf(stderr, PL_LOG_I "узел %s снова отвечает\n", g_pl.cf.proto->name(pl_node(prev)));
-            pl_publish();
-            return 1;
+    char why[256] = "";
+    pthread_mutex_lock(&g_pl.mu);
+    struct pl_slot *sl = &g_pl.slot[i];
+    if (sl->up) { pthread_mutex_unlock(&g_pl.mu); return 1; }
+    struct pl_recovery r = { .i = i, .prev = sl->node, .gen = sl->gen };
+    size_t first = own && r.prev >= 0, cn = first, n = g_pl.cf.sel_n;
+    /* first может не входить в sel. Список уплотняется на месте; used — занятые и уже
+     * добавленные id. При нехватке памяти свой узел всё ещё можно проверить без потока. */
+    int *cand = n && n <= SIZE_MAX / sizeof(*cand) - first ? malloc((n + first) * sizeof(*cand)) : NULL;
+    unsigned char *used = cand ? calloc(g_pl.lat_n, 1) : NULL;
+    if (used) {
+        for (int j = 0; j < g_pl.n; j++)
+            if (g_pl.slot[j].node >= 0) used[g_pl.slot[j].node] = 1;
+        if (first) cand[0] = r.prev;
+        pl_order(cand + first);
+        for (size_t k = first; k < n + first; k++) {
+            int c = cand[k];
+            if (c < 0 || used[c]) continue;
+            used[c] = 1;
+            cand[cn++] = c;
         }
-        snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
-        pl_publish();
+        free(used);
     }
-    int *ord = malloc(g_pl.cf.sel_n * sizeof(*ord));
-    if (ord) {
-        pthread_mutex_lock(&g_pl.mu);
-        pl_order(ord);
-        pthread_mutex_unlock(&g_pl.mu);
+    pthread_mutex_unlock(&g_pl.mu);
+
+    int c = -1;
+    if (first && cn == 1) {
+        if (pl_probe(r.prev, why, sizeof why) == 0 && pl_claim(&r, r.prev)) c = r.prev;
+    } else if (cn) {
+        struct pool_race pr = { .n = cn, .ids = cand, .probe = pl_race_probe };
+        c = race_first(&pr, why, sizeof why, pl_claim, &r);
     }
-    /* Кандидаты — наперегонки (pool_race_first): мёртвые первые узлы не держат замену по 8 с на каждый.
-     * Победитель может оказаться занятым к моменту записи (другой слот успел раньше) — тогда он
-     * выбывает из списка, и гонка идёт заново среди остальных. */
-    int *cand = malloc((g_pl.cf.sel_n ? g_pl.cf.sel_n : 1) * sizeof(*cand));
-    size_t cn = 0;
-    for (size_t k = 0; cand && k < g_pl.cf.sel_n; k++) {
-        int c = ord ? ord[k] : g_pl.cf.sel[k];
-        pthread_mutex_lock(&g_pl.mu);
-        int busy = c == prev || pl_taken(c, i);
-        pthread_mutex_unlock(&g_pl.mu);
-        if (!busy) cand[cn++] = c;
-    }
-    while (cn) {
-        struct pool_race pr = { .n = cn, .ids = cand, .probe = pl_race_probe, .arg = NULL };
-        int c = pool_race_first(&pr, why, sizeof why);
-        if (c < 0) {
-            if (!g_pl.why[0]) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
-            pl_publish();
-            break;
-        }
-        pthread_mutex_lock(&g_pl.mu);
-        struct pl_slot *sl = &g_pl.slot[i];
-        if (sl->node != prev) { pthread_mutex_unlock(&g_pl.mu); free(ord); free(cand); return 1; }  /* занял замер */
-        if (pl_taken(c, i)) {
-            pthread_mutex_unlock(&g_pl.mu);
-            size_t w = 0;
-            for (size_t k = 0; k < cn; k++) if (cand[k] != c) cand[w++] = cand[k];
-            cn = w;
-            continue;
-        }
-        sl->node = c;
-        sl->up = 1;
-        __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);  /* pl_stale читает без замка */
-        sl->fails = sl->streak = sl->kick = sl->lost = sl->unproven = 0;
-        sl->retry = PL_RETRY_S;
-        sl->checked_at = pl_now_ms();
-        sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
-        pthread_mutex_unlock(&g_pl.mu);
-        if (prev >= 0)
+    free(cand);
+    if (c >= 0) {
+        if (!r.installed) return 1;
+        if (c == r.prev)
+            fprintf(stderr, PL_LOG_I "узел %s снова отвечает\n", g_pl.cf.proto->name(pl_node(c)));
+        else if (r.prev >= 0)
             fprintf(stderr, PL_LOG_W "узел %s не отвечает — вместо него %s\n",
-                    g_pl.cf.proto->name(pl_node(prev)), g_pl.cf.proto->name(pl_node(c)));
+                    g_pl.cf.proto->name(pl_node(r.prev)), g_pl.cf.proto->name(pl_node(c)));
         else
             fprintf(stderr, PL_LOG_I "активный узел %d из %d: %s\n", i + 1, g_pl.n,
                     g_pl.cf.proto->name(pl_node(c)));
-        /* Узел слота сменился: соединения прежнего (если они ещё были) — в сброс. */
-        stack_nodes_changed();
+        if (c != r.prev) stack_nodes_changed();
         pl_publish();
-        free(ord);
-        free(cand);
         return 1;
     }
-    free(cand);
-    free(ord);
+    pthread_mutex_lock(&g_pub_mu);
     pthread_mutex_lock(&g_pl.mu);
-    struct pl_slot *sl = &g_pl.slot[i];
-    sl->due = pl_now_ms() + sl->retry * 1000ull;
-    sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
+    int missed = pl_still_dead(sl, &r);
+    if (missed) {
+        if (*why && (first || !g_pl.why[0])) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
+        sl->due = pl_now_ms() + sl->retry * 1000ull;
+        sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
+    }
     pthread_mutex_unlock(&g_pl.mu);
-    pl_publish();
-    return 0;
+    if (missed) pl_publish_locked();
+    pthread_mutex_unlock(&g_pub_mu);
+    return !missed;
 }
 
 /* Одна проверка слота i: живой — обычная проверка, мёртвый или пустой — круг поиска. */
@@ -769,14 +840,14 @@ static void pl_check(int i) {
         return;
     }
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
-    sl->up = 0;
+    pl_slot_set(sl, node, 0);
     sl->fails = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
     pl_mark_dead(node);
     /* Узел, который оживал и снова не нёс соединения, ищется всё реже, а не заново с 15 с. */
     if (!unproven) sl->retry = PL_RETRY_S;
-    pthread_mutex_unlock(&g_pl.mu);
     snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
+    pthread_mutex_unlock(&g_pl.mu);
     fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
             g_pl.cf.proto->name(pl_node(node)), why);
     stack_nodes_changed();
@@ -998,8 +1069,7 @@ static void pl_lat_rebalance(void) {
                 snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %.60s, %d мс", ws + 1, g_pl.n,
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
-        sl->node = best;
-        sl->up = 1;
+        pl_slot_set(sl, best, 1);
         /* Поколение — новое: запасные связи, серии отказов и обрывы прежнего узла этому слоту больше
          * не счёт (match, seen, lost). Соединения прежнего живого узла не рвутся — pl_stale. */
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
@@ -1322,6 +1392,10 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    free(g_pl.pub_large);
+    g_pl.pub_large = NULL;
+    g_pl.pub_n = -1;
+    g_pl.oom_count = g_pl.state_pending = 0;
     g_pl.in = pc->proto->ops;
     if (g_pl.cf.interval_s <= 0)
         g_pl.cf.interval_s = g_pl.cf.pick == POOL_PICK_LATENCY ? POOL_LAT_INTERVAL_S : POOL_INTERVAL_S;
@@ -1368,8 +1442,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     }
     /* Первый слот — узел, выбранный при подъёме. Проверен перебором — следующая проверка через
      * период; назван человеком — сразу. */
-    g_pl.slot[0].node = pc->first;
-    g_pl.slot[0].up = 1;
+    pl_slot_set(&g_pl.slot[0], pc->first, 1);
     g_pl.slot[0].checked_at = now;
     g_pl.slot[0].due = pc->checked ? now + (uint64_t)g_pl.cf.interval_s * 1000ull : now;
 

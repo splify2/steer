@@ -957,7 +957,7 @@ vless-probe-stream-test: $(BUILD)/vlessprobematch
 	@$(BUILD)/vlessprobematch
 $(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk -o $@ $(filter %.c,$^)
 
 .PHONY: dns-cache-generation-test
 dns-cache-generation-test: all
@@ -1048,3 +1048,17 @@ hy2-recovery-netns-test:
 	sh tests/hy2-initial-ready-netns.sh --recover deny "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
 	sh tests/hy2-supervised-recovery-netns.sh positive "$(PKG)" "$(HY2_SERVER)"
 	sh tests/hy2-supervised-recovery-netns.sh negative "$(PKG)" "$(HY2_SERVER)"
+
+.PHONY: pool-active-consumer-test pool-pick-bench vless-recovery-netns-test vless-active-netns-test vless-bulk-netns-test
+test: pool-active-consumer-test
+pool-active-consumer-test: all $(BUILD)/pkhooks
+	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
+pool-pick-bench:
+	CC="$(CC)" sh tests/poolpickbench.sh
+vless-recovery-netns-test:
+	python3 -B tests/vless-pool-recovery-netns.py "$(PKG)"
+vless-active-netns-test:
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)"
+vless-bulk-netns-test:
+	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --get-mode strict --netem --mib 16
+	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --negative --mib 4
