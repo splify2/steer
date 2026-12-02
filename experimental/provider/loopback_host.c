@@ -2680,7 +2680,9 @@ int steer_prototype_main(int argc, char **argv)
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
     if(h.socks_vpn.named_vless_tls){
         struct rlimit lim;
-        if(argc!=6 || getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<TCP_FD_RESERVE)return 2;
+        /* The parsed TLS flag and (optionally) the state-dir pair must be the
+         * entire option list. Use the existing refs-only store and writer. */
+        if(argc!=(state_dir?8:6) || getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<TCP_FD_RESERVE)return 2;
     }
 #endif
     if(h.experimental_durable_split&&!state_dir)return 2;

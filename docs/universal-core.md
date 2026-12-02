@@ -135,8 +135,9 @@ ClientHello fingerprint или поддержки REALITY объявляется
 и не открывает соединений. Успешный bind передаёт владение CA адаптеру до
 завершения его внутренних задач; при отказе bind профиль остаётся у вызывающего.
 Сам по себе этот интерфейс не регистрирует TLS-выход в спеках. Его использует
-[отдельный volatile-профиль managed Full](../experimental/provider/named-vless-verified-tls.md):
-нужны специальная сборка и флаг запуска. Обычный Full, Nano и лимиты plain
+[отдельный профиль managed Full](../experimental/provider/named-vless-verified-tls.md):
+нужны специальная сборка и флаг запуска. По умолчанию профиль volatile; с
+`--state-dir` сохраняются ревизия и документ со ссылками, но не trust. Обычный Full, Nano и лимиты plain
 VLESS на 48/96 соединений не изменены.
 
 `tests/transportprobe_build.py --named-tls-probe` собирает стенд без подмены

@@ -219,8 +219,9 @@ $(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_BUILD_FLAGS = -DST
 $(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_BUILD_SRC = $(WG_NETNS_SRC)
 $(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): WG_LINK_FLAGS = -Wl,--gc-sections
 $(HY2_WG_TEST_HOSTS) $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE): $(WG_NETNS_SRC)
-$(NAMED_TLS_PAUSE): named_vless_verified_pause.c
-$(NAMED_TLS_PAUSE): HY2_TEST_EXTRA = named_vless_verified_pause.c -Wl,--wrap=cert_verify_server_prepared,--wrap=steer_draft_vless_stream_backend_create
+$(NAMED_TLS_PAUSE): named_vless_verified_pause.c prepare_read_fault.c
+$(NAMED_TLS_PAUSE): HY2_TEST_EXTRA = named_vless_verified_pause.c -Wl,--wrap=cert_verify_server_prepared,--wrap=steer_draft_vless_stream_backend_create \
+    -DSTEER_PREPARE_WRAP_READ prepare_read_fault.c -Wl,--wrap=read,--wrap=__read_chk
 $(BUILD)/named-hy2-peak-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_peak_probe.c -Wl,--wrap=steer_hy2_tcp_write,--wrap=qc_stream_send,--wrap=qc_free
 $(BUILD)/named-hy2-peak-probe: named_hy2_peak_probe.c
 # Instrument allocations in the native client only, never inside QUIC, TLS, or libc.
@@ -302,6 +303,12 @@ named-vless-verified-xray-test: named-vless-verified-prereqs named-vless-verifie
 	    --base "$(abspath $(BUILD)/steer-prototype-hy2-wg-netns)" --nano "$(abspath $(NANO_BIN))" --xray "$(abspath $(XRAY))"
 named-vless-verified-guard-test: named-vless-verified-prereqs $(NAMED_TLS_PAUSE)
 	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_vless_verified_guard_test.py --probe "$(abspath $(NAMED_TLS_PAUSE))" --xray "$(abspath $(XRAY))"
+
+.PHONY: named-vless-verified-state-test
+named-vless-verified-state-test: named-vless-verified-prereqs $(NAMED_TLS_HOST) $(NAMED_TLS_PAUSE) $(BUILD)/store-fault.so
+	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_vless_verified_state_test.py --core "$(abspath $(NAMED_TLS_HOST))" \
+	    --probe "$(abspath $(NAMED_TLS_PAUSE))" --store-shim "$(abspath $(BUILD)/store-fault.so)" --xray "$(abspath $(XRAY))"
+	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_vless_verified_guard_test.py --durable --probe "$(abspath $(NAMED_TLS_PAUSE))" --xray "$(abspath $(XRAY))"
 
 .PHONY: named-vless-capacity-test
 named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns

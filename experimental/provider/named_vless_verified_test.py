@@ -76,7 +76,7 @@ def cli(args, d, cfg, env):
         refused(binary, [FLAG], 2)
     for binary in (args.base, args.core, args.nano):
         refused(binary, [], 1)
-    for flags in ([FLAG, FLAG], [FLAG, '--state-dir', str(d)], ['--vless-outbound-tcp-flows', '96', FLAG],
+    for flags in ([FLAG, FLAG], [FLAG, '--state-dir', str(d), '--experimental-durable-split'], ['--vless-outbound-tcp-flows', '96', FLAG],
                   [FLAG, '--hy2-outbound-tcp-flows', '32'], ['--direct-tcp-clients', '100', FLAG]):
         refused(args.core, flags, 2)
     with soft_nofile(127):

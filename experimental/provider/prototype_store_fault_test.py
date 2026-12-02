@@ -21,12 +21,16 @@ def wait_marker(path):
         time.sleep(0.01)
 
 
-def main(binary, shim):
+def store_preload(binary, shim):
     # ASan requires its runtime first when an interposer is explicitly preloaded.
     dependencies = subprocess.check_output(["ldd", binary], text=True)
     asan = [line.split("=>", 1)[1].split()[0] for line in dependencies.splitlines()
             if "libasan.so" in line and "=>" in line]
-    preload = ":".join(asan + [os.path.abspath(shim)])
+    return ":".join(asan + [os.path.abspath(shim)])
+
+
+def main(binary, shim):
+    preload = store_preload(binary, shim)
     document = {"prototype": "steer-linux-v1", "listeners": [listener("fault-test", free_port())],
                 "routing": {"default": "direct", "rules": []}}
     port = document["listeners"][0]["listen"]["port"]
