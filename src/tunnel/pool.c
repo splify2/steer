@@ -181,7 +181,8 @@ static struct {
     struct pool_cfg cf;
     const struct dialer_ops *in;
     struct pl_slot *slot;
-    int *live;                  /* запас pl_pick: индексы живых слотов, по числу слотов; под замком */
+    int *live;                  /* индексы живых слотов по возрастанию; всё под mu */
+    int live_valid, live_n, first_assigned;
     int n;                      /* слотов: active, но не больше кандидатов */
     unsigned rr;                /* круг запасных связей */
     int said_up;                /* демону последним сказано up (а не down) */
@@ -245,17 +246,32 @@ static unsigned pl_rand(void) {
     return x;
 }
 
+/* Назначение узла слоту и его доступность после запуска менять только здесь, под mu.
+ * Пока состав не менялся, все новые соединения используют тот же индекс. */
+static void pl_slot_set(struct pl_slot *sl, int node, int up) {
+    g_pl.live_valid = 0;
+    sl->node = node;
+    sl->up = up;
+}
+
+static void pl_index_live(void) {
+    g_pl.live_n = 0;
+    g_pl.first_assigned = -1;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.slot[i].node < 0) continue;
+        if (g_pl.first_assigned < 0) g_pl.first_assigned = i;
+        if (g_pl.slot[i].up) g_pl.live[g_pl.live_n++] = i;
+    }
+    g_pl.live_valid = 1;
+}
+
 /* Слот нового соединения по раздаче. Под замком. -1 — ни у одного слота нет узла. Живых нет — мёртвый
  * слот с узлом: соединение откажет быстро (RST), а выход к этому времени уже в отказе у демона. */
 static int pl_pick(const struct flow_key *k) {
-    int *live = g_pl.live, nl = 0, any = -1;
-    for (int i = 0; i < g_pl.n; i++) {
-        if (g_pl.slot[i].node < 0) continue;
-        if (any < 0) any = i;
-        if (g_pl.slot[i].up) live[nl++] = i;
-    }
-    if (!nl) return any;
-    if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return live[pl_rand() % (unsigned)nl];
+    if (!g_pl.live_valid) pl_index_live();
+    int nl = g_pl.live_n;
+    if (!nl) return g_pl.first_assigned;
+    if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return g_pl.live[pl_rand() % (unsigned)nl];
     /* IPv6: слова адреса сворачиваются исключением в одно число, дальше хэш тот же. */
     uint32_t sa = k->src, da = k->dst;
     if (k->v6) {
@@ -268,11 +284,14 @@ static int pl_pick(const struct flow_key *k) {
     uint32_t h = g_pl.cf.by == POOL_BY_SITE_CLIENT ? pl_mix(sa * 0x9e3779b1u) ^ da : da;
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     /* Слот сайта мёртв или пуст — следующий живой по кругу: сайты живых слотов остаются на месте. */
-    for (int d = 0; d < g_pl.n; d++) {
-        const struct pl_slot *sl = &g_pl.slot[(at + d) % g_pl.n];
-        if (sl->node >= 0 && sl->up) return (at + d) % g_pl.n;
+    if (g_pl.slot[at].node >= 0 && g_pl.slot[at].up) return at;
+    int lo = 0, hi = nl;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_pl.live[mid] < at) lo = mid + 1;
+        else hi = mid;
     }
-    return any;
+    return g_pl.live[lo == nl ? 0 : lo];
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
@@ -670,12 +689,11 @@ static int pl_claim(void *arg, int c) {
     pthread_mutex_lock(&g_pl.mu);
     if (!pl_still_dead(sl, r)) { pthread_mutex_unlock(&g_pl.mu); return 1; } /* уже не наш круг */
     if (pl_taken(c, r->i)) { pthread_mutex_unlock(&g_pl.mu); return 0; }
+    pl_slot_set(sl, c, 1);
     if (c != r->prev) {
-        sl->node = c;
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
         sl->unproven = 0;
     }
-    sl->up = 1;
     sl->fails = sl->streak = sl->kick = sl->lost = 0;
     if (!sl->unproven) sl->retry = PL_RETRY_S;
     sl->checked_at = pl_now_ms();
@@ -787,7 +805,7 @@ static void pl_check(int i) {
         return;
     }
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
-    sl->up = 0;
+    pl_slot_set(sl, node, 0);
     sl->fails = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
     pl_mark_dead(node);
@@ -1016,8 +1034,7 @@ static void pl_lat_rebalance(void) {
                 snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %.60s, %d мс", ws + 1, g_pl.n,
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
-        sl->node = best;
-        sl->up = 1;
+        pl_slot_set(sl, best, 1);
         /* Поколение — новое: запасные связи, серии отказов и обрывы прежнего узла этому слоту больше
          * не счёт (match, seen, lost). Соединения прежнего живого узла не рвутся — pl_stale. */
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
@@ -1386,8 +1403,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     }
     /* Первый слот — узел, выбранный при подъёме. Проверен перебором — следующая проверка через
      * период; назван человеком — сразу. */
-    g_pl.slot[0].node = pc->first;
-    g_pl.slot[0].up = 1;
+    pl_slot_set(&g_pl.slot[0], pc->first, 1);
     g_pl.slot[0].checked_at = now;
     g_pl.slot[0].due = pc->checked ? now + (uint64_t)g_pl.cf.interval_s * 1000ull : now;
 

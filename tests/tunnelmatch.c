@@ -2486,7 +2486,7 @@ static void t_pool_pick(void) {
     }
     check(same, "by: site — сайт на одном узле при любом порте и соединении");
     check(per[0] > 30 && per[1] > 30 && per[2] > 30, "by: site — сайты разошлись по всем трём узлам");
-    g_pl.slot[1].up = 0;
+    pl_slot_set(&g_pl.slot[1], g_pl.slot[1].node, 0);
     int kept = 1, moved = 1;
     for (int i = 0; i < 200; i++) {
         k.dst = htonl(0x5db80000u + (uint32_t)i * 7919u);
@@ -2496,7 +2496,7 @@ static void t_pool_pick(void) {
     }
     check(kept, "узел лёг — сайты живых узлов остаются на своих местах");
     check(moved, "узел лёг — его сайты ушли на живые");
-    g_pl.slot[1].up = 1;
+    pl_slot_set(&g_pl.slot[1], g_pl.slot[1].node, 1);
 
     pool_new(3, BY_SITE_CLIENT, 5, NULL);
     pl_check(1);
@@ -2515,6 +2515,62 @@ static void t_pool_pick(void) {
     int cnt[3] = { 0, 0, 0 };
     for (int i = 0; i < 3000; i++) cnt[pl_pick(&k)]++;
     check(cnt[0] > 800 && cnt[1] > 800 && cnt[2] > 800, "by: connection — новые соединения поровну");
+}
+
+static void t_pool_pick_changes(void) {
+    for (int i = 0; i < 3; i++) g_fn[i].alive = 1;
+    pool_new(3, BY_CONNECTION, 3, NULL);
+    check(pl_pick(NULL) == 0, "индекс выбора: сразу доступен только первый слот");
+    pl_check(1);
+    pl_check(2);
+    g_fn[1].alive = 0;
+    pl_check(1); pl_check(1);
+    int seen = 0;
+    for (int i = 0; i < 512; i++) {
+        int s = pl_pick(NULL);
+        seen |= (s >= 0 && s < 3) ? 1 << s : 8;
+    }
+    check(seen == 5, "индекс выбора: после заполнения и отказа середины доступны 0 и 2");
+    g_fn[0].alive = g_fn[2].alive = 0;
+    pl_check(0); pl_check(0); pl_check(2); pl_check(2);
+    check(pl_pick(NULL) == 0, "индекс выбора: при полной потере прежний fallback — первый назначенный");
+    g_fn[2].alive = 1;
+    pl_check(2);
+    check(pl_pick(NULL) == 2, "индекс выбора: после возврата доступен только подтверждённый слот");
+
+    pool_new(2, BY_CONNECTION, 2, NULL);
+    check(pl_pick(NULL) == 0, "индекс выбора: до замера второй слот ещё пуст");
+    g_pl.lat[1] = 5;
+    pl_lat_rebalance();
+    seen = 0;
+    for (int i = 0; i < 256; i++) {
+        int s = pl_pick(NULL);
+        seen |= (s == 0 || s == 1) ? 1 << s : 4;
+    }
+    check(seen == 3, "индекс выбора: слот, заполненный замером, сразу участвует в раздаче");
+
+    for (int i = 0; i < 8; i++) g_sel[i] = i;
+    pool_new(8, BY_SITE, 8, NULL);
+    for (int i = 0; i < 8; i++) pl_slot_set(&g_pl.slot[i], i, i == 2 || i == 5);
+    int ok = 1;
+    for (int family = 0; family < 2; family++) for (int by = BY_SITE; by <= BY_SITE_CLIENT; by++) {
+        g_pl.cf.by = by;
+        for (uint32_t i = 1; i < 128; i++) {
+            uint32_t v[8];
+            for (unsigned j = 0; j < 8; j++) v[j] = pl_mix(i * 8 + j);
+            struct flow_key k = {.v6 = family, .src = v[0], .dst = v[4]};
+            memcpy(k.src6, v, 16); memcpy(k.dst6, v + 4, 16);
+            uint32_t src = family ? v[0] ^ v[1] ^ v[2] ^ v[3] : k.src;
+            uint32_t dst = family ? v[4] ^ v[5] ^ v[6] ^ v[7] : k.dst;
+            unsigned at = pl_mix(by == BY_SITE ? dst : pl_mix(src * 0x9e3779b1u) ^ dst) % 8;
+            if (pl_pick(&k) != (at <= 2 || at > 5 ? 2 : 5)) ok = 0;
+        }
+    }
+    check(ok, "индекс выбора: IPv4/IPv6 site и site_client находят следующий живой с переходом через конец");
+    for (int i = 0; i < 8; i++) pl_slot_set(&g_pl.slot[i], -1, 0);
+    check(pl_pick(NULL) == -1, "индекс выбора: пустому пулу не присваивается слот");
+    pl_slot_set(&g_pl.slot[6], 1, 0);
+    check(pl_pick(NULL) == 6, "индекс выбора: назначенный, но мёртвый слот после пустых");
 }
 
 /* active до 65536 допустимо спекой: новые соединения by: connection идут на все живые слоты, а не на
@@ -3373,6 +3429,7 @@ static int pool_part(void) {
     t_pool_stale();
     t_pool_reup();
     t_pool_pick();
+    t_pool_pick_changes();
     t_pool_many();
     t_pool_refill();
     t_pool_dead_recovery();
@@ -4622,6 +4679,7 @@ static void t_vless_resp_split(void) {
 
 int main(int argc, char **argv) {
     t_down_snapshot();
+    if (argc == 2 && !strcmp(argv[1], "--pool-pick")) { t_pool_pick_changes(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;
     if (argc == 2 && !strcmp(argv[1], "--pool-recovery")) {
         t_pool_dead_recovery();
