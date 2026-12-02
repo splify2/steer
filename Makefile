@@ -199,6 +199,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 		$(MAKE) -s $(BUILD)/spscmatch-tsan && $$R $(BUILD)/spscmatch-tsan; \
 	else echo "spscmatch-tsan: ПРОПУСК — компилятор или система не умеет -fsanitize=thread (это не падение)"; fi
 	@$(BUILD)/tunnelmatch
+	@$(BUILD)/tunnelmatch --spare-clock
 	@$(BUILD)/tunfloodmatch
 	@$(BUILD)/tunnamematch
 	@$(BUILD)/xsconfmatch
