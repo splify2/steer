@@ -2216,6 +2216,61 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     stack_setup(d);
 }
 
+/* Deliver the protocol verdict only after two real latency rebalances. This
+ * fixes the interleaving at the unlocked probe, without timers or a second watcher. */
+static struct pl_slot watch_returned;
+static int watch_return_probe(const void *p, int t, char *why, size_t n) {
+    int rc = f_probe(p, t, why, n);
+    struct pl_slot *sl = &g_pl.slot[0];
+    unsigned gen = sl->gen;
+    check(p == &g_fn[0] && sl->node == 0, "watch: проверка началась на A");
+    for (int target = 1; target >= 0; --target) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.lat[target] = 1;
+        g_pl.lat[1-target] = 200;
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_lat_rebalance();
+        check(sl->up && sl->node == target && sl->gen == ++gen,
+              target ? "watch: слот пересел A → B" : "watch: слот вернулся B → A в новом поколении");
+    }
+    watch_returned = *sl;
+    return rc;
+}
+
+static void t_pool_watch_generation(void) {
+    static const struct pool_proto proto = { .ops = &f_ops, .probe = watch_return_probe, .name = f_name };
+    int saved_pick = g_pick;
+    g_pick = POOL_PICK_LATENCY;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pick = saved_pick;
+    struct pl_slot *sl = &g_pl.slot[0];
+    g_pl.cf.proto = &proto;
+    for (int ok = 0; ok <= 1; ++ok) {
+        g_fn[0].alive = ok;
+        pthread_mutex_lock(&g_pl.mu);
+        pl_kick(0); /* A successful kicked check would increment unproven, even in the same ms. */
+        int i = pl_next();
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_check(i);
+        check(sl->node == 0 && sl->up && sl->gen == watch_returned.gen &&
+              !sl->fails && !sl->unproven && sl->due == watch_returned.due &&
+              sl->checked_at == watch_returned.checked_at,
+              ok ? "watch: поздний успех не приписан вернувшемуся A" :
+                   "watch: поздний отказ не приписан вернувшемуся A");
+    }
+    /* No rebind: on the very same returned generation a failure schedules
+     * confirmation, then a success clears it and restores the normal interval. */
+    g_pl.cf.proto = &f_proto;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && sl->fails == 1 &&
+          sl->due == sl->checked_at + PL_CONFIRM_S * 1000ull, "watch: текущий отказ требует подтверждения");
+    g_fn[0].alive = 1;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && !sl->fails &&
+          sl->due == sl->checked_at + g_pl.cf.interval_s * 1000ull, "watch: текущий успех снимает отказ");
+}
+
 static int down_snapshot_child(void) {
     alarm(5);
     int p[2];
@@ -3718,6 +3773,7 @@ static int pool_part(void) {
     t_pool_many();
     t_pool_refill();
     t_pool_dead_recovery();
+    t_pool_watch_generation();
     t_pool_spares();
     t_pool_spare_epoch();
     t_pool_kick_once();
@@ -4964,6 +5020,7 @@ static void t_vless_resp_split(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
     if (argc == 2 && !strcmp(argv[1], "--pool-deadline-peer")) return deadline_peer_child();
     if (argc == 1) { t_pool_deadline_peer(); t_active_publish(); }

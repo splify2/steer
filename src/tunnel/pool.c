@@ -936,6 +936,7 @@ static void pl_check(int i) {
     pthread_mutex_lock(&g_pl.mu);
     struct pl_slot *sl = &g_pl.slot[i];
     int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick;
+    unsigned gen = sl->gen;
     sl->kick = sl->lost = 0;
     if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
@@ -944,7 +945,8 @@ static void pl_check(int i) {
     char why[256];
     int rc = pl_probe(node, why, sizeof why);
     pthread_mutex_lock(&g_pl.mu);
-    if (sl->node != node) { pthread_mutex_unlock(&g_pl.mu); return; }   /* пересел, пока проверялся */
+    /* Пока шла проба, слот мог пересесть и вернуться на тот же узел. */
+    if (sl->node != node || sl->gen != gen) { pthread_mutex_unlock(&g_pl.mu); return; }
     sl->checked_at = pl_now_ms();
     /* Проверку позвала серия отказов установления, а она прошла: узел принимает проверку и не несёт
      * соединения (сервер с ограничением соединений отвечает на одиночный запрос и молчит на
