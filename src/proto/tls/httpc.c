@@ -309,10 +309,10 @@ struct ctx {
     unsigned orig_port;             /* которому одному уходят q->origin_headers */
 };
 
-/* Сколько ждать: want мс, но не дольше общего срока. 0 — срок вышел. */
-static long budget(const struct ctx *c, long want) {
-    if (!c->end_ms) return want;
-    long left = c->end_ms - mono_ms();
+/* 0 — срок вышел. Причину выбираем до ожидания: поток может проснуться уже после обоих сроков. */
+static long budget(const struct ctx *c, long want, int *by_total) {
+    long left = c->end_ms ? c->end_ms - mono_ms() : want;
+    if (by_total) *by_total = c->end_ms && left <= want;
     if (left <= 0) return 0;
     return left < want ? left : want;
 }
@@ -392,7 +392,7 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     for (int fam = 0; fam < 2 && fd < 0; fam++)
         for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next)
             if ((fam == 0) == (a->ai_family == AF_INET)) {
-                long b = budget(c, cms);
+                long b = budget(c, cms, NULL);
                 if (!b) { WHY("общий срок вышел до соединения"); freeaddrinfo(res); return HTTPC_ETIMEOUT; }
                 fd = connect_one(c, a->ai_addr, a->ai_addrlen, b);
                 if (fd == -2) { timed = 1; fd = -1; }
@@ -402,7 +402,7 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     k->fd = fd;
     if (!u->tls) return 0;
 
-    long b = budget(c, cms);
+    long b = budget(c, cms, NULL);
     if (!b) { WHY("общий срок вышел до рукопожатия"); conn_close(k); return HTTPC_ETIMEOUT; }
     set_timeo(fd, b);
     /* Только http/1.1 в ALPN (alpn_http11): с парой «h2, http/1.1», как у браузера, Cloudflare и Google
@@ -670,13 +670,17 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
         }
         scan = y->raw_n > 3 ? y->raw_n - 3 : 0;
         if (y->raw_n > HTTPC_HDR_MAX) { WHY("заголовки ответа длиннее %u байт", HTTPC_HDR_MAX); return HTTPC_EHDR; }
-        long b = budget(c, ims);
-        if (!b) { WHY("общий срок вышел: ответа нет"); return HTTPC_ETIMEOUT; }
+        int by_total;
+        long b = budget(c, ims, &by_total);
         const unsigned char *p;
         size_t n;
-        int rc = conn_recv(k, b, &p, &n);
+        int rc = b ? conn_recv(k, b, &p, &n) : HTTPC_ETIMEOUT;
         if (rc == 1) { WHY(y->raw_n ? "соединение закрыто посреди заголовков ответа" : "соединение закрыто до ответа"); return y->raw_n ? HTTPC_ETRUNC : HTTPC_EIO; }
-        if (rc == HTTPC_ETIMEOUT) { WHY("срок вышел: сервер молчит (%d мс)", ims); return rc; }
+        if (rc == HTTPC_ETIMEOUT) {
+            if (by_total) WHY("общий срок вышел: ответа нет");
+            else WHY("срок вышел: сервер молчит (%d мс)", ims);
+            return rc;
+        }
         if (rc) { WHY("обрыв чтения ответа"); return rc; }
         if (y->raw_n + n + 1 > cap) {
             size_t nc = (y->raw_n + n + 1) * 2;
@@ -896,11 +900,11 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
         rc = body_push(&c, &b, (const unsigned char *)y.raw + y.hdr_len, y.raw_n - y.hdr_len);
         reply_free(&y);
         while (!rc && !b.done) {
-            long w = budget(&c, ims);
-            if (!w) { WHY("общий срок вышел при скачивании"); rc = HTTPC_ETIMEOUT; break; }
+            int by_total;
+            long w = budget(&c, ims, &by_total);
             const unsigned char *p;
             size_t n;
-            int rr = conn_recv(&k, w, &p, &n);
+            int rr = w ? conn_recv(&k, w, &p, &n) : HTTPC_ETIMEOUT;
             if (rr == 1) {
                 if (b.mode == B_CLOSE) { b.done = 1; break; }
                 WHY(b.mode == B_LEN ? "тело оборвано: пришло %llu байт, не хватает %llu" : "тело оборвано: нет завершающего куска (пришло %llu байт, %llu не учтено)",
@@ -908,7 +912,12 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
                 rc = HTTPC_ETRUNC;
                 break;
             }
-            if (rr == HTTPC_ETIMEOUT) { WHY("срок вышел: сервер молчит (%d мс), получено %llu байт", ims, r->body_n); rc = rr; break; }
+            if (rr == HTTPC_ETIMEOUT) {
+                if (by_total) WHY("общий срок вышел при скачивании");
+                else WHY("срок вышел: сервер молчит (%d мс), получено %llu байт", ims, r->body_n);
+                rc = rr;
+                break;
+            }
             if (rr) { WHY("обрыв чтения тела, получено %llu байт", r->body_n); rc = HTTPC_EIO; break; }
             rc = body_push(&c, &b, p, n);
         }
