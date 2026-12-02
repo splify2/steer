@@ -71,7 +71,7 @@
 #define FULL_TCP_BUDGETS
 #endif
 #define CLIENTS 32
-#define VLESS_CLIENTS 48 /* exclusive Full named VLESS TCP profile */
+#define VLESS_LARGE_CLIENTS 96 /* exclusive Full named VLESS TCP profile */
 #define CAPACITY 16384
 #define DIRECT_CHUNK 4096 /* expanded direct: one in-flight slice per direction */
 #define TCP_FD_RESERVE 128 /* control, listeners, generations and transient opens */
@@ -984,7 +984,7 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
 #endif
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
         case STEER_PROTOTYPE_VLESS: {
-            unsigned n = expanded_vless(h) ? VLESS_CLIENTS : CLIENTS;
+            unsigned n = expanded_vless(h) ? h->client_limit : CLIENTS;
             if (steer_draft_vless_stream_backend_create(h->loop, h->buffers, &bindings[0],
                 &upstream, credentials[i].uuid, g->number, i + 1, n, 2*n, 2*n*CAPACITY,
                 16*CLIENTS, generation_retired, g, &g->vless[i]).code) return 0;
@@ -2530,9 +2530,10 @@ int steer_prototype_main(int argc, char **argv)
             i+=2;
         }
         else if(!strcmp(argv[i],"--vless-outbound-tcp-flows") && i+1<argc && !h.client_limit){
-            if(strcmp(argv[i+1],"48"))return 2;
+            if(!strcmp(argv[i+1],"48"))h.client_limit=48;
+            else if(!strcmp(argv[i+1],"96"))h.client_limit=VLESS_LARGE_CLIENTS;
+            else return 2;
             h.vless_only=1;
-            h.client_limit=VLESS_CLIENTS;
             i+=2;
         }
         else if(!strcmp(argv[i],"--direct-tcp-clients") && i+1<argc && !h.client_limit){
@@ -2559,6 +2560,10 @@ int steer_prototype_main(int argc, char **argv)
     if(h.client_limit || h.hy2_tcp_limit==STEER_HY2_MAX_TCP_FLOWS){
         struct rlimit lim;
         unsigned need=2*(h.client_limit ? h.client_limit : CLIENTS) + TCP_FD_RESERVE;
+        /* Each VLESS binding has a backend eventfd and a lease eventfd.
+         * Old generations can retain all bindings, not only the selected one. */
+        if(h.vless_only && h.client_limit==VLESS_LARGE_CLIENTS)
+            need+=2*GENERATIONS*STEER_POLICY_STREAM_BINDINGS_MAX;
         if(getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<need){
             fprintf(stderr,"%s requires soft NOFILE >= %u\n",
                 !h.client_limit ? "--hy2-outbound-tcp-flows" :

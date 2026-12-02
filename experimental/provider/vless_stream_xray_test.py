@@ -17,7 +17,7 @@ import time
 
 
 @contextlib.contextmanager
-def xray_inbound(binary, identity):
+def xray_process(binary, identity):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -43,7 +43,7 @@ def xray_inbound(binary, identity):
                 except OSError:
                     assert time.monotonic() < deadline, "external Xray startup timeout"
                     time.sleep(.01)
-            yield port
+            yield port, process.pid
         finally:
             process.terminate()
             try:
@@ -52,6 +52,12 @@ def xray_inbound(binary, identity):
                 process.kill()
                 process.wait(timeout=5)
                 raise AssertionError("external Xray shutdown timeout") from None
+
+
+@contextlib.contextmanager
+def xray_inbound(binary, identity):
+    with xray_process(binary, identity) as (port, _):
+        yield port
 
 
 def main():
