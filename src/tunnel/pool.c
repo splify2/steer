@@ -169,6 +169,8 @@ struct pl_slot {
     int fails;                  /* неудачных проверок подряд */
     int streak;                 /* отказов установления подряд */
     int unproven;               /* проверок, прошедших после серии отказов, без удачного соединения между */
+    unsigned rx_at;             /* время последней доставки, мс (mod 2^32); под mu */
+    int degraded;               /* транспорт отвечает, цели не подтверждены */
     int kick;                   /* проверить сейчас */
     int lost;                   /* позвал обрыв связи по порогу молчания: одной неудачи хватит */
     uint64_t due;               /* срок следующей проверки, мс CLOCK_MONOTONIC */
@@ -182,6 +184,7 @@ static struct {
     int *heap;                  /* [n] slot IDs, then [n] inverse positions; optional, under mu */
     uint64_t wait_due;          /* absolute monotonic deadline while the single watcher sleeps */
     struct pool_cfg cf;
+    struct pool_watch_extensions watch;
     const struct dialer_ops *in;
     struct pl_slot *slot;
     int *live;                  /* индексы живых слотов по возрастанию; всё под mu */
@@ -205,6 +208,7 @@ static struct {
     unsigned *dead_at;          /* по индексу узла (lat_n): счёт deaths, когда узел признан мёртвым */
     unsigned deaths;            /* смертей узлов всего */
     unsigned lat_round;         /* кругов замера: файл состояния переписывается и по ним */
+    unsigned health_ver, sig_health; /* состояние целей, под mu / g_pub_mu соответственно */
     unsigned sig_round;         /* круг замера, уже записанный в файл */
     /* Проверка страны выхода (geo.c): для какого узла сделана и что вышло. */
     int geo_busy;               /* поток проверки жив */
@@ -410,14 +414,24 @@ static void pl_active_event(const int *idx, int ni) {
     evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
 }
 
+/* Под mu, только для слота нынешнего поколения. */
+static void pl_degraded(struct pl_slot *sl, int val) {
+    if (sl->degraded == val) return;
+    sl->degraded = val;
+    g_pl.health_ver++;
+}
+
 static void pl_publish_locked(void) {
     char why[sizeof g_pl.why];
     pthread_mutex_lock(&g_pl.mu);
     if (!g_pl.live_valid) pl_index_live();
     /* Setup-time watch index, not a health verdict. Omit for small pools. */
     const char *watch_index = g_pl.n < PL_HEAP_MIN ? NULL : (g_pl.heap ? "heap" : "scan");
+    unsigned health = g_pl.health_ver;
     int pending = g_pl.initial_pending;
-    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n;
+    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n, target_miss = 0;
+    if (g_pl.watch.health) for (int i = 0; i < g_pl.live_n; i++)
+        target_miss += g_pl.slot[g_pl.live[i]].degraded;
     int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
     if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
         idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
@@ -456,8 +470,9 @@ static void pl_publish_locked(void) {
      * ушёл бы на любой из нескольких. */
     if (moved && ni == 1) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
+    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo && health == g_pl.sig_health) return;
     g_pl.sig_round = round;
+    g_pl.sig_health = health;
     g_pl.sig_geo = gver;
     if (moved) pl_active_event(idx, ni);
 
@@ -477,6 +492,7 @@ static void pl_publish_locked(void) {
     fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
     if (pending) fputs(",\"health_pending\":true", f);
+    if (target_miss) fprintf(f, ",\"target_unconfirmed_slots\":%d", target_miss);
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
      * проверка не вышла, geo_mismatch — они разошлись. Поля аддитивны: прежний читатель их пропускает. */
@@ -840,6 +856,8 @@ static int pl_claim(void *arg, int c) {
     if (!pl_still_dead(sl, r)) { pthread_mutex_unlock(&g_pl.mu); return 1; } /* уже не наш круг */
     if (pl_taken(c, r->i)) { pthread_mutex_unlock(&g_pl.mu); return 0; }
     pl_slot_set(sl, c, 1);
+    pl_degraded(sl, 0);
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
     if (c != r->prev) {
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
         sl->unproven = 0;
@@ -948,7 +966,9 @@ static void pl_check(int i) {
     if (node < 0 || !up) { pl_refill(i, 1); return; }
 
     char why[256];
-    int rc = pl_probe(node, why, sizeof why);
+    int (*health)(const void *, int, char *, size_t, int (*)(void *), void *) = g_pl.watch.health;
+    int rc = health ? health(pl_node(node), PL_TIMEOUT_S, why, sizeof why, NULL, NULL)
+                    : pl_probe(node, why, sizeof why);
     pthread_mutex_lock(&g_pl.mu);
     /* Пока шла проба, слот мог пересесть и вернуться на тот же узел. */
     if (sl->node != node || sl->gen != gen) { pthread_mutex_unlock(&g_pl.mu); return; }
@@ -958,14 +978,21 @@ static void pl_check(int i) {
      * параллельные ClientHello). Прежде удачная проверка обнуляла счёт, и такой узел оставался
      * «жив» навсегда: выход числился up, а группа не уходила на запасного члена. Первый такой
      * случай — только счёт, второй подряд, без удачного соединения между, — приговор. */
-    int unproven = rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
-    if (rc == 0 && !unproven) {
-        g_pl.initial_pending = 0;
+    int unproven = !health && rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
+    unsigned rx_at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
+    int fresh = health && rx_at && (unsigned)sl->checked_at - rx_at <= 2000u;
+    if ((rc == 0 && !unproven) || (health && (rc > 0 || fresh))) {
+        /* Получение полезных байтов важнее отрицательной синтетической пробы.
+         * Только транспорт не подтверждает начальное подключение с явным UUID. */
+        int changed = sl->degraded != (rc != 0);
+        pl_degraded(sl, rc != 0);
+        if (rc == 0 || fresh) g_pl.initial_pending = 0;
         sl->fails = sl->streak = 0;
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
         pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
-        pl_publish_if_down();
+        if (changed) pl_publish();
+        else pl_publish_if_down();
         return;
     }
     if (unproven)
@@ -982,6 +1009,8 @@ static void pl_check(int i) {
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
     g_pl.initial_pending = 0;
     pl_slot_set(sl, node, 0);
+    pl_degraded(sl, 0);
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
     pl_rescheduled(i);
     sl->fails = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
@@ -1306,6 +1335,8 @@ static void pl_lat_rebalance(void) {
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
         pl_slot_set(sl, best, 1);
+        pl_degraded(sl, 0);
+        __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
         /* Поколение — новое: запасные связи, серии отказов и обрывы прежнего узла этому слоту больше
          * не счёт (match, seen, lost). Соединения прежнего живого узла не рвутся — pl_stale. */
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
@@ -1547,11 +1578,38 @@ static int pl_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
     return g_pl.in->read(INNER(sess), buf, cap, data, got);
 }
 
+struct pl_delivery {
+    dialer_emit_fn emit;
+    void *arg;
+    int useful;
+};
+
+static int pl_emit(void *arg, const unsigned char *p, size_t n) {
+    struct pl_delivery *d = arg;
+    if (n) d->useful = 1;
+    return d->emit(d->arg, p, n);
+}
+
 static int pl_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
                       dialer_emit_fn emit, void *arg) {
     (void)ctx;
     struct pl_sess *s = sess;
-    return g_pl.in->deliver(s->node, INNER(s), udp, d, n, emit, arg);
+    if (!g_pl.watch.health || s->slot < 0)
+        return g_pl.in->deliver(s->node, INNER(s), udp, d, n, emit, arg);
+    struct pl_delivery delivery = { .emit = emit, .arg = arg };
+    int rc = g_pl.in->deliver(s->node, INNER(s), udp, d, n, pl_emit, &delivery);
+    if (delivery.useful) {
+        unsigned now = (unsigned)pl_now_ms();
+        /* Один общий timestamp на слот; не брать мьютекс на каждый сегмент. */
+        struct pl_slot *sl = &g_pl.slot[s->slot];
+        unsigned at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
+        if (!at || now - at >= 250u) {
+            pthread_mutex_lock(&g_pl.mu);
+            if (sl->gen == s->gen) __atomic_store_n(&sl->rx_at, now, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&g_pl.mu);
+        }
+    }
+    return rc;
 }
 
 static int pl_match(const void *ctx, const void *dst, const void *src) {
@@ -1625,7 +1683,24 @@ static void pl_ready_cb(void *arg, const char *dev) {
 
 /* Слоты и таблица пула по настройке pc; дайлер для стека или NULL — нет памяти. Отдельно от pool_run
  * ради стенда (tests/poolmatch.c): он заводит пул без устройства. */
-static const struct dialer *pool_setup(const struct pool_cfg *pc) {
+/* Размер каждого поля проверяется отдельно: в старом/неполном хвосте
+ * нельзя читать даже часть указателя. Не копировать пользовательский хвост. */
+#define PL_EXT_HAS(n, field) ((n) >= offsetof(struct pool_watch_extensions, field) + sizeof(out->field))
+static int pl_watch_copy(struct pool_watch_extensions *out, const struct pool_watch_extensions *ext) {
+    *out = (struct pool_watch_extensions){0};
+    if (!ext) return 0;
+    size_t n = ext->size;
+    if (!PL_EXT_HAS(n, version) || ext->version != POOL_WATCH_EXT_VERSION) return -1;
+    if (PL_EXT_HAS(n, health)) out->health = ext->health;
+    if (PL_EXT_HAS(n, peer_port)) out->peer_port = ext->peer_port;
+    if (PL_EXT_HAS(n, peer_mark)) out->peer_mark = ext->peer_mark;
+    if (PL_EXT_HAS(n, watch_peer_path)) out->watch_peer_path = ext->watch_peer_path;
+    return 0;
+}
+#undef PL_EXT_HAS
+
+static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
+                                            const struct pool_watch_extensions *watch) {
     /* Сроки слежки — по CLOCK_MONOTONIC: во сне телефона эти часы стоят, и слежка его не будит. */
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
@@ -1633,6 +1708,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    g_pl.watch = watch ? *watch : (struct pool_watch_extensions){0};
     g_pl.initial_pending = !pc->checked && pc->sel_n == 1;
     g_pl.said_up = g_pl.initial_pending ? -1 : 0;
     g_pl.watch_failed = 0;
@@ -1728,6 +1804,10 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     return &d;
 }
 
+static const struct dialer *pool_setup(const struct pool_cfg *pc) {
+    return pool_setup_watch(pc, NULL);
+}
+
 int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
     const struct dialer *d = pool_setup(pc);
     if (!d) return 1;
@@ -1757,14 +1837,26 @@ static int pl_can_halfclose(void *context, const void *ctx, const void *sess) {
  ext->can_halfclose(ext->context, s->node, CINNER(s)) : 0;
 }
 int pool_run_ex(const struct tun_out *o, const struct pool_cfg *pc,
- const struct stack_flow_extensions *ext, stack_ready_fn ready, void *arg) {
- if (!ext) return pool_run(o, pc, ready, arg);
- if (ext->size < sizeof(*ext) || ext->version != STACK_FLOW_EXT_VERSION) return 1;
- const struct dialer *d = pool_setup(pc);
- if (!d) return 1;
- struct pl_ready r = { .ready = ready, .arg = arg };
- const struct stack_flow_extensions adapter = {
- sizeof(adapter), STACK_FLOW_EXT_VERSION, (void *)ext, pl_shutdown_write, pl_read_end, pl_can_halfclose
- };
- return stack_run_ex(o, d, &adapter, pl_ready_cb, &r);
+                const struct stack_flow_extensions *ext, stack_ready_fn ready, void *arg) {
+    return pool_run_with_extensions(o, pc, ext, NULL, ready, arg);
+}
+
+int pool_run_with_extensions(const struct tun_out *o, const struct pool_cfg *pc,
+                             const struct stack_flow_extensions *ext, const struct pool_watch_extensions *watch,
+                             stack_ready_fn ready, void *arg) {
+    struct pool_watch_extensions cfg;
+    if (pl_watch_copy(&cfg, watch) != 0) {
+        fprintf(stderr, PL_LOG_W "неподдерживаемая версия или размер расширения сторожа пула\n");
+        return 1;
+    }
+    if (!ext && !watch) return pool_run(o, pc, ready, arg);
+    if (ext && (ext->size < sizeof(*ext) || ext->version != STACK_FLOW_EXT_VERSION)) return 1;
+    const struct dialer *d = pool_setup_watch(pc, &cfg);
+    if (!d) return 1;
+    struct pl_ready r = { .ready = ready, .arg = arg };
+    if (!ext) return stack_run(o, d, pl_ready_cb, &r);
+    const struct stack_flow_extensions adapter = {
+        sizeof(adapter), STACK_FLOW_EXT_VERSION, (void *)ext, pl_shutdown_write, pl_read_end, pl_can_halfclose
+    };
+    return stack_run_ex(o, d, &adapter, pl_ready_cb, &r);
 }

@@ -86,19 +86,39 @@ int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t 
     return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
 }
 
-int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms) {
+static int probe_targets(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                         int *handshake_ms, int *ttfb_ms, int *target_miss) {
     int rc = TR_EIO;
+    *target_miss = 0;
     for (size_t i = 0; i < sizeof(PROBE_TARGETS) / sizeof(PROBE_TARGETS[0]); i++) {
         int connected = 0;
         rc = probe_once(node, timeout_s, why, why_n, handshake_ms, ttfb_ms,
                         &PROBE_TARGETS[i], &connected);
-        if (rc == 0) return 0;
-        /* До сервера не дошли, либо он нас не признал — цель ни при чём. */
-        if (!connected || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID)
+        if (rc == 0 || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID || rc == TR_EVENCAUTH) {
+            *target_miss = 0;
             return rc;
+        }
+        /* Вторая попытка не отменяет состоявшийся транспорт первой. Для
+         * plaintext один TCP connect не доказывает UUID, но и молчание цели
+         * не доказывает отказ узла. Явный отказ выше остаётся ошибкой. */
+        if (!connected) return rc;
+        *target_miss = 1;
     }
     return rc;
+}
+
+int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                      int *handshake_ms, int *ttfb_ms) {
+    int miss;
+    return probe_targets(node, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss);
+}
+
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
+    int miss;
+    int rc = probe_targets(node, timeout_s, why, why_n, NULL, NULL, &miss);
+    if (!miss) return rc;
+    snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
+    return 1;
 }
 
 static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,

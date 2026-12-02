@@ -25,6 +25,7 @@ LIBS2P_NET_1 {
     s2p_pool_race_first;
     s2p_pool_run;
     s2p_pool_run_ex;
+    s2p_pool_run_with_extensions;
     s2p_pool_set_status_path;
     s2p_qc_close;
     s2p_qc_datagram_max;

@@ -20,6 +20,10 @@ int vless_connect(const struct vless_node *node, struct transport *conn, int tim
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n);
 
+/* Для слежки: 0 — данные цели, 1 — транспорт ответил, цель не подтверждена,
+ * отрицательный код — отказ до транспорта или явное отклонение VLESS. */
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n);
+
 /* То же, но с замерами. Оба в миллисекундах, -1 если до этого шага не дошло:
  *
  *   handshake_ms — от начала TCP до готового транспорта (TCP + TLS + HTTP/2, если он есть).

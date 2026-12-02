@@ -752,8 +752,12 @@ static int vl_deliver(const void *ctx,void *sess,int udp,const unsigned char *rx
 
 /* ---- подъём ---------------------------------------------------------------------------- */
 
+/* При старой net1 даже eager loader должен дойти до конструктора s2pcheck,
+ * а не упасть раньше с undefined symbol. Никакого отката на старый сторож. */
+extern __typeof__(pool_run_with_extensions) pool_run_with_extensions __attribute__((weak));
+
 int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
-                     void (*ready)(void *arg, const char *dev), void *arg) {
+                     const struct pool_watch_extensions *watch, void (*ready)(void *arg, const char *dev), void *arg) {
     /* Идентификатор узла — ДО устройства и потоков, пока узел ещё можно назвать. Дальше он
      * разбирается заново на каждое соединение (vl_flow_open), и отказ там означал бы туннель,
      * который поднят, но закрывает всё подряд (I-097). */
@@ -770,7 +774,12 @@ int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
     const char *halfclose = getenv("STEER_TUN_TCP_HALFCLOSE");
     const struct stack_flow_extensions *extensions =
         halfclose && !strcmp(halfclose, "1") ? vless_flow_extensions() : NULL;
-    return pool_run_ex(o, pc, extensions, ready, arg);
+    if (!watch) return pool_run_ex(o, pc, extensions, ready, arg);
+    if (!pool_run_with_extensions) {
+        fprintf(stderr, "steer: net1 не предоставляет расширение сторожа пула (ABI 1.6) — обновите net1\n");
+        return 2;
+    }
+    return pool_run_with_extensions(o, pc, extensions, watch, ready, arg);
 }
 
 /* Что примет vl_send сейчас (dialer_ops.room): место у транспорта без того, что vl_send ставит

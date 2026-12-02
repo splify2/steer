@@ -351,6 +351,12 @@ static void vl_ready(void *arg, const char *dev) {
 }
 
 /* Узел глазами пула: проверка — та же vless_probe, что при подъёме и у `vless-probe`. */
+static int vl_pool_health(const void *node, int timeout_s, char *why, size_t why_n,
+                          int (*cancel)(void *), void *arg) {
+    (void)cancel; (void)arg;
+    return vless_probe_health(node, timeout_s, why, why_n);
+}
+
 static int vl_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
     return vless_probe(node, timeout_s, why, why_n);
 }
@@ -541,5 +547,8 @@ int cmd_vless(const struct pk_out *po) {
 
     /* Метка, таблица и порт слушателя — из {conf}: их назначило ядро по всей спеке. */
     pc.diag = g_diag;
-    return vless_tunnel_run(&po->tun, &pc, vl_ready, NULL);
+    const struct pool_watch_extensions watch = {
+        .size = sizeof(watch), .version = POOL_WATCH_EXT_VERSION, .health = vl_pool_health,
+    };
+    return vless_tunnel_run(&po->tun, &pc, &watch, vl_ready, NULL);
 }

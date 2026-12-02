@@ -13,7 +13,7 @@ struct event { int at, end; };
 static const struct event *events;
 static int ms, start, part, opens, closes, live;
 static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
-static int vision;
+static int vision, transport_fails;
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
     assert(clk == CLOCK_MONOTONIC);
@@ -45,6 +45,7 @@ int __wrap___poll_chk(struct pollfd *p, nfds_t n, int timeout, size_t bytes) {
 int transport_open(struct transport *t, const struct tr_node *node, int timeout) {
     (void)node;
     assert(!live && timeout == 1);
+    if (transport_fails) return TR_ECONNECT;
     live = 1;
     opens++;
     part = 0;
@@ -117,5 +118,19 @@ int main(void) {
     const struct event padding_only[] = {{73, 25}, {400, -1}};
     fail |= run("Vision padding then payload", padded, 0, 1, 870);
     fail |= run("Vision padding only", padding_only, TR_ECLOSED, 2, 800);
+    char why[160];
+    struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
+    const struct event silent[] = {{2000, -1}};
+    events = silent;
+    assert(vless_probe_health(&node, 1, why, sizeof why) == 1);
+    events = header_only;
+    memcpy(response, (unsigned char[]){0, 2, 0x0a, 0, 'H'}, 5);
+    assert(vless_probe_health(&node, 1, why, sizeof why) == 1);
+    events = whole;
+    assert(vless_probe_health(&node, 1, why, sizeof why) == 0);
+    response[0] = 'H';
+    assert(vless_probe_health(&node, 1, why, sizeof why) == VLESS_CONN_EREJECTED);
+    transport_fails = 1;
+    assert(vless_probe_health(&node, 1, why, sizeof why) == TR_ECONNECT);
     return fail;
 }

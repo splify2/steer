@@ -67,7 +67,8 @@ const struct stack_flow_extensions *vless_flow_extensions(void);
  * процесса, всегда ненулевой — успешного выхода у цикла нет. */
 struct tun_out;
 struct pool_cfg;
+struct pool_watch_extensions;
 int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
-                     void (*ready)(void *arg, const char *dev), void *arg);
+                     const struct pool_watch_extensions *watch, void (*ready)(void *arg, const char *dev), void *arg);
 
 #endif

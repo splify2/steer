@@ -38,6 +38,7 @@
 #include <poll.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -1085,7 +1086,7 @@ static void run_bad(void *arg) {
     pc.nodes = arg;
     pc.stride = sizeof(struct vless_node);
     pc.first = 0;
-    g_run_rc = vless_tunnel_run(&o, &pc, NULL, NULL);
+    g_run_rc = vless_tunnel_run(&o, &pc, NULL, NULL, NULL);
 }
 
 /* I-097: UUID узла не разбирается. Прежде соединение закрывалось молча — ни строки, ни
@@ -2293,6 +2294,91 @@ static void t_pool_watch_generation(void) {
     pl_check(0);
     check(sl->up && sl->gen == watch_returned.gen && !sl->fails &&
           sl->due == sl->checked_at + g_pl.cf.interval_s * 1000ull, "watch: текущий успех снимает отказ");
+}
+
+static int health_result;
+static int f_health(const void *p, int t, char *why, size_t n, int (*cancel)(void *), void *arg) {
+    (void)p; (void)t; (void)cancel; (void)arg;
+    snprintf(why, n, "синтетическая проба");
+    return health_result;
+}
+static int health_emit(void *arg, const unsigned char *p, size_t n) {
+    (void)arg; (void)p; (void)n;
+    return 0;
+}
+static unsigned f_ext_port(const void *p) { (void)p; return 443; }
+static void t_pool_watch_extension(void) {
+    struct pool_watch_extensions ext = {
+        .size = sizeof(ext), .version = POOL_WATCH_EXT_VERSION, .health = f_health,
+        .peer_port = f_ext_port, .peer_mark = 7, .watch_peer_path = 1,
+    }, copy;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.health == f_health &&
+          copy.peer_port == f_ext_port && copy.peer_mark == 7 && copy.watch_peer_path == 1,
+          "ABI: расширение сторожа полностью считывается");
+    ext.size = offsetof(struct pool_watch_extensions, peer_port) + 1;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.health == f_health && !copy.peer_port &&
+          !copy.peer_mark && !copy.watch_peer_path, "ABI: неполный указатель и хвост не читаются");
+    ext.size = sizeof(ext) + 32;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.watch_peer_path == 1,
+          "ABI: неизвестный хвост расширения не копируется");
+    ext.version++;
+    check(pool_run_with_extensions(NULL, NULL, NULL, &ext, NULL, NULL) == 1,
+          "ABI: незнакомая версия отклоняется до запуска");
+    check(pl_watch_copy(&copy, NULL) == 0 && !copy.health && !copy.watch_peer_path,
+          "ABI: старый вход не включает расширение");
+    /* The header alone may end at an unmapped page. At the second offset,
+     * even version is inaccessible and must not be evaluated. */
+    long sys_page = sysconf(_SC_PAGESIZE);
+    check(sys_page > 0, "ABI: размер страницы доступен");
+    if (sys_page <= 0) return;
+    size_t page = (size_t)sys_page;
+    unsigned char *mem = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(mem != MAP_FAILED, "ABI: память с защитной страницей");
+    if (mem == MAP_FAILED) return;
+    if (mprotect(mem + page, page, PROT_NONE) != 0) { munmap(mem, 2 * page); check(0, "ABI: mprotect"); return; }
+    ext.version = POOL_WATCH_EXT_VERSION;
+    size_t n = offsetof(struct pool_watch_extensions, health);
+    ext.size = n;
+    memcpy(mem + page - n, &ext, n);
+    check(pl_watch_copy(&copy, (const void *)(mem + page - n)) == 0 && !copy.health,
+          "ABI: заголовок перед защитной страницей принимается");
+    n = sizeof(ext.size);
+    memcpy(mem + page - n, &n, n);
+    check(pool_run_with_extensions(NULL, NULL, NULL, (const void *)(mem + page - n), NULL, NULL) == 1,
+          "ABI: размер без version отклоняется без чтения защитной страницы");
+    munmap(mem, 2 * page);
+}
+
+static void t_pool_target_health(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    health_result = 1;
+    for (int i = 0; i < 3; i++) { sl->kick = 1; pl_check(0); }
+    check(sl->up && sl->node == 0 && sl->gen == gen && sl->degraded && !sl->fails,
+          "health: недоступность целей не сбрасывает узел и не ищет замену");
+    health_result = -1;
+    struct pl_sess *s = calloc(1, PL_HDR + sizeof(struct fsess));
+    check(s != NULL, "health: память под сессию");
+    if (!s) return;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(s, 0);
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_deliver(NULL, s, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+    free(s);
+    sl->lost = 1;
+    pl_check(0);
+    check(sl->up && sl->gen == gen && !sl->fails, "health: полезные байты важнее пробы");
+    health_result = 0;
+    pl_check(0);
+    check(sl->up && !sl->degraded, "health: успешная цель снимает деградацию");
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
+    health_result = -1;
+    pl_check(0);
+    check(sl->up && sl->fails == 1, "health: одиночный отказ не равен down");
+    pl_check(0);
+    check(sl->gen != gen, "health: подтверждённый отказ узла меняет поколение");
 }
 
 static int down_snapshot_child(void) {
@@ -3800,6 +3886,8 @@ static int pool_part(void) {
     t_pool_refill();
     t_pool_dead_recovery();
     t_pool_watch_generation();
+    t_pool_watch_extension();
+    t_pool_target_health();
     t_pool_spares();
     t_pool_spare_epoch();
     t_pool_kick_once();
