@@ -147,7 +147,10 @@ int run_quiet(const char *const argv[]) {
 
 #include "jsonw.h"
 #include <sys/wait.h>
+static int clock_test_lock(pthread_mutex_t *);
+#define pthread_mutex_lock clock_test_lock
 #include "../src/tunnel/stack.c"
+#undef pthread_mutex_lock
 #include "vldial.h"
 #include "vless_proto.h"
 #include "client.h"
@@ -5022,7 +5025,94 @@ static void t_vless_resp_split(void) {
     free(vs);
 }
 
+/* Publish a spare, or cross its expiry, while a reader is waiting for the
+ * spare lock. Use the real lock, sockets and stack, without timing sleeps. */
+static pthread_barrier_t clock_arrived, clock_updated;
+static _Thread_local int clock_reader;
+
+static int clock_test_lock(pthread_mutex_t *mu) {
+    if (clock_reader && mu == &g_spare_mu) {
+        pthread_barrier_wait(&clock_arrived);
+        pthread_barrier_wait(&clock_updated);
+    }
+    return pthread_mutex_lock(mu);
+}
+
+struct clock_schedule { uint64_t advance; int publish; };
+static void *clock_publish(void *arg) {
+    const struct clock_schedule *s = arg;
+    pthread_mutex_lock(&g_spare_mu);
+    pthread_barrier_wait(&clock_arrived);
+    g_spare_clock_ns += s->advance;
+    if (s->publish) {
+        g_spares[0].born_ns = spare_now();
+        g_spares[0].state = SPARE_READY;
+    }
+    pthread_mutex_unlock(&g_spare_mu);
+    pthread_barrier_wait(&clock_updated);
+    return NULL;
+}
+
+static int clock_fd(const void *p) { return *(const int *)p; }
+static void clock_take(void *d, void *s) { *(int *)d = *(int *)s; *(int *)s = -1; }
+static void clock_close(void *s) { if (close(*(int *)s)) abort(); *(int *)s = -1; }
+
+static int clock_case(int checkout, int new_spare, uint64_t delta, int keep) {
+    static const struct dialer_ops ops = { .fd = clock_fd, .take = clock_take, .close = clock_close };
+    static const struct dialer dialer = { .ops = &ops };
+    struct clock_schedule s = { delta, new_spare };
+    pthread_t writer;
+    int pair[2], taken = -1, got;
+    char c = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
+    g_dl = &dialer;
+    g_spare_want = 1;
+    g_spare_clock_ns = UINT64_C(9000000000);
+    g_spares[0] = (struct spare){ .sess = &pair[0], .born_ns = g_spare_clock_ns,
+                                  .state = new_spare ? SPARE_FILLING : SPARE_READY };
+    if (pthread_create(&writer, NULL, clock_publish, &s)) abort();
+    clock_reader = 1;
+    if (checkout) got = spare_checkout(&taken) == 0;
+    else {
+        spare_sweep();
+        got = g_spares[0].state == SPARE_READY;
+    }
+    clock_reader = 0;
+    if (pthread_join(writer, NULL)) abort();
+
+    int ok = got == keep && g_spares[0].state == (!checkout && keep ? SPARE_READY : SPARE_EMPTY);
+    if (ok && keep) {
+        int fd = checkout ? taken : pair[0];
+        ok = send(pair[1], "x", 1, MSG_NOSIGNAL) == 1 && recv(fd, &c, 1, MSG_DONTWAIT) == 1 && c == 'x';
+    } else if (ok) {
+        ok = recv(pair[1], &c, 1, MSG_DONTWAIT) == 0;
+    }
+    if (taken >= 0) close(taken);
+    if (pair[0] >= 0) close(pair[0]);
+    close(pair[1]);
+    printf("%s newly_ready=%d advance_ns=%llu expected_keep=%d got=%d: %s\n", checkout ? "checkout" : "sweep",
+           new_spare, (unsigned long long)delta, keep, got, ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static int t_spare_clock(void) {
+    const uint64_t ttl = (uint64_t)SPARE_TTL_MS * 1000000;
+    int failures = 0;
+    alarm(15); /* A regression must not hang the suite at a barrier. */
+    if (pthread_barrier_init(&clock_arrived, NULL, 2)) abort();
+    if (pthread_barrier_init(&clock_updated, NULL, 2)) abort();
+    for (int checkout = 0; checkout <= 1; checkout++) {
+        failures += clock_case(checkout, 1, 1, 1);       /* newer than reader arrival */
+        failures += clock_case(checkout, 0, ttl-1, 1);   /* one ns to spare */
+        failures += clock_case(checkout, 0, ttl, 0);     /* expired while waiting */
+    }
+    pthread_barrier_destroy(&clock_arrived);
+    pthread_barrier_destroy(&clock_updated);
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
     if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
     if (argc == 2 && !strcmp(argv[1], "--pool-deadline-peer")) return deadline_peer_child();

@@ -108,6 +108,11 @@ $(BUILD)/capabilitiesmatch: tests/capabilitiesmatch.c src/platform/capabilities.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Isrc/platform -o $@ tests/capabilitiesmatch.c src/platform/capabilities.c
 
+.PHONY: spare-clock-test
+test: spare-clock-test
+spare-clock-test: $(BUILD)/tunnelmatch
+	@$(BUILD)/tunnelmatch --spare-clock
+
 .PHONY: watch-confirm-test
 test: watch-confirm-test
 watch-confirm-test: $(BUILD)/watchconfirmmatch

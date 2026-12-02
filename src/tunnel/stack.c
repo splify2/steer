@@ -1657,9 +1657,10 @@ static int connq_push(const struct connjob *j) {
  * SYN приходят десятками в секунду, не тысячами. */
 static int spare_checkout(void *out) {
     const struct dialer_ops *d = g_dl->ops;
-    uint64_t now = spare_now();
     struct spare *best = NULL;
     pthread_mutex_lock(&g_spare_mu);
+    /* A connector can publish a READY slot while we wait for the lock. */
+    uint64_t now = spare_now();
     for (int i = 0; i < SPARE_MAX; i++) {
         struct spare *sp = &g_spares[i];
         if (sp->state != SPARE_READY) continue;
@@ -1710,8 +1711,8 @@ static int spare_checkout(void *out) {
  * мьютексом — это дешевле, чем одна проверка одного соединения рядом. */
 static void spare_sweep(void) {
     if (g_spare_want <= 0) return;
-    uint64_t now = spare_now();
     pthread_mutex_lock(&g_spare_mu);
+    uint64_t now = spare_now();
     for (int i = 0; i < SPARE_MAX; i++) {
         struct spare *sp = &g_spares[i];
         if (sp->state != SPARE_READY) continue;
