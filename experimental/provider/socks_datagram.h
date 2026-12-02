@@ -11,6 +11,7 @@ struct steer_socks_datagram;
  * generation; an unexpected generation is released and denied. authorize runs
  * for EVERY valid packet before any target is opened or reused; it must evaluate
  * the immutable admitted policy, and return zero only for a permitted target.
+ * It may select a dedicated bounded RX pool for that target (default NULL).
  * The TCP owner calls stop on control EOF or generation retirement. */
 struct steer_socks_datagram_config {
     struct steer_pv1_span inbound, principal;
@@ -18,7 +19,7 @@ struct steer_socks_datagram_config {
     struct s5_address requested_peer;
     uint64_t generation, admission_epoch, idle_ms;
     void *user;
-    int (*authorize)(void *, const struct s5_address *);
+    int (*authorize)(void *, const struct s5_address *,struct steer_draft_datagram_rx_pool **);
     void (*wake)(void *); /* schedule owner turn, never destroy inline */
 };
 int steer_socks_datagram_open(const struct steer_socks_datagram_config *,

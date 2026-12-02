@@ -27,6 +27,7 @@ struct hy2_identity;
 struct steer_hy2_profile {
     struct hy2_identity *identity;
     unsigned live, retired, tcp_limit;
+    struct steer_hy2_udp_budget *udp_budget; /* owner-loop only; never shared via identity */
 };
 struct hy2_identity {
     uint64_t generation;
@@ -414,10 +415,14 @@ void steer_hy2_tcp_destroy(struct steer_hy2_tcp *f) {
     free(f);
 }
 
-/* A deliberately narrow, bounded fixed-target association. The TCP client and
- * UDP association share only the prepared TLS profile and generation limit;
- * each owns its QUIC callbacks, connection, and receive slot. */
-#define UDP_PAYLOAD_MAX 1000u
+/* Paired views share identity, not live quotas. Attach only to the UDP view
+ * on the owner loop; the host budget survives retirement of either view. */
+int steer_hy2_profile_expand_udp(struct steer_hy2_profile *p,struct steer_hy2_udp_budget *budget) {
+    if (!p || !budget || p->live || p->retired || p->udp_budget) return -1;
+    p->udp_budget=budget;
+    return 0;
+}
+int steer_hy2_udp_target_allowed(const char *s) { return s && peer_address(s); }
 struct steer_hy2_udp {
     struct steer_hy2_profile *profile;
     struct qc *quic;
@@ -430,7 +435,7 @@ struct steer_hy2_udp {
     char address[264];
     size_t auth_len, received;
     int receive_present;
-    uint8_t auth[8192], rx[UDP_PAYLOAD_MAX];
+    uint8_t auth[8192], rx[STEER_HY2_UDP_PAYLOAD_MAX];
 };
 
 static void udp_fail(struct steer_hy2_udp *f, enum steer_hy2_state state) {
@@ -521,7 +526,9 @@ int steer_hy2_udp_open(struct steer_hy2_profile *p, uint64_t generation, const c
     uint8_t ip[16];
     char canonical[INET6_ADDRSTRLEN];
     int family = target ? numeric(target, ip) : 0;
-    if (!p || p->retired || p->identity->generation != generation || p->live >= STEER_HY2_DEFAULT_FLOWS ||
+    if (!p || p->retired || p->identity->generation != generation ||
+        (p->udp_budget ? (p->udp_budget->live >= STEER_HY2_OPT_UDP_FLOWS || p->live >= STEER_HY2_OPT_UDP_FLOWS) :
+                         p->live >= STEER_HY2_DEFAULT_FLOWS) ||
         !family || !inet_ntop(family, ip, canonical, sizeof canonical) || !peer_address(canonical) ||
         !port || deadline <= now) return -1;
     struct steer_hy2_udp *f = calloc(1, sizeof *f);
@@ -538,6 +545,7 @@ int steer_hy2_udp_open(struct steer_hy2_profile *p, uint64_t generation, const c
         .flow_manual=1, .bbr=1, .keepalive_ms=10000, .max_data=2*WINDOW, .max_stream_data=WINDOW,
         .send_buf=WINDOW, .datagram_max=1200 };
     if (qc_open(&cfg, &udp_ops, f, &f->quic)) { free(f); return -1; }
+    if (p->udp_budget) p->udp_budget->live++;
     p->live++; *out = f; return 0;
 }
 int steer_hy2_udp_fd(const struct steer_hy2_udp *f) { return qc_fd(f->quic); }
@@ -565,10 +573,10 @@ size_t steer_hy2_udp_message_limit(const struct steer_hy2_udp *f) {
     size_t cap=qc_datagram_max(f->quic);
     if (!head || cap<=head) return 0;
     cap-=head;
-    return cap<UDP_PAYLOAD_MAX?cap:UDP_PAYLOAD_MAX;
+    return cap<STEER_HY2_UDP_PAYLOAD_MAX?cap:STEER_HY2_UDP_PAYLOAD_MAX;
 }
 int steer_hy2_udp_send(struct steer_hy2_udp *f, const void *data, size_t n) {
-    if (!f || f->state != STEER_HY2_READY || (!data && n) || n > UDP_PAYLOAD_MAX) return -1;
+    if (!f || f->state != STEER_HY2_READY || (!data && n) || n > STEER_HY2_UDP_PAYLOAD_MAX) return -1;
     uint8_t wire[1200];
     size_t head = hy2_udp_header(wire, sizeof wire, f->session, ++f->packet, 0, 1, f->address);
     if (!head || n > sizeof wire - head || head + n > qc_datagram_max(f->quic)) return -1;
@@ -591,7 +599,7 @@ void steer_hy2_udp_discard(struct steer_hy2_udp *f) {
 }
 #ifdef STEER_HY2_UDP_TEST
 int steer_hy2_udp_test_inject(struct steer_hy2_udp *f, const void *data, size_t n) {
-    if (!f || (!data && n) || n > UDP_PAYLOAD_MAX) return -1;
+    if (!f || (!data && n) || n > STEER_HY2_UDP_PAYLOAD_MAX) return -1;
     uint8_t wire[1200];
     size_t head = hy2_udp_header(wire, sizeof wire, f->session, 0, 0, 1, f->address);
     if (!head || n > sizeof wire - head) return -1;
@@ -602,5 +610,7 @@ int steer_hy2_udp_test_inject(struct steer_hy2_udp *f, const void *data, size_t 
 #endif
 void steer_hy2_udp_destroy(struct steer_hy2_udp *f) {
     if (!f) return;
-    qc_close(f->quic, 0); qc_free(f->quic); f->profile->live--; free(f);
+    qc_close(f->quic, 0); qc_free(f->quic);
+    if (f->profile->udp_budget) f->profile->udp_budget->live--;
+    f->profile->live--; free(f);
 }

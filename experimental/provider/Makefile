@@ -284,6 +284,17 @@ named-hy2-rx32-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-rx
 # kill-child also cleans up descendants on timeout. No host-network fallback.
 NAMED_TLS_TEST_NS = timeout --kill-after=5s 180s unshare --net --mount --pid --fork --mount-proc \
     --propagation private --kill-child sh -ec 'ip link set lo up; exec "$$@"' sh
+# No public networking or automatic downloads. The enhanced Full is needed to
+# exercise the mutual exclusion on a binary which recognizes *both* options.
+.PHONY: named-hy2-udp24-test named-hy2-udp24-prereqs
+named-hy2-udp24-prereqs:
+	@test -f "$(HYSTERIA_CLI)" && test -x "$(HYSTERIA_CLI)" || { echo 'set HYSTERIA_CLI to the local upstream Hysteria executable' >&2; exit 2; }
+	@test -f "$(NANO_BIN)" && test -x "$(NANO_BIN)" || { echo 'set NANO_BIN to the local steer-nano executable' >&2; exit 2; }
+named-hy2-udp24-test: named-hy2-udp24-prereqs $(BUILD)/steer-prototype-hy2-wg-netns $(NAMED_TLS_HOST) $(BUILD)/hy2-udp-client-test
+	$(NAMED_TLS_TEST_NS) "$(PYTHON)" -EB named_hy2_udp24_test.py --core "$(abspath $(BUILD)/steer-prototype-hy2-wg-netns)" \
+	    --tls-core "$(abspath $(NAMED_TLS_HOST))" --hysteria-cli "$(abspath $(HYSTERIA_CLI))" --nano "$(abspath $(NANO_BIN))" \
+	    --native-probe "$(abspath $(BUILD)/hy2-udp-client-test)"
+
 .PHONY: named-vless-verified-test named-vless-verified-xray-test named-vless-verified-guard-test \
     named-vless-verified-prereqs named-vless-verified-nano-prereq
 named-vless-verified-test: named-vless-verified-xray-test named-vless-verified-guard-test

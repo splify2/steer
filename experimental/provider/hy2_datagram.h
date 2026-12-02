@@ -33,6 +33,10 @@ struct steer_draft_hy2_datagram_services {
         struct steer_pv1_span principal,uint64_t epoch,struct steer_draft_hy2_datagram_binding *);
     void (*release)(void *,struct steer_draft_hy2_datagram_binding *);
 };
+/* Optional owner-loop pool for a route with a known bilateral message bound.
+ * Lifetime exceeds all targets, including deferred closes and quarantine.
+ * Upload admission is still charged to services.budget. */
+struct steer_draft_datagram_rx_pool { unsigned used, slots; uint32_t capacity; };
 struct steer_draft_hy2_datagram_config {
     struct steer_pv1_span inbound,principal;
     struct steer_pv1_endpoint source; /* real QUIC peer, never message payload */
@@ -47,6 +51,8 @@ struct steer_draft_hy2_datagram_config {
 int steer_draft_hy2_datagram_create(const struct steer_draft_hy2_datagram_config *,
     const struct steer_draft_hy2_datagram_services *,struct steer_draft_hy2_datagram **);
 void steer_draft_hy2_datagram_input(struct steer_draft_hy2_datagram *,const uint8_t *,size_t);
+void steer_draft_hy2_datagram_input_bounded(struct steer_draft_hy2_datagram *,
+    const uint8_t *,size_t,struct steer_draft_datagram_rx_pool *);
 void steer_draft_hy2_datagram_poll(struct steer_draft_hy2_datagram *);
 /* Retire denies new session/destination admission, existing targets continue.
  * Stop cancels everything. Destroy is BUSY through deferred callbacks/leases. */

@@ -32,8 +32,9 @@ struct target {
     char address[264],reply_address[264];uint64_t used;
     size_t reply_length,reply_offset,reply_part,reply_count,reply_index;
     uint16_t reply_packet;
+    struct steer_draft_datagram_rx_pool *small;
     uint32_t open_error;
-    int open_pending,open_done,closing,reply_pending,quarantined,receive_reserved,receive_allocated;
+    int open_pending,open_done,closing,reply_pending,quarantined,receive_allocated;
 };
 struct session {
     struct session *next;struct steer_draft_hy2_datagram *owner;
@@ -140,10 +141,14 @@ static struct steer_pv1_flow_metadata metadata(struct steer_draft_hy2_datagram *
         .generation=generation,.inbound_id=a->cfg.inbound,.principal_id=a->cfg.principal,
         .source=a->cfg.source,.destination=destination,.flow_class=STEER_PV1_FLOW_DATAGRAM};return value;
 }
-static struct target *target_create(struct session *s,const char *address){
+static uint32_t rx_size(const struct target *t){
+    return t->small?t->small->capacity:STEER_DRAFT_HY2_UDP_MESSAGE_BYTES;
+}
+static struct target *target_create(struct session *s,const char *address,struct steer_draft_datagram_rx_pool *small){
     struct steer_draft_hy2_datagram *a=s->owner;struct steer_draft_hy2_datagram_binding binding={0};
     char host[2049];uint8_t ip[16];struct steer_pv1_endpoint destination;
-    if(a->retired||a->stopping||a->usage.targets>=a->cfg.max_targets||a->services.budget->receives>=a->services.budget->max_receives||
+    if(a->retired||a->stopping||a->usage.targets>=a->cfg.max_targets||
+       (small ? small->used>=small->slots : a->services.budget->receives>=a->services.budget->max_receives)||
        steer_draft_hy2_address((const uint8_t *)address,strlen(address),host,ip,&destination))return NULL;
     if(a->services.acquire(a->services.context,a->cfg.inbound,a->cfg.principal,a->cfg.admission_epoch,&binding).code)return NULL;
     struct steer_pv1_flow_metadata flow=metadata(a,binding.generation,destination);
@@ -162,11 +167,12 @@ static struct target *target_create(struct session *s,const char *address){
         ctx->next=s->contexts;s->contexts=ctx;a->usage.contexts++;
     }
     struct target *t=calloc(1,sizeof *t);if(!t)return NULL;
-    a->services.budget->receives++;t->receive_reserved=1;
+    unsigned *slots=small?&small->used:&a->services.budget->receives;
+    ++*slots;t->small=small;
     t->session=s;t->context=ctx;t->used=now_ms();t->send.target=t;t->receive.target=t;strcpy(t->address,address);
     t->opening=ctx->association.api->open_target(ctx->association.handle,&destination,
         now_ns()+a->cfg.operation_ms*1000000,opened,t);
-    if(t->opening.disposition!=STEER_PV1_PENDING){a->services.budget->receives--;free(t);return NULL;}
+    if(t->opening.disposition!=STEER_PV1_PENDING){--*slots;free(t);return NULL;}
     t->open_pending=1;
     if(a->dispatch_tail)a->dispatch_tail->dispatch_next=t;else a->dispatch_head=t;
     a->dispatch_tail=t;
@@ -185,6 +191,10 @@ static int queue_packet(struct target *t,const uint8_t *data,size_t length){
     a->usage.packets++;a->services.budget->packets++;t->used=now_ms();return 0;
 }
 void steer_draft_hy2_datagram_input(struct steer_draft_hy2_datagram *a,const uint8_t *data,size_t length){
+    steer_draft_hy2_datagram_input_bounded(a,data,length,NULL);
+}
+void steer_draft_hy2_datagram_input_bounded(struct steer_draft_hy2_datagram *a,const uint8_t *data,size_t length,
+    struct steer_draft_datagram_rx_pool *small){
     struct hy2_udp_msg message;struct session *s;uint8_t *assembled=NULL;size_t size=0;
     if(!a||a->stopping||!data||hy2_udp_parse(data,length,&message)||message.n>65507){if(a)a->usage.dropped_packets++;return;}
     for(s=a->sessions;s&&s->id!=message.sid;s=s->next){}
@@ -207,8 +217,8 @@ void steer_draft_hy2_datagram_input(struct steer_draft_hy2_datagram *a,const uin
     }
     struct target *t=s->targets;
     while(t&&strcmp(t->address,message.addr))t=t->next;
-    if(t&&t->closing)goto drop;
-    if(!t)t=target_create(s,message.addr);
+    if(t&&(t->closing||t->small!=small))goto drop;
+    if(!t)t=target_create(s,message.addr,small);
     if(!t||queue_packet(t,message.data,message.n))goto drop;
     if(assembled)upload_release(a,size?size:1);
     free(assembled);wake(a);return;
@@ -245,11 +255,11 @@ static void pump_target(struct target *t,unsigned *fragment_budget){
     reply_flush(t,fragment_budget);
     if(t->closing||t->open_pending||!t->origin.handle)return;
     if(!t->receive.buffer&&!t->receive.pending){
-        if(65507>a->cfg.max_queued_bytes-a->usage.queued_bytes||a->buffers->allocate(a->services.buffers,65507,&t->receive.buffer).code){close_target(t);return;}
-        t->receive_allocated=1;a->usage.queued_bytes+=65507;
+        if(rx_size(t)>a->cfg.max_queued_bytes-a->usage.queued_bytes||a->buffers->allocate(a->services.buffers,rx_size(t),&t->receive.buffer).code){close_target(t);return;}
+        t->receive_allocated=1;a->usage.queued_bytes+=rx_size(t);
     }
     if(!t->receive.pending&&!t->reply_pending){
-        t->receive.operation=t->origin.api->receive(t->origin.handle,t->receive.buffer,0,65507,
+        t->receive.operation=t->origin.api->receive(t->origin.handle,t->receive.buffer,0,rx_size(t),
             now_ns()+a->cfg.operation_ms*1000000,io_done,&t->receive);
         if(t->receive.operation.disposition!=STEER_PV1_PENDING){close_target(t);return;}
         t->receive.buffer=NULL;t->receive.pending=1;a->usage.operations++;
@@ -285,8 +295,8 @@ void steer_draft_hy2_datagram_poll(struct steer_draft_hy2_datagram *a){
                     if(error.code){t->quarantined=1;a->usage.quarantined++;next=&t->next;continue;}t->origin.handle=NULL;
                 }
                 while(t->head){struct packet *p=t->head;t->head=p->next;packet_free(a,p);}
-                if(t->receive_allocated){if(!t->receive.buffer)abort();a->buffers->release(a->services.buffers,t->receive.buffer);a->usage.queued_bytes-=65507;}
-                if(t->receive_reserved)a->services.budget->receives--;
+                if(t->receive_allocated){if(!t->receive.buffer)abort();a->buffers->release(a->services.buffers,t->receive.buffer);a->usage.queued_bytes-=rx_size(t);}
+                if(t->small)t->small->used--;else a->services.budget->receives--;
                 struct target **global=&a->dispatch_head,*previous=NULL;
                 while(*global!=t){previous=*global;global=&(*global)->dispatch_next;}
                 *global=t->dispatch_next;if(a->dispatch_tail==t)a->dispatch_tail=previous;

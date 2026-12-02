@@ -47,7 +47,7 @@ def cli_peer(binary, crt, key, env, *, udp=False):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
-    config = crt.parent / "capacity-server.yaml"
+    config = crt.parent / f"capacity-server-{port}.yaml"
     config.write_text(f"listen: 127.0.0.1:{port}\ntls:\n  cert: {crt}\n  key: {key}\n"
                       f"auth:\n  type: password\n  password: {env['STEER_LAB_HY2_TOKEN']}\n"
                       f"disableUDP: {str(not udp).lower()}\n")

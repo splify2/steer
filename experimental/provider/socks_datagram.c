@@ -105,6 +105,7 @@ static void readable(struct loop *loop,int fd,uint32_t events,void *user)
     for(unsigned i=0;i<32;i++){
         uint8_t packet[65535],wire[65535];struct sockaddr_in from;socklen_t alen=sizeof from;
         struct s5_address a;const uint8_t *payload;size_t size,head;char target[264];
+        struct steer_draft_datagram_rx_pool *small=NULL;
         ssize_t n=recvfrom(fd,packet,sizeof packet,MSG_DONTWAIT,(void *)&from,&alen);
         if(n<0)break;
         if(alen!=sizeof from || from.sin_family!=AF_INET ||
@@ -112,13 +113,13 @@ static void readable(struct loop *loop,int fd,uint32_t events,void *user)
            (s->peer.sin_port && s->peer.sin_port!=from.sin_port) ||
            s5_udp_parse(packet,(size_t)n,&a,&payload,&size)!=S5_UDP_OK ||
            size>SOCKS_UDP_MAX || address_text(&a,target,sizeof target) ||
-           s->cfg.authorize(s->cfg.user,&a))continue;
+           s->cfg.authorize(s->cfg.user,&a,&small) || (small && size>small->capacity))continue;
         head=hy2_udp_header(wire,sizeof wire,1,0,0,1,target);
         if(!head||size>sizeof wire-head)continue;
         if(!s->peer.sin_port)s->peer=from;
         if(size)memcpy(wire+head,payload,size);
         loop_timer_set(s->idle,(long)s->cfg.idle_ms);
-        steer_draft_hy2_datagram_input(s->route,wire,head+size);
+        steer_draft_hy2_datagram_input_bounded(s->route,wire,head+size,small);
     }
 }
 int steer_socks_datagram_open(const struct steer_socks_datagram_config *cfg,

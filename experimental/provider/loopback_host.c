@@ -225,6 +225,10 @@ struct host {
 #ifdef STEER_PROTOTYPE_HY2
     struct steer_draft_hy2_datagram_budget datagram_budget;
     unsigned hy2_tcp_limit;
+#ifdef FULL_TCP_BUDGETS
+    struct steer_draft_datagram_rx_pool socks_hy2_rx;
+    struct steer_hy2_udp_budget named_hy2_udp;
+#endif
 #endif
     int store_busy, durability_uncertain;
     int experimental_durable_split, split_fenced;
@@ -536,7 +540,8 @@ static void publish_flow(struct client *c, const struct s5_address *target)
 static void socks_udp_wake(void *user) {
     struct client *c=user;loop_timer_set(c->host->work,0);
 }
-static int socks_udp_authorize(void *user,const struct s5_address *a) {
+static int socks_udp_authorize(void *user,const struct s5_address *a,struct steer_draft_datagram_rx_pool **pool) {
+    (void)pool;
     struct client *c=user;
     struct steer_pv1_endpoint dest={.size=sizeof dest,.version=STEER_PV1_DRAFT_LAYOUT,
         .tag=a->type==1?STEER_PV1_ENDPOINT_IPV4:a->type==4?STEER_PV1_ENDPOINT_IPV6:STEER_PV1_ENDPOINT_DOMAIN,
@@ -550,8 +555,17 @@ static int socks_udp_authorize(void *user,const struct s5_address *a) {
     if(decision.action==STEER_POLICY_DIRECT)return 0;
     if(decision.action>=STEER_POLICY_STREAM_BINDING_BASE && c->generation->config) {
         uint32_t i=decision.action-STEER_POLICY_STREAM_BINDING_BASE;
-        if(i<c->generation->config->stream_outbound_count &&
-           c->generation->config->stream_outbounds[i].socks_datagram)return 0;
+        if(i>=c->generation->config->stream_outbound_count)return 1;
+        const struct steer_prototype_stream_outbound *out=&c->generation->config->stream_outbounds[i];
+        if(out->socks_datagram)return 0;
+#ifdef FULL_TCP_BUDGETS
+        if(c->host->socks_hy2_rx.slots && out->hy2_datagram && (a->type==1 || a->type==4)) {
+            char ip[INET6_ADDRSTRLEN];
+            if(!inet_ntop(a->type==1?AF_INET:AF_INET6,a->bytes,ip,sizeof ip) || !steer_hy2_udp_target_allowed(ip))return 1;
+            *pool=&c->host->socks_hy2_rx;
+            return 0;
+        }
+#endif
     }
     return 1;
 }
@@ -1120,6 +1134,11 @@ static int prepare_datagram_routes(struct host *h,struct generation *g,struct ou
         .generation=g->number,.instance_token=g->number,.provider_id={(const uint8_t *)"native-udp",10},
         .prepared_capabilities=STEER_DRAFT_DATAGRAM_BINDING_PREPARED|STEER_DRAFT_DATAGRAM_BINDING_TARGET_DOMAIN,.flow_class=STEER_PV1_FLOW_DATAGRAM};
     struct steer_draft_datagram_route_limits limits={64,64,8,256,8*65507+262144,60000000000ULL};
+#ifdef FULL_TCP_BUDGETS
+    /* Routed I/O charges pending receives as well as sends. Keep all of the
+     * existing upload allowance even when both receive pools are full. */
+    limits.max_queued_bytes+=(uint64_t)h->socks_hy2_rx.slots*h->socks_hy2_rx.capacity;
+#endif
     if(steer_draft_binding_lease_create(h->loop,&identity,4096,datagram_finalized,g,&g->datagram_binding).code||
        steer_draft_datagram_runtime_create(h->loop,h->buffers,64,256,8*65507+262144,&g->datagram_native).code)return 0;
     if(h->resolver&&steer_draft_datagram_use_resolver(g->datagram_native,h->resolver).code)return 0;
@@ -1141,6 +1160,9 @@ static int prepare_datagram_routes(struct host *h,struct generation *g,struct ou
         }
 #endif
         if(!g->config->stream_outbounds[i].hy2_datagram)continue;
+#ifdef FULL_TCP_BUDGETS
+        if(h->socks_hy2_rx.slots && (!credentials || steer_hy2_profile_expand_udp(credentials[i].hy2_udp,&h->named_hy2_udp)))return 0;
+#endif
         if(!credentials||!credentials[i].hy2_udp||
            steer_hy2_datagram_backend_create(h->loop,h->buffers,credentials[i].hy2_udp,g->number,i+1,
              4*CLIENTS,2*CLIENTS*CAPACITY,16*CLIENTS,STEER_PROTOTYPE_HY2_OUTBOUND_DRAIN_MS,
@@ -1272,6 +1294,10 @@ static int initialize_host(struct host *h, struct client *clients)
     steer_draft_hy2_datagram_budget_init(&h->datagram_budget);
     /* Keep the original TCP byte and slot reserve even at full UDP envelope. */
     if (n == CLIENTS) limits=steer_draft_prototype_buffer_limits(n,h->chunk,1);
+#ifdef FULL_TCP_BUDGETS
+    limits.max_buffers+=h->socks_hy2_rx.slots;
+    limits.max_bytes+=(uint64_t)h->socks_hy2_rx.slots*(h->socks_hy2_rx.capacity+256u);
+#endif
 #endif
 #if defined(STEER_PROTOTYPE_VLESS_OUTBOUND) || defined(STEER_PROTOTYPE_SOCKS_OUTBOUND)
     /* One bounded handshake buffer per pending TCP open, in addition to relay. */
@@ -2142,6 +2168,12 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
     }
 #endif
 #ifdef FULL_TCP_BUDGETS
+    if(h->socks_hy2_rx.slots){
+        n=snprintf(out+used,capacity-used,",\"socksHy2UdpReceiveSlots\":%u,\"maxSocksHy2UdpReceiveSlots\":%u,\"namedHy2UdpConnections\":%u",
+            h->socks_hy2_rx.used,h->socks_hy2_rx.slots,h->named_hy2_udp.live);
+        if(n<0||(size_t)n>=capacity-used)return 0;
+        used+=(size_t)n;
+    }
     if (h->client_limit == CLIENTS || expanded_vless(h)) {
         n=snprintf(out+used,capacity-used,",\"vlessTcpStreamsPerOutbound\":%u",h->client_limit);
         if(n<0||(size_t)n>=capacity-used)return 0;
@@ -2649,6 +2681,12 @@ int steer_prototype_main(int argc, char **argv)
             h.socks_vpn.named_vless_tls=1;i++;
         }
 #endif
+        else if(!strcmp(argv[i],"--hy2-outbound-udp-flows") && i+1<argc && !h.socks_hy2_rx.slots){
+            if(strcmp(argv[i+1],"24"))return 2;
+            h.socks_hy2_rx.slots=STEER_HY2_OPT_UDP_FLOWS;
+            h.socks_hy2_rx.capacity=STEER_HY2_UDP_PAYLOAD_MAX;
+            i+=2;
+        }
         else if(!strcmp(argv[i],"--hy2-outbound-tcp-flows") && i+1<argc && !h.hy2_tcp_limit){
             if(!strcmp(argv[i+1],"16"))h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
             else if(!strcmp(argv[i+1],"24"))h.hy2_tcp_limit=STEER_HY2_EXPANDED_TCP_FLOWS;
@@ -2680,6 +2718,9 @@ int steer_prototype_main(int argc, char **argv)
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
     if(h.socks_vpn.named_vless_tls){
         struct rlimit lim;
+#ifdef FULL_TCP_BUDGETS
+        if(h.socks_hy2_rx.slots)return 2; /* exclusive startup profiles, in either CLI order */
+#endif
         /* The parsed TLS flag and (optionally) the state-dir pair must be the
          * entire option list. Use the existing refs-only store and writer. */
         if(argc!=(state_dir?8:6) || getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<TCP_FD_RESERVE)return 2;
@@ -2692,15 +2733,19 @@ int steer_prototype_main(int argc, char **argv)
 #endif
     if(h.client_limit&&(linked_wg||inbound_validate||inbound_runtime))return 2;
 #ifdef FULL_TCP_BUDGETS
-    if(h.client_limit || h.hy2_tcp_limit==STEER_HY2_MAX_TCP_FLOWS){
+    if(h.socks_hy2_rx.slots && (h.client_limit||linked_wg||inbound_validate||inbound_runtime))return 2;
+    if(h.client_limit || h.hy2_tcp_limit==STEER_HY2_MAX_TCP_FLOWS || h.socks_hy2_rx.slots){
         struct rlimit lim;
         unsigned need=2*(h.client_limit ? h.client_limit : CLIENTS) + TCP_FD_RESERVE;
+        /* Allow the 32 controls + relays, plus one backend FD per RX slot. */
+        if(h.socks_hy2_rx.slots)need+=h.socks_hy2_rx.slots+STEER_DRAFT_HY2_UDP_RECEIVES;
         /* Each VLESS binding has a backend eventfd and a lease eventfd.
          * Old generations can retain all bindings, not only the selected one. */
         if(h.vless_only && h.client_limit==VLESS_LARGE_CLIENTS)
             need+=2*GENERATIONS*STEER_POLICY_STREAM_BINDINGS_MAX;
         if(getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<need){
             fprintf(stderr,"%s requires soft NOFILE >= %u\n",
+                h.socks_hy2_rx.slots ? "--hy2-outbound-udp-flows" :
                 !h.client_limit ? "--hy2-outbound-tcp-flows" :
                 h.vless_only ? "--vless-outbound-tcp-flows" : "--direct-tcp-clients",need);
             return 2;

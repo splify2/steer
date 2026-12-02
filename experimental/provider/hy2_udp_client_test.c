@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 static uint64_t now_ms(void) {
@@ -118,11 +119,57 @@ static void profile_quota(struct steer_hy2_profile *p, uint16_t udp_port, uint16
     while (nu) steer_hy2_udp_destroy(u[--nu]);
 }
 
+/* Check the actual owner counter at each synchronous return, not just settled
+ * STATUS. Use two paired identities so a per-profile cap cannot mask a leak. */
+static void udp24_account(uint16_t upstream,const char *ca,const char *token,uint16_t port) {
+    struct steer_hy2_udp_budget budget={0};
+    struct steer_hy2_profile *tcp[2],*udp[2];
+    struct steer_hy2_udp *held[23],*last,*extra;
+    int idle=fd_count();
+    for(unsigned i=0;i<2;i++) {
+        assert(!steer_hy2_profile_prepare_pair(7+i,"127.0.0.1",upstream,"localhost",ca,token,&tcp[i],&udp[i]));
+        assert(!steer_hy2_profile_expand_udp(udp[i],&budget));
+    }
+    assert(!steer_hy2_profile_destroy(tcp[0])); /* UDP outlives its sibling */
+    uint64_t now=now_ms(),end=now+10000;
+    for(unsigned i=0;i<23;i++) {
+        assert(!steer_hy2_udp_open(udp[0],7,"127.0.0.1",port,now,end,&held[i]));
+        assert(budget.live==i+1);
+    }
+    steer_hy2_profile_retire(udp[0]); /* retired generation still charges 23 */
+    int at23=fd_count();
+    struct rlimit saved,limit;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved)); limit=saved; limit.rlim_cur=0;
+    for(unsigned i=0;i<3;i++) {
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        assert(steer_hy2_udp_open(udp[1],8,"127.0.0.1",port,now,end,&extra) && !extra);
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+        assert(budget.live==23 && fd_count()==at23);
+        assert(!steer_hy2_udp_open(udp[1],8,"127.0.0.1",port,now,end,&last));
+        assert(budget.live==24 && steer_hy2_udp_state(last)==STEER_HY2_OPENING);
+        steer_hy2_udp_drive(last,end,0); /* failed opening still owns native resources */
+        assert(steer_hy2_udp_state(last)==STEER_HY2_TIMEOUT && budget.live==24);
+        int at24=fd_count();
+        assert(steer_hy2_udp_open(udp[1],8,"127.0.0.1",port,now,end,&extra) && !extra);
+        assert(budget.live==24 && fd_count()==at24 && steer_hy2_profile_destroy(udp[1])==-1);
+        steer_hy2_udp_destroy(last);
+        assert(budget.live==23 && fd_count()==at23);
+    }
+    assert(!steer_hy2_profile_destroy(udp[1]) && !steer_hy2_profile_destroy(tcp[1]));
+    for(unsigned i=23;i;i--) { steer_hy2_udp_destroy(held[i-1]); assert(budget.live==i-1); }
+    assert(!steer_hy2_profile_destroy(udp[0]) && fd_count()==idle);
+    puts("PASS native accounting: 3 failed opens at 23; opening/timeout=24, N+1 refused until destroy; 23 -> 0, FD restored");
+}
+
 int main(int argc, char **argv) {
     int quota = argc == 7 && !strcmp(argv[4], "quota");
     assert(argc == 5 || quota);
     int before = quota ? fd_count() : 0;
     const char *token = getenv("STEER_LAB_HY2_TOKEN");
+    if (!strcmp(argv[4],"udp24-account")) {
+        udp24_account((uint16_t)atoi(argv[1]),argv[2],token,(uint16_t)atoi(argv[3]));
+        return 0;
+    }
     struct steer_hy2_profile *profile = NULL;
     assert(!steer_hy2_profile_prepare(7, "127.0.0.1", (uint16_t)atoi(argv[1]),
                                        "localhost", argv[2], token, &profile));

@@ -7,7 +7,8 @@
 
 struct steer_hy2_profile;
 enum { STEER_HY2_DEFAULT_FLOWS = 16, STEER_HY2_EXPANDED_TCP_FLOWS = 24,
-       STEER_HY2_MAX_TCP_FLOWS = 32 };
+       STEER_HY2_MAX_TCP_FLOWS = 32, STEER_HY2_OPT_UDP_FLOWS = 24,
+       STEER_HY2_UDP_PAYLOAD_MAX = 1000 };
 struct steer_hy2_tcp;
 enum steer_hy2_state {
     STEER_HY2_OPENING, STEER_HY2_READY, STEER_HY2_FINISHED,
@@ -30,6 +31,12 @@ int steer_hy2_profile_prepare_pair(uint64_t generation, const char *upstream,
 /* Owner only, before handing the prepared TCP profile to the backend.
  * Datagram admission keeps its original bound. */
 int steer_hy2_profile_set_tcp_limit(struct steer_hy2_profile *, unsigned limit);
+/* Owner-loop only, before handing the dedicated managed UDP profile to a
+ * backend. Shared counter outlives every generation and is charged through
+ * destruction, including connections retained in the router target cache. */
+struct steer_hy2_udp_budget { unsigned live; };
+int steer_hy2_profile_expand_udp(struct steer_hy2_profile *,struct steer_hy2_udp_budget *);
+int steer_hy2_udp_target_allowed(const char *numeric_address);
 void steer_hy2_profile_retire(struct steer_hy2_profile *);
 /* NULL is a no-op. Returns -1 (without consuming) while any flow owns it. */
 int steer_hy2_profile_destroy(struct steer_hy2_profile *);

@@ -30,7 +30,7 @@ static struct steer_pv1_error evaluate(void *p,const struct steer_pv1_flow_metad
     *action=flow->destination.port==f->port[1]?STEER_DRAFT_DATAGRAM_ROUTE_BLOCK:STEER_DRAFT_DATAGRAM_ROUTE_DIRECT;
     return (struct steer_pv1_error){0,0};
 }
-static int authorize(void *p,const struct s5_address *a){struct fixture *f=p;f->checks++;return !a->port;}
+static int authorize(void *p,const struct s5_address *a,struct steer_draft_datagram_rx_pool **pool){(void)pool;struct fixture *f=p;f->checks++;return !a->port;}
 static struct steer_pv1_error acquire(void *p,struct steer_pv1_span in,struct steer_pv1_span principal,
     uint64_t epoch,struct steer_draft_hy2_datagram_binding *out) {
     struct fixture *f=p;(void)in;(void)principal;assert(epoch==9);f->acquired++;
