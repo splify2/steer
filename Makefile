@@ -1131,3 +1131,12 @@ hy2-interop-netns-test:
 	STEER_TUN_TCP_HALFCLOSE=1 HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh bulk
 	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh
 	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh netem
+
+# Измерительные стенды релиза: не входят в test и не пересобирают переданный пакет.
+STEER_BIN ?= $(PKG)/steerd
+XRAY ?= /root/.cache/xray/26.11.9/xray
+HY2 ?= /root/.cache/upstream/hysteria-linux-amd64
+PERF230_ARGS ?=
+.PHONY: perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all
+perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
+	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" $(PERF230_ARGS)
