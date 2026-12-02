@@ -6,6 +6,7 @@
 
   TCP :80    GET /big.bin — файл заданного размера (случайное, но одно и то же содержимое: по нему
              сверяется хеш), PUT /up — принимает тело и отвечает числом принятых байт;
+  TCP :8108  без запроса отправляет первые 256 КиБ файла и закрывает соединение;
   UDP :53    ответчик DNS: на любой запрос типа A отвечает 192.0.2.53 (разбор вопроса — руками);
   UDP :7     эхо: возвращает датаграмму как есть (проверка фрагментации: 3000 байт не влезают в один
              датаграмм QUIC);
@@ -18,6 +19,7 @@ import hashlib
 import http.server
 import os
 import socket
+import socketserver
 import struct
 import threading
 
@@ -55,8 +57,9 @@ def main():
     big = os.path.join(a.dir, "big.bin")
     h = hashlib.sha256()
     with open(big, "wb") as f:
-        blk = hashlib.sha256(b"hy2").digest() * 1024
-        for _ in range(a.mb * 32):
+        for i in range(a.mb * 32):
+            # Repeated blocks would hide an aligned deletion followed by a duplicate.
+            blk = hashlib.shake_256(b"hy2" + i.to_bytes(8, "big")).digest(32768)
             f.write(blk)
             h.update(blk)
     with open(os.path.join(a.dir, "big.sha256"), "w") as f:
@@ -83,6 +86,23 @@ def main():
             self.end_headers()
             self.wfile.write(body)
 
+    class ServerFirst(socketserver.BaseRequestHandler):
+        def handle(self):
+            with open(big, "rb") as f:
+                self.request.sendall(f.read(256 * 1024))
+            self.request.shutdown(socket.SHUT_WR)
+            self.request.settimeout(8)
+            if self.request.recv(1):
+                raise ValueError("unexpected client data on server-first flow")
+            # Hysteria closed the target socket. A client FIN sent before this
+            # point could legitimately end its two-way copy before the reply.
+            with open(os.path.join(a.dir, f"server-first.{self.server.completed}"), "xb"):
+                pass
+            self.server.completed += 1
+
+    first = socketserver.TCPServer((a.ip, 8108), ServerFirst)
+    first.completed = 0
+    threading.Thread(target=first.serve_forever, daemon=True).start()
     srv = http.server.ThreadingHTTPServer((a.ip, 80), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=udp_loop, args=(a.ip, 53, dns_answer), daemon=True).start()

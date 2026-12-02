@@ -33,7 +33,10 @@ struct hy2_flow {
     uint8_t rx_fin;             /* сервер закончил передачу: после очереди — конец потока */
     uint8_t tx_fin_requested;   /* no further application bytes accepted */
     uint8_t tx_fin_queued;      /* FIN and bytes now owned by QUIC until ACK/close */
+    uint8_t tx_payload;         /* application data, not the HY2 request, used this half */
+    uint8_t tx_fin_wait;        /* empty FIN refused; wait for authoritative terminal flags */
     uint8_t sclosed;            /* поток QUIC закрыт целиком: ему не слать и не сбрасывать */
+    uint8_t tx_stopped;         /* peer stopped an idle send half after a complete response */
     uint8_t gone;               /* соединение QUIC кончилось: связь оборвана, потока больше нет */
     uint8_t aborted;            /* конец — обрыв, а не закрытие (клиенту RST, а не FIN) */
     uint8_t act;                /* в списке «отправка идёт» (hq.act): ждёт подтверждений узла */

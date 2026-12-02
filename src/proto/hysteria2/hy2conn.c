@@ -810,8 +810,13 @@ static void flow_up_flush(struct hy2_flow *f) {
     struct hq *h = f->q;
     if (f->gone || f->sclosed) return;
     if (!f->up_n) {
-        if(f->tx_fin_requested&&!f->tx_fin_queued) {
-            if(qc_stream_send(h->qc,f->sid,NULL,0,1)<0) flow_kill(f,0);
+        if(f->tx_fin_requested&&!f->tx_fin_queued&&!f->tx_fin_wait) {
+            ssize_t rc=qc_stream_send(h->qc,f->sid,NULL,0,1);
+            /* STOP_SENDING may disable writes before on_stream_close reports
+             * which half failed. No upload to lose on a server-first flow;
+             * keep receiving and let that callback classify the outcome. */
+            if(rc==QC_ENOSTREAM&&!f->tx_payload&&!f->act) f->tx_fin_wait=1;
+            else if(rc<0) flow_kill(f,0);
             else f->tx_fin_queued=1;
         }
         return;
@@ -878,10 +883,14 @@ static int udp_send(struct hy2_flow *f, const uint8_t *d, size_t n) {
 
 int hy2c_send(struct hy2_flow *f, const unsigned char *d, size_t n) {
     struct hq *h = f->q;
+    /* A server-first connection gets a zero-byte dialer kick before the local
+     * FIN. Its request was already opened: this doesn't send anything. */
+    if (!n && h && f->tx_stopped && !f->aborted && !f->gone) return SEND_OK;
     if (!h || !h->qc || h->dead || f->gone || f->sclosed || f->state != FL_OPEN) return SEND_FATAL;
     if (f->udp) return udp_send(f, d, n);
     if (f->tx_fin_requested) return SEND_FATAL;
     if (!n) return SEND_OK;         /* запрос потока ушёл при открытии: серверу, говорящему первым, нечего добавить */
+    f->tx_payload=1;
     if (f->up_n) {
         /* Остаток ещё ждёт места: порядок байт дороже скорости, новое — за ним. */
         if (up_append(f, d, n) != 0) return SEND_FATAL;
@@ -942,6 +951,9 @@ int hy2c_has_data(const struct hy2_flow *f) {
 long hy2c_room(const struct hy2_flow *f) {
     struct hq *h = f->q;
     if (f->udp) return -1;
+    /* One read distinguishes local EOF from new payload on the stopped half:
+     * shutdown_write is a no-op, but send still rejects any further bytes. */
+    if (h && f->tx_stopped && !f->aborted && !f->gone) return 1;
     if (!h || !h->qc || f->gone || f->sclosed) return 0;
     size_t r = qc_stream_room(h->qc, f->sid);
     return (long)(r > f->up_n ? r - f->up_n : 0);
@@ -966,11 +978,13 @@ void hy2c_close(struct hy2_flow *f) {
 int hy2c_shutdown_write(struct hy2_flow *f) {
     struct hq *h=f->q;
     if(f->udp) return SEND_UNSUPPORTED;
+    if(h && f->tx_stopped && !f->aborted && !f->gone) return SEND_OK;
     if(f->tx_fin_queued) return SEND_OK;
     if(!h||!h->qc||h->dead||f->gone||f->sclosed||f->state!=FL_OPEN) return SEND_FATAL;
     f->tx_fin_requested=1;
     flow_up_flush(f);
     if(f->aborted||f->gone) return SEND_FATAL;
+    if(f->tx_fin_wait) return SEND_AGAIN;  /* peer close/teardown wakes the stack */
     if(!f->tx_fin_queued) { act_add(h,f);return SEND_AGAIN; }
     return SEND_OK;
 }
@@ -1219,6 +1233,14 @@ static void on_stream_close(void *u, int64_t sid, uint64_t err) {
     unsigned terminal=qc_stream_terminal_flags(h->qc,sid);
     struct hy2_flow *f = flow_by_sid(h, sid);
     if (!f) return;
+    /* A completed download may end with STOP_SENDING(0) on our *send*
+     * half. Snapshot before act_del: a live upload remains active until its
+     * accepted application bytes have been acknowledged. Never turn a failed
+     * upload or a peer receive reset into clean EOF. A server-first flow may
+     * already have requested an empty FIN; it carried no application bytes. */
+    int stopped = terminal == (QC_STREAM_TERMINAL_AVAILABLE | QC_STREAM_TX_RESET) &&
+                  !err && f->state == FL_OPEN && f->rx_fin && !f->aborted &&
+                  !f->act && !f->up_n && (!f->tx_fin_requested || !f->tx_payload);
     f->sclosed = 1;                         /* потока QUIC больше нет: ни слать, ни сбрасывать */
     act_del(h, f);
     if (f->state == FL_RESP) {
@@ -1227,25 +1249,63 @@ static void on_stream_close(void *u, int64_t sid, uint64_t err) {
     }
     /* Transport closure is not evidence of STREAM FIN: RESET_STREAM code0 is
      * also terminal. Only the data callback can establish a clean peer EOF. */
-    if(err||!f->rx_fin||(terminal&(QC_STREAM_RX_RESET|QC_STREAM_TX_RESET))) { flow_kill(f,0);return; }
+    if(err||!f->rx_fin||(!stopped&&(f->tx_fin_wait||
+       (terminal&(QC_STREAM_RX_RESET|QC_STREAM_TX_RESET))))) {
+        flow_kill(f,0);return;
+    }
+    f->tx_fin_wait = 0;
+    f->tx_stopped = stopped;
     stack_sess_rx(f);
 }
 
 #ifdef STEER_HY2_RESPONSE_TEST
 extern int qc_test_terminal(unsigned,uint64_t,uint64_t,void (*)(void *,struct qc *,uint64_t),void *);
-struct terminal_case { struct hq *h;uint64_t expected;int failed; };
+struct terminal_case { struct hq *h;uint64_t expected;int failed,empty_fin; };
 static void terminal_case_done(void *user,struct qc *q,uint64_t error) {
     struct terminal_case *test=user;test->h->qc=q;
     if(error!=test->expected)test->failed=1;
+    if(test->empty_fin) {
+        struct hy2_flow *f=flow_by_sid(test->h,0);
+        /* qc_test_terminal has no live TX stream: the real shutdown path must
+         * defer ENOSTREAM, not accept FIN, kill the receiver, or poll to retry. */
+        for(int i=0;i<2;i++)
+            if(hy2c_shutdown_write(f)!=SEND_AGAIN||!f->tx_fin_wait||
+               f->act||f->tx_fin_queued||f->aborted)test->failed=1;
+    }
     on_stream_close(test->h,0,error);test->h->qc=NULL;
 }
-int hy2c_test_terminal_ex(int peer_fin,unsigned flags,uint64_t rx,uint64_t tx,uint64_t expected) {
-    struct hq h={0};struct hy2_flow f={0};struct terminal_case test={&h,expected,0};
+int hy2c_test_terminal_ex(int peer_fin,unsigned flags,uint64_t rx,uint64_t tx,uint64_t expected,
+                          int upload) {
+    struct hq h={0};struct hy2_flow f={0};struct terminal_case test={&h,expected,0,upload==4};
     h.state=S_UP;h.nflows=1;f.q=&h;f.sid=0;f.state=FL_OPEN;
     list_add(&h,&f);sid_add(&h,&f);
-    if(peer_fin)on_stream_data(&h,0,NULL,0,1);
+    const uint8_t tail[]={9,4,0,3,7}, *data;
+    size_t got=0;
+    if(upload==1)act_add(&h,&f);              /* accepted, awaiting ACK */
+    if(upload==2 && up_append(&f,tail,1))return -1; /* not yet accepted by QUIC */
+    if(upload==3)f.tx_payload=f.tx_fin_requested=1;
+    if(upload==5)f.tx_fin_queued=f.tx_fin_requested=1;
+    on_stream_data(&h,0,tail,sizeof tail,peer_fin);
     int result=qc_test_terminal(flags,rx,tx,terminal_case_done,&test);
-    int aborted=f.aborted;flow_release(&f,0);
+    int aborted=f.aborted;
+    if(aborted) {
+        if(hy2c_read(&f,2,&data,&got)!=-1 || got)test.failed=1;
+    } else {
+        for(size_t off=0;off<sizeof tail;) {
+            if(hy2c_read(&f,2,&data,&got)||!got||got>sizeof tail-off||
+               memcmp(data,tail+off,got)) { test.failed=1;break; }
+            off+=got;
+        }
+        if(hy2c_read(&f,2,&data,&got)!=-1 || got)test.failed=1;
+        if(flags&QC_STREAM_TX_RESET) {
+            if(!f.tx_stopped || hy2c_room(&f)!=1 || hy2c_send(&f,NULL,0)!=SEND_OK ||
+               hy2c_shutdown_write(&f)!=SEND_OK || f.tx_fin_requested!=(upload==4||upload==5) ||
+               f.tx_fin_queued!=(upload==5) ||
+               hy2c_send(&f,tail,1)!=SEND_FATAL)test.failed=1;
+        }
+    }
+    flow_release(&f,0);
+    while(h.freeb) { struct pblk *next=h.freeb->next;free(h.freeb);h.freeb=next; }
     return result||test.failed?-1:aborted;
 }
 int hy2c_test_terminal(int peer_fin,uint64_t error) {

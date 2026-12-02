@@ -28,7 +28,7 @@
 # сервера (HY2_SERVER, иначе извлекается из образа tobyxdd/hysteria:v2 через docker create/cp).
 # Клиент — раскладка libs (LIBS, по умолчанию build/libs-host; её собирает tests/libs-test.sh).
 #
-# Использование: tests/run-hy2.sh [smoke|bench]; smoke — только короткие TCP/UDP проверки.
+# Использование: tests/run-hy2.sh [smoke|bulk|bench]; bulk — короткий gate целых 8-МиБ ответов.
 set -u
 cd "$(dirname "$0")/.."
 
@@ -213,6 +213,69 @@ stop_client() {
     nsc ip link del hy 2>/dev/null
 }
 
+# Проверяем не только хеш stdout конвейера: ошибка curl при обрыве не должна
+# теряться, а число фактически полученных байтов показывает, где оборвался ответ.
+bulk_get() (
+    local_file="$WORK/body.$1"
+    rc=0
+    nsc curl --noproxy '*' -fsS -m 60 -o "$local_file" "http://$TARGET/big.bin" || rc=$?
+    bytes=0 sha=none
+    if [ -f "$local_file" ]; then
+        bytes=$(wc -c <"$local_file")
+        sha=$(sha256sum "$local_file" | cut -d' ' -f1)
+        rm -f "$local_file"
+    fi
+    printf 'request=%s curl=%s bytes=%s sha256=%s\n' "$1" "$rc" "$bytes" "$sha"
+    [ "$rc" = 0 ] && [ "$bytes" -eq 8388608 ] && [ "$sha" = "$WANT_SHA" ]
+)
+
+bulk_parallel() {
+    pids=""
+    for i in 1 2 3 4 5 6; do
+        bulk_get "$1-$i" >"$WORK/result.$i" 2>&1 & pids="$pids $!"
+    done
+    good=0
+    for p in $pids; do if wait "$p"; then good=$((good + 1)); fi; done
+    if [ "$good" != 6 ]; then cat "$WORK"/result.[1-6]; fi
+    check "TCP: шесть одновременных загрузок по 8 МиБ ($1)" 6 "$good"
+}
+
+bulk_server_first() {
+    first_sha=$(head -c 262144 "$WORK/www/big.bin" | sha256sum | cut -d' ' -f1)
+    nsc python3 - "$TARGET" "$first_sha" "$WORK/www" <<'PY'
+import hashlib, socket, sys, time
+from pathlib import Path
+
+for i in range(6):
+    with socket.socket() as sock:
+        sock.settimeout(8)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        sock.connect((sys.argv[1], 8108))
+        body = bytearray(sock.recv(4096))
+        if not body:
+            sys.exit("server-first: premature EOF")
+        # Don't race the server's copy from its target against our FIN. Leave
+        # the reply unread while waiting for the independent target's witness.
+        end = time.monotonic() + 8
+        marker = Path(sys.argv[3], f"server-first.{i}")
+        while not marker.exists():
+            if time.monotonic() >= end:
+                sys.exit("server-first: target did not observe close")
+            time.sleep(0.01)
+        sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > 262144:
+                sys.exit("server-first: excess data")
+        if len(body) != 262144 or hashlib.sha256(body).hexdigest() != sys.argv[2]:
+            sys.exit(f"server-first {i}: incorrect body ({len(body)} bytes)")
+PY
+    check "TCP: шесть ответов без запроса, FIN клиента до конца чтения" 0 "$?"
+}
+
 URI="hysteria2://hunter2@$SIP:4433/?insecure=1"
 echo "run-hy2: сервер $("$HY2" version 2>/dev/null | grep -i '^version' | head -1)"
 
@@ -255,13 +318,22 @@ PY
     echo "run-hy2 smoke: $pass passed, $fail failed"
     [ "$fail" = 0 ]; exit $?
 fi
-start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; }
-got="$(nsc curl -s -m 60 "http://$TARGET/big.bin" | sha256sum | cut -d' ' -f1)"
-check "TCP: файл 8 МиБ прошёл целиком (хеш)" "$WANT_SHA" "$got"
+start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; exit 1; }
+got=$(bulk_get single); rc=$?
+[ "$rc" = 0 ] || echo "$got"
+check "TCP: файл 8 МиБ прошёл целиком (curl, размер, хеш)" 0 "$rc"
+if [ "${1:-}" = bulk ]; then
+    for batch in 1 2 3; do bulk_parallel "$batch"; done
+    bulk_server_first
+    if [ "$fail" != 0 ]; then
+        echo "run-hy2 bulk: журнал клиента:"; tail -50 "$WORK/client.log"
+    fi
+    echo "run-hy2 bulk: $pass passed, $fail failed"
+    [ "$fail" = 0 ]; exit $?
+fi
 head -c 3000000 /dev/zero > "$WORK/up.bin"
 check "TCP: загрузка на сервер (PUT) 3000000 байт" "3000000" "$(nsc curl -s -m 60 -T "$WORK/up.bin" "http://$TARGET/up")"
-nsc sh -c "for i in 1 2 3 4 5 6; do curl -s -m 60 http://$TARGET/big.bin | sha256sum & done; wait" > "$WORK/par.txt"
-check "TCP: шесть соединений разом, все хеши верны" "6" "$(grep -c "^$WANT_SHA" "$WORK/par.txt")"
+bulk_parallel full
 dns="$(nsc dig +short +time=3 +tries=1 @"$TARGET" -p 53 x.test A 2>&1)"
 check "UDP: DNS через туннель" "192.0.2.53" "$dns"
 udp_echo() {  # размер
