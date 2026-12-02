@@ -1,7 +1,6 @@
 /* Формат целиком — в шапке evline.h. Здесь — запись (сторона помощника) и разбор (сторона
  * демона) одной и той же строки. */
 #include "evline.h"
-#include "jsonw.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -71,6 +70,45 @@ int evline_enabled(void) {
  * четыре килобайта, теряется целиком, но с длиной в журнале (stderr помощника). */
 #define EVLINE_WRITE_MAX EVLINE_LINE_MAX
 
+/* Длина одного многобайтового знака UTF-8 или 0. Продолжения проверяем по
+ * порядку: на оборванном знаке остановимся на NUL, не читая за ним. */
+static size_t utf8_multibyte(const unsigned char *p) {
+    unsigned c = p[0];
+    if (c < 0xc2 || c > 0xf4) return 0;
+    unsigned b = p[1];
+    if ((c == 0xe0 && b < 0xa0) || (c == 0xf0 && b < 0x90) ||   /* overlong */
+        (c == 0xed && b >= 0xa0) || (c == 0xf4 && b >= 0x90))    /* surrogate, > U+10FFFF */
+        return 0;
+    size_t n = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    for (size_t i = 1; i < n; i++)
+        if ((p[i] & 0xc0) != 0x80) return 0;
+    return n;
+}
+
+/* Не jsonw_str_ascii: у DNS строка байтов, у события — текст. Старый читатель
+ * копирует сырой UTF-8 как есть, а \u00xx обращает в один исходный байт. */
+static void write_jstr(FILE *f, const char *s) {
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)s; *p;) {
+        unsigned c = *p;
+        if (c >= 0x80) {
+            size_t n = utf8_multibyte(p);
+            if (n) {
+                fwrite(p, 1, n, f);
+                p += n;
+                continue;
+            }
+        }
+        if (c < 0x20 || c >= 0x7f) fprintf(f, "\\u%04x", c);
+        else {
+            if (c == '"' || c == '\\') fputc('\\', f);
+            fputc(c, f);
+        }
+        p++;
+    }
+    fputc('"', f);
+}
+
 void evline_emit(const char *ev, ...) {
     evline_ensure_open();
     if (g_fd < 0) return;
@@ -81,7 +119,7 @@ void evline_emit(const char *ev, ...) {
     if (!f) return;
 
     fputs("{\"ev\":", f);
-    jsonw_str_ascii(f, ev);
+    write_jstr(f, ev);
 
     va_list ap;
     va_start(ap, ev);
@@ -90,11 +128,11 @@ void evline_emit(const char *ev, ...) {
         if (!key) break;
         enum evline_type type = (enum evline_type)va_arg(ap, int);
         fputc(',', f);
-        jsonw_str_ascii(f, key);
+        write_jstr(f, key);
         fputc(':', f);
         if (type == EVLINE_STR) {
             const char *sv = va_arg(ap, const char *);
-            jsonw_str_ascii(f, sv);
+            write_jstr(f, sv);
         } else {
             long iv = va_arg(ap, long);
             fprintf(f, "%ld", iv);
@@ -102,7 +140,8 @@ void evline_emit(const char *ev, ...) {
     }
     va_end(ap);
     fputs("}\n", f);
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed) { free(mem); return; }
 
     /* Одна запись, атомарная по построению трубы; O_NONBLOCK (evline_open) не даёт ей
      * заблокировать помощника, если демон отстал, — короткая запись или EAGAIN теряют
@@ -131,10 +170,10 @@ void evline_hello(const char *module, const char *version) {
 
 /* ---- разбор ------------------------------------------------------------------------- */
 
-/* Строка в кавычках, курсор *p стоит на открывающей. Разворачивает ТЕ escape-последовательности,
- * которые сама печатает jsonw_str_ascii (\", \\, управляющие и байты вне ASCII через \u00XX —
- * то есть кодовая точка не больше 0xff, она же исходный байт) плюс обычные \/ \b \f \n \r \t на
- * случай ручной строки в отладке. Что не влезло в буфер — обрезается, разбор всё равно
+/* Строка в кавычках, курсор *p стоит на открывающей. Сырой UTF-8 копирует как есть.
+ * Разворачивает \", \\ и побайтовые \u00XX (у старого писателя так записан каждый байт
+ * вне ASCII), плюс обычные \/ \b \f \n \r \t для ручной строки в отладке.
+ * Что не влезло в буфер — обрезается, разбор всё равно
  * заканчивается корректно (курсор доходит до закрывающей кавычки). Возвращает указатель СРАЗУ
  * ЗА закрывающей кавычкой, либо NULL, если строка не закрылась. */
 static const char *parse_jstr(const char *p, char *out, size_t outsz) {
