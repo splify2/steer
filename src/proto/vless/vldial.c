@@ -783,16 +783,16 @@ static long vl_room(const void *ctx, void *sess) {
     return r > 0 ? r : 0;
 }
 
-/* Сколько байт клиента собирать в одну отправку (dialer_ops.up_max). Больше обычного — только у
- * xhttp packet-up, который режет запись на POST сам (transport_big_write), и только когда vl_send
- * ничего не клеит к данным: заголовок запроса уже ушёл (иначе он и данные копируются в out, а это
- * TUNNEL_BUF) и у узла нет flow. Vision кладёт перед данными кадр с набивкой и держит их в одной
- * записи — у него потолок прежний; узел xhttp с flow отсеивается ещё при разборе ссылки, а это
- * условие — вторая, независимая защита. */
+/* up_max запрашивается стеком только для TCP-потока. Пока vl_send приклеивает заголовок
+ * или оборачивает данные в Vision, сохраняем прежний предел. */
 static size_t vl_up_max(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     if (node->flow[0] || !s->header_sent) return 0;
+    /* В голом TCP нет границы записи TLS. outq_send принимает всю порцию, при короткой
+     * записи сохраняет хвост. Размер чтения по-прежнему ограничен room и бюджетом стека. */
+    if (s->t.link.plain && s->t.link.live == 1 && !s->t.enc && !strcmp(node->type, "tcp"))
+        return TUNNEL_GATHER_MAX;
     return transport_big_write(&s->t) ? TUNNEL_GATHER_MAX : 0;
 }
 
