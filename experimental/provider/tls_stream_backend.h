@@ -43,6 +43,20 @@ struct steer_pv1_error steer_draft_tls_stream_backend_create(struct loop *,
     const struct steer_draft_tls_stream_profile *,const struct steer_draft_tls_stream_limits *,
     uint64_t generation,uint64_t instance_token,void (*retired)(void *),void *,
     struct steer_draft_tls_stream_backend **);
+/* Strict source-only lower binding for a future managed named VLESS host.
+ * Prepare on a config worker or at bootstrap from one borrowed PEM trust certificate (<=64 KiB).
+ * No environment/files/network access, pin lists, alternate names or skip-verify.
+ * Discard on validate/cancel/rollback. Bind consumes *prepared ONLY on success;
+ * after that the backend owns trust through private job drain and destruction.
+ * This API does not register a model tuple or grant host-wide resource budgets. */
+struct steer_draft_named_tls;
+struct steer_pv1_error steer_draft_named_tls_prepare(struct steer_pv1_span dns_name,
+    struct steer_pv1_span ca_pem,struct steer_draft_named_tls **out);
+void steer_draft_named_tls_discard(struct steer_draft_named_tls *);
+struct steer_pv1_error steer_draft_named_tls_bind(struct loop *,struct steer_pv1_host *,
+    struct steer_draft_host_worker *,const struct steer_draft_stream_binding *lower,
+    struct steer_draft_named_tls **prepared,uint64_t generation,uint64_t token,
+    void (*retired)(void *),void *,struct steer_draft_tls_stream_backend **out);
 const struct steer_draft_stream_binding *steer_draft_tls_stream_binding(const struct steer_draft_tls_stream_backend *);
 struct steer_pv1_error steer_draft_tls_stream_backend_retire(struct steer_draft_tls_stream_backend *);
 struct steer_pv1_error steer_draft_tls_stream_backend_destroy(struct steer_draft_tls_stream_backend *);

@@ -129,6 +129,23 @@ ClientHello fingerprint или поддержки REALITY объявляется
 а не скрывается за общим признаком TLS. Текущий legacy `tls13_handshake_auth`
 принимает fd; его наличие ещё не означает готовность такого составного backend.
 
+Для именованного VLESS отдельно проверен нижний слой с **обязательной
+проверкой TLS 1.3**. Он принимает одно DNS-имя для SNI и сверки сертификата,
+а также один явно переданный CA в PEM (до 64 КиБ). Подготовка не читает файлы
+и не открывает соединений. Успешный bind передаёт владение CA адаптеру до
+завершения его внутренних задач; при отказе bind профиль остаётся у вызывающего.
+Это интерфейс между компонентами, **не поддержка TLS-выхода в конфигурации
+managed Full** и не расширение лимита plain VLESS на 48/96 соединений.
+
+`tests/transportprobe_build.py --named-tls-probe` собирает стенд без подмены
+транспорта. `experimental/provider/named_tls_xray_test.py --probe PROBE
+--xray XRAY` в изолированном loopback netns сверяет 65 539 байт запроса и
+98 317 байт ответа. Чужой CA, чужое имя и plain-сервер не допускают соединения
+к цели. Отдельный `--origin-probe` с `tests/transport_interop.py
+--prepared-engine --origin-fault pause-verify-owned` проверяет отмену, пока
+worker удерживает проверку сертификата; прежний `pause-verify` проверяет
+профиль с заимствованным CA.
+
 В `experimental/provider/tls_stream_backend` реализован source-only адаптер
 обычного TLS 1.3/X25519 с общей очередью подготовки ClientHello и проверки
 сертификата. `transportprobe_build.py --origin-probe` проверяет композицию

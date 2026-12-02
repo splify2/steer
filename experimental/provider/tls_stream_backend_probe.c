@@ -175,11 +175,14 @@ static void step(struct loop *loop,struct loop_timer *timer,void *arg){
     }
 }
 static void watchdog(struct loop *loop,struct loop_timer *timer,void *arg){(void)loop;(void)timer;struct fixture *f=arg;fprintf(stderr,"TLS origin watchdog phase=%u sent=%u got=%u\n",f->phase,f->sent,f->received);assert(!"TLS origin watchdog");}
-static struct cert_trust *prepare_roots(void){
+static void prepare_roots(struct fixture *f,const char *name,struct steer_draft_named_tls **owned){
     const char *path=getenv("STEER_TEST_ROOTS");assert(path);FILE *file=fopen(path,"rb");assert(file);
     assert(!fseek(file,0,SEEK_END));long length=ftell(file);assert(length>0&&length<=8*1024*1024);rewind(file);
     unsigned char *pem=malloc((size_t)length);assert(pem);assert(fread(pem,1,(size_t)length,file)==(size_t)length);assert(!fclose(file));
-    struct cert_trust *roots=NULL;assert(!cert_trust_prepare_pem(pem,(size_t)length,&roots));memset(pem,0,(size_t)length);free(pem);return roots;
+    if(owned)assert(!steer_draft_named_tls_prepare((struct steer_pv1_span){(const uint8_t *)name,strlen(name)},
+        (struct steer_pv1_span){pem,(size_t)length},owned).code);
+    else assert(!cert_trust_prepare_pem(pem,(size_t)length,&f->roots));
+    memset(pem,0,(size_t)length);free(pem);
 }
 static int run(int argc,char **argv){
     if(argc<5||strcmp(argv[2],"tcp"))return 2;
@@ -187,6 +190,8 @@ static int run(int argc,char **argv){
     struct fixture f={0};f.half=argc>5&&!strcmp(argv[5],"halfclose");f.raw=getenv("STEER_TEST_TLS_DIRECT")!=NULL;
     f.concurrent=getenv("STEER_TLS_CONCURRENT")!=NULL;
     f.fault_name=getenv("STEER_TLS_FAULT");
+    int owned=f.fault_name&&!strcmp(f.fault_name,"pause-verify-owned");
+    if(owned)f.fault_name="pause-verify"; /* same worker barrier and early public release */
     if(getenv("STEER_TEST_CANCEL_AUTH"))return 2; /* use the engine fixture until adapter barrier mode is installed */
     const char *chunk=getenv("STEER_TLS_CHUNK");f.chunk=chunk?(unsigned)strtoul(chunk,NULL,10):16384;assert(f.chunk&&f.chunk<=16384);
     f.no_lower_finish=getenv("STEER_TLS_LOWER_NO_FINISH")!=NULL;
@@ -199,7 +204,9 @@ static int run(int argc,char **argv){
         else if(!strcmp(f.fault_name,"refuse-job"))f.expected_error=STEER_PV1_PROTOCOL;
         else if(!strcmp(f.fault_name,"close-ready")){f.expected_error=STEER_PV1_POLICY_DENIED;f.raw=1;}
     }
-    f.roots=prepare_roots();f.loop=loop_new();assert(f.loop);f.ba=steer_draft_buffers_api();
+    const char *name=getenv("STEER_TEST_NAME");if(!name)name="localhost";
+    struct steer_draft_named_tls *prepared=NULL;
+    prepare_roots(&f,name,owned?&prepared:NULL);f.loop=loop_new();assert(f.loop);f.ba=steer_draft_buffers_api();
     f.fault=tls_probe_fault_create(f.loop,f.fault_name,fault_wake,&f);tls_probe_fault_enter(f.fault);
     struct steer_draft_buffer_limits buffers={1048576,64,1};assert(!steer_draft_buffers_create(&buffers,NULL,&f.buffers).code);
     assert(!steer_draft_stream_runtime_create(f.loop,f.buffers,8,128,262144,&f.native).code);
@@ -208,7 +215,6 @@ static int run(int argc,char **argv){
     f.lower=*steer_draft_native_stream_binding(f.direct);f.lower.api=&lower_api;f.lower.context=&f;
     struct steer_draft_host_worker_limits worker={2,16,65536,262144};assert(!steer_draft_host_worker_create(f.loop,&worker,&f.worker).code);
     assert(!steer_draft_host_worker_on_drained(f.worker,worker_final,&f).code);
-    const char *name=getenv("STEER_TEST_NAME");if(!name)name="localhost";
     struct steer_draft_tls_stream_profile profile={.kind=STEER_DRAFT_TLS13_STANDARD_X25519,
         .server_name={(const uint8_t *)name,strlen(name)},.roots=f.roots,.engine={64,4,40960,40960}};
     const char *limit=getenv("STEER_TEST_ENGINE_LIMIT");
@@ -217,7 +223,11 @@ static int run(int argc,char **argv){
     if(limit&&!strcmp(limit,"certificate"))profile.engine.max_certificate=4;
     struct steer_draft_tls_stream_limits limits={8,64,4,512,262144,2097152};
     if(f.fault_name&&!strcmp(f.fault_name,"close-ready"))limits.max_operations=67;
-    assert(!steer_draft_tls_stream_backend_create(f.loop,f.buffers,f.worker,&f.lower,&profile,&limits,7,2,tls_final,&f,&f.tls).code);
+    if(owned){
+        assert(!f.roots && prepared);
+        assert(!steer_draft_named_tls_bind(f.loop,f.buffers,f.worker,&f.lower,&prepared,7,2,tls_final,&f,&f.tls).code);
+        assert(!prepared);
+    }else assert(!steer_draft_tls_stream_backend_create(f.loop,f.buffers,f.worker,&f.lower,&profile,&limits,7,2,tls_final,&f,&f.tls).code);
     uint8_t ip[4]={127,0,0,1},uuid[16]={0};uuid[15]=1;
     struct steer_pv1_endpoint upstream={sizeof(upstream),STEER_PV1_DRAFT_LAYOUT,STEER_PV1_ENDPOINT_IPV4,{ip,4},(uint16_t)port,0};
     const struct steer_draft_stream_binding *binding=steer_draft_tls_stream_binding(f.tls);

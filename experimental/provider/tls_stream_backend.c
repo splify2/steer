@@ -76,6 +76,7 @@ struct steer_draft_tls_stream_backend {
     struct steer_draft_tls_stream_limits limits;
     struct tls13_engine_limits engine_limits;
     const struct cert_trust *roots;
+    struct steer_draft_named_tls *owned_profile; /* NULL for original borrowed-profile API */
     struct cert_policy policy;
     char name[254],alpn[16],pcs[TLS_PIN_BYTES+1],pks[TLS_PIN_BYTES+1],vcn[1025];
     unsigned char *scratch;
@@ -664,7 +665,8 @@ struct steer_pv1_error steer_draft_tls_stream_backend_destroy(struct steer_draft
     if(!b->finalized||b->streams||b->live||b->contexts||b->head||b->dispatching)return error(STEER_PV1_POLICY_DENIED);
     struct steer_pv1_error e=steer_draft_binding_lease_destroy(b->binding.lease);if(e.code)return e;
     (void)steer_draft_operations_destroy(b->operations);loop_fd_del(b->loop,b->wake);close(b->wake);
-    (void)steer_draft_binding_unpin(b->lower.lease);wipe(b->scratch,b->scratch_length);free(b->scratch);wipe(b,sizeof(*b));free(b);return error(0);
+    (void)steer_draft_binding_unpin(b->lower.lease);wipe(b->scratch,b->scratch_length);free(b->scratch);
+    steer_draft_named_tls_discard(b->owned_profile);wipe(b,sizeof(*b));free(b);return error(0);
 }
 uint32_t steer_draft_tls_stream_quarantined(const struct steer_draft_tls_stream_backend *b){return b?b->quarantined:0;}
 struct steer_pv1_error steer_draft_tls_stream_recover(struct steer_draft_tls_stream_backend *b,uint32_t *recovered){
@@ -681,4 +683,83 @@ struct steer_pv1_error steer_draft_tls_stream_recover(struct steer_draft_tls_str
         else{result=error(STEER_PV1_POLICY_DENIED);append_quarantine(c);}
     }
     return result;
+}
+
+struct steer_draft_named_tls {
+    char name[254];
+    struct cert_trust *roots;
+};
+/* Exactly one ASCII DNS identity, also the SNI. In particular do not pass a
+ * list to the verifier, a wildcard, an IP literal or an embedded NUL. */
+static int named_tls_dns(struct steer_pv1_span s){
+    if(!s.data||!s.len||s.len>253)return 0;
+    unsigned label=0;int dns=0;
+    for(uint32_t i=0;i<s.len;i++){
+        unsigned c=s.data[i];
+        if(c=='.'){
+            if(!label||s.data[i-1]=='-')return 0;
+            label=0;continue;
+        }
+        if(c=='-'){if(!label)return 0;dns=1;}
+        else if((c>='a'&&c<='z')||(c>='A'&&c<='Z'))dns=1;
+        else if(c<'0'||c>'9')return 0;
+        if(++label>63)return 0;
+    }
+    return dns&&label&&s.data[s.len-1]!='-';
+}
+/* The general trust loader accepts mixed bundles and skips unknown entries.
+ * This first managed profile deliberately accepts only a single PEM certificate
+ * (LF or CRLF), not mixed/partially loadable bundles or trailing key material.
+ * Actual base64/DER parsing and trust-store construction remain in crypto. */
+static int named_tls_pem(struct steer_pv1_span pem){
+    static const char begin[]="-----BEGIN CERTIFICATE-----",end[]="-----END CERTIFICATE-----";
+    if(!pem.data||!pem.len||pem.len>65536)return 0;
+    unsigned phase=0,body=0;
+    for(size_t at=0;at<pem.len;){
+        size_t first=at;
+        while(at<pem.len&&pem.data[at]!='\n')at++;
+        size_t n=at-first;const uint8_t *line=pem.data+first;
+        if(at<pem.len)at++;
+        if(n&&line[n-1]=='\r')n--;
+        if(!n){if(phase==1)return 0;continue;}
+        if(!phase&&n==sizeof(begin)-1&&!memcmp(line,begin,n)){phase=1;continue;}
+        if(phase!=1)return 0;
+        if(n==sizeof(end)-1&&!memcmp(line,end,n)){if(!body)return 0;phase=2;continue;}
+        for(size_t i=0;i<n;i++){
+            unsigned c=line[i];
+            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='+'||c=='/'||c=='='))return 0;
+        }
+        body=1;
+    }
+    return phase==2;
+}
+struct steer_pv1_error steer_draft_named_tls_prepare(struct steer_pv1_span name,
+    struct steer_pv1_span pem,struct steer_draft_named_tls **out){
+    if(out)*out=NULL;
+    if(!out||!named_tls_dns(name)||!named_tls_pem(pem))return error(STEER_PV1_INVALID);
+    struct steer_draft_named_tls *p=calloc(1,sizeof(*p));
+    if(!p)return error(STEER_PV1_RESOURCE_EXHAUSTED);
+    if(cert_trust_prepare_pem(pem.data,pem.len,&p->roots)){free(p);return error(STEER_PV1_INVALID);}
+    memcpy(p->name,name.data,name.len);*out=p;return error(0);
+}
+void steer_draft_named_tls_discard(struct steer_draft_named_tls *p){
+    if(p){cert_trust_destroy(p->roots);free(p);}
+}
+struct steer_pv1_error steer_draft_named_tls_bind(struct loop *loop,struct steer_pv1_host *buffers,
+    struct steer_draft_host_worker *worker,const struct steer_draft_stream_binding *lower,
+    struct steer_draft_named_tls **prepared,uint64_t generation,uint64_t token,
+    void (*retired)(void *),void *user,struct steer_draft_tls_stream_backend **out){
+    if(out)*out=NULL;
+    if(!out||!prepared||!*prepared)return error(STEER_PV1_INVALID);
+    struct steer_draft_named_tls *p=*prepared;
+    struct steer_draft_tls_stream_profile profile={.kind=STEER_DRAFT_TLS13_STANDARD_X25519,
+        .server_name={(const uint8_t *)p->name,(uint32_t)strlen(p->name)},.roots=p->roots,
+        .engine={64,4,40960,40960}};
+    /* Local to ONE binding; the publisher still needs a process-wide quota. */
+    const struct steer_draft_tls_stream_limits limits={.max_streams=4,.max_operations=16,
+        .max_handshakes=2,.max_references=64,.max_queued_bytes=131072,.max_handshake_bytes=524288};
+    struct steer_pv1_error e=steer_draft_tls_stream_backend_create(loop,buffers,worker,lower,&profile,
+        &limits,generation,token,retired,user,out);
+    if(!e.code){(*out)->owned_profile=p;*prepared=NULL;}
+    return e;
 }
