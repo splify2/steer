@@ -70,7 +70,11 @@ def inner(pkg, xray, logs, baseline, heap_slots):
             raise RuntimeError('probe destination reachable without the relay')
     origin = Path('/run/origin')
     origin.mkdir()
-    start('origin', [*PEER, sys.executable, '-Bu', '-m', 'http.server', '80', '--directory', origin])
+    # Same file origin; the large gate additionally needs HTTP/1.1 on its held connection.
+    if heap_slots:
+        start('origin', [*PEER, sys.executable, '-Bu', heap.__file__], cwd=origin)
+    else:
+        start('origin', [*PEER, sys.executable, '-Bu', '-m', 'http.server', '80', '--directory', origin])
     access = logs / 'access.log'
     config = logs / 'xray.json'
     config.write_text(json.dumps({
