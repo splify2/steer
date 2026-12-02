@@ -13,7 +13,27 @@
 void supd_fixture_event(struct steerd *, struct helper *, const char *line);
 
 static struct helper h = { .cmd = "fixture", .name = "a", .st.running = 1 };
+struct watchd *watchd_fixture(int on, int hold, int running);
+static long delay;
+static int arms;
+void __wrap_loop_timer_set(struct loop_timer *t, int64_t ms) {
+    (void)t;
+    delay = ms;
+    arms++;
+}
+static struct kind_ops owned = { .caps = KC_ENGINE_OWNED };
+static struct output out = { .name = "a", .kind = &owned };
+static struct spec spec = { .out = &out, .out_n = 1 };
 static struct steerd d;
+static void reset(int on, int hold, int running) {
+    d = (struct steerd){ .sp = &spec, .have = 1, .watch = watchd_fixture(on, hold, running) };
+    h = (struct helper){ .cmd = "fixture", .name = "a", .st.running = 1 };
+    delay = -1;
+    arms = 0;
+}
+#define UP   "{\"ev\":\"up\",\"watch\":1}"
+#define DOWN "{\"ev\":\"down\"}"
+
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
 
 static void why_text(void) {
@@ -37,8 +57,41 @@ static void why_text(void) {
     check_str("invalid text byte and escaped newline stay inside one JSON string", "\"x�\\n\"", buf);
 }
 
+/* A present device is neither a failed probe nor a health verdict. In particular,
+ * DOWN retains the watch value of the last UP; it does not set watch itself. */
+static void pool_device(void) {
+    reset(1, 0, 0);
+    strcpy(h.plugin, "vless");
+    h.hello = 1;
+    h.gone = 1;
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    h.gone = 0;
+    h.restart = 1;
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    h.restart = 0;
+    event("{\"ev\":\"pool-device\",\"dev\":\"\"}");
+    strcpy(h.plugin, "other");
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    check("retired helpers, empty device and unrelated kinds cannot claim a pool device", 1,
+          !h.picks && !h.st.known && !arms);
+    strcpy(h.plugin, "vless");
+    event("{\"ev\":\"pool-device\",\"dev\":\"tun0\"}");
+    check("pool device: no health, no wake", 1,
+          h.picks && !h.st.known && !h.st.up && !h.st.watch && !arms);
+    event(DOWN);
+    check("initial confirmed failure is not loss of a watched UP", 1,
+          h.st.known && !h.st.up && !h.st.watch && h.st.said_down && delay == 0);
+    event(UP);
+    check("first proven UP assumes watch", 1, h.st.up && h.st.watch && !h.st.said_down);
+    event(DOWN);
+    check("subsequent DOWN retains watch", 1, !h.st.up && h.st.watch && h.st.said_down);
+    event(UP);
+    check("recovery clears said_down", 1, h.st.up && h.st.watch && !h.st.said_down);
+}
+
 int main(void) {
     plat_select("openwrt");
     why_text();
+    pool_device();
     return unit_done("watchconfirmmatch");
 }

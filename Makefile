@@ -1024,7 +1024,7 @@ watch-confirm-test: $(BUILD)/watchconfirmmatch
 	@$(BUILD)/watchconfirmmatch
 $(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
 	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
-		-Wl,--gc-sections -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+		-Wl,--gc-sections,--wrap=loop_timer_set -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
 supervisor-events-test: all $(BUILD)/pkhooks
 	STEER=$(BUILD)/steer sh tests/supdmatch.sh
 
@@ -1062,3 +1062,32 @@ vless-active-netns-test:
 vless-bulk-netns-test:
 	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --get-mode strict --netem --mib 16
 	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --negative --mib 4
+
+.PHONY: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test pool-initial-netns-test vless-heap-netns-test pool-scheduler-bench pool-latency-bench pool-refill-bench
+test: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test
+pool-watch-scheduler-test:
+	@CC="$(CC)" sh tests/poolschedmatch.sh
+pool-watch-fault-test:
+	@CC="$(CC)" sh tests/poolwatchfaultmatch.sh
+pool-latency-rebalance-test:
+	@CC="$(CC)" sh tests/poollatrankmatch.sh
+pool-latency-publication-test:
+	@CC="$(CC)" sh tests/poollatpublishmatch.sh
+pool-refill-sort-test:
+	@CC="$(CC)" sh tests/poolrefillsortmatch.sh
+pool-scheduler-bench:
+	@CC="$(CC)" sh tests/poolschedbench.sh
+pool-latency-bench:
+	@CC="$(CC)" sh tests/poollatrankbench.sh
+pool-refill-bench:
+	@CC="$(CC)" sh tests/poolrefillsortbench.sh
+pool-initial-netns-test:
+	@set -e; for protocol in vless socks; do \
+	    for mode in '' --auto --initial-down '--down-data drop' '--down-data direct --second-retry'; do \
+	        python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" $$mode; \
+	    done; \
+	done
+vless-heap-netns-test:
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1024
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1056
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --latency

@@ -136,6 +136,7 @@ int geo_trace(const char *dev, char cc[3], char *why, size_t wn) __attribute__((
  * PL_STREAK отказов подряд), после которых узел всё равно мёртв. */
 #define PL_UNPROVEN    2
 #define PL_TIMEOUT_S   8
+#define PL_HEAP_MIN    1024
 /* Обрыв соединения зовёт проверку не чаще, чем раз в столько: обрывы приходят пачкой (все соединения
  * умершего узла рвутся по одному сроку), а проверке хватает одной. */
 #define PL_LOST_GAP_MS 5000
@@ -178,6 +179,8 @@ struct pl_slot {
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    int *heap;                  /* [n] slot IDs, then [n] inverse positions; optional, under mu */
+    uint64_t wait_due;          /* absolute monotonic deadline while the single watcher sleeps */
     struct pool_cfg cf;
     const struct dialer_ops *in;
     struct pl_slot *slot;
@@ -185,7 +188,9 @@ static struct {
     int live_valid, live_n, first_assigned;
     int n;                      /* слотов: active, но не больше кандидатов */
     unsigned rr;                /* круг запасных связей */
-    int said_up;                /* демону последним сказано up (а не down) */
+    int said_up;                /* -1: явный узел ждёт первого приговора, 0: down, 1: up; g_pub_mu */
+    int initial_pending;        /* слот доступен для трафика, но ещё не проверен; g_pl.mu */
+    int watch_failed;           /* нет потока слежки — не обещать watch; g_pub_mu */
     char why[256];              /* причина последней неудачной проверки — для down; под mu */
     char dev[16];
     /* Снимок номеров УЗЛОВ в порядке слотов, под g_pub_mu. Для обычного пула куча не нужна. */
@@ -213,7 +218,7 @@ static const void *pl_node(int i) {
     return (const unsigned char *)g_pl.cf.nodes + (size_t)i * g_pl.cf.stride;
 }
 
-/* Последний замер узла, мс; -1 — не ответил, -2 — не мерили. Под замком. */
+/* Последний замер узла, мс; -1 — не ответил, -2 — не мерили. Под g_pl.mu или g_scores_mu. */
 static int pl_lat_of(int node) {
     return node >= 0 && (size_t)node < g_pl.lat_n ? g_pl.lat[node] : -2;
 }
@@ -308,6 +313,10 @@ static void pl_bind(struct pl_sess *s, int slot) {
 /* ---- слежка: события и файл состояния -------------------------------------------------------- */
 
 static void pl_up_event(void) {
+    if (g_pl.watch_failed) {
+        evline_emit("up", "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
+        return;
+    }
     if (g_pl.dev[0])
         evline_emit("up", "watch", EVLINE_INT, 1L, "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     else
@@ -353,6 +362,11 @@ static int pl_node_cc(int node, char cc[3]) {
  * узла публикации не зовёт, и поправить это было некому до следующей перемены (снаружи это видно как
  * «туннель отвечает, а выход выключен», панель перезапускала службу). */
 static pthread_mutex_t g_pub_mu = PTHREAD_MUTEX_INITIALIZER;
+/* The sampler writes computed scores while holding scores_mu then g_pl.mu.
+ * Flow selection reads under g_pl.mu; file output reads under scores_mu. Never
+ * wait for publication or scores_mu with the flow lock held. Raw probe samples
+ * remain independent and may be collected during status formatting. */
+static pthread_mutex_t g_scores_mu = PTHREAD_MUTEX_INITIALIZER;
 static void pl_publish_locked(void);
 static void pl_publish(void) {
     pthread_mutex_lock(&g_pub_mu);
@@ -364,7 +378,7 @@ static void pl_publish(void) {
  * не собираем снимок и не пишем файл. Путь открытия соединения сюда вовсе не заходит. */
 static void pl_publish_if_down(void) {
     pthread_mutex_lock(&g_pub_mu);
-    if (!g_pl.said_up || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
+    if (g_pl.said_up != 1 || g_pl.oom_count || g_pl.state_pending) pl_publish_locked();
     pthread_mutex_unlock(&g_pub_mu);
 }
 
@@ -395,7 +409,10 @@ static void pl_publish_locked(void) {
     char why[sizeof g_pl.why];
     pthread_mutex_lock(&g_pl.mu);
     if (!g_pl.live_valid) pl_index_live();
-    int ni = g_pl.live_n, moved = ni != g_pl.pub_n;
+    /* Setup-time watch index, not a health verdict. Omit for small pools. */
+    const char *watch_index = g_pl.n < PL_HEAP_MIN ? NULL : (g_pl.heap ? "heap" : "scan");
+    int pending = g_pl.initial_pending;
+    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n;
     int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
     if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
         idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
@@ -407,13 +424,16 @@ static void pl_publish_locked(void) {
             moved = 1;
         }
     }
-    if (!ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
+    if (!pending && !ni && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
     pthread_mutex_unlock(&g_pl.mu);
 
-    if (ni && !g_pl.said_up) {
+    /* A first confirmed failure has the same empty active list as the pending
+     * snapshot. Rewrite the file even though no slot number changed. */
+    int first_down = !pending && !ni && g_pl.said_up < 0;
+    if (ni && g_pl.said_up != 1) {
         g_pl.said_up = 1;
         pl_up_event();
-    } else if (!ni && g_pl.said_up) {
+    } else if (!pending && !ni && g_pl.said_up) {
         g_pl.said_up = 0;
         pl_down_event(why);
     }
@@ -431,7 +451,7 @@ static void pl_publish_locked(void) {
      * ушёл бы на любой из нескольких. */
     if (moved && ni == 1) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
+    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
     g_pl.sig_round = round;
     g_pl.sig_geo = gver;
     if (moved) pl_active_event(idx, ni);
@@ -451,6 +471,7 @@ static void pl_publish_locked(void) {
     if (!f) return;
     fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
+    if (pending) fputs(",\"health_pending\":true", f);
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
      * проверка не вышла, geo_mismatch — они разошлись. Поля аддитивны: прежний читатель их пропускает. */
@@ -469,6 +490,7 @@ static void pl_publish_locked(void) {
             fputs(",\"geo_failed\":true", f);
         }
     }
+    if (watch_index) fprintf(f, ",\"watch_index\":\"%s\"", watch_index);
     if (g_pl.cf.proto->extra) fprintf(f, ",%s", g_pl.cf.proto->extra);
     fprintf(f, ",\"want\":%d,\"slots\":%d,\"by\":\"%s\",\"active\":[", g_pl.cf.active, g_pl.n,
             pl_by_name(g_pl.cf.by));
@@ -485,20 +507,18 @@ static void pl_publish_locked(void) {
          * Объект, а не список с "index": по "index" diag считает активные узлы (tunpool.h). */
         fputs(",\"pick\":\"latency\",\"latency\":{", f);
         int first = 1;
-        pthread_mutex_lock(&g_pl.mu);
+        pthread_mutex_lock(&g_scores_mu);
         for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
             int c = g_pl.cf.sel[k], l = pl_lat_of(c);
             if (l == -2) continue;
             fprintf(f, "%s\"%d\":%d", first ? "" : ",", c, l);
             first = 0;
         }
-        pthread_mutex_unlock(&g_pl.mu);
         fputc('}', f);
         /* Из чего сложена оценка: среднее и джиттер ответивших проб (мс) и потери (%) по узлам;
          * samples — проб на узел за круг. */
         fprintf(f, ",\"lat_stat\":{\"samples\":%d,\"nodes\":{", PL_LAT_SAMPLES);
         first = 1;
-        pthread_mutex_lock(&g_pl.mu);
         for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
             int c = g_pl.cf.sel[k];
             if (pl_lat_of(c) == -2) continue;
@@ -506,7 +526,7 @@ static void pl_publish_locked(void) {
                     g_pl.lst[c].ms, g_pl.lst[c].jitter, g_pl.lst[c].loss);
             first = 0;
         }
-        pthread_mutex_unlock(&g_pl.mu);
+        pthread_mutex_unlock(&g_scores_mu);
         fputs("}}", f);
     }
     /* diag ядра для этого выхода (steer-api.md, 2.3): строки протокола и своя — сколько узлов держим. */
@@ -681,13 +701,83 @@ int pool_race_first(const struct pool_race *r, char *why, size_t why_n) {
     return race_first(r, why, why_n, NULL, NULL);
 }
 
+/* Watch scheduler. Do not index the common small pool. A heap entry is a SLOT
+ * (including down/empty), not a node. An eligible kick compares by slot only;
+ * otherwise compare (due, slot), exactly as the ascending scan below. */
+static int pl_urgent(int i) {
+    const struct pl_slot *s = &g_pl.slot[i];
+    return s->kick && s->up && s->node >= 0;
+}
+
+static int pl_before(int a, int b) {
+    int ka = pl_urgent(a), kb = pl_urgent(b);
+    if (ka != kb) return ka > kb;
+    if (!ka && g_pl.slot[a].due != g_pl.slot[b].due) return g_pl.slot[a].due < g_pl.slot[b].due;
+    return a < b;
+}
+
+static void pl_heap_put(int pos, int i) {
+    g_pl.heap[pos] = i;
+    (g_pl.heap + g_pl.n)[i] = pos;
+}
+
+static void pl_sift_down(int pos, int i) {
+    while (pos < g_pl.n / 2) {
+        int c = 2 * pos + 1;
+        if (c + 1 < g_pl.n && pl_before(g_pl.heap[c+1], g_pl.heap[c])) ++c;
+        if (!pl_before(g_pl.heap[c], i)) break;
+        pl_heap_put(pos, g_pl.heap[c]);
+        pos = c;
+    }
+    pl_heap_put(pos, i);
+}
+
+static void pl_heap_fix(int i) {
+    int pos = (g_pl.heap + g_pl.n)[i];
+    if (pos && pl_before(i, g_pl.heap[(pos-1)/2])) {
+        do {
+            int parent = (pos-1)/2;
+            pl_heap_put(pos, g_pl.heap[parent]);
+            pos = parent;
+        } while (pos && pl_before(i, g_pl.heap[(pos-1)/2]));
+        pl_heap_put(pos, i);
+    } else pl_sift_down(pos, i);
+}
+
+/* Once, with the final initial keys, before starting the watcher. Allocation
+ * failure is not a pool failure: use scan for this run; never retry on a flow. */
+static void pl_heap_setup(void) {
+    free(g_pl.heap);
+    g_pl.heap = NULL;
+    size_t n = (size_t)g_pl.n;
+    if (n < PL_HEAP_MIN || n > SIZE_MAX / 2 / sizeof(int)) return;
+    g_pl.heap = malloc(2 * n * sizeof(int));
+    if (!g_pl.heap) return;
+    for (int i = 0; i < g_pl.n; ++i) pl_heap_put(i, i);
+    for (int i = g_pl.n / 2; i-- > 0;) pl_sift_down(i, g_pl.heap[i]);
+}
+
+/* Commit the completed (node, up, kick, due) mutation under mu. A writer
+ * outside the watcher can advance a deadline even without setting kick. */
+static void pl_rescheduled(int i) {
+    if (g_pl.heap) pl_heap_fix(i);
+    if (g_pl.wait_due && (pl_urgent(i) || g_pl.slot[i].due < g_pl.wait_due))
+        pthread_cond_signal(&g_pl.cv);
+}
+
 /* ---- слежка: проверки ---------------------------------------------------------------------------- */
 
 static int pl_probe(int node, char *why, size_t n) {
     return g_pl.cf.proto->probe(pl_node(node), PL_TIMEOUT_S, why, n);
 }
 
-static void pl_order(int *out);
+/* Stable preference for a single recovery: sort snapshot keys, never live scores. */
+struct pl_ordkey { int score; size_t pos; };
+static int pl_order_cmp(const void *a, const void *b) {
+    const struct pl_ordkey *x = a, *y = b;
+    if (x->score != y->score) return x->score < y->score ? -1 : 1;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
 
 /* Проверка кандидата в потоке гонки (pool_race_first). Отказы в журнал не пишутся: круг повторяется каждые
  * 15-30 с, и подписка на сотню узлов залила бы его. */
@@ -733,6 +823,7 @@ static int pl_claim(void *arg, int c) {
     if (!sl->unproven) sl->retry = PL_RETRY_S;
     sl->checked_at = pl_now_ms();
     sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+    pl_rescheduled(r->i);
     r->installed = 1;
     pthread_mutex_unlock(&g_pl.mu);
     return 1;
@@ -742,29 +833,46 @@ static int pl_claim(void *arg, int c) {
  * В первом круге после смерти (own=0) он по-прежнему не проверяется. */
 static int pl_refill(int i, int own) {
     char why[256] = "";
+    /* Configuration and node IDs are immutable after setup. Reserve before
+     * taking the flow lock; own needs room even when prev is outside sel. */
+    size_t n = g_pl.cf.sel_n, extra = !!own;
+    int *cand = n && n <= SIZE_MAX / sizeof(*cand) - extra ? malloc((n + extra) * sizeof(*cand)) : NULL;
+    unsigned char *used = cand ? calloc(g_pl.lat_n, 1) : NULL;
+    struct pl_ordkey *kv = used && g_pl.cf.pick == POOL_PICK_LATENCY && n > 1 && n <= SIZE_MAX / sizeof(*kv)
+                           ? malloc(n * sizeof(*kv)) : NULL;
     pthread_mutex_lock(&g_pl.mu);
     struct pl_slot *sl = &g_pl.slot[i];
-    if (sl->up) { pthread_mutex_unlock(&g_pl.mu); return 1; }
+    if (sl->up) {
+        pthread_mutex_unlock(&g_pl.mu);
+        free(kv); free(used); free(cand);
+        return 1;
+    }
     struct pl_recovery r = { .i = i, .prev = sl->node, .gen = sl->gen };
-    size_t first = own && r.prev >= 0, cn = first, n = g_pl.cf.sel_n;
-    /* first может не входить в sel. Список уплотняется на месте; used — занятые и уже
-     * добавленные id. При нехватке памяти свой узел всё ещё можно проверить без потока. */
-    int *cand = n && n <= SIZE_MAX / sizeof(*cand) - first ? malloc((n + first) * sizeof(*cand)) : NULL;
-    unsigned char *used = cand ? calloc(g_pl.lat_n, 1) : NULL;
+    size_t first = own && r.prev >= 0, cn = first;
+    /* Snapshot occupied/duplicate IDs and the latest scores together. Without
+     * keys retain config preference; without membership still try prev alone. */
     if (used) {
         for (int j = 0; j < g_pl.n; j++)
             if (g_pl.slot[j].node >= 0) used[g_pl.slot[j].node] = 1;
         if (first) cand[0] = r.prev;
-        pl_order(cand + first);
-        for (size_t k = first; k < n + first; k++) {
-            int c = cand[k];
+        for (size_t k = 0; k < n; k++) {
+            int c = g_pl.cf.sel[k];
             if (c < 0 || used[c]) continue;
             used[c] = 1;
+            if (kv) {
+                int score = pl_lat_of(c);
+                kv[cn-first] = (struct pl_ordkey){score >= 0 ? score : score == -2 ? 0x7ffffff0 : 0x7fffffff, k};
+            }
             cand[cn++] = c;
         }
-        free(used);
     }
     pthread_mutex_unlock(&g_pl.mu);
+    free(used);
+    if (kv && cn-first > 1) {
+        qsort(kv, cn-first, sizeof(*kv), pl_order_cmp);
+        for (size_t k = 0; k < cn-first; k++) cand[first+k] = g_pl.cf.sel[kv[k].pos];
+    }
+    free(kv);
 
     int c = -1;
     if (first && cn == 1) {
@@ -794,6 +902,7 @@ static int pl_refill(int i, int own) {
     if (missed) {
         if (*why && (first || !g_pl.why[0])) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
         sl->due = pl_now_ms() + sl->retry * 1000ull;
+        pl_rescheduled(i);
         sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
     }
     pthread_mutex_unlock(&g_pl.mu);
@@ -808,6 +917,7 @@ static void pl_check(int i) {
     struct pl_slot *sl = &g_pl.slot[i];
     int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick;
     sl->kick = sl->lost = 0;
+    if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
     if (node < 0 || !up) { pl_refill(i, 1); return; }
 
@@ -823,8 +933,10 @@ static void pl_check(int i) {
      * случай — только счёт, второй подряд, без удачного соединения между, — приговор. */
     int unproven = rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
     if (rc == 0 && !unproven) {
+        g_pl.initial_pending = 0;
         sl->fails = sl->streak = 0;
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+        pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
         pl_publish_if_down();
         return;
@@ -836,11 +948,14 @@ static void pl_check(int i) {
      * ядром, первая неудача уже подтверждает: узел и так молчал дольше порога silence. */
     if (!unproven && ++sl->fails < 2 && !lost) {
         sl->due = sl->checked_at + PL_CONFIRM_S * 1000ull;
+        pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
         return;
     }
     /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
+    g_pl.initial_pending = 0;
     pl_slot_set(sl, node, 0);
+    pl_rescheduled(i);
     sl->fails = 0;
     __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
     pl_mark_dead(node);
@@ -861,19 +976,29 @@ static int pl_next(void) {
     for (;;) {
         uint64_t now = pl_now_ms(), due = UINT64_MAX;
         int best = -1;
-        for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.heap) {
+            best = g_pl.heap[0];
+            if (pl_urgent(best)) return best;
+            due = g_pl.slot[best].due;
+        } else for (int i = 0; i < g_pl.n; i++) {
             const struct pl_slot *sl = &g_pl.slot[i];
-            if (sl->kick && sl->up && sl->node >= 0) return i;
+            if (pl_urgent(i)) return i;
             if (sl->due < due) { due = sl->due; best = i; }
         }
         if (best >= 0 && due <= now) return best;
         struct timespec ts = { .tv_sec = (time_t)(due / 1000), .tv_nsec = (long)(due % 1000) * 1000000L };
+        g_pl.wait_due = due;
         pthread_cond_timedwait(&g_pl.cv, &g_pl.mu, &ts);
+        g_pl.wait_due = 0;
     }
 }
 
 static void *pl_thread(void *arg) {
     (void)arg;
+    /* pl_ready_cb сначала публикует начальный снимок (при checked — выбранный
+     * при запуске узел), затем разрешает проверять/заполнять слоты. */
+    pthread_mutex_lock(&g_pub_mu);
+    pthread_mutex_unlock(&g_pub_mu);
     for (;;) {
         pthread_mutex_lock(&g_pl.mu);
         int i = pl_next();
@@ -885,7 +1010,10 @@ static void *pl_thread(void *arg) {
 
 /* Проверить слот сейчас (исход соединения или обрыв). Под замком. */
 static void pl_kick(int i) {
-    g_pl.slot[i].kick = 1;
+    if (!g_pl.slot[i].kick) {
+        g_pl.slot[i].kick = 1;
+        if (g_pl.heap) pl_heap_fix(i);
+    }
     pthread_cond_signal(&g_pl.cv);
 }
 
@@ -1022,43 +1150,124 @@ static void pl_lat_measure(void) {
     if (!nt) pl_lat_worker(NULL);
     for (size_t i = 0; i < nt; i++) pthread_join(t[i], NULL);
     free(t);
+    pthread_mutex_lock(&g_scores_mu);
     pthread_mutex_lock(&g_pl.mu);
     for (size_t k = 0; k < g_pl.cf.sel_n; k++)
         if ((size_t)g_pl.cf.sel[k] < g_pl.lat_n) pl_lat_score(g_pl.cf.sel[k]);
     pthread_mutex_unlock(&g_pl.mu);
+    pthread_mutex_unlock(&g_scores_mu);
+}
+
+/* One latency round owns these optional tournament trees. The root is the
+ * smallest (rank, original position); ties never depend on the layout of the
+ * tree, including non-power-of-two sizes. No index is kept on the flow path. */
+#define PL_LAT_INDEX_MIN 128
+#define PL_LAT_INDEX_MAX 65536
+struct pl_lat_ref { int pos1, holders; }; /* first preference position + 1; down owners also count */
+struct pl_lat_index { uint64_t *worst, *best; struct pl_lat_ref *ref; };
+
+static int pl_lat_slot_score(int i) {
+    const struct pl_slot *sl = &g_pl.slot[i];
+    int lm = sl->up && sl->node >= 0 ? pl_lat_of(sl->node) : -1;
+    return lm == -2 ? -1 : lm < 0 ? INT32_MAX : lm;
+}
+
+static uint64_t pl_lat_key(int rank, int pos) {
+    return ((uint64_t)(unsigned)rank << 32) | (unsigned)pos;
+}
+static uint64_t pl_lat_min(const uint64_t *t, int i) {
+    return t[2*i] < t[2*i+1] ? t[2*i] : t[2*i+1];
+}
+static void pl_lat_update(uint64_t *t, int leaf, uint64_t value) {
+    for (;;) {
+        if (t[leaf] == value) break;
+        t[leaf] = value;
+        if (leaf == 1) break;
+        leaf /= 2;
+        value = pl_lat_min(t, leaf);
+    }
+}
+
+/* Config sizes are immutable. Allocate outside the common lock and keep a
+ * hard scratch bound even for a sparse subscription. OOM uses the old scan. */
+static struct pl_lat_index pl_lat_alloc(void) {
+    struct pl_lat_index x = {0};
+    size_t n = (size_t)g_pl.n, m = g_pl.cf.sel_n, ids = g_pl.lat_n;
+    if (n < PL_LAT_INDEX_MIN || m < PL_LAT_INDEX_MIN || !ids ||
+        n > PL_LAT_INDEX_MAX || m > PL_LAT_INDEX_MAX || ids > PL_LAT_INDEX_MAX) return x;
+    x.worst = calloc(1, 2 * (n + m) * sizeof *x.worst + ids * sizeof *x.ref);
+    if (x.worst) {
+        x.best = x.worst + 2*n;
+        x.ref = (void *)(x.best + 2*m);
+    }
+    return x;
+}
+
+/* Initialize while holding mu: all assignments and scores belong to one round. */
+static void pl_lat_build(struct pl_lat_index *x) {
+    int n = g_pl.n, m = (int)g_pl.cf.sel_n;
+    for (int i = 0; i < n; ++i) {
+        int id = g_pl.slot[i].node, score = pl_lat_slot_score(i);
+        if ((size_t)id < g_pl.lat_n) ++x->ref[id].holders;
+        x->worst[n+i] = score < 0 ? UINT64_MAX : pl_lat_key(INT32_MAX - score, i);
+    }
+    for (int j = 0; j < m; ++j) {
+        int id = g_pl.cf.sel[j], score = pl_lat_of(id);
+        x->best[m+j] = UINT64_MAX;
+        if (score < 0 || x->ref[id].pos1) continue;
+        x->ref[id].pos1 = j+1;
+        if (!x->ref[id].holders) x->best[m+j] = pl_lat_key(score, j);
+    }
+    for (int i = n - 1; i > 0; --i) x->worst[i] = pl_lat_min(x->worst, i);
+    for (int i = m - 1; i > 0; --i) x->best[i] = pl_lat_min(x->best, i);
+}
+
+static void pl_lat_moved(struct pl_lat_index *x, int ws, int old, int best) {
+    int m = (int)g_pl.cf.sel_n;
+    ++x->ref[best].holders;
+    pl_lat_update(x->best, m + x->ref[best].pos1 - 1, UINT64_MAX);
+    if ((size_t)old < g_pl.lat_n && !--x->ref[old].holders && x->ref[old].pos1) {
+        int j = x->ref[old].pos1 - 1;
+        pl_lat_update(x->best, m+j, pl_lat_key(pl_lat_of(old), j));
+    }
+    pl_lat_update(x->worst, g_pl.n+ws, pl_lat_key(INT32_MAX - pl_lat_of(best), ws));
 }
 
 /* Пересадить слоты на самых быстрых: худший слот (не отвечающий или пустой — худший всех) получает
- * лучшего свободного кандидата, если тот быстрее больше чем на допуск. Поколение не меняется —
- * соединения прежнего узла доживают на нём. */
+ * лучшего свободного кандидата, если тот быстрее больше чем на допуск. Поколение слота меняется,
+ * но прежний узел не помечается мёртвым — его открытые соединения доживают на нём. */
 static void pl_lat_rebalance(void) {
     int tol = g_pl.cf.tolerance_ms >= 0 ? g_pl.cf.tolerance_ms : POOL_LAT_TOLERANCE_MS;
     char msg[4][320];
     int nmsg = 0, changed = 0;
+    struct pl_lat_index x = pl_lat_alloc();
     pthread_mutex_lock(&g_pl.mu);
+    if (x.worst) pl_lat_build(&x);
     for (int round = 0; round < g_pl.n; round++) {
-        int ws = -1;
-        long wms = -1;
-        for (int i = 0; i < g_pl.n; i++) {
-            const struct pl_slot *sl = &g_pl.slot[i];
-            int lm = sl->node >= 0 && sl->up ? pl_lat_of(sl->node) : -1;
-            if (lm == -2) continue;                 /* узел не мерили — сравнить не с чем */
-            long ms = lm < 0 ? 0x7fffffffL : lm;
-            if (ms > wms) { wms = ms; ws = i; }
-        }
-        int best = -1;
-        for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
-            int c = g_pl.cf.sel[k], lc = pl_lat_of(c);
-            if (lc < 0 || pl_taken(c, -1)) continue;
-            if (best < 0 || lc < pl_lat_of(best)) best = c;
+        int ws = -1, wms = -1, best = -1;
+        if (x.worst) {
+            if (x.worst[1] == UINT64_MAX || x.best[1] == UINT64_MAX) break;
+            ws = (int)(uint32_t)x.worst[1];
+            wms = pl_lat_slot_score(ws);
+            best = g_pl.cf.sel[(uint32_t)x.best[1]];
+        } else {
+            for (int i = 0; i < g_pl.n; i++) {
+                int score = pl_lat_slot_score(i);
+                if (score > wms) { wms = score; ws = i; }
+            }
+            for (size_t k = 0; k < g_pl.cf.sel_n; k++) {
+                int c = g_pl.cf.sel[k], lc = pl_lat_of(c);
+                if (lc < 0 || pl_taken(c, -1)) continue;
+                if (best < 0 || lc < pl_lat_of(best)) best = c;
+            }
         }
         if (ws < 0 || best < 0) break;
-        if (wms != 0x7fffffffL && pl_lat_of(best) + tol >= wms) break;
+        if (wms != INT32_MAX && wms - pl_lat_of(best) <= tol) break;
         struct pl_slot *sl = &g_pl.slot[ws];
         int old = sl->node;
         if (nmsg < 4) {
-            if (old >= 0 && wms != 0x7fffffffL)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %ld мс → %.60s: %d мс (новые соединения)",
+            if (old >= 0 && wms != INT32_MAX)
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %d мс → %.60s: %d мс (новые соединения)",
                          g_pl.cf.proto->name(pl_node(old)), wms, g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else if (old >= 0)
@@ -1077,9 +1286,12 @@ static void pl_lat_rebalance(void) {
         sl->retry = PL_RETRY_S;
         sl->checked_at = pl_now_ms();
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
+        pl_rescheduled(ws);
+        if (x.worst) pl_lat_moved(&x, ws, old, best);
         changed = 1;
     }
     pthread_mutex_unlock(&g_pl.mu);
+    free(x.worst);
     for (int i = 0; i < nmsg; i++) fprintf(stderr, PL_LOG_I "%s\n", msg[i]);
     if (changed) {
         stack_nodes_changed();      /* запасные связи к прежнему узлу — выбросить */
@@ -1109,36 +1321,6 @@ static int pl_lat_start(void) {
     int err = pthread_create(&t, &a, pl_lat_thread, NULL);
     pthread_attr_destroy(&a);
     return err;
-}
-
-/* Кандидаты в порядке замены. pick: latency — по последнему замеру (быстрые первыми, без замера — по
- * порядку предпочтения, не ответившие — последними); иначе — порядок предпочтения. out — sel_n. Под
- * замком. */
-struct pl_ordkey { long key; size_t pos; int id; };
-static int pl_order_cmp(const void *a, const void *b) {
-    const struct pl_ordkey *x = a, *y = b;
-    if (x->key != y->key) return x->key < y->key ? -1 : 1;
-    return x->pos < y->pos ? -1 : x->pos > y->pos;
-}
-
-static void pl_order(int *out) {
-    size_t n = g_pl.cf.sel_n;
-    for (size_t k = 0; k < n; k++) out[k] = g_pl.cf.sel[k];
-    if (g_pl.cf.pick != POOL_PICK_LATENCY) return;
-    /* Устойчивая сортировка по ключу (ключ, исходный номер) — n log n: кандидатов может быть тысячи (подписка
-     * на сотни узлов), а порядок считается под замком (I-535; прежде — вставками, n²). Нет памяти — порядок
-     * предпочтения без перестановки. */
-    struct pl_ordkey *kv = malloc((n ? n : 1) * sizeof(*kv));
-    if (!kv) return;
-    for (size_t k = 0; k < n; k++) {
-        int lv = pl_lat_of(out[k]);
-        kv[k].key = lv >= 0 ? lv : lv == -2 ? 0x7ffffff0L : 0x7fffffffL;
-        kv[k].pos = k;
-        kv[k].id = out[k];
-    }
-    qsort(kv, n, sizeof(*kv), pl_order_cmp);
-    for (size_t k = 0; k < n; k++) out[k] = kv[k].id;
-    free(kv);
 }
 
 /* ---- дайлер пула --------------------------------------------------------------------------------- */
@@ -1357,12 +1539,14 @@ static struct dialer_ops g_pl_ops;
 
 struct pl_ready { stack_ready_fn ready; void *arg; };
 
-/* Устройство поднято: up демону и слежка. up — до потока слежки: первая проверка узла, названного
- * человеком (его при подъёме не проверяли), идёт сразу, и её down не должен обогнать up в трубе. */
+/* Явный узел принимает соединения сразу. Привязка маршрута — не приговор здоровью:
+ * up с watch будет только после пробы и лишь при работающем потоке слежки. */
 static void pl_ready_cb(void *arg, const char *dev) {
     const struct pl_ready *r = arg;
     snprintf(g_pl.dev, sizeof g_pl.dev, "%s", dev ? dev : "");
-    pl_publish();
+    pthread_mutex_lock(&g_pub_mu);
+    if (g_pl.initial_pending)
+        evline_emit(EVLINE_POOL_DEVICE, "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     pthread_attr_t a;
     pthread_attr_init(&a);
     /* Проверка держит соединение (struct transport, ~40 КБ) на своём стеке. */
@@ -1372,11 +1556,12 @@ static void pl_ready_cb(void *arg, const char *dev) {
     int err = pthread_create(&t, &a, pl_thread, NULL);
     pthread_attr_destroy(&a);
     if (err) {
-        /* Без слежки up — прежний, без watch: сторож демона тогда пробует устройство сам. */
         fprintf(stderr, PL_LOG_W "поток слежки за узлами не создался (%s) — потерю узла клиент не "
                         "заметит\n", strerror(err));
-        evline_emit("up", "dev", EVLINE_STR, g_pl.dev, (const char *)NULL);
     }
+    g_pl.watch_failed = err != 0;
+    pl_publish_locked();
+    pthread_mutex_unlock(&g_pub_mu);
     if (g_pl.cf.pick == POOL_PICK_LATENCY && pl_lat_start() != 0)
         fprintf(stderr, PL_LOG_W "поток замера узлов не создался — узлы выбираются по порядку\n");
     if (r->ready) r->ready(r->arg, dev);
@@ -1392,6 +1577,9 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    g_pl.initial_pending = !pc->checked && pc->sel_n == 1;
+    g_pl.said_up = g_pl.initial_pending ? -1 : 0;
+    g_pl.watch_failed = 0;
     free(g_pl.pub_large);
     g_pl.pub_large = NULL;
     g_pl.pub_n = -1;
@@ -1480,6 +1668,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     d.ops = &g_pl_ops;
     d.ctx = &g_pl;
     d.silence_s = pc->silence_s;
+    pl_heap_setup();
     return &d;
 }
 
