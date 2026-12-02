@@ -499,6 +499,9 @@ static void *nw_thread(void *arg) {
         if (w >= 0) {
             fprintf(stderr, LOG_W2 "вместо %s ответил %s — выхожу, чтобы выбрать узел заново\n",
                     cur->name, g_nw.nodes[w].name);
+            /* Only the winner of this DOWN round, after its own successful /auth.
+             * No up and no winning node passed on: the replacement must probe anew. */
+            if (getenv("STEER_SUPD")) evline_emit(EVLINE_HY2_RESELECT, (const char *)NULL);
             exit(0);
         }
         retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;

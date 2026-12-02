@@ -482,6 +482,7 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     if (h->service && strcmp(e.ev, "up") && strcmp(e.ev, "down") && strcmp(e.ev, "state") && strcmp(e.ev, "ready"))
         return;
     if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
+        if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         int watch = evline_int(&e, "watch", &v) && v == 1;
         int changed = !st->up || st->watch != watch;
         st->up = 1;
@@ -501,6 +502,7 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
         emit_state(s, h, "helper-up", NULL);
         if (changed) wake_watch(s, h);
     } else if (!strcmp(e.ev, "down")) {
+        if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         int changed = !st->known || st->up;
         const char *why = evline_str(&e, "why");
         st->up = 0;
@@ -552,7 +554,20 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     }
 }
 
-static void ev_line(struct supd *s, struct helper *h, const char *line) {
+static void ev_line(struct supd *s, struct helper *h, const char *line, size_t len) {
+    /* Only the exact complete private frame, on this child's own pipe, after an
+     * accepted hello, watched up and its own down. Unlike restart this hint never
+     * signals a child, starts a timer, or changes health/routing. child_cb drains
+     * this same pipe before helpers_exited, even if SIGCHLD was delivered first. */
+    static const char hint[] = "{\"ev\":\"" EVLINE_HY2_RESELECT "\"}";
+    if (len == sizeof(hint) - 1 && !memcmp(line, hint, len) && h->hello) {
+        if (!s->stopping && !s->seam && !s->full && !h->table && !h->service &&
+            !h->rejected && !h->gone && !h->restart && !strcmp(h->plugin, "hysteria2") &&
+            h->cmd && !strcmp(h->cmd, "hysteria2") && h->pid > 0 && h->st.running &&
+            h->st.watch && !h->st.up && h->st.said_down && !h->reselect_until_ms)
+            h->reselect_until_ms = helpers_now_ms() + HELPERS_DELAY_MS;
+        return;
+    }
     struct evline e;
     if (evline_parse(line, &e) != 0) return;
     ev_dispatch(s, h, &e);
@@ -562,7 +577,7 @@ static void ev_line(struct supd *s, struct helper *h, const char *line) {
 #ifdef STEER_WATCH_FIXTURE
 void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
     struct supd s = { .d = d };
-    ev_line(&s, h, line);
+    ev_line(&s, h, line, strlen(line));
 }
 #endif
 
@@ -585,12 +600,15 @@ static int ev_drain(struct supd *s, struct helper *h) {
         char *p = h->evbuf, *nl;
         while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
             *nl = '\0';
-            ev_line(s, h, p);
+            ev_line(s, h, p, (size_t)(nl - p));
             p = nl + 1;
         }
         size_t rest = h->evlen - (size_t)(p - h->evbuf);
         /* Строка длиннее буфера — не наша (evline пишет короткие): выбросить. */
-        if (rest == sizeof(h->evbuf) - 1) rest = 0;
+        if (rest == sizeof(h->evbuf) - 1) {
+            h->reselect_until_ms = -1;  /* a suffix is not a standalone restart hint */
+            rest = 0;
+        }
         memmove(h->evbuf, p, rest);
         h->evlen = rest;
     }
@@ -1564,6 +1582,19 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg) {
     helpers_compact(&s->set);
     supd_kick(s);
 }
+
+#ifdef STEER_HY2_RESELECT_FIXTURE
+/* One isolated supervisor, no orphan scan or DNS adoption. The test drives the
+ * actual event-loop callbacks and frees its helper set and loop between cases. */
+struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f) {
+    static struct supd s;
+    s = (struct supd){.d = d, .l = d->loop, .seam = seam, .dn_fd = -1, .dn_conn = -1, .ad_p1 = -1};
+    s.tm = loop_timer_new(s.l, supd_timer, &s);
+    *f = (struct supd_hy2_fixture){.set = &s.set, .timer = s.tm, .tick = supd_timer,
+                                   .read_pipe = ev_cb, .exited = child_cb};
+    return &s;
+}
+#endif
 
 /* Поднимать ли резолвер — ответ needs-dnsd (там же доводы, почему «всегда»); по нему же решает
  * супервизор демона. Здесь, а не в main.c: стенды компонуют модули демона без main.c. Сборки без
