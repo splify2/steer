@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -307,6 +308,7 @@ static int g_nw_period_s = NW_PERIOD_S;
 #define NW_CONFIRM_S   3
 #define NW_RETRY_S     15
 #define NW_RETRY_MAX_S 300
+#define NW_EARLY_COOLDOWN_S 60
 #define NW_STREAK      3
 #define NW_TIMEOUT_S   8
 
@@ -443,11 +445,23 @@ static int nw_recover(char *why, size_t cap) {
     return hy_race_probe((void *)g_nw.nodes, g_nw.cur, why, cap) == 0 ? g_nw.cur : -1;
 }
 
+/* sel already contains only usable, selected, non-excluded subscription IDs.
+ * A repeated ID or another label on the same configured endpoint is not a
+ * reason to accelerate. No DNS, probing or change to normal race membership. */
+static int nw_has_spare(const struct hy2_node *cur) {
+    for (size_t i = 0; i < g_nw.sel_n; i++) {
+        const struct hy2_node *n = &g_nw.nodes[g_nw.sel[i]];
+        if (n != cur && (n->port != cur->port || strcasecmp(n->host, cur->host))) return 1;
+    }
+    return 0;
+}
+
 static void *nw_thread(void *arg) {
     (void)arg;
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
     int up = 1, fails = 0;
     uint64_t retry = NW_RETRY_S;
+    uint64_t early_after = 0;  /* monotonic ms, deliberately not reset on up */
     uint64_t due = nw_now_ms() + (g_nw.initial ? 0 : (uint64_t)g_nw_period_s * 1000ull);
     char why[256];
     int hs;
@@ -478,10 +492,15 @@ static void *nw_thread(void *arg) {
             }
             up = 0;
             fails = 0;
-            retry = NW_RETRY_S;
             nw_down(why);
             fprintf(stderr, LOG_W2 "узел %s не отвечает: %s — проверяю узлы\n", cur->name, why);
-            due = nw_now_ms() + retry * 1000ull;
+            due = nw_now_ms();
+            retry = NW_RETRY_S;
+            if (due >= early_after && nw_has_spare(cur)) {
+                early_after = due + NW_EARLY_COOLDOWN_S * 1000ull;
+                retry = 0;  /* one extra race, not a new retry interval */
+            }
+            due += retry * 1000ull;
             continue;
         }
         int w = nw_recover(why, sizeof(why));
@@ -504,7 +523,8 @@ static void *nw_thread(void *arg) {
             if (getenv("STEER_SUPD")) evline_emit(EVLINE_HY2_RESELECT, (const char *)NULL);
             exit(0);
         }
-        retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
+        if (!retry) retry = NW_RETRY_S;
+        else retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
         due = nw_now_ms() + retry * 1000ull;
     }
     return NULL;

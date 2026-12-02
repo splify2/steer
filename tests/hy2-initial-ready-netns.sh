@@ -3,10 +3,11 @@
 # Keep supplied executables and libraries outside /run: it is private tmpfs inside the fixture.
 # Example: sudo sh "$0" /path/to/bin/hysteria2 /path/to/hysteria /path/to/net1/lib /path/to/crypto
 # --worker-ready additionally needs cc, Linux filter headers and a dynamically linked net1 helper.
-# Run once with "baseline" (reference behavior) and once with "candidate" (regression gate).
+# --recover: baseline = serial current probe after 15s, stagger = 15s then race,
+# early (candidate) = one early race; deny = refuse spare auth, including a real retry.
 set -eu
 usage() {
-    echo "Usage: $0 [--worker-ready {baseline|candidate} | --recover {baseline|candidate|deny}] HELPER HY2_SERVER [LIBDIR ...]"
+    echo "Usage: $0 [--worker-ready {baseline|candidate} | --recover {baseline|stagger|early|candidate|deny}] HELPER HY2_SERVER [LIBDIR ...]"
 }
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
 mode="" interposer=""
@@ -15,7 +16,7 @@ if [ "${1:-}" = --worker-ready ]; then
     interposer=$(realpath -e -- "$(dirname -- "$0")/hy2-worker-ready-netns.c")
     shift 2
 elif [ "${1:-}" = --recover ]; then
-    case "${2:-}" in baseline|candidate|deny) mode=recover-$2;; *) usage >&2; exit 2;; esac
+    case "${2:-}" in candidate) mode=recover-early;; baseline|stagger|early|deny) mode=recover-$2;; *) usage >&2; exit 2;; esac
     shift 2
 fi
 [ "$#" -ge 2 ] || { usage >&2; exit 2; }
@@ -94,11 +95,11 @@ def wait_for(what, predicate, *children, timeout=12):
     raise RuntimeError(f"timeout waiting for {what}")
 
 
-def connected_clients():
+def connected_clients(listen_port=port):
     # Only the loopback server listens on this port in our netns. Identify its
     # connected clients by kernel inode, not by reusable fd or source port.
     return {int(f[9]) for f in map(str.split, Path("/proc/net/udp").read_text().splitlines()[1:])
-            if f[2].endswith(f":{port:04X}")}
+            if f[2].endswith(f":{listen_port:04X}")}
 
 
 def watched_up(events):
@@ -241,13 +242,13 @@ def gate(work, stack):
                 time.sleep(.4)
                 if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
                     raise RuntimeError("helper switched before the spare's auth verdict")
-                self.server.saw_auth = True
                 body = (b'{"ok":false}' if mode == "recover-deny"
                         else b'{"ok":true,"id":"verified-spare"}')
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                self.server.verdicts += 1
 
             def log_message(self, *_):
                 pass
@@ -257,11 +258,9 @@ def gate(work, stack):
                 raise  # Don't let socketserver hide a failed assertion in the synchronous handler.
 
         auth = stack.enter_context(AuthServer(("127.0.0.1", 0), Auth))
-        auth.saw_auth = False
+        auth.verdicts = 0
         auth.timeout = 5
         url = f"http://127.0.0.1:{auth.server_port}/auth"
-        spare = serve("spare", port + 1, f'{{type: http, http: {{url: "{url}"}}}}')
-        pause(spare)
     else:
         pause(srv)
 
@@ -308,14 +307,16 @@ def gate(work, stack):
     if recovery:
         wait_for("authenticated primary and watched up", lambda: authenticated() and health(), srv, cli)
         watched_up(health())
-        if queued(port + 1) != 0:
-            raise RuntimeError("spare was already probed during startup")
+        # A detached loser from the startup race must not supply our first datagram.
+        wait_for("startup sockets to spare drained", lambda: not connected_clients(port + 1), srv, cli)
+        spare = serve("spare", port + 1, f'{{type: http, http: {{url: "{url}"}}}}')
+        pause(spare)
         stop(srv)
         bad = serve("reject", port, "{type: password, password: wrong-password}")
-        wait_for("down after auth rejection", lambda: any(e["ev"] == "down" for e in health()),
-                 bad, cli, timeout=40)
+        pause(bad)  # No race between observing DOWN and stopping the current endpoint.
+        wait_for("confirmed down with current endpoint silent", lambda: any(e["ev"] == "down" for e in health()),
+                 bad, cli, timeout=50)
         down = time.monotonic()
-        pause(bad)  # This time the old endpoint accepts no handshake at all.
         wait_for("first UDP datagram at stopped spare", lambda: queued(port + 1) > 0,
                  spare, cli, timeout=35)
         delay = time.monotonic() - down
@@ -323,22 +324,29 @@ def gate(work, stack):
             raise RuntimeError("helper switched without successful spare authentication")
         spare.send_signal(signal.SIGCONT)
         auth.handle_request()
-        if not auth.saw_auth:
+        if not auth.verdicts:
             raise RuntimeError("spare did not request an auth verdict")
-        # Includes the unchanged 15s retry. The baseline then also waited for the old handshake.
-        if not (18 <= delay < 35 if mode == "recover-baseline" else 14 <= delay < 18):
+        windows = {"recover-baseline": (18, 35), "recover-stagger": (14, 18), "recover-early": (0, 4)}
+        if mode in windows and not windows[mode][0] <= delay < windows[mode][1]:
             raise RuntimeError(f"{mode}: first spare datagram after {delay:.3f}s")
         if mode == "recover-deny":
-            end = time.monotonic() + 6
-            while time.monotonic() < end:
+            end = time.monotonic() + 55
+            auth.timeout = .1
+            while auth.verdicts < 2:
                 if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
                     raise RuntimeError("rejected spare auth was treated as successful")
-                if spare.poll() is not None:
-                    raise RuntimeError("spare server died during rejection check")
-                time.sleep(.025)
-            if "client connected" in (work / "spare.log").read_text():
-                raise RuntimeError("spare unexpectedly accepted the denied attempt")
-            print(f"PASS {mode}: down→spare {delay:.3f}s, no exit or up in 6s after auth rejection")
+                if spare.poll() is not None or time.monotonic() >= end:
+                    raise RuntimeError("no second spare auth attempt")
+                auth.handle_request()
+            # Observe after the final response too. Service any honest extra retries.
+            settle = time.monotonic() + 6
+            while time.monotonic() < settle:
+                auth.handle_request()
+                if cli.poll() is not None or [e["ev"] for e in health()] != ["up", "down"]:
+                    raise RuntimeError("late exit or up after rejection")
+            if spare.poll() is not None or "client connected" in (work / "spare.log").read_text():
+                raise RuntimeError("spare died or unexpectedly accepted a denied attempt")
+            print(f"PASS {mode}: down→spare {delay:.3f}s, {auth.verdicts} auth denials, no exit or up")
             return
         wait_for("exit to supervisor", lambda: cli.poll() is not None, spare)
         exit_delay = time.monotonic() - down

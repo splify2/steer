@@ -285,9 +285,11 @@ def gate():
         srv = server('spare', peer, f'{{type: http, http: {{url: "http://192.0.2.1:{auth.server_port}/auth"}}}}', spare)
         primary.kill(); primary.wait(timeout=5)
         reject = server('reject', '127.0.0.1', '{type: password, password: incorrect}', [])
-        down = ['helper-up', 'helper-down']
-        wait('confirmed primary DOWN', lambda: notices() == down, 40)
+        # A/B needs the same silent current endpoint at entry to the recovery race;
+        # the early helper need not wait for this observer after publishing DOWN.
         reject.send_signal(signal.SIGSTOP); os.waitpid(reject.pid, os.WUNTRACED)
+        down = ['helper-up', 'helper-down']
+        wait('confirmed primary DOWN', lambda: notices() == down, 50)
         auth.pending(35)
         def still_down():
             st = helper_state()
