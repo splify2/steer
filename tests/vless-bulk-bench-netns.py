@@ -4,6 +4,7 @@
   taskset -c 2,3 python3 tests/vless-bulk-bench-netns.py PACKAGE --xray /path/to/xray
   ... --negative --mib 4    # equal-length corruption, both directions must reject
   ... --trace --mib 16      # separate diagnostic, strace only the Steer helper
+  ... --netem --mib 16      # fixed egress shaping on both ends of the private veth (needs tc)
 
 One warm-up then three sequential GET/PUT pairs, one stream, one topology. Payload files are on private
 /run tmpfs; logs survive in /tmp. No download of dependencies and no host network links.
@@ -28,6 +29,10 @@ NODE, ORIGIN = '10.77.0.1', '203.0.113.7'
 UUID = '8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124'
 PEER = ['ip', 'netns', 'exec', 'bulk-peer']
 CURL = ['curl', '-q', '--noproxy', '*', '--silent', '--show-error', '--fail', '--http1.1']
+NETEM_MBIT = {'cl0': 100, 'sv0': 200}  # client -> Xray, Xray -> client (data and ACKs)
+NETEM_MS, NETEM_LIMIT = 5, 1000
+NETEM_DESC = (f"cl0 client->Xray {NETEM_MBIT['cl0']} Mbit/s, sv0 Xray->client {NETEM_MBIT['sv0']} Mbit/s; "
+              f"{NETEM_MS} ms per egress, limit {NETEM_LIMIT}, no jitter or configured loss")
 
 
 def wait_for(label, predicate, proc):
@@ -80,6 +85,37 @@ def validate(sample, body, size, digest):
     return size * 8 / float(elapsed) / 1e6  # application payload, decimal Mbit/s
 
 
+def netem_counters(raw):
+    counters = {}
+    for dev, mbit in NETEM_MBIT.items():
+        roots = [q for q in raw[dev] if q.get('root')]
+        if len(roots) != 1 or roots[0]['kind'] != 'netem' or roots[0]['handle'] != '10:':
+            raise ValueError(f'{dev}: expected root netem 10:, got {roots}')
+        q = roots[0]
+        opts = q['options']
+        delay, rate = opts.get('delay', {}), opts.get('rate', {})
+        # tc JSON uses seconds and bytes/s. Reject extra impairments and nonzero overheads.
+        if (opts.get('limit') != NETEM_LIMIT or delay.get('delay') != NETEM_MS / 1000
+                or rate.get('rate') != mbit * 125000
+                or any(v for k, v in opts.items() if k not in ('limit', 'delay', 'rate'))
+                or any(v for k, v in delay.items() if k != 'delay')
+                or any(v for k, v in rate.items() if k != 'rate')):
+            raise ValueError(f'{dev}: unexpected netem options: {opts}')
+        counters[dev] = {k: q[k] for k in ('bytes', 'packets', 'drops')}
+    return counters
+
+
+def validate_netem(sample, size):
+    before, after = (netem_counters(sample['qdisc'][k]) for k in ('before', 'after'))
+    delta = {dev: {k: v - before[dev][k] for k, v in stats.items()} for dev, stats in after.items()}
+    sample['qdisc']['delta'] = delta
+    bulk = 'sv0' if sample['direction'] == 'download' else 'cl0'
+    for dev, d in delta.items():
+        # Counters include overhead/ACKs; veth offload means packets need not be wire frames.
+        if d['bytes'] < (size if dev == bulk else 1) or d['packets'] <= 0 or d['drops'] != 0:
+            raise ValueError(f"{sample['direction']} {dev}: invalid netem traffic delta: {d}")
+
+
 def bench(args, log):
     def run(*cmd, **kw):
         return sp.run(cmd, check=True, **kw)
@@ -106,6 +142,21 @@ def bench(args, log):
         run(*PEER, 'ip', 'link', 'set', dev, 'up')
     for ip in (ORIGIN, '1.1.1.1', '8.8.8.8'):  # also own the helper's probe destinations
         run(*PEER, 'ip', 'addr', 'add', ip + '/32', 'dev', 'lo')
+
+    ends = {'cl0': [], 'sv0': PEER}
+    def qdiscs():
+        return {dev: json.loads(run(*ns, 'tc', '-s', '-j', 'qdisc', 'show', 'dev', dev,
+                                    capture_output=True).stdout) for dev, ns in ends.items()}
+
+    if args.netem:
+        for dev, ns in ends.items():
+            run(*ns, 'tc', 'qdisc', 'add', 'dev', dev, 'root', 'handle', '10:', 'netem',
+                'limit', str(NETEM_LIMIT), 'delay', f'{NETEM_MS}ms', 'rate', f'{NETEM_MBIT[dev]}mbit')
+        raw = qdiscs()
+        save('netem-setup.json', {'profile': NETEM_DESC, 'qdisc': raw,
+                                  'tc': run('tc', '-V', capture_output=True, text=True).stdout.strip()})
+        netem_counters(raw)
+        print('netem:', NETEM_DESC, flush=True)
 
     data = Path('/run/origin')
     data.mkdir()
@@ -195,6 +246,8 @@ def bench(args, log):
                 # be a false positive; also check curl's inherited fd's actual write offset.
                 if direction == 'download':
                     os.posix_fallocate(sink.fileno(), 0, size)
+                if args.netem:
+                    q_before = qdiscs()
                 before = snapshot()
                 u0 = resource.getrusage(resource.RUSAGE_CHILDREN)
                 result = sp.run(command, stdout=sink, stderr=sp.PIPE, text=True)
@@ -208,6 +261,8 @@ def bench(args, log):
             sample = {'direction': direction, 'curl_rc': result.returncode, 'curl': metrics,
                       'stderr': stderr, 'body_bytes': written, 'ticks_before': before, 'ticks_after': after,
                       'curl_cpu_s': [u1.ru_utime - u0.ru_utime, u1.ru_stime - u0.ru_stime]}
+            if args.netem:
+                sample['qdisc'] = {'before': q_before, 'after': qdiscs()}
             save(tag + '.json', sample)
             if result.returncode:
                 raise RuntimeError(f'{tag}: curl exit {result.returncode}: {result.stderr}')
@@ -216,6 +271,8 @@ def bench(args, log):
             if sample['accepted_delta'] != 1:
                 raise RuntimeError(f'{tag}: expected exactly one new Xray bulk accept')
             try:
+                if args.netem:
+                    validate_netem(sample, size)
                 speed = validate(sample, body, size, digest)
             except DigestMismatch:
                 if not args.negative or sample['sha256'] != corrupt_digest:
@@ -241,6 +298,7 @@ def main():
     ap.add_argument('pkg', type=Path)
     ap.add_argument('--xray', type=Path, default=shutil.which('xray'))
     ap.add_argument('--mib', type=int, default=256)
+    ap.add_argument('--netem', action='store_true', help='enable fixed netem profile: ' + NETEM_DESC)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--negative', action='store_true')
     mode.add_argument('--trace', action='store_true')
