@@ -254,6 +254,8 @@ int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
 #define QC_STREAM_TERMINAL_AVAILABLE 1u
 #define QC_STREAM_RX_RESET 2u
 #define QC_STREAM_TX_RESET 4u
+/* STOP_SENDING with code 0; a TX reset without this evidence is not clean. */
+#define QC_STREAM_TX_STOP_OK 8u
 unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */

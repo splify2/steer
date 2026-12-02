@@ -20,7 +20,7 @@ for library in libraries:
     flags += shlex.split(Path(str(library) + ".cflags").read_text())
 includes = ["-I" + str(path) for path in (root / "src").rglob("*") if path.is_dir()]
 cc = shlex.split(os.environ.get("CC", "cc"))
-checks = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if a.sanitize else []
+checks = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"] if a.sanitize else []
 with tempfile.TemporaryDirectory(prefix="steer-hy2-response-") as directory:
     if a.fin and "-DSTEER_WOLFSSL_SERVER" not in flags:
         p.error("--fin requires a wolfSSL archive built with STEER_WOLFSSL_SERVER")

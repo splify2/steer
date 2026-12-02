@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
     };
     unsigned secs = (unsigned)atoi(argv[3]);
     if (argc > 5 && !strcmp(argv[4], "brutal")) cfg.brutal_bps = strtoull(argv[5], NULL, 10);
-    struct qc_ops ops = { on_hs, on_stream, NULL, NULL, on_closed };
+    struct qc_ops ops = { .on_handshake = on_hs, .on_stream_data = on_stream, .on_closed = on_closed };
     struct qc *q;
     if (qc_open(&cfg, &ops, NULL, &q) != 0) { fprintf(stderr, "qcbench: не открылось\n"); return 1; }
     uint64_t end_hs = ms_now() + 10000;

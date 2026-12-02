@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle")) idle = (unsigned)atoi(argv[i + 1]);
         else { fprintf(stderr, "qcserver: неизвестный ключ %s\n", argv[i]); return 2; }
     }
-    struct qc_ops ops = { NULL, on_stream, NULL, on_dg, on_closed };
+    struct qc_ops ops = { .on_stream_data = on_stream, .on_datagram = on_dg, .on_closed = on_closed };
     if (qc_listen(&sc, &ops, NULL, &g_q) != 0) { fprintf(stderr, "qcserver: не поднялся\n"); return 1; }
     printf("listening %u\n", qc_local_port(g_q));
     fflush(stdout);

@@ -498,7 +498,6 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
     struct qc *q = ud;
     (void)conn;
     (void)sud;
-    (void)tx_err;
     uint64_t err = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) ? rx_err : 0;
     struct qc_stream *s = stream_find(q, sid);
     if (s) stream_drop(q, s);
@@ -506,7 +505,10 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
         int64_t previous_stream=q->terminal_stream;unsigned previous_flags=q->terminal_flags;
         q->terminal_stream=sid;q->terminal_flags=QC_STREAM_TERMINAL_AVAILABLE;
         if(flags&NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_RX_RESET;
-        if(flags&NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_TX_RESET;
+        if (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) {
+            q->terminal_flags |= QC_STREAM_TX_RESET;
+            if (!tx_err) q->terminal_flags |= QC_STREAM_TX_STOP_OK;
+        }
         q->in_cb++;
         q->ops.on_stream_close(q->user, sid, err);
         q->in_cb--;

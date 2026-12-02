@@ -27,14 +27,14 @@ static void server_data(void *u,int64_t sid,const uint8_t *d,size_t n,int fin) {
     struct state *s=u;
     if(sid==0) {
         if(!s->peer_eof) { assert(n==1&&d[0]==42&&!fin);s->peer_eof=1;assert(qc_stream_send(s->server,sid,NULL,0,1)==0);return; }
-        assert(s->received+n<=sizeof payload);assert(!memcmp(d,payload+s->received,n));s->received+=n;
+        assert(s->received+n<=sizeof payload);assert(!n||!memcmp(d,payload+s->received,n));s->received+=n;
         if(fin) s->server_fin=1;
     } else { assert(qc_stream_send(s->server,sid,d,n,fin)==(ssize_t)n); }
 }
 static void client_data(void *u,int64_t sid,const uint8_t *d,size_t n,int fin) {
     struct state *s=u;
     if(sid==0) { assert(!n&&fin);s->drop_until=now_ms()+150;assert(!hy2c_test_graceful(s->client,sid,payload,sizeof payload)); }
-    else { assert(s->neighbor+n<=sizeof payload);assert(!memcmp(d,payload+s->neighbor,n));s->neighbor+=n;if(fin)s->neighbor_fin=1; }
+    else { assert(s->neighbor+n<=sizeof payload);assert(!n||!memcmp(d,payload+s->neighbor,n));s->neighbor+=n;if(fin)s->neighbor_fin=1; }
 }
 static void pump(struct state *s,int phase) {
     uint64_t end=now_ms()+5000;

@@ -28,7 +28,7 @@
 # сервера (HY2_SERVER, иначе извлекается из образа tobyxdd/hysteria:v2 через docker create/cp).
 # Клиент — раскладка libs (LIBS, по умолчанию build/libs-host; её собирает tests/libs-test.sh).
 #
-# Использование: tests/run-hy2.sh [smoke|bench]; smoke — только короткие TCP/UDP проверки.
+# Использование: tests/run-hy2.sh [smoke|bulk|netem|bench]; netem — только замер с потерями.
 set -u
 cd "$(dirname "$0")/.."
 
@@ -213,8 +213,73 @@ stop_client() {
     nsc ip link del hy 2>/dev/null
 }
 
+# Проверяем не только хеш stdout конвейера: ошибка curl при обрыве не должна
+# теряться, а число фактически полученных байтов показывает, где оборвался ответ.
+bulk_get() (
+    local_file="$WORK/body.$1"
+    rc=0
+    nsc curl --noproxy '*' -fsS -m 60 -o "$local_file" "http://$TARGET/big.bin" || rc=$?
+    bytes=0 sha=none
+    if [ -f "$local_file" ]; then
+        bytes=$(wc -c <"$local_file")
+        sha=$(sha256sum "$local_file" | cut -d' ' -f1)
+        rm -f "$local_file"
+    fi
+    printf 'request=%s curl=%s bytes=%s sha256=%s\n' "$1" "$rc" "$bytes" "$sha"
+    [ "$rc" = 0 ] && [ "$bytes" -eq 8388608 ] && [ "$sha" = "$WANT_SHA" ]
+)
+
+bulk_parallel() {
+    pids=""
+    for i in 1 2 3 4 5 6; do
+        bulk_get "$1-$i" >"$WORK/result.$i" 2>&1 & pids="$pids $!"
+    done
+    good=0
+    for p in $pids; do if wait "$p"; then good=$((good + 1)); fi; done
+    if [ "$good" != 6 ]; then cat "$WORK"/result.[1-6]; fi
+    check "TCP: шесть одновременных загрузок по 8 МиБ ($1)" 6 "$good"
+}
+
+bulk_server_first() {
+    first_sha=$(head -c 262144 "$WORK/www/big.bin" | sha256sum | cut -d' ' -f1)
+    nsc python3 - "$TARGET" "$first_sha" "$WORK/www" <<'PY'
+import hashlib, socket, sys, time
+from pathlib import Path
+
+for i in range(6):
+    with socket.socket() as sock:
+        sock.settimeout(8)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        sock.connect((sys.argv[1], 8108))
+        body = bytearray(sock.recv(4096))
+        if not body:
+            sys.exit("server-first: premature EOF")
+        # Don't race the server's copy from its target against our FIN. Leave
+        # the reply unread while waiting for the independent target's witness.
+        end = time.monotonic() + 8
+        marker = Path(sys.argv[3], f"server-first.{i}")
+        while not marker.exists():
+            if time.monotonic() >= end:
+                sys.exit("server-first: target did not observe close")
+            time.sleep(0.01)
+        sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > 262144:
+                sys.exit("server-first: excess data")
+        if len(body) != 262144 or hashlib.sha256(body).hexdigest() != sys.argv[2]:
+            sys.exit(f"server-first {i}: incorrect body ({len(body)} bytes)")
+PY
+    check "TCP: шесть ответов без запроса, FIN клиента до конца чтения" 0 "$?"
+}
+
 URI="hysteria2://hunter2@$SIP:4433/?insecure=1"
 echo "run-hy2: сервер $("$HY2" version 2>/dev/null | grep -i '^version' | head -1)"
+case "${1:-}" in netem|bench) . tests/hy2-netem.sh ;; esac
+if [ "${1:-}" = netem ]; then hy2_netem; exit $?; fi
 
 # ---- 1. проба и авторизация -------------------------------------------------------------------
 echo "1. авторизация"
@@ -267,13 +332,22 @@ PYFIX
     echo "run-hy2 smoke: $pass passed, $fail failed"
     [ "$fail" = 0 ]; exit $?
 fi
-start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; }
-got="$(nsc curl -s -m 60 "http://$TARGET/big.bin" | sha256sum | cut -d' ' -f1)"
-check "TCP: файл 8 МиБ прошёл целиком (хеш)" "$WANT_SHA" "$got"
+start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; exit 1; }
+got=$(bulk_get single); rc=$?
+[ "$rc" = 0 ] || echo "$got"
+check "TCP: файл 8 МиБ прошёл целиком (curl, размер, хеш)" 0 "$rc"
+if [ "${1:-}" = bulk ]; then
+    for batch in 1 2 3; do bulk_parallel "$batch"; done
+    bulk_server_first
+    if [ "$fail" != 0 ]; then
+        echo "run-hy2 bulk: журнал клиента:"; tail -50 "$WORK/client.log"
+    fi
+    echo "run-hy2 bulk: $pass passed, $fail failed"
+    [ "$fail" = 0 ]; exit $?
+fi
 head -c 3000000 /dev/zero > "$WORK/up.bin"
 check "TCP: загрузка на сервер (PUT) 3000000 байт" "3000000" "$(nsc curl -s -m 60 -T "$WORK/up.bin" "http://$TARGET/up")"
-nsc sh -c "for i in 1 2 3 4 5 6; do curl -s -m 60 http://$TARGET/big.bin | sha256sum & done; wait" > "$WORK/par.txt"
-check "TCP: шесть соединений разом, все хеши верны" "6" "$(grep -c "^$WANT_SHA" "$WORK/par.txt")"
+bulk_parallel full
 dns="$(nsc dig +short +time=3 +tries=1 @"$TARGET" -p 53 x.test A 2>&1)"
 check "UDP: DNS через туннель" "192.0.2.53" "$dns"
 udp_echo() {  # размер
@@ -618,14 +692,17 @@ stop_client
 # клиента: каждый байт делал круг стек → пара → поток → пара → стек (замер 2026-10-11: скачивание одним
 # потоком 5,58 с процессора на ГиБ против 3,27 у sing-box). Теперь сокет QUIC стоит в epoll рабочего, а
 # потоки клиента ложатся прямо в сессию стека. Проверяется устройство, а не скорость: задач у процесса —
-# читатель/главный, NW рабочих, поток состояния и временный запрос геолокации, и их число не растёт с соединениями клиента (установщики
-# и мультиплексор не заводятся); пар сокетов unix у процесса нет вовсе; у соединения клиента — только его
+# главная, NW рабочих, поток состояния. Разовый geo-запрос может ещё идти.
+# Соединения клиента не заводят новых задач; пар сокетов unix у процесса нет вовсе; у соединения — только его
 # сокет (R-152), и после закрытия соединений дескрипторов снова столько же, сколько в покое.
 echo "10. устройство: QUIC в цикле рабочего"
 start_server "" || exit 1
 write_sub "$URI#loop"
-start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; }
-tasks() { ls "/proc/$CLI_PID/task" 2>/dev/null | wc -l; }
+start_client || { echo "  клиент не поднялся:"; sed 's/^/    /' "$WORK/client.log" | head; exit 1; }
+# start_client ждёт только первую авторизацию. Снимаем базу после запуска всех рабочих и их QUIC-сокетов.
+for _ in $(seq 40); do [ "$(auths)" -ge "$NW" ] && break; sleep 0.1; done
+[ "$(auths)" -ge "$NW" ] || { echo "  не все рабочие прошли авторизацию"; exit 1; }
+tasks() { LC_ALL=C ls -1 "/proc/$CLI_PID/task"; }
 fds() { ls "/proc/$CLI_PID/fd" 2>/dev/null | wc -l; }
 # Сокеты unix процесса: их номера (inode) в /proc/net/unix сетевого пространства клиента.
 unix_socks() {
@@ -633,9 +710,10 @@ unix_socks() {
     [ -n "$_ino" ] || { echo 0; return; }
     nsc cat /proc/net/unix | awk -v list="$_ino" 'BEGIN { n = split(list, a, "\n"); for (i = 1; i <= n; i++) w[a[i]] = 1 } NR > 1 && ($7 in w) { c++ } END { print c + 0 }'
 }
-idle_tasks="$(tasks)"; idle_fds="$(fds)"
-check "в покое: главная, $NW рабочих, состояние и не более одного geo-запроса" "yes" \
-    "$([ "$idle_tasks" -ge $((NW + 2)) ] && [ "$idle_tasks" -le $((NW + 3)) ] && echo yes || echo no)"
+tasks > "$WORK/tids.idle" || exit 1
+base_tasks=$((NW + 2)); idle_tasks="$(wc -l < "$WORK/tids.idle")"; idle_fds="$(fds)"
+[ "$idle_tasks" -ge "$base_tasks" ] && [ "$idle_tasks" -le $((base_tasks + 1)) ] && r=ok || r="задач $idle_tasks"
+check "в покое: $base_tasks постоянных задач и не более одного geo-запроса (всего $idle_tasks)" "ok" "$r"
 check "  пар сокетов unix нет" "0" "$(unix_socks)"
 # Двадцать соединений клиента к цели разом, медленно — чтобы они все были открыты на момент замера.
 # Прямым `ip netns exec`, а не через nsc: у функции в фоне $! — подоболочка, а не curl.
@@ -645,9 +723,11 @@ for i in $(seq 20); do
     SLOW_PIDS="$SLOW_PIDS $!"
 done
 sleep 4
-load_tasks="$(tasks)"
-check "20 соединений клиента не создают поток на каждое соединение" "yes" \
-    "$([ "$load_tasks" -ge $((NW + 2)) ] && [ "$load_tasks" -le "$idle_tasks" ] && echo yes || echo no)"
+tasks > "$WORK/tids.load" || exit 1
+load_tasks="$(wc -l < "$WORK/tids.load")"
+new_tids="$(LC_ALL=C comm -13 "$WORK/tids.idle" "$WORK/tids.load")" || exit 1
+[ "$load_tasks" -ge "$base_tasks" ] && [ -z "$new_tids" ] && r=ok || r="задач $load_tasks; новые TID: $new_tids"
+check "20 соединений клиента не создают новых задач (было $idle_tasks, стало $load_tasks)" "ok" "$r"
 check "  пар сокетов unix нет" "0" "$(unix_socks)"
 # TCP клиента завершает ядро и отдаёт модулю сокетом (R-152): у каждого открытого соединения — ровно его
 # сокет, и больше ничего (потоки QUIC дескрипторов не заводят). После закрытия соединений — снова покой:
@@ -665,27 +745,7 @@ stop_client
 
 # ---- замер на потерях -------------------------------------------------------------------------
 if [ "${1:-}" = bench ]; then
-    echo "7. замер: 5% потерь, задержка 20 мс в каждую сторону"
-    start_server "" || exit 1
-    for ns in "$NSC" "$NSS"; do
-        d=hy2-c; [ "$ns" = "$NSS" ] && d=hy2-s
-        ip netns exec "$ns" tc qdisc replace dev "$d" root netem delay 20ms loss 5%
-    done
-    bench() {  # ИМЯ ССЫЛКА
-        write_sub "$2"
-        start_client
-        d="$(nsc curl -s -m 120 -o /dev/null -w '%{speed_download}' "http://$TARGET/big.bin")"
-        u="$(nsc curl -s -m 120 -o /dev/null -w '%{speed_upload}' -T "$WORK/up.bin" "http://$TARGET/up")"
-        awk -v n="$1" -v d="$d" -v u="$u" 'BEGIN{printf "  %-34s загрузка %7.2f Мбит/с   выгрузка %7.2f Мбит/с\n", n, d*8/1e6, u*8/1e6}'
-        stop_client
-    }
-    bench "BBR (up не задан)" "$URI#bbr"
-    bench "Brutal up=down=100 Мбит/с" "$URI&up=100&down=100#br100"
-    bench "Brutal up=down=20 Мбит/с" "$URI&up=20&down=20#br20"
-    for ns in "$NSC" "$NSS"; do
-        d=hy2-c; [ "$ns" = "$NSS" ] && d=hy2-s
-        ip netns exec "$ns" tc qdisc del dev "$d" root 2>/dev/null
-    done
+    hy2_netem || exit 1
 fi
 
 echo

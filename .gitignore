@@ -189,3 +189,12 @@ build/nldonematch
 # Release backport verification binaries
 build/dns-prepare-fault/
 build/table-ack-test
+
+# Хостовые стенды переноса 2.3.
+/build/client-delivery-steer
+/build/ctlcall-parse-test
+/build/ctlcall-parse-asan
+/build/loopfdmatch
+/build/watchconfirmmatch
+/build/hy2-audit/
+/build/pool-race-launch-fault.so

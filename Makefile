@@ -931,6 +931,8 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
+	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
+	@rm -rf $(BUILD)/hy2-audit
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
@@ -1105,3 +1107,23 @@ pool-race-netns-test:
 	        python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" --race-launch "$$mode"; \
 	    done; \
 	done
+
+.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-netns-test hy2-interop-netns-test
+test: qcbench-audit-test
+hy2-audit-test:
+	CC="$(CC)" SANITIZE=1 sh tests/hy2-audit-build.sh "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" "$(BUILD)/hy2-audit"
+tls-cert-test:
+	CC="$(CC)" python3 -B tests/certprepared.py --wolfssl-library "$(WOLFSSL_LIBRARY)"
+	CC="$(CC)" python3 -B tests/certreality.py --wolfssl-library "$(WOLFSSL_LIBRARY)"
+	CC="$(CC)" python3 -B tests/tls13post.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --sanitize
+qcbench-audit-test:
+	python3 -B tests/qcbench-process-test.py sh tests/qcbench-verdict-test.sh
+qcbench-netns-test: $(BUILD)/qcserver $(BUILD)/qcbench
+	PM_STRICT=1 BUILD="$(BUILD)" python3 -B tests/qcbench-process-test.py sh tests/qcbench.sh check
+# Standalone test peers, not compiled into libsteer or net1.
+$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
+	$(CC) $(CFLAGS) -Itests -DQC_WITH_SERVER $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o $@ $(filter %.c,$^) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
+hy2-interop-netns-test:
+	STEER_TUN_TCP_HALFCLOSE=1 HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh bulk
+	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh
+	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh netem
