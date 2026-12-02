@@ -48,6 +48,7 @@ void evline_emit(const char *ev, ...) {
         hints++;
     }
 }
+
 int hy2c_alive(void) { return 0; } /* No worker auth in this fixture. */
 int hy2_probe_initial(const struct hy2_node *n, int s, char *why, size_t cap) {
     (void)n; (void)s; (void)why; (void)cap; abort();
@@ -87,6 +88,13 @@ int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs
         if (id == ALT) { assert(sem_wait(&started) == 0); backup_auth = 1; return 0; }
     }
     return -1;
+}
+
+int hy2_probe_watch(const struct hy2_node *n, int secs, char *why, size_t cap,
+                    int initial, int (*cancel)(void)) {
+    (void)cancel;
+    int ms;
+    return initial ? hy2_probe_initial(n, secs, why, cap) : hy2_probe(n, secs, why, cap, &ms);
 }
 
 int __real_pool_race_first(const struct pool_race *, char *, size_t);

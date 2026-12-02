@@ -123,7 +123,8 @@ int hy2c_alive(void);
 int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms);
 /* Только первый приговор сторожа: авторизованный рабочий этого же узла
  * может заменить ещё не завершившуюся пробу. Не измеряет время handshake. */
-int hy2_probe_initial(const struct hy2_node *n, int timeout_s, char *why, size_t why_n);
+int hy2_probe_watch(const struct hy2_node *n, int timeout_s, char *why, size_t why_n,
+                    int initial, int (*cancel)(void));
 
 /* Сообщение слежке за узлом об исходе открытия потока (hy2main.c). */
 void hy2_watch_seen(int rc);

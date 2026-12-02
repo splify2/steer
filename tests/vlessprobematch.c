@@ -93,6 +93,8 @@ static int run(const char *name, const struct event *seq, int expected, int atte
            opens != attempts || closes != opens || live;
 }
 
+static int cancel_at_200(void *arg) { return ms - *(int *)arg >= 200; }
+
 int main(void) {
     const struct event whole[] = {{73, 5}, {73, -1}};
     const struct event split[] = {{73, 1}, {300, 3}, {600, 5}, {600, -1}};
@@ -122,15 +124,18 @@ int main(void) {
     struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
     const struct event silent[] = {{2000, -1}};
     events = silent;
-    assert(vless_probe_health(&node, 1, why, sizeof why) == 1);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    int t0 = ms, opened = opens;
+    (void)vless_probe_health(&node, 1, why, sizeof why, cancel_at_200, &t0);
+    assert(ms - t0 == 200 && opens == opened + 1 && closes == opens);
     events = header_only;
     memcpy(response, (unsigned char[]){0, 2, 0x0a, 0, 'H'}, 5);
-    assert(vless_probe_health(&node, 1, why, sizeof why) == 1);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
     events = whole;
-    assert(vless_probe_health(&node, 1, why, sizeof why) == 0);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 0);
     response[0] = 'H';
-    assert(vless_probe_health(&node, 1, why, sizeof why) == VLESS_CONN_EREJECTED);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_CONN_EREJECTED);
     transport_fails = 1;
-    assert(vless_probe_health(&node, 1, why, sizeof why) == TR_ECONNECT);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == TR_ECONNECT);
     return fail;
 }

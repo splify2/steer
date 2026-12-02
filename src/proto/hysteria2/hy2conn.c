@@ -521,7 +521,7 @@ static void p_closed(void *u, int reason, const char *why) {
 }
 
 static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms,
-                 int initial_watch) {
+                 int initial_watch, int (*cancel)(void)) {
     char ip[64];
     if (resolve_ip(n, ip, sizeof ip) != 0) {
         snprintf(why, why_n, "адрес узла %s не разрешился", n->host);
@@ -547,6 +547,7 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
     uint64_t t0 = mono_ms(), lim = t0 + (uint64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
     int ret = -1;
     while (!pr->closed && pr->stage >= 0 && pr->stage != 2) {
+        if (cancel && cancel()) break;
         /* Только начальная проверка текущего узла. Перебор и замер handshake
          * других узлов должны получить собственный ответ на /auth. */
         if (initial_watch && n == g_node && hy2c_alive()) {
@@ -571,11 +572,12 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
 }
 
 int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms) {
-    return probe(n, timeout_s, why, why_n, hs_ms, 0);
+    return probe(n, timeout_s, why, why_n, hs_ms, 0, NULL);
 }
 
-int hy2_probe_initial(const struct hy2_node *n, int timeout_s, char *why, size_t why_n) {
-    return probe(n, timeout_s, why, why_n, NULL, 1);
+int hy2_probe_watch(const struct hy2_node *n, int timeout_s, char *why, size_t why_n,
+                    int initial, int (*cancel)(void)) {
+    return probe(n, timeout_s, why, why_n, NULL, initial, cancel);
 }
 
 /* ---- таблицы потоков --------------------------------------------------------------------------- */

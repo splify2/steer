@@ -22,7 +22,8 @@ int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t 
 
 /* Для слежки: 0 — данные цели, 1 — транспорт ответил, цель не подтверждена,
  * отрицательный код — отказ до транспорта или явное отклонение VLESS. */
-int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n);
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                       int (*cancel)(void *), void *cancel_arg);
 
 /* То же, но с замерами. Оба в миллисекундах, -1 если до этого шага не дошло:
  *

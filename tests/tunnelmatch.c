@@ -2381,6 +2381,25 @@ static void t_pool_target_health(void) {
     check(sl->gen != gen, "health: подтверждённый отказ узла меняет поколение");
 }
 
+static void t_pool_peer_path(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    struct peer_path old = {7, PEER_UP}, cut = {7, PEER_DOWN}, alternate = {9, PEER_UP};
+    check(peer_transition(old, old, PEER_UP) == PEER_UNKNOWN &&
+          peer_transition(old, alternate, PEER_UP) == PEER_UNKNOWN,
+          "peer: посторонние сетевые события не дают down");
+    check(peer_transition(old, cut, PEER_DOWN) == PEER_DOWN &&
+          peer_transition(old, alternate, PEER_DOWN) == PEER_MOVED &&
+          peer_transition(old, (struct peer_path){0}, PEER_DOWN) == PEER_UNKNOWN,
+          "peer: потеря пути, смена интерфейса и неизвестность различимы");
+    pl_path_commit(0, 0, gen - 1, cut, PEER_DOWN);
+    check(sl->up && sl->gen == gen, "peer: опоздавшее событие не сбрасывает новый слот");
+    pl_path_commit(0, 0, gen, cut, PEER_DOWN);
+    check(!sl->up && sl->gen != gen && sl->replace_now && sl->due <= pl_now_ms(),
+          "peer: подтверждённая потеря пути исключает слот до синтетической пробы");
+}
+
 static int down_snapshot_child(void) {
     alarm(5);
     int p[2];
@@ -3888,6 +3907,7 @@ static int pool_part(void) {
     t_pool_watch_generation();
     t_pool_watch_extension();
     t_pool_target_health();
+    t_pool_peer_path();
     t_pool_spares();
     t_pool_spare_epoch();
     t_pool_kick_once();
