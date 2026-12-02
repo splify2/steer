@@ -77,6 +77,7 @@ typedef char vnet_hdr_size_check[sizeof(struct vnet_hdr) == VNET_HDR_LEN ? 1 : -
  * а причина нужна именно от ПЕРВОЙ — она отвечает на вопрос «почему устройства нет вовсе»,
  * тогда как последняя расскажет лишь про отказ от последнего украшения. */
 static int g_open_errno;
+static unsigned short g_open_flags;
 static int g_open_stage;      /* 1 — не открылся узел TUN, 2 — отказал TUNSETIFF,
                                  3 — ядро создало устройство с другим именем */
 static char g_open_got[IFNAMSIZ];   /* имя, которое вернуло ядро при stage 3 */
@@ -92,7 +93,11 @@ static int queue_open(const char *name, short flags) {
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
     ifr.ifr_flags = flags;
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        if (!g_open_errno) { g_open_errno = errno; g_open_stage = 2; }
+        if (!g_open_errno) {
+            g_open_errno = errno;
+            g_open_stage = 2;
+            g_open_flags = (unsigned short)flags;
+        }
         close(fd);
         return -1;
     }
@@ -292,10 +297,13 @@ int tun_open(struct tun_dev *d, int max_queues, const char *name) {
                     ? " — имя длиннее предела ядра (IFNAMSIZ, 15 значащих символов)" : "");
         return TUN_ESETUP;
     }
-    fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (%s%s)\n", name,
-            strerror(g_open_errno ? g_open_errno : EINVAL),
-            g_open_stage == 1 ? "не открылся " : "отказал TUNSETIFF",
-            g_open_stage == 1 ? plat()->tun_dev : "");
+    if (g_open_stage == 2) {
+        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (отказал TUNSETIFF, флаги 0x%04x)\n",
+                name, strerror(g_open_errno), (unsigned)g_open_flags);
+    } else {
+        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (не открылся %s)\n",
+                name, strerror(g_open_errno ? g_open_errno : EINVAL), plat()->tun_dev);
+    }
     return TUN_ESETUP;
 }
 
