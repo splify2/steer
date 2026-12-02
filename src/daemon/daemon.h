@@ -42,7 +42,7 @@ int out_ipv6_mode_dev(const struct spec *sp, const struct output *o, const char 
  * судит текст от ядра (fwcheck.c); отдельно ради стенда tests/fwmatch.c (дампы с живого fw4). */
 struct fwcheck fw_check_dump(const char *dump, const char *device);
 int report_mark_overlap(void);
-int firewall_flow_offload(void);
+int firewall_flow_offload_unguarded(void);
 /* Сброс кэшей дампа ruleset (fwcheck.c): стенд tests/fwmatch.c изображает им свежий процесс на
  * каждую пробу, демон — свежий ответ на каждый status и diag. */
 void fwcheck_reset_cache(void);

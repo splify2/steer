@@ -440,6 +440,7 @@ struct kind_ops {
 | `prerouting_mark` | prerouting, `mangle + 1` | метка соединения и выбор члена `balance` по готовой метке; те же правила каналов — запасные, для пакета, который ingress не разобрал |
 | `prerouting_failopen` | prerouting, `mangle + 2` | снимает бит обхода DPI с трафика выхода, пущенного сторожем напрямую |
 | `forward_v6` | forward, `mangle` | отвергает IPv6 правил, ведущих в выход без IPv6, и адрес из префикса хоста мимо донора (раздел 4б) |
+| `forward_torrent` | forward, `filter - 1` | снимает запрет flow offload с не-P2P после окна распознавания; условие допуска стоит в правиле внешнего фаервола |
 | `prerouting_dns` | nat prerouting, `dstnat - 2` | заворот DNS клиентов на порт резолвера |
 | `prerouting_tcp_redir`, `output_tcp_redir` | nat, `dstnat - 1` | перенаправление TCP клиентов выходов с `KC_TCP_REDIR` к слушателю программы плагина по метке (раздел 2, «Туннели: стек, дайлер, транспорт») |
 | `prerouting_dnat` | nat prerouting, `dstnat` | подмена поддельного адреса fake-IP на настоящий по карте; поддельный адрес без подмены отбрасывает правило `steer-fakeip-nomap` |

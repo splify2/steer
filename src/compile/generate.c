@@ -510,6 +510,16 @@ static void x_mark_ingress(struct nft_rule *r, const struct output *o, unsigned 
     ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
 }
 
+/* В конце правила раздачи с torrent — goto вместо return. Счётчик остаётся
+ * в правиле группы, а общее копирование сохраняет биты распознавания. */
+static const char *x_lan_mark(struct nft_rule *r, const struct output *o, unsigned mark,
+                              int ingress, int torrent) {
+    if (ingress || torrent) x_mark_ingress(r, o, mark);
+    else x_mark(r, o, mark);
+    return !ingress && torrent && out_needs_ctmark(o) ?
+        "goto " TORRENT_CHAIN_CTMARK : "return";
+}
+
 /* ---- наборы групп ----------------------------------------------------------------------- */
 
 /* Подсети наборов sing-box группы — источниками элементов (печатник читает их потоком). */
@@ -708,7 +718,7 @@ static void x_counter_mh(struct nft_rule *r, const char *name, enum mark_hook mh
 }
 
 static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const struct group *g,
-                             const struct output *o, enum mark_hook mh);
+                             const struct output *o, enum mark_hook mh, int torrent);
 
 /* ---- IPv6 ОТ ХОСТА: донор (ipv6: routed), шаг 8 выпуска 1.10 ------------------------------
  *
@@ -742,7 +752,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *
  * Трафик самого роутера (хук output) сюда не входит: наружу роутер ходит со своих адресов WAN и
  * туннелей (выбор источника по устройству выхода), а не с адреса раздачи. */
-static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum mark_hook mh) {
+static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum mark_hook mh, int torrent) {
     const struct output *d = spec_v6_donor(sp);
     if (!d || !d->mark) return;
     struct nft_rule *r = ir_rule(c);
@@ -751,10 +761,9 @@ static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum ma
     ir_setref(r, "ip6 daddr !=", V6DONOR_SET);
     ir_x(r, "ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 }");
     unsigned mk = out_skips_zapret(d) ? (d->mark | ZAPRET_SKIP_MARK) : d->mark;
-    if (mh == MH_INGRESS) x_mark_ingress(r, d, mk);
-    else x_mark(r, d, mk);
+    const char *finish = x_lan_mark(r, d, mk, mh == MH_INGRESS, torrent);
     ir_counter(r, 0, 0);
-    ir_x(r, "return");
+    ir_x(r, "%s", finish);
     ir_comment(r, "steer-v6donor:%s", d->name);
 }
 
@@ -830,6 +839,7 @@ static void torrent_jump(struct nft_chain *c, const struct spec *sp, const struc
 
 static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const struct groups *gr,
                             enum mark_hook mh, struct err *e) {
+    int torrent = torrent_used(gr, 0);
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         struct output *o = out_by_name(sp, g->out);
@@ -843,7 +853,7 @@ static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const st
         int carried = 0;
         if (who4_ok(g)) {
             carried = 1;
-            build_mark_rule4(c, sp, g, o, mh);
+            build_mark_rule4(c, sp, g, o, mh, torrent);
         }
         /* Политика семейства: IPv6 «весь трафик» без половины IPv6 — отказ, не утечка. */
         if (mh != MH_INGRESS && group_v6_guard(sp, g, o)) {
@@ -865,28 +875,28 @@ static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const st
              * семейству безразличны (IPv6 группы без IPv6 там же уходит в отказ, balance.c). На
              * ingress — метка самой группы, как у правила IPv4 (build_mark_rule4). */
             char bc[32] = "";
+            const char *finish = "return";
             unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
             if (out_balanced(o) && mh == MH_INGRESS)
                 ir_markset(r6, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK,
                            o->mark);
             else if (out_balanced(o)) group_bal_chain(o, bc, sizeof(bc));
-            else if (mh == MH_INGRESS) x_mark_ingress(r6, o, mk);
-            else x_mark(r6, o, mk);
+            else finish = x_lan_mark(r6, o, mk, mh == MH_INGRESS, torrent);
             if (carried) ir_counter(r6, 0, 0);
             else x_counter_mh(r6, g->name, mh);
             if (bc[0]) ir_x(r6, "goto %s", bc);
-            else ir_x(r6, "return");
+            else ir_x(r6, "%s", finish);
             ir_comment(r6, "steer:%s", g->name);
         }
     }
-    v6donor_catchall(c, sp, mh);
+    v6donor_catchall(c, sp, mh, torrent);
     return 0;
 }
 
 /* Правило IPv4 группы в prerouting_mark — прежнее, до байта (снимок tests/golden/ruleset); на
  * ingress — без метки соединения, а у группы balance — с меткой самой группы вместо перехода. */
 static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const struct group *g,
-                             const struct output *o, enum mark_hook mh) {
+                              const struct output *o, enum mark_hook mh, int torrent) {
     {
         struct nft_rule *r = ir_rule(c);
         x_from(r, sp, g);
@@ -943,12 +953,11 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
             return;
         }
         unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
-        if (mh == MH_INGRESS) x_mark_ingress(r, o, mk);
-        else x_mark(r, o, mk);
+        const char *finish = x_lan_mark(r, o, mk, mh == MH_INGRESS, torrent);
         /* `return` and not `accept`: it ends OUR chain, letting the rest of the
          * firewall proceed, while making the first matching group the winner. */
         x_counter_mh(r, g->name, mh);
-        ir_x(r, "return");
+        ir_x(r, "%s", finish);
         ir_comment(r, "steer:%s", g->name);
     }
 }

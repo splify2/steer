@@ -141,6 +141,13 @@ static void torrent_policy(struct nft_table *t, int pol) {
     struct nft_chain *ch = ir_chain_add(t, hit);
     struct nft_rule *r;
 
+    /* Только в политике, до которой дошло правило группы. Окно — суммарное по conntrack,
+     * включая SYN/ACK и обратное направление. При отсутствии accounting ядро читает 0:
+     * оставляем поток в slow path, а не выпускаем его до проверки. */
+    r = ir_rule(pc);
+    ir_x(r, "ct mark and 0x%08x != 0 goto %s", TORRENT_HIT_BIT, hit);
+    r = ir_rule(pc);
+    ir_x(r, "ct packets > %d return", TORRENT_PACKETS);
     /* Память — первой: сокет и пир, уже узнанные, не ждут признака (поиск в наборе дешевле разбора
      * содержимого, и у потока, пущенного напрямую, он держит решение до конца). */
     r = ir_rule(pc);
@@ -167,6 +174,9 @@ static void torrent_policy(struct nft_table *t, int pol) {
     ir_x(r, "th dport >= 1024");
     ir_setref(r, "ip6 saddr . ip6 daddr . th dport", "torrent_peer6");
     ir_x(r, "goto %s", peer);
+    r = ir_rule(pc);
+    ir_x(r, "ct mark and 0x%08x == 0 ct mark set ct mark or 0x%08x",
+         TORRENT_OFFLOAD_BIT, TORRENT_OFFLOAD_BIT);
     torrent_sig(pc, peer, hit);
 
     /* Запомнить пира и — к вердикту. update отдельным правилом: переполненный набор обрывает правило
@@ -189,6 +199,12 @@ static void torrent_policy(struct nft_table *t, int pol) {
     ir_rule_fam(r, 6);
     ir_family(r, 6);
     ir_x(r, "meta l4proto udp update @torrent_src6 { ip6 saddr . udp sport }");
+    r = ir_rule(ch);
+    /* Отказ до подтверждения conntrack не оставит записи. Повтор к запомненному
+     * UDP-сокету не должен ни писать метку неподтверждённой записи, ни трогать набор. */
+    if (pol == TORRENT_BLOCK) ir_x(r, "ct status confirmed");
+    ir_x(r, "ct mark and 0x%08x != 0x%08x ct mark set ct mark or 0x%08x",
+         TORRENT_CT_MASK, TORRENT_CT_MASK, TORRENT_CT_MASK);
     /* Вердикт. Отказ — сразу: TCP — сброс, остальное — ICMP «запрещено», как у kind=block, чтобы
      * клиент не ждал срока и перешёл к другому пиру. У direct отказ — только потоку, уже открытому
      * через выход (метка соединения стоит); остальное уходит из цепочки разметки без метки — обычным
@@ -209,6 +225,28 @@ static void torrent_policy(struct nft_table *t, int pol) {
     }
 }
 
+static void torrent_emit_offload(struct nft_table *t) {
+    /* Сохраняем состояние P2P при копировании метки маршрута. Два источника в одном
+     * побитовом выражении недоступны на старых nft: читаем состояние отдельным правилом. */
+    struct nft_chain *c = ir_chain_add(t, TORRENT_CHAIN_CTMARK);
+    const unsigned states[] = { TORRENT_CT_MASK, TORRENT_OFFLOAD_BIT };
+    for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++) {
+        unsigned state = states[i];
+        struct nft_rule *r = ir_rule(c);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", TORRENT_CT_MASK, state);
+        ir_x(r, "ct mark set mark and 0x%08x or 0x%08x return", ~TORRENT_CT_MASK, state);
+    }
+    ir_x(ir_rule(c), "ct mark set mark and 0x%08x", ~TORRENT_CT_MASK);
+
+    /* fw4 добавляет на forward/filter. Ответ тоже может закрыть окно. Не принимаем
+     * и не отбрасываем пакеты здесь: решение о flow add остаётся у фаервола. */
+    struct nft_rule *r = ir_rule(ir_base_chain_add(t, "forward_torrent", "filter", "forward",
+                                                   "filter", -1));
+    ir_x(r, "ct mark and 0x%08x == 0x%08x ct packets > %d", TORRENT_CT_MASK,
+         TORRENT_OFFLOAD_BIT, TORRENT_PACKETS);
+    ir_x(r, "ct mark set ct mark and 0x%08x", ~TORRENT_OFFLOAD_BIT);
+}
+
 void torrent_emit(struct nft_table *t, const struct groups *gr) {
     if (!torrent_used(gr, 0)) return;
     struct nft_set *first = dyn_set(t, "torrent_src", "ipv4_addr . inet_service");
@@ -218,6 +256,7 @@ void torrent_emit(struct nft_table *t, const struct groups *gr) {
     dyn_set(t, "torrent_peer6", "ipv6_addr . ipv6_addr . inet_service");
     if (torrent_used(gr, TORRENT_BLOCK)) torrent_policy(t, TORRENT_BLOCK);
     if (torrent_used(gr, TORRENT_DIRECT)) torrent_policy(t, TORRENT_DIRECT);
+    torrent_emit_offload(t);
 }
 
 struct tstat { uint64_t bp, bb, dp, db; };

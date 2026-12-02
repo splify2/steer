@@ -12,10 +12,18 @@ struct groups;
 #define TORRENT_CHAIN_BLOCK  "torrent_block"
 #define TORRENT_CHAIN_DIRECT "torrent_direct"
 
+/* Только ct mark, не fwmark. Бит запрета читается внешним flow add;
+ * P2P хранит оба бита, просмотр первых пакетов — только запрет. */
+#define TORRENT_OFFLOAD_BIT 0x80000000u
+#define TORRENT_HIT_BIT     0x10000000u
+#define TORRENT_CT_MASK     (TORRENT_OFFLOAD_BIT | TORRENT_HIT_BIT)
+#define TORRENT_PACKETS    16
+#define TORRENT_CHAIN_CTMARK "torrent_ctmark"
+
 #define TORRENT_OFFLOAD_DETAIL \
-    "Flow offloading может передать поток в быстрый путь до распознавания BitTorrent. " \
-    "Если таблица охватывает трафик правила, исключите его из offload или отключите " \
-    "выгрузку потоков в фаерволе."
+    "Для каждого действия flow add, охватывающего этот трафик, нужна проверка " \
+    "`ct mark & 0x80000000 == 0` перед действием, в обоих направлениях. " \
+    "Steer не меняет чужие правила; см. раздел torrent в spec-v2.md."
 /* Срок памяти и её потолок (доводы — у torrent_emit). */
 #define TORRENT_TTL  "10m"
 #define TORRENT_SIZE 65535ul

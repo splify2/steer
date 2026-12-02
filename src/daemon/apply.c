@@ -783,7 +783,7 @@ static void apply_done_reports(const struct spec *cfg, const struct groups *gr) 
         report_output_deps(cfg);
         report_traceroute_dep(cfg);
     }
-    if (torrent_used(gr, 0) && firewall_flow_offload())
+    if (torrent_used(gr, 0) && firewall_flow_offload_unguarded())
         fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
     report_mark_overlap();
     printf("steer: applied %zu channel(s), %zu output(s)\n", cfg->rule_n, cfg->out_n);

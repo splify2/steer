@@ -957,7 +957,7 @@ static void flowtables_cb(const struct nlmsghdr *h, void *arg) {
  * ради fw_check (src/daemon/fwcheck.c): fw4 пишет masquerade зоны двумя правилами — `meta nfproto
  * ipv4 masquerade` (masq) и `meta nfproto ipv6 masquerade` (masq6), — и проверка NAT по семействам
  * (шаг 8 выпуска 1.10) без этого слова в тексте от ядра засчитала бы masq6 за IPv4, как раньше. */
-enum rk { RK_NONE, RK_IFNAME, RK_IFINDEX, RK_CTSTATE, RK_CTSTATUS, RK_NFPROTO };
+enum rk { RK_NONE, RK_IFNAME, RK_IFINDEX, RK_CTSTATE, RK_CTSTATUS, RK_NFPROTO, RK_CTMARK };
 
 struct rctx {
     struct rs *r;
@@ -1079,6 +1079,7 @@ static void expr_ct(struct rctx *c, const struct nlattr *data) {
     switch (nla_be32(t[NFTA_CT_KEY])) {
     case NFT_CT_STATE: c->kind[sl] = RK_CTSTATE; put_word(c->s, "ct state"); break;
     case NFT_CT_STATUS: c->kind[sl] = RK_CTSTATUS; put_word(c->s, "ct status"); break;
+    case NFT_CT_MARK: c->kind[sl] = RK_CTMARK; break;
     default: c->kind[sl] = RK_NONE; break;
     }
 }
@@ -1092,6 +1093,23 @@ static void expr_bitwise(struct rctx *c, const struct nlattr *data) {
     enum rk k = sr >= 0 ? c->kind[sr] : RK_NONE;
     c->kind[dr] = k;
     c->masked[dr] = 0;
+    if (k == RK_CTMARK) {
+        /* Только непосредственная AND-маска без XOR; не путать со сдвигом
+         * или записанным в регистр значением другого выражения. */
+        c->kind[dr] = RK_NONE;
+        if (nla_be32(t[NFTA_BITWISE_OP]) != NFT_BITWISE_BOOL ||
+            nla_be32(t[NFTA_BITWISE_LEN]) != 4 ||
+            !t[NFTA_BITWISE_MASK] || !t[NFTA_BITWISE_XOR]) return;
+        const struct nlattr *mask[NFTA_DATA_MAX + 1], *xor[NFTA_DATA_MAX + 1];
+        nfd_nested(t[NFTA_BITWISE_MASK], mask, NFTA_DATA_MAX);
+        nfd_nested(t[NFTA_BITWISE_XOR], xor, NFTA_DATA_MAX);
+        if (!mask[NFTA_DATA_VALUE] || nla_size(mask[NFTA_DATA_VALUE]) != 4 ||
+            !xor[NFTA_DATA_VALUE] || nla_size(xor[NFTA_DATA_VALUE]) != 4 ||
+            nla_be32(xor[NFTA_DATA_VALUE])) return;
+        memcpy(&c->mask[dr], nla_ptr(mask[NFTA_DATA_VALUE]), 4);
+        c->kind[dr] = RK_CTMARK;
+        c->masked[dr] = 1;
+    }
     if ((k == RK_CTSTATE || k == RK_CTSTATUS) && t[NFTA_BITWISE_MASK]) {
         const struct nlattr *dt[NFTA_DATA_MAX + 1];
         nfd_nested(t[NFTA_BITWISE_MASK], dt, NFTA_DATA_MAX);
@@ -1113,6 +1131,16 @@ static void expr_cmp(struct rctx *c, const struct nlattr *data) {
     const uint8_t *d = nla_ptr(dt[NFTA_DATA_VALUE]);
     size_t l = nla_size(dt[NFTA_DATA_VALUE]);
     uint32_t op = nla_be32(t[NFTA_CMP_OP]);
+    if (c->kind[sl] == RK_CTMARK) {
+        if (c->masked[sl] && l == 4 && op == NFT_CMP_EQ) {
+            uint32_t value;
+            char cmp[64];
+            memcpy(&value, d, 4);
+            snprintf(cmp, sizeof(cmp), "ct mark & 0x%08x == 0x%08x", c->mask[sl], value);
+            put_word(c->s, cmp);
+        }
+        return;
+    }
     /* `ct state established,related`: маска, затем «не ноль» — печатаются биты маски. */
     if (c->masked[sl] && l >= 4) {
         uint32_t v;

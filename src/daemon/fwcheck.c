@@ -449,17 +449,22 @@ void report_traceroute_dep(const struct spec *sp) {
                         "accept ct state untracked icmp type time-exceeded в сторону %s\n", sp->lan_dev[0]);
 }
 
-/* Наличие flowtable само по себе ничего не включает. Ищем действие правила
- * в дампе netlink, где комментарии и префиксы журнала заключены в кавычки. */
-int firewall_flow_offload(void) {
+/* Наличие flowtable само по себе ничего не включает. Проверка должна стоять
+ * перед действием в том же правиле; эквивалентные обходы (jump, исключение IP
+ * и т. п.) намеренно не пытаемся доказать по сокращённому дампу. */
+int firewall_flow_offload_unguarded(void) {
     const char *pos = nl_dump();
     char line[FW_LINE_CAP];
     while ((pos = dump_line(pos, line, sizeof(line))) != NULL) {
-        int quoted = 0;
+        int quoted = 0, guarded = 0;
+        static const char guard[] = "ct mark & 0x80000000 == 0x00000000";
         for (const char *p = line; *p; p++) {
+            if (quoted && *p == '\\' && p[1]) { p++; continue; }
             if (*p == '"') quoted = !quoted;
-            if (!quoted && (p == line || p[-1] == ' ' || p[-1] == '\t') &&
-                !strncmp(p, "flow offload", 12) &&
+            if (quoted || (p != line && p[-1] != ' ' && p[-1] != '\t')) continue;
+            if (!strncmp(p, guard, sizeof(guard) - 1) && p[sizeof(guard) - 1] == ' ')
+                guarded = 1;
+            if (!guarded && !strncmp(p, "flow offload", 12) &&
                 (p[12] == '\0' || p[12] == '\n' || p[12] == ' ')) return 1;
         }
     }
