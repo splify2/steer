@@ -67,10 +67,14 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 
+#if defined(STEER_PROTOTYPE_WG_NETNS) && defined(STEER_PROTOTYPE_HY2)
+#define FULL_TCP_BUDGETS
+#endif
 #define CLIENTS 32
+#define VLESS_CLIENTS 48 /* exclusive Full named VLESS TCP profile */
 #define CAPACITY 16384
-#define DIRECT_CHUNK 4096 /* expanded profile: one in-flight slice per direction */
-#define DIRECT_FD_RESERVE 128 /* control, listeners, generations and transient opens */
+#define DIRECT_CHUNK 4096 /* expanded direct: one in-flight slice per direction */
+#define TCP_FD_RESERVE 128 /* control, listeners, generations and transient opens */
 #define GENERATIONS 8
 #define LISTENERS 32 /* 16 published plus 16 transactionally prepared */
 #define HY2_DRAIN_MS 30000u /* host-owned monotonic retirement policy */
@@ -222,6 +226,9 @@ struct host {
     struct steer_client_slots slots;
     struct steer_client_ready ready_clients;
     unsigned client_limit, chunk;
+#ifdef FULL_TCP_BUDGETS
+    int vless_only;
+#endif
     int stopping;
     int control_fd;
     char control_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -229,6 +236,15 @@ struct host {
     unsigned live;
     uint64_t next_admission_epoch;
 };
+static int expanded_vless(const struct host *h)
+{
+#ifdef FULL_TCP_BUDGETS
+    return h->vless_only;
+#else
+    (void)h;
+    return 0;
+#endif
+}
 struct prepared {
     struct generation *generation;
     unsigned keep[LISTENERS], created[LISTENERS];
@@ -300,7 +316,7 @@ static void set_socks_admission(struct generation *g, int active)
         g->socks[i].admitting = active && g->socks[i].generation != 0;
 }
 /* Completion callbacks transfer ownership back but must return before advance
- * releases the operation. Only expanded direct TCP uses indexed readiness;
+ * releases the operation. Only expanded TCP-only profiles use indexed readiness;
  * the original 32-slot pump also handles out-of-band UDP lifecycle events. */
 static void wake_client(struct client *c)
 {
@@ -964,12 +980,14 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
             break;
 #endif
 #ifdef STEER_PROTOTYPE_VLESS_OUTBOUND
-        case STEER_PROTOTYPE_VLESS:
+        case STEER_PROTOTYPE_VLESS: {
+            unsigned n = expanded_vless(h) ? VLESS_CLIENTS : CLIENTS;
             if (steer_draft_vless_stream_backend_create(h->loop, h->buffers, &bindings[0],
-                &upstream, credentials[i].uuid, g->number, i + 1, CLIENTS, 2*CLIENTS, 2*CLIENTS*CAPACITY,
+                &upstream, credentials[i].uuid, g->number, i + 1, n, 2*n, 2*n*CAPACITY,
                 16*CLIENTS, generation_retired, g, &g->vless[i]).code) return 0;
             bindings[count++] = *steer_draft_vless_stream_binding(g->vless[i]);
             break;
+        }
 #endif
 #ifdef STEER_PROTOTYPE_SOCKS_OUTBOUND
         case STEER_PROTOTYPE_SOCKS:
@@ -1172,7 +1190,7 @@ static int initialize_host(struct host *h, struct client *clients)
     unsigned i;
     unsigned n = h->client_limit ? h->client_limit : CLIENTS;
     h->client_limit = n;
-    h->chunk = n == CLIENTS ? CAPACITY : DIRECT_CHUNK;
+    h->chunk = n == CLIENTS || expanded_vless(h) ? CAPACITY : DIRECT_CHUNK;
     struct steer_draft_buffer_limits limits = steer_draft_prototype_buffer_limits(n,h->chunk,0);
 #ifdef STEER_PROTOTYPE_HY2
     steer_draft_hy2_datagram_budget_init(&h->datagram_budget);
@@ -1186,9 +1204,10 @@ static int initialize_host(struct host *h, struct client *clients)
     handshake_max=VL_REQUEST_TCP_MAX;
 #endif
 #ifdef STEER_PROTOTYPE_SOCKS_OUTBOUND
-    if(handshake_max<STEER_DRAFT_SOCKS_HANDSHAKE_MAX)handshake_max=STEER_DRAFT_SOCKS_HANDSHAKE_MAX;
+    if(!expanded_vless(h) && handshake_max<STEER_DRAFT_SOCKS_HANDSHAKE_MAX)handshake_max=STEER_DRAFT_SOCKS_HANDSHAKE_MAX;
 #endif
-    if (n == CLIENTS) {
+    if (n == CLIENTS || expanded_vless(h)) {
+        /* Reserve for CLIENTS opens, not another N established streams. */
         limits.max_buffers += CLIENTS;
         limits.max_bytes += CLIENTS*(handshake_max+256ULL);
     }
@@ -1583,6 +1602,13 @@ static struct steer_pv1_error inbound_no_rules(void *ctx,const struct steer_poli
     (void)ctx;(void)rule;return (struct steer_pv1_error){STEER_PV1_UNSUPPORTED,0};
 }
 #endif
+/* The packet-policy visitor preserves DIRECT and lowers named bindings to
+ * BLOCK. Check the actual provider kinds separately before using this view. */
+static struct steer_pv1_error no_direct_rule(void *ctx, const struct steer_policy_rule *rule)
+{
+    (void)ctx;
+    return (struct steer_pv1_error){rule->action == STEER_POLICY_DIRECT ? STEER_PV1_UNSUPPORTED : STEER_PV1_OK, 0};
+}
 static int prepare_configuration(struct host *h, const char *document, size_t length,
                                  uint64_t expected, int validate, uint64_t initial_revision,uint32_t initial_format,
                                  struct prepared *prepared_state,struct steer_prototype_prepared_input *inputs)
@@ -1609,8 +1635,15 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
     else if(steer_prototype_config_parse_with_vpn(document,length,next,&h->socks_vpn,&config).code)return 422;
     if(initial_format&&initial_format!=config->format)goto cleanup;
     if (h->client_limit > CLIENTS) {
-        if (config->format != STEER_STORE_FORMAT_SPEC_V3 || config->stream_outbound_count ||
+        if (config->format != STEER_STORE_FORMAT_SPEC_V3 || (!expanded_vless(h) && config->stream_outbound_count) ||
             config->wg || config->wg_inbound_validate) goto cleanup;
+        if (expanded_vless(h)) {
+            uint32_t fallback;
+            for (i = 0; i < config->stream_outbound_count; i++)
+                if (config->stream_outbounds[i].protocol != STEER_PROTOTYPE_VLESS) goto cleanup;
+            if (steer_policy_visit(config->policy, config->generation, no_direct_rule, NULL, &fallback).code ||
+                fallback == STEER_POLICY_DIRECT) goto cleanup;
+        }
         for (i = 0; i < config->listener_count; i++)
             if ((config->listeners[i].protocol != STEER_PROTOTYPE_SOCKS &&
                  config->listeners[i].protocol != STEER_PROTOTYPE_VLESS) ||
@@ -1983,6 +2016,13 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
         used+=(size_t)n;
     }
 #endif
+#ifdef FULL_TCP_BUDGETS
+    if (h->client_limit == CLIENTS || expanded_vless(h)) {
+        n=snprintf(out+used,capacity-used,",\"vlessTcpStreamsPerOutbound\":%u",h->client_limit);
+        if(n<0||(size_t)n>=capacity-used)return 0;
+        used+=(size_t)n;
+    }
+#endif
     n=snprintf(out+used,capacity-used,",\"capabilities\":{\"spec_v3_profile\":\"linked-socks-v1\",\"spec_v3_vless_tcp\":true,"
         "%s%s\"spec_v3_socks_tcp_userpass\":true,\"spec_v3_socks_vpn_bind\":{\"auth\":\"userpass\",\"addresses\":[",wg_cap,inbound_cap);
     if(n<0||(size_t)n>=capacity-used)return 0;
@@ -1992,7 +2032,9 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
         if(n<0||(size_t)n>=capacity-used)return 0;
         used+=(size_t)n;
     }
-    if (h->client_limit > CLIENTS)
+    if (expanded_vless(h))
+        n=snprintf(out+used,capacity-used,"]},\"spec_v3_vless_tcp_outbound\":true,\"providers\":[\"socks\",\"vless\"]},\"drainingListeners\":[");
+    else if (h->client_limit > CLIENTS)
         n=snprintf(out+used,capacity-used,"]},\"providers\":[\"socks\",\"vless\"]},\"drainingListeners\":[");
     else n=snprintf(out+used,capacity-used,"]},"
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
@@ -2476,23 +2518,23 @@ int steer_prototype_main(int argc, char **argv)
             h.test_fail_after_sync=1;i++;
         }
 #endif
-#if defined(STEER_PROTOTYPE_WG_NETNS) && defined(STEER_PROTOTYPE_HY2)
+#ifdef FULL_TCP_BUDGETS
         else if(!strcmp(argv[i],"--hy2-outbound-tcp-flows") && i+1<argc && !h.hy2_tcp_limit){
             if(!strcmp(argv[i+1],"16"))h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
             else if(!strcmp(argv[i+1],"24"))h.hy2_tcp_limit=STEER_HY2_EXPANDED_TCP_FLOWS;
             else return 2;
             i+=2;
         }
+        else if(!strcmp(argv[i],"--vless-outbound-tcp-flows") && i+1<argc && !h.client_limit){
+            if(strcmp(argv[i+1],"48"))return 2;
+            h.vless_only=1;
+            h.client_limit=VLESS_CLIENTS;
+            i+=2;
+        }
         else if(!strcmp(argv[i],"--direct-tcp-clients") && i+1<argc && !h.client_limit){
             if(!strcmp(argv[i+1],"100"))h.client_limit=100;
             else if(!strcmp(argv[i+1],"1000"))h.client_limit=1000;
             else return 2;
-            struct rlimit lim;
-            unsigned need=2*h.client_limit + DIRECT_FD_RESERVE;
-            if(getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<need){
-                fprintf(stderr,"--direct-tcp-clients requires soft NOFILE >= %u\n",need);
-                return 2;
-            }
             i+=2;
         }
         else if(!strcmp(argv[i],"--allow-wg-stream-netns")&&!linked_wg){linked_wg=1;i++;}
@@ -2509,6 +2551,17 @@ int steer_prototype_main(int argc, char **argv)
     if(!h.hy2_tcp_limit)h.hy2_tcp_limit=STEER_HY2_DEFAULT_FLOWS;
 #endif
     if(h.client_limit&&(linked_wg||inbound_validate||inbound_runtime))return 2;
+#ifdef FULL_TCP_BUDGETS
+    if(h.client_limit){
+        struct rlimit lim;
+        unsigned need=2*h.client_limit + TCP_FD_RESERVE;
+        if(getrlimit(RLIMIT_NOFILE,&lim) || lim.rlim_cur<need){
+            fprintf(stderr,"%s requires soft NOFILE >= %u\n",
+                h.vless_only ? "--vless-outbound-tcp-flows" : "--direct-tcp-clients",need);
+            return 2;
+        }
+    }
+#endif
     if(h.experimental_durable_split&&(linked_wg||inbound_validate))return 2;
     if(inbound_runtime&&(linked_wg||inbound_validate||!state_dir))return 2;
 #ifdef STEER_PROTOTYPE_SPLIT_FAULT

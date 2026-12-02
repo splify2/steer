@@ -53,7 +53,8 @@ SOCKS UDP и WG device. Это не матрица комбинаций прот
   поднимает лимит сам. Это нижняя граница запуска, а не гарантия свободных
   FD при произвольных унаследованных дескрипторах.
 * За пределами opt-in сохраняются отдельные лимиты: у named VLESS TCP —
-  32 backend streams; у named SOCKS — 32 pending opens; у HY2 inbound —
+  32 backend streams по умолчанию ([отдельная опция Full на 48](named-vless-tcp-budget.md));
+  у named SOCKS — 32 pending opens; у HY2 inbound —
   8 QUIC-соединений и 32 flow на слушатель; у HY2 outbound — 16 flow на
   профиль по умолчанию. [Отдельная опция Full для 24 TCP-потоков HY2](named-hy2-tcp-budget.md)
   не совмещается с расширенным `direct`. Общий UDP-бюджет Full — 8 receive slots, 256 КиБ upload, 64

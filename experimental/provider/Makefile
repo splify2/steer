@@ -218,6 +218,11 @@ named-hy2-terminal-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy
 	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
 	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_hy2_terminal_test.py \
 	    --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --terminal-peer "$(abspath $(word 2,$^))"'
+.PHONY: named-vless-capacity-test
+named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns
+	@test -x "$(XRAY)" -a -x "$(NANO_BIN)" || { echo 'set XRAY and NANO_BIN to local binaries' >&2; exit 2; }
+	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_vless_capacity_test.py \
+	    --core "$(abspath $<)" --nano "$(abspath $(NANO_BIN))" --xray "$(abspath $(XRAY))"'
 $(HY2_HOSTS): $(HOST_SRC) $(HY2_SRC) prototype_main.c $(wildcard *.h) | $(BUILD)
 	@test -r "$(NGTCP2_LIB).cflags" -a -r "$(WOLFSSL_SERVER_LIB).cflags"
 	@grep -q -- '-DSTEER_WOLFSSL_SERVER' "$(WOLFSSL_SERVER_LIB).cflags"
