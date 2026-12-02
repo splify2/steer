@@ -203,11 +203,14 @@ $(BUILD)/hy2-udp-client-test: hy2_udp_client_test.c hy2_datagram_backend_io.c hy
 $(BUILD)/steer-prototype-hy2-fault: HY2_TEST_EXTRA = -DSTEER_PREPARE_WRAP_READ prepare_read_fault.c -Wl,--wrap=read -Wl,--wrap=__read_chk
 $(BUILD)/steer-prototype-hy2-fault: prepare_read_fault.c
 # Combined acceptance binary with explicit netns gates. Never part of all/Nano.
-$(BUILD)/steer-prototype-hy2-wg-netns: WG_BUILD_FLAGS = -DSTEER_PROTOTYPE_WG_NETNS -ffunction-sections -fdata-sections
-$(BUILD)/steer-prototype-hy2-wg-netns: WG_BUILD_SRC = $(WG_NETNS_SRC)
-$(BUILD)/steer-prototype-hy2-wg-netns: WG_LINK_FLAGS = -Wl,--gc-sections
-$(BUILD)/steer-prototype-hy2-wg-netns: $(WG_NETNS_SRC)
-HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(BUILD)/steer-prototype-hy2-wg-netns
+HY2_WG_TEST_HOSTS = $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-peak-probe
+$(HY2_WG_TEST_HOSTS): WG_BUILD_FLAGS = -DSTEER_PROTOTYPE_WG_NETNS -ffunction-sections -fdata-sections
+$(HY2_WG_TEST_HOSTS): WG_BUILD_SRC = $(WG_NETNS_SRC)
+$(HY2_WG_TEST_HOSTS): WG_LINK_FLAGS = -Wl,--gc-sections
+$(HY2_WG_TEST_HOSTS): $(WG_NETNS_SRC)
+$(BUILD)/named-hy2-peak-probe: HY2_TEST_EXTRA = -UNDEBUG named_hy2_peak_probe.c -Wl,--wrap=steer_hy2_tcp_write,--wrap=qc_stream_send,--wrap=qc_free
+$(BUILD)/named-hy2-peak-probe: named_hy2_peak_probe.c
+HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(HY2_WG_TEST_HOSTS)
 $(BUILD)/named-hy2-terminal-peer: named_hy2_terminal_peer.c ../../src/proto/quic/quic.c ../../src/proto/quic/qcssl.c \
     ../../src/proto/quic/quic.h ../../src/proto/quic/qcssl.h $(NGTCP2_LIB) $(WOLFSSL_SERVER_LIB) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) -DQC_WITH_ENDPOINT -UNDEBUG \
@@ -226,6 +229,13 @@ named-hy2-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/hy2-udp-
 	        --core "$$1" --hysteria-cli "$$2" --capacity "$$3"; exec $(PYTHON) -B hy2_udp_client_test.py \
 	        --client "$$4" --server "$$2" --quota "$$3"' sh "$(abspath $<)" "$(abspath $(HY2_SERVER))" "$$n" \
 	        "$(abspath $(word 2,$^))"; \
+	done
+.PHONY: named-hy2-window-test
+named-hy2-window-test: $(HY2_WG_TEST_HOSTS)
+	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	@set -e; for n in 16 24 32; do \
+	    sh named_hy2_peak.sh --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --n $$n --tx-kib 128; \
+	    sh named_hy2_peak.sh --core "$(abspath $(word 2,$^))" --hysteria-cli "$(abspath $(HY2_SERVER))" --n $$n --tx-kib 128 --probe; \
 	done
 .PHONY: named-vless-capacity-test
 named-vless-capacity-test: $(BUILD)/steer-prototype-hy2-wg-netns

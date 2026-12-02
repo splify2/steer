@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 #define WINDOW (64u * 1024u)
+/* QUIC retains accepted upload bytes until ACK. Two RX windows of TX backlog
+ * are allocated on demand; do not enlarge receive credit or the UDP profile. */
+#define TCP_SEND_LIMIT (128u * 1024u)
 #define CA_MAX (1024u * 1024u)
 #define PASSWORD_MAX 256u
 #define NAME_MAX_BYTES 254u
@@ -279,7 +282,7 @@ int steer_hy2_tcp_open(struct steer_hy2_profile *p,uint64_t generation,const cha
     f->sid=f->control_sid=f->auth_sid=-1;
     struct qc_cfg cfg={.host=p->upstream,.port=p->port,.sni=p->name,.alpn="h3",.tls=p->tls,
         .flow_manual=1,.bbr=1,.keepalive_ms=10000,.max_data=2*WINDOW,.max_stream_data=WINDOW,
-        .send_buf=WINDOW};
+        .send_buf=TCP_SEND_LIMIT};
     if(qc_open(&cfg,&ops,f,&f->quic)) { free(f);return -1; }
     p->live++;
     *out=f;

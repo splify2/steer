@@ -546,8 +546,9 @@ Name/trust matching against the peer and password authentication happen
 at TCP open, not at Validate/Apply. One absolute open deadline covers TLS,
 auth and the upstream TCP response; the owner drives nonblocking QUIC with
 fd/timer readiness. The binding uses one QUIC connection per TCP flow,
-up to 16 per outbound per generation, with 64 KiB send/receive flow bounds and
-the shared host TCP admission cap. Apply retires old HY2 bindings: new opens
+16 per outbound per generation by default (24 or 32 opt-in in managed Full), with
+a 128 KiB unacknowledged TCP send limit per payload stream, a 64 KiB receive
+window and the shared host TCP admission cap. Apply retires old HY2 bindings: new opens
 cannot select them, admitted opens and established streams drain on the
 old profile for up to 30 seconds, then outstanding transport is closed. The
 binding is reclaimed after its stream and operation references release.
