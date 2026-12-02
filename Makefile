@@ -544,6 +544,14 @@ $(BUILD)/loopfairmatch: tests/loopfairmatch.c src/daemon/loop.c src/daemon/loop.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/loopfairmatch.c src/daemon/loop.c
 
+.PHONY: loopfd-test
+test: loopfd-test
+loopfd-test: $(BUILD)/loopfdmatch
+	@$(BUILD)/loopfdmatch
+$(BUILD)/loopfdmatch: tests/loopfdmatch.c tests/unit.h src/daemon/loop.c src/daemon/loop.h src/lib/monotime.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=epoll_wait,--wrap=calloc -o $@ $(filter %.c,$^)
+
 # Real ILP32 can use the same target/toolchain; injected time crosses LONG_MAX
 # without changing system time. GC isolates helpers_now_ms from helper startup.
 $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h src/daemon/helpers.c src/daemon/helpers.h src/lib/monotime.h
@@ -1003,3 +1011,9 @@ $(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wi
 .PHONY: apply-fallback-test
 apply-fallback-test: all
 	sh tests/apply-fallback.sh
+
+.PHONY: dns-late-upstream-test dns-tcpc-cost-test
+dns-late-upstream-test: all
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_late_upstream_test.py --binary "$(abspath $(BUILD)/steer)"'
+dns-tcpc-cost-test: all
+	sh tests/dns-tcpc-cost.sh "$(abspath $(BUILD)/steerd)"

@@ -48,6 +48,34 @@ static void bulk_readable(struct loop *l,int fd,uint32_t events,void *arg) {
     assert(s->calls>0&&s->calls<=128);s->completed=1;
     if(s->calls==130)loop_stop(l,0);
 }
+
+struct order_arg { int id, *calls; };
+static void ordered(struct loop *l,struct loop_timer *t,void *arg) {
+    struct order_arg *a=arg;
+    const int expected[]={5,3,1,4,2,0}; /* earlier group first, newest registration wins ties */
+    assert(a->id==expected[(*a->calls)++]);
+    assert(!loop_timer_armed(t));
+    loop_timer_free(t);
+    if(*a->calls==6)loop_stop(l,0);
+}
+static void check_order(struct loop *l) {
+    struct loop_timer *timers[6];
+    struct order_arg args[6];
+    int calls=0;
+    for(int i=0;i<6;i++) {
+        args[i]=(struct order_arg){i,&calls};
+        timers[i]=loop_timer_new(l,ordered,&args[i]);assert(timers[i]);
+    }
+    const int seq[]={0,4,3,5,2,1}; /* neither registration nor dispatch order */
+    int64_t start;
+    do {
+        start=loop_now_ms();
+        for(int i=0;i<6;i++)loop_timer_set(timers[seq[i]],seq[i]%2?0:1);
+    } while(loop_now_ms()!=start); /* guarantee exact ties with the real clock */
+    while(loop_now_ms()<=start)usleep(1000);
+    assert(!loop_run(l)&&calls==6);
+}
+
 static void run_case(int which) {
     alarm(2);
     struct loop *loop=loop_new();assert(loop);
@@ -67,7 +95,7 @@ static void run_case(int which) {
         assert(s.neighbor&&s.rescheduled&&first);
         loop_timer_set(first,0);loop_timer_set(s.neighbor,0);loop_timer_set(s.rescheduled,0);
         assert(loop_run(loop)==0&&s.completed==2&&!s.bad);
-    }else{
+    }else if(which==3){
         s.fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);assert(s.fd>=0);
         assert(!loop_fd_add(loop,s.fd,EPOLLIN,bulk_readable,&s));
         for(int i=0;i<130;i++){
@@ -75,13 +103,25 @@ static void run_case(int which) {
         }
         assert(loop_run(loop)==0&&s.calls==130&&s.completed);
         loop_fd_del(loop,s.fd);close(s.fd);
+    }else if(which==4){
+        check_order(loop);
+    }else{
+        struct loop_timer *first=loop_timer_new(loop,forbidden,&s);
+        struct loop_timer *next=loop_timer_new(loop,stopping,&s);
+        assert(first&&next);
+        loop_timer_set(first,0);loop_timer_set(next,1);
+        if(which==5)loop_timer_set(first,60000);
+        else if(which==6)loop_timer_stop(first);
+        else loop_timer_free(first);
+        assert(loop_run(loop)==19&&s.calls==1&&!s.bad);
     }
     loop_free(loop);alarm(0);
 }
 int main(void) {
-    const char *names[]={"ready fd survives zero-delay timer chain","stop is honored inside rearming timer","timer callbacks safely delete/rearm/create neighbors","large due batch yields and remaining timers complete"};
+    const char *names[]={"ready fd survives zero-delay timer chain","stop is honored inside rearming timer","timer callbacks safely delete/rearm/create neighbors","large due batch yields and remaining timers complete",
+        "overdue timers follow deadline then reverse registration order","postpone earliest","stop earliest","free earliest"};
     int failures=0;
-    for(int i=0;i<4;i++){
+    for(size_t i=0;i<sizeof(names)/sizeof(names[0]);i++){
         fflush(NULL);
         pid_t child=fork();assert(child>=0);
         if(!child){run_case(i);exit(0);}
