@@ -771,7 +771,13 @@ static int pl_probe(int node, char *why, size_t n) {
     return g_pl.cf.proto->probe(pl_node(node), PL_TIMEOUT_S, why, n);
 }
 
-static void pl_order(int *out);
+/* Stable preference for a single recovery: sort snapshot keys, never live scores. */
+struct pl_ordkey { int score; size_t pos; };
+static int pl_order_cmp(const void *a, const void *b) {
+    const struct pl_ordkey *x = a, *y = b;
+    if (x->score != y->score) return x->score < y->score ? -1 : 1;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
 
 /* Проверка кандидата в потоке гонки (pool_race_first). Отказы в журнал не пишутся: круг повторяется каждые
  * 15-30 с, и подписка на сотню узлов залила бы его. */
@@ -827,29 +833,46 @@ static int pl_claim(void *arg, int c) {
  * В первом круге после смерти (own=0) он по-прежнему не проверяется. */
 static int pl_refill(int i, int own) {
     char why[256] = "";
+    /* Configuration and node IDs are immutable after setup. Reserve before
+     * taking the flow lock; own needs room even when prev is outside sel. */
+    size_t n = g_pl.cf.sel_n, extra = !!own;
+    int *cand = n && n <= SIZE_MAX / sizeof(*cand) - extra ? malloc((n + extra) * sizeof(*cand)) : NULL;
+    unsigned char *used = cand ? calloc(g_pl.lat_n, 1) : NULL;
+    struct pl_ordkey *kv = used && g_pl.cf.pick == POOL_PICK_LATENCY && n > 1 && n <= SIZE_MAX / sizeof(*kv)
+                           ? malloc(n * sizeof(*kv)) : NULL;
     pthread_mutex_lock(&g_pl.mu);
     struct pl_slot *sl = &g_pl.slot[i];
-    if (sl->up) { pthread_mutex_unlock(&g_pl.mu); return 1; }
+    if (sl->up) {
+        pthread_mutex_unlock(&g_pl.mu);
+        free(kv); free(used); free(cand);
+        return 1;
+    }
     struct pl_recovery r = { .i = i, .prev = sl->node, .gen = sl->gen };
-    size_t first = own && r.prev >= 0, cn = first, n = g_pl.cf.sel_n;
-    /* first может не входить в sel. Список уплотняется на месте; used — занятые и уже
-     * добавленные id. При нехватке памяти свой узел всё ещё можно проверить без потока. */
-    int *cand = n && n <= SIZE_MAX / sizeof(*cand) - first ? malloc((n + first) * sizeof(*cand)) : NULL;
-    unsigned char *used = cand ? calloc(g_pl.lat_n, 1) : NULL;
+    size_t first = own && r.prev >= 0, cn = first;
+    /* Snapshot occupied/duplicate IDs and the latest scores together. Without
+     * keys retain config preference; without membership still try prev alone. */
     if (used) {
         for (int j = 0; j < g_pl.n; j++)
             if (g_pl.slot[j].node >= 0) used[g_pl.slot[j].node] = 1;
         if (first) cand[0] = r.prev;
-        pl_order(cand + first);
-        for (size_t k = first; k < n + first; k++) {
-            int c = cand[k];
+        for (size_t k = 0; k < n; k++) {
+            int c = g_pl.cf.sel[k];
             if (c < 0 || used[c]) continue;
             used[c] = 1;
+            if (kv) {
+                int score = pl_lat_of(c);
+                kv[cn-first] = (struct pl_ordkey){score >= 0 ? score : score == -2 ? 0x7ffffff0 : 0x7fffffff, k};
+            }
             cand[cn++] = c;
         }
-        free(used);
     }
     pthread_mutex_unlock(&g_pl.mu);
+    free(used);
+    if (kv && cn-first > 1) {
+        qsort(kv, cn-first, sizeof(*kv), pl_order_cmp);
+        for (size_t k = 0; k < cn-first; k++) cand[first+k] = g_pl.cf.sel[kv[k].pos];
+    }
+    free(kv);
 
     int c = -1;
     if (first && cn == 1) {
@@ -1298,36 +1321,6 @@ static int pl_lat_start(void) {
     int err = pthread_create(&t, &a, pl_lat_thread, NULL);
     pthread_attr_destroy(&a);
     return err;
-}
-
-/* Кандидаты в порядке замены. pick: latency — по последнему замеру (быстрые первыми, без замера — по
- * порядку предпочтения, не ответившие — последними); иначе — порядок предпочтения. out — sel_n. Под
- * замком. */
-struct pl_ordkey { long key; size_t pos; int id; };
-static int pl_order_cmp(const void *a, const void *b) {
-    const struct pl_ordkey *x = a, *y = b;
-    if (x->key != y->key) return x->key < y->key ? -1 : 1;
-    return x->pos < y->pos ? -1 : x->pos > y->pos;
-}
-
-static void pl_order(int *out) {
-    size_t n = g_pl.cf.sel_n;
-    for (size_t k = 0; k < n; k++) out[k] = g_pl.cf.sel[k];
-    if (g_pl.cf.pick != POOL_PICK_LATENCY) return;
-    /* Устойчивая сортировка по ключу (ключ, исходный номер) — n log n: кандидатов может быть тысячи (подписка
-     * на сотни узлов), а порядок считается под замком (I-535; прежде — вставками, n²). Нет памяти — порядок
-     * предпочтения без перестановки. */
-    struct pl_ordkey *kv = malloc((n ? n : 1) * sizeof(*kv));
-    if (!kv) return;
-    for (size_t k = 0; k < n; k++) {
-        int lv = pl_lat_of(out[k]);
-        kv[k].key = lv >= 0 ? lv : lv == -2 ? 0x7ffffff0L : 0x7fffffffL;
-        kv[k].pos = k;
-        kv[k].id = out[k];
-    }
-    qsort(kv, n, sizeof(*kv), pl_order_cmp);
-    for (size_t k = 0; k < n; k++) out[k] = kv[k].id;
-    free(kv);
 }
 
 /* ---- дайлер пула --------------------------------------------------------------------------------- */

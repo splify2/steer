@@ -139,6 +139,10 @@ pool-latency-rebalance-test:
 	@CC="$(CC)" sh tests/poollatrankmatch.sh
 pool-latency-publication-test:
 	@CC="$(CC)" sh tests/poollatpublishmatch.sh
+.PHONY: pool-refill-sort-test
+test: pool-refill-sort-test
+pool-refill-sort-test:
+	@CC="$(CC)" sh tests/poolrefillsortmatch.sh
 
 .PHONY: vless-probe-stream-test
 test: vless-probe-stream-test
