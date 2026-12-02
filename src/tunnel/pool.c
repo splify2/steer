@@ -185,7 +185,7 @@ static struct {
     int n;                      /* слотов: active, но не больше кандидатов */
     unsigned rr;                /* круг запасных связей */
     int said_up;                /* демону последним сказано up (а не down) */
-    char why[256];              /* причина последней неудачной проверки — для down */
+    char why[256];              /* причина последней неудачной проверки — для down; под mu */
     char dev[16];
     char sig[512];              /* последний опубликованный состав — писать только на перемене */
     int *lat;                   /* pick: latency — оценка узла по последнему кругу, мс; -1 не ответил, -2 не мерили */
@@ -350,12 +350,14 @@ static void pl_publish_if_down(void) {
 
 static void pl_publish_locked(void) {
     char nodes[480] = "";
+    char why[sizeof g_pl.why];
     size_t nn = 0;
     int any = 0;
     pthread_mutex_lock(&g_pl.mu);
     int idx[64], ni = 0;
     for (int i = 0; i < g_pl.n && ni < 64; i++)
         if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) { idx[ni++] = g_pl.slot[i].node; any = 1; }
+    if (!any && g_pl.said_up) memcpy(why, g_pl.why, sizeof why);
     pthread_mutex_unlock(&g_pl.mu);
     for (int i = 0; i < ni && nn + 12 < sizeof nodes; i++)
         nn += (size_t)snprintf(nodes + nn, sizeof nodes - nn, "%s%d", i ? "," : "", idx[i]);
@@ -365,7 +367,7 @@ static void pl_publish_locked(void) {
         pl_up_event();
     } else if (!any && g_pl.said_up) {
         g_pl.said_up = 0;
-        pl_down_event(g_pl.why);
+        pl_down_event(why);
     }
     char sig[512];
     snprintf(sig, sizeof sig, "%d|%s", any, nodes);
@@ -791,8 +793,8 @@ static void pl_check(int i) {
     pl_mark_dead(node);
     /* Узел, который оживал и снова не нёс соединения, ищется всё реже, а не заново с 15 с. */
     if (!unproven) sl->retry = PL_RETRY_S;
-    pthread_mutex_unlock(&g_pl.mu);
     snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
+    pthread_mutex_unlock(&g_pl.mu);
     fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
             g_pl.cf.proto->name(pl_node(node)), why);
     stack_nodes_changed();

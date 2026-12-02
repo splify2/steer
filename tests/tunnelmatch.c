@@ -146,6 +146,7 @@ int run_quiet(const char *const argv[]) {
  * компонуется сам. Вернись вызов в stack.c — стенд не соберётся, и это нарочно. */
 
 #include "jsonw.h"
+#include <sys/wait.h>
 #include "../src/tunnel/stack.c"
 #include "vldial.h"
 #include "vless_proto.h"
@@ -155,11 +156,29 @@ static _Thread_local int pool_fail_at;
 static int pool_oom(void) { return pool_fail_at > 0 && --pool_fail_at == 0; }
 static void *pool_test_malloc(size_t n) { return pool_oom() ? NULL : malloc(n); }
 static void *pool_test_calloc(size_t n, size_t s) { return pool_oom() ? NULL : calloc(n, s); }
+static int pool_test_unlock(pthread_mutex_t *mu);
 #define malloc pool_test_malloc
 #define calloc pool_test_calloc
+#define pthread_mutex_unlock pool_test_unlock
 #include "../src/tunnel/pool.c"
 #undef malloc
 #undef calloc
+#undef pthread_mutex_unlock
+
+/* Let a real competing publisher run at the first unlock that exposes the
+ * death of the last slot. Only the watcher in this one fixture arms the hook. */
+static _Thread_local int publish_on_slot_death;
+static void *publish_snapshot(void *unused) { (void)unused; pl_publish(); return NULL; }
+static int pool_test_unlock(pthread_mutex_t *mu) {
+    int publish = publish_on_slot_death && mu == &g_pl.mu && !g_pl.slot[0].up;
+    int rc = pthread_mutex_unlock(mu);
+    if (publish) {
+        pthread_t th;
+        publish_on_slot_death = 0;
+        if (pthread_create(&th, NULL, publish_snapshot, NULL) || pthread_join(th, NULL)) abort();
+    }
+    return rc;
+}
 
 /* ---- подменённое соединение с узлом -------------------------------------------- */
 
@@ -2198,6 +2217,40 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     stack_setup(d);
 }
 
+static int down_snapshot_child(void) {
+    alarm(5);
+    int p[2];
+    if (pipe2(p, O_NONBLOCK)) return 1;
+    char fd[32];
+    snprintf(fd, sizeof fd, "%d", p[1]);
+    if (setenv("STEER_EVENT_FD", fd, 1)) return 1;
+    pool_new(1, BY_CONNECTION, 1, NULL);
+    g_pl.said_up = 1;
+    g_pl.slot[0].fails = 1;
+    snprintf(g_pl.why, sizeof g_pl.why, "предыдущий отказ");
+    g_fn[0].alive = 0;
+    publish_on_slot_death = 1;
+    pl_check(0);
+    close(p[1]);  /* All publishers have returned; the full batch fits in the pipe. */
+    char wire[2048];
+    ssize_t n = read(p[0], wire, sizeof wire - 1);
+    close(p[0]);
+    if (n <= 0 || publish_on_slot_death) return 1;
+    wire[n] = 0;
+    const char *want = "{\"ev\":\"down\",\"why\":\"узел стенда молчит\"}\n";
+    if (!strncmp(wire, want, strlen(want)) && !strstr(wire + strlen(want), "\"ev\":\"down\"")) return 0;
+    fprintf(stderr, "down snapshot: %s", wire);
+    return 1;
+}
+
+/* Run before evline_open, with a private event FD and an untouched parent pool. */
+static void t_down_snapshot(void) {
+    int status;
+    pid_t pid = fork();
+    if (!pid) _exit(down_snapshot_child());
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "состав слотов и причина down публикуются одним снимком");
+}
 
 /* TCP, пришедший в устройство, — только для проверки сброса (R-152): соединения клиентов приходят сокетом. */
 static void pm_send(uint16_t sport, uint32_t dst, uint32_t seq, uint32_t ack, unsigned char flags,
@@ -4568,6 +4621,8 @@ static void t_vless_resp_split(void) {
 }
 
 int main(int argc, char **argv) {
+    t_down_snapshot();
+    if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;
     if (argc == 2 && !strcmp(argv[1], "--pool-recovery")) {
         t_pool_dead_recovery();
         return g_fail;
