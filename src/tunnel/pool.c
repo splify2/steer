@@ -273,6 +273,17 @@ static void pl_index_live(void) {
     g_pl.live_valid = 1;
 }
 
+/* First live slot at or after at, wrapping to the first. Valid, nonempty index; under mu. */
+static int pl_live_from(int at, int nl) {
+    int lo = 0, hi = nl;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_pl.live[mid] < at) lo = mid + 1;
+        else hi = mid;
+    }
+    return g_pl.live[lo == nl ? 0 : lo];
+}
+
 /* Слот нового соединения по раздаче. Под замком. -1 — ни у одного слота нет узла. Живых нет — мёртвый
  * слот с узлом: соединение откажет быстро (RST), а выход к этому времени уже в отказе у демона. */
 static int pl_pick(const struct flow_key *k) {
@@ -293,13 +304,7 @@ static int pl_pick(const struct flow_key *k) {
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     /* Слот сайта мёртв или пуст — следующий живой по кругу: сайты живых слотов остаются на месте. */
     if (g_pl.slot[at].node >= 0 && g_pl.slot[at].up) return at;
-    int lo = 0, hi = nl;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (g_pl.live[mid] < at) lo = mid + 1;
-        else hi = mid;
-    }
-    return g_pl.live[lo == nl ? 0 : lo];
+    return pl_live_from(at, nl);
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
@@ -1402,6 +1407,24 @@ static void pl_seen(const struct pl_sess *s, int rc) {
     pthread_mutex_unlock(&g_pl.mu);
 }
 
+/* Slow path for a spare, under mu. A valid index can skip the gap. A dirty
+ * one must not cause a full rebuild: stop as soon as the next live slot is met. */
+static int pl_spare_tail(unsigned d, unsigned i) {
+    unsigned n = (unsigned)g_pl.n, rr = g_pl.rr;
+    if (g_pl.live_valid && rr <= n) { /* normally rr == last pick + 1 */
+        int nl = g_pl.live_n;
+        return nl ? pl_live_from((int)i, nl) : -1;
+    }
+    /* Continue (rr + d) % n without dividing at every remaining slot. Preserve
+     * unsigned overflow before modulo even for an out-of-range initial rr. */
+    rr += d;
+    while (++d < n) {
+        if (++rr == 0 || ++i == n) i = 0;
+        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) return (int)i;
+    }
+    return -1;
+}
+
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     struct pl_sess *s = sess;
@@ -1412,6 +1435,10 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
         for (int d = 0; d < g_pl.n && pick < 0; d++) {
             int i = (int)((g_pl.rr + (unsigned)d) % (unsigned)g_pl.n);
             if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) pick = i;
+            else if (d == 3) { /* keep the common short walk */
+                pick = pl_spare_tail((unsigned)d, (unsigned)i);
+                break;
+            }
         }
         if (pick >= 0) {
             g_pl.rr = (unsigned)pick + 1;

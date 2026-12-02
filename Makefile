@@ -140,6 +140,10 @@ pool-active-consumer-test: $(BUILD)/steer $(BUILD)/pkhooks
 	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
 pool-watch-scheduler-test:
 	@CC="$(CC)" sh tests/poolschedmatch.sh
+.PHONY: pool-spare-rr-test
+test: pool-spare-rr-test
+pool-spare-rr-test:
+	@CC="$(CC)" sh tests/poolspare.sh
 pool-watch-fault-test:
 	@CC="$(CC)" sh tests/poolwatchfaultmatch.sh
 pool-latency-rebalance-test:
