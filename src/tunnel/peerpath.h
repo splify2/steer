@@ -108,6 +108,13 @@ static inline int peer_transition(struct peer_path old, struct peer_path cur, in
     return PEER_UNKNOWN;
 }
 
+/* Don't turn an unrelated notification about the fallback default route
+ * into a restoration event while the disproved route is still the same. */
+static inline int peer_restored(struct peer_path old, struct peer_path cur) {
+    return old.state == PEER_DOWN && cur.state == PEER_UP &&
+           (!old.ifindex || old.ifindex == cur.ifindex || peer_if_state(old.ifindex) == PEER_UP);
+}
+
 /* Literal, marked TCP to the peer, not the HTTP target. An error creating
  * or marking the socket is unknown, not a network failure. */
 static inline int peer_tcp(const char *host, unsigned port, uint32_t mark) {

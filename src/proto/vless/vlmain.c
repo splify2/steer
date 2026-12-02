@@ -359,7 +359,7 @@ static int vl_pool_health(const void *node, int timeout_s, char *why, size_t why
 }
 
 static int vl_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
-    return vless_probe(node, timeout_s, why, why_n);
+    return timeout_s == 1 ? vless_probe_recover(node, why, why_n) : vless_probe(node, timeout_s, why, why_n);
 }
 static const char *vl_pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;

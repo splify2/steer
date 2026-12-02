@@ -78,7 +78,7 @@ static const struct probe_target PROBE_TARGETS[] = {
     { { 8, 8, 8, 8 }, "8.8.8.8" },
 };
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
                       const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg);
 
@@ -86,7 +86,7 @@ int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t 
     return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
 }
 
-static int probe_targets(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_targets(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                          int *handshake_ms, int *ttfb_ms, int *target_miss,
                          int (*cancel)(void *), void *cancel_arg) {
     int rc = TR_EIO;
@@ -97,7 +97,7 @@ static int probe_targets(const struct vless_node *node, int timeout_s, char *why
             return TR_EIO;
         }
         int connected = 0;
-        rc = probe_once(node, timeout_s, why, why_n, handshake_ms, ttfb_ms,
+        rc = probe_once(node, timeout_s, connect_s, why, why_n, handshake_ms, ttfb_ms,
                         &PROBE_TARGETS[i], &connected, cancel, cancel_arg);
         if (rc == 0 || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID || rc == TR_EVENCAUTH) {
             *target_miss = 0;
@@ -115,19 +115,24 @@ static int probe_targets(const struct vless_node *node, int timeout_s, char *why
 int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms) {
     int miss;
-    return probe_targets(node, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss, NULL, NULL);
+    return probe_targets(node, timeout_s, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss, NULL, NULL);
 }
 
 int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
                        int (*cancel)(void *), void *cancel_arg) {
     int miss;
-    int rc = probe_targets(node, timeout_s, why, why_n, NULL, NULL, &miss, cancel, cancel_arg);
+    int rc = probe_targets(node, timeout_s, timeout_s, why, why_n, NULL, NULL, &miss, cancel, cancel_arg);
     if (!miss) return rc;
     snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
     return 1;
 }
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n) {
+    int miss;
+    return probe_targets(node, 8, 1, why, why_n, NULL, NULL, &miss, NULL, NULL);
+}
+
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
                       const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg) {
     if (handshake_ms) *handshake_ms = -1;
@@ -136,7 +141,7 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
 
     struct transport c;
     int64_t t0 = now_ms();
-    int rc = vless_connect(node, &c, timeout_s);
+    int rc = vless_connect(node, &c, connect_s);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
         return rc;

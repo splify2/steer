@@ -15,9 +15,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+void hy2_test_retry_kick(void);
 void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int, const char *);
 
-enum { CURRENT, BACKUP, ALL_FAIL, FLAP, SINGLE, DUP_ID, ALIAS, OOM_IDS, OOM_SEEN, OOM_POOL, NO_CUR_THREAD, CASES };
+enum { CURRENT, BACKUP, ALL_FAIL, FLAP, SINGLE, DUP_ID, ALIAS, OOM_IDS, OOM_SEEN, OOM_POOL, NO_CUR_THREAD, EVENT, CASES };
 static int mode;
 enum { CUR = 2, ALT = 0 };
 static const struct hy2_node nodes[] = {
@@ -54,7 +55,7 @@ int hy2_probe_initial(const struct hy2_node *n, int s, char *why, size_t cap) {
     (void)n; (void)s; (void)why; (void)cap; abort();
 }
 int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs) {
-    assert(secs == 8);
+    assert(secs == 1 || secs == 8);
     snprintf(why, cap, "no auth");
     *hs = 7; /* A finished handshake is not a successful /auth. */
     if (watcher) {
@@ -62,7 +63,7 @@ int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs
         direct++;
         if (ups != downs) return -1; /* Two ordinary misses. */
         if (mode == SINGLE || mode == DUP_ID) {
-            assert(now - down_at == 15 && !races);
+            assert(now - down_at == 1 && !races);
             return 0;
         }
         assert(mode >= OOM_IDS && injected); /* No serial current timeout before the race. */
@@ -101,11 +102,11 @@ int __real_pool_race_first(const struct pool_race *, char *, size_t);
 int __wrap_pool_race_first(const struct pool_race *r, char *why, size_t cap) {
     const int want[] = {CUR, ALT, 1};
     if (mode == ALIAS) {
-        assert(r->n == 2 && r->ids[0] == CUR && r->ids[1] == 1 && now - down_at == 15);
+        assert(r->n == 2 && r->ids[0] == CUR && r->ids[1] == 1 && now - down_at == 1);
     } else {
         assert(r->n == 3 && !memcmp(r->ids, want, sizeof want));
         if (!races || mode == FLAP || mode == CURRENT)
-            assert(now - down_at == (mode == FLAP && downs == 2 ? 15 : 0));
+            assert(now - down_at == (mode == FLAP && downs == 2 ? 1 : 0));
     }
     assert(!r->stagger_ms && !r->max_par);
     races++;
@@ -138,6 +139,15 @@ int watch_clock(clockid_t clk, struct timespec *ts) {
 }
 int watch_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
     (void)cv; (void)mu;
+    if (mode == EVENT && ups == downs && races == 3 && !injected) {
+        assert(ts->tv_sec - now == 4);
+        now++;
+        injected = 1;
+        pthread_mutex_unlock(mu);
+        hy2_test_retry_kick();
+        pthread_mutex_lock(mu);
+        return 0;
+    }
     int delay = (int)(ts->tv_sec - now);
     now = ts->tv_sec;
     if (ups > downs) {
@@ -154,22 +164,26 @@ int watch_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t
         }
         assert(delay == (direct % 2 ? 3 : 60));
     } else if (mode == SINGLE || mode == DUP_ID || (mode == ALIAS && !races)) {
-        assert(!races && delay == 15 && direct == 2);
+        assert(!races && delay == 1 && direct == 2);
     } else if (mode == FLAP) {
-        assert(delay == 15 && downs == 2 && races == 1);
+        assert(delay == 1 && downs == 2 && races == 1);
+    } else if (mode == EVENT) {
+        assert(downs == 1 && (races == 1 || races == 2 || (races == 4 && injected)));
+        assert(delay == (races == 2 ? 2 : 1));
+        if (races == 4) _exit(0);
     } else if (mode == ALL_FAIL) {
-        static const int waits[] = {15, 30, 60, 120, 240, 300, 300};
+        static const int waits[] = {1, 2, 4, 8, 16, 30, 30, 30};
         assert(downs == 1 && direct == 2 && races > 0 && (size_t)races <= sizeof waits / sizeof *waits);
         assert(delay == waits[races-1] && probes[CUR] == races && probes[ALT] == races && probes[1] == races);
         if ((size_t)races == sizeof waits / sizeof *waits) _exit(0);
     } else if (mode == ALIAS) {
-        assert(delay == 30 && downs == 1 && races == 1 && probes[CUR] == 1 && probes[1] == 1);
+        assert(delay == 1 && downs == 1 && races == 1 && probes[CUR] == 1 && probes[1] == 1);
         _exit(0);
     } else if (mode == OOM_POOL) {
-        assert(delay == 15 && injected && direct == 3 && downs == 1 && races == 1);
+        assert(delay == 1 && injected && direct == 3 && downs == 1 && races == 1);
         _exit(0);
     } else {
-        assert(mode == CURRENT && delay == 15);
+        assert(mode == CURRENT && delay == 1);
         assert(downs == 2 && direct == downs * 2 && races == downs);
         assert(probes[CUR] == downs && probes[ALT] == downs && probes[1] >= 1);
         _exit(0); /* No up or supervisor exit for the failed round. */
@@ -183,7 +197,7 @@ static void supervisor_exit(void) {
 }
 int main(void) {
     const char *names[] = {"current + stale backup", "backup", "all fail through cap", "fast flap + rearm",
-                           "single", "duplicate ID", "endpoint alias", "OOM ids", "OOM seen", "OOM pool", "no current thread"};
+                           "single", "duplicate ID", "endpoint alias", "OOM ids", "OOM seen", "OOM pool", "no current thread", "network restoration wakes recovery"};
     for (mode = 0; mode < CASES; mode++) {
         pid_t pid = fork();
         assert(pid >= 0);

@@ -65,7 +65,7 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
 }
 int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     assert(t->tv_sec > now);
-    if (t->tv_sec - now == 15) { /* Down: advance the recovery deadline. */
+    if (t->tv_sec - now == 1) { /* Down: advance the recovery deadline. */
         now = t->tv_sec;
         return ETIMEDOUT;
     }

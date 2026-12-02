@@ -46,8 +46,8 @@ int hy2c_alive(void) { return (scenario == 1 || scenario == 3 || scenario == 4) 
 int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
     (void)why; (void)cap; assert(down && r->n == 2 && r->ids[0] == 0 && r->ids[1] == 1);
     if (scenario == 4) { assert(!now && !probes); races++; return 1; }
-    assert(probes == 2 && (now == 3 || (scenario == 2 && now == 18)));
-    if (++races == 2) { assert(scenario == 2 && now == 18); _exit(3); }
+    assert(probes == 2 && (now == 3 || (scenario == 2 && now == 4)));
+    if (++races == 2) { assert(scenario == 2 && now == 4); _exit(3); }
     in_race = 1;
     assert(r->probe(r->arg, 0, why, cap) == -1);
     in_race = 0;

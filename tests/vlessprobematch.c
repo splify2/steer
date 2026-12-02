@@ -133,6 +133,11 @@ int main(void) {
     assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
     events = whole;
     assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 0);
+    const struct event slow_target[] = {{6000, 5}, {6000, -1}};
+    events = slow_target;
+    t0 = ms;
+    assert(vless_probe_recover(&node, why, sizeof why) == 0 && ms - t0 == 6000);
+    events = whole;
     response[0] = 'H';
     assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_CONN_EREJECTED);
     transport_fails = 1;

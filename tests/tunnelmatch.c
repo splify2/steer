@@ -2393,11 +2393,38 @@ static void t_pool_peer_path(void) {
           peer_transition(old, alternate, PEER_DOWN) == PEER_MOVED &&
           peer_transition(old, (struct peer_path){0}, PEER_DOWN) == PEER_UNKNOWN,
           "peer: потеря пути, смена интерфейса и неизвестность различимы");
-    pl_path_commit(0, 0, gen - 1, cut, PEER_DOWN);
+    pl_path_commit(0, 0, gen - 1, cut, PEER_DOWN, 0);
     check(sl->up && sl->gen == gen, "peer: опоздавшее событие не сбрасывает новый слот");
-    pl_path_commit(0, 0, gen, cut, PEER_DOWN);
+    pl_path_commit(0, 0, gen, cut, PEER_DOWN, 0);
     check(!sl->up && sl->gen != gen && sl->replace_now && sl->due <= pl_now_ms(),
           "peer: подтверждённая потеря пути исключает слот до синтетической пробы");
+}
+
+static void t_pool_fast_recovery(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    g_fn[0].alive = g_fn[1].alive = 0;
+    struct pl_slot *sl = g_pl.slot;
+    struct peer_path cut = {7, PEER_DOWN}, restored = {7, PEER_UP};
+    pl_path_commit(0, 0, sl->gen, cut, PEER_DOWN, 0);
+    pl_check(0);
+    check(!sl->up && sl->quick_retry_ms == 2000 && sl->due - pl_now_ms() <= 1000,
+          "retry: первый круг без резерва — повтор примерно через секунду");
+    uint64_t before = sl->due;
+    pl_path_commit(0, 0, sl->gen, restored, PEER_UNKNOWN, 1);
+    check(sl->due < before && sl->route_epoch == 1, "retry: восстановление пути будит сторож");
+    sl->due = pl_now_ms() + 2000;
+    pl_path_commit(0, 0, sl->gen, restored, PEER_UNKNOWN, 1);
+    check(sl->due > pl_now_ms() && sl->due <= sl->event_after,
+          "retry: повторное событие ограничено интервалом");
+    check(watch_retry_next(1000, 2) == 2000 && watch_retry_next(2000, 2) == 2000 &&
+          watch_retry_next(2000, 20) == 4000 && watch_retry_next(16000, 20) == 30000 &&
+          watch_retry_due(0, 2500, 1000) == 2750,
+          "retry: экспонента, два потолка и минимальная пауза после долгой пробы");
+    g_pl.recover_after = 0;
+    g_fn[1].alive = 1;
+    pl_check(0);
+    check(sl->up && sl->node == 1 && !sl->quick_retry_ms, "retry: живой резерв возвращает выдачу");
 }
 
 static int down_snapshot_child(void) {
@@ -3908,6 +3935,7 @@ static int pool_part(void) {
     t_pool_watch_extension();
     t_pool_target_health();
     t_pool_peer_path();
+    t_pool_fast_recovery();
     t_pool_spares();
     t_pool_spare_epoch();
     t_pool_kick_once();

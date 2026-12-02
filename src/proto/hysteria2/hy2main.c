@@ -34,6 +34,7 @@
 #include "pktun.h"
 #include "hy2cmd.h"
 #include "peerpath.h"
+#include "watchretry.h"
 
 #define LOG_W2 "steer[warn]: "
 #define LOG_I2 "steer[info]: "
@@ -311,8 +312,6 @@ static void *state_thread(void *arg) {
 /* Период проверки — ключ `interval` выхода (умолчание NW_PERIOD_S). */
 static int g_nw_period_s = NW_PERIOD_S;
 #define NW_CONFIRM_S   3
-#define NW_RETRY_S     15
-#define NW_RETRY_MAX_S 300
 #define NW_EARLY_COOLDOWN_S 60
 #define NW_STREAK      3
 #define NW_TIMEOUT_S   8
@@ -320,7 +319,8 @@ static int g_nw_period_s = NW_PERIOD_S;
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int on, streak, kick, path_lost;
+    int on, streak, kick, path_lost, retry_kick;
+    uint64_t retry_event_after, retry_not_before;
     struct peer_path path;
     const struct hy2_node *nodes;
     const int *sel;
@@ -342,6 +342,13 @@ static void nw_signal_path_lost(void) {
     pthread_mutex_unlock(&g_nw.mu);
 }
 
+static void nw_signal_retry(void) {
+    pthread_mutex_lock(&g_nw.mu);
+    g_nw.retry_kick = 1;
+    pthread_cond_signal(&g_nw.cv);
+    pthread_mutex_unlock(&g_nw.mu);
+}
+
 static void nw_network(int event) {
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
     struct peer_path old = g_nw.path, now = peer_route(cur->host, nw_peer_mark);
@@ -355,10 +362,12 @@ static void nw_network(int event) {
             hy2_probe(cur, 1, why, sizeof why, NULL) != 0 && peer_if_state(old.ifindex) == PEER_DOWN)
             verdict = PEER_DOWN;
     }
+    int restored = event && peer_restored(old, now);
     if (verdict == PEER_DOWN) {
-        now.state = PEER_DOWN;
+        now = (struct peer_path){old.ifindex, PEER_DOWN};
         nw_signal_path_lost();
-    }
+    } else if (restored) nw_signal_retry();
+    else if (old.state == PEER_DOWN) now = old;
     g_nw.path = now; /* Только поток наблюдения за сетью. */
 }
 
@@ -397,11 +406,27 @@ static uint64_t nw_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-static void nw_wait(uint64_t due, int up) {
-    struct timespec ts = { .tv_sec = (time_t)(due / 1000), .tv_nsec = (long)(due % 1000) * 1000000L };
-    while (!(up && (g_nw.kick || nw_path_lost())) && nw_now_ms() < due)
+static int nw_wait(uint64_t due, int up) {
+    int early = 0;
+    for (;;) {
+        uint64_t now = nw_now_ms(), at = due;
+        if (up && (g_nw.kick || nw_path_lost())) break;
+        if (!up && g_nw.retry_kick) {
+            uint64_t gate = g_nw.retry_not_before > g_nw.retry_event_after
+                          ? g_nw.retry_not_before : g_nw.retry_event_after;
+            if (gate < at) at = gate;
+            if (now >= at) {
+                early = 1;
+                g_nw.retry_event_after = now + WATCH_RETRY_EVENT_MS;
+                break;
+            }
+        }
+        if (now >= at) break;
+        struct timespec ts = { .tv_sec = (time_t)(at / 1000), .tv_nsec = (long)(at % 1000) * 1000000L };
         pthread_cond_timedwait(&g_nw.cv, &g_nw.mu, &ts);
-    g_nw.kick = 0;
+    }
+    g_nw.kick = g_nw.retry_kick = 0;
+    return early;
 }
 
 /* Причина в событии down — не длиннее записи линии событий (EVLINE_WRITE_MAX 480 байт, кириллица в
@@ -426,19 +451,23 @@ static void nw_down(const char *why) {
 }
 
 /* Проверка узла наперегонки (pool_race_first, I-535). Рукопожатие и авторизацию в мс несёт строка why. */
-static int hy_race_probe(void *arg, int id, char *why, size_t n) {
+static int hy_probe_for(void *arg, int id, char *why, size_t n, int timeout) {
     int hs = 0;
-    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], NW_TIMEOUT_S, why, n, &hs);
+    int rc = hy2_probe(&((const struct hy2_node *)arg)[id], timeout, why, n, &hs);
     if (rc == 0) snprintf(why, n, "рукопожатие и авторизация %d мс", hs);
     return rc;
+}
+
+static int hy_race_probe(void *arg, int id, char *why, size_t n) {
+    return hy_probe_for(arg, id, why, n, NW_TIMEOUT_S);
 }
 
 /* Не результат /auth, а только факт запуска: при отказе выделения памяти/потока
  * в самом пуле не оставляем прежний узел без проверки и не повторяем уже сделанную. */
 static int nw_cur_tried;
-static int nw_race_probe(void *nodes, int id, char *why, size_t n) {
+static int nw_race_probe(void *arg, int id, char *why, size_t n) {
     if (id == g_nw.cur) __atomic_store_n(&nw_cur_tried, 1, __ATOMIC_RELAXED);
-    return hy_race_probe(nodes, id, why, n);
+    return hy_probe_for((void *)g_nw.nodes, id, why, n, *(const int *)arg);
 }
 
 /* Прежнему узлу — первый старт, остальным — порядок sel без повторов.
@@ -468,20 +497,22 @@ static int *nw_race_ids(size_t *count) {
     return ids;
 }
 
-static int nw_recover(char *why, size_t cap) {
+static int nw_recover(char *why, size_t cap, int slow) {
+    static const int fast_timeout = 1, slow_timeout = NW_TIMEOUT_S;
+    const int *timeout = slow ? &slow_timeout : &fast_timeout;
     size_t count;
     int *ids = nw_race_ids(&count);
     if (ids) {
         /* Пул копирует ids; проигравшим остаются только узлы, живущие до конца процесса.
          * До следующего круга доживают лишь запасные: победа не своего ведёт к exit. */
-        struct pool_race pr = { .n = count, .ids = ids, .probe = nw_race_probe, .arg = (void *)g_nw.nodes };
+        struct pool_race pr = { .n = count, .ids = ids, .probe = nw_race_probe, .arg = (void *)timeout };
         __atomic_store_n(&nw_cur_tried, 0, __ATOMIC_RELAXED);
         int w = pool_race_first(&pr, why, cap);
         free(ids);
         if (w >= 0 || __atomic_load_n(&nw_cur_tried, __ATOMIC_RELAXED)) return w;
     }
     /* Один узел или не хватило ресурсов даже на его старт в гонке. */
-    return hy_race_probe((void *)g_nw.nodes, g_nw.cur, why, cap) == 0 ? g_nw.cur : -1;
+    return hy_probe_for((void *)g_nw.nodes, g_nw.cur, why, cap, *timeout) == 0 ? g_nw.cur : -1;
 }
 
 /* sel already contains only usable, selected, non-excluded subscription IDs.
@@ -499,13 +530,14 @@ static void *nw_thread(void *arg) {
     (void)arg;
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
     int up = 1, fails = 0, path_failure = 0;
-    uint64_t retry = NW_RETRY_S;
+    uint64_t retry = WATCH_RETRY_FIRST_MS;
+    unsigned attempts = 0;
     uint64_t early_after = 0;  /* monotonic ms, deliberately not reset on up */
     uint64_t due = nw_now_ms() + (g_nw.initial ? 0 : (uint64_t)g_nw_period_s * 1000ull);
     char why[256];
     for (;;) {
         pthread_mutex_lock(&g_nw.mu);
-        nw_wait(due, up);
+        if (nw_wait(due, up)) retry = WATCH_RETRY_FIRST_MS;
         pthread_mutex_unlock(&g_nw.mu);
         if (up) {
             /* Соединение туннеля с узлом живо (поднято, и узел отвечает на PING) — это и есть
@@ -544,15 +576,20 @@ static void *nw_thread(void *arg) {
             nw_down(why);
             fprintf(stderr, LOG_W2 "узел %s не отвечает: %s — проверяю узлы\n", cur->name, why);
             due = nw_now_ms();
-            retry = NW_RETRY_S;
+            retry = WATCH_RETRY_FIRST_MS;
+            attempts = 0;
             if (due >= early_after && nw_has_spare(cur)) {
                 early_after = due + NW_EARLY_COOLDOWN_S * 1000ull;
-                retry = 0;  /* one extra race, not a new retry interval */
-            }
-            due += retry * 1000ull;
+            } else due += retry; /* Fast flaps still have a minimum pause. */
             continue;
         }
-        int w = nw_recover(why, sizeof(why));
+        uint64_t start = nw_now_ms();
+        /* A high-RTT path still gets a normal auth budget once in a while. */
+        int w = nw_recover(why, sizeof(why), ++attempts % 8 == 0);
+        uint64_t end = nw_now_ms();
+        pthread_mutex_lock(&g_nw.mu);
+        g_nw.retry_not_before = end + WATCH_RETRY_GAP_MS;
+        pthread_mutex_unlock(&g_nw.mu);
         /* Рабочий QUIC мог ожить, пока шли отдельные пробы. Не рвать его
          * и открытые потоки, даже если запасной ответил первым. */
         if (w == g_nw.cur || (!path_failure && hy2c_alive())) {
@@ -574,9 +611,8 @@ static void *nw_thread(void *arg) {
             if (getenv("STEER_SUPD")) evline_emit(EVLINE_HY2_RESELECT, (const char *)NULL);
             exit(0);
         }
-        if (!retry) retry = NW_RETRY_S;
-        else retry = retry * 2 > NW_RETRY_MAX_S ? NW_RETRY_MAX_S : retry * 2;
-        due = nw_now_ms() + retry * 1000ull;
+        due = watch_retry_due(start, end, retry);
+        retry = watch_retry_next(retry, g_nw.sel_n);
     }
     return NULL;
 }
@@ -630,6 +666,8 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
 }
 
 #ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_retry_kick(void) { nw_signal_retry(); }
+
 void hy2_test_watch_start(const struct hy2_node *nodes, const int *sel, size_t n, int cur,
                           int checked, const char *dev) {
     watch_start(nodes, sel, n, cur, checked, dev);
