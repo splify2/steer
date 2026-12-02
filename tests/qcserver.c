@@ -38,7 +38,9 @@ static void on_stream(void *u, int64_t sid, const uint8_t *d, size_t n, int fin)
     if (n) g_last_ms = ms_now();
     if (fin) {
         uint8_t k = 'K';
-        qc_stream_send(g_q, sid, &k, 1, 1);
+        ssize_t rc = qc_stream_send(g_q, sid, &k, 1, 1);
+        fprintf(stderr, "qcserver: FIN sid=%lld bytes=%llu reply_rc=%zd\n",
+                (long long)sid, (unsigned long long)g_bytes, rc);
     }
 }
 static void on_dg(void *u, const uint8_t *d, size_t n) {

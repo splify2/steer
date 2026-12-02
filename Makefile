@@ -1051,7 +1051,7 @@ hy2-recovery-netns-test:
 	sh tests/hy2-supervised-recovery-netns.sh positive "$(PKG)" "$(HY2_SERVER)"
 	sh tests/hy2-supervised-recovery-netns.sh negative "$(PKG)" "$(HY2_SERVER)"
 
-.PHONY: pool-active-consumer-test pool-pick-bench vless-recovery-netns-test vless-active-netns-test vless-bulk-netns-test
+.PHONY: pool-active-consumer-test pool-pick-bench vless-recovery-netns-test vless-active-netns-test vless-bulk-netns-test vless-bulk-netem-test
 test: pool-active-consumer-test
 pool-active-consumer-test: all $(BUILD)/pkhooks
 	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
@@ -1062,8 +1062,10 @@ vless-recovery-netns-test:
 vless-active-netns-test:
 	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)"
 vless-bulk-netns-test:
-	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --get-mode strict --netem --mib 16
-	python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --negative --mib 4
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --get-mode strict --mib 16
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --negative --mib 4
+vless-bulk-netem-test:
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --netem --mib 16
 
 .PHONY: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test pool-initial-netns-test vless-heap-netns-test pool-scheduler-bench pool-latency-bench pool-refill-bench
 test: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test
@@ -1086,7 +1088,7 @@ pool-refill-bench:
 pool-initial-netns-test:
 	@set -e; for protocol in vless socks; do \
 	    for mode in '' --auto --initial-down '--down-data drop' '--down-data direct --second-retry'; do \
-	        python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" $$mode; \
+	        sh tests/fixture-cpus.sh python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" $$mode; \
 	    done; \
 	done
 vless-heap-netns-test:
@@ -1104,11 +1106,11 @@ pool-spare-rr-test:
 pool-race-netns-test:
 	@set -e; for protocol in vless socks; do \
 	    for mode in allow deny ordinary limit term; do \
-	        python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" --race-launch "$$mode"; \
+	        sh tests/fixture-cpus.sh python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" --race-launch "$$mode"; \
 	    done; \
 	done
 
-.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-netns-test hy2-interop-netns-test
+.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-drain-test qcbench-netns-test hy2-interop-netns-test
 test: qcbench-audit-test
 hy2-audit-test:
 	CC="$(CC)" SANITIZE=1 sh tests/hy2-audit-build.sh "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" "$(BUILD)/hy2-audit"
@@ -1118,6 +1120,8 @@ tls-cert-test:
 	CC="$(CC)" python3 -B tests/tls13post.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --sanitize
 qcbench-audit-test:
 	python3 -B tests/qcbench-process-test.py sh tests/qcbench-verdict-test.sh
+qcbench-drain-test: $(BUILD)/qcserver $(BUILD)/qcbench
+	python3 -B tests/qcbench-drain-test.py "$(BUILD)/qcbench" "$(BUILD)/qcserver"
 qcbench-netns-test: $(BUILD)/qcserver $(BUILD)/qcbench
 	PM_STRICT=1 BUILD="$(BUILD)" python3 -B tests/qcbench-process-test.py sh tests/qcbench.sh check
 # Standalone test peers, not compiled into libsteer or net1.

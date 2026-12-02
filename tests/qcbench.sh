@@ -12,7 +12,9 @@
 # паре veth, которую видит только этот скрипт. Пространства и пара удаляются при любом выходе.
 #
 # Что меряется. Клиент льёт данные в один поток SECS секунд; сервер считает принятые байты и
-# печатает скорость (goodput — то, что дошло и было принято приложением). CUBIC режет окно на каждую
+# печатает скорость (goodput — то, что дошло и было принято приложением, включая дренаж очереди).
+# Итог принимается только после совпадения счётчиков и подтверждения от сервера (K + FIN).
+# CUBIC режет окно на каждую
 # потерю и на канале с 5% потерь и RTT 40 мс проседает до нескольких мегабит; Brutal держит заданное
 # BPS (БАЙТ/с) и поправляет отправку на потери.
 #
@@ -162,10 +164,12 @@ done
 
 run_one() {  # ИМЯ АРГУМЕНТЫ-КЛИЕНТА…
     name=$1; shift
+    # Время клиента: до 10 с на handshake + SECS подачи + до 120 с дренажа
+    # (qcbench.c). Серверу даём ещё его окно простоя, если потерялось закрытие.
     start_group "$LOG/srv.$name.pgid" nsenter -t "$HOLDER_S" -n "$BUILD/qcserver" --bind 10.77.0.1 --port 4433 --idle 20 > "$LOG/srv.$name" 2>"$LOG/srv.$name.err"
     started=$?; SPID=$START_PID; SGID=$START_GID; START_PID= START_FILE=
     if [ "$started" = 0 ]; then
-        start_watch "$((SECS + 45))" "$SGID" "$LOG/srv.$name.timeout"
+        start_watch "$((SECS + 160))" "$SGID" "$LOG/srv.$name.timeout"
         watch_started=$?; SWATCH=$WATCH_PID; WATCH_PENDING= WATCH_READY=
         [ "$watch_started" = 0 ] || started=1
     fi
@@ -178,7 +182,7 @@ run_one() {  # ИМЯ АРГУМЕНТЫ-КЛИЕНТА…
         start_group "$LOG/cli.$name.pgid" nsenter -t "$HOLDER_C" -n "$BUILD/qcbench" 10.77.0.1 4433 "$SECS" "$@" > "$LOG/cli.$name" 2>"$LOG/cli.$name.err"
         client_started=$?; CPID=$START_PID; CGID=$START_GID; START_PID= START_FILE=
         if [ "$client_started" = 0 ]; then
-            start_watch "$((SECS + 35))" "$CGID" "$LOG/cli.$name.timeout"
+            start_watch "$((SECS + 135))" "$CGID" "$LOG/cli.$name.timeout"
             watch_started=$?; CWATCH=$WATCH_PID; WATCH_PENDING= WATCH_READY=
             if [ "$watch_started" = 0 ]; then
                 wait "$CPID"; client_rc=$?
@@ -218,7 +222,7 @@ run_one() {  # ИМЯ АРГУМЕНТЫ-КЛИЕНТА…
     fi
     if ! awk -v mode="$name" -f "$SCRIPT_DIR/qcbench-verdict.awk" "$LOG/cli.$name" "$LOG/srv.$name" > "$LOG/mbit.$name"; then
         echo "qcbench: $name неполные или некорректные итоги — ПРОВАЛ" >&2
-        sed "s/^/  $name: /" "$LOG/cli.$name" "$LOG/srv.$name" >&2
+        sed "s/^/  $name: /" "$LOG/cli.$name" "$LOG/cli.$name.err" "$LOG/srv.$name" "$LOG/srv.$name.err" >&2
         return 1
     fi
 }
