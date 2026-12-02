@@ -70,6 +70,25 @@ check "direct: поток, открытый через выход, — отка�
     "$(printf '%s\n' "$out" | sed -n '/chain torrent_direct_hit {/,/^    }$/p' | grep -c 'ct mark and 0x0ff00000 != 0x00000000\|counter accept comment "steer-torrent:direct"')"
 check "block: без accept" "0" "$(printf '%s\n' "$out" | sed -n '/chain torrent_block_hit {/,/^    }$/p' | grep -c accept)"
 check "с torrent разметки на ingress нет" "0" "$(printf '%s\n' "$out" | grep -c 'hook ingress')"
+check "снимаем только запрет не-P2P до filter/forward" "1" \
+    "$(printf '%s\n' "$out" | grep -c 'ct mark and 0x90000000 == 0x80000000 ct packets > 16 ct mark set ct mark and 0x7fffffff')"
+check "ни одного update на пути повтора" "0" "$(printf '%s\n' "$out" | grep -c 'update @torrent_')"
+rules="$(printf '%s\n' "$out" | sed -n '
+    /chain torrent_block {/,/^    }$/p
+    /chain torrent_block_peer {/,/^    }$/p
+    /chain torrent_block_learn {/,/^    }$/p
+    /chain torrent_block_hit {/,/^    }$/p
+    /chain torrent_block_tcp8 {/,/^    }$/p
+    /chain torrent_block_tail8 {/,/^    }$/p
+    /chain torrent_ctmark {/,/^    }$/p
+    /chain forward_torrent {/,/^    }$/p
+    /chain prerouting_mark {/,/^    }$/p
+')"
+if [ "${TORRENT_RECORD:-0}" = 1 ]; then
+    printf '%s\n' "$rules" > "$HERE/golden/torrent-rules.nft"
+fi
+check "снимок nft: окно, сигнатуры, память, вердикт и сохранение метки" \
+    "$(cat "$HERE/golden/torrent-rules.nft")" "$rules"
 # Правило без ключа своей группы не теряет: его трафик в распознавание не идёт.
 spec '  - { name: a, to: [a], out: wg1 }
   - { name: rest, to: all, out: wg0, torrent: block }'
@@ -106,7 +125,11 @@ check "  и без копий списка" "1" "$(grep -c '^  a:' "$tmp/c1.yaml
 check "spec-schema знает ключ" "1" "$("$BIN" spec-schema --json 2>/dev/null | grep -o '"torrent"' | head -n 1 | grep -c torrent)"
 
 # ---- 2. ядро ------------------------------------------------------------------------------------
-skip2() { echo "torrentmatch: часть 2 пропущена — $1"; done_; }
+skip2() {
+    echo "torrentmatch: часть 2 пропущена — $1"
+    [ "${TORRENT_REQUIRE_NETNS:-0}" != 1 ] || fail=$((fail + 1))
+    done_
+}
 for t in ip nft unshare nsenter python3; do command -v $t >/dev/null 2>&1 || skip2 "нет $t"; done
 if [ "$(id -u)" = 0 ]; then un="unshare -nm"; else un="unshare -rnm"; fi
 $un true 2>/dev/null || skip2 "$un недоступен"
@@ -125,7 +148,7 @@ fi
 mount --make-rprivate / 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 ip link set lo up
-nft add table inet tm_probe 2>/dev/null || { echo "inner: 0 ok, 0 failed"; echo "nf_tables недоступен"; exit 0; }
+nft add table inet tm_probe 2>/dev/null || { echo "nf_tables недоступен"; exit 2; }
 nft delete table inet tm_probe
 sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 2>/dev/null
 tmp="$(mktemp -d)"
@@ -211,6 +234,48 @@ while read -r name proto want fixed; do
     fi
     check "block: $name ($proto, ждём $([ "$want" = bt ] && echo 'отказ' || echo 'в туннель'))" "$exp" "$got"
 done < "$tmp/list"
+python3 "$S" stream-list > "$tmp/streams"
+while read -r name want; do
+    c0=$(tcount)
+    send "$name"
+    if [ "$want" = bt ]; then
+        check "block: $name, в том числе первый сегмент не доставлен" "-" "$(where "$p")"
+        check "block: $name, есть отказ" "1" "$([ "$(tcount)" -gt "$c0" ] && echo 1)"
+    else
+        check "block: $name пропущен" "T" "$(where "$p")"
+        check "block: $name, нет отказа" "$c0" "$(tcount)"
+    fi
+done < "$tmp/streams"
+
+if [ "${TORRENT_LOAD:-0}" = 1 ]; then
+    nft flush set inet steer torrent_src
+    nft flush set inet steer torrent_peer
+    nft insert rule inet steer torrent_block_learn counter comment '"torrent-test:learn"'
+    learned() {
+        nft list chain inet steer torrent_block_learn |
+            sed -n 's/.*counter packets \([0-9]*\).*torrent-test:learn.*/\1/p'
+    }
+    c0=$(tcount)
+    $IC python3 -c "
+import socket, time
+import importlib
+from pathlib import Path
+sp = importlib.util.spec_from_file_location('samples', Path('$S'))
+m = importlib.util.module_from_spec(sp)
+sp.loader.exec_module(m)
+for data in (m.utp(4, 0, 0), b'opaque replay'):
+    for port in range(10000, 20000):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(('192.168.1.2', port))
+            s.sendto(data, ('203.0.113.9', 42110))
+        if port % 100 == 0:
+            time.sleep(.005)
+    time.sleep(.3)
+"
+    check "10k UDP: генератор окончил два прохода" "0" "$?"
+    check "10k UDP: 10000 проходов обучения, повтор не доходит до add" "10000" "$(learned)"
+    check "10k UDP: все первые и повторные пакеты отвергнуты" "20000" "$(( $(tcount) - c0 ))"
+fi
 
 # Запоминание: SYN uTP с порта P — дальше любой UDP с P не в туннель; с другого порта — в туннель.
 sp=31000
@@ -294,17 +359,85 @@ with socket.create_connection(('203.0.113.9', 42101), 2, ('192.168.1.2', int(sys
 send_bt_after_ack 32501
 check "ограничение offload: первый пакет BitTorrent достигает туннеля" "T" "$(where 32501)"
 
-# Исключаем обе стороны соединений клиента; ранее выгруженный поток не переиспользуем.
+# Проверяем Steer + условие ровно в том правиле, которое добавляет поток.
+# Сначала оставляем ещё одно незащищённое действие: оно не должно скрыться в diag.
+nft insert rule inet torrent_test_flow forward \
+    'ct mark & 0x80000000 == 0 meta l4proto { tcp, udp } flow add @ft counter'
+check "diag ищет все действия, а не только первое" "1" "$(flow_diag)"
 nft flush chain inet torrent_test_flow forward
 nft add rule inet torrent_test_flow forward \
-    'ip saddr != 192.168.1.2 ip daddr != 192.168.1.2 meta l4proto { tcp, udp } flow add @ft counter'
-check "выгрузка осталась включена для остальных клиентов" "0" "$?"
+    'ct mark & 0x80000000 == 0 meta l4proto { tcp, udp } flow add @ft counter'
+check "добавлено двустороннее условие на conntrack" "0" "$?"
+check "diag не предупреждает для guard в самом правиле" "0" "$(flow_diag)"
 send_bt_after_ack 32502
-check "без offload для клиента: первый пакет BitTorrent сброшен" "-" "$(where 32502)"
+check "с guard: первый пакет BitTorrent сброшен" "-" "$(where 32502)"
 send_bt_after_ack 32503
-check "без offload для клиента: известный пир приходит напрямую" "W" "$(where 32503)"
+check "с guard: известный пир приходит напрямую" "W" "$(where 32503)"
 send tcp-http-get 42102
-check "без offload для клиента: обычный TCP остаётся в туннеле" "T" "$(where "$p")"
+check "с guard: обычный TCP остаётся в туннеле" "T" "$(where "$p")"
+
+if command -v conntrack >/dev/null 2>&1; then
+    wait_file() {
+        i=0
+        while [ ! -e "$1" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep .03; done
+        [ -e "$1" ]
+    }
+    watch_flow() {
+        # source, sport, dport, ожидаемые mark и OFFLOAD до и после нагрузки.
+        sport="$2"
+        $IC python3 -c "
+import socket, time
+from pathlib import Path
+with socket.create_connection(('203.0.113.9', $3), 2, ('$1', $sport)) as s:
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    Path('$tmp/$sport.ready').touch()
+    until = time.monotonic() + 5
+    while not Path('$tmp/$sport.go').exists() and time.monotonic() < until:
+        time.sleep(.01)
+    for i in range(40):
+        s.sendall(b'ordinary traffic')
+        time.sleep(.02)
+    Path('$tmp/$sport.sent').touch()
+    time.sleep(3)
+" & window_pid=$!; pids="$pids $window_pid"
+        conn() { conntrack -L -f ipv4 -p tcp --sport "$sport" 2>/dev/null; }
+        check "$sport: TCP установлен до передачи данных" "0" "$(wait_file "$tmp/$sport.ready"; echo $?)"
+        sleep .15  # завершающий ACK должен пройти через forward до снимка
+        before="$(conn)"
+        check "$sport: состояние соединения до данных" "$4 $5" \
+            "$(printf '%s\n' "$before" | sed -n 's/.* mark=\([0-9]*\).*/\1/p') $(printf '%s\n' "$before" | grep -c '\[OFFLOAD\]')"
+        touch "$tmp/$sport.go"
+        check "$sport: прошло окно распознавания" "0" "$(wait_file "$tmp/$sport.sent"; echo $?)"
+        after="$(conn)"
+        check "$sport: OFFLOAD после окна" "$6" "$(printf '%s\n' "$after" | grep -c '\[OFFLOAD\]')"
+        [ "$6" != 0 ] || check "$sport: биты не сняты у P2P" "$4" \
+            "$(printf '%s\n' "$after" | sed -n 's/.* mark=\([0-9]*\).*/\1/p')"
+        wait "$window_pid"
+    }
+    # 42101 уже известен как P2P, а direct ведёт его с первого пакета в WAN.
+    watch_flow 192.168.1.2 32507 42101 2415919104 0 0
+    # Контроли идут через WAN, не смешиваем offload с кэшированием маршрута по fwmark.
+    $IC ip addr add 192.168.1.3/24 dev c0
+    cat > "$tmp/window.yaml" <<EOF
+version: 2
+lan: { devices: [br-lan] }
+clients:
+  reviewed: { addr: [192.168.1.2] }
+outputs:
+  wan: { kind: direct }
+rules:
+  - { name: reviewed, for: reviewed, to: all, out: wan, torrent: block }
+  - { name: other, to: all, out: wan }
+EOF
+    "$BIN" apply --spec "$tmp/window.yaml" --state-dir "$tmp/st" >/dev/null 2>&1
+    check "применена политика block для проверки окна" "0" "$?"
+    watch_flow 192.168.1.2 32508 42102 2147483648 0 1
+    watch_flow 192.168.1.3 32509 42102 0 1 1
+    $IC ip addr del 192.168.1.3/24 dev c0
+else
+    echo "torrentmatch: проверка [OFFLOAD] требует conntrack"
+    [ "${TORRENT_REQUIRE_NETNS:-0}" != 1 ] || fail=$((fail + 1))
+fi
 
 # Для любого P2P (в том числе незнакомого или шифрованного) выделяют устройство.
 # Оно идёт напрямую уже по первому пакету, и сохранение маршрута в flowtable безопасно.

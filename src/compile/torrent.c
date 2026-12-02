@@ -22,8 +22,9 @@
  * BitTorrent, UTP, UDPTracker). Сверх них — DHT и трекеры по HTTP. Проверяем начало потока;
  * это не сборка TCP и не разбор шифрованных протоколов.
  *
- * ЗАПОМИНАНИЕ. Один признак ловит малую часть: uTP после SYN, шифрованный MSE/PE и ответы DHT по
- * содержимому не узнать. Поэтому признак запоминается на TORRENT_TTL (каждое совпадение продлевает):
+ * ЗАПОМИНАНИЕ. Сигнатура есть не в каждом пакете; шифрованный MSE/PE по содержимому
+ * не узнать. Поэтому признак запоминается на TORRENT_TTL (срок не продлевается
+ * попаданием в набор; живое отслеживаемое соединение держит решение в ct mark):
  *   - torrent_src[6] — UDP-сокет клиента (адрес . порт источника): DHT, uTP и UDP-трекеры у клиента
  *     идут с одного порта, и всё с него дальше — торрент;
  *   - torrent_peer[6] — пир (клиент . адрес . порт назначения) из рукопожатия TCP, SYN uTP и трекера:
@@ -35,7 +36,7 @@
  *     с признаком к порту ниже отвергается само по себе, без памяти.
  * Потолок набора — TORRENT_SIZE: набор, который пополняют пакеты клиентов, ядро без потолка не
  * заводит (size 0 оно само делает 65535), а без предела любое устройство в сети наполняло бы память
- * роутера. Переполнение не отказ: новые записи не запоминаются (update — отдельным правилом, его неудача
+ * роутера. Переполнение не отказ: новые записи не запоминаются (add — отдельным правилом, его неудача
  * не снимает вердикт), распознавание по содержимому идёт дальше; status называет число записей.
  *
  * DIRECT. Перенаправить можно только поток, который ещё не ушёл в выход: первый пакет (SYN, первая
@@ -141,12 +142,14 @@ static void torrent_udp(struct nft_chain *pc, const char *peer, const char *lear
 
 static void torrent_policy(struct nft_table *t, int pol) {
     const char *pc_name = pol == TORRENT_DIRECT ? TORRENT_CHAIN_DIRECT : TORRENT_CHAIN_BLOCK;
-    char peer[48], hit[48];
+    char peer[48], learn[48], hit[48];
     snprintf(peer, sizeof(peer), "%s_peer", pc_name);
+    snprintf(learn, sizeof(learn), "%s_learn", pc_name);
     snprintf(hit, sizeof(hit), "%s_hit", pc_name);
     struct nft_chain *pc = ir_chain_add(t, pc_name);
     ir_gap(pc);
     struct nft_chain *cp = ir_chain_add(t, peer);
+    struct nft_chain *cl = ir_chain_add(t, learn);
     struct nft_chain *ch = ir_chain_add(t, hit);
     struct nft_rule *r;
 
@@ -157,8 +160,8 @@ static void torrent_policy(struct nft_table *t, int pol) {
     ir_x(r, "ct mark and 0x%08x != 0 goto %s", TORRENT_HIT_BIT, hit);
     r = ir_rule(pc);
     ir_x(r, "ct packets > %d return", TORRENT_PACKETS);
-    /* Память — первой: сокет и пир, уже узнанные, не ждут признака (поиск в наборе дешевле разбора
-     * содержимого, и у потока, пущенного напрямую, он держит решение до конца). */
+    /* Сокет из памяти — к вердикту без записи. Пир из памяти может добавить
+     * новый UDP-сокет, но не продлевает собственную запись. */
     r = ir_rule(pc);
     ir_rule_fam(r, 4);
     ir_family(r, 4);
@@ -176,39 +179,40 @@ static void torrent_policy(struct nft_table *t, int pol) {
     ir_family(r, 4);
     ir_x(r, "th dport >= 1024");
     ir_setref(r, "ip saddr . ip daddr . th dport", "torrent_peer");
-    ir_x(r, "goto %s", peer);
+    ir_x(r, "goto %s", learn);
     r = ir_rule(pc);
     ir_rule_fam(r, 6);
     ir_family(r, 6);
     ir_x(r, "th dport >= 1024");
     ir_setref(r, "ip6 saddr . ip6 daddr . th dport", "torrent_peer6");
-    ir_x(r, "goto %s", peer);
+    ir_x(r, "goto %s", learn);
     r = ir_rule(pc);
     ir_x(r, "ct mark and 0x%08x == 0 ct mark set ct mark or 0x%08x",
          TORRENT_OFFLOAD_BIT, TORRENT_OFFLOAD_BIT);
     torrent_tcp(t, pc, pc_name, peer);
-    torrent_udp(pc, peer, hit);
+    torrent_udp(pc, peer, learn);
 
-    /* Запомнить пира и — к вердикту. update отдельным правилом: переполненный набор обрывает правило
-     * на update, и вердикт за ним не случился бы. */
+    /* Запомнить пира и — к вердикту. Add отдельным правилом: переполненный набор обрывает правило
+     * на add, и вердикт за ним не случился бы. */
     r = ir_rule(cp);
     ir_rule_fam(r, 4);
     ir_family(r, 4);
-    ir_x(r, "th dport >= 1024 update @torrent_peer { ip saddr . ip daddr . th dport }");
+    ir_x(r, "th dport >= 1024 add @torrent_peer { ip saddr . ip daddr . th dport }");
     r = ir_rule(cp);
     ir_rule_fam(r, 6);
     ir_family(r, 6);
-    ir_x(r, "th dport >= 1024 update @torrent_peer6 { ip6 saddr . ip6 daddr . th dport }");
-    ir_x(ir_rule(cp), "goto %s", hit);
+    ir_x(r, "th dport >= 1024 add @torrent_peer6 { ip6 saddr . ip6 daddr . th dport }");
+    ir_x(ir_rule(cp), "goto %s", learn);
 
-    r = ir_rule(ch);
+    r = ir_rule(cl);
     ir_rule_fam(r, 4);
     ir_family(r, 4);
-    ir_x(r, "meta l4proto udp update @torrent_src { ip saddr . udp sport }");
-    r = ir_rule(ch);
+    ir_x(r, "meta l4proto udp add @torrent_src { ip saddr . udp sport }");
+    r = ir_rule(cl);
     ir_rule_fam(r, 6);
     ir_family(r, 6);
-    ir_x(r, "meta l4proto udp update @torrent_src6 { ip6 saddr . udp sport }");
+    ir_x(r, "meta l4proto udp add @torrent_src6 { ip6 saddr . udp sport }");
+    ir_x(ir_rule(cl), "goto %s", hit);
     r = ir_rule(ch);
     /* Отказ до подтверждения conntrack не оставит записи. Повтор к запомненному
      * UDP-сокету не должен ни писать метку неподтверждённой записи, ни трогать набор. */
