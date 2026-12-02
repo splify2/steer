@@ -1217,6 +1217,7 @@ static void expr_one(struct rctx *c, const char *name, const struct nlattr *data
     else if (!strcmp(name, "reject")) put_word(c->s, "reject");
     else if (!strcmp(name, "notrack")) put_word(c->s, "notrack");
     else if (!strcmp(name, "queue")) put_word(c->s, "queue");
+    else if (!strcmp(name, "flow_offload")) put_word(c->s, "flow offload");
     else if (!strcmp(name, "nat")) {
         const struct nlattr *t[NFTA_NAT_MAX + 1];
         nfd_nested(data, t, NFTA_NAT_MAX);

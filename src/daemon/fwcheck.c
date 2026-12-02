@@ -449,6 +449,23 @@ void report_traceroute_dep(const struct spec *sp) {
                         "accept ct state untracked icmp type time-exceeded в сторону %s\n", sp->lan_dev[0]);
 }
 
+/* Наличие flowtable само по себе ничего не включает. Ищем действие правила
+ * в дампе netlink, где комментарии и префиксы журнала заключены в кавычки. */
+int firewall_flow_offload(void) {
+    const char *pos = nl_dump();
+    char line[FW_LINE_CAP];
+    while ((pos = dump_line(pos, line, sizeof(line))) != NULL) {
+        int quoted = 0;
+        for (const char *p = line; *p; p++) {
+            if (*p == '"') quoted = !quoted;
+            if (!quoted && (p == line || p[-1] == ' ' || p[-1] == '\t') &&
+                !strncmp(p, "flow offload", 12) &&
+                (p[12] == '\0' || p[12] == '\n' || p[12] == ' ')) return 1;
+        }
+    }
+    return 0;
+}
+
 /* ЧУЖИЕ ПРАВИЛА НА БИТАХ 16-23 — предупреждение, а не отказ.
  *
  * Поле метки движка — биты 20-27 (STEER_MARK_MASK, контракт). Tailscale и pbr держат свою

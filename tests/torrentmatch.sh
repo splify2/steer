@@ -256,4 +256,57 @@ send tcp-bt-handshake 42050
 check "  следующее соединение к тому же пиру — напрямую" "W" "$(where "$p")"
 check "status: пущенное напрямую посчитано" "1" \
     "$("$BIN" status --spec "$tmp/s.yaml" --state-dir "$tmp/st" 2>/dev/null | grep -c '"direct":{"packets":[1-9]')"
+# ACK завершает TCP-рукопожатие, но ещё не содержит первых байтов BitTorrent.
+# Flowtable может запомнить маршрут через туннель именно между этими событиями.
+nft -f - <<'NFT'
+table inet torrent_test_flow {
+    flowtable ft {
+        hook ingress priority 0
+        devices = { br-lan, t0, w0 }
+    }
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        counter comment "flow offload — только текст"
+    }
+}
+NFT
+flow_diag() {
+    "$BIN" diag --spec "$tmp/s.yaml" --state-dir "$tmp/st" 2>/dev/null |
+        grep -c '"torrent_flow_offload"'
+}
+check "таблица без действия offload не вызывает предупреждение" "0" "$(flow_diag)"
+nft add rule inet torrent_test_flow forward 'meta l4proto { tcp, udp } flow add @ft counter'
+check "включение flow offload на стенде" "0" "$?"
+check "diag предупреждает о несовместимости flow offload и torrent" "1" "$(flow_diag)"
+"$BIN" apply --spec "$tmp/s.yaml" --state-dir "$tmp/st" >"$tmp/flow-apply.out" 2>&1
+check "apply с чужим flow offload проходит" "0" "$?"
+check "apply тоже предупреждает о flow offload" "1" \
+    "$(grep -c 'политика torrent может не сработать' "$tmp/flow-apply.out")"
+
+send_bt_after_ack() {
+    $IC python3 -c "
+import socket, sys, time
+with socket.create_connection(('203.0.113.9', 42101), 2, ('192.168.1.2', int(sys.argv[1]))) as conn:
+    time.sleep(.25)
+    conn.sendall(b'\x13BitTorrent protocol' + bytes(48))
+" "$1" </dev/null >/dev/null 2>&1
+}
+send_bt_after_ack 32501
+check "ограничение offload: первый пакет BitTorrent достигает туннеля" "T" "$(where 32501)"
+
+# Исключаем обе стороны соединений клиента; ранее выгруженный поток не переиспользуем.
+nft flush chain inet torrent_test_flow forward
+nft add rule inet torrent_test_flow forward \
+    'ip saddr != 192.168.1.2 ip daddr != 192.168.1.2 meta l4proto { tcp, udp } flow add @ft counter'
+check "выгрузка осталась включена для остальных клиентов" "0" "$?"
+send_bt_after_ack 32502
+check "без offload для клиента: первый пакет BitTorrent сброшен" "-" "$(where 32502)"
+send_bt_after_ack 32503
+check "без offload для клиента: известный пир приходит напрямую" "W" "$(where 32503)"
+send tcp-http-get 42102
+check "без offload для клиента: обычный TCP остаётся в туннеле" "T" "$(where "$p")"
+
+nft delete table inet torrent_test_flow
+check "после удаления flow offload предупреждение исчезает" "0" "$(flow_diag)"
+
 echo "inner: $pass ok, $fail failed"

@@ -1028,10 +1028,12 @@ v6-двойник (раздел «IPv6 правил» ниже), резолве�
 | `fail` | Сломано, трафик идёт не туда. |
 
 **Идентификаторы проверок**, которые печатаются сейчас: `table`, `down_chain`, `set`,
-`lan_device`, `mesh_client_ingress`, `bridge_nf`, `dns_redirect`, `dnsd`, `doh`, `ipv6`, `resolver`, `output`, `obfs`,
+`lan_device`, `mesh_client_ingress`, `torrent_flow_offload`, `bridge_nf`, `dns_redirect`, `dnsd`, `doh`, `ipv6`, `resolver`, `output`, `obfs`,
 `ipv6_output`, `ipv6_clients`, `output_nat6`, `ipv6_host`. Набор может **и расти, и сокращаться** между версиями;
 потребитель обязан терпеть незнакомые id и не должен требовать наличия какого-либо конкретного.
 
+- `torrent_flow_offload` (`warn`) — настроена политика `torrent` и есть правило flow offload.
+  Если таблица охватывает трафик правила, пакеты могут миновать распознавание в prerouting.
 - `ipv6` — только `ok` («IPv6 наружу работает, правила его разбирают»), если у роутера есть
   маршрут IPv6 по умолчанию; без маршрута проверки нет.
 - `ipv6_output` (`note`) — на каждый выход без IPv6 (xsteer, tgws, `ipv6: off`), в который ведёт хоть одно

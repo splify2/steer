@@ -11,6 +11,11 @@ struct groups;
  * политики раньше своей метки. */
 #define TORRENT_CHAIN_BLOCK  "torrent_block"
 #define TORRENT_CHAIN_DIRECT "torrent_direct"
+
+#define TORRENT_OFFLOAD_DETAIL \
+    "Flow offloading может передать поток в быстрый путь до распознавания BitTorrent. " \
+    "Если таблица охватывает трафик правила, исключите его из offload или отключите " \
+    "выгрузку потоков в фаерволе."
 /* Срок памяти и её потолок (доводы — у torrent_emit). */
 #define TORRENT_TTL  "10m"
 #define TORRENT_SIZE 65535ul

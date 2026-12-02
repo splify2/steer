@@ -36,6 +36,7 @@
 #include "recon.h"
 #include "nftdump.h"
 #include "rtnl.h"
+#include "torrent.h"
 
 static void iptables_masq_drop_all(void);   /* ниже, у apply_routing */
 static int table_has_default(int table);    /* ниже, у apply-commit */
@@ -764,7 +765,7 @@ static void failopen_after_load(const struct spec *cfg) {
 }
 
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
-static void apply_done_reports(const struct spec *cfg) {
+static void apply_done_reports(const struct spec *cfg, const struct groups *gr) {
     /* Снимок состояния СНИМАЕТСЯ: он описывает то, что было применено до этой транзакции, и
      * `status --fast` отдавал бы его как нынешнее — то есть прежние выходы и прежние каналы
      * ровно в тот момент, когда человек нажал «Применить» и смотрит, подействовало ли.
@@ -782,6 +783,8 @@ static void apply_done_reports(const struct spec *cfg) {
         report_output_deps(cfg);
         report_traceroute_dep(cfg);
     }
+    if (torrent_used(gr, 0) && firewall_flow_offload())
+        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
     report_mark_overlap();
     printf("steer: applied %zu channel(s), %zu output(s)\n", cfg->rule_n, cfg->out_n);
 }
@@ -853,7 +856,7 @@ int cmd_apply(const char *spec, int dry) {
     fog_balance_adopt(&cfg);
     if (plat()->iptables_masq) iptables_masq_sync(&cfg);
     cleanup_stale_routing(&cfg);
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }
 
@@ -1164,6 +1167,6 @@ int cmd_apply_commit(int argc, char **argv) {
      * и до неё, а отчёты apply о зависимостях и итоговая строка в журнале демона были бы
      * повтором последнего apply. */
     if (!a.ruleset && !a.route && !a.drop && !a.awg && !a.masq) return 0;
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }

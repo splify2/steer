@@ -32,6 +32,7 @@
 #include "nftquery.h"
 #include "procscan.h"
 #include "rtnl.h"
+#include "torrent.h"
 
 /* ---- explain -------------------------------------------------------------- */
 /* An address from the command line ends up in an nft invocation, so it is checked
@@ -824,6 +825,9 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
     }
 
     if (table) diag_mesh_clients(sp, gr);
+    if (table && torrent_used(gr, 0) && firewall_flow_offload())
+        diag("torrent_flow_offload", "warn", "политика torrent может не сработать",
+             TORRENT_OFFLOAD_DETAIL);
 
     /* 3b. br_netfilter: кадры, ходящие ВНУТРИ моста, проходят через ip-хуки netfilter.
      *
