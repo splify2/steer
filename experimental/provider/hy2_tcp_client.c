@@ -28,6 +28,7 @@ struct steer_hy2_profile {
 };
 
 enum stage { TLS, AUTH_START, AUTH_RESPONSE, REQUEST, RESPONSE, PAYLOAD };
+enum tx_state { TX_OPEN, TX_FIN, TX_WAIT_CLOSE };
 struct steer_hy2_tcp {
     struct steer_hy2_profile *profile;
     struct qc *quic;
@@ -35,7 +36,8 @@ struct steer_hy2_tcp {
     enum stage stage;
     enum steer_hy2_state state;
     int64_t auth_sid, sid, control_sid;
-    int rx_fin, tx_fin;
+    int rx_fin;
+    enum tx_state tx;
     char target[NAME_MAX_BYTES + 1];
     uint16_t port;
     struct hy2_tcp_response_stream response;
@@ -173,9 +175,14 @@ static void stream_closed(void *user,int64_t sid,uint64_t error) {
     if(f->state==STEER_HY2_OPENING&&sid==f->auth_sid&&f->stage==AUTH_RESPONSE)
         fail(f,STEER_HY2_REJECTED);
     if(sid!=f->sid||f->state>STEER_HY2_READY) return;
-    if(error||qc_stream_terminal_flags(f->quic,sid)!=QC_STREAM_TERMINAL_AVAILABLE||
-       f->stage!=PAYLOAD||!f->rx_fin||!f->tx_fin) fail(f,STEER_HY2_UNAVAILABLE);
-    else f->state=STEER_HY2_FINISHED;
+    unsigned flags=qc_stream_terminal_flags(f->quic,sid);
+    /* Upstream can FIN its reply and cancel its reader with STOP(0).
+     * This is not a reset of our receive side. Never forgive lost upload. */
+    if(!error && f->stage==PAYLOAD && f->rx_fin &&
+       ((flags==QC_STREAM_TERMINAL_AVAILABLE && f->tx==TX_FIN) ||
+        (flags==(QC_STREAM_TERMINAL_AVAILABLE|QC_STREAM_TX_RESET) &&
+         qc_stream_terminal_tx_acked(f->quic,sid)))) f->state=STEER_HY2_FINISHED;
+    else fail(f,STEER_HY2_UNAVAILABLE);
 }
 static void stream_data(void *user,int64_t sid,const uint8_t *d,size_t n,int fin) {
     struct steer_hy2_tcp *f=user;
@@ -296,11 +303,18 @@ void steer_hy2_tcp_drive(struct steer_hy2_tcp *f,uint64_t now,int readable) {
 }
 enum steer_hy2_state steer_hy2_tcp_state(const struct steer_hy2_tcp *f) { return f->state; }
 size_t steer_hy2_tcp_room(const struct steer_hy2_tcp *f) {
-    return f->state==STEER_HY2_READY&&!f->tx_fin?qc_stream_room(f->quic,f->sid):0;
+    return f->state==STEER_HY2_READY&&f->tx==TX_OPEN?qc_stream_room(f->quic,f->sid):0;
 }
 ssize_t steer_hy2_tcp_read(struct steer_hy2_tcp *f,void *out,size_t cap) {
     if(!out||!cap||f->state>STEER_HY2_FINISHED) return -1;
-    if(!f->used) return f->rx_fin?0:-2;
+    if(!f->used) {
+        if(!f->rx_fin) return -2;
+        /* Don't publish EOF ahead of a terminal error for accepted bytes.
+         * A true half-close still works without waiting for local FIN. */
+        if(f->state==STEER_HY2_READY &&
+           (f->tx==TX_WAIT_CLOSE || qc_stream_buffered(f->quic,f->sid))) return -2;
+        return 0;
+    }
     size_t n=f->used<cap?f->used:cap,first=WINDOW-f->head;
     if(first>n) first=n;
     memcpy(out,f->rx+f->head,first);
@@ -314,15 +328,23 @@ ssize_t steer_hy2_tcp_read(struct steer_hy2_tcp *f,void *out,size_t cap) {
     return (ssize_t)n;
 }
 ssize_t steer_hy2_tcp_write(struct steer_hy2_tcp *f,const void *data,size_t n) {
-    if(f->state!=STEER_HY2_READY||f->tx_fin||(!data&&n)) return -1;
+    if(f->state!=STEER_HY2_READY||f->tx!=TX_OPEN||(!data&&n)) return -1;
     ssize_t result=qc_stream_send(f->quic,f->sid,data,n,0);
     if(result<0) fail(f,STEER_HY2_UNAVAILABLE);
     return f->state>STEER_HY2_READY?-1:result;
 }
 int steer_hy2_tcp_shutdown_write(struct steer_hy2_tcp *f) {
-    if(f->state!=STEER_HY2_READY||f->tx_fin) return -1;
-    f->tx_fin=1;
-    if(qc_stream_send(f->quic,f->sid,NULL,0,1)<0) fail(f,STEER_HY2_UNAVAILABLE);
+    if(f->state==STEER_HY2_FINISHED && f->tx!=TX_FIN) { f->tx=TX_FIN;return 0; }
+    if(f->state!=STEER_HY2_READY||f->tx==TX_FIN) return -1;
+    if(f->tx==TX_WAIT_CLOSE) return -2;
+    f->tx=TX_FIN;
+    ssize_t n=qc_stream_send(f->quic,f->sid,NULL,0,1);
+    /* A STOP can precede both our empty FIN and the last reply bytes.
+     * Keep FINISH pending, not successful, until we know the terminal flags. */
+    if(n==QC_ENOSTREAM && f->state==STEER_HY2_READY && !qc_stream_buffered(f->quic,f->sid)) {
+        f->tx=TX_WAIT_CLOSE;return -2;
+    }
+    if(n<0) fail(f,STEER_HY2_UNAVAILABLE);
     return f->state>STEER_HY2_FINISHED?-1:0;
 }
 void steer_hy2_tcp_destroy(struct steer_hy2_tcp *f) {

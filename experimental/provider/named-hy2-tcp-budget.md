@@ -56,3 +56,43 @@ for n in 16 24; do
   ' sh "$FULL" "$HY2_SERVER" "$n" || exit 1
 done
 ```
+
+### Закрытие response-first TCP (отдельный gate)
+
+У `hysteria2:bundle` peer может закончить ответ FIN и послать STOP_SENDING(0)
+в сторону ещё открытой отправки клиента. Full дочитывает свой RX-буфер до EOF
+только при уже разобранном успешном TCPResponse, полученном FIN, отсутствии
+RX reset и подтверждении **всех** принятых в QUIC байтов отправки. Проверка
+ACK берётся до удаления записи потока: отсутствие записи не означает ACK.
+Это транспортное подтверждение, не подтверждение обработки данных целью.
+Обычный FIN без STOP не запрещает последующий upload.
+
+Новые записи после terminal не принимаются. Если STOP опередил пустой FIN
+клиента, завершение записи ждёт terminal, а не обрывает ответ. При
+неподтверждённом upload, RX reset или ненулевом terminal error backend
+возвращает ошибку, а не нулевое успешное чтение. В уже установленном
+TCP-relay Full преобразует **IO-ошибку named HY2** в abortive close входного
+TCP-сокета. Уже прочитанный корректный FIN отозвать нельзя: поздняя запись
+после него может сначала попасть в локальный TCP, а затем дать `SO_ERROR`.
+Это не изменение поведения direct, UDP, отказов CONNECT, таймаутов или
+packaged helper. При terminal UDP снимается с epoll; владелец освобождает
+его FD и слот после закрытия и release потока, не при первом FIN.
+
+Из каталога `experimental/provider`, с теми же `SDK`, `PROTOCOLS`, `BUILD`,
+`NGTCP2_LIB` и `WOLFSSL_SERVER_LIB`, что для сборки Full:
+
+```sh
+make named-hy2-terminal-test HY2_SERVER="$HY2_SERVER"
+# Тот же gate при бюджете 24 или на сохранённом baseline Full:
+unshare -n sh -ec 'ip link set lo up
+  exec python3 -B named_hy2_terminal_test.py --core "$1" --hysteria-cli "$2" \
+    --terminal-peer "$3" --capacity 24' sh "$FULL" "$HY2_SERVER" "$BUILD/named-hy2-terminal-peer"
+```
+
+Для GET используется независимый сервер Hysteria: 1 КиБ, 4 × 16 КиБ,
+1 МиБ, 8 МиБ и 4 × 8 МиБ. Цель первой закрывает запись. Gate сверяет
+владельца целевых сокетов, SHA-256, число байтов и конец чтения, включая
+медленного читателя. Отдельный loopback QUIC-пир управляет настоящими
+FIN/STOP/RESET и окном 512 байт без возврата кредита: upload 8192 байта не
+может быть подтверждён целиком. Проверяются также поздняя запись, пустой
+FIN, снятие UDP с epoll, `activeClients=0` и возврат числа FD к idle.

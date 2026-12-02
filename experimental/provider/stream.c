@@ -181,6 +181,11 @@ static void STEER_PV1_CALL close_stream(struct steer_pv1_stream *s) {
     if (s->read) finish(s->read, STEER_PV1_CANCELLED, 0);
     if (s->write) finish(s->write, STEER_PV1_CANCELLED, 0);
 }
+void steer_draft_stream_reset_on_close(struct steer_pv1_stream *s) {
+    const struct linger reset = {1, 0};
+    if (s && s->fd >= 0)
+        (void)setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+}
 static struct steer_pv1_error STEER_PV1_CALL release_stream(struct steer_pv1_stream *s) {
     if (!s) return err(STEER_PV1_INVALID);
     if (s->fd >= 0 || s->live) return err(STEER_PV1_POLICY_DENIED);

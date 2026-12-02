@@ -155,6 +155,7 @@ struct qc {
     int       in_cb;            /* внутри колбэка потребителя: qc_free запрещён */
     int64_t terminal_stream;
     unsigned terminal_flags;
+    int terminal_tx_acked;
     int       brutal;
     int       flow_manual;      /* окна приёма продлевает потребитель (qc_stream_consumed) */
     int       credit_dirty;     /* окна продлены, а пакет с их обновлением ещё не уходил (qc_flush_credit) */
@@ -524,9 +525,14 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
     uint64_t err = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)&&rx_err ? rx_err :
         (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) ? tx_err : 0;
     struct qc_stream *s = stream_find(q, sid);
+    /* A missing record is not an empty send queue. Capture before drop;
+     * sent (including SHUT_WR) is not evidence of acknowledgement. */
+    int tx_acked = s && s->acked == s->total;
     if (s) stream_drop(q, s);
     if (q->ops.on_stream_close) {
         int64_t previous_stream=q->terminal_stream;unsigned previous_flags=q->terminal_flags;
+        int previous_acked=q->terminal_tx_acked;
+        q->terminal_tx_acked=tx_acked;
         q->terminal_stream=sid;q->terminal_flags=QC_STREAM_TERMINAL_AVAILABLE;
         if(flags&NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_RX_RESET;
         if(flags&NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_TX_RESET;
@@ -534,6 +540,7 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
         q->ops.on_stream_close(q->user, sid, err);
         q->in_cb--;
         q->terminal_stream=previous_stream;q->terminal_flags=previous_flags;
+        q->terminal_tx_acked=previous_acked;
     }
     /* ngtcp2 does not replenish explicitly admitted peer streams on close.
      * Return exactly one slot only after the entire transport stream closes;
@@ -546,6 +553,9 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
 }
 unsigned qc_stream_terminal_flags(const struct qc *q,int64_t sid) {
     return q&&q->terminal_stream==sid?q->terminal_flags:0;
+}
+int qc_stream_terminal_tx_acked(const struct qc *q,int64_t sid) {
+    return qc_stream_terminal_flags(q,sid) && q->terminal_tx_acked;
 }
 #ifdef STEER_HY2_RESPONSE_TEST
 struct terminal_test { struct qc *q;void (*done)(void *,struct qc *,uint64_t);void *user;int nested,failed; };

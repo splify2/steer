@@ -44,6 +44,8 @@ size_t steer_hy2_tcp_room(const struct steer_hy2_tcp *);
  * write: bytes accepted (zero if full) or -1 for error. */
 ssize_t steer_hy2_tcp_read(struct steer_hy2_tcp *, void *, size_t);
 ssize_t steer_hy2_tcp_write(struct steer_hy2_tcp *, const void *, size_t);
+/* 0 finished, -1 error, -2 empty FIN raced STOP: retry after drive to learn
+ * the terminal outcome. No payload writes are accepted after this request. */
 int steer_hy2_tcp_shutdown_write(struct steer_hy2_tcp *);
 /* Unwatch the UDP fd before destroy. Also cancels a pending open. */
 void steer_hy2_tcp_destroy(struct steer_hy2_tcp *);

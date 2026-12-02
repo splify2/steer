@@ -49,6 +49,8 @@ void steer_draft_stream_routes_quiesce(struct steer_draft_stream_routes *);
  * backend rejection, and pins binding/open state until operation release. */
 struct steer_pv1_async_start steer_draft_stream_route_open(struct steer_draft_stream_routes *,
     const struct steer_pv1_flow_metadata *,uint64_t deadline_ns,steer_pv1_stream_open_done,void *);
+/* Owner only, while holding the returned guard. No backend handle or fd escapes. */
+int steer_draft_stream_route_bound_to(struct steer_pv1_stream_ref,const struct steer_draft_stream_binding *);
 /* Provider-contract failures during discard are retained, not leaked/unpinned.
  * Quarantined entries count against open admission and block destruction.
  * No automatic retries. Explicit recovery attempts at most32 closed references

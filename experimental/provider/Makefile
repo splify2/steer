@@ -208,6 +208,16 @@ $(BUILD)/steer-prototype-hy2-wg-netns: WG_BUILD_SRC = $(WG_NETNS_SRC)
 $(BUILD)/steer-prototype-hy2-wg-netns: WG_LINK_FLAGS = -Wl,--gc-sections
 $(BUILD)/steer-prototype-hy2-wg-netns: $(WG_NETNS_SRC)
 HY2_HOSTS = $(BUILD)/steer-prototype-hy2 $(BUILD)/steer-prototype-hy2-fault $(BUILD)/steer-prototype-hy2-wg-netns
+$(BUILD)/named-hy2-terminal-peer: named_hy2_terminal_peer.c ../../src/proto/quic/quic.c ../../src/proto/quic/qcssl.c \
+    ../../src/proto/quic/quic.h ../../src/proto/quic/qcssl.h $(NGTCP2_LIB) $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(HY2_INC) -DQC_WITH_ENDPOINT -UNDEBUG \
+	    $$(cat "$(NGTCP2_LIB).cflags" "$(WOLFSSL_SERVER_LIB).cflags") \
+	    $(filter %.c,$^) "$(NGTCP2_LIB)" "$(WOLFSSL_SERVER_LIB)" $(LDFLAGS) $(LDLIBS) -lm -o $@
+.PHONY: named-hy2-terminal-test
+named-hy2-terminal-test: $(BUILD)/steer-prototype-hy2-wg-netns $(BUILD)/named-hy2-terminal-peer
+	@test -x "$(HY2_SERVER)" || { echo 'set HY2_SERVER to independent Hysteria CLI' >&2; exit 2; }
+	unshare -n sh -ec 'ip link set lo up; exec $(PYTHON) -B named_hy2_terminal_test.py \
+	    --core "$(abspath $<)" --hysteria-cli "$(abspath $(HY2_SERVER))" --terminal-peer "$(abspath $(word 2,$^))"'
 $(HY2_HOSTS): $(HOST_SRC) $(HY2_SRC) prototype_main.c $(wildcard *.h) | $(BUILD)
 	@test -r "$(NGTCP2_LIB).cflags" -a -r "$(WOLFSSL_SERVER_LIB).cflags"
 	@grep -q -- '-DSTEER_WOLFSSL_SERVER' "$(WOLFSSL_SERVER_LIB).cflags"

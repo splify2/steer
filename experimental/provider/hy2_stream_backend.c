@@ -192,11 +192,18 @@ static void progress(struct hy2_stream *s,int readable) {
         broken(s,state==STEER_HY2_TIMEOUT?STEER_PV1_TIMEOUT:STEER_PV1_IO);
         return;
     }
-    if(s->opening&&state==STEER_HY2_READY) {
+    if(s->opening&&(state==STEER_HY2_READY||state==STEER_HY2_FINISHED)) {
         if(steer_draft_stream_now_ns()>=s->deadline) { finish_open(s,STEER_PV1_TIMEOUT);return; }
         finish_open(s,STEER_PV1_OK);
     }
-    if(state==STEER_HY2_FINISHED) unwatch(s);
+    if(state==STEER_HY2_FINISHED) {
+        unwatch(s);
+        /* No more transport callbacks or write credit. A pending/new write
+         * is a real upload, not an idle half-close: never park it or report OK. */
+        if(s->write&&!s->write->detached&&s->write->kind==WRITE) {
+            broken(s,STEER_PV1_IO);return;
+        }
+    }
     struct operation *o=s->read;
     if(o&&!o->detached) {
         ssize_t n=steer_hy2_tcp_read(s->tcp,o->data,o->length);
@@ -206,8 +213,9 @@ static void progress(struct hy2_stream *s,int readable) {
     o=s->write;
     if(o&&!o->detached) {
         if(o->kind==FINISH) {
-            if(steer_hy2_tcp_shutdown_write(s->tcp)) { broken(s,STEER_PV1_IO);return; }
-            resolve(o,STEER_PV1_OK,0);
+            int rc=steer_hy2_tcp_shutdown_write(s->tcp);
+            if(rc==-1) { broken(s,STEER_PV1_IO);return; }
+            if(!rc) resolve(o,STEER_PV1_OK,0);
         } else if(steer_hy2_tcp_room(s->tcp)) {
             ssize_t n=steer_hy2_tcp_write(s->tcp,o->data,o->length);
             if(n<0) { broken(s,STEER_PV1_IO);return; }

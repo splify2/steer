@@ -75,8 +75,9 @@ int main(int argc,char **argv) {
                 written+=(size_t)n;
             }
             if(!finned&&written==MASS&&read_total==MASS) {
-                assert(!steer_hy2_tcp_shutdown_write(flow));
-                finned=1;
+                int rc=steer_hy2_tcp_shutdown_write(flow);
+                assert(rc==0||rc==-2);
+                finned=rc==0;
             }
             if(state==STEER_HY2_FINISHED&&eof) break;
         } else if(state!=STEER_HY2_OPENING) {

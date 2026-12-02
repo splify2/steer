@@ -80,6 +80,9 @@ static const struct steer_pv1_backend_stream_api guard_api={
  sizeof(struct steer_pv1_backend_stream_api),STEER_PV1_STREAM_BACKEND_LAYOUT,
  guard_capabilities,guard_read,guard_write,guard_finish,guard_close,guard_release
 };
+int steer_draft_stream_route_bound_to(struct steer_pv1_stream_ref s,const struct steer_draft_stream_binding *b){
+ return b&&s.api==&guard_api&&s.handle&&cguard(s.handle)->lease==b->lease;
+}
 static int stream_valid(struct steer_pv1_stream_ref s){
  return s.handle&&s.api&&s.api->size>=sizeof(*s.api)&&s.api->version==STEER_PV1_STREAM_BACKEND_LAYOUT&&
   s.api->capabilities&&s.api->read&&s.api->write&&s.api->close&&s.api->release;

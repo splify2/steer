@@ -257,6 +257,9 @@ int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
 #define QC_STREAM_RX_RESET 2u
 #define QC_STREAM_TX_RESET 4u
 unsigned qc_stream_terminal_flags(const struct qc *,int64_t sid);
+/* Internal/static-link observer, same callback scope. True only if a send
+ * record existed and every queued byte was ACKed before it was discarded. */
+int qc_stream_terminal_tx_acked(const struct qc *,int64_t sid);
 /* Stop only peer->local input while allowing a final protocol response/FIN. */
 #ifdef QC_WITH_ENDPOINT
 int  qc_stream_stop_receive(struct qc *q, int64_t sid, uint64_t app_err);

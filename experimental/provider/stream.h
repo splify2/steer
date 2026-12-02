@@ -15,4 +15,7 @@ struct steer_pv1_error steer_draft_stream_runtime_destroy(struct steer_draft_str
 struct steer_pv1_error steer_draft_stream_adopt(struct steer_draft_stream_runtime *,
     int fd, struct steer_pv1_stream **);
 const struct steer_pv1_stream_api *steer_draft_stream_api(void);
+/* Mark the still-owned native TCP socket for abortive close. Never uses a
+ * cached descriptor; closing and cancelling operations remain the owner's job. */
+void steer_draft_stream_reset_on_close(struct steer_pv1_stream *);
 #endif

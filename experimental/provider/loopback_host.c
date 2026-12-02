@@ -249,6 +249,9 @@ struct client {
     struct socks_instance *socks; /* pins the instance and its parent generation */
     struct listener_identity identity;
     struct steer_pv1_stream_ref down, up;
+#ifdef STEER_PROTOTYPE_HY2
+    struct steer_pv1_stream *ingress; /* borrowed until down.close, not a cached fd */
+#endif
     struct loop_timer *deadline;
     struct direction directions[2]; /* down->up, up->down */
     struct s5_codec codec;
@@ -328,6 +331,25 @@ static void deadline(struct loop *l, struct loop_timer *t, void *arg)
 {
     (void)l; (void)t; close_client(arg);
 }
+/* Map a named HY2 relay IO error to TCP reset, not a successful short EOF.
+ * The actual guard/lease identifies the outbound even across Apply. Never
+ * change socket close policy for handshake rejection, cancel or other routes. */
+static void relay_error(struct client *c, uint32_t code, int upstream)
+{
+#ifdef STEER_PROTOTYPE_HY2
+    if (c->phase == RELAY && upstream && code == STEER_PV1_IO) {
+        for (unsigned i = 0; i < c->generation->prepared_outbounds; ++i) {
+            if (steer_draft_stream_route_bound_to(c->up, steer_hy2_stream_binding(c->generation->hy2_out[i]))) {
+                steer_draft_stream_reset_on_close(c->ingress);
+                break;
+            }
+        }
+    }
+#else
+    (void)code; (void)upstream;
+#endif
+    close_client(c);
+}
 static void done(void *arg, struct steer_pv1_error e,
                  struct steer_pv1_buffer *buffer, uint32_t bytes)
 {
@@ -351,7 +373,7 @@ static int submit(struct direction *d, struct steer_pv1_stream_ref stream,
     d->operation = writing ? stream.api->write(stream.handle, d->buffer, offset, length, done, d) :
                              stream.api->read(stream.handle, d->buffer, offset, length, done, d);
     if (d->operation.disposition != STEER_PV1_PENDING) {
-        close_client(d->client); return 0;
+        relay_error(d->client, d->operation.error.code, stream.handle == d->client->up.handle); return 0;
     }
     d->pending = 1;
     return 1;
@@ -605,7 +627,8 @@ static void relay_done(struct client *c, unsigned index)
             close_client(c); return;
         }
         d->operation = target.api->finish_write(target.handle, finish_done, d);
-        if (d->operation.disposition != STEER_PV1_PENDING) close_client(c);
+        if (d->operation.disposition != STEER_PV1_PENDING)
+            relay_error(c, d->operation.error.code, target.handle == c->up.handle);
         else { d->pending = 1; d->finishing = 1; }
     }
 }
@@ -630,7 +653,11 @@ static void advance(struct client *c)
         d->operation.operation.api->release(d->operation.operation.handle);
         d->pending = d->completed = 0;
         if (c->phase == CLOSING) continue;
-        if (d->error) { close_client(c); continue; }
+        if (d->error) {
+            int to_target = d->writing || d->finishing;
+            relay_error(c, d->error, i == 0 ? to_target : !to_target);
+            continue;
+        }
         if (c->phase == UDP_CONTROL) {
             close_client(c); /* EOF or unexpected control payload */
         } else if (c->phase == RELAY) {
@@ -781,6 +808,9 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             (void)steer_draft_stream_api()->release(native);
             close_client(c); continue;
         }
+#ifdef STEER_PROTOTYPE_HY2
+        c->ingress = native;
+#endif
         if (h->buffer_api->allocate(h->buffers, h->chunk, &c->directions[0].buffer).code ||
             h->buffer_api->allocate(h->buffers, h->chunk, &c->directions[1].buffer).code) {
             close_client(c); continue;
