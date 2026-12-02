@@ -16,7 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lab import MTU, custody, need, private_mounts, save, stage, text, Lab
+from lab import MTU, Lab, cell_protocol, custody, need, private_mounts, save, stage
 from matrix import MODES, P2P_MODES, direct, p2p
 from reliability import FALSE, TRUE, PROTOCOLS, failover, resources
 
@@ -43,7 +43,7 @@ def key(suite, fields):
 
 def plan(a):
     selected = []
-    pattern = re.compile(a.filter)
+    pattern = re.compile(a.only)
     for suite in a.suites:
         cells = []
         for fields in definitions(suite):
@@ -91,10 +91,10 @@ def score(report, baseline=None):
         items = report['samples'][k]
         if len(items) != c['n'] or any(r['proof'].get('timed_out') for r in items):
             incomplete.append(k)
-        if not items:
-            continue
+        if k in incomplete:
+            continue  # Не сравнивать частичную ячейку с полным N.
         s = values[k]
-        if baseline and k in baseline['summary']:
+        if baseline and k in baseline['summary'] and k not in baseline.get('incomplete', []):
             pairs = {}
             for m, old in baseline['summary'][k].items():
                 if m not in s:
@@ -107,9 +107,10 @@ def score(report, baseline=None):
                         pct_change=None if not before or after is None else 100*(after-before)/before)
             report['comparison']['cells'][k] = pairs
         if suite == 'direct':
-            base = values.get(key('direct', {'ipv': c['ipv'], 'mode': 'bare', 'offload': c['offload']}))
-            if not base:
-                continue  # --filter мог намеренно исключить базу, это не полный A/B.
+            base_key = key('direct', {'ipv': c['ipv'], 'mode': 'bare', 'offload': c['offload']})
+            base = values.get(base_key)
+            if not base or len(report['samples'][base_key]) != c['n']:
+                continue  # --only мог намеренно исключить базу, это не полный A/B.
             relative = {}
             for m, row in s.items():
                 if m not in base:
@@ -131,12 +132,12 @@ def score(report, baseline=None):
         if suite == 'failover' and c['scenario'] in ('node-down', 'link-down'):
             actual = s['down_to_get_s']['p95']
             goals.append(dict(cell=k, metric='down_to_get_s.p95', max=2, actual=actual,
-                              met=actual is not None and actual <= 2 and k not in incomplete))
+                              met=actual is not None and actual <= 2))
         if suite == 'resources':
             for m in ('vless_fd_residual', 'steerd_fd_residual', 'nf_conntrack_residual'):
                 actual = max(r['metrics'][m] for r in items)
                 goals.append(dict(cell=k, metric=m, max=0, actual=actual, met=actual <= 0))
-            if baseline and c['sessions'] == 1000 and k in baseline['summary']:
+            if baseline and c['sessions'] == 1000 and k in baseline['summary'] and k not in baseline.get('incomplete', []):
                 for m, threshold in [('vless_cpu_s_gib', 80), ('vless_idle_voluntary_cs_per_s', 70), ('vless_pss_kib_peak', 100),
                                      ('host_slab_peak_bytes', 100)]:
                     denom = baseline['summary'][k].get(m, {}).get('median')
@@ -148,7 +149,8 @@ def score(report, baseline=None):
 
 def arguments(argv):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('suite', nargs='?', default='all', choices=(*SUITES, 'all'))
+    ap.add_argument('suite_pos', metavar='suite', nargs='?', choices=(*SUITES, 'all'))
+    ap.add_argument('--suite', choices=(*SUITES, 'all'), help='выбор стенда (вместо позиционного suite)')
     ap.add_argument('--steer-bin', type=Path, default=os.environ.get('STEER_BIN', 'build/libs-host/steerd'))
     ap.add_argument('--pkg', type=Path, default=os.environ.get('PKG', 'build/libs-host'))
     ap.add_argument('--xray', type=Path, default=os.environ.get('XRAY', '/root/.cache/xray/26.11.9/xray'))
@@ -164,7 +166,8 @@ def arguments(argv):
     ap.add_argument('--idle', type=int, default=20, help='окно измерения idle, секунды')
     ap.add_argument('--settle', type=int, default=15, help='ожидание стабилизации ресурсов, секунды')
     ap.add_argument('--bulk-mib', type=int, default=128)
-    ap.add_argument('--filter', default='.', help='regex по ключу ячейки; --list печатает ключи')
+    ap.add_argument('--only', '--filter', default='.', help='regex по ключу ячейки; --list печатает ключи')
+    ap.add_argument('--plugin-meta', type=Path, help='каталог plugins из исходников этой сборки, если PKG без метаданных')
     ap.add_argument('--output', type=Path, help='файл сводного JSON; по умолчанию в журнале /tmp/perf230-*')
     ap.add_argument('--baseline', type=Path, help='завершённый JSON 2.2.6 для целей ресурсов')
     ap.add_argument('--enforce', action='store_true', help='код 1 также при нарушении целей из report.goals')
@@ -178,7 +181,16 @@ def arguments(argv):
             a.duration < 2 or not 1 <= a.flows <= 10000 or a.udp_pps < 1 or a.observe < 45 or
             a.fault_timeout < 45 or a.idle < 1 or a.settle < 6 or not 1 <= a.bulk_mib <= 1024):
         ap.error('проверьте диапазоны repeats, duration≥2, flows≤10000, observe/fault-timeout≥45, settle≥6, bulk-mib≤1024')
+    if a.suite and a.suite_pos and a.suite_pos not in ('all', a.suite):
+        ap.error(f'противоречат позиционный suite={a.suite_pos} и --suite={a.suite}')
+    a.suite = a.suite or a.suite_pos or 'all'
     a.suites = list(SUITES) if a.suite == 'all' else [a.suite]
+    if a.plugin_meta is not None:
+        a.plugin_meta = a.plugin_meta.resolve()
+    try:
+        re.compile(a.only)
+    except re.error as e:
+        ap.error(f'--only: {e}')
     return a
 
 
@@ -186,7 +198,8 @@ def meta(a, cells):
     return dict(schema=1, plan=cells, cpus=sorted(os.sched_getaffinity(0))[:2], mtu=MTU,
                 settings={k: getattr(a, k) for k in ('duration', 'udp_pps', 'flows', 'observe', 'fault_timeout',
                                                      'idle', 'settle', 'bulk_mib')},
-                inputs={k: str(getattr(a, k)) for k in ('steer_bin', 'pkg', 'xray', 'hy2')})
+                inputs={**{k: str(getattr(a, k)) for k in ('steer_bin', 'pkg', 'xray', 'hy2')},
+                        'plugin_meta': str(a.plugin_meta) if a.plugin_meta else None})
 
 
 def inner(argv):
@@ -203,6 +216,82 @@ def inner(argv):
     with Lab(work, name, n=2 if suite == 'failover' else 1, mirror=suite == 'p2p') as lab:
         sample = SUITES[suite](lab, a, c)
         save(lab.log/'sample.json', dict(sample, repeat=c['repeat']))
+
+
+def cell_records(cells):
+    return {c['key']: dict(status='pending', attempted=0, valid=0, failures=[]) for c in cells}
+
+
+def collect(report, baseline, enforce, measure, checkpoint):
+    for c in schedule(report['plan']):
+        k, i = c['key'], c['repeat']
+        print(f'perf230: {k} {i}/{c["n"]}', file=sys.stderr, flush=True)
+        sample, error = measure(c)
+        cell, samples = report['cells'][k], report['samples'][k]
+        cell['attempted'] += 1
+        if error is not None:
+            cell['failures'].append(dict(error, repeat=i))
+            cell['status'] = 'failed'
+            print(f'perf230: {k} #{i} failed: {error["reason"]}', file=sys.stderr, flush=True)
+        else:
+            samples.append(sample)
+            cell['valid'] += 1
+            if not cell['failures']:
+                cell['status'] = 'measured' if cell['valid'] == c['n'] else 'running'
+            report['summary'][k] = summarize(samples)
+        checkpoint()
+    score(report, baseline)
+    report['failed'] = [k for k, row in report['cells'].items() if row['status'] == 'failed']
+    missed_goals = any(not g['met'] for g in report['goals'])
+    report['status'] = 'failed' if report['failed'] else 'thresholds-missed' if missed_goals else 'measured'
+    return int(bool(report['failed']) or (enforce and missed_goals))
+
+
+def run_cell(a, c, cpus, parent, log, argv, env):
+    directory = log/f'{c["key"]}-{c["repeat"]:03d}'
+    logfile = directory.with_suffix('.log')
+    sample_path = directory/'sample.json'
+    failure = {'log': str(logfile), 'directory': str(directory), 'stage': 'measurement'}
+    # При истечении бюджета убиваем только process group этого private PID namespace.
+    timeout = max(600, 180+a.fault_timeout, 60+6*a.duration+180)
+    if c['suite'] == 'resources':
+        timeout = max(timeout, 12*165 + a.idle + 3*a.settle + 180)
+    try:
+        with logfile.open('wb') as err:
+            proc = sp.Popen(['taskset', '-c', cpus, *UNSHARE, sys.executable, '-Bu', SELF, '--inner', parent,
+                             str(log), json.dumps(c), *argv], stdout=err, stderr=sp.STDOUT, env=env,
+                            start_new_session=True)
+            try:
+                rc = proc.wait(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise
+        if rc:
+            tail = logfile.read_text(errors='replace').splitlines()[-8:]
+            reason = next((s.removeprefix('perf230: ') for s in reversed(tail) if s.startswith('perf230: ')),
+                          tail[-1] if tail else 'процесс завершился без диагностики')
+            return None, dict(failure, reason=reason, exit_code=rc)
+        if not sample_path.is_file():
+            return None, dict(failure, reason='процесс завершился без sample.json', exit_code=rc)
+        sample = json.loads(sample_path.read_text())
+        need(isinstance(sample, dict) and sample.get('repeat') == c['repeat'] and
+             isinstance(sample.get('metrics'), dict) and isinstance(sample.get('proof'), dict) and sample['metrics'],
+             'невалидный формат sample.json')
+        for value in sample['metrics'].values():
+            need(value is None or isinstance(value, (int, float)) and math.isfinite(value),
+                 'нечисловая метрика в sample.json')
+        if sample['proof'].get('timed_out'):
+            return None, dict(failure, reason='таймаут сценария: нет подтверждённого down / GET через резерв',
+                              sample=str(sample_path))
+        return sample, None
+    except sp.TimeoutExpired:
+        return None, dict(failure, reason=f'родительский таймаут ячейки ({timeout} с)')
+    except (OSError, ValueError, RuntimeError) as e:
+        return None, dict(failure, reason=str(e))
 
 
 def outer(argv):
@@ -224,35 +313,32 @@ def outer(argv):
     need(os.geteuid() == 0, 'нужен root вне песочницы (план: --dry-run)')
     need(len(report['cpus']) == 2, 'нужны 2 разрешённых CPU')
     names = {c['suite'] for c in cells}
+    protocols = {p for c in cells if (p := cell_protocol(c))}
     tools = {'taskset', 'unshare', 'mount', 'ip', 'ss', 'sysctl', 'nft', 'conntrack'}
-    if 'direct' in names:
-        tools.update({'iperf3', 'curl'})
-    if 'failover' in names:
-        tools.add('openssl')
+    required_by = {'direct': ('iperf3', 'curl'), 'hysteria2': ('openssl',)}
+    optional = {name for group in names | protocols for name in required_by.get(group, ())}
     missing = sorted(tool for tool in tools if not shutil.which(tool))
     need(not missing, f'отсутствуют инструменты: {missing}')
     # Только после проверки root и доступности namespace. Ничего не применять в хостовом netns.
     pf = sp.run([*UNSHARE, 'true'], capture_output=True, text=True)
     need(pf.returncode == 0, f'private namespaces недоступны: {pf.stderr.strip()}')
-    if names != {'p2p'}:
-        need(Path('/dev/net/tun').is_char_device(), 'нет /dev/net/tun')
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     need(hard == resource.RLIM_INFINITY or hard >= 32768, 'hard limit open files < 32768')
     resource.setrlimit(resource.RLIMIT_NOFILE, (32768, hard))
     log = Path(tempfile.mkdtemp(prefix='perf230-', dir='/tmp'))
     output = a.output.resolve() if a.output else log/'report.json'
     print(f'perf230: журнал {log}; отчёт {output}', file=sys.stderr, flush=True)
-    a.suites = [s for s in SUITES if s in names]
+    env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'HOME': '/run', 'TZ': 'UTC'}
+    inventory, version, sources, problems = stage(a, log/'inputs', cells, env)
     report.update(log=str(log), status='running', kernel=os.uname().release, machine=os.uname().machine,
                   clk_tck=os.sysconf('SC_CLK_TCK'), samples={c['key']: [] for c in cells}, summary={},
-                  sha256=stage(a, log/'inputs'))
-    env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'HOME': '/run', 'TZ': 'UTC'}
+                  sha256=inventory, version=version, plugin_metadata=sources,
+                  input_errors=problems, cells=cell_records(cells))
     report['oracle_sha256'] = {k: report['sha256'][p] for k, p in report['inputs'].items()
                                if k in ('xray', 'hy2') and p in report['sha256']}
-    report['version'] = text(log/'inputs/dist/steerd', '--version', env={**env, 'LD_LIBRARY_PATH': str(log/'inputs/dist')}).strip()
     report['versions'] = {k: (r.stdout+r.stderr).strip().splitlines()[0] for k, flag in
                           [('ip', '-V'), ('nft', '-V'), ('conntrack', '-V'), ('iperf3', '-v'), ('curl', '-V')]
-                          if k in tools and (r := sp.run([k, flag], capture_output=True, text=True)).returncode == 0
+                          if k in tools | optional and shutil.which(k) and (r := sp.run([k, flag], capture_output=True, text=True)).returncode == 0
                           and (r.stdout+r.stderr).strip()}
     cpuinfo = Path('/proc/cpuinfo').read_text()
     report['cpu_model'] = next((line.split(':', 1)[1].strip() for line in cpuinfo.splitlines()
@@ -261,7 +347,7 @@ def outer(argv):
     if baseline:
         for k in ('settings', 'cpus', 'kernel', 'machine', 'mtu', 'cpu_model'):
             need(report[k] == baseline[k], f'несопоставимая база: {k}')
-        need(baseline['status'] in ('measured', 'thresholds-missed', 'timeouts'), 'база не содержит замеров')
+        need(baseline['status'] in ('measured', 'thresholds-missed', 'timeouts', 'failed'), 'база не содержит замеров')
         for k in ('oracle_sha256', 'versions'):
             need(all(v == baseline[k].get(n) for n, v in report[k].items()), f'несопоставимая база: {k}')
         for cell in cells:
@@ -271,28 +357,19 @@ def outer(argv):
     parent = json.dumps(custody())
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        for c in schedule(cells):
-            k, i = c['key'], c['repeat']
-            directory = log/f'{k}-{i:03d}'
-            print(f'perf230: {k} {i}/{c["n"]}', file=sys.stderr, flush=True)
-            with (log/f'{directory.name}.log').open('wb') as err:
-                proc = sp.Popen(['taskset', '-c', cpus, *UNSHARE, sys.executable, '-Bu', SELF, '--inner', parent,
-                                 str(log), json.dumps(c), *argv], stdout=err, stderr=sp.STDOUT, env=env,
-                                start_new_session=True)
-                try:
-                    rc = proc.wait(timeout=max(600, 180+a.fault_timeout, 1500 if c['suite'] == 'resources' else 0))
-                except BaseException:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                    raise
-            need(rc == 0 and (directory/'sample.json').is_file(), f'{k}: нет валидного замера, см. {log / (directory.name + ".log")}')
-            report['samples'][k].append(json.loads((directory/'sample.json').read_text()))
-            report['summary'][k] = summarize(report['samples'][k])
-            save(output, report)
-        score(report, baseline)
-        fail = any(not g['met'] for g in report['goals'])
-        report['status'] = 'timeouts' if report['incomplete'] else 'thresholds-missed' if fail else 'measured'
-        return int(bool(report['incomplete']) or (a.enforce and fail))
+        def measure(c):
+            proto = cell_protocol(c)
+            deps = ('net1', proto, 'xray' if proto == 'vless' else 'hy2') if proto else ()
+            errors = [problems[d] for d in deps if d in problems]
+            if proto and not Path('/dev/net/tun').is_char_device():
+                errors.append('нет /dev/net/tun')
+            errors.extend(f'нет {t}' for group in (c['suite'], proto) for t in required_by.get(group, ())
+                          if not shutil.which(t))
+            if errors:
+                return None, {'reason': '; '.join(errors), 'stage': 'inputs'}
+            return run_cell(a, c, cpus, parent, log, argv, env)
+
+        return collect(report, baseline, a.enforce, measure, lambda: save(output, report))
     except (Exception, KeyboardInterrupt) as e:
         report.update(status='error', error=str(e) or type(e).__name__)
         raise

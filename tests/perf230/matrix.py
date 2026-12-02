@@ -84,7 +84,7 @@ def direct(lab, a, case):
             save(faults, {})
             for probe in PROBES:
                 lab.service('internet', 'http', probe, 80, faults)
-            lab.upstream(mode, 0)
+            peer = lab.upstream(mode, 0)
             out = lab.output(mode, interval=60)
         if mode in ('realip', 'fakeip'):
             domains = lab.tmp/'domains'
@@ -96,7 +96,7 @@ def direct(lab, a, case):
             rule['dns'] = 'oracle'
         lab.apply(dict(spec, lists={'bench': to}, outputs={'path': out}, rules=[rule]))
         if mode == 'vless':
-            wait('проверенный VLESS и REDIRECT', lambda: lab.tunnel_ready(mode), 30)
+            lab.wait_tunnel(mode, upstream=peer)
     data = {'metrics': {}, 'proof': {'offload_witness': witness(lab, fam, on)}}
     metrics, proof = data['metrics'], data['proof']
     steer = lab.steer_rules if mode != 'bare' else list
@@ -136,10 +136,12 @@ def direct(lab, a, case):
                 p = sp.Popen([*net('lan'), 'iperf3', '-J', f'-{fam}', '-c', address, '-p', port, '-t',
                               str(a.duration), '-P', str(streams), *(['-R'] if reverse else [])], stdout=f, stderr=err)
                 lab.procs.append(p)
-            time.sleep(min(1.0, a.duration/3))
-            ct = lab.ct(fam, 'tcp', address, port, CLIENT[fam])
-            need(len(ct) >= streams+1, f'{label}: не все потоки найдены в conntrack: {ct}')
-            need((offloaded(ct) >= streams) if on and mode != 'vless' else not offloaded(ct), (label, ct))
+            def tracked():
+                need(p.poll() is None, f'{label}: iperf3 завершился до снимка conntrack')
+                ct = lab.ct(fam, 'tcp', address, port, CLIENT[fam])
+                return ct if len(ct) >= streams+1 and (offloaded(ct) >= streams if on and mode != 'vless'
+                                                       else not offloaded(ct)) else None
+            ct = wait(f'{label}: активные потоки в conntrack', tracked, a.duration+5)
             need(p.wait(timeout=a.duration+20) == 0, f'{label}: ошибка iperf3')
             stats = json.loads(path.read_text())
             need(not stats.get('error'), stats.get('error'))
@@ -158,9 +160,11 @@ def direct(lab, a, case):
     p = lab.start('lan', 'udp-load', sys.executable, '-Bu', lab.work/'traffic.py', 'udp-load', address, '5202',
                   str(a.duration), str(a.udp_pps), sync)
     wait('UDP roundtrip', lambda: need(p.poll() is None, 'udp-load завершился до roundtrip') or sync.exists())
-    time.sleep(.15)
-    ct = lab.ct(fam, 'udp', address, 5202, CLIENT[fam])
-    need(ct and bool(offloaded(ct)) == (on and mode != 'vless'), ('udp-load', ct))
+    def tracked_udp():
+        need(p.poll() is None, 'udp-load завершился до снимка conntrack')
+        ct = lab.ct(fam, 'udp', address, 5202, CLIENT[fam])
+        return ct if ct and bool(offloaded(ct)) == (on and mode != 'vless') else None
+    ct = wait('активный UDP в conntrack', tracked_udp, a.duration+5)
     need(p.wait(timeout=a.duration+15) == 0, 'udp-load завершился с ошибкой')
     udp = json.loads((lab.log/f'{lab.serial:03}-udp-load.log').read_text())
     need(f'sport={sync.read_text()} dport=5202' in ' '.join(ct), 'conntrack UDP не соответствует сокету генератора')
@@ -234,6 +238,9 @@ def p2p(lab, a, case):
     def clean_sets():
         nft('', ''.join(f'flush set inet steer {s}\n' for s in SETS))
 
+    # Контроль проверяет маршрут к node до попытки отличить блокирование от недоставки.
+    proof['relay_control'] = send('udp-plain', 43001, 24999)
+    need(proof['relay_control']['path'] == 'node', 'P2P: нет прямого контроля маршрута через interface')
     for i, (name, (proto, parts, port, expected)) in enumerate(corpus_rows.items()):
         clean_sets()
         port = port or 42000+i

@@ -339,7 +339,8 @@ def session(dst, count, sync, close, verify):
             s.sendall(b'x')
             require(s.recv(1) == b'x', 'тихая сессия не открылась сквозь туннель')
         Path(sync).touch()
-        until = time.monotonic()+240
+        # Родитель ограничивает подготовку, закрытие и весь процесс ячейки.
+        # Не обрывать законный --idle/--bulk-mib посреди замера.
         while not Path(close).exists():
             if Path(verify).exists():
                 for s in sockets:
@@ -347,7 +348,6 @@ def session(dst, count, sync, close, verify):
                     require(s.recv(1) == b'y', 'тихая сессия потерялась')
                 Path(str(verify)+'.done').touch()
                 break
-            require(time.monotonic() < until, 'таймаут управления sessions')
             time.sleep(.02)
     finally:
         for s in sockets:

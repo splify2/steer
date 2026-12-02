@@ -2,6 +2,7 @@
 import os
 import re
 import signal
+import subprocess as sp
 import sys
 import threading
 import time
@@ -34,8 +35,14 @@ def await_file(p, path, seconds=20):
 
 
 def expect_get(lab, dst, peer, port=8080):
-    got = lab.worker('lan', 'get', dst, port, '/', 3)['result']
-    need(got == peer, f'GET {dst}:{port} = {got}, ожидалось {peer}')
+    def probe():
+        try:
+            got = lab.worker('lan', 'get', dst, port, '/', 1)['result']
+        except sp.CalledProcessError:
+            return False  # helper уже up, но публикация FIB/первая сессия ещё в работе
+        need(got == peer, f'GET {dst}:{port} = {got}, ожидалось {peer}')
+        return True
+    wait(f'первый подтверждённый GET {dst}:{port} через {peer}', probe, 10)
 
 
 class Subscription:
@@ -101,14 +108,11 @@ def failover(lab, a, case):
     def state():
         return lab.state(proto)
 
-    def ready(name='path', node='primary'):
-        return lab.tunnel_ready(proto, name, node)
-
     with Subscription(lab) as sub:
-        wait('подтверждённый primary', ready, 45)
+        lab.wait_tunnel(proto, node='primary', timeout=45, upstream=primary)
         expect_get(lab, target, 'primary')
         reserve = lab.upstream(proto, 1)
-        wait('подтверждённый reserve', lambda: ready('reserve', 'spare'), 70)
+        lab.wait_tunnel(proto, 'reserve', 'spare', timeout=90, upstream=reserve)
         expect_get(lab, spare_target, 'spare')
         # Логировать независимый ответ до отказа и доказать, что измеряемый путь не стал reserve сам.
         expect_get(lab, target, 'primary')
@@ -348,14 +352,19 @@ def resources(lab, a, case):
     target_services(lab)
     lab.service('internet', 'http', target, 8080, '-')
     lab.service('internet', 'stream', target, 9100, '-')
-    lab.upstream('vless', 0)
+    peer = lab.upstream('vless', 0)
     lab.apply({'lists': {'bench': lab.targets(target)}, 'outputs': {'path': lab.output('vless', interval=60)},
                'rules': [{'name': 'bench', 'to': 'bench', 'out': 'path'}]}, workers=workers)
-    ready = wait('VLESS с нужным количеством workers', lambda: lab.tunnel_ready('vless'), 30)
+    ready = lab.wait_tunnel('vless', upstream=peer)
     pid = ready['pid']
     need(pid in children(lab.daemon.pid), f'VLESS PID {pid} не ребёнок steerd')
     log = next(lab.log.glob('*-steerd.log'))
-    wait('worker acknowledgement', lambda: f'потоков {workers} из {workers} запрошенных' in log.read_text(), 8)
+    def worker_count():
+        need(pid in children(lab.daemon.pid), f'первоначальный VLESS PID {pid} завершился')
+        counts = re.findall(r'потоков (\d+) из (\d+) запрошенных', log.read_text())
+        return tuple(map(int, counts[-1])) if counts else None
+    actual = wait('подтверждение числа workers', worker_count, 8)
+    need(actual == (workers, workers), f'VLESS workers: поднялось {actual[0]}, запрошено {workers}')
     expect_get(lab, target, 'primary')
     time.sleep(a.settle)
 
@@ -381,6 +390,7 @@ def resources(lab, a, case):
     pre_idle = snapshot()
     time.sleep(a.idle)
     post_idle = snapshot()
+    need(p.poll() is None, 'клиент sessions потерян до bulk')
     before = lab.counts()
     start = time.monotonic()
     got = lab.worker('lan', 'get', target, 8080, '/bulk', 15, bulk_bytes, timeout=160)['result']

@@ -86,33 +86,101 @@ def custody():
     return [os.readlink('/proc/self/ns/' + k) for k in ('net', 'mnt', 'pid')]
 
 
-def stage(a, work):
+def cell_protocol(cell):
+    if cell['suite'] == 'failover':
+        return cell['protocol']
+    if cell['suite'] == 'resources' or cell.get('mode') == 'vless':
+        return 'vless'
+    return None
+
+
+def plugin_metadata(a, plugin, dest, core, revision):
+    """build-libs даёт бинарники, pack-s2p — реестр видов. Не брать схемы из текущего HEAD."""
+    manifest = dest/'plugin.json'
+    if manifest.is_file():
+        source = 'package'
+    elif a.plugin_meta is not None:
+        src = a.plugin_meta/plugin
+        shutil.copy2(src/'plugin.json', manifest)
+        if (src/'kinds').is_dir():
+            shutil.copytree(src/'kinds', dest/'kinds', dirs_exist_ok=True)
+        source = str(src)
+    else:
+        prefix = f'plugins/{plugin}/'
+        try:
+            repo = HERE.parents[1]
+            commit = text('git', '-C', repo, 'rev-parse', '--verify', '--end-of-options',
+                          revision+'^{commit}', stderr=sp.DEVNULL).strip()
+            files = text('git', '-C', repo, 'ls-tree', '-r', '--name-only', commit, '--',
+                         prefix+'plugin.json', prefix+'kinds').splitlines()
+            need(prefix+'plugin.json' in files, f'в ревизии {commit} нет {prefix}plugin.json')
+            for path in files:
+                dst = dest/path.removeprefix(prefix)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text('git', '-C', repo, 'show', f'{commit}:{path}'))
+        except (OSError, sp.SubprocessError) as e:
+            raise RuntimeError(f'{plugin}: нет plugin.json, ревизия {revision!r} недоступна; '
+                               'укажите --plugin-meta /путь/к/соответствующему/plugins') from e
+        source = 'git:'+commit
+    raw = manifest.read_text()
+    if '@VERSION@' in raw:
+        manifest.write_text(raw.replace('@VERSION@', core))
+    desc = json.loads(manifest.read_text())
+    need(desc.get('id') == plugin and desc.get('version'), f'{manifest}: неверные id/version')
+    if plugin != 'net1':
+        kinds = desc.get('steer', {}).get('kinds', [])
+        kind = next((k for k in kinds if k.get('name') == f'tunnel:{plugin}'), {})
+        schema = (dest/kind.get('keys', '')).resolve()
+        need(schema.is_relative_to(dest.resolve()) and schema.is_file() and kind.get('helper'),
+             f'{manifest}: нет tunnel:{plugin}, его helper или схемы {schema.name}; нужен полный комплект')
+    return source
+
+
+def stage(a, work, cells, env):
     work.mkdir()
     dist = work/'dist'
     dist.mkdir()
-    protocols = {'direct': ('vless',), 'p2p': (), 'failover': ('vless', 'hysteria2'),
-                 'resources': ('vless',)}
-    wanted = {p for s in a.suites for p in protocols[s]}
+    wanted = {p for c in cells if (p := cell_protocol(c))}
     inventory = {str(a.steer_bin): sha(a.steer_bin)}
     shutil.copy2(a.steer_bin, dist/'steerd')
     for lib in sorted(a.pkg.glob('libsteer*.so*')):
         if lib.is_file():
             inventory[str(lib)] = sha(lib)
             shutil.copy2(lib, dist/lib.name)
+    version_env = {**env, 'LD_LIBRARY_PATH': str(dist)}
+    version = text(dist/'steerd', '--version', env=version_env).strip()
+    core = json.loads(text(dist/'steerd', 'version', '--json', env=version_env)) if wanted else {}
+    sources, problems = {}, {}
     for plugin in sorted(wanted | ({'net1'} if wanted else set())):
         src = a.pkg/'plugins'/plugin
         dst = dist/'plugins'/plugin
-        shutil.copytree(src, dst)
-        for file in sorted(src.rglob('*')):
-            if file.is_file():
-                inventory[str(file)] = sha(file)
-    for exe in sorted(({'xray'} if wanted else set()) | ({'hy2'} if 'hysteria2' in wanted else set())):
-        path = getattr(a, exe)
-        shutil.copy2(path, work/exe)
-        inventory[str(path)] = sha(path)
+        try:
+            binary = 'lib/libs2p-net.so.1' if plugin == 'net1' else f'bin/{plugin}'
+            need((src/binary).is_file() and (plugin == 'net1' or os.access(src/binary, os.X_OK)),
+                 f'нет файла {src/binary} (или он не исполняемый)')
+            shutil.copytree(src, dst)
+            sources[plugin] = plugin_metadata(a, plugin, dst, core['core'], core['rev'])
+            for file in sorted(dst.rglob('*')):
+                if file.is_file():
+                    rel = file.relative_to(dst)
+                    original = src/rel
+                    if original.is_file():
+                        inventory[str(original)] = sha(original)
+                    if rel.parts[0] in ('plugin.json', 'kinds'):
+                        inventory[f'staged:plugins/{plugin}/{rel}'] = sha(file)
+        except (OSError, ValueError, RuntimeError) as e:
+            problems[plugin] = str(e)
+    for name in sorted({'xray' if p == 'vless' else 'hy2' for p in wanted}):
+        path = getattr(a, name)
+        try:
+            need(os.access(path, os.X_OK) and path.is_file(), f'нет исполняемого {path}')
+            shutil.copy2(path, work/name)
+            inventory[str(path)] = sha(path)
+        except (OSError, RuntimeError) as e:
+            problems[name] = str(e)
     for p in (HERE/'traffic.py', HERE.parent/'torrent-samples.py'):
         shutil.copy2(p, work/p.name)
-    return inventory
+    return inventory, version, sources, problems
 
 
 def private_mounts(log):
@@ -170,9 +238,13 @@ class Lab:
         try:
             if typ:
                 for label, cmd in {'nft': ('nft', 'list', 'ruleset'), 'route': ('ip', 'route', 'show', 'table', 'all'),
-                                   'route6': ('ip', '-6', 'route', 'show', 'table', 'all')}.items():
+                                   'route6': ('ip', '-6', 'route', 'show', 'table', 'all'),
+                                   'listen': ('ss', '-Hlnptu'), 'links': ('ip', '-d', 'link', 'show')}.items():
                     with (self.log/f'error-{label}.log').open('wb') as f:
-                        sp.run(cmd, stdout=f, stderr=sp.STDOUT, timeout=5, check=False)
+                        try:
+                            sp.run(cmd, stdout=f, stderr=sp.STDOUT, timeout=5, check=False)
+                        except (OSError, sp.SubprocessError) as e:
+                            f.write((str(e)+'\n').encode())  # Не заслонять исходный отказ снимком диагностики.
         finally:
             # Убиваем и потомков steerd, прежде чем удалять ns/сокеты. PID 1 — последний барьер.
             pids = {p.pid for p in self.procs if p.poll() is None}
@@ -347,10 +419,20 @@ class Lab:
         shutil.copy2(self.spec, self.log/'spec.json')
         state = self.tmp/'state'
         state.mkdir()
+        tunnels = [name for name, out in spec['outputs'].items() if out['kind'] == 'tunnel']
         self.sock = self.tmp/'ctl'
         self.env = {**os.environ, 'LD_LIBRARY_PATH': str(self.exe.parent),
                     'STEER_PLUGINS_ROOT': str(self.exe.parent/'plugins'), 'STEER_TUN_THREADS': str(workers),
                     'STEER_TUN_SPARES': '0'}
+        if tunnels:
+            # Старт демона допускает недоступный вид и всё равно может применить nft.
+            # Строгий dry-run даёт причину вместо ожидания никогда не созданного helper.
+            compiled = sp.run([self.exe, 'apply', '--dry-run', '--spec', self.spec, '--state-dir', state],
+                              env=self.env, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=30)
+            (self.log/'compile.nft').write_text(compiled.stdout)
+            (self.log/'compile.stderr').write_text(compiled.stderr)
+            need(compiled.returncode == 0 and 'map tcp_redir' in compiled.stdout,
+                 f'не скомпилирован туннель/REDIRECT: {compiled.stderr.strip() or "нет карты tcp_redir"}')
         flags = ['--watch'] if watch else []
         self.daemon = self.start('', 'steerd', self.exe, 'daemon', *flags, '--supervise', '--apply',
                                  '--spec', self.spec, '--state-dir', state, '--socket', self.sock, env=self.env)
@@ -360,18 +442,37 @@ class Lab:
             return self.sock.is_socket() and sp.run(['nft', 'list', 'table', 'inet', 'steer'],
                                                     capture_output=True).returncode == 0
         wait('steerd ctl + nft', ready)
-        wait('DNS Steer :5300', lambda: text('ss', '-Hlnu', 'sport = :5300').strip())
+        wait('DNS Steer :5300', lambda: need(self.daemon.poll() is None, 'steerd завершился') or
+             text('ss', '-Hlnu', 'sport = :5300').strip())
+        if tunnels:
+            text('nft', 'list', 'map', 'inet', 'steer', 'tcp_redir')
 
-    def tunnel_ready(self, proto, name='path', node=None):
-        state = self.state(proto, name)
-        if state.get('up') is not True or node is not None and state.get('node') != node:
+    def wait_tunnel(self, proto, name='path', node=None, *, timeout=30, upstream=None):
+        phase = 'помощник ещё не опрошен'
+
+        def ready():
+            nonlocal phase
+            need(self.daemon.poll() is None, 'steerd завершился')
+            need(upstream is None or upstream.poll() is None, f'{proto}: сервер завершился')
+            state = self.state(proto, name)
+            supervisor = self.ctl('helper '+name)
+            phase = f'status={state}, ctl={supervisor}'
+            if state.get('up') is not True or node is not None and state.get('node') != node:
+                return None
+            if supervisor.get('up') is not True or state.get('pid') not in children(self.daemon.pid):
+                return None
+            conf = json.loads((self.tmp/f'state/plugin/{proto}/{name}.json').read_text())['output']
+            mark, port = int(str(conf['mark']), 0), int(conf['tcp_port'])
+            redir = text('nft', 'list', 'map', 'inet', 'steer', 'tcp_redir')
+            phase = f'нет живого слушателя/REDIRECT для mark={mark:#x}, port={port}; карта: {redir.strip()}'
+            if redir_binding(redir, mark, port) and text('ss', '-Hlnt', f'sport = :{port}').strip():
+                return state
             return None
-        if self.ctl('helper '+name).get('up') is not True:
-            return None
-        conf = json.loads((self.tmp/f'state/plugin/{proto}/{name}.json').read_text())
-        port = conf['output']['tcp_port']
-        redir = text('nft', 'list', 'map', 'inet', 'steer', 'tcp_redir')
-        return state if re.search(r':\s*'+str(port)+r'(?:\s|,|})', redir) else None
+
+        try:
+            return wait(f'{proto}/{name}: helper, PID и TCP REDIRECT', ready, timeout)
+        except RuntimeError as e:
+            raise RuntimeError(f'{e}; {phase}') from e
 
     def state(self, proto, name='path'):
         try:
@@ -415,6 +516,11 @@ class Lab:
         conf = json.loads((self.tmp/f'state/plugin/{proto}/path.json').read_text())
         dev = conf['output']['device']
         return json.loads(text('ip', '-j', '-s', 'link', 'show', dev))[0]['stats64']
+
+
+def redir_binding(mapping, mark, port):
+    pairs = re.findall(r'(0x[0-9a-fA-F]+|[0-9]+)\s*:\s*([0-9]+)(?=\s|,|})', mapping)
+    return (mark, port) in {(int(k, 0), int(v)) for k, v in pairs}
 
 
 def offloaded(lines):
