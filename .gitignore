@@ -207,3 +207,6 @@ build/table-ack-test
 
 /build/warpslot
 /build/warpgate
+/build/warpfix
+
+/build/warp-route

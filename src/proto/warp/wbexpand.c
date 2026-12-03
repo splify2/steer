@@ -61,6 +61,23 @@ int warp_expand(const struct pkj *d, FILE *f) {
     if (strlen(name) > 27) { fprintf(stderr, "имя для kind: warp — не длиннее 27 знаков (у туннелей «%s.<n>»)\n", name); return 2; }
     const char *tr = pkj_str(pkj_get(k, "transport"));
     int mq = tr && !strcmp(tr, "masque");
+    const struct pkj *fix = pkj_get(k, "repair");
+    const char *mode = pkj_str(pkj_get(fix, "mode"));
+    if (fix) {
+        if (!mode)
+            return 2;
+        if (!strcmp(mode, "scheduled")) {
+            long n;
+            if (pkj_long(pkj_get(fix, "delay_s"), &n) || (n != 1800 && n != 3600 && n != 10800))
+                return 2;
+            if (pkj_get(fix, "max_attempts") && (pkj_long(pkj_get(fix, "max_attempts"), &n) || n < 1 || n > 4))
+                return 2;
+            const struct pkj *r = pkj_get(fix, "rotate_from");
+            if (r && r->t != PKJ_NULL && (pkj_long(r, &n) || n != 3))
+                return 2;
+        } else if (fix->n != 1 || (strcmp(mode, "off") && strcmp(mode, "legacy")))
+            return 2;
+    }
     long count = 1;
     if (pkj_get(k, "count") && pkj_long(pkj_get(k, "count"), &count)) return 2;
     if (count < 1 || count > 255) {

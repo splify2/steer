@@ -1220,3 +1220,10 @@ $(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/
 warp-route-test: $(BUILD)/warp-route
 	$<
 test: warp-route-test
+$(BUILD)/warpfix: tests/warpfix.c src/proto/warp/wbfix.c src/proto/warp/wbfix.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-fix-test
+warp-fix-test: $(BUILD)/warpfix
+	$<
+test: warp-fix-test

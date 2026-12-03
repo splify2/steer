@@ -95,7 +95,8 @@ fail:
     wb_budget_end(b);
     return "io_error";
 }
-const char *wb_budget_admit(struct wb_budget *b, int create, const char *slot, int interval, int daily, int64_t *wait) {
+static const char *budget_check(struct wb_budget *b, int create, const char *slot, int interval, int daily,
+                                int64_t *wait, int reserve) {
     struct wb_ledger *l = &b->l;
     *wait = 0;
     if (slot && (!*slot || strlen(slot) >= sizeof b->l.tickets[0].slot))
@@ -121,6 +122,8 @@ const char *wb_budget_admit(struct wb_budget *b, int create, const char *slot, i
         *wait = deadline - now;
         return "rate_limited";
     }
+    if (!reserve)
+        return NULL;
     if (create) {
         struct wb_ticket *t = &l->tickets[l->used++];
         t->at = now;
@@ -129,6 +132,12 @@ const char *wb_budget_admit(struct wb_budget *b, int create, const char *slot, i
     if (save(b))
         return "io_error";
     return NULL;
+}
+const char *wb_budget_admit(struct wb_budget *b, int create, const char *slot, int interval, int daily, int64_t *wait) {
+    return budget_check(b, create, slot, interval, daily, wait, 1);
+}
+const char *wb_budget_peek(struct wb_budget *b, int create, const char *slot, int interval, int daily, int64_t *wait) {
+    return budget_check(b, create, slot, interval, daily, wait, 0);
 }
 static int64_t retry(const char *s, time_t wall) {
     if (!s || !*s)

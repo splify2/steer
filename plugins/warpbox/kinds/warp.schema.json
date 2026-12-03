@@ -139,9 +139,33 @@
         "mode": {
           "enum": [
             "legacy",
-            "off"
+            "off",
+            "scheduled"
           ],
           "x-example": "off"
+        },
+        "delay_s": {
+          "type": "integer",
+          "enum": [
+            1800,
+            3600,
+            10800
+          ]
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "rotate_from": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            3,
+            null
+          ]
         }
       },
       "required": [

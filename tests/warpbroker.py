@@ -49,6 +49,7 @@ def main():
         assert keys["source"]["enum"] == ["managed"] and keys["repair"]["properties"]["mode"]["enum"] == [
             "legacy",
             "off",
+            "scheduled",
         ]
         assert keys["interval"]["x-when"] == {"pick": ["latency"]} and keys["member_order"]["uniqueItems"]
         preset = dict(
@@ -81,6 +82,7 @@ def main():
             dict(preset, count=2, member_order=[2, 1]),
             preset,
             dict(preset, pick="latency"),
+            dict(preset, repair={"mode":"scheduled","delay_s":1800,"rotate_from":None}),
         ):
             plan(options, True)
         for options in (
