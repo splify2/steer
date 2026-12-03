@@ -7,6 +7,7 @@
  * поддельного TCP через наш процесс-помощник (src/proto/obfs/obfs.c). С ней у выхода появляется
  * свой сокет наверх, а значит и `via` (caps_of ниже). */
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -17,6 +18,11 @@
 #include "procscan.h"
 #include "rtnl.h"
 #include "plugin.h"
+
+int iface_missing_gateway(const struct output *o, int fam) {
+    struct rtnl_path path;
+    return kind_of(o) == &kind_interface && rtnl_device_path(fam, o->device, &path) == ENODATA;
+}
 
 const struct out_obfs *iface_obfs(const struct output *o) {
     return kind_of(o) == &kind_interface && o->iface.obfs.on ? &o->iface.obfs : NULL;

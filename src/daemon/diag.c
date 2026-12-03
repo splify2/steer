@@ -1134,6 +1134,15 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
                 continue;
             }
         }
+        if (iface_missing_gateway(&sp->out[i], 4)) {
+            snprintf(what, sizeof(what), "выход %.40s: у устройства %.24s нет шлюза IPv4", sp->out[i].name, sp->out[i].device);
+            diag("output", "warn", what, "проверьте маршрут через шлюз в таблице main или настройки DHCP; перезапуск не нужен");
+            continue;
+        }
+        if (out_route6(&sp->out[i]) && iface_missing_gateway(&sp->out[i], 6)) {
+            snprintf(what, sizeof(what), "выход %.40s: у устройства %.24s нет шлюза IPv6", sp->out[i].name, sp->out[i].device);
+            diag("output", "warn", what, "проверьте маршрут IPv6 через это устройство в main, если выход должен нести IPv6");
+        }
         /* Устройство есть, но сторож признал выход неработающим (ни одно устройство не
          * ответило на пробу) и поставил on_fail. Зона и NAT здесь ничего не объясняют: трафик
          * через устройство не идёт вовсе. До этой ветки отчёт говорил «устройство в зоне, NAT

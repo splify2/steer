@@ -225,6 +225,7 @@ ip link add ux0 type veth peer name ux1
 ip link set ux1 netns "$peer"
 ip addr add 10.78.0.1/24 dev ux0
 ip link set ux0 up
+ip route replace 192.0.2.99/32 via 10.78.0.2 dev ux0
 $P ip addr add 10.78.0.2/24 dev ux1
 $P ip link set ux1 up
 $P ip addr add 203.0.113.9/32 dev dum0
@@ -269,6 +270,7 @@ ip link set ux0 down
 check "via: ux лёг — nl объявлен нерабочим" "1" "$(grep -c 'выход nl: идёт через ux' "$tmp/fo.out")"
 check "via: у nl blackhole" "1" "$(ip route show table "$nltable" | nobs | grep -c blackhole)"
 ip link set ux0 up
+ip route replace 192.0.2.99/32 via 10.78.0.2 dev ux0
 "$BIN" failover $S >"$tmp/fo.out" 2>&1
 check "via: ux ожил — nl вернулся" "1" "$(ip route show table "$nltable" | grep -c 'default dev nl')"
 nft delete table inet awgvia

@@ -217,6 +217,7 @@ link() {   # link ЗДЕСЬ ТАМ PID АДРЕС_ЗДЕСЬ АДРЕС_ТАМ
 }
 link r0 c0 "$C" 10.77.1.1/24 10.77.1.2/24
 link t0 t1 "$T" 10.9.0.1/30 10.9.0.2/30
+"$real_ip" route add 192.0.2.1/32 via 10.9.0.2 dev t0
 link w0 w1 "$W" 10.77.0.1/30 10.77.0.2/30
 "$real_ip" link add dm0 type dummy && "$real_ip" link set dm0 up
 $IC "$real_ip" route add default via 10.77.1.1

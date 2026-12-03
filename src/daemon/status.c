@@ -288,7 +288,8 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
          * мимо (direct). Теперь `up: false` и рядом `failed: true` — чем этот случай отличается
          * от упавшего устройства (docs/contract-v1.md, §2). */
         const int failed = out_has_device(&sp->out[i]) && sp->out[i].failed;
-        if (failed) up = 0;
+        int waiting_gateway = iface_missing_gateway(&sp->out[i], 4);
+        if (failed || waiting_gateway) up = 0;
         /* Вид — каким выход виден снаружи: группа из пула `devices` спеки v1 — interface, как
          * была (контракт со splify2 меняется в паре, шаг 3 из 1.9). */
         fprintf(out, "%s\"%s\":{\"kind\":\"%s\"", i ? "," : "", sp->out[i].name,
@@ -325,7 +326,8 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
             int nat4_ours = out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device));
             fprintf(out, ",\"device\":\"%s\",\"up\":%s%s,\"mark\":\"0x%08x\",\"table\":%d"
                    ",\"in_firewall\":%s,\"nat\":%s",
-                   sp->out[i].device, up ? "true" : "false", failed ? ",\"failed\":true" : "",
+                   sp->out[i].device, up ? "true" : "false",
+                   waiting_gateway ? ",\"why\":\"у устройства нет шлюза IPv4 в main\"" : failed ? ",\"failed\":true" : "",
                    sp->out[i].mark, sp->out[i].table,
                    c.in_firewall ? "true" : "false", c.masqueraded || nat4_ours ? "true" : "false");
             if (nat4_ours || c.masqueraded) fprintf(out, ",\"nat_by\":\"%s\"", nat4_ours ? "steer" : "fw4");

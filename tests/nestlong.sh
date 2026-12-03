@@ -95,11 +95,12 @@ for k in 0 3 4; do
     ip link set sw${k}p netns "$RPID"
     R ip link set sw${k}p up; R ip addr add 10.9.$k.2/24 dev sw${k}p
     ip link set sw$k up; ip addr add 10.9.$k.1/24 dev sw$k
+    ip route add 192.0.2.$k/32 via 10.9.$k.2 dev sw$k
 done
-# IPv6 vpn: свой адрес на паре и адрес цели fd02::1 на конце ответчика (маршрут — «default dev sw3»,
-# соседа цели ответчик находит на том конце, куда пришёл пакет).
+# IPv6 vpn: адрес на паре и цель fd02::1 за шлюзом fd09:3::2.
 ip -6 addr add fd09:3::1/64 dev sw3 nodad
 R ip -6 addr add fd09:3::2/64 dev sw3p nodad
+ip -6 route add 2001:db8::3/128 via fd09:3::2 dev sw3
 R ip -6 addr add fd02::1/128 dev sw3p nodad
 # «Интернет»: маршрут по умолчанию — к первому узлу hysteria2, второй узел — своей парой.
 ip route add default via 10.9.0.2 dev sw0
@@ -246,7 +247,7 @@ wait_for '[ -S "$tmp/steer.sock" ] && grep -q "watch: первый проход"
 "$CLI" subscribe $S 2>&1 | while IFS= read -r l; do echo "$(date +%T.%N | cut -c1-12) $l"; done > "$tmp/sub.out" &
 SUB=$!
 reg() { awk -v o="$1" '$1 == o { print $'"$2"' }' "$tmp/st/registry"; }
-tdev() { ip route show table "$(reg "$1" 3)" | awk '$1 == "default" && $2 == "dev" { print $3 }' | head -n 1; }
+tdev() { ip route show table "$(reg "$1" 3)" | awk '$1 == "default" { for (i=2; i<NF; i++) if ($i=="dev") print $(i+1) }' | head -n 1; }
 # Таблицу all на vpn ставит уже стартовый apply (подхват записи сторожа), а первый проход сторожа
 # придёт позже — после первых замеров и подъёма туннелей. Долгие соединения открываются в этом
 # окне: привязка «start» первого прохода их застаёт (так же — после apply с новым выходом).
