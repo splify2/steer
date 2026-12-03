@@ -1863,6 +1863,8 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
             sb_str(&b, ",\"over\":");
             if (m->over[0]) sb_json(&b, m->over);
             else sb_str(&b, "null");
+            const struct output *underlay=out_over(sp,m);
+            if(m->over[0]) sb_printf(&b,",\"probe_underlay_safe\":%s",underlay && underlay->mark && underlay->on_fail==FAIL_DROP ? "true":"false");
             sb_printf(&b, ",\"sock_mark\":\"0x%08x\",\"sock_mark_required\":%s}", out_underlay_mark(sp, m),
                       m->over[0] ? "true" : "false");
         }

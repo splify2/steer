@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "wbcontrol.h"
+#include "wbtask.h"
 #include "wbregpolicy.h"
 #include "wbbudget.h"
 #include "jsonw.h"
@@ -177,7 +178,7 @@ static int status(const struct pkj *ctx) {
         counter(metrics, awg, "tx_bytes", "tx");
         fputs("},\"generation\":", stdout);
         jnum(pkj_get(r, "generation"));
-        printf(",\"capabilities\":%s}", r ? "[\"repair_reset\"]" : "[]");
+        printf(",\"capabilities\":%s}", r ? "[\"repair_reset\",\"scan\"]" : "[]");
     }
     fputs("],\"selected\":", stdout);
     slotprint(selected);
@@ -228,7 +229,7 @@ static int status(const struct pkj *ctx) {
 struct receipt {
     char rev[33], result[257];
     long long created, finished;
-    int member, n, state;
+    int member, n, state, act;
 };
 enum { QUEUED, DONE, INTERRUPTED };
 static int private_dir(int dir, const char *name, int create) {
@@ -291,7 +292,7 @@ static int save(int dir, const char *name, const struct receipt *r) {
     unlinkat(dir, ".next", 0);
     int fd = openat(dir, ".next", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
-    int ok = dprintf(fd, "1 %s %lld %lld %d %d %d %s\n", r->rev, r->created, r->finished, r->member, r->n, r->state,
+    int ok = dprintf(fd, "%d %s %lld %lld %d %d %d %s\n",r->act+1, r->rev, r->created, r->finished, r->member, r->n, r->state,
                      r->result) > 0 &&
              !fsync(fd);
     if (close(fd) || !ok || renameat(dir, ".next", dir, name) || fsync(dir)) return -1;
@@ -311,10 +312,12 @@ static int load(int dir, const char *name, struct receipt *r) {
         return -1;
     }
     char extra;
-    int n = fscanf(f, "1 %32s %lld %lld %d %d %d %256s %c", r->rev, &r->created, &r->finished, &r->member, &r->n,
+    int version=0;
+    int n = fscanf(f, "%d %32s %lld %lld %d %d %d %256s %c", &version,r->rev, &r->created, &r->finished, &r->member, &r->n,
                    &r->state, r->result, &extra);
     fclose(f);
-    return n == 7 && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
+    r->act=version-1;
+    return n == 8 && (r->act==WB_RESET || r->act==WB_SCAN) && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
                    r->state >= 0 && r->state <= INTERRUPTED && strlen(r->result) == (size_t)r->n &&
                    strspn(r->result, "-01") == strlen(r->result)
                ? 1
@@ -375,8 +378,8 @@ static int audit(int dir, const char *out, const char *id, const struct receipt 
     ok = ok && !fsync(fd);
     return close(fd) || !ok || renameat(dir, ".audit-next", dir, path) || fsync(dir) ? -1 : 0;
 }
-static void active_id(int dir, const char *out, char id[33]) {
-    int fd = openat(dir, ".active", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+static void marker_id(int dir,const char *path,const char *out,char id[33]) {
+    int fd=openat(dir,path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
     char data[80];
@@ -392,11 +395,15 @@ static void active_id(int dir, const char *out, char id[33]) {
     }
     close(fd);
 }
+static void active_id(int dir,const char *out,char id[33]) {
+    char path[64];snprintf(path,sizeof path,".work-%s",out);marker_id(dir,path,out,id);
+    if(!*id)marker_id(dir,".active",out,id);
+}
 /* The directory lock serializes writers. A separate lock identifies the actual
  * mutation, not stale intents from an unrelated interrupted request. */
-static int active_start(int dir, const char *name) {
-    unlinkat(dir, ".active", 0);
-    int fd = openat(dir, ".active", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+static int active_start(int dir,const char *name,const char *path) {
+    unlinkat(dir,path,0);
+    int fd=openat(dir,path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0 && (write(fd, name, strlen(name)) != (ssize_t)strlen(name) || flock(fd, LOCK_EX | LOCK_NB))) {
         close(fd);
         return -1;
@@ -405,9 +412,9 @@ static int active_start(int dir, const char *name) {
 }
 static int job(const char *id, const struct receipt *r, int ack) {
     const char *state = r->state == DONE ? "succeeded" : r->state == INTERRUPTED ? "failed" : "queued";
-    printf("{\"schema\":1,\"ok\":true,\"job_id\":\"%s\",\"config_rev\":\"%s\",\"action\":\"repair_reset\",\"state\":\"%"
+    printf("{\"schema\":1,\"ok\":true,\"job_id\":\"%s\",\"config_rev\":\"%s\",\"action\":\"%s\",\"state\":\"%"
            "s\"",
-           id, r->rev, ack ? "queued" : state);
+           id, r->rev, r->act==WB_SCAN?"scan":"repair_reset",ack ? "queued" : state);
     if (ack) {
         puts("}");
         return 0;
@@ -436,9 +443,39 @@ static int job(const char *id, const struct receipt *r, int ack) {
     puts("]}");
     return 0;
 }
+/* A finished async report is authoritative even if the actor died immediately
+ * after rename. Never convert an active, unlocked-directory scan into interrupted. */
+static int report(int dir, const char *file, const char *id, const struct receipt *r) {
+    char path[112];
+    snprintf(path, sizeof path, ":result-%s", file);
+    int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    char *buf = NULL;
+    int rc = -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_size < 2 ||
+        st.st_size > 65536)
+        goto end;
+    buf = malloc(st.st_size + 1);
+    if (!buf || read(fd, buf, st.st_size) != st.st_size)
+        goto end;
+    buf[st.st_size] = 0;
+    if (buf[0] != '{' || buf[st.st_size - 1] != '}' || strchr(buf, '\n'))
+        goto end;
+    printf("{\"schema\":1,\"ok\":true,\"action\":\"scan\",\"job_id\":\"%s\",\"config_rev\":\"%s\",\"created_at\":%lld,"
+           "\"phase\":\"done\",%s\n",
+           id, r->rev, r->created, buf + 1);
+    rc = 1;
+end:
+    free(buf);
+    close(fd);
+    return rc;
+}
 static struct pkj *request(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    if (!f)
+        return NULL;
     char buf[8193], why[100];
     size_t n = fread(buf, 1, sizeof buf, f);
     int bad = ferror(f);
@@ -448,7 +485,8 @@ static struct pkj *request(const char *path) {
 static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job, const struct pkj *req) {
     const char *out = a->pos[0], *id = read_job ? a->pos[1] : str(req, "request_id"), *rev = str(req, "config_rev"),
                *act = str(req, "action");
-    if (!outname(out) || strcmp(out, str(ctx, "out") ?: "") || !hexid(id, 32)) return err("invalid_argument");
+    if (!outname(out) || strcmp(out, str(ctx, "out") ?: "") || !hexid(id, 32))
+        return err("invalid_argument");
     int member = 0;
     long slot = num(req, "member", -1);
     if (!read_job) {
@@ -468,7 +506,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             reject = "stale_revision";
         else if (member > count || count < 1 || count > 255)
             reject = "invalid_argument";
-        else if (strcmp(act, "repair_reset"))
+        else if (!strcmp(act,"scan") && !member) reject="invalid_argument";
+        else if (strcmp(act, "repair_reset") && strcmp(act,"scan"))
             reject = "not_supported";
         else if (num(ctx, "owner_fd", -1) < 0 || num(ctx, "lease_fd", -1) < 0)
             reject = "helper_unavailable";
@@ -491,11 +530,13 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     if (old < 0) goto end;
     if (old && now - r.created >= DAY) old = 0;
     if (old) {
-        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, "repair_reset") || r.member != member)) {
+        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, r.act==WB_SCAN?"scan":"repair_reset") || r.member != member)) {
             failure = "idempotency_conflict";
             goto end;
         }
-        if (exclusive && r.state == QUEUED) {
+        char live[33]="";active_id(dir,out,live);
+        if(r.act==WB_SCAN) {int got=report(dir,file,id,&r);if(got<0)goto end;if(got){rc=0;goto leave;}}
+        if (exclusive && r.state == QUEUED && strcmp(live,id)) {
             r.state = INTERRUPTED;
             r.finished = now;
             if (save(dir, file, &r)) goto end;
@@ -512,30 +553,41 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         failure = reject;
         goto end;
     }
+    char live[33] = "";
+    active_id(dir, out, live);
+    if (*live) {
+        failure = "busy";
+        goto end;
+    }
     long owner = num(ctx, "owner_fd", -1);
     if (owner < 0) {
         failure = "helper_unavailable";
         goto end;
     }
     DIR *d = fdopendir(dup(dir));
-    if (!d) goto end;
+    if (!d)
+        goto end;
     int ids = 0;
     struct dirent *ent;
     for (;;) {
         errno = 0;
         ent = readdir(d);
         if (!ent) {
-            if (errno) ids = -1;
+            if (errno)
+                ids = -1;
             break;
         }
-        if (ent->d_name[0] == '.' && !strchr(ent->d_name, '@')) continue;
+        if (ent->d_name[0] == ':' || (ent->d_name[0] == '.' && !strchr(ent->d_name, '@')))
+            continue;
         struct receipt item;
         if (load(dir, ent->d_name, &item) != 1) {
             ids = -1;
             break;
         }
         if (now - item.created >= DAY) {
-            if (unlinkat(dir, ent->d_name, 0)) {
+            char detail[300];
+            snprintf(detail, sizeof detail, ":result-%s", ent->d_name);
+            if ((unlinkat(dir, detail, 0) && errno != ENOENT) || unlinkat(dir, ent->d_name, 0)) {
                 ids = -1;
                 break;
             }
@@ -543,7 +595,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             ids++;
     }
     closedir(d);
-    if (ids < 0) goto end;
+    if (ids < 0)
+        goto end;
     if (ids >= MAX_IDS) {
         failure = "rate_limited";
         goto end;
@@ -556,8 +609,29 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     r.finished = 0;
     memset(r.result, '-', count);
     r.result[count] = 0;
-    active = active_start(dir, file);
-    if (active < 0 || save(dir, file, &r)) goto end;
+    r.act = !strcmp(act, "scan") ? WB_SCAN : WB_RESET;
+    char marker[64] = ".active";
+    if (r.act)
+        snprintf(marker, sizeof marker, ".work-%s", out);
+    active = active_start(dir, file, marker);
+    if (active < 0 || save(dir, file, &r))
+        goto end;
+    if (r.act == WB_SCAN) {
+        struct wb_work work = {.t = {.act = r.act, .slot = member, .n = count}, .dir = dir, .active = active};
+        strcpy(work.t.id, id);
+        strcpy(work.t.rev, rev);
+        strcpy(work.t.out, out);
+        /* SCM_RIGHTS duplicates the open description: do not hand the
+         * instance-wide directory flock to a potentially long-lived scan. */
+        work.dir=openat(dir,".",O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+        if(work.dir<0)goto end;
+        int sent=wb_dispatch(owner,(int)num(ctx,"lease_fd",-1),&work);
+        close(work.dir);
+        if(sent==1) {if(unlinkat(dir,file,0)||fsync(dir))goto end;failure="busy";goto end;}
+        /* An uncertain ACK is not permission to resend. The reader reconciles
+         * via the marker inherited by SCM_RIGHTS and the atomic result. */
+        rc=job(id,&r,1);goto leave;
+    }
     unsigned char changed[256] = {0};
     r.state = wb_owner_request((int)owner, (int)num(ctx, "lease_fd", -1), member, changed) ? INTERRUPTED : DONE;
     if (r.state == DONE)
@@ -590,7 +664,7 @@ int wb_control(const struct pk_args *a) {
         if(str(ctx,"router_etc") && wb_read_policy(str(ctx,"router_etc"),&p)) {pkj_free(ctx);return err("io_error");}
         printf("{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
              "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
-             "\"managed\"],\"repair_modes\":[\"legacy\",\"off\"],\"actions\":[\"repair_reset\"],\"limits\":{\"count\":"
+             "\"managed\"],\"repair_modes\":[\"legacy\",\"off\"],\"actions\":[\"repair_reset\",\"scan\"],\"limits\":{\"count\":"
              "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180},\"registration_policy\":{\"min_interval_s\":%d,\"router_max_24h\":%d,"
              "\"member_rotate_min_s\":86400,\"fallback\":\"%s\"}}\n",p.interval,p.daily,p.external?"allow_external_key":"local_key_only");
     }

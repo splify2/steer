@@ -294,6 +294,7 @@ int plugin_cmd_exec(const struct plugin_cmd *c, int argc, char **argv) {
     }
     av[k] = NULL;
     plugin_env_set(c->owner, &c->run);
+    if (confp[0]) setenv("STEER_COMMAND_SPEC", plat_spec_resolve(spec_path), 1);
     execv(c->run.prog, av);
     fprintf(stderr, "steer: не удалось запустить %s (плагин %s): %s\n", c->run.prog, c->owner->id,
             strerror(errno));

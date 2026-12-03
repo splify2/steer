@@ -20,6 +20,8 @@
  * (steer-api.md, 2.2: маска, причина, точки членов) и журнал. */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <arpa/inet.h>
+#include "scrypto.h"
 #include <errno.h>
 #include <libgen.h>
 #include <limits.h>
@@ -48,6 +50,10 @@
 #include "wbscan.h"
 #include "wbpolicy.h"
 #include "wbcontrol.h"
+#include "wbtask.h"
+#include "wbclient.h"
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include "ownerlease.h"
 #include <poll.h>
 #include <sys/socket.h>
@@ -85,9 +91,11 @@ static int mkdir_p(const char *d, mode_t m) {
 struct member {
     char name[32], device[32], over[32];
     uint32_t sock_mark;         /* метка сокетов туннеля члена (подложка или «мимо каналов») */
+    int probe_safe;
     int sock_req;               /* при подложке метка обязательна */
     char reg_path[600], conf_path[600];
     struct wb_reg reg;
+    uint64_t generation;
     int have_reg;
     char ip[48];
     unsigned port;
@@ -133,6 +141,9 @@ struct wb {
     time_t opt_at;              /* следующий замер «самой быстрой точки» */
     int ns;
     int obfs;
+    FILE *snapshot;
+    pthread_mutex_t mutation;
+    struct wb_candidates candidates;
     pthread_mutex_t counters;
     int optimization, repair_off;
     int mq;                     /* transport: masque */
@@ -280,6 +291,7 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     }
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
+    m->generation++;
     snprintf(m->colo, sizeof(m->colo), "%s", p->colo);
     snprintf(m->seen, sizeof(m->seen), "%s", p->seen);
     LOG("%s: точка %s (колония %s%s%s)\n", m->name, ep, p->colo, p->seen[0] ? ", сайты видят " : "", p->seen);
@@ -290,12 +302,34 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     return 0;
 }
 
-static void scan_setup(struct wb *w, struct wb_scan *s, const struct wb_reg *reg) {
+/* A scan has its own cloud identity. A namespace separates routes, not Cloudflare devices. */
+static int scan_profile(struct wb *w, const struct member *path) {
+    if ((path->over[0] || path->sock_req) && (!path->sock_mark || !path->probe_safe))
+        return -1;
+    struct member *probe = &w->scan;
+    snprintf(probe->over, sizeof probe->over, "%s", path->over);
+    probe->sock_req = path->sock_req;
+    probe->sock_mark = path->sock_mark;
+    /* Resolver traffic for a new registration is not mark-aware. On an over
+     * path only reuse a transport-ready probe cache, never fall back to WAN DNS. */
+    if (!probe->have_reg && (path->over[0] || path->sock_req)) {
+        if (wb_reg_load(probe->reg_path, &probe->reg) ||
+            (w->mq ? !wb_reg_has_masque(&probe->reg) : !!probe->reg.mq_priv[0]))
+            return -1;
+        probe->have_reg = 1;
+    }
+    if (!probe->have_reg && member_reg(probe, 0)) {
+        LOG("no_scan_registration\n");
+        return -1;
+    }
+    return 0;
+}
+static void scan_setup(struct wb *w, struct wb_scan *s) {
     memset(s, 0, sizeof(*s));
-    s->fwmark = w->m[0].sock_mark;
+    s->fwmark = w->scan.sock_mark;
     s->ns = w->ns;
-    s->over = w->m[0].over[0] ? w->m[0].over : NULL;
-    s->reg = reg;
+    s->over = w->scan.over[0] ? w->scan.over : NULL;
+    s->reg = &w->scan.reg;
     s->i1 = w->i1[0] ? w->i1 : NULL;
     s->obfs = w->obfs;
     s->dir = w->st;
@@ -310,10 +344,13 @@ static void scan_setup(struct wb *w, struct wb_scan *s, const struct wb_reg *reg
 /* Подобрать точки членам с нужда[i]. Остальные — занятые колонии и адреса. */
 static int assign(struct wb *w, const int *need) {
     size_t nn = 0;
-    const struct wb_reg *key = NULL;
-    for (size_t i = 0; i < w->n; i++) if (need[i]) { nn++; if (!key && w->m[i].have_reg) key = &w->m[i].reg; }
-    if (!nn) return 0;
-    if (!key) return -1;
+    const struct member *path=NULL;
+    for(size_t i=0;i<w->n;i++) if(need[i]) {
+        if(path && (path->sock_mark!=w->m[i].sock_mark || strcmp(path->over,w->m[i].over))) return -1;
+        nn++;path=&w->m[i];
+    }
+    if(!nn)return 0;
+    if(scan_profile(w,path))return -1;
     char (*bc)[4] = calloc(w->n, sizeof(*bc));
     char (*bi)[16] = calloc(2 * w->n, sizeof(*bi));
     if (!bc || !bi) { free(bc); free(bi); return -1; }
@@ -328,7 +365,7 @@ static int assign(struct wb *w, const int *need) {
     int rc = -1;
     for (int attempt = 0; attempt < WB_MASKS && !g_stop; attempt++) {
         struct wb_scan s;
-        scan_setup(w, &s, key);
+        scan_setup(w, &s);
         s.busy_colo = (const char (*)[4])bc;
         s.busy_colo_n = bcn;
         s.busy_ip = (const char (*)[16])bi;
@@ -351,7 +388,7 @@ static int assign(struct wb *w, const int *need) {
             for (size_t i = 0; i < w->n; i++) {
                 if (!need[i] || w->m[i].ip[0]) continue;
                 for (size_t k = 0; k < s.out_n; k++) {
-                    if (used[k]) continue;
+                    if (used[k] || s.out[k].cls > WB_SAME) continue;
                     int clash = 0;
                     for (size_t j = 0; j < w->n && !pass; j++)
                         if (j != i && w->m[j].ip[0] && !strcmp(w->m[j].colo, s.out[k].colo)) clash = 1;
@@ -468,13 +505,17 @@ static int mq_point_busy(const struct wb *w, const struct member *self, const ch
 /* Пробы всех пар адрес:порт MASQUE разом, ключом члена key. Массив — в куче (free и затирание ключа —
  * mq_tries_free); NULL — нет памяти. */
 #define MQ_TRIES (sizeof(MQ_PORTS) / sizeof(MQ_PORTS[0]) + 1)
-static struct mq_try *mq_probe_all(const struct wb *w, const struct member *key, size_t *tn_out) {
+static struct mq_try *mq_probe_all(struct wb *w, const struct member *path, size_t *tn_out) {
+    if(scan_profile(w,path)) return NULL;
+    const struct member *key=&w->scan;
     size_t pn = sizeof(MQ_PORTS) / sizeof(MQ_PORTS[0]), tn = 0;
     struct mq_try *t = calloc(MQ_TRIES, sizeof(*t));
     if (!t) return NULL;
     for (size_t k = 0; k < pn + 1; k++) {
         const char *ep = k < pn ? key->reg.mq_ep4 : key->reg.mq_ep6;
-        if (!ep[0] || mq_cfg(w, key, &t[tn].c) != 0) continue;
+        unsigned char addr[16];
+        if(inet_pton(k<pn?AF_INET:AF_INET6,ep,addr)!=1) continue;
+        if ((!path->probe_safe && path->sock_req) || (path->sock_req && k==pn) || !ep[0] || mq_cfg(w, key, &t[tn].c) != 0) continue;
         t[tn].c.dev[0] = '\0';
         snprintf(t[tn].c.ep, sizeof(t[tn].c.ep), "%s", ep);
         t[tn].c.port = k < pn ? MQ_PORTS[k] : 443;
@@ -497,7 +538,7 @@ static int mq_assign(struct wb *w, const int *need) {
     struct member *key = NULL;
     size_t nn = 0;
     for (size_t i = 0; i < w->n; i++)
-        if (need[i]) { nn++; if (!key && wb_reg_has_masque(&w->m[i].reg)) key = &w->m[i]; }
+        if (need[i]) { if(key && (key->sock_mark!=w->m[i].sock_mark || strcmp(key->over,w->m[i].over))) return -1; nn++; if (!key && wb_reg_has_masque(&w->m[i].reg)) key = &w->m[i]; }
     if (!nn || !key) return nn ? -1 : 0;
     size_t tn = 0;
     struct mq_try *t = mq_probe_all(w, key, &tn);
@@ -610,7 +651,7 @@ static int opt_better(int a_loss, int a_rtt, int b_loss, int b_rtt, int tol) {
 
 static void opt_awg(struct wb *w, size_t i) {
     struct member *m = &w->m[i];
-    if (!w->scan.have_reg && member_reg(&w->scan, 0) != 0) return;
+    if (scan_profile(w,m)) return;
     char (*bc)[4] = calloc(w->n + 1, sizeof(*bc));
     char (*bi)[16] = calloc(w->n + 1, sizeof(*bi));
     if (!bc || !bi) { free(bc); free(bi); return; }
@@ -621,7 +662,7 @@ static void opt_awg(struct wb *w, size_t i) {
         snprintf(bi[bin++], 16, "%.15s", w->m[j].ip);
     }
     struct wb_scan sc;
-    scan_setup(w, &sc, &w->scan.reg);
+    scan_setup(w, &sc);
     sc.busy_colo = (const char (*)[4])bc;
     sc.busy_colo_n = bcn;
     sc.busy_ip = (const char (*)[16])bi;
@@ -856,6 +897,7 @@ static int load(struct wb *w, const struct pk_out *po) {
         m->sock_mark = sm ? (uint32_t)strtoul(sm, NULL, 0) : 0;
         int b = 0;
         if (pkj_bool(pkj_get(mj, "sock_mark_required"), &b) == 0) m->sock_req = b;
+        pkj_bool(pkj_get(mj,"probe_underlay_safe"),&m->probe_safe);
         m->said = 2;
         /* Файлы члена — по имени группы и номеру члена ({etc}/warp/<группа>-<n>): у члена MASQUE файла
          * туннеля нет, и выводить путь из него нельзя. Тот же путь пишет разворот (cmd_warp_expand). */
@@ -871,23 +913,199 @@ static int load(struct wb *w, const struct pk_out *po) {
     return w->n ? 0 : 2;
 }
 
+static int64_t mono_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return ts.tv_sec;
+}
+static void diagnostic_point(void *arg, const struct wb_pt *p, int verdict) {
+    struct wb_candidate v = {
+        .port = p->port, .loss = p->loss, .rtt = p->rtt, .warp = p->warp_known ? p->warp : -1, .verdict = verdict};
+    snprintf(v.ip, sizeof v.ip, "%s", p->ip);
+    snprintf(v.colo, sizeof v.colo, "%s", p->colo);
+    snprintf(v.cc, sizeof v.cc, "%s", p->cc);
+    snprintf(v.seen, sizeof v.seen, "%s", p->seen);
+    snprintf(v.city, sizeof v.city, "%s", p->city);
+    wb_candidates_add(arg, &v);
+}
+struct probe_output {
+    struct wb_candidates points;
+    char error[32];
+};
+/* Private exec child (not a manifest command). Only a supervisor-owned owner
+ * may initiate a diagnostic. In particular warp-scan never opens live caches. */
+int wb_diag_child(const struct pk_args *a) {
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(STDOUT_FILENO, SOL_SOCKET, SO_PEERCRED, &peer, &len) || peer.pid != getppid() ||
+        peer.uid != geteuid())
+        return 2;
+    struct wb w = {0};
+    if (load(&w, a->out))
+        return 2;
+    const char *v = pk_opt(a, "slot");
+    char *end = NULL;
+    long slot = v ? strtol(v, &end, 10) : 0;
+    if (!slot || !end || *end || slot < 1 || (size_t)slot > w.n)
+        return 2;
+    struct member *m = &w.m[slot - 1];
+    struct probe_output out = {0};
+    const char *error = NULL;
+    if ((m->over[0] || m->sock_req) && (!m->sock_mark || !m->probe_safe))
+        error = "underlay_unavailable";
+    else if (scan_profile(&w, m))
+        error = "no_scan_registration";
+    else if (w.mq) {
+        size_t n = 0;
+        struct mq_try *t = mq_probe_all(&w, m, &n);
+        if (!t)
+            error = "io_error";
+        for (size_t i = 0; t && i < n; i++) {
+            struct wb_candidate p = {.port = t[i].c.port,
+                                     .verdict = t[i].rc     ? WB_UNREACHABLE
+                                                : m->strict ? WB_UNKNOWN
+                                                            : WB_ELIGIBLE,
+                                     .loss = t[i].rc ? -1 : 0,
+                                     .rtt = t[i].rc ? -1 : t[i].rtt,
+                                     .warp = -1};
+            snprintf(p.ip, sizeof p.ip, "%.47s", t[i].c.ep);
+            wb_candidates_add(&out.points, &p);
+        }
+        mq_tries_free(t);
+    } else if ((w.ns = wb_ns_new()) < 0)
+        error = "missing_dependency";
+    else {
+        w.obfs = awg_kernel_has_awg();
+        mask_load(&w);
+        struct wb_scan sc;
+        scan_setup(&w, &sc);
+        sc.want = 8;
+        sc.diagnostic = diagnostic_point;
+        sc.arg = &out.points;
+        wb_scan_run(&sc);
+        for (size_t i = 0; i < sc.out_n; i++) {
+            struct wb_pt *p = &sc.out[i];
+            int verdict = p->cls <= WB_SAME ? WB_ELIGIBLE : WB_BAD_HTTPS;
+            if (verdict == WB_ELIGIBLE && m->strict) {
+                int g = wb_geo_verdict(p, w.cc, w.cc_n, w.xcc, w.xcc_n, 0);
+                verdict = g == 1 ? WB_ELIGIBLE : g == 0 ? WB_REJECTED : WB_UNKNOWN;
+            }
+            diagnostic_point(&out.points, p, verdict);
+        }
+        out.points.torn = sc.torn;
+        out.points.filtered = sc.rufilt;
+        wb_scan_free(&sc);
+        close(w.ns);
+    }
+    if (!error && sc_hash(SC_SHA256, &w.scan.reg, sizeof w.scan.reg, out.points.bind.profile))
+        error = "io_error";
+    if (error)
+        snprintf(out.error, sizeof out.error, "%s", error);
+    return send(1, &out, sizeof out, MSG_NOSIGNAL) == sizeof out ? 0 : 1;
+}
+static void run_scan(struct wb *w, const struct wb_work *work) {
+    char slot[8];
+    snprintf(slot, sizeof slot, "%d", work->t.slot);
+    struct member *m = &w->m[work->t.slot - 1];
+    struct wb_binding b = {.slot = work->t.slot, .mark = m->sock_mark, .transport = w->mq, .generation = m->generation};
+    if (w->mq) {
+        struct wb_mq_stats ms;
+        wb_mq_stats(m->mq, &ms);
+        b.generation = ms.generation;
+    }
+    strcpy(b.out, work->t.out);
+    strcpy(b.rev, work->t.rev);
+    strcpy(b.over, m->over);
+    struct probe_output result = {0};
+    const char *err = "io_error";
+    struct wb_candidates *points = NULL;
+    int sv[2];
+    if (!w->snapshot || lseek(fileno(w->snapshot), 0, SEEK_SET) < 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv))
+        goto done;
+    pid_t owner = getpid(), pid = fork();
+    if (!pid) {
+        int conf = fileno(w->snapshot);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner || dup2(conf, 0) < 0 || dup2(sv[1], 1) < 0)
+            _exit(126);
+        close(3);
+        char *const argv[] = {"warpbox", "warp-diagnostic", "--slot", slot, "--conf", "-", NULL};
+        execv("/proc/self/exe", argv);
+        _exit(127);
+    }
+    close(sv[1]);
+    if (pid > 0) {
+        struct pollfd p = {sv[0], POLLIN, 0};
+        int ok = 0;
+        int64_t stop = mono_s() + 300;
+        while (!g_stop && mono_s() < stop) {
+            int rc = poll(&p, 1, 100);
+            if (rc < 0 && errno == EINTR)
+                continue;
+            if (rc == 0)
+                continue;
+            ok = rc > 0 && recv(sv[0], &result, sizeof result, MSG_DONTWAIT | MSG_TRUNC) == sizeof result;
+            break;
+        }
+        if (!ok) {
+            kill(pid, SIGKILL);
+            err = g_stop ? "cancelled_by_apply" : mono_s() >= stop ? "job_deadline" : "interrupted";
+        }
+        int status;
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (ok && waited == pid && WIFEXITED(status) && !WEXITSTATUS(status)) {
+            memcpy(b.profile, result.points.bind.profile, sizeof b.profile);
+            if (result.error[0])
+                err = result.error;
+            else if (!wb_candidates_finish(&result.points, &b, mono_s(), time(NULL))) {
+                w->candidates = result.points;
+                points = &w->candidates;
+                err = points->n && points->pt[0].verdict == WB_ELIGIBLE ? NULL : "no_candidate";
+            }
+        }
+    }
+    close(sv[0]);
+done:
+    wb_finish_report(work, err ? "failed" : "succeeded", err, points);
+}
+
 /* Short local commit only. Never hold counters across registration/probes. */
 static void *reset_worker(void *arg) {
     struct wb *w = arg;
     struct pollfd p = {3, POLLIN, 0};
     while (!g_stop) {
-        if (poll(&p, 1, 250) <= 0) continue;
+        if (poll(&p, 1, 250) <= 0)
+            continue;
         int lease = -1;
         int peer = wb_owner_receive(p.fd, &lease);
         if (peer < 0) {
-            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+                break;
             continue;
         }
         struct pollfd q = {peer, POLLIN, 0};
-        int slot;
-        if (poll(&q, 1, 500) > 0 && !(q.revents & POLLHUP) &&
-            recv(peer, &slot, sizeof slot, MSG_DONTWAIT) == sizeof slot && slot >= 0 && (size_t)slot <= w->n &&
-            owner_enter(lease) == 0) {
+        int slot = -1, kind = -1;
+        struct wb_work work = {0};
+        if (poll(&q, 1, 500) > 0 && !(q.revents & POLLHUP))
+            kind = wb_take(peer, &work, &slot);
+        if (kind == 1) {
+            if (work.t.act == WB_SCAN && work.t.n == (int)w->n && work.t.slot >= 1 && (size_t)work.t.slot <= w->n &&
+                !strcmp(work.t.out, w->po->tun.name) && owner_enter(lease) == 0) {
+                int busy = pthread_mutex_trylock(&w->mutation);
+                owner_lock(lease, 1, F_UNLCK);
+                send(peer, busy ? "B" : "A", 1, MSG_NOSIGNAL);
+                if (!busy) {
+                    run_scan(w, &work);
+                    pthread_mutex_unlock(&w->mutation);
+                }
+            }
+            close(work.active);
+            close(work.dir);
+        }
+        if (kind == 0 && slot >= 0 && (size_t)slot <= w->n && owner_enter(lease) == 0) {
             unsigned char changed[256] = {0};
             pthread_mutex_lock(&w->counters);
             for (size_t i = 0; i < w->n; i++)
@@ -926,6 +1144,8 @@ int cmd_warp(const struct pk_out *po) {
     if (!w.mq) mask_load(&w);
     int *need = calloc(w.n, sizeof(*need));
     if (!need) return 1;
+    w.snapshot=tmpfile();if(w.snapshot){fcntl(fileno(w.snapshot),F_SETFD,FD_CLOEXEC);wb_print_json(w.snapshot,po->doc);if(ferror(w.snapshot)||fflush(w.snapshot)){fclose(w.snapshot);w.snapshot=NULL;}}
+    pthread_mutex_init(&w.mutation,NULL);
     pthread_mutex_init(&w.counters, NULL);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -947,9 +1167,10 @@ int cmd_warp(const struct pk_out *po) {
     int said_up = -1;
     w.opt_at = time(NULL) + opt_interval(&w);      /* подъём уже выбрал лучшую: первый замер — через срок */
     while (!g_stop) {
+        int mut=!pthread_mutex_trylock(&w.mutation);
         /* Регистрации. */
         for (size_t i = 0; i < w.n && !g_stop; i++) {
-            if (!w.m[i].have_reg) member_reg(&w.m[i], 0);
+            if (mut && !w.m[i].have_reg) member_reg(&w.m[i], 0);
         }
         /* Кто жив, кому нужна точка. */
         size_t alive = 0;
@@ -977,7 +1198,7 @@ int cmd_warp(const struct pk_out *po) {
             if (al < 0) {
                 m->ok = 0;
                 member_say(m, -1);
-                if (!w.mq && (!w.repair_off || !m->had_device))
+                if (mut && !w.mq && (!w.repair_off || !m->had_device))
                     evline_emit("revive", "out", EVLINE_STR, m->name, (const char *)NULL);
                 continue;
             }
@@ -997,7 +1218,7 @@ int cmd_warp(const struct pk_out *po) {
             }
             m->ok = 0;
             member_say(m, 0);           /* трафик — с него сразу; точку меняем после WB_FAILS проверок */
-            if (w.repair_off) continue;
+            if (!mut || w.repair_off) continue;
             pthread_mutex_lock(&w.counters);
             if (++m->fails < WB_FAILS) {
                 pthread_mutex_unlock(&w.counters);
@@ -1026,7 +1247,7 @@ int cmd_warp(const struct pk_out *po) {
             m->ip[0] = m->colo[0] = '\0';
             need[i] = 1;
         }
-        if ((w.mq ? mq_assign(&w, need) : assign(&w, need)) == 0)
+        if (mut && (w.mq ? mq_assign(&w, need) : assign(&w, need)) == 0)
             for (size_t i = 0; i < w.n; i++) if (need[i] && w.m[i].ip[0] && !w.m[i].strict) alive++;
         int up = alive > 0;
         const char *why = up ? NULL : "ни один туннель WARP не работает";
@@ -1036,11 +1257,12 @@ int cmd_warp(const struct pk_out *po) {
             said_up = up;
         }
         state_write(&w, why);
-        if (up && w.optimization) opt_pass(&w);
+        if (mut && up && w.optimization) opt_pass(&w);
+        if(mut)pthread_mutex_unlock(&w.mutation);
         nap(WB_CHECK_S);
     }
     if (has_worker) pthread_join(worker, NULL);
-    pthread_mutex_destroy(&w.counters);
+    pthread_mutex_destroy(&w.counters);pthread_mutex_destroy(&w.mutation);if(w.snapshot)fclose(w.snapshot);
     free(need);
     for (size_t i = 0; i < w.n; i++) {
         if(w.m[i].strict && w.m[i].geo.started)pthread_join(w.m[i].geo.thread,NULL);
@@ -1077,68 +1299,5 @@ int cmd_warp_reg(const char *path) {
 }
 
 int cmd_warp_scan(const struct pk_out *po) {
-    struct wb w;
-    memset(&w, 0, sizeof(w));
-    int rc = load(&w, po);
-    if (rc) return rc;
-    if (w.mq) {
-        /* MASQUE: пробы всех пар адрес:порт, без туннелей. */
-        if (member_reg(&w.m[0], 0) != 0) {
-            printf("{\"ok\":false,\"error\":\"регистрации MASQUE нет\"}\n");
-            return 1;
-        }
-        size_t pn = sizeof(MQ_PORTS) / sizeof(MQ_PORTS[0]), tn = 0;
-        struct mq_try t[sizeof(MQ_PORTS) / sizeof(MQ_PORTS[0]) + 1];
-        memset(t, 0, sizeof(t));
-        for (size_t k = 0; k < pn + 1; k++) {
-            const char *ep = k < pn ? w.m[0].reg.mq_ep4 : w.m[0].reg.mq_ep6;
-            if (!ep[0] || mq_cfg(&w, &w.m[0], &t[tn].c) != 0) continue;
-            t[tn].c.dev[0] = '\0';
-            snprintf(t[tn].c.ep, sizeof(t[tn].c.ep), "%s", ep);
-            t[tn].c.port = k < pn ? MQ_PORTS[k] : 443;
-            if (pthread_create(&t[tn].th, NULL, mq_try_run, &t[tn]) == 0) tn++;
-        }
-        int any = 0;
-        for (size_t k = 0; k < tn; k++) { pthread_join(t[k].th, NULL); if (t[k].rc == 0) any = 1; }
-        printf("{\"ok\":%s,\"transport\":\"masque\",\"points\":[", any ? "true" : "false");
-        for (size_t k = 0; k < tn; k++) {
-            printf("%s{\"ip\":\"%s\",\"port\":%u,\"ok\":%s", k ? "," : "", t[k].c.ep, t[k].c.port,
-                   t[k].rc == 0 ? "true" : "false");
-            if (t[k].rc == 0) printf(",\"rtt\":%d", t[k].rtt);
-            else { printf(",\"error\":"); jsonw_str(stdout, t[k].why); }
-            printf("}");
-            memset(t[k].c.priv, 0, sizeof(t[k].c.priv));
-        }
-        printf("]}\n");
-        wb_reg_wipe(&w.m[0].reg);
-        return any ? 0 : 1;
-    }
-    w.ns = wb_ns_new();
-    if (w.ns < 0) {
-        printf("{\"ok\":false,\"error\":");
-        jsonw_str(stdout, strerror(errno));
-        printf("}\n");
-        return 1;
-    }
-    w.obfs = awg_kernel_has_awg();
-    mask_load(&w);
-    if (member_reg(&w.m[0], 0) != 0) { printf("{\"ok\":false,\"error\":\"регистрации нет\"}\n"); return 1; }
-    struct wb_scan s;
-    scan_setup(&w, &s, &w.m[0].reg);
-    s.want = w.n + 2;
-    rc = wb_scan_run(&s);
-    printf("{\"ok\":%s,\"points\":[", rc ? "false" : "true");
-    for (size_t i = 0; i < s.out_n; i++) {
-        const struct wb_pt *p = &s.out[i];
-        printf("%s{\"ip\":\"%s\",\"port\":%u,\"class\":%d,\"loss\":%d,\"rtt\":%d,\"colo\":\"%s\",\"cc\":\"%s\","
-               "\"seen\":\"%s\",\"warp\":%s}", i ? "," : "", p->ip, p->port, p->cls, p->loss, p->rtt, p->colo, p->cc,
-               p->seen, p->warp ? "true" : "false");
-    }
-    printf("],\"torn\":%d,\"filtered\":%d", s.torn, s.rufilt);
-    if (rc) { printf(",\"error\":"); jsonw_str(stdout, s.why); }
-    printf("}\n");
-    wb_scan_free(&s);
-    wb_reg_wipe(&w.m[0].reg);
-    return rc ? 1 : 0;
+    return wb_cli_scan(po);
 }
-

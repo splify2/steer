@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     conf = root / "conf" / "warpbox"
     os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
-    assert call("warp-caps")["actions"] == ["repair_reset"]
+    assert call("warp-caps")["actions"] == ["repair_reset", "scan"]
     s = call("warp-status", "cf")
     assert s["selected"] == 2 and s["order"] == [2, 1] and not s["in_use"]
     assert s["members"][1]["geo"]["seen_country"] == "DE" and s["members"][0]["metrics"]["rx_bytes"] is None

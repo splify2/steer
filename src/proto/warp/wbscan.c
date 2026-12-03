@@ -43,6 +43,7 @@
 #include "wbping.h"
 #include "wbscan.h"
 #include "wbpolicy.h"
+#include "wbcandidate.h"
 
 #define WB_RAND 10
 #define WB_PAR 16
@@ -120,7 +121,7 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
         int up[WB_PAR] = { 0 };
         char dev[WB_PAR][16];
         for (size_t k = 0; k < m; k++) {
-            snprintf(dev[k], sizeof(dev[k]), "wbp%zu", k);
+            snprintf(dev[k], sizeof(dev[k]), "wp%06x%02x", (unsigned)getpid()&0xffffff, (unsigned)k);
             up[k] = dev_up(s, dev[k], ips[b + k], ports[b + k], 0, 5) == 0;
             made_total += (size_t)up[k];
             ok[b + k] = 0;
@@ -453,9 +454,9 @@ int wb_scan_run(struct wb_scan *s) {
     for (int pass = 1; pass >= 0; pass--)
         for (size_t i = 0; i < cn; i++) if (alive[i] == pass) order[order_n++] = i;
 
-    const char *dev = "wbv0";
+    char dev[16];snprintf(dev,sizeof dev,"wv%06x",(unsigned)getpid()&0xffffff);
     char meta_addr[64] = "";
-    {
+    if (!s->over) { /* avoid unmarked system DNS when a probe requires an underlay */
         struct addrinfo h = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *r = NULL;
         if (getaddrinfo("speed.cloudflare.com", "443", &h, &r) == 0 && r) {
             inet_ntop(AF_INET, &((struct sockaddr_in *)r->ai_addr)->sin_addr, meta_addr, sizeof(meta_addr));
@@ -476,7 +477,7 @@ int wb_scan_run(struct wb_scan *s) {
         struct wb_pt p;
         memset(&p, 0, sizeof(p));
         snprintf(p.ip, sizeof(p.ip), "%s", ip);
-        p.port = p0;
+        p.port = p0; p.loss=p.rtt=-1;
         int lr = link_try(s, dev, ip, p0);
         if (lr < 0) break;                       /* устройство не создаётся — дальше то же */
         if (lr > 0) {
@@ -486,14 +487,14 @@ int wb_scan_run(struct wb_scan *s) {
                 for (size_t k = 0; k < pn && !alt; k++)
                     if (ports[k] != p0 && link_try(s, dev, ip, ports[k]) == 0) alt = ports[k];
             }
-            if (!alt) { LOG("%s:%u — рукопожатия нет\n", ip, p0); continue; }
+            if (!alt) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — рукопожатия нет\n", ip, p0); continue; }
             LOG("%s:%u — рукопожатия нет, через порт %u есть\n", ip, p0, alt);
             p.port = alt;
         }
         int j = judge(s, dev, meta_addr, &p);
-        if (j == J_SILENT) { LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
+        if (j == J_SILENT) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
         if (j == J_TORN) {
-            s->torn++;
+            s->torn++;if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE);
             LOG("%s:%u — трафик пошёл и оборвался: так DPI рвёт туннель\n", ip, p.port);
             if (s->torn >= WB_TORN_GIVEUP && !s->out_n) break;
             continue;
@@ -508,7 +509,7 @@ int wb_scan_run(struct wb_scan *s) {
         LOG("%s:%u — потери %d%%, %d мс, колония %s%s%s%s, сайты видят %s%s\n", ip, p.port, p.loss, p.rtt,
             p.colo, p.city[0] ? " (" : "", p.city, p.city[0] ? ")" : "", p.seen[0] ? p.seen : "?",
             p.warp ? "" : ", а WARP выключен (warp=off)");
-        if (!country_ok(s, &p)) { s->rufilt++; continue; }
+        if (!country_ok(s, &p)) { s->rufilt++; if(s->diagnostic)s->diagnostic(s->arg,&p,WB_REJECTED); continue; }
         p.cls = busy_colo(s, p.colo) ? WB_SAME : WB_GOOD;
         out_add(s, &p);
         if (p.cls == WB_GOOD) good++;

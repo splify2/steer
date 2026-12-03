@@ -164,10 +164,10 @@ def setup():
     pin = base64.b64encode(
         capture("openssl", "pkey", "-in", "leaf.key", "-pubout", "-outform", "DER")
     ).decode()
-    for i in [1, 2]:
+    for i in [1, 2, 98] if mode == "awg" else [1, 2]:
         addr = "172.16.0." + str(i + 1)
         Path("country-" + addr).write_text("DE")
-        port = str(24420 + i)
+        port = str(2408 if i == 98 else 24420 + i)
         dev = "p" + str(i)
         client = capture("wg", "genkey")
         server = capture("wg", "genkey")
@@ -198,10 +198,35 @@ def setup():
             )
             net("peer", "link", "set", dev, "up")
             net("peer", "route", "add", addr + "/32", "dev", dev)
+            if i == 98:
+                # Local addresses on the peer with no default route. Enough distinct
+                # pairs for the production AWG scan to finish on eligible peers.
+                for prefix in (
+                    "162.159.192",
+                    "162.159.193",
+                    "162.159.195",
+                    "188.114.96",
+                    "188.114.97",
+                    "188.114.98",
+                    "188.114.99",
+                    "8.34.70",
+                ):
+                    net("peer", "addr", "add", prefix + ".1/32", "dev", "lo")
+                (reg / "cf-scan.reg").write_text(data)
+                continue
             (reg / f"cf-{i}.conf").write_text(
                 f"[Interface]\nPrivateKey = {client.decode().strip()}\nAddress = {addr}/32\nMTU = 1280\n[Peer]\nPublicKey = {pub}\nEndpoint = 192.0.2.2:{port}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 5\n"
             )
         (reg / f"cf-{i}.reg").write_text(data)
+    if mode == "masque":
+        fixture = (reg / "cf-1.reg").read_text().splitlines()
+        keys = dict(line.split("=", 1) for line in fixture)
+        keys.update(
+            priv=base64.b64encode(secrets.token_bytes(32)).decode(),
+            mq_priv=base64.b64encode(secrets.token_bytes(32)).decode(),
+            v4="172.16.0.99",
+        )
+        (reg / "cf-scan.reg").write_text("".join(f"{k}={v}\n" for k, v in keys.items()))
     (etc / "targets").write_text(target + "/32\n")
 
 
@@ -309,6 +334,34 @@ def check():
     with flow() as old:
         try:
             assert echo(old) == "172.16.0.2 ping"
+            rid = secrets.token_hex(16)
+            b = json.dumps(
+                dict(action="scan", request_id=rid, config_rev=first["config_rev"], member=2)
+            ).encode()
+
+            def enqueue_scan():
+                j = json.loads(wire(sock, f"warp-action cf {len(b)}", b)["stdout"])
+                if j.get("error", {}).get("code") == "busy":
+                    return None
+                assert j.get("job_id") == rid, j
+                return j
+
+            wait("scan accepted", enqueue_scan)
+
+            def complete():
+                assert echo(old) == "172.16.0.2 ping"
+                j = json.loads(wire(sock, "warp-job cf " + rid)["stdout"])
+                return j if j["state"] not in ("running", "queued") else None
+
+            j = wait("scan terminal", complete, 315)
+            assert lookup() == ids and j["scan"], j
+            if mode == "awg":
+                assert j["state"] == "succeeded" and j["scan"]["points"][0]["candidate_id"], j
+            else:
+                # CONNECT/echo can measure RTT but not country in enforce mode.
+                assert j["results"][0]["error"]["code"] == "no_candidate" and any(
+                    p["rtt_ms"] is not None and p["candidate_id"] is None for p in j["scan"]["points"]
+                ), j
             data = spec([2, 1])
             ack = wire(sock, f"apply {len(data)}", data)
             assert ack.get("applied"), ack

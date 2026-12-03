@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Geo(BaseHTTPRequestHandler):
     def do_GET(self):
         ip = self.client_address[0]
-        if ip not in ("172.16.0.2", "172.16.0.3"):
+        if ip not in ("172.16.0.2", "172.16.0.3", "172.16.0.99"):
             self.send_error(403)
             return
         cc = Path("country-" + ip).read_text().strip()
@@ -41,7 +41,7 @@ class Echo(socketserver.StreamRequestHandler):
             self.wfile.write(self.client_address[0].encode() + b" " + line)
 
 
-async def masque(probe_only=False):
+async def masque(probe_only=False, scan_probe=False):
     from aioquic.asyncio import QuicConnectionProtocol, serve
     from aioquic.h3.connection import H3Connection
     from aioquic.h3.events import DatagramReceived, HeadersReceived
@@ -84,6 +84,9 @@ async def masque(probe_only=False):
                         # Echo inside QUIC only. No raw socket, routes, or traffic to the inner address.
                         if len(ip) < 28 or ip[9] != 1 or ip[20] != 8:
                             continue
+                        if scan_probe:
+                            with open("probe-sources", "a") as f:
+                                print(socket.inet_ntoa(ip[12:16]), file=f)
                         pkt = bytearray(ip)
                         pkt[12:16], pkt[16:20] = ip[16:20], ip[12:16]
                         pkt[20] = 0
@@ -114,9 +117,12 @@ async def masque(probe_only=False):
     config.load_cert_chain("leaf.pem", "leaf.key")
     servers = [
         await serve(
-            "127.0.0.1" if probe_only else "192.0.2.2", p, configuration=config, create_protocol=Tunnel
+            "127.66.0.10" if scan_probe else "127.0.0.1" if probe_only else "192.0.2.2",
+            p,
+            configuration=config,
+            create_protocol=Tunnel,
         )
-        for p in ((0,) if probe_only else (443, 500))
+        for p in ((8443,) if scan_probe else (0,) if probe_only else (443, 500))
     ]
     if probe_only:
         print(servers[0]._transport.get_extra_info("sockname")[1], flush=True)
@@ -124,8 +130,8 @@ async def masque(probe_only=False):
     await asyncio.Event().wait()
 
 
-if __name__ == "__main__" and sys.argv[1] == "probe":
-    asyncio.run(masque(True))
+if __name__ == "__main__" and sys.argv[1] in ("probe", "scan-probe"):
+    asyncio.run(masque(True, sys.argv[1] == "scan-probe"))
 elif __name__ == "__main__":
     http = ThreadingHTTPServer(("1.1.1.1", 443), Geo)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -1188,3 +1188,14 @@ $(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c
 warp-registration-test: $(BUILD)/warpregistration
 	python3 -B tests/warpregistration.py $<
 test: warp-registration-test
+$(BUILD)/warpcandidates: tests/warpcandidates.c src/proto/warp/wbcandidate.c src/proto/warp/wbcandidate.h src/lib/jsonw.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-candidate-test
+warp-candidate-test: $(BUILD)/warpcandidates
+	$<
+test: warp-candidate-test
+
+.PHONY: warp-scan-owner-test
+warp-scan-owner-test:
+	python3 -B tests/warp-scan-owner.py "$(PKG)"

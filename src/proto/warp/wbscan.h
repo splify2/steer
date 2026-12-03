@@ -51,6 +51,8 @@ struct wb_scan {
     /* итог */
     struct wb_pt *out;              /* найденные, по порядку пригодности */
     size_t out_n, out_cap;
+    void (*diagnostic)(void *,const struct wb_pt *,int);
+    void *arg;
     int torn;                       /* сколько точек оборвали трафик (DPI) */
     int rufilt;                     /* сколько отсеяно фильтром стран */
     struct wb_pt also;              /* also_ip той же мерой (also_ok — HTTPS идёт) */
