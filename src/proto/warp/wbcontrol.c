@@ -85,6 +85,8 @@ struct history {
 static int receipt_dir(const struct pkj *ctx, int create);
 static int read_history(int dir, const char *out, struct history events[HISTORY_MAX]);
 static void active_id(int dir, const char *out, char id[33]);
+#define WB_BASE_ACTIONS "[\"repair_reset\",\"scan\"]"
+#define WB_WATCH_ACTIONS "[\"repair_reset\",\"scan\",\"apply_candidate\",\"unpin\",\"repick\",\"restart\",\"rotate\"]"
 static int status(const struct pkj *ctx) {
     const char *e = str(ctx, "error");
     if (e && strcmp(e, "not_applied")) return err(e);
@@ -155,7 +157,14 @@ static int status(const struct pkj *ctx) {
             printf(",\"port\":%ld}", num(r, "port", 0));
         } else
             fputs("null", stdout);
-        fputs(",\"pin\":null,\"geo\":{\"colo\":", stdout);
+        fputs(",\"pin\":", stdout);
+        if (num(r, "pin_since", 0) > 0 && str(r, "ip")) {
+            fputs("{\"endpoint\":{\"ip\":", stdout);
+            js(str(r, "ip"));
+            printf(",\"port\":%ld},\"since\":%ld}", num(r, "port", 0), num(r, "pin_since", 0));
+        } else
+            fputs("null", stdout);
+        fputs(",\"geo\":{\"colo\":", stdout);
         js(geo ? str(geo, "colo") : str(r, "colo"));
         string_field(geo, "colo_country");
         fputs(",\"seen_country\":", stdout);
@@ -178,7 +187,8 @@ static int status(const struct pkj *ctx) {
         counter(metrics, awg, "tx_bytes", "tx");
         fputs("},\"generation\":", stdout);
         jnum(pkj_get(r, "generation"));
-        printf(",\"capabilities\":%s}", r ? "[\"repair_reset\",\"scan\"]" : "[]");
+        printf(",\"capabilities\":%s}",
+               r ? (pkj_get(ctx, "watch") && pkj_get(ctx, "watch")->b ? WB_WATCH_ACTIONS : WB_BASE_ACTIONS) : "[]");
     }
     fputs("],\"selected\":", stdout);
     slotprint(selected);
@@ -203,20 +213,58 @@ static int status(const struct pkj *ctx) {
     js(*active ? active : NULL);
     fputs(",\"repair\":{\"mode\":", stdout);
     js(e ? NULL : mode);
-    fputs(",\"last_check_at\":null,\"max_attempts\":null,\"members\":[", stdout);
+    long check = 0;
+    for (size_t i = 0; i < pkj_len(reports); i++) {
+        long v = num(pkj_get(reports->v[i], "metrics"), "last_probe_at", 0);
+        if (v > check)
+            check = v;
+    }
+    fputs(",\"last_check_at\":", stdout);
+    if (check)
+        printf("%ld", check);
+    else
+        fputs("null", stdout);
+    fputs(",\"max_attempts\":", stdout);
+    if (!strcmp(mode, "scheduled"))
+        printf("%ld", num(pkj_get(keys, "repair"), "max_attempts", 4));
+    else
+        fputs("null", stdout);
+    fputs(",\"members\":[", stdout);
     for (size_t i = 0; i < pkj_len(ms); i++) {
-        printf("%s{\"member\":%zu,\"dead_since\":null,\"attempts\":null,\"next_attempt_at\":null,\"state\":",
-               i ? "," : "", i + 1);
-        js(!strcmp(mode, "off") ? "off" : "idle");
-        fputs(",\"reason\":null,\"last_result\":null}", stdout);
+        const struct pkj *r = row(reports, str(ms->v[i], "out")), *fix = pkj_get(r, "fix");
+        printf("%s{\"member\":%zu", i ? "," : "", i + 1);
+        const char *const nums[] = {"dead_since", "attempts", "next_attempt_at"};
+        for (int k = 0; k < 3; k++) {
+            printf(",\"%s\":", nums[k]);
+            jnum(pkj_get(fix, nums[k]));
+        }
+        fputs(",\"state\":", stdout);
+        js(str(fix, "state") ?: (!strcmp(mode, "off") ? "off" : "idle"));
+        string_field(fix, "reason");
+        string_field(fix, "last_result");
+        fputc('}', stdout);
     }
     fputs("],\"events\":[", stdout);
-    for (int i = 0; i < n && i < 5; i++) {
-        printf("%s{\"at\":%lld,\"member\":", i ? "," : "", events[i].at);
-        slotprint(events[i].member);
-        printf(",\"code\":\"%s\",\"args\":{\"job_id\":\"%s\"}}", events[i].done ? "repair_reset" : "interrupted",
-               events[i].id);
-    }
+    const struct pkj *log = pkj_get(state, "fix_events");
+    if (pkj_len(log)) {
+        for (size_t i = 0; i < pkj_len(log) && i < 5; i++) {
+            if (i)
+                putchar(',');
+            const struct pkj *event = log->v[i];
+            fputs("{\"at\":", stdout);
+            jnum(pkj_get(event, "at"));
+            fputs(",\"member\":", stdout);
+            jnum(pkj_get(event, "member"));
+            string_field(event, "code");
+            fputs(",\"args\":{}}", stdout);
+        }
+    } else
+        for (int i = 0; i < n && i < 5; i++) {
+            printf("%s{\"at\":%lld,\"member\":", i ? "," : "", events[i].at);
+            slotprint(events[i].member);
+            printf(",\"code\":\"%s\",\"args\":{\"job_id\":\"%s\"}}", events[i].done ? "repair_reset" : "interrupted",
+                   events[i].id);
+        }
     puts("]}}");
     pkj_free(parsed);
     return 0;
@@ -227,7 +275,8 @@ static int status(const struct pkj *ctx) {
  * Only one short commit under the daemon queue. A writer's crash releases the
  * directory flock; a remaining intent then means interrupted, never replay. */
 struct receipt {
-    char rev[33], result[257];
+    char rev[33], result[257], candidate[33];
+    int flags;
     long long created, finished;
     int member, n, state, act;
 };
@@ -292,13 +341,14 @@ static int save(int dir, const char *name, const struct receipt *r) {
     unlinkat(dir, ".next", 0);
     int fd = openat(dir, ".next", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
-    int ok = dprintf(fd, "%d %s %lld %lld %d %d %d %s\n",r->act+1, r->rev, r->created, r->finished, r->member, r->n, r->state,
-                     r->result) > 0 &&
+    int ok = dprintf(fd, "%d %s %lld %lld %d %d %d %s %d %s\n", r->act + 1, r->rev, r->created, r->finished, r->member,
+                     r->n, r->state, r->result, r->flags, *r->candidate ? r->candidate : "-") > 0 &&
              !fsync(fd);
     if (close(fd) || !ok || renameat(dir, ".next", dir, name) || fsync(dir)) return -1;
     return 0;
 }
 static int load(int dir, const char *name, struct receipt *r) {
+    memset(r, 0, sizeof *r);
     int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
     struct stat s;
@@ -313,12 +363,15 @@ static int load(int dir, const char *name, struct receipt *r) {
     }
     char extra;
     int version=0;
-    int n = fscanf(f, "%d %32s %lld %lld %d %d %d %256s %c", &version,r->rev, &r->created, &r->finished, &r->member, &r->n,
-                   &r->state, r->result, &extra);
+    int n = fscanf(f, "%d %32s %lld %lld %d %d %d %256s %d %32s %c", &version, r->rev, &r->created, &r->finished,
+                   &r->member, &r->n, &r->state, r->result, &r->flags, r->candidate, &extra);
+    if (!strcmp(r->candidate, "-"))
+        r->candidate[0] = 0;
     fclose(f);
     r->act=version-1;
-    return n == 8 && (r->act==WB_RESET || r->act==WB_SCAN || r->act==WB_RESTART) && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
-                   r->state >= 0 && r->state <= INTERRUPTED && strlen(r->result) == (size_t)r->n &&
+    return (n == 10 || (n == 8 && (r->act == WB_RESET || r->act == WB_SCAN || r->act == WB_RESTART))) && r->act >= 0 &&
+                   r->act <= WB_ROTATE && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 &&
+                   r->member <= r->n && r->state >= 0 && r->state <= INTERRUPTED && strlen(r->result) == (size_t)r->n &&
                    strspn(r->result, "-01") == strlen(r->result)
                ? 1
                : -1;
@@ -472,6 +525,79 @@ end:
     close(fd);
     return rc;
 }
+/* Completed rows are durable and contain only public results. Retrieve the
+ * current phase independently: a missing/old phase can never complete a row. */
+static int progress(int dir, const char *file, const char *id, const struct receipt *r, int live) {
+    char path[112], phase[16] = "prepare", why[100];
+    int slot = r->member;
+    long long at = r->created;
+    snprintf(path, sizeof path, ":phase-%s", file);
+    int fd = openat(dir, path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[81] = {0};
+    struct stat st;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
+             st.st_size > 0 && st.st_size < 80 && read(fd, buf, st.st_size) == st.st_size;
+    close(fd);
+    if (!ok || sscanf(buf, "%d %15[a-z] %lld", &slot, phase, &at) != 3 || slot < 1 || slot > r->n)
+        return -1;
+    snprintf(path, sizeof path, ":rows-%s", file);
+    fd = openat(dir, path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    char *raw = NULL;
+    struct pkj *rows = NULL;
+    if (fd >= 0) {
+        ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
+             st.st_size >= 2 && st.st_size <= 262144 && (raw = malloc(st.st_size + 1)) &&
+             read(fd, raw, st.st_size) == st.st_size;
+        close(fd);
+        if (!ok || !(rows = pkj_parse(raw, st.st_size, why, sizeof why)) || rows->t != PKJ_ARR) {
+            free(raw);
+            pkj_free(rows);
+            return -1;
+        }
+        raw[st.st_size - 1] = 0;
+    }
+    int seen[256] = {0}, good = 0;
+    for (size_t i = 0; i < pkj_len(rows); i++) {
+        long k = num(rows->v[i], "member", 0);
+        if (k < 1 || k > r->n || seen[k]++) {
+            free(raw);
+            pkj_free(rows);
+            return -1;
+        }
+        const char *v = str(rows->v[i], "state");
+        good += v && (!strcmp(v, "changed") || !strcmp(v, "unchanged"));
+    }
+    printf("{\"schema\":1,\"ok\":true,\"action\":\"%s\",\"job_id\":\"%s\",\"config_rev\":\"%s\",\"created_at\":%lld,"
+           "\"updated_at\":%lld,\"finished_at\":",
+           wb_action_name(r->act), id, r->rev, r->created, at);
+    if (live)
+        fputs("null", stdout);
+    else
+        printf("%lld", at);
+    printf(",\"state\":\"%s\",\"phase\":\"%s\",\"scan\":null,\"results\":[",
+           live   ? "running"
+           : good ? "partial"
+                  : "failed",
+           live ? phase : "done");
+    int comma = !!pkj_len(rows);
+    if (comma)
+        fputs(raw + 1, stdout);
+    for (int k = 1; k <= r->n; k++)
+        if (!seen[k] && (!r->member || r->member == k)) {
+            printf("%s{\"member\":%d,\"state\":\"%s\",\"old_endpoint\":null,\"new_endpoint\":null,\"old_preserved\":"
+                   "null,\"error\":%s}",
+                   comma ? "," : "", k, live ? (k == slot ? "running" : "pending") : (k == slot ? "failed" : "skipped"),
+                   live ? "null"
+                        : "{\"code\":\"interrupted\",\"message\":\"interrupted\",\"args\":{},\"retry_after_s\":null}");
+            comma = 1;
+        }
+    puts("]}");
+    free(raw);
+    pkj_free(rows);
+    return 1;
+}
 static struct pkj *request(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -488,6 +614,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     if (!outname(out) || strcmp(out, str(ctx, "out") ?: "") || !hexid(id, 32))
         return err("invalid_argument");
     int member = 0;
+    int action = -1, flags = 0;
+    const char *candidate = "";
     long slot = num(req, "member", -1);
     if (!read_job) {
         if (!hexid(rev, 32) || !act || (!str(req, "member") && (slot < 1 || slot > 255)) ||
@@ -497,7 +625,36 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         for (size_t i = 0; i < req->n; i++)
             for (size_t j = 0; j < i; j++)
                 if (!strcmp(req->k[i], req->k[j])) return err("invalid_argument");
-        if (req->n != 4) return err("invalid_argument");
+        size_t fields = 4;
+        int v;
+        for (int k = 0; k <= WB_ROTATE; k++)
+            if (!strcmp(act, wb_action_name(k)))
+                action = k;
+        if (action == WB_APPLY) {
+            candidate = str(req, "candidate_id");
+            if (!hexid(candidate, 32) || pkj_bool(pkj_get(req, "pin"), &v))
+                return err("invalid_argument");
+            if (v)
+                flags |= WB_PIN_REQUEST;
+            fields += 2;
+        }
+        if (action == WB_REPICK) {
+            const char *strategy = str(req, "strategy");
+            if (!strategy || (strcmp(strategy, "repair") && strcmp(strategy, "improve")))
+                return err("invalid_argument");
+            if (!strcmp(strategy, "improve"))
+                flags |= WB_IMPROVE;
+            fields++;
+        }
+        if ((action == WB_REPICK || action == WB_ROTATE) && pkj_get(req, "allow_unpin")) {
+            if (pkj_bool(pkj_get(req, "allow_unpin"), &v))
+                return err("invalid_argument");
+            if (v)
+                flags |= WB_ALLOW_UNPIN;
+            fields++;
+        }
+        if (req->n != fields)
+            return err("invalid_argument");
     }
     int count = (int)pkj_len(pkj_get(ctx, "members"));
     const char *reject = str(ctx, "error");
@@ -506,10 +663,12 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             reject = "stale_revision";
         else if (member > count || count < 1 || count > 255)
             reject = "invalid_argument";
-        else if (!strcmp(act,"scan") && !member) reject="invalid_argument";
-        else if (strcmp(act, "repair_reset") && strcmp(act,"scan") && strcmp(act,"restart"))
+        else if ((action == WB_SCAN || action == WB_APPLY || action == WB_UNPIN) && !member)
+            reject = "invalid_argument";
+        else if (action < 0)
             reject = "not_supported";
-        else if(!strcmp(act,"restart") && (!pkj_get(ctx,"watch") || !pkj_get(ctx,"watch")->b))reject="not_supported";
+        else if (action > WB_SCAN && (!pkj_get(ctx, "watch") || !pkj_get(ctx, "watch")->b))
+            reject = "not_supported";
         else if (num(ctx, "owner_fd", -1) < 0 || num(ctx, "lease_fd", -1) < 0)
             reject = "helper_unavailable";
     }
@@ -531,12 +690,23 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     if (old < 0) goto end;
     if (old && now - r.created >= DAY) old = 0;
     if (old) {
-        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, wb_action_name(r.act)) || r.member != member)) {
+        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, wb_action_name(r.act)) || r.member != member ||
+                          r.flags != flags || strcmp(r.candidate, candidate))) {
             failure = "idempotency_conflict";
             goto end;
         }
         char live[33]="";active_id(dir,out,live);
-        if(r.act!=WB_RESET) {int got=report(dir,file,id,&r);if(got<0)goto end;if(got){rc=0;goto leave;}}
+        if (r.act != WB_RESET) {
+            int got = report(dir, file, id, &r);
+            if (!got)
+                got = progress(dir, file, id, &r, !strcmp(live, id));
+            if (got < 0)
+                goto end;
+            if (got) {
+                rc = 0;
+                goto leave;
+            }
+        }
         if (exclusive && r.state == QUEUED && strcmp(live,id)) {
             r.state = INTERRUPTED;
             r.finished = now;
@@ -587,6 +757,21 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         }
         if (now - item.created >= DAY) {
             char detail[300];
+            const char *side[] = {":phase-", ":rows-"};
+            for (size_t k = 0; k < 2; k++) {
+                snprintf(detail, sizeof detail, "%s%s", side[k], ent->d_name);
+                if (unlinkat(dir, detail, 0) && errno != ENOENT) {
+                    ids = -1;
+                    break;
+                }
+                snprintf(detail, sizeof detail, "%s%s.tmp", side[k], ent->d_name);
+                if (unlinkat(dir, detail, 0) && errno != ENOENT) {
+                    ids = -1;
+                    break;
+                }
+            }
+            if (ids < 0)
+                break;
             snprintf(detail, sizeof detail, ":result-%s", ent->d_name);
             if ((unlinkat(dir, detail, 0) && errno != ENOENT) || unlinkat(dir, ent->d_name, 0)) {
                 ids = -1;
@@ -610,7 +795,9 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     r.finished = 0;
     memset(r.result, '-', count);
     r.result[count] = 0;
-    r.act = !strcmp(act, "scan") ? WB_SCAN : !strcmp(act,"restart")?WB_RESTART:WB_RESET;
+    r.act = action;
+    r.flags = flags;
+    strcpy(r.candidate, candidate);
     char marker[64] = ".active";
     if (r.act)
         snprintf(marker, sizeof marker, ".work-%s", out);
@@ -619,6 +806,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         goto end;
     if (r.act != WB_RESET) {
         struct wb_work work = {.t = {.act = r.act, .slot = member, .n = count}, .dir = dir, .active = active};
+        work.t.flags = flags;
+        strcpy(work.t.candidate, candidate);
         work.t.selected=slotof(pkj_get(ctx,"members"),str(ctx,"selected"));
         strcpy(work.t.id, id);
         strcpy(work.t.rev, rev);
@@ -635,7 +824,14 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         rc=job(id,&r,1);goto leave;
     }
     unsigned char changed[256] = {0};
-    r.state = wb_owner_request((int)owner, (int)num(ctx, "lease_fd", -1), member, changed) ? INTERRUPTED : DONE;
+    int answer = wb_owner_request((int)owner, (int)num(ctx, "lease_fd", -1), member, changed);
+    if (answer == 1) {
+        if (unlinkat(dir, file, 0) || fsync(dir))
+            goto end;
+        failure = "busy";
+        goto end;
+    }
+    r.state = answer ? INTERRUPTED : DONE;
     if (r.state == DONE)
         for (int i = 0; i < count; i++)
             r.result[i] = changed[i + 1] ? '1' : '0';
@@ -664,11 +860,16 @@ int wb_control(const struct pk_args *a) {
     if (!strcmp(a->cmd, "warp-caps")) {
         struct wb_reg_policy p={WB_INTERVAL,WB_DAILY,0};
         if(str(ctx,"router_etc") && wb_read_policy(str(ctx,"router_etc"),&p)) {pkj_free(ctx);return err("io_error");}
-        printf("{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
-             "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
-             "\"managed\"],\"repair_modes\":[\"legacy\",\"off\"],\"actions\":[\"repair_reset\",\"scan\"],\"limits\":{\"count\":"
-             "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180},\"registration_policy\":{\"min_interval_s\":%d,\"router_max_24h\":%d,"
-             "\"member_rotate_min_s\":86400,\"fallback\":\"%s\"}}\n",p.interval,p.daily,p.external?"allow_external_key":"local_key_only");
+        printf(
+            "{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
+            "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
+            "\"managed\"],\"repair_modes\":[\"legacy\",\"off\",\"scheduled\"],\"actions\":" WB_WATCH_ACTIONS
+            ",\"limits\":{\"count\":"
+            "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180,\"candidate_ttl_s\":600,"
+            "\"scan_points\":64,\"all_timeout_s\":900},\"registration_policy\":{\"min_interval_s\":%d,\"router_max_"
+            "24h\":%d,"
+            "\"member_rotate_min_s\":86400,\"fallback\":\"%s\"}}\n",
+            p.interval, p.daily, p.external ? "allow_external_key" : "local_key_only");
     }
     else if (!strcmp(a->cmd, "warp-status"))
         rc = status(ctx);

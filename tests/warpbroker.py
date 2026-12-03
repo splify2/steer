@@ -82,7 +82,7 @@ def main():
             dict(preset, count=2, member_order=[2, 1]),
             preset,
             dict(preset, pick="latency"),
-            dict(preset, repair={"mode":"scheduled","delay_s":1800,"rotate_from":None}),
+            dict(preset, repair={"mode": "scheduled", "delay_s": 1800, "rotate_from": None}),
         ):
             plan(options, True)
         for options in (

@@ -86,7 +86,21 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     conf = root / "conf" / "warpbox"
     os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
-    assert call("warp-caps")["actions"] == ["repair_reset", "scan"]
+    caps = call("warp-caps")
+    assert caps["actions"] == [
+        "repair_reset",
+        "scan",
+        "apply_candidate",
+        "unpin",
+        "repick",
+        "restart",
+        "rotate",
+    ]
+    assert "scheduled" in caps["repair_modes"] and caps["limits"]["candidate_ttl_s"] == 600
+    assert (
+        call("warp-status", "cf", context=dict(ctx, watch=True))["members"][1]["capabilities"]
+        == caps["actions"]
+    )
     s = call("warp-status", "cf")
     assert s["selected"] == 2 and s["order"] == [2, 1] and not s["in_use"]
     assert s["members"][1]["geo"]["seen_country"] == "DE" and s["members"][0]["metrics"]["rx_bytes"] is None
@@ -134,6 +148,11 @@ with tempfile.TemporaryDirectory() as tmp:
         json.dumps(req).replace("repair_reset", "repair_reset\\u0000x"),
         "x" * 8193,
         dict(req, member=10**100),
+        dict(req, action="apply_candidate", member=1, pin=False),
+        dict(req, action="apply_candidate", member=1, candidate_id="ab" * 16, pin=1),
+        dict(req, action="repick", strategy="fastest"),
+        dict(req, action="restart", allow_unpin=True),
+        dict(req, action="rotate", allow_unpin="true"),
     ]:
         call("warp-action", "cf", body=body, code=2, error="invalid_argument")
     for body, error in [
@@ -181,6 +200,31 @@ with tempfile.TemporaryDirectory() as tmp:
         assert call("warp-status", "cf-backup", context=dict(ctx, out="cf-backup"))["active_job"] == rid
     assert call("warp-job", "cf", rid)["state"] == "failed"
     assert call("warp-status", "cf")["repair"]["events"][0]["code"] == "interrupted"
+    # A worker death after member 1 committed must not erase or repeat it.
+    interrupted = "fe" * 16
+    name = "cf@" + interrupted
+    now = int(time.time())
+    done = {"member": 1, "state": "changed", "old_preserved": False, "error": None}
+    for prefix, text in [
+        ("", f"7 {rev} {now} 0 0 2 0 -- 0 -\n"),
+        (":phase-", f"2 verify {now}\n"),
+        (":rows-", json.dumps([done])),
+    ]:
+        path = directory / (prefix + name)
+        path.write_text(text)
+        path.chmod(0o600)
+    with (directory / ".work-cf").open("w") as marker:
+        marker.write(name)
+        marker.flush()
+        os.fchmod(marker.fileno(), 0o600)
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        live = call("warp-job", "cf", interrupted)
+        assert live["state"] == "running" and live["phase"] == "verify" and live["results"][0] == done, live
+    partial = call("warp-job", "cf", interrupted)
+    assert partial["state"] == "partial" and partial["results"][0] == done
+    assert partial["results"][1]["error"]["code"] == "interrupted"
+    for prefix in ["", ":phase-", ":rows-"]:
+        (directory / (prefix + name)).unlink()
     for i in range(24):
         action(dict(req, request_id=f"{i+10:032x}"))
     assert len(call("warp-status", "cf")["repair"]["events"]) == 5

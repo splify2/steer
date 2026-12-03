@@ -157,6 +157,16 @@ with tempfile.TemporaryDirectory() as tmp:
                                 if i:
                                     assert first != point["candidate_id"]
                                 first = point["candidate_id"]
+                            assert (
+                                submit("apply_candidate", candidate_id="f" * 32, pin=True)["results"][0][
+                                    "error"
+                                ]["code"]
+                                == "stale_candidate"
+                            )
+                            req = json.loads(Path("req").read_text())
+                            req["pin"] = False
+                            Path("req").write_text(json.dumps(req))
+                            assert call("warp-action", "req")["error"]["code"] == "idempotency_conflict"
                             assert set(Path("probe-sources").read_text().split()) == {"172.16.0.99"}
                             assert scan.read_bytes() == before
                             # Misfiled credential from another retired slot: reject before sending a packet.
