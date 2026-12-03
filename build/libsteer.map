@@ -224,6 +224,7 @@ LIBSTEER_1 {
     spec_prepare_report;
     spec_print_v2;
     spec_print_v2_json;
+    spec_source_json;
     srs_clause;
     srs_clause_n;
     srs_open;

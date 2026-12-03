@@ -291,8 +291,12 @@ int main(int argc, char **argv) {
     /* Перевод спеки в v2 (docs/spec-v2.md): разбор тем же load_spec, что у всех, и печать модели
      * спекой v2 (src/model/v2print.c). Спеку на диске не трогает. */
     if (!strcmp(cmd, "spec")) {
+        if (!strcmp(arg, "source")) {
+            if (spec_source_json(stdout, spec, &cfg, &e) < 0) err_die(&e);
+            return fflush(stdout) == 0 ? 0 : 1;
+        }
         if (strcmp(arg, "convert") != 0)
-            die("steer spec понимает только convert, а не «%s»", arg);
+            die("steer spec понимает convert и source, а не «%s»", arg);
         /* Спека человека, не подготовленная: выходы, заведённые хуками плагинов, в ней не печатаются. */
         if (load_spec_mode(spec, &cfg, &e, LOAD_HUMAN) < 0) err_die(&e);
         if ((a.json ? spec_print_v2_json(stdout, &cfg, &e) : spec_print_v2(stdout, &cfg, &e)) < 0)

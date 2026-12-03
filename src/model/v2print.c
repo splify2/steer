@@ -653,7 +653,14 @@ static void json_qstr(FILE *f, const char *s) {
         else if (*p == '\n') fputs("\\n", f);
         else if (*p == '\t') fputs("\\t", f);
         else if (*p == '\r') fputs("\\r", f);
-        else if (*p < 0x20) fprintf(f, "\\u%04x", *p);
+        else if (*p < 0x20 || *p == 0x7f) fprintf(f, "\\u%04x", *p);
+        /* libyaml не принимает сырые C1 и U+FFFE/FFFF, а NEL/LS/PS считает переносами. */
+        else if (*p == 0xc2 && p[1] >= 0x80 && p[1] < 0xa0) fprintf(f, "\\u%04x", *++p);
+        else if (*p == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9)) {
+            fputs(p[2] == 0xa8 ? "\\u2028" : "\\u2029", f); p += 2;
+        } else if (*p == 0xef && p[1] == 0xbf && (p[2] == 0xbe || p[2] == 0xbf)) {
+            fputs(p[2] == 0xbe ? "\\ufffe" : "\\uffff", f); p += 2;
+        }
         else fputc(*p, f);
     }
     fputc('"', f);
@@ -676,7 +683,37 @@ static int json_plain_number(const char *s) {
     return 1;
 }
 
-static void json_node(FILE *f, const struct ynode *n) {
+/* Десятичный скаляр YAML в грамматике JSON. Не пропускаем через long/double:
+ * длинная мантисса, целое и показатель степени должны дойти до редактора без округления. */
+static int source_number(FILE *f, const char *s, int keep_spelling) {
+    const char *whole = s + (*s == '+' || *s == '-');
+    const char *dot = whole + strspn(whole, "0123456789");
+    const char *frac = dot + (*dot == '.');
+    const char *exp = frac + strspn(frac, "0123456789");
+    if (whole == dot && frac == exp) return 0;
+    if (*exp) {
+        if (*exp != 'e' && *exp != 'E') return 0;
+        const char *digits = exp + 1 + (exp[1] == '+' || exp[1] == '-');
+        if (!*digits || digits[strspn(digits, "0123456789")]) return 0;
+    }
+    /* Уже JSON-число — сохраняем тип даже в поле, где v2 принимает также текст.
+     * Но если запись придётся изменить, то для текста (имени, пути) это другое значение. */
+    if (keep_spelling && (*s == '+' || dot == whole || (*whole == '0' && dot - whole > 1) ||
+                          (frac != dot && exp == frac))) return 0;
+    if (*s == '-') fputc('-', f);
+    while (whole < dot && *whole == '0') whole++;
+    if (whole == dot) fputc('0', f);
+    else fwrite(whole, 1, (size_t)(dot - whole), f);
+    if (frac != dot) {
+        fputc('.', f);
+        if (frac == exp) fputc('0', f);
+        else fwrite(frac, 1, (size_t)(exp - frac), f);
+    }
+    fputs(exp, f);
+    return 1;
+}
+
+static void json_node(FILE *f, const struct ynode *n, int source) {
     if (!n) { fputs("null", f); return; }
     if (n->kind == YN_MAP) {
         fputc('{', f);
@@ -684,7 +721,7 @@ static void json_node(FILE *f, const struct ynode *n) {
             if (i) fputc(',', f);
             json_qstr(f, n->items[2 * i]->str);
             fputc(':', f);
-            json_node(f, n->items[2 * i + 1]);
+            json_node(f, n->items[2 * i + 1], source);
         }
         fputc('}', f);
         return;
@@ -693,18 +730,32 @@ static void json_node(FILE *f, const struct ynode *n) {
         fputc('[', f);
         for (size_t i = 0; i < n->len; i++) {
             if (i) fputc(',', f);
-            json_node(f, n->items[i]);
+            json_node(f, n->items[i], source);
         }
         fputc(']', f);
         return;
     }
     const char *s = n->str ? n->str : "";
-    if (n->style == YS_PLAIN && !n->tag) {
+    if (source) {
+        int b;
+        int text = n->text_use && *n->text_use;
+        if (ynode_bool(n, &b) == 0 && (!text || !strcmp(s, b ? "true" : "false"))) {
+            fputs(b ? "true" : "false", f); return;
+        }
+        if (ynode_is_null(n)) { fputs("null", f); return; }
+        if (n->style == YS_PLAIN && source_number(f, s, text)) return;
+    } else if (n->style == YS_PLAIN && !n->tag) {
         if (!strcmp(s, "true") || !strcmp(s, "false")) { fputs(s, f); return; }
         if (!*s || !strcmp(s, "null") || !strcmp(s, "~")) { fputs("null", f); return; }
         if (json_plain_number(s)) { fputs(*s == '+' ? s + 1 : s, f); return; }
     }
     json_qstr(f, s);
+}
+
+int spec_write_source_tree(FILE *f, const struct ynode *root, struct err *e) {
+    json_node(f, root, 1);
+    fputc('\n', f);
+    return ferror(f) ? err_set(e, "не удалось напечатать спеку", NULL) : 0;
 }
 
 int spec_print_v2_json(FILE *f, const struct spec *s, struct err *e) {
@@ -719,7 +770,7 @@ int spec_print_v2_json(FILE *f, const struct spec *s, struct err *e) {
     struct ydoc *d = ydoc_parse_buf(buf, len, "spec", &pe);
     free(buf);
     if (!d) return e ? err_set(e, "печать спеки не разобралась: %s", pe.msg) : -1;
-    json_node(f, ydoc_root(d));
+    json_node(f, ydoc_root(d), 0);
     fputc('\n', f);
     ydoc_free(d);
     return ferror(f) ? (e ? err_set(e, "не удалось напечатать спеку", NULL) : -1) : 0;

@@ -509,6 +509,24 @@ const struct ynode *ynode_get(const struct ynode *map, const char *key) {
     return NULL;
 }
 
+static unsigned char *track_text(struct ynode *n, unsigned char *next) {
+    if (n->kind == YN_SCALAR) {
+        n->text_use = next;
+        *next++ = 0;
+    } else {
+        size_t count = n->kind == YN_MAP ? 2 * n->len : n->len;
+        for (size_t i = 0; i < count; i++) next = track_text(n->items[i], next);
+    }
+    return next;
+}
+
+int ydoc_track_text(struct ydoc *d, struct err *e) {
+    unsigned char *marks = yalloc(d, d->nodes);
+    if (!marks) return err_setc(e, "spec.no_memory", "%s", "не хватило памяти для печати спеки");
+    track_text(d->root, marks);
+    return 0;
+}
+
 int ynode_is_null(const struct ynode *n) {
     if (!n || n->kind != YN_SCALAR || n->style != YS_PLAIN) return 0;
     const char *s = n->str;

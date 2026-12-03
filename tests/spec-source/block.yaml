@@ -1,0 +1,15 @@
+# Порядок разделов, выходов и правил не канонический. lan намеренно отсутствует.
+dns: {mode: realip}
+version: +02
+outputs:
+  spare:
+    kind: warp
+    x-editor: {nested: [42, '42', True, "true", ~, NO], empty: {}}
+  drop: {kind: block}
+lists:
+  local: {domains_file: ./lists/local.dom}
+rules:
+  - {name: "002", enabled: TRUE, to: local, out: drop}
+  - out: drop
+    to: [local]
+    enabled: false

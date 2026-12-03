@@ -1441,7 +1441,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
     if (cs && !scalar_eq(v, cs)) return sch_fail(c, v, path, "schema.need_const", "«%s» — нужно «%s»", v->str, cs->str);
     long lim;
     const struct ynode *l;
-    if ((!strcmp(want, "string")) ) {
+    if (!strcmp(want, "string")) {
+        ynode_note_text(v);
         size_t len = 0;
         for (const char *q = v->str; *q; q++) if (((unsigned char)*q & 0xC0) != 0x80) len++;
         if ((l = ynode_get(sch, "minLength")) && ynode_long(l, &lim) == 0 && (long)len < lim)

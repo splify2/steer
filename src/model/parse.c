@@ -623,7 +623,8 @@ static int spec_defaults(struct spec *s) {
 }
 
 /* Спека v2 из текста: дерево YAML (JSON читается им же) и разбор v2. */
-static int load_v2(const char *buf, size_t n, const char *name, struct spec *s, struct err *e) {
+static int load_v2(const char *buf, size_t n, const char *name, struct spec *s, struct err *e,
+                   FILE *source) {
     struct ydoc *d = ydoc_parse_buf(buf, n, name, e);
     if (!d) return -1;
     const struct ynode *root = ydoc_root(d);
@@ -631,7 +632,9 @@ static int load_v2(const char *buf, size_t n, const char *name, struct spec *s, 
     if (root && root->kind == YN_MAP && !ynode_get(root, "version") && ynode_get(root, "schema"))
         {
             struct err t;
-            err_setc(&t, "spec.v1_in_yaml", "%s", "спека v1 пишется JSON-объектом "
+            if (source) err_setc(&t, "spec.source_needs_v2", "%s",
+                                 "spec source читает только v2; для перевода v1 используйте spec convert");
+            else err_setc(&t, "spec.v1_in_yaml", "%s", "спека v1 пишется JSON-объектом "
                      "({\"schema\": 1, …}); спека YAML — это v2, и начинается она с version: 2");
             rc = ynode_errc(e, d, ynode_get(root, "schema"), &t);
         }
@@ -642,8 +645,9 @@ static int load_v2(const char *buf, size_t n, const char *name, struct spec *s, 
                      "(docs/spec-v2.md); спека v1 — JSON-объект со schema");
             rc = ynode_errc(e, d, root, &t);
         }
-    else
-        rc = spec_parse_v2(d, s, e);
+    else if (source && ydoc_track_text(d, e) < 0) rc = -1;
+    else rc = spec_parse_v2(d, s, e);
+    if (rc == 0 && source) rc = spec_write_source_tree(source, root, e);
     ydoc_free(d);
     return rc;
 }
@@ -677,8 +681,9 @@ int load_spec(const char *path, struct spec *s, struct err *e) {
 /* Текст спеки по пути (с выбором между spec.json и spec.yaml, spec_pick_default) в кучу; "-" — stdin.
  * 0 — прочитан, *buf с нулём в конце, *n — длина; -1 — отказ в e. Тем же читают load_spec_mode и
  * шаг подготовки (plugprep.c): байты, по которым считается ключ, — ровно те, что разбирает ядро. */
-int spec_read_text(const char *path, char **buf, size_t *n, struct err *e) {
-    if (spec_pick_default(&path, e) != 0) return -1;
+static int spec_read_resolved(const char **selected, char **buf, size_t *n, struct err *e) {
+    if (spec_pick_default(selected, e) != 0) return -1;
+    const char *path = *selected;
     FILE *f = strcmp(path, "-") ? fopen(path, "r") : stdin;
     if (!f) return err_set(e, "%s: cannot open", path);
     /* Текст читается в кучу по мере надобности. Потолок — 16 МиБ: столько же,
@@ -703,11 +708,32 @@ int spec_read_text(const char *path, char **buf, size_t *n, struct err *e) {
         if (!got) break;
         len += got;
     }
+    if (ferror(f)) {
+        free(b);
+        if (f != stdin) fclose(f);
+        return err_set(e, "%s: ошибка чтения спеки", path);
+    }
     b[len] = '\0';
     if (f != stdin) fclose(f);
     *buf = b;
     *n = len;
     return 0;
+}
+
+int spec_read_text(const char *path, char **buf, size_t *n, struct err *e) {
+    return spec_read_resolved(&path, buf, n, e);
+}
+
+/* Читаем один снимок: проверяется то самое дерево, которое затем увидит редактор. */
+int spec_source_json(FILE *f, const char *path, struct spec *scratch, struct err *e) {
+    char *buf;
+    size_t n;
+    if (spec_defaults(scratch) != 0) return err_set(e, "%s", "недостаточно памяти для спеки");
+    scratch->load_flags = LOAD_HUMAN;
+    if (spec_read_resolved(&path, &buf, &n, e) != 0) return -1;
+    int rc = load_v2(buf, n, strcmp(path, "-") ? path : "stdin", scratch, e, f);
+    free(buf);
+    return rc;
 }
 
 int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
@@ -718,8 +744,7 @@ int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
     s->load_flags = flags;
     char *buf = NULL;
     size_t n = 0;
-    if (spec_pick_default(&path, e) != 0) return -1;
-    if (spec_read_text(path, &buf, &n, e) != 0) return -1;
+    if (spec_read_resolved(&path, &buf, &n, e) != 0) return -1;
     /* ПОДГОТОВЛЕННАЯ СПЕКА (kinds/plugprep.c, steer-api.md 3.1): если хуки плагинов исполнены над
      * этой спекой и ключ совпал (байты спеки, версии и манифесты плагинов), читается она: выходы
      * видов с разворотом заведены, номера ресурсов выданы. Хуков load_spec не исполняет. Имя и
@@ -788,7 +813,7 @@ static int load_text(char *buf, size_t n, const char *path, struct spec *s, stru
             e->msg[0] = '\0';
         }
     }
-    return load_v2(buf, n, name, s, e);
+    return load_v2(buf, n, name, s, e, NULL);
 }
 
 struct output *out_by_name(const struct spec *sp, const char *n) {

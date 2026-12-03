@@ -228,6 +228,7 @@
 | `spec.url_and_servers` | `1` | {1}: url и servers вместе — это либо сервер (url), либо группа серверов (servers) |
 | `spec.url_rejected` | `1`, `2`, `3` | {1}: «{2}» — {3} |
 | `spec.v1_error` | `1` | {1} (спека формата v1: текст отказа целиком) |
+| `spec.source_needs_v2` | — | `spec source` принимает только v2; для перевода v1 используйте `spec convert` |
 | `spec.v1_in_yaml` | — | спека v1 пишется JSON-объектом ({"schema": 1, …}); спека YAML — это v2, и начинается она с version: 2 |
 | `spec.version_unsupported` | `1` | version {1} не поддерживается (эта сборка понимает 2) |
 | `spec.want_bool` | `1` | {1} — true или false |

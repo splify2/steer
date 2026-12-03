@@ -172,6 +172,7 @@ static int str_of(struct v2 *x, const struct ynode *n, const char *where, const 
     if (!n || n->kind != YN_SCALAR || ynode_is_null(n))
         return fail(x, n, "spec.want_string", "%s — строка, а не %s", where, shape(n));
     if (!n->str[0]) return fail(x, n, "spec.empty_string", "%s: пустая строка", where);
+    ynode_note_text(n);
     *out = n->str;
     return 0;
 }
@@ -220,7 +221,7 @@ static const struct ynode *item(const struct ynode *n, size_t i) {
 
 /* Число элементов перечня константой не ограничено: массивы под них берутся из арены спеки
  * ровно по n_items. */
-static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
+static int check_items(struct v2 *x, const struct ynode *n, const char *where, int text) {
     if (n && n->kind == YN_MAP)
         return fail(x, n, "spec.want_list", "%s — список [a, b] или одно значение, а не отображение", where);
     size_t k = n_items(n);
@@ -229,8 +230,13 @@ static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
         if (it->kind != YN_SCALAR || ynode_is_null(it) || !it->str[0])
             return fail(x, it, "spec.list_item", "%s: элемент — непустая строка, а не %s", where,
                         it->kind == YN_SCALAR && !ynode_is_null(it) ? "пустая строка" : shape(it));
+        if (text) ynode_note_text(it);
     }
     return 0;
+}
+
+static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
+    return check_items(x, n, where, 1);
 }
 
 /* Ключи отображения — только из перечня. Перечень раздела — в таблице ключей (v2keys.c), общей с
@@ -484,7 +490,7 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
         snprintf(w, sizeof(w), "%s.uid", where);
         if (!plat()->local_channels)
             return fail(x, ud, "spec.phone_only_uid", "%s: приложения (uid) — только на телефоне", w);
-        if (items_ok(x, ud, w)) return -1;
+        if (check_items(x, ud, w, 0)) return -1;
         for (size_t i = 0; i < n_items(ud); i++) {
             const struct ynode *it = item(ud, i);
             char one[64];
@@ -624,7 +630,7 @@ static int p_list(struct v2 *x, const struct ynode *key, const struct ynode *val
     }
     if ((n = ynode_get(val, "ports"))) {
         snprintf(w, sizeof(w), "%s.ports", where);
-        if (items_ok(x, n, w)) return -1;
+        if (check_items(x, n, w, 0)) return -1;
         /* Один из оставленных пределов (L4_PORTS_MAX, spec.h): порты размножают адреса списка в
          * составном наборе ядра, поэтому число диапазонов ограничено, и отказ называет причину. */
         if (n_items(n) > L4_PORTS_MAX)
@@ -1062,7 +1068,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             } else {
                 /* weights — число на каждого члена, по порядку members; сколько членов, станет
                  * известно во втором проходе — там и сверяется длина. */
-                if (items_ok(x, v, w)) return -1;
+                if (check_items(x, v, w, 0)) return -1;
                 for (size_t i2 = 0; i2 < n_items(v); i2++)
                     if (long_k(x, item(v, i2), w, v2key_out_find("weights", W_GROUP), &lv)) return -1;
                 x->out_weights[idx] = v;         /* веса ложатся в группу во втором проходе */
