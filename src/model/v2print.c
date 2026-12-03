@@ -263,6 +263,17 @@ static const char *on_fail_name(enum on_fail f) {
 
 static void json_qstr(FILE *f, const char *s);
 
+/* Кавычки существенны: тег "123" остаётся строкой при convert и convert --json. */
+static void ftags(struct flow *w, const char *key, struct tag_list tags) {
+    fk(w,key);
+    fputc('[',w->f);
+    for (size_t i=0; i<tags.n; i++) {
+        if (i) fputs(", ",w->f);
+        json_qstr(w->f,tags.v[i]);
+    }
+    fputc(']',w->f);
+}
+
 /* Узел JSON ключей вида плагина — потоковым YAML: простой скаляр как есть, остальные строки в
  * кавычках (строка «5» не должна стать числом). */
 static void flow_node(FILE *f, const struct ynode *n) {
@@ -323,13 +334,16 @@ static void output_flow(FILE *f, const struct spec *s, const struct output *o, c
     struct flow w = { f, 0 };
     (void)s;
     fputs("{ ", f);
+    if (o->tags.n) ftags(&w, "tags", o->tags);
     if (g) {
         static const char *const PICK[] = { "order", "latency", "manual", "balance" };
         fs(&w, "kind", "group");
         fs(&w, "pick", PICK[g->pick]);
+        if (g->members_tags.n) ftags(&w, "members_tags", g->members_tags);
+        size_t explicit_n = g->members_tags.n ? g->explicit_n : g->members_n;
         fk(&w, "members");
         fputc('[', f);
-        for (size_t i = 0; i < g->members_n; i++) {
+        for (size_t i = 0; i < explicit_n; i++) {
             if (i) fputs(", ", f);
             yq(f, oname_of(oname, g->members[i]));
         }
@@ -352,12 +366,12 @@ static void output_flow(FILE *f, const struct spec *s, const struct output *o, c
         if (g->ccsel.only_n) fseq_s(&w, "only", g->ccsel.only[0], 3, g->ccsel.only_n);
         if (g->ccsel.cc_n) fseq_s(&w, "exclude", g->ccsel.cc[0], 3, g->ccsel.cc_n);
         int weighted = 0;
-        for (size_t i = 0; i < g->members_n; i++)
+        for (size_t i = 0; i < explicit_n; i++)
             if (g->weight[i] > 1) weighted = 1;
         if (g->pick == PICK_BALANCE && weighted) {
             fk(&w, "weights");
             fputc('[', f);
-            for (size_t i = 0; i < g->members_n; i++)
+            for (size_t i = 0; i < explicit_n; i++)
                 fprintf(f, "%s%u", i ? ", " : "", g->weight[i] ? g->weight[i] : 1u);
             fputc(']', f);
         }

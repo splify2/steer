@@ -38,6 +38,7 @@
 #include <arpa/inet.h>
 
 #include "spec.h"
+#include "utf8text.h"
 #include "ynode.h"
 #include "check.h"
 #include "grpurl.h"
@@ -698,6 +699,40 @@ static int cc_list(struct v2 *x, struct spec *s, const struct ynode *v, const ch
     return 0;
 }
 
+static int parse_tags(struct v2 *x, const struct ynode *v, const char *w, struct tag_list *tags) {
+    if (!v || v->kind != YN_SEQ) return fail(x, v, "spec.want_list", "%s — список строк", w);
+    if (items_ok(x, v, w)) return -1;
+    tags->n = v->len;
+    if (tags->n && !(tags->v = spec_alloc(x->s, tags->n * sizeof(*tags->v))))
+        return fail(x,v,"spec.no_memory","%s: недостаточно памяти",w);
+    for (size_t i = 0; i < tags->n; i++) {
+        const struct ynode *it = item(v,i);
+        if (it->style == YS_PLAIN) {
+            int boolean;
+            const char *s = it->str;
+            char *end = NULL;
+            if (strchr("+-0123456789.", *s)) (void)strtod(s, &end);
+            if (!ynode_bool(it, &boolean) || (end && end != s && !*end))
+                return fail(x,it,"spec.list_item","%s: нужен строковый тег; число или true/false возьмите в кавычки",w);
+        }
+        size_t count = 0;
+        for (const unsigned char *p = (const unsigned char *)it->str; *p;) {
+            size_t len = *p < 128 ? 1 : utf8_multibyte(p);
+            if (!len || ++count > 32 || *p < 32 || *p == 127 || (*p == 0xc2 && p[1] < 0xa0))
+                return fail(x,it,"spec.key_rejected","%s: тег — от 1 до 32 знаков без управляющих",w);
+            p += len;
+        }
+        if (!(tags->v[i] = spec_strdup(x->s, it->str))) return fail(x,it,"spec.no_memory","%s: недостаточно памяти",w);
+    }
+    return 0;
+}
+
+static int tags_match(struct tag_list a, struct tag_list b) {
+    for (size_t i = 0; i < a.n; i++)
+        for (size_t j = 0; j < b.n; j++) if (!strcmp(a.v[i], b.v[j])) return 1;
+    return 0;
+}
+
 /* ---- outputs ------------------------------------------------------------------------------ */
 
 static int p_obfs(struct v2 *x, const struct ynode *n, const char *name, struct out_obfs *ob) {
@@ -872,6 +907,10 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         const char *ks = kk->str, *sv;
         snprintf(w, sizeof(w), "%s.%s", where, ks);
         if (!strcmp(ks, "kind")) continue;
+        if (!strcmp(ks, "tags")) {
+            if (parse_tags(x, v, w, &o.tags)) return -1;
+            continue;
+        }
         if (!strcmp(ks, "protocol")) {
             if (!tunnel) return fail(x, kk, "spec.protocol_tunnel_only", "%s: protocol есть только у kind: tunnel", where);
             continue;
@@ -1028,9 +1067,10 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
                 else if (!strcmp(sv, "manual")) o.grp.pick = PICK_MANUAL;
                 else if (!strcmp(sv, "balance")) o.grp.pick = PICK_BALANCE;
                 else return fail(x, v, "spec.pick_bad", "%s: «%s» — нужен order, latency, manual или balance", w, sv);
+            } else if (!strcmp(ks, "members_tags")) {
+                if (parse_tags(x, v, w, &o.grp.members_tags)) return -1;
             } else if (!strcmp(ks, "members")) {
                 if (items_ok(x, v, w)) return -1;
-                if (!n_items(v)) return fail(x, v, "spec.group_no_members", "%s: у группы нет членов", w);
                 x->out_members[idx] = v;
             } else if (!strcmp(ks, "default")) {
                 if (str_of(x, v, w, &sv)) return -1;
@@ -1111,7 +1151,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         return fail(x, x->out_prefix[idx], "spec.prefix_routed_only", "%s: prefix — префикс хоста, он есть только у ipv6: routed",
                     where);
     if (group) {
-        if (!x->out_members[idx]) return fail(x, val, "spec.group_needs_members", "%s: у группы нужен members", where);
+        if (!x->out_members[idx] && !o.grp.members_tags.n) return fail(x, val, "spec.group_needs_members", "%s: у группы нужен members или members_tags", where);
         if (lat_key && o.grp.pick != PICK_LATENCY)
             return fail(x, lat_key, "spec.latency_only", "%s: %s — замер задержки, он есть только у pick: latency", where,
                         lat_key->str);
@@ -1201,7 +1241,11 @@ static int p_outputs_links(struct v2 *x) {
         if (!out_group(o)) continue;
         const struct ynode *mn = x->out_members[i];
         /* Массивы группы (члены, веса, «жив», замеры) — из арены ровно на число членов. */
-        if (group_members_alloc(s, &o->grp, n_items(mn)) != 0)
+        size_t cap = n_items(mn);
+        for (size_t j = 0; o->grp.members_tags.n && j < s->out_n; j++)
+            cap += i != j && tags_match(o->grp.members_tags, s->out[j].tags);
+        if (!cap) return fail(x, x->out_key[i], "spec.group_no_members", "outputs.%s: у группы нет членов после отбора", o->name);
+        if (group_members_alloc(s, &o->grp, cap) != 0)
             return fail(x, mn, "spec.no_memory", "outputs.%s.members: недостаточно памяти для спеки (%zu членов)",
                         o->name, n_items(mn));
         for (size_t k = 0; k < n_items(mn); k++) {
@@ -1215,6 +1259,13 @@ static int p_outputs_links(struct v2 *x) {
                     return fail(x, it, "spec.member_twice", "outputs.%s.members: %s указан дважды", o->name, it->str);
             o->grp.members[o->grp.members_n++] = (unsigned)m;
         }
+        o->grp.explicit_n = o->grp.members_n;
+        for (size_t j = 0; o->grp.members_tags.n && j < s->out_n; j++) {
+            if (i == j || !tags_match(o->grp.members_tags, s->out[j].tags)) continue;
+            size_t k = 0;
+            while (k < o->grp.explicit_n && o->grp.members[k] != j) k++;
+            if (k == o->grp.explicit_n) o->grp.members[o->grp.members_n++] = (unsigned)j;
+        }
         const struct ynode *dn = x->out_default[i];
         if (dn) {
             for (size_t b = 0; b < o->grp.members_n; b++)
@@ -1225,9 +1276,9 @@ static int p_outputs_links(struct v2 *x) {
                 return fail(x, dn, "spec.default_manual_only", "outputs.%s.default: default есть только у pick: manual", o->name);
         }
         const struct ynode *wn = x->out_weights[i];
-        if (wn && n_items(wn) != o->grp.members_n)
+        if (wn && n_items(wn) != o->grp.explicit_n)
             return fail(x, wn, "spec.weights_count", "outputs.%s.weights: весов %zu, а членов %zu — по весу на каждого члена, "
-                        "по порядку members", o->name, n_items(wn), o->grp.members_n);
+                        "по порядку members", o->name, n_items(wn), o->grp.explicit_n);
         for (size_t k = 0; wn && k < n_items(wn); k++) {
             long lv = 0;
             ynode_long(item(wn, k), &lv);        /* значение уже проверено в первом проходе */
@@ -1275,7 +1326,7 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
         for (size_t k = 0; k < o->grp.members_n; k++) {
             const struct output *m = spec_out(s, o->grp.members[k]);
             if (!out_group(m) && !out_has_device(m))
-                return fail(x, item(mn, k), "spec.member_no_device", "outputs.%s.members: %s — kind: %s, у него нет устройства, "
+                return fail(x, k < n_items(mn) ? item(mn, k) : x->out_key[i], "spec.member_no_device", "outputs.%s.members: %s — kind: %s, у него нет устройства, "
                             "выбирать группе нечего", o->name, m->name, out_kind_name(m));
         }
     }

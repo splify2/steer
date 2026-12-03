@@ -36,7 +36,7 @@ LABEL = os.environ.get("SPECSCHEMA_LABEL", PLAT)
 STD_WORDS = {
     "$schema", "$id", "title", "description", "type", "enum", "const", "default", "pattern", "minLength",
     "maxLength", "minimum", "maximum", "minItems", "maxItems", "uniqueItems", "items", "properties",
-    "required", "additionalProperties",
+    "required", "additionalProperties", "anyOf",
 }
 EXT_WORDS = {
     "x-secret", "x-path", "x-ref", "x-when", "x-when-set", "x-example", "x-one-or-list", "x-name",
@@ -128,6 +128,8 @@ def check_words(node, path):
             bad(f"схема: слово «{k}» вне списка ({path})")
             continue
         if k in ("properties", "x-variants"):
+            check_words(v, f"{path}.{k}")
+        elif k == "anyOf":
             check_words(v, f"{path}.{k}")
         elif k in ("items", "additionalProperties") and isinstance(v, dict):
             check_words(v, f"{path}.{k}")

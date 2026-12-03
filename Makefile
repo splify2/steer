@@ -1246,3 +1246,8 @@ test: warp-fix-test
 .PHONY: warp-transaction-test
 warp-transaction-test:
 	sh tests/warp-transaction.sh "$(PKG)"
+
+.PHONY: tags-test
+tags-test: all
+	STEER=$(BUILD)/steer python3 tests/tagmatch.py
+test: tags-test

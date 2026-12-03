@@ -212,7 +212,11 @@ enum group_pick { PICK_ORDER = 0, PICK_LATENCY, PICK_MANUAL, PICK_BALANCE };
  * одного устройства — на одном члене (sticky-sessions). Порядок — как в спеке (group_by_name). */
 enum group_by { BY_CONNECTION = 0, BY_SITE, BY_SITE_CLIENT };
 
+struct tag_list { const char **v; size_t n; };
+
 struct group_cfg {
+    struct tag_list members_tags;
+    size_t explicit_n;
     enum group_pick pick;
     /* Арена спеки (group_members_alloc): members, weight, alive, lat_ms, lat4_ms, lat6_ms — все
      * на members_n записей. Номер члена < SPEC_ANON_BASE — именованный выход, иначе безымянный
@@ -344,6 +348,7 @@ struct plugin_out {
 };
 
 struct output {
+    struct tag_list tags;
     /* Пусто — безымянный выход, член группы, рождённый переводом v1 из `devices` (лежит в
      * sp->out за именованными, см. struct spec). */
     char name[32];

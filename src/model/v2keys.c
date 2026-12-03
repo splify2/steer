@@ -89,8 +89,10 @@ static const struct v2key T[] = {
     { V2S_OUT, "pick", VT_STR, 0, "Как выбирается член: order — первый живой, latency — самый быстрый с допуском, "
       "manual — выбор человека, balance — соединения раздаются по живым.", "\"order\"", "\"order\"",
       "order|latency|manual|balance", .who = W_GROUP, .owner = "kind: group" },
-    { V2S_OUT, "members", VT_STRS, VF_REQUIRED, "Члены группы по предпочтению: выходы с устройством, в том числе "
-      "другие группы.", NULL, "[\"wg0\", \"wg1\"]", .min_items = 1, .ref = "outputs", .who = W_GROUP,
+    { V2S_OUT, "tags", VT_STRS, 0, "Теги выхода: 1..32 знака без управляющих.", NULL, "[\"LTE\"]", .who = W_ALL },
+    { V2S_OUT, "members_tags", VT_STRS, 0, "Добавить выходы с любым из тегов.", NULL, "[\"LTE\"]", .who = W_GROUP, .owner = "kind: group" },
+    { V2S_OUT, "members", VT_STRS, 0, "Члены группы по предпочтению: выходы с устройством, в том числе "
+      "другие группы.", NULL, "[\"wg0\", \"wg1\"]", .ref = "outputs", .who = W_GROUP,
       .owner = "kind: group" },
     { V2S_OUT, "default", VT_STR, 0, "Член до первой команды select.", NULL, "\"wg0\"", .ref = "outputs",
       .when = "pick=manual", .who = W_GROUP, .owner = "kind: group" },

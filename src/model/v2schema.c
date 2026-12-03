@@ -297,7 +297,10 @@ static struct jn *key_node(const struct v2key *k) {
         jset(n, "items", it);
         if (k->min_items) jset_int(n, "minItems", k->min_items);
         if (k->max_items) jset_int(n, "maxItems", k->max_items);
-        jset_true(n, "x-one-or-list");
+        if (k->scope == V2S_OUT && (!strcmp(k->key,"tags") || !strcmp(k->key,"members_tags"))) {
+            jset_int(it,"minLength",1); jset_int(it,"maxLength",32);
+            jset_str(it,"pattern","^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+        } else jset_true(n, "x-one-or-list");
         break;
     }
     case VT_INTS: {
@@ -483,7 +486,7 @@ static struct jn *variant_node(const struct kind_ops *kd, int group, const char 
         for (size_t r = 0; r < sizeof(KIND_RULE) / sizeof(KIND_RULE[0]); r++)
             if (!strcmp(KIND_RULE[r].variant, variant) && !strcmp(KIND_RULE[r].key, k->key) && KIND_RULE[r].en)
                 jset(n, "enum", jlist(KIND_RULE[r].en, 0));
-        if (k->who == W_ALL) {
+        if (!strcmp(k->key,"kind")) {
             jset_str(n, "const", kind);
             jset_str(n, "description", "Вид выхода.");
         } else if (k->who == W_PROTOCOL) {
@@ -504,7 +507,12 @@ static struct jn *variant_node(const struct kind_ops *kd, int group, const char 
         if (need) jpush_str(req, k->key);
     }
     jset(o, "properties", props);
-    jset(o, "x-example", entity_example(props, req));
+    if (group) {
+        jset_raw(o,"anyOf","[{\"required\":[\"members\"]},{\"required\":[\"members_tags\"]}]");
+        struct jn *keys=jlist("kind|members",0);
+        jset(o,"x-example",entity_example(props,keys));
+        jfree(keys);
+    } else jset(o,"x-example",entity_example(props,req));
     if (req && req->n) jset(o, "required", req);
     else jfree(req);
     jset_raw(o, "additionalProperties", "false");

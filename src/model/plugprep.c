@@ -500,7 +500,7 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
 /* ---- подготовка ---------------------------------------------------------------------------- */
 
 static int is_common_key(const char *k) {
-    static const char *const C[] = { "kind", "protocol", "on_fail", "ipv6", "prefix", "over", "device", "owner", NULL };
+    static const char *const C[] = { "kind", "protocol", "on_fail", "ipv6", "prefix", "over", "device", "owner", "tags", NULL };
     for (size_t i = 0; C[i]; i++) if (!strcmp(C[i], k)) return 1;
     return 0;
 }
@@ -676,11 +676,14 @@ static char *hook_input(struct prep *p, const char *name, const char *kind, cons
 }
 
 static int member_put(struct prep *p, const char *name, const struct ynode *rec, const char *owner_json,
-                      const char *raw_json) {
+                      const struct ynode *tags) {
     if (p->out_put++) sb_str(&p->members, ",\n  ");
     json_member_key(&p->members, name);
-    if (raw_json) sb_str(&p->members, raw_json);
-    else record_json(&p->members, rec, owner_json);
+    record_json(&p->members, rec, owner_json);
+    if (tags && !ynode_get(rec,"tags") && !p->members.oom) {
+        p->members.n--; /* перед закрывающей скобкой self */
+        sb_str(&p->members, ",\"tags\":"); plugin_node_json(&p->members,tags); sb_str(&p->members,"}");
+    }
     return p->members.oom ? -1 : 0;
 }
 
@@ -822,7 +825,7 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
         if (plugin_keys_raw(hk,&kjson)) { ydoc_free(fd); return err_set(e,"%s", "нет памяти"); }
     }
     char *oj_self = helper ? owner_self_json(pl->id, name, pk->name, kjson, hk != NULL, ttl) : NULL;
-    if ((helper && !oj_self) || member_put(p, name, self, oj_self, NULL) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
+    if ((helper && !oj_self) || member_put(p, name, self, oj_self, ynode_get(rec,"tags")) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
     free(oj_self);
     if (p->rep_expand.n) sb_str(&p->rep_expand, ",");
     sb_printf(&p->rep_expand, "{\"id\":");
