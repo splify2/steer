@@ -40,6 +40,12 @@
       "description": "Try relay domains before the direct Telegram WebSocket. Direct TCP routes and WARP keep their order.",
       "default": false
     },
+    "upstream_ipv6": {
+      "type": "boolean",
+      "title": "Allow IPv6 connections to WebSocket endpoints",
+      "description": "Try IPv4 and IPv6 addresses in resolver order. Only the outgoing connection changes; Telegram clients are still intercepted over IPv4.",
+      "default": false
+    },
     "routes": {
       "type": "array",
       "title": "Paths of data centers",

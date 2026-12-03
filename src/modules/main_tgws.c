@@ -43,7 +43,7 @@ struct tg_settings {
     struct pkj *doc;
     const char **alt, **route, **dc, **warp;
     size_t alt_n, route_n, dc_n, warp_n;
-    int verbose, cf_balance, cf_priority;
+    int verbose, cf_balance, cf_priority, upstream_ipv6;
     int pick;               /* pick: подбирать пути ДЦ замером (умолчание схемы — да) */
 };
 
@@ -97,6 +97,7 @@ static void settings_load(const char *dir, struct tg_settings *s, char *path, si
     if (pkj_bool(pkj_get(s->doc, "pick"), &b) == 0) s->pick = b;
     if (pkj_bool(pkj_get(s->doc, "cf_balance"), &b) == 0) s->cf_balance = b;
     if (pkj_bool(pkj_get(s->doc, "cf_priority"), &b) == 0) s->cf_priority = b;
+    if (pkj_bool(pkj_get(s->doc, "upstream_ipv6"), &b) == 0) s->upstream_ipv6 = b;
     if (pkj_bool(pkj_get(s->doc, "default_domains"), &b) == 0 && b) {
         size_t count = sizeof public_domains / sizeof public_domains[0];
         const char **v = realloc(s->alt, (s->alt_n + count) * sizeof(*v));
@@ -114,6 +115,7 @@ static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
     o->dc = s->dc;       o->dc_n = s->dc_n;
     o->warp = s->warp;   o->warp_n = s->warp_n;
     o->verbose = s->verbose;
+    o->upstream_ipv6 = s->upstream_ipv6;
     o->cf_balance = s->cf_balance;
     o->cf_priority = s->cf_priority;
 }

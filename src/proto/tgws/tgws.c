@@ -1164,10 +1164,24 @@ static void sock_path(int fd, const char *via) {
 
 /* ---- соединение с точкой apiws ---------------------------------------------------- */
 
+/* TCP keepalive на обоих концах WS: телефон или край может исчезнуть молча, и поток иначе
+ * висел бы на нём до срока затишья. Сроки мягкие — живость соединения наверх держать нечем
+ * (пинги веб-сокета точка apiws не терпит: каждая сессия, отправившая пинг, умирала сразу
+ * после него, и ни один пинг не получил ответа), так что торопиться незачем. */
+static void keepalive_on(int fd) {
+    int one = 1, idle = 240, intvl = 30, cnt = 4;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
+static int g_upstream_ipv6;
+
 static int tcp_connect(const char *host, const char *port, int timeout_s) {
     struct addrinfo hints, *res = NULL, *it;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;                        /* IPv6 к ДЦ пока не перехватываем */
+    hints.ai_family = g_upstream_ipv6 ? AF_UNSPEC : AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
 
@@ -1187,6 +1201,7 @@ static int tcp_connect(const char *host, const char *port, int timeout_s) {
     if (fd >= 0) {
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        keepalive_on(fd);
     }
     return fd;
 }
@@ -1501,18 +1516,6 @@ struct pump_stat {
     unsigned char tag;          /* транспорт: 0xef сжатый, 0xee обычный, 0xdd с набивкой */
     const char *dsts;
 };
-
-/* Мёртвого клиента замечает keepalive: телефон уходит из сети молча, а поток моста иначе
- * висел бы на нём до срока затишья. Сроки мягкие — живость соединения наверх держать нечем
- * (пинги веб-сокета точка apiws не терпит: каждая сессия, отправившая пинг, умирала сразу
- * после него, и ни один пинг не получил ответа), так что торопиться незачем. */
-static void keepalive_on(int fd) {
-    int one = 1, idle = 240, intvl = 30, cnt = 4;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
-}
 
 /* Монотонные миллисекунды: срок затишья не должен сдвигаться от перевода часов роутера —
  * у роутера без батарейки часов их после загрузки переводит скачком NTP. */
@@ -2795,6 +2798,7 @@ int tgws_probe(const struct tgws_opts *opt, int dc, int media, int direct, int t
         return 2;
     }
     if (timeout_s <= 0) timeout_s = UP_TIMEOUT_S;
+    g_upstream_ipv6 = opt->upstream_ipv6;
     dc_table_init(opt->dc, opt->dc_n);
     if (direct) return probe_direct(dc, media, timeout_s);
     domain_init(opt->domain);
@@ -2948,6 +2952,7 @@ int tgws_serve(const struct tgws_opts *opt) {
     if (opt->port <= 0 || opt->port > 65535) { fprintf(stderr, LOG_W "%s: ядро не выдало порт моста\n", name); return 2; }
     if (opt->verbose) g_verbose = 1;
 
+    g_upstream_ipv6 = opt->upstream_ipv6;
     dc_table_init(opt->dc, opt->dc_n);
     domain_init(opt->domain);
     g_cf_balance = opt->cf_balance;
@@ -2998,7 +3003,8 @@ int tgws_serve(const struct tgws_opts *opt) {
                 name, port, g_domain, g_dc_n, ws_n, dir_n);
         /* Параметры, с которыми мост начинает, — целиком, раз в запуск: дальше в журнал идут
          * только смены путей, и читать их не с чем, если не видно, откуда начали. */
-        fprintf(stderr, LOG_I "балансировка CF: %d, приоритет CF: %d\n", g_cf_balance, g_cf_priority);
+        fprintf(stderr, LOG_I "балансировка CF: %d, приоритет CF: %d, IPv6 наверх: %d\n",
+                g_cf_balance, g_cf_priority, g_upstream_ipv6);
         for (int dc = 1; dc <= 5; dc++)
             for (int media = 0; media <= 1; media++) {
                 int ri = route_idx(dc, media);

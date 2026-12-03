@@ -204,7 +204,7 @@ except Exception: print(0)" 2>/dev/null)"
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null
     # opt-in: без внешней сети; завершаем до первого фонового замера.
-    printf '{"domains":["tg.example","TG.EXAMPLE"],"default_domains":true,"cf_balance":true,"cf_priority":true}\n' > "$tmp/pconf/settings.json"
+    printf '{"domains":["tg.example","TG.EXAMPLE"],"default_domains":true,"cf_balance":true,"cf_priority":true,"upstream_ipv6":true}\n' > "$tmp/pconf/settings.json"
     "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log3" &
     bp=$!
     n=0
@@ -212,7 +212,7 @@ except Exception: print(0)" 2>/dev/null)"
     log="$(cat "$tmp/log3")"
     has "публичный пул дополняет свои домены без дублей" "$log" "запасных доменов: 21"
     has "подбор видит тот же пул и домен выхода" "$log" "подбор путей включён: доменов 22"
-    has "обе настройки дошли до дозвона" "$log" "балансировка CF: 1, приоритет CF: 1"
+    has "настройки дошли до дозвона" "$log" "балансировка CF: 1, приоритет CF: 1, IPv6 наверх: 1"
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null
     # С малым RLIMIT_NOFILE временный EMFILE не должен останавливать помощник.
