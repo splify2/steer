@@ -9,7 +9,9 @@ section=firewall.steer_torrent_offload
 
 # status: 0 guarded, 10 no fw4, 11 no offload, 12 unguarded/unknown rule, 1 read/write error.
 rule() {
-    if ! chain=$(nft -a list chain inet fw4 forward 2>/dev/null); then
+    # -n avoids aliases for marks from rt_marks; it also prints l4proto as 6, 17.
+    # Unlike -j it works with both OpenWrt nftables variants.
+    if ! chain=$(nft -a -n list chain inet fw4 forward 2>/dev/null); then
         tables=$(nft list tables inet 2>/dev/null) || return 1
         ! printf '%s\n' "$tables" | grep -Fxq 'table inet fw4' || return 1
         [ "$1" != status ] || return 10
@@ -22,6 +24,12 @@ rule() {
             stock = "meta l4proto { tcp, udp } flow offload @ft"
             mark = "ct mark & 0x80000000 == 0 "
             tag = " comment \"steer:fw4-torrent-offload\""
+            proto = "meta l4proto [{] tcp, udp [}] "
+            zero = "(0+|0[xX]0+)"
+            mask = "(0[xX]0*80000000|2147483648)"
+            # nft 1.0.x can turn the AND of a leading-bit mask into a 32-bit
+            # mark prefix (zero/1). Since nft 1.1.1, marks keep the AND.
+            condition = "ct mark ((== )?" zero "/1|& " mask " (== )?" zero ") "
         }
         /(^|[[:space:]])flow (add|offload)[[:space:]]/ { flow = 1 }
         / # handle [0-9]+[[:space:]]*$/ {
@@ -29,8 +37,7 @@ rule() {
             if ($0 ~ /^(table |chain )/) next
             handle = $(NF)
             sub(/ # handle [0-9]+[[:space:]]*$/, "")
-            condition = "ct mark & 0x80000000 (== )?(0|0x00000000) "
-            proto = "meta l4proto [{] tcp, udp [}] "
+            sub(/meta l4proto [{] 6, 17 [}]/, "meta l4proto { tcp, udp }")
             g = sub("^" condition, "")
             if (!g && sub("^" proto condition, "")) {
                 $0 = "meta l4proto { tcp, udp } " $0

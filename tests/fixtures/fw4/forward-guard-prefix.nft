@@ -1,0 +1,7 @@
+table inet fw4 { # handle 1
+	chain forward { # handle 3
+		type filter hook forward priority filter; policy drop;
+		ct mark 0x00000000/1 meta l4proto { tcp, udp } flow add @ft comment "steer:fw4-torrent-offload" # handle 4
+		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows" # handle 5
+	}
+}

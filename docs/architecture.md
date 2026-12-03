@@ -511,6 +511,23 @@ reload читает новый handle и делает один `nft replace rule
 путь включения fw4 игнорирует. Явный apply проверяет и неизменившуюся спеку, а штатный no-op reload
 Steer не запускает лишнего ребёнка.
 
+Запись одной и той же маски в `nft list chain` зависит от версии. В nftables 1.0.2, 1.0.6,
+1.0.8 и 1.0.9 `mark` имеет `DTYPE_F_PREFIX`. В
+[`src/netlink_delinearize.c:2570–2578` v1.0.9](https://git.netfilter.org/nftables/tree/src/netlink_delinearize.c?h=v1.0.9#n2570)
+декодер превращает AND с непрерывной маской старших битов в префикс, а
+[`src/expression.c:525–529,650–671`](https://git.netfilter.org/nftables/tree/src/expression.c?h=v1.0.9#n525)
+печатает `ct mark 0x00000000/1`. Начиная с
+[`ffb45bd3`](https://git.netfilter.org/nftables/commit/?id=ffb45bd3f730e4f1bb3348f15abbb0ea87fbb1cb)
+этот формат оставлен только для IP-адресов: в проверенных 1.1.1 и 1.1.7 для метки остаётся AND.
+Хук принимает обе записи и использует `nft -a -n`, чтобы символические имена меток
+из `rt_marks` не влияли на разбор. Комментарий определяет владельца, но сам по себе не
+доказывает ни условие, ни право заменить изменённое правило. JSON не нужен: хотя пакет
+[firewall4](https://github.com/openwrt/openwrt/blob/openwrt-24.10/package/network/config/firewall4/Makefile#L22-L35)
+требует `nftables-json`, OpenWrt также собирает
+[`nftables-nojson`](https://github.com/openwrt/openwrt/blob/openwrt-24.10/package/network/utils/nftables/Makefile#L46-L63).
+Общая проверка `torrent_flow_offload` читает маску и сравнение непосредственно из netlink
+(`src/lib/nftdump.c`), а `torrent_fw4_offload` использует тот же разбор, что и хук.
+
 Окно между загрузкой fw4 и скриптом не является частью одной транзакции. Уже выгруженные потоки
 не возвращаются в slow path от замены правила. Незнакомое правило остаётся неизменным с
 предупреждением. Если UCI содержит несохранённые правки firewall, Steer не коммитит их: меняет

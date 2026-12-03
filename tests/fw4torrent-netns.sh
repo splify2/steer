@@ -40,7 +40,9 @@ original=$(list | sed 's/ # handle [0-9][0-9]*$//')
 ft=$("$realnft" -a list flowtable inet fw4 ft)
 "$T/hook" enable
 "$T/hook" status
-list | grep -q 'ct mark & 0x80000000 .*flow .* @ft.*steer:fw4-torrent-offload'
+# Check the action and ownership here; hook status checks the guard regardless
+# of whether the local nft uses ct mark 0x00000000/1 or an explicit AND.
+list | grep -Eq 'flow (add|offload) @ft comment "steer:fw4-torrent-offload"'
 first=$(list)
 "$T/hook" enable
 [ "$(list)" = "$first" ]
