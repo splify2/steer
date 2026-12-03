@@ -1691,7 +1691,7 @@ static int plan_take(struct conn *c) {
 
 /* Решить, что применять, и применить: ребёнок apply-commit или сразу done(c, 0), если в ядро
  * идти незачем. */
-static void commit_start(struct conn *c, job_done_fn done) {
+static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     struct ctl_srv *s = c->srv;
     /* Снятые снаружи правила выходов — сначала страж, одним сообщением rtnetlink на правило, и
      * только потом решение (srv_rules_busy — доводы): иначе решение, увидев «правила нет»,
@@ -1705,10 +1705,20 @@ static void commit_start(struct conn *c, job_done_fn done) {
     /* Расхождение в ядре — сторожу внеочередной проход после применения (recon.c). */
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
-    if (!recon_diff_any(&c->diff)) { done(c, 0); return; }
+    int unchanged = !recon_diff_any(&c->diff);
+    /* Обычный reload по событию сети остаётся дешёвым. Явный apply повторяет
+     * проверку fw4, даже если спека не менялась (например, после отказа UCI). */
+    int fw4_only = unchanged && explicit_apply && fw4_offload_available();
+    if (unchanged && !fw4_only) { done(c, 0); return; }
     char *av[24];
     char *abuf = recon_commit_argv(&c->diff, s->cf.exe, s->cf.spec, s->cf.state_dir, s->rec.nftc, av);
     if (!abuf) { done(c, -1); return; }
+    if (fw4_only) {
+        size_t n = 0;
+        while (av[n]) n++;
+        av[n++] = "--fw4-offload-only";
+        av[n] = NULL;
+    }
     c->committed = 1;
     int jrc = job_start(c, av, 300, CTL_OUT_MAX, CTL_ERR_MAX, done);
     free(abuf);                     /* строки argv нужны до запуска ребёнка — job_start уже вернулся */
@@ -1792,7 +1802,7 @@ static void apply_planned(struct conn *c, int code) {
         conn_reply(c);
         return;
     }
-    commit_start(c, apply_committed);
+    commit_start(c, apply_committed, 1);
 }
 
 /* Шаг 3 apply: ядро приняло изменившиеся части — или нет, и тогда прежняя спека возвращается на
@@ -2094,7 +2104,7 @@ static void reload_planned(struct conn *c, int code) {
         reload_head(c, 1, &j->err);
         return;
     }
-    commit_start(c, reload_committed);
+    commit_start(c, reload_committed, 0);
 }
 
 /* reload — то же, что apply, без новой спеки: сверка той, что на диске, с применённой (набор

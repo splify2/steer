@@ -42,7 +42,15 @@ int out_ipv6_mode_dev(const struct spec *sp, const struct output *o, const char 
  * судит текст от ядра (fwcheck.c); отдельно ради стенда tests/fwmatch.c (дампы с живого fw4). */
 struct fwcheck fw_check_dump(const char *dump, const char *device);
 int report_mark_overlap(void);
-int firewall_flow_offload(void);
+int firewall_flow_offload_unguarded(void);
+/* Коды status пакетного помощника fw4-torrent. */
+enum fw4_offload_state {
+    FW4_OFFLOAD_GUARDED = 0, FW4_OFFLOAD_ERROR = 1, FW4_OFFLOAD_ABSENT = 10,
+    FW4_OFFLOAD_DISABLED = 11, FW4_OFFLOAD_UNGUARDED = 12
+};
+int fw4_offload_available(void);
+enum fw4_offload_state fw4_offload_status(void);
+void fw4_offload_update(int enable);
 /* Сброс кэшей дампа ruleset (fwcheck.c): стенд tests/fwmatch.c изображает им свежий процесс на
  * каждую пробу, демон — свежий ответ на каждый status и diag. */
 void fwcheck_reset_cache(void);

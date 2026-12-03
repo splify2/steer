@@ -68,6 +68,7 @@
 #include "groups.h"
 #include "ir.h"
 #include "balance.h"
+#include "torrent.h"
 
 /* Группа с картой: balance и закрепляющие order/latency (group_carded, kinds/group.c). */
 static int is_balance(const struct output *o) {
@@ -82,7 +83,8 @@ static void mark_chain(struct nft_table *t, const struct output *o) {
     struct nft_rule *r = ir_rule(ir_chain_add(t, ir_strdup(t->rs, name)));
     unsigned mark = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
     ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
-    ir_x(r, "ct mark set mark");
+    if (ir_chain_find(t, TORRENT_CHAIN_CTMARK)) ir_x(r, "goto %s", TORRENT_CHAIN_CTMARK);
+    else ir_x(r, "ct mark set mark");
     ir_comment(r, "steer-mark:%s", o->name);
 }
 

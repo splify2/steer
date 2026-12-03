@@ -428,7 +428,7 @@ struct kind_ops {
 
 ### Набор правил
 
-Всё, что ставит ядро steer, лежит в своих таблицах (`table inet steer`), и каждая замена идёт одной транзакцией: файл начинается со снятия
+Собственные правила steer лежат в своих таблицах (`table inet steer`), и каждая замена идёт одной транзакцией: файл начинается со снятия
 таблицы, за ним новая, поэтому момента без таблицы нет (docs/contract-v1.md, §7). Раскладка одна — nat в семействе `inet` (Linux 5.2 и новее); что умеет nft этой машины
 (составной набор, хук ingress), проверяет `src/compile/nftcompat.c`. Базовые цепочки
 (`src/compile/generate.c`; хуки и приоритеты печатает `steer nft-map`, для плагинов это часть steer-api):
@@ -440,6 +440,7 @@ struct kind_ops {
 | `prerouting_mark` | prerouting, `mangle + 1` | метка соединения и выбор члена `balance` по готовой метке; те же правила каналов — запасные, для пакета, который ingress не разобрал |
 | `prerouting_failopen` | prerouting, `mangle + 2` | снимает бит обхода DPI с трафика выхода, пущенного сторожем напрямую |
 | `forward_v6` | forward, `mangle` | отвергает IPv6 правил, ведущих в выход без IPv6, и адрес из префикса хоста мимо донора (раздел 4б) |
+| `forward_torrent` | forward, `filter - 1` | снимает запрет flow offload с не-P2P после окна распознавания; условие допуска стоит в правиле внешнего фаервола |
 | `prerouting_dns` | nat prerouting, `dstnat - 2` | заворот DNS клиентов на порт резолвера |
 | `prerouting_tcp_redir`, `output_tcp_redir` | nat, `dstnat - 1` | перенаправление TCP клиентов выходов с `KC_TCP_REDIR` к слушателю программы плагина по метке (раздел 2, «Туннели: стек, дайлер, транспорт») |
 | `prerouting_dnat` | nat prerouting, `dstnat` | подмена поддельного адреса fake-IP на настоящий по карте; поддельный адрес без подмены отбрасывает правило `steer-fakeip-nomap` |
@@ -470,6 +471,94 @@ ingress не разбирал: устройство без хука, клиен�
 резолвера (`src/dnsd/fpseed.c`, `print_elements` в `src/compile/print.c`); сразу после загрузки —
 возврат элементов real-ip резолвером, отметки «пущен напрямую», карта `balance` к живым членам;
 снятие прежних меток — только после удачной загрузки.
+
+#### Выборочный offload `torrent` в fw4
+
+Штатное `meta l4proto { tcp, udp } flow offload @ft` стоит в начале `inet fw4 forward`,
+до `chain-prepend`, во всех трёх проверенных ревизиях. В 23.05/24.10 использованы коммиты,
+закреплённые `PKG_SOURCE_VERSION` в `package/network/config/firewall4/Makefile` соответствующей
+ветки OpenWrt; одноимённых веток в самом firewall4 нет.
+
+| Исходник firewall4 | Правило и flowtable (включая `flags offload`) |
+|---|---|
+| 23.05, `598d9fb` | [`templates/ruleset.uc:15–27,122–128`](https://github.com/openwrt/firewall4/blob/598d9fbb5179667aa0c525040eaa41bc7f2dc015/root/usr/share/firewall4/templates/ruleset.uc#L122-L128) |
+| 24.10, `18fc0ea` | [`templates/ruleset.uc:16–28,134–141`](https://github.com/openwrt/firewall4/blob/18fc0ead19faf06b8ce7ec5be84957278e942dfa/root/usr/share/firewall4/templates/ruleset.uc#L134-L141) |
+| master, `3722ead` | [`templates/ruleset.uc:16–29,137–144`](https://github.com/openwrt/firewall4/blob/3722eadc088c3ab81389596ca9796112b436583a/root/usr/share/firewall4/templates/ruleset.uc#L137-L144) |
+
+`fw4.uc` (например, [24.10:810–838,1831–1861,1972–1975,3204–3270](https://github.com/openwrt/firewall4/blob/18fc0ead19faf06b8ce7ec5be84957278e942dfa/root/usr/share/ucode/fw4.uc#L3204-L3270))
+различает `type nftables` с позициями включения и `type script`. Автовключения
+`/usr/share/nftables.d` (`auto_includes`) — те же `type nftables`. Они вставляют свой текст,
+но не добавляют выражение к уже сгенерированному правилу. Флага для условия нет, а `accept`/
+`return` в отдельной базовой цепочке не пропускает чужую цепочку. Переписывать пакетный шаблон
+или целиком `forward` не нужно.
+
+Во всех трёх ревизиях `root/sbin/fw4:19–40` (например, [24.10](https://github.com/openwrt/firewall4/blob/18fc0ead19faf06b8ce7ec5be84957278e942dfa/root/sbin/fw4#L19-L40))
+делает `nft -f`, затем `ACTION=includes` под той же блокировкой `/var/run/fw4.lock`. `restart`
+вызывает тот же `start` (`fw4:110–114` в 23.05/24.10, `107–111` в master); init и hotplug
+передают управление этим командам (`root/etc/init.d/firewall:7–25` и
+[`root/etc/hotplug.d/iface/20-firewall:9–17`](https://github.com/openwrt/firewall4/blob/18fc0ead19faf06b8ce7ec5be84957278e942dfa/root/etc/hotplug.d/iface/20-firewall#L9-L17)).
+[`main.uc:118–134,138–158`](https://github.com/openwrt/firewall4/blob/18fc0ead19faf06b8ce7ec5be84957278e942dfa/root/usr/share/firewall4/main.uc#L118-L159)
+читает включения из состояния и исполняет скрипт в отдельной оболочке; `print` и `reload-sets`
+скрипты не исполняют (последняя команда не меняет `forward`).
+
+Steer после успешного применения синхронизирует именованную секцию UCI
+`firewall.steer_torrent_offload` и правило (`files/usr/lib/steer/fw4-torrent`). Хук на каждом
+reload читает новый handle и делает один `nft replace rule`; flowtable, её устройства, флаги,
+порядок правил и соседние правила не меняются. Ручное условие не присваивается Steer. При откате
+снимается только точное правило с комментарием `steer:fw4-torrent-offload`. `start` включает
+это через обычный apply демона, `down` и скрипты удаления снимают; для хука нужен флаг в
+`/var/run`, поэтому оставшаяся после сбоя секция не активируется до следующего apply. Отсутствующий
+путь включения fw4 игнорирует. Явный apply проверяет и неизменившуюся спеку, а штатный no-op reload
+Steer не запускает лишнего ребёнка.
+
+Запись одной и той же маски в `nft list chain` зависит от версии. В nftables 1.0.2, 1.0.6,
+1.0.8 и 1.0.9 `mark` имеет `DTYPE_F_PREFIX`. В
+[`src/netlink_delinearize.c:2570–2578` v1.0.9](https://git.netfilter.org/nftables/tree/src/netlink_delinearize.c?h=v1.0.9#n2570)
+декодер превращает AND с непрерывной маской старших битов в префикс, а
+[`src/expression.c:525–529,650–671`](https://git.netfilter.org/nftables/tree/src/expression.c?h=v1.0.9#n525)
+печатает `ct mark 0x00000000/1`. Начиная с
+[`ffb45bd3`](https://git.netfilter.org/nftables/commit/?id=ffb45bd3f730e4f1bb3348f15abbb0ea87fbb1cb)
+этот формат оставлен только для IP-адресов: в проверенных 1.1.1 и 1.1.7 для метки остаётся AND.
+Хук принимает обе записи и использует `nft -a -n`, чтобы символические имена меток
+из `rt_marks` не влияли на разбор. Комментарий определяет владельца, но сам по себе не
+доказывает ни условие, ни право заменить изменённое правило. JSON не нужен: хотя пакет
+[firewall4](https://github.com/openwrt/openwrt/blob/openwrt-24.10/package/network/config/firewall4/Makefile#L22-L35)
+требует `nftables-json`, OpenWrt также собирает
+[`nftables-nojson`](https://github.com/openwrt/openwrt/blob/openwrt-24.10/package/network/utils/nftables/Makefile#L46-L63).
+Общая проверка `torrent_flow_offload` читает маску и сравнение непосредственно из netlink
+(`src/lib/nftdump.c`), а `torrent_fw4_offload` использует тот же разбор, что и хук.
+
+Окно между загрузкой fw4 и скриптом не является частью одной транзакции. Уже выгруженные потоки
+не возвращаются в slow path от замены правила. Незнакомое правило остаётся неизменным с
+предупреждением. Если UCI содержит несохранённые правки firewall, Steer не коммитит их: меняет
+живое правило, предупреждает и ждёт повторного apply для регистрации; при снятии выключает хук
+и восстанавливает правило, даже если секцию UCI пока удалить нельзя.
+
+**Проверка.** `sh tests/fw4torrentmatch.sh` входит в `make test`; для настоящего nft в новом
+сетевом пространстве, с подставным fw4 и двумя veth: `sudo sh tests/fw4torrent-netns.sh`.
+На выделенном OpenWrt 23.05 и 24.10 с собранным `steer-core`:
+
+1. Включить штатный software flow offload, иметь активные LAN и WAN. Сохранить вывод
+   `nft -a list chain inet fw4 forward` и `nft list flowtable inet fw4 ft`. Убедиться, что
+   `uci changes firewall` пуст. Добавить `torrent: block` к включённому правилу с `out: direct`
+   (или `torrent: direct` к правилу заведомо работающего туннеля) и выполнить `steer apply`.
+2. `uci show firewall.steer_torrent_offload` показывает `include` и `type='script'`;
+   `nft -a list chain inet fw4 forward` — ровно одно условие и комментарий перед штатным
+   действием; `steer diag` — `torrent_fw4_offload: ok`. Повторный `steer apply` не меняет handle.
+3. Выполнить `fw4 reload`, затем `fw4 restart`, затем поднять WAN штатно
+   (`ifdown wan; ifup wan` на стенде с доступом через LAN/консоль). После каждого действия
+   проверить живую цепочку и `steer diag`. Повторить с включённым `flow_offloading_hw` на
+   поддерживаемом устройстве: `flags offload` и список устройств не меняются от apply.
+   На **новых** IPv4/IPv6 соединениях проверить прохождение обычного TCP/UDP и вердикт torrent;
+   при доступном `conntrack -L` сравнить offload обычных потоков после окна и отсутствие offload
+   у распознанных P2P (отброшенный поток может не попасть в conntrack).
+4. Выключить последнее правило `torrent`, применить и проверить, что `uci -q get
+   firewall.steer_torrent_offload` не находит секцию, а `nft -a list chain inet fw4 forward`
+   показывает исходное правило. Снова включить политику, применить и выполнить
+   `/etc/init.d/steer stop` — тот же откат; `/etc/init.d/steer start` возвращает условие.
+   С действующей политикой удалить `steer-core` (`opkg remove steer-core` на 23.05/24.10,
+   с учётом зависимых пакетов на стенде), выполнить `fw4 reload` и подтвердить исходное правило
+   без секции Steer.
 
 Обязательные правила fwmark IPv4/IPv6 и запреты IPv4 при `on_fail=drop`
 проверяются по подтверждению ядра. При отказе Apply возвращает ошибку и не публикует

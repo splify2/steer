@@ -28,10 +28,11 @@
 #include "daemon.h"
 #include "kind.h"
 #include "nftdump.h"
+#include "run.h"
 
 /* ---- what an interface output depends on, and does not own ----------------- */
-/* steer does not touch the firewall. It has no business rewriting someone's zones
- * or adding masquerade rules — that is the operator's configuration, and a routing
+/* steer does not rewrite firewall zones or add NAT rules to the firewall.
+ * That is the operator's configuration, and a routing
  * engine silently editing it is how two tools start fighting over one ruleset.
  *
  * But an interface output cannot work without it: packets leaving a tunnel with LAN
@@ -449,17 +450,53 @@ void report_traceroute_dep(const struct spec *sp) {
                         "accept ct state untracked icmp type time-exceeded в сторону %s\n", sp->lan_dev[0]);
 }
 
-/* Наличие flowtable само по себе ничего не включает. Ищем действие правила
- * в дампе netlink, где комментарии и префиксы журнала заключены в кавычки. */
-int firewall_flow_offload(void) {
+#define FW4_TORRENT_HELPER "/usr/lib/steer/fw4-torrent"
+
+int fw4_offload_available(void) {
+    return plat()->fw4 && access("/sbin/fw4", X_OK) == 0;
+}
+
+enum fw4_offload_state fw4_offload_status(void) {
+    if (!fw4_offload_available()) return FW4_OFFLOAD_ABSENT;
+    const char *cmd[] = { FW4_TORRENT_HELPER, "status", NULL };
+    switch (run(cmd)) {
+    case FW4_OFFLOAD_GUARDED: return FW4_OFFLOAD_GUARDED;
+    case FW4_OFFLOAD_ABSENT: return FW4_OFFLOAD_ABSENT;
+    case FW4_OFFLOAD_DISABLED: return FW4_OFFLOAD_DISABLED;
+    case FW4_OFFLOAD_UNGUARDED: return FW4_OFFLOAD_UNGUARDED;
+    default: return FW4_OFFLOAD_ERROR;
+    }
+}
+
+void fw4_offload_update(int enable) {
+    if (!fw4_offload_available()) return;
+    /* Ручная сборка без пакетного помощника не ставила include и не должна шуметь без torrent. */
+    if (!enable && access(FW4_TORRENT_HELPER, X_OK) != 0) return;
+    const char *cmd[] = { FW4_TORRENT_HELPER, enable ? "enable" : "disable", NULL };
+    if (run(cmd) != 0)
+        fprintf(stderr, LOG_W "не удалось %s выборочное исключение torrent из offload fw4 "
+                        "(правило или включение UCI); проверьте steer diag и несохранённые правки firewall\n",
+                enable ? "настроить" : "снять");
+}
+
+/* Наличие flowtable само по себе ничего не включает. Проверка должна стоять
+ * перед действием в том же правиле; эквивалентные обходы (jump, исключение IP
+ * и т. п.) намеренно не пытаемся доказать по сокращённому дампу. Это текст
+ * собственного декодера netlink (nftdump.c), не вывода nft: префикс /1 и AND
+ * с константой в ядре представлены одной и той же маской и сравнением. */
+int firewall_flow_offload_unguarded(void) {
     const char *pos = nl_dump();
     char line[FW_LINE_CAP];
     while ((pos = dump_line(pos, line, sizeof(line))) != NULL) {
-        int quoted = 0;
+        int quoted = 0, guarded = 0;
+        static const char guard[] = "ct mark & 0x80000000 == 0x00000000";
         for (const char *p = line; *p; p++) {
+            if (quoted && *p == '\\' && p[1]) { p++; continue; }
             if (*p == '"') quoted = !quoted;
-            if (!quoted && (p == line || p[-1] == ' ' || p[-1] == '\t') &&
-                !strncmp(p, "flow offload", 12) &&
+            if (quoted || (p != line && p[-1] != ' ' && p[-1] != '\t')) continue;
+            if (!strncmp(p, guard, sizeof(guard) - 1) && p[sizeof(guard) - 1] == ' ')
+                guarded = 1;
+            if (!guarded && !strncmp(p, "flow offload", 12) &&
                 (p[12] == '\0' || p[12] == '\n' || p[12] == ' ')) return 1;
         }
     }
