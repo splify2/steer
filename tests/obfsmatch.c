@@ -406,8 +406,11 @@ int main(void) {
     }
 
     /* Сервер: SYN не вытесняет установленные сессии, полуоткрытых — не больше HALF_MAX, таблица растёт сверх
-     * прежних 64 (аудит 2.1.0, F5). Нужны сырые сокеты — под root; иначе громкий пропуск. */
-    if (geteuid() == 0) {
+     * прежних 64 (аудит 2.1.0, F5). Нужен CAP_NET_RAW: в контейнере его может не быть и у root. */
+    int raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    int raw_denied = raw < 0 && (errno == EPERM || errno == EACCES);
+    if (raw >= 0) close(raw);
+    if (!raw_denied) {
         uint32_t lo = htonl(INADDR_LOOPBACK), fwd = htonl(INADDR_LOOPBACK);
         enum { EST = 100, FLOOD = HALF_MAX + 50 };
         int made = 0;
@@ -432,7 +435,7 @@ int main(void) {
         for (int i = 0; i < g_sess_cap; i++) if (g_sess[i].used) sess_free(&g_sess[i]);
         check("сервер: после освобождения сессий ноль", 0, g_sess_n + g_half_n);
     } else {
-        printf("  (сервер: не root — сырых сокетов нет, таблица сессий не проверяется)\n");
+        printf("  (сервер: нет прав на сырой сокет — проверка таблицы сессий пропущена)\n");
     }
 
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
