@@ -191,11 +191,15 @@ static const struct { const char *ip; short dc; short media; } DC_BUILTIN[] = {
     { "149.154.175.50",  1, 0 },
     { "149.154.175.53",  1, 0 },
     { "149.154.175.100", 3, 0 },
+    { "149.154.175.101", 3, 0 },
+    { "149.154.175.102", 3, 0 },
     { "149.154.175.115", 3, 0 },
     { "149.154.167.50",  2, 0 },
     { "149.154.167.51",  2, 0 },
     { "149.154.167.91",  4, 0 },
     { "149.154.167.92",  4, 0 },
+    { "149.154.167.118", 4, 0 },
+    { "91.105.192.100", 203, 0 },
     /* Подсети четвёртого ДЦ. */
     { "149.154.164.0/24", 4, 0 },
     { "149.154.165.0/24", 4, 0 },
@@ -563,6 +567,14 @@ static const char *route_domain(int dc, int media) {
     return NULL;
 }
 
+/* Только при отсутствии собственной настройки 203 сохраняет старое наследование пути ДЦ2.
+ * Это выбор маршрута, не подмена номера для init или имени kws203 у посредника. */
+static short route_map_dc(short dc, short media) {
+    if (dc == 203 && g_route_set[route_idx(dc, media)].how == RT_AUTO &&
+        !(media && g_route_set[route_idx(dc, 0)].how == RT_WS)) return 2;
+    return dc;
+}
+
 /* ПРЯМОЙ ПУТЬ ОТМЕНЯЕТСЯ САМ, если он перестал работать.
  *
  * Карту пишет подбор, а он снимается раз в установку — то есть его ответ СТАРЕЕТ. Провайдер
@@ -597,7 +609,7 @@ static void route_direct_failed(int dc, int media, time_t now) {
  * восьми случаях из десяти, за полсекунды.
  *
  * Только ДЦ2 и ДЦ4: на этом адресе веб-клиент обслуживает их, а kws1/kws3/kws5 там не
- * отвечают (проверено там же). ДЦ203 у нас и так считается ДЦ2 (91.105.192.0/23 в таблице).
+ * отвечают (проверено там же). ДЦ203 через эту точку не ходит.
  * Отказ отставляет «домен» web.telegram.org тем же механизмом, что и чужие (dom_cool), — и
  * следующие соединения минуту идут сразу к доменам, не платя тайм-аутом.
  *
@@ -1887,7 +1899,7 @@ static int dial_core(short dc, short media, struct upstream *u_out,
      * Точка веб-клиента Telegram (149.154.167.220) его не обслуживает: клиент получал там
      * сотню байт на запрос и ни одного файла, а картинки у него лежат именно в 203. У
      * tg-ws-proxy так же: прямой адрес задан только для ДЦ2 и ДЦ4. */
-    short wdc = dc == 203 ? 2 : dc;
+    short wdc = route_map_dc(dc, media);
     if (tg_direct_dc(dc)) all[all_n++] = TG_WS_DOMAIN;   /* см. «прямо к Telegram» */
     const char *pref = route_domain(wdc, media);
     if (pref) all[all_n++] = pref;
@@ -2363,7 +2375,7 @@ static int direct_try(int cfd, const struct sockaddr_in *dst, const char *via,
     if (up > 0 && down == 0 && secs >= HEALTH_WAIT_S) {
         int i = route_idx(dc, media);
         if (via) { if (i >= 0) g_warp_direct_bad[i] = time(NULL) + DIRECT_BAD_S; }
-        else route_direct_failed(dc == 203 ? 2 : dc, media, time(NULL));
+        else route_direct_failed(route_map_dc(dc, media), media, time(NULL));
     }
     return 1;
 }
@@ -2445,9 +2457,7 @@ static void *serve(void *arg) {
     struct earlybuf eb;
     eb.n = 0;
     eb.over = 0;
-    /* ДЦ203 своей строки в карте не имеет: прямой путь для него — тот же, что у ДЦ2 (так
-     * было, пока номер 203 переписывался догадкой по адресу). */
-    short rdc = dc == 203 ? 2 : dc;
+    short rdc = route_map_dc(dc, media);
 
     /* ПРЯМЫЕ ПУТИ — ПО ЦЕНЕ. Сначала без WARP (если карта говорит, что ДЦ открыт и так): нет
      * ни туннеля, ни лишнего круга до его колонии. Потом через WARP. Потом мост.
