@@ -8,7 +8,8 @@
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {
-    "steer-api": "^1.6"
+    "steer-api": "^1.6",
+    "splify2-api": "^1.0"
   },
   "arch": [
     "aarch64_cortex-a53",
