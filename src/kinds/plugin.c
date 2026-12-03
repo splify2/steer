@@ -1826,6 +1826,10 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
         }
     }
     sb_json(&b, device);
+    int trace_used = output_trace_used(sp,o);
+    if (pk->proto || !strcmp(pl->id,"vless") || !strcmp(pl->id,"hysteria2") ||
+        !strcmp(pl->id,"proxy") || !strcmp(pl->id,"warpbox"))
+        sb_printf(&b, ",\"trace_used\":%s",trace_used ? "true" : "false");
     sb_printf(&b, ",\"mark\":\"0x%08x\",\"mark_mask\":\"0x%08x\",\"table\":%d,\"ipv6\":%s", o->mark,
               plat()->mark_mask, o->table, out_route6(o) ? "true" : "false");
     sb_printf(&b, ",\"on_fail\":\"%s\"", o->on_fail == FAIL_DROP ? "drop" : o->on_fail == FAIL_ZAPRET ? "zapret" : "direct");
@@ -1864,6 +1868,8 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
             sb_str(&b, ",\"over\":");
             if (m->over[0]) sb_json(&b, m->over);
             else sb_str(&b, "null");
+            /* Прямая ссылка правила на cf.1 тоже использует член, даже без ссылки на cf. */
+            sb_printf(&b, ",\"trace_used\":%s", trace_used || output_trace_ref(sp,m,o) ? "true" : "false");
             const struct output *underlay=out_over(sp,m);
             if(m->over[0]) sb_printf(&b,",\"probe_underlay_safe\":%s",underlay && underlay->mark && underlay->on_fail==FAIL_DROP ? "true":"false");
             sb_printf(&b, ",\"sock_mark\":\"0x%08x\",\"sock_mark_required\":%s}", out_underlay_mark(sp, m),

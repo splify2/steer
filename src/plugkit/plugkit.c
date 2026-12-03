@@ -113,6 +113,8 @@ void pk_conf_apply(const struct pk_out *o) {
         snprintf(st, sizeof st, "%s/stats", o->etc);
         if (access(st, F_OK) == 0) setenv("STEER_TUN_STATS", "1", 0);
     }
+    int used;
+    if (!pkj_bool(pkj_get(o->output,"trace_used"),&used) && !used) setenv("STEER_NO_EXIT_TRACE","1",1);
     if (pool_set_status_path) pool_set_status_path(o->status_path);
     if (o->fakeip && stack_set_fakeip_path) stack_set_fakeip_path(o->fakeip);
 }

@@ -8,6 +8,7 @@ s2p_evline_emit
 s2p_evline_enabled
 s2p_evline_open
 s2p_geo_trace
+s2p_geo_trace_exit
 s2p_http_get
 s2p_http_resp_free
 s2p_jsonw_str

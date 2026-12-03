@@ -289,7 +289,7 @@ check "tgws без плагина: оба выхода разобраны" "tg d
 st="$(tgenv "$BIN" status --spec "$tmp/tgu.yaml" --state-dir "$ST" 2>&1)"
 has "  status: unavail, плагин назван" "$st" '"tg":{"kind":"tgws","unavail":{"why":"нужен плагин tgws — поставить","plugin":"tgws"}'
 has "  status: выход failed, on_fail drop" "$st" '"failed":true,"mark"'
-has "  status: direct рядом работает" "$st" '"d":{"kind":"direct"}'
+check "  status: direct рядом работает" direct "$(printf '%s' "$st" | python3 -c 'import json,sys; o=json.load(sys.stdin)["outputs"]["d"]; print(o["kind"] if "unavail" not in o else "unavail")')"
 out="$(tgenv "$BIN" apply --dry-run --spec "$tmp/tgu.yaml" 2>&1)"
 has "  apply --dry-run (как apply из интерфейса): отказ называет плагин" "$out" "outputs.tg: нужен плагин tgws — поставить"
 hasnt "  а не «неизвестный kind»" "$out" "неизвестный kind"

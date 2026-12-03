@@ -154,6 +154,7 @@
 #include "nftdump.h"
 #include "folat.h"
 #include "watchd.h"
+#include "exitwatch.h"
 #include "rtnl.h"
 
 #define LOG_WW "steer[warn] watch: "
@@ -738,7 +739,7 @@ static void watchd_after(struct watchd *w) {
     w->eventful = 0;
     /* Таймеры замеров групп latency — по спеке, которую проход только что прошёл (новая группа
      * получает свой, ушедшая теряет). */
-    if (!watchd_dormant(w)) folat_sync(w->lat);
+    if (!watchd_dormant(w)) { folat_sync(w->lat); exitwatch_sync(w->sp,w->cf.period_s); }
     /* На роутере недочитанное за время прохода — следы его же оживления, кроме событий о чужих
      * устройствах: те зовут ещё один проход (шапка, «СОБЫТИЯ ВО ВРЕМЯ ПРОХОДА»). Со следующего
      * события оживляемых устройств нет: то, что придёт о них ПОСЛЕ прохода (netifd поднимает
@@ -1006,6 +1007,7 @@ void watchd_enable(struct watchd *w, int on) {
     }
     loop_timer_stop(w->kill_tm);
     loop_timer_stop(w->tm);
+    exitwatch_sync(NULL,0);
     w->settling = w->pending = 0;
     watchd_nl_down(w);
     /* И замеры групп: выключенный движок — ни одного пробуждения. */
@@ -1034,6 +1036,7 @@ void watchd_preempt(struct watchd *w) {
 }
 
 void watchd_stop(struct watchd *w) {
+    exitwatch_sync(NULL,0);
     if (w && w->run) {
         fo_pass_abort(w->run);
         w->run = NULL;

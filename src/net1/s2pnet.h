@@ -35,9 +35,9 @@
 #include "quic.h"
 
 #define S2P_NET_ABI_MAJOR 1
-#define S2P_NET_ABI_MINOR 6
+#define S2P_NET_ABI_MINOR 7
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.7.0"
+#define S2P_NET_VERSION "1.8.0"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */

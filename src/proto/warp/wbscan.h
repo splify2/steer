@@ -23,6 +23,7 @@ struct wb_pt {
     int warp;           /* trace сказал warp=on/plus */
     char colo[4];       /* IATA колонии Cloudflare */
     char cc[3];         /* страна колонии */
+    char exit_ip[46];
     char seen[3];       /* страна, которую видят сайты */
     char city[40];
 };

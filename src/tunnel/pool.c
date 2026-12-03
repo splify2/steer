@@ -82,8 +82,8 @@
  *
  * СТРАНА УЗЛА. В файл состояния — заявленная страна первого активного узла (флаг в имени, поле
  * node_cc) и, после проверки выхода (geo.c), фактическая (geo_cc). Проверка — один запрос через
- * устройство туннеля на подъём и на смену узла, поток pl_geo_thread; у пула с несколькими
- * активными узлами её нет: запрос ушёл бы на любой из них. Эти поля читает сторож групп
+ * устройство туннеля на подъём и на смену узла, поток pl_geo_thread; в пуле проверочный сокет
+ * закрепляется за конкретным живым слотом. Эти поля читает сторож групп
  * (daemon/fogroup.c) для only и exclude группы.
  */
 #define _GNU_SOURCE
@@ -125,7 +125,7 @@ static const char *pl_by_name(int b) {
 
 /* geo.c — только там, где есть TLS (libsteer, телефон): стенды пула без него собираются, и проверки
  * страны у них нет. */
-int geo_trace(const char *dev, char cc[3], char *why, size_t wn) __attribute__((weak));
+extern __typeof__(geo_trace_exit) geo_trace_exit __attribute__((weak));
 
 #define PL_LOG_W "steer[warn]: "
 #define PL_LOG_I "steer[info]: "
@@ -157,7 +157,7 @@ struct pl_sess {
     unsigned ep;                /* счёт смертей узлов на момент выбора (pl_stale) */
     int slot;                   /* -1 — нет */
     int nidx;                   /* индекс узла node; -1 — нет */
-    uint8_t udp, opened;        /* flow_open был, k — его ключ */
+    uint8_t udp, opened, trace;        /* flow_open был, k — его ключ */
     struct flow_key k;
 };
 #define PL_HDR 128
@@ -166,6 +166,9 @@ _Static_assert(sizeof(struct pl_sess) <= PL_HDR, "шапка сессии пул
 #define CINNER(s) ((const void *)((const unsigned char *)(s) + PL_HDR))
 
 struct pl_slot {
+    struct exit_sample geo;
+    unsigned geo_gen;
+    int geo_index, geo_attempts;
     int node;                   /* индекс узла; -1 — пусто */
     int up;                     /* жив: новые соединения идут сюда */
     unsigned gen;
@@ -223,9 +226,8 @@ static struct {
     unsigned sig_round;         /* круг замера, уже записанный в файл */
     /* Проверка страны выхода (geo.c): для какого узла сделана и что вышло. */
     int geo_busy;               /* поток проверки жив */
-    int geo_node;               /* узел, для которого результат; -1 — нет */
-    int geo_state;              /* 0 — нет, 1 — страна получена, 2 — не вышло */
-    char geo_cc[3];
+    int geo_slot, geo_seen;
+    unsigned short geo_port; /* локальный порт зарезервирован сокетом HTTPS до connect */
     unsigned geo_ver, sig_geo;  /* результат менялся / уже записан в файл */
 } g_pl = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -477,9 +479,8 @@ static void pl_publish_locked(void) {
     g_pl.oom_count = 0;
     g_pl.pub_n = ni;
     unsigned round = __atomic_load_n(&g_pl.lat_round, __ATOMIC_RELAXED);
-    /* Страна выхода проверяется на перемене состава, и только когда активный узел один: запрос
-     * ушёл бы на любой из нескольких. */
-    if (moved && ni == 1) pl_geo_kick();
+    /* Изменился состав — измерить только новые поколения живых слотов. */
+    if (moved && ni) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
     if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo && health == g_pl.sig_health) return;
     g_pl.sig_round = round;
@@ -511,16 +512,34 @@ static void pl_publish_locked(void) {
         char ncc[3];
         int has = pl_node_cc(idx[0], ncc);
         if (has) fprintf(f, ",\"node_cc\":\"%s\"", ncc);
+    }
+    fputs(",\"exits\":[",f);
+    int emitted = 0;
+    for (int i = 0; i < ni; i++) {
         pthread_mutex_lock(&g_pl.mu);
-        int gs = g_pl.geo_node == idx[0] ? g_pl.geo_state : 0;
-        char gcc[3] = { g_pl.geo_cc[0], g_pl.geo_cc[1], 0 };
+        if (!g_pl.live_valid) pl_index_live();
+        struct pl_slot *sl = i < g_pl.live_n ? &g_pl.slot[g_pl.live[i]] : NULL;
+        int valid = sl && sl->node == idx[i] && sl->geo_index == sl->node && sl->gen == sl->geo_gen;
+        struct exit_sample obs = valid ? sl->geo : (struct exit_sample){0};
         pthread_mutex_unlock(&g_pl.mu);
-        if (gs == 1) {
-            fprintf(f, ",\"geo_cc\":\"%s\"", gcc);
-            if (has && strcmp(ncc, gcc) != 0) fputs(",\"geo_mismatch\":true", f);
-        } else if (gs == 2) {
-            fputs(",\"geo_failed\":true", f);
-        }
+        if (!obs.at) continue;
+        fprintf(f,"%s{\"node\":",emitted++ ? "," : ""); jsonw_str(f,g_pl.cf.proto->name(pl_node(idx[i])));
+        fprintf(f,",\"ip\":\"%s\",\"cc\":\"%s\",\"at\":%lld}",obs.ip,obs.cc,obs.at);
+    }
+    fputc(']',f);
+    if (ni) {
+        pthread_mutex_lock(&g_pl.mu);
+        if (!g_pl.live_valid) pl_index_live();
+        struct pl_slot *sl = g_pl.live_n ? &g_pl.slot[g_pl.live[0]] : NULL;
+        int valid = sl && sl->node == idx[0] && sl->geo_index == sl->node && sl->geo_gen == sl->gen;
+        struct exit_sample obs = valid ? sl->geo : (struct exit_sample){0};
+        int failed = valid && sl->geo_attempts >= 2 && !obs.at;
+        pthread_mutex_unlock(&g_pl.mu);
+        if (obs.at) {
+            char ncc[3];
+            fprintf(f,",\"geo_cc\":\"%s\",\"geo_ip\":\"%s\",\"geo_at\":%lld",obs.cc,obs.ip,obs.at);
+            if (pl_node_cc(idx[0],ncc) && strcmp(ncc,obs.cc)) fputs(",\"geo_mismatch\":true",f);
+        } else if (failed) fputs(",\"geo_failed\":true",f);
     }
     if (watch_index) fprintf(f, ",\"watch_index\":\"%s\"", watch_index);
     if (g_pl.cf.proto->extra) fprintf(f, ",%s", g_pl.cf.proto->extra);
@@ -1196,69 +1215,60 @@ static void pl_kick(int i) {
 
 /* ---- страна выхода ---------------------------------------------------------------------------- */
 
-/* Единственный активный узел и устройство туннеля; -1 — узла нет или их несколько. Под замком. */
-static int pl_geo_target(char *dev, size_t n) {
-    int node = -1, cnt = 0;
-    for (int i = 0; i < g_pl.n; i++)
-        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) { node = g_pl.slot[i].node; cnt++; }
-    snprintf(dev, n, "%s", g_pl.dev);
-    return cnt == 1 && dev[0] ? node : -1;
+/* Один проверочный сокет за раз. bind(0) резервирует порт до connect;
+ * только поток к адресу trace с этим портом принудительно идёт в нужный слот.
+ * Без подтверждения от flow_open (например, маршрут ещё не установлен) ответа не публикуем. */
+static int pl_geo_bind(int fd, void *arg) {
+    (void)arg;
+    struct sockaddr_in a = {.sin_family=AF_INET};
+    socklen_t len = sizeof a;
+    if (bind(fd,(void *)&a,len) || getsockname(fd,(void *)&a,&len)) return -1;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.geo_port = ntohs(a.sin_port);
+    pthread_mutex_unlock(&g_pl.mu);
+    return 0;
 }
-
-/* Проверка страны выхода: один запрос через устройство на узел. Узел сменился, пока шёл запрос, —
- * результат ему не приписывается, и проверка идёт заново для нового. Не вышло — одна повторная
- * попытка через PL_GEO_RETRY_S, дальше поле geo_failed до следующей смены узла. */
 static void *pl_geo_thread(void *arg) {
     (void)arg;
-    int retried = 0, rnode = -1;
     for (;;) {
-        char dev[16], cc[3] = "", why[200];
+        int slot = -1;
         pthread_mutex_lock(&g_pl.mu);
-        int node = pl_geo_target(dev, sizeof dev);
-        if (node != rnode) { rnode = node; retried = 0; }
-        /* Конец — только здесь и под замком: перемена узла после публикации результата либо уже видна
-         * этой проверке, либо позовёт новый поток (busy снят вместе с проверкой). */
-        if (node < 0 || (g_pl.geo_node == node && (g_pl.geo_state == 1 || (g_pl.geo_state == 2 && retried)))) {
-            g_pl.geo_busy = 0;
-            pthread_mutex_unlock(&g_pl.mu);
-            return NULL;
+        for (int i=0;g_pl.dev[0] && i<g_pl.n;i++) {
+            struct pl_slot *sl=&g_pl.slot[i];
+            if (!sl->up || sl->node<0) continue;
+            if (sl->geo_gen!=sl->gen || sl->geo_index!=sl->node) {
+                sl->geo_gen=sl->gen; sl->geo_index=sl->node;
+                sl->geo_attempts=0; sl->geo.at=0;
+            }
+            if (!sl->geo.at && sl->geo_attempts<2) { slot=i; break; }
+        }
+        if (slot<0) { g_pl.geo_busy=0; pthread_mutex_unlock(&g_pl.mu); return NULL; }
+        struct pl_slot *sl=&g_pl.slot[slot];
+        int node=sl->node; unsigned gen=sl->gen;
+        char dev[sizeof g_pl.dev],why[200]="";
+        memcpy(dev,g_pl.dev,sizeof dev);
+        g_pl.geo_slot=slot; g_pl.geo_seen=0;
+        pthread_mutex_unlock(&g_pl.mu);
+        struct exit_sample obs={0};
+        int rc=geo_trace_exit(dev,&obs,why,sizeof why,pl_geo_bind,NULL);
+        pthread_mutex_lock(&g_pl.mu);
+        int retry=0;
+        g_pl.geo_port=0;
+        if (sl->node==node && sl->gen==gen && sl->up) {
+            sl->geo_attempts++;
+            if (!rc && g_pl.geo_seen) sl->geo=obs;
+            else retry=sl->geo_attempts<2;
         }
         pthread_mutex_unlock(&g_pl.mu);
-        int rc = geo_trace(dev, cc, why, sizeof why);
-        char nd[16];
-        pthread_mutex_lock(&g_pl.mu);
-        if (pl_geo_target(nd, sizeof nd) != node) {         /* узел сменился во время запроса */
-            pthread_mutex_unlock(&g_pl.mu);
-            continue;
-        }
-        g_pl.geo_node = node;
-        g_pl.geo_state = rc == 0 ? 1 : 2;
-        if (rc == 0) memcpy(g_pl.geo_cc, cc, 3);
-        pthread_mutex_unlock(&g_pl.mu);
-        __atomic_add_fetch(&g_pl.geo_ver, 1, __ATOMIC_RELEASE);
-        if (rc == 0) {
-            char ncc[3];
-            if (pl_node_cc(node, ncc) && strcmp(ncc, cc) != 0)
-                fprintf(stderr, PL_LOG_W "узел %s назван страной %s, а выход виден из %s\n",
-                        g_pl.cf.proto->name(pl_node(node)), ncc, cc);
-        } else {
-            fprintf(stderr, PL_LOG_I "страна выхода не определилась: %s\n", why);
-        }
+        __atomic_add_fetch(&g_pl.geo_ver,1,__ATOMIC_RELEASE);
         pl_publish();
-        if (rc != 0 && !retried) {
-            retried = 1;
-            struct timespec ts = { g_geo_retry_s, 0 };
-            while (nanosleep(&ts, &ts) != 0) {}
-            pthread_mutex_lock(&g_pl.mu);
-            g_pl.geo_state = 0;                 /* повтор: «не вышло» до результата не показывается */
-            pthread_mutex_unlock(&g_pl.mu);
-        }
+        if (retry) sleep(g_geo_retry_s);
     }
 }
 
 /* Позвать проверку страны на перемене узла. Поток один: идущий сам перепроверит, если узел сменился. */
 static void pl_geo_kick(void) {
-    if (!geo_trace) return;                         /* сборка без TLS */
+    if (!geo_trace_exit || getenv("STEER_NO_EXIT_TRACE")) return;                         /* сборка без TLS */
     pthread_mutex_lock(&g_pl.mu);
     int run = !g_pl.geo_busy;
     g_pl.geo_busy = 1;
@@ -1648,7 +1658,11 @@ static int pl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     (void)ctx;
     struct pl_sess *s = sess;
     pthread_mutex_lock(&g_pl.mu);
-    pl_bind(s, pl_pick(k));
+    s->trace = !udp && !k->v6 && g_pl.geo_port && k->sport == g_pl.geo_port &&
+               k->dport == 443 && k->dst == htonl(0x01010101);
+    if (s->trace) g_pl.geo_seen = 1;
+    int slot = s->trace ? g_pl.geo_slot : pl_pick(k);
+    pl_bind(s, slot >= 0 && g_pl.slot[slot].node >= 0 ? slot : -1);
     pthread_mutex_unlock(&g_pl.mu);
     if (!s->node) return -1;
     s->k = *k;
@@ -1750,7 +1764,7 @@ static int pl_match(const void *ctx, const void *dst, const void *src) {
     int live = sl->gen == s->gen && sl->up;
     pthread_mutex_unlock(&g_pl.mu);
     if (!live) return -1;
-    if (g_pl.cf.by == POOL_BY_CONNECTION) return 1;
+    if (!d->trace && g_pl.cf.by == POOL_BY_CONNECTION) return 1;
     return d->slot == s->slot;
 }
 
@@ -1871,7 +1885,7 @@ static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
     }
     for (size_t k = 0; k < g_pl.lat_n; k++) g_pl.lat[k] = -2;
     for (size_t k = 0; k < g_pl.lat_n * PL_LAT_SAMPLES; k++) g_pl.smp[k] = -1;
-    g_pl.geo_node = -1;
+    g_pl.geo_port = 0;
     g_pl.deaths = 0;
     if (g_pl.cf.active < 1) g_pl.cf.active = 1;
     /* Слотов — не больше кандидатов: держать активными больше узлов, чем их есть, нечем. */

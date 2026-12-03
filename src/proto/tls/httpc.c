@@ -44,6 +44,7 @@
 #include "tls13.h"
 #include "roots.h"
 #include "httpc.h"
+#include "exittrace.h"
 #include "sockmark.h"
 
 #ifndef STEER_VERSION
@@ -297,6 +298,8 @@ struct conn {
 };
 
 struct ctx {
+    int (*prepare)(int,void *);
+    void *prepare_arg;
     const struct http_req *q;
     struct http_resp *r;
     char *why;
@@ -353,6 +356,7 @@ static int connect_one(struct ctx *c, const struct sockaddr *sa, socklen_t sl, l
         close(fd);
         return -1;
     }
+    if (c->prepare && c->prepare(fd,c->prepare_arg)) { WHY("не удалось привязать сокет пробы"); close(fd); return -1; }
     if (connect(fd, sa, sl) != 0) {
         if (errno != EINPROGRESS) { WHY("соединение: %s", strerror(errno)); close(fd); return -1; }
         struct pollfd p = { fd, POLLOUT, 0 };
@@ -759,7 +763,8 @@ static int send_request(struct ctx *c, struct conn *k, const struct url *u, cons
 
 static int is_redirect(int st) { return st == 301 || st == 302 || st == 303 || st == 307 || st == 308; }
 
-int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent) {
+int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent,
+                      int (*prepare)(int,void *), void *arg) {
     if (sent) *sent = 0;
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
@@ -771,7 +776,7 @@ int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, s
     if (!ok_method) { WHY("метод %s не поддержан", method); return HTTPC_EURL; }
     const void *body = q->body;
     size_t body_n = q->body ? q->body_n : 0;
-    struct ctx c = { .q = q, .r = r, .why = why, .wn = wn, .sink_fd = -1 };
+    struct ctx c = { .prepare = prepare, .prepare_arg = arg, .q = q, .r = r, .why = why, .wn = wn, .sink_fd = -1 };
     /* Общий срок есть всегда, если его не сняли явно (total_ms < 0): без него сервер, отдающий тело по байту
      * чаще idle_ms, держал вызов бесконечно (аудит 2.1.0, F2). См. HTTPC_TOTAL_DEFAULT_MS. */
     long total = q->total_ms > 0 ? q->total_ms : q->total_ms < 0 ? 0 : HTTPC_TOTAL_DEFAULT_MS;
@@ -938,6 +943,32 @@ out:
     return rc;
 }
 
+int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent) {
+    return http_get_prepared(q,r,why,wn,sent,NULL,NULL);
+}
+
 int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn) {
     return http_get_tracked(q,r,why,wn,NULL);
+}
+
+struct trace_body { char data[4096]; size_t n; };
+static int trace_collect(void *arg, const void *buf, size_t n) {
+    struct trace_body *b = arg;
+    if (n >= sizeof(b->data) - b->n || memchr(buf,0,n)) return -1;
+    memcpy(b->data+b->n,buf,n); b->n += n; b->data[b->n] = 0;
+    return 0;
+}
+int http_exit_trace(const char *dev, uint32_t mark, int v6, struct exit_sample *s, char *why,
+                    size_t wn, int (*prepare)(int, void *), void *arg) {
+    struct trace_body b = {0};
+    struct http_req q = {.url="https://one.one.one.one/cdn-cgi/trace",
+        .addr=v6 ? "2606:4700:4700::1111" : "1.1.1.1", .mark=mark, .dev=dev,
+        .body_cb=trace_collect, .cb_arg=&b, .max_body=sizeof(b.data)-1, .max_redirects=-1, .total_ms=8000};
+    struct http_resp r;
+    int rc = http_get_prepared(&q,&r,why,wn,NULL,prepare,arg);
+    if (!rc && (r.status != 200 || exit_parse(b.data,s))) {
+        snprintf(why,wn,"ответ %d без IP/страны",r.status); rc = -1;
+    }
+    http_resp_free(&r);
+    return rc;
 }

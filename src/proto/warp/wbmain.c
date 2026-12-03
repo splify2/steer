@@ -98,7 +98,7 @@ struct member {
     char name[32], device[32], over[32];
     uint32_t sock_mark;         /* метка сокетов туннеля члена (подложка или «мимо каналов») */
     pthread_mutex_t live;
-    int probe_safe;
+    int probe_safe, trace_used;
     _Atomic int recovery;
     long long pin_since, retry_at;
     int streak;
@@ -329,6 +329,7 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     }
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
+    m->observed_at = 0;
     m->generation++;
     snprintf(m->colo, sizeof(m->colo), "%s", p->colo);
     snprintf(m->seen, sizeof(m->seen), "%s", p->seen);
@@ -525,6 +526,7 @@ static int member_alive(struct member *m) {
         pthread_mutex_unlock(&m->geo.mu);
         return echo || (m->observed_at && m->verdict >= 0);
     }
+    if (echo && !m->trace_used) return 1;
     if (echo && m->observed_at && time(NULL) >= m->observed_at && time(NULL) - m->observed_at < 180) return 1;
     struct wb_pt p;
     memset(&p, 0, sizeof(p));
@@ -853,6 +855,7 @@ static void state_write(struct wb *w, const char *why) {
         nullable_str(f, ok ? NULL : m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL);
         fputs(",\"geo\":{\"colo\":", f);
         nullable_str(f, observed ? m->observed.colo : NULL);
+        fputs(",\"ip\":", f); nullable_str(f,observed ? m->observed.exit_ip : NULL);
         fputs(",\"colo_country\":", f);
         nullable_str(f, observed ? m->observed.cc : NULL);
         fputs(",\"seen_country\":", f);
@@ -968,6 +971,8 @@ static int load(struct wb *w, const struct pk_out *po) {
         w->n++;
         pthread_mutex_init(&m->live,NULL);
         m->owner = w;
+        m->trace_used = !getenv("STEER_NO_EXIT_TRACE");
+        pkj_bool(pkj_get(mj,"trace_used"), &m->trace_used);
         m->strict = (w->cc_n || w->xcc_n) && !strcmp(pk_key_str(po, "geo_policy") ?: "candidate_only", "enforce");
         m->verdict = -1;
         snprintf(m->name, sizeof m->name, "%s", nm);

@@ -166,6 +166,7 @@ static int status(const struct pkj *ctx) {
             fputs("null", stdout);
         fputs(",\"geo\":{\"colo\":", stdout);
         js(geo ? str(geo, "colo") : str(r, "colo"));
+        string_field(geo, "ip");
         string_field(geo, "colo_country");
         fputs(",\"seen_country\":", stdout);
         js(geo ? str(geo, "seen_country") : str(r, "seen"));

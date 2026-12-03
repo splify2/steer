@@ -88,6 +88,7 @@ struct http_resp {
 /* 0 — ответ получен (любой статус, в том числе 404 и 304; смотри r->status); отрицательное — код
  * выше, why (если не NULL) — одной строкой. r заполняется и при отказе (то, что успело). */
 int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn);
+int http_get_prepared(const struct http_req *, struct http_resp *, char *, size_t, int *, int (*)(int,void *), void *);
 int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent);
 void http_resp_free(struct http_resp *r);
 

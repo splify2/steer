@@ -977,6 +977,22 @@ static inline const struct output *rule_out(const struct spec *sp, const struct 
     return &sp->out[r->out];
 }
 
+/* Используется включённым правилом или как член группы. */
+static inline int output_trace_ref(const struct spec *s, const struct output *o, const struct output *skip_group) {
+    if (!s) return 0;
+    for (size_t i=0;i<s->rule_n;i++) if (!s->rule[i].disabled && rule_out(s,&s->rule[i])==o) return 1;
+    for (size_t i=0;i<s->out_n;i++) {
+        if (&s->out[i]==skip_group) continue;
+        const struct group_cfg *g = out_group(&s->out[i]);
+        for (size_t j=0;g && j<g->members_n;j++) if (spec_out(s,g->members[j])==o) return 1;
+    }
+    return 0;
+}
+
+static inline int output_trace_used(const struct spec *s, const struct output *o) {
+    return output_trace_ref(s, o, NULL);
+}
+
 /* The port `steer dnsd` listens on and the redirect points at. One constant, so
  * the two halves cannot disagree about where DNS is being steered. */
 #define DNS_PORT 5300

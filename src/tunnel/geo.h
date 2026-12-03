@@ -3,6 +3,8 @@
 #define STEER_GEO_H
 
 #include <stddef.h>
+#include "exittrace.h"
+int geo_trace_exit(const char *dev, struct exit_sample *, char *, size_t, int (*)(int,void *), void *);
 
 /* Спросить trace Cloudflare через устройство dev: cc — две заглавные буквы страны (loc=). 0 — страна
  * получена; -1 — нет, why — почему. Блокирует до 8 с на цель, зовут из своего потока. */

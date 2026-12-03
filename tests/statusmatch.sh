@@ -88,6 +88,31 @@ check "  состояние помощника — полем plugin.state" "1" 
       "$(printf '%s' "$outp" | grep -c '"state":{"pid":[0-9]*,"active":\[{"n":2,"name":"nl-2"}\],"want":1}}')"
 check "  и прежним полем протокола (vless)" "1" \
       "$(printf '%s' "$outp" | grep -c '}},"vless":{"pid":[0-9]*,"active":\[{"n":2,"name":"nl-2"}\],"want":1}')"
+printf '{"pid":%d,"exits":[{"node":"первый","ip":"203.0.113.1","cc":"DE","at":77},{"node":"другой","ip":"2001:db8::8","cc":"NL","at":78}]}\n' "$$" > "$tmp/state/plugin/vless/loc.status.json"
+outp="$("$BIN" status --spec "$tmp/spec.json" --state-dir "$tmp/state")"
+check "общий status: оба узла, адрес не из endpoint, время из наблюдения" '203.0.113.1 DE 77 2 2001:db8::8' \
+    "$(printf '%s' "$outp" | python3 -c 'import json,sys; o=json.load(sys.stdin)["outputs"]["loc"]; print(o["exit_ip"],o["exit_cc"],o["exit_at"],len(o["exits"]),o["exits"][1]["ip"])')"
+# У вложенной группы адрес берётся у выбранного листа; у warp — у члена, не из endpoint.
+cat > "$tmp/nested.yaml" <<EOF
+version: 2
+outputs:
+  loc: {kind: tunnel, protocol: vless, subscription: ./sub.txt, device: lo}
+  g: {kind: group, members: [loc]}
+  outer: {kind: group, members: [g]}
+  cf: {kind: warp, count: 2}
+EOF
+mkdir -p "$tmp/state/plugin/warpbox"
+printf '{"pid":%d,"members":[{"out":"cf.1","ip":"192.0.2.1","geo":{"ip":"198.51.100.1","seen_country":"FR","observed_at":80}}]}\n' "$$" > "$tmp/state/plugin/warpbox/cf.status.json"
+"${STEER:-./build/steer}" apply --dry-run --spec "$tmp/nested.yaml" --state-dir "$tmp/state" >/dev/null
+check "подготовлена спека с вложенной группой и WARP" 0 "$?"
+"$BIN" status --spec "$tmp/nested.yaml" --state-dir "$tmp/state" | python3 -c '
+import sys,json
+o=json.load(sys.stdin)["outputs"]
+assert o["outer"]["exit_ip"] == o["loc"]["exit_ip"] == "203.0.113.1"
+assert [(r["member"],r["node"]) for r in o["outer"]["exits"]] == [("g","первый"),("g","другой")]
+assert o["cf.1"]["exits"] == [{"node":"cf.1","ip":"198.51.100.1","cc":"FR","at":80}]
+assert o["cf.2"]["exits"] == [] and "exit_ip" not in o["cf.2"]'
+check "условия выбора IP группы и членов WARP" 0 "$?"
 printf '{"pid":999999999,"active":[]}\n' > "$tmp/state/plugin/vless/loc.status.json"
 outp="$($BIN status --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "  файл мёртвого процесса не печатается" "0" "$(printf '%s' "$outp" | grep -c '"vless":{')"

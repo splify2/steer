@@ -123,11 +123,12 @@ with tempfile.TemporaryDirectory() as tmp:
     new["keys"] = {"transport": "masque", "geo_policy": "enforce", "exclude_countries": "ru"}
     row = new["state"]["members"][0]
     row.update(
-        geo=dict(verdict="allowed", warp=True, observed_at=int(time.time())),
+        geo=dict(verdict="allowed", warp=True, ip="2001:db8::8", observed_at=int(time.time())),
         generation=3,
         metrics=dict(rx_bytes="18446744073709551615", tx_bytes="0"),
     )
     s = call("warp-status", "cf", context=new)
+    assert s["members"][1]["geo"]["ip"] == "2001:db8::8" and s["members"][1]["endpoint"]["ip"] == "192.0.2.1"
     assert s["members"][1]["metrics"]["rx_bytes"] == "18446744073709551615" and s["selected"] == 2
     assert call("warp-status", "cf", context=dict(new, state_json=json.dumps(new["state"])))["selected"] == 2
     assert call("warp-status", "cf", context=dict(new, state_json='{},"pid":42'))["selected"] is None

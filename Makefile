@@ -817,7 +817,7 @@ $(BUILD)/trdialmatch: tests/trdialmatch.c src/proto/transport/trdial.c src/proto
 # поэтому он входит в обычный make test, как submatch и visionmatch.
 $(BUILD)/xswirematch: tests/xswirematch.c src/proto/xsteer/xswire.c src/proto/xsteer/xswire.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/xswirematch.c
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 # Стенд поддельного соединения: порог мёртвого пути и учёт своей незанятости. Входит в обычный
 # make test по той же причине, что xswirematch: ни сети, ни криптобиблиотеки — время приходит аргументом,
@@ -1251,3 +1251,16 @@ warp-transaction-test:
 tags-test: all
 	STEER=$(BUILD)/steer python3 tests/tagmatch.py
 test: tags-test
+
+$(BUILD)/exittracematch: tests/exittracematch.c src/lib/exittrace.h
+	$(CC) $(CFLAGS) -Isrc/lib $< -o $@
+.PHONY: exit-trace-test
+exit-trace-test: $(BUILD)/exittracematch
+	$(BUILD)/exittracematch
+test: exit-trace-test
+$(BUILD)/exitwatchmatch: tests/exitwatchmatch.c src/daemon/exitwatch.c src/daemon/exitwatch.h src/lib/exittrace.h
+	$(CC) $(CFLAGS) $(filter %.c,$^) -pthread -Wl,--wrap=clock_gettime -o $@
+.PHONY: exit-watch-test
+exit-watch-test: $(BUILD)/exitwatchmatch
+	$(BUILD)/exitwatchmatch
+test: exit-watch-test

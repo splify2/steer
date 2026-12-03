@@ -34,6 +34,8 @@
 #include "jsonw.h"
 #include "plugso.h"
 #include "torrent.h"
+#include "ynode.h"
+#include "exitwatch.h"
 
 
 /* ---- status --------------------------------------------------------------- */
@@ -232,6 +234,90 @@ void status_extra_source(void (*fn)(FILE *out, const char *out_name)) {
     g_status_extra = fn;
 }
 
+/* Один снимок наблюдений на ответ: группа читает те же узлы, что и выход. */
+struct exit_row { const char *node; struct exit_sample value; };
+struct exit_view { struct exit_row *rows; size_t n; struct ydoc *doc; };
+static const char *scalar(const struct ynode *n) { return n && n->kind == YN_SCALAR ? n->str : NULL; }
+static void append_exit(struct exit_view *v, const char *node, const struct exit_sample *value) {
+    struct exit_row *rows = realloc(v->rows, (v->n+1)*sizeof(*rows));
+    if (!rows) return;
+    v->rows=rows; rows[v->n++]=(struct exit_row){node,*value};
+}
+static void read_exit(struct exit_view *v, const char *node, const struct ynode *obj, int warp) {
+    const char *ip=scalar(ynode_get(obj,"ip"));
+    const char *cc=scalar(ynode_get(obj,warp ? "seen_country" : "cc"));
+    long at; unsigned char addr[16];
+    if (!node || !ip || !cc || strlen(cc)!=2 || strspn(cc,"ABCDEFGHIJKLMNOPQRSTUVWXYZ")!=2 ||
+        (inet_pton(AF_INET,ip,addr)!=1 && inet_pton(AF_INET6,ip,addr)!=1) ||
+        ynode_long(ynode_get(obj,warp ? "observed_at" : "at"),&at) || at<=0) return;
+    struct exit_sample value={.at=at};
+    strcpy(value.ip,ip); strcpy(value.cc,cc); append_exit(v,node,&value);
+}
+static struct exit_view *exit_views(const struct spec *sp) {
+    struct exit_view *v=calloc(sp->out_n,sizeof *v);
+    if (!v) return NULL;
+    for (size_t i=0;i<sp->out_n;i++) {
+        const struct output *o=&sp->out[i];
+        struct exit_sample s;
+        if (exitwatch_sample(o,&s)) append_exit(&v[i],o->name,&s);
+        char *txt=plugin_out_state(o);
+        if (!txt) continue;
+        struct err e={0};
+        v[i].doc=ydoc_parse_buf(txt,strlen(txt),o->name,&e); free(txt);
+        if (!v[i].doc) continue;
+        const struct ynode *root=ydoc_root(v[i].doc), *rows=ynode_get(root,"exits");
+        for (size_t j=0;j<ynode_len(rows);j++) {
+            const struct ynode *row=ynode_at(rows,j);
+            read_exit(v+i,scalar(ynode_get(row,"node")),row,0);
+        }
+        if (!out_owned_by(o,"warpbox",o->name)) continue;
+        rows=ynode_get(root,"members");
+        for (size_t j=0;j<ynode_len(rows);j++) {
+            const struct ynode *row=ynode_at(rows,j);
+            const char *name=scalar(ynode_get(row,"out"));
+            const struct output *child=name ? out_by_name(sp,name) : NULL;
+            if (child && out_owned_by(child,"warpbox",o->name))
+                read_exit(v+(child-sp->out),child->name,ynode_get(row,"geo"),1);
+        }
+    }
+    return v;
+}
+static void live_exits(FILE *out,const struct spec *sp,const struct exit_view *v,size_t i,
+                       const char *member,unsigned char *seen,int *written) {
+    if (seen[i]) return;
+    seen[i]=1;
+    const struct group_cfg *g=out_group(&sp->out[i]);
+    if (g && !g->shown) {
+        for (size_t j=0;j<g->members_n;j++) if (g->alive[j] && spec_is_named(g->members[j])) {
+            const struct output *m=spec_out(sp,g->members[j]);
+            live_exits(out,sp,v,m-sp->out,member ? member : m->name,seen,written);
+        }
+    } else for (size_t j=0;j<v[i].n;j++) {
+        const struct exit_row *r=&v[i].rows[j];
+        fputs((*written)++ ? ",{\"node\":" : "{\"node\":",out); jsonw_str(out,r->node);
+        if (member) { fputs(",\"member\":",out); jsonw_str(out,member); }
+        fprintf(out,",\"ip\":\"%s\",\"cc\":\"%s\",\"at\":%lld}",r->value.ip,r->value.cc,r->value.at);
+    }
+}
+static void emit_exits(FILE *out,const struct spec *sp,const struct exit_view *v,size_t i) {
+    if (!v) return;
+    size_t selected=i;
+    for (size_t depth=0;depth<sp->out_n;depth++) {
+        const struct group_cfg *g=out_group(&sp->out[selected]);
+        if (!g || g->shown) break;
+        if (g->cur<0 || (size_t)g->cur>=g->members_n || !g->alive[g->cur] || !spec_is_named(g->members[g->cur])) { selected=sp->out_n; break; }
+        selected=(size_t)(spec_out(sp,g->members[g->cur])-sp->out);
+    }
+    if (selected<sp->out_n && v[selected].n) {
+        const struct exit_sample *s=&v[selected].rows[0].value;
+        fprintf(out,",\"exit_ip\":\"%s\",\"exit_cc\":\"%s\",\"exit_at\":%lld",s->ip,s->cc,s->at);
+    }
+    unsigned char *seen=calloc(sp->out_n,1); int written=0;
+    fputs(",\"exits\":[",out);
+    if (seen) live_exits(out,sp,v,i,NULL,seen,&written);
+    fputc(']',out); free(seen);
+}
+
 /* Сам ответ. Поток параметром, потому что печатается он ДВАЖДЫ в разные места: в снимок на
  * диске и человеку (точнее, тому, кто позвал). Считать его два раза было бы вдвое дороже
  * ровно того, ради чего снимок и заведён. */
@@ -266,7 +352,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
                  "\"features\":[\"lan_devices\",\"nodes\",\"pool\",\"active_device\","
                  "\"status_cache\",\"xslink\",\"xsteer_state\",\"spec_schema2\",\"awg\","
                  "\"via\",\"failed\",\"groups\",\"balance_by\",\"exclude\",\"node_only\",\"group_only\",\"node_geo\",\"lat_score\",\"active_nodes\",\"block\",\"spec_json\",\"pool_latency\","
-                 "\"dns_groups\",\"dns_other\",\"dns_fragment\",\"dns_h3\",\"torrent\"]",
+                 "\"exit_ip\",\"output_tags\",\"group_pin\",\"dns_groups\",\"dns_other\",\"dns_fragment\",\"dns_h3\",\"torrent\"]",
             (long)time(NULL));
     /* Локальные устройства — следом: интерфейс показывает, с чего забирается трафик, и
      * без этого поля ему пришлось бы читать спеку вторым источником, то есть однажды
@@ -275,6 +361,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
     for (size_t i = 0; i < sp->lan_dev_n; i++)
         fprintf(out, "%s\"%s\"", i ? "," : "", sp->lan_dev[i]);
     fprintf(out, "],\"outputs\":{");
+    struct exit_view *views=exit_views(sp);
     for (size_t i = 0; i < sp->out_n; i++) {
         char devpath[128];
         int up = 0;
@@ -439,10 +526,15 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
         /* То, что о помощнике выхода знает демон по его событиям (у моста tgws — отставленные
          * пути, paths_down): только в ответе демона-супервизора, подкоманда о них не знает. */
         if (g_status_extra) g_status_extra(out, sp->out[i].name);
+        emit_exits(out,sp,views,i);
         plugso_status_out(out, sp->out[i].name);
         fprintf(out, "}");
     }
     fprintf(out, "}");
+    if (views) {
+        for (size_t i=0;i<sp->out_n;i++) { free(views[i].rows); if (views[i].doc) ydoc_free(views[i].doc); }
+        free(views);
+    }
     /* Плагины ядра: id, версия, состояние и причина (spec-fields.md, раздел 8). Поля нет, пока ни
      * одного плагина на машине нет — status прежний до байта. */
     if (plugin_n()) {

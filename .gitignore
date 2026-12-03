@@ -27,6 +27,8 @@ build/gcm-size
 # бинарный дифф на ровном месте и лишний повод для конфликта (I-237).
 build/httpmatch
 build/hy2rasmbudget
+build/exittracematch
+build/exitwatchmatch
 build/clock64match
 build/loopfairmatch
 build/httpsget

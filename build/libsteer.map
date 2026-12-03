@@ -80,6 +80,7 @@ LIBSTEER_1 {
     group_set_name_mixed;
     group_tolerance_ms;
     group_why_name;
+    http_exit_trace;
     http_get;
     http_resp_free;
     iface_missing_gateway;

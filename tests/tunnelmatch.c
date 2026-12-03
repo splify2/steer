@@ -3632,11 +3632,19 @@ static void t_pool_score(void) {
 /* Проверка страны выхода: заявленная по флагу в имени и фактическая из geo_trace; расхождение — флаг. */
 static char g_geo_cc[3] = "DE";
 static int g_geo_rc, g_geo_calls;
-int geo_trace(const char *dev, char cc[3], char *why, size_t wn) {
-    (void)dev;
+int geo_trace_exit(const char *dev, struct exit_sample *obs, char *why, size_t wn, int (*prepare)(int,void *), void *arg) {
+    if (strcmp(dev,"tun9")) return -1; /* Только geo-фикстура реализует flow_open. */
     __atomic_add_fetch(&g_geo_calls, 1, __ATOMIC_RELAXED);
     if (g_geo_rc) { snprintf(why, wn, "стенд: нет ответа"); return -1; }
-    memcpy(cc, g_geo_cc, 3);
+    int fd = socket(AF_INET,SOCK_STREAM,0);
+    if (fd < 0) return -1;
+    if (prepare(fd,arg)) { close(fd); return -1; }
+    struct flow_key key = {.dst=htonl(0x01010101),.sport=g_pl.geo_port,.dport=443};
+    void *s = calloc(1,g_pl_ops.sess_size);
+    pl_clear(s); pl_flow_open(NULL,s,&key,0);
+    snprintf(obs->ip,sizeof obs->ip,"192.0.2.%d",((struct pl_sess *)s)->nidx+1);
+    obs->at = 100; memcpy(obs->cc,g_geo_cc,3);
+    free(s); close(fd);
     return 0;
 }
 
@@ -3722,7 +3730,7 @@ static void t_pool_geo(void) {
     check(g_geo_calls == 2 && strstr(b, "\"geo_failed\":true") && !strstr(b, "geo_cc"),
           "страна: не вышло — одна повторная попытка и geo_failed");
 
-    /* Несколько активных узлов — проверки нет: запрос ушёл бы на любой. */
+    /* Разным активным узлам соответствуют разные проверочные соединения. */
     g_geo_rc = 0; g_geo_calls = 0;
     pool_new(2, BY_CONNECTION, 3, "geo");
     snprintf(g_pl.dev, sizeof g_pl.dev, "tun9");
@@ -3730,8 +3738,8 @@ static void t_pool_geo(void) {
     g_pl.slot[1].up = 1;
     pl_publish();
     geo_wait();
-    check(g_geo_calls == 0, "страна: активных узлов два — проверки нет");
-    geo_state_file(dir, "geo");
+    b = geo_state_file(dir,"geo");
+    check(g_geo_calls == 2 && strstr(b,"192.0.2.1") && strstr(b,"192.0.2.2"), "у двух активных узлов свои IP выхода");
     g_geo_retry_s = PL_GEO_RETRY_S;
     snprintf(g_fn[0].name, sizeof g_fn[0].name, "n0");
     rmdir(dir);

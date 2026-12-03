@@ -42,6 +42,7 @@
 #include "wbns.h"
 #include "wbping.h"
 #include "wbscan.h"
+#include "exittrace.h"
 #include "wbpolicy.h"
 #include "wbcandidate.h"
 
@@ -233,6 +234,8 @@ static int trace_via(const struct wb_route *rt, struct wb_pt *p) {
     int ok = r.status == 200 && r.body;
     if (ok) {
         char w[16];
+        struct exit_sample sample;
+        if (!exit_parse(r.body,&sample)) memcpy(p->exit_ip,sample.ip,sizeof sample.ip);
         trace_field(r.body, "colo", p->colo, sizeof(p->colo));
         trace_field(r.body, "loc", p->seen, sizeof(p->seen));
         wb_cc_normalize(p->seen);
