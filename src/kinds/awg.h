@@ -202,6 +202,7 @@ size_t awg_revive_names(const struct spec *sp, const struct output *o, struct ki
  * сбрасываются, и первый же пакет начинает рукопожатие. Для смены точки на ходу (модуль
  * steer-warpbox): прежняя сессия у новой точки (другая колония Cloudflare) неизвестна, и с ней
  * туннель молчал бы до повторного рукопожатия по сроку WireGuard (около 15 с). 0 — перенастроено. */
+int awg_refresh_staged(const struct spec *sp,const struct output *o);
 int awg_refresh(const struct spec *sp, const struct output *o);
 /* ПАМЯТЬ СТОРОЖА: замеры счётчиков между проходами (см. «здоровье» в awg.c) — в памяти, а не в
  * файле <state>/awg-<устройство>.hs. Зовут долгоживущие сторожа — `failover --loop` (watch.c) и

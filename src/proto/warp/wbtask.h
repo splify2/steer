@@ -4,6 +4,17 @@
 /* Private local owner messages. The request travels on the reply socket so a
  * stale datagram from an old job can never acknowledge this one. */
 enum wb_action { WB_RESET, WB_SCAN, WB_APPLY, WB_UNPIN, WB_REPICK, WB_RESTART, WB_ROTATE };
+static inline const char *wb_action_name(int a) {
+    static const char *const names[] = {"repair_reset", "scan",    "apply_candidate", "unpin",
+                                        "repick",       "restart", "rotate"};
+    return a >= 0 && a <= WB_ROTATE ? names[a] : "unknown";
+}
+struct wb_row {
+    int slot, preserved;
+    const char *state, *error;
+    char old_ip[48], new_ip[48];
+    unsigned old_port, new_port;
+};
 struct wb_task {
     char rev[33], id[33], out[32], candidate[33];
     int act, slot, n, flags, selected;
@@ -15,4 +26,5 @@ struct wb_work {
 int wb_dispatch(int fd, int lease, const struct wb_work *work);
 int wb_take(int peer, struct wb_work *work, int *slot);
 int wb_finish_report(const struct wb_work *work, const char *state, const char *err, const struct wb_candidates *scan);
+int wb_rows_report(const struct wb_work *, const struct wb_row *, int);
 #endif

@@ -167,6 +167,7 @@
 #include "ynode.h"
 #include "jsonw.h"
 #include "ownerlease.h"
+#include "ownergate.h"
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
@@ -978,31 +979,59 @@ static void lease_tick(struct loop *l, struct loop_timer *t, void *arg) {
     (void)t;
     lock_release(arg);
 }
+/* Called on the daemon event loop, from the authorized owner's event socket.
+ * Byte 1 is already held by the helper. Death/close releases it even on a lost
+ * ACK. */
+static int phase_gate(void *arg, const struct output *group,
+                      const char *revision, int lease) {
+  struct ctl_srv *s = arg;
+  struct steerd *d = &s->d;
+  char rev[33], fp[17];
+  if (s->lock_owner || s->lockq || s->hup_pending)
+    return OG_BUSY;
+  if (!d->have || d->err[0] || !s->on || !s->rec.valid || !s->watch ||
+      !s->owner_epoch || !group->owner_revision ||
+      strcmp(s->applied_source, d->fp))
+    return OG_STALE;
+  snprintf(rev, sizeof rev, "%016llx%016llx",
+           (unsigned long long)s->owner_epoch,
+           (unsigned long long)group->owner_revision);
+  steerd_spec_fp(plat_spec_resolve(d->spec_path), fp);
+  if (strcmp(fp, d->fp) || strcmp(rev, revision))
+    return OG_STALE;
+  s->lease_fd = fcntl(lease, F_DUPFD_CLOEXEC, 5);
+  if (s->lease_fd < 0)
+    return OG_IO;
+  s->lock_owner = &s->lease_guard;
+  loop_timer_set(s->lease_tm, 10);
+  return OG_OK;
+}
 static void lock_release(struct ctl_srv *s) {
-    if (s->lease_fd >= 0) {
-        owner_lock(s->lease_fd, 0, F_UNLCK); /* no new commits, even from a delayed adapter */
-        if (owner_lock(s->lease_fd, 1, F_WRLCK) < 0) {
-            s->lock_owner = &s->lease_guard;
-            loop_timer_set(s->lease_tm, 10);
-            return;
-        }
-        close(s->lease_fd);
-        s->lease_fd = -1;
+  if (s->lease_fd >= 0) {
+    owner_lock(s->lease_fd, 0,
+               F_UNLCK); /* no new commits, even from a delayed adapter */
+    if (owner_lock(s->lease_fd, 1, F_WRLCK) < 0) {
+      s->lock_owner = &s->lease_guard;
+      loop_timer_set(s->lease_tm, 10);
+      return;
     }
-    s->lock_owner = NULL;
-    struct conn *n = s->lockq;
-    if (n) {
-        s->lockq = n->qnext;
-        n->qnext = NULL;
-        conn_exec(n);
-        return;
-    }
-    if (s->hup_pending) {
-        s->hup_pending = 0;
-        srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
-    }
-    /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
-    rulewd_kick(s->rules);
+    close(s->lease_fd);
+    s->lease_fd = -1;
+  }
+  s->lock_owner = NULL;
+  struct conn *n = s->lockq;
+  if (n) {
+    s->lockq = n->qnext;
+    n->qnext = NULL;
+    conn_exec(n);
+    return;
+  }
+  if (s->hup_pending) {
+    s->hup_pending = 0;
+    srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
+  }
+  /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
+  rulewd_kick(s->rules);
 }
 
 static void conn_events(struct conn *c, uint32_t ev) {
@@ -3983,6 +4012,7 @@ int ctl_serve_main(int argc, char **argv) {
     /* Спека не прочиталась — демон всё равно работает: apply через сокет её и исправляет, а
      * status до тех пор отвечает тем же отказом, что подкоманда. */
     if (steerd_load(&S.d) != 0) fprintf(stderr, LOG_W "спека не прочитана: %s\n", S.d.err);
+    S.d.owner_gate=phase_gate;S.d.owner_gate_arg=&S;
     S.lease_fd = -1;
     S.lease_tm = loop_timer_new(S.l, lease_tick, &S);
     if (!S.lease_tm) return 1;

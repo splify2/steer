@@ -362,6 +362,39 @@ def check():
                 assert j["results"][0]["error"]["code"] == "no_candidate" and any(
                     p["rtt_ms"] is not None and p["candidate_id"] is None for p in j["scan"]["points"]
                 ), j
+            # Keep slot 1's established LAN flow open throughout targeted restart.
+            held = {
+                p: p.read_bytes()
+                for p in (etc / "warp").glob("cf-*.*")
+                if p.suffix in (".conf", ".reg", ".pin")
+            }
+            rid = secrets.token_hex(16)
+            b = json.dumps(
+                dict(action="restart", request_id=rid, config_rev=first["config_rev"], member=2)
+            ).encode()
+            device = ids[1][1][0]
+
+            def handshake():
+                return max(
+                    int(v.split()[1])
+                    for v in capture("wg", "show", device, "latest-handshakes").decode().splitlines()
+                )
+
+            prev = handshake() if mode == "awg" else first["members"][1]["generation"]
+            wait("restart accepted", enqueue_scan)
+            j = wait("restart verified", complete, 75)
+            assert (
+                j["state"] == "succeeded"
+                and j["results"][0]["old_endpoint"] == j["results"][0]["new_endpoint"]
+            ), j
+            assert all(p.read_bytes() == v for p, v in held.items()) and lookup() == ids
+            if mode == "awg":
+                assert handshake() > prev
+            else:
+                wait(
+                    "new CONNECT generation",
+                    lambda: (j := selected(1)) and (j["members"][1]["generation"] or 0) > prev,
+                )
             data = spec([2, 1])
             ack = wire(sock, f"apply {len(data)}", data)
             assert ack.get("applied"), ack

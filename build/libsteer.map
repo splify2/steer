@@ -9,6 +9,7 @@ LIBSTEER_1 {
     awg_down_all;
     awg_hs_memory;
     awg_refresh;
+    awg_refresh_staged;
     awg_revive;
     cli_core_version;
     cli_help;

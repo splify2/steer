@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
         with client, child:
             ctx = dict(
                 broker=1,
+                watch=True,
                 instance="ab" * 8,
                 out="cf",
                 config_rev=rev,
@@ -101,10 +102,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert p.returncode == 0 or not j["ok"], (j, p.stderr)
                 return j
 
-            def submit():
+            def submit(action="scan", **extra):
                 rid = secrets.token_hex(16)
                 Path("req").write_text(
-                    json.dumps(dict(request_id=rid, member=1, action="scan", config_rev=rev))
+                    json.dumps(dict(request_id=rid, member=1, action=action, config_rev=rev, **extra))
                 )
                 for _ in range(10):
                     ack = call("warp-action", "req")
@@ -141,6 +142,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         pass_fds=(child.fileno(),),
                     ) as owner:
                         try:
+                            assert submit("restart")["results"][0]["error"]["code"] == "no_active_config"
                             before = scan.read_bytes()
                             for i in range(2):
                                 j = submit()

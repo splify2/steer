@@ -317,7 +317,7 @@ static int load(int dir, const char *name, struct receipt *r) {
                    &r->state, r->result, &extra);
     fclose(f);
     r->act=version-1;
-    return n == 8 && (r->act==WB_RESET || r->act==WB_SCAN) && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
+    return n == 8 && (r->act==WB_RESET || r->act==WB_SCAN || r->act==WB_RESTART) && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
                    r->state >= 0 && r->state <= INTERRUPTED && strlen(r->result) == (size_t)r->n &&
                    strspn(r->result, "-01") == strlen(r->result)
                ? 1
@@ -414,7 +414,7 @@ static int job(const char *id, const struct receipt *r, int ack) {
     const char *state = r->state == DONE ? "succeeded" : r->state == INTERRUPTED ? "failed" : "queued";
     printf("{\"schema\":1,\"ok\":true,\"job_id\":\"%s\",\"config_rev\":\"%s\",\"action\":\"%s\",\"state\":\"%"
            "s\"",
-           id, r->rev, r->act==WB_SCAN?"scan":"repair_reset",ack ? "queued" : state);
+           id, r->rev, wb_action_name(r->act),ack ? "queued" : state);
     if (ack) {
         puts("}");
         return 0;
@@ -455,7 +455,7 @@ static int report(int dir, const char *file, const char *id, const struct receip
     char *buf = NULL;
     int rc = -1;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_size < 2 ||
-        st.st_size > 65536)
+        st.st_size > 262144)
         goto end;
     buf = malloc(st.st_size + 1);
     if (!buf || read(fd, buf, st.st_size) != st.st_size)
@@ -463,9 +463,9 @@ static int report(int dir, const char *file, const char *id, const struct receip
     buf[st.st_size] = 0;
     if (buf[0] != '{' || buf[st.st_size - 1] != '}' || strchr(buf, '\n'))
         goto end;
-    printf("{\"schema\":1,\"ok\":true,\"action\":\"scan\",\"job_id\":\"%s\",\"config_rev\":\"%s\",\"created_at\":%lld,"
+    printf("{\"schema\":1,\"ok\":true,\"action\":\"%s\",\"job_id\":\"%s\",\"config_rev\":\"%s\",\"created_at\":%lld,"
            "\"phase\":\"done\",%s\n",
-           id, r->rev, r->created, buf + 1);
+           wb_action_name(r->act),id, r->rev, r->created, buf + 1);
     rc = 1;
 end:
     free(buf);
@@ -507,8 +507,9 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         else if (member > count || count < 1 || count > 255)
             reject = "invalid_argument";
         else if (!strcmp(act,"scan") && !member) reject="invalid_argument";
-        else if (strcmp(act, "repair_reset") && strcmp(act,"scan"))
+        else if (strcmp(act, "repair_reset") && strcmp(act,"scan") && strcmp(act,"restart"))
             reject = "not_supported";
+        else if(!strcmp(act,"restart") && (!pkj_get(ctx,"watch") || !pkj_get(ctx,"watch")->b))reject="not_supported";
         else if (num(ctx, "owner_fd", -1) < 0 || num(ctx, "lease_fd", -1) < 0)
             reject = "helper_unavailable";
     }
@@ -530,12 +531,12 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     if (old < 0) goto end;
     if (old && now - r.created >= DAY) old = 0;
     if (old) {
-        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, r.act==WB_SCAN?"scan":"repair_reset") || r.member != member)) {
+        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, wb_action_name(r.act)) || r.member != member)) {
             failure = "idempotency_conflict";
             goto end;
         }
         char live[33]="";active_id(dir,out,live);
-        if(r.act==WB_SCAN) {int got=report(dir,file,id,&r);if(got<0)goto end;if(got){rc=0;goto leave;}}
+        if(r.act!=WB_RESET) {int got=report(dir,file,id,&r);if(got<0)goto end;if(got){rc=0;goto leave;}}
         if (exclusive && r.state == QUEUED && strcmp(live,id)) {
             r.state = INTERRUPTED;
             r.finished = now;
@@ -609,15 +610,16 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     r.finished = 0;
     memset(r.result, '-', count);
     r.result[count] = 0;
-    r.act = !strcmp(act, "scan") ? WB_SCAN : WB_RESET;
+    r.act = !strcmp(act, "scan") ? WB_SCAN : !strcmp(act,"restart")?WB_RESTART:WB_RESET;
     char marker[64] = ".active";
     if (r.act)
         snprintf(marker, sizeof marker, ".work-%s", out);
     active = active_start(dir, file, marker);
     if (active < 0 || save(dir, file, &r))
         goto end;
-    if (r.act == WB_SCAN) {
+    if (r.act != WB_RESET) {
         struct wb_work work = {.t = {.act = r.act, .slot = member, .n = count}, .dir = dir, .active = active};
+        work.t.selected=slotof(pkj_get(ctx,"members"),str(ctx,"selected"));
         strcpy(work.t.id, id);
         strcpy(work.t.rev, rev);
         strcpy(work.t.out, out);

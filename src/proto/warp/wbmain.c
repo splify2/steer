@@ -56,6 +56,7 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include "ownerlease.h"
+#include "ownergate.h"
 #include <poll.h>
 #include <sys/socket.h>
 #include <net/if.h>
@@ -92,6 +93,7 @@ static int mkdir_p(const char *d, mode_t m) {
 struct member {
     char name[32], device[32], over[32];
     uint32_t sock_mark;         /* метка сокетов туннеля члена (подложка или «мимо каналов») */
+    pthread_mutex_t live;
     int probe_safe;
     int sock_req;               /* при подложке метка обязательна */
     char reg_path[600], conf_path[600];
@@ -796,6 +798,7 @@ static void state_write(struct wb *w, const char *why) {
         struct member *m = &w->m[i];
         fprintf(f, "%s{\"out\":", i ? "," : "");
         jsonw_str(f, m->name);
+        if(pthread_mutex_trylock(&m->live)){fprintf(f,",\"member\":%zu,\"device\":",i+1);jsonw_str(f,m->device);fputs(",\"ok\":false,\"health\":\"connecting\"}",f);continue;}
         if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
         if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
         if (m->seen[0]) { fputs(",\"seen\":", f); jsonw_str(f, m->seen); }
@@ -858,7 +861,7 @@ static void state_write(struct wb *w, const char *why) {
                     (unsigned long long)(w->mq ? mq.tx : tx));
         else
             fputs(",\"rx_bytes\":null,\"tx_bytes\":null", f);
-        fputs("}}", f);
+        fputs("}}", f);pthread_mutex_unlock(&m->live);
     }
     fputs("]}", f);
     fclose(f);
@@ -923,6 +926,7 @@ static int load(struct wb *w, const struct pk_out *po) {
         if (!slot || suffix[1] == '0' || slot > mem->n || w->m[slot - 1].name[0]) return 2;
         struct member *m = &w->m[slot - 1];
         w->n++;
+        pthread_mutex_init(&m->live,NULL);
         m->owner = w;
         m->strict = (w->cc_n || w->xcc_n) && !strcmp(pk_key_str(po, "geo_policy") ?: "candidate_only", "enforce");
         m->verdict = -1;
@@ -1115,6 +1119,233 @@ done:
     wb_finish_report(work, err ? "failed" : "succeeded", err, points);
 }
 
+/* One phase lease at a time: never sleep, probe a peer or await CONNECT with it held. */
+static const char *phase(struct og_request *q, unsigned op, int *lease) {
+    q->op = op;
+    int rc;
+    int64_t end = mono_s() + 3;
+    do {
+        rc = wb_gate(3, q, lease);
+        if (rc != OG_BUSY)
+            break;
+        usleep(20000);
+    } while (!g_stop && mono_s() < end);
+    return rc == OG_OK      ? NULL
+           : rc == OG_BUSY  ? "busy"
+           : rc == OG_STALE ? "cancelled_by_apply"
+           : rc == OG_LOST  ? "interrupted"
+                            : "apply_failed";
+}
+struct proof {
+    uint64_t ticket, gen;
+    time_t start;
+    unsigned idx;
+    struct wb_pt geo;
+};
+static const char *activate(struct wb *w, struct member *m, struct og_request *q, int staged,
+                            const struct wb_mq_cfg *cfg, struct proof *p) {
+    int lease;
+    memset(p, 0, sizeof *p);
+    p->start = time(NULL);
+    const char *err = phase(q, w->mq ? OG_COMMIT : staged ? OG_REFRESH_NEXT : OG_REFRESH, &lease);
+    if (err)
+        return err;
+    if (w->mq) {
+        if (m->mq && !if_nametoindex(m->device)) {
+            close(lease);
+            wb_mq_stop(m->mq);
+            m->mq = NULL;
+            if ((err = phase(q, OG_COMMIT, &lease)))
+                return err;
+        }
+        if (m->mq)
+            p->ticket = wb_mq_reconfigure(m->mq, cfg);
+        else {
+            char why[100];
+            if (!wb_mq_start(cfg, &m->mq, why, sizeof why))
+                p->ticket = 1;
+        }
+        if (!p->ticket)
+            err = "apply_failed";
+    }
+    p->idx = if_nametoindex(m->device);
+    close(lease);
+    return !err && !p->idx ? "apply_failed" : err;
+}
+static int current_proof(struct member *m, struct proof *p) {
+    if (!p->idx || if_nametoindex(m->device) != p->idx)
+        return 0;
+    if (m->awg) {
+        int64_t hs;
+        uint64_t rx, tx;
+        return !awg_scan_stat(m->device, -1, &hs, &rx, &tx) && hs >= p->start && rx && tx;
+    }
+    struct wb_mq_stats s;
+    wb_mq_stats(m->mq, &s);
+    return s.connected_ms && s.connected_ticket == p->ticket && (!p->gen || s.generation == p->gen);
+}
+static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit) {
+    int64_t end = mono_s() + 30;
+    if (end > limit)
+        end = limit;
+    while (!g_stop && mono_s() < end) {
+        struct wb_mq_stats a = {0}, b = {0};
+        if (!m->awg) {
+            wb_mq_stats(m->mq, &a);
+            if (!a.connected_ms || a.connected_ticket != p->ticket) {
+                usleep(150000);
+                continue;
+            }
+            p->gen = a.generation;
+        }
+        struct wb_ping pg;
+        int traffic = !wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg) && pg.got;
+        if (m->strict || !traffic) {
+            if (mono_s() + 17 > end)
+                return "verify_timeout";
+            memset(&p->geo, 0, sizeof p->geo);
+            int trace = !wb_trace_dev(m->device, &p->geo);
+            if (!trace && m->strict)
+                return "geo_unknown";
+            int verdict = wb_geo_verdict(&p->geo, w->cc, w->cc_n, w->xcc, w->xcc_n, 0);
+            if (m->strict && verdict != 1)
+                return verdict ? "geo_unknown" : "geo_rejected";
+            traffic |= trace;
+        }
+        if (!m->awg) {
+            wb_mq_stats(m->mq, &b);
+            traffic = traffic && a.rx < b.rx && a.tx < b.tx;
+        }
+        if (traffic && mono_s() <= end && current_proof(m, p))
+            return NULL;
+        usleep(100000);
+    }
+    return g_stop ? "cancelled_by_apply" : "verify_timeout";
+}
+static void restart_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r,
+                        int64_t deadline) {
+    r->state = "failed";
+    r->preserved = 1;
+    if (!m->have_reg || !m->ip[0] || !m->port) {
+        r->error = "no_active_config";
+        return;
+    }
+    if ((m->over[0] || m->sock_req) && (!m->sock_mark || !m->probe_safe)) {
+        r->error = "underlay_unavailable";
+        return;
+    }
+    struct wb_mq_cfg cfg = {0};
+    if (w->mq) {
+        if (mq_cfg(w, m, &cfg)) {
+            r->error = "no_active_config";
+            return;
+        }
+        strcpy(cfg.ep, m->ip);
+        cfg.port = m->port;
+        if (m->strict) {
+            cfg.session = geo_session;
+            cfg.session_arg = m;
+        }
+    } else {
+        char ep[96], expected[96];
+        snprintf(expected, sizeof expected, strchr(m->ip, ':') ? "[%s]:%u" : "%s:%u", m->ip, m->port);
+        if (wb_conf_endpoint(m->conf_path, ep, sizeof ep) || strcmp(ep, expected)) {
+            r->error = "no_active_config";
+            return;
+        }
+    }
+    strcpy(r->old_ip, m->ip);
+    r->old_port = m->port;
+    struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
+    strcpy(q.rev, work->t.rev);
+    strcpy(q.member, m->name);
+    strcpy(q.job, work->t.id);
+    int lease;
+    struct proof p;
+    if ((r->error = phase(&q, OG_HOLD, &lease)))
+        goto out;
+    close(lease);
+    geo_session(m, 0);
+    m->generation++;
+    m->ok = 0;
+    m->said = 2;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        const char *e = activate(w, m, &q, 0, &cfg, &p);
+        if (!e)
+            e = verify(w, m, &p, deadline);
+        if (!e) {
+            e = phase(&q, OG_COMMIT, &lease);
+            if (!e) {
+                if (!current_proof(m, &p))
+                    e = "verify_timeout";
+                close(lease);
+            }
+        }
+        if (!e) {
+            r->state = attempt ? "rolled_back" : "changed";
+            strcpy(r->new_ip, m->ip);
+            r->new_port = m->port;
+            m->ok = 1;
+            break;
+        }
+        r->error = attempt ? "rollback_failed" : e;
+        if (!strcmp(e, "cancelled_by_apply") || !strcmp(e, "interrupted") || mono_s() >= deadline)
+            break;
+    }
+    if (!m->ok)
+        r->preserved = -1;
+    if (phase(&q, OG_RELEASE, &lease)) {
+        r->state = "failed";
+        r->error = "interrupted";
+        r->preserved = -1;
+        m->ok = 0;
+    } else
+        close(lease);
+    /* The independent strict monitor must re-admit the current generation. */
+    if (m->strict) {
+        if (m->awg)
+            geo_session(m, m->ok);
+    } else
+        member_say(m, m->ok);
+out:
+    explicit_bzero(&cfg, sizeof cfg);
+}
+static void run_mutation(struct wb *w, const struct wb_work *work) {
+    struct wb_row *rows = calloc(w->n, sizeof *rows);
+    if (!rows) {
+        wb_finish_report(work, "failed", "io_error", NULL);
+        return;
+    }
+    int n = 0;
+    const char *barrier = NULL;
+    int64_t deadline = mono_s() + 900;
+    for (int pass = 0; pass < 2; pass++)
+        for (size_t i = 0; i < w->n; i++) {
+            int slot = (int)i + 1;
+            if ((work->t.slot && work->t.slot != slot) || (work->t.selected == slot) != pass)
+                continue;
+            struct wb_row *r = rows + n++;
+            r->slot = slot;
+            if (!barrier && mono_s() >= deadline)
+                barrier = "job_deadline";
+            if (barrier) {
+                r->error = barrier;
+                r->state = "skipped";
+                r->preserved = 1;
+                continue;
+            }
+            struct member *m = w->m + i;
+            pthread_mutex_lock(&m->live);
+            restart_one(w, m, work, r, deadline);
+            pthread_mutex_unlock(&m->live);
+            if (r->error && (!strcmp(r->error, "cancelled_by_apply") || !strcmp(r->error, "interrupted") ||
+                             !strcmp(r->error, "underlay_unavailable")))
+                barrier = r->error;
+        }
+    wb_rows_report(work, rows, n);
+    free(rows);
+}
+
 /* Short local commit only. Never hold counters across registration/probes. */
 static void *reset_worker(void *arg) {
     struct wb *w = arg;
@@ -1135,13 +1366,13 @@ static void *reset_worker(void *arg) {
         if (poll(&q, 1, 500) > 0 && !(q.revents & POLLHUP))
             kind = wb_take(peer, &work, &slot);
         if (kind == 1) {
-            if (work.t.act == WB_SCAN && work.t.n == (int)w->n && work.t.slot >= 1 && (size_t)work.t.slot <= w->n &&
+            if ((work.t.act == WB_SCAN || work.t.act==WB_RESTART) && work.t.n == (int)w->n && work.t.slot >= (work.t.act==WB_SCAN) && (size_t)work.t.slot <= w->n &&
                 !strcmp(work.t.out, w->po->tun.name) && owner_enter(lease) == 0) {
                 int busy = pthread_mutex_trylock(&w->mutation);
                 owner_lock(lease, 1, F_UNLCK);
                 send(peer, busy ? "B" : "A", 1, MSG_NOSIGNAL);
                 if (!busy) {
-                    run_scan(w, &work);
+                    if(work.t.act==WB_SCAN)run_scan(w, &work);else run_mutation(w,&work);
                     pthread_mutex_unlock(&w->mutation);
                 }
             }
@@ -1220,6 +1451,8 @@ int cmd_warp(const struct pk_out *po) {
         for (size_t i = 0; i < w.n; i++) {
             struct member *m = &w.m[i];
             need[i] = 0;
+            if(pthread_mutex_trylock(&m->live))continue;
+            for(int locked=1;locked;locked=0,pthread_mutex_unlock(&m->live)){
             if (!m->have_reg) continue;
             if (w.mq && (!wb_reg_has_masque(&m->reg) || !m->mq || !m->ip[0])) {
                 need[i] = wb_reg_has_masque(&m->reg);
@@ -1289,6 +1522,7 @@ int cmd_warp(const struct pk_out *po) {
             m->bad_until = time(NULL) + WB_BAD_S;
             m->ip[0] = m->colo[0] = '\0';
             need[i] = 1;
+            }
         }
         if (mut && (w.mq ? mq_assign(&w, need) : assign(&w, need)) == 0)
             for (size_t i = 0; i < w.n; i++) if (need[i] && w.m[i].ip[0] && !w.m[i].strict) alive++;

@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
+#include "wbcontrol.h"
+#include "wbtask.h"
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include "wbcontrol.h"
-#include "wbtask.h"
 
 /* A separate seqpacket pair per request: a lost response cannot be mistaken
  * for the next job's ACK. Only the serialized ctl worker has the send end. */
@@ -105,4 +105,32 @@ int wb_take(int peer, struct wb_work *w, int *slot) {
     while (used)
         close(rights[--used]);
     return -1;
+}
+
+#include "ownergate.h"
+#include <sys/mman.h>
+int wb_gate(int fd, const struct og_request *q, int *lease) {
+    *lease = -1;
+    int pair[2];
+    if (!og_valid(q) || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+        return OG_IO;
+    int l = memfd_create("warp-switch", MFD_CLOEXEC), rc = OG_IO;
+    if (l >= 0 && !owner_lock(l, 1, F_WRLCK) && !send_rights(fd, q, sizeof *q, pair[1], l)) {
+        close(pair[1]);
+        pair[1] = -1;
+        rc = OG_LOST;
+        struct pollfd p = {pair[0], POLLIN, 0};
+        struct og_ack a;
+        if (poll(&p, 1, 2000) > 0 && recv(pair[0], &a, sizeof a, MSG_DONTWAIT | MSG_TRUNC) == sizeof a &&
+            a.magic == OG_MAGIC && a.result <= OG_LOST && a.generation == q->generation && !memcmp(q->job, a.job, 33))
+            rc = a.result;
+    }
+    if (rc == OG_OK)
+        *lease = l;
+    else if (l >= 0)
+        close(l);
+    close(pair[0]);
+    if (pair[1] >= 0)
+        close(pair[1]);
+    return rc;
 }

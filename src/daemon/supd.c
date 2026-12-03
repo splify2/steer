@@ -126,6 +126,7 @@
 #include "helpers.h"
 #include "awg.h"
 #include "table_ack.h"
+#include "ownergate.h"
 
 #define LOG_SW "steer[warn] supervise: "
 /* Таблицы, не забранные резолвером: резолвер, у которого в очереди лежит больше восьми таблиц
@@ -184,7 +185,7 @@ struct supd {
      * по проверке модуля раньше, чем это увидит сторож по рукопожатию. Держится, пока жив процесс
      * помощника: вышел он — его приговоры снимаются (child_cb), иначе член остался бы «мёртвым»
      * навсегда. */
-    struct mverdict { char out[32], grp[32]; signed char v; unsigned ifindex; int64_t expires; } *mv;
+    struct mverdict { char out[32], grp[32], job[33]; uint64_t generation; signed char v; unsigned ifindex; int64_t expires; } *mv;
     size_t mv_n, mv_cap;
 };
 
@@ -391,6 +392,7 @@ static void ev_awg(struct supd *s, struct helper *h, const struct evline *e) {
         fprintf(stderr, LOG_SW "%s %s просит перенастроить %s — это не член его группы\n", h->cmd, h->name, name);
         return;
     }
+    for (size_t i=0;i<s->mv_n;i++) if(s->mv[i].job[0] && !strcmp(s->mv[i].out,name)) return;
     long fresh = 0;
     if (evline_int(e, "fresh", &fresh) && fresh == 1) awg_refresh(s->d->sp, o);
     else awg_revive(s->d->sp, o, o->device, NULL, 0);
@@ -437,8 +439,9 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
         m = &s->mv[s->mv_n++];
         snprintf(m->out, sizeof(m->out), "%s", name);
         snprintf(m->grp, sizeof(m->grp), "%s", grp);
-        m->v = -1;
+        m->v = -1; m->job[0]=0; m->generation=0;
     }
+    if(m->job[0])return; /* ignore delayed health from before switch */
     const struct output *o = out_by_name(s->d->sp, name);
     m->ifindex = ifindex;
     m->expires = o && o->verdict_ttl && v == 1 ? loop_now_ms() + 1000LL * o->verdict_ttl : 0;
@@ -691,39 +694,152 @@ void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
 }
 #endif
 
+/* Binary phase messages are accepted only from a duplex owner. A dedicated
+ * reply FD prevents a late netlink ACK from reaching another job or generation. */
+static unsigned gate_op(struct supd *s, struct helper *h,
+                        const struct og_request *q, int lease) {
+  struct steerd *d = s->d;
+  if (strcmp(h->plugin, "warpbox") || !og_valid(q) || !d->owner_gate ||
+      s->stopping || !d->have || !og_held(lease, h->pid) ||
+      supd_owner(d, h->plugin, h->name) != h)
+    return OG_DENIED;
+  const struct output *grp = out_by_name(d->sp, h->name),
+                      *o = out_by_name(d->sp, q->member);
+  if (!grp || !grp->owner_kind || strcmp(grp->owner_kind, "warp") || !o ||
+      o == grp || !out_owned_by(o, h->plugin, h->name) ||
+      !helper_matches(d->sp, grp, h))
+    return OG_STALE;
+  struct mverdict *m = NULL;
+  for (size_t i = 0; i < s->mv_n; i++)
+    if (!strcmp(s->mv[i].out, q->member))
+      m = &s->mv[i];
+  if (q->op != OG_CHECK && q->op != OG_HOLD &&
+      (!m || strcmp(m->job, q->job) || m->generation != q->generation))
+    return OG_DENIED;
+  if (q->op == OG_HOLD && m && *m->job)
+    return OG_BUSY;
+  /* Unfreeze never admits the member. It is safe across a pure reorder: the
+   * helper identity, private channel and outstanding job still must match. */
+  if (q->op == OG_RELEASE) {
+    m->job[0] = 0;
+    return OG_OK;
+  }
+  int rc = d->owner_gate(d->owner_gate_arg, grp, q->rev, lease);
+  if (rc != OG_OK)
+    return rc;
+  if (q->op == OG_HOLD) {
+    mverdict_set(s, h->name, "owner", q->member, 0, 0);
+    for (size_t i = 0; i < s->mv_n; i++)
+      if (!strcmp(s->mv[i].out, q->member)) {
+        strcpy(s->mv[i].job, q->job);
+        s->mv[i].generation = q->generation;
+        return OG_OK;
+      }
+    return OG_IO;
+  }
+  if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
+    if (strcmp(out_kind_name(o), "awg"))
+      return OG_DENIED;
+    return (q->op == OG_REFRESH ? awg_refresh(d->sp, o)
+                                : awg_refresh_staged(d->sp, o))
+               ? OG_IO
+               : OG_OK;
+  }
+  return OG_OK;
+}
+static ssize_t owner_packet(struct supd *s, struct helper *h, char *buf,
+                            size_t cap, int *handled) {
+  struct iovec iov = {buf, cap};
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(2 * sizeof(int))];
+  } c;
+  struct msghdr m = {.msg_iov = &iov,
+                     .msg_iovlen = 1,
+                     .msg_control = c.buf,
+                     .msg_controllen = sizeof c.buf};
+  ssize_t n = recvmsg(h->evfd, &m, MSG_CMSG_CLOEXEC);
+  if (n <= 0)
+    return n;
+  int rights[2], nr = 0;
+  for (struct cmsghdr *p = CMSG_FIRSTHDR(&m); p; p = CMSG_NXTHDR(&m, p)) {
+    if (p->cmsg_level != SOL_SOCKET || p->cmsg_type != SCM_RIGHTS)
+      continue;
+    size_t k = (p->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < k; i++) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(p) + i * sizeof fd, sizeof fd);
+      if (nr < 2)
+        rights[nr++] = fd;
+      else
+        close(fd);
+    }
+  }
+  if (nr || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    *handled = 1;
+    if (nr == 2 && n == sizeof(struct og_request) &&
+        !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      struct og_request q;
+      memcpy(&q, buf, sizeof q);
+      int type = 0;
+      socklen_t len = sizeof type;
+      if (!getsockopt(rights[0], SOL_SOCKET, SO_TYPE, &type, &len) &&
+          type == SOCK_SEQPACKET) {
+        struct og_ack a = {.magic = OG_MAGIC,
+                           .generation = q.generation,
+                           .result = gate_op(s, h, &q, rights[1])};
+        memcpy(a.job, q.job, sizeof a.job);
+        send(rights[0], &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
+      }
+    }
+    while (nr)
+      close(rights[--nr]);
+  }
+  return n;
+}
 /* Дочитать трубу помощника. 1 — открыта, 0 — конец (закрыта здесь же). */
 static int ev_drain(struct supd *s, struct helper *h) {
-    for (;;) {
-        size_t room = sizeof(h->evbuf) - 1 - h->evlen;
-        ssize_t m = read(h->evfd, h->evbuf + h->evlen, room);
-        if (m < 0 && errno == EINTR) continue;
-        if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
-        if (m <= 0) {
-            loop_fd_del(s->l, h->evfd);
-            close(h->evfd);
-            h->evfd = -1;
-            h->evlen = 0;
-            return 0;
-        }
-        h->evlen += (size_t)m;
-        h->evbuf[h->evlen] = '\0';
-        char *p = h->evbuf, *nl;
-        while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
-            size_t len = (size_t)(nl - p);
-            *nl = '\0';
-            /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
-             * хвост слишком длинной строки как самостоятельное событие. */
-            if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
-                ev_line(s, h, p, len);
-            h->ev_discard = 0;
-            p = nl + 1;
-        }
-        size_t rest = h->evlen - (size_t)(p - h->evbuf);
-        if (rest >= EVLINE_LINE_MAX) h->ev_discard = 1;
-        if (h->ev_discard) rest = 0;
-        else memmove(h->evbuf, p, rest);
-        h->evlen = rest;
+  for (;;) {
+    size_t room = sizeof(h->evbuf) - 1 - h->evlen;
+    int handled = 0;
+    ssize_t m = h->owner_run[0]
+                    ? owner_packet(s, h, h->evbuf + h->evlen, room, &handled)
+                    : read(h->evfd, h->evbuf + h->evlen, room);
+    if (handled)
+      continue;
+    if (m < 0 && errno == EINTR)
+      continue;
+    if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+      return 1;
+    if (m <= 0) {
+      loop_fd_del(s->l, h->evfd);
+      close(h->evfd);
+      h->evfd = -1;
+      h->evlen = 0;
+      return 0;
     }
+    h->evlen += (size_t)m;
+    h->evbuf[h->evlen] = '\0';
+    char *p = h->evbuf, *nl;
+    while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
+      size_t len = (size_t)(nl - p);
+      *nl = '\0';
+      /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
+       * хвост слишком длинной строки как самостоятельное событие. */
+      if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
+        ev_line(s, h, p, len);
+      h->ev_discard = 0;
+      p = nl + 1;
+    }
+    size_t rest = h->evlen - (size_t)(p - h->evbuf);
+    if (rest >= EVLINE_LINE_MAX)
+      h->ev_discard = 1;
+    if (h->ev_discard)
+      rest = 0;
+    else
+      memmove(h->evbuf, p, rest);
+    h->evlen = rest;
+  }
 }
 
 static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {

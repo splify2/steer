@@ -1206,3 +1206,10 @@ $(BUILD)/warpslot: tests/warpslot.c src/proto/warp/wbslot.c src/proto/warp/wbslo
 warp-slot-test: $(BUILD)/warpslot
 	$<
 test: warp-slot-test
+$(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h src/lib/ownerlease.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-gate-test
+warp-gate-test: $(BUILD)/warpgate
+	$<
+test: warp-gate-test
