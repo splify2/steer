@@ -385,7 +385,9 @@ check "  проход сторожа выбор не отменяет" "sw2" "$(
 out="$(c select man nope 2>&1)"; rc=$?
 check "select не члена — отказ 2" "2 1" "$rc $(echo "$out" | grep -c 'не член группы man')"
 out="$(c select lat a 2>&1)"; rc=$?
-check "select у группы не manual — отказ 2" "2 1" "$rc $(echo "$out" | grep -c 'pick: latency')"
+check "select у latency закрепляет члена" "0 a" "$rc $(st outputs.lat.group.pinned)"
+c select lat --auto >/dev/null
+check "--auto снимает закрепление latency" "0 -" "$? $(st outputs.lat.group.pinned)"
 
 stop_daemon
 check "перезапуск: таблица осталась на b" "sw2" "$(tdev man)"

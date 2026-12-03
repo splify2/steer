@@ -139,7 +139,7 @@ static int parse_call(int argc, char **argv, struct call *c) {
         }
         if (fa && !strcmp(a, "--fast")) { c->fast = 1; continue; }
         if (dr && !strcmp(a, "--dry-run")) { c->dry_run = 1; continue; }
-        if (pos && a[0] != '-' && a[0] && npos < pos) {
+        if (pos && (a[0] != '-' || (!strcmp(c->cmd, "select") && npos == 1 && !strcmp(a, "--auto"))) && a[0] && npos < pos) {
             if (npos++ == 0) c->pos = a;
             else c->pos2 = a;
             continue;

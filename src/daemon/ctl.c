@@ -563,6 +563,7 @@ static int ctl_enabled(void) {
 
 enum ctl_argkind {
     CA_NONE = 0,
+    CA_MEMBER, /* имя или --auto */
     CA_NAME,      /* имя выхода: [A-Za-z0-9_.-], до 31 знака, не с «-» и не с «.» */
     CA_TARGET,    /* адрес или имя для explain: ещё «:» и «/», до 253 знаков */
     CA_INT,       /* целое в [lo, hi] */
@@ -804,7 +805,7 @@ static const struct ctl_cmd CTL_CMDS[] = {
     /* Выбор члена группы pick: manual (docs/ctl.md): в процессе, без apply — изменяющая, идёт по
      * одной с apply и reload (они пишут те же таблицы). */
     {"select",      NULL, mem_select, NULL, 0, 2, 2,
-        {{CA_NAME, NULL, NULL, 0, 0}, {CA_NAME, NULL, NULL, 0, 0}}, 0, 0, 1},
+        {{CA_NAME, NULL, NULL, 0, 0}, {CA_MEMBER, NULL, NULL, 0, 0}}, 0, 0, 1},
     /* МЕНЕДЖЕР ПЛАГИНОВ (steer-api.md, 4.2; src/pluginmgr): ребёнок `steerd plugin <действие> … --json`,
      * тот же, что у человека в shell. Изменяющие идут под СВОЕЙ блокировкой менеджера (flock), а не в
      * очереди apply: установка ждёт сеть и проверку здоровья до десяти минут, а проверке здоровья
@@ -861,9 +862,12 @@ static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
         if (v < a->lo || v > a->hi) return "число вне допустимого";
         return NULL;
     }
+    case CA_MEMBER:
+        if (!strcmp(w,"--auto")) return NULL;
+        /* fall through */
     case CA_NAME:
     case CA_TARGET: {
-        size_t lim = a->kind == CA_NAME ? 31 : 253;
+        size_t lim = a->kind == CA_TARGET ? 253 : 31;
         if (!n || n > lim) return "слишком длинное или пустое";
         if (w[0] == '-' || w[0] == '.') return "не может начинаться с «-» или «.»";
         for (size_t i = 0; i < n; i++) {
@@ -1622,6 +1626,7 @@ static void mem_select(struct conn *c, struct cbuf *r) {
         if (code == 0) watchd_spec_changed(s->watch);
     }
     mem_end(&m, r, code);
+    if (!code) cb_str(r, ",\"by\":\"select\"");
 }
 
 /* helper ВЫХОД — живое состояние помощников выхода из памяти супервизора (--supervise): процесс,

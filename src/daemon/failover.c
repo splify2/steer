@@ -3179,7 +3179,8 @@ static void fo_step(struct fo_run *r) {
              * Оба решения — fog_pick_known (fogroup.c): ту же функцию зовёт подхват
              * outputs_adopt_active_st, по которому apply привязывает таблицу группы до первого
              * прохода, и решение при старте не расходится с решением прохода. */
-            if (g && r->named && (g->pick == PICK_MANUAL || g->pick == PICK_BALANCE)) {
+            int pin = g && r->named && g->pick != PICK_BALANCE ? fog_manual_pick(sp,r->st,o) : -1;
+            if (g && r->named && (g->pick == PICK_MANUAL || g->pick == PICK_BALANCE || (pin >= 0 && r->galive[pin]))) {
                 int k = fog_pick_known(sp, r->st, o, r->galive, r->cur);
                 if (k >= 0 && (size_t)k < r->cand_n) {
                     r->chosen = r->cand[k]->device;

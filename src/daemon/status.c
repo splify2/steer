@@ -142,6 +142,11 @@ static void group_emit(FILE *out, const struct spec *sp, const struct output *o)
     for (size_t k = 0; k < g->members_n; k++)
         if (g->alive[k]) fprintf(out, "%s\"%s\"", n++ ? "," : "", spec_out(sp, g->members[k])->name);
     fprintf(out, "]");
+    if (g->pick == PICK_ORDER || g->pick == PICK_LATENCY) {
+        fputs(",\"pinned\":",out);
+        if (g->sel >= 0) jsonw_str(out,spec_out(sp,g->members[g->sel])->name); else fputs("null",out);
+        fprintf(out,",\"by\":\"%s\"",g->sel >= 0 && g->sel == g->cur ? "select" : group_pick_name(g->pick));
+    }
     if (g->ccsel.only_n || g->ccsel.cc_n) {
         /* Выбор по стране (only, exclude): заданные списки, страна каждого члена с известной страной
          * (фактическая, иначе по имени узла) и члены, которых выбор не берёт. */

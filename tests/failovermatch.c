@@ -741,6 +741,24 @@ static void blackhole_events(void) {
     check("один switched от select", events.switched == 1 && !strcmp(events.why, "select") && !strcmp(events.member, "wg"), 1);
     failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
     check("после select сторож не повторяет событие", events.switched + events.failed, 1);
+    /* Сохранённое предпочтение применяется к живым членам, не заменяя pick при отказе. */
+    struct output *group = &g_spec.out[1];
+    g_spec.out_n=3;
+    struct output *alternate=&g_spec.out[2];
+    *alternate=g_spec.out[0]; strcpy(alternate->name,"backup");
+    group_cfg_init(&group->grp);
+    if (group_members_alloc(&g_spec,&group->grp,2)) exit(1);
+    group->grp.members[0]=0; group->grp.members[1]=2; group->grp.members_n=2;
+    for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
+        group->grp.pick = pick;
+        unsigned char both[]={1,1}, failed[]={1,0};
+        check("закрепление принято", fog_select(&g_spec,&fo_store_files,"all","backup",0,NULL,NULL,stdout),0);
+        check("закрепление важнее порядка",fog_pick_known(&g_spec,&fo_store_files,group,both,0),1);
+        check("отказ закреплённого: другой живой член",fog_pick_known(&g_spec,&fo_store_files,group,failed,1),0);
+        check("возвращение закреплённого после сбоя",fog_pick_known(&g_spec,&fo_store_files,group,both,0),1);
+        check("снятие закрепления принято", fog_select(&g_spec,&fo_store_files,"all","--auto",0,NULL,NULL,stdout),0);
+        check("сохранённого закрепления больше нет",fog_manual_pick(&g_spec,&fo_store_files,group),-1);
+    }
 }
 
 int main(int argc, char **argv) {
