@@ -52,6 +52,7 @@
 #include "wbcontrol.h"
 #include "wbtask.h"
 #include "wbclient.h"
+#include <dirent.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include "ownerlease.h"
@@ -303,6 +304,32 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
 }
 
 /* A scan has its own cloud identity. A namespace separates routes, not Cloudflare devices. */
+/* Compare private identities, not the shared server key, assigned IP or endpoint.
+ * Include retired and other groups' slots, not just the current member array.
+ * A misplaced backup must never silently become a diagnostic credential. */
+static int probe_unique(const struct wb *w, const struct wb_reg *r) {
+    DIR *d = opendir(w->etc);
+    if (!d) return 0;
+    int ok = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { ok = !errno; break; }
+        size_t n = strlen(e->d_name);
+        if (n <= 4 || strcmp(e->d_name + n - 4, ".reg")) continue;
+        char p[800];
+        if (snprintf(p,sizeof p,"%s/%s",w->etc,e->d_name) >= (int)sizeof p) break;
+        if (!strcmp(p,w->scan.reg_path)) continue;
+        struct wb_reg live;
+        wb_reg_load(p,&live); /* even incomplete profiles can contain an active key */
+        int alias = (*r->id && !strcmp(live.id,r->id)) || (*r->priv && !strcmp(live.priv,r->priv)) ||
+                    (*r->mq_priv && !strcmp(live.mq_priv,r->mq_priv));
+        wb_reg_wipe(&live);
+        if (alias) break;
+    }
+    closedir(d);
+    return ok;
+}
 static int scan_profile(struct wb *w, const struct member *path) {
     if ((path->over[0] || path->sock_req) && (!path->sock_mark || !path->probe_safe))
         return -1;
@@ -312,13 +339,22 @@ static int scan_profile(struct wb *w, const struct member *path) {
     probe->sock_mark = path->sock_mark;
     /* Resolver traffic for a new registration is not mark-aware. On an over
      * path only reuse a transport-ready probe cache, never fall back to WAN DNS. */
-    if (!probe->have_reg && (path->over[0] || path->sock_req)) {
-        if (wb_reg_load(probe->reg_path, &probe->reg) ||
-            (w->mq ? !wb_reg_has_masque(&probe->reg) : !!probe->reg.mq_priv[0]))
-            return -1;
-        probe->have_reg = 1;
-    }
-    if (!probe->have_reg && member_reg(probe, 0)) {
+    struct wb_reg disk;
+    char pending[640];
+    snprintf(pending,sizeof pending,"%s.pending",probe->reg_path);
+    wb_reg_load(pending,&disk);
+    int safe = probe_unique(w,&disk);
+    wb_reg_wipe(&disk);
+    int cached = !wb_reg_load(probe->reg_path, &disk);
+    safe = safe && probe_unique(w,&disk);
+    int ready = cached && (w->mq ? wb_reg_has_masque(&disk) : !disk.mq_priv[0]);
+    if (safe && ready) probe->reg=disk;
+    wb_reg_wipe(&disk);
+    probe->have_reg=safe && ready;
+    if (!safe || (!ready && (path->over[0] || path->sock_req))) return -1;
+    if (!ready && (member_reg(probe, 0) || !probe_unique(w,&probe->reg))) {
+        probe->have_reg=0;
+        wb_reg_wipe(&probe->reg);
         LOG("no_scan_registration\n");
         return -1;
     }
@@ -1023,6 +1059,12 @@ static void run_scan(struct wb *w, const struct wb_work *work) {
     if (!w->snapshot || lseek(fileno(w->snapshot), 0, SEEK_SET) < 0 ||
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv))
         goto done;
+    extern char **environ;
+    size_t ne=0, used=0;
+    while(environ[ne]) ne++;
+    char **env=calloc(ne+1,sizeof *env);
+    if (!env) { close(sv[0]); close(sv[1]); goto done; }
+    for(size_t i=0;i<ne;i++) if(strncmp(environ[i],"STEER_EVENT_FD=",15) && strncmp(environ[i],"STEER_SUPD=",11) && strncmp(environ[i],"STEER_OWNER_RUN=",16)) env[used++]=environ[i];
     pid_t owner = getpid(), pid = fork();
     if (!pid) {
         int conf = fileno(w->snapshot);
@@ -1030,9 +1072,10 @@ static void run_scan(struct wb *w, const struct wb_work *work) {
             _exit(126);
         close(3);
         char *const argv[] = {"warpbox", "warp-diagnostic", "--slot", slot, "--conf", "-", NULL};
-        execv("/proc/self/exe", argv);
+        execve("/proc/self/exe", argv, env);
         _exit(127);
     }
+    free(env);
     close(sv[1]);
     if (pid > 0) {
         struct pollfd p = {sv[0], POLLIN, 0};

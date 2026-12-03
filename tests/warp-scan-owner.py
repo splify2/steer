@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             "--conf",
                             "conf.json",
                         ],
-                        env=dict(env, STEER_EVENT_FD="3"),
+                        env=dict(env, STEER_EVENT_FD="3", STEER_SUPD=f"{os.getpid()}:0:test"),
                         pass_fds=(child.fileno(),),
                     ) as owner:
                         try:
@@ -157,6 +157,13 @@ with tempfile.TemporaryDirectory() as tmp:
                                 first = point["candidate_id"]
                             assert set(Path("probe-sources").read_text().split()) == {"172.16.0.99"}
                             assert scan.read_bytes() == before
+                            # Misfiled credential from another retired slot: reject before sending a packet.
+                            duplicate = reg / "old-group-7.reg"
+                            duplicate.write_bytes(before)
+                            nprobes = Path("probe-sources").read_bytes()
+                            assert submit()["results"][0]["error"]["code"] == "no_scan_registration"
+                            assert Path("probe-sources").read_bytes() == nprobes
+                            duplicate.unlink()
                             scan.write_text("broken\n")
                             j = submit()
                             assert j["results"][0]["error"]["code"] == "no_scan_registration", j
