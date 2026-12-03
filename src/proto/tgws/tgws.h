@@ -17,6 +17,8 @@ struct tgws_opts {
     const char *domain;         /* ключ domain выхода; у пробы — флаг --domain */
     int port;                   /* порт моста: ресурс выхода, его выдаёт ядро ({conf}, output.ports) */
     int verbose;                /* строка на каждое соединение в журнал */
+    int upstream_ipv6;          /* разрешить AAAA точки WS; перехват клиентов остаётся IPv4 */
+    int cf_balance, cf_priority; /* настройки очереди WS; оба режима по умолчанию выключены */
     const char *const *alt;   size_t alt_n;
     const char *const *route; size_t route_n;
     const char *const *dc;    size_t dc_n;

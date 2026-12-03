@@ -124,6 +124,27 @@ int main(void) {
         eqs("домен после длинных строк на месте", g_alt_n > 1 ? g_alt[1] : "", "last.example");
     }
 
+    {
+        int sv[2]; unsigned char init[HS_LEN] = {0}, out[HS_LEN];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 1;
+        init[HS_LEN - 1] = 123;
+        if (write(sv[1], init, sizeof init) != sizeof init) return 1;
+        eq("полный init принимается без потерь", read_init(sv[0], out, 500) && !memcmp(init, out, HS_LEN), 1);
+        /* Клиент продолжает слать фрагменты чаще таймаута, но не успевает целиком. */
+        pid_t child = fork();
+        if (child < 0) return 1;
+        if (!child) {
+            for (int j = 0; j < 8; j++) {
+                usleep(30000);
+                if (send(sv[1], init, 8, MSG_NOSIGNAL) != 8) break;
+            }
+            _exit(0);
+        }
+        eq("частичный init не получает новый срок с каждым байтом", read_init(sv[0], out, 100), 0);
+        waitpid(child, NULL, 0);
+        close(sv[0]); close(sv[1]);
+    }
+
     /* ---- 2. ws_upgrade: отказ источника случайности -----------------------------------
      *
      * Буфер ответа выделяется до ключа Sec-WebSocket-Key, и отказ xc_random — первый выход

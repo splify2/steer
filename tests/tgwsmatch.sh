@@ -203,6 +203,42 @@ except Exception: print(0)" 2>/dev/null)"
     check "настройки переписаны — мост не выходит сам (перезапуск — по подписи ядра)" "yes" "$(kill -0 "$bp" 2>/dev/null && echo yes || echo no)"
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null
+    # opt-in: без внешней сети; завершаем до первого фонового замера.
+    printf '{"domains":["tg.example","TG.EXAMPLE"],"default_domains":true,"cf_balance":true,"cf_priority":true,"upstream_ipv6":true}\n' > "$tmp/pconf/settings.json"
+    "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log3" &
+    bp=$!
+    n=0
+    while ! grep -q 'балансировка CF:' "$tmp/log3" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    log="$(cat "$tmp/log3")"
+    has "публичный пул дополняет свои домены без дублей" "$log" "запасных доменов: 21"
+    has "подбор видит тот же пул и домен выхода" "$log" "подбор путей включён: доменов 22"
+    has "настройки дошли до дозвона" "$log" "балансировка CF: 1, приоритет CF: 1, IPv6 наверх: 1"
+    kill "$bp" 2>/dev/null
+    wait "$bp" 2>/dev/null
+    # С малым RLIMIT_NOFILE временный EMFILE не должен останавливать помощник.
+    echo '{"pick":false}' > "$tmp/pconf/settings.json"
+    (ulimit -n 16; exec "$PROG" tgws tg --conf "$tmp/tg.conf") 2>"$tmp/logfd" &
+    bp=$!
+    n=0
+    while ! grep -q 'жду перехваченные' "$tmp/logfd" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    python3 - "$mp" "$tmp/logfd" <<'PYFD'
+import socket, sys, time
+from pathlib import Path
+port, log = int(sys.argv[1]), Path(sys.argv[2])
+socks = [socket.create_connection(('127.0.0.1', port), 1) for _ in range(20)]
+for _ in range(50):
+    if 'accept:' in log.read_text(): break
+    time.sleep(.02)
+else: sys.exit(1)
+for sock in socks: sock.close()
+# Снова принимается и обслуживается: после FIN неполного init приходит EOF.
+with socket.create_connection(('127.0.0.1', port), 2) as client:
+    client.shutdown(socket.SHUT_WR)
+    assert client.recv(1) == b''
+PYFD
+    check "после исчерпания fd тот же помощник обслуживает клиента" "0" "$?"
+    kill "$bp" 2>/dev/null
+    wait "$bp" 2>/dev/null
     # Негодный файл настроек мост не роняет: Telegram без пула лучше, чем без моста.
     printf 'не json' > "$tmp/pconf/settings.json"
     "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log2" &

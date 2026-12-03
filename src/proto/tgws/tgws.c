@@ -9,10 +9,9 @@
  * Здесь то же самое делается прозрачно: правило nat заворачивает соединение на этот мост, а
  * он уводит его веб-сокетом.
  *
- * ПОЧЕМУ ЧУЖОЙ ПРОКСИ СЮДА НЕ ПОСТАВИТЬ. Он ждёт рукопожатие MTPROXY: там есть секрет, и из
- * него же берётся номер дата-центра. Приложение, идущее в дата-центр напрямую, шлёт другое
- * рукопожатие — без секрета, и номера в нём нет вовсе. Завернуть одно в другое нечем, кроме
- * как разобрав его самим, — этим мост и занимается.
+ * ПОЧЕМУ НЕ ГОТОВЫЙ MTProxy. Он принимает клиентов, знающих его секрет. Здесь клиент
+ * устанавливает обычное соединение с ДЦ: из него нельзя сделать вход MTProxy простой
+ * пересылкой байтов. Мост сам разбирает init и открывает исходящий WebSocket.
  *
  * ПОЧЕМУ ПОТОК ИДЁТ НАСКВОЗЬ. Обфускация MTProto ключей не согласовывает: клиент шлёт 64
  * случайных байта, и ключ с вектором — это байты [8..40] и [40..56] прямо из них, без
@@ -21,17 +20,11 @@
  * перешифровывать поток не нужно вовсе: отдаём 64 байта клиента первым бинарным кадром и
  * дальше переливаем байты. Прикладной слой всё равно закрыт auth_key, и читать его нечем.
  *
- * ЧТО ВСЁ-ТАКИ ПРАВИТСЯ — ВОСЕМЬ БАЙТ ХВОСТА. В [56..64] лежат метка транспорта и номер ДЦ
- * (signed LE, отрицательный — медийный). У прямого соединения номера там нет — случайные
- * байты, — а точке `apiws` он нужен. Мы его вписываем: считаем гамму теми же сырыми ключами
- * и переXORиваем хвост. Ключи от этого не меняются: они выводятся из [8..56], которых мы не
- * трогаем, — поэтому остаток потока остаётся верным и расшифруется у дата-центра.
- *
- * ОТКУДА НОМЕР ДЦ. Из адреса назначения (SO_ORIGINAL_DST), потому что в рукопожатии его нет.
- * Таблица ниже, её можно дополнить в настройках. НЕИЗВЕСТНЫЙ АДРЕС НЕ ПЕРЕХВАТЫВАЕТСЯ: соединение
- * просто переливается на исходный адрес как было. Увести соединение не в тот дата-центр —
- * значит сломать то, что работало, а промолчать об этом нечем: клиент получил бы ответы
- * чужого ДЦ и решил бы, что его выкинули.
+ * ОТКУДА НОМЕР ДЦ. Сначала определяем ДЦ по адресу назначения (SO_ORIGINAL_DST). Незнакомый
+ * адрес пропускаем насквозь. Для известного адреса читаем signed LE в [60..62] init:
+ * распознанный номер клиента и знак медиа важнее таблицы. Только если номер не указан или
+ * не распознан, вписываем два байта номера по таблице, не меняя ключей и остального потока.
+ * Явный тестовый ДЦ не направляем в production: передаём оригинальный init исходному адресу.
  *
  * СЕРТИФИКАТ МОСТ НЕ ПРОВЕРЯЕТ, и это осознанно. Проверка цепочки в сборке есть
  * (certverify.c, её зовёт клиент security=tls), но мосту она ничего не даёт: внутри едет
@@ -144,9 +137,8 @@ static int tg_verbose(void) {
  * ОСТАЛЬНЫМ НУЖЕН ДОМЕН ЗА CLOUDFLARE. На адресе веб-клиента kws1/kws3/kws5 не отвечают, и
  * ДЦ203 там не обслуживается, поэтому они идут через `kwsN.<домен>` с записью на веб-точку
  * Telegram и включённым проксированием: такой домен отвечает TLS 1.3 с адресов Cloudflare,
- * блокировать которые дорого. Домен задаётся выходу в спеке, потому что он ЧУЖОЙ: это либо
- * домен самого владельца роутера, либо тот, который кто-то держит для сообщества, и
- * зашивать его в движок значило бы решать за человека, чьим каналом он пользуется.
+ * блокировать которые дорого. Основной домен задаёт владелец выхода. Дополнительные
+ * публичные зоны используются лишь при явном включении default_domains или в своём списке.
  *
  * Умолчанием пользуется проба (tgws-probe без --domain): она говорит только
  * TLS 1.3 и ходит по имени, так что против самого web.telegram.org она упрётся в отказ TLS —
@@ -191,11 +183,15 @@ static const struct { const char *ip; short dc; short media; } DC_BUILTIN[] = {
     { "149.154.175.50",  1, 0 },
     { "149.154.175.53",  1, 0 },
     { "149.154.175.100", 3, 0 },
+    { "149.154.175.101", 3, 0 },
+    { "149.154.175.102", 3, 0 },
     { "149.154.175.115", 3, 0 },
     { "149.154.167.50",  2, 0 },
     { "149.154.167.51",  2, 0 },
     { "149.154.167.91",  4, 0 },
     { "149.154.167.92",  4, 0 },
+    { "149.154.167.118", 4, 0 },
+    { "91.105.192.100", 203, 0 },
     /* Подсети четвёртого ДЦ. */
     { "149.154.164.0/24", 4, 0 },
     { "149.154.165.0/24", 4, 0 },
@@ -283,6 +279,11 @@ static void dc_table_init(const char *const *extra, size_t n) {
 #define ALT_NAME 128
 static char (*g_alt)[ALT_NAME];
 static size_t g_alt_n;
+static char g_domain[ALT_NAME];
+/* Индекс web.telegram.org в последовательности [domain, domains...], если он задан. */
+static size_t g_web_index;
+static int g_cf_balance, g_cf_priority;
+static atomic_uint g_cf_next;
 
 /* Домен, только что ответивший 503, на минуту уходит в конец очереди.
  *
@@ -301,7 +302,7 @@ static size_t g_alt_n;
 #define ALT_COOLDOWN_S 60
 /* Мест — сколько доменов отставлялось (пул, домен выхода, web.telegram.org, домены карты; у ДЦ203 свои,
  * см. cool_key): массив растёт по мере надобности, потолка нет. */
-struct cool { char d[ALT_NAME]; time_t until; };
+struct cool { char d[ALT_NAME + 4]; time_t until; };
 static struct cool *g_cool;
 static size_t g_cool_n, g_cool_cap;
 
@@ -311,7 +312,7 @@ static pthread_mutex_t g_cool_mx = PTHREAD_MUTEX_INITIALIZER;
 
 static time_t *cool_slot(const char *d, int make) {
     for (size_t i = 0; i < g_cool_n; i++)
-        if (!strcmp(g_cool[i].d, d)) return &g_cool[i].until;
+        if (!strcasecmp(g_cool[i].d, d)) return &g_cool[i].until;
     if (!make) return NULL;
     if (g_cool_n == g_cool_cap) {
         size_t nc = g_cool_cap ? 2 * g_cool_cap : 32;
@@ -360,6 +361,7 @@ static void alt_init(const char *const *v, size_t n) {
     free(g_alt);
     g_alt = NULL;
     g_alt_n = 0;
+    g_web_index = !strcasecmp(g_domain, TGWS_DOMAIN_DEFAULT) ? 0 : SIZE_MAX;
     if (!n) return;
     g_alt = calloc(n, sizeof(*g_alt));
     if (!g_alt) { fprintf(stderr, LOG_W "нет памяти под запасные домены — пул пуст\n"); return; }
@@ -375,29 +377,21 @@ static void alt_init(const char *const *v, size_t n) {
         }
         memcpy(g_alt[g_alt_n], p, l);
         g_alt[g_alt_n][l] = '\0';
+        const char *name = g_alt[g_alt_n];
+        size_t k = 0;
+        while (k < g_alt_n && strcasecmp(name, g_alt[k])) k++;
+        if (k < g_alt_n || !strcasecmp(name, g_domain)) continue;
+        if (!strcasecmp(name, TGWS_DOMAIN_DEFAULT)) g_web_index = g_alt_n + 1;
         g_alt_n++;
     }
     if (g_alt_n) fprintf(stderr, LOG_I "запасных доменов: %zu\n", g_alt_n);
 }
 
 /* Домен точек: у моста — ключ domain выхода, у пробы — флаг --domain; не назван — прямой. */
-static char g_domain[ALT_NAME];
 static void domain_init(const char *d) {
     snprintf(g_domain, sizeof(g_domain), "%s", d && *d ? d : TGWS_DOMAIN_DEFAULT);
 }
 
-/* Имена точек ДЦ в порядке предпочтения: у медийного впереди `kwsN-1`, у обычного `kwsN`.
- * Их всегда два, и второй не запасной «на всякий случай»: медийную запись публикует не
- * каждый домен-посредник (проверено — у общественных её нет), и без отката медийные
- * дата-центры просто не работали бы. */
-/* Имя точки: kwsN у обычного дата-центра, kwsN-1 у медийного.
- *
- * ВТОРЫМ КАНДИДАТОМ ИДЁТ ТОЧКА ДРУГОГО ВИДА, и это не небрежность. У самого Telegram записи
- * kwsN-1 есть, а у общественных доменов за Cloudflare их не завёл никто: из двадцати доменов
- * пула kws2-1 не отвечает ни один. Идти в таком случае напрямую нельзя — адреса медийных ДЦ
- * блокируют так же, как и остальные, — а ключ авторизации у медийного и обычного ДЦ с одним
- * номером общий, и файлы обычная точка отдаёт. Поэтому: сначала своя точка, потом соседняя,
- * и только если молчат обе — насквозь. */
 /* ИМЕНА ТОЧЕК ЗАВИСЯТ ОТ ДОМЕНА.
  *
  * У самого Telegram (web.telegram.org) у каждого ДЦ две точки: kwsN и kwsN-1, у медийного
@@ -409,9 +403,9 @@ static void domain_init(const char *d) {
  * ДЦ203 у посредников — своя точка kws203 (ведёт на 91.105.192.100), а не kws2: через kws2
  * клиент попадал в ДЦ2, где его файлов нет, и картинки грузились рывками. */
 static void tgws_hosts_at(const char *domain, int dc, int media, char out[2][160]) {
-    if (strcmp(domain, "web.telegram.org")) {
+    if (strcasecmp(domain, TGWS_DOMAIN_DEFAULT)) {
         snprintf(out[0], 160, "kws%d.%s", dc, domain);
-        snprintf(out[1], 160, "kws%d.%s", dc, domain);   /* второй заход — повтор той же */
+        strcpy(out[1], out[0]);   /* тот же хост: только быстрый повтор */
         return;
     }
     if (dc == 203) dc = 2;
@@ -548,19 +542,31 @@ int tgws_route_pick(const char *const *v, size_t cnt) {
  *
  * Обратно (обычный ДЦ берёт домен медийного) не наследуем: медийная запись появляется
  * только у ДЦ2, и распространять её на всех значило бы решать за подбор. */
-static const char *route_domain(int dc, int media) {
+static const char *route_domain_in(const struct dc_route *map, int dc, int media) {
     int i = route_idx(dc, media);
-    if (i >= 0 && g_route[i].how == RT_WS && g_route[i].domain[0])
-        return g_route[i].domain;
+    if (i >= 0 && map[i].how == RT_WS && map[i].domain[0])
+        return map[i].domain;
     /* Только при МОЛЧАНИИ карты (RT_AUTO). Запись `2m direct` — это ответ подбора, а не
      * пробел: медийный ДЦ2 измерен и признан доступным напрямую, и подставлять ему домен
      * соседа значило бы отменять замер догадкой. */
-    if (media && i >= 0 && g_route[i].how == RT_AUTO) {
+    if (media && i >= 0 && map[i].how == RT_AUTO) {
         int j = route_idx(dc, 0);
-        if (j >= 0 && g_route[j].how == RT_WS && g_route[j].domain[0])
-            return g_route[j].domain;
+        if (j >= 0 && map[j].how == RT_WS && map[j].domain[0])
+            return map[j].domain;
     }
     return NULL;
+}
+
+static const char *route_domain(int dc, int media) {
+    return route_domain_in(g_route, dc, media);
+}
+
+/* Только при отсутствии собственной настройки 203 сохраняет старое наследование пути ДЦ2.
+ * Это выбор маршрута, не подмена номера для init или имени kws203 у посредника. */
+static short route_map_dc(short dc, short media) {
+    if (dc == 203 && g_route_set[route_idx(dc, media)].how == RT_AUTO &&
+        !(media && g_route_set[route_idx(dc, 0)].how == RT_WS)) return 2;
+    return dc;
 }
 
 /* ПРЯМОЙ ПУТЬ ОТМЕНЯЕТСЯ САМ, если он перестал работать.
@@ -597,7 +603,7 @@ static void route_direct_failed(int dc, int media, time_t now) {
  * восьми случаях из десяти, за полсекунды.
  *
  * Только ДЦ2 и ДЦ4: на этом адресе веб-клиент обслуживает их, а kws1/kws3/kws5 там не
- * отвечают (проверено там же). ДЦ203 у нас и так считается ДЦ2 (91.105.192.0/23 в таблице).
+ * отвечают (проверено там же). ДЦ203 через эту точку не ходит.
  * Отказ отставляет «домен» web.telegram.org тем же механизмом, что и чужие (dom_cool), — и
  * следующие соединения минуту идут сразу к доменам, не платя тайм-аутом.
  *
@@ -674,7 +680,7 @@ static int hs_keystream(const unsigned char hs[HS_LEN], unsigned char out[HS_LEN
  * Поэтому: назвал клиент номер — уважаем и рукопожатие не трогаем вовсе. Не назвал (ноль или
  * бессмыслица) — подставляем догадку по адресу: тогда её больше взять негде.
  *
- * 0 — это не MTProto. Иначе tag, dc и media — по слову клиента либо по догадке. */
+ * 0 — прозрачно пропустить (не MTProto либо тестовый ДЦ). Иначе tag, dc и media — по клиенту или адресу. */
 static int hs_read_dc(unsigned char hs[HS_LEN], short guess_dc, short guess_media,
                       unsigned char *tag, short *out_dc, short *out_media) {
     unsigned char ks[HS_LEN];
@@ -691,14 +697,11 @@ static int hs_read_dc(unsigned char hs[HS_LEN], short guess_dc, short guess_medi
     unsigned char o0 = hs[DC_POS + 0] ^ ks[DC_POS + 0];
     unsigned char o1 = hs[DC_POS + 1] ^ ks[DC_POS + 1];
     int16_t own = (int16_t)((unsigned)o0 | ((unsigned)o1 << 8));
-    /* ДЦ203 — отдельный дата-центр Telegram (91.105.192.0/23), и клиент так его и называет в
-     * init. Своих точек apiws у него нет: tg-ws-proxy ведёт его через kws2, НО В INIT
-     * ОСТАВЛЯЕТ 203. Здесь номер вне 1..5 раньше считался «не указан» и переписывался на
-     * догадку по адресу — на 2, и сервер отвечал клиенту как ДЦ2, где его ключа нет. Клиент
-     * не получал ни байта, переподключался снова и снова, и на тестовом роутере это дало 66
-     * висящих соединений к 91.105.192.100 и упор моста в предел — а с ним не грузилась ни
-     * одна картинка. Теперь 203 — свой номер (точки ДЦ2 выбирает dial_upstream), а init
-     * уходит как есть. */
+    /* Тестовые аккаунты Desktop используют ±(10000 + DC). Публичные зоны обслуживают
+     * production /apiws, а не /apiws_test. Оригинальный init нужен исходному адресу. */
+    if ((own >= 10001 && own <= 10003) || (own <= -10001 && own >= -10003)) return 0;
+    /* ДЦ203 отдельно обслуживается через kws203 у посредника. Подмена номера на 2
+     * направила бы клиента туда, где нет его ключа авторизации. */
     if (own == 203 || own == -203) {
         *out_dc = 203;
         *out_media = (short)(own < 0);
@@ -1138,10 +1141,24 @@ static void sock_path(int fd, const char *via) {
 
 /* ---- соединение с точкой apiws ---------------------------------------------------- */
 
+/* TCP keepalive на обоих концах WS: телефон или край может исчезнуть молча, и поток иначе
+ * висел бы на нём до срока затишья. Сроки мягкие — живость соединения наверх держать нечем
+ * (пинги веб-сокета точка apiws не терпит: каждая сессия, отправившая пинг, умирала сразу
+ * после него, и ни один пинг не получил ответа), так что торопиться незачем. */
+static void keepalive_on(int fd) {
+    int one = 1, idle = 240, intvl = 30, cnt = 4;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
+static int g_upstream_ipv6;
+
 static int tcp_connect(const char *host, const char *port, int timeout_s) {
     struct addrinfo hints, *res = NULL, *it;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;                        /* IPv6 к ДЦ пока не перехватываем */
+    hints.ai_family = g_upstream_ipv6 ? AF_UNSPEC : AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
 
@@ -1161,6 +1178,7 @@ static int tcp_connect(const char *host, const char *port, int timeout_s) {
     if (fd >= 0) {
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        keepalive_on(fd);
     }
     return fd;
 }
@@ -1476,24 +1494,37 @@ struct pump_stat {
     const char *dsts;
 };
 
-/* Мёртвого клиента замечает keepalive: телефон уходит из сети молча, а поток моста иначе
- * висел бы на нём до срока затишья. Сроки мягкие — живость соединения наверх держать нечем
- * (пинги веб-сокета точка apiws не терпит: каждая сессия, отправившая пинг, умирала сразу
- * после него, и ни один пинг не получил ответа), так что торопиться незачем. */
-static void keepalive_on(int fd) {
-    int one = 1, idle = 240, intvl = 30, cnt = 4;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
-}
-
 /* Монотонные миллисекунды: срок затишья не должен сдвигаться от перевода часов роутера —
  * у роутера без батарейки часов их после загрузки переводит скачком NTP. */
 static long long mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Один срок на весь init, а не новый SO_RCVTIMEO на каждый из 64 байтов. */
+static int read_init(int fd, unsigned char hs[HS_LEN], int timeout_ms) {
+    const long long deadline = mono_ms() + timeout_ms;
+    size_t off = 0;
+    while (off < HS_LEN) {
+        long long left = deadline - mono_ms();
+        if (left <= 0) return 0;
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return 0;
+        ssize_t n = recv(fd, hs + off, HS_LEN - off, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return 0;
+        off += (size_t)n;
+    }
+    return 1;
+}
+
+/* Быстрый отказ CF ещё может быть случайным; после полного срока нет смысла
+ * немедленно повторять тот же адрес. Другая запись (kwsN-1) — другой путь. */
+static int ws_second_name(const char *first, const char *second, long long elapsed_ms, int timeout_s) {
+    return strcmp(first, second) || elapsed_ms < (long long)timeout_s * 1000;
 }
 
 /* СРОК ЗАТИШЬЯ У ВЕБ-СОКЕТА — СВОЙ, в самом цикле. У прямых путей его держит poll в relay_fd
@@ -1850,6 +1881,46 @@ static int direct_prove(int cfd, int dfd, struct earlybuf *eb) {
  * не денутся, но переживать их должен наполнитель в фоне, а не человек. */
 static __thread int t_used_via;   /* 1 — последнее соединение потока поднято через WARP */
 
+/* До трёх разных доменов на дозвон, даже если в настройках тысячи строк.
+ * Если все отставлены, один из них всё же получит попытку. */
+struct dial_list { const char *v[3], *first; size_t n; };
+static void dial_add(struct dial_list *l, short dc, const char *d, time_t now) {
+    if (!d || l->n == 3) return;
+    if (!l->first) l->first = d;
+    for (size_t i = 0; i < l->n; i++) if (!strcasecmp(l->v[i], d)) return;
+    char key[ALT_NAME + 4];
+    if (dom_ok_now(cool_key(key, sizeof key, dc, d), now)) l->v[l->n++] = d;
+}
+
+static struct dial_list dial_domains(short dc, short media, int direct_ws, time_t now) {
+    struct dial_list l = {0};
+    short rdc = route_map_dc(dc, media);
+    /* При раздаче по кругу закрепляем только явно заданный путь, а не победителя замера. */
+    const char *pref = route_domain_in(g_cf_balance ? g_route_set : g_route, rdc, media);
+    int web = direct_ws || g_web_index != SIZE_MAX || (pref && !strcasecmp(pref, TG_WS_DOMAIN));
+    if (!g_cf_priority && direct_ws) dial_add(&l, dc, TG_WS_DOMAIN, now);
+    if (pref) dial_add(&l, dc, pref, now);
+
+    size_t cnt = 1 + g_alt_n;
+    int separate = g_cf_priority || g_cf_balance;
+    if (separate && g_web_index != SIZE_MAX) cnt--;
+    size_t pos = g_cf_balance && cnt ? atomic_fetch_add_explicit(&g_cf_next, 1, memory_order_relaxed) % cnt : 0;
+    if (g_cf_balance && !g_cf_priority && g_web_index == 0) dial_add(&l, dc, TG_WS_DOMAIN, now);
+    for (size_t i = 0; i < cnt && l.n < 3; i++) {
+        size_t k = pos + (separate && pos >= g_web_index);
+        dial_add(&l, dc, k ? g_alt[k - 1] : g_domain, now);
+        if (++pos == cnt) pos = 0;
+    }
+    if (separate && web) {
+        /* При приоритете CF оставляем одну из трёх попыток живой прямой WS-точке. */
+        if (g_cf_priority && l.n == 3 && dom_ok_now(dc == 203 ? "203:" TG_WS_DOMAIN : TG_WS_DOMAIN, now) &&
+            strcasecmp(l.v[0], TG_WS_DOMAIN)) l.n--;
+        dial_add(&l, dc, TG_WS_DOMAIN, now);
+    }
+    if (!l.n) l.v[l.n++] = l.first;
+    return l;
+}
+
 static int dial_core(short dc, short media, struct upstream *u_out,
                      char *sni_out, size_t sni_cap, int *tries_out) {
     /* Куда идём. Имя точки — kwsN[-1].<домен>, оно же SNI и Host; АДРЕС подключения обычно
@@ -1858,52 +1929,10 @@ static int dial_core(short dc, short media, struct upstream *u_out,
     const char *port = "443";
     const char *ep = getenv("STEER_TGWS_ENDPOINT");
     char epbuf[160];
-    /* Домены по порядку: свой, потом запасные. Больше трёх не пробуем — человек ждёт
-     * соединения, а не полного обхода списка. */
-    const char *doms[3];
-    size_t dom_n = 0;
-    time_t now = time(NULL);
-
-    /* ПОРЯДОК: САМЫЙ БЫСТРЫЙ ИЗ ТЕХ, КТО НЕ В ОТКАЗЕ.
-     *
-     * Список приходит упорядоченным — сначала домены, у которых отвечает больше точек и
-     * меньше круг). Отсюда правило: берём первый не отставленный, а домен,
-     * ответивший 503, отходит в сторону на минуту, и нагрузка сама перетекает к следующему.
-     *
-     * Круговая раздача, которая была здесь до этого, оказалась хуже с обеих сторон: по кругу
-     * шли три самых быстрых, все три быстро уходили в отказ, а часть соединений уезжала к
-     * доменам с кругом в полторы секунды. На живом роутере это давало 131 отказ 503 против
-     * 181 успеха — и «сообщения отправляются по полминуты», потому что каждый отказ стоит
-     * полного рукопожатия TLS и повтора.
-     *
-     * Отставленные домены всё равно остаются в очереди последними: «все в отказе» — это
-     * состояние сети, а не повод не пробовать вовсе. */
-    /* ПЕРВЫМ ИДЁТ ДОМЕН ЭТОГО ДАТА-ЦЕНТРА, а не общий. Карта — результат замера именно по
-     * этому ДЦ (см. route_init), и общий домен, выбранный как лучший в среднем, у него может
-     * не отвечать вовсе. Общий остаётся вторым: он проверен хотя бы где-то. */
-    const char *all[3 + g_alt_n];
-    size_t all_n = 0;
-    /* ДЦ203 своих точек apiws не имеет и ходит точками ДЦ2 — но ТОЛЬКО через чужие домены.
-     * Точка веб-клиента Telegram (149.154.167.220) его не обслуживает: клиент получал там
-     * сотню байт на запрос и ни одного файла, а картинки у него лежат именно в 203. У
-     * tg-ws-proxy так же: прямой адрес задан только для ДЦ2 и ДЦ4. */
-    short wdc = dc == 203 ? 2 : dc;
-    if (tg_direct_dc(dc)) all[all_n++] = TG_WS_DOMAIN;   /* см. «прямо к Telegram» */
-    const char *pref = route_domain(wdc, media);
-    if (pref) all[all_n++] = pref;
-    if (!pref || strcmp(pref, g_domain)) all[all_n++] = g_domain;
-    for (size_t i = 0; i < g_alt_n; i++) {
-        int dup = 0;
-        for (size_t k = 0; k < all_n; k++) if (!strcmp(all[k], g_alt[i])) dup = 1;
-        if (!dup) all[all_n++] = g_alt[i];
-    }
-
-    char kb[160];
-    for (size_t i = 0; i < all_n && dom_n < 3; i++)
-        if (dom_ok_now(cool_key(kb, sizeof(kb), dc, all[i]), now)) doms[dom_n++] = all[i];
-    /* Все в отставке — пробуем ОДИН, а не три: «все в отказе» — это состояние сети, и три
-     * домена по две точки на каждое соединение клиента превращали его в шторм дозвонов. */
-    if (!dom_n && all_n) doms[dom_n++] = all[0];
+    struct dial_list list = dial_domains(dc, media, tg_direct_dc(dc), time(NULL));
+    const char **doms = list.v;
+    size_t dom_n = list.n;
+    char kb[ALT_NAME + 4];
     if (ep) {
         snprintf(epbuf, sizeof(epbuf), "%s", ep);
         char *c = strchr(epbuf, ':');
@@ -1925,14 +1954,16 @@ static int dial_core(short dc, short media, struct upstream *u_out,
     for (size_t d = 0; d < dom_n && !ok; d++) {
         int tcp0 = t_tcp_ok;
         tgws_hosts_at(doms[d], dc, media, cand);
+        long long start_ms = mono_ms();
         for (int i = 0; i < 2 && !ok; i++) {
+            if (i && !ws_second_name(cand[0], cand[1], mono_ms() - start_ms, UP_TIMEOUT_S)) break;
             sni = cand[i];
             tries++;
             memset(&u, 0, sizeof(u));
             u.fd = -1;
             /* Точка веб-клиента Telegram — по её адресу, а не по имени: имя kwsN.web.telegram.org
              * провайдер может подменять, а адрес у неё один. */
-            int tg = !ep && !strcmp(doms[d], TG_WS_DOMAIN);
+            int tg = !ep && !strcasecmp(doms[d], TG_WS_DOMAIN);
             /* У обеих точек Telegram один адрес: не соединилась первая — вторая не соединится
              * тоже, и повтор стоил бы клиенту ещё шести секунд до запасного домена. */
             if (tg && i == 1 && tg_tcp_dead) break;
@@ -1976,7 +2007,7 @@ static int dial_core(short dc, short media, struct upstream *u_out,
         /* Через WARP, не дойдя до домена даже по TCP, домен не винят: лёг туннель, и отставить
          * домен значило бы выбить его и из пути без WARP. */
         if (!ok && !(t_via && t_tcp_ok == tcp0)) dom_cool(cool_key(kb, sizeof(kb), dc, doms[d]), time(NULL) +
-                          (!strcmp(doms[d], TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S));
+                          (!strcasecmp(doms[d], TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S));
     }
     if (!ok) {
         VLOG( LOG_W "%s: точка ДЦ%d%s недоступна\n", cand[0], dc, media ? "m" : "");
@@ -2094,6 +2125,25 @@ static int warm_take(short dc, short media, struct upstream *u_out, char *sni, s
     }
     pthread_mutex_unlock(&g_warm_mx);
     return got;
+}
+
+/* При EMFILE/ENFILE возвращаем ядру одну незанятую клиентом пару fd/ключей.
+ * Активное соединение после warm_take уже не в пуле и сюда не попадёт. */
+static int warm_release_one(void) {
+    struct upstream u;
+    pthread_mutex_lock(&g_warm_mx);
+    for (size_t i = 0; i < WARM_SLOTS; i++) {
+        if (!g_warm[i].busy) continue;
+        u = g_warm[i].u;
+        g_warm[i].busy = 0;
+        g_warm[i].u.fd = -1;
+        g_warm[i].u.tls_on = 0;
+        pthread_mutex_unlock(&g_warm_mx);
+        up_drop(&u);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_warm_mx);
+    return 0;
 }
 
 /* Не закрыл ли пир соединение, пока оно лежало в запасе. Запись в сокет, чей пир прислал FIN,
@@ -2243,7 +2293,7 @@ static void *warm_filler(void *arg) {
 #define HEALTH_WAIT_S   3
 #define HEALTH_WINDOW_S 60
 #define HEALTH_STRIKES  2
-static char g_path[ROUTE_N][128];
+static char g_path[ROUTE_N][160];
 static time_t g_strike_t[ROUTE_N][HEALTH_STRIKES];
 static char g_strike_dom[ROUTE_N][128];
 static pthread_mutex_t g_path_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -2315,7 +2365,7 @@ static void health_report(int dc, int media, const char *sni, long secs,
     }
     pthread_mutex_unlock(&g_path_mx);
     if (!fire) return;
-    int cool = !strcmp(d, TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S;
+    int cool = !strcasecmp(d, TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S;
     fprintf(stderr, LOG_W "ДЦ%d%s: через %s данные не приходят — путь отставлен на %d с\n",
             dc, media ? "m" : "", d, cool);
     evline_emit("health", "dc", EVLINE_INT, (long)dc, "media", EVLINE_INT, (long)media,
@@ -2363,7 +2413,7 @@ static int direct_try(int cfd, const struct sockaddr_in *dst, const char *via,
     if (up > 0 && down == 0 && secs >= HEALTH_WAIT_S) {
         int i = route_idx(dc, media);
         if (via) { if (i >= 0) g_warp_direct_bad[i] = time(NULL) + DIRECT_BAD_S; }
-        else route_direct_failed(dc == 203 ? 2 : dc, media, time(NULL));
+        else route_direct_failed(route_map_dc(dc, media), media, time(NULL));
     }
     return 1;
 }
@@ -2377,7 +2427,6 @@ static void *serve(void *arg) {
     socklen_t dl = sizeof(dst), sl = sizeof(src);
     char srcs[INET_ADDRSTRLEN] = "?";
     unsigned char hs[HS_LEN];
-    size_t got = 0;
     short media = 0, dc = 0;
     unsigned char tag = 0;
 
@@ -2399,11 +2448,7 @@ static void *serve(void *arg) {
      * снаружи это «часть картинки пришла, потом пауза на пару секунд, потом остальное». */
     { int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
 
-    while (got < HS_LEN) {
-        ssize_t r = recv(cfd, hs + got, HS_LEN - got, 0);
-        if (r <= 0) goto done;
-        got += (size_t)r;
-    }
+    if (!read_init(cfd, hs, UP_TIMEOUT_S * 1000)) goto done;
 
     char dsts[INET_ADDRSTRLEN] = "?";
     inet_ntop(AF_INET, &dst.sin_addr, dsts, sizeof(dsts));
@@ -2414,7 +2459,7 @@ static void *serve(void *arg) {
     dc = dc_of(dst.sin_addr.s_addr, &media);
     if (!dc) {
         VLOG( LOG_I "%s: не наш дата-центр — пропускаю как есть\n", dsts);
-        relay_direct(cfd, &dst, hs, got, NULL, 0);
+        relay_direct(cfd, &dst, hs, HS_LEN, NULL, 0);
         goto done;
     }
     /* Копия рукопожатия ДО возможной правки: из неё выводятся ключи обфускации, и по ним
@@ -2427,8 +2472,8 @@ static void *serve(void *arg) {
     {
         short want_dc = dc, want_media = media;
         if (!hs_read_dc(hs, dc, media, &tag, &want_dc, &want_media)) {
-            VLOG( LOG_I "%s: это не MTProto — пропускаю как есть\n", dsts);
-            relay_direct(cfd, &dst, hs, got, NULL, 0);
+            VLOG( LOG_I "%s: не для рабочего apiws — пропускаю как есть\n", dsts);
+            relay_direct(cfd, &dst, hs, HS_LEN, NULL, 0);
             goto done;
         }
         /* Точку выбираем по слову клиента, а не по своей догадке: он знает, где лежит его
@@ -2445,9 +2490,7 @@ static void *serve(void *arg) {
     struct earlybuf eb;
     eb.n = 0;
     eb.over = 0;
-    /* ДЦ203 своей строки в карте не имеет: прямой путь для него — тот же, что у ДЦ2 (так
-     * было, пока номер 203 переписывался догадкой по адресу). */
-    short rdc = dc == 203 ? 2 : dc;
+    short rdc = route_map_dc(dc, media);
 
     /* ПРЯМЫЕ ПУТИ — ПО ЦЕНЕ. Сначала без WARP (если карта говорит, что ДЦ открыт и так): нет
      * ни туннеля, ни лишнего круга до его колонии. Потом через WARP. Потом мост.
@@ -2510,7 +2553,7 @@ static void *serve(void *arg) {
             /* Последний честный ответ: ни моста, ни прямого пути. Отдаём дата-центру
              * ИСХОДНОЕ рукопожатие клиента и всё, что он сказал за ним, — иначе поток
              * начался бы с середины. */
-            relay_direct(cfd, &dst, hs0, got, eb.n ? eb.b : NULL, eb.n);
+            relay_direct(cfd, &dst, hs0, HS_LEN, eb.n ? eb.b : NULL, eb.n);
             goto done;
         }
     }
@@ -2740,6 +2783,7 @@ int tgws_probe(const struct tgws_opts *opt, int dc, int media, int direct, int t
         return 2;
     }
     if (timeout_s <= 0) timeout_s = UP_TIMEOUT_S;
+    g_upstream_ipv6 = opt->upstream_ipv6;
     dc_table_init(opt->dc, opt->dc_n);
     if (direct) return probe_direct(dc, media, timeout_s);
     domain_init(opt->domain);
@@ -2753,7 +2797,9 @@ int tgws_probe(const struct tgws_opts *opt, int dc, int media, int direct, int t
     struct upstream u;
     memset(&u, 0, sizeof(u));
     u.fd = -1;
+    long long start_ms = mono_ms();
     for (int i = 0; i < 2 && u.fd < 0; i++) {
+        if (i && !ws_second_name(cand[0], cand[1], mono_ms() - start_ms, timeout_s)) break;
         sni = cand[i];
         if (ep) {
             snprintf(host, sizeof(host), "%s", ep);
@@ -2893,8 +2939,11 @@ int tgws_serve(const struct tgws_opts *opt) {
     if (opt->port <= 0 || opt->port > 65535) { fprintf(stderr, LOG_W "%s: ядро не выдало порт моста\n", name); return 2; }
     if (opt->verbose) g_verbose = 1;
 
+    g_upstream_ipv6 = opt->upstream_ipv6;
     dc_table_init(opt->dc, opt->dc_n);
     domain_init(opt->domain);
+    g_cf_balance = opt->cf_balance;
+    g_cf_priority = opt->cf_priority;
     alt_init(opt->alt, opt->alt_n);
     route_init(opt->route, opt->route_n);
     warp_init(opt->warp, opt->warp_n);
@@ -2941,6 +2990,8 @@ int tgws_serve(const struct tgws_opts *opt) {
                 name, port, g_domain, g_dc_n, ws_n, dir_n);
         /* Параметры, с которыми мост начинает, — целиком, раз в запуск: дальше в журнал идут
          * только смены путей, и читать их не с чем, если не видно, откуда начали. */
+        fprintf(stderr, LOG_I "балансировка CF: %d, приоритет CF: %d, IPv6 наверх: %d\n",
+                g_cf_balance, g_cf_priority, g_upstream_ipv6);
         for (int dc = 1; dc <= 5; dc++)
             for (int media = 0; media <= 1; media++) {
                 int ri = route_idx(dc, media);
@@ -2948,14 +2999,14 @@ int tgws_serve(const struct tgws_opts *opt) {
                 const char *dom = route_domain(dc, media);
                 if (!how && !tg_direct_dc(dc) && !dom && media) continue;
                 fprintf(stderr, LOG_I "ДЦ%d%s: %s%s%s\n", dc, media ? "m" : "",
-                        how ? how : (tg_direct_dc(dc) ? "web.telegram.org, запасной " : ""),
+                        how ? how : (tg_direct_dc(dc) && !g_cf_priority ? "web.telegram.org, запасной " : ""),
                         how ? "" : (dom ? dom : g_domain),
                         how ? "" : (g_alt_n ? " и пул" : ""));
             }
         /* ДЦ203 — медийный ДЦ файлов: у него свой путь (точки kws203 доменов), без прямого. */
         fprintf(stderr, LOG_I "ДЦ203: kws203 у %s и пула%s\n",
-                route_domain(2, 0) ? route_domain(2, 0) : g_domain,
-                g_route[route_idx(2, 0)].how == RT_DIRECT ? " (или напрямую, как ДЦ2)" : "");
+                route_domain(route_map_dc(203, 0), 0) ? route_domain(route_map_dc(203, 0), 0) : g_domain,
+                g_route[route_idx(route_map_dc(203, 0), 0)].how == RT_DIRECT ? " (или напрямую)" : "");
         if (tg_verbose()) fprintf(stderr, LOG_I "подробный журнал включён (STEER_TGWS_VERBOSE)\n");
     }
 
@@ -2973,12 +3024,22 @@ int tgws_serve(const struct tgws_opts *opt) {
         pthread_attr_destroy(&wa);
     }
 
+    unsigned backoff_ms = 0;
     for (;;) {
         int fd = accept(srv, NULL, NULL);
         if (fd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                int err = errno;
+                if (!backoff_ms) fprintf(stderr, LOG_W "accept: %s — повтор с паузой\n", strerror(err));
+                if (err == EMFILE || err == ENFILE) warm_release_one();
+                backoff_ms = !backoff_ms ? 50 : backoff_ms >= 500 ? 1000 : backoff_ms * 2;
+                usleep(backoff_ms * 1000);
+                continue;
+            }
             break;
         }
+        backoff_ms = 0;
         pthread_mutex_lock(&g_mu);
         int live = g_live;
         if (live < MAX_CONNS) g_live++;
@@ -2989,7 +3050,13 @@ int tgws_serve(const struct tgws_opts *opt) {
             continue;
         }
         struct job *j = malloc(sizeof(*j));
-        if (!j) { close(fd); continue; }
+        if (!j) {
+            pthread_mutex_lock(&g_mu);
+            g_live--;
+            pthread_mutex_unlock(&g_mu);
+            close(fd);
+            continue;
+        }
         j->fd = fd;
         pthread_t t;
         pthread_attr_t at;
