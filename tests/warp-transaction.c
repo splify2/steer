@@ -1,0 +1,404 @@
+/* Exercise the actual owner state machine and files. Only kernel/provider/clock
+ * boundaries are replaced. This binary must never dial a network peer. */
+#include "../src/proto/warp/wbmain.c"
+#include <assert.h>
+static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
+static int64_t last_handshake;
+static int used = 1, wan_checks;
+static struct wb_clock fake = {.up = 20000, .boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
+const struct platform_ops *__wrap_s2p_plat(void) {
+    static struct platform_ops platform = {.etc_dir = "."};
+    return &platform;
+}
+int __wrap_wb_clock_read(struct wb_clock *c) {
+    *c = fake;
+    return 0;
+}
+static void block_budget(void) {
+    struct wb_budget b;
+    assert(!wb_budget_lock(&b, ".", &fake) && !wb_budget_429(&b, &fake, "4500", time(NULL)));
+    wb_budget_end(&b);
+}
+static struct wb_mq_stats ms;
+static struct wb_mq_cfg last_cfg;
+uint64_t __wrap_wb_mq_reconfigure(struct wb_mq *m, const struct wb_mq_cfg *cfg) {
+    assert(m);
+    last_cfg = *cfg;
+    ms.generation++;
+    ms.connected_ms = 123;
+    return ++ms.connected_ticket;
+}
+void __wrap_wb_mq_stats(struct wb_mq *m, struct wb_mq_stats *out) { *out = m ? ms : (struct wb_mq_stats){0}; }
+static void synthetic_mq(struct wb_reg *r, int new) {
+    memset(r->mq_peer, 'A', 122);
+    strcpy(r->mq_peer + 122, "==");
+    memset(r->mq_priv, new ? 'B' : 'A', 43);
+    strcpy(r->mq_priv + 43, "=");
+    strcpy(r->mq_ep4, "192.0.2.1");
+}
+static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
+    (void)fd;
+    assert(og_valid(q));
+    *lease = -1;
+    if (strcmp(q->rev, rev))
+        return OG_STALE;
+    if (q->op == OG_HOLD) {
+        assert(!holds);
+        holds = 1;
+    }
+    if (q->op == OG_RELEASE) {
+        assert(holds);
+        holds = 0;
+    }
+    if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
+        assert(holds);
+        last_handshake = time(NULL);
+        step = q->op == OG_REFRESH_NEXT ? 1 : 2;
+        if (fault == 1 && step == 1)
+            return OG_IO;
+        if (fault == 4 && step == 1)
+            _exit(77);
+    }
+    *lease = open("/dev/null", O_RDONLY);
+    assert(*lease >= 0);
+    return OG_OK;
+}
+int __wrap_wb_gate_info(int fd, const struct og_request *q, int *l, struct og_ack *a) {
+    (void)fd;
+    assert(q->op == OG_INFO);
+    strcpy(a->rev, rev);
+    a->in_use = used;
+    *l = open("/dev/null", O_RDONLY);
+    info_calls++;
+    return OG_OK;
+}
+unsigned __wrap_if_nametoindex(const char *n) {
+    assert(!strcmp(n, "slotdev"));
+    return 43;
+}
+int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, int wait, struct wb_ping *pg) {
+    (void)dst;
+    (void)count;
+    (void)pace;
+    (void)wait;
+    assert(!strcmp(dev, "slotdev"));
+    probes++;
+    ms.rx++;
+    ms.tx++;
+    *pg = (struct wb_ping){.got = 1, .rtt = 12};
+    return 0;
+}
+int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
+    (void)ns;
+    assert(!strcmp(dev, "slotdev"));
+    *hs = last_handshake;
+    *rx = *tx = 4;
+    return 0;
+}
+int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p) {
+    (void)dev;
+    memset(p, 0, sizeof *p);
+    p->warp = p->warp_known = 1;
+    strcpy(p->seen, "DE");
+    strcpy(p->cc, (fault == 2 && step == 1) || fault == 3 ? "RU" : "DE");
+    return 0;
+}
+int __wrap_s2p_wb_https(const struct wb_req *q, const struct wb_route *r, struct wb_resp *resp, char *e, size_t n) {
+    (void)e;
+    (void)n;
+    assert(q->addr && r->mark == 123);
+    wan_checks++;
+    *resp = (struct wb_resp){.status = offline ? 503 : 200, .body = strdup("colo=FRA\nwarp=off\n")};
+    return 0;
+}
+int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int mq,
+                              const struct wb_route *rt, struct wb_reg *r, char *why, size_t n, wb_reg_guard guard,
+                              const void *owner) {
+    assert(deadline > mono_s() && deadline <= mono_s() + 300);
+    (void)etc;
+    assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
+    assert(!deny && guard && owner);
+    if (++calls > postlimit) {
+        block_budget();
+        snprintf(why, n, "rate_limited");
+        return -1;
+    }
+    *r = (struct wb_reg){.priv = "rotated", .peer_pub = "new-peer", .v4 = "10.0.0.8"};
+    if (mq)
+        synthetic_mq(r, 1);
+    return wb_reg_save(path, r);
+}
+static struct member members[3];
+static struct wb w;
+static struct wb_work job;
+static int dir;
+static void init(void) {
+    static char excluded[][3] = {"RU"};
+    umask(077);
+    w.m = members;
+    w.n = 3;
+    w.xcc = excluded;
+    w.xcc_n = 1;
+    strcpy(w.etc, ".");
+    strcpy(w.st, ".");
+    dir = cache_dir(&w);
+    assert(dir >= 0);
+    for (int k = 0; k < 3; k++) {
+        struct member *m = members + k;
+        m->awg = m->strict = m->ok = m->have_reg = 1;
+        m->owner = &w;
+        m->sock_mark = 123;
+        pthread_mutex_init(&m->geo.mu, NULL);
+        pthread_mutex_init(&m->live, NULL);
+        snprintf(m->name, sizeof m->name, "cf.%d", k + 1);
+        snprintf(m->stem, sizeof m->stem, "cf-%d", k + 1);
+        snprintf(m->conf_path, sizeof m->conf_path, "./%s.conf", m->stem);
+        snprintf(m->reg_path, sizeof m->reg_path, "./%s.reg", m->stem);
+        strcpy(m->device, "slotdev");
+        strcpy(m->ip, "192.0.2.1");
+        m->port = 2408;
+        m->reg = (struct wb_reg){.priv = "old", .peer_pub = "old-peer", .v4 = "10.0.0.2"};
+        assert(!wb_reg_save(m->reg_path, &m->reg));
+        struct wb_conf cfg = {
+            .reg = &m->reg, .endpoint = "192.0.2.1:2408", .i1 = "test-mask", .obfs = 1, .addr = 1, .keepalive = 25};
+        assert(!wb_conf_write(m->conf_path, &cfg));
+    }
+    strcpy(w.scan.reg_path, "./cf-scan.reg");
+    struct wb_reg scan = {.priv = "different", .peer_pub = "shared", .v4 = "10.0.0.3"};
+    assert(!wb_reg_save(w.scan.reg_path, &scan));
+    strcpy(job.t.rev, rev);
+    strcpy(job.t.out, "cf");
+    job.t.slot = 1;
+    job.dir = dir;
+    assert(!wb_random_id(job.t.id));
+}
+static void token(void) {
+    struct member *m = members;
+    struct wb_binding b = {.slot = 1, .mark = 123, .generation = m->generation};
+    strcpy(b.rev, rev);
+    strcpy(b.out, "cf");
+    struct wb_reg s;
+    assert(!wb_reg_load(w.scan.reg_path, &s));
+    assert(!sc_hash(SC_SHA256, &s, sizeof s, b.profile));
+    memset(&w.candidates, 0, sizeof w.candidates);
+    struct wb_candidate cand = {.port = 777, .ip = "192.0.2.7", .verdict = WB_ELIGIBLE};
+    assert(!wb_candidates_add(&w.candidates, &cand) && !wb_candidates_finish(&w.candidates, &b, mono_s(), time(NULL)));
+    strcpy(job.t.candidate, w.candidates.pt[0].token);
+}
+static struct wb_row result;
+static void act(int a) {
+    result = (struct wb_row){.slot = 1};
+    job.t.act = a;
+    change_one(&w, members, &job, &result, mono_s() + 100);
+    assert(!holds);
+}
+static void scheduler(void) {
+    static struct pk_out po;
+    strcpy(po.tun.name, "cf");
+    w.po = &po;
+    w.policy = (struct wf_policy){1800, 4, 3};
+    w.scheduled = 1;
+    w.fix.version = 1;
+    struct member *m = members;
+    m->ok = 0;
+    struct wf_state *s = w.fix.slot;
+    int st = 0;
+    wf_observe(s, &w.policy, &fake, time(NULL), 0, &st);
+    int before = calls;
+    auto_one(&w, 0, 0);
+    assert(!s->attempts);
+    fake.up += 1800;
+    used = 0;
+    int was = wan_checks;
+    auto_one(&w, 0, 0);
+    assert(!s->attempts && !strcmp(m->paused, "not_in_use") && was == wan_checks);
+    used = 1;
+    m->pin_since = 99;
+    auto_one(&w, 0, 0);
+    assert(!s->attempts && !strcmp(m->paused, "pinned"));
+    m->pin_since = 0;
+    offline = 1;
+    auto_one(&w, 0, 0);
+    assert(!s->attempts && !strcmp(m->paused, "wan_unavailable"));
+    offline = 0;
+    strcpy(m->over, "no-route");
+    was = wan_checks;
+    auto_one(&w, 0, 0);
+    assert(was == wan_checks && !s->attempts && !strcmp(m->paused, "underlay_unavailable"));
+    m->over[0] = 0;
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 1 && calls == before);
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 1);
+    fake.up += 1800;
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 2 && calls == before);
+    fake.up += 1800;
+    block_budget();
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 2 && calls == before && !strcmp(m->paused, "rate_limited"));
+    fake.up += 4501;
+    postlimit = calls;
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 3 && calls == before + 1 && !strcmp(s->result, "rate_limited"));
+    auto_one(&w, 0, 0);
+    assert(calls == before + 1);
+    fake.up += 4501;
+    auto_one(&w, 0, 0);
+    assert(s->attempts == 4 && calls == before + 2);
+    fake.up += 4501;
+    auto_one(&w, 0, 0);
+    assert(calls == before + 2);
+    struct wf_disk disk;
+    assert(!wf_load(dir, "cf", &disk) && disk.slot[0].attempts == 4 && !strcmp(disk.slot[0].result, "rate_limited"));
+    assert(wf_reset(s, &w.policy, &fake, time(NULL), 1) && !strcmp(s->result, "rate_limited"));
+    w.scheduled = 0;
+    m->ok = 1;
+    puts("PASS scheduled owner: not in use/pin/WAN/over, two repicks, pre-existing cooldown vs charged 429, 4th "
+         "exhausted");
+}
+static void masque_rotate(void) {
+    struct member *m = members;
+    m->awg = 0;
+    m->mq = (struct wb_mq *)1;
+    w.mq = 1;
+    m->ok = 1;
+    synthetic_mq(&m->reg, 0);
+    assert(!wb_reg_save(m->reg_path, &m->reg));
+    postlimit = calls + 2;
+    job.t.slot = 1;
+    job.t.flags = 0;
+    fault = 0;
+    assert(!rename("cf-1.point", "old.point"));
+    act(WB_RESTART);
+    assert(!strcmp(result.error, "no_active_config"));
+    assert(!rename("old.point", "cf-1.point"));
+    act(WB_ROTATE);
+    assert(!result.error && ms.connected_ticket && last_cfg.priv[0] != 0 && last_cfg.mark == 123 &&
+           !strcmp(last_cfg.v4, "10.0.0.8") && !strcmp(last_cfg.ep, m->ip));
+    puts("PASS MASQUE owner rotates registration, assigned address and P-256 together; verified ticket/traffic");
+}
+static void choose(void) {
+    struct member *m = members;
+    struct wb_candidate a = {.ip = "192.0.2.1", .port = 2408, .loss = 0, .rtt = 20, .verdict = WB_ELIGIBLE}, b = a;
+    b.port = 500;
+    b.rtt = 18;
+    w.candidates.n = 2;
+    w.candidates.pt[0] = a;
+    w.candidates.pt[1] = b;
+    w.tol_ms = 10;
+    assert(!replacement(&w, m, 1) && replacement(&w, m, 0));
+    strcpy(m->bad_ip, b.ip);
+    m->bad_port = b.port;
+    m->bad_until = time(NULL) + 100;
+    assert(!replacement(&w, m, 0));
+    m->bad_until = 0;
+    w.candidates.pt[1].rtt = 2;
+    assert(replacement(&w, m, 1));
+    w.candidates.n = 3;
+    struct wb_candidate *shared = w.candidates.pt + 1, *other = w.candidates.pt + 2;
+    strcpy(shared->colo, "FRA");
+    strcpy(members[1].colo, "FRA");
+    *other = *shared;
+    strcpy(other->colo, "AMS");
+    other->port = 501;
+    assert(replacement(&w, m, 0) == other);
+    w.candidates.n = 2;
+    assert(replacement(&w, m, 0) == shared);
+}
+int main(void) {
+    init();
+    choose();
+    deny = 1;
+    job.t.flags = WB_PIN_REQUEST;
+    act(WB_APPLY);
+    assert(!strcmp(result.error, "stale_candidate"));
+    int original_probes = probes;
+    assert(!rename("cf-1.reg", "backup.reg"));
+    act(WB_RESTART);
+    assert(!strcmp(result.error, "no_active_config") && probes == original_probes && !calls);
+    assert(!rename("backup.reg", "cf-1.reg"));
+    /* Compare a plausible-but-old same-second handshake, independently of ACK. */
+    last_handshake = time(NULL);
+    struct proof old = {.idx = 43, .previous_hs = last_handshake, .start = last_handshake};
+    assert(!current_proof(members, &old));
+    for (int staged = 0; staged < 2; staged++) {
+        char *tmp = staged ? "cf-1.conf.next.tmp" : "cf-1.intent.tmp";
+        assert(!mkdir(tmp, 0700));
+        token();
+        act(WB_APPLY);
+        assert(!strcmp(result.error, "io_error") && members->recovery == staged && members->ok == !staged &&
+               probes == original_probes && !strcmp(members->ip, "192.0.2.1"));
+        assert((access("cf-1.intent", F_OK) == 0) == staged && !rmdir(tmp));
+    }
+    recovery_one(&w, members);
+    assert(!members->recovery && info_calls == 1 && members->ok);
+    for (fault = 1; fault <= 3; fault++) {
+        token();
+        act(WB_APPLY);
+        assert(result.error);
+        if (fault < 3) {
+            assert(!strcmp(result.state, "rolled_back") && result.preserved == 1 && !members->pin_since);
+        } else {
+            assert(!strcmp(result.error, "rollback_failed") && members->recovery);
+        }
+    }
+    fault = 0;
+    recovery_one(&w, members);
+    assert(!members->recovery && info_calls == 2);
+    token();
+    fault = 4;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        act(WB_APPLY);
+        _exit(9);
+    }
+    int st;
+    assert(waitpid(pid, &st, 0) == pid && WEXITSTATUS(st) == 77);
+    members->recovery = 1;
+    fault = 0;
+    recovery_one(&w, members);
+    assert(!members->recovery && !strcmp(members->ip, "192.0.2.1"));
+    token();
+    act(WB_APPLY);
+    assert(!result.error && members->pin_since && !strcmp(members->ip, "192.0.2.7"));
+    act(WB_APPLY);
+    assert(!strcmp(result.error, "stale_candidate"));
+    members->pin_since = 0;
+    assert(!saved_point(&w, members, dir) && members->pin_since);
+    act(WB_REPICK);
+    assert(!strcmp(result.error, "pinned"));
+    int p = probes;
+    act(WB_UNPIN);
+    assert(!result.error && !members->pin_since && p == probes);
+    act(WB_UNPIN);
+    assert(!strcmp(result.state, "unchanged"));
+    act(WB_RESTART);
+    assert(!result.error && probes > p && !calls);
+    offline = 1;
+    act(WB_ROTATE);
+    assert(!strcmp(result.error, "wan_unavailable") && !calls);
+    offline = 0;
+    deny = 0;
+    postlimit = 1;
+    job.t.selected = 1;
+    job.t.slot = 0;
+    job.t.act = WB_ROTATE;
+    run_mutation(&w, &job);
+    assert(calls == 2 && !strcmp(members[1].reg.priv, "rotated") && !strcmp(members[0].reg.priv, "old") &&
+           !strcmp(members[2].reg.priv, "old"));
+    char name[100];
+    snprintf(name, sizeof name, ":result-cf@%s", job.t.id);
+    FILE *f = fopen(name, "r");
+    char buf[4096];
+    assert(f && fgets(buf, sizeof buf, f));
+    fclose(f);
+    assert(strstr(buf, "\"state\":\"partial\"") && strstr(buf, "\"member\":1,\"state\":\"skipped\""));
+    assert(strstr(buf, "\"retry_after_s\":4500"));
+    scheduler();
+    masque_rotate();
+    puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
+         "gate and partial rotate all");
+}

@@ -8,7 +8,7 @@ enum wb_verdict { WB_ELIGIBLE, WB_UNREACHABLE, WB_REJECTED, WB_BAD_HTTPS, WB_UNK
 struct wb_binding {
     char out[32], rev[33], over[32];
     unsigned slot, mark, transport;
-    uint64_t generation;
+    uint64_t generation, session_generation;
     unsigned char profile[32]; /* private profile digest; never serialized */
 };
 struct wb_candidate {

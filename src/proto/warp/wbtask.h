@@ -9,8 +9,11 @@ static inline const char *wb_action_name(int a) {
                                         "repick",       "restart", "rotate"};
     return a >= 0 && a <= WB_ROTATE ? names[a] : "unknown";
 }
+enum { WB_IMPROVE = 1, WB_ALLOW_UNPIN = 2, WB_PIN_REQUEST = 4 };
 struct wb_row {
+    char detail[32];
     int slot, preserved;
+    int64_t retry;
     const char *state, *error;
     char old_ip[48], new_ip[48];
     unsigned old_port, new_port;
@@ -25,6 +28,8 @@ struct wb_work {
 };
 int wb_dispatch(int fd, int lease, const struct wb_work *work);
 int wb_take(int peer, struct wb_work *work, int *slot);
-int wb_finish_report(const struct wb_work *work, const char *state, const char *err, const struct wb_candidates *scan);
+int wb_finish_report(const struct wb_work *work, const char *state, const char *err, const struct wb_candidates *scan, int64_t retry);
+int wb_checkpoint(const struct wb_work *, const struct wb_row *, int);
+void wb_work_phase(const struct wb_work *, int, const char *);
 int wb_rows_report(const struct wb_work *, const struct wb_row *, int);
 #endif

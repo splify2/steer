@@ -21,6 +21,9 @@ int main(void) {
     strcpy(id, s.pt[0].token);
     assert(wb_candidate_find(&s, &b, 609, id));
     assert(!wb_candidate_find(&s, &b, 610, id));
+    b.session_generation++;
+    assert(!wb_candidate_find(&s, &b, 12, id));
+    b.session_generation--;
     b.mark++;
     assert(!wb_candidate_find(&s, &b, 12, id));
     b.mark--;

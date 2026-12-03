@@ -354,7 +354,7 @@ enum { J_OK = 0, J_SILENT, J_TORN, J_NOTLS };
 
 /* Приговор точке ip:port на устройстве dev (рукопожатие уже есть — link_try): эхо, trace, meta. p —
  * итог (loss, rtt, колония, страны). */
-static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, struct wb_pt *p) {
+static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
     struct wb_ping pg = { 0 };
     int old, pr = -1, tr = -1;
     if (wb_ns_enter(s->ns, &old) == 0) {
@@ -364,7 +364,7 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
             tr = trace_via(NULL, p);
             if (tr == 0) {
                 struct wb_route inner = {.dev = dev};
-                meta_via(s->over ? &inner : NULL, s->over ? NULL : meta_addr, p);
+                meta_via(&inner, NULL, p);
             }
         }
         wb_ns_leave(old);
@@ -379,7 +379,7 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
 
 /* Точка, которая уже стоит в туннеле (s->also_ip), — той же мерой, что кандидаты: смена на ходу
  * сравнивает их на равных (wbmain.c, «самая быстрая точка»). */
-static void judge_also(struct wb_scan *s, const char *dev, const char *meta_addr) {
+static void judge_also(struct wb_scan *s, const char *dev) {
     struct wb_pt *p = &s->also;
     memset(p, 0, sizeof(*p));
     snprintf(p->ip, sizeof(p->ip), "%s", s->also_ip);
@@ -389,7 +389,7 @@ static void judge_also(struct wb_scan *s, const char *dev, const char *meta_addr
         LOG("текущая точка %s:%u — рукопожатия нет\n", s->also_ip, s->also_port);
         return;
     }
-    int j = judge(s, dev, meta_addr, p);
+    int j = judge(s, dev, p);
     if (j == J_OK) {
         s->also_ok = 1;
         LOG("текущая точка %s:%u — потери %d%%, %d мс, колония %s\n", p->ip, p->port, p->loss, p->rtt, p->colo);
@@ -458,15 +458,7 @@ int wb_scan_run(struct wb_scan *s) {
         for (size_t i = 0; i < cn; i++) if (alive[i] == pass) order[order_n++] = i;
 
     char dev[16];snprintf(dev,sizeof dev,"wv%06x",(unsigned)getpid()&0xffffff);
-    char meta_addr[64] = "";
-    if (!s->over) { /* avoid unmarked system DNS when a probe requires an underlay */
-        struct addrinfo h = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *r = NULL;
-        if (getaddrinfo("speed.cloudflare.com", "443", &h, &r) == 0 && r) {
-            inet_ntop(AF_INET, &((struct sockaddr_in *)r->ai_addr)->sin_addr, meta_addr, sizeof(meta_addr));
-            freeaddrinfo(r);
-        }
-    }
-    if (s->also_ip && s->also_ip[0]) judge_also(s, dev, meta_addr);
+    if (s->also_ip && s->also_ip[0]) judge_also(s, dev);
     size_t good = 0;
     int altleft = 2;
     /* Хватит, когда набралось want хороших — или want + 2 годных любого класса: если все колонии
@@ -494,7 +486,7 @@ int wb_scan_run(struct wb_scan *s) {
             LOG("%s:%u — рукопожатия нет, через порт %u есть\n", ip, p0, alt);
             p.port = alt;
         }
-        int j = judge(s, dev, meta_addr, &p);
+        int j = judge(s, dev, &p);
         if (j == J_SILENT) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
         if (j == J_TORN) {
             s->torn++;if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE);
@@ -512,7 +504,7 @@ int wb_scan_run(struct wb_scan *s) {
         LOG("%s:%u — потери %d%%, %d мс, колония %s%s%s%s, сайты видят %s%s\n", ip, p.port, p.loss, p.rtt,
             p.colo, p.city[0] ? " (" : "", p.city, p.city[0] ? ")" : "", p.seen[0] ? p.seen : "?",
             p.warp ? "" : ", а WARP выключен (warp=off)");
-        if (p.warp_known && !p.warp) {
+        if (!p.warp_known || !p.warp) {
             if (s->diagnostic)
                 s->diagnostic(s->arg, &p, WB_BAD_HTTPS);
             continue;

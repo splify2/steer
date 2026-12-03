@@ -1227,3 +1227,6 @@ $(BUILD)/warpfix: tests/warpfix.c src/proto/warp/wbfix.c src/proto/warp/wbfix.h
 warp-fix-test: $(BUILD)/warpfix
 	$<
 test: warp-fix-test
+.PHONY: warp-transaction-test
+warp-transaction-test:
+	sh tests/warp-transaction.sh "$(PKG)"

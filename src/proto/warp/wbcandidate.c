@@ -78,8 +78,8 @@ const struct wb_candidate *wb_candidate_find(const struct wb_candidates *s, cons
     const struct wb_binding *k = &s->bind;
     if (!id || strlen(id) != 32 || now >= s->until || now < s->until - WB_TTL || strcmp(k->rev, b->rev) ||
         strcmp(k->out, b->out) || strcmp(k->over, b->over) || k->slot != b->slot || k->mark != b->mark ||
-        k->generation != b->generation || memcmp(k->profile, b->profile, sizeof k->profile) ||
-        k->transport != b->transport)
+        k->session_generation != b->session_generation || k->generation != b->generation ||
+        memcmp(k->profile, b->profile, sizeof k->profile) || k->transport != b->transport)
         return NULL;
     for (int i = 0; i < s->n; i++)
         if (!strcmp(id, s->pt[i].token))
