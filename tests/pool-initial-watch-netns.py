@@ -3,6 +3,7 @@
 Also: --down-data {drop,direct} [--second-retry]: measure the real all-down LAN path.
 Opt-in: --race-launch {allow,deny,ordinary,limit,term} (native C compiler for the helper-only interposer).
 Supervised native packages, private LAN and peer netns; only the real proxy can reach either origin.
+VLESS checks target-only degradation separately from router-to-relay TCP refusal.
 Pin to any one or two available CPUs. No external peers/downloads. Keeps logs on error as well as success.
 """
 import argparse
@@ -86,6 +87,28 @@ def origin():
 def launch(label, cmd, **kw):
     with (LOG/(label+'.log')).open('wb') as out:
         return sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, stdin=sp.DEVNULL, **kw)
+
+
+def refuse_nodes(node, count):
+    # Refuse router-to-relay SYNs before Xray, not requests at the HTTP origin.
+    # The independent peer-side control still accesses the same relay over lo.
+    counters = ''.join(f' counter node{i} {{}}\n' for i in range(count))
+    rules = ''.join(f' iifname "eth0" ip daddr {node} tcp dport {10443+i} '
+                    f'tcp flags & (syn | ack) == syn counter name node{i} reject with tcp reset;\n'
+                    for i in range(count))
+    run(*PEER, 'nft', '-f', '-', input=(f'table inet node_fault {{\n{counters}'
+        f' chain input {{ type filter hook input priority -100; policy accept;\n{rules} }}\n}}\n').encode())
+
+
+def node_refusals(count):
+    data = run(*PEER, 'nft', '-j', 'list', 'counters', 'inet', 'node_fault', capture_output=True)
+    counters = {c['name']: c.get('packets', 0) for item in json.loads(data.stdout)['nftables']
+                if (c := item.get('counter'))}
+    return [counters[f'node{i}'] for i in range(count)]
+
+
+def restore_nodes():
+    run(*PEER, 'nft', 'delete', 'table', 'inet', 'node_fault')
 
 
 def gate(a):
@@ -262,8 +285,30 @@ rules: [{ name: body, to: targets, out: path }]
         require(reply == BODY + b'200', 'bad HTTP status, length or content')
         wait('exactly one proxy GET', lambda: accepts() == old + 1)
         note('LAN GET', size=len(BODY), sha256=hashlib.sha256(reply[:-3]).hexdigest())
+
+    def prove_target_degradation():
+        snap = status()
+        active = snap['active']
+        prior = health()
+        def refusals():
+            lines = (LOG/'origin.log').read_text().splitlines()
+            return [lines.count(f'refused {ip}') for ip in PROBES]
+        before = refusals()
+        mode('deny')
+        def degraded():
+            cur = status()
+            require(cur.get('pid') == pid and cur.get('up') is True and cur.get('active') == active
+                    and health() == prior and info()['up'], ('target-only failure changed health', cur))
+            return (cur.get('target_unconfirmed_slots') == len(active)
+                    and all(c - b >= 2 for c, b in zip(refusals(), before)))
+        wait('both targets refused without losing any VLESS slot', degraded, 25)
+        fetch()
+        require(degraded(), 'target-only failure changed health during LAN GET')
+        note('PASS target-only refusal', active=active, refusals=refusals())
+
     if a.down_data:
-        exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl)
+        exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl,
+                      prove_target_degradation)
         return
     if a.race_launch:
         # Capture the daemon's event, not last_down *after* child exit (then it
@@ -312,7 +357,11 @@ rules: [{ name: body, to: targets, out: path }]
         require(not observed and not st['up'] and not snap['up'] and not snap['active']
                 and snap.get('health_pending') is True,
                 'premature helper health before target byte')
-        fetch()
+        # The default case checks optimistic LAN traffic while the first probe
+        # is held. In the VLESS initial-down case leave no useful RX that could
+        # confirm the pending slot when the held probe is released.
+        if not (proto == 'vless' and a.initial_down):
+            fetch()
         require(not health() and (not info()['up']) and (not status()['up']), 'traffic was mistaken for a probe')
         require([e for e in events() if e['ev'] == 'pool-device'] == [{'ev': 'pool-device', 'dev': dev}], events())
     if a.race_launch:
@@ -347,15 +396,29 @@ rules: [{ name: body, to: targets, out: path }]
         def refused():
             return (LOG / 'origin.log').read_text().count('refused ')
 
-        # VLESS tries two destinations per failed probe, SOCKS one. Hold the next
-        # attempt in the confirmation round: a single failed probe isn't down.
-        start = refused()
-        mode('deny')
-        wait('first failed probe', lambda: refused() == start + (2 if proto == 'vless' else 1))
-        previous = probes()
-        mode('hold')
-        wait('confirmation probe', lambda: probes() > previous)
-        require(health() == prior, health())
+        if proto == 'vless':
+            if not prior:
+                # With no useful client RX, denial by the initial probe targets
+                # leaves the explicit node pending, not confirmed up or down.
+                mode('deny')
+                def pending_degraded():
+                    s = status()
+                    if s.get('target_unconfirmed_slots') == 1:
+                        return s
+                snap = wait('initial VLESS target degradation', pending_degraded)
+                require(snap.get('up') is False and snap.get('health_pending') is True
+                        and not health() and not info()['up'], ('target denial resolved pending health', snap))
+            refuse_nodes(node, 1)
+        else:
+            # SOCKS keeps the end-to-end contract. Hold the second refused
+            # probe: the first one alone must not publish down.
+            start = refused()
+            mode('deny')
+            wait('first failed probe', lambda: refused() == start + 1)
+            previous = probes()
+            mode('hold')
+            wait('confirmation probe', lambda: probes() > previous)
+            require(health() == prior, health())
         mode('deny')
         def is_down():
             verdict = health()
@@ -367,8 +430,11 @@ rules: [{ name: body, to: targets, out: path }]
         failed = health()
         mode('hold')
         previous = probes()
+        if proto == 'vless':
+            require(node_refusals(1)[0] > 0, 'down without a relay TCP refusal')
+            restore_nodes()
         wait('recovery probe at target', lambda: probes() > previous, 38)
-        require(health() == failed, health())
+        require(health() == failed and status().get('up') is False and not info()['up'], health())
         return failed
 
     def prove_up(prior):
@@ -384,6 +450,8 @@ rules: [{ name: body, to: targets, out: path }]
         initial = reject_and_recover([])
     prove_up(initial)
     if not a.auto and not a.initial_down:
+        if proto == 'vless':
+            prove_target_degradation()
         initial = reject_and_recover([up])
         prove_up(initial)
     if a.auto:
@@ -398,9 +466,11 @@ rules: [{ name: body, to: targets, out: path }]
     note('PASS', health=health(), pid=pid)
 
 
-def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl):
+def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, curl,
+                  prove_target_degradation):
     start = time.monotonic()
     out = json.loads((LOG/'conf.json').read_text())['output']
+    vless = a.protocol == 'vless'
 
     def stamp(stage, **kw):
         note(stage, elapsed=round(time.monotonic() - start, 3), **kw)
@@ -414,6 +484,8 @@ def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, 
         return (LOG/'access.log').read_text().splitlines()
 
     def counts():
+        if vless:
+            return node_refusals(3)
         lines = accesses()
         return [sum(f'[node-{i} ' in line and any(f' accepted tcp:{ip}:80 ' in line for ip in PROBES)
                     for line in lines) for i in range(3)]
@@ -464,7 +536,12 @@ def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, 
         return sp.run([*PEER, 'curl', '-q', '--noproxy', '', '--socks5', '127.0.0.1:17890',
                        '--max-time', '3', '-fsS', url], capture_output=True, timeout=5)
 
-    before = counts()
+    if vless:
+        prove_target_degradation()
+        refuse_nodes(node, 3)
+        before = [0] * 3
+    else:
+        before = counts()
     (WORK/'body-denied').touch()
     mode('deny')
     failed = control()
@@ -473,18 +550,21 @@ def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, 
     wait('two confirmed down slots', down, 35)
     verdicts = health()
     require([e['ev'] for e in verdicts] == ['up', 'down'] and verdicts[0].get('watch') == 1, verdicts)
-    # VLESS tries both destinations when the relay is reachable but the target sends nothing; SOCKS tries one.
-    per_probe = 2 if a.protocol == 'vless' else 1
-    attempts = [v - b for v, b in zip(counts(), before)]
-    require(min(attempts) >= per_probe and refusals() >= sum(attempts), ('missing relay/target refusal', attempts))
+    def observed_refusals(snapshot, targets_before, expected, all_attempts=False):
+        attempts = [v - b for v, b in zip(counts(), snapshot)]
+        if (all(v >= n for v, n in zip(attempts, expected))
+                and (vless or refusals() >= targets_before + sum(attempts if all_attempts else expected))):
+            return attempts
+
+    attempts = wait('each relay refused at least one probe',
+                    lambda: observed_refusals(before, 0, [1] * 3, all_attempts=True))
     stamp('down', attempts=attempts, status=status(), events=verdicts)
     if a.second_retry:
         after_failure, refused = counts(), refusals()
         # Each of the two dead slots retries its OWN old node plus the shared reserve. One reserve
         # attempt is not a full failed round; its second in-flight attempt would fake an early wake.
-        need = [per_probe * (1 if i in occupied else 2) for i in range(3)]
-        wait('both retry races refused', lambda: all(v - b >= k for v, b, k in zip(counts(), after_failure, need))
-             and refusals() >= refused + sum(need), 35)
+        need = [1 if i in occupied else 2 for i in range(3)]
+        wait('both retry races refused', lambda: observed_refusals(after_failure, refused, need), 35)
     applied = wait('converged on_fail', policy)
     require(down(), 'not down after failed rounds')
     n = probes()
@@ -504,6 +584,17 @@ def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, 
     require(down() and probes() == n, 'inconclusive: restoration raced a retry')
     stamp('old relay carries new GET', inbound=bodies()[-1], size=len(r.stdout), sha256=hashlib.sha256(r.stdout).hexdigest())
 
+    def held_retry():
+        wait('ordinary retry reaches held target', lambda: probes() > n, 36)
+        require(down() and health() == verdicts, 'connect or held probe changed verdict')
+        return time.monotonic()
+
+    if vless:
+        # Open the relay before testing LAN policy, so the TCP fault cannot
+        # hide a leaked LAN GET. With quick retries don't race a 1–2 s window:
+        # hold target bytes and prove that the pool stays down despite a retry.
+        restore_nodes()
+        retry = held_retry()
     if a.down_data == 'direct':
         # Permit plaintext at the peer only now. A real, successful fail-open GET isn't a pool payload.
         run(*PEER, 'nft', 'insert', 'rule', 'inet', 'guard', 'input', 'iifname', 'eth0', 'ip', 'daddr', TARGET,
@@ -518,9 +609,9 @@ def exercise_down(a, node, pid, info, status, mode, probes, fetch, health, url, 
     stamp('new LAN requests', rc=[r.returncode for r in replies], sizes=[len(r.stdout) for r in replies],
           xray_accepts=len(bodies()) - before_lan)
     require(len(bodies()) == before_lan and down(), 'LAN reached pool or falsely announced up')
-    require(probes() == n, 'inconclusive: LAN requests overlapped a retry')
-    wait('ordinary retry reaches held target', lambda: probes() > n, 36)
-    retry = time.monotonic()
+    if not vless:
+        require(probes() == n, 'inconclusive: LAN requests overlapped a retry')
+        retry = held_retry()
     require(down() and health() == verdicts and len(bodies()) == before_lan, 'connect or held probe changed verdict')
     mode('open')
     wait('verified up', lambda: status().get('up') and info()['up'])
@@ -543,7 +634,7 @@ if __name__ == '__main__':
     p.add_argument('protocol', choices=['vless', 'socks'])
     g = p.add_mutually_exclusive_group()
     g.add_argument('--down-data', choices=['drop', 'direct'], help='measure the supervised all-down datapath with this on_fail')
-    p.add_argument('--second-retry', action='store_true', help='also fail the first 15 s rescan before measuring')
+    p.add_argument('--second-retry', action='store_true', help='also fail the first rescan of both slots')
     g.add_argument('--race-launch', choices=['allow','deny','ordinary','limit','term'])
     g.add_argument('--auto', action='store_true')
     g.add_argument('--initial-down', action='store_true')
