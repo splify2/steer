@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as t:
     net = pkg / "plugins/net1/lib/libs2p-net.so.1"
     env = dict(os.environ, LD_LIBRARY_PATH=f"{net.parent}:{pkg}")
     objs = pkg / "obj/plug-warpbox"
-    objs = [objs / f"src_proto_warp_{x}.c.o" for x in ("wbmq", "wbx509")]
+    objs = [objs / f"src_proto_warp_{x}.c.o" for x in ("wbmq", "wbx509", "wbns")]
     for name in ("probe", "session"):
         sp.run(
             [

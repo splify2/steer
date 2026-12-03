@@ -25,6 +25,7 @@ struct wb_mq;
 
 /* Поток туннеля члена: TUN cfg.dev и соединение к точке cfg.ep:port, с переподключением. 0 — запущен. */
 int  wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn);
+int wb_mq_diagnostic(const struct wb_mq_cfg *, struct wb_mq **, int *ns, char *, size_t);
 /* Новая точка: поток переподключается к ней сразу. */
 void wb_mq_retarget(struct wb_mq *m, const char *ep, unsigned port);
 /* 1 — запрос CONNECT принят и датаграммы ходят; 0 — нет (why — последняя причина). */

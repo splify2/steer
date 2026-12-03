@@ -1213,3 +1213,10 @@ $(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h s
 warp-gate-test: $(BUILD)/warpgate
 	$<
 test: warp-gate-test
+$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+.PHONY: warp-route-test
+warp-route-test: $(BUILD)/warp-route
+	$<
+test: warp-route-test

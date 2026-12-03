@@ -362,7 +362,10 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
         if (pr == 0 && pg.got == 0) pr = wb_ping_burst("8.8.8.8", 10, 200, 2000, &pg);
         if (pr == 0 && pg.got && !pg.torn) {
             tr = trace_via(NULL, p);
-            if (tr == 0) meta_via(NULL,meta_addr, p);
+            if (tr == 0) {
+                struct wb_route inner = {.dev = dev};
+                meta_via(s->over ? &inner : NULL, s->over ? NULL : meta_addr, p);
+            }
         }
         wb_ns_leave(old);
     }
@@ -509,6 +512,11 @@ int wb_scan_run(struct wb_scan *s) {
         LOG("%s:%u — потери %d%%, %d мс, колония %s%s%s%s, сайты видят %s%s\n", ip, p.port, p.loss, p.rtt,
             p.colo, p.city[0] ? " (" : "", p.city, p.city[0] ? ")" : "", p.seen[0] ? p.seen : "?",
             p.warp ? "" : ", а WARP выключен (warp=off)");
+        if (p.warp_known && !p.warp) {
+            if (s->diagnostic)
+                s->diagnostic(s->arg, &p, WB_BAD_HTTPS);
+            continue;
+        }
         if (!country_ok(s, &p)) { s->rufilt++; if(s->diagnostic)s->diagnostic(s->arg,&p,WB_REJECTED); continue; }
         p.cls = busy_colo(s, p.colo) ? WB_SAME : WB_GOOD;
         out_add(s, &p);

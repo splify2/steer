@@ -39,7 +39,9 @@
 #include "quic.h"
 #include "scrypto.h"
 #include "wbmq.h"
+#include "wbns.h"
 #include "wbx509.h"
+#include <net/route.h>
 
 #define MQ_SNI   "consumer-masque.cloudflareclient.com"
 #define MQ_AUTH  "cloudflareaccess.com"
@@ -653,14 +655,31 @@ static void *mq_thread(void *arg) {
     return NULL;
 }
 
-int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
+static int start_at(int ns, const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
     struct wb_mq *t = calloc(1, sizeof(*t));
     if (!t) { snprintf(why, wn, "нет памяти"); return -1; }
     t->ticket=1;
     t->cfg = *c;
     pthread_mutex_init(&t->mu, NULL);
     t->ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    t->tun = t->ev >= 0 ? tun_open(t,c,why,wn) : -1;
+    int old = -1;
+    int entered = ns < 0 || !wb_ns_enter(ns, &old);
+    t->tun = entered && t->ev >= 0 ? tun_open(t, c, why, wn) : -1;
+    if (ns >= 0 && t->tun >= 0) { /* The default exists ONLY inside this newly unshared diagnostic namespace. */
+        struct rtentry rt = {0};
+        rt.rt_dst.sa_family = rt.rt_genmask.sa_family = AF_INET;
+        rt.rt_flags = RTF_UP;
+        rt.rt_dev = (char *)c->dev;
+        int fd = ifreq_sock(AF_INET);
+        if (fd < 0 || ioctl(fd, SIOCADDRT, &rt)) {
+            close(t->tun);
+            t->tun = -1;
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+    if (old >= 0)
+        wb_ns_leave(old); /* worker/UDP is born back on the actual marked underlay */
     if (t->tun < 0) {
         if (t->ev >= 0) close(t->ev);
         free(t);
@@ -677,6 +696,19 @@ int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t
     return 0;
 }
 
+int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
+    return start_at(-1, c, out, why, wn);
+}
+int wb_mq_diagnostic(const struct wb_mq_cfg *cfg, struct wb_mq **out, int *ns, char *why, size_t wn) {
+    *ns = wb_ns_new();
+    if (*ns < 0)
+        return -1;
+    if (!start_at(*ns, cfg, out, why, wn))
+        return 0;
+    close(*ns);
+    *ns = -1;
+    return -1;
+}
 static void kick(struct wb_mq *t) {
     uint64_t one = 1;
     if (write(t->ev, &one, sizeof(one)) < 0) {
