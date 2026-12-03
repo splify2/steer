@@ -101,7 +101,7 @@ def refuse_nodes(node, count):
 
 
 def node_refusals(count):
-    data = run(*PEER, 'nft', '-j', 'list', 'counters', 'inet', 'node_fault', capture_output=True)
+    data = run(*PEER, 'nft', '-j', 'list', 'counters', 'table', 'inet', 'node_fault', capture_output=True)
     counters = {c['name']: c.get('packets', 0) for item in json.loads(data.stdout)['nftables']
                 if (c := item.get('counter'))}
     return [counters[f'node{i}'] for i in range(count)]
