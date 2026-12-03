@@ -260,7 +260,8 @@ check "после ухода четырёх сервер снова отвеча
 # сам setpriv запускает первую программу ещё с правами root. На роутере оба бинарника в /usr/sbin.
 ENGINE="$(dirname "$BIN")/steerd"
 [ -x "$ENGINE" ] || ENGINE="$BIN"
-if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1; then
+if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1 &&
+   setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null; then
     r="$(setpriv --reuid 65534 --regid 65534 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" status)"
     check "uid 65534 — denied" "denied" "$(printf '%s' "$r" | j error)"
     check "  и отказ записан в журнал сервера" "1" "$(grep -c 'steer\[warn\] ctl: отказ: uid 65534' "$tmp/serve.err")"
@@ -304,7 +305,7 @@ PY
         "$([ "$(cat "$tmp/flood.out" 2>/dev/null || echo 0)" -gt 0 ] && echo yes || echo no)"
     check "  после потока сервер отвечает" "0" "$(ctl version | j code)"
 else
-    echo "ctlmatch: не root или нет setpriv — проверки uid пропущены"
+    echo "ctlmatch: смена uid через setpriv недоступна — проверки uid пропущены"
 fi
 
 # ---- 5. apply и check -------------------------------------------------------------------
@@ -737,6 +738,8 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link set sw1 addrgenmode none 2>/dev/null; ip link set sw2 addrgenmode none 2>/dev/null
     ip link set sw1 up; ip link set sw2 up
     ip addr add 10.9.1.1/24 dev sw1; ip addr add 10.9.2.1/24 dev sw2
+    ip route add 192.0.2.1/32 via 10.9.1.2 dev sw1
+    ip route add 192.0.2.2/32 via 10.9.2.2 dev sw2
     mkdir -p "$tmp/wstate"
     printf '{"schema":1,"outputs":{"vpn":{"kind":"interface","devices":["sw1","sw2"],"on_fail":"drop"}},'\
 '"channels":[{"name":"p","match":{"prefixes_files":["%s"]},"out":"vpn"}]}\n' "$tmp/p1.lst" > "$tmp/w.json"
@@ -775,7 +778,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     wserve 60
     wait_for 'grep -q "^vpn sw1 0$" "$tmp/wstate/active" 2>/dev/null' 5
     check "сторож: первый проход при старте — выход на первом устройстве пула" "sw1" "$(wdev)"
-    check "  таблица выхода привязана к нему" "default dev sw1 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода привязана к нему" "default via 10.9.1.2 dev sw1 onlink" "$(wtbl | sed 's/ *$//')"
     check "  проба — эхо ICMP через устройство, ответчик его получил" "1" \
         "$([ "$(echos)" -ge 1 ] && echo 1 || echo 0)"
     check "  правило пробы после пробы снято" "0" "$(ip -4 rule show | grep -c 'lookup 299')"
@@ -784,13 +787,13 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     wait_for 'grep -q "\"cmd\":\"subscribe\"" "$tmp/wsub.out" 2>/dev/null' 5
 
     # Устройство упало — событие netlink, через пять секунд внеочередной проход.
-    ip link set sw1 down
+    R ip link set sw1p down
     wait_for 'grep -q "\"ev\":\"switched\"" "$tmp/wsub.out"' 12
     check "сторож: устройство упало — подписчику switched с причиной" \
         '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down"}' \
         "$(grep '"ev":"switched"' "$tmp/wsub.out")"
     check "  status из памяти демона — новое устройство" "sw2" "$(wdev)"
-    check "  таблица выхода — на новом устройстве" "default dev sw2 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода — на новом устройстве" "default via 10.9.2.2 dev sw2 onlink" "$(wtbl | sed 's/ *$//')"
     check "  выбор отражён в файл active (его читают подкоманды) — прежним форматом" "vpn sw2 0" \
         "$(cat "$tmp/wstate/active")"
     check "  замеры и отметки оживлений на диск не пишутся" "" \
@@ -814,9 +817,9 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
 
     # Упало и второе: первое в пуле оживает, пока сторож его ждёт, — revived и возврат на него.
     before=$(wc -l < "$tmp/w.err")
-    ip link set sw2 down
+    R ip link set sw2p down
     wait_for '[ "$(tail -n +$((before + 1)) "$tmp/w.err" | grep -c "sw1: не отвечает")" -gt 0 ]' 12
-    ip link set sw1 up
+    R ip link set sw1p up
     wait_for 'grep -q "\"ev\":\"revived\"" "$tmp/wsub.out"' 12
     wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 5
     check "сторож: ожившее при оживлении устройство — revived" \
@@ -828,7 +831,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
 
     # Живых нет: sw1 недавно оживляли (отметка в памяти — не чаще раза в пять минут), sw2 ждём
     # десять секунд — и отказ с on_fail=drop.
-    ip link set sw1 down
+    R ip link set sw1p down
     wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 25
     check "сторож: живых устройств нет — failed с применённым on_fail" \
         '{"v":1,"ev":"failed","out":"vpn","from":"sw1","on_fail":"drop","why":"down"}' \
@@ -849,12 +852,12 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     # (перепривязка снимает соединения выхода). Период 2 — проходы не чаще периода. Демон — в
     # своём пространстве PID: за несколько проходов по исправной спеке он не запускает ни одного
     # процесса (номер следующего процесса там растёт только на наши собственные вызовы nspid).
-    ip link set sw1 up; ip link set sw2 up
+    R ip link set sw1p up; R ip link set sw2p up
     # Смена operstate приходит от linkwatch с задержкой до секунды — пусть придёт прежнему демону,
     # а не новому: иначе его первый период съело бы внеочередное успокоение.
     sleep 2
     printf 'vpn sw1 0\n' > "$tmp/wstate/active"
-    ip route replace default dev sw1 table "$(awk '$1 == "vpn" { print $3 }' "$tmp/wstate/registry")"
+    ip route replace default via 10.9.1.2 dev sw1 onlink table "$(awk '$1 == "vpn" { print $3 }' "$tmp/wstate/registry")"
     outs=$(wc -l < "$tmp/w.out")
     e0=$(echos)
     wserve 2 pid

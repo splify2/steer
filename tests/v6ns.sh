@@ -80,14 +80,14 @@ link t0 t1 "$T" fd00:2::1/64 fd00:2::2/64
 link w0 w1 "$W" fd00:3::1/64 fd00:3::2/64
 # IPv4 туннеля — для пробы сторожа (ICMP к 1.1.1.1 через устройство): её адреса отвечают за t0.
 ip addr add 10.9.0.1/30 dev t0
+ip route add 192.0.2.1/32 via 10.9.0.2 dev t0
+ip -6 route add 2001:db8:ffff::1/128 via fd00:2::2 dev t0
 $IT ip addr add 10.9.0.2/30 dev t1
 $IC ip -6 route add default via fd00:1::1
 ip -6 route add default via fd00:3::2 dev w0
 $IT ip link add dum0 type dummy
 $IT ip link set dum0 up
-# Адрес за туннелем — на самом t1: маршрут выхода — `default dev t0` без шлюза (у настоящего
-# туннеля соседей нет), и роутер спрашивает соседа прямо о нём, а соседа IPv6 ядро называет,
-# только если адрес на том устройстве, куда пришёл вопрос.
+# Адрес за шлюзом veth.
 $IT ip addr add 2001:db8:1::1/128 dev t1 nodad
 $IT ip addr add 1.1.1.1/32 dev dum0
 $IT ip addr add 8.8.8.8/32 dev dum0
@@ -126,7 +126,7 @@ tbl=$(awk '$1 == "wg" { print $3 }' "$tmp/st/registry")
 ours6() { ip -6 rule show | grep -c "fwmark 0x$mark/"; }
 check "  ip -6 rule выхода wg (та же метка)" "1" "$(ours6)"
 check "  в таблице IPv6 выхода — default в t0" "1" \
-    "$(ip -6 route show table "$tbl" | grep -c '^default dev t0')"
+    "$(ip -6 route show table "$tbl" | grep -c '^default via fd00:2::2 dev t0')"
 # Запрет в таблице IPv6 — prohibit (с 1.10): отказ приходит клиенту сразу, а не по таймауту.
 check "  и запасной запрет (prohibit)" "1" \
     "$(ip -6 route show table "$tbl" | grep -c '^prohibit default.*metric 65535')"
@@ -191,9 +191,10 @@ check "  клиент получает отказ сразу (administratively p
     "$($IC ping -6 -c 1 -W 2 2001:db8:1::77 2>&1 | grep -ci 'prohibited' | head -n 1)"
 sysctl -qw net.ipv6.conf.t0.disable_ipv6=0
 ip addr add fd00:2::1/64 dev t0 nodad
+ip -6 route add 2001:db8:ffff::1/128 via fd00:2::2 dev t0
 "$BIN" apply $S >/dev/null 2>&1
 check "IPv6 вернули: маршрут снова в t0" "1" \
-    "$(ip -6 route show table "$tbl" | grep -c '^default dev t0')"
+    "$(ip -6 route show table "$tbl" | grep -c '^default via fd00:2::2 dev t0')"
 
 # ---- страж правил демона ----
 "$BIN" daemon --watch --apply --socket "$tmp/s.sock" $S >"$tmp/d.out" 2>"$tmp/d.err" &

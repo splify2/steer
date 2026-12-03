@@ -527,7 +527,7 @@ $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/da
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
 # Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
 $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h $(MODEL_KINDS) src/model/spec.h
@@ -586,6 +586,15 @@ $(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/u
 $(BUILD)/nftvmap-tool: tests/nftvmap-tool.c src/lib/nftvmap.c src/lib/nftvmap.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/nftvmap-tool.c src/lib/nftvmap.c
+
+# Выбор шлюза по сообщениям ядра, без сокетов и сетевого пространства.
+.PHONY: iface-gateway-test
+iface-gateway-test: $(BUILD)/gatewaymatch
+	$(BUILD)/gatewaymatch
+test: iface-gateway-test
+$(BUILD)/gatewaymatch: tests/gatewaymatch.c src/lib/rtnl.c src/lib/rtnl.h src/lib/rtnl_internal.h src/lib/nlbuf.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/gatewaymatch.c src/lib/rtnl.c
 
 # Дампы ядра по netlink (src/lib/rtnl.c) — инструмент стенда tests/rtnlmatch.sh.
 $(BUILD)/rtnl-tool: tests/rtnl-tool.c src/lib/rtnl.c src/lib/rtnl.h src/lib/nlbuf.h
@@ -956,7 +965,7 @@ clean:
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
-	       $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
+	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \

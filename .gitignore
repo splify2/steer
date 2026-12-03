@@ -143,6 +143,7 @@ build/ndk-*.log
 build/nftvmap-tool
 build/nftdump-tool
 build/rtnl-tool
+build/gatewaymatch
 build/procscanmatch
 build/urltestmatch
 build/nftvmapmatch

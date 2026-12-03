@@ -421,6 +421,9 @@ int group_latency_why(const int *ms, const unsigned char *alive, size_t n, int c
  * idle; NULL у GW_NONE — группа никого не выбрала, и поля `why` нет. */
 const char *group_why_name(int why);
 
+/* У interface нет шлюза данного семейства в main (не ошибка чтения и не P2P). */
+int iface_missing_gateway(const struct output *o, int fam);
+
 /* interface: обфускация транспорта или NULL, если её нет (или выход не interface). */
 const struct out_obfs *iface_obfs(const struct output *o);
 const struct plugin_kind *iface_helper_kind(const struct output *o);

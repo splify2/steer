@@ -154,6 +154,7 @@
 #include "nftdump.h"
 #include "folat.h"
 #include "watchd.h"
+#include "rtnl.h"
 
 #define LOG_WW "steer[warn] watch: "
 
@@ -494,10 +495,14 @@ static int watchd_drain(struct watchd *w) {
     int any = 0, lost = 0;
     ssize_t r;
     while ((r = recv(w->nl, buf, sizeof(buf), 0)) > 0 || (r < 0 && errno == ENOBUFS)) {
-        any = 1;
-        if (r < 0) { lost = 1; w->foreign = 1; continue; }
+        if (r < 0) { any = lost = 1; w->foreign = 1; continue; }
         size_t m = (size_t)r;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, m); h = NLMSG_NEXT(h, m)) {
+            if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) {
+                if (rtnl_main_path_event(h)) any = w->foreign = 1;
+                continue;
+            }
+            any = 1;
             if (!watchd_msg_own(w, h)) w->foreign = 1;
             if (watchd_lan_on(w)) watchd_lan_msg(w, h);
         }

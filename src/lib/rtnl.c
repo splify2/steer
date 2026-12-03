@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -16,7 +17,7 @@
 #include <linux/fib_rules.h>
 
 #include "nlbuf.h"
-#include "rtnl.h"
+#include "rtnl_internal.h"
 
 static uint32_t g_rtnl_seq;
 /* Семейство дампа правил и маршрутов: AF_INET или AF_INET6 (маршрутизация IPv6 выходов). Переменной, а не параметром колбэков: вызов синхронный и
@@ -445,8 +446,8 @@ int rtnl_rule_fwmark(int fam, uint32_t mark, uint32_t mask, int table, int prio)
     return rc == EEXIST ? 0 : rc;
 }
 
-int rtnl_route_default(int fam, int table, int type, int ifindex, int metric) {
-    uint8_t buf[128];
+size_t rtnl_default_msg(uint8_t buf[128], int fam, int table, int type, int ifindex, int metric,
+                          const void *via) {
     struct nlbuf b;
     struct rtmsg rt;
     memset(&rt, 0, sizeof(rt));
@@ -454,19 +455,36 @@ int rtnl_route_default(int fam, int table, int type, int ifindex, int metric) {
     rt.rtm_table = table < 256 ? (uint8_t)table : RT_TABLE_UNSPEC;
     rt.rtm_protocol = RTPROT_BOOT;
     /* Как у iproute2: маршрут в устройство без шлюза — scope link, запрет — universe. */
-    rt.rtm_scope = type == RTN_UNICAST ? RT_SCOPE_LINK : RT_SCOPE_UNIVERSE;
+    rt.rtm_scope = type == RTN_UNICAST && !via ? RT_SCOPE_LINK : RT_SCOPE_UNIVERSE;
+    /* Шлюз уже проверен ядром в main; в отдельной таблице нет connected-префикса. */
+    if (via) rt.rtm_flags = RTNH_F_ONLINK;
     rt.rtm_type = (unsigned char)type;
-    struct nlmsghdr *nh = msg_begin(&b, buf, sizeof(buf), RTM_NEWROUTE,
+    struct nlmsghdr *nh = msg_begin(&b, buf, 128, RTM_NEWROUTE,
                                     NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
                                     &rt, sizeof(rt));
     nlbuf_put_u32(&b, RTA_TABLE, (uint32_t)table);
     if (type == RTN_UNICAST) nlbuf_put_u32(&b, RTA_OIF, (uint32_t)ifindex);
+    if (via) nlbuf_put_data(&b, RTA_GATEWAY, via, fam == 6 ? 16 : 4);
     if (metric > 0) nlbuf_put_u32(&b, RTA_PRIORITY, (uint32_t)metric);
-    return rtnl_talk(buf, msg_end(&b, nh), NULL, NULL);
+    return msg_end(&b, nh);
+}
+
+static int put_default(int fam, int table, int type, int ifindex, int metric, const void *via) {
+    _Alignas(8) uint8_t buf[128];
+    size_t n = rtnl_default_msg(buf, fam, table, type, ifindex, metric, via);
+    return rtnl_talk(buf, n, NULL, NULL);
+}
+
+int rtnl_route_default(int fam, int table, int type, int ifindex, int metric) {
+    return put_default(fam, table, type, ifindex, metric, NULL);
 }
 
 int rtnl_route_default_dev(int table, int ifindex) {
     return rtnl_route_default(4, table, RTN_UNICAST, ifindex, 0);
+}
+
+int rtnl_put_path(int fam, int table, const struct rtnl_path *path) {
+    return put_default(fam, table, RTN_UNICAST, path->ifindex, 0, path->len ? path->via : NULL);
 }
 
 /* prohibit, а не blackhole: тот же вид, что кладёт table_bind6 (table_bh_type в failover.c —
@@ -476,6 +494,80 @@ int rtnl_route_default_dev(int table, int ifindex) {
  * запрет на lo. */
 int rtnl_route6_backstop(int table, int metric) {
     return rtnl_route_default(6, table, RTN_PROHIBIT, 0, metric);
+}
+
+/* Только unicast из main: собственные таблицы (в том числе 299) сторожа не будят
+ * и источником шлюза не служат. Один разбор для подписки и дампа. */
+static const struct rtmsg *main_path(const struct nlmsghdr *h, const struct rtattr **tb) {
+    if ((h->nlmsg_type != RTM_NEWROUTE && h->nlmsg_type != RTM_DELROUTE) ||
+        h->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) return NULL;
+    const struct rtmsg *rt = NLMSG_DATA(h);
+    if ((rt->rtm_family != AF_INET && rt->rtm_family != AF_INET6) ||
+        rt->rtm_type != RTN_UNICAST || (rt->rtm_flags & RTM_F_CLONED)) return NULL;
+    attrs_parse(RTM_RTA(rt), RTM_PAYLOAD(h), tb, RTA_MAX);
+    return (tb[RTA_TABLE] ? rta_u32(tb[RTA_TABLE]) : rt->rtm_table) == RT_TABLE_MAIN ? rt : NULL;
+}
+
+int rtnl_main_path_event(const struct nlmsghdr *h) {
+    const struct rtattr *tb[RTA_MAX + 1];
+    const struct rtmsg *rt = main_path(h, tb);
+    return rt && (!rt->rtm_dst_len || tb[RTA_GATEWAY] || tb[RTA_MULTIPATH]);
+}
+
+static void consider_hop(struct rtnl_path_choice *c, int idx, const struct rtattr *gw,
+                         int prefix, uint32_t metric) {
+    int len = c->af == AF_INET ? 4 : 16;
+    if (idx != c->path->ifindex || !gw || RTA_PAYLOAD(gw) != (size_t)len) return;
+    /* Сначала default, иначе самый широкий маршрут via; среди равных — меньшая метрика. */
+    if (c->path->len && (prefix > c->prefix || (prefix == c->prefix && metric >= c->metric))) return;
+    memcpy(c->path->via, RTA_DATA(gw), len);
+    c->path->len = len;
+    c->prefix = prefix;
+    c->metric = metric;
+}
+
+void rtnl_path_consider(const struct nlmsghdr *h, void *ctx) {
+    struct rtnl_path_choice *c = ctx;
+    const struct rtattr *tb[RTA_MAX + 1];
+    const struct rtmsg *rt = main_path(h, tb);
+    if (!rt || rt->rtm_family != c->af) return;
+    uint32_t m = rta_u32(tb[RTA_PRIORITY]);
+    consider_hop(c, (int)rta_u32(tb[RTA_OIF]), tb[RTA_GATEWAY], rt->rtm_dst_len, m);
+    if (!tb[RTA_MULTIPATH]) return;
+    int left = (int)RTA_PAYLOAD(tb[RTA_MULTIPATH]);
+    const struct rtnexthop *nh = RTA_DATA(tb[RTA_MULTIPATH]);
+    while (left >= (int)sizeof(*nh) && RTNH_OK(nh, left)) {
+        const struct rtattr *hop[RTA_MAX + 1];
+        attrs_parse(RTNH_DATA(nh), nh->rtnh_len - sizeof(*nh), hop, RTA_MAX);
+        if (!(nh->rtnh_flags & RTNH_F_DEAD))
+            consider_hop(c, nh->rtnh_ifindex, hop[RTA_GATEWAY], rt->rtm_dst_len, m);
+        left -= RTNH_ALIGN(nh->rtnh_len);
+        if (left <= 0) break;
+        nh = RTNH_NEXT(nh);
+    }
+}
+
+void rtnl_path_reset(void *ctx) { ((struct rtnl_path_choice *)ctx)->path->len = 0; }
+
+int rtnl_device_path(int fam, const char *dev, struct rtnl_path *path) {
+    memset(path, 0, sizeof(*path));
+    path->ifindex = (int)if_nametoindex(dev);
+    if (!path->ifindex) return errno ? errno : ENODEV;
+    struct ifreq req = {0};
+    snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", dev);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return errno;
+    int rc = ioctl(fd, SIOCGIFFLAGS, &req) < 0 ? errno : 0;
+    close(fd);
+    if (rc || (req.ifr_flags & (IFF_POINTOPOINT | IFF_NOARP | IFF_LOOPBACK))) return rc;
+    struct rtnl_path_choice c = { .path = path, .af = fam == 6 ? AF_INET6 : AF_INET };
+    struct rtmsg rt = { .rtm_family = c.af };
+    uint8_t buf[64];
+    struct nlbuf b;
+    struct nlmsghdr *nh = msg_begin(&b, buf, sizeof(buf), RTM_GETROUTE,
+                                    NLM_F_REQUEST | NLM_F_DUMP, &rt, sizeof(rt));
+    rc = rtnl_dump(buf, msg_end(&b, nh), rtnl_path_consider, &c, rtnl_path_reset);
+    return rc ? rc : path->len ? 0 : ENODATA;
 }
 
 /* ---- вопросы diag ------------------------------------------------------------------------ */
@@ -512,17 +604,17 @@ int rtnl_default6(void) {
  * полного дампа: при повторе (rtnl_dump) устройство из прерванного прохода, которого в новом нет,
  * не должно остаться в наборе @wan_dev. Повторы имён снимаются здесь же (v4 и v6 через одно
  * устройство, несколько маршрутов). */
-struct defdev_ctx { char (*v)[IF_NAMESIZE]; size_t n, cap; int oom; };
+struct defdev_ctx { char (*v)[IF_NAMESIZE]; size_t n, cap; int incomplete; };
 
 static void defdev_put(struct defdev_ctx *c, unsigned ifindex) {
     char name[IF_NAMESIZE];
-    if (!ifindex || !if_indextoname(ifindex, name)) return;
+    if (!ifindex || !if_indextoname(ifindex, name)) { c->incomplete = 1; return; }
     for (size_t i = 0; i < c->n; i++)
         if (!strcmp(c->v[i], name)) return;
     if (c->n == c->cap) {
         size_t cap = c->cap ? c->cap * 2 : 8;
         char (*g)[IF_NAMESIZE] = realloc(c->v, cap * sizeof(*g));
-        if (!g) { c->oom = 1; return; }
+        if (!g) { c->incomplete = 1; return; }
         c->v = g;
         c->cap = cap;
     }
@@ -531,15 +623,11 @@ static void defdev_put(struct defdev_ctx *c, unsigned ifindex) {
 
 static void defdev_cb(const struct nlmsghdr *h, void *ctx) {
     struct defdev_ctx *c = ctx;
-    if (h->nlmsg_type != RTM_NEWROUTE) return;
-    const struct rtmsg *rt = NLMSG_DATA(h);
-    size_t hl = NLMSG_ALIGN(sizeof(*rt));
-    if (h->nlmsg_len < NLMSG_HDRLEN + hl || (rt->rtm_family != AF_INET && rt->rtm_family != AF_INET6)) return;
-    if ((rt->rtm_flags & RTM_F_CLONED) || rt->rtm_dst_len != 0 || rt->rtm_type != RTN_UNICAST) return;
     const struct rtattr *tb[RTA_MAX + 1];
-    attrs_parse((const uint8_t *)rt + hl, h->nlmsg_len - NLMSG_HDRLEN - hl, tb, RTA_MAX);
-    uint32_t table = tb[RTA_TABLE] ? rta_u32(tb[RTA_TABLE]) : rt->rtm_table;
-    if (table != RT_TABLE_MAIN) return;
+    const struct rtmsg *rt = main_path(h, tb);
+    if (!rt || rt->rtm_dst_len) return;
+    /* При непрозрачном nexthop (только nhid) нельзя утверждать, что устройство не WAN. */
+    if (!tb[RTA_OIF] && !tb[RTA_MULTIPATH]) c->incomplete = 1;
     if (tb[RTA_OIF]) defdev_put(c, rta_u32(tb[RTA_OIF]));
     /* Маршрут по умолчанию через несколько шлюзов (`ip route add default nexthop via … dev wan
      * nexthop via … dev wwan`, mwan3, два провайдера) приходит без RTA_OIF: устройства лежат в
@@ -561,7 +649,7 @@ static void defdev_cb(const struct nlmsghdr *h, void *ctx) {
 static void defdev_reset(void *ctx) {
     struct defdev_ctx *c = ctx;
     c->n = 0;
-    c->oom = 0;
+    c->incomplete = 0;
 }
 
 int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx) {
@@ -574,10 +662,10 @@ int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx) {
     struct defdev_ctx c = { NULL, 0, 0, 0 };
     int rc = rtnl_dump(buf, msg_end(&b, nh), defdev_cb, &c, defdev_reset);
     /* Не хватило памяти — список неполон: отдать его значило бы снять из @wan_dev настоящий WAN. */
-    if (rc == 0 && !c.oom)
+    if (rc == 0 && !c.incomplete)
         for (size_t i = 0; i < c.n; i++) cb(c.v[i], ctx);
     free(c.v);
-    return rc == 0 && !c.oom ? 0 : -1;
+    return rc == 0 && !c.incomplete ? 0 : -1;
 }
 
 /* Есть ли в таблице маршрут по умолчанию IPv4 любого вида (устройство, blackhole, prohibit,

@@ -32,6 +32,24 @@
 #include <dirent.h>
 #include <errno.h>
 #include "platform.h"
+#include "rtnl.h"
+#include <arpa/inet.h>
+
+/* main стенда, а не машины, на которой запустили тест. */
+static int gw_error, defaults_error;
+static const char *test_default, *gw4;
+static char path_dev[32];
+int __wrap_rtnl_device_path(int fam, const char *dev, struct rtnl_path *p) {
+    snprintf(path_dev, sizeof(path_dev), "%s", dev);
+    memset(p, 0, sizeof(*p));
+    p->ifindex = 1;
+    if (fam == 4 && gw4) { p->len = 4; inet_pton(AF_INET, gw4, p->via); }
+    return gw_error;
+}
+int __wrap_rtnl_default_devs(void (*cb)(const char *, void *), void *ctx) {
+    if (test_default) cb(test_default, ctx);
+    return defaults_error;
+}
 
 int rule_added = 0;
 int rule_deleted = 0;
@@ -86,6 +104,24 @@ int run_quiet(const char *const argv[]) {
         return g_rule_add_fails;
     }
     return 0;
+}
+
+/* Запись реального решения table_bind, включая via, но не в таблицы машины. */
+int __wrap_rtnl_put_path(int fam, int table, const struct rtnl_path *p) {
+    char t[16], via[INET6_ADDRSTRLEN];
+    const char *args[12];
+    int n = 0;
+    args[n++] = "ip";
+    if (fam == 6) args[n++] = "-6";
+    args[n++] = "route"; args[n++] = "replace"; args[n++] = "default";
+    if (p->len) {
+        inet_ntop(fam == 6 ? AF_INET6 : AF_INET, p->via, via, sizeof(via));
+        args[n++] = "via"; args[n++] = via;
+    }
+    args[n++] = "dev"; args[n++] = path_dev;
+    snprintf(t, sizeof(t), "%d", table);
+    args[n++] = "table"; args[n++] = t; args[n] = NULL;
+    return run_quiet(args);
 }
 
 static int cmd_seen(const char *needle) {
@@ -703,8 +739,7 @@ int main(int argc, char **argv) {
         puts("rule-fault: OK");
         return 0;
     }
-    /* Маршруты таблиц выходов демон ставит сообщением rtnetlink (route_put): стенду — командой
-     * словами в тот же журнал run_quiet, что и прежде. */
+    /* Правила и запреты — в тот же журнал run_quiet, что и маршруты через устройство. */
     g_route_hook = run_quiet;
     /* Своя папка состояния, и ДО первого прохода: проход пишет active и метки
      * перезапусков, а делать это в общем /tmp значило бы и зависеть от того, что там
@@ -723,6 +758,49 @@ int main(int argc, char **argv) {
         blackhole_events();
         if (!g_fail) puts("blackhole4 events: OK");
         return !!g_fail;
+    }
+    {
+        char why[512];
+        struct output wan = { .kind = &kind_interface };
+        test_default = "wan0";
+        revive_with_stderr(&wan, "wan0", why, sizeof(why));
+        check("default роутера: предупреждение, без ifdown/ifup",
+              strstr(why, "default роутера") && !cmd_seen("ifdown") && !cmd_seen("ifup"), 1);
+        test_default = NULL;
+        defaults_error = -1;
+        revive_with_stderr(&wan, "wan0", why, sizeof(why));
+        check("ошибка дампа main не разрешает ifdown", strstr(why, "проверить default") && !cmd_seen("ifdown"), 1);
+        defaults_error = 0;
+        gw_error = ENODATA;
+        revive_with_stderr(&wan, "wan0", why, sizeof(why));
+        check("без шлюза — не перезапускать", strstr(why, "нет шлюза") && !cmd_seen("ifdown"), 1);
+        gw_error = 0;
+    }
+    {
+        out_set_wg("lo");
+        state_write("active", "wg lo 0\n");
+        g_rules = RULES_WITH;
+        g_routes = "default via 10.0.2.2 dev lo onlink\nblackhole default metric 65535\n";
+        gw4 = "10.0.2.2";
+        g_cmd_n = 0;
+        failover_pass(&g_spec, &fo_store_files, 0, NULL, NULL);
+        check("совпавший шлюз не переписываем", cmd_seen("route replace default"), 0);
+        gw4 = "10.0.2.3";
+        failover_pass(&g_spec, &fo_store_files, 0, NULL, NULL);
+        check("DHCP сменил шлюз без смены устройства — перепривязка", cmd_seen("route replace default via 10.0.2.3 dev lo table 300"), 1);
+        g_cmd_n = 0;
+        gw_error = ENODATA;
+        struct route_events events = {0};
+        failover_pass(&g_spec, &fo_store_files, 0, route_event, &events);
+        check("без шлюза — on_fail с причиной, без эха и перезапуска", events.failed &&
+              !strcmp(events.why, "no_gateway") && cmd_seen("blackhole default table 300") &&
+              !cmd_seen("icmp-probe") && !cmd_seen("ifdown"), 1);
+        g_cmd_n = rule_deleted = rule_added = gw_error = 0;
+        gw4 = NULL;
+        g_rules = g_routes = "";
+        state_rm("active");
+        outs_reset();
+        g_spec.out_n = 0;
     }
     /* Test sig_cleanup/cleanup_probe_rule indirectly by checking rule_deleted */
     cleanup_probe_rule();

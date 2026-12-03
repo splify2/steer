@@ -186,6 +186,7 @@ for k in 1 2 3; do
     R ip link set sw${k}p up; R ip addr add 10.9.$k.2/24 dev sw${k}p
     ip link set sw$k addrgenmode none 2>/dev/null
     ip link set sw$k up; ip addr add 10.9.$k.1/24 dev sw$k
+    ip route add 192.0.2.$k/32 via 10.9.$k.2 dev sw$k
 done
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/ifdown"
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/ifup"
@@ -382,7 +383,7 @@ bad="$(STEER_ENGINE=/bin/false "$BIN" apply --dry-run $S 2>&1 >/dev/null)"; rc=$
 check "apply --dry-run — движку (компилятор), не демону" "1" "$rc"
 
 # Падение устройства — сторож переключает выход.
-ip link set sw1 down
+R ip link set sw1p down
 wait_for 'grep "\"ev\":\"switched\"" "$tmp/sub.out" | grep -q "\"why\":\"down\""' 15
 check "устройство упало — switched у подписчика" \
     '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down","member":"vpn.sw2"}' \
@@ -546,7 +547,7 @@ check "steer-tools fit — инструмент работает" "10.0.0.0/23" 
 # пока отвечал на status и diag. Раньше status стоил двух `sh -c nft …` (≈7 процессов), diag —
 # ребёнка `steerd diag` и ещё около двадцати (nft, pgrep, ip, пробы `nft -c`).
 mkdir -p "$tmp/st4"
-ip link set sw1 up
+R ip link set sw1p up
 cat > "$tmp/spec4.yaml" <<EOF
 version: 2
 lan: { addr: [192.168.1.0/24] }
@@ -722,7 +723,7 @@ outputs:
 rules:
   - { name: p, to: p, out: vpn }
 EOF
-ip link set sw1 up
+R ip link set sw1p up
 S3="--spec $tmp/spec3.yaml --state-dir $tmp/st3"
 echo 0 > "$tmp/enabled"
 csw() { awk '/^voluntary_ctxt_switches/{print $2}' "/proc/$D/status"; }

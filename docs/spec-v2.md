@@ -200,6 +200,13 @@ rules:
 | `group` | `members`, `pick`, `default`, `tolerance`, `interval`, `url`, `idle_timeout`, `weights`, `by`, `only`, `exclude` | группа выходов (ниже) | — |
 | `warp` | `count`, `transport`, `countries`, `exclude_countries`, `pick`, `tolerance`, `interval`, `url`, `idle_timeout`, `on_fail`, `over`, `ipv6` (`nat` или `off`) | Cloudflare WARP: группа из `count` туннелей «<имя>.<n>» (по умолчанию один: самую быструю точку входа плагин держит у того же устройства) — `awg` или, с `transport: masque`, MASQUE (устройство TUN плагина); `count` — 1..255; `transport` — `awg` (умолчание) или `masque`; `pick` — `latency` (умолчание) или `order`; `interval` по умолчанию 600 с; `ipv6` по умолчанию `nat`; имя выхода не длиннее 27 знаков. Регистрацию и точки ведёт плагин ([docs/warp.md](warp.md)) | `warpbox` (тянет `awg`) |
 
+`kind: interface` на Ethernet-WAN берёт шлюз из `main` на указанном устройстве, отдельно для
+IPv4 и IPv6: сначала `default via`, иначе самый широкий маршрут `via`; при равной длине — меньшая
+метрика. Сторож обновляет таблицу выхода при смене шлюза DHCP/RA. Проба здоровья, как прежде,
+идёт по IPv4: без шлюза она не запускается, действует `on_fail`, а `status` и `diag` называют
+причину. Сторож не перезапускает устройство, через которое проходит `default` роутера хотя бы
+одного семейства. У туннелей point-to-point и NOARP шлюз не требуется.
+
 `kind: zapret` убран в 2.1.0 вместе с обработчиком `steer-nfqws`: спека с ним отвергается с названием
 замены — модуль DPI recheck или `kind: direct`. `on_fail: zapret` (уживание с системным zapret) остался.
 

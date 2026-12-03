@@ -106,6 +106,10 @@ $IC ip -6 route add default via fd00:1::1
 link t0 t1 "$T" 10.9.0.1/30 10.9.0.2/30 fd00:2::1/64 fd00:2::2/64
 link u0 u1 "$U" 10.9.1.1/30 10.9.1.2/30 fd00:4::1/64 fd00:4::2/64
 link w0 w1 "$W" 10.0.0.1/30 10.0.0.2/30 fd00:3::1/64 fd00:3::2/64
+ip route add 192.0.2.1/32 via 10.9.0.2 dev t0
+ip route add 192.0.2.2/32 via 10.9.1.2 dev u0
+ip -6 route add 2001:db8:ffff::1/128 via fd00:2::2 dev t0
+ip -6 route add 2001:db8:ffff::2/128 via fd00:4::2 dev u0
 ip route add default via 10.0.0.2
 ip -6 route add default via fd00:3::2 dev w0
 for ns in $T $U $W; do
@@ -118,8 +122,7 @@ $IU ip route add 192.168.1.0/24 via 10.9.1.1
 $IU ip -6 route add fd00:1::/64 via fd00:4::1
 $IW ip route add 192.168.1.0/24 via 10.0.0.1
 $IW ip -6 route add fd00:1::/64 via fd00:3::1
-# Адреса за туннелем T. У настоящего туннеля соседей нет: маршрут выхода — `default dev t0`, и
-# роутер спрашивает соседа прямо о цели, поэтому адреса IPv6 цели — на самом t1 (как в v6ns.sh).
+# Адреса за шлюзом T.
 $IT ip addr add 203.0.113.9/32 dev dum0
 $IT ip addr add 192.0.2.50/32 dev dum0
 $IT ip addr add 192.0.2.77/32 dev dum0
@@ -134,10 +137,6 @@ $IW ip addr add 203.0.113.88/32 dev dum0
 $IW ip addr add 198.51.100.50/32 dev dum0
 $IW ip addr add 2001:db8:9::1/128 dev dum0
 $IW ip addr add 2001:db8:1::77/128 dev dum0
-# ARP через туннель: маршрут `default dev t0` без шлюза спрашивает соседа о самой цели.
-for d in t1 u1; do
-    nsenter -t "$( [ $d = t1 ] && echo $T || echo $U )" -n sysctl -qw net.ipv4.conf.$d.proxy_arp=1
-done
 sleep 0.5
 
 ping4() { $IC ping -c 1 -W 2 "$1" >/dev/null 2>&1 && echo ok || echo нет; }

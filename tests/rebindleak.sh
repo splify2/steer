@@ -91,6 +91,7 @@ for d in wan0 t1 t2; do
     ip link set s$d netns "$peer"
     ip addr add 10.8$n.0.2/24 dev $d; ip link set $d up
     $P ip addr add 10.8$n.0.1/24 dev s$d; $P ip link set s$d up
+    ip route add 192.0.2.$((n+1))/32 via 10.8$n.0.1 dev $d
     n=$((n + 1))
 done
 ip route add default via 10.80.0.1 dev wan0
@@ -116,7 +117,7 @@ S="--spec $tmp/spec.json --state-dir $tmp/state"
 check "apply проходит" "0" "$?"
 mark="0x$(awk '$1=="vpn"{print $2}' "$tmp/state/registry")"
 tbl="$(awk '$1=="vpn"{print $3}' "$tmp/state/registry")"
-check "таблица выхода ведёт в t1" "1" "$(ip route show table "$tbl" | grep -c '^default dev t1')"
+check "таблица выхода ведёт в t1" "1" "$(ip route show table "$tbl" | grep -c '^default via 10.81.0.1 dev t1')"
 
 nft -f - <<NFT
 table inet rbcnt {
@@ -185,14 +186,14 @@ check "отказ объявлялся" "1" \
 phase "отказ drop и возврат ×3"
 
 # ---- 5. устройство исчезло ------------------------------------------------------------------
-check "перед пятым таблица снова на t1" "1" "$(ip route show table "$tbl" | grep -c '^default dev t1')"
+check "перед пятым таблица снова на t1" "1" "$(ip route show table "$tbl" | grep -c '^default via 10.81.0.1 dev t1')"
 ip link del t1
 sleep 2
 check "маршрут в исчезнувшее устройство ядро вычистило" "0" \
       "$(ip route show table "$tbl" | grep -c 'dev t1')"
 phase "устройство исчезло, до прохода сторожа" notun
 fo
-check "сторож увёл пул на t2" "1" "$(ip route show table "$tbl" | grep -c '^default dev t2')"
+check "сторож увёл пул на t2" "1" "$(ip route show table "$tbl" | grep -c '^default via 10.82.0.1 dev t2')"
 sleep 0.5
 phase "устройство исчезло, после прохода сторожа"
 

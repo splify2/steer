@@ -81,6 +81,7 @@ LIBSTEER_1 {
     group_why_name;
     http_get;
     http_resp_free;
+    iface_missing_gateway;
     iface_obfs;
     ir_base_chain_add;
     ir_chain_add;
@@ -190,7 +191,10 @@ LIBSTEER_1 {
     rtnl_addrs6;
     rtnl_default6;
     rtnl_default_devs;
+    rtnl_device_path;
     rtnl_main6_routes;
+    rtnl_main_path_event;
+    rtnl_put_path;
     rtnl_route6_backstop;
     rtnl_route_default;
     rtnl_route_default_dev;
