@@ -4,6 +4,7 @@
 #ifndef STEER_WBSLOT_H
 #define STEER_WBSLOT_H
 #include <stddef.h>
+struct wb_reg;
 #include <stdint.h>
 enum wb_part { WB_REGFILE, WB_CONF, WB_POINT, WB_PIN, WB_PARTS };
 enum wb_phase { WB_STAGED = 1, WB_SWITCHING, WB_COMMITTED };
@@ -31,4 +32,15 @@ int wb_slot_decide(struct wb_slot *s, enum wb_phase phase);
 int wb_slot_read(struct wb_slot *s, int dir, const char *stem); /* 0 found, 1 absent, -1 corrupt */
 int wb_slot_publish(struct wb_slot *s);                         /* idempotent, ordered by durable decision */
 int wb_slot_retire(struct wb_slot *s);                          /* only after local replay + verified transport */
+/* Typed private files. Address and port are read back, never taken from ctl. */
+struct wb_endpoint {
+    char ip[48];
+    unsigned port;
+    long long since;
+};
+int wb_point_get(int dir, const char *stem, int pin, struct wb_endpoint *);
+int wb_point_set(int dir, const char *stem, int pin, const struct wb_endpoint *);
+int wb_point_image(struct wb_image *, int pin, const struct wb_endpoint *);
+int wb_slot_import_rotation(struct wb_slot *);
+int wb_image_peer(struct wb_image *, const struct wb_endpoint *, const struct wb_reg *);
 #endif

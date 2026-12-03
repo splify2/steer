@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
 #include "wbslot.h"
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 static const char *suffix[] = {".reg", ".conf", ".point", ".pin"};
 static int trusted(int fd, int dir) {
     struct stat b;
@@ -169,4 +169,105 @@ int wb_slot_publish(struct wb_slot *s) {
 }
 int wb_slot_retire(struct wb_slot *s) {
     return writefile(s, ".conf.next", NULL, 0) || writefile(s, ".intent", NULL, 0) ? -1 : 0;
+}
+
+#include "wbreg.h"
+#include <arpa/inet.h>
+#include <stdlib.h>
+static int point_format(const struct wb_endpoint *p, char buf[112]) {
+    unsigned char bytes[16];
+    int fam = strchr(p->ip, ':') ? AF_INET6 : AF_INET;
+    if (!p->port || p->port > 65535 || p->since <= 0 || inet_pton(fam, p->ip, bytes) != 1)
+        return -1;
+    return snprintf(buf, 112, "%s %u %lld\n", p->ip, p->port, p->since);
+}
+int wb_point_get(int dir, const char *stem, int pin, struct wb_endpoint *p) {
+    struct wb_slot s;
+    char b[112], extra;
+    size_t n = 0;
+    if (setup(&s, dir, stem))
+        return -1;
+    int rc = readfile(&s, pin ? ".pin" : ".point", b, sizeof b - 1, &n);
+    if (rc)
+        return rc;
+    b[n] = 0;
+    if (sscanf(b, "%47s %u %lld %c", p->ip, &p->port, &p->since, &extra) != 3)
+        return -1;
+    char canonical[112];
+    return point_format(p, canonical) == (int)n && !memcmp(b, canonical, n) ? 0 : -1;
+}
+int wb_point_set(int dir, const char *stem, int pin, const struct wb_endpoint *p) {
+    struct wb_slot s;
+    char b[112];
+    int n = p ? point_format(p, b) : 0;
+    return n < 0 || setup(&s, dir, stem) ? -1 : writefile(&s, pin ? ".pin" : ".point", b, n);
+}
+int wb_point_image(struct wb_image *i, int pin, const struct wb_endpoint *p) {
+    char b[112];
+    int n = p ? point_format(p, b) : 0;
+    return n < 0 ? -1 : wb_slot_put(i, pin ? WB_PIN : WB_POINT, b, n);
+}
+/* Change only generated address/key/endpoint lines. Preserve I1 and the other
+ * per-device parameters exactly. Reject ambiguous/incomplete old configs. */
+int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct wb_reg *reg) {
+    size_t n;
+    const char *old = wb_slot_get(im, WB_CONF, &n);
+    if (!old || !n || memchr(old, 0, n))
+        return -1;
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    if (!f)
+        return -1;
+    unsigned seen = 0;
+    int bad = 0;
+    const char *names[] = {"Endpoint", "PrivateKey", "PublicKey", "Address", "AllowedIPs"};
+    for (size_t pos = 0; pos < n;) {
+        const char *line = old + pos, *nl = memchr(line, '\n', n - pos);
+        size_t l = nl ? (size_t)(nl - line) + 1 : n - pos;
+        int k;
+        for (k = 0; k < (reg ? 5 : 1); k++) {
+            size_t z = strlen(names[k]);
+            if (l <= z || memcmp(line, names[k], z))
+                continue;
+            while (z < l && (line[z] == ' ' || line[z] == '\t'))
+                z++;
+            if (z < l && line[z] == '=')
+                break;
+        }
+        if (k == (reg ? 5 : 1))
+            fwrite(line, 1, l, f);
+        else {
+            bad |= !!(seen & (1u << k));
+            seen |= 1u << k;
+            fprintf(f, "%s = ", names[k]);
+            if (!k)
+                fprintf(f, strchr(p->ip, ':') ? "[%s]:%u\n" : "%s:%u\n", p->ip, p->port);
+            else if (k == 1 || k == 2)
+                fprintf(f, "%s\n", k == 1 ? reg->priv : reg->peer_pub);
+            else if (k == 3)
+                fprintf(f, "%s/32%s%s%s\n", reg->v4, *reg->v6 ? ", " : "", reg->v6, *reg->v6 ? "/128" : "");
+            else
+                fprintf(f, "0.0.0.0/0%s\n", *reg->v6 ? ", ::/0" : "");
+        }
+        pos += l;
+    }
+    bad |= ferror(f);
+    bad |= fclose(f) != 0;
+    int rc = !bad && seen == (reg ? 31u : 1u) ? wb_slot_put(im, WB_CONF, buf, len) : -1;
+    if (buf) {
+        explicit_bzero(buf, len);
+        free(buf);
+    }
+    return rc;
+}
+
+int wb_slot_import_rotation(struct wb_slot *s) {
+    char buf[8192];
+    size_t n;
+    int rc = readfile(s, ".rotate", buf, sizeof buf, &n);
+    if (!rc)
+        rc = wb_slot_put(&s->r.next, WB_REGFILE, buf, n);
+    explicit_bzero(buf, sizeof buf);
+    return rc ? -1 : 0;
 }
