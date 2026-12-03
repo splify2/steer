@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -24,16 +25,18 @@ static int limit(const struct pkj *o, const char *k, int min, int max, int *v) {
 }
 int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
     *p = (struct wb_reg_policy){WB_INTERVAL, WB_DAILY, 0};
-    int fd = open(etc, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const char *base = getenv("STEER_PLUGINS_ETC");
+    int custom = base && *base;
+    int fd = open(custom ? base : etc, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
-        return -1;
-    const char *names[] = {"conf", "warpbox", "settings.json"};
-    for (int i = 0; i < 3; i++) {
+        return errno == ENOENT ? 0 : -1;
+    const char *names[] = {"plugins", "conf", "warpbox", "settings.json"};
+    for (int i = custom; i < 4; i++) {
         if (!trusted(fd, 1)) {
             close(fd);
             return -1;
         }
-        int next = openat(fd, names[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (i < 2 ? O_DIRECTORY : 0));
+        int next = openat(fd, names[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (i < 3 ? O_DIRECTORY : 0));
         int e = errno;
         close(fd);
         if (next < 0)

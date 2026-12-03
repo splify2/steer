@@ -16,6 +16,19 @@ def call(d, at, name='one', mq=0, **env):
 def router():
     return tempfile.TemporaryDirectory()
 
+# The plugin-settings root may move; the router ledger must not follow it.
+for custom in (False, True):
+    with router() as tmp:
+        d = Path(tmp)
+        base = d / ('alternate' if custom else 'plugins')
+        folder = base / 'conf/warpbox'
+        folder.mkdir(parents=True)
+        (folder / 'settings.json').write_text('{"registration_policy":{"min_interval_s":600}}')
+        env = {'STEER_PLUGINS_ETC': str(base)} if custom else {}
+        assert call(d, 1, **env)[-1] == 'ok'
+        assert call(d, 121, 'two', **env) == ['rate_limited']
+        assert call(d, 601, 'two', **env)[-1] == 'ok'
+
 for step in ('POST', 'enable', 'enroll'):
     with router() as tmp:
         d = Path(tmp)
