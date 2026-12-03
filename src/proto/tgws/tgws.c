@@ -700,7 +700,7 @@ static int hs_keystream(const unsigned char hs[HS_LEN], unsigned char out[HS_LEN
  * Поэтому: назвал клиент номер — уважаем и рукопожатие не трогаем вовсе. Не назвал (ноль или
  * бессмыслица) — подставляем догадку по адресу: тогда её больше взять негде.
  *
- * 0 — это не MTProto. Иначе tag, dc и media — по слову клиента либо по догадке. */
+ * 0 — прозрачно пропустить (не MTProto либо тестовый ДЦ). Иначе tag, dc и media — по клиенту или адресу. */
 static int hs_read_dc(unsigned char hs[HS_LEN], short guess_dc, short guess_media,
                       unsigned char *tag, short *out_dc, short *out_media) {
     unsigned char ks[HS_LEN];
@@ -717,7 +717,10 @@ static int hs_read_dc(unsigned char hs[HS_LEN], short guess_dc, short guess_medi
     unsigned char o0 = hs[DC_POS + 0] ^ ks[DC_POS + 0];
     unsigned char o1 = hs[DC_POS + 1] ^ ks[DC_POS + 1];
     int16_t own = (int16_t)((unsigned)o0 | ((unsigned)o1 << 8));
-    /* ДЦ203 — отдельный дата-центр Telegram (91.105.192.0/23), и клиент так его и называет в
+    /* Тестовые аккаунты Desktop используют ±(10000 + DC). Публичные зоны обслуживают
+     * production /apiws, а не /apiws_test. Оригинальный init нужен исходному адресу. */
+    if ((own >= 10001 && own <= 10003) || (own <= -10001 && own >= -10003)) return 0;
+    /* ДЦ203 — отдельный дата-центр Telegram (91.105.192.100), и клиент так его и называет в
      * init. Своих точек apiws у него нет: tg-ws-proxy ведёт его через kws2, НО В INIT
      * ОСТАВЛЯЕТ 203. Здесь номер вне 1..5 раньше считался «не указан» и переписывался на
      * догадку по адресу — на 2, и сервер отвечал клиенту как ДЦ2, где его ключа нет. Клиент
@@ -2495,7 +2498,7 @@ static void *serve(void *arg) {
     {
         short want_dc = dc, want_media = media;
         if (!hs_read_dc(hs, dc, media, &tag, &want_dc, &want_media)) {
-            VLOG( LOG_I "%s: это не MTProto — пропускаю как есть\n", dsts);
+            VLOG( LOG_I "%s: не для рабочего apiws — пропускаю как есть\n", dsts);
             relay_direct(cfd, &dst, hs, HS_LEN, NULL, 0);
             goto done;
         }

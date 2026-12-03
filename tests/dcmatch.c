@@ -116,6 +116,18 @@ int main(void) {
         yes(!strcmp(hosts[0], "kws203.tg.example"), "номер 203 сохраняется и у CF");
     }
 
+    /* У этого стенда гамма нулевая. Пакеты test DC не переписываются в production. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        unsigned char hs[HS_LEN] = {0}, copy[HS_LEN], tag = 0;
+        memset(hs + TAG_POS, 0xee, 4);
+        short dc = 0, media = 0;
+        uint16_t test = (uint16_t)(sign * 10003);
+        hs[DC_POS] = (unsigned char)test; hs[DC_POS + 1] = test >> 8;
+        memcpy(copy, hs, sizeof hs);
+        yes(!hs_read_dc(hs, 3, 0, &tag, &dc, &media) && !memcmp(copy, hs, sizeof hs),
+            "тестовый ДЦ идёт насквозь с исходным init");
+    }
+
     /* Чужое остаётся чужим: иначе мост перехватывал бы то, что должен пропускать. */
     eq("8.8.8.8",         0, 0, "чужой адрес — не наш ДЦ");
     eq("149.155.167.51",  0, 0, "соседняя чужая сеть — не наш ДЦ");
