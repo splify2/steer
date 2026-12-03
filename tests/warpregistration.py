@@ -29,6 +29,13 @@ for custom in (False, True):
         assert call(d, 121, 'two', **env) == ['rate_limited']
         assert call(d, 601, 'two', **env)[-1] == 'ok'
 
+# Even a successful POST is unsafe if it returns the active device's id.
+with router() as tmp:
+    d = Path(tmp)
+    opts = dict(SLOT='cf.1', ACTIVE_ID='long-test-id-1234567')
+    assert call(d, 1, mq=1, **opts) == ['POST', 'register_outcome_unknown']
+    assert call(d, 86401, mq=1, **opts) == ['register_outcome_unknown']
+
 for step in ('POST', 'enable', 'enroll'):
     with router() as tmp:
         d = Path(tmp)

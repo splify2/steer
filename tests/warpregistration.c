@@ -71,13 +71,18 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
     return 0;
 }
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
+static int unique(const void *id, const char *path, const struct wb_reg *r) {
+    (void)path;
+    return strcmp(id, r->id) != 0;
+}
 int main(int argc, char **argv) {
     if (argc != 4)
         return 2;
     struct wb_reg r;
     struct wb_route rt = {.mark = 777};
     char why[128] = "";
-    int rc = wb_provision(argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why);
+    int rc = wb_provision_until(0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
+                                env("ACTIVE_ID"));
     puts(rc ? why : "ok");
     return !!rc;
 }

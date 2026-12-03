@@ -107,12 +107,28 @@ struct cycle {
     struct wb_budget budget;
     const struct wb_route *route;
     const char *pending;
+    int64_t deadline;
 };
 /* 1: definitively refused before creation; -1: do not try a different provider. */
 static int exchange(struct cycle *x, const struct wb_req *q, struct wb_resp *res, char *why, size_t wn) {
     struct wb_delivery d;
     char discard[128];
-    int rc = wb_https_tracked(q, x->route, res, discard, sizeof discard, &d);
+    struct wb_req bounded = *q;
+    if (x->deadline) {
+        struct timespec t;
+        if (clock_gettime(CLOCK_BOOTTIME, &t)) {
+            snprintf(why, wn, "io_error");
+            return -1;
+        }
+        int64_t ms = (x->deadline - t.tv_sec) * 1000 - t.tv_nsec / 1000000;
+        if (ms < 1) {
+            snprintf(why, wn, "job_deadline");
+            return -1;
+        }
+        if (ms < bounded.timeout_ms)
+            bounded.timeout_ms = (int)ms;
+    }
+    int rc = wb_https_tracked(&bounded, x->route, res, discard, sizeof discard, &d);
     if (d.status == 429) {
         struct wb_clock c;
         int bad = wb_clock_read(&c) || wb_budget_429(&x->budget, &c, d.retry_after, time(NULL));
@@ -325,6 +341,15 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     return r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
 }
 
+int wb_reg_matches_disk(const char *path, const struct wb_reg *r) {
+    struct wb_reg disk;
+    int same = !wb_reg_load(path, &disk);
+    for (size_t i = 0; same && i < sizeof FIELDS / sizeof *FIELDS; i++)
+        same = !strcmp((const char *)&disk + FIELDS[i].off, (const char *)r + FIELDS[i].off);
+    wipe(&disk, sizeof disk);
+    return same;
+}
+
 void wb_reg_wipe(struct wb_reg *r) { wipe(r, sizeof(*r)); }
 
 /* ---- MASQUE: ключ P-256 у регистрации (WARPBOX.md в хабе, «Протокол») ---------------------------
@@ -497,8 +522,9 @@ out:
 }
 
 /* Caller supplies private storage, never an API-selected host or a userspace URL. */
-int wb_provision(const char *etc, const char *path, const char *rotate, int masque, const struct wb_route *route,
-                 struct wb_reg *r, char *why, size_t wn) {
+int wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int masque,
+                       const struct wb_route *route, struct wb_reg *r, char *why, size_t wn, wb_reg_guard guard,
+                       const void *owner) {
     char pending[PATH_MAX];
     struct stat st;
     if (snprintf(pending, sizeof pending, "%s.pending", path) >= (int)sizeof pending) {
@@ -512,7 +538,7 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
         snprintf(why, wn, "io_error");
         return -1;
     }
-    struct cycle x = {.pending = pending, .route = route};
+    struct cycle x = {.pending = pending, .route = route, .deadline = deadline};
     struct wb_clock c;
     int64_t wait;
     if (wb_clock_read(&c)) {
@@ -558,8 +584,14 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
         snprintf(why, wn, "%s", error);
         goto end;
     }
-    if (create_new && create(&x, r, policy.external && masque != 1, why, wn))
+    if (create_new && create(&x, r, !rotate && policy.external && masque != 1, why, wn))
         goto end;
+    /* A provider can return an existing device. Never enable or enroll it on
+     * behalf of a scan/rotation, including when resuming persisted staging. */
+    if (guard && !guard(owner, path, r)) {
+        snprintf(why, wn, "register_outcome_unknown");
+        goto end;
+    }
     if (!strcmp(r->step, "enable")) {
         size_t i;
         for (i = 0; i < sizeof(REG_HOSTS) / sizeof(*REG_HOSTS); i++) {
@@ -606,4 +638,9 @@ end:
     if (rc)
         wb_reg_wipe(r);
     return rc;
+}
+
+int wb_provision(const char *etc, const char *path, const char *rotate, int masque, const struct wb_route *route,
+                 struct wb_reg *r, char *why, size_t wn) {
+    return wb_provision_until(0, etc, path, rotate, masque, route, r, why, wn, NULL, NULL);
 }
