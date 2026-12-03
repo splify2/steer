@@ -16,22 +16,24 @@ with tempfile.TemporaryDirectory() as t:
     env = dict(os.environ, LD_LIBRARY_PATH=f"{net.parent}:{pkg}")
     objs = pkg / "obj/plug-warpbox"
     objs = [objs / f"src_proto_warp_{x}.c.o" for x in ("wbmq", "wbx509")]
-    sp.run(
-        [
-            "cc",
-            "-I" + str(root / "src/proto/warp"),
-            root / "tests/warp-masque-probe.c",
-            *objs,
-            net,
-            *pkg.glob("libsteer*.so.*"),
-            "-pthread",
-            "-lm",
-            "-o",
-            "probe",
-        ],
-        check=True,
-        env=env,
-    )
+    for name in ("probe", "session"):
+        sp.run(
+            [
+                "cc",
+                "-I" + str(root / "src/proto/warp"),
+                root / f"tests/warp-masque-{name}.c",
+                *(["-Wl,--wrap=open,--wrap=if_nametoindex,--wrap=ioctl"] if name == "session" else []),
+                *objs,
+                net,
+                *pkg.glob("libsteer*.so.*"),
+                "-pthread",
+                "-lm",
+                "-o",
+                name,
+            ],
+            check=True,
+            env=env,
+        )
     sp.run(
         [
             "openssl",
@@ -63,6 +65,7 @@ with tempfile.TemporaryDirectory() as t:
             assert select.select([peer.stdout], [], [], 5)[0]
             port = str(int(peer.stdout.readline()))
             sp.run(["./probe", port], input=spki + key, check=True, env=env, timeout=8)
+            sp.run(["./session", port], input=spki + key, check=True, env=env, timeout=15)
             assert sp.run(["./probe", port], input=bytes(len(spki)) + key, env=env, timeout=8).returncode == 1
         finally:
             peer.terminate()

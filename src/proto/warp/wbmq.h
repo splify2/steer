@@ -28,9 +28,12 @@ int  wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_
 /* Новая точка: поток переподключается к ней сразу. */
 void wb_mq_retarget(struct wb_mq *m, const char *ep, unsigned port);
 /* 1 — запрос CONNECT принят и датаграммы ходят; 0 — нет (why — последняя причина). */
+/* Replace the connection (including key, server pin and assigned addresses) without
+ * replacing the owned TUN or its routing mark. Returned ticket is not a CONNECT ACK. */
+uint64_t wb_mq_reconfigure(struct wb_mq *m, const struct wb_mq_cfg *cfg);
 int  wb_mq_up(struct wb_mq *m, char *why, size_t wn);
 struct wb_mq_stats {
-    uint64_t generation, rx, tx;
+    uint64_t generation, rx, tx, connected_ticket;
     int64_t connected_ms;
 };
 void wb_mq_stats(struct wb_mq *m, struct wb_mq_stats *out);
