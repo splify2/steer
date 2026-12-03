@@ -29,6 +29,7 @@ import subprocess as sp
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 mode, source, oracle, root, *parent = sys.argv[1:]
@@ -199,6 +200,11 @@ def auth_socket(pid, addr):
 class Backend(http.server.HTTPServer):
     count = 0
     error = None
+    check_down = None
+
+    def __init__(self, addr, handler):
+        super().__init__(addr, handler)
+        self.sockets = set()
 
     def pending(self, timeout):
         require(select.select([self], [], [], timeout)[0], 'timeout waiting for spare /auth')
@@ -208,8 +214,8 @@ class Backend(http.server.HTTPServer):
         raise  # Do not let socketserver turn a failed assertion into an auth rejection.
 
 
-# The first two requests are served synchronously, *after* observing the pending
-# generation. Only then may the real server issue its Hysteria auth response.
+# Observe the pending generation before letting the real server issue its
+# Hysteria auth response. For negative retries also check DOWN before every reply.
 class Auth(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(4)
@@ -218,15 +224,35 @@ class Auth(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(n))
         require(req['auth'] == 'fixture', 'wrong credential at spare')
         sock = auth_socket(self.server.pid, req['addr'])
+        if self.server.check_down is not None:
+            require(self.server.check_down(), 'exit/up before spare retry auth verdict')
         ok = mode == 'positive'
         body = json.dumps({'ok': ok, 'id': 'verified-spare'}).encode()
         self.send_response(200); self.send_header('Content-Length', str(len(body)))
         self.end_headers(); self.wfile.write(body)
         self.server.count += 1
+        self.server.sockets.add(sock)
         note('spare-/auth', request=self.server.count, pid=self.server.pid, addr=req['addr'], socket=sock, ok=ok)
 
     def log_message(self, *_):
         pass
+
+
+def denied_get(auth, fetch, still_down):
+    # A recovery probe may have just 1 s for /auth. Don't leave its POST in
+    # the listener backlog for the duration of a blocking LAN GET; the UDP
+    # socket we need for attribution would already be gone when we accept it.
+    # Keep state/pipe observations on this thread, not in the curl worker.
+    auth.check_down = still_down
+    with ThreadPoolExecutor(max_workers=1) as jobs:
+        get = jobs.submit(fetch)
+        start = time.monotonic()
+        while not get.done() or len(auth.sockets) < 2 or time.monotonic() < start + 6:
+            left = start + 55 - time.monotonic()
+            require(left > 0, 'timeout waiting for a distinct spare auth retry during LAN GET observation')
+            if select.select([auth], [], [], min(.05, left))[0]:
+                auth.handle_request()
+        return get.result()
 
 
 def gate():
@@ -315,12 +341,14 @@ def gate():
             threading.Thread(target=auth.serve_forever, daemon=True).start()  # worker(s) on the spare
             wait('new helper up on spare', lambda: notices() == down+['helper-up'] and ready(new[0], 'spare'))
         # A new LAN socket, no retries or proxy; only the spare can open a local connection to the origin.
-        got = sp.run([*lan, 'curl', '-q', '--noproxy', '*', '-fsS', '--max-time', '6',
-                      '-o', 'received', '-w', '%{http_code}', url], capture_output=True, timeout=10)
+        def fetch():
+            return sp.run([*lan, 'curl', '-q', '--noproxy', '*', '-fsS', '--max-time', '6',
+                           '-o', 'received', '-w', '%{http_code}', url], capture_output=True, timeout=10)
+        got = fetch() if mode == 'positive' else denied_get(auth, fetch, still_down)
         data = Path('received').read_bytes() if Path('received').exists() else b''
         sha = hashlib.sha256(data).hexdigest(); code = got.stdout.decode()
         note('fresh-GET', curl=got.returncode, http=code, bytes=len(data), sha256=sha, expected_sha256=want)
-        # Observe beyond a normal 5s watch tick; the deny case must actually retry its failed /auth.
+        # Observe beyond a normal 5s watch tick; denied_get also requires a fresh UDP socket on retry.
         if mode == 'positive':
             time.sleep(6)
             require(got.returncode == 0 and code == '200' and len(data) == len(body) and sha == want, 'bad GET')
@@ -334,8 +362,6 @@ def gate():
                     [e['ev'] for e in pipe_events(old[1])] == ['up','down'], 'unstable or duplicate up')
             note('new-generation', state=st, status=json.loads(status.read_text()), health=health)
         else:
-            auth.pending(55)
-            auth.handle_request()
             require(got.returncode in (7, 28, 52, 56) and code == '000' and not data and
                     'GET ' not in Path('origin.log').read_text() and still_down() and
                     'client connected' not in Path('spare.log').read_text(), 'denied spare carried traffic or revived')
