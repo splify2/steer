@@ -108,6 +108,10 @@ int main(void) {
         route_init(routes, 3);
         yes(route_map_dc(203, 1) == 203 && route_direct_now(203, 1, 1), "203m direct действует отдельно");
         tgws_hosts_at("tg.example", 203, 1, hosts);
+        yes(!hosts[1][0], "при отказе CF не повторяется то же имя");
+        tgws_hosts_at(TG_WS_DOMAIN, 2, 1, hosts);
+        yes(strcmp(hosts[0], hosts[1]) && hosts[1][0], "у Telegram остаются обе разные точки");
+        tgws_hosts_at("tg.example", 203, 1, hosts);
         yes(!strcmp(hosts[0], "kws203.tg.example"), "номер 203 сохраняется и у CF");
     }
 

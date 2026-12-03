@@ -425,7 +425,7 @@ static void domain_init(const char *d) {
 static void tgws_hosts_at(const char *domain, int dc, int media, char out[2][160]) {
     if (strcasecmp(domain, TGWS_DOMAIN_DEFAULT)) {
         snprintf(out[0], 160, "kws%d.%s", dc, domain);
-        snprintf(out[1], 160, "kws%d.%s", dc, domain);   /* второй заход — повтор той же */
+        out[1][0] = '\0';    /* один DNS-хост: при отказе переходим к следующему домену */
         return;
     }
     if (dc == 203) dc = 2;
@@ -1522,6 +1522,25 @@ static long long mono_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Один срок на весь init, а не новый SO_RCVTIMEO на каждый из 64 байтов. */
+static int read_init(int fd, unsigned char hs[HS_LEN], int timeout_ms) {
+    const long long deadline = mono_ms() + timeout_ms;
+    size_t off = 0;
+    while (off < HS_LEN) {
+        long long left = deadline - mono_ms();
+        if (left <= 0) return 0;
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return 0;
+        ssize_t n = recv(fd, hs + off, HS_LEN - off, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return 0;
+        off += (size_t)n;
+    }
+    return 1;
+}
+
 /* СРОК ЗАТИШЬЯ У ВЕБ-СОКЕТА — СВОЙ, в самом цикле. У прямых путей его держит poll в relay_fd
  * (IDLE_TIMEOUT_S без единого события — конец), а здесь poll просыпался раз в минуту, и
  * пустое пробуждение просто начинало цикл заново: сессия, в которой обе стороны замолчали
@@ -1949,7 +1968,7 @@ static int dial_core(short dc, short media, struct upstream *u_out,
     for (size_t d = 0; d < dom_n && !ok; d++) {
         int tcp0 = t_tcp_ok;
         tgws_hosts_at(doms[d], dc, media, cand);
-        for (int i = 0; i < 2 && !ok; i++) {
+        for (int i = 0; i < 2 && cand[i][0] && !ok; i++) {
             sni = cand[i];
             tries++;
             memset(&u, 0, sizeof(u));
@@ -2120,6 +2139,25 @@ static int warm_take(short dc, short media, struct upstream *u_out, char *sni, s
     return got;
 }
 
+/* При EMFILE/ENFILE возвращаем ядру одну незанятую клиентом пару fd/ключей.
+ * Активное соединение после warm_take уже не в пуле и сюда не попадёт. */
+static int warm_release_one(void) {
+    struct upstream u;
+    pthread_mutex_lock(&g_warm_mx);
+    for (size_t i = 0; i < WARM_SLOTS; i++) {
+        if (!g_warm[i].busy) continue;
+        u = g_warm[i].u;
+        g_warm[i].busy = 0;
+        g_warm[i].u.fd = -1;
+        g_warm[i].u.tls_on = 0;
+        pthread_mutex_unlock(&g_warm_mx);
+        up_drop(&u);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_warm_mx);
+    return 0;
+}
+
 /* Не закрыл ли пир соединение, пока оно лежало в запасе. Запись в сокет, чей пир прислал FIN,
  * УДАЁТСЯ — ошибка придёт только на следующей, — поэтому одной проверки `ws_send() < 0` мало:
  * аккуратно закрытое точкой (край Cloudflare закрывает веб-сокеты сам при переработке)
@@ -2267,7 +2305,7 @@ static void *warm_filler(void *arg) {
 #define HEALTH_WAIT_S   3
 #define HEALTH_WINDOW_S 60
 #define HEALTH_STRIKES  2
-static char g_path[ROUTE_N][128];
+static char g_path[ROUTE_N][160];
 static time_t g_strike_t[ROUTE_N][HEALTH_STRIKES];
 static char g_strike_dom[ROUTE_N][128];
 static pthread_mutex_t g_path_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -2401,7 +2439,6 @@ static void *serve(void *arg) {
     socklen_t dl = sizeof(dst), sl = sizeof(src);
     char srcs[INET_ADDRSTRLEN] = "?";
     unsigned char hs[HS_LEN];
-    size_t got = 0;
     short media = 0, dc = 0;
     unsigned char tag = 0;
 
@@ -2423,11 +2460,7 @@ static void *serve(void *arg) {
      * снаружи это «часть картинки пришла, потом пауза на пару секунд, потом остальное». */
     { int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
 
-    while (got < HS_LEN) {
-        ssize_t r = recv(cfd, hs + got, HS_LEN - got, 0);
-        if (r <= 0) goto done;
-        got += (size_t)r;
-    }
+    if (!read_init(cfd, hs, UP_TIMEOUT_S * 1000)) goto done;
 
     char dsts[INET_ADDRSTRLEN] = "?";
     inet_ntop(AF_INET, &dst.sin_addr, dsts, sizeof(dsts));
@@ -2438,7 +2471,7 @@ static void *serve(void *arg) {
     dc = dc_of(dst.sin_addr.s_addr, &media);
     if (!dc) {
         VLOG( LOG_I "%s: не наш дата-центр — пропускаю как есть\n", dsts);
-        relay_direct(cfd, &dst, hs, got, NULL, 0);
+        relay_direct(cfd, &dst, hs, HS_LEN, NULL, 0);
         goto done;
     }
     /* Копия рукопожатия ДО возможной правки: из неё выводятся ключи обфускации, и по ним
@@ -2452,7 +2485,7 @@ static void *serve(void *arg) {
         short want_dc = dc, want_media = media;
         if (!hs_read_dc(hs, dc, media, &tag, &want_dc, &want_media)) {
             VLOG( LOG_I "%s: это не MTProto — пропускаю как есть\n", dsts);
-            relay_direct(cfd, &dst, hs, got, NULL, 0);
+            relay_direct(cfd, &dst, hs, HS_LEN, NULL, 0);
             goto done;
         }
         /* Точку выбираем по слову клиента, а не по своей догадке: он знает, где лежит его
@@ -2532,7 +2565,7 @@ static void *serve(void *arg) {
             /* Последний честный ответ: ни моста, ни прямого пути. Отдаём дата-центру
              * ИСХОДНОЕ рукопожатие клиента и всё, что он сказал за ним, — иначе поток
              * начался бы с середины. */
-            relay_direct(cfd, &dst, hs0, got, eb.n ? eb.b : NULL, eb.n);
+            relay_direct(cfd, &dst, hs0, HS_LEN, eb.n ? eb.b : NULL, eb.n);
             goto done;
         }
     }
@@ -2775,7 +2808,7 @@ int tgws_probe(const struct tgws_opts *opt, int dc, int media, int direct, int t
     struct upstream u;
     memset(&u, 0, sizeof(u));
     u.fd = -1;
-    for (int i = 0; i < 2 && u.fd < 0; i++) {
+    for (int i = 0; i < 2 && cand[i][0] && u.fd < 0; i++) {
         sni = cand[i];
         if (ep) {
             snprintf(host, sizeof(host), "%s", ep);
@@ -2998,12 +3031,22 @@ int tgws_serve(const struct tgws_opts *opt) {
         pthread_attr_destroy(&wa);
     }
 
+    unsigned backoff_ms = 0;
     for (;;) {
         int fd = accept(srv, NULL, NULL);
         if (fd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                int err = errno;
+                if (!backoff_ms) fprintf(stderr, LOG_W "accept: %s — повтор с паузой\n", strerror(err));
+                if (err == EMFILE || err == ENFILE) warm_release_one();
+                backoff_ms = !backoff_ms ? 50 : backoff_ms >= 500 ? 1000 : backoff_ms * 2;
+                usleep(backoff_ms * 1000);
+                continue;
+            }
             break;
         }
+        backoff_ms = 0;
         pthread_mutex_lock(&g_mu);
         int live = g_live;
         if (live < MAX_CONNS) g_live++;
@@ -3014,7 +3057,13 @@ int tgws_serve(const struct tgws_opts *opt) {
             continue;
         }
         struct job *j = malloc(sizeof(*j));
-        if (!j) { close(fd); continue; }
+        if (!j) {
+            pthread_mutex_lock(&g_mu);
+            g_live--;
+            pthread_mutex_unlock(&g_mu);
+            close(fd);
+            continue;
+        }
         j->fd = fd;
         pthread_t t;
         pthread_attr_t at;
