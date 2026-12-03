@@ -78,39 +78,81 @@ static const struct probe_target PROBE_TARGETS[] = {
     { { 8, 8, 8, 8 }, "8.8.8.8" },
 };
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
-                      const struct probe_target *tg, int *connected);
+                      const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg);
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
     return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
 }
 
-int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms) {
+static int probe_targets(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
+                         int *handshake_ms, int *ttfb_ms, int *target_miss,
+                         int (*cancel)(void *), void *cancel_arg) {
     int rc = TR_EIO;
+    *target_miss = 0;
     for (size_t i = 0; i < sizeof(PROBE_TARGETS) / sizeof(PROBE_TARGETS[0]); i++) {
+        if (cancel && cancel(cancel_arg)) {
+            snprintf(why, why_n, "путь к узлу изменился");
+            return TR_EIO;
+        }
         int connected = 0;
-        rc = probe_once(node, timeout_s, why, why_n, handshake_ms, ttfb_ms,
-                        &PROBE_TARGETS[i], &connected);
-        if (rc == 0) return 0;
-        /* До сервера не дошли, либо он нас не признал — цель ни при чём. */
-        if (!connected || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID)
+        rc = probe_once(node, timeout_s, connect_s, why, why_n, handshake_ms, ttfb_ms,
+                        &PROBE_TARGETS[i], &connected, cancel, cancel_arg);
+        if (rc == 0 || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID || rc == TR_EVENCAUTH) {
+            *target_miss = 0;
             return rc;
+        }
+        /* Вторая попытка не отменяет состоявшийся транспорт первой. Для
+         * plaintext один TCP connect не доказывает UUID, но и молчание цели
+         * не доказывает отказ узла. Явный отказ выше остаётся ошибкой. */
+        if (!connected) return rc;
+        *target_miss = 1;
     }
     return rc;
 }
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                      int *handshake_ms, int *ttfb_ms) {
+    int miss;
+    return probe_targets(node, timeout_s, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss, NULL, NULL);
+}
+
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                       int (*cancel)(void *), void *cancel_arg) {
+    int miss;
+    int rc = probe_targets(node, timeout_s, timeout_s, why, why_n, NULL, NULL, &miss, cancel, cancel_arg);
+    if (miss) {
+        snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
+        return 1;
+    }
+    /* Закрытие ДО готового транспорта — отказ узла. EOF/RST после запроса к
+     * цели попадает в miss и ничего не доказывает о доступности узла. */
+    switch (rc) {
+    case TR_EREFUSED: case TLS13_ECLOSED: case TR_ECLOSED:
+    case TR_ENOH1: case TR_ENOH2: case TR_EUPSTATUS: case TR_ENOUPGRADE: case TR_EWSACCEPT:
+    case VLESS_CONN_EREJECTED: case TR_EVENCAUTH:
+        return VLESS_PROBE_REFUSED;
+    default:
+        return rc;
+    }
+}
+
+int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n) {
+    int miss;
+    return probe_targets(node, 8, 1, why, why_n, NULL, NULL, &miss, NULL, NULL);
+}
+
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
-                      const struct probe_target *tg, int *connected) {
+                      const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg) {
     if (handshake_ms) *handshake_ms = -1;
     if (ttfb_ms) *ttfb_ms = -1;
     *connected = 0;
 
     struct transport c;
     int64_t t0 = now_ms();
-    int rc = vless_connect(node, &c, timeout_s);
+    int rc = vless_connect(node, &c, connect_s);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
         return rc;
@@ -202,7 +244,7 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * Ждём на сокете, а не в холостом цикле: иначе это те же микросекунды, только дороже. */
     int64_t rx_deadline = t_sent + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
     int pr = VLESS_EAGAIN;
-    while (now_ms() < rx_deadline) {
+    while (now_ms() < rx_deadline && !(cancel && cancel(cancel_arg))) {
         size_t got;
         rc = transport_read(&c, buf, sizeof(buf), &got);
         if (rc) break;

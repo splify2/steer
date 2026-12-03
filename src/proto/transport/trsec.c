@@ -128,7 +128,7 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
         ssize_t w = send(l->fd, send_hello + sent, send_n - sent, MSG_NOSIGNAL);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
-            hrc = TR_EIO;
+            hrc = w < 0 && (errno == ECONNRESET || errno == EPIPE) ? TLS13_ECLOSED : TR_EIO;
             goto out;
         }
         sent += (size_t)w;

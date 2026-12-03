@@ -351,8 +351,16 @@ static void vl_ready(void *arg, const char *dev) {
 }
 
 /* Узел глазами пула: проверка — та же vless_probe, что при подъёме и у `vless-probe`. */
+static unsigned vl_peer_port(const void *node) { return ((const struct vless_node *)node)->port; }
+
+static int vl_pool_health(const void *node, int timeout_s, char *why, size_t why_n,
+                          int (*cancel)(void *), void *arg) {
+    int rc = vless_probe_health(node, timeout_s, why, why_n, cancel, arg);
+    return rc == VLESS_PROBE_REFUSED ? POOL_HEALTH_REFUSED : rc;
+}
+
 static int vl_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
-    return vless_probe(node, timeout_s, why, why_n);
+    return timeout_s == 1 ? vless_probe_recover(node, why, why_n) : vless_probe(node, timeout_s, why, why_n);
 }
 static const char *vl_pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;
@@ -541,5 +549,9 @@ int cmd_vless(const struct pk_out *po) {
 
     /* Метка, таблица и порт слушателя — из {conf}: их назначило ядро по всей спеке. */
     pc.diag = g_diag;
-    return vless_tunnel_run(&po->tun, &pc, vl_ready, NULL);
+    const struct pool_watch_extensions watch = {
+        .size = sizeof(watch), .version = POOL_WATCH_EXT_VERSION, .health = vl_pool_health,
+        .peer_port = vl_peer_port, .peer_mark = pk_sock_mark(po), .watch_peer_path = !po->sock_mark_required,
+    };
+    return vless_tunnel_run(&po->tun, &pc, &watch, vl_ready, NULL);
 }

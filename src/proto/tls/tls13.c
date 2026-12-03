@@ -106,6 +106,7 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
             if (errno == EINTR) continue;
             /* SO_RCVTIMEO истёк. У уже начавшегося ответа другая причина отказа. */
             if (errno == EAGAIN || errno == EWOULDBLOCK) return got ? TLS13_EHS_TIMEOUT : TLS13_ETIMEOUT;
+            if (errno == ECONNRESET) return TLS13_ECLOSED;
             return TLS13_EIO;
         }
         got += (size_t)r;
@@ -810,6 +811,7 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
     /* ServerHello. */
     int rc = read_record_fd(fd, &type, rec, sizeof(rec), &n);
     if (rc) return rc;
+    if (type == 0x15) return TLS13_ECLOSED; /* явный alert до ServerHello */
     if (type != 0x16 || n < 44 || rec[0] != 0x02) return TLS13_EBADREC;
     if (tr_add(t, rec, n)) return TLS13_ECRYPTO;
 

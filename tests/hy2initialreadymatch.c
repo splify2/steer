@@ -29,6 +29,7 @@ static int ask(char c) { put(step[1], c); return get(reply[0]) == 'Y'; }
 static void at(char c) { assert(get(step[0]) == c); }
 static void answer(int yes) { put(reply[1], yes ? 'Y' : 'N'); }
 
+
 int hy2c_alive(void) { return ask('A'); }
 int hy2_probe_initial(const struct hy2_node *n, int secs, char *why, size_t cap) {
     assert(n == &node && secs > 0);
@@ -40,6 +41,13 @@ int hy2_probe(const struct hy2_node *n, int secs, char *why, size_t cap, int *hs
     *hs = 1;
     snprintf(why, cap, "no auth");
     return ask('P') ? 0 : -1;
+}
+
+int hy2_probe_watch(const struct hy2_node *n, int secs, char *why, size_t cap,
+                    int initial, int (*cancel)(void)) {
+    (void)cancel;
+    int ms;
+    return initial ? hy2_probe_initial(n, secs, why, cap) : hy2_probe(n, secs, why, cap, &ms);
 }
 int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
     (void)r; (void)why; (void)cap;
@@ -57,7 +65,7 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
 }
 int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     assert(t->tv_sec > now);
-    if (t->tv_sec - now == 15) { /* Down: advance the recovery deadline. */
+    if (t->tv_sec - now == 1) { /* Down: advance the recovery deadline. */
         now = t->tv_sec;
         return ETIMEDOUT;
     }
@@ -77,7 +85,7 @@ static void expect_events(const char *want) {
     }
 }
 static void kick(void) { for (int i = 0; i < 3; i++) hy2_watch_seen(-1); }
-static void miss(void) { at('A'); answer(0); at('P'); answer(0); }
+static void miss(void) { at('A'); answer(0); at('P'); answer(0); at('A'); answer(0); }
 
 enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, NO_WATCHER };
 static void run(enum scenario scenario) {

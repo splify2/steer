@@ -13,7 +13,7 @@ struct event { int at, end; };
 static const struct event *events;
 static int ms, start, part, opens, closes, live;
 static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
-static int vision;
+static int vision, transport_error, fail_after;
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
     assert(clk == CLOCK_MONOTONIC);
@@ -44,7 +44,8 @@ int __wrap___poll_chk(struct pollfd *p, nfds_t n, int timeout, size_t bytes) {
 
 int transport_open(struct transport *t, const struct tr_node *node, int timeout) {
     (void)node;
-    assert(!live && timeout == 1);
+    assert(!live && timeout > 0);
+    if (transport_error && fail_after-- == 0) return transport_error;
     live = 1;
     opens++;
     part = 0;
@@ -92,6 +93,8 @@ static int run(const char *name, const struct event *seq, int expected, int atte
            opens != attempts || closes != opens || live;
 }
 
+static int cancel_at_200(void *arg) { return ms - *(int *)arg >= 200; }
+
 int main(void) {
     const struct event whole[] = {{73, 5}, {73, -1}};
     const struct event split[] = {{73, 1}, {300, 3}, {600, 5}, {600, -1}};
@@ -117,5 +120,49 @@ int main(void) {
     const struct event padding_only[] = {{73, 25}, {400, -1}};
     fail |= run("Vision padding then payload", padded, 0, 1, 870);
     fail |= run("Vision padding only", padding_only, TR_ECLOSED, 2, 800);
+    char why[160];
+    struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
+    const struct event silent[] = {{2000, -1}};
+    events = silent;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    int t0 = ms, opened = opens;
+    (void)vless_probe_health(&node, 1, why, sizeof why, cancel_at_200, &t0);
+    assert(ms - t0 == 200 && opens == opened + 1 && closes == opens);
+    events = header_only;
+    memcpy(response, (unsigned char[]){0, 2, 0x0a, 0, 'H'}, 5);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    events = whole;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 0);
+    const struct event slow_target[] = {{6000, 5}, {6000, -1}};
+    events = slow_target;
+    t0 = ms;
+    assert(vless_probe_recover(&node, why, sizeof why) == 0 && ms - t0 == 6000);
+    t0 = ms;
+    assert(vless_probe_health(&node, 8, why, sizeof why, NULL, NULL) == 0 && ms - t0 == 6000);
+    events = whole;
+    response[0] = 'H';
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_PROBE_REFUSED);
+    assert(vless_probe_timed(&node, 1, why, sizeof why, NULL, NULL) == VLESS_CONN_EREJECTED);
+
+    const int refused[] = {TR_EREFUSED, TLS13_ECLOSED, TR_ECLOSED};
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        transport_error = refused[i];
+        fail_after = 0;
+        t0 = ms; opened = opens;
+        assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_PROBE_REFUSED);
+        assert(ms == t0 && opens == opened && fail_after == -1);
+    }
+    const int uncertain[] = {TR_ECONNECT, TR_EDNS, TLS13_ETIMEOUT, TLS13_EHS_TIMEOUT, TLS13_EIO};
+    for (size_t i = 0; i < sizeof uncertain / sizeof *uncertain; i++) {
+        transport_error = uncertain[i];
+        fail_after = 0;
+        assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == uncertain[i]);
+    }
+    events = header_only;
+    response[0] = 0;
+    transport_error = TR_EREFUSED;
+    fail_after = 1;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    puts("health: явный отказ до цели, отдельно от таймаутов и EOF после запроса — OK");
     return fail;
 }
