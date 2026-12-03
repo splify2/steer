@@ -40,8 +40,13 @@ static int ask(int fd, int lease, int slot, unsigned char changed[256], const st
                 char ack;
                 if (recv(pair[0], &ack, 1, MSG_DONTWAIT) == 1)
                     rc = ack == 'A' ? 0 : ack == 'B' ? 1 : -1;
-            } else if (recv(pair[0], changed, 256, MSG_DONTWAIT) == 256)
-                rc = 0;
+            } else {
+                ssize_t n = recv(pair[0], changed, 256, MSG_DONTWAIT);
+                if (n == 256)
+                    rc = 0;
+                else if (n == 1 && changed[0] == 'B')
+                    rc = 1;
+            }
         }
     }
     close(pair[0]);
@@ -109,7 +114,7 @@ int wb_take(int peer, struct wb_work *w, int *slot) {
 
 #include "ownergate.h"
 #include <sys/mman.h>
-int wb_gate(int fd, const struct og_request *q, int *lease) {
+int wb_gate_info(int fd, const struct og_request *q, int *lease, struct og_ack *info) {
     *lease = -1;
     int pair[2];
     if (!og_valid(q) || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
@@ -122,8 +127,11 @@ int wb_gate(int fd, const struct og_request *q, int *lease) {
         struct pollfd p = {pair[0], POLLIN, 0};
         struct og_ack a;
         if (poll(&p, 1, 2000) > 0 && recv(pair[0], &a, sizeof a, MSG_DONTWAIT | MSG_TRUNC) == sizeof a &&
-            a.magic == OG_MAGIC && a.result <= OG_LOST && a.generation == q->generation && !memcmp(q->job, a.job, 33))
+            a.magic == OG_MAGIC && a.result <= OG_LOST && a.generation == q->generation && !memcmp(q->job, a.job, 33)) {
             rc = a.result;
+            if (info)
+                *info = a;
+        }
     }
     if (rc == OG_OK)
         *lease = l;
@@ -134,3 +142,5 @@ int wb_gate(int fd, const struct og_request *q, int *lease) {
         close(pair[1]);
     return rc;
 }
+
+int wb_gate(int fd, const struct og_request *q, int *lease) { return wb_gate_info(fd, q, lease, NULL); }

@@ -982,29 +982,61 @@ static void lease_tick(struct loop *l, struct loop_timer *t, void *arg) {
 /* Called on the daemon event loop, from the authorized owner's event socket.
  * Byte 1 is already held by the helper. Death/close releases it even on a lost
  * ACK. */
-static int phase_gate(void *arg, const struct output *group,
-                      const char *revision, int lease) {
-  struct ctl_srv *s = arg;
-  struct steerd *d = &s->d;
-  char rev[33], fp[17];
-  if (s->lock_owner || s->lockq || s->hup_pending)
-    return OG_BUSY;
-  if (!d->have || d->err[0] || !s->on || !s->rec.valid || !s->watch ||
-      !s->owner_epoch || !group->owner_revision ||
-      strcmp(s->applied_source, d->fp))
-    return OG_STALE;
-  snprintf(rev, sizeof rev, "%016llx%016llx",
-           (unsigned long long)s->owner_epoch,
-           (unsigned long long)group->owner_revision);
-  steerd_spec_fp(plat_spec_resolve(d->spec_path), fp);
-  if (strcmp(fp, d->fp) || strcmp(rev, revision))
-    return OG_STALE;
-  s->lease_fd = fcntl(lease, F_DUPFD_CLOEXEC, 5);
-  if (s->lease_fd < 0)
-    return OG_IO;
-  s->lock_owner = &s->lease_guard;
-  loop_timer_set(s->lease_tm, 10);
-  return OG_OK;
+static int owner_used(struct steerd *d, const struct output *o) {
+    int used = 0;
+    for (size_t i = 0; i < d->sp->rule_n; i++) {
+        const struct spec_rule *r = &d->sp->rule[i];
+        const struct output *t = rule_out(d->sp, r);
+        if (!r->disabled && (t == o || out_owned_by(t, o->owner_plugin, o->name)))
+            used = 1;
+    }
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *t = &d->sp->out[i];
+        if (t == o)
+            continue;
+        const struct output *under = out_over(d->sp, t);
+        if (under && (under == o || out_owned_by(under, o->owner_plugin, o->name)))
+            used = 1;
+        const struct group_cfg *tg = out_group(t);
+        for (size_t k = 0; tg && k < tg->members_n; k++) {
+            const struct output *m = out_member(d->sp, t, k);
+            if (m == o || out_owned_by(m, o->owner_plugin, o->name))
+                used = 1;
+        }
+    }
+    for (size_t i = 0; i < d->sp->dns.up_n; i++) {
+        int k = d->sp->dns.up[i].out;
+        if (k >= 0 && spec_dns_up_used(d->sp, i) &&
+            (&d->sp->out[k] == o || out_owned_by(&d->sp->out[k], o->owner_plugin, o->name)))
+            used = 1;
+    }
+    return used;
+}
+static int phase_gate(void *arg, const struct output *group, const char *revision, int lease, char *observed,
+                      int *used) {
+    struct ctl_srv *s = arg;
+    struct steerd *d = &s->d;
+    char rev[33], fp[17];
+    if (s->lock_owner || s->lockq || s->hup_pending)
+        return OG_BUSY;
+    if (!d->have || d->err[0] || !s->on || !s->rec.valid || !s->watch || !s->owner_epoch || !group->owner_revision ||
+        strcmp(s->applied_source, d->fp))
+        return OG_STALE;
+    snprintf(rev, sizeof rev, "%016llx%016llx", (unsigned long long)s->owner_epoch,
+             (unsigned long long)group->owner_revision);
+    steerd_spec_fp(plat_spec_resolve(d->spec_path), fp);
+    if (strcmp(fp, d->fp) || (revision && strcmp(rev, revision)))
+        return OG_STALE;
+    if (observed) {
+        strcpy(observed, rev);
+        *used = owner_used(d, group);
+    }
+    s->lease_fd = fcntl(lease, F_DUPFD_CLOEXEC, 5);
+    if (s->lease_fd < 0)
+        return OG_IO;
+    s->lock_owner = &s->lease_guard;
+    loop_timer_set(s->lease_tm, 10);
+    return OG_OK;
 }
 static void lock_release(struct ctl_srv *s) {
   if (s->lease_fd >= 0) {
@@ -1369,29 +1401,7 @@ static int owner_context(struct conn *c, const struct plugin_cmd *pc) {
             jsonw_str(f, out_member(d->sp, o, (size_t)selected)->name);
         else
             fputs("null", f);
-        int used = 0;
-        for (size_t i = 0; i < d->sp->rule_n; i++) {
-            const struct spec_rule *r = &d->sp->rule[i];
-            const struct output *t = rule_out(d->sp, r);
-            if (!r->disabled && (t == o || out_owned_by(t, pc->owner->id, name))) used = 1;
-        }
-        for (size_t i = 0; i < d->sp->out_n; i++) {
-            const struct output *t = &d->sp->out[i];
-            if (t == o) continue;
-            const struct output *under = out_over(d->sp, t);
-            if (under && (under == o || out_owned_by(under, pc->owner->id, name))) used = 1;
-            const struct group_cfg *tg = out_group(t);
-            for (size_t k = 0; tg && k < tg->members_n; k++) {
-                const struct output *m = out_member(d->sp, t, k);
-                if (m == o || out_owned_by(m, pc->owner->id, name)) used = 1;
-            }
-        }
-        for (size_t i = 0; i < d->sp->dns.up_n; i++) {
-            int k = d->sp->dns.up[i].out;
-            if (k >= 0 && spec_dns_up_used(d->sp, i) &&
-                (&d->sp->out[k] == o || out_owned_by(&d->sp->out[k], pc->owner->id, name)))
-                used = 1;
-        }
+        int used = owner_used(d, o);
         fprintf(f, ",\"in_use\":%s,\"members\":[", used ? "true" : "false");
         size_t n = 0;
         for (size_t i = 0; i < d->sp->out_n; i++) {

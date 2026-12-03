@@ -696,56 +696,50 @@ void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
 
 /* Binary phase messages are accepted only from a duplex owner. A dedicated
  * reply FD prevents a late netlink ACK from reaching another job or generation. */
-static unsigned gate_op(struct supd *s, struct helper *h,
-                        const struct og_request *q, int lease) {
-  struct steerd *d = s->d;
-  if (strcmp(h->plugin, "warpbox") || !og_valid(q) || !d->owner_gate ||
-      s->stopping || !d->have || !og_held(lease, h->pid) ||
-      supd_owner(d, h->plugin, h->name) != h)
-    return OG_DENIED;
-  const struct output *grp = out_by_name(d->sp, h->name),
-                      *o = out_by_name(d->sp, q->member);
-  if (!grp || !grp->owner_kind || strcmp(grp->owner_kind, "warp") || !o ||
-      o == grp || !out_owned_by(o, h->plugin, h->name) ||
-      !helper_matches(d->sp, grp, h))
-    return OG_STALE;
-  struct mverdict *m = NULL;
-  for (size_t i = 0; i < s->mv_n; i++)
-    if (!strcmp(s->mv[i].out, q->member))
-      m = &s->mv[i];
-  if (q->op != OG_CHECK && q->op != OG_HOLD &&
-      (!m || strcmp(m->job, q->job) || m->generation != q->generation))
-    return OG_DENIED;
-  if (q->op == OG_HOLD && m && *m->job)
-    return OG_BUSY;
-  /* Unfreeze never admits the member. It is safe across a pure reorder: the
-   * helper identity, private channel and outstanding job still must match. */
-  if (q->op == OG_RELEASE) {
-    m->job[0] = 0;
-    return OG_OK;
-  }
-  int rc = d->owner_gate(d->owner_gate_arg, grp, q->rev, lease);
-  if (rc != OG_OK)
-    return rc;
-  if (q->op == OG_HOLD) {
-    mverdict_set(s, h->name, "owner", q->member, 0, 0);
+static unsigned gate_op(struct supd *s, struct helper *h, const struct og_request *q, int lease, struct og_ack *info) {
+    struct steerd *d = s->d;
+    if (strcmp(h->plugin, "warpbox") || !og_valid(q) || !d->owner_gate || s->stopping || !d->have ||
+        !og_held(lease, h->pid) || supd_owner(d, h->plugin, h->name) != h)
+        return OG_DENIED;
+    const struct output *grp = out_by_name(d->sp, h->name), *o = out_by_name(d->sp, q->member);
+    if (!grp || !grp->owner_kind || strcmp(grp->owner_kind, "warp") || !o || o == grp ||
+        !out_owned_by(o, h->plugin, h->name) || !helper_matches(d->sp, grp, h))
+        return OG_STALE;
+    struct mverdict *m = NULL;
     for (size_t i = 0; i < s->mv_n; i++)
-      if (!strcmp(s->mv[i].out, q->member)) {
-        strcpy(s->mv[i].job, q->job);
-        s->mv[i].generation = q->generation;
+        if (!strcmp(s->mv[i].out, q->member))
+            m = &s->mv[i];
+    if (q->op != OG_INFO && q->op != OG_CHECK && q->op != OG_HOLD &&
+        (!m || strcmp(m->job, q->job) || m->generation != q->generation))
+        return OG_DENIED;
+    if (q->op == OG_HOLD && m && *m->job)
+        return OG_BUSY;
+    /* Unfreeze never admits the member. It is safe across a pure reorder: the
+     * helper identity, private channel and outstanding job still must match. */
+    if (q->op == OG_RELEASE) {
+        m->job[0] = 0;
         return OG_OK;
-      }
-    return OG_IO;
-  }
-  if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
-    if (strcmp(out_kind_name(o), "awg"))
-      return OG_DENIED;
-    return (q->op == OG_REFRESH ? awg_refresh(d->sp, o)
-                                : awg_refresh_staged(d->sp, o))
-               ? OG_IO
-               : OG_OK;
-  }
-  return OG_OK;
+    }
+    int rc = d->owner_gate(d->owner_gate_arg, grp, q->op == OG_INFO ? NULL : q->rev, lease,
+                           q->op == OG_INFO ? info->rev : NULL, &info->in_use);
+    if (rc != OG_OK)
+        return rc;
+    if (q->op == OG_HOLD) {
+        mverdict_set(s, h->name, "owner", q->member, 0, 0);
+        for (size_t i = 0; i < s->mv_n; i++)
+            if (!strcmp(s->mv[i].out, q->member)) {
+                strcpy(s->mv[i].job, q->job);
+                s->mv[i].generation = q->generation;
+                return OG_OK;
+            }
+        return OG_IO;
+    }
+    if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
+        if (strcmp(out_kind_name(o), "awg"))
+            return OG_DENIED;
+        return (q->op == OG_REFRESH ? awg_refresh(d->sp, o) : awg_refresh_staged(d->sp, o)) ? OG_IO : OG_OK;
+    }
+    return OG_OK;
 }
 static ssize_t owner_packet(struct supd *s, struct helper *h, char *buf,
                             size_t cap, int *handled) {
@@ -785,11 +779,10 @@ static ssize_t owner_packet(struct supd *s, struct helper *h, char *buf,
       socklen_t len = sizeof type;
       if (!getsockopt(rights[0], SOL_SOCKET, SO_TYPE, &type, &len) &&
           type == SOCK_SEQPACKET) {
-        struct og_ack a = {.magic = OG_MAGIC,
-                           .generation = q.generation,
-                           .result = gate_op(s, h, &q, rights[1])};
-        memcpy(a.job, q.job, sizeof a.job);
-        send(rights[0], &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
+          struct og_ack a = {.magic = OG_MAGIC, .generation = q.generation};
+          a.result = gate_op(s, h, &q, rights[1], &a);
+          memcpy(a.job, q.job, sizeof a.job);
+          send(rights[0], &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
       }
     }
     while (nr)

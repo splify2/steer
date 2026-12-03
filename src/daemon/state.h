@@ -42,7 +42,7 @@ struct steerd_sub {
 
 struct steerd {
     /* ctl owns the applied revision and the short-lived apply exclusion. */
-    int (*owner_gate)(void *,const struct output *,const char *,int);
+    int (*owner_gate)(void *, const struct output *, const char *, int, char *, int *);
     void *owner_gate_arg;
     struct loop *loop;
     const char *spec_path;
