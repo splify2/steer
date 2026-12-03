@@ -28,12 +28,22 @@
 
 extern char **environ;
 
+/* Публичный список Flowseal v1.12.0 (.github/cfproxy-domains.txt), уже декодирован.
+ * Включается явно; ни установка, ни запуск не загружают адреса из сети. */
+static const char *const public_domains[] = {
+    "pclead.co.uk", "offshor.co.uk", "cakeisalie.co.uk", "noskomnadzor.co.uk",
+    "lovetrue.co.uk", "sorokdva.co.uk", "pyatdesyatdva.co.uk", "kartoshka.co.uk",
+    "sorokodin.co.uk", "pyatdesyatodin.co.uk", "notelega.co.uk", "ebally.co.uk",
+    "nebally.co.uk", "havegreatday.co.uk", "pomogite.co.uk", "fixtelega.co.uk",
+    "sadnews.co.uk", "onedaychamp.co.uk", "stopblocking.co.uk", "nothingthere.co.uk",
+};
+
 /* Настройки плагина: документ живёт, пока жив процесс, списки — указатели на его строки. */
 struct tg_settings {
     struct pkj *doc;
     const char **alt, **route, **dc, **warp;
     size_t alt_n, route_n, dc_n, warp_n;
-    int verbose;
+    int verbose, cf_balance, cf_priority;
     int pick;               /* pick: подбирать пути ДЦ замером (умолчание схемы — да) */
 };
 
@@ -85,6 +95,17 @@ static void settings_load(const char *dir, struct tg_settings *s, char *path, si
     int b;
     if (pkj_bool(pkj_get(s->doc, "verbose"), &b) == 0) s->verbose = b;
     if (pkj_bool(pkj_get(s->doc, "pick"), &b) == 0) s->pick = b;
+    if (pkj_bool(pkj_get(s->doc, "cf_balance"), &b) == 0) s->cf_balance = b;
+    if (pkj_bool(pkj_get(s->doc, "cf_priority"), &b) == 0) s->cf_priority = b;
+    if (pkj_bool(pkj_get(s->doc, "default_domains"), &b) == 0 && b) {
+        size_t count = sizeof public_domains / sizeof public_domains[0];
+        const char **v = realloc(s->alt, (s->alt_n + count) * sizeof(*v));
+        if (v) {
+            s->alt = v;
+            memcpy(v + s->alt_n, public_domains, sizeof public_domains);
+            s->alt_n += count;
+        } else fprintf(stderr, "steer[warn] tgws: нет памяти для встроенного пула\n");
+    }
 }
 
 static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
@@ -93,6 +114,8 @@ static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
     o->dc = s->dc;       o->dc_n = s->dc_n;
     o->warp = s->warp;   o->warp_n = s->warp_n;
     o->verbose = s->verbose;
+    o->cf_balance = s->cf_balance;
+    o->cf_priority = s->cf_priority;
 }
 
 /* ---- подбор путей ДЦ (настройка pick) -----------------------------------------------------------
@@ -282,9 +305,9 @@ static void pick_start(const struct tgws_opts *o, const char *conf) {
     const char *all[1] = { o->domain };
     for (size_t i = 0; i < o->alt_n + 1; i++) {
         const char *d = i ? o->alt[i - 1] : all[0];
-        if (!d || !*d || !strcmp(d, "web.telegram.org")) continue;
+        if (!d || !*d || !strcasecmp(d, "web.telegram.org")) continue;
         int dup = 0;
-        for (size_t k = 0; k < c.dom_n; k++) dup |= !strcmp(c.dom[k], d);
+        for (size_t k = 0; k < c.dom_n; k++) dup |= !strcasecmp(c.dom[k], d);
         if (!dup) c.dom[c.dom_n++] = d;
     }
     pthread_t t;

@@ -203,6 +203,18 @@ except Exception: print(0)" 2>/dev/null)"
     check "настройки переписаны — мост не выходит сам (перезапуск — по подписи ядра)" "yes" "$(kill -0 "$bp" 2>/dev/null && echo yes || echo no)"
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null
+    # opt-in: без внешней сети; завершаем до первого фонового замера.
+    printf '{"domains":["tg.example","TG.EXAMPLE"],"default_domains":true,"cf_balance":true,"cf_priority":true}\n' > "$tmp/pconf/settings.json"
+    "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log3" &
+    bp=$!
+    n=0
+    while ! grep -q 'балансировка CF:' "$tmp/log3" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    log="$(cat "$tmp/log3")"
+    has "публичный пул дополняет свои домены без дублей" "$log" "запасных доменов: 21"
+    has "подбор видит тот же пул и домен выхода" "$log" "подбор путей включён: доменов 22"
+    has "обе настройки дошли до дозвона" "$log" "балансировка CF: 1, приоритет CF: 1"
+    kill "$bp" 2>/dev/null
+    wait "$bp" 2>/dev/null
     # Негодный файл настроек мост не роняет: Telegram без пула лучше, чем без моста.
     printf 'не json' > "$tmp/pconf/settings.json"
     "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log2" &

@@ -22,6 +22,24 @@
       "x-example": ["tg.example"],
       "default": []
     },
+    "default_domains": {
+      "type": "boolean",
+      "title": "Use the built-in Cloudflare domain list",
+      "description": "Append public relay domains to your list. No list is downloaded. Leave off to use only your own domains.",
+      "default": false
+    },
+    "cf_balance": {
+      "type": "boolean",
+      "title": "Rotate Cloudflare domains",
+      "description": "Start each new WebSocket dial, including pool refills, at the next domain. Skip domains in cooldown. Explicit data center routes take precedence.",
+      "default": false
+    },
+    "cf_priority": {
+      "type": "boolean",
+      "title": "Try Cloudflare before direct WebSocket",
+      "description": "Try relay domains before the direct Telegram WebSocket. Direct TCP routes and WARP keep their order.",
+      "default": false
+    },
     "routes": {
       "type": "array",
       "title": "Paths of data centers",

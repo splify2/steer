@@ -287,6 +287,11 @@ static void dc_table_init(const char *const *extra, size_t n) {
 #define ALT_NAME 128
 static char (*g_alt)[ALT_NAME];
 static size_t g_alt_n;
+static char g_domain[ALT_NAME];
+/* Индекс web.telegram.org в последовательности [domain, domains...], если он задан. */
+static size_t g_web_index;
+static int g_cf_balance, g_cf_priority;
+static atomic_uint g_cf_next;
 
 /* Домен, только что ответивший 503, на минуту уходит в конец очереди.
  *
@@ -305,7 +310,7 @@ static size_t g_alt_n;
 #define ALT_COOLDOWN_S 60
 /* Мест — сколько доменов отставлялось (пул, домен выхода, web.telegram.org, домены карты; у ДЦ203 свои,
  * см. cool_key): массив растёт по мере надобности, потолка нет. */
-struct cool { char d[ALT_NAME]; time_t until; };
+struct cool { char d[ALT_NAME + 4]; time_t until; };
 static struct cool *g_cool;
 static size_t g_cool_n, g_cool_cap;
 
@@ -315,7 +320,7 @@ static pthread_mutex_t g_cool_mx = PTHREAD_MUTEX_INITIALIZER;
 
 static time_t *cool_slot(const char *d, int make) {
     for (size_t i = 0; i < g_cool_n; i++)
-        if (!strcmp(g_cool[i].d, d)) return &g_cool[i].until;
+        if (!strcasecmp(g_cool[i].d, d)) return &g_cool[i].until;
     if (!make) return NULL;
     if (g_cool_n == g_cool_cap) {
         size_t nc = g_cool_cap ? 2 * g_cool_cap : 32;
@@ -364,6 +369,7 @@ static void alt_init(const char *const *v, size_t n) {
     free(g_alt);
     g_alt = NULL;
     g_alt_n = 0;
+    g_web_index = !strcasecmp(g_domain, TGWS_DOMAIN_DEFAULT) ? 0 : SIZE_MAX;
     if (!n) return;
     g_alt = calloc(n, sizeof(*g_alt));
     if (!g_alt) { fprintf(stderr, LOG_W "нет памяти под запасные домены — пул пуст\n"); return; }
@@ -379,13 +385,17 @@ static void alt_init(const char *const *v, size_t n) {
         }
         memcpy(g_alt[g_alt_n], p, l);
         g_alt[g_alt_n][l] = '\0';
+        const char *name = g_alt[g_alt_n];
+        size_t k = 0;
+        while (k < g_alt_n && strcasecmp(name, g_alt[k])) k++;
+        if (k < g_alt_n || !strcasecmp(name, g_domain)) continue;
+        if (!strcasecmp(name, TGWS_DOMAIN_DEFAULT)) g_web_index = g_alt_n + 1;
         g_alt_n++;
     }
     if (g_alt_n) fprintf(stderr, LOG_I "запасных доменов: %zu\n", g_alt_n);
 }
 
 /* Домен точек: у моста — ключ domain выхода, у пробы — флаг --domain; не назван — прямой. */
-static char g_domain[ALT_NAME];
 static void domain_init(const char *d) {
     snprintf(g_domain, sizeof(g_domain), "%s", d && *d ? d : TGWS_DOMAIN_DEFAULT);
 }
@@ -413,7 +423,7 @@ static void domain_init(const char *d) {
  * ДЦ203 у посредников — своя точка kws203 (ведёт на 91.105.192.100), а не kws2: через kws2
  * клиент попадал в ДЦ2, где его файлов нет, и картинки грузились рывками. */
 static void tgws_hosts_at(const char *domain, int dc, int media, char out[2][160]) {
-    if (strcmp(domain, "web.telegram.org")) {
+    if (strcasecmp(domain, TGWS_DOMAIN_DEFAULT)) {
         snprintf(out[0], 160, "kws%d.%s", dc, domain);
         snprintf(out[1], 160, "kws%d.%s", dc, domain);   /* второй заход — повтор той же */
         return;
@@ -552,19 +562,23 @@ int tgws_route_pick(const char *const *v, size_t cnt) {
  *
  * Обратно (обычный ДЦ берёт домен медийного) не наследуем: медийная запись появляется
  * только у ДЦ2, и распространять её на всех значило бы решать за подбор. */
-static const char *route_domain(int dc, int media) {
+static const char *route_domain_in(const struct dc_route *map, int dc, int media) {
     int i = route_idx(dc, media);
-    if (i >= 0 && g_route[i].how == RT_WS && g_route[i].domain[0])
-        return g_route[i].domain;
+    if (i >= 0 && map[i].how == RT_WS && map[i].domain[0])
+        return map[i].domain;
     /* Только при МОЛЧАНИИ карты (RT_AUTO). Запись `2m direct` — это ответ подбора, а не
      * пробел: медийный ДЦ2 измерен и признан доступным напрямую, и подставлять ему домен
      * соседа значило бы отменять замер догадкой. */
-    if (media && i >= 0 && g_route[i].how == RT_AUTO) {
+    if (media && i >= 0 && map[i].how == RT_AUTO) {
         int j = route_idx(dc, 0);
-        if (j >= 0 && g_route[j].how == RT_WS && g_route[j].domain[0])
-            return g_route[j].domain;
+        if (j >= 0 && map[j].how == RT_WS && map[j].domain[0])
+            return map[j].domain;
     }
     return NULL;
+}
+
+static const char *route_domain(int dc, int media) {
+    return route_domain_in(g_route, dc, media);
 }
 
 /* Только при отсутствии собственной настройки 203 сохраняет старое наследование пути ДЦ2.
@@ -1862,6 +1876,46 @@ static int direct_prove(int cfd, int dfd, struct earlybuf *eb) {
  * не денутся, но переживать их должен наполнитель в фоне, а не человек. */
 static __thread int t_used_via;   /* 1 — последнее соединение потока поднято через WARP */
 
+/* До трёх разных доменов на дозвон, даже если в настройках тысячи строк.
+ * Если все отставлены, один из них всё же получит попытку. */
+struct dial_list { const char *v[3], *first; size_t n; };
+static void dial_add(struct dial_list *l, short dc, const char *d, time_t now) {
+    if (!d || l->n == 3) return;
+    if (!l->first) l->first = d;
+    for (size_t i = 0; i < l->n; i++) if (!strcasecmp(l->v[i], d)) return;
+    char key[ALT_NAME + 4];
+    if (dom_ok_now(cool_key(key, sizeof key, dc, d), now)) l->v[l->n++] = d;
+}
+
+static struct dial_list dial_domains(short dc, short media, int direct_ws, time_t now) {
+    struct dial_list l = {0};
+    short rdc = route_map_dc(dc, media);
+    /* При раздаче по кругу закрепляем только явно заданный путь, а не победителя замера. */
+    const char *pref = route_domain_in(g_cf_balance ? g_route_set : g_route, rdc, media);
+    int web = direct_ws || g_web_index != SIZE_MAX || (pref && !strcasecmp(pref, TG_WS_DOMAIN));
+    if (!g_cf_priority && direct_ws) dial_add(&l, dc, TG_WS_DOMAIN, now);
+    if (pref) dial_add(&l, dc, pref, now);
+
+    size_t cnt = 1 + g_alt_n;
+    int separate = g_cf_priority || g_cf_balance;
+    if (separate && g_web_index != SIZE_MAX) cnt--;
+    size_t pos = g_cf_balance && cnt ? atomic_fetch_add_explicit(&g_cf_next, 1, memory_order_relaxed) % cnt : 0;
+    if (g_cf_balance && !g_cf_priority && g_web_index == 0) dial_add(&l, dc, TG_WS_DOMAIN, now);
+    for (size_t i = 0; i < cnt && l.n < 3; i++) {
+        size_t k = pos + (separate && pos >= g_web_index);
+        dial_add(&l, dc, k ? g_alt[k - 1] : g_domain, now);
+        if (++pos == cnt) pos = 0;
+    }
+    if (separate && web) {
+        /* При приоритете CF оставляем одну из трёх попыток живой прямой WS-точке. */
+        if (g_cf_priority && l.n == 3 && dom_ok_now(dc == 203 ? "203:" TG_WS_DOMAIN : TG_WS_DOMAIN, now) &&
+            strcasecmp(l.v[0], TG_WS_DOMAIN)) l.n--;
+        dial_add(&l, dc, TG_WS_DOMAIN, now);
+    }
+    if (!l.n) l.v[l.n++] = l.first;
+    return l;
+}
+
 static int dial_core(short dc, short media, struct upstream *u_out,
                      char *sni_out, size_t sni_cap, int *tries_out) {
     /* Куда идём. Имя точки — kwsN[-1].<домен>, оно же SNI и Host; АДРЕС подключения обычно
@@ -1870,52 +1924,10 @@ static int dial_core(short dc, short media, struct upstream *u_out,
     const char *port = "443";
     const char *ep = getenv("STEER_TGWS_ENDPOINT");
     char epbuf[160];
-    /* Домены по порядку: свой, потом запасные. Больше трёх не пробуем — человек ждёт
-     * соединения, а не полного обхода списка. */
-    const char *doms[3];
-    size_t dom_n = 0;
-    time_t now = time(NULL);
-
-    /* ПОРЯДОК: САМЫЙ БЫСТРЫЙ ИЗ ТЕХ, КТО НЕ В ОТКАЗЕ.
-     *
-     * Список приходит упорядоченным — сначала домены, у которых отвечает больше точек и
-     * меньше круг). Отсюда правило: берём первый не отставленный, а домен,
-     * ответивший 503, отходит в сторону на минуту, и нагрузка сама перетекает к следующему.
-     *
-     * Круговая раздача, которая была здесь до этого, оказалась хуже с обеих сторон: по кругу
-     * шли три самых быстрых, все три быстро уходили в отказ, а часть соединений уезжала к
-     * доменам с кругом в полторы секунды. На живом роутере это давало 131 отказ 503 против
-     * 181 успеха — и «сообщения отправляются по полминуты», потому что каждый отказ стоит
-     * полного рукопожатия TLS и повтора.
-     *
-     * Отставленные домены всё равно остаются в очереди последними: «все в отказе» — это
-     * состояние сети, а не повод не пробовать вовсе. */
-    /* ПЕРВЫМ ИДЁТ ДОМЕН ЭТОГО ДАТА-ЦЕНТРА, а не общий. Карта — результат замера именно по
-     * этому ДЦ (см. route_init), и общий домен, выбранный как лучший в среднем, у него может
-     * не отвечать вовсе. Общий остаётся вторым: он проверен хотя бы где-то. */
-    const char *all[3 + g_alt_n];
-    size_t all_n = 0;
-    /* ДЦ203 своих точек apiws не имеет и ходит точками ДЦ2 — но ТОЛЬКО через чужие домены.
-     * Точка веб-клиента Telegram (149.154.167.220) его не обслуживает: клиент получал там
-     * сотню байт на запрос и ни одного файла, а картинки у него лежат именно в 203. У
-     * tg-ws-proxy так же: прямой адрес задан только для ДЦ2 и ДЦ4. */
-    short wdc = route_map_dc(dc, media);
-    if (tg_direct_dc(dc)) all[all_n++] = TG_WS_DOMAIN;   /* см. «прямо к Telegram» */
-    const char *pref = route_domain(wdc, media);
-    if (pref) all[all_n++] = pref;
-    if (!pref || strcmp(pref, g_domain)) all[all_n++] = g_domain;
-    for (size_t i = 0; i < g_alt_n; i++) {
-        int dup = 0;
-        for (size_t k = 0; k < all_n; k++) if (!strcmp(all[k], g_alt[i])) dup = 1;
-        if (!dup) all[all_n++] = g_alt[i];
-    }
-
-    char kb[160];
-    for (size_t i = 0; i < all_n && dom_n < 3; i++)
-        if (dom_ok_now(cool_key(kb, sizeof(kb), dc, all[i]), now)) doms[dom_n++] = all[i];
-    /* Все в отставке — пробуем ОДИН, а не три: «все в отказе» — это состояние сети, и три
-     * домена по две точки на каждое соединение клиента превращали его в шторм дозвонов. */
-    if (!dom_n && all_n) doms[dom_n++] = all[0];
+    struct dial_list list = dial_domains(dc, media, tg_direct_dc(dc), time(NULL));
+    const char **doms = list.v;
+    size_t dom_n = list.n;
+    char kb[ALT_NAME + 4];
     if (ep) {
         snprintf(epbuf, sizeof(epbuf), "%s", ep);
         char *c = strchr(epbuf, ':');
@@ -1944,7 +1956,7 @@ static int dial_core(short dc, short media, struct upstream *u_out,
             u.fd = -1;
             /* Точка веб-клиента Telegram — по её адресу, а не по имени: имя kwsN.web.telegram.org
              * провайдер может подменять, а адрес у неё один. */
-            int tg = !ep && !strcmp(doms[d], TG_WS_DOMAIN);
+            int tg = !ep && !strcasecmp(doms[d], TG_WS_DOMAIN);
             /* У обеих точек Telegram один адрес: не соединилась первая — вторая не соединится
              * тоже, и повтор стоил бы клиенту ещё шести секунд до запасного домена. */
             if (tg && i == 1 && tg_tcp_dead) break;
@@ -1988,7 +2000,7 @@ static int dial_core(short dc, short media, struct upstream *u_out,
         /* Через WARP, не дойдя до домена даже по TCP, домен не винят: лёг туннель, и отставить
          * домен значило бы выбить его и из пути без WARP. */
         if (!ok && !(t_via && t_tcp_ok == tcp0)) dom_cool(cool_key(kb, sizeof(kb), dc, doms[d]), time(NULL) +
-                          (!strcmp(doms[d], TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S));
+                          (!strcasecmp(doms[d], TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S));
     }
     if (!ok) {
         VLOG( LOG_W "%s: точка ДЦ%d%s недоступна\n", cand[0], dc, media ? "m" : "");
@@ -2327,7 +2339,7 @@ static void health_report(int dc, int media, const char *sni, long secs,
     }
     pthread_mutex_unlock(&g_path_mx);
     if (!fire) return;
-    int cool = !strcmp(d, TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S;
+    int cool = !strcasecmp(d, TG_WS_DOMAIN) ? TG_COOLDOWN_S : ALT_COOLDOWN_S;
     fprintf(stderr, LOG_W "ДЦ%d%s: через %s данные не приходят — путь отставлен на %d с\n",
             dc, media ? "m" : "", d, cool);
     evline_emit("health", "dc", EVLINE_INT, (long)dc, "media", EVLINE_INT, (long)media,
@@ -2905,6 +2917,8 @@ int tgws_serve(const struct tgws_opts *opt) {
 
     dc_table_init(opt->dc, opt->dc_n);
     domain_init(opt->domain);
+    g_cf_balance = opt->cf_balance;
+    g_cf_priority = opt->cf_priority;
     alt_init(opt->alt, opt->alt_n);
     route_init(opt->route, opt->route_n);
     warp_init(opt->warp, opt->warp_n);
@@ -2951,6 +2965,7 @@ int tgws_serve(const struct tgws_opts *opt) {
                 name, port, g_domain, g_dc_n, ws_n, dir_n);
         /* Параметры, с которыми мост начинает, — целиком, раз в запуск: дальше в журнал идут
          * только смены путей, и читать их не с чем, если не видно, откуда начали. */
+        fprintf(stderr, LOG_I "балансировка CF: %d, приоритет CF: %d\n", g_cf_balance, g_cf_priority);
         for (int dc = 1; dc <= 5; dc++)
             for (int media = 0; media <= 1; media++) {
                 int ri = route_idx(dc, media);
@@ -2958,14 +2973,14 @@ int tgws_serve(const struct tgws_opts *opt) {
                 const char *dom = route_domain(dc, media);
                 if (!how && !tg_direct_dc(dc) && !dom && media) continue;
                 fprintf(stderr, LOG_I "ДЦ%d%s: %s%s%s\n", dc, media ? "m" : "",
-                        how ? how : (tg_direct_dc(dc) ? "web.telegram.org, запасной " : ""),
+                        how ? how : (tg_direct_dc(dc) && !g_cf_priority ? "web.telegram.org, запасной " : ""),
                         how ? "" : (dom ? dom : g_domain),
                         how ? "" : (g_alt_n ? " и пул" : ""));
             }
         /* ДЦ203 — медийный ДЦ файлов: у него свой путь (точки kws203 доменов), без прямого. */
         fprintf(stderr, LOG_I "ДЦ203: kws203 у %s и пула%s\n",
-                route_domain(2, 0) ? route_domain(2, 0) : g_domain,
-                g_route[route_idx(2, 0)].how == RT_DIRECT ? " (или напрямую, как ДЦ2)" : "");
+                route_domain(route_map_dc(203, 0), 0) ? route_domain(route_map_dc(203, 0), 0) : g_domain,
+                g_route[route_idx(route_map_dc(203, 0), 0)].how == RT_DIRECT ? " (или напрямую)" : "");
         if (tg_verbose()) fprintf(stderr, LOG_I "подробный журнал включён (STEER_TGWS_VERBOSE)\n");
     }
 

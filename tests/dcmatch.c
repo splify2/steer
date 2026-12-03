@@ -199,6 +199,40 @@ int main(void) {
         }
     }
 
+    /* Одна и та же очередь используется обычным и фоновым дозвоном. */
+    {
+        const char *const pool[] = { "b.tg.example", "B.tg.example", TG_WS_DOMAIN, "c.tg.example" };
+        domain_init("tg.example");
+        alt_init(pool, 4);
+        route_init(NULL, 0);
+        const char *const picked[] = { "2 ws b.tg.example" };
+        tgws_route_pick(picked, 1);
+        struct dial_list l = dial_domains(2, 0, 1, 100);
+        yes(l.n == 3 && !strcmp(l.v[0], TG_WS_DOMAIN) && !strcmp(l.v[1], pool[0]), "старый порядок: Telegram, замер, свой");
+        g_cf_priority = 1;
+        l = dial_domains(2, 0, 1, 100);
+        yes(l.n == 3 && !strcmp(l.v[0], pool[0]) && !strcmp(l.v[2], TG_WS_DOMAIN), "CF перед прямым WS, для него оставлена попытка");
+        g_cf_balance = 1;
+        const char *const ring[] = { "tg.example", pool[0], pool[3], "tg.example" };
+        for (size_t i = 0; i < 4; i++) {
+            l = dial_domains(2, 0, 1, 100);
+            yes(l.n == 3 && !strcmp(l.v[0], ring[i]), "круг без дублей и без закрепления замером");
+        }
+        dom_cool(pool[0], 102);
+        l = dial_domains(2, 0, 1, 100);
+        yes(!strcmp(l.v[0], pool[3]), "круг пропускает отставленный домен");
+        route_init(picked, 1);
+        l = dial_domains(2, 0, 1, 103);
+        yes(!strcmp(l.v[0], pool[0]), "явный маршрут после отставки снова первый среди CF");
+        dom_cool(TG_WS_DOMAIN, 200); dom_cool(pool[0], 200);
+        dom_cool(pool[3], 200); dom_cool("tg.example", 200);
+        l = dial_domains(2, 0, 1, 105);
+        yes(l.n == 1 && !strcmp(l.v[0], pool[0]), "все в отставке: только один дозвон");
+        domain_init(TG_WS_DOMAIN); alt_init(NULL, 0); route_init(NULL, 0);
+        l = dial_domains(2, 0, 1, 300);
+        yes(l.n == 1 && !strcmp(l.v[0], TG_WS_DOMAIN), "пустой CF-пул не отключает Telegram");
+    }
+
     if (fails) { printf("\nбрак: %d\n", fails); return 1; }
     printf("\nкуда вести дата-центр: все проверки прошли\n");
     return 0;
