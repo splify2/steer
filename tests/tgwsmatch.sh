@@ -131,6 +131,23 @@ refuse() {  # ИМЯ ВЫХОД-YAML ПОДСТРОКА-ПРИЧИНЫ
 refuse "устройство у tgws" "tg: { kind: tgws, domain: ex.co.uk, device: eth0 }" "нет устройства"
 refuse "on_fail direct у tgws" "tg: { kind: tgws, domain: ex.co.uk, on_fail: direct }" "у kind tgws on_fail только drop"
 refuse "tgws без domain" "tg: { kind: tgws }" "domain"
+# Документированный снимок всех четырёх источников должен совпадать с кодом до имени и порядка.
+python3 - <<'PYZ'
+import re
+from pathlib import Path
+section=Path('docs/tgws-upstream.md').read_text().split('## Происхождение зон')[1].split('## ')[0]
+zones=re.findall(r'`([a-z0-9.-]+\.co\.uk)`', section)
+array=Path('src/modules/main_tgws.c').read_text().split('public_domains[] = {')[1].split('};')[0]
+assert len(set(zones)) == 20 and zones == re.findall(r'"([^"\n]+)"', array)
+PYZ
+check "20 уникальных зон из сверки четырёх проектов" 0 "$?"
+mkdir -p "$tmp/plugetc/conf/tgws"
+for settings in '{"domains":["tg.example"]}' '{"default_domains":true}'; do
+    printf '%s\n' "$settings" > "$tmp/plugetc/conf/tgws/settings.json"
+    dry "$tmp/bad.yaml" >/dev/null
+    check "без domain при $settings" 0 "$?"
+done
+rm "$tmp/plugetc/conf/tgws/settings.json"
 refuse "domain не имя хоста" "tg: { kind: tgws, domain: 'a b' }" "domain"
 refuse "domain у чужого вида" "d: { kind: direct, domain: ex.co.uk }" "domain"
 printf 'version: 2\noutputs:\n  tg: { kind: tgws, domain: ex.co.uk, on_fail: drop }\n' > "$tmp/drop.yaml"
@@ -140,6 +157,10 @@ check "on_fail drop у tgws законен" "0" "$?"
 o="$(STEER_PLUGINS_ROOT="$tmp/empty" STEER_PLUGIN_SEED="$tmp/empty" "$BIN" apply --dry-run --spec "$tmp/one.yaml" --state-dir "$tmp/st0" 2>&1)"
 check "без плагина tgws apply отказывает" "2" "$?"
 has "  и называет вид" "$o" "tgws"
+
+# В том же каталоге кэша уже есть успешная проверка этой спеки. Удалили настройки —
+# ни подготовленная спека, ни кэш отдельного хука не должны пропустить запуск.
+refuse "без domain после удаления пула" "tg: { kind: tgws }" "domain"
 
 # ---- 5–6. программа плагина ----------------------------------------------------------------------
 if [ -z "$PROG" ] || [ ! -x "$PROG" ]; then
@@ -205,13 +226,14 @@ except Exception: print(0)" 2>/dev/null)"
     wait "$bp" 2>/dev/null
     # opt-in: без внешней сети; завершаем до первого фонового замера.
     printf '{"domains":["tg.example","TG.EXAMPLE"],"default_domains":true,"cf_balance":true,"cf_priority":true,"upstream_ipv6":true}\n' > "$tmp/pconf/settings.json"
-    "$PROG" tgws tg --conf "$tmp/tg.conf" 2>"$tmp/log3" &
+    sed 's/"keys":{"domain":"ex.example"}/"keys":{}/' "$tmp/tg.conf" > "$tmp/public.conf"
+    "$PROG" tgws tg --conf "$tmp/public.conf" 2>"$tmp/log3" &
     bp=$!
     n=0
     while ! grep -q 'балансировка CF:' "$tmp/log3" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
     log="$(cat "$tmp/log3")"
     has "публичный пул дополняет свои домены без дублей" "$log" "запасных доменов: 21"
-    has "подбор видит тот же пул и домен выхода" "$log" "подбор путей включён: доменов 22"
+    has "без domain подбор видит только уникальные зоны пула" "$log" "подбор путей включён: доменов 21"
     has "настройки дошли до дозвона" "$log" "балансировка CF: 1, приоритет CF: 1, IPv6 наверх: 1"
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null

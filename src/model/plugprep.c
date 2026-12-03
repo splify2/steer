@@ -145,6 +145,7 @@ static int prepare_key(const char *human, size_t hn, char key[65]) {
         if (mt) { sb_put(&b, "\0", 1); sb_put(&b, mt, mn); free(mt); }
         unsigned long long bs = 0;
         plugin_build_sig(p, &bs);
+        plugin_settings_sig(p, &bs);
         sb_put(&b, (const char *)&bs, sizeof(bs));
     }
     int rc = b.oom || !b.p ? -1 : sha_hex(b.p, b.n, key);
@@ -436,6 +437,7 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     {
         unsigned long long bs = 0;
         plugin_build_sig(pl, &bs);
+        plugin_settings_sig(pl, &bs);
         sb_put(&kb, (const char *)&bs, sizeof(bs));
     }
     sb_put(&kb, "\0", 1);

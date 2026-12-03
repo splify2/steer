@@ -196,7 +196,7 @@ rules:
 | `tunnel` | `protocol: vless`, `hysteria2`, `trojan`, `shadowsocks`, `socks`, `http` или `vmess`; `subscription`, `nodes`, `device`, `transport`, `insecure`, `exclude`, `exclude_name`, `only`, `active`, `by`, `interval`, `silence`, `pick`, `tolerance` | туннель по подписке; `subscription` — файл подписки (v1: `sub_file`), `nodes` — номера пригодных узлов по предпочтению (пусто — первый рабочий); `transport` — какими транспортами узлов ходить (ниже; только у vless); `exclude`, `exclude_name` — какие узлы не брать, `only` — узлы каких стран брать (ниже; у всех протоколов); `active`, `by`, `interval`, `silence`, `pick`, `tolerance` — сколько узлов работают сразу, как делятся соединения, как выбираются узлы и как клиент следит за ними (ниже, «Пул узлов туннеля») | `vless`; `hysteria2`; `proxy` — trojan, shadowsocks, socks, http, vmess |
 | `xsteer` | `conf`, `stream`, `stream_port`, `device` | xsteer; `conf` — файл в стиле wg (умолчание `{etc}/xsteer/<имя>.conf`) | `xsteer` |
 | `awg` | `conf`, `device` | AmneziaWG, устройство заводит ядро; `conf` — умолчание `{etc}/awg/<имя>.conf` | — (код вида в ядре; плагин `awg` ставит `kmod-amneziawg` или `kmod-wireguard`) |
-| `tgws` | `domain` | мост Telegram; `domain` обязателен; пул доменов, пути дата-центров и туннели WARP — настройки плагина | `tgws` (репозиторий `splify2-extended-plugins`) |
+| `tgws` | `domain` | мост Telegram; `domain` нужен только без настроенного пула; пул доменов, пути дата-центров и туннели WARP — настройки плагина | `tgws` (репозиторий `splify2-extended-plugins`) |
 | `group` | `members`, `pick`, `default`, `tolerance`, `interval`, `url`, `idle_timeout`, `weights`, `by`, `only`, `exclude` | группа выходов (ниже) | — |
 | `warp` | `count`, `transport`, `countries`, `exclude_countries`, `pick`, `tolerance`, `interval`, `url`, `idle_timeout`, `on_fail`, `over`, `ipv6` (`nat` или `off`) | Cloudflare WARP: группа из `count` туннелей «<имя>.<n>» (по умолчанию один: самую быструю точку входа плагин держит у того же устройства) — `awg` или, с `transport: masque`, MASQUE (устройство TUN плагина); `count` — 1..255; `transport` — `awg` (умолчание) или `masque`; `pick` — `latency` (умолчание) или `order`; `interval` по умолчанию 600 с; `ipv6` по умолчанию `nat`; имя выхода не длиннее 27 знаков. Регистрацию и точки ведёт плагин ([docs/warp.md](warp.md)) | `warpbox` (тянет `awg`) |
 
@@ -207,7 +207,7 @@ IPv4 и IPv6: сначала `default via`, иначе самый широкий
 причину. Сторож не перезапускает устройство, через которое проходит `default` роутера хотя бы
 одного семейства. У туннелей point-to-point и NOARP шлюз не требуется.
 
-У `kind: tgws` единственный ключ вида — обязательный `domain`. Не добавляйте `default_domains`, `cf_balance`, `cf_priority` или `upstream_ipv6` в YAML выхода: это четыре независимых boolean **настройки плагина**, по умолчанию `false`. Они соответственно добавляют публичные зоны к `domains`, чередуют CF-домены между дозвонами, ставят CF перед прямым WebSocket и разрешают исходящие соединения к WS по IPv6. Формат `routes` не меняется: например, `203 ws tg.example` и `203m direct` задают разные пути. Без своей записи для 203 действует прежний выбор по ДЦ2. [Примеры и взаимодействие с автоподбором](guide.md#как-выбрать-путь-моста-telegram).
+У `kind: tgws` единственный ключ вида — `domain`; его можно опустить при `default_domains: true` или непустом `domains` в настройках плагина. Не добавляйте `default_domains`, `cf_balance`, `cf_priority` или `upstream_ipv6` в YAML выхода: это четыре независимых boolean **настройки плагина**, по умолчанию `false`. Они соответственно добавляют публичные зоны к `domains`, чередуют CF-домены между дозвонами, ставят CF перед прямым WebSocket и разрешают исходящие соединения к WS по IPv6. Формат `routes` не меняется: например, `203 ws tg.example` и `203m direct` задают разные пути. Без своей записи для 203 действует прежний выбор по ДЦ2. [Примеры и взаимодействие с автоподбором](guide.md#как-выбрать-путь-моста-telegram).
 
 `kind: zapret` убран в 2.1.0 вместе с обработчиком `steer-nfqws`: спека с ним отвергается с названием
 замены — модуль DPI recheck или `kind: direct`. `on_fail: zapret` (уживание с системным zapret) остался.
@@ -489,7 +489,7 @@ latency` и `order`; `manual` (человек выбрал сам) и `balance` 
 
 Отказы вида (текст — вида, место — выхода): у interface нет `device`; у tunnel нет `subscription`;
 путь `conf`/`strategy` с кавычкой; `stream_port` без `stream`; имя устройства awg
-длиннее 15 символов или выдаёт туннель; у tgws нет `domain`. Сквозные (как у v1): выход в
+длиннее 15 символов или выдаёт туннель; у tgws нет ни `domain`, ни доменов в настройках. Сквозные (как у v1): выход в
 локальное устройство; устройство дважды в группе; `over` у вида без своего соединения с сервером,
 на выход без устройства, на себя, круг (в том числе через устройства членов группы), цепочка
 длиннее трёх.

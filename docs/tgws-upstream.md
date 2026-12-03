@@ -11,9 +11,9 @@
 | `cf_priority` | Пробовать Cloudflare до прямого WebSocket | Если прямой WS Telegram у ДЦ2/4 часто молчит. Это приоритет **между WS-путями**, не запрет прямого TCP или WARP. |
 | `upstream_ipv6` | Разрешить IPv6 для подключения к WebSocket | Если у роутера есть рабочий IPv6 до точек. A и AAAA пробуются в системном порядке; перехват клиентов остаётся IPv4. |
 
-У чужого посредника видны адрес роутера и характеристики трафика. Если приемлемы только свои посредники, оставьте `default_domains` выключенным. `domains` пополняет список в заданном порядке; одинаковые DNS-имена учитываются один раз независимо от регистра. Ни один переключатель не заменяет обязательный `domain` выхода.
+У чужого посредника видны адрес роутера и характеристики трафика. Если приемлемы только свои посредники, оставьте `default_domains` выключенным. `domains` пополняет список в заданном порядке; одинаковые DNS-имена учитываются один раз независимо от регистра. `domain` можно опустить, если включён `default_domains` или список `domains` содержит домен.
 
-**Локализация.** Проверена панель splify2 `v26.11.7 (29.11.2026)`: [rpcd отдаёт схему без преобразования][panel-rpc], [autoform передаёт тексты в `T()`][panel-form], [rpcd собирает словари включённых плагинов][panel-lang]. Поэтому английские `title` и `description` — в схеме, их буквальные переводы — в `plugins/tgws/i18n/core/ru.json`. `settings.<имя>.title` из `i18n/ru.json` эта форма не читает. У ключей выхода и у `plugin.json` контракт не менялся.
+**Локализация.** Проверена панель splify2 `v26.11.7 (29.11.2026)`: [rpcd отдаёт схему без преобразования][panel-rpc], [autoform передаёт тексты в `T()`][panel-form], [rpcd собирает словари включённых плагинов][panel-lang]. Поэтому английские `title` и `description` — в схеме, их буквальные переводы — в `plugins/tgws/i18n/core/ru.json`. `settings.<имя>.title` из `i18n/ru.json` эта форма не читает. Манифест `plugin.json` не менялся.
 
 ## С чем сравнивали
 
@@ -27,6 +27,16 @@
 | d0mhate (Go Manager) | `v1.4.1` · 01.05.2026 · `57a83f3` | Это и SOCKS5, и MTProto, не только установщик. [Адреса][mgr-dc], [конфигурация и встроенный список][mgr-config], [ротация][mgr-balance], [соединение WS][mgr-ws]. [MIT][mgr-license]. Майская ветка [preview][mgr-preview] не является новым стабильным выпуском. |
 
 Перенесены данные публичного списка и соответствия адресов, а не реализации шифрования, сетевые библиотеки, установщики или исходники этих проектов.
+
+## Происхождение зон
+
+Порядок после декодирования: Flowseal, список загрузки Rust и встроенный список Go совпадают. Встроенный резерв Rust — первые пять, Manager — первые восемь. Объединение содержит 20 уникальных имён.
+
+| Зоны | Закреплённые источники |
+|---|---|
+| `pclead.co.uk`, `offshor.co.uk`, `cakeisalie.co.uk`, `noskomnadzor.co.uk`, `lovetrue.co.uk` | [Flowseal][zones], [Go][go-data], [Rust: загрузка][rs-domains], [Rust: резерв][rs-domains], [Manager][mgr-config] |
+| `sorokdva.co.uk`, `pyatdesyatdva.co.uk`, `kartoshka.co.uk` | [Flowseal][zones], [Go][go-data], [Rust: загрузка][rs-domains], [Manager][mgr-config] |
+| `sorokodin.co.uk`, `pyatdesyatodin.co.uk`, `notelega.co.uk`, `ebally.co.uk`, `nebally.co.uk`, `havegreatday.co.uk`, `pomogite.co.uk`, `fixtelega.co.uk`, `sadnews.co.uk`, `onedaychamp.co.uk`, `stopblocking.co.uk`, `nothingthere.co.uk` | [Flowseal][zones], [Go][go-data], [Rust: загрузка][rs-domains] |
 
 ## Сопоставление
 

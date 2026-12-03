@@ -160,6 +160,9 @@ const struct plugin *plugin_find(const char *id);
  * другой сборки — помощник перезапускается, а хуки исполняются заново, а не отвечают из кэша. */
 void plugin_build_sig(const struct plugin *pl, unsigned long long *sig);
 
+/* Настройки с режимом restart влияют и на помощника, и на проверку выхода хуком. */
+void plugin_settings_sig(const struct plugin *pl, unsigned long long *sig);
+
 /* Вид плагина по имени манифеста («tunnel:vless»); NULL — нет такого у включённого плагина. */
 const struct plugin_kind *plugin_kind_find(const char *name);
 /* Вид по имени записи реестра видов (name у kind_ops: «vless», «tunnel:vless», «warp»). */

@@ -1898,7 +1898,7 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
  * <etc>/conf/<id>/settings.json; файла нет — свой знак, чтобы появление и удаление файла тоже меняли
  * подпись. Хост пишет файл атомарно (переименованием) и зовёт reload — помощник поднимается сразу,
  * без паузы перезапуска и без слежки за файлом в самом плагине. */
-static void settings_sig(const struct plugin *pl, unsigned long long *sig) {
+void plugin_settings_sig(const struct plugin *pl, unsigned long long *sig) {
     if (!pl->settings_restart) return;
     char etc[PATH_MAX], path[2 * PATH_MAX];
     plugin_etc(etc, sizeof(etc));
@@ -1966,7 +1966,7 @@ int plugin_kind_helper(const struct plugin_kind *pk, const struct spec *sp, cons
     if (!cj) return -1;
     kind_sig_mix(&h->sig, cj, strlen(cj));
     free(cj);
-    settings_sig(pl, &h->sig);
+    plugin_settings_sig(pl, &h->sig);
     const char *kj = out_plugin_keys(o);
     if (pk->watch_n && kj) {
         struct err e;
@@ -2009,7 +2009,7 @@ int plugin_svc_helper(const struct plugin_svc *sv, const struct spec *sp, struct
     }
     kind_sig_mix(&h->sig, pl->version, strlen(pl->version));
     plugin_build_sig(pl, &h->sig);
-    settings_sig(pl, &h->sig);
+    plugin_settings_sig(pl, &h->sig);
     for (size_t i = 0; i < sv->run.argc; i++) {
         char *a = subst(pl, sp, NULL, NULL, sv->run.argv[i], why, sizeof(why));
         if (!a) {

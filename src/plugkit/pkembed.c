@@ -701,9 +701,6 @@ static const struct plugin_embed_file f_tgws[] = {
     "      \"x-example\": \"tg.example\"\n"
     "    }\n"
     "  },\n"
-    "  \"required\": [\n"
-    "    \"domain\"\n"
-    "  ],\n"
     "  \"additionalProperties\": false\n"
     "}\n"
     },

@@ -9,8 +9,5 @@
       "x-example": "tg.example"
     }
   },
-  "required": [
-    "domain"
-  ],
   "additionalProperties": false
 }

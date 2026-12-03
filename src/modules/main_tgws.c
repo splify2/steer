@@ -28,7 +28,7 @@
 
 extern char **environ;
 
-/* Публичный список Flowseal v1.12.0 (.github/cfproxy-domains.txt), уже декодирован.
+/* Объединение четырёх декодированных списков (происхождение каждой зоны: docs/tgws-upstream.md).
  * Включается явно; ни установка, ни запуск не загружают адреса из сети. */
 static const char *const public_domains[] = {
     "pclead.co.uk", "offshor.co.uk", "cakeisalie.co.uk", "noskomnadzor.co.uk",
