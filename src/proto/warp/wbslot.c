@@ -1,0 +1,172 @@
+#define _GNU_SOURCE
+#include "wbslot.h"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+static const char *suffix[] = {".reg", ".conf", ".point", ".pin"};
+static int trusted(int fd, int dir) {
+    struct stat b;
+    return !fstat(fd, &b) && b.st_uid == geteuid() && !(b.st_mode & 077) &&
+           (dir ? S_ISDIR(b.st_mode) : S_ISREG(b.st_mode));
+}
+static int setup(struct wb_slot *s, int dir, const char *stem) {
+    size_t n = strnlen(stem, sizeof s->stem);
+    if (!trusted(dir, 1) || !n || n == sizeof s->stem ||
+        strspn(stem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != n)
+        return -1;
+    memset(s, 0, sizeof *s);
+    s->dir = dir;
+    memcpy(s->stem, stem, n);
+    return 0;
+}
+static int hex(const char v[33]) { return !v[32] && strnlen(v, 33) == 32 && strspn(v, "0123456789abcdef") == 32; }
+static size_t used(const struct wb_image *im) {
+    size_t sum = 0;
+    for (int k = 0; k < WB_PARTS; k++) {
+        if (im->size[k] > WB_IMAGE_MAX - sum)
+            return WB_IMAGE_MAX + 1;
+        sum += im->size[k];
+    }
+    return sum;
+}
+const void *wb_slot_get(const struct wb_image *im, int part, size_t *n) {
+    if (part < 0 || part >= WB_PARTS || used(im) > WB_IMAGE_MAX)
+        return NULL;
+    size_t off = 0;
+    for (int k = 0; k < part; k++)
+        off += im->size[k];
+    *n = im->size[part];
+    return im->bytes + off;
+}
+int wb_slot_put(struct wb_image *im, int part, const void *data, size_t n) {
+    size_t was, sum = used(im);
+    const char *p = wb_slot_get(im, part, &was);
+    if (!p || n > WB_IMAGE_MAX - (sum - was) || (!data && n))
+        return -1;
+    size_t off = p - im->bytes;
+    memmove(im->bytes + off + n, p + was, sum - off - was);
+    if (n)
+        memcpy(im->bytes + off, data, n);
+    im->size[part] = n;
+    if (was > n)
+        memset(im->bytes + sum - was + n, 0, was - n);
+    return 0;
+}
+static int readfile(const struct wb_slot *s, const char *ext, void *buf, size_t cap, size_t *n) {
+    char name[80];
+    snprintf(name, sizeof name, "%s%s", s->stem, ext);
+    int fd = openat(s->dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : -1;
+    struct stat b;
+    int rc = -1;
+    *n = 0;
+    if (!trusted(fd, 0) || fstat(fd, &b) || b.st_size <= 0 || (size_t)b.st_size > cap)
+        goto end;
+    while (*n < (size_t)b.st_size) {
+        ssize_t a = read(fd, (char *)buf + *n, b.st_size - *n);
+        if (a < 0 && errno == EINTR)
+            continue;
+        if (a <= 0)
+            goto end;
+        *n += a;
+    }
+    rc = 0;
+end:
+    close(fd);
+    return rc;
+}
+static int writefile(const struct wb_slot *s, const char *ext, const void *data, size_t n) {
+    char name[80], tmp[88];
+    snprintf(name, sizeof name, "%s%s", s->stem, ext);
+    snprintf(tmp, sizeof tmp, "%s.tmp", name);
+    if (!n)
+        return (unlinkat(s->dir, name, 0) && errno != ENOENT) || fsync(s->dir) ? -1 : 0;
+    if (unlinkat(s->dir, tmp, 0) && errno != ENOENT)
+        return -1;
+    int fd = openat(s->dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t a = write(fd, (const char *)data + off, n - off);
+        if (a < 0 && errno == EINTR)
+            continue;
+        if (a <= 0)
+            break;
+        off += a;
+    }
+    int bad = off != n || fsync(fd);
+    bad |= close(fd) != 0;
+    if (bad || renameat(s->dir, tmp, s->dir, name)) {
+        unlinkat(s->dir, tmp, 0);
+        return -1;
+    }
+    return fsync(s->dir);
+}
+int wb_slot_read(struct wb_slot *s, int dir, const char *stem) {
+    if (setup(s, dir, stem))
+        return -1;
+    size_t n;
+    int rc = readfile(s, ".intent", &s->r, sizeof s->r, &n);
+    if (rc)
+        return rc;
+    return n == sizeof s->r && s->r.version == 1 && s->r.phase >= WB_STAGED && s->r.phase <= WB_COMMITTED &&
+                   hex(s->r.id) && hex(s->r.rev) && used(&s->r.old) <= WB_IMAGE_MAX && used(&s->r.next) <= WB_IMAGE_MAX
+               ? 0
+               : -1;
+}
+int wb_slot_start(struct wb_slot *s, int dir, const char *stem, const char *id, const char *rev) {
+    if (wb_slot_read(s, dir, stem) != 1 || strlen(id) != 32 || strlen(rev) != 32 || !hex(id) || !hex(rev))
+        return -1;
+    s->r.version = 1;
+    strcpy(s->r.id, id);
+    strcpy(s->r.rev, rev);
+    size_t pos = 0;
+    for (int k = 0; k < WB_PARTS; k++) {
+        size_t n = 0;
+        int rc = readfile(s, suffix[k], s->r.old.bytes + pos, WB_IMAGE_MAX - pos, &n);
+        if (rc < 0)
+            return -1;
+        if (rc == 0) {
+            s->r.old.size[k] = n;
+            pos += n;
+        }
+    }
+    s->r.next = s->r.old;
+    return 0;
+}
+int wb_slot_stage(struct wb_slot *s) {
+    if (s->r.phase || used(&s->r.next) > WB_IMAGE_MAX)
+        return -1;
+    s->r.phase = WB_STAGED;
+    if (writefile(s, ".intent", &s->r, sizeof s->r))
+        return -1;
+    size_t n;
+    const void *p = wb_slot_get(&s->r.next, WB_CONF, &n);
+    return p ? writefile(s, ".conf.next", p, n) : -1;
+}
+int wb_slot_decide(struct wb_slot *s, enum wb_phase next) {
+    if (next != s->r.phase + 1 || next < WB_SWITCHING || next > WB_COMMITTED)
+        return -1;
+    s->r.phase = next; /* On any uncertain I/O result re-read intent; never guess commit. */
+    return writefile(s, ".intent", &s->r, sizeof s->r);
+}
+int wb_slot_publish(struct wb_slot *s) {
+    const struct wb_image *im = s->r.phase == WB_COMMITTED ? &s->r.next : &s->r.old;
+    if (!s->r.phase || used(im) > WB_IMAGE_MAX)
+        return -1;
+    for (int k = 0; k < WB_PARTS; k++) {
+        size_t n;
+        const void *p = wb_slot_get(im, k, &n);
+        if (!p || writefile(s, suffix[k], p, n))
+            return -1;
+    }
+    return 0;
+}
+int wb_slot_retire(struct wb_slot *s) {
+    return writefile(s, ".conf.next", NULL, 0) || writefile(s, ".intent", NULL, 0) ? -1 : 0;
+}

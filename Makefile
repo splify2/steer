@@ -1199,3 +1199,10 @@ test: warp-candidate-test
 .PHONY: warp-scan-owner-test
 warp-scan-owner-test:
 	python3 -B tests/warp-scan-owner.py "$(PKG)"
+$(BUILD)/warpslot: tests/warpslot.c src/proto/warp/wbslot.c src/proto/warp/wbslot.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-slot-test
+warp-slot-test: $(BUILD)/warpslot
+	$<
+test: warp-slot-test
