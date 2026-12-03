@@ -425,6 +425,14 @@ int awg_revive(const struct spec *sp, const struct output *o, const char *dev,
     return awg_healthy(o, dev);
 }
 
+/* The helper cannot supply an arbitrary file or device. A staged config is
+ * in the private directory of this same canonical slot, next to its active file. */
+int awg_refresh_staged(const struct spec *sp,const struct output *o){
+    if(kind_of(o)!=&kind_awg || !out_owned_by(o,NULL,NULL))return -1;
+    char path[512];if(snprintf(path,sizeof path,"%s.next",o->awg.conf)>=(int)sizeof path)return -1;
+    uint32_t mark;const char *via=awg_out_via(o);if(awg_sock_mark(sp,via,&mark))return -1;
+    return awg_dev_configure(o->name,o->device,path,mark,via,0,1,NULL,0);
+}
 int awg_refresh(const struct spec *sp, const struct output *o) {
     if (warp_waiting(o)) return -1;
     g_awg_fresh = 1;

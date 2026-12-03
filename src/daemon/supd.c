@@ -107,6 +107,7 @@
 #include <sys/wait.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <net/if.h>
 #include <sys/un.h>
 #include <sys/prctl.h>
 #include <poll.h>
@@ -125,6 +126,7 @@
 #include "helpers.h"
 #include "awg.h"
 #include "table_ack.h"
+#include "ownergate.h"
 
 #define LOG_SW "steer[warn] supervise: "
 /* Таблицы, не забранные резолвером: резолвер, у которого в очереди лежит больше восьми таблиц
@@ -174,7 +176,7 @@ struct supd {
     char ad_ans[16];
     size_t ad_an;
     pid_t ad_pid;
-    struct loop_timer *ad_tm;
+    struct loop_timer *ad_tm, *verdict_tm;
     /* Метка помощников «чей я» (шапка, «Помощники демона не переживают»): «STEER_SUPD=…» для
      * putenv в ребёнке, и pid демона — для проверки getppid() там же. */
     char tag[PATH_MAX + 64];
@@ -183,7 +185,7 @@ struct supd {
      * по проверке модуля раньше, чем это увидит сторож по рукопожатию. Держится, пока жив процесс
      * помощника: вышел он — его приговоры снимаются (child_cb), иначе член остался бы «мёртвым»
      * навсегда. */
-    struct mverdict { char out[32], grp[32]; signed char v; } *mv;
+    struct mverdict { char out[32], grp[32], job[33]; uint64_t generation; signed char v; unsigned ifindex; int64_t expires; } *mv;
     size_t mv_n, mv_cap;
 };
 
@@ -384,21 +386,44 @@ static void plug_hello(struct supd *s, struct helper *h, const struct evline *e)
  * помощника (out_owned_by): чужим выходом помощник распоряжаться не вправе. */
 static void ev_awg(struct supd *s, struct helper *h, const struct evline *e) {
     const char *name = evline_str(e, "out");
-    if (!name || !s->d->have) return;
+    if (!h->hello || h->gone || h->restart || h->rejected || !name || !s->d->have) return;
     const struct output *o = out_by_name(s->d->sp, name);
     if (!o || !out_owned_by(o, NULL, h->name)) {
         fprintf(stderr, LOG_SW "%s %s просит перенастроить %s — это не член его группы\n", h->cmd, h->name, name);
         return;
     }
+    for (size_t i=0;i<s->mv_n;i++) if(s->mv[i].job[0] && !strcmp(s->mv[i].out,name)) return;
     long fresh = 0;
     if (evline_int(e, "fresh", &fresh) && fresh == 1) awg_refresh(s->d->sp, o);
     else awg_revive(s->d->sp, o, o->device, NULL, 0);
     if (s->d->watch) watchd_helper_changed(s->d->watch);
 }
 
+/* Отозвать допуск и разбудить сторожа, даже если его обычный интервал больше TTL. */
+static void verdict_timer(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)l;
+    struct supd *s = arg;
+    int changed = 0;
+    int64_t now = loop_now_ms(), next = 0;
+    for (size_t i = 0; i < s->mv_n; ++i) {
+        struct mverdict *m = &s->mv[i];
+        if (m->v != 1 || !m->expires) continue;
+        if (m->expires <= now) {
+            m->v = 0;
+            changed = 1;
+        } else if (!next || next > m->expires)
+            next = m->expires;
+    }
+    if (t && next)
+        loop_timer_set(t, next - now);
+    else if (t)
+        loop_timer_stop(t);
+    if (changed && s->d->watch) watchd_helper_changed(s->d->watch);
+}
+
 /* Записать приговор v члену name группы grp; who — кто его вынес (для журнала). Общее у события member
  * помощника и у .so-плагина (host->member_verdict, plugso.c). */
-static void mverdict_set(struct supd *s, const char *grp, const char *who, const char *name, int v) {
+static void mverdict_set(struct supd *s, const char *grp, const char *who, const char *name, int v, unsigned ifindex) {
     struct mverdict *m = NULL;
     for (size_t i = 0; i < s->mv_n; i++)
         if (!strcmp(s->mv[i].out, name)) m = &s->mv[i];
@@ -414,10 +439,16 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
         m = &s->mv[s->mv_n++];
         snprintf(m->out, sizeof(m->out), "%s", name);
         snprintf(m->grp, sizeof(m->grp), "%s", grp);
-        m->v = -1;
+        m->v = -1; m->job[0]=0; m->generation=0;
     }
-    if (m->v == (signed char)v) return;
+    if(m->job[0])return; /* ignore delayed health from before switch */
+    const struct output *o = out_by_name(s->d->sp, name);
+    m->ifindex = ifindex;
+    m->expires = o && o->verdict_ttl && v == 1 ? loop_now_ms() + 1000LL * o->verdict_ttl : 0;
+    int changed = m->v != (signed char)v;
     m->v = (signed char)v;
+    if (m->expires && s->verdict_tm) verdict_timer(s->l, s->verdict_tm, s);
+    if (!changed) return;
     if (v == 0) fprintf(stderr, "steer[info] supervise: %s: член %s не отвечает — увожу группу с него\n",
                         who, name);
     if (s->d->watch) watchd_helper_changed(s->d->watch);
@@ -430,12 +461,16 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
 static void ev_member(struct supd *s, struct helper *h, const struct evline *e) {
     const char *name = evline_str(e, "out");
     long v;
-    if (!name || !evline_int(e, "ok", &v) || v < -1 || v > 1 || !s->d->have) return;
+    if (!h->hello || h->gone || h->restart || h->rejected || !name || !evline_int(e, "ok", &v) || v < -1 || v > 1 || !s->d->have) return;
     const struct output *o = out_by_name(s->d->sp, name);
     if (!o || !out_owned_by(o, NULL, h->name)) return;
     char who[96];
     snprintf(who, sizeof who, "%s %s", h->cmd, h->name);
-    mverdict_set(s, h->name, who, name, (int)v);
+    long idx = 0;
+    if (o->verdict_ttl && v == 1 &&
+        (!evline_int(e, "ifindex", &idx) || idx <= 0 || (unsigned long)idx != if_nametoindex(o->device)))
+        v = 0;
+    mverdict_set(s, h->name, who, name, (int)v, (unsigned)idx);
 }
 
 static void mv_drop_group(struct supd *s, const char *grp) {
@@ -447,9 +482,16 @@ static void mv_drop_group(struct supd *s, const char *grp) {
 
 int supd_member_verdict(const struct steerd *d, const char *out) {
     const struct supd *s = d ? d->sup : NULL;
+    const struct output *o = d && d->have && out ? out_by_name(d->sp, out) : NULL;
+    unsigned ttl = o ? o->verdict_ttl : 0;
     for (size_t i = 0; s && out && i < s->mv_n; i++)
-        if (!strcmp(s->mv[i].out, out)) return s->mv[i].v;
-    return -1;
+        if (!strcmp(s->mv[i].out, out)) {
+            if (!ttl) return s->mv[i].v;
+            return s->mv[i].v == 1 && loop_now_ms() < s->mv[i].expires && s->mv[i].ifindex &&
+                   s->mv[i].ifindex == if_nametoindex(o->device) && o->owner_plugin &&
+                   supd_owner(d, o->owner_plugin, s->mv[i].grp);
+        }
+    return ttl ? 0 : -1;
 }
 
 static int active_digit(char c) { return c >= '0' && c <= '9'; }
@@ -652,39 +694,145 @@ void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
 }
 #endif
 
+/* Binary phase messages are accepted only from a duplex owner. A dedicated
+ * reply FD prevents a late netlink ACK from reaching another job or generation. */
+static unsigned gate_op(struct supd *s, struct helper *h, const struct og_request *q, int lease, struct og_ack *info) {
+    struct steerd *d = s->d;
+    if (strcmp(h->plugin, "warpbox") || !og_valid(q) || !d->owner_gate || s->stopping || !d->have ||
+        !og_held(lease, h->pid) || supd_owner(d, h->plugin, h->name) != h)
+        return OG_DENIED;
+    const struct output *grp = out_by_name(d->sp, h->name), *o = out_by_name(d->sp, q->member);
+    if (!grp || !grp->owner_kind || strcmp(grp->owner_kind, "warp") || !o || o == grp ||
+        !out_owned_by(o, h->plugin, h->name) || !helper_matches(d->sp, grp, h))
+        return OG_STALE;
+    struct mverdict *m = NULL;
+    for (size_t i = 0; i < s->mv_n; i++)
+        if (!strcmp(s->mv[i].out, q->member))
+            m = &s->mv[i];
+    if (q->op != OG_INFO && q->op != OG_CHECK && q->op != OG_HOLD &&
+        (!m || strcmp(m->job, q->job) || m->generation != q->generation))
+        return OG_DENIED;
+    if (q->op == OG_HOLD && m && *m->job)
+        return OG_BUSY;
+    /* Unfreeze never admits the member. It is safe across a pure reorder: the
+     * helper identity, private channel and outstanding job still must match. */
+    if (q->op == OG_RELEASE) {
+        m->job[0] = 0;
+        return OG_OK;
+    }
+    int rc = d->owner_gate(d->owner_gate_arg, grp, q->op == OG_INFO ? NULL : q->rev, lease,
+                           q->op == OG_INFO ? info->rev : NULL, &info->in_use);
+    if (rc != OG_OK)
+        return rc;
+    if (q->op == OG_HOLD) {
+        mverdict_set(s, h->name, "owner", q->member, 0, 0);
+        for (size_t i = 0; i < s->mv_n; i++)
+            if (!strcmp(s->mv[i].out, q->member)) {
+                strcpy(s->mv[i].job, q->job);
+                s->mv[i].generation = q->generation;
+                return OG_OK;
+            }
+        return OG_IO;
+    }
+    if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
+        if (strcmp(out_kind_name(o), "awg"))
+            return OG_DENIED;
+        return (q->op == OG_REFRESH ? awg_refresh(d->sp, o) : awg_refresh_staged(d->sp, o)) ? OG_IO : OG_OK;
+    }
+    return OG_OK;
+}
+static ssize_t owner_packet(struct supd *s, struct helper *h, char *buf,
+                            size_t cap, int *handled) {
+  struct iovec iov = {buf, cap};
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(2 * sizeof(int))];
+  } c;
+  struct msghdr m = {.msg_iov = &iov,
+                     .msg_iovlen = 1,
+                     .msg_control = c.buf,
+                     .msg_controllen = sizeof c.buf};
+  ssize_t n = recvmsg(h->evfd, &m, MSG_CMSG_CLOEXEC);
+  if (n <= 0)
+    return n;
+  int rights[2], nr = 0;
+  for (struct cmsghdr *p = CMSG_FIRSTHDR(&m); p; p = CMSG_NXTHDR(&m, p)) {
+    if (p->cmsg_level != SOL_SOCKET || p->cmsg_type != SCM_RIGHTS)
+      continue;
+    size_t k = (p->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < k; i++) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(p) + i * sizeof fd, sizeof fd);
+      if (nr < 2)
+        rights[nr++] = fd;
+      else
+        close(fd);
+    }
+  }
+  if (nr || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    *handled = 1;
+    if (nr == 2 && n == sizeof(struct og_request) &&
+        !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      struct og_request q;
+      memcpy(&q, buf, sizeof q);
+      int type = 0;
+      socklen_t len = sizeof type;
+      if (!getsockopt(rights[0], SOL_SOCKET, SO_TYPE, &type, &len) &&
+          type == SOCK_SEQPACKET) {
+          struct og_ack a = {.magic = OG_MAGIC, .generation = q.generation};
+          a.result = gate_op(s, h, &q, rights[1], &a);
+          memcpy(a.job, q.job, sizeof a.job);
+          send(rights[0], &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
+      }
+    }
+    while (nr)
+      close(rights[--nr]);
+  }
+  return n;
+}
 /* Дочитать трубу помощника. 1 — открыта, 0 — конец (закрыта здесь же). */
 static int ev_drain(struct supd *s, struct helper *h) {
-    for (;;) {
-        size_t room = sizeof(h->evbuf) - 1 - h->evlen;
-        ssize_t m = read(h->evfd, h->evbuf + h->evlen, room);
-        if (m < 0 && errno == EINTR) continue;
-        if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
-        if (m <= 0) {
-            loop_fd_del(s->l, h->evfd);
-            close(h->evfd);
-            h->evfd = -1;
-            h->evlen = 0;
-            return 0;
-        }
-        h->evlen += (size_t)m;
-        h->evbuf[h->evlen] = '\0';
-        char *p = h->evbuf, *nl;
-        while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
-            size_t len = (size_t)(nl - p);
-            *nl = '\0';
-            /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
-             * хвост слишком длинной строки как самостоятельное событие. */
-            if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
-                ev_line(s, h, p, len);
-            h->ev_discard = 0;
-            p = nl + 1;
-        }
-        size_t rest = h->evlen - (size_t)(p - h->evbuf);
-        if (rest >= EVLINE_LINE_MAX) h->ev_discard = 1;
-        if (h->ev_discard) rest = 0;
-        else memmove(h->evbuf, p, rest);
-        h->evlen = rest;
+  for (;;) {
+    size_t room = sizeof(h->evbuf) - 1 - h->evlen;
+    int handled = 0;
+    ssize_t m = h->owner_run[0]
+                    ? owner_packet(s, h, h->evbuf + h->evlen, room, &handled)
+                    : read(h->evfd, h->evbuf + h->evlen, room);
+    if (handled)
+      continue;
+    if (m < 0 && errno == EINTR)
+      continue;
+    if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+      return 1;
+    if (m <= 0) {
+      loop_fd_del(s->l, h->evfd);
+      close(h->evfd);
+      h->evfd = -1;
+      h->evlen = 0;
+      return 0;
     }
+    h->evlen += (size_t)m;
+    h->evbuf[h->evlen] = '\0';
+    char *p = h->evbuf, *nl;
+    while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
+      size_t len = (size_t)(nl - p);
+      *nl = '\0';
+      /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
+       * хвост слишком длинной строки как самостоятельное событие. */
+      if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
+        ev_line(s, h, p, len);
+      h->ev_discard = 0;
+      p = nl + 1;
+    }
+    size_t rest = h->evlen - (size_t)(p - h->evbuf);
+    if (rest >= EVLINE_LINE_MAX)
+      h->ev_discard = 1;
+    if (h->ev_discard)
+      rest = 0;
+    else
+      memmove(h->evbuf, p, rest);
+    h->evlen = rest;
+  }
 }
 
 static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {
@@ -1533,7 +1681,14 @@ static int start_one(struct helper *h, void *arg) {
         h->hello = h->rejected = 0;
         h->mver[0] = '\0';
         int p[2];
-        if (pipe2(p, O_CLOEXEC) != 0) return -1;
+        const struct plugin *pl = h->plugin[0] ? plugin_find(h->plugin) : NULL;
+        int duplex = 0;
+        for (size_t i = 0; pl && i < pl->cmd_n; i++)
+            duplex |= pl->cmd[i].ctl_context;
+        static unsigned long long seq;
+        if (duplex)
+            snprintf(h->owner_run, sizeof h->owner_run, "%ld:%llu:%llu", (long)getpid(), proc_start(getpid()), ++seq);
+        if (duplex ? socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, p) : pipe2(p, O_CLOEXEC)) return -1;
         char prog[PATH_MAX + 32];
         const char **av = helper_argv(h, s->exe, s->self, s->seam, s->d->spec_path, prog, sizeof(prog));
         if (!av) { close(p[0]); close(p[1]); return -1; }
@@ -1550,6 +1705,7 @@ static int start_one(struct helper *h, void *arg) {
             /* Программа плагина — своё окружение (steer-api.md, 1.2): версии, id, каталоги; env манифеста после. */
             if (h->plugin[0] && plugin_find(h->plugin)) plugin_env_set(plugin_find(h->plugin), NULL);
             helper_putenv(h);
+            if (duplex) setenv("STEER_OWNER_RUN",h->owner_run,1);
             execv(path, (char *const *)av);
             _exit(127);
         }
@@ -1718,7 +1874,11 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     snprintf(s->exe, sizeof(s->exe), "%s", s->seam ? seam : s->self);
     s->tm = loop_timer_new(s->l, supd_timer, s);
     s->ad_tm = loop_timer_new(s->l, ad_timer, s);
-    if (!s->tm || !s->ad_tm) { free(s); return NULL; }
+    s->verdict_tm = loop_timer_new(s->l, verdict_timer, s);
+    if (!s->tm || !s->ad_tm || !s->verdict_tm) {
+        free(s);
+        return NULL;
+    }
     s->me = getpid();
     snprintf(s->tag, sizeof(s->tag), "STEER_SUPD=%d:%llu:%s", (int)s->me,
              proc_start(s->me), steer_state_dir());
@@ -1805,6 +1965,7 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
 static void supd_stop_impl(struct supd *s, int keep_dnsd) {
     if (!s || s->stopping) return;
     s->stopping = 1;
+    loop_timer_stop(s->verdict_tm);
     loop_timer_stop(s->tm);
     loop_timer_stop(s->ad_tm);
     s->ad_ph = 0;
@@ -1849,6 +2010,17 @@ static void supd_stop_impl(struct supd *s, int keep_dnsd) {
 
 void supd_stop(struct supd *s) { supd_stop_impl(s, 0); }
 void supd_stop_keep_dnsd(struct supd *s) { supd_stop_impl(s, 1); }
+
+const struct helper *supd_owner(const struct steerd *d, const char *id, const char *out) {
+    const struct supd *s = d->sup;
+    for (size_t i = 0; s && i < s->set.n; ++i) {
+        const struct helper *h = &s->set.h[i];
+        if (h->hello && !h->rejected && !h->gone && !h->restart && h->pid > 0 && h->evfd >= 0 && !h->table &&
+            !h->service && !strcmp(h->plugin, id) && !strcmp(h->name, out))
+            return h;
+    }
+    return NULL;
+}
 
 const struct helper_state *helper_state_of(const struct steerd *d, const char *out) {
     const struct supd *s = d ? d->sup : NULL;
@@ -2039,5 +2211,5 @@ void supd_member_set(struct supd *s, const char *grp, const char *out, int v) {
     if (!s || !s->d->have || !out_by_name(s->d->sp, out)) return;
     char who[96];
     snprintf(who, sizeof who, "plugin %s", grp);
-    mverdict_set(s, grp, who, out, v);
+    mverdict_set(s, grp, who, out, v, 0);
 }

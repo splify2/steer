@@ -655,7 +655,7 @@ size_t awg_build_set(uint8_t *buf, size_t cap, uint16_t famid, int famver, int i
 
 /* ---- разговор с ядром -------------------------------------------------------------- */
 
-static uint32_t g_seq;
+static _Thread_local uint32_t g_seq;
 
 static int nl_open(int proto) {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
@@ -979,10 +979,11 @@ static int addr_msg(int add, const struct awg_prefix *p, int index) {
  * без адреса. Сообщениями rtnetlink, а не запуском `ip`: настройку туннеля делает и починка
  * сторожа, а сторож в демоне работает без процессов на проход (docs/architecture.md, «4а») —
  * и сама настройка ядру уже идёт по netlink, так что адрес здесь ничем не особенный. */
-static void addrs_sync(const char *dev, const struct awg_conf *c) {
+static int addrs_sync(const char *dev, const struct awg_conf *c) {
     struct awg_prefix have[32];
     size_t have_n = 0;
     struct ifaddrs *ifa0 = NULL;
+    int bad = 0;
     if (getifaddrs(&ifa0) == 0) {
         for (struct ifaddrs *i = ifa0; i && have_n < 32; i = i->ifa_next) {
             if (!i->ifa_addr || strcmp(i->ifa_name, dev)) continue;
@@ -999,9 +1000,9 @@ static void addrs_sync(const char *dev, const struct awg_conf *c) {
             have[have_n++] = p;
         }
         freeifaddrs(ifa0);
-    }
+    } else bad=1;
     int index = 0;
-    if (awg_dev_link_query(dev, NULL, 0, &index) != 0) return;
+    if (awg_dev_link_query(dev, NULL, 0, &index) != 0) return -1;
     int kept[32] = {0};
     for (size_t k = 0; k < c->addr_n; k++) {
         const struct awg_prefix *w = &c->addr[k];
@@ -1012,13 +1013,15 @@ static void addrs_sync(const char *dev, const struct awg_conf *c) {
         if (found) continue;
         int e = addr_msg(1, w, index);
         if (e && e != EEXIST) {
+            bad=1;
             char want[64];
             prefix_str(w, want, sizeof want);
             fprintf(stderr, LOG_W "%s: адрес %s не встал: %s\n", dev, want, strerror(e));
         }
     }
     for (size_t h = 0; h < have_n; h++)
-        if (!kept[h]) addr_msg(0, &have[h], index);
+        if (!kept[h] && addr_msg(0, &have[h], index)) bad=1;
+    return bad?-1:0;
 }
 
 /* ---- разрешение Endpoint --------------------------------------------------------------- */
@@ -1148,7 +1151,7 @@ void awg_dev_state_drop(const char *dev) {
 /* ---- настройка устройства ------------------------------------------------------------ */
 
 /* Поднять и настроить устройство dev по файлу conf_path (awg.h, awg_dev_configure). */
-int awg_dev_configure(const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
+static int dev_configure(int *probe_created,const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
                       const char *via, int loud, int fresh, const struct kind_name *names, size_t nn) {
     static struct awg_conf c;         /* ~20 КБ — не на стек телефона */
     struct awg_secrets s;
@@ -1198,6 +1201,7 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
     char live_kind[32] = "";
     int index = 0;
     int lq = awg_dev_link_query(dev, live_kind, sizeof live_kind, &index);
+    if (probe_created && lq == 0) goto out; /* Never adopt an existing device for a probe. */
     if (lq == 0 && !awg_dev_ours(live_kind)) {
         fprintf(stderr, LOG_W "выход %s: устройство %s уже есть, и это не туннель ядра steer "
                         "(вид «%s») — не трогаю\n", who, dev, live_kind[0] ? live_kind : "?");
@@ -1257,6 +1261,7 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
             goto out;
         }
         created = 1;
+        if(probe_created)*probe_created=1;
         if (awg_dev_link_query(dev, NULL, 0, &index) != 0) goto out;
     }
 
@@ -1297,7 +1302,8 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
     }
     e = link_set_up(index, mtu);
     if (e) fprintf(stderr, LOG_W "выход %s: %s не поднялось: %s\n", who, dev, strerror(e));
-    addrs_sync(dev, &c);
+    int addr_error=addrs_sync(dev, &c);
+    if (fresh && (e || addr_error)) goto out;
     sig_write(dev, &now);
     if (loud)
         fprintf(stderr, LOG_I "выход %s: %s %s (%s%s)\n", who, dev,
@@ -1309,6 +1315,10 @@ out:
     awg_secrets_wipe(&s);
     awg_conf_free(&c);
     return rc;
+}
+
+int awg_dev_configure(const char *who,const char *dev,const char *conf,uint32_t mark,const char *via,int loud,int fresh,const struct kind_name *names,size_t nn){
+    return dev_configure(NULL,who,dev,conf,mark,via,loud,fresh,names,nn);
 }
 
 /* ---- устройства подбора (steer-warpbox) -----------------------------------------------------
@@ -1365,10 +1375,10 @@ static int route_default(int index) {
 
 int awg_scan_up(const char *dev, const char *conf, uint32_t fwmark, const char *over, int ns,
                 char *err, size_t en) {
-    if (awg_dev_configure(dev, dev, conf, fwmark, over, 0, 0, NULL, 0) != 0) {
+    int made=0;
+    if (dev_configure(&made, dev, dev, conf, fwmark, over, 0, 0, NULL, 0) != 0) {
         snprintf(err, en, "устройство подбора %s не поднялось (журнал выше)", dev);
-        awg_dev_link_delete(dev);
-        awg_dev_state_drop(dev);
+        if(made){awg_dev_link_delete(dev);awg_dev_state_drop(dev);}
         return -1;
     }
     if (ns < 0) return 0;
@@ -1421,7 +1431,7 @@ int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *
     int old = -1;
     if (ns >= 0 && ns_enter(ns, &old) != 0) return -1;
     char kind[32] = "";
-    static struct awg_live L;
+    static _Thread_local struct awg_live L;
     int rc = awg_dev_link_query(dev, kind, sizeof kind, NULL) == 0 && awg_dev_ours(kind) && awg_dev_live_read(dev, kind, &L) == 0
              ? 0 : -1;
     if (ns >= 0) ns_leave(old);

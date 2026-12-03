@@ -408,7 +408,7 @@ static int apply_routing_one(const struct output *o) {
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
      * выбирал. У выхода с одним устройством и у пула v1 `failed` — прошлый приговор пробы, и
      * apply по-прежнему привязывает устройство: судить его может только новая проба. */
-    if (o->failed && group_named(out_group(o))) {
+    if (o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
         return fo_fail_apply(o);
     }
     char table[16];
@@ -952,6 +952,11 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
     kind_sig_mix(&h, kn, strlen(kn));
     kind_sig_mix(&h, &o->mark, sizeof(o->mark));
     kind_sig_mix(&h, &o->table, sizeof(o->table));
+    if (o->verdict_ttl) {
+        kind_sig_mix(&h,&o->verdict_ttl,sizeof(o->verdict_ttl));
+        const struct output *owner = o->owner_out ? out_by_name(sp,o->owner_out) : NULL;
+        if(owner && owner->owner_keys) kind_sig_mix(&h,owner->owner_keys,strlen(owner->owner_keys));
+    }
     int of = (int)o->on_fail;
     kind_sig_mix(&h, &of, sizeof(of));
     size_t mn = out_members_n(sp, o);

@@ -41,6 +41,9 @@ struct steerd_sub {
 };
 
 struct steerd {
+    /* ctl owns the applied revision and the short-lived apply exclusion. */
+    int (*owner_gate)(void *, const struct output *, const char *, int, char *, int *);
+    void *owner_gate_arg;
     struct loop *loop;
     const char *spec_path;
     const char *state_dir;           /* NULL — путь платформы */
@@ -54,6 +57,7 @@ struct steerd {
     char err[1024];
     char err_code[64];               /* слово отказа (docs/errors.md) и его подстановки — рядом с err; пусто — слова нет */
     char err_args[768];
+    uint64_t next_revision;
     char fp[17];                     /* отпечаток файла спеки: FNV-1a 64, шестнадцатерично */
     /* Рабочая копия спеки для ответа status: outputs_adopt_active переписывает устройство
      * выхода по выбору сторожа, и делать это с самой спекой значило бы однажды не вернуть
@@ -85,6 +89,7 @@ int steerd_init(struct steerd *d, struct loop *l, const char *spec_path, const c
  * пара остаётся (демон продолжает отвечать по последней годной спеке), текст отказа — в
  * d->err, -1. Самая первая неудача (при старте) оставляет have=0. */
 int steerd_load(struct steerd *d);
+void steerd_spec_fp(const char *path, char out[17]);
 
 /* Подписчики. */
 void steerd_sub_add(struct steerd *d, struct steerd_sub *s);

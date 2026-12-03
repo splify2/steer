@@ -20,40 +20,52 @@
         "latency",
         "order"
       ],
-      "description": "Как выбирается туннель: latency — самый быстрый, order — по порядку.",
-      "x-when": {
-        "latency": [
-          "tolerance",
-          "interval",
-          "url",
-          "idle_timeout"
-        ]
-      }
+      "description": "Как выбирается туннель: latency — самый быстрый, order — по порядку."
     },
     "tolerance": {
       "type": "integer",
       "minimum": 0,
       "maximum": 60000,
-      "description": "Допуск смены туннеля, мс."
+      "description": "Допуск смены туннеля, мс.",
+      "x-when": {
+        "pick": [
+          "latency"
+        ]
+      }
     },
     "interval": {
       "type": "integer",
       "minimum": 5,
       "maximum": 86400,
-      "description": "Интервал замера, секунды (умолчание 600)."
+      "description": "Интервал замера, секунды (умолчание 600).",
+      "x-when": {
+        "pick": [
+          "latency"
+        ]
+      }
     },
     "url": {
       "type": "string",
       "minLength": 1,
       "pattern": "^https?://",
       "description": "Адрес проверки http:// или https://.",
-      "x-example": "http://cp.cloudflare.com/generate_204"
+      "x-example": "http://cp.cloudflare.com/generate_204",
+      "x-when": {
+        "pick": [
+          "latency"
+        ]
+      }
     },
     "idle_timeout": {
       "type": "integer",
       "minimum": 0,
       "maximum": 86400,
-      "description": "Сколько секунд без трафика замер не делается; 0 — мерить всегда."
+      "description": "Сколько секунд без трафика замер не делается; 0 — мерить всегда.",
+      "x-when": {
+        "pick": [
+          "latency"
+        ]
+      }
     },
     "countries": {
       "type": [
@@ -89,6 +101,81 @@
       "x-example": [
         "RU"
       ]
+    },
+    "source": {
+      "enum": [
+        "managed"
+      ],
+      "description": "Владелец регистрации. Импорт требует отдельной возможности."
+    },
+    "member_order": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 255
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-example": [
+        1
+      ],
+      "description": "Приоритет order: точная перестановка слотов 1..count."
+    },
+    "geo_policy": {
+      "enum": [
+        "candidate_only",
+        "enforce"
+      ],
+      "description": "Фильтр кандидатов или проверка фактического выхода."
+    },
+    "optimization": {
+      "type": "boolean",
+      "description": "Искать лучшую точку для работающего туннеля."
+    },
+    "repair": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "legacy",
+            "off",
+            "scheduled"
+          ],
+          "x-example": "off"
+        },
+        "delay_s": {
+          "type": "integer",
+          "enum": [
+            1800,
+            3600,
+            10800
+          ]
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "rotate_from": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            3,
+            null
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "additionalProperties": false,
+      "description": "Автоматический ремонт существующей точки. Без поля — legacy.",
+      "x-example": {
+        "mode": "off"
+      }
     }
   },
   "additionalProperties": false

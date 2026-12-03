@@ -42,6 +42,8 @@
 #include "wbns.h"
 #include "wbping.h"
 #include "wbscan.h"
+#include "wbpolicy.h"
+#include "wbcandidate.h"
 
 #define WB_RAND 10
 #define WB_PAR 16
@@ -119,7 +121,7 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
         int up[WB_PAR] = { 0 };
         char dev[WB_PAR][16];
         for (size_t k = 0; k < m; k++) {
-            snprintf(dev[k], sizeof(dev[k]), "wbp%zu", k);
+            snprintf(dev[k], sizeof(dev[k]), "wp%06x%02x", (unsigned)getpid()&0xffffff, (unsigned)k);
             up[k] = dev_up(s, dev[k], ips[b + k], ports[b + k], 0, 5) == 0;
             made_total += (size_t)up[k];
             ok[b + k] = 0;
@@ -217,7 +219,7 @@ static void trace_field(const char *body, const char *key, char *dst, size_t n) 
     for (const char *l = body; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
         if (!strncmp(l, key, kl) && l[kl] == '=') {
             size_t v = strcspn(l + kl + 1, "\r\n");
-            snprintf(dst, n, "%.*s", (int)v, l + kl + 1);
+            if (v<n) { memcpy(dst,l+kl+1,v); dst[v]=0; }
             return;
         }
 }
@@ -233,36 +235,45 @@ static int trace_via(const struct wb_route *rt, struct wb_pt *p) {
         char w[16];
         trace_field(r.body, "colo", p->colo, sizeof(p->colo));
         trace_field(r.body, "loc", p->seen, sizeof(p->seen));
+        wb_cc_normalize(p->seen);
         trace_field(r.body, "warp", w, sizeof(w));
         p->warp = !strcmp(w, "on") || !strcmp(w, "plus");
-        ok = p->colo[0] != '\0';
+        p->warp_known = p->warp || !strcmp(w, "off");
+        /* Candidate scoring needs a colo. A live trace still supplies independent
+         * evidence about the exit country if the colo is missing. */
+        ok = rt || p->colo[0];
     }
     wb_resp_free(&r);
     return ok ? 0 : -1;
 }
 
-int wb_trace_dev(const char *dev, struct wb_pt *p) {
-    struct wb_route rt = { .dev = dev };
-    return trace_via(&rt, p);
-}
+
 
 /* Город и страна колонии — speed.cloudflare.com/meta; адрес разрешается в пространстве роутера. */
-static void meta_via(const char *addr, struct wb_pt *p) {
-    if (!addr[0]) return;
+static void meta_via(const struct wb_route *rt, const char *addr, struct wb_pt *p) {
+    if (addr && !addr[0]) return;
     struct wb_req q = { .host = "speed.cloudflare.com", .addr = addr, .method = "GET", .path = "/meta",
                         .headers = "Referer: https://speed.cloudflare.com\r\nUser-Agent: Mozilla/5.0\r\n",
                         .timeout_ms = 8000 };
     struct wb_resp r;
     char why[256];
-    if (wb_https(&q, NULL, &r, why, sizeof(why)) != 0) return;
+    if (wb_https(&q, rt, &r, why, sizeof(why)) != 0) return;
     if (r.status == 200 && r.body) {
         char colo[8] = "";
         if (wb_json_get(r.body, "colo.iata", colo, sizeof(colo)) == 0 && strlen(colo) == 3 && !strcmp(colo, p->colo)) {
-            wb_json_get(r.body, "colo.cca2", p->cc, sizeof(p->cc));
+            if (wb_json_get(r.body, "colo.cca2", p->cc, sizeof(p->cc))) p->cc[0] = 0;
+            wb_cc_normalize(p->cc);
             wb_json_get(r.body, "colo.city", p->city, sizeof(p->city));
         }
     }
     wb_resp_free(&r);
+}
+
+int wb_trace_dev(const char *dev, struct wb_pt *p) {
+    struct wb_route rt = {.dev = dev};
+    if (!dev || !*dev || trace_via(&rt, p)) return -1;
+    meta_via(&rt, NULL, p);
+    return 0;
 }
 
 static int cc_in(const char *c, const char (*l)[3], size_t n) {
@@ -343,7 +354,7 @@ enum { J_OK = 0, J_SILENT, J_TORN, J_NOTLS };
 
 /* Приговор точке ip:port на устройстве dev (рукопожатие уже есть — link_try): эхо, trace, meta. p —
  * итог (loss, rtt, колония, страны). */
-static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, struct wb_pt *p) {
+static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
     struct wb_ping pg = { 0 };
     int old, pr = -1, tr = -1;
     if (wb_ns_enter(s->ns, &old) == 0) {
@@ -351,7 +362,10 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
         if (pr == 0 && pg.got == 0) pr = wb_ping_burst("8.8.8.8", 10, 200, 2000, &pg);
         if (pr == 0 && pg.got && !pg.torn) {
             tr = trace_via(NULL, p);
-            if (tr == 0) meta_via(meta_addr, p);
+            if (tr == 0) {
+                struct wb_route inner = {.dev = dev};
+                meta_via(&inner, NULL, p);
+            }
         }
         wb_ns_leave(old);
     }
@@ -365,7 +379,7 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
 
 /* Точка, которая уже стоит в туннеле (s->also_ip), — той же мерой, что кандидаты: смена на ходу
  * сравнивает их на равных (wbmain.c, «самая быстрая точка»). */
-static void judge_also(struct wb_scan *s, const char *dev, const char *meta_addr) {
+static void judge_also(struct wb_scan *s, const char *dev) {
     struct wb_pt *p = &s->also;
     memset(p, 0, sizeof(*p));
     snprintf(p->ip, sizeof(p->ip), "%s", s->also_ip);
@@ -375,7 +389,7 @@ static void judge_also(struct wb_scan *s, const char *dev, const char *meta_addr
         LOG("текущая точка %s:%u — рукопожатия нет\n", s->also_ip, s->also_port);
         return;
     }
-    int j = judge(s, dev, meta_addr, p);
+    int j = judge(s, dev, p);
     if (j == J_OK) {
         s->also_ok = 1;
         LOG("текущая точка %s:%u — потери %d%%, %d мс, колония %s\n", p->ip, p->port, p->loss, p->rtt, p->colo);
@@ -443,16 +457,8 @@ int wb_scan_run(struct wb_scan *s) {
     for (int pass = 1; pass >= 0; pass--)
         for (size_t i = 0; i < cn; i++) if (alive[i] == pass) order[order_n++] = i;
 
-    const char *dev = "wbv0";
-    char meta_addr[64] = "";
-    {
-        struct addrinfo h = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *r = NULL;
-        if (getaddrinfo("speed.cloudflare.com", "443", &h, &r) == 0 && r) {
-            inet_ntop(AF_INET, &((struct sockaddr_in *)r->ai_addr)->sin_addr, meta_addr, sizeof(meta_addr));
-            freeaddrinfo(r);
-        }
-    }
-    if (s->also_ip && s->also_ip[0]) judge_also(s, dev, meta_addr);
+    char dev[16];snprintf(dev,sizeof dev,"wv%06x",(unsigned)getpid()&0xffffff);
+    if (s->also_ip && s->also_ip[0]) judge_also(s, dev);
     size_t good = 0;
     int altleft = 2;
     /* Хватит, когда набралось want хороших — или want + 2 годных любого класса: если все колонии
@@ -466,7 +472,7 @@ int wb_scan_run(struct wb_scan *s) {
         struct wb_pt p;
         memset(&p, 0, sizeof(p));
         snprintf(p.ip, sizeof(p.ip), "%s", ip);
-        p.port = p0;
+        p.port = p0; p.loss=p.rtt=-1;
         int lr = link_try(s, dev, ip, p0);
         if (lr < 0) break;                       /* устройство не создаётся — дальше то же */
         if (lr > 0) {
@@ -476,14 +482,14 @@ int wb_scan_run(struct wb_scan *s) {
                 for (size_t k = 0; k < pn && !alt; k++)
                     if (ports[k] != p0 && link_try(s, dev, ip, ports[k]) == 0) alt = ports[k];
             }
-            if (!alt) { LOG("%s:%u — рукопожатия нет\n", ip, p0); continue; }
+            if (!alt) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — рукопожатия нет\n", ip, p0); continue; }
             LOG("%s:%u — рукопожатия нет, через порт %u есть\n", ip, p0, alt);
             p.port = alt;
         }
-        int j = judge(s, dev, meta_addr, &p);
-        if (j == J_SILENT) { LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
+        int j = judge(s, dev, &p);
+        if (j == J_SILENT) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
         if (j == J_TORN) {
-            s->torn++;
+            s->torn++;if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE);
             LOG("%s:%u — трафик пошёл и оборвался: так DPI рвёт туннель\n", ip, p.port);
             if (s->torn >= WB_TORN_GIVEUP && !s->out_n) break;
             continue;
@@ -498,7 +504,12 @@ int wb_scan_run(struct wb_scan *s) {
         LOG("%s:%u — потери %d%%, %d мс, колония %s%s%s%s, сайты видят %s%s\n", ip, p.port, p.loss, p.rtt,
             p.colo, p.city[0] ? " (" : "", p.city, p.city[0] ? ")" : "", p.seen[0] ? p.seen : "?",
             p.warp ? "" : ", а WARP выключен (warp=off)");
-        if (!country_ok(s, &p)) { s->rufilt++; continue; }
+        if (!p.warp_known || !p.warp) {
+            if (s->diagnostic)
+                s->diagnostic(s->arg, &p, WB_BAD_HTTPS);
+            continue;
+        }
+        if (!country_ok(s, &p)) { s->rufilt++; if(s->diagnostic)s->diagnostic(s->arg,&p,WB_REJECTED); continue; }
         p.cls = busy_colo(s, p.colo) ? WB_SAME : WB_GOOD;
         out_add(s, &p);
         if (p.cls == WB_GOOD) good++;

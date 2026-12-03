@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,16 +39,18 @@
 #include "quic.h"
 #include "scrypto.h"
 #include "wbmq.h"
+#include "wbns.h"
 #include "wbx509.h"
+#include <net/route.h>
 
 #define MQ_SNI   "consumer-masque.cloudflareclient.com"
 #define MQ_AUTH  "cloudflareaccess.com"
 #define MQ_PROTO "cf-connect-ip"
 
-static long mono_ms(void) {
+static int64_t mono_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000L;
 }
 
 /* ---- целые QUIC (RFC 9000, 16) ---------------------------------------------------------------- */
@@ -389,7 +392,7 @@ static uint16_t csum16(const uint8_t *p, size_t n) {
     return (uint16_t)~s;
 }
 
-struct probe { long sent_at; int got; uint16_t id; };
+struct probe { int64_t sent_at; int got; uint16_t id; };
 
 static void probe_ip(void *u, const uint8_t *p, size_t n) {
     struct probe *pr = u;
@@ -406,7 +409,7 @@ int wb_mq_probe(const struct wb_mq_cfg *c, int timeout_ms, int *rtt_ms, char *wh
     m.on_ip = probe_ip;
     m.u = &pr;
     if (mq_open(&m, c, why, wn) != 0) return -1;
-    long end = mono_ms() + timeout_ms;
+    int64_t end = mono_ms() + timeout_ms;
     int sent = 0, rc = -1;
     while (mono_ms() < end && m.state >= 0 && !pr.got) {
         if (m.state == 2 && !sent) {
@@ -457,85 +460,127 @@ struct wb_mq {
     pthread_t th;
     pthread_mutex_t mu;
     struct wb_mq_cfg cfg;
-    int ev;                     /* eventfd: остановка и новая точка */
+    int ev; /* eventfd: остановка и новая точка */
     int tun;
-    volatile int stop, retarget, up;
+    struct wb_mq_stats stats;
+    atomic_int stop, retarget;
+    int up;
+    unsigned ifindex;
+    uint64_t ticket;
+    char seen6[64]; /* IPv6 address installed by this worker, never flush the device. */
     char why[160];
     struct mq m;
 };
 
 static int ifreq_sock(int fam) { return socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0); }
 
-/* TUN: создать, MTU, адреса /32 и /128, поднять. */
-static int tun_open(const struct wb_mq_cfg *c, char *why, size_t wn) {
-    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) { snprintf(why, wn, "/dev/net/tun: %s", strerror(errno)); return -1; }
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-    snprintf(ifr.ifr_name, IFNAMSIZ, "%.15s", c->dev);
-    if (ioctl(fd, TUNSETIFF, &ifr) != 0) {
-        snprintf(why, wn, "TUN %s не создан: %s", c->dev, strerror(errno));
-        close(fd);
+/* Update only the router-owned point-to-point addresses. The IPv4 ioctl
+ * replaces the primary address; only the last IPv6 /128 we installed is removed.
+ * Retry/recovery after a partial ioctl must use observed progress, not the old cfg. */
+static int address6(unsigned idx, const char *addr, int add) {
+    struct in6_ifreq req = {.ifr6_ifindex = (int)idx, .ifr6_prefixlen = 128};
+    if (inet_pton(AF_INET6, addr, &req.ifr6_addr) != 1)
         return -1;
-    }
-    int s = ifreq_sock(AF_INET);
-    if (s < 0) { close(fd); return -1; }
-    memset(&ifr, 0, sizeof(ifr));
-    snprintf(ifr.ifr_name, IFNAMSIZ, "%.15s", c->dev);
-    ifr.ifr_mtu = WB_MQ_MTU;
-    ioctl(s, SIOCSIFMTU, &ifr);
-    char a[48];
-    snprintf(a, sizeof(a), "%s", c->v4);
-    a[strcspn(a, "/")] = '\0';
-    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
-    sin->sin_family = AF_INET;
-    if (inet_pton(AF_INET, a, &sin->sin_addr) == 1) {
-        ioctl(s, SIOCSIFADDR, &ifr);
-        inet_pton(AF_INET, "255.255.255.255", &sin->sin_addr);
-        ioctl(s, SIOCSIFNETMASK, &ifr);
-    }
-    memset(&ifr, 0, sizeof(ifr));
-    snprintf(ifr.ifr_name, IFNAMSIZ, "%.15s", c->dev);
-    if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
-        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-        ioctl(s, SIOCSIFFLAGS, &ifr);
-    }
-    int idx = (int)if_nametoindex(c->dev);
+    int s = ifreq_sock(AF_INET6);
+    if (s < 0)
+        return -1;
+    int rc = ioctl(s, add ? SIOCSIFADDR : SIOCDIFADDR, &req);
+    if (rc && errno == (add ? EEXIST : EADDRNOTAVAIL))
+        rc = 0;
     close(s);
-    char a6[64];
-    snprintf(a6, sizeof(a6), "%s", c->v6);
-    a6[strcspn(a6, "/")] = '\0';
-    struct in6_ifreq r6;
-    memset(&r6, 0, sizeof(r6));
-    if (a6[0] && idx > 0 && inet_pton(AF_INET6, a6, &r6.ifr6_addr) == 1 && (s = ifreq_sock(AF_INET6)) >= 0) {
-        r6.ifr6_prefixlen = 128;
-        r6.ifr6_ifindex = idx;
-        ioctl(s, SIOCSIFADDR, &r6);
-        close(s);
-    }
-    return fd;
+    return rc;
 }
-
+static int tun_addresses(struct wb_mq *t, const struct wb_mq_cfg *c) {
+    struct ifreq r = {0};
+    if (ioctl(t->tun, TUNGETIFF, &r) < 0 || strcmp(r.ifr_name, c->dev) || if_nametoindex(r.ifr_name) != t->ifindex)
+        return -1;
+    char ip[48], ip6[64];
+    snprintf(ip, sizeof ip, "%s", c->v4);
+    snprintf(ip6, sizeof ip6, "%s", c->v6);
+    ip[strcspn(ip, "/")] = ip6[strcspn(ip6, "/")] = 0;
+    struct sockaddr_in *v = (void *)&r.ifr_addr;
+    struct in6_addr v6;
+    v->sin_family = AF_INET;
+    if (inet_pton(AF_INET, ip, &v->sin_addr) != 1 || (*ip6 && inet_pton(AF_INET6, ip6, &v6) != 1))
+        return -1;
+    int s = ifreq_sock(AF_INET);
+    if (s < 0)
+        return -1;
+    int rc = ioctl(s, SIOCSIFADDR, &r);
+    v->sin_addr.s_addr = 0xffffffffu;
+    if (!rc)
+        rc = ioctl(s, SIOCSIFNETMASK, &r);
+    close(s);
+    if (rc)
+        return -1;
+    if (strcmp(ip6, t->seen6)) {
+        if (t->seen6[0] && address6(t->ifindex, t->seen6, 0))
+            return -1;
+        t->seen6[0] = 0;
+        if (*ip6 && address6(t->ifindex, ip6, 1))
+            return -1;
+        strcpy(t->seen6, ip6);
+    }
+    return 0;
+}
+static int tun_open(struct wb_mq *t, const struct wb_mq_cfg *c, char *why, size_t wn) {
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        goto bad;
+    struct ifreq r = {0};
+    snprintf(r.ifr_name, IFNAMSIZ, "%.15s", c->dev);
+    r.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
+    if (!*c->dev || strlen(c->dev) >= IFNAMSIZ || ioctl(fd, TUNSETIFF, &r) < 0)
+        goto close_bad;
+    t->tun = fd;
+    t->ifindex = if_nametoindex(c->dev);
+    if (!t->ifindex || tun_addresses(t, c))
+        goto close_bad;
+    int s = ifreq_sock(AF_INET);
+    if (s < 0)
+        goto close_bad;
+    r.ifr_mtu = WB_MQ_MTU;
+    int rc = ioctl(s, SIOCSIFMTU, &r) || ioctl(s, SIOCGIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP;
+    if (!rc)
+        rc = ioctl(s, SIOCSIFFLAGS, &r);
+    close(s);
+    if (!rc)
+        return fd;
+close_bad:
+    close(fd);
+bad:
+    snprintf(why, wn, "TUN не создан или адрес не установлен");
+    return -1;
+}
 static void tun_ip(void *u, const uint8_t *p, size_t n) {
     struct wb_mq *t = u;
-    if (write(t->tun, p, n) < 0) { /* очередь TUN полна — пакет теряется, как на любой линии */ }
+    pthread_mutex_lock(&t->mu);
+    if (!t->retarget && !t->stop && write(t->tun, p, n) == (ssize_t)n)
+        t->stats.rx += n;
+    pthread_mutex_unlock(&t->mu);
 }
-
 static void *mq_thread(void *arg) {
     struct wb_mq *t = arg;
     long delay = 1000;
     uint8_t pkt[2 + 65536];
+    uint64_t addressed = 1;
     while (!t->stop) {
         struct wb_mq_cfg c;
         pthread_mutex_lock(&t->mu);
         c = t->cfg;
+        uint64_t ticket = t->ticket;
         t->retarget = 0;
         pthread_mutex_unlock(&t->mu);
         char why[160] = "";
         t->m.on_ip = tun_ip;
         t->m.u = t;
-        if (mq_open(&t->m, &c, why, sizeof(why)) != 0) {
+        int addr_ok = ticket == addressed || !tun_addresses(t, &c);
+        if (addr_ok)
+            addressed = ticket;
+        else
+            snprintf(why, sizeof why, "адреса TUN не изменены");
+        if (!addr_ok || mq_open(&t->m, &c, why, sizeof(why)) != 0) {
             pthread_mutex_lock(&t->mu);
             snprintf(t->why, sizeof(t->why), "%s", why);
             pthread_mutex_unlock(&t->mu);
@@ -545,7 +590,7 @@ static void *mq_thread(void *arg) {
             e.data.u32 = 1; epoll_ctl(ep, EPOLL_CTL_ADD, qc_fd(t->m.q), &e);
             e.data.u32 = 2; epoll_ctl(ep, EPOLL_CTL_ADD, t->tun, &e);
             e.data.u32 = 3; epoll_ctl(ep, EPOLL_CTL_ADD, t->ev, &e);
-            long up_at = 0;
+            int64_t up_at = 0;
             while (!t->stop && !t->retarget && t->m.state >= 0) {
                 int was = t->m.state;
                 struct epoll_event ev[8];
@@ -564,20 +609,34 @@ static void *mq_thread(void *arg) {
                             if (t->m.state != 2) continue;
                             pkt[0] = (uint8_t)t->m.qsid;
                             pkt[1] = 0x00;
-                            qc_datagram_send(t->m.q, pkt, (size_t)r + 2);
+                            pthread_mutex_lock(&t->mu);
+                            if (!t->retarget && !t->stop && qc_datagram_send(t->m.q, pkt, (size_t)r + 2) == 0) {
+                                t->stats.tx += (uint64_t)r;
+                            }
+                            pthread_mutex_unlock(&t->mu);
                         }
                     }
                 }
                 if (t->m.state == 2 && was != 2) {
                     up_at = mono_ms();
-                    t->up = 1;
                     pthread_mutex_lock(&t->mu);
-                    t->why[0] = '\0';
+                    if (!t->retarget && !t->stop) {
+                        t->stats.connected_ticket = ticket;
+                        if (c.session)
+                            c.session(c.session_arg, 1);
+                        t->up = 1;
+                        t->stats.generation++;
+                        t->stats.connected_ms = up_at;
+                        t->why[0] = '\0';
+                    }
                     pthread_mutex_unlock(&t->mu);
                 }
             }
-            t->up = 0;
             pthread_mutex_lock(&t->mu);
+            if (c.session)
+                c.session(c.session_arg, 0);
+            t->up = 0;
+            t->stats.connected_ms = 0;
             if (t->m.why[0]) snprintf(t->why, sizeof(t->why), "%s", t->m.why);
             pthread_mutex_unlock(&t->mu);
             close(ep);
@@ -596,13 +655,31 @@ static void *mq_thread(void *arg) {
     return NULL;
 }
 
-int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
+static int start_at(int ns, const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
     struct wb_mq *t = calloc(1, sizeof(*t));
     if (!t) { snprintf(why, wn, "нет памяти"); return -1; }
+    t->ticket=1;
     t->cfg = *c;
     pthread_mutex_init(&t->mu, NULL);
     t->ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    t->tun = t->ev >= 0 ? tun_open(c, why, wn) : -1;
+    int old = -1;
+    int entered = ns < 0 || !wb_ns_enter(ns, &old);
+    t->tun = entered && t->ev >= 0 ? tun_open(t, c, why, wn) : -1;
+    if (ns >= 0 && t->tun >= 0) { /* The default exists ONLY inside this newly unshared diagnostic namespace. */
+        struct rtentry rt = {0};
+        rt.rt_dst.sa_family = rt.rt_genmask.sa_family = AF_INET;
+        rt.rt_flags = RTF_UP;
+        rt.rt_dev = (char *)c->dev;
+        int fd = ifreq_sock(AF_INET);
+        if (fd < 0 || ioctl(fd, SIOCADDRT, &rt)) {
+            close(t->tun);
+            t->tun = -1;
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+    if (old >= 0)
+        wb_ns_leave(old); /* worker/UDP is born back on the actual marked underlay */
     if (t->tun < 0) {
         if (t->ev >= 0) close(t->ev);
         free(t);
@@ -619,25 +696,75 @@ int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t
     return 0;
 }
 
+int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
+    return start_at(-1, c, out, why, wn);
+}
+int wb_mq_diagnostic(const struct wb_mq_cfg *cfg, struct wb_mq **out, int *ns, char *why, size_t wn) {
+    *ns = wb_ns_new();
+    if (*ns < 0)
+        return -1;
+    if (!start_at(*ns, cfg, out, why, wn))
+        return 0;
+    close(*ns);
+    *ns = -1;
+    return -1;
+}
 static void kick(struct wb_mq *t) {
     uint64_t one = 1;
-    if (write(t->ev, &one, sizeof(one)) < 0) {}
+    if (write(t->ev, &one, sizeof(one)) < 0) {
+    }
 }
 
+static uint64_t new_request(struct wb_mq *t) {
+    if (t->cfg.session)
+        t->cfg.session(t->cfg.session_arg, 0);
+    t->up = 0;
+    t->stats.connected_ms = 0;
+    t->stats.connected_ticket = 0;
+    t->retarget = 1;
+    return ++t->ticket;
+}
+uint64_t wb_mq_reconfigure(struct wb_mq *t, const struct wb_mq_cfg *c) {
+    if (!t || !c || !c->port || c->port > 65535)
+        return 0;
+    pthread_mutex_lock(&t->mu);
+    uint64_t ticket = 0;
+    if (!t->stop && !strcmp(t->cfg.dev, c->dev) && t->cfg.mark == c->mark) {
+        void (*session)(void *, int) = t->cfg.session;
+        void *arg = t->cfg.session_arg;
+        t->cfg = *c;
+        t->cfg.session = session;
+        t->cfg.session_arg = arg;
+        ticket = new_request(t);
+    }
+    pthread_mutex_unlock(&t->mu);
+    if (ticket)
+        kick(t);
+    return ticket;
+}
 void wb_mq_retarget(struct wb_mq *t, const char *ep, unsigned port) {
     pthread_mutex_lock(&t->mu);
-    snprintf(t->cfg.ep, sizeof(t->cfg.ep), "%s", ep);
+    snprintf(t->cfg.ep, sizeof t->cfg.ep, "%s", ep);
     t->cfg.port = port;
-    t->retarget = 1;
+    new_request(t);
     pthread_mutex_unlock(&t->mu);
     kick(t);
 }
-
 int wb_mq_up(struct wb_mq *t, char *why, size_t wn) {
     pthread_mutex_lock(&t->mu);
-    if (why && wn) snprintf(why, wn, "%s", t->why);
+    if (why && wn)
+        snprintf(why, wn, "%s", t->why);
+    int up = t->up;
     pthread_mutex_unlock(&t->mu);
-    return t->up;
+    return up;
+}
+
+void wb_mq_stats(struct wb_mq *t, struct wb_mq_stats *out) {
+    memset(out, 0, sizeof(*out));
+    if (!t) return;
+    pthread_mutex_lock(&t->mu);
+    *out = t->stats;
+    pthread_mutex_unlock(&t->mu);
 }
 
 void wb_mq_stop(struct wb_mq *t) {

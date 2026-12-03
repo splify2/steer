@@ -61,15 +61,53 @@ int warp_expand(const struct pkj *d, FILE *f) {
     if (strlen(name) > 27) { fprintf(stderr, "имя для kind: warp — не длиннее 27 знаков (у туннелей «%s.<n>»)\n", name); return 2; }
     const char *tr = pkj_str(pkj_get(k, "transport"));
     int mq = tr && !strcmp(tr, "masque");
+    const struct pkj *fix = pkj_get(k, "repair");
+    const char *mode = pkj_str(pkj_get(fix, "mode"));
+    if (fix) {
+        if (!mode)
+            return 2;
+        if (!strcmp(mode, "scheduled")) {
+            long n;
+            if (pkj_long(pkj_get(fix, "delay_s"), &n) || (n != 1800 && n != 3600 && n != 10800))
+                return 2;
+            if (pkj_get(fix, "max_attempts") && (pkj_long(pkj_get(fix, "max_attempts"), &n) || n < 1 || n > 4))
+                return 2;
+            const struct pkj *r = pkj_get(fix, "rotate_from");
+            if (r && r->t != PKJ_NULL && (pkj_long(r, &n) || n != 3))
+                return 2;
+        } else if (fix->n != 1 || (strcmp(mode, "off") && strcmp(mode, "legacy")))
+            return 2;
+    }
     long count = 1;
-    pkj_long(pkj_get(k, "count"), &count);
-    if (count < 1) { fprintf(stderr, "count — от 1\n"); return 2; }
+    if (pkj_get(k, "count") && pkj_long(pkj_get(k, "count"), &count)) return 2;
+    if (count < 1 || count > 255) {
+        fprintf(stderr, "count — от 1\n");
+        return 2;
+    }
+    const struct pkj *order = pkj_get(k, "member_order");
+    unsigned char slots[255], used[256] = {0};
+    if (order && (order->t != PKJ_ARR || order->n != (size_t)count)) {
+        fputs("member_order: нужен один номер на каждый слот\n", stderr);
+        return 2;
+    }
+    for (long i = 0; i < count; ++i) {
+        long slot = i + 1;
+        if ((order && pkj_long(pkj_at(order, i), &slot)) || slot < 1 || slot > count || used[slot]++) {
+            fputs("member_order: нужна перестановка 1..count\n", stderr);
+            return 2;
+        }
+        slots[i] = (unsigned char)slot;
+    }
     /* Страны: и в countries, и в exclude_countries — спор с самим собой. */
     const struct pkj *cc = pkj_get(k, "countries"), *xcc = pkj_get(k, "exclude_countries");
-    for (size_t i = 0; i < pkj_len(cc); i++)
-        for (size_t j = 0; j < pkj_len(xcc); j++)
-            if (!strcasecmp(pkj_str(pkj_at(cc, i)), pkj_str(pkj_at(xcc, j)))) {
-                fprintf(stderr, "%s — и в countries, и в exclude_countries\n", pkj_str(pkj_at(cc, i)));
+    for (size_t i = 0; i < (pkj_str(cc) ? 1 : pkj_len(cc)); i++)
+        for (size_t j = 0; j < (pkj_str(xcc) ? 1 : pkj_len(xcc)); j++)
+            if (!pkj_str(cc) && !pkj_str(pkj_at(cc, i)))
+                return 2;
+            else if (!pkj_str(xcc) && !pkj_str(pkj_at(xcc, j)))
+                return 2;
+            else if (!strcasecmp(pkj_str(cc) ?: pkj_str(pkj_at(cc, i)), pkj_str(xcc) ?: pkj_str(pkj_at(xcc, j)))) {
+                fputs("страна и в countries, и в exclude_countries\n", stderr);
                 return 2;
             }
     const char *pick = pkj_str(pkj_get(k, "pick"));
@@ -102,7 +140,7 @@ int warp_expand(const struct pkj *d, FILE *f) {
     fputc('[', f);
     for (long n = 1; n <= count; n++) {
         char mn[64];
-        snprintf(mn, sizeof mn, "%s.%ld", name, n);
+        snprintf(mn, sizeof mn, "%s.%ld", name, lat ? n : (long)slots[n-1]);
         if (n > 1) fputc(',', f);
         jsonw_str(f, mn);
     }
@@ -125,7 +163,21 @@ int warp_expand(const struct pkj *d, FILE *f) {
         if (over) { put_kv(f, &first, "over"); put_val(f, over); }
         fputc('}', f);
     }
-    fputs("},\"helper\":true}\n", f);
+    fputs("},\"helper\":true", f);
+    {
+        fputs(",\"helper_keys\":{", f);
+        first = 1;
+        for (size_t i = 0; k && i < k->n; i++)
+            if (strcmp(k->k[i], "member_order")) {
+                put_kv(f, &first, k->k[i]);
+                put_val(f, k->v[i]);
+            }
+        fputc('}', f);
+    }
+    const char *geo = pkj_str(pkj_get(k, "geo_policy"));
+    if (geo && !strcmp(geo, "enforce") && (pkj_str(cc) || pkj_str(xcc) || pkj_len(cc) || pkj_len(xcc)))
+        fputs(",\"verdict_ttl\":180", f);
+    fputs("}\n", f);
     return 0;
 }
 

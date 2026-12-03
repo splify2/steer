@@ -759,7 +759,8 @@ static int send_request(struct ctx *c, struct conn *k, const struct url *u, cons
 
 static int is_redirect(int st) { return st == 301 || st == 302 || st == 303 || st == 307 || st == 308; }
 
-int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn) {
+int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent) {
+    if (sent) *sent = 0;
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     const char *method = q->method && *q->method ? q->method : "GET";
@@ -790,6 +791,7 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
         struct body b = {0};
         rc = conn_open(&c, &u, &k);
         if (rc) goto out;
+        if (sent) *sent = 1; /* conservative from first possible write */
         rc = send_request(&c, &k, &u, method, body, body_n);
         if (!rc) rc = read_head(&c, &k, &y);
         if (rc) { conn_close(&k); reply_free(&y); goto out; }
@@ -934,4 +936,8 @@ out:
     url_free(&u);
     free((char *)c.addr_host);
     return rc;
+}
+
+int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn) {
+    return http_get_tracked(q,r,why,wn,NULL);
 }

@@ -84,9 +84,11 @@ static void put_utf8(char *o, size_t *k, unsigned cp) {
 static char *str(struct pr *r) {
     r->p++;
     const char *s = r->p;
-    size_t cap = 0;
-    while (s < r->e && *s != '"') { if (*s == '\\') s++; s++; cap++; }
-    char *o = malloc(cap * 4 + 1);
+    while (s < r->e && *s != '"') {
+        if (*s++ == '\\' && s < r->e) s++;
+    }
+    /* JSON escapes never decode to more bytes than their wire representation. */
+    char *o = malloc((size_t)(s - r->p) + 1);
     if (!o) return pfail(r, "нет памяти");
     size_t k = 0;
     while (r->p < r->e && *r->p != '"') {
@@ -112,6 +114,7 @@ static char *str(struct pr *r) {
                 cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
                 r->p += 6;
             }
+            if (!cp || (cp >= 0xd800 && cp <= 0xdfff)) { free(o); return pfail(r,"непредставимый символ"); }
             put_utf8(o, &k, cp);
             break;
         }
@@ -186,6 +189,7 @@ static struct pkj *value(struct pr *r) {
         int frac = 0;
         if (*r->p == '-') r->p++;
         if (r->p >= r->e || *r->p < '0' || *r->p > '9') return pfail(r, "неверное число");
+        if (*r->p=='0' && r->e-r->p>1 && r->p[1]>='0' && r->p[1]<='9') return pfail(r,"начальный ноль");
         while (r->p < r->e && ((*r->p >= '0' && *r->p <= '9') || *r->p == '.' || *r->p == 'e' ||
                                *r->p == 'E' || *r->p == '+' || *r->p == '-')) {
             if (*r->p == '.' || *r->p == 'e' || *r->p == 'E') frac = 1;
@@ -257,7 +261,11 @@ const char *pkj_str(const struct pkj *j) { return j && j->t == PKJ_STR ? j->s : 
 
 int pkj_long(const struct pkj *j, long *out) {
     if (!j || j->t != PKJ_NUM || !j->integer) return -1;
-    *out = (long)j->num;
+    errno = 0;
+    char *end;
+    long n = strtol(j->s, &end, 10);
+    if (errno == ERANGE || *end) return -1;
+    *out = n;
     return 0;
 }
 

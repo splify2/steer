@@ -8,7 +8,7 @@
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {
-    "steer-api": "^1.1"
+    "steer-api": "^1.6"
   },
   "arch": [
     "aarch64_cortex-a53",
@@ -84,6 +84,56 @@
         "help": "подобрать точки входа WARP для выхода",
         "usage": "<выход>",
         "conf": true
+      },
+      {
+        "name": "warp-caps",
+        "prog": "bin/warpbox",
+        "help": "возможности WARP",
+        "ctl": {
+          "args": [],
+          "context": "owner",
+          "timeout_s": 5
+        }
+      },
+      {
+        "name": "warp-status",
+        "prog": "bin/warpbox",
+        "help": "состояние применённого выхода WARP",
+        "ctl": {
+          "args": [
+            "name"
+          ],
+          "context": "owner",
+          "timeout_s": 5
+        }
+      },
+      {
+        "name": "warp-action",
+        "prog": "bin/warpbox",
+        "help": "принять операцию WARP",
+        "ctl": {
+          "args": [
+            "name"
+          ],
+          "context": "owner",
+          "timeout_s": 5,
+          "lock": true,
+          "body": "file",
+          "body_max": 8192
+        }
+      },
+      {
+        "name": "warp-job",
+        "prog": "bin/warpbox",
+        "help": "прочитать квитанцию WARP",
+        "ctl": {
+          "args": [
+            "name",
+            "file"
+          ],
+          "context": "owner",
+          "timeout_s": 5
+        }
       }
     ]
   },
@@ -92,5 +142,10 @@
       "ru",
       "en"
     ]
+  },
+  "splify2": {
+    "settings": {
+      "schema": "settings.schema.json"
+    }
   }
 }

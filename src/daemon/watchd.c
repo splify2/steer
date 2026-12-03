@@ -256,7 +256,9 @@ static int hmem_state(struct fo_hsrc *hs, const char *out, struct fo_hstate *h) 
      * 30 с — эхо-запросами через устройство): приговор без пробы, как у помощника, который следит за
      * узлом сам (watch). «Мёртв» — группа уходит с него в этом же проходе, не дожидаясь, пока устареет
      * рукопожатие; «жив» — без своей пробы. «Не сказано» — решает обычная мера вида. */
-    int mv = st ? -1 : supd_member_verdict(((struct fo_hmem *)hs)->d, out);
+    struct steerd *d=((struct fo_hmem *)hs)->d;
+    const struct output *o=d->have ? out_by_name(d->sp,out) : NULL;
+    int mv = st && !(o && o->verdict_ttl) ? -1 : supd_member_verdict(d,out);
     if (mv >= 0) {
         h->st = mv ? FO_HS_UP : FO_HS_DOWN;
         h->node = h->total = 0;

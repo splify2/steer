@@ -26,6 +26,7 @@ int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 #include "wbconf.h"
 #include "wbjson.h"
 #include "wbexpand.h"
+#include "wbpolicy.h"
 #include "pkjson.h"
 
 static int fails, passes;
@@ -37,7 +38,7 @@ static void check(const char *what, long want, long got) {
 }
 
 static void check_s(const char *what, const char *want, const char *got) {
-    if (!strcmp(want, got)) { passes++; printf("ok   %s\n", what); return; }
+    if (got && !strcmp(want, got)) { passes++; printf("ok   %s\n", what); return; }
     fails++;
     printf("FAIL %s\n  expected: %s\n  actual:   %s\n", what, want, got);
 }
@@ -109,6 +110,60 @@ static void t_expand(void) {
     check("warp: tolerance без pick: latency — отказ", 2, rc);
     expand("{}", "{\"device\":\"wg9\"}", &rc);
     check("warp: device — отказ (имена туннелей выбирает ядро)", 2, rc);
+}
+
+static void t_order_geo(void) {
+    int rc;
+    for (int latency = 0; latency < 2; ++latency) {
+        char keys[160];
+        snprintf(keys, sizeof keys,
+                 "{\"count\":3,\"pick\":\"%s\",\"member_order\":[2,1,3],"
+                 "\"geo_policy\":\"enforce\",\"exclude_countries\":\"ru\"}",
+                 latency ? "latency" : "order");
+        struct pkj *o = expand(keys, "{}", &rc);
+        check("перестановка принимается", 0, rc);
+        check_s("порядок выбора", latency ? "cf.1" : "cf.2", pkj_str(pkj_at(pkj_path(o, "self.members"), 0)));
+        check_s("путь слота не следует за порядком", "/etc/steer/warp/cf-1.conf",
+                pkj_str(pkj_get(pkj_get(pkj_get(o, "outputs"), "cf.1"), "conf")));
+        check("порядок отсутствует в ключах подписи", 1, !pkj_path(o, "helper_keys.member_order"));
+        check_s("значимые ключи остались", "enforce", pkj_str(pkj_path(o, "helper_keys.geo_policy")));
+        long ttl = 0;
+        pkj_long(pkj_get(o, "verdict_ttl"), &ttl);
+        check("strict TTL", 180, ttl);
+        pkj_free(o);
+    }
+    const char *invalid[] = {"[1,1]", "[1]", "[1,2,3]", "[1,0]", "[true,2]", "[1,2.0]", "[1,256]", "[1,\"2\"]", "2"};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        char k[90];
+        snprintf(k, sizeof k, "{\"count\":2,\"member_order\":%s}", invalid[i]);
+        pkj_free(expand(k, "{}", &rc));
+        check("не перестановка", 2, rc);
+    }
+    pkj_free(expand("{\"count\":256}", "{}", &rc));
+    check("больше 255", 2, rc);
+    pkj_free(expand("{\"countries\":\"RU\",\"exclude_countries\":[\"ru\"]}", "{}", &rc));
+    check("пересечение страны со списком", 2, rc);
+    const char yes[][3] = {"NL"}, no[][3] = {"RU"};
+    struct wb_pt pt = {.warp = 1, .seen = "nl", .cc = "de"};
+    check("разные разрешённые страны", 1, wb_geo_verdict(&pt, yes, 1, no, 1, 179));
+    check("TTL истёк", -1, wb_geo_verdict(&pt, yes, 1, no, 1, 180));
+    strcpy(pt.cc, "ru");
+    check("запрещена колония", 0, wb_geo_verdict(&pt, yes, 1, no, 1, 0));
+    strcpy(pt.cc, "de");
+    strcpy(pt.seen, "ru");
+    check("запрещён выход", 0, wb_geo_verdict(&pt, yes, 1, no, 1, 0));
+    strcpy(pt.seen, "nl");
+    pt.cc[0] = 0;
+    check("нет страны колонии для exclude", -1, wb_geo_verdict(&pt, yes, 1, no, 1, 0));
+    check("для countries достаточно страны выхода", 1, wb_geo_verdict(&pt, yes, 1, NULL, 0, 0));
+    pt.warp = 0;
+    check("не подтверждён WARP", -1, wb_geo_verdict(&pt, yes, 1, NULL, 0, 0));
+    char cc[3] = "rU";
+    wb_cc_normalize(cc);
+    check_s("нормализация ISO", "RU", cc);
+    cc[1] = '?';
+    wb_cc_normalize(cc);
+    check_s("не ISO", "", cc);
 }
 
 static void t_json(void) {
@@ -232,6 +287,7 @@ static void t_conf(void) {
 
 int main(void) {
     t_expand();
+    t_order_geo();
     t_json();
     t_conf();
     printf("warpmatch: %d passed, %d failed\n", passes, fails);

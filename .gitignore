@@ -169,6 +169,7 @@ build/vencprobe
 build/xudpprobe
 build/trdialmatch
 build/warpmatch
+build/warpcontrol
 build/urltlsmatch
 build/abihost
 build/abihost-static
@@ -201,3 +202,12 @@ build/table-ack-test
 /build/watchconfirmmatch
 /build/hy2-audit/
 /build/pool-race-launch-fault.so
+
+/build/warpregistration
+/build/warpcandidates
+
+/build/warpslot
+/build/warpgate
+/build/warpfix
+
+/build/warp-route

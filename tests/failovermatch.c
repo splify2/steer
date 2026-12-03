@@ -186,6 +186,7 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "daemon.h"
 #include "failover_int.h"
 #include "fogroup.h"
+#include "loop.h"
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
  * сторожу важны только их свойства, и стенд держит записи с теми же свойствами, что у манифестов
@@ -631,6 +632,28 @@ static void route_event(void *arg, const struct fo_event *e) {
     snprintf(ev->to, sizeof(ev->to), "%s", e->to ? e->to : "");
     snprintf(ev->why, sizeof(ev->why), "%s", e->why);
     snprintf(ev->member, sizeof(ev->member), "%s", e->member ? e->member : "");
+}
+
+/* A sampled ICMP success never substitutes for the current owner's country verdict. */
+static enum fo_hs geo_fixture_health;
+static int geo_fixture_state(struct fo_hsrc *src, const char *name, struct fo_hstate *h) {
+    (void)src;
+    if (strcmp(name, "wg")) return -1;
+    *h = (struct fo_hstate){.st = geo_fixture_health, .watch = 1};
+    return 0;
+}
+static void geo_fixture_done(void *l, int res) { loop_stop(l, res); }
+static void strict_gate_pass(enum fo_hs health) {
+    static const struct fo_hsrc_ops ops = {.state = geo_fixture_state};
+    struct fo_hsrc src = {.ops = &ops};
+    struct loop *l = loop_new();
+    geo_fixture_health = health;
+    g_cmd_n = 0;
+    struct fo_run *pass = l ? fo_pass_start(l, &g_spec, &fo_store_files, 0, NULL, NULL, geo_fixture_done, l) : NULL;
+    if (!pass) { fputs("strict_gate_pass: no loop/pass\n", stderr); exit(1); }
+    fo_pass_helpers(pass, &src);
+    loop_run(l);
+    loop_free(l);
 }
 
 static void blackhole_events(void) {
@@ -1812,6 +1835,25 @@ int main(int argc, char **argv) {
             state_write("active", active); \
             g_icmp_ok = 0; g_icmp_after_ifup = 0; g_up = 1; g_rx = -1; g_slept = 0; \
         } while (0)
+
+        out_set_wg("lo");
+        WG_RESET("wg lo 0\n");
+        g_spec.out[0].verdict_ttl = 180;
+        g_icmp_ok = 1;
+        g_rules = RULES_WITH;
+        g_routes = WG_ROUTES;
+        strict_gate_pass(FO_HS_DOWN);
+        active_get("wg", dev, sizeof(dev));
+        check("strict: отзыв допуска сразу снимает живое устройство", !strcmp(dev, "-"), 1);
+        check("strict: нет перезапуска при географическом отказе", cmd_seen("ifdown") + cmd_seen("ifup"), 0);
+        check("strict: старые соединения члена сняты", !!(cmd_seen("ctnl evict") || cmd_seen("conntrack -D")), 1);
+        g_routes = "blackhole default\n";
+        strict_gate_pass(FO_HS_UNKNOWN);
+        active_get("wg", dev, sizeof(dev));
+        check("strict: неизвестная страна и рабочий ICMP не дают допуска", !strcmp(dev, "-"), 1);
+        strict_gate_pass(FO_HS_UP);
+        active_get("wg", dev, sizeof(dev));
+        check("strict: новый допуск возвращает маршрут", !strcmp(dev, "lo"), 1);
 
         /* (а) Один проход без ответа: ни перезапуска, ни снятия соединений, ни запрета — выход
          *     остаётся на устройстве, серия записана. */

@@ -161,7 +161,7 @@ export STEER_PLUGIN_AUTO=0
 P() { "$BIN" plugin "$@"; }
 
 # ---- версия ядра для оси compat ----
-check "steer version --json: core, api, abi, crypto" "2.1.0 1.5 1.0 2.0" \
+check "steer version --json: core, api, abi, crypto" "2.1.0 1.6 1.0 2.0" \
     "$("$BIN" version --json | jq_ 'd["core"]+" "+d["api"]+" "+d["abi"]+" "+d["crypto"]')"
 
 # ---- каталог ----
@@ -198,7 +198,7 @@ o="$(P install neu --json 2>/dev/null)"
 check "install neu: взята совместимая 1.0.0 (2.0.0 требует steer-api ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install neu 2.0.0 --json 2>/dev/null)"; rc=$?
 check "install neu 2.0.0: отказ" "1" "$rc"
-has "  причина с числами" "требует steer-api ^9.0, у ядра 1.5" "$o"
+has "  причина с числами" "требует steer-api ^9.0, у ядра 1.6" "$o"
 o="$(P install cry --json 2>/dev/null)"
 check "install cry: взята 1.0.0 (2.0.0 требует библиотеки ядра steer-crypto ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install cry 2.0.0 --json 2>/dev/null)"; rc=$?

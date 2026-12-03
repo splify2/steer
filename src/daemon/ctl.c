@@ -165,6 +165,9 @@
 #include "nftcompat.h"
 #include "ctl.h"
 #include "ynode.h"
+#include "jsonw.h"
+#include "ownerlease.h"
+#include "ownergate.h"
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
@@ -671,6 +674,7 @@ struct conn {
     void (*after_reload)(struct conn *c);
     struct steerd_sub sub;
     /* Apply-сверка (recon.c): план новой спеки, решение, stderr плана, код и stderr reload. */
+    char plan_source[17];
     struct recon_plan plan;
     struct recon_diff diff;
     struct cbuf perr;
@@ -684,6 +688,9 @@ struct conn {
      * (srv_lan). */
     int resync;
     struct recon_kernel kern; /* ядро после nft -f apply-commit (строка recon-kernel) */
+    char *pcflags[3];
+    unsigned long long pcbuild;
+    char pcowner[80];
     struct ctl_cmd pcmd;      /* строка команды плагина (plugin_ctl_cmd): её адрес — в q.cmd */
 };
 
@@ -699,6 +706,11 @@ struct ctl_srv {
     struct conn *lock_owner, *lockq;
     int hup_pending;
     struct watchd *watch;     /* сторож выходов; NULL — без --watch */
+    struct conn lease_guard;  /* no client; only while an admitted local commit drains */
+    struct loop_timer *lease_tm;
+    int lease_fd;
+    char applied_source[17];
+    uint64_t owner_epoch;
     struct recon_state rec;   /* что демон применил сам (apply-сверка, recon.c) */
     struct loop_timer *snap_tm;   /* освежение снимка status (с --watch), см. srv_snap */
     struct rulewd *rules;     /* страж правил выходов (с --watch); NULL — без него */
@@ -961,21 +973,97 @@ static void conn_ev(struct loop *l, int fd, uint32_t ev, void *arg);
 static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
                              const struct recon_diff *d, int watch, struct cbuf *changed);
 
+static void lock_release(struct ctl_srv *s);
+static void lease_tick(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)l;
+    (void)t;
+    lock_release(arg);
+}
+/* Called on the daemon event loop, from the authorized owner's event socket.
+ * Byte 1 is already held by the helper. Death/close releases it even on a lost
+ * ACK. */
+static int owner_used(struct steerd *d, const struct output *o) {
+    int used = 0;
+    for (size_t i = 0; i < d->sp->rule_n; i++) {
+        const struct spec_rule *r = &d->sp->rule[i];
+        const struct output *t = rule_out(d->sp, r);
+        if (!r->disabled && (t == o || out_owned_by(t, o->owner_plugin, o->name)))
+            used = 1;
+    }
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *t = &d->sp->out[i];
+        if (t == o)
+            continue;
+        const struct output *under = out_over(d->sp, t);
+        if (under && (under == o || out_owned_by(under, o->owner_plugin, o->name)))
+            used = 1;
+        const struct group_cfg *tg = out_group(t);
+        for (size_t k = 0; tg && k < tg->members_n; k++) {
+            const struct output *m = out_member(d->sp, t, k);
+            if (m == o || out_owned_by(m, o->owner_plugin, o->name))
+                used = 1;
+        }
+    }
+    for (size_t i = 0; i < d->sp->dns.up_n; i++) {
+        int k = d->sp->dns.up[i].out;
+        if (k >= 0 && spec_dns_up_used(d->sp, i) &&
+            (&d->sp->out[k] == o || out_owned_by(&d->sp->out[k], o->owner_plugin, o->name)))
+            used = 1;
+    }
+    return used;
+}
+static int phase_gate(void *arg, const struct output *group, const char *revision, int lease, char *observed,
+                      int *used) {
+    struct ctl_srv *s = arg;
+    struct steerd *d = &s->d;
+    char rev[33], fp[17];
+    if (s->lock_owner || s->lockq || s->hup_pending)
+        return OG_BUSY;
+    if (!d->have || d->err[0] || !s->on || !s->rec.valid || !s->watch || !s->owner_epoch || !group->owner_revision ||
+        strcmp(s->applied_source, d->fp))
+        return OG_STALE;
+    snprintf(rev, sizeof rev, "%016llx%016llx", (unsigned long long)s->owner_epoch,
+             (unsigned long long)group->owner_revision);
+    steerd_spec_fp(plat_spec_resolve(d->spec_path), fp);
+    if (strcmp(fp, d->fp) || (revision && strcmp(rev, revision)))
+        return OG_STALE;
+    if (observed) {
+        strcpy(observed, rev);
+        *used = owner_used(d, group);
+    }
+    s->lease_fd = fcntl(lease, F_DUPFD_CLOEXEC, 5);
+    if (s->lease_fd < 0)
+        return OG_IO;
+    s->lock_owner = &s->lease_guard;
+    loop_timer_set(s->lease_tm, 10);
+    return OG_OK;
+}
 static void lock_release(struct ctl_srv *s) {
-    s->lock_owner = NULL;
-    struct conn *n = s->lockq;
-    if (n) {
-        s->lockq = n->qnext;
-        n->qnext = NULL;
-        conn_exec(n);
-        return;
+  if (s->lease_fd >= 0) {
+    owner_lock(s->lease_fd, 0,
+               F_UNLCK); /* no new commits, even from a delayed adapter */
+    if (owner_lock(s->lease_fd, 1, F_WRLCK) < 0) {
+      s->lock_owner = &s->lease_guard;
+      loop_timer_set(s->lease_tm, 10);
+      return;
     }
-    if (s->hup_pending) {
-        s->hup_pending = 0;
-        srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
-    }
-    /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
-    rulewd_kick(s->rules);
+    close(s->lease_fd);
+    s->lease_fd = -1;
+  }
+  s->lock_owner = NULL;
+  struct conn *n = s->lockq;
+  if (n) {
+    s->lockq = n->qnext;
+    n->qnext = NULL;
+    conn_exec(n);
+    return;
+  }
+  if (s->hup_pending) {
+    s->hup_pending = 0;
+    srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
+  }
+  /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
+  rulewd_kick(s->rules);
 }
 
 static void conn_events(struct conn *c, uint32_t ev) {
@@ -1121,6 +1209,8 @@ static void job_timer(struct loop *l, struct loop_timer *t, void *arg) {
 /* Запустить движок с argv: вывод копится в job.out/job.err (с пределами outmax/errmax), по
  * выходу — done(c, код) (убитый сигналом — 128 + номер, как в shell). -1 — запустить не
  * удалось (done не будет). */
+static int cap_fd(void);
+static int owner_context(struct conn *, const struct plugin_cmd *);
 static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t outmax,
                      size_t errmax, job_done_fn done) {
     struct ctl_srv *s = c->srv;
@@ -1142,6 +1232,18 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     char *pmem = supd_probe_env(s->d.sup);      /* без предела: строка в куче по числу выходов */
     if (pipe2(po, O_CLOEXEC) != 0) { free(pmem); return -1; }
     if (pipe2(pe, O_CLOEXEC) != 0) { close(po[0]); close(po[1]); free(pmem); return -1; }
+    const struct plugin_cmd *pc = c->q.cmd == &c->pcmd ? plugin_cmd_find(c->q.cmd->name) : NULL;
+    if (pc && pc->ctl_context && pc->ctl_lock && s->lock_owner == c) {
+        s->lease_fd = cap_fd();
+        if (s->lease_fd < 0 || owner_lock(s->lease_fd, 0, F_WRLCK) < 0) {
+            close(po[0]);
+            close(po[1]);
+            close(pe[0]);
+            close(pe[1]);
+            free(pmem);
+            return -1;
+        }
+    }
     pid_t pid = fork();
     if (pid < 0) {
         close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
@@ -1161,6 +1263,17 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         loop_child_reset();
         if (pmem) putenv(pmem);
         setenv("STEER_ERR_JSON", "1", 1);   /* отказ подкоманды — ещё и строкой JSON с кодом (docs/errors.md) */
+        if (pc && pc->ctl_context && owner_context(c, pc) != 0) _exit(1);
+        if (pc && pc->ctl_context) {
+            setenv("STEER_CTL_CONTEXT", "1", 1);
+            /* Keep the same manifest owner that received the descriptor. Do not
+             * look the command up again in a potentially replaced registry. */
+            int argc = 0;
+            while (argv[argc])
+                ++argc;
+            _exit(plugin_cmd_exec(pc, argc - 2, (char **)argv + 2));
+        }
+        unsetenv("STEER_CTL_CONTEXT");
         execv(s->cf.exe, argv);
         dprintf(2, LOG_W "не запустить %s: %s\n", s->cf.exe, strerror(errno));
         _exit(127);
@@ -1227,6 +1340,102 @@ static int cap_fd(void) {
     int fd2 = mkostemp(t, O_CLOEXEC);
     if (fd2 >= 0) unlink(t);
     return fd2;
+}
+
+/* Called after fork: the child owns this snapshot, not the live event loop.
+ * Hand off only the named output of the invoking plugin, never the spec path
+ * or another plugin's state. stdin is a private, already unlinked descriptor. */
+static int owner_context(struct conn *c, const struct plugin_cmd *pc) {
+    struct ctl_srv *s = c->srv;
+    struct steerd *d = &s->d;
+    const char *name = c->q.argc ? c->q.argv[0] : "";
+    const struct output *o = d->have ? out_by_name(d->sp, name) : NULL;
+    int applied = d->have && !d->err[0] && s->on && s->rec.valid && s->owner_epoch && s->applied_source[0] &&
+                  !strcmp(s->applied_source, d->fp) && (!s->lock_owner || s->lock_owner == c || s->lease_fd >= 0);
+    if (applied && pc->ctl_lock) {
+        char saved[17];
+        steerd_spec_fp(plat_spec_resolve(d->spec_path), saved);
+        applied = !strcmp(saved, d->fp);
+    }
+    int fd = cap_fd();
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w+");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    unsigned long long instance = KIND_SIG_INIT;
+    const char *dir = steer_state_dir();
+    kind_sig_mix(&instance, dir, strlen(dir));
+    fprintf(f, "{\"broker\":1,\"instance\":\"%016llx\",\"epoch\":\"%016llx\",\"watch\":%s,\"out\":", instance,
+            (unsigned long long)s->owner_epoch, s->watch ? "true" : "false");
+    jsonw_str(f, name);
+    fputs(",\"router_etc\":", f);
+    jsonw_str(f, plat()->etc_dir);
+    const char *error = !o         ? "not_found"
+                        : !applied ? "not_applied"
+                        : !out_owned_by(o, pc->owner->id, name) || !o->owner_revision || !o->owner_kind || !out_group(o)
+                            ? "not_warp"
+                            : NULL;
+    if (error)
+        fprintf(f, ",\"error\":\"%s\"", error);
+    else {
+        const struct helper *h = supd_owner(d, pc->owner->id, name);
+        if (h && !helper_matches(d->sp, o, h)) h = NULL;
+        const struct group_cfg *g = out_group(o);
+        fprintf(f, ",\"config_rev\":\"%016llx%016llx\",\"pid\":%ld,\"kind\":", (unsigned long long)s->owner_epoch,
+                (unsigned long long)o->owner_revision, h ? (long)h->pid : 0L);
+        jsonw_str(f, o->owner_kind);
+        if (h) {
+            fputs(",\"run\":", f);
+            jsonw_str(f, h->owner_run);
+        }
+        fprintf(f, ",\"keys\":%s,\"pick\":\"%s\",\"order\":[", o->owner_keys ?: "{}", group_pick_name(g->pick));
+        int selected = d->outs ? fog_groups_cur(d->outs, d->sp, o) : -1;
+        for (size_t i = 0; i < g->members_n; i++) {
+            if (i) fputc(',', f);
+            jsonw_str(f, out_member(d->sp, o, i)->name);
+        }
+        fputs("],\"selected\":", f);
+        if (h && selected >= 0)
+            jsonw_str(f, out_member(d->sp, o, (size_t)selected)->name);
+        else
+            fputs("null", f);
+        int used = owner_used(d, o);
+        fprintf(f, ",\"in_use\":%s,\"members\":[", used ? "true" : "false");
+        size_t n = 0;
+        for (size_t i = 0; i < d->sp->out_n; i++) {
+            const struct output *m = &d->sp->out[i];
+            if (m == o || !out_owned_by(m, pc->owner->id, name)) continue;
+            fprintf(f, "%s{\"out\":", n++ ? "," : "");
+            jsonw_str(f, m->name);
+            fputs(",\"device\":", f);
+            jsonw_str(f, m->device);
+            fprintf(f, ",\"eligible\":%d", supd_member_verdict(d, m->name));
+            if (h && kind_of(m)->status) kind_of(m)->status(f, d->sp, m);
+            fputc('}', f);
+        }
+        fputs("],\"state_json\":", f);
+        char *state = h ? plugin_out_state(o) : NULL;
+        if (state)
+            jsonw_str(f, state);
+        else
+            fputs("null", f);
+        free(state);
+        if (h && pc->ctl_lock && s->lock_owner == c) {
+            int owner = fcntl(h->evfd, F_DUPFD, 5);
+            int lease = fcntl(s->lease_fd, F_DUPFD, 5);
+            if (owner < 0 || lease < 0) {
+                fclose(f);
+                return -1;
+            }
+            fprintf(f, ",\"owner_fd\":%d,\"lease_fd\":%d", owner, lease);
+        }
+    }
+    fputs("}\n", f);
+    int ok = !ferror(f) && !fflush(f) && lseek(fd, 0, SEEK_SET) == 0 && dup2(fd, STDIN_FILENO) >= 0;
+    fclose(f);
+    return ok ? 0 : -1;
 }
 
 static FILE *mem_begin(struct mem_run *m) {
@@ -1658,6 +1867,7 @@ static int plan_start(struct conn *c, const char *path, int start, job_done_fn d
     struct ctl_srv *s = c->srv;
     char *av[13], nb[16];
     size_t n = 0;
+    steerd_spec_fp(plat_spec_resolve(path),c->plan_source);
     s->plan_at = loop_now_ms();     /* после него устройства раздачи план уже видел (srv_kcheck) */
     av[n++] = s->cf.exe;
     av[n++] = "apply-plan";
@@ -1748,6 +1958,7 @@ static void commit_output(struct conn *c, struct cbuf *out, struct cbuf *err) {
 }
 
 static void apply_finish(struct conn *c) {
+    snprintf(c->srv->applied_source,17,"%s",c->rcode ? "" : c->plan_source);
     srv_spec_changed(c->srv, "apply", 1, &c->diff, c->watch, &c->resp);
     conn_reply(c);
 }
@@ -2017,6 +2228,7 @@ static void reload_begin(struct conn *c) {
 static void reload_done(struct conn *c) {
     /* Починка по сверке прохода сторожа — событие applied с by: watch (docs/ctl.md): интерфейс
      * отличает её от reload, который позвал человек или init. */
+    snprintf(c->srv->applied_source,17,"%s",c->rcode ? "" : c->plan_source);
     srv_spec_changed(c->srv, c->resync ? "watch" : "reload", ctl_enabled(), &c->diff, c->watch,
                      &c->resp);
     /* Стартовое применение кончилось — удачно или нет: теперь первый проход сторожа (см.
@@ -2418,9 +2630,21 @@ static void plugcmd_body_done(struct conn *c, int code) {
  * (абсолютный) — последним словом подкоманды; файл удаляется, когда она кончится. Так `sub-check`
  * плагина vless разбирает присланную подписку, ничего не сохраняя. */
 static void st_plugcmd_body(struct conn *c) {
+    const struct plugin_cmd *pc = plugin_cmd_find(c->q.cmd->name);
+    int body_fd = -1;
     char stem[PATH_MAX];
     snprintf(stem, sizeof stem, "%s/%s", plat()->tmp_dir, c->q.cmd->name);
-    if (ctl_write_tmp(stem, c->q.body, c->q.body_n, c->tmp, sizeof(c->tmp)) != 0) {
+    if (pc && pc->ctl_context) {
+        body_fd = cap_fd();
+        if (body_fd < 0 || write(body_fd, c->q.body, c->q.body_n) != (ssize_t)c->q.body_n ||
+            lseek(body_fd, 0, SEEK_SET) < 0 || fcntl(body_fd, F_SETFD, 0) < 0) {
+            if (body_fd >= 0) close(body_fd);
+            resp_error(&c->resp, "internal", "не записано тело команды");
+            conn_reply(c);
+            return;
+        }
+        snprintf(c->tmp, sizeof c->tmp, "/proc/self/fd/%d", body_fd);
+    } else if (ctl_write_tmp(stem, c->q.body, c->q.body_n, c->tmp, sizeof(c->tmp)) != 0) {
         resp_error(&c->resp, "internal", "не удалось записать временный файл тела");
         conn_reply(c);
         return;
@@ -2433,10 +2657,10 @@ static void st_plugcmd_body(struct conn *c) {
     memmove(&av[at + 1], &av[at], (n - at + 1) * sizeof(*av));
     av[at] = c->tmp;
     if (job_start(c, av, c->q.cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, plugcmd_body_done) != 0) {
-        unlink(c->tmp);
+        if(body_fd>=0)close(body_fd);else unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось запустить ядро");
         conn_reply(c);
-    }
+    } else if(body_fd>=0){close(body_fd); c->tmp[0]=0;}
 }
 
 /* ---- subscribe ------------------------------------------------------------------------------
@@ -2717,7 +2941,21 @@ static int conn_parse(struct conn *c) {
     for (int i = 0; i < nt; i++)
         if (!tok[i][0]) { conn_refuse(c, NULL, "bad-request", "пустое слово: слова разделяются одним пробелом"); return -1; }
     const struct ctl_cmd *cmd = ctl_lookup(tok[0]);
-    if (!cmd && plugin_ctl_cmd(tok[0], &c->pcmd) == 0) cmd = &c->pcmd;
+    if (!cmd && plugin_ctl_cmd(tok[0], &c->pcmd) == 0) {
+        const struct plugin_cmd *p = plugin_cmd_find(tok[0]);
+        c->pcbuild = p->owner->build;
+        snprintf(c->pcowner, sizeof c->pcowner, "%s", p->owner->id);
+        c->pcmd.name = c->pcmd.sub = tok[0];
+        for (int i = 0; i < c->pcmd.argmax; i++)
+            if (c->pcmd.args[i].flag) {
+                c->pcmd.args[i].flag = c->pcflags[i] = strdup(c->pcmd.args[i].flag);
+                if (!c->pcflags[i]) {
+                    conn_refuse(c, NULL, "internal", "нет памяти");
+                    return -1;
+                }
+            }
+        cmd = &c->pcmd;
+    }
     if (!cmd) { conn_refuse(c, NULL, "unknown-command", "такой команды нет"); return -1; }
 
     if (!c->counted) {
@@ -2797,6 +3035,14 @@ static void conn_dispatch(struct conn *c) {
 static void conn_exec(struct conn *c) {
     const struct ctl_cmd *k = c->q.cmd;
     if (k->lock) c->srv->lock_owner = c;
+    if (k == &c->pcmd) {
+        const struct plugin_cmd *p = plugin_cmd_find(k->name);
+        if (!p || !p->ctl || strcmp(p->owner->id, c->pcowner) || p->owner->build != c->pcbuild) {
+            resp_error(&c->resp, "unknown-command", "команда плагина изменилась");
+            conn_reply(c);
+            return;
+        }
+    }
     c->st = C_RUN;
     if (k->fn) { k->fn(c, &c->resp); conn_reply(c); }
     else if (k->start) k->start(c);
@@ -2934,6 +3180,7 @@ static void conn_free(struct conn *c) {
     recon_plan_free(&c->plan);      /* массивы плана и решения растут по числу выходов (recon.h) */
     recon_diff_free(&c->diff);
     free(c->body);
+    for(size_t i=0;i<3;i++)free(c->pcflags[i]);
     free(c);
 }
 
@@ -3775,6 +4022,10 @@ int ctl_serve_main(int argc, char **argv) {
     /* Спека не прочиталась — демон всё равно работает: apply через сокет её и исправляет, а
      * status до тех пор отвечает тем же отказом, что подкоманда. */
     if (steerd_load(&S.d) != 0) fprintf(stderr, LOG_W "спека не прочитана: %s\n", S.d.err);
+    S.d.owner_gate=phase_gate;S.d.owner_gate_arg=&S;
+    S.lease_fd = -1;
+    S.lease_tm = loop_timer_new(S.l, lease_tick, &S);
+    if (!S.lease_tm) return 1;
     S.accept_tm = loop_timer_new(S.l, srv_accept_resume, &S);
     S.boot_tm = loop_timer_new(S.l, boot_retry, &S);
     if (!S.accept_tm || loop_fd_add(S.l, S.lfd, EPOLLIN, srv_accept, &S) != 0) {
@@ -3784,6 +4035,11 @@ int ctl_serve_main(int argc, char **argv) {
     loop_signal(S.l, SIGTERM, srv_term, &S);
     loop_signal(S.l, SIGINT, srv_term, &S);
     loop_signal(S.l, SIGHUP, srv_hup, &S);
+    int rnd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (rnd >= 0) {
+        if (read(rnd, &S.owner_epoch, sizeof S.owner_epoch) != sizeof S.owner_epoch) S.owner_epoch = 0;
+        close(rnd);
+    }
     S.on = ctl_enabled();
     if (cf->watch) {
         struct watchd_conf wc = { cf->watch_period ? cf->watch_period : 60, ctl_enabled,

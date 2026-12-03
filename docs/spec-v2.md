@@ -1017,3 +1017,5 @@ rules:
 | `family: 6` у правила со списком `srs` | списками `prefixes_file` и `domains_file` либо `to: all` |
 | `torrent` у правила со списком `srs` | `to: all` или списки `prefixes_file` и `domains_file` |
 | `quic: block` у правила со списком `srs` | отдельный список `all: true, proto: udp, ports: [443]` с `out` в выход `block` выше правила (для всех адресов) |
+
+У `kind: warp` порядок `member_order` задаётся номерами стабильных слотов, а не именами Linux-устройств. Поля `source`, `geo_policy`, `optimization` и `repair` проверяются схемой установленного warpbox; пример и старые умолчания — в [warp.md](warp.md).

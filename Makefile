@@ -442,7 +442,7 @@ $(BUILD)/awgmatch: tests/awgmatch.c src/kinds/awg.c src/kinds/awgdev.c src/kinds
 # Модуль steer-warpbox без сети: группа kind: warp в спеке, JSON по пути, файл туннеля и маски I1
 # через разбор awg ядра (tests/warpmatch.c).
 $(BUILD)/warpmatch: tests/warpmatch.c src/kinds/awg.c src/kinds/awg.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h \
-                    src/proto/warp/wbjson.c src/proto/warp/wbmask.h src/proto/warp/wbexpand.c src/plugkit/pkjson.c \
+                    src/proto/warp/wbjson.c src/proto/warp/wbmask.h src/proto/warp/wbpolicy.h src/proto/warp/wbexpand.c src/plugkit/pkjson.c \
                     $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/warpmatch.c src/kinds/awg.c src/proto/warp/wbconf.c src/proto/warp/wbjson.c \
@@ -1178,3 +1178,71 @@ PERF230_ONLY ?=
 perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all: export PERF230_ONLY_LITERAL := $(value PERF230_ONLY)
 perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
+
+.PHONY: warp-control-test warp-owner-netns-test
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
+	$(BUILD)/warpmatch
+	python3 tests/warpcontrol.py $(BUILD)/warpcontrol
+	python3 -B tests/warpbroker.py $(BUILD)
+test: warp-control-test
+
+# Explicit, privileged gate; never a prerequisite of ordinary tests.
+warp-owner-netns-test:
+	@set -e; for t in awg masque; do for f in drop direct; do for a in plain offload; do \
+	    sh tests/warp-owner-netns.sh $$t $$f "$(PKG)" $$a; done; done; done
+.PHONY: warp-masque-peer-test
+warp-masque-peer-test:
+	python3 -B tests/warp-masque-probe.py "$(PKG)"
+
+.PHONY: warp-registration-test
+$(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read -o $@ $(filter %.c,$^)
+warp-registration-test: $(BUILD)/warpregistration
+	python3 -B tests/warpregistration.py $<
+test: warp-registration-test
+$(BUILD)/warpcandidates: tests/warpcandidates.c src/proto/warp/wbcandidate.c src/proto/warp/wbcandidate.h src/lib/jsonw.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-candidate-test
+warp-candidate-test: $(BUILD)/warpcandidates
+	$<
+test: warp-candidate-test
+
+.PHONY: warp-scan-owner-test
+warp-scan-owner-test:
+	python3 -B tests/warp-scan-owner.py "$(PKG)"
+$(BUILD)/warpslot: tests/warpslot.c src/proto/warp/wbslot.c src/proto/warp/wbslot.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-slot-test
+warp-slot-test: $(BUILD)/warpslot
+	$<
+test: warp-slot-test
+$(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h src/lib/ownerlease.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-gate-test
+warp-gate-test: $(BUILD)/warpgate
+	$<
+test: warp-gate-test
+$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+.PHONY: warp-route-test
+warp-route-test: $(BUILD)/warp-route
+	$<
+test: warp-route-test
+$(BUILD)/warpfix: tests/warpfix.c src/proto/warp/wbfix.c src/proto/warp/wbfix.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-fix-test
+warp-fix-test: $(BUILD)/warpfix
+	$<
+test: warp-fix-test
+.PHONY: warp-transaction-test
+warp-transaction-test:
+	sh tests/warp-transaction.sh "$(PKG)"
