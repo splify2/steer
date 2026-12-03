@@ -425,7 +425,7 @@ static void domain_init(const char *d) {
 static void tgws_hosts_at(const char *domain, int dc, int media, char out[2][160]) {
     if (strcasecmp(domain, TGWS_DOMAIN_DEFAULT)) {
         snprintf(out[0], 160, "kws%d.%s", dc, domain);
-        out[1][0] = '\0';    /* один DNS-хост: при отказе переходим к следующему домену */
+        strcpy(out[1], out[0]);   /* тот же хост: только быстрый повтор */
         return;
     }
     if (dc == 203) dc = 2;
@@ -1544,6 +1544,12 @@ static int read_init(int fd, unsigned char hs[HS_LEN], int timeout_ms) {
     return 1;
 }
 
+/* Быстрый отказ CF ещё может быть случайным; после полного срока нет смысла
+ * немедленно повторять тот же адрес. Другая запись (kwsN-1) — другой путь. */
+static int ws_second_name(const char *first, const char *second, long long elapsed_ms, int timeout_s) {
+    return strcmp(first, second) || elapsed_ms < (long long)timeout_s * 1000;
+}
+
 /* СРОК ЗАТИШЬЯ У ВЕБ-СОКЕТА — СВОЙ, в самом цикле. У прямых путей его держит poll в relay_fd
  * (IDLE_TIMEOUT_S без единого события — конец), а здесь poll просыпался раз в минуту, и
  * пустое пробуждение просто начинало цикл заново: сессия, в которой обе стороны замолчали
@@ -1971,7 +1977,9 @@ static int dial_core(short dc, short media, struct upstream *u_out,
     for (size_t d = 0; d < dom_n && !ok; d++) {
         int tcp0 = t_tcp_ok;
         tgws_hosts_at(doms[d], dc, media, cand);
-        for (int i = 0; i < 2 && cand[i][0] && !ok; i++) {
+        long long start_ms = mono_ms();
+        for (int i = 0; i < 2 && !ok; i++) {
+            if (i && !ws_second_name(cand[0], cand[1], mono_ms() - start_ms, UP_TIMEOUT_S)) break;
             sni = cand[i];
             tries++;
             memset(&u, 0, sizeof(u));
@@ -2812,7 +2820,9 @@ int tgws_probe(const struct tgws_opts *opt, int dc, int media, int direct, int t
     struct upstream u;
     memset(&u, 0, sizeof(u));
     u.fd = -1;
-    for (int i = 0; i < 2 && cand[i][0] && u.fd < 0; i++) {
+    long long start_ms = mono_ms();
+    for (int i = 0; i < 2 && u.fd < 0; i++) {
+        if (i && !ws_second_name(cand[0], cand[1], mono_ms() - start_ms, timeout_s)) break;
         sni = cand[i];
         if (ep) {
             snprintf(host, sizeof(host), "%s", ep);
