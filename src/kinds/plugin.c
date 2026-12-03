@@ -636,6 +636,11 @@ static int plugin_load(const char *root, const char *dirname, struct plugin *p, 
             if (ynode_get(ctl, "optional") && ynode_long(ynode_get(ctl, "optional"), &tv) == 0) c->ctl_optional = (int)tv;
             int lk = 0;
             if (ynode_get(ctl, "lock") && ynode_bool(ynode_get(ctl, "lock"), &lk) == 0) c->ctl_lock = lk;
+            const char *ctx = m_str(ctl,"context");
+            if (ynode_get(ctl,"context") && (!ctx || strcmp(ctx,"owner") || cf)) {
+                snprintf(why,sizeof why,"%s: ctl.context требует owner без conf",nm); ydoc_free(d); goto bad;
+            }
+            c->ctl_context = ctx != NULL;
             const char *body = m_str(ctl, "body");
             if (body && !strcmp(body, "file")) {
                 c->ctl_body_max = 16L * 1024 * 1024;
@@ -1811,7 +1816,15 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
     sb_str(&b, kj && *kj ? kj : "{}");
     free(ck);
     sb_str(&b, ",\"device\":");
-    sb_json(&b, out_has_device(o) ? o->device : "");
+    const char *device = out_has_device(o) ? o->device : "";
+    if (self_owned && o->canonical_members) {
+        /* The group device is a routing choice, not a transport identity. */
+        for (size_t i = 0; sp && i < sp->out_n; i++) {
+            const struct output *m = &sp->out[i];
+            if (m != o && out_owned_by(m, pl->id, o->name)) { device = m->device; break; }
+        }
+    }
+    sb_json(&b, device);
     sb_printf(&b, ",\"mark\":\"0x%08x\",\"mark_mask\":\"0x%08x\",\"table\":%d,\"ipv6\":%s", o->mark,
               plat()->mark_mask, o->table, out_route6(o) ? "true" : "false");
     sb_printf(&b, ",\"on_fail\":\"%s\"", o->on_fail == FAIL_DROP ? "drop" : o->on_fail == FAIL_ZAPRET ? "zapret" : "direct");

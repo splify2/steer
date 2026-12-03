@@ -19,6 +19,7 @@ struct wb_pt {
     unsigned port;
     int cls;
     int loss, rtt;
+    int warp_known;
     int warp;           /* trace сказал warp=on/plus */
     char colo[4];       /* IATA колонии Cloudflare */
     char cc[3];         /* страна колонии */

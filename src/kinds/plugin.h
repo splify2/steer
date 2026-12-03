@@ -67,6 +67,7 @@ struct plugin_cmd {
     size_t ctl_args_n;
     int ctl_optional;
     long ctl_body_max;          /* 0 — тела нет */
+    int ctl_context;            /* Приватный снимок владельца на stdin (ctl 1.6). */
     int ctl_lock;               /* изменяющая: в очереди с apply */
 };
 

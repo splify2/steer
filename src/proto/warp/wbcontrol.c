@@ -1,0 +1,604 @@
+/* warpbox API 1. The daemon hands a private snapshot to the adapter on stdin.
+ * Nothing here reads a spec or a registration. Mutations need a second, live
+ * capability (owner_fd); its lifetime is bounded by the daemon's apply queue. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "wbcontrol.h"
+#include "jsonw.h"
+
+#define DAY 86400
+#define MAX_IDS 128
+static const char *str(const struct pkj *j, const char *k) {
+    return pkj_str(pkj_get(j, k));
+}
+static long num(const struct pkj *j, const char *k, long def) {
+    long v;
+    return pkj_long(pkj_get(j, k), &v) ? def : v;
+}
+static void js(const char *v) {
+    if (v)
+        jsonw_str(stdout, v);
+    else
+        fputs("null", stdout);
+}
+static void jnum(const struct pkj *v) {
+    fputs(v && v->t == PKJ_NUM && v->integer ? v->s : "null", stdout);
+}
+static int err(const char *code) {
+    printf("{\"schema\":1,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\",\"args\":{},\"retry_after_s\":"
+           "null}}\n",
+           code, code);
+    return !strcmp(code, "invalid_argument") ? 2 : 1;
+}
+static int hexid(const char *s, size_t n) {
+    return s && strlen(s) == n && strspn(s, "0123456789abcdef") == n;
+}
+static int outname(const char *s) {
+    return s && *s && strlen(s) <= 31 &&
+           strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == strlen(s);
+}
+static const struct pkj *row(const struct pkj *a, const char *name) {
+    for (size_t i = 0; i < pkj_len(a); i++)
+        if (!strcmp(str(a->v[i], "out") ?: "", name)) return a->v[i];
+    return NULL;
+}
+static int slotof(const struct pkj *ms, const char *name) {
+    if (name)
+        for (size_t i = 0; i < pkj_len(ms); i++)
+            if (!strcmp(str(ms->v[i], "out") ?: "", name)) return (int)i + 1;
+    return 0;
+}
+static void slotprint(int n) {
+    if (n)
+        printf("%d", n);
+    else
+        fputs("null", stdout);
+}
+static void string_field(const struct pkj *obj, const char *name) {
+    printf(",\"%s\":", name);
+    js(str(obj, name));
+}
+static void counter(const struct pkj *m, const struct pkj *awg, const char *key, const char *old) {
+    const struct pkj *v = pkj_get(awg, old);
+    const char *s = v && v->t == PKJ_NUM ? v->s : str(m, key);
+    printf(",\"%s\":", key);
+    js(s && *s && strlen(s) <= 20 && strspn(s, "0123456789") == strlen(s) ? s : NULL);
+}
+struct history {
+    char id[33];
+    long long at;
+    int member, done;
+};
+#define HISTORY_MAX 20
+static int receipt_dir(const struct pkj *ctx, int create);
+static int read_history(int dir, const char *out, struct history events[HISTORY_MAX]);
+static void active_id(int dir, const char *out, char id[33]);
+static int status(const struct pkj *ctx) {
+    const char *e = str(ctx, "error");
+    if (e && strcmp(e, "not_applied")) return err(e);
+    const struct pkj *ms = pkj_get(ctx, "members"), *order = pkj_get(ctx, "order"), *state = pkj_get(ctx, "state"),
+                     *keys = pkj_get(ctx, "keys");
+    char why[120];
+    const char *raw = str(ctx, "state_json");
+    struct pkj *parsed = raw ? pkj_parse(raw, strlen(raw), why, sizeof why) : NULL;
+    if (raw) state = parsed;
+    long pid = num(ctx, "pid", 0);
+    if (!pid || num(state, "pid", 0) != pid ||
+        (pkj_get(state, "run") && strcmp(str(ctx, "run") ?: "", str(state, "run") ?: "-")))
+        state = NULL;
+    const struct pkj *reports = pkj_get(state, "members");
+    int selected = slotof(ms, str(ctx, "selected"));
+    int mq = !strcmp(str(keys, "transport") ?: "awg", "masque"), used = 0, healthy = 0, known = 0;
+    int strict = !strcmp(str(keys, "geo_policy") ?: "", "enforce") &&
+                 (str(keys, "countries") || str(keys, "exclude_countries") || pkj_len(pkj_get(keys, "countries")) ||
+                  pkj_len(pkj_get(keys, "exclude_countries")));
+    const char *mode = pkj_str(pkj_path(keys, "repair.mode")) ?: "legacy";
+    printf("{\"schema\":1,\"ok\":true,\"source\":");
+    js(e ? NULL : "managed");
+    string_field(ctx, "out");
+    string_field(ctx, "config_rev");
+    fputs(",\"transport\":", stdout);
+    js(e ? NULL : mq ? "masque" : "awg");
+    string_field(ctx, "pick");
+    fputs(",\"in_use\":", stdout);
+    fputs(pkj_bool(pkj_get(ctx, "in_use"), &used) ? "null" : used ? "true" : "false", stdout);
+    fputs(",\"order\":[", stdout);
+    for (size_t i = 0; i < pkj_len(order); i++) {
+        if (i) putchar(',');
+        slotprint(slotof(ms, pkj_str(order->v[i])));
+    }
+    fputs("],\"members\":[", stdout);
+    for (size_t i = 0; i < pkj_len(ms); i++) {
+        const struct pkj *m = ms->v[i], *r = row(reports, str(m, "out")), *awg = pkj_get(m, "awg"),
+                         *metrics = pkj_get(r, "metrics"), *geo = pkj_get(r, "geo");
+        int ok = 0;
+        const char *health = str(r, "health"), *reason = str(r, "reason"), *verdict = str(geo, "verdict");
+        if (!health) health = !pkj_bool(pkj_get(r, "ok"), &ok) ? (ok ? "healthy" : "down") : "unknown";
+        long stamp = num(geo, "observed_at", 0);
+        time_t now = time(NULL);
+        if (strict && (stamp <= 0 || now < stamp || now - stamp >= 180)) verdict = "unknown";
+        if (strict && (num(m, "eligible", 0) != 1 || !verdict || strcmp(verdict, "allowed"))) {
+            health = "ineligible";
+            reason = verdict && !strcmp(verdict, "rejected") ? "geo_rejected" : "geo_unknown";
+            verdict = !strcmp(reason, "geo_rejected") ? "rejected" : "unknown";
+        }
+        if (!strcmp(health, "healthy"))
+            healthy++;
+        else if (selected == (int)i + 1)
+            selected = 0;
+        known += strcmp(health, "unknown") != 0;
+        printf("%s{\"member\":%zu", i ? "," : "", i + 1);
+        string_field(m, "out");
+        string_field(m, "device");
+        fputs(",\"impl\":", stdout);
+        js(mq && r ? "masque" : str(awg, "impl"));
+        fputs(",\"health\":", stdout);
+        js(health);
+        fputs(",\"reason\":", stdout);
+        js(reason);
+        fputs(",\"endpoint\":", stdout);
+        if (str(r, "ip") && num(r, "port", 0) > 0) {
+            fputs("{\"ip\":", stdout);
+            js(str(r, "ip"));
+            printf(",\"port\":%ld}", num(r, "port", 0));
+        } else
+            fputs("null", stdout);
+        fputs(",\"pin\":null,\"geo\":{\"colo\":", stdout);
+        js(geo ? str(geo, "colo") : str(r, "colo"));
+        string_field(geo, "colo_country");
+        fputs(",\"seen_country\":", stdout);
+        js(geo ? str(geo, "seen_country") : str(r, "seen"));
+        string_field(geo, "city");
+        int warp = 0;
+        printf(",\"warp\":%s,\"observed_at\":", pkj_bool(pkj_get(geo, "warp"), &warp) ? "null"
+                                                : warp                                ? "true"
+                                                                                      : "false");
+        jnum(pkj_get(geo, "observed_at"));
+        fputs(",\"verdict\":", stdout);
+        js(verdict ?: "not_enforced");
+        fputs("},\"metrics\":{\"handshake_age_s\":", stdout);
+        jnum(awg ? pkj_get(awg, "handshake_ago") : pkj_get(metrics, "handshake_age_s"));
+        fputs(",\"connect_age_s\":", stdout);
+        jnum(pkj_get(metrics, "connect_age_s"));
+        fputs(",\"last_probe_at\":", stdout);
+        jnum(pkj_get(metrics, "last_probe_at"));
+        counter(metrics, awg, "rx_bytes", "rx");
+        counter(metrics, awg, "tx_bytes", "tx");
+        fputs("},\"generation\":", stdout);
+        jnum(pkj_get(r, "generation"));
+        printf(",\"capabilities\":%s}", r ? "[\"repair_reset\"]" : "[]");
+    }
+    fputs("],\"selected\":", stdout);
+    slotprint(selected);
+    fputs(",\"phase\":", stdout);
+    js(e                                         ? "not_applied"
+       : !pid                                    ? "stopped"
+       : !known                                  ? "starting"
+       : !healthy                                ? "failed"
+       : selected && healthy == (int)pkj_len(ms) ? "ready"
+                                                 : "degraded");
+    struct history events[HISTORY_MAX];
+    char active[33] = "";
+    int n = 0;
+    int dir = receipt_dir(ctx, 0);
+    const char *out = str(ctx, "out");
+    if (dir >= 0 && outname(out)) {
+        n = read_history(dir, out, events);
+        active_id(dir, out, active);
+    }
+    if (dir >= 0) close(dir);
+    printf(",\"sampled_at\":%lld,\"active_job\":", (long long)time(NULL));
+    js(*active ? active : NULL);
+    fputs(",\"repair\":{\"mode\":", stdout);
+    js(e ? NULL : mode);
+    fputs(",\"last_check_at\":null,\"max_attempts\":null,\"members\":[", stdout);
+    for (size_t i = 0; i < pkj_len(ms); i++) {
+        printf("%s{\"member\":%zu,\"dead_since\":null,\"attempts\":null,\"next_attempt_at\":null,\"state\":",
+               i ? "," : "", i + 1);
+        js(!strcmp(mode, "off") ? "off" : "idle");
+        fputs(",\"reason\":null,\"last_result\":null}", stdout);
+    }
+    fputs("],\"events\":[", stdout);
+    for (int i = 0; i < n && i < 5; i++) {
+        printf("%s{\"at\":%lld,\"member\":", i ? "," : "", events[i].at);
+        slotprint(events[i].member);
+        printf(",\"code\":\"%s\",\"args\":{\"job_id\":\"%s\"}}", events[i].done ? "repair_reset" : "interrupted",
+               events[i].id);
+    }
+    puts("]}}");
+    pkj_free(parsed);
+    return 0;
+}
+
+/* A receipt is also an intent record. ASCII fixed fields (no user text or
+ * keys), atomic replacement + directory fsync. Files survive helper deletion.
+ * Only one short commit under the daemon queue. A writer's crash releases the
+ * directory flock; a remaining intent then means interrupted, never replay. */
+struct receipt {
+    char rev[33], result[257];
+    long long created, finished;
+    int member, n, state;
+};
+enum { QUEUED, DONE, INTERRUPTED };
+static int private_dir(int dir, const char *name, int create) {
+    if (create && mkdirat(dir, name, 0700) && errno != EEXIST) return -1;
+    int fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat s;
+    if (fd >= 0 && (fstat(fd, &s) || s.st_uid != geteuid() || (s.st_mode & 077))) {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    return fd;
+}
+static int receipt_dir(const struct pkj *ctx, int create) {
+    const char *base = getenv("STEER_PLUGIN_CONF"), *inst = str(ctx, "instance");
+    if (!base || !hexid(inst, 16)) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* The daemon supplies <etc>/conf/<plugin>. Refuse a redirected or
+     * replaceable conf directory, not just symlinks at the receipt leaf. */
+    char *path = strdup(base);
+    if (!path) return -1;
+    char *leaf = strrchr(path, '/');
+    if (!leaf || leaf == path || !outname(leaf + 1)) { free(path); errno = EINVAL; return -1; }
+    *leaf++ = 0;
+    int parent = -1, conf = -1;
+    struct stat st;
+    if (create && mkdir(path, 0755) && errno != EEXIST) goto finish;
+    conf = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (conf < 0 || fstat(conf, &st)) goto finish;
+    if (st.st_uid != geteuid() || (st.st_mode & 022)) { errno = EPERM; goto finish; }
+    if (create && mkdirat(conf, leaf, 0700) && errno != EEXIST) goto finish;
+    parent = openat(conf, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent >= 0 && (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 022) ||
+                        (create && fsync(conf)))) {
+        close(parent); parent = -1; errno = EPERM;
+    }
+finish: {
+        int e = errno;
+        if (conf >= 0) close(conf);
+        free(path);
+        errno = e;
+    }
+    if (parent < 0) return -1;
+    char name[48];
+    snprintf(name, sizeof name, "jobs-%s", inst);
+    int dir = private_dir(parent, name, create);
+    int saved = errno;
+    if (dir >= 0 && create && fsync(parent)) {
+        saved = errno;
+        close(dir);
+        dir = -1;
+    }
+    close(parent);
+    errno = saved;
+    return dir;
+}
+static int save(int dir, const char *name, const struct receipt *r) {
+    unlinkat(dir, ".next", 0);
+    int fd = openat(dir, ".next", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int ok = dprintf(fd, "1 %s %lld %lld %d %d %d %s\n", r->rev, r->created, r->finished, r->member, r->n, r->state,
+                     r->result) > 0 &&
+             !fsync(fd);
+    if (close(fd) || !ok || renameat(dir, ".next", dir, name) || fsync(dir)) return -1;
+    return 0;
+}
+static int load(int dir, const char *name, struct receipt *r) {
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat s;
+    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_size > 512 || s.st_uid != geteuid() || (s.st_mode & 077)) {
+        close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    char extra;
+    int n = fscanf(f, "1 %32s %lld %lld %d %d %d %256s %c", r->rev, &r->created, &r->finished, &r->member, &r->n,
+                   &r->state, r->result, &extra);
+    fclose(f);
+    return n == 7 && hexid(r->rev, 32) && r->n >= 1 && r->n <= 255 && r->member >= 0 && r->member <= r->n &&
+                   r->state >= 0 && r->state <= INTERRUPTED && strlen(r->result) == (size_t)r->n &&
+                   strspn(r->result, "-01") == strlen(r->result)
+               ? 1
+               : -1;
+}
+/* The bounded, non-secret audit ring is independent of receipt expiry. The
+ * authoritative transaction result remains the receipt, not this projection. */
+static int read_history(int dir, const char *out, struct history events[HISTORY_MAX]) {
+    char path[64];
+    snprintf(path, sizeof path, ".history-%s", out);
+    int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat s;
+    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || (s.st_mode & 077) || s.st_uid != geteuid() || s.st_size > 2048) {
+        close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    int n = 0;
+    while (n < HISTORY_MAX) {
+        struct history *e = &events[n];
+        int rc = fscanf(f, "%32s %lld %d %d", e->id, &e->at, &e->member, &e->done);
+        if (rc == EOF && !ferror(f)) break;
+        if (rc != 4 || !hexid(e->id, 32) || e->member < 0 || e->member > 255 || (e->done != 0 && e->done != 1)) {
+            n = -1;
+            break;
+        }
+        ++n;
+    }
+    fclose(f);
+    return n;
+}
+static int audit(int dir, const char *out, const char *id, const struct receipt *r) {
+    struct history v[HISTORY_MAX];
+    int n = read_history(dir, out, v);
+    if (n < 0) return -1;
+    for (int i = 0; i < n; ++i)
+        if (!strcmp(v[i].id, id)) {
+            if (v[i].done == (r->state == DONE) && v[i].at == r->finished) return 0;
+            memmove(v + i, v + i + 1, (n - i - 1) * sizeof *v);
+            --n;
+            break;
+        }
+    /* A terminal receipt outlived its audit rename, or outlived the ring. */
+    if (n == HISTORY_MAX && r->finished <= v[n - 1].at) return 0;
+    char path[64];
+    snprintf(path, sizeof path, ".history-%s", out);
+    unlinkat(dir, ".audit-next", 0);
+    int fd = openat(dir, ".audit-next", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int ok = dprintf(fd, "%s %lld %d %d\n", id, r->finished, r->member, r->state == DONE) > 0;
+    for (int i = 0; ok && i < n && i < HISTORY_MAX - 1; i++)
+        ok = dprintf(fd, "%s %lld %d %d\n", v[i].id, v[i].at, v[i].member, v[i].done) > 0;
+    ok = ok && !fsync(fd);
+    return close(fd) || !ok || renameat(dir, ".audit-next", dir, path) || fsync(dir) ? -1 : 0;
+}
+static void active_id(int dir, const char *out, char id[33]) {
+    int fd = openat(dir, ".active", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    char data[80];
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
+        flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK) {
+        ssize_t n = pread(fd, data, sizeof(data) - 1, 0);
+        size_t len = strlen(out);
+        if (n == (ssize_t)(len + 33)) {
+            data[n] = 0;
+            if (!memcmp(data, out, len) && data[len] == '@' && hexid(data + len + 1, 32))
+                memcpy(id, data + len + 1, 33);
+        }
+    }
+    close(fd);
+}
+/* The directory lock serializes writers. A separate lock identifies the actual
+ * mutation, not stale intents from an unrelated interrupted request. */
+static int active_start(int dir, const char *name) {
+    unlinkat(dir, ".active", 0);
+    int fd = openat(dir, ".active", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0 && (write(fd, name, strlen(name)) != (ssize_t)strlen(name) || flock(fd, LOCK_EX | LOCK_NB))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+static int job(const char *id, const struct receipt *r, int ack) {
+    const char *state = r->state == DONE ? "succeeded" : r->state == INTERRUPTED ? "failed" : "queued";
+    printf("{\"schema\":1,\"ok\":true,\"job_id\":\"%s\",\"config_rev\":\"%s\",\"action\":\"repair_reset\",\"state\":\"%"
+           "s\"",
+           id, r->rev, ack ? "queued" : state);
+    if (ack) {
+        puts("}");
+        return 0;
+    }
+    printf(",\"created_at\":%lld,\"updated_at\":%lld,\"finished_at\":", r->created, r->finished ?: r->created);
+    if (r->finished)
+        printf("%lld", r->finished);
+    else
+        fputs("null", stdout);
+    printf(",\"phase\":%s,\"scan\":null,\"results\":[", r->state ? "\"done\"" : "null");
+    int first = 1;
+    for (int i = 1; i <= r->n; i++)
+        if (!r->member || r->member == i) {
+            printf("%s{\"member\":%d,\"state\":\"%s\",\"old_endpoint\":null,\"new_endpoint\":null,\"old_preserved\":%s,"
+                   "\"error\":%s}",
+                   first ? "" : ",", i,
+                   r->state == DONE          ? (r->result[i - 1] == '1' ? "changed" : "unchanged")
+                   : r->state == INTERRUPTED ? "failed"
+                                             : "pending",
+                   r->state == DONE ? "true" : "null",
+                   r->state == INTERRUPTED
+                       ? "{\"code\":\"interrupted\",\"message\":\"interrupted\",\"args\":{},\"retry_after_s\":null}"
+                       : "null");
+            first = 0;
+        }
+    puts("]}");
+    return 0;
+}
+static struct pkj *request(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char buf[8193], why[100];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    int bad = ferror(f);
+    fclose(f);
+    return bad || n > 8192 ? NULL : pkj_parse(buf, n, why, sizeof why);
+}
+static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job, const struct pkj *req) {
+    const char *out = a->pos[0], *id = read_job ? a->pos[1] : str(req, "request_id"), *rev = str(req, "config_rev"),
+               *act = str(req, "action");
+    if (!outname(out) || strcmp(out, str(ctx, "out") ?: "") || !hexid(id, 32)) return err("invalid_argument");
+    int member = 0;
+    long slot = num(req, "member", -1);
+    if (!read_job) {
+        if (!hexid(rev, 32) || !act || (!str(req, "member") && (slot < 1 || slot > 255)) ||
+            (str(req, "member") && strcmp(str(req, "member"), "all")))
+            return err("invalid_argument");
+        if (slot > 0) member = (int)slot;
+        for (size_t i = 0; i < req->n; i++)
+            for (size_t j = 0; j < i; j++)
+                if (!strcmp(req->k[i], req->k[j])) return err("invalid_argument");
+        if (req->n != 4) return err("invalid_argument");
+    }
+    int count = (int)pkj_len(pkj_get(ctx, "members"));
+    const char *reject = str(ctx, "error");
+    if (!read_job && !reject) {
+        if (strcmp(rev, str(ctx, "config_rev") ?: ""))
+            reject = "stale_revision";
+        else if (member > count || count < 1 || count > 255)
+            reject = "invalid_argument";
+        else if (strcmp(act, "repair_reset"))
+            reject = "not_supported";
+        else if (num(ctx, "owner_fd", -1) < 0 || num(ctx, "lease_fd", -1) < 0)
+            reject = "helper_unavailable";
+    }
+    int dir = receipt_dir(ctx, !read_job && !reject);
+    const char *failure = "io_error";
+    int rc = 1, active = -1;
+    if (dir < 0) return err(errno != ENOENT ? failure : read_job ? "job_expired" : reject ?: "io_error");
+    /* Readers can report queued during the local commit without blocking. */
+    int exclusive = flock(dir, LOCK_EX | LOCK_NB) == 0;
+    if (!exclusive && !read_job) {
+        close(dir);
+        return err("busy");
+    }
+    char file[80];
+    snprintf(file, sizeof file, "%s@%s", out, id);
+    struct receipt r = {0};
+    int old = load(dir, file, &r);
+    time_t now = time(NULL);
+    if (old < 0) goto end;
+    if (old && now - r.created >= DAY) old = 0;
+    if (old) {
+        if (!read_job && (strcmp(r.rev, rev) || strcmp(act, "repair_reset") || r.member != member)) {
+            failure = "idempotency_conflict";
+            goto end;
+        }
+        if (exclusive && r.state == QUEUED) {
+            r.state = INTERRUPTED;
+            r.finished = now;
+            if (save(dir, file, &r)) goto end;
+        }
+        if (exclusive && r.state != QUEUED && audit(dir, out, id, &r)) goto end;
+        rc = job(id, &r, 0);
+        goto leave;
+    }
+    if (read_job) {
+        failure = "job_expired";
+        goto end;
+    }
+    if (reject) {
+        failure = reject;
+        goto end;
+    }
+    long owner = num(ctx, "owner_fd", -1);
+    if (owner < 0) {
+        failure = "helper_unavailable";
+        goto end;
+    }
+    DIR *d = fdopendir(dup(dir));
+    if (!d) goto end;
+    int ids = 0;
+    struct dirent *ent;
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) {
+            if (errno) ids = -1;
+            break;
+        }
+        if (ent->d_name[0] == '.' && !strchr(ent->d_name, '@')) continue;
+        struct receipt item;
+        if (load(dir, ent->d_name, &item) != 1) {
+            ids = -1;
+            break;
+        }
+        if (now - item.created >= DAY) {
+            if (unlinkat(dir, ent->d_name, 0)) {
+                ids = -1;
+                break;
+            }
+        } else
+            ids++;
+    }
+    closedir(d);
+    if (ids < 0) goto end;
+    if (ids >= MAX_IDS) {
+        failure = "rate_limited";
+        goto end;
+    }
+    snprintf(r.rev, sizeof r.rev, "%s", rev);
+    r.n = count;
+    r.member = member;
+    r.created = now;
+    r.state = QUEUED;
+    r.finished = 0;
+    memset(r.result, '-', count);
+    r.result[count] = 0;
+    active = active_start(dir, file);
+    if (active < 0 || save(dir, file, &r)) goto end;
+    unsigned char changed[256] = {0};
+    r.state = wb_owner_request((int)owner, (int)num(ctx, "lease_fd", -1), member, changed) ? INTERRUPTED : DONE;
+    if (r.state == DONE)
+        for (int i = 0; i < count; i++)
+            r.result[i] = changed[i + 1] ? '1' : '0';
+    r.finished = time(NULL);
+    if (save(dir, file, &r) || audit(dir, out, id, &r)) goto end;
+    rc = job(id, &r, 1);
+    goto leave;
+end:
+    rc = err(failure);
+leave:
+    if (active >= 0) close(active);
+    close(dir);
+    return rc;
+}
+int wb_control(const struct pk_args *a) {
+    /* A direct CLI invocation is not a trusted broker, even with a spec. */
+    if (!getenv("STEER_CTL_CONTEXT")) return err("not_applied");
+    char why[120];
+    struct pkj *ctx = pkj_load("-", why, sizeof why);
+    if (num(ctx, "broker", 0) != 1) {
+        pkj_free(ctx);
+        return err("not_applied");
+    }
+    int rc = 0;
+    struct pkj *req = NULL;
+    if (!strcmp(a->cmd, "warp-caps"))
+        puts("{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
+             "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
+             "\"managed\"],\"repair_modes\":[\"legacy\",\"off\"],\"actions\":[\"repair_reset\"],\"limits\":{\"count\":"
+             "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180}}");
+    else if (!strcmp(a->cmd, "warp-status"))
+        rc = status(ctx);
+    else if (!strcmp(a->cmd, "warp-job"))
+        rc = perform(ctx, a, 1, NULL);
+    else if (strcmp(a->cmd, "warp-action") || a->npos != 2)
+        rc = err("invalid_argument");
+    else {
+        req = request(a->pos[1]);
+        rc = !req || req->t != PKJ_OBJ ? err("invalid_argument") : perform(ctx, a, 0, req);
+    }
+    pkj_free(req);
+    pkj_free(ctx);
+    return rc;
+}

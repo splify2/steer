@@ -44,10 +44,10 @@
 #define MQ_AUTH  "cloudflareaccess.com"
 #define MQ_PROTO "cf-connect-ip"
 
-static long mono_ms(void) {
+static int64_t mono_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000L;
 }
 
 /* ---- целые QUIC (RFC 9000, 16) ---------------------------------------------------------------- */
@@ -389,7 +389,7 @@ static uint16_t csum16(const uint8_t *p, size_t n) {
     return (uint16_t)~s;
 }
 
-struct probe { long sent_at; int got; uint16_t id; };
+struct probe { int64_t sent_at; int got; uint16_t id; };
 
 static void probe_ip(void *u, const uint8_t *p, size_t n) {
     struct probe *pr = u;
@@ -406,7 +406,7 @@ int wb_mq_probe(const struct wb_mq_cfg *c, int timeout_ms, int *rtt_ms, char *wh
     m.on_ip = probe_ip;
     m.u = &pr;
     if (mq_open(&m, c, why, wn) != 0) return -1;
-    long end = mono_ms() + timeout_ms;
+    int64_t end = mono_ms() + timeout_ms;
     int sent = 0, rc = -1;
     while (mono_ms() < end && m.state >= 0 && !pr.got) {
         if (m.state == 2 && !sent) {
@@ -459,6 +459,7 @@ struct wb_mq {
     struct wb_mq_cfg cfg;
     int ev;                     /* eventfd: остановка и новая точка */
     int tun;
+    struct wb_mq_stats stats;
     volatile int stop, retarget, up;
     char why[160];
     struct mq m;
@@ -519,7 +520,11 @@ static int tun_open(const struct wb_mq_cfg *c, char *why, size_t wn) {
 
 static void tun_ip(void *u, const uint8_t *p, size_t n) {
     struct wb_mq *t = u;
-    if (write(t->tun, p, n) < 0) { /* очередь TUN полна — пакет теряется, как на любой линии */ }
+    if (write(t->tun, p, n) == (ssize_t)n) {
+        pthread_mutex_lock(&t->mu);
+        t->stats.rx += n;
+        pthread_mutex_unlock(&t->mu);
+    }
 }
 
 static void *mq_thread(void *arg) {
@@ -545,7 +550,7 @@ static void *mq_thread(void *arg) {
             e.data.u32 = 1; epoll_ctl(ep, EPOLL_CTL_ADD, qc_fd(t->m.q), &e);
             e.data.u32 = 2; epoll_ctl(ep, EPOLL_CTL_ADD, t->tun, &e);
             e.data.u32 = 3; epoll_ctl(ep, EPOLL_CTL_ADD, t->ev, &e);
-            long up_at = 0;
+            int64_t up_at = 0;
             while (!t->stop && !t->retarget && t->m.state >= 0) {
                 int was = t->m.state;
                 struct epoll_event ev[8];
@@ -564,20 +569,29 @@ static void *mq_thread(void *arg) {
                             if (t->m.state != 2) continue;
                             pkt[0] = (uint8_t)t->m.qsid;
                             pkt[1] = 0x00;
-                            qc_datagram_send(t->m.q, pkt, (size_t)r + 2);
+                            if (qc_datagram_send(t->m.q, pkt, (size_t)r + 2) == 0) {
+                                pthread_mutex_lock(&t->mu);
+                                t->stats.tx += (uint64_t)r;
+                                pthread_mutex_unlock(&t->mu);
+                            }
                         }
                     }
                 }
                 if (t->m.state == 2 && was != 2) {
                     up_at = mono_ms();
-                    t->up = 1;
                     pthread_mutex_lock(&t->mu);
+                    if (c.session && !t->retarget) c.session(c.session_arg, 1);
+                    t->up = 1;
+                    t->stats.generation++;
+                    t->stats.connected_ms = up_at;
                     t->why[0] = '\0';
                     pthread_mutex_unlock(&t->mu);
                 }
             }
-            t->up = 0;
             pthread_mutex_lock(&t->mu);
+            if (c.session) c.session(c.session_arg, 0);
+            t->up = 0;
+            t->stats.connected_ms = 0;
             if (t->m.why[0]) snprintf(t->why, sizeof(t->why), "%s", t->m.why);
             pthread_mutex_unlock(&t->mu);
             close(ep);
@@ -628,6 +642,9 @@ void wb_mq_retarget(struct wb_mq *t, const char *ep, unsigned port) {
     pthread_mutex_lock(&t->mu);
     snprintf(t->cfg.ep, sizeof(t->cfg.ep), "%s", ep);
     t->cfg.port = port;
+    if (t->cfg.session) t->cfg.session(t->cfg.session_arg, 0);
+    t->up = 0;
+    t->stats.connected_ms = 0;
     t->retarget = 1;
     pthread_mutex_unlock(&t->mu);
     kick(t);
@@ -636,8 +653,17 @@ void wb_mq_retarget(struct wb_mq *t, const char *ep, unsigned port) {
 int wb_mq_up(struct wb_mq *t, char *why, size_t wn) {
     pthread_mutex_lock(&t->mu);
     if (why && wn) snprintf(why, wn, "%s", t->why);
+    int up = t->up;
     pthread_mutex_unlock(&t->mu);
-    return t->up;
+    return up;
+}
+
+void wb_mq_stats(struct wb_mq *t, struct wb_mq_stats *out) {
+    memset(out, 0, sizeof(*out));
+    if (!t) return;
+    pthread_mutex_lock(&t->mu);
+    *out = t->stats;
+    pthread_mutex_unlock(&t->mu);
 }
 
 void wb_mq_stop(struct wb_mq *t) {

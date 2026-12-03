@@ -133,6 +133,7 @@ struct helper {
     int64_t reselect_until_ms;
 
     /* Демон: труба событий (конец чтения; -1 — нет) и недочитанная строка. */
+    char owner_run[80];
     int evfd;
     int ev_discard;              /* слишком длинная строка: пропускать до её LF */
     size_t evlen;
@@ -166,6 +167,7 @@ int helper_write(FILE *w, const struct helper *h);
 int helper_read(FILE *r, struct helper *h);
 
 /* Сколько помощников нужно самое большее по спеке: выходы, службы плагинов и резолвер. */
+int helper_matches(const struct spec *sp, const struct output *o, const struct helper *h);
 size_t helpers_max(const struct spec *sp);
 
 /* Состав помощников по разобранной спеке — в порядке зависимостей via: цель раньше того, чей
@@ -288,6 +290,7 @@ int supd_dnsd_flush(void);
 
 /* Состояние помощника выхода out из памяти демона. NULL — демон не супервизор (--supervise нет)
  * или у выхода нет помощника. */
+const struct helper *supd_owner(const struct steerd *d,const char *id,const char *out);
 const struct helper_state *helper_state_of(const struct steerd *d, const char *out);
 /* Приговор члену группы от помощника группы (событие member, supd.c): 0 — мёртв, 1 — жив, -1 — не
  * сказано (или помощник с тех пор вышел). */

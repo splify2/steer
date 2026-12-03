@@ -384,6 +384,9 @@ struct output {
      * ключи по схеме (JSON) — для {conf} помощника (steer-api.md, 1.4). NULL у остальных. */
     const char *owner_kind;
     const char *owner_keys;
+    uint64_t owner_signature, owner_revision; /* daemon-local; never part of {conf} */
+    int canonical_members;
+    unsigned verdict_ttl; /* Только подготовленный член: без свежего member ok:1 непригоден. */
     /* НЕДОСТУПНОСТЬ: вид выхода не работает здесь и сейчас — нужен плагин, плагин отключён, спека не
      * подготовлена. Причина для человека; NULL — доступен. У такого выхода вид unavail (kind.h),
      * он `failed` и живёт по своему on_fail, остальные выходы работают. unavail_plugin — id плагина,

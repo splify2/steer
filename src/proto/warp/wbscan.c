@@ -42,6 +42,7 @@
 #include "wbns.h"
 #include "wbping.h"
 #include "wbscan.h"
+#include "wbpolicy.h"
 
 #define WB_RAND 10
 #define WB_PAR 16
@@ -217,7 +218,7 @@ static void trace_field(const char *body, const char *key, char *dst, size_t n) 
     for (const char *l = body; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
         if (!strncmp(l, key, kl) && l[kl] == '=') {
             size_t v = strcspn(l + kl + 1, "\r\n");
-            snprintf(dst, n, "%.*s", (int)v, l + kl + 1);
+            if (v<n) { memcpy(dst,l+kl+1,v); dst[v]=0; }
             return;
         }
 }
@@ -233,36 +234,45 @@ static int trace_via(const struct wb_route *rt, struct wb_pt *p) {
         char w[16];
         trace_field(r.body, "colo", p->colo, sizeof(p->colo));
         trace_field(r.body, "loc", p->seen, sizeof(p->seen));
+        wb_cc_normalize(p->seen);
         trace_field(r.body, "warp", w, sizeof(w));
         p->warp = !strcmp(w, "on") || !strcmp(w, "plus");
-        ok = p->colo[0] != '\0';
+        p->warp_known = p->warp || !strcmp(w, "off");
+        /* Candidate scoring needs a colo. A live trace still supplies independent
+         * evidence about the exit country if the colo is missing. */
+        ok = rt || p->colo[0];
     }
     wb_resp_free(&r);
     return ok ? 0 : -1;
 }
 
-int wb_trace_dev(const char *dev, struct wb_pt *p) {
-    struct wb_route rt = { .dev = dev };
-    return trace_via(&rt, p);
-}
+
 
 /* Город и страна колонии — speed.cloudflare.com/meta; адрес разрешается в пространстве роутера. */
-static void meta_via(const char *addr, struct wb_pt *p) {
-    if (!addr[0]) return;
+static void meta_via(const struct wb_route *rt, const char *addr, struct wb_pt *p) {
+    if (addr && !addr[0]) return;
     struct wb_req q = { .host = "speed.cloudflare.com", .addr = addr, .method = "GET", .path = "/meta",
                         .headers = "Referer: https://speed.cloudflare.com\r\nUser-Agent: Mozilla/5.0\r\n",
                         .timeout_ms = 8000 };
     struct wb_resp r;
     char why[256];
-    if (wb_https(&q, NULL, &r, why, sizeof(why)) != 0) return;
+    if (wb_https(&q, rt, &r, why, sizeof(why)) != 0) return;
     if (r.status == 200 && r.body) {
         char colo[8] = "";
         if (wb_json_get(r.body, "colo.iata", colo, sizeof(colo)) == 0 && strlen(colo) == 3 && !strcmp(colo, p->colo)) {
-            wb_json_get(r.body, "colo.cca2", p->cc, sizeof(p->cc));
+            if (wb_json_get(r.body, "colo.cca2", p->cc, sizeof(p->cc))) p->cc[0] = 0;
+            wb_cc_normalize(p->cc);
             wb_json_get(r.body, "colo.city", p->city, sizeof(p->city));
         }
     }
     wb_resp_free(&r);
+}
+
+int wb_trace_dev(const char *dev, struct wb_pt *p) {
+    struct wb_route rt = {.dev = dev};
+    if (!dev || !*dev || trace_via(&rt, p)) return -1;
+    meta_via(&rt, NULL, p);
+    return 0;
 }
 
 static int cc_in(const char *c, const char (*l)[3], size_t n) {
@@ -351,7 +361,7 @@ static int judge(struct wb_scan *s, const char *dev, const char *meta_addr, stru
         if (pr == 0 && pg.got == 0) pr = wb_ping_burst("8.8.8.8", 10, 200, 2000, &pg);
         if (pr == 0 && pg.got && !pg.torn) {
             tr = trace_via(NULL, p);
-            if (tr == 0) meta_via(meta_addr, p);
+            if (tr == 0) meta_via(NULL,meta_addr, p);
         }
         wb_ns_leave(old);
     }

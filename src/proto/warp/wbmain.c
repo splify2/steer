@@ -43,6 +43,12 @@
 #include "wbping.h"
 #include "wbreg.h"
 #include "wbscan.h"
+#include "wbpolicy.h"
+#include "wbcontrol.h"
+#include "ownerlease.h"
+#include <poll.h>
+#include <sys/socket.h>
+#include <net/if.h>
 
 #define LOG(...) fprintf(stderr, "steer[warpbox]: " __VA_ARGS__)
 
@@ -88,6 +94,21 @@ struct member {
     int replaced;               /* замен подряд без успеха */
     int pt_saved;               /* колония и страна точки записаны в .pt */
     int awg;                    /* член awg (transport: awg); иначе MASQUE */
+    const struct wb *owner;
+    unsigned long long mq_generation;
+    int strict, had_device;
+    struct {
+        pthread_mutex_t mu;
+        pthread_t thread;
+        unsigned epoch;
+        int started, enabled, verdict;
+        unsigned ifindex;
+        time_t sampled;
+        struct wb_pt point;
+    } geo;
+    struct wb_pt observed;
+    time_t observed_at, last_probe;
+    int verdict;                /* -1 неизвестно, 0 запрещено, 1 допущено */
     int said;                   /* последний приговор демону (member): 1, 0, -1; 2 — ещё не говорили */
     char bad_ip[48];            /* точка, которую только что сняли: в подбор не берётся WB_BAD_S */
     unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
@@ -109,6 +130,8 @@ struct wb {
     time_t opt_at;              /* следующий замер «самой быстрой точки» */
     int ns;
     int obfs;
+    pthread_mutex_t counters;
+    int optimization, repair_off;
     int mq;                     /* transport: masque */
     int mask;
     char i1[8192];
@@ -161,7 +184,59 @@ static int member_reg(struct member *m, int fresh) {
 /* Приговор члену — демону (событие member, daemon/supd.c): 0 — мёртв, ядро уводит группу с него в
  * этом же проходе сторожа, не дожидаясь, пока рукопожатие устареет (у awg это до трёх минут); 1 —
  * жив; -1 — не знаю (новая точка ещё не проверена): решает ядро по рукопожатию. Только при смене. */
+/* Only the monitor can admit a strict session. Transport callbacks fence
+ * in-flight HTTPS probes when CONNECT changes without a new TUN/ifindex. */
+static void geo_session(void *arg, int enabled) {
+    struct member *m = arg;
+    if (!m->strict) return;
+    pthread_mutex_lock(&m->geo.mu);
+    ++m->geo.epoch;
+    m->geo.enabled = enabled;
+    m->geo.verdict = -1;
+    m->geo.sampled = 0;
+    evline_emit("member", "out", EVLINE_STR, m->name, "ok", EVLINE_INT, 0L, (const char *)NULL);
+    pthread_mutex_unlock(&m->geo.mu);
+}
+static void *geo_monitor(void *arg) {
+    struct member *m = arg;
+    const struct wb *w = m->owner;
+    for (; !g_stop;) {
+        pthread_mutex_lock(&m->geo.mu);
+        unsigned epoch = m->geo.epoch;
+        int enabled = m->geo.enabled;
+        pthread_mutex_unlock(&m->geo.mu);
+        if (!enabled) {
+            nap(1);
+            continue;
+        }
+        struct wb_pt pt = {0};
+        unsigned idx = if_nametoindex(m->device);
+        int known = idx && !wb_trace_dev(m->device, &pt) && idx == if_nametoindex(m->device);
+        int verdict = known ? wb_geo_verdict(&pt, w->cc, w->cc_n, w->xcc, w->xcc_n, 0) : -1;
+        pthread_mutex_lock(&m->geo.mu);
+        if (epoch == m->geo.epoch) {
+            m->geo.ifindex = idx;
+            m->geo.point = pt;
+            m->geo.sampled = known ? time(NULL) : 0;
+            m->geo.verdict = verdict;
+            evline_emit("member", "out", EVLINE_STR, m->name, "ifindex", EVLINE_INT, (long)idx, "ok", EVLINE_INT,
+                        (long)(verdict == 1), (const char *)NULL);
+        }
+        pthread_mutex_unlock(&m->geo.mu);
+        nap(30); /* independent of registration, scans and other members */
+    }
+    return NULL;
+}
 static void member_say(struct member *m, int v) {
+    if (v == -1) {
+        m->observed_at = 0;
+        m->verdict = -1;
+        m->ok = 0;
+    }
+    if (m->strict) {
+        if (v < 0 && m->awg) geo_session(m, 0);
+        return;
+    }
     if (m->said == v) return;
     m->said = v;
     evline_emit("member", "out", EVLINE_STR, m->name, "ok", EVLINE_INT, (long)v, (const char *)NULL);
@@ -310,16 +385,32 @@ static int member_alive(struct member *m) {
     /* Устройство есть? У awg — спросом WireGuard (оно же «наше по виду»), у MASQUE — TUN модуля,
      * который держит сам поток туннеля (mq_alive зовёт сюда, только когда туннель поднят). */
     if (m->awg && awg_scan_stat(m->device, -1, &hs, &rx, &tx) != 0) return -1;
+    m->had_device=1;
     struct wb_ping pg;
     int echo = wb_ping_dev(m->device, "1.1.1.1", 3, 200, 1500, &pg) == 0 && pg.got > 0;
-    if (echo && m->colo[0] && m->seen[0]) return 1;
+
+    if (m->strict) {
+        pthread_mutex_lock(&m->geo.mu);
+        if (m->awg) m->geo.enabled = 1;
+        m->observed = m->geo.point;
+        m->observed_at = m->geo.sampled;
+        m->verdict = m->geo.verdict;
+        pthread_mutex_unlock(&m->geo.mu);
+        return echo || (m->observed_at && m->verdict >= 0);
+    }
+    if (echo && m->observed_at && time(NULL) >= m->observed_at && time(NULL) - m->observed_at < 180) return 1;
     struct wb_pt p;
     memset(&p, 0, sizeof(p));
     if (wb_trace_dev(m->device, &p) == 0) {
+        m->observed = p;
+        m->observed_at = time(NULL);
+        const struct wb *w = m->owner;
+        m->verdict = wb_geo_verdict(&p, w->cc, w->cc_n, w->xcc, w->xcc_n, 0);
         if (p.colo[0]) snprintf(m->colo, sizeof(m->colo), "%s", p.colo);
         if (p.seen[0]) snprintf(m->seen, sizeof(m->seen), "%s", p.seen);
         return 1;
     }
+    m->verdict = -1;
     return echo;
 }
 
@@ -478,6 +569,7 @@ static int mq_assign(struct wb *w, const int *need) {
         snprintf(c.ep, sizeof(c.ep), "%s", t[best].c.ep);
         c.port = t[best].c.port;
         char why[200] = "";
+        if(m->strict){c.session=geo_session;c.session_arg=m;}
         if (!m->mq) {
             if (wb_mq_start(&c, &m->mq, why, sizeof(why)) != 0) { LOG("%s: туннель не поднят — %s\n", m->name, why); continue; }
         } else
@@ -505,7 +597,17 @@ static int mq_alive(struct member *m) {
         if (why[0] && m->ok) LOG("%s: туннель MASQUE не работает — %s\n", m->name, why);
         return 0;
     }
-    return member_alive(m) == 1;
+    struct wb_mq_stats before, after;
+    wb_mq_stats(m->mq, &before);
+    int alive = member_alive(m);
+    wb_mq_stats(m->mq, &after);
+    m->mq_generation = after.generation;
+    if (!after.connected_ms || before.generation != after.generation) {
+        m->verdict = -1;
+        m->observed_at = 0;
+        return 0;
+    }
+    return alive == 1;
 }
 
 /* ---- самая быстрая точка (решение владельца 2026-10-12: «самый быстрый, не держа кучу интерфейсов») --
@@ -626,23 +728,95 @@ static void opt_pass(struct wb *w) {
  * state — только когда что-то изменилось. */
 static char *g_state_last;
 
-static void state_write(const struct wb *w, const char *why) {
+static void nullable_str(FILE *f, const char *s) {
+    if (s && *s)
+        jsonw_str(f, s);
+    else
+        fputs("null", f);
+}
+static void nullable_num(FILE *f, int known, long long v) {
+    if (known)
+        fprintf(f, "%lld", v);
+    else
+        fputs("null", f);
+}
+
+static void state_write(struct wb *w, const char *why) {
     char *buf = NULL;
     size_t bn = 0;
     FILE *f = open_memstream(&buf, &bn);
     if (!f) return;
-    fprintf(f, "{\"pid\":%ld", (long)getpid());
+    fprintf(f, "{\"pid\":%ld,\"run\":", (long)getpid()); nullable_str(f,getenv("STEER_OWNER_RUN"));
     if (w->obfs) fprintf(f, ",\"mask\":\"%s\"", wb_mask_name(w->mask));
     if (why && why[0]) { fputs(",\"why\":", f); jsonw_str(f, why); }
     fputs(",\"members\":[", f);
     for (size_t i = 0; i < w->n; i++) {
-        const struct member *m = &w->m[i];
+        struct member *m = &w->m[i];
         fprintf(f, "%s{\"out\":", i ? "," : "");
         jsonw_str(f, m->name);
         if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
         if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
         if (m->seen[0]) { fputs(",\"seen\":", f); jsonw_str(f, m->seen); }
-        fprintf(f, ",\"ok\":%s}", m->ok ? "true" : "false");
+        struct wb_mq_stats mq;
+        wb_mq_stats(m->mq, &mq);
+        int current = !w->mq || (mq.connected_ms && mq.generation == m->mq_generation);
+        if (m->strict) {
+            pthread_mutex_lock(&m->geo.mu);
+            m->observed = m->geo.point;
+            m->observed_at = m->geo.sampled;
+            m->verdict = m->geo.verdict;
+            current = m->geo.enabled && (!w->mq || mq.connected_ms) && m->geo.ifindex &&
+                      m->geo.ifindex == if_nametoindex(m->device);
+            pthread_mutex_unlock(&m->geo.mu);
+        }
+        int observed = current && m->observed_at;
+        time_t now = time(NULL);
+        int fresh = observed && now >= m->observed_at && now - m->observed_at < 180;
+        int ok = current && (m->strict ? fresh && m->verdict == 1 : m->ok);
+        fprintf(f, ",\"member\":%zu,\"device\":", i + 1);
+        jsonw_str(f, m->device);
+        fprintf(f, ",\"ok\":%s,\"health\":", ok ? "true" : "false");
+        jsonw_str(f, ok                                         ? "healthy"
+                     : !m->last_probe                           ? "unknown"
+                     : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
+                                                                : "down");
+        fputs(",\"reason\":", f);
+        nullable_str(f, ok ? NULL : m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL);
+        fputs(",\"geo\":{\"colo\":", f);
+        nullable_str(f, observed ? m->observed.colo : NULL);
+        fputs(",\"colo_country\":", f);
+        nullable_str(f, observed ? m->observed.cc : NULL);
+        fputs(",\"seen_country\":", f);
+        nullable_str(f, observed ? m->observed.seen : NULL);
+        fputs(",\"city\":", f);
+        nullable_str(f, observed ? m->observed.city : NULL);
+        fprintf(f, ",\"warp\":%s,\"observed_at\":",
+                observed && m->observed.warp_known ? (m->observed.warp ? "true" : "false") : "null");
+        nullable_num(f, observed, m->observed_at);
+        fprintf(f, ",\"verdict\":\"%s\"}",
+                !m->strict                 ? "not_enforced"
+                : !fresh || m->verdict < 0 ? "unknown"
+                : m->verdict               ? "allowed"
+                                           : "rejected");
+        fputs(",\"generation\":", f);
+        nullable_num(f, w->mq && mq.generation, mq.generation);
+        fputs(",\"metrics\":{\"handshake_age_s\":", f);
+        int64_t hs = 0;
+        uint64_t rx = 0, tx = 0;
+        int known = w->mq ? mq.generation != 0 : awg_scan_stat(m->device, -1, &hs, &rx, &tx) == 0;
+        nullable_num(f, hs > 0, now > hs ? now - hs : 0);
+        fputs(",\"connect_age_s\":", f);
+        struct timespec mt;
+        clock_gettime(CLOCK_MONOTONIC, &mt);
+        nullable_num(f, w->mq && mq.connected_ms, (mt.tv_sec * 1000LL + mt.tv_nsec / 1000000 - mq.connected_ms) / 1000);
+        fputs(",\"last_probe_at\":", f);
+        nullable_num(f, m->last_probe != 0, m->last_probe);
+        if (known)
+            fprintf(f, ",\"rx_bytes\":\"%llu\",\"tx_bytes\":\"%llu\"", (unsigned long long)(w->mq ? mq.rx : rx),
+                    (unsigned long long)(w->mq ? mq.tx : tx));
+        else
+            fputs(",\"rx_bytes\":null,\"tx_bytes\":null", f);
+        fputs("}}", f);
     }
     fputs("]}", f);
     fclose(f);
@@ -677,11 +851,15 @@ static int load(struct wb *w, const struct pk_out *po) {
     const char *group = po->tun.name;
     const char *tr = pk_key_str(po, "transport");
     w->mq = tr && !strcmp(tr, "masque");
+    w->optimization = pk_key_bool(po, "optimization", 1);
+    const char *mode = pkj_str(pkj_path(po->keys, "repair.mode"));
+    w->repair_off = mode && !strcmp(mode, "off");
     w->tol_ms = (int)pk_key_long(po, "tolerance", -1);
     w->interval_s = (int)pk_key_long(po, "interval", 0);
     if (cc_load(po, "countries", &w->cc, &w->cc_n) != 0 || cc_load(po, "exclude_countries", &w->xcc, &w->xcc_n) != 0)
         return 2;
     const struct pkj *mem = pkj_get(po->output, "members");
+    if (!mem || mem->t != PKJ_ARR || !mem->n || mem->n > 255) return 2;
     w->m = calloc(pkj_len(mem) ? pkj_len(mem) : 1, sizeof(*w->m));
     if (!w->m) return 2;
     snprintf(w->etc, sizeof(w->etc), "%s/warp", po->etc ? po->etc : plat()->etc_dir);
@@ -693,8 +871,19 @@ static int load(struct wb *w, const struct pk_out *po) {
     for (size_t k = 0; k < pkj_len(mem); k++) {
         const struct pkj *mj = pkj_at(mem, k);
         const char *nm = pkj_str(pkj_get(mj, "name"));
-        if (!nm) continue;
-        struct member *m = &w->m[w->n++];
+        size_t slot = 0;
+        const char *suffix = nm ? strrchr(nm, '.') : NULL;
+        if (!suffix || suffix - nm != (long)strlen(group) || strncmp(nm, group, strlen(group))) return 2;
+        for (const char *p = suffix + 1; *p; ++p) {
+            if (*p < '0' || *p > '9' || slot > 25) return 2;
+            slot = slot * 10 + (*p - '0');
+        }
+        if (!slot || suffix[1] == '0' || slot > mem->n || w->m[slot - 1].name[0]) return 2;
+        struct member *m = &w->m[slot - 1];
+        w->n++;
+        m->owner = w;
+        m->strict = (w->cc_n || w->xcc_n) && !strcmp(pk_key_str(po, "geo_policy") ?: "candidate_only", "enforce");
+        m->verdict = -1;
         snprintf(m->name, sizeof m->name, "%s", nm);
         snprintf(m->device, sizeof m->device, "%s", pkj_str(pkj_get(mj, "device")) ? pkj_str(pkj_get(mj, "device")) : "");
         snprintf(m->over, sizeof m->over, "%s", pkj_str(pkj_get(mj, "over")) ? pkj_str(pkj_get(mj, "over")) : "");
@@ -706,13 +895,47 @@ static int load(struct wb *w, const struct pk_out *po) {
         /* Файлы члена — по имени группы и номеру члена ({etc}/warp/<группа>-<n>): у члена MASQUE файла
          * туннеля нет, и выводить путь из него нельзя. Тот же путь пишет разворот (cmd_warp_expand). */
         m->awg = !w->mq;
-        if (m->awg) snprintf(m->conf_path, sizeof(m->conf_path), "%.500s/%.31s-%zu.conf", w->etc, group, w->n);
-        snprintf(m->reg_path, sizeof(m->reg_path), "%.500s/%.31s-%zu.reg", w->etc, group, w->n);
+        if (m->awg) snprintf(m->conf_path, sizeof(m->conf_path), "%.500s/%.31s-%zu.conf", w->etc, group, slot);
+        snprintf(m->reg_path, sizeof(m->reg_path), "%.500s/%.31s-%zu.reg", w->etc, group, slot);
     }
     snprintf(w->scan.name, sizeof w->scan.name, "%s", group);
     w->scan.said = 2;
     snprintf(w->scan.reg_path, sizeof(w->scan.reg_path), "%.500s/%.31s-scan.reg", w->etc, group);
     return w->n ? 0 : 2;
+}
+
+/* Short local commit only. Never hold counters across registration/probes. */
+static void *reset_worker(void *arg) {
+    struct wb *w = arg;
+    struct pollfd p = {3, POLLIN, 0};
+    while (!g_stop) {
+        if (poll(&p, 1, 250) <= 0) continue;
+        int lease = -1;
+        int peer = wb_owner_receive(p.fd, &lease);
+        if (peer < 0) {
+            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            continue;
+        }
+        struct pollfd q = {peer, POLLIN, 0};
+        int slot;
+        if (poll(&q, 1, 500) > 0 && !(q.revents & POLLHUP) &&
+            recv(peer, &slot, sizeof slot, MSG_DONTWAIT) == sizeof slot && slot >= 0 && (size_t)slot <= w->n &&
+            owner_enter(lease) == 0) {
+            unsigned char changed[256] = {0};
+            pthread_mutex_lock(&w->counters);
+            for (size_t i = 0; i < w->n; i++)
+                if (!slot || i + 1 == (size_t)slot) {
+                    changed[i + 1] = !!(w->m[i].fails || w->m[i].replaced);
+                    w->m[i].fails = w->m[i].replaced = 0;
+                }
+            pthread_mutex_unlock(&w->counters);
+            owner_lock(lease, 1, F_UNLCK);
+            send(peer, changed, sizeof changed, MSG_NOSIGNAL);
+        }
+        close(lease);
+        close(peer);
+    }
+    return NULL;
 }
 
 int cmd_warp(const struct pk_out *po) {
@@ -736,6 +959,24 @@ int cmd_warp(const struct pk_out *po) {
     if (!w.mq) mask_load(&w);
     int *need = calloc(w.n, sizeof(*need));
     if (!need) return 1;
+    pthread_mutex_init(&w.counters, NULL);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024); /* bounded per member even on glibc */
+    for (size_t i = 0; i < w.n; i++)
+        if (w.m[i].strict) {
+            struct member *m = &w.m[i];
+            pthread_mutex_init(&m->geo.mu, NULL);
+            m->geo.verdict = -1;
+            m->geo.started = !pthread_create(&m->geo.thread, &attr, geo_monitor, m);
+            if (!m->geo.started) LOG("%s: нет потока проверки страны — член не допускается\n", m->name);
+        }
+    pthread_attr_destroy(&attr);
+    pthread_t worker;
+    int socktype;
+    socklen_t sl = sizeof socktype;
+    int has_worker = evline_enabled() && !getsockopt(3, SOL_SOCKET, SO_TYPE, &socktype, &sl) &&
+                     !pthread_create(&worker, NULL, reset_worker, &w);
     int said_up = -1;
     w.opt_at = time(NULL) + opt_interval(&w);      /* подъём уже выбрал лучшую: первый замер — через срок */
     while (!g_stop) {
@@ -767,8 +1008,17 @@ int cmd_warp(const struct pk_out *po) {
                 } else { need[i] = 1; continue; }
             }
             int al = w.mq ? mq_alive(m) : member_alive(m);
+            m->last_probe = time(NULL);
             if (al < 0) {
-                if (!w.mq) evline_emit("revive", "out", EVLINE_STR, m->name, (const char *)NULL);
+                m->ok = 0;
+                member_say(m, -1);
+                if (!w.mq && (!w.repair_off || !m->had_device))
+                    evline_emit("revive", "out", EVLINE_STR, m->name, (const char *)NULL);
+                continue;
+            }
+            if (al && m->strict && m->verdict != 1) {
+                m->ok = 0;
+                member_say(m, 0);
                 continue;
             }
             if (al) {
@@ -776,19 +1026,25 @@ int cmd_warp(const struct pk_out *po) {
                 if (m->colo[0] && m->seen[0] && !m->pt_saved) { pt_save(&w, m); m->pt_saved = 1; }
                 if (!m->ok) LOG("%s: работает (%s%s%s)\n", m->name, m->ip, m->colo[0] ? ", колония " : "", m->colo);
                 m->ok = 1;
-                m->fails = 0;
-                m->replaced = 0;
+                pthread_mutex_lock(&w.counters); m->fails = m->replaced = 0; pthread_mutex_unlock(&w.counters);
                 alive++;
                 continue;
             }
             m->ok = 0;
             member_say(m, 0);           /* трафик — с него сразу; точку меняем после WB_FAILS проверок */
-            if (++m->fails < WB_FAILS) continue;
+            if (w.repair_off) continue;
+            pthread_mutex_lock(&w.counters);
+            if (++m->fails < WB_FAILS) {
+                pthread_mutex_unlock(&w.counters);
+                continue;
+            }
             m->fails = 0;
             if (++m->replaced >= WB_REKEY_AT && time(NULL) >= m->rekey_at) {
                 LOG("%s: %d замены подряд не помогли — новые ключи\n", m->name, m->replaced - 1);
                 m->rekey_at = time(NULL) + WB_REKEY_MIN_S;
                 m->replaced = 0;
+                pthread_mutex_unlock(&w.counters);
+                if (m->strict) geo_session(m, 0);
                 if (member_reg(m, 1) != 0) continue;
                 if (w.mq) {
                     /* Новые ключи — новый туннель: у прежнего потока старый ключ клиента. */
@@ -796,8 +1052,10 @@ int cmd_warp(const struct pk_out *po) {
                     m->mq = NULL;
                     if (member_masque(m) != 0) continue;
                 }
-            } else
+            } else {
+                pthread_mutex_unlock(&w.counters);
                 LOG("%s: точка %s не отвечает — подбираю другую\n", m->name, m->ip);
+            }
             snprintf(m->bad_ip, sizeof(m->bad_ip), "%s", m->ip);
             m->bad_port = m->port;
             m->bad_until = time(NULL) + WB_BAD_S;
@@ -805,7 +1063,7 @@ int cmd_warp(const struct pk_out *po) {
             need[i] = 1;
         }
         if ((w.mq ? mq_assign(&w, need) : assign(&w, need)) == 0)
-            for (size_t i = 0; i < w.n; i++) if (need[i] && w.m[i].ip[0]) alive++;
+            for (size_t i = 0; i < w.n; i++) if (need[i] && w.m[i].ip[0] && !w.m[i].strict) alive++;
         int up = alive > 0;
         const char *why = up ? NULL : "ни один туннель WARP не работает";
         if (up != said_up) {
@@ -814,12 +1072,16 @@ int cmd_warp(const struct pk_out *po) {
             said_up = up;
         }
         state_write(&w, why);
-        if (up) opt_pass(&w);
+        if (up && w.optimization) opt_pass(&w);
         nap(WB_CHECK_S);
     }
+    if (has_worker) pthread_join(worker, NULL);
+    pthread_mutex_destroy(&w.counters);
     free(need);
     for (size_t i = 0; i < w.n; i++) {
+        if(w.m[i].strict && w.m[i].geo.started)pthread_join(w.m[i].geo.thread,NULL);
         wb_mq_stop(w.m[i].mq);
+        if(w.m[i].strict)pthread_mutex_destroy(&w.m[i].geo.mu);
         wb_reg_wipe(&w.m[i].reg);
     }
     wb_reg_wipe(&w.scan.reg);

@@ -328,7 +328,7 @@ PROXY_MOD_SRC := src/proto/proxy/pxwire.c src/proto/proxy/pxsub.c src/proto/prox
 # wbmq.c, команды и сторож — wbmain.c.
 WARP_MOD_SRC := src/proto/warp/wbreg.c src/proto/warp/wbconf.c \
                 src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c \
-                src/proto/warp/wbmq.c src/proto/warp/wbmain.c src/proto/warp/wbexpand.c
+                src/proto/warp/wbmq.c src/proto/warp/wbmain.c src/proto/warp/wbexpand.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c
 # Менеджер плагинов: команда `steer plugin …` в steerd (src/pluginmgr/pm.h). Стоит на libsteer: HTTP-клиент
 # (httpc.c), подпись (sigverify.c), распаковка (untar.c), хеши (scrypto.c), разбор JSON (ynode.c).
 PLUGMGR_SRC := src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/pluginmgr/pmstate.c src/pluginmgr/pmindex.c \

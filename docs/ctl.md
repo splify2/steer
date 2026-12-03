@@ -972,3 +972,7 @@ fun steer(cmd: String, body: ByteArray? = null): JSONObject {
     }
 }
 ```
+
+## Команды владельца WARP
+
+`warp-caps`, `warp-status`, `warp-action` и `warp-job` — команды манифеста warpbox (Steer API 1.6), не команды менеджера плагинов. Используйте явный `steer ctl`. Формат, ошибки и отличие контекста владельца от `conf:true` описаны в [warp-owner.md](warp-owner.md). Версия протокола сокета остаётся 1.

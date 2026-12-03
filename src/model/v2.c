@@ -874,8 +874,14 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             /* Кто завёл выход: пишет только подготовленная спека (spec_prepare), человек — нет. */
             if (!s->prepared) return fail(x, kk, "spec.owner_plugin_only", "%s: owner пишет только плагин — в спеке человека его нет", where);
             if (want_map(x, v, w)) return -1;
-            static const char *const OK[] = { "plugin", "out", "kind", "keys", NULL };
+            static const char *const OK[] = { "plugin", "out", "kind", "keys", "verdict_ttl", "canonical_members", NULL };
             if (keys_in(x, v, w, OK)) return -1;
+            ynode_bool(ynode_get(v,"canonical_members"), &o.canonical_members);
+            long ttl = 0;
+            const struct ynode *tn = ynode_get(v,"verdict_ttl");
+            if (tn && (ynode_long(tn,&ttl) || ttl < 1 || ttl > 3600))
+                return fail(x,tn,"spec.owner_plugin_only","%s: неверный verdict_ttl",w);
+            o.verdict_ttl = (unsigned)ttl;
             const char *op, *oo = NULL;
             char w2[160];
             snprintf(w2, sizeof(w2), "%s.plugin", w);

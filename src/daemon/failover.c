@@ -1819,7 +1819,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
          * у выхода с одним устройством. Устройство ниже всё равно выбирается — о нём и говорят
          * поля status, — но трафик через него не идёт, и status с diag обязаны это сказать, а не
          * рисовать живым поднятое устройство. */
-        o->failed = !strcmp(rec, "-");
+        o->failed = (o->verdict_ttl && st==&fo_store_files) || !strcmp(rec, "-");
         /* Выбирать есть из чего только у группы: у выхода с одним устройством кандидат — он
          * сам, и ответ всегда его устройство. */
         if (!out_group(o)) continue;
@@ -2389,6 +2389,12 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
      * помощника, который сам следит за узлом (watch), «поднят» — уже приговор: устройство на
      * месте (проверено выше), и проба TCP узла за ним не мерила бы (fostate.h, «ПОМОЩНИК, КОТОРЫЙ
      * СЛЕДИТ САМ»). */
+    if (o->verdict_ttl) {
+        struct fo_hstate h = {0};
+        r->res = r->hs != &fo_hsrc_files && r->hs->ops->state(r->hs, o->name, &h) == 0 &&
+                 h.st == FO_HS_UP && h.watch;
+        return 0;
+    }
     if (out_engine_managed(o)) {
         struct fo_hstate h = { FO_HS_UNKNOWN, 0, 0, 0 };
         if (r->hs->ops->state(r->hs, o->name, &h) == 0 && h.st != FO_HS_UNKNOWN) {
@@ -3334,6 +3340,7 @@ static void fo_step(struct fo_run *r) {
             if (!r->chosen && !r->via_down && !r->named) {
                 /* Приговор или сомнение (см. «СОМНЕНИЕ»): устройство, которое несёт трафик
                  * выхода, по одному проходу без ответа не оживляется и в отказ не уходит. */
+                if (o->verdict_ttl) { r->s = S_FIN; continue; } /* geo не лечится перезапуском */
                 int up = upstream_up(r);
                 r->held = doubt_judge(r, o, up);
                 if (r->held != DOUBT_NONE) {

@@ -3,6 +3,7 @@
  * (src/plugkit). */
 #include "plugkit.h"
 #include "wbexpand.h"
+#include "wbcontrol.h"
 
 int cmd_warp(const struct pk_out *po);
 int cmd_warp_reg(const char *path);
@@ -19,6 +20,10 @@ static int r_scan(const struct pk_args *a) {
 static const struct pk_cmd CMDS[] = {
     { "warp", "<выход>", 0, 1, "", "вести выход kind: warp: регистрация, подбор точек, замена", 1, r_warp },
     { "warp-expand", "", 0, 0, "", "хук expand вида warp: вход — JSON выхода в stdin", 0, r_expand },
+    { "warp-caps", "", 0, 0, "", "возможности WARP", 0, wb_control },
+    { "warp-status", "<выход>", 1, 1, "", "состояние WARP", 0, wb_control },
+    { "warp-action", "<выход> <тело>", 2, 2, "", "операция WARP", 0, wb_control },
+    { "warp-job", "<выход> <id>", 2, 2, "", "квитанция WARP", 0, wb_control },
     { "warp-reg", "<файл>", 1, 1, "", "зарегистрировать устройство WARP", 0, r_reg },
     { "warp-scan", "<выход>", 1, 1, "", "подобрать точки входа WARP для выхода", 0, r_scan },
 };

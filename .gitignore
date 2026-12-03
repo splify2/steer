@@ -168,6 +168,7 @@ build/vencprobe
 build/xudpprobe
 build/trdialmatch
 build/warpmatch
+build/warpcontrol
 build/urltlsmatch
 build/abihost
 build/abihost-static

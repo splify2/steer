@@ -62,6 +62,15 @@ static unsigned long long helper_sig(const struct spec *sp, const struct output 
     return h;
 }
 
+/* Recheck the live launch against the applied config, without writing {conf}. */
+int helper_matches(const struct spec *sp, const struct output *o, const struct helper *h) {
+    struct kind_helper hp = {.sig = KIND_SIG_INIT};
+    const struct kind_ops *k = kind_of(o);
+    int ok = k->helper && !k->helper(sp, o, &hp) && h->sig == helper_sig(sp, o, &hp);
+    kind_helper_free(&hp);
+    return ok;
+}
+
 size_t helpers_max(const struct spec *sp) {
     return sp->out_n + plugin_svc_n() + 1;
 }

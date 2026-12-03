@@ -540,19 +540,23 @@ static void record_json(struct sbuf *b, const struct ynode *rec, const char *own
     sb_str(b, "}");
 }
 
-static char *owner_json_of(const char *plugin, const char *out) {
+static char *owner_json_of(const char *plugin, const char *out, long ttl) {
     struct sbuf b = { 0 };
     sb_str(&b, "{\"plugin\":");
     sb_json(&b, plugin);
+    if (ttl) sb_printf(&b, ",\"verdict_ttl\":%ld", ttl);
     if (out) { sb_str(&b, ",\"out\":"); sb_json(&b, out); }
     sb_str(&b, "}");
     return b.oom ? NULL : b.p;
 }
 
 /* Владелец развёрнутого выхода с помощником: {plugin, out, kind, keys}. */
-static char *owner_self_json(const char *plugin, const char *out, const char *kind, const char *keys_json) {
+static char *owner_self_json(const char *plugin, const char *out, const char *kind, const char *keys_json, int canonical, long ttl) {
     struct sbuf b = { 0 };
-    sb_str(&b, "{\"plugin\":");
+    sb_str(&b,"{");
+    if (canonical) sb_str(&b,"\"canonical_members\":true,");
+    if (ttl) sb_printf(&b,"\"verdict_ttl\":%ld,", ttl);
+    sb_str(&b, "\"plugin\":");
     sb_json(&b, plugin);
     sb_str(&b, ",\"out\":");
     sb_json(&b, out);
@@ -804,8 +808,18 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
      * членов, а ядру нужно знать, чей он). */
     /* Владелец self с помощником несёт и вид с ключами, как их получил разворот: {conf} помощника
      * развёрнутого выхода говорит ему вид плагина и его ключи (steer-api.md, 1.4), а не «group». */
-    char *oj_self = helper ? owner_self_json(pl->id, name, pk->name, kjson) : NULL;
-    if (member_put(p, name, self, oj_self, NULL) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
+    const struct ynode *hk = ynode_get(fr,"helper_keys"), *tn = ynode_get(fr,"verdict_ttl");
+    long ttl = 0;
+    if ((tn && (!helper || ynode_long(tn,&ttl) || ttl < 1 || ttl > 3600)) ||
+        (hk && (!helper || hk->kind != YN_MAP))) {
+        ydoc_free(fd); free(kjson); return err_set(e,"%s", "expand: неверные helper_keys/verdict_ttl");
+    }
+    if (hk) {
+        free(kjson); kjson = NULL;
+        if (plugin_keys_raw(hk,&kjson)) { ydoc_free(fd); return err_set(e,"%s", "нет памяти"); }
+    }
+    char *oj_self = helper ? owner_self_json(pl->id, name, pk->name, kjson, hk != NULL, ttl) : NULL;
+    if ((helper && !oj_self) || member_put(p, name, self, oj_self, NULL) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
     free(oj_self);
     if (p->rep_expand.n) sb_str(&p->rep_expand, ",");
     sb_printf(&p->rep_expand, "{\"id\":");
@@ -815,7 +829,7 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
     sb_str(&p->rep_expand, ",\"outputs\":[");
     for (size_t i = 0; outs && outs->kind == YN_MAP && i < ynode_len(outs); i++) {
         const char *nn = ynode_key_at(outs, i)->str;
-        char *oj = owner_json_of(pl->id, name);
+        char *oj = owner_json_of(pl->id, name, ttl);
         if (!oj || member_put(p, nn, ynode_val_at(outs, i), oj, NULL) != 0 || prep_made(p, nn, pl->id, name) != 0) {
             free(oj);
             ydoc_free(fd); free(kjson);
@@ -877,7 +891,7 @@ static void list_add(struct sbuf *b, size_t *cnt, const char *s) {
 static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, const char *plugin,
                             struct sbuf *added, size_t *na, struct sbuf *changed, size_t *nc) {
     struct sbuf b = { 0 };
-    char *oj = owner_json_of(plugin, NULL);
+    char *oj = owner_json_of(plugin, NULL, 0);
     if (!oj) return NULL;
     sb_str(&b, "{\n");
     for (size_t i = 0; i < ynode_len(nw); i++) {

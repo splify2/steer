@@ -136,7 +136,7 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     if (gc->pick == PICK_BALANCE) group_balance_slots(gc, NULL, owner);   /* NULL — все члены живы */
     else owner[0] = 0;
     for (unsigned s = 0; s < slots; s++) {
-        if (owner[s] == 0xff) continue;
+        if (owner[s] == 0xff || spec_out(sp,gc->members[owner[s]])->verdict_ttl) continue;
         char tgt[32];
         group_bal_target(spec_out(sp, gc->members[owner[s]]), tgt, sizeof(tgt));
         ir_set_value(m, ir_printf(t->rs, "%u : goto %s", s, tgt));
