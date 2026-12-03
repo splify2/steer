@@ -260,7 +260,11 @@ check "после ухода четырёх сервер снова отвеча
 # сам setpriv запускает первую программу ещё с правами root. На роутере оба бинарника в /usr/sbin.
 ENGINE="$(dirname "$BIN")/steerd"
 [ -x "$ENGINE" ] || ENGINE="$BIN"
-if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1; then
+# В user namespace uid 0 может быть единственным отображённым uid: наличие
+# setpriv там не означает, что он сможет запустить клиента от имени обоих uid.
+if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1 &&
+   setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null &&
+   setpriv --reuid 65533 --regid 65533 --clear-groups true 2>/dev/null; then
     r="$(setpriv --reuid 65534 --regid 65534 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" status)"
     check "uid 65534 — denied" "denied" "$(printf '%s' "$r" | j error)"
     check "  и отказ записан в журнал сервера" "1" "$(grep -c 'steer\[warn\] ctl: отказ: uid 65534' "$tmp/serve.err")"
@@ -304,7 +308,7 @@ PY
         "$([ "$(cat "$tmp/flood.out" 2>/dev/null || echo 0)" -gt 0 ] && echo yes || echo no)"
     check "  после потока сервер отвечает" "0" "$(ctl version | j code)"
 else
-    echo "ctlmatch: не root или нет setpriv — проверки uid пропущены"
+    echo "ctlmatch: нет возможности запустить клиента с uid 65533 и 65534 — проверки uid пропущены"
 fi
 
 # ---- 5. apply и check -------------------------------------------------------------------
