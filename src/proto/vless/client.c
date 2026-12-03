@@ -122,9 +122,20 @@ int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, 
                        int (*cancel)(void *), void *cancel_arg) {
     int miss;
     int rc = probe_targets(node, timeout_s, timeout_s, why, why_n, NULL, NULL, &miss, cancel, cancel_arg);
-    if (!miss) return rc;
-    snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
-    return 1;
+    if (miss) {
+        snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
+        return 1;
+    }
+    /* Закрытие ДО готового транспорта — отказ узла. EOF/RST после запроса к
+     * цели попадает в miss и ничего не доказывает о доступности узла. */
+    switch (rc) {
+    case TR_EREFUSED: case TLS13_ECLOSED: case TR_ECLOSED:
+    case TR_ENOH1: case TR_ENOH2: case TR_EUPSTATUS: case TR_ENOUPGRADE: case TR_EWSACCEPT:
+    case VLESS_CONN_EREJECTED: case TR_EVENCAUTH:
+        return VLESS_PROBE_REFUSED;
+    default:
+        return rc;
+    }
 }
 
 int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n) {

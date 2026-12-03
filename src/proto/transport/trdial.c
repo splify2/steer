@@ -254,13 +254,17 @@ static int via_forbids(const struct tr_addr *a) {
     return 1;
 }
 
+static int tcp_refused(int err) {
+    return err == ECONNREFUSED || err == ECONNRESET;
+}
+
 /* Запускает неблокирующий connect. Возвращает fd (соединение уже установлено или в
- * процессе) либо -1. */
+ * процессе) либо отрицательный код. */
 static int attempt_start(const struct tr_addr *ip, int *done) {
-    if (via_forbids(ip)) return -1;
+    if (via_forbids(ip)) return TR_ECONNECT;
     int fd = socket(ip->ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    if (sock_prepare(fd) != 0) return -1;
+    if (fd < 0) return TR_ECONNECT;
+    if (sock_prepare(fd) != 0) return TR_ECONNECT;
     /* До connect(): маршрут, а с ним устройство и адрес источника, ядро выбирает там — по
      * метке, то есть по таблице выхода-цели. */
     if (steer_sock_mark(fd, g_sock_mark) != 0 && g_sock_mark_req) {
@@ -272,11 +276,15 @@ static int attempt_start(const struct tr_addr *ip, int *done) {
                     g_sock_mark, strerror(errno));
         }
         close(fd);
-        return -1;
+        return TR_ECONNECT;
     }
     *done = 0;
     if (connect(fd, (const struct sockaddr *)&ip->ss, ip->len) == 0) { *done = 1; return fd; }
-    if (errno != EINPROGRESS) { close(fd); return -1; }
+    if (errno != EINPROGRESS) {
+        int rc = tcp_refused(errno) ? TR_EREFUSED : TR_ECONNECT;
+        close(fd);
+        return rc;
+    }
     return fd;
 }
 
@@ -296,6 +304,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     unsigned nf = 0;     /* попыток в воздухе */
     unsigned next = 0;   /* следующий адрес к запуску */
     unsigned dead = 0;   /* сколько адресов отвалилось */
+    unsigned refused = 0; /* сколько из них явно отказали */
     int64_t deadline = now_ms() + (long long)timeout_s * 1000;
     int64_t stagger_at = 0;
     int win = -1;
@@ -310,7 +319,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
             int d = 0;
             struct tr_addr ip = addr[next++];
             int s = attempt_start(&ip, &d);
-            if (s < 0) { dead++; continue; }
+            if (s < 0) { dead++; refused += s == TR_EREFUSED; continue; }
             if (d) {   /* соединилось сразу: обычно это адрес в той же сети */
                 for (unsigned j = 0; j < nf; j++) close(fd[j]);
                 nf = 0;
@@ -344,8 +353,8 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
         for (unsigned i = 0; i < nf; ) {
             if (!pv[i].revents) { i++; continue; }
             int err = 0; socklen_t el = sizeof(err);
-            getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &el);
-            if (err == 0 && !(pv[i].revents & (POLLERR | POLLHUP))) {
+            int have_err = getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &el) == 0;
+            if (have_err && err == 0 && !(pv[i].revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 win = fd[i];
                 good_put(host, port, &fa[i]);
                 for (unsigned j = 0; j < nf; j++) if (j != i) close(fd[j]);
@@ -353,6 +362,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
                 break;
             }
             /* Этот адрес отпал — освобождаем место и сразу пробуем следующий. */
+            refused += have_err && tcp_refused(err);
             close(fd[i]); dead++;
             nf--; fd[i] = fd[nf]; fa[i] = fa[nf]; pv[i] = pv[nf];
             stagger_at = 0;
@@ -367,7 +377,9 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
         char hb[100];
         fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
                 host_log(host, hb, sizeof(hb)), port, an, dead);
-        return TR_ECONNECT;
+        /* Не считаем отказ доказанным, если хотя бы один адрес не проверен,
+         * молчит или недостижим по локальному пути. */
+        return refused == an ? TR_EREFUSED : TR_ECONNECT;
     }
     if (dead) {
         char hb[100];

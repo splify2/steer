@@ -355,7 +355,8 @@ static unsigned vl_peer_port(const void *node) { return ((const struct vless_nod
 
 static int vl_pool_health(const void *node, int timeout_s, char *why, size_t why_n,
                           int (*cancel)(void *), void *arg) {
-    return vless_probe_health(node, timeout_s, why, why_n, cancel, arg);
+    int rc = vless_probe_health(node, timeout_s, why, why_n, cancel, arg);
+    return rc == VLESS_PROBE_REFUSED ? POOL_HEALTH_REFUSED : rc;
 }
 
 static int vl_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {

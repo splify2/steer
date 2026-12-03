@@ -94,6 +94,7 @@ void freeaddrinfo(struct addrinfo *ai) {
 #define CONN_LOG 32
 static struct { int fam; unsigned scope; char ip[INET6_ADDRSTRLEN]; } g_conn[CONN_LOG];
 static int g_conn_n;
+static int g_connect_errno4, g_connect_errno6;
 
 int connect(int fd, const struct sockaddr *sa, socklen_t len) {
     static int (*real)(int, const struct sockaddr *, socklen_t);
@@ -111,6 +112,9 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len) {
         }
         g_conn_n++;
     }
+    int err = sa->sa_family == AF_INET ? g_connect_errno4 :
+              sa->sa_family == AF_INET6 ? g_connect_errno6 : 0;
+    if (err) { errno = err; return -1; }
     return real(fd, sa, len);
 }
 
@@ -243,10 +247,21 @@ int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     fd = tr_dial("mixed4.test", port, 3);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    check("TCP: все адреса отказали — TR_ECONNECT", TR_ECONNECT, fd);
+    check("TCP: все адреса явно отказали через SO_ERROR — TR_EREFUSED", TR_EREFUSED, fd);
     check("TCP: отказ быстрый (отказ петли, не таймаут)", 1,
           (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 1500);
     check("TCP: дескрипторы не утекли", fds0 - 2, open_fds());   /* -2: закрыты оба слушателя */
+
+    g_connect_errno4 = ECONNRESET;
+    g_connect_errno6 = ECONNREFUSED;
+    check("TCP: явные отказы в connect — TR_EREFUSED", TR_EREFUSED, tr_dial("mixed4.test", port, 3));
+    g_connect_errno6 = ENETUNREACH;
+    check("TCP: отказ одного и потеря пути к другому — TR_ECONNECT", TR_ECONNECT,
+          tr_dial("mixed4.test", port, 3));
+    g_connect_errno6 = ETIMEDOUT;
+    check("TCP: отказ одного и таймаут другого — TR_ECONNECT", TR_ECONNECT,
+          tr_dial("mixed4.test", port, 3));
+    g_connect_errno4 = g_connect_errno6 = 0;
 
     /* ---- TCP: scope id у link-local ---- */
     conn_reset();

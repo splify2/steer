@@ -65,11 +65,13 @@ struct pool_cfg {
  * игнорируется. size — доступное число байтов, включая заголовок; минимум —
  * до конца version. NULL — прежний сторож. Описание копируется при запуске. */
 #define POOL_WATCH_EXT_VERSION 1u
+#define POOL_HEALTH_REFUSED (-1000)
 struct pool_watch_extensions {
     size_t size;
     unsigned version;
     /* 0 — данные цели, 1 — транспорт отвечает, цель не подтверждена,
-     * отрицательный код — отказ узла. probe в pool_proto остаётся сквозной. */
+     * POOL_HEALTH_REFUSED — явный отказ; прочие отрицательные коды требуют
+     * подтверждения. probe в pool_proto остаётся сквозной. */
     int (*health)(const void *node, int timeout_s, char *why, size_t why_n,
                   int (*cancel)(void *), void *cancel_arg);
     unsigned (*peer_port)(const void *node);

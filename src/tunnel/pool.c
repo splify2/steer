@@ -173,6 +173,7 @@ struct pl_slot {
     int streak;                 /* отказов установления подряд */
     int unproven;               /* проверок, прошедших после серии отказов, без удачного соединения между */
     unsigned rx_at;             /* время последней доставки, мс (mod 2^32); под mu */
+    int rx_check;               /* 0 — нет health-пробы, 1 — идёт, 2 — за это время доставлены данные */
     struct peer_path path;
     int replace_now;            /* потеря маршрута: первый круг без прежнего узла */
     int degraded;               /* транспорт отвечает, цели не подтверждены */
@@ -1019,17 +1020,21 @@ static void pl_check(int i) {
     struct pl_slot *sl = &g_pl.slot[i];
     int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick, replace = sl->replace_now;
     unsigned gen = sl->gen;
+    int health = g_pl.watch.health != NULL;
+    if (health && up && node >= 0) __atomic_store_n(&sl->rx_check, 1, __ATOMIC_RELAXED);
     sl->kick = sl->lost = sl->replace_now = 0;
     if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
     if (node < 0 || !up) { pl_refill(i, !replace); return; }
 
     char why[256];
-    int health = g_pl.watch.health != NULL;
     struct pl_check_gen guard = { sl, gen };
     int rc = health ? g_pl.watch.health(pl_node(node), PL_TIMEOUT_S, why, sizeof why, pl_check_cancel, &guard)
                     : pl_probe(node, why, sizeof why);
     pthread_mutex_lock(&g_pl.mu);
+    /* Один поток проверок; доставку за время пробы отличаем даже в той же мс,
+     * не отключая обычное ограничение частоты записи rx_at на каждом сегменте. */
+    int rx_during_check = health && __atomic_exchange_n(&sl->rx_check, 0, __ATOMIC_RELAXED) == 2;
     /* Пока шла проба, слот мог пересесть и вернуться на тот же узел. */
     if (sl->node != node || sl->gen != gen) { pthread_mutex_unlock(&g_pl.mu); return; }
     sl->checked_at = pl_now_ms();
@@ -1039,8 +1044,10 @@ static void pl_check(int i) {
      * «жив» навсегда: выход числился up, а группа не уходила на запасного члена. Первый такой
      * случай — только счёт, второй подряд, без удачного соединения между, — приговор. */
     int unproven = !health && rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
+    int refused = health && rc == POOL_HEALTH_REFUSED;
     unsigned rx_at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
-    int fresh = health && rx_at && (unsigned)sl->checked_at - rx_at <= 2000u;
+    /* Трафик ДО пробы не опровергает явный отказ: узел мог только что упасть. */
+    int fresh = health && (refused ? rx_during_check : rx_at && (unsigned)sl->checked_at - rx_at <= 2000u);
     if ((rc == 0 && !unproven) || (health && (rc > 0 || fresh))) {
         /* Получение полезных байтов важнее отрицательной синтетической пробы.
          * Только транспорт не подтверждает начальное подключение с явным UUID. */
@@ -1060,7 +1067,7 @@ static void pl_check(int i) {
                  PL_STREAK * sl->unproven);
     /* Две неудачи подряд — против одной потери на радиоканале. Проверку, которую позвал обрыв связи
      * ядром, первая неудача уже подтверждает: узел и так молчал дольше порога silence. */
-    if (!unproven && ++sl->fails < 2 && !lost) {
+    if (!refused && !unproven && ++sl->fails < 2 && !lost) {
         sl->due = sl->checked_at + PL_CONFIRM_S * 1000ull;
         pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
@@ -1071,7 +1078,7 @@ static void pl_check(int i) {
     fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
             g_pl.cf.proto->name(pl_node(node)), why);
     stack_nodes_changed();
-    /* Сразу — замена среди свободных; свой только что дважды не ответил, его — в следующем круге. */
+    /* Сразу — замена среди свободных; отказавший узел — в следующем круге. */
     pl_refill(i, 0);
 }
 
@@ -1721,9 +1728,13 @@ static int pl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         /* Один общий timestamp на слот; не брать мьютекс на каждый сегмент. */
         struct pl_slot *sl = &g_pl.slot[s->slot];
         unsigned at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
-        if (!at || now - at >= 250u) {
+        if (!at || now - at >= 250u || __atomic_load_n(&sl->rx_check, __ATOMIC_RELAXED) == 1) {
             pthread_mutex_lock(&g_pl.mu);
-            if (sl->gen == s->gen) __atomic_store_n(&sl->rx_at, now, __ATOMIC_RELAXED);
+            if (sl->gen == s->gen) {
+                __atomic_store_n(&sl->rx_at, now, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&sl->rx_check, __ATOMIC_RELAXED) == 1)
+                    __atomic_store_n(&sl->rx_check, 2, __ATOMIC_RELAXED);
+            }
             pthread_mutex_unlock(&g_pl.mu);
         }
     }

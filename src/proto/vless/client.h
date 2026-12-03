@@ -23,7 +23,8 @@ int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t 
 int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n);
 
 /* Для слежки: 0 — данные цели, 1 — транспорт ответил, цель не подтверждена,
- * отрицательный код — отказ до транспорта или явное отклонение VLESS. */
+ * VLESS_PROBE_REFUSED — явный отказ узла; прочие отрицательные требуют подтверждения. */
+#define VLESS_PROBE_REFUSED (-1001)
 int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
                        int (*cancel)(void *), void *cancel_arg);
 

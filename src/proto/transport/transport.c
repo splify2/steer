@@ -363,6 +363,7 @@ const char *transport_strerror(int rc) {
         case TR_EDNS: return "имя не разрешилось";
         case TR_ESOCK: return "нет сокета";
         case TR_ECONNECT: return "TCP не соединился";
+        case TR_EREFUSED: return "TCP: все адреса узла отклонили соединение";
         case TR_EIO: return "обрыв ввода-вывода";
         case TR_ECLOSED: return "сервер закрыл соединение";
         case TR_ENOH2: return "сервер не согласился на HTTP/2 (нужен для grpc и xhttp)";

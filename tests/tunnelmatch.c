@@ -2297,14 +2297,16 @@ static void t_pool_watch_generation(void) {
 }
 
 static int health_result;
-static int f_health(const void *p, int t, char *why, size_t n, int (*cancel)(void *), void *arg) {
-    (void)p; (void)t; (void)cancel; (void)arg;
-    snprintf(why, n, "синтетическая проба");
-    return health_result;
-}
+static struct pl_sess *health_rx;
 static int health_emit(void *arg, const unsigned char *p, size_t n) {
     (void)arg; (void)p; (void)n;
     return 0;
+}
+static int f_health(const void *p, int t, char *why, size_t n, int (*cancel)(void *), void *arg) {
+    (void)p; (void)t; (void)cancel; (void)arg;
+    snprintf(why, n, "синтетическая проба");
+    if (health_rx) pl_deliver(NULL, health_rx, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+    return health_result;
 }
 static unsigned f_ext_port(const void *p) { (void)p; return 443; }
 static void t_pool_watch_extension(void) {
@@ -2377,8 +2379,42 @@ static void t_pool_target_health(void) {
     health_result = -1;
     pl_check(0);
     check(sl->up && sl->fails == 1, "health: одиночный отказ не равен down");
+    health_result = 0;
+    pl_check(0);
+    check(sl->up && sl->gen == gen && !sl->fails, "health: успех после одиночной потери снимает отказ");
+    health_result = -1;
+    pl_check(0);
     pl_check(0);
     check(sl->gen != gen, "health: подтверждённый отказ узла меняет поколение");
+}
+
+static void t_pool_explicit_refusal(void) {
+    g_fn[0].alive = g_fn[1].alive = 1;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    struct pl_sess *s = calloc(1, PL_HDR + sizeof(struct fsess));
+    check(s != NULL, "health: сессия для пробы с явным отказом");
+    if (!s) return;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(s, 0);
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_deliver(NULL, s, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+
+    health_result = POOL_HEALTH_REFUSED;
+    health_rx = s;
+    pl_check(0);
+    health_rx = NULL;
+    check(sl->up && sl->node == 0 && sl->gen == gen && !sl->fails,
+          "health: полезные байты во время пробы опровергают даже явный отказ");
+    check((unsigned)pl_now_ms() - __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED) <= 2000u,
+          "health: к началу следующей пробы предыдущие данные ещё свежи");
+    g_fn[0].alive = 0;
+    pl_check(0);
+    check(sl->node == 1 && sl->up && sl->gen != gen,
+          "health: один явный отказ без новых данных — сразу замена, без ожидания второго");
+    free(s);
 }
 
 static void t_pool_peer_path(void) {
@@ -3934,6 +3970,7 @@ static int pool_part(void) {
     t_pool_watch_generation();
     t_pool_watch_extension();
     t_pool_target_health();
+    t_pool_explicit_refusal();
     t_pool_peer_path();
     t_pool_fast_recovery();
     t_pool_spares();
