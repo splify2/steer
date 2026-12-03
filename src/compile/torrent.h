@@ -23,7 +23,7 @@ struct groups;
 #define TORRENT_OFFLOAD_DETAIL \
     "Для каждого действия flow add, охватывающего этот трафик, нужна проверка " \
     "`ct mark & 0x80000000 == 0` перед действием, в обоих направлениях. " \
-    "Steer не меняет чужие правила; см. раздел torrent в spec-v2.md."
+    "Steer настраивает только штатное правило fw4; см. раздел torrent в spec-v2.md."
 /* Срок памяти и её потолок (доводы — у torrent_emit). */
 #define TORRENT_TTL  "10m"
 #define TORRENT_SIZE 65535ul

@@ -446,6 +446,9 @@ for spec in $ISAS; do
     # Ключи официального репозитория (/usr/share/steer/keys/<роль>/) и семя (/usr/share/steer/seed)
     # кладёт конвейер выпуска, когда они есть; без ключа индекс официального репозитория не принимается.
     mkdir -p "$root/usr/lib/steer/plugins" "$root/etc/steer/plugins/repos.d"
+    _fw4_torrent=files/usr/lib/steer/fw4-torrent
+    cp "$_fw4_torrent" "$root/usr/lib/steer/fw4-torrent"
+    chmod 0755 "$root/usr/lib/steer/fw4-torrent"
     cp files/lib/upgrade/keep.d/steer-plugins "$root/lib/upgrade/keep.d/steer-plugins"
     cp files/etc/steer/plugins/repos.d/splify2.json "$root/etc/steer/plugins/repos.d/splify2.json"
     chmod 0644 "$root/lib/upgrade/keep.d/steer-plugins" "$root/etc/steer/plugins/repos.d/splify2.json"
@@ -572,7 +575,8 @@ EOF
         # «prerm upgrade»), не должен снимать правила — службу перезапустит postinst нового пакета, без
         # окна с трафиком мимо правил (свой restart init-скрипта службы).
         printf '[ "${1:-}" = upgrade ] && exit 0\n'
-        printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\nexit 0\n'
+        printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\n'
+        printf '[ ! -x /usr/lib/steer/fw4-torrent ] || /usr/lib/steer/fw4-torrent disable || echo "steer: не удалось снять включение torrent в fw4" >&2\nexit 0\n'
     } > build/scripts/steer.prerm
     # Модуль: при коннекторе — перезапуск запущенного sing-box; иначе — службы steer, только если
     # она включена (restart поднимает и выключенную).
@@ -596,9 +600,18 @@ EOF
     # менеджером в /usr/lib/steer/plugins, — пакету они не принадлежат, и без ядра это около мегабайта
     # мёртвого кода на флеше; пустые каталоги семени и ключей — следом. /etc/steer (спека, подписки,
     # настройки плагинов) остаётся: это настройки человека.
-    cat > build/scripts/steer.postrm <<'EOF'
+    {
+        cat <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+# Резервный откат, если prerm не отработал. Файл помощника уже удалён.
+if [ "${1:-}" != upgrade ] && [ ! -e /usr/sbin/steerd ]; then
+    sh -s disable <<'STEER_FW4_CLEANUP' || echo "steer: не удалось снять включение torrent в fw4" >&2
+EOF
+        cat "$_fw4_torrent"
+        cat <<'EOF'
+STEER_FW4_CLEANUP
+fi
 [ -x /sbin/fw4 ] && fw4 -q reload 2>/dev/null
 [ "${1:-}" = upgrade ] && exit 0
 [ -e /usr/sbin/steerd ] && exit 0
@@ -613,6 +626,7 @@ for _d in /usr/share/steer/seed/*/* /usr/share/steer/seed/* /usr/share/steer/see
 done
 exit 0
 EOF
+    } > build/scripts/steer.postrm
     chmod +x build/scripts/*
 
     # pack ИМЯ КОРЕНЬ ЗАВИСИМОСТИ ОПИСАНИЕ ВИД-СКРИПТОВ [КОНФЛИКТЫ] [ЗАМЕНЯЕТ] — оба формата из одного

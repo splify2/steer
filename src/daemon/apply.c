@@ -192,6 +192,7 @@ int cmd_down(void) {
                               tabs[i][1] ? tabs[i][1] : nft_table(), NULL };
         run(del);
     }
+    fw4_offload_update(0);
     registry_snapshot();
     for (size_t i = 0; i < g_oldreg_n; i++) {
         routing_drop(g_oldreg[i].mark, g_oldreg[i].table);
@@ -764,8 +765,16 @@ static void failopen_after_load(const struct spec *cfg) {
     }
 }
 
+static void apply_torrent_offload(const struct groups *gr) {
+    int torrent = torrent_used(gr, 0);
+    fw4_offload_update(torrent);
+    if (torrent && firewall_flow_offload_unguarded())
+        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
+}
+
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
 static void apply_done_reports(const struct spec *cfg, const struct groups *gr) {
+    apply_torrent_offload(gr);
     /* Снимок состояния СНИМАЕТСЯ: он описывает то, что было применено до этой транзакции, и
      * `status --fast` отдавал бы его как нынешнее — то есть прежние выходы и прежние каналы
      * ровно в тот момент, когда человек нажал «Применить» и смотрит, подействовало ли.
@@ -783,8 +792,6 @@ static void apply_done_reports(const struct spec *cfg, const struct groups *gr) 
         report_output_deps(cfg);
         report_traceroute_dep(cfg);
     }
-    if (torrent_used(gr, 0) && firewall_flow_offload_unguarded())
-        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
     report_mark_overlap();
     printf("steer: applied %zu channel(s), %zu output(s)\n", cfg->rule_n, cfg->out_n);
 }
@@ -875,7 +882,7 @@ int cmd_apply(const char *spec, int dry) {
 struct recon_args {
     const char *spec, *state_dir;
     int nftc;                  /* -1 — спросить ядро */
-    int ruleset, awg, masq, masq_ensure;
+    int ruleset, awg, masq, masq_ensure, fw4_only;
     int kelems;                /* apply-plan: сводка элементов статических наборов ядра */
     int start;                 /* apply-plan: запуск и reload — недоступный вид не отказ (LOAD_STRICT) */
     const char *route, *drop;  /* через запятую; NULL — нет */
@@ -898,6 +905,7 @@ static void recon_args_parse(int argc, char **argv, struct recon_args *a, const 
         else {
             val = 0;
             if (!strcmp(k, "--ruleset")) a->ruleset = 1;
+            else if (!strcmp(k, "--fw4-offload-only")) a->fw4_only = 1;
             else if (!strcmp(k, "--awg")) a->awg = 1;
             else if (!strcmp(k, "--masq")) a->masq = 1;
             else if (!strcmp(k, "--masq-ensure")) a->masq_ensure = 1;
@@ -1106,6 +1114,11 @@ int cmd_apply_commit(int argc, char **argv) {
     static struct spec cfg;
     static struct groups gr;
     apply_prepare(a.spec, &cfg, &gr, a.ruleset, a.nftc, a.ruleset, 0);
+    if (a.fw4_only) {
+        apply_torrent_offload(&gr);
+        printf("steer: applied %zu channel(s), %zu output(s)\n", cfg.rule_n, cfg.out_n);
+        return 0;
+    }
     struct err e = {0};
     char *reg = registry_render(&cfg, &e);
     if (!reg) err_die(&e);
