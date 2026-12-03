@@ -200,6 +200,8 @@ rules:
 | `group` | `members`, `pick`, `default`, `tolerance`, `interval`, `url`, `idle_timeout`, `weights`, `by`, `only`, `exclude` | группа выходов (ниже) | — |
 | `warp` | `count`, `transport`, `countries`, `exclude_countries`, `pick`, `tolerance`, `interval`, `url`, `idle_timeout`, `on_fail`, `over`, `ipv6` (`nat` или `off`) | Cloudflare WARP: группа из `count` туннелей «<имя>.<n>» (по умолчанию один: самую быструю точку входа плагин держит у того же устройства) — `awg` или, с `transport: masque`, MASQUE (устройство TUN плагина); `count` — 1..255; `transport` — `awg` (умолчание) или `masque`; `pick` — `latency` (умолчание) или `order`; `interval` по умолчанию 600 с; `ipv6` по умолчанию `nat`; имя выхода не длиннее 27 знаков. Регистрацию и точки ведёт плагин ([docs/warp.md](warp.md)) | `warpbox` (тянет `awg`) |
 
+У `kind: tgws` единственный ключ вида — обязательный `domain`. Не добавляйте `default_domains`, `cf_balance`, `cf_priority` или `upstream_ipv6` в YAML выхода: это четыре независимых boolean **настройки плагина**, по умолчанию `false`. Они соответственно добавляют публичные зоны к `domains`, чередуют CF-домены между дозвонами, ставят CF перед прямым WebSocket и разрешают исходящие соединения к WS по IPv6. Формат `routes` не меняется: например, `203 ws tg.example` и `203m direct` задают разные пути. Без своей записи для 203 действует прежний выбор по ДЦ2. [Примеры и взаимодействие с автоподбором](guide.md#как-выбрать-путь-моста-telegram).
+
 `kind: zapret` убран в 2.1.0 вместе с обработчиком `steer-nfqws`: спека с ним отвергается с названием
 замены — модуль DPI recheck или `kind: direct`. `on_fail: zapret` (уживание с системным zapret) остался.
 
