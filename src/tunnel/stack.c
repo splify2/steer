@@ -406,17 +406,8 @@ static int klisten_open(void) {
  * (RTX_START, рост в emit_to_client), простаивающее кольцо отдаётся (conn_deadlines). */
 #define RTX_CAP (256 * 1024)
 
-/* Кольцо, с которым соединение РОЖДАЕТСЯ. До полного дорастает только то, по которому
- * реально пошли данные (rtx_grow в emit_to_client).
- *
- * Зачем: кольцо выделяется на каждый SYN, и простаивающее соединение стоило столько же,
- * сколько качающее на полной скорости. Браузер держит десятки соединений живыми, ничего по
- * ним не передавая, — за них платилась память, которой потом не хватало на новые. Теперь
- * сотня простаивающих стоит 3 МБ вместо 6,5, и предел числа соединений упирается в
- * процессор, а не в память.
- *
- * Меньше запаса под проход (CLIENT_ROOM_RESERVE) оно быть может: место проверяется по RTX_CAP, а кольцо
- * дорастает до него на первой же записи, которой не хватило места (emit_to_client). */
+/* На SYN кольца нет. При первом ответе берём только нужную ступень, начиная с 32 КиБ;
+ * до максимума дорастает только очередь, которой действительно нужно столько места. */
 #define RTX_START (32 * 1024)
 
 /* Буфер чтения у узла (downstream_pump) — cap для dialer_ops.read. Записи TLS он не касается (их read отдаёт
@@ -434,13 +425,18 @@ static int mem_room(const struct flow_key *k, size_t add_bytes);
 /* Готов ли клиент принять ещё одну запись целиком: в кольце недописанного есть место под проход
  * дайлера. Окно клиента держит ядро — по нему сокет и принимает (sock_flush).
  *
- * Место — то, что уже взято, или то, что бюджет памяти даст взять (mem_room, «бюджет памяти» ниже): кольцо
- * растёт сразу до RTX_CAP (emit_to_client), и если бюджет роста не даёт, соединение у узла не читает, пока
- * его клиент не разгребёт кольцо. Так на пределе встают медленные читатели, а не все. */
+ * Место — то, что уже взято, или то, что бюджет памяти даст взять (mem_room, «бюджет памяти» ниже).
+ * Если бюджет роста не даёт, соединение у узла не читает, пока его клиент не разгребёт кольцо. */
+static uint32_t client_ring_cap(size_t needed) {
+    uint32_t cap = RTX_START;
+    while (cap < needed && cap < RTX_CAP) cap *= 2;
+    return cap;
+}
+
 static int client_can_take_record(const struct conn *c) {
     if (RTX_CAP - c->rtx.len < CLIENT_ROOM_RESERVE) return 0;
     if (c->rtx.cap - c->rtx.len >= CLIENT_ROOM_RESERVE) return 1;
-    return mem_room(&c->key, RTX_CAP - c->rtx.cap);
+    return mem_room(&c->key, client_ring_cap(c->rtx.len + CLIENT_ROOM_RESERVE) - c->rtx.cap);
 }
 
 /* Сколько берём у одного соединения за проход цикла — в БАЙТАХ, а не в чтениях.
@@ -549,6 +545,12 @@ static size_t g_slots_want;
 static __thread size_t g_slots_cap, g_slots_commit, g_nslots;
 static __thread unsigned char *g_tab_base;
 static __thread size_t g_tab_off_live, g_tab_off_free, g_tab_off_sess, g_tab_page;
+/* По байту на CONN_CHUNK слотов: число занятых (включая заявки) и признак страниц к возврату. */
+#define SESS_DIRTY 0x80
+#define SESS_DISCARDED_FD (-2)       /* только в свободном горячем слоте: clear нужен при повторной выдаче */
+_Static_assert(CONN_CHUNK < SESS_DIRTY, "число сессий в группе должно влезать в младшие биты");
+static __thread uint8_t *g_tab_sess_use;
+static __thread int g_tab_sess_dirty;
 
 /* Дайлер процесса: таблица протокола и узел. Задаётся в stack_run до запуска потоков и дальше
  * только читается — потому и не __thread: установщикам он нужен тот же, что циклу. */
@@ -1121,9 +1123,10 @@ extern int tr_watch_end(void) __attribute__((weak));
  * занятое, бюджет и долю источника). Кольцо, которому для следующего чтения у узла нужно расти, не растёт:
  * такое соединение не читает у узла, пока его клиент не разгребёт своё (client_can_take_record) — то есть
  * встают ровно медленные читатели, а тот, чей клиент забирает данные сразу, качает как прежде. Пустые кольца
- * при занятом больше чем наполовину бюджете отдаются системе сразу, а не через пять секунд простоя. До OOM
- * дело не доходит: память берётся только после проверки, и сверх бюджета может оказаться не больше, чем по
- * кольцу на рабочего (проверка и рост — в одном витке, но рабочих несколько). */
+ * при занятом больше чем наполовину бюджете отдаются системе сразу, а не через пять секунд простоя.
+ * Это учёт сессий, а не предел RSS или защита от OOM устройства: сокеты ядра, внутренние буферы
+ * протоколов и другие процессы не учтены. Проверка роста и учёт разделены, поэтому одновременно
+ * несколько рабочих могут взять место на одну ступень кольца каждый. */
 #define MEM_BUDGET_MIN_MB 16
 #define MEM_SRC_DIV 2
 
@@ -1925,7 +1928,15 @@ static int conn_table_init(void) {
         g_slots_commit = g_nslots = 0;
         g_bucket_mask = CONN_BUCKETS - 1;
         g_bucket = malloc(CONN_BUCKETS * sizeof(*g_bucket));
-        if (!g_bucket) { munmap(m, len); g_conns = NULL; g_tables_len = 0; return -1; }
+        g_tab_sess_use = calloc((cap + CONN_CHUNK - 1) / CONN_CHUNK, 1);
+        if (!g_bucket || !g_tab_sess_use) {
+            free(g_bucket);
+            free(g_tab_sess_use);
+            munmap(m, len);
+            g_conns = NULL;
+            g_tables_len = 0;
+            return -1;
+        }
     }
     g_live_n = 0;
     g_free_n = 0;
@@ -1934,7 +1945,7 @@ static int conn_table_init(void) {
     for (size_t i = g_nslots; i-- > 0;) {
         g_conns[i].livepos = -1;
         g_conns[i].hnext = -1;
-        g_conns[i].fd = -1;
+        if (g_conns[i].fd != SESS_DISCARDED_FD) g_conns[i].fd = -1;
         g_conns[i].aux = -1;
         g_freelist[g_free_n++] = (uint32_t)i;
     }
@@ -1947,6 +1958,9 @@ static void conn_table_free(void) {
     if (!g_conns) return;
     munmap(g_tab_base, g_tables_len);
     free(g_bucket);
+    free(g_tab_sess_use);
+    g_tab_sess_use = NULL;
+    g_tab_sess_dirty = 0;
     g_conns = NULL;
     g_tab_base = NULL;
     g_live = g_freelist = NULL;
@@ -1984,7 +1998,14 @@ static int conn_slots_grow(void) {
  * под него берётся здесь же). NULL — слотов больше нет (резерв или память). Слот выдаётся обнулённым
  * ядром, кроме признаков «пусто», которые не нули. */
 static struct conn *conn_slot(void) {
-    if (g_free_n) return &g_conns[g_freelist[--g_free_n]];
+    if (g_free_n) {
+        struct conn *c = &g_conns[g_freelist[--g_free_n]];
+        if (c->fd == SESS_DISCARDED_FD) {
+            g_dl->ops->clear(SESS(c));
+            c->fd = -1;
+        }
+        return c;
+    }
     if (g_nslots == g_slots_commit && conn_slots_grow() != 0) return NULL;
     struct conn *c = &g_conns[g_nslots++];
     c->livepos = -1;
@@ -2035,6 +2056,7 @@ static void conn_buckets_grow(void) {
 /* Внести слот в список живых и в хэш. Вызывается одним местом — рождением соединения. */
 static void conn_link(struct conn *c) {
     int32_t idx = (int32_t)(c - g_conns);
+    g_tab_sess_use[(size_t)idx / CONN_CHUNK]++;
     if ((size_t)g_live_n > g_bucket_mask) conn_buckets_grow();
     c->livepos = g_live_n;
     g_live[g_live_n++] = (uint32_t)idx;
@@ -2048,6 +2070,9 @@ static void conn_link(struct conn *c) {
 static void conn_unlink(struct conn *c) {
     int32_t idx = (int32_t)(c - g_conns);
     if (c->livepos >= 0) {
+        uint8_t *use = &g_tab_sess_use[(size_t)idx / CONN_CHUNK];
+        *use = (*use - 1) | SESS_DIRTY;
+        g_tab_sess_dirty = 1;
         int last = --g_live_n;
         uint32_t moved = g_live[last];
         g_live[c->livepos] = moved;
@@ -2061,6 +2086,68 @@ static void conn_unlink(struct conn *c) {
         slot = &g_conns[*slot].hnext;
     }
     c->hnext = -1;
+}
+
+/* Страницы, которые делят живой и закрытый слоты, не трогаем. Установщик держит слот
+ * занятым до передачи владельцу; его память сюда не попадёт. */
+static int conn_sess_discard(size_t from, size_t to) {
+    size_t mask = g_tab_page - 1;
+    size_t lo = (from * g_sess_stride + mask) & ~mask;
+    size_t hi = (to * g_sess_stride + (to == g_nslots ? mask : 0)) & ~mask;
+    if (hi <= lo) return 0;
+    if (madvise(g_sess + lo, hi - lo, MADV_DONTNEED) != 0) return -1;
+    for (size_t j = from; j < to; j++) g_conns[j].fd = SESS_DISCARDED_FD;
+    return 0;
+}
+
+/* Не меняем адреса и не сканируем горячие слоты без закрытий. Смежные пустые группы
+ * объединяем в один madvise, в частично занятых ищем серии свободных слотов. Зовёт
+ * существующий секундный проход, даже когда живых соединений больше нет. */
+static void conn_sess_reap(void) {
+    if (!g_tab_sess_dirty) return;
+    g_tab_sess_dirty = 0;
+    if (!g_sess_stride) return;
+    size_t groups = (g_nslots + CONN_CHUNK - 1) / CONN_CHUNK;
+    size_t group_bytes = CONN_CHUNK * g_sess_stride;
+    size_t edge = 1 + (g_tab_page - 1) / group_bytes;
+    for (size_t i = 0; i < groups; ) {
+        uint8_t use = g_tab_sess_use[i];
+        if (use & (SESS_DIRTY - 1)) {
+            if (use & SESS_DIRTY) {
+                size_t first = i * CONN_CHUNK, end = i + 1 == groups ? g_nslots : first + CONN_CHUNK;
+                int retry = 0;
+                for (size_t j = first; j < end; ) {
+                    if (g_conns[j].used) { j++; continue; }
+                    size_t start = j;
+                    int fresh = 0;
+                    for (; j < end && !g_conns[j].used; j++)
+                        fresh |= g_conns[j].fd != SESS_DISCARDED_FD;
+                    if (fresh && conn_sess_discard(start, j) != 0) retry = 1;
+                }
+                if (retry) g_tab_sess_dirty = 1;
+                else g_tab_sess_use[i] &= SESS_DIRTY - 1;
+            }
+            i++;
+            continue;
+        }
+        size_t first = i, lo = groups, hi = 0;
+        for (; i < groups && !(g_tab_sess_use[i] & (SESS_DIRTY - 1)); i++) {
+            if (!(g_tab_sess_use[i] & SESS_DIRTY)) continue;
+            if (lo == groups) lo = i;
+            hi = i + 1;
+        }
+        if (!hi) continue;
+        /* Не пересматриваем весь пустой high-water на каждом закрытии. На ядре с
+         * крупной страницей захватим соседние пустые группы только для краёв. */
+        if ((lo * group_bytes) % g_tab_page) lo -= lo - first < edge ? lo - first : edge;
+        if ((hi * group_bytes) % g_tab_page) hi += i - hi < edge ? i - hi : edge;
+        size_t from = lo * CONN_CHUNK, to = hi == groups ? g_nslots : hi * CONN_CHUNK;
+        if (conn_sess_discard(from, to) != 0) {
+            g_tab_sess_dirty = 1;
+            continue;
+        }
+        memset(g_tab_sess_use + lo, 0, hi - lo);
+    }
 }
 
 static void conn_drop(struct conn *c);
@@ -2459,10 +2546,13 @@ static int emit_to_client(struct conn *c, const unsigned char *p, size_t n) {
     /* Бюджет памяти уже спрошен перед чтением (client_can_take_record), поэтому учёт здесь без отказа:
      * отказ посреди прохода оборвал бы поток, уже прочитанный у узла. */
     uint32_t was = c->rtx.cap;
-    if (!c->rtx.cap && rtx_init(&c->rtx, RTX_START) != 0) return -1;
-    if (rtx_room(&c->rtx) < n && c->rtx.cap < RTX_CAP) rtx_grow(&c->rtx, RTX_CAP);
-    if (c->rtx.cap != was) conn_mem_sync(c);
-    if (rtx_room(&c->rtx) < n) return -1;
+    if (!n) return 0;
+    if (n > RTX_CAP - c->rtx.len) return -1;
+    if (rtx_room(&c->rtx) < n) {
+        uint32_t cap = client_ring_cap(c->rtx.len + n);
+        if ((was ? rtx_grow(&c->rtx, cap) : rtx_init(&c->rtx, cap)) != 0) return -1;
+        conn_mem_sync(c);
+    }
     rtx_push(&c->rtx, p, (uint32_t)n);
     return 0;
 }
@@ -3451,11 +3541,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
 housekeeping:
-    /* Пустое кольцо отдаём обратно системе. Соединение при этом полностью рабочее:
-     * при следующих данных кольцо появится снова. Именно после простоя, а не сразу по
-     * опустошении, — иначе на каждом залпе подтверждений шли бы malloc и free. */
-    /* Под давлением на бюджет памяти (занято больше половины) — сразу: пустое кольцо нужнее тем, кто
-     * ждёт места, а malloc на следующем залпе дешевле отказа новому соединению. */
+    /* Для пустого кольца минимум — ноль. После простоя снимаем отображение, не трогая
+     * соединение; под давлением отдаём сразу, чтобы не отказывать новым соединениям. */
     if (c->rtx.cap && !c->rtx.len &&
         (g_now_s - c->last > 5 || __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED) > g_lim.mem_budget_kib / 2)) {
         rtx_done(&c->rtx);
@@ -4479,7 +4566,8 @@ static void *worker_loop(void *arg) {
         now = g_now_ns;
         /* Протухший запас — тоже срок, и здесь ему место. Раз в секунду, а не каждый виток:
          * витков при трафике тысячи, а протухает запас за секунды. */
-        if (now - spare_at >= 1000000000ull) {
+        int maintenance = now - spare_at >= 1000000000ull;
+        if (maintenance) {
             spare_at = now;
             spare_sweep();
         }
@@ -4489,6 +4577,8 @@ static void *worker_loop(void *arg) {
             /* Заявка в работе — установщик пишет в сессию, не трогать. */
             if (c->pending || !conn_deadlines(c, &tun, now)) li++;
         }
+        /* Не заводим отдельный таймер памяти. Сессии могли закрыться на проходе выше. */
+        if (maintenance) conn_sess_reap();
     }
     /* Сначала отпустить установщиков, только потом закрывать сессии: иначе закрываем то,
      * с чем они работают. Почему это важно — у connq_release. eventfd — тоже только

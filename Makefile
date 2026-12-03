@@ -210,6 +210,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	else echo "spscmatch-tsan: ПРОПУСК — компилятор или система не умеет -fsanitize=thread (это не падение)"; fi
 	@$(BUILD)/tunnelmatch
 	@$(BUILD)/tunnelmatch --spare-clock
+	@$(MAKE) --no-print-directory rtx-test
 	@$(BUILD)/tunfloodmatch
 	@$(BUILD)/tunnamematch
 	@$(BUILD)/xsconfmatch
@@ -847,6 +848,19 @@ $(BUILD)/spscmatch-tsan: tests/spscmatch.c src/tunnel/spsc.h tests/unit.h
 TUNNELMATCH_SRC = src/tunnel/tun.c src/tunnel/rtx.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
                   src/proto/vless/vldial.c \
                   src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
+.PHONY: rtx-test
+rtx-test: $(BUILD)/rtxmatch $(BUILD)/rtxallocmatch
+	$(BUILD)/rtxmatch
+	$(BUILD)/rtxallocmatch
+
+$(BUILD)/rtxmatch: tests/rtx.c src/tunnel/rtx.c src/tunnel/rtx.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/rtx.c src/tunnel/rtx.c
+
+$(BUILD)/rtxallocmatch: tests/rtxallocmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=malloc,--wrap=free,--wrap=mmap,--wrap=munmap -o $@ tests/rtxallocmatch.c src/tunnel/rtx.c
+
 $(BUILD)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool.h src/tunnel/dialer.h $(TUNNELMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/tunnelmatch.c \

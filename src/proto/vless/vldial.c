@@ -66,6 +66,14 @@ static int vl_connect(const void *ctx, void *sess, int timeout_s) {
 static void vl_take(void *dst, void *src) {
     struct vl_sess *d = dst;
     struct vl_sess *s = src;
+    if (s->t.link.plain && !s->t.enc && s->t.fr && !strcmp(s->t.fr->name, "tcp")) {
+        /* Как в transport_open для plain TCP: не материализуем страницы буферов,
+         * которые не используются этой связью. У TCP нет самоуказателей. */
+        memcpy(&d->t.link, &s->t.link, offsetof(struct tr_link, tls));
+        d->t.fr = s->t.fr;
+        d->t.enc = NULL;
+        return;
+    }
     memcpy(&d->t, &s->t, sizeof(d->t));
     transport_moved(&d->t);
 }

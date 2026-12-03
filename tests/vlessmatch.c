@@ -1443,12 +1443,17 @@ int main(void) {
         g_give_fd = sv[0];
         g_tcp_dial = fake_dial;
         struct transport c;
+        /* Повторно используемый слот: неиспользуемые части должны остаться нетронутыми,
+         * и открытие/закрытие не должно читать оттуда старые указатели. */
+        memset(&c, 0xa5, sizeof(c));
         int rc = vless_connect(&plain, &c, 3);
         g_tcp_dial = NULL;
         check("security=none поверх tcp: соединение установлено", 0, rc);
         check("security=none: TLS не разворачивался", 1, c.link.plain);
         if (rc == 0) transport_close(&c);
         check("security=none: дескриптор закрыт vless_close", -1, c.link.fd);
+        check("security=none: буфер TLS не тронут", 0xa5, c.link.tls.rbuf[0]);
+        check("security=none: буфер второй связи не тронут", 0xa5, c.xh.up.link.tls.rbuf[0]);
         close(sv[1]);
         check("security=none: в куче ничего не осталось", 0, LEAK_CHECK());
     }

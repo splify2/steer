@@ -34,6 +34,8 @@ build/sigmatch
 build/tarmatch
 build/tarmatch-real
 build/dcmatch
+build/rtxmatch
+build/rtxallocmatch
 build/msgsplitmatch
 build/warmmatch
 build/upmatch
