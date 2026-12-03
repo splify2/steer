@@ -16,15 +16,92 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Geo(BaseHTTPRequestHandler):
+    # Enabled only by a marker created inside the disposable mount namespace.
+    # The provider never receives private keys. Don't log bodies or credentials.
+    def provider(self):
+        if self.client_address[0] != "192.0.2.1" or not Path("fake-provider").exists():
+            self.send_error(403)
+            return None
+        n = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(n)) if 0 < n <= 2048 else None
+
+    def reply(self, body, code=200):
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        if code == 429:
+            self.send_header("Retry-After", "900")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        body = self.provider()
+        if body is None:
+            return
+        with open("api-events", "a") as f:
+            print("POST", file=f)
+        if Path("provider-429").exists():
+            self.reply({}, 429)
+            return
+        key = body["key"]
+        # Reserve a distinct inner address for the fresh identity; old peer stays up for rollback.
+        if sys.argv[1] == "awg":
+            sp.run(["wg", "set", "p1", "peer", key, "allowed-ips", "172.16.0.44/32"], check=True)
+            sp.run(["ip", "route", "replace", "172.16.0.44/32", "dev", "p1"], check=True)
+        self.reply(
+            {
+                "id": "local-new-device",
+                "token": "fixture-only",
+                "config": {
+                    "peers": [{"public_key": Path("server-public").read_text().strip()}],
+                    "interface": {"addresses": {"v4": "172.16.0.44"}},
+                },
+            }
+        )
+
+    def do_PATCH(self):
+        body = self.provider()
+        if body is None:
+            return
+        assert (
+            self.path.endswith("/local-new-device")
+            and self.headers.get("Authorization") == "Bearer fixture-only"
+        )
+        op = "enable" if "warp_enabled" in body else "enroll"
+        with open("api-events", "a") as f:
+            print(op, file=f)
+        if op == "enable":
+            self.reply({"warp_enabled": True})
+        else:
+            assert body.get("key_type") == "secp256r1" and body.get("tunnel_type") == "masque"
+            public = sp.check_output(["openssl", "pkey", "-in", "leaf.key", "-pubout"]).decode()
+            self.reply(
+                {
+                    "config": {
+                        "peers": [{"public_key": public, "endpoint": {"v4": "192.0.2.2:443"}}],
+                        "interface": {"addresses": {"v4": "172.16.0.44"}},
+                    }
+                }
+            )
+
     def do_GET(self):
         ip = self.client_address[0]
-        if ip not in ("172.16.0.2", "172.16.0.3", "172.16.0.99"):
+        wan = ip == "192.0.2.1"
+        if wan and Path("wan-down").exists():
+            self.send_error(503)
+            return
+        if not wan and ip not in ("172.16.0.2", "172.16.0.3", "172.16.0.99", "172.16.0.44"):
             self.send_error(403)
             return
-        cc = Path("country-" + ip).read_text().strip()
+        cc = "DE" if wan else Path("country-" + ip).read_text().strip()
         if self.path == "/cdn-cgi/trace":
-            body = ("colo=FRA\nloc=" + cc + "\nwarp=on\n").encode()
-        elif self.path == "/meta":
+            body = ("colo=FRA\nloc=" + cc + "\nwarp=" + ("off" if wan else "on") + "\n").encode()
+        elif self.path in (
+            "/dns-query?name=speed.cloudflare.com&type=A",
+            "/dns-query?name=api.cloudflareclient.com&type=A",
+        ):
+            body = b'{"Status":0,"Answer":[{"type":1,"data":"1.1.1.1"}]}'
+        elif not wan and self.path == "/meta":
             body = json.dumps({"colo": {"iata": "FRA", "cca2": "DE", "city": "Frankfurt"}}).encode()
         else:
             self.send_error(404)
@@ -52,7 +129,7 @@ async def masque(probe_only=False, scan_probe=False):
         fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
         fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"edge", 0x1001))
         sp.run(["ip", "link", "set", "edge", "up"], check=True)
-        for ip in ("172.16.0.2", "172.16.0.3"):
+        for ip in ("172.16.0.2", "172.16.0.3", "172.16.0.99", "172.16.0.44"):
             sp.run(["ip", "route", "replace", ip + "/32", "dev", "edge"], check=True)
     sessions = {}
 

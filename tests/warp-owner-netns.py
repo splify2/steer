@@ -14,7 +14,7 @@ import sys
 import time
 from warpbroker import wire
 
-mode, fail, pkg, root, acceleration, *parent = sys.argv[1:]
+mode, fail, pkg, root, acceleration, scenario, *parent = sys.argv[1:]
 if (
     os.getpid() != 1
     or len(parent) != 3
@@ -80,6 +80,12 @@ def setup():
     Path("/etc/mtab").symlink_to("/proc/mounts")
     reg.mkdir(parents=True)
     run("mount", "-t", "sysfs", "-o", "ro", "sysfs", "/sys")
+    if (
+        mode == "awg"
+        and not sp.run(["ip", "link", "add", "qa-awg", "type", "amneziawg"], capture_output=True).returncode
+    ):
+        run("ip", "link", "del", "qa-awg")
+        sys.exit("WG fallback fixture requires a WireGuard-only kernel (no AmneziaWG module)")
     run("ip", "link", "set", "lo", "up")
     Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
     for name, dev, prefix in [("lan", "br-lan", "10.17.0"), ("peer", "wan", "192.0.2")]:
@@ -99,7 +105,9 @@ def setup():
         net("peer", "addr", "add", addr + "/32", "dev", "lo")
     net("peer", "route", "add", "10.17.0.0/24", "via", "192.0.2.1")
     assert not capture("ip", "-n", "peer", "route", "show", "default")
-    Path("/etc/hosts").write_text("127.0.0.1 localhost\n1.1.1.1 speed.cloudflare.com one.one.one.one\n")
+    Path("/etc/hosts").write_text(
+        "127.0.0.1 localhost\n1.1.1.1 speed.cloudflare.com one.one.one.one api.cloudflareclient.com cloudflare-dns.com\n"
+    )
     Path("/etc/nsswitch.conf").write_text("hosts: files\n")
     Path("/etc/resolv.conf").write_text("nameserver 127.0.0.1\n")
     ca = Path("/etc/ssl/certs/ca-certificates.crt")
@@ -141,7 +149,7 @@ def setup():
         "leaf.key",
     )
     Path("ext").write_text(
-        "subjectAltName=DNS:one.one.one.one,DNS:speed.cloudflare.com\nbasicConstraints=CA:FALSE\n"
+        "subjectAltName=DNS:one.one.one.one,DNS:speed.cloudflare.com,DNS:cloudflare-dns.com,DNS:api.cloudflareclient.com\nbasicConstraints=CA:FALSE\n"
     )
     run(
         "openssl",
@@ -172,6 +180,8 @@ def setup():
         client = capture("wg", "genkey")
         server = capture("wg", "genkey")
         pub = capture("wg", "pubkey", input=server).decode().strip()
+        if i == 1:
+            Path("server-public").write_text(pub)
         data = f"priv={client.decode().strip()}\npeer_pub={pub}\nv4={addr}\n"
         if mode == "masque":
             data += (
@@ -219,6 +229,7 @@ def setup():
             )
         (reg / f"cf-{i}.reg").write_text(data)
     if mode == "masque":
+        Path("country-172.16.0.99").write_text("DE")
         fixture = (reg / "cf-1.reg").read_text().splitlines()
         keys = dict(line.split("=", 1) for line in fixture)
         keys.update(
@@ -231,11 +242,12 @@ def setup():
 
 
 def spec(order):
+    repair = "mode: scheduled, delay_s: 1800" if scenario == "repair" else "mode: off"
     return f"""version: 2
 lan: {{devices: [br-lan]}}
 lists: {{targets: {{prefixes_file: /etc/steer/targets}}}}
 outputs:
-  cf: {{kind: warp, transport: {mode}, count: 2, pick: order, member_order: {order}, ipv6: off, on_fail: {fail}, geo_policy: enforce, exclude_countries: [RU], optimization: false, repair: {{mode: off}}}}
+  cf: {{kind: warp, transport: {mode}, count: 2, pick: order, member_order: {order}, ipv6: off, on_fail: {fail}, geo_policy: enforce, exclude_countries: [RU], optimization: false, repair: {{{repair}}}}}
 rules: [{{name: echo, to: targets, out: cf}}]
 """.encode()
 
@@ -269,7 +281,11 @@ def lookup():
     return (
         pid.name,
         [(r["device"], socket.if_nametoindex(r["device"])) for r in status()["members"]],
-        [(p.name, hashlib.sha256(p.read_bytes()).digest()) for p in sorted(reg.iterdir())],
+        [
+            (p.name, hashlib.sha256(p.read_bytes()).digest())
+            for p in sorted(reg.iterdir())
+            if p.suffix in (".conf", ".reg", ".pin", ".point")
+        ],
     )
 
 
@@ -355,13 +371,8 @@ def check():
 
             j = wait("scan terminal", complete, 315)
             assert lookup() == ids and j["scan"], j
-            if mode == "awg":
-                assert j["state"] == "succeeded" and j["scan"]["points"][0]["candidate_id"], j
-            else:
-                # CONNECT/echo can measure RTT but not country in enforce mode.
-                assert j["results"][0]["error"]["code"] == "no_candidate" and any(
-                    p["rtt_ms"] is not None and p["candidate_id"] is None for p in j["scan"]["points"]
-                ), j
+            assert j["state"] == "succeeded" and j["scan"]["points"][0]["candidate_id"], j
+            assert j["scan"]["points"][0]["seen_country"] == "DE", j
             # Keep slot 1's established LAN flow open throughout targeted restart.
             held = {
                 p: p.read_bytes()
@@ -478,6 +489,170 @@ def check():
     assert once() == "172.16.0.3 ping" and lookup() == ids
 
 
+def operation(action, member, rev, pulse=lambda: None, **fields):
+    rid = secrets.token_hex(16)
+    body = json.dumps(dict(request_id=rid, config_rev=rev, action=action, member=member, **fields)).encode()
+
+    def submit():
+        r = json.loads(wire(sock, f"warp-action cf {len(body)}", body)["stdout"])
+        if r.get("error", {}).get("code") == "busy":
+            return None
+        assert r.get("job_id") == rid, r
+        return r
+
+    wait("enqueue " + action, submit)
+
+    def poll():
+        pulse()
+        j = json.loads(wire(sock, "warp-job cf " + rid)["stdout"])
+        return j if j["state"] not in ("queued", "running") else None
+
+    job = wait(action, poll, 920)
+    assert submit() == job, "idempotent receipt"
+    return job
+
+
+def mutation_checks():
+    wait("control", sock.is_socket)
+    snap = wait("two live tunnels", lambda: (s if (s := selected(1)) and s["phase"] == "ready" else None))
+    rev = snap["config_rev"]
+    if scenario == "repair":
+        # Real elapsed time, private origins only. No test clock in the release binary.
+        Path("fake-provider").touch()
+        original = [(reg / f"cf-{i}.reg").read_bytes() for i in [1, 2]]
+        Path("country-172.16.0.2").write_text("RU")
+        wait("strict failover to slot 2", lambda: selected(2))
+        assert once() == "172.16.0.3 ping"
+        Path("wan-down").touch()
+        Path("country-172.16.0.3").write_text("RU")
+
+        def fixes():
+            return status()["repair"]["members"]
+
+        def waiting():
+            rows = fixes()
+            return rows if all(x["next_attempt_at"] for x in rows) else None
+
+        rows = wait("scheduled delays on both slots", waiting)
+        assert all(x["attempts"] == 0 for x in rows)
+        time.sleep(max(0, max(x["next_attempt_at"] for x in rows) - time.time() + 1))
+        wait(
+            "WAN failure pauses repair",
+            lambda: all(x["reason"] == "wan_unavailable" and x["attempts"] == 0 for x in fixes()),
+        )
+        assert not Path("api-events").exists()
+        j = operation("repair_reset", "all", rev)
+        assert j["state"] == "succeeded", j
+        Path("country-172.16.0.2").write_text("DE")
+        Path("country-172.16.0.3").write_text("DE")
+        Path("wan-down").unlink()
+        wait(
+            "failback and healthy samples",
+            lambda: selected(1) and all(x["state"] == "idle" and x["attempts"] == 0 for x in fixes()),
+            220,
+        )
+        assert any(e["code"] == "repair_reset" for e in status()["repair"]["events"])
+        assert (
+            original == [(reg / f"cf-{i}.reg").read_bytes() for i in [1, 2]]
+            and not Path("api-events").exists()
+        )
+        print(
+            "PASS scheduled repair: real first delay, failover despite WAN outage, no POST, reset and recovery"
+        )
+        return
+    if scenario == "rotation":
+        # Run on fresh namespaces with backup slot 1 first. The peer provisions p1 only.
+        data = spec([2, 1])
+        assert wire(sock, f"apply {len(data)}", data)["applied"]
+        snap = wait("select 2", lambda: selected(2))
+        rev = snap["config_rev"]
+        Path("fake-provider").touch()
+        Path("country-172.16.0.44").write_text("DE")
+        before = [(reg / f"cf-{i}.reg").read_bytes() for i in [1, 2]]
+        j = operation("rotate", "all", rev)
+        assert j["state"] == "partial" and j["results"][0]["state"] == "changed", j
+        row = j["results"][1]
+        assert row["error"]["code"] == "rate_limited" and row["error"]["retry_after_s"] > 0, j
+        assert before[0] != (reg / "cf-1.reg").read_bytes() and before[1] == (reg / "cf-2.reg").read_bytes()
+        ops = ["POST", "enable"] + (["enroll"] if mode == "masque" else [])
+        assert Path("api-events").read_text().split() == ops
+        Path("provider-429").touch()
+        time.sleep(row["error"]["retry_after_s"] + 1)
+        j = operation("rotate", 2, rev)
+        err = j["results"][0]["error"]
+        assert err["code"] == "rate_limited" and err["retry_after_s"] >= 890, j
+        assert (
+            Path("api-events").read_text().split() == ops + ["POST"]
+            and before[1] == (reg / "cf-2.reg").read_bytes()
+        )
+        print("PASS private provider: staged rotate, partial all, 429 without fallback")
+        return
+    with flow() as old:
+        try:
+
+            def pulse():
+                assert echo(old) == "172.16.0.2 ping"
+
+            j = operation("scan", 2, rev, pulse)
+            pt = next(p for p in j["scan"]["points"] if p["candidate_id"])
+            j = operation("apply_candidate", 2, rev, pulse, candidate_id=pt["candidate_id"], pin=True)
+            if mode == "awg":
+                # Probe uses p98's independent peer; target cannot handshake with that peer. ACK isn't connectivity.
+                assert j["results"][0]["state"] == "rolled_back" and j["results"][0]["old_preserved"], j
+            else:
+                assert j["state"] == "succeeded", j
+                j = operation("repick", 2, rev, pulse, strategy="repair")
+                assert j["results"][0]["error"]["code"] == "pinned", j
+                j = operation("unpin", 2, rev, pulse)
+                assert j["state"] == "succeeded", j
+            assert operation("restart", 2, rev, pulse)["state"] == "succeeded"
+            # Lose the target device altogether; restore the same private configuration,
+            # not a new account. No other namespace/device may be touched by the owner.
+            pid, ifaces, files = lookup()
+            dev, idx = ifaces[1]
+            run("ip", "link", "del", dev)
+            assert operation("restart", 2, rev, pulse)["state"] == "succeeded"
+            after_pid, after_ifaces, after_files = lookup()
+            assert after_pid == pid and after_files == files and after_ifaces[0] == ifaces[0]
+            assert after_ifaces[1][0] == dev and after_ifaces[1][1] != idx
+            pulse()
+        finally:
+            old.stdin.close()
+    # Real unmarked WAN is available, but a marked dead underlay must not
+    # reach that WAN, even to resolve names or check the cached scan identity.
+    run("ping", "-I", "wan", "-c", "1", "-W", "2", "1.1.1.1")
+    run("ip", "link", "add", "over-dead", "type", "dummy")
+    run("ip", "addr", "add", "198.18.0.1/30", "dev", "over-dead")
+    run("ip", "link", "set", "over-dead", "up")
+    data = (
+        spec([1, 2])
+        .replace(b"outputs:\n", b"outputs:\n  carrier: {kind: interface, device: over-dead, on_fail: drop}\n")
+        .replace(b"kind: warp,", b"kind: warp, over: carrier,")
+    )
+    assert wire(sock, f"apply {len(data)}", data)["applied"]
+
+    def rerouted():
+        s = status()
+        return (
+            s
+            if s["config_rev"] != rev and all(r["endpoint"] and r["capabilities"] for r in s["members"])
+            else None
+        )
+
+    guarded_rev = wait("new owner on blocked carrier", rerouted)["config_rev"]
+    run(
+        "nft",
+        "-f",
+        "-",
+        input=b'table inet pathqa { chain out { type filter hook output priority 0; oifname "wan" ip daddr 1.1.1.1 tcp dport 443 counter; } }\n',
+    )
+    for a in ("scan", "rotate"):
+        j = operation(a, 2, guarded_rev)
+        assert j["results"][0]["error"]["code"] == "underlay_unavailable", j
+    assert b"counter packets 0 bytes 0" in capture("nft", "list", "chain", "inet", "pathqa", "out")
+    print("PASS private peer: scan, targeted switch/rollback and restart; neighbour TCP survived")
+
+
 setup()
 (etc / "spec.yaml").write_bytes(spec([1, 2]))
 env = dict(
@@ -515,7 +690,7 @@ with open("peer.log", "w") as peerlog, open("daemon.log", "w") as log:
             stderr=log,
         )
         try:
-            check()
+            check() if scenario == "base" else mutation_checks()
         except BaseException:
             print(Path("daemon.log").read_text()[-6000:], file=sys.stderr)
             raise
@@ -529,5 +704,5 @@ print(
     "PASS",
     mode,
     fail,
-    "PID, ifindex, cache, persistent/new LAN flows, revision, receipt, strict geo, failback",
+    scenario,
 )
