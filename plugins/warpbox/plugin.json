@@ -142,5 +142,10 @@
       "ru",
       "en"
     ]
+  },
+  "splify2": {
+    "settings": {
+      "schema": "settings.schema.json"
+    }
   }
 }

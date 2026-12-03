@@ -21,6 +21,8 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <libgen.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +44,7 @@
 #include <pthread.h>
 #include "wbping.h"
 #include "wbreg.h"
+#include "wbhttps.h"
 #include "wbscan.h"
 #include "wbpolicy.h"
 #include "wbcontrol.h"
@@ -162,17 +165,14 @@ static void mask_next(struct wb *w) {
 
 static int member_reg(struct member *m, int fresh) {
     char why[256] = "";
-    if (!fresh && wb_reg_load(m->reg_path, &m->reg) == 0) { m->have_reg = 1; return 0; }
     if (time(NULL) < m->reg_retry) return -1;
-    LOG("%s: регистрация устройства WARP\n", m->name);
+    if ((m->sock_req || m->over[0]) && !m->sock_mark) return -1;
     struct wb_reg r;
-    if (wb_register(&r, why, sizeof(why)) != 0) {
-        LOG("%s: регистрация не удалась — %s; повтор через %d с\n", m->name, why, WB_REG_RETRY_S);
-        m->reg_retry = time(NULL) + WB_REG_RETRY_S;
-        return -1;
+    struct wb_route rt={.mark=m->sock_mark};
+    if (wb_provision(plat()->etc_dir,m->reg_path,fresh?m->name:NULL,m->owner->mq,&rt,&r,why,sizeof why)) {
+        LOG("%s: %s\n",m->name,why);
+        m->reg_retry=time(NULL)+WB_REG_RETRY_S; return -1;
     }
-    if (wb_reg_save(m->reg_path, &r) != 0)
-        LOG("%s: регистрацию не сохранить в %s: %s — после перезапуска будет новая\n", m->name, m->reg_path, strerror(errno));
     wb_reg_wipe(&m->reg);
     m->reg = r;
     wb_reg_wipe(&r);
@@ -423,41 +423,6 @@ static int member_alive(struct member *m) {
  * пробуется разом своим соединением (wb_mq_probe: рукопожатие, CONNECT и эхо-запрос в датаграмме),
  * члены получают разные пары, пока их хватает. */
 static const unsigned MQ_PORTS[] = { 443, 500, 1701, 4500, 4443, 8443, 8095 };
-
-/* Включить MASQUE у регистрации члена (новая регистрация, если у прежней нет id и token). */
-static int member_masque(struct member *m) {
-    if (wb_reg_has_masque(&m->reg)) return 0;
-    /* Срок после отказа действует и здесь: у члена с готовой регистрацией (id и token есть) до
-     * member_reg дело не доходит, и PATCH к API Cloudflare уходил каждый виток цикла (30 с) вечно,
-     * пока включение не удастся (I-543) — API отвечает на это ограничением, и оно било по всем членам. */
-    if (time(NULL) < m->reg_retry) return -1;
-    char why[256] = "";
-    if ((!m->reg.id[0] || !m->reg.token[0]) && member_reg(m, 1) != 0) return -1;
-    if (wb_enroll_masque(&m->reg, why, sizeof(why)) != 0) {
-        LOG("%s: MASQUE не включился — %s\n", m->name, why);
-        m->reg_retry = time(NULL) + WB_REG_RETRY_S;
-        return -1;
-    }
-    if (wb_reg_save(m->reg_path, &m->reg) != 0)
-        LOG("%s: регистрацию не сохранить в %s: %s\n", m->name, m->reg_path, strerror(errno));
-    LOG("%s: MASQUE включён (точка %s%s%s)\n", m->name, m->reg.mq_ep4, m->reg.mq_ep6[0] ? ", " : "", m->reg.mq_ep6);
-    return 0;
-}
-
-/* Регистрация была включена в MASQUE (transport сменили на awg) — вернуть ключ WireGuard. Файл
- * туннеля пишется заново при следующем подборе: точка прежняя не годится уже потому, что туннель с
- * этим ключом у Cloudflare только что снова заведён. */
-static int member_wireguard(struct member *m) {
-    char why[256] = "";
-    if (wb_enroll_wireguard(&m->reg, why, sizeof(why)) != 0) {
-        LOG("%s: ключ WireGuard не вернулся — %s\n", m->name, why);
-        return -1;
-    }
-    if (wb_reg_save(m->reg_path, &m->reg) != 0)
-        LOG("%s: регистрацию не сохранить в %s: %s\n", m->name, m->reg_path, strerror(errno));
-    LOG("%s: устройству WARP возвращён ключ WireGuard\n", m->name);
-    return 0;
-}
 
 static int mq_cfg(const struct wb *w, const struct member *m, struct wb_mq_cfg *c) {
     (void)w;
@@ -899,6 +864,8 @@ static int load(struct wb *w, const struct pk_out *po) {
         snprintf(m->reg_path, sizeof(m->reg_path), "%.500s/%.31s-%zu.reg", w->etc, group, slot);
     }
     snprintf(w->scan.name, sizeof w->scan.name, "%s", group);
+    w->scan.owner=w; w->scan.sock_req=w->m[0].sock_req; w->scan.sock_mark=w->m[0].sock_mark;
+    snprintf(w->scan.over,sizeof w->scan.over,"%s",w->m[0].over);
     w->scan.said = 2;
     snprintf(w->scan.reg_path, sizeof(w->scan.reg_path), "%.500s/%.31s-scan.reg", w->etc, group);
     return w->n ? 0 : 2;
@@ -983,8 +950,6 @@ int cmd_warp(const struct pk_out *po) {
         /* Регистрации. */
         for (size_t i = 0; i < w.n && !g_stop; i++) {
             if (!w.m[i].have_reg) member_reg(&w.m[i], 0);
-            if (w.mq && w.m[i].have_reg) member_masque(&w.m[i]);
-            if (!w.mq && w.m[i].have_reg && w.m[i].reg.mq_priv[0]) member_wireguard(&w.m[i]);
         }
         /* Кто жив, кому нужна точка. */
         size_t alive = 0;
@@ -1050,7 +1015,6 @@ int cmd_warp(const struct pk_out *po) {
                     /* Новые ключи — новый туннель: у прежнего потока старый ключ клиента. */
                     wb_mq_stop(m->mq);
                     m->mq = NULL;
-                    if (member_masque(m) != 0) continue;
                 }
             } else {
                 pthread_mutex_unlock(&w.counters);
@@ -1094,20 +1058,22 @@ int cmd_warp_reg(const char *path) {
     struct wb_reg r;
     char why[256] = "";
     if (wb_reg_load(path, &r) == 0) {
-        printf("{\"ok\":true,\"cached\":true,\"api\":\"%s\",\"v4\":\"%s\"}\n", r.api, r.v4);
-        wb_reg_wipe(&r);
-        return 0;
+        puts("{\"ok\":true,\"cached\":true}");
+        wb_reg_wipe(&r); return 0;
     }
-    if (wb_register(&r, why, sizeof(why)) != 0) {
-        printf("{\"ok\":false,\"error\":");
-        jsonw_str(stdout, why);
-        printf("}\n");
-        return 1;
+    /* Standalone CLI may read but never populate the owner's managed directory. */
+    char *copy=strdup(path), *parent=copy?realpath(dirname(copy),NULL):NULL;
+    char managed[PATH_MAX]; snprintf(managed,sizeof managed,"%s/warp",plat()->etc_dir);
+    free(copy);
+    if(!parent || (!strncmp(parent,managed,strlen(managed)) && (parent[strlen(managed)]=='/' || !parent[strlen(managed)]))) {
+        free(parent);puts("{\"ok\":false,\"error\":\"permission_denied\"}");return 1;
     }
-    int sv = wb_reg_save(path, &r);
-    printf("{\"ok\":true,\"cached\":false,\"api\":\"%s\",\"v4\":\"%s\",\"saved\":%s}\n", r.api, r.v4, sv ? "false" : "true");
-    wb_reg_wipe(&r);
-    return sv ? 1 : 0;
+    free(parent);
+    if (wb_provision(plat()->etc_dir,path,NULL,-1,NULL,&r,why,sizeof why)) {
+        printf("{\"ok\":false,\"error\":");jsonw_str(stdout,why);puts("}");return 1;
+    }
+    puts("{\"ok\":true,\"cached\":false,\"saved\":true}");
+    wb_reg_wipe(&r);return 0;
 }
 
 int cmd_warp_scan(const struct pk_out *po) {
@@ -1117,7 +1083,7 @@ int cmd_warp_scan(const struct pk_out *po) {
     if (rc) return rc;
     if (w.mq) {
         /* MASQUE: пробы всех пар адрес:порт, без туннелей. */
-        if (member_reg(&w.m[0], 0) != 0 || member_masque(&w.m[0]) != 0) {
+        if (member_reg(&w.m[0], 0) != 0) {
             printf("{\"ok\":false,\"error\":\"регистрации MASQUE нет\"}\n");
             return 1;
         }

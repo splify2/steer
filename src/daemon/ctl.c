@@ -1309,6 +1309,8 @@ static int owner_context(struct conn *c, const struct plugin_cmd *pc) {
     fprintf(f, "{\"broker\":1,\"instance\":\"%016llx\",\"epoch\":\"%016llx\",\"watch\":%s,\"out\":", instance,
             (unsigned long long)s->owner_epoch, s->watch ? "true" : "false");
     jsonw_str(f, name);
+    fputs(",\"router_etc\":", f);
+    jsonw_str(f, plat()->etc_dir);
     const char *error = !o         ? "not_found"
                         : !applied ? "not_applied"
                         : !out_owned_by(o, pc->owner->id, name) || !o->owner_revision || !o->owner_kind || !out_group(o)

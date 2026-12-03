@@ -13,6 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "wbcontrol.h"
+#include "wbregpolicy.h"
+#include "wbbudget.h"
 #include "jsonw.h"
 
 #define DAY 86400
@@ -583,11 +585,15 @@ int wb_control(const struct pk_args *a) {
     }
     int rc = 0;
     struct pkj *req = NULL;
-    if (!strcmp(a->cmd, "warp-caps"))
-        puts("{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
+    if (!strcmp(a->cmd, "warp-caps")) {
+        struct wb_reg_policy p={WB_INTERVAL,WB_DAILY,0};
+        if(str(ctx,"router_etc") && wb_read_policy(str(ctx,"router_etc"),&p)) {pkj_free(ctx);return err("io_error");}
+        printf("{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
              "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
              "\"managed\"],\"repair_modes\":[\"legacy\",\"off\"],\"actions\":[\"repair_reset\"],\"limits\":{\"count\":"
-             "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180}}");
+             "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180},\"registration_policy\":{\"min_interval_s\":%d,\"router_max_24h\":%d,"
+             "\"member_rotate_min_s\":86400,\"fallback\":\"%s\"}}\n",p.interval,p.daily,p.external?"allow_external_key":"local_key_only");
+    }
     else if (!strcmp(a->cmd, "warp-status"))
         rc = status(ctx);
     else if (!strcmp(a->cmd, "warp-job"))

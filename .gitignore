@@ -201,3 +201,5 @@ build/table-ack-test
 /build/watchconfirmmatch
 /build/hy2-audit/
 /build/pool-race-launch-fault.so
+
+/build/warpregistration

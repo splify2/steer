@@ -37,7 +37,8 @@ static int collect(void *arg, const void *d, size_t n) {
     return 0;
 }
 
-int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn) {
+int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn, struct wb_delivery *d) {
+    if(d) memset(d,0,sizeof *d);
     out->status = 0;
     out->body = NULL;
     out->body_n = 0;
@@ -63,7 +64,12 @@ int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *
     };
     struct http_resp r;
     char w2[300];
-    int rc = http_get(&hq, &r, w2, sizeof w2);
+    int rc = http_get_tracked(&hq, &r, w2, sizeof w2, d ? &d->sent : NULL);
+    if(d) {
+        size_t n; const char *v=http_resp_header(&r,"Retry-After",&n);
+        if(v && n<sizeof d->retry_after) memcpy(d->retry_after,v,n);
+        d->status=r.status; /* survives a truncated/oversized 429 body */
+    }
     free(hdrs);
     if (rc != 0) {
         if (why && wn) {
@@ -88,4 +94,8 @@ void wb_resp_free(struct wb_resp *r) {
     free(r->body);
     r->body = NULL;
     r->body_n = 0;
+}
+
+int wb_https(const struct wb_req *q,const struct wb_route *rt,struct wb_resp *out,char *why,size_t wn) {
+    return wb_https_tracked(q,rt,out,why,wn,NULL);
 }

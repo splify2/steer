@@ -1164,7 +1164,7 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
 .PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
@@ -1180,3 +1180,11 @@ warp-owner-netns-test:
 .PHONY: warp-masque-peer-test
 warp-masque-peer-test:
 	python3 -B tests/warp-masque-probe.py "$(PKG)"
+
+.PHONY: warp-registration-test
+$(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read -o $@ $(filter %.c,$^)
+warp-registration-test: $(BUILD)/warpregistration
+	python3 -B tests/warpregistration.py $<
+test: warp-registration-test
