@@ -2874,7 +2874,7 @@ static void out_finish(struct fo_run *r) {
         free(r->grp_alive[r->i]);
         r->grp_alive[r->i] = r->cand_n ? malloc(r->cand_n) : NULL;
         if (r->grp_alive[r->i]) memcpy(r->grp_alive[r->i], r->galive, r->cand_n);
-        if (chosen && r->pk >= 0 && (size_t)r->pk < r->cand_n) member = r->cand[r->pk]->name;
+        if (chosen && r->pk >= 0 && (size_t)r->pk < r->cand_n) member = out_member_name(r->cand[r->pk]);
     }
     /* Причину назвать надо: иначе «живых устройств нет» стоит у выхода, чьё устройство на
      * месте и чья проба, спроси её, ответила бы «да». Строка — на переходе в отказ (как и
@@ -3127,7 +3127,7 @@ static void fo_step(struct fo_run *r) {
             /* Первое здоровое по предпочтению. Пробуем по порядку и ОСТАНАВЛИВАЕМСЯ на нём —
              * пробить пробой каждое устройство значило бы платить таймаут за каждый мёртвый
              * запас на каждом тике. Здоровье устройств 0..first_h тем самым известно. */
-            if (r->k >= r->cand_n || r->via_down) { r->s = S_LAT; continue; }
+            if (r->k >= r->cand_n || r->via_down || o->unavail) { r->s = S_LAT; continue; }
             r->s = S_SCAN_R;
             if (cand_health(r, r->k)) return;
             continue;
@@ -3389,7 +3389,7 @@ static void fo_step(struct fo_run *r) {
             /* Ни одно не ответило — вот теперь можно тратить время на оживление. Порядок
              * тот же, поэтому основной туннель получает попытку первым. Группа v2 своих членов
              * не оживляет: каждый член — выход со своим проходом, и оживление — в нём. */
-            if (!r->chosen && !r->via_down && !r->named) {
+            if (!r->chosen && !r->via_down && !r->named && !o->unavail) {
                 /* Приговор или сомнение (см. «СОМНЕНИЕ»): устройство, которое несёт трафик
                  * выхода, по одному проходу без ответа не оживляется и в отказ не уходит. */
                 if (o->verdict_ttl) { r->s = S_FIN; continue; } /* geo не лечится перезапуском */

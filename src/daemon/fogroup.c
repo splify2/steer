@@ -156,8 +156,10 @@ static void rec_set(struct fo_store *st, const char *name, const char *key, cons
 }
 
 static int member_idx(const struct spec *sp, const struct group_cfg *g, const char *name) {
-    for (size_t k = 0; k < g->members_n; k++)
-        if (!strcmp(spec_out(sp, g->members[k])->name, name)) return (int)k;
+    for (size_t k = 0; k < g->members_n; k++) {
+        const struct output *m = spec_out(sp,g->members[k]);
+        if (!strcmp(out_member_name(m),name) || !strcmp(m->name,name)) return (int)k;
+    }
     return -1;
 }
 
@@ -645,7 +647,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
         if (ev && moved) {
             struct fo_event e = { .kind = FO_EV_SWITCHED, .out = go->name,
                                   .from = was[0] && strcmp(was, "-") ? was : NULL, .to = mdev,
-                                  .why = "select", .on_fail = NULL, .member = m ? m->name : NULL, .by = "select" };
+                                  .why = "select", .on_fail = NULL, .member = m ? out_member_name(m) : NULL, .by = "select" };
             ev(arg, &e);
         }
         fprintf(out, "steer: группа %s — выбран %s (%s)\n", gname, m->name, mdev);
@@ -662,7 +664,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
         if (ev && moved) {
             struct fo_event e = { .kind = FO_EV_FAILED, .out = go->name,
                                   .from = was[0] && strcmp(was, "-") ? was : NULL, .to = NULL,
-                                  .why = "down", .on_fail = of, .member = m ? m->name : NULL, .by = "select" };
+                                  .why = "down", .on_fail = of, .member = m ? out_member_name(m) : NULL, .by = "select" };
             ev(arg, &e);
         }
         fprintf(out, "steer: группа %s — выбран %s, но он не работает: трафик группы по on_fail=%s, "

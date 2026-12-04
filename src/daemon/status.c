@@ -135,18 +135,29 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
     if (!g || g->shown) return;
     fprintf(out, ",\"group\":{\"pick\":\"%s\",\"members\":[", group_pick_name(g->pick));
     for (size_t k = 0; k < g->members_n; k++)
-        fprintf(out, "%s\"%s\"", k ? "," : "", spec_out(sp, g->members[k])->name);
+        fprintf(out, "%s\"%s\"", k ? "," : "", out_member_name(spec_out(sp, g->members[k])));
     if (g->cur >= 0 && (size_t)g->cur < g->members_n)
-        fprintf(out, "],\"selected\":\"%s\",\"alive\":[", spec_out(sp, g->members[g->cur])->name);
+        fprintf(out, "],\"selected\":\"%s\",\"alive\":[", out_member_name(spec_out(sp, g->members[g->cur])));
     else
         fprintf(out, "],\"selected\":null,\"alive\":[");
     int n = 0;
     for (size_t k = 0; k < g->members_n; k++)
-        if (g->alive[k]) fprintf(out, "%s\"%s\"", n++ ? "," : "", spec_out(sp, g->members[k])->name);
+        if (g->alive[k]) fprintf(out, "%s\"%s\"", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])));
     fprintf(out, "]");
+    size_t count=0;
+    for (size_t k=0; k<g->members_n; k++) {
+        const struct output *m=spec_out(sp,g->members[k]);
+        if (out_derived_from(m)) {
+            const char *node=exit_node(exit_leaf(sp,v,m,NULL));
+            fprintf(out,"%s\"%s\":{\"output\":\"%s\",\"node\":",count++ ? "," : ",\"instances\":{",out_member_name(m),m->name);
+            if (node) jsonw_str(out,node); else fputs("null",out);
+            fputc('}',out);
+        }
+    }
+    if (count) fputc('}',out);
     if (g->pick == PICK_ORDER || g->pick == PICK_LATENCY) {
         fputs(",\"pinned\":",out);
-        if (g->sel >= 0) jsonw_str(out,spec_out(sp,g->members[g->sel])->name); else fputs("null",out);
+        if (g->sel >= 0) jsonw_str(out,out_member_name(spec_out(sp,g->members[g->sel]))); else fputs("null",out);
         fprintf(out,",\"by\":\"%s\"",g->sel >= 0 && g->sel == g->cur ? "select" : group_pick_name(g->pick));
     }
     if (g->ccsel.only_n || g->ccsel.cc_n) {
@@ -163,7 +174,7 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
             for (size_t k = 0; k < g->members_n; k++) {
                 const struct output *m = spec_out(sp,g->members[k]);
                 const char *source, *cc = exit_country(exit_leaf(sp,v,m,NULL), &source);
-                if (cc) fprintf(out, "%s\"%s\":\"%s\"", n++ ? "," : "", m->name, sources ? source : cc);
+                if (cc) fprintf(out, "%s\"%s\":\"%s\"", n++ ? "," : "", out_member_name(m), sources ? source : cc);
             }
         }
         fprintf(out, "},\"skipped\":[");
@@ -171,18 +182,18 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
         for (size_t k = 0; k < g->members_n; k++) {
             const struct output *m = spec_out(sp,g->members[k]);
             if (!fog_cc_allowed(o, exit_leaf(sp,v,m,NULL)))
-                fprintf(out, "%s\"%s\"", n++ ? "," : "", m->name);
+                fprintf(out, "%s\"%s\"", n++ ? "," : "", out_member_name(m));
         }
         fprintf(out, "]}");
     }
     if (g->pick == PICK_MANUAL && g->sel >= 0 && (size_t)g->sel < g->members_n)
-        fprintf(out, ",\"select\":\"%s\"", spec_out(sp, g->members[g->sel])->name);
+        fprintf(out, ",\"select\":\"%s\"", out_member_name(spec_out(sp, g->members[g->sel])));
     if (g->pick == PICK_LATENCY) {
         fprintf(out, ",\"url\":\"%s\",\"latency\":{", g->url[0] ? g->url : GROUP_URL_DEFAULT);
         n = 0;
         for (size_t k = 0; k < g->members_n; k++)
             if (g->lat_ms[k] >= 0)
-                fprintf(out, "%s\"%s\":%d", n++ ? "," : "", spec_out(sp, g->members[k])->name, g->lat_ms[k]);
+                fprintf(out, "%s\"%s\":%d", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])), g->lat_ms[k]);
         fprintf(out, "}");
         /* Живые члены без замера и причина выбора. Сторож выбирает по тем же числам тем же
          * правилом (group_latency_pick), а why называет, что из этого вышло: «первый живой», о
@@ -198,7 +209,7 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
         for (size_t k = 0; multi && !idle && k < g->members_n; k++)
             if (g->alive[k] && g->lat_ms[k] < 0)
                 fprintf(out, "%s\"%s\"", n++ ? "," : ",\"latency_failed\":[",
-                        spec_out(sp, g->members[k])->name);
+                        out_member_name(spec_out(sp, g->members[k])));
         if (n) fputc(']', out);
         int tol = group_tolerance_ms(g), fastest = -1;
         fprintf(out, ",\"tolerance\":%d,\"interval\":%d,\"idle_timeout\":%d", tol, group_interval_s(g),
@@ -207,7 +218,7 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
                         : GW_NONE;
         if (why == GW_NOMEASURE && idle) why = GW_IDLE;
         if (fastest >= 0)
-            fprintf(out, ",\"fastest\":\"%s\"", spec_out(sp, g->members[fastest])->name);
+            fprintf(out, ",\"fastest\":\"%s\"", out_member_name(spec_out(sp, g->members[fastest])));
         if (group_why_name(why)) fprintf(out, ",\"why\":\"%s\"", group_why_name(why));
         /* Группа, меренная по обоим семействам (все живые члены несут IPv6, src/daemon/folat.c):
          * замеры по IPv4 и IPv6 порознь; latency тогда — худший из двух, по нему и выбор. */
@@ -219,7 +230,7 @@ static void group_emit(FILE *out, const struct exit_view *v, const struct spec *
             fprintf(out, ",\"latency%d\":{", v ? 6 : 4);
             n = 0;
             for (size_t k = 0; k < g->members_n; k++)
-                if (a[k] >= 0) fprintf(out, "%s\"%s\":%d", n++ ? "," : "", spec_out(sp, g->members[k])->name, a[k]);
+                if (a[k] >= 0) fprintf(out, "%s\"%s\":%d", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])), a[k]);
             fprintf(out, "}");
         }
     }
@@ -247,7 +258,7 @@ static void live_exits(FILE *out,const struct spec *sp,const struct exit_view *v
     if (g && !g->shown) {
         for (size_t j=0;j<g->members_n;j++) if (g->alive[j] && spec_is_named(g->members[j])) {
             const struct output *m=spec_out(sp,g->members[j]);
-            live_exits(out,sp,v,m-sp->out,member ? member : m->name,seen,written);
+            live_exits(out,sp,v,m-sp->out,member ? member : out_member_name(m),seen,written);
         }
     } else for (size_t j=0;j<v[i].n;j++) {
         const struct exit_row *r=&v[i].rows[j];
@@ -341,6 +352,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
          * spec.h). Поля нет, когда туннель идёт напрямую, — как в спеке. Живость цели здесь не
          * повторяется: она видна у самой цели в этом же ответе, а второй источник того же
          * ответа однажды разошёлся бы с первым. */
+        if (out_derived_from(&sp->out[i])) fprintf(out,",\"derived_from\":\"%s\"",out_member_name(&sp->out[i]));
         if (sp->out[i].over[0]) fprintf(out, ",\"via\":\"%s\"", sp->out[i].over);
         /* Кто завёл выход (хук плагина) и недоступен ли его вид (spec-fields.md, раздел 8). Полей нет у
          * выхода человека с доступным видом — status прежний до байта. */

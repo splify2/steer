@@ -408,7 +408,8 @@ static int apply_routing_one(const struct output *o) {
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
      * выбирал. У выхода с одним устройством и у пула v1 `failed` — прошлый приговор пробы, и
      * apply по-прежнему привязывает устройство: судить его может только новая проба. */
-    if (o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
+    int waiting_instance = out_derived_from(o) && (o->unavail || !device_present(o->device));
+    if (waiting_instance || o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
         return fo_fail_apply(o);
     }
     char table[16];

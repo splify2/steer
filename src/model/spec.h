@@ -345,6 +345,8 @@ struct plugin_out {
     uint32_t *queues; size_t queues_n;
     /* Выход вида unavail: прежнее имя вида — ради status и отказов; у остальных NULL. */
     const char *shown;
+    const char *derived_from;       /* Имя исходного выхода у экземпляра подписки для группы. */
+    unsigned unavailable_caps;      /* Известные свойства туннеля при пустом отборе стран. */
 };
 
 struct output {
@@ -1038,6 +1040,14 @@ static inline const struct plugin_kind *out_plugin_kind(const struct output *o) 
 /* Ключи вида плагина после проверки по схеме (JSON-объект); NULL — не плагинный выход. */
 static inline const char *out_plugin_keys(const struct output *o) {
     return kind_of(o)->plugin ? o->plg.keys_json : NULL;
+}
+
+static inline const char *out_derived_from(const struct output *o) {
+    return out_plugin_kind(o) || o->unavail ? o->plg.derived_from : NULL;
+}
+static inline const char *out_member_name(const struct output *o) {
+    const char *origin = out_derived_from(o);
+    return origin ? origin : o->name;
 }
 
 /* Выход, у которого есть устройство и своя таблица маршрутизации. vless сюда входит:

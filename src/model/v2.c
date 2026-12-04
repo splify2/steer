@@ -1228,6 +1228,132 @@ static int group_cycle(const struct spec *s, int at, int *state, int *path, int 
     return 0;
 }
 
+/* Ключ экземпляра — выход подписки и множество допустимых стран группы, не порядок
+ * кодов в YAML. Последняя позиция — отсутствие флага (допустимо при одном exclude).
+ * Короткое имя годится и для IFNAMSIZ; равенство подтверждаем полным ключом. */
+enum { CC_CODES = 26 * 26, CC_COUNT = CC_CODES + 1, CC_INSTANCES = 32 };
+static int cc_slot(const char *cc) {
+    return (cc[0] - 'A') * 26 + cc[1] - 'A';
+}
+
+/* Копируем уже проверенные ключи, заменяя только фильтр стран. Пересечение
+ * без флага выражается одним only, с флагом «страна неизвестна допустима» — exclude.
+ * Пустое пересечение НЕ пишется как only: [] (это значило бы «все»). */
+static int instance_keys(struct v2 *x, struct output *o, const struct ynode *keys,
+                         const unsigned char group[CC_COUNT]) {
+    const struct plugin_kind *pk = out_plugin_kind(o);
+    const struct ynode *only = ynode_get(keys,"only"), *exclude = ynode_get(keys,"exclude");
+    unsigned char allow[CC_COUNT];
+    memset(allow, !n_items(only), sizeof allow);
+    for (int pass = 0; pass < 2; pass++) {
+        const struct ynode *list = pass ? exclude : only;
+        for (size_t j = 0; j < n_items(list); j++) {
+            const char *cc = item(list,j)->str;
+            if (!cc || strlen(cc) != 2 || strspn(cc,"ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 2)
+                return fail(x,item(list,j),"spec.bad_country","%s: нужен двухбуквенный код страны",o->name);
+            allow[cc_slot(cc)] = !pass;
+        }
+    }
+    for (size_t j = 0; j < CC_COUNT; j++) allow[j] &= group[j];
+    if (!memchr(allow,1,sizeof allow)) {
+        /* Тип туннеля известен: недоступный член не должен ломать over или отнимать
+         * IPv6 у всей группы. Помощник при этом не запускается. */
+        unsigned caps = out_caps(o);
+        if (out_make_unavail(x->s,o,"фильтры стран группы и подписки не пересекаются",NULL,pk->name)) return -1;
+        o->plg.unavailable_caps = caps;
+        return 0;
+    }
+
+    struct ynode *map = yn_new(x,keys,YN_MAP,keys->len+1);
+    if (!map) return -1;
+    map->len = 0;
+    for (size_t i = 0; i < keys->len; i++) {
+        const char *k = ynode_key_at(keys,i)->str;
+        if (!strcmp(k,"only") || !strcmp(k,"exclude")) continue;
+        memcpy(map->items + 2*map->len++, keys->items + 2*i, 2*sizeof(*map->items));
+    }
+    size_t n = 0;
+    for (int j = 0; j < CC_CODES; j++) n += allow[j] != allow[CC_CODES];
+    if (n) {
+        struct ynode *key = yn_new(x,keys,YN_SCALAR,0), *seq = yn_new(x,keys,YN_SEQ,n);
+        if (!seq || !key) return -1;
+        key->str = allow[CC_CODES] ? "exclude" : "only"; key->len = strlen(key->str);
+        map->items[2*map->len] = key; map->items[2*map->len++ + 1] = seq;
+        seq->len = 0;
+        for (int j = 0; j < CC_CODES; j++) if (allow[j] != allow[CC_CODES]) {
+            char cc[3] = { 'A'+j/26, 'A'+j%26, 0 };
+            struct ynode *v = yn_new(x,keys,YN_SCALAR,2);
+            if (!v || !(v->str = spec_strdup(x->s,cc))) return -1;
+            v->style = YS_DOUBLE;
+            seq->items[seq->len++] = v;
+        }
+    }
+    char etc[256], conf[512], *json;
+    plugin_etc(etc,sizeof etc);
+    snprintf(conf,sizeof conf,"%s/conf/%s",etc,pk->owner->id);
+    const struct ynode *at = NULL;
+    if (plugin_keys_check(pk,map,x->base,conf,&json,&at,x->e)) return wrap_in(x,at ? at : keys,o->name);
+    o->plg.keys_json = spec_strdup(x->s,json);
+    free(json);
+    return o->plg.keys_json ? 0 : -1;
+}
+
+static int country_instances(struct v2 *x) {
+    struct spec *s = x->s;
+    size_t original = s->out_n;
+    const unsigned char *masks[CC_INSTANCES];
+    for (size_t i = 0; i < original; i++) {
+        const struct group_cfg *g = out_group(&s->out[i]);
+        if (!g || (!g->ccsel.only_n && !g->ccsel.cc_n)) continue;
+        unsigned char mask[CC_COUNT];
+        memset(mask, !g->ccsel.only_n, sizeof mask);
+        for (size_t j = 0; j < g->ccsel.only_n; j++) mask[cc_slot(g->ccsel.only[j])] = 1;
+        for (size_t j = 0; j < g->ccsel.cc_n; j++) mask[cc_slot(g->ccsel.cc[j])] = 0;
+        /* members лежит в арене, а сам sp->out может переехать при добавлении. */
+        unsigned *members = g->members;
+        size_t mn = g->members_n;
+        for (size_t k = 0; k < mn; k++) {
+            size_t base = members[k];
+            const struct plugin_kind *pk = out_plugin_kind(&s->out[base]);
+            if (!pk || !pk->proto || !ynode_get(x->out_pm[base],"subscription")) continue;
+            const struct ynode *props = ynode_get(pk->schema,"properties");
+            if (!ynode_get(props,"only") || !ynode_get(props,"exclude") || pk->res_ports || pk->res_queues || pk->expand.prog)
+                return fail(x,x->out_key[i],"spec.country_instance_kind","%s: вид %s не поддерживает отдельный экземпляр подписки с фильтром стран",s->out[i].name,pk->name);
+            struct output o = s->out[base];
+            uint32_t h = 2166136261u;
+            for (const char *p=o.name; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+            for (size_t j=0; j<sizeof mask; j++) h = (h ^ mask[j]) * 16777619u;
+            char name[16]; snprintf(name,sizeof name,"sc%08x",h);
+            int idx = out_idx(s,name);
+            if (idx >= 0 && (size_t)idx >= original && !strcmp(out_member_name(&s->out[idx]),o.name) &&
+                !memcmp(mask,masks[idx-original],sizeof mask)) { members[k]=(unsigned)idx; continue; }
+            for (size_t j=0; idx<0 && j<s->out_n; j++) if (!strcmp(name,s->out[j].device)) idx=(int)j;
+            if (idx >= 0) return fail(x,x->out_key[i],"spec.country_instance_collision","%s: служебное имя или устройство %s уже занято",s->out[i].name,name);
+            if (s->out_n-original >= CC_INSTANCES)
+                return fail(x,x->out_key[i],"spec.country_instance_limit","%s: нужно более %d экземпляров подписок по странам; сократите число разных фильтров",s->out[i].name,CC_INSTANCES);
+            unsigned char *saved = spec_alloc(s,sizeof mask);
+            const char *origin = spec_strdup(s,o.name);
+            if (!saved || !origin || v2_room(x,s->out_n+1) || spec_reserve_out(s,s->out_n+1)) goto oom;
+            memcpy(saved,mask,sizeof mask); masks[s->out_n-original]=saved;
+            snprintf(o.name,sizeof o.name,"%s",name); snprintf(o.device,sizeof o.device,"%s",name);
+            o.tags = (struct tag_list){0}; o.on_fail = FAIL_DROP;
+            /* Префикс LAN принадлежит исходному донору, а не второй сессии подписки. */
+            if (o.ipv6 == OUT_V6_ROUTED) { o.ipv6 = OUT_V6_NAT; o.v6pfx_given = 0; o.v6pfx=(struct v6pfx){0}; }
+            if (instance_keys(x,&o,x->out_pm[base],mask)) {
+                if (x->e->msg[0]) return -1;
+                goto oom;
+            }
+            o.plg.derived_from = origin;
+            x->out_key[s->out_n] = x->out_key[base];
+            members[k] = (unsigned)s->out_n;
+            s->out[s->out_n++] = o;
+        }
+    }
+    return 0;
+oom:
+    return fail(x,NULL,"spec.no_memory","недостаточно памяти для экземпляров подписок");
+}
+
 static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned char *sealed);
 
 /* Второй проход: ссылки выходов друг на друга. */
@@ -1285,6 +1411,7 @@ static int p_outputs_links(struct v2 *x) {
             o->grp.weight[k] = (unsigned char)lv;
         }
     }
+    if (!(s->load_flags & LOAD_HUMAN) && country_instances(x)) return -1;
     int *state = calloc(s->out_n ? s->out_n : 1, sizeof(int));
     int *path = malloc((s->out_n + 1) * sizeof(int));
     unsigned char *sealed = calloc(s->out_n ? s->out_n : 1, 1);

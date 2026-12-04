@@ -452,7 +452,11 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
     size_t *anon_order = pv->anon_order;
     struct onames onm = { (const char (*)[32])oname, s->out_n };
 
-    for (size_t i = 0; i < s->out_n; i++) name_take(on, s->out[i].name, NULL, oname[i]);
+    for (size_t i = 0; i < s->out_n; i++) {
+        const char *origin = out_derived_from(&s->out[i]);
+        if (origin) snprintf(oname[i], sizeof oname[i], "%s", origin);
+        else name_take(on, s->out[i].name, NULL, oname[i]);
+    }
     /* Члены пулов — после именованных, в порядке групп. Имя члена лежит в oname за именованными
      * (oname_of): позиция = out_n + номер в sp->anon. */
     size_t anon_n = 0;
@@ -554,7 +558,7 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
             if (yq_len(oname[anon_order[i]]) > ow) ow = yq_len(oname[anon_order[i]]);
         fputs("\noutputs:\n", f);
         for (size_t i = 0; i < s->out_n; i++) {
-            if (out_owned_by(&s->out[i], NULL, NULL)) continue;     /* выход плагина (разворот его хука expand) — часть записи владельца */
+            if (out_derived_from(&s->out[i]) || out_owned_by(&s->out[i], NULL, NULL)) continue;     /* выход плагина (разворот его хука expand) — часть записи владельца */
             key_pad(f, oname[i], ow);
             output_flow(f, s, &s->out[i], &onm);
             fputc('\n', f);

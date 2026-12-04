@@ -1267,3 +1267,8 @@ $(BUILD)/exitwatchmatch: tests/exitwatchmatch.c src/daemon/exitwatch.c src/daemo
 exit-watch-test: $(BUILD)/exitwatchmatch
 	$(BUILD)/exitwatchmatch
 test: exit-watch-test
+
+.PHONY: country-instances-test
+country-instances-test: all $(BUILD)/pkhooks
+	python3 -B tests/country-instances.py
+test: country-instances-test

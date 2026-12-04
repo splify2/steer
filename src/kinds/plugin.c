@@ -2754,9 +2754,12 @@ static void unavail_keys_of(const struct output *o, struct out_keys *k) {
     (void)o; (void)k;
 }
 
+static unsigned unavail_caps(const struct output *o) { return o->plg.unavailable_caps; }
+
 const struct kind_ops kind_unavail = {
     .name = "unavail",
     .caps = KC_DEVICE | KC_MARK,
+    .caps_of = unavail_caps,
     .parse = unavail_parse,
     .keys_of = unavail_keys_of,
 };

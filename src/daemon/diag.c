@@ -997,9 +997,18 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
          * у такого выхода — лишь имя для правил on_fail, и ветки ниже сказали бы «устройства нет,
          * туннель не поднят» — чинить туннель незачем, нужен плагин. Приговор — причина ядра и
          * действие; «поставьте» — только тому, чей плагин не стоит (у отключённого — «включите»). */
+        if (out_derived_from(&sp->out[i])) {
+            char label[180];
+            snprintf(label,sizeof label,"%s — экземпляр подписки %s для группы со странами",sp->out[i].name,out_member_name(&sp->out[i]));
+            diag("country_instance","note",label,"Состояние и устройство экземпляра проверяются отдельно от исходного выхода");
+        }
         const char *uw = out_unavail(&sp->out[i]);
         if (uw) {
             const struct output *o = &sp->out[i];
+            if (out_derived_from(o)) {
+                diag("country_instance","note",uw,"Группа пропускает этот экземпляр; исходная подписка не изменена");
+                continue;
+            }
             const char *pid = o->unavail_plugin;
             const char *traffic = o->on_fail == FAIL_DROP ? "остановлен" :
                                   o->on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую";

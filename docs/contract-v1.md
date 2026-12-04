@@ -816,6 +816,7 @@ v6-двойник (раздел «IPv6 правил» ниже), резолве�
     `sources` — источник по тем же именам (`exit` — измерение выхода, `node` — флаг узла),
     `skipped` — члены, которых отбор не берёт
     ([spec-v2.md](spec-v2.md), «Страна члена группы»). Поле только при отборе по стране.
+  - `instances` — для подписок с отдельным отбором стран: по имени члена возвращает служебный `output` и его `node` (или `null`).
   - `weights` — только у `balance`: веса членов по порядку `members`.
 
   Состояние группы `kind: warp` (спека v2) лежит не в `group`, а в `plugin.state` выхода (ниже) —
@@ -1027,7 +1028,7 @@ v6-двойник (раздел «IPv6 правил» ниже), резолве�
 | `fail` | Сломано, трафик идёт не туда. |
 
 **Идентификаторы проверок**, которые печатаются сейчас: `table`, `down_chain`, `set`,
-`lan_device`, `mesh_client_ingress`, `torrent_fw4_offload`, `torrent_flow_offload`, `bridge_nf`, `dns_redirect`, `dnsd`, `doh`, `ipv6`, `resolver`, `output`, `obfs`,
+`lan_device`, `mesh_client_ingress`, `torrent_fw4_offload`, `torrent_flow_offload`, `bridge_nf`, `dns_redirect`, `dnsd`, `doh`, `ipv6`, `resolver`, `output`, `country_instance`, `obfs`,
 `ipv6_output`, `ipv6_clients`, `output_nat6`, `ipv6_host`. Набор может **и расти, и сокращаться** между версиями;
 потребитель обязан терпеть незнакомые id и не должен требовать наличия какого-либо конкретного.
 
