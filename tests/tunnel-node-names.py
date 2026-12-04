@@ -1,4 +1,5 @@
 """Проверка реальных помощников из раскладки libs, без TUN и сетевых проб."""
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,14 @@ from urllib.parse import quote
 def check(root, loader, tmp, plugin, protocol, url):
     binary = root / 'plugins' / plugin / 'bin' / plugin
     sub, conf = tmp / 'sub', tmp / 'conf.json'
+    # Именно форма поставщика: фрагмент из 136 ASCII-байт внутри base64-подписки.
+    fragment = ('%F0%9F%87%B5%F0%9F%87%B1%20%F0%9F%93%B1%20%E2%AD%90%EF%B8%8F%20%E2%9C%A8'
+                '%20%D0%9C%D0%BE%D0%B1%D0%B8%D0%BB%D1%8C%D0%BD%D1%8B%D0%B9%20%231')
+    sub.write_bytes(base64.b64encode(f'{url.format(i=1)}#{fragment}\n'.encode('ascii')))
+    listing = subprocess.check_output([*loader, binary, plugin + '-nodes', sub], timeout=5)
+    nodes = json.loads(listing)['nodes']
+    assert [n['name'] for n in nodes] == ['🇵🇱 📱 ⭐️ ✨ Мобильный #1'], nodes
+
     names = ['LTE', 'Мобильный', '2', 'LTE']
     sub.write_text(''.join(f'{url.format(i=i + 1)}#{quote(n)}\n' for i, n in enumerate(names)))
     missing = ['lte', 'Нет "узла"']
