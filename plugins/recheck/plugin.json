@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "recheck",
+  "type": "plugin",
+  "name": "ReCheck",
+  "version": "@VERSION@",
+  "description": "Адаптивная обработка прямого трафика в NFQUEUE",
+  "license": "GPL-3.0-only AND LicenseRef-ReCheck-Proprietary",
+  "compat": {"steer-api": "^1.7", "splify2-api": "^1.0"},
+  "arch": ["x86_64", "aarch64_cortex-a53"],
+  "requires": {"system": ["libopenssl3", "ca-bundle", "kmod-nft-queue", "kmod-nfnetlink-queue", "kmod-nf-conntrack-netlink"]},
+  "scripts": {"postinst":"scripts/postinst"},
+  "permissions": ["net.admin", "nft", "system-packages"],
+  "steer": {"kinds": [{
+    "name": "recheck", "caps": ["mark", "ctmark", "ipv6"],
+    "keys": "kinds/recheck.schema.json",
+    "resources": {"queues": 2},
+    "queue_handler": {"original_packets":12,"reply_packets":8,"watch_packets":65,"probe_bit":"0x1000","generated_mask":"0xe0000000"},
+    "helper": {"prog":"bin/adapter", "cmd":"recheck", "argv":["run", "{conf}"]},
+    "check": {"prog":"bin/adapter", "argv":["check"]},
+    "health": "events"
+  }]}
+}

@@ -3934,6 +3934,20 @@ static int ctl_listen(const struct ctl_conf *cf, ino_t *ino) {
     return s;
 }
 
+/* Only signal our unreaped, hello-authenticated child. The helper reconciles
+ * its own path; address lifetimes and unrelated interfaces are not epochs. */
+static void queue_path_changed(void *arg) {
+    struct steerd *d = arg;
+    if (!d->have || !d->sup) return;
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *o = &d->sp->out[i];
+        const struct plugin_kind *k = out_plugin_kind(o);
+        if (!k || !k->queue.original) continue;
+        const struct helper *h = supd_owner(d, k->owner->id, o->name);
+        if (h) kill(h->pid, SIGUSR1);
+    }
+}
+
 int ctl_serve_main(int argc, char **argv) {
     static struct ctl_srv S;
     struct ctl_conf *cf = &S.cf;
@@ -4067,7 +4081,7 @@ int ctl_serve_main(int argc, char **argv) {
     /* .so-плагины (steer-abi): после супервизора, чтобы host_v1 видел и спеку, и сторожа, и помощников. */
     plugso_boot(&S.d);
     plugauto_start(&S);
-    if (wandev_start(S.l) != 0)
+    if (wandev_start(S.l, queue_path_changed, &S.d) != 0)
         fprintf(stderr, LOG_W "события маршрутов недоступны — @wan_dev обновляется только при apply\n");
     fprintf(stderr, LOG_I "слушаю %s%s%s\n", cf->sock, cf->watch ? ", сторожу выходы" : "",
             cf->supervise ? ", держу помощников" : "");

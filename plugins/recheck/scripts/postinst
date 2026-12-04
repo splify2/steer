@@ -1,0 +1,14 @@
+#!/bin/sh
+# Same check at installation and at launch: an idle procd service may respawn.
+if [ -e /etc/init.d/recheck ]; then
+    echo 'ReCheck: остановите и удалите самостоятельный пакет recheck до установки плагина' >&2
+    exit 1
+fi
+# libopenssl3 also names pre-QUIC builds. A no-argument invocation reaches
+# usage (2) before sockets, sysctl or state; a missing ELF symbol never does.
+rc=0
+LD_BIND_NOW=1 "$STEER_PLUGIN_DIR/bin/steer-dpi-live" >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 2 ]; then
+    echo 'ReCheck: движок не загружается; нужен libopenssl3 с QUIC API OpenSSL >= 3.2 для этой архитектуры' >&2
+    exit 1
+fi

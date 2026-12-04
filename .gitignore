@@ -179,6 +179,7 @@ build/abihost-static
 # Раскладка 2.1: стадии архивов .s2p, тестовый ключ подписи (build/pack-s2p.sh) и журналы.
 build/s2p-stage/
 build/s2p-testkey/
+build/recheck-gocache/
 build/*-s2p.log
 build/libs-host20/
 build/libs-host20.log
@@ -214,3 +215,6 @@ build/table-ack-test
 /build/warpfix
 
 /build/warp-route
+
+# Private packages must remain outside the recursive public index input (out/).
+/out-private/

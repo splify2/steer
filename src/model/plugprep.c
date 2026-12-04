@@ -743,6 +743,16 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
         free(out_txt);
         out_txt = NULL;
     }
+    if (pk->queue.original) {
+        uint32_t mask = pk->queue.probe | pk->queue.generated;
+        for (size_t i = 0; i < p->al.n; i++) {
+            const struct pal_ent *en = &p->al.e[i];
+            for (size_t j = 0; j < en->bn; j++) if (en->bits[j] < 32 && (mask & (1u << en->bits[j]))) {
+                free(kjson);
+                return err_setf(e, "spec.queue_mark_conflict", "outputs.%s: бит %u обработчика очередей уже выдан %s", name, en->bits[j], en->owner);
+            }
+        }
+    }
     if (pk->res_ports || pk->res_queues) {
         char owner[200];
         snprintf(owner, sizeof(owner), "%s/%s", pl->id, name);

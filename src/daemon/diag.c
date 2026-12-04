@@ -33,6 +33,7 @@
 #include "procscan.h"
 #include "rtnl.h"
 #include "torrent.h"
+#include "plugin.h"
 
 /* ---- explain -------------------------------------------------------------- */
 /* An address from the command line ends up in an nft invocation, so it is checked
@@ -829,11 +830,11 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
     }
 
     if (table) diag_mesh_clients(sp, gr);
-    if (torrent_used(gr, 0)) {
-        const char *id = "torrent_fw4_offload";
+    if (torrent_used(gr, 0) || plugin_queue_used(sp)) {
+        const char *id = torrent_used(gr, 0) ? "torrent_fw4_offload" : "queue_fw4_offload";
         switch (fw4_offload_status()) {
         case FW4_OFFLOAD_GUARDED:
-            diag(id, "ok", "условие torrent в правиле offload fw4 на месте", "");
+            diag(id, "ok", "условие медленного пути в правиле offload fw4 на месте", "");
             break;
         case FW4_OFFLOAD_ABSENT:
             diag(id, "note", "fw4 не найден", "");
@@ -842,14 +843,14 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             diag(id, "ok", "в inet fw4 forward нет правила flow offload", "");
             break;
         case FW4_OFFLOAD_UNGUARDED:
-            diag(id, "warn", "условие torrent в правиле offload fw4 не найдено",
+            diag(id, "warn", "условие медленного пути в правиле offload fw4 не найдено",
                  "примените спеку повторно; Steer меняет только штатное правило fw4");
             break;
         case FW4_OFFLOAD_ERROR:
             diag(id, "warn", "не удалось проверить правило offload fw4", "");
             break;
         }
-        if (table && firewall_flow_offload_unguarded())
+        if (torrent_used(gr, 0) && table && firewall_flow_offload_unguarded())
             diag("torrent_flow_offload", "warn", "политика torrent может не сработать",
                  TORRENT_OFFLOAD_DETAIL);
     }

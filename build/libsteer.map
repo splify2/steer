@@ -169,6 +169,7 @@ LIBSTEER_1 {
     plugin_n;
     plugin_nft_map;
     plugin_out_state;
+    plugin_queue_used;
     plugin_owner_status;
     plugin_refresh;
     plugin_reload;

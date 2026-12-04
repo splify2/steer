@@ -208,7 +208,13 @@ int pal_ensure(struct pal *a, const char *owner, size_t n, size_t m, int *change
  * steer-api.md, 6). Бит 28 мини-сборки моста tgws на роутере свободен с 2.1: мост — плагин, а прежний
  * микропакет stgws плагин tgws при установке выводит из работы (plugins/tgws/scripts/postinst). */
 static uint32_t bits_excluded(void) {
-    return plat()->mark_mask | plat()->tunnel_bit | 0x60000000u | 0x00ff0000u | 0x00003f00u;
+    uint32_t mask = plat()->mark_mask | plat()->tunnel_bit | 0x60000000u | 0x00ff0000u | 0x00003f00u;
+    for (size_t i = 0; i < plugin_n(); i++) {
+        const struct plugin *pl = plugin_at(i);
+        for (size_t j = 0; pl->enabled && j < pl->kind_n; j++)
+            mask |= pl->kind[j]->queue.probe | pl->kind[j]->queue.generated;
+    }
+    return mask;
 }
 
 /* «29–31 у recheck, 0–7 у foo» — кто какие биты держит: для отказа «свободных нет». */

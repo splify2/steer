@@ -972,7 +972,9 @@ static int manifest_checks(struct pm_ctx *x, const char *id, const struct ynode 
     int nft = nonempty(ynode_get(steer, "nft")), transform = nonempty(ynode_get(ynode_get(steer, "hooks"), "pre_apply"));
     for (size_t i = 0; i < ynode_len(kinds); i++) {
         const struct ynode *k = ynode_at(kinds, i);
-        if (nonempty(ynode_get(k, "nft"))) nft = 1;
+        if (nonempty(ynode_get(k, "nft")) || ynode_get(k, "queue_handler")) nft = 1;
+        if (ynode_get(k, "queue_handler") && !has_perm(man, "net.admin"))
+            return pm_errc(e, "plugin.perm_net_admin", PMA("id", id), "%s: queue_handler без права net.admin", id);
         if (nonempty(ynode_get(k, "expand"))) transform = 1;
         const char *impl = yn_str(k, "impl");
         if (impl && !strcmp(impl, "core")) {

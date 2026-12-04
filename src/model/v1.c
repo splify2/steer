@@ -30,6 +30,7 @@
 #include "check.h"
 #include "v1.h"
 #include "plugin.h"
+#include "offkinds.h"
 #include "plugutil.h"
 #include "ynode.h"
 
@@ -281,6 +282,8 @@ static int v1_plugin_kind(struct spec *s, struct output *o, const char *kind, co
     const char *v2 = NULL;
     for (size_t i = 0; i < sizeof(V1_PLUGIN_KIND) / sizeof(V1_PLUGIN_KIND[0]); i++)
         if (!strcmp(V1_PLUGIN_KIND[i].v1, kind)) v2 = V1_PLUGIN_KIND[i].v2;
+    if (!v2 && k->opts_file[0] && (official_kind_plugin(kind) || plugin_kind_find(kind)))
+        return err_set(e, "outputs.%s: вид плагина требует version: 2; перенесите параметры opts_file в ключи выхода", o->name);
     if (!v2) return 1;
     struct sbuf b = { 0 };
     sb_str(&b, "{");

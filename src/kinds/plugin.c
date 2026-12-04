@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/netlink.h>
 #include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -42,6 +43,7 @@
 #include "offkinds.h"
 #include "ir.h"
 #include "marks.h"
+#include "torrent.h"
 #include "jsonw.h"
 #include "rtnl.h"
 
@@ -332,6 +334,18 @@ static const struct { const char *name; unsigned bit; } CAPS[] = {
 
 static void plugin_kind_ops_init(struct plugin_kind *k);
 
+/* Decimal packet bounds and hexadecimal masks; uint32_t also on 32-bit musl. */
+static int queue_value(const struct ynode *q, const char *key, uint32_t max, uint32_t *out) {
+    const char *s = m_str(q, key);
+    if (!s || !isdigit((unsigned char)*s)) return -1;
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 0);
+    if (errno || *end || !v || v > max) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
 static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode *kn, char *why, size_t wn) {
     const char *name = m_str(kn, "name");
     if (!name || !*name) { snprintf(why, wn, "вид без имени"); return NULL; }
@@ -474,6 +488,21 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
         const struct ynode *r;
         if ((r = ynode_get(res, "ports")) && ynode_long(r, &rv) == 0 && rv >= 0) k->res_ports = (unsigned)rv;
         if ((r = ynode_get(res, "queues")) && ynode_long(r, &rv) == 0 && rv >= 0) k->res_queues = (unsigned)rv;
+    }
+    const struct ynode *q = ynode_get(kn, "queue_handler");
+    if (q && (q->kind != YN_MAP || ynode_len(q) != 5 || k->impl_core || !k->helper.prog ||
+              !(k->caps & KC_MARK) || !(k->caps & KC_CTMARK) || (k->caps & KC_DEVICE) || k->res_queues != 2 ||
+              queue_value(q, "original_packets", 65535, &k->queue.original) ||
+              queue_value(q, "reply_packets", 65535, &k->queue.reply) ||
+              queue_value(q, "watch_packets", 65535, &k->queue.watch) ||
+              queue_value(q, "probe_bit", UINT32_MAX, &k->queue.probe) ||
+              queue_value(q, "generated_mask", UINT32_MAX, &k->queue.generated) ||
+              k->queue.original >= k->queue.watch || k->queue.reply >= k->queue.watch ||
+              (k->queue.probe & (k->queue.probe - 1)) || (k->queue.probe & k->queue.generated) ||
+              ((k->queue.probe | k->queue.generated) & STEER_MARK_MASK))) {
+        snprintf(why, wn, "вид %s: неверный queue_handler (метки, окна пакетов, свойства или очереди)", name);
+        kind_free(k);
+        return NULL;
     }
     k->desc = xdup(m_str(kn, "description"));
     if (!k->desc) k->desc = xdup(pl->desc);
@@ -2136,10 +2165,88 @@ static void state_emit(FILE *out, const struct plugin *pl, const struct output *
     free(txt);
 }
 
+/* A live helper has acknowledged its engine's ready event; stale snapshots alone
+ * (or two unrelated listeners) are not evidence of readiness. */
+static int queue_sockets_owned(long pid, const unsigned peers[2]) {
+    unsigned long inode[2] = {0, 0};
+    FILE *f = fopen("/proc/net/netlink", "r");
+    if (!f) return 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned proto, port; unsigned long ino;
+        if (sscanf(line, "%*s %u %u %*s %*s %*s %*s %*s %*s %lu", &proto, &port, &ino) != 3 || proto != NETLINK_NETFILTER) continue;
+        for (int i = 0; i < 2; i++) if (port == peers[i]) inode[i] = ino;
+    }
+    fclose(f);
+    if (!inode[0] || !inode[1]) return 0;
+    char path[80]; snprintf(path, sizeof(path), "/proc/%ld/fd", pid);
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *entry;
+    while (found != 3 && (entry = readdir(d))) {
+        char link[80]; unsigned long ino;
+        ssize_t n = readlinkat(dirfd(d), entry->d_name, link, sizeof(link)-1);
+        if (n <= 0) continue;
+        link[n] = 0;
+        if (sscanf(link, "socket:[%lu]", &ino) == 1)
+            for (int i = 0; i < 2; i++) if (ino == inode[i]) found |= 1 << i;
+    }
+    closedir(d);
+    return found == 3;
+}
+
+static int queue_ready(const struct spec *sp, const struct output *o, const char *dev) {
+    (void)sp; (void)dev;
+    if (o->plg.queues_n < 2) return 0;
+    char *state = plugin_out_state(o);
+    if (!state) return 0;
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(state, strlen(state), "queue state", &e);
+    int ready = 0;
+    long pid = 0;
+    if (d) {
+        ynode_bool(ynode_get(ydoc_root(d), "ready"), &ready);
+        ynode_long(ynode_get(ydoc_root(d), "pid"), &pid);
+        ydoc_free(d);
+    }
+    free(state);
+    if (!ready || pid <= 0) return 0;
+    FILE *f = fopen("/proc/net/netfilter/nfnetlink_queue", "r");
+    if (!f) return 0;
+    unsigned q, peer;
+    char line[256];
+    unsigned peers[2] = {0, 0};
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%u %u", &q, &peer) != 2) continue;
+        for (int i = 0; i < 2; i++) if (q == o->plg.queues[i]) peers[i] = peer;
+    }
+    fclose(f);
+    return peers[0] && peers[1] && queue_sockets_owned(pid, peers);
+}
+
+static void queue_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "Выход %s: готовность обработчика NFQUEUE", o->name);
+    int ready = queue_ready(sp, o, NULL);
+    put("queue_handler", ready ? "ok" : "fail", msg,
+        ready ? "" : "проверьте журнал помощника, обе очереди и модули netfilter");
+}
+
+static int queue_check(const struct spec *sp, const struct output *o, struct err *e) {
+    (void)sp;
+    if (o->on_fail == FAIL_ZAPRET)
+        return err_set(e, "outputs.%s: обработчик очередей допускает только on_fail: direct или drop", o->name);
+    return 0;
+}
+
 static void plg_status(FILE *out, const struct spec *sp, const struct output *o) {
     (void)sp;
     const struct plugin_kind *pk = out_plugin_kind(o);
     if (pk) state_emit(out, pk->owner, o, pk->proto);
+    if (pk && pk->queue.original && o->plg.queues_n >= 2)
+        fprintf(out, ",\"queue\":%u,\"watch_queue\":%u,\"up\":%s", o->plg.queues[0],
+                o->plg.queues[1], queue_ready(sp, o, NULL) ? "true" : "false");
 }
 
 void plugin_owner_status(FILE *out, const struct output *o) {
@@ -2202,6 +2309,11 @@ static void plugin_kind_ops_init(struct plugin_kind *k) {
     }
     /* Шаблоны nft вида ядро раскладывает само (plugin_emit_all): порядок правил по плагинам задаёт
      * реестр, а не порядок видов, и общий отказ с именем файла не помещается в void emit. */
+    if (k->queue.original) {
+        o->health = queue_ready;
+        o->diag = queue_diag;
+        o->check = queue_check;
+    }
     if (k->helper.prog) o->helper = plg_helper;
 }
 
@@ -2654,6 +2766,58 @@ static int pn_emit_file(struct pn_emit *pe, const struct plugin *pl, const struc
     return 0;
 }
 
+int plugin_queue_used(const struct spec *sp) {
+    for (size_t i = 0; i < sp->out_n; i++) {
+        const struct plugin_kind *k = out_plugin_kind(&sp->out[i]);
+        if (k && k->queue.original) return 1;
+    }
+    return 0;
+}
+
+static struct nft_chain *queue_chain(struct nft_table *t, const char *name, const char *hook, int prio) {
+    struct nft_chain *c = ir_chain_find(t, name);
+    return c ? c : ir_base_chain_add(t, name, "filter", hook, NULL, prio);
+}
+
+static int emit_queue_handler(struct nft_table *t, const struct plugin_kind *k, const struct output *o, int first, struct err *e) {
+    if (o->plg.queues_n < 2 || !o->mark) return err_set(e, "outputs.%s: не выданы очереди или метка", o->name);
+    unsigned probe = k->queue.probe, gen = k->queue.generated;
+    struct nft_rule *r;
+    if (first) {
+        r = ir_rule(queue_chain(t, "queue_generated", "output", -401));
+        ir_x(r, "meta mark and 0x%08x == 0x%08x", gen, gen);
+        ir_notrack(r);
+    }
+    r = ir_rule(queue_chain(t, "queue_probe", "output", -150));
+    ir_x(r, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK | probe, o->mark | probe);
+    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, o->mark | probe);
+    /* After torrent's short observation window has been released, but before fw4/forward. */
+    struct nft_chain *guard = ir_chain_find(t, "forward_torrent");
+    if (!guard) guard = queue_chain(t, "queue_slow_path", "forward", -1);
+    r = ir_rule(guard);
+    ir_x(r, "ct mark and 0x%08x == 0x%08x ct mark set ct mark or 0x%08x", STEER_MARK_MASK, o->mark, TORRENT_OFFLOAD_BIT);
+    for (int reply = 0; reply <= 1; reply++) {
+        struct nft_chain *c = reply ? queue_chain(t, "queue_in", "prerouting", -147)
+                                    : queue_chain(t, "queue_out", "postrouting", 104);
+        const char *dir = reply ? "reply" : "original";
+        unsigned n = reply ? k->queue.reply : k->queue.original;
+        r = ir_rule(c);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto { tcp, udp } ct direction %s ct %s packets 1-%u",
+             STEER_MARK_MASK, o->mark, dir, dir, n);
+        if (!reply) ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
+        ir_x(r, "queue num %u%s", o->plg.queues[0], o->on_fail == FAIL_DIRECT ? " bypass" : "");
+        ir_comment(r, "steer:queue:%s", o->name);
+        for (int late = 0; late <= 1; late++) {
+            r = ir_rule(c);
+            ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto tcp ct direction %s", STEER_MARK_MASK | probe, o->mark, dir);
+            if (late) ir_x(r, "ct %s packets > %u tcp flags and (fin | rst) != 0", dir, k->queue.watch);
+            else ir_x(r, "ct %s packets %u-%u", dir, n + 1, k->queue.watch);
+            ir_x(r, "queue num %u bypass", o->plg.queues[1]);
+        }
+    }
+    return 0;
+}
+
 int plugin_emit_all(struct nft_rs *rs, const struct spec *sp, struct err *e) {
     ensure();
     struct pn_emit pe = { .rs = rs, .sp = sp };
@@ -2666,10 +2830,13 @@ int plugin_emit_all(struct nft_rs *rs, const struct spec *sp, struct err *e) {
             if (pn_emit_file(&pe, pl, pl->nftp[f], NULL, e) != 0) return -1;
         for (size_t k = 0; k < pl->kind_n; k++) {
             const struct plugin_kind *pk = pl->kind[k];
-            if (!pk->nft_n || pk->impl_core) continue;
+            if ((!pk->nft_n && !pk->queue.original) || pk->impl_core) continue;
+            int first = 1;
             for (size_t oi = 0; oi < sp->out_n; oi++) {
                 const struct output *o = &sp->out[oi];
                 if (out_plugin_kind(o) != pk) continue;
+                if (pk->queue.original && emit_queue_handler(pe.t, pk, o, first, e)) return -1;
+                first = 0;
                 for (size_t f = 0; f < pk->nft_n; f++)
                     if (pn_emit_file(&pe, pl, pk->nftp[f], o, e) != 0) return -1;
             }

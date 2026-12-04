@@ -765,6 +765,10 @@ if command -v python3 >/dev/null 2>&1; then
     for mf in plugins/*/plugin.json; do
         a="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("arch"); print("all" if a == "all" else " ".join(sorted(a)) + " ")' "$mf")"
         [ "$a" = all ] && continue
+        if [ "$mf" = plugins/recheck/plugin.json ]; then
+            check "$mf: частный пакет для двух целевых sysroot" 'aarch64_cortex-a53 x86_64 ' "$a"
+            continue
+        fi
         check "$mf: arch — ровно архитектуры build/arches.sh" "$arch_want" "$a"
     done
 fi

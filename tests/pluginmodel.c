@@ -93,23 +93,23 @@ int main(void) {
 
     /* ---- совместимость ---- */
     compat_plugin("c-caret", "^1.0");
-    compat_plugin("c-tilde", "~1.6");
+    compat_plugin("c-tilde", "~1.7");
     compat_plugin("c-ge", ">=1.0 <2");
     compat_plugin("c-or", "^2.0 || ^1.0");
-    compat_plugin("c-exact", "1.6");
-    compat_plugin("c-newer", "^1.7");
+    compat_plugin("c-exact", "1.7");
+    compat_plugin("c-newer", "^1.8");
     compat_plugin("c-major", "^2.0");
     compat_plugin("c-lt", "<1.0");
     compat_plugin("c-zero", "^0.9");
     compat_plugin("c-junk", "abc");
     plugin_reload(NULL);
-    check("^1.0 — совместим с steer-api 1.6", 1, plugin_find("c-caret")->enabled);
-    check("~1.6 — совместим", 1, plugin_find("c-tilde")->enabled);
+    check("^1.0 — совместим с steer-api 1.7", 1, plugin_find("c-caret")->enabled);
+    check("~1.7 — совместим", 1, plugin_find("c-tilde")->enabled);
     check(">=1.0 <2 — совместим", 1, plugin_find("c-ge")->enabled);
     check("^2.0 || ^1.0 — совместим", 1, plugin_find("c-or")->enabled);
-    check("1.6 — совместим", 1, plugin_find("c-exact")->enabled);
-    check("^1.7 — не совместим (ядро 1.6)", 0, plugin_find("c-newer")->enabled);
-    check_str("  причина называет числа", "c-newer 1.0.0 требует steer-api ^1.7, у ядра 1.6", why_of("c-newer"));
+    check("1.7 — совместим", 1, plugin_find("c-exact")->enabled);
+    check("^1.8 — не совместим (ядро 1.7)", 0, plugin_find("c-newer")->enabled);
+    check_str("  причина называет числа", "c-newer 1.0.0 требует steer-api ^1.8, у ядра 1.7", why_of("c-newer"));
     check("^2.0 — не совместим", 0, plugin_find("c-major")->enabled);
     check("<1.0 — не совместим", 0, plugin_find("c-lt")->enabled);
     check("^0.9 — не совместим", 0, plugin_find("c-zero")->enabled);

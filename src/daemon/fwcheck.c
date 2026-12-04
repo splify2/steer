@@ -465,7 +465,7 @@ void fw4_offload_update(int enable) {
     if (!enable && access(FW4_TORRENT_HELPER, X_OK) != 0) return;
     const char *cmd[] = { FW4_TORRENT_HELPER, enable ? "enable" : "disable", NULL };
     if (run(cmd) != 0)
-        fprintf(stderr, LOG_W "не удалось %s выборочное исключение torrent из offload fw4 "
+        fprintf(stderr, LOG_W "не удалось %s выборочное исключение трафика из offload fw4 "
                         "(правило или включение UCI); проверьте steer diag и несохранённые правки firewall\n",
                 enable ? "настроить" : "снять");
 }

@@ -98,6 +98,7 @@ struct plugin_kind {
     unsigned res_ports, res_queues;     /* kinds[].resources: сколько на каждый выход */
     char *lan_only, *novia, *selfnat_why;
     char *desc;                 /* kinds[].description, иначе description плагина; NULL — нет */
+    struct { unsigned original, reply, watch; uint32_t probe, generated; } queue;
     int health_events;          /* health: events — здоровье и задержку судит помощник (up/down), а не проба */
     int paths;                  /* paths: true — помощник отставляет пути (событие health): status выхода несёт
                                  * paths_down всегда, пустым массивом — когда отставленных нет (steer-api 1.5) */
@@ -140,6 +141,8 @@ struct plugin {
     unsigned long long build;   /* сборка: хеш plugin.json и MANIFEST (sha256 всех файлов) — у той же версии другой
                                    сборки другое число (plugin_build_sig) */
 };
+
+int plugin_queue_used(const struct spec *sp);
 
 /* ---- реестр ---- */
 

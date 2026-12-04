@@ -140,6 +140,8 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(MAKE) client-delivery-test
 	@sh tests/pluginlimits.sh
 	@sh tests/pluginkindmatch.sh
+	@python3 tests/recheckmatch.py
+	@if command -v go >/dev/null; then GOCACHE="$${GOCACHE:-$(abspath $(BUILD))/recheck-gocache}" go test tools/recheck-helper/*.go; else echo 'ReCheck: Go не установлен — тесты адаптера пропущены'; fi
 	@sh tests/reroutematch.sh
 	@sh tests/supdmatch.sh
 	@sh tests/modhello.sh

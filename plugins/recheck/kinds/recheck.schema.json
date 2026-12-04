@@ -1,0 +1,16 @@
+{
+  "type": "object", "additionalProperties": false,
+  "properties": {
+    "interface": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$", "x-example":"wan0"},
+    "persist": {"type":"boolean", "default":false},
+    "strict": {"type":"boolean", "default":false},
+    "watch-active": {"type":"boolean", "default":false},
+    "probe-resource": {"type":"array", "maxItems":4,"items":{"type":"string","maxLength":525,"pattern":"^https://"}},
+    "cache-limit": {"type":"integer", "minimum":0},
+    "family-limit": {"type":"integer", "minimum":0},
+    "predict-limit": {"type":"integer", "minimum":0},
+    "queue-len": {"type":"integer", "minimum":1,"maximum":1048576},
+    "ca": {"type":"string","x-path":"etc"},
+    "priors": {"type":"string","x-path":"etc"}
+  }
+}

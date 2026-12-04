@@ -794,16 +794,16 @@ static void failopen_after_load(const struct spec *cfg) {
     }
 }
 
-static void apply_torrent_offload(const struct groups *gr) {
+static void apply_offload(const struct spec *cfg, const struct groups *gr) {
     int torrent = torrent_used(gr, 0);
-    fw4_offload_update(torrent);
+    fw4_offload_update(torrent || plugin_queue_used(cfg));
     if (torrent && firewall_flow_offload_unguarded())
         fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
 }
 
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
 static void apply_done_reports(const struct spec *cfg, const struct groups *gr) {
-    apply_torrent_offload(gr);
+    apply_offload(cfg, gr);
     /* Снимок состояния СНИМАЕТСЯ: он описывает то, что было применено до этой транзакции, и
      * `status --fast` отдавал бы его как нынешнее — то есть прежние выходы и прежние каналы
      * ровно в тот момент, когда человек нажал «Применить» и смотрит, подействовало ли.
@@ -1149,7 +1149,7 @@ int cmd_apply_commit(int argc, char **argv) {
     static struct groups gr;
     apply_prepare(a.spec, &cfg, &gr, a.ruleset, a.nftc, a.ruleset, 0);
     if (a.fw4_only) {
-        apply_torrent_offload(&gr);
+        apply_offload(&cfg, &gr);
         printf("steer: applied %zu channel(s), %zu output(s)\n", cfg.rule_n, cfg.out_n);
         return 0;
     }

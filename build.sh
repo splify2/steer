@@ -44,6 +44,16 @@ REV="$(git describe --tags --exact-match 2>/dev/null ||
       { _h="$(git rev-parse --short HEAD 2>/dev/null)" && echo "$VERSION-g$_h"; } || true)"
 [ -n "$REV" ] || REV="неизвестна"
 OUT=out
+# Для локальной частной сборки общий тестовый ключ публичного семени не нужен.
+# Секрет временный, рядом с приватным архивом оставляем только открытый ключ.
+if [ -n "${RECHECK_SRC:-}" ] && [ -z "${S2P_KEY:-}" ]; then
+    [ "${STEER_RELEASE:-0}" != 1 ] || { echo 'для выпуска нужен S2P_KEY' >&2; exit 1; }
+    keydir=$(mktemp -d); trap 'rm -rf "$keydir"' EXIT
+    S2P=${S2P:-$(command -v s2p || echo ../plugin-sdk/bin/s2p)}
+    "$S2P" keygen -o "$keydir/test" >/dev/null
+    mkdir -p "out-private"; cp "$keydir/test.pub" "out-private/dev-signing.pub"
+    S2P_KEY=$keydir/test.sec; export S2P_KEY S2P
+fi
 # Сколько частей сборки не собралось (FAILED в выводе) — код возврата в конце.
 fails=0
 # Предупреждения компилятора (-Wall -Wextra) удачных сборок — для итоговой строки.
@@ -493,6 +503,12 @@ for spec in $ISAS; do
                fails=$((fails + 1)) ;;
         esac
     fi
+    # Private artifacts never enter the seed or a public release index.
+    if [ -n "${RECHECK_SRC:-}" ]; then
+        case "$arch" in x86_64|aarch64_cortex-a53)
+            sh build/recheck-s2p.sh "$arch" "$target" "$mcpu" ;;
+        esac
+    fi
     chmod 0755 "$root/usr/sbin/steerd" "$root/usr/sbin/steer" \
                "$root/etc/init.d/steer" "$root/etc/hotplug.d/iface/95-steer"
     chmod 0644 "$root/lib/upgrade/keep.d/steer"
@@ -878,8 +894,8 @@ done
 # Actions, сборка руками под своим пользователем) следующая сборка в том же дереве не могла бы их
 # снять или переписать снаружи контейнера, — отдаём пользователю хоста одним проходом в конце.
 if [ "$(id -u)" != 0 ]; then
-    docker run --rm -v "$PWD:/src" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" \
-        /src/build /src/"$OUT" >/dev/null 2>&1 ||
+    docker run --rm -v "$PWD:/src" --entrypoint find "$IMAGE" /src/build /src/"$OUT" \
+        -path /src/build/s2p-testkey -prune -o -exec chown "$(id -u):$(id -g)" {} + >/dev/null 2>&1 ||
         echo "    (не удалось вернуть владельца build/ и $OUT/ — часть файлов принадлежит root)"
 fi
 
