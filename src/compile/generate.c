@@ -225,6 +225,12 @@ static int group_needs6(const struct spec *sp, const struct group *g) {
     return who6_ok(sp, g);
 }
 
+/* QUIC и торренты у «весь трафик» проверяют разные локальные сети v4/v6, даже
+ * если одна разметка охватывает оба семейства. Политика семейства остаётся общей. */
+static int group_policy6(const struct spec *sp, const struct group *g) {
+    return g->all ? (g->fam & 2) && who6_ok(sp, g) : group_needs6(sp, g);
+}
+
 /* «Кто» двойника. need_fam — у правила нет выражения, которое само сужает до IPv6 (поиска в
  * наборе IPv6), и «кто» по устройству поймал бы и IPv4: тогда `meta nfproto ipv6`. */
 static void x_from6(struct nft_rule *r, const struct spec *sp, const struct group *g, int reverse,
@@ -667,14 +673,14 @@ static void x_dest6(struct nft_rule *r, const struct group *g, int reverse) {
 
 /* Назначение у правила группы: сужение и поиск в наборе, а у групп каналов с наборами sing-box
  * ещё и их условия. reverse — встречный путь (там наш клиент — получатель, сервер — источник).
- * lookup — ставить ли поиск в наборе (у разных цепочек своё условие, см. вызовы).
+ * Даже у опустевшей списочной группы поиск обязателен в обе стороны.
  *
  * Составной набор ищется одним выражением: адрес, протокол и порт сразу (`ip daddr . meta
  * l4proto . th dport`), и отдельного x_l4 у такого правила нет — сужение лежит в элементах.
  * У пакета без портов (ICMP, GRE) `th dport` читает два байта его заголовка, а элемент без
  * сужения покрывает протоколы 0-255 и порты 0-65535, поэтому такой пакет ловится тем же
  * правилом, что и раньше обычным набором. */
-static void x_dest(struct nft_rule *r, const struct group *g, int reverse, int lookup) {
+static void x_dest(struct nft_rule *r, const struct group *g, int reverse) {
     if (g->xsrc_n) {
         /* Ограничение по клиенту из набора (source_ip_cidr) — второе «ip saddr» рядом с «кому»
          * канала: два сравнения в одном правиле — это пересечение. */
@@ -689,14 +695,21 @@ static void x_dest(struct nft_rule *r, const struct group *g, int reverse, int l
         sb_emit(r, &b);
     }
     if (g->composite) {
-        if (lookup)
+        if (group_has_set(g))
             ir_setref(r, reverse ? "ip saddr . meta l4proto . th sport"
                                  : "ip daddr . meta l4proto . th dport", g->name);
         return;
     }
     x_l4(r, g->l4, reverse);
     if (g->xcidr) ir_x(r, "ip %s != @%s_x", reverse ? "saddr" : "daddr", g->name);
-    if (lookup) ir_setref(r, reverse ? "ip saddr" : "ip daddr", g->name);
+    if (group_has_set(g)) ir_setref(r, reverse ? "ip saddr" : "ip daddr", g->name);
+}
+
+/* У LAN-метки и встречного счётчика зеркальны и адреса, и семейство. */
+static void x_lan_match4(struct nft_rule *r, const struct spec *sp, const struct group *g, int reverse) {
+    if (reverse) x_to(r, sp, g); else x_from(r, sp, g);
+    if (g->famreq && !group_has_set(g) && who_any_family(g)) ir_family(r, 4);
+    x_dest(r, g, reverse);
 }
 
 /* ---- разметка: prerouting_mark ------------------------------------------------------------
@@ -784,14 +797,14 @@ static void quic_reject(struct nft_chain *c, const struct spec *sp, const struct
         struct nft_rule *r = ir_rule(c);
         x_from(r, sp, g);
         if (g->all) { ir_family(r, 4); ir_x(r, "%s", LOCAL4); }
-        x_dest(r, g, 0, group_has_set(g));
+        x_dest(r, g, 0);
         ir_x(r, "meta l4proto udp");
         ir_x(r, "th dport 443");
         ir_counter(r, 0, 0);
         ir_x(r, "reject with icmpx admin-prohibited");
         ir_comment(r, "steer-quic:%s", g->name);
     }
-    if (g->all ? who6_ok(sp, g) : group_needs6(sp, g)) {
+    if (group_policy6(sp, g)) {
         struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, 6);
         x_from6(r, sp, g, 0, !group_has_set6(g));
@@ -820,12 +833,12 @@ static void torrent_jump(struct nft_chain *c, const struct spec *sp, const struc
         struct nft_rule *r = ir_rule(c);
         x_from(r, sp, g);
         if (g->all) { ir_family(r, 4); ir_x(r, "%s", LOCAL4); }
-        x_dest(r, g, 0, group_has_set(g));
+        x_dest(r, g, 0);
         ir_x(r, "meta l4proto { tcp, udp }");
         ir_x(r, "jump %s", pc);
         ir_comment(r, "steer-torrent:%s", g->name);
     }
-    if (g->all ? who6_ok(sp, g) : group_needs6(sp, g)) {
+    if (group_policy6(sp, g)) {
         struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, 6);
         x_from6(r, sp, g, 0, !group_has_set6(g));
@@ -899,9 +912,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
                               const struct output *o, enum mark_hook mh, int torrent) {
     {
         struct nft_rule *r = ir_rule(c);
-        x_from(r, sp, g);
-        if (g->famreq && !group_has_set(g) && who_any_family(g)) ir_family(r, 4);
-        x_dest(r, g, 0, group_has_set(g));
+        x_lan_match4(r, sp, g, 0);
         /* НАШИ биты, а не всё слово: `mark and ~маска or метка`. Перезапись стирала метку
          * mwan3/pbr/sqm молча, а их перезапись — нашу, и тогда помеченный пакет уходил по
          * таблице main, минуя запрет on_fail=drop (I-135). Диапазон объявлен в spec.h и в
@@ -1285,11 +1296,7 @@ static void build_postrouting_down(struct nft_table *t, const struct spec *sp,
         if (who4_ok(g)) {
             carried = 1;
             struct nft_rule *r = ir_rule(c);
-            x_to(r, sp, g);
-            /* Зеркало сужения: без него счётчик скачанного считал бы и тот трафик, который
-             * правило разметки не берёт, — то есть врал бы ровно на ту величину, ради которой
-             * порты и заведены. Тот же довод, что у x_to рядом. */
-            x_dest(r, g, 1, g->files_n || g->srs_n || g->domains);
+            x_lan_match4(r, sp, g, 1);
             x_counter_carried(r, g->name, 1);
             ir_comment(r, "steer-down:%s", g->name);
         }
@@ -2025,7 +2032,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
             } else {
                 ir_rule_fam(r, 4);          /* поиск в наборе IPv4 — только IPv4 */
             }
-            x_dest(r, g, 0, group_has_set(g));
+            x_dest(r, g, 0);
             x_mark(r, o, o->mark);
             x_counter_carried(r, g->name, 0);
             ir_x(r, "return");
@@ -2074,21 +2081,26 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
         if (!group_is_local(g)) continue;
         struct output *o = out_by_name(sp, g->out);
         if (!o || !out_needs_mark(o) || !out_needs_ctmark(o)) continue;
-        struct nft_rule *r = ir_rule(c);
-        ir_x(r, "ct direction reply");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
-        x_dest(r, g, 1, group_has_set(g));
-        x_counter_carried(r, g->name, 1);
-        ir_comment(r, "steer-down:%s", g->name);
-        /* Скачанное по IPv6 из парного набора — тем же именем (у «весь трафик» набора нет, и
-         * правило выше и так считает оба семейства). */
+        /* Без набора одно правило покрывает оба семейства, но только если оба разрешены. */
+        int v4 = g->fam & 1;
+        int all6 = g->all && (g->fam & 2) && out_v6_ok(o);
+        if (v4 || all6) {
+            struct nft_rule *r = ir_rule(c);
+            ir_x(r, "ct direction reply");
+            ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+            if (g->all && !(v4 && all6)) ir_family(r, v4 ? 4 : 6);
+            x_dest(r, g, 1);
+            x_counter_carried(r, g->name, 1);
+            ir_comment(r, "steer-down:%s", g->name);
+        }
         if (!group_has_set6(g) || !out_v6_ok(o)) continue;
-        r = ir_rule(c);
+        struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, 6);
         ir_x(r, "ct direction reply");
         ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
         x_dest6(r, g, 1);
-        ir_counter(r, 0, 0);
+        if (v4) ir_counter(r, 0, 0);
+        else x_counter_carried(r, g->name, 1);
         ir_comment(r, "steer-down:%s", g->name);
     }
     return 0;

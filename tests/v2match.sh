@@ -1157,6 +1157,12 @@ if echo "$out" | grep -q 'meta nfproto ipv4 meta mark set .*steer:wg0_allv"' &&
    echo "$out" | grep -q 'meta nfproto ipv6 ip6 daddr != .*reject with icmpx type admin-prohibited comment "steer-v6fam:wg0_allv"'; then ok; else
     bad "to: all, family: 4 — IPv4 в выход, IPv6 отвергнут" "$(echo "$out" | grep 'allv')"; fi
 if ! echo "$out" | grep -q 'hook ingress'; then ok; else bad "отказ IPv6 по политике — без разметки на ingress"; fi
+# На телефоне выход общий: метка соединения сама не различает семейства каналов.
+sed 's/^lists:/clients: { me: { uid: [10123] } }\nlists:/; s/{ name: /{ for: me, name: /' "$tmp/s.yaml" > "$tmp/self-fam.yaml"
+self_down="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/self-fam.yaml" $S 2>/dev/null | sed -n '/chain input_down {/,/^    }/p')"
+if echo "$self_down" | grep -q 'meta nfproto ipv4 counter comment "steer-down:wg0_all' &&
+   echo "$self_down" | grep -q 'ip6 saddr @wg0_ip' && ! echo "$self_down" | grep -q 'ip saddr @wg0_ip'; then ok; else
+    bad "input_down: только разрешённое семейство и у to: all, и у набора" "$self_down"; fi
 # Резолвер: семейства канала — 4 / 4 (запас) / блок (режим 2, семейство 6).
 if echo "$tab" | grep -q '^wg0_domv|wg0|0|4|r4|' && echo "$tab" | grep -q '^off_domw|off|0|4|rf|' &&
    echo "$tab" | grep -q '^off_domk|off|2|6|rb|'; then ok; else bad "таблица резолвера: family, fallback, block" "$tab"; fi

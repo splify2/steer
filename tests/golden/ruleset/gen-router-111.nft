@@ -1,0 +1,274 @@
+# args: apply --dry-run --spec TMP/domain-only.yaml --state-dir TMP/st-only
+# exit: 0
+# env: STEER_NFT_INGRESS=0
+# env: STEER_PLUGINS_ETC=TMP/plugetc
+# env: STEER_PLUGINS_ROOT=TMP/plugins
+# stderr: steer[warn] apply: srs: TMP/not-downloaded.srs: не открылся (No such file or directory) — его элементы в канал «rule-2» не попадут
+# stderr: steer[warn] apply: канал «rule-2»: ни один из его списков не читается — правило остаётся, но не совпадает ни с чем
+table inet steer {
+    set vpn_dom {
+        type ipv4_addr
+        flags interval,timeout
+        auto-merge
+    }
+    set vpn_dom6 {
+        type ipv6_addr
+        flags interval,timeout
+        auto-merge
+    }
+    set wan_ip {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
+
+    set torrent_src {
+        type ipv4_addr . inet_service
+        flags dynamic,timeout
+        size 65535
+        timeout 10m
+    }
+    set torrent_src6 {
+        type ipv6_addr . inet_service
+        flags dynamic,timeout
+        size 65535
+        timeout 10m
+    }
+    set torrent_peer {
+        type ipv4_addr . ipv4_addr . inet_service
+        flags dynamic,timeout
+        size 65535
+        timeout 10m
+    }
+    set torrent_peer6 {
+        type ipv6_addr . ipv6_addr . inet_service
+        flags dynamic,timeout
+        size 65535
+        timeout 10m
+    }
+
+    chain torrent_block {
+        ct mark and 0x10000000 != 0 goto torrent_block_hit
+        ct packets > 16 return
+        meta nfproto ipv4 meta l4proto udp ip saddr . udp sport @torrent_src goto torrent_block_hit
+        meta nfproto ipv6 meta l4proto udp ip6 saddr . udp sport @torrent_src6 goto torrent_block_hit
+        meta nfproto ipv4 th dport >= 1024 ip saddr . ip daddr . th dport @torrent_peer goto torrent_block_learn
+        meta nfproto ipv6 th dport >= 1024 ip6 saddr . ip6 daddr . th dport @torrent_peer6 goto torrent_block_learn
+        ct mark and 0x80000000 == 0 ct mark set ct mark or 0x80000000
+        meta l4proto tcp tcp doff vmap { 5 : goto torrent_block_tcp5, 6 : goto torrent_block_tcp6, 7 : goto torrent_block_tcp7, 8 : goto torrent_block_tcp8, 9 : goto torrent_block_tcp9, 10 : goto torrent_block_tcp10, 11 : goto torrent_block_tcp11, 12 : goto torrent_block_tcp12, 13 : goto torrent_block_tcp13, 14 : goto torrent_block_tcp14, 15 : goto torrent_block_tcp15 }
+        meta l4proto udp udp length 28 @th,64,16 0x4100 @th,128,32 0x00000000 goto torrent_block_peer
+        meta l4proto udp ct state new udp dport != 53 udp length >= 28 @th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 0x00 goto torrent_block_peer
+        meta l4proto udp ct state new udp dport != 53 udp length >= 30 @th,64,8 { 0x01, 0x11, 0x21, 0x31, 0x41 } @th,96,32 != 0x2112a442 @th,72,8 != 0x00 @th,224,8 <= 0x04 goto torrent_block_peer
+        meta l4proto udp udp length >= 24 @th,64,64 0x0000041727101980 @th,128,32 0x00000000 goto torrent_block_peer
+        meta l4proto udp @th,64,96 { 0x64313a6164323a696432303a, 0x64313a7264323a696432303a } goto torrent_block_learn
+    }
+    chain torrent_block_peer {
+        meta nfproto ipv4 th dport >= 1024 add @torrent_peer { ip saddr . ip daddr . th dport }
+        meta nfproto ipv6 th dport >= 1024 add @torrent_peer6 { ip6 saddr . ip6 daddr . th dport }
+        goto torrent_block_learn
+    }
+    chain torrent_block_learn {
+        meta nfproto ipv4 meta l4proto udp add @torrent_src { ip saddr . udp sport }
+        meta nfproto ipv6 meta l4proto udp add @torrent_src6 { ip6 saddr . udp sport }
+        goto torrent_block_hit
+    }
+    chain torrent_block_hit {
+        ct status confirmed ct mark and 0x90000000 != 0x90000000 ct mark set ct mark or 0x90000000
+        meta l4proto tcp counter reject with tcp reset comment "steer-torrent:block"
+        counter reject with icmpx admin-prohibited comment "steer-torrent:block"
+    }
+    chain torrent_block_tcp5 {
+        @th,160,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,160,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,160,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail5
+    }
+    chain torrent_block_tail5 {
+        @th,288,8 != 0x6f return
+        @th,296,8 != 0x63 return
+        @th,304,8 != 0x6f return
+        @th,312,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp6 {
+        @th,192,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,192,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,192,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail6
+    }
+    chain torrent_block_tail6 {
+        @th,320,8 != 0x6f return
+        @th,328,8 != 0x63 return
+        @th,336,8 != 0x6f return
+        @th,344,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp7 {
+        @th,224,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,224,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,224,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail7
+    }
+    chain torrent_block_tail7 {
+        @th,352,8 != 0x6f return
+        @th,360,8 != 0x63 return
+        @th,368,8 != 0x6f return
+        @th,376,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp8 {
+        @th,256,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,256,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,256,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail8
+    }
+    chain torrent_block_tail8 {
+        @th,384,8 != 0x6f return
+        @th,392,8 != 0x63 return
+        @th,400,8 != 0x6f return
+        @th,408,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp9 {
+        @th,288,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,288,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,288,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail9
+    }
+    chain torrent_block_tail9 {
+        @th,416,8 != 0x6f return
+        @th,424,8 != 0x63 return
+        @th,432,8 != 0x6f return
+        @th,440,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp10 {
+        @th,320,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,320,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,320,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail10
+    }
+    chain torrent_block_tail10 {
+        @th,448,8 != 0x6f return
+        @th,456,8 != 0x63 return
+        @th,464,8 != 0x6f return
+        @th,472,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp11 {
+        @th,352,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,352,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,352,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail11
+    }
+    chain torrent_block_tail11 {
+        @th,480,8 != 0x6f return
+        @th,488,8 != 0x63 return
+        @th,496,8 != 0x6f return
+        @th,504,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp12 {
+        @th,384,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,384,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,384,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail12
+    }
+    chain torrent_block_tail12 {
+        @th,512,8 != 0x6f return
+        @th,520,8 != 0x63 return
+        @th,528,8 != 0x6f return
+        @th,536,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp13 {
+        @th,416,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,416,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,416,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail13
+    }
+    chain torrent_block_tail13 {
+        @th,544,8 != 0x6f return
+        @th,552,8 != 0x63 return
+        @th,560,8 != 0x6f return
+        @th,568,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp14 {
+        @th,448,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,448,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,448,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail14
+    }
+    chain torrent_block_tail14 {
+        @th,576,8 != 0x6f return
+        @th,584,8 != 0x63 return
+        @th,592,8 != 0x6f return
+        @th,600,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_block_tcp15 {
+        @th,480,104 0x474554202f616e6e6f756e6365 goto torrent_block_peer
+        @th,480,88 0x474554202f736372617065 goto torrent_block_peer
+        @th,480,128 0x13426974546f7272656e742070726f74 goto torrent_block_tail15
+    }
+    chain torrent_block_tail15 {
+        @th,608,8 != 0x6f return
+        @th,616,8 != 0x63 return
+        @th,624,8 != 0x6f return
+        @th,632,8 != 0x6c return
+        goto torrent_block_peer
+    }
+    chain torrent_ctmark {
+        ct mark and 0x90000000 == 0x90000000 ct mark set mark and 0x6fffffff or 0x90000000 return
+        ct mark and 0x90000000 == 0x80000000 ct mark set mark and 0x6fffffff or 0x80000000 return
+        ct mark set mark and 0x6fffffff
+    }
+    chain forward_torrent {
+        type filter hook forward priority filter - 1; policy accept;
+        ct mark and 0x90000000 == 0x80000000 ct packets > 16 ct mark set ct mark and 0x7fffffff
+    }
+    chain prerouting_mark {
+        type filter hook prerouting priority mangle + 1; policy accept;
+        iifname "br-lan" ip daddr @vpn_dom meta mark set mark and 0xf00fffff or 0x40100000 counter goto torrent_ctmark comment "steer:vpn_dom"
+        iifname "br-lan" ip6 daddr @vpn_dom6 meta mark set mark and 0xf00fffff or 0x40100000 counter goto torrent_ctmark comment "steer:vpn_dom"
+        iifname "br-lan" ip daddr @wan_ip meta mark set mark and 0xf00fffff or 0x40200000 counter goto torrent_ctmark comment "steer:wan_ip"
+        iifname "br-lan" meta nfproto ipv4 ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } meta l4proto { tcp, udp } jump torrent_block comment "steer-torrent:vpn_all_c0_p1v"
+        iifname "br-lan" meta nfproto ipv4 ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } meta l4proto udp th dport 443 counter reject with icmpx admin-prohibited comment "steer-quic:vpn_all_c0_p1v"
+        iifname "br-lan" meta nfproto ipv4 meta mark set mark and 0xf00fffff or 0x40100000 counter goto torrent_ctmark comment "steer:vpn_all_c0_p1v"
+        iifname "br-lan" meta nfproto ipv6 ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 } counter reject with icmpx type admin-prohibited comment "steer-v6fam:vpn_all_c0_p1v"
+    }
+
+    chain postrouting_down {
+        type filter hook postrouting priority srcnat + 10; policy accept;
+        oifname "br-lan" ip saddr @vpn_dom counter comment "steer-down:vpn_dom"
+        oifname "br-lan" ip6 saddr @vpn_dom6 counter comment "steer-down:vpn_dom"
+        oifname "br-lan" ip saddr @wan_ip counter comment "steer-down:wan_ip"
+        oifname "br-lan" meta nfproto ipv4 counter comment "steer-down:vpn_all_c0_p1v"
+    }
+    chain postrouting_guard {
+        type filter hook postrouting priority filter; policy accept;
+        meta mark and 0x0ff00000 == 0x00000000 return
+        meta mark and 0x0ff00000 == 0x00100000 oifname != "wg1" counter drop comment "steer-guard:vpn"
+        meta mark and 0x0ff00000 == 0x00200000 oifname != "wg2" counter drop comment "steer-guard:wan"
+    }
+    chain postrouting_nat4 {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wg1" meta nfproto ipv4 counter masquerade comment "steer-nat4:vpn"
+        oifname "wg2" meta nfproto ipv4 counter masquerade comment "steer-nat4:wan"
+    }
+    chain prerouting_dns {
+        type nat hook prerouting priority dstnat - 2; policy accept;
+        iifname "br-lan" udp dport 53 counter redirect to :5300
+        iifname "br-lan" tcp dport 53 counter redirect to :5300
+    }
+
+    map fakeip {
+        type ipv4_addr : ipv4_addr;
+    }
+    map fakeip6 {
+        type ipv6_addr : ipv6_addr;
+    }
+    chain prerouting_dnat {
+        type nat hook prerouting priority dstnat; policy accept;
+        ip daddr 198.18.0.0/15 counter dnat ip to ip daddr map @fakeip
+        ip6 daddr fdfe:dcba:9876::/96 counter dnat ip6 to ip6 daddr map @fakeip6
+        ip daddr 198.18.0.0/15 counter drop comment "steer-fakeip-nomap"
+        ip6 daddr fdfe:dcba:9876::/96 counter drop comment "steer-fakeip-nomap"
+    }
+    chain postrouting_fakeguard {
+        type filter hook postrouting priority filter; policy accept;
+        ip daddr 198.18.0.0/15 oifname { "tailscale*", "zt*", "br-lan" } counter drop comment "steer-fakeip-guard"
+        ip6 daddr fdfe:dcba:9876::/96 oifname { "tailscale*", "zt*", "br-lan" } counter drop comment "steer-fakeip-guard"
+    }
+}
