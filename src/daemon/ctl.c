@@ -1268,16 +1268,16 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         if (pmem) putenv(pmem);
         setenv("STEER_ERR_JSON", "1", 1);   /* отказ подкоманды — ещё и строкой JSON с кодом (docs/errors.md) */
         if (pc && pc->ctl_context && owner_context(c, pc) != 0) _exit(1);
-        if (pc && pc->ctl_context) {
-            setenv("STEER_CTL_CONTEXT", "1", 1);
-            /* Keep the same manifest owner that received the descriptor. Do not
-             * look the command up again in a potentially replaced registry. */
+        if (pc && pc->ctl_context) setenv("STEER_CTL_CONTEXT", "1", 1);
+        else unsetenv("STEER_CTL_CONTEXT");
+        /* Without conf there is no --state-dir in argv. Execute in the forked
+         * daemon context so STEER_PLUGIN_STATE names this instance, not the
+         * platform default. Owner commands also retain their verified manifest. */
+        if (pc && (pc->ctl_context || !pc->conf)) {
             int argc = 0;
-            while (argv[argc])
-                ++argc;
+            while (argv[argc]) ++argc;
             _exit(plugin_cmd_exec(pc, argc - 2, (char **)argv + 2));
         }
-        unsetenv("STEER_CTL_CONTEXT");
         execv(s->cf.exe, argv);
         dprintf(2, LOG_W "не запустить %s: %s\n", s->cf.exe, strerror(errno));
         _exit(127);

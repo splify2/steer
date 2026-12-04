@@ -19,5 +19,10 @@
     "helper": {"prog":"bin/adapter", "cmd":"recheck", "argv":["run", "{conf}"]},
     "check": {"prog":"bin/adapter", "argv":["check"]},
     "health": "events"
-  }]}
+  }], "commands": [
+    {"name":"recheck-info", "prog":"bin/adapter", "argv":["info"], "usage":"<выход>",
+     "help":"счётчики, изученные цели и последние события выхода", "ctl":{"args":["name"],"timeout_s":15}},
+    {"name":"recheck-forget", "prog":"bin/adapter", "argv":["forget"], "usage":"<выход>",
+     "help":"забыть изученное выходом без перезапуска очередей", "ctl":{"args":["name"],"timeout_s":15,"lock":true}}
+  ]}
 }

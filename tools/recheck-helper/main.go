@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type options struct {
@@ -203,11 +204,14 @@ func (c config) args(base string) ([]string, error) {
 	if k.CA != "" {
 		a = append(a, "--ca", k.CA)
 	}
+	return append(a, "--panel-fd3", "--state", c.checkpoint()), nil
+}
+func (c config) checkpoint() string {
 	dir := c.Paths.State
-	if k.Persist {
+	if c.Output.Keys.Persist {
 		dir = c.Paths.Conf
 	}
-	return append(a, "--state", filepath.Join(dir, o.Name+".checkpoint")), nil
+	return filepath.Join(dir, c.Output.Name+".checkpoint")
 }
 func events() func(any) {
 	n, e := strconv.Atoi(os.Getenv("STEER_EVENT_FD"))
@@ -255,6 +259,23 @@ func run(c config, acct string) error {
 	}
 	cmd := exec.Command(filepath.Join(c.Paths.Plugin, "bin", "steer-dpi-live"), a...)
 	cmd.Stderr = os.Stderr
+	// Bind in the private plugin state directory with owner-only permissions from birth.
+	syscall.Umask(0077)
+	listener, e := listenPanel(base + ".panel")
+	if e != nil {
+		return e
+	}
+	defer listener.Close()
+	pair, e := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != nil {
+		return e
+	}
+	control := os.NewFile(uintptr(pair[0]), "panel-control")
+	defer control.Close()
+	child := os.NewFile(uintptr(pair[1]), "engine-control")
+	defer child.Close()
+	cmd.ExtraFiles = []*os.File{child}
+	var ui panel
 	// Linux ties Pdeathsig to the creating thread; keep that thread until Wait.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -266,6 +287,8 @@ func run(c config, acct string) error {
 	if e = cmd.Start(); e != nil {
 		return e
 	}
+	child.Close() // only the engine owns its end, so exit wakes any pending read
+	go ui.serve(listener, control, c)
 	defer os.Remove(base + ".status.json")
 	lines := make(chan string, 8)
 	go func() {
@@ -274,6 +297,9 @@ func run(c config, acct string) error {
 		for s.Scan() {
 			line := s.Text()
 			fmt.Println(line)
+			if ev, ok := parseEvent(line, time.Now().Unix()); ok {
+				ui.remember(ev)
+			}
 			if strings.HasPrefix(line, "event=ready ") || strings.HasPrefix(line, "event=path-") {
 				lines <- line
 			}
@@ -283,12 +309,9 @@ func run(c config, acct string) error {
 			cmd.Process.Kill()
 		}
 	}()
-	status := struct {
-		PID   int  `json:"pid"`
-		Ready bool `json:"ready"`
-		pathState
-	}{cmd.Process.Pid, false, path}
+	status := engineStatus{cmd.Process.Pid, false, path}
 	publish := func() {
+		ui.setStatus(status)
 		v, _ := json.Marshal(status)
 		if e := atomic(base+".status.json", v); e != nil {
 			fmt.Fprintln(os.Stderr, e)
@@ -330,7 +353,7 @@ func run(c config, acct string) error {
 				refresh()
 			} else if strings.HasPrefix(line, "event=path-changed ") {
 				var p pathState
-				if n, _ := fmt.Sscanf(line, "event=path-changed epoch=%d interface=%s", &p.Epoch, &p.Interface); n == 2 {
+				if n, _ := fmt.Sscanf(line, "event=path-changed epoch=%d interface=%s", &p.Epoch, &p.Interface); n == 2 && p.Epoch != 0 && p.Interface == path.Interface {
 					status.pathState = p
 					publish()
 					event(map[string]string{"ev": "state"})
@@ -342,6 +365,9 @@ func run(c config, acct string) error {
 	}
 }
 func main() {
+	if len(os.Args) == 3 && (os.Args[1] == "info" || os.Args[1] == "forget") {
+		os.Exit(panelCLI(os.Getenv("STEER_PLUGIN_STATE"), os.Args[1], os.Args[2], os.Stdout))
+	}
 	var c config
 	var r io.Reader = os.Stdin
 	runMode := len(os.Args) == 3 && os.Args[1] == "run"

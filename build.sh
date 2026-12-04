@@ -44,15 +44,8 @@ REV="$(git describe --tags --exact-match 2>/dev/null ||
       { _h="$(git rev-parse --short HEAD 2>/dev/null)" && echo "$VERSION-g$_h"; } || true)"
 [ -n "$REV" ] || REV="неизвестна"
 OUT=out
-# Для локальной частной сборки общий тестовый ключ публичного семени не нужен.
-# Секрет временный, рядом с приватным архивом оставляем только открытый ключ.
-if [ -n "${RECHECK_SRC:-}" ] && [ -z "${S2P_KEY:-}" ]; then
-    [ "${STEER_RELEASE:-0}" != 1 ] || { echo 'для выпуска нужен S2P_KEY' >&2; exit 1; }
-    keydir=$(mktemp -d); trap 'rm -rf "$keydir"' EXIT
-    S2P=${S2P:-$(command -v s2p || echo ../plugin-sdk/bin/s2p)}
-    "$S2P" keygen -o "$keydir/test" >/dev/null
-    mkdir -p "out-private"; cp "$keydir/test.pub" "out-private/dev-signing.pub"
-    S2P_KEY=$keydir/test.sec; export S2P_KEY S2P
+if [ -n "${RECHECK_SRC:-}" ] && [ "${STEER_RELEASE:-0}" = 1 ] && [ -z "${S2P_KEY:-}" ]; then
+    echo 'для выпуска нужен S2P_KEY' >&2; exit 1
 fi
 # Сколько частей сборки не собралось (FAILED в выводе) — код возврата в конце.
 fails=0

@@ -62,6 +62,9 @@ func TestAdapterChild(t *testing.T) {
 	var c config
 	c.Paths.State = d
 	c.Paths.Plugin = d
+	c.Paths.Conf = filepath.Join(d, "conf")
+	c.Output.Keys.Persist = true
+	c.Output.Keys.Resources = []string{"https://private.example/path?key=secret"}
 	c.Output.Name = "adaptive"
 	c.Output.Mark = "0x00100000"
 	c.Output.OnFail = "direct"
@@ -91,7 +94,14 @@ func TestLifecycle(t *testing.T) {
 	write("bin/ip", "#!/bin/sh\n[ \"$1\" != -4 ] || cat \"$RECHECK_TEST_ROOT/route\"\n")
 	write("bin/steer-dpi-live", `#!/bin/sh
 trap 'read ep dev < "$RECHECK_TEST_ROOT/adaptive.path"; echo "event=path-changed epoch=$ep interface=$dev"; echo hup >> "$RECHECK_TEST_ROOT/hups"' HUP
-trap 'exit 0' TERM
+while :; do
+  op=$(dd bs=1 count=1 <&3 2>/dev/null) || break
+  case "$op" in I) echo '4294967300 3 4294967303 2' >&3;; F) rm -f "$RECHECK_TEST_ROOT/conf/adaptive.checkpoint" && echo ok >&3;; *) break;; esac
+done &
+worker=$!
+trap 'kill "$worker" 2>/dev/null; exit 0' TERM
+echo 'event=confirmed ms=10 host=video.example.net ip=192.0.2.1 port=443 recipe=1'
+echo 'event=confirmed ms=11 host=https://private.example/path?key=secret ip=192.0.2.2 port=443 recipe=1'
 echo 'event=ready queue=4311'
 while :; do sleep .02; done
 `)
@@ -129,6 +139,7 @@ while :; do sleep .02; done
 		return status{}
 	}
 	first := await(0)
+	checkLivePanel(t, d, first.Epoch, first.PID)
 	write("route", "default via 192.0.2.1 dev lo expires 10sec\n")
 	cmd.Process.Signal(syscall.SIGUSR1)
 	time.Sleep(100 * time.Millisecond)

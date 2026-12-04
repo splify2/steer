@@ -1,7 +1,10 @@
 #!/bin/sh
 # Private, separate from the seed. Called only with an explicit source checkout.
 set -eu
-arch=${1:?architecture}; target=${2:?target}; cpu=${3:?cpu}; key=${S2P_KEY:?signing key}; s2p=${S2P:-s2p}
+arch=${1:?architecture}; target=${2:?target}; cpu=${3:?cpu}; s2p=${S2P:-$(command -v s2p || echo ../plugin-sdk/bin/s2p)}
+[ "${STEER_RELEASE:-0}" != 1 ] || : "${S2P_KEY:?для выпуска нужен S2P_KEY}"
+# pack-s2p.sh выбирает (при первой сборке создаёт) ключ семени до этого этапа.
+key=${S2P_KEY:-build/s2p-testkey/test.sec}
 src=$(cd "${RECHECK_SRC:?}" && pwd); ver=$(cat "$src/VERSION")
 case "$ver" in ''|*[!0-9.]*) echo 'invalid ReCheck VERSION' >&2; exit 2;; esac
 case "$arch" in x86_64) apkarch=x86_64; goarch=amd64;; aarch64_cortex-a53) apkarch=aarch64; goarch=arm64;; *) echo "ReCheck: unsupported arch $arch" >&2; exit 2;; esac
@@ -20,7 +23,7 @@ docker run --rm --network=host --entrypoint sh -v "$src:/source:ro" -v "$PWD/$li
       CFLAGS="-Os -std=c11 -ffunction-sections -fdata-sections" LDFLAGS="-Wl,--gc-sections -s" \
       TLS_FLAGS="-L/tmp/sys/usr/lib -L/tmp/sys/lib -lssl -lcrypto"
     cp build/steer-dpi-live /out/steer-dpi-live; chown "$OWNER" /out/steer-dpi-live'
-GOCACHE="${GOCACHE:-$PWD/build/recheck-gocache}" CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -ldflags='-s -w' -o "$libs/adapter" tools/recheck-helper/main.go
+GOCACHE="${GOCACHE:-$PWD/build/recheck-gocache}" CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -ldflags='-s -w' -o "$libs/adapter" tools/recheck-helper/main.go tools/recheck-helper/panel.go
 cp -R plugins/recheck/. "$stage/"; sed -i "s/@VERSION@/$ver/" "$stage/plugin.json"
 cp "$libs/adapter" "$libs/steer-dpi-live" "$stage/bin/"
 cp "$(go env GOROOT)/LICENSE" "$stage/licenses/go-BSD.txt"

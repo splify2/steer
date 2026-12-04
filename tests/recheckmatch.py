@@ -4,7 +4,52 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import socket
+import time
 import tempfile
+
+
+def panel_commands(binary, adapter, tmp, spec, state, env):
+    # The stock client dispatches by manifest, not by a builtin recheck verb.
+    if not shutil.which('go'):
+        return
+    adapter.unlink()  # replace the earlier check-hook shell stub
+    subprocess.run(['go', 'build', '-o', adapter, 'tools/recheck-helper/main.go',
+                    'tools/recheck-helper/panel.go'], check=True,
+                   env=dict(env, GOCACHE=env.get('GOCACHE', str(Path('build/recheck-gocache').resolve()))))
+    offline = {'ok': False, 'code': 'not_running', 'message': 'Выход ReCheck не запущен'}
+    for cmd in ('recheck-info', 'recheck-forget'):
+        proc = subprocess.run([binary.with_name('steer'), cmd, 'absent-recheck-output'],
+                              capture_output=True, env=env, timeout=5)
+        assert proc.returncode == 1 and json.loads(proc.stdout) == offline, proc
+    # Exercise the same commands over ctl with a non-default state root. Only
+    # the Unix endpoint (tested in Go) is doubled; no live queues or WAN.
+    ctl = tmp/'ctl.sock'
+    with socket.socket(socket.AF_UNIX) as helper:
+        helper.bind(str(state/'plugin/recheck/learn.panel'))
+        helper.listen(1); helper.settimeout(4)
+        srv = subprocess.Popen([binary, 'ctl-serve', '--socket', ctl, '--spec', spec,
+                                '--state-dir', state, '--allow-uid', str(os.getuid())],
+                               env=dict(env, STEER_CTL_ENABLED='0'), stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if ctl.exists(): break
+                assert srv.poll() is None
+                time.sleep(.025)
+            for cmd, op in [('recheck-info', b'I'), ('recheck-forget', b'F')]:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(5); client.connect(str(ctl)); client.sendall((cmd+' learn\n').encode())
+                    with helper.accept()[0] as peer:
+                        assert peer.recv(1) == op
+                        expected = {'ok': True} if op == b'F' else {
+                            'output': 'learn', 'pid': 123, 'ready': True, 'epoch': 1, 'interface': '-',
+                            'counters': dict.fromkeys(('prefix_packets', 'watch_packets', 'verdicts', 'probes'), 0),
+                            'sites': [], 'events': [], 'saved_at': None}
+                        peer.sendall(json.dumps(expected).encode()+b'\n')
+                    with client.makefile() as r: reply = json.loads(r.readline())
+                    assert reply['code'] == 0 and json.loads(reply['stdout']) == expected, reply
+        finally:
+            srv.terminate(); srv.wait(timeout=5)
 
 
 def main(root):
@@ -70,8 +115,11 @@ rules: [{name: chosen, to: all, out: learn}]
     spec.write_text('{"schema":1,"outputs":{"old":{"kind":"recheck","opts_file":"/old"}}}')
     run('apply','--dry-run', error='перенесите параметры opts_file')
     spec.write_text(source)
-    m = json.loads(manifest.read_text()); m['steer']['kinds'][0]['queue_handler']['probe_bit'] = '0x100000'
+    good_manifest = manifest.read_text()
+    m = json.loads(good_manifest); m['steer']['kinds'][0]['queue_handler']['probe_bit'] = '0x100000'
     manifest.write_text(json.dumps(m)); run('apply', '--dry-run', error='queue_handler')
+    manifest.write_text(good_manifest)
+    panel_commands(binary, adapter, tmp, spec, state, env)
     print('recheckmatch: правила, ресурсы, состояние, миграция и отказы OK')
 
 
