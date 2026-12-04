@@ -295,11 +295,11 @@ if [ -x "$XK" ]; then
     # exclude и exclude_name: у туннеля любого протокола — исключение узлов по стране (флаг в имени) и
     # по куску имени. convert печатает их обратно и остаётся неподвижной точкой; отказы — с местом.
     for p in "protocol: vless" "protocol: hysteria2" "protocol: trojan"; do
-        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte], only_name: Быстрые }\n' "$p" > "$tmp/ex1.yaml"
+        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte], only_name: Быстрые, nodes: [2, "2", "@LTE", "Нет узла"] }\n' "$p" > "$tmp/ex1.yaml"
         out="$(cd "$tmp" && "$XKA" apply --dry-run --spec ex1.yaml --state-dir "$tmp/state" 2>&1)"
         if [ $? = 0 ]; then ok; else bad "exclude, exclude_name у $p — приняты" "$(echo "$out" | head -n 3)"; fi
         (cd "$tmp" && "$XKA" spec convert --spec ex1.yaml > c1.yaml 2>&1 && "$XKA" spec convert --spec c1.yaml > c2.yaml 2>&1)
-        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\], only_name: \["Быстрые"\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
+        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\], only_name: \["Быстрые"\], nodes: \[2, "2", "@LTE", "Нет узла"\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
             bad "convert печатает exclude и exclude_name у $p (неподвижная точка)" "$(grep -n exclude "$tmp/c1.yaml")"; fi
     done
     printf 'version: 2\noutputs:\n  t: { kind: tunnel, protocol: vless, subscription: sub/t, exclude: DE }\n' > "$tmp/ex2.yaml"
@@ -318,6 +318,11 @@ if [ -x "$XK" ]; then
     exref "exclude: [RU, RU] — отказ" "exclude: [RU, RU]" "«RU» уже есть в списке" 3:74
     exref "exclude_name: [a, a] — отказ" "exclude_name: [a, a]" "«a» уже есть в списке" 3:78
     exref "exclude_name: \"\" — отказ" 'exclude_name: [""]' "короче 1 знаков" 3:75
+    for value in true 1.5; do
+        exref "nodes: $value — не номер и не строка" "nodes: [$value]" "нужно: целое число или строка" 3:68
+    done
+    exref "nodes: пустое имя" 'nodes: [""]' "короче 1 знаков" 3:68
+    exref "nodes: повтор имени" 'nodes: [foo, foo]' "«foo» уже есть в списке" 3:73
     exref "only_name: дубликат" "only_name: [a, a]" "«a» уже есть в списке" 3:75
     exref "only_name: пустое имя" 'only_name: [""]' "короче 1 знаков" 3:72
     # only — узлы только этих стран: тот же разбор, печать и неподвижная точка; спор с exclude — отказ.
@@ -336,6 +341,12 @@ if [ -x "$XK" ]; then
     out="$(cd "$tmp" && "$XKA" apply --dry-run --spec ex4.yaml --state-dir "$tmp/state" 2>&1)"
     if echo "$out" | grep -qF "неизвестный ключ «exclude» в outputs.wg"; then ok; else
         bad "exclude у interface — отказ «неизвестный ключ»" "$out"; fi
+    y <<'EOF'
+version: 2
+outputs:
+  wg: { kind: interface, device: wg0, only_name: LTE }
+EOF
+    refused "only_name у interface" "неизвестный ключ «only_name»"
     # only и exclude у группы (pick: latency, order): страна живого узла члена. convert печатает их
     # обратно неподвижной точкой; у manual и balance, при споре и у не-группы — отказ с местом.
     gy() {   # имя, pick, лишние ключи

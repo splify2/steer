@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "pktun.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,20 @@ int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn
         snprintf(err, errn, "нужен subscription — файл подписки");
         return -1;
     }
-    if (pk_key_ints(o, "nodes", &t->nodes, &t->nodes_n) != 0) { snprintf(err, errn, "nodes: нужны номера узлов"); return -1; }
+    const struct pkj *nodes = pkj_get(o->keys, "nodes");
+    if (nodes) {
+        t->nodes_n = nodes->t == PKJ_ARR ? nodes->n : 1;
+        t->nodes = calloc(t->nodes_n, sizeof(*t->nodes));
+        if (!t->nodes) { snprintf(err, errn, "нет памяти под nodes"); return -1; }
+        for (size_t i = 0; i < t->nodes_n; i++) {
+            const struct pkj *v = nodes->t == PKJ_ARR ? nodes->v[i] : nodes;
+            const char *name = pkj_str(v);
+            long num;
+            if (name && *name) { t->nodes[i].name = name; t->names_n++; }
+            else if (!pkj_long(v, &num) && num >= 0 && num <= INT_MAX) t->nodes[i].index = (int)num;
+            else { snprintf(err, errn, "nodes: нужны номера или непустые имена узлов"); return -1; }
+        }
+    }
     const char **tr;
     size_t trn;
     if (pk_key_strs(o, "transport", &tr, &trn) != 0) { snprintf(err, errn, "transport: нужны имена"); return -1; }
@@ -76,7 +90,7 @@ int pk_tun_check(const struct pk_tun *t, char *err, size_t errn) {
                  "больше 1");
         return -1;
     }
-    if (t->nodes_n && (size_t)p->active > t->nodes_n) {
+    if (t->nodes_n && !t->names_n && (size_t)p->active > t->nodes_n) {
         snprintf(err, errn, "active %d, а узлов в nodes %zu — активных не бывает больше выбранных", p->active,
                  t->nodes_n);
         return -1;
@@ -100,18 +114,57 @@ int pk_tun_check(const struct pk_tun *t, char *err, size_t errn) {
     return 0;
 }
 
+void pk_nodes_resolve(struct pk_tun *t, size_t usable, const char *(*name_at)(size_t)) {
+    if (!t->nodes_n) return;
+    /* Максимум: все пригодные по именам плюс явно записанные номера за пределами подписки.
+     * Последние остаются в chosen, как и до поддержки имён, но не попадут в кандидаты. */
+    t->chosen = calloc(t->nodes_n + (t->names_n ? usable : 0), sizeof(*t->chosen));
+    unsigned char *seen = t->names_n && usable ? calloc(usable, 1) : NULL;
+    if (!t->chosen || (t->names_n && usable && !seen)) pk_fail("нет памяти под список узлов");
+    for (size_t i = 0; i < t->nodes_n; i++) {
+        struct pk_node_choice *c = &t->nodes[i];
+        if (!c->name) {
+            if (seen && (size_t)c->index < usable) {
+                if (seen[c->index]) continue;
+                seen[c->index] = 1;
+            }
+            t->chosen[t->chosen_n++] = c->index;
+            continue;
+        }
+        int found = 0;
+        for (size_t j = 0; j < usable; j++) {
+            if (strcmp(c->name, name_at(j))) continue;
+            found = 1;
+            if (!seen[j]) { seen[j] = 1; t->chosen[t->chosen_n++] = (int)j; }
+        }
+        if (!found) { c->missing = 1; t->missing_n++; }
+    }
+    free(seen);
+}
+
+void pk_missing_names(const struct pk_tun *t, FILE *f, int json) {
+    if (!t || !t->missing_n) return;
+    fputs(json ? ",\"missing_names\":[" : "steer[warn]: не найдены имена в nodes: [", f);
+    size_t n = 0;
+    for (size_t i = 0; i < t->nodes_n; i++) if (t->nodes[i].missing) {
+        if (n++) fputc(',', f);
+        jsonw_str(f, t->nodes[i].name);
+    }
+    fputs(json ? "]" : "]\n", f);
+}
+
 size_t pk_node_list(const struct pk_tun *t, size_t usable, int *dst, size_t max) {
     size_t n = 0;
     if (!t->nodes_n) {
         for (size_t i = 0; i < usable && n < max; i++) dst[n++] = (int)i;
         return n;
     }
-    for (size_t i = 0; i < t->nodes_n && n < max; i++)
-        if (t->nodes[i] >= 0 && (size_t)t->nodes[i] < usable) dst[n++] = t->nodes[i];
+    for (size_t i = 0; i < t->chosen_n && n < max; i++)
+        if ((size_t)t->chosen[i] < usable) dst[n++] = t->chosen[i];
     return n;
 }
 
-int pk_node_named(const struct pk_tun *t) { return t->nodes_n == 1; }
+int pk_node_named(const struct pk_tun *t) { return t->nodes_n == 1 && t->chosen_n == 1; }
 
 int pk_tun_check_hook(int (*extra)(const struct pk_tun *t, const struct pk_out *o, char *err, size_t errn)) {
     char err[512];

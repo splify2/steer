@@ -69,6 +69,33 @@ static const char *CONF =
     "\"ports\":[],\"queues\":[]},\"paths\":{\"etc\":\"/etc/steer\",\"state\":\"/var/lib/steer\","
     "\"plugin_state\":\"%s\",\"fakeip\":\"/var/lib/steer/fakeip.state\"},\"platform\":\"openwrt\"}";
 
+static const char *test_name(size_t i) {
+    const char *names[] = { "LTE", "2", "LTE", "Main" };
+    return names[i];
+}
+
+static void t_names(void) {
+    struct pk_out o = { 0 };
+    struct pk_tun t;
+    char err[160];
+    o.doc = J("{\"subscription\":\"sub\",\"nodes\":[3,\"LTE\",0,\"2\",\"lte\",\"LT\",17]}");
+    o.keys = o.doc;
+    check("nodes: смешанный список", 0, pk_tun_load(&o, &t, err, sizeof err));
+    pk_nodes_resolve(&t, 4, test_name);
+    int got[4];
+    check("имя берёт все совпадения, номер не дублирует узел", 4, pk_node_list(&t, 4, got, 4));
+    check("порядок выбора и точное числовое имя", 1, got[0] == 3 && got[1] == 0 && got[2] == 2 && got[3] == 1);
+    check("chosen сохраняет устаревшие номера", 1, t.chosen_n == 5 && t.chosen[4] == 17);
+    check("регистр и подстрока — не точные имена", 1, t.missing_n == 2 && t.nodes[4].missing && t.nodes[5].missing);
+    free(t.chosen); free(t.nodes); pkj_free(o.doc);
+    o.keys = o.doc = J("{\"subscription\":\"sub\",\"nodes\":\"LTE\",\"active\":2}");
+    check("nodes: одиночное имя", 0, pk_tun_load(&o, &t, err, sizeof err));
+    check("active: 2 может набраться по одному имени", 0, pk_tun_check(&t, err, sizeof err));
+    pk_nodes_resolve(&t, 4, test_name);
+    check("одно имя у двух узлов — перебор, а не закрепление первого", 0, pk_node_named(&t));
+    free(t.chosen); free(t.nodes); pkj_free(o.doc);
+}
+
 static void t_conf(const char *dir) {
     char path[512], txt[2048], err[300];
     snprintf(path, sizeof path, "%s/nl.json", dir);
@@ -110,6 +137,7 @@ static void t_conf(const char *dir) {
     check("tun: tolerance 0 — задан", 1, t.pool.tol_set);
     check("tun: сочетания годятся", 0, pk_tun_check(&t, err, sizeof err));
     /* Порядок перебора — выбор человека, в его порядке; номер вне подписки пропускается. */
+    pk_nodes_resolve(&t, 4, NULL);
     int dst[8];
     check("перебор: выбранные в пределах подписки", 2, (long)pk_node_list(&t, 4, dst, 8));
     check("  порядок как написан", 1, dst[0] == 3 && dst[1] == 1);
@@ -118,9 +146,10 @@ static void t_conf(const char *dir) {
     check("узел назван: двое — нет", 0, pk_node_named(&t));
     struct pk_tun e = { 0 };
     check("перебор без выбора — вся подписка", 3, (long)pk_node_list(&e, 3, dst, 8));
-    int one[1] = { 4 };
+    struct pk_node_choice one[] = { { .index = 4 } };
     e.nodes = one;
     e.nodes_n = 1;
+    pk_nodes_resolve(&e, 5, NULL);
     check("узел назван: номер написан", 1, pk_node_named(&e));
     /* Сочетания, которых схема вида не выражает. */
     struct pk_tun c = t;
@@ -186,6 +215,7 @@ int main(void) {
     char dir[] = "/tmp/pkmatch-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     t_json();
+    t_names();
     t_conf(dir);
     t_main(dir);
     rmdir(dir);

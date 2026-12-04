@@ -63,6 +63,7 @@ static int load_nodes_file(const char *path, size_t *cnt, struct hy2_sub_stats *
 
 /* Выход — из {conf}: ключи вида проверены схемой манифеста, сочетания — pk_tun_check. */
 static struct pk_tun g_t;
+static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct hy2_sub_stats *st) {
     char err[400];
@@ -74,7 +75,9 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct hy2_sub_stats 
         fprintf(stderr, LOG_W2 "outputs.%s: %s\n", o->tun.name, err);
         return 2;
     }
-    return load_nodes_file(g_t.sub_file, cnt, st);
+    int rc = load_nodes_file(g_t.sub_file, cnt, st);
+    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return rc;
 }
 
 /* Метка сокета к узлу — до первого соединения: проба при подъёме и `hysteria2-probe` идут тем же
@@ -146,15 +149,16 @@ int cmd_hysteria2_nodes(const struct pk_out *po, const char *out_name, int insec
     jsonw_str(stdout, by_file ? "" : out_name);
     printf(",\"sub_file\":");
     jsonw_str(stdout, by_file ? out_name : o->sub_file);
-    size_t chosen_n = o ? o->nodes_n : 0;
-    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->nodes[0] : -1);
-    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->nodes[i]);
+    size_t chosen_n = o ? o->chosen_n : 0;
+    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->chosen[0] : -1);
+    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->chosen[i]);
     printf("],\"usable\":%zu,\"skipped\":%zu,\"foreign\":%zu,\"nodes\":[", cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) {
         if (i) putchar(',');
         node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL);
     }
     printf("]");
+    pk_missing_names(o, stdout, 1);
     skipped_json(&st);
     printf("}\n");
     return 0;
@@ -175,6 +179,7 @@ int cmd_hysteria2_probe(const struct pk_out *po, const char *out_name, int node,
     if (!cnt) {
         printf("{\"ok\":false,\"error\":\"в подписке нет пригодных узлов hysteria2\",\"skipped\":%zu,"
                "\"foreign\":%zu", st.skipped, st.foreign);
+        pk_missing_names(o, stdout, 1);
         skipped_json(&st);
         printf("}\n");
         return 1;
@@ -192,12 +197,14 @@ int cmd_hysteria2_probe(const struct pk_out *po, const char *out_name, int node,
     } else {
         sel_n = pk_node_list(o, cnt, sel, sel_cap);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"}\n", cnt);
+            printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"", cnt);
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"}\n");
+            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"");
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
     }
@@ -733,6 +740,7 @@ int cmd_hysteria2(const struct pk_out *po) {
     const struct pk_tun *o = &g_t;
     underlay_setup(po);
     struct hy2_node *nodes = g_nodes;
+    pk_missing_names(o, stderr, 0);
     if (!cnt) {
         h2_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов hysteria2",
@@ -750,8 +758,8 @@ int cmd_hysteria2(const struct pk_out *po) {
     int *sel = sel_alloc(o, cnt, &sel_cap);          /* живёт до конца процесса: его читает сторож */
     size_t sel_n = pk_node_list(o, cnt, sel, sel_cap);
     if (!sel_n) {
-        h2_probe_report("no_such_node", o->nodes_n ? o->nodes[0] : -1, (int)cnt);
-        evline_emit("nonode", "node", EVLINE_INT, (long)(o->nodes_n ? o->nodes[0] : -1),
+        h2_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
+        evline_emit("nonode", "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                     "total", EVLINE_INT, (long)cnt, (const char *)NULL);
         fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — проверьте nodes\n", cnt);
         return 1;

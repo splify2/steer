@@ -1207,6 +1207,20 @@ static int scalar_eq(const struct ynode *a, const struct ynode *b) {
     return a->kind == YN_SCALAR && b->kind == YN_SCALAR && !strcmp(a->str, b->str);
 }
 
+/* Для объединения типов различаем индекс 2 и имя "2"; сравниваем числа по значению. */
+static int integer_or_string(const struct ynode *ty) {
+    return type_has(ty, "integer") && type_has(ty, "string");
+}
+
+static int item_eq(const struct ynode *a, const struct ynode *b, int mixed) {
+    if (mixed) {
+        long x, y;
+        int ax = ynode_long(a, &x) == 0, by = ynode_long(b, &y) == 0;
+        if (ax || by) return ax && by && x == y;
+    }
+    return scalar_eq(a, b);
+}
+
 /* Список строк: x-when-set, значения x-when и x-needs, also у x-ref. */
 static int str_list_ok(const struct ynode *n, int nonempty) {
     if (!n || n->kind != YN_SEQ || (nonempty && !ynode_len(n))) return 0;
@@ -1374,6 +1388,7 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             return sch_fail(c, v, path, "schema.list_max", "в списке %zu элементов, а можно не больше %ld", v->len, l);
         const struct ynode *items = ynode_get(sch, "items");
         const struct ynode *uq = ynode_get(sch, "uniqueItems");
+        int mixed = integer_or_string(ynode_get(items, "type"));
         int uniq = 0;
         if (uq) ynode_bool(uq, &uniq);
         sb_str(c->out, "[");
@@ -1382,7 +1397,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             snprintf(np, sizeof(np), "%s[%zu]", path, i);
             if (uniq)
                 for (size_t j = 0; j < i; j++)
-                    if (scalar_eq(it, ynode_at(v, j))) return sch_fail(c, it, np, "schema.list_dup", "«%s» уже есть в списке", it->str);
+                    if (item_eq(it, ynode_at(v, j), mixed))
+                        return sch_fail(c, it, np, "schema.list_dup", "«%s» уже есть в списке", it->str);
             if (i) sb_str(c->out, ",");
             if (items) { if (sch_node(c, items, it, np)) return -1; }
             else if (it->kind == YN_SCALAR) sch_scalar_json(c->out, it, scalar_infer(it));
@@ -1415,7 +1431,14 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
         static const char *const ORD[] = { "boolean", "integer", "number", "null", "string", NULL };
         for (size_t i = 0; ORD[i] && !want; i++) {
             if (!type_has(ty, ORD[i])) continue;
-            if (!strcmp(ORD[i], "string")) { if (!(v->style == YS_PLAIN && ynode_is_null(v))) want = "string"; }
+            if (!strcmp(ORD[i], "string")) {
+                if (v->style == YS_PLAIN && ynode_is_null(v)) continue;
+                if (integer_or_string(ty) && v->style == YS_PLAIN) {
+                    int b;
+                    if (ynode_bool(v, &b) == 0 || (strchr("0123456789.+-", v->str[0]) && is_plain_num(v, 0))) continue;
+                }
+                want = "string";
+            }
             else if (!strcmp(ORD[i], "boolean")) { int x; if (v->style == YS_PLAIN && ynode_bool(v, &x) == 0) want = "boolean"; }
             else if (!strcmp(ORD[i], "integer")) { if (is_plain_num(v, 1)) want = "integer"; }
             else if (!strcmp(ORD[i], "number")) { if (is_plain_num(v, 0)) want = "number"; }
@@ -1426,6 +1449,7 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             const char *what = !strcmp(t, "integer") ? "целое число" : !strcmp(t, "number") ? "число" :
                                !strcmp(t, "boolean") ? "true или false" : !strcmp(t, "string") ? "строка" :
                                !strcmp(t, "null") ? "пусто" : "значение";
+            if (integer_or_string(ty)) what = "целое число или строка";
             return sch_fail(c, v, path, "schema.need_what", "«%s» — нужно: %s", v->str, what);
         }
     } else want = scalar_infer(v);
@@ -1475,7 +1499,10 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
         if (strcmp(want, "string")) return sch_fail(c, sch, path, "schema.xpath_string", "x-path — у строки");
         return sch_path(c, sch, v, path, c->out);
     }
-    sch_scalar_json(c->out, v, want);
+    long integer;
+    if (integer_or_string(ty) && !strcmp(want, "integer") && ynode_long(v, &integer) == 0)
+        sb_printf(c->out, "%ld", integer);    /* +2, 02 — в JSON целое записывается как 2 */
+    else sch_scalar_json(c->out, v, want);
     return 0;
 }
 

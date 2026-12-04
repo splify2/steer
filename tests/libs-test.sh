@@ -59,6 +59,7 @@ fi
 # Каталог net1 — для копий плагинов вне раскладки (заглушки STEER_MODULE_DIR ниже): у самих плагинов
 # в раскладке библиотека находится по RUNPATH $ORIGIN/../../net1/lib.
 LD_LIBRARY_PATH="$L:$L/plugins/net1/lib"; export LD_LIBRARY_PATH
+python3 -B tests/tunnel-node-names.py "$L" || exit 1
 N1SO="$L/plugins/net1/lib/libs2p-net.so.1"
 SO="$L/libsteer.so.$VER"; WSO="$L/libsteer-wolfssl.so.$WVER"; NGSO="$L/libsteer-ngtcp2.so.$(sh build/ngtcp2/fetch.sh soname)"
 

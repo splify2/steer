@@ -52,6 +52,7 @@ static enum px_proto proto_of_kind(const char *kind) {
 
 /* Выход — из {conf}: ключи вида проверены схемой манифеста, сочетания — pk_tun_check. */
 static struct pk_tun g_t;
+static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct px_sub_stats *st) {
     char err[400];
@@ -66,7 +67,9 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct px_sub_stats *
     vless_set_insecure(g_t.insecure);
     if (g_t.insecure)
         fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n", o->tun.name);
-    return load_nodes_file(g_t.sub_file, want, cnt, st);
+    int rc = load_nodes_file(g_t.sub_file, want, cnt, st);
+    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return rc;
 }
 
 /* Метка сокетов к узлам — до соединения (как у vless): проба и туннель идут одним путём (over). */
@@ -154,12 +157,13 @@ int cmd_proxy_nodes(const struct pk_out *po, const char *out_name, int insecure)
     jsonw_str(stdout, by_file ? "" : out_name);
     printf(",\"sub_file\":");
     jsonw_str(stdout, by_file ? out_name : o->sub_file);
-    size_t chosen_n = o ? o->nodes_n : 0;
-    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->nodes[0] : -1);
-    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->nodes[i]);
+    size_t chosen_n = o ? o->chosen_n : 0;
+    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->chosen[0] : -1);
+    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->chosen[i]);
     printf("],\"usable\":%zu,\"skipped\":%zu,\"foreign\":%zu,\"nodes\":[", cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) { if (i) putchar(','); node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL); }
     printf("]");
+    pk_missing_names(o, stdout, 1);
     skipped_json(&st);
     printf("}\n");
     return 0;
@@ -180,6 +184,7 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     if (!cnt) {
         printf("{\"ok\":false,\"error\":\"в подписке нет пригодных узлов\",\"skipped\":%zu,\"foreign\":%zu",
                st.skipped, st.foreign);
+        pk_missing_names(o, stdout, 1);
         skipped_json(&st);
         printf("}\n");
         return 1;
@@ -192,10 +197,15 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     else if (by_file) { for (size_t i = 0; i < cnt; i++) sel[sel_n++] = (int)i; }
     else {
         sel_n = pk_node_list(o, cnt, sel, cap);
-        if (!sel_n) { printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"}\n", cnt); return 1; }
+        if (!sel_n) {
+            printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"", cnt);
+            pk_missing_names(o, stdout, 1); puts("}");
+            return 1;
+        }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"}\n");
+            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"");
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
     }
@@ -282,6 +292,7 @@ int cmd_proxy(const struct pk_out *po) {
                      "сверяет — уберите ключ");
     }
     struct px_node *nodes = g_nodes;
+    pk_missing_names(o, stderr, 0);
     if (!cnt) {
         px_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов", (const char *)NULL);
@@ -296,8 +307,8 @@ int cmd_proxy(const struct pk_out *po) {
     int *sel = sel_alloc(o, cnt, &cap);
     size_t sel_n = pk_node_list(o, cnt, sel, cap);
     if (!sel_n) {
-        px_probe_report("no_such_node", o->nodes_n ? o->nodes[0] : -1, (int)cnt);
-        evline_emit("nonode", "node", EVLINE_INT, (long)(o->nodes_n ? o->nodes[0] : -1),
+        px_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
+        evline_emit("nonode", "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                     "total", EVLINE_INT, (long)cnt, (const char *)NULL);
         fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — проверьте nodes\n", cnt);
         return 1;

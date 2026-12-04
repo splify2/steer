@@ -1054,6 +1054,11 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
              * узлов» — на подписке из двадцати девяти живых узлов. Человек по такому
              * приговору идёт перекачивать подписку и менять поставщика, а поправить надо
              * одно число. */
+            if (pr.state == PROBE_NO_SUCH_NODE && pr.node < 0) {
+                snprintf(what, sizeof(what), "выход %.40s: выбранных имён нет в подписке", sp->out[i].name);
+                diag("output", "fail", what, "сверьте nodes с именами пригодных узлов подписки");
+                continue;
+            }
             if (pr.state == PROBE_NO_SUCH_NODE) {
                 snprintf(what, sizeof(what),
                          "выход %.40s: выбран узел %d, а пригодных в подписке %d",

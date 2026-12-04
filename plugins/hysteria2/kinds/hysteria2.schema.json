@@ -10,11 +10,14 @@
     "nodes": {
       "type": [
         "integer",
+        "string",
         "array"
       ],
       "minimum": 0,
+      "minLength": 1,
       "items": {
-        "type": "integer",
+        "type": ["integer", "string"],
+        "minLength": 1,
         "minimum": 0
       },
       "minItems": 1,

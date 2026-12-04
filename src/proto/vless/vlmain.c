@@ -58,6 +58,7 @@ static int load_nodes_file(const char *path, size_t *cnt, struct vless_sub_stats
 /* Выход — из {conf} (src/plugkit): ключи вида уже проверены схемой манифеста, сочетания — здесь же
  * (pk_tun_check), как у хука check. */
 static struct pk_tun g_t;
+static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stats *st) {
     char err[400];
@@ -74,7 +75,9 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stat
     if (g_t.insecure)
         fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n",
                 o->tun.name);
-    return load_nodes_file(g_t.sub_file, cnt, st);
+    int rc = load_nodes_file(g_t.sub_file, cnt, st);
+    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return rc;
 }
 
 /* Метка сокетов к узлам — до первого соединения, то есть и до перебора узлов: проверка узла
@@ -208,9 +211,9 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
     /* `node` — прежнее поле: один выбранный номер либо -1. Выбор из нескольких узлов оно
      * выразить не может, поэтому при нём печатается -1, а сам выбор лежит в `chosen`. Старый
      * потребитель этого поля читает то же, что читал: «узел не назначен, ищем рабочий». */
-    size_t chosen_n = o ? o->nodes_n : 0;
-    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->nodes[0] : -1);
-    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->nodes[i]);
+    size_t chosen_n = o ? o->chosen_n : 0;
+    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->chosen[0] : -1);
+    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->chosen[i]);
     printf("],\"usable\":%zu,\"skipped\":%zu,\"foreign\":%zu,\"nodes\":[",
            cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) {
@@ -218,6 +221,7 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
         node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL);
     }
     printf("]");
+    pk_missing_names(o, stdout, 1);
     skipped_json(&st);
     printf("}\n");
     return 0;
@@ -252,6 +256,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
     if (!cnt) {
         printf("{\"ok\":false,\"error\":\"в подписке нет пригодных узлов\","
                "\"skipped\":%zu,\"foreign\":%zu", st.skipped, st.foreign);
+        pk_missing_names(o, stdout, 1);
         skipped_json(&st);
         printf("}\n");
         return 1;
@@ -274,19 +279,22 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
         sel_n = pk_node_list(o, cnt, sel, cnt + 1);
         if (!sel_n) {
             printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, "
-                   "пригодных всего %zu\"}\n", cnt);
+                   "пригодных всего %zu\"", cnt);
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
         sel_n = transport_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
             printf("{\"ok\":false,\"error\":\"среди выбранных узлов нет узлов с транспортом "
-                   "из transport\"}\n");
+                   "из transport\"");
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
             printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или "
-                   "only_name\"}\n");
+                   "only_name\"");
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
     }
@@ -405,6 +413,7 @@ int cmd_vless(const struct pk_out *po) {
     underlay_setup(po);
     vl_diag_insecure(po);
     struct vless_node *nodes = g_nodes;
+    pk_missing_names(o, stderr, 0);
     if (!cnt) {
         /* Приговор — не только в журнал. Диагностика без него говорила «устройства нет,
          * смотрите журнал движка», то есть отправляла человека искать то, что уже известно
@@ -442,17 +451,17 @@ int cmd_vless(const struct pk_out *po) {
          * на подписке из двадцати девяти живых узлов, где человек написал `node: 31`. Снято
          * с роутера; в запись теперь едет и номер, который он написал, и настоящее число
          * пригодных — по ним приговор читается без journal. */
-        vl_probe_report("no_such_node", o->nodes_n ? o->nodes[0] : -1, (int)cnt);
+        vl_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
         evline_emit("nonode",
-                     "node", EVLINE_INT, (long)(o->nodes_n ? o->nodes[0] : -1),
+                     "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                      "total", EVLINE_INT, (long)cnt, (const char *)NULL);
         fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — "
                         "проверьте nodes\n", cnt);
         return 1;
     }
-    if (sel_n < o->nodes_n)
+    if (sel_n < o->chosen_n)
         fprintf(stderr, LOG_W2 "узлов выбрано %zu, в подписке есть %zu — остальные номера "
-                        "вне подписки\n", o->nodes_n, sel_n);
+                        "вне подписки\n", o->chosen_n, sel_n);
     /* transport: — фильтр по транспорту узла. Не осталось никого — отказ со своей причиной, а
      * не перебор чего попало: человек написал `transport: ws`, и увести туннель на tcp-узел
      * значило бы молча сменить путь трафика (например, мимо CDN). */
