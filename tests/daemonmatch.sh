@@ -116,7 +116,8 @@ EOF
     sh "$it/run.sh" stop >/dev/null 2>&1
     check "init.d: stop — правила снимает steerd down, просьбы о перезапуске нет" "procd_kill nomark|steerd down" \
         "$(tr '\n' '|' < "$it/calls" | sed 's/|$//')"
-    check "init.d: триггер сети — reapply" "trigger config.change network /etc/init.d/steer reapply" \
+    check "init.d: сеть — reapply, firewall — сверить NAT у работающего демона" "trigger config.change network /etc/init.d/steer reapply
+trigger config.change firewall /usr/sbin/steer reload" \
         "$(sh "$it/run.sh" triggers)"
     : > "$it/spec.json"
     for c in reload reapply reload_zapret; do

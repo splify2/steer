@@ -30,26 +30,10 @@
 #include "nftdump.h"
 #include "run.h"
 
-/* ---- what an interface output depends on, and does not own ----------------- */
-/* steer does not rewrite firewall zones or add NAT rules to the firewall.
- * That is the operator's configuration, and a routing
- * engine silently editing it is how two tools start fighting over one ruleset.
- *
- * But an interface output cannot work without it: packets leaving a tunnel with LAN
- * source addresses never come back, so the route looks applied, the channel counter
- * even rises, and every site behind it simply hangs. That failure is invisible from
- * inside steer's own state — which is exactly why it must be REPORTED.
- *
- * ОДНО ЯВНОЕ ИСКЛЮЧЕНИЕ (шаг 8 выпуска 1.10, решение владельца): у выхода с `ipv6: nat`
- * masquerade IPv6 на его устройство ставит сам движок — в СВОЕЙ таблице (цепочка
- * postrouting_nat6, compile/generate.c: build_nat6) и только по этому ключу спеки. Зоны fw4 он
- * по-прежнему не трогает, и проверки ниже свою таблицу не читают: подмену IPv6 такого выхода
- * diag засчитывает по ключу, а не по дампу (docs/contract-v1.md, §7).
- *
- * Both checks are textual and deliberately conservative: a false "looks fine" is
- * worse than a false warning, so anything unrecognised reads as missing. */
+#include "rtnl.h"
 
-
+/* steer не меняет чужих зон. masq и masq6 извне — основания НЕ ставить своё
+ * правило; действующие правила steer учитываются отдельно только для отчёта. */
 /* Is DEVICE named here as a whole token? Substring matching is not good enough in
  * either direction: looking for it quoted missed fw4 entirely (see below), while a
  * bare substring would let "warp" answer for "warp0". */
@@ -122,9 +106,8 @@ static void chains_free(struct fwc_chains *t) {
  * того работает детьми с `nft -f`. Переводить их на netlink значило бы повторить печать nft
  * целиком ради того, что читается раз на применение.
  *
- * Кэш корректен потому, что все читатели работают ПОСЛЕ любых изменений набора правил в этом же
- * процессе: в apply отчёты идут после `nft -f`, а status/diag ruleset не трогают; демон
- * сбрасывает кэш перед каждым ответом (fwcheck_reset_cache).
+ * Генератор читает внешний ruleset до загрузки. После успешного `nft -f` apply сбрасывает
+ * кэш для отчёта, а демон — перед каждым ответом status/diag (fwcheck_reset_cache).
  *
  * Кэш всегда либо NULL, либо получен malloc'ом: tests/fwmatch.c сбрасывает его между
  * пробами через fwcheck_reset_cache(), изображая свежий процесс на каждую пробу. */
@@ -297,6 +280,25 @@ static const char *next_dev_chunk(const char *dump, const char *from, const char
     }
 }
 
+/* jump ссылается на цепочку только в той же таблице. */
+static void finish_table(struct fwcheck *r, struct fwc_chains *dev_chain, struct fwc_chains masq_chain[2]) {
+    for (int fam = 0; fam < 2; fam++) {
+        int *got = fam ? &r->masq6 : &r->masqueraded;
+        for (size_t i = 0; i < dev_chain->n && !*got; i++)
+            for (size_t k = 0; k < masq_chain[fam].n; k++)
+                if (!strcmp(dev_chain->v[i], masq_chain[fam].v[k])) {
+                    *got = 1;
+                    if (fam) zone_of_chain(dev_chain->v[i], r->zone6, sizeof(r->zone6));
+                    break;
+                }
+    }
+    chains_free(dev_chain);
+    chains_free(&masq_chain[0]);
+    chains_free(&masq_chain[1]);
+    *dev_chain = (struct fwc_chains){0};
+    masq_chain[0] = masq_chain[1] = (struct fwc_chains){0};
+}
+
 static struct fwcheck fw_check_idx(const struct fwidx *x, const char *device) {
     const char *dump = x->dump;
     struct fwcheck r;
@@ -331,6 +333,9 @@ static struct fwcheck fw_check_idx(const struct fwidx *x, const char *device) {
     char want[80];
     const int want_n = snprintf(want, sizeof(want), "table inet %s", nft_table());
     const size_t dev_n = strlen(device);
+    char quoted[80], oif[96];
+    snprintf(quoted, sizeof(quoted), "\"%s\"", device);
+    snprintf(oif, sizeof(oif), "oifname %s", quoted);
     size_t ii = 0;
     const char *dv = dev_n ? next_dev_chunk(dump, dump, device) : NULL;
     int dev_more = dv != NULL;   /* искать ли устройство дальше: больше не нашлось — не искать */
@@ -352,52 +357,50 @@ static struct fwcheck fw_check_idx(const struct fwidx *x, const char *device) {
             dev_more = dv != NULL;
         }
         dump_line(pos, line, sizeof(line));
-        /* Our own table mentions the device too; it proves nothing about NAT. */
+        /* Своя таблица — факт для status, но не masq зоны для следующей генерации. */
         if (!strncmp(line, "table ", 6)) {
+            finish_table(&r, &dev_chain, masq_chain);
+            chain[0] = 0;
             in_steer = !strncmp(line, want, (size_t)want_n) &&
                        (line[want_n] == ' ' || line[want_n] == '{' || line[want_n] == '\n' ||
                         line[want_n] == '\0');
             tfams = table_fams_of(line);
         }
-        if (in_steer) continue;
-
         const char *c = strstr(line, "chain ");
-        if (c) snprintf(chain, sizeof(chain), "%s", c + 6);
+        if (c) chain_token(c + 6, chain, sizeof(chain));
+        if (in_steer) {
+            if (dev_n && strstr(line, "masquerade") && strstr(line, oif)) {
+                if (!strcmp(chain, "postrouting_nat4")) r.steer4 = 1;
+                if (!strcmp(chain, "postrouting_nat6")) r.steer6 = 1;
+            }
+            continue;
+        }
 
         /* Устройство в строке — один поиск на строку: у большинства строк fw4 его нет, и
          * дальше им проверять нечего, кроме подмены в цепочке, названной устройством. */
         const int dev_here = dev_n && strstr(line, device) && names_device(line, device);
         if (dev_here) r.in_firewall = 1;
-        /* fw4 does NOT name the device on the masquerade rule: it emits
-         * `chain srcnat_warp0 { meta nfproto ipv4 masquerade comment "...warp0..." }`
-         * and matches the device on the jump into that chain. Checking only the rule
-         * line reported "no NAT" on a router whose NAT was working fine — a false
-         * alarm that sent me diagnosing the wrong thing. So the enclosing chain name
-         * counts as evidence too. */
-        /* Переход, на котором названо устройство: `oifname "warp0" jump srcnat_vpn`.
-         * Требование oif намеренное — masquerade живёт на выходе, и переход по входящему
-         * устройству (dstnat) про NAT наружу не говорит ничего. */
+        /* NAT меняет план генерации: имя зоны или комментарий не доказывают, что
+         * в неё уходит это устройство (wg0 и wg0.1 могут быть в разных зонах). */
+        char *comment = strstr(line, " comment ");
+        if (comment) *comment = 0;
+        const char *out = strstr(line, "oifname ");
+        if (!out) out = strstr(line, "oif ");
+        const char *match = out ? strchr(out, ' ') + 1 : "";
+        const char *key = strstr(match, quoted), *end = strchr(match, '}');
+        int matches = dev_n && key && (key == match || (*match == '{' && end && key < end));
         const char *j = strstr(line, "jump ");
-        if (j && dev_here && strstr(line, "oif")) {
+        if (j && matches) {
             char t[64];
             chain_token(j + 5, t, sizeof t);
             remember_chain(&dev_chain, t);
         }
         if (strstr(line, "masquerade") || strstr(line, "snat")) {
             unsigned f = rule_fams(line, tfams);
-            if (dev_here || names_device(chain, device)) {
+            if (matches) {
                 if (f & 1) r.masqueraded = 1;
-                if (f & 2) {
-                    r.masq6 = 1;
-                    /* Устройство названо именем цепочки (зона зовётся как устройство:
-                     * srcnat_wg0) — это и есть зона; названо в самом правиле — зоны нет. */
-                    if (!r.zone6[0] && !dev_here) {
-                        char t[64];
-                        chain_token(chain, t, sizeof t);
-                        zone_of_chain(t, r.zone6, sizeof(r.zone6));
-                    }
-                }
-            } else {
+                if (f & 2) r.masq6 = 1;
+            } else if (!out) {
                 char t[64];
                 chain_token(chain, t, sizeof t);
                 for (int k = 0; k < 2; k++)
@@ -405,19 +408,7 @@ static struct fwcheck fw_check_idx(const struct fwidx *x, const char *device) {
             }
         }
     }
-    for (int fam = 0; fam < 2; fam++) {
-        int *got = fam ? &r.masq6 : &r.masqueraded;
-        for (size_t i = 0; i < dev_chain.n && !*got; i++)
-            for (size_t k = 0; k < masq_chain[fam].n; k++)
-                if (!strcmp(dev_chain.v[i], masq_chain[fam].v[k])) {
-                    *got = 1;
-                    if (fam) zone_of_chain(dev_chain.v[i], r.zone6, sizeof(r.zone6));
-                    break;
-                }
-    }
-    chains_free(&dev_chain);
-    chains_free(&masq_chain[0]);
-    chains_free(&masq_chain[1]);
+    finish_table(&r, &dev_chain, masq_chain);
     return r;
 }
 
@@ -573,36 +564,20 @@ int report_mark_overlap(void) {
     return n_said;
 }
 
-/* Есть ли у клиентов IPv6 наружу: глобальный адрес IPv6 (не fe80::/10) на одном из устройств
- * раздачи. Роутер раздаёт клиентам префиксы своих адресов (odhcpd), и без такого адреса на
- * устройстве раздачи у клиентов нет IPv6 дальше своей сети — спрашивать про его подмену незачем,
- * и строка «нет masquerade IPv6» была бы постоянной ложной тревогой. Адреса — getifaddrs
- * (netlink внутри libc), без процесса: зовут diag в процессе демона и apply. */
-int lan_has_global_v6(const struct spec *sp) {
-    struct ifaddrs *ifa = NULL;
-    if (getifaddrs(&ifa) != 0) return 0;
-    int yes = 0;
-    for (struct ifaddrs *p = ifa; p && !yes; p = p->ifa_next) {
-        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET6 || !p->ifa_name) continue;
-        const struct in6_addr *a = &((const struct sockaddr_in6 *)p->ifa_addr)->sin6_addr;
-        if (IN6_IS_ADDR_LINKLOCAL(a) || IN6_IS_ADDR_LOOPBACK(a)) continue;
-        for (size_t i = 0; i < sp->lan_dev_n && !yes; i++)
-            if (!strcmp(p->ifa_name, sp->lan_dev[i])) yes = 1;
-    }
-    freeifaddrs(ifa);
-    return yes;
+struct nat6_net nat6_net_read(const struct spec *sp) {
+    struct nat6_net net = { .global = plat()->fw4 && lan_has_global_v6(sp) };
+    if (net.global) net.n = rtnl_default_names(AF_INET6, &net.uplinks);
+    return net;
 }
 
-/* Ключ ipv6, которым судить устройство (daemon.h). Проверка на QEMU-роутере 4192267: группа man
- * (члены wg0 и wg1, сейчас wg1, у wg1 `ipv6: nat`) получала «у wg1 нет masquerade IPv6» и в apply,
- * и в diag output_nat6, хотя всё, что уходит в wg1, маскирует наш postrouting_nat6: проверка брала
- * ключ группы (не записан — KIND, «подмену ставит зона»), а не владельца устройства, — та же
- * ошибка, от которой out_self_natting уже спрашивает out_for_device. Ключ, записанный у самой
- * группы, важнее: build_nat6 ставит тогда правило на её устройство.
- *
- * Владелец здесь — не только device_owner (он знает лишь устройства, которые заводит движок:
- * vless, xsteer, awg), но и член группы, чьё устройство dev: у interface-члена устройство заводит
- * netifd, и device_owner его не назовёт. Член ищется вглубь вложенных групп. */
+int nat6_uplink(const struct nat6_net *net, const char *dev) {
+    for (int i = 0; i < net->n; i++)
+        if (!strcmp(dev, net->uplinks[i])) return 1;
+    return 0;
+}
+
+/* У interface-члена устройство нередко заводит netifd, а не движок (тогда
+ * device_owner его не знает). Ищем член по устройству и во вложенных группах. */
 static const struct output *member_for_device(const struct spec *sp, const struct output *o,
                                               const char *dev, int depth) {
     const struct group_cfg *g = out_group(o);
@@ -621,64 +596,43 @@ int out_ipv6_mode_dev(const struct spec *sp, const struct output *o, const char 
     const struct output *leaf = member_for_device(sp, o, dev, 0);
     m = out_ipv6_mode(leaf);
     if (m != OUT_V6_KIND) return m;
-    return out_ipv6_mode(out_for_device(sp, leaf, dev));
+    m = out_ipv6_mode(out_for_device(sp, leaf, dev));
+    if (m != OUT_V6_KIND) return m;
+    /* У двух interface может быть одно устройство. Явное решение учитывает и build_nat. */
+    for (size_t i = 0; i < sp->out_n; i++) {
+        const struct output *a = &sp->out[i];
+        if (!out_group(a) && !strcmp(dev, a->device) && out_ipv6_mode(a) != OUT_V6_KIND)
+            return out_ipv6_mode(a);
+    }
+    return OUT_V6_KIND;
 }
 
-/* Только на платформе с fw4 (plat()->fw4) — см. конец cmd_apply. */
+int output_nat6_missing(const struct spec *sp, const struct output *o, struct fwcheck fw,
+                        const struct nat6_net *net) {
+    const struct output *leaf = out_for_device(sp, member_for_device(sp, o, o->device, 0), o->device);
+    return fw.in_firewall && !fw.masq6 && !fw.steer6 && net->global && out_route6(o) &&
+           out_route6(leaf) && !out_self_natting(leaf) && strcmp(o->device, "lo") &&
+           out_ipv6_mode_dev(sp, o, o->device) == OUT_V6_KIND && !nat6_uplink(net, o->device);
+}
+
+/* Только на платформе с fw4. */
 void report_output_deps(const struct spec *sp) {
+    struct nat6_net net = nat6_net_read(sp);
     for (size_t i = 0; i < sp->out_n; i++) {
-        if (!out_has_device(&sp->out[i])) continue;
-        struct fwcheck c = fw_check(sp->out[i].device);
+        const struct output *o = &sp->out[i];
+        if (!out_has_device(o)) continue;
+        struct fwcheck c = fw_check(o->device);
         if (!c.in_firewall)
             fprintf(stderr, LOG_W "выход %s: фаервол не знает устройства %s — "
                             "трафик, ушедший туда, не вернётся, пока оно не окажется в зоне\n",
-                    sp->out[i].name, sp->out[i].device);
-        /* Выходу vless NAT не нужен, и предупреждать о нём — значит посылать человека
-         * настраивать то, чему нечего транслировать: клиент завершает TCP у себя и
-         * соединяется с сервером обычным сокетом, поэтому адрес клиента наружу не уезжает
-         * вовсе. Предупреждение «нет masquerade» здесь было ложной тревогой, а ложная
-         * тревога дороже отсутствующей: по ней настраивают лишнее и перестают верить
-         * настоящим. Про зону предупреждать всё равно надо — без неё fw4 не пропускает
-         * транзит, и это проверено с настоящего клиента.
-         *
-         * У xsteer тот же итог по другой причине: адреса клиентов границу переходят, но
-         * переходят к хабу внутри туннеля, где транслировать их нечем. Там NAT не просто
-         * не нужен, а вреден — он скрывает, от какой пира пришёл пакет, и ломает
-         * обратный поиск по AllowedIPs. Условие поэтому одно (out_self_natting), а
-         * объяснения в diag разные: см. ветку про masquerade в cmd_diag.
-         *
-         * Спрашивается ВЛАДЕЛЕЦ устройства, а не выход, который его назвал (out_for_device):
-         * в пуле kind=interface активным может быть устройство VLESS-туннеля, и вопрос «нужен
-         * ли ему masquerade» решает то, чем устройство является, а не то, кто его перечислил.
-         * Иначе — постоянная жалоба на исправной настройке. */
-        else if (out_self_natting(out_for_device(sp, &sp->out[i], sp->out[i].device))) {
-            /* нечего проверять */
-        }
-        else if (out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device))) {
-            /* подмену IPv4 ставит само ядро (generate.c, build_nat4); IPv6 — ниже, своим вопросом */
-            if (!c.masq6 && out_route6(&sp->out[i]) &&
-                out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device) == OUT_V6_KIND &&
-                lan_has_global_v6(sp))
-                fprintf(stderr, LOG_W "output %s: у %s нет masquerade IPv6 — IPv6 клиентов уйдёт "
-                                "в туннель с их адресами, и ответ не вернётся; поставьте выходу "
-                                "ipv6: nat\n", sp->out[i].name, sp->out[i].device);
-        }
-        else {
-            if (!c.masqueraded)
-                fprintf(stderr, LOG_W "выход %s: для %s нет правила masquerade/snat — "
-                                "если этому пути нужна подмена адреса, пакеты уйдут с адресами LAN, "
-                                "и канал замолчит, хотя его счётчик растёт\n",
-                        sp->out[i].name, sp->out[i].device);
-            /* IPv6 — своим вопросом (fw_check по семействам, шаг 8 выпуска 1.10): masq6 зоны. */
-            /* У `ipv6: nat` подмену ставит сам движок, у `ipv6: routed` её не нужно вовсе. */
-            /* Ключ — устройства, а не выхода (out_ipv6_mode_dev): у группы с членом `ipv6: nat`. */
-            if (!c.masq6 && out_route6(&sp->out[i]) &&
-                out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device) == OUT_V6_KIND &&
-                lan_has_global_v6(sp))
-                fprintf(stderr, LOG_W "output %s: у %s нет masquerade IPv6 — IPv6 клиентов уйдёт "
-                                "в туннель с их адресами, и ответ не вернётся; включите masq6 у "
-                                "зоны выхода\n", sp->out[i].name, sp->out[i].device);
-        }
+                    o->name, o->device);
+        else if (!c.masqueraded && !c.steer4 && !out_self_natting(out_for_device(sp, o, o->device)))
+            fprintf(stderr, LOG_W "выход %s: для %s нет правила masquerade/snat — "
+                            "если этому пути нужна подмена адреса, пакеты уйдут с адресами LAN\n",
+                    o->name, o->device);
+        if (output_nat6_missing(sp, o, c, &net))
+            fprintf(stderr, LOG_W "выход %s: у %s нет masquerade IPv6%s\n", o->name, o->device,
+                    net.n < 0 ? " — не удалось определить аплинк IPv6 по маршрутам main" : "");
     }
+    free(net.uplinks);
 }
-

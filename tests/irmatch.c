@@ -143,10 +143,17 @@ static int ir_prio_value(const struct nft_chain *c) {
     return base + c->prio_off;
 }
 
+static struct nat_facts test_nat;
+static struct nat_facts probe_nat(const char *dev, void *ctx) {
+    (void)dev;
+    (void)ctx;
+    return test_nat;
+}
+
 static int build(struct nft_rs *rs) {
     struct err e = {0};
     nft_rs_init(rs);
-    if (nft_build(rs, &g_spec, &g_gr, &e) < 0) {
+    if (nft_build(rs, &g_spec, &g_gr, probe_nat, NULL, &e) < 0) {
         printf("дерево не построено: %s\n", e.msg);
         return -1;
     }
@@ -306,6 +313,42 @@ static void t_mixed_modern(void) {
     check("postrouting_nat4: masquerade на устройстве выхода interface", 1,
           n4 && ir_rule_find(n4, "steer-nat4:vpn") && ir_rule_has(ir_rule_find(n4, "steer-nat4:vpn"), "masquerade"));
     nft_rs_free(&rs);
+}
+
+/* Меняем только факты о сети, компилируем то же дерево. Наличие внешнего
+ * правила одного семейства не заменяет подмену другого. */
+static void t_auto_nat(void) {
+    if (load(mixed)) { check("спека для авто-NAT разобрана", 1, 0); return; }
+    struct output *o = out_by_name(&g_spec, "vpn");
+    const struct {
+        enum out_ipv6 mode;
+        struct nat_facts facts;
+        int four, six;
+        const char *label;
+    } cases[] = {
+        { OUT_V6_KIND, {0}, 1, 0, "ULA либо IPv6-аплинк: без NAT66" },
+        { OUT_V6_KIND, {.auto6=1}, 1, 1, "GUA и туннель: обе подмены" },
+        { OUT_V6_KIND, {.auto6=1,.masq4=1}, 0, 1, "masq зоны: только своё NAT66" },
+        { OUT_V6_KIND, {.auto6=1,.masq6=1}, 1, 0, "masq6 зоны: только своё NAT4" },
+        { OUT_V6_NAT, {.masq4=1,.masq6=1}, 0, 0, "зона подменяет оба семейства: без дублей" },
+        { OUT_V6_NAT, {0}, 1, 1, "явный nat даже без GUA" },
+        { OUT_V6_ROUTED, {.auto6=1}, 1, 0, "явный routed старше автоматики" },
+        { OUT_V6_OFF, {.auto6=1}, 1, 0, "явный off старше автоматики" },
+        { OUT_V6_KIND, {.auto6=1,.self_nat=1}, 0, 0, "владелец устройства с self-nat: без подмены" },
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        o->ipv6 = cases[i].mode;
+        spec_v6_resolve(&g_spec);
+        test_nat = cases[i].facts;
+        struct nft_rs rs;
+        if (build(&rs)) { check("дерево NAT построено", 1, 0); break; }
+        struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, nft_table());
+        int n4 = ir_rule_find(ir_chain_find(t, "postrouting_nat4"), "steer-nat4:vpn") != NULL;
+        int n6 = ir_rule_find(ir_chain_find(t, "postrouting_nat6"), "steer-nat6:vpn") != NULL;
+        check(cases[i].label, 10 * cases[i].four + cases[i].six, 10 * n4 + n6);
+        nft_rs_free(&rs);
+    }
+    test_nat = (struct nat_facts){0};
 }
 
 /* ---- 3. каналы на сам телефон ------------------------------------------------------------ */
@@ -680,6 +723,7 @@ int main(void) {
     t_router_basic();
     if (!plat()->local_channels) {
         t_mixed_modern();
+        t_auto_nat();
             t_balance();
         t_balance_by();
         t_router_v6();

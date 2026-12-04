@@ -32,6 +32,9 @@ enum mode {
     M_INTR_ONCE,     /* первый дамп: запись с NLM_F_DUMP_INTR, DONE 0; второй: пусто, DONE 0 */
     M_INTR_ALWAYS,   /* каждый дамп помечен NLM_F_DUMP_INTR */
 };
+/* Маршрут подставного ядра; по умолчанию прежний IPv4 default main. */
+static struct rtmsg route = { .rtm_family = AF_INET, .rtm_table = RT_TABLE_MAIN,
+                              .rtm_type = RTN_UNICAST };
 static enum mode g_mode;
 static int g_reqs;               /* сколько запросов прислано */
 static uint32_t g_seq;           /* номер последнего */
@@ -67,9 +70,7 @@ static size_t put_route(uint8_t *p, uint16_t flags) {
     }
     h->nlmsg_type = RTM_NEWROUTE;
     struct rtmsg *rt = NLMSG_DATA(h);
-    rt->rtm_family = AF_INET;
-    rt->rtm_table = RT_TABLE_MAIN;
-    rt->rtm_type = RTN_UNICAST;
+    *rt = route;
     struct rtattr *a = (struct rtattr *)((uint8_t *)rt + NLMSG_ALIGN(sizeof(*rt)));
     a->rta_type = RTA_OIF;
     a->rta_len = RTA_LENGTH(4);
@@ -187,6 +188,26 @@ int main(void) {
     check("rtnl: таблица меняется без передышки — отказ, а не смесь мгновений", -1,
           rtnl_table_has_default(RT_TABLE_MAIN));
     check("  после пяти попыток", 5, g_reqs);
+
+    /* IPv6-аплинк — unicast default в main. Фильтр по источнику netifd не мешает,
+     * соседние таблицы и IPv4 даже через то же устройство не подходят. */
+    const struct { int af, table, type, dst, src, want; } cases[] = {
+        { AF_INET6, RT_TABLE_MAIN, RTN_UNICAST, 0, 0, 1 },
+        { AF_INET6, RT_TABLE_MAIN, RTN_UNICAST, 0, 64, 1 },
+        { AF_INET, RT_TABLE_MAIN, RTN_UNICAST, 0, 0, 0 },
+        { AF_INET6, 200, RTN_UNICAST, 0, 64, 0 },
+        { AF_INET6, RT_TABLE_MAIN, RTN_UNREACHABLE, 0, 0, 0 },
+        { AF_INET6, RT_TABLE_MAIN, RTN_UNICAST, 64, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        start(M_DONE_OK);
+        route = (struct rtmsg){ .rtm_family = cases[i].af, .rtm_table = cases[i].table,
+            .rtm_type = cases[i].type, .rtm_src_len = cases[i].src, .rtm_dst_len = cases[i].dst };
+        char (*v)[IF_NAMESIZE];
+        int n = rtnl_default_names(AF_INET6, &v);
+        check("имя устройства IPv6 default", cases[i].want, n == 1 && !strcmp(v[0], "lo") ? 1 : n ? -1 : 0);
+        free(v);
+    }
 
     printf("nldonematch: %d passed, %d failed\n", pass, fail);
     return fail != 0;

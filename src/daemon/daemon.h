@@ -7,6 +7,7 @@
  * файла. */
 
 #include <stddef.h>
+#include <net/if.h>
 #include <stdio.h>
 
 struct spec;
@@ -27,7 +28,7 @@ struct groups;
  * зона, в `network` которой есть интерфейс устройства). Пусто — masq6 не найден или подмена стоит
  * правилом на самом устройстве, не в цепочке зоны. Устройство и зона называются по-разному
  * (wg0 в зоне wan), и предупреждение «у зоны wg0 включён masq6» называло бы не то, что править. */
-struct fwcheck { int in_firewall, masqueraded, masq6; char zone6[32]; };
+struct fwcheck { int in_firewall, masqueraded, masq6; int steer4, steer6; char zone6[32]; };
 
 struct fwcheck fw_check(const char *device);
 /* Каким ключом ipv6 судить IPv6 устройства dev выхода o: записанным у самого выхода, а если его
@@ -38,6 +39,13 @@ struct fwcheck fw_check(const char *device);
  * Возврат — значение enum out_ipv6 (spec.h; здесь int: заголовок спеки сюда не включается). */
 struct output;
 int out_ipv6_mode_dev(const struct spec *sp, const struct output *o, const char *dev);
+/* Один снимок LAN и IPv6 default main на проход, не на каждый выход. n < 0 —
+ * устройства аплинка неизвестны: не включать автоматический NAT66 наугад. */
+struct nat6_net { int global, n; char (*uplinks)[IF_NAMESIZE]; };
+struct nat6_net nat6_net_read(const struct spec *sp);
+int nat6_uplink(const struct nat6_net *net, const char *dev);
+int output_nat6_missing(const struct spec *sp, const struct output *o, struct fwcheck fw,
+                        const struct nat6_net *net);
 /* То же по готовому тексту набора правил в форме `nft -t list ruleset` — разбор, которым fw_check
  * судит текст от ядра (fwcheck.c); отдельно ради стенда tests/fwmatch.c (дампы с живого fw4). */
 struct fwcheck fw_check_dump(const char *dump, const char *device);

@@ -2156,74 +2156,58 @@ static void build_v6donor_set(struct nft_table *t, const struct spec *sp) {
     }
 }
 
-/* NAT66 выхода `ipv6: nat` (spec.h, enum out_ipv6). ЯВНОЕ ИСКЛЮЧЕНИЕ из «steer не трогает
- * файрвол» (шапка src/daemon/fwcheck.c; docs/contract-v1.md, §7): masquerade IPv6 на устройство
- * выхода ставит сам движок, в своей таблице и только по этому ключу — решение владельца (шаг 8
- * выпуска 1.10). Довод: у пира один адрес IPv6, клиенты LAN на ULA, и без подмены IPv6 в туннель
- * не пойдёт вовсе, а masq6 зоны fw4 — это «подменять всё IPv6 зоны», то есть настройка чужого
- * пакета, которую человек заводил бы ради одного туннеля. Своё правило — ровно на устройство
- * выхода, снимается вместе с нашей таблицей, и fw4 оно не трогает. Если masq6 у зоны тоже
- * включён — вреда нет: подмену соединения выбирает первая цепочка nat, вторая его уже не меняет.
- *
- * По устройству, а не по метке: в устройство выхода IPv6 клиентов уводит только наша метка, а
- * свой трафик роутер шлёт с адреса этого же устройства — masquerade ему ничего не меняет. Цепочка
- * nat в inet. */
-static void build_nat6(struct nft_table *t, const struct spec *sp) {
+/* Одно правило на устройство и семейство, включая безымянных членов пула v1.
+ * Группа меняет устройство без перезагрузки nft: правила строятся на её членов.
+ * Свою таблицу в masq/masq6 не засчитываем, иначе повторный apply снимал бы NAT. */
+struct nat_dev {
+    const struct output *v4, *v6;
+    int explicit6;
+};
+
+static void emit_nat(struct nft_table *t, const struct nat_dev *devs, size_t n, int fam) {
     struct nft_chain *c = NULL;
-    for (size_t i = 0; i < sp->out_n; i++) {
-        const struct output *o = &sp->out[i];
-        if (out_ipv6_mode(o) != OUT_V6_NAT || !o->device[0] || !out_route6(o)) continue;
-        if (!c) c = ir_base_chain_add(t, "postrouting_nat6", "nat", "postrouting", "srcnat", 0);
+    for (size_t i = 0; i < n; i++) {
+        const struct output *o = fam == 6 ? devs[i].v6 : devs[i].v4;
+        if (!o) continue;
+        if (!c) c = ir_base_chain_add(t, fam == 6 ? "postrouting_nat6" : "postrouting_nat4",
+                                      "nat", "postrouting", "srcnat", 0);
         struct nft_rule *r = ir_rule(c);
-        ir_rule_fam(r, 6);
+        ir_rule_fam(r, fam);
         ir_x(r, "oifname \"%s\"", o->device);
-        ir_family(r, 6);
+        ir_family(r, fam);
         ir_counter(r, 0, 0);
         ir_x(r, "masquerade");
-        ir_comment(r, "steer-nat6:%s", o->name);
+        ir_comment(r, "steer-nat%d:%s", fam, o->name[0] ? o->name : o->device);
     }
 }
 
-/* Подмена IPv4 на устройствах выходов — в СВОЕЙ таблице, как IPv6 у `ipv6: nat` (build_nat6).
- *
- * РЕШЕНИЕ ВЛАДЕЛЬЦА (2026-10-12): все устройства выходов steer лежат в одной зоне fw4 `steer_zone`
- * БЕЗ masq (её ведёт splify2), а подмену адреса ставит ядро — тем видам, которым она нужна: туннель
- * с устройством, который адреса клиентов не завершает сам (interface, awg, члены kind: warp — у WARP
- * туннель принимает пакеты только с адреса регистрации). Сами себе подмена — vless, hysteria2, прокси
- * (завершают соединения у себя) и xsteer (подмена ему вредна: хаб узнаёт пира по адресу) —
- * KC_SELF_NAT, им правила нет. Прежде masquerade ставила зона steer_iface, и смысл был тот же; две зоны
- * splify2 (с подменой и без) сведены в одну.
- *
- * Зоны fw4 ядро по-прежнему не трогает, и ЗОНА устройству нужна: политика forward зоны в fw4
- * действует только внутри зоны, а транзит в устройство вне всех зон уходит в handle_reject (стенд
- * QEMU 2026-10-12). Подмена дважды (своя зона человека с masq и это правило) не страшна: адрес
- * соединению назначает первая сработавшая цепочка nat.
- *
- * Устройства — выходов спеки и безымянных членов пула v1 (`devices`), каждое один раз. */
-static void nat4_dev(struct nft_table *t, struct nft_chain **c, const struct output *o,
-                     const char **seen, size_t *seen_n) {
-    if (!out_nat4_by_steer(o)) return;
-    for (size_t k = 0; k < *seen_n; k++)
-        if (!strcmp(seen[k], o->device)) return;
-    seen[(*seen_n)++] = o->device;
-    if (!*c) *c = ir_base_chain_add(t, "postrouting_nat4", "nat", "postrouting", "srcnat", 0);
-    struct nft_rule *r = ir_rule(*c);
-    ir_rule_fam(r, 4);
-    ir_x(r, "oifname \"%s\"", o->device);
-    ir_family(r, 4);
-    ir_counter(r, 0, 0);
-    ir_x(r, "masquerade");
-    ir_comment(r, "steer-nat4:%s", o->name[0] ? o->name : o->device);
-}
-
-static void build_nat4(struct nft_table *t, const struct spec *sp) {
-    struct nft_chain *c = NULL;
-    size_t cap = sp->out_n + sp->anon_n + 1, seen_n = 0;
-    const char **seen = calloc(cap, sizeof(*seen));
-    if (!seen) { t->rs->oom = 1; return; }
-    for (size_t i = 0; i < sp->out_n; i++) nat4_dev(t, &c, &sp->out[i], seen, &seen_n);
-    for (size_t i = 0; i < sp->anon_n; i++) nat4_dev(t, &c, &sp->anon[i], seen, &seen_n);
-    free(seen);
+static void build_nat(struct nft_table *t, const struct spec *sp, nat_probe_fn probe, void *ctx) {
+    if (!plat()->fw4) return;
+    size_t count = sp->out_n + sp->anon_n, n = 0;
+    if (!count) return;
+    struct nat_dev *devs = calloc(count, sizeof(*devs));
+    if (!devs) { t->rs->oom = 1; return; }
+    for (size_t i = 0; i < count; i++) {
+        const struct output *o = i < sp->out_n ? &sp->out[i] : &sp->anon[i - sp->out_n];
+        if (!out_nat4_by_steer(o)) continue;
+        size_t k = 0;
+        while (k < n && strcmp(devs[k].v4->device, o->device)) k++;
+        if (k == n) devs[n++].v4 = o;
+        /* Явное решение владельца устройства важнее автоматического у его псевдонима. */
+        enum out_ipv6 m = out_ipv6_mode(o);
+        if (m != OUT_V6_KIND) {
+            devs[k].explicit6 = 1;
+            devs[k].v6 = m == OUT_V6_NAT && out_route6(o) ? o : NULL;
+        } else if (!devs[k].explicit6 && !devs[k].v6 && out_route6(o)) devs[k].v6 = o;
+    }
+    for (size_t k = 0; k < n; k++) {
+        struct nat_facts fw = probe(devs[k].v4->device, ctx);
+        if (fw.masq4 || fw.self_nat) devs[k].v4 = NULL;
+        if (fw.masq6 || fw.self_nat || (!devs[k].explicit6 && !fw.auto6)) devs[k].v6 = NULL;
+    }
+    emit_nat(t, devs, n, 6);
+    emit_nat(t, devs, n, 4);
+    free(devs);
 }
 
 /* ---- TCP клиентов — к слушателю модуля (R-152) ----------------------------------------------
@@ -2316,6 +2300,7 @@ static void build_tcp_redir(struct nft_table *t, const struct spec *sp) {
 /* Дерево набора правил современной раскладки. Порядок объектов — порядок печати, и он
  * прежний до байта (снимок tests/golden/ruleset). */
 int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
+              nat_probe_fn probe, void *ctx,
               struct err *e) {
     /* Подмена порта делается по карте fake-IP (port_override_rules): у канала realip поддельных
      * адресов нет, и подмена молча не случилась бы. */
@@ -2338,8 +2323,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     build_postrouting_down(t, sp, gr);
     build_forward_v6(t, sp, gr);
     build_guard(t, sp, gr);
-    build_nat6(t, sp);
-    build_nat4(t, sp);
+    build_nat(t, sp, probe, ctx);
     /* Построители видов (kind_ops.emit): по видам, в порядке реестра, поэтому все цепочки
      * видов в тексте стоят раньше цепочки моста, в каком бы порядке выходы ни шли в спеке
      * (kind.c: kind_emit_all). */
@@ -2360,16 +2344,4 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     }
     if (rs->oom) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     return 0;
-}
-
-/* Текст набора правил этого запуска: дерево и печать. На отказе в f
- * не пишется ничего — дерево строится целиком до печати. */
-int generate(const struct spec *sp, const struct groups *gr, FILE *f, struct err *e) {
-    struct nft_rs rs;
-    nft_rs_init(&rs);
-    int rc = nft_build(&rs, sp, gr, e);
-    if (rc != 0) err_fallback(e, "compile.error");     /* отказ без своего слова — текст в подстановке 1 */
-    if (rc == 0) nft_print(&rs, f);
-    nft_rs_free(&rs);
-    return rc;
 }

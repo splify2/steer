@@ -413,9 +413,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
         }
         if (out_has_device(&sp->out[i])) {
             struct fwcheck c = fw_check(sp->out[i].device);
-            /* `nat` — подмена IPv4 есть, кем бы ни была: masq зоны fw4 или своя postrouting_nat4
-             * (out_nat4_by_steer); кем — `nat_by`, как `nat6_by` у IPv6. */
-            int nat4_ours = out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device));
+            int nat4_ours = c.steer4;
             fprintf(out, ",\"device\":\"%s\",\"up\":%s%s,\"mark\":\"0x%08x\",\"table\":%d"
                    ",\"in_firewall\":%s,\"nat\":%s",
                    sp->out[i].device, up ? "true" : "false",
@@ -423,23 +421,10 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
                    sp->out[i].mark, sp->out[i].table,
                    c.in_firewall ? "true" : "false", c.masqueraded || nat4_ours ? "true" : "false");
             if (nat4_ours || c.masqueraded) fprintf(out, ",\"nat_by\":\"%s\"", nat4_ours ? "steer" : "fw4");
-            /* С 1.10 `nat` — подмена IPv4 (masq зоны), а `nat6` — IPv6 (masq6), отдельно
-             * (fw_check по семействам, fwcheck.c): прежде одно поле засчитывало любое правило
-             * masquerade за оба. `nat6` — только у выхода, который несёт IPv6 (out_route6): у
-             * остальных IPv6 его правил отвергается, и вопрос о подмене не стоит.
-             *
-             * `nat6` — «IPv6 на устройстве подменяется», кем бы ни было: masq6 зоны fw4 или наш
-             * postrouting_nat6 (ключ `ipv6: nat` у выхода или у владельца устройства —
-             * out_ipv6_mode_dev). Прежде поле смотрело только на fw4, и у wg1 с `ipv6: nat`
-             * было `nat6: false` при работающей подмене (проверка на QEMU-роутере 4192267) —
-             * интерфейсу это читалось как поломка. Кем — отдельным полем `nat6_by` («steer» —
-             * своя цепочка, она ставится всегда, когда ключ есть; иначе «fw4»), только при
-             * `nat6: true`. */
-            /* У выхода, что завершает соединения сам (vless, hysteria2, прокси: KC_SELF_NAT), подмены нет ни по
-             * IPv4, ни по IPv6 — адреса клиентов наружу не уходят, и вопрос не стоит. */
+            /* Для группы это подмена на текущем устройстве, а не ключ группы. */
             if (out_route6(&sp->out[i]) &&
                 !out_self_natting(out_for_device(sp, &sp->out[i], sp->out[i].device))) {
-                int ours = out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device) == OUT_V6_NAT;
+                int ours = c.steer6;
                 fprintf(out, ",\"nat6\":%s", ours || c.masq6 ? "true" : "false");
                 if (ours || c.masq6) fprintf(out, ",\"nat6_by\":\"%s\"", ours ? "steer" : "fw4");
             }

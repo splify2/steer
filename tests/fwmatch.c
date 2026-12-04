@@ -35,6 +35,9 @@
 
 #include "spec.h"
 #include "daemon.h"
+#include "rtnl.h"
+#include <arpa/inet.h>
+#include <linux/if_addr.h>
 
 static const char *g_ruleset;    /* что «вернёт» nft этому вызову */
 
@@ -44,10 +47,11 @@ FILE *popen(const char *cmd, const char *mode) {
 }
 int pclose(FILE *f) { return fclose(f); }
 
-static int g_fail;
+static int g_fail, g_checks;
 static int g_kernel_n;    /* сколько проб печати от ядра прошло */
 
 static void check(const char *what, int got, int want) {
+    g_checks++;
     if (got == want) return;
     fprintf(stderr, "fwmatch: %s: получено %d, ожидалось %d\n", what, got, want);
     g_fail++;
@@ -420,7 +424,55 @@ static void kernel_part(void) {
     if (system(cmd) != 0) { /* временный каталог остался — не повод проваливать стенд */ }
 }
 
+/* Данные адресов подставляем до настоящего отбора по ifindex и flags. */
+static const char *addr6;
+static unsigned flags6;
+int __real_rtnl_addrs6(struct rtnl_addr6 **out);
+int __wrap_rtnl_addrs6(struct rtnl_addr6 **out) {
+    if (!addr6) return __real_rtnl_addrs6(out);
+    *out = calloc(1, sizeof(**out));
+    if (!*out) abort();
+    (*out)->ifindex = (int)if_nametoindex("lo");
+    (*out)->flags = flags6;
+    if (inet_pton(AF_INET6, addr6, (*out)->a) != 1) abort();
+    return 1;
+}
+
+static void auto6(void) {
+    static struct spec sp;
+    char lan[][64] = { "lo" };
+    sp.lan_dev = lan;
+    sp.lan_dev_n = 1;
+    const char *cases[] = { "fc00::1", "fd76::1", "fe80::1", "fec0::1", "::1", "2001:db8::1" };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        addr6 = cases[i];
+        check(addr6, lan_has_global_v6(&sp), i == 5);
+    }
+    flags6 = IFA_F_DEPRECATED;
+    check("префикс снят", lan_has_global_v6(&sp), 0);
+    addr6 = NULL;
+
+    char uplinks[][IF_NAMESIZE] = { "eth1" };
+    struct nat6_net net = { .global = 1, .n = 1, .uplinks = uplinks };
+    struct output o = { .kind = &kind_interface, .device = "eth1" };
+    struct fwcheck fw = { .in_firewall = 1 };
+    check("аплинк с GUA: не жаловаться", output_nat6_missing(&sp, &o, fw, &net), 0);
+    strcpy(o.device, "wg1");
+    check("нет установленного NAT66: предупредить", output_nat6_missing(&sp, &o, fw, &net), 1);
+    const char *ours = "table inet steer {\n chain postrouting_nat6 {\n"
+                       "  oifname \"wg1\" meta nfproto ipv6 counter masquerade\n }\n}\n";
+    fw = fw_check_dump(ours, "wg1");
+    check("своя цепочка: NAT66 установлен", fw.steer6, 1);
+    check("повторный apply: своя цепочка не masq6 зоны", fw.masq6, 0);
+    check("своя цепочка не доказывает зону", fw.in_firewall, 0);
+    fw.in_firewall = 1;
+    check("авто-NAT66 установлен: не жаловаться", output_nat6_missing(&sp, &o, fw, &net), 0);
+    probe6("не пропускать свой NAT из-за чужого VLAN", "table inet fw4 {\n chain srcnat {\n"
+           " oifname \"wg1.2\" masquerade comment \"wg1\"\n }\n}\n", "wg1", 0, 0);
+}
+
 int main(void) {
+    auto6();
     /* 1. Зона = имя устройства: и раньше засчитывалось, и обязано засчитываться дальше. */
     probe("зона названа как устройство", RS_ZONE_EQ_DEVICE, "warp0", 1, 1);
 
@@ -593,7 +645,6 @@ int main(void) {
         fprintf(stderr, "fwmatch: провалено проверок: %d\n", g_fail);
         return 1;
     }
-    printf("fwmatch: 18/18 проверок пройдено плюс 7 про объяснение совпадения, 4 про соседей на битах "
-           "16-23 и %d проб печати набора правил от ядра\n", g_kernel_n);
+    printf("fwmatch: проверки прошли (%d сравнений, %d проб печати от ядра)\n", g_checks, g_kernel_n);
     return 0;
 }

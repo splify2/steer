@@ -624,7 +624,7 @@ $(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c sr
 # подменяет popen на чтение из памяти — см. tests/fwmatch.c.
 $(BUILD)/fwmatch: tests/fwmatch.c $(CORE_SRC) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/fwmatch.c \
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_addrs6 -o $@ tests/fwmatch.c \
 		$(filter-out src/daemon/main.c,$(CORE_SRC))
 
 # Управление потоком HTTP/2 проверяется в памяти: h2.c общается с сетью только через

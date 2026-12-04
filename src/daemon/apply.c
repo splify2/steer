@@ -638,6 +638,33 @@ static void failopen_seed_end(void) {
     failopen_seed_buf = NULL;
 }
 
+struct nat_probe_ctx { const struct spec *sp; struct nat6_net net; };
+
+static struct nat_facts nat_probe(const char *dev, void *arg) {
+    const struct nat_probe_ctx *ctx = arg;
+    struct fwcheck fw = fw_check(dev);
+    const struct output *owner = device_owner(ctx->sp, dev);
+    return (struct nat_facts){ .masq4 = fw.masqueraded, .masq6 = fw.masq6,
+        .self_nat = owner && out_self_natting(owner),
+        .auto6 = (!owner || out_route6(owner)) && ctx->net.global && ctx->net.n >= 0 &&
+                 !nat6_uplink(&ctx->net, dev) };
+}
+
+/* Текст набора правил этого запуска: дерево и печать. На отказе в f
+ * не пишется ничего — дерево строится целиком до печати. */
+static int generate(const struct spec *sp, const struct groups *gr, FILE *f, struct err *e) {
+    struct nft_rs rs;
+    nft_rs_init(&rs);
+    struct nat_probe_ctx ctx = { .sp = sp };
+    if (plat()->fw4) ctx.net = nat6_net_read(sp);
+    int rc = nft_build(&rs, sp, gr, nat_probe, &ctx, e);
+    free(ctx.net.uplinks);
+    if (rc != 0) err_fallback(e, "compile.error");     /* отказ без своего слова — текст в подстановке 1 */
+    if (rc == 0) nft_print(&rs, f);
+    nft_rs_free(&rs);
+    return rc;
+}
+
 /* Одна транзакция: файл «добавить — удалить — новая таблица», nft -f.
  * 0 — ядро приняло; 1 — отвергло (прежняя таблица стоит, причина в журнале). */
 static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
@@ -722,6 +749,7 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
         run(check);
         return 1;
     }
+    fwcheck_reset_cache();  /* Отчёты читают применённый ruleset, не снимок генератора. */
     unlink(tmp);
     /* ЭЛЕМЕНТЫ real-ip — СРАЗУ, а не с таблицей от демона.
      *

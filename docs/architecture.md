@@ -189,7 +189,7 @@ memfd. Состояние программа пишет в `<state>/plugin/<id>/
 fw4 ядро не настраивает: оно маршрутизирует само и говорит в `diag`, чего не хватает. Исключение
 одно — подмена адреса в своей таблице: masquerade IPv4 у устройств выходов, которые адреса клиентов
 сами не завершают (`interface`, `awg`, члены WARP; цепочка `postrouting_nat4`), и masquerade IPv6 по
-ключу `ipv6: nat` у выхода (раздел 4б).
+ключу `ipv6: nat` или автоматически у туннеля при глобальном IPv6 LAN (раздел 4б).
 
 **Один разбор спеки.** Спеку читает одна функция `load_spec` (`src/model/parse.c`), а таблицу
 доменных каналов для резолвера строит код модели (`dch_build`, `src/dnsd/table.c`); имя набора
@@ -449,7 +449,7 @@ struct kind_ops {
 | `postrouting_guard` | postrouting, `filter` | пакет с меткой выхода с устройством уходит только в устройства этого выхода — или отбрасывается |
 | `postrouting_fakeguard` | postrouting, `filter` | пакет к пулу fake-IP не уходит в устройства клиентов и в mesh-VPN (`tailscale*`, `zt*`) |
 | `postrouting_nat4` | nat postrouting, `srcnat` | masquerade IPv4 на устройстве выхода, которому нужна подмена (`interface`, `awg`, члены WARP) |
-| `postrouting_nat6` | nat postrouting, `srcnat` | masquerade IPv6 у выхода с `ipv6: nat` |
+| `postrouting_nat6` | nat postrouting, `srcnat` | masquerade IPv6 по ключу `nat` или автоматически для туннеля; без дубля masq6 зоны |
 | `postrouting_down`, `input_down` | postrouting `srcnat + 10`, input `filter + 10` | счётчики скачанного трафика каналов (`input_down` — каналов на сам телефон) |
 | `plugin_<слот>`, `plugin_<id>_<слот>` | слот | правила плагинов: файлы nft и шаблоны видов (перехват моста tgws — слот `prerouting-dnat`) |
 
@@ -1173,7 +1173,8 @@ IPv6 и по TCP, и по UDP) и группа, все члены которой
   таблице IPv6 всегда лежит запасной запрет `prohibit` (`table_bh_type`, `src/daemon/failover.c`):
   ядро сразу отвечает клиенту «administratively prohibited», и клиент переходит на IPv4, а не ждёт
   таймаута; у IPv4 запрет — `blackhole`. Сторож и страж правил сверяют и возвращают оба семейства.
-  masquerade IPv6 на роутере — дело зоны fw4 (`masq6`), на телефоне его ставит ядро steer
+  На роутере уже действующий `masq6` зоны сохраняется; без него steer ставит свой NAT66 по ключу
+  `nat` либо при глобальном IPv6 LAN на устройстве туннеля, которое не служит аплинком IPv6 `main`. На телефоне подмену ставит steer
   (`ip6tables`).
 - **Проба сторожа** — по IPv4: здоровье туннеля — здоровье его транспорта и пира, у семейств оно
   общее.

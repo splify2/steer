@@ -604,7 +604,7 @@ int rtnl_default6(void) {
  * полного дампа: при повторе (rtnl_dump) устройство из прерванного прохода, которого в новом нет,
  * не должно остаться в наборе @wan_dev. Повторы имён снимаются здесь же (v4 и v6 через одно
  * устройство, несколько маршрутов). */
-struct defdev_ctx { char (*v)[IF_NAMESIZE]; size_t n, cap; int incomplete; };
+struct defdev_ctx { char (*v)[IF_NAMESIZE]; size_t n, cap; int incomplete, af; };
 
 static void defdev_put(struct defdev_ctx *c, unsigned ifindex) {
     char name[IF_NAMESIZE];
@@ -625,7 +625,7 @@ static void defdev_cb(const struct nlmsghdr *h, void *ctx) {
     struct defdev_ctx *c = ctx;
     const struct rtattr *tb[RTA_MAX + 1];
     const struct rtmsg *rt = main_path(h, tb);
-    if (!rt || rt->rtm_dst_len) return;
+    if (!rt || rt->rtm_dst_len || (c->af != AF_UNSPEC && c->af != rt->rtm_family)) return;
     /* При непрозрачном nexthop (только nhid) нельзя утверждать, что устройство не WAN. */
     if (!tb[RTA_OIF] && !tb[RTA_MULTIPATH]) c->incomplete = 1;
     if (tb[RTA_OIF]) defdev_put(c, rta_u32(tb[RTA_OIF]));
@@ -652,20 +652,27 @@ static void defdev_reset(void *ctx) {
     c->incomplete = 0;
 }
 
-int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx) {
+int rtnl_default_names(int af, char (**names)[IF_NAMESIZE]) {
+    *names = NULL;
     uint8_t buf[64];
     struct nlbuf b;
-    struct rtmsg rt;
-    memset(&rt, 0, sizeof(rt));
-    rt.rtm_family = AF_UNSPEC;
+    struct rtmsg rt = { .rtm_family = af };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof(buf), RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, &rt, sizeof(rt));
-    struct defdev_ctx c = { NULL, 0, 0, 0 };
-    int rc = rtnl_dump(buf, msg_end(&b, nh), defdev_cb, &c, defdev_reset);
-    /* Не хватило памяти — список неполон: отдать его значило бы снять из @wan_dev настоящий WAN. */
-    if (rc == 0 && !c.incomplete)
-        for (size_t i = 0; i < c.n; i++) cb(c.v[i], ctx);
-    free(c.v);
-    return rc == 0 && !c.incomplete ? 0 : -1;
+    struct defdev_ctx c = { .af = af };
+    if (rtnl_dump(buf, msg_end(&b, nh), defdev_cb, &c, defdev_reset) || c.incomplete) {
+        free(c.v);
+        return -1;
+    }
+    *names = c.v;
+    return (int)c.n;
+}
+
+int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx) {
+    char (*names)[IF_NAMESIZE];
+    int n = rtnl_default_names(AF_UNSPEC, &names);
+    for (int i = 0; i < n; i++) cb(names[i], ctx);
+    free(names);
+    return n < 0 ? -1 : 0;
 }
 
 /* Есть ли в таблице маршрут по умолчанию IPv4 любого вида (устройство, blackhole, prohibit,

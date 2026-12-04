@@ -27,6 +27,7 @@
 #define STEER_RTNL_H
 
 #include <stddef.h>
+#include <net/if.h>
 #include <netinet/in.h>
 
 /* Дамп правил IPv4 (v6 == 0) или IPv6 строками `ip -4 rule show`, текстом в куче, любой длины:
@@ -97,6 +98,8 @@ int rtnl_default6(void);
  * Набор @wan_dev плагинов (steer-api 1.2, 5.3). 0 — спросили; -1 — спросить не вышло. */
 /* Есть ли в таблице маршрут по умолчанию IPv4 любого вида: 1 — есть, 0 — нет, -1 — netlink отказал. */
 int rtnl_table_has_default(int table);
+/* Полный список по семейству, включая default from P и multipath; free вызывающему. */
+int rtnl_default_names(int af, char (**names)[IF_NAMESIZE]);
 int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx);
 
 /* Через какое устройство ядро отправит пакет к dst — `ip route get dst`, поле dev (с учётом

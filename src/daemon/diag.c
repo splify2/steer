@@ -334,7 +334,7 @@ struct lan6 { int gua, ula; int in_p; uint8_t a_in_p[16]; };
 static void lan6_note(struct lan6 *r, const struct v6pfx *p, const uint8_t *x) {
     if ((x[0] == 0xfe && (x[1] & 0xc0) == 0x80) || x[0] == 0xff) return;
     if ((x[0] & 0xfe) == 0xfc) r->ula++;
-    else r->gua++;
+    else if ((x[0] & 0xe0) == 0x20) r->gua++;
     if (p && p->len && !r->in_p && v6pfx_has(p, x)) {
         r->in_p = 1;
         memcpy(r->a_in_p, x, 16);
@@ -354,7 +354,7 @@ static struct lan6 lan6_scan(const struct spec *sp, const struct v6pfx *p) {
         for (int k = 0; k < an; k++) {
             int ours = 0;
             for (size_t i = 0; i < ni && !ours; i++) ours = av[k].ifindex == idx[i];
-            if (ours && !(av[k].flags & IFA_F_DEPRECATED)) lan6_note(&r, p, av[k].a);
+            if (ours && !(av[k].flags & (IFA_F_DEPRECATED | IFA_F_TENTATIVE | IFA_F_DADFAILED))) lan6_note(&r, p, av[k].a);
         }
         free(idx);
         free(av);
@@ -372,6 +372,10 @@ static struct lan6 lan6_scan(const struct spec *sp, const struct v6pfx *p) {
     }
     freeifaddrs(ifa);
     return r;
+}
+
+int lan_has_global_v6(const struct spec *sp) {
+    return lan6_scan(sp, NULL).gua != 0;
 }
 
 /* Глобальный адрес IPv6 на самом устройстве выхода (не fe80::). */
@@ -987,6 +991,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
 
     /* 7. Выходы: устройство, зона фаервола, NAT. То же, что в status, но с приговором —
      *    в status это поля, и какие из них важны, человек угадывал сам. */
+    struct nat6_net net6 = nat6_net_read(sp);
     for (size_t i = 0; i < sp->out_n; i++) {
         /* Вид выхода недоступен (плагин не стоит или отключён, спека не подготовлена): устройство
          * у такого выхода — лишь имя для правил on_fail, и ветки ниже сказали бы «устройства нет,
@@ -1188,8 +1193,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             }
         }
         struct fwcheck c = fw_check(sp->out[i].device);
-        /* Подмену IPv4 ставит само ядро (out_nat4_by_steer) — fw_check свою таблицу не читает. */
-        if (out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device))) c.masqueraded = 1;
+        if (c.steer4) c.masqueraded = 1;
         /* Нужен ли masquerade — свойство УСТРОЙСТВА, а не выхода, который его назвал: в пуле
          * kind=interface активным бывает устройство VLESS-туннеля или хаба xsteer, и вопрос
          * решает его владелец. Без этого исправно собранный пул получал бы вечное «нет
@@ -1229,27 +1233,13 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             diag("output", "ok", what,
                  kind_of(nat_o)->selfnat_why ? kind_of(nat_o)->selfnat_why : "");
         }
-        /* ПОДМЕНА IPv6 — ОТДЕЛЬНЫМ ВОПРОСОМ (с 1.10, шаг 8). Выход, несущий IPv6 (out_route6),
-         * отправляет в туннель IPv6 клиентов с их адресами — провайдерскими или ULA, — и ответ
-         * вернётся, только если адреса подменены (masq6 зоны) или хост их маршрутизует. Прежде
-         * строкой выше засчитывалось любое правило masquerade, в том числе одно IPv4, и о
-         * половине IPv6 diag молчал. Говорим, только когда у клиентов вообще есть IPv6 наружу
-         * (глобальный адрес на устройстве раздачи): без него вопроса нет, и строка была бы
-         * постоянной ложной тревогой. */
-        /* С ключом ipv6 (шаг 8) вопрос другой: у nat подмену ставит сам движок (своя таблица, её
-         * fw_check не читает), у routed её не нужно вовсе — хост маршрутизует префикс, а masq6
-         * зоны подменил бы адреса префикса адресом туннеля. */
-        /* Ключ — устройства, а не выхода (out_ipv6_mode_dev, fwcheck.c): у группы, чей нынешний
-         * член `ipv6: nat`, подмену на его устройство ставит движок, и «нет masquerade IPv6» там
-         * было ложной тревогой. */
         int m6 = out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device);
-        if (c.in_firewall && out_route6(&sp->out[i]) && !out_self_natting(nat_o) && !c.masq6 &&
-            m6 == OUT_V6_KIND && lan_has_global_v6(sp)) {
+        if (output_nat6_missing(sp, &sp->out[i], c, &net6)) {
             snprintf(what, sizeof(what), "выход %.40s: у %.24s нет masquerade IPv6",
                      sp->out[i].name, sp->out[i].device);
-            diag("output_nat6", "warn", what,
-                 "IPv6 клиентов уйдёт в туннель с их адресами, и ответ не вернётся — включите "
-                 "masq6 у зоны выхода");
+            diag("output_nat6", "warn", what, net6.n < 0
+                 ? "не удалось определить аплинк IPv6 по маршрутам main"
+                 : "у клиентов глобальный IPv6, но на устройстве нет действующей подмены; проверьте результат apply");
         }
         /* Называется зона fw4, в которой masq6 (fwcheck.zone6), а не устройство: wg0 бывает в зоне
          * wan, и «у зоны wg0» посылало бы искать зону, которой нет. Зону не назвать (подмена
@@ -1279,6 +1269,8 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             diag("ipv6_host", "warn", what, why6);
         }
     }
+
+    free(net6.uplinks);
 
     /* 7a. IPv6 от хоста (ipv6: routed и nat, шаг 8 выпуска 1.10): чего не хватает в настройке
      *     роутера и хоста — раздачу IPv6 ведёт человек (netifd, odhcpd), и diag называет, что именно
