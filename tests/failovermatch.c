@@ -656,6 +656,7 @@ static void strict_gate_pass(enum fo_hs health) {
     loop_free(l);
 }
 
+static char backup_cc[3]="FI";
 static void blackhole_events(void) {
     g_rules = RULES_WITH;
     for (int live = 0; live <= 1; live++) {
@@ -759,8 +760,34 @@ static void blackhole_events(void) {
         check("снятие закрепления принято", fog_select(&g_spec,&fo_store_files,"all","--auto",0,NULL,NULL,stdout),0);
         check("сохранённого закрепления больше нет",fog_manual_pick(&g_spec,&fo_store_files,group),-1);
     }
+    struct err seal_err={0};
+    if (group_seal(&g_spec,group,&seal_err)) exit(1);
+    char fi[][3] = {"FI"};
+    group->grp.ccsel.only=fi; group->grp.ccsel.only_n=1;
+    g_latency_probe=lat_probe; /* замера нет; никакой сети */
+    for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
+        group->grp.pick=pick;
+        strcpy(backup_cc,"FI");
+        failover_pass(&g_spec,&fo_store_files,0,NULL,NULL);
+        check("из двух живых выбран финский без замера задержки",fog_groups_cur(&fo_store_files,&g_spec,group),1);
+        strcpy(backup_cc,"PL");
+        failover_pass(&g_spec,&fo_store_files,0,NULL,NULL);
+        check("смена страны снимает текущего без перезапуска",fog_groups_cur(&fo_store_files,&g_spec,group),-1);
+    }
+    g_latency_probe=NULL;
+    group->grp.ccsel.only=NULL; group->grp.ccsel.only_n=0;
 }
 
+struct output *out_by_name(const struct spec *sp,const char *name) {
+    for (size_t i=0;i<sp->out_n;i++) if (!strcmp(sp->out[i].name,name)) return &sp->out[i];
+    return NULL;
+}
+static char measured[3]="DE";
+int exitwatch_sample(const struct output *o,struct exit_sample *s) {
+    const char *cc = !strcmp(o->name,"de") ? measured : !strcmp(o->name,"wg") ? "PL" : !strcmp(o->name,"backup") ? backup_cc : NULL;
+    if (!cc) return 0;
+    *s=(struct exit_sample){.ip="192.0.2.1",.at=1}; strcpy(s->cc,cc); return 1;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "rule-fault")) {
         setenv("STEER_RULE_PREF", "100", 1);
@@ -1775,7 +1802,7 @@ int main(int argc, char **argv) {
         struct { const char *tag, *out, *body; } F[] = {
             { "vless", "nl", "\"node_cc\":\"NL\"" },                        /* только заявленная */
             { "vless", "ru", "\"node_cc\":\"NL\",\"geo_cc\":\"RU\"" },      /* выход виден из другой страны */
-            { "hysteria2", "de", "\"node_cc\":\"DE\"" },
+            { "hysteria2", "de", "\"node_cc\":\"PL\"" },
             { "proxy", "nf", "\"up\":true" },                               /* страны у узла нет */
         };
         for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
@@ -1801,27 +1828,39 @@ int main(int argc, char **argv) {
         memset(&go, 0, sizeof(go));
         go.kind = OUT_GROUP;
         group_cfg_init(&go.grp);
-        char cc[3];
-        check("страна члена: заявленная по имени узла", fog_member_cc(&m[0], cc) && !strcmp(cc, "NL"), 1);
-        check("страна члена: фактическая важнее заявленной", fog_member_cc(&m[1], cc) && !strcmp(cc, "RU"), 1);
-        check("страна члена: у hysteria2 тот же ключ", fog_member_cc(&m[2], cc) && !strcmp(cc, "DE"), 1);
-        check("страна члена: у узла страны нет — нет", fog_member_cc(&m[3], cc), 0);
-        check("страна члена: файла нет — нет", fog_member_cc(&m[4], cc), 0);
+        struct spec cs={.out=m,.out_n=5};
+        struct exit_view *v=exit_views(&cs);
+        const char *source;
+        check("страна из имени", !strcmp(exit_country(v,&source),"NL") && !strcmp(source,"node"),1);
+        check("замер важнее флага", !strcmp(exit_country(v+1,&source),"RU") && !strcmp(source,"exit"),1);
+        check("замер устройства", !strcmp(exit_country(v+2,&source),"DE") && !strcmp(source,"exit"),1);
         int all = 1;
-        for (int i = 0; i < 5; i++) all &= fog_cc_allowed(&go, &m[i]);
+        for (int i = 0; i < 5; i++) all &= fog_cc_allowed(&go, v+i);
         check("без only и exclude группа берёт всех", all, 1);
         char only[2][3] = { "NL", "DE" }, ex[1][3] = { "RU" };
         go.grp.ccsel.only = only;
         go.grp.ccsel.only_n = 2;
         check("only [NL, DE]: берутся nl, de; ru (фактически RU), без страны и без файла — нет",
-              fog_cc_allowed(&go, &m[0]) && !fog_cc_allowed(&go, &m[1]) && fog_cc_allowed(&go, &m[2]) &&
-              !fog_cc_allowed(&go, &m[3]) && !fog_cc_allowed(&go, &m[4]), 1);
+              fog_cc_allowed(&go, v+0) && !fog_cc_allowed(&go, v+1) && fog_cc_allowed(&go, v+2) &&
+              !fog_cc_allowed(&go, v+3) && !fog_cc_allowed(&go, v+4), 1);
         go.grp.ccsel.only_n = 0;
         go.grp.ccsel.cc = ex;
         go.grp.ccsel.cc_n = 1;
         check("exclude [RU]: нет только ru; без страны и без файла — берутся",
-              fog_cc_allowed(&go, &m[0]) && !fog_cc_allowed(&go, &m[1]) && fog_cc_allowed(&go, &m[2]) &&
-              fog_cc_allowed(&go, &m[3]) && fog_cc_allowed(&go, &m[4]), 1);
+              fog_cc_allowed(&go, v+0) && !fog_cc_allowed(&go, v+1) && fog_cc_allowed(&go, v+2) &&
+              fog_cc_allowed(&go, v+3) && fog_cc_allowed(&go, v+4), 1);
+        exit_views_free(v,5);
+        strcpy(measured,"RU");
+        v=exit_views(&cs);
+        check("смена выхода без перезапуска",fog_cc_allowed(&go,v+2),0);
+        /* Развёрнутая WARP-группа: есть две страны, но родителю нужна выбранная. */
+        unsigned kids[]={0,1}; unsigned char alive[]={1,1};
+        m[4].kind=OUT_GROUP; m[4].owner_plugin="warpbox"; group_cfg_init(&m[4].grp);
+        m[4].grp.members=kids; m[4].grp.members_n=2; m[4].grp.alive=alive; m[4].grp.cur=1;
+        check("WARP: страна выбранного, а не первого члена",exit_leaf(&cs,v,m+4,NULL)==v+1,1);
+        alive[1]=0;
+        check("WARP: не использовать страну умершего члена",exit_leaf(&cs,v,m+4,NULL)==NULL,1);
+        exit_views_free(v,5);
         char pth[200];
         const char *rm[] = { "vless-nl", "vless-ru", "hy2-de", "proxy-nf", NULL };
         for (int i = 0; rm[i]; i++) { snprintf(pth, sizeof(pth), "%s/%s", d, rm[i]); unlink(pth); }

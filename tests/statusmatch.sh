@@ -98,7 +98,7 @@ version: 2
 outputs:
   loc: {kind: tunnel, protocol: vless, subscription: ./sub.txt, device: lo}
   g: {kind: group, members: [loc]}
-  outer: {kind: group, members: [g]}
+  outer: {kind: group, members: [g], only: DE}
   cf: {kind: warp, count: 2}
 EOF
 mkdir -p "$tmp/state/plugin/warpbox"
@@ -111,6 +111,7 @@ o=json.load(sys.stdin)["outputs"]
 assert o["outer"]["exit_ip"] == o["loc"]["exit_ip"] == "203.0.113.1"
 assert [(r["member"],r["node"]) for r in o["outer"]["exits"]] == [("g","первый"),("g","другой")]
 assert o["cf.1"]["exits"] == [{"node":"cf.1","ip":"198.51.100.1","cc":"FR","at":80}]
+assert o["outer"]["group"]["countries"]["sources"] == {"g":"exit"}
 assert o["cf.2"]["exits"] == [] and "exit_ip" not in o["cf.2"]'
 check "условия выбора IP группы и членов WARP" 0 "$?"
 printf '{"pid":999999999,"active":[]}\n' > "$tmp/state/plugin/vless/loc.status.json"

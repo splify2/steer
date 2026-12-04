@@ -528,7 +528,7 @@ $(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KI
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в
 # ядро или в сеть, стенд подменяет швами failover_int.h.
 FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
-                     src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/urltest.c src/lib/nftvmap.c \
+                     src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/exitview.c src/daemon/urltest.c src/lib/nftvmap.c \
                      src/daemon/folat.c
 $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h \
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \

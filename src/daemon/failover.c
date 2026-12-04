@@ -1814,6 +1814,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
     size_t *ord = malloc((sp->out_n ? sp->out_n : 1) * sizeof(*ord));
     if (!ord) return;
     size_t on = fog_order(sp, ord);
+    struct exit_view *views = exit_country_views(sp);
     for (size_t oi = 0; oi < on; oi++) {
         struct output *o = &sp->out[ord[oi]];
         if (!out_has_device(o)) continue;
@@ -1840,7 +1841,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
              * тридцатью двумя членами. */
             unsigned char *alive = g->alive;
             for (size_t k = 0; k < mn; k++)
-                alive[k] = !M(k)->failed && device_present(M(k)->device) && fog_cc_allowed(o, M(k));
+                alive[k] = !M(k)->failed && device_present(M(k)->device) && fog_cc_allowed(o, exit_leaf(sp,views,M(k),NULL));
             /* Несущий член — как у прохода: по записи groups, пока группа не в отказе; записи
              * groups нет — по устройству из active. */
             int cur = -1;
@@ -1870,6 +1871,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
         if (pick) snprintf(o->device, sizeof(o->device), "%s", pick);
 #undef M
     }
+    exit_views_free(views,sp->out_n);
     free(ord);
 }
 
@@ -2211,6 +2213,7 @@ struct fo_run {
     int named;
     int pk;
     unsigned char *galive;            /* по байту на члена: 1 — жив (раньше маска в 32 бита) */
+    struct exit_view *views;
     int *grp_cur;
     unsigned char **grp_alive;        /* по выходу — свои байты по числу членов (или NULL) */
     fo_traffic_fn traffic;            /* трафик через группу — idle_timeout (fostate.h); NULL — нет */
@@ -2435,8 +2438,7 @@ static int hp_start(struct fo_run *r, int kind, const struct output *o, const ch
  * второй пробы того же устройства из-за группы нет. У пула v1 и выхода-одиночки — проба. */
 static int cand_health(struct fo_run *r, size_t k) {
     if (r->named) {
-        size_t m = spec_out_idx(r->sp, r->cand[k]);
-        r->res = m != (size_t)-1 && r->alive[m] == ALIVE_YES;
+        r->res = r->galive[k];
         return 0;
     }
     return hp_start(r, HP_HEALTH, r->o, r->cand[k]->device);
@@ -2591,6 +2593,7 @@ static void run_kick(struct loop *l, struct loop_timer *t, void *arg) {
 static void run_free_arrays(struct fo_run *r) {
     if (r->grp_alive)
         for (size_t i = 0; i < r->n_out; i++) free(r->grp_alive[i]);
+    exit_views_free(r->views,r->n_out);
     free(r->grp_alive);
     free(r->active); free(r->alive); free(r->failed); free(r->ord); free(r->grp_cur);
     free(r->path_error); free(r->cand); free(r->ms); free(r->ms4); free(r->ms6); free(r->galive);
@@ -3063,6 +3066,8 @@ static void fo_step(struct fo_run *r) {
              * Та же зависимость — у группы v2 от её членов (и у вложенной группы от её членов):
              * группа судит по их приговорам в этом же проходе, поэтому идёт после них (fog_order;
              * для спеки без таких групп порядок тот же, что по одной глубине over). */
+            exit_views_free(r->views,r->n_out);
+            r->views = exit_country_views(sp);
             r->ord_n = fog_order(sp, r->ord);
             for (size_t i = 0; i < r->n_out; i++) {
                 r->grp_cur[i] = -1;
@@ -3101,6 +3106,12 @@ static void fo_step(struct fo_run *r) {
             r->pk = -1;
             memset(r->galive, 0, r->maxm);
             if (r->named) {
+                /* Та же маска для первого живого, замеров, гистерезиса и закрепления. */
+                for (size_t k = 0; k < r->cand_n; k++) {
+                    size_t m = spec_out_idx(sp,r->cand[k]);
+                    r->galive[k] = m < sp->out_n && r->alive[m] == ALIVE_YES &&
+                        fog_cc_allowed(o,exit_leaf(sp,r->views,r->cand[k],r->grp_cur));
+                }
                 int gc = fog_groups_cur(r->st, sp, o);
                 if (gc >= 0 && strcmp(r->active[r->i].dev, "-") != 0) r->cur = gc;
             }
@@ -3165,12 +3176,6 @@ static void fo_step(struct fo_run *r) {
              * из таких берётся самый предпочтительный. Иначе включение режима означало бы
              * «мой список больше ничего не значит». */
             const struct group_cfg *g = out_group(o);
-            /* Группа v2: живые члены — все сразу, без проб (приговоры их проходов уже есть). */
-            for (size_t k = 0; r->named && k < r->cand_n; k++) {
-                size_t m = spec_out_idx(sp, r->cand[k]);
-                if (m != (size_t)-1 && r->alive[m] == ALIVE_YES && fog_cc_allowed(o, r->cand[k]))
-                    r->galive[k] = 1;
-            }
             /* manual — член, выбранный человеком (select), или default. Не отвечает — отказ группы
              * с её on_fail: переключиться на другого значило бы решить за человека.
              * balance — соединения раздаёт ядро по карте живых членов (fog_balance_sync в
@@ -3453,7 +3458,7 @@ static void fo_step(struct fo_run *r) {
             if (r->named && !r->chosen && r->cur >= 0 && (size_t)r->cur < r->cand_n) {
                 size_t m = spec_out_idx(sp, r->cand[r->cur]);
                 const struct group_cfg *g = out_group(o);
-                if (m != (size_t)-1 && r->alive[m] == ALIVE_HELD && fog_cc_allowed(o, r->cand[r->cur]) &&
+                if (m != (size_t)-1 && r->alive[m] == ALIVE_HELD && fog_cc_allowed(o, exit_leaf(sp,r->views,r->cand[r->cur],r->grp_cur)) &&
                     (!g || g->pick != PICK_MANUAL || fog_manual_pick(sp, r->st, o) == r->cur)) {
                     r->chosen = r->cand[r->cur]->device;
                     r->pk = r->cur;

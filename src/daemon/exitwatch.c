@@ -61,10 +61,10 @@ static void *worker(void *unused) {
     return NULL;
 }
 static int device_path(const struct output *o, const struct ifaddrs *ifa, struct path *p) {
-    if (o->failed || (out_group(o) && !out_group(o)->shown) || o->owner_plugin) return 0; /* WARP уже измерил свои устройства */
+    if (o->failed || (out_group(o) && !out_group(o)->shown) || out_owned_by(o,"warpbox",NULL)) return 0; /* WARP уже измерил свои устройства */
     const char *kind=out_kind_name(o);
     int iface=!strcmp(kind,"interface"), direct=!strcmp(kind,"direct");
-    if (!direct && !iface && strcmp(kind,"awg") && strcmp(kind,"xsteer")) return 0;
+    if (!direct && !iface && strcmp(kind,"awg") && strcmp(kind,"xsteer") && strcmp(kind,"plugin-device")) return 0;
     snprintf(p->name,sizeof p->name,"%s",o->name);
     p->mark=direct ? plat()->self_mark : o->mark;
     if (direct) { p->v4=p->v6=1; return 1; }

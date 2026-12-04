@@ -117,6 +117,7 @@ cc_defaults {
         "src/daemon/state.c",
         "src/daemon/watchd.c",
         "src/daemon/exitwatch.c",
+        "src/daemon/exitview.c",
         "src/daemon/recon.c",
         "src/daemon/rulewd.c",
         "src/daemon/foprobe.c",
