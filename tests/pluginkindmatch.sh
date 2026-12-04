@@ -379,6 +379,19 @@ spec xp2 '  x1: { kind: xp, count: 2 }
   d:  { kind: direct }'
 dry xp2 > /dev/null
 check "новый выход меняет вход хуков (перечень выходов) — запущены все три" "check expand pre" "$(tr '\n' ' ' < "$tmp/hooklog" | sed 's/ $//')"
+# Подготовка развернула warp, но строгий разбор должен отказать на следующем выходе.
+spec warp-tg '  warp: { kind: xp }
+  telegram: { kind: tgws }'
+out="$(STEER_ERR_JSON=1 dry warp-tg)"; rc=$?
+check "подготовленная спека: строгий отказ" 2 "$rc"
+has "  причина и строка относятся к telegram" "$out" 'warp-tg.yaml:4:21: outputs.telegram: нужен плагин tgws — поставить'
+has "  машинный ответ сохраняет причину" "$out" '"code":"spec.key_rejected"'
+hasnt "  развёрнутый warp не назван неподготовленным" "$out" 'spec.not_prepared'
+# Если хуки поменяли сам вид, код отказа на том же выходе может совпасть, а причина — нет.
+# Проверяем на снимке той же подготовки, не запуская хуки повторно.
+prepared=$(grep -l '"warp.1"' "$ETC/cache/prepared/"*.json | grep -v '\.report\.json$')
+sed -i 's/"kind":"tgws"/"kind":"tunnel","protocol":"vless"/' "$prepared"
+has "другой отказ исходной спеки не подменяет подготовленный" "$(dry warp-tg)" 'outputs.telegram: нужен плагин vless — поставить'
 # отказ check
 spec xp9 '  x1: { kind: xp, count: 9 }'
 out="$(dry xp9)"

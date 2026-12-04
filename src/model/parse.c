@@ -736,6 +736,20 @@ int spec_source_json(FILE *f, const char *path, struct spec *scratch, struct err
     return rc;
 }
 
+/* Текст после префикса ynode «файл:строка:столбец: ». Имя пропускаем целиком:
+ * в нём самом возможны двоеточия. У отказа без места нечего переносить. */
+static const char *located_reason(const struct err *e, const char *name) {
+    size_t n = strlen(name);
+    if (strncmp(e->msg, name, n) || e->msg[n] != ':') return NULL;
+    const char *p = e->msg + n + 1;
+    for (int i = 0; i < 2; i++) {
+        size_t digits = strspn(p, "0123456789");
+        if (!digits || p[digits] != ':') return NULL;
+        p += digits + 1;
+    }
+    return *p == ' ' && p[1] ? p + 1 : NULL;
+}
+
 int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
     /* Спека — значение (правило 6): экземпляр обнуляется здесь, а не оставляется на
      * совести вызывающего, и получает те же умолчания, что раньше стояли инициализаторами
@@ -760,19 +774,23 @@ int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
         if (pr > 0) {
             /* Отказ по подготовленной спеке называл бы место в ней, а не в спеке человека (её ключ —
              * байты спеки, а не платформа: подготовленная телефоном спека с uid на роутере не
-             * годится). Поэтому при отказе отвечает разбор спеки человека, если отказывает и он. */
+             * годится). Уточняем только место ТОГО ЖЕ отказа в спеке человека. */
             s->prepared = 1;
             memcpy(s->prepared_key, key, sizeof(key));
             int rc = load_text(pt, pn, path, s, e);
             free(pt);
             if (rc == 0) { free(buf); return 0; }
-            struct err he;
-            memset(&he, 0, sizeof(he));
-            if (spec_defaults(s) != 0) { free(buf); return err_set(e, "%s", "недостаточно памяти для спеки"); }
-            s->load_flags = flags;
-            int hr = load_text(buf, n, path, s, &he);
+            const char *name = strcmp(path, "-") ? path : "stdin";
+            const char *reason = located_reason(e, name);
+            if (reason && spec_defaults(s) == 0) {
+                struct err he = {0};
+                s->load_flags = flags | LOAD_HUMAN;
+                if (load_text(buf, n, path, s, &he) != 0 && !strcmp(he.code, e->code)) {
+                    const char *human = located_reason(&he, name);
+                    if (human && !strcmp(reason, human)) *e = he;
+                }
+            }
             free(buf);
-            if (hr != 0) *e = he;
             return -1;
         }
     }
