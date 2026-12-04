@@ -172,6 +172,7 @@ build/xudpprobe
 build/trdialmatch
 build/warpmatch
 build/warpcontrol
+build/warpstate
 build/urltlsmatch
 build/abihost
 build/abihost-static

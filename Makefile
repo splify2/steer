@@ -1183,9 +1183,12 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 $(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
+$(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
+warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpstate $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
 	$(BUILD)/warpmatch
-	python3 tests/warpcontrol.py $(BUILD)/warpcontrol
+	python3 tests/warpcontrol.py $(BUILD)/warpcontrol $(BUILD)/warpstate
 	python3 -B tests/warpbroker.py $(BUILD)
 test: warp-control-test
 

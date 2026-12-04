@@ -50,6 +50,7 @@
 #include "wbhttps.h"
 #include "wbmq.h"
 #include "wbns.h"
+#include "wbowner.h"
 #include "wbping.h"
 #include "wbpolicy.h"
 #include "wbreg.h"
@@ -79,12 +80,17 @@
 static volatile sig_atomic_t g_stop;
 static void on_term(int sig) { (void)sig; g_stop = 1; }
 
-static void nap(int s) {
+static void nap_until(int s, _Atomic int *wake) {
     for (int i = 0; i < s * 4 && !g_stop; i++) {
+        if (wake && atomic_exchange(wake, 0)) break;
         struct timespec t = { 0, 250000000L };
         nanosleep(&t, NULL);
     }
 }
+
+void wb_wait_check(struct wb *w) { nap_until(WB_CHECK_S, &w->wake_check); }
+
+static void nap(int s) { nap_until(s, NULL); }
 
 static int mkdir_p(const char *d, mode_t m) {
     char b[512];
@@ -93,79 +99,6 @@ static int mkdir_p(const char *d, mode_t m) {
         if (*p == '/') { *p = '\0'; mkdir(b, 0755); *p = '/'; }
     return mkdir(b, m) == 0 || errno == EEXIST ? 0 : -1;
 }
-
-struct member {
-    char name[32], device[32], over[32];
-    uint32_t sock_mark;         /* метка сокетов туннеля члена (подложка или «мимо каналов») */
-    pthread_mutex_t live;
-    int probe_safe, trace_used;
-    _Atomic int recovery;
-    long long pin_since, retry_at;
-    int streak;
-    char paused[32];
-    char stem[48];
-    int sock_req;               /* при подложке метка обязательна */
-    char reg_path[600], conf_path[600];
-    struct wb_reg reg;
-    uint64_t generation;
-    int have_reg;
-    char ip[48];
-    unsigned port;
-    char colo[4], seen[3];
-    _Atomic int ok;             /* последний проход: жив */
-    int fails;                  /* проходов подряд без жизни */
-    int replaced;               /* замен подряд без успеха */
-    int pt_saved;               /* колония и страна точки записаны в .pt */
-    int awg;                    /* член awg (transport: awg); иначе MASQUE */
-    const struct wb *owner;
-    unsigned long long mq_generation;
-    int strict, had_device;
-    struct {
-        pthread_mutex_t mu;
-        pthread_t thread;
-        unsigned epoch;
-        int started, enabled, verdict;
-        unsigned ifindex;
-        time_t sampled;
-        struct wb_pt point;
-    } geo;
-    struct wb_pt observed;
-    time_t observed_at, last_probe;
-    int verdict;                /* -1 неизвестно, 0 запрещено, 1 допущено */
-    int said;                   /* последний приговор демону (member): 1, 0, -1; 2 — ещё не говорили */
-    char bad_ip[48];            /* точка, которую только что сняли: в подбор не берётся WB_BAD_S */
-    unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
-    struct wb_mq *mq;           /* туннель MASQUE (transport: masque) */
-    long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
-    time_t bad_until;
-    const char *reg_error;
-    time_t reg_retry;
-};
-
-struct wb {
-    const struct pk_out *po;    /* {conf} развёрнутой группы */
-    char (*cc)[3], (*xcc)[3];   /* countries, exclude_countries */
-    size_t cc_n, xcc_n;
-    int tol_ms, interval_s;     /* tolerance, interval (-1 / 0 — не заданы) */
-    struct member *m;
-    size_t n;
-    struct member scan;         /* своя регистрация замера awg: точки мерятся не ключом живого туннеля */
-    time_t opt_at;              /* следующий замер «самой быстрой точки» */
-    int ns;
-    int obfs;
-    FILE *snapshot;
-    pthread_mutex_t mutation;
-    struct wb_candidates candidates;
-    pthread_mutex_t counters;
-    int optimization, repair_off, scheduled, fix_bad;
-    struct wf_policy policy;
-    struct wf_disk fix;
-    int mq;                     /* transport: masque */
-    int mask;
-    char i1[8192];
-    char etc[512], st[512];
-    char (*xcc_def)[3];
-};
 
 static void mask_load(struct wb *w) {
     char p[600];
@@ -759,7 +692,6 @@ static int opt_better(int a_loss, int a_rtt, int b_loss, int b_rtt, int tol) {
  * не работает (нет — работает), members — по туннелю: out, ip, port, colo (колония Cloudflare), seen
  * (страна, которую видят сайты), ok (последний проход сторожа). Неизвестное — без поля. Файл и событие
  * state — только когда что-то изменилось. */
-static char *g_state_last;
 
 static void nullable_str(FILE *f, const char *s) {
     if (s && *s)
@@ -808,7 +740,78 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     fputc('}', f);
     pthread_mutex_unlock(&w->counters);
 }
-static void state_write(struct wb *w, const char *why) {
+/* Вызывается с live; fix хранится отдельно и может меняться даже во время подбора. */
+static int write_live_json(FILE *f, struct wb *w, size_t i) {
+    struct member *m = w->m + i;
+    if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
+    if (m->pin_since)
+        fprintf(f, ",\"pin_since\":%lld", m->pin_since);
+    if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
+    if (m->seen[0]) { fputs(",\"seen\":", f); jsonw_str(f, m->seen); }
+    struct wb_mq_stats mq;
+    wb_mq_stats(m->mq, &mq);
+    int current = !w->mq || (mq.connected_ms && mq.generation == m->mq_generation);
+    if (m->strict) {
+        pthread_mutex_lock(&m->geo.mu);
+        m->observed = m->geo.point;
+        m->observed_at = m->geo.sampled;
+        m->verdict = m->geo.verdict;
+        current = m->geo.enabled && (!w->mq || mq.connected_ms) && m->geo.ifindex &&
+                  m->geo.ifindex == if_nametoindex(m->device);
+        pthread_mutex_unlock(&m->geo.mu);
+    }
+    int observed = current && m->observed_at;
+    time_t now = time(NULL);
+    int fresh = observed && now >= m->observed_at && now - m->observed_at < 180;
+    int ok = !m->recovery && current && (m->strict ? fresh && m->verdict == 1 : m->ok);
+    fprintf(f, ",\"member\":%zu,\"device\":", i + 1);
+    jsonw_str(f, m->device);
+    fprintf(f, ",\"ok\":%s,\"health\":", ok ? "true" : "false");
+    jsonw_str(f, ok                                         ? "healthy"
+                 : !m->last_probe                           ? "unknown"
+                 : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
+                                                            : "down");
+    fputs(",\"reason\":", f);
+    nullable_str(f, ok ? NULL : m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL);
+    fputs(",\"geo\":{\"colo\":", f);
+    nullable_str(f, observed ? m->observed.colo : NULL);
+    fputs(",\"ip\":", f); nullable_str(f,observed ? m->observed.exit_ip : NULL);
+    fputs(",\"colo_country\":", f);
+    nullable_str(f, observed ? m->observed.cc : NULL);
+    fputs(",\"seen_country\":", f);
+    nullable_str(f, observed ? m->observed.seen : NULL);
+    fputs(",\"city\":", f);
+    nullable_str(f, observed ? m->observed.city : NULL);
+    fprintf(f, ",\"warp\":%s,\"observed_at\":",
+            observed && m->observed.warp_known ? (m->observed.warp ? "true" : "false") : "null");
+    nullable_num(f, observed, m->observed_at);
+    fprintf(f, ",\"verdict\":\"%s\"}",
+            !m->strict                 ? "not_enforced"
+            : !fresh || m->verdict < 0 ? "unknown"
+            : m->verdict               ? "allowed"
+                                       : "rejected");
+    fputs(",\"generation\":", f);
+    nullable_num(f, w->mq ? mq.generation != 0 : m->have_reg && m->ip[0], w->mq ? mq.generation : m->generation);
+    fputs(",\"metrics\":{\"handshake_age_s\":", f);
+    int64_t hs = 0;
+    uint64_t rx = 0, tx = 0;
+    int known = w->mq ? mq.generation != 0 : awg_scan_stat(m->device, -1, &hs, &rx, &tx) == 0;
+    nullable_num(f, hs > 0, now > hs ? now - hs : 0);
+    fputs(",\"connect_age_s\":", f);
+    struct timespec mt;
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    nullable_num(f, w->mq && mq.connected_ms, (mt.tv_sec * 1000LL + mt.tv_nsec / 1000000 - mq.connected_ms) / 1000);
+    fputs(",\"last_probe_at\":", f);
+    nullable_num(f, m->last_probe != 0, m->last_probe);
+    if (known)
+        fprintf(f, ",\"rx_bytes\":\"%llu\",\"tx_bytes\":\"%llu\"", (unsigned long long)(w->mq ? mq.rx : rx),
+                (unsigned long long)(w->mq ? mq.tx : tx));
+    else
+        fputs(",\"rx_bytes\":null,\"tx_bytes\":null", f);
+    fputc('}', f); /* metrics */
+    return ok;
+}
+void wb_state_write(struct wb *w, const char *why) {
     char *buf = NULL;
     size_t bn = 0;
     FILE *f = open_memstream(&buf, &bn);
@@ -822,73 +825,34 @@ static void state_write(struct wb *w, const char *why) {
         fprintf(f, "%s{\"out\":", i ? "," : "");
         jsonw_str(f, m->name);
         fix_json(f, w, i);
-        if(pthread_mutex_trylock(&m->live)){fprintf(f,",\"member\":%zu,\"device\":",i+1);jsonw_str(f,m->device);fputs(",\"ok\":false,\"health\":\"connecting\"}",f);continue;}
-        if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
-        if (m->pin_since)
-            fprintf(f, ",\"pin_since\":%lld", m->pin_since);
-        if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
-        if (m->seen[0]) { fputs(",\"seen\":", f); jsonw_str(f, m->seen); }
-        struct wb_mq_stats mq;
-        wb_mq_stats(m->mq, &mq);
-        int current = !w->mq || (mq.connected_ms && mq.generation == m->mq_generation);
-        if (m->strict) {
-            pthread_mutex_lock(&m->geo.mu);
-            m->observed = m->geo.point;
-            m->observed_at = m->geo.sampled;
-            m->verdict = m->geo.verdict;
-            current = m->geo.enabled && (!w->mq || mq.connected_ms) && m->geo.ifindex &&
-                      m->geo.ifindex == if_nametoindex(m->device);
-            pthread_mutex_unlock(&m->geo.mu);
+        if (!pthread_mutex_trylock(&m->live)) {
+            char *fragment = NULL;
+            size_t len = 0;
+            FILE *live = open_memstream(&fragment, &len);
+            if (live) {
+                int ok = write_live_json(live, w, i);
+                int bad = ferror(live);
+                if (!fclose(live) && !bad) {
+                    free(m->live_json);
+                    m->live_json = fragment;
+                    m->live_ok = ok;
+                } else free(fragment);
+            }
+            pthread_mutex_unlock(&m->live);
+            if (!m->live_json) { /* Ошибка записи — не свидетельство, что туннель поднимается. */
+                fclose(f);
+                free(buf);
+                return;
+            }
         }
-        int observed = current && m->observed_at;
-        time_t now = time(NULL);
-        int fresh = observed && now >= m->observed_at && now - m->observed_at < 180;
-        int ok = !m->recovery && current && (m->strict ? fresh && m->verdict == 1 : m->ok);
-        fprintf(f, ",\"member\":%zu,\"device\":", i + 1);
-        jsonw_str(f, m->device);
-        fprintf(f, ",\"ok\":%s,\"health\":", ok ? "true" : "false");
-        jsonw_str(f, ok                                         ? "healthy"
-                     : !m->last_probe                           ? "unknown"
-                     : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
-                                                                : "down");
-        fputs(",\"reason\":", f);
-        nullable_str(f, ok ? NULL : m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL);
-        fputs(",\"geo\":{\"colo\":", f);
-        nullable_str(f, observed ? m->observed.colo : NULL);
-        fputs(",\"ip\":", f); nullable_str(f,observed ? m->observed.exit_ip : NULL);
-        fputs(",\"colo_country\":", f);
-        nullable_str(f, observed ? m->observed.cc : NULL);
-        fputs(",\"seen_country\":", f);
-        nullable_str(f, observed ? m->observed.seen : NULL);
-        fputs(",\"city\":", f);
-        nullable_str(f, observed ? m->observed.city : NULL);
-        fprintf(f, ",\"warp\":%s,\"observed_at\":",
-                observed && m->observed.warp_known ? (m->observed.warp ? "true" : "false") : "null");
-        nullable_num(f, observed, m->observed_at);
-        fprintf(f, ",\"verdict\":\"%s\"}",
-                !m->strict                 ? "not_enforced"
-                : !fresh || m->verdict < 0 ? "unknown"
-                : m->verdict               ? "allowed"
-                                           : "rejected");
-        fputs(",\"generation\":", f);
-        nullable_num(f, w->mq ? mq.generation != 0 : m->have_reg && m->ip[0], w->mq ? mq.generation : m->generation);
-        fputs(",\"metrics\":{\"handshake_age_s\":", f);
-        int64_t hs = 0;
-        uint64_t rx = 0, tx = 0;
-        int known = w->mq ? mq.generation != 0 : awg_scan_stat(m->device, -1, &hs, &rx, &tx) == 0;
-        nullable_num(f, hs > 0, now > hs ? now - hs : 0);
-        fputs(",\"connect_age_s\":", f);
-        struct timespec mt;
-        clock_gettime(CLOCK_MONOTONIC, &mt);
-        nullable_num(f, w->mq && mq.connected_ms, (mt.tv_sec * 1000LL + mt.tv_nsec / 1000000 - mq.connected_ms) / 1000);
-        fputs(",\"last_probe_at\":", f);
-        nullable_num(f, m->last_probe != 0, m->last_probe);
-        if (known)
-            fprintf(f, ",\"rx_bytes\":\"%llu\",\"tx_bytes\":\"%llu\"", (unsigned long long)(w->mq ? mq.rx : rx),
-                    (unsigned long long)(w->mq ? mq.tx : tx));
-        else
-            fputs(",\"rx_bytes\":null,\"tx_bytes\":null", f);
-        fputs("}}", f);pthread_mutex_unlock(&m->live);
+        if (m->live_json) {
+            fputs(m->live_json, f);
+        } else {
+            fprintf(f, ",\"member\":%zu,\"device\":", i + 1);
+            jsonw_str(f, m->device);
+            fputs(",\"ok\":false,\"health\":\"connecting\"", f);
+        }
+        fputc('}', f);
     }
     fputs("],\"fix_events\":[", f);
     pthread_mutex_lock(&w->counters);
@@ -900,12 +864,14 @@ static void state_write(struct wb *w, const char *why) {
     }
     pthread_mutex_unlock(&w->counters);
     fputs("]}", f);
-    fclose(f);
-    if (!buf) return;
-    if (!g_state_last || strcmp(g_state_last, buf) != 0) {
-        pk_status_write(w->po, buf);
-        free(g_state_last);
-        g_state_last = buf;
+    int bad = ferror(f);
+    if (fclose(f) || bad || !buf) {
+        free(buf);
+        return;
+    }
+    if ((!w->state_last || strcmp(w->state_last, buf)) && !pk_status_write(w->po, buf)) {
+        free(w->state_last);
+        w->state_last = buf;
     } else free(buf);
 }
 
@@ -1895,18 +1861,20 @@ static const char *check_budget(struct member *m, int rotate, int64_t *wait) {
     wb_budget_end(&b);
     return e;
 }
-static void auto_one(struct wb *w, size_t i, int optimize) {
+/* Нужен ли внеочередной проход сторожа после освобождения члена? */
+static int auto_one(struct wb *w, size_t i, int optimize) {
     struct member *m = w->m + i;
     int slot = i + 1;
     if (m->recovery) {
+        uint64_t generation = m->generation;
         recovery_one(w, m);
-        return;
+        return generation != m->generation;
     }
     if (!m->have_reg || !m->ip[0])
-        return;
+        return 0;
     struct wb_clock c;
     if (wb_clock_read(&c))
-        return;
+        return 0;
     int scheduled = w->scheduled && !m->ok;
     int action = 0;
     pthread_mutex_lock(&w->counters);
@@ -1925,11 +1893,11 @@ static void auto_one(struct wb *w, size_t i, int optimize) {
         m->paused[0] = 0;
     pthread_mutex_unlock(&w->counters);
     if (!action)
-        return;
+        return 0;
     struct wb_work job = {
         .dir = -1, .active = -1, .t = {.act = action, .n = w->n, .slot = slot, .flags = m->ok ? WB_IMPROVE : 0}};
     if (wb_random_id(job.t.id))
-        return;
+        return 0;
     strcpy(job.t.out, w->po->tun.name);
     int used = 0;
     const char *e = current_info(m, &job, &used) ? "not_applied" : scheduled && !used ? "not_in_use" : NULL;
@@ -1972,7 +1940,7 @@ static void auto_one(struct wb *w, size_t i, int optimize) {
     if (lease >= 0)
         close(lease);
     if (e)
-        return;
+        return 0;
     struct wb_row row = {.slot = slot};
     change_one(w, m, &job, &row, mono_s() + 300 + 60);
     if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
@@ -1982,6 +1950,7 @@ static void auto_one(struct wb *w, size_t i, int optimize) {
         pthread_mutex_unlock(&w->counters);
     }
     record_result(w, m, &row, 0);
+    return 1;
 }
 static void *automatic(void *arg) {
     struct wb *w = arg;
@@ -1993,8 +1962,8 @@ static void *automatic(void *arg) {
             for (size_t i = 0; i < w->n && !g_stop; i++) {
                 struct member *m = w->m + i;
                 pthread_mutex_lock(&m->live);
-                auto_one(w, i, optimize);
-                pthread_mutex_unlock(&m->live);
+                int refresh = auto_one(w, i, optimize);
+                wb_member_done(w, m, refresh);
             }
             pthread_mutex_unlock(&w->mutation);
         }
@@ -2032,7 +2001,7 @@ static void run_mutation(struct wb *w, const struct wb_work *work) {
             pthread_mutex_lock(&m->live);
             change_one(w, m, work, r, deadline);
             record_result(w, m, r, 1);
-            pthread_mutex_unlock(&m->live);
+            wb_member_done(w, m, 1);
             if (wb_checkpoint(work, rows, n))
                 barrier = "io_error";
             if (r->error && (!strcmp(r->error, "register_outcome_unknown") || !strcmp(r->error, "cancelled_by_apply") ||
@@ -2212,7 +2181,7 @@ int cmd_warp(const struct pk_out *po) {
             struct member *m = &w.m[i];
             need[i] = 0;
             if (pthread_mutex_trylock(&m->live)) {
-                alive += !!m->ok;
+                alive += m->live_ok;
                 continue;
             }
             for(int locked=1;locked;locked=0,pthread_mutex_unlock(&m->live)){
@@ -2293,17 +2262,19 @@ int cmd_warp(const struct pk_out *po) {
             else evline_emit("down", "why", EVLINE_STR, why, (const char *)NULL);
             said_up = up;
         }
-        state_write(&w, why);
+        wb_state_write(&w, why);
         if(mut)pthread_mutex_unlock(&w.mutation);
-        nap(WB_CHECK_S);
+        wb_wait_check(&w);
     }
     if (have_auto)
         pthread_join(auto_worker, NULL);
     if (has_worker) pthread_join(worker, NULL);
     pthread_mutex_destroy(&w.counters);pthread_mutex_destroy(&w.mutation);if(w.snapshot)fclose(w.snapshot);
+    free(w.state_last);
     free(need);
     for (size_t i = 0; i < w.n; i++) {
         if(w.m[i].strict && w.m[i].geo.started)pthread_join(w.m[i].geo.thread,NULL);
+        free(w.m[i].live_json);
         wb_mq_stop(w.m[i].mq);
         if(w.m[i].strict)pthread_mutex_destroy(&w.m[i].geo.mu);
         wb_reg_wipe(&w.m[i].reg);

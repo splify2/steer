@@ -58,6 +58,30 @@ def call(cmd, *args, context=ctx, code=0, body=None, fds=(), error=None, env=Non
     return j
 
 
+def check_busy_state():
+    def member(state):
+        return state["members"][0]
+
+    snapshots = sp.check_output(
+        [sys.argv[2]], env=dict(os.environ, STEER_OWNER_RUN="test"), text=True, timeout=5
+    ).splitlines()
+    cold, before, busy, after = map(json.loads, snapshots)
+
+    assert member(cold)["health"] == "connecting" and "ip" not in member(cold)
+    assert member(before)["health"] == "healthy" and member(before)["ip"] == "192.0.2.1"
+    assert member(before)["colo"] == "HEL" and member(before)["seen"] == "FI"
+    assert member(busy) == dict(member(before), fix=member(busy)["fix"])
+    assert member(before)["fix"]["state"] == "idle" and member(busy)["fix"]["state"] == "running"
+    single = dict(ctx, pid=busy["pid"], run=busy["run"], members=ctx["members"][:1], selected="cf.1", order=["cf.1"])
+    for snapshot in (before, busy):
+        status = call("warp-status", "cf", context=dict(single, state=snapshot))
+        assert status["selected"] == 1 and status["phase"] == "ready", status
+        assert member(status)["endpoint"] == {"ip": "192.0.2.1", "port": 500} and member(status)["geo"]["colo"] == "HEL"
+    status = call("warp-status", "cf", context=dict(single, state=after))
+    assert member(status)["endpoint"]["ip"] == "192.0.2.2" and member(status)["health"] == "down"
+    assert status["selected"] is None and status["phase"] == "failed"
+
+
 def action(request, ok=True, authorized=True, interrupt=False):
     with tempfile.TemporaryFile() as lease:
         left, right = socket.socketpair()
@@ -104,6 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
     s = call("warp-status", "cf")
     assert s["selected"] == 2 and s["order"] == [2, 1] and not s["in_use"]
     assert s["members"][1]["geo"]["seen_country"] == "DE" and s["members"][0]["metrics"]["rx_bytes"] is None
+    check_busy_state()
     big = dict(
         ctx, members=[{"out": f"cf.{i}"} for i in range(1, 256)], order=[f"cf.{i}" for i in range(255, 0, -1)]
     )

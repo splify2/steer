@@ -1,0 +1,96 @@
+/* Внутреннее состояние помощника warpbox; в API плагина не входит. */
+#ifndef STEER_WBOWNER_H
+#define STEER_WBOWNER_H
+#include <pthread.h>
+#include <stdio.h>
+#include "wbcandidate.h"
+#include "wbfix.h"
+#include "wbscan.h"
+
+struct member {
+    char name[32], device[32], over[32];
+    uint32_t sock_mark;         /* метка сокетов туннеля члена (подложка или «мимо каналов») */
+    pthread_mutex_t live;
+    /* Только основной поток: последний цельный снимок полей под live. */
+    char *live_json;
+    int live_ok;
+    int probe_safe, trace_used;
+    _Atomic int recovery;
+    long long pin_since, retry_at;
+    int streak;
+    char paused[32];
+    char stem[48];
+    int sock_req;               /* при подложке метка обязательна */
+    char reg_path[600], conf_path[600];
+    struct wb_reg reg;
+    uint64_t generation;
+    int have_reg;
+    char ip[48];
+    unsigned port;
+    char colo[4], seen[3];
+    _Atomic int ok;             /* последний проход: жив */
+    int fails;                  /* проходов подряд без жизни */
+    int replaced;               /* замен подряд без успеха */
+    int pt_saved;               /* колония и страна точки записаны в .pt */
+    int awg;                    /* член awg (transport: awg); иначе MASQUE */
+    const struct wb *owner;
+    unsigned long long mq_generation;
+    int strict, had_device;
+    struct {
+        pthread_mutex_t mu;
+        pthread_t thread;
+        unsigned epoch;
+        int started, enabled, verdict;
+        unsigned ifindex;
+        time_t sampled;
+        struct wb_pt point;
+    } geo;
+    struct wb_pt observed;
+    time_t observed_at, last_probe;
+    int verdict;                /* -1 неизвестно, 0 запрещено, 1 допущено */
+    int said;                   /* последний приговор демону (member): 1, 0, -1; 2 — ещё не говорили */
+    char bad_ip[48];            /* точка, которую только что сняли: в подбор не берётся WB_BAD_S */
+    unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
+    struct wb_mq *mq;           /* туннель MASQUE (transport: masque) */
+    long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
+    time_t bad_until;
+    const char *reg_error;
+    time_t reg_retry;
+};
+
+struct wb {
+    const struct pk_out *po;    /* {conf} развёрнутой группы */
+    char (*cc)[3], (*xcc)[3];   /* countries, exclude_countries */
+    size_t cc_n, xcc_n;
+    int tol_ms, interval_s;     /* tolerance, interval (-1 / 0 — не заданы) */
+    struct member *m;
+    size_t n;
+    struct member scan;         /* своя регистрация замера awg: точки мерятся не ключом живого туннеля */
+    time_t opt_at;              /* следующий замер «самой быстрой точки» */
+    int ns;
+    int obfs;
+    FILE *snapshot;
+    char *state_last;
+    pthread_mutex_t mutation;
+    _Atomic int wake_check;
+    struct wb_candidates candidates;
+    pthread_mutex_t counters;
+    int optimization, repair_off, scheduled, fix_bad;
+    struct wf_policy policy;
+    struct wf_disk fix;
+    int mq;                     /* transport: masque */
+    int mask;
+    char i1[8192];
+    char etc[512], st[512];
+    char (*xcc_def)[3];
+};
+
+/* Сигнал не теряется, даже если основной поток ещё пишет state и не начал ждать. */
+static inline void wb_member_done(struct wb *w, struct member *m, int refresh) {
+    pthread_mutex_unlock(&m->live);
+    if (refresh) w->wake_check = 1;
+}
+
+void wb_state_write(struct wb *w, const char *why);
+void wb_wait_check(struct wb *w);
+#endif
