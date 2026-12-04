@@ -18,6 +18,8 @@ r = subprocess.run([p/'check',last,first], timeout=12)
 if r.returncode not in (0,1): sys.exit(f'fixture exited unexpectedly: {r.returncode}')
 a,b = (json.loads(f.read_text()) for f in (first,last))
 for s in (a,b):
+    name = '🇫🇮 📱 ⭐️ ✨ Мобильный узел Финляндия #1'
+    assert s['node'] == s['exits'][0]['node'] == name and all(v['name'] == name for v in s['active'])
     print('scores:', s['latency'], 'stats:', s['lat_stat']['nodes'])
     if s['up'] is not True or [v['index'] for v in s['active']] != [0,1]: sys.exit('incorrect active set')
 for s,scores,loss in ((a,[31,57],0),(b,[-1,-1],100)):

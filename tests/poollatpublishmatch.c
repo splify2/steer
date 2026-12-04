@@ -64,7 +64,7 @@ static int can_pick(void) {
     pl_kick(i);
     pthread_mutex_unlock(&g_pl.mu); return 1;
 }
-static const char *name(const void *p) { (void)p; return "fixture"; }
+static const char *name(const void *p) { (void)p; return "🇫🇮 📱 ⭐️ ✨ Мобильный узел Финляндия #1"; }
 static int fail(const void *p, int t, char *why, size_t cap) {
     (void)p; (void)t; (void)why; (void)cap; ++probes; return -1;
 }
@@ -85,6 +85,8 @@ int main(int argc, char **argv) {
     assert(pool_setup(&pc)); pool_set_status_path(argv[1]);
     pl_slot_set(&g_pl.slot[1],1,1);
     for (int i=0; i<2; ++i) { g_pl.lat[i]=31+26*i; g_pl.lst[i]=(struct pl_lstat){.ms=g_pl.lat[i]}; }
+    g_pl.slot[0].geo=(struct exit_sample){.at=1,.cc="FI",.ip="192.0.2.1"};
+    g_pl.slot[0].geo_index=g_pl.slot[0].node; g_pl.slot[0].geo_gen=g_pl.slot[0].gen;
     pthread_t pub, sam;
     assert(!pthread_create(&pub,NULL,publish,NULL));
     wait_at(1); int first=can_pick(); resume(1);

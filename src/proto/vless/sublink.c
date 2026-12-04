@@ -107,9 +107,10 @@ static int pct_hex(int c) {
     return -1;
 }
 
-void sl_pct_decode(char *s) {
-    char *w = s;
-    for (char *r = s; *r; r++) {
+static void pct_copy(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    char *w = dst;
+    for (const char *r = src; *r && (size_t)(w - dst) < cap - 1; r++) {
         if (*r == '%' && r[1] && r[2]) {
             /* Только шестнадцатеричные цифры: прежняя арифметика считала «@» и «`» девяткой
              * (0x40|32 = 0x60 → 9), и «%@@» в имени узла давал байт 0x99 — битый UTF-8. */
@@ -124,6 +125,8 @@ void sl_pct_decode(char *s) {
     }
     *w = '\0';
 }
+
+void sl_pct_decode(char *s) { pct_copy(s, SIZE_MAX, s); }
 
 void sl_set_field(char *dst, size_t n, const char *src, size_t len) {
     if (len >= n) len = n - 1;
@@ -220,21 +223,10 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
     return 1;
 }
 
-/* Имя узла: единственное поле, куда подписка кладёт что угодно, включая UTF-8, и потому
- * единственное, где обрезка по байту буфера видна снаружи. Порядок важен: сначала снять
- * оборванную процентную форму (её оставила та же обрезка, декодировать её нечем), потом
- * раскодировать, потом снять оборванную последовательность UTF-8 — она могла появиться и
- * из процентной формы, и из сырых байт во фрагменте ссылки. */
+/* Лимит относится к байтам имени, а не к втрое более длинной записи %XX. */
 void sl_set_name(char *dst, size_t n, const char *src) {
-    size_t len = strlen(src);
-    int cut = len >= n;
-    sl_set_field(dst, n, src, len);
-    if (cut) {
-        size_t l = strlen(dst);
-        if (l >= 1 && dst[l - 1] == '%') dst[l - 1] = '\0';
-        else if (l >= 2 && dst[l - 2] == '%') dst[l - 2] = '\0';
-    }
-    sl_pct_decode(dst);
+    if (!n) return;
+    pct_copy(dst, n, src);
     sl_utf8_trim_tail(dst);
 }
 

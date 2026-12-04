@@ -143,7 +143,12 @@ static int truthy(const char *v) {
 }
 
 static void finish_name(struct hy2_node *n) {
-    if (!n->name[0]) snprintf(n->name, sizeof n->name, "%.100s:%u", n->host, n->port);
+    if (!n->name[0]) {
+        char label[sizeof n->host + 8];
+        snprintf(label, sizeof label, "%s:%u", n->host, n->port);
+        set_str(n->name, sizeof n->name, label, strlen(label));
+    }
+    utf8_trim(n->name);
     /* SNI по умолчанию — хост, если это имя, а не адрес: сертификат на IP-адрес выпускают редко, и
      * SNI с адресом не разрешён стандартом. */
     if (!n->sni[0] && n->host[0] && !strchr(n->host, ':') && strspn(n->host, "0123456789.") != strlen(n->host))
@@ -396,7 +401,7 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
     if (i < 0 || (j->t[i].type != J_STR && j->t[i].type != J_PRIM)) return -1;
     size_t o = 0;
     int p;
-    for (p = j->t[i].start; p < j->t[i].end && o + 4 < cap; p++) {
+    for (p = j->t[i].start; p < j->t[i].end && o + 1 < cap; p++) {
         char c = j->s[p];
         if (c == '\\' && j->t[i].type == J_STR && p + 1 < j->t[i].end) {
             c = j->s[++p];
@@ -412,6 +417,7 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
                     for (int q = 3; q <= 6; q++) lo = lo * 16 + (unsigned)(hexv(j->s[p + q]) < 0 ? 0 : hexv(j->s[p + q]));
                     if (lo >= 0xdc00 && lo <= 0xdfff) {
                         unsigned cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
+                        if (o + 4 >= cap) break;
                         p += 6;
                         out[o++] = (char)(0xf0 | (cp >> 18)); out[o++] = (char)(0x80 | ((cp >> 12) & 63));
                         out[o++] = (char)(0x80 | ((cp >> 6) & 63)); out[o++] = (char)(0x80 | (cp & 63));
@@ -419,6 +425,7 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
                     }
                 }
                 if (u >= 0xd800 && u <= 0xdfff) u = 0xfffd;      /* одинокий суррогат */
+                if (o + (u < 0x80 ? 1u : u < 0x800 ? 2u : 3u) >= cap) break;
                 if (u < 0x80) out[o++] = (char)u;
                 else if (u < 0x800) { out[o++] = (char)(0xc0 | (u >> 6)); out[o++] = (char)(0x80 | (u & 63)); }
                 else { out[o++] = (char)(0xe0 | (u >> 12)); out[o++] = (char)(0x80 | ((u >> 6) & 63)); out[o++] = (char)(0x80 | (u & 63)); }

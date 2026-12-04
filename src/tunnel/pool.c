@@ -1425,7 +1425,7 @@ static void pl_lat_moved(struct pl_lat_index *x, int ws, int old, int best) {
  * но прежний узел не помечается мёртвым — его открытые соединения доживают на нём. */
 static void pl_lat_rebalance(void) {
     int tol = g_pl.cf.tolerance_ms >= 0 ? g_pl.cf.tolerance_ms : POOL_LAT_TOLERANCE_MS;
-    char msg[4][320];
+    char msg[4][480];
     int nmsg = 0, changed = 0;
     struct pl_lat_index x = pl_lat_alloc();
     pthread_mutex_lock(&g_pl.mu);
@@ -1454,15 +1454,15 @@ static void pl_lat_rebalance(void) {
         int old = sl->node;
         if (nmsg < 4) {
             if (old >= 0 && wms != INT32_MAX)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %d мс → %.60s: %d мс (новые соединения)",
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %s: %d мс → %s: %d мс (новые соединения)",
                          g_pl.cf.proto->name(pl_node(old)), wms, g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else if (old >= 0)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s не ответил на замер — новые соединения на "
-                         "%.60s: %d мс", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %s не ответил на замер — новые соединения на "
+                         "%s: %d мс", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else
-                snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %.60s, %d мс", ws + 1, g_pl.n,
+                snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %s, %d мс", ws + 1, g_pl.n,
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
         pl_slot_set(sl, best, 1);

@@ -41,6 +41,13 @@ def check(root, loader, tmp, plugin, protocol, url):
     data = json.loads(run(plugin + '-probe', 1).stdout)
     assert 'only_name' in data['error'] and data['missing_names'] == missing, data
     assert 'все 1 узлов-кандидатов исключены' in run(plugin, 1).stderr
+    long_name = '🇫🇮 📱 ⭐️ ✨ Мобильный узел Финляндия #1'
+    beyond = 'x' * 125 + '📱'
+    names = [long_name, beyond]
+    sub.write_text(''.join(f'{url.format(i=i + 1)}#{quote(n)}\n' for i, n in enumerate(names)))
+    keys = dict(subscription=str(sub), nodes=[long_name, 'x' * 125])
+    data = json.loads(run(plugin + '-nodes', 0).stdout)
+    assert [n['name'] for n in data['nodes']] == keys['nodes'] and data['chosen'] == [0, 1], data
     print(f'{plugin}: выбор по именам, фильтры, список, проба и отказ подъёма — ok')
 
 

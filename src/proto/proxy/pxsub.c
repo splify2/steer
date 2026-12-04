@@ -520,6 +520,7 @@ static int vmess_body(const char *json, struct px_node *n) {
     vj_set(&n->vn, json, "sni", n->vn.sni, sizeof(n->vn.sni));
     vj_get(json, "fp", n->vn.fp, sizeof(n->vn.fp));
     vj_get(json, "ps", n->vn.name, sizeof(n->vn.name));
+    sl_utf8_trim_tail(n->vn.name);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
     if (!n->vn.port) { snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess без порта"); return 1; }
     if (n->vmess_aid != 0) {
