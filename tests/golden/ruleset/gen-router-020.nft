@@ -22,7 +22,7 @@ table inet steer {
         type filter hook postrouting priority srcnat + 10; policy accept;
         ip daddr { 192.168.1.55 } counter comment "steer-down:direct_all_c1"
         ether daddr { aa:bb:cc:dd:ee:ff } counter comment "steer-down:vpn_all_c2"
-        ip daddr { 192.168.1.0/24 } counter comment "steer-down:vpn_ip"
+        ip daddr { 192.168.1.0/24 } ip saddr @vpn_ip counter comment "steer-down:vpn_ip"
     }
     chain postrouting_guard {
         type filter hook postrouting priority filter; policy accept;

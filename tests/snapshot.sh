@@ -79,6 +79,8 @@ SNAP_STAGE=androidmatch ANDROID="$tmp/wrap/android" sh tests/androidmatch.sh >/d
 SNAP_STAGE=tgwsmatch STEER="$tmp/wrap/router" sh tests/tgwsmatch.sh >/dev/null 2>&1
 rm -f "$out"/.n-*
 
+awk -f tests/channel-lookups.awk "$out"/*.nft || exit 1
+
 n="$(ls "$out" | wc -l | tr -d ' ')"
 if [ "$MODE" = record ]; then
     rm -rf "$GOLDEN"
