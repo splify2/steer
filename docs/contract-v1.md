@@ -702,6 +702,7 @@ v6-двойник (раздел «IPv6 правил» ниже), резолве�
   | `groups` | Группы спеки v2 (`kind: group`): `pick` order/latency/manual/balance, вложенные группы, команда `select`; у выхода-группы в `status` — объект `group` (ниже). |
   | `balance_by` | Ключ `by` у группы `pick: balance` (docs/spec-v2.md): `connection`, `site`, `site_client` — раздача новых соединений случайно или хешем адресов. |
   | `exclude` | Ключи `exclude` (страны по флагу в имени узла) и `exclude_name` (куски имени) у выхода `kind: tunnel` спеки v2 ([spec-v2.md](spec-v2.md)); у узла в `*-nodes` — поля `cc` и `excluded` (§6). |
+  | `node_only_name` | `only_name` туннеля: узел вне списка кусков имени помечен `"excluded":true`. |
   | `node_only` | Ключ `only` (страны узлов, которые брать) у выхода `kind: tunnel` спеки v2 ([spec-v2.md](spec-v2.md)); у узла в `*-nodes` `"excluded":true` — и «не той страны». |
   | `group_only` | Ключи `only` и `exclude` у группы `kind: group` (`pick: latency` и `order`) — выбор члена по стране его живого узла; у группы в `status` — объект `countries` (выше). |
   | `node_geo` | Страна выхода туннеля: в файле состояния клиента (объект по имени протокола в `status`: `vless`, `hysteria2`, `trojan` …) поля `node_cc`, `geo_cc`, `geo_failed`, `geo_mismatch` и `cc` у `active[]` ([spec-v2.md](spec-v2.md)). |

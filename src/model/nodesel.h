@@ -30,6 +30,8 @@ struct node_exclude {
     size_t only_n;
     const char **names;         /* подстроки имени узла как записаны в спеке; арена спеки */
     size_t names_n;
+    const char **only_names;    /* only_name: достаточно любого совпадения */
+    size_t only_names_n;
 };
 
 /* Символ regional indicator в UTF-8: F0 9F 87 A6…BF. Проверка по байту за раз: на конце строки
@@ -109,7 +111,9 @@ static inline int node_excluded(const struct node_exclude *x, const char *name) 
     }
     for (size_t i = 0; i < x->names_n; i++)
         if (node_name_has(name, x->names[i])) return 1;
-    return 0;
+    for (size_t i = 0; i < x->only_names_n; i++)
+        if (node_name_has(name, x->only_names[i])) return 0;
+    return x->only_names_n != 0;
 }
 
 #endif

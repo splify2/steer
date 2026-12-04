@@ -295,11 +295,11 @@ if [ -x "$XK" ]; then
     # exclude и exclude_name: у туннеля любого протокола — исключение узлов по стране (флаг в имени) и
     # по куску имени. convert печатает их обратно и остаётся неподвижной точкой; отказы — с местом.
     for p in "protocol: vless" "protocol: hysteria2" "protocol: trojan"; do
-        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte] }\n' "$p" > "$tmp/ex1.yaml"
+        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte], only_name: Быстрые }\n' "$p" > "$tmp/ex1.yaml"
         out="$(cd "$tmp" && "$XKA" apply --dry-run --spec ex1.yaml --state-dir "$tmp/state" 2>&1)"
         if [ $? = 0 ]; then ok; else bad "exclude, exclude_name у $p — приняты" "$(echo "$out" | head -n 3)"; fi
         (cd "$tmp" && "$XKA" spec convert --spec ex1.yaml > c1.yaml 2>&1 && "$XKA" spec convert --spec c1.yaml > c2.yaml 2>&1)
-        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
+        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\], only_name: \["Быстрые"\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
             bad "convert печатает exclude и exclude_name у $p (неподвижная точка)" "$(grep -n exclude "$tmp/c1.yaml")"; fi
     done
     printf 'version: 2\noutputs:\n  t: { kind: tunnel, protocol: vless, subscription: sub/t, exclude: DE }\n' > "$tmp/ex2.yaml"
@@ -318,6 +318,8 @@ if [ -x "$XK" ]; then
     exref "exclude: [RU, RU] — отказ" "exclude: [RU, RU]" "«RU» уже есть в списке" 3:74
     exref "exclude_name: [a, a] — отказ" "exclude_name: [a, a]" "«a» уже есть в списке" 3:78
     exref "exclude_name: \"\" — отказ" 'exclude_name: [""]' "короче 1 знаков" 3:75
+    exref "only_name: дубликат" "only_name: [a, a]" "«a» уже есть в списке" 3:75
+    exref "only_name: пустое имя" 'only_name: [""]' "короче 1 знаков" 3:72
     # only — узлы только этих стран: тот же разбор, печать и неподвижная точка; спор с exclude — отказ.
     printf 'version: 2\noutputs:\n  t: { kind: tunnel, protocol: vless, subscription: sub/t, only: [NL, DE], exclude_name: lte }\n' > "$tmp/on1.yaml"
     (cd "$tmp" && "$XKA" spec convert --spec on1.yaml > c1.yaml 2>&1 && "$XKA" spec convert --spec c1.yaml > c2.yaml 2>&1)

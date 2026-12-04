@@ -213,6 +213,12 @@ int main(void) {
         check_n("only: узел страны из списка берётся", 0, node_excluded(&o, "\xF0\x9F\x87\xB3\xF0\x9F\x87\xB1 Амстердам"));
         check_n("only: узел другой страны исключён", 1, node_excluded(&o, "\xF0\x9F\x87\xB7\xF0\x9F\x87\xBA Москва"));
         check_n("only: узел без флага исключён", 1, node_excluded(&o, "NL Amsterdam"));
+        const char *tags[] = { "LTE", "мобил" };
+        o.only_names = tags; o.only_names_n = 2;
+        check_n("only_name: любое слово, кириллица", 0, node_excluded(&o, "🇳🇱 Мобильный"));
+        check_n("only_name: любое слово, латиница", 0, node_excluded(&o, "🇩🇪 my-lte"));
+        check_n("only_name: нет совпадения", 1, node_excluded(&o, "🇩🇪 Berlin"));
+        check_n("only_name не отменяет страну", 1, node_excluded(&o, "LTE"));
         o.names = names; o.names_n = 1;
         check_n("only вместе с exclude_name — пересечение", 1, node_excluded(&o, "\xF0\x9F\x87\xB3\xF0\x9F\x87\xB1 Мобильный"));
     }

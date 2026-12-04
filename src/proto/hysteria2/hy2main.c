@@ -197,7 +197,7 @@ int cmd_hysteria2_probe(const struct pk_out *po, const char *out_name, int node,
         }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name или only\"}\n");
+            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"}\n");
             return 1;
         }
     }
@@ -761,8 +761,8 @@ int cmd_hysteria2(const struct pk_out *po) {
     if (!sel_n) {
         h2_probe_report("all_excluded", 0, (int)before);
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
-        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name или only — проверьте "
+        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name", (const char *)NULL);
+        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — проверьте "
                         "исключение и подписку\n", before);
         return 1;
     }

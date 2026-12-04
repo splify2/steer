@@ -47,8 +47,9 @@ int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn
     t->insecure = pk_key_bool(o, "insecure", 0);
     if (cc_list(o, "exclude", &t->excl.cc, &t->excl.cc_n) != 0 ||
         cc_list(o, "only", &t->excl.only, &t->excl.only_n) != 0 ||
-        pk_key_strs(o, "exclude_name", &t->excl.names, &t->excl.names_n) != 0) {
-        snprintf(err, errn, "exclude, only, exclude_name: нужны строки");
+        pk_key_strs(o, "exclude_name", &t->excl.names, &t->excl.names_n) != 0 ||
+        pk_key_strs(o, "only_name", &t->excl.only_names, &t->excl.only_names_n) != 0) {
+        snprintf(err, errn, "exclude, only, exclude_name, only_name: нужны строки");
         return -1;
     }
     struct pk_pool *p = &t->pool;

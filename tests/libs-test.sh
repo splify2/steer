@@ -316,6 +316,7 @@ outputs:
   all: { kind: tunnel, protocol: vless, subscription: vl.txt, exclude: [RU, NL, DE] }
   pin: { kind: tunnel, protocol: vless, subscription: vl.txt, nodes: [0, 2], exclude: RU }
   nl:  { kind: tunnel, protocol: vless, subscription: vl.txt, only: [NL, DE] }
+  tag: { kind: tunnel, protocol: vless, subscription: vl.txt, only_name: мобил }
   nlx: { kind: tunnel, protocol: vless, subscription: vl.txt, only: [NL, DE], exclude_name: мобил }
   hy:  { kind: tunnel, protocol: hysteria2, subscription: hy.txt, exclude: RU }
   hyo: { kind: tunnel, protocol: hysteria2, subscription: hy.txt, only: RU }
@@ -339,6 +340,9 @@ check "vless-probe выход с only: [NL, DE]: перебор по узлам 
     "$(printf '%s' "$p" | grep -o '"index":[0-9]*' | sed 's/.*://' | tr '\n' ' ' | sed 's/ $//')"
 o="$(P vless-nodes nl $SE 2>/dev/null)"
 check "  vless-nodes: RU помечен исключённым, NL и DE нет" '"cc":"RU","excluded":true}|"cc":"NL"}|"cc":"DE"}' \
+    "$(printf '%s' "$o" | node_of "$RU Москва" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$NL Мобильный" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$DE Франкфурт" | grep -o '"cc".*')"
+o="$(P vless-nodes tag $SE 2>/dev/null)"
+check "only_name: отмечены узлы вне списка, номера сохранены" '"cc":"RU","excluded":true}|"cc":"NL"}|"cc":"DE","excluded":true}' \
     "$(printf '%s' "$o" | node_of "$RU Москва" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$NL Мобильный" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$DE Франкфурт" | grep -o '"cc".*')"
 p="$(P vless-probe nlx --timeout 1 $SE 2>/dev/null)"
 check "  only вместе с exclude_name — пересечение: «Мобильный» уходит, остаётся 2" "2" \

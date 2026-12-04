@@ -351,7 +351,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
     fprintf(out, "{\"schema\":1,\"at\":%ld,"
                  "\"features\":[\"lan_devices\",\"nodes\",\"pool\",\"active_device\","
                  "\"status_cache\",\"xslink\",\"xsteer_state\",\"spec_schema2\",\"awg\","
-                 "\"via\",\"failed\",\"groups\",\"balance_by\",\"exclude\",\"node_only\",\"group_only\",\"node_geo\",\"lat_score\",\"active_nodes\",\"block\",\"spec_json\",\"pool_latency\","
+                 "\"via\",\"failed\",\"groups\",\"balance_by\",\"exclude\",\"node_only\",\"node_only_name\",\"group_only\",\"node_geo\",\"lat_score\",\"active_nodes\",\"block\",\"spec_json\",\"pool_latency\","
                  "\"exit_ip\",\"output_tags\",\"group_pin\",\"dns_groups\",\"dns_other\",\"dns_fragment\",\"dns_h3\",\"torrent\"]",
             (long)time(NULL));
     /* Локальные устройства — следом: интерфейс показывает, с чего забирается трафик, и
