@@ -390,6 +390,7 @@
 | `plugin.manifest_line` | `id`, `line` | MANIFEST {id}: строка не разбирается: {line} |
 | `plugin.manifest_new_schema` | `id` | манифест {id} нового формата (schema) — обновите ядро |
 | `plugin.manifest_unreadable` | `id` | MANIFEST {id} не читается |
+| `plugin.migrate_failed` | `why` | {why} |
 | `plugin.name_taken_command` | `name`, `owner`, `repo` | подкоманда {name} уже есть у {owner} из {repo} |
 | `plugin.name_taken_command_file` | `name`, `owner` | подкоманда {name} уже есть у {owner} из файла |
 | `plugin.name_taken_kind` | `name`, `owner`, `repo` | вид {name} уже есть у {owner} из {repo} |

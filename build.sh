@@ -560,13 +560,10 @@ if grep -q steer-box-connector /etc/init.d/sing-box 2>/dev/null || [ -e /var/run
 fi
 /etc/init.d/steer enable 2>/dev/null
 /etc/init.d/steer restart 2>/dev/null
-# Плагины, которые уже стоят, пакет из семени не поднимает: их версии ведёт менеджер плагинов по индексу, а
-# фоновое автообновление ставит новое только в ночное окно. Исправление, вышедшее в плагине (net1 у 2.1.1),
-# человек, обновивший ядро, ждал бы до ночи — поэтому сразу после установки пакета обновление плагинов
-# спрашивается один раз, в фоне: установку не задерживает, без сети молча кончается ничем.
-# Тем же заходом — migrate ещё раз: плагин, которому нужен системный пакет не из этой транзакции (warpbox —
-# kmod-wireguard), внутри неё не встаёт (база apk/opkg занята); после её конца ставится и подхватывается службой.
-( sleep 15; /usr/sbin/steer plugin migrate 2>&1 | logger -t steer-plugins; /usr/sbin/steer plugin update 2>&1 | logger -t steer-plugins ) >/dev/null 2>&1 &
+# После конца транзакции повторяем migrate: теперь свободна база системных пакетов.
+# Обновления из репозиториев — отдельная команда/таймер, не побочный эффект замены ядра:
+# сторонний плагин должен остаться той же подписанной сборкой.
+( sleep 15; /usr/sbin/steer plugin migrate 2>&1 | logger -t steer-plugins ) >/dev/null 2>&1 &
 exit 0
 EOF
     {
@@ -596,10 +593,9 @@ EOF
     cp build/scripts/noop.postinst build/scripts/noop.prerm
     cp build/scripts/noop.postinst build/scripts/noop.postrm
     # Включение входа fw4 (usr/share/nftables.d) уходит с пакетом — fw4 перечитывает набор без него.
-    # Удаление ядра (не обновление: при обновлении steerd на месте) уносит и плагины, распакованные
-    # менеджером в /usr/lib/steer/plugins, — пакету они не принадлежат, и без ядра это около мегабайта
-    # мёртвого кода на флеше; пустые каталоги семени и ключей — следом. /etc/steer (спека, подписки,
-    # настройки плагинов) остаётся: это настройки человека.
+    # opkg --force-reinstall исполняет postrm remove СТАРОГО пакета ещё до preinst нового.
+    # Это неотличимо от удаления: файлы и реестр менеджера плагинов не снимаем ни в одном
+    # из двух случаев. Для намеренного удаления плагина есть steer plugin remove.
     {
         cat <<'EOF'
 #!/bin/sh
@@ -615,10 +611,6 @@ fi
 [ -x /sbin/fw4 ] && fw4 -q reload 2>/dev/null
 [ "${1:-}" = upgrade ] && exit 0
 [ -e /usr/sbin/steerd ] && exit 0
-rm -rf /usr/lib/steer/plugins /etc/steer/plugins/cache
-# Реестр поставленных плагинов уходит вместе с ними: иначе после новой установки ядро считало бы их стоящими,
-# а файлов нет. Настройки плагинов (conf) и репозитории (repos.d) остаются.
-rm -f /etc/steer/plugins/state.json
 # rmdir снимает только пустое (find -empty в busybox нет): каталоги семени по плагинам, затем сами каталоги
 for _d in /usr/share/steer/seed/*/* /usr/share/steer/seed/* /usr/share/steer/seed /usr/share/steer/keys/* \
 	/usr/share/steer/keys /usr/share/steer /usr/lib/steer; do

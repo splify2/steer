@@ -1035,7 +1035,16 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
             size_t n = pass ? nbroken : nlibs;
             for (size_t i = 0; i < n; i++) {
                 struct pm_inst *p = pm_state_find(&x->st, v[i]);
-                if (!p || !p->version || !pm_index_plugin(sr, v[i])) continue;
+                if (!p || !p->version) continue;
+                if (!pm_index_plugin(sr, v[i])) {
+                    if (pass) {
+                        char *m = pm_fmt("%s %s несовместим по ABI со стоящей библиотекой; файлов не меняли — поставьте совместимую сборку", p->id, p->version);
+                        idset_add(bad, m);
+                        free(m);
+                        (*nfail)++;
+                    }
+                    continue;
+                }
                 struct pm_cand c;
                 struct pm_err se = {0};
                 if (pm_select(x, sr, v[i], NULL, NULL, p->variant ? p->variant : "full", NULL, &c, &se) != 0) continue;
@@ -1050,7 +1059,7 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
             free(m);
             m = n2;
         }
-        pm_progress(x, "несовместимы со стоящими библиотеками: %s (%s) — ставятся из семени", m, why ? why : "");
+        pm_progress(x, "несовместимы со стоящими библиотеками: %s (%s)", m, why ? why : "");
         free(m);
     }
     if (ids.n) {
@@ -1224,12 +1233,28 @@ static int cmd_migrate(struct pm_ctx *x) {
     struct pm_result all = {0};
     char **present = NULL;
     size_t np = 0, nfail = 0;
-    struct idset bad = {0}, absent = {0};
+    struct idset bad = {0};
+    /* Сверяем и те плагины, которых нет в спеке. У внешнего нет кандидата в семени:
+     * источником осей служит его установленный манифест, менять установку не нужно. */
+    for (size_t i = 0; i < x->st.n; i++) {
+        const struct pm_inst *p = &x->st.v[i];
+        if (!p->version || ynode_get(plugins, p->id)) continue;
+        struct ydoc *man = pm_manifest(p->id);
+        char cb[512];
+        const char *why = man ? pm_compat_why(&x->tg, ynode_get(ydoc_root(man), "compat"), cb, sizeof(cb))
+                              : "не читается установленный plugin.json";
+        if (why) {
+            char *m = pm_fmt("%s %s: %s; файлов не меняли — поставьте совместимую сборку", p->id, p->version, why);
+            idset_add(&bad, m);
+            free(m);
+            nfail++;
+        }
+        ydoc_free(man);
+    }
     for (size_t i = 0; i < want.n; i++) {
         if (!ynode_get(plugins, want.v[i])) {
             const struct pm_inst *pi = pm_state_find(&x->st, want.v[i]);
             if (!pi || !pi->version) {
-                idset_add(&absent, want.v[i]);
                 fprintf(stderr, "плагина %s в семени нет: выход с его видом недоступен, пока плагин не поставлен — "
                         "поставьте плагин %s (steer plugin install %s, нужна сеть)\n", want.v[i], want.v[i], want.v[i]);
             }
@@ -1247,14 +1272,17 @@ static int cmd_migrate(struct pm_ctx *x) {
     if (!x->install_degraded) migrate_refresh(x, &all, &bad, &nfail);
     if (x->install_degraded) {
         fail_e(x, &e);
-    } else if (!x->json) {
-        emit_result(x, &all, NULL, NULL, 0);
+    } else if (bad.n) {
+        if (!x->json) emit_result(x, &all, NULL, NULL, 0);
         for (size_t i = 0; i < bad.n; i++) fprintf(stderr, "не удалось: %s\n", bad.v[i]);
+        if (x->json) failc(x, "plugin.migrate_failed", PMA("why", bad.v[0]), bad.v[0]);
     } else {
         emit_result(x, &all, "present", present, np);
     }
-    for (size_t i = 0; i < absent.n; i++) free(absent.v[i]);
-    free(absent.v);
+    for (size_t i = 0; i < bad.n; i++) free(bad.v[i]);
+    free(bad.v);
+    for (size_t i = 0; i < want.n; i++) free(want.v[i]);
+    free(want.v);
     if (have_mj && !nfail && !x->install_degraded) {
         char *dn = pm_path(pm_etc(), "migrate.done.json");
         rename(mj, dn);

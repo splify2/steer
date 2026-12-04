@@ -832,6 +832,14 @@ o="$(P install --file adB/abu-1.0.0-all.s2p --file adB/abv-1.0.0-all.s2p --file 
 check "abi: abl1, abu, abv сборки B одной командой — встали, библиотека первой" "0 abl1,abu,abv" \
     "$rc $(printf '%s\n' "$o" | jq_ '",".join(x["id"] for x in d["installed"])')"
 check "  все — сборки B" "B abu 1.0.0 B abv 1.0.0 B" "$(cat root/abl1/lib/libs2p-abl.so.1) $(root/abu/bin/abu) $(root/abv/bin/abv)"
+# Библиотека сломана, а внешних плагинов в семени ещё нет. Нельзя сообщать об
+# удачной переустановке: подписанные сборки остаются на месте до явной замены.
+printf 'A\n' > root/abl1/lib/libs2p-abl.so.1
+sha256sum root/abu/bin/abu root/abu/MANIFEST.sig etc/state.json > external.sums
+o="$(STEER_SPEC="$T/mspec0.yaml" P migrate --json 2>err.txt)"; rc=$?
+check "migrate: внешний плагин с неподходящим ABI — отказ" "1 False" "$rc $(printf '%s' "$o" | jq_ 'd["ok"]')"
+has "  причина для внешнего плагина" "abu 1.0.0 несовместим по ABI" "$(cat err.txt)"
+check "  файлы, подпись и реестр не менялись" 0 "$(sha256sum -c external.sums >/dev/null; echo $?)"
 # Сломанное состояние, как у 2.1.0-g3d6c8f1 (библиотека встала без зависимых): migrate ставит из семени заново
 # и библиотеку, и зависимых — при той же версии.
 for p in abl1 abu abv; do cp "adB/$p-1.0.0-all.s2p" dist/; done
