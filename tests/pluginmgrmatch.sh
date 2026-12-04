@@ -313,8 +313,17 @@ mk foo 1.2.0 ',"requires":{"plugins":{"net1":"^1.2"}},"steer":{"commands":[{"nam
 build src/foo-1.2.0 proto.sec
 index
 : > postinst.log
+# Подписанный локальный плагин не попадает в dist, откуда строится индекс: как внешний tgws.
+mk tgws 1.0.0 ''
+"$S2P" build src/tgws-1.0.0 --key plg.sec -o local-dist >/dev/null || exit 1
+P install --file local-dist/tgws-1.0.0-all.s2p --json >/dev/null || exit 1
+find root/tgws -type f | sort | xargs sha256sum > tgws.sums
+local_state=$(jq_ 'd["plugins"]["tgws"]' < etc/state.json)
 o="$(P update --json 2>/dev/null)"; rc=$?
 check "update (все): foo 1.0.0 → 1.2.0" "0 foo 1.2.0 1.0.0" "$rc $(printf '%s\n' "$o" | jq_ '" ".join(x["id"]+" "+x["version"]+" "+x["old"] for x in d["updated"])')"
+check "  update сохранил файлы внешнего tgws" "0" "$(sha256sum -c tgws.sums >/dev/null; echo $?)"
+check "  update сохранил запись tgws из --file" "$local_state" "$(jq_ 'd["plugins"]["tgws"]' < etc/state.json)"
+P remove tgws --json >/dev/null || exit 1
 check "  postinst получил прежнюю версию" "postinst foo 1.0.0" "$(cat postinst.log)"
 check "  на месте 1.2.0" "foo 1.2.0" "$(root/foo/bin/foo)"
 o="$(P install foo 1.1.0 --json 2>/dev/null)"; rc=$?
