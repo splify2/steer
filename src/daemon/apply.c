@@ -394,20 +394,29 @@ static void iptables_masq_sync(const struct spec *sp) {
 /* Привязка одного выхода — тело прежнего цикла apply_routing. Одна функция на два пути: apply
  * подкомандой проходит все выходы, apply-commit демона — только те, чья часть маршрутизации
  * изменилась (apply-сверка, src/daemon/recon.c). */
-static int apply_routing_one(const struct output *o) {
+static int apply_routing_one(const struct output *o, int watch_start) {
     if (!out_has_device(o)) return 0;
     /* IPv6 выхода снят спекой (ipv6: off или выход рядом с донором — spec_v6_resolve): правило и
      * таблица IPv6, поставленные прежней спекой, снимаются. Вреда от них не было бы — IPv6 такого
      * выхода отвергает forward_v6 по метке, — но `ip -6 rule` с правилом выхода, который IPv6 не
      * несёт, путал бы того, кто по нему выясняет, куда уходит IPv6. */
     if (o->v6_denied) routing6_drop(o->mark, o->table);
+    /* Старт со сторожем: наличие шлюза в main не отменяет сохранённый отказ Ethernet-выхода.
+     * Даже при упавшем peer ядро может принять default via ... onlink. Возврат трафика решит
+     * первая проба (она пользуется своей таблицей, а не таблицей выхода). Устройствам без ARP
+     * оставляем прежнюю привязку прямо в устройство. */
+    if (watch_start && o->failed && kind_of(o) == &kind_interface) {
+        struct rtnl_path path;
+        int rc = rtnl_device_path(4, o->device, &path);
+        if (rc == ENODATA || (!rc && path.len)) return fo_fail_apply(o);
+    }
     /* Группа спеки v2, у которой по известным приговорам членов взять некого (у manual — не
      * работает выбранный член): подхват outputs_adopt_active_st принял то же решение, что примет
      * проход, и это решение — on_fail. Ставится сразу и тем же кодом, что у прохода, а не
      * устройство, которое проход через секунды сменит на запрет: иначе после старта (или
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
-     * выбирал. У выхода с одним устройством и у пула v1 `failed` — прошлый приговор пробы, и
-     * apply по-прежнему привязывает устройство: судить его может только новая проба. */
+     * выбирал. В остальных случаях у одиночки и пула v1 apply по-прежнему привязывает
+     * устройство: `failed` у них — прошлый приговор пробы. */
     int waiting_instance = out_derived_from(o) && (o->unavail || !device_present(o->device));
     if (waiting_instance || o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
         return fo_fail_apply(o);
@@ -465,7 +474,7 @@ static int apply_routing_one(const struct output *o) {
 
 static int apply_routing(const struct spec *sp) {
     for (size_t i = 0; i < sp->out_n; i++)
-        if (apply_routing_one(&sp->out[i])) return 1;
+        if (apply_routing_one(&sp->out[i], 0)) return 1;
     return 0;
 }
 
@@ -1128,6 +1137,7 @@ static int name_in_list(const char *list, const char *name) {
  *              принят — строка `recon-kernel НОМЕР ОТПЕЧАТОК` в stdout (ожидаемое сверки демона
  *              с ядром, снятое сразу после nft -f, — recon_kernel_print);
  *   --route    привязать таблицы и правила этих выходов (apply_routing_one);
+ *   --start    при старте со сторожем сохранить отказ Ethernet-выхода до первой пробы;
  *   --drop     снять правило и таблицу меток, которых больше не несёт ни один выход (как
  *              cleanup_stale_routing);
  *   --awg      настроить устройства kind=awg (awg_apply_all — поверх, живые сессии не рвутся) и
@@ -1161,7 +1171,7 @@ int cmd_apply_commit(int argc, char **argv) {
      * путём идёт и старт демона (--apply: первый apply применяет всё). */
     if (a.awg) awg_apply_all(&cfg);
     for (size_t i = 0; i < cfg.out_n; i++)
-        if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i])) {
+        if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i], a.start)) {
             free(reg); return 1;
         }
     if (a.ruleset) {

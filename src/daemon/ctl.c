@@ -1928,12 +1928,11 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     char *av[24];
     char *abuf = recon_commit_argv(&c->diff, s->cf.exe, s->cf.spec, s->cf.state_dir, s->rec.nftc, av);
     if (!abuf) { done(c, -1); return; }
-    if (fw4_only) {
-        size_t n = 0;
-        while (av[n]) n++;
-        av[n++] = "--fw4-offload-only";
-        av[n] = NULL;
-    }
+    size_t n = 0;
+    while (av[n]) n++;
+    if (c->boot && s->cf.watch) av[n++] = "--start";
+    if (fw4_only) av[n++] = "--fw4-offload-only";
+    av[n] = NULL;
     c->committed = 1;
     int jrc = job_start(c, av, 300, CTL_OUT_MAX, CTL_ERR_MAX, done);
     free(abuf);                     /* строки argv нужны до запуска ребёнка — job_start уже вернулся */

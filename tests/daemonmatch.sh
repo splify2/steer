@@ -189,8 +189,9 @@ for k in 1 2 3; do
     ip link set sw$k up; ip addr add 10.9.$k.1/24 dev sw$k
     ip route add 192.0.2.$k/32 via 10.9.$k.2 dev sw$k
 done
-printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/ifdown"
-printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/ifup"
+for cmd in ifdown ifup; do
+    printf '#!/bin/sh\necho "%s $1" >> "%s/netifd.log"\nexit 1\n' "$cmd" "$tmp" > "$tmp/bin/$cmd"
+done
 chmod +x "$tmp/bin/ifdown" "$tmp/bin/ifup"
 PATH="$tmp/bin:$PATH"
 export PATH
@@ -494,6 +495,7 @@ check "  правил выходов нет" "0" "$(ip rule show | grep -c 'fwma
 # — после стартового apply, и «разъехалась» он не говорит.
 check "старт: при первом запуске строк «разъехалась» нет" "0" "$raz0"
 check "  в active остался выбор прежнего демона" "1" "$(grep -c '^vpn sw' "$tmp/st/active")"
+check "  и отказ члена vpn.sw1" "1" "$(grep -c '^vpn\.sw1 - ' "$tmp/st/active")"
 STEER_SUPERVISE_EXE="$tmp/helper" unshare -m sh -c "mount -t sysfs sysfs /sys && exec \"$BIN\" \
     daemon --watch --supervise --apply --socket \"$tmp/steer.sock\" $S \
     --dnsd-flag --listen-port --dnsd-flag $LPORT --dnsd-flag --upstream-port --dnsd-flag $UPORT" \
@@ -692,22 +694,25 @@ check "  в журнале — почему" "1" \
     "$(drift4 'таблицы ядра steer нет в ядре Linux, а правила выходов стоят — её снял кто-то другой')"
 kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""
 
-# Выход в отказе: устройство поднято (operstate up), но трафик не несёт — адреса у него нет, и
-# проба отвечает «нет» сразу (молчащий адресат стоил бы шесть секунд на каждый из десяти шагов
-# ожидания подъёма). Сторож ставит on_fail=drop. До правки status отдавал здесь `up: true`, и
-# интерфейс рисовал живым выход, чей трафик стоит.
-ip addr flush dev sw1
-wait_for 'grep -q "^vpn - " "$tmp/st4/active" 2>/dev/null' 40
-check "отказ: сторож поставил on_fail (запись «-»)" "1" "$(grep -c '^vpn - ' "$tmp/st4/active")"
-check "  устройство при этом поднято" "1" "$(ip -o link show sw1 | grep -c 'state UP')"
-check "  status: устройство то же, up false, failed true" "sw1 False True" \
-    "$(c4 status | j outputs.vpn.device) $(c4 status | j outputs.vpn.up) $(c4 status | j outputs.vpn.failed)"
-check "  diag: выход — fail, трафик канала остановлен" "1" \
-    "$(c4 diag 2>/dev/null | grep -c '"verdict":"fail","what":"выход vpn: sw1 не отвечает, трафик канала остановлен"')"
-ip addr add 10.9.1.1/24 dev sw1
-wait_for 'grep -q "^vpn sw1 " "$tmp/st4/active" 2>/dev/null' 20
-check "  адрес вернули, проба ответила — failed снят, up true" "- True" \
-    "$(c4 status | j outputs.vpn.failed) $(c4 status | j outputs.vpn.up)"
+# Без шлюза Ethernet-выход ждёт маршрут в main: on_fail, причина в status, предупреждение в diag,
+# и устройство не перезапускается (ifdown/ifup не зовутся). Шлюз вернулся — выход снова живой.
+: > "$tmp/netifd.log"
+ip route del 192.0.2.1/32 via 10.9.1.2 dev sw1
+wait_for 'grep -q "^vpn - " "$tmp/st4/active" 2>/dev/null' 10
+check "нет шлюза: сторож поставил on_fail" "1" "$(grep -c '^vpn - ' "$tmp/st4/active")"
+check "  status: up false, failed нет, указана причина" "False False у устройства нет шлюза IPv4 в main" \
+    "$(c4 status | python3 -c 'import json,sys
+o = json.load(sys.stdin)["outputs"]["vpn"]
+print(o["up"], "failed" in o, o.get("why"))')"
+check "  diag: предупреждение о шлюзе IPv4" "1" \
+    "$(c4 diag 2>/dev/null | grep -c '"verdict":"warn","what":"выход vpn: у устройства sw1 нет шлюза IPv4"')"
+check "  сторож не звал ifdown/ifup" "" "$(cat "$tmp/netifd.log")"
+ip route add 192.0.2.1/32 via 10.9.1.2 dev sw1
+check "  шлюз вернулся — проба снова проходит" "1" \
+    "$(wait_for 'grep -q "^vpn sw1 " "$tmp/st4/active"' 20 && echo 1)"
+
+# Отказ пробы при живом устройстве (failed: true, on_fail) проверяет tests/ctlmatch.sh; снятый
+# адрес здесь снял бы и маршрут через шлюз — это случай «нет шлюза» выше.
 kill "$D"; wait "$DU" 2>/dev/null; D=""
 "$BIN" down --state-dir "$tmp/st4" >/dev/null 2>&1
 "$real_nft" delete table inet fw4

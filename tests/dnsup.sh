@@ -96,6 +96,9 @@ inS ip addr add 10.0.1.2/24 dev wan1; inS ip addr add 10.0.2.2/24 dev tun1
 inS ip link set wan1 up; inS ip link set tun1 up
 inS ip addr add 192.0.2.53/32 dev lo
 ip route add default via 10.0.1.2 dev wan0
+# Посторонний адрес даёт tun0 шлюз в main, не меняя обычный путь к DNS-серверу.
+tungw() { ip route replace 198.51.100.254/32 via 10.0.2.2 dev tun0; }
+tungw
 sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null
 inS sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null
 nft add table inet steer_probe 2>/dev/null || skip "nf_tables недоступен"
@@ -246,6 +249,7 @@ check "выход лёг: с адреса WAN за это время не при
 check "в наборе правил есть страж выхода vpn (postrouting_guard)" "1" \
     "$(nft list chain inet steer postrouting_guard 2>/dev/null | grep -c 'steer-guard:vpn')"
 ip link set tun0 up; ip addr add 10.0.2.1/24 dev tun0 2>/dev/null
+tungw
 "$BIN" apply --spec "$tmp/spec.yaml" $S >/dev/null 2>&1      # возвращает маршрут таблицы выхода
 sleep 5
 check "выход вернулся: DoT снова работает" fake "$(fake "$(ask d.dot.svc.test)")"

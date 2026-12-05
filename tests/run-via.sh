@@ -87,8 +87,10 @@ inA ip route add default via 10.70.0.1 dev wan0
 ip link add vx0 netns $A type veth peer name svx netns $S
 inA ip addr add 10.71.0.2/24 dev vx0; inA ip link set vx0 up
 inS ip addr add 10.71.0.1/24 dev svx; inS ip link set svx up
-# Сервер VLESS и адреса проб — на dummy сервера: отвечают с любого из двух путей (ARP на
-# чужой адрес ядро по умолчанию отдаёт с любого устройства).
+# Маршрут через svx даёт vx0 шлюз, но не ведёт к серверу или адресам проб.
+vxgw() { inA ip route replace 192.0.2.254/32 via 10.71.0.1 dev vx0; }
+vxgw
+# Сервер VLESS и адреса проб — на dummy сервера: отвечают с любого из двух путей.
 inS ip link add node type dummy
 inS ip addr add $NODE/32 dev node
 inS ip addr add 1.1.1.1/32 dev node
@@ -230,6 +232,7 @@ tbl=$(awk '$1=="vl"{print $3}' "$WORK/state/registry")
 if inA ip route show table "$tbl" | grep -v ' metric 65535' | grep -q blackhole; then
     ok "on_fail=drop у vl: blackhole в его таблице"; else bad "у vl нет blackhole"; fi
 inA ip link set vx0 up
+vxgw
 inA "$BIN" failover --spec "$WORK/spec.json" --state-dir "$WORK/state" > "$WORK/fo3.log" 2>&1 || true
 if inA ip route show table "$tbl" | grep -q 'default dev vl'; then
     ok "vx ожил — vl вернулся тем же проходом"; else bad "vl не вернулся"; sed 's/^/    /' "$WORK/fo3.log"; fi
