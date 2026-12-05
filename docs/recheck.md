@@ -58,10 +58,10 @@ rules:
 
 ```sh
 # В дереве steer: Docker/zig, Go 1.18+, инструмент s2p; без OpenWrt SDK.
-STEER_ARCH=x86_64 S2P=/root/splicicd/plugin-sdk/bin/s2p \
-  RECHECK_SRC=/root/recheck-steer sh build.sh
+STEER_ARCH=x86_64 S2P=/путь/к/plugin-sdk/bin/s2p \
+  RECHECK_SRC=/путь/к/исходникам/recheck sh build.sh
 # Без S2P_KEY частный архив и семя подписаны одним тестовым ключом.
-/root/splicicd/plugin-sdk/bin/s2p verify out-private/recheck-0.2.1-x86_64.s2p \
+/путь/к/plugin-sdk/bin/s2p verify out-private/recheck-0.2.1-x86_64.s2p \
   --pub build/s2p-testkey/test.pub
 make -j5 all test
 go test tools/recheck-helper/*.go
