@@ -71,6 +71,18 @@ int main(void) {
         expect(d, "cf-1.pin", crash >= 3 ? "pin" : NULL);
         expect(d, "cf-2.reg", "untouched");
     }
+    /* A replacement after recovery must not roll a COMMITTED decision back
+     * to the earlier key, even if the second switch also loses power. */
+    const char repick[] = "fedcba9876543210fedcba9876543210";
+    assert(!wb_slot_start(&s, d, "cf-1", id, id) && !wb_slot_put(&s.r.next, WB_CONF, "silent", 6) &&
+           !wb_slot_stage(&s) && !wb_slot_decide(&s, WB_SWITCHING) && !wb_slot_decide(&s, WB_COMMITTED));
+    assert(!wb_slot_publish(&s));
+    assert(!wb_slot_rebase(&s, d, "cf-1", repick, id) && s.r.phase == 0);
+    static struct wb_slot previous;
+    assert(!wb_slot_read(&previous, d, "cf-1") && previous.r.phase == WB_COMMITTED && !strcmp(previous.r.id, id));
+    assert(!wb_slot_put(&s.r.next, WB_CONF, "next", 4) && !wb_slot_stage(&s) && !wb_slot_decide(&s, WB_SWITCHING));
+    assert(!wb_slot_read(&s, d, "cf-1") && !strcmp(s.r.id, repick) && !wb_slot_publish(&s) && !wb_slot_retire(&s));
+    expect(d, "cf-1.conf", "silent");
     struct wb_endpoint ep = {.ip = "2001:db8::2", .port = 777, .since = 88}, back = {0};
     assert(!wb_point_set(d, "cf-1", 1, &ep) && !wb_point_get(d, "cf-1", 1, &back));
     assert(!strcmp(back.ip, ep.ip) && back.port == 777 && back.since == 88);

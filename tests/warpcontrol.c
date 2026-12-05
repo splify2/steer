@@ -1,12 +1,21 @@
 /* No registration, TLS or netlink code linked into the offline adapter. */
 #include "wbcontrol.h"
 #include "wbexpand.h"
+#include "wbtask.h"
 #include "ownerlease.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "scan-owner")) {
+        int lease = -1, peer = wb_owner_receive(atoi(argv[2]), &lease), slot;
+        struct wb_work work;
+        if (peer < 0 || wb_take(peer, &work, &slot) != 1 || work.t.act != WB_SCAN || owner_enter(lease))
+            return 1;
+        owner_lock(lease, 1, F_UNLCK);
+        return write(peer, "A", 1) == 1 ? 0 : 1;
+    }
     if (argc == 3 && !strcmp(argv[1], "owner")) {
         int lease = -1, peer = wb_owner_receive(atoi(argv[2]), &lease), slot;
         if (peer < 0 || recv(peer, &slot, sizeof slot, 0) != sizeof slot) return 1;

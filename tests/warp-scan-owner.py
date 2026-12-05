@@ -125,7 +125,9 @@ with tempfile.TemporaryDirectory() as tmp:
             with sp.Popen([sys.executable, "-Bu", peerpy, "scan-probe"], stdout=sp.PIPE) as peer:
                 try:
                     assert select.select([peer.stdout], [], [], 5)[0] and int(peer.stdout.readline()) == 8443
-                    launcher = "import os,sys;os.dup2(int(sys.argv[1]),3,inheritable=True);os.execv(sys.argv[2],sys.argv[2:])"
+                    # The service may start with no stdin; tmpfile() then gets
+                    # fd 0 and dup2(0, 0) alone does not clear CLOEXEC.
+                    launcher = "import os,sys;os.dup2(int(sys.argv[1]),3,inheritable=True);os.close(0);os.execv(sys.argv[2],sys.argv[2:])"
                     with sp.Popen(
                         [
                             sys.executable,

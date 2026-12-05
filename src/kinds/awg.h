@@ -217,6 +217,8 @@ void awg_hs_memory(int on);
  * последнее рукопожатие (секунды эпохи, 0 — не было) и счётчики. */
 int awg_scan_up(const char *dev, const char *conf, uint32_t fwmark, const char *over, int ns,
                 char *err, size_t en);
+/* Только на уже созданном устройстве в пространстве подбора. Снимает старого пира. */
+int awg_scan_retarget(const char *dev, const char *conf, uint32_t fwmark, int ns, char *err, size_t en);
 void awg_scan_down(const char *dev, int ns);
 int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx);
 /* Есть ли в ядре AmneziaWG (иначе — только обычный WireGuard, без обфускации). */

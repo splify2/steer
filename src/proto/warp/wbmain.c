@@ -63,14 +63,16 @@
 #include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
-#define LOG(...) fprintf(stderr, "steer[warpbox]: " __VA_ARGS__)
+#define LOG(...) fprintf(stderr, "steer-warpbox: " __VA_ARGS__)
 
 #define WB_CHECK_S 30           /* проход сторожа: отказ туннеля ядро узнаёт отсюда (событие member) */
 #define WB_FAILS 2              /* столько проходов подряд без признаков жизни — замена */
+#define WB_RECOVERY_REFRESHES 2 /* сколько раз проверяем восстановленную точку вместо разведки */
 #define WB_REKEY_AT 3           /* на какой замене подряд — новые ключи */
 #define WB_REG_RETRY_S 120
 #define WB_MQ_GRACE_S 15        /* туннелю MASQUE после новой точки — на рукопожатие и CONNECT */
@@ -1045,6 +1047,7 @@ int wb_diag_child(const struct pk_args *a) {
     if (!slot || !end || *end || slot < 1 || (size_t)slot > w.n)
         return 2;
     struct member *m = &w.m[slot - 1];
+    LOG("%s: начинаю разведку точек WARP\n", m->name);
     struct probe_output out = {0};
     const char *error = NULL;
     if ((m->over[0] || m->sock_req) && (!m->sock_mark || !m->probe_safe))
@@ -1138,7 +1141,10 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     pid_t owner = getpid(), pid = fork();
     if (!pid) {
         int conf = fileno(w->snapshot);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner || dup2(conf, 0) < 0 || dup2(sv[1], 1) < 0)
+        /* A service can start with stdin closed. Then tmpfile() uses fd 0
+         * itself, and dup2(0, 0) alone leaves it close-on-exec. */
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner || dup2(conf, 0) < 0 || dup2(sv[1], 1) < 0 ||
+            fcntl(0, F_SETFD, 0) < 0 || fcntl(1, F_SETFD, 0) < 0)
             _exit(126);
         close(3);
         char *const argv[] = {"warpbox", "warp-diagnostic", "--slot", slot, "--conf", "-", NULL};
@@ -1171,6 +1177,10 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
         do {
             waited = waitpid(pid, &status, 0);
         } while (waited < 0 && errno == EINTR);
+        if (waited == pid && WIFEXITED(status) && WEXITSTATUS(status))
+            LOG("%s: процесс разведки завершился с кодом %d\n", m->name, WEXITSTATUS(status));
+        if (waited == pid && WIFSIGNALED(status) && (ok || WTERMSIG(status) != SIGKILL))
+            LOG("%s: процесс разведки завершён сигналом %d\n", m->name, WTERMSIG(status));
         if (ok && waited == pid && WIFEXITED(status) && !WEXITSTATUS(status)) {
             memcpy(b.profile, result.points.bind.profile, sizeof b.profile);
             if (result.error[0])
@@ -1184,6 +1194,8 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     }
     close(sv[0]);
 done:
+    if (err)
+        LOG("%s: разведка WARP завершилась: %s\n", m->name, err);
     if (error)
         snprintf(error, 32, "%s", err ? err : "");
     else {
@@ -1421,12 +1433,14 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     if (prepare > deadline)
         prepare = deadline;
     int act = work->t.act;
+    int recovering = m->recovery;
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, work->t.rev);
     strcpy(q.member, m->name);
     strcpy(q.job, work->t.id);
     int lease, dir = -1;
-    if (m->recovery) {
+    if (recovering && (!m->recovery_ready || !m->awg ||
+                       (act != WB_REPICK && act != WB_APPLY && act != WB_ROTATE))) {
         r->error = "interrupted";
         r->preserved = -1;
         return;
@@ -1535,7 +1549,9 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         }
         dir = cache_dir(w);
         store = calloc(1, sizeof *store);
-        if (!store || dir < 0 || wb_slot_start(store, dir, m->stem, work->t.id, work->t.rev)) {
+        if (!store || dir < 0 ||
+            (recovering ? wb_slot_rebase(store, dir, m->stem, work->t.id, work->t.rev)
+                        : wb_slot_start(store, dir, m->stem, work->t.id, work->t.rev))) {
             r->error = "io_error";
             goto out;
         }
@@ -1601,6 +1617,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     if (store && (wb_slot_stage(store) || wb_slot_decide(store, WB_SWITCHING))) {
         r->error = "io_error";
         m->recovery = wb_slot_read(store, dir, m->stem) != 1;
+        m->recovery_ready = 0;
+        m->recovery_refreshes = 0;
         if (m->recovery)
             r->preserved = -1;
         close(lease);
@@ -1630,6 +1648,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         wb_slot_retire(store)) {
                         r->error = "io_error";
                         m->recovery = 1;
+                        m->recovery_ready = 0;
+                        m->recovery_refreshes = 0;
                         close(lease);
                         break; /* decision on disk wins, never blindly revert */
                     }
@@ -1645,6 +1665,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         if (act == WB_ROTATE)
                             m->reg = rotated;
                     }
+                    m->recovery = m->recovery_ready = m->recovery_refreshes = 0;
+                    m->recovery_retry = 0;
                 }
                 close(lease);
             }
@@ -1664,8 +1686,13 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     }
     if (!m->ok) {
         r->preserved = r->error && !strcmp(r->error, "rollback_failed") ? 0 : -1;
-        if (store)
+        if (store) {
             m->recovery = 1;
+            if (!recovering) {
+                m->recovery_ready = 0;
+                m->recovery_refreshes = 0;
+            }
+        }
     }
 release:
     if (m->recovery) {
@@ -1699,6 +1726,7 @@ out:
     explicit_bzero(&next, sizeof next);
     explicit_bzero(&cfg, sizeof cfg);
 }
+static int fix_save(struct wb *);
 /* Called by the current owner only. A durable decision selects one whole
  * image. A failed verification keeps the intent and slot out of service. */
 static int saved_point(struct wb *w, struct member *m, int dir) {
@@ -1781,6 +1809,7 @@ static void recovery_one(struct wb *w, struct member *m) {
     if (phase(&q, OG_HOLD, &lease))
         goto out;
     int bad = wb_slot_publish(s) || saved_point(w, m, dir) || !m->ip[0] || wb_reg_load(m->reg_path, &m->reg);
+    m->recovery_ready = !bad;
     close(lease);
     m->have_reg = !bad;
     if (!bad && w->mq) {
@@ -1795,16 +1824,32 @@ static void recovery_one(struct wb *w, struct member *m) {
     struct proof p;
     geo_session(m, 0);
     m->generation++;
-    if (!bad && !activate(w, m, &q, 0, &c, &p) && !verify(w, m, &p, mono_s() + 30) && !phase(&q, OG_COMMIT, &lease)) {
-        if (current_proof(m, &p) && !wb_slot_retire(s))
-            m->recovery = 0;
-        close(lease);
+    if (!bad) {
+        if (m->awg)
+            m->recovery_refreshes++;
+        if (!activate(w, m, &q, 0, &c, &p) && !verify(w, m, &p, mono_s() + 30) &&
+            !phase(&q, OG_COMMIT, &lease)) {
+            if (current_proof(m, &p) && !wb_slot_retire(s))
+                m->recovery = 0;
+            close(lease);
+        }
+        m->last_probe = time(NULL);
     }
     if (!phase(&q, OG_RELEASE, &lease))
         close(lease);
     else
         m->recovery = 1;
     m->ok = !m->recovery;
+    if (m->ok)
+        m->recovery_ready = m->recovery_refreshes = 0;
+    if (m->awg && m->recovery_ready && w->scheduled) {
+        struct wb_clock c;
+        pthread_mutex_lock(&w->counters);
+        if (!w->fix_bad && !wb_clock_read(&c) &&
+            wf_observe(w->fix.slot + (m - w->m), &w->policy, &c, m->last_probe, 0, &m->streak))
+            fix_save(w);
+        pthread_mutex_unlock(&w->counters);
+    }
     m->said = 2;
     member_say(m, !m->recovery);
     if (m->strict)
@@ -1868,11 +1913,14 @@ static const char *check_budget(struct member *m, int rotate, int64_t *wait) {
 static int auto_one(struct wb *w, size_t i, int optimize) {
     struct member *m = w->m + i;
     int slot = i + 1;
-    if (m->recovery) {
+    int recovering = m->recovery && m->awg && m->recovery_ready && m->recovery_refreshes >= WB_RECOVERY_REFRESHES;
+    if (m->recovery && !recovering) {
         uint64_t generation = m->generation;
         recovery_one(w, m);
         return generation != m->generation;
     }
+    if (recovering && (w->repair_off || mono_s() < m->recovery_retry))
+        return 0;
     if (!m->have_reg || !m->ip[0])
         return 0;
     struct wb_clock c;
@@ -1883,7 +1931,10 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
     if (!w->fix_bad && !m->pin_since && !s->running) {
-        if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
+        if (recovering) {
+            if (!scheduled || (s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max))
+                action = WB_REPICK;
+        } else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
             action = w->policy.rotate && s->attempts + 1 >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
         else if (!m->ok && !w->scheduled && !w->repair_off && m->fails >= WB_FAILS)
             action = m->replaced + 1 >= WB_REKEY_AT ? WB_ROTATE : WB_REPICK;
@@ -1897,6 +1948,11 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_unlock(&w->counters);
     if (!action)
         return 0;
+    if (recovering) {
+        m->recovery_retry = mono_s() + WB_CHECK_S;
+        LOG("%s: сохранённая точка %s:%u не ожила после %u перенастроек — подбираю другую\n",
+            m->name, m->ip, m->port, m->recovery_refreshes);
+    }
     struct wb_work job = {
         .dir = -1, .active = -1, .t = {.act = action, .n = w->n, .slot = slot, .flags = m->ok ? WB_IMPROVE : 0}};
     if (wb_random_id(job.t.id))
@@ -1946,6 +2002,8 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         return 0;
     struct wb_row row = {.slot = slot};
     change_one(w, m, &job, &row, mono_s() + 300 + 60);
+    if (recovering && m->recovery)
+        m->recovery_retry = mono_s() + WB_CHECK_S;
     if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
         pthread_mutex_lock(&w->counters);
         strcpy(m->paused, "rate_limited");
@@ -2038,22 +2096,30 @@ static void *reset_worker(void *arg) {
         if (poll(&q, 1, 500) > 0 && !(q.revents & POLLHUP))
             kind = wb_take(peer, &work, &slot);
         if (kind == 1) {
+            int admitted = 0;
             if ((work.t.act >= WB_SCAN && work.t.act <= WB_ROTATE) && work.t.n == (int)w->n &&
                 work.t.slot >= (work.t.act == WB_SCAN || work.t.act == WB_APPLY || work.t.act == WB_UNPIN) &&
                 (size_t)work.t.slot <= w->n && !strcmp(work.t.out, w->po->tun.name) && owner_enter(lease) == 0) {
-                int busy = pthread_mutex_trylock(&w->mutation);
+                admitted = !pthread_mutex_trylock(&w->mutation);
                 owner_lock(lease, 1, F_UNLCK);
-                send(peer, busy ? "B" : "A", 1, MSG_NOSIGNAL);
-                if (!busy) {
-                    if (work.t.act == WB_SCAN)
-                        run_scan(w, &work, NULL, mono_s() + 300);
-                    else
-                        run_mutation(w, &work);
-                    pthread_mutex_unlock(&w->mutation);
-                }
+                if (!admitted) flock(work.active, LOCK_UN);
+                send(peer, admitted ? "A" : "B", 1, MSG_NOSIGNAL);
             }
+            close(lease);
+            close(peer);
+            if (admitted) {
+                if (work.t.act == WB_SCAN)
+                    run_scan(w, &work, NULL, mono_s() + 300);
+                else
+                    run_mutation(w, &work);
+                pthread_mutex_unlock(&w->mutation);
+            }
+            /* SCM_RIGHTS and fork share the flock description. Release it even
+             * if a duplicate of this descriptor hasn't been closed yet. */
+            flock(work.active, LOCK_UN);
             close(work.active);
             close(work.dir);
+            continue;
         }
         if (kind == 0 && slot >= 0 && (size_t)slot <= w->n && owner_enter(lease) == 0) {
             if (pthread_mutex_trylock(&w->mutation)) {

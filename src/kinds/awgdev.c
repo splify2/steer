@@ -1418,6 +1418,44 @@ gone:
     return -1;
 }
 
+int awg_scan_retarget(const char *dev, const char *conf, uint32_t mark, int ns, char *err, size_t en) {
+    static struct awg_conf c;
+    struct awg_secrets s;
+    if (awg_conf_load(conf, &c, &s, err, en))
+        return -1;
+    int old = -1, fd = -1;
+    int e = ns < 0 ? EINVAL : ns_enter(ns, &old);
+    uint8_t *msg = NULL;
+    const size_t cap = 65536 + 5 * AWG_MAX_ISTR;
+    if (!e) {
+        char kind[32];
+        uint16_t fam;
+        int ver;
+        e = awg_dev_link_query(dev, kind, sizeof kind, NULL);
+        if (!e && (!awg_dev_ours(kind) || genl_family(kind, &fam, &ver)))
+            e = ENODEV;
+        int is_awg = !e && !strcmp(kind, AWG_GENL_NAME);
+        if (!e && ((is_awg && awg_conf_min_version(&c, NULL) > ver) || (!is_awg && awg_conf_needs_awg(&c)) ||
+                   resolve_peers(&c, dev, 0, 1)))
+            e = EINVAL;
+        if (!e && !(msg = malloc(cap)))
+            e = ENOMEM;
+        if (!e) {
+            /* REPLACE_PEERS removes the old peer/session before installing the new one;
+             * the interface, its addresses/routes and the UDP socket's birth namespace stay. */
+            size_t n = awg_build_set(msg, cap, fam, ver, is_awg, dev, &c, &s, mark, 1, ++g_seq);
+            e = !n ? EMSGSIZE : (fd = nl_open(NETLINK_GENERIC)) < 0 ? errno : nl_talk(fd, msg, n, NULL, NULL);
+        }
+    }
+    if (fd >= 0) close(fd);
+    ns_leave(old);
+    if (msg) { wipe(msg, cap); free(msg); }
+    awg_secrets_wipe(&s);
+    awg_conf_free(&c);
+    if (e) snprintf(err, en, "%s: не сменить пира подбора: %s", dev, strerror(e));
+    return e ? -1 : 0;
+}
+
 void awg_scan_down(const char *dev, int ns) {
     int old = -1;
     if (ns >= 0 && ns_enter(ns, &old) != 0) return;

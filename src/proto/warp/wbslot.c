@@ -139,6 +139,17 @@ int wb_slot_start(struct wb_slot *s, int dir, const char *stem, const char *id, 
     s->r.next = s->r.old;
     return 0;
 }
+int wb_slot_rebase(struct wb_slot *s, int dir, const char *stem, const char *id, const char *rev) {
+    if (wb_slot_read(s, dir, stem) != 0 || !hex(id) || !hex(rev))
+        return -1;
+    if (s->r.phase == WB_COMMITTED)
+        s->r.old = s->r.next;
+    s->r.next = s->r.old;
+    s->r.phase = 0;
+    strcpy(s->r.id, id);
+    strcpy(s->r.rev, rev);
+    return 0;
+}
 int wb_slot_stage(struct wb_slot *s) {
     if (s->r.phase || used(&s->r.next) > WB_IMAGE_MAX)
         return -1;

@@ -16,6 +16,9 @@ struct member {
     int live_ok;
     int probe_safe, trace_used;
     _Atomic int recovery;
+    int recovery_ready;         /* целый образ выбран и восстановлен на диске (не обязательно жив) */
+    unsigned recovery_refreshes;
+    int64_t recovery_retry;     /* BOOTTIME: окно для ручных действий после неудачной разведки */
     long long pin_since, retry_at;
     int streak;
     char paused[32];

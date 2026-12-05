@@ -1217,6 +1217,14 @@ warp-candidate-test: $(BUILD)/warpcandidates
 	$<
 test: warp-candidate-test
 
+$(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbconf.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep -o $@ $^
+.PHONY: warp-scan-test
+warp-scan-test: $(BUILD)/warpscan
+	$<
+test: warp-scan-test
+
 .PHONY: warp-scan-owner-test
 warp-scan-owner-test:
 	python3 -B tests/warp-scan-owner.py "$(PKG)"
@@ -1251,6 +1259,17 @@ test: warp-fix-test
 .PHONY: warp-transaction-test
 warp-transaction-test:
 	sh tests/warp-transaction.sh "$(PKG)"
+
+WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
+WARP_TXN_WRAP := wb_gate wb_gate_info wb_ping_dev awg_scan_stat wb_trace_dev if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c $(WARP_TXN_SRC) src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
+		-o $@ $(filter-out src/proto/warp/wbmain.c,$^) -pthread
+.PHONY: warp-recovery-test
+warp-recovery-test: $(BUILD)/warp-recovery
+	@t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; cd "$$t" && "$(abspath $<)"
+test: warp-recovery-test
 
 .PHONY: tags-test
 tags-test: all

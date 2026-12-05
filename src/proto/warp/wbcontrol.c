@@ -451,9 +451,20 @@ static void marker_id(int dir,const char *path,const char *out,char id[33]) {
     }
     close(fd);
 }
-static void active_id(int dir,const char *out,char id[33]) {
-    char path[64];snprintf(path,sizeof path,".work-%s",out);marker_id(dir,path,out,id);
-    if(!*id)marker_id(dir,".active",out,id);
+static void active_id(int dir, const char *out, char id[33]) {
+    char path[64];
+    snprintf(path, sizeof path, ".work-%s", out);
+    const char *markers[] = {path, ".active"};
+    for (size_t i = 0; i < sizeof markers / sizeof *markers; i++) {
+        marker_id(dir, markers[i], out, id);
+        if (!*id) continue;
+        char file[80];
+        snprintf(file, sizeof file, "%s@%s", out, id);
+        struct receipt r;
+        if (load(dir, file, &r) != 1 || r.state == QUEUED)
+            return;
+        id[0] = 0; /* A terminal receipt outlives even a stray copy of the marker FD. */
+    }
 }
 /* The directory lock serializes writers. A separate lock identifies the actual
  * mutation, not stale intents from an unrelated interrupted request. */
@@ -578,7 +589,7 @@ static int progress(int dir, const char *file, const char *id, const struct rece
     if (live)
         fputs("null", stdout);
     else
-        printf("%lld", at);
+        printf("%lld", r->finished ? r->finished : at);
     printf(",\"state\":\"%s\",\"phase\":\"%s\",\"scan\":null,\"results\":[",
            live   ? "running"
            : good ? "partial"
@@ -701,8 +712,6 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         char live[33]="";active_id(dir,out,live);
         if (r.act != WB_RESET) {
             int got = report(dir, file, id, &r);
-            if (!got)
-                got = progress(dir, file, id, &r, !strcmp(live, id));
             if (got < 0)
                 goto end;
             if (got) {
@@ -716,6 +725,15 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             if (save(dir, file, &r)) goto end;
         }
         if (exclusive && r.state != QUEUED && audit(dir, out, id, &r)) goto end;
+        if (r.act != WB_RESET) {
+            int got = progress(dir, file, id, &r, r.state == QUEUED && !strcmp(live, id));
+            if (got < 0)
+                goto end;
+            if (got) {
+                rc = 0;
+                goto leave;
+            }
+        }
         rc = job(id, &r, 0);
         goto leave;
     }

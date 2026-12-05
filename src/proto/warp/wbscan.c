@@ -3,12 +3,13 @@
  *
  * КАНДИДАТЫ. Адреса Cloudflare, на которых отвечает WARP: пулы 162.159.192/193/195, 188.114.96–99
  * и несколько 8.x; от каждого пула — «.1» и ещё WB_RAND случайных адресов из пулов. Порты: основные
- * 2408 500 1701 4500, а если все молчат (провайдер режет порты WARP) — 50 запасных. Какие порты
+ * 2408 500 1701 4500 987, а если все молчат (провайдер режет порты WARP) — запасные. Какие порты
  * отвечают, выясняется один раз и помнится WB_PORTS_TTL (файл в каталоге состояния).
  *
- * РАЗВЕДКА РАЗОМ. Рукопожатие с кандидатами проверяется сразу на WB_PAR устройствах подбора (у ZM — 8
- * фоновых процессов shell; устройство ядра дешевле, и 16 вдвое сокращают разведку)
- * (PersistentKeepalive 5 — рукопожатие начинается без трафика); ответившие идут первыми.
+ * РАЗВЕДКА РАЗОМ. Для быстрого прохода рукопожатие с кандидатами проверяется сразу на WB_PAR устройствах
+ * (PersistentKeepalive 5 — рукопожатие начинается без трафика); ответившие идут первыми. Если
+ * все основные порты молчат, прежде чем отбрасывать их, проверяем по одному: ответчик может
+ * отвергать одновременные инициации с одним ключом. У кандидатов такой проход — сам приговор.
  *
  * ПРИГОВОР — по одной точке на устройстве с адресом и маршрутом в пространстве подбора:
  *   рукопожатие (до WB_HS_WAIT с; нет — ещё до двух других открытых портов),
@@ -62,10 +63,10 @@ static const char *const POOLS[] = {
 };
 #define POOLS_N (sizeof(POOLS) / sizeof(POOLS[0]))
 
-static const unsigned PORTS[] = { 2408, 500, 1701, 4500 };
+static const unsigned PORTS[] = { 2408, 500, 1701, 4500, 987 };
 static const unsigned PORTS_EXT[] = {
     854, 859, 864, 878, 880, 890, 891, 894, 903, 908, 928, 934, 939, 942, 943, 945, 946, 955, 968,
-    987, 988, 1002, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 2506, 3138, 3476, 3581,
+    988, 1002, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 2506, 3138, 3476, 3581,
     3854, 4177, 4198, 4233, 5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
 };
 
@@ -84,10 +85,10 @@ static unsigned rnd(unsigned n) {
     return n ? v % n : 0;
 }
 
-static long mono_ms(void) {
+static int64_t mono_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static void sleep_ms(long ms) {
@@ -99,7 +100,8 @@ static void sleep_ms(long ms) {
 
 /* ---- устройства подбора --------------------------------------------------------------------- */
 
-static int dev_up(struct wb_scan *s, const char *dev, const char *ip, unsigned port, int addr, int keepalive) {
+static int dev_try(struct wb_scan *s, const char *dev, const char *ip, unsigned port, int addr, int keepalive,
+                   int reuse) {
     char conf[512], ep[40];
     snprintf(conf, sizeof(conf), "%s/%s.conf", s->dir, dev);
     snprintf(ep, sizeof(ep), "%s:%u", ip, port);
@@ -107,7 +109,8 @@ static int dev_up(struct wb_scan *s, const char *dev, const char *ip, unsigned p
                          .keepalive = keepalive };
     if (wb_conf_write(conf, &c) != 0) { LOG("файл %s не записан: %s\n", conf, strerror(errno)); return -1; }
     char err[256];
-    int rc = awg_scan_up(dev, conf, s->fwmark, s->over, s->ns, err, sizeof(err));
+    int rc = reuse ? awg_scan_retarget(dev, conf, s->fwmark, s->ns, err, sizeof(err))
+                   : awg_scan_up(dev, conf, s->fwmark, s->over, s->ns, err, sizeof(err));
     unlink(conf);
     if (rc) LOG("%s\n", err);
     return rc;
@@ -115,7 +118,8 @@ static int dev_up(struct wb_scan *s, const char *dev, const char *ip, unsigned p
 
 /* Разведка: рукопожатие с каждой точкой eps[i] разом, по WB_PAR устройств. ok[i] = 1 — ответила.
  * -1 — устройства подбора не создаются вовсе (проверять так нельзя). */
-static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, size_t n, int *ok, long wait_ms) {
+static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, size_t n, int *ok, long wait_ms,
+                     const char *what) {
     size_t made_total = 0;
     for (size_t b = 0; b < n; b += WB_PAR) {
         size_t m = n - b < WB_PAR ? n - b : WB_PAR;
@@ -123,11 +127,11 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
         char dev[WB_PAR][16];
         for (size_t k = 0; k < m; k++) {
             snprintf(dev[k], sizeof(dev[k]), "wp%06x%02x", (unsigned)getpid()&0xffffff, (unsigned)k);
-            up[k] = dev_up(s, dev[k], ips[b + k], ports[b + k], 0, 5) == 0;
+            up[k] = dev_try(s, dev[k], ips[b + k], ports[b + k], 0, 5, 0) == 0;
             made_total += (size_t)up[k];
             ok[b + k] = 0;
         }
-        long end = mono_ms() + wait_ms;
+        int64_t end = mono_ms() + wait_ms;
         for (;;) {
             int left = 0;
             for (size_t k = 0; k < m; k++) {
@@ -140,10 +144,16 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
             if (!left || mono_ms() >= end) break;
             sleep_ms(250);
         }
-        for (size_t k = 0; k < m; k++) if (up[k]) awg_scan_down(dev[k], s->ns);
+        for (size_t k = 0; k < m; k++) {
+            if (up[k]) awg_scan_down(dev[k], s->ns);
+            LOG("разведка разом, %s %s:%u — %s\n", what, ips[b + k], ports[b + k],
+                ok[b + k] ? "ответила" : up[k] ? "молчит" : "не удалось проверить");
+        }
     }
     return made_total ? 0 : -1;
 }
+
+static int link_try(struct wb_scan *, const char *, const char *, unsigned, int *, const char *);
 
 /* ---- порты ---------------------------------------------------------------------------------- */
 
@@ -188,14 +198,30 @@ static size_t ports_find(struct wb_scan *s, unsigned *out) {
     size_t m = 0;
     for (size_t f = 0; f < fn; f++)
         for (size_t i = 0; i < pk; i++) { snprintf(ips[m], 16, "%s", FAM[f]); pt[m++] = PORTS[i]; }
-    if (prescreen(s, ips, pt, m, okv, WB_PRE_WAIT_MS) != 0) goto out;
+    prescreen(s, ips, pt, m, okv, WB_PRE_WAIT_MS, "точка проверки порта");
     /* Порт открыт, если ответил хоть на одном адресе; порядок — как в PORTS. */
     for (size_t i = 0; i < pk && n < WB_PORTS_MAX; i++)
         for (size_t f = 0; f < fn; f++) if (okv[f * pk + i]) { out[n++] = PORTS[i]; break; }
+    if (!n) {
+        LOG("разведка разом не нашла открытых портов WARP — проверяю основные по одному\n");
+        char dev[16];
+        snprintf(dev, sizeof dev, "ws%06x", (unsigned)getpid() & 0xffffff);
+        int up = 0;
+        for (size_t f = 0; f < fn && !n; f++)
+            for (size_t i = 0; i < pk && n < WB_PORTS_MAX; i++) {
+                int lr = link_try(s, dev, FAM[f], PORTS[i], &up, "точка проверки порта");
+                if (lr < 0) {
+                    if (up) awg_scan_down(dev, s->ns);
+                    goto out;
+                }
+                if (!lr) out[n++] = PORTS[i];
+            }
+        if (up) awg_scan_down(dev, s->ns);
+    }
     if (!n && !s->quick) {
-        LOG("основные порты WARP (2408 500 1701 4500) молчат — проверяю 50 запасных, это до минуты\n");
+        LOG("основные порты WARP (2408 500 1701 4500 987) молчат — проверяю запасные\n");
         for (size_t i = 0; i < ext; i++) { snprintf(ips[i], 16, "%s", FAM[0]); pt[i] = PORTS_EXT[i]; }
-        if (prescreen(s, ips, pt, ext, okv, WB_EXT_WAIT_MS) == 0)
+        if (prescreen(s, ips, pt, ext, okv, WB_EXT_WAIT_MS, "точка проверки порта") == 0)
             for (size_t i = 0; i < ext && n < WB_PORTS_MAX; i++) if (okv[i]) out[n++] = PORTS_EXT[i];
         if (n) {
             char l[64] = "";
@@ -307,30 +333,34 @@ static int busy_ip(const struct wb_scan *s, const char *ip) {
     return 0;
 }
 
-static int wait_hs(struct wb_scan *s, const char *dev, long ms) {
-    long end = mono_ms() + ms;
-    do {
+static int wait_hs(struct wb_scan *s, const char *dev, int64_t end) {
+    for (;;) {
         int64_t hs;
         uint64_t rx, tx;
         if (awg_scan_stat(dev, s->ns, &hs, &rx, &tx) == 0 && hs > 0) return 1;
-        sleep_ms(250);
-    } while (mono_ms() < end);
-    return 0;
+        int64_t left = end - mono_ms();
+        if (left <= 0) return 0;
+        sleep_ms(left < 250 ? (long)left : 250);
+    }
 }
 
 /* Рукопожатие с ip:port на устройстве приговора; эхо-запрос его подталкивает. */
-static int link_try(struct wb_scan *s, const char *dev, const char *ip, unsigned port) {
-    awg_scan_down(dev, s->ns);
-    if (dev_up(s, dev, ip, port, 1, 25) != 0) return -1;
+static int link_try(struct wb_scan *s, const char *dev, const char *ip, unsigned port, int *up, const char *what) {
+    if (dev_try(s, dev, ip, port, 1, 25, *up) != 0) {
+        LOG("разведка по одной, %s %s:%u — не удалось проверить\n", what, ip, port);
+        return -1;
+    }
+    *up = 1;
+    int64_t end = mono_ms() + WB_HS_WAIT_MS;
     int old;
     if (wb_ns_enter(s->ns, &old) == 0) {
         struct wb_ping pg;
         wb_ping_burst("1.1.1.1", 1, 0, 0, &pg);
         wb_ns_leave(old);
     }
-    if (wait_hs(s, dev, WB_HS_WAIT_MS)) return 0;
-    awg_scan_down(dev, s->ns);
-    return 1;
+    int answered = wait_hs(s, dev, end);
+    LOG("разведка по одной, %s %s:%u — %s\n", what, ip, port, answered ? "ответила" : "молчит");
+    return !answered;
 }
 
 static void out_add(struct wb_scan *s, const struct wb_pt *p) {
@@ -372,7 +402,6 @@ static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
         }
         wb_ns_leave(old);
     }
-    awg_scan_down(dev, s->ns);
     if (pr != 0 || !pg.got) return J_SILENT;
     p->loss = pg.loss;
     p->rtt = pg.rtt;
@@ -382,13 +411,13 @@ static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
 
 /* Точка, которая уже стоит в туннеле (s->also_ip), — той же мерой, что кандидаты: смена на ходу
  * сравнивает их на равных (wbmain.c, «самая быстрая точка»). */
-static void judge_also(struct wb_scan *s, const char *dev) {
+static void judge_also(struct wb_scan *s, const char *dev, int *up) {
     struct wb_pt *p = &s->also;
     memset(p, 0, sizeof(*p));
     snprintf(p->ip, sizeof(p->ip), "%s", s->also_ip);
     p->port = s->also_port;
     s->also_ok = 0;
-    if (link_try(s, dev, s->also_ip, s->also_port) != 0) {
+    if (link_try(s, dev, s->also_ip, s->also_port, up, "текущая точка") != 0) {
         LOG("текущая точка %s:%u — рукопожатия нет\n", s->also_ip, s->also_port);
         return;
     }
@@ -437,16 +466,17 @@ int wb_scan_run(struct wb_scan *s) {
         size_t *idx = calloc(cn, sizeof(*idx));
         if (ips && idx) {
             for (size_t i = 0; i < cn; i++) {
-                if (busy_ip(s, cand[i])) continue;
+                if (busy_ip(s, cand[i]) || (s->also_ip && !strcmp(cand[i], s->also_ip))) continue;
                 memcpy(ips[m], cand[i], 16);
                 cport[m] = p0;
                 idx[m++] = i;
             }
             int *okv = calloc(m ? m : 1, sizeof(*okv));
-            if (okv && m && prescreen(s, ips, cport, m, okv, WB_PRE_WAIT_MS) == 0) {
+            if (okv && m && prescreen(s, ips, cport, m, okv, WB_PRE_WAIT_MS, "точка") == 0) {
                 size_t na = 0;
                 for (size_t k = 0; k < m; k++) if (okv[k]) { alive[idx[k]] = 1; na++; }
                 LOG("рукопожатие разом: ответили %zu из %zu точек (порт %u)\n", na, m, p0);
+                if (!na) LOG("разведка разом не нашла точек WARP — проверяю по одной\n");
             }
             free(okv);
         }
@@ -461,7 +491,8 @@ int wb_scan_run(struct wb_scan *s) {
         for (size_t i = 0; i < cn; i++) if (alive[i] == pass) order[order_n++] = i;
 
     char dev[16];snprintf(dev,sizeof dev,"wv%06x",(unsigned)getpid()&0xffffff);
-    if (s->also_ip && s->also_ip[0]) judge_also(s, dev);
+    int up = 0;
+    if (s->also_ip && s->also_ip[0]) judge_also(s, dev, &up);
     size_t good = 0;
     int altleft = 2;
     /* Хватит, когда набралось want хороших — или want + 2 годных любого класса: если все колонии
@@ -476,14 +507,14 @@ int wb_scan_run(struct wb_scan *s) {
         memset(&p, 0, sizeof(p));
         snprintf(p.ip, sizeof(p.ip), "%s", ip);
         p.port = p0; p.loss=p.rtt=-1;
-        int lr = link_try(s, dev, ip, p0);
+        int lr = link_try(s, dev, ip, p0, &up, "точка");
         if (lr < 0) break;                       /* устройство не создаётся — дальше то же */
         if (lr > 0) {
             unsigned alt = 0;
             if (altleft > 0 && pn > 1) {
                 altleft--;
                 for (size_t k = 0; k < pn && !alt; k++)
-                    if (ports[k] != p0 && link_try(s, dev, ip, ports[k]) == 0) alt = ports[k];
+                    if (ports[k] != p0 && link_try(s, dev, ip, ports[k], &up, "точка") == 0) alt = ports[k];
             }
             if (!alt) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — рукопожатия нет\n", ip, p0); continue; }
             LOG("%s:%u — рукопожатия нет, через порт %u есть\n", ip, p0, alt);
@@ -517,6 +548,7 @@ int wb_scan_run(struct wb_scan *s) {
         out_add(s, &p);
         if (p.cls == WB_GOOD) good++;
     }
+    if (up) awg_scan_down(dev, s->ns);
     free(order);
     if (s->out_n) {
         qsort(s->out, s->out_n, sizeof(*s->out), pt_cmp);

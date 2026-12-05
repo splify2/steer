@@ -25,6 +25,9 @@ struct wb_slot {
 };
 /* Load active files into old+next. Refuse to start over unresolved intent. */
 int wb_slot_start(struct wb_slot *s, int dir, const char *stem, const char *id, const char *rev);
+/* Start a replacement of a replayed but silent image. The old intent stays
+ * authoritative until stage atomically replaces it; both select the same base. */
+int wb_slot_rebase(struct wb_slot *s, int dir, const char *stem, const char *id, const char *rev);
 int wb_slot_put(struct wb_image *i, int part, const void *data, size_t n);
 const void *wb_slot_get(const struct wb_image *i, int part, size_t *n);
 int wb_slot_stage(struct wb_slot *s);

@@ -3,6 +3,7 @@
 #include "../src/proto/warp/wbmain.c"
 #include <assert.h>
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
+static int refreshes, staged_refreshes;
 static int64_t last_handshake;
 static int used = 1, wan_checks;
 static struct wb_clock fake = {.up = 20000, .boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
@@ -53,6 +54,8 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
     }
     if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
         assert(holds);
+        if (q->op == OG_REFRESH) refreshes++;
+        else staged_refreshes++;
         last_handshake = time(NULL);
         step = q->op == OG_REFRESH_NEXT ? 1 : 2;
         if (fault == 1 && step == 1)
@@ -112,6 +115,27 @@ int __wrap_s2p_wb_https(const struct wb_req *q, const struct wb_route *r, struct
     *resp = (struct wb_resp){.status = offline ? 503 : 200, .body = strdup("colo=FRA\nwarp=off\n")};
     return 0;
 }
+#ifdef WB_TEST_OFFLINE
+const struct platform_ops *__wrap_plat(void) { return __wrap_s2p_plat(); }
+int __wrap_wb_https(const struct wb_req *q, const struct wb_route *r, struct wb_resp *resp, char *e, size_t n) {
+    return __wrap_s2p_wb_https(q, r, resp, e, n);
+}
+void wb_resp_free(struct wb_resp *r) { free(r->body); }
+int sc_hash(enum sc_hash h, const void *buf, size_t n, unsigned char *out) {
+    assert(h == SC_SHA256);
+    memset(out, 0, 32);
+    for (size_t i = 0; i < n; i++) out[i % 32] ^= ((const unsigned char *)buf)[i];
+    return 0;
+}
+int wb_mq_start(const struct wb_mq_cfg *cfg, struct wb_mq **out, char *why, size_t n) {
+    (void)cfg; (void)out; (void)why; (void)n;
+    abort(); /* the test only reconfigures an already mocked session */
+}
+void wb_mq_stop(struct wb_mq *m) {
+    (void)m;
+    abort();
+}
+#endif
 int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int mq,
                               const struct wb_route *rt, struct wb_reg *r, char *why, size_t n, wb_reg_guard guard,
                               const void *owner) {
@@ -307,7 +331,51 @@ static void choose(void) {
     w.candidates.n = 2;
     assert(replacement(&w, m, 0) == shared);
 }
-int main(void) {
+static void recovery_repick(void) {
+    struct member *m = members + 2;
+    struct wb_slot s;
+    assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) &&
+           !wb_slot_decide(&s, WB_SWITCHING));
+    m->recovery = 1;
+    m->ok = 0;
+    fault = 3;
+    int before = refreshes, staged = staged_refreshes;
+    for (unsigned i = 0; i < WB_RECOVERY_REFRESHES; i++)
+        assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_ready && !m->ok);
+    assert(refreshes - before == WB_RECOVERY_REFRESHES);
+    fault = 0;
+    /* A failed discovery leaves the intent and opens a manual-action window. */
+    assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_retry > mono_s());
+    assert(!auto_one(&w, 2, 0) && refreshes - before == WB_RECOVERY_REFRESHES);
+    assert(!wb_slot_read(&s, dir, m->stem) && !strcmp(s.r.id, job.t.id));
+
+    /* Exercise the real fork/exec, with the snapshot on CLOEXEC fd 0. */
+    close(0);
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fileno(w.snapshot) == 0 && !fcntl(0, F_SETFD, FD_CLOEXEC));
+    assert(fputs("scan snapshot", w.snapshot) >= 0 && !fflush(w.snapshot));
+    m->recovery_retry = 0;
+    assert(auto_one(&w, 2, 0) && !m->recovery && m->ok && !strcmp(m->ip, "192.0.2.75") && m->port == 987);
+    assert(refreshes - before == WB_RECOVERY_REFRESHES && staged_refreshes == staged + 1);
+    assert(wb_slot_read(&s, dir, m->stem) == 1);
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    puts("PASS AWG recovery: two failed refreshes, retry gap, exec with closed stdin, verified replacement");
+}
+static int probe_fixture(void) {
+    struct probe_output out = {0};
+    struct wb_candidate point = {.ip = "192.0.2.75", .port = 987, .verdict = WB_ELIGIBLE, .loss = 0, .rtt = 12};
+    char snapshot[20] = "";
+    assert(read(0, snapshot, sizeof snapshot) == 13 && !strcmp(snapshot, "scan snapshot"));
+    assert(!wb_candidates_add(&out.points, &point));
+    if (write(1, &out, sizeof out) == sizeof out)
+        return 0;
+    perror("fixture diagnostic send");
+    return 1;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "warp-diagnostic"))
+        return probe_fixture();
     init();
     choose();
     deny = 1;
@@ -399,6 +467,7 @@ int main(void) {
     assert(strstr(buf, "\"retry_after_s\":4500") && strstr(buf, "\"code\":\"rate_limited\"") &&
            strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
+    recovery_repick();
     masque_rotate();
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
          "gate and partial rotate all");

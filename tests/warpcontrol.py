@@ -110,6 +110,53 @@ def action(request, ok=True, authorized=True, interrupt=False):
     return call("warp-job", "cf", request["request_id"])
 
 
+def check_abandoned():
+    directory = conf / ("jobs-" + ctx["instance"])
+    directory.mkdir(mode=0o700, parents=True)
+    conf.chmod(0o700)
+    job_id = "fe" * 16
+    name = "cf@" + job_id
+    now = int(time.time())
+    receipt = directory / name
+    receipt.write_text(f"2 {rev} {now} 0 1 2 0 -- 0 -\n")
+    receipt.chmod(0o600)
+    phase = directory / (":phase-" + name)
+    phase.write_text(f"1 scan {now}\n")
+    phase.chmod(0o600)
+    with (directory / ".work-cf").open("w+") as marker, tempfile.TemporaryFile() as lease:
+        marker.write(name)
+        marker.flush()
+        os.fchmod(marker.fileno(), 0o600)
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        assert call("warp-job", "cf", job_id)["state"] == "running"
+        fcntl.flock(marker, fcntl.LOCK_UN)
+        job = call("warp-job", "cf", job_id)
+        assert job["results"][0]["error"]["code"] == "interrupted" and receipt.read_text().split()[6] == "2"
+        # A duplicate that still holds a lock on the old marker can't revive a terminal receipt.
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        fcntl.lockf(lease, fcntl.LOCK_EX, 1, 0)
+        assert call("warp-status", "cf")["active_job"] is None
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        scan_id = "fc" * 16
+        with left, right, sp.Popen([binary, "scan-owner", str(right.fileno())],
+                                   pass_fds=(right.fileno(),)) as owner:
+            ack = call("warp-action", "cf", body=dict(req, request_id=scan_id, member=1, action="scan"),
+                       context=dict(ctx, owner_fd=left.fileno(), lease_fd=lease.fileno()),
+                       fds=(left.fileno(), lease.fileno()))
+            assert ack["job_id"] == scan_id and owner.wait(timeout=2) == 0
+    assert call("warp-job", "cf", scan_id)["results"][0]["error"]["code"] == "interrupted"
+    print("PASS WARP receipt: abandoned scan becomes interrupted; stale marker does not block the next dispatch")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    conf = root / "conf" / "warpbox"
+    os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
+    check_abandoned()
+if "--abandoned-only" in sys.argv:
+    sys.exit(0)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     conf = root / "conf" / "warpbox"
@@ -253,6 +300,7 @@ with tempfile.TemporaryDirectory() as tmp:
     partial = call("warp-job", "cf", interrupted)
     assert partial["state"] == "partial" and partial["results"][0] == done
     assert partial["results"][1]["error"]["code"] == "interrupted"
+    assert (directory / name).read_text().split()[6] == "2"
     for prefix in ["", ":phase-", ":rows-"]:
         (directory / (prefix + name)).unlink()
     for i in range(24):
