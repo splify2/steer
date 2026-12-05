@@ -741,6 +741,12 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link set sw1 addrgenmode none 2>/dev/null; ip link set sw2 addrgenmode none 2>/dev/null
     ip link set sw1 up; ip link set sw2 up
     ip addr add 10.9.1.1/24 dev sw1; ip addr add 10.9.2.1/24 dev sw2
+    # Выход interface на Ethernet идёт через шлюз устройства в main, а падение линка снимает
+    # статические маршруты (на роутере их возвращает netifd) — swgw возвращает их после подъёма.
+    # Посторонние префиксы дают шлюз и не меняют путь к адресам проб.
+    swgw() { ip route replace 198.51.100.0/24 via 10.9.1.2 dev sw1 2>/dev/null
+             ip route replace 198.51.101.0/24 via 10.9.2.2 dev sw2 2>/dev/null; }
+    swgw
     mkdir -p "$tmp/wstate"
     printf '{"schema":1,"outputs":{"vpn":{"kind":"interface","devices":["sw1","sw2"],"on_fail":"drop"}},'\
 '"channels":[{"name":"p","match":{"prefixes_files":["%s"]},"out":"vpn"}]}\n' "$tmp/p1.lst" > "$tmp/w.json"
@@ -779,7 +785,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     wserve 60
     wait_for 'grep -q "^vpn sw1 0$" "$tmp/wstate/active" 2>/dev/null' 5
     check "сторож: первый проход при старте — выход на первом устройстве пула" "sw1" "$(wdev)"
-    check "  таблица выхода привязана к нему" "default dev sw1 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода привязана к нему" "default via 10.9.1.2 dev sw1 onlink" "$(wtbl | sed 's/ *$//')"
     check "  проба — эхо ICMP через устройство, ответчик его получил" "1" \
         "$([ "$(echos)" -ge 1 ] && echo 1 || echo 0)"
     check "  правило пробы после пробы снято" "0" "$(ip -4 rule show | grep -c 'lookup 299')"
@@ -794,7 +800,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
         '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down"}' \
         "$(grep '"ev":"switched"' "$tmp/wsub.out")"
     check "  status из памяти демона — новое устройство" "sw2" "$(wdev)"
-    check "  таблица выхода — на новом устройстве" "default dev sw2 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода — на новом устройстве" "default via 10.9.2.2 dev sw2 onlink" "$(wtbl | sed 's/ *$//')"
     check "  выбор отражён в файл active (его читают подкоманды) — прежним форматом" "vpn sw2 0" \
         "$(cat "$tmp/wstate/active")"
     check "  замеры и отметки оживлений на диск не пишутся" "" \
@@ -816,27 +822,28 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link del sw3
     sleep 0.5
 
-    # Упало и второе: первое в пуле оживает, пока сторож его ждёт, — revived и возврат на него.
-    before=$(wc -l < "$tmp/w.err")
+    # Упало и второе. У упавшего sw1 линк снял маршрут через шлюз: Ethernet-выход без шлюза ждёт
+    # маршрут в main и устройство не оживляет — сразу failed. Линк и шлюз вернулись — recovered.
     ip link set sw2 down
-    wait_for '[ "$(tail -n +$((before + 1)) "$tmp/w.err" | grep -c "sw1: не отвечает")" -gt 0 ]' 12
+    wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 12
+    check "сторож: у запасного нет шлюза — failed без оживления" \
+        '{"v":1,"ev":"failed","out":"vpn","from":"sw2","on_fail":"drop","why":"down"}' \
+        "$(grep '"ev":"failed"' "$tmp/wsub.out")"
+    check "  оживления не было" "" "$(grep '"ev":"revived"' "$tmp/wsub.out")"
     ip link set sw1 up
-    wait_for 'grep -q "\"ev\":\"revived\"" "$tmp/wsub.out"' 12
-    wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 5
-    check "сторож: ожившее при оживлении устройство — revived" \
-        '{"v":1,"ev":"revived","out":"vpn","dev":"sw1"}' "$(grep '"ev":"revived"' "$tmp/wsub.out")"
-    check "  и switched назад на него" \
-        '{"v":1,"ev":"switched","out":"vpn","from":"sw2","to":"sw1","why":"down"}' \
+    swgw
+    wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 12
+    check "  шлюз вернулся — switched на него" \
+        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"sw1","why":"recovered"}' \
         "$(grep '"ev":"switched"' "$tmp/wsub.out" | tail -n 1)"
     check "  status — снова первое" "sw1" "$(wdev)"
 
-    # Живых нет: sw1 недавно оживляли (отметка в памяти — не чаще раза в пять минут), sw2 ждём
-    # десять секунд — и отказ с on_fail=drop.
+    # Живых нет: sw1 упал, у sw2 нет шлюза — отказ с on_fail=drop.
     ip link set sw1 down
-    wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 25
+    wait_for '[ "$(grep -c "\"ev\":\"failed\"" "$tmp/wsub.out")" -ge 2 ]' 25
     check "сторож: живых устройств нет — failed с применённым on_fail" \
         '{"v":1,"ev":"failed","out":"vpn","from":"sw1","on_fail":"drop","why":"down"}' \
-        "$(grep '"ev":"failed"' "$tmp/wsub.out")"
+        "$(grep '"ev":"failed"' "$tmp/wsub.out" | tail -n 1)"
     check "  в таблице запрет" "blackhole default" "$(wtbl | sed 's/ *$//')"
     check "  status: устройства нет" "vpn - 0" "$(cat "$tmp/wstate/active")"
 
@@ -854,6 +861,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     # своём пространстве PID: за несколько проходов по исправной спеке он не запускает ни одного
     # процесса (номер следующего процесса там растёт только на наши собственные вызовы nspid).
     ip link set sw1 up; ip link set sw2 up
+    swgw
     # Смена operstate приходит от linkwatch с задержкой до секунды — пусть придёт прежнему демону,
     # а не новому: иначе его первый период съело бы внеочередное успокоение.
     sleep 2
