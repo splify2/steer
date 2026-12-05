@@ -173,6 +173,9 @@ link br-lan c0 "$C" 192.168.1.1/24 192.168.1.2/24
 link t0 t1 "$T" 10.9.0.1/30 10.9.0.2/30
 link w0 w1 "$W" 10.0.0.1/30 10.0.0.2/30
 ip route add default via 10.0.0.2
+# Выход interface на Ethernet идёт через шлюз устройства в main (без шлюза он ждёт маршрут).
+# Посторонний префикс через T даёт t0 шлюз и не меняет путь к проверочному адресу.
+ip route add 198.51.100.0/24 via 10.9.0.2
 $IC ip route add default via 192.168.1.1
 for ns in $T $W; do
     nsenter -t "$ns" -n ip addr add 203.0.113.9/32 dev lo
