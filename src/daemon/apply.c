@@ -405,11 +405,7 @@ static int apply_routing_one(const struct output *o, int watch_start) {
      * Даже при упавшем peer ядро может принять default via ... onlink. Возврат трафика решит
      * первая проба (она пользуется своей таблицей, а не таблицей выхода). Устройствам без ARP
      * оставляем прежнюю привязку прямо в устройство. */
-    if (watch_start && o->failed && kind_of(o) == &kind_interface) {
-        struct rtnl_path path;
-        int rc = rtnl_device_path(4, o->device, &path);
-        if (rc == ENODATA || (!rc && path.len)) return fo_fail_apply(o);
-    }
+    if (watch_start && o->failed && iface_via_gateway(o)) return fo_fail_apply(o);
     /* Группа спеки v2, у которой по известным приговорам членов взять некого (у manual — не
      * работает выбранный член): подхват outputs_adopt_active_st принял то же решение, что примет
      * проход, и это решение — on_fail. Ставится сразу и тем же кодом, что у прохода, а не

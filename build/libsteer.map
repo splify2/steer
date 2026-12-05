@@ -84,6 +84,7 @@ LIBSTEER_1 {
     http_get;
     http_resp_free;
     iface_missing_gateway;
+    iface_via_gateway;
     iface_obfs;
     ir_base_chain_add;
     ir_chain_add;

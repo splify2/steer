@@ -423,6 +423,8 @@ const char *group_why_name(int why);
 
 /* У interface нет шлюза данного семейства в main (не ошибка чтения и не P2P). */
 int iface_missing_gateway(const struct output *o, int fam);
+/* Выход interface на устройстве с ARP — трафик через шлюз из main, есть он сейчас или нет. */
+int iface_via_gateway(const struct output *o);
 
 /* interface: обфускация транспорта или NULL, если её нет (или выход не interface). */
 const struct out_obfs *iface_obfs(const struct output *o);

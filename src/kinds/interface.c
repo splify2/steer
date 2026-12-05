@@ -24,6 +24,14 @@ int iface_missing_gateway(const struct output *o, int fam) {
     return kind_of(o) == &kind_interface && rtnl_device_path(fam, o->device, &path) == ENODATA;
 }
 
+/* Выход interface на устройстве с ARP: трафик идёт через шлюз из main (есть он сейчас или нет). */
+int iface_via_gateway(const struct output *o) {
+    if (kind_of(o) != &kind_interface) return 0;
+    struct rtnl_path path;
+    int rc = rtnl_device_path(4, o->device, &path);
+    return rc == ENODATA || (!rc && path.len);
+}
+
 const struct out_obfs *iface_obfs(const struct output *o) {
     return kind_of(o) == &kind_interface && o->iface.obfs.on ? &o->iface.obfs : NULL;
 }
