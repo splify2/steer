@@ -84,8 +84,8 @@ LIBSTEER_1 {
     http_get;
     http_resp_free;
     iface_missing_gateway;
-    iface_via_gateway;
     iface_obfs;
+    iface_via_gateway;
     ir_base_chain_add;
     ir_chain_add;
     ir_chain_devices;
@@ -170,8 +170,8 @@ LIBSTEER_1 {
     plugin_n;
     plugin_nft_map;
     plugin_out_state;
-    plugin_queue_used;
     plugin_owner_status;
+    plugin_queue_used;
     plugin_refresh;
     plugin_reload;
     plugin_svc_at;

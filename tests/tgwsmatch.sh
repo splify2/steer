@@ -251,14 +251,19 @@ socks = [socket.create_connection(('127.0.0.1', port), 1) for _ in range(20)]
 for _ in range(50):
     if 'accept:' in log.read_text(): break
     time.sleep(.02)
-else: sys.exit(1)
+else:
+    # Без conntrack (контейнер сборки) исходный адрес не узнать: мост сразу закрывает соединение,
+    # и дескрипторы не кончаются — проверять нечего.
+    sys.exit(77 if 'исходный адрес не узнать' in log.read_text() else 1)
 for sock in socks: sock.close()
 # Снова принимается и обслуживается: после FIN неполного init приходит EOF.
 with socket.create_connection(('127.0.0.1', port), 2) as client:
     client.shutdown(socket.SHUT_WR)
     assert client.recv(1) == b''
 PYFD
-    check "после исчерпания fd тот же помощник обслуживает клиента" "0" "$?"
+    r=$?
+    if [ "$r" = 77 ]; then echo "tgwsmatch: исходный адрес соединения не узнать (нет conntrack) — проверка исчерпания fd пропущена"
+    else check "после исчерпания fd тот же помощник обслуживает клиента" "0" "$r"; fi
     kill "$bp" 2>/dev/null
     wait "$bp" 2>/dev/null
     # Негодный файл настроек мост не роняет: Telegram без пула лучше, чем без моста.

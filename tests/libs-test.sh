@@ -488,8 +488,30 @@ fi
 SDK="${PLUGIN_SDK:-../plugin-sdk}"
 [ -f "$SDK/tests/compat/steer-2.1/host.py" ] || SDK=/home/yo1nk/splicicd/plugin-sdk
 if [ -f "$SDK/tests/compat/steer-2.1/host.py" ] && command -v python3 >/dev/null 2>&1; then
+    # Версия API заглушки и нижняя граница compat.steer-api плагина: плагин, которому нужен более новый
+    # API (warpbox — команды WARP steer-api 1.6), со старым ядром не ставится вовсе — гонять его на
+    # заглушке незачем; пропуск называется вслух.
+    hostapi="$(sed -n 's/^API = (\([0-9]*\), *\([0-9]*\)).*/\1.\2/p' "$SDK/tests/compat/steer-2.1/host.py")"
     for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS); do
+        need="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compat",{}).get("steer-api","").lstrip("^~>="))' \
+            "$L/plugins/$q/plugin.json" 2>/dev/null)"
+        if [ -n "$need" ] && [ -n "$hostapi" ] && python3 -c 'import sys
+v = lambda s: tuple(int(x) for x in s.split(".")[:2])
+sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)' "$need" "$hostapi"; then
+            echo "libs-test: плагин $q требует steer-api $need, заглушка steer-2.1 — $hostapi: тест совместимости пропущен"
+            continue
+        fi
         o="$(sh "$SDK/tests/compat/run.sh" --steer "$L/plugins/$q" 2>&1)"; r=$?
+        # tgws: домен выхода может прийти из настроек плагина (domains, default_domains), поэтому в
+        # схеме вида он необязателен; заглушка берёт только обязательные ключи и settings.json не пишет —
+        # хук обязан отказать (без домена и настроек моста нет). Этот отказ — ожидаемый; прочие — нет.
+        if [ "$q" = tgws ] && [ "$r" != 0 ] &&
+           [ "$(printf '%s\n' "$o" | grep -c '^FAIL')" = 1 ] &&
+           printf '%s\n' "$o" | grep -q '^FAIL вид tgws: хук check принимает годные ключи {}$' &&
+           printf '%s\n' "$o" | grep -q 'нужен domain, непустой domains или default_domains'; then
+            echo "libs-test: tgws на заглушке без настроек плагина: check({}) отказывает по задумке (нужен домен)"
+            r=0
+        fi
         check "SDK steer-2.1: плагин $q совместим с ядром (tests/compat/run.sh --steer)" "0" "$r"
         [ "$r" = 0 ] || printf '%s\n' "$o" | grep -A1 '^FAIL' | sed 's/^/    /'
     done
