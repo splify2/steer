@@ -80,6 +80,10 @@ def check_busy_state():
     status = call("warp-status", "cf", context=dict(single, state=after))
     assert member(status)["endpoint"]["ip"] == "192.0.2.2" and member(status)["health"] == "down"
     assert status["selected"] is None and status["phase"] == "failed"
+    reason = "registration_failed: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 503"
+    assert member(status)["reason"] == reason
+    strict = dict(single, keys=dict(geo_policy="enforce", exclude_countries="ru"), state=after)
+    assert member(call("warp-status", "cf", context=strict))["reason"] == reason
 
 
 def action(request, ok=True, authorized=True, interrupt=False):

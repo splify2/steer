@@ -31,7 +31,7 @@ static void print_rows(FILE *f, const struct wb_row *rows, int n) {
             fputs("{\"code\":", f);
             jsonw_str(f, r->error);
             fputs(",\"message\":", f);
-            jsonw_str(f, r->error);
+            jsonw_str(f, r->message ?: r->error);
             fputs(",\"args\":{},\"retry_after_s\":", f);
             if (r->retry > 0)
                 fprintf(f, "%lld", (long long)r->retry);

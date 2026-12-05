@@ -35,7 +35,9 @@ static void *hold(void *arg) {
         strcpy(m->observed.colo, "FRA");
         pthread_barrier_wait(&sync_point); /* запись видит заведомо занятый live */
         pthread_barrier_wait(&sync_point);
-        if (!pass) {
+        if (pass)
+            strcpy(m->reg_reason, "registration_failed: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 503");
+        else {
             m->ok = 1;
             strcpy(m->ip, "192.0.2.1");
             strcpy(m->colo, "HEL");

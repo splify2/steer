@@ -55,6 +55,7 @@ struct member {
     long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
     time_t bad_until;
     const char *reg_error;
+    char reg_reason[256];
     time_t reg_retry;
 };
 

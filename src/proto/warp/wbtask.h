@@ -11,10 +11,10 @@ static inline const char *wb_action_name(int a) {
 }
 enum { WB_IMPROVE = 1, WB_ALLOW_UNPIN = 2, WB_PIN_REQUEST = 4 };
 struct wb_row {
-    char detail[32];
+    char detail[256];
     int slot, preserved;
     int64_t retry;
-    const char *state, *error;
+    const char *state, *error, *message;
     char old_ip[48], new_ip[48];
     unsigned old_port, new_port;
 };

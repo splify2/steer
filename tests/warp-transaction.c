@@ -121,7 +121,7 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
     assert(!deny && guard && owner);
     if (++calls > postlimit) {
         block_budget();
-        snprintf(why, n, "rate_limited");
+        snprintf(why, n, "rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429");
         return -1;
     }
     *r = (struct wb_reg){.priv = "rotated", .peer_pub = "new-peer", .v4 = "10.0.0.8"};
@@ -396,7 +396,8 @@ int main(void) {
     assert(f && fgets(buf, sizeof buf, f));
     fclose(f);
     assert(strstr(buf, "\"state\":\"partial\"") && strstr(buf, "\"member\":1,\"state\":\"skipped\""));
-    assert(strstr(buf, "\"retry_after_s\":4500"));
+    assert(strstr(buf, "\"retry_after_s\":4500") && strstr(buf, "\"code\":\"rate_limited\"") &&
+           strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
     masque_rotate();
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "

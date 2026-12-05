@@ -10,8 +10,10 @@ import time
 binpath = Path(sys.argv[1]).resolve()
 
 def call(d, at, name='one', mq=0, **env):
-    return sp.run([binpath, d, d/name, str(mq)], text=True, capture_output=True,
-                  env=dict(UP=str(at), **env), timeout=5).stdout.splitlines()
+    proc = sp.run([binpath, d, d/name, str(mq)], text=True, capture_output=True,
+                  env=dict(UP=str(at), **env), timeout=5)
+    assert proc.returncode in (0, 1), proc.stderr
+    return proc.stdout.splitlines()
 
 def router():
     return tempfile.TemporaryDirectory()
@@ -33,14 +35,15 @@ for custom in (False, True):
 with router() as tmp:
     d = Path(tmp)
     opts = dict(SLOT='cf.1', ACTIVE_ID='long-test-id-1234567')
-    assert call(d, 1, mq=1, **opts) == ['POST', 'register_outcome_unknown']
+    assert call(d, 1, mq=1, **opts) == ['POST', 'register_outcome_unknown: api.cloudflareclient.com: 200']
     assert call(d, 86401, mq=1, **opts) == ['register_outcome_unknown']
 
 for step in ('POST', 'enable', 'enroll'):
     with router() as tmp:
         d = Path(tmp)
         seen = call(d, 1, mq=1, FAIL=step, HTTP='429', RETRY='900', EXTERNAL='yes')
-        assert seen[-2:] == [step, 'rate_limited'], seen
+        assert seen[:-1] == ['POST', 'enable', 'enroll'][:1 + ('POST','enable','enroll').index(step)], seen
+        assert seen[-1].startswith('rate_limited: ') and '429' in seen[-1], seen
         assert call(d, 900, 'other') == ['rate_limited']
         again = call(d, 901, mq=1)
         assert again[-1] == 'ok' and ('POST' in again) == (step=='POST'), again
@@ -50,21 +53,85 @@ for step in ('POST', 'enable', 'enroll'):
 with router() as tmp:
     d = Path(tmp)
     date = email.utils.formatdate(time.time()+1800, usegmt=True)
-    assert call(d, 1, FAIL='POST', HTTP='429', RETRY=date)[-1]=='rate_limited'
+    assert call(d, 1, FAIL='POST', HTTP='429', RETRY=date)[-1].startswith('rate_limited: ')
     assert call(d, 1700)==['rate_limited']
     assert call(d, 1802)[-1]=='ok'
 
 with router() as tmp:
     d = Path(tmp)
     for i, t in enumerate([1, 301, 1201, 4801, 26401]):
-        assert call(d, t, FAIL='POST', HTTP='429') == ['POST','rate_limited']
+        assert call(d, t, FAIL='POST', HTTP='429') == ['POST','rate_limited: api.cloudflareclient.com: 429']
         delay = [300,900,3600,21600,21600][i]
         assert call(d, t+delay-1) == ['rate_limited']
 
+api = 'api.cloudflareclient.com'
+relay = 'edge-client-api.vercel.app'
+paths = [f'{api}/{v}/reg' for v in ('v0a4005', 'v0i1909051800', 'v0a2158', 'v0a1922')]
+edge = relay + '/v0a4005/reg'
+for script, posts, patches, result in (
+        ('403,200', paths[:2], [paths[1]], 'ok'),
+        ('0,200', [paths[0], edge], [edge], 'ok'),
+        ('200,503,200', [paths[0], edge], [paths[0], edge], 'ok'),
+        ('400,403,405,410,503', paths + [edge], [],
+         f'registration_failed: {api}: 400, 403, 405, 410; {relay}: 503'),
+        ('0,-1', [paths[0], edge], [], f'register_outcome_unknown: {api}: нет ответа; {relay}: нет связи'),
+        ('200,503,200,403', [paths[0], edge], [paths[0], edge],
+         f'registration_failed: {api}: 200, PATCH 503; {relay}: 200, PATCH 403')):
+    with router() as tmp:
+        d = Path(tmp)
+        seen = call(d, 1, TRACE='1', SCRIPT=script)
+        assert seen[-1] == result, seen
+        assert [v[5:] for v in seen if v.startswith('POST ')] == posts, seen
+        assert [v[7:].rsplit('/', 1)[0] for v in seen if v.startswith('enable ')] == patches, seen
+        if result == 'ok':
+            assert call(d, 2) == ['ok']
+            assert 'api=' + patches[-1] + '\n' in (d/'one').read_text()
+        elif result.startswith('register_outcome_unknown'):
+            assert call(d, 100000) == ['register_outcome_unknown']
+        elif patches:
+            assert call(d, 2) == ['enable', 'ok']
+        else:
+            assert not (d/'one.pending').exists()
+
+# 429 on the relay stops this cycle and charges the shared budget. Do not
+# discard the receipt for the earlier unacknowledged API POST.
 with router() as tmp:
     d = Path(tmp)
-    assert call(d, 0, FAIL='POST', EXTERNAL='yes')==['POST','register_outcome_unknown']
-    assert call(d, 100000)==['register_outcome_unknown']
+    assert call(d, 1, SCRIPT='0,429', RETRY='900') == [
+        'POST', 'POST', f'rate_limited: {api}: нет ответа; {relay}: 429']
+    assert call(d, 900, 'other') == ['rate_limited']
+    assert call(d, 901) == ['register_outcome_unknown']
+
+# The relay candidate gets the same owner check as the direct API candidate.
+with router() as tmp:
+    d = Path(tmp)
+    opts = dict(ACTIVE_ID='relay-id')
+    seen = call(d, 1, SCRIPT='200,503,200', **opts)
+    assert seen == ['POST', 'enable', 'POST', f'register_outcome_unknown: {api}: 200, PATCH 503; {relay}: 200']
+    assert call(d, 500, **opts) == ['register_outcome_unknown']
+
+# An uncertain POST must not fall through to a provider that supplies a different key.
+with router() as tmp:
+    d = Path(tmp)
+    folder = d / 'plugins/conf/warpbox'
+    folder.mkdir(parents=True)
+    (folder/'settings.json').write_text('{"registration_policy":{"fallback":"allow_external_key"}}')
+    seen = call(d, 1, SCRIPT='0,503')
+    assert seen == ['POST', 'POST', f'register_outcome_unknown: {api}: нет ответа; {relay}: 503']
+    assert call(d, 100000) == ['register_outcome_unknown']
+
+# Crash between sending the fallback POST and saving its reply. The original
+# id survives; even if PATCH fails again, neither POST may be replayed.
+with router() as tmp:
+    d = Path(tmp)
+    p = sp.Popen([binpath, d, d/'one', '0'], text=True, stdout=sp.PIPE,
+                 env=dict(UP='1', SCRIPT='200,503', HOLD='POST', HOLD_HOST=relay))
+    try:
+        assert [p.stdout.readline().strip() for _ in range(3)] == ['POST', 'enable', 'POST']
+    finally:
+        p.kill(); p.wait()
+    assert call(d, 500, SCRIPT='503') == ['enable', f'registration_failed: {api}: PATCH 503']
+    assert call(d, 501) == ['enable', 'ok']
 
 with router() as tmp:
     d=Path(tmp)
@@ -93,4 +160,4 @@ for held in ('POST','enable','enroll'):
         resumed=call(d, 500, mq=1)
         assert 'POST' not in resumed and resumed[-1]==('register_outcome_unknown' if held in ('POST','enroll') else 'ok'),resumed
 
-print('offline registration: shared lock, rolling budgets, reboot, staged resume, kill and 429 on all steps OK')
+print('offline registration: shared lock, path/host failover, rolling budgets, staged resume, kill and 429 on all steps OK')

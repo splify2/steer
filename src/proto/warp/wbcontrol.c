@@ -133,8 +133,10 @@ static int status(const struct pkj *ctx) {
         if (strict && (stamp <= 0 || now < stamp || now - stamp >= 180)) verdict = "unknown";
         if (strict && (num(m, "eligible", 0) != 1 || !verdict || strcmp(verdict, "allowed"))) {
             health = "ineligible";
-            reason = verdict && !strcmp(verdict, "rejected") ? "geo_rejected" : "geo_unknown";
-            verdict = !strcmp(reason, "geo_rejected") ? "rejected" : "unknown";
+            int rejected = verdict && !strcmp(verdict, "rejected");
+            if (!reason || !strncmp(reason, "geo_", 4))
+                reason = rejected ? "geo_rejected" : "geo_unknown";
+            verdict = rejected ? "rejected" : "unknown";
         }
         if (!strcmp(health, "healthy"))
             healthy++;

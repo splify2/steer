@@ -17,6 +17,8 @@ int __wrap_wb_clock_read(struct wb_clock *c) {
     return 0;
 }
 int xc_x25519_keypair(unsigned char a[32], unsigned char b[32]) {
+    static int generated;
+    assert(!generated++); /* One local keypair per registration cycle. */
     memset(a, 1, 32);
     memset(b, 2, 32);
     return 0;
@@ -42,11 +44,19 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
                      : !strcmp(q->method, "GET")  ? "external"
                      : strstr(q->body, "enabled") ? "enable"
                                                   : "enroll";
-    puts(op);
+    int relay = !strcmp(q->host, "edge-client-api.vercel.app");
+    if (*env("TRACE"))
+        printf("%s %s%s\n", op, q->host, q->path);
+    else
+        puts(op);
+    if (!strcmp(op, "POST"))
+        assert(strstr(q->body, "\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\""));
+    if (!strcmp(op, "enable"))
+        assert(strstr(q->headers, relay ? "Bearer relay-token\r\n" : "Bearer secret-fixture\r\n"));
     fflush(stdout);
     memset(d, 0, sizeof *d);
     d->sent = 1;
-    if (!strcmp(env("HOLD"), op))
+    if (!strcmp(env("HOLD"), op) && (!*env("HOLD_HOST") || !strcmp(env("HOLD_HOST"), q->host)))
         pause();
     const char *body =
         !strcmp(op, "POST")
@@ -55,15 +65,26 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
         : !strcmp(op, "enable") ? "{\"warp_enabled\":true}"
                                 : "{\"config\":{\"peers\":[{\"public_key\":\"-----BEGIN PUBLIC KEY-----AAAA-----END "
                                   "PUBLIC KEY-----\",\"endpoint\":{\"v4\":\"192.0.2.1:0\"}}]}}";
+    if (relay && !strcmp(op, "POST"))
+        body = "{\"id\":\"relay-id\",\"token\":\"relay-token\",\"config\":{\"peers\":[{\"public_key\":\"bb\"}],"
+               "\"interface\":{\"addresses\":{\"v4\":\"10.0.0.3\"}}}}";
     int status = 200;
-    if (!strcmp(env("FAIL"), op)) {
+    static const char *script;
+    if (!script)
+        script = env("SCRIPT");
+    if (*script) {
+        char *end;
+        status = strtol(script, &end, 10);
+        assert(end != script && (!*end || *end == ','));
+        script = *end ? end + 1 : end;
+    } else if (!strcmp(env("FAIL"), op))
         status = atoi(env("HTTP"));
-        if (status == 0) {
-            d->sent = !*env("UNSENT");
-            return -1;
-        }
-        body = "secret-response-must-not-leak";
+    if (status <= 0) {
+        d->sent = status == 0 && !*env("UNSENT");
+        return -1;
     }
+    if (status / 100 != 2)
+        body = "secret-response-must-not-leak";
     d->status = res->status = status;
     snprintf(d->retry_after, sizeof d->retry_after, "%s", env("RETRY"));
     res->body = strdup(body);
@@ -80,7 +101,7 @@ int main(int argc, char **argv) {
         return 2;
     struct wb_reg r;
     struct wb_route rt = {.mark = 777};
-    char why[128] = "";
+    char why[256] = "";
     int rc = wb_provision_until(0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
                                 env("ACTIVE_ID"));
     puts(rc ? why : "ok");

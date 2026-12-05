@@ -122,6 +122,16 @@ static void mask_next(struct wb *w) {
 }
 
 static const char *path_gate(struct member *m);
+static const char *reg_error(const char *s) {
+    static const char *const known[] = {
+        "io_error", "rate_limited", "enrollment_failed", "register_outcome_unknown", "registration_failed",
+        "busy",     "job_deadline"};
+    size_t n = strcspn(s, ":");
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if (strlen(known[i]) == n && !strncmp(known[i], s, n))
+            return known[i];
+    return "registration_failed";
+}
 static int identity_free(const void *, const char *, const struct wb_reg *);
 static int member_reg(struct member *m) {
     char why[256] = "";
@@ -134,6 +144,7 @@ static int member_reg(struct member *m) {
     int cached = !wb_reg_load(m->reg_path, &r);
     int convert = cached && (m->owner->mq ? !wb_reg_has_masque(&r) : !!r.mq_priv[0]);
     m->reg_error = NULL;
+    m->reg_reason[0] = 0;
     if (convert && m != &m->owner->scan) {
         wb_reg_wipe(&r);
         return -1;
@@ -148,10 +159,8 @@ static int member_reg(struct member *m) {
     }
     if (wb_provision_until(0, plat()->etc_dir, m->reg_path, NULL, m->owner->mq, &rt, &r, why, sizeof why,
                            m == &m->owner->scan ? identity_free : NULL, m->owner)) {
-        if (!strcmp(why, "rate_limited"))
-            m->reg_error = "rate_limited";
-        else if (!strcmp(why, "register_outcome_unknown"))
-            m->reg_error = "register_outcome_unknown";
+        m->reg_error = reg_error(why);
+        snprintf(m->reg_reason, sizeof m->reg_reason, "%s", why);
         LOG("%s: %s\n",m->name,why);
         m->reg_retry=time(NULL)+WB_REG_RETRY_S; return -1;
     }
@@ -772,7 +781,9 @@ static int write_live_json(FILE *f, struct wb *w, size_t i) {
                  : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
                                                             : "down");
     fputs(",\"reason\":", f);
-    nullable_str(f, ok ? NULL : m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL);
+    const char *reason = !m->have_reg && *m->reg_reason ? m->reg_reason :
+                         m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL;
+    nullable_str(f, ok ? NULL : reason);
     fputs(",\"geo\":{\"colo\":", f);
     nullable_str(f, observed ? m->observed.colo : NULL);
     fputs(",\"ip\":", f); nullable_str(f,observed ? m->observed.exit_ip : NULL);
@@ -1402,15 +1413,6 @@ static int current_info(struct member *m, struct wb_work *work, int *in_use) {
     *in_use = a.in_use;
     return 0;
 }
-static const char *reg_error(const char *s) {
-    static const char *const known[] = {
-        "io_error", "rate_limited", "enrollment_failed", "register_outcome_unknown", "registration_failed",
-        "busy",     "job_deadline"};
-    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
-        if (!strcmp(known[i], s))
-            return known[i];
-    return "registration_failed";
-}
 static void change_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r, int64_t deadline) {
     wb_work_phase(work, r->slot, "prepare");
     r->state = "failed";
@@ -1551,6 +1553,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             if (wb_provision_until(prepare, plat()->etc_dir, rotate_path, m->name, w->mq, &rt, &rotated, r->detail,
                                    sizeof r->detail, identity_free, w)) {
                 r->error = reg_error(r->detail);
+                r->message = r->detail;
                 if (!strcmp(r->error, "rate_limited"))
                     check_budget(m, 1, &r->retry);
                 goto out;
@@ -2301,7 +2304,8 @@ int cmd_warp_reg(const char *path) {
     }
     free(parent);
     if (wb_provision(plat()->etc_dir,path,NULL,-1,NULL,&r,why,sizeof why)) {
-        printf("{\"ok\":false,\"error\":");jsonw_str(stdout,why);puts("}");return 1;
+        printf("{\"ok\":false,\"error\":"); jsonw_str(stdout, reg_error(why));
+        printf(",\"message\":"); jsonw_str(stdout, why); puts("}"); return 1;
     }
     puts("{\"ok\":true,\"cached\":false,\"saved\":true}");
     wb_reg_wipe(&r);return 0;
