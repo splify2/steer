@@ -290,7 +290,9 @@ mk_ipk() {
     chmod 0755 "$ipk_root/CONTROL/postinst" "$ipk_root/CONTROL/prerm" "$ipk_root/CONTROL/postrm"
     # Без -o/-g: нынешний ipkg-build их не понимает (они были в старых версиях), а
     # молчаливый отказ здесь означал бы релиз без половины пакетов.
-    if "$PWD/$IPKG" "$ipk_root" "$PWD/$OUT" >/dev/null 2>&1; then
+    # Владелец в архиве — root (0:0), а не тот, кто собирает: иначе на роутере файлы ядра
+    # достаются uid сборщика (1001 в CI) и их может подменить непривилегированный процесс.
+    if TAR="$(command -v tar) --owner=0 --group=0" "$PWD/$IPKG" "$ipk_root" "$PWD/$OUT" >/dev/null 2>&1; then
         # ipkg-build называет файл через подчёркивания; приводим к тому же виду, что у
         # apk, чтобы в релизе оба формата одного пакета лежали рядом и читались одинаково.
         mv "$OUT/${ipk_name}_${VERSION}-1_${ipk_arch}.ipk" \
@@ -679,8 +681,11 @@ EOF
         # модулями перезапускает службу по разу на пакет (ядро, затем каждый модуль); перезапуск
         # идемпотентен, а модули ставятся после ядра (зависимость), так что последний из них
         # застаёт демон с уже полным составом.
+        # Дерево копируется в контейнер и отдаётся root: файлы на томе принадлежат uid сборщика,
+        # которого в контейнере нет, и apk mkpkg записал бы владельцем nobody (2.3.0, 2.4.0).
+        # После сборки проверяется, что в архиве нет других владельцев.
         docker run --rm -v "$PWD":/w -w /w alpine:latest sh -c \
-            "apk add --no-cache apk-tools >/dev/null 2>&1; apk mkpkg \
+            "apk add --no-cache apk-tools >/dev/null 2>&1; rm -rf /tmp/pkgroot && cp -a $_r /tmp/pkgroot && chown -R 0:0 /tmp/pkgroot && apk mkpkg \
                --info name:$_n --info version:$VERSION-r1 \
                --info description:'$_ds' \
                --info arch:$arch $_dinfo \
@@ -689,7 +694,8 @@ EOF
                --script post-upgrade:build/scripts/$_sk.postinst \
                --script pre-deinstall:build/scripts/$_sk.prerm \
                --script post-deinstall:build/scripts/$_sk.postrm \
-               -F $_r -o $OUT/$_n-$VERSION-1_$arch.apk" >/dev/null 2>&1 \
+               -F /tmp/pkgroot -o $OUT/$_n-$VERSION-1_$arch.apk \
+             && ! apk adbdump $OUT/$_n-$VERSION-1_$arch.apk | grep -E '^ +(user|group): ' | grep -vq ': root\$'" >/dev/null 2>&1 \
             || echo "    (apk packaging failed for $_n $arch)"
         mk_ipk "$_r" "$_n" "$arch" "$(dep_ipk "$_dp")" "$_ds" "$_ipkx" "$_sk"
     }
