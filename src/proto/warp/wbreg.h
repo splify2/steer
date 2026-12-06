@@ -48,6 +48,7 @@ struct wb_reg_plan {
     /* 0 = usable, 1 = no handshake, -1 = cannot test locally. */
     int (*verify)(void *, const struct wb_reg *, int64_t deadline_ms);
     void *arg;
+    const _Atomic int *owner_stop;
 };
 static inline int wb_reg_via_valid(const char *name) {
     return name && *name && strlen(name) < 32 &&

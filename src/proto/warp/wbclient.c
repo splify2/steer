@@ -35,7 +35,7 @@ static struct pkj *rpc(const char *line, const char *body) {
     char why[100];
     struct ctlcall_resp r;
     struct pkj *doc = NULL;
-    char *raw = ctlcall_roundtrip(line, body, body ? strlen(body) : 0, 5);
+    char *raw = ctlcall_roundtrip(line, body, body ? strlen(body) : 0, body ? 15 : 5);
     if (!raw)
         return NULL;
     if (!ctlcall_parse(raw, &r) && !r.truncated && r.out.p)

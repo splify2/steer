@@ -7,6 +7,16 @@ static int refreshes, staged_refreshes, withdrawn, fallback_trace;
 static int64_t last_handshake;
 static int key_fixture, key_attempts, key_reject;
 static int64_t verify_offset;
+#ifdef WB_TEST_OFFLINE
+static int priority_fixture;
+static int64_t rotate_provisioned_at;
+int pk_status_write(const struct pk_out *po, const char *json) {
+    (void)po;
+    FILE *f = fopen("owner-state.json", "w");
+    assert(f && fputs(json, f) >= 0 && !fclose(f));
+    return 0;
+}
+#endif
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
     int rc = __real_clock_gettime(id, ts);
@@ -128,8 +138,17 @@ int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uin
     *tx = 4;
     return 0;
 }
-int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p) {
+int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *owner_stop) {
     (void)dev;
+#ifdef WB_TEST_OFFLINE
+    if (priority_fixture == 2 && owner_stop) {
+        assert(holds && !close(open("switch-started", O_CREAT | O_WRONLY, 0600)));
+        while (!*owner_stop) usleep(10000);
+        return -1;
+    }
+#else
+    (void)owner_stop;
+#endif
     memset(p, 0, sizeof *p);
     p->warp = p->warp_known = 1;
     strcpy(p->seen, "DE");
@@ -210,6 +229,14 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
         snprintf(why, n, "rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429");
         return -1;
     }
+#ifdef WB_TEST_OFFLINE
+    if (priority_fixture) {
+        assert(!plan->owner_stop);
+        assert(!close(open("rotate-started", O_CREAT | O_WRONLY, 0600)));
+        while (access("rotate-finish", F_OK)) usleep(10000);
+        rotate_provisioned_at = mono_s();
+    }
+#endif
     *r = (struct wb_reg){.priv = "rotated", .peer_pub = "new-peer", .v4 = "10.0.0.8"};
     if (mq)
         synthetic_mq(r, 1);
@@ -224,6 +251,8 @@ static void init(void) {
     umask(077);
     w.m = members;
     w.n = 3;
+    pthread_mutex_init(&w.mutation, NULL);
+    pthread_mutex_init(&w.counters, NULL);
     w.xcc = excluded;
     w.xcc_n = 1;
     strcpy(w.etc, ".");
@@ -443,6 +472,14 @@ static int probe_fixture(void) {
     struct wb_candidate point = {.ip = "192.0.2.75", .port = 987, .verdict = WB_ELIGIBLE, .loss = 0, .rtt = 12};
     char snapshot[20] = "";
     assert(read(0, snapshot, sizeof snapshot) > 0);
+    if (!strcmp(snapshot, "priority scan")) {
+        int f = open("scan-pid", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (f >= 0) {
+            assert(dprintf(f, "%ld\n", (long)getpid()) > 0 && !close(f));
+            for (;;) pause();
+        }
+        assert(errno == EEXIST); /* the manual rotate can run its own diagnostics */
+    }
     assert(access("warp-ports", F_OK) < 0 && errno == ENOENT);
     if (!strcmp(snapshot, "country miss")) {
         out.points.filtered = 4;
@@ -454,7 +491,7 @@ static int probe_fixture(void) {
         point.ru_fallback = 1;
     } else if (!strcmp(snapshot, "dead key")) {
         strcpy(point.ip, "192.0.2.79");
-    } else assert(!strcmp(snapshot, "scan snapshot"));
+    } else assert(!strcmp(snapshot, "scan snapshot") || !strcmp(snapshot, "priority scan"));
     assert(!wb_candidates_add(&out.points, &point));
     if (write(1, &out, sizeof out) == sizeof out)
         return 0;
@@ -552,9 +589,57 @@ static void country_repair(void) {
     w.snapshot = NULL;
     puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");
 }
+#ifdef WB_TEST_OFFLINE
+static void *priority_repair(void *arg) {
+    struct wb *w = arg;
+    assert(background_enter(w));
+    w->background_slot = 1;
+    pthread_mutex_lock(&members->live);
+    auto_one(w, 0, 0);
+    wb_member_done(w, members, 1);
+    assert(!strcmp(w->fix.slot[0].result, WB_CANCEL_OWNER) && !members->repair_missed);
+    background_leave(w);
+    return NULL;
+}
+static int owner_priority(int fd, int switching) {
+    assert(dup2(fd, 3) == 3 && !fcntl(3, F_SETFD, FD_CLOEXEC));
+    if (fd != 3) close(fd);
+    init();
+    struct pk_out po = {0};
+    strcpy(po.tun.name, "cf");
+    w.po = &po;
+    w.fix.version = WF_VERSION;
+    members->ok = 0;
+    members->fails = WB_FAILS;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && !fcntl(fileno(w.snapshot), F_SETFD, FD_CLOEXEC) &&
+           fputs(switching ? "scan snapshot" : "priority scan", w.snapshot) >= 0 && !fflush(w.snapshot));
+    priority_fixture = switching ? 2 : 1;
+    postlimit = 1;
+    pthread_t bg, worker;
+    assert(!pthread_create(&bg, NULL, priority_repair, &w));
+    assert(!pthread_create(&worker, NULL, reset_worker, &w));
+    assert(!pthread_join(bg, NULL) && !pthread_join(worker, NULL));
+    assert(calls == 1 && !holds && !strcmp(members->reg.priv, "rotated"));
+    assert(!members->recovery && !members->owner_rollback && refreshes == switching);
+    struct wb_slot slot;
+    assert(wb_slot_read(&slot, dir, members->stem) == 1);
+    assert(members->owner_retry >= rotate_provisioned_at + WB_CHECK_S && !members[1].owner_retry);
+    members->ok = 0;
+    members->fails = WB_FAILS;
+    int was = info_calls;
+    assert(!auto_one(&w, 0, 0) && info_calls == was);
+    wb_state_write(&w, NULL);
+    return 0;
+}
+#endif
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "warp-diagnostic"))
         return probe_fixture();
+#ifdef WB_TEST_OFFLINE
+    if (argc == 4 && !strcmp(argv[1], "--owner-priority"))
+        return owner_priority(atoi(argv[2]), !strcmp(argv[3], "switch"));
+#endif
     init();
     FILE *old_mask = fopen("mask", "w");
     assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));

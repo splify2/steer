@@ -27,6 +27,7 @@
 #include <limits.h>
 #include "wbjson.h"
 #include "wbreg.h"
+#include "wbtask.h"
 #include "wbx509.h"
 #include "scrypto.h"
 
@@ -108,6 +109,7 @@ struct cycle {
     const struct wb_route *route;
     const struct wb_reg_path *net;
     const char *pending;
+    const _Atomic int *owner_stop;
     int64_t deadline_ms;
     const char *via;
     const char *attempt_host;
@@ -116,6 +118,11 @@ struct cycle {
     const char *last_host;
     char attempts[192];
 };
+static int cancelled(const struct cycle *x, char *why, size_t wn) {
+    if (!x->owner_stop || !*x->owner_stop) return 0;
+    snprintf(why, wn, "%s", WB_CANCEL_OWNER);
+    return 1;
+}
 static int64_t now_ms(void) {
     struct timespec t;
     return clock_gettime(CLOCK_BOOTTIME, &t) ? -1 : (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
@@ -150,6 +157,7 @@ static enum delivery exchange(struct cycle *x, const struct wb_req *q, struct wb
     char discard[128];
     struct wb_req bounded = *q;
     x->status = 0;
+    if (cancelled(x, why, wn)) return STOP;
     int64_t now = now_ms();
     if (now < 0 || now >= x->deadline_ms) {
         snprintf(why, wn, "%s", now < 0 ? "io_error" : "job_deadline");
@@ -303,7 +311,8 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, in
         x->status = 0;
         enum delivery rc = exchange(x, &q, &res, why, wn);
         if (rc == STOP) {
-            if (!keep && !x->unknown && (!strcmp(why, "rate_limited") || !strcmp(why, "job_deadline")))
+            if (!keep && !x->unknown &&
+                (!strcmp(why, "rate_limited") || !strcmp(why, "job_deadline") || !strcmp(why, WB_CANCEL_OWNER)))
                 unlink(x->pending);
             return -1;
         }
@@ -625,7 +634,9 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         return -1;
     }
-    struct cycle x = {.pending = pending, .route = route, .deadline_ms = now + 120000};
+    struct cycle x = {.pending = pending, .route = route, .deadline_ms = now + 120000,
+                      .owner_stop = plan ? plan->owner_stop : NULL};
+    if (cancelled(&x, why, wn)) return -1;
     if (deadline && deadline <= x.deadline_ms / 1000) x.deadline_ms = deadline * 1000;
     size_t pi = 0, start = 0, i = REG_COUNT;
     int fresh = 1, keep = 0, rejected = 0, external_tried = 0, resume_uncertain = 0;
@@ -668,6 +679,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             goto end;
         }
         int proof = plan->verify(plan->arg, r, x.deadline_ms);
+        if (cancelled(&x, why, wn)) goto end;
         if (proof < 0 || now_ms() >= x.deadline_ms) {
             snprintf(why, wn, "%s", proof < 0 ? "verification_unavailable" : "job_deadline");
             goto end;
@@ -697,6 +709,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     const char *rotate_ticket = create_new && !(plan && plan->reregister) ? rotate : NULL;
+    if (cancelled(&x, why, wn)) goto end;
     error = wb_budget_admit(&x.budget, create_new, rotate_ticket, policy.interval, policy.daily, &wait);
     if (error) {
         snprintf(why, wn, "%s", error);
@@ -760,7 +773,7 @@ next:
         strcpy(r->step, "enrolling");
         if (wb_reg_save(pending, r)) goto io_error;
         if (masque ? enroll_masque(&x, r, why, wn) : enroll_wireguard(&x, r, why, wn)) {
-            if (!strcmp(why, "rate_limited") || !strcmp(why, "registration_failed")) {
+            if (!strcmp(why, "rate_limited") || !strcmp(why, "registration_failed") || !strcmp(why, WB_CANCEL_OWNER)) {
                 r->step[0] = 0;
                 if (wb_reg_save(pending, r)) goto io_error;
             }
@@ -775,11 +788,13 @@ verify:
     if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
         /* Save the completed enrollment for retry after interruption, not as the active profile. */
         if (wb_reg_save(pending, r)) goto io_error;
+        if (cancelled(&x, why, wn)) goto end;
         if (now_ms() + 1500 >= x.deadline_ms) {
             snprintf(why, wn, "job_deadline");
             goto end;
         }
         int proof = plan->verify(plan->arg, r, x.deadline_ms);
+        if (cancelled(&x, why, wn)) goto end;
         if (proof < 0) {
             snprintf(why, wn, "verification_unavailable");
             goto end;

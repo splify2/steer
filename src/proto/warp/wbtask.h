@@ -4,6 +4,9 @@
 /* Private local owner messages. The request travels on the reply socket so a
  * stale datagram from an old job can never acknowledge this one. */
 enum wb_action { WB_RESET, WB_SCAN, WB_APPLY, WB_UNPIN, WB_REPICK, WB_RESTART, WB_ROTATE };
+#define WB_OWNER_DRAIN_MS 9500
+#define WB_OWNER_ACK_MS 11000
+#define WB_CANCEL_OWNER "cancelled_by_owner"
 static inline const char *wb_action_name(int a) {
     static const char *const names[] = {"repair_reset", "scan",    "apply_candidate", "unpin",
                                         "repick",       "restart", "rotate"};

@@ -42,6 +42,7 @@ struct wb_scan {
     int64_t deadline_ms;            /* общий предел CLOCK_BOOTTIME, 0 — не задан */
     int64_t attempt_ms;             /* предел поиска рукопожатия в текущей пробе */
     const volatile sig_atomic_t *stop;
+    const _Atomic int *owner_stop;
     const char *dir;                /* каталог временных файлов (состояние, не флеш) */
     const char (*cc)[3];            /* разрешённые страны; cc_n == 0 — любые */
     size_t cc_n;
@@ -82,6 +83,6 @@ void wb_scan_free(struct wb_scan *s);
 
 /* Проверка точки, уже стоящей в туннеле: trace через устройство dev основного пространства. 0 —
  * HTTPS идёт; colo/seen/warp — что сказал trace. */
-int wb_trace_dev(const char *dev, struct wb_pt *p);
+int wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *owner_stop);
 
 #endif

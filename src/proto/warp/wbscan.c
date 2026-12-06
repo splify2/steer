@@ -93,13 +93,16 @@ static int64_t until(int64_t end, int64_t limit) {
     return limit && limit < end ? limit : end;
 }
 
+static int stopped(const struct wb_scan *s) {
+    return (s->stop && *s->stop) || (s->owner_stop && *s->owner_stop);
+}
 static int scan_left(const struct wb_scan *s) {
     int64_t end = until(s->attempt_ms ? s->attempt_ms : INT64_MAX, s->deadline_ms);
-    return (!s->stop || !*s->stop) && mono_ms() < end;
+    return !stopped(s) && mono_ms() < end;
 }
 
 static int judge_left(const struct wb_scan *s, int max) {
-    if (s->stop && *s->stop) return 0;
+    if (stopped(s)) return 0;
     int64_t end = until(s->deadline_ms ? s->deadline_ms : INT64_MAX, s->quick ? 0 : s->attempt_ms);
     int64_t left = end - mono_ms();
     return left <= 0 ? 0 : left < max ? (int)left : max;
@@ -319,9 +322,10 @@ static void colo_country(struct wb_pt *p) {
     if (cc != p->cc) strcpy(p->cc, cc);
 }
 
-int wb_trace_dev(const char *dev, struct wb_pt *p) {
+int wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *owner_stop) {
     struct wb_route rt = {.dev = dev};
-    if (!dev || !*dev || trace_via(&rt, p, 8000)) return -1;
+    if ((owner_stop && *owner_stop) || !dev || !*dev || trace_via(&rt, p, 8000)) return -1;
+    if (owner_stop && *owner_stop) return -1;
     if (*p->colo) meta_via(&rt, NULL, p, 8000);
     colo_country(p);
     return 0;
@@ -649,7 +653,7 @@ int wb_scan_run(struct wb_scan *s) {
         s->attempt_ms = s->deadline_ms;
         if (judge_left(s, 3800) < 3800) break;
     }
-    if ((s->stop && *s->stop) || (!batch.eligible && batch.working != batch.russian)) s->out_n = 0;
+    if (stopped(s) || (!batch.eligible && batch.working != batch.russian)) s->out_n = 0;
     if (s->out_n) {
         qsort(s->out, s->out_n, sizeof(*s->out), pt_cmp);
         if (!cached) ports_save(s, ports, pn);
@@ -675,7 +679,7 @@ int wb_scan_profiles(struct wb_scan *s, struct wb_shape *shape) {
     struct wb_pair first = wb_pair_valid(shape->pair) ? shape->pair : (struct wb_pair){0, 0};
     int torn = 0, filtered = 0;
     s->attempt_ms = 0;
-    for (int step = 0; step < total && (!s->stop || !*s->stop) && mono_ms() < s->deadline_ms; step++) {
+    for (int step = 0; step < total && !stopped(s) && mono_ms() < s->deadline_ms; step++) {
         s->quick = step != 0;
         int64_t now = mono_ms();
         int64_t slice = s->deadline_ms - now;

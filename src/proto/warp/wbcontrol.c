@@ -704,11 +704,12 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
     const char *failure = "io_error";
     int rc = 1, active = -1;
     if (dir < 0) return err(errno != ENOENT ? failure : read_job ? "job_expired" : reject ?: "io_error");
-    /* Readers can report queued during the local commit without blocking. */
-    int exclusive = flock(dir, LOCK_EX | LOCK_NB) == 0;
+    /* Readers can report queued without waiting. A short reader commit must
+     * not make a new manual action look like a competing manual job. */
+    int exclusive = flock(dir, LOCK_EX | (read_job ? LOCK_NB : 0)) == 0;
     if (!exclusive && !read_job) {
         close(dir);
-        return err("busy");
+        return err(failure);
     }
     char file[80];
     snprintf(file, sizeof file, "%s@%s", out, id);
@@ -853,17 +854,21 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         if(work.dir<0)goto end;
         int sent=wb_dispatch(owner,(int)num(ctx,"lease_fd",-1),&work);
         close(work.dir);
-        if(sent==1) {if(unlinkat(dir,file,0)||fsync(dir))goto end;failure="busy";goto end;}
+        if (sent > 0) {
+            if (unlinkat(dir, file, 0) || fsync(dir)) goto end;
+            failure = sent == 1 ? "busy" : "cancel_timeout";
+            goto end;
+        }
         /* An uncertain ACK is not permission to resend. The reader reconciles
          * via the marker inherited by SCM_RIGHTS and the atomic result. */
         rc=job(id,&r,1);goto leave;
     }
     unsigned char changed[256] = {0};
     int answer = wb_owner_request((int)owner, (int)num(ctx, "lease_fd", -1), member, changed);
-    if (answer == 1) {
+    if (answer > 0) {
         if (unlinkat(dir, file, 0) || fsync(dir))
             goto end;
-        failure = "busy";
+        failure = answer == 1 ? "busy" : "cancel_timeout";
         goto end;
     }
     r.state = answer ? INTERRUPTED : DONE;

@@ -18,7 +18,10 @@ struct member {
     _Atomic int recovery;
     int recovery_ready;         /* целый образ выбран и восстановлен на диске (не обязательно жив) */
     unsigned recovery_refreshes;
+    int owner_rollback;         /* finish replaying an interrupted automatic switch before a manual mutation */
+    _Atomic int owner_active;   /* a manual change needs live; stop a concurrent health probe of this slot */
     int64_t recovery_retry;     /* BOOTTIME: окно для ручных действий после неудачной разведки */
+    int64_t owner_retry;        /* BOOTTIME: one watchdog cycle after a manual action, under mutation */
     long long pin_since, retry_at;
     int streak;
     char paused[32];
@@ -85,6 +88,9 @@ struct wb {
     FILE *snapshot;
     char *state_last;
     pthread_mutex_t mutation;
+    _Atomic int owner_pending;  /* waiting for background work; also bars new background work until completion */
+    _Atomic int background_cancel; /* latched until the next background operation takes mutation */
+    _Atomic int background_slot; /* 0 = idle/monitoring, -1 = group scan, positive = member */
     _Atomic int wake_check;
     struct wb_candidates candidates;
     pthread_mutex_t counters;

@@ -35,17 +35,19 @@ static int ask(int fd, int lease, int slot, unsigned char changed[256], const st
         close(pair[1]);
         pair[1] = -1;
         struct pollfd p = {pair[0], POLLIN, 0};
-        if (poll(&p, 1, 1000) > 0) {
+        if (poll(&p, 1, WB_OWNER_ACK_MS) > 0) {
             if (w) {
                 char ack;
                 if (recv(pair[0], &ack, 1, MSG_DONTWAIT) == 1)
-                    rc = ack == 'A' ? 0 : ack == 'B' ? 1 : -1;
+                    rc = ack == 'A' ? 0 : ack == 'B' ? 1 : ack == 'T' ? 2 : -1;
             } else {
                 ssize_t n = recv(pair[0], changed, 256, MSG_DONTWAIT);
                 if (n == 256)
                     rc = 0;
                 else if (n == 1 && changed[0] == 'B')
                     rc = 1;
+                else if (n == 1 && changed[0] == 'T')
+                    rc = 2;
             }
         }
     }

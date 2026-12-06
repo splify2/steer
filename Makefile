@@ -1182,7 +1182,7 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
 .PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 $(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
@@ -1267,13 +1267,14 @@ warp-transaction-test:
 
 WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
 WARP_TXN_WRAP := clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
-$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
 		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread
 .PHONY: warp-recovery-test
-warp-recovery-test: $(BUILD)/warp-recovery
+warp-recovery-test: $(BUILD)/warp-recovery $(BUILD)/warpcontrol
 	@t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; cd "$$t" && "$(abspath $<)"
+	python3 -B tests/warp-owner-priority.py $(BUILD)/warp-recovery $(BUILD)/warpcontrol
 test: warp-recovery-test
 
 .PHONY: tags-test
