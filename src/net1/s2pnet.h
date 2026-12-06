@@ -39,7 +39,7 @@
  * Помощник не должен молча принять библиотеку со старым поведением при прямом запуске. */
 #define S2P_NET_ABI_MINOR 8
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.9.4"
+#define S2P_NET_VERSION "1.9.5"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */

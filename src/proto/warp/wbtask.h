@@ -12,7 +12,7 @@ static inline const char *wb_action_name(int a) {
                                         "repick",       "restart", "rotate"};
     return a >= 0 && a <= WB_ROTATE ? names[a] : "unknown";
 }
-enum { WB_IMPROVE = 1, WB_ALLOW_UNPIN = 2, WB_PIN_REQUEST = 4 };
+enum { WB_IMPROVE = 1, WB_ALLOW_UNPIN = 2, WB_PIN_REQUEST = 4, WB_MATCH_COUNTRY = 8 /* internal repick only */ };
 struct wb_row {
     char detail[256];
     int slot, preserved;

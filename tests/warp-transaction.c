@@ -4,6 +4,8 @@
 #include <assert.h>
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
 static int refreshes, staged_refreshes, withdrawn, fallback_trace;
+static int live_traces, live_trace_fail;
+static const char *live_colo;
 static int64_t last_handshake;
 static int key_fixture, key_attempts, key_reject;
 static int64_t verify_offset;
@@ -88,6 +90,7 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
             if (!accepted) last_handshake = 0;
         }
         step = q->op == OG_REFRESH_NEXT ? 1 : 2;
+        if (fault == 5 && step == 1) last_handshake = 0;
         if (fault == 1 && step == 1)
             return OG_IO;
         if (fault == 4 && step == 1)
@@ -126,8 +129,10 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
     if (key_fixture && !last_handshake) {
         verify_offset += 31;
         *pg = (struct wb_ping){0};
-    } else
+    } else {
+        if (fault == 5 && step == 1) verify_offset += 31; /* echo cannot replace the handshake proof */
         *pg = (struct wb_ping){.got = 1, .rtt = 12};
+    }
     return 0;
 }
 int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
@@ -153,6 +158,19 @@ int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *own
     p->warp = p->warp_known = 1;
     strcpy(p->seen, "DE");
     strcpy(p->cc, (fault == 2 && step == 1) || fault == 3 || fallback_trace ? "RU" : "DE");
+    return 0;
+}
+int __wrap_wb_trace_live(const char *dev, struct wb_pt *p, const struct wb_pt *prev, int filter,
+                         const _Atomic int *cancel) {
+    (void)prev;
+    (void)filter;
+    (void)cancel;
+    assert(!strcmp(dev, "slotdev") && live_colo);
+    live_traces++;
+    if (live_trace_fail) return -1;
+    *p = (struct wb_pt){.warp = 1, .warp_known = 1, .seen = "RU"};
+    strcpy(p->colo, live_colo);
+    strcpy(p->cc, wb_colo_country(p));
     return 0;
 }
 int __wrap_s2p_wb_https(const struct wb_req *q, const struct wb_route *r, struct wb_resp *resp, char *e, size_t n) {
@@ -491,6 +509,12 @@ static int probe_fixture(void) {
         point.ru_fallback = 1;
     } else if (!strcmp(snapshot, "dead key")) {
         strcpy(point.ip, "192.0.2.79");
+    } else if (!strcmp(snapshot, "live geo")) {
+        strcpy(point.colo, "HEL");
+        strcpy(point.cc, "FI");
+        strcpy(point.seen, "RU");
+        point.warp = 1;
+        point.rtt = 1000; /* filtering, not the latency optimizer */
     } else assert(!strcmp(snapshot, "scan snapshot") || !strcmp(snapshot, "priority scan"));
     assert(!wb_candidates_add(&out.points, &point));
     if (write(1, &out, sizeof out) == sizeof out)
@@ -588,6 +612,70 @@ static void country_repair(void) {
     fclose(w.snapshot);
     w.snapshot = NULL;
     puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");
+}
+static void live_country(void) {
+    struct member *m = members;
+    assert(m->ok && !m->strict && !m->pin_since && !w.snapshot);
+    setenv("STEER_NO_EXIT_TRACE", "1", 1);
+    w.xcc_n = 0;
+    live_colo = "DME";
+    reset_live_geo(m);
+    assert(member_alive(m) == 1 && live_traces == 1 && m->verdict == 1 && m->observed_at);
+
+    /* A new helper after apply has no live sample/deadline even with the same endpoint. */
+    w.xcc_n = 1;
+    reset_live_geo(m);
+    live_colo = "HEL";
+    assert(member_alive(m) == 1 && live_traces == 2 && m->verdict == 1);
+    assert(!strcmp(m->observed.cc, "FI") && !strcmp(m->observed.seen, "RU") && !m->country_reason);
+    assert(member_alive(m) == 1 && live_traces == 2);
+    verify_offset += WB_LIVE_GEO_S;
+    live_colo = "DME";
+    assert(member_alive(m) == 1 && live_traces == 3 && m->verdict == 0);
+    assert(!strcmp(m->country_reason, WB_COUNTRY_RESERVE));
+    char *json = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&json, &len);
+    assert(f && write_live_json(f, &w, 0) && !fclose(f));
+    assert(strstr(json, "\"health\":\"healthy\"") && strstr(json, "\"reason\":\"ru_colo_fallback\"") &&
+           strstr(json, "\"colo_country\":\"RU\"") && strstr(json, "\"seen_country\":\"RU\"") &&
+           strstr(json, "\"verdict\":\"rejected\"") && !strstr(json, "\"observed_at\":null"));
+    free(json);
+
+    int staged = staged_refreshes, before = refreshes;
+    const char *snapshots[] = {"country miss", "country reserve", "live geo", "live geo", "live geo"};
+    for (int i = 0; i < 5; i++) {
+        w.snapshot = tmpfile();
+        assert(w.snapshot && fputs(snapshots[i], w.snapshot) >= 0 && !fflush(w.snapshot));
+        m->geo_repick_at = 0;
+        fault = i == 2 ? 2 : i == 3 ? 5 : 0; /* rejected colo and missing handshake both roll back */
+        assert(auto_one(&w, 0, 0) && m->ok && !holds && !withdrawn);
+        assert(staged_refreshes == staged + (i >= 2 ? i - 1 : 0));
+        assert(refreshes == before + (i >= 3 ? 2 : i == 2));
+        if (i < 4) {
+            assert(!strcmp(m->ip, "192.0.2.77") && !strcmp(m->country_reason, WB_COUNTRY_RESERVE));
+            assert(!auto_one(&w, 0, 0)); /* no rescan until the next country retry */
+        }
+        if (i == 2 || i == 3)
+            assert(!m->observed_at && member_alive(m) == 1 && m->verdict == 0);
+        fclose(w.snapshot);
+        w.snapshot = NULL;
+    }
+    assert(!strcmp(m->ip, "192.0.2.75") && !m->observed_at && !m->country_reason);
+    live_colo = "HEL";
+    live_trace_fail = 1;
+    assert(member_alive(m) == 1 && !m->observed_at && m->verdict == -1);
+    live_trace_fail = 0;
+    static char only[][3] = {"DE"};
+    w.cc = only;
+    w.cc_n = 1;
+    assert(member_alive(m) == 1 && m->observed_at && m->verdict == 0 && !m->country_reason);
+    reset_live_geo(m);
+    live_colo = "DME";
+    assert(member_alive(m) == 1 && m->verdict == 0 && !strcmp(m->country_reason, WB_COUNTRY_RESERVE));
+    w.cc_n = 0;
+    unsetenv("STEER_NO_EXIT_TRACE");
+    puts("PASS live WARP geo: ICMP/trace, apply/reset, country vs loc, no-candidate reserve, rollback and verified switch");
 }
 #ifdef WB_TEST_OFFLINE
 static void *priority_repair(void *arg) {
@@ -744,6 +832,7 @@ int main(int argc, char **argv) {
     recovery_repick();
     rejected_key_repair();
     country_repair();
+    live_country();
     masque_rotate();
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
          "gate and partial rotate all");

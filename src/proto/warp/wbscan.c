@@ -331,6 +331,24 @@ int wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *owner_stop
     return 0;
 }
 
+int wb_trace_live(const char *dev, struct wb_pt *p, const struct wb_pt *prev, int filter,
+                  const _Atomic int *owner_stop) {
+    struct wb_route rt = {.dev = dev};
+    if ((owner_stop && *owner_stop) || !dev || !*dev || trace_via(&rt, p, 8000)) return -1;
+    if (owner_stop && *owner_stop) return -1;
+    colo_country(p);
+    if (p->colo[0] && !p->cc[0]) {
+        /* trace.loc is the apparent exit country, not the colo's country.
+         * Only /meta from the same colo can supply a mapping we don't know. */
+        if (prev && prev->cc[0] && !strcmp(prev->colo, p->colo)) {
+            strcpy(p->cc, prev->cc);
+            strcpy(p->city, prev->city);
+        } else if (filter)
+            meta_via(&rt, NULL, p, 8000);
+    }
+    return owner_stop && *owner_stop ? -1 : 0;
+}
+
 static int busy_colo(const struct wb_scan *s, const char *colo) {
     for (size_t i = 0; i < s->busy_colo_n; i++) if (!strcmp(s->busy_colo[i], colo)) return 1;
     return 0;

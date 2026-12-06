@@ -84,5 +84,8 @@ void wb_scan_free(struct wb_scan *s);
 /* Проверка точки, уже стоящей в туннеле: trace через устройство dev основного пространства. 0 —
  * HTTPS идёт; colo/seen/warp — что сказал trace. */
 int wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *owner_stop);
+/* One GET on the live path; resolve an unmapped colo via /meta only when a filter needs it. */
+int wb_trace_live(const char *dev, struct wb_pt *p, const struct wb_pt *prev, int filter,
+                  const _Atomic int *owner_stop);
 
 #endif

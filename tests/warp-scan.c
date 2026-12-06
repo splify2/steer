@@ -17,6 +17,8 @@ static int mode; /* 0: serial only, 1: silent, 2: fast, 3: one good pair, 4: tor
 static int checks, probe_ms;
 static char checked[55][64];
 static unsigned random_calls;
+static int live_trace_gets, live_meta_gets;
+static const char *live_trace_colo;
 static int64_t now = INT64_C(3000000000), started;
 static char last[64];
 static struct wb_pair steps[WB_MASKS * WB_JUNKS], current, good_pair;
@@ -121,9 +123,22 @@ int wb_ping_burst(const char *ip, int count, int step, int wait, struct wb_ping 
     return 0;
 }
 int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *r, char *why, size_t n) {
-    (void)rt;
     (void)why;
     (void)n;
+    if (live_trace_colo) {
+        assert(rt && !strcmp(rt->dev, "live-warp") && !strcmp(q->method, "GET"));
+        char body[128];
+        if (!strcmp(q->path, "/cdn-cgi/trace")) {
+            live_trace_gets++;
+            snprintf(body, sizeof body, "ip=192.0.2.1\nloc=RU\ncolo=%s\nwarp=on\n", live_trace_colo);
+        } else {
+            assert(!strcmp(q->path, "/meta"));
+            live_meta_gets++;
+            strcpy(body, "{\"colo\":{\"iata\":\"FRA\",\"cca2\":\"DE\"}}");
+        }
+        *r = (struct wb_resp){.status = 200, .body = strdup(body)};
+        return 0;
+    }
     if (strcmp(q->path, "/cdn-cgi/trace")) return -1;
     if (mode >= 5) {
         assert(checks < 55);
@@ -145,6 +160,21 @@ int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
 
 int main(void) {
+    struct wb_pt live_pt = {0}, cached = {0};
+    live_trace_colo = "HEL";
+    assert(!wb_trace_live("live-warp", &live_pt, NULL, 1, NULL));
+    assert(live_trace_gets == 1 && !live_meta_gets && !strcmp(live_pt.cc, "FI") && !strcmp(live_pt.seen, "RU"));
+    live_trace_colo = "FRA";
+    assert(!wb_trace_live("live-warp", &cached, &live_pt, 1, NULL));
+    assert(live_trace_gets == 2 && live_meta_gets == 1 && !strcmp(cached.cc, "DE"));
+    assert(!wb_trace_live("live-warp", &(struct wb_pt){0}, &cached, 1, NULL));
+    assert(live_trace_gets == 3 && live_meta_gets == 1);
+    live_trace_colo = "XYZ";
+    live_pt = (struct wb_pt){0};
+    assert(!wb_trace_live("live-warp", &live_pt, &cached, 1, NULL));
+    assert(live_trace_gets == 4 && live_meta_gets == 2 && !live_pt.cc[0] && !strcmp(live_pt.seen, "RU"));
+    live_trace_colo = NULL;
+
     char tmp[] = "/tmp/warp-scan-XXXXXX", cache[100];
     assert(mkdtemp(tmp));
     snprintf(cache, sizeof cache, "%s/warp-ports", tmp);

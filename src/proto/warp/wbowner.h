@@ -14,7 +14,7 @@ struct member {
     /* Только основной поток: последний цельный снимок полей под live. */
     char *live_json;
     int live_ok;
-    int probe_safe, trace_used;
+    int probe_safe;
     _Atomic int recovery;
     int recovery_ready;         /* целый образ выбран и восстановлен на диске (не обязательно жив) */
     unsigned recovery_refreshes;
@@ -62,6 +62,7 @@ struct member {
     } geo;
     struct wb_pt observed;
     time_t observed_at, last_probe;
+    int64_t geo_probe_at, geo_repick_at; /* BOOTTIME: next live trace / country-driven scan */
     int verdict;                /* -1 неизвестно, 0 запрещено, 1 допущено */
     int said;                   /* последний приговор демону (member): 1, 0, -1; 2 — ещё не говорили */
     char bad_ip[48];            /* точка, которую только что сняли: в подбор не берётся WB_BAD_S */
