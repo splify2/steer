@@ -78,6 +78,7 @@ func TestLifecycle(t *testing.T) {
 	if _, err := os.Stat("/etc/init.d/recheck"); !os.IsNotExist(err) {
 		t.Skip("standalone service installed")
 	}
+	requireUnixPanel(t)
 	d := t.TempDir()
 	bin := filepath.Join(d, "bin")
 	if e := os.Mkdir(bin, 0700); e != nil {
@@ -102,6 +103,10 @@ worker=$!
 trap 'kill "$worker" 2>/dev/null; exit 0' TERM
 echo 'event=confirmed ms=10 host=video.example.net ip=192.0.2.1 port=443 recipe=1'
 echo 'event=confirmed ms=11 host=https://private.example/path?key=secret ip=192.0.2.2 port=443 recipe=1'
+read ep dev < "$RECHECK_TEST_ROOT/adaptive.path"
+echo "event=probe-evidence ms=12 host=video.example.net ip=192.0.2.1 port=443 af=4 proto=6 variant=0 epoch=$ep recipe=19 reason=2 status=403 bytes=0"
+echo "event=probe-evidence ms=13 host=live-only.example.net ip=192.0.2.1 port=443 af=4 proto=17 variant=2 epoch=$ep recipe=106 reason=1 status=0 bytes=0"
+echo 'event=probe-evidence ms=14 host=video.example.net ip=192.0.2.1 port=443 af=4 proto=6 variant=0 epoch=0 recipe=20 reason=7 status=0 bytes=0'
 echo 'event=ready queue=4311'
 while :; do sleep .02; done
 `)
@@ -139,7 +144,9 @@ while :; do sleep .02; done
 		return status{}
 	}
 	first := await(0)
-	checkLivePanel(t, d, first.Epoch, first.PID)
+	checkPanelRoundTrip(t, d, first.Epoch, first.PID, func(cmd string) string {
+		return callPanel(t, d, cmd, "adaptive", 0)
+	})
 	write("route", "default via 192.0.2.1 dev lo expires 10sec\n")
 	cmd.Process.Signal(syscall.SIGUSR1)
 	time.Sleep(100 * time.Millisecond)

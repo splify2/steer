@@ -296,10 +296,12 @@ func run(c config, acct string) error {
 		s := bufio.NewScanner(reader)
 		for s.Scan() {
 			line := s.Text()
-			fmt.Println(line)
+			// Timestamp the event on receipt, before forwarding stdout. The
+			// engine's ms field is monotonic, not a Unix timestamp.
 			if ev, ok := parseEvent(line, time.Now().Unix()); ok {
 				ui.remember(ev)
 			}
+			fmt.Println(line)
 			if strings.HasPrefix(line, "event=ready ") || strings.HasPrefix(line, "event=path-") {
 				lines <- line
 			}
