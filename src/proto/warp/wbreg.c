@@ -696,7 +696,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
     }
-    error = wb_budget_admit(&x.budget, create_new, create_new ? rotate : NULL, policy.interval, policy.daily, &wait);
+    const char *rotate_ticket = create_new && !(plan && plan->reregister) ? rotate : NULL;
+    error = wb_budget_admit(&x.budget, create_new, rotate_ticket, policy.interval, policy.daily, &wait);
     if (error) {
         snprintf(why, wn, "%s", error);
         goto end;

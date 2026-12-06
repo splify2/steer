@@ -3,16 +3,31 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-int wf_wait(const struct wf_state *s, const struct wb_clock *c) {
-    int same = !memcmp(s->anchor.boot, c->boot, sizeof c->boot);
-    int64_t dt = c->up - (same ? s->anchor.up : 0);
+static int wait_since(const struct wb_clock *anchor, const struct wb_clock *c, int wait) {
+    int same = !memcmp(anchor->boot, c->boot, sizeof c->boot);
+    int64_t dt = c->up - (same ? anchor->up : 0);
     if (dt < 0)
         dt = 0;
-    return dt >= s->wait ? 0 : s->wait - (int)dt;
+    return dt >= wait ? 0 : wait - (int)dt;
+}
+int wf_wait(const struct wf_state *s, const struct wb_clock *c) { return wait_since(&s->anchor, c, s->wait); }
+int wf_key_wait(const struct wf_key *k, const struct wb_clock *c) {
+    return k->anchor.boot[0] ? wait_since(&k->anchor, c, WF_KEY_INTERVAL) : 0;
+}
+int wf_key_start(struct wf_key *k, const struct wb_clock *c) {
+    if (!k->rejected || k->attempts >= WF_KEY_MAX || wf_key_wait(k, c)) return 0;
+    k->anchor = *c;
+    return ++k->attempts;
+}
+int wf_key_clear(struct wf_key *k) {
+    int changed = k->rejected || k->attempts;
+    k->rejected = k->attempts = 0; /* keep the minimum interval even across a successful repair */
+    return changed;
 }
 int wf_reset(struct wf_state *s, const struct wf_policy *p, const struct wb_clock *c, int64_t wall, int down) {
     if (!s->dead && !s->attempts && !down)
@@ -66,26 +81,33 @@ static int code(const char s[32]) {
 int wf_load(int dir, const char *out, struct wf_disk *d) {
     char path[64];
     memset(d, 0, sizeof *d);
-    d->version = 1;
+    d->version = WF_VERSION;
     if (name(dir, out, path))
         return -1;
     int f = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (f < 0)
         return errno == ENOENT ? 0 : -1;
     char extra;
-    int ok = trusted(f, 0) && read(f, d, sizeof *d) == sizeof *d && read(f, &extra, 1) == 0;
+    ssize_t n = trusted(f, 0) ? read(f, d, sizeof *d) : -1;
+    int ok = ((n == (ssize_t)offsetof(struct wf_disk, key) && d->version == 1) ||
+              (n == (ssize_t)sizeof *d && d->version == WF_VERSION)) && read(f, &extra, 1) == 0;
     close(f);
-    if (!ok || d->version != 1 || d->events < 0 || d->events > WF_LOG)
+    if (!ok || d->events < 0 || d->events > WF_LOG)
         return -1;
     for (int i = 0; i < d->events; i++)
         if (!code(d->log[i].code) || d->log[i].slot < 1 || d->log[i].slot > 255)
             return -1;
     for (int i = 0; i < 255; i++) {
         struct wf_state *s = d->slot + i;
+        struct wf_key *k = d->key + i;
+        if (k->rejected < 0 || k->rejected > 1 || k->attempts < 0 || k->attempts > WF_KEY_MAX ||
+            (k->attempts && (!k->rejected || !k->anchor.boot[0])) || k->anchor.up < 0)
+            return -1;
         if (!code(s->result) || s->running < 0 || s->running > 1 || s->attempts < 0 || s->attempts > 4 || s->wait < 0 ||
             s->wait > 10800 || s->dead < 0 || s->anchor.up < 0)
             return -1;
     }
+    d->version = WF_VERSION;
     return 0;
 }
 int wf_save(int dir, const char *out, const struct wf_disk *d) {

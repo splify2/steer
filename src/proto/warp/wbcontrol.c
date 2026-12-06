@@ -164,7 +164,8 @@ static int status(const struct pkj *ctx) {
         js(reason);
         fputs(",\"reason_message\":", stdout);
         js(reason && !strcmp(reason, WB_COUNTRY_RESERVE) ? WB_COUNTRY_RESERVE_MSG :
-           reason && !strcmp(reason, WB_COUNTRY_MISS) ? WB_COUNTRY_MISS_MSG : NULL);
+           reason && !strcmp(reason, WB_COUNTRY_MISS) ? WB_COUNTRY_MISS_MSG :
+           reason && !strcmp(reason, WB_KEY_REJECTED) ? WB_KEY_REJECTED_MSG : NULL);
         fputs(",\"endpoint\":", stdout);
         if (str(r, "ip") && num(r, "port", 0) > 0) {
             fputs("{\"ip\":", stdout);

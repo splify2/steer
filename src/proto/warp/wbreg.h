@@ -43,6 +43,7 @@ int wb_reg_https(const struct wb_req *q, const struct wb_reg_path *p, struct wb_
 struct wb_reg_plan {
     const struct wb_reg_path *paths;
     size_t n;
+    int reregister;   /* dead-key recovery has a separate durable per-member limit */
     int verify_cached; /* legacy cached profile not serving an active slot */
     /* 0 = usable, 1 = no handshake, -1 = cannot test locally. */
     int (*verify)(void *, const struct wb_reg *, int64_t deadline_ms);

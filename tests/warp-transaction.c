@@ -5,6 +5,14 @@
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
 static int refreshes, staged_refreshes, withdrawn, fallback_trace;
 static int64_t last_handshake;
+static int key_fixture, key_attempts, key_reject;
+static int64_t verify_offset;
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    int rc = __real_clock_gettime(id, ts);
+    if (!rc && id == CLOCK_BOOTTIME) ts->tv_sec += verify_offset;
+    return rc;
+}
 static int used = 1, wan_checks;
 static struct wb_clock fake = {.up = 20000, .boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
 const struct platform_ops *__wrap_s2p_plat(void) {
@@ -58,6 +66,17 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
         if (q->op == OG_REFRESH) refreshes++;
         else staged_refreshes++;
         last_handshake = time(NULL);
+        if (key_fixture) {
+            char path[80], line[100];
+            snprintf(path, sizeof path, "./cf-3.conf%s", q->op == OG_REFRESH_NEXT ? ".next" : "");
+            FILE *f = fopen(path, "r");
+            assert(f);
+            int accepted = 0;
+            while (fgets(line, sizeof line, f))
+                if (!strcmp(line, "PrivateKey = repaired\n")) accepted = 1;
+            fclose(f);
+            if (!accepted) last_handshake = 0;
+        }
         step = q->op == OG_REFRESH_NEXT ? 1 : 2;
         if (fault == 1 && step == 1)
             return OG_IO;
@@ -94,14 +113,19 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
     probes++;
     ms.rx++;
     ms.tx++;
-    *pg = (struct wb_ping){.got = 1, .rtt = 12};
+    if (key_fixture && !last_handshake) {
+        verify_offset += 31;
+        *pg = (struct wb_ping){0};
+    } else
+        *pg = (struct wb_ping){.got = 1, .rtt = 12};
     return 0;
 }
 int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
     (void)ns;
     assert(!strcmp(dev, "slotdev"));
     *hs = last_handshake;
-    *rx = *tx = 4;
+    *rx = key_fixture && !last_handshake ? 0 : 4;
+    *tx = 4;
     return 0;
 }
 int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p) {
@@ -163,6 +187,24 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
     (void)etc;
     assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
     assert(!deny && guard && owner);
+    if (plan->reregister) {
+        assert(key_fixture && !strcmp(rotate, "cf.3") && !mq && !holds);
+        const struct reg_probe *probe = plan->arg;
+        assert(!strcmp(probe->ip, "192.0.2.79") && probe->port == 987 && probe->obfs &&
+               probe->pair.mask == 2 && probe->pair.junk == 1);
+        key_attempts++;
+        if (key_reject == 1) {
+            block_budget();
+            snprintf(why, n, "rate_limited: relay: 429");
+            return -1;
+        }
+        if (key_reject == 2) {
+            snprintf(why, n, "key_not_accepted");
+            return -1;
+        }
+        *r = (struct wb_reg){.priv = "repaired", .peer_pub = "new-peer", .v4 = "10.0.0.8", .verified = "1"};
+        return wb_reg_save(path, r);
+    }
     if (++calls > postlimit) {
         block_budget();
         snprintf(why, n, "rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429");
@@ -236,7 +278,7 @@ static struct wb_row result;
 static void act(int a) {
     result = (struct wb_row){.slot = 1};
     job.t.act = a;
-    change_one(&w, members, &job, &result, mono_s() + 100);
+    change_one(&w, members, &job, &result, mono_s() + 100, NULL);
     assert(!holds);
 }
 static void scheduler(void) {
@@ -245,7 +287,7 @@ static void scheduler(void) {
     w.po = &po;
     w.policy = (struct wf_policy){1800, 4, 3};
     w.scheduled = 1;
-    w.fix.version = 1;
+    w.fix.version = WF_VERSION;
     struct member *m = members;
     m->ok = 0;
     struct wf_state *s = w.fix.slot;
@@ -410,12 +452,67 @@ static int probe_fixture(void) {
         strcpy(point.ip, "192.0.2.77");
         strcpy(point.colo, "DME");
         point.ru_fallback = 1;
+    } else if (!strcmp(snapshot, "dead key")) {
+        strcpy(point.ip, "192.0.2.79");
     } else assert(!strcmp(snapshot, "scan snapshot"));
     assert(!wb_candidates_add(&out.points, &point));
     if (write(1, &out, sizeof out) == sizeof out)
         return 0;
     perror("fixture diagnostic send");
     return 1;
+}
+static void rejected_key_repair(void) {
+    struct member *m = members + 2;
+    struct wb_slot s;
+    m->ok = 0;
+    strcpy(m->reg.verified, "1"); /* diagnosis is based on the fresh scout, not this flag */
+    assert(!wb_reg_save(m->reg_path, &m->reg));
+    assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) && !wb_slot_decide(&s, WB_SWITCHING));
+    m->recovery = 1;
+    key_fixture = w.obfs = key_reject = 1;
+    for (unsigned i = 0; i < WB_RECOVERY_REFRESHES; i++)
+        assert(auto_one(&w, 2, 0) && m->recovery && !m->ok);
+
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("dead key", w.snapshot) >= 0 && !fflush(w.snapshot));
+    int staged = staged_refreshes, old = refreshes;
+    assert(auto_one(&w, 2, 0) && key_attempts == 1 && m->recovery && !m->ok);
+    assert(staged_refreshes == staged + 1 && refreshes == old + 1); /* old key failed, including rollback */
+    assert(!strcmp(w.fix.slot[2].result, WB_KEY_REJECTED) && !strcmp(m->paused, "rate_limited"));
+    assert(!strcmp(m->reg.priv, "old") && !holds);
+    fclose(w.snapshot);
+    w.snapshot = NULL; /* retries must not require another scan */
+    assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].rejected && w.fix.key[2].attempts == 1);
+    fake.up += WF_KEY_INTERVAL - 1;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 1);
+    fake.up++;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 1 && !strcmp(m->paused, "rate_limited"));
+    fake.up += 4500;
+    key_reject = 2;
+    assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
+    assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
+    fake.up += WF_KEY_INTERVAL;
+    key_reject = 0;
+    assert(auto_one(&w, 2, 0) && key_attempts == 3 && !m->recovery && m->ok && !holds);
+    assert(staged_refreshes == staged + 2 && refreshes == old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
+    assert(!strcmp(m->ip, "192.0.2.79") && !strcmp(m->reg.priv, "repaired") && !strcmp(m->reg.verified, "1"));
+    assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&
+           !strcmp(w.fix.slot[2].result, "reregistered"));
+
+    /* No scout is available: the unverified key gets one ordinary repair cycle before re-registration. */
+    fake.up += WF_KEY_INTERVAL;
+    m->reg.verified[0] = 0;
+    assert(!wb_reg_save(m->reg_path, &m->reg));
+    m->ok = 0;
+    m->transport_down = 1;
+    m->fails = WB_FAILS;
+    assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->repair_missed);
+    m->fails = WB_FAILS;
+    assert(auto_one(&w, 2, 0) && key_attempts == 4 && m->ok && !m->repair_missed);
+    key_fixture = w.obfs = 0;
+    puts("PASS dead key: fresh scout, failed rollback, same endpoint/pair, durable cooldown/429, unverified fallback");
 }
 static void country_repair(void) {
     struct member *m = members;
@@ -560,6 +657,7 @@ int main(int argc, char **argv) {
            strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
     recovery_repick();
+    rejected_key_repair();
     country_repair();
     masque_rotate();
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "

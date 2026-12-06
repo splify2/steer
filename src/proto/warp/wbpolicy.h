@@ -5,6 +5,9 @@
 #include <strings.h>
 #include <stdint.h>
 
+#define WB_KEY_REJECTED "key_rejected"
+#define WB_KEY_REJECTED_MSG "Cloudflare не принимает ключ туннеля WARP"
+
 static inline void wb_cc_normalize(char cc[3]) {
     for (int i = 0; i < 2; ++i) {
         if (cc[i] >= 'a' && cc[i] <= 'z') cc[i] -= 'a' - 'A';

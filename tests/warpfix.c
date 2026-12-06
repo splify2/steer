@@ -2,13 +2,14 @@
 #include "wbfix.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(void) {
     for (int k = 0; k < 3; k++) {
-        struct wf_disk disk = {.version = 1}, load;
+        struct wf_disk disk = {.version = WF_VERSION}, load;
         struct wf_state *s = disk.slot;
         struct wf_policy p = {.delay = (int[]){1800, 3600, 10800}[k], .max = 4, .rotate = 3};
         struct wb_clock c = {.boot = "old", .up = 800};
@@ -41,9 +42,38 @@ int main(void) {
         int dir = open(path, O_DIRECTORY);
         assert(!wf_save(dir, "cf", &disk) && !wf_load(dir, "cf", &load) && !memcmp(&load, &disk, sizeof disk));
         assert(wf_save(dir, "../cf", &disk) < 0);
+        if (!k) {
+            int fd = openat(dir, "v1.wfix", O_CREAT | O_WRONLY, 0600);
+            disk.version = 1;
+            size_t n = offsetof(struct wf_disk, key);
+            assert(fd >= 0 && write(fd, &disk, n) == (ssize_t)n && !close(fd));
+            assert(!wf_load(dir, "v1", &load) && load.version == WF_VERSION);
+            assert(!memcmp(disk.slot, load.slot, sizeof disk.slot) && !load.key[0].rejected);
+            assert(!unlinkat(dir, "v1.wfix", 0));
+
+            struct wf_key *key = load.key;
+            key->rejected = 1;
+            c.up = 1000;
+            assert(wf_key_start(key, &c) == 1);
+            assert(!wf_save(dir, "cf", &load) && !wf_load(dir, "cf", &load));
+            strcpy(c.boot, "rebooted");
+            c.up = WF_KEY_INTERVAL - 1;
+            assert(wf_key_wait(key, &c) == 1 && !wf_key_start(key, &c));
+            c.up++;
+            assert(wf_key_start(key, &c) == 2);
+            c.up += WF_KEY_INTERVAL;
+            assert(wf_key_start(key, &c) == WF_KEY_MAX);
+            assert(!wf_save(dir, "cf", &load) && !wf_load(dir, "cf", &load));
+            c.up += WF_KEY_INTERVAL;
+            assert(!wf_key_start(key, &c) && wf_key_clear(key));
+            key->rejected = 1;
+            assert(wf_key_start(key, &c) == 1 && wf_key_clear(key));
+            key->rejected = 1;
+            assert(wf_key_wait(key, &c) == WF_KEY_INTERVAL && !wf_key_start(key, &c));
+        }
         unlinkat(dir, "cf.wfix", 0);
         close(dir);
         rmdir(path);
     }
-    puts("PASS wfix: 30/60/180, start spacing, exhaustion, two healthy, reboot/clock, reset and durable ring");
+    puts("PASS wfix: 30/60/180, start spacing, exhaustion, two healthy, reboot/clock, reset and durable ring, v1 migration and key retry cap");
 }

@@ -37,6 +37,9 @@ struct member {
     char colo[4], seen[3];
     _Atomic int ok;             /* последний проход: жив */
     int fails;                  /* проходов подряд без жизни */
+    struct wb_candidate key_point; /* reuse a proved endpoint during this owner run, without another scan */
+    struct wb_shape key_shape;
+    int repair_missed;          /* failed repair cycle with transport down (not a geo rejection) */
     int replaced;               /* замен подряд без успеха */
     int pt_saved;               /* колония и страна точки записаны в .pt */
     int awg;                    /* член awg (transport: awg); иначе MASQUE */

@@ -169,7 +169,7 @@ static const char *reg_error(const char *s) {
     return "registration_failed";
 }
 static int identity_free(const void *, const char *, const struct wb_reg *);
-static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate,
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, int reregister,
                             const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn);
 static int member_reg(struct member *m) {
     char why[256] = "";
@@ -194,7 +194,7 @@ static int member_reg(struct member *m) {
             return -1;
         }
     }
-    if (provision_member(m, 0, m->reg_path, NULL, m->ip, m->port, m->pair, &r, why, sizeof why)) {
+    if (provision_member(m, 0, m->reg_path, NULL, 0, m->ip, m->port, m->pair, &r, why, sizeof why)) {
         m->reg_error = reg_error(why);
         snprintf(m->reg_reason, sizeof m->reg_reason, "%s", why);
         LOG("%s: %s\n",m->name,why);
@@ -615,7 +615,7 @@ static int reg_verify(void *arg, const struct wb_reg *r, int64_t end) {
     return rc;
 }
 
-static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate,
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, int reregister,
                             const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn) {
     const struct wb *w = m->owner;
     const struct pkj *cfg = w->po ? w->po->output : NULL;
@@ -651,7 +651,8 @@ static int provision_member(struct member *m, int64_t deadline, const char *path
     }
     struct reg_probe probe = {.m = m, .ip = ip, .port = port, .dir = w->st, .obfs = w->obfs,
                               .mq = w->mq, .pair = pair};
-    struct wb_reg_plan plan = {.paths = list, .n = n, .verify_cached = m == &w->scan || (!rotate && !m->ip[0]),
+    struct wb_reg_plan plan = {.paths = list, .n = n, .reregister = reregister,
+                               .verify_cached = m == &w->scan || (!rotate && !m->ip[0]),
                                .verify = reg_verify, .arg = &probe};
     struct wb_route rt = {.mark = m->sock_mark};
     int rc = wb_provision_until(deadline, plat()->etc_dir, path, rotate, w->mq, &rt, r, why, wn, identity_free, w, &plan);
@@ -868,7 +869,8 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     struct wf_state s = w->fix.slot[i];
     const char *why = w->fix_bad ? "io_error" : m->paused[0] ? m->paused : NULL;
     struct wb_clock c;
-    int exhausted = w->scheduled && s.attempts >= w->policy.max;
+    struct wf_key k = w->fix.key[i];
+    int exhausted = k.rejected ? k.attempts >= WF_KEY_MAX : w->scheduled && s.attempts >= w->policy.max;
     const char *state = w->repair_off ? "off"
                         : w->fix_bad  ? "paused"
                         : s.running   ? "running"
@@ -883,8 +885,9 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     fputs(",\"dead_since\":", f);
     nullable_num(f, !w->fix_bad && s.dead, s.dead);
     fputs(",\"next_attempt_at\":", f);
-    int known = w->scheduled && !exhausted && !s.running && s.dead && !w->fix_bad && !wb_clock_read(&c);
-    long long at = known ? time(NULL) + wf_wait(&s, &c) : 0;
+    int known = !w->repair_off && !exhausted && !s.running && !w->fix_bad &&
+                (k.rejected || (w->scheduled && s.dead)) && !wb_clock_read(&c);
+    long long at = known ? time(NULL) + (k.rejected ? wf_key_wait(&k, &c) : wf_wait(&s, &c)) : 0;
     if (why) {
         known = known && m->retry_at > 0;
         if (m->retry_at > at)
@@ -935,8 +938,12 @@ static int write_live_json(FILE *f, struct wb *w, size_t i) {
                  : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
                                                             : "down");
     fputs(",\"reason\":", f);
+    pthread_mutex_lock(&w->counters);
+    int rejected = !w->fix_bad && w->fix.key[i].rejected;
+    pthread_mutex_unlock(&w->counters);
     const char *reason = m->country_reason;
-    if (!m->have_reg && *m->reg_reason) reason = m->reg_reason;
+    if (rejected) reason = WB_KEY_REJECTED;
+    else if (!m->have_reg && *m->reg_reason) reason = m->reg_reason;
     else if (!reason && m->strict) reason = fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown";
     if (ok && m->awg && !m->strict && !w->cc_n && wb_cc_has(w->xcc, w->xcc_n, "RU")) {
         struct wb_pt known = fresh ? m->observed : (struct wb_pt){0};
@@ -1447,22 +1454,34 @@ static const char *activate(struct wb *w, struct member *m, struct og_request *q
     close(lease);
     return !err && !p->idx ? "apply_failed" : err;
 }
-static int current_proof(struct member *m, struct proof *p) {
+/* A handshake/CONNECT is evidence about the key even when traffic or geo checks fail.
+ * -1: device or counters unavailable, not evidence of a rejected key. */
+static int session_proof(struct member *m, struct proof *p, int *traffic) {
     if (!p->idx || if_nametoindex(m->device) != p->idx)
-        return 0;
+        return -1;
     if (m->awg) {
         int64_t hs;
         uint64_t rx, tx;
-        return !awg_scan_stat(m->device, -1, &hs, &rx, &tx) && hs != p->previous_hs && hs >= p->start && rx && tx;
+        if (awg_scan_stat(m->device, -1, &hs, &rx, &tx)) return -1;
+        *traffic = rx && tx;
+        return hs != p->previous_hs && hs >= p->start;
     }
     struct wb_mq_stats s;
     wb_mq_stats(m->mq, &s);
+    *traffic = 1;
     return s.connected_ms && s.connected_ticket == p->ticket && (!p->gen || s.generation == p->gen);
 }
-static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit, int reserve) {
+static int current_proof(struct member *m, struct proof *p) {
+    int traffic;
+    return session_proof(m, p, &traffic) > 0 && traffic;
+}
+static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit, int reserve, int *silent) {
     int64_t end = mono_s() + 30;
-    if (end > limit)
+    if (end > limit) {
         end = limit;
+        silent = NULL; /* a shortened job deadline is not a full handshake test */
+    }
+    int saw_session = 0;
     while (!g_stop && mono_s() < end) {
         struct wb_mq_stats a = {0}, b = {0};
         if (!m->awg) {
@@ -1472,9 +1491,17 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
                 continue;
             }
             p->gen = a.generation;
+            saw_session = 1;
         }
         struct wb_ping pg;
         int traffic = !wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg) && pg.got;
+        if (silent) {
+            int counters;
+            int session = session_proof(m, p, &counters);
+            saw_session |= session > 0;
+            if (session < 0) return "verify_timeout";
+            if (!session) { usleep(100000); continue; }
+        }
         if (m->strict || reserve || !traffic) {
             if (mono_s() + 20 > end)
                 return "verify_timeout";
@@ -1496,6 +1523,8 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             return NULL;
         usleep(100000);
     }
+    int counters;
+    if (silent && !g_stop && !saw_session && session_proof(m, p, &counters) == 0) *silent = 1;
     return g_stop ? "cancelled_by_apply" : "verify_timeout";
 }
 static int cache_dir(struct wb *w) { return open(w->etc, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC); }
@@ -1621,7 +1650,13 @@ static void withdraw_country_dead(struct member *m, struct og_request *q) {
     close(lease);
     if (!phase(q, OG_RELEASE, &lease)) close(lease);
 }
-static void change_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r, int64_t deadline) {
+struct key_switch {
+    const struct wb_candidate *point; /* from this member's scan, under mutation */
+    const struct wb_shape *shape;
+    int reregister, fresh;
+};
+static void change_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r, int64_t deadline,
+                       struct key_switch *key) {
     wb_work_phase(work, r->slot, "prepare");
     r->state = "failed";
     r->preserved = 1;
@@ -1630,12 +1665,14 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         prepare = deadline;
     int act = work->t.act;
     int recovering = m->recovery;
+    int reregister = key && key->reregister;
+    int detect_key = key && !reregister && act == WB_REPICK && !m->ok;
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, work->t.rev);
     strcpy(q.member, m->name);
     strcpy(q.job, work->t.id);
     int lease, dir = -1;
-    if (recovering && (!m->recovery_ready || !m->awg ||
+    if (recovering && (!m->recovery_ready || (!m->awg && !reregister) ||
                        (act != WB_REPICK && act != WB_APPLY && act != WB_ROTATE))) {
         r->error = "interrupted";
         r->preserved = -1;
@@ -1660,7 +1697,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         close(lease);
         return;
     }
-    const struct wb_candidate *cand = act == WB_APPLY ? find_token(w, m, work) : NULL;
+    const struct wb_candidate *cand = reregister ? key->point : act == WB_APPLY ? find_token(w, m, work) : NULL;
     if (act == WB_APPLY && !cand) {
         r->error = "stale_candidate";
         return;
@@ -1716,9 +1753,10 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         if ((r->error = phase(&q, OG_CHECK, &lease)))
             goto out;
         close(lease);
-        if (act == WB_ROTATE && (r->error = path_gate(m)))
+        if (act == WB_ROTATE && !reregister && (r->error = path_gate(m)))
             goto out;
-        if (act == WB_REPICK || (act == WB_ROTATE && !m->ok && (!pin || (work->t.flags & WB_ALLOW_UNPIN)))) {
+        if (!reregister && (act == WB_REPICK ||
+                            (act == WB_ROTATE && !m->ok && (!pin || (work->t.flags & WB_ALLOW_UNPIN))))) {
             struct wb_work probe = *work;
             probe.t.slot = r->slot;
             run_scan(w, &probe, r->detail, prepare);
@@ -1749,8 +1787,9 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             }
         }
         if (cand) {
-            if (m->awg && w->candidate_shape.i1[0] && wb_pair_valid(w->candidate_shape.pair))
-                shape = &w->candidate_shape;
+            const struct wb_shape *sc = reregister ? key->shape : &w->candidate_shape;
+            if (m->awg && sc && sc->i1[0] && wb_pair_valid(sc->pair))
+                shape = sc;
             strcpy(pt.ip, cand->ip);
             pt.port = cand->port;
             pin = act == WB_APPLY && (work->t.flags & WB_PIN_REQUEST) ? pt.since : 0;
@@ -1773,12 +1812,17 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             close(lease);
             snprintf(rotate_path, sizeof rotate_path, "%s/%s.rotate", w->etc, m->stem);
             wb_work_phase(work, r->slot, "register");
-            if (provision_member(m, prepare, rotate_path, m->name, pt.ip, pt.port, shape ? shape->pair : m->pair,
+            if (reregister)
+                LOG("%s: ключ не принят Cloudflare%s — перерегистрирую\n", m->name,
+                    key->fresh ? " (точка отвечает ключу разведки)" :
+                    cand ? " (повторная попытка)" : " (нет подтверждения ключа, туннель не ожил)");
+            if (provision_member(m, prepare, rotate_path, m->name, reregister, pt.ip, pt.port,
+                                 shape ? shape->pair : m->pair,
                                  &rotated, r->detail, sizeof r->detail)) {
                 r->error = reg_error(r->detail);
                 r->message = r->detail;
                 if (!strcmp(r->error, "rate_limited"))
-                    check_budget(m, 1, &r->retry);
+                    check_budget(m, !reregister, &r->retry);
                 goto out;
             }
             if (wb_slot_import_rotation(store) || (w->mq && mq_config(&rotated, m, &next))) {
@@ -1836,6 +1880,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     m->generation++;
     m->ok = 0;
     m->said = 2;
+    int silent = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (attempt)
             wb_work_phase(work, r->slot, "rollback");
@@ -1843,7 +1888,11 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         if (!e) {
             if (!attempt)
                 wb_work_phase(work, r->slot, "verify");
-            e = verify(w, m, &p, deadline, !attempt && cand && cand->ru_fallback);
+            e = verify(w, m, &p, deadline, !attempt && cand && cand->ru_fallback,
+                       !attempt && cand && detect_key && (!w->obfs || shape) ? &silent : NULL);
+            int traffic;
+            if (attempt && silent && session_proof(m, &p, &traffic) > 0)
+                silent = 0; /* the old endpoint accepts the key, even if its traffic/geo check failed */
         }
         if (!e) {
             e = phase(&q, OG_COMMIT, &lease);
@@ -1923,8 +1972,17 @@ release:
         r->error = "interrupted";
         r->preserved = -1;
         m->ok = 0;
-    } else
+    } else {
         close(lease);
+        if (silent && r->error && !strcmp(r->error, "rollback_failed")) {
+            key->point = cand;
+            key->shape = shape;
+            key->fresh = 1;
+            /* WB_SWITCHING still selects the unchanged old image on disk. A
+             * key repair may rebase it; no need to refresh it two more times. */
+            m->recovery_ready = 1;
+        }
+    }
     port_health(w, m, m->ok);
     m->said = 2; /* OG_HOLD withdrew even an unchanged healthy member. */
     /* The independent strict monitor must re-admit the current generation. */
@@ -2048,11 +2106,16 @@ static void recovery_one(struct wb *w, struct member *m) {
     if (!bad) {
         if (m->awg)
             m->recovery_refreshes++;
-        if (!activate(w, m, &q, 0, &c, &p) && !verify(w, m, &p, mono_s() + 30, 0) &&
-            !phase(&q, OG_COMMIT, &lease)) {
-            if (current_proof(m, &p) && !wb_slot_retire(s))
-                m->recovery = 0;
-            close(lease);
+        m->transport_down = 0;
+        if (!activate(w, m, &q, 0, &c, &p)) {
+            const char *error = verify(w, m, &p, mono_s() + 30, 0, NULL);
+            int traffic;
+            m->transport_down = error && session_proof(m, &p, &traffic) == 0;
+            if (!error && !phase(&q, OG_COMMIT, &lease)) {
+                if (current_proof(m, &p) && !wb_slot_retire(s))
+                    m->recovery = 0;
+                close(lease);
+            }
         }
         m->last_probe = time(NULL);
     }
@@ -2062,8 +2125,13 @@ static void recovery_one(struct wb *w, struct member *m) {
         m->recovery = 1;
     m->ok = !m->recovery;
     port_health(w, m, m->ok);
-    if (m->ok)
-        m->recovery_ready = m->recovery_refreshes = 0;
+    if (m->ok) {
+        m->recovery_ready = m->recovery_refreshes = m->repair_missed = 0;
+        m->key_point.port = 0;
+        pthread_mutex_lock(&w->counters);
+        if (!w->fix_bad && wf_key_clear(w->fix.key + (m - w->m))) fix_save(w);
+        pthread_mutex_unlock(&w->counters);
+    }
     if (m->awg && m->recovery_ready && w->scheduled) {
         struct wb_clock c;
         pthread_mutex_lock(&w->counters);
@@ -2106,7 +2174,13 @@ static void record_result(struct wb *w, struct member *m, const struct wb_row *r
         struct wf_state *s = w->fix.slot + slot - 1;
         s->running = 0;
         snprintf(s->result, sizeof s->result, "%s", r->error ? r->error : r->state);
-        if (!r->error && !strcmp(r->state, "changed") && m->ok && (!manual || r->new_port)) {
+        if (m->ok) {
+            wf_key_clear(w->fix.key + slot - 1);
+            m->fails = m->replaced = m->repair_missed = 0;
+            m->key_point.port = 0;
+        }
+        if (!r->error && (!strcmp(r->state, "changed") || !strcmp(r->state, "reregistered")) && m->ok &&
+            (!manual || r->new_port)) {
             struct wb_clock c;
             if (!wb_clock_read(&c))
                 wf_reset(s, &w->policy, &c, time(NULL), 0);
@@ -2131,11 +2205,91 @@ static const char *check_budget(struct member *m, int rotate, int64_t *wait) {
     wb_budget_end(&b);
     return e;
 }
+/* A known rejected key stays on this path even when admission is deferred:
+ * neither a cooldown nor exhaustion is a reason to run another endpoint scan. */
+static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, struct key_switch *key) {
+    size_t i = m - w->m;
+    if (g_stop) return 0;
+    if (key->fresh) {
+        m->key_point = *key->point;
+        m->key_shape = key->shape ? *key->shape : (struct wb_shape){0};
+    } else if (m->key_point.port) {
+        key->point = &m->key_point;
+        key->shape = &m->key_shape;
+    }
+    pthread_mutex_lock(&w->counters);
+    struct wf_key *k = w->fix.key + i;
+    int changed = !k->rejected;
+    if (changed && !w->fix_bad) {
+        k->rejected = 1;
+        strcpy(w->fix.slot[i].result, WB_KEY_REJECTED);
+        w->fix.slot[i].running = 0;
+        wf_event(&w->fix, i + 1, time(NULL), WB_KEY_REJECTED);
+        fix_save(w);
+    }
+    struct wb_clock c;
+    int clock_bad = wb_clock_read(&c);
+    int delay = clock_bad ? 0 : wf_key_wait(k, &c);
+    const char *e = w->fix_bad || clock_bad ? "io_error" : k->attempts >= WF_KEY_MAX ? "key_attempts_exhausted" :
+                    delay ? WB_KEY_REJECTED : NULL;
+    pthread_mutex_unlock(&w->counters);
+
+    int64_t wait = !strcmp(e ?: "", WB_KEY_REJECTED) ? delay : 0;
+    if (!e) e = check_budget(m, 0, &wait); /* keep the router-wide budget and HTTP 429 barrier */
+    struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
+    strcpy(q.rev, job->t.rev);
+    strcpy(q.member, m->name);
+    strcpy(q.job, job->t.id);
+    int lease = -1;
+    if (!e) e = phase(&q, OG_CHECK, &lease);
+    pthread_mutex_lock(&w->counters);
+    if (!e) {
+        if (w->fix_bad || wb_clock_read(&c) || !wf_key_start(k, &c))
+            e = "io_error";
+        else {
+            w->fix.slot[i].running = 1;
+            if (fix_save(w)) e = "io_error";
+        }
+    }
+    if (e) {
+        snprintf(m->paused, sizeof m->paused, "%s", e);
+        m->retry_at = wait > 0 && wait < INT64_MAX - time(NULL) ? time(NULL) + wait : 0;
+    } else {
+        m->paused[0] = 0;
+        m->retry_at = 0;
+    }
+    pthread_mutex_unlock(&w->counters);
+    if (lease >= 0) close(lease);
+    if (e) return changed;
+
+    job->t.act = WB_ROTATE;
+    key->reregister = 1;
+    struct wb_row row = {.slot = job->t.slot};
+    change_one(w, m, job, &row, mono_s() + 360, key);
+    if (row.error) {
+        LOG("%s: перерегистрация WARP: %s\n", m->name, row.error);
+        if (!strcmp(row.error, "rate_limited")) {
+            pthread_mutex_lock(&w->counters);
+            strcpy(m->paused, "rate_limited");
+            if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) m->retry_at = time(NULL) + row.retry;
+            pthread_mutex_unlock(&w->counters);
+        }
+        row.error = WB_KEY_REJECTED;
+    } else {
+        row.state = "reregistered";
+    }
+    record_result(w, m, &row, 0);
+    return 1;
+}
 /* Нужен ли внеочередной проход сторожа после освобождения члена? */
 static int auto_one(struct wb *w, size_t i, int optimize) {
     struct member *m = w->m + i;
     int slot = i + 1;
-    int recovering = m->recovery && m->awg && m->recovery_ready && m->recovery_refreshes >= WB_RECOVERY_REFRESHES;
+    pthread_mutex_lock(&w->counters);
+    int rejected = !w->fix_bad && w->fix.key[i].rejected;
+    pthread_mutex_unlock(&w->counters);
+    int recovering = m->recovery && m->recovery_ready &&
+                     (rejected || (m->awg && m->recovery_refreshes >= WB_RECOVERY_REFRESHES));
     if (m->recovery && !recovering) {
         uint64_t generation = m->generation;
         recovery_one(w, m);
@@ -2153,7 +2307,9 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
     if (!w->fix_bad && !m->pin_since && !s->running) {
-        if (recovering) {
+        if (rejected && !m->ok && !w->repair_off)
+            action = WB_ROTATE;
+        else if (recovering) {
             if (!scheduled || (s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max))
                 action = WB_REPICK;
         } else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
@@ -2165,12 +2321,13 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     }
     if (m->pin_since)
         strcpy(m->paused, "pinned");
-    else if (!s->dead || !strcmp(m->paused, "pinned"))
+    else if ((!rejected && !s->dead) || !strcmp(m->paused, "pinned"))
         m->paused[0] = 0;
     pthread_mutex_unlock(&w->counters);
     if (!action)
         return 0;
-    if (recovering) {
+    int dead_key = rejected || (!m->ok && m->repair_missed && m->transport_down && strcmp(m->reg.verified, "1"));
+    if (recovering && !dead_key) {
         m->recovery_retry = mono_s() + WB_CHECK_S;
         LOG("%s: сохранённая точка %s:%u не ожила после %u перенастроек — подбираю другую\n",
             m->name, m->ip, m->port, m->recovery_refreshes);
@@ -2182,6 +2339,9 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     strcpy(job.t.out, w->po->tun.name);
     int used = 0;
     const char *e = current_info(m, &job, &used) ? "not_applied" : scheduled && !used ? "not_in_use" : NULL;
+    struct key_switch key = {0};
+    if (!e && dead_key)
+        return auto_reregister(w, m, &job, &key);
     int64_t wait = 0;
     if (!e)
         e = path_gate(m);
@@ -2223,7 +2383,14 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (e)
         return 0;
     struct wb_row row = {.slot = slot};
-    change_one(w, m, &job, &row, mono_s() + 300 + 60);
+    change_one(w, m, &job, &row, mono_s() + 300 + 60, &key);
+    if (key.point) {
+        auto_reregister(w, m, &job, &key);
+        return 1;
+    }
+    if (row.error && !m->ok && m->transport_down && strcmp(row.error, "rate_limited") &&
+        strcmp(row.error, "cancelled_by_apply") && strcmp(row.error, "interrupted"))
+        m->repair_missed = 1;
     if (recovering && m->recovery)
         m->recovery_retry = mono_s() + WB_CHECK_S;
     if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
@@ -2282,7 +2449,7 @@ static void run_mutation(struct wb *w, const struct wb_work *work) {
             }
             struct member *m = w->m + i;
             pthread_mutex_lock(&m->live);
-            change_one(w, m, work, r, deadline);
+            change_one(w, m, work, r, deadline, NULL);
             record_result(w, m, r, 1);
             wb_member_done(w, m, 1);
             if (wb_checkpoint(work, rows, n))
@@ -2437,7 +2604,7 @@ int cmd_warp(const struct pk_out *po) {
     for (size_t i = 0; !w.fix_bad && i < w.n; i++)
         if (w.fix.slot[i].running) {
             w.fix.slot[i].running = 0;
-            strcpy(w.fix.slot[i].result, "interrupted");
+            strcpy(w.fix.slot[i].result, w.fix.key[i].rejected ? WB_KEY_REJECTED : "interrupted");
             wf_event(&w.fix, i + 1, time(NULL), "interrupted");
             interrupted = 1;
         }
@@ -2537,7 +2704,12 @@ int cmd_warp(const struct pk_out *po) {
                 if (m->colo[0] && m->seen[0] && !m->pt_saved) { pt_save(&w, m); m->pt_saved = 1; }
                 if (!m->ok) LOG("%s: работает (%s%s%s)\n", m->name, m->ip, m->colo[0] ? ", колония " : "", m->colo);
                 m->ok = 1;
-                pthread_mutex_lock(&w.counters); m->fails = m->replaced = 0; pthread_mutex_unlock(&w.counters);
+                m->repair_missed = 0;
+                m->key_point.port = 0;
+                pthread_mutex_lock(&w.counters);
+                m->fails = m->replaced = 0;
+                if (!w.fix_bad && wf_key_clear(w.fix.key + i)) fix_save(&w);
+                pthread_mutex_unlock(&w.counters);
                 alive++;
                 continue;
             }

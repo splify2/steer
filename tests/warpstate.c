@@ -84,6 +84,15 @@ int main(void) {
     m.country_withdrawn = 0;
     m.country_reason = WB_COUNTRY_RESERVE;
     wb_state_write(&w, NULL);
+    m.ok = 0;
+    m.country_reason = NULL;
+    w.fix.key[0].rejected = 1;
+    strcpy(w.fix.slot[0].result, WB_KEY_REJECTED);
+    wb_state_write(&w, NULL);
+    m.ok = 1;
+    wf_key_clear(&w.fix.key[0]);
+    strcpy(w.fix.slot[0].result, "reregistered");
+    wb_state_write(&w, NULL);
     free(m.live_json);
     free(w.state_last);
     return 0;

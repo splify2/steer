@@ -65,7 +65,7 @@ def check_busy_state():
     snapshots = sp.check_output(
         [sys.argv[2]], env=dict(os.environ, STEER_OWNER_RUN="test"), text=True, timeout=5
     ).splitlines()
-    cold, before, busy, after, country, reserve = map(json.loads, snapshots)
+    cold, before, busy, after, country, reserve, rejected, reregistered = map(json.loads, snapshots)
 
     assert member(cold)["health"] == "connecting" and "ip" not in member(cold)
     assert member(before)["health"] == "healthy" and member(before)["ip"] == "192.0.2.1"
@@ -95,6 +95,11 @@ def check_busy_state():
     assert member(status)["reason"] == "ru_colo_fallback" and member(status)["health"] == "healthy"
     assert status["selected"] == 1 and "блокировки через них не снимаются" in member(status)["reason_message"]
     print("PASS WARP status: typed country refusal, withdrawn endpoint, healthy Russian fallback warning")
+    status = call("warp-status", "cf", context=dict(strict, state=rejected))
+    assert member(status)["reason"] == "key_rejected" and "Cloudflare не принимает ключ" in member(status)["reason_message"]
+    assert status["repair"]["members"][0]["last_result"] == "key_rejected"
+    status = call("warp-status", "cf", context=dict(single, state=reregistered))
+    assert member(status)["reason"] is None and status["repair"]["members"][0]["last_result"] == "reregistered"
     for other in (dict(single, keys=dict(transport="masque"), state=after), dict(single, state=cold)):
         live = member(call("warp-status", "cf", context=other))
         assert live["registration"] == {"via": None, "api": None, "verified": False}
