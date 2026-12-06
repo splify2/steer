@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "wbslot.h"
+#include "wbconf.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -218,9 +219,9 @@ int wb_point_image(struct wb_image *i, int pin, const struct wb_endpoint *p) {
     int n = p ? point_format(p, b) : 0;
     return n < 0 ? -1 : wb_slot_put(i, pin ? WB_PIN : WB_POINT, b, n);
 }
-/* Change only generated address/key/endpoint lines. Preserve I1 and the other
- * per-device parameters exactly. Reject ambiguous/incomplete old configs. */
-int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct wb_reg *reg) {
+/* Change only generated fields. With no tested shape, preserve I1 and J exactly. */
+int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct wb_reg *reg,
+                  const struct wb_shape *shape) {
     size_t n;
     const char *old = wb_slot_get(im, WB_CONF, &n);
     if (!old || !n || memchr(old, 0, n))
@@ -232,12 +233,15 @@ int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct
         return -1;
     unsigned seen = 0;
     int bad = 0;
-    const char *names[] = {"Endpoint", "PrivateKey", "PublicKey", "Address", "AllowedIPs"};
+    const char *names[] = {"Endpoint", "PrivateKey", "PublicKey", "Address", "AllowedIPs", "Jc", "Jmin", "Jmax", "I1"};
+    unsigned required = reg ? 31u : 1u;
     for (size_t pos = 0; pos < n;) {
         const char *line = old + pos, *nl = memchr(line, '\n', n - pos);
         size_t l = nl ? (size_t)(nl - line) + 1 : n - pos;
         int k;
-        for (k = 0; k < (reg ? 5 : 1); k++) {
+        int count = shape ? (int)(sizeof names / sizeof *names) : reg ? 5 : 1;
+        for (k = 0; k < count; k++) {
+            if (!reg && k > 0 && k < 5) continue;
             size_t z = strlen(names[k]);
             if (l <= z || memcmp(line, names[k], z))
                 continue;
@@ -246,9 +250,16 @@ int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct
             if (z < l && line[z] == '=')
                 break;
         }
-        if (k == (reg ? 5 : 1))
+        if (shape && l >= sizeof(WB_PAIR_TAG) - 1 && !memcmp(line, WB_PAIR_TAG, sizeof(WB_PAIR_TAG) - 1)) {
+            /* Drop the old marker; a single new block follows [Interface]. */
+        } else if (shape && l >= sizeof("[Interface]\n") - 1 && !memcmp(line, "[Interface]\n", sizeof("[Interface]\n") - 1)) {
+            bad |= !!(seen & (1u << 15));
+            seen |= 1u << 15;
             fwrite(line, 1, l, f);
-        else {
+            wb_conf_junk(f, shape);
+        } else if (k == count)
+            fwrite(line, 1, l, f);
+        else if (k < 5) {
             bad |= !!(seen & (1u << k));
             seen |= 1u << k;
             fprintf(f, "%s = ", names[k]);
@@ -265,7 +276,8 @@ int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct
     }
     bad |= ferror(f);
     bad |= fclose(f) != 0;
-    int rc = !bad && seen == (reg ? 31u : 1u) ? wb_slot_put(im, WB_CONF, buf, len) : -1;
+    if (shape) required |= 1u << 15;
+    int rc = !bad && seen == required ? wb_slot_put(im, WB_CONF, buf, len) : -1;
     if (buf) {
         explicit_bzero(buf, len);
         free(buf);

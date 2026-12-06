@@ -45,5 +45,6 @@ int wb_point_get(int dir, const char *stem, int pin, struct wb_endpoint *);
 int wb_point_set(int dir, const char *stem, int pin, const struct wb_endpoint *);
 int wb_point_image(struct wb_image *, int pin, const struct wb_endpoint *);
 int wb_slot_import_rotation(struct wb_slot *);
-int wb_image_peer(struct wb_image *, const struct wb_endpoint *, const struct wb_reg *);
+struct wb_shape;
+int wb_image_peer(struct wb_image *, const struct wb_endpoint *, const struct wb_reg *, const struct wb_shape *);
 #endif

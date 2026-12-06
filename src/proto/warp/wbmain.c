@@ -102,25 +102,59 @@ static int mkdir_p(const char *d, mode_t m) {
     return mkdir(b, m) == 0 || errno == EEXIST ? 0 : -1;
 }
 
-static void mask_load(struct wb *w) {
+static struct wb_pair mask_load(const struct wb *w) {
     char p[600];
     snprintf(p, sizeof(p), "%s/mask", w->st);
     FILE *f = fopen(p, "r");
-    w->mask = 0;
-    if (f) { if (fscanf(f, "%d", &w->mask) != 1 || w->mask < 0 || w->mask >= WB_MASKS) w->mask = 0; fclose(f); }
-    const char *name;
-    if (!wb_mask(w->mask, w->i1, sizeof(w->i1), &name)) w->i1[0] = '\0';
+    struct wb_pair pair = {0, 0};
+    if (f) {
+        int n = fscanf(f, "%d %d", &pair.mask, &pair.junk);
+        fclose(f);
+        if (n < 1 || !wb_pair_valid(pair)) pair = (struct wb_pair){0, 0};
+    }
+    return pair;
 }
 
-static void mask_next(struct wb *w) {
-    w->mask = (w->mask + 1) % WB_MASKS;
-    const char *name;
-    if (!wb_mask(w->mask, w->i1, sizeof(w->i1), &name)) w->i1[0] = '\0';
-    LOG("маска первого пакета: %s\n", name);
-    char p[600];
+static int pair_index(struct wb_pair p) { return 1 + p.mask * WB_JUNKS + p.junk; }
+
+static void mask_save(struct wb *w, struct wb_pair pair) {
+    char p[600], tmp[600];
     snprintf(p, sizeof(p), "%s/mask", w->st);
-    FILE *f = fopen(p, "w");
-    if (f) { fprintf(f, "%d\n", w->mask); fclose(f); }
+    snprintf(tmp, sizeof(tmp), "%s/mask.XXXXXX", w->st);
+    w->shape_hint = pair_index(pair);
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd >= 0) {
+        int bad = dprintf(fd, "%d %d\n", pair.mask, pair.junk) < 0;
+        bad |= close(fd) != 0;
+        if (!bad && !rename(tmp, p)) return;
+        unlink(tmp);
+    }
+    LOG("не удалось сохранить маску и набор WARP\n");
+}
+
+/* Вызывается под live, в том числе когда соседний слот уже держит mutation. */
+static void port_health(struct wb *w, struct member *m, int alive) {
+    if (!m->awg) return;
+    if (alive)
+        m->had_traffic = 1;
+    else if (m->had_traffic) {
+        m->had_traffic = 0;
+        w->ports_stale = 1;
+        LOG("%s: ранее работавший туннель WARP замолчал — порты будут проверены заново\n", m->name);
+    }
+}
+
+/* Только под mutation, перед запуском разведки. При ошибке unlink всё равно
+ * не использовать старый файл; оставляем флаг для следующей попытки. */
+static int reset_stale_ports(struct wb *w) {
+    if (!atomic_exchange(&w->ports_stale, 0)) return 0;
+    if (!wb_ports_reset(w->st)) {
+        LOG("сброшен кэш warp-ports — полная разведка портов WARP\n");
+        return 0;
+    }
+    LOG("не удалось удалить warp-ports: %s — разведка без кэша\n", strerror(errno));
+    w->ports_stale = 1;
+    return 1;
 }
 
 static const char *path_gate(struct member *m);
@@ -263,16 +297,17 @@ static void pt_load(const struct wb *w, struct member *m) {
 }
 
 /* Поставить точку члену: файл и событие демону. */
-static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int fresh) {
+static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int fresh, const struct wb_shape *shape) {
     char ep[40];
     snprintf(ep, sizeof(ep), "%s:%u", p->ip, p->port);
-    struct wb_conf c = { .reg = &m->reg, .endpoint = ep, .i1 = w->i1, .obfs = w->obfs, .addr = 1, .keepalive = 25 };
+    struct wb_conf c = { .reg = &m->reg, .endpoint = ep, .shape = shape, .addr = 1, .keepalive = 25 };
     if (wb_conf_write(m->conf_path, &c) != 0) {
         LOG("%s: файл %s не записан: %s\n", m->name, m->conf_path, strerror(errno));
         return -1;
     }
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
+    m->pair = shape ? shape->pair : (struct wb_pair){-1, -1};
     m->observed_at = 0;
     m->generation++;
     snprintf(m->colo, sizeof(m->colo), "%s", p->colo);
@@ -365,8 +400,8 @@ static void scan_setup(struct wb *w, struct wb_scan *s) {
     s->ns = w->ns;
     s->over = w->scan.over[0] ? w->scan.over : NULL;
     s->reg = &w->scan.reg;
-    s->i1 = w->i1[0] ? w->i1 : NULL;
     s->obfs = w->obfs;
+    s->stop = &g_stop;
     s->dir = w->st;
     s->cc = (const char (*)[3])w->cc;
     s->cc_n = w->cc_n;
@@ -398,27 +433,25 @@ static int assign(struct wb *w, const int *need) {
         snprintf(bi[bin++], 16, "%.15s", w->m[i].ip);
     }
     int rc = -1;
-    for (int attempt = 0; attempt < WB_MASKS && !g_stop; attempt++) {
+    if (!g_stop) {
         struct wb_scan s;
         scan_setup(w, &s);
+        struct wb_shape shape = {.pair = mask_load(w)};
+        s.ignore_ports = reset_stale_ports(w);
         s.busy_colo = (const char (*)[4])bc;
         s.busy_colo_n = bcn;
         s.busy_ip = (const char (*)[16])bi;
         s.busy_ip_n = bin;
         s.want = nn + 1;
-        s.quick = attempt > 0;
         for (size_t i = 0; i < w->n; i++) if (need[i]) { s.rot = (unsigned)i; break; }
-        if (wb_scan_run(&s) != 0) {
+        if (wb_scan_profiles(&s, &shape) != 0) {
             LOG("подбор: %s\n", s.why);
-            int torn = s.torn > 0;
-            wb_scan_free(&s);
-            if (torn && w->obfs) { mask_next(w); continue; }
             evline_emit("down", "why", EVLINE_STR, s.why, (const char *)NULL);
-            break;
+            goto end;
         }
         /* Разными колониями, пока их хватает; затем — разными адресами. */
         int *used = calloc(s.out_n, sizeof(*used));
-        if (!used) { wb_scan_free(&s); break; }
+        if (!used) goto end;
         for (int pass = 0; pass < 2; pass++)
             for (size_t i = 0; i < w->n; i++) {
                 if (!need[i] || w->m[i].ip[0]) continue;
@@ -428,15 +461,17 @@ static int assign(struct wb *w, const int *need) {
                     for (size_t j = 0; j < w->n && !pass; j++)
                         if (j != i && w->m[j].ip[0] && !strcmp(w->m[j].colo, s.out[k].colo)) clash = 1;
                     if (clash) continue;
-                    used[k] = 1;
-                    member_set(w, &w->m[i], &s.out[k], 0);
+                    if (!member_set(w, &w->m[i], &s.out[k], 0, w->obfs ? &shape : NULL)) {
+                        used[k] = 1;
+                        rc = 0;
+                    }
                     break;
                 }
             }
         free(used);
+        if (!rc && w->obfs) mask_save(w, shape.pair);
+end:
         wb_scan_free(&s);
-        rc = 0;
-        break;
     }
     free(bc);
     free(bi);
@@ -452,11 +487,18 @@ static int assign(struct wb *w, const int *need) {
  * 118 с после того, как точку перерезали (стенд QEMU 2026-10-12). Три эхо-запроса — три пакета в
  * 30 с; trace — только когда эхо молчит (ICMP бывает закрыт) или когда колония и страна неизвестны. */
 static int member_alive(struct member *m) {
-    int64_t hs;
-    uint64_t rx, tx;
+    int64_t hs = 0;
+    uint64_t rx = 0, tx = 0;
     /* Устройство есть? У awg — спросом WireGuard (оно же «наше по виду»), у MASQUE — TUN модуля,
      * который держит сам поток туннеля (mq_alive зовёт сюда, только когда туннель поднят). */
     if (m->awg && awg_scan_stat(m->device, -1, &hs, &rx, &tx) != 0) return -1;
+    /* Старый handshake/RX — свидетельство после рестарта помощника, но
+     * не повод сбрасывать кэш на каждом опросе. */
+    if (m->awg) {
+        if (hs > m->last_hs || rx > m->last_rx) m->had_traffic = 1;
+        m->last_hs = hs;
+        m->last_rx = rx;
+    }
     m->had_device=1;
     struct wb_ping pg;
     int echo = wb_ping_dev(m->device, "1.1.1.1", 3, 200, 1500, &pg) == 0 && pg.got > 0;
@@ -755,6 +797,8 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
 static int write_live_json(FILE *f, struct wb *w, size_t i) {
     struct member *m = w->m + i;
     if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
+    if (w->obfs && m->ip[0] && wb_pair_valid(m->pair))
+        fprintf(f, ",\"mask\":\"%s\",\"junk_profile\":\"%s\"", wb_mask_name(m->pair.mask), wb_junk_name(m->pair.junk));
     if (m->pin_since)
         fprintf(f, ",\"pin_since\":%lld", m->pin_since);
     if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
@@ -830,7 +874,9 @@ void wb_state_write(struct wb *w, const char *why) {
     FILE *f = open_memstream(&buf, &bn);
     if (!f) return;
     fprintf(f, "{\"pid\":%ld,\"run\":", (long)getpid()); nullable_str(f,getenv("STEER_OWNER_RUN"));
-    if (w->obfs) fprintf(f, ",\"mask\":\"%s\"", wb_mask_name(w->mask));
+    int hint = w->shape_hint - 1;
+    if (w->obfs && hint >= 0)
+        fprintf(f, ",\"mask\":\"%s\",\"junk_profile\":\"%s\"", wb_mask_name(hint / WB_JUNKS), wb_junk_name(hint % WB_JUNKS));
     if (why && why[0]) { fputs(",\"why\":", f); jsonw_str(f, why); }
     fputs(",\"members\":[", f);
     for (size_t i = 0; i < w->n; i++) {
@@ -995,6 +1041,7 @@ static void diagnostic_point(void *arg, const struct wb_pt *p, int verdict) {
 }
 struct probe_output {
     struct wb_candidates points;
+    struct wb_shape shape;
     char error[32];
 };
 /* Private exec child (not a manifest command). Only a supervisor-owned owner
@@ -1082,13 +1129,19 @@ int wb_diag_child(const struct pk_args *a) {
         error = "missing_dependency";
     else if (!error) {
         w.obfs = awg_kernel_has_awg();
-        mask_load(&w);
+        out.shape.pair = mask_load(&w);
+        struct wb_pair current;
+        if (!wb_conf_pair(m->conf_path, &current)) out.shape.pair = current;
         struct wb_scan sc;
         scan_setup(&w, &sc);
+        sc.ignore_ports = pk_opt_long(a, "ignore-ports", 0, 0, 1);
+        int64_t stop = pk_opt_long(a, "scan-until", 0, 0, LONG_MAX);
+        if (stop && stop <= INT64_MAX / 1000) sc.deadline_ms = stop * 1000;
         sc.want = 8;
+        sc.rot = (unsigned)(slot - 1);
         sc.diagnostic = diagnostic_point;
         sc.arg = &out.points;
-        wb_scan_run(&sc);
+        wb_scan_profiles(&sc, &out.shape);
         for (size_t i = 0; i < sc.out_n; i++) {
             struct wb_pt *p = &sc.out[i];
             int verdict = p->cls <= WB_SAME ? WB_ELIGIBLE : WB_BAD_HTTPS;
@@ -1138,6 +1191,11 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     char **env=calloc(ne+1,sizeof *env);
     if (!env) { close(sv[0]); close(sv[1]); goto done; }
     for(size_t i=0;i<ne;i++) if(strncmp(environ[i],"STEER_EVENT_FD=",15) && strncmp(environ[i],"STEER_SUPD=",11) && strncmp(environ[i],"STEER_OWNER_RUN=",16)) env[used++]=environ[i];
+    int64_t stop = mono_s() + 300;
+    if (stop > deadline) stop = deadline;
+    int ignore_ports = !w->mq && reset_stale_ports(w);
+    char scan_until[32];
+    snprintf(scan_until, sizeof scan_until, "%lld", (long long)(stop - 2));
     pid_t owner = getpid(), pid = fork();
     if (!pid) {
         int conf = fileno(w->snapshot);
@@ -1147,7 +1205,8 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
             fcntl(0, F_SETFD, 0) < 0 || fcntl(1, F_SETFD, 0) < 0)
             _exit(126);
         close(3);
-        char *const argv[] = {"warpbox", "warp-diagnostic", "--slot", slot, "--conf", "-", NULL};
+        char *const argv[] = {"warpbox", "warp-diagnostic", "--slot", slot, "--conf", "-",
+                              "--scan-until", scan_until, "--ignore-ports", ignore_ports ? "1" : "0", NULL};
         execve("/proc/self/exe", argv, env);
         _exit(127);
     }
@@ -1156,9 +1215,6 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     if (pid > 0) {
         struct pollfd p = {sv[0], POLLIN, 0};
         int ok = 0;
-        int64_t stop = mono_s() + 300;
-        if (stop > deadline)
-            stop = deadline;
         while (!g_stop && mono_s() < stop) {
             int rc = poll(&p, 1, 100);
             if (rc < 0 && errno == EINTR)
@@ -1187,6 +1243,7 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
                 err = result.error;
             else if (!wb_candidates_finish(&result.points, &b, mono_s(), time(NULL))) {
                 w->candidates = result.points;
+                w->candidate_shape = result.shape;
                 points = &w->candidates;
                 err = points->n && points->pt[0].verdict == WB_ELIGIBLE ? NULL : "no_candidate";
             }
@@ -1407,6 +1464,9 @@ static const struct wb_candidate *replacement(struct wb *w, struct member *m, in
                 return NULL;
         }
     }
+    if (!best && cur && !m->ok && m->awg && w->candidate_shape.i1[0] && wb_pair_valid(w->candidate_shape.pair) &&
+        (!wb_pair_valid(m->pair) || pair_index(m->pair) != pair_index(w->candidate_shape.pair)))
+        return cur; /* тот же адрес с новым, проверенным сочетанием — не старая конфигурация */
     return best;
 }
 static int current_info(struct member *m, struct wb_work *work, int *in_use) {
@@ -1511,6 +1571,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     struct wb_endpoint pt = endpoint(m);
     long long pin = m->pin_since;
     char rotate_path[640] = {0};
+    const struct wb_shape *shape = NULL;
     if (act != WB_RESTART) {
         if (act == WB_REPICK && pin && !(work->t.flags & WB_ALLOW_UNPIN)) {
             r->error = "pinned";
@@ -1543,6 +1604,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             }
         }
         if (cand) {
+            if (m->awg && w->candidate_shape.i1[0] && wb_pair_valid(w->candidate_shape.pair))
+                shape = &w->candidate_shape;
             strcpy(pt.ip, cand->ip);
             pt.port = cand->port;
             pin = act == WB_APPLY && (work->t.flags & WB_PIN_REQUEST) ? pt.since : 0;
@@ -1593,7 +1656,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         }
         struct wb_endpoint fixed = pt;
         fixed.since = pin;
-        if ((m->awg && wb_image_peer(&store->r.next, &pt, act == WB_ROTATE ? &rotated : NULL)) ||
+        if ((m->awg && wb_image_peer(&store->r.next, &pt, act == WB_ROTATE ? &rotated : NULL, shape)) ||
             wb_point_image(&store->r.next, 0, &pt) || wb_point_image(&store->r.next, 1, pin ? &fixed : NULL)) {
             r->error = "io_error";
             goto out;
@@ -1654,9 +1717,11 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         break; /* decision on disk wins, never blindly revert */
                     }
                     if (!attempt) {
-                        strcpy(m->bad_ip, m->ip);
-                        m->bad_port = m->port;
-                        m->bad_until = time(NULL) + WB_BAD_S;
+                        if (strcmp(m->ip, pt.ip) || m->port != pt.port) {
+                            strcpy(m->bad_ip, m->ip);
+                            m->bad_port = m->port;
+                            m->bad_until = time(NULL) + WB_BAD_S;
+                        }
                         strcpy(m->ip, pt.ip);
                         m->port = pt.port;
                         m->pin_since = pin;
@@ -1664,6 +1729,10 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         m->pt_saved = 0;
                         if (act == WB_ROTATE)
                             m->reg = rotated;
+                        if (shape) {
+                            m->pair = shape->pair;
+                            mask_save(w, m->pair);
+                        }
                     }
                     m->recovery = m->recovery_ready = m->recovery_refreshes = 0;
                     m->recovery_retry = 0;
@@ -1706,6 +1775,7 @@ release:
         m->ok = 0;
     } else
         close(lease);
+    port_health(w, m, m->ok);
     m->said = 2; /* OG_HOLD withdrew even an unchanged healthy member. */
     /* The independent strict monitor must re-admit the current generation. */
     if (m->strict) {
@@ -1769,6 +1839,7 @@ static int saved_point(struct wb *w, struct member *m, int dir) {
         m->port = a.port;
         pt_load(w, m);
     }
+    if (m->awg) wb_conf_pair(m->conf_path, &m->pair);
     m->pin_since = pp ? 0 : pin.since;
     return 0;
 }
@@ -1840,6 +1911,7 @@ static void recovery_one(struct wb *w, struct member *m) {
     else
         m->recovery = 1;
     m->ok = !m->recovery;
+    port_health(w, m, m->ok);
     if (m->ok)
         m->recovery_ready = m->recovery_refreshes = 0;
     if (m->awg && m->recovery_ready && w->scheduled) {
@@ -2177,7 +2249,7 @@ int cmd_warp(const struct pk_out *po) {
     }
     w.obfs = !w.mq && awg_kernel_has_awg();
     if (!w.mq && !w.obfs) LOG("в ядре нет AmneziaWG — туннели WARP без обфускации (обычный WireGuard)\n");
-    if (!w.mq) mask_load(&w);
+    if (w.obfs) w.shape_hint = pair_index(mask_load(&w));
     int *need = calloc(w.n, sizeof(*need));
     if (!need) return 1;
     w.snapshot=tmpfile();if(w.snapshot){fcntl(fileno(w.snapshot),F_SETFD,FD_CLOEXEC);wb_print_json(w.snapshot,po->doc);if(ferror(w.snapshot)||fflush(w.snapshot)){fclose(w.snapshot);w.snapshot=NULL;}}
@@ -2275,9 +2347,11 @@ int cmd_warp(const struct pk_out *po) {
                     *c = '\0';
                     snprintf(m->ip, sizeof(m->ip), "%.47s", ep);
                     pt_load(&w, m);
+                    wb_conf_pair(m->conf_path, &m->pair);
                 } else { need[i] = 1; continue; }
             }
             int al = w.mq ? mq_alive(m) : member_alive(m);
+            port_health(&w, m, al > 0);
             m->last_probe = time(NULL);
             if (w.scheduled && (al >= 0 || m->had_device)) {
                 struct wb_clock c;

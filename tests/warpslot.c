@@ -90,7 +90,7 @@ int main(void) {
     const char conf[] =
         "PrivateKey = old\nAddress = old\nI1 = preserve\nPublicKey = peer\nEndpoint = ip:77\nAllowedIPs = 0.0.0.0/0\n";
     struct wb_reg new = {.priv = "new", .peer_pub = "public", .v4 = "10.8.0.2"};
-    assert(!wb_slot_put(&s.r.next, WB_CONF, conf, strlen(conf)) && !wb_image_peer(&s.r.next, &ep, &new));
+    assert(!wb_slot_put(&s.r.next, WB_CONF, conf, strlen(conf)) && !wb_image_peer(&s.r.next, &ep, &new, NULL));
     size_t size;
     const char *raw = wb_slot_get(&s.r.next, WB_CONF, &size);
     assert(memmem(raw, size, "I1 = preserve", 13) && memmem(raw, size, "[2001:db8::2]:777", 17) &&

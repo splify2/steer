@@ -77,6 +77,8 @@ def check_busy_state():
         status = call("warp-status", "cf", context=dict(single, state=snapshot))
         assert status["selected"] == 1 and status["phase"] == "ready", status
         assert member(status)["endpoint"] == {"ip": "192.0.2.1", "port": 500} and member(status)["geo"]["colo"] == "HEL"
+        assert (member(status)["mask"], member(status)["junk_profile"]) == ("DNS", "wide")
+        assert "i1" not in member(status)
     status = call("warp-status", "cf", context=dict(single, state=after))
     assert member(status)["endpoint"]["ip"] == "192.0.2.2" and member(status)["health"] == "down"
     assert status["selected"] is None and status["phase"] == "failed"
@@ -84,6 +86,10 @@ def check_busy_state():
     assert member(status)["reason"] == reason
     strict = dict(single, keys=dict(geo_policy="enforce", exclude_countries="ru"), state=after)
     assert member(call("warp-status", "cf", context=strict))["reason"] == reason
+    for other in (dict(single, keys=dict(transport="masque"), state=after), dict(single, state=cold)):
+        live = member(call("warp-status", "cf", context=other))
+        assert live["mask"] is None and live["junk_profile"] is None
+    print("PASS WARP status: per-slot mask and J profile, busy snapshot, null for MASQUE and unknown")
 
 
 def action(request, ok=True, authorized=True, interrupt=False):
@@ -152,6 +158,9 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     conf = root / "conf" / "warpbox"
     os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
+    if "--status-only" in sys.argv:
+        check_busy_state()
+        sys.exit(0)
     check_abandoned()
 if "--abandoned-only" in sys.argv:
     sys.exit(0)

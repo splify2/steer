@@ -28,6 +28,10 @@ struct member {
     struct wb_reg reg;
     uint64_t generation;
     int have_reg;
+    struct wb_pair pair;       /* настройки файла текущего слота, под live */
+    int had_traffic;            /* видели входящие пакеты / рукопожатие до отказа */
+    int64_t last_hs;
+    uint64_t last_rx;
     char ip[48];
     unsigned port;
     char colo[4], seen[3];
@@ -83,8 +87,9 @@ struct wb {
     struct wf_policy policy;
     struct wf_disk fix;
     int mq;                     /* transport: masque */
-    int mask;
-    char i1[8192];
+    _Atomic int shape_hint;     /* 1 + mask * WB_JUNKS + junk; 0 — пока неизвестно */
+    _Atomic int ports_stale;   /* сброс кэша перед ближайшей разведкой */
+    struct wb_shape candidate_shape; /* пара и I1 из той же разведки, что candidates */
     char etc[512], st[512];
     char (*xcc_def)[3];
 };

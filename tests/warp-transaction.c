@@ -184,8 +184,9 @@ static void init(void) {
         m->port = 2408;
         m->reg = (struct wb_reg){.priv = "old", .peer_pub = "old-peer", .v4 = "10.0.0.2"};
         assert(!wb_reg_save(m->reg_path, &m->reg));
+        const struct wb_shape shape = {.pair = {0, 0}, .i1 = "<b 0xaabb>"};
         struct wb_conf cfg = {
-            .reg = &m->reg, .endpoint = "192.0.2.1:2408", .i1 = "test-mask", .obfs = 1, .addr = 1, .keepalive = 25};
+            .reg = &m->reg, .endpoint = "192.0.2.1:2408", .shape = &shape, .addr = 1, .keepalive = 25};
         assert(!wb_conf_write(m->conf_path, &cfg));
     }
     strcpy(w.scan.reg_path, "./cf-scan.reg");
@@ -350,6 +351,14 @@ static void recovery_repick(void) {
     assert(!wb_slot_read(&s, dir, m->stem) && !strcmp(s.r.id, job.t.id));
 
     /* Exercise the real fork/exec, with the snapshot on CLOEXEC fd 0. */
+    assert(!reset_stale_ports(&w)); /* earlier fault-injection cases can leave the shared cache stale */
+    FILE *cache = fopen("warp-ports", "w");
+    assert(cache && fputs("853\n", cache) >= 0 && !fclose(cache));
+    port_health(&w, m, 0);
+    assert(!w.ports_stale && !reset_stale_ports(&w) && !access("warp-ports", F_OK));
+    port_health(&w, m, 1);
+    port_health(&w, m, 0);
+    assert(w.ports_stale);
     close(0);
     w.snapshot = tmpfile();
     assert(w.snapshot && fileno(w.snapshot) == 0 && !fcntl(0, F_SETFD, FD_CLOEXEC));
@@ -358,15 +367,20 @@ static void recovery_repick(void) {
     assert(auto_one(&w, 2, 0) && !m->recovery && m->ok && !strcmp(m->ip, "192.0.2.75") && m->port == 987);
     assert(refreshes - before == WB_RECOVERY_REFRESHES && staged_refreshes == staged + 1);
     assert(wb_slot_read(&s, dir, m->stem) == 1);
+    struct wb_pair disk, saved = mask_load(&w);
+    assert(!wb_conf_pair(m->conf_path, &disk) && disk.mask == 2 && disk.junk == 1);
+    assert(m->pair.mask == disk.mask && m->pair.junk == disk.junk && saved.mask == disk.mask && saved.junk == disk.junk);
+    assert(!w.ports_stale && access("warp-ports", F_OK) < 0);
     fclose(w.snapshot);
     w.snapshot = NULL;
-    puts("PASS AWG recovery: two failed refreshes, retry gap, exec with closed stdin, verified replacement");
+    puts("PASS AWG recovery: two failed refreshes, retry gap, closed stdin, stale port cache removed, verified pair persisted");
 }
 static int probe_fixture(void) {
-    struct probe_output out = {0};
+    struct probe_output out = {.shape = {.pair = {2, 1}, .i1 = "<b 0x112233>"}};
     struct wb_candidate point = {.ip = "192.0.2.75", .port = 987, .verdict = WB_ELIGIBLE, .loss = 0, .rtt = 12};
     char snapshot[20] = "";
     assert(read(0, snapshot, sizeof snapshot) == 13 && !strcmp(snapshot, "scan snapshot"));
+    assert(access("warp-ports", F_OK) < 0 && errno == ENOENT);
     assert(!wb_candidates_add(&out.points, &point));
     if (write(1, &out, sizeof out) == sizeof out)
         return 0;
@@ -377,6 +391,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "warp-diagnostic"))
         return probe_fixture();
     init();
+    FILE *old_mask = fopen("mask", "w");
+    assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));
+    struct wb_pair old_pair = mask_load(&w);
+    assert(old_pair.mask == 5 && old_pair.junk == 0);
+    assert(!unlink("mask"));
     choose();
     deny = 1;
     job.t.flags = WB_PIN_REQUEST;
@@ -402,16 +421,21 @@ int main(int argc, char **argv) {
     }
     recovery_one(&w, members);
     assert(!members->recovery && info_calls == 1 && members->ok);
+    w.candidate_shape = (struct wb_shape){.pair = {1, 2}, .i1 = "<b 0xdead>"};
     for (fault = 1; fault <= 3; fault++) {
         token();
         act(WB_APPLY);
         assert(result.error);
         if (fault < 3) {
             assert(!strcmp(result.state, "rolled_back") && result.preserved == 1 && !members->pin_since);
+            struct wb_pair disk;
+            assert(!wb_conf_pair(members->conf_path, &disk) && disk.mask == 0 && disk.junk == 0 &&
+                   access("mask", F_OK) < 0);
         } else {
             assert(!strcmp(result.error, "rollback_failed") && members->recovery);
         }
     }
+    memset(&w.candidate_shape, 0, sizeof w.candidate_shape);
     fault = 0;
     recovery_one(&w, members);
     assert(!members->recovery && info_calls == 2);

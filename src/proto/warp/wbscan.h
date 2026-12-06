@@ -3,7 +3,8 @@
 #define STEER_WBSCAN_H
 
 #include <stddef.h>
-#include "wbreg.h"
+#include <signal.h>
+#include "wbconf.h"
 
 
 /* Класс точки: чем меньше, тем лучше. Негодные (нет рукопожатия, туннель молчит или рвётся) в
@@ -33,8 +34,12 @@ struct wb_scan {
     int ns;                         /* пространство подбора (wb_ns_new) */
     const char *over;               /* туннель через этот выход (over группы) или NULL */
     const struct wb_reg *reg;       /* ключ, которым пробуются точки */
-    const char *i1;                 /* маска (NULL — без) */
+    const struct wb_shape *shape;   /* текущая проба (NULL — без обфускации) */
     int obfs;                       /* параметры AmneziaWG */
+    int ignore_ports;               /* не читать кэш, даже если его не удалось удалить */
+    int64_t deadline_ms;            /* общий предел CLOCK_BOOTTIME, 0 — не задан */
+    int64_t attempt_ms;             /* предел поиска рукопожатия в текущей пробе */
+    const volatile sig_atomic_t *stop;
     const char *dir;                /* каталог временных файлов (состояние, не флеш) */
     const char (*cc)[3];            /* разрешённые страны; cc_n == 0 — любые */
     size_t cc_n;
@@ -56,6 +61,7 @@ struct wb_scan {
     void *arg;
     int torn;                       /* сколько точек оборвали трафик (DPI) */
     int rufilt;                     /* сколько отсеяно фильтром стран */
+    int no_device;                  /* ошибка настройки, смена маски не поможет */
     struct wb_pt also;              /* also_ip той же мерой (also_ok — HTTPS идёт) */
     int also_ok;
     char why[256];
@@ -64,6 +70,10 @@ struct wb_scan {
 /* Подбор. 0 — найдена хотя бы одна точка (s->out[0] — лучшая); -1 — нет, причина в s->why.
  * Ход — строками в stderr (журнал демона). */
 int wb_scan_run(struct wb_scan *s);
+/* Полный первый проход, затем короткие пробы других сочетаний. shape->pair задаёт начало
+ * перебора; при успехе shape содержит проверенную пару и её I1. */
+int wb_scan_profiles(struct wb_scan *s, struct wb_shape *shape);
+int wb_ports_reset(const char *dir);
 void wb_scan_free(struct wb_scan *s);
 
 /* Проверка точки, уже стоящей в туннеле: trace через устройство dev основного пространства. 0 —

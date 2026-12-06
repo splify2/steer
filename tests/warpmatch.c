@@ -242,13 +242,15 @@ static void t_conf(void) {
     int fd = mkstemp(path);
     if (fd < 0) { check("mkstemp", 0, -1); return; }
     close(fd);
-    for (int k = 0; k < WB_MASKS; k++) {
-        char i1[8192], what[96];
+    static const int junk[][3] = {{4, 40, 70}, {8, 50, 1000}, {16, 8, 80}};
+    for (int k = 0; k < WB_MASKS; k++) for (int j = 0; j < WB_JUNKS; j++) {
+        struct wb_shape shape = {.pair = {k, j}};
+        char what[96];
         const char *name;
-        const char *m = wb_mask(k, i1, sizeof i1, &name);
-        snprintf(what, sizeof what, "маска %d (%s) собрана", k, name);
+        const char *m = wb_mask(k, shape.i1, sizeof shape.i1, &name);
+        snprintf(what, sizeof what, "маска %d (%s) с набором %s собрана", k, name, wb_junk_name(j));
         check(what, 1, m != NULL);
-        struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .i1 = m, .obfs = 1, .addr = 1, .keepalive = 25 };
+        struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .shape = &shape, .addr = 1, .keepalive = 25 };
         check("  файл записан", 0, wb_conf_write(path, &c));
         static struct awg_conf ac;
         struct awg_secrets s;
@@ -262,12 +264,22 @@ static void t_conf(void) {
             check("  адреса v4 и v6", 2, (long)ac.addr_n);
             check("  MTU 1280", 1280, ac.mtu);
             check("  I1 дошёл до разбора целиком", (long)strlen(m), ac.istr[0] ? (long)strlen(ac.istr[0]) : -1);
+            for (int x = 0; x < 3; x++) check("  параметр J", junk[j][x], ac.u16[x]);
+            check("  S1 = 0", 0, ac.u16[3]);
+            check("  S2 = 0", 0, ac.u16[4]);
+            for (int x = 0; x < 4; x++) {
+                check("  заголовок стандартный", x + 1, (uint32_t)ac.h[x]);
+                check("  без диапазона заголовка", x + 1, ac.h[x] >> 32);
+            }
         }
+        struct wb_pair disk;
+        check("  набор прочитан из файла", 0, wb_conf_pair(path, &disk));
+        check("  маска и набор совпадают", 1, disk.mask == k && disk.junk == j);
         awg_secrets_wipe(&s);
         awg_conf_free(&ac);
     }
     /* Без AmneziaWG — обычный WireGuard: разбор не требует модуля AmneziaWG. */
-    struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .obfs = 0, .addr = 0, .keepalive = 5 };
+    struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .addr = 0, .keepalive = 5 };
     check("без обфускации: файл записан", 0, wb_conf_write(path, &c));
     static struct awg_conf ac;
     struct awg_secrets s;

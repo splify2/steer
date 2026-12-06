@@ -1,6 +1,6 @@
 /* Маски первого пакета AmneziaWG (I1) для WARP — готовые, из апстрима Zapret Manager
  * (ZapretManager_LuCI.sh: MIXOMO_AWG_I1, AWG_I1_QUIC1, AWG_I1_ICLOUD). Остальные (DNS, STUN, SIP)
- * собираются заново на каждый подбор — wbmask.c. */
+ * собираются заново на каждый подбор — wbconf.c. */
 #ifndef STEER_WBMASK_H
 #define STEER_WBMASK_H
 

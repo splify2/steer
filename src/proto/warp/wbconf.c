@@ -1,7 +1,7 @@
 /* Файл туннеля WARP в формате awg-quick и маски первого пакета AmneziaWG.
  *
  * Параметры обфускации — те, с которыми WARP проходит у провайдеров России (апстрим Zapret Manager,
- * MIXOMO_AWG_*): Jc=4 Jmin=40 Jmax=70, S1=S2=0, H1..H4=1..4 — заголовки сообщений WireGuard
+ * MIXOMO_AWG_*) — первый набор. S1=S2=0, H1..H4=1..4 — заголовки сообщений WireGuard
  * остаются стандартными (их Cloudflare и ждёт), меняется только мусор перед рукопожатием и первый
  * пакет I1, похожий на QUIC/DNS/STUN/SIP. MTU 1280 — WARP шире не пропускает.
  *
@@ -100,6 +100,59 @@ const char *wb_mask(int k, char *buf, size_t n, const char **name) {
     return buf[0] ? buf : NULL;
 }
 
+static const struct { const char *name; int jc, min, max; } JUNK[WB_JUNKS] = {
+    {"ZM", 4, 40, 70},         /* базовый, MIXOMO_AWG_* */
+    {"wide", 8, 50, 1000},    /* широкий разброс размеров без крупных датаграмм */
+    {"small", 16, 8, 80},     /* чаще, но короткими пакетами */
+};
+
+const char *wb_junk_name(int k) { return k >= 0 && k < WB_JUNKS ? JUNK[k].name : "?"; }
+
+int wb_pair_valid(struct wb_pair p) {
+    return p.mask >= 0 && p.mask < WB_MASKS && p.junk >= 0 && p.junk < WB_JUNKS;
+}
+
+void wb_conf_junk(FILE *f, const struct wb_shape *shape) {
+    int j = shape->pair.junk;
+    fprintf(f, WB_PAIR_TAG "%d %d\n", shape->pair.mask, j);
+    fprintf(f, "Jc = %d\nJmin = %d\nJmax = %d\n", JUNK[j].jc, JUNK[j].min, JUNK[j].max);
+    fprintf(f, "I1 = %s\n", shape->i1);
+}
+
+/* Старый генератор писал ровно один набор J и не помечал его комментарием. */
+int wb_conf_pair(const char *path, struct wb_pair *p) {
+    *p = (struct wb_pair){-1, -1};
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[WB_I1_MAX + 32];
+    int mz = -1, jc = -1, min = -1, max = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, WB_PAIR_TAG "%d %d", &p->mask, &p->junk) == 2 && wb_pair_valid(*p))
+            break;
+        if (!strncmp(line, "I1 = ", 5)) {
+            char *v = line + 5;
+            v[strcspn(v, "\r\n")] = 0;
+            if (!strcmp(v, WB_I1_QUIC)) mz = 0;
+            else if (!strcmp(v, WB_I1_QUIC2)) mz = 1;
+            else if (!strncmp(v, "<r 2><b 0x01000001000000000001", sizeof("<r 2><b 0x01000001000000000001") - 1)) mz = 2;
+            else if (!strncmp(v, "<b 0x0001", 9) && strstr(v, "2112a442><r 12>")) mz = 3;
+            else if (!strcmp(v, WB_I1_ICLOUD)) mz = 4;
+            else if (!strncmp(v, "<b 0x4f5054494f4e5320", sizeof("<b 0x4f5054494f4e5320") - 1)) mz = 5;
+        }
+        if (sscanf(line, "Jc = %d", &jc) == 1) continue;
+        if (sscanf(line, "Jmin = %d", &min) == 1) continue;
+        sscanf(line, "Jmax = %d", &max);
+    }
+    fclose(f);
+    if (!wb_pair_valid(*p)) {
+        *p = (struct wb_pair){-1, -1};
+        for (int j = 0; mz >= 0 && j < WB_JUNKS; j++)
+            if (jc == JUNK[j].jc && min == JUNK[j].min && max == JUNK[j].max)
+                *p = (struct wb_pair){mz, j};
+    }
+    return wb_pair_valid(*p) ? 0 : -1;
+}
+
 int wb_conf_write(const char *path, const struct wb_conf *c) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -115,9 +168,9 @@ int wb_conf_write(const char *path, const struct wb_conf *c) {
         fputc('\n', f);
     }
     fprintf(f, "MTU = 1280\n");
-    if (c->obfs) {
-        fprintf(f, "Jc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n");
-        if (c->i1 && c->i1[0]) fprintf(f, "I1 = %s\n", c->i1);
+    if (c->shape) {
+        wb_conf_junk(f, c->shape);
+        fputs("S1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n", f);
     }
     fprintf(f, "\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0%s\nEndpoint = %s\n", r->peer_pub,
             c->addr && r->v6[0] ? ", ::/0" : "", c->endpoint);

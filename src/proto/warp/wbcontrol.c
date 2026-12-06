@@ -148,6 +148,8 @@ static int status(const struct pkj *ctx) {
         string_field(m, "device");
         fputs(",\"impl\":", stdout);
         js(mq && r ? "masque" : str(awg, "impl"));
+        string_field(mq ? NULL : r, "mask");
+        string_field(mq ? NULL : r, "junk_profile");
         fputs(",\"health\":", stdout);
         js(health);
         fputs(",\"reason\":", stdout);

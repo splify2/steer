@@ -39,6 +39,7 @@ static void *hold(void *arg) {
             strcpy(m->reg_reason, "registration_failed: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 503");
         else {
             m->ok = 1;
+            m->pair = (struct wb_pair){2, 1};
             strcpy(m->ip, "192.0.2.1");
             strcpy(m->colo, "HEL");
             strcpy(m->observed.colo, "HEL");
@@ -54,7 +55,7 @@ int main(void) {
     struct member m = {.name = "cf.1", .device = "w1", .live = PTHREAD_MUTEX_INITIALIZER,
                        .port = 500, .seen = "FI", .observed = {.seen = "FI"}, .last_probe = time(NULL),
                        .observed_at = time(NULL)};
-    struct wb w = {.m = &m, .n = 1, .counters = PTHREAD_MUTEX_INITIALIZER};
+    struct wb w = {.m = &m, .n = 1, .obfs = 1, .counters = PTHREAD_MUTEX_INITIALIZER};
     pthread_t thread;
     assert(!pthread_barrier_init(&sync_point, NULL, 2));
     assert(!pthread_create(&thread, NULL, hold, &w));
