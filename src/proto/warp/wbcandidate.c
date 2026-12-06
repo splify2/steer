@@ -25,11 +25,15 @@ static int cmp(const void *pa, const void *pb) {
     int x = a->verdict != WB_ELIGIBLE, y = b->verdict != WB_ELIGIBLE;
     if (x != y)
         return x - y;
+    if (!x && a->ru_fallback != b->ru_fallback)
+        return a->ru_fallback - b->ru_fallback;
     int ak = a->loss < 0 ? 101 : a->loss, bk = b->loss < 0 ? 101 : b->loss;
     if (ak != bk)
         return ak - bk;
     if (a->rtt != b->rtt)
         return a->rtt < 0 ? 1 : b->rtt < 0 ? -1 : a->rtt < b->rtt ? -1 : 1;
+    if (a->seen_rank != b->seen_rank)
+        return a->seen_rank - b->seen_rank;
     int c = strcmp(a->ip, b->ip);
     return c ? c : (int)a->port - (int)b->port;
 }
@@ -109,6 +113,7 @@ void wb_candidates_json(FILE *f, const struct wb_candidates *s) {
         fprintf(f, ",\"endpoint\":{\"ip\":\"%s\",\"port\":%u},\"verdict\":\"%s\",\"loss_pct\":", p->ip, p->port,
                 names[p->verdict]);
         num(f, p->loss);
+        if (p->ru_fallback) fputs(",\"fallback\":\"ru_colo_fallback\"", f);
         fputs(",\"rtt_ms\":", f);
         num(f, p->rtt);
         fputs(",\"colo\":", f);

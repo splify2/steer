@@ -326,7 +326,7 @@ PROXY_MOD_SRC := src/proto/proxy/pxwire.c src/proto/proxy/pxsub.c src/proto/prox
 # маски I1 — wbconf.c, пространство сети подбора — wbns.c, эхо-запросы — wbping.c, подбор — wbscan.c,
 # сертификат клиента MASQUE и ключ сервера — wbx509.c, туннель MASQUE (QUIC, HTTP/3 CONNECT-IP, TUN) —
 # wbmq.c, команды и сторож — wbmain.c.
-WARP_MOD_SRC := src/proto/warp/wbfix.c src/proto/warp/wbslot.c src/proto/warp/wbclient.c src/proto/warp/wbreport.c src/proto/warp/wbcandidate.c src/proto/warp/wbregpolicy.c src/proto/warp/wbbudget.c src/proto/warp/wbreg.c src/proto/warp/wbconf.c \
+WARP_MOD_SRC := src/proto/warp/wbfix.c src/proto/warp/wbslot.c src/proto/warp/wbclient.c src/proto/warp/wbreport.c src/proto/warp/wbcandidate.c src/proto/warp/wbregpolicy.c src/proto/warp/wbbudget.c src/proto/warp/wbreg.c src/proto/warp/wbregnet.c src/proto/warp/wbconf.c \
                 src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c \
                 src/proto/warp/wbmq.c src/proto/warp/wbmain.c src/proto/warp/wbexpand.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c
 # Менеджер плагинов: команда `steer plugin …` в steerd (src/pluginmgr/pm.h). Стоит на libsteer: HTTP-клиент

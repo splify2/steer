@@ -12,7 +12,8 @@
 enum wb_cls {
     WB_GOOD = 0,        /* всё проходит, страна подходит, колония не занята соседом */
     WB_SAME = 1,        /* то же, но колония уже у другого туннеля группы */
-    WB_NOTLS = 2,       /* пинг идёт, HTTPS через туннель — нет */
+    WB_RU_FALLBACK = 2, /* рабочая российская колония, только последний запас */
+    WB_NOTLS = 3,       /* пинг идёт, HTTPS через туннель — нет */
 };
 
 struct wb_pt {
@@ -20,6 +21,7 @@ struct wb_pt {
     unsigned port;
     int cls;
     int loss, rtt;
+    int seen_rank;
     int warp_known;
     int warp;           /* trace сказал warp=on/plus */
     char colo[4];       /* IATA колонии Cloudflare */
@@ -50,6 +52,7 @@ struct wb_scan {
     const char (*busy_ip)[16];      /* их адреса */
     size_t busy_ip_n;
     unsigned rot;                   /* сдвиг портов: у каждого туннеля свой первый порт */
+    int allow_ru_fallback;          /* только candidate_only, без списка разрешённых */
     int quick;                      /* короткий проход (смена маски) */
     size_t want;                    /* сколько хороших точек искать, прежде чем остановиться */
     const char *also_ip;            /* точка, стоящая в туннеле: мерить и её (NULL — нет) */
@@ -69,6 +72,7 @@ struct wb_scan {
 
 /* Подбор. 0 — найдена хотя бы одна точка (s->out[0] — лучшая); -1 — нет, причина в s->why.
  * Ход — строками в stderr (журнал демона). */
+int wb_scan_reg_proof(struct wb_scan *s, const char *endpoint, unsigned port);
 int wb_scan_run(struct wb_scan *s);
 /* Полный первый проход, затем короткие пробы других сочетаний. shape->pair задаёт начало
  * перебора; при успехе shape содержит проверенную пару и её I1. */
@@ -79,8 +83,5 @@ void wb_scan_free(struct wb_scan *s);
 /* Проверка точки, уже стоящей в туннеле: trace через устройство dev основного пространства. 0 —
  * HTTPS идёт; colo/seen/warp — что сказал trace. */
 int wb_trace_dev(const char *dev, struct wb_pt *p);
-
-/* Колония — российская (список апстрима ZM) или страна колонии/сайтов RU. */
-int wb_colo_is_ru(const char *colo);
 
 #endif

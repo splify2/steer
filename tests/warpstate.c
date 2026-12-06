@@ -1,6 +1,7 @@
 /* Настоящий wb_state_write без сетевых устройств: снимки вместо файла читает warpcontrol.py. */
 #define _GNU_SOURCE
 #include "wbowner.h"
+#include "wbpolicy.h"
 #include "wbmq.h"
 #include "plugkit.h"
 #include "awg.h"
@@ -35,9 +36,13 @@ static void *hold(void *arg) {
         strcpy(m->observed.colo, "FRA");
         pthread_barrier_wait(&sync_point); /* запись видит заведомо занятый live */
         pthread_barrier_wait(&sync_point);
-        if (pass)
+        if (pass) {
+            m->have_reg = 0;
             strcpy(m->reg_reason, "registration_failed: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 503");
-        else {
+        } else {
+            m->have_reg = 1;
+            m->reg = (struct wb_reg){.via = "finka", .api = "api.cloudflareclient.com/v0a4005/reg",
+                                      .verified = "1", .token = "secret-fixture"};
             m->ok = 1;
             m->pair = (struct wb_pair){2, 1};
             strcpy(m->ip, "192.0.2.1");
@@ -71,6 +76,14 @@ int main(void) {
     }
     pthread_join(thread, NULL);
     pthread_barrier_destroy(&sync_point);
+    m.have_reg = 1;
+    m.country_reason = WB_COUNTRY_MISS;
+    m.country_withdrawn = 1;
+    wb_state_write(&w, NULL);
+    m.ok = 1;
+    m.country_withdrawn = 0;
+    m.country_reason = WB_COUNTRY_RESERVE;
+    wb_state_write(&w, NULL);
     free(m.live_json);
     free(w.state_last);
     return 0;

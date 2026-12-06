@@ -106,12 +106,32 @@ static int reg_fields(const char *doc, struct wb_reg *r) {
 struct cycle {
     struct wb_budget budget;
     const struct wb_route *route;
+    const struct wb_reg_path *net;
     const char *pending;
-    int64_t deadline;
+    int64_t deadline_ms;
+    const char *via;
+    const char *attempt_host;
+    int status;
     int unknown;
     const char *last_host;
     char attempts[192];
 };
+static int64_t now_ms(void) {
+    struct timespec t;
+    return clock_gettime(CLOCK_BOOTTIME, &t) ? -1 : (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void report_attempt(struct cycle *x, const char *outcome) {
+    if (!x->attempt_host) return;
+    char code[24];
+    snprintf(code, sizeof code, "HTTP %d", x->status);
+    if (x->via)
+        fprintf(stderr, "steer-warpbox: регистрация: путь %s, адрес %s — %s\n",
+                strcmp(x->via, "direct") ? x->via : "напрямую", x->attempt_host,
+                outcome ? outcome : x->status ? code : "таймаут");
+    x->attempt_host = NULL;
+}
+
 enum delivery { STOP = -1, ANSWER, UNSENT, NO_REPLY };
 
 /* Only fixed host/method names, HTTP codes and local labels go into diagnostics. */
@@ -129,21 +149,18 @@ static enum delivery exchange(struct cycle *x, const struct wb_req *q, struct wb
     struct wb_delivery d;
     char discard[128];
     struct wb_req bounded = *q;
-    if (x->deadline) {
-        struct timespec t;
-        if (clock_gettime(CLOCK_BOOTTIME, &t)) {
-            snprintf(why, wn, "io_error");
-            return STOP;
-        }
-        int64_t ms = (x->deadline - t.tv_sec) * 1000 - t.tv_nsec / 1000000;
-        if (ms < 1) {
-            snprintf(why, wn, "job_deadline");
-            return STOP;
-        }
-        if (ms < bounded.timeout_ms)
-            bounded.timeout_ms = (int)ms;
+    x->status = 0;
+    int64_t now = now_ms();
+    if (now < 0 || now >= x->deadline_ms) {
+        snprintf(why, wn, "%s", now < 0 ? "io_error" : "job_deadline");
+        return STOP;
     }
-    int rc = wb_https_tracked(&bounded, x->route, res, discard, sizeof discard, &d);
+    int64_t ms = x->deadline_ms - now;
+    if (x->via && bounded.timeout_ms > 6000) bounded.timeout_ms = 6000;
+    if (ms < bounded.timeout_ms) bounded.timeout_ms = (int)ms;
+    int rc = x->net ? wb_reg_https(&bounded, x->net, res, discard, sizeof discard, &d)
+                    : wb_https_tracked(&bounded, x->route, res, discard, sizeof discard, &d);
+    x->status = d.status ? d.status : !rc ? res->status : 0;
     if (d.status == 429 || !rc)
         note(x, q, d.status == 429 ? 429 : res->status, NULL);
     else
@@ -198,6 +215,8 @@ static int enable(struct cycle *x, const char *host, const char *path, struct wb
 static int reg_ready(struct cycle *x, struct wb_reg *r, char *why, size_t wn) {
     struct wb_req q = {.host = "santa-atmo.ru", .method = "GET", .path = "/warp/warp.php", .timeout_ms = 30000};
     struct wb_resp res;
+    x->attempt_host = q.host;
+    x->status = 0;
     enum delivery rc = exchange(x, &q, &res, why, wn);
     if (rc != ANSWER)
         return rc == UNSENT ? 1 : -1;
@@ -243,8 +262,8 @@ static size_t next_host(size_t i) {
 
 /* Before the first POST record the key alone. During failover keep the known
  * enable_only receipt on disk until another complete registration replaces it. */
-static int create(struct cycle *x, struct wb_reg *r, size_t start, int external, char *why, size_t wn) {
-    if (!start) {
+static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, int keep, char *why, size_t wn) {
+    if (fresh) {
         if (new_key(r, why, wn))
             return -1;
     } else {
@@ -262,7 +281,12 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int external,
                       "{\"key\":\"%s\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"%s\","
                       "\"model\":\"PC\",\"type\":\"Android\",\"locale\":\"en_US\"}",
                       r->pub, tos);
-    if (!start && wb_reg_save(x->pending, r)) {
+    if (now_ms() >= x->deadline_ms) {
+        if (!keep && !x->unknown) unlink(x->pending);
+        snprintf(why, wn, "job_deadline");
+        return -1;
+    }
+    if (fresh && wb_reg_save(x->pending, r)) {
         snprintf(why, wn, "io_error");
         return -1;
     }
@@ -275,13 +299,16 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int external,
                            .body_n = (size_t)bn,
                            .timeout_ms = 25000};
         struct wb_resp res;
+        x->attempt_host = q.host;
+        x->status = 0;
         enum delivery rc = exchange(x, &q, &res, why, wn);
         if (rc == STOP) {
-            if (!start && !x->unknown && !strcmp(why, "rate_limited"))
+            if (!keep && !x->unknown && (!strcmp(why, "rate_limited") || !strcmp(why, "job_deadline")))
                 unlink(x->pending);
             return -1;
         }
         if (rc != ANSWER) {
+            report_attempt(x, NULL);
             x->unknown |= rc == NO_REPLY;
             i = next_host(i);
             continue;
@@ -291,6 +318,8 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int external,
         wb_resp_free(&res);
         if (ok) {
             snprintf(r->api, sizeof r->api, "%s%s", q.host, q.path);
+            if (x->via) strcpy(r->via, x->via);
+            if (x->unknown) strcpy(r->uncertain, "1");
             strcpy(r->step, "enable");
             if (wb_reg_save(x->pending, r)) {
                 snprintf(why, wn, "io_error");
@@ -303,21 +332,10 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int external,
             snprintf(why, wn, "register_outcome_unknown");
             return -1;
         }
+        report_attempt(x, NULL);
         i++;
     }
-    if (x->unknown) {
-        snprintf(why, wn, "register_outcome_unknown");
-        return -1;
-    }
-    if (external) {
-        int rc = reg_ready(x, r, why, wn);
-        if (rc <= 0)
-            return rc;
-    }
-    if (!start)
-        unlink(x->pending);
-    snprintf(why, wn, "registration_failed");
-    return -1;
+    return 1;
 }
 
 /* ---- кэш регистрации: «ключ=значение» по строке, права 0600, запись заменой ---------------- */
@@ -328,7 +346,7 @@ static const struct {
 } FIELDS[] = {
 #define FL(name) {#name, offsetof(struct wb_reg, name), sizeof(((struct wb_reg *)0)->name)}
     FL(id),        FL(token), FL(priv), FL(pub),     FL(peer_pub), FL(v4),     FL(v6),
-    FL(client_id), FL(api),   FL(step), FL(mq_priv), FL(mq_peer),  FL(mq_ep4), FL(mq_ep6),
+    FL(client_id), FL(api), FL(via), FL(verified), FL(uncertain), FL(step), FL(mq_priv), FL(mq_peer),  FL(mq_ep4), FL(mq_ep6),
 #undef FL
 };
 
@@ -583,7 +601,7 @@ out:
 /* Caller supplies private storage, never an API-selected host or a userspace URL. */
 int wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int masque,
                        const struct wb_route *route, struct wb_reg *r, char *why, size_t wn, wb_reg_guard guard,
-                       const void *owner) {
+                       const void *owner, const struct wb_reg_plan *plan) {
     char pending[PATH_MAX];
     struct stat st;
     if (snprintf(pending, sizeof pending, "%s.pending", path) >= (int)sizeof pending) {
@@ -591,13 +609,26 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         return -1;
     }
     int cached = !wb_reg_load(path, r);
-    if (!rotate && cached && (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0])))
+    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+        (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0])))
         return 0;
     if (!cached && (!lstat(path, &st) || errno != ENOENT)) {
         snprintf(why, wn, "io_error");
         return -1;
     }
-    struct cycle x = {.pending = pending, .route = route, .deadline = deadline};
+    if (plan && (!plan->paths || !plan->n || !plan->verify)) {
+        snprintf(why, wn, "io_error");
+        return -1;
+    }
+    int64_t now = now_ms();
+    if (now < 0) {
+        snprintf(why, wn, "io_error");
+        return -1;
+    }
+    struct cycle x = {.pending = pending, .route = route, .deadline_ms = now + 120000};
+    if (deadline && deadline <= x.deadline_ms / 1000) x.deadline_ms = deadline * 1000;
+    size_t pi = 0, start = 0, i = REG_COUNT;
+    int fresh = 1, keep = 0, rejected = 0, external_tried = 0, resume_uncertain = 0;
     struct wb_clock c;
     int64_t wait;
     if (wb_clock_read(&c)) {
@@ -620,7 +651,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         goto end;
     }
-    if (!rotate && cached && (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
+    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+        (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
         rc = 0;
         goto end;
     }
@@ -628,6 +660,32 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
     if (staged && wb_reg_load(pending, r)) {
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
+    }
+    if (!staged && !rotate && cached && plan && plan->verify_cached &&
+        (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
+        if (guard && !guard(owner, path, r)) {
+            snprintf(why, wn, "register_outcome_unknown");
+            goto end;
+        }
+        int proof = plan->verify(plan->arg, r, x.deadline_ms);
+        if (proof < 0 || now_ms() >= x.deadline_ms) {
+            snprintf(why, wn, "%s", proof < 0 ? "verification_unavailable" : "job_deadline");
+            goto end;
+        }
+        if (!proof) {
+            strcpy(r->verified, "1");
+            if (wb_reg_save(path, r)) goto io_error;
+            rc = 0;
+            goto end;
+        }
+        if (unlink(path) || sync_parent(path)) goto io_error;
+        cached = 0;
+        create_new = 1;
+    }
+    if (staged) {
+        resume_uncertain = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
+        x.unknown = resume_uncertain;
+        keep = 1;
     }
     struct wb_reg_policy policy;
     if (wb_read_policy(etc, &policy)) {
@@ -644,77 +702,158 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     int external = !rotate && policy.external && masque != 1;
-    if (create_new && create(&x, r, 0, external, why, wn))
-        goto end;
-    for (;;) {
-        /* Check every candidate, including a relay response or a resumed enable. */
-        if (guard && !guard(owner, path, r)) {
-            snprintf(why, wn, "register_outcome_unknown");
+    if (plan && staged) {
+        for (; pi < plan->n; pi++)
+            if (!strcmp(plan->paths[pi].name, *r->via ? r->via : "direct")) break;
+        if (pi == plan->n) {
+            snprintf(why, wn, "registration_failed");
             goto end;
         }
-        int enable_only = !strcmp(r->step, "enable_only");
-        if (!enable_only && strcmp(r->step, "enable"))
-            break;
-        size_t i;
-        for (i = 0; i < REG_COUNT; i++) {
-            char api[96];
-            snprintf(api, sizeof api, "%s%s", REG_HOSTS[i].host, REG_HOSTS[i].path);
-            if (!strcmp(api, r->api))
-                break;
-        }
+        x.attempt_host = wb_reg_api_host(r->api);
+    }
+next:
+    if (plan) {
+        const struct wb_reg_path *p = &plan->paths[pi];
+        x.net = p;
+        x.via = p->name;
+    }
+    if (create_new) {
+        int made = create(&x, r, start, fresh, keep, why, wn);
+        fresh = 0;
+        if (made < 0) goto end;
+        if (made > 0) goto advance;
+    }
+    if (guard && !guard(owner, path, r)) {
+        snprintf(why, wn, "register_outcome_unknown");
+        goto end;
+    }
+    for (i = 0; i < REG_COUNT; i++) {
+        char api[96];
+        snprintf(api, sizeof api, "%s%s", REG_HOSTS[i].host, REG_HOSTS[i].path);
+        if (!strcmp(api, r->api)) break;
+    }
+    if (!strcmp(r->step, "enable_only") || !strcmp(r->step, "enable")) {
         if (i == REG_COUNT) {
             snprintf(why, wn, "io_error");
             goto end;
         }
         int enabled = enable(&x, REG_HOSTS[i].host, REG_HOSTS[i].path, r, why, wn);
-        if (enabled < 0)
-            goto end;
+        if (enabled < 0) goto end;
         if (enabled > 0) {
-            i = next_host(i);
-            if (enable_only || i == REG_COUNT) {
-                /* Keep the last known registration: resume PATCH, not POST. */
-                snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" : "registration_failed");
-                goto end;
-            }
-            /* A crash during the relay POST may retry this PATCH, never another POST. */
+            report_attempt(&x, NULL);
+            if (!strcmp(r->step, "enable_only")) goto failed;
+            /* Preserve a known PATCH to resume after a crash. Never replay a POST. */
             strcpy(r->step, "enable_only");
-            if (!r->pub[0] || wb_reg_save(pending, r)) {
-                snprintf(why, wn, "io_error");
-                goto end;
-            }
-            if (create(&x, r, i, external, why, wn))
-                goto end;
-            continue;
+            if (!r->pub[0] || wb_reg_save(pending, r)) goto io_error;
+            keep = 1;
+            fresh = 0;
+            start = next_host(i);
+            create_new = 1;
+            if (start < REG_COUNT) goto next;
+            goto advance;
         }
         r->step[0] = 0;
-        if (wb_reg_save(pending, r)) {
-            snprintf(why, wn, "io_error");
-            goto end;
-        }
-        break;
+        if (wb_reg_save(pending, r)) goto io_error;
     }
     if ((masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
         strcpy(r->step, "enrolling");
-        if (wb_reg_save(pending, r)) {
-            snprintf(why, wn, "io_error");
-            goto end;
-        }
+        if (wb_reg_save(pending, r)) goto io_error;
         if (masque ? enroll_masque(&x, r, why, wn) : enroll_wireguard(&x, r, why, wn)) {
             if (!strcmp(why, "rate_limited") || !strcmp(why, "registration_failed")) {
                 r->step[0] = 0;
-                if (wb_reg_save(pending, r))
-                    snprintf(why, wn, "io_error");
+                if (wb_reg_save(pending, r)) goto io_error;
             }
-            goto end;
+            int definite = !strcmp(why, "registration_failed") ||
+                           (!strcmp(why, "enrollment_failed") && x.status >= 300 && x.status != 429);
+            if (!plan || (!create_new && !staged) || !definite) goto end;
+            goto reject;
         }
         r->step[0] = 0;
     }
+verify:
+    if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
+        /* Save the completed enrollment for retry after interruption, not as the active profile. */
+        if (wb_reg_save(pending, r)) goto io_error;
+        if (now_ms() + 1500 >= x.deadline_ms) {
+            snprintf(why, wn, "job_deadline");
+            goto end;
+        }
+        int proof = plan->verify(plan->arg, r, x.deadline_ms);
+        if (proof < 0) {
+            snprintf(why, wn, "verification_unavailable");
+            goto end;
+        }
+        if (proof > 0 && now_ms() >= x.deadline_ms) {
+            snprintf(why, wn, "job_deadline");
+            goto end;
+        }
+        if (proof > 0) {
+            rejected = 1;
+            report_attempt(&x, "ключ не принят");
+            goto reject;
+        }
+        strcpy(r->verified, "1");
+    }
+    goto publish;
+reject:
+    report_attempt(&x, NULL);
+    /* Forget the rejected identity, but do not forget an earlier uncertain POST. */
+    wb_reg_wipe(r);
+    if (x.unknown) {
+        if (wb_reg_save(pending, r)) goto io_error;
+    } else if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) goto io_error;
+    keep = 0;
+    if ((!create_new && !staged) || resume_uncertain || external_tried) goto failed;
+    create_new = fresh = 1;
+    start = i + 1;
+    if (start < REG_COUNT) goto next;
+advance:
+    if (plan && pi + 1 < plan->n) {
+        pi++;
+        start = 0;
+        goto next;
+    }
+    if (external && !x.unknown) {
+        if (plan) {
+            for (pi = 0; pi < plan->n && strcmp(plan->paths[pi].name, "direct"); pi++) {}
+            if (pi == plan->n) goto failed;
+            x.net = &plan->paths[pi];
+            x.via = "direct";
+        }
+        external_tried = 1;
+        struct wb_reg backup = *r;
+        memset(r, 0, sizeof *r);
+        int made = reg_ready(&x, r, why, wn);
+        if (made) *r = backup;
+        wb_reg_wipe(&backup);
+        if (made < 0) goto end;
+        if (!made) {
+            if (x.via) strcpy(r->via, x.via);
+            if (guard && !guard(owner, path, r)) {
+                snprintf(why, wn, "register_outcome_unknown");
+                goto end;
+            }
+            goto verify;
+        }
+    }
+failed:
+    if (!keep && !x.unknown && create_new && unlink(pending) && errno != ENOENT) goto io_error;
+    snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" :
+                            rejected ? "key_not_accepted" : "registration_failed");
+    goto end;
+io_error:
+    snprintf(why, wn, "io_error");
+    goto end;
+publish:
+    r->uncertain[0] = 0;
     if (wb_reg_save(pending, r) || rename(pending, path) || sync_parent(path) || wb_budget_success(&x.budget)) {
         snprintf(why, wn, "io_error");
         goto end;
     }
     rc = 0;
+    report_attempt(&x, "ok");
 end:
+    report_attempt(&x, NULL);
     wb_budget_end(&x.budget);
     if (rc) {
         size_t n = strnlen(why, wn);
@@ -727,5 +866,5 @@ end:
 
 int wb_provision(const char *etc, const char *path, const char *rotate, int masque, const struct wb_route *route,
                  struct wb_reg *r, char *why, size_t wn) {
-    return wb_provision_until(0, etc, path, rotate, masque, route, r, why, wn, NULL, NULL);
+    return wb_provision_until(0, etc, path, rotate, masque, route, r, why, wn, NULL, NULL, NULL);
 }

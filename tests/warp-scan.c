@@ -5,7 +5,7 @@
 #include "wbhttps.h"
 #include "wbns.h"
 #include "wbping.h"
-#include "wbscan.h"
+#include "wbpolicy.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,13 +13,24 @@
 #include <unistd.h>
 
 static int live, peak, serial_up, serial_down, serial_ports, serial_points, resets, poked;
-static int mode; /* 0: serial only, 1: silent, 2: fast, 3: one good pair, 4: torn then good */
+static int mode; /* 0: serial only, 1: silent, 2: fast, 3: one good pair, 4: torn then good, >=5: country cases */
+static int checks, probe_ms;
+static char checked[55][64];
+static unsigned random_calls;
 static int64_t now = INT64_C(3000000000), started;
 static char last[64];
 static struct wb_pair steps[WB_MASKS * WB_JUNKS], current, good_pair;
 static int steps_n, matrix;
 static int pair_is(struct wb_pair a, struct wb_pair b) { return a.mask == b.mask && a.junk == b.junk; }
 static int parallel_reply[16];
+
+ssize_t __wrap_getrandom(void *buf, size_t len, unsigned flags) {
+    (void)flags;
+    assert(len == sizeof(unsigned));
+    memcpy(buf, &random_calls, len);
+    random_calls += 253; /* visit every pool, then deliberately repeat blocks */
+    return len;
+}
 
 int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
     assert(id == CLOCK_BOOTTIME);
@@ -58,7 +69,7 @@ int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *ov
     } else {
         char ep[64];
         assert(!wb_conf_endpoint(conf, ep, sizeof ep));
-        parallel_reply[strtol(dev + 8, NULL, 16)] = mode == 2 || mode == 4 ||
+        parallel_reply[strtol(dev + 8, NULL, 16)] = mode == 2 || mode >= 4 ||
             (mode == 3 && pair_is(current, good_pair) && strstr(ep, ":854"));
     }
     if (++live > peak) peak = live;
@@ -89,7 +100,7 @@ int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *
     else {
         assert(poked && now - started <= 8000);
         /* Answer just before the serial timeout, on the third anchor and the new port. */
-        *hs = mode == 2 || mode == 4 || (mode == 3 && pair_is(current, good_pair) && strstr(last, ":854")) ||
+        *hs = mode == 2 || mode >= 4 || (mode == 3 && pair_is(current, good_pair) && strstr(last, ":854")) ||
             (!mode && now - started >= 7750 &&
                              !strcmp(last, dev[1] == 's' ? "8.6.112.1:987" : "162.159.195.1:987"));
     }
@@ -114,7 +125,21 @@ int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *
     (void)why;
     (void)n;
     if (strcmp(q->path, "/cdn-cgi/trace")) return -1;
-    *r = (struct wb_resp){.status = 200, .body = strdup("ip=192.0.2.1\nloc=DE\ncolo=FRA\nwarp=on\n")};
+    if (mode >= 5) {
+        assert(checks < 55);
+        for (int i = 0; i < checks; i++) assert(strcmp(checked[i], last));
+        strcpy(checked[checks], last);
+        int foreign = (mode == 5 && checks >= 25) || mode == 7 || (mode == 9 && checks >= 6);
+        int unknown = mode == 8 && !checks;
+        const char *seen = mode == 7 && checks ? "FI" : "RU";
+        char body[128];
+        snprintf(body, sizeof body, "ip=192.0.2.1\nloc=%s\ncolo=%s\nwarp=on\n", seen,
+                 unknown ? "FRA" : foreign ? "HEL" : "DME");
+        *r = (struct wb_resp){.status = 200, .body = strdup(body)};
+        checks++;
+        if (probe_ms) now += probe_ms < q->timeout_ms ? probe_ms : q->timeout_ms;
+    } else
+        *r = (struct wb_resp){.status = 200, .body = strdup("ip=192.0.2.1\nloc=DE\ncolo=FRA\nwarp=on\n")};
     return 0;
 }
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
@@ -178,6 +203,50 @@ int main(void) {
     s.deadline_ms = now + 12000;
     assert(wb_scan_profiles(&s, &shape) && now - begin <= 12000 && steps_n < WB_MASKS * WB_JUNKS && !live);
     puts("PASS WARP profiles: all 18 pairs on silence, overall and caller deadlines, no dead-port cache");
+    const char exclude[][3] = {"RU"}, only[][3] = {"FI"};
+    s.cc = only; s.cc_n = 1; s.xcc = exclude; s.xcc_n = 1;
+    s.allow_ru_fallback = 1; s.obfs = matrix = 0;
+    s.deadline_ms = 0; mode = 5;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 26 && s.rufilt == 25 && !live);
+    assert(s.out_n == 1 && s.out[0].cls == WB_GOOD && !strcmp(s.out[0].cc, "FI") && !strcmp(s.out[0].seen, "RU"));
+    puts("PASS WARP country: second round finds HEL/seen=RU after 25 rejected DME; no repeat addresses");
+
+    s.cc_n = 0; s.deadline_ms = 0; s.want = 2; mode = 7; checks = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 2 && !s.rufilt);
+    assert(s.out_n == 2 && !strcmp(s.out[0].seen, "FI") && !strcmp(s.out[1].seen, "RU"));
+    puts("PASS WARP country: seen prefers FI only on a quality tie");
+
+    mode = 6; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.rufilt == 55 && !live);
+    assert(s.out_n && s.out[0].cls == WB_RU_FALLBACK && strstr(s.why, WB_COUNTRY_RESERVE_MSG));
+    mode = 8; checks = 0; s.deadline_ms = 0;
+    assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
+    mode = 6; checks = 0; s.deadline_ms = 0; s.cc_n = 1;
+    assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
+    s.cc_n = 0;
+    puts("PASS WARP country: all four rounds, RU fallback only when all working colos are RU and no allowlist");
+
+    s.allow_ru_fallback = 0; checks = 0; probe_ms = 300; begin = now;
+    s.deadline_ms = now + 13000;
+    assert(wb_scan_profiles(&s, &shape) && !s.out_n && s.rufilt == checks && checks > 25 && checks < 55);
+    assert(now - begin <= 13000 && !live && strstr(s.why, "не проходит фильтр стран колоний"));
+    puts("PASS WARP country: hard exclusion stays closed; additional rounds stop at the job deadline");
+    mode = 9; checks = 0; s.quick = 1; s.want = 1; begin = now;
+    s.attempt_ms = now + 1000;
+    s.deadline_ms = now + 13000;
+    assert(!wb_scan_run(&s) && checks == 7 && s.rufilt == 6 && !strcmp(s.out[0].colo, "HEL"));
+    assert(now - begin > 1000 && now - begin <= 13000 && !live && !wb_ports_reset(tmp));
+    puts("PASS WARP country: working quick profile spends remaining budget on more addresses, not masks");
     wb_scan_free(&s);
+
+    /* Proof uses fresh devices, not the cached port list or HTTPS/geo. */
+    s.attempt_ms = 0;
+    s.deadline_ms = now + 6500;
+    mode = 2;
+    assert(!wb_scan_reg_proof(&s, "192.0.2.1", 500) && !live && access(cache, F_OK) < 0);
+    mode = 1;
+    begin = now;
+    assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == 1 && !live && now - begin == 6500);
+    puts("PASS WARP registration AWG proof: fresh handshake, silent key and bounded cleanup");
     assert(!rmdir(tmp));
 }

@@ -16,11 +16,11 @@ int __wrap_wb_clock_read(struct wb_clock *c) {
     c->up = atoll(env("UP"));
     return 0;
 }
+static int generated;
 int xc_x25519_keypair(unsigned char a[32], unsigned char b[32]) {
-    static int generated;
-    assert(!generated++); /* One local keypair per registration cycle. */
-    memset(a, 1, 32);
-    memset(b, 2, 32);
+    assert(*env("PLAN") || !generated);
+    memset(a, 1 + generated, 32);
+    memset(b, 2 + generated++, 32);
     return 0;
 }
 int sc_p256_public(const unsigned char a[32], unsigned char b[65]) {
@@ -39,7 +39,7 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
                      struct wb_delivery *d) {
     (void)why;
     (void)wn;
-    assert(rt && rt->mark == 777);
+    assert(rt && (*env("PLAN") || rt->mark == 777));
     const char *op = !strcmp(q->method, "POST")   ? "POST"
                      : !strcmp(q->method, "GET")  ? "external"
                      : strstr(q->body, "enabled") ? "enable"
@@ -49,7 +49,7 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
         printf("%s %s%s\n", op, q->host, q->path);
     else
         puts(op);
-    if (!strcmp(op, "POST"))
+    if (!strcmp(op, "POST") && !*env("PLAN"))
         assert(strstr(q->body, "\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\""));
     if (!strcmp(op, "enable"))
         assert(strstr(q->headers, relay ? "Bearer relay-token\r\n" : "Bearer secret-fixture\r\n"));
@@ -91,10 +91,32 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
     res->body_n = strlen(body);
     return 0;
 }
+int wb_reg_https(const struct wb_req *q, const struct wb_reg_path *p, struct wb_resp *out,
+                 char *why, size_t wn, struct wb_delivery *d) {
+    assert(q->timeout_ms > 0 && q->timeout_ms <= 6000);
+    assert((!strcmp(p->name, "direct") && p->mark == 0 && !p->table && !p->queue) ||
+           (!strcmp(p->name, "finka") && p->mark == 0x100000 && p->table == 201 && !p->queue) ||
+           (!strcmp(p->name, "recheck") && p->mark == 0x201000 && !p->table && p->queue == 4301));
+    printf("via %s ", p->name);
+    struct wb_route rt = {.mark = p->mark};
+    return wb_https_tracked(q, &rt, out, why, wn, d);
+}
+static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
+    assert(deadline > 0);
+    char pending[1024];
+    snprintf(pending, sizeof pending, "%s.pending", (const char *)arg);
+    assert(strcmp(r->verified, "1"));
+    if (*r->via) assert(wb_reg_matches_disk(pending, r));
+    printf("proof %s %s keygen=%d\n", *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
+    fflush(stdout);
+    if (!strcmp(env("HOLD"), "proof")) pause();
+    const char *rejected = env("REJECT");
+    return !strcmp(rejected, "all") || !strcmp(rejected, *r->via ? r->via : "legacy");
+}
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
 static int unique(const void *id, const char *path, const struct wb_reg *r) {
     (void)path;
-    return strcmp(id, r->id) != 0;
+    return !*(const char *)id || strcmp(id, r->id) != 0;
 }
 int main(int argc, char **argv) {
     if (argc != 4)
@@ -102,8 +124,14 @@ int main(int argc, char **argv) {
     struct wb_reg r;
     struct wb_route rt = {.mark = 777};
     char why[256] = "";
+    struct wb_reg_path direct = {.name = "direct"}, finka = {.name = "finka", .mark = 0x100000, .table = 201},
+                       recheck = {.name = "recheck", .mark = 0x201000, .queue = 4301};
+    struct wb_reg_path routes[] = {direct, finka, recheck};
+    if (!strcmp(env("PLAN"), "preferred")) { routes[0] = finka; routes[1] = direct; }
+    struct wb_reg_plan plan = {.paths = routes, .n = sizeof routes / sizeof *routes, .verify = verify, .arg = argv[2],
+                               .verify_cached = !!*env("RECHECK_CACHE")};
     int rc = wb_provision_until(0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
-                                env("ACTIVE_ID"));
+                                env("ACTIVE_ID"), *env("PLAN") ? &plan : NULL);
     puts(rc ? why : "ok");
     return !!rc;
 }

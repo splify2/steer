@@ -1843,6 +1843,39 @@ const struct plugin_kind *plugin_helper_kind(const struct output *o) {
     return NULL;
 }
 
+/* Never bootstrap through WARP itself, including nested groups or an underlay
+ * chain that depends on a WARP owner. */
+static int warp_registration_safe(const struct spec *sp, const struct output *o, size_t depth) {
+    if (!o || depth > sp->out_n || out_owned_by(o, "warpbox", NULL)) return 0;
+    const struct plugin_kind *k = out_plugin_kind(o);
+    if (k && !strcmp(k->owner->id, "warpbox")) return 0;
+    if (o->over[0] && !warp_registration_safe(sp, out_over(sp, o), depth + 1)) return 0;
+    for (size_t i = 0; out_group(o) && i < out_members_n(sp, o); i++)
+        if (!warp_registration_safe(sp, out_member(sp, o, i), depth + 1)) return 0;
+    return 1;
+}
+
+static void warp_registration_paths(struct sbuf *b, const struct spec *sp, const struct output *self) {
+    sb_printf(b, ",\"registration_direct_mark\":%u,\"registration_paths\":[", STEER_SELF_MARK);
+    size_t n = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (size_t i = 0; sp && i < sp->out_n; i++) {
+            const struct output *o = &sp->out[i];
+            if (o == self || !o->mark || o->unavail || !warp_registration_safe(sp, o, 0)) continue;
+            const struct plugin_kind *k = out_plugin_kind(o);
+            unsigned probe = k && k->queue.original && o->plg.queues_n && !strcmp(k->owner->id, "recheck")
+                                 ? k->queue.probe : 0;
+            if (pass ? !probe : !out_has_device(o) || !o->table) continue;
+            if (n++) sb_str(b, ",");
+            sb_str(b, "{\"name\":");
+            sb_json(b, o->name);
+            sb_printf(b, ",\"mark\":%u,\"table\":%d,\"queue\":%u}",
+                      probe ? o->mark | probe : o->mark | STEER_TUNNEL_BIT,
+                      probe ? 0 : o->table, probe ? o->plg.queues[0] + 1u : 0);
+        }
+    sb_str(b, "]");
+}
+
 char *plugin_conf_json(const struct spec *sp, const struct output *o, const struct plugin_kind *pk) {
     const struct plugin *pl = pk->owner;
     struct sbuf b = { 0 };
@@ -1933,6 +1966,7 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
         }
         sb_str(&b, "]");
     }
+    if (!strcmp(pl->id, "warpbox")) warp_registration_paths(&b, sp, o);
     sb_str(&b, "},\"paths\":{\"etc\":");
     sb_json(&b, plat()->etc_dir);
     /* Таблица fake-IP резолвера (только чтение): по ней туннель плагина узнаёт имя за поддельным адресом

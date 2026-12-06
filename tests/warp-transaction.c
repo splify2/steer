@@ -3,7 +3,7 @@
 #include "../src/proto/warp/wbmain.c"
 #include <assert.h>
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
-static int refreshes, staged_refreshes;
+static int refreshes, staged_refreshes, withdrawn, fallback_trace;
 static int64_t last_handshake;
 static int used = 1, wan_checks;
 static struct wb_clock fake = {.up = 20000, .boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
@@ -54,6 +54,7 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
     }
     if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
         assert(holds);
+        withdrawn = 0;
         if (q->op == OG_REFRESH) refreshes++;
         else staged_refreshes++;
         last_handshake = time(NULL);
@@ -78,7 +79,11 @@ int __wrap_wb_gate_info(int fd, const struct og_request *q, int *l, struct og_ac
 }
 unsigned __wrap_if_nametoindex(const char *n) {
     assert(!strcmp(n, "slotdev"));
-    return 43;
+    return withdrawn ? 0 : 43;
+}
+void __wrap_awg_scan_down(const char *dev, int ns) {
+    assert(!strcmp(dev, "slotdev") && ns == -1 && holds && !withdrawn);
+    withdrawn = 1;
 }
 int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, int wait, struct wb_ping *pg) {
     (void)dst;
@@ -104,7 +109,7 @@ int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p) {
     memset(p, 0, sizeof *p);
     p->warp = p->warp_known = 1;
     strcpy(p->seen, "DE");
-    strcpy(p->cc, (fault == 2 && step == 1) || fault == 3 ? "RU" : "DE");
+    strcpy(p->cc, (fault == 2 && step == 1) || fault == 3 || fallback_trace ? "RU" : "DE");
     return 0;
 }
 int __wrap_s2p_wb_https(const struct wb_req *q, const struct wb_route *r, struct wb_resp *resp, char *e, size_t n) {
@@ -131,6 +136,20 @@ int wb_mq_start(const struct wb_mq_cfg *cfg, struct wb_mq **out, char *why, size
     (void)cfg; (void)out; (void)why; (void)n;
     abort(); /* the test only reconfigures an already mocked session */
 }
+/* The registration transaction is wrapped below; none of these may run. */
+int wb_ns_new(void) { abort(); }
+int wb_mq_probe(const struct wb_mq_cfg *cfg, int timeout, int *rtt, char *why, size_t n) {
+    (void)cfg; (void)timeout; (void)rtt; (void)why; (void)n;
+    abort();
+}
+int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *over, int ns, char *why, size_t n) {
+    (void)dev; (void)conf; (void)mark; (void)over; (void)ns; (void)why; (void)n;
+    abort();
+}
+int awg_scan_retarget(const char *dev, const char *conf, uint32_t mark, int ns, char *why, size_t n) {
+    (void)dev; (void)conf; (void)mark; (void)ns; (void)why; (void)n;
+    abort();
+}
 void wb_mq_stop(struct wb_mq *m) {
     (void)m;
     abort();
@@ -138,7 +157,8 @@ void wb_mq_stop(struct wb_mq *m) {
 #endif
 int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int mq,
                               const struct wb_route *rt, struct wb_reg *r, char *why, size_t n, wb_reg_guard guard,
-                              const void *owner) {
+                              const void *owner, const struct wb_reg_plan *plan) {
+    assert(plan && plan->n && plan->verify);
     assert(deadline > mono_s() && deadline <= mono_s() + 300);
     (void)etc;
     assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
@@ -191,6 +211,7 @@ static void init(void) {
     }
     strcpy(w.scan.reg_path, "./cf-scan.reg");
     struct wb_reg scan = {.priv = "different", .peer_pub = "shared", .v4 = "10.0.0.3"};
+    strcpy(scan.verified, "1");
     assert(!wb_reg_save(w.scan.reg_path, &scan));
     strcpy(job.t.rev, rev);
     strcpy(job.t.out, "cf");
@@ -379,13 +400,60 @@ static int probe_fixture(void) {
     struct probe_output out = {.shape = {.pair = {2, 1}, .i1 = "<b 0x112233>"}};
     struct wb_candidate point = {.ip = "192.0.2.75", .port = 987, .verdict = WB_ELIGIBLE, .loss = 0, .rtt = 12};
     char snapshot[20] = "";
-    assert(read(0, snapshot, sizeof snapshot) == 13 && !strcmp(snapshot, "scan snapshot"));
+    assert(read(0, snapshot, sizeof snapshot) > 0);
     assert(access("warp-ports", F_OK) < 0 && errno == ENOENT);
+    if (!strcmp(snapshot, "country miss")) {
+        out.points.filtered = 4;
+        out.points.country_miss = 1;
+        point.verdict = WB_REJECTED;
+    } else if (!strcmp(snapshot, "country reserve")) {
+        strcpy(point.ip, "192.0.2.77");
+        strcpy(point.colo, "DME");
+        point.ru_fallback = 1;
+    } else assert(!strcmp(snapshot, "scan snapshot"));
     assert(!wb_candidates_add(&out.points, &point));
     if (write(1, &out, sizeof out) == sizeof out)
         return 0;
     perror("fixture diagnostic send");
     return 1;
+}
+static void country_repair(void) {
+    struct member *m = members;
+    struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
+    strcpy(q.rev, rev);
+    strcpy(q.job, job.t.id);
+    strcpy(q.member, m->name);
+    m->ok = 0;
+    m->transport_down = 0;
+    withdraw_country_dead(m, &q);
+    assert(!withdrawn && !holds); /* ineligible is not evidence that the transport died */
+    m->transport_down = 1;
+    m->pin_since = time(NULL);
+    withdraw_country_dead(m, &q);
+    assert(!withdrawn && !holds); /* preserve an explicit pin */
+    m->pin_since = 0;
+    m->strict = 1;
+    job.t.slot = 1;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("country miss", w.snapshot) >= 0 && !fflush(w.snapshot));
+    act(WB_REPICK);
+    assert(result.error && !strcmp(result.error, WB_COUNTRY_MISS));
+    assert(withdrawn && m->country_withdrawn && !holds && !strcmp(m->country_reason, WB_COUNTRY_MISS));
+    char ep[80];
+    assert(!wb_conf_endpoint(m->conf_path, ep, sizeof ep)); /* keep the offline recovery image */
+    fclose(w.snapshot);
+    m->strict = 0;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("country reserve", w.snapshot) >= 0 && !fflush(w.snapshot));
+    fallback_trace = 1;
+    act(WB_REPICK);
+    fallback_trace = 0;
+    assert(!result.error && !withdrawn && !m->country_withdrawn && m->ok &&
+           !strcmp(m->ip, "192.0.2.77") && !strcmp(m->country_reason, WB_COUNTRY_RESERVE));
+    assert(!replacement(&w, m, 0));
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");
 }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "warp-diagnostic"))
@@ -492,6 +560,7 @@ int main(int argc, char **argv) {
            strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
     recovery_repick();
+    country_repair();
     masque_rotate();
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
          "gate and partial rotate all");

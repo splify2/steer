@@ -1182,10 +1182,10 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
 .PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
-$(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
+$(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
 warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpstate $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
@@ -1208,7 +1208,12 @@ $(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c
 	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read -o $@ $(filter %.c,$^)
 warp-registration-test: $(BUILD)/warpregistration
 	python3 -B tests/warpregistration.py $<
+	python3 -B tests/warp-registration-paths.py $<
 test: warp-registration-test
+.PHONY: warp-registration-conf-test
+warp-registration-conf-test: $(BUILD)/steerd $(BUILD)/pkhooks $(BUILD)/warpcontrol
+	python3 -B tests/warp-registration-conf.py $(BUILD)
+test: warp-registration-conf-test
 $(BUILD)/warpcandidates: tests/warpcandidates.c src/proto/warp/wbcandidate.c src/proto/warp/wbcandidate.h src/lib/jsonw.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
@@ -1217,9 +1222,9 @@ warp-candidate-test: $(BUILD)/warpcandidates
 	$<
 test: warp-candidate-test
 
-$(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+$(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbpolicy.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
 .PHONY: warp-scan-test
 warp-scan-test: $(BUILD)/warpscan
 	$<
@@ -1242,9 +1247,9 @@ $(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h s
 warp-gate-test: $(BUILD)/warpgate
 	$<
 test: warp-gate-test
-$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbregnet.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbdns.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=sendto,--wrap=recvfrom,--wrap=fopen -o $@ $(filter %.c,$^)
 .PHONY: warp-route-test
 warp-route-test: $(BUILD)/warp-route
 	$<
@@ -1261,11 +1266,11 @@ warp-transaction-test:
 	sh tests/warp-transaction.sh "$(PKG)"
 
 WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
-WARP_TXN_WRAP := wb_gate wb_gate_info wb_ping_dev awg_scan_stat wb_trace_dev if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
-$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c $(WARP_TXN_SRC) src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+WARP_TXN_WRAP := wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
-		-o $@ $(filter-out src/proto/warp/wbmain.c,$^) -pthread
+		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread
 .PHONY: warp-recovery-test
 warp-recovery-test: $(BUILD)/warp-recovery
 	@t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; cd "$$t" && "$(abspath $<)"

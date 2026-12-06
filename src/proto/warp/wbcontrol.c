@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "wbcontrol.h"
+#include "wbpolicy.h"
 #include "wbtask.h"
 #include "wbregpolicy.h"
 #include "wbbudget.h"
@@ -150,10 +151,20 @@ static int status(const struct pkj *ctx) {
         js(mq && r ? "masque" : str(awg, "impl"));
         string_field(mq ? NULL : r, "mask");
         string_field(mq ? NULL : r, "junk_profile");
+        const struct pkj *reg = pkj_get(r, "registration");
+        int verified = 0;
+        pkj_bool(pkj_get(reg, "verified"), &verified);
+        fputs(",\"registration\":{\"via\":", stdout);
+        js(str(reg, "via"));
+        string_field(reg, "api");
+        printf(",\"verified\":%s}", verified ? "true" : "false");
         fputs(",\"health\":", stdout);
         js(health);
         fputs(",\"reason\":", stdout);
         js(reason);
+        fputs(",\"reason_message\":", stdout);
+        js(reason && !strcmp(reason, WB_COUNTRY_RESERVE) ? WB_COUNTRY_RESERVE_MSG :
+           reason && !strcmp(reason, WB_COUNTRY_MISS) ? WB_COUNTRY_MISS_MSG : NULL);
         fputs(",\"endpoint\":", stdout);
         if (str(r, "ip") && num(r, "port", 0) > 0) {
             fputs("{\"ip\":", stdout);

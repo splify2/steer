@@ -1,6 +1,7 @@
 #ifndef STEER_WBPOLICY_H
 #define STEER_WBPOLICY_H
 #include "wbscan.h"
+#include <string.h>
 #include <strings.h>
 #include <stdint.h>
 
@@ -18,15 +19,32 @@ static inline int wb_cc_has(const char (*list)[3], size_t n, const char *cc) {
         if (!strcasecmp(list[i], cc)) return 1;
     return 0;
 }
-/* -1: lacks evidence; 0: a known violation; 1: eligible. Never infer the exit
- * country from the colo. A forbidden known value wins over an unknown one. */
+/* Known colo IDs from ZM; HEL is the confirmed Finnish colo. Other
+ * countries need meta evidence from the same colo, never trace loc. */
+static inline const char *wb_colo_country(const struct wb_pt *p) {
+    static const char *const ru[] = {"DME", "SVX", "LED", "KJA", "REN", "OVB", "KZN", "AER", "VVO"};
+    for (size_t i = 0; i < sizeof ru / sizeof *ru; ++i)
+        if (!strcmp(p->colo, ru[i])) return "RU";
+    if (!strcmp(p->colo, "HEL")) return "FI";
+    return p->cc;
+}
+
+/* -1: lacks evidence; 0: a known violation; 1: eligible. */
 static inline int wb_geo_verdict(const struct wb_pt *p, const char (*only)[3], size_t no, const char (*exclude)[3],
                                  size_t nx, int64_t age) {
     if (age < 0 || age >= 180) return -1;
-    if (wb_cc_has(exclude, nx, p->cc) || wb_cc_has(exclude, nx, p->seen) ||
-        (no && p->seen[0] && !wb_cc_has(only, no, p->seen)))
-        return 0;
-    if (!p->warp || (no && !p->seen[0]) || (nx && (!p->seen[0] || !p->cc[0]))) return -1;
+    const char *cc = wb_colo_country(p);
+    if (*cc && (wb_cc_has(exclude, nx, cc) || (no && !wb_cc_has(only, no, cc)))) return 0;
+    if (!p->warp || ((no || nx) && !*cc)) return -1;
     return 1;
 }
+
+/* Only a known, non-excluded exit country gets a tie-breaking advantage. */
+static inline int wb_seen_rank(const struct wb_pt *p, const char (*exclude)[3], size_t nx) {
+    return nx && *p->seen && !wb_cc_has(exclude, nx, p->seen) ? 0 : 1;
+}
+#define WB_COUNTRY_MISS "no_candidate_country"
+#define WB_COUNTRY_MISS_MSG "точки отвечают, но ни одна не проходит фильтр стран колоний"
+#define WB_COUNTRY_RESERVE "ru_colo_fallback"
+#define WB_COUNTRY_RESERVE_MSG "только российские колонии — блокировки через них не снимаются"
 #endif

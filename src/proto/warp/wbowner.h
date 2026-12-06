@@ -43,6 +43,8 @@ struct member {
     const struct wb *owner;
     unsigned long long mq_generation;
     int strict, had_device;
+    int transport_down, country_withdrawn;
+    const char *country_reason; /* under live: last country miss or active Russian reserve */
     struct {
         pthread_mutex_t mu;
         pthread_t thread;

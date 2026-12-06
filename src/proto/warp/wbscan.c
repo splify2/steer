@@ -19,10 +19,8 @@
  *   speed.cloudflare.com/meta — город и страна колонии (не обязательно: не ответил — без них).
  * Хороших точек набирается s->want, дальше подбор не идёт.
  *
- * СТРАНЫ (решение владельца: выбор и исключение опцией, в том числе российской — она нужна
- * ReCheck). Страна точки — та, что видят сайты (loc trace), а исключение действует и по стране
- * колонии: выход через российскую колонию заблокированного не открывает, даже если адрес числится
- * зарубежным. Без countries и exclude_countries — любые страны (решение владельца 2026-10-13). */
+ * СТРАНЫ: фильтр по колонии. Trace loc — только для ничьих по качеству;
+ * дополнительные круги случайных адресов — если весь рабочий WARP отсеян. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -48,6 +46,7 @@
 #include "wbcandidate.h"
 
 #define WB_RAND 10
+#define WB_EXTRA_ROUNDS 3
 #define WB_PAR 16
 #define WB_PRE_WAIT_MS 6000
 #define WB_EXT_WAIT_MS 3000
@@ -72,15 +71,6 @@ static const unsigned PORTS_EXT[] = {
     988, 1002, 1010, 1014, 1018, 1070, 1074, 1180, 1387, 1843, 2371, 2506, 3138, 3476, 3581,
     3854, 4177, 4198, 4233, 5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
 };
-
-/* Российские колонии (ST_RU_COLOS апстрима). */
-static const char *const RU_COLOS[] = { "DME", "SVX", "LED", "KJA", "REN", "OVB", "KZN", "AER", "VVO" };
-
-int wb_colo_is_ru(const char *colo) {
-    for (size_t i = 0; i < sizeof(RU_COLOS) / sizeof(RU_COLOS[0]); i++)
-        if (!strcmp(colo, RU_COLOS[i])) return 1;
-    return 0;
-}
 
 static unsigned rnd(unsigned n) {
     unsigned v = 0;
@@ -110,8 +100,8 @@ static int scan_left(const struct wb_scan *s) {
 
 static int judge_left(const struct wb_scan *s, int max) {
     if (s->stop && *s->stop) return 0;
-    if (!s->deadline_ms) return max;
-    int64_t left = s->deadline_ms - mono_ms();
+    int64_t end = until(s->deadline_ms ? s->deadline_ms : INT64_MAX, s->quick ? 0 : s->attempt_ms);
+    int64_t left = end - mono_ms();
     return left <= 0 ? 0 : left < max ? (int)left : max;
 }
 
@@ -291,14 +281,12 @@ static int trace_via(const struct wb_route *rt, struct wb_pt *p, int timeout) {
         struct exit_sample sample;
         if (!exit_parse(r.body,&sample)) memcpy(p->exit_ip,sample.ip,sizeof sample.ip);
         trace_field(r.body, "colo", p->colo, sizeof(p->colo));
+        if (strlen(p->colo) != 3 || strspn(p->colo, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 3) p->colo[0] = 0;
         trace_field(r.body, "loc", p->seen, sizeof(p->seen));
         wb_cc_normalize(p->seen);
         trace_field(r.body, "warp", w, sizeof(w));
         p->warp = !strcmp(w, "on") || !strcmp(w, "plus");
         p->warp_known = p->warp || !strcmp(w, "off");
-        /* Candidate scoring needs a colo. A live trace still supplies independent
-         * evidence about the exit country if the colo is missing. */
-        ok = rt || p->colo[0];
     }
     wb_resp_free(&r);
     return ok ? 0 : -1;
@@ -326,29 +314,17 @@ static void meta_via(const struct wb_route *rt, const char *addr, struct wb_pt *
     wb_resp_free(&r);
 }
 
+static void colo_country(struct wb_pt *p) {
+    const char *cc = wb_colo_country(p);
+    if (cc != p->cc) strcpy(p->cc, cc);
+}
+
 int wb_trace_dev(const char *dev, struct wb_pt *p) {
     struct wb_route rt = {.dev = dev};
     if (!dev || !*dev || trace_via(&rt, p, 8000)) return -1;
-    meta_via(&rt, NULL, p, 8000);
+    if (*p->colo) meta_via(&rt, NULL, p, 8000);
+    colo_country(p);
     return 0;
-}
-
-static int cc_in(const char *c, const char (*l)[3], size_t n) {
-    for (size_t i = 0; c[0] && i < n; i++) if (!strcasecmp(c, l[i])) return 1;
-    return 0;
-}
-
-/* Проходит ли точка фильтр стран. */
-static int country_ok(const struct wb_scan *s, const struct wb_pt *p) {
-    const char *own = p->seen[0] ? p->seen : p->cc;
-    int ru_colo = wb_colo_is_ru(p->colo);
-    if (cc_in(p->seen, s->xcc, s->xcc_n) || cc_in(p->cc, s->xcc, s->xcc_n)) return 0;
-    if (ru_colo && cc_in("RU", s->xcc, s->xcc_n)) return 0;
-    if (s->cc_n) {
-        if (cc_in(own, s->cc, s->cc_n)) return 1;
-        return ru_colo && cc_in("RU", s->cc, s->cc_n);
-    }
-    return 1;
 }
 
 static int busy_colo(const struct wb_scan *s, const char *colo) {
@@ -391,6 +367,39 @@ static int link_try(struct wb_scan *s, const char *dev, const char *ip, unsigned
     return !answered;
 }
 
+/* A registration proof lives in a disposable namespace and never uses an
+ * existing device/cached handshake. Check transport only, not country policy. */
+int wb_scan_reg_proof(struct wb_scan *s, const char *endpoint, unsigned port) {
+    char ips[6][16];
+    unsigned ports[6];
+    int ok[6] = {0};
+    size_t n = 0;
+    struct in_addr addr;
+    if (endpoint && port && inet_pton(AF_INET, endpoint, &addr) == 1) {
+        snprintf(ips[n], sizeof ips[n], "%s", endpoint);
+        ports[n++] = port;
+    }
+    static const char *const hosts[] = {"162.159.192.1", "188.114.96.1", "162.159.193.1", "162.159.192.1", "188.114.96.1"};
+    static const unsigned probe_ports[] = {2408, 2408, 4500, 500, 443};
+    for (size_t j = 0; j < sizeof probe_ports / sizeof *probe_ports; j++) {
+        if (n && !strcmp(ips[0], hosts[j]) && ports[0] == probe_ports[j]) continue;
+        strcpy(ips[n], hosts[j]);
+        ports[n++] = probe_ports[j];
+    }
+    /* Give the actual endpoint first use of the candidate identity. */
+    size_t first = endpoint && n && !strcmp(ips[0], endpoint) && ports[0] == port;
+    int local = 1;
+    if (first && scan_left(s) && !prescreen(s, ips, ports, 1, ok, 3000, "проверка ключа")) {
+        if (ok[0]) return 0;
+        local = 0;
+    }
+    if (scan_left(s) && !prescreen(s, ips + first, ports + first, n - first, ok + first, 4500, "проверка ключа")) {
+        for (size_t j = first; j < n; j++) if (ok[j]) return 0;
+        local = 0;
+    }
+    return local ? -1 : 1;
+}
+
 static void out_add(struct wb_scan *s, const struct wb_pt *p) {
     if (s->out_n == s->out_cap) {
         size_t nc = s->out_cap ? s->out_cap * 2 : 8;
@@ -406,7 +415,8 @@ static int pt_cmp(const void *a, const void *b) {
     const struct wb_pt *x = a, *y = b;
     if (x->cls != y->cls) return x->cls - y->cls;
     if (x->loss != y->loss) return x->loss - y->loss;
-    return x->rtt - y->rtt;
+    if (x->rtt != y->rtt) return x->rtt - y->rtt;
+    return x->seen_rank - y->seen_rank;
 }
 
 /* ---- подбор --------------------------------------------------------------------------------- */
@@ -426,7 +436,7 @@ static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
         if (pr == 0 && pg.got && !pg.torn) {
             int left = judge_left(s, 8000);
             if (left) tr = trace_via(NULL, p, left);
-            if (tr == 0 && (left = judge_left(s, 8000))) {
+            if (tr == 0 && *p->colo && (left = judge_left(s, 8000))) {
                 struct wb_route inner = {.dev = dev};
                 meta_via(&inner, NULL, p, left);
             }
@@ -437,6 +447,7 @@ static int judge(struct wb_scan *s, const char *dev, struct wb_pt *p) {
     p->loss = pg.loss;
     p->rtt = pg.rtt;
     if (pg.torn) return J_TORN;
+    colo_country(p);
     return tr != 0 ? J_NOTLS : J_OK;
 }
 
@@ -461,80 +472,72 @@ static void judge_also(struct wb_scan *s, const char *dev, int *up) {
             j == J_SILENT ? "туннель молчит" : j == J_TORN ? "трафик обрывается" : "HTTPS через туннель не идёт");
 }
 
-int wb_scan_run(struct wb_scan *s) {
-    s->out_n = 0;
-    s->torn = s->rufilt = s->no_device = 0;
-    s->why[0] = '\0';
-    if (!s->want) s->want = 3;
-    /* Кандидаты: «.1» каждого пула и случайные. */
-    size_t cmax = POOLS_N + WB_RAND, cn = 0;
-    char (*cand)[16] = calloc(cmax, sizeof(*cand));
-    unsigned *cport = calloc(cmax, sizeof(*cport));
-    int *alive = calloc(cmax, sizeof(*alive));
-    if (!cand || !cport || !alive) { free(cand); free(cport); free(alive); snprintf(s->why, sizeof(s->why), "нет памяти"); return -1; }
-    size_t base = s->quick ? 4 : POOLS_N, extra = s->quick ? 2 : WB_RAND;
-    for (size_t i = 0; i < base; i++) snprintf(cand[cn++], 16, "%s1", POOLS[i]);
-    for (size_t i = 0; i < extra; i++) {
-        char ip[16];
-        snprintf(ip, sizeof(ip), "%s%u", POOLS[rnd(POOLS_N)], 2 + rnd(253));
-        int dup = 0;
-        for (size_t k = 0; k < cn; k++) if (!strcmp(cand[k], ip)) dup = 1;
-        if (!dup) memcpy(cand[cn++], ip, 16);
-    }
-    unsigned ports[WB_PORTS_MAX];
-    int cached;
-    size_t pn = ports_find(s, ports, &cached);
-    int rc = -1;
-    if (!pn) {
-        snprintf(s->why, sizeof(s->why), "ни один порт WARP не ответил — ни основные, ни запасные");
-        goto out;
-    }
-    /* У каждого туннеля группы свой первый порт: одна заблокированная пара адрес:порт не кладёт всех. */
-    unsigned p0 = ports[s->rot % pn];
-    /* Разведка разом: ответившие — вперёд. */
-    if (scan_left(s)) {
-        size_t m = 0;
-        char (*ips)[16] = calloc(cn, sizeof(*ips));
-        size_t *idx = calloc(cn, sizeof(*idx));
-        if (ips && idx) {
-            for (size_t i = 0; i < cn; i++) {
-                if (busy_ip(s, cand[i]) || (s->also_ip && !strcmp(cand[i], s->also_ip))) continue;
-                memcpy(ips[m], cand[i], 16);
-                cport[m] = p0;
-                idx[m++] = i;
-            }
-            int *okv = calloc(m ? m : 1, sizeof(*okv));
-            if (okv && m && prescreen(s, ips, cport, m, okv, s->quick ? 1000 : WB_PRE_WAIT_MS, "точка") == 0) {
-                size_t na = 0;
-                for (size_t k = 0; k < m; k++) if (okv[k]) { alive[idx[k]] = 1; na++; }
-                LOG("рукопожатие разом: ответили %zu из %zu точек (порт %u)\n", na, m, p0);
-                if (!na) LOG("разведка разом не нашла точек WARP — проверяю по одной\n");
-            }
-            free(okv);
-        }
-        free(ips);
-        free(idx);
-    }
-    /* Порядок приговора: ответившие, затем остальные. */
-    size_t order_n = 0;
-    size_t *order = calloc(cn, sizeof(*order));
-    if (!order) goto out;
-    for (int pass = 1; pass >= 0; pass--)
-        for (size_t i = 0; i < cn; i++) if (alive[i] == pass) order[order_n++] = i;
+enum { WB_ROUND_MAX = POOLS_N + WB_RAND, WB_CAND_MAX = POOLS_N + (1 + WB_EXTRA_ROUNDS) * WB_RAND };
+struct wb_batch {
+    size_t good, eligible, working, russian, reserve;
+    int altleft, stop;
+};
 
-    char dev[16];snprintf(dev,sizeof dev,"wv%06x",(unsigned)getpid()&0xffffff);
+/* Pick a fresh address for each draw, even if the RNG repeats. */
+static void random_point(char (*cand)[16], size_t n) {
+    unsigned v = rnd(POOLS_N * 253);
+    for (;;) {
+        snprintf(cand[n], 16, "%s%u", POOLS[v / 253], 2 + v % 253);
+        size_t k = 0;
+        while (k < n && strcmp(cand[k], cand[n])) k++;
+        if (k == n) return;
+        v = (v + 1) % (POOLS_N * 253);
+    }
+}
+
+struct round_stat {
+    char colo[4], cc[3], seen[3];
+    unsigned n;
+};
+static void round_record(struct round_stat *stats, size_t *n, const struct wb_pt *p) {
+    for (size_t i = 0; i < *n; i++)
+        if (!strcmp(stats[i].colo, p->colo) && !strcmp(stats[i].cc, p->cc) && !strcmp(stats[i].seen, p->seen)) {
+            stats[i].n++;
+            return;
+        }
+    struct round_stat *slot = &stats[(*n)++];
+    strcpy(slot->colo, p->colo);
+    strcpy(slot->cc, p->cc);
+    strcpy(slot->seen, p->seen);
+    slot->n = 1;
+}
+
+static void scan_round(struct wb_scan *s, struct wb_batch *batch, char (*cand)[16], size_t cn,
+                       const unsigned *ports, size_t pn, unsigned round) {
+    unsigned p0 = ports[s->rot % pn], pt[WB_ROUND_MAX];
+    int ok[WB_ROUND_MAX] = {0};
+    char ips[WB_ROUND_MAX][16];
+    size_t m = 0;
+    for (size_t i = 0; i < cn; i++) {
+        if (busy_ip(s, cand[i]) || (s->also_ip && !strcmp(cand[i], s->also_ip))) continue;
+        memcpy(ips[m], cand[i], 16);
+        pt[m++] = p0;
+    }
+    if (m && !prescreen(s, ips, pt, m, ok, s->quick ? 1000 : WB_PRE_WAIT_MS, "точка")) {
+        size_t na = 0;
+        for (size_t k = 0; k < m; k++) na += ok[k] != 0;
+        LOG("рукопожатие разом: ответили %zu из %zu точек (порт %u)\n", na, m, p0);
+        if (!na) LOG("разведка разом не нашла точек WARP — проверяю по одной\n");
+    }
+    size_t order[WB_ROUND_MAX], order_n = 0;
+    for (int pass = 1; pass >= 0; pass--)
+        for (size_t i = 0; i < m; i++) if (ok[i] == pass) order[order_n++] = i;
+
+    char dev[16];
+    snprintf(dev, sizeof dev, "wv%06x", (unsigned)getpid() & 0xffffff);
     int up = 0;
-    if (s->also_ip && s->also_ip[0] && scan_left(s)) judge_also(s, dev, &up);
-    size_t good = 0;
-    int altleft = 2;
-    /* Хватит, когда набралось want хороших — или want + 2 годных любого класса: если все колонии
-     * заняты соседями (у машины разработки все точки — HEL), хорошей не будет ни одной, и без этого
-     * предела подбор перебирал бы всех кандидатов до последнего. Не ответившие разведке пробуются,
-     * только пока годных меньше want: каждая такая — до трёх рукопожатий по WB_HS_WAIT_MS. */
-    for (size_t oi = 0; oi < order_n && good < s->want && s->out_n < s->want + 2 && scan_left(s); oi++) {
-        const char *ip = cand[order[oi]];
-        if (busy_ip(s, ip) || (s->also_ip && !strcmp(ip, s->also_ip))) continue;
-        if (!alive[order[oi]] && s->out_n >= s->want) break;
+    if (round == 1 && s->also_ip && *s->also_ip && scan_left(s)) judge_also(s, dev, &up);
+    struct round_stat stats[WB_ROUND_MAX];
+    size_t ns = 0;
+    int filtered = s->rufilt;
+    for (size_t oi = 0; oi < order_n && batch->good < s->want && batch->eligible < s->want + 2 && scan_left(s); oi++) {
+        const char *ip = ips[order[oi]];
+        if (!ok[order[oi]] && batch->eligible >= s->want) break;
         struct wb_pt p;
         memset(&p, 0, sizeof(p));
         snprintf(p.ip, sizeof(p.ip), "%s", ip);
@@ -542,12 +545,13 @@ int wb_scan_run(struct wb_scan *s) {
         int lr = link_try(s, dev, ip, p0, &up, "точка");
         if (lr < 0) {
             if (!up) s->no_device = 1;
+            batch->stop = 1;
             break;
         }
         if (lr > 0) {
             unsigned alt = 0;
-            if (altleft > 0 && pn > 1) {
-                altleft--;
+            if (batch->altleft > 0 && pn > 1) {
+                batch->altleft--;
                 for (size_t k = 0; k < pn && !alt && scan_left(s); k++)
                     if (ports[k] != p0 && link_try(s, dev, ip, ports[k], &up, "точка") == 0) alt = ports[k];
             }
@@ -555,12 +559,13 @@ int wb_scan_run(struct wb_scan *s) {
             LOG("%s:%u — рукопожатия нет, через порт %u есть\n", ip, p0, alt);
             p.port = alt;
         }
+        if (judge_left(s, 3800) < 3800) break;
         int j = judge(s, dev, &p);
         if (j == J_SILENT) { if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE); LOG("%s:%u — туннель молчит\n", ip, p.port); continue; }
         if (j == J_TORN) {
             s->torn++;if(s->diagnostic)s->diagnostic(s->arg,&p,WB_UNREACHABLE);
             LOG("%s:%u — трафик пошёл и оборвался: так DPI рвёт туннель\n", ip, p.port);
-            if (s->torn >= WB_TORN_GIVEUP && !s->out_n) break;
+            if (s->torn >= WB_TORN_GIVEUP && !batch->eligible && !s->rufilt) { batch->stop = 1; break; }
             continue;
         }
         if (j == J_NOTLS) {
@@ -568,7 +573,6 @@ int wb_scan_run(struct wb_scan *s) {
             snprintf(p.colo, sizeof(p.colo), "?");
             LOG("%s:%u — пинг идёт (%d мс), HTTPS через туннель — нет\n", ip, p.port, p.rtt);
             if (s->diagnostic) s->diagnostic(s->arg, &p, WB_BAD_HTTPS);
-            out_add(s, &p);
             continue;
         }
         LOG("%s:%u — потери %d%%, %d мс, колония %s%s%s%s, сайты видят %s%s\n", ip, p.port, p.loss, p.rtt,
@@ -579,28 +583,89 @@ int wb_scan_run(struct wb_scan *s) {
                 s->diagnostic(s->arg, &p, WB_BAD_HTTPS);
             continue;
         }
-        if (!country_ok(s, &p)) { s->rufilt++; if(s->diagnostic)s->diagnostic(s->arg,&p,WB_REJECTED); continue; }
-        p.cls = busy_colo(s, p.colo) ? WB_SAME : WB_GOOD;
+        round_record(stats, &ns, &p);
+        batch->working++;
+        int ru = !strcmp(p.cc, "RU");
+        batch->russian += ru;
+        p.seen_rank = wb_seen_rank(&p, s->xcc, s->xcc_n);
+        int verdict = wb_geo_verdict(&p, s->cc, s->cc_n, s->xcc, s->xcc_n, 0);
+        if (verdict != 1) {
+            s->rufilt++;
+            if (s->diagnostic) s->diagnostic(s->arg, &p, verdict ? WB_UNKNOWN : WB_REJECTED);
+            if (ru && s->allow_ru_fallback && !s->cc_n && wb_cc_has(s->xcc, s->xcc_n, "RU") &&
+                !batch->eligible) {
+                p.cls = WB_RU_FALLBACK;
+                if (batch->reserve < s->want + 2) {
+                    out_add(s, &p);
+                    batch->reserve++;
+                } else if (s->out_n) {
+                    size_t worst = 0;
+                    for (size_t k = 1; k < s->out_n; k++)
+                        if (pt_cmp(&s->out[k], &s->out[worst]) > 0) worst = k;
+                    if (pt_cmp(&p, &s->out[worst]) < 0) s->out[worst] = p;
+                }
+            }
+            continue;
+        }
+        if (!batch->eligible) s->out_n = 0; /* discard the last resort as soon as a point passes */
+        p.cls = !*p.colo || busy_colo(s, p.colo) ? WB_SAME : WB_GOOD;
         out_add(s, &p);
-        if (p.cls == WB_GOOD) good++;
+        batch->eligible++;
+        if (p.cls == WB_GOOD) batch->good++;
     }
     if (up) awg_scan_down(dev, s->ns);
-    free(order);
+    char dist[WB_ROUND_MAX * 24 + 1] = "";
+    size_t len = 0;
+    for (size_t i = 0; i < ns; i++)
+        len += snprintf(dist + len, sizeof dist - len, " %s/%s/%s=%u", *stats[i].colo ? stats[i].colo : "?",
+                        *stats[i].cc ? stats[i].cc : "?", *stats[i].seen ? stats[i].seen : "?", stats[i].n);
+    LOG("круг %u, колония/страна колонии/seen:%s; фильтр стран: %d\n", round, ns ? dist : " —", s->rufilt - filtered);
+}
+
+int wb_scan_run(struct wb_scan *s) {
+    s->out_n = 0;
+    s->torn = s->rufilt = s->no_device = s->also_ok = 0;
+    s->why[0] = 0;
+    if (!s->want) s->want = 3;
+    unsigned ports[WB_PORTS_MAX];
+    int cached;
+    size_t pn = ports_find(s, ports, &cached);
+    if (!pn) {
+        snprintf(s->why, sizeof(s->why), "ни один порт WARP не ответил — ни основные, ни запасные");
+        return -1;
+    }
+    char cand[WB_CAND_MAX][16];
+    size_t n = 0;
+    struct wb_batch batch = {.altleft = 2};
+    for (unsigned r = 0; r <= WB_EXTRA_ROUNDS && scan_left(s); r++) {
+        size_t first = n;
+        if (!r)
+            for (size_t i = 0; i < (s->quick ? 4 : POOLS_N); i++) snprintf(cand[n++], 16, "%s1", POOLS[i]);
+        for (size_t i = 0; i < (s->quick && !r ? 2 : WB_RAND); i++, n++) random_point(cand, n);
+        scan_round(s, &batch, cand + first, n - first, ports, pn, r + 1);
+        if (batch.stop || batch.eligible || !s->rufilt) break;
+        /* A working profile does not need mask retries just because its colos
+         * failed the filter. Use the remaining global budget on fresh addresses. */
+        s->attempt_ms = s->deadline_ms;
+        if (judge_left(s, 3800) < 3800) break;
+    }
+    if ((s->stop && *s->stop) || (!batch.eligible && batch.working != batch.russian)) s->out_n = 0;
     if (s->out_n) {
         qsort(s->out, s->out_n, sizeof(*s->out), pt_cmp);
-        if (!cached && s->out[0].cls <= WB_SAME) ports_save(s, ports, pn);
-        rc = 0;
-    } else if (s->torn)
+        if (!cached) ports_save(s, ports, pn);
+        if (s->out[0].cls == WB_RU_FALLBACK) {
+            snprintf(s->why, sizeof s->why, "%s", WB_COUNTRY_RESERVE_MSG);
+            LOG("%s\n", s->why);
+        }
+        return 0;
+    }
+    if (s->rufilt)
+        snprintf(s->why, sizeof(s->why), WB_COUNTRY_MISS_MSG " (отсеяно %d)", s->rufilt);
+    else if (s->torn)
         snprintf(s->why, sizeof(s->why), "через все ответившие точки (%d) DPI обрывает туннель — нужна другая маска", s->torn);
-    else if (s->rufilt)
-        snprintf(s->why, sizeof(s->why), "точки отвечают, но ни одна не проходит фильтр стран (отсеяно %d)", s->rufilt);
     else
-        snprintf(s->why, sizeof(s->why), "ни одна точка не ответила рукопожатием");
-out:
-    free(cand);
-    free(cport);
-    free(alive);
-    return rc;
+        snprintf(s->why, sizeof(s->why), "ни одна точка WARP не подтвердила рукопожатие и HTTPS");
+    return -1;
 }
 
 int wb_scan_profiles(struct wb_scan *s, struct wb_shape *shape) {
@@ -632,18 +697,18 @@ int wb_scan_profiles(struct wb_scan *s, struct wb_shape *shape) {
         int rc = wb_scan_run(s);
         torn += s->torn;
         filtered += s->rufilt;
-        if (!rc && s->out[0].cls <= WB_SAME) {
+        if (!rc) {
             s->torn = torn;
             s->rufilt = filtered;
             return 0;
         }
         LOG("подбор: %s\n", s->why[0] ? s->why : "HTTPS через WARP не подтверждён");
-        if (s->no_device || (s->rufilt && !s->torn)) break;
+        if (s->no_device || s->rufilt) break;
     }
     s->torn = torn;
     s->rufilt = filtered;
     s->out_n = 0;
-    if (mono_ms() >= s->deadline_ms)
+    if (!filtered && mono_ms() >= s->deadline_ms)
         snprintf(s->why, sizeof s->why, "истёк бюджет подбора WARP");
     else if (!s->why[0])
         snprintf(s->why, sizeof s->why, "нет подходящей точки WARP");

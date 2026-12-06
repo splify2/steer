@@ -161,7 +161,7 @@ static const char *path_gate(struct member *m);
 static const char *reg_error(const char *s) {
     static const char *const known[] = {
         "io_error", "rate_limited", "enrollment_failed", "register_outcome_unknown", "registration_failed",
-        "busy",     "job_deadline"};
+        "busy", "job_deadline", "key_not_accepted", "verification_unavailable"};
     size_t n = strcspn(s, ":");
     for (size_t i = 0; i < sizeof known / sizeof *known; i++)
         if (strlen(known[i]) == n && !strncmp(known[i], s, n))
@@ -169,13 +169,14 @@ static const char *reg_error(const char *s) {
     return "registration_failed";
 }
 static int identity_free(const void *, const char *, const struct wb_reg *);
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate,
+                            const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn);
 static int member_reg(struct member *m) {
     char why[256] = "";
     if (time(NULL) < m->reg_retry) return -1;
     if ((m->sock_req || m->over[0]) && (!m->sock_mark || !m->probe_safe))
         return -1;
     struct wb_reg r;
-    struct wb_route rt={.mark=m->sock_mark};
     /* Bootstrap only. Never convert/enroll an existing active device in place. */
     int cached = !wb_reg_load(m->reg_path, &r);
     int convert = cached && (m->owner->mq ? !wb_reg_has_masque(&r) : !!r.mq_priv[0]);
@@ -188,13 +189,12 @@ static int member_reg(struct member *m) {
     if (!cached || convert) {
         struct stat st;
         if ((!cached && (!lstat(m->reg_path, &st) || errno != ENOENT)) || m->pin_since ||
-            (m->reg_error = path_gate(m))) {
+            ((m->sock_req || m->over[0]) && (m->reg_error = path_gate(m)))) {
             wb_reg_wipe(&r);
             return -1;
         }
     }
-    if (wb_provision_until(0, plat()->etc_dir, m->reg_path, NULL, m->owner->mq, &rt, &r, why, sizeof why,
-                           m == &m->owner->scan ? identity_free : NULL, m->owner)) {
+    if (provision_member(m, 0, m->reg_path, NULL, m->ip, m->port, m->pair, &r, why, sizeof why)) {
         m->reg_error = reg_error(why);
         snprintf(m->reg_reason, sizeof m->reg_reason, "%s", why);
         LOG("%s: %s\n",m->name,why);
@@ -204,7 +204,6 @@ static int member_reg(struct member *m) {
     m->reg = r;
     wb_reg_wipe(&r);
     m->have_reg = 1;
-    LOG("%s: зарегистрировано (%s)\n", m->name, m->reg.api);
     return 0;
 }
 
@@ -307,6 +306,7 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     }
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
+    m->country_reason = p->cls == WB_RU_FALLBACK ? WB_COUNTRY_RESERVE : NULL;
     m->pair = shape ? shape->pair : (struct wb_pair){-1, -1};
     m->observed_at = 0;
     m->generation++;
@@ -368,6 +368,7 @@ static int scan_profile(struct wb *w, const struct member *path) {
     if ((path->over[0] || path->sock_req) && (!path->sock_mark || !path->probe_safe))
         return -1;
     struct member *probe = &w->scan;
+    probe->pair = path->pair;
     snprintf(probe->over, sizeof probe->over, "%s", path->over);
     probe->probe_safe = path->probe_safe;
     probe->sock_req = path->sock_req;
@@ -380,7 +381,7 @@ static int scan_profile(struct wb *w, const struct member *path) {
     wb_reg_wipe(&disk);
     int cached = !wb_reg_load(probe->reg_path, &disk);
     safe = safe && identity_free(w, probe->reg_path, &disk);
-    int ready = cached && (w->mq ? wb_reg_has_masque(&disk) : !disk.mq_priv[0]);
+    int ready = cached && !strcmp(disk.verified, "1") && (w->mq ? wb_reg_has_masque(&disk) : !disk.mq_priv[0]);
     if (safe && ready) probe->reg=disk;
     wb_reg_wipe(&disk);
     probe->have_reg=safe && ready;
@@ -443,9 +444,12 @@ static int assign(struct wb *w, const int *need) {
         s.busy_ip = (const char (*)[16])bi;
         s.busy_ip_n = bin;
         s.want = nn + 1;
+        s.allow_ru_fallback = !path->strict;
         for (size_t i = 0; i < w->n; i++) if (need[i]) { s.rot = (unsigned)i; break; }
         if (wb_scan_profiles(&s, &shape) != 0) {
             LOG("подбор: %s\n", s.why);
+            for (size_t i = 0; i < w->n; i++)
+                if (need[i]) w->m[i].country_reason = s.rufilt ? WB_COUNTRY_MISS : NULL;
             evline_emit("down", "why", EVLINE_STR, s.why, (const char *)NULL);
             goto end;
         }
@@ -456,7 +460,7 @@ static int assign(struct wb *w, const int *need) {
             for (size_t i = 0; i < w->n; i++) {
                 if (!need[i] || w->m[i].ip[0]) continue;
                 for (size_t k = 0; k < s.out_n; k++) {
-                    if (used[k] || s.out[k].cls > WB_SAME) continue;
+                    if (used[k]) continue;
                     int clash = 0;
                     for (size_t j = 0; j < w->n && !pass; j++)
                         if (j != i && w->m[j].ip[0] && !strcmp(w->m[j].colo, s.out[k].colo)) clash = 1;
@@ -521,6 +525,8 @@ static int member_alive(struct member *m) {
         m->observed_at = time(NULL);
         const struct wb *w = m->owner;
         m->verdict = wb_geo_verdict(&p, w->cc, w->cc_n, w->xcc, w->xcc_n, 0);
+        if (m->verdict == 1 && m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_RESERVE))
+            m->country_reason = NULL;
         if (p.colo[0]) snprintf(m->colo, sizeof(m->colo), "%s", p.colo);
         if (p.seen[0]) snprintf(m->seen, sizeof(m->seen), "%s", p.seen);
         return 1;
@@ -554,6 +560,103 @@ static int mq_config(const struct wb_reg *reg, const struct member *m, struct wb
     snprintf(c->v6, sizeof(c->v6), "%s", reg->v6);
     c->mark = m->sock_mark;
     return 0;
+}
+
+struct reg_probe {
+    const struct member *m;
+    const char *ip, *dir;
+    unsigned port;
+    int mq, obfs;
+    struct wb_pair pair;
+};
+
+static int reg_verify(void *arg, const struct wb_reg *r, int64_t end) {
+    const struct reg_probe *p = arg;
+    const struct member *m = p->m;
+    if (g_stop) return -1;
+    if (p->mq) {
+        struct wb_mq_cfg c;
+        if (mq_config(r, m, &c)) return 1;
+        c.dev[0] = 0;
+        int rc = 1;
+        for (size_t i = 0; i < 4 && !g_stop; i++) {
+            const char *ep = i == 0 ? p->ip : i < 3 ? r->mq_ep4 : m->sock_req ? "" : r->mq_ep6;
+            if (!ep || !*ep) continue;
+            unsigned char bin[16];
+            if (inet_pton(strchr(ep, ':') ? AF_INET6 : AF_INET, ep, bin) != 1) continue;
+            c.port = i == 0 ? p->port : i == 2 ? 8443 : 443;
+            if (!c.port || (i != 0 && p->ip && !strcmp(ep, p->ip) && c.port == p->port)) continue;
+            snprintf(c.ep, sizeof c.ep, "%s", ep);
+            struct timespec t;
+            if (clock_gettime(CLOCK_BOOTTIME, &t)) { rc = -1; break; }
+            int64_t left = end - ((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
+            if (left <= 0) break;
+            char detail[160] = "";
+            int rtt;
+            if (!wb_mq_probe(&c, left < 3500 ? (int)left : 3500, &rtt, detail, sizeof detail)) { rc = 0; break; }
+        }
+        explicit_bzero(&c, sizeof c);
+        return rc;
+    }
+    int ns = wb_ns_new();
+    if (ns < 0) return -1;
+    struct wb_shape shape;
+    struct wb_scan sc = {.fwmark = m ? m->sock_mark : 0, .ns = ns,
+                         .over = m && *m->over ? m->over : NULL, .reg = r,
+                         .dir = p->dir, .deadline_ms = end, .stop = &g_stop};
+    if (p->obfs) {
+        shape.pair = wb_pair_valid(p->pair) ? p->pair : (struct wb_pair){0, 0};
+        const char *name;
+        if (!wb_mask(shape.pair.mask, shape.i1, sizeof shape.i1, &name)) { close(ns); return -1; }
+        sc.shape = &shape;
+    }
+    int rc = wb_scan_reg_proof(&sc, p->ip, p->port);
+    close(ns);
+    return rc;
+}
+
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate,
+                            const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn) {
+    const struct wb *w = m->owner;
+    const struct pkj *cfg = w->po ? w->po->output : NULL;
+    const struct pkj *paths = pkj_get(cfg, "registration_paths");
+    struct wb_reg_path *list = calloc(pkj_len(paths) + 2, sizeof *list);
+    if (!list) { snprintf(why, wn, "io_error"); return -1; }
+    long mark = 0;
+    pkj_long(pkj_get(cfg, "registration_direct_mark"), &mark);
+    struct wb_reg_path direct = {.name = "direct", .mark = (uint32_t)mark};
+    size_t n = 1;
+    list[0] = direct;
+    for (size_t i = 0; i < pkj_len(paths); i++) {
+        const struct pkj *row = pkj_at(paths, i);
+        const char *name = pkj_str(pkj_get(row, "name"));
+        long table, queue;
+        if (!wb_reg_via_valid(name) || !strcmp(name, "direct") || pkj_long(pkj_get(row, "mark"), &mark) || mark <= 0 ||
+            pkj_long(pkj_get(row, "table"), &table) || table < 0 || table > INT_MAX ||
+            pkj_long(pkj_get(row, "queue"), &queue) || queue < 0 || queue > 65536 || ((table == 0) == (queue == 0))) continue;
+        struct wb_reg_path p = {.mark = (uint32_t)mark, .table = (int)table, .queue = (int)queue};
+        strcpy(p.name, name);
+        if (!strcmp(name, m->over)) {
+            memmove(&list[1], &list[0], n * sizeof *list);
+            list[0] = p;
+        } else list[n] = p;
+        n++;
+    }
+    /* Compatibility with helper configs that predate the route list. */
+    if (!paths && *m->over && m->probe_safe && m->sock_mark) {
+        list[1] = direct;
+        list[0] = (struct wb_reg_path){.mark = m->sock_mark};
+        strcpy(list[0].name, m->over);
+        n++;
+    }
+    struct reg_probe probe = {.m = m, .ip = ip, .port = port, .dir = w->st, .obfs = w->obfs,
+                              .mq = w->mq, .pair = pair};
+    struct wb_reg_plan plan = {.paths = list, .n = n, .verify_cached = m == &w->scan || (!rotate && !m->ip[0]),
+                               .verify = reg_verify, .arg = &probe};
+    struct wb_route rt = {.mark = m->sock_mark};
+    int rc = wb_provision_until(deadline, plat()->etc_dir, path, rotate, w->mq, &rt, r, why, wn, identity_free, w, &plan);
+    free(list);
+    return rc;
 }
 
 static int mq_cfg(const struct wb *w, const struct member *m, struct wb_mq_cfg *c) {
@@ -796,9 +899,14 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
 /* Вызывается с live; fix хранится отдельно и может меняться даже во время подбора. */
 static int write_live_json(FILE *f, struct wb *w, size_t i) {
     struct member *m = w->m + i;
-    if (m->ip[0]) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
-    if (w->obfs && m->ip[0] && wb_pair_valid(m->pair))
+    if (m->ip[0] && !m->country_withdrawn) { fputs(",\"ip\":", f); jsonw_str(f, m->ip); fprintf(f, ",\"port\":%u", m->port); }
+    if (w->obfs && m->ip[0] && !m->country_withdrawn && wb_pair_valid(m->pair))
         fprintf(f, ",\"mask\":\"%s\",\"junk_profile\":\"%s\"", wb_mask_name(m->pair.mask), wb_junk_name(m->pair.junk));
+    const char *via = m->have_reg && wb_reg_via_valid(m->reg.via) ? m->reg.via : NULL;
+    const char *api = m->have_reg ? wb_reg_api_host(m->reg.api) : NULL;
+    fputs(",\"registration\":{\"via\":", f); nullable_str(f, via);
+    fputs(",\"api\":", f); nullable_str(f, api);
+    fprintf(f, ",\"verified\":%s}", m->have_reg && !strcmp(m->reg.verified, "1") ? "true" : "false");
     if (m->pin_since)
         fprintf(f, ",\"pin_since\":%lld", m->pin_since);
     if (m->colo[0]) { fputs(",\"colo\":", f); jsonw_str(f, m->colo); }
@@ -818,7 +926,7 @@ static int write_live_json(FILE *f, struct wb *w, size_t i) {
     int observed = current && m->observed_at;
     time_t now = time(NULL);
     int fresh = observed && now >= m->observed_at && now - m->observed_at < 180;
-    int ok = !m->recovery && current && (m->strict ? fresh && m->verdict == 1 : m->ok);
+    int ok = !m->recovery && !m->country_withdrawn && current && (m->strict ? fresh && m->verdict == 1 : m->ok);
     fprintf(f, ",\"member\":%zu,\"device\":", i + 1);
     jsonw_str(f, m->device);
     fprintf(f, ",\"ok\":%s,\"health\":", ok ? "true" : "false");
@@ -827,9 +935,15 @@ static int write_live_json(FILE *f, struct wb *w, size_t i) {
                  : m->strict && (!fresh || m->verdict != 1) ? "ineligible"
                                                             : "down");
     fputs(",\"reason\":", f);
-    const char *reason = !m->have_reg && *m->reg_reason ? m->reg_reason :
-                         m->strict ? (fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown") : NULL;
-    nullable_str(f, ok ? NULL : reason);
+    const char *reason = m->country_reason;
+    if (!m->have_reg && *m->reg_reason) reason = m->reg_reason;
+    else if (!reason && m->strict) reason = fresh && m->verdict == 0 ? "geo_rejected" : "geo_unknown";
+    if (ok && m->awg && !m->strict && !w->cc_n && wb_cc_has(w->xcc, w->xcc_n, "RU")) {
+        struct wb_pt known = fresh ? m->observed : (struct wb_pt){0};
+        if (!known.colo[0]) snprintf(known.colo, sizeof known.colo, "%s", m->colo);
+        if (!strcmp(wb_colo_country(&known), "RU")) reason = WB_COUNTRY_RESERVE;
+    }
+    nullable_str(f, ok && (!reason || strcmp(reason, WB_COUNTRY_RESERVE)) ? NULL : reason);
     fputs(",\"geo\":{\"colo\":", f);
     nullable_str(f, observed ? m->observed.colo : NULL);
     fputs(",\"ip\":", f); nullable_str(f,observed ? m->observed.exit_ip : NULL);
@@ -1031,7 +1145,8 @@ static int64_t mono_s(void) {
 }
 static void diagnostic_point(void *arg, const struct wb_pt *p, int verdict) {
     struct wb_candidate v = {
-        .port = p->port, .loss = p->loss, .rtt = p->rtt, .warp = p->warp_known ? p->warp : -1, .verdict = verdict};
+        .port = p->port, .loss = p->loss, .rtt = p->rtt, .warp = p->warp_known ? p->warp : -1, .verdict = verdict,
+        .seen_rank = p->seen_rank, .ru_fallback = p->cls == WB_RU_FALLBACK};
     snprintf(v.ip, sizeof v.ip, "%s", p->ip);
     snprintf(v.colo, sizeof v.colo, "%s", p->colo);
     snprintf(v.cc, sizeof v.cc, "%s", p->cc);
@@ -1072,6 +1187,7 @@ static void mq_geo_point(struct wb *w, const struct wb_mq_cfg *probe, struct wb_
                 strcpy(p->seen, pt.seen);
                 strcpy(p->city, pt.city);
                 p->warp = pt.warp_known ? pt.warp : -1;
+                p->seen_rank = wb_seen_rank(&pt, w->xcc, w->xcc_n);
             }
         }
         wb_mq_stop(t);
@@ -1094,6 +1210,8 @@ int wb_diag_child(const struct pk_args *a) {
     if (!slot || !end || *end || slot < 1 || (size_t)slot > w.n)
         return 2;
     struct member *m = &w.m[slot - 1];
+    if (!w.mq) w.obfs = awg_kernel_has_awg();
+    if (w.obfs) wb_conf_pair(m->conf_path, &m->pair);
     LOG("%s: начинаю разведку точек WARP\n", m->name);
     struct probe_output out = {0};
     const char *error = NULL;
@@ -1122,13 +1240,14 @@ int wb_diag_child(const struct pk_args *a) {
             snprintf(p.ip, sizeof p.ip, "%.47s", t[i].c.ep);
             if (!t[i].rc && m->strict)
                 mq_geo_point(&w, &t[i].c, &p);
+            if (p.verdict == WB_REJECTED) out.points.filtered++;
             wb_candidates_add(&out.points, &p);
         }
+        out.points.country_miss = out.points.filtered != 0;
         mq_tries_free(t);
     } else if (!error && (w.ns = wb_ns_new()) < 0)
         error = "missing_dependency";
     else if (!error) {
-        w.obfs = awg_kernel_has_awg();
         out.shape.pair = mask_load(&w);
         struct wb_pair current;
         if (!wb_conf_pair(m->conf_path, &current)) out.shape.pair = current;
@@ -1141,16 +1260,10 @@ int wb_diag_child(const struct pk_args *a) {
         sc.rot = (unsigned)(slot - 1);
         sc.diagnostic = diagnostic_point;
         sc.arg = &out.points;
-        wb_scan_profiles(&sc, &out.shape);
-        for (size_t i = 0; i < sc.out_n; i++) {
-            struct wb_pt *p = &sc.out[i];
-            int verdict = p->cls <= WB_SAME ? WB_ELIGIBLE : WB_BAD_HTTPS;
-            if (verdict == WB_ELIGIBLE && m->strict) {
-                int g = wb_geo_verdict(p, w.cc, w.cc_n, w.xcc, w.xcc_n, 0);
-                verdict = g == 1 ? WB_ELIGIBLE : g == 0 ? WB_REJECTED : WB_UNKNOWN;
-            }
-            diagnostic_point(&out.points, p, verdict);
-        }
+        sc.allow_ru_fallback = !m->strict;
+        out.points.country_miss = wb_scan_profiles(&sc, &out.shape) != 0 && sc.rufilt;
+        for (size_t i = 0; i < sc.out_n; i++)
+            diagnostic_point(&out.points, &sc.out[i], WB_ELIGIBLE);
         out.points.torn = sc.torn;
         out.points.filtered = sc.rufilt;
         wb_scan_free(&sc);
@@ -1245,7 +1358,8 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
                 w->candidates = result.points;
                 w->candidate_shape = result.shape;
                 points = &w->candidates;
-                err = points->n && points->pt[0].verdict == WB_ELIGIBLE ? NULL : "no_candidate";
+                err = points->n && points->pt[0].verdict == WB_ELIGIBLE ? NULL :
+                      points->country_miss ? WB_COUNTRY_MISS : "no_candidate";
             }
         }
     }
@@ -1256,6 +1370,10 @@ done:
     if (error)
         snprintf(error, 32, "%s", err ? err : "");
     else {
+        pthread_mutex_lock(&m->live);
+        if (!m->ok && !m->country_withdrawn)
+            m->country_reason = err && !strcmp(err, WB_COUNTRY_MISS) ? WB_COUNTRY_MISS : NULL;
+        wb_member_done(w, m, 1);
         int64_t wait = 0;
         if (err && !strcmp(err, "rate_limited"))
             check_budget(m, 0, &wait);
@@ -1341,7 +1459,7 @@ static int current_proof(struct member *m, struct proof *p) {
     wb_mq_stats(m->mq, &s);
     return s.connected_ms && s.connected_ticket == p->ticket && (!p->gen || s.generation == p->gen);
 }
-static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit) {
+static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit, int reserve) {
     int64_t end = mono_s() + 30;
     if (end > limit)
         end = limit;
@@ -1357,15 +1475,16 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
         }
         struct wb_ping pg;
         int traffic = !wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg) && pg.got;
-        if (m->strict || !traffic) {
+        if (m->strict || reserve || !traffic) {
             if (mono_s() + 20 > end)
                 return "verify_timeout";
             memset(&p->geo, 0, sizeof p->geo);
             int trace = !wb_trace_dev(m->device, &p->geo) && p->geo.warp_known && p->geo.warp;
-            if (!trace && m->strict)
+            if (!trace && (m->strict || reserve))
                 return "geo_unknown";
             int verdict = wb_geo_verdict(&p->geo, w->cc, w->cc_n, w->xcc, w->xcc_n, 0);
-            if (m->strict && verdict != 1)
+            if ((m->strict || reserve) && verdict != 1 &&
+                !(reserve && !m->strict && !strcmp(wb_colo_country(&p->geo), "RU")))
                 return verdict ? "geo_unknown" : "geo_rejected";
             traffic |= trace;
         }
@@ -1416,14 +1535,15 @@ static const struct wb_candidate *find_token(struct wb *w, struct member *m, con
     struct wb_reg r;
     int ok = !wb_reg_load(w->scan.reg_path, &r) && !sc_hash(SC_SHA256, &r, sizeof r, b.profile);
     wb_reg_wipe(&r);
-    return ok ? wb_candidate_find(&w->candidates, &b, mono_s(), work->t.candidate) : NULL;
+    const struct wb_candidate *c = ok ? wb_candidate_find(&w->candidates, &b, mono_s(), work->t.candidate) : NULL;
+    return c && c->ru_fallback && (m->strict || m->ok) ? NULL : c;
 }
 static const struct wb_candidate *replacement(struct wb *w, struct member *m, int improve) {
     const struct wb_candidate *best = NULL, *cur = NULL;
     int rank = 6;
     for (int k = 0; k < w->candidates.n; k++) {
         const struct wb_candidate *c = &w->candidates.pt[k];
-        if (c->verdict != WB_ELIGIBLE)
+        if (c->verdict != WB_ELIGIBLE || (c->ru_fallback && (m->ok || m->strict)))
             continue;
         if (!strcmp(c->ip, m->ip) && c->port == m->port) {
             cur = c;
@@ -1451,7 +1571,7 @@ static const struct wb_candidate *replacement(struct wb *w, struct member *m, in
             best = c;
         }
     }
-    if (improve && m->ok) {
+    if (improve && m->ok && (!m->country_reason || strcmp(m->country_reason, WB_COUNTRY_RESERVE))) {
         if (!best)
             return NULL;
         if (cur) {
@@ -1484,6 +1604,22 @@ static int current_info(struct member *m, struct wb_work *work, int *in_use) {
     strcpy(work->t.rev, a.rev);
     *in_use = a.in_use;
     return 0;
+}
+/* Keep the recovery image on disk, but withdraw a confirmed dead AWG
+ * endpoint under the owner lease. A later successful repick can refresh it. */
+static void withdraw_country_dead(struct member *m, struct og_request *q) {
+    if (!m->awg || m->ok || !m->transport_down || m->country_withdrawn || m->pin_since) return;
+    int lease;
+    const char *err = phase(q, OG_HOLD, &lease);
+    if (err) {
+        if (!strcmp(err, "interrupted") && !phase(q, OG_RELEASE, &lease)) close(lease);
+        return;
+    }
+    geo_session(m, 0);
+    awg_scan_down(m->device, -1);
+    if (!if_nametoindex(m->device)) m->country_withdrawn = 1;
+    close(lease);
+    if (!phase(q, OG_RELEASE, &lease)) close(lease);
 }
 static void change_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r, int64_t deadline) {
     wb_work_phase(work, r->slot, "prepare");
@@ -1586,6 +1722,15 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             struct wb_work probe = *work;
             probe.t.slot = r->slot;
             run_scan(w, &probe, r->detail, prepare);
+            if (!strcmp(r->detail, WB_COUNTRY_MISS)) {
+                if (!m->ok) {
+                    m->country_reason = WB_COUNTRY_MISS;
+                    withdraw_country_dead(m, &q);
+                    if (m->country_withdrawn) r->preserved = 0;
+                }
+                r->error = WB_COUNTRY_MISS;
+                goto out;
+            }
             if (*r->detail && strcmp(r->detail, "no_candidate")) {
                 if (act != WB_ROTATE || !strcmp(r->detail, "rate_limited") ||
                     !strcmp(r->detail, "register_outcome_unknown") || !strcmp(r->detail, "cancelled_by_apply") ||
@@ -1627,10 +1772,9 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                 goto out;
             close(lease);
             snprintf(rotate_path, sizeof rotate_path, "%s/%s.rotate", w->etc, m->stem);
-            struct wb_route rt = {.mark = m->sock_mark};
             wb_work_phase(work, r->slot, "register");
-            if (wb_provision_until(prepare, plat()->etc_dir, rotate_path, m->name, w->mq, &rt, &rotated, r->detail,
-                                   sizeof r->detail, identity_free, w)) {
+            if (provision_member(m, prepare, rotate_path, m->name, pt.ip, pt.port, shape ? shape->pair : m->pair,
+                                 &rotated, r->detail, sizeof r->detail)) {
                 r->error = reg_error(r->detail);
                 r->message = r->detail;
                 if (!strcmp(r->error, "rate_limited"))
@@ -1699,7 +1843,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         if (!e) {
             if (!attempt)
                 wb_work_phase(work, r->slot, "verify");
-            e = verify(w, m, &p, deadline);
+            e = verify(w, m, &p, deadline, !attempt && cand && cand->ru_fallback);
         }
         if (!e) {
             e = phase(&q, OG_COMMIT, &lease);
@@ -1726,6 +1870,10 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         m->port = pt.port;
                         m->pin_since = pin;
                         m->colo[0] = m->seen[0] = 0;
+                        m->observed_at = 0;
+                        m->country_reason = cand && cand->ru_fallback && !strcmp(wb_colo_country(&p.geo), "RU")
+                                                ? WB_COUNTRY_RESERVE : NULL;
+                        if (m->country_reason) LOG("%s: %s\n", m->name, WB_COUNTRY_RESERVE_MSG);
                         m->pt_saved = 0;
                         if (act == WB_ROTATE)
                             m->reg = rotated;
@@ -1746,6 +1894,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             r->new_port = m->port;
             if (store && !attempt)
                 r->preserved = 0;
+            m->country_withdrawn = m->transport_down = 0;
+            if (m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_MISS)) m->country_reason = NULL;
             m->ok = 1;
             break;
         }
@@ -1898,7 +2048,7 @@ static void recovery_one(struct wb *w, struct member *m) {
     if (!bad) {
         if (m->awg)
             m->recovery_refreshes++;
-        if (!activate(w, m, &q, 0, &c, &p) && !verify(w, m, &p, mono_s() + 30) &&
+        if (!activate(w, m, &q, 0, &c, &p) && !verify(w, m, &p, mono_s() + 30, 0) &&
             !phase(&q, OG_COMMIT, &lease)) {
             if (current_proof(m, &p) && !wb_slot_retire(s))
                 m->recovery = 0;
@@ -2039,7 +2189,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     int cached = 0;
     if (!e && action != WB_ROTATE) {
         struct wb_reg probe;
-        cached = !wb_reg_load(w->scan.reg_path, &probe) && (w->mq ? wb_reg_has_masque(&probe) : !probe.mq_priv[0]);
+        cached = !wb_reg_load(w->scan.reg_path, &probe) && !strcmp(probe.verified, "1") && (w->mq ? wb_reg_has_masque(&probe) : !probe.mq_priv[0]);
         wb_reg_wipe(&probe);
     }
     if (!e && !cached)
@@ -2352,6 +2502,14 @@ int cmd_warp(const struct pk_out *po) {
             }
             int al = w.mq ? mq_alive(m) : member_alive(m);
             port_health(&w, m, al > 0);
+            if (al >= 0) m->transport_down = !al;
+            if (m->country_withdrawn && al <= 0) {
+                /* Missing device is intentional; keep retries in the normal repair path. */
+                al = 0;
+            } else if (al > 0) {
+                m->country_withdrawn = 0;
+                if (m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_MISS)) m->country_reason = NULL;
+            }
             m->last_probe = time(NULL);
             if (w.scheduled && (al >= 0 || m->had_device)) {
                 struct wb_clock c;
@@ -2443,7 +2601,16 @@ int cmd_warp_reg(const char *path) {
         free(parent);puts("{\"ok\":false,\"error\":\"permission_denied\"}");return 1;
     }
     free(parent);
-    if (wb_provision(plat()->etc_dir,path,NULL,-1,NULL,&r,why,sizeof why)) {
+    char tmp[] = "/tmp/warp-reg.XXXXXX";
+    struct reg_probe probe = {.dir = tmp};
+    const struct wb_reg_path direct = {.name = "direct"};
+    const struct wb_reg_plan plan = {.paths = &direct, .n = 1, .verify = reg_verify, .arg = &probe};
+    int rc = -1;
+    if (mkdtemp(tmp)) {
+        rc = wb_provision_until(0, plat()->etc_dir, path, NULL, -1, NULL, &r, why, sizeof why, NULL, NULL, &plan);
+        rmdir(tmp);
+    } else snprintf(why, sizeof why, "io_error");
+    if (rc) {
         printf("{\"ok\":false,\"error\":"); jsonw_str(stdout, reg_error(why));
         printf(",\"message\":"); jsonw_str(stdout, why); puts("}"); return 1;
     }

@@ -14,12 +14,12 @@ struct wb_binding {
 struct wb_candidate {
     char token[33], ip[48], colo[4], cc[3], seen[3], city[40];
     unsigned port;
-    int verdict, loss, rtt, warp;
+    int verdict, loss, rtt, warp, seen_rank, ru_fallback;
 };
 struct wb_candidates {
     struct wb_binding bind;
     char id[33];
-    int n, filtered, torn, truncated;
+    int n, filtered, torn, truncated, country_miss;
     int64_t until, expires;
     struct wb_candidate pt[WB_POINTS];
 };

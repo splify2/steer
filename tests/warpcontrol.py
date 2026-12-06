@@ -65,7 +65,7 @@ def check_busy_state():
     snapshots = sp.check_output(
         [sys.argv[2]], env=dict(os.environ, STEER_OWNER_RUN="test"), text=True, timeout=5
     ).splitlines()
-    cold, before, busy, after = map(json.loads, snapshots)
+    cold, before, busy, after, country, reserve = map(json.loads, snapshots)
 
     assert member(cold)["health"] == "connecting" and "ip" not in member(cold)
     assert member(before)["health"] == "healthy" and member(before)["ip"] == "192.0.2.1"
@@ -79,6 +79,8 @@ def check_busy_state():
         assert member(status)["endpoint"] == {"ip": "192.0.2.1", "port": 500} and member(status)["geo"]["colo"] == "HEL"
         assert (member(status)["mask"], member(status)["junk_profile"]) == ("DNS", "wide")
         assert "i1" not in member(status)
+        assert member(status)["registration"] == {"via": "finka", "api": "api.cloudflareclient.com", "verified": True}
+        assert "secret-fixture" not in json.dumps(status)
     status = call("warp-status", "cf", context=dict(single, state=after))
     assert member(status)["endpoint"]["ip"] == "192.0.2.2" and member(status)["health"] == "down"
     assert status["selected"] is None and status["phase"] == "failed"
@@ -86,8 +88,16 @@ def check_busy_state():
     assert member(status)["reason"] == reason
     strict = dict(single, keys=dict(geo_policy="enforce", exclude_countries="ru"), state=after)
     assert member(call("warp-status", "cf", context=strict))["reason"] == reason
+    status = call("warp-status", "cf", context=dict(strict, state=country))
+    assert member(status)["reason"] == "no_candidate_country" and member(status)["endpoint"] is None
+    assert status["selected"] is None
+    status = call("warp-status", "cf", context=dict(single, state=reserve))
+    assert member(status)["reason"] == "ru_colo_fallback" and member(status)["health"] == "healthy"
+    assert status["selected"] == 1 and "блокировки через них не снимаются" in member(status)["reason_message"]
+    print("PASS WARP status: typed country refusal, withdrawn endpoint, healthy Russian fallback warning")
     for other in (dict(single, keys=dict(transport="masque"), state=after), dict(single, state=cold)):
         live = member(call("warp-status", "cf", context=other))
+        assert live["registration"] == {"via": None, "api": None, "verified": False}
         assert live["mask"] is None and live["junk_profile"] is None
     print("PASS WARP status: per-slot mask and J profile, busy snapshot, null for MASQUE and unknown")
 
