@@ -1,6 +1,7 @@
 {
   "type": "object", "additionalProperties": false,
   "properties": {
+    "preset-hours": {"type":"integer", "minimum":0,"maximum":168,"default":6},
     "interface": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$", "x-example":"wan0"},
     "persist": {"type":"boolean", "default":false},
     "strict": {"type":"boolean", "default":false},

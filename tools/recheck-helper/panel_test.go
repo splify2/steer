@@ -320,6 +320,20 @@ func TestPanelRoundTrip(t *testing.T) {
 	})
 }
 
+func TestPresetInfo(t *testing.T) {
+	var p panel
+	p.setStatus(engineStatus{Ready: true})
+	cfg := config{}
+	cfg.Paths.State = t.TempDir()
+	cfg.Output.Name = "example"
+	line := `0 0 0 0 {"sites":{"name":"split-midsld","ok":2,"total":3,"at":123},"youtube":{"name":"direct","ok":3,"total":3,"at":123},"quic":{"sites":{"name":"quic-split","ok":1,"total":3,"at":123}},"running":false,"phase":"idle"}`
+	var engine bytes.Buffer
+	v, ok := p.handle(strings.NewReader("I"), &engine, bufio.NewReader(strings.NewReader(line+"\n")), cfg).(info)
+	if !ok || v.Presets == nil || v.Presets.Sites.Name == nil || *v.Presets.Sites.Name != "split-midsld" || v.Presets.YouTube.OK != 3 || v.Presets.QUIC["sites"].OK != 1 {
+		t.Fatal(v)
+	}
+}
+
 func checkPanelRoundTrip(t *testing.T, d string, epoch uint32, pid int, call func(string) string) {
 	t.Helper()
 	got := call("info")

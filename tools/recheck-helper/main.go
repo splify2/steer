@@ -24,6 +24,7 @@ import (
 )
 
 type options struct {
+	PresetHours           *int `json:"preset-hours"`
 	Interface, CA, Priors string
 	Strict, Persist       bool
 	Watch                 bool     `json:"watch-active"`
@@ -50,6 +51,9 @@ type config struct {
 var resource = regexp.MustCompile(`^https://([A-Za-z0-9.-]{1,253})(:([0-9]{1,5}))?(/[^#[:space:]]*)$`)
 
 func (o options) check() error {
+	if o.PresetHours != nil && (*o.PresetHours < 0 || *o.PresetHours > 168) {
+		return errors.New("preset-hours: 0..168")
+	}
 	if o.Watch && len(o.Resources) == 0 {
 		return errors.New("watch-active требует probe-resource")
 	}
@@ -203,6 +207,17 @@ func (c config) args(base string) ([]string, error) {
 	}
 	if k.CA != "" {
 		a = append(a, "--ca", k.CA)
+	}
+	if k.PresetHours != nil {
+		a = append(a, "--preset-hours", strconv.Itoa(*k.PresetHours))
+	}
+	if c.Paths.Conf != "" {
+		path := filepath.Join(c.Paths.Conf, "preset-domains.conf")
+		if _, err := os.Stat(path); err == nil {
+			a = append(a, "--preset-domains", path)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 	return append(a, "--panel-fd3", "--state", c.checkpoint()), nil
 }

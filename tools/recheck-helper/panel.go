@@ -72,8 +72,22 @@ type engineStatus struct {
 	Ready bool `json:"ready"`
 	pathState
 }
+type presetScore struct {
+	Name  *string `json:"name"`
+	OK    uint32  `json:"ok"`
+	Total uint32  `json:"total"`
+	At    int64   `json:"at"`
+}
+type presetInfo struct {
+	Sites   presetScore `json:"sites"`
+	YouTube presetScore `json:"youtube"`
+	QUIC    map[string]presetScore `json:"quic"`
+	Running bool        `json:"running"`
+	Phase   string      `json:"phase"`
+}
 type info struct {
-	Output string `json:"output"`
+	Presets *presetInfo `json:"presets,omitempty"`
+	Output  string      `json:"output"`
 	engineStatus
 	Counters   counters     `json:"counters"`
 	CountersAt int64        `json:"counters_at"`
@@ -560,6 +574,12 @@ func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg confi
 	v.engineStatus, v.Events, probes = p.snapshot()
 	if n, _ := fmt.Sscan(line, &v.Counters.Prefix, &v.Counters.Watch, &v.Counters.Verdicts, &v.Counters.Probes); n != 4 {
 		return unavailable
+	}
+	if fields := strings.Fields(line); len(fields) == 5 {
+		var presets presetInfo
+		if json.Unmarshal([]byte(fields[4]), &presets) == nil && presets.Phase != "" {
+			v.Presets = &presets
+		}
 	}
 	v.Sites, v.SavedAt, e = readSites(cfg.checkpoint(), v.Epoch, at)
 	if e != nil {

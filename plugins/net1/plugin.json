@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "net1",
-  "version": "1.9.5",
+  "version": "1.9.6",
   "type": "library",
   "name": "Сетевой стек туннелей",
   "description": "Общая библиотека протоколов: TLS 1.3 и REALITY, HTTP/2, QUIC, транспорты, стек TUN",
