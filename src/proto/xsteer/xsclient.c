@@ -49,6 +49,7 @@
 #include "ctlcall.h"
 
 #include "plugkit.h"
+#include "device_name.h"
 #include "xscmd.h"
 #include "platform.h"
 #include "err.h"
@@ -718,6 +719,8 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
 
 int cmd_xsteer(const struct pk_out *po, const char *conf_path, const char *device, int stream,
                int stream_port) {
+    if (po && device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     static struct spoke sd;
     /* Режим транспорта задаётся ключом и только здесь: дальше он едет полем spoke, потому что

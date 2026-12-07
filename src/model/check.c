@@ -12,7 +12,6 @@
 
 #include "spec.h"
 #include "check.h"
-#include "plugin.h"
 
 /* ---- порты ---------------------------------------------------------------------------------
  *
@@ -275,14 +274,6 @@ static int over_check(const struct spec *sp, const char *w, int *bad, struct err
     return rc;
 }
 
-static int check_device_name(const char *out, const char *dev, struct err *e) {
-    /* Эти имена уже заняты в /proc/sys/net/{ipv4,ipv6}/conf; Linux учитывает регистр. */
-    if (strcmp(dev, "all") && strcmp(dev, "default")) return 0;
-    return err_setf(e, "spec.device_reserved",
-                    "выход «%s»: Linux не даёт создать устройство с именем «%s» — переименуйте выход или задайте device",
-                    out, dev);
-}
-
 /* ---- защита от конфигураций, которые отрежут доступ к роутеру ------------------------------
  *
  * Всё ниже — про ошибки, которые компилируются и применяются без единой жалобы, а замечаются
@@ -294,23 +285,6 @@ int spec_check_outputs(const struct spec *sp, const char *over_word, int *bad, s
         const struct output *o = &sp->out[i];
         if (!out_has_device(o)) continue;
         if (bad) *bad = (int)i;
-
-        const struct group_cfg *g = out_group(o);
-        const struct plugin_kind *pk = out_plugin_kind(o);
-        /* Имя уже вычислено видом. До expand это лишь заготовка (например, WARP станет
-         * группой), а у группы v2 устройство взято у именованного члена: проверим самого члена.
-         * У пула v1 (shown) может быть своё device и есть безымянные члены из devices. */
-        if ((!g || g->shown) && !(pk && pk->expand.prog && !sp->prepared) &&
-            check_device_name(o->name, o->device, e) != 0) {
-            free(dv.v);
-            return -1;
-        }
-        for (size_t j = 0; g && g->shown && j < g->members_n; j++) {
-            if (check_device_name(o->name, out_member(sp, o, j)->device, e) != 0) {
-                free(dv.v);
-                return -1;
-            }
-        }
 
         /* Выход в локальное устройство — это петля: помеченный пакет получает маршрут обратно в
          * ту же сеть, откуда пришёл. Проверяется ВЕСЬ список: выход в tailscale0, с которого мы

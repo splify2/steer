@@ -19,6 +19,7 @@
 #include <time.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "awg.h"
 #include "plugin.h"
 #include "hwid.h"
@@ -483,6 +484,10 @@ static int nft_table_exists(const char *fam) {
     return nfd_table_exists(!strcmp(fam, "ip6") ? NFD_IP6 : NFD_IP, nft_table());
 }
 
+static void report_reserved_device(const char *out, const char *dev) {
+    fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", out, dev);
+}
+
 /* IPv6 ОТ ХОСТА — что не так, вслух при apply (подробно и с приговором — diag, `ipv6_host`).
  * Ключ routed/nat там, где он не действует (телефон), и донор, префикс которого не узнать: без
  * префикса правила в донора ведут IPv6 по меткам, но «всё несовпавшее из префикса — в донора» и
@@ -557,6 +562,9 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
         steer_ingress_seen_ok() && nft_ingress_ok())
         g_nftc |= NFTC_INGRESS;
     if (build_groups(cfg, gr, &e) < 0) err_die(&e);
+    if (report)
+        for (size_t i = 0; i < cfg->out_n; i++)
+            out_report_reserved_devices(cfg, &cfg->out[i], report_reserved_device);
     /* Устройство выхода — то, что несёт трафик сейчас, а не первое в списке кандидатов.
      * Иначе применение настройки уводило бы таблицу с работающего запасного устройства на
      * неработающее основное, а при on_fail=drop ещё и ставило запрет — то есть каждое

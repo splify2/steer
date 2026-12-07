@@ -32,6 +32,7 @@
 
 #include "awg.h"
 #include "awgdev.h"
+#include "device_name.h"
 #include "kind.h"
 #include "platform.h"
 #include "nlbuf.h"
@@ -1153,6 +1154,10 @@ void awg_dev_state_drop(const char *dev) {
 /* Поднять и настроить устройство dev по файлу conf_path (awg.h, awg_dev_configure). */
 static int dev_configure(int *probe_created,const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
                       const char *via, int loud, int fresh, const struct kind_name *names, size_t nn) {
+    if (device_name_reserved(dev)) {
+        if (loud) fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", who, dev);
+        return -1;
+    }
     static struct awg_conf c;         /* ~20 КБ — не на стек телефона */
     struct awg_secrets s;
     char err[256];

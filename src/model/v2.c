@@ -2219,14 +2219,10 @@ static int v2_parse_doc(const struct ydoc *d, struct spec *s, struct err *e) {
             if (p_rule(&x, ynode_at(v, i), i)) return -1;
     }
     if (plugin_refs_pass(&x)) return -1;
-    /* Имя устройства, петля в локальную сеть, устройство дважды в группе, подложка — общие с v1. */
+    /* Петля в локальную сеть, устройство дважды в группе, подложка — общие с v1 (check.c). */
     int bad = -1;
-    if (spec_check_outputs(s, "over", &bad, e) != 0) {
-        /* У выхода, добавленного или изменённого хуком, позиция в подготовленном тексте
-         * не указывает на место в исходнике. Сообщение уже называет выход и устройство. */
-        if (s->prepared && !strcmp(e->code, "spec.device_reserved")) return -1;
+    if (spec_check_outputs(s, "over", &bad, e) != 0)
         return bad >= 0 && (size_t)bad < s->out_n && x.out_key[bad] ? wrap(&x, x.out_key[bad]) : -1;
-    }
     if (x.un_node)
     {
         /* Код и подстановки — у самого места, а текст — с общей приставкой. */

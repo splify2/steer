@@ -52,7 +52,10 @@ cat > "$ROOT/fakeplug/plugin.json" <<'EOF'
       "helper": { "prog": "bin/helper", "cmd": "fakehelper", "argv": ["fake", "{out}", "--conf", "{conf}"] },
       "nft": ["nft/out.nft"]
     }],
-    "commands": [{ "name": "fake-hello", "prog": "bin/hello", "argv": ["hello"], "help": "приветствие плагина" }],
+    "commands": [
+      { "name": "fake-hello", "prog": "bin/hello", "argv": ["hello"], "help": "приветствие плагина" },
+      { "name": "fake-inspect", "prog": "bin/inspect", "conf": true }
+    ],
     "nft": ["nft/plugin.nft"]
   }
 }
@@ -87,8 +90,9 @@ chain output-raw {
 }
 EOF
 printf '#!/bin/sh\necho "hello from plugin: $*"\n' > "$ROOT/fakeplug/bin/hello"
-printf '#!/bin/sh\nexit 0\n' > "$ROOT/fakeplug/bin/helper"
-chmod +x "$ROOT/fakeplug/bin/hello" "$ROOT/fakeplug/bin/helper"
+printf '#!/bin/sh\ncat "$4"\n' > "$ROOT/fakeplug/bin/inspect"
+printf '#!/bin/sh\n[ -z "${FAKE_HELPER_LOG:-}" ] || echo "$2" >> "$FAKE_HELPER_LOG"\n' > "$ROOT/fakeplug/bin/helper"
+chmod +x "$ROOT/fakeplug/bin/hello" "$ROOT/fakeplug/bin/inspect" "$ROOT/fakeplug/bin/helper"
 
 # ---- xpplug: check, expand, pre_apply, ресурсы -----------------------------------------------------
 cat > "$ROOT/xpplug/plugin.json" <<'EOF'
@@ -403,19 +407,51 @@ has "check: отказ плагина — отказ спеки с выходо�
 has "  и местом в спеке" "$out" "xp9.yaml:3:"
 # SPL-00006: вид с устройством и обычным помощником получает имя из выхода; вид с expand —
 # из результата разворота (как у WARP), а не из имени будущей группы.
-spec reserved '  all: { kind: fakekind, token: abc }'
-out="$(STEER_ERR_JSON=1 dry reserved)"; rc=$?
-check "имя устройства обычного плагина: отказ apply" 2 "$rc"
-has "  код отказа" "$out" '"code":"spec.device_reserved"'
-has "  назван выход плагина" "$out" 'выход «all»: Linux не даёт создать устройство с именем «all»'
+printf '192.0.2.0/24\n' > "$tmp/reserved.lst"
+cat > "$tmp/reserved.yaml" <<EOF
+version: 2
+outputs:
+  all: { kind: fakekind, token: abc }
+  good: { kind: fakekind, token: xyz }
+lists:
+  one: { prefixes_file: "$tmp/reserved.lst" }
+rules:
+  - { for: lan, to: one, out: all }
+  - { for: lan, to: all, out: good }
+EOF
+out="$(dry reserved)"; rc=$?
+check "имя устройства обычного плагина: apply принимает спеку" 0 "$rc"
+msg='выход «all»: Linux не даёт создать устройство с именем «all»'
+advice='переименуйте выход или задайте device'
+has "  предупреждение с причиной и советом" "$out" "steer[warn] apply: $msg — $advice"
+has "  правило для исправного выхода компилируется" "$out" 'comment "steer:good_all"'
+has "  правило для проблемного выхода остаётся в наборе" "$out" 'comment "steer:all_ip"'
+has "  команда без TUN получает conf проблемного выхода" \
+    "$("$BIN" fake-inspect all --spec "$tmp/reserved.yaml" --state-dir "$ST" 2>&1)" '"device":"all"'
+out="$("$BIN" diag --spec "$tmp/reserved.yaml" --state-dir "$ST" 2>&1)"
+has "  diag: конкретный fail с советом" "$out" \
+    "\"id\":\"spec.device_reserved\",\"verdict\":\"fail\",\"what\":\"$msg\",\"why\":\"$advice\""
+FAKE_HELPER_LOG="$tmp/helper.log" "$BIN" supervise --spec "$tmp/reserved.yaml" --state-dir "$ST" \
+    > "$tmp/supervise.log" 2>&1 &
+sup=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ ! -s "$tmp/helper.log" ] || break
+    sleep 0.1
+done
+kill "$sup" 2>/dev/null
+wait "$sup"
+check "  запустился только исправный помощник" "good" "$(cat "$tmp/helper.log" 2>/dev/null)"
+has "  супервизор отказал до запуска" "$(cat "$tmp/supervise.log")" "$msg — $advice"
 spec expand-all '  all: { kind: xp }'
 out="$(dry expand-all)"; rc=$?
 check "имя разворачиваемого выхода не становится устройством" 0 "$rc"
+hasnt "  ложного предупреждения нет" "$out" 'Linux не даёт создать устройство'
 spec expand-bad '  baddev: { kind: xp }'
-out="$(STEER_ERR_JSON=1 dry expand-bad)"; rc=$?
-check "имя устройства из expand: отказ apply" 2 "$rc"
-has "  код отказа не потерян в подготовке" "$out" '"code":"spec.device_reserved"'
-has "  назван созданный выход" "$out" 'выход «default»: Linux не даёт создать устройство с именем «default»'
+out="$(dry expand-bad)"; rc=$?
+check "имя устройства из expand: apply принимает подготовленную спеку" 0 "$rc"
+has "  назван созданный выход" "$out" 'steer[warn] apply: выход «default»: Linux не даёт создать устройство с именем «default»'
+has "  предупреждение и при повторном применении из кэша" "$(dry expand-bad)" \
+    'steer[warn] apply: выход «default»: Linux не даёт создать устройство'
 # не подготовлена: кэша нет — при чтении (status) выход недоступен, а не отказ спеки
 rm -rf "$ETC/cache"
 st="$(stat xp)"

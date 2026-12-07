@@ -21,6 +21,7 @@
 #include <net/if.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "awg.h"
 #include "hwid.h"
 #include "cli.h"
@@ -111,6 +112,11 @@ static void diag(const char *id, const char *verdict, const char *what, const ch
     g_diag_first = 0;
 }
 
+static void diag_reserved_device(const char *out, const char *dev) {
+    char what[256];
+    snprintf(what, sizeof(what), DEVICE_RESERVED_WHAT, out, dev);
+    diag("spec.device_reserved", "fail", what, DEVICE_RESERVED_WHY);
+}
 
 
 /* ---- публичные резолверы внутри адресного списка ----------------------------
@@ -1034,6 +1040,9 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dn
             continue;
         }
         if (!out_has_device(&sp->out[i])) continue;
+        int reserved = out_report_reserved_devices(sp, &sp->out[i], diag_reserved_device);
+        /* Не заменять диагноз рабочего члена старого пула диагнозом другого кандидата. */
+        if (reserved && device_name_reserved(sp->out[i].device)) continue;
         if (diag_dup_device(sp, i)) continue;
         char path[128];
         snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", sp->out[i].device);

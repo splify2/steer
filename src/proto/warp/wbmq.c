@@ -41,6 +41,7 @@
 #include "wbmq.h"
 #include "wbns.h"
 #include "wbx509.h"
+#include "device_name.h"
 #include <net/route.h>
 
 #define MQ_SNI   "consumer-masque.cloudflareclient.com"
@@ -697,6 +698,10 @@ static int start_at(int ns, const struct wb_mq_cfg *c, struct wb_mq **out, char 
 }
 
 int wb_mq_start(const struct wb_mq_cfg *c, struct wb_mq **out, char *why, size_t wn) {
+    if (device_name_reserved(c->dev)) {
+        snprintf(why, wn, DEVICE_RESERVED_REASON " — " DEVICE_RESERVED_WHY, c->dev);
+        return -1;
+    }
     return start_at(-1, c, out, why, wn);
 }
 int wb_mq_diagnostic(const struct wb_mq_cfg *cfg, struct wb_mq **out, int *ns, char *why, size_t wn) {

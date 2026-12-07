@@ -18,6 +18,7 @@
 #include <poll.h>
 
 #include "spec.h"
+#include "device_name.h"
 #include "platform.h"
 #include "helpers.h"
 #include "../lib/monotime.h"
@@ -92,6 +93,12 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
             const struct kind_ops *kd = kind_of(o);
             struct kind_helper hp = { .sig = KIND_SIG_INIT };
             if (!kd->helper) continue;
+            /* Постоянный отказ: помощник не попадёт в цикл перезапусков. У группы
+             * device — выбор маршрута, а не имя устройства её помощника. */
+            if (out_has_device(o) && !out_group(o) && device_name_reserved(o->device)) {
+                fprintf(stderr, "steer[warn] supervise: " DEVICE_RESERVED_MSG "\n", o->name, o->device);
+                continue;
+            }
             if (kd->helper(sp, o, &hp) != 0) { kind_helper_free(&hp); continue; }
             /* Помощник плагина читает {conf} (steer-api.md, 1.4): файл кладётся здесь, до запуска, при
              * каждом сборе помощников — его содержимое входит и в подпись перезапуска (plugin.c). */

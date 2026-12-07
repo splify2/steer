@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "unit.h"
 
 static char g_tmp[256];
@@ -58,28 +59,45 @@ static int load(const char *tmpl) {
 
 static int has(const char *needle) { return strstr(g_msg, needle) != NULL; }
 
+static char g_reserved[80];
+
+static void record_reserved(const char *out, const char *dev) {
+    snprintf(g_reserved, sizeof(g_reserved), "%s/%s", out, dev);
+}
+
+static int reserved_devices(void) {
+    int n = 0;
+    g_reserved[0] = '\0';
+    for (size_t i = 0; i < g_spec.out_n; i++)
+        n += out_report_reserved_devices(&g_spec, &g_spec.out[i], record_reserved);
+    return n;
+}
+
 static void t_reserved_device(void) {
-    check("v2: all у AWG становится именем устройства", -1,
+    check("v2: all у AWG становится именем устройства, но спека принимается", 0,
           load("version: 2\noutputs:\n  all: { kind: awg }\n"));
-    check_str("  код отказа", "spec.device_reserved", g_code);
-    check("  назван выход и способ исправления", 1,
-          has("выход «all»: Linux не даёт создать устройство с именем «all» — переименуйте выход или задайте device"));
-    check("v2: явный default у интерфейса запрещён", -1,
-          load("version: 2\noutputs:\n  vpn: { kind: interface, device: default }\n"));
-    check_str("  код отказа", "spec.device_reserved", g_code);
-    check("  отдельно названы выход и устройство", 1, has("выход «vpn»") && has("устройство с именем «default»"));
-    check("v1: запрещён и не первый кандидат из devices", -1,
+    check("  одно предупреждение", 1, reserved_devices());
+    check_str("  назван выход и его устройство", "all/all", g_reserved);
+    check("v2: явный default принимается, в том числе у члена группы", 0,
+          load("version: 2\noutputs:\n  vpn: { kind: interface, device: default }\n"
+               "  pool: { kind: group, pick: order, members: [vpn] }\n"));
+    check("  группа не дублирует предупреждение члена", 1, reserved_devices());
+    check_str("  отдельно названы выход и устройство", "vpn/default", g_reserved);
+    check("v1: зарезервированный кандидат не ломает пул devices", 0,
           load("{\"schema\":2,\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"all\"]}}}"));
-    check_str("  код отказа", "spec.device_reserved", g_code);
-    check("  назван выход пула и кандидат", 1, has("выход «vpn»") && has("устройство с именем «all»"));
+    check("  предупреждение и для не первого кандидата", 1, reserved_devices());
+    check_str("  назван выход пула и кандидат", "vpn/all", g_reserved);
     check("v2: важен device, а не имя выхода; сравнение точное", 0,
           load("version: 2\noutputs:\n  all: { kind: awg, device: All }\n"
                "  default: { kind: interface, device: default0 }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
     check("v2: имена выходов без устройства не ограничены", 0,
           load("version: 2\noutputs:\n  all: { kind: direct }\n  default: { kind: block }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
     check("v2: имя группы не становится устройством", 0,
           load("version: 2\noutputs:\n  default: { kind: group, pick: order, members: [vpn] }\n"
                "  vpn: { kind: interface, device: wg0 }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
 }
 
 /* ---- каналы → правила, списки, клиенты ------------------------------------------------ */

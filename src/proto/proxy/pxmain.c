@@ -18,6 +18,7 @@
 #include "poolstart.h"
 
 #include "pktun.h"
+#include "device_name.h"
 #include "pxcmd.h"
 
 #define LOG_W2 "steer[warn]: "
@@ -274,6 +275,8 @@ static void px_race_fail(void *arg, int id, const char *why) {
 }
 
 int cmd_proxy(const struct pk_out *po) {
+    if (device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     const char *out_name = po->tun.name;
     size_t cnt = 0;

@@ -32,6 +32,7 @@
 #include "pool.h"
 #include "thrstack.h"
 #include "pktun.h"
+#include "device_name.h"
 #include "hy2cmd.h"
 #include "peerpath.h"
 #include "watchretry.h"
@@ -731,6 +732,8 @@ static void hy_race_fail(void *arg, int id, const char *why) {
 }
 
 int cmd_hysteria2(const struct pk_out *po) {
+    if (device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     const char *out_name = po->tun.name;
     size_t cnt = 0;

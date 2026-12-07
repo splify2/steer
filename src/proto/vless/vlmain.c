@@ -25,6 +25,7 @@
 #include "evline.h"
 #include "jsonw.h"
 #include "pktun.h"
+#include "device_name.h"
 
 /* Без слова tunnel: подъём выхода и разбор подписки — это ещё не туннель. */
 #define LOG_W2 "steer[warn]: "
@@ -403,6 +404,8 @@ static void vl_diag_insecure(const struct pk_out *po) {
 }
 
 int cmd_vless(const struct pk_out *po) {
+    if (device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     const char *out_name = po->tun.name;
     size_t cnt = 0;
