@@ -1,0 +1,23 @@
+--- a/lib/ngtcp2_conn.c
++++ b/lib/ngtcp2_conn.c
+@@ -1142,6 +1142,20 @@
+   p->version_info.available_versions = conn->vneg.available_versions;
+   p->version_info.available_versionslen = conn->vneg.available_versionslen;
+   p->version_info_present = 1;
++
++  /* Steer #40: use plain RFC 9000 for a client starting in v1 with
++     no other version to negotiate (see also RFC 9368, Section 8).  Keep it
++     for servers and when version negotiation or downgrade checks apply. */
++  if (!conn->server && conn->client_chosen_version == NGTCP2_PROTO_VER_V1 &&
++      conn->local.settings.original_version == NGTCP2_PROTO_VER_V1 &&
++      (conn->vneg.preferred_versionslen == 0 ||
++       (conn->vneg.preferred_versionslen == 1 &&
++        conn->vneg.preferred_versions[0] == NGTCP2_PROTO_VER_V1)) &&
++      conn->vneg.available_versionslen == sizeof(uint32_t)) {
++    uint32_t version;
++    ngtcp2_get_uint32be(&version, conn->vneg.available_versions);
++    p->version_info_present = version != NGTCP2_PROTO_VER_V1;
++  }
+ }
+ 
+ static void conn_update_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns) {

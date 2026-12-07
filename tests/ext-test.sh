@@ -407,6 +407,10 @@ if [ -n "$NSRC" ]; then
 	$CC $QCF -o "$BUILD/qcbatch" tests/qcbatch.c $QCSRC "$NGLIB" "$WLIB" -lpthread -lm
 	"$BUILD/qcbatch"
 
+	# Настоящие Initial и CONNECTION_CLOSE, но пакеты остаются в памяти.
+	${MAKE:-make} --no-print-directory qc-close-test BUILD="$BUILD" CC="$CC" \
+		NGTCP2_LIBRARY="$NGLIB" WOLFSSL_LIBRARY="$WLIB"
+
 	# qcserver и qcbench — пара замера; сам замер (сетевые пространства имён и netem, нужен root) —
 	# tests/qcbench.sh, здесь его короткая проверка «Brutal держит заданное, CUBIC проседает».
 	# shellcheck disable=SC2086
