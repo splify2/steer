@@ -608,8 +608,7 @@ struct spec_dns_up {
 };
 enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
 struct spec_dns {
-    /* `dns.mesh_clients` (I-273): заворачивать на резолвер и запросы DNS клиентов mesh-VPN
-     * (устройства tailscale*, zt*) к порту 53. По умолчанию 0: чужую сеть без просьбы не трогаем. */
+    /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
     int mesh_clients;
     long cache;                     /* записей кэша; 0 — кэша нет */
     /* Пределы срока жизни записи кэша, секунд: ответ живёт не меньше ttl_min и не дольше
@@ -723,6 +722,14 @@ struct spec {
      * свойство sha256 (64 знака и нуль), а не выбранный предел. */
     char prepared_key[65];
 };
+
+/* Общие имена для матчера nft, модели и diag. В lan.devices сохраняются только имена пользователя. */
+#define MESH_TS "tailscale"
+#define MESH_ZT "zt"
+#define MESH_NFT_NAMES "\"" MESH_TS "*\", \"" MESH_ZT "*\""
+static inline int mesh_device(const char *name) {
+    return !strncmp(name, MESH_TS, sizeof(MESH_TS)-1) || !strncmp(name, MESH_ZT, sizeof(MESH_ZT)-1);
+}
 
 /* ---- память спеки --------------------------------------------------------------------------
  *

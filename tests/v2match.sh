@@ -1201,7 +1201,7 @@ rules:
 EOF
 refused "family: 6 у списка srs — ещё не поддерживается" "ещё не поддерживается"
 
-# ---- dns.mesh_clients (I-273): заворот DNS клиентов mesh-VPN — только по просьбе ----------------
+# ---- SPL-00005: автоматический выбор mesh-устройств в правилах LAN ----
 printf 'a.example\n' > "$tmp/mesh.dom"
 y <<'EOF'
 version: 2
@@ -1215,20 +1215,52 @@ rules:
   - { name: m, to: [m], out: wg0 }
 EOF
 accepted "dns.mesh_clients: true — принимается"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if echo "$out" | grep -q 'iifname { "tailscale\*", "zt\*" } udp dport 53 counter redirect to :5300' &&
-   echo "$out" | grep -q 'iifname { "tailscale\*", "zt\*" } tcp dport 53 counter redirect to :5300'; then ok; else
-    bad "mesh_clients: true — заворот UDP и TCP :53 с tailscale*/zt*" "$(echo "$out" | grep -A8 'chain prerouting_dns')"; fi
+# Один и тот же селектор в обоих семействах и направлениях; один счётчик на группу,
+# даже когда имя уже введено явно. Классификация не зависит от поднятого интерфейса.
+mesh_case() {
+    out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S)" || { bad "mesh dry-run" "$out"; return; }
+    for expr in "iifname $1 ip daddr @wg0_dom " "iifname $1 ip6 daddr @wg0_dom6 " \
+                "oifname $1 ip saddr @wg0_dom " "oifname $1 ip6 saddr @wg0_dom6 " \
+                "iifname $1 udp dport 53 counter redirect" "iifname $1 tcp dport 53 counter redirect"; do
+        if [ "$(printf '%s\n' "$out" | grep -Fc "$expr")" = 1 ]; then ok; else bad "mesh selector: $expr" "$out"; fi
+    done
+}
+mesh='{ "tailscale*", "zt*", "br-lan" }'
+mesh_case "$mesh"
+sed -i '/^version:/a lan: { devices: [br-lan, tailscale0] }' "$tmp/s.yaml"
+mesh_case "$mesh"
+# FIB и tailnet раньше разметки (не уводим принтер/роутер в catch-all).
+case "$out" in *'fib daddr type { local, broadcast, multicast } return'*'100.64.0.0/10'*'ip6 daddr != fdfe:dcba:9876::/96'*'meta mark set'*) ok;; *) bad 'mesh bypass before mark' "$out";; esac
+case "$out" in *'meta mark set mark and 0xf0ffffff or 0x41000000 ct mark set ct mark and 0xb0ffffff or 0x41000000'*) ok;; *) bad 'masked skb/ct mark' "$out";; esac
+case "$out" in *'chain output_mark {'*) bad 'обычный OpenWrt не метит tailscaled' "$out";; *) ok;; esac
+sed 's/^lists:/clients: { me: { self: true } }\nlists:/;s/{ name: m,/{ for: me, name: m,/' "$tmp/s.yaml" > "$tmp/mesh-self.yaml"
+self="$(STEER_ROUTER_SELF=1 "$BIN" apply --dry-run --spec "$tmp/mesh-self.yaml" $S | sed -n '/chain output_mark {/,/^    }/p')"
+case "$self" in *'oifname { "tailscale*", "zt*" } return'*'udp sport 41641 return'*'meta mark and 0x00ff0000 != 0 return'*'meta mark set'*) ok;; *) bad 'mesh: защита выходного пакета и сокета DERP' "$self";; esac
+# Конкретный линк получает ingress для fake-IP; FIB только в запасной цепочке.
+ing="$(STEER_NFT_INGRESS=all "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S | sed -n '/chain ingress_mark {/,/^    }/p')"
+case "$ing" in *'"tailscale0"'*'ip daddr != 198.18.0.0/15 return'*'ip6 daddr != fdfe:dcba:9876::/96 return'*'meta mark set'*) ok;; *) bad 'mesh ingress' "$ing";; esac
 "$BIN" spec convert --spec "$tmp/s.yaml" > "$tmp/c1.yaml" 2>/dev/null
 "$BIN" spec convert --spec "$tmp/c1.yaml" > "$tmp/c2.yaml" 2>/dev/null
 if grep -q 'mesh_clients: true' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
     bad "mesh_clients — spec convert печатает поле и неподвижен" "$(grep -n mesh "$tmp/c1.yaml")"; fi
 sed -i 's/mesh_clients: true/mesh_clients: false/' "$tmp/s.yaml"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if ! echo "$out" | grep -q 'tailscale\*" } udp dport 53'; then ok; else bad "mesh_clients: false — завората нет"; fi
+mesh_case '{ "br-lan", "tailscale0" }'
+sed -i '/^lan:/d' "$tmp/s.yaml"
+mesh_case '"br-lan"'
 sed -i '/mesh_clients/d;/^dns:/d' "$tmp/s.yaml"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if ! echo "$out" | grep -q 'tailscale\*" } udp dport 53'; then ok; else bad "без mesh_clients завората нет (умолчание)"; fi
+mesh_case '"br-lan"'
+sed -i '/^version:/a dns: { mesh_clients: true }' "$tmp/s.yaml"
+sed -i 's/device: wg0/device: ztnew/' "$tmp/s.yaml"
+refused "mesh как выход — петля" "закольцуется"
+# 4 бита вне TS: 14 разных значений, не ноль и не ingress_seen.
+{ echo 'version: 2'; echo 'dns: { mesh_clients: true }'; echo 'outputs:'
+  for n in $(seq 1 14); do echo "  o$n: { kind: block }"; done; } > "$tmp/s.yaml"
+plan="$("$BIN" apply-plan --spec "$tmp/s.yaml" $S)"
+if [ "$(printf '%s\n' "$plan" | awk '$1 == "out" && $3 ~ /^[1-9a-e]000000$/ {print $3}' | sort -u | wc -l)" -eq 14 ]; then ok; else bad 'mesh: 14 разных меток вне TS' "$plan"; fi
+echo '  o15: { kind: block }' >> "$tmp/s.yaml"
+refused 'mesh: выход 15 — понятный отказ' '14 меток'
+sed -i 's/mesh_clients: true/mesh_clients: false/' "$tmp/s.yaml"
+accepted 'mesh выключен: ограничения в 14 выходов нет'
 y <<'EOF'
 version: 2
 dns:

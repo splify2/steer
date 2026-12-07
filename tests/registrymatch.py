@@ -93,6 +93,42 @@ exit 1
         assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
         return p
 
+    # Смена метки не даёт apply-commit права очищать всё ещё используемую таблицу.
+    mesh = tmp / "mesh.yaml"
+    mesh.write_text("version: 2\ndns: { mesh_clients: true }\noutputs:\n  a: { kind: interface, device: wg0 }\n")
+    state.mkdir()
+    registry.write_text("a 100000 305\n")
+    plan = run("apply-plan", path=mesh).stdout
+    assert "stale 100000 305" in plan and planned(plan) == {"a": (0x1000000, 305)}, plan
+    ip = tools / "ip"
+    ip.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$REGISTRY_TEST_TMP/ip.log"\nexit 1\n')
+    ip.chmod(0o755)
+    run("apply-commit", "--drop", "100000:305", path=mesh)
+    assert assigned(registry.read_text()) == planned(plan)
+    iplog = tmp / "ip.log"
+    assert not iplog.exists() or "flush table 305" not in iplog.read_text()
+    assert "stale " not in run("apply-plan", path=mesh).stdout
+    # После выключения режима старшие метки не должны удерживать 16 слотов каждая.
+    count = 211  # штатное поле OpenWrt, steer_mark_slots()
+    mesh.write_text("version: 2\noutputs:\n" + "".join(f"  o{i}: {{ kind: block }}\n" for i in range(count)))
+    registry.write_text("".join(f"o{i} {(i+1)<<24:x} {300+i}\n" for i in range(14)))
+    expanded = planned(run("apply-plan", path=mesh).stdout)
+    assert len({m for m, t in expanded.values()}) == count
+    assert all(expanded[f"o{i}"][1] == 300+i for i in range(14))
+    env["REGISTRY_TEST_MESH"] = "1"
+    for flag, verdict in [("true", "ok"), ("false", "note")]:
+        mesh.write_text(f"version: 2\ndns: {{ mesh_clients: {flag} }}\noutputs: {{ d: {{ kind: direct }} }}\n")
+        checks = json.loads(run("diag", path=mesh, code=1).stdout)["checks"]  # нет таблицы nft
+        rows = [r for r in checks if r["id"] == "mesh_client_ingress"]
+        assert {r["what"].split(":")[0] for r in rows} == {"tailscale0", "ztpeer"}, rows
+        assert len(rows) == 2 and all(r["verdict"] == verdict for r in rows), rows
+        if verdict == "note": assert all("Клиенты mesh-узлов" in r["why"] for r in rows)
+    del env["REGISTRY_TEST_MESH"]
+    ip.unlink()
+    shutil.rmtree(state)
+    if rt.exists(): shutil.rmtree(rt)
+    if "--mesh-only" in sys.argv: return
+
     # Нечего сохранять: ни пустых файлов, ни каталогов от валидного/негодного плана.
     for args in [("apply", "--dry-run"), ("apply-plan",), ("apply-plan", "--start")]:
         run(*args)
@@ -186,4 +222,5 @@ exit 1
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="steer-registry-") as temp:
         match(Path(sys.argv[1]).resolve(strict=True), Path(temp))
-    print("registrymatch: dry-run, plan, check, отказ и успешный Apply — ok")
+    print("registrymatch: mesh migration — ok" if "--mesh-only" in sys.argv else
+          "registrymatch: dry-run, plan, check, отказ и успешный Apply — ok")

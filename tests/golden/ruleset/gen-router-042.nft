@@ -65,7 +65,7 @@ table inet steer {
     }
     chain postrouting_fakeguard {
         type filter hook postrouting priority filter; policy accept;
-        ip daddr 198.18.0.0/15 oifname { "tailscale*", "zt*", "br-lan", "tailscale0", "ztrq4abcde" } counter drop comment "steer-fakeip-guard"
-        ip6 daddr fdfe:dcba:9876::/96 oifname { "tailscale*", "zt*", "br-lan", "tailscale0", "ztrq4abcde" } counter drop comment "steer-fakeip-guard"
+        ip daddr 198.18.0.0/15 oifname { "tailscale*", "zt*", "br-lan" } counter drop comment "steer-fakeip-guard"
+        ip6 daddr fdfe:dcba:9876::/96 oifname { "tailscale*", "zt*", "br-lan" } counter drop comment "steer-fakeip-guard"
     }
 }

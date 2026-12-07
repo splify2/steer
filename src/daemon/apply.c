@@ -108,35 +108,24 @@ static void registry_snapshot(void) {
     fclose(f);
 }
 
-static void cleanup_stale_routing(const struct spec *sp) {
-    for (size_t i = 0; i < g_oldreg_n; i++) {
-        int live = 0;
-        /* Живое — та же ПАРА «метка, таблица» у выхода с устройством. Одной метки мало: освободившуюся
-         * метку реестр отдаёт другому выходу, и правило прежнего владельца (`fwmark M lookup
-         * <его таблица>`) пережило бы его, уводя трафик нового в мёртвую таблицу. Так было на
-         * стенде QEMU 2026-10-13: WARP с двух туннелей сократили до одного, метку cf.2 получил
-         * kind: block, и его трафик пропадал в таблице steer_cf.2, не доходя до отказа. rule_drop
-         * снимает именно эту пару — правило нового владельца с другой таблицей не задевается. */
-        for (size_t k = 0; k < sp->out_n; k++)
-            if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == g_oldreg[i].mark &&
-                (!out_has_device(&sp->out[k]) ? 0 : sp->out[k].table == g_oldreg[i].table)) {
-                live = 1;
-                break;
-            }
-        if (live) continue;
-        char table[16];
-        snprintf(table, sizeof(table), "%d", g_oldreg[i].table);
-        rule_drop(g_oldreg[i].mark, g_oldreg[i].table);
-        rule_drop6(g_oldreg[i].mark, g_oldreg[i].table);
-        /* Таблицу — только ничью: её номер реестр тоже мог отдать другому выходу. */
-        int tlive = 0;
-        for (size_t k = 0; k < sp->out_n && !tlive; k++)
-            tlive = out_has_device(&sp->out[k]) && sp->out[k].table == g_oldreg[i].table;
-        if (tlive) continue;
-        const char *flush[] = { "ip", "route", "flush", "table", table, NULL };
-        run(flush);
-        route6_flush(g_oldreg[i].table);
+/* Правило принадлежит паре (метка, таблица), маршруты — только таблице. При
+ * смене раскладки метки mesh номер таблицы остаётся прежним. */
+static void cleanup_old_pair(const struct spec *sp, unsigned mark, int table) {
+    for (size_t k = 0; k < sp->out_n; k++) {
+        const struct output *o = &sp->out[k];
+        if (!out_has_device(o) || o->table != table) continue;
+        if (o->mark != mark) {
+            rule_drop(mark, table);
+            rule_drop6(mark, table);
+        }
+        return;
     }
+    routing_drop(mark, table);
+}
+
+static void cleanup_stale_routing(const struct spec *sp) {
+    for (size_t i = 0; i < g_oldreg_n; i++)
+        cleanup_old_pair(sp, g_oldreg[i].mark, g_oldreg[i].table);
 }
 
 /* ---- down: снять всё, что поставил движок ------------------------------------
@@ -1089,7 +1078,8 @@ int cmd_apply_plan(int argc, char **argv) {
     for (size_t i = 0; i < g_oldreg_n; i++) {
         int live = 0;
         for (size_t k = 0; k < cfg.out_n; k++)
-            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark) live = 1;
+            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark &&
+                cfg.out[k].table == g_oldreg[i].table) live = 1;
         if (!live) printf("stale %x %d\n", g_oldreg[i].mark, g_oldreg[i].table);
     }
     if (a.kelems) {
@@ -1134,8 +1124,7 @@ static int name_in_list(const char *list, const char *name) {
  *              с ядром, снятое сразу после nft -f, — recon_kernel_print);
  *   --route    привязать таблицы и правила этих выходов (apply_routing_one);
  *   --start    при старте со сторожем сохранить отказ Ethernet-выхода до первой пробы;
- *   --drop     снять правило и таблицу меток, которых больше не несёт ни один выход (как
- *              cleanup_stale_routing);
+ *   --drop     снять устаревшие пары метка/таблица; таблицу очищать только без владельца;
  *   --awg      настроить устройства kind=awg (awg_apply_all — поверх, живые сессии не рвутся) и
  *              снять устройства убранных выходов;
  *   --masq     masquerade выходов на телефоне (iptables_masq_sync);
@@ -1194,12 +1183,7 @@ int cmd_apply_commit(int argc, char **argv) {
         unsigned mark = 0;
         int table = 0;
         if (sscanf(p, "%x:%d", &mark, &table) == 2 && mark && !(mark & ~STEER_MARK_MASK)) {
-            int live = 0;
-            for (size_t k = 0; k < cfg.out_n; k++)
-                if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == mark) live = 1;
-            if (!live) {
-                routing_drop(mark, table);
-            }
+            cleanup_old_pair(&cfg, mark, table);
         }
         const char *e = strchr(p, ',');
         if (!e) break;

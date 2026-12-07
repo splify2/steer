@@ -2739,7 +2739,13 @@ static void pn_kernel_sets(struct pn_emit *pe, const char *text) {
             struct nft_set *s = ir_set_add(pe->t, "lan_dev", "ifname");
             if (s) {
                 ir_gap(s);
+                if (pe->sp->dns.mesh_clients) {
+                    s->flags |= NFT_SET_INTERVAL;
+                    ir_set_value(s, "\"" MESH_TS "*\"");
+                    ir_set_value(s, "\"" MESH_ZT "*\"");
+                }
                 for (size_t i = 0; i < pe->sp->lan_dev_n; i++) {
+                    if (pe->sp->dns.mesh_clients && mesh_device(pe->sp->lan_dev[i])) continue;
                     char q[96];
                     snprintf(q, sizeof(q), "\"%s\"", pe->sp->lan_dev[i]);
                     ir_set_value(s, q);
@@ -2813,7 +2819,7 @@ static struct nft_chain *queue_chain(struct nft_table *t, const char *name, cons
     return c ? c : ir_base_chain_add(t, name, "filter", hook, NULL, prio);
 }
 
-static int emit_queue_handler(struct nft_table *t, const struct plugin_kind *k, const struct output *o, int first, struct err *e) {
+static int emit_queue_handler(struct nft_table *t, const struct spec *sp, const struct plugin_kind *k, const struct output *o, int first, struct err *e) {
     if (o->plg.queues_n < 2 || !o->mark) return err_set(e, "outputs.%s: не выданы очереди или метка", o->name);
     unsigned probe = k->queue.probe, gen = k->queue.generated;
     struct nft_rule *r;
@@ -2824,7 +2830,7 @@ static int emit_queue_handler(struct nft_table *t, const struct plugin_kind *k, 
     }
     r = ir_rule(queue_chain(t, "queue_probe", "output", -150));
     ir_x(r, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK | probe, o->mark | probe);
-    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, o->mark | probe);
+    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), o->mark | probe);
     /* After torrent's short observation window has been released, but before fw4/forward. */
     struct nft_chain *guard = ir_chain_find(t, "forward_torrent");
     if (!guard) guard = queue_chain(t, "queue_slow_path", "forward", -1);
@@ -2869,7 +2875,7 @@ int plugin_emit_all(struct nft_rs *rs, const struct spec *sp, struct err *e) {
             for (size_t oi = 0; oi < sp->out_n; oi++) {
                 const struct output *o = &sp->out[oi];
                 if (out_plugin_kind(o) != pk) continue;
-                if (pk->queue.original && emit_queue_handler(pe.t, pk, o, first, e)) return -1;
+                if (pk->queue.original && emit_queue_handler(pe.t, sp, pk, o, first, e)) return -1;
                 first = 0;
                 for (size_t f = 0; f < pk->nft_n; f++)
                     if (pn_emit_file(&pe, pl, pk->nftp[f], o, e) != 0) return -1;
