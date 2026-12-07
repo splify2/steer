@@ -70,7 +70,8 @@ static int ask_daemon(const char *line, const char *spec, const char *state_dir)
     return ctlcall_forward(line, spec, state_dir, 10);
 }
 
-int dnsd_main(int argc, char **argv);
+int dnsd_main(int argc, char **argv, int (*retire)(pid_t));
+int dnsd_retire_orphan(pid_t pid);
 /* steer dns-probe — проверка DNS-серверов слоем апстримов резолвера (src/dnsd/dprobe.c). */
 int dns_probe_main(int argc, char **argv);
 void dns_probe_usage_flags(FILE *f);
@@ -252,7 +253,7 @@ int main(int argc, char **argv) {
         if (!strcmp(cmd, "ctl")) return ctl_client_main(argc - 2, argv + 2);
         if (!strcmp(cmd, "dns-probe")) return dns_probe_main(argc - 2, argv + 2);
         if (!strcmp(cmd, "plugin")) return pm_main ? pm_main(argc - 2, argv + 2) : no_plugin_mgr();
-        return dnsd_main(argc - 2, argv + 2);
+        return dnsd_main(argc - 2, argv + 2, dnsd_retire_orphan);
     }
 
     struct cli_args a;

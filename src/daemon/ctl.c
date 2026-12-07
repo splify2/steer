@@ -1566,7 +1566,7 @@ static void mem_diag(struct conn *c, struct cbuf *r) {
         memcpy(d->view, d->sp, sizeof(*d->view));
         outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
         fwcheck_reset_cache();
-        code = diag_emit(d->view, d->gr, f);
+        code = diag_emit(d->view, d->gr, f, supd_dnsd_state(d->sup));
     }
     mem_end(&m, r, code);
 }

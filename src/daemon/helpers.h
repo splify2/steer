@@ -180,7 +180,8 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
  * сразу, как выйдут. Упавшим, ждущим паузы, пауза сбрасывается. */
 void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn);
 
-/* Помощник pid вышел (status — как из waitpid). Возвращает его слот (NULL — не наш): pid снят,
+/* Помощник pid вышел (status — как из waitpid; -1 — потеря связи с забранным процессом).
+ * Возвращает его слот (NULL — не наш): pid снят,
  * назначен срок следующего запуска, в журнал сказано, почему. */
 struct helper *helpers_exited(struct helper_set *s, pid_t pid, int status);
 

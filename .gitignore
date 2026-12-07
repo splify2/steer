@@ -44,6 +44,7 @@ build/upmatch
 build/tgwsfailmatch
 build/bench
 build/dnsmatch
+build/dnsd-recovery
 build/specmatch
 build/failovermatch
 build/rrkeepmatch

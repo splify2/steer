@@ -175,7 +175,7 @@ struct supd {
     int ad_ph, ad_p1, ad_legacy;
     char ad_ans[16];
     size_t ad_an;
-    pid_t ad_pid;
+    pid_t ad_pid, replace_pid;
     struct loop_timer *ad_tm, *verdict_tm;
     /* Метка помощников «чей я» (шапка, «Помощники демона не переживают»): «STEER_SUPD=…» для
      * putenv в ребёнке, и pid демона — для проверки getppid() там же. */
@@ -1263,14 +1263,14 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg);
 
 /* Подключиться к живому резолверу этого каталога состояния: дескриптор соединения, *pid — его
  * pid (SO_PEERCRED); -1 — живого нет (сокета нет, никто не слушает) или собеседник не root. */
-static int dnsd_connect(pid_t *pid) {
+static int dnsd_connect_mode(pid_t *pid, int flags) {
     struct sockaddr_un a;
     memset(&a, 0, sizeof(a));
     a.sun_family = AF_UNIX;
     if ((size_t)snprintf(a.sun_path, sizeof(a.sun_path), "%s/" DNSD_CTL_SOCK, steer_state_dir()) >=
             sizeof(a.sun_path))
         return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | flags, 0);
     if (fd < 0) return -1;
     struct ucred uc;
     socklen_t l = sizeof(uc);
@@ -1282,6 +1282,17 @@ static int dnsd_connect(pid_t *pid) {
     }
     *pid = uc.pid;
     return fd;
+}
+
+static int dnsd_connect(pid_t *pid) { return dnsd_connect_mode(pid, 0); }
+
+/* Сокет появляется после bind порта DNS. Не ждать места в очереди из цикла diag. */
+static int dnsd_listening(void) {
+    pid_t pid;
+    int fd = dnsd_connect_mode(&pid, SOCK_NONBLOCK);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
 }
 
 /* Ждать закрытия соединения резолвером (его выхода) до ms. 1 — закрыл. */
@@ -1342,6 +1353,25 @@ static int dnsd_down(pid_t *pid) {
     }
     dnsd_kill(fd, *pid);
     return 1;
+}
+
+/* Вызывается НОВЫМ dnsd после exec и загрузки первой таблицы. Старый отвечает до
+ * этого момента. Просьба down гасит только сироту; busy, таймаут и смена PID —
+ * не разрешение убить процесс или занять его порт. Повтором заведует супервизор. */
+int dnsd_retire_orphan(pid_t expected) {
+    pid_t pid;
+    int fd = dnsd_connect(&pid);
+    /* Срок сироты мог истечь, пока новый процесс читал списки. Только если
+     * прежнего процесса точно уже нет, можно не ждать очередного запуска. */
+    if (fd < 0) return kill(expected, 0) < 0 && errno == ESRCH ? 0 : -1;
+    char reply[3];
+    struct timeval tv = { .tv_sec = 2 };
+    int ok = pid == expected && setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+             send(fd, "down\n", 5, MSG_NOSIGNAL) == 5 &&
+             recv(fd, reply, sizeof(reply), MSG_WAITALL) == sizeof(reply) &&
+             !memcmp(reply, "ok\n", 3) && dnsd_gone(fd, 3000);
+    close(fd);
+    return ok ? 0 : -1;
 }
 
 /* Резолвер не нужен (спеки нет, движок выключен), а прежний демон оставил живой — погасить, а не
@@ -1433,7 +1463,7 @@ static void ad_spawn_own(struct supd *s) {
         struct helper *h = &s->set.h[i];
         if (!h->table || h->pid != old) continue;
         h->pid = 0;
-        if (dnsd_spawn(s, h) == 0) loop_child(s->l, h->pid, child_cb, s);
+        (void)dnsd_spawn(s, h);
         break;
     }
     supd_kick(s);
@@ -1499,7 +1529,12 @@ static void ad_conn_cb(struct supd *s) {
         loop_timer_stop(s->ad_tm);
         fprintf(stderr, "steer[info] supervise: dnsd подхвачен (pid %d) — резолвер пережил прежний "
                         "демон\n", (int)s->ad_pid);
-        tab_send(s, 1, NULL);
+        if (!tab_send(s, 1, NULL)) {
+            /* При заборе резолвер не ждёт в read: он обслуживает старую таблицу.
+             * Отдать его обратно и повторить забор, а не оставить на старых правилах. */
+            fprintf(stderr, LOG_SW "не удалось передать таблицу подхваченному dnsd — повторю забор\n");
+            child_cb(s->l, s->ad_pid, -1, s);
+        }
         return;
     }
     if (!strcmp(s->ad_ans, "busy\n")) {
@@ -1524,7 +1559,7 @@ static void dn_conn_cb(struct loop *l, int fd, uint32_t events, void *arg) {
     dn_conn_close(s);
     for (size_t i = 0; i < s->set.n; i++)
         if (s->set.h[i].table && s->set.h[i].pid) {
-            child_cb(s->l, s->set.h[i].pid, 0, s);
+            child_cb(s->l, s->set.h[i].pid, -1, s);
             break;
         }
 }
@@ -1539,23 +1574,17 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
     if (s->ad_ph) return 1;               /* забор уже идёт */
     int c = dnsd_connect(&pid);
     if (c < 0) return 0;
-    /* Резолвер другой сборки не забирается. После обновления пакета перезапуск службы оставляет
-     * резолвер прежнего демона жить (supd_stop_keep_dnsd) — но это процесс прежнего бинарника: формат
-     * таблицы и просьб у него свой, и новый код резолвера без этого не заработал бы до следующей
-     * остановки. Такой гасится, и сразу поднимается свой: перерыв DNS — запуск резолвера, а не весь
-     * перезапуск демона. Сверка — файл программы (устройство и inode): заменённый пакетом файл у
-     * живого процесса остаётся прежним inode. Не узнать (нет /proc) — забирать, как раньше. */
-    {
-        char pe[64];
-        struct stat me, it;
-        snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)pid);
-        if (stat("/proc/self/exe", &me) == 0 &&
-            (stat(pe, &it) != 0 || it.st_dev != me.st_dev || it.st_ino != me.st_ino)) {
-            fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) — другой сборки: гашу и поднимаю свой\n",
-                    (int)pid);
-            dnsd_kill(c, pid);
-            return 0;
-        }
+    /* Не отдаём новую таблицу другому бинарнику. Старый освободит порт по
+     * просьбе подготовленного преемника, а не до fork и чтения списков. */
+    char pe[64];
+    struct stat me, it;
+    snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)pid);
+    if (stat("/proc/self/exe", &me) == 0 &&
+        (stat(pe, &it) != 0 || it.st_dev != me.st_dev || it.st_ino != me.st_ino)) {
+        fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) — другой сборки: готовлю замену\n", (int)pid);
+        s->replace_pid = pid;
+        close(c);
+        return 0;
     }
     int p[2];
     if ((legacy ? pipe2(p,O_CLOEXEC) : socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,p)) != 0) {
@@ -1611,9 +1640,11 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
 
 /* 0 — запущен свой ребёнок, 1 — забран живой (loop_child ему не нужен), -1 — не вышло. */
 static int dnsd_spawn(struct supd *s, struct helper *h) {
+    pid_t replace = s->replace_pid;
+    s->replace_pid = 0;
     int p[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) != 0) return -1;
-    const char **av = malloc((8 + s->dnsd_flag_n) * sizeof(*av));
+    const char **av = malloc((10 + s->dnsd_flag_n) * sizeof(*av));
     if (!av) { close(p[0]); close(p[1]); return -1; }
     size_t n = 0;
     av[n++] = s->self;
@@ -1624,6 +1655,12 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
         av[n++] = "--state-dir";
         av[n++] = steer_state_dir();
     }
+    char oldpid[32];
+    if (replace) {
+        snprintf(oldpid, sizeof(oldpid), "%d", (int)replace);
+        av[n++] = "--retire-orphan";
+        av[n++] = oldpid;
+    }
     for (size_t i = 0; s->dnsd_flags[i]; i++) av[n++] = s->dnsd_flags[i];
     av[n] = NULL;
     char a0[PATH_MAX + 8];
@@ -1633,16 +1670,30 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     if (pid == 0) {
         loop_child_reset();
         child_fd3(p[0]);
-        execv(s->self, (char *const *)av);
+        /* apk может заменить путь раньше, чем перезапустит этот демон. */
+        execv("/proc/self/exe", (char *const *)av);
         _exit(127);
     }
     free(av);
     close(p[0]);
     fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
     tab_close(s);
+    if (loop_child(s->l, pid, child_cb, s) != 0) {
+        /* Без регистрации SIGCHLD не снимет pid из слота и не назначит повтор. */
+        close(p[1]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        fprintf(stderr, LOG_SW "не удалось поставить dnsd под надзор — повторю запуск\n");
+        return -1;
+    }
     helper_started(h, pid);
     if(tab_socket_attach(s,p[1])!=0) { close(p[1]);kill(pid,SIGTERM);return 0; }
-    tab_send(s, 1, NULL);
+    if (!tab_send(s, 1, NULL)) {
+        /* Без первой таблицы ребёнок блокируется в read, не открыв DNS-порт.
+         * EOF даёт ему выйти и запускает штатный повтор через SIGCHLD. */
+        fprintf(stderr, LOG_SW "не удалось передать первую таблицу dnsd — повторю запуск\n");
+        tab_close(s);
+    }
     return 0;
 }
 
@@ -1657,9 +1708,7 @@ static int start_one(struct helper *h, void *arg) {
     struct supd *s = arg;
     if (s->enabled && !s->enabled()) return -1;
     if (h->table) {
-        int rc = start_dnsd(s, h);
-        if (rc < 0) return -1;
-        if (rc == 1) return 0;          /* забран живой: о его выходе скажет dn_conn */
+        return start_dnsd(s, h) < 0 ? -1 : 0;
     } else {
         /* Программы плагина нет (каталог плагина повреждён или снят вручную): так же — одна строка в
          * журнал, причина в status, повтор по паузе; переставят плагин — следующая попытка запустит. */
@@ -1819,6 +1868,21 @@ struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_f
  * перенаправление DNS. */
 int dnsd_wanted(void) {
     return 1;
+}
+
+enum dnsd_state supd_dnsd_state(const struct supd *s) {
+    if (!s) return dnsd_listening() ? DNSD_RUNNING : DNSD_UNSUPERVISED;
+    for (size_t i = 0; i < s->set.n; i++) {
+        const struct helper *h = &s->set.h[i];
+        if (!h->table || h->gone) continue;
+        if (!h->pid) return dnsd_listening() ? DNSD_PREVIOUS : DNSD_RETRY;
+        if (s->ad_ph || s->dn_fd < 0 || (s->dn_ack && !s->tab_result_seq)) return DNSD_STARTING;
+        /* Свой ребёнок после отказа от первой таблицы выходит до bind. Отказ от
+         * последующей (в том числе после adopt) не отменяет прежней рабочей таблицы. */
+        if (s->dn_conn < 0 && s->tab_result_seq == 1 && s->tab_result == 2) return DNSD_RETRY;
+        return DNSD_RUNNING;
+    }
+    return DNSD_ABSENT;
 }
 
 /* ---- состав -------------------------------------------------------------------------------- */

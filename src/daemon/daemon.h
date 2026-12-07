@@ -111,7 +111,10 @@ int cmd_apply_commit(int argc, char **argv);
 int cmd_status(const char *spec, int fast);
 int cmd_diag(const char *spec);
 /* Отчёт diag по готовой спеке и группам — в поток out; код подкоманды (diag.c). */
-int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out);
+enum dnsd_state { DNSD_UNSUPERVISED, DNSD_ABSENT, DNSD_RETRY, DNSD_PREVIOUS, DNSD_STARTING, DNSD_RUNNING };
+struct supd;
+enum dnsd_state supd_dnsd_state(const struct supd *s);
+int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dnsd_state dnsd);
 int cmd_down(void);
 int cmd_supervise(const char *spec);
 /* Поднимать ли резолвер (ответ needs-dnsd; supd.c) — им же решает супервизор демона (supd.c). */

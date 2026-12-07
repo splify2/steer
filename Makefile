@@ -1299,3 +1299,12 @@ test: exit-watch-test
 country-instances-test: all $(BUILD)/pkhooks
 	python3 -B tests/country-instances.py
 test: country-instances-test
+
+.PHONY: dnsd-recovery-test
+test: dnsd-recovery-test
+dnsd-recovery-test: $(BUILD)/dnsd-recovery
+	@set -e; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; cp $< "$$d/steerd"; "$$d/steerd" "$$d"
+$(BUILD)/dnsd-recovery: tests/dnsd-recovery.c $(CORE_SRC) $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -o $@ tests/dnsd-recovery.c $(filter-out src/daemon/main.c,$(CORE_SRC)) \
+	    -Wl,--wrap=loop_child,--wrap=open_memstream -ffunction-sections -fdata-sections -Wl,--gc-sections

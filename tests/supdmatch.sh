@@ -354,7 +354,7 @@ spec5() {
 '"channels":[{"name":"c","match":{"domains_files":["%s"]},"out":"t"}]}\n' "$1" > "$tmp/spec5.json"
 }
 d5() {   # d5 ЖУРНАЛ [СПЕКА] — демон стенда в фоне, pid — в $!
-    "$BIN" daemon --supervise $self_uid --socket "$tmp/s5.sock" --spec "${2:-$tmp/spec5.json}" \
+    "${D5_BIN:-$BIN}" daemon --supervise $self_uid --socket "$tmp/s5.sock" --spec "${2:-$tmp/spec5.json}" \
         --state-dir "$tmp/st5" \
         --dnsd-flag --listen-port --dnsd-flag "$LPORT5" --dnsd-flag --upstream-port --dnsd-flag "$UPORT" \
         --dnsd-flag --orphan-timeout --dnsd-flag 4 2>"$tmp/$1" &
@@ -416,6 +416,38 @@ kill -TERM "$D"; wait "$D" 2>/dev/null; D=""
 wait_for '[ "$(gone "$DN5")" = gone ]' 2
 check "  SIGTERM новому демону гасит и забранный резолвер" "gone no" \
     "$(gone "$DN5") $([ -S "$tmp/st5/dnsd-ctl.sock" ] && echo yes || echo no)"
+
+# Как у post-upgrade: прежний inode продолжает отвечать после TERM с маркером;
+# следующая сборка готовит свою таблицу, обслуживает DNS и больше от старой не зависит.
+mkdir -p "$tmp/pkg"
+cp "$(dirname "$BIN")/steerd" "$tmp/pkg/steerd"
+d5 oldpkg.err; D=$!
+wait_for '[ -n "$(dn5 oldpkg.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+DN5="$(dn5 oldpkg.err запущен)"
+# Один и тот же state-dir не даёт права останавливать обслуживающий процесс другого демона.
+printf '0\n' > "$tmp/pkg/empty.table"
+timeout 5 "$tmp/pkg/steerd" dnsd --table-fd 3 --retire-orphan "${DN5:-0}" --state-dir "$tmp/st5" \
+    --listen-port "$LPORT5" 3<"$tmp/pkg/empty.table" 2>"$tmp/pkg/busy.err"
+check "замена при живом хозяине: отказ, прежний dnsd продолжает отвечать" "1 0" \
+    "$? $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+: > "$tmp/st5/restart"
+kill -TERM "$D"; wait "$D"; D=""
+check "restart пакета: старый dnsd отвечает до запуска нового демона" "0" "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+D5_BIN="$tmp/pkg/steerd"; d5 newpkg.err; D=$!; unset D5_BIN
+wait_for '[ -n "$(dn5 newpkg.err запущен)" ] && grep -q "dnsd table result seq=1 accepted" "$tmp/newpkg.err"' 8
+check "замена inode: старый не забран, новый принял таблицу и отвечает" "1 0" \
+    "$(grep -c "pid $DN5) — другой сборки" "$tmp/newpkg.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+# Снова restart без смены inode; смерть уже подхваченного процесса приходит по EOF, не SIGCHLD.
+: > "$tmp/st5/restart"
+kill -TERM "$D"; wait "$D"; D=""
+D5_BIN="$tmp/pkg/steerd"; d5 adopted.err; D=$!; unset D5_BIN
+wait_for '[ -n "$(dn5 adopted.err подхвачен)" ]' 5
+DN5="$(dn5 adopted.err подхвачен)"
+if [ -n "$DN5" ]; then kill -KILL "$DN5"; fi
+wait_for '[ -n "$(dn5 adopted.err запущен)" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)" = 0 ]' 10
+check "потеря подхваченного dnsd: причина без выдуманного кода, запущена замена" "1 0" \
+    "$(grep -c 'соединение с подхваченным процессом закрыто — перезапуск' "$tmp/adopted.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+kill -TERM "$D"; wait "$D"; D="" DN5=""
 
 d5 d5c.err; D=$!
 wait_for '[ -n "$(dn5 d5c.err запущен)" ]' 5

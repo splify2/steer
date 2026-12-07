@@ -15,7 +15,38 @@
 #include "procscan.h"
 #include "unit.h"
 
-int main(void) {
+static void dns_case(const char *exe, const char *cmd, const char *state, const char *extra, int expected) {
+    int ready[2];
+    if (pipe(ready)) exit(2);
+    pid_t pid = fork();
+    if (!pid) {
+        close(ready[0]);
+        if (dup2(ready[1], 1) < 0) _exit(126);
+        execl("/proc/self/exe", exe, "--platform", "openwrt", cmd, "--state-dir", state, extra, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) exit(2);
+    close(ready[1]);
+    char c;
+    check("child exec", 1, read(ready[0], &c, 1));
+    close(ready[0]);
+    check(cmd, expected, proc_dnsd_find(state, "/default"));
+    check("не чужой экземпляр", 0, proc_dnsd_find("/different-instance", "/default"));
+    kill(pid, SIGTERM);
+    waitpid(pid, NULL, 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--platform")) {
+        puts("ready"); fflush(stdout); pause(); return 0;
+    }
+    char state[64];
+    snprintf(state, sizeof state, "/tmp/procscanmatch-%d", (int)getpid());
+    dns_case("/usr/bin/steer", "dnsd", state, NULL, 1);
+    dns_case("/usr/sbin/steerd", "dnsd", state, NULL, 1);
+    dns_case("logger", "steer dnsd", state, NULL, 0);
+    dns_case("steer", "dnsd-table", state, NULL, 0);
+    dns_case("steer", "dnsd", state, "--selftest", 0);
     static char pad[4096 + 1];
     char want[64], prefix[64], other[64];
     int q = 10000 + (int)(getpid() % 50000);

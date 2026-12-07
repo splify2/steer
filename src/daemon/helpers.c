@@ -382,7 +382,10 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         }
         if (h->delay_ms > cap) h->delay_ms = cap;
         h->next_ms = now + h->delay_ms;
-        if (!h->gone)
+        if (!h->gone && st == -1)
+            fprintf(stderr, "steer[warn] supervise: %s: соединение с подхваченным процессом закрыто — перезапуск через %ld с\n",
+                    hname(h, nb, sizeof(nb)), h->delay_ms / 1000);
+        else if (!h->gone)
             fprintf(stderr, "steer[warn] supervise: %s вышел (%s %d) — перезапуск "
                             "через %ld с\n", hname(h, nb, sizeof(nb)),
                     WIFEXITED(st) ? "код" : "сигнал",

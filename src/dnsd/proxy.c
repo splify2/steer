@@ -2595,11 +2595,12 @@ int run_proxy(int listen_port, int upstream_port) {
     tcp_close_all();
     dup_close_all();
     dlog_close();
-    adopt_close();
     if (g_nlk_fd >= 0) close(g_nlk_fd);
     if (g_up_fd >= 0) close(g_up_fd);
     if (g_table_fd >= 0) close(g_table_fd);
     close(g_listen_fd);
+    /* EOF подтверждает преемнику, что порт уже свободен (dnsd_retire_orphan). */
+    adopt_close();
     /* Последняя строка резолвера без демона («… — выхожу») записана прямо перед выходом из
      * цикла и лежит в трубе stderr → syslog непрочитанной: дочитать её здесь (adopt.c), после
      * всего, что при уборке ещё могло что-то сказать. */

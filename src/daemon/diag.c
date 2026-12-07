@@ -672,7 +672,7 @@ int cmd_diag(const char *spec) {
     /* Приговор выносится тому устройству, которое несёт трафик, — тому же, о котором
      * рассказывает status и к которому привязал таблицу apply (outputs_adopt_active). */
     outputs_adopt_active(&cfg);
-    return diag_emit(&cfg, &gr, stdout);
+    return diag_emit(&cfg, &gr, stdout, supd_dnsd_state(NULL));
 }
 
 /* Сам отчёт — в поток out, по спеке и группам вызывающего: подкоманда читает спеку сама, демон
@@ -754,7 +754,7 @@ static void diag_mesh_clients(const struct spec *sp, const struct groups *gr) {
     freeifaddrs(ifs);
 }
 
-int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
+int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dnsd_state dnsd) {
     g_diag_out = out;
     g_diag_first = 1;
     g_diag_warn = g_diag_fail = 0;
@@ -910,12 +910,18 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
              redir ? "запросы DNS заворачиваются на ядро steer"
                    : "запросы DNS на ядро steer не заворачиваются",
              redir ? "" : "доменные каналы без этого не работают вовсе — примените настройку");
-        /* Обходом /proc, а не pgrep: у демона резолвер — его ребёнок с argv[0] «…/steer»
-         * (docs/architecture.md, «4а»), без демона — экземпляр procd с той же строкой. */
-        int alive = proc_cmdline_find("steer dnsd", 0);
-        diag("dnsd", alive ? "ok" : "fail",
-             alive ? "резолвер доменных каналов работает" : "резолвер доменных каналов не запущен",
-             alive ? "" : "запустите: /etc/init.d/steer restart");
+        if (dnsd == DNSD_UNSUPERVISED)
+            dnsd = proc_dnsd_find(steer_state_dir(), plat()->state_dir) ? DNSD_RUNNING : DNSD_ABSENT;
+        if (dnsd == DNSD_STARTING)
+            diag("dnsd", "note", "резолвер запускается или переходит к новому демону", "повторите диагностику после запуска");
+        else if (dnsd == DNSD_PREVIOUS)
+            diag("dnsd", "warn", "прежний резолвер ещё работает — демон повторит запуск нового", "см. журнал steer");
+        else if (dnsd == DNSD_RETRY)
+            diag("dnsd", "fail", "резолвер не запущен — демон повторит запуск", "см. причину выхода в журнале steer");
+        else
+            diag("dnsd", dnsd == DNSD_RUNNING ? "ok" : "fail",
+                 dnsd == DNSD_RUNNING ? "резолвер доменных каналов работает" : "резолвер доменных каналов не запущен",
+                 dnsd == DNSD_RUNNING ? "" : "запустите: /etc/init.d/steer restart");
 
         /* DoH — ловушка, которую движок не решает, но обязан назвать. Клиент с DoH
          * резолвит сам, fake-IP не появляется, и выглядит это как «список не работает»

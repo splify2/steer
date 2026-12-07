@@ -479,12 +479,11 @@ check "набор: адресов в ядре — столько, сколько
 # ---- резолвер жив — по /proc своего пространства PID -----------------------------
 check "резолвера нет — fail" "fail" "$($DIAG diag --spec "$tmp/vless-dom.json" 2>/dev/null | verdict dnsd)"
 mkdir -p "$tmp/fake"
-printf '#!/bin/sh\nsleep 30\n' > "$tmp/fake/steer"
-chmod +x "$tmp/fake/steer"
-"$tmp/fake/steer" dnsd &
+ln -s "$(realpath "$DIAG")" "$tmp/fake/steerd"
+"$tmp/fake/steerd" dnsd --spec "$tmp/vless-dom.json" --state-dir "$tmp/state" --listen-port 15330 2>"$tmp/dnsd.err" &
 FPID=$!
-sleep 0.2
-check "процесс «…/steer dnsd» есть — ok" "ok" "$($DIAG diag --spec "$tmp/vless-dom.json" 2>/dev/null | verdict dnsd)"
+for _i in $(seq 1 50); do [ -S "$tmp/state/dnsd.sock" ] && break; sleep .1; done
+check "отдельный …/steerd dnsd — ok" "ok" "$($DIAG diag --spec "$tmp/vless-dom.json" --state-dir "$tmp/state" 2>/dev/null | verdict dnsd)"
 kill "$FPID" 2>/dev/null
 wait "$FPID" 2>/dev/null
 
