@@ -21,7 +21,7 @@ struct output *out_by_name(const struct spec *sp, const char *n) {
     return NULL;
 }
 const struct group_cfg *out_group(const struct output *o) { (void)o; return NULL; }
-int group_carded(const struct output *o) { (void)o; return 0; }
+int group_carded(const struct output *o) { return o->grp.members_n != 0; }
 void conntrack_evict(unsigned mark, unsigned mask) { (void)mark; (void)mask; }
 
 static int evictions;
@@ -75,6 +75,24 @@ int main(void) {
     reroute_evict(old, &sp, &gr);
     check(evictions == 1 && last_mark == out->mark && last_mask == spec_mark_write_mask(&sp),
           "снятие по правилу прежнего владельца учитывает mesh-маску");
+    reroute_snap_free(old);
+
+    /* Одно правило ведёт в ту же группу, поменялся только выбранный член. */
+    unsigned members[] = {1, 2};
+    struct output ports[] = {
+        { .name = "all", .kind = &marked, .mark = 0x100000, .grp = { .members = members, .members_n = 2 } },
+        { .name = "a", .kind = &marked, .mark = 0x200000 },
+        { .name = "b", .kind = &marked, .mark = 0x300000 },
+    };
+    sp.out = ports; sp.out_n = 3; sp.dns.mesh_clients = 0; rule.disabled = 0;
+    evictions = 0;
+    old = reroute_snap(&sp);
+    ports[0].grp.cur = 1;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions, "смена члена группы не снимает записи её листьев");
+    rule.disabled = 1;
+    reroute_evict(old, &sp, &gr);
+    check(evictions == 3, "удаление самого правила, напротив, затрагивает группу и оба листа");
     reroute_snap_free(old);
 
     /* Перекрытия: длинный [10,1000] накрывает короткие после себя; [2000,2010] отдельно. */

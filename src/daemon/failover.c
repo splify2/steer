@@ -2199,6 +2199,7 @@ struct fo_run {
     const struct output *via;
     int via_down;
     int cur, first_h;
+    int prev_member;                   /* подтверждённый выбор из groups, до подбора по device */
     size_t k;
     const char *chosen;
     int streak, new_streak, by_latency, cur_dead;
@@ -2895,31 +2896,13 @@ static void out_finish(struct fo_run *r) {
     int pin_map = r->named && gcf->pick != PICK_BALANCE;
     int transition = pending || strcmp(was, chosen ? chosen : "-");
     if (chosen) {
+        int bound = 1;
+        int prev = pin_map ? r->prev_member : r->cur;
+        int member_changed = pin_map && prev != r->pk;
         /* У выхода-одиночки кандидат — он сам, и chosen указывает в его же device. */
         if (chosen != o->device) snprintf(o->device, sizeof(o->device), "%s", chosen);
-        if (pending || strcmp(was, chosen) != 0) {
-            int bound = !bind_device(o, chosen);
-            const char *why = !was[0] ? "start" : !strcmp(was, "-") ? "recovered"
-                            : r->cur < 0 ? "spec" : r->by_latency ? "latency"
-                            : r->cur_dead ? "down" : "preferred";
-            /* Группа v2: тот же член, но у него сменился лист (вложенная группа переключилась) —
-             * leaf; у manual смена члена — только выбором человека. */
-            int had = was[0] && strcmp(was, "-") != 0;
-            if (r->named && had && r->cur >= 0 && r->cur == r->pk) why = "leaf";
-            else if (r->named && had && gcf && gcf->pick == PICK_MANUAL && r->cur >= 0)
-                why = "select";
-            if (pending && !strcmp(a->dev, chosen)) why = a->why;
-            if (bound && pin_map && fog_balance_sync(r->sp, o, r->galive, r->pk) < 0) bound = 0;
-            if (!bound) {
-                transition_pending(a, why);
-            } else if (strcmp(was, chosen)) {
-                printf("steer: выход %s -> %s%s\n", o->name, chosen,
-                       had ? " (переключение)" : "");
-                r->changed = 1;
-                fo_emit(r->ev, r->ev_arg, FO_EV_SWITCHED, o,
-                        had ? was : NULL, chosen, why, member);
-            }
-            if (bound) a->why[0] = '\0';
+        if (transition) {
+            bound = !bind_device(o, chosen);
         } else {
             /* Имя устройства то же — и это НЕ значит, что маршрутизация цела.
              * Спрашиваем ядро, а не свою память: см. «сверка фактического
@@ -2938,13 +2921,13 @@ static void out_finish(struct fo_run *r) {
                                 "разъехалась (%s) — возвращаю маршрут\n",
                         o->name, chosen, r->held ? "на месте" : "отвечает",
                         facts_why(&f, chosen));
-                bind_device(o, chosen);
+                bound = !bind_device(o, chosen);
                 r->changed = 1;
             } else {
                 /* Маршрутизация цела, но у выхода с drop пропал запасной запрет (его снял
                  * кто-то снаружи, или таблицу ставил движок до этой версии). Возвращается
                  * одной командой, без перепривязки: соединения рвать не из-за чего. */
-                if (o->on_fail == FAIL_DROP && !f.backstop) backstop_set(o->table);
+                if (o->on_fail == FAIL_DROP && !f.backstop && backstop_set(o->table)) bound = 0;
                 /* Половина IPv6 — тоже по факту. Чинится одна она (route6_bind), без
                  * перепривязки IPv4 и без снятия соединений: у IPv4 всё цело. Не прочиталось
                  * (ядро без IPv6) — не трогаем, как и у IPv4. */
@@ -2954,14 +2937,54 @@ static void out_finish(struct fo_run *r) {
                         fprintf(stderr, LOG_W "выход %s: маршрутизация IPv6 разъехалась (%s) — "
                                         "возвращаю маршрут\n",
                                 o->name, facts_why(&f6, chosen));
-                        route6_bind(o, chosen);
+                        if (route6_bind(o, chosen)) bound = 0;
                         r->changed = 1;
                     } else if (f6.known && !f6.backstop) {
-                        backstop_set_fam(6, o->table);
+                        if (backstop_set_fam(6, o->table)) bound = 0;
                     }
                 }
                 if (r->verbose && !r->held)
                     fprintf(stderr, LOG_I "%s: %s работает\n", o->name, chosen);
+            }
+        }
+        /* Маршрут подтверждает устройство, карта — члена. Смена только члена не
+         * требует bind_device; уже выставленный apply слот тоже подтверждает выбор. */
+        if (bound && pin_map) {
+            int map_from, sync = fog_balance_sync(r->sp, o, r->galive, r->pk, &map_from);
+            if (sync < 0) bound = 0;
+            /* Записи уже называют нужного члена, но до ACK трафик шёл по прежнему слоту. */
+            if (sync > 0 && !transition && (!member_changed || prev < 0)) {
+                prev = map_from;
+                was = prev >= 0 ? r->cand[prev]->device : "";
+                member_changed = 1;
+            } else if (!transition && prev < 0) {
+                was = ""; /* есть устройство, но подтверждённого члена ещё не было */
+            }
+        }
+        if (transition || member_changed) {
+            const char *why = !was[0] ? "start" : !strcmp(was, "-") ? "recovered"
+                            : r->cur < 0 ? "spec" : r->by_latency ? "latency"
+                            : r->cur_dead ? "down" : "preferred";
+            /* Группа v2: тот же член, но у него сменился лист (вложенная группа переключилась) —
+             * leaf; у manual смена члена — только выбором человека. */
+            int had = was[0] && strcmp(was, "-") != 0;
+            if (r->named && had && prev == r->pk) why = "leaf";
+            else if (r->named && had && gcf && gcf->pick == PICK_MANUAL && r->cur >= 0)
+                why = "select";
+            else if (pin_map && had && prev >= 0 && !r->galive[prev]) why = "down";
+            if (pending && !strcmp(a->dev, chosen)) why = a->why;
+            if (!bound) {
+                if (pin_map) r->grp_cur[r->i] = r->prev_member;
+                if (transition) transition_pending(a, why);
+            } else {
+                if (strcmp(was, chosen) || member_changed) {
+                    printf("steer: выход %s -> %s%s\n", o->name, chosen,
+                           had ? " (переключение)" : "");
+                    r->changed = 1;
+                    fo_emit(r->ev, r->ev_arg, FO_EV_SWITCHED, o,
+                            had ? was : NULL, chosen, why, member);
+                }
+                a->why[0] = '\0';
             }
         }
     } else {
@@ -2976,7 +2999,8 @@ static void out_finish(struct fo_run *r) {
             int no_gateway = r->cand_n == 1 && r->path_error[0] == ENODATA;
             const char *why = r->via_down ? "via" : no_gateway ? "no_gateway" : "down";
             if (apply_failed(o, !no_gateway && strcmp(was, "-") != 0) ||
-                (pin_map && fog_balance_sync(r->sp, o, r->galive, -1) < 0)) {
+                (pin_map && fog_balance_sync(r->sp, o, r->galive, -1, NULL) < 0)) {
+                if (pin_map) r->grp_cur[r->i] = r->prev_member;
                 transition_pending(a, why);
             } else {
                 if (strcmp(was, "-")) {
@@ -3015,21 +3039,12 @@ static void out_finish(struct fo_run *r) {
             }
         }
     }
-    /* Закрепляющая группа: новые соединения — на выбранный член этого прохода (карта, fogroup.c);
-     * установленные остаются на своих членах. Карта переписана — строка в журнал; событие смены члена
-     * уже ушло выше (FO_EV_SWITCHED). */
-    if (!transition && pin_map &&
-        fog_balance_sync(r->sp, o, r->galive, chosen ? r->pk : -1) == 1) {
+    if (!chosen && !transition && pin_map && fog_balance_sync(r->sp, o, r->galive, -1, NULL) == 1)
         r->changed = 1;
-        if (r->verbose || (chosen && r->pk >= 0))
-            fprintf(stderr, LOG_I "выход %s: новые соединения — на %s, установленные остаются на своих "
-                            "членах\n", o->name,
-                    chosen && r->pk >= 0 && (size_t)r->pk < r->cand_n ? r->cand[r->pk]->name : "запасной путь группы");
-    }
     /* balance: карта раздачи в ядре — по живым членам этого прохода (fogroup.c: по факту в ядре,
      * запись — только при расхождении). Переписана — событие balance с составом. */
     if (r->named && gcf && gcf->pick == PICK_BALANCE &&
-        fog_balance_sync(r->sp, o, r->galive, -1) == 1) {
+        fog_balance_sync(r->sp, o, r->galive, -1, NULL) == 1) {
         /* Список имён — в куче по числу членов (имя ≤ 31 байт и запятая): раньше буфер был на 16. */
         size_t alc = r->cand_n * 33 + 1, l = 0;
         char *al = malloc(alc);
@@ -3125,8 +3140,8 @@ static void fo_step(struct fo_run *r) {
                     r->galive[k] = m < sp->out_n && r->alive[m] == ALIVE_YES &&
                         fog_cc_allowed(o,exit_leaf(sp,r->views,r->cand[k],r->grp_cur));
                 }
-                int gc = fog_groups_cur(r->st, sp, o);
-                if (gc >= 0 && strcmp(r->active[r->i].dev, "-") != 0) r->cur = gc;
+                r->prev_member = fog_groups_cur(r->st, sp, o);
+                if (r->prev_member >= 0 && strcmp(r->active[r->i].dev, "-") != 0) r->cur = r->prev_member;
             }
             memset(r->path_error, 0, r->cand_n * sizeof(int));
             r->first_h = -1;

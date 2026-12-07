@@ -627,15 +627,21 @@ static void t_manual_nested(int mesh) {
     group_bal_map(warp, child, sizeof(child)); group_bal_chain(warp, child_chain, sizeof(child_chain));
     group_mark_chain(oname("b"), leaf, sizeof(leaf));
     man->grp.cur = 1; warp->grp.cur = 1;
-    for (int pass = 0; pass < 3; pass++) {
+    for (int pass = 0; pass < 4; pass++) {
         if (pass == 2) man->grp.cur = -1;
+        if (pass == 3) { man->grp.cur = 1; warp->grp.cur = 0; }
         struct nft_rs rs;
         if (build_mode(&rs, pass != 0)) { check("дерево manual", 1, 0); return; }
         struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
         check("manual: default/выбор ведёт в карту дочерней группы; отказ её очищает",
               pass != 2, els_with(ir_set_find(t, parent), cm("0 : goto ", child_chain)));
         check("подхват и отпечаток: сохранённый лист только при загрузке",
-              pass != 0, els_with(ir_set_find(t, child), cm("0 : goto ", leaf)));
+              pass == 1 || pass == 2, els_with(ir_set_find(t, child), cm("0 : goto ", leaf)));
+        if (pass == 3) {
+            char a[32]; group_mark_chain(oname("a"), a, sizeof(a));
+            check("смена по задержке: новые соединения в a, прежний лист b остаётся в цепочке", 1,
+                  els_with(ir_set_find(t, child), cm("0 : goto ", a)));
+        }
         const struct nft_rule *local = ir_rule_find(ir_chain_find(t, "output_group"), NULL);
         check("SO_MARK DNS: только исходящее направление в ту же цепочку manual", 1,
               ir_rule_has(local, ir_printf(&rs, "ct direction original meta mark and 0x%08x == 0x%08x goto %s",

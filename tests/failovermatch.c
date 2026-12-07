@@ -651,7 +651,7 @@ static void tick(const char *rules, const char *routes) {
 
 struct route_events {
     int switched, failed;
-    char out[32], from[32], to[32], why[16], member[32];
+    char out[32], from[32], to[32], why[16], member[32], by[16];
 };
 
 static void route_event(void *arg, const struct fo_event *e) {
@@ -660,10 +660,98 @@ static void route_event(void *arg, const struct fo_event *e) {
     else if (e->kind == FO_EV_FAILED) ev->failed++;
     else return;
     snprintf(ev->out, sizeof(ev->out), "%s", e->out);
+    snprintf(ev->by, sizeof(ev->by), "%s", e->by ? e->by : "");
     snprintf(ev->from, sizeof(ev->from), "%s", e->from ? e->from : "");
     snprintf(ev->to, sizeof(ev->to), "%s", e->to ? e->to : "");
     snprintf(ev->why, sizeof(ev->why), "%s", e->why);
     snprintf(ev->member, sizeof(ev->member), "%s", e->member ? e->member : "");
+}
+
+/* Два выхода на lo: карта различает их, маршрут группы — нет. */
+static void pin_event(void *arg, const struct fo_event *e) {
+    if (!strcmp(e->out, "all")) route_event(arg, e);
+}
+
+static void pin_pass(struct route_events *e) {
+    g_cmd_n = 0;
+    failover_pass(&g_spec, &fo_store_files, 0, pin_event, e);
+}
+
+static void pin_events(void) {
+    out_set_wg_group();
+    struct output *group = &g_spec.out[1], *backup = &g_spec.out[2];
+    *backup = g_spec.out[0];
+    strcpy(backup->name, "backup");
+    backup->mark = 0x300000; backup->table = 302;
+    g_spec.out_n = 3;
+    if (group_members_alloc(&g_spec, &group->grp, 2)) exit(1);
+    group->grp.members[0] = 0; group->grp.members[1] = 2; group->grp.members_n = 2;
+    group->grp.pick = PICK_LATENCY;
+    g_rules = RULES_WITH "100: from all fwmark 0x200000/0xff00000 lookup 301\n"
+                         "100: from all fwmark 0x300000/0xff00000 lookup 302\n";
+    g_routes = "default dev lo scope link\nblackhole default metric 65535\n";
+    char spec[128], lat[96];
+    snprintf(spec, sizeof(spec), "%s/spec", g_dir);
+    steer_set_keep_dir_of(spec);
+    state_write("active", "wg lo 0\nbackup lo 0\n");
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    snprintf(lat, sizeof(lat), "all wg 1 %ld\nall backup 200 %ld\n", (long)now.tv_sec, (long)now.tv_sec);
+    state_write("latency", lat);
+    strcpy(all_slot, "mark_300");   /* карту уже поставил apply */
+    map_writes = 0;
+    struct route_events ev = {0};
+    pin_pass(&ev);
+    check("первая привязка при готовой карте — switched start", ev.switched == 1 && !ev.from[0] &&
+          !strcmp(ev.to, "lo") && !strcmp(ev.member, "wg") && !strcmp(ev.why, "start") &&
+          !ev.by[0] && !map_writes && !cmd_seen("ctnl evict"), 1);
+    /* Память уже указывает на wg, а карта пуста: первой реальной привязке
+     * не нужна ни смена device, ни перепривязка стоящей таблицы. */
+    all_slot[0] = '\0';
+    ev = (struct route_events){0};
+    pin_pass(&ev);
+    check("первый слот при прежнем active: switched без bind", ev.switched == 1 && !ev.from[0] &&
+          !strcmp(ev.why, "start") && !strcmp(ev.to, "lo") && !strcmp(ev.member, "wg") &&
+          !strcmp(all_slot, "mark_300") && !touched(), 1);
+    map_writes = 0;
+    snprintf(lat, sizeof(lat), "all wg 200 %ld\nall backup 1 %ld\n", (long)now.tv_sec, (long)now.tv_sec);
+    state_write("latency", lat);
+    map_fault = 1;
+    pin_pass(&ev);
+    check("карта отказала — событие и смена члена ждут", ev.switched == 1 &&
+          fog_groups_cur(&fo_store_files, &g_spec, group) == 0 && !touched(), 1);
+    map_fault = 0;
+    pin_pass(&ev);
+    check("тот же лист, но другой член по задержке", ev.switched == 2 && !strcmp(ev.from, "lo") &&
+          !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") && !strcmp(ev.why, "latency") &&
+          !ev.by[0] && !strcmp(all_slot, "mark_302") && !touched(), 1);
+    pin_pass(&ev);
+    check("стабильный выбор — без повтора", ev.switched == 2 && map_writes == 1, 1);
+    /* Подхваченные записи опередили карту: событие сверки должно назвать
+     * прежний слот, а не принять одинаковые active/groups за отсутствие смены. */
+    strcpy(all_slot, "mark_300");
+    pin_pass(&ev);
+    check("смена только слота по замеру — один switched", ev.switched == 3 && !strcmp(ev.from, "lo") &&
+          !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") && !strcmp(ev.why, "latency") &&
+          !ev.by[0] && !strcmp(all_slot, "mark_302") && !touched(), 1);
+    check("ручное закрепление wg", fog_select(&g_spec, &fo_store_files, "all", "wg", 1, pin_event, &ev, stdout), 0);
+    check("select: метка и switched без смены устройства", ev.switched == 4 && !strcmp(ev.from, "lo") &&
+          !strcmp(ev.to, "lo") && !strcmp(ev.member, "wg") && !strcmp(ev.why, "select") &&
+          !strcmp(ev.by, "select") && !strcmp(all_slot, "mark_300") && !touched(), 1);
+    strcpy(all_slot, "mark_302");
+    check("select при опережающей записи", fog_select(&g_spec, &fo_store_files, "all", "wg", 1, pin_event, &ev, stdout), 0);
+    check("select сообщает о смене фактического слота", ev.switched == 5 && !strcmp(ev.why, "select") &&
+          !strcmp(ev.by, "select") && !strcmp(ev.member, "wg") && !strcmp(all_slot, "mark_300") && !touched(), 1);
+    pin_pass(&ev);
+    check("подтверждённый select сторож не повторяет", ev.switched, 5);
+    g_spec.out[0].unavail = "нет плагина";
+    pin_pass(&ev);
+    check("отказ закреплённого: switched down, без evict группы", ev.switched == 6 && !ev.failed &&
+          !strcmp(ev.from, "lo") && !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") &&
+          !strcmp(ev.why, "down") && !ev.by[0] && !strcmp(all_slot, "mark_302") &&
+          !cmd_seen("ctnl evict 2097152/") && !cmd_seen("ctnl evict 3145728/"), 1);
+    state_rm("groups"); state_rm("select"); state_rm("latency"); state_rm("active");
+    steer_set_keep_dir_of(NULL);
 }
 
 /* A sampled ICMP success never substitutes for the current owner's country verdict. */
@@ -784,6 +872,8 @@ static void blackhole_events(void) {
     if (group_members_alloc(&g_spec,&group->grp,2)) exit(1);
     group->grp.members[0]=0; group->grp.members[1]=2; group->grp.members_n=2;
     group->grp.pick = PICK_MANUAL;
+    struct err seal_err={0};
+    if (group_seal(&g_spec,group,&seal_err)) exit(1);
     g_cmd_n = map_writes = 0;
     events = (struct route_events){0};
     map_fault = 1;
@@ -793,7 +883,7 @@ static void blackhole_events(void) {
     check("select члена на том же устройстве", fog_select(&g_spec,&fo_store_files,"all","backup",1,route_event,&events,stdout),0);
     check("switched называет новый выход даже при том же устройстве", events.switched == 1 && !strcmp(events.member,"backup"),1);
     check("один слот — другая метка; без перепривязки и evict", map_writes == 1 && !strcmp(all_slot,"mark_302") && !touched(),1);
-    check("повтор: карта не переписывается",fog_balance_sync(&g_spec,group,NULL,1),0);
+    check("повтор: карта не переписывается",fog_balance_sync(&g_spec,group,NULL,1,NULL),0);
     g_cmd_n = 0;
     fo_fail_apply(alternate);
     check("смерть backup снимает только его метку", cmd_seen("ctnl evict 3145728/") &&
@@ -805,7 +895,7 @@ static void blackhole_events(void) {
           cmd_seen("ctnl evict 50331648/251658240") && !cmd_seen("ctnl evict 1048576/") &&
           !cmd_seen("ctnl evict 2097152/"), 1);
     alternate->mark = 0x300000; alternate->ct_mask = 0;
-    check("нет живых: пустой слот, on_fail группы",fog_balance_sync(&g_spec,group,NULL,-1) == 1 && !all_slot[0],1);
+    check("нет живых: пустой слот, on_fail группы",fog_balance_sync(&g_spec,group,NULL,-1,NULL) == 1 && !all_slot[0],1);
     for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
         group->grp.pick = pick;
         unsigned char both[]={1,1}, failed[]={1,0};
@@ -816,8 +906,6 @@ static void blackhole_events(void) {
         check("снятие закрепления принято", fog_select(&g_spec,&fo_store_files,"all","--auto",0,NULL,NULL,stdout),0);
         check("сохранённого закрепления больше нет",fog_manual_pick(&g_spec,&fo_store_files,group),-1);
     }
-    struct err seal_err={0};
-    if (group_seal(&g_spec,group,&seal_err)) exit(1);
     char fi[][3] = {"FI"};
     group->grp.ccsel.only=fi; group->grp.ccsel.only_n=1;
     g_latency_probe=lat_probe; /* замера нет; никакой сети */
@@ -883,6 +971,7 @@ int main(int argc, char **argv) {
         if (!g_fail) puts("blackhole4 events: OK");
         return !!g_fail;
     }
+    pin_events();
     {
         char why[512];
         struct output wan = { .kind = &kind_interface };

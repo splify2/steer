@@ -359,8 +359,10 @@ int fog_idle_now(const char *group) {
 
 /* ---- balance: карта в ядре --------------------------------------------------------------- */
 
-int fog_balance_sync(const struct spec *sp, const struct output *go, const unsigned char *alive, int cur) {
+int fog_balance_sync(const struct spec *sp, const struct output *go, const unsigned char *alive, int cur,
+                     int *old_member) {
     static int told;
+    if (old_member) *old_member = -1;
     const struct group_cfg *g = out_group(go);
     if (!g || !group_carded(go)) return 0;
     char map[32];
@@ -395,6 +397,13 @@ int fog_balance_sync(const struct spec *sp, const struct output *go, const unsig
                       (const char (*)[NFV_CHAIN_MAX])have, slots) != 0) {
         fprintf(stderr, LOG_W "%s: карту %s не переписать (%s)\n", go->name, map, strerror(errno));
         return -1;
+    }
+    if (old_member && slots == 1 && have[0][0]) {
+        char target[NFV_CHAIN_MAX];
+        for (size_t k = 0; k < g->members_n; k++) {
+            group_bal_target(spec_out(sp, g->members[k]), target, sizeof(target));
+            if (!strcmp(have[0], target)) { *old_member = (int)k; break; }
+        }
     }
     return 1;
 }
@@ -612,13 +621,18 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
     if (alive) {
         int moved = strcmp(was, mdev) != 0;
         if ((moved || a.why[0]) && bind_device(go, mdev)) return 1;
-        if (fog_balance_sync(sp, go, g->alive, k) < 0) return 1;
+        int old_member, sync = fog_balance_sync(sp, go, g->alive, k, &old_member);
+        if (sync < 0) return 1;
         snprintf(gline, sizeof(gline), "%s %s 0", go->name, mdev);
         rec_set(st, "active", go->name, gline);
-        /* Два выхода могут делить устройство, но иметь разные метки. */
-        if (ev && (moved || k != g->cur)) {
+        /* Подхват нужен привязке, но g->cur после него — прогноз, а не
+         * подтверждённый выбор. Два разных члена могут делить устройство. */
+        const char *from = moved || a.why[0] ? was : a.dev;
+        if (!moved && !a.why[0] && sync && a.dev[0] && strcmp(a.dev, "-"))
+            from = old_member >= 0 ? spec_out(sp, g->members[old_member])->device : "";
+        if (ev && (sync || strcmp(from, mdev) || k != fog_groups_cur(st, sp, go))) {
             struct fo_event e = { .kind = FO_EV_SWITCHED, .out = go->name,
-                                  .from = was[0] && strcmp(was, "-") ? was : NULL, .to = mdev,
+                                  .from = from[0] && strcmp(from, "-") ? from : NULL, .to = mdev,
                                   .why = "select", .on_fail = NULL, .member = m ? out_member_name(m) : NULL, .by = "select" };
             ev(arg, &e);
         }
@@ -629,7 +643,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
          * на него сам, как только его проход скажет «жив»). */
         int moved = strcmp(was, "-") != 0;
         if ((moved || a.why[0]) && fo_fail_apply(go)) return 1;
-        if (fog_balance_sync(sp, go, g->alive, -1) < 0) return 1;
+        if (fog_balance_sync(sp, go, g->alive, -1, NULL) < 0) return 1;
         snprintf(gline, sizeof(gline), "%s - 0", go->name);
         rec_set(st, "active", go->name, gline);
         const char *of = go->on_fail == FAIL_DROP ? "drop" : go->on_fail == FAIL_ZAPRET ? "zapret"

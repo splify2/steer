@@ -53,8 +53,10 @@ int fog_idle_now(const char *group);
 /* Группа с картой (group_carded): привести карту в ядре к живым членам alive (balance; байт на члена:
  * 1 — жив) или к текущему члену cur (order/latency/manual; -1 — никого, карта пуста). По факту в
  * ядре, а не по памяти. 1 — карта переписана; 0 — уже такая или не сгенерирована; -1 — ядро отказало
- * (сказано в журнале один раз). */
-int fog_balance_sync(const struct spec *sp, const struct output *g, const unsigned char *alive, int cur);
+ * (сказано в журнале). При записи однослотовой карты old_member, если запрошен, — индекс
+ * прежнего адресата слота (-1 — слот пуст или его адресата в группе больше нет). */
+int fog_balance_sync(const struct spec *sp, const struct output *g, const unsigned char *alive, int cur,
+                     int *old_member);
 
 /* Запись `groups` прохода: по группе — выбранный член (или «-») и живые члены. Пишется только
  * при изменении текста (тот же довод про флеш, что у active_save). cur[i] — номер члена группы
