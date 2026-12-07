@@ -36,11 +36,12 @@ has() {     # has "имя" "текст" "подстрока"
 has "справка называет spec-schema" "$("$CLI" help 2>&1)" "spec-schema"
 has "справка команды" "$("$CLI" help spec-schema 2>&1)" "docs/spec-schema.md"
 txt="$("$CLI" spec-schema 2>&1)"
+has "таблица: mesh-клиенты маршрутизируются как LAN" "$txt" "через exit-node, идут по правилам LAN"
 has "таблица: раздел" "$txt" "lan.devices"
 has "таблица: ключ вида" "$txt" "outputs.<имя>.members"
 "$BIN" spec-schema --json > "$tmp/schema.json" 2>&1 || { echo "FAIL specschemamatch: spec-schema --json не отработал"; rc=1; }
-python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$tmp/schema.json" 2>/dev/null &&
-    pass=$((pass + 1)) || { fail=$((fail + 1)); echo "FAIL specschemamatch: spec-schema --json — не JSON"; }
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["properties"]["dns"]["properties"]["mesh_clients"]; assert m["default"] is False and m["type"] == "boolean"' "$tmp/schema.json" 2>/dev/null &&
+    pass=$((pass + 1)) || { fail=$((fail + 1)); echo "FAIL specschemamatch: spec-schema --json — неверная схема mesh_clients"; }
 "$CLI" spec-schema --bogus > /dev/null 2>&1 && { fail=$((fail + 1)); echo "FAIL specschemamatch: чужой флаг принят"; } || pass=$((pass + 1))
 
 # ---- 1-2. роутер и телефон ------------------------------------------------------------------------

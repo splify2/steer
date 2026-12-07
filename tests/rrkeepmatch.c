@@ -4,6 +4,8 @@
  * 200 тысяч интервалов, 5 тысяч назначений вне всех (раньше каждое просматривало все интервалы
  * назад, O(n) на запись conntrack, и при больших списках сторож стоял секунды). */
 #include "rrkeep.h"
+#include "daemon.h"
+#include "groups.h"
 #include "spec.h"
 #include "kind.h"
 #include <arpa/inet.h>
@@ -14,10 +16,22 @@
 
 /* Остальное conns.c тянет за собой, а rr_keep этого не касается: заглушки вместо ядра, модели и видов. */
 const struct kind_ops kind_direct;
-struct output *out_by_name(const struct spec *sp, const char *n) { (void)sp; (void)n; return NULL; }
+struct output *out_by_name(const struct spec *sp, const char *n) {
+    for (size_t i = 0; i < sp->out_n; i++) if (!strcmp(sp->out[i].name, n)) return &sp->out[i];
+    return NULL;
+}
 const struct group_cfg *out_group(const struct output *o) { (void)o; return NULL; }
 int group_carded(const struct output *o) { (void)o; return 0; }
-void conntrack_evict(unsigned mark) { (void)mark; }
+void conntrack_evict(unsigned mark, unsigned mask) { (void)mark; (void)mask; }
+
+static int evictions;
+static unsigned last_mark, last_mask;
+int __wrap_ctnl_evict_mark(uint32_t mark, uint32_t mask) {
+    evictions++;
+    last_mark = mark;
+    last_mask = mask;
+    return 0;
+}
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -44,6 +58,25 @@ static void ready(struct rr_ivs *iv) {
 }
 
 int main(void) {
+    /* После apply метку a уже мог получить c. Смена/удаление старого правила
+     * не повод повторно снимать её записи. Контроль: у прежнего владельца снимаем. */
+    static const struct kind_ops marked = { .caps = KC_MARK };
+    struct output out[] = { { .name = "a", .mark = 0x01000000, .kind = &marked } };
+    struct spec_rule rule = { .name = "r", .out = 0 };
+    struct spec sp = { .out = out, .out_n = 1, .rule = &rule, .rule_n = 1 };
+    sp.dns.mesh_clients = 1;
+    struct groups gr = {0};
+    struct rr_snap *old = reroute_snap(&sp);
+    rule.disabled = 1;
+    strcpy(out->name, "c");
+    reroute_evict(old, &sp, &gr);
+    check(!evictions, "повторная очистка правила не снимает записи нового владельца");
+    strcpy(out->name, "a");
+    reroute_evict(old, &sp, &gr);
+    check(evictions == 1 && last_mark == out->mark && last_mask == spec_mark_write_mask(&sp),
+          "снятие по правилу прежнего владельца учитывает mesh-маску");
+    reroute_snap_free(old);
+
     /* Перекрытия: длинный [10,1000] накрывает короткие после себя; [2000,2010] отдельно. */
     struct rr_iv a[4];
     put4(&a[0], 2000, 2010);

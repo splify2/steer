@@ -409,6 +409,7 @@ struct output {
         struct plugin_out plg;
     };
     uint32_t mark;      /* 0 for direct: claiming a packet needs no mark */
+    uint32_t ct_mask;   /* поле выхода в ct mark действующей раскладки (registry_plan) */
     int table;
     /* IPv6 ОТ ХОСТА (ключ `ipv6` спеки v2, шаг 8 выпуска 1.10; устройство — у struct v6pfx ниже):
      * как написано в спеке. OUT_V6_KIND — ключа нет, выбор автоматический. Спросить, что действует на
@@ -608,8 +609,7 @@ struct spec_dns_up {
 };
 enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
 struct spec_dns {
-    /* `dns.mesh_clients` (I-273): заворачивать на резолвер и запросы DNS клиентов mesh-VPN
-     * (устройства tailscale*, zt*) к порту 53. По умолчанию 0: чужую сеть без просьбы не трогаем. */
+    /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
     int mesh_clients;
     long cache;                     /* записей кэша; 0 — кэша нет */
     /* Пределы срока жизни записи кэша, секунд: ответ живёт не меньше ttl_min и не дольше
@@ -723,6 +723,14 @@ struct spec {
      * свойство sha256 (64 знака и нуль), а не выбранный предел. */
     char prepared_key[65];
 };
+
+/* Общие имена для матчера nft, модели и diag. В lan.devices сохраняются только имена пользователя. */
+#define MESH_TS "tailscale"
+#define MESH_ZT "zt"
+#define MESH_NFT_NAMES "\"" MESH_TS "*\", \"" MESH_ZT "*\""
+static inline int mesh_device(const char *name) {
+    return !strncmp(name, MESH_TS, sizeof(MESH_TS)-1) || !strncmp(name, MESH_ZT, sizeof(MESH_ZT)-1);
+}
 
 /* ---- память спеки --------------------------------------------------------------------------
  *
@@ -1471,7 +1479,7 @@ void rule_add(unsigned mark, int table);
 /* Снять установленные соединения выхода: следующий их пакет пройдёт обычным путём и получит
  * решение о маршруте заново. Нужна потому, что при включённой выгрузке потоков пакеты
  * установленного соединения до нашей цепочки не доходят — подробности у определения. */
-void conntrack_evict(unsigned mark);
+void conntrack_evict(unsigned mark, unsigned mask);
 /* Снять записи conntrack, у которых (метка & mask) == val, — самим движком, через ctnetlink
  * (lib/ctnl.c). Сколько снято, или -1, если разговора с ядром не вышло (нет сокета
  * NETLINK_NETFILTER или подсистемы conntrack в нём) — тогда conntrack_evict пробует внешний

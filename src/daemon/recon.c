@@ -372,7 +372,7 @@ static const struct recon_out *out_find(const struct recon_out *v, size_t n, con
 static void drop_add(struct recon_diff *d, const struct recon_plan *p, unsigned mark, int table) {
     if (!mark) return;
     for (size_t i = 0; i < p->n; i++)
-        if (p->out[i].mark == mark) return;      /* метку несёт выход новой спеки */
+        if (p->out[i].mark == mark && p->out[i].table == table) return;
     for (size_t i = 0; i < d->drop_n; i++)
         if (d->drop[i].mark == mark && d->drop[i].table == table) return;
     if (room((void **)&d->drop, &d->drop_cap, d->drop_n, sizeof(*d->drop)) != 0) return;

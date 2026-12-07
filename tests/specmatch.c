@@ -1111,6 +1111,30 @@ int main(void) {
         check("новый выход не занял чужую метку", 1, fresh_mark != old_mark);
         check("новый выход не занял чужую таблицу", 1, fresh_table != old_table);
 
+        /* Одно старое значение уже безопасно; второе пересекает поле TS. status
+         * рассчитывает ту же пару, но не публикует её раньше успешного apply. */
+        g_spec.dns.mesh_clients = 1;
+        check("mesh: переход с существующим реестром", 0, registry_assign(&g_spec, &e));
+        const struct output *a = out_by_name(&g_spec, "old"), *b = out_by_name(&g_spec, "fresh");
+        check("mesh: прежняя безопасная метка сохранена", old_mark, a->mark);
+        check("mesh: прежняя таблица сохранена", fresh_table, b->table);
+        unsigned moved = b->mark;
+        check("mesh: новая метка переживает ts-forward", moved,
+              ((moved & ~STEER_MARK_NEIGHBOURS) | 0x40000u) & STEER_MARK_MASK);
+        check("mesh: безопасные метки ненулевые и разные", 1, moved && moved != a->mark && !(moved & STEER_MARK_NEIGHBOURS));
+        rf = fopen(rpath, "r");
+        char on_disk[256] = {0}, before[96];
+        if (rf) { size_t nr = fread(on_disk, 1, sizeof(on_disk)-1, rf); on_disk[nr] = 0; fclose(rf); }
+        snprintf(before, sizeof(before), "fresh %x %d\n", fresh_mark, fresh_table);
+        check("mesh: status оставил старую пару для уборки", 1, strstr(on_disk, before) != NULL);
+        char *new_reg = registry_render(&g_spec, &e);
+        if (new_reg) { registry_publish(&g_spec, new_reg); free(new_reg); }
+        check("mesh: после apply план стабилен", 0, registry_plan(&g_spec, &e));
+        check("mesh: повтор не переназначил метку", moved, b->mark);
+        g_spec.dns.mesh_clients = 0;
+        check("mesh: выключение сохраняет действующий выход", 0, registry_plan(&g_spec, &e));
+        check("mesh: таблица после выключения", fresh_table, b->table);
+
         unlink(rpath);
         snprintf(rpath, sizeof(rpath), "%s/steer.conf", rdir);
         unlink(rpath);

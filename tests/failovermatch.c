@@ -798,6 +798,13 @@ static void blackhole_events(void) {
     fo_fail_apply(alternate);
     check("смерть backup снимает только его метку", cmd_seen("ctnl evict 3145728/") &&
           !cmd_seen("ctnl evict 1048576/") && !cmd_seen("ctnl evict 2097152/"),1);
+    alternate->mark = 0x03000000; alternate->ct_mask = 0x0f000000;
+    g_cmd_n = 0;
+    fo_fail_apply(alternate);
+    check("mesh: отказ листа игнорирует биты TS, не снимает записи соседей",
+          cmd_seen("ctnl evict 50331648/251658240") && !cmd_seen("ctnl evict 1048576/") &&
+          !cmd_seen("ctnl evict 2097152/"), 1);
+    alternate->mark = 0x300000; alternate->ct_mask = 0;
     check("нет живых: пустой слот, on_fail группы",fog_balance_sync(&g_spec,group,NULL,-1) == 1 && !all_slot[0],1);
     for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
         group->grp.pick = pick;

@@ -306,6 +306,13 @@ int spec_check_outputs(const struct spec *sp, const char *over_word, int *bad, s
             free(dv.v);
             return err_set(e, "%s", "недостаточно памяти для проверки спеки");
         }
+        for (size_t a = 0; sp->dns.mesh_clients && a < dv.n; a++) {
+            if (!mesh_device(dv.v[a])) continue;
+            err_setf(e, "spec.device_is_lan", "выход %s ведёт в %s — интерфейс mesh-клиентов, трафик закольцуется",
+                     o->name, dv.v[a]);
+            free(dv.v);
+            return -1;
+        }
         for (size_t a = 0; a < dv.n; a++)
             for (size_t b = a + 1; b < dv.n; b++)
                 if (!strcmp(dv.v[a], dv.v[b])) {
@@ -324,6 +331,10 @@ int check_mark_slots(const struct spec *sp, struct err *e) {
     for (size_t i = 0; i < sp->out_n; i++)
         if (out_needs_mark(&sp->out[i])) n++;
     unsigned slots = steer_mark_slots();
+    unsigned mask = spec_mark_write_mask(sp);
+    if (mask != STEER_MARK_MASK && n > mesh_mark_slots(mask))
+        return err_setf(e, "spec.mark_slots", "для %zu выходов при dns.mesh_clients доступно только %u меток вне поля Tailscale",
+                        n, mesh_mark_slots(mask));
     if (n <= slots) return 0;
     /* Цифры раскладки, а не имя константы: столько мест даёт поле метки, вот какие это биты, и
      * вот почему больше нельзя (marks.h, «СКОЛЬКО ВЫХОДОВ ВЛЕЗАЕТ В ПОЛЕ МЕТКИ»). */

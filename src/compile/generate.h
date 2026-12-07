@@ -29,6 +29,7 @@ typedef void (*v6_note_fn)(void *ctx, const char *id, const char *verdict, const
                            const char *why);
 void v6_notes(const struct spec *sp, const struct groups *gr, v6_note_fn fn, void *ctx);
 
+void nft_save_output_mark(struct nft_rule *r, const struct spec *sp, unsigned mark);
 void counters_load(void);
 int counter_find(const char *name, int down, unsigned long *p, unsigned long *b);
 void l4_describe(const struct l4match *m, char *dst, size_t n);

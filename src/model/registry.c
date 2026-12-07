@@ -36,7 +36,8 @@ static int steer_table_slot(int table) {
  * and the symptom is traffic silently taking someone else's path. */
 static void rt_tables_write(const struct spec *s);
 
-int registry_plan(struct spec *s, struct err *e) {
+static int registry_plan_impl(struct spec *s, struct err *e, int *migration) {
+    unsigned mask = spec_mark_write_mask(s);
     char path[512];
     snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
     FILE *f = fopen(path, "r");
@@ -53,6 +54,8 @@ int registry_plan(struct spec *s, struct err *e) {
             if (!mark || (mark & ~STEER_MARK_MASK)) continue;
             for (size_t i = 0; i < s->out_n; i++)
                 if (!strcmp(s->out[i].name, name) && out_needs_mark(&s->out[i])) {
+                    if (migration && mask != STEER_MARK_MASK && ((mark & ~mask) || mark == mask))
+                        *migration = 1;
                     s->out[i].mark = mark;
                     s->out[i].table = table;
                 }
@@ -83,6 +86,42 @@ int registry_plan(struct spec *s, struct err *e) {
         if (sl >= 0) taken[sl] = 1;
     }
 
+    /* При выключении mesh сохранённая старшая метка не должна стать результатом
+     * ts-forward, очистившего младшие биты ДРУГОЙ, вновь выданной метки. */
+    if (mask == STEER_MARK_MASK && steer_mark_clobber()) {
+        int noncanonical = 0;
+        for (size_t i = 0; i < s->out_n; i++) {
+            unsigned m = s->out[i].mark;
+            if (!m || (m & STEER_MARK_NEIGHBOURS) || steer_value_slot(m / MARK_BASE) >= 0) continue;
+            noncanonical = 1;
+            for (unsigned k = 0; k < nslots; k++)
+                if (((MARK_BASE * steer_slot_value(k)) & ~STEER_MARK_NEIGHBOURS) == m) taken[k] = 1;
+        }
+        /* Все 14 старших значений занимают целые группы обычных слотов. Если
+         * после выключения mesh новые выходы уже не помещаются, возвращаем
+         * обычную раскладку по номерам таблиц, не меняя маршрутов в таблицах. */
+        if (noncanonical) {
+            size_t need = 0, avail = 0;
+            int standard_tables = 1;
+            for (size_t i = 0; i < s->out_n; i++) {
+                if (!out_needs_mark(&s->out[i])) continue;
+                if (!s->out[i].mark) need++;
+                else if (steer_table_slot(s->out[i].table) < 0) standard_tables = 0;
+            }
+            for (unsigned k = 0; k < nslots; k++) avail += !taken[k];
+            if (need > avail && standard_tables) {
+                memset(taken, 0, nslots);
+                for (size_t i = 0; i < s->out_n; i++) {
+                    if (!s->out[i].mark) continue;
+                    int slot = steer_table_slot(s->out[i].table);
+                    unsigned m = MARK_BASE * steer_slot_value(slot);
+                    if (migration && m != s->out[i].mark) *migration = 1;
+                    taken[slot] = 1;
+                    s->out[i].mark = m;
+                }
+            }
+        }
+    }
     for (size_t i = 0; i < s->out_n; i++) {
         /* Место в реестре (метку и таблицу) получает выход со своей меткой — все виды, кроме
          * direct (out_needs_mark). */
@@ -110,8 +149,34 @@ int registry_plan(struct spec *s, struct err *e) {
         s->out[i].mark = MARK_BASE * steer_slot_value(slot);
         s->out[i].table = steer_slot_table(slot);
     }
+    /* Таблицы уже распределены обычным способом (в том числе из прежнего реестра).
+     * Сохраняем совместимые метки; переназначаем только значения, занятые Tailscale.
+     * Перебор подмасок работает и для нестандартного STEER_MARK_FIELD. */
+    if (mask != STEER_MARK_MASK) {
+        unsigned next = 0;
+        for (size_t i = 0; i < s->out_n; i++) {
+            unsigned old = s->out[i].mark;
+            if (!old || (!(old & ~mask) && old != mask)) continue;
+            for (;;) {
+                next = (next - mask) & mask;
+                if (!next || next == mask) {
+                    free(taken);
+                    return err_setf(e, "spec.mark_slots", "нет свободной метки вне поля Tailscale для %s", s->out[i].name);
+                }
+                size_t j = 0;
+                while (j < s->out_n && s->out[j].mark != next) j++;
+                if (j == s->out_n) break;
+            }
+            s->out[i].mark = next;
+        }
+    }
+    for (size_t i = 0; i < s->out_n; i++) s->out[i].ct_mask = mask;
     free(taken);
     return 0;
+}
+
+int registry_plan(struct spec *s, struct err *e) {
+    return registry_plan_impl(s, e, NULL);
 }
 
 char *registry_render(const struct spec *s, struct err *e) {
@@ -156,7 +221,10 @@ void registry_publish(const struct spec *s, const char *want) {
 }
 
 int registry_assign(struct spec *s, struct err *e) {
-    if (registry_plan(s, e) < 0) return -1;
+    int migration = 0;
+    if (registry_plan_impl(s, e, &migration) < 0) return -1;
+    /* Чтение status/diag не должно лишить apply снимка старых ip rule. */
+    if (migration) return 0;
     char *want = registry_render(s, e);
     if (!want) return -1;
     registry_publish(s, want);

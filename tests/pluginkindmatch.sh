@@ -192,6 +192,11 @@ has "  скобки множества nft не приняты за подста
 has "файл плагина: набор переименован" "$rs" "set p_fakeplug_private4 {"
 has "  ссылка @набор переименована" "$rs" "ip daddr @p_fakeplug_private4 return"
 has "  набор ядра lan_dev заведён" "$rs" "set lan_dev {"
+sed '/^version:/a dns: { mesh_clients: true }\nlan: { devices: [br-lan, tailscale0] }' "$tmp/ok.yaml" > "$tmp/mesh.yaml"
+lan_set="$(dry mesh | sed -n '/set lan_dev {/,/^    }/p')"
+has "mesh: набор @lan_dev допускает шаблоны" "$lan_set" 'flags interval'
+for dev in 'tailscale*' 'zt*' 'br-lan'; do has "mesh: @lan_dev содержит $dev" "$lan_set" "\"$dev\""; done
+hasnt "mesh: @lan_dev без пересечения имени с интервалом" "$lan_set" '"tailscale0"'
 has "  слот postrouting-post — после NAT" "$rs" "chain plugin_postrouting-post {"
 has "  с приоритетом srcnat + 20" "$rs" "priority srcnat + 20"
 has "  набор ядра wan_dev заведён" "$rs" "set wan_dev {"

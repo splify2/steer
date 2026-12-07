@@ -136,15 +136,21 @@ static void x_who6(struct nft_rule *r, const struct group *g, int reverse) {
  *
  * Один элемент печатается без фигурных скобок: так вывод `--dry-run` у обычной
  * конфигурации остаётся тем же текстом, что и раньше, и nft печатает его так же. */
-static void x_ifs(struct nft_rule *r, const struct spec *sp, int reverse) {
-    const char *kw = reverse ? "oifname" : "iifname";
-    if (sp->lan_dev_n == 1) { ir_x(r, "%s \"%s\"", kw, sp->lan_dev[0]); return; }
+static void x_devices(struct nft_rule *r, const struct spec *sp, const char *kw, int mesh) {
+    if (!mesh && sp->lan_dev_n == 1) { ir_x(r, "%s \"%s\"", kw, sp->lan_dev[0]); return; }
     struct sbuf b = { .n = 0 };
     sb_add(&b, "%s { ", kw);
-    for (size_t i = 0; i < sp->lan_dev_n; i++)
-        sb_add(&b, "%s\"%s\"", i ? ", " : "", sp->lan_dev[i]);
+    if (mesh) sb_add(&b, "%s", MESH_NFT_NAMES);
+    for (size_t i = 0; i < sp->lan_dev_n; i++) {
+        if (mesh && mesh_device(sp->lan_dev[i])) continue;  /* interval уже покрывает имя */
+        sb_add(&b, "%s\"%s\"", mesh || i ? ", " : "", sp->lan_dev[i]);
+    }
     sb_add(&b, " }");
     sb_emit(r, &b);
+}
+
+static void x_ifs(struct nft_rule *r, const struct spec *sp, int reverse) {
+    x_devices(r, sp, reverse ? "oifname" : "iifname", sp->dns.mesh_clients);
 }
 
 /* «Кто» у правила группы. Способ ровно один, и это принципиально: адреса ИЛИ устройства, а
@@ -501,27 +507,35 @@ static void x_counter_carried(struct nft_rule *r, const char *name, int down) {
     ir_counter(r, p, b);
 }
 
-/* Разметка пакета выходом: НАШИ биты, а не всё слово — см. у prerouting_mark. */
-static void x_mark(struct nft_rule *r, const struct output *o, unsigned mark) {
+/* На старом nft нельзя объединить два регистра побитово. Значение выхода известно при
+ * компиляции: меняем его прямо в ct mark, сохраняя TS, offload и остальные чужие биты. */
+void nft_save_output_mark(struct nft_rule *r, const struct spec *sp, unsigned mark) {
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist)
+        ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~(spec_mark_write_mask(sp) | ZAPRET_SKIP_MARK), mark);
+    else ir_x(r, "ct mark set mark");
+}
+
+static void x_mark(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark) {
     if (!out_needs_mark(o)) return;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
-    if (out_needs_ctmark(o)) ir_x(r, "ct mark set mark");
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
+    if (out_needs_ctmark(o)) nft_save_output_mark(r, sp, mark);
 }
 
 /* То же на хуке ingress: только метка пакета. Записи conntrack на ingress ещё нет (её заводит
  * conntrack на prerouting, приоритет -200), и `ct mark set` там ядро не выполнит; метку
  * соединения ставит prerouting_mark по готовой метке пакета (цепочка ingress_ct). */
-static void x_mark_ingress(struct nft_rule *r, const struct output *o, unsigned mark) {
+static void x_mark_ingress(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark) {
     if (!out_needs_mark(o)) return;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
 }
 
 /* В конце правила раздачи с torrent — goto вместо return. Счётчик остаётся
  * в правиле группы, а общее копирование сохраняет биты распознавания. */
-static const char *x_lan_mark(struct nft_rule *r, const struct output *o, unsigned mark,
+static const char *x_lan_mark(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark,
                               int ingress, int torrent) {
-    if (ingress || torrent) x_mark_ingress(r, o, mark);
-    else x_mark(r, o, mark);
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist) torrent = 0; /* запись ct уже маскирована */
+    if (ingress || torrent) x_mark_ingress(r, sp, o, mark);
+    else x_mark(r, sp, o, mark);
     return !ingress && torrent && out_needs_ctmark(o) ?
         "goto " TORRENT_CHAIN_CTMARK : "return";
 }
@@ -774,7 +788,7 @@ static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum ma
     ir_setref(r, "ip6 daddr !=", V6DONOR_SET);
     ir_x(r, "ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 }");
     unsigned mk = out_skips_zapret(d) ? (d->mark | ZAPRET_SKIP_MARK) : d->mark;
-    const char *finish = x_lan_mark(r, d, mk, mh == MH_INGRESS, torrent);
+    const char *finish = x_lan_mark(r, sp, d, mk, mh == MH_INGRESS, torrent);
     ir_counter(r, 0, 0);
     ir_x(r, "%s", finish);
     ir_comment(r, "steer-v6donor:%s", d->name);
@@ -891,10 +905,10 @@ static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const st
             const char *finish = "return";
             unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
             if (out_balanced(o) && mh == MH_INGRESS)
-                ir_markset(r6, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK,
+                ir_markset(r6, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp),
                            o->mark);
             else if (out_balanced(o)) group_bal_chain(o, bc, sizeof(bc));
-            else finish = x_lan_mark(r6, o, mk, mh == MH_INGRESS, torrent);
+            else finish = x_lan_mark(r6, sp, o, mk, mh == MH_INGRESS, torrent);
             if (carried) ir_counter(r6, 0, 0);
             else x_counter_mh(r6, g->name, mh);
             if (bc[0]) ir_x(r6, "goto %s", bc);
@@ -949,7 +963,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
          * группы, а prerouting_mark по ней переходит в цепочку группы (ingress_trust ниже):
          * дальше всё как без ingress — восстановление по метке соединения, карта, отказ. */
         if (out_balanced(o) && mh == MH_INGRESS) {
-            ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, o->mark);
+            ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), o->mark);
             x_counter_mh(r, g->name, mh);
             ir_x(r, "return");
             ir_comment(r, "steer:%s", g->name);
@@ -964,7 +978,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
             return;
         }
         unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
-        const char *finish = x_lan_mark(r, o, mk, mh == MH_INGRESS, torrent);
+        const char *finish = x_lan_mark(r, sp, o, mk, mh == MH_INGRESS, torrent);
         /* `return` and not `accept`: it ends OUR chain, letting the rest of the
          * firewall proceed, while making the first matching group the winner. */
         x_counter_mh(r, g->name, mh);
@@ -1056,7 +1070,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *   (серия из семи кругов — 94,1, 98,9 и 139,9) — пересылка пакета на 2-5 % дороже, разбросы
  *   перекрываются; TCP на veth с GRO — в пределах разброса.
  *   Устройство — docs/architecture.md, раздел 2, «Набор правил», «Разметка на ingress». */
-static size_t ingress_devs(const struct spec *sp, const struct groups *gr, const char **devs) {
+static int ingress_enabled(const struct spec *sp, const struct groups *gr) {
     if (!(g_nftc & NFTC_INGRESS)) return 0;
     if (!plat()->lan_devs_persist || !steer_ingress_seen_ok()) return 0;
     int any = 0;
@@ -1073,11 +1087,7 @@ static size_t ingress_devs(const struct spec *sp, const struct groups *gr, const
         const struct output *go = out_by_name(sp, gr->g[i].out);
         if (go && !group_is_local(&gr->g[i]) && group_v6_guard(sp, &gr->g[i], go)) return 0;
     }
-    size_t n = 0;
-    for (size_t i = 0; i < sp->lan_dev_n; i++)
-        if (nft_ingress_all_devs() || if_nametoindex(sp->lan_dev[i]))
-            devs[n++] = sp->lan_dev[i];
-    return n;
+    return 1;
 }
 
 /* «device "a"» или «devices = { "a", "b" }» — как пишет nft. */
@@ -1144,17 +1154,71 @@ static void ingress_trust(struct nft_table *t, struct nft_chain *pm, const struc
     /* «Разобран, выхода нет» — снять значение: дальше пакет идёт с тем же пустым полем, что без
      * ingress (его видят чужие правила postrouting, сторож, очередь модуля DPI). */
     ir_markset(ir_rule(ir_chain_add(t, "ingress_seen")), "meta mark set mark and 0x%08x",
-               ~STEER_MARK_MASK);
-    if (ct) ir_x(ir_rule(ir_chain_add(t, "ingress_ct")), "ct mark set mark");
+               ~spec_mark_write_mask(sp));
+    if (ct) {
+        struct nft_chain *c = ir_chain_add(t, "ingress_ct");
+        if (!sp->dns.mesh_clients) ir_x(ir_rule(c), "ct mark set mark");
+        else for (size_t i = 0; i < sp->out_n; i++) {
+            const struct output *o = &sp->out[i];
+            if (!o->mark || !out_needs_ctmark(o) || out_balanced(o)) continue;
+            struct nft_rule *save = ir_rule(c);
+            ir_x(save, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+            nft_save_output_mark(save, sp, o->mark | (out_skips_zapret(o) ? ZAPRET_SKIP_MARK : 0));
+            ir_x(save, "return");
+        }
+    }
+}
+
+/* Linux 5.15 не допускает fib daddr на ingress. Там разбираем только назначения из
+ * зарезервированных пулов fake-IP. Для остальных решение принимает prerouting до DNAT.
+ * В частности, fd7a:115c:a1e0::/48 входит в ULA, а fake-IP внутри ULA исключён отдельно. */
+static void mesh_bypass(struct nft_chain *c, const struct spec *sp) {
+    if (!sp->dns.mesh_clients) return;
+    const char *const mesh = "iifname { " MESH_NFT_NAMES " }";
+    ir_x(ir_rule(c), "%s meta mark and 0x%08x != 0 return", mesh, STEER_MARK_NEIGHBOURS);
+    ir_x(ir_rule(c), "%s ct direction reply return", mesh);
+    ir_x(ir_rule(c), "%s fib daddr type { local, broadcast, multicast } return", mesh);
+    ir_x(ir_rule(c), "%s ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
+         "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return", mesh);
+    ir_x(ir_rule(c), "%s ip6 daddr != " FAKEIP6_NET " ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } return", mesh);
+    /* Публичная подсеть за LAN тоже локальная. Не проверяем здесь выход через
+     * mesh: в таблице 52 он может быть маршрутом по умолчанию, а не подсетью. */
+    struct sbuf lan = { .n = 0 };
+    for (size_t i = 0; i < sp->lan_dev_n; i++) {
+        if (mesh_device(sp->lan_dev[i])) continue;
+        sb_add(&lan, "%s\"%s\"", lan.n ? ", " : "", sp->lan_dev[i]);
+    }
+    if (lan.oom && c && c->o.table) c->o.table->rs->oom = 1;
+    if (lan.n) {
+        ir_x(ir_rule(c), "%s ip daddr != 198.18.0.0/15 fib daddr oifname { %s } return", mesh, sb_str(&lan));
+        ir_x(ir_rule(c), "%s ip6 daddr != " FAKEIP6_NET " fib daddr oifname { %s } return", mesh, sb_str(&lan));
+    }
+    sb_free(&lan);
 }
 
 /* Разметка каналов раздачи: prerouting_mark, а где можно — ingress_mark перед ним. */
 static int build_mark(struct nft_table *t, const struct spec *sp, const struct groups *gr,
                       struct err *e) {
-    /* Устройства ingress — не больше устройств спеки, массив по их числу (раньше 32 на стеке). */
-    const char **devs = malloc((sp->lan_dev_n ? sp->lan_dev_n : 1) * sizeof(*devs));
-    if (!devs) return err_setf(e, "compile.no_memory", "%s", "недостаточно памяти для разметки ingress");
-    size_t nd = ingress_devs(sp, gr, devs);
+    size_t nd = 0, mesh_n = 0;
+    int ingress = ingress_enabled(sp, gr);
+    /* Старые ядра привязывают ingress к существующим линкам поштучно. На пришедшем
+     * после apply линке работает тот же классификатор в prerouting, без переустановки. */
+    struct if_nameindex *ifs = ingress && sp->dns.mesh_clients ? if_nameindex() : NULL;
+    for (struct if_nameindex *p = ifs; p && p->if_index; p++)
+        if (mesh_device(p->if_name) && name_ok(p->if_name)) mesh_n++;
+    const char **devs = calloc(sp->lan_dev_n + mesh_n + 1, sizeof(*devs));
+    if (!devs) {
+        if (ifs) if_freenameindex(ifs);
+        return err_setf(e, "compile.no_memory", "%s", "недостаточно памяти для разметки ingress");
+    }
+    for (size_t i = 0; ingress && i < sp->lan_dev_n; i++)
+        if (nft_ingress_all_devs() || if_nametoindex(sp->lan_dev[i])) devs[nd++] = sp->lan_dev[i];
+    for (struct if_nameindex *p = ifs; p && p->if_index; p++) {
+        if (!mesh_device(p->if_name) || !name_ok(p->if_name)) continue;
+        size_t j = 0;
+        while (j < nd && strcmp(devs[j], p->if_name)) j++;
+        if (j == nd) devs[nd++] = p->if_name;
+    }
     int rc = 0;
     if (nd) {
         struct nft_chain *ic = ir_base_chain_add(t, "ingress_mark", "filter", "ingress",
@@ -1163,15 +1227,23 @@ static int build_mark(struct nft_table *t, const struct spec *sp, const struct g
         devs_text(&d, devs, nd);
         ir_chain_devices(ic, sb_str(&d));
         sb_free(&d);
+        if (sp->dns.mesh_clients) {
+            const char *mesh = "iifname { " MESH_NFT_NAMES " }";
+            ir_x(ir_rule(ic), "%s meta mark and 0x%08x != 0 return", mesh, STEER_MARK_NEIGHBOURS);
+            ir_x(ir_rule(ic), "%s meta nfproto != { ipv4, ipv6 } return", mesh);
+            ir_x(ir_rule(ic), "%s ip daddr != 198.18.0.0/15 return", mesh);
+            ir_x(ir_rule(ic), "%s ip6 daddr != " FAKEIP6_NET " return", mesh);
+        }
         struct nft_rule *r = ir_rule(ic);
         ir_x(r, "meta mark and 0x%08x == 0x00000000", STEER_MARK_MASK);
-        ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK,
+        ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp),
                    STEER_INGRESS_SEEN);
         ir_comment(r, "steer-ingress");
         if (build_mark_rules(ic, sp, gr, MH_INGRESS, e) != 0) { rc = -1; goto out; }
     }
     struct nft_chain *pm = ir_base_chain_add(t, "prerouting_mark", "filter", "prerouting",
                                              "mangle", 1);
+    mesh_bypass(pm, sp);
     if (!nd) { rc = build_mark_rules(pm, sp, gr, MH_PREROUTING, e); goto out; }
     /* Правило ingress_trust — первым в prerouting_mark, запасные правила каналов — за ним.
      * Цепочки ingress_seen и ingress_ct ingress_trust заводит сразу, и в тексте они встают прямо
@@ -1180,6 +1252,7 @@ static int build_mark(struct nft_table *t, const struct spec *sp, const struct g
     ingress_trust(t, pm, sp, gr, devs, nd);
     rc = build_mark_rules(pm, sp, gr, MH_FALLBACK, e);
 out:
+    if (ifs) if_freenameindex(ifs);
     free(devs);
     return rc;
 }
@@ -1247,18 +1320,20 @@ static void build_failopen(struct nft_table *t, const struct spec *sp) {
  * которого наше поле пусто, а у соединения нет, получает поле и бит пропуска zapret обратно.
  * Пакет с непустым полем не трогается: у failopen бит zapret снят нарочно. Без переменной
  * цепочки нет, и набор правил прежний до байта. */
-static void build_mark_restore(struct nft_table *t) {
+static void build_mark_restore(struct nft_table *t, const struct spec *sp) {
     const char *e = plat_setting("STEER_MARK_RESTORE");
     if (!e || strcmp(e, "1")) return;
-    struct nft_rule *r = ir_rule(ir_base_chain_add(t, "prerouting_restore", "filter",
-                                                   "prerouting", "dstnat", 10));
+    struct nft_chain *c = ir_base_chain_add(t, "prerouting_restore", "filter", "prerouting", "dstnat", 10);
+    mesh_bypass(c, sp);
+    struct nft_rule *r = ir_rule(c);
     /* Только прямое направление: ответ, который стек туннеля отдаёт клиенту из своего
      * устройства, несёт ту же метку соединения, и вернуть ему поле значило бы увести его по
      * таблице выхода обратно в туннель — петля (снято на стенде: миллионы пакетов в sbx0). */
+    if (sp->dns.mesh_clients) ir_x(r, "meta mark and 0x%08x == 0", STEER_MARK_NEIGHBOURS);
     ir_x(r, "ct direction original");
     ir_x(r, "meta mark and 0x%08x == 0", STEER_MARK_MASK);
-    ir_x(r, "ct mark and 0x%08x != 0", STEER_MARK_MASK);
-    ir_markset(r, "meta mark set ct mark and 0x%08x", STEER_MARK_MASK | ZAPRET_SKIP_MARK);
+    ir_x(r, "ct mark and 0x%08x != 0", spec_mark_write_mask(sp));
+    ir_markset(r, "meta mark set ct mark and 0x%08x", spec_mark_write_mask(sp) | ZAPRET_SKIP_MARK);
     ir_counter(r, 0, 0);
     ir_comment(r, "steer-restore");
 }
@@ -1340,8 +1415,9 @@ static void build_postrouting_down(struct nft_table *t, const struct spec *sp,
 static void v6donor_guard(struct nft_chain *c, const struct spec *sp, const struct output *d) {
     struct sbuf b = { .n = 0 };
     sb_add(&b, "oifname != { \"%s\"", d->device);
+    if (sp->dns.mesh_clients) sb_add(&b, ", " MESH_NFT_NAMES);
     for (size_t i = 0; i < sp->lan_dev_n; i++)
-        if (strcmp(sp->lan_dev[i], d->device)) sb_add(&b, ", \"%s\"", sp->lan_dev[i]);
+        if ((!sp->dns.mesh_clients || !mesh_device(sp->lan_dev[i])) && strcmp(sp->lan_dev[i], d->device)) sb_add(&b, ", \"%s\"", sp->lan_dev[i]);
     sb_add(&b, " }");
     struct nft_rule *r = ir_rule(c);
     ir_rule_fam(r, 6);
@@ -1654,16 +1730,13 @@ static void build_dns_redirect(struct nft_table *t, const struct spec *sp) {
         ir_counter(r, 0, 0);
         ir_x(r, "redirect to :%d", DNS_PORT);
     }
-    /* `dns.mesh_clients: true` (I-273): клиенты mesh-VPN. У клиента Tailscale резолвер — свой
-     * (MagicDNS, 100.100.100.100), и до нашего он доходит, только если сеть Tailscale отдаёт
-     * клиентам адрес роутера как сервер имён; тогда запрос приходит на tailscale0 или zt*, и без
-     * этого правила его обслуживает dnsmasq — настоящим адресом, мимо fake-IP. Имя устройства —
-     * шаблоном по тем же причинам, что у x_ifs (демон создаёт устройство позже сети). Только по
-     * явной просьбе: чужой сети без просьбы не касаемся. */
-    if (sp->dns.mesh_clients) {
+    /* При выборе клиентов по адресам сохраняем отдельный заворот DNS из mesh
+     * обоих семейств, не превращая адресные правила каналов в правила по устройству. */
+    if (sp->lan.from_n && sp->dns.mesh_clients) {
         for (int k = 0; k < 2; k++) {
             struct nft_rule *r = ir_rule(c);
-            ir_x(r, "iifname { \"tailscale*\", \"zt*\" }");
+            if (!lan6) ir_family(r, 4); /* IPv6 уже покрыт x_ifs */
+            ir_x(r, "iifname { " MESH_NFT_NAMES " }");
             ir_x(r, "%s dport 53", protos[k]);
             ir_counter(r, 0, 0);
             ir_x(r, "redirect to :%d", DNS_PORT);
@@ -1741,11 +1814,7 @@ static void build_fakeip_guard(struct nft_table *t, const struct spec *sp, int v
         struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, fam);
         ir_x(r, "%s", fam == 4 ? "ip daddr 198.18.0.0/15" : "ip6 daddr " FAKEIP6_NET);
-        struct sbuf b = { .n = 0 };
-        sb_add(&b, "oifname { \"tailscale*\", \"zt*\"");
-        for (size_t i = 0; i < sp->lan_dev_n; i++) sb_add(&b, ", \"%s\"", sp->lan_dev[i]);
-        sb_add(&b, " }");
-        sb_emit(r, &b);
+        x_devices(r, sp, "oifname", 1);
         ir_counter(r, 0, 0);
         ir_x(r, "drop");
         ir_comment(r, "steer-fakeip-guard");
@@ -2001,9 +2070,10 @@ static int local_who(struct nft_rule *r, const struct group *g, struct err *e) {
  * любого клиента с двумя стеками), и ничего не утекает напрямую. */
 /* Android self/uid использует прежний маршрут netd. На роутере — та же
  * цепочка листьев, что у LAN; счётчик остаётся на правиле канала. */
-static void local_verdict(struct nft_rule *r, const struct output *o, int carried, const char *name) {
+static void local_verdict(struct nft_rule *r, const struct spec *sp, const struct output *o,
+                          int carried, const char *name) {
     int card = plat()->netifd && group_carded(o);
-    if (!card) x_mark(r, o, o->mark);
+    if (!card) x_mark(r, sp, o, o->mark);
     if (carried) x_counter_carried(r, name, 0);
     else ir_counter(r, 0, 0);
     if (card) {
@@ -2015,7 +2085,7 @@ static void local_verdict(struct nft_rule *r, const struct output *o, int carrie
 
 static void local_reply_mark(struct nft_rule *r, const struct spec *sp, const struct output *o) {
     if (!plat()->netifd || !group_carded(o)) {
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), o->mark);
         return;
     }
     if (!r) return;
@@ -2023,7 +2093,7 @@ static void local_reply_mark(struct nft_rule *r, const struct spec *sp, const st
     if (!used) { r->chain->o.table->rs->oom = 1; return; }
     guard_use(sp, o, used, 0);
     struct sbuf b = {0};
-    sb_add(&b, "ct mark and 0x%08x == { ", STEER_MARK_MASK);
+    sb_add(&b, "ct mark and 0x%08x == { ", spec_mark_write_mask(sp));
     int first = 1;
     for (size_t i = 0; i < sp->out_n; i++) if (used[i]) {
         sb_add(&b, "%s0x%08x", first ? "" : ", ", sp->out[i].mark);
@@ -2039,6 +2109,12 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
     struct nft_table *t = inet_table(rs);
     struct nft_chain *c = ir_base_chain_add(t, "output_mark", "route", "output", "mangle", 1);
     ir_gap(c);
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist) {
+        /* Пакет к пиру и сокеты подложки tailscaled (в том числе DERP, не только UDP/41641). */
+        ir_x(ir_rule(c), "oifname { " MESH_NFT_NAMES " } return");
+        ir_x(ir_rule(c), "udp sport 41641 return");
+        ir_x(ir_rule(c), "meta mark and 0x%08x != 0 return", STEER_MARK_NEIGHBOURS);
+    }
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         if (!group_is_local(g)) continue;
@@ -2073,7 +2149,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
                 ir_rule_fam(r, 4);          /* поиск в наборе IPv4 — только IPv4 */
             }
             x_dest(r, g, 0);
-            local_verdict(r, o, 1, g->name);
+            local_verdict(r, sp, o, 1, g->name);
             ir_comment(r, "steer:%s", g->name);
         }
         /* v6-двойник (docs/architecture.md, «4б»). «Весь трафик» в выход с IPv6 (или direct) —
@@ -2098,7 +2174,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
             ir_comment(r, "steer-v6:%s", g->name);
             continue;
         }
-        local_verdict(r, o, 0, g->name);
+        local_verdict(r, sp, o, 0, g->name);
         ir_comment(r, "steer:%s", g->name);
     }
 
@@ -2366,7 +2442,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     if (plat()->local_channels && has_local(gr) && nft_emit_output_mark(rs, sp, gr, e) != 0)
         return -1;
     build_failopen(t, sp);
-    build_mark_restore(t);
+    build_mark_restore(t, sp);
     build_postrouting_down(t, sp, gr);
     build_forward_v6(t, sp, gr);
     build_guard(t, sp, gr);

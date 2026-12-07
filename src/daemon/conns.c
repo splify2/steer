@@ -277,6 +277,8 @@ struct rr_rule {
 struct rr_snap {
     struct rr_rule *r;
     size_t n;
+    struct conns_reg *owners;
+    size_t owners_n;
 };
 
 static int rr_mark_add(unsigned **v, size_t *n, unsigned m) {
@@ -310,6 +312,7 @@ static void rr_key(const struct spec *sp, size_t i, char *dst, size_t n) {
 void reroute_snap_free(struct rr_snap *s) {
     if (!s) return;
     for (size_t i = 0; i < s->n; i++) free(s->r[i].marks);
+    free(s->owners);
     free(s->r);
     free(s);
 }
@@ -320,6 +323,14 @@ struct rr_snap *reroute_snap(const struct spec *sp) {
     if (!s) return NULL;
     s->r = calloc(sp->rule_n ? sp->rule_n : 1, sizeof(*s->r));
     if (!s->r) { free(s); return NULL; }
+    s->owners = calloc(sp->out_n ? sp->out_n : 1, sizeof(*s->owners));
+    if (!s->owners) { reroute_snap_free(s); return NULL; }
+    for (size_t i = 0; i < sp->out_n; i++) {
+        if (!sp->out[i].mark) continue;
+        struct conns_reg *owner = &s->owners[s->owners_n++];
+        owner->mark = sp->out[i].mark;
+        snprintf(owner->name, sizeof(owner->name), "%s", sp->out[i].name);
+    }
     for (size_t i = 0; i < sp->rule_n; i++) {
         const struct spec_rule *ru = &sp->rule[i];
         if (ru->disabled || ru->out < 0) continue;
@@ -488,7 +499,7 @@ static int rr_evict_filtered(const struct spec *sp, const struct groups *gr, uns
         qsort(iv.v6, iv.n6, sizeof(*iv.v6), rr_iv_cmp);
         rr_iv_ready(iv.v4, iv.n4);
         rr_iv_ready(iv.v6, iv.n6);
-        *evicted = ctnl_evict_mark_keep(mark, STEER_MARK_MASK, rr_keep, &iv);
+        *evicted = ctnl_evict_mark_keep(mark, spec_mark_write_mask(sp), rr_keep, &iv);
         if (*evicted < 0) rc = -1;
     }
     free(iv.v4);
@@ -537,13 +548,19 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
     }
     for (size_t i = 0; i < cand_n && !oom; i++) {
         unsigned m = cand[i];
+        /* После apply снимаем по изменённому правилу только записи всё ещё
+         * того же выхода. Исчезнувшие/переданные метки уже обработал apply. */
+        const struct output *owner = NULL;
+        for (size_t k = 0; k < old->owners_n; k++)
+            if (old->owners[k].mark == m) { owner = out_by_name(sp, old->owners[k].name); break; }
+        if (!owner || owner->mark != m) continue;
         int pinned = 0, n = -1;
         for (size_t k = 0; k < pin_n; k++) pinned |= pin[k] == m;
         const char *how = "целиком";
         if (pinned && rr_evict_filtered(sp, gr, m, &n) == 0) how = "по наборам";
-        else n = ctnl_evict_mark(m, STEER_MARK_MASK);
+        else n = ctnl_evict_mark(m, spec_mark_write_mask(sp));
         if (n < 0) {
-            conntrack_evict(m);               /* запасной путь — внешний conntrack */
+            conntrack_evict(m, spec_mark_write_mask(sp)); /* запасной путь — внешний conntrack */
             fprintf(stderr, LOG_I "смена выхода правил (%s): соединения метки 0x%08x сняты "
                             "внешним conntrack\n", names, m);
         } else if (n > 0) {

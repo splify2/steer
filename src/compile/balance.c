@@ -67,6 +67,7 @@
 #include "groups.h"
 #include "ir.h"
 #include "balance.h"
+#include "generate.h"
 #include "torrent.h"
 
 /* Группа с картой: balance и закрепляющие order/latency/manual (group_carded, kinds/group.c). */
@@ -75,15 +76,16 @@ static int is_balance(const struct output *o) {
 }
 
 /* Цепочка метки выхода o — один раз на дерево. */
-static void mark_chain(struct nft_table *t, const struct output *o) {
+static void mark_chain(struct nft_table *t, const struct spec *sp, const struct output *o) {
     char name[32];
     group_mark_chain(o, name, sizeof(name));
     if (ir_chain_find(t, name)) return;
     struct nft_rule *r = ir_rule(ir_chain_add(t, ir_strdup(t->rs, name)));
     unsigned mark = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
-    if (ir_chain_find(t, TORRENT_CHAIN_CTMARK)) ir_x(r, "goto %s", TORRENT_CHAIN_CTMARK);
-    else ir_x(r, "ct mark set mark");
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
+    if (!(sp->dns.mesh_clients && plat()->lan_devs_persist) && ir_chain_find(t, TORRENT_CHAIN_CTMARK))
+        ir_x(r, "goto %s", TORRENT_CHAIN_CTMARK);
+    else nft_save_output_mark(r, sp, mark);
     ir_comment(r, "steer-mark:%s", o->name);
 }
 
@@ -101,15 +103,15 @@ static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct
         char name[32], cond[64];
         group_mark_chain(m, name, sizeof(name));
         /* Лист, достижимый двумя путями (напрямую и через вложенную), — одно правило. */
-        snprintf(cond, sizeof(cond), "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, m->mark);
+        snprintf(cond, sizeof(cond), "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), m->mark);
         int dup = 0;
         for (const struct nft_rule *q = c->rules; q && !dup; q = q->next)
             if (ir_rule_has(q, cond)) dup = 1;
         if (dup) continue;
         struct nft_rule *r = ir_rule(c);
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, m->mark);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), m->mark);
         ir_x(r, "goto %s", name);
-        mark_chain(t, m);
+        mark_chain(t, sp, m);
     }
 }
 
@@ -187,7 +189,7 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     }
     r = ir_rule(c);
     ir_x(r, "goto %s", fall);
-    mark_chain(t, g);
+    mark_chain(t, sp, g);
     /* Вложенные balance — свои цепочки и карты. */
     for (size_t k = 0; k < gc->members_n; k++) {
         const struct output *mm = spec_out(sp, gc->members[k]);
@@ -220,7 +222,7 @@ int nft_emit_balance(struct nft_table *t, const struct spec *sp, const struct gr
         char chain[32];
         group_bal_chain(g, chain, sizeof(chain));
         ir_x(r, "ct direction original meta mark and 0x%08x == 0x%08x goto %s",
-             STEER_MARK_MASK, g->mark, chain);
+             spec_mark_write_mask(sp), g->mark, chain);
     }
     return t->rs->oom ? -1 : 0;
 }

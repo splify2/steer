@@ -10,7 +10,7 @@ int registry_plan(struct spec *s, struct err *e);
 char *registry_render(const struct spec *s, struct err *e);
 void registry_publish(const struct spec *s, const char *text);
 
-/* Раздать и сразу сохранить места (прежнее поведение остальных подкоманд). */
+/* Раздать места. Смена действующей метки публикуется только успешным apply. */
 int registry_assign(struct spec *s, struct err *e);
 
 #endif

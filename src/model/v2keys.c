@@ -147,8 +147,8 @@ static const struct v2key T[] = {
     { V2S_DNS, "bootstrap", VT_STRS, 0, "Адреса серверов обычного DNS, которыми разрешается имя сервера DoT, DoH, DoQ.",
       NULL, "[\"1.1.1.1\"]" },
     { V2S_DNS, "traceroute_hops", VT_BOOL, 0, "Трассировка через поддельные адреса видит настоящие узлы.", "false", "true" },
-    { V2S_DNS, "mesh_clients", VT_BOOL, 0, "Запросы DNS клиентов mesh-VPN (tailscale, zerotier) заворачиваются "
-      "на резолвер ядра.", "false", "true" },
+    { V2S_DNS, "mesh_clients", VT_BOOL, 0, "Устройства за Tailscale/ZeroTier, в том числе через exit-node, идут по правилам LAN; "
+      "их DNS (TCP/UDP :53) перенаправляется на резолвер steer.", "false", "true" },
 
     { V2S_CACHE_TTL, "min", VT_INT, 0, "Ответ живёт не меньше, секунд.", "10", "10", .range = 1, .lo = 0, .hi = 86400 },
     { V2S_CACHE_TTL, "max", VT_INT, 0, "Ответ живёт не дольше, секунд.", "3600", "3600", .range = 1, .lo = 1, .hi = 604800 },

@@ -407,13 +407,13 @@ void rule_add(unsigned mark, int table) {
  * процесс и работаем как раньше: маршрутизация верна для новых соединений, а установленные
  * доживают свой век. Делать зависимость обязательной незачем: на роутере без выгрузки потоков
  * и без долгих соединений разница незаметна. */
-void conntrack_evict(unsigned mark) {
+void conntrack_evict(unsigned mark, unsigned mask) {
     static int warned;
-    if (ctnl_evict_mark(mark, STEER_MARK_MASK) >= 0) return;
+    if (ctnl_evict_mark(mark, mask) >= 0) return;
     char sel[48];
     /* Десятичными, а не 0x: проверено на живом роутере — `conntrack -D --mark 1048576/267386880`
      * снимает записи, и это та форма, которая там сработала. */
-    snprintf(sel, sizeof(sel), "%u/%u", mark, (unsigned)STEER_MARK_MASK);
+    snprintf(sel, sizeof(sel), "%u/%u", mark, mask);
     const char *del[] = { "conntrack", "-D", "--mark", sel, NULL };
     if (run_quiet(del) == 0) return;
     /* Ненулевой код возврата означает и «инструмента нет», и «нечего было снимать» — второе
@@ -426,6 +426,10 @@ void conntrack_evict(unsigned mark) {
                     "маршрута выхода не снимает уже установленные соединения: с включённой "
                     "выгрузкой потоков (flow_offloading) они продолжат идти прежним путём — "
                     "поставьте пакет conntrack\n");
+}
+
+static void evict_output(const struct output *o) {
+    conntrack_evict(o->mark, o->ct_mask ? o->ct_mask : STEER_MARK_MASK);
 }
 
 void rule_drop(unsigned mark, int table) {
@@ -1123,7 +1127,7 @@ static int apply_failed(const struct output *o, int announce) {
         failopen_mark(o, 0);
         /* Запрет поставлен — теперь он обязан касаться и уже установленных соединений,
          * иначе on_fail=drop это обещание только для новых. */
-        conntrack_evict(o->mark);
+        evict_output(o);
         if (announce && !rc4 && !rc6)
             fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик остановлен "
                             "(on_fail=drop)\n", o->name);
@@ -1146,7 +1150,7 @@ static int apply_failed(const struct output *o, int announce) {
         route6_flush(o->table);
     }
     failopen_mark(o, 1);
-    conntrack_evict(o->mark);
+    evict_output(o);
 
     if (!announce) return 0;
     if (o->on_fail == FAIL_ZAPRET && !zapret_running())
@@ -1229,7 +1233,7 @@ int bind_device(struct output *o, const char *dev) {
      * Не обходим все соединения ради метки группы. Выход из on_fail и старый
      * путь локального трафика Android по-прежнему требуют пересмотра. */
     if (rc == TABLE_MAIN_FAILED || (!same && !(carrying && plat()->netifd && group_carded(o))))
-        conntrack_evict(o->mark);
+        evict_output(o);
     if (rc == TABLE_MAIN_FAILED) {
         /* Замена не прошла: устройство исчезло между проверкой и привязкой (свой же процесс
          * туннеля умер), нет прав. В таблице осталось то, что было, — прежнее устройство,

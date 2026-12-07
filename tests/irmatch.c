@@ -611,14 +611,16 @@ static void t_balance(void) {
     nft_rs_free(&rs);
 }
 
-static void t_manual_nested(void) {
-    if (load("version: 2\noutputs:\n"
+static void t_manual_nested(int mesh) {
+    char spec[1024];
+    snprintf(spec, sizeof(spec), "version: 2\noutputs:\n"
              "  a: { kind: interface, device: wg1 }\n"
              "  b: { kind: interface, device: wg2 }\n"
              "  warp: { kind: group, pick: latency, members: [a, b] }\n"
              "  man: { kind: group, pick: manual, members: [a, warp], default: warp }\n"
-             "dns:\n  other: resolver\n  upstreams:\n    resolver: { url: 'udp://192.0.2.1:53', out: man }\n"
-             "rules: [{ name: main, to: all, out: man }]\n")) { check("разбор manual", 1, 0); return; }
+             "dns:\n  mesh_clients: %s\n  other: resolver\n  upstreams:\n    resolver: { url: 'udp://192.0.2.1:53', out: man }\n"
+             "rules: [{ name: main, to: all, out: man }]\n", mesh ? "true" : "false");
+    if (load(spec)) { check("разбор manual", 1, 0); return; }
     struct output *man = out_by_name(&g_spec, "man"), *warp = out_by_name(&g_spec, "warp");
     char parent[32], child[32], child_chain[32], parent_chain[32], leaf[32];
     group_bal_map(man, parent, sizeof(parent)); group_bal_chain(man, parent_chain, sizeof(parent_chain));
@@ -637,13 +639,23 @@ static void t_manual_nested(void) {
         const struct nft_rule *local = ir_rule_find(ir_chain_find(t, "output_group"), NULL);
         check("SO_MARK DNS: только исходящее направление в ту же цепочку manual", 1,
               ir_rule_has(local, ir_printf(&rs, "ct direction original meta mark and 0x%08x == 0x%08x goto %s",
-                                           STEER_MARK_MASK, man->mark, parent_chain)));
+                                           spec_mark_write_mask(&g_spec), man->mark, parent_chain)));
         const struct nft_chain *c = ir_chain_find(t, parent_chain);
-        int restored = 0;
-        for (const struct nft_rule *q = c ? c->rules : NULL; q; q = q->next)
-            if (ir_rule_has(q, cm("goto ", leaf)) &&
-                ir_rule_has(q, ir_printf(&rs, "== 0x%08x", oname("b")->mark))) restored++;
-        check("лист восстанавливается во внешней manual даже при пустой карте", 1, restored);
+        int restored = 0, selected = 0;
+        for (const struct nft_rule *q = c ? c->rules : NULL; q; q = q->next) {
+            if (ir_rule_has(q, "numgen inc mod 1")) selected = 1;
+            if (!selected && ir_rule_has(q, cm("goto ", leaf)) &&
+                ir_rule_has(q, ir_printf(&rs, "ct mark and 0x%08x == 0x%08x",
+                                         spec_mark_write_mask(&g_spec), oname("b")->mark))) restored++;
+        }
+        check("лист восстанавливается до карты, даже пустой", 1, selected && restored == 1);
+        if (mesh) {
+            const struct nft_rule *r = ir_rule_find(ir_chain_find(t, leaf), NULL);
+            unsigned mark = oname("b")->mark | ZAPRET_SKIP_MARK;
+            check("mesh: цепочка листа сохраняет чужие биты skb и ct", 1,
+                  ir_rule_has(r, ir_printf(&rs, "meta mark set mark and 0xf0ffffff or 0x%08x", mark)) &&
+                  ir_rule_has(r, ir_printf(&rs, "ct mark set ct mark and 0xb0ffffff or 0x%08x", mark)));
+        }
         nft_rs_free(&rs);
     }
 }
@@ -764,7 +776,8 @@ int main(void) {
         t_mixed_modern();
         t_auto_nat();
         t_balance();
-        t_manual_nested();
+        t_manual_nested(0);
+        t_manual_nested(1);
         t_balance_by();
         t_router_v6();
     } else {
