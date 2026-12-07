@@ -172,15 +172,13 @@ static void tcpc_reply(struct tcpc *c, const void *b, size_t n);
 static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union dnsd_sa *up,
                      uint16_t tag, size_t qend, uint32_t ctmark, int have_mark);
 
-/* Ответ клиенту. В режиме origdst — с того адреса, на который пришёл запрос: заворот на
- * output переводит запрос приложения на 127.0.0.1, а сокет слушает любой адрес, и без
- * явного адреса источника ядро выбрало бы адрес Wi-Fi. Ответ с чужого адреса conntrack не
- * узнаёт, обратного перевода нет, и DnsResolver (он connect'ит сокет и сверяет, откуда пришёл
- * ответ) его выбрасывает — DNS приложений не работал бы вовсе. */
+/* Ответ по UDP — с адреса назначения после redirect. Без явного источника wildcard-сокет
+ * может ответить с другого адреса (например, с ULA вместо GUA на LAN). Conntrack не узнает
+ * такой ответ и не сделает обратный NAT. Это важно и в origdst, и при обычной пересылке. */
 static void reply_client(const void *b, size_t n, const struct sockaddr_storage *cl,
                          socklen_t cll, const struct dnsd_local *local, int have_local) {
     if (g_tcp_cur) { tcpc_reply(g_tcp_cur, b, n); return; }
-    if (!g_origdst || !have_local) {
+    if (!have_local) {
         sendto(g_listen_fd, b, n, 0, (const struct sockaddr *)cl, cll);
         return;
     }
@@ -193,25 +191,16 @@ static void reply_client(const void *b, size_t n, const struct sockaddr_storage 
     mh.msg_iov = &iov; mh.msg_iovlen = 1;
     mh.msg_control = cb.b;
     struct cmsghdr *c = (struct cmsghdr *)cb.b;
-    if (cl->ss_family == AF_INET6) {
-        /* Слушающий сокет двойного стека: IPv4-клиенту — v4-mapped адрес приёма, IPv6-клиенту
-         * (запрос по IPv6, заворот на ::1) — сам адрес приёма. */
-        struct dnsd_in6_pktinfo pi;
-        memset(&pi, 0, sizeof(pi));
-        if (local->af == AF_INET6) {
-            pi.addr = local->v6;
-        } else {
-            pi.addr.s6_addr[10] = 0xff; pi.addr.s6_addr[11] = 0xff;
-            memcpy(&pi.addr.s6_addr[12], &local->v4, 4);
-        }
+    if (local->af == AF_INET6) {
+        struct dnsd_in6_pktinfo pi = { .addr = local->v6 };
+        if (IN6_IS_ADDR_LINKLOCAL(&pi.addr)) pi.ifindex = local->ifindex;
         c->cmsg_level = IPPROTO_IPV6; c->cmsg_type = IPV6_PKTINFO;
         c->cmsg_len = CMSG_LEN(sizeof(pi));
         memcpy(CMSG_DATA(c), &pi, sizeof(pi));
         mh.msg_controllen = CMSG_SPACE(sizeof(pi));
     } else {
-        struct dnsd_in_pktinfo pi;
-        memset(&pi, 0, sizeof(pi));
-        pi.spec_dst = local->v4;
+        /* IPv4, в том числе v4-mapped клиент сокета двойного стека. */
+        struct dnsd_in_pktinfo pi = { .spec_dst = local->v4 };
         c->cmsg_level = IPPROTO_IP; c->cmsg_type = IP_PKTINFO;
         c->cmsg_len = CMSG_LEN(sizeof(pi));
         memcpy(CMSG_DATA(c), &pi, sizeof(pi));
@@ -751,53 +740,44 @@ unsigned long g_other_fallback;
 
 static int handle_client_query(void) {
     uint8_t buf[MAX_PKT];
-    /* Dual-stack listener -> the client may be IPv6 (or v4-mapped). The reply is
-     * sent back to exactly these bytes, so the family never has to be inspected. */
+    /* Сохраняем адрес клиента как есть, включая sin6_scope_id для link-local. */
     struct sockaddr_storage from;
-    socklen_t fromlen = sizeof(from);
-    ssize_t n;
-    /* Адрес, на который пришла датаграмма, нужен только режиму origdst: по нему (вместе с
-     * адресом клиента) ищется запись conntrack. В обычном режиме — прежний recvfrom. */
-    struct dnsd_local local;
-    memset(&local, 0, sizeof(local));
+    struct iovec iov = { buf, sizeof(buf) };
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(struct dnsd_in6_pktinfo)) +
+                                      CMSG_SPACE(sizeof(struct dnsd_in_pktinfo))]; } cb;
+    struct msghdr mh = {
+        .msg_name = &from, .msg_namelen = sizeof(from),
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = cb.b, .msg_controllen = sizeof(cb.b),
+    };
+    ssize_t n = recvmsg(g_listen_fd, &mh, 0);
+    if (n <= 0) return 0;
+    struct dnsd_local local = {0};
     int have_local = 0;
-    if (g_origdst) {
-        struct iovec iov = { buf, sizeof(buf) };
-        union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(struct dnsd_in6_pktinfo)) +
-                                          CMSG_SPACE(sizeof(struct dnsd_in_pktinfo))]; } cb;
-        struct msghdr mh;
-        memset(&mh, 0, sizeof(mh));
-        mh.msg_name = &from; mh.msg_namelen = sizeof(from);
-        mh.msg_iov = &iov; mh.msg_iovlen = 1;
-        mh.msg_control = cb.b; mh.msg_controllen = sizeof(cb.b);
-        n = recvmsg(g_listen_fd, &mh, 0);
-        if (n <= 0) return 0;
-        fromlen = mh.msg_namelen;
-        for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
-            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) {
-                struct dnsd_in6_pktinfo pi;
-                memcpy(&pi, CMSG_DATA(c), sizeof(pi));
-                if (IN6_IS_ADDR_V4MAPPED(&pi.addr)) {
-                    local.af = AF_INET;
-                    memcpy(&local.v4, &pi.addr.s6_addr[12], 4);
-                } else {
-                    local.af = AF_INET6;
-                    local.v6 = pi.addr;
-                }
-                have_local = 1;
-            } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
-                struct dnsd_in_pktinfo pi;
-                memcpy(&pi, CMSG_DATA(c), sizeof(pi));
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+        if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
+            c->cmsg_len >= CMSG_LEN(sizeof(struct dnsd_in6_pktinfo))) {
+            struct dnsd_in6_pktinfo pi;
+            memcpy(&pi, CMSG_DATA(c), sizeof(pi));
+            if (IN6_IS_ADDR_V4MAPPED(&pi.addr)) {
                 local.af = AF_INET;
-                local.v4 = pi.addr;
-                have_local = 1;
+                memcpy(&local.v4, &pi.addr.s6_addr[12], 4);
+            } else {
+                local.af = AF_INET6;
+                local.v6 = pi.addr;
+                local.ifindex = pi.ifindex;
             }
+            have_local = 1;
+        } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
+                   c->cmsg_len >= CMSG_LEN(sizeof(struct dnsd_in_pktinfo))) {
+            struct dnsd_in_pktinfo pi;
+            memcpy(&pi, CMSG_DATA(c), sizeof(pi));
+            local.af = AF_INET;
+            local.v4 = pi.addr;
+            have_local = 1;
         }
-    } else {
-        n = recvfrom(g_listen_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fromlen);
-        if (n <= 0) return 0;
     }
-    return dns_query(buf, n, from, fromlen, local, have_local);
+    return dns_query(buf, n, from, mh.msg_namelen, local, have_local);
 }
 
 /* Запрос клиента — один путь для UDP и TCP: разбор, доменные каналы, быстрый путь, пересылка
@@ -2315,7 +2295,7 @@ int run_proxy(int listen_port, int upstream_port) {
      *
      * Falls back to AF_INET if the kernel has no IPv6 at all, so a build for a
      * v4-only box keeps working exactly as before. */
-    int reuse = 1;
+    int reuse = 1, on = 1;
     g_listen_fd = socket(AF_INET6, SOCK_DGRAM, 0);
     if (g_listen_fd >= 0) {
         int v6only = 0;
@@ -2332,6 +2312,8 @@ int run_proxy(int listen_port, int upstream_port) {
             if (bind(g_listen_fd, (struct sockaddr *)&a6, sizeof(a6)) != 0) {
                 close(g_listen_fd);
                 g_listen_fd = -1;
+            } else {
+                setsockopt(g_listen_fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
             }
         }
     }
@@ -2349,18 +2331,12 @@ int run_proxy(int listen_port, int upstream_port) {
         }
         fprintf(stderr, "steer dnsd: в ядре Linux нет IPv6 — слушаю только IPv4\n");
     }
+    /* IPv4 PKTINFO нужен и на сокете двойного стека. */
+    setsockopt(g_listen_fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
     /* Неблокирующий: цикл событий дочитывает очередь датаграмм до EAGAIN, и
-     * готовность от epoll перестаёт быть обещанием, что recvfrom не повиснет. */
+     * готовность от epoll перестаёт быть обещанием, что recvmsg не повиснет. */
     fcntl(g_listen_fd, F_SETFL, O_NONBLOCK);
     g_listen_port = listen_port;
-    if (g_origdst) {
-        /* Адрес назначения каждой датаграммы — для поиска записи conntrack. У двойного
-         * стека IPv4 приходит как v4-mapped в IPV6_PKTINFO. */
-        int on = 1;
-        if (setsockopt(g_listen_fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on)) != 0)
-            setsockopt(g_listen_fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
-    }
-
     g_epfd = epoll_create1(0);
     if (g_epfd < 0) { perror("epoll_create1"); return 1; }
     struct epoll_event ev = {0};

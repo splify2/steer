@@ -208,11 +208,10 @@ struct ruleset {
  * sockaddr_storage: слотов MAX_PENDING, и 128 байт на слот ради 28 нужных незачем. */
 union dnsd_sa { struct sockaddr sa; struct sockaddr_in v4; struct sockaddr_in6 v6; };
 
-/* Адрес, на который пришёл запрос (режим origdst): по нему ищется запись conntrack, и с него
- * же уходит ответ клиенту (см. reply_client). af — AF_INET, AF_INET6 или 0 («не узнали»).
- * IPv4 у двойного стека приходит v4-mapped и хранится здесь как v4: и в conntrack, и в
- * ответе это IPv4-соединение, а не IPv6. */
-struct dnsd_local { int af; struct in_addr v4; struct in6_addr v6; };
+/* Адрес, на который пришёл запрос: с него уходит ответ клиенту, а в режиме origdst по нему
+ * ищется запись conntrack. af — AF_INET, AF_INET6 или 0 («не узнали»). IPv4 у двойного стека
+ * хранится как v4; ifindex нужен для зоны локального IPv6 link-local адреса при ответе по UDP. */
+struct dnsd_local { int af; struct in_addr v4; struct in6_addr v6; unsigned int ifindex; };
 
 struct fakeip_entry {
     char *domain; /* lowercased, matches the ruleset's own lowercasing */

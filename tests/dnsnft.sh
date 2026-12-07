@@ -84,14 +84,23 @@ else:
     for l in name.split('.'): q += bytes([len(l)]) + l.encode()
     q += b'\x00'
 q += struct.pack('>HH', 1, 1)
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
 import os
-if os.environ.get('DNSNFT_SRC'): s.bind((os.environ['DNSNFT_SRC'], 0))   # другой клиент
-s.sendto(q, ('127.0.0.1', port))
+if len(sys.argv) > 3:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.bind(('::1', 0))
+    dst = (sys.argv[3], port, 0, 0)
+else:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if os.environ.get('DNSNFT_SRC'): s.bind((os.environ['DNSNFT_SRC'], 0))   # другой клиент
+    dst = ('127.0.0.1', port)
+s.settimeout(3)
+s.sendto(q, dst)
 try:
-    d, _ = s.recvfrom(2048)
+    d, source = s.recvfrom(2048)
 except socket.timeout:
     print("timeout"); sys.exit()
+if len(sys.argv) > 3 and source != dst:
+    print(f"неверный источник: {source} вместо {dst}"); sys.exit()
 rc = d[3] & 0x0f
 if rc: print("rcode%d" % rc)
 elif struct.unpack('>H', d[6:8])[0] == 0: print("empty")
@@ -133,6 +142,16 @@ gens() { grep -c 'new generation' "$tmp/mon"; }
 # Переезд идёт из быстрого пути: клиенту сразу уходит поддельный адрес, а карту обновляет
 # фоновый ответ апстрима. Его и ждём.
 settle() { sleep 0.5; }
+
+# Адрес после redirect имитируем прямым запросом на дополнительный адрес lo:
+# wildcard-сокет без PKTINFO ответил бы клиенту на ::1 с ::1, а не с fd41::1.
+if [ "$(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null)" = 0 ]; then
+    ip -6 addr add fd41::1/128 dev lo nodad || exit 1
+    check "UDP IPv6: ответ с адреса назначения запроса" "203.0.113.1" \
+        "$(python3 "$tmp/client.py" "$LPORT" pktinfo.test fd41::1)"
+else
+    echo "dnsnft: IPv6 на lo недоступен — проверка источника UDP пропущена"
+fi
 
 # Каждый сценарий — своё имя. Быстрый путь ходит наверх за свежестью карты не чаще раза в
 # FAKEIP_ANSWER_TTL (60 с), и первый такой поход случается на ВТОРОМ запросе имени: первый
