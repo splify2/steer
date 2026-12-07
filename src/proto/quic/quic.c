@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,9 @@
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
+
+/* Старые сборки libsteer-ngtcp2 с тем же SONAME не экспортируют этот аксессор. */
+#pragma weak ngtcp2_conn_get_ccerr2
 
 #include "quic.h"
 #include "qcssl.h"
@@ -147,6 +151,7 @@ struct qc {
 
     int       hs_done;
     int       closed;           /* on_closed уже вызвано */
+    int       stateless_reset;  /* draining без CONNECTION_CLOSE */
     int       in_cb;            /* внутри колбэка потребителя: qc_free запрещён */
     int64_t terminal_stream;
     unsigned terminal_flags;
@@ -564,6 +569,12 @@ static int recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags, const uint8_t *da
     return 0;
 }
 
+static int stateless_reset_cb(ngtcp2_conn *conn, const ngtcp2_pkt_stateless_reset2 *sr, void *ud) {
+    (void)conn; (void)sr;
+    ((struct qc *)ud)->stateless_reset = 1;
+    return 0;
+}
+
 static const ngtcp2_callbacks g_client_cbs = {
     .client_initial = ngtcp2_crypto_client_initial_cb,
     .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
@@ -584,6 +595,7 @@ static const ngtcp2_callbacks g_client_cbs = {
     .get_new_connection_id2 = new_cid_cb,
     .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb,
     .stream_close2 = stream_close_cb,
+    .recv_stateless_reset2 = stateless_reset_cb,
 };
 
 /* ---- отправка -------------------------------------------------------------------------------- */
@@ -856,6 +868,29 @@ static void closed(struct qc *q, int reason, const char *why) {
     }
 }
 
+static void peer_closed(struct qc *q) {
+    if (q->stateless_reset || !ngtcp2_conn_get_ccerr2) {
+        closed(q, QC_CLOSE_PEER, q->stateless_reset ? "stateless reset" : "peer closed");
+        return;
+    }
+
+    const ngtcp2_ccerr *ce = ngtcp2_conn_get_ccerr2(q->conn);
+    /* Причина от пира не NUL-terminated и может содержать управляющие байты.
+     * 96 байт вместе с префиксом и 64-битным кодом помещаются и в буфер пробы. */
+    char text[97], why[160];
+    size_t n = ce->reason ? ce->reasonlen : 0;
+    if (n >= sizeof text) n = sizeof text - 1;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = ce->reason[i];
+        text[i] = c >= 0x20 && c <= 0x7e ? (char)c : '?';
+    }
+    text[n] = '\0';
+    snprintf(why, sizeof why, "%s: 0x%" PRIx64 "%s%s",
+             q->server ? "клиент закрыл соединение" : "сервер закрыл соединение",
+             ce->error_code, n ? " " : "", text);
+    closed(q, QC_CLOSE_PEER, why);
+}
+
 /* Отправить всё, что можно сейчас. Возврат — 0 или причина закрытия (<0 из ngtcp2). */
 static int flush(struct qc *q) {
     if (q->closed || !q->conn) return QC_ECLOSED;
@@ -900,6 +935,10 @@ static int flush(struct qc *q) {
 }
 
 static void fail_close(struct qc *q, int err) {
+    if (err == NGTCP2_ERR_DRAINING) {
+        peer_closed(q);
+        return;
+    }
     int reason = QC_CLOSE_ERROR;
     const char *why = q->why ? q->why : ngtcp2_strerror(err);
     /* Отказ TLS — с номером тревоги (RFC 8446, 6): «ERR_CRYPTO» без него не говорит, что случилось —
@@ -913,7 +952,6 @@ static void fail_close(struct qc *q, int err) {
     if (q->why) reason = QC_CLOSE_HANDSHAKE;
     else if (err == NGTCP2_ERR_IDLE_CLOSE) reason = QC_CLOSE_IDLE;
     else if (err == NGTCP2_ERR_HANDSHAKE_TIMEOUT || err == NGTCP2_ERR_CRYPTO) reason = QC_CLOSE_HANDSHAKE;
-    else if (err == NGTCP2_ERR_DRAINING) reason = QC_CLOSE_PEER;
     /* Если ещё можно — отправить CONNECTION_CLOSE: сервер узнает причину, а не будет ждать idle. */
     if (q->conn && !ngtcp2_conn_in_closing_period(q->conn) && !ngtcp2_conn_in_draining_period(q->conn) &&
         err != NGTCP2_ERR_IDLE_CLOSE && err != NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
@@ -975,6 +1013,7 @@ static const ngtcp2_callbacks g_server_cbs = {
     .get_new_connection_id2 = new_cid_cb,
     .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb,
     .stream_close2 = stream_close_cb,
+    .recv_stateless_reset2 = stateless_reset_cb,
 };
 
 static int srv_accept(struct qc *q, const struct sockaddr_storage *from, socklen_t fl,
@@ -1102,13 +1141,24 @@ static int rx_dgram(struct qc *q, uint8_t *buf, size_t n, const struct sockaddr_
     ngtcp2_pkt_info pi = { 0 };
     int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, buf, n, now_ns());
     if (rv != 0) {
-        if (rv == NGTCP2_ERR_DRAINING) { closed(q, QC_CLOSE_PEER, "peer closed"); return QC_ECLOSED; }
         if (rv == NGTCP2_ERR_DROP_CONN) { closed(q, QC_CLOSE_ERROR, "dropped"); return QC_ECLOSED; }
         fail_close(q, rv);
         return QC_ECLOSED;
     }
     return q->closed ? QC_ECLOSED : 0;
 }
+
+#ifdef STEER_QUIC_CLOSE_TEST
+/* Датаграмма из памяти вместо UDP: тот же путь разбора и колбэк закрытия. */
+int qc_test_rx_close(ngtcp2_conn *conn, const ngtcp2_path *path, uint8_t *pkt, size_t n,
+                     const struct qc_ops *ops, void *user) {
+    struct qc q = { .conn = conn, .ops = *ops, .user = user, .local_len = path->local.addrlen };
+    struct sockaddr_storage remote = {0};
+    memcpy(&q.local, path->local.addr, path->local.addrlen);
+    memcpy(&remote, path->remote.addr, path->remote.addrlen);
+    return rx_dgram(&q, pkt, n, &remote, path->remote.addrlen);
+}
+#endif
 
 /* Принять, что есть в сокете, одним системным вызовом (recvmmsg). С UDP_GRO каждое сообщение — до 64 КиБ:
  * ядро склеило подряд пришедшие датаграммы одного потока в одну, размер сегмента — в дополнительных

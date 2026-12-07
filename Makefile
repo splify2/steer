@@ -1147,8 +1147,21 @@ pool-race-netns-test:
 	    done; \
 	done
 
-.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-drain-test qcbench-netns-test hy2-interop-netns-test
+.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-drain-test qcbench-netns-test hy2-interop-netns-test qc-close-test
 test: qcbench-audit-test
+# С теми же локальными архивами, что у hy2-audit-test. Базовый make test не скачивает библиотеки.
+ifneq ($(and $(NGTCP2_LIBRARY),$(WOLFSSL_LIBRARY)),)
+test: qc-close-test
+endif
+qc-close-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
+	@test -n "$(NGTCP2_LIBRARY)" && test -n "$(WOLFSSL_LIBRARY)" || \
+	    { echo "qc-close-test: задайте NGTCP2_LIBRARY и WOLFSSL_LIBRARY"; exit 1; }
+	@mkdir -p "$(BUILD)/ngtcp2-host"
+	$(CC) $(CFLAGS) -UNDEBUG -Itests -DSTEER_QUIC_CLOSE_TEST \
+	    $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o "$(BUILD)/ngtcp2-host/qcclosematch" \
+	    tests/qcclosematch.c src/proto/quic/quic.c src/proto/quic/qcssl.c \
+	    "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
+	"$(BUILD)/ngtcp2-host/qcclosematch"
 hy2-audit-test:
 	CC="$(CC)" SANITIZE=1 sh tests/hy2-audit-build.sh "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" "$(BUILD)/hy2-audit"
 tls-cert-test:
