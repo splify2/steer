@@ -59,7 +59,7 @@ static int table_has_default(int table);    /* ниже, у apply-commit */
  * нарочно, у vless его создаёт сам процесс туннеля, и снять правило выхода за то,
  * что его устройство ещё не поднялось, значило бы обрубить туннель на ровном
  * месте. */
-struct oldreg { unsigned mark; int table; };
+struct oldreg { unsigned mark; int table; char name[32]; };
 
 /* Половина IPv6 выхода, которого больше нет (или всего движка при down): правило и таблица IPv6.
  * Снимается всегда, а не только у выходов с KC_IPV6: вид удалённого выхода по реестру не узнать, а
@@ -104,9 +104,21 @@ static void registry_snapshot(void) {
         }
         g_oldreg[g_oldreg_n].mark = mark;
         g_oldreg[g_oldreg_n].table = table;
+        snprintf(g_oldreg[g_oldreg_n].name, sizeof(g_oldreg[g_oldreg_n].name), "%s", name);
         g_oldreg_n++;
     }
     fclose(f);
+}
+
+/* Ту же метку реестр мог выдать другому имени. Убираем записи прежнего
+ * владельца до установки нового маршрута, не после открытия новых потоков. */
+static void evict_reassigned_marks(const struct spec *sp) {
+    for (size_t i = 0; i < g_oldreg_n; i++)
+        for (size_t k = 0; k < sp->out_n; k++)
+            if (sp->out[k].mark == g_oldreg[i].mark && strcmp(sp->out[k].name, g_oldreg[i].name)) {
+                conntrack_evict(g_oldreg[i].mark);
+                break;
+            }
 }
 
 static void cleanup_stale_routing(const struct spec *sp) {
@@ -125,6 +137,10 @@ static void cleanup_stale_routing(const struct spec *sp) {
                 break;
             }
         if (live) continue;
+        int mark_live = 0;
+        for (size_t k = 0; k < sp->out_n; k++)
+            if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == g_oldreg[i].mark) mark_live = 1;
+        if (!mark_live) conntrack_evict(g_oldreg[i].mark);
         char table[16];
         snprintf(table, sizeof(table), "%d", g_oldreg[i].table);
         rule_drop(g_oldreg[i].mark, g_oldreg[i].table);
@@ -666,12 +682,12 @@ static struct nat_facts nat_probe(const char *dev, void *arg) {
 
 /* Текст набора правил этого запуска: дерево и печать. На отказе в f
  * не пишется ничего — дерево строится целиком до печати. */
-static int generate(const struct spec *sp, const struct groups *gr, FILE *f, struct err *e) {
+static int generate(const struct spec *sp, const struct groups *gr, FILE *f, int live_groups, struct err *e) {
     struct nft_rs rs;
     nft_rs_init(&rs);
     struct nat_probe_ctx ctx = { .sp = sp };
     if (plat()->fw4) ctx.net = nat6_net_read(sp);
-    int rc = nft_build(&rs, sp, gr, nat_probe, &ctx, e);
+    int rc = nft_build(&rs, sp, gr, nat_probe, &ctx, live_groups, e);
     free(ctx.net.uplinks);
     if (rc != 0) err_fallback(e, "compile.error");     /* отказ без своего слова — текст в подстановке 1 */
     if (rc == 0) nft_print(&rs, f);
@@ -736,7 +752,7 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     }
     seed_begin(cfg, gr, 1);
     failopen_seed_begin(cfg);
-    int grc = generate(cfg, gr, f, &e);
+    int grc = generate(cfg, gr, f, 1, &e);
     failopen_seed_end();
     if (grc < 0) err_die(&e);
     seed_end();
@@ -860,7 +876,7 @@ int cmd_apply(const char *spec, int dry) {
         awg_check_all(&cfg);
         /* Засев — и в --dry-run: интерфейс и стенды сверяют именно то, что встанет в ядро. */
         seed_begin(&cfg, &gr, 0);
-        if (generate(&cfg, &gr, stdout, &e) < 0) err_die(&e);
+        if (generate(&cfg, &gr, stdout, 0, &e) < 0) err_die(&e);
         seed_end();
         return 0;
     }
@@ -893,6 +909,7 @@ int cmd_apply(const char *spec, int dry) {
      * устройство, и устройства к этому мгновению обязаны быть (см. src/kinds/awg.c). Отказ одного
      * туннеля не отменяет применённых правил: его таблица получит то же, что у любого выхода
      * без устройства (blackhole при on_fail=drop), а причина уже названа в журнале. */
+    evict_reassigned_marks(&cfg);
     awg_apply_all(&cfg);
     if (apply_routing(&cfg)) { free(reg); return 1; }
     if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }
@@ -900,9 +917,6 @@ int cmd_apply(const char *spec, int dry) {
     free(reg);
     failopen_after_load(&cfg);
     tcp_redir_after_load(&cfg);
-    /* Карта balance из набора правил — «все члены живы»; сразу к живым по подхвату, как её
-     * поставил бы проход (fog_balance_adopt в fogroup.c). */
-    fog_balance_adopt(&cfg);
     if (plat()->iptables_masq) iptables_masq_sync(&cfg);
     cleanup_stale_routing(&cfg);
     apply_done_reports(&cfg, &gr);
@@ -1084,7 +1098,7 @@ int cmd_apply_plan(int argc, char **argv) {
      * Загрузка (apply-commit --ruleset, ruleset_load) печатает засев как прежде — план в ядро
      * не идёт и текста не хранит, так что другого читателя у этого флага здесь нет. */
     g_print_state_seed = 0;
-    if (generate(&cfg, &gr, f, &e) < 0) err_die(&e);
+    if (generate(&cfg, &gr, f, 0, &e) < 0) err_die(&e);
     fclose(f);
     printf("nftc %d\nruleset %016llx\ncounts %zu %zu\n", g_nftc, h, cfg.rule_n, cfg.out_n);
     for (size_t i = 0; i < cfg.out_n; i++) {
@@ -1173,6 +1187,7 @@ int cmd_apply_commit(int argc, char **argv) {
     /* Порядок — как у подкоманды (cmd_apply, «ПОРЯДОК»): устройства kind=awg, привязка выходов,
      * и только потом набор правил — чтобы новая метка не существовала без своего правила. Этим
      * путём идёт и старт демона (--apply: первый apply применяет всё). */
+    if (a.ruleset) evict_reassigned_marks(&cfg);
     if (a.awg) awg_apply_all(&cfg);
     for (size_t i = 0; i < cfg.out_n; i++)
         if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i], a.start)) {
@@ -1186,17 +1201,15 @@ int cmd_apply_commit(int argc, char **argv) {
          * ЯДРОМ»). Строка — в stdout; демон вырезает её из ответа. Вместе с отпечатком — сводка
          * элементов статических наборов, и это дамп всех элементов (на 200 тысячах подсетей —
          * около 0,5 с машины разработки); привязка выходов теперь идёт ДО загрузки, так что он её
-         * не задерживает, а откладывает только отметки «пущен напрямую» и карту balance ниже.
+         * не задерживает, а откладывает только сверку отметок «пущен напрямую» ниже.
          * Засеянные в набор правил поддельные адреса (fpseed.c) и элементы real-ip, которые
          * резолвер вернул по просьбе загрузчика внутри ruleset_load, в сводку не входят: у
          * доменного набора она берёт только элементы без срока вне пула fake-IP (recon.c). */
         recon_kernel_print(stdout);
-        /* Новый набор правил принёс пустой набор «пущен напрямую» и карты balance со всеми
-         * членами: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
-         * прежняя таблица), карты — к живым, как у подкоманды. */
+        /* Новый набор правил принёс пустой набор «пущен напрямую»: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
+         * прежняя таблица). Карты групп засеяны самой транзакцией. */
         failopen_after_load(&cfg);
         tcp_redir_after_load(&cfg);
-        fog_balance_adopt(&cfg);
     }
     for (const char *p = a.drop; p && *p; ) {
         unsigned mark = 0;
@@ -1206,6 +1219,7 @@ int cmd_apply_commit(int argc, char **argv) {
             for (size_t k = 0; k < cfg.out_n; k++)
                 if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == mark) live = 1;
             if (!live) {
+                conntrack_evict(mark);
                 routing_drop(mark, table);
             }
         }

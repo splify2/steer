@@ -18,7 +18,7 @@ typedef struct nat_facts (*nat_probe_fn)(const char *dev, void *ctx);
  * (недостижимо на разобранной спеке, кроме нехватки памяти), текст в e->msg — правило 5,
  * docs/architecture.md, раздел 2. Спека и группы — параметрами, правило 6. */
 int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
-              nat_probe_fn probe, void *ctx, struct err *e);
+              nat_probe_fn probe, void *ctx, int live_groups, struct err *e);
 
 /* Замечания про IPv6 правил (docs/architecture.md, «4б») — для diag: выход без IPv6, в который
  * ведут правила (их IPv6 отвергается, а не уходит напрямую), и правило, чьих клиентов по IPv6 не

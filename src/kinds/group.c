@@ -349,7 +349,7 @@ int group_carded(const struct output *o) {
     const struct group_cfg *g = out_group(o);
     if (!g) return 0;
     if (g->pick == PICK_BALANCE) return 1;
-    return (g->pick == PICK_ORDER || g->pick == PICK_LATENCY) && group_named(g);
+    return group_named(g);
 }
 
 static unsigned group_caps_of(const struct output *o) {

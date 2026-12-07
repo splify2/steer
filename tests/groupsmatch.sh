@@ -112,7 +112,7 @@ C() { nsenter -t "$CPID" -n "$@"; }
 R ip link set lo up
 R ip addr add 1.1.1.1/32 dev lo; R ip addr add 8.8.8.8/32 dev lo; R ip addr add 10.2.0.1/32 dev lo
 # Адреса правил закрепляющих групп (5): 10.6.0.1 — order, 10.7.0.1 — latency.
-R ip addr add 10.6.0.1/32 dev lo; R ip addr add 10.7.0.1/32 dev lo
+R ip addr add 10.8.0.1/32 dev lo; R ip addr add 10.6.0.1/32 dev lo; R ip addr add 10.7.0.1/32 dev lo
 # «Сайты» групп by (3а): 10.4.0.1-24 — by: site, 10.5.0.1-24 — by: site_client.
 for i in $(seq 1 24); do R ip addr add 10.4.0.$i/32 dev lo; R ip addr add 10.5.0.$i/32 dev lo; done
 for k in 1 2 3; do
@@ -274,6 +274,7 @@ printf '10.4.0.0/24\n' > "$tmp/sit.lst"
 printf '10.5.0.0/24\n' > "$tmp/sic.lst"
 printf '10.6.0.0/24\n' > "$tmp/po.lst"
 printf '10.7.0.0/24\n' > "$tmp/pl.lst"
+printf '10.8.0.0/24\n' > "$tmp/man.lst"
 V6G=""
 [ "$V6" = 1 ] && V6G='  v6g: { kind: group, pick: latency, members: [b, a], url: "http://probe.test:8080/v6_204", tolerance: 60, idle_timeout: 0 }'
 cat > "$tmp/spec.yaml" <<EOF
@@ -286,6 +287,7 @@ lists:
   lc: { prefixes_file: $tmp/sic.lst }
   lpo: { prefixes_file: $tmp/po.lst }
   lpl: { prefixes_file: $tmp/pl.lst }
+  lman: { prefixes_file: $tmp/man.lst }
 outputs:
   a:   { kind: interface, device: sw1 }
   b:   { kind: interface, device: sw2 }
@@ -309,6 +311,7 @@ $V6G
 rules:
   - { name: po, to: [lpo], out: po }
   - { name: pl, to: [lpl], out: pl }
+  - { name: man, to: [lman], out: man }
   - { name: bal, to: [lb], out: bal }
   - { name: idl, to: [li], out: idl }
   - { name: sit, to: [ls], out: sit }
@@ -368,11 +371,19 @@ check "  status: pick, select, selected" "manual a a" \
 
 # ---- 1. manual ----
 h0="$(nft -a list chain inet steer prerouting_mark | grep -o 'handle [0-9]*' | tr '\n' ' ')"
+nsenter -t "$CPID" -n python3 "$tmp/long.py" "$tmp/man.log" "$tmp/man.go" 10.8.0.1 & LP=$!
+touch "$tmp/man.go.0"
+wait_for 'grep -q "^0 10\.9\.1\.1$" "$tmp/man.log"' 8
 out="$(c select man b 2>&1)"; rc=$?
 check "select man b: код 0 и ответ" "0 1" "$rc $(echo "$out" | grep -c 'выбран b (sw2)')"
 check "  таблица группы — на устройство b сразу" "sw2" "$(tdev man)"
 check "  без apply: правила в ядре те же (номера правил не сменились)" "$h0" \
     "$(nft -a list chain inet steer prerouting_mark | grep -o 'handle [0-9]*' | tr '\n' ' ')"
+check "  select обновил слот man" 1 "$(nft list map inet steer "balmap_$(reg man 3)" | grep -c "0 : goto mark_$(reg b 3)")"
+touch "$tmp/man.go.1"
+wait_for 'grep -q "^1 10\.9\.1\.1$" "$tmp/man.log"' 8
+check "  открытый TCP пережил select на прежнем a" 1 "$(grep -c '^1 10\.9\.1\.1$' "$tmp/man.log")"
+kill "$LP"; wait "$LP" 2>/dev/null; LP=""
 wait_for 'grep -q "\"by\":\"select\"" "$tmp/sub.out"' 3
 check "  подписчику — switched by: select с членом" \
     '{"v":1,"ev":"switched","out":"man","from":"sw1","to":"sw2","why":"select","member":"b","by":"select"}' \

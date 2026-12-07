@@ -38,11 +38,6 @@ int fog_pick_known(const struct spec *sp, struct fo_store *st, const struct outp
  * страны не берётся при `only` и берётся при одном `exclude`. */
 int fog_cc_allowed(const struct output *go, const struct exit_view *v);
 
-/* balance: привести карты всех групп pick: balance в ядре к живым членам по состоянию подхвата
- * (group_cfg.alive, outputs_adopt_active_st). Зовёт apply после загрузки набора правил: тот
- * ставит карту «все члены живы». */
-void fog_balance_adopt(const struct spec *sp);
-
 /* Сколько секунд без трафика через группу замер urltest не делается: idle_timeout спеки, а без
  * него — умолчание платформы (телефон — 1800, роутер — 0, то есть мерить всегда). */
 int fog_idle_limit(const struct output *g);
@@ -56,9 +51,8 @@ int fog_idle(const struct spec *sp, const struct output *g, int limit, fo_traffi
 int fog_idle_now(const char *group);
 
 /* Группа с картой (group_carded): привести карту в ядре к живым членам alive (balance; байт на члена:
- * 1 — жив) или к текущему члену cur (закрепляющие order/latency; -1 — никого, карта пуста). По факту в
- * ядре, а не по памяти: apply ставит карту со всеми членами (у order/latency — на первого), и сверка
- * обязана это заметить. 1 — карта переписана; 0 — уже такая; -1 — карты нет или ядро отказало
+ * 1 — жив) или к текущему члену cur (order/latency/manual; -1 — никого, карта пуста). По факту в
+ * ядре, а не по памяти. 1 — карта переписана; 0 — уже такая или не сгенерирована; -1 — ядро отказало
  * (сказано в журнале один раз). */
 int fog_balance_sync(const struct spec *sp, const struct output *g, const unsigned char *alive, int cur);
 

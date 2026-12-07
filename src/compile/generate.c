@@ -1226,6 +1226,11 @@ static void build_failopen(struct nft_table *t, const struct spec *sp) {
     ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
     ir_counter(r, 0, 0);
     ir_comment(r, "steer-failopen");
+    if (plat()->netifd && (ir_chain_find(t, "output_group") || ir_chain_find(t, "output_mark"))) {
+        r = ir_rule(ir_base_chain_add(t, "output_failopen", "filter", "output", "mangle", 2));
+        ir_setref(r, m, FAILOPEN_SET);
+        ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
+    }
 }
 
 /* ВОЗВРАТ РЕШЕНИЯ ПОСЛЕ ЧУЖОЙ ПЕРЕЗАПИСИ (STEER_MARK_RESTORE=1: окружение apply или steer.platform плагина).
@@ -1994,6 +1999,41 @@ static int local_who(struct nft_rule *r, const struct group *g, struct err *e) {
  * трафик», интернет IPv6 мимо своей сети. Выход с IPv6 ведёт его своей таблицей IPv6. Выходу без
  * IPv6 двойник отвечает отказом — приложения переходят на IPv4 (так устроен выбор адреса у
  * любого клиента с двумя стеками), и ничего не утекает напрямую. */
+/* Android self/uid использует прежний маршрут netd. На роутере — та же
+ * цепочка листьев, что у LAN; счётчик остаётся на правиле канала. */
+static void local_verdict(struct nft_rule *r, const struct output *o, int carried, const char *name) {
+    int card = plat()->netifd && group_carded(o);
+    if (!card) x_mark(r, o, o->mark);
+    if (carried) x_counter_carried(r, name, 0);
+    else ir_counter(r, 0, 0);
+    if (card) {
+        char chain[32];
+        group_bal_chain(o, chain, sizeof(chain));
+        ir_x(r, "goto %s", chain);
+    } else ir_x(r, "return");
+}
+
+static void local_reply_mark(struct nft_rule *r, const struct spec *sp, const struct output *o) {
+    if (!plat()->netifd || !group_carded(o)) {
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        return;
+    }
+    if (!r) return;
+    unsigned char *used = calloc(sp->out_n, 1);
+    if (!used) { r->chain->o.table->rs->oom = 1; return; }
+    guard_use(sp, o, used, 0);
+    struct sbuf b = {0};
+    sb_add(&b, "ct mark and 0x%08x == { ", STEER_MARK_MASK);
+    int first = 1;
+    for (size_t i = 0; i < sp->out_n; i++) if (used[i]) {
+        sb_add(&b, "%s0x%08x", first ? "" : ", ", sp->out[i].mark);
+        first = 0;
+    }
+    free(used);
+    sb_add(&b, " }");
+    sb_emit(r, &b);
+}
+
 static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
                                 const struct groups *gr, struct err *e) {
     struct nft_table *t = inet_table(rs);
@@ -2033,9 +2073,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
                 ir_rule_fam(r, 4);          /* поиск в наборе IPv4 — только IPv4 */
             }
             x_dest(r, g, 0);
-            x_mark(r, o, o->mark);
-            x_counter_carried(r, g->name, 0);
-            ir_x(r, "return");
+            local_verdict(r, o, 1, g->name);
             ir_comment(r, "steer:%s", g->name);
         }
         /* v6-двойник (docs/architecture.md, «4б»). «Весь трафик» в выход с IPv6 (или direct) —
@@ -2060,9 +2098,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
             ir_comment(r, "steer-v6:%s", g->name);
             continue;
         }
-        x_mark(r, o, o->mark);
-        ir_counter(r, 0, 0);
-        ir_x(r, "return");
+        local_verdict(r, o, 0, g->name);
         ir_comment(r, "steer:%s", g->name);
     }
 
@@ -2087,7 +2123,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
         if (v4 || all6) {
             struct nft_rule *r = ir_rule(c);
             ir_x(r, "ct direction reply");
-            ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+            local_reply_mark(r, sp, o);
             if (g->all && !(v4 && all6)) ir_family(r, v4 ? 4 : 6);
             x_dest(r, g, 1);
             x_counter_carried(r, g->name, 1);
@@ -2097,7 +2133,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
         struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, 6);
         ir_x(r, "ct direction reply");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        local_reply_mark(r, sp, o);
         x_dest6(r, g, 1);
         if (v4) ir_counter(r, 0, 0);
         else x_counter_carried(r, g->name, 1);
@@ -2312,8 +2348,7 @@ static void build_tcp_redir(struct nft_table *t, const struct spec *sp) {
 /* Дерево набора правил современной раскладки. Порядок объектов — порядок печати, и он
  * прежний до байта (снимок tests/golden/ruleset). */
 int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
-              nat_probe_fn probe, void *ctx,
-              struct err *e) {
+              nat_probe_fn probe, void *ctx, int live_groups, struct err *e) {
     /* Подмена порта делается по карте fake-IP (port_override_rules): у канала realip поддельных
      * адресов нет, и подмена молча не случилась бы. */
     for (size_t i = 0; i < gr->n; i++)
@@ -2327,7 +2362,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     if (build_mark(t, sp, gr, e) != 0) return -1;
     /* Группы balance: цепочки, карты и цепочки меток (compile/balance.c). Без таких групп — ничего,
      * и текст прежний до байта. */
-    if (nft_emit_balance(t, sp, gr) != 0) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
+    if (nft_emit_balance(t, sp, gr, live_groups) != 0) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     if (plat()->local_channels && has_local(gr) && nft_emit_output_mark(rs, sp, gr, e) != 0)
         return -1;
     build_failopen(t, sp);

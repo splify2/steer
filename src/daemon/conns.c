@@ -290,12 +290,13 @@ static int rr_mark_add(unsigned **v, size_t *n, unsigned m) {
 }
 
 /* Метки, которые соединение через выход o может нести: свою и, у группы с картой (balance,
- * закрепляющие order/latency), — членов (вглубь). */
+ * закрепляющие order/latency/manual), — членов (вглубь). */
 static int rr_marks_of(const struct spec *sp, const struct output *o, unsigned **v, size_t *n,
                        int depth) {
-    if (!o || depth > 16) return 0;
+    if (!o || (size_t)depth > sp->out_n) return 0;
+    size_t before = *n;
     if (out_needs_mark(o) && rr_mark_add(v, n, o->mark & STEER_MARK_MASK) < 0) return -1;
-    if (group_carded(o))
+    if (*n != before && group_carded(o))
         for (size_t i = 0; i < o->grp.members_n; i++)
             if (rr_marks_of(sp, spec_out(sp, o->grp.members[i]), v, n, depth + 1) < 0) return -1;
     return 0;
@@ -513,6 +514,18 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
             /* Правило то же — его выход держит свои метки (в новой спеке). */
             for (size_t k = 0; k < nr->marks_n && !oom; k++)
                 oom = rr_mark_add(&pin, &pin_n, nr->marks[k]) < 0;
+            if (nr->marks_n == r->marks_n && (!r->marks_n ||
+                !memcmp(r->marks, nr->marks, r->marks_n * sizeof(*r->marks)))) continue;
+            /* Удалённый из группы лист может по-прежнему нести другое правило. В ct
+             * только метка листа: не снимать чужие соединения по одной этой метке. */
+            for (size_t k = 0; k < r->marks_n && !oom; k++) {
+                unsigned m = r->marks[k];
+                int used = 0;
+                for (size_t j = 0; !used && j < now->n; j++)
+                    for (size_t l = 0; l < now->r[j].marks_n; l++)
+                        if (now->r[j].marks[l] == m) { used = 1; break; }
+                if (!used) oom = rr_mark_add(&cand, &cand_n, m) < 0;
+            }
             continue;
         }
         for (size_t k = 0; k < r->marks_n && !oom; k++)

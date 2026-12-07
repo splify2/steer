@@ -150,15 +150,17 @@ static struct nat_facts probe_nat(const char *dev, void *ctx) {
     return test_nat;
 }
 
-static int build(struct nft_rs *rs) {
+static int build_mode(struct nft_rs *rs, int live) {
     struct err e = {0};
     nft_rs_init(rs);
-    if (nft_build(rs, &g_spec, &g_gr, probe_nat, NULL, &e) < 0) {
+    if (nft_build(rs, &g_spec, &g_gr, probe_nat, NULL, live, &e) < 0) {
         printf("дерево не построено: %s\n", e.msg);
         return -1;
     }
     return 0;
 }
+
+static int build(struct nft_rs *rs) { return build_mode(rs, 0); }
 
 static const struct group *group_of(const char *out, int domains) {
     for (size_t i = 0; i < g_gr.n; i++)
@@ -609,6 +611,43 @@ static void t_balance(void) {
     nft_rs_free(&rs);
 }
 
+static void t_manual_nested(void) {
+    if (load("version: 2\noutputs:\n"
+             "  a: { kind: interface, device: wg1 }\n"
+             "  b: { kind: interface, device: wg2 }\n"
+             "  warp: { kind: group, pick: latency, members: [a, b] }\n"
+             "  man: { kind: group, pick: manual, members: [a, warp], default: warp }\n"
+             "dns:\n  other: resolver\n  upstreams:\n    resolver: { url: 'udp://192.0.2.1:53', out: man }\n"
+             "rules: [{ name: main, to: all, out: man }]\n")) { check("разбор manual", 1, 0); return; }
+    struct output *man = out_by_name(&g_spec, "man"), *warp = out_by_name(&g_spec, "warp");
+    char parent[32], child[32], child_chain[32], parent_chain[32], leaf[32];
+    group_bal_map(man, parent, sizeof(parent)); group_bal_chain(man, parent_chain, sizeof(parent_chain));
+    group_bal_map(warp, child, sizeof(child)); group_bal_chain(warp, child_chain, sizeof(child_chain));
+    group_mark_chain(oname("b"), leaf, sizeof(leaf));
+    man->grp.cur = 1; warp->grp.cur = 1;
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 2) man->grp.cur = -1;
+        struct nft_rs rs;
+        if (build_mode(&rs, pass != 0)) { check("дерево manual", 1, 0); return; }
+        struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
+        check("manual: default/выбор ведёт в карту дочерней группы; отказ её очищает",
+              pass != 2, els_with(ir_set_find(t, parent), cm("0 : goto ", child_chain)));
+        check("подхват и отпечаток: сохранённый лист только при загрузке",
+              pass != 0, els_with(ir_set_find(t, child), cm("0 : goto ", leaf)));
+        const struct nft_rule *local = ir_rule_find(ir_chain_find(t, "output_group"), NULL);
+        check("SO_MARK DNS: только исходящее направление в ту же цепочку manual", 1,
+              ir_rule_has(local, ir_printf(&rs, "ct direction original meta mark and 0x%08x == 0x%08x goto %s",
+                                           STEER_MARK_MASK, man->mark, parent_chain)));
+        const struct nft_chain *c = ir_chain_find(t, parent_chain);
+        int restored = 0;
+        for (const struct nft_rule *q = c ? c->rules : NULL; q; q = q->next)
+            if (ir_rule_has(q, cm("goto ", leaf)) &&
+                ir_rule_has(q, ir_printf(&rs, "== 0x%08x", oname("b")->mark))) restored++;
+        check("лист восстанавливается во внешней manual даже при пустой карте", 1, restored);
+        nft_rs_free(&rs);
+    }
+}
+
 /* by: site, site_client — слот по хешу адресов вместо numgen: по правилу на семейство, семя —
  * номер таблицы группы (своё у каждой группы, постоянное между apply), карта и восстановление по
  * метке соединения — те же. */
@@ -724,7 +763,8 @@ int main(void) {
     if (!plat()->local_channels) {
         t_mixed_modern();
         t_auto_nat();
-            t_balance();
+        t_balance();
+        t_manual_nested();
         t_balance_by();
         t_router_v6();
     } else {

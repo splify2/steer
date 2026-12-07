@@ -1184,8 +1184,9 @@ static struct route_facts route6_facts_read(const struct output *o);
 /* Трафик выхода уже идёт в dev — правило на месте, в таблице IPv4 маршрут в dev, а IPv6 не ведёт
  * в другое устройство (запрет или пустота IPv6 соединений через эту таблицу не несли вовсе).
  * Состояние не прочиталось — «не знаю», то есть не то же самое. */
-static int routing_already(const struct output *o, const char *dev) {
+static int routing_already(const struct output *o, const char *dev, int *carrying) {
     struct route_facts f = route_facts_read(o);
+    *carrying = f.known && f.rule && f.table == TBL_DEV;
     if (!f.known || !f.rule || f.table != TBL_DEV || strcmp(f.dev, dev) != 0) return 0;
     if (out_route6(o)) {
         struct route_facts f6 = route6_facts_read(o);
@@ -1198,7 +1199,7 @@ int bind_device(struct output *o, const char *dev) {
     char tbl[16];
     snprintf(tbl, sizeof(tbl), "%d", o->table);
     /* Был ли маршрут в dev ДО привязки — решает, снимать ли соединения (ниже). */
-    int same = routing_already(o, dev);
+    int carrying, same = routing_already(o, dev, &carrying);
 
     /* Выход снова несёт трафик сам — бит «не для zapret» его пакетам опять нужен. Снимается
      * до привязки и до снятия соединений по той же причине, по какой в apply_failed
@@ -1224,7 +1225,11 @@ int bind_device(struct output *o, const char *dev) {
      *
      * Отказ привязки (rc != 0) — не «маршрут уже туда»: ниже таблица сбросится или встанет запрет,
      * и записи, шедшие в это устройство, уйдут напрямую или в пустоту — снимать их надо. */
-    if (!same || rc == TABLE_MAIN_FAILED) conntrack_evict(o->mark);
+    /* Переключение между устройствами группы на роутере: conntrack хранит лист.
+     * Не обходим все соединения ради метки группы. Выход из on_fail и старый
+     * путь локального трафика Android по-прежнему требуют пересмотра. */
+    if (rc == TABLE_MAIN_FAILED || (!same && !(carrying && plat()->netifd && group_carded(o))))
+        conntrack_evict(o->mark);
     if (rc == TABLE_MAIN_FAILED) {
         /* Замена не прошла: устройство исчезло между проверкой и привязкой (свой же процесс
          * туннеля умер), нет прав. В таблице осталось то, что было, — прежнее устройство,
@@ -2883,6 +2888,8 @@ static void out_finish(struct fo_run *r) {
         fprintf(stderr, LOG_W "выход %s: идёт через %s, а тот не работает — выход "
                         "считается нерабочим\n", o->name, r->via->name);
 
+    int pin_map = r->named && gcf->pick != PICK_BALANCE;
+    int transition = pending || strcmp(was, chosen ? chosen : "-");
     if (chosen) {
         /* У выхода-одиночки кандидат — он сам, и chosen указывает в его же device. */
         if (chosen != o->device) snprintf(o->device, sizeof(o->device), "%s", chosen);
@@ -2898,6 +2905,7 @@ static void out_finish(struct fo_run *r) {
             else if (r->named && had && gcf && gcf->pick == PICK_MANUAL && r->cur >= 0)
                 why = "select";
             if (pending && !strcmp(a->dev, chosen)) why = a->why;
+            if (bound && pin_map && fog_balance_sync(r->sp, o, r->galive, r->pk) < 0) bound = 0;
             if (!bound) {
                 transition_pending(a, why);
             } else if (strcmp(was, chosen)) {
@@ -2963,7 +2971,8 @@ static void out_finish(struct fo_run *r) {
         if (pending || strcmp(was, "-") != 0) {
             int no_gateway = r->cand_n == 1 && r->path_error[0] == ENODATA;
             const char *why = r->via_down ? "via" : no_gateway ? "no_gateway" : "down";
-            if (apply_failed(o, !no_gateway && strcmp(was, "-") != 0)) {
+            if (apply_failed(o, !no_gateway && strcmp(was, "-") != 0) ||
+                (pin_map && fog_balance_sync(r->sp, o, r->galive, -1) < 0)) {
                 transition_pending(a, why);
             } else {
                 if (strcmp(was, "-")) {
@@ -3002,10 +3011,10 @@ static void out_finish(struct fo_run *r) {
             }
         }
     }
-    /* Закрепляющая order/latency: новые соединения — на выбранный член этого прохода (карта, fogroup.c);
+    /* Закрепляющая группа: новые соединения — на выбранный член этого прохода (карта, fogroup.c);
      * установленные остаются на своих членах. Карта переписана — строка в журнал; событие смены члена
      * уже ушло выше (FO_EV_SWITCHED). */
-    if (r->named && gcf && gcf->pick != PICK_BALANCE && group_carded(o) &&
+    if (!transition && pin_map &&
         fog_balance_sync(r->sp, o, r->galive, chosen ? r->pk : -1) == 1) {
         r->changed = 1;
         if (r->verbose || (chosen && r->pk >= 0))

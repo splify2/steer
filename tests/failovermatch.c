@@ -32,8 +32,42 @@
 #include <dirent.h>
 #include <errno.h>
 #include "platform.h"
+#include "nftvmap.h"
 #include "rtnl.h"
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+
+/* Имитируем только однослотовую карту all; никакого сетевого сокета хоста. */
+static char all_slot[NFV_CHAIN_MAX];
+static int map_writes, map_fault;
+int __wrap_nfv_map_read(uint8_t fam, const char *table, const char *map,
+                        char (*v)[NFV_CHAIN_MAX], size_t n) {
+    (void)fam; (void)table;
+    if (strcmp(map, "balmap_301")) { errno = ENOENT; return -1; }
+    if (n != 1) abort();
+    strcpy(v[0], all_slot);
+    return !!all_slot[0];
+}
+int __wrap_nfv_map_write(uint8_t fam, const char *table, const char *map,
+                         const char (*want)[NFV_CHAIN_MAX], const char (*have)[NFV_CHAIN_MAX], size_t n) {
+    (void)fam; (void)table;
+    if (strcmp(map, "balmap_301") || n != 1 || strcmp(have[0], all_slot)) abort();
+    if (map_fault) { errno = EIO; return -1; }
+    strcpy(all_slot, want[0]);
+    map_writes++;
+    return 0;
+}
+
+/* Единственный адрес, нужный пробе в этом стенде, — lo. libc получает
+ * список адресов через rtnetlink, которого в изолированной сборке нет. */
+int __wrap_getifaddrs(struct ifaddrs **v) {
+    static struct sockaddr_in local = { .sin_family = AF_INET };
+    static struct ifaddrs lo = { .ifa_name = "lo", .ifa_addr = (struct sockaddr *)&local };
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    *v = &lo;
+    return 0;
+}
+void __wrap_freeifaddrs(struct ifaddrs *v) { (void)v; }
 
 /* main стенда, а не машины, на которой запустили тест. */
 static int gw_error, defaults_error;
@@ -476,9 +510,7 @@ static void out_set_wg(const char *dev) {
 }
 
 /* Тот же выход членом группы v2 `all` (именованные члены): группа судит по приговору члена и
- * идёт в проходе после него. pick: manual — не из-за выбора человека (член один), а потому что
- * у order и latency группа v2 ведёт карту новых соединений в ядре (group_carded), и проход
- * полез бы в nftables машины, на которой идёт стенд. */
+ * идёт в проходе после него. Карту подменяет стенд. */
 static void out_set_wg_group(void) {
     out_set_wg("lo");
     g_spec.out_n = 2;
@@ -747,9 +779,26 @@ static void blackhole_events(void) {
     g_spec.out_n=3;
     struct output *alternate=&g_spec.out[2];
     *alternate=g_spec.out[0]; strcpy(alternate->name,"backup");
+    alternate->mark = 0x300000; alternate->table = 302;
     group_cfg_init(&group->grp);
     if (group_members_alloc(&g_spec,&group->grp,2)) exit(1);
     group->grp.members[0]=0; group->grp.members[1]=2; group->grp.members_n=2;
+    group->grp.pick = PICK_MANUAL;
+    g_cmd_n = map_writes = 0;
+    events = (struct route_events){0};
+    map_fault = 1;
+    check("select без ACK карты не принят", fog_select(&g_spec,&fo_store_files,"all","backup",1,route_event,&events,stdout),1);
+    check("без ACK не сообщаем switch", events.switched, 0);
+    map_fault = 0;
+    check("select члена на том же устройстве", fog_select(&g_spec,&fo_store_files,"all","backup",1,route_event,&events,stdout),0);
+    check("switched называет новый выход даже при том же устройстве", events.switched == 1 && !strcmp(events.member,"backup"),1);
+    check("один слот — другая метка; без перепривязки и evict", map_writes == 1 && !strcmp(all_slot,"mark_302") && !touched(),1);
+    check("повтор: карта не переписывается",fog_balance_sync(&g_spec,group,NULL,1),0);
+    g_cmd_n = 0;
+    fo_fail_apply(alternate);
+    check("смерть backup снимает только его метку", cmd_seen("ctnl evict 3145728/") &&
+          !cmd_seen("ctnl evict 1048576/") && !cmd_seen("ctnl evict 2097152/"),1);
+    check("нет живых: пустой слот, on_fail группы",fog_balance_sync(&g_spec,group,NULL,-1) == 1 && !all_slot[0],1);
     for (int pick = PICK_ORDER; pick <= PICK_LATENCY; pick++) {
         group->grp.pick = pick;
         unsigned char both[]={1,1}, failed[]={1,0};

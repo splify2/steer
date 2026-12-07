@@ -22,8 +22,8 @@
  *             устройство (fog_lat_key).
  *
  * СВЕРКА КАРТЫ balance — по факту в ядре (nfv_map_read), а не по памяти, тем же доводом, что
- * сверка маршрутизации в failover.c: apply пересоздаёт таблицу с картой «все живы», и сторож,
- * помнящий «член X мёртв, карту уже переписал», не заметил бы, что X снова получает соединения.
+ * сверка маршрутизации в failover.c: после apply или внешней правки прежняя копия карты
+ * у сторожа может расходиться с ядром.
  * Чтение карты — один дамп netlink на группу за проход; запись — только при расхождении. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -366,50 +366,37 @@ int fog_balance_sync(const struct spec *sp, const struct output *go, const unsig
     char map[32];
     group_bal_map(go, map, sizeof(map));
     static char have[GROUP_BAL_SLOTS][NFV_CHAIN_MAX], want[GROUP_BAL_SLOTS][NFV_CHAIN_MAX];
+    size_t slots = g->pick == PICK_BALANCE ? GROUP_BAL_SLOTS : 1;
     memset(have, 0, sizeof(have));
     memset(want, 0, sizeof(want));
-    if (nfv_map_read(NFD_INET, nft_table(), map, have, GROUP_BAL_SLOTS) < 0) {
+    if (nfv_map_read(NFD_INET, nft_table(), map, have, slots) < 0) {
         /* Карты нет: набор правил не применён или группа не ведёт ни одного правила (карту
          * компилятор ставит только тем, в кого идут каналы). Второе — не беда, первое сторож
          * всё равно увидит по маршрутизации. */
-        if (!told && errno != ENOENT) {
+        if (errno == ENOENT) return 0; /* ни один канал не использует карту */
+        if (!told) {
             told = 1;
             fprintf(stderr, LOG_W "%s: карту %s не прочитать (%s) — раздачу не сверяю\n", go->name,
                     map, strerror(errno));
         }
         return -1;
     }
-    unsigned char owner[GROUP_BAL_SLOTS];
-    if (g->pick == PICK_BALANCE) group_balance_slots(g, alive, owner);
-    else {
-        /* Закрепляющая order/latency: один слот (compile/balance.c) — текущий член. */
-        memset(owner, 0xff, sizeof(owner));
-        if (cur >= 0 && (size_t)cur < g->members_n) owner[0] = (unsigned char)cur;
+    if (g->pick == PICK_BALANCE) {
+        unsigned char owner[GROUP_BAL_SLOTS];
+        group_balance_slots(g, alive, owner);
+        for (size_t s = 0; s < slots; s++)
+            if (owner[s] != 0xff)
+                group_bal_target(spec_out(sp, g->members[owner[s]]), want[s], NFV_CHAIN_MAX);
+    } else if (cur >= 0 && (size_t)cur < g->members_n) {
+        group_bal_target(spec_out(sp, g->members[cur]), want[0], NFV_CHAIN_MAX);
     }
-    for (unsigned s = 0; s < GROUP_BAL_SLOTS; s++)
-        if (owner[s] != 0xff) group_bal_target(spec_out(sp, g->members[owner[s]]), want[s], NFV_CHAIN_MAX);
     if (!memcmp(have, want, sizeof(have))) return 0;
     if (nfv_map_write(NFD_INET, nft_table(), map, (const char (*)[NFV_CHAIN_MAX])want,
-                      (const char (*)[NFV_CHAIN_MAX])have, GROUP_BAL_SLOTS) != 0) {
+                      (const char (*)[NFV_CHAIN_MAX])have, slots) != 0) {
         fprintf(stderr, LOG_W "%s: карту %s не переписать (%s)\n", go->name, map, strerror(errno));
         return -1;
     }
     return 1;
-}
-
-/* Карта после загрузки набора правил. Компилятор ставит карту balance со всеми членами (набор
- * правил от живости членов не зависит — иначе его отпечаток менялся бы с каждым упавшим туннелем, и
- * apply-сверка перезагружала бы набор без смены спеки). До этой сверки упавший член получал новые
- * соединения до первого прохода сторожа после apply — при старте несколько секунд, а после apply,
- * менявшего только набор правил (списки), до периода сторожа: такой apply внеочередного прохода не
- * зовёт. Сверяется тем же fog_balance_sync, что у прохода, по той же маске, что подхват выдал
- * status (group_cfg.alive), — то есть карта сразу та, что поставил бы проход. */
-void fog_balance_adopt(const struct spec *sp) {
-    for (size_t i = 0; i < sp->out_n; i++) {
-        const struct group_cfg *g = out_group(&sp->out[i]);
-        if (g && group_carded(&sp->out[i]) && group_named(g))
-            fog_balance_sync(sp, &sp->out[i], g->alive, g->cur);
-    }
 }
 
 /* ---- запись groups ------------------------------------------------------------------------- */
@@ -565,17 +552,6 @@ void fog_adopt(struct spec *sp, struct fo_store *st) {
 
 /* ---- select ------------------------------------------------------------------------------- */
 
-static int dev_up(const char *dev) {
-    char path[128];
-    snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", dev);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char s[16] = "";
-    int up = fgets(s, sizeof(s), f) && strncmp(s, "down", 4) != 0;
-    fclose(f);
-    return up;
-}
-
 int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const char *mname,
                int route, fo_event_fn ev, void *arg, FILE *out) {
     struct output *go = NULL;
@@ -622,13 +598,9 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
     if (g->pick != PICK_MANUAL && (automatic || !g->alive[k]))
         k = pick_known(sp,st,go,g->alive,-1,-1);
     const struct output *m = k >= 0 ? spec_out(sp, g->members[k]) : NULL;
-    char mdev[32] = "";
-    if (m) active_get_st(st, m->name, mdev, sizeof(mdev));
-    int alive = m && strcmp(mdev, "-") != 0;
-    if (m && !mdev[0]) {
-        snprintf(mdev, sizeof(mdev), "%s", m->device);
-        alive = dev_up(mdev);
-    }
+    /* Подхват уже разрешил вложенные группы и проверил доступность членов. */
+    int alive = m && g->alive[k];
+    const char *mdev = alive ? m->device : "";
     if (g->pick != PICK_MANUAL)
         fprintf(out, "steer: группа %s: %s %s; ", gname, automatic ? "автовыбор" : "закреплён", automatic ? group_pick_name(g->pick) : mname);
     /* При незавершённом переходе подхват уже видит свежую пробу, но это не ACK.
@@ -640,11 +612,11 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
     if (alive) {
         int moved = strcmp(was, mdev) != 0;
         if ((moved || a.why[0]) && bind_device(go, mdev)) return 1;
+        if (fog_balance_sync(sp, go, g->alive, k) < 0) return 1;
         snprintf(gline, sizeof(gline), "%s %s 0", go->name, mdev);
         rec_set(st, "active", go->name, gline);
-        /* Событие — только если маршрут группы действительно сменился (повтор того же выбора —
-         * не новость). */
-        if (ev && moved) {
+        /* Два выхода могут делить устройство, но иметь разные метки. */
+        if (ev && (moved || k != g->cur)) {
             struct fo_event e = { .kind = FO_EV_SWITCHED, .out = go->name,
                                   .from = was[0] && strcmp(was, "-") ? was : NULL, .to = mdev,
                                   .why = "select", .on_fail = NULL, .member = m ? out_member_name(m) : NULL, .by = "select" };
@@ -657,6 +629,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
          * на него сам, как только его проход скажет «жив»). */
         int moved = strcmp(was, "-") != 0;
         if ((moved || a.why[0]) && fo_fail_apply(go)) return 1;
+        if (fog_balance_sync(sp, go, g->alive, -1) < 0) return 1;
         snprintf(gline, sizeof(gline), "%s - 0", go->name);
         rec_set(st, "active", go->name, gline);
         const char *of = go->on_fail == FAIL_DROP ? "drop" : go->on_fail == FAIL_ZAPRET ? "zapret"

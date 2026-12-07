@@ -45,7 +45,7 @@ wait_for() {
     eval "$1" && return 0
     return 1
 }
-for t in nft ip tc python3 nsenter unshare openssl; do command -v $t >/dev/null 2>&1 || skip "$t нет"; done
+for t in nft ip tc conntrack python3 nsenter unshare openssl; do command -v $t >/dev/null 2>&1 || skip "$t нет"; done
 if [ "${NESTLONG_INNER:-}" != 1 ]; then
     [ "$(id -u)" = 0 ] || skip "нужен root"
     unshare -nm true 2>/dev/null || skip "unshare -nm недоступен"
@@ -320,5 +320,51 @@ check "fake-IP IPv6: все ответы дошли, через vpn (NAT66)" "$t
     "$(grep -c '^fake6 .* fd09:3::1$' "$tmp/long.log")"
 check "префикс IPv4: все ответы дошли, через vpn" "$total" \
     "$(grep -c '^pfx4 .* 10\.9\.3\.1$' "$tmp/long.log")"
+# Теперь меняется не посторонняя внутренняя группа, а выбор самой all.
+# Клиент открывает ровно два TCP-сокета. Между проверками оба молчат:
+# удалённую запись conntrack не должен незаметно создать заново следующий ACK.
+if [ "$OUT" = all ]; then
+    cat > "$tmp/sticky.py" <<'PYCLIENT'
+import pathlib, socket, sys, time
+root = pathlib.Path(sys.argv[1])
+def gate(name):
+    while not (root / name).exists(): time.sleep(.1)
+def opened(port):
+    s = socket.socket(); s.settimeout(10)
+    s.bind(('192.168.7.2', port)); s.connect(('10.2.0.1', 9000))
+    return s.makefile('rwb', buffering=0)
+def echo(f, name):
+    f.write(b'0\n'); reply = f.readline().decode().strip()
+    if not reply: raise EOFError(name)
+    (root / name).write_text(reply)
+old = opened(41101); echo(old, 'before')
+gate('switched'); echo(old, 'after'); new = opened(41102); echo(new, 'second')
+gate('failed'); echo(new, 'survivor')
+PYCLIENT
+    ct_has() {
+        port=$1; shift
+        if [ "$#" -gt 0 ]; then set -- --mark "0x$(reg "$1" 2)/0x0ff00000"; fi
+        conntrack -L -f ipv4 -p tcp -s 192.168.7.2 -d 10.2.0.1 --sport "$port" --dport 9000 "$@" 2>/dev/null | grep -q '^tcp'
+    }
+    nsenter -t "$CPID" -n python3 "$tmp/sticky.py" "$tmp" >"$tmp/sticky.log" 2>&1 & BG="$BG $!"
+    wait_for 'test -s "$tmp/before"' 15
+    check "первый TCP: метка vpn, а не all" yes "$(ct_has 41101 vpn && echo yes)"
+    R tc qdisc change dev sw3p root netem delay 400ms
+    iv=${NESTLONG_IV:-10}; [ "$iv" != 0 ] || iv=180
+    wait_for 'nft list map inet steer "balmap_$(reg all 3)" | grep -q "goto bal_$(reg hys2 3)"' $((iv * 2 + 60))
+    touch "$tmp/switched"
+    wait_for 'test -s "$tmp/second"' 30
+    check "после смены задержки первый сокет отвечает через прежний NAT" 10.9.3.1 "$(cat "$tmp/after" 2>/dev/null)"
+    leaf=hys2.hys2-1; ct_has 41102 "$leaf" || leaf=hys2.hys2-2
+    check "новый сокет несёт метку листа hys2, старый — всё ещё vpn" yes \
+        "$(ct_has 41102 "$leaf" && ct_has 41101 vpn && echo yes)"
+    R ip link set sw3p down
+    wait_for '! ct_has 41101' 60
+    check "отказ vpn: его запись исчезла, запись другого листа жива" yes \
+        "$( ! ct_has 41101 && ct_has 41102 "$leaf" && echo yes)"
+    touch "$tmp/failed"
+    wait_for 'test -s "$tmp/survivor"' 15
+    check "второй сокет отвечает после отказа vpn" yes "$(test -s "$tmp/survivor" && echo yes)"
+fi
 echo "nestlong: $pass ok, $fail fail"
 [ "$fail" = 0 ]
