@@ -29,6 +29,7 @@
 static char g_tmp[256];
 static struct spec g_spec;
 static char g_msg[sizeof(((struct err *)0)->msg)];
+static char g_code[sizeof(((struct err *)0)->code)];
 
 /* Спека из текста: «TMP» заменяется каталогом стенда. 0 — разобрана (и метки розданы), -1 —
  * отказ, текст в g_msg. */
@@ -46,15 +47,40 @@ static int load(const char *tmpl) {
     fputs(buf, f);
     fclose(f);
     struct err e = {0};
-    g_msg[0] = '\0';
+    g_msg[0] = g_code[0] = '\0';
     if (load_spec(p, &g_spec, &e) < 0 || registry_assign(&g_spec, &e) < 0) {
         snprintf(g_msg, sizeof(g_msg), "%s", e.msg);
+        snprintf(g_code, sizeof(g_code), "%s", e.code);
         return -1;
     }
     return 0;
 }
 
 static int has(const char *needle) { return strstr(g_msg, needle) != NULL; }
+
+static void t_reserved_device(void) {
+    check("v2: all у AWG становится именем устройства", -1,
+          load("version: 2\noutputs:\n  all: { kind: awg }\n"));
+    check_str("  код отказа", "spec.device_reserved", g_code);
+    check("  назван выход и способ исправления", 1,
+          has("выход «all»: Linux не даёт создать устройство с именем «all» — переименуйте выход или задайте device"));
+    check("v2: явный default у интерфейса запрещён", -1,
+          load("version: 2\noutputs:\n  vpn: { kind: interface, device: default }\n"));
+    check_str("  код отказа", "spec.device_reserved", g_code);
+    check("  отдельно названы выход и устройство", 1, has("выход «vpn»") && has("устройство с именем «default»"));
+    check("v1: запрещён и не первый кандидат из devices", -1,
+          load("{\"schema\":2,\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"all\"]}}}"));
+    check_str("  код отказа", "spec.device_reserved", g_code);
+    check("  назван выход пула и кандидат", 1, has("выход «vpn»") && has("устройство с именем «all»"));
+    check("v2: важен device, а не имя выхода; сравнение точное", 0,
+          load("version: 2\noutputs:\n  all: { kind: awg, device: All }\n"
+               "  default: { kind: interface, device: default0 }\n"));
+    check("v2: имена выходов без устройства не ограничены", 0,
+          load("version: 2\noutputs:\n  all: { kind: direct }\n  default: { kind: block }\n"));
+    check("v2: имя группы не становится устройством", 0,
+          load("version: 2\noutputs:\n  default: { kind: group, pick: order, members: [vpn] }\n"
+               "  vpn: { kind: interface, device: wg0 }\n"));
+}
 
 /* ---- каналы → правила, списки, клиенты ------------------------------------------------ */
 
@@ -743,6 +769,7 @@ int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
+    t_reserved_device();
     t_rules();
     t_groups();
     t_set_name_twin();

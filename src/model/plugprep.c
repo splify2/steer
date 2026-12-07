@@ -1223,7 +1223,8 @@ static int spec_prepare_inner(const char *path, struct err *e) {
         free(trial);
         if (lr != 0 || !was_prepared) {
             unlink(pp);
-            if (lr != 0) trial_error(&p, e, te.msg);
+            if (lr != 0 && !strcmp(te.code, "spec.device_reserved")) *e = te;
+            else if (lr != 0) trial_error(&p, e, te.msg);
             else err_set(e, "%s", "подготовленная спека не прочиталась обратно");
             goto done;
         }

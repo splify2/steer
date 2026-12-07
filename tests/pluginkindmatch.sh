@@ -97,7 +97,7 @@ cat > "$ROOT/xpplug/plugin.json" <<'EOF'
   "compat": { "steer-api": "^1.0" }, "arch": "all",
   "steer": {
     "kinds": [{
-      "name": "xp", "keys": "kinds/xp.schema.json", "caps": ["mark"],
+      "name": "xp", "keys": "kinds/xp.schema.json", "caps": ["device", "mark"],
       "check":  { "prog": "bin/check",  "argv": ["{out}"] },
       "expand": { "prog": "bin/expand", "argv": ["{out}"] },
       "resources": { "ports": 2, "queues": 1 }
@@ -122,6 +122,10 @@ cat > "$ROOT/xpplug/bin/expand" <<EOF
 echo expand >> "$tmp/hooklog"
 cat >/dev/null
 n="\$1"
+if [ "\$n" = baddev ]; then
+    echo '{"self":{"kind":"group","members":["good","default"]},"outputs":{"good":{"kind":"interface","device":"dev1"},"default":{"kind":"plugin-device"}}}'
+    exit 0
+fi
 printf '{"self":{"kind":"group","pick":"order","members":["%s.1","%s.2"],"on_fail":"drop"},"outputs":{"%s.1":{"kind":"interface","device":"dev1"},"%s.2":{"kind":"interface","device":"dev2"}},"helper":false}\n' "\$n" "\$n" "\$n" "\$n"
 EOF
 cat > "$ROOT/xpplug/bin/pre" <<EOF
@@ -397,6 +401,21 @@ spec xp9 '  x1: { kind: xp, count: 9 }'
 out="$(dry xp9)"
 has "check: отказ плагина — отказ спеки с выходом и причиной" "$out" "outputs.x1: count 9 нельзя"
 has "  и местом в спеке" "$out" "xp9.yaml:3:"
+# SPL-00006: вид с устройством и обычным помощником получает имя из выхода; вид с expand —
+# из результата разворота (как у WARP), а не из имени будущей группы.
+spec reserved '  all: { kind: fakekind, token: abc }'
+out="$(STEER_ERR_JSON=1 dry reserved)"; rc=$?
+check "имя устройства обычного плагина: отказ apply" 2 "$rc"
+has "  код отказа" "$out" '"code":"spec.device_reserved"'
+has "  назван выход плагина" "$out" 'выход «all»: Linux не даёт создать устройство с именем «all»'
+spec expand-all '  all: { kind: xp }'
+out="$(dry expand-all)"; rc=$?
+check "имя разворачиваемого выхода не становится устройством" 0 "$rc"
+spec expand-bad '  baddev: { kind: xp }'
+out="$(STEER_ERR_JSON=1 dry expand-bad)"; rc=$?
+check "имя устройства из expand: отказ apply" 2 "$rc"
+has "  код отказа не потерян в подготовке" "$out" '"code":"spec.device_reserved"'
+has "  назван созданный выход" "$out" 'выход «default»: Linux не даёт создать устройство с именем «default»'
 # не подготовлена: кэша нет — при чтении (status) выход недоступен, а не отказ спеки
 rm -rf "$ETC/cache"
 st="$(stat xp)"
