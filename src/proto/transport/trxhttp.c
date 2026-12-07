@@ -43,7 +43,7 @@ static const struct xh_header_state *header_state(const struct xh_state *x) {
  * завершающего слэша даёт непустой остаток, сервер уходит в режим packet-up и отвечает
  * 400 — а выглядит это как «узел не работает». */
 static void xhttp_path(const struct tr_node *n, char *out, size_t cap) {
-    const char *p = n->path[0] ? n->path : "/";
+    const char *p = n->path && n->path[0] ? n->path : "/";
     size_t len = strlen(p);
     snprintf(out, cap, "%s%s%s", p[0] == '/' ? "" : "/", p,
              len && p[len - 1] == '/' ? "" : "/");
@@ -116,7 +116,7 @@ static int xhttp_referer(char *out, size_t cap, const char *authority, const cha
 
 /* RFC 7541, приложение B: tokenish использует Base62, а целевая длина измеряется
  * после кодирования Хаффмана. Останавливаемся на первом символе, округляющем до цели. */
-static int header_padding(char *out, size_t cap, size_t target, char method) {
+static int encode_padding(char *out, size_t cap, size_t target, char method) {
     if (method == 'x') {
         if (target >= cap) return H2_ETOOBIG;
         memset(out, 'X', target);
@@ -142,6 +142,14 @@ static int header_padding(char *out, size_t cap, size_t target, char method) {
     }
     out[len] = 0;
     return 0;
+}
+
+static int packet_padding(const struct xh_state *x, char *value, size_t cap, char method) {
+    unsigned char pick;
+    if (getrandom(&pick, 1, 0) != 1) return H2_EIO;
+    size_t lo = x->pad_set ? x->pad_from : 100, hi = x->pad_set ? x->pad_to : 1000;
+    size_t target = lo + (size_t)pick * (hi - lo + 1) / 256;
+    return encode_padding(value, cap, target, method);
 }
 
 static size_t header_base64(char *out, const unsigned char *raw, size_t length) {
@@ -178,11 +186,7 @@ static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *i
         n = snprintf(path, sizeof(path), "%s", x->up_path);
     if (n < 0 || (size_t)n >= sizeof(path)) return H2_ETOOBIG;
 
-    unsigned char pick;
-    if (getrandom(&pick, 1, 0) != 1) return H2_EIO;
-    size_t lo = x->pad_to ? x->pad_from : 100, hi = x->pad_to ? x->pad_to : 1000;
-    size_t target = lo + (size_t)pick * (hi - lo + 1) / 256;
-    int rc = header_padding(value, sizeof(value), target, opts->pad_method);
+    int rc = packet_padding(x, value, sizeof value, opts->pad_method);
     if (rc) return rc;
     n = snprintf(channel, sizeof(channel), "https://%s%.*s?%s=%s", x->authority,
                  (int)strcspn(x->up_path, "?"), x->up_path, opts->padding, value);
@@ -202,8 +206,44 @@ static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *i
         }
     }
     int method = !raw || opts->method == 'g' ? H2_GET : H2_POST;
-    if (io) return h2_start_header_only(h, io, x->authority, path, method, fields);
-    return h2_next_header_only(h, x->authority, path, method, fields);
+    return h2_packet(h, io, x->authority, path, NULL, method, 1, fields);
+}
+
+/* Загрузка и куски с данными в теле. Набивка добавляется к базовому URL до
+ * метаданных сессии (FillStreamRequest/FillPacketRequest). */
+static int body_request(struct xh_state *x, struct h2 *h, const struct h2_io *io,
+                        long long seq, size_t length) {
+    char path[2048], ref[1400], size[32];
+    const char *referer = NULL;
+    int n;
+    if (sl_xh_layout_of(x->node.headers) == SL_XH_QUERY) {
+        const struct xh_header_state *profile = (const void *)x->node_mem;
+        const struct sl_xh_headers *opts = &profile->options;
+        char pad[1601];
+        int rc = packet_padding(x, pad, sizeof pad, opts->pad_method);
+        if (rc) return rc;
+        /* Base62, проверенные имена и десятичный seq не требуют percent-encoding.
+         * url.Values.Encode сортирует имена ключей. Пустую набивку upstream не добавляет. */
+        if (seq < 0 && !*pad) n = snprintf(path, sizeof path, "%s", x->up_path);
+        else if (seq < 0) n = snprintf(path, sizeof path, "%s?%s=%s", x->up_path, opts->padding, pad);
+        else if (!*pad) n = snprintf(path, sizeof path, "%s?%s=%lld", x->up_path, opts->seq, seq);
+        else if (strcmp(opts->padding, opts->seq) < 0)
+            n = snprintf(path, sizeof path, "%s?%s=%s&%s=%lld", x->up_path, opts->padding, pad, opts->seq, seq);
+        else n = snprintf(path, sizeof path, "%s?%s=%lld&%s=%s", x->up_path, opts->seq, seq, opts->padding, pad);
+    } else {
+        char base[320];
+        xhttp_path(&x->node, base, sizeof base);
+        if (xhttp_referer(ref, sizeof ref, x->authority, base, x->pad_from, x->pad_to, x->pad_set))
+            return H2_ETOOBIG;
+        referer = ref;
+        if (seq < 0) n = snprintf(path, sizeof path, "%s", x->up_path);
+        else n = snprintf(path, sizeof path, "%s/%lld", x->up_path, seq);
+    }
+    if (n < 0 || (size_t)n >= sizeof path) return H2_ETOOBIG;
+    snprintf(size, sizeof size, "%zu", length);
+    struct h2_header fields[] = {{"content-length", size}, {NULL, NULL}};
+    return h2_packet(h, io, x->authority, path, referer, seq < 0 ? H2_GET : H2_POST,
+                     seq < 0, seq < 0 ? NULL : fields);
 }
 
 /* ---- вторая связь: под выгрузку ------------------------------------------------------- */
@@ -339,15 +379,14 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
     struct xh_state *x = &t->xh;
     struct xh_up *u = &x->up;
     struct h2_io io = { .ctx = u, .write = up_write, .read = up_read };
-    if (header_state(x)) {
-        int rc = header_packet(x, &u->h2, u->started ? NULL : &io, (unsigned long long)seq, raw, length);
+    if (seq >= 0) {
+        const struct h2_io *first = u->started ? NULL : &io;
+        int rc = header_state(x) ? header_packet(x, &u->h2, first, (unsigned long long)seq, raw, length)
+                                 : body_request(x, &u->h2, first, seq, length);
         if (!rc) u->started = 1;
         return rc;
     }
-    char path[320];
-    if (seq < 0) snprintf(path, sizeof(path), "%s", x->up_path);
-    else         snprintf(path, sizeof(path), "%s/%lld", x->up_path, seq);
-
+    const char *path = x->up_path;
     static __thread char ref[1400];
     if (xhttp_referer(ref, sizeof(ref), x->authority, path, x->pad_from, x->pad_to, x->pad_set))
         return H2_ETOOBIG;
@@ -355,7 +394,7 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
     /* Content-Type: application/grpc только у запроса stream-up. Xray ставит его на запросы потока
      * (stream-up, stream-one), на куски packet-up — никогда; сервер его не проверяет, но кусок с
      * ним не похож на кусок Xray. */
-    const char *ctype = seq < 0 ? "application/grpc" : NULL;
+    const char *ctype = "application/grpc";
     if (!u->started) {
         int rc = h2_start_ex(&u->h2, &io, x->authority, path, ctype, ref, H2_POST, 0, 1);
         if (rc) return rc;
@@ -412,8 +451,9 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
      * каждой отправке, и три независимых разбора строки разошлись бы. */
     x->mode = xhttp_mode_of(n);
     struct xh_header_state profile = {0};
-    int with_headers = sl_xh_headers_decode(n->headers, &profile.options);
-    if (with_headers < 0 || (with_headers && (x->mode != XH_PACKET_UP || n->pad_to > 1000 ||
+    int layout = sl_xh_headers_decode(n->headers, &profile.options);
+    int with_headers = layout == SL_XH_HEADER;
+    if (layout < 0 || (layout && (x->mode != XH_PACKET_UP || n->pad_to > 1000 ||
                                            n->pad_from > n->pad_to)))
         return H2_EPROTO;
     if (with_headers) {
@@ -453,7 +493,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     }
 
     if (with_headers) session_id(profile.session, sizeof(profile.session));
-    if (node_keep(x, n, with_headers ? &profile : NULL)) return TR_ESOCK;
+    if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
 
     if (with_headers) {
         if (snprintf(x->up_path, sizeof(x->up_path), "%s", path) >= (int)sizeof(x->up_path))
@@ -474,9 +514,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
      * сервер отличает выгрузку от загрузки именно им (hub.go: GET без номера куска — это
      * stream-down). POST без тела сервер счёл бы выгрузкой и стал бы ждать байт, которых
      * не будет, а вниз не отдал бы ничего. */
-    if (xhttp_referer(ref, sizeof(ref), authority, x->up_path, n->pad_from, n->pad_to, n->pad_set))
-        return H2_ETOOBIG;
-    int rc = h2_start_ex(&t->h2, &io, authority, x->up_path, NULL, ref, H2_GET, 1, 1);
+    int rc = body_request(x, &t->h2, &io, -1, 0);
     if (rc) return rc;
     return up_open(t, n, timeout_s);
 }

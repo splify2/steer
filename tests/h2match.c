@@ -494,10 +494,10 @@ int main(void) {
         memset(uplink, 'Y', sizeof(uplink) - 1);
         const struct h2_header headers[] = { {"x-session", "fixture"}, {"x-data-0", uplink}, {0} };
         check("xhttp: первый запрос с большой выгрузкой в заголовках",
-              0, h2_start_header_only(&h, &ops, "example.org", "/x?seq=0", H2_GET, headers));
+              0, h2_packet(&h, &ops, "example.org", "/x?seq=0", NULL, H2_GET, 1, headers));
         size_t off = io.sent_n;
         check("xhttp: следующий пакет без расхода окна DATA",
-              0, h2_next_header_only(&h, "example.org", "/x?seq=1", H2_GET, headers));
+              0, h2_packet(&h, NULL, "example.org", "/x?seq=1", NULL, H2_GET, 1, headers));
         check("xhttp: один HEADERS нового потока", FR_HEADERS, io.sent[off + 3]);
         check("xhttp: END_STREAM сразу на HEADERS", FLAG_END_HEADERS | FLAG_END_STREAM, io.sent[off + 4]);
         check("xhttp: следующий поток — 3", 3, (int)get32(io.sent + off + 5));

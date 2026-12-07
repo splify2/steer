@@ -16,6 +16,27 @@
  * нужны и подменены заглушками; заглушек заголовков не нужно вовсе: tls13.h включает только
  * src/lib/scrypto.h, а в нём нет типов криптобиблиотеки. Сетей и прав не нужно, поэтому стенд
  * живёт в `make test`. */
+#define _GNU_SOURCE
+#include <sys/random.h>
+#include <string.h>
+#include "transport.h"
+
+/* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
+ * этом режиме фиксируем энтропию, чтобы тест сверял полные, а не случайные URL. */
+static int wire;
+static int test_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout) {
+    if (!wire) return tr_link_open(l, n, alpn, timeout);
+    l->fd = -1;
+    return 0;
+}
+static ssize_t test_random(void *p, size_t n, unsigned flags) {
+    if (!wire) return getrandom(p, n, flags);
+    static unsigned pick;
+    memset(p, n == 1 ? 64 * (pick++ % 4) : 0, n);
+    return (ssize_t)n;
+}
+#define getrandom test_random
+#define tr_link_open test_link_open
 #include "../src/proto/transport/trxhttp.c"
 
 #include <fcntl.h>
@@ -48,7 +69,7 @@ size_t tls13_buffered(const struct tls13 *t) { (void)t; return 0; }
 size_t tls13_take_pending(struct tls13 *t, unsigned char *out, size_t cap)
     { (void)t; (void)out; (void)cap; return 0; }
 int tls13_write(struct tls13 *t, const unsigned char *d, size_t n)
-    { (void)t; (void)d; (void)n; return -1; }
+    { (void)t; return wire && fwrite(d, 1, n, stdout) == n ? 0 : -1; }
 int tls13_flush(struct tls13 *t) { return outq_flush(t->fd, &t->oq); }
 int tls13_shutdown_write(struct tls13 *t) { (void)t; return 2; }
 int tls13_read(struct tls13 *t, unsigned char *o, size_t cap, size_t *got)
@@ -525,7 +546,25 @@ static void t_authority_bounds(void) {
     n.http_host=NULL;n.host=authority;authority[0]=':';
     check(xhttp_open(&t,&n,1)==H2_ETOOBIG,"xhttp: oversized bracketed authority rejected before IO");
 }
-int main(void) {
+static int capture(int issue_profile) {
+    char yaml[4096] = {0};
+    struct vless_node node;
+    struct tr_node n = {0};
+    struct transport t = {0};
+    wire = 1;
+    if (!fread(yaml, 1, sizeof yaml - 1, stdin) || vless_parse_sub(yaml, &node, 1, NULL) != 1) return 1;
+    sl_tr_node(&node, &n);
+    const unsigned char body[] = {0x00, 0xfb, 0xff};
+    int rc = xhttp_open(&t, &n, 1);
+    if (!rc && issue_profile && (t.xh.post_min != 131072 || t.xh.post_max != 262144)) rc = -1;
+    if (!rc) rc = xhttp_write(&t, body, sizeof body);
+    if (!rc) rc = xhttp_write(&t, body, 1);
+    xhttp_close(&t);
+    return rc != 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
     t_authority_bounds();
     t_live_before_first_request();
     t_packet_up_goaway();

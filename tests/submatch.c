@@ -1170,6 +1170,21 @@ int main(void) {
                 sl_xh_headers_decode(n.headers, &fields) == 1 ? fields.padding_header : "");
     }
     {
+        const char *profile = "vless://u@node.example:443?type=xhttp&mode=packet-up&extra={"
+            "\"xPaddingObfsMode\":true,\"xPaddingMethod\":\"tokenish\",\"xPaddingPlacement\":\"query\","
+            "\"seqPlacement\":\"query\",\"scMaxEachPostBytes\":\"131072-262144\"";
+        struct vless_node n;
+        char url[512];
+        snprintf(url, sizeof url, "%s}", profile);
+        check_n("extra: packet-up с tokenish в query", 0, vless_parse_url(url, &n));
+        check_n("extra: нижняя граница POST", 131072, n.post_from);
+        check_n("extra: верхняя граница POST", 262144, n.post_to);
+        snprintf(url, sizeof url, "%s,\"seqKey\":\"x_padding\"}", profile);
+        check_n("extra: номер пакета не должен затирать набивку", 1, vless_parse_url(url, &n));
+        snprintf(url, sizeof url, "%s,\"uplinkDataPlacement\":\"cookie\"}", profile);
+        check_n("extra: не подменять выгрузку в cookie телом POST", 1, vless_parse_url(url, &n));
+    }
+    {
         /* ---- режимы xhttp -------------------------------------------------------
          *
          * Пригодность режима решается ЗДЕСЬ, а не при подключении: непригодный узел не

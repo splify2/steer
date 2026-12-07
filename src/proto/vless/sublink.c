@@ -295,8 +295,8 @@ void sl_post_range(struct vless_node *n, const char *v) {
  * ничего не теряет.
  *
  * По ЗНАЧЕНИЮ, а не по наличию: панели записывают умолчания явно ("path", "auto", "repeat-x"), а
- * это ровно то, что шлёт клиент. uplinkHTTPMethod и xPaddingPlacement здесь нет: сервер не
- * проверяет метод, а место набивки важно только при xPaddingObfsMode. */
+ * это ровно то, что шлёт клиент. Иное размещение набивки важно только при xPaddingObfsMode;
+ * поддержанные нестандартные сочетания проверяет xh_packet_settings. */
 int sl_xh_setting_bad(const char *key, const char *val) {
     if (!val || !val[0] || !strcmp(val, "null")) return 0;
     if (!strcmp(key, "downloadSettings")) return 1;
@@ -304,6 +304,7 @@ int sl_xh_setting_bad(const char *key, const char *val) {
         !strcmp(key, "seqPlacement"))
         return strcmp(val, "path") != 0;
     if (!strcmp(key, "uplinkDataPlacement")) return strcmp(val, "auto") && strcmp(val, "body");
+    if (!strcmp(key, "uplinkHTTPMethod")) return strcasecmp(val, "POST") != 0;
     if (!strcmp(key, "xPaddingMethod")) return strcmp(val, "repeat-x") != 0;
     if (!strcmp(key, "xPaddingObfsMode")) return !strcmp(val, "true");
     return 0;
@@ -342,7 +343,7 @@ static int xh_value(const char *json, const char *key, char *out, size_t cap) {
 static int xh_extra_bad(const char *json) {
     static const char *const keys[] = { "downloadSettings", "sessionPlacement", "sessionIDPlacement",
                                         "seqPlacement", "uplinkDataPlacement", "xPaddingMethod",
-                                        "xPaddingObfsMode" };
+                                        "xPaddingObfsMode", "uplinkHTTPMethod" };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         char v[32];
         if (xh_value(json, keys[i], v, sizeof v) < 0 || sl_xh_setting_bad(keys[i], v))
@@ -378,12 +379,8 @@ static int xh_header_forbidden(const char *name) {
     return 0;
 }
 
-static int xh_header_settings(struct vless_node *n, const char *json) {
-    if (!xh_is_value(json, "xPaddingObfsMode", "true") ||
-        !xh_is_value(json, "xPaddingPlacement", "queryInHeader") ||
-        !xh_is_value(json, "sessionIDPlacement", "header") ||
-        !xh_is_value(json, "seqPlacement", "query") ||
-        !xh_is_value(json, "uplinkDataPlacement", "header"))
+static int xh_packet_settings(struct vless_node *n, const char *json) {
+    if (!xh_is_value(json, "xPaddingObfsMode", "true") || !xh_is_value(json, "seqPlacement", "query"))
         return -1;
     char v[32];
     if (xh_value(json, "downloadSettings", v, sizeof v) < 0 || (v[0] && strcmp(v, "null")))
@@ -397,10 +394,23 @@ static int xh_header_settings(struct vless_node *n, const char *json) {
     if (!strcasecmp(v, "GET")) h.method = 'g';
     else if (!v[0] || !strcasecmp(v, "POST")) h.method = 'p';
     else return -1;
+    if (xh_key(json, "seqKey", "x_seq", h.seq, 0) ||
+        xh_key(json, "xPaddingKey", "x_padding", h.padding, 0)) return -1;
+    if (xh_is_value(json, "xPaddingPlacement", "query")) {
+        const char *path_keys[] = { "sessionIDPlacement", "sessionPlacement" };
+        for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
+            if (xh_value(json, path_keys[i], v, sizeof v) < 0 || (*v && strcmp(v, "path"))) return -1;
+        if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
+            (*v && strcmp(v, "body") && strcmp(v, "auto")) || h.method != 'p' ||
+            !strcmp(h.seq, h.padding)) return -1;
+        snprintf(n->headers, sizeof n->headers, SL_XH_QUERY_PREFIX "%c %s %s", h.pad_method, h.seq, h.padding);
+        return 0;
+    }
+    if (!xh_is_value(json, "xPaddingPlacement", "queryInHeader") ||
+        !xh_is_value(json, "sessionIDPlacement", "header") ||
+        !xh_is_value(json, "uplinkDataPlacement", "header")) return -1;
     if (xh_key(json, "sessionIDKey", "x-session", h.session, 1) ||
-        xh_key(json, "seqKey", "x_seq", h.seq, 0) ||
         xh_key(json, "uplinkDataKey", "x-data", h.uplink, 1) ||
-        xh_key(json, "xPaddingKey", "x_padding", h.padding, 0) ||
         xh_key(json, "xPaddingHeader", "x-padding", h.padding_header, 1))
         return -1;
     if (xh_header_forbidden(h.session) || xh_header_forbidden(h.padding_header) ||
@@ -416,7 +426,7 @@ static int xh_header_settings(struct vless_node *n, const char *json) {
 }
 
 void sl_parse_extra(struct vless_node *n, const char *extra) {
-    if (xh_extra_bad(extra) && xh_header_settings(n, extra)) n->xh_extra = 1;
+    if (xh_extra_bad(extra) && xh_packet_settings(n, extra)) n->xh_extra = 1;
     const char *k = strstr(extra, "\"xPaddingBytes\"");
     if (k && (k = strchr(k + 15, ':'))) sl_pad_range(n, k + 1);
     k = strstr(extra, "\"scMaxEachPostBytes\"");
@@ -933,11 +943,12 @@ int sl_link_usable_pre(struct vless_node *n) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "tcp headerType=http не поддержан");
         return 1;
     }
-    if (!strcmp(n->type, "xhttp") && !strncmp(n->headers, SL_XH_HEADERS_PREFIX,
-                                                sizeof(SL_XH_HEADERS_PREFIX) - 1)) {
+    enum sl_xh_layout layout = sl_xh_layout_of(n->headers);
+    if (!strcmp(n->type, "xhttp") && layout != SL_XH_DEFAULT) {
         int packet = !strcmp(n->mode, "packet-up") ||
                      ((!n->mode[0] || !strcmp(n->mode, "auto")) && strcmp(n->security, "reality"));
-        if (!packet || n->pad_to > 1000) n->xh_extra = 1;
+        if (!packet || n->pad_to > 1000 ||
+            (layout == SL_XH_QUERY && strpbrk(n->path, "?#"))) n->xh_extra = 1;
     }
     if (n->xh_extra && !strcmp(n->type, "xhttp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "xhttp: обфускация не поддержана");

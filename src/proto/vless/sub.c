@@ -1151,6 +1151,44 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
     return p;
 }
 
+/* Передаём известные скалярные настройки тому же разбору, что обслуживает Xray JSON
+ * и ссылки. Значения этих полей — только перечисления и имена ключей; не вставляем
+ * произвольный YAML-текст (кавычки, escape и т.п.) в синтетический JSON. */
+static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
+    static const struct { const char *yaml, *json; } keys[] = {
+        {"x-padding-obfs-mode", "xPaddingObfsMode"}, {"x-padding-method", "xPaddingMethod"},
+        {"x-padding-placement", "xPaddingPlacement"}, {"x-padding-key", "xPaddingKey"},
+        {"x-padding-header", "xPaddingHeader"}, {"seq-placement", "seqPlacement"}, {"seq-key", "seqKey"},
+        {"session-placement", "sessionIDPlacement"}, {"session-key", "sessionIDKey"},
+        {"uplink-http-method", "uplinkHTTPMethod"}, {"uplink-data-placement", "uplinkDataPlacement"},
+        {"uplink-data-key", "uplinkDataKey"}
+    };
+    const char *v = yf_get(f, "xhttp-opts.sc-max-each-post-bytes");
+    if (v) sl_post_range(n, v);
+    for (size_t i = 0; i < f->n; i++) {
+        const char *key = yf_k(f, i);
+        if (!strcmp(key, "xhttp-opts.download-settings") ||
+            !strncmp(key, "xhttp-opts.download-settings.", sizeof("xhttp-opts.download-settings.") - 1))
+            n->xh_extra = 1;
+    }
+    char extra[1024] = "{";
+    size_t off = 1;
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        char key[64];
+        snprintf(key, sizeof key, "xhttp-opts.%s", keys[i].yaml);
+        v = yf_get(f, key);
+        if (!v) continue;
+        if (strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != strlen(v)) {
+            n->xh_extra = 1;
+            return;
+        }
+        int k = snprintf(extra + off, sizeof extra - off, "%s\"%s\":\"%s\"", off > 1 ? "," : "", keys[i].json, v);
+        if (k < 0 || (size_t)k + 2 > sizeof extra - off) { n->xh_extra = 1; return; }
+        off += k;
+    }
+    if (off > 1) { strcpy(extra + off, "}"); sl_parse_extra(n, extra); }
+}
+
 /* Плоский узел → узел vless. 1 — это vless и он записан в n. */
 static int clash_node(const struct yflat *f, struct vless_node *n) {
     memset(n, 0, sizeof *n);
@@ -1213,6 +1251,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
         if ((v = yf_get(f, "xhttp-opts.path"))) SL_SET(n, path, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.mode"))) SL_SET(n, mode, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.x-padding-bytes"))) sl_pad_range(n, v);
+        clash_xhttp(f, n);
     }
     return 1;
 }
