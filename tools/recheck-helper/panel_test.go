@@ -326,11 +326,37 @@ func TestPresetInfo(t *testing.T) {
 	cfg := config{}
 	cfg.Paths.State = t.TempDir()
 	cfg.Output.Name = "example"
-	line := `0 0 0 0 {"sites":{"name":"split-midsld","ok":2,"total":3,"at":123},"youtube":{"name":"direct","ok":3,"total":3,"at":123},"quic":{"sites":{"name":"quic-split","ok":1,"total":3,"at":123}},"running":false,"phase":"idle"}`
-	var engine bytes.Buffer
-	v, ok := p.handle(strings.NewReader("I"), &engine, bufio.NewReader(strings.NewReader(line+"\n")), cfg).(info)
-	if !ok || v.Presets == nil || v.Presets.Sites.Name == nil || *v.Presets.Sites.Name != "split-midsld" || v.Presets.YouTube.OK != 3 || v.Presets.QUIC["sites"].OK != 1 {
-		t.Fatal(v)
+	const legacy = `{"name":"split-midsld","ok":2,"total":3,"at":123}`
+	const score = `{"name":"direct","ok":0,"total":0,"direct":18,"dead":0,"hosts":18,"at":123,"no_bypass":true}`
+	const cdn = `{"name":"fake-md5+split","ok":2,"total":3,"direct":32,"dead":1,"hosts":36,"at":124,"no_bypass":false,"freeze_checked":true}`
+	const pending = `{"name":null,"ok":0,"total":0,"direct":0,"dead":0,"hosts":0,"at":0,"no_bypass":false,"freeze_checked":false}`
+	for _, tc := range []struct{ name, presets string }{
+		{"0.3.3", `{"sites":` + legacy + `,"youtube":{"name":"direct","ok":3,"total":3,"at":123},"quic":{"sites":{"name":"quic-split","ok":1,"total":3,"at":123}},"running":false,"phase":"idle"}`},
+		{"0.3.4", `{"sites":` + score + `,"cdn":` + cdn + `,"youtube":` + score + `,"quic":{"sites":` + score + `,"youtube":` + score + `},"running":false,"phase":"idle"}`},
+		{"0.3.4 CDN pending", `{"sites":` + score + `,"cdn":` + pending + `,"youtube":` + score + `,"quic":null,"running":true,"phase":"dns"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var engine bytes.Buffer
+			line := "0 0 0 0 " + tc.presets + "\n"
+			v, ok := p.handle(strings.NewReader("I"), &engine, bufio.NewReader(strings.NewReader(line)), cfg).(info)
+			if !ok || v.Presets == nil {
+				t.Fatal("нет результата подбора")
+			}
+			b, err := json.Marshal(v.Presets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want map[string]any
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(tc.presets), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %s\nwant %s", b, tc.presets)
+			}
+		})
 	}
 }
 
