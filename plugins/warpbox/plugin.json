@@ -27,7 +27,7 @@
   ],
   "requires": {
     "plugins": {
-      "net1": "^1.9.7",
+      "net1": "^1.9.8",
       "awg": "^2.1"
     },
     "system": [
