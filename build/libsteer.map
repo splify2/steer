@@ -133,6 +133,7 @@ LIBSTEER_1 {
     l4match_same;
     load_spec;
     load_spec_mode;
+    name_ok;
     nfd_chain_exists;
     nfd_chain_rules;
     nfd_ruleset_text;
