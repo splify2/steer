@@ -75,6 +75,8 @@ int dnsd_retire_orphan(pid_t pid);
 /* steer dns-probe — проверка DNS-серверов слоем апстримов резолвера (src/dnsd/dprobe.c). */
 int dns_probe_main(int argc, char **argv);
 void dns_probe_usage_flags(FILE *f);
+int dns_resolve_main(int argc, char **argv);
+void dns_resolve_usage_flags(FILE *f);
 
 int cmd_failover(const char *spec, int verbose);
 /* Свои флаги эти двое печатают сами — см. комментарии у объявлений. Справка по ним
@@ -238,6 +240,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(cmd, "daemon") || !strcmp(cmd, "ctl-serve") || !strcmp(cmd, "ctl"))
                 ctl_usage_flags(stdout);
             else if (!strcmp(cmd, "dns-probe")) dns_probe_usage_flags(stdout);
+            else if (!strcmp(cmd, "resolve")) dns_resolve_usage_flags(stdout);
             else dnsd_usage_flags(stdout);
         }
         return 0;
@@ -252,6 +255,7 @@ int main(int argc, char **argv) {
             return ctl_serve_main(argc - 2, argv + 2);
         if (!strcmp(cmd, "ctl")) return ctl_client_main(argc - 2, argv + 2);
         if (!strcmp(cmd, "dns-probe")) return dns_probe_main(argc - 2, argv + 2);
+        if (!strcmp(cmd, "resolve")) return dns_resolve_main(argc - 2, argv + 2);
         if (!strcmp(cmd, "plugin")) return pm_main ? pm_main(argc - 2, argv + 2) : no_plugin_mgr();
         return dnsd_main(argc - 2, argv + 2, dnsd_retire_orphan);
     }

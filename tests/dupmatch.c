@@ -198,6 +198,21 @@ int main(void) {
     check("  сервер вне групп и назначений не используется", 0, spec_dns_up_used(&cfgg, 4));
     check("  член группы dns.other используется", 1, spec_dns_up_used(&cfgg, 3));
     cfgg.out[0].mark = 0x00100000;
+    check("resolve: dns.upstream включает только группу и её членов", 3, dup_cfg_select(&cfgg, cfgg.dns.general));
+    check("  всего три записи, с меткой выхода у b", 1, g_dup_cfg_n == 3 && g_dup_cfg[0].need_mark &&
+          g_dup_cfg[0].mark == (cfgg.out[0].mark | STEER_TUNNEL_BIT));
+    check("resolve: общий bootstrap наследуется от спеки", 1, dup_cfg_select(&cfg, cfg.dns.general) == 1 &&
+          g_dup_cfg_n == 1 && g_dup_cfg[0].u.boot_n == 2 && !strcmp(g_dup_cfg[0].u.boot[0], "1.1.1.1"));
+    {
+        uint8_t q[271];
+        char name[MAX_HOSTNAME];
+        uint16_t type;
+        size_t end, n = dns_build_query("Name.test.", DNS_TYPE_AAAA, q, sizeof(q));
+        check("resolve: запрос AAAA с RD и одним вопросом", 1, n > 12 && q[2] == 1 && q[5] == 1 &&
+              parse_query(q, n, name, sizeof(name), &type, &end) == 0 &&
+              !strcmp(name, "Name.test") && type == DNS_TYPE_AAAA && end == n);
+        check("resolve: пустая метка не кодируется", 0, (int)dns_build_query("bad..test", DNS_TYPE_A, q, sizeof(q)));
+    }
     if (tabfmt_parse("0\n", 2) != 0) return 2;
     txt = NULL; m = open_memstream(&txt, &tn);
     tabfmt_build(&cfgg, m); fclose(m);

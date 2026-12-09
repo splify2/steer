@@ -1,5 +1,29 @@
 #include "dnsd_int.h"
 
+/* Вопрос IN с RD; номер при передаче назначит dup. */
+size_t dns_build_query(const char *name, uint16_t type, uint8_t *q, size_t cap) {
+    if (!*name || cap < 17) return 0;
+    size_t n = 12;
+    memset(q, 0, n);
+    q[2] = q[5] = 1;
+    while (*name) {
+        size_t len = strcspn(name, ".");
+        if (!len || len > 63 || n + len + 6 > cap || n + len + 6 > 12 + 255 + 4)
+            return 0;
+        q[n++] = (uint8_t)len;
+        memcpy(q + n, name, len);
+        n += len;
+        name += len;
+        if (*name) name++;
+    }
+    q[n++] = 0;
+    q[n++] = (uint8_t)(type >> 8);
+    q[n++] = (uint8_t)type;
+    q[n++] = 0;
+    q[n++] = 1;
+    return n;
+}
+
 /* ---------------------------------------------------------------------- */
 /* DNS wire-format parsing (read-only; never mutates the packet)          */
 /* ---------------------------------------------------------------------- */

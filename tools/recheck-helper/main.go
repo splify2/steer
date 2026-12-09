@@ -45,6 +45,7 @@ type config struct {
 	Paths struct {
 		Plugin, Conf string
 		State        string `json:"plugin_state"`
+		SteerState   string `json:"state"`
 	}
 }
 
@@ -228,6 +229,14 @@ func (c config) checkpoint() string {
 	}
 	return filepath.Join(dir, c.Output.Name+".checkpoint")
 }
+func (c config) resolverEnv(spec string) []string {
+	// Environment rather than CLI flags: older engines ignore these.
+	return []string{
+		"RECHECK_RESOLVE_BIN=/usr/sbin/steer",
+		"RECHECK_RESOLVE_SPEC=" + spec,
+		"RECHECK_RESOLVE_STATE_DIR=" + c.Paths.SteerState,
+	}
+}
 func events() func(any) {
 	n, e := strconv.Atoi(os.Getenv("STEER_EVENT_FD"))
 	if e != nil || n < 3 {
@@ -273,6 +282,7 @@ func run(c config, acct string) error {
 		return e
 	}
 	cmd := exec.Command(filepath.Join(c.Paths.Plugin, "bin", "steer-dpi-live"), a...)
+	cmd.Env = append(cmd.Environ(), c.resolverEnv(os.Getenv("STEER_HELPER_SPEC"))...)
 	cmd.Stderr = os.Stderr
 	// Bind in the private plugin state directory with owner-only permissions from birth.
 	syscall.Umask(0077)

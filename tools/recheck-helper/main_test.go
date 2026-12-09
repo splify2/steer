@@ -6,11 +6,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestResolverEnv(t *testing.T) {
+	var c config
+	c.Paths.State = "/run/steer/plugin/recheck"
+	c.Paths.SteerState = "/run/steer custom"
+	want := []string{"RECHECK_RESOLVE_BIN=/usr/sbin/steer",
+		"RECHECK_RESOLVE_SPEC=/etc/steer/spec custom.yaml",
+		"RECHECK_RESOLVE_STATE_DIR=/run/steer custom"}
+	if got := c.resolverEnv("/etc/steer/spec custom.yaml"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
 
 func TestOptions(t *testing.T) {
 	for _, o := range []options{{Watch: true}, {Cache: 15}, {Resources: []string{"http://invalid/"}}, {Resources: []string{"https://a:0/"}}, {Resources: []string{"https://a/", "https://A:443/test"}}} {
@@ -63,6 +76,7 @@ func TestAdapterChild(t *testing.T) {
 	c.Paths.State = d
 	c.Paths.Plugin = d
 	c.Paths.Conf = filepath.Join(d, "conf")
+	c.Paths.SteerState = filepath.Join(d, "core-state")
 	c.Output.Keys.Persist = true
 	c.Output.Keys.Resources = []string{"https://private.example/path?key=secret"}
 	c.Output.Name = "adaptive"
@@ -94,6 +108,9 @@ func TestLifecycle(t *testing.T) {
 	write("route", "default via 192.0.2.1 dev lo expires 20sec\n")
 	write("bin/ip", "#!/bin/sh\n[ \"$1\" != -4 ] || cat \"$RECHECK_TEST_ROOT/route\"\n")
 	write("bin/steer-dpi-live", `#!/bin/sh
+[ "$RECHECK_RESOLVE_BIN" = /usr/sbin/steer ] &&
+[ "$RECHECK_RESOLVE_SPEC" = "$RECHECK_TEST_ROOT/spec custom.yaml" ] &&
+[ "$RECHECK_RESOLVE_STATE_DIR" = "$RECHECK_TEST_ROOT/core-state" ] || exit 2
 trap 'read ep dev < "$RECHECK_TEST_ROOT/adaptive.path"; echo "event=path-changed epoch=$ep interface=$dev"; echo hup >> "$RECHECK_TEST_ROOT/hups"' HUP
 while :; do
   op=$(dd bs=1 count=1 <&3 2>/dev/null) || break
@@ -111,7 +128,8 @@ echo 'event=ready queue=4311'
 while :; do sleep .02; done
 `)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdapterChild$")
-	cmd.Env = append(os.Environ(), "RECHECK_TEST_ROOT="+d, "PATH="+bin+":"+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "RECHECK_TEST_ROOT="+d, "PATH="+bin+":"+os.Getenv("PATH"),
+		"STEER_HELPER_SPEC="+filepath.Join(d, "spec custom.yaml"))
 	cmd.Stderr = os.Stderr
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)

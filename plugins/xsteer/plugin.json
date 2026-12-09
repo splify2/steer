@@ -32,7 +32,7 @@
       "/dev/net/tun"
     ],
     "plugins": {
-      "net1": "^1.9.9"
+      "net1": "^1.9.10"
     }
   },
   "permissions": [

@@ -334,6 +334,9 @@ func TestPresetInfo(t *testing.T) {
 		{"0.3.3", `{"sites":` + legacy + `,"youtube":{"name":"direct","ok":3,"total":3,"at":123},"quic":{"sites":{"name":"quic-split","ok":1,"total":3,"at":123}},"running":false,"phase":"idle"}`},
 		{"0.3.4", `{"sites":` + score + `,"cdn":` + cdn + `,"youtube":` + score + `,"quic":{"sites":` + score + `,"youtube":` + score + `},"running":false,"phase":"idle"}`},
 		{"0.3.4 CDN pending", `{"sites":` + score + `,"cdn":` + pending + `,"youtube":` + score + `,"quic":null,"running":true,"phase":"dns"}`},
+		{"0.3.5", `{"sites":` + strings.Replace(score, `"hosts":18`, `"hosts":18,"unresolved":0`, 1) +
+			`,"cdn":` + strings.Replace(cdn, `"hosts":36`, `"hosts":36,"unresolved":4`, 1) +
+			`,"youtube":` + score + `,"quic":null,"running":false,"phase":"idle"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var engine bytes.Buffer

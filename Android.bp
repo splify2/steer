@@ -102,6 +102,7 @@ cc_defaults {
         "src/dnsd/dupdial.c",
         "src/dnsd/doq.c",
         "src/dnsd/dprobe.c",
+        "src/dnsd/resolve.c",
         "src/dnsd/doh2.c",
         "src/dnsd/doh3.c",
         "src/dnsd/proxy.c",

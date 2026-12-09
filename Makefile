@@ -99,8 +99,10 @@ $(BUILD)/steer-android: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -DSTEER_DEFAULT_PLATFORM=android -o $@ $(CORE_SRC)
 
-.PHONY: spec-source-test spec-source-netns-test
-test: spec-source-test
+.PHONY: spec-source-test spec-source-netns-test dns-resolve-test
+test: spec-source-test dns-resolve-test
+dns-resolve-test: $(BUILD)/steer
+	python3 -B tests/dns-resolve.py "$(abspath $(BUILD)/steer)"
 spec-source-test: all
 	python3 -B tests/spec-source.py "$(abspath $(BUILD)/steer)"
 spec-source-netns-test: all

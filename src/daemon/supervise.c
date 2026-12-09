@@ -127,6 +127,7 @@ static int sup_start(struct helper *h, void *arg) {
     if (pid < 0) { free(av); return -1; }
     if (pid == 0) {
         sigprocmask(SIG_UNBLOCK, r->blocked, NULL);
+        if (h->plugin[0]) setenv("STEER_HELPER_SPEC", plat_spec_resolve(r->spec), 1);
         helper_putenv(h);
         execv(path, (char *const *)av);
         _exit(127);

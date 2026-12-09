@@ -70,6 +70,9 @@ extern size_t g_dup_cfg_n, g_dup_cfg_cap;
 extern unsigned g_dup_other;
 /* Список апстримов — пустым; массивы адресов освобождаются у владельцев (cfg.own). */
 void dup_cfg_list_reset(void);
+/* Только выбранный апстрим спеки (+ члены группы), без таблицы доменных каналов.
+ * Номера на входе и выходе с единицы; 0 — нет апстрима или ошибка. */
+unsigned dup_cfg_select(const struct spec *sp, unsigned up);
 extern struct dcache_cfg g_dcache_cfg;
 
 /* Ответ апстрима или отказ. Зовётся ровно один раз на принятый dup_ask. ans == NULL — отказ

@@ -1753,6 +1753,7 @@ static int start_one(struct helper *h, void *arg) {
             putenv("STEER_EVENT_FD=3");
             /* Программа плагина — своё окружение (steer-api.md, 1.2): версии, id, каталоги; env манифеста после. */
             if (h->plugin[0] && plugin_find(h->plugin)) plugin_env_set(plugin_find(h->plugin), NULL);
+            if (h->plugin[0]) setenv("STEER_HELPER_SPEC", plat_spec_resolve(s->d->spec_path), 1);
             helper_putenv(h);
             if (duplex) setenv("STEER_OWNER_RUN",h->owner_run,1);
             execv(path, (char *const *)av);

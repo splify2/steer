@@ -462,6 +462,7 @@ int parse_response(const uint8_t *pkt, size_t len, char *out_qname,
                     size_t qname_len, uint16_t *out_qtype,
                     size_t *out_qend, struct answer_ip *ips,
                     int max_ips, struct answer_ip6 *ips6, int max_ips6, int *n6);
+size_t dns_build_query(const char *name, uint16_t type, uint8_t *q, size_t cap);
 void make_response_flags(uint8_t *pkt);
 int answer_drop_empty4(struct answer_ip *ips, int n);
 int answer_drop_empty6(struct answer_ip6 *ips, int n);

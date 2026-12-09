@@ -30,7 +30,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/epoll.h>
-#include <sys/random.h>
 
 #include "dnsd_int.h"
 #include "dup.h"
@@ -64,33 +63,6 @@ static long mono_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* Вопрос A name, RD, со случайным номером (номер у каждого вопроса свой — dup ставит свой поверх
- * при передаче, но годность ответа и разбор от него не зависят). */
-static size_t build_query(const char *name, uint8_t *q, size_t cap) {
-    uint16_t id;
-    if (getrandom(&id, sizeof id, GRND_NONBLOCK) != (ssize_t)sizeof id) id = (uint16_t)mono_ms();
-    size_t n = 0;
-    q[n++] = (uint8_t)(id >> 8); q[n++] = (uint8_t)id;
-    q[n++] = 0x01; q[n++] = 0x00;                       /* RD */
-    q[n++] = 0; q[n++] = 1;                             /* QDCOUNT 1 */
-    memset(q + n, 0, 6); n += 6;
-    const char *p = name;
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        size_t l = dot ? (size_t)(dot - p) : strlen(p);
-        if (l == 0 || l > 63 || n + l + 6 > cap) return 0;
-        q[n++] = (uint8_t)l;
-        memcpy(q + n, p, l);
-        n += l;
-        p += l;
-        if (*p == '.') p++;
-    }
-    q[n++] = 0;
-    q[n++] = 0; q[n++] = 1;                             /* A */
-    q[n++] = 0; q[n++] = 1;                             /* IN */
-    return n;
 }
 
 static void finish(struct dp *d, int ok, long ms) {
@@ -238,7 +210,7 @@ int dns_probe_main(int argc, char **argv) {
         else g_dp[g_dp_n++].arg = a;
     }
     if (!g_dp_n) { usage(stderr); return 2; }
-    g_qn = build_query(name, g_q, sizeof g_q);
+    g_qn = dns_build_query(name, DNS_TYPE_A, g_q, sizeof g_q);
     if (!g_qn) { fprintf(stderr, "steer: --name «%s» — не имя\n", name); return 2; }
 
     /* Спека — ради bootstrap и меток выходов. Нет её — проверка всё равно идёт (напрямую). */

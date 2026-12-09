@@ -713,6 +713,15 @@ static int up_take(const struct spec *sp, int *map, size_t u) {
     return map[u];
 }
 
+unsigned dup_cfg_select(const struct spec *sp, unsigned up) {
+    dup_cfg_list_reset();
+    int *map = calloc(sp->dns.up_n + 1, sizeof(*map));
+    if (!map) return 0;
+    unsigned idx = (unsigned)up_take(sp, map, up);
+    free(map);
+    return idx;
+}
+
 /* Апстримы, которыми пользуются каналы и имена вне правил (`dns.other`), — в g_dup_cfg (то, что
  * пойдёт в таблицу), а номера в каналах — из нумерации спеки в нумерацию таблицы. Апстрим, на
  * который не ссылается ни один канал, ни dns.other, ни используемая группа, в таблицу не идёт:

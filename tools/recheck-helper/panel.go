@@ -76,11 +76,12 @@ type engineStatus struct {
 // PresetCoverage is embedded by pointer so a 0.3.3 score stays unchanged,
 // while a 0.3.4 score retains explicit zero counts and no_bypass:false.
 type PresetCoverage struct {
-	Direct        uint32 `json:"direct"`
-	Dead          uint32 `json:"dead"`
-	Hosts         uint32 `json:"hosts"`
-	NoBypass      bool   `json:"no_bypass"`
-	FreezeChecked *bool  `json:"freeze_checked,omitempty"`
+	Direct        uint32  `json:"direct"`
+	Dead          uint32  `json:"dead"`
+	Hosts         uint32  `json:"hosts"`
+	Unresolved    *uint32 `json:"unresolved,omitempty"`
+	NoBypass      bool    `json:"no_bypass"`
+	FreezeChecked *bool   `json:"freeze_checked,omitempty"`
 }
 type presetScore struct {
 	*PresetCoverage
