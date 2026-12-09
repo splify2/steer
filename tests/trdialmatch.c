@@ -335,6 +335,42 @@ int main(void) {
     check("подготовка: хост отказал — UDP TR_ESOCK", TR_ESOCK, fd);
     transport_set_socket_prepare(NULL, NULL);
 
+    /* ---- мёртвый узел в журнале — не каждую попытку (2.4.10) ---- */
+    {
+        uint16_t dp = 0;
+        int tmp = listen_on(AF_INET, &dp);          /* свободный порт, у которого никто не слушает */
+        close(tmp);
+        char path[] = "/tmp/trdial-log-XXXXXX";
+        int lf = mkstemp(path);
+        int saved = dup(2);
+        fflush(stderr);
+        dup2(lf, 2);
+        for (int i = 0; i < 3; i++) { fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd); }
+        extern int64_t g_trdial_deadlog_every_ms;
+        int64_t every = g_trdial_deadlog_every_ms;
+        g_trdial_deadlog_every_ms = 0;
+        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
+        g_trdial_deadlog_every_ms = every;
+        int back = listen_on(AF_INET, &dp);
+        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
+        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
+        if (back >= 0) close(back);
+        fflush(stderr);
+        dup2(saved, 2); close(saved);
+        char log[4096] = {0};
+        lseek(lf, 0, SEEK_SET);
+        ssize_t got = read(lf, log, sizeof(log) - 1);
+        close(lf); unlink(path);
+        (void)got;
+        int fails = 0, said = 0;
+        for (const char *q = log; (q = strstr(q, "ни один адрес не ответил")); q++) fails++;
+        for (const char *q = log; (q = strstr(q, "снова отвечает")); q++) said++;
+        check("журнал: три неудачи подряд — одна строка", 2, fails);   /* первая + после срока */
+        check("журнал: строка после срока считает промолчанные", 1,
+              strstr(log, "с прошлой строки ещё 2 раз") != NULL);
+        check("журнал: узел ожил — одна строка «снова отвечает»", 1, said);
+    }
+
     close(l4); close(l6);
     check("итог: дескрипторы не утекли", fds0 - 2, open_fds());
 

@@ -184,6 +184,63 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/* МЁРТВЫЙ УЗЕЛ В ЖУРНАЛЕ — НЕ ЧАЩЕ РАЗА В 10 МИНУТ. Сторож и работники стучатся в узел, который
+ * не отвечает, каждые пару секунд, и каждая попытка писала «ни один адрес не ответил»: на роутере
+ * владельца — 570 одинаковых строк за 26 минут, и журнал (128 КБ) держал всего 25 минут, вытесняя
+ * всё, по чему потом ищут причину сбоя. Теперь первая ошибка узла (имя и порт) пишется сразу,
+ * повторы — раз в DEADLOG_EVERY с числом пропущенных, а первое удачное соединение после них —
+ * одной строкой «снова отвечает». Таблица общая на процесс (работники — потоки), под мьютексом:
+ * путь редкий, только неудачи и первое соединение после них. Срок — переменная ради стенда. */
+#define DEADLOG_MAX 16
+int64_t g_trdial_deadlog_every_ms = 600000;
+static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { char host[96]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
+static unsigned g_dl_n;
+
+/* Писать ли эту неудачу: 1 — да, *quiet — сколько повторов промолчали с прошлой строки. */
+static int deadlog_fail(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
+    int say = 0;
+    *quiet = 0;
+    pthread_mutex_lock(&g_dl_mu);
+    unsigned i = 0;
+    while (i < g_dl_n && !(g_dl[i].port == port && !strcmp(g_dl[i].host, host))) i++;
+    if (i == g_dl_n) {
+        if (g_dl_n < DEADLOG_MAX) g_dl_n++;
+        else {                                         /* полна — вытеснить самую давнюю строку */
+            i = 0;
+            for (unsigned k = 1; k < DEADLOG_MAX; k++) if (g_dl[k].said_ms < g_dl[i].said_ms) i = k;
+        }
+        snprintf(g_dl[i].host, sizeof(g_dl[i].host), "%s", host);
+        g_dl[i].port = port;
+        g_dl[i].said_ms = now;
+        g_dl[i].quiet = 0;
+        say = 1;
+    } else if (now - g_dl[i].said_ms >= g_trdial_deadlog_every_ms) {
+        *quiet = g_dl[i].quiet;
+        g_dl[i].quiet = 0;
+        g_dl[i].said_ms = now;
+        say = 1;
+    } else {
+        g_dl[i].quiet++;
+    }
+    pthread_mutex_unlock(&g_dl_mu);
+    return say;
+}
+
+/* Соединились: был ли узел в списке молчащих (тогда — строка «снова отвечает»). */
+static int deadlog_ok(const char *host, uint16_t port) {
+    int was = 0;
+    pthread_mutex_lock(&g_dl_mu);
+    for (unsigned i = 0; i < g_dl_n; i++)
+        if (g_dl[i].port == port && !strcmp(g_dl[i].host, host)) {
+            g_dl[i] = g_dl[--g_dl_n];
+            was = 1;
+            break;
+        }
+    pthread_mutex_unlock(&g_dl_mu);
+    return was;
+}
+
 /* Готовит установленный сокет к работе остального кода: снимает O_NONBLOCK (чтение и
  * запись дальше блокирующие, с таймаутом через SO_*TIMEO) и ставит опции. */
 static void sock_ready(int fd, int timeout_s) {
@@ -375,8 +432,16 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
          * про сеть, и лечится сменой узла, а не настройкой роутера. Приставка «steer vless»
          * — прежняя: по ней журнал читают, а соединяется этим путём пока только VLESS. */
         char hb[100];
-        fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
-                host_log(host, hb, sizeof(hb)), port, an, dead);
+        unsigned quiet;
+        if (deadlog_fail(host, port, now_ms(), &quiet)) {
+            if (quiet)
+                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u; "
+                                "с прошлой строки ещё %u раз)\n",
+                        host_log(host, hb, sizeof(hb)), port, an, dead, quiet);
+            else
+                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
+                        host_log(host, hb, sizeof(hb)), port, an, dead);
+        }
         /* Не считаем отказ доказанным, если хотя бы один адрес не проверен,
          * молчит или недостижим по локальному пути. */
         return refused == an ? TR_EREFUSED : TR_ECONNECT;
@@ -385,6 +450,10 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
         char hb[100];
         fprintf(stderr, "steer vless: %s:%u — соединился, пропущено мёртвых адресов: %u из %u\n",
                 host_log(host, hb, sizeof(hb)), port, dead, an);
+    }
+    if (deadlog_ok(host, port)) {
+        char hb[100];
+        fprintf(stderr, "steer vless: %s:%u — снова отвечает\n", host_log(host, hb, sizeof(hb)), port);
     }
     sock_ready(win, timeout_s);
     return win;
