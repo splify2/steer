@@ -701,6 +701,49 @@ static int diag_is_member(const struct spec *sp, size_t i) {
     return 0;
 }
 
+/* МЁРТВЫЙ ЧЛЕН ЖИВОЙ ГРУППЫ — НЕ ОТКАЗ. Выход, который не отвечает, но на который не ссылается
+ * напрямую ни включённое правило, ни апстрим DNS, а только группы, и в каждой из них есть другой
+ * живой член, ничьего трафика не останавливает: группа уже ведёт его через соседа. Прежде отчёт
+ * писал о таком «трафик канала остановлен» с приговором fail, и панель держала красную строку,
+ * хотя всё работало (warp.2 с отвергнутым ключом при живом warp.1, мёртвый узел подписки в группе
+ * из пяти). Теперь это warn с тем, через кого идёт группа. Если хоть одна группа осталась без
+ * живых членов или выход используется и напрямую — прежний fail.
+ * Возвращает 1 и пишет в buf «группа G работает через Y[, …]», если выход прикрыт группами. */
+static int diag_direct_ref(const struct spec *sp, size_t i) {
+    for (size_t r = 0; r < sp->rule_n; r++)
+        if (!sp->rule[r].disabled && sp->rule[r].out == (int)i) return 1;
+    for (size_t u = 0; u < sp->dns.up_n; u++)
+        if (sp->dns.up[u].out == (int)i && spec_dns_up_used(sp, u)) return 1;
+    return 0;
+}
+static int diag_member_covered(const struct spec *sp, size_t i, char *buf, size_t n) {
+    size_t used = 0;
+    int groups = 0;
+    buf[0] = 0;
+    if (diag_direct_ref(sp, i)) return 0;
+    for (size_t g = 0; g < sp->out_n; g++) {
+        const struct group_cfg *gc = out_group(&sp->out[g]);
+        if (!gc) continue;
+        int mine = 0;
+        for (size_t k = 0; k < gc->members_n; k++)
+            if (gc->members[k] == i) mine = 1;
+        if (!mine) continue;
+        if (!gc->alive) return 0;                       /* решения сторожа нет — не знаем */
+        const char *via = NULL;
+        if (gc->cur >= 0 && (size_t)gc->cur < gc->members_n && gc->members[gc->cur] != i &&
+            gc->alive[gc->cur])
+            via = spec_out(sp, gc->members[gc->cur])->name;
+        for (size_t k = 0; !via && k < gc->members_n; k++)
+            if (gc->members[k] != i && gc->alive[k]) via = spec_out(sp, gc->members[k])->name;
+        if (!via) return 0;                             /* в этой группе живых нет — отказ */
+        int w = snprintf(buf + used, n - used, "%sгруппа %.32s работает через %.32s",
+                         groups ? ", " : "", sp->out[g].name, via);
+        if (w > 0 && (size_t)w < n - used) used += (size_t)w;
+        groups++;
+    }
+    return groups > 0;
+}
+
 /* Устройство этого выхода уже проверяется строкой ДРУГОГО выхода — своей строки ему не нужно.
  *
  * splify2 пишет пул v2 группой из именованных обёрток «<пул>.<устройство>» вида interface, а
@@ -1037,7 +1080,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dn
         char path[128];
         snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", sp->out[i].device);
         int present = access(path, R_OK) == 0;
-        char what[160], why[240];
+        char what[256], why[240];
         if (!present) {
             /* Устройства нет — но это ТРИ разных случая, а не один, и раньше все три
              * назывались одинаково: «устройства нет, туннель не поднят» (I-100).
@@ -1140,7 +1183,12 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dn
             struct probe_status pr = { PROBE_NONE, 0, 0, 0, "" };
             if (out_engine_managed(po)) pr = probe_read(po->name);
             if (pr.state == PROBE_LOST) {
-                if (sp->out[i].failed)
+                char cover[112];
+                int covered = diag_member_covered(sp, i, cover, sizeof(cover));
+                if (covered)
+                    snprintf(what, sizeof(what), "выход %.40s: узел перестал отвечать — %s",
+                             sp->out[i].name, cover);
+                else if (sp->out[i].failed)
                     snprintf(what, sizeof(what), "выход %.40s: узел перестал отвечать, трафик "
                              "канала %s", sp->out[i].name,
                              sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
@@ -1155,7 +1203,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dn
                     if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = ' ';
                 snprintf(why, sizeof(why), "%s; выход вернётся сам, когда узел ответит",
                          pr.why[0] ? pr.why : "узел не отвечает");
-                diag("output", "fail", what, why);
+                diag("output", covered ? "warn" : "fail", what, why);
                 continue;
             }
         }
@@ -1173,13 +1221,19 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dn
          * через устройство не идёт вовсе. До этой ветки отчёт говорил «устройство в зоне, NAT
          * есть» — ok на выходе, чей трафик стоит. */
         if (sp->out[i].failed) {
-            snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает, трафик канала %s",
-                     sp->out[i].name, sp->out[i].device,
-                     sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
-                     sp->out[i].on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую");
+            char cover[112];
+            int covered = diag_member_covered(sp, i, cover, sizeof(cover));
+            if (covered)
+                snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает — %s",
+                         sp->out[i].name, sp->out[i].device, cover);
+            else
+                snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает, трафик канала %s",
+                         sp->out[i].name, sp->out[i].device,
+                         sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
+                         sp->out[i].on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую");
             snprintf(why, sizeof(why), "выход вернётся сам, как только устройство ответит; "
                      "проверьте туннель и его сервер");
-            diag("output", "fail", what, why);
+            diag("output", covered ? "warn" : "fail", what, why);
             continue;
         }
         /* Устройство есть, но выключено (operstate down). status отдаёт такому выходу

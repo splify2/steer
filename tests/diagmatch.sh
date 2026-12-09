@@ -533,6 +533,37 @@ GRP
           "$(printf '%s' "$outg" | grep -c '"what":"выход g: ')"
     check "группа: член со своим устройством проверяется" "1" \
           "$(printf '%s' "$outg" | grep -c '"what":"выход g.gd2: ')"
+    # Мёртвый член живой группы — не отказ (2.4.10): на него не ссылается ни правило, ни апстрим
+    # DNS, группа ведёт трафик через живого соседа. Прежде — fail «трафик канала остановлен» и
+    # красная строка в панели при работающей сети. Мертвы все — прежний fail.
+    cat > "$tmp/grpm.json" <<GRPM
+{
+  "version": 2,
+  "outputs": {
+    "direct": { "kind": "direct" },
+    "g":  { "kind": "group", "pick": "order", "members": ["m1", "m2"], "on_fail": "drop" },
+    "m1": { "kind": "interface", "device": "gd1" },
+    "m2": { "kind": "interface", "device": "gd2" }
+  },
+  "lists": { "cf": { "prefixes_file": ["$tmp/cf.lst"] } },
+  "rules": [ { "name": "cf", "to": ["cf"], "out": "g" } ]
+}
+GRPM
+    mkdir -p "$tmp/gstate"
+    printf 'm1 - 0\ng m2\n' > "$tmp/gstate/active"
+    outm="$($DIAG diag --spec "$tmp/grpm.json" --state-dir "$tmp/gstate" 2>/dev/null)"
+    check "группа: мёртвый член при живом соседе — warn с тем, через кого группа" "1" \
+          "$(printf '%s' "$outm" | grep -c '{"id":"output","verdict":"warn","what":"выход m1: gd1 не отвечает — группа g работает через m2"')"
+    printf 'm1 - 0\nm2 - 0\ng -\n' > "$tmp/gstate/active"
+    outm="$($DIAG diag --spec "$tmp/grpm.json" --state-dir "$tmp/gstate" 2>/dev/null)"
+    check "группа: мертвы все — по-прежнему fail" "1" \
+          "$(printf '%s' "$outm" | grep -c '{"id":"output","verdict":"fail","what":"выход m1: gd1 не отвечает, трафик канала остановлен"')"
+    # Член, на которого правило ссылается и напрямую, — fail: его трафик стоит.
+    sed 's/"out": "g" }/"out": "g" }, { "name": "own", "to": ["cf"], "out": "m1" }/' "$tmp/grpm.json" > "$tmp/grpd.json"
+    printf 'm1 - 0\ng m2\n' > "$tmp/gstate/active"
+    outm="$($DIAG diag --spec "$tmp/grpd.json" --state-dir "$tmp/gstate" 2>/dev/null)"
+    check "группа: член и в своём правиле — fail" "1" \
+          "$(printf '%s' "$outm" | grep -c '{"id":"output","verdict":"fail","what":"выход m1: gd1 не отвечает, трафик канала остановлен"')"
     ip link del gd1; ip link del gd2
 else
     echo "diagmatch: dummy-устройств нет — проверка группы из обёрток пропущена"
