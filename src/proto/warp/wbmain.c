@@ -889,6 +889,38 @@ static int opt_interval(const struct wb *w) {
     return w->interval_s > 0 ? w->interval_s : WB_OPT_S;
 }
 
+/* ЗДОРОВЫЙ ТУННЕЛЬ ТОЧКУ НЕ ПЕРЕБИРАЕТ (владелец, 2026-12-09: «зачем он перебирает точки, если
+ * всё работает?»). Раньше раз в interval (10 минут) каждый живой член заново мерил 25 точек входа
+ * разом и почти всегда оставлял свою («unchanged» пять раз подряд): пакеты к Cloudflare и полэкрана
+ * журнала каждые десять минут ради ничего. Теперь раз в interval — только дешёвая проба через сам
+ * туннель (3 эха), а полный замер — если она хуже: потери или задержка выше лучшей замеченной на
+ * этой точке больше чем на допуск; и раз в WB_OPT_FULL_S — на случай, если у Cloudflare появилась
+ * заметно лучшая точка, а нынешняя не стала хуже. Мёртвого члена это не касается: его чинит
+ * сторож (repair), как раньше. После полного замера лучшая задержка учится заново — точка могла
+ * смениться. */
+#define WB_OPT_FULL_S (6 * 3600)
+static int opt_needed(const struct wb *w, struct member *m) {
+    time_t now = time(NULL);
+    if (!m->opt_full_at) m->opt_full_at = now + WB_OPT_FULL_S;
+    int why = 0;
+    struct wb_ping pg = {0};
+    if (now >= m->opt_full_at) why = 1;
+    else if (!wb_ping_dev(m->device, "1.1.1.1", 3, 100, 900, &pg) && pg.got) {
+        if (m->opt_base_rtt <= 0 || pg.rtt < m->opt_base_rtt) m->opt_base_rtt = pg.rtt;
+        if (pg.loss >= 34) why = 2;
+        else if (pg.rtt > m->opt_base_rtt + opt_tol(w)) why = 3;
+    }
+    if (!why) return 0;
+    if (why == 1)
+        LOG("%s: плановая проверка точек WARP (раз в %d ч)\n", m->name, WB_OPT_FULL_S / 3600);
+    else
+        LOG("%s: точка стала хуже (потери %d%%, %d мс при лучших %d мс) — ищу лучшую\n", m->name,
+            pg.loss, pg.rtt, m->opt_base_rtt);
+    m->opt_full_at = now + WB_OPT_FULL_S;
+    m->opt_base_rtt = 0;
+    return 1;
+}
+
 /* Лучше ли точка b текущей a (потери в процентах, задержка в мс) с допуском tol. */
 static int opt_better(int a_loss, int a_rtt, int b_loss, int b_rtt, int tol) {
     if (b_loss > a_loss) return 0;
@@ -2414,7 +2446,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
                 action = WB_REPICK;
                 m->geo_repick_at = mono_s() + WB_LIVE_GEO_S;
             }
-        } else if (m->ok && optimize)
+        } else if (m->ok && optimize && opt_needed(w, m))
             action = WB_REPICK;
     }
     if (m->pin_since)

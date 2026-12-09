@@ -40,6 +40,10 @@ struct member {
     char colo[4], seen[3];
     _Atomic int ok;             /* последний проход: жив */
     int fails;                  /* проходов подряд без жизни */
+    /* Здоровый член точку не перебирает (wbmain.c, opt_needed): полный замер — по ухудшению
+     * относительно лучшей замеченной задержки opt_base_rtt или раз в WB_OPT_FULL_S (opt_full_at). */
+    time_t opt_full_at;
+    int opt_base_rtt;
     struct wb_candidate key_point; /* reuse a proved endpoint during this owner run, without another scan */
     struct wb_shape key_shape;
     int repair_missed;          /* failed repair cycle with transport down (not a geo rejection) */
