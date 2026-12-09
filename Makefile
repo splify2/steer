@@ -1335,4 +1335,6 @@ $(BUILD)/dnsd-recovery: tests/dnsd-recovery.c $(CORE_SRC) $(CORE_HDR)
 .PHONY: dns-burst-servfail-test
 test: dns-burst-servfail-test
 dns-burst-servfail-test: all
-	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'
+	@if unshare -n true 2>/dev/null; then \
+	    unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'; \
+	else echo "dns-burst-servfail-test: нет прав на unshare -n — стенд пропущен"; fi
