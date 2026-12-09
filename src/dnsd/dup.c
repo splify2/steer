@@ -1706,6 +1706,7 @@ static int udp_open(struct dup *up) {
     if (!up->srv_ok) return -1;
     int fd = socket(up->srv.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
+    dnsd_rcvbuf(fd);                        /* ответы пачкой — как у сокета клиентов (proxy.c) */
     if (steer_sock_mark(fd, up->cfg.mark) != 0) {
         close(fd);
         return -1;

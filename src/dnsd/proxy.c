@@ -521,6 +521,93 @@ int table_pipe_release(void) {
     return 0;
 }
 
+/* БУФЕР ПРИЁМА СОКЕТОВ. Без него сокет получает net.core.rmem_default — 208 КБ, а ядро считает
+ * в буфере не байты датаграммы, а память её буфера (truesize): на роутере это килобайты на
+ * вопрос в 40-60 байт, и в очередь помещалось около 30 вопросов. Телефон, открывая приложение,
+ * шлёт A, AAAA и HTTPS на десятки имён разом; всё, что сверх очереди, ядро отбрасывало молча
+ * (RcvbufErrors), резолвер вопроса не видел, а клиент ждал свой таймаут 1-5 с. Замер на
+ * роутере: 60 вопросов разом — 31 потерян; при 1 МБ — ни одного. SO_RCVBUFFORCE обходит
+ * потолок rmem_max (резолвер — root); без CAP_NET_ADMIN — обычный SO_RCVBUF до потолка.
+ * Память буфера ядро берёт по мере наполнения очереди, а не сразу. */
+void dnsd_rcvbuf(int fd) {
+    int v = DNSD_RCVBUF;
+    if (fd < 0) return;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &v, sizeof(v)) == 0) return;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
+}
+
+/* Секция вопроса клиента — в ожидание, чтобы при отказе ответить SERVFAIL (pending_fail). */
+static void pending_keep_question(struct pending *p, const uint8_t *buf, size_t n, size_t qend) {
+    p->qlen = 0;
+    if (qend <= 12 || qend > n || qend - 12 > DNSD_QKEEP) return;
+    memcpy(p->q, buf + 12, qend - 12);
+    p->qlen = (uint16_t)(qend - 12);
+    p->qrd = (uint8_t)(buf[2] & 0x79);            /* код операции и RD — как в вопросе */
+}
+
+/* Имя из сохранённой секции вопроса — для журнала. */
+static void pending_qname(const struct pending *p, char *out, size_t cap) {
+    size_t i = 0, o = 0;
+    out[0] = 0;
+    while (i < p->qlen && p->q[i]) {
+        unsigned l = p->q[i++];
+        if (l > 63 || i + l > p->qlen) break;
+        if (o && o + 1 < cap) out[o++] = '.';
+        for (unsigned k = 0; k < l && o + 1 < cap; k++) {
+            unsigned char c = p->q[i + k];
+            out[o++] = (c > 32 && c < 127) ? (char)c : '?';
+        }
+        i += l;
+    }
+    out[o] = 0;
+    if (!o && cap > 1) { out[0] = '.'; out[1] = 0; }
+}
+
+/* ОТКАЗ ВМЕСТО ТИШИНЫ. Ожидание, на которое сверху не пришёл ответ за PENDING_TTL_SEC, или
+ * вытесненное долей клиента, прежде снималось молча: клиент узнавал об этом только по своему
+ * таймауту и до него не спрашивал снова, а страница стояла. SERVFAIL — честный ответ «сейчас не
+ * вышло»: резолвер клиента сразу пробует ещё раз или другой сервер и не кэширует отказ дольше пары
+ * секунд. Только для UDP: клиенту TCP закрытое соединение и так отказ (tcp_reap), а тихому
+ * (ответ уже ушёл из быстрого пути) второй ответ не нужен. Ответ сверху, если придёт позже, слот
+ * уже не найдёт (поколение и отпечаток) — двух ответов клиент не получит.
+ * Счёт и последнее имя — для строки журнала раз в минуту (pending_fail_report): какое имя и
+ * каким путём не дождалось ответа, — без этого «клиент держит 128 вопросов» не объяснить. */
+static unsigned long g_fail_timeout, g_fail_evict;
+static char g_fail_name[MAX_HOSTNAME];
+static const char *g_fail_path = "";
+static void pending_fail(struct pending *p, int evicted) {
+    if (!p->in_use || !p->qlen || p->quiet || p->tcp_up >= 0 || p->sconn >= 0) return;
+    uint8_t out[12 + DNSD_QKEEP];
+    out[0] = (uint8_t)(p->cli_id >> 8);
+    out[1] = (uint8_t)(p->cli_id & 0xff);
+    out[2] = (uint8_t)(0x80 | p->qrd);            /* QR */
+    out[3] = 0x80 | 0x02;                         /* RA, RCODE 2 — SERVFAIL */
+    out[4] = 0; out[5] = 1;                       /* один вопрос */
+    memset(out + 6, 0, 6);
+    memcpy(out + 12, p->q, p->qlen);
+    /* Вытеснение случается и посреди вопроса по TCP (pending_alloc из dns_query): ответ ожиданию
+     * UDP не должен уйти в чужое соединение TCP. */
+    struct tcpc *cur = g_tcp_cur;
+    g_tcp_cur = NULL;
+    reply_client(out, 12 + (size_t)p->qlen, &p->client, p->client_len, &p->local, p->have_local);
+    g_tcp_cur = cur;
+    if (evicted) g_fail_evict++; else g_fail_timeout++;
+    pending_qname(p, g_fail_name, sizeof(g_fail_name));
+    g_fail_path = p->sec ? (p->oth ? "сервер dns.other" : "апстрим канала")
+                         : "прежний путь (DNS роутера)";
+}
+
+static void pending_fail_report(time_t now) {
+    static time_t said;
+    if (!g_fail_timeout && !g_fail_evict) return;
+    if (now - said < 60) return;
+    said = now;
+    fprintf(stderr, "steer dnsd: за минуту без ответа сверху %lu вопрос(ов), вытеснено долей "
+                    "клиента %lu — клиентам ушёл SERVFAIL; последнее: %s через %s\n",
+            g_fail_timeout, g_fail_evict, g_fail_name, g_fail_path);
+    g_fail_timeout = g_fail_evict = 0;
+}
+
 /* Снятие протухших ожиданий. Вызывается из секундного тика цикла событий, а не
  * на каждом запросе: полный проход по таблице (256 записей по ~160 байт — это
  * ~40 КБ, весь L1 роутерного ядра) на каждый пакет вымывал из кеша и индекс
@@ -530,8 +617,10 @@ int table_pipe_release(void) {
 static int pending_reap(time_t now) {
     int live = 0;
     for (int i = 0; i < MAX_PENDING; i++) {
-        if (g_pending[i].in_use && g_pending[i].expire < now)
+        if (g_pending[i].in_use && g_pending[i].expire < now) {
+            pending_fail(&g_pending[i], 0);
             pending_drop(&g_pending[i]);  /* сокета за слотом больше нет — закрывать нечего */
+        }
         live |= g_pending[i].in_use;
     }
     return live;
@@ -593,6 +682,7 @@ struct pending *pending_alloc(const struct sockaddr_storage *from) {
                                 "таблицы ожиданий из %d): новый вытесняет его же самый давний\n",
                         who, PENDING_PER_CLIENT, MAX_PENDING);
             }
+            pending_fail(own_old, 1);
             pending_drop(own_old);
             own_old->ckey = key;
             return own_old;
@@ -623,6 +713,7 @@ static void pending_arm(struct pending *p, const struct sockaddr_storage *from, 
                         int quiet) {
     pending_take(p);
     g_live = 1;
+    p->qlen = 0;
     p->tcp_up = -1;
     p->sec = 0;
     p->sconn = -1;
@@ -974,6 +1065,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
          * сервер для них не ответил — спросить прежним путём (sec_done, other_fallback), чтобы
          * сайты не пропадали вместе с сервером. */
         pending_arm(p, &from, fromlen, &local, have_local, hit, sets, quiet);
+        pending_keep_question(p, buf, (size_t)n, qend);
         p->oth = (uint8_t)oth;
         p->qfp = (qend > 12 && qend <= (size_t)n) ? question_fp(buf, qend) : 0;
         p->qsec_end = (uint16_t)((p->qfp) ? qend : 0);
@@ -1065,6 +1157,7 @@ static void forward_old(struct pending *p, uint8_t *buf, size_t n, size_t qend,
 
     pending_take(p);
     g_live = 1;
+    pending_keep_question(p, buf, (size_t)n, qend);
     p->tcp_up = tcpu;
     p->sec = 0;
     p->sconn = -1;
@@ -2333,6 +2426,7 @@ int run_proxy(int listen_port, int upstream_port) {
     }
     /* IPv4 PKTINFO нужен и на сокете двойного стека. */
     setsockopt(g_listen_fd, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
+    dnsd_rcvbuf(g_listen_fd);
     /* Неблокирующий: цикл событий дочитывает очередь датаграмм до EAGAIN, и
      * готовность от epoll перестаёт быть обещанием, что recvmsg не повиснет. */
     fcntl(g_listen_fd, F_SETFL, O_NONBLOCK);
@@ -2366,6 +2460,7 @@ int run_proxy(int listen_port, int upstream_port) {
      * гарантирует, что recv не заблокируется, а блокировка стоит всего цикла. */
     g_up_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (g_up_fd < 0) { perror("upstream socket"); return 1; }
+    dnsd_rcvbuf(g_up_fd);
     struct sockaddr_in up = {0};
     up.sin_family = AF_INET;
     g_up_port = upstream_port;
@@ -2402,6 +2497,7 @@ int run_proxy(int listen_port, int upstream_port) {
             if (fd < 0) continue;
             struct sockaddr_in any = { .sin_family = AF_INET };
             if (bind(fd, (struct sockaddr *)&any, sizeof(any)) != 0) { close(fd); continue; }
+            dnsd_rcvbuf(fd);
             if (STEER_SELF_MARK) {
                 unsigned mk = STEER_SELF_MARK;
                 setsockopt(fd, SOL_SOCKET, SO_MARK, &mk, sizeof(mk));
@@ -2422,6 +2518,7 @@ int run_proxy(int listen_port, int upstream_port) {
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
             struct sockaddr_in6 any6 = { .sin6_family = AF_INET6 };
             if (bind(fd, (struct sockaddr *)&any6, sizeof(any6)) != 0) { close(fd); break; }
+            dnsd_rcvbuf(fd);
             int k = g_up_pool6_n++;
             if (STEER_SELF_MARK) {
                 unsigned mk = STEER_SELF_MARK;
@@ -2489,6 +2586,7 @@ int run_proxy(int listen_port, int upstream_port) {
         if (now != last_reap) {
             /* Секундный тик: снять протухшие ожидания (см. pending_reap). */
             g_live = pending_reap(now) | tcp_reap(now);
+            pending_fail_report(now);
             last_reap = now;
         }
         if (g_fakeip_dirty) {

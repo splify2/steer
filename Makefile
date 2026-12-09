@@ -1329,3 +1329,10 @@ $(BUILD)/dnsd-recovery: tests/dnsd-recovery.c $(CORE_SRC) $(CORE_HDR)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -o $@ tests/dnsd-recovery.c $(filter-out src/daemon/main.c,$(CORE_SRC)) \
 	    -Wl,--wrap=loop_child,--wrap=open_memstream -ffunction-sections -fdata-sections -Wl,--gc-sections
+
+# Пачка вопросов не теряется в очереди сокета резолвера, а вопрос к молчащему серверу кончается
+# SERVFAIL с записью в журнале (2.4.10). Своё сетевое пространство: unshare -n.
+.PHONY: dns-burst-servfail-test
+test: dns-burst-servfail-test
+dns-burst-servfail-test: all
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'
