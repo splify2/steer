@@ -1498,17 +1498,6 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
     return 0;
 }
 
-/* Есть ли среди выбора группы (сама она или вложенные по цепочке) pick: balance. */
-static int reaches_balance(const struct spec *s, const struct output *o, int depth) {
-    const struct group_cfg *g = out_group(o);
-    if (!g || (size_t)depth > s->out_n) return 0;      /* группы без кругов вкладываются не глубже, чем их всего */
-    if (g->pick == PICK_BALANCE) return 1;
-    for (size_t k = 0; k < g->members_n; k++)
-        if (spec_is_named(g->members[k]) && reaches_balance(s, &s->out[g->members[k]], depth + 1))
-            return 1;
-    return 0;
-}
-
 /* ---- dns ---------------------------------------------------------------------------------- */
 
 /* Список адресов IP (`ips`, `bootstrap`): не больше MAX_DNS_IPS, каждый — адрес IPv4 или IPv6. */
@@ -2122,9 +2111,11 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
                             rn, out_kind_name(o), kind_of(o)->lan_only);
         /* balance у правил на сам телефон: разметка там — на хуке output в цепочке type route, и
          * перемаршрутизация после метки члена из перехода по карте на телефоне не проверена. Пока —
-         * честный отказ. */
-        for (size_t i = 0; i < refs_n; i++)
-            if (x->cl[refs[i]].local && reaches_balance(s, o, 0)) {
+         * честный отказ. group_seal запрещает balance внутри группы с другим
+         * pick, поэтому достаточно проверить сам выход. */
+        const struct group_cfg *g = out_group(o);
+        for (size_t i = 0; g && g->pick == PICK_BALANCE && i < refs_n; i++)
+            if (x->cl[refs[i]].local) {
                 unsup(x, outn, "spec.unsup_balance_phone", "правило %s: pick: balance для трафика самого телефона (uid, self)", rn);
                 break;
             }

@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 
 #include "spec.h"
+#include "check.h"
 #include "groups.h"
 #include "generate.h"
 #include "nftdump.h"
@@ -634,6 +635,44 @@ static int els_with(const struct nft_set *s, const char *needle) {
     return n;
 }
 
+/* У каждой группы общие подгруппы с соседней: выходов 43, путей к
+ * двум устройствам — сотни миллионов. Обходим выходы по одному разу. */
+static int nested_groups(void *arg) {
+    char spec[3600];
+    int n = snprintf(spec, sizeof(spec),
+                     "version: 2\noutputs:\n"
+                     "  g0: {kind: interface, device: wg0}\n"
+                     "  g1: {kind: interface, device: wg1}\n"
+                     "  up: {kind: interface, device: wg2}\n");
+    for (int i = 2; i <= 41; i++)
+        n += snprintf(spec + n, sizeof(spec) - n,
+                      "  g%d: {kind: group, members: [g%d, g%d]}\n", i, i-2, i-1);
+    snprintf(spec + n, sizeof(spec) - n,
+             "%srules: [{name: all, to: all, out: g41%s}]\n",
+             plat()->local_channels ? "clients: {me: {self: true}}\n" : "",
+             plat()->local_channels ? ", for: me" : "");
+    if (load(spec)) return -1;
+    if (arg) {
+        struct output *up = out_by_name(&g_spec, "up");
+        up->kind = &kind_plugin_device;
+        strcpy(up->over, "g41");
+        struct err e = {0};
+        if (spec_check_outputs(&g_spec, "over", NULL, &e)) return -1;
+        strcpy(up->device, "wg1");
+        return spec_check_outputs(&g_spec, "over", NULL, &e) != -1;
+    }
+    struct nft_rs rs;
+    if (build(&rs)) return -1;
+    struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
+    char chain[32];
+    group_bal_chain(oname("g41"), chain, sizeof(chain));
+    const struct nft_rule *guard = ir_rule_find(ir_chain_find(t, "postrouting_guard"), "steer-guard:g41");
+    int ok = ir_rule_count(ir_chain_find(t, chain), NULL) == 4 &&
+             ir_rule_has(guard, "wg0") && ir_rule_has(guard, "wg1");
+    nft_rs_free(&rs);
+    return ok ? 0 : -1;
+}
+
 static void t_balance(void) {
     printf("\n-- balance: карта numgen, метка соединения, вложенность --\n");
     put("bal.lst", "203.0.113.0/24\n");
@@ -883,6 +922,10 @@ int main(void) {
     put("d.lst", "example.com\n");
     if (!plat()->local_channels) t_nft_probe();
     t_counters();
+    check("общие подгруппы: восстановление меток и все устройства", 1,
+          memcap_run(nested_groups, NULL, 32, 3) >= 0);
+    check("общие подгруппы: подложка и петля через её устройство", 1,
+          memcap_run(nested_groups, &g_spec, 32, 3) >= 0);
     t_tree();
     t_router_basic();
     if (!plat()->local_channels) {

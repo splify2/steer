@@ -114,18 +114,21 @@ static int via_idx(const struct spec *sp, const struct output *o) { return (int)
  * устройством — его собственное (out_members). */
 /* Устройства выхода: у группы — листья всех членов, вниз по вложенным группам (любое из них может
  * оказаться выбранным); список растёт по числу устройств, и большой пул проверяется
- * целиком. Вложенность ограничена
- * числом выходов: группы без кругов вкладываются не глубже, чем их всего. leaves = 0 — только
+ * целиком. Общие подгруппы обходим по разу, иначе число путей к одному устройству
+ * может расти экспоненциально. seen = NULL — только
  * члены без групп: так смотрит проверка дубликатов, где вложенная группа с общими листьями
  * законна (bal из res и wg1, а рядом запасной wg0). */
 struct devlist { const char **v; size_t n, cap; };
-static int devs_of(const struct spec *sp, const struct output *o, struct devlist *d, int leaves,
-                   size_t depth) {
+static int devs_of(const struct spec *sp, const struct output *o, struct devlist *d, int *seen) {
     size_t mn = out_members_n(sp, o);
     for (size_t i = 0; i < mn; i++) {
         const struct output *m = out_member(sp, o, i);
         if (m != o && out_group(m)) {
-            if (leaves && depth < sp->out_n && devs_of(sp, m, d, leaves, depth + 1) != 0) return -1;
+            if (!seen) continue;
+            size_t k = spec_out_idx(sp, m);
+            if (k >= sp->out_n || seen[k]) continue;
+            seen[k] = 1;
+            if (devs_of(sp, m, d, seen) != 0) return -1;
             continue;
         }
         if (d->n == d->cap) {
@@ -139,9 +142,10 @@ static int devs_of(const struct spec *sp, const struct output *o, struct devlist
     }
     return 0;
 }
-static int via_devs(const struct spec *sp, const struct output *o, struct devlist *d) {
+static int via_devs(const struct spec *sp, const struct output *o, struct devlist *d, int *seen) {
     d->n = 0;
-    return devs_of(sp, o, d, 1, 0);
+    memset(seen, 0, sp->out_n * sizeof(*seen));
+    return devs_of(sp, o, d, seen);
 }
 
 /* Выход, которому принадлежит устройство пула, — тот же ответ, что device_owner в failover.c
@@ -222,6 +226,9 @@ static int over_check_run(const struct spec *sp, const char *w, int *bad, struct
         int top = 0;
         stack[top++] = via_idx(sp, v);
         seen[via_idx(sp, v)] = 1;
+        /* Проверка цепочки завершена, on_path свободен для обхода групп. */
+        if (via_devs(sp, o, &od, on_path) != 0)
+            return err_set(e, "%s", "недостаточно памяти для проверки спеки");
         while (top) {
             const struct output *t = &sp->out[stack[--top]];
             if (t == o) {
@@ -229,7 +236,7 @@ static int over_check_run(const struct spec *sp, const char *w, int *bad, struct
                          "пула — туннель однажды пошёл бы внутрь себя", o->name, w);
                 goto out;
             }
-            if (via_devs(sp, t, &td) != 0 || via_devs(sp, o, &od) != 0) {
+            if (via_devs(sp, t, &td, on_path) != 0) {
                 rc = err_set(e, "%s", "недостаточно памяти для проверки спеки");
                 goto out;
             }
@@ -287,7 +294,7 @@ int spec_check_outputs(const struct spec *sp, const char *over_word, int *bad, s
         if (bad) *bad = (int)i;
 
         dv.n = 0;
-        if (devs_of(sp, o, &dv, 0, 0) != 0) {
+        if (devs_of(sp, o, &dv, NULL) != 0) {
             free(dv.v);
             return err_set(e, "%s", "недостаточно памяти для проверки спеки");
         }

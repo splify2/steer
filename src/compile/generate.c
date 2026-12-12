@@ -1544,11 +1544,14 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
 struct guard_list { const char **v; size_t n, cap; int oom; };
 
 static void guard_devs(const struct spec *sp, const struct output *o, struct guard_list *d,
-                       size_t depth) {
-    if (depth > sp->out_n) return;      /* группы без кругов вкладываются не глубже, чем их всего */
+                       unsigned char *seen) {
+    if (d->oom) return;
     if (out_group(o)) {
+        size_t i = spec_out_idx(sp, o);
+        if (i >= sp->out_n || seen[i]) return;
+        seen[i] = 1;
         size_t mn = out_members_n(sp, o);
-        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, depth + 1);
+        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, seen);
         return;
     }
     if (!o->device[0]) return;
@@ -1583,8 +1586,9 @@ static void guard_use(const struct spec *sp, const struct output *o, unsigned ch
 static int has_tcp_redir(const struct spec *sp);
 
 static void build_guard(struct nft_table *t, const struct spec *sp, const struct groups *gr) {
-    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 1);
+    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 2);
     if (!used) { t->rs->oom = 1; return; }
+    unsigned char *seen = used + sp->out_n;
     struct guard_list dl = {0};
     for (size_t i = 0; i < gr->n; i++) guard_use(sp, out_by_name(sp, gr->g[i].out), used, 0);
     for (size_t i = 0; i < sp->out_n; i++)
@@ -1605,7 +1609,8 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
         const struct output *o = &sp->out[i];
         if (!used[i] || !out_has_device(o) || !o->mark || !o->table) continue;
         dl.n = 0;
-        guard_devs(sp, o, &dl, 0);
+        if (out_group(o)) memset(seen, 0, sp->out_n);
+        guard_devs(sp, o, &dl, seen);
         if (dl.oom) { t->rs->oom = 1; break; }
         const char *const *devs = dl.v;
         size_t nd = dl.n;
