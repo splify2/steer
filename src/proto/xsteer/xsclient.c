@@ -122,6 +122,7 @@ struct path_job {
     struct xp_report report;
     struct xp_quality quality;
     int conn_id, back;
+    unsigned round;
     long long generation;
     struct xs_session *next;
     _Atomic int done;
@@ -133,7 +134,7 @@ struct path_state {
     struct xp_list list;
     struct xp_report report;
     struct xp_cap remote;
-    uint32_t seq, reply, shelf;
+    uint32_t seq, reply, shelf, round;
     long long sent, retry, log_after;
     struct path_job *job;
     struct xs_session *active;
@@ -153,8 +154,9 @@ static unsigned alternatives(struct path_job *j, struct xp_path paths[3]) {
     struct xp_path alt=j->home;
     alt.transport=(uint8_t)(3-alt.transport);
     if (!same_path(&alt,&j->current)) paths[count++]=alt;
-    if (j->list.end<=(uint64_t)time(NULL)) return count;
-    for (unsigned i=0;i<j->list.count && count<3;i++) {
+    uint64_t now=(uint64_t)time(NULL);
+    if (j->list.end<=now || j->list.start>now) return count;
+    for (unsigned i=0;i<j->list.count;i++) {
         struct xp_node *n=&j->list.node[i];
         for (unsigned k=i+1;k<j->list.count;k++) {
             if (rank_node(&j->list.node[k])>rank_node(n)) {
@@ -163,14 +165,22 @@ static unsigned alternatives(struct path_job *j, struct xp_path paths[3]) {
                 j->list.node[k]=tmp;
             }
         }
-        if (n->load==100 || (n->addr.s_addr==j->home.addr.s_addr && n->port==j->home.port)) continue;
-        for (int k=0;k<2 && count<3;k++) {
-            struct xp_path p={.addr=n->addr,.port=n->port,
-                .transport=(uint8_t)(k?3-j->home.transport:j->home.transport)};
+    }
+    /* Сначала разные входы, затем второй транспорт того же входа.
+     * В следующем раунде даём шанс и дальним записям каталога. */
+    struct xp_path pool[XP_NODES*2];
+    unsigned total=0;
+    for (int k=0;k<2;k++) {
+        for (unsigned i=0;i<j->list.count;i++) {
+            const struct xp_node *n=&j->list.node[i];
+            if (n->load==100 || (n->addr.s_addr==j->home.addr.s_addr && n->port==j->home.port)) continue;
+            uint8_t first=(n->modes&j->home.transport)?j->home.transport:(uint8_t)(3-j->home.transport);
+            struct xp_path p={.addr=n->addr,.port=n->port,.transport=k?(uint8_t)(3-first):first};
             memcpy(p.key,n->key,32);
-            if ((n->modes&p.transport) && !same_path(&p,&j->current)) paths[count++]=p;
+            if ((n->modes&p.transport) && !same_path(&p,&j->current)) pool[total++]=p;
         }
     }
+    for (unsigned i=0;i<total && count<3;i++) paths[count++]=pool[(j->round+i)%total];
     return count;
 }
 static void *path_search(void *arg) {
@@ -1555,7 +1565,7 @@ static void path_start(struct spoke *s) {
 
 static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long now) {
     struct path_state *p=&s->path;
-    if (n<XS_CHANNEL_HDR+XP_SIZE || n>XS_CHANNEL_HDR+XP_SIZE+XP_MAX) return -1;
+    if (n<XS_CHANNEL_HDR+XP_SIZE || n>XS_CHANNEL_HDR+XP_SIZE+XP_UPDATE_MAX) return -1;
     uint32_t id;
     memcpy(&id,ct+4,4);
     id=ntohl(id);
@@ -1565,7 +1575,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     p->reply=id;
     if (n>XS_CHANNEL_HDR+XP_SIZE) {
         struct xp_list next;
-        if (!xp_verify(&next,ct+XS_CHANNEL_HDR+XP_SIZE,n-XS_CHANNEL_HDR-XP_SIZE,
+        if (!xp_update(&next,ct+XS_CHANNEL_HDR+XP_SIZE,n-XS_CHANNEL_HDR-XP_SIZE,
                        &s->conf->trust,(uint64_t)time(NULL)) && next.start>=p->list.start) p->list=next;
     }
     p->remote=peer.cap;
@@ -1600,6 +1610,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     j->report=*r;
     j->conn_id=s->conn_id;
     j->generation=s->handshake_at;
+    if (!back && p->list.count) j->round=p->round++;
     j->back=back;
     pthread_t th;
     if (pthread_create(&th,NULL,path_search,j)) { free(j); path_busy=0; }
@@ -1610,7 +1621,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
 static int path_switch(struct spoke *s) {
     struct path_state *p=&s->path;
     struct path_job *j=p->job;
-    if (!j || !j->done) return 0;
+    if (!j || !j->done || xs_stream_busy(s->st)) return 0;
     p->job=NULL;
     if (!j->next) { free(j); return 0; }
     if (s->up && j->generation==s->handshake_at && s->channel.mode==XS_PATH && same_path(&j->current,&p->current)) {
@@ -1625,6 +1636,7 @@ static int path_switch(struct spoke *s) {
         }
         p->active=j->next;
         p->current=j->best;
+        p->round=0;
         s->st=&j->next->stream;
         s->channel=j->next->channel;
         s->quic=j->best.transport==2;

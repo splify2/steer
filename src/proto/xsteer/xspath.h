@@ -5,7 +5,7 @@
 
 enum { XP_UNKNOWN, XP_SHELF, XP_CONGESTION, XP_ENDPOINT };
 enum { XP_REPORT = 7, XP_REPLY, XP_PROBE, XP_BURST, XP_DONE, XP_RELAY, XP_READY };
-enum { XP_SIZE = 72, XP_NODES = 8, XP_MAX = 84 + 48 * XP_NODES };
+enum { XP_SIZE = 72, XP_NODES = 8, XP_MAX = 84 + 48 * XP_NODES, XP_UPDATE_MAX = 6 + XP_MAX + 8 * XP_NODES };
 
 struct xp_node {
     uint8_t key[32], modes, load;
@@ -49,6 +49,7 @@ void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t 
                 uint64_t received, struct xp_stats stats);
 void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now);
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);
+int xp_update(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c);
 int xp_better(struct xp_quality q, struct xp_quality base, int home, uint32_t shelf);
 void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap remote);

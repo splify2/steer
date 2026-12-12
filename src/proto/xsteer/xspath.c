@@ -183,6 +183,28 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
     *out=l;
     return 0;
 }
+/* Оператор подписал адреса и права. Хаб дополняет их свежими оценками
+ * межнодового плеча только для сортировки кандидатов. Индексы в исходном
+ * каталоге сохраняются даже при локальном отзыве одного из ключей. */
+int xp_update(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now) {
+    if (n<6 || memcmp(b,"XSQ2",4)) return xp_verify(out,b,n,t,now);
+    size_t size=((size_t)b[4]<<8)+b[5];
+    b+=6;
+    if (size>n-6 || xp_verify(out,b,size,t,now) || n-6-size!=(size-84)/48*8) return -1;
+    const uint8_t *rates=b+size;
+    for (size_t i=0;i<(size-84)/48;i++) {
+        uint32_t rate=get32(rates+i*8), rtt=get32(rates+i*8+4);
+        if (!rate || !rtt) continue;
+        for (unsigned j=0;j<out->count;j++) {
+            struct xp_node *v=&out->node[j];
+            if (memcmp(b+20+i*48,v->key,32)) continue;
+            v->rate=v->rate?min32(v->rate,rate):rate;
+            v->rtt=max32(v->rtt,rtt);
+        }
+    }
+    return 0;
+}
+
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c) {
     if (!*c->service_dir) return 0;
     char path[560];

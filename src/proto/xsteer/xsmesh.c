@@ -243,6 +243,10 @@ static struct xp_quality link_quality(const uint8_t *key, int incoming, const st
         if (p->at[0]+p->at[1]<slot->at[0]+slot->at[1]) slot=p;
     }
     if (memcmp(slot->key,key,32)) {
+        if (!value) {
+            pthread_mutex_unlock(&links_lock);
+            return (struct xp_quality){0};
+        }
         memset(slot,0,sizeof(*slot));
         memcpy(slot->key,key,32);
     }
@@ -373,11 +377,31 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     r.cap.limit=c->link_kbps;
     xp_capacity(&r.cap,(unsigned)(s->peer*XS_CONNS_MAX+s->conn_id),m->outgoing,now);
     m->local=r.cap;
+    /* Обе стороны видят потери. В ответе передаём только свои,
+     * чтобы сведения о старом повторе не ходили по кругу. */
+    uint32_t loss=r.loss;
+    if (r.loss<peer->loss) r.loss=peer->loss;
     xp_classify(&m->detector,&r,peer->cap);
-    uint8_t msg[XP_SIZE+XP_MAX];
+    r.loss=loss;
+    uint8_t msg[XP_SIZE+XP_UPDATE_MAX];
     xp_encode(msg,&r);
     struct xp_list l;
-    size_t n=id%15==1?xp_load(&l,msg+XP_SIZE,c):0;
+    uint8_t *b=msg+XP_SIZE;
+    size_t n=id%15==1?xp_load(&l,b+6,c):0;
+    if (n) {
+        memcpy(b,"XSQ2",4);
+        b[4]=(uint8_t)(n>>8);
+        b[5]=(uint8_t)n;
+        size_t count=(n-84)/48;
+        for (size_t i=0;i<count;i++) {
+            const uint8_t *key=b+6+20+i*48;
+            struct xp_quality q=link_quality(key,0,NULL);
+            if (!q.rate) q=link_quality(key,1,NULL);
+            uint32_t quality[2]={htonl(q.rate),htonl(q.rtt)};
+            memcpy(b+6+n+i*8,quality,8);
+        }
+        n+=6+count*8;
+    }
     if (xs_session_send(s,XP_REPLY,id,msg,n+XP_SIZE)) s->stream.dead=1;
 }
 

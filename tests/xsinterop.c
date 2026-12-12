@@ -32,7 +32,8 @@ int main(int argc, char **argv) {
     }
     int change=argc>5 && !strcmp(argv[5],"switch");
     int meter=change || (argc>5 && !strcmp(argv[5],"meter"));
-    int probe=argc>5 && !strcmp(argv[5],"probe");
+    int mesh=argc>5 && !strcmp(argv[5],"mesh");
+    int probe=mesh || (argc>5 && !strcmp(argv[5],"probe"));
     int relay=argc>5 && !strcmp(argv[5],"relay");
     if (probe && !hub) {
         struct xp_dial dial={.conf=&c,.sec=&sec};
@@ -81,6 +82,12 @@ int main(int argc, char **argv) {
         REQUIRE(hub && !xs_session_start(&s,fd,&c,&sec,1,XS_LINK,0));
         int inner=xp_serve(&s,&c,&sec,0);
         REQUIRE(inner>=0);
+        if (mesh) {
+            REQUIRE(s.channel.mode==XS_MESH && !inner);
+            putchar('{');
+            xp_links(stdout,0);
+            puts("}");
+        }
         if (!inner) goto done;
         xs_session_stop(&s);
         REQUIRE(!xs_session_start(&s,fd,&c,&sec,1,XS_TUN,0));
