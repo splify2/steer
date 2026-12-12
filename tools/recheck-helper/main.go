@@ -245,6 +245,27 @@ func events() func(any) {
 	f := os.NewFile(uintptr(n), "events")
 	return func(v any) { b, _ := json.Marshal(v); _, _ = f.Write(append(b, '\n')) }
 }
+
+// Даже пустой стек OpenSSL у ReCheck означает неудачную пробу. Оставляем
+// первый пример на каждой стадии, затем один в десять минут. Ошибки
+// сокета и TLS, а также незнакомый формат пропускаем целиком.
+var quietProbe = regexp.MustCompile(`^event=probe-io stage=([0-9]{1,2}) errno=(0|11) openssl=0 reason=none( |$)`)
+
+type probeLog map[string]time.Time
+
+func (last probeLog) allow(line string, now time.Time) bool {
+	m := quietProbe.FindStringSubmatch(line)
+	if m == nil {
+		return true
+	}
+	key := m[1] + "/" + m[2]
+	if prev, ok := last[key]; ok && now.Sub(prev) < 10*time.Minute {
+		return false
+	}
+	last[key] = now
+	return true
+}
+
 func run(c config, acct string) error {
 	// Require exclusive installation, not merely an idle standalone PID (procd could respawn it).
 	if _, e := os.Stat("/etc/init.d/recheck"); !os.IsNotExist(e) {
@@ -318,15 +339,19 @@ func run(c config, acct string) error {
 	lines := make(chan string, 8)
 	go func() {
 		defer close(lines)
+		last := make(probeLog)
 		s := bufio.NewScanner(reader)
 		for s.Scan() {
 			line := s.Text()
 			// Timestamp the event on receipt, before forwarding stdout. The
 			// engine's ms field is monotonic, not a Unix timestamp.
-			if ev, ok := parseEvent(line, time.Now().Unix()); ok {
+			now := time.Now()
+			if ev, ok := parseEvent(line, now.Unix()); ok {
 				ui.remember(ev)
 			}
-			fmt.Println(line)
+			if last.allow(line, now) {
+				fmt.Println(line)
+			}
 			if strings.HasPrefix(line, "event=ready ") || strings.HasPrefix(line, "event=path-") {
 				lines <- line
 			}
