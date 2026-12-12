@@ -64,10 +64,17 @@ static int nested;
 int __real_spec_check_outputs(const struct spec *, const char *, int *, struct err *);
 int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad, struct err *e) {
     if (nested) {
+        int v = nested;
         nested = 0;
         struct spec inner = {0};
         char path[512];
         snprintf(path, sizeof(path), "%s/spec.json", g_tmp);
+        if (v == 2) {
+            FILE *f = fopen(path, "w");
+            if (!f) exit(2);
+            fputs("version: 2\n", f);
+            fclose(f);
+        }
         int rc = load_spec(path, &inner, e);
         spec_release(&inner);
         if (rc) return -1;
@@ -881,6 +888,10 @@ int main(void) {
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
     check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
+    nested = 2;
+    check("второй разбор v2 сохраняет отложенный отказ первого", 1,
+          load("version: 2\nlists: {a: {domains: [a.example]}}\n") == -1 &&
+          !strcmp(g_code, "spec.unsup_inline_list") && !nested);
     t_reserved_device();
     t_rules();
     t_groups();
