@@ -92,10 +92,12 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
  * теперь чтение само не ждёт, и спрашивать незачем: один вызов вместо двух на каждое чтение у узла. */
 int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
     *got = 0;
-    ssize_t r = recv(fd, d, cap, MSG_DONTWAIT);
+    /* С EPOLLET нового события после прерванного чтения может уже не быть. */
+    ssize_t r;
+    do r = recv(fd, d, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
     if (r > 0) { *got = (size_t)r; return 0; }
     if (r == 0) return TR_ECLOSED;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
     return TR_EIO;
 }
 

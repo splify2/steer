@@ -685,7 +685,7 @@ $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h
 $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transport.h src/proto/transport/trpath.h \
                   src/proto/tls/h2.h $(WSMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -Wl,--wrap=recv -lpthread
 
 # Чтение потока TLS не ждёт и не спрашивает poll (tls13.c, rbuf_fill). Стенд линкует настоящий tls13.c,
 # а не заглушку, как прочие транспортные стенды; криптографию он не зовёт — служебные записи пропускаются без

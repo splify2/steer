@@ -495,7 +495,7 @@ static void resp_line(struct h1_resp *r, int ws, const char *accept) {
     if (n && l[n - 1] == '\r') n--;
     if (!r->status) {
         int st = status_of(l, n);
-        if (st < 0) { r->bad = 1; return; }
+        if (st < 100) { r->bad = 1; return; }
         r->status = st;
         return;
     }
