@@ -14,6 +14,7 @@ uint64_t hy2c_test_seen(void);
 #include "unit.h"
 
 static struct qc_ops cb;
+static struct qc_cfg opened;
 static void *user;
 static uint64_t clock_ms, drops, received;
 static unsigned closures;
@@ -32,7 +33,7 @@ void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
 const char *tls_cert_roots(void) { return NULL; }
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct qc **q) {
-    (void)cfg;
+    opened = *cfg;
     cb = *ops;
     user = u;
     *q = u;
@@ -143,6 +144,38 @@ static void test_auth(void) {
     advance = 0;
 }
 
+static void test_options(void) {
+    node.init_stream = 65536;
+    node.max_conn = 524288;
+    node.idle_ms = 18000;
+    node.keepalive_ms = 2500;
+    node.hop_s = 5;
+    node.hop_max_s = 8;
+    node.hop_n = 1;
+    node.hop[0] = 8443;
+    node.hop[1] = 8450;
+    worker_start();
+    check("окно соединения разделено между рабочими", 262144, opened.max_data);
+    check("начальное окно потока", 32768, opened.max_stream_data);
+    check("простой узла", 18000, opened.idle_ms);
+    check("период PING", 2500, opened.keepalive_ms);
+    check("диапазон портов", 8450, opened.hop[1]);
+    check("интервал в пределах диапазона", 1, opened.hop_ms >= 5000 && opened.hop_ms <= 8000);
+    hy2c_loop_stop();
+    hy2c_set_idle(6);
+    char why[160];
+    hy2_probe(&node, 3, why, sizeof why, NULL);
+    check("у silence приоритет", 6000, opened.idle_ms);
+    check("PING не реже трети срока", 2000, opened.keepalive_ms);
+    check("окно пробы", 65536, opened.max_stream_data);
+    hy2c_set_idle(0);
+    node = (struct hy2_node){ .host = "127.0.0.1", .port = 443 };
+    worker_start();
+    check("умолчание простоя восстановлено", 30000, opened.idle_ms);
+    check("окно двух рабочих по умолчанию", 8<<20, opened.max_data);
+    hy2c_loop_stop();
+}
+
 static void test_brutal(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -215,6 +248,7 @@ static void test_brutal(void) {
 int main(void) {
     hy2c_init(&node);
     test_auth();
+    test_options();
     test_brutal();
     return unit_done("hy2connmatch");
 }

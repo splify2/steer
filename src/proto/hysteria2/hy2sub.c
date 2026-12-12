@@ -1,4 +1,4 @@
-/* Узлы hysteria2: ссылки hysteria2:// и конфиг Xray-core (docs/hysteria2.md, «Формат узла»).
+/* Узлы hysteria2: ссылки hysteria2:// и конфиги Xray-core, sing-box (docs/hysteria2.md, «Формат узла»).
  *
  * ЭТАЛОНЫ. Ссылка — «URI Scheme» документации apernet/hysteria: hysteria2://[auth@]хост[:порт[,порты]]
  * /?sni=&insecure=&pinSHA256=&obfs=salamander&obfs-password=. Ключи up, down, mport и hop-interval
@@ -71,7 +71,7 @@ static void set_fld(struct hy2_node *n, const char *what, char *dst, size_t cap,
     set_str(dst, cap, src, len);
 }
 
-uint64_t hy2_parse_bandwidth(const char *s) {
+static uint64_t bandwidth(const char *s, double default_mul) {
     while (*s == ' ') s++;
     char *end;
     double v = strtod(s, &end);
@@ -79,7 +79,7 @@ uint64_t hy2_parse_bandwidth(const char *s) {
      * то есть проходил, а приведение NaN к целому не определено (I-543). */
     if (end == s || !(v > 0) || v > 1e300) return 0;   /* «inf» — тоже не скорость */
     while (isspace((unsigned char)*end)) end++;
-    double mul = 1e6;                   /* без единицы — Мбит/с (так пишут ссылки) */
+    double mul = default_mul;
     if (*end) {
         size_t len = strlen(end);
         while (len && isspace((unsigned char)end[len-1])) len--;
@@ -98,6 +98,10 @@ uint64_t hy2_parse_bandwidth(const char *s) {
     double bps = v * mul / 8.0;
     if (bps > 4e9) bps = 4e9;           /* предел подписки, отдельно от ограничения отправки в ngtcp2 */
     return (uint64_t)bps;
+}
+
+uint64_t hy2_parse_bandwidth(const char *s) {
+    return bandwidth(s, 1e6);       /* без единицы в ссылках — Мбит/с, в Xray — бит/с */
 }
 
 int hy2_parse_ports(const char *s, uint16_t *first, uint16_t *hop, unsigned *hop_n) {
@@ -189,6 +193,75 @@ static int truthy(const char *v) {
     return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes");
 }
 
+/* Целые секунды, длительности Go с единицей и размеры окон sing-box. */
+static int quantity(const char *s, int bytes, unsigned *out) {
+    if (!isdigit((unsigned char)*s)) return -1;
+    char *end;
+    unsigned long v = strtoul(s, &end, 10);
+    while (*end == ' ') end++;
+    unsigned unit = bytes ? 1 : 1000;
+    if (bytes) {
+        if (!strcasecmp(end,"KiB")) unit = 1024;
+        else if (!strcasecmp(end,"MiB")) unit = 1048576;
+        else if (!strcasecmp(end,"KB")) unit = 1000;
+        else if (!strcasecmp(end,"MB")) unit = 1000000;
+        else if (*end && strcasecmp(end,"B")) return -1;
+    } else {
+        if (!strcmp(end, "ms")) unit = 1;
+        else if (!strcmp(end,"m")) unit = 60000;
+        else if (!strcmp(end,"h")) unit = 3600000;
+        else if (*end && strcmp(end,"s")) return -1;
+    }
+    if (v > UINT32_MAX / unit) return -1;
+    *out = (unsigned)v * unit;
+    return 0;
+}
+
+static int hop_period(struct hy2_node *n, char *s, int maximum) {
+    char *dash = strchr(s, '-');
+    if (dash && !maximum) {
+        *dash++ = '\0';
+        if (hop_period(n, dash, 1)) return -1;
+    }
+    unsigned ms;
+    if (quantity(s, 0, &ms) || ms % 1000 || (ms && (ms < 5000 || ms > 3600000))) return -1;
+    if (maximum) n->hop_max_s = ms / 1000;
+    else n->hop_s = ms ? ms / 1000 : 30;
+    return 0;
+}
+
+/* Ключи URI повторяют имена конфигов. Разбор единиц и границ общий для всех форматов. */
+static const struct {
+    const char *name, *alias;
+    size_t off;
+    unsigned min, max;
+    int bytes;
+} options[] = {
+    {"initStreamReceiveWindow", NULL, offsetof(struct hy2_node,init_stream), 16384, 64u<<20, 1},
+    {"maxStreamReceiveWindow", "stream_receive_window", offsetof(struct hy2_node,max_stream), 16384, 64u<<20, 1},
+    {"initConnReceiveWindow", "initConnectionReceiveWindow", offsetof(struct hy2_node,init_conn), 16384, 64u<<20, 1},
+    {"maxConnReceiveWindow", "maxConnectionReceiveWindow", offsetof(struct hy2_node,max_conn), 16384, 64u<<20, 1},
+    {"maxIdleTimeout", "idle_timeout", offsetof(struct hy2_node,idle_ms), 4000, 120000, 0},
+    {"keepAlivePeriod", "keep_alive_period", offsetof(struct hy2_node,keepalive_ms), 2000, 60000, 0},
+};
+
+static int option_set(struct hy2_node *n, const char *key, const char *val) {
+    if (!strcasecmp(key,"connection_receive_window")) key = "maxConnReceiveWindow";
+    for (size_t i = 0; i < sizeof options / sizeof *options; i++) {
+        if (strcasecmp(key, options[i].name) &&
+            (!options[i].alias || strcasecmp(key, options[i].alias))) continue;
+        unsigned v;
+        if (quantity(val, options[i].bytes, &v) ||
+            (v && (v < options[i].min || v > options[i].max))) {
+            snprintf(n->skip_reason, sizeof n->skip_reason, "неверно задан %s", options[i].name);
+            return -1;
+        }
+        *(unsigned *)((char *)n + options[i].off) = v;
+        return 1;
+    }
+    return 0;
+}
+
 static void finish_name(struct hy2_node *n) {
     if (!n->name[0]) {
         char label[sizeof n->host + 8];
@@ -205,6 +278,12 @@ static void finish_name(struct hy2_node *n) {
 /* Итоговая проверка узла: 0 — годен, 1 — негоден (skip_reason). */
 static int node_check(struct hy2_node *n) {
     if (n->skip_reason[0]) return 1;
+    if ((n->max_conn && n->init_conn > n->max_conn) ||
+        (n->max_stream && n->init_stream > n->max_stream) ||
+        (n->hop_max_s && n->hop_s > n->hop_max_s)) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "минимум больше максимума");
+        return 1;
+    }
     if (n->trunc_what) {
         snprintf(n->skip_reason, sizeof n->skip_reason, "%s длиннее %u байт", n->trunc_what, (unsigned)n->trunc_cap);
         return 1;
@@ -231,6 +310,7 @@ static int node_check(struct hy2_node *n) {
 /* ---- ссылка ---------------------------------------------------------------------------------- */
 
 static int parse_url_buf(char *buf, struct hy2_node *n);
+static int parse_mask(const char *text, struct hy2_node *n);
 
 /* Длина ссылки не ограничена: рабочая копия (её режут разбором на части) — на стеке, если
  * короткая, иначе в куче по длине. Поля узла свои и режутся по ширине. */
@@ -300,6 +380,7 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
     }
 
     char obfs[32] = "";
+    const char *fm = NULL;
     for (char *kv = query; kv && *kv; ) {
         char *amp = strchr(kv, '&');
         if (amp) *amp = '\0';
@@ -332,10 +413,13 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         } else if (!strcasecmp(k, "mport") || !strcasecmp(k, "ports")) {
             if (*val && node_ports(n, val, "mport")) return 1;
         } else if (!strcasecmp(k, "hop-interval") || !strcasecmp(k, "hop_interval") ||
-                   !strcasecmp(k, "hopInterval")) {
-            long s = strtol(val, NULL, 10);
-            if (s >= 5 && s <= 3600) n->hop_s = (unsigned)s;
-        } else nul = 0;
+                   !strcasecmp(k, "hopInterval") || !strcasecmp(k, "minHopInterval")) {
+            if (*val && hop_period(n, val, 0)) goto bad_hop;
+        } else if (!strcasecmp(k,"maxHopInterval") || !strcasecmp(k,"hop_interval_max")) {
+            if (*val && hop_period(n, val, 1)) goto bad_hop;
+        } else if (!strcasecmp(k,"fastOpen") || !strcasecmp(k,"fast-open")) n->fast_open = truthy(val);
+        else if (!strcasecmp(k,"fm")) fm = val;
+        else if (!option_set(n,k,val)) nul = 0;
         if (nul) {
             snprintf(n->skip_reason, sizeof n->skip_reason, "нулевой байт в ссылке");
             return 1;
@@ -350,11 +434,15 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
             return 1;
         }
     }
+    if (fm && *fm && parse_mask(fm,n)) return 1;
     finish_name(n);
     return node_check(n);
+bad_hop:
+    snprintf(n->skip_reason, sizeof n->skip_reason, "неверный интервал прыжков");
+    return 1;
 }
 
-/* ---- JSON конфига Xray-core ------------------------------------------------------------------ */
+/* ---- JSON конфигов          ------------------------------------------------------------------ */
 
 /* Разбор без дерева: лексер в духе jsmn — плоский массив токенов, у контейнеров размер (число
  * элементов). Конфиг подписки — сотни узлов и десятки тысяч токенов, но нужна из него
@@ -465,6 +553,9 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
         if (c == '\\' && j->t[i].type == J_STR && p + 1 < j->t[i].end) {
             c = j->s[++p];
             if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
             else if (c == 't') c = '\t';
             else if (c == 'u' && p + 4 < j->t[i].end) {
                 unsigned u = 0;
@@ -513,6 +604,100 @@ static void j_fld(const struct js *j, int obj, const char *key, struct hy2_node 
     g_jcut = 0;
 }
 
+/* Пустое поле при отсутствии ключа. Обрыв строки или чужой тип — ошибка. */
+static int j_option(const struct js *j, int obj, const char *key, char *s, size_t cap) {
+    int t = j_get(j,obj,key);
+    *s = 0;
+    g_jcut = 0;
+    return t >= 0 && (j_str(j,t,s,cap) || g_jcut);
+}
+
+static int json_options(const struct js *j, int obj, struct hy2_node *n) {
+    if (obj < 0 || j->t[obj].type != J_OBJ) return 0;
+    int k = obj + 1;
+    for (int c = 0; c < j->t[obj].size; c++, k = j_next(j,k+1)) {
+        char key[48], val[64];
+        g_jcut = 0;
+        if (j_str(j,k,key,sizeof key) || g_jcut) continue;
+        g_jcut = 0;
+        if (j->t[k+1].type != J_STR && j->t[k+1].type != J_PRIM) continue;
+        if (j_str(j,k+1,val,sizeof val) || g_jcut) *val = 0;
+        if (option_set(n,key,val) < 0) return 1;
+    }
+    return 0;
+}
+
+static int json_hop(const struct js *j, int obj, const char *key, struct hy2_node *n) {
+    char s[128];
+    if (j_option(j,obj,key,s,sizeof s) || (*s && node_ports(n,s,key))) return 1;
+    return j_option(j,obj,"interval",s,sizeof s) || (*s && hop_period(n,s,0));
+}
+
+/* В ссылке Remnawave fm несёт те же настройки, что streamSettings.finalmask.
+ * Маска с packetSize уточняет присланный отдельно obfs=salamander. */
+static int final_mask(const struct js *j, int fm, struct hy2_node *n) {
+    int modern_hop = 0;
+    int udp = j_get(j, fm, "udp");
+    if (udp >= 0 && j->t[udp].type == J_ARR) {
+        int k = udp + 1;
+        for (int c = 0; c < j->t[udp].size; c++, k = j_next(j, k)) {
+            char type[32];
+            j_get_str(j, k, "type", type, sizeof type);
+            int set = j_get(j, k, "settings");
+            if (!strcasecmp(type, "salamander")) {
+                n->obfs = 1;
+                j_fld(j, set, "password", n, n->obfs_pass, sizeof n->obfs_pass);
+                /* packetSize у маски salamander в Xray-core — это Gecko (transport_finalmask.go:
+                 * To > 0 даёт GeckoConfig): та же Salamander плюс нарезка пакетов рукопожатия. */
+                char rng[48];
+                if (j_option(j,set,"packetSize",rng,sizeof rng)) goto invalid;
+                if (*rng && strcmp(rng,"0") && strcmp(rng,"0-0")) {
+                    char *dash = strchr(rng,'-');
+                    if (dash) *dash++ = 0;
+                    if (gecko_size(n,rng,0) || gecko_size(n,dash ? dash : rng,1)) return 1;
+                    if (!n->gecko_min || !n->gecko_max) goto invalid;
+                    n->obfs = 2;
+                }
+            } else if (!strcasecmp(type, "udphop")) {
+                if (json_hop(j,set,"remotePorts",n)) goto invalid;
+                modern_hop = 1;
+            } else {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "маска %.20s не поддержана", type);
+                return 1;
+            }
+        }
+    }
+    int qp = j_get(j, fm, "quicParams");
+    if (qp >= 0) {
+        if (!modern_hop && json_hop(j,j_get(j,qp,"udpHop"),"ports",n)) goto invalid;
+        char bw[64];
+        if (j_option(j,qp,"brutalUp",bw,sizeof bw)) goto invalid;
+        if (*bw) n->up_bps = bandwidth(bw, 1);
+        if (j_option(j,qp,"brutalDown",bw,sizeof bw)) goto invalid;
+        if (*bw) n->down_bps = bandwidth(bw, 1);
+        if (j_option(j,qp,"congestion",bw,sizeof bw)) goto invalid;
+        if (!strcasecmp(bw,"bbr")) n->up_bps = 0;
+        if (json_options(j,qp,n)) return 1;
+    }
+    return 0;
+invalid:
+    snprintf(n->skip_reason, sizeof n->skip_reason, "ошибка в finalmask");
+    return 1;
+}
+
+static int parse_mask(const char *text, struct hy2_node *n) {
+    struct js j = { .s = text };
+    const char *p = text, *end = text + strlen(text);
+    int rc = j_value(&j,&p,end,0);
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (rc < 0 || p != end || j.t[0].type != J_OBJ) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "неверный JSON в fm");
+        rc = 1;
+    } else rc = final_mask(&j,0,n);
+    free(j.t);
+    return rc;
+}
+
 /* outbound Xray → узел. 0 — годен, 1 — негоден, -1 — не hysteria. */
 static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     char tmp[256];
@@ -553,69 +738,10 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
         }
     }
     int fm = j_get(j, ss, "finalmask");
-    int udp = j_get(j, fm, "udp");
-    if (udp >= 0 && j->t[udp].type == J_ARR) {
-        int k = udp + 1;
-        for (int c = 0; c < j->t[udp].size; c++, k = j_next(j, k)) {
-            char type[32];
-            j_get_str(j, k, "type", type, sizeof type);
-            int set = j_get(j, k, "settings");
-            if (!strcasecmp(type, "salamander")) {
-                n->obfs = 1;
-                j_fld(j, set, "password", n, n->obfs_pass, sizeof n->obfs_pass);
-                /* packetSize у маски salamander в Xray-core — это Gecko (transport_finalmask.go:
-                 * To > 0 даёт GeckoConfig): та же Salamander плюс нарезка пакетов рукопожатия. */
-                char rng[48];
-                if (j_get_str(j, set, "packetSize", rng, sizeof rng) == 0 && rng[0]) {
-                    unsigned a = 0, b = 0;
-                    int m = sscanf(rng, "%u-%u", &a, &b);
-                    if (m == 1) b = a;
-                    if (m < 1 || b == 0) { n->obfs = 1; }             /* To = 0 — обычный salamander */
-                    else if (a == 0 || b > 2048 || a > b) {
-                        snprintf(n->skip_reason, sizeof n->skip_reason, "packetSize gecko негоден");
-                        return 1;
-                    } else {
-                        n->obfs = 2;
-                        n->gecko_min = (uint16_t)a;
-                        n->gecko_max = (uint16_t)b;
-                    }
-                }
-            } else if (!strcasecmp(type, "udphop")) {
-                char pl[128];
-                j_get_str(j, set, "remotePorts", pl, sizeof pl);
-                if (*pl && node_ports(n, pl, "remotePorts")) return 1;
-                j_get_str(j, set, "interval", pl, sizeof pl);
-                long s = strtol(pl, NULL, 10);
-                if (s >= 5 && s <= 3600) n->hop_s = (unsigned)s;
-            } else {
-                snprintf(n->skip_reason, sizeof n->skip_reason, "маска %.20s не поддержана", type);
-                return 1;
-            }
-        }
-    }
-    int qp = j_get(j, fm, "quicParams");
-    if (qp >= 0) {
-        char bw[64];
-        if (j_get_str(j, qp, "brutalUp", bw, sizeof bw) == 0) n->up_bps = hy2_parse_bandwidth(bw);
-        if (j_get_str(j, qp, "brutalDown", bw, sizeof bw) == 0) n->down_bps = hy2_parse_bandwidth(bw);
-    }
+    if (fm < 0) fm = j_get(j,ss,"finalMask");
+    if (final_mask(j,fm,n)) return 1;
     finish_name(n);
     return node_check(n);
-}
-
-/* sing-box: import only settings whose semantics we can preserve. In particular,
- * never turn a custom CA, pin or routed detour into an ordinary direct dial. */
-static int sb_fields(const struct js *j, int obj, const char *const *keys, size_t count) {
-    if (obj < 0 || j->t[obj].type != J_OBJ) return 0;
-    unsigned seen = 0;
-    int k = obj + 1;
-    for (int c = 0; c < j->t[obj].size; c++, k = j_next(j, k+1)) {
-        size_t n = (size_t)(j->t[k].end - j->t[k].start), i = 0;
-        while (i < count && (strlen(keys[i]) != n || memcmp(j->s+j->t[k].start, keys[i], n))) i++;
-        if (i == count || (seen & (1u << i))) return 0;
-        seen |= 1u << i;
-    }
-    return 1;
 }
 
 static int sb_uint(const struct js *j, int t, unsigned max, unsigned *out) {
@@ -636,10 +762,71 @@ static int sb_bool(const struct js *j, int t) {
     return n == 4 && !memcmp(v,"true",4) ? 1 : n == 5 && !memcmp(v,"false",5) ? 0 : -1;
 }
 
+/* Дополнительные поля панелей допустимы. Явное ограничение пути или проверки
+ * сертификата терять нельзя. Повтор известного поля тоже неоднозначен. */
+static int sb_fields(const struct js *j, int obj, const char *const *keys, size_t count) {
+    static const char *const blocked[] = {
+        "detour","bind_interface","inet4_bind_address","inet6_bind_address","routing_mark",
+        "bind_address","netns","realm","disable_sni","certificate","certificate_path",
+        "certificate_public_key_sha256","client_certificate","client_certificate_path",
+        "client_key","client_key_path","reality","ech","utls","min_version","max_version",
+        "cipher_suites","curve_preferences","tls_certificate_sha256","pin_sha256"
+    };
+    if (obj < 0 || j->t[obj].type != J_OBJ) return 0;
+    uint64_t seen = 0;
+    int k = obj + 1;
+    for (int c = 0; c < j->t[obj].size; c++, k = j_next(j,k+1)) {
+        const char *key = j->s + j->t[k].start;
+        size_t len = (size_t)(j->t[k].end - j->t[k].start);
+        if (memchr(key,'\\',len)) return 0;
+        for (size_t i = 0; i < sizeof blocked / sizeof *blocked; i++)
+            if (strlen(blocked[i]) == len && !memcmp(key,blocked[i],len)) return 0;
+        for (size_t i = 0; i < count; i++) {
+            if (strlen(keys[i]) != len || memcmp(key,keys[i],len)) continue;
+            if (i >= 64 || (seen & (1ull << i))) return 0;
+            seen |= 1ull << i;
+            break;
+        }
+    }
+    return 1;
+}
+
+static int sb_ports(const struct js *j, int t, struct hy2_node *n) {
+    int array = j->t[t].type == J_ARR;
+    int count = array ? j->t[t].size : 1;
+    if (count < 1 || count > HY2_HOP_RANGES) return -1;
+    char ports[HY2_HOP_RANGES * 12];
+    size_t off = 0;
+    int i = t + array;
+    for (int c = 0; c < count; c++, i = j_next(j,i)) {
+        if (c) ports[off++] = ',';
+        g_jcut = 0;
+        if (j->t[i].type != J_STR || j_str(j,i,ports+off,sizeof ports-off) || g_jcut || !ports[off]) return -1;
+        for (; ports[off]; off++) if (ports[off] == ':') ports[off] = '-';
+        if (off == sizeof ports-1 && c+1 < count) return -1;
+    }
+    return node_ports(n,ports,"server_ports");
+}
+
+static int sb_network(const struct js *j, int t) {
+    if (t < 0) return 1;
+    int array = j->t[t].type == J_ARR;
+    int tcp = 0, udp = 0, k = t + array;
+    for (int c = 0; c < (array ? j->t[t].size : 1); c++, k = j_next(j,k)) {
+        char net[16];
+        if (j_str(j,k,net,sizeof net)) return 0;
+        if (!strcmp(net,"tcp")) tcp = 1;
+        if (!strcmp(net,"udp")) udp = 1;
+    }
+    return tcp && udp;
+}
+
 static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
-    static const char *const keys[] = {"type","tag","server","server_port","password","tls","obfs","up_mbps","down_mbps"};
-    static const char *const tlskeys[] = {"enabled","server_name","insecure"};
-    static const char *const obkeys[] = {"type","password"};
+    static const char *const keys[] = {"type","tag","server","server_port","server_ports","password","tls","obfs",
+        "up_mbps","down_mbps","hop_interval","hop_interval_max","network","idle_timeout","keep_alive_period",
+        "stream_receive_window","connection_receive_window"};
+    static const char *const tlskeys[] = {"enabled","server_name","insecure","alpn"};
+    static const char *const obkeys[] = {"type","password","min_packet_size","max_packet_size"};
     char type[32];
     if (j_get_str(j, ob, "type", type, sizeof type) || strcmp(type, "hysteria2")) return -1;
     memset(n,0,sizeof *n);
@@ -655,8 +842,18 @@ static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
         n->insecure = (uint8_t)v;
     }
     unsigned v;
-    if (sb_uint(j,j_get(j,ob,"server_port"),65535,&v) || !v) goto unsupported;
-    n->port = (uint16_t)v;
+    int ports = j_get(j,ob,"server_ports");
+    if (ports >= 0 && (j->t[ports].type != J_ARR || j->t[ports].size)) {
+        if (sb_ports(j,ports,n)) goto unsupported;
+    } else {
+        if (sb_uint(j,j_get(j,ob,"server_port"),65535,&v) || !v) goto unsupported;
+        n->port = (uint16_t)v;
+    }
+    char tmp[64];
+    if (!sb_network(j,j_get(j,ob,"network")) ||
+        j_option(j,ob,"hop_interval",tmp,sizeof tmp) || (*tmp && hop_period(n,tmp,0)) ||
+        j_option(j,ob,"hop_interval_max",tmp,sizeof tmp) || (*tmp && hop_period(n,tmp,1))) goto unsupported;
+    if (json_options(j,ob,n)) return 1;
     int host = j_get(j,ob,"server"), pw = j_get(j,ob,"password"), sni = j_get(j,tls,"server_name");
     if (host < 0 || j->t[host].type != J_STR || pw < 0 || j->t[pw].type != J_STR ||
         (sni >= 0 && j->t[sni].type != J_STR)) goto unsupported;
@@ -671,14 +868,20 @@ static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
     }
     if (obfs >= 0) {
         if (!sb_fields(j,obfs,obkeys,sizeof obkeys/sizeof *obkeys) ||
-            j_get_str(j,obfs,"type",type,sizeof type) || strcmp(type,"salamander")) goto unsupported;
+            j_get_str(j,obfs,"type",type,sizeof type)) goto unsupported;
+        if (!strcmp(type,"salamander")) n->obfs = 1;
+        else if (!strcmp(type,"gecko")) {
+            n->obfs = 2;
+            if (j_option(j,obfs,"min_packet_size",tmp,sizeof tmp) || (*tmp && gecko_size(n,tmp,0)) ||
+                j_option(j,obfs,"max_packet_size",tmp,sizeof tmp) || (*tmp && gecko_size(n,tmp,1))) goto unsupported;
+        } else goto unsupported;
         int t = j_get(j,obfs,"password"); if (t < 0 || j->t[t].type != J_STR) goto unsupported;
-        n->obfs = 1; j_fld(j,obfs,"password",n,n->obfs_pass,sizeof n->obfs_pass);
+        j_fld(j,obfs,"password",n,n->obfs_pass,sizeof n->obfs_pass);
     }
     finish_name(n);
     return node_check(n);
 unsupported:
-    snprintf(n->skip_reason,sizeof n->skip_reason,"sing-box: unsupported outbound or TLS options");
+    snprintf(n->skip_reason,sizeof n->skip_reason,"sing-box: неверный выход или TLS");
     return 1;
 }
 
@@ -723,7 +926,9 @@ static void take(struct node_list *list, struct hy2_node *n, int rc, struct hy2_
 static void parse_json_doc(const char *text, struct node_list *list, struct hy2_sub_stats *st) {
     struct js j = { text, NULL, 0, 0 };
     const char *p = text, *e = text + strlen(text);
-    if (j_value(&j, &p, e, 0) < 0) {
+    int parsed = j_value(&j, &p, e, 0);
+    while (p < e && isspace((unsigned char)*p)) p++;
+    if (parsed < 0 || p != e) {
         /* Конфиг не разобрался (оборван, глубже 24 уровней, нет памяти): прежде это был ноль узлов
          * без единого слова. Теперь — одна запись о пропуске с причиной. */
         struct hy2_node bad;
@@ -734,8 +939,7 @@ static void parse_json_doc(const char *text, struct node_list *list, struct hy2_
         free(j.t);
         return;
     }
-    /* Root outbound, array of outbounds/configs, or an explicit outbounds
-     * array. Never import an inbound or an arbitrary nested object. */
+    /* Только исходящие на верхнем уровне и outbounds. Вложенные inbounds пропускаем. */
     int top_array = j.t[0].type == J_ARR;
     int root = top_array ? 1 : 0;
     for (int a = 0; a < (top_array ? j.t[0].size : 1); a++, root = j_next(&j, root)) {

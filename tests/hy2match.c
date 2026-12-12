@@ -313,6 +313,53 @@ static void test_tcp(void) {
     CHECK(hy2_tcp_response(huge, sizeof huge, &tr) == -1);
 }
 
+static void test_panels(void) {
+    struct hy2_node n;
+    struct hy2_sub_stats st;
+    const char *fm = "hysteria2://p@h:443/?obfs=salamander&obfs-password=test&fm="
+        "%7B%22udp%22:%5B%7B%22type%22:%22salamander%22,%22settings%22:%7B%22password%22:%22test%22,"
+        "%22packetSize%22:%22600-900%22%7D%7D%5D,%22quicParams%22:%7B%22brutalDown%22:%228+Mbps%22,"
+        "%22udpHop%22:%7B%22ports%22:%228443-8445%22,%22interval%22:%221m%22%7D%7D%7D";
+    CHECK(!hy2_parse_url(fm,&n) && n.obfs == 2 && n.gecko_min == 600 && n.gecko_max == 900);
+    CHECK(n.down_bps == 1000000 && n.hop_n == 1 && n.hop[0] == 8443 && n.hop_s == 60);
+    #define SB "{\"type\":\"hysteria2\",\"server\":\"s\",\"password\":\"p\",\"tls\":{\"enabled\":true"
+    CHECK(hy2_parse_sub(SB ",\"alpn\":[\"h3\"],\"vendor\":true},\"x_extra\":{},\"server_port\":443}",&n,1,&st)==1);
+    CHECK(hy2_parse_sub(SB "},\"server_ports\":[\"2000:2010\",\"444:444\"],\"hop_interval\":\"1m\","
+                        "\"hop_interval_max\":\"80s\",\"up_mbps\":12,\"down_mbps\":50,"
+                        "\"obfs\":{\"type\":\"gecko\",\"password\":\"gecko\",\"min_packet_size\":650,"
+                        "\"max_packet_size\":999}}",&n,1,&st)==1 && n.hop_n==2 && n.port==2000 &&
+          n.hop[1]==2010 && n.hop[3]==444 && n.hop_s==60 && n.obfs==2 && n.gecko_min==650 &&
+          n.gecko_max==999 && n.up_bps==1500000 && n.down_bps==6250000);
+    CHECK(hy2_parse_sub(SB "},\"server_ports\":\"8443:8443\",\"server_port\":443}",&n,1,&st)==1 && n.port==8443);
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"tcp\",\"udp\"]}",&n,1,&st)==1);
+    CHECK(!hy2_parse_sub(SB "},\"server_ports\":[\"2:1\"]}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"detour\":\"d\"}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(SB ",\"certificate_public_key_sha256\":[\"a\"]},\"server_port\":443}",&n,1,&st));
+    CHECK(!hy2_parse_sub(SB ",\"insecure\":false,\"insecure\":true},\"server_port\":443}",&n,1,&st));
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"tag\":\"node\\r\\b\\f\"}",&n,1,&st) && !strcmp(n.name,"node\r\b\f"));
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"idle_timeout\":\"20s\",\"keep_alive_period\":\"2500ms\","
+                        "\"connection_receive_window\":\"5 MiB\",\"stream_receive_window\":\"2 MB\"}",&n,1,&st)
+          && n.idle_ms==20000 && n.keepalive_ms==2500 && n.max_conn==(5u<<20) && n.max_stream==2000000);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"stream_receive_window\":\"16383\"}",&n,1,&st));
+    #undef SB
+    #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
+               "\"finalmask\":{\"quicParams\":"
+    CHECK(hy2_parse_sub(XR "{\"brutalUp\":\"8000000\",\"brutalDown\":\"2 mbps\"}}}}",&n,1,&st) &&
+          n.up_bps==1000000 && n.down_bps==250000);
+    CHECK(hy2_parse_sub(XR "{\"brutalUp\":\"10 Mbps\",\"congestion\":\"bbr\"}}}}",&n,1,&st) && !n.up_bps);
+    CHECK(!hy2_parse_sub(XR "{}}}} trailing",&n,1,&st) && st.skipped == 1);
+    CHECK(hy2_parse_sub(XR "{\"initConnectionReceiveWindow\":32768,\"maxConnectionReceiveWindow\":131072,"
+                        "\"initStreamReceiveWindow\":65536,\"maxIdleTimeout\":60,\"keepAlivePeriod\":10}}}}",&n,1,&st)
+          && n.init_conn==32768 && n.max_conn==131072 && n.init_stream==65536 && n.idle_ms==60000 && n.keepalive_ms==10000);
+    CHECK(hy2_parse_url("hy2://p@h?initConnReceiveWindow=16384&maxIdleTimeout=4s&keepAlivePeriod=2s", &n)==0 &&
+          n.init_conn==16384 && n.idle_ms==4000 && n.keepalive_ms==2000);
+    CHECK(hy2_parse_url("hy2://p@h?keepAlivePeriod=0.1s",&n)==1);
+    CHECK(hy2_parse_url("hy2://p@h?maxIdleTimeout=121s",&n)==1);
+    CHECK(hy2_parse_url("hy2://p@h?maxStreamReceiveWindow=4294967296",&n)==1);
+    CHECK(hy2_parse_url("hy2://p@h?minHopInterval=12s&maxHopInterval=7s",&n)==1);
+    #undef XR
+}
+
 static void test_urls(void) {
     struct hy2_node n;
     int rc = hy2_parse_url("hysteria2://s3cr%40t@example.com:8443/?sni=front.example&insecure=1&obfs=salamander"
@@ -762,6 +809,7 @@ int main(void) {
     test_auth_request();
     test_tcp();
     test_urls();
+    test_panels();
     test_sub();
     if (g_fail) { fprintf(stderr, "hy2match: провалено %d\n", g_fail); return 1; }
     printf("hy2match: ok\n");

@@ -113,7 +113,6 @@
  * больше четырёх; дальше пол в WIN_FLOOR (на потоке — 2 МиБ, 67 Мбит/с при 250 мс) растит сумму до
  * WIN_FLOOR на рабочего, а не режет окно до нуля. */
 #define RX_CONN_WIN    (16u << 20)
-#define RX_STREAM_WIN  (8u << 20)
 #define WIN_FLOOR      (4u << 20)
 /* Очередь одного потока не больше окна потока; запас — на округление окна, а не на нарушителя:
  * нарушителя закрывает ngtcp2, и если очередь всё же вышла за окно, это ошибка счёта кредита —
@@ -233,13 +232,21 @@ void hy2c_set_mark(uint32_t mark, int required) {
 /* Срок простоя QUIC (ключ `silence` выхода): узел, от которого ничего нет дольше срока, — соединение
  * закрыто, потоки клиентов кончаются, следующий поток поднимает соединение заново. PING QUIC шлёт
  * чаще срока втрое, но не реже прежних 10 с. Умолчание — прежнее: 30 с и 10 с. */
-static unsigned g_idle_ms = 30000;
+static unsigned g_idle_ms;      /* явный silence выхода имеет приоритет над подпиской */
 void hy2c_set_idle(int silence_s) {
-    if (silence_s > 0) g_idle_ms = (unsigned)silence_s * 1000u;
+    g_idle_ms = silence_s > 0 ? (unsigned)silence_s * 1000u : silence_s < 0 ? 30000 : 0;
 }
 
-/* Причина отказа: в статус соединения (пока оно не поднято) и в локальный буфер потока — его читает
- * hy2c_strerror, когда стек разбирает исход открытия (conn_ready), в том же потоке. */
+static unsigned idle_ms(const struct hy2_node *n) {
+    return g_idle_ms ? g_idle_ms : n && n->idle_ms ? n->idle_ms : 30000;
+}
+
+static unsigned ping_ms(const struct hy2_node *n) {
+    unsigned period = n && n->keepalive_ms ? n->keepalive_ms : 10000;
+    unsigned limit = idle_ms(n) / 3;
+    return period < limit ? period : limit;
+}
+
 static void set_err(struct hq *h, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void set_err(struct hq *h, const char *fmt, ...) {
     char e[160];
@@ -267,19 +274,22 @@ const char *hy2c_strerror(int rc) {
     return "ошибка";
 }
 
-/* Окно соединения и потока этого рабочего: доля общего (см. «окна приёма» выше). */
-static void win_for(int nworkers, unsigned *conn, unsigned *stream) {
-    unsigned c = RX_CONN_WIN / (unsigned)(nworkers > 0 ? nworkers : 1);
-    if (c < WIN_FLOOR) c = WIN_FLOOR;
-    *conn = c;
-    *stream = c / 2;
+/* net1 объявляет фиксированное окно. Если указаны обе границы, стартуем с
+ * начальной. На нескольких рабочих делим бюджет, сохраняя минимум протокола. */
+static unsigned window_share(unsigned initial, unsigned max, unsigned fallback, unsigned workers) {
+    if (!initial && !max) return fallback;
+    unsigned share = (initial ? initial : max) / workers;
+    return share < 16384 ? 16384 : share;
 }
 
-/* ---- адрес сервера ----------------------------------------------------------------------------- */
+static void win_for(const struct hy2_node *n, int nworkers, unsigned *conn, unsigned *stream) {
+    unsigned workers = nworkers > 0 ? (unsigned)nworkers : 1;
+    unsigned c = RX_CONN_WIN / workers;
+    if (c < WIN_FLOOR) c = WIN_FLOOR;
+    *conn = window_share(n->init_conn, n->max_conn, c, workers);
+    *stream = window_share(n->init_stream, n->max_stream, c / 2, workers);
+}
 
-/* Числовой адрес узла. Имя разрешается не в цикле рабочего: getaddrinfo блокирует, а в цикле ждут все
- * потоки клиентов разом. Зовут при старте, поток состояния модуля и проба. IPv4 предпочтителен: путь до
- * узла чаще есть по нему, а QUIC не пробует адреса по очереди. */
 static int resolve_ip(const struct hy2_node *n, char *ip, size_t cap) {
     struct in_addr a4;
     struct in6_addr a6;
@@ -376,8 +386,8 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     c->brutal_bps = n->up_bps;
     c->bbr = n->up_bps == 0;
     c->datagram_max = 1500;
-    c->idle_ms = g_idle_ms;
-    c->keepalive_ms = g_idle_ms / 3 < 10000 ? g_idle_ms / 3 : 10000;
+    c->idle_ms = idle_ms(n);
+    c->keepalive_ms = ping_ms(n);
     c->flow_manual = 1;
     c->max_data = conn_win;
     c->max_stream_data = stream_win;
@@ -400,6 +410,12 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     if (n->hop_n) {
         c->hop_n = n->hop_n;
         c->hop_ms = n->hop_s * 1000u;
+        if (n->hop_max_s > n->hop_s) {
+            /* В net1 интервал один на соединение. Рабочие выбирают его независимо. */
+            uint32_t r;
+            if (getrandom(&r, sizeof r, 0) == sizeof r)
+                c->hop_ms += r % ((n->hop_max_s - n->hop_s) * 1000u + 1);
+        }
         memcpy(c->hop, n->hop, sizeof c->hop);
     }
     return 0;
@@ -563,7 +579,9 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
     }
     struct obfs_state ob;
     struct qc_cfg c;
-    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, RX_CONN_WIN, RX_STREAM_WIN, NULL) != 0) {
+    unsigned conn, stream;
+    win_for(n, 1, &conn, &stream);
+    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, conn, stream, NULL) != 0) {
         snprintf(why, why_n, "обфускация Gecko: размеры пакетов заданы неверно (min %u, max %u)",
                  n->gecko_min, n->gecko_max);
         return -1;
@@ -1529,7 +1547,7 @@ void hy2c_loop_start(int worker, int nworkers) {
     }
     h->worker = worker;
     h->nworkers = nworkers;
-    win_for(nworkers, &h->conn_win, &h->stream_win);
+    win_for(g_node, nworkers, &h->conn_win, &h->stream_win);
     h->want_up = 1;                     /* соединение — сразу: первый поток клиента не платит за рукопожатие */
     h->bg_try_ms = 0;
     if (!g_node->has_pin) {
@@ -1683,7 +1701,7 @@ int hy2c_alive(void) {
     /* Окно — два PING с запасом: на каждый узел отвечает ACK, так что живое соединение без
      * трафика получает пакет не реже срока PING (make_cfg; после рукопожатия он бывает и короче).
      * Узел жив, если жив хотя бы один из соединений рабочих. */
-    unsigned ka = g_idle_ms / 3 < 10000 ? g_idle_ms / 3 : 10000;
+    unsigned ka = ping_ms(g_node);
     uint64_t within_ms = 2ull * ka + 1000, now = mono_ms();
     int alive = 0;
     pthread_mutex_lock(&g_mu);
