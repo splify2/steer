@@ -203,7 +203,7 @@ struct nopq_ent {
     char *sni;
     const struct security_ops *security;
     uint16_t port;
-    int http11;
+    enum hello_alpn offer;
     long until;                /* CLOCK_MONOTONIC, секунды */
     int logged;                /* о решении по этому узлу уже сказано в журнале */
 };
@@ -217,27 +217,27 @@ static long nopq_now(void) {
 }
 
 static struct nopq_ent *nopq_find(const struct tr_node *n, const char *sni,
-                                 const struct security_ops *security, int http11) {
+                                 const struct security_ops *security, enum hello_alpn offer) {
     for (size_t i = 0; i < g_nopq_n; i++)
         if (g_nopq[i].port == n->port && g_nopq[i].security == security &&
-            g_nopq[i].http11 == http11 && !strcmp(g_nopq[i].host, n->host) &&
+            g_nopq[i].offer == offer && !strcmp(g_nopq[i].host, n->host) &&
             !strcmp(g_nopq[i].sni, sni)) return &g_nopq[i];
     return NULL;
 }
 
 static int nopq_known(const struct tr_node *n, const char *sni,
-                      const struct security_ops *security, int http11) {
+                      const struct security_ops *security, enum hello_alpn offer) {
     pthread_mutex_lock(&g_nopq_mu);
-    struct nopq_ent *e = nopq_find(n, sni, security, http11);
+    struct nopq_ent *e = nopq_find(n, sni, security, offer);
     int r = e && e->until > nopq_now();
     pthread_mutex_unlock(&g_nopq_mu);
     return r;
 }
 
 static void nopq_remember(const struct tr_node *n, const char *sni,
-                          const struct security_ops *security, int http11) {
+                          const struct security_ops *security, enum hello_alpn offer) {
     pthread_mutex_lock(&g_nopq_mu);
-    struct nopq_ent *e = nopq_find(n, sni, security, http11);
+    struct nopq_ent *e = nopq_find(n, sni, security, offer);
     if (!e) {
         char *host_copy = strdup(n->host);
         char *sni_copy = strdup(sni);
@@ -251,7 +251,7 @@ static void nopq_remember(const struct tr_node *n, const char *sni,
         g_nopq = g;
         e = &g_nopq[g_nopq_n++];
         *e = (struct nopq_ent){ .host = host_copy, .sni = sni_copy, .security = security,
-                               .port = n->port, .http11 = http11 };
+                               .port = n->port, .offer = offer };
     }
     e->until = nopq_now() + tr_nopq_ttl_s;
     if (!e->logged) {
@@ -282,14 +282,15 @@ int tr_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, i
     const struct security_ops *security = tr_security(n->security);
     const int pq_able = security != &tr_sec_none && !getenv("STEER_NOPQ");
     const char *sni = security == &tr_sec_tls && !n->sni[0] ? n->host : n->sni;
-    const int http11 = alpn && !strcmp(alpn, "http/1.1");
-    const int known = pq_able && nopq_known(n, sni, security, http11);
+    enum hello_alpn offer = hello_alpn_of(security == &tr_sec_tls ? n->alpn : NULL,
+                                         alpn && !strcmp(alpn, "http/1.1"));
+    const int known = pq_able && nopq_known(n, sni, security, offer);
     int rc = link_try(l, n, alpn, timeout_s, known || !pq_able);
     if (rc == TLS13_ETIMEOUT && pq_able && !known) {
         /* Одна повторная попытка, не цикл: короткий Hello тоже без ответа — узел мёртв, и дальше
          * это дело вызывающего (сторож, пул), а не ещё одного круга здесь. */
         const int rc2 = link_try(l, n, alpn, timeout_s, 1);
-        if (rc2 == 0) { nopq_remember(n, sni, security, http11); return 0; }
+        if (rc2 == 0) { nopq_remember(n, sni, security, offer); return 0; }
         /* Причина — первая: сервер Reality 26.9 отдаёт Hello без гибрида на маскировочный сайт, и
          * ответом коротким был бы «не признал ключ», тогда как корень беды — потерянный длинный Hello. */
     }

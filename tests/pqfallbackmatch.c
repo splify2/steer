@@ -42,7 +42,8 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
     memset(st, 0, sizeof *st);
     st->pq = cfg->pq;
     g_last_pq = cfg->pq;
-    g_short_hello_profile = !cfg->plain && !strcmp(cfg->sni, "www.example.com") && !cfg->alpn;
+    g_short_hello_profile = cfg->plain ? cfg->alpn && !strcmp(cfg->alpn, "h2") :
+                            !strcmp(cfg->sni, "www.example.com") && !cfg->alpn;
     *out_len = cfg->pq ? 1760 : 537;
     memset(out, 0x16, *out_len);
     return 0;
@@ -86,6 +87,7 @@ static int open_profile(const char *host, const char *sec, const char *sni, cons
     struct tr_node n = { .host = host, .port = 443, .type = "tcp", .security = sec,
                          .sni = sni, .fp = "chrome",
                          .pbk = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", .sid = "0123456789abcdef" };
+    if (!strcmp(sec, "tls")) n.alpn = alpn;
     struct tr_link l;
     g_dials = g_hs = 0;
     int rc = tr_link_open(&l, &n, alpn, 1);
@@ -133,6 +135,11 @@ int main(void) {
     check("та же пара адрес/порт, HTTP/1.1: удалось", 0,
           open_profile("dpi.invalid", "reality", "www.example.com", "http/1.1", &d, &h, &pq));
     check("HTTP/1.1: гибрид с первой попытки", 11, d * 10 + pq);
+    check("TLS с h2: длинный Hello потерян", 0,
+          open_profile("dpi.invalid", "tls", "www.example.com", "h2", &d, &h, &pq));
+    check("TLS с h2: два соединения", 20, d * 10 + pq);
+    check("TLS без явного ALPN после h2: удалось", 0, open_to("dpi.invalid", "tls", &d, &h, &pq));
+    check("TLS с парой протоколов не наследует отказ h2", 11, d * 10 + pq);
     /* Память — по узлу: другой узел за тем же посредником не наследует решение. */
     check("другой узел: гибрид, как был", 0, open_to("ok.invalid", "tls", &d, &h, &pq));
     check("другой узел: гибрид предложен", 1, pq);

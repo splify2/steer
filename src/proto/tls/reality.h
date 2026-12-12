@@ -4,6 +4,7 @@
 #define STEER_REALITY_H
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #define REALITY_EBADKEY (-2)   /* pbk или sid не разобрались */
 #define REALITY_ECRYPTO (-3)   /* сбой примитива или источника случайности */
@@ -13,6 +14,15 @@
  * проводе занимает 1184 байта ML-KEM плюс 32 байта X25519. */
 #define REALITY_GROUP_MLKEM 0x11EC
 #define REALITY_MLKEM_SHARE 1216
+
+/* В ключе памяти короткого Hello должен быть тот же список, что на проводе. */
+enum hello_alpn { HELLO_H2_H1, HELLO_H1_H2, HELLO_H1, HELLO_H2 };
+static inline enum hello_alpn hello_alpn_of(const char *list, int http11) {
+    if (http11 || (list && !strcmp(list, "http/1.1"))) return HELLO_H1;
+    if (list && !strcmp(list, "h2")) return HELLO_H2;
+    if (list && !strcmp(list, "http/1.1,h2")) return HELLO_H1_H2;
+    return HELLO_H2_H1;
+}
 
 struct reality_cfg {
     const char *sni;   /* маскировочный домен: он же SNI, он же соль для authkey */

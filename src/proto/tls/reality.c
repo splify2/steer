@@ -456,14 +456,14 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * явный выбор панели. Upgrade требует только http/1.1. */
     {
         struct buf ab = { b_alpn, 0, sizeof(b_alpn) };
-        const char *list = cfg->plain ? cfg->alpn : NULL;
-        if ((car && car->alpn_http11) || (list && !strcmp(list, "http/1.1"))) {
+        enum hello_alpn list = hello_alpn_of(cfg->plain ? cfg->alpn : NULL, car && car->alpn_http11);
+        if (list == HELLO_H1) {
             put16(&ab, 9);
             put8(&ab, 8); put(&ab, "http/1.1", 8);
-        } else if (list && !strcmp(list, "h2")) {
+        } else if (list == HELLO_H2) {
             put16(&ab, 3);
             put8(&ab, 2); put(&ab, "h2", 2);
-        } else if (list && !strcmp(list, "http/1.1,h2")) {
+        } else if (list == HELLO_H1_H2) {
             put16(&ab, 12);
             put8(&ab, 8); put(&ab, "http/1.1", 8);
             put8(&ab, 2); put(&ab, "h2", 2);
