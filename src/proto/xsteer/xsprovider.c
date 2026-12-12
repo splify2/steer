@@ -84,19 +84,22 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
         ch->mask = mask;
     }
     if (!ch->mask || ch->mask > XS_LOSSLESS || (ch->mask & (ch->mask - 1)) ||
-        ch->mode > 2 || (ch->mode == 1 && ch->mask != XS_LINK) ||
+        ch->mode > XS_MESH || (ch->mode == XS_MESH && ch->mask != XS_LINK) ||
+        (ch->mode == XS_PATH && ch->mask != XS_TUN) || (ch->mode == 1 && ch->mask != XS_LINK) ||
         (ch->mode == 2 && ch->mask != XS_DOWN)) return -1;
     ch->until = UINT64_MAX;
-    if (server || !ch->mode) {
+    int cert = !ch->mode || ch->mode >= XS_PATH;
+    uint16_t need = ch->mode == XS_PATH ? XS_TUN | XS_LINK : ch->mask;
+    if (server || cert) {
         struct xs_cert me;
-        if (xs_cert_verify(t, t->chain, t->chain_n, key, server, ch->mask, now, &me)) return -1;
+        if (xs_cert_verify(t, t->chain, t->chain_n, key, server || ch->mode == XS_MESH, need, now, &me)) return -1;
         ch->until = me.end;
     }
     if (xc_random(x->rnd, sizeof(x->rnd))) return -1;
     if (!server) {
         a[0] = 2; a[1] = ch->mode; a[2] = 0; a[3] = (uint8_t)ch->mask;
         if (sc_mlkem768_keygen(a + 4, x->dk, x->rnd)) return -1;
-        if (!ch->mode) {
+        if (cert) {
             memcpy(a + OFFER, t->chain, t->chain_n);
             an += t->chain_n;
         }
@@ -104,8 +107,8 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
     }
     uint8_t *b = a + an;
     if (server) {
-        if (ch->mode ? an != OFFER :
-            xs_cert_verify(t, a + OFFER, an - OFFER, hs->peer_static, 0, ch->mask, now, &ch->peer))
+        if (!cert ? an != OFFER :
+            xs_cert_verify(t, a + OFFER, an - OFFER, hs->peer_static, ch->mode == XS_MESH, need, now, &ch->peer))
             return -1;
         memcpy(b, a, 4);
         if (sc_mlkem768_ek_check(a + 4) || sc_mlkem768_encaps(b + 4, x->ss, a + 4, x->rnd))
@@ -115,10 +118,10 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
         if (put(st, tx, 1, r, b, bn)) return -1;
     } else {
         if (get(st, rx, 1, r, b, MAX_MSG, &bn) || bn < REPLY || memcmp(a, b, 4) ||
-            xs_cert_verify(t, b + REPLY, bn - REPLY, hs->rs, 1, ch->mask, now, &ch->peer) ||
+            xs_cert_verify(t, b + REPLY, bn - REPLY, hs->rs, 1, need, now, &ch->peer) ||
             sc_mlkem768_decaps(x->ss, x->dk, b + 4)) return -1;
     }
-    if ((!server || !ch->mode) && ch->peer.end < ch->until) ch->until = ch->peer.end;
+    if ((!server || cert) && ch->peer.end < ch->until) ch->until = ch->peer.end;
     if (sc_hash(SC_SHA256, x->transcript, 32 + an + bn, digest) ||
         xs_hs_hybrid(hs, x->ss, digest, tx, rx)) return -1;
     if (!server && put(st, tx, 0, r, digest, 32)) return -1;

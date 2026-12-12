@@ -12,6 +12,8 @@ struct xs_session {
     uint8_t key[32], service;
     uint64_t stamp;
 };
+int xs_session_open(int conn_id, struct xs_session *s, int fd, const struct xs_conf *c,
+                    const struct xs_secrets *sec, int server, uint16_t mask, uint8_t mode);
 int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
                      const struct xs_secrets *sec, int server, uint16_t mask, uint8_t mode);
 void xs_session_stop(struct xs_session *s);

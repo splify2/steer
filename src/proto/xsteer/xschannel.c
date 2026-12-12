@@ -29,13 +29,14 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
         for (size_t j = 0; j < c->peer_n; j++)
             if (!memcmp(c->peer[j].pub, s->key, 32)) s->peer = (int)j;
         if (s->peer < 0) s->channel.mask &= (uint16_t)~(XS_TUN | XS_DNS | XS_LOSSLESS);
+        if ((s->channel.mask & XS_TUN) && xs_path_allowed(&c->trust)) hs->path_flag = XS_FLAG_PATH;
         if (!s->channel.mask ||
             xs_hs_server_write(hs, s->mtu, buf, sizeof(buf), &n, &s->tx, &s->rx) ||
             xs_stream_write_raw(st, buf, n) || take(st, &r, &n) ||
             xs_hs_server_confirm(hs, &s->rx, r, n, &used) || used != n) return -1;
     } else {
         memcpy(s->key, c->peer[0].pub, 32);
-        if (xs_hs_client_hello(hs, sec, s->key, c->sni, s->mtu, 0, buf, sizeof(buf), &n) ||
+        if (xs_hs_client_hello(hs, sec, s->key, c->sni, s->mtu, s->conn_id, buf, sizeof(buf), &n) ||
             xs_stream_write_raw(st, buf, n)) return -1;
         size_t got = 0;
         for (int j = 0; !xs_hs_response_complete(buf, got); j++) {
@@ -49,7 +50,7 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
     }
     if (xs_upgrade(st, hs, &c->trust, &s->channel, &s->tx, &s->rx)) return -1;
     for (s->service = 1; (1u << (s->service - 1)) != s->channel.mask; s->service++) {}
-    s->conn_id = hs->peer.flags & 7;
+    if (server) s->conn_id = hs->peer.flags & 7;
     s->stamp = hs->peer.stamp;
     if (hs->peer.mtu > 0 && hs->peer.mtu < s->mtu) s->mtu = hs->peer.mtu;
     uint8_t tx[32], rx[32];
@@ -69,12 +70,13 @@ void xs_session_stop(struct xs_session *s) {
     steer_wipe(s, sizeof(*s));
 }
 
-int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
+int xs_session_open(int conn_id, struct xs_session *s, int fd, const struct xs_conf *c,
                      const struct xs_secrets *sec, int server, uint16_t mask, uint8_t mode) {
     memset(s, 0, sizeof(*s));
     if (!c->trust.enabled || !sec->provider || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK))
         return -1;
     xs_stream_init(&s->stream, fd);
+    s->conn_id = conn_id;
     s->channel.mask = mask;
     s->channel.mode = mode;
     struct xs_hs hs = {0};
@@ -84,11 +86,20 @@ int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
     return rc;
 }
 
+int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
+                     const struct xs_secrets *sec, int server, uint16_t mask, uint8_t mode) {
+    return xs_session_open(0, s, fd, c, sec, server, mask, mode);
+}
+
+static uint8_t service_for(const struct xs_session *s, uint8_t op) {
+    return s->channel.mode == XS_PATH && (op == 7 || op == 8) ? 2 : s->service;
+}
+
 int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n) {
     uint8_t r[XS_REC_HDR + XS_MAX_RECORD], *b = r + XS_REC_HDR;
     if ((uint64_t)time(NULL) >= s->channel.until || n > XS_MAX_PLAIN - XS_CHANNEL_HDR ||
         xs_stream_busy(&s->stream)) return -1;
-    xs_frame_put(b, s->service, op, id);
+    xs_frame_put(b, service_for(s, op), op, id);
     if (n) memcpy(b + XS_CHANNEL_HDR, p, n);
     n += XS_CHANNEL_HDR;
     if (xs_rec_build(r, n + XS_TAG) ||
@@ -106,7 +117,7 @@ int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p
         xs_epoch_open(&s->er, &s->rx, off, hdr, XS_REC_HDR, b, *n)) return -1;
     *op = b[2];
     *id = ((uint32_t)b[4]<<24) | ((uint32_t)b[5]<<16) | ((uint32_t)b[6]<<8) | b[7];
-    if (!*op || xs_frame_read(b, *n - XS_TAG, s->service, *op, *id)) return -1;
+    if (!*op || xs_frame_read(b, *n - XS_TAG, service_for(s, *op), *op, *id)) return -1;
     *p = b + XS_CHANNEL_HDR;
     *n -= XS_TAG + XS_CHANNEL_HDR;
     return 1;

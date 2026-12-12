@@ -89,13 +89,14 @@ struct xs_payload {
  * датаграммами. */
 #define XS_FLAG_SPLIT 0x08
 #define XS_FLAG_PROVIDER 0x10
+#define XS_FLAG_PATH 0x20
 
 /* Объявил ли пир, что собирает разрезанные записи (XS_FLAG_SPLIT в его нагрузке). */
 static inline int xs_peer_splits(const struct xs_payload *p) { return (p->flags & XS_FLAG_SPLIT) != 0; }
 
 /* Состояние рукопожатия. Живёт от начала до Split и затирается сразу после. */
 struct xs_hs {
-    uint8_t provider_flag;
+    uint8_t provider_flag, path_flag;
     uint8_t h[32];           /* транскрипт */
     uint8_t ck[32];          /* цепочка ключей */
     uint8_t k[32];           /* текущий ключ шага */

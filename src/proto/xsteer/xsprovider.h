@@ -4,6 +4,11 @@
 #include "xsstream.h"
 
 #define XS_CHANNEL_HDR 8
+#define XS_PATH 3
+#define XS_MESH 4
+static inline int xs_path_allowed(const struct xs_trust *t) {
+    return t->chain_n >= XS_CERT_SIZE && (t->chain[t->chain_n - XS_CERT_SIZE + 7] & XS_LINK);
+}
 struct xs_channel {
     uint16_t mask;
     uint8_t mode;
