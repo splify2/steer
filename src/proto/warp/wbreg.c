@@ -710,8 +710,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             rc = 0;
             goto end;
         }
-        if (unlink(path) || sync_parent(path)) goto io_error;
-        cached = 0;
+        /* Молчание транспорта бывает временным. До публикации замены
+         * оставляем старый профиль для повторной проверки после сбоя. */
         create_new = 1;
     }
     if (staged) {

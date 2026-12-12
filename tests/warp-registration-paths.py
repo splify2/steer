@@ -157,3 +157,15 @@ for failure in ('enable', 'proof'):
         else:
             assert lines[-1] == 'key_not_accepted' and not receipt.exists(), lines
             assert run(d, 121, SLOT='cf.2')[0] == ['rate_limited']
+
+# Разведка со старым профилем не получила ответа. Общий лимит не дал
+# заменить профиль. После восстановления сети сработал прежний ключ.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d)[0][-1] == 'ok'
+    legacy = 'priv=old\npeer_pub=peer\nv4=10.0.0.9\napi=edge-client-api.vercel.app/v0a4005/reg\n'
+    (d/'one').write_text(legacy)
+    assert run(d, 2, RECHECK_CACHE='1', REJECT='all')[0][-1] == 'rate_limited'
+    assert (d/'one').exists() and (d/'one').read_text() == legacy
+    assert run(d, 3, RECHECK_CACHE='1')[0] == [f'proof legacy {relay} keygen=0', 'ok']
+    assert 'verified=1\n' in (d/'one').read_text()
