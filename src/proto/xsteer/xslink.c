@@ -522,6 +522,8 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
         if (o < 0 || (size_t)o >= outn) LFAIL("не влез корень");
         if (*c->transport) o += snprintf(out + o, outn - (size_t)o, "Transport = %s\n", c->transport);
         if (o < 0 || (size_t)o >= outn) LFAIL("не влез транспорт");
+        if (c->link_kbps) o += snprintf(out + o, outn - (size_t)o, "LinkKbps = %u\n", c->link_kbps);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез LinkKbps");
         if (c->brutal_bps) o += snprintf(out + o, outn - (size_t)o, "BrutalBPS = %u\n", c->brutal_bps);
         if (o < 0 || (size_t)o >= outn) LFAIL("не влез BrutalBPS");
         if (c->trust.chain_n) {

@@ -246,6 +246,7 @@ cc_binary {
         "src/proto/xsteer/xscert.c",
         "src/proto/xsteer/xsprovider.c",
         "src/proto/xsteer/xschannel.c",
+        "src/proto/xsteer/xspath.c",
         "src/proto/xsteer/xsservice.c",
         "src/proto/xsteer/xsquic.c",
         "src/proto/xsteer/xsstream.c",

@@ -130,7 +130,7 @@ static const struct { const char *key; const char *why; } REFUSED[] = {
 /* Известные ключи — для подсказки при опечатке. Тот же приём, что у «возможно, вы имели в
  * виду» в cli.c: опечатка в имени ключа не должна требовать чтения документации. */
 static const char *KNOWN[] = {
-    "ResolverPort", "ServiceDir", "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
+    "LinkKbps", "ResolverPort", "ServiceDir", "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
     "Decoy", "DecoyDest", "DecoySNI",
     "PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 };
@@ -347,6 +347,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
                     FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
                 strcpy(c->transport, val);
+            } else if (ieq(key, "LinkKbps")) {
+                unsigned long long rate = strtoull(val, NULL, 10);
+                if (!rate || rate > UINT32_MAX || c->link_kbps || strspn(val, "0123456789") != strlen(val))
+                    FAIL("строка %d: неверный LinkKbps", line_no);
+                c->link_kbps = (uint32_t)rate;
             } else if (ieq(key, "BrutalBPS")) {
                 char *end;
                 unsigned long long rate = strtoull(val, &end, 10);
@@ -592,7 +597,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
      * Роль в файле не написана: её задаёт подкоманда, которая файл читает. Но разбор один
      * — иначе получились бы два представления об одной сущности, ровно то, от чего
      * предупреждает шапка spec.h, — поэтому требования проверяются здесь, по роли. */
-    if (!c->trust.enabled && (c->resolver_port || *c->service_dir || c->brutal_bps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
+    if (!c->trust.enabled && (c->resolver_port || *c->service_dir || c->brutal_bps || c->link_kbps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
         FAIL("для параметров xsteer 2 нужен ProviderRoot");
     if (role == XS_ROLE_HUB && c->trust.enabled && !c->trust.chain_n)
         FAIL("хабу провайдера нужен Certificate");

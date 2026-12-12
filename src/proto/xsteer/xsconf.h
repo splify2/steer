@@ -124,7 +124,7 @@ struct xs_peer {
 struct xs_conf {
     struct xs_trust trust;
     char transport[5], service_dir[512];
-    uint32_t brutal_bps;
+    uint32_t brutal_bps, link_kbps;
     int resolver_port;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;
