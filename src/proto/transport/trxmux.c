@@ -33,6 +33,7 @@ struct request {
     struct session *s;
     struct h2 h;
     enum xh_request_kind kind;
+    unsigned post_bit;
 };
 
 struct conn {
@@ -215,6 +216,14 @@ static int reserve(struct session *s, int64_t now) {
     return 0;
 }
 
+/* Место в кольце занято до ответа, в том числе после смены связи.
+ * Иначе быстрые ответы на поздние POST позволят убежать от пропущенного
+ * seq сколь угодно далеко и переполнить очередь сборки Xray. */
+static unsigned post_bit(const struct session *s) {
+    _Static_assert(H2_OPEN_MAX <= sizeof(unsigned) * CHAR_BIT, "окно POST не помещается в маску");
+    return 1u << (s->x.seq % H2_OPEN_MAX);
+}
+
 static int request(struct session *s, enum xh_request_kind kind, const unsigned char *data, size_t n) {
     struct conn *c = kind == XH_DOWN ? s->down : s->up;
     struct xh_request_state *x = kind == XH_DOWN && s->download ? s->download : &s->x;
@@ -237,7 +246,8 @@ static int request(struct session *s, enum xh_request_kind kind, const unsigned 
     r->next = c->requests;
     c->requests = r;
     if (kind == XH_POST) {
-        s->posts++;
+        r->post_bit = post_bit(s);
+        s->posts |= r->post_bit;
         x->seq++;          /* номер занят с отправкой HEADERS, даже при нулевом окне */
         c->requests_left--;
         if (sl_xh_layout_of(x->node.headers) != SL_XH_HEADER) {
@@ -258,7 +268,7 @@ static int request(struct session *s, enum xh_request_kind kind, const unsigned 
 static void remove_request(struct conn *c, struct request **pp) {
     struct request *r = *pp;
     *pp = r->next;
-    if (r->kind == XH_POST) r->s->posts--;
+    r->s->posts &= ~r->post_bit;
     if (r == r->s->blocked) {
         r->s->blocked = NULL;
         if (!r->s->error) r->s->error = H2_ERESET;
@@ -490,7 +500,7 @@ static long room(struct session *s, int64_t now) {
         s->writer->h.send_win_conn = c->ctl.send_win_conn;
         return h2_room(&s->writer->h);
     }
-    if (s->blocked || s->posts >= H2_OPEN_MAX || s->next_post > now) return 0;
+    if (s->blocked || (s->posts & post_bit(s)) || s->next_post > now) return 0;
     if (!reusable(c, now)) return 1;    /* открывать новую связь, только если есть данные */
     if (c->streams + c->reserved >= c->peer_max) return s->posts ? 0 : 1;
     if (sl_xh_layout_of(s->x.node.headers) == SL_XH_HEADER) return s->x.post_max;

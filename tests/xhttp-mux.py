@@ -313,6 +313,28 @@ def packet_rotate():
         post(lab.accept(), 1, path + "/2", b"a")
 
 
+def packet_gap():
+    with Lab("packet-up", interval=1) as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        path = request(a, 1)[":path"]
+        lab.cmd("w 0 4")
+        post(a, 3, path + "/0", b"aaaa")
+        # Сервер принял поток 3, но пока не ответил на первый POST.
+        a.sendall(frame(7, 0, struct.pack("!II", 3, 0)) + frame(6, 0, b"12345678"))
+        assert take(a, 6, 0) == (1, b"12345678")
+        lab.cmd("w 0 64")
+        b = lab.accept()
+        for seq in range(1, 16):
+            sid = 2 * seq - 1
+            post(b, sid, f"{path}/{seq}", b"aaaa")
+            b.sendall(frame(1, sid, b"\x88", 5))
+        # Пока не пришёл ответ с прежней связи, окно по seq заполнено.
+        quiet(b)
+        a.sendall(frame(1, 3, b"\x88", 5))
+        post(b, 31, path + "/16", b"aaaa")
+
+
 def packet_return():
     with Lab("packet-up", interval=5) as lab:
         lab.cmd("o 0")
@@ -439,6 +461,7 @@ tests = {"настройки параллельных установщиков":
          "hKeepAlivePeriod и hMaxReusableSecs": age, "downloadSettings": split,
          "повторное открытие без буферов TLS": low_memory,
          "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
+         "поздний ответ на POST после GOAWAY": packet_gap,
          "возврат на связь GET": packet_return,
          "конец записи при нулевом окне": finish_full_window,
          "нулевое окно POST": zero_window, "медленный читатель": backpressure,
