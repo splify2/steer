@@ -217,6 +217,21 @@ state.write_text(json.dumps(data))
 result = plugin("update", "warpbox")
 check("separate", not result["updated"] and installed() == old, result)
 
+# Сломанное зеркало не должно удерживать блокировку на повторных запросах.
+for label in ("offline", "wrong304", "removed"):
+    base, state, data = scenario(label)
+    shutil.rmtree(base / "RUN")
+    cfg = base / "ETC/repos.d/splify2.json"
+    cfg.write_text(json.dumps(dict(id="splify2", official=True,
+                                   url=f"http://127.0.0.1:{port}/{label}/")))
+    if label == "removed":
+        result = plugin("search", "warpbox")
+        check(label, result["plugins"] and not cfg.exists(), result)
+    else:
+        result = plugin("update", rc=1)
+        requests = Path(label + ".requests").stat().st_size
+        check(label, requests == 1 and result["code"] == "plugin.index_download", requests)
+
 # Нельзя обойти запрет автообновления через зависимость другого плагина.
 for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned=old["net1"])),
                      ("unsigned", dict(unsigned=True)), ("failed", dict(state="failed")),

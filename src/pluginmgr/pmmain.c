@@ -398,6 +398,7 @@ static int cmd_list(struct pm_ctx *x, const char *only, int deep) {
 }
 
 static int cmd_search(struct pm_ctx *x, const char *q) {
+    pm_mcache_on(x);
     struct jw w;
     jw_init(&w, stdout);
     if (x->json) {
@@ -409,6 +410,7 @@ static int cmd_search(struct pm_ctx *x, const char *q) {
     char *errs = NULL;
     for (size_t i = 0; i < x->repos.n; i++) {
         struct pm_repo *r = &x->repos.v[i];
+        r->search = 1;
         struct pm_err e = {0};
         if (pm_index_get(r, 1, &e) != 0) {
             char *t = pm_fmt("%s%s%s", errs ? errs : "", errs ? "; " : "", e.msg);
@@ -786,6 +788,8 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             if (!r) continue;
             struct pm_err e = {0};
             if (pm_index_get(r, 1, &e) != 0) {
+                if (r->reported) continue;
+                r->reported = 1;
                 if (!nerr) first_err = e;
                 errs = pm_realloc(errs, sizeof(char *) * (nerr + 1));
                 errs[nerr++] = pm_strdup(e.msg);

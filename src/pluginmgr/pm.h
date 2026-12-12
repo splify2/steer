@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <time.h>
+#include <sys/types.h>
 #include "ynode.h"
 #include "sigverify.h"
 
@@ -173,7 +174,11 @@ struct pm_repo {
     const struct ynode *iroot;
     char *idx_err;
     int idx_fresh;               /* загружен из сети в этом запуске */
-    struct pm_err *idx_miss;     /* без сети индекс уже не нашёлся в этом запуске — причина */
+    struct pm_err *idx_miss;     /* индекс уже не нашёлся в этом запуске — причина */
+    int refresh_tried, reported;
+    int search;                  /* поиск идёт без блокировки менеджера */
+    ino_t ino;
+    struct timespec changed;
 };
 struct pm_repos { struct pm_repo *v; size_t n; };
 int pm_repos_load(struct pm_repos *r, struct pm_err *e);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "pm.h"
 
@@ -354,6 +355,8 @@ int pm_repos_load(struct pm_repos *rs, struct pm_err *e) {
         if (de->d_name[0] == '.' || l < 6 || strcmp(de->d_name + l - 5, ".json")) continue;
         char *p = pm_path(dir, de->d_name);
         struct pm_err le = {0};
+        struct stat st = {0};
+        int known = stat(p, &st) == 0;
         struct ydoc *doc = pm_json_load(p, &le);
         if (!doc) {
             closedir(d);
@@ -369,6 +372,7 @@ int pm_repos_load(struct pm_repos *rs, struct pm_err *e) {
         x->name = id ? pm_strdup(id) : pm_fmt("%.*s", (int)(l - 5), de->d_name);
         x->url = pm_strdup(yn_str(r, "url"));
         x->file = p;
+        if (known) { x->ino = st.st_ino; x->changed = st.st_ctim; }
         x->mirrors = str_list(ynode_get(r, "mirrors"), &x->nmirrors);
         x->keys = str_list(ynode_get(r, "keys"), &x->nkeys);
         x->official = yn_bool(r, "official", 0);

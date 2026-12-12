@@ -142,6 +142,20 @@ import http.server, socketserver, sys, os, functools
 # Каталог — путём, а не chdir: стенд подменяет repo целиком (rm -rf, mv), и cwd сервера осиротел бы.
 class H(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **k): super().__init__(*a, directory=sys.argv[1], **k)
+    def do_GET(self):
+        if self.path in ("/offline/index.json", "/wrong304/index.json"):
+            name = self.path.split("/")[1]
+            with open(name + ".requests", "ab") as log:
+                log.write(b"x")
+                code = 304 if name == "wrong304" and log.tell() <= 3 else 503
+            self.send_response(code)
+            self.end_headers()
+            return
+        if self.path.startswith("/removed/"):
+            if self.path.endswith("/index.json"):
+                os.unlink("removed/ETC/repos.d/splify2.json")
+            self.path = self.path.replace("/removed/", "/core/")
+        super().do_GET()
     def log_message(self, *a): pass
 class S(socketserver.ThreadingTCPServer):
     daemon_threads = True
