@@ -106,6 +106,7 @@ build/hubmatch
 build/xsbench
 build/xssplitbench
 build/xsinterop
+build/xspathmatch
 build/steer-hub
 build/steer-ext
 build/transportcost

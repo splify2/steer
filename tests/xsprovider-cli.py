@@ -57,6 +57,19 @@ def bridge(tool, name, profile, upstream):
                 upstream.sendto(a, sender)
                 requester.settimeout(3)
                 assert requester.recv(4096) == a
+                if name == 'dns':
+                    for first,kind,rr,rcode in [(b'aa',1,2,0),(b'aa',28,1,0),(b'zz',1,0,3)]:
+                        query = q[:12]+b'\x02'+first+b'\x03lab\x03xst\0\0'+bytes([kind])+b'\0\1'
+                        requester.sendto(query,('127.0.0.1',port))
+                        ready = select.select([requester,upstream],[],[],3)[0]
+                        assert ready == [requester], 'внутреннее имя попало к резолверу или нет ответа'
+                        reply = requester.recv(4096)
+                        assert reply[:2]==query[:2] and reply[3]==rcode and reply[7]==rr
+                        assert reply[12:len(query)]==query[12:]
+                        if rr==2:
+                            assert reply.endswith(socket.inet_aton('10.77.0.1'))
+                        if kind==28:
+                            assert reply.endswith(socket.inet_pton(socket.AF_INET6,'fd00::1'))
                 return
             raise RuntimeError(f'{name} не передал запрос')
     finally:
@@ -104,6 +117,15 @@ LosslessPort = {lossless.getsockname()[1]}
 PublicKey = {livepub}
 AllowedIPs = 10.77.0.254/32
 """)
+    # Обе подписи по отдельности действительны, но имя вне разрешённого поддерева.
+    run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.evillab.xst', parent, fail=True)
+    leaf = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.evillab.xst')
+    common = Path('hub.conf').read_text().replace(f'LosslessPort = {lossless.getsockname()[1]}\n','')
+    Path('common.conf').write_text(common)
+    Path('outside.conf').write_text(common.replace(cert,parent+leaf))
+    run(c, 'xsteer-check','--config','common.conf')
+    run(c, 'xsteer-check','--config','outside.conf',fail=True)
+    run(go,'check','outside.conf',fail=True)
     blob = os.urandom(196613)
     Path('blob').write_bytes(blob)
     digest = run(go, 'publish', path, 'blob')
