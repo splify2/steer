@@ -122,6 +122,9 @@ struct xs_peer {
 
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_conf {
+    char label[65];
+    uint8_t nodes[468];
+    size_t nodes_n;
     struct xs_trust trust;
     char transport[5], service_dir[512];
     uint32_t brutal_bps, link_kbps;
@@ -221,6 +224,7 @@ int xs_lev(const char *a, const char *b);
 
 /* Конфигурация в JSON, без секретов. Принимает struct xs_conf, а не путь: дотянуться до
  * приватного ключа отсюда нечем ПО ПОСТРОЕНИЮ, и это то самое обещание из заголовка. */
+void xs_identity_json(FILE *out, const struct xs_conf *c);
 void xs_conf_json(FILE *out, const struct xs_conf *c);
 
 #endif

@@ -516,6 +516,17 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
     int o = snprintf(out, outn, "[Interface]\nPrivateKey = %s\nAddress = %s\n", privb, ip);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (c->trust.enabled) {
+        if (c->label[0]) {
+            o += snprintf(out+o,outn-(size_t)o,"# XToken %s\n",c->label);
+            if (o<0 || (size_t)o>=outn) LFAIL("не влезла метка");
+        }
+        if (c->nodes_n) {
+            if (c->nodes_n>sizeof(c->nodes) || outn-(size_t)o<14+2*c->nodes_n) LFAIL("не влез список нод");
+            memcpy(out+o,"# XNodesHex ",12);
+            o+=12;
+            for (size_t j=0;j<c->nodes_n;j++,o+=2) snprintf(out+o,3,"%02x",c->nodes[j]);
+            out[o++]='\n';
+        }
         char key[XS_KEY_B64 + 1], hex[2 * sizeof(c->trust.chain) + 1];
         xs_key_encode(c->trust.root, key);
         o += snprintf(out + o, outn - (size_t)o, "ProviderRoot = %s\n", key);

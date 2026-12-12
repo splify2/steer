@@ -181,6 +181,11 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
     return 0;
 }
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c) {
+    if (c->nodes_n && c->nodes_n<=XP_MAX &&
+        !xp_verify(out,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) {
+        memcpy(b,c->nodes,c->nodes_n);
+        return c->nodes_n;
+    }
     if (!*c->service_dir) return 0;
     char path[560];
     snprintf(path,sizeof(path),"%s/nodes.xsn",c->service_dir);

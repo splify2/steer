@@ -277,6 +277,13 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         raw[len] = '\0';
         p = nl ? nl + 1 : end;
         line_no++;
+        if (!strncmp(raw,"# XToken ",9) && len<=73 && len>=9 && !strpbrk(raw+9,"\r\n"))
+            memcpy(c->label,raw+9,len-9+1);
+        if (!strncmp(raw,"# XNodesHex ",12) && len>12 && len<=12+2*sizeof(c->nodes) && !(len%2) &&
+            strspn(raw+12,"0123456789abcdef")==len-12) {
+            c->nodes_n=(len-12)/2;
+            for (size_t j=0;j<c->nodes_n;j++) sscanf(raw+12+2*j,"%2hhx",c->nodes+j);
+        }
 
         /* Комментарий в конце строки: «#» после пробела или табуляции и всё за ним. Так
          * пишет пояснения docs/xsteer.md («MTU = 1439  # необязательно…») и так же срезает
@@ -715,6 +722,24 @@ int xs_conf_load(const char *path, enum xs_role role,
     return rc;
 }
 
+void xs_identity_json(FILE *out, const struct xs_conf *c) {
+    if (!c->trust.enabled || c->peer_n!=1) return;
+    fputs(",\"node\":\"",out);
+    for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
+    fputs("\",\"token_label\":\"",out);
+    for (const unsigned char *p=(const unsigned char *)c->label; *p; p++) {
+        if (*p=='"' || *p=='\\') fputc('\\',out);
+        if (*p>=32) fputc(*p,out);
+    }
+    fputc('"',out);
+    if (c->trust.chain_n>=128) {
+        const uint8_t *b=c->trust.chain+c->trust.chain_n-112;
+        unsigned long long end=0;
+        for (int j=0;j<8;j++) end=(end<<8)|b[j];
+        fprintf(out,",\"device_until\":%llu",end);
+    }
+}
+
 void xs_conf_json(FILE *out, const struct xs_conf *c) {
     char addr[16];
     struct in_addr in;
@@ -754,5 +779,6 @@ void xs_conf_json(FILE *out, const struct xs_conf *c) {
         }
         fprintf(out, "]");
     }
+    xs_identity_json(out,c);
     fprintf(out, "}");
 }
