@@ -1128,6 +1128,12 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
         }
         hn = (size_t)(e - p - 1);
         memcpy(host, p + 1, hn);
+        host[hn] = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, host, &a6) != 1) {
+            snprintf(why, why_n, "адрес IPv6 в скобках не разобрался");
+            return -1;
+        }
         p = e + 1;
     } else {
         while (p[hn] && p[hn] != ':' && p[hn] != '/') hn++;
@@ -1143,7 +1149,7 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
     if (*p == ':') {
         char *end;
         port = strtol(p + 1, &end, 10);
-        if (end == p + 1 || port < 1 || port > 65535 || (*end && *end != '/')) {
+        if (p[1] < '0' || p[1] > '9' || port < 1 || port > 65535 || (*end && *end != '/')) {
             snprintf(why, why_n, "порт — число от 1 до 65535");
             return -1;
         }
@@ -1164,8 +1170,13 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
         snprintf(why, why_n, "путь длиннее %zu байт", sizeof(u->path) - 1);
         return -1;
     }
+    for (const char *c = path; *c; c++)
+        if ((unsigned char)*c <= ' ' || *c == 127 || *c == '#') {
+            snprintf(why, why_n, "недопустимый символ в пути DNS");
+            return -1;
+        }
     for (const char *c = host; *c; c++)
-        if ((unsigned char)*c <= ' ' || *c == '|' || *c == ',' || *c == '"') {
+        if ((unsigned char)*c <= ' ' || *c == 127 || strchr("|,\"@?#[]\\", *c)) {
             snprintf(why, why_n, "недопустимый символ в имени сервера");
             return -1;
         }

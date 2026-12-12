@@ -730,6 +730,22 @@ static void t_overlap(void) {
     free(seg);
 }
 
+static void t_dns_url(void) {
+    static const char *const bad[] = {
+        "tls://[dns.example]", "udp://[192.0.2.1]", "tcp://192.0.2.1:+53",
+        "https://example.org: 443/dns-query", "tls://dns.example?test",
+        "https://dns.example/dns query", "https://dns.example/a\r\nb",
+        "https://dns.example/dns-query#tail", "h3://user@dns.example/x"
+    };
+    struct spec_dns_up u = {0};
+    char why[160];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        check("испорченный адрес DNS — отказ", -1, dnsurl_parse(bad[i], &u, why, sizeof(why)));
+    check("IPv6 в скобках и запрос в пути DoH", 0,
+          dnsurl_parse("https://[2001:db8::1]:8443/dns-query?x=3", &u, why, sizeof(why)));
+    check_str("запрос сохранён", "/dns-query?x=3", u.path);
+}
+
 static void t_line_class(void) {
     static const struct { const char *s; int fam, shaped; } T[] = {
         { "1.1.1.1", 4, 1 }, { "8.8.8.0/24", 4, 1 }, { "0.0.0.0/0", 4, 1 }, { "10.0.0.5/32", 4, 1 },
@@ -823,6 +839,7 @@ int main(void) {
     t_v2();
     t_groups_v2();
     t_pick();
+    t_dns_url();
     t_line_class();
     t_names();
     char cmd[320];
