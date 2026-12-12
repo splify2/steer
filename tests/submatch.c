@@ -2036,6 +2036,11 @@ int main(void) {
                 !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow"));
         n = vless_parse_sub("vless://u@h:443?flow=old#имя%0Aузла", nodes, 4, &st);
         check("пример для журнала занимает одну строку", "имя?узла", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=%FFabc#Узел%80А", nodes, 4, &st);
+        check("значение flow в статусе остаётся UTF-8", "flow=?abc не поддержан", st.reasons[0].reason);
+        check("пример отказа в статусе остаётся UTF-8", "Узел?А", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=старый%FF#Узел", nodes, 4, &st);
+        check("последний неверный байт flow не теряется", "flow=старый? не поддержан", st.reasons[0].reason);
     }
 
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---

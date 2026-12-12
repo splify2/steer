@@ -24,6 +24,7 @@
 #include "vless.h"
 #include "reality.h"
 #include "transport.h"
+#include "utf8text.h"
 
 /* ---- строки ссылки -------------------------------------------------------------------------- */
 
@@ -105,10 +106,15 @@ static inline void sl_set_fp(struct vless_node *n, const char *fp) {
 
 /* Снять с конца строки неполную последовательность UTF-8. */
 void sl_utf8_trim_tail(char *s);
-/* Поля подписки в сообщении журнала не должны разрывать строку. */
+/* Значения из ссылки могут содержать произвольные байты. В журнале
+ * и JSON показываем одну строку UTF-8, не меняя длины буфера. */
 static inline void sl_one_line(char *s) {
-    for (unsigned char *p = (unsigned char *)s; *p; p++)
-        if (*p < 0x20 || *p == 0x7f) *p = '?';
+    unsigned char *p = (unsigned char *)s;
+    while (*p) {
+        size_t n = *p < 0x80 ? 1 : utf8_multibyte(p);
+        if (!n || *p < 0x20 || *p == 0x7f) { *p++ = '?'; continue; }
+        p += n;
+    }
 }
 /* Имя узла: процентная форма, обрезка по буферу без оборванных знаков. */
 void sl_set_name(char *dst, size_t n, const char *src);

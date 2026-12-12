@@ -111,7 +111,6 @@ static int node_usable(struct vless_node *n) {
     if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) strcpy(n->flow, "xtls-rprx-vision");
     if (n->flow[0] && strcmp(n->flow, "xtls-rprx-vision")) {
         /* Значение попадёт и в однострочный журнал. */
-        sl_utf8_trim_tail(n->flow);
         sl_one_line(n->flow);
         snprintf(n->skip_reason, sizeof n->skip_reason, "flow=%s не поддержан", n->flow);
         return 1;
