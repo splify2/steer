@@ -1135,11 +1135,9 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             s += 1; ind += 1;                                   /* тире */
             while (s < e && *s == ' ') { s++; ind++; }
             if (s < e && *s == '{') {
-                char none[1] = "";
-                y_flow(f, s, end, none, 0, 0);
-                int d = 0;
-                const char *q = s;
-                for (; q < end; q++) { if (*q == '{') d++; else if (*q == '}' && --d == 0) break; }
+                /* y_flow уже пропустил кавычки. Повторный счёт скобок принимал
+                 * «{» в имени за начало ещё одного словаря. */
+                const char *q = y_flow(f, s, end, "", 0, 0);
                 while (q < end && *q != '\n') q++;
                 return q < end ? q + 1 : q;
             }
@@ -1293,53 +1291,67 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
 static size_t parse_clash(const char *text, struct vless_node *out, size_t max, struct vless_sub_stats *st) {
     const char *end = text + strlen(text), *p = text;
     size_t n = 0, dash = 0;
-    int in_list = 0;
+    int in_list = 0, flow = 0;
     struct yflat *f = calloc(1, sizeof *f);
     if (!f) return 0;
-    while (p < end) {
-        size_t ind;
-        const char *e;
-        const char *s = y_line(p, end, &ind, &e);
-        const char *next = e < end ? e + 1 : e;
-        if (!in_list) {
-            if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
-                const char *c = s + (s[0] == 'p' ? 8 : 6);
-                while (c < e && *c == ' ') c++;
-                if (c < e && *c != '#') break;                 /* «proxies: []» и т.п.: узлов нет */
-                in_list = 1;
-                dash = (size_t)-1;
-            }
-            p = next;
-            continue;
-        }
-        if (s >= e || *s == '#') { p = next; continue; }
-        if (ind == 0 && *s != '-') break;                     /* следующий ключ верхнего уровня */
-        if (*s == '-' && (s + 1 == e || s[1] == ' ')) {
-            if (dash == (size_t)-1) dash = ind;
-            if (ind != dash) { p = next; continue; }
-            yf_reset(f);
-            g_ycut = 0;
-            p = y_item(f, p, end, dash);
-            struct vless_node node;
-            if (!clash_node(f, &node)) {
-                if (st) {
-                    const char *type = yf_get(f, "type");
-                    if (type && (!strcmp(type, "hysteria2") || !strcmp(type, "hy2"))) st->hy2++;
-                    st->foreign++;
+    while (p < end || flow) {
+        yf_reset(f);
+        g_ycut = 0;
+        if (flow) {
+            /* proxies: [{…}, {…}] — читаем по одному узлу, как в блочной записи. */
+            p += strspn(p, " \t\r\n");
+            if (*p == ']') break;
+            if (*p != '{') goto incomplete;
+            p = y_flow(f, p, end, "", 0, 0);
+            if (p == end || p[-1] != '}') goto incomplete;
+            p += strspn(p, " \t\r\n");
+            if (*p == ',') p++;
+            else if (*p != ']') goto incomplete;
+        } else {
+            size_t ind;
+            const char *e;
+            const char *s = y_line(p, end, &ind, &e);
+            const char *next = e < end ? e + 1 : e;
+            if (!in_list) {
+                if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
+                    const char *c = s + (s[0] == 'p' ? 8 : 6);
+                    while (c < e && (*c == ' ' || *c == '\t')) c++;
+                    if (c < e && *c == '[') { flow = 1; p = c + 1; continue; }
+                    if (c < e && *c != '#' && *c != '\r') break;
+                    in_list = 1;
+                    dash = (size_t)-1;
                 }
+                p = next;
                 continue;
             }
-            if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
-            else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
-            if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
-            if (node_usable(&node) == 0) out[n++] = node;
-            else sl_skip_note(st, &node, node.skip_reason);
+            if (s >= e || *s == '#' || *s == '\r') { p = next; continue; }
+            if (ind == 0 && *s != '-') break;                 /* следующий ключ верхнего уровня */
+            if (*s != '-' || (s + 1 != e && s[1] != ' ')) { p = next; continue; }
+            if (dash == (size_t)-1) dash = ind;
+            if (ind != dash) { p = next; continue; }
+            p = y_item(f, p, end, dash);
+        }
+        struct vless_node node;
+        if (!clash_node(f, &node)) {
+            if (st) {
+                const char *type = yf_get(f, "type");
+                if (type && (!strcmp(type, "hysteria2") || !strcmp(type, "hy2"))) st->hy2++;
+                st->foreign++;
+            }
             continue;
         }
-        p = next;
+        if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
+        else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
+        if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
+        if (node_usable(&node) == 0) out[n++] = node;
+        else sl_skip_note(st, &node, node.skip_reason);
     }
     yf_free(f);
     return n;
+incomplete:
+    if (st) memset(st, 0, sizeof *st);
+    yf_free(f);
+    return 0;
 }
 
 /* Это Clash YAML? В любой строке верхнего уровня стоит «proxies:» (или «Proxy:» — прежнее имя). Список

@@ -651,6 +651,23 @@ static void t_empty(void) {
     fixture("json", "body", xr);
     cap(call_fetch);
     ck_true("повтор не заменяет Clash с type hy2", !g_rc && !strcmp(rd(g_out),alias));
+    const char *inline_list = "proxies: [{type: hysteria2, name: 'a,}', server: host, port: 443, password: p},\n"
+        "  {type: hy2, name: b, server: host, port: 444, password: q}]\nproxy-groups: []\n";
+    fixture("main", "body", inline_list);
+    out = cap(call_fetch);
+    ck_true("список proxies в квадратных скобках", !g_rc && has(out,"\"foreign\":2") && !strcmp(rd(g_out),inline_list));
+    const char *brace = "proxies:\n  - {type: ss, name: '{'}\n  - {type: hy2, name: n, server: h, port: 443, password: p}\n";
+    fixture("main", "body", brace);
+    out = cap(call_fetch);
+    ck_true("скобка в имени не прячет следующий hy2", !g_rc && has(out,"\"foreign\":2") && !strcmp(rd(g_out),brace));
+    const char *dos = "proxies:\r\n\r\n  - {type: hy2, server: h, port: 443, password: p}\r\n";
+    fixture("main", "body", dos);
+    cap(call_fetch);
+    ck_true("Clash с CRLF", !g_rc && !strcmp(rd(g_out),dos));
+    fixture("main", "body", "proxies: [{type: hy2, server: h, port: 443}\n");
+    fixture("json", "body", "{}");
+    cap(call_fetch);
+    ck_true("оборванный список proxies не заменил прежнюю подписку", g_rc && !strcmp(rd(g_out),dos));
     wr(g_out, sb);
     fixture("main", "body", "{}");
     fixture("json", "body", xr);
