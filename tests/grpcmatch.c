@@ -228,13 +228,15 @@ static void t_halfclose(void) {
     rc=transport_read(&c,out,sizeof(out),&got);
     check(transport_read_end(&c,rc)==1,"verified terminal grpc-status0 is clean EOF");transport_close(&c);
     check(!open_stream(&c),"missing-trailer stream open");
-    n=frame(wire,FRH,FEND_HEADERS|FEND_STREAM,1,ok,sizeof(ok));write(g_srv,wire,n);
+    n=frame(wire,FRH,FEND_HEADERS|FEND_STREAM,1,ok,sizeof(ok));
+    check(write(g_srv,wire,n)==(ssize_t)n,"записаны кадры ответа");
     transport_read(&c,out,sizeof(out),&got);rc=transport_read(&c,out,sizeof(out),&got);
     check(transport_read_end(&c,rc)==2,"missing grpc-status is error rather than EOF");transport_close(&c);
     check(!open_stream(&c),"partial-message stream open");
     n=frame(wire,FRH,FEND_HEADERS,1,ok,sizeof(ok));mn=grpc_msg(message,"tail");
     n+=frame(wire+n,FRD,0,1,message,mn-2);
-    n+=frame(wire+n,FRH,FEND_HEADERS|FEND_STREAM,1,trailers,sizeof(trailers));write(g_srv,wire,n);
+    n+=frame(wire+n,FRH,FEND_HEADERS|FEND_STREAM,1,trailers,sizeof(trailers));
+    check(write(g_srv,wire,n)==(ssize_t)n,"записаны кадры ответа");
     transport_read(&c,out,sizeof(out),&got);rc=transport_read(&c,out,sizeof(out),&got);
     check(transport_read_end(&c,rc)==2,"partial gRPC message with status0 is truncation");transport_close(&c);
 }
@@ -250,6 +252,8 @@ int main(void) {
         static const unsigned char v5[] = { 0x84, 0x80, 0x80, 0x80, 0x00 };   /* 4, пять байт — законно */
         static const unsigned char v5big[] = { 0xFF, 0xFF, 0xFF, 0xFF, 0x7F };  /* больше 2^32 */
         static const unsigned char v7[] = { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 };
+        t_varint((const unsigned char[]){5}, 1, "abcd", 0, "поле длиннее сообщения: отказ до выдачи данных");
+        t_varint((const unsigned char[]){0x80}, 1, "", 0, "длина оборвалась на границе сообщения");
         t_varint(v5, sizeof(v5), "abcd", 1, "varint длины из 5 байт: данные отданы");
         t_varint(v5big, sizeof(v5big), "abcd", 0, "varint из 5 байт сверх uint32: отказ");
         t_varint(v7, sizeof(v7), "abcd", 0, "varint из 7 байт: отказ");
