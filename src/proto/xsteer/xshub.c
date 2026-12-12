@@ -1943,7 +1943,7 @@ static void *v2_accept(void *arg) {
     struct v2_peer *p = calloc(1, sizeof(*p));
     uint16_t mask = XS_TUN | XS_LINK;
     if (*g_conf.service_dir) mask |= XS_DOWN;
-    if (g_conf.resolver_port) mask |= XS_DNS;
+    if (g_conf.resolver_port || *g_conf.service_dir || g_conf.nodes_n) mask |= XS_DNS;
     uint64_t until=0;
     static _Atomic int active;
     if (!p) { close(fd); goto done; }
@@ -1965,7 +1965,7 @@ static void *v2_accept(void *arg) {
         if (++active<=8) {
             if (p->s.channel.mode>=XS_MESH && (!until || p->s.channel.mode==XS_TEST_PATH))
                 inner=xp_serve(&p->s,&g_conf,&g_sec,until!=0);
-            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,g_conf.resolver_port);
+            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,&g_conf);
             else if (!until) xs_service_serve(&p->s,&g_conf);
         }
         active--;
