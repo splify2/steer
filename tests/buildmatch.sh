@@ -782,7 +782,7 @@ if [ -x ./build/steer ] && [ -x ./build/pkhooks ]; then
     sh tests/plugroot.sh "$pr/plugins" build >/dev/null
     for c in apply status diag explain outputs needs-dnsd dnsd failover fit \
              vless-nodes vless-probe sub-fetch sub-quota hysteria2-nodes proxy-nodes warp-scan warp-reg obfs-server; do
-        cat README.md docs/guide.md | grep -q "\`$c" || continue
+        grep -q "\`$c" README.md docs/guide.md || continue
         STEER_PLUGINS_ROOT="$pr/plugins" ./build/steer help "$c" >/dev/null 2>&1 || bad_cmd="$bad_cmd$c "
     done
     rm -rf "$pr"
