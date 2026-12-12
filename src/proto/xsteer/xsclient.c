@@ -617,6 +617,27 @@ static void probe_start(struct spoke *s, long long now) {
      * воркер. Четыре независимых пробоя дали бы вчетверо больше служебных кадров и четыре
      * мнения об одном и том же числе. */
     if (s->conn_id) { s->probing = 0; return; }
+    s->probe_next = 0;
+    /* После переподключения предел хаба или исходящего интерфейса мог
+     * стать меньше уже проверенного размера. Его нельзя превышать даже пробой. */
+    if (s->mtu_confirmed > s->mtu_agreed) {
+        s->mtu_confirmed = 0;
+        g_mtu_pub = 0;
+    }
+    if (s->mtu_agreed <= XS_MTU_FLOOR) {
+        s->probing = 0;
+        mtu_apply(s, s->dev, s->mtu_agreed, "согласованный предел не требует проб");
+        /* Хаб принимает объявления начиная с XS_MTU_FLOOR. */
+        if (s->mtu_agreed == XS_MTU_FLOOR) {
+            g_mtu_pub = XS_MTU_FLOOR;
+            uint8_t fin[8];
+            size_t n = xs_mtu_build(fin, sizeof(fin), XS_MTU_FLOOR);
+            if (n) send_frame(s, fin, n, now);
+        }
+        return;
+    }
+    if (!s->mtu_confirmed && s->mtu > XS_MTU_FLOOR)
+        mtu_apply(s, s->dev, XS_MTU_FLOOR, "начинаю с безопасного низа, проверяю путь");
     s->p_tries = 0;
     s->p_steps = 0;
     s->probe_sent = 0;
@@ -633,7 +654,6 @@ static void probe_start(struct spoke *s, long long now) {
         s->p_cur = xs_mtu_next(s->p_lo, s->p_hi, s->mtu_agreed);
         s->probing = s->p_cur > 0;
     }
-    (void)now;
 }
 
 /* Как часто перепроверять путь. Переменной окружения хватает ровно для стенда: живая звезда
@@ -716,6 +736,7 @@ static void session_down_why(struct spoke *s, const char *why) {
     memset(&s->tx, 0, sizeof(s->tx));
     memset(&s->rx, 0, sizeof(s->rx));
     s->up = 0;
+    s->mtu_told = 0;
     if (s->conn_id) stats_publish(s);
     xs_conn_close(&s->conn);
 }
@@ -1588,7 +1609,7 @@ static void *worker_main(void *arg) {
         char ifn[32] = "";
         int link = xs_egress_mtu(s->conn.saddr, ifn, sizeof(ifn));
         if (link > 0) {
-            s->mtu_limit = xs_mtu(link);
+            s->mtu_limit = xs_mtu_clamp(xs_mtu(link));
             snprintf(s->link_if, sizeof(s->link_if), "%s", ifn);
         }
     }
@@ -1625,8 +1646,6 @@ static void *worker_main(void *arg) {
              * событие, которое к MTU отношения не имеет; проверку прежнего значения делает
              * первая же проба и стоит она 300 мс. Риск назван прямо: если путь всё-таки
              * сузился ИМЕННО в этот момент, полноразмерные пакеты пропадают эти 300 мс. */
-            if (!s->mtu_confirmed && s->mtu_agreed > XS_MTU_FLOOR && s->mtu > XS_MTU_FLOOR)
-                mtu_apply(s, dev, XS_MTU_FLOOR, "начинаю с безопасного низа, проверяю путь");
             probe_start(s, xs_now_ms());
             state_write(s);
         }

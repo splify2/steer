@@ -197,5 +197,28 @@ int main(void) {
         rmdir(dir);
     }
 
+    {
+        static struct spoke s;
+        s.dev = "xs-test";
+        s.conn.fd = -1;
+        s.mtu = s.mtu_confirmed = g_mtu_pub = 1439;
+        s.mtu_agreed = 1339;
+        probe_start(&s, 1000);
+        check("новый предел ограничил первую пробу", 1339, s.p_cur);
+        check("после сужения пришли к безопасному размеру", XS_MTU_FLOOR, s.mtu);
+        check("прежний размер не публикуется", 0, g_mtu_pub);
+        s.mtu = 1439;
+        s.mtu_agreed = XS_MTU_FLOOR;
+        s.probe_next = 99;
+        probe_start(&s, 1100);
+        check("предел ровно на нижней границе применён", XS_MTU_FLOOR, s.mtu);
+        check("публикация нижней границы без проб", XS_MTU_FLOOR, g_mtu_pub);
+        check("старый таймер проб снят", 0, s.probe_next);
+        s.conn_id = 1;
+        s.mtu_told = 1400;
+        session_down(&s);
+        check("новая сессия снова объявит MTU", 0, s.mtu_told);
+    }
+
     return unit_done("spokematch");
 }
