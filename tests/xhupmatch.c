@@ -604,6 +604,15 @@ static void t_session(void) {
     check(strlen(id) == 36 && id[14] == '4', "UUID после прерывания чтения случайных байтов");
 }
 
+static void t_direct_node(void) {
+    struct xh_request_state x = {0};
+    struct tr_node n = {.host="::1", .type="xhttp", .security="none", .mode="stream-one"};
+    char id[40] = "";
+    int rc = xh_prepare(&x, &n, XH_STREAM_ONE, id);
+    check(!rc && x.node.sni && !*x.node.sni && !strcmp(x.authority, "[::1]"), "XHTTP без SNI берёт адрес прямого узла");
+    free(x.node_mem);
+}
+
 static void t_authority_bounds(void) {
     struct transport t;memset(&t,0,sizeof(t));
     char authority[140];memset(authority,'a',sizeof(authority)-1);authority[sizeof(authority)-1]=0;
@@ -742,6 +751,7 @@ int main(int argc, char **argv) {
     t_aux_errors();
     t_session();
     t_authority_bounds();
+    t_direct_node();
     t_live_before_first_request();
     t_packet_up_goaway();
     t_aux();

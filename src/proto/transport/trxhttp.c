@@ -490,7 +490,7 @@ int xh_prepare(struct xh_request_state *x, const struct tr_node *n, enum xhttp_m
      * домен, которым прикрывается сервер), иначе адрес. Сервер с заданным host сравнивает его с
      * :authority и на любое другое имя отвечает 404 (hub.go). */
     const char *authority = n->http_host && n->http_host[0] ? n->http_host
-                          : n->sni[0] ? n->sni : n->host;
+                          : n->sni && n->sni[0] ? n->sni : n->host;
     char abuf[136];
     if (authority == n->host && strchr(authority, ':')) {   /* адрес IPv6 в :authority — в скобках */
         int count = snprintf(abuf, sizeof(abuf), "[%s]", authority);
@@ -536,7 +536,11 @@ int xh_prepare(struct xh_request_state *x, const struct tr_node *n, enum xhttp_m
     const char *suffix = with_headers ? xhttp_query(n) : id;
     if (snprintf(x->up_path, sizeof x->up_path, "%s%s", path, suffix) >= (int)sizeof x->up_path)
         return H2_ETOOBIG;
-    return node_keep(x, n, layout ? &profile : NULL) ? TR_ESOCK : 0;
+    if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
+    /* Прямой вызов транспорта может обойти разбор подписки. Для установщика
+     * связи отсутствие SNI представлено пустой строкой. */
+    if (!x->node.sni) x->node.sni = "";
+    return 0;
 }
 
 /* Общий код запросов для выделенной и разделяемой связи. */
