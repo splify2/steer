@@ -48,7 +48,7 @@ static int set_hostport(struct vless_node *n, const char *s, size_t len) {
         SL_SET(n, host, buf, strlen(buf));
     }
     n->port = sl_port_of(colon + 1);
-    return (n->host[0] && n->port) ? 0 : -1;
+    return (n->host[0] && n->port && !n->trunc_what) ? 0 : -1;
 }
 
 /* Разобрать параметры запроса (?a=b&c=d) ссылки: поля транспорта/безопасности (sl_link_param) плюс
@@ -200,7 +200,8 @@ static int ss_parse(const char *url, struct px_node *n) {
             /* чистый base64 от "method:pass" */
             char dec[PX_PASS_MAX * 2];
             size_t dn = b64_decode(ui, ulen, dec, sizeof(dec));
-            dec[dn < sizeof(dec) ? dn : sizeof(dec) - 1] = '\0';
+            if (dn >= sizeof(dec) || memchr(dec, 0, dn)) return -1;
+            dec[dn] = '\0';
             memcpy(ui, dec, strlen(dec) + 1);
         } else {
             sl_pct_decode(ui);
@@ -208,26 +209,28 @@ static int ss_parse(const char *url, struct px_node *n) {
         char *colon = strchr(ui, ':');
         if (!colon) return -1;
         *colon = '\0';
-        snprintf(method, sizeof(method), "%s", ui);
+        snprintf(method, sizeof(method), "%.63s", ui);
         if (strlen(colon + 1) >= sizeof(pass)) pass_long = 1;
-        snprintf(pass, sizeof(pass), "%s", colon + 1);
+        else strcpy(pass, colon + 1);
         hp = at + 1;
     } else {
         /* Старая форма: ss://base64(method:pass@host:port). */
         char dec[PX_PASS_MAX * 3];
         size_t dn = b64_decode(p, (size_t)(body_end - p), dec, sizeof(dec));
-        dec[dn < sizeof(dec) ? dn : sizeof(dec) - 1] = '\0';
+        if (dn >= sizeof(dec) || memchr(dec, 0, dn)) return -1;
+        dec[dn] = '\0';
         char *a2 = strrchr(dec, '@');    /* «@» бывает в пароле, в хосте — нет */
         char *colon = strchr(dec, ':');
         if (!a2 || !colon || colon > a2) return -1;
         *colon = '\0';
         *a2 = '\0';
-        snprintf(method, sizeof(method), "%s", dec);
+        snprintf(method, sizeof(method), "%.63s", dec);
         if (strlen(colon + 1) >= sizeof(pass)) pass_long = 1;
-        snprintf(pass, sizeof(pass), "%s", colon + 1);
+        else strcpy(pass, colon + 1);
         if (set_hostport(&n->vn, a2 + 1, strlen(a2 + 1)) != 0) return -1;
         hp = NULL;
     }
+    if (hp && body_end > hp && body_end[-1] == '/') body_end--;
     if (hp && set_hostport(&n->vn, hp, (size_t)(body_end - hp)) != 0) return -1;
     if (hash) sl_set_name(n->vn.name, sizeof(n->vn.name), hash + 1);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
@@ -247,8 +250,8 @@ static int ss_parse(const char *url, struct px_node *n) {
     /* plugin — не поддержан: обфускаторы ss (v2ray-plugin, obfs) — отдельная связка, которой у нас
      * нет, и молчаливое игнорирование увело бы на сервер, ждущий плагин. */
     if (q) {
-        for (const char *s = q; s + 7 <= end; s++)
-            if (!strncmp(s, "plugin=", 7) && s[7] != '&' && s[7] != '\0') {
+        for (const char *s = q + 1; end - s > 7; s++)
+            if ((s == q + 1 || s[-1] == '&') && !memcmp(s, "plugin=", 7) && s[7] != '&') {
                 snprintf(n->skip_reason, sizeof(n->skip_reason), "plugin= не поддержан");
                 return 1;
             }
@@ -351,9 +354,9 @@ static int http_parse(const char *url, struct px_node *n, int tls) {
     p += 3;
     const char *hash = strchr(p, '#');
     const char *end = hash ? hash : p + strlen(p);
-    const char *slash = memchr(p, '/', (size_t)(end - p));
-    const char *q = memchr(p, '?', (size_t)((slash ? slash : end) - p));
-    const char *body_end = q ? q : slash ? slash : end;
+    const char *q = memchr(p, '?', (size_t)(end - p));
+    const char *slash = memchr(p, '/', (size_t)((q ? q : end) - p));
+    const char *body_end = slash ? slash : q ? q : end;
     const char *at = memchr(p, '@', (size_t)(body_end - p));
     int ui_long = 0;
     if (at) {
@@ -374,7 +377,7 @@ static int http_parse(const char *url, struct px_node *n, int tls) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "имя или пароль http длиннее поля (%d/%d байт)", PX_USER_MAX - 1, PX_PASS_MAX - 1);
         return 1;
     }
-    snprintf(n->vn.type, sizeof(n->vn.type), "%s", n->vn.type[0] ? n->vn.type : "tcp");
+    if (!n->vn.type[0]) strcpy(n->vn.type, "tcp");
     snprintf(n->vn.security, sizeof(n->vn.security), tls ? "tls" : "none");
     if (tls && !n->vn.sni[0] && sl_host_is_name(n->vn.host))
         sl_set_field(n->vn.sni, sizeof(n->vn.sni), n->vn.host, strlen(n->vn.host));
@@ -407,10 +410,10 @@ static int vj_get(const char *json, const char *key, char *out, size_t cap) {
     const char *p = json;
     while ((p = strstr(p, pat))) {
         const char *c = p + kl;
-        while (*c == ' ' || *c == '\t') c++;
+        c += strspn(c, " \t\r\n");
         if (*c != ':') { p += kl; continue; }
         c++;
-        while (*c == ' ' || *c == '\t') c++;
+        c += strspn(c, " \t\r\n");
         size_t o = 0;
         int cut = 0;
         if (*c == '"') {
@@ -427,7 +430,7 @@ static int vj_get(const char *json, const char *key, char *out, size_t cap) {
                 o += el;
             }
         } else {
-            while (*c && *c != ',' && *c != '}' && *c != ' ') {
+            while (*c && *c != ',' && *c != '}' && !strchr(" \t\r\n", *c)) {
                 if (o + 1 >= cap) { cut = 1; break; }
                 out[o++] = *c++;
             }
@@ -492,13 +495,13 @@ static int vmess_body(const char *json, struct px_node *n) {
     else if (!strcasecmp(scy, "none") || !strcasecmp(scy, "zero")) {
         /* none и zero (тело без AEAD) не поддержаны: podkop/коннектор их не выдаёт, а без шифра тела
          * у vmess нет и проверки — отдельный путь без выигрыша (docs/proxy.md). */
-        snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.20s не поддержан (нужен aes-128-gcm или chacha20-poly1305)", scy);
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.4s не поддержан (нужен aes-128-gcm или chacha20-poly1305)", scy);
         return 1;
     }
     else { snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.20s не поддержан", scy); return 1; }
     /* Транспорт: net → type; у ws/httpupgrade host→Host, path; grpc serviceName=path. */
     char net[16] = "tcp";
-    vj_get(json, "net", net, sizeof(net));
+    if (!vj_get(json, "net", net, sizeof(net))) strcpy(net, "tcp");
     if (!strcmp(net, "h2")) snprintf(n->vn.type, sizeof(n->vn.type), "xhttp");   /* h2 ≈ xhttp stream */
     else snprintf(n->vn.type, sizeof(n->vn.type), "%s", net);
     /* type у v2rayN — вид маскировки tcp: «http» — HTTP-заголовок, которого клиент не шлёт
@@ -545,6 +548,9 @@ static int vmess_body(const char *json, struct px_node *n) {
 
 int px_parse_url(const char *url, struct px_node *n, enum px_proto want) {
     memset(n, 0, sizeof(*n));
+    /* Строковые поля не могут содержать нулевой байт. */
+    const char *nul = strstr(url, "%00");
+    if (nul && nul < url + strcspn(url, "#")) return -1;
     int rc = -1;
     if (!strncmp(url, "trojan://", 9)) rc = trojan_parse(url, n);
     else if (!strncmp(url, "ss://", 5)) rc = ss_parse(url, n);

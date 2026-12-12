@@ -44,6 +44,20 @@ static void test_parse(void) {
     check("socks4a", 0, px_parse_url("socks4a://h.example:1080", &n, 0));
     check("socks4 с паролем — негоден", 1, px_parse_url("socks4://u:p@h.example:1080", &n, 0));
 
+    check("https: параметры после /", 0, px_parse_url("https://h.example:443/?sni=alias.example", &n, 0));
+    check_str("https: SNI сохранён", "alias.example", n.vn.sni);
+    px_parse_url("https://h.example:443?type=ws&path=/a", &n, 0);
+    check_str("https: транспорт сохранён", "ws", n.vn.type);
+    check("ss: разделитель пути SIP002", 0, px_parse_url("ss://aes-128-gcm:p@h.example:1/?x=1", &n, 0));
+    check("ss: noplugin не означает plugin", 0, px_parse_url("ss://aes-128-gcm:p@h.example:1?noplugin=x", &n, 0));
+    check("ss: plugin после /", 1, px_parse_url("ss://aes-128-gcm:p@h.example:1/?plugin=obfs", &n, 0));
+    check("socks: ноль внутри пароля", 1, px_parse_url("socks5://u:p%00tail@h.example:1", &n, 0) != 0);
+    check("ss: ноль в пароле base64", 1, px_parse_url("ss://YWVzLTEyOC1nY206cAB0YWls@h.example:1", &n, 0) != 0);
+    char longhost[256];
+    snprintf(longhost, sizeof longhost, "http://%0130d:80", 1);
+    check("http: хост длиннее поля", 1, px_parse_url(longhost, &n, 0) != 0);
+    check("vmess: перенос перед портом", 0, px_parse_url("vmess://eyJpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImFkZCI6ImV4YW1wbGUub3JnIiwicG9ydCI6CjQ0M30=", &n, 0));
+    check_str("vmess: по умолчанию tcp", "tcp", n.vn.type);
     check("http basic", 0, px_parse_url("http://u:p@h.example:3128", &n, 0));
     check_str("http proto", "http", px_proto_name(n.proto));
     check_str("http security none", "none", n.vn.security);
