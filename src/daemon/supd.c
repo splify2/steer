@@ -848,6 +848,12 @@ static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {
 
 /* ---- резолвер: таблица в трубу ------------------------------------------------------------ */
 
+/* Конец демона не должен ждать, пока помощник разберёт предыдущую порцию. */
+static int supd_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 static void tab_close(struct supd *s) {
     if (s->dn_fd >= 0) {
         if (s->dn_out || s->dn_ack) loop_fd_del(s->l, s->dn_fd);
@@ -1525,15 +1531,19 @@ static void ad_conn_cb(struct supd *s) {
     s->ad_ans[s->ad_an] = '\0';
     if (!memchr(s->ad_ans, '\n', s->ad_an) && s->ad_an < sizeof(s->ad_ans) - 1) return;
     if (!strcmp(s->ad_ans, "ok\n")) {
-        fcntl(s->ad_p1, F_SETFL, fcntl(s->ad_p1, F_GETFL) | O_NONBLOCK);
         tab_close(s);
-        if(s->ad_legacy) s->dn_fd=s->ad_p1;
-        else if(tab_socket_attach(s,s->ad_p1)!=0) {
-            close(s->ad_p1);s->ad_p1=-1;ad_spawn_own(s);return;
-        }
+        int fd = s->ad_p1;
         s->ad_p1 = -1;
         s->ad_ph = 0;
         loop_timer_stop(s->ad_tm);
+        if (supd_nonblock(fd) < 0 || (!s->ad_legacy && tab_socket_attach(s, fd) != 0)) {
+            /* Ответ «ok» уже пришёл. Резолвер жив, поэтому повторяем забор
+             * по паузе, как при ошибке передачи таблицы. */
+            close(fd);
+            child_cb(s->l, s->ad_pid, -1, s);
+            return;
+        }
+        if (s->ad_legacy) s->dn_fd = fd;
         fprintf(stderr, "steer[info] supervise: dnsd подхвачен (pid %d) — резолвер пережил прежний "
                         "демон\n", (int)s->ad_pid);
         if (!tab_send(s, 1, NULL)) {
@@ -1651,6 +1661,7 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     s->replace_pid = 0;
     int p[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) != 0) return -1;
+    if (supd_nonblock(p[1]) < 0) { close(p[0]); close(p[1]); return -1; }
     const char **av = malloc((10 + s->dnsd_flag_n) * sizeof(*av));
     if (!av) { close(p[0]); close(p[1]); return -1; }
     size_t n = 0;
@@ -1683,7 +1694,6 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     }
     free(av);
     close(p[0]);
-    fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
     tab_close(s);
     if (loop_child(s->l, pid, child_cb, s) != 0) {
         /* Без регистрации SIGCHLD не снимет pid из слота и не назначит повтор. */
@@ -1770,8 +1780,7 @@ static int start_one(struct helper *h, void *arg) {
         close(p[1]);
         /* Не публиковать pid, за которым цикл не сможет следить. Иначе после выхода
          * процесса слот останется занят, а блокирующее чтение остановит весь демон. */
-        int flags = fcntl(p[0], F_GETFL);
-        if (flags < 0 || fcntl(p[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+        if (supd_nonblock(p[0]) < 0 ||
             loop_fd_add(s->l, p[0], EPOLLIN, ev_cb, s) != 0 ||
             loop_child(s->l, pid, child_cb, s) != 0) {
             loop_fd_del(s->l, p[0]);
@@ -1876,6 +1885,16 @@ void supd_fixture_ad_timeout(struct supd *s, pid_t pid) {
     s->ad_pid = pid;
     s->ad_ph = 3;
     ad_timer(s->l, s->ad_tm, s);
+}
+
+void supd_fixture_ad_reply(struct supd *s, pid_t pid, int conn, int table) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 1;
+    s->dn_conn = conn;
+    s->ad_p1 = table;
+    ad_conn_cb(s);
 }
 
 /* One isolated supervisor, no orphan scan or DNS adoption. The test drives the

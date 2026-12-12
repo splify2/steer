@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "helpers.h"
@@ -313,6 +314,32 @@ static void no_plan(void) {
 }
 
 void supd_fixture_ad_timeout(struct supd *s, pid_t pid);
+void supd_fixture_ad_reply(struct supd *s, pid_t pid, int conn, int table);
+static void no_table_watch(void) {
+    /* Резолвер ответил «ok», но цикл не принял сокет квитанций. Пока
+     * он обслуживает старую таблицу, второй процесс занял бы тот же порт. */
+    struct helper dns = {.cmd = "dnsd", .table = 1, .evfd = -1, .pid = last_pid,
+                         .delay_ms = HELPERS_DELAY_MS};
+    assert((daemon_state.loop = loop_new()));
+    s = supd_hy2_fixture_init(&daemon_state, 0, &f);
+    helpers_merge(f.set, &dns, 1);
+    int conn[2], table[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, conn));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, table));
+    assert(write(conn[0], "ok\n", 3) == 3);
+    writer = table[0];
+    fail_add = 2;
+    supd_fixture_ad_reply(s, last_pid, conn[1], table[1]);
+    fail_add = 0;
+    assert(!dns_forks);
+    assert(!slot()->pid && loop_timer_armed(f.timer));
+    char ch;
+    assert(recv(conn[0], &ch, 1, MSG_DONTWAIT) == 0);
+    assert(recv(table[0], &ch, 1, MSG_DONTWAIT) == 0);
+    close(conn[0]);
+    teardown();
+}
+
 static void disabled_during_adopt(void) {
     /* Резолвер прежнего демона уже гаснет. Выключение движка убирает
      * его из плана до того, как сработает таймер замены. */
@@ -338,6 +365,7 @@ int main(void) {
     }
     framing(); orders(); backoff(); repeated(); scopes(); reloads();
     disabled_during_adopt();
+    no_table_watch();
     no_plan();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;
