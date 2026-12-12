@@ -25,6 +25,20 @@ int group_carded(const struct output *o) { return o->grp.members_n != 0; }
 void conntrack_evict(unsigned mark, unsigned mask) { (void)mark; (void)mask; }
 
 static int evictions;
+/* Снимок группы: под первую метку память есть, под следующую уже нет. */
+static int fail_grow;
+static void *marks;
+void *__real_realloc(void *, size_t);
+void __real_free(void *);
+void *__wrap_realloc(void *old, size_t size) {
+    if (!fail_grow) return __real_realloc(old, size);
+    if (old) return NULL;
+    return marks = __real_realloc(NULL, size);
+}
+void __wrap_free(void *p) {
+    if (p == marks) marks = NULL;
+    __real_free(p);
+}
 static unsigned last_mark, last_mask;
 int __wrap_ctnl_evict_mark(uint32_t mark, uint32_t mask) {
     evictions++;
@@ -85,6 +99,9 @@ int main(void) {
         { .name = "b", .kind = &marked, .mark = 0x300000 },
     };
     sp.out = ports; sp.out_n = 3; sp.dns.mesh_clients = 0; rule.disabled = 0;
+    fail_grow = 1;
+    check(!reroute_snap(&sp) && !marks, "при нехватке памяти освобождены и метки незавершённого правила");
+    fail_grow = 0;
     evictions = 0;
     old = reroute_snap(&sp);
     ports[0].grp.cur = 1;
@@ -93,6 +110,25 @@ int main(void) {
     rule.disabled = 1;
     reroute_evict(old, &sp, &gr);
     check(evictions == 3, "удаление самого правила, напротив, затрагивает группу и оба листа");
+    reroute_snap_free(old);
+
+    /* В v2 имя правила не обязано быть уникальным. */
+    struct spec_rule same[] = { { .name = "web", .out = 1 }, { .name = "web", .out = 2 } };
+    sp.rule = same;
+    sp.rule_n = 2;
+    old = reroute_snap(&sp);
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions, "одноимённые правила: повторный apply не трогает обе метки");
+    same[0].out = 2;
+    same[1].out = 1;
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions, "перестановка одноимённых правил сохраняет оба выхода");
+    same[1].disabled = 1;
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(evictions == 1 && last_mark == ports[1].mark, "удаление одного из двух снимает только его метку");
     reroute_snap_free(old);
 
     /* Перекрытия: длинный [10,1000] накрывает короткие после себя; [2000,2010] отдельно. */
