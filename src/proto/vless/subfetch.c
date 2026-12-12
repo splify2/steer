@@ -319,7 +319,7 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
         used0 = prev.used0;
     }
 
-    char tmp[512];
+    char tmp[528];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) {
@@ -428,7 +428,7 @@ static int gunzip_inplace(const char *path) {
     fclose(f);
     struct gz *g = n == (size_t)sz ? gz_open(z, n) : NULL;
     unsigned char *buf = g ? malloc(16384) : NULL;
-    char out[520];
+    char out[536];
     snprintf(out, sizeof out, "%s.gz", path);
     FILE *o = buf ? fopen(out, "wb") : NULL;
     int ok = 0, big = 0;
@@ -597,14 +597,20 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
         fprintf(stderr, "steer: не сказано, куда положить подписку (--out)\n");
         return 2;
     }
-    char info[512];
+    /* Оставляем место под .json.tmp и .userinfo.tmp. Иначе после обрезки
+     * unlink временного файла мог удалить саму подписку. */
+    if (strlen(out_path) >= 512 || (info_path && strlen(info_path) >= 512)) {
+        printf("{\"ok\":false,\"error\":\"слишком длинный путь подписки\"}\n");
+        return 1;
+    }
+    char info[524];
     if (info_path && *info_path) snprintf(info, sizeof info, "%s", info_path);
     else info_for(out_path, info, sizeof info);
 
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
 
-    char tmp[512], hdrp[512];
+    char tmp[528], hdrp[528];
     snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
     snprintf(hdrp, sizeof hdrp, "%s.hdr", out_path);
     unlink(tmp); unlink(hdrp);
@@ -658,32 +664,39 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
     char jurl[1024];
     /* Повтор может вернуть только VLESS, потеряв все исходные узлы Hysteria2. */
     if (!usable && !st.hy2) {
-        size_t l = strlen(url);
-        int already = (l >= 5 && !strcmp(url + l - 5, "/json")) ||
-                      (l >= 6 && !strcmp(url + l - 6, "/json/"));
-        if (!already) {
-            snprintf(jurl, sizeof jurl, "%.*s/json",
-                     (int)(l && url[l - 1] == '/' ? l - 1 : l), url);
-            char tmp2[512], hdr2[512];
+        size_t end = strcspn(url, "?#");
+        size_t l = end;
+        if (l && url[l - 1] == '/') l--;
+        int already = l >= 5 && !memcmp(url + l - 5, "/json", 5);
+        if (!already && strlen(url) < sizeof jurl - 5) {
+            /* Параметры запроса принадлежат и новому пути. */
+            memcpy(jurl, url, l);
+            memcpy(jurl + l, "/json", 5);
+            strcpy(jurl + l + 5, url + end);
+            char tmp2[528], hdr2[528];
             snprintf(tmp2, sizeof tmp2, "%s.json.tmp", out_path);
             snprintf(hdr2, sizeof hdr2, "%s.json.hdr", out_path);
+            unlink(tmp2); unlink(hdr2);
+            int chosen = 0;
             int sent2 = 0;
             if (sub_get(jurl, tmp2, hdr2, have_id ? id : NULL, 0, &sent2, NULL, 0) == 1) {
                 struct vless_sub_stats st2;
                 size_t u2 = usable_nodes(tmp2, &st2);
                 if (u2 > 0 || st2.hy2) {
-                    /* Помогло — дальше работаем с этим ответом целиком: и файл, и его
-                     * заголовки, и ссылка, по которой обновлять в следующий раз. */
-                    rename(tmp2, tmp);
-                    rename(hdr2, hdrp);
-                    hdrs_load(hdrp, hdrs, sizeof hdrs);
+                    /* Публикуем выбранный файл одним rename ниже. Если
+                     * перенос не удастся, прежняя подписка останется целой. */
+                    unlink(tmp);
+                    strcpy(tmp, tmp2);
+                    chosen = 1;
+                    hdrs_load(hdr2, hdrs, sizeof hdrs);
                     usable = u2;
                     st = st2;
                     sent = sent2;
                     eff = jurl;
                 }
             }
-            unlink(tmp2); unlink(hdr2);
+            if (!chosen) unlink(tmp2);
+            unlink(hdr2);
         }
     }
 
@@ -758,6 +771,10 @@ int cmd_sub_quota(const char *url, const char *info_path) {
         fprintf(stderr, "steer: не сказано, где лежит остаток трафика (--info)\n");
         return 2;
     }
+    if (strlen(info_path) >= 512) {
+        printf("{\"ok\":false,\"error\":\"слишком длинный путь остатка трафика\"}\n");
+        return 1;
+    }
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
 
@@ -771,7 +788,7 @@ int cmd_sub_quota(const char *url, const char *info_path) {
      * отвечает отказом (405) — тогда обычная загрузка, но в ВЫБРОСНЫЙ файл: сама подписка не
      * меняется, поэтому и перечитывать клиента незачем. */
     {
-        char hdrp[512];
+        char hdrp[528];
         snprintf(hdrp, sizeof hdrp, "%s.head", info_path);
         unlink(hdrp);
         int sent = 0;
@@ -791,9 +808,9 @@ int cmd_sub_quota(const char *url, const char *info_path) {
         unlink(hdrp);
     }
 
-    char probe[512];
+    char probe[528];
     snprintf(probe, sizeof probe, "%s.probe", info_path);
-    char hdrp[512];
+    char hdrp[528];
     snprintf(hdrp, sizeof hdrp, "%s.probe.hdr", info_path);
     unlink(probe); unlink(hdrp);
     int sent = 0;

@@ -39,7 +39,14 @@
  * чистку значений заголовков надо там, где она живёт, а не через второй экземпляр. */
 #include "jsonw.h"
 #include "../src/tools/hwid.c"
+static int fail_json_move;
+static int fetch_rename(const char *from, const char *to) {
+    if (fail_json_move && strstr(from, ".json.tmp")) return -1;
+    return rename(from,to);
+}
+#define rename fetch_rename
 #include "../src/proto/vless/subfetch.c"
+#undef rename
 /* base64 названия подписки и разбор узлов — из sub.c, той же функцией, которой их читает
  * подъём туннеля. Исходник включается тем же приёмом; криптобиблиотеки он не требует. */
 #include "../src/proto/vless/sub.c"
@@ -312,7 +319,8 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     char p[512];
-    const char *key = strlen(q->url) >= 5 && !strcmp(q->url + strlen(q->url) - 5, "/json") ? "json" : "main";
+    size_t path_len = strcspn(q->url, "?#");
+    const char *key = path_len >= 5 && !strncmp(q->url + path_len - 5, "/json", 5) ? "json" : "main";
     snprintf(p, sizeof p, "%s/seen.method", T);
     wr(p, q->method ? q->method : "GET");
     snprintf(p, sizeof p, "%s/seen.headers", T);
@@ -628,7 +636,19 @@ static void t_empty(void) {
     ck_true("sing-box только с Hysteria2 сохранён", !g_rc && has(out, "\"foreign\":1") && !strcmp(rd(g_out),sb));
     fixture("main", "body", "{}");
     fixture("json", "body", xr);
+    fail_json_move = 1;
     out = cap(call_fetch);
+    ck_true("не вышло заменить файл из /json — нет ложного успеха", g_rc && has(out,"\"ok\":false"));
+    ck_true("при отказе rename не записали заглушку", !strcmp(rd(g_out),sb));
+    fail_json_move = 0;
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub/?format=all#feed");
+    out = cap(call_fetch);
+    ck_true("/json ставится перед параметрами", !g_rc && has(out,"/sub/json?format=all#feed") && !strcmp(rd(g_out),xr));
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub");
+    fixture("main","hdr","HTTP/1.1 200 OK\r\nprofile-title: Old\r\n");
+    fixture("json","hdr",NULL);
+    out = cap(call_fetch);
+    ck_true("без заголовков /json не берём старое название", !g_rc && !has(out,"Old"));
     ck_true("Hysteria из /json сохранён", !g_rc && has(out, "/sub/json") && !strcmp(rd(g_out),xr));
     fixture("main", "body", "hy2://x@h:443\n");
     fixture("json", "body", "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\","
@@ -642,6 +662,23 @@ static void t_empty(void) {
     fixture("main", "body", "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":1}]\n");
     cap(call_fetch);
     ck_true("оборванный JSON с узлом не заменяет файл", g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    /* Слишком длинные имена .tmp и .hdr совпадали с самим файлом. */
+    size_t off = (size_t)snprintf(g_out,sizeof g_out,"%s/",T);
+    while (off + 8 < sizeof g_out) { g_out[off++] = '.'; g_out[off++] = '/'; }
+    memset(g_out + off,'x',sizeof g_out - 1 - off);
+    g_out[sizeof g_out - 1] = 0;
+    wr(g_out,"hy2://old@one\n");
+    cap(call_fetch);
+    ck_true("длинный путь не затирает прежнюю подписку", g_rc && !strcmp(rd(g_out),"hy2://old@one\n"));
+    strcpy(g_info,g_out);
+    wr(g_info,"total=123\n");
+    fixture("main","rc","1");
+    cap(call_quota);
+    ck_true("длинный путь .head не стирает квоту", !strcmp(rd(g_info),"total=123\n"));
+    fixture("main","rc",NULL);
+    snprintf(g_info,sizeof g_info,"%s/sub.userinfo",T);
+    unlink(g_out);
+    snprintf(g_out,sizeof g_out,"%s/sub.txt",T);
     fixture("main", "body", NULL);
     fixture("json", "body", NULL);
 }
