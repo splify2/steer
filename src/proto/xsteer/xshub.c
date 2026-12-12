@@ -58,6 +58,7 @@
 #include "xshake.h"
 #include "xschannel.h"
 #include "xsservice.h"
+#include "xsmesh.h"
 #include "xsroute.h"
 #include "tun.h"
 #include "reality.h"
@@ -1917,6 +1918,8 @@ static void *worker_loop(void *arg) {
  * установленными сессиями владеет только этот цикл. */
 #define V2_SLOTS (XS_PEERS_MAX * XS_CONNS_MAX)
 struct v2_peer {
+    struct xp_meter meter;
+    struct xp_report remote;
     struct xs_session s;
     long long seen;
 };
@@ -1938,23 +1941,40 @@ static void v2_close(struct v2_peer *p) {
 static void *v2_accept(void *arg) {
     int fd = (int)(intptr_t)arg;
     struct v2_peer *p = calloc(1, sizeof(*p));
-    uint16_t mask = XS_TUN;
-    if (*g_conf.service_dir) mask |= XS_LINK | XS_DOWN;
+    uint16_t mask = XS_TUN | XS_LINK;
+    if (*g_conf.service_dir) mask |= XS_DOWN;
     if (g_conf.resolver_port) mask |= XS_DNS;
-    if (p && !xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
-        if (p->s.channel.mask != XS_TUN) {
-            static _Atomic int active;
-            if (++active <= 8) {
-                if (p->s.channel.mask == XS_DNS) xs_dns_serve(&p->s, g_conf.resolver_port);
-                else xs_service_serve(&p->s, &g_conf);
-            }
-            active--;
-            v2_close(p);
-        } else if (send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
-    } else {
-        close(fd);
-        free(p);
+    uint64_t until=0;
+    static _Atomic int active;
+    if (!p) { close(fd); goto done; }
+    for (;;) {
+        if (xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
+            close(fd);
+            free(p);
+            break;
+        }
+        if (until && until<p->s.channel.until) p->s.channel.until=until;
+        if (p->s.channel.mask == XS_TUN) {
+            /* Не вытесняем прежний путь, пока клиент не начал передачу на новом. */
+            const uint8_t *head;
+            if ((p->s.channel.mode==XS_PATH && xs_stream_wait(&p->s.stream,5,&head)) ||
+                send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
+            break;
+        }
+        int inner=0;
+        if (++active<=8) {
+            if (p->s.channel.mode>=XS_MESH && (!until || p->s.channel.mode==XS_TEST_PATH))
+                inner=xp_serve(&p->s,&g_conf,&g_sec,until!=0);
+            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,g_conf.resolver_port);
+            else if (!until) xs_service_serve(&p->s,&g_conf);
+        }
+        active--;
+        if (inner!=1 || until) { v2_close(p); break; }
+        until=p->s.channel.until;
+        xs_session_stop(&p->s);
+        mask=XS_TUN|XS_LINK;
     }
+done:
     v2_pending--;
     return NULL;
 }
@@ -2006,6 +2026,12 @@ static int v2_read(struct v2_table *t, struct v2_peer *p) {
         size_t n;
         int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
         if (rc <= 0) return rc;
+        if (op==XP_REPORT && id && p->s.channel.mode==XS_PATH) {
+            if (xp_decode(&p->remote,body,n) || p->remote.received>p->s.stream.tx_off) return -1;
+            xp_reply(&p->s,&g_conf,&p->meter,&p->remote,id);
+            p->seen=xs_now_ms();
+            continue;
+        }
         if (op != 1 || id) return -1;
         p->seen = xs_now_ms();
         if (n && body[0] == XS_CTL_BATCH) {
@@ -2013,6 +2039,32 @@ static int v2_read(struct v2_table *t, struct v2_peer *p) {
         } else v2_frame(t, body, n);
     }
     return 1;
+}
+
+static void v2_status(const struct v2_table *t) {
+    char path[560],tmp[576];
+    snprintf(path,sizeof(path),"%s/xlink.json",g_conf.service_dir);
+    snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+    int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return;
+    FILE *f=fdopen(fd,"w");
+    if (!f) {close(fd); return;}
+    fputc('{',f);
+    int comma=0;
+    for (int i=0;i<V2_SLOTS;i++) {
+        struct v2_peer *p=t->slot[i];
+        if (!p || !p->meter.at) continue;
+        char key[XS_KEY_B64+1];
+        xs_key_encode(p->s.key,key);
+        fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,p->s.conn_id);
+        struct xp_cap cap={.cpu=xp_cpu(p->s.tx.aead),.limit=g_conf.link_kbps};
+        xp_status(f,&p->remote,cap);
+        fputc('}',f);
+        comma=1;
+    }
+    fputs("}\n",f);
+    int ok=!ferror(f);
+    if (!fclose(f) && ok) rename(tmp,path);
 }
 
 static int v2_hub(struct tun_dev *tun) {
@@ -2027,6 +2079,7 @@ static int v2_hub(struct tun_dev *tun) {
         return 1;
     }
     struct v2_table t = { .tun = tun };
+    long long next_status=0;
     struct pollfd f[3 + V2_SLOTS] = {
         { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
         { .fd = tun->fd, .events = POLLIN }
@@ -2037,6 +2090,10 @@ static int v2_hub(struct tun_dev *tun) {
             struct xs_stream *st = t.slot[i] ? &t.slot[i]->s.stream : NULL;
             f[i+3].fd = st ? st->fd : -1;
             f[i+3].events = (short)(POLLIN | (st && xs_stream_busy(st) ? POLLOUT : 0));
+        }
+        if (*g_conf.service_dir && xs_now_ms()>=next_status) {
+            next_status=xs_now_ms()+5000;
+            v2_status(&t);
         }
         int drain = again;
         if (poll(f, 3 + V2_SLOTS, drain ? 0 : 1000) < 0) {

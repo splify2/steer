@@ -1,0 +1,19 @@
+#ifndef STEER_XSMESH_H
+#define STEER_XSMESH_H
+#include "xspath.h"
+struct xp_path { struct in_addr addr; uint16_t port; uint8_t transport, key[32]; };
+struct xp_dial {
+    const struct xs_conf *conf;
+    const struct xs_secrets *sec;
+    uint32_t mark;
+    int required;
+};
+int xp_dial(const struct xp_dial *d, const struct xp_path *p);
+int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
+             const struct xp_report *r, struct xp_quality *q);
+int xp_serve(struct xs_session *s, const struct xs_conf *c, const struct xs_secrets *sec, int nested);
+struct xp_stats xp_stats(int fd);
+void xp_status(FILE *f, const struct xp_report *r, struct xp_cap remote);
+void xp_reply(struct xs_session *s, const struct xs_conf *c, struct xp_meter *m, struct xp_report *peer,
+              uint32_t id);
+#endif

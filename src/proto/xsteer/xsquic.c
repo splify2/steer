@@ -15,10 +15,26 @@
 
 struct bridge {
     struct qc *q;
+    struct bridge *next;
+    int client;
+    struct qc_stats snapshot;
     int fd, dg, server, ready, dead;
     uint8_t rx[65536];
     size_t off, n;
 };
+
+/* ngtcp2 читает только его владелец. Снаружи доступна копия. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static struct bridge *head;
+int xs_quic_stats(int fd, struct qc_stats *out) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=head;
+    while (b && b->client!=fd) b=b->next;
+    if (b) *out=b->snapshot;
+    int rc=b?0:-1;
+    pthread_mutex_unlock(&lock);
+    return rc;
+}
 
 static void ready(void *arg) { ((struct bridge *)arg)->ready = 1; }
 
@@ -45,7 +61,22 @@ static void *pump(void *arg) {
     struct bridge *b = arg;
     uint8_t tx[16384];
     int opened = b->server;
+    pthread_mutex_lock(&lock);
+    b->next=head;
+    head=b;
+    pthread_mutex_unlock(&lock);
+    struct timespec prev={0};
     while (!b->dead) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC,&now);
+        if (now.tv_sec!=prev.tv_sec) {
+            prev=now;
+            struct qc_stats st;
+            qc_stats_get(b->q,&st);
+            pthread_mutex_lock(&lock);
+            b->snapshot=st;
+            pthread_mutex_unlock(&lock);
+        }
         if (b->ready && !opened) {
             int64_t sid;
             if (qc_stream_open(b->q, &sid) || sid != 0) break;
@@ -85,6 +116,11 @@ static void *pump(void *arg) {
             if (n <= 0 || qc_stream_send(b->q, 0, tx, (size_t)n, 0) != n) break;
         }
     }
+    pthread_mutex_lock(&lock);
+    struct bridge **ptr=&head;
+    while (*ptr!=b) ptr=&(*ptr)->next;
+    *ptr=b->next;
+    pthread_mutex_unlock(&lock);
     qc_close(b->q, 0);
     qc_free(b->q);
     close(b->fd);
@@ -105,6 +141,7 @@ static int start(struct bridge *b, int *dg) {
     }
     if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd)) {
         b->fd = fd[0];
+        b->client = fd[1];
         pthread_t th;
         if (!pthread_create(&th, NULL, pump, b)) {
             pthread_detach(th);
@@ -151,5 +188,6 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 }
 #endif
 #else
+int xs_quic_stats(int fd, struct qc_stats *out) { (void)fd; (void)out; return -1; }
 int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; return -1; }
 #endif
