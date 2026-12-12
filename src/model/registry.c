@@ -1,4 +1,6 @@
+#define _GNU_SOURCE
 #include <errno.h>
+#include <unistd.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +64,8 @@ static int registry_pair(char *line, unsigned *mark, int *table) {
 static int registry_plan_impl(struct spec *s, struct err *e, int *migration) {
     unsigned mask = spec_mark_write_mask(s);
     char path[512];
-    snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
+    int len = snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
+    if (len < 0 || (size_t)len >= sizeof(path)) return err_set(e, "%s", "слишком длинный путь реестра");
     FILE *f = fopen(path, "r");
     if (f) {
         char name[128];
@@ -227,11 +230,39 @@ char *registry_render(const struct spec *s, struct err *e) {
     return want;
 }
 
+/* status и apply могут пересечься. Открытый читателем файл остаётся целым,
+ * даже если параллельная запись оборвалась или закончилась заменой реестра. */
+static int publish_file(const char *dir, const char *path, const char *data, size_t n) {
+    char tmp[560];
+    int k = snprintf(tmp, sizeof(tmp), "%s/.steer.XXXXXX", dir);
+    if (k < 0 || (size_t)k >= sizeof(tmp)) return -1;
+    struct stat st;
+    mode_t mode = 0644;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) return -1;
+        mode = st.st_mode & 0777;
+    } else if (errno != ENOENT) return -1;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, data + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    int ok = off == n && fchmod(fd, mode) == 0;
+    if (close(fd) == 0 && ok && rename(tmp, path) == 0) return 0;
+    unlink(tmp);
+    return -1;
+}
+
 void registry_publish(const struct spec *s, const char *want) {
     /* status тоже сохраняет назначения; сравниваем весь текст, чтобы не писать прежнее
      * при каждом опросе, но удалять строки исчезнувших выходов. */
     char path[512];
-    snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
+    int len = snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
+    if (len < 0 || (size_t)len >= sizeof(path)) return;
     size_t wn = strlen(want);
     FILE *f = fopen(path, "r");
     if (f) {
@@ -243,11 +274,7 @@ void registry_publish(const struct spec *s, const char *want) {
         if (same) return;
     }
     mkdir(steer_state_dir(), 0755);
-    f = fopen(path, "w");
-    if (!f) return;   /* best effort: apply still works, next boot re-assigns */
-    fwrite(want, 1, wn, f);
-    fclose(f);
-    rt_tables_write(s);
+    if (publish_file(steer_state_dir(), path, want, wn) == 0) rt_tables_write(s);
 }
 
 int registry_assign(struct spec *s, struct err *e) {
@@ -289,7 +316,8 @@ static void rt_tables_write(const struct spec *s) {
     const char *dir = steer_rt_tables_dir();
     if (!dir) return;
     char path[512];
-    snprintf(path, sizeof(path), "%s/steer.conf", dir);
+    int len = snprintf(path, sizeof(path), "%s/steer.conf", dir);
+    if (len < 0 || (size_t)len >= sizeof(path)) return;
 
     size_t wcap = s->out_n * 64 + 1, wn = 0;   /* «таблица steer_имя\n» — не больше 64 байт */
     char *want = malloc(wcap);
@@ -320,10 +348,6 @@ static void rt_tables_write(const struct spec *s) {
     char *slash = strrchr(parent, '/');
     if (slash && slash != parent) { *slash = '\0'; mkdir(parent, 0755); }
     mkdir(dir, 0755);
-    f = fopen(path, "w");
-    if (f) {
-        fwrite(want, 1, wn, f);
-        fclose(f);
-    }
+    publish_file(dir, path, want, wn);
     free(want);
 }

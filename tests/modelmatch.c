@@ -883,10 +883,35 @@ static void t_registry_bad(void) {
     check("после обрыва читается следующая пара", 1, o[5].mark == 0x500000 && o[5].table == 308);
 }
 
+static void t_registry_readers(void) {
+    char p[320], q[320], line[128];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    snprintf(q, sizeof(q), "%s/steer.conf", g_tmp);
+    check("реестр первого выхода", 0, load("version: 2\noutputs: {old: {kind: interface, device: wg1}}\n"));
+    FILE *reg = fopen(p, "r"), *rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("смена выхода в реестре", 0, load("version: 2\noutputs: {fresh: {kind: interface, device: wg2}}\n"));
+    check("открытый реестр не меняется под читателем", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "old ", 4));
+    check("открытые имена таблиц не меняются под читателем", 1,
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_old\n"));
+    fclose(reg);
+    fclose(rt);
+    reg = fopen(p, "r");
+    rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("новый читатель видит новую пару", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "fresh ", 6) &&
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_fresh\n"));
+    fclose(reg);
+    fclose(rt);
+}
+
 int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
+    steer_set_rt_tables_dir(g_tmp);
     check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
     nested = 2;
     check("второй разбор v2 сохраняет отложенный отказ первого", 1,
@@ -904,6 +929,14 @@ int main(void) {
     t_line_class();
     t_names();
     t_registry_bad();
+    t_registry_readers();
+    char long_dir[512];
+    memset(long_dir, 'x', sizeof(long_dir)-1);
+    long_dir[sizeof(long_dir)-1] = 0;
+    steer_set_state_dir(long_dir);
+    struct err e = {0};
+    check("путь реестра не усекается", -1, registry_assign(&g_spec, &e));
+    steer_set_state_dir(g_tmp);
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_tmp);
     if (system(cmd) != 0) fprintf(stderr, "modelmatch: не убран %s\n", g_tmp);
