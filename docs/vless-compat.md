@@ -101,24 +101,70 @@
 | Поле | Формат и умолчание Xray | Было | Стало |
 |---|---|---|---|
 | `xhttpSettings`, `splithttpSettings`, `extra` | `xhttp`/`splithttp`. Первая секция приоритетна, `extra` заменяет остальные поля кроме `host`, `path`, `mode` | Плоский поиск отдельных имён | Выбор секции и объекта независимо от порядка ключей. Вложенные одноимённые ключи не мешают |
-| `mode` | `auto` выбирает `stream-one` с REALITY, иначе `packet-up`. При REALITY с отдельным скачиванием выбирается `stream-up` | Три режима | Те же, без отдельного скачивания. Транспорт HTTP/2, включая h2c без TLS. Ветвей HTTP/1.1 и HTTP/3 нет |
+| `mode` | `auto` выбирает `stream-one` с REALITY, иначе `packet-up`. При REALITY с отдельным скачиванием выбирается `stream-up` | Три режима | Все три режима, включая выбор при отдельном скачивании. Транспорт HTTP/2, включая h2c без TLS. Ветвей HTTP/1.1 и HTTP/3 нет |
 | `host`, `path` | Имя узла HTTP, затем SNI, затем адрес. Пустой путь даёт `/` | Не хватало YAML host, query попадала до сессии | Сохраняется `host` из YAML, кодируется путь, query следует за сессией и номером POST |
-| `headers` | Словарь строк без `Host`. Поддерживается параметр `User-Agent` | Игнорировался | На GET и каждом POST в обычном размещении. Общий предел поля 191 байт со служебными метками. Имена HTTP/2 строчные. Недопустимые заголовки и переполнение исключают узел |
+| `headers` | Словарь строк без `Host`. Поддерживается параметр `User-Agent` | Игнорировался | На GET и каждом POST, включая два специальных пакетных варианта. Общий предел поля 191 байт со служебными метками. Имена HTTP/2 строчные. Недопустимые заголовки и переполнение исключают узел |
 | `xPaddingBytes` | Число или диапазон. Ноль и отсутствие дают 100–1000 | Ноль мог дать пустую набивку и HTTP 400 | Ноль исправлен. В ссылке также `x_padding_bytes` из 3x-ui, в YAML `x-padding-bytes` |
 | `xPaddingObfsMode` | `false` использует `Referer` и `x_padding` | Обычная набивка и два специальных пакетных варианта | Добавлен `true` с сессией и номером в пути во всех трёх режимах |
 | `xPaddingPlacement`, `xPaddingKey`, `xPaddingHeader` | `queryInHeader`, `x_padding`, `X-Padding` при включённой опции | Два специальных варианта | При обычном расположении сессии поддерживаются `queryInHeader`, `header`, `cookie`, `query` |
 | `xPaddingMethod` | `repeat-x` или `tokenish` | Оба в специальных вариантах | Оба при включённой обфускации до 1000 байт. `tokenish` без включения опции по-прежнему исключает узел |
 | `noGRPCHeader` | `false`, в YAML `no-grpc-header` | Игнорировалось | При `true` нет автоматического Content-Type на потоковом POST |
-| `sessionIDPlacement`, `sessionIDKey`, `seqPlacement`, `seqKey` | Оба по умолчанию `path`. Для query/cookie — `x_session`, `x_seq`, для header — `X-Session`, `X-Seq` | Частично | `path` и два сочетания с `seqPlacement=query` из [таблицы клиента](vless.md#формат-подписки). В этих двух вариантах нет дополнительных `headers` |
+| `sessionIDPlacement`, `sessionIDKey`, `seqPlacement`, `seqKey` | Оба по умолчанию `path`. Для query/cookie — `x_session`, `x_seq`, для header — `X-Session`, `X-Seq` | Частично | `path` и два сочетания с `seqPlacement=query` из [таблицы клиента](vless.md#формат-подписки). В обоих вариантах можно передать дополнительные `headers` |
 | `sessionIDTable`, `sessionIDLength` | UUID при пустой таблице. Возможны именованные алфавиты и свой ASCII. В YAML `session-table`, `session-length` | UUID | UUID v4, параметры алфавита и длины не применяются |
 | `uplinkHTTPMethod`, `uplinkDataPlacement`, `uplinkDataKey` | `POST`, `auto`/`body`. Возможны заголовки `X-Data` и cookie `x_data` | Частично | Тело POST или специальный пакетный вариант с заголовками и GET/POST. Данных в cookie нет |
 | `uplinkChunkSize` | В заголовках по умолчанию 3000–4000, в cookie 2048–3072 байта | Фиксировано | В заголовках до 3500 знаков на часть, до 4000 исходных байт на пакет |
 | `scMaxEachPostBytes` | 1 000 000, YAML `sc-max-each-post-bytes` | Число или диапазон | Также в `extra`. Steer выбирает размер для каждого POST |
-| `scMinPostsIntervalMs` | 30 мс | Нет | Нет таймера отправки следующего POST |
+| `scMinPostsIntervalMs` | 30 мс | Нет | В `packet-up` первый запрос отправляется сразу. До следующего действует таймер сеанса. Число или диапазон в мс, в YAML `sc-min-posts-interval-ms` |
 | `noSSEHeader`, `scMaxBufferedPosts`, `scStreamUpServerSecs`, `serverMaxHeaderBytes` | Серверные поля, по умолчанию `false`, 30, 20–80 с, 8192 байта | — | Не настраивают клиент |
-| `xmux` | У пустого блока `maxConnections=3`, `hMaxRequestTimes=600-900`, `hMaxReusableSecs=1800-3000`. Ещё `maxConcurrency`, `cMaxReuseTimes`, `hKeepAlivePeriod` | Нет | Нет общего пула HTTP-соединений между сессиями. `reuse-settings` в YAML не управляет Steer |
-| `downloadSettings` | По умолчанию нет. Отдельная конфигурация потока для скачивания | Нет | Узел с отдельной конфигурацией пропускается с причиной |
-| `h2Params` | Дополнительные параметры HTTP/2 | Нет | Собственные настройки HTTP/2 |
+| `xmux` | У пустого блока `maxConnections=3`, `hMaxRequestTimes=600-900`, `hMaxReusableSecs=1800-3000`. Ещё `maxConcurrency`, `cMaxReuseTimes`, `hKeepAlivePeriod` | Нет | Общие соединения HTTP/2. Поддержаны все шесть полей. В YAML — `xhttp-opts.xmux` с именами через дефис, например `max-concurrency`. Поле `reuse-settings` не применяется |
+| `downloadSettings` | По умолчанию нет. Отдельная конфигурация потока для скачивания | Нет | Собственные `address`, `port`, `network`, `security` и настройки XHTTP в JSON или `extra`. Для `stream-up` и `packet-up`. Вложенное скачивание и сочетание с `stream-one` исключают узел |
+| `h2Params` | Настройки сервера HTTP/2 в `splithttp/hub.go` | Нет | Клиент их не применяет |
+
+### Общие соединения и раздельное скачивание
+
+Для совместимости прежний режим с выделенными связями сохранён у узлов без
+`xmux`, `downloadSettings` и `scMinPostsIntervalMs`. Достаточно одного из этих полей,
+чтобы включить общий цикл HTTP/2. Пустой объект `xmux` в Xray JSON включает
+умолчания из таблицы. Без явно заданного интервала в этом цикле действует 30 мс.
+Нулевой интервал также выбирает 30 мс. Диапазон с нулевой нижней и положительной
+верхней границей отключает ожидание, как в Xray.
+
+- `maxConcurrency` ограничивает число одновременных сеансов на связи.
+  `maxConnections` открывает связи до заданного числа и затем распределяет
+  сеансы по нагрузке. Одновременно задавать два положительных предела нельзя.
+- `cMaxReuseTimes` считает сеансы, включая первый. `hMaxRequestTimes` считает
+  запросы, в том числе GET и каждый пакет. `hMaxReusableSecs` ограничивает
+  возраст связи для новых запросов. Значения можно задавать диапазонами.
+  При исчерпании лимита запросов, истечении времени или GOAWAY следующий
+  пакет получает новую пригодную связь. Принятые потоки продолжают обмен.
+- `hKeepAlivePeriod` задаёт секунды без чтения до PING. Ноль означает 45 с,
+  отрицательное значение отключает проверку. На ответ даётся 15 с.
+  Steer хранит до восьми свободных соединений на процесс до 300 с.
+- Скачивание использует тот же идентификатор сеанса. Ему нужны адрес,
+  порт и транспорт `xhttp` или `splithttp`. Можно выбрать собственные путь,
+  Host, заголовки, `xmux` и защиту `none`, `tls` или `reality`. Проверка
+  сертификатов следует правилам выхода для обоих направлений. Вложенная
+  конфигурация `download-settings` в YAML не поддержана.
+
+Пример блока `xhttpSettings` для двух TLS-адресов одного сервера с общей
+таблицей сеансов. Защита выгрузки задаётся во внешнем `streamSettings`.
+
+```json
+{
+  "path": "/up",
+  "mode": "packet-up",
+  "xmux": {"maxConcurrency": 4, "hMaxRequestTimes": "600-900"},
+  "scMinPostsIntervalMs": "30-50",
+  "downloadSettings": {
+    "address": "down.example.org",
+    "port": 443,
+    "network": "xhttp",
+    "security": "tls",
+    "tlsSettings": {"serverName": "down.example.org", "alpn": ["h2"]},
+    "xhttpSettings": {"path": "/down", "xmux": {"maxConnections": 2}}
+  }
+}
+```
 
 ## TLS и REALITY
 
@@ -159,11 +205,20 @@
 
 ```sh
 python3 tests/transportprobe_build.py --wolfssl-library "$WOLFSSL_LIB" --output build/transportprobe
+python3 -B tests/transport_interop.py --probe build/transportprobe --xray "$XRAY" --xmux
+python3 -B tests/transport_interop.py --probe build/transportprobe --xray "$XRAY" --xmux --relay-sing-box "$SINGBOX"
 python3 -B tests/transport_interop.py --probe build/transportprobe --xray "$XRAY" --subscription --network grpc
 python3 -B tests/transport_interop.py --probe build/transportprobe --xray "$XRAY" --subscription --xhttp-padding 0
 python3 -B tests/transport_interop.py --probe build/transportprobe --xray "$XRAY" --subscription --padding-place cookie
 python3 -B tests/transport_interop.py --probe build/transportprobe --sing-box "$SINGBOX" --subscription --network ws
 ```
+
+В режиме `--xmux` стенд открывает два сеанса, считает TCP-соединения и сверяет
+два разных ответа. В `stream-up` и `packet-up` скачивание идёт через другой порт.
+В `packet-up` проверяются три запроса по 16 байт или меньше с интервалом 75 мс.
+XHTTP принимает Xray 26.11.9. У sing-box 1.14.7 нет входа XHTTP, поэтому
+`--relay-sing-box` проверяет передачу обоих направлений через его TCP-входы.
+Для проверки собственного транспорта sing-box служит пример с WS.
 
 Стенд запускает временный сервер и эхо на петлевом адресе. Профили собираются
 из примеров формата панелей, без загрузки пользовательской подписки. Стенд

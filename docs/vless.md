@@ -89,8 +89,8 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 | Clash / Mihomo YAML | `proxies` с `type: vless`, блоком и потоком `{…}`: `network`, `tls`, `servername`, `client-fingerprint`, `alpn`, `flow`, `packet-encoding`, `encryption`, `reality-opts`, `ws-opts` (включая `v2ray-http-upgrade`), `grpc-opts`, `xhttp-opts`; якоря `&` отбрасываются, алиасы `*` пропускаются |
 
 Узел, который клиент не умеет, но который сервер требует, получает причину при разборе:
-`tcp headerType=http`, неподдерживаемые размещения параметров xhttp, отдельный сервер скачивания
-(`downloadSettings`), `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Иной непустой `flow` отклоняется с указанием значения и примера узла в `skipped_reasons`. Длинные
+`tcp headerType=http`, неподдерживаемые размещения параметров xhttp, сочетание `stream-one`
+с `downloadSettings`, `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Иной непустой `flow` отклоняется с указанием значения и примера узла в `skipped_reasons`. Длинные
 значения (`encryption`, `pqv`) хранятся не в узле, а в общей таблице, которая растёт по числу значений
 (одинаковые значения — один экземпляр); в списке узлов (`vless-nodes`) видны режим шифрования и признак
 `pqv`, ключи не выводятся.
@@ -111,6 +111,11 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 `header`, `cookie`, `query`. Доступны `xPaddingKey`, `xPaddingHeader` и `xPaddingMethod`.
 Имена в Clash YAML пишутся через дефис, например `x-padding-obfs-mode`.
 
+Настройки `xmux` позволяют нескольким сеансам использовать общие соединения HTTP/2.
+У `stream-up` и `packet-up` можно задать отдельный адрес, защиту и параметры XHTTP
+для скачивания через `downloadSettings`. Интервал между пакетами выгрузки задаёт
+`scMinPostsIntervalMs`. [Пределы и пример конфигурации](vless-compat.md#общие-соединения-и-раздельное-скачивание).
+
 Для XHTTP `packet-up` с `xPaddingObfsMode: true` и номером пакета в query есть ещё два сочетания.
 
 | Сессия | Номер пакета | Набивка | Данные пакета |
@@ -121,6 +126,7 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 В первом случае GET скачивания идёт на `/путь/<сессия>?x_padding=<набивка>`, а у POST на тот же путь
 добавляется `x_seq=0`, `x_seq=1` и т. д. Это имена по умолчанию в Steer; их можно заменить через
 `x-padding-key` и `seq-key`. Базовый путь этого профиля задаётся без собственной query-строки и фрагмента.
+В обоих вариантах дополнительные `headers` передаются на скачивании и выгрузке.
 Во всех этих вариантах набивка — `repeat-x` или `tokenish` (Base62, длина по таблице Хаффмана HPACK),
 до 1000 байт. Без обфускации используется обычный `Referer` с `x_padding`; `auto` при TLS выбирает `packet-up`.
 
