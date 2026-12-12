@@ -5473,6 +5473,7 @@ static int t_spare_clock(void) {
 static int wait_step, expired_without_input, first_wait_ms, completed_wait_ms;
 static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms) {
     if (!wait_step) return epoll_wait(ep, ev, n, ms);
+    if (wait_step < 0) { errno = EIO; return -1; }
     struct conn *c = &g_conns[0];
     switch (wait_step++) {
     case 1:
@@ -5539,6 +5540,28 @@ static void t_worker_start(void) {
     }
     pthread_join(tid, NULL);
     check(w.state == 2 && !w.served, "рабочий сообщает об отказе epoll_ctl при запуске");
+
+    int tun_pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, tun_pair)) {
+        check(0, "пара для проверки слушателя"); return;
+    }
+    w = (struct worker){ .tun.fd = tun_pair[0] };
+    g_kport = 12345;
+    int listener = g_lfd0 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    wait_step = -1;
+    if (listener < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим слушателем");
+        close(tun_pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(w.state == 2 && !w.served && fcntl(listener, F_GETFD) < 0 && errno == EBADF,
+              "первый слушатель не встал в epoll — закрыт, рабочий не объявил готовность");
+    }
+    if (g_lfd0 >= 0) close(g_lfd0);
+    g_lfd0 = -1;
+    g_kport = 0;
+    wait_step = 0;
+    close(tun_pair[1]);
 
     /* В режиме нескольких очередей ядро может дать пакет до запуска соседей. */
     struct ring_work rw = { .mail.mu = PTHREAD_MUTEX_INITIALIZER };

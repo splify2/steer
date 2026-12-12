@@ -4123,14 +4123,12 @@ static void *worker_loop(void *arg) {
      * close() эту очередь отсоединяет (tun_detach в ядре уменьшает numqueues), и потоки
      * расходятся по живым. Проверено опытом, а не по памяти — build/qdetach.c: после
      * закрытия второй из двух очередей все 40 потоков пришли в первую. */
+    int efd = -1;
     int ep = epoll_create1(0);
     if (ep < 0) {
         fprintf(stderr, LOG_W "epoll недоступен (%s) — поток не запущен, "
                         "очередь отдана остальным\n", strerror(errno));
-        conn_table_free();
-        if (own_tun) close(tun_fd);
-        __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
-        return NULL;
+        goto start_failed;
     }
     /* Метки TUN, eventfd и слушателя не совпадают с номером соединения: слотов меньше SLOTS_IDX_MAX,
      * метки выше (TOK_*). */
@@ -4142,22 +4140,17 @@ static void *worker_loop(void *arg) {
         if (epoll_ctl(ep, EPOLL_CTL_ADD, tun_fd, &e) != 0) {
             fprintf(stderr, LOG_W "TUN не встал в epoll (%s) — поток не запущен, "
                             "очередь отдана остальным\n", strerror(errno));
-            close(ep);
-            conn_table_free();
-            close(tun_fd);
-            __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
-            return NULL;
+            goto start_failed;
         }
     }
     /* Побудка от установщиков: без неё готовое рукопожатие ждало опроса раз в 20 мс —
      * то есть до 20 мс сверху на КАЖДОЕ новое соединение. Отказ ядра не страшен: опрос
      * остаётся как запасной путь, просто с прежней ценой. */
-    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd >= 0) {
         struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = EFD_TOKEN } };
         if (epoll_ctl(ep, EPOLL_CTL_ADD, efd, &e) != 0) { close(efd); efd = -1; }
     }
-    g_conn_efd = efd;
     /* Слушатель TCP (R-152): у рабочего 0 — открытый в stack_run, у остальных свой (klisten_open).
      * Не встал у рабочего 1+ — соединения разберут остальные рабочие: группа SO_REUSEPORT раздаёт
      * только тем, кто в ней. */
@@ -4175,9 +4168,21 @@ static void *worker_loop(void *arg) {
                     g_kport, strerror(errno));
         } else {
             struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
-            epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &e);
+            if (epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &e) != 0) {
+                /* Пока сокет в группе SO_REUSEPORT, ему достаются соединения,
+                 * которых без события мы никогда не примем. */
+                fprintf(stderr, LOG_W "рабочий %d: слушатель TCP на порту %d не встал в epoll (%s)\n",
+                        w->id, g_kport, strerror(errno));
+                close(lfd);
+                lfd = -1;
+            }
+        }
+        /* Первый слушатель обязателен, как при открытии в stack_run. */
+        if (lfd < 0 && w->id == 0) {
+            goto start_failed;
         }
     }
+    g_conn_efd = efd;
     /* Читатель будит этот же eventfd: побудка от установщика и от читателя — одно и то же «проснись и
      * посмотри», а разбор всего сразу — в витке. Ставится ДО state: читатель не начнёт, пока не доложат
      * все, и увидит дескриптор. */
@@ -4630,6 +4635,14 @@ static void *worker_loop(void *arg) {
     if (lfd >= 0) close(lfd);
     /* Рабочий вышел — читателю больше некому отдавать, и процесс должен завершиться. */
     if (rw) __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
+    return NULL;
+
+start_failed:
+    if (efd >= 0) close(efd);
+    if (ep >= 0) close(ep);
+    conn_table_free();
+    if (own_tun) close(tun_fd);
+    __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
     return NULL;
 }
 
