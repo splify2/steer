@@ -377,6 +377,15 @@ static void test_panels(void) {
                         "\"connection_receive_window\":\"5 MiB\",\"stream_receive_window\":\"2 MB\"}",&n,1,&st)
           && n.idle_ms==20000 && n.keepalive_ms==2500 && n.max_conn==(5u<<20) && n.max_stream==2000000);
     CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"stream_receive_window\":\"16383\"}",&n,1,&st));
+    CHECK(hy2_parse_sub(SB "},\"server\\u005fport\":443,\"vend\\u006fr\":42}",&n,1,&st)==1);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"tag\":\"\\u12x4\"}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"tag\":\"\\q\"}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub("{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},"
+          "\"streamSettings\":{\"tlsSettings\":{\"pinnedPeerCertSha25\\u0036\":\"wrong\"}}}",&n,1,&st) &&
+          st.skipped==1);
+    const char *binary = "aHkyOi8vcEBoAGp1bms=";
+    char decoded[64];
+    CHECK(!hy2_parse_sub(hy2_sub_text(binary,strlen(binary),decoded,sizeof decoded),&n,1,&st));
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"

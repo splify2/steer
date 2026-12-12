@@ -501,7 +501,15 @@ static int j_value(struct js *j, const char **p, const char *e, int depth) {
         int me = jt_new(j, J_STR, (int)(*p - j->s) + 1);
         if (me < 0) return -1;
         (*p)++;
-        while (*p < e && **p != '"') { if (**p == '\\' && ++*p == e) return -1; (*p)++; }
+        while (*p < e && **p != '"') {
+            if ((unsigned char)**p < 0x20) return -1;
+            if (*(*p)++ != '\\') continue;
+            if (*p == e || !strchr("\"\\/bfnrtu", **p)) return -1;
+            if (*(*p)++ == 'u') {
+                for (int q = 0; q < 4; q++)
+                    if (*p == e || hexv(*(*p)++) < 0) return -1;
+            }
+        }
         if (*p >= e) return -1;
         j->t[me].end = (int)(*p - j->s);
         (*p)++;
@@ -529,17 +537,6 @@ static int j_next(const struct js *j, int i) {
     return k;
 }
 
-static int j_get(const struct js *j, int obj, const char *key) {
-    if (obj < 0 || j->t[obj].type != J_OBJ) return -1;
-    int k = obj + 1;
-    for (int c = 0; c < j->t[obj].size; c++) {
-        size_t kl = (size_t)(j->t[k].end - j->t[k].start);
-        if (kl == strlen(key) && !strncmp(j->s + j->t[k].start, key, kl)) return k + 1;
-        k = j_next(j, k + 1);
-    }
-    return -1;
-}
-
 /* Строка или примитив → текст (escape-последовательности JSON раскрываются в объёме, нужном
  * ссылкам и паролям: \" \\ \/ \n \t \uXXXX). */
 /* Строка не влезла в out (j_str): флаг на поток, сбрасывает и читает j_fld. */
@@ -560,13 +557,13 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
             else if (c == 't') c = '\t';
             else if (c == 'u' && p + 4 < j->t[i].end) {
                 unsigned u = 0;
-                for (int q = 1; q <= 4; q++) u = u * 16 + (unsigned)(hexv(j->s[p + q]) < 0 ? 0 : hexv(j->s[p + q]));
+                for (int q = 1; q <= 4; q++) u = u * 16 + (unsigned)hexv(j->s[p + q]);
                 p += 4;
                 /* Суррогатная пара \ud83d\udcf1 — один знак вне BMP (эмодзи), а не два трёхбайтовых. */
                 if (!u) { out[0] = 0; return -2; }
                 if (u >= 0xd800 && u <= 0xdbff && p + 6 < j->t[i].end && j->s[p + 1] == '\\' && j->s[p + 2] == 'u') {
                     unsigned lo = 0;
-                    for (int q = 3; q <= 6; q++) lo = lo * 16 + (unsigned)(hexv(j->s[p + q]) < 0 ? 0 : hexv(j->s[p + q]));
+                    for (int q = 3; q <= 6; q++) lo = lo * 16 + (unsigned)hexv(j->s[p + q]);
                     if (lo >= 0xdc00 && lo <= 0xdfff) {
                         unsigned cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
                         if (o + 4 >= cap) break;
@@ -589,6 +586,34 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
     if (p < j->t[i].end) g_jcut = 1;
     out[o] = '\0';
     return 0;
+}
+
+/* Ключ JSON — тоже строка. Экранированный символ не должен
+ * превращать известное поле (например, отпечаток) в неизвестное. */
+static const char *j_key(const struct js *j, int i, char buf[64], size_t *len) {
+    const char *key = j->s + j->t[i].start;
+    *len = (size_t)(j->t[i].end - j->t[i].start);
+    if (!memchr(key,'\\',*len)) return key;
+    int cut = g_jcut;
+    g_jcut = 0;
+    int bad = j_str(j,i,buf,64) || g_jcut;
+    g_jcut = cut;
+    if (bad) return NULL;
+    *len = strlen(buf);
+    return buf;
+}
+
+static int j_get(const struct js *j, int obj, const char *key) {
+    if (obj < 0 || j->t[obj].type != J_OBJ) return -1;
+    size_t len = strlen(key);
+    int k = obj + 1;
+    for (int c = 0; c < j->t[obj].size; c++, k = j_next(j,k+1)) {
+        char buf[64];
+        size_t kl;
+        const char *name = j_key(j,k,buf,&kl);
+        if (name && kl == len && !memcmp(name,key,len)) return k+1;
+    }
+    return -1;
 }
 
 static int j_get_str(const struct js *j, int obj, const char *key, char *out, size_t cap) {
@@ -777,9 +802,10 @@ static int sb_fields(const struct js *j, int obj, const char *const *keys, size_
     uint64_t seen = 0;
     int k = obj + 1;
     for (int c = 0; c < j->t[obj].size; c++, k = j_next(j,k+1)) {
-        const char *key = j->s + j->t[k].start;
-        size_t len = (size_t)(j->t[k].end - j->t[k].start);
-        if (memchr(key,'\\',len)) return 0;
+        char buf[64];
+        size_t len;
+        const char *key = j_key(j,k,buf,&len);
+        if (!key) continue;
         for (size_t i = 0; i < sizeof blocked / sizeof *blocked; i++)
             if (strlen(blocked[i]) == len && !memcmp(key,blocked[i],len)) return 0;
         for (size_t i = 0; i < count; i++) {
@@ -1162,7 +1188,7 @@ const char *hy2_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n)
     while (isspace((unsigned char)*s)) s++;
     if (!dec_n || *s == '{' || *s == '[' || looks_clash(s)) return raw;
     size_t o = b64(raw, raw_n, dec, dec_n);
-    if (o) {
+    if (o && !memchr(dec, 0, o)) {
         char *text = dec;
         if (o >= 3 && !memcmp(text, "\xef\xbb\xbf", 3)) text += 3;
         s = text;
