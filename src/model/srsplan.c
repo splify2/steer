@@ -139,12 +139,9 @@ static size_t count_addr_lines(const struct spec_list *c) {
         FILE *in = fopen(c->prefixes_files[f], "r");
         if (!in) continue;
         char line[512];
-        while (fgets(line, sizeof(line), in)) {
-            char *p = line;
-            while (*p == ' ' || *p == '\t') p++;
-            p[strcspn(p, "\r\n")] = '\0';
-            if (*p && *p != '#' && *p != ';' && spec_line_is_addr(p)) n++;
-        }
+        int rc;
+        while ((rc = spec_text_line(in, line, sizeof(line))))
+            if (rc > 0 && *line && *line != '#' && *line != ';' && spec_line_family(line)) n++;
         fclose(in);
     }
     return n;

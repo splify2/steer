@@ -300,6 +300,29 @@ check "… последний порт на месте" yes "$(has "$M" '198.51.
 check "… все 300 ящиков" 300 "$(printf '%s' "$M" | grep -o '198.51.100.0/24 \. 17 \. ' | wc -l)"
 check "… без жалоб на пределы" "" "$(grep -E 'больше 64|не вошли' "$tmp/many.err")"
 
+# Одна физическая строка — максимум один адрес, и только если она целая.
+printf '#%0510d192.0.3.88\n192.0.3.92\000хвост\n2001:db8::/ 64\nbad.example\n192.0.3.96 \t\r\n2001:db8::9 \r\n' 0 > "$tmp/lines.pfx"
+for mode in 0 1; do
+    run "lines$mode" env STEER_NFT_CONCAT="$mode" <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "lines", "match": { "prefixes_file": "TMP/lines.pfx", "srs_file": "FIX/mixed.srs" }, "out": "vpn" } ] }
+EOF
+    L="$(cat "$tmp/lines$mode.nft")"
+    check "длинный комментарий не даёт адреса ($mode)" no "$(has "$L" '192.0.3.88')"
+    check "адрес до нулевого байта пропущен ($mode)" no "$(has "$L" '192.0.3.92')"
+    check "битая длина IPv6 не даёт ни префикса, ни ::/0 ($mode)" no "$(printf '%s' "$L" | grep -Eq '2001:db8::/ 64|::/0 \.' && echo yes || echo no)"
+    check "пробелы в конце IPv4 допустимы ($mode)" yes "$(has "$L" '192.0.3.96')"
+    check "пробелы в конце IPv6 допустимы ($mode)" yes "$(has "$L" '2001:db8::9')"
+done
+printf '999.0.0.1\nfirst.example\n203.0.113.8\n' > "$tmp/lines.pfx"
+run sample env < "$tmp/lines0.json"
+check "после битого адреса названы первая доменная строка и её номер" yes "$(has "$(cat "$tmp/sample.err")" '2: «first.example»')"
+
+mkdir "$tmp/dir"
+sed "s|lines.pfx|dir|" "$tmp/lines0.json" > "$tmp/dir-list.json"
+run unreadable env < "$tmp/dir-list.json"
+check "каталог вместо списка не считается пустым файлом" yes "$(has "$(cat "$tmp/unreadable.err")" 'список канала не читается')"
+
 printf '\nsrsgen: %d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi
 printf '\n'

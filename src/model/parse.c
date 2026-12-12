@@ -941,7 +941,7 @@ static int addr6_half_ok(const char *s, const char *end, int with_len, struct in
     if (!strchr(buf, ':')) return 0;
     char *sl = strchr(buf, '/');
     if (sl) {
-        if (!with_len) return 0;
+        if (!with_len || sl[1] < '0' || sl[1] > '9') return 0;
         *sl = '\0';
         char *e = NULL;
         long len = strtol(sl + 1, &e, 10);
@@ -1007,6 +1007,23 @@ int from_uid_range(const char *s, unsigned *lo, unsigned *hi) {
     *lo = (unsigned)a;
     *hi = (unsigned)b;
     return 0;
+}
+
+/* Поток принадлежит вызывающему. Даже при длинном комментарии читаем до
+ * конца строки: его хвост никогда не должен становиться отдельным адресом. */
+int spec_text_line(FILE *in, char *line, size_t cap) {
+    size_t n = 0;
+    int c = getc_unlocked(in);
+    if (c == EOF) return 0;
+    int bad = 0;
+    for (; c != '\n' && c != EOF; c = getc_unlocked(in)) {
+        if (!n && (c == ' ' || c == '\t')) continue;
+        if (!c || n + 1 >= cap) bad = 1;
+        else line[n++] = (char)c;
+    }
+    while (n && (line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+    line[n] = '\0';
+    return bad ? -1 : 1;
 }
 
 /* Семейство адресной строки (docs/architecture.md, «4б»): 4 — IPv4 (адрес, подсеть, диапазон),
