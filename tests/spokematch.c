@@ -36,12 +36,27 @@
 static int turns, second_wait, rx_before_close, tun_events;
 static int model_poll(struct pollfd *fds, nfds_t n, int ms);
 
+#include "xshake.h"
+#include "reality.h"
+
+static int wipes, hs_polls, fail_first;
+static void model_wipe(struct xs_hs *h) {
+    wipes++;
+    xs_hs_wipe(h);
+}
+#define xs_hs_wipe model_wipe
 #define poll model_poll
 #include "../src/proto/xsteer/xsclient.c"
 #undef poll
+#undef xs_hs_wipe
 
 static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
-    (void)n;
+    if (n == 1) {
+        if (++hs_polls == 1 && fail_first) { errno = EIO; return -1; }
+        if (hs_polls > 3) abort();
+        fds[0].revents = POLLIN;
+        return 1;
+    }
     if (++turns == 1) { tun_events = fds[0].events; fds[1].revents = POLLIN; return 1; }
     if (turns == 2) { second_wait = ms; return 0; }
     rx_before_close = (int)g_sp[1].st->rx_off;
@@ -218,6 +233,40 @@ int main(void) {
         s.mtu_told = 1400;
         session_down(&s);
         check("новая сессия снова объявит MTU", 0, s.mtu_told);
+    }
+
+    {
+        static struct spoke s;
+        s.conf = &g_cf;
+        s.sec = &g_sc;
+        s.mtu = 1400;
+        uint8_t priv[32], pub[32];
+        if (xc_x25519_keypair(priv, s.hub_pub) || xc_x25519_keypair(g_sc.priv, pub)) return 2;
+        s.conn.fd = -1;
+        s.conn.state = XSC_EST;
+        check("не удалось отправить приветствие", -1, do_handshake(&s));
+        check("после ошибки отправки рукопожатие затёрто", 1, wipes);
+        for (fail_first = 0; fail_first <= 1; fail_first++) {
+            int pair[2];
+            if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair) != 0) return 2;
+            s.conn.fd = pair[0];
+            /* За отказом положим ещё одну запись, до неё читать уже нельзя. */
+            uint8_t pkt[64] = {0x45}, alert[] = {0x15, 3};
+            pkt[9] = 6;
+            for (int i = 0; i < 2; i++) {
+                size_t len = 20 + obfs_build(pkt + 20, 0, 0, 0, 0, s.conn.ack, 0,
+                                             i ? 0x18 : 0x04, 0, alert, i ? sizeof(alert) : 0);
+                pkt[3] = (uint8_t)len;
+                if (send(pair[1], pkt, len, 0) != (ssize_t)len) return 2;
+            }
+            hs_polls = wipes = 0;
+            check("отказ в ходе рукопожатия", -1, do_handshake(&s));
+            check(fail_first ? "ошибка poll без вращения" : "принятый RST завершает ожидание",
+                  1, hs_polls);
+            check("после отказа рукопожатие затёрто", 1, wipes);
+            close(pair[0]);
+            close(pair[1]);
+        }
     }
 
     return unit_done("spokematch");

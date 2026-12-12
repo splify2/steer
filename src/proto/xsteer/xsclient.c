@@ -456,7 +456,7 @@ static int do_handshake(struct spoke *s) {
         for (size_t off = 0; off < hn; off += max_seg) {
             size_t part = hn - off;
             if (part > max_seg) part = max_seg;
-            if (xs_conn_send(&s->conn, 0x18 /* PSH|ACK */, s->txb + off, part, 0) != 0) return -1;
+            if (xs_conn_send(&s->conn, 0x18 /* PSH|ACK */, s->txb + off, part, 0) != 0) goto failed;
         }
     }
 
@@ -468,24 +468,28 @@ static int do_handshake(struct spoke *s) {
         if (left <= 0) {
             fprintf(stderr, LOG_W "хаб %s:%d не ответил на рукопожатие\n",
                     s->conf->peer[0].endpoint, s->hub_port);
-            xs_hs_wipe(&hs);
-            return -1;
+            goto failed;
         }
         struct pollfd p = { s->conn.fd, POLLIN, 0 };
-        if (poll(&p, 1, (int)left) <= 0) continue;
+        int n = poll(&p, 1, (int)left);
+        if (!n || (n < 0 && errno == EINTR)) continue;
+        if (n < 0 || !(p.revents & POLLIN)) goto failed;
         uint8_t pkt[XS_ROW];
-        ssize_t r = recv(s->conn.fd, pkt, sizeof(pkt), 0);
+        ssize_t r = recv(s->conn.fd, pkt, sizeof(pkt), MSG_DONTWAIT);
+        if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) goto failed;
         if (r <= 0) continue;
         struct obfs_seg seg;
         if (obfs_parse(pkt, (size_t)r, &seg) != 0) continue;
         if (seg.sport != s->conn.dport || seg.dport != s->conn.sport) continue;
-        if (xs_conn_on_seg(&s->conn, &seg, xs_now_ms()) != 1) continue;
+        int action = xs_conn_on_seg(&s->conn, &seg, xs_now_ms());
+        if (action < 0) goto failed;
+        if (!action) continue;
         /* Рукопожатие: тега у сегмента нет, ответ проверяет Noise целиком — номер подтверждения двигаем сразу. */
         xs_conn_rx_ok(&s->conn, seg.seq, seg.plen);
         /* Ответ хаба приходит одним сегментом: он собран так, чтобы влезть (см. xshake.c).
          * Но склеить два сегмента мы всё равно умеем — дешевле, чем однажды не понять почему
          * рукопожатие не проходит на канале с меньшим MSS. */
-        if (got + seg.plen > sizeof(in)) { xs_hs_wipe(&hs); return -1; }
+        if (got + seg.plen > sizeof(in)) goto failed;
         memcpy(in + got, seg.payload, seg.plen);
         got += seg.plen;
         /* ГРАНИЦУ ОТВЕТА ОПРЕДЕЛЯЕТ РАМКА ЗАПИСЕЙ, А НЕ КОД ОТКАЗА РАЗБОРА.
@@ -505,8 +509,7 @@ static int do_handshake(struct spoke *s) {
             fprintf(stderr, LOG_W "хаб %s:%d ответил отказом TLS: нас нет в его конфигурации "
                                   "или публичный ключ не тот\n",
                     s->conf->peer[0].endpoint, s->hub_port);
-            xs_hs_wipe(&hs);
-            return -1;
+            goto failed;
         }
         if (!xs_hs_response_complete(in, got)) continue;
         size_t used = 0;
@@ -556,6 +559,10 @@ static int do_handshake(struct spoke *s) {
             s->conf->peer[0].endpoint, s->hub_port, s->conn.sport,
             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
     return 0;
+
+failed:
+    xs_hs_wipe(&hs);
+    return -1;
 }
 
 /* Отправить один кадр открытого текста как запись. Служебные кадры (проба, эхо, итог) уходят
