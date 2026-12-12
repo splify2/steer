@@ -675,7 +675,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         return -1;
     }
     int cached = !wb_reg_load(path, r);
-    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+    int recheck = plan && plan->verify_cached;
+    if (!rotate && cached && (!recheck || (!strcmp(r->verified, "1") && lstat(pending, &st) && errno == ENOENT)) &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0])))
         return 0;
     if (!cached && (!lstat(path, &st) || errno != ENOENT)) {
@@ -720,17 +721,19 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         goto end;
     }
-    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+    if (!rotate && cached && (!recheck || (!staged && !strcmp(r->verified, "1"))) &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
         rc = 0;
         goto end;
     }
     int create_new = !staged && (!cached || rotate);
+    char cached_id[sizeof r->id] = "";
+    if (cached && !rotate) strcpy(cached_id, r->id);
     if (staged && wb_reg_load(pending, r)) {
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
     }
-    if (!staged && !rotate && cached && plan && plan->verify_cached &&
+    if (!staged && !rotate && cached && recheck &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
         if (guard && !guard(owner, path, r)) {
             snprintf(why, wn, "register_outcome_unknown");
@@ -848,7 +851,8 @@ next:
     }
 verify:
     if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
-        /* Save the completed enrollment for retry after interruption, not as the active profile. */
+        /* Пока проба не завершена, в .pending нет действующего подтверждения. */
+        r->verified[0] = 0;
         if (wb_reg_save(pending, r)) goto io_error;
         if (cancelled(&x, why, wn)) goto end;
         if (now_ms() + 1500 >= x.deadline_ms) {
@@ -860,6 +864,9 @@ verify:
         if (proof > 0) {
             rejected = 1;
             report_attempt(&x, "ключ не принят");
+            /* Устройство уже сменило транспорт у провайдера. Старая
+             * отметка verified не годится даже при возврате к нему. */
+            if (!create_new && *cached_id && !strcmp(cached_id, r->id)) goto failed;
             goto reject;
         }
         strcpy(r->verified, "1");

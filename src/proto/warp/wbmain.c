@@ -404,7 +404,9 @@ static int scan_profile(struct wb *w, const struct member *path) {
     wb_reg_wipe(&disk);
     int cached = !wb_reg_load(probe->reg_path, &disk);
     safe = safe && identity_free(w, probe->reg_path, &disk);
-    int ready = cached && !strcmp(disk.verified, "1") && (w->mq ? wb_reg_has_masque(&disk) : !disk.mq_priv[0]);
+    struct stat st;
+    int ready = cached && !strcmp(disk.verified, "1") && (w->mq ? wb_reg_has_masque(&disk) : !disk.mq_priv[0]) &&
+                lstat(pending, &st) && errno == ENOENT;
     if (safe && ready) probe->reg=disk;
     wb_reg_wipe(&disk);
     probe->have_reg=safe && ready;

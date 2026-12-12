@@ -214,4 +214,20 @@ for legacy in (False, True):
         assert not posts(lines) and lines[-1] == 'ok'
 assert not errors, errors
 
+# После успешного PATCH старый verified относится к прежнему транспорту.
+# При возврате к AWG нужно сначала вернуть ключ у провайдера.
+errors = []
+for failure in (dict(LATE_PROOF='1'), dict(REJECT='all')):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d)[0][-1] == 'ok'
+        lines, _ = run(d, 121, MQ='1', RECHECK_CACHE='1', **failure)
+        assert ' enroll ' in lines[0] and 'proof ' in lines[1] and lines[-1] != 'ok', lines
+        lines, _ = run(d, 122, RECHECK_CACHE='1')
+        if ' enroll ' not in lines[0] or lines[1:] != [f'proof direct {api} keygen=0', 'ok']:
+            errors.append((failure, lines))
+        else:
+            assert not (d/'one.pending').exists() and 'mq_priv=\n' in (d/'one').read_text()
+assert not errors, errors
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')
