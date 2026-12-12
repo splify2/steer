@@ -1,6 +1,11 @@
 /* Стенд очереди: настоящий цикл и сокеты, управляемые отказы только в этом бинарнике. */
 #include "dnsd_int.h"
 #include "dupint.h"
+#include <sys/resource.h>
+
+static int pending_idle, slow_fd = -1;
+static const char *slow_path;
+static time_t shift;
 
 static int bootstrap_port;
 
@@ -16,7 +21,13 @@ int main(int argc, char **argv) {
         int n = dup_bootstrap("boot.test", servers, 1, 0, 400, &addr, 1, &ttl);
         return n > 0 ? 1 : 0;
     }
-    return dnsd_main(argc - 1, argv + 1, NULL);
+    slow_path = getenv("DNS_TEST_STALL");
+    if (slow_path) {
+        struct rlimit rl = { 128, 128 };
+        if (setrlimit(RLIMIT_NOFILE, &rl)) return 3;
+    }
+    int rc = dnsd_main(argc - 1, argv + 1, NULL);
+    return rc;
 }
 
 /* У двух соседних вопросов origdst совпал случайный номер, у третьего — уже нет. */
@@ -30,6 +41,11 @@ ssize_t __wrap_getrandom(void *buf, size_t n, unsigned flags) {
 /* Один UDP-вопрос совсем не ушёл на петлю. */
 ssize_t __real_send(int, const void *, size_t, int);
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
+    if (slow_path && fd == slow_fd && access(slow_path, F_OK) != 0) {
+        usleep(10000);
+        errno = EAGAIN;
+        return -1;
+    }
     if (n >= 17 && !memcmp((const uint8_t *)buf + 12, "\004fail", 5)) {
         errno = ENOBUFS;
         return -1;
@@ -49,7 +65,6 @@ int __wrap_dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void 
 }
 
 /* Перематываем только длинное ожидание следующего отчёта, без изменения часов ОС. */
-static time_t shift;
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
     int rc = __real_clock_gettime(clock, t);
@@ -58,6 +73,11 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
 }
 int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int timeout) {
+    if (pending_idle) {
+        pending_idle = 0;
+        shift += 12;
+        return 0;
+    }
     if (timeout > 50000 && timeout <= 60000) {
         shift += (timeout + 999) / 1000;
         return 0;
@@ -122,4 +142,19 @@ int __wrap_connect(int fd, const struct sockaddr *peer, socklen_t len) {
         return __real_connect(fd, (const struct sockaddr *)&local, sizeof(local));
     }
     return __real_connect(fd, peer, len);
+}
+
+/* У первого TCP-клиента запись временно занята либо прошёл срок простоя. */
+ssize_t __real_sendmsg(int, const struct msghdr *, int);
+ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (msg->msg_iovlen == 2 && msg->msg_iov[0].iov_len == 2) {
+        if (getenv("DNS_TEST_IDLE")) pending_idle = 1;
+        if (slow_path && slow_fd < 0) {
+            slow_fd = fd;
+            fputs("запись занята\n", stderr);
+            errno = EAGAIN;
+            return -1;
+        }
+    }
+    return __real_sendmsg(fd, msg, flags);
 }

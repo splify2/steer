@@ -1345,7 +1345,7 @@ dns-pending-test: $(BUILD)/dns-pending
 	python3 -B tests/dns_pending.py "$(abspath $(BUILD)/dns-pending)"
 $(BUILD)/dns-pending: tests/dns_pending.c $(DNSD_SRC) $(wildcard src/dnsd/*.h) src/lib/jsonw.c $(MODEL_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=getrandom,--wrap=send,--wrap=dup_ask,--wrap=connect,--wrap=accept,--wrap=getsockopt,--wrap=setsockopt,--wrap=clock_gettime,--wrap=epoll_wait -o $@ $< $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=getrandom,--wrap=send,--wrap=sendmsg,--wrap=dup_ask,--wrap=connect,--wrap=accept,--wrap=getsockopt,--wrap=setsockopt,--wrap=clock_gettime,--wrap=epoll_wait -o $@ $< $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
 
 .PHONY: dns-tools-test
 test: dns-tools-test

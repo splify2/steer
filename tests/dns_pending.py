@@ -1,5 +1,6 @@
 """Очередь dnsd на петле. У каждого теста свой резолвер с чистой таблицей."""
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -31,7 +32,7 @@ class Pending(unittest.TestCase):
         s.bind((LOCAL, 0))
         return s
 
-    def start(self, *args, legacy=False, group=False, other=False, url=None):
+    def start(self, *args, legacy=False, group=False, other=False, url=None, env=None):
         self.old = self.udp()
         self.up = self.udp()
         with self.udp() as port:
@@ -66,7 +67,8 @@ dns:
         with self.log.open("w") as log:
             proc = subprocess.Popen([BINARY, "--listen-port", str(self.dst[1]), "--state-dir", tmp.name,
                                      "--spec", str(spec), "--upstream-port", str(self.old.getsockname()[1]),
-                                     *args], stderr=log)
+                                     *args], stderr=log, env=dict(os.environ, **(env or {})))
+        self.proc = proc
         def stop():
             proc.terminate()
             proc.wait(timeout=3)
@@ -116,6 +118,37 @@ dns:
         self.up.sendto(reply(a), pa)
         self.assertEqual(self.client.recv(4096), reply(query(41, "late.test")))
         self.assertGreater(self.status()["other"]["pause"], 0)
+
+    def test_idle(self):
+        self.start(env={"DNS_TEST_IDLE": "1"})
+        with socket.create_connection(self.dst, 2) as c:
+            q = query(451, "a.ruled.test")
+            c.sendall(struct.pack("!H", len(q)) + q)
+            sent, peer = self.up.recvfrom(4096)
+            self.up.sendto(reply(sent), peer)
+            self.assertEqual(c.recv(2 + len(q), socket.MSG_WAITALL)[2:], reply(q))
+            self.assertEqual(c.recv(1), b"")
+
+    def test_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            release = Path(d, "release")
+            self.start(env={"DNS_TEST_STALL": str(release)})
+            with socket.create_connection(self.dst, 2) as c:
+                q = query(452, "a.ruled.test")
+                c.sendall(struct.pack("!H", len(q)) + q)
+                sent, peer = self.up.recvfrom(4096)
+                self.up.sendto(reply(sent), peer)
+                end = time.monotonic() + 2
+                while "запись занята" not in self.log.read_text():
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(.01)
+                time.sleep(1.05)
+                for _ in range(32):
+                    other = socket.create_connection(self.dst, 2)
+                    self.addCleanup(other.close)
+                time.sleep(.1)
+                release.touch()
+                self.assertEqual(c.recv(2 + len(q), socket.MSG_WAITALL)[2:], reply(q))
 
     def test_buffer(self):
         subprocess.run([BINARY, "--buffer"], check=True)

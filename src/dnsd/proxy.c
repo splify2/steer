@@ -1812,7 +1812,7 @@ static void tcpc_reply(struct tcpc *c, const void *b, size_t n) {
             w = 0;
         }
         done = (size_t)w;
-        if (done) c->last = time(NULL);
+        if (done) c->last = mono_sec();
         if (done == n + 2) return;
     }
     if (done < 2 && tcpc_queue(c, hdr + done, 2 - done) != 0) return;
@@ -1831,7 +1831,7 @@ static void tcpc_flush(struct tcpc *c) {
         }
         memmove(c->out, c->out + w, c->out_len - (size_t)w);
         c->out_len -= (size_t)w;
-        c->last = time(NULL);
+        c->last = mono_sec();
     }
     tcpc_set_ev(c);
 }
@@ -1860,7 +1860,7 @@ static void tcpc_read(struct tcpc *c) {
             if (c->in_len - off < 2 + mlen) break;
             uint8_t *msg = c->in + off + 2;
             off += 2 + mlen;
-            c->last = time(NULL);
+            c->last = mono_sec();
             /* Сообщение обрабатывается прямо в буфере: dns_query переписывает в нём только
              * номер транзакции, а байты эти уже прочитаны. Буфер статический, и закрытие
              * соединения посреди обработки (очередь записи переполнилась) его не освобождает. */
@@ -2162,11 +2162,12 @@ static void sec_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, 
  * освобождается: вытеснять стоит, только когда соединение и правда принято. */
 static struct tcpc *tcpc_pick(void) {
     struct tcpc *old = NULL;
-    time_t now = time(NULL);
+    time_t now = mono_sec();
     for (int i = 0; i < g_tcpc_n; i++) {
         struct tcpc *c = TCPC(i);
         if (c->fd < 0) return c;
-        if (!c->inflight && !c->in_len && now - c->last >= 1 && (!old || c->last < old->last))
+        if (!c->inflight && !c->in_len && !c->out_len && now - c->last >= 1 &&
+            (!old || c->last < old->last))
             old = c;
     }
     /* Вытесняют только когда таблица упёрлась в предел: пока места растут, молчащее соединение
@@ -2218,7 +2219,7 @@ static void tcp_accept(void) {
         c->gen = gen;
         c->peer = peer;
         c->peer_len = pl;
-        c->last = time(NULL);
+        c->last = mono_sec();
         /* Адрес, к которому подключился клиент: после redirect это наш адрес (петля или адрес
          * интерфейса раздачи), и по нему вместе с адресом клиента conntrack находит исходное
          * назначение — как для датаграммы по IP_PKTINFO. */
@@ -2562,13 +2563,12 @@ int run_proxy(int listen_port, int upstream_port) {
     time_t last_reap = 0;
     while (g_running) {
         if (g_reload_pending) { g_reload_pending = 0; reload_rules(); reassert_routes(); }
-        time_t now = time(NULL);
         dup_tick();
         time_t tick = mono_sec();
         if (tick != last_reap) {
             /* Секундный тик: снять протухшие ожидания (см. pending_reap). */
             g_live = pending_reap(tick);
-            g_live |= tcp_reap(now);
+            g_live |= tcp_reap(tick);
             last_reap = tick;
         }
         if (g_fakeip_dirty) {
