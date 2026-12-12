@@ -484,6 +484,10 @@ int main(void) {
         /* «1=0» кодом Хаффмана: '1' 00001, '=' 100000, '0' 00000 — ровно 16 бит. Шестибитный код '='
          * (0x20) лежит выше цифр (0x19…0x1F) и прежде читался как «цифра 10»: 1·100 + 10·10 + 0 = 200. */
         static const uint8_t s1eq0[] = { 0x08, 0x82, 0x0c, 0x00 };
+        static const uint8_t s_alt[] = { 0x0d, 3, '2', '0', '0' };
+        static const uint8_t s_twice[] = { 0x88, 0x8d };
+        check("h2: имя :status по индексу 13", 200, h2d_status(s_alt, sizeof(s_alt)));
+        check("h2: два статуса в одном блоке", -1, h2d_status(s_twice, sizeof(s_twice)));
         check("h2: статус 200 (индекс 8)", 200, h2d_status(s200, sizeof(s200)));
         check("  404 (индекс 13)", 404, h2d_status(s404, sizeof(s404)));
         check("  500 (индекс 14)", 500, h2d_status(s500, sizeof(s500)));
@@ -560,6 +564,8 @@ int main(void) {
         static const uint8_t tnone[] = { 0, 0, 0xec };
         static const uint8_t tdyn[] = { 0, 0, 0x80 }, tpb[] = { 0, 0, 0x10 }, tric[] = { 1, 0, 0xd9 }, tcut[] = { 0, 0, 0x5f, 0x09, 3, '4' };
         static const uint8_t tjunk[] = { 0, 0, 0x5f, 0x09, 0x03, 'x', '0', '5' };
+        static const uint8_t t_twice[] = { 0, 0, 0xd9, 0xdb };
+        check("h3: два статуса в одном блоке", -1, h3d_status(t_twice, sizeof(t_twice)));
         check("h3: :status 200 по статической таблице (24..28)", 200, h3d_status(t200, sizeof(t200)));
         check("  404", 404, h3d_status(t404, sizeof(t404)));
         check("  103", 103, h3d_status(t103, sizeof(t103)));
@@ -621,6 +627,9 @@ int main(void) {
         check("  код 404", 404, st);
         static const uint8_t rdata[] = { 0x00, 0x01, 'x', 0x01, 0x03, 0x00, 0x00, 0xd9 };
         memcpy(w, rdata, sizeof(rdata));
+        uint8_t after[] = {1,3,0,0,0xd9, 1,2,0,0, 0,1,1};
+        check("h3: DATA после завершающих полей", -1,
+              h3d_response(after, sizeof(after), 1, &st, &bl, &why, &he));
         check("h3: DATA раньше HEADERS — нарушение", -1, h3d_response(w, sizeof(rdata), 1, &st, &bl, &why, &he));
         check("  код H3_FRAME_UNEXPECTED", H3D_E_FRAME_UNEXPECTED, (int)he);
         static const uint8_t rset[] = { 0x01, 0x03, 0x00, 0x00, 0xd9, 0x04, 0x00 };
