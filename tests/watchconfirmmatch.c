@@ -10,6 +10,7 @@
 #include "unit.h"
 #include "jsonr.h"
 #include "recon.h"
+#include "failover_int.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -39,6 +40,49 @@ static void reset(int on, int hold, int running) {
 
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
 int ctl_fixture_commit(struct loop *, struct watchd *, struct recon_plan *);
+void ctl_fixture_status(struct spec *);
+struct fo_run **watchd_fixture_pass(struct watchd *);
+void fo_fixture_down(struct fo_run *);
+void fo_fixture_down_done(struct fo_run *);
+void __wrap_status_answer(const struct spec *sp, const struct groups *gr, FILE *f) {
+    (void)gr; (void)f;
+    check("status учитывает недоступность выхода", 1, sp->out[0].failed);
+}
+static int up_commands, ended;
+static int up_command(const char *const *av) {
+    if (!strcmp(av[0], "ifup") && !strcmp(av[1], "fixture0")) up_commands++;
+    return 0;
+}
+static void ended_pass(void *arg, int result) { (void)arg; (void)result; ended++; }
+
+static void concurrent_apply(void) {
+    struct loop *l = loop_new();
+    struct recon_plan p = {0};
+    if (!l) abort();
+    reset(1, 0, 0);
+    struct fo_run **pass = watchd_fixture_pass(d.watch);
+    *pass = fo_pass_start(l, &spec, &fo_store_files, 0, NULL, NULL, ended_pass, NULL);
+    if (!*pass) abort();
+    ctl_fixture_commit(l, d.watch, &p);
+    check("apply-commit не оставляет писателя со старой спекой", 1, !*pass);
+    if (*pass) watchd_preempt(d.watch);
+
+    *pass = fo_pass_start(l, &spec, &fo_store_files, 0, NULL, NULL, ended_pass, NULL);
+    if (!*pass) abort();
+    fo_fixture_down(*pass);
+    watchd_preempt(d.watch);
+    g_cmd_hook = up_command;
+    if (*pass) fo_fixture_down_done(*pass);
+    g_cmd_hook = NULL;
+    *pass = NULL;
+    check("отмена между ifdown и ifup доводит подъём до конца", 1, up_commands && ended);
+    loop_free(l);
+
+    struct output o = { .kind = OUT_INTERFACE, .name = "test", .unavail = "нет плагина" };
+    struct spec sp = { .out = &o, .out_n = 1 };
+    ctl_fixture_status(&sp);
+    check("status не меняет выход в рабочей спеке", 0, o.failed);
+}
 static int fail_alloc, fail_reg;
 void *__real_realloc(void *, size_t);
 void *__wrap_realloc(void *ptr, size_t n) {
@@ -163,5 +207,6 @@ int main(void) {
     retired();
     hello_args();
     commit_faults();
+    concurrent_apply();
     return unit_done("watchconfirmmatch");
 }

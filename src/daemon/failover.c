@@ -2258,7 +2258,7 @@ struct fo_run {
         const struct output *o;
         const struct output *ow;
         char dev[32];
-        int i, extra, timer_fired;
+        int i, extra, timer_fired, preempted;
         int64_t deadline;
         struct loop_timer *tm;
         int nl;
@@ -2692,6 +2692,24 @@ struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *s
 void fo_pass_abort(struct fo_run *r) {
     if (r) run_free(r);
 }
+
+int fo_pass_preempt(struct fo_run *r) {
+    if (r && (r->s == RV_DOWN_R || r->s == RV_UP_R)) {
+        r->rv.preempted = 1;
+        return 1;
+    }
+    fo_pass_abort(r);
+    return 0;
+}
+
+#ifdef STEER_WATCH_FIXTURE
+/* Между запуском ifdown и ответом netifd. */
+void fo_fixture_down(struct fo_run *r) {
+    r->s = RV_DOWN_R;
+    strcpy(r->rv.dev, "fixture0");
+}
+void fo_fixture_down_done(struct fo_run *r) { cmd_cb(r, 0); }
+#endif
 
 void fo_pass_helpers(struct fo_run *r, struct fo_hsrc *hs) {
     if (r) r->hs = hs ? hs : &fo_hsrc_files;
@@ -3707,6 +3725,8 @@ static void fo_step(struct fo_run *r) {
         }
 
         case RV_UP_R:
+            /* При отмене не возвращаемся к решениям по старой спеке. */
+            if (r->rv.preempted) { run_end(r, FO_PASS_PREEMPTED); return; }
             /* Рукопожатию нужно время: проверить сразу — значит объявить мёртвым то, что ещё
              * поднимается. Ждём короткими шагами, чтобы не держать проход дольше нужного. */
             r->s = RV_WAIT_INIT;

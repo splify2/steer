@@ -1546,8 +1546,10 @@ static void mem_status(struct conn *c, struct cbuf *r) {
         /* запомненное отдано */
     } else if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
         /* Выбор устройств — из памяти сторожа, если сторож — сам демон (--watch); иначе из
          * файла, который пишет `steer failover`. */
         outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
@@ -1555,6 +1557,7 @@ static void mem_status(struct conn *c, struct cbuf *r) {
          * всё время, и дамп берётся заново на каждый ответ. */
         fwcheck_reset_cache();
         status_answer(d->view, d->gr, f);
+        spec_release(d->view);
     }
     mem_end(&m, r, code);
 }
@@ -1572,11 +1575,14 @@ static void mem_diag(struct conn *c, struct cbuf *r) {
     int code;
     if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
         outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
         fwcheck_reset_cache();
         code = diag_emit(d->view, d->gr, f, supd_dnsd_state(d->sup));
+        spec_release(d->view);
     }
     mem_end(&m, r, code);
 }
@@ -1628,11 +1634,14 @@ static void mem_select(struct conn *c, struct cbuf *r) {
     int code;
     if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
         watchd_preempt(s->watch);
-        memcpy(d->view, d->sp, sizeof(*d->view));
         code = fog_select(d->view, d->outs ? d->outs : &fo_store_files, c->q.argv[0], c->q.argv[1],
                           ctl_enabled(), sel_emit, d, f);
+        spec_release(d->view);
         if (code == 0) watchd_spec_changed(s->watch);
     }
     mem_end(&m, r, code);
@@ -1688,13 +1697,13 @@ static void srv_snap(struct loop *l, struct loop_timer *t, void *arg) {
     struct steerd *d = &s->d;
     if (d->have && !s->lock_owner) {
         FILE *f = fopen("/dev/null", "w");
-        if (f) {
-            memcpy(d->view, d->sp, sizeof(*d->view));
+        if (f && !spec_clone(d->view, d->sp)) {
             outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
             fwcheck_reset_cache();
             status_answer(d->view, d->gr, f);
-            fclose(f);
+            spec_release(d->view);
         }
+        if (f) fclose(f);
     }
     /* Выключенному движку снимок не нужен (и пробуждение раз в пять минут — тоже): таймер
      * заведёт srv_set_enabled, когда движок включат. */
@@ -1801,6 +1810,8 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
      * правил: без него маршрут соединений не менялся. */
     struct rr_snap *rr = d && d->ruleset && s->d.have ? reroute_snap(s->d.sp) : NULL;
     if (steerd_load(&s->d) == 0) {
+        /* SIGHUP и перечитывание без apply-commit тоже могут сменить выходы. */
+        if (watch) watchd_preempt(s->watch);
         if (rr) reroute_evict(rr, s->d.sp, s->d.gr);
         supd_spec_changed(s->d.sup, &ch, d && d->ruleset);
         changed_json(&cj, d, &ch);
@@ -1810,6 +1821,7 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
         if (cj.p) cb_put(&f, cj.p, cj.n);
         steerd_emit(&s->d, "applied", f.p ? f.p : "");
         free(f.p);
+        if (ch.helpers_n && !watch) watchd_preempt(s->watch);
         if (watch || ch.helpers_n) watchd_spec_changed(s->watch);
     } else {
         changed_json(&cj, d, NULL);
@@ -1941,6 +1953,9 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
     int unchanged = !recon_diff_any(&c->diff);
+    /* busy запрещает начать новый проход, но уже идущий мог бы записать старый
+     * выбор и маршруты поверх работы ребёнка. При пустой сверке его не трогаем. */
+    if (!unchanged || c->watch) watchd_preempt(s->watch);
     /* Обычный reload по событию сети остаётся дешёвым. Явный apply повторяет
      * проверку fw4, даже если спека не менялась (например, после отказа UCI). */
     int fw4_only = unchanged && explicit_apply && fw4_offload_available();
@@ -4217,6 +4232,14 @@ int ctl_client_main(int argc, char **argv) {
 }
 
 #ifdef STEER_WATCH_FIXTURE
+void ctl_fixture_status(struct spec *sp) {
+    struct spec view = {0};
+    struct ctl_srv s = { .d = { .have = 1, .sp = sp, .view = &view } };
+    struct conn c = { .srv = &s };
+    mem_status(&c, &c.resp);
+    free(c.resp.p);
+}
+
 /* Сверка и постановка ребёнка под надзор без обращения к таблицам хоста. */
 static void fixture_done(struct conn *c, int code) { c->rcode = code; }
 int ctl_fixture_commit(struct loop *l, struct watchd *w, struct recon_plan *p) {

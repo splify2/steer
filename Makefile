@@ -1072,7 +1072,7 @@ watch-confirm-test: $(BUILD)/watchconfirmmatch
 	@$(BUILD)/watchconfirmmatch
 $(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
 	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
-		-Wl,--gc-sections,--wrap=loop_timer_set,--wrap=realloc,--wrap=loop_child,--wrap=loop_fd_add -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+		-Wl,--gc-sections,--wrap=loop_timer_set,--wrap=status_answer,--wrap=realloc,--wrap=loop_child,--wrap=loop_fd_add -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
 supervisor-events-test: all $(BUILD)/pkhooks
 	STEER=$(BUILD)/steer sh tests/supdmatch.sh
 

@@ -633,6 +633,7 @@ void watchd_fixture_complete(struct watchd *w) {
     w->run = NULL;
     watchd_schedule_next(w);
 }
+struct fo_run **watchd_fixture_pass(struct watchd *w) { return &w->run; }
 #endif
 
 /* ---- проход ------------------------------------------------------------------------------ */
@@ -757,6 +758,11 @@ static void watchd_after(struct watchd *w) {
  * группа в этом проходе уже ушла на живого члена, а оживление — в следующем, через успокоение. */
 static void watchd_pass_done(void *arg, int res) {
     struct watchd *w = arg;
+    if (res & FO_PASS_PREEMPTED) {
+        w->run = NULL;
+        watchd_schedule_next(w);
+        return;
+    }
     if (res & FO_PASS_REVIVE) {
         w->revive_next = 1;
         w->pending |= WATCH_PENDING_SETTLE;
@@ -1025,14 +1031,15 @@ void watchd_release(struct watchd *w) {
 
 void watchd_preempt(struct watchd *w) {
     if (!w || !w->run) return;
-    fo_pass_abort(w->run);
-    w->run = NULL;
     wev_clear(w);
     loop_timer_stop(w->kill_tm);
-    w->pending = 0;
+    w->rev_n = w->foreign = 0;
+    w->pending |= WATCH_PENDING_SETTLE;
+    if (fo_pass_preempt(w->run)) return;
+    w->run = NULL;
     /* Следующий проход — после успокоения (он сверит всё заново по ядру и памяти); таймер периода
      * был снят на время прохода. */
-    watchd_settle(w);
+    watchd_schedule_next(w);
 }
 
 void watchd_stop(struct watchd *w) {
