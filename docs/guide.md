@@ -742,6 +742,8 @@ Brutal), которые в дереве не лежат, а скачиваютс
 - [docs/architecture.md](architecture.md) — устройство ядра для тех, кто его правит.
 - [docs/vless.md](vless.md) — клиент VLESS/Reality: транспорты, Reality, Vision, UDP и QUIC,
   задержка установления соединения, коды возврата.
+- [docs/vless-compat.md](vless-compat.md) — параметры Xray, ссылки 3x-ui, Remnawave и Marzban,
+  импорт конфигураций sing-box и Mihomo.
 - [docs/hysteria2.md](hysteria2.md) — клиент hysteria2: формат узла, Brutal, Salamander и Gecko,
   прыжки по портам, слежка за узлом.
 - [docs/proxy.md](proxy.md) — клиенты trojan, shadowsocks, socks, http и vmess: форматы ссылок,

@@ -160,6 +160,7 @@ static int fd_count(void) {
 
 struct plan {
     const char *name;
+    size_t split_hello;
     int no_keyshare;      /* ServerHello без key_share — отказ ДО вывода ключей */
     int bad_finished;     /* испортить серверный Finished */
     int cert;             /* 0 — не присылать, 1 — мусорный Certificate, 2 — сжатый (0x19) */
@@ -700,9 +701,14 @@ static void *server_half(void *arg) {
 
     unsigned char rec[5 + 256];
     rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x03;
-    rec[3] = (unsigned char)(m >> 8); rec[4] = (unsigned char)m;
-    memcpy(rec + 5, sh, m);
-    if (wr_all(s->fd, rec, 5 + m)) return NULL;
+    for (size_t off = 0; off < m; ) {
+        size_t part = !off && pl->split_hello ? pl->split_hello : m - off;
+        if (part > m - off) return NULL;
+        rec[3] = (unsigned char)(part >> 8); rec[4] = (unsigned char)part;
+        memcpy(rec + 5, sh + off, part);
+        if (wr_all(s->fd, rec, 5 + part)) return NULL;
+        off += part;
+    }
 
     if (sc_hash_init(&s->tr, SC_SHA256) != 0) return NULL;
     sc_hash_update(&s->tr, ch, ch_n);
@@ -1067,6 +1073,42 @@ static void heap_check_selftest(void) {
 #endif
 }
 
+/* В момент отказа шифрования ни один кусок рукопожатия не должен уйти узлу. */
+static _Thread_local int fail_seal;
+static int hello_writes;
+int __real_sc_aead_seal(struct sc_aead *, const unsigned char[12], const void *, size_t,
+                        unsigned char *, size_t, unsigned char[16]);
+int __wrap_sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *aad,
+                        size_t aad_n, unsigned char *buf, size_t n, unsigned char tag[16]) {
+    if (fail_seal && !--fail_seal) return -1;
+    return __real_sc_aead_seal(k, nonce, aad, aad_n, buf, n, tag);
+}
+static int hello_write(struct transport *t, const unsigned char *data, size_t n) {
+    (void)t; (void)data; (void)n;
+    hello_writes++;
+    return TR_EIO;
+}
+static void venc_failure(void) {
+    static const struct transport_ops sink = { .write = hello_write };
+    struct transport t = { .fr = &sink };
+#define ENC(pad) "mlkem768x25519plus.native.1rtt." pad ".xNlHRs0RY8mJhMhOVWRxg8ykpZmqHrjKQqm3-1lQF3E"
+    struct tr_node node = { .encryption = ENC("100-64-64") };
+    for (int i = 1; i <= 4; i++) {
+        hello_writes = 0;
+        fail_seal = i;
+        check("рукопожатие: ошибка шифрования", TR_EIO, tr_venc_open(&t, &node, 1));
+        check("шифрование вызвано", 0, fail_seal);
+        check("после ошибки шифрования ничего не записано", 0, hello_writes);
+    }
+    hello_writes = 0;
+    node.encryption = ENC("100-40000-40000.100-0-0.100-40000-40000");
+    check("длина набивки больше двух байт", TR_EVENC, tr_venc_open(&t, &node, 1));
+    node.encryption = ENC("100-64-64x");
+    check("мусор после числа в набивке", TR_EVENC, tr_venc_open(&t, &node, 1));
+    check("при неверной набивке ничего не записано", 0, hello_writes);
+#undef ENC
+}
+
 int main(void) {
     /* Серверная половина пишет в сокет, который клиент уже закрыл, — на отказе проверки он
      * закрывается, не дочитав. Без этого стенд умирал бы от SIGPIPE вместо того, чтобы
@@ -1074,6 +1116,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     heap_check_selftest();
+    venc_failure();
 
     struct vless_node node;
     node_reality(&node, "tcp");
@@ -1246,6 +1289,13 @@ int main(void) {
         }
 
         /* Valid record keys and signed transcript: failures must be parser decisions. */
+        for (size_t cut = 2; cut <= 90; cut += 44) {
+            struct plan split = {.chain = LEAF_OK, .split_hello = cut};
+            struct vless_node w;
+            node_tls(&w, "tcp");
+            check("TLS: ServerHello в двух записях, подпись и Finished сошлись", 0,
+                  run_case(&split, &w, NULL, 0, NULL));
+        }
         for (int fault = 1; fault <= 16; fault++) {
             struct plan malformed = {.name="strict TLS phase/EE", .chain=LEAF_OK,
                 .phase_fault=fault, .alpn=fault == 12 ? "h2xjunk" : fault == 13 ? "ftp" : "h2"};

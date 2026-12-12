@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
-"""Xray TLS/REALITY interoperability on disposable loopback endpoints."""
+"""Xray/sing-box TLS/REALITY interoperability on disposable loopback endpoints."""
+import base64
+from urllib.parse import quote_plus
 import argparse, json, os, pathlib, selectors, socket, socketserver, ssl, subprocess, tempfile, threading, time
 p=argparse.ArgumentParser()
 p.add_argument("--xray")
+p.add_argument("--sing-box")
 p.add_argument("--oracle")
 p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handshake target")
 p.add_argument("--probe",required=True)
+p.add_argument("--subscription",action="store_true",help="проверить полный путь от подписки до эха")
+p.add_argument("--xhttp-padding", default="32-48", help="xPaddingBytes с обеих сторон при --subscription")
+p.add_argument("--padding-place", choices=("cookie", "query", "header", "queryInHeader"))
 p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
-p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
+p.add_argument("--network",choices=("xhttp","tcp","grpc","ws","httpupgrade"),default="xhttp")
 a=p.parse_args()
-if bool(a.xray)==bool(a.oracle):p.error("choose --xray or --oracle")
-if a.reality and (not a.xray or a.network!="tcp"):p.error("REALITY requires --xray and --network tcp")
+if sum(map(bool,(a.xray,a.sing_box,a.oracle)))!=1:p.error("choose --xray, --sing-box or --oracle")
+upgrade = a.network in ("ws", "httpupgrade")
+if upgrade and (a.oracle or a.halfclose or not a.subscription):
+    p.error("ws и httpupgrade требуют --subscription и Xray или sing-box без --halfclose")
+if a.sing_box and a.network=="xhttp":p.error("у sing-box нет XHTTP")
+peer="Xray" if a.xray else "sing-box" if a.sing_box else "Go oracle"
+if a.reality and (a.oracle or a.network!="tcp"):p.error("REALITY requires --xray or --sing-box and --network tcp")
 if a.reality_mask and not a.reality:p.error("--reality-mask requires --reality")
 def read_port(process):
     os.set_blocking(process.stdout.fileno(),False)
@@ -52,6 +63,26 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         stream.pop("xhttpSettings")
         stream["network"]=a.network
         if a.network=="grpc":stream["grpcSettings"]={"serviceName":"lab"}
+        if upgrade:
+            stream[a.network + "Settings"] = {"path": "/lab"}
+            stream["tlsSettings"]["alpn"] = ["h2", "http/1.1"]
+    pad = {}
+    if a.padding_place:
+        if not (a.subscription and a.network == "xhttp"):
+            p.error("--padding-place требует --subscription с XHTTP")
+        pad = {"xPaddingObfsMode": True, "xPaddingPlacement": a.padding_place,
+               "xPaddingMethod": "tokenish", "xPaddingKey": "lab", "xPaddingHeader": "X-Lab-Pad"}
+    if a.subscription:
+        if a.oracle:
+            p.error("--subscription требует Xray или sing-box")
+        if a.network == "tcp":
+            stream["tlsSettings"]["alpn"] = ["h2", "http/1.1"]
+        elif a.network == "grpc" and a.xray:
+            stream["grpcSettings"] = {"serviceName": "lab/1", "multiMode": True}
+        elif a.network == "xhttp":
+            # Заголовок VLESS и эхо должны пройти несколькими POST у packet-up.
+            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding,
+                                           scMaxEachPostBytes=24, **pad)
     mask = None
     mask_process = None
     public_key = None
@@ -75,30 +106,47 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
             mask = Server(("127.0.0.1",0), Mask)
             threading.Thread(target=mask.serve_forever, daemon=True).start()
             mask_port = mask.server_address[1]
-        raw_keys = subprocess.check_output([a.xray,"x25519"], text=True)
+        keygen = [a.xray,"x25519"] if a.xray else [a.sing_box,"generate","reality-keypair"]
+        raw_keys = subprocess.check_output(keygen, text=True)
         keys = dict(line.split(":",1) for line in raw_keys.splitlines() if ":" in line)
         public_key = (keys.get("Password (PublicKey)") or keys.get("Password") or keys.get("PublicKey") or "").strip()
         private_key = keys["PrivateKey"].strip()
-        if not public_key:raise RuntimeError("Xray did not return a public key")
+        if not public_key:raise RuntimeError("server did not return a public key")
         stream.pop("tlsSettings")
         stream["security"] = "reality"
         stream["realitySettings"] = {"target":"127.0.0.1:"+str(mask_port),
             "serverNames":["localhost"],"privateKey":private_key,"shortIds":["abcd"]}
+        if a.xray:
+            # Проверяем все три байта версии клиента внутри session_id.
+            stream["realitySettings"].update(minClientVer="26.11.9", maxClientVer="26.11.9")
     settings={"clients":[{"id":"00000000-0000-0000-0000-000000000001"}],"decryption":"none"}
     outbound={"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":str(echo.server_address[1])}]}}
     config={"log":{"loglevel":"debug" if os.environ.get("STEER_TEST_DEBUG") else "warning"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless","settings":settings,"streamSettings":stream}],"outbounds":[outbound]}
+    if a.sing_box:
+        tls = {"enabled":True, "certificate_path":str(work/"cert.pem"), "key_path":str(work/"key.pem")}
+        if a.subscription and (a.network == "tcp" or upgrade): tls["alpn"] = ["h2", "http/1.1"]
+        if a.reality:
+            tls = {"enabled":True,"server_name":"localhost","reality":{"enabled":True,
+                   "handshake":{"server":"127.0.0.1","server_port":mask_port},
+                   "private_key":private_key,"short_id":["abcd"]}}
+        inbound = {"type":"vless","listen":"127.0.0.1","listen_port":port,"tls":tls,
+                   "users":[{"uuid":settings["clients"][0]["id"]}]}
+        if a.network=="grpc":inbound["transport"]={"type":"grpc","service_name":"lab"}
+        if upgrade:
+            inbound["transport"] = {"type": a.network, "path": "/lab"}
+        config={"inbounds":[inbound],"outbounds":[{"type":"direct"}]}
     (work/"config.json").write_text(json.dumps(config))
     with (work/"server.log").open("wb") as log:
-        command=[a.xray,"run","-c",str(work/"config.json")] if a.xray else [a.oracle,"raw" if a.network=="tcp" else "http",str(work/"cert.pem"),str(work/"key.pem")]
-        server=subprocess.Popen(command,stdout=log if a.xray else subprocess.PIPE,stderr=log)
+        command=[a.xray or a.sing_box,"run","-c",str(work/"config.json")] if not a.oracle else [a.oracle,"raw" if a.network=="tcp" else "http",str(work/"cert.pem"),str(work/"key.pem")]
+        server=subprocess.Popen(command,stdout=log if not a.oracle else subprocess.PIPE,stderr=log)
         try:
             if a.oracle:port=read_port(server)
             for attempt in range(100):
-                if server.poll() is not None:raise RuntimeError("Xray startup failed")
+                if server.poll() is not None:raise RuntimeError(peer+" startup failed")
                 try:
                     with socket.create_connection(("127.0.0.1",port),timeout=.1):break
                 except OSError:time.sleep(.02)
-            else:raise RuntimeError("Xray startup timeout")
+            else:raise RuntimeError(peer+" startup timeout")
             modes=("stream-one","stream-up") if a.halfclose else ("stream-one","stream-up","packet-up")
             if a.network!="xhttp":modes=(a.network,)
             for mode in modes:
@@ -106,8 +154,60 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                 if a.halfclose:command.append("halfclose")
                 env=dict(os.environ)
                 if public_key:env["STEER_TEST_REALITY_KEY"]=public_key
+                if a.subscription:
+                    user = settings["clients"][0]["id"]
+                    if a.sing_box:
+                        client_tls = {"enabled": True, "server_name": "localhost", "alpn": ["http/1.1"]}
+                        if public_key:
+                            client_tls["reality"] = {"enabled": True, "public_key": public_key, "short_id": "abcd"}
+                        ob = {"type": "vless", "uuid": user, "server": "test.example", "server_port": port,
+                              "tls": client_tls}
+                        if a.network == "grpc":
+                            client_tls["alpn"] = ["h2"]
+                            ob["transport"] = inbound["transport"]
+                        if upgrade:
+                            client_tls["alpn"] = ["h2", "http/1.1"]
+                            ob["transport"] = dict(inbound["transport"], headers={"X-Lab": "ready"})
+                    else:
+                        client = {"method": a.network, "security": stream["security"]}
+                        if public_key:
+                            client["realitySettings"] = {"password": public_key, "publicKey": "x"*64, "shortId": "abcd",
+                                                         "serverName": "localhost", "fingerprint": "HelloFirefox_148"}
+                        else:
+                            client["tlsSettings"] = {"serverName": "localhost", "fingerprint": "HelloSafari_26_3",
+                                                     "alpn": ["http/1.1" if a.network == "tcp" else "h2"]}
+                        if a.network == "grpc":
+                            client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example", user_agent="lab/1")
+                        if upgrade:
+                            client[a.network + "Settings"] = {"path": "/lab", "headers": {"X-Lab": "ready"}}
+                        if a.network == "xhttp":
+                            client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
+                                "extra": {**pad, "xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True,
+                                          "headers": {"X-Lab": "ready", "User-Agent": "firefox"}}}
+                        ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
+                              "encryption": "none"}, "streamSettings": client}
+                        if a.network == "grpc":
+                            ob["settings"] = {"vnext": [None, {"address": "test.example", "port": port,
+                                              "users": [None, {"id": user, "encryption": "none"}]}]}
+                    # Другой протокол до VLESS. Поле address у него имеет свой формат.
+                    other = {"protocol": "wireguard", "settings": {"address": ["192.0.2.1/32"]}}
+                    env["STEER_TEST_SUB"] = json.dumps({"outbounds": [None, other, ob]})
+                    if mode == "packet-up":
+                        padding_yaml = (f"x-padding-obfs-mode: true, x-padding-placement: {a.padding_place}, "
+                                        "x-padding-method: tokenish, x-padding-key: lab, x-padding-header: X-Lab-Pad, "
+                                        if pad else "")
+                        env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
+                            ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
+                            "xhttp-opts: {" + padding_yaml + "path: '/lab?key=1', host: front.example, "
+                            "sc-max-each-post-bytes: 24, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
+                    if mode == "stream-one":
+                        extra = quote_plus(json.dumps({**pad, "noGRPCHeader": True, "headers": {"X-Lab": "ready"}}))
+                        link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
+                                "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=" + a.xhttp_padding +
+                                "&extra=" + extra)
+                        env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
                 subprocess.run(command,check=True,timeout=15,env=env)
-                print(mode,"REALITY" if a.reality else "real TLS", "Xray" if a.xray else "Go oracle", "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
+                print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
         except Exception:
             print((work/"server.log").read_text(errors="replace"),flush=True)
             raise

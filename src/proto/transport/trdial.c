@@ -163,6 +163,8 @@ static const struct tr_addr *good_get(const char *host, uint16_t port) {
 }
 
 static void good_put(const char *host, uint16_t port, const struct tr_addr *ip) {
+    /* Обрезанное имя совпадёт с другим узлом. Длинные имена не кэшируем. */
+    if (strlen(host) >= sizeof g_good[0].host) return;
     const struct tr_addr *old = good_get(host, port);
     if (old) { *(struct tr_addr *)old = *ip; return; }
     unsigned i = g_good_n < GOOD_MAX ? g_good_n++ : GOOD_MAX - 1;
@@ -194,7 +196,7 @@ static int64_t now_ms(void) {
 #define DEADLOG_MAX 16
 int64_t g_trdial_deadlog_every_ms = 600000;
 static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { char host[96]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
+static struct { char host[256]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
 static unsigned g_dl_n;
 
 /* Писать ли эту неудачу: 1 — да, *quiet — сколько повторов промолчали с прошлой строки. */
@@ -302,8 +304,7 @@ static int sock_prepare(int fd) {
 static int via_forbids(const struct tr_addr *a) {
     if (!g_sock_mark_req || a->ss.ss_family != AF_INET6) return 0;
     static int told;
-    if (!told) {
-        told = 1;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
         fprintf(stderr, "steer[warn] via: адрес узла по IPv6 пропущен — через выход-цель туннель "
                         "идёт только по IPv4 (без этого он ушёл бы мимо цели); нужен адрес IPv4 "
                         "или имя с записью A\n");
@@ -326,8 +327,7 @@ static int attempt_start(const struct tr_addr *ip, int *done) {
      * метке, то есть по таблице выхода-цели. */
     if (steer_sock_mark(fd, g_sock_mark) != 0 && g_sock_mark_req) {
         static int told;
-        if (!told) {
-            told = 1;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
             fprintf(stderr, "steer[warn] via: метка 0x%08x на сокет к узлу не встала (%s) — "
                             "соединение не открываю: без метки оно ушло бы мимо выхода via\n",
                     g_sock_mark, strerror(errno));
@@ -337,7 +337,9 @@ static int attempt_start(const struct tr_addr *ip, int *done) {
     }
     *done = 0;
     if (connect(fd, (const struct sockaddr *)&ip->ss, ip->len) == 0) { *done = 1; return fd; }
-    if (errno != EINPROGRESS) {
+    /* После EINTR неблокирующее соединение может уже устанавливаться.
+     * Результат в обоих случаях проверяет tcp_connect через SO_ERROR. */
+    if (errno != EINPROGRESS && errno != EINTR) {
         int rc = tcp_refused(errno) ? TR_EREFUSED : TR_ECONNECT;
         close(fd);
         return rc;

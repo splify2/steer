@@ -26,6 +26,7 @@
 #include <time.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -142,6 +143,17 @@ static size_t hello12_build(const char *sni, unsigned char *out, size_t cap) {
     return (size_t)(p - out);
 }
 
+/* У чтения и записи общий срок. Сигнал не должен начинать отсчёт заново. */
+static int probe_time_left(int fd, int opt, struct timespec start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long left = PROBE_TIMEOUT_S * 1000L - ((now.tv_sec - start.tv_sec) * 1000L +
+                                          (now.tv_nsec - start.tv_nsec) / 1000000L);
+    if (left <= 0) { errno = EWOULDBLOCK; return 0; }
+    struct timeval rest = { .tv_sec = left / 1000, .tv_usec = (left % 1000) * 1000 };
+    return setsockopt(fd, SOL_SOCKET, opt, &rest, sizeof(rest)) == 0;
+}
+
 int cmd_tls_probe(const char *host, const char *addr, int port, int local_port, int quiet) {
     char portbuf[16];
     struct addrinfo hints, *res = NULL, *it;
@@ -227,10 +239,13 @@ int cmd_tls_probe(const char *host, const char *addr, int port, int local_port, 
     clock_gettime(CLOCK_MONOTONIC, &t0);
     size_t off = 0;
     while (off < hello_n) {
-        ssize_t w = send(fd, hello + off, hello_n - off, MSG_NOSIGNAL);
+        ssize_t w = probe_time_left(fd, SO_SNDTIMEO, t0) ?
+                    send(fd, hello + off, hello_n - off, MSG_NOSIGNAL) : -1;
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
+            int err = errno;
             close(fd);
-            if (!quiet) printf("итог:       Hello не ушёл (%s)\n", strerror(errno));
+            if (!quiet) printf("итог:       Hello не ушёл (%s)\n", strerror(err));
             return 1;
         }
         off += (size_t)w;
@@ -244,26 +259,19 @@ int cmd_tls_probe(const char *host, const char *addr, int port, int local_port, 
         /* Остаток срока пробы, а не полный срок заново. Пока каждый recv заводил свой
          * отсчёт, узел, отдающий по байту, держал пробу впятеро дольше объявленного — и
          * приговор всё равно выходил «отвечает браузерным рукопожатием». */
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long left = PROBE_TIMEOUT_S * 1000L - ((now.tv_sec - t0.tv_sec) * 1000L +
-                                               (now.tv_nsec - t0.tv_nsec) / 1000000L);
-        int expired = left <= 0;
-        if (!expired) {
-            struct timeval rest = { .tv_sec = left / 1000, .tv_usec = (left % 1000) * 1000 };
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rest, sizeof(rest));
-        }
+        int expired = !probe_time_left(fd, SO_RCVTIMEO, t0);
         ssize_t r = expired ? -1 : recv(fd, head + got, sizeof(head) - got, 0);
-        if (expired) errno = EWOULDBLOCK;
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
+            int err = errno;
             close(fd);
             if (!quiet) {
-                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK))
                     printf("итог:       ответа нет (срок %d с истёк) — рукопожатие не дошло\n",
                            PROBE_TIMEOUT_S);
                 else
                     printf("итог:       ответа нет (%s) — рукопожатие не дошло\n",
-                           r == 0 ? "соединение закрыто" : strerror(errno));
+                           r == 0 ? "соединение закрыто" : strerror(err));
             }
             return 1;
         }

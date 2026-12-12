@@ -113,6 +113,8 @@ static int ui_field(const char *val, const char *field, unsigned long long *out)
             if (acc > (ULLONG_MAX - digit) / 10) return 0;
             acc = acc * 10 + digit;
         }
+        while (d < p && (*d == ' ' || *d == '\t')) d++;
+        if (d != p) return 0;
         *out = acc;
         return 1;
     }
@@ -251,6 +253,29 @@ static int quota_read(const char *path, struct quota *q) {
     return q->have;
 }
 
+/* Имя не зависит от длины последнего компонента. Файл остаётся на
+ * той же файловой системе, создаётся с правами 0600 и принадлежит одному вызову. */
+static FILE *sub_temp(const char *path, char tmp[PATH_MAX]) {
+    const char *slash = strrchr(path, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - path) : 0;
+    static const char name[] = ".steer.XXXXXX";
+    if (dir > PATH_MAX - sizeof name) return NULL;
+    memcpy(tmp, path, dir);
+    memcpy(tmp + dir, name, sizeof name);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); }
+    return f;
+}
+
+static int sub_temp_path(const char *path, char tmp[PATH_MAX]) {
+    FILE *f = sub_temp(path, tmp);
+    if (!f) return -1;
+    if (fclose(f)) { unlink(tmp); return -1; }
+    return 0;
+}
+
 /* Число, которого может не быть: пустая строка вместо нуля — см. quota_read. */
 static void put_num(FILE *f, const char *key, int has, unsigned long long v) {
     if (has) fprintf(f, "%s=%llu\n", key, v);
@@ -307,6 +332,10 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
      * Период считается новым, когда сменился срок, или когда расход УМЕНЬШИЛСЯ (панель
      * обнулила счётчик), или когда сменился объём — то есть тариф. */
     long long now = (long long)time(NULL);
+    if (n.up > ULLONG_MAX - n.down) {
+        quota_read(path, out);
+        return 0;
+    }
     unsigned long long used = n.up + n.down;
     struct quota prev;
     long long at0 = now;
@@ -314,16 +343,15 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     if (quota_read(path, &prev) && prev.has_at0 &&
         prev.n.has_exp == n.has_exp && prev.n.expire == n.expire &&
         prev.n.has_total == n.has_total && prev.n.total == n.total &&
-        used >= prev.n.up + prev.n.down) {
+        prev.n.up <= ULLONG_MAX - prev.n.down && used >= prev.n.up + prev.n.down) {
         at0 = prev.at0;
         used0 = prev.used0;
     }
 
-    char tmp[528];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    char tmp[PATH_MAX];
+    FILE *f = sub_temp(path, tmp);
     if (!f) {
-        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", tmp);
+        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
         return 0;
     }
     put_num(f, "upload", n.has_up, n.up);
@@ -335,7 +363,8 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     fprintf(f, "at=%lld\n", now);
     fprintf(f, "at0=%lld\n", at0);
     fprintf(f, "used0=%llu\n", used0);
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+    int bad = ferror(f);
+    if (fclose(f) != 0 || bad || rename(tmp, path) != 0) {
         unlink(tmp);
         fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
         return 0;
@@ -428,9 +457,8 @@ static int gunzip_inplace(const char *path) {
     fclose(f);
     struct gz *g = n == (size_t)sz ? gz_open(z, n) : NULL;
     unsigned char *buf = g ? malloc(16384) : NULL;
-    char out[536];
-    snprintf(out, sizeof out, "%s.gz", path);
-    FILE *o = buf ? fopen(out, "wb") : NULL;
+    char out[PATH_MAX];
+    FILE *o = buf ? sub_temp(path, out) : NULL;
     int ok = 0, big = 0;
     if (o) {
         long k;
@@ -463,7 +491,7 @@ static int gunzip_inplace(const char *path) {
 
 /* Один заход к панели.
  *
- * body — куда тело (NULL при HEAD); hdr_path — куда заголовки ответа (NULL — не нужны). *hwid_sent —
+ * body — куда тело (NULL при HEAD); headers — заголовки успешного ответа, освобождает вызывающий. *hwid_sent —
  * ушёл ли идентификатор устройства.
  *
  * Сначала с заголовками устройства, а при отказе — без них, и об этом ГОВОРИТСЯ: подписка, скачанная
@@ -471,7 +499,7 @@ static int gunzip_inplace(const char *path) {
  * Повтор без заголовков остался от времён, когда их умели не все качальщики, но и теперь он нужен: панель
  * может ответить отказом именно на них (лишний заголовок режет защита), а подписка без них лучше никакой.
  *
- * Заголовки ответа пишутся в hdr_path как есть: статусная строка и поля, по строке на поле.
+ * Заголовки уже разобраны HTTP-клиентом. Передаём его буфер без копии и записи на флеш.
  *
  * Заголовки устройства уходят только самой панели (origin_headers): переадресация на другой хост
  * (CDN, чужой сервер по Location) идентификатор устройства и модель не получает.
@@ -479,7 +507,7 @@ static int gunzip_inplace(const char *path) {
  * Тело — не больше VLESS_SUB_FILE_MAX и до, и после распаковки (см. gunzip_inplace): больше не
  * прочтёт ни один разбор подписки. Такой отказ повтором без заголовков не лечится — сразу -2, а в
  * big (если не NULL) — причина для ответа. 1 — скачано, 0 — нет. */
-static int sub_get(const char *url, const char *body, const char *hdr_path,
+static int sub_get(const char *url, const char *body, char **headers,
                    const char *id, int head, int *hwid_sent, char *big, size_t big_n) {
     char os[80], model[80];
     steer_dev_os(os, sizeof os);
@@ -505,12 +533,12 @@ static int sub_get(const char *url, const char *body, const char *hdr_path,
         int rc = http_get(&q, &r, why, sizeof why);
         int ok = rc == 0 && r.status >= 200 && r.status < 300;
         if (ok) {
-            if (hdr_path && r.headers) {
-                FILE *f = fopen(hdr_path, "w");
-                if (f) { fwrite(r.headers, 1, r.headers_n, f); fclose(f); }
+            int gz = body ? gunzip_inplace(body) : 0;
+            if (!gz) {
+                *headers = r.headers;
+                r.headers = NULL;
             }
             http_resp_free(&r);
-            int gz = body ? gunzip_inplace(body) : 0;
             if (gz == -2) {
                 if (big && big_n) snprintf(big, big_n, "подписка после распаковки больше %zu МиБ", VLESS_SUB_FILE_MAX >> 20);
                 unlink(body);
@@ -528,21 +556,6 @@ static int sub_get(const char *url, const char *body, const char *hdr_path,
         }
         if (!with_id) return 0;
     }
-}
-
-/* Заголовки ответа в память, без '\r'. Пустая строка, если файла нет: разница между «нет
- * заголовков» и «в заголовках ничего нет» здесь не нужна — оба означают «панель ничего не
- * сказала». */
-static void hdrs_load(const char *path, char *out, size_t n) {
-    out[0] = 0;
-    if (!path) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    size_t got = fread(out, 1, n - 1, f);
-    fclose(f);
-    size_t o = 0;
-    for (size_t i = 0; i < got; i++) if (out[i] != '\r') out[o++] = out[i];
-    out[o] = 0;
 }
 
 /* ---- сколько в файле ПРИГОДНЫХ узлов ----------------------------------------------
@@ -597,28 +610,27 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
         fprintf(stderr, "steer: не сказано, куда положить подписку (--out)\n");
         return 2;
     }
-    /* Оставляем место под .json.tmp и .userinfo.tmp. Иначе после обрезки
-     * unlink временного файла мог удалить саму подписку. */
-    if (strlen(out_path) >= 512 || (info_path && strlen(info_path) >= 512)) {
-        printf("{\"ok\":false,\"error\":\"слишком длинный путь подписки\"}\n");
+    char info[PATH_MAX];
+    if (strlen(out_path) > sizeof info - sizeof ".userinfo" ||
+        (info_path && (strlen(info_path) >= sizeof info || !strcmp(info_path, out_path)))) {
+        printf("{\"ok\":false,\"error\":\"неверный путь подписки или остатка трафика\"}\n");
         return 1;
     }
-    char info[524];
     if (info_path && *info_path) snprintf(info, sizeof info, "%s", info_path);
     else info_for(out_path, info, sizeof info);
 
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
-
-    char tmp[528], hdrp[528];
-    snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
-    snprintf(hdrp, sizeof hdrp, "%s.hdr", out_path);
-    unlink(tmp); unlink(hdrp);
-
+    char tmp[PATH_MAX];
+    char *hdrs = NULL, *jurl = NULL;
     int sent = 0;
     char big[120] = "";
-    if (sub_get(url, tmp, hdrp, have_id ? id : NULL, 0, &sent, big, sizeof big) != 1) {
-        unlink(tmp); unlink(hdrp);
+    if (sub_temp_path(out_path, tmp)) {
+        printf("{\"ok\":false,\"error\":\"подписка не записалась — кончилось место?\"}\n");
+        return 1;
+    }
+    if (sub_get(url, tmp, &hdrs, have_id ? id : NULL, 0, &sent, big, sizeof big) != 1) {
+        unlink(tmp);
         printf("{\"ok\":false,\"error\":");
         jsonw_str(stdout, big[0] ? big : "подписка не скачалась");
         printf(",\"url\":");
@@ -629,15 +641,12 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
         return 1;
     }
     if (file_bytes(tmp) <= 0) {
-        unlink(tmp); unlink(hdrp);
+        unlink(tmp); free(hdrs); free(jurl);
         printf("{\"ok\":false,\"error\":\"панель отдала пустой ответ\",\"url\":");
         jsonw_str(stdout, url);
         printf("}\n");
         return 1;
     }
-
-    static char hdrs[16384];
-    hdrs_load(hdrp, hdrs, sizeof hdrs);
 
     struct vless_sub_stats st;
     size_t usable = usable_nodes(tmp, &st);
@@ -661,42 +670,33 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * протоколы»: подписка, в которой рядом с vless лежат hy2 и ss, законна и трогать её
      * незачем. */
     const char *eff = url;
-    char jurl[1024];
-    /* Повтор может вернуть только VLESS, потеряв все исходные узлы Hysteria2. */
     if (!usable && !st.hy2) {
-        size_t end = strcspn(url, "?#");
-        size_t l = end;
-        if (l && url[l - 1] == '/') l--;
-        int already = l >= 5 && !memcmp(url + l - 5, "/json", 5);
-        if (!already && strlen(url) < sizeof jurl - 5) {
-            /* Параметры запроса принадлежат и новому пути. */
-            memcpy(jurl, url, l);
-            memcpy(jurl + l, "/json", 5);
-            strcpy(jurl + l + 5, url + end);
-            char tmp2[528], hdr2[528];
-            snprintf(tmp2, sizeof tmp2, "%s.json.tmp", out_path);
-            snprintf(hdr2, sizeof hdr2, "%s.json.hdr", out_path);
-            unlink(tmp2); unlink(hdr2);
-            int chosen = 0;
+        size_t l = strcspn(url, "?#");
+        size_t end = l && url[l - 1] == '/' ? l - 1 : l;
+        char *candidate;
+        if (!(end >= 5 && !memcmp(url + end - 5, "/json", 5)) && end <= INT_MAX &&
+            asprintf(&candidate, "%.*s/json%s", (int)end, url, url + l) >= 0) {
+            jurl = candidate;
+            char tmp2[PATH_MAX], *hdr2 = NULL;
             int sent2 = 0;
-            if (sub_get(jurl, tmp2, hdr2, have_id ? id : NULL, 0, &sent2, NULL, 0) == 1) {
-                struct vless_sub_stats st2;
-                size_t u2 = usable_nodes(tmp2, &st2);
-                if (u2 > 0 || st2.hy2) {
-                    /* Публикуем выбранный файл одним rename ниже. Если
-                     * перенос не удастся, прежняя подписка останется целой. */
-                    unlink(tmp);
-                    strcpy(tmp, tmp2);
-                    chosen = 1;
-                    hdrs_load(hdr2, hdrs, sizeof hdrs);
-                    usable = u2;
-                    st = st2;
-                    sent = sent2;
-                    eff = jurl;
+            if (!sub_temp_path(out_path, tmp2)) {
+                if (sub_get(jurl, tmp2, &hdr2, have_id ? id : NULL, 0, &sent2, NULL, 0) == 1) {
+                    struct vless_sub_stats st2;
+                    size_t u2 = usable_nodes(tmp2, &st2);
+                    if (u2 || st2.hy2) {
+                        /* Публикуем ровно проверенный файл, с его заголовками. */
+                        unlink(tmp);
+                        strcpy(tmp, tmp2);
+                        free(hdrs);
+                        hdrs = hdr2;
+                        usable = u2;
+                        st = st2;
+                        sent = sent2;
+                        eff = jurl;
+                    }
                 }
+                if (eff != jurl) { unlink(tmp2); free(hdr2); }
             }
-            if (!chosen) unlink(tmp2);
-            unlink(hdr2);
         }
     }
 
@@ -707,12 +707,16 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * следующем подъёме оставался без узлов. Теперь прежний файл не трогается, ответ — отказ с
      * причиной. */
     if (!usable && !st.foreign) {
-        unlink(tmp); unlink(hdrp);
-        char why[192];
-        if (st.skipped)
-            snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — прежняя подписка оставлена",
-                     st.skipped);
-        else
+        unlink(tmp); free(hdrs); free(jurl);
+        char why[512];
+        if (st.skipped) {
+            /* Файл не попадёт в vless-nodes. Приведём один пример прямо в ответе,
+             * кроме оборванных ссылок, где пример может содержать часть ключа. */
+            const struct vless_skip *s = &st.reasons[0];
+            const char *name = strstr(s->example, "://") ? "" : s->example;
+            snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — "
+                     "прежняя подписка оставлена. %s%s%s", st.skipped, name, *name ? " — " : "", s->reason);
+        } else
             snprintf(why, sizeof why, "в ответе панели нет ни одного узла — прежняя подписка оставлена");
         printf("{\"ok\":false,\"error\":");
         jsonw_str(stdout, why);
@@ -727,7 +731,7 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * /tmp: между файловыми системами busybox копирует, и обрыв оставил бы ровно тот
      * обрубок, от которого rename и должен спасти. */
     if (rename(tmp, out_path) != 0) {
-        unlink(tmp); unlink(hdrp);
+        unlink(tmp); free(hdrs); free(jurl);
         printf("{\"ok\":false,\"error\":\"подписка не записалась — кончилось место?\"}\n");
         return 1;
     }
@@ -756,7 +760,8 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
     if (warn) { printf(",\"warn\":"); jsonw_str(stdout, warn); }
     quota_json(&q);
     printf("}\n");
-    unlink(hdrp);
+    free(hdrs);
+    free(jurl);
     return 0;
 }
 
@@ -771,14 +776,14 @@ int cmd_sub_quota(const char *url, const char *info_path) {
         fprintf(stderr, "steer: не сказано, где лежит остаток трафика (--info)\n");
         return 2;
     }
-    if (strlen(info_path) >= 512) {
+    if (strlen(info_path) >= PATH_MAX) {
         printf("{\"ok\":false,\"error\":\"слишком длинный путь остатка трафика\"}\n");
         return 1;
     }
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
 
-    static char hdrs[16384];
+    char *hdrs = NULL;
     struct quota q;
     memset(&q, 0, sizeof q);
     int asked = 0;
@@ -787,39 +792,29 @@ int cmd_sub_quota(const char *url, const char *info_path) {
      * каждое открытие обзора, и качать их ради двух чисел незачем. Часть панелей на HEAD
      * отвечает отказом (405) — тогда обычная загрузка, но в ВЫБРОСНЫЙ файл: сама подписка не
      * меняется, поэтому и перечитывать клиента незачем. */
-    {
-        char hdrp[528];
-        snprintf(hdrp, sizeof hdrp, "%s.head", info_path);
-        unlink(hdrp);
-        int sent = 0;
-        if (sub_get(url, NULL, hdrp, have_id ? id : NULL, 1, &sent, NULL, 0) == 1) {
-            hdrs_load(hdrp, hdrs, sizeof hdrs);
-            unlink(hdrp);
-            asked = 1;
-            /* keep: если чисел в ответе нет, ниже будет обычная загрузка, и она же решит,
-             * снимать ли прежние. Проба такого права не имеет — см. quota_save. */
-            if (quota_save(info_path, hdrs, 1, &q)) {
-                printf("{\"ok\":true,\"asked\":true");
-                quota_json(&q);
-                printf("}\n");
-                return 0;
-            }
+    int sent = 0;
+    if (sub_get(url, NULL, &hdrs, have_id ? id : NULL, 1, &sent, NULL, 0) == 1) {
+        asked = 1;
+        int saved = quota_save(info_path, hdrs, 1, &q);
+        free(hdrs);
+        hdrs = NULL;
+        if (saved) {
+            printf("{\"ok\":true,\"asked\":true");
+            quota_json(&q);
+            printf("}\n");
+            return 0;
         }
-        unlink(hdrp);
     }
 
-    char probe[528];
-    snprintf(probe, sizeof probe, "%s.probe", info_path);
-    char hdrp[528];
-    snprintf(hdrp, sizeof hdrp, "%s.probe.hdr", info_path);
-    unlink(probe); unlink(hdrp);
-    int sent = 0;
-    if (sub_get(url, probe, hdrp, have_id ? id : NULL, 0, &sent, NULL, 0) == 1) {
-        asked = 1;
-        hdrs_load(hdrp, hdrs, sizeof hdrs);
-        quota_save(info_path, hdrs, 0, &q);
+    char probe[PATH_MAX];
+    if (!sub_temp_path(info_path, probe)) {
+        if (sub_get(url, probe, &hdrs, have_id ? id : NULL, 0, &sent, NULL, 0) == 1) {
+            asked = 1;
+            quota_save(info_path, hdrs, 0, &q);
+        }
+        free(hdrs);
+        unlink(probe);
     }
-    unlink(probe); unlink(hdrp);
 
     printf("{\"ok\":true,\"asked\":%s", asked ? "true" : "false");
     if (!asked) {

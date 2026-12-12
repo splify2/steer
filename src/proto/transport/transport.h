@@ -72,7 +72,10 @@ struct tr_node {
     const char *security;      /* none | tls | reality */
     const char *sni;           /* маскировочный домен — он же SNI в ClientHello */
     const char *fp;            /* отпечаток браузера */
-    const char *pbk;           /* публичный ключ Reality, base64url */
+    union {
+        const char *pbk;       /* публичный ключ Reality, base64url */
+        const char *alpn;      /* список ALPN у security=tls */
+    };
     const char *sid;           /* short id Reality, hex */
     const char *path;          /* xhttp, ws, httpupgrade; у ws/httpupgrade — с `?ed=` (trpath.h) */
     /* ws и httpupgrade: заголовок Host (пусто — sni, затем адрес узла, как у Xray) и свои
@@ -85,7 +88,7 @@ struct tr_node {
     /* Длина набивки xhttp, объявленная узлом (см. vless_node.pad_from в vless.h). Без pad_set —
      * не объявлено, тогда умолчание Xray. */
     uint16_t pad_from, pad_to;
-    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
     /* Предел тела POST packet-up у узла (см. vless_node.post_from). 0 в post_to — не объявлено. */
     uint32_t post_from, post_to;
     /* Reality: открытый ключ ML-DSA-65 для проверки подписи сертификата, base64url (1952 байта в
@@ -191,7 +194,7 @@ struct xh_state {
      * (packet-up) собираются уже без узла на руках, а набивка нужна каждому: сервер
      * проверяет её у КАЖДОГО запроса, а не только у первого. */
     uint16_t pad_from, pad_to;
-    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
     /* packet-up: размер КАЖДОГО POST — случайный в [post_min, post_max] (scMaxEachPostBytes узла,
      * равномерно, как у клиента Xray); запись больше уходит несколькими кусками. post_max == 0 —
      * предела нет; post_min == 0 — как post_max. post_rng — состояние выбора размера. */
@@ -204,7 +207,7 @@ struct xh_state {
      * связь в epoll по номеру дескриптора, и новая связь с номером только что закрытой выглядела бы той же —
      * без записи в epoll (закрытие её снимает), то есть не слушаемой, а EPOLLOUT очереди ей не ставился бы.
      * Пока прежняя открыта, у новой номер другой; закрывается на втором обходе цикла (xhttp_aux_fd) — первый
-     * успевает снять прежнюю из epoll, пока её номер ещё наш. 0 — нет. */
+     * успевает снять прежнюю из epoll, пока её номер ещё наш. -1 — нет. */
     int zombie_fd;
     uint8_t zombie_seen;
     /* Копия узла для переоткрытия второй связи: сервер закрывает связь выгрузки после предела
@@ -231,6 +234,7 @@ struct ws_rx {
     uint8_t in_payload;        /* заголовок разобран, идёт тело кадра */
     uint8_t op;                /* опкод текущего кадра */
     uint8_t in_msg;            /* внутри сообщения, разрезанного на кадры (ждём продолжения) */
+    int16_t read_err;          /* отложенный отказ записи pong */
     uint64_t left;             /* сколько байт тела текущего кадра ещё не пришло */
     unsigned char ctl[125];    /* тело служебного кадра */
     uint8_t ctl_n;

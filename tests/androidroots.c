@@ -7,7 +7,7 @@
  * молча не работает, проверка security=tls на телефоне отвергает КАЖДЫЙ узел как «хранилище
  * корней не прочиталось», а на роутере этого не видно никогда — там путь другой.
  *
- * ЧТО ПРОВЕРЯЕТСЯ. Первый каталог списка отсутствует, второй пуст — берётся третий; в нём файлы в формате
+ * ЧТО ПРОВЕРЯЕТСЯ. Первый каталог списка отсутствует, во втором нет корней — берётся третий; в нём файлы в формате
  * Android (текст перед PEM), и из склейки разбирается ровно столько сертификатов, сколько
  * файлов, а хранилище корней слоя (sc_roots_load — тем же путём его грузит certverify.c)
  * склейку принимает; скрытые файлы пропускаются; повторный вызов отдаёт тот же путь, не
@@ -61,11 +61,19 @@ int main(void) {
     printf("androidroots: собрано без выпуска X.509 (STEER_HAVE_X509WRITE) — ПРОПУСК\n");
     return 0;
 #else
-    (void)system("rm -rf /tmp/steer-androidroots");
+    if (system("rm -rf /tmp/steer-androidroots")) return 1;
     mkdir("/tmp/steer-androidroots", 0700);
     mkdir("/tmp/steer-androidroots/state", 0700);
     mkdir("/tmp/steer-androidroots/cacerts", 0700);
-    mkdir("/tmp/steer-androidroots/empty", 0700);      /* есть, но пуст — пропустить */
+    mkdir("/tmp/steer-androidroots/empty", 0700);
+    FILE *empty = fopen("/tmp/steer-androidroots/empty/empty.0", "w");
+    if (!empty || fclose(empty)) return 1;
+    check("пустой файл не считается хранилищем", -1,
+          android_roots_glue("/tmp/steer-androidroots/empty", "/tmp/steer-androidroots/state/empty.pem"));
+    unlink("/tmp/steer-androidroots/empty/empty.0");
+    mkdir("/tmp/steer-androidroots/empty/subdir", 0700);
+    check("подкаталог не считается хранилищем", -1,
+          android_roots_glue("/tmp/steer-androidroots/empty", "/tmp/steer-androidroots/state/empty.pem"));
 
     /* Три корня в формате Android: текст перед PEM и хвостовая строка SHA1, как в
      * system/ca-certificates/files. Плюс скрытый файл, который читать нельзя. */
@@ -90,7 +98,7 @@ int main(void) {
     steer_set_state_dir("/tmp/steer-androidroots/state");
     const char *p = cert_roots();
     check("склейка: путь выдан", 1, p != NULL);
-    check("склейка: из третьего каталога (первого нет, второй пуст), в каталоге состояния", 0,
+    check("склейка: из третьего каталога, в каталоге состояния", 0,
           p ? strcmp(p, "/tmp/steer-androidroots/state/ca-roots.pem") : -1);
 
     static char glued[65536];
@@ -120,7 +128,7 @@ int main(void) {
     check("заданный шов отдаётся как есть", 0, strcmp(cert_roots(), "/свой/путь.pem"));
     g_cert_roots = NULL;
 
-    (void)system("rm -rf /tmp/steer-androidroots");
+    if (system("rm -rf /tmp/steer-androidroots")) return 1;
     printf("\n%d проверок пройдено%s\n", g_pass, g_fail ? "" : "\nвсе проверки прошли");
     return g_fail ? 1 : 0;
 #endif

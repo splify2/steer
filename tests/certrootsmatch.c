@@ -20,7 +20,7 @@
 
 static int g_loads;                          /* сколько раз «разобрали» хранилище */
 struct sc_roots { char text[64]; };
-static struct sc_roots *g_last;              /* хранилище, с которым звали sc_chain_verify */
+static _Thread_local struct sc_roots *g_last;              /* хранилище, с которым звали sc_chain_verify */
 
 int sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n) {
     struct sc_roots *r = calloc(1, sizeof(*r));
@@ -69,6 +69,12 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+static int short_read;
+size_t __real_fread(void *, size_t, size_t, FILE *);
+size_t __wrap_fread(void *buf, size_t size, size_t n, FILE *file) {
+    return __real_fread(buf, size, short_read && n ? n - 1 : n, file);
+}
+
 int main(void) {
     char a[] = "/tmp/certroots-a-XXXXXX", b[] = "/tmp/certroots-b-XXXXXX";
     close(mkstemp(a));
@@ -110,6 +116,14 @@ int main(void) {
     check("восемь потоков: одно хранилище", 1, same && g_seen[0] != NULL);
     check("восемь потоков: одна загрузка", 1, g_loads);
 
+    char partial[] = "/tmp/certroots-partial-XXXXXX";
+    close(mkstemp(partial));
+    put(partial, "два корня");
+    short_read = 1;
+    store_for(partial, &rc);
+    short_read = 0;
+    check("корни: неполный файл не попадает в хранилище", CERTV_ENOROOTS, rc);
+    unlink(partial);
     unlink(a); unlink(b); unlink(c);
     return unit_done("certrootsmatch");
 }

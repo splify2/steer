@@ -36,4 +36,8 @@ int tr_upgrade_target(const char *path, int ws, char *out, size_t cap, const cha
 int tr_upgrade_target_ed(const char *path, int ws, char *out, size_t cap, const char **why,
                          uint32_t *ed_out);
 
+/* URL.Path у XHTTP без RawQuery. Слэш в конце нужен при размещении
+ * идентификатора сессии или номера POST в пути. */
+int tr_xhttp_path(const char *path, int slash, char *out, size_t cap);
+
 #endif

@@ -30,12 +30,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sys/random.h>
-#include <stdlib.h>
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
@@ -76,11 +76,12 @@ static int b64url_decode(const char *in, unsigned char *out, size_t out_n) {
 
 static int hex_decode(const char *in, unsigned char *out, size_t out_n) {
     size_t o = 0;
-    for (const char *p = in; p[0] && p[1]; p += 2) {
+    for (const char *p = in; *p; p += 2) {
+        if (!p[1] || !strchr("0123456789ABCDEFabcdef", p[0]) ||
+            !strchr("0123456789ABCDEFabcdef", p[1])) return -1;
         if (o >= out_n) return -1;
         int hi = p[0] <= '9' ? p[0] - '0' : (p[0] | 32) - 'a' + 10;
         int lo = p[1] <= '9' ? p[1] - '0' : (p[1] | 32) - 'a' + 10;
-        if (hi < 0 || hi > 15 || lo < 0 || lo > 15) return -1;
         out[o++] = (unsigned char)((hi << 4) | lo);
     }
     return (int)o;
@@ -97,6 +98,7 @@ static int fill_random(unsigned char *buf, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (!r) return -1;
         got += (size_t)r;
     }
     return 0;
@@ -216,9 +218,10 @@ static void pick_random_profile(void) {
 
 static enum hello_profile hello_profile_of(const char *fp) {
     if (!fp) return HELLO_CHROME;
-    if (!strcmp(fp, "firefox")) return HELLO_FIREFOX;
-    if (!strcmp(fp, "safari")) return HELLO_SAFARI;
-    if (!strcmp(fp, "random")) {
+    fp = reality_fp_name(fp);
+    if (!strcasecmp(fp, "firefox")) return HELLO_FIREFOX;
+    if (!strcasecmp(fp, "safari")) return HELLO_SAFARI;
+    if (!strcasecmp(fp, "random")) {
         pthread_once(&random_profile_once, pick_random_profile);
         return random_profile;
     }
@@ -233,7 +236,7 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,
                               const struct reality_carrier *car,
                               unsigned char *out, size_t out_n, size_t *out_len) {
-    unsigned char pbk[32], sid[16];
+    unsigned char pbk[32], sid[8];
     int sid_n = 0;
     enum hello_profile profile = hello_profile_of(cfg->fp);
     int grease = profile != HELLO_FIREFOX;
@@ -245,9 +248,10 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * «не выведен». */
     memset(st, 0, sizeof(*st));
     if (!cfg->plain) {
+        if (!cfg->pbk) return REALITY_EBADKEY;
         int pbk_n = b64url_decode(cfg->pbk, pbk, sizeof(pbk));
         if (pbk_n != 32) return REALITY_EBADKEY;
-        sid_n = cfg->sid[0] ? hex_decode(cfg->sid, sid, sizeof(sid)) : 0;
+        sid_n = cfg->sid && cfg->sid[0] ? hex_decode(cfg->sid, sid, sizeof(sid)) : 0;
         if (sid_n < 0) return REALITY_EBADKEY;
     }
 
@@ -255,6 +259,7 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     if (car && car->priv) {
         /* Пара пришла снаружи: xsteer выводит из неё общий секрет ещё до сборки Hello,
          * потому что этим секретом запечатывается статический ключ в набивке ECH. */
+        if (!car->pub) return REALITY_EBADKEY;
         memcpy(st->priv, car->priv, 32);
         memcpy(st->pub, car->pub, 32);
     } else if (x25519_keypair(st->priv, st->pub) != 0) return REALITY_ECRYPTO;
@@ -274,15 +279,15 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
          * стало бы отпечатком не хуже любого другого. */
         if (fill_random(sess, sizeof(sess)) != 0) return REALITY_ECRYPTO;
     } else {
-        /* Версия клиента Reality — из core.Version_{x,y,z} Xray. Сервер её не проверяет
-         * строго, но она входит в подписываемые 16 байт, так что должна быть осмысленной. */
-        sess[0] = 26; sess[1] = 9; sess[2] = 8; sess[3] = 0;
+        /* Версия клиента Xray входит в session_id. Сервер может ограничить
+         * её через minClientVer и maxClientVer (tests/transport_interop.py). */
+        sess[0] = 26; sess[1] = 11; sess[2] = 9; sess[3] = 0;
         uint32_t now = (uint32_t)time(NULL);
         sess[4] = (unsigned char)(now >> 24);
         sess[5] = (unsigned char)(now >> 16);
         sess[6] = (unsigned char)(now >> 8);
         sess[7] = (unsigned char)now;
-        if (sid_n > 0) memcpy(sess + 8, sid, (size_t)(sid_n > 8 ? 8 : sid_n));
+        if (sid_n > 0) memcpy(sess + 8, sid, (size_t)sid_n);
     }
     memcpy(st->session_id, sess, 32);
 
@@ -437,8 +442,9 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * Расширение с именем нулевой длины — не то же самое: такого ClientHello не строит ни
      * один браузер и ни один клиент, и сверка на сервере его не узнаёт. Живой пример —
      * подписка, где узел объявлен без `sni` во всех форматах разом (см. sub.c). */
-    if (cfg->sni[0]) {
+    if (cfg->sni && cfg->sni[0]) {
         size_t sni_len = strlen(cfg->sni);
+        if (sni_len > sizeof b_sni - 5) return REALITY_ETOOBIG;
         struct buf sb = { b_sni, 0, sizeof(b_sni) };
         put16(&sb, (unsigned)(sni_len + 3));
         put8(&sb, 0);
@@ -447,18 +453,21 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         px[pn].type = 0x0000; px[pn].body = b_sni; px[pn].n = sb.len; pn++;
     }
 
-    /* ALPN: ВСЕГДА h2 и http/1.1, как браузер, независимо от транспорта узла.
-     *
-     * Раньше ALPN ставился только для grpc и xhttp — и это само было отличием от браузера,
-     * который присылает его всегда. Транспорту это не вредит: h2 стоит первым, поэтому
-     * сервер, желающий h2, его и выберет, а признавший нас Reality не выбирает ничего
-     * (NextProtos nil в Xray) и присылает пустые EncryptedExtensions. */
+    /* У REALITY остаётся пара браузера. У обычного TLS учитываем
+     * явный выбор панели. Upgrade требует только http/1.1. */
     {
         struct buf ab = { b_alpn, 0, sizeof(b_alpn) };
-        if (car && car->alpn_http11) {
-            /* Только http/1.1: см. объяснение у поля в reality.h. */
+        enum hello_alpn list = hello_alpn_of(cfg->plain ? cfg->alpn : NULL, car && car->alpn_http11);
+        if (list == HELLO_H1) {
             put16(&ab, 9);
             put8(&ab, 8); put(&ab, "http/1.1", 8);
+        } else if (list == HELLO_H2) {
+            put16(&ab, 3);
+            put8(&ab, 2); put(&ab, "h2", 2);
+        } else if (list == HELLO_H1_H2) {
+            put16(&ab, 12);
+            put8(&ab, 8); put(&ab, "http/1.1", 8);
+            put8(&ab, 2); put(&ab, "h2", 2);
         } else {
             put16(&ab, 12);
             put8(&ab, 2); put(&ab, "h2", 2);

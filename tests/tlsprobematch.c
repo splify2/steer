@@ -29,7 +29,22 @@
  * dcmatch.c и warmmatch.c). Крипто подменено заглушками: до сети доезжает любой буфер, а
  * настоящий сборщик Hello тянул бы за собой криптобиблиотеку, которой в `make test` нет по
  * построению (см. ext-syntax в Makefile). */
+#include <sys/socket.h>
+#include <errno.h>
+static int interrupt_send, interrupt_recv;
+static ssize_t test_send(int fd, const void *buf, size_t n, int flags) {
+    if (interrupt_send) { interrupt_send = 0; errno = EINTR; return -1; }
+    return send(fd, buf, n, flags);
+}
+static ssize_t test_recv(int fd, void *buf, size_t n, int flags) {
+    if (interrupt_recv) { interrupt_recv = 0; errno = EINTR; return -1; }
+    return recv(fd, buf, n, flags);
+}
+#define send test_send
+#define recv test_recv
 #include "../src/proto/tls/tlsprobe.c"
+#undef send
+#undef recv
 
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -222,6 +237,17 @@ int main(void) {
     }
 
     /* ---- 5. сервер ответил рукопожатием --------------------------------------------------- */
+    for (int wr = 0; wr < 2; wr++) {
+        int port = 0;
+        int ls = listen_local(1, &port);
+        pid_t pid = serve(ls, SRV_HELLO);
+        interrupt_send = wr;
+        interrupt_recv = !wr;
+        eq(wr ? "после EINTR продолжаем запись Hello" : "после EINTR дочитываем ответ",
+           probe("example.com", "127.0.0.1", port, 0), 0);
+        reap(pid);
+        close(ls);
+    }
     {
         int port = 0;
         int ls = listen_local(1, &port);

@@ -19,6 +19,7 @@ struct vl_sess {
     /* ---- поток: VLESS и Vision ---- */
     uint8_t header_sent;       /* заголовок запроса VLESS уже ушёл узлу */
     uint8_t established;       /* заголовок ответа VLESS снят */
+    int16_t tail_error;        /* отказ досылки, замеченный при чтении ответа */
     struct vless_response_stream response;   /* заголовок ответа, пока не снят целиком (vless_response_feed) */
     /* ---- сборка датаграммы UDP (только у потоков UDP) ----
      *
@@ -34,6 +35,7 @@ struct vl_sess {
      * НАДО ЦЕЛИКОМ и точно: оборвав отсчёт, мы приняли бы её хвост за длину следующей. */
     unsigned char lenb, lenb_n;
     uint16_t dg_want, dg_have;
+    uint8_t xudp;               /* формат обеих сторон потока, выбран в vl_flow_open */
     uint32_t dg_skip;
     /* Буфер под датаграмму крупнее dg: из кучи, при первой такой датаграмме потока, и обратно
      * при закрытии сессии. Датаграммы до 4 КБ (почти все) собираются в dg и кучи не трогают,
@@ -46,7 +48,7 @@ struct vl_sess {
      * при заводе Vision. */
     unsigned char uuid[16];
     struct vision vis;
-    /* ---- разбор кадров XUDP (только UDP при vision, см. xudp_downstream в vldial.c) ----
+    /* ---- разбор кадров XUDP (см. xudp_downstream в vldial.c) ----
      * xs — что читаем сейчас (XS_*), xneed — длина метаданных кадра, xdiscard — данные кадра
      * KeepAlive читаются и выбрасываются. Длины двух байт используют lenb/lenb_n, буфер — dg. */
     uint8_t xs, xdiscard;

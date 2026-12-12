@@ -397,7 +397,7 @@ $(BUILD)/warmmatch: tests/warmmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/
 # срока, а на то, чем он кончается.
 $(BUILD)/tlsprobematch: tests/tlsprobematch.c src/proto/tls/tlsprobe.c src/proto/tls/reality.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
+	$(CC) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
 
 # Освобождение соединения наверх: чем обозначено «дескриптора нет» (I-204). Там же и по той
 # же причине: up_drop статическая.
@@ -596,7 +596,7 @@ $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urlt
 
 # Hello замера по https:// (src/proto/tls/urltls.c): ALPN только http/1.1 через носитель alpn_http11.
 # Модуль линкуется со стендом (без #include .c): замер заводится публичным urltls_start.
-$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h
+$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/urltlsmatch.c src/proto/tls/urltls.c -lpthread
 
@@ -652,6 +652,8 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
+$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
+    src/proto/vless/subjson.h src/proto/vless/sublink.h src/lib/utf8text.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
@@ -692,7 +694,7 @@ $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h
 $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transport.h src/proto/transport/trpath.h \
                   src/proto/tls/h2.h $(WSMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -Wl,--wrap=recv -lpthread
 
 # Чтение потока TLS не ждёт и не спрашивает poll (tls13.c, rbuf_fill). Стенд линкует настоящий tls13.c,
 # а не заглушку, как прочие транспортные стенды; криптографию он не зовёт — служебные записи пропускаются без
@@ -700,7 +702,7 @@ $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transp
 # Хранилище корней по пути (I-217): библиотека корней подменена самим стендом, certverify.c — отдельным объектом.
 $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certverify.c src/proto/tls/certverify.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -lpthread
+	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -Wl,--wrap=fread -lpthread
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
@@ -778,15 +780,15 @@ $(BUILD)/subfetchmatch: tests/subfetchmatch.c src/proto/vless/subfetch.c src/pro
 # Ожидание данных HTTPS в httpc.c — poll до срока, а не холостая петля (аудит 2.1.0, F2): настоящий http_get
 # по https:// к серверу на петле, чтение TLS — настоящий tls13.c (записи ChangeCipherSpec — без криптографии);
 # рукопожатие, запись и освобождение TLS подменены обёрткой компоновщика, вызовы чтения считаются.
-$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c
+$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ tests/httpcspinmatch.c src/proto/tls/httpc.c src/proto/tls/tls13.c \
 	      -Wl,--wrap=tls13_read_ref -Wl,--wrap=tls13_handshake_auth -Wl,--wrap=tls13_write -Wl,--wrap=tls13_free \
 	      -Wl,--unresolved-symbols=ignore-all -lpthread -ldl
 
-$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h
+$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -lpthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -Wl,--wrap=strdup,--wrap=strndup -lpthread
 
 # Распаковка ustar+gzip (src/lib/untar.c, gz.c) на настоящих архивах tests/tarvec. SHA-256 файлов в
 # распаковщике — sc_hash_* слоя scrypto; здесь (без криптобиблиотеки) стенд подставляет свои
@@ -825,7 +827,7 @@ $(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/pro
 # сети наружу нет; без IPv6 на петле стенд пропускается вслух.
 $(BUILD)/trdialmatch: tests/trdialmatch.c src/proto/transport/trdial.c src/proto/transport/transport.h tests/unit.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c -ldl
+	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c -Wl,--wrap=setsockopt -pthread -ldl
 
 # Арифметика провода xsteer: заголовок записи, вывод nonce, окно приёма, пределы
 # соединения. Всё, что она считает, ломается МОЛЧА — пакет отбрасывается стеком той
@@ -1012,7 +1014,7 @@ vless-probe-stream-test: $(BUILD)/vlessprobematch
 	@$(BUILD)/vlessprobematch
 $(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk,--wrap=vless_uuid_parse -o $@ $(filter %.c,$^)
 
 .PHONY: dns-cache-generation-test
 dns-cache-generation-test: all

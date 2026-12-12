@@ -30,12 +30,15 @@ sources = ["tests/transportprobe.c", *map(str, (root / "src/proto/transport").gl
 output = Path(args.output).resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
 if args.vless_fixture:
+    extra_link.append("-Wl,--wrap=sc_aead_seal")
     if "-DWOLFSSL_CERT_GEN" not in flags:
         parser.error("vless fixture requires an archive built with WOLFSSL_CERT_GEN")
     sources = [source for source in sources if Path(source).name not in ("transportprobe.c", "trdial.c", "roots.c")]
     sources += ["tests/vlessmatch.c", *["src/proto/vless/" + name + ".c" for name in ("client", "vless_proto", "vision")]]
     sources = list(dict.fromkeys(sources))
     base += ["-DSTEER_HAVE_X509WRITE", "-DHAVE_CONFIG_H"]
+else:
+    sources += ["src/proto/vless/" + name + ".c" for name in ("sub", "sublink", "vless_proto")]
 with tempfile.TemporaryDirectory(prefix="steer-transport-build-") as directory:
     crypto = str(Path(directory) / "crypto.o")
     subprocess.run(cc + base + san + includes + flags + ["-Wno-switch", "-c", "src/lib/scrypto.c", "-o", crypto],

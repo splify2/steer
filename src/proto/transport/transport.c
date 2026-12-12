@@ -73,10 +73,7 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
         if (l->live) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
         size_t sent = 0;
         while (sent < n) {
-            /* send с MSG_NOSIGNAL, а не write: закрытый узлом сокет — отказ записи (EPIPE), а не
-             * SIGPIPE, даже у процесса, который его не выключал (проба узла, стенды). Поверх TLS
-             * ту же роль для tls13_write играет выключенный SIGPIPE модульных команд
-             * (cli/modcmd.c): tls13.c защищён от правок, и флага там не поставить. */
+            /* При обрыве возвращаем ошибку даже в процессе с обычной обработкой SIGPIPE. */
             ssize_t w = send(l->fd, d + sent, n - sent, MSG_NOSIGNAL);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
@@ -95,10 +92,12 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
  * теперь чтение само не ждёт, и спрашивать незачем: один вызов вместо двух на каждое чтение у узла. */
 int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
     *got = 0;
-    ssize_t r = recv(fd, d, cap, MSG_DONTWAIT);
+    /* С EPOLLET нового события после прерванного чтения может уже не быть. */
+    ssize_t r;
+    do r = recv(fd, d, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
     if (r > 0) { *got = (size_t)r; return 0; }
     if (r == 0) return TR_ECLOSED;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
     return TR_EIO;
 }
 
@@ -210,6 +209,8 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
         t->enc = NULL;
     } else {
         memset(t, 0, sizeof(*t));
+        /* Отказ ALPN может вызвать close ещё до xhttp_open. */
+        if (fr == &tr_xhttp) t->xh.up.link.fd = t->xh.zombie_fd = -1;
     }
     t->fr = fr;
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);

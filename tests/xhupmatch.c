@@ -18,18 +18,20 @@
  * живёт в `make test`. */
 #define _GNU_SOURCE
 #include <sys/random.h>
+#include <errno.h>
 #include <string.h>
 #include "transport.h"
 
 /* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
  * этом режиме фиксируем энтропию, чтобы тест сверял полные, а не случайные URL. */
-static int wire;
+static int wire, random_error;
 static int test_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout) {
     if (!wire) return tr_link_open(l, n, alpn, timeout);
     l->fd = -1;
     return 0;
 }
 static ssize_t test_random(void *p, size_t n, unsigned flags) {
+    if (n == 16 && random_error) { errno = random_error; random_error = 0; return -1; }
     if (!wire) return getrandom(p, n, flags);
     static unsigned pick;
     memset(p, n == 1 ? 64 * (pick++ % 4) : 0, n);
@@ -108,6 +110,7 @@ static void conn_init(struct transport *c, enum xhttp_mode xh, int fd) {
     c->link.fd = -1;
     c->fr = &tr_xhttp;
     c->xh.mode = xh;
+    c->xh.zombie_fd = -1;
     c->xh.up.link.fd = fd;
     c->xh.up.link.plain = 1;
     snprintf(c->xh.authority, sizeof(c->xh.authority), "stand.example");
@@ -170,6 +173,7 @@ static void t_post_max(void) {
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.post_max = 4;
+    check(!transport_write(&c, piece, 0) && !c.xh.seq, "пустая запись не открывает POST");
     unsigned char d[10];
     memset(d, 'p', sizeof(d));
     int rc = transport_write(&c, d, sizeof(d));
@@ -387,6 +391,39 @@ static void t_packet_up_window_over_seq(void) {
 /* Вторая связь под наблюдение цикла: ответ на кусок не будит цикл по событию основного сокета, а клиент,
  * которому отказано в окне, молчит до своего таймера — выгрузка packet-up шла «окно, пауза» (5-7 Мбит/с
  * при 150 у stream-up). Транспорт называет дескриптор связи выгрузки (aux_fd) и сам сливает её (aux_drain). */
+static void t_aux_errors(void) {
+    int fd;
+    struct transport c;
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен первый кусок");
+    srv_drain();
+    srv_headers(1, 0x8c, 1);
+    check(transport_room(&c) > 0 && transport_write(&c, piece, sizeof piece) == H2_ESTATUS &&
+          c.xh.seq == 1, "packet-up: отказ при расчёте места не пропал");
+    close(fd);
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_STREAM_UP, fd);
+    check(!up_request(&c, -1, NULL, 0), "открыта выгрузка");
+    srv_drain();
+    c.xh.up.h2.send_win_conn = 0;
+    srv_headers(1, 0x8c, 1);
+    check(transport_write(&c, piece, sizeof piece) == H2_ESTATUS,
+          "stream-up: закрытое окно не скрывает отказ сервера");
+    close(fd);
+
+    int saved = dup(0);
+    if (new_pair(&fd) || dup2(fd, 0) != 0) { check(0, "дескриптор 0"); return; }
+    if (fd != 0) close(fd);
+    conn_init(&c, XH_PACKET_UP, 0);
+    xhttp_live(&c);
+    check(!transport_write(&c, piece, sizeof piece) && transport_aux_fd(&c) == 0 &&
+          c.xh.up.link.live, "слежка за выгрузкой на дескрипторе 0");
+    xhttp_close(&c);
+    check(fcntl(0, F_GETFD) < 0 && errno == EBADF, "дескриптор 0 выгрузки закрыт");
+    if (saved >= 0) { check(dup2(saved, 0) == 0, "восстановлен stdin"); close(saved); }
+}
+
 static void t_aux(void) {
     int fd;
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
@@ -498,7 +535,7 @@ static void t_packet_up_goaway(void) {
     for (int i = 0; i < nfill; i++) close(fill[i]);
     check(transport_aux_fd(&c) == c.xh.up.link.fd, "aux_fd называет новую связь");
     transport_aux_fd(&c);                                    /* второй обход цикла: прежняя связь закрыта */
-    check(c.xh.zombie_fd == 0, "прежняя связь закрыта не позже второго обхода цикла");
+    check(fcntl(oldfd, F_GETFD) < 0 && errno == EBADF, "прежняя связь закрыта не позже второго обхода цикла");
     transport_aux_fd(&c);                                    /* второй обход цикла: старая связь закрыта */
     struct pollfd pf = { .fd = lf, .events = POLLIN };
     int accepted = poll(&pf, 1, 1000) > 0;
@@ -522,6 +559,17 @@ static void t_packet_up_goaway(void) {
     int rcw = transport_write(&c, piece, sizeof(piece));
     check(rcw == H2_EWINDOW, "I-468: GOAWAY при неотвеченном куске — ждём ответа, связь не рвётся");
     xhttp_close(&c);
+
+    if (new_pair(&fd)) { check(0, "сокетная пара"); close(lf); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен последний кусок");
+    srv_drain();
+    srv_headers(1, 0x88, 1);
+    check(!transport_aux_drain(&c), "ответ на последний кусок прочитан");
+    srv_goaway(1);
+    check(!transport_aux_drain(&c) && c.xh.up.h2.goaway && !unread(fd),
+          "GOAWAY отдельным чтением после последнего ответа");
+    xhttp_close(&c);
     close(lf);
 }
 
@@ -536,6 +584,21 @@ static void t_live_before_first_request(void) {
     check(c.xh.live && c.xh.up.link.live,
           "I-534: packet-up — связь выгрузки без первого запроса переходит в живую запись");
     close(fd);
+}
+
+static void t_session(void) {
+    struct transport t = {0};
+    struct tr_node n = {.host="127.0.0.1", .sni="", .mode="packet-up", .path="/"};
+    t.link.fd = -1;
+    t.link.plain = 1;
+    random_error = EIO;
+    check(xhttp_open(&t, &n, 1) == H2_EIO && !t.xh.node_mem && !t.h2.sid,
+          "packet-up: отказ источника случайности до первого запроса");
+    xhttp_close(&t);
+    char id[40] = {0};
+    random_error = EINTR;
+    session_id(id, sizeof id);
+    check(strlen(id) == 36 && id[14] == '4', "UUID после прерывания чтения случайных байтов");
 }
 
 static void t_authority_bounds(void) {
@@ -565,6 +628,8 @@ static int capture(int issue_profile) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
+    t_aux_errors();
+    t_session();
     t_authority_bounds();
     t_live_before_first_request();
     t_packet_up_goaway();

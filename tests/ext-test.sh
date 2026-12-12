@@ -238,7 +238,7 @@ done
 # есть всегда, поэтому STEER_HAVE_X509WRITE задаётся безусловно (прежде — пробой mbedtls на
 # MBEDTLS_X509_CRT_WRITE_C, которого в урезанной конфигурации роутера не было).
 echo "ext-test: собираю и прогоняю vlessmatch (ASan: ${ASAN:-нет})..."
-$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -o "$BUILD/vlessmatch" tests/vlessmatch.c \
+$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_aead_seal -o "$BUILD/vlessmatch" tests/vlessmatch.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \

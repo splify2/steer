@@ -150,7 +150,11 @@ int run_quiet(const char *const argv[]) {
 static int clock_test_lock(pthread_mutex_t *);
 #define pthread_mutex_lock clock_test_lock
 #include <sys/wait.h>
+#include <sys/epoll.h>
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms);
+#define epoll_wait worker_test_wait
 #include "../src/tunnel/stack.c"
+#undef epoll_wait
 #undef pthread_mutex_lock
 #include "vldial.h"
 #include "vless_proto.h"
@@ -233,7 +237,11 @@ int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
     (void)c; (void)buf; (void)cap;
     g_recv_calls++;
-    if (g_room_on_read != -2) { g_room = g_room_on_read; g_room_on_read = -2; }
+    if (g_room_on_read != -2) {
+        g_room = g_room_on_read;
+        g_room_on_read = -2;
+        if (g_room > 0) g_send_again_n = 0;
+    }
     *got = 0;
     if (g_recv_rc) return g_recv_rc;
     if (g_recv_empty > 0) { g_recv_empty--; *data = g_recv_buf; return 0; }
@@ -989,6 +997,35 @@ static void t_halfclose_contract(void) {
     check(!c->used && cli_end(peer) == 2, "halfclose: unknown terminal is reset, never clean EOF");
     g_flow_ext = NULL;
     if (c->used) conn_drop(c);
+
+    c = ready_conn(sock_conn(45679, SRV_IP));
+    if (!c) { check(0, "FIN после паузы: не открылась пара"); return; }
+    c->sent_any = 1;
+    c->last = g_now_s - 10;
+    shutdown(cli_fd(c), SHUT_WR);
+    cli_pump(c);
+    check(!conn_deadlines(c, &g_tun, g_now_ns) && c->client_fin,
+          "FIN после паузы дольше пяти секунд оставляет время на ответ");
+    if (c->used) {
+        g_recv_buf[0] = 'Z'; g_recv_n = 1;
+        drain_conn(c, &g_tun);
+        unsigned char b;
+        check(cli_get(cli_fd(c), &b, 1) == 1 && b == 'Z', "после FIN ответ дошёл");
+        conn_drop(c);
+    }
+
+    c = ready_conn(sock_conn(45680, SRV_IP));
+    if (!c) { check(0, "FIN при закрытом окне: не открылась пара"); return; }
+    c->flow_checked = c->tx_fin = 0;
+    g_flow_ext = &test_flow_ext;
+    c->client_fin = 1;
+    c->last = g_now_s - IDLE_EVICT_S - 1;
+    g_send_rc = H2_EWINDOW;
+    check(conn_deadlines(c, &g_tun, g_now_ns) && !c->used,
+          "после FIN закрытое окно первого запроса не отменяет срок простоя");
+    g_send_rc = 0;
+    g_flow_ext = NULL;
+    if (c->used) conn_drop(c);
 }
 
 static void t_close_drain_stall_reset(void) {
@@ -1299,6 +1336,21 @@ static void t_udp_defrag(void) {
     size_t e = fr_feed(FR_SRC, 14, 2960, 48, 0);
     check(!a && !b && !c && !d && fr_same(e),
           "UDP: точные повторы фрагментов не мешают — датаграмма собрана один раз");
+
+    fr_make(16, 5);
+    fr_feed(FR_SRC, 15, 0, 8, 1);
+    fr_feed(FR_SRC, 15, 24, 8, 1);
+    check(!fr_feed(FR_SRC, 15, 16, 8, 0),
+          "UDP: кусок за хвостом не заменяет пропущенные байты в середине");
+    fr_feed(FR_SRC, 16, 0, 16, 1);
+    g_fr_dgram[10] ^= 1;
+    fr_feed(FR_SRC, 16, 0, 16, 1);
+    check(!fr_feed(FR_SRC, 16, 16, 8, 0),
+          "UDP: те же границы, но другие данные — наложение");
+    fr_feed(FR_SRC, 17, 16, 8, 0);
+    fr_feed(FR_SRC, 17, 16, 8, 1);
+    check(!fr_feed(FR_SRC, 17, 0, 16, 1),
+          "UDP: повтор последнего куска с флагом продолжения — наложение");
 
     /* Две датаграммы вперемешку: два клиента за раз, или один шлёт без пауз. */
     static unsigned char first[70000];
@@ -4120,6 +4172,7 @@ static size_t own_pkt(unsigned char *p, uint32_t src, uint32_t dst, unsigned pro
     p[20] = (unsigned char)(sport >> 8); p[21] = (unsigned char)sport;
     p[22] = (unsigned char)(dport >> 8); p[23] = (unsigned char)dport;
     if (proto == 6) { p[32] = 0x50; p[33] = (unsigned char)flags; p[24] = (unsigned char)flags; p[28] = (unsigned char)(pay); }
+    if (proto == 17) { p[24] = (unsigned char)((8 + pay) >> 8); p[25] = (unsigned char)(8 + pay); }
     return hl + pay;
 }
 
@@ -4135,6 +4188,17 @@ static int ff_filter(void *ctx, const struct flow_key *k, int udp) {
 
 static void t_flow_filter(void) {
     static unsigned char p[2048];
+    struct flow_key key;
+    size_t off, len = own_pkt(p, CLI_IP, SRV_IP, 17, 41000, 5300, 20, 0);
+    check(ip_parse(p, len - 1, &key, &off) < 0 && ip_parse(p, len + 1, &key, &off) < 0,
+          "IPv4: длина IP расходится с размером пакета из TUN");
+    p[25] = 7;
+    int tiny = ip_parse(p, len, &key, &off);
+    p[25] = 29;
+    check(tiny < 0 && ip_parse(p, len, &key, &off) < 0, "UDP: длина меньше заголовка или за пакетом");
+    static unsigned char large[66000];
+    check(!tcp_build(large, sizeof large, CLI_IP, SRV_IP, 1, 2, 0, 0, TCP_ACK,
+                     g_fr_dgram, 65536 - 40, 0, 0, -1), "IPv4: пакет TCP длиной 65536 не собирается");
     dev_drain(NULL);
     stack_set_flow_filter(ff_filter, NULL);
     g_ff_reject_port = 5300;
@@ -4153,6 +4217,8 @@ static void t_flow_filter(void) {
     /* Пропущенный поток заводится, и на следующих пакетах политику не спрашивают. */
     g_ff_calls = 0;
     l = own_pkt(p, CLI_IP, SRV_IP, 17, 41001, 5301, 20, 0);
+    p[25] = 18;
+    g_sent_n = 0;
     handle_packet(&g_tun, p, l);
     handle_packet(&g_tun, p, l);
     struct flow_key uk;
@@ -4162,6 +4228,10 @@ static void t_flow_filter(void) {
     check(uc && g_ff_calls == 1, "политика хоста: пропущенный UDP заведён, спрошена один раз на поток");
     if (uc) {
         if (uc->pending) wait_ready(uc, 2000);
+        /* UDP/5301: заголовок Mux, New и Keep. Проверяем длину обеих датаграмм. */
+        check(g_sent_n == 19 + 22 + 12 + 6 + 12 && g_sent[18] == VLESS_CMD_MUX &&
+              g_sent[41] == 0 && g_sent[42] == 10 && g_sent[59] == 0 && g_sent[60] == 10,
+              "UDP: дважды переданы только 10 байт данных без хвоста IP");
         conn_drop(uc);
     }
 
@@ -4620,6 +4690,29 @@ static void t_v6(void) {
             inet_pton(AF_INET, "1.2.3.4", &rl7);
             check(fake_real(fk5) == rl5 && fake_real(fk7) == rl7 && fake_real(fk6) == 0,
                   "fake-IP IPv4 с четырёхпольным файлом: настоящие адреса прежние, у записи «-» его нет");
+            struct stat st;
+            char tmp[144];
+            snprintf(tmp, sizeof tmp, "%s.new", path);
+            f = fopen(tmp, "w");
+            if (f && !stat(path, &st)) {
+                struct timespec times[2] = { st.st_atim, st.st_mtim };
+                fputs("a.test\t198.18.0.5\t104.20.1.2\t2606:4700::1112\n"
+                      "b.test\t198.18.0.6\t-\t2606:4700::2223\n"
+                      "c.test\t198.18.0.8\t1.2.3.4\n", f);
+                fclose(f);
+                check(!utimensat(AT_FDCWD, tmp, times, 0) && !rename(tmp, path),
+                      "fake-IP: замена файла с сохранением времени и размера");
+                inet_pton(AF_INET, "104.20.1.2", &rl5);
+                inet_pton(AF_INET6, "fdfe:dcba:9876::c612:5", f6);
+                inet_pton(AF_INET6, "2606:4700::1112", want);
+                check(fake_real(fk5) == rl5 && fake_real(fk7) == 0,
+                      "fake-IP: обновлённый IPv4 и удалённая запись при попадании в кэш");
+                check(fake_real6(f6, r6) && !memcmp(r6, want, 16), "fake-IP: обновлённый IPv6");
+            } else {
+                if (f) fclose(f);
+                check(0, "fake-IP: подготовка новой версии");
+            }
+            unlink(tmp);
             unlink(path);
             rmdir(dir);
         }
@@ -5058,6 +5151,45 @@ static void test_vless_big_up(void) {
     int r6 = vless_dialer.send(&node, vs, &key, 1, d2, sizeof d2);
     check(r5 == SEND_OK && vs->utail && r6 == SEND_AGAIN,
           "VLESS вверх: пока хвост не ушёл, новая датаграмма — SEND_AGAIN");
+    /* 5. Сервер открыл окно одним служебным кадром и ждёт остаток.
+     * Ни следующей датаграммы, ни новых событий чтения не будет. */
+    g_send_again_n = 1;
+    g_room_on_read = 65535;
+    g_recv_rc = 0;
+    g_recv_empty = 1;
+    const unsigned char *data;
+    size_t got;
+    unsigned char buf[64];
+    int rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && !got && !vs->utail && g_sent_n - base == sizeof d1 &&
+          !memcmp(g_sent + base, d1, sizeof d1),
+          "VLESS вверх: один WINDOW_UPDATE досылает остаток без следующей датаграммы");
+    g_room = -1;
+    free(vs->utail);
+    vs->utail = NULL;
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail && !vless_dialer.aux_drain(vs) && !vs->utail &&
+          g_sent_n == sizeof d1 && !memcmp(g_sent, d1, sizeof d1),
+          "VLESS вверх: окно открылось на второй связи XHTTP");
+    /* Вместе с окном пришёл ответ. Ошибка досылки не должна его затереть. */
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail, "VLESS вверх: приготовили остаток к досылке");
+    const unsigned char answer[] = {0, 0, 0, 1, 'a'};
+    memcpy(g_recv_buf, answer, sizeof answer);
+    g_recv_n = sizeof answer;
+    g_send_rc = TR_EIO;
+    rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && got == sizeof answer && !memcmp(data, answer, got),
+          "VLESS вверх: отказ досылки не теряет уже пришедший ответ");
+    g_send_rc = 0;
+    int calls = g_send_calls;
+    check(vless_dialer.has_data(vs) &&
+          vless_dialer.read(vs, buf, sizeof buf, &data, &got) == TR_EIO && !got &&
+          g_send_calls == calls, "VLESS вверх: ошибка досылки видна без нового события и повтора записи");
     g_send_again_n = 0;
     free(vs->utail);
     free(vs);
@@ -5091,6 +5223,10 @@ static void t_v6_malformed(void) {
     gl[0] = tcp_build6(good[0], sizeof good[0], V6_CLI, V6_SRV, 40000, 443, 1, 0, TCP_SYN, NULL, 0, 65535, 1460, 7);
     gl[1] = pkt6(good[1], V6_CLI, V6_SRV, 17, 5353, 53, 30);
     gl[2] = pkt6(good[2], V6_CLI, V6_SRV, 6, 40001, 443, 16);
+    check(ip_parse(good[1], gl[1] + 1, &k, &off) < 0, "IPv6: лишний байт за концом пакета");
+    static unsigned char large[66000];
+    check(!tcp_build6(large, sizeof large, V6_CLI, V6_SRV, 1, 2, 0, 0, TCP_ACK,
+                      g_fr_dgram, 65536 - 20, 0, 0, -1), "IPv6: полезная нагрузка 65536 не кодируется");
     /* Первый фрагмент UDP: заголовок фрагментации (следующий — UDP, смещение 0, M=1), за ним UDP. */
     {
         unsigned char *p = good[3];
@@ -5247,6 +5383,7 @@ static void t_vless_resp_split(void) {
     struct flow_key key;
     memset(&key, 0, sizeof key);
     key.proto = 17;
+    key.dport = 53;
     g_node.flow[0] = 0;
     vless_dialer.flow_open(&g_node, vs, &key, 1);
     const unsigned char wire[] = { 0, 2, 0x11, 0x22, 0, 3, 'a', 'b', 'c', 0, 2, 'd', 'e' };
@@ -5256,6 +5393,52 @@ static void t_vless_resp_split(void) {
         rc = vless_dialer.deliver(&g_node, vs, 1, wire + i, 1, vr_emit, NULL);
     check(!rc && g_vr.cnt == 2 && g_vr.n == 5 && !memcmp(g_vr.buf, "abcde", 5),
           "VLESS дайлер: ответ и датаграммы по одному байту — обе датаграммы клиенту, соединение живо");
+    struct vless_node xu = g_node;
+    xu.xudp = 1;
+    key.dport = 1234;
+    vless_dialer.clear(vs);
+    vless_dialer.flow_open(&xu, vs, &key, 1);
+    g_sent_n = g_send_calls = g_send_again_n = g_send_rc = 0;
+    const unsigned char req[] = {0, 1, 'X'};
+    rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+    check(rc == SEND_OK && g_sent_n == 44 && !g_sent[17] && g_sent[18] == VLESS_CMD_MUX &&
+          g_sent[20] == 20 && g_sent[23] == 1 && g_sent[25] == 2 && g_sent[43] == 'X',
+          "явный XUDP без Vision: команда Mux, без дополнений, затем New и данные");
+    const unsigned char resp[] = {0, 0, 0, 4, 0, 0, 2, 1, 0, 3, 'a', 'b', 'c'};
+    memset(&g_vr, 0, sizeof g_vr);
+    rc = 0;
+    for (size_t i = 0; i < sizeof resp && !rc; i++)
+        rc = vless_dialer.deliver(&xu, vs, 1, resp + i, 1, vr_emit, NULL);
+    check(!rc && g_vr.cnt == 1 && g_vr.n == 3 && !memcmp(g_vr.buf, "abc", 3),
+          "явный XUDP без Vision: снята рамка Keep, ответ по одному байту");
+    /* Один узел, разные назначения и повторное использование слота. Проверяем
+     * обе стороны: в deliver порта уже нет, ответ должен читаться в том же режиме. */
+    const struct { uint16_t port; int mode, vision, mux; } cases[] = {
+        {1234, 0, 0, 1}, {53, 0, 0, 0}, {443, 0, 0, 0}, {853, 0, 0, 1},
+        {53, 1, 0, 1}, {443, 1, 0, 1}, {1234, 2, 0, 0},
+        {53, 0, 1, 1}, {443, 0, 1, 1}, {1234, 2, 1, 0}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        key.dport = cases[i].port;
+        xu.xudp = cases[i].mode;
+        strcpy(xu.flow, cases[i].vision ? "xtls-rprx-vision" : "");
+        vless_dialer.clear(vs);
+        rc = vless_dialer.flow_open(&xu, vs, &key, 1);
+        g_sent_n = 0;
+        if (!rc) rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+        int mux = cases[i].mux;
+        size_t cmd = 18 + (mux && cases[i].vision ? 18 : 0);
+        char title[128];
+        snprintf(title, sizeof title, "UDP/%u, режим %d, Vision %d: команда %d и ответ",
+                 key.dport, xu.xudp, cases[i].vision, mux ? 3 : 2);
+        int sent = rc == SEND_OK && g_sent_n > cmd && g_sent[17] == cmd - 18 &&
+                   g_sent[cmd] == (mux ? VLESS_CMD_MUX : VLESS_CMD_UDP);
+        memset(&g_vr, 0, sizeof g_vr);
+        rc = mux ? vless_dialer.deliver(&xu, vs, 1, resp, sizeof resp, vr_emit, NULL)
+                 : vless_dialer.deliver(&xu, vs, 1, wire, sizeof wire, vr_emit, NULL);
+        check(sent && !rc && g_vr.cnt == (mux ? 1 : 2) && g_vr.n == (mux ? 3u : 5u) &&
+              !memcmp(g_vr.buf, "abcde", g_vr.n), title);
+    }
     /* Закрытие и новый поток в той же сессии: состояние разбора сброшено, чужая версия — отказ. */
     vless_dialer.clear(vs);
     vless_dialer.flow_open(&g_node, vs, &key, 1);
@@ -5352,6 +5535,129 @@ static int t_spare_clock(void) {
     return failures != 0;
 }
 
+/* Подменяем только ожидание. EINTR даёт перейти к новому расчёту таймаута, не
+ * отдавая искусственный слот на обработку настоящей сессии. */
+static int wait_step, expired_without_input, first_wait_ms, completed_wait_ms;
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms) {
+    if (!wait_step) return epoll_wait(ep, ev, n, ms);
+    if (wait_step < 0) { errno = EIO; return -1; }
+    struct conn *c = &g_conns[0];
+    switch (wait_step++) {
+    case 1:
+        g_frag[0] = calloc(1, sizeof *g_frag[0]);
+        if (!g_frag[0]) { errno = ENOMEM; return -1; }
+        g_frag[0]->at = g_now_ns - DEFRAG_TTL_NS - 1;
+        return 0;
+    case 2:
+        expired_without_input = g_frag[0] == NULL;
+        if (conn_slot() != c) { errno = ENOMEM; return -1; }
+        frag_free(0);
+        g_live_n = 1;
+        g_live[0] = 0;
+        c->armed = ARM_IN;
+        c->fd = -1;
+        c->aux = -2;
+        c->estab_ns = now_ns();
+        errno = EINTR;
+        return -1;
+    case 3:
+        first_wait_ms = ms;
+        c->pending = 1;
+        __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+        errno = EINTR;
+        return -1;
+    default:
+        completed_wait_ms = ms;
+        c->pending = 0;
+        g_live_n = 0;
+        errno = EIO;
+        return -1;
+    }
+}
+
+static void t_worker_wait(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки ожидания"); return;
+    }
+    pthread_t tid;
+    struct worker w = { .tun.fd = pair[0] };
+    wait_step = 1;
+    if (pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего для проверки ожидания"); close(pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(wait_step == 5 && first_wait_ms <= SERVER_FIRST_MS,
+              "если первым говорит сервер, epoll не спит дольше срока заголовка");
+        check(wait_step == 5 && completed_wait_ms == 0,
+              "готовая заявка после чтения eventfd не ждёт следующего события");
+        check(expired_without_input, "память просроченной сборки отдана и без следующих фрагментов");
+    }
+    wait_step = 0;
+    close(pair[1]);
+}
+
+static void t_worker_start(void) {
+    /* /dev/null нельзя поставить в epoll. На этой ветви родитель ждал вечно. */
+    struct worker w = { .tun.fd = open("/dev/null", O_RDONLY | O_CLOEXEC) };
+    pthread_t tid;
+    if (w.tun.fd < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим дескриптором");
+        return;
+    }
+    pthread_join(tid, NULL);
+    check(w.state == 2 && !w.served, "рабочий сообщает об отказе epoll_ctl при запуске");
+
+    int tun_pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, tun_pair)) {
+        check(0, "пара для проверки слушателя"); return;
+    }
+    w = (struct worker){ .tun.fd = tun_pair[0] };
+    g_kport = 12345;
+    int listener = g_lfd0 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    wait_step = -1;
+    if (listener < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим слушателем");
+        close(tun_pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(w.state == 2 && !w.served && fcntl(listener, F_GETFD) < 0 && errno == EBADF,
+              "первый слушатель не встал в epoll — закрыт, рабочий не объявил готовность");
+    }
+    if (g_lfd0 >= 0) close(g_lfd0);
+    g_lfd0 = -1;
+    g_kport = 0;
+    wait_step = 0;
+    close(tun_pair[1]);
+
+    /* В режиме нескольких очередей ядро может дать пакет до запуска соседей. */
+    struct ring_work rw = { .mail.mu = PTHREAD_MUTEX_INITIALIZER };
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки запуска"); return;
+    }
+    g_steered = 1;
+    w = (struct worker){ .tun.fd = pair[0], .rw = &rw };
+    unsigned char pkt[64];
+    size_t n = own_pkt(pkt, CLI_IP, SRV_IP, 6, CLI_PORT, SRV_PORT, 0, TCP_SYN);
+    if (write(pair[1], pkt, n) != (ssize_t)n || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с очередью"); close(pair[0]);
+    } else {
+        for (int i = 0; i < 2000 && !__atomic_load_n(&w.state, __ATOMIC_ACQUIRE); i++) usleep(1000);
+        check(__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == 1 && !net_wait(pair[1], POLLIN, 100),
+              "очередь ждёт публикации списка рабочих до обработки пакетов");
+        __atomic_store_n(&g_rw, &rw, __ATOMIC_RELEASE);
+        check(net_wait(pair[1], POLLIN, 2000), "после публикации рабочий разобрал пакет");
+        __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
+        pthread_join(tid, NULL);
+        g_rw = NULL;
+        g_ring_stop = 0;
+    }
+    g_steered = 0;
+    close(pair[1]);
+    pthread_mutex_destroy(&rw.mail.mu);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
     if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
@@ -5379,6 +5685,8 @@ int main(int argc, char **argv) {
     g_spare_want = 0;
     stack_setup(&g_dial);
     g_slots_want = TEST_SLOTS;
+    t_worker_wait();
+    t_worker_start();
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);

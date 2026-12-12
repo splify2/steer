@@ -1,6 +1,7 @@
 /* Independent server interop driver. Fixed public lab UUID, numeric echo target. */
 #define _POSIX_C_SOURCE 200809L
 #include "transport.h"
+#include "sublink.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,8 +18,28 @@ int main(int argc,char **argv) {
     if (fp) node.fp = fp;
     const char *reality_key = getenv("STEER_TEST_REALITY_KEY");
     if (reality_key) { node.security="reality"; node.pbk=reality_key; node.sid="abcd"; }
+    struct vless_node parsed;
+    const char *profile = getenv("STEER_TEST_SUB");
+    if (profile) {
+        char decoded[8192];
+        const char *text = vless_sub_text(profile, strlen(profile), decoded, sizeof decoded);
+        if (vless_parse_sub(text, &parsed, 1, NULL) != 1) return 2;
+        sl_tr_node(&parsed, &node);
+        /* Стенд всегда локален. Подписка содержит условное имя, так как
+         * адрес петли в обычной подписке считается заглушкой панели. */
+        node.host = "127.0.0.1";
+        node.port = (uint16_t)atoi(argv[1]);
+        node.insecure = 1;
+    }
     struct transport initial;int rc=transport_open(&initial,&node,5);
     if(rc){fprintf(stderr,"open error %d\n",rc);return 1;}
+    if (profile && !strcmp(node.security, "tls") &&
+        (!strcmp(node.type, "tcp") || !strcmp(node.type, "ws") || !strcmp(node.type, "httpupgrade")) &&
+        strcmp(initial.link.tls.alpn, "http/1.1")) {
+        fprintf(stderr, "сервер выбрал другой ALPN: %s\n", initial.link.tls.alpn);
+        transport_close(&initial);
+        return 1;
+    }
     /* Same ownership transfer as vl_take: one owner survives, io.ctx rebased. */
     struct transport *t=malloc(sizeof(*t));if(!t){transport_close(&initial);return 2;}
     memcpy(t,&initial,sizeof(*t));memset(&initial,0,sizeof(initial));initial.link.fd=-1;

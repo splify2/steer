@@ -32,6 +32,15 @@
 /* Метка негодного encryption: разбор не удался, причина названа в node_usable. */
 static const char SUB_BAD_ENC[] = "!encryption";
 
+/* В старых конфигах Xray закрепляли всю цепочку. Подмена проверкой
+ * отдельного сертификата (pcs) меняла бы требование подписки. */
+#define CHAIN_PIN "pinnedPeerCertificateChainSha256"
+static void reject_chain_pin(struct vless_node *n) {
+    static const char why[] = CHAIN_PIN ": хеш цепочки не поддержан";
+    _Static_assert(sizeof why <= sizeof n->skip_reason, "причина отказа обрезана");
+    memcpy(n->skip_reason, why, sizeof why);
+}
+
 /* encryption узла. Пусто и «none» — шифрования нет. Остальное обязано разобраться по правилу Xray
  * (vencp.h): иначе узел помечается меткой и отбраковывается в node_usable. Значение приходит уже
  * раскодированным, с завершающим нулём. */
@@ -55,7 +64,13 @@ static int node_usable(struct vless_node *n);
  * значение длинное, см. sl_intern). Остальные параметры ссылки — транспорт и безопасность
  * (sl_link_param). */
 static int vless_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
-    if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET(n, flow, v, vlen);
+    if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET_PCT(n, flow, v, vlen);
+    else if (klen == sizeof CHAIN_PIN - 1 && !strncasecmp(k, CHAIN_PIN, klen)) reject_chain_pin(n);
+    else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) {
+        char enc[5];
+        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp")
+                  ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
+    }
     else if (klen == 10 && !strncmp(k, "encryption", 10)) {
         char *d = sl_param_dup(v, vlen);
         if (d) { set_encryption(n, d); free(d); } else n->encryption = SUB_BAD_ENC;
@@ -89,18 +104,29 @@ int vless_parse_url(const char *url, struct vless_node *n) {
  * Поля, которых во ссылке не было, к этому моменту уже заполнены умолчаниями: делает это
  * первая же строка. */
 static int node_usable(struct vless_node *n) {
-    if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
+    /* Ошибку поля запоминаем при чтении, но дочитываем узел ради имени. */
+    if (n->skip_reason[0]) return 1;
 
-    /* flow=xtls-rprx-vision-udp443 — тот же Vision, но с разрешением UDP/443 в потоке (Xray-core). У нас
-     * UDP идёт отдельной командой и без flow, поэтому разрешение ничего не меняет, а имя приводится к
-     * обычному: в запросе VLESS Xray тоже отправляет flow без суффикса. */
-    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) snprintf(n->flow, sizeof(n->flow), "xtls-rprx-vision");
+    /* В запросе Xray снимает суффикс -udp443. Для обоих вариантов Vision
+     * решение о пропуске UDP/443 остаётся у маршрутизатора. */
+    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) strcpy(n->flow, "xtls-rprx-vision");
+    if (n->flow[0] && strcmp(n->flow, "xtls-rprx-vision")) {
+        /* Значение попадёт и в однострочный журнал. */
+        sl_one_line(n->flow);
+        snprintf(n->skip_reason, sizeof n->skip_reason, "flow=%s не поддержан", n->flow);
+        return 1;
+    }
 
     if (n->encryption == SUB_BAD_ENC) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "encryption не поддержан");
         return 1;
     }
     if (sl_link_usable_pre(n)) return 1;
+
+    if (!n->port) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "порт не задан или вне диапазона");
+        return 1;
+    }
 
     /* Идентификатор пользователя. Проверяется ЗДЕСЬ по той же причине, что и всё
      * остальное в этом блоке: непригодный узел не должен попасть в кандидаты.
@@ -135,6 +161,15 @@ static int node_usable(struct vless_node *n) {
     return sl_link_usable_post(n);
 }
 
+/* Место в массиве требуется только пригодным узлам. По числу таких
+ * пропусков vless_load_sub решает, нужно ли повторно выделять память. */
+static void add_node(const struct vless_node *node, int rc, struct vless_node *out,
+                     size_t *count, size_t max, struct vless_sub_stats *st) {
+    if (rc) sl_skip_note(st, node, rc > 0 ? node->skip_reason : "ссылка не разобрана");
+    else if (*count >= max) sl_skip_note(st, node, VLESS_SKIP_OVERFLOW);
+    else out[(*count)++] = *node;
+}
+
 /* ---- подписка в виде конфига Xray -------------------------------------------
  *
  * ЗАЧЕМ ЭТО ВООБЩЕ ЕСТЬ. Панели с привязкой к устройствам выбирают формат ответа по
@@ -163,111 +198,7 @@ static int node_usable(struct vless_node *n) {
  * криптобиблиотеки, — это его главное свойство: чужой текст из интернета проверяется без сети и без
  * docker.
  */
-/* cut — ширина первой строки, не влезшей в свой буфер (sj_str): значение с обрезкой — уже другое значение
- * (ключ, путь, имя сервера), и узел с ним объявляется непригодным (xray_outbound), а не уходит урезанным
- * (I-526). Имена и пропускаемые значения читает sj_str_soft — им обрезка не вредит. */
-struct sj { const char *p; size_t cut; };
-
-static void sj_ws(struct sj *j) {
-    while (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r') j->p++;
-}
-
-/* Строка в buf. Экранирование раскрывается целиком (sl_unescape): имена узлов приходят из панели
- * и содержат что угодно, а панели на Python и PHP пишут не-ASCII как \uXXXX, эмодзи — суррогатной
- * парой (\ud83d\udcf1). Прежний разбор снимал косую черту и оставлял «ud83dudcf1». Знак, которому
- * в buf не хватило места, не пишется вовсе: строка кончается на границе знака, а не посреди него.
- * Непонятая последовательность попадает в buf знаком без косой черты, и это лучше отказа: имя —
- * единственное поле, которому позволено быть любым. */
-static int sj_str_x(struct sj *j, char *buf, size_t n, int soft) {
-    sj_ws(j);
-    if (*j->p != '"') return -1;
-    j->p++;
-    size_t i = 0;
-    int full = 0;
-    while (*j->p && *j->p != '"') {
-        char o[4] = { *j->p, 0, 0, 0 };
-        size_t ol = 1;
-        if (*j->p == '\\' && j->p[1]) {
-            j->p += 1 + sl_unescape(j->p + 1, 0, o, &ol);
-        } else {
-            j->p++;
-        }
-        if (full || i + ol >= n) { full = 1; continue; }
-        memcpy(buf + i, o, ol);
-        i += ol;
-    }
-    if (*j->p != '"') return -1;
-    j->p++;
-    if (n) buf[i] = '\0';
-    if (full && !soft && !j->cut) j->cut = n;
-    return 0;
-}
-static int sj_str(struct sj *j, char *buf, size_t n) { return sj_str_x(j, buf, n, 0); }
-static int sj_str_soft(struct sj *j, char *buf, size_t n) { return sj_str_x(j, buf, n, 1); }
-
-/* Пропустить одно значение любого типа. Нужен за тем же, за чем js_skip ридеру спеки
- * (src/lib/jsonr.c): чтобы незнакомый ключ
- * не толковался молча, а именно пропускался. */
-static void sj_skip(struct sj *j) {
-    sj_ws(j);
-    if (*j->p == '"') { char t[8]; sj_str_soft(j, t, sizeof(t)); return; }
-    if (*j->p == '{' || *j->p == '[') {
-        char open = *j->p, close = open == '{' ? '}' : ']';
-        int depth = 0;
-        do {
-            if (*j->p == '"') { char t[8]; sj_str_soft(j, t, sizeof(t)); continue; }
-            if (*j->p == open) depth++;
-            else if (*j->p == close) depth--;
-            j->p++;
-        } while (*j->p && depth > 0);
-        return;
-    }
-    while (*j->p && *j->p != ',' && *j->p != '}' && *j->p != ']') j->p++;
-}
-
-/* Войти в объект и отдавать его ключи по одному. 0 — ключ в key, 1 — объект кончился,
- * -1 — это не объект. Значение читает вызывающий; не прочитал — обязан позвать sj_skip. */
-static int sj_obj_key(struct sj *j, int *first, char *key, size_t key_n) {
-    sj_ws(j);
-    if (*first) {
-        if (*j->p != '{') return -1;
-        j->p++;
-        *first = 0;
-    } else {
-        sj_ws(j);
-        if (*j->p == ',') j->p++;
-    }
-    sj_ws(j);
-    if (*j->p == '}') { j->p++; return 1; }
-    if (sj_str_soft(j, key, key_n) != 0) return -1;
-    sj_ws(j);
-    if (*j->p != ':') return -1;
-    j->p++;
-    return 0;
-}
-
-/* Тот же приём для массива: 0 — элемент начинается здесь, 1 — массив кончился. */
-static int sj_arr_next(struct sj *j, int *first) {
-    sj_ws(j);
-    if (*first) {
-        if (*j->p != '[') return -1;
-        j->p++;
-        *first = 0;
-    } else {
-        sj_ws(j);
-        if (*j->p == ',') j->p++;
-        /* После элемента бывает только запятая или конец массива. Всё прочее — брак, и на
-         * нём разбор обязан ОСТАНОВИТЬСЯ: прежде он отвечал «есть следующий элемент», не
-         * сдвигая указатель, а читатель элемента на не-объекте тоже не сдвигался — и цикл
-         * крутился вечно на `[null]`, `[}`, порте строкой и ещё четырёх формах кривого JSON,
-         * который приходит из интернета (подписка с панели). Висел и процесс туннеля, и
-         * интерфейс. */
-        else if (*j->p != ']') return -1;
-    }
-    sj_ws(j);
-    if (*j->p == ']') { j->p++; return 1; }
-    return 0;
-}
+#include "subjson.h"
 
 /* Настройки ws или httpupgrade из конфига — до того, как станет известно, какой из двух у узла.
  * Конфиг вправе нести оба объекта (и ещё xhttpSettings) сразу, а решает network — который может
@@ -362,107 +293,174 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
 
 static int sj_bool(struct sj *j);
 
-/* streamSettings: транспорт, security и всё, что зависит от них. */
+/* Панели передают ALPN и массивом, и строкой с запятыми. Длинный
+ * неизвестный список оставляем отпечатку, целиком пропустив его в JSON. */
+static void json_alpn(struct sj *j, char *out, size_t cap) {
+    int first = 1;
+    int r = sj_arr_next(j, &first);
+    out[0] = 0;
+    int full = 0;
+    while (r != 1) {
+        char value[64];
+        if (sj_str_soft(j, value, sizeof value)) sj_skip(j);
+        else if (value[0] && !full) {
+            size_t len = strlen(out);
+            if (len + !!len + strlen(value) >= cap) full = 1;
+            else {
+                if (len) out[len++] = ',';
+                strcpy(out + len, value);
+            }
+        }
+        if (r < 0 || (r = sj_arr_next(j, &first)) < 0) break;
+    }
+    if (full) out[0] = 0;
+}
+
+static void xray_security(struct sj *j, struct vless_node *n) {
+    int reality = !strcmp(n->security, "reality");
+    const char *public_key = NULL;
+    int f2 = 1;
+    char k2[64];
+    while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
+        sj_ws(j);
+        if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
+        else if (!strcmp(k2, "fingerprint")) {
+            char fp[48];
+            if (!sj_str_soft(j, fp, sizeof fp)) sl_set_fp(n, fp);
+            else sj_skip(j);
+        }
+        else if (reality && !strcmp(k2, "password")) sj_str(j, n->pbk, sizeof n->pbk);
+        else if (reality && !strcmp(k2, "publicKey")) { public_key = j->p; sj_skip(j); }
+        else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
+        else if (reality && (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv"))) {
+            char *pv = malloc(4096);
+            if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
+            else { n->pqv = SL_FULL; sj_skip(j); }
+        }
+        else if (reality) sj_skip(j);
+        else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
+        else if (ci_eq(k2, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
+        else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
+            char pv[1100] = "";
+            sj_str(j, pv, sizeof pv);
+            sl_add_pins(n, pv, 0);
+        }
+        else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
+            char vv[300] = "";
+            sj_str(j, vv, sizeof vv);
+            sl_set_vcn(n, vv);
+        }
+        else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
+        else if (!strcmp(k2, "echConfigList")) {
+            char ev[1400] = "";
+            sj_str(j, ev, sizeof ev);
+            sl_set_ech(n, ev);
+        }
+        else sj_skip(j);
+    }
+    /* У REALITY непустой password заменяет publicKey независимо от порядка ключей. */
+    if (public_key && !n->pbk[0]) {
+        const char *end = j->p;
+        j->p = public_key;
+        sj_str(j, n->pbk, sizeof n->pbk);
+        j->p = end;
+    }
+}
+
+/* Сначала запоминаем начало секций. Выбор транспорта и защиты может идти
+ * последним. Из невыбранных секций нельзя брать даже ошибку обрезки. */
 static void xray_stream(struct sj *j, struct vless_node *n) {
+    enum { NET, METHOD, SEC, TLS, REALITY, RAW, TCP, WS, HU, GRPC, XHTTP, SPLIT, COUNT };
+    static const char *const keys[COUNT] = {
+        "network", "method", "security", "tlsSettings", "realitySettings",
+        "rawSettings", "tcpSettings", "wsSettings", "httpupgradeSettings",
+        "grpcSettings", "xhttpSettings", "splithttpSettings"
+    };
+    const char *section[COUNT] = {0};
     int first = 1;
     char k[64];
-    struct upg_cfg ws, hu;
-    memset(&ws, 0, sizeof(ws));
-    memset(&hu, 0, sizeof(hu));
-    while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (!strcmp(k, "network")) {
-            sj_str(j, n->type, sizeof(n->type));
-            /* raw — каноническое имя tcp у Xray с 24.9.30; панели пишут его всё чаще. */
-            if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
-            if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
-            /* websocket — второе имя ws у Xray (infra/conf: case "ws", "websocket"). */
-            if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
-        }
-        else if (!strcmp(k, "tcpSettings") || !strcmp(k, "rawSettings")) {
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (strcmp(k2, "header") != 0) { sj_skip(j); continue; }
-                int f3 = 1;
-                char k3[64], ty[16] = "";
-                while (sj_obj_key(j, &f3, k3, sizeof(k3)) == 0) {
-                    if (!strcmp(k3, "type")) sj_str(j, ty, sizeof ty); else sj_skip(j);
-                }
-                if (!strcmp(ty, "http")) n->tcp_http = 1;
+    sj_ws(j);
+    if (*j->p != '{') { sj_skip(j); return; }
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        sj_ws(j);
+        for (int i = 0; i < COUNT; i++) {
+            if (ci_eq(k, keys[i])) {
+                section[i] = *j->p == (i <= SEC ? '"' : '{') ? j->p : NULL;
+                break;
             }
         }
-        else if (!strcmp(k, "wsSettings")) xray_upg(j, &ws, 0);
-        else if (!strcmp(k, "httpupgradeSettings")) xray_upg(j, &hu, 1);
-        else if (!strcmp(k, "security")) sj_str(j, n->security, sizeof(n->security));
-        else if (!strcmp(k, "realitySettings") || !strcmp(k, "tlsSettings")) {
-            /* Оба объекта несут serverName и fingerprint; publicKey и shortId бывают только
-             * у reality. Разбирать их одним куском можно потому, что имена полей не спорят:
-             * узел объявляет ровно один из двух. */
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
-                else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, n->fp, sizeof(n->fp));
-                else if (!strcmp(k2, "publicKey")) sj_str(j, n->pbk, sizeof(n->pbk));
-                else if (!strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
-                else if (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv")) {
-                    char *pv = malloc(4096);
-                    if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
-                    else sj_skip(j);
-                }
-                else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
-                    char pv[1100] = "";
-                    sj_str(j, pv, sizeof pv);
-                    sl_add_pins(n, pv, 0);
-                }
-                else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
-                    char vv[300] = "";
-                    sj_str(j, vv, sizeof vv);
-                    sl_set_vcn(n, vv);
-                }
-                else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
-                else if (!strcmp(k2, "echConfigList")) {
-                    char ev[1400] = "";
-                    sj_str(j, ev, sizeof ev);
-                    sl_set_ech(n, ev);
-                }
-                else sj_skip(j);
-            }
-        } else if (!strcmp(k, "grpcSettings")) {
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "serviceName")) sj_str(j, n->service, sizeof(n->service));
-                else sj_skip(j);
-            }
-        } else if (!strcmp(k, "xhttpSettings") || !strcmp(k, "splithttpSettings")) {
+        sj_skip(j);
+    }
+    const char *end = j->p;
+    const char *net = section[METHOD] ? section[METHOD] : section[NET];
+    if (net) {
+        j->p = net;
+        sj_str(j, n->type, sizeof n->type);
+    }
+    if (section[SEC]) {
+        j->p = section[SEC];
+        sj_str(j, n->security, sizeof n->security);
+    }
+    sl_normalize_type(n);
+    sl_lower(n->security);
+
+    const char *sec = !strcmp(n->security, "tls") ? section[TLS] :
+                      !strcmp(n->security, "reality") ? section[REALITY] : NULL;
+    if (sec) {
+        j->p = sec;
+        xray_security(j, n);
+    }
+    first = 1;
+    if (!strcmp(n->type, "tcp") && (section[RAW] || section[TCP])) {
+        j->p = section[RAW] ? section[RAW] : section[TCP];
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
             sj_ws(j);
-            const char *settings = j->p;
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "path")) sj_str(j, n->path, sizeof(n->path));
-                else if (!strcmp(k2, "mode")) sj_str(j, n->mode, sizeof(n->mode));
-                else if (!strcmp(k2, "host")) sj_str(j, n->http_host, sizeof(n->http_host));
+            if (strcmp(k, "header") || *j->p != '{') { sj_skip(j); continue; }
+            int f = 1;
+            char ty[16] = "";
+            while (sj_obj_key(j, &f, k, sizeof k) == 0) {
+                if (!strcmp(k, "type")) sj_str(j, ty, sizeof ty);
                 else sj_skip(j);
             }
-            size_t len = (size_t)(j->p - settings);
-            char *raw = strndup(settings, len);
-            if (raw) {
-                sl_parse_extra(n, raw);
-                free(raw);
-            } else {
-                n->xh_extra = 1;
+            n->tcp_http = !strcmp(ty, "http");
+        }
+    } else if (!strcmp(n->type, "grpc") && section[GRPC]) {
+        j->p = section[GRPC];
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "serviceName")) sj_str(j, n->service, sizeof n->service);
+            else if (!strcmp(k, "authority")) sj_str(j, n->http_host, sizeof n->http_host);
+            else if (!strcmp(k, "user_agent")) sj_str(j, n->headers, sizeof n->headers);
+            else if (!strcmp(k, "multiMode")) strcpy(n->mode, sj_bool(j) ? "multi" : "gun");
+            else sj_skip(j);
+        }
+    } else if (!strcmp(n->type, "xhttp") && (section[XHTTP] || section[SPLIT])) {
+        const char *settings = section[XHTTP] ? section[XHTTP] : section[SPLIT];
+        const char *extra = NULL;
+        j->p = settings;
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "path")) sj_str(j, n->path, sizeof n->path);
+            else if (!strcmp(k, "mode")) sj_str(j, n->mode, sizeof n->mode);
+            else if (!strcmp(k, "host")) sj_str(j, n->http_host, sizeof n->http_host);
+            else {
+                sj_ws(j);
+                if (!strcmp(k, "extra") && *j->p == '{') extra = j->p;
+                sj_skip(j);
             }
-        } else sj_skip(j);
+        }
+        /* В Xray extra заменяет настройки, кроме host, path и mode. */
+        sl_parse_extra(n, extra ? extra : settings);
+    } else if ((!strcmp(n->type, "ws") && section[WS]) ||
+               (!strcmp(n->type, "httpupgrade") && section[HU])) {
+        struct upg_cfg u = {0};
+        int hu = !strcmp(n->type, "httpupgrade");
+        j->p = section[hu ? HU : WS];
+        xray_upg(j, &u, hu);
+        strcpy(n->path, u.path);
+        strcpy(n->http_host, u.host);
+        strcpy(n->headers, u.headers);
+        n->headers_bad = u.bad;
     }
-    const struct upg_cfg *u = !strcmp(n->type, "ws") ? &ws : !strcmp(n->type, "httpupgrade") ? &hu : NULL;
-    if (u) {
-        snprintf(n->path, sizeof(n->path), "%s", u->path);
-        snprintf(n->http_host, sizeof(n->http_host), "%s", u->host);
-        snprintf(n->headers, sizeof(n->headers), "%s", u->headers);
-        n->headers_bad = u->bad;
-    }
+    j->p = end;
 }
 
 /* settings исходящего vless: vnext[0] — адрес, порт и первый пользователь.
@@ -472,10 +470,26 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
  * умеем больше. */
 static void json_encryption(struct sj *j, struct vless_node *n) {
     char *ev = malloc(4096);
-    if (!ev) { sj_skip(j); return; }
+    if (!ev) { n->encryption = SL_FULL; sj_skip(j); return; }
     ev[0] = '\0';
     if (sj_str(j, ev, 4096) == 0) set_encryption(n, ev);
     free(ev);
+}
+
+static long sj_num(struct sj *j);
+static uint16_t port_of_num(long v);
+
+static void json_flow(struct sj *j, struct vless_node *n) {
+    if (!sj_str(j, n->flow, sizeof n->flow)) return;
+    strcpy(n->skip_reason, "flow должен быть строкой");
+    sj_skip(j);
+}
+
+static void json_packet_encoding(struct sj *j, struct vless_node *n) {
+    char enc[16];
+    sj_ws(j);
+    if (*j->p != '"') { sj_skip(j); return; }
+    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
 }
 
 static void xray_settings(struct sj *j, struct vless_node *n) {
@@ -486,54 +500,35 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
          * без vnext и users. */
         if (!strcmp(k, "address")) { sj_str(j, n->host, sizeof(n->host)); continue; }
         if (!strcmp(k, "id")) { sj_str(j, n->uuid, sizeof(n->uuid)); continue; }
-        if (!strcmp(k, "flow")) { sj_str(j, n->flow, sizeof(n->flow)); continue; }
+        if (ci_eq(k, "flow")) { json_flow(j, n); continue; }
+        if (!strcmp(k, "packetEncoding")) { json_packet_encoding(j, n); continue; }
         if (!strcmp(k, "encryption")) { json_encryption(j, n); continue; }
         if (!strcmp(k, "port")) {
-            sj_ws(j);
-            char num[16];
-            if (*j->p == '"') sj_str(j, num, sizeof(num));
-            else {
-                size_t i = 0;
-                while (*j->p >= '0' && *j->p <= '9' && i + 1 < sizeof(num)) num[i++] = *j->p++;
-                num[i] = '\0';
-                if (!i) sj_skip(j);
-            }
-            n->port = sl_port_of(num);
+            n->port = port_of_num(sj_num(j));
             continue;
         }
         if (strcmp(k, "vnext") != 0) { sj_skip(j); continue; }
         int fa = 1, taken = 0;
         while (sj_arr_next(j, &fa) == 0) {
-            if (taken) { sj_skip(j); continue; }
+            if (taken || *j->p != '{') { sj_skip(j); continue; }
             taken = 1;
             int fo = 1;
             char k2[64];
             while (sj_obj_key(j, &fo, k2, sizeof(k2)) == 0) {
                 if (!strcmp(k2, "address")) sj_str(j, n->host, sizeof(n->host));
                 else if (!strcmp(k2, "port")) {
-                    sj_ws(j);
-                    char num[16];
-                    /* Число или число строкой: панели пишут и так, и так. Прочее — брак,
-                     * пропускается как значение, чтобы разбор не разъехался по объекту. */
-                    if (*j->p == '"') sj_str(j, num, sizeof(num));
-                    else {
-                        size_t i = 0;
-                        while (*j->p >= '0' && *j->p <= '9' && i + 1 < sizeof(num))
-                            num[i++] = *j->p++;
-                        num[i] = '\0';
-                        if (!i) sj_skip(j);
-                    }
-                    n->port = sl_port_of(num);
+                    n->port = port_of_num(sj_num(j));
                 } else if (!strcmp(k2, "users")) {
                     int fu = 1, u_taken = 0;
                     while (sj_arr_next(j, &fu) == 0) {
-                        if (u_taken) { sj_skip(j); continue; }
+                        if (u_taken || *j->p != '{') { sj_skip(j); continue; }
                         u_taken = 1;
                         int fu2 = 1;
                         char k3[64];
                         while (sj_obj_key(j, &fu2, k3, sizeof(k3)) == 0) {
                             if (!strcmp(k3, "id")) sj_str(j, n->uuid, sizeof(n->uuid));
-                            else if (!strcmp(k3, "flow")) sj_str(j, n->flow, sizeof(n->flow));
+                            else if (ci_eq(k3, "flow")) json_flow(j, n);
+                            else if (!strcmp(k3, "packetEncoding")) json_packet_encoding(j, n);
                             else if (!strcmp(k3, "encryption")) json_encryption(j, n);
                             else sj_skip(j);
                         }
@@ -583,7 +578,7 @@ static long str_num(const char *s) {
     char *e;
     errno = 0;
     long v = strtol(s, &e, 10);
-    return errno == ERANGE ? -1 : v;
+    return errno == ERANGE || e == s || *e ? -1 : v;
 }
 
 /* Число: либо 123, либо "123". Цифры сверх буфера не бросаются (раньше разбор вставал посреди
@@ -602,7 +597,10 @@ static long sj_num(struct sj *j) {
             j->p++;
         }
         b[i] = 0;
-        if (!i) sj_skip(j);
+        if (!i || (*j->p && !strchr(",}] \t\n\r", *j->p))) {
+            sj_skip(j);
+            over = 1;
+        }
     }
     return over ? -1 : str_num(b);
 }
@@ -618,9 +616,11 @@ struct sb_ws { long ed; char ed_hdr[40]; };
 
 static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *reality) {
     int f = 1;
-    char k[64];
+    char k[64], alpn[sizeof n->alpn] = "";
     while (sj_obj_key(j, &f, k, sizeof k) == 0) {
-        if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
+        if (!strcmp(k, "alpn")) json_alpn(j, alpn, sizeof alpn);
+        else if (ci_eq(k, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
+        else if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
         else if (!strcmp(k, "server_name")) sj_str(j, n->sni, sizeof n->sni);
         else if (!strcmp(k, "insecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
         else if (!strcmp(k, "ech")) {
@@ -682,13 +682,13 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
         }
         else if (!strcmp(k, "utls")) {
             int f2 = 1, on = 1;
-            char k2[64], fp[sizeof n->fp] = "";
+            char k2[64], fp[48] = "";
             while (sj_obj_key(j, &f2, k2, sizeof k2) == 0) {
                 if (!strcmp(k2, "enabled")) on = sj_bool(j);
                 else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, fp, sizeof fp);
                 else sj_skip(j);
             }
-            if (on && fp[0]) snprintf(n->fp, sizeof n->fp, "%s", fp);
+            if (on && fp[0]) sl_set_fp(n, fp);
         } else if (!strcmp(k, "reality")) {
             int f2 = 1;
             char k2[64];
@@ -700,6 +700,7 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
             }
         } else sj_skip(j);
     }
+    if (!*reality) strcpy(n->alpn, alpn);
 }
 
 static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, struct upg_cfg *u) {
@@ -713,7 +714,7 @@ static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, st
         else if (!strcmp(k, "path")) sj_str(j, u->path, sizeof u->path);
         else if (!strcmp(k, "host")) {
             sj_ws(j);
-            if (*j->p == '[') { int fa = 1; char h[sizeof u->host]; int got = 0;
+            if (*j->p == '[') { int fa = 1; char h[sizeof u->host] = ""; int got = 0;
                 while (sj_arr_next(j, &fa) == 0) { if (got++) sj_skip(j); else sj_str(j, h, sizeof h); }
                 if (got) snprintf(u->host, sizeof u->host, "%s", h); }
             else sj_str(j, u->host, sizeof u->host);
@@ -740,22 +741,19 @@ static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, st
     }
 }
 
-/* Один outbound sing-box уже прочитан в поля; здесь — свести в узел. Вызывается из xray_outbound,
- * когда встретился ключ type (у Xray его на этом уровне нет). */
-static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, size_t proto_n) {
-    /* Возврат сюда после первого ключа невозможен: разбор идёт единым проходом в xray_outbound,
-     * поэтому функция читает остаток объекта сама. */
+/* Исходящий sing-box. Тип уже проверен при просмотре ключей объекта. */
+static void sb_outbound_body(struct sj *j, struct vless_node *n) {
     int first = 1, tls_on = 0, reality = 0;
     char k[64];
     struct sb_ws w; struct upg_cfg u;
     memset(&w, 0, sizeof w); memset(&u, 0, sizeof u);
     while (sj_obj_key(j, &first, k, sizeof k) == 0) {
-        if (!strcmp(k, "type")) sj_str(j, proto, proto_n);
-        else if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof n->name); sl_utf8_trim_tail(n->name); }
+        if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof n->name); sl_utf8_trim_tail(n->name); }
         else if (!strcmp(k, "server")) sj_str(j, n->host, sizeof n->host);
         else if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
         else if (!strcmp(k, "uuid")) sj_str(j, n->uuid, sizeof n->uuid);
-        else if (!strcmp(k, "flow")) sj_str(j, n->flow, sizeof n->flow);
+        else if (!strcmp(k, "flow")) json_flow(j, n);
+        else if (!strcmp(k, "packet_encoding")) json_packet_encoding(j, n);
         else if (!strcmp(k, "tls")) sb_tls(j, n, &tls_on, &reality);
         else if (!strcmp(k, "transport")) sb_transport(j, n, &w, &u);
         else sj_skip(j);
@@ -775,61 +773,10 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, si
     }
 }
 
-/* Один outbound. 1 — VLESS в n, -1 — адрес Hysteria2 для sub-fetch, 0 — прочие. */
-static int xray_outbound_run(struct sj *j, struct vless_node *n);
-static int xray_outbound(struct sj *j, struct vless_node *n) {
-    j->cut = 0;
-    int ours = xray_outbound_run(j, n);
-    /* Строка не влезла в поле узла: узел помечается, и node_usable отвергнет его с шириной поля
-     * (sl_link_usable_pre). Для чужого протокола пометка ни к чему. */
-    if (ours > 0 && j->cut) sl_mark_cut(n, "значение", j->cut);
-    j->cut = 0;
-    return ours;
-}
-
-static int xray_outbound_run(struct sj *j, struct vless_node *n) {
-    memset(n, 0, sizeof(*n));
-    /* Умолчание транспорта — tcp, как у ссылки: конфиг без streamSettings или без network
-     * законен (так и подразумевает Xray), а пустое слово давало «транспорт  не поддержан». */
-    snprintf(n->type, sizeof(n->type), "tcp");
+static void xray_outbound_body(struct sj *j, struct vless_node *n) {
+    char k[64];
     int first = 1;
-    char k[64], proto[32] = "", type[32] = "";
-    /* Предпросмотр определяет и формат, и протокол. У Hysteria2 читаем лишь адрес
-     * для sub-fetch. В частности, массив отпечатков нельзя отдавать строковому
-     * разбору TLS для VLESS, иначе потеряется и следующий исходящий. */
-    const char *save = j->p;
-    int has_protocol = 0, has_ports = 0;
     while (sj_obj_key(j, &first, k, sizeof k) == 0) {
-        if (!strcmp(k, "protocol")) {
-            has_protocol = 1;
-            if (!sj_str_soft(j, proto, sizeof proto)) continue;
-        } else if (!strcmp(k, "type")) {
-            if (!sj_str_soft(j, type, sizeof type)) continue;
-        } else if (!strcmp(k, "server_ports")) {
-            struct sj ports = *j;
-            sj_ws(&ports);
-            if (*ports.p == '[') { ports.p++; sj_ws(&ports); }
-            has_ports = *ports.p == '"' && ports.p[1] && ports.p[1] != '"';
-        }
-        sj_skip(j);
-    }
-    j->p = save;
-    first = 1;
-    if (!has_protocol && type[0]) {
-        if (strcmp(type, "hysteria2")) {
-            sb_outbound_body(j, n, proto, sizeof proto);
-            return !strcmp(proto, "vless");
-        }
-        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
-            if (!strcmp(k, "server") && !sj_str(j, n->host, sizeof n->host)) continue;
-            if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
-            else sj_skip(j);
-        }
-        return n->host[0] && (n->port || has_ports) ? -1 : 0;
-    }
-    int hy2 = !strcasecmp(proto, "hysteria");
-    while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (hy2 && strcmp(k, "settings")) { sj_skip(j); continue; }
         /* tag из конфигурации Xray обрезается тем же байтовым пределом, что и имя из
          * фрагмента ссылки, — и рвётся так же. */
         if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
@@ -837,8 +784,62 @@ static int xray_outbound_run(struct sj *j, struct vless_node *n) {
         else if (!strcmp(k, "streamSettings")) xray_stream(j, n);
         else sj_skip(j);
     }
-    if (hy2 && n->host[0] && n->port) return -1;
-    return !strcmp(proto, "vless");
+}
+
+/* Сначала определяем протокол. У чужих исходящих даже знакомые ключи
+ * имеют другие типы. Их разбор как VLESS мог остановить весь массив.
+ * Внешний указатель сразу оставляем за объектом, поля читаем своей копией. */
+static int xray_outbound(struct sj *j, struct vless_node *n) {
+    struct sj body = { .p = j->p };
+    const char *protocol = NULL, *type = NULL;
+    int first = 1;
+    char k[64];
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        if (!strcmp(k, "protocol")) protocol = j->p;
+        else if (!strcmp(k, "type")) type = j->p;
+        sj_skip(j);
+    }
+    if (!protocol && !type) return 0;
+    struct sj kind = { .p = protocol ? protocol : type };
+    char proto[sizeof "hysteria2"];
+    if (sj_str(&kind, proto, sizeof proto) || kind.cut) return 0;
+    /* Для sub-fetch у Hysteria2 проверяем только адрес. Не разбираем
+     * массивы отпечатков и прочие параметры чужого протокола как VLESS. */
+    if (protocol ? !strcasecmp(proto, "hysteria") : !strcmp(proto, "hysteria2")) {
+        int host = 0, port = 0, ports = 0;
+        first = 1;
+        while (sj_obj_key(&body, &first, k, sizeof k) == 0) {
+            if (protocol && !strcmp(k, "settings")) {
+                memset(n, 0, sizeof *n);
+                xray_settings(&body, n);
+                host = !!n->host[0];
+                port = !!n->port;
+            } else if (!protocol && !strcmp(k, "server")) {
+                if (sj_str(&body, n->host, sizeof n->host)) return 0;
+                host = !!n->host[0];
+            } else if (!protocol && !strcmp(k, "server_port")) {
+                port = !!port_of_num(sj_num(&body));
+            } else {
+                if (!protocol && !strcmp(k, "server_ports")) {
+                    struct sj p = body;
+                    if (*p.p == '[') { p.p++; sj_ws(&p); }
+                    ports = *p.p == '"' && p.p[1] && p.p[1] != '"';
+                }
+                sj_skip(&body);
+            }
+        }
+        return host && (port || ports) ? -1 : 0;
+    }
+    if (strcmp(proto, "vless")) return 0;
+
+    memset(n, 0, sizeof(*n));
+    strcpy(n->type, "tcp");
+    if (protocol) xray_outbound_body(&body, n);
+    else sb_outbound_body(&body, n);
+
+    if (body.cut == SIZE_MAX) sl_mark_cut(n, "нулевой байт в значении", 1);
+    else if (body.cut) sl_mark_cut(n, "значение", body.cut);
+    return 1;
 }
 
 /* Имя, которое панель показала человеку, лежит в remarks КОНФИГА, а не в tag исходящего.
@@ -883,11 +884,10 @@ static void xray_remarks(struct sj *j, char *out, size_t n) {
  * Обрезка возможна только у remarks длиной почти в весь буфер имени; тогда номер до имени
  * не доедет и два узла снова совпадут. Это лучше, чем ради номера отрезать человеку имя. */
 static void xray_name(struct vless_node *nd, const char *remarks, size_t ord) {
-    if (ord == 0) sl_set_field(nd->name, sizeof nd->name, remarks, strlen(remarks));
-    else {
-        char label[sizeof nd->name + 32];
-        snprintf(label, sizeof label, "%s (%zu)", remarks, ord + 1);
-        sl_set_field(nd->name, sizeof nd->name, label, strlen(label));
+    sl_set_field(nd->name, sizeof nd->name, remarks, strlen(remarks));
+    if (ord) {
+        size_t used = strlen(nd->name);
+        snprintf(nd->name + used, sizeof nd->name - used, " (%zu)", ord + 1);
     }
     sl_utf8_trim_tail(nd->name);
 }
@@ -907,6 +907,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
         if (!wrapped) {
             int r = sj_arr_next(&j, &fa);
             if (r != 0) { if (r < 0) complete = 0; break; }
+            if (*j.p != '{') { sj_skip(&j); continue; }
         }
         const char *cfg_before = j.p;
         /* Тело одного конфига: узлы — из outbounds, имя им — из remarks (xray_remarks). */
@@ -921,6 +922,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
             seen_ob = 1;
             int fo = 1, ar;
             while ((ar = sj_arr_next(&j, &fo)) == 0) {
+                if (*j.p != '{') { sj_skip(&j); continue; }
                 struct vless_node node;
                 const char *before = j.p;
                 int ours = xray_outbound(&j, &node);
@@ -932,14 +934,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                  * нужно одно и то же слово — то, которое он видит в панели. */
                 if (remarks[0]) xray_name(&node, remarks, ord);
                 ord++;
-                if (n >= max) {
-                    /* Мест больше нет. Считаем как пропущенный, а не теряем молча: то же
-                     * обещание, что у списка ссылок — арифметика обязана сходиться. */
-                    sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                    continue;
-                }
-                if (node_usable(&node) == 0) out[n++] = node;
-                else sl_skip_note(st, &node, node.skip_reason);
+                add_node(&node, node_usable(&node), out, &n, max, st);
             }
             if (ar != 1) complete = 0;
         }
@@ -977,20 +972,33 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
 /* Пары растут по надобности: прежде их было не больше 96 на 12 КБ, а то, что не влезло, пропадало молча
  * (узел с длинным ech-opts или набором заголовков терял поля после него и работал «чуть иначе»,
  * I-526). Значения лежат в одном буфере, пары хранят смещения — буфер вправе переехать при росте. */
+/* Переполнение скаляра важно только при чтении поля узла. Незнакомые
+ * настройки панели могут быть сколько угодно длинными. */
+#define Y_SCALAR_CAP 3300
+static __thread size_t g_ycut;
+
 struct yflat {
     char *buf;
     size_t used, cap, n, kvcap;
-    struct yf_kv { size_t k, v; } *kv;
+    struct yf_kv { size_t k, v, cut; } *kv;
+    int flow_collection;
     int oom;                         /* не хватило памяти на запись: узел с неполным набором ключей */
 };
 
-static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = 0; }
+static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = f->flow_collection = 0; }
 static void yf_free(struct yflat *f) { free(f->buf); free(f->kv); free(f); }
 static const char *yf_k(const struct yflat *f, size_t i) { return f->buf + f->kv[i].k; }
-static const char *yf_v(const struct yflat *f, size_t i) { return f->buf + f->kv[i].v; }
+static const char *yf_v(const struct yflat *f, size_t i) {
+    if (f->kv[i].cut) g_ycut = f->kv[i].cut;
+    return f->buf + f->kv[i].v;
+}
 
 static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val, size_t vn) {
-    if (f->oom) return;
+    if (f->oom || vn == SIZE_MAX) return;
+    if (!strncmp(path, "flow.", 5)) f->flow_collection = 1;
+    size_t cut = 0;
+    if (vn == Y_SCALAR_CAP) { cut = vn; vn = strlen(val); }
+    else if (memchr(val, 0, vn)) cut = SIZE_MAX;
     if (f->used + pn + vn + 2 > f->cap) {
         size_t nc = f->cap ? f->cap : 4096;
         while (nc < f->used + pn + vn + 2) nc *= 2;
@@ -1010,6 +1018,7 @@ static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val
     memcpy(k, path, pn); k[pn] = 0;
     char *v = k + pn + 1;
     memcpy(v, val, vn); v[vn] = 0;
+    f->kv[f->n].cut = cut;
     f->kv[f->n].k = f->used;
     f->kv[f->n].v = f->used + pn + 1;
     f->used += pn + vn + 2;
@@ -1026,26 +1035,25 @@ static const char *yf_geti(const struct yflat *f, const char *path) {
     return NULL;
 }
 
-/* Ширина первого значения узла, не влезшего в буфер скаляра (y_scalar): обрезанное значение узлу не
- * годится — как sj_str у JSON. Сбрасывается на каждый узел. */
-static __thread size_t g_ycut;
-
 /* Скаляр с p: в кавычках или простой. flow != 0 — простой кончается на , } ]. Возвращает указатель за
- * скаляром; значение — в out (раскавыченное), длина в *on. */
+ * скаляром; значение — в out (раскавыченное), длина в *on. SIZE_MAX означает
+ * ссылку на якорь. Звёздочка внутри кавычек — часть строки. */
 static const char *y_scalar(const char *p, const char *end, int flow, char *out, size_t cap, size_t *on) {
     size_t o = 0;
+    int cut = 0;
     while (p < end && (*p == ' ' || *p == '\t')) p++;
     /* Якорь/тег перед значением. */
     while (p < end && (*p == '&' || *p == '!')) { while (p < end && *p != ' ' && *p != '\t') p++; while (p < end && (*p == ' ' || *p == '\t')) p++; }
     if (p < end && (*p == '"' || *p == '\'')) {
         char q = *p++;
-        while (p < end && *p != q) {
+        while (p < end) {
+            if (*p == q && !(q == '\'' && p + 1 < end && p[1] == q)) break;
             char e[4] = { *p, 0, 0, 0 };
             size_t el = 1;
             if (q == '"' && *p == '\\' && p + 1 < end) p += sl_unescape(p + 1, 1, e, &el);
             else if (q == '\'' && *p == '\'' && p + 1 < end && p[1] == '\'') p++;
             if (o + el < cap) { memcpy(out + o, e, el); o += el; }
-            else if (flow != 2 && !g_ycut) g_ycut = cap;
+            else cut = 1;
             p++;
         }
         if (p < end) p++;
@@ -1057,13 +1065,14 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
             if (flow == 2 && *p == ':' && (p + 1 >= end || p[1] == ' ' || p[1] == '\n' || p[1] == '\r')) break;
             if (*p == '#' && p > st0 && (p[-1] == ' ' || p[-1] == '\t')) break;
             if (o + 1 < cap) out[o++] = *p;
-            else if (flow != 2 && !g_ycut) g_ycut = cap;
+            else cut = 1;
             p++;
         }
+        if (st0 < p && *st0 == '*') { *on = SIZE_MAX; out[0] = 0; return p; }
         while (o && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
     }
     out[o] = 0;
-    *on = o;
+    *on = cut ? cap : o;
     return p;
 }
 
@@ -1073,15 +1082,19 @@ static const char *y_flow(struct yflat *f, const char *p, const char *end, char 
 static const char *y_flow_val(struct yflat *f, const char *p, const char *end, char *path, size_t pn, int depth) {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
     if (p < end && (*p == '{' || *p == '[')) return y_flow(f, p, end, path, pn, depth + 1);
-    char v[3300];
+    char v[Y_SCALAR_CAP];
     size_t vn;
     p = y_scalar(p, end, 1, v, sizeof v, &vn);
-    if (v[0] != '*') yf_add(f, path, pn, v, vn);
+    yf_add(f, path, pn, v, vn);
     return p;
 }
 
 static const char *y_flow(struct yflat *f, const char *p, const char *end, char *path, size_t pn, int depth) {
     if (depth > 6 || p >= end) return end;
+    /* Даже у пустой коллекции ключ задан, но при разворачивании в
+     * отдельные пары от неё не останется ни одной записи. */
+    if (!strcmp(path, "flow")) f->flow_collection = 1;
+    if (ci_eq(path, CHAIN_PIN)) yf_add(f, path, pn, "", 0);
     char open = *p++;
     unsigned idx = 0;
     for (;;) {
@@ -1135,22 +1148,21 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             s += 1; ind += 1;                                   /* тире */
             while (s < e && *s == ' ') { s++; ind++; }
             if (s < e && *s == '{') {
-                /* y_flow уже пропустил кавычки. Повторный счёт скобок принимал
-                 * «{» в имени за начало ещё одного словаря. */
-                const char *q = y_flow(f, s, end, "", 0, 0);
+                char none[1] = "";
+                const char *q = y_flow(f, s, end, none, 0, 0);
                 while (q < end && *q != '\n') q++;
                 return q < end ? q + 1 : q;
             }
         } else if (ind <= dash) {
-            if (!(ind == dash && 0)) return p;
+            return p;
         }
         if (!first && ind > dash && (*s == '-' && (e - s == 1 || s[1] == ' '))) {
-            char v[3300];
+            char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(s + 1, e, 0, v, sizeof v, &vn);
             char np[200];
             int n2 = snprintf(np, sizeof np, "%s.%u", lastkey, seq++);
-            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np && v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np) yf_add(f, np, (size_t)n2, v, vn);
             p = next;
             continue;
         }
@@ -1170,12 +1182,15 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             seq = 0;
             if (sp < 6) { st[sp].ind = ind; snprintf(st[sp].path, sizeof st[sp].path, "%s", np); sp++; }
         } else if (*c == '{' || *c == '[') {
-            y_flow(f, c, end, np, (size_t)n2, 0);
+            /* Вложенный словарь может занимать несколько строк. */
+            next = y_flow(f, c, end, np, (size_t)n2, 0);
+            while (next < end && *next != '\n') next++;
+            if (next < end) next++;
         } else {
-            char v[3300];
+            char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(c, e, 0, v, sizeof v, &vn);
-            if (v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            yf_add(f, np, (size_t)n2, v, vn);
         }
         p = next;
     }
@@ -1187,6 +1202,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
  * произвольный YAML-текст (кавычки, escape и т.п.) в синтетический JSON. */
 static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
     static const struct { const char *yaml, *json; } keys[] = {
+        {"no-grpc-header", "noGRPCHeader"},
         {"x-padding-obfs-mode", "xPaddingObfsMode"}, {"x-padding-method", "xPaddingMethod"},
         {"x-padding-placement", "xPaddingPlacement"}, {"x-padding-key", "xPaddingKey"},
         {"x-padding-header", "xPaddingHeader"}, {"seq-placement", "seqPlacement"}, {"seq-key", "seqKey"},
@@ -1218,6 +1234,12 @@ static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
         off += k;
     }
     if (off > 1) { strcpy(extra + off, "}"); sl_parse_extra(n, extra); }
+    const char prefix[] = "xhttp-opts.headers.";
+    for (size_t i = 0; i < f->n; i++) {
+        const char *k = yf_k(f, i);
+        if (!strncmp(k, prefix, sizeof prefix - 1) &&
+            sl_xh_add_header(n, k + sizeof prefix - 1, yf_v(f, i))) n->headers_bad = 1;
+    }
 }
 
 /* Плоский узел → узел vless. 1 — это vless и он записан в n. */
@@ -1230,9 +1252,12 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "server"))) SL_SET(n, host, v, strlen(v));
     if ((v = yf_get(f, "port"))) n->port = sl_port_of(v);
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
+    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
+    if (f->flow_collection) strcpy(n->skip_reason, "flow должен быть строкой");
+    if (yf_geti(f, CHAIN_PIN) || yf_geti(f, CHAIN_PIN ".0")) reject_chain_pin(n);
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
-    if ((v = yf_get(f, "client-fingerprint"))) sl_set_field(n->fp, sizeof n->fp, v, strlen(v));
+    if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
     /* Clash/mihomo: `fingerprint` — SHA-256 сертификата узла (то же, что pinnedPeerCertSha256 Xray),
      * `skip-cert-verify` — allowInsecure. */
     if ((v = yf_get(f, "fingerprint")) && v[0]) sl_add_pins(n, v, 0);
@@ -1247,6 +1272,11 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     } else {
         v = yf_get(f, "tls");
         snprintf(n->security, sizeof n->security, "%s", v && (!strcmp(v, "true") || !strcmp(v, "True")) ? "tls" : "none");
+        if ((v = yf_get(f, "alpn"))) sl_set_field(n->alpn, sizeof n->alpn, v, strlen(v));
+        else if ((v = yf_get(f, "alpn.0")) && !yf_get(f, "alpn.2")) {
+            const char *second = yf_get(f, "alpn.1");
+            snprintf(n->alpn, sizeof n->alpn, "%s%s%s", v, second ? "," : "", second ? second : "");
+        }
     }
     if ((v = yf_get(f, "encryption"))) set_encryption(n, v);
     const char *net = yf_get(f, "network");
@@ -1280,6 +1310,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
         if ((v = yf_get(f, "grpc-opts.grpc-service-name"))) SL_SET(n, service, v, strlen(v));
     } else if (!strcmp(n->type, "xhttp")) {
         if ((v = yf_get(f, "xhttp-opts.path"))) SL_SET(n, path, v, strlen(v));
+        if ((v = yf_get(f, "xhttp-opts.host"))) SL_SET(n, http_host, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.mode"))) SL_SET(n, mode, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.x-padding-bytes"))) sl_pad_range(n, v);
         clash_xhttp(f, n);
@@ -1302,7 +1333,8 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             p += strspn(p, " \t\r\n");
             if (*p == ']') break;
             if (*p != '{') goto incomplete;
-            p = y_flow(f, p, end, "", 0, 0);
+            char none[1] = "";
+            p = y_flow(f, p, end, none, 0, 0);
             if (p == end || p[-1] != '}') goto incomplete;
             p += strspn(p, " \t\r\n");
             if (*p == ',') p++;
@@ -1312,6 +1344,7 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             const char *e;
             const char *s = y_line(p, end, &ind, &e);
             const char *next = e < end ? e + 1 : e;
+            if (e > s && e[-1] == '\r') e--;
             if (!in_list) {
                 if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
                     const char *c = s + (s[0] == 'p' ? 8 : 6);
@@ -1341,10 +1374,9 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             continue;
         }
         if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
+        else if (g_ycut == SIZE_MAX) sl_mark_cut(&node, "нулевой байт в значении", 1);
         else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
-        if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
-        if (node_usable(&node) == 0) out[n++] = node;
-        else sl_skip_note(st, &node, node.skip_reason);
+        add_node(&node, node_usable(&node), out, &n, max, st);
     }
     yf_free(f);
     return n;
@@ -1588,13 +1620,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                  * двоеточие оказывается внутри скобок, порт читается как 0, разбор
                  * возвращает -1. Заголовок этого файла обещает обратное: «в ней 26
                  * узлов, а steer видит 17» должно объясняться цифрой. */
-                /* Мест больше нет — считаем как пропущенный, а не бросаем остаток текста
-                 * непрочитанным: то же обещание, что у конфига Xray, — арифметика
-                 * usable + skipped + foreign обязана сходиться с числом ссылок. */
-                if (rc == 0 && n < max) out[n++] = node;
-                else if (rc == 0) sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                else sl_skip_note(st, &node, rc > 0 ? node.skip_reason
-                                                 : "ссылка не разобрана");
+                add_node(&node, rc, out, &n, max, st);
             } else if (strstr(line, "://") && st) {
                 /* hy2, ss, trojan и прочее. Считаем, но не трогаем: подписка общая, а
                  * «26 узлов в подписке, 17 у steer» должно объясняться числом. */
@@ -1634,7 +1660,7 @@ const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_
 /* Подписка из файла целиком: буферы и массив узлов — в куче по размеру файла и числу узлов в нём.
  * Раньше буферы были статикой в 256 КиБ, а узлов — 128 (статика в 157 КБ): подписка длиннее
  * теряла хвост, узлов больше — «не помещаются». Места под узлы сначала берутся по подстрокам
- * («://», «"protocol"»), но это лишь первое приближение: в Clash YAML узел описан ключом `type`,
+ * («vless://», «"protocol"»), но это лишь первое приближение: в Clash YAML узел описан ключом `type`,
  * в sing-box JSON — тоже, и подписка из пяти узлов давала «пригодно 1, пропущено 4». Верное число
  * знает только сам разбор, поэтому массив расширяется по его собственному счёту: узлы, которым
  * не хватило места, он считает в st->overflow, и повторный разбор получает ровно столько
@@ -1653,22 +1679,34 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     rewind(f);
     if (fl < 0 || (size_t)fl > VLESS_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
-    char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
-    if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
+    char *raw = malloc(sz + 1);
+    if (!raw) { fclose(f); return NULL; }
     size_t n = fread(raw, 1, sz, f);
     fclose(f);
+    if (n != sz) { free(raw); return NULL; }
     raw[n] = '\0';
-    dec[0] = '\0';
-    const char *text = vless_sub_text(raw, n, dec, sz + 16);
-    size_t hint = 1;
-    for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
-    for (const char *q = text; (q = strstr(q, "\"protocol\"")); q += 10) hint++;
+    /* b64_decode пишет первый байт только после чтения двух и дальше
+     * всегда отстаёт от входа. На роутере не держим вторую копию файла. */
+    const char *text = vless_sub_text(raw, n, raw, sz + 1);
+    /* Чужие протоколы в смешанной подписке места в массиве не занимают.
+     * После первой тысячи кандидатов выгоднее уточнить число самим разбором. */
+    size_t hint = 0;
+    for (const char *q = text; hint < 1024 && (q = strstr(q, "vless://")); q += 8) hint++;
+    for (const char *q = text; hint < 1024 && (q = strstr(q, "\"protocol\"")); q += 10) hint++;
+    if (!hint) hint = 1;
     struct vless_node *nodes = NULL;
     size_t cap = hint;
     struct vless_sub_stats tmp;
     for (;;) {
         free(nodes);
         nodes = calloc(cap, sizeof(*nodes));
+        /* Оценка могла учесть и пропущенные узлы. Делаем одну попытку
+         * с единственным местом, после неё overflow даст точный размер. */
+        if (!nodes && cap == hint && hint > 1) {
+            hint = 0;
+            cap = 1;
+            continue;
+        }
         if (!nodes) break;
         *cnt = vless_parse_sub(text, nodes, cap, &tmp);
         if (!tmp.overflow) break;
@@ -1680,6 +1718,5 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     if (!nodes) *cnt = 0;
     else if (st) *st = tmp;
     free(raw);
-    free(dec);
     return nodes;
 }

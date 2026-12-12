@@ -20,7 +20,29 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <stdlib.h>
+
+static int fail_json_buf, short_read, single_file_buf;
+static size_t max_array;
+static void *test_calloc(size_t count, size_t width) {
+    if (max_array && count > max_array / width) return NULL;
+    return calloc(count, width);
+}
+static void *test_malloc(size_t n) {
+    if (single_file_buf && n >= 8192 && ++single_file_buf > 2) return NULL;
+    if (fail_json_buf && n == 4096) return NULL;
+    return malloc(n);
+}
+static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
+    return short_read ? 0 : fread(p, size, count, f);
+}
+#define calloc test_calloc
+#define malloc test_malloc
+#define fread test_fread
 #include "../src/proto/vless/sub.c"
+#undef fread
+#undef malloc
+#undef calloc
 #include "nodesel.h"
 #include "memcap.h"
 /* Вывод UUID живёт в vless_proto.c, а проверка пригодности — в sub.c, и стенду нужны
@@ -145,7 +167,67 @@ static int pins_link(void *arg) {
     return rc == 0 && n.pcs && !strcmp(n.pcs, last) ? 0 : 1;
 }
 
+static void sub_input_errors(void) {
+    struct vless_node nodes[3] = {0};
+    struct vless_sub_stats st;
+    const char *invalid[] = {
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443.5}}]}",
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"users\":[{\"id\":\"u\"}],\"port\":65536}]}}]}",
+        "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":\"443x\"}]}",
+        "proxies:\n - {name: x, type: vless, server: h, uuid: u, port: 0}\n"
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++)
+        check_n("порт узла не задан целым числом от 1 до 65535", 0,
+                vless_parse_sub(invalid[i], nodes, 3, &st));
+
+    const char *yaml = "proxies:\n"
+        " - {type: vless, server: h, uuid: u, port: 1, name: 'Bob''s {1'}\n"
+        " - {type: vless, server: h, uuid: u, port: 2, name: 'two'}\n";
+    check_n("скобка в имени Clash не поглощает следующий узел", 2,
+            vless_parse_sub(yaml, nodes, 3, &st));
+    check("апостроф в имени Clash", "Bob's {1", nodes[0].name);
+
+    char buf[32] = "старое значение";
+    struct sj j = { .p = "\"нет конца" };
+    sj_str(&j, buf, sizeof buf);
+    check("незакрытая строка не оставляет хвост старого значения", "", buf);
+    const char *enc = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443,\"encryption\":\"unknown\"}}]}";
+    const char *pqv = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443},\"streamSettings\":{"
+        "\"security\":\"reality\",\"realitySettings\":{\"publicKey\":\"x\",\"pqv\":\"abc\"}}}]}";
+    fail_json_buf = 1;
+    check_n("не хватает памяти на encryption — узел пропущен", 0, vless_parse_sub(enc, nodes, 3, &st));
+    check_n("не хватает памяти на pqv — узел пропущен", 0, vless_parse_sub(pqv, nodes, 3, &st));
+    fail_json_buf = 0;
+    short_read = 1;
+    size_t cnt;
+    struct vless_node *v = vless_load_sub(__FILE__, &cnt, &st);
+    short_read = 0;
+    check_n("недочитанная подписка — ошибка загрузки", 1, v == NULL);
+    free(v);
+}
+
 int main(void) {
+    sub_input_errors();
+    {
+        unsigned char uuid[16] = {0}, ip[4] = {127,0,0,1}, buf[64];
+        const char *flow = "xtls-rprx-vision";
+        int bad = 0;
+        for (int cmd = VLESS_CMD_TCP; cmd <= VLESS_CMD_MUX; cmd++) {
+            for (int vision = 0; vision <= 1; vision++) {
+                size_t want = (cmd == VLESS_CMD_MUX ? 19 : 26) + (vision ? 2 + strlen(flow) : 0);
+                for (size_t cap = 0; cap <= want; cap++) {
+                    memset(buf, 0xa5, sizeof buf);
+                    size_t got = vless_build_request(uuid, cmd, NULL, ip, 443,
+                                                     vision ? flow : NULL, buf, cap);
+                    if (got != (cap == want ? want : 0)) bad++;
+                    for (size_t i = cap; i < sizeof buf; i++) if (buf[i] != 0xa5) bad++;
+                }
+            }
+        }
+        check_n("заголовок VLESS: точный размер и границы буфера с flow и без", 0, bad);
+    }
     /* ---- таблица длинных значений без предела (I-526) ------------------------------------------ */
     {
         enum { N = 1500 };
@@ -1062,7 +1144,7 @@ int main(void) {
         check_n("extra: нижняя граница", 50, (int)n.pad_from);
         check_n("extra: верхняя граница", 150, (int)n.pad_to);
 
-        /* I-215: «0» — объявленная набивка ноль (узел её отключил), а не «не объявлено». */
+        /* I-215: «0» сохраняется при разборе. На проводе это умолчание Xray. */
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingBytes%%22%%3A%%220%%22%%7D#x", base);
         vless_parse_url(url, &n);
         check_n("extra: «0» — объявлено", 1, (int)n.pad_set);
@@ -1133,7 +1215,7 @@ int main(void) {
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingMethod%%22%%3A%%22tokenish%%22%%7D#x", base);
         check_n("extra: xPaddingMethod=tokenish — пропущен", 1, vless_parse_url(url, &n));
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingObfsMode%%22%%3Atrue%%7D#x", base);
-        check_n("extra: xPaddingObfsMode — пропущен", 1, vless_parse_url(url, &n));
+        check_n("extra: xPaddingObfsMode по умолчанию в X-Padding", 0, vless_parse_url(url, &n));
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22downloadSettings%%22%%3A%%7B%%22address%%22%%3A%%22d.example%%22%%7D%%7D#x", base);
         check_n("extra: downloadSettings — пропущен", 1, vless_parse_url(url, &n));
     }
@@ -1421,11 +1503,6 @@ int main(void) {
         check_n("pcs испорчен, затем годен: узел непригоден", 1, vless_parse_url(u, &n));
     }
 
-    printf("\n%d проверок пройдено", g_pass);
-    if (g_fail) {
-        printf(", %d ПРОВАЛЕНО\n", g_fail);
-        return 1;
-    }
     /* ---- кривой JSON: разбор возвращается ------------------------------------- */
     {
         static const char *const bad[] = {
@@ -1545,6 +1622,161 @@ int main(void) {
         check("конфиг xhttp с чужим wsSettings: путь xhttp", "/x", n ? nodes[0].path : "");
         n = vless_parse_sub(XO("{\"network\":\"splithttp\",\"splithttpSettings\":{\"path\":\"/split\"}}"), nodes, 4, &st);
         check("Xray splithttp: path", "/split", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"realitySettings\":{\"password\":\"new\",\"publicKey\":\"old\",\"serverName\":\"mask\"},"
+                               "\"tlsSettings\":{\"serverName\":\"wrong\"},\"security\":\"reality\"}"), nodes, 4, &st);
+        check("Reality: password главнее publicKey", "new", n ? nodes[0].pbk : "");
+        check("Reality: не брать SNI из tlsSettings", "mask", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"security\":\"REALITY\",\"realitySettings\":{\"password\":\"key\"}}"), nodes, 4, &st);
+        check("Reality: одного password достаточно", "key", n ? nodes[0].pbk : "");
+        n = vless_parse_sub(XO("{\"method\":\"WebSocket\",\"network\":\"tcp\",\"wsSettings\":{\"path\":\"/w\"}}"), nodes, 4, &st);
+        check("Xray: method главнее network, регистр свободный", "/w", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/x\"},"
+                               "\"splithttpSettings\":{\"path\":\"/old\"}}"), nodes, 4, &st);
+        check("Xray: xhttpSettings главнее splithttpSettings", "/x", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"network\":\"raw\",\"rawSettings\":{},\"tcpSettings\":{\"header\":{\"type\":\"http\"}},"
+                               "\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"ok\"},"
+                               "\"realitySettings\":{\"serverName\":\"wrong\",\"pqv\":\"invalid\"}}"), nodes, 4, &st);
+        check("Xray: rawSettings главнее tcpSettings, Reality не выбрана", "ok", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":null,\"security\":\"tls\","
+                               "\"tlsSettings\":{\"serverName\":\"ok\"}}"), nodes, 4, &st);
+        check("Xray: null вместо настроек не теряет следующие поля", "ok", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"a/b\","
+                               "\"multiMode\":true,\"authority\":\"front.example:8443\"}}"), nodes, 4, &st);
+        check("Xray gRPC: multiMode", "multi", n ? nodes[0].mode : "");
+        check("Xray gRPC: authority", "front.example:8443", n ? nodes[0].http_host : "");
+        n = vless_parse_sub("vless://u@h:443?authority=front.example%3A8443&type=grpc&host=unused&mode=multi", nodes, 4, &st);
+        check("ссылка gRPC: authority независимо от порядка ключей", "front.example:8443", n ? nodes[0].http_host : "");
+        check_n("ссылка gRPC: перевод строки в authority", 0,
+                vless_parse_sub("vless://u@h:443?type=grpc&authority=x%0Ay", nodes, 4, &st));
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"xPaddingBytes\":17,\"path\":\"/x\","
+                               "\"extra\":{\"xPaddingBytes\":53,\"path\":\"/wrong\"}}}"), nodes, 4, &st);
+        check_n("Xray: у extra приоритет над внешней набивкой", 53, n ? nodes[0].pad_from : 0);
+        check("Xray: path только из внешних настроек", "/x", n ? nodes[0].path : "");
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra={\"other\":{\"downloadSettings\":{},"
+                            "\"xPaddingBytes\":7},\"xPaddingBytes\":45}", nodes, 4, &st);
+        check_n("extra: вложенные поля неизвестного объекта не влияют", 45, n ? nodes[0].pad_from : 0);
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra=%7B%22xPaddingBytes%22%3A+%2244-48%22%7D", nodes, 4, &st);
+        check_n("Marzban: пробел из urlencode в extra", 48, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("vless://u@h:443?x_padding_bytes=91-93&type=xhttp", nodes, 4, &st);
+        check_n("3x-ui: отдельное x_padding_bytes", 93, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra={\"xPaddingBytes\":35}&x_padding_bytes=99", nodes, 4, &st);
+        check_n("3x-ui: extra главнее отдельного x_padding_bytes", 35, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("proxies:\n - {type: vless, server: h, port: 443, uuid: u, network: xhttp,"
+                            " xhttp-opts: {host: cdn.example}}", nodes, 4, &st);
+        check("Mihomo: host для XHTTP", "cdn.example", n ? nodes[0].http_host : "");
+        n = vless_parse_sub("vless://u@h:443?fp=HelloFirefox_148&security=tls", nodes, 4, &st);
+        check("полное имя профиля не обрезается", "firefox", n ? nodes[0].fp : "");
+        n = vless_parse_sub(XO("{\"security\":\"tls\",\"tlsSettings\":{\"fingerprint\":\"HelloSafari_26_3\"}}"), nodes, 4, &st);
+        check("Xray JSON: профиль Safari", "safari", n ? nodes[0].fp : "");
+        const char *profiles[] = {
+            "vless://u@h:443?alpn=http%2F1.1%2Ch2&security=tls",
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"http/1.1\",\"h2\"]}}"),
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+            "\"tls\":{\"enabled\":true,\"alpn\":[\"http/1.1\",\"h2\"]}}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, alpn: [http/1.1, h2]}"
+        };
+        for (size_t i = 0; i < sizeof profiles / sizeof *profiles; i++) {
+            n = vless_parse_sub(profiles[i], nodes, 4, &st);
+            struct tr_node tr = {0};
+            if (n) sl_tr_node(nodes, &tr);
+            check("TLS: порядок ALPN в настройках транспорта", "http/1.1,h2", tr.alpn ? tr.alpn : "");
+        }
+        n = vless_parse_sub("vless://u@h:443?pbk=key&alpn=h2&security=reality", nodes, 4, &st);
+        check("Reality: список ALPN не меняет ключ", "key", n ? nodes[0].pbk : "");
+        const char *xudp[] = {
+            "vless://u@h:443?packetEncoding=xudp",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443,\"packetEncoding\":\"xudp\"}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,\"packet_encoding\":\"xudp\"}]}",
+            "proxies:\n  - {server: h, port: 443, uuid: u, type: vless, packet-encoding: xudp}\n"
+        };
+        for (size_t i = 0; i < sizeof xudp / sizeof *xudp; i++) {
+            n = vless_parse_sub(xudp[i], nodes, 4, &st);
+            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp == 1 && !nodes[0].flow[0]);
+        }
+        const char *plain_udp[] = {
+            "vless://u@h:443?packetEncoding=",
+            "vless://u@h:443?packetEncoding=none",
+            "vless://u@h:443?packetEncoding=xudp2",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443,\"packetEncoding\":\"none\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"packetEncoding\":\"\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,\"packet_encoding\":\"\"}]}",
+            "proxies:\n  - {server: h, port: 443, uuid: u, type: vless, packet-encoding: packetaddr}\n"
+        };
+        for (size_t i = 0; i < sizeof plain_udp / sizeof *plain_udp; i++) {
+            n = vless_parse_sub(plain_udp[i], nodes, 4, &st);
+            check_n("явное отключение XUDP отличается от автовыбора", 2, n ? nodes[0].xudp : -1);
+        }
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,"
+                            "\"packet_encoding\":null}]}", nodes, 4, &st);
+        check_n("null оставляет автовыбор XUDP", 0, n ? nodes[0].xudp : -1);
+        n = vless_parse_sub("vless://a%40b%2Bc@h:443?security=tls&sni=front%2Eexample", nodes, 4, &st);
+        check("ссылка: короткий id в процентной форме", "a@b+c", n ? nodes[0].uuid : "");
+        check("ссылка: SNI в процентной форме", "front.example", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"authority\":null,\"serviceName\":\"lab\",\"multiMode\":true}}"),
+                            nodes, 4, &st);
+        check("Xray: после пустой authority читается serviceName", "lab", n ? nodes[0].service : "");
+        n = vless_parse_sub("{\"outbounds\":[null,{\"type\":\"vless\",\"uuid\":\"u\",\"server\":\"h\",\"server_port\":443}]}",
+                            nodes, 4, &st);
+        check_n("JSON: пропускаем пустой исходящий, читаем следующий", 1, (long)n);
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"uuid\":\"u\",\"flow\":null,\"transport\":null,"
+                            "\"server\":\"h\",\"server_port\":443}]}", nodes, 4, &st);
+        check_n("sing-box: null до адреса не теряет узел", 1, (long)n);
+        n = vless_parse_sub("proxies:\r\n\r\n  - {type: vless, server: h, port: 443, uuid: u}\r\n", nodes, 4, &st);
+        check_n("Clash: список с CRLF", 1, (long)n);
+        n = vless_parse_sub("proxies:\n  - type: vless\n    other: {\n      server: bad,\n      port: 1}\n"
+                            "    server: good\n    port: 443\n    uuid: u\n", nodes, 4, &st);
+        check("Clash: поля из вложенного словаря не попадают в узел", "good", n ? nodes[0].host : "");
+        char yaml[4096];
+        snprintf(yaml, sizeof yaml, "proxies:\n  - {type: vless, custom: %03500d, server: h, port: 443, uuid: u}\n", 1);
+        check_n("Clash: длинное неизвестное значение не портит узел", 1, (long)vless_parse_sub(yaml, nodes, 4, &st));
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"lab/1\"}}"),
+                            nodes, 4, &st);
+        check("gRPC: user_agent из конфига", "lab/1", n ? nodes[0].headers : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"bad\\r\\nfield\"}}"),
+                            nodes, 4, &st);
+        check_n("gRPC: перенос строки в user_agent", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"extra\":{\"headers\":{\"X-Lab\":\"1\"}}}}"),
+                            nodes, 4, &st);
+        check("XHTTP: заголовок из extra", "x-lab:1\n", n ? nodes[0].headers : "");
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"headers\":{\"X-Lab\":\"a\\nb\"}}}"),
+                            nodes, 4, &st);
+        check_n("XHTTP: перенос строки в заголовке", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"headers\":{\"Content-Length\":\"1\"}}}"),
+                            nodes, 4, &st);
+        check_n("XHTTP: нельзя подменить длину POST", 0, (long)n);
+        n = vless_parse_sub("vless://u@h:443?security=reality&pbk=k%2D%5F&sid=%61%62&fp=HelloFirefox_Auto",
+                            nodes, 4, &st);
+        check("REALITY: процентная форма pbk", "k-_", n ? nodes[0].pbk : "");
+        check("REALITY: процентная форма sid", "ab", n ? nodes[0].sid : "");
+        check("REALITY: профиль Firefox Auto", "firefox", n ? nodes[0].fp : "");
+        n = vless_parse_sub("vless://u@h:443?security=T%4CS&type=R%41W&flow=xtls%2Drprx%2Dvision%2Dudp443",
+                            nodes, 4, &st);
+        check("ссылка: регистр и процентная форма транспорта", "tcp", n ? nodes[0].type : "");
+        check("ссылка: регистр и процентная форма защиты", "tls", n ? nodes[0].security : "");
+        check("ссылка: процентная форма flow", "xtls-rprx-vision", n ? nodes[0].flow : "");
+        n = vless_parse_sub("vless://u@h:443?type=grpc&mode=m%75lti&packetEncoding=x%75dp", nodes, 4, &st);
+        check("ссылка: процентная форма mode", "multi", n ? nodes[0].mode : "");
+        check_n("ссылка: процентная форма packetEncoding", 1, n && nodes[0].xudp);
+        n = vless_parse_sub("vless://u%00other@h:443?security=tls", nodes, 4, &st);
+        check_n("ссылка: нулевой байт не обрезает id до чужого", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":{\"path\":\"/lab\\u0000more\"}}"), nodes, 4, &st);
+        check_n("JSON: нулевой байт не обрезает путь", 0, (long)n);
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"publicKey\":"
+            "\"012345678901234567890123456789012345678901234567890123456789abcd\","
+            "\"password\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}}"), nodes, 4, &st);
+        check("Reality: ширина заменённого publicKey не влияет на password",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", n ? nodes[0].pbk : "");
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"password\":\"\","
+            "\"publicKey\":\"012345678901234567890123456789012345678901234567890123456789abcd\"}}"), nodes, 4, &st);
+        check_n("Reality: пустой password не отменяет проверку publicKey", 0, (long)n);
+        n = vless_parse_sub("{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[null,"
+            "{\"address\":\"host\",\"port\":443,\"users\":[null,{\"id\":\"first\"},{\"id\":\"second\"}]}]}}]}",
+            nodes, 4, &st);
+        check("Xray: выбираем первый объект в vnext и users после null", "first", n ? nodes[0].uuid : "");
+        n = vless_parse_sub("{\"outbounds\":[{\"protocol\":\"other\",\"settings\":{\"address\":[\"a\"]}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\"}}]}", nodes, 4, &st);
+        check_n("Xray: чужой settings.address перед VLESS не обязан быть строкой", 1, (long)n);
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);
@@ -1552,6 +1784,36 @@ int main(void) {
         const char bom[] = "\xef\xbb\xbf[]";
         check("UTF-8 BOM", "[]", vless_sub_text(bom, sizeof(bom)-1, dec, sizeof dec));
         check("base64 UTF-8 BOM", "[]", vless_sub_text("77u/W10=", 8, dec, sizeof dec));
+        /* Старое поле задавало отпечаток цепочки. Рабочий pcs и явное
+         * разрешение insecure не могут заменить эту проверку. */
+#define PIN64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        const char *chain[] = {
+            XO("{\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]},\"security\":\"tls\"}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":\"old\","
+               "\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pcs\":\"" PIN64 "\",\"PinnedPeerCertificateChainSha256\":[]}}"),
+            "vless://u@h:443?pinnedPeerCertificateChainSha256=old&security=tls&pcs=" PIN64,
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+            "\"tls\":{\"enabled\":true,\"pinnedPeerCertificateChainSha256\":[\"old\"]}}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: [old]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: []}",
+        };
+        for (size_t i = 0; i < sizeof chain / sizeof *chain; i++) {
+            vless_set_insecure(i & 1);
+            n = vless_parse_sub(chain[i], nodes, 4, &st);
+            check_n("закрепление цепочки: явный отказ даже с pcs", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 &&
+                    strstr(st.reasons[0].reason, "pinnedPeerCertificateChainSha256") &&
+                    strstr(st.reasons[0].reason, "цепочк") && !strcmp(st.reasons[0].example, "h:443"));
+        }
+        vless_set_insecure(0);
+        n = vless_parse_sub(XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+                            nodes, 4, &st);
+        check("закрепление сертификата по-прежнему работает", PIN64, n && nodes[0].pcs ? nodes[0].pcs : "");
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"password\":\"k\"},"
+                               "\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]}}"), nodes, 4, &st);
+        check_n("невыбранная секция TLS не влияет на REALITY", 1, n);
+#undef PIN64
 #undef XO
     }
     /* ---- ссылка: порт и границы имени --------------------------------------- */
@@ -1583,6 +1845,66 @@ int main(void) {
         check_n("мест одно: взят один", 1, (long)n);
         check_n("второй vless посчитан пропущенным", 1, (long)st.skipped);
         check_n("чужая ссылка за пределом мест посчитана", 1, (long)st.foreign);
+    }
+
+    /* Ссылки других протоколов не должны требовать памяти под узлы VLESS. */
+    {
+        char path[] = "/tmp/submatch-hint.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        for (int i = 0; f && i < 1500; i++) fputs("trojan://p@h:443\n", f);
+        if (f) {
+            fputs("vless://a@h:443\nvless://b@h:443\n", f);
+            fclose(f);
+        } else if (fd >= 0) close(fd);
+        size_t n = 0;
+        struct vless_sub_stats st;
+        max_array = 2 * sizeof(struct vless_node);
+        struct vless_node *nodes = vless_load_sub(path, &n, &st);
+        max_array = 0;
+        unlink(path);
+        check_n("смешанная подписка: памяти на два узла достаточно", 2, (long)n);
+        check_n("смешанная подписка: чужие ссылки посчитаны один раз", 1500, st.foreign);
+        free(nodes);
+    }
+
+    /* В Xray признак protocol есть и у служебных выходов. При отказе
+     * большого выделения число мест уточняет первый разбор. */
+    {
+        char path[] = "/tmp/submatch-json-hint.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        if (f) {
+            fputs("{\"outbounds\":[", f);
+            for (int i = 0; i < 10; i++) fputs("{\"protocol\":\"freedom\"},", f);
+            const char *entry = "{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\"}}";
+            fprintf(f, "%s,%s]}", entry, entry);
+            fclose(f);
+        } else if (fd >= 0) close(fd);
+        size_t n = 0;
+        max_array = 2 * sizeof(struct vless_node);
+        struct vless_node *nodes = vless_load_sub(path, &n, NULL);
+        max_array = 0;
+        unlink(path);
+        check_n("Xray: оценка памяти уточняется после отказа calloc", 2, (long)n);
+        free(nodes);
+    }
+
+    /* Под загрузку большого файла есть только один буфер. */
+    {
+        char path[] = "/tmp/submatch-base64.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        for (int i = 0; f && i < 500; i++) fputs("dmxlc3M6Ly91QGg6NDQzI2xhYgo=\n", f);
+        if (f) fclose(f);
+        else if (fd >= 0) close(fd);
+        size_t n = 0;
+        single_file_buf = 1;
+        struct vless_node *nodes = vless_load_sub(path, &n, NULL);
+        single_file_buf = 0;
+        unlink(path);
+        check_n("base64 из файла: одного буфера достаточно", 500, (long)n);
+        free(nodes);
     }
 
     /* ---- подписка на пятьсот узлов из файла: места растут по числу ссылок -------- */
@@ -1630,6 +1952,95 @@ int main(void) {
         check_n(fmt ? "sing-box JSON, 5 узлов: взяты все" : "Clash YAML, 5 узлов: взяты все", 5, (long)n);
         check_n("  пропущенных нет", 0, (long)st.skipped);
         free(nodes);
+    }
+
+    /* В массиве одно место. После первого узла идут только непригодные:
+     * расширение массива не должно понадобиться даже при чтении из файла. */
+    {
+        const char *subs[] = {
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\"},"
+            "{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old\"}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: old}\n"
+        };
+        for (size_t i = 0; i < sizeof subs / sizeof *subs; i++) {
+            struct vless_node node;
+            struct vless_sub_stats st;
+            size_t n = vless_parse_sub(subs[i], &node, 1, &st);
+            check_n("полный массив не подменяет причину отказа", 1, n == 1 && st.skipped == 1 &&
+                    !st.overflow && strstr(st.reasons[0].reason, "flow=old"));
+            char path[] = "/tmp/submatch-cap-XXXXXX";
+            int fd = mkstemp(path);
+            if (fd < 0 || write(fd, subs[i], strlen(subs[i])) != (ssize_t)strlen(subs[i])) exit(2);
+            close(fd);
+            max_array = sizeof node;
+            struct vless_node *nodes = vless_load_sub(path, &n, &st);
+            max_array = 0;
+            unlink(path);
+            check_n("отказы не требуют памяти под дополнительные узлы", 1, nodes && n == 1 && st.skipped == 1);
+            free(nodes);
+        }
+    }
+
+    /* Xray сравнивает flow целиком и с учётом регистра, в том числе у старого vnext. */
+    {
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        const char *bad[] = {
+            "vless://u@h:443?flow=old%2Dflow#узел",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\",\"flow\":\"old-flow\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"flow\":\"old-flow\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"узел\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old-flow\"}]}",
+            "proxies:\n - {name: узел, type: vless, server: h, port: 443, uuid: u, flow: old-flow}"
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            size_t n = vless_parse_sub(bad[i], nodes, 4, &st);
+            check_n("неизвестный flow: узел пропущен один раз", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 && st.reasons[0].count == 1);
+            check("неизвестный flow: причина со значением", "flow=old-flow не поддержан", st.reasons[0].reason);
+            check("неизвестный flow: имя узла", "узел", st.reasons[0].example);
+        }
+        const char *mixed = "{\"remarks\":\"Группа\",\"outbounds\":["
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\",\"port\":443,\"id\":\"u\",\"flow\":\"\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"b\",\"port\":443,\"id\":\"u\",\"flow\":\"XTLS-RPRX-VISION\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"c\",\"port\":443,\"id\":\"u\",\"flow\":\"xtls-rprx-vision-udp443\"}}]}";
+        size_t n = vless_parse_sub(mixed, nodes, 4, &st);
+        check_n("у пригодных плотные индексы, суффикс имени до отсева", 1,
+                n == 2 && !strcmp(nodes[0].name, "Группа") && !strcmp(nodes[1].name, "Группа (3)") &&
+                !strcmp(nodes[1].host, "c") && !strcmp(nodes[1].flow, "xtls-rprx-vision"));
+        check("имя отклонённого исходящего сохраняет номер", "Группа (2)", st.reasons[0].example);
+        check("регистр flow значим", "flow=XTLS-RPRX-VISION не поддержан", st.reasons[0].reason);
+        n = vless_parse_sub("vless://u@h:443?flow=bad%0Aflow#первый\nvless://u@h:443?flow=bad%0Aflow#второй", nodes, 4, &st);
+        check_n("отказы с одинаковым flow сгруппированы, причина в одну строку", 1,
+                !n && st.reasons_n == 1 && st.reasons[0].count == 2 && !strchr(st.reasons[0].reason, '\n'));
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+                            "\"flow\":false,\"tag\":\"после\"}]}", nodes, 4, &st);
+        check_n("flow не строка: отказ с именем, даже когда tag стоит после flow", 1,
+                !n && strstr(st.reasons[0].reason, "flow") && !strcmp(st.reasons[0].example, "после"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: \"xtls-rprx-vision\\u0000old\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: \"u\\x00v\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, x-extra: \"a\\x00b\"}", nodes, 4, &st);
+        check_n("Clash: нулевой байт в поле узла не оставляет рабочий префикс", 1,
+                n == 1 && st.skipped == 2 && strstr(st.reasons[0].reason, "нулевой байт"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: '*old'}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow: \"*old\"\n", nodes, 4, &st);
+        check_n("Clash: звёздочка в кавычках — часть flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow=*old"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: [old]}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow:\n    - old\n", nodes, 4, &st);
+        check_n("Clash: список вместо строки flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow"));
+        n = vless_parse_sub("vless://u@h:443?flow=old#имя%0Aузла", nodes, 4, &st);
+        check("пример для журнала занимает одну строку", "имя?узла", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=%FFabc#Узел%80А", nodes, 4, &st);
+        check("значение flow в статусе остаётся UTF-8", "flow=?abc не поддержан", st.reasons[0].reason);
+        check("пример отказа в статусе остаётся UTF-8", "Узел?А", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=старый%FF#Узел", nodes, 4, &st);
+        check("последний неверный байт flow не теряется", "flow=старый? не поддержан", st.reasons[0].reason);
     }
 
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---
@@ -1809,6 +2220,20 @@ int main(void) {
         check_n("  UTF-8 цел", 1, utf8_ok(n.name));
     }
 
+    /* Восемь цифр YAML помещаются в uint32_t, но не всегда в long на роутере. */
+    {
+        char out[4];
+        size_t len;
+        size_t used = sl_unescape("UFFFFFFFF", 1, out, &len);
+        check_n("Clash: код за пределом Unicode не превращается в символ", 1,
+                used == 1 && len == 1 && out[0] == 'U');
+    }
+
+    printf("\n%d проверок пройдено", g_pass);
+    if (g_fail) {
+        printf(", %d ПРОВАЛЕНО\n", g_fail);
+        return 1;
+    }
     printf("\nвсе проверки прошли\n");
     return 0;
 }

@@ -16,11 +16,14 @@ wolfSSL за слоем `src/lib/scrypto.h`, внутри `net1`) и сам не
 
 ## Что поддерживается
 
+[Таблица совместимости с Xray и панелями](vless-compat.md) перечисляет поля ссылок,
+соответствующие ключи JSON и YAML, умолчания и ограничения клиента.
+
 - **Транспорты**: `tcp`, `grpc`, `xhttp` (два последних — через встроенный минимальный HTTP/2),
   `ws` и `httpupgrade` (запрос Upgrade по HTTP/1.1 — см. [ws и httpupgrade](#ws-и-httpupgrade)).
-- **Безопасность**: `reality`, `tls` (с проверкой цепочки сертификата и имени), `none`. Любая из
-  трёх сочетается с любым транспортом.
-- **Поток**: `xtls-rprx-vision` или без него. Vision бывает только поверх `tcp`: у `grpc`, `xhttp`,
+- **Безопасность**: `reality`, `tls` (с проверкой цепочки сертификата и имени), `none`. Для REALITY сам Xray
+  принимает только TCP, gRPC и XHTTP. Для XHTTP в Steer нужен сервер HTTP/2.
+- **Поток**: `xtls-rprx-vision`, `xtls-rprx-vision-udp443` или без него. Vision бывает только поверх `tcp`: у `grpc`, `xhttp`,
   `ws` и `httpupgrade` — только без него, как и у Xray (иначе тот отвечает «XTLS only supports TLS
   and REALITY directly for now», и выход перезапускался бы без конца); такой узел пропускается с
   причиной «vision поверх … не бывает», в любом формате подписки.
@@ -34,8 +37,9 @@ wolfSSL за слоем `src/lib/scrypto.h`, внутри `net1`) и сам не
 
 Клиент читает параметры Xray из `outbounds` в пределах поддерживаемых транспортов.
 Поле `fp` выбирает профиль ClientHello для TLS и REALITY. Доступны `chrome`, `firefox`
-и `safari`. `random` выбирает один из них на время работы процесса. Если поле пустое
-или содержит другое имя, используется Chrome. Firefox и Safari используют профили
+и `safari`. `random` выбирает один из них на время работы процесса. Регистр этих имён свободный.
+`HelloFirefox_148`, `HelloFirefox_Auto`, `HelloSafari_26_3` и `HelloSafari_Auto` выбирают
+соответствующее семейство. Для пустого или неизвестного имени используется Chrome. Firefox и Safari используют профили
 на основе uTLS с возможностями TLS Steer. В частности, Firefox отправляет ключи
 X25519 и X25519MLKEM768. Обычный TLS пропускает расширения сжатия сертификата
 и delegated credentials.
@@ -46,8 +50,8 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 `STEER_TUN_TCP_HALFCLOSE=1`. По умолчанию помощник после локального FIN
 продолжает ждать ответ, как в 2.2.3. При включении настройки Xray 26.11.9
 в проверенных конфигурациях завершал соединение до отложенного ответа.
-Ограничения ECH перечислены ниже. Маскировка
-`tcpSettings.header.type=http`, `downloadSettings` и обфускация XHTTP отсутствуют.
+Ограничения ECH перечислены ниже. HTTP-заголовок на TCP
+и отдельный канал `downloadSettings` пока не поддерживаются.
 
 ## Идентификатор пользователя
 
@@ -79,19 +83,35 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 
 | Форма | Что читается |
 |---|---|
-| список ссылок `vless://` (обычный или base64) | все параметры: `type`, `security`, `sni`, `fp`, `pbk`, `sid`, `flow`, `path`, `host`, `serviceName`, `mode`, `extra`, `headerType`, `encryption`, `pqv`; процентное кодирование, IPv6 в скобках, эмодзи в имени |
-| конфиг Xray (массив или один объект) | `outbounds` с `protocol: vless`: `vnext`/`users` и упрощённая форма `settings.{address,port,id,flow,encryption}`; `streamSettings` (`network`, `security`, `realitySettings` с `mldsa65Verify`, `tlsSettings`, `wsSettings`, `httpupgradeSettings`, `grpcSettings`, `xhttpSettings`, `tcpSettings.header`) |
-| конфиг sing-box | `outbounds` с `type: vless`: `server`, `server_port`, `uuid`, `flow`, `tls` (`server_name`, `utls`, `reality`), `transport` (`ws`, `httpupgrade`, `grpc`; `max_early_data` с `early_data_header_name: Sec-WebSocket-Protocol` дают `?ed=`) |
-| Clash / Mihomo YAML | `proxies` с `type: vless`, блоком и потоком `{…}`: `network`, `tls`, `servername`, `client-fingerprint`, `flow`, `encryption`, `reality-opts`, `ws-opts` (включая `v2ray-http-upgrade`), `grpc-opts`, `xhttp-opts`; якоря `&` отбрасываются, алиасы `*` пропускаются |
+| список ссылок `vless://` (обычный или base64) | `type`, `security`, `sni`, `fp`, `alpn`, `pcs`, `vcn`, `allowInsecure`, `ech`, `pbk`, `sid`, `flow`, `path`, `host`, `serviceName`, `authority`, `mode`, `extra`, `x_padding_bytes`, `packetEncoding`, `headerType`, `encryption`, `pqv`; процентное кодирование, IPv6 в скобках, эмодзи в имени |
+| конфиг Xray (массив или один объект) | `outbounds` с `protocol: vless`: `vnext`/`users` и актуальная форма `settings.{address,port,id,flow,encryption}`; `streamSettings` (`method` или `network`, `security`, `realitySettings` с `password` или `publicKey` и `mldsa65Verify`, `tlsSettings`, `wsSettings`, `httpupgradeSettings`, `grpcSettings`, `xhttpSettings`/`splithttpSettings`, `rawSettings.header`/`tcpSettings.header`) |
+| конфиг sing-box | `outbounds` с `type: vless`: `server`, `server_port`, `uuid`, `flow`, `packet_encoding`, `tls` (`server_name`, `alpn`, `utls`, `reality`), `transport` (`ws`, `httpupgrade`, `grpc`; `max_early_data` с `early_data_header_name: Sec-WebSocket-Protocol` дают `?ed=`) |
+| Clash / Mihomo YAML | `proxies` с `type: vless`, блоком и потоком `{…}`: `network`, `tls`, `servername`, `client-fingerprint`, `alpn`, `flow`, `packet-encoding`, `encryption`, `reality-opts`, `ws-opts` (включая `v2ray-http-upgrade`), `grpc-opts`, `xhttp-opts`; якоря `&` отбрасываются, алиасы `*` пропускаются |
 
 Узел, который клиент не умеет, но который сервер требует, получает причину при разборе:
 `tcp headerType=http`, неподдерживаемые размещения параметров xhttp, отдельный сервер скачивания
-(`downloadSettings`), `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Длинные
+(`downloadSettings`), `encryption` вне `mlkem768x25519plus`, `pqv` не длиной 1952 байта. `flow=xtls-rprx-vision-udp443` читается как `xtls-rprx-vision`. Иной непустой `flow` отклоняется с указанием значения и примера узла в `skipped_reasons`. Длинные
 значения (`encryption`, `pqv`) хранятся не в узле, а в общей таблице, которая растёт по числу значений
 (одинаковые значения — один экземпляр); в списке узлов (`vless-nodes`) видны режим шифрования и признак
 `pqv`, ключи не выводятся.
 
-Для XHTTP `packet-up` с `xPaddingObfsMode: true` поддержаны два сочетания (в Clash YAML имена настроек — через дефис):
+В gRPC параметр `authority` задаёт HTTP/2 `:authority`. Для `serviceName=lab%2F1&mode=multi`
+клиент вызывает `/lab%2F1/TunMulti`. В JSON тому же соответствуют `serviceName: "lab/1"`
+и `multiMode: true`. Для полного пути с начальной косой чертой последний сегмент задаёт
+имя метода. Настройка `grpcSettings.user_agent` меняет User-Agent.
+
+В XHTTP поля `host`, `path`, `mode` задаются снаружи. Если Xray JSON содержит объект
+`xhttpSettings.extra`, остальные поля берутся из него. Путь `/lab?key=1` у первого
+пакета имеет вид `/lab/<сессия>/0?key=1`. При `xPaddingBytes: 0` действует обычный
+диапазон 100–1000. Опция `noGRPCHeader: true` убирает автоматический
+`Content-Type: application/grpc` у потокового POST.
+
+При обычном размещении сессии и номера пакета в пути работают `headers` и все четыре
+места набивки с `xPaddingObfsMode: true` — `queryInHeader` (по умолчанию в `X-Padding`),
+`header`, `cookie`, `query`. Доступны `xPaddingKey`, `xPaddingHeader` и `xPaddingMethod`.
+Имена в Clash YAML пишутся через дефис, например `x-padding-obfs-mode`.
+
+Для XHTTP `packet-up` с `xPaddingObfsMode: true` и номером пакета в query есть ещё два сочетания.
 
 | Сессия | Номер пакета | Набивка | Данные пакета |
 |---|---|---|---|
@@ -101,7 +121,7 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 В первом случае GET скачивания идёт на `/путь/<сессия>?x_padding=<набивка>`, а у POST на тот же путь
 добавляется `x_seq=0`, `x_seq=1` и т. д. Это имена по умолчанию в Steer; их можно заменить через
 `x-padding-key` и `seq-key`. Базовый путь этого профиля задаётся без собственной query-строки и фрагмента.
-В обоих сочетаниях набивка — `repeat-x` или `tokenish` (Base62, длина по таблице Хаффмана HPACK),
+Во всех этих вариантах набивка — `repeat-x` или `tokenish` (Base62, длина по таблице Хаффмана HPACK),
 до 1000 байт. Без обфускации используется обычный `Referer` с `x_padding`; `auto` при TLS выбирает `packet-up`.
 
 Какие из пригодных узлов брать в кандидаты, решает выход: `nodes` (номера), `transport` (транспорт
@@ -147,13 +167,14 @@ Reality аутентифицирует клиента внутри изменё�
    `ClientHello`.
 3. Из эфемерного приватного ключа клиента и постоянного `pbk` сервера считается общий секрет. Из него
    выводится аутентификатор, который прячется в `session_id`.
-4. Признал аутентификатор — сервер работает как прокси VLESS. Не признал — прозрачно проксирует
-   маскировочный сайт, и клиент не может отличить это от обычного сайта.
+4. Клиент проверяет подпись временного сертификата сервера. При заданном `pqv`
+   требуется также подпись ML-DSA-65. Если вместо REALITY отвечает обычный сайт,
+   клиент завершает рукопожатие с ошибкой. Дополнительных запросов `spx` он не делает.
 
-**Ключевой инвариант.** `ClientHello` обязан быть неотличим от браузерного (Chrome) — вплоть до
-порядка расширений, набора шифров и значений GREASE. Любое отклонение становится признаком, по
-которому клиента опознают. Именно поэтому здесь свой сборщик Hello, а не то, что предлагает
-библиотека: библиотечный Hello узнаваем.
+За порядок расширений, списки шифров и GREASE отвечает сборщик `ClientHello`
+в `src/proto/tls/reality.c`. Тест `hellofreeze` сверяет эталонные варианты Chrome
+побайтно и проверяет состав профилей Firefox и Safari. Клиент воспроизводит
+ограниченный набор профилей, описанный в [таблице совместимости](vless-compat.md).
 
 Аппаратный AES используется, когда он есть; на MIPS и ARM без него выбирается ChaCha20: на таком
 железе программный AES-GCM в разы медленнее, а потолок скорости задаёт именно шифрование
@@ -182,11 +203,10 @@ Reality аутентифицирует клиента внутри изменё�
 
 - **Эталон — Xray-core.** Где Xray и sing-box расходятся (заголовки, User-Agent, ALPN, ранние
   данные), делается как у Xray.
-- **Запрос — как у клиента Xray, до байта**: тот же набор заголовков облика Chrome, тот же регистр
-  имён и порядок (порядок задаёт net/http Go — `Host`, `User-Agent`, затем по
-  алфавиту). Свой `User-Agent` узла словом `firefox`, `safari`, `edge`,
-  `curl` или `golang` даёт облик этого клиента, как у Xray. Отличие одно — номера версий браузеров:
-  у Xray они считаются от даты, у нас зашиты (Chrome — тот же, что у xhttp).
+- **Заголовки запроса** следуют порядку net/http в Go — `Host`, `User-Agent`, затем по
+  алфавиту. Свой `User-Agent` узла словом `firefox`, `safari`, `edge`,
+  `curl` или `golang` даёт облик этого клиента, как у Xray. Номера версий браузеров
+  у Xray считаются от даты, у нас зашиты (Chrome — тот же, что у xhttp).
 - **Host** — `host` узла, иначе `sni`, иначе адрес узла.
 - **Путь** проходит те же преобразования, что у Xray: `?ed=N` вырезается, оставшийся запрос
   пересобирается по алфавиту; у `httpupgrade` `?` уходит как `%3F`. Путь, на котором Xray
@@ -210,7 +230,11 @@ Reality аутентифицирует клиента внутри изменё�
 
 ## Проверка сертификата узла
 
-У `security=tls` подлинность узла доказывает сертификат. По умолчанию — цепочка до корней из
+У `security=tls` поле `alpn` принимает `h2`, `http/1.1` или их пару в заданном порядке.
+В ссылке это список через запятую, в JSON и YAML также массив. Без явного выбора
+предлагаются `h2`, затем `http/1.1`. У WS и HTTPUpgrade всегда только `http/1.1`.
+
+Подлинность узла доказывает сертификат. По умолчанию — цепочка до корней из
 `ca-certificates.crt`, имя из `sni` (нет `sni` — адрес узла), срок и подпись CertificateVerify.
 Правила Xray-core поверх этого:
 
@@ -258,8 +282,8 @@ HKDF-SHA256, AES-128-GCM или ChaCha20-Poly1305 — первый из этих
 `security=reality` и `none` поле игнорируется.
 
 Не поддержано: получение ECHConfigList из DNS (HTTPS-запись), HelloRetryRequest при ECH, GREASE-ECH без
-конфигурации, ECH у DoT, DoH, DoQ и Reality. Сверено с Xray-core 26.9.9 (сервер на `crypto/tls` Go: оба
-набора шифров, сервер без ECH, чужой ключ) и с Cloudflare (`cloudflare-ech.com`).
+конфигурации, ECH у DoT, DoH, DoQ и Reality. На локальном Xray 26.11.9 проверены оба набора шифров,
+сервер без ECH и отказ при чужом ключе.
 
 ## Постквантовая часть
 
@@ -450,25 +474,24 @@ TCP ядра на той же линии — гигабиты (стенд `tests
 
 ## UDP и QUIC
 
-UDP едет как команда VLESS 2: заголовок запроса называет один адресат, а дальше поток — это
-последовательность датаграмм, каждая с двухбайтовой длиной в начале. Обе стороны используют одну
-рамку. Именно это несёт QUIC (HTTP/3), WireGuard/WARP, игровой трафик и обычный DNS. У узла с
-`flow=xtls-rprx-vision` UDP идёт иначе — Mux.Cool с рамками XUDP, см. ниже.
+Один поток обслуживает одну пару `источник:порт → адресат:порт`. По умолчанию
+Steer выбирает формат как Xray (`singleXUDP` в `proxy/vless/outbound`). С Vision
+используется XUDP. Без Vision для портов **назначения** 53 и 443 применяется
+команда 2, для остальных портов — XUDP. Порт самого узла на выбор не влияет.
 
-- **Одна сессия к узлу на поток.** Адресат живёт в *заголовке запроса*, то есть фиксирован на всё
-  время потока: сессия на пару `источник:порт → адресат:порт` — это то, что диктует форма
-  протокола. XUDP (Mux.Cool для UDP) у Xray умеет мультиплексировать несколько адресатов в один
-  поток, и выигрывает это ровно там, где адресатов много, а датаграмм на каждого одна — то есть на
-  DNS. Для того, ради чего UDP здесь нужен (QUIC, WireGuard, игры), адресат один, а поток живёт
-  минутами, поэтому XUDP добавил бы свою рамку и ничего больше.
-- **Узел без `flow`: команда 2, Vision нет.** Vision заменяет копирование потока после
-  рукопожатия, для датаграмм это лишено смысла, `flow` в запросе не объявляется. Такой запрос
-  принимают все серверы.
-- **Узел с `flow=xtls-rprx-vision`: Mux.Cool и XUDP, как у клиента Xray.** Сервер не принимает UDP-запрос
-  (команду 2) к учётной записи с vision: Xray-core отвечает «doesn't support UDP», sing-box сверяет
-  flow записи с flow запроса для любой команды и отвергает и пустой («flow mismatch»), и vision
-  («flow does not support UDP»). Собственный клиент Xray в этом случае (`proxy/vless/outbound`)
-  заменяет команду на Mux (3), и здесь так же: заголовок запроса — команда 3 с `flow`, без порта и
+Явный `packetEncoding` в ссылке и JSON Xray, `packet_encoding` в sing-box или
+`packet-encoding` в Mihomo имеет приоритет. Значение `xudp` включает XUDP на всех
+портах. Пустая строка и другие значения оставляют команду 2 без `flow`.
+Кодировка `packetaddr` не реализована. В JSON `null` равнозначен пропуску поля.
+
+- **Команда 2** передаёт адресата в заголовке VLESS и двухбайтовую длину перед каждой датаграммой.
+- **XUDP без Vision** использует команду 3 без `flow` и рамку New с адресатом.
+  Последующие пакеты того же потока идут в рамках Keep.
+- **UDP/443** у обеих форм Vision подчиняется маршрутизации Steer. Сам Xray по умолчанию
+  отклоняет его при обычном Vision, а суффикс `-udp443` разрешает. На проводе суффикс снимается.
+- **XUDP с Vision** использует Mux.Cool. Xray отклоняет команду 2 с дополнением
+  Vision. Для sing-box с Vision также важно совпадение `flow` запроса и учётной записи.
+  Клиент передаёт команду Mux (3) с `flow`, без порта и
   адреса (служба `v1.mux.cool:666` подразумевается командой); дальше поток обёрнут Vision, как у TCP,
   а внутри — рамки Mux.Cool (`common/mux`, `common/xudp`): `[длина метаданных u16][сессия u16 = 0]
   [статус][опции]…[длина данных u16][данные]`. Первая датаграмма — статус New с сетью UDP, портом и
@@ -476,7 +499,7 @@ UDP едет как команда VLESS 2: заголовок запроса н
   потоку того же источника; берётся от адреса источника и случайного ключа процесса), остальные —
   Keep без адреса. В обратную сторону читаются Keep с данными (адрес отправителя в рамке
   пропускается), KeepAlive выбрасывается, End и любой другой статус — конец потока. Сверено с Xray-core
-  26.9.9 и sing-box 1.14.2 (сервер TLS + vision): пять датаграмм по одной, три склеенные одним
+  26.11.9 и sing-box 1.14.7 с Vision и без него — пять датаграмм по одной, три склеенные одним
   вызовом и датаграмма 1400 байт возвращаются эхом.
 - **Чего нет.** Мультиплекса нескольких адресатов в одном потоке XUDP (адресат потока один, как и у
   команды 2) и Mux для TCP (`concurrency`): для TCP он экономит только рукопожатия, а их экономит пул

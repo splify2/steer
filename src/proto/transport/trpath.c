@@ -150,6 +150,7 @@ static uint32_t go_atoi_u32(const char *s, size_t n) {
     uint64_t v = 0;
     for (; i < n; i++) {
         if (s[i] < '0' || s[i] > '9') return 0;
+        if (v > (uint64_t)INT64_MAX / 10) return 0;
         v = v * 10 + (uint64_t)(s[i] - '0');
         if (v > (uint64_t)INT64_MAX + (uint64_t)neg) return 0;
     }
@@ -295,5 +296,21 @@ int tr_upgrade_target_ed(const char *path, int ws, char *out, size_t cap, const 
     }
     if (o.over || !cap) { *why = "path слишком длинный"; return -1; }
     out[o.n] = '\0';
+    return 0;
+}
+
+int tr_xhttp_path(const char *path, int slash, char *out, size_t cap) {
+    struct sb b = { out, 0, cap, 0 };
+    if (!path) path = "";
+    size_t n = strcspn(path, "?");
+    if (!n || path[0] != '/') put_c(&b, '/');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (esc_path(c)) put_pct(&b, c);
+        else put_c(&b, (char)c);
+    }
+    if (slash && n && path[n - 1] != '/') put_c(&b, '/');
+    if (b.over) return -1;
+    out[b.n] = 0;
     return 0;
 }
