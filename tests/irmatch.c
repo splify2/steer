@@ -17,6 +17,8 @@
  *
  * Мост Telegram (kind tgws) — вид плагина tgws: стенд кладёт себе каталог плагинов с манифестом, схемой
  * ключей и шаблоном nft из plugins/tgws дерева (без программы — хуков спека v1 не зовёт). */
+#include <errno.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,31 @@
 #include "groups.h"
 #include "generate.h"
 #include "unit.h"
+
+/* Проба nft -c. Подставляем только процесс пробы, без запуска nft и без прав. */
+static int probe_wait, waits;
+pid_t __real_fork(void);
+pid_t __wrap_fork(void) { return probe_wait ? 123 : __real_fork(); }
+pid_t __real_waitpid(pid_t pid, int *st, int opt);
+pid_t __wrap_waitpid(pid_t pid, int *st, int opt) {
+    if (!probe_wait) return __real_waitpid(pid, st, opt);
+    waits++;
+    if (probe_wait == 2) { errno = ECHILD; return -1; }
+    if (waits == 1) { errno = EINTR; return -1; }
+    *st = 1 << 8;   /* nft отверг пробную таблицу */
+    return pid;
+}
+
+static void t_nft_probe(void) {
+    unsetenv("STEER_NFT_INGRESS");
+    unsetenv("STEER_NFT_CONCAT");
+    probe_wait = 1;
+    check("после сигнала учитывается отказ nft", 0, nft_ingress_ok());
+    check("дождались конца пробы", 2, waits);
+    probe_wait = 2;
+    check("потеря статуса не подтверждает поддержку набора", 0, nft_concat_ok());
+    probe_wait = 0;
+}
 
 static char g_tmp[256];
 static struct spec g_spec;
@@ -776,6 +803,7 @@ int main(void) {
     steer_set_state_dir(g_tmp);
     plugroot();
     put("d.lst", "example.com\n");
+    if (!plat()->local_channels) t_nft_probe();
     t_tree();
     t_router_basic();
     if (!plat()->local_channels) {

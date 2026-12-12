@@ -519,14 +519,15 @@ $(BUILD)/srsunit: tests/srsunit.c tests/unit.h tests/memcap.h $(MODEL_KINDS) $(C
 # Дерево набора правил (src/lib/ir.h): генератор проверяется запросами к дереву, а не текстом —
 # см. шапку tests/irmatch.c. Модули компилятора линкуются с моделью отдельными объектами (само
 # дерево приходит с моделью, MODEL_SRC). Дважды — роутер и телефон (цепочки на output).
+IR_WRAP := -Wl,--wrap=fork,--wrap=waitpid
 COMPILE_SRC := $(filter-out $(MODEL_SRC),$(filter src/compile/%,$(CORE_SRC)))
 $(BUILD)/irmatch: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
 $(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
 # Проход сторожа — автомат на цикле событий: с ним компонуются цикл (loop.c), ожидания
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в
