@@ -640,19 +640,22 @@ size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
     size_t clen = m - GK_HDR - pad;
     if (clen > GK_CHUNK) return 0;
     uint64_t now = gk_now_ms();
-    struct hy2_gecko_slot *s = NULL, *free_s = NULL, *old = &g->slot[0];
+    struct hy2_gecko_slot *s = NULL, *use = &g->slot[0];
     for (int i = 0; i < HY2_GECKO_SLOTS; i++) {
         struct hy2_gecko_slot *c = &g->slot[i];
         if (c->used && now - c->at_ms > GK_TTL_MS) c->used = 0;     /* протухшая сборка */
         if (c->used && c->msgid == msgid) s = c;
-        if (!c->used && !free_s) free_s = c;
-        if (c->at_ms < old->at_ms) old = c;
+        if (!c->used) use = c;
     }
     if (s && s->total != total) return 0;                   /* несогласованное число кусков */
     if (!s) {
-        s = free_s ? free_s : old;                          /* нет места — вытесняем самую старую */
-        if (!s->buf) s->buf = malloc((size_t)8 * GK_CHUNK);
-        if (!s->buf) return 0;
+        /* Новая сборка в хвосте. При равном времени приёма порядок
+         * сохраняется. Сдвигаем только описания, сами куски остаются на месте. */
+        uint8_t *buf = use->buf ? use->buf : malloc((size_t)8 * GK_CHUNK);
+        if (!buf) return 0;
+        s = &g->slot[HY2_GECKO_SLOTS - 1];
+        if (use != s) memmove(use, use + 1, (size_t)(s - use) * sizeof *s);
+        s->buf = buf;
         s->used = 1; s->msgid = msgid; s->total = total; s->got = 0; s->at_ms = now;
         memset(s->len, 0, sizeof s->len);
     }

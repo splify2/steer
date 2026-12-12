@@ -193,6 +193,21 @@ static void test_gecko(void) {
     nb = hy2_salamander_tx_salt(&sm, salt, w0, bad2, sizeof bad2);
     CHECK(hy2_gecko_rx(&g, back, w0, nb) == 0);
     hy2_gecko_free(&g);
+    CHECK(!hy2_gecko_init(&g, "geckopass", 0, 0));
+    /* Два вытеснения за миллисекунду. Должны остаться последние четыре пакета. */
+    for (unsigned id = 1; id <= HY2_GECKO_SLOTS + 2; id++) {
+        f0[1] = (uint8_t)id;
+        n0 = hy2_salamander_tx_salt(&sm, salt, w0, f0, sizeof f0);
+        CHECK(!hy2_gecko_rx(&g, back, w0, n0));
+        uint64_t stamp = 0;
+        for (int k = 0; k < HY2_GECKO_SLOTS; k++)
+            if (g.slot[k].msgid == id) stamp = g.slot[k].at_ms;
+        for (int k = 0; k < HY2_GECKO_SLOTS; k++) g.slot[k].at_ms = stamp;
+    }
+    f1[1] = HY2_GECKO_SLOTS + 1;
+    n1 = hy2_salamander_tx_salt(&sm, salt, w1, f1, sizeof f1);
+    CHECK(hy2_gecko_rx(&g, back, w1, n1) == 8 && !memcmp(back, "AAAABBBB", 8));
+    hy2_gecko_free(&g);
 }
 
 static void test_auth_response(void) {
