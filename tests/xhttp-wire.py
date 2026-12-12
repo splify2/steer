@@ -195,3 +195,12 @@ assert h['x-padding'].endswith('?x_padding=00000') and 'content-type' not in h, 
 print('xhttp-wire: все размещения набивки с сессией в пути совпали')
 for _, h, _, _ in requests(padded + '\nx-padding-placement: cookie\nheaders: {Cookie: "a=1"}'):
     assert h.get('cookie') == 'x_padding=XXXX; a=1', h
+
+# Дополнительные заголовки не должны вытеснять ни данные, ни номер POST.
+for profile in (opts, issue):
+    for i, (_, h, payload, _) in enumerate(requests(profile + '\nheaders: {X-Token: yes, User-Agent: lab}')):
+        assert h['x-token'] == 'yes' and h['user-agent'] == 'lab'
+        if i and profile == opts:
+            assert h['x-data-0'] == ['APv_', 'AA'][i-1]
+        if i and profile == issue:
+            assert payload and 'x_seq=' in h[':path']

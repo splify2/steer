@@ -178,9 +178,15 @@ static inline int xh_header_forbidden(const char *name) {
  * пары «имя:значение». Имена на проводе HTTP/2 только в нижнем регистре. */
 static inline int sl_xh_add_header(struct vless_node *n, const char *name, const char *value) {
     char key[sizeof n->headers];
-    size_t len = strlen(name), used = strlen(n->headers);
-    if (!len || used + len + strlen(value) + 2 >= sizeof n->headers ||
-        sl_xh_layout_of(n->headers) != SL_XH_DEFAULT) return -1;
+    int special = sl_xh_layout_of(n->headers) != SL_XH_DEFAULT;
+    char extra[sizeof n->headers];
+    char *dst = n->headers;
+    if (special) {
+        strcpy(extra, n->packet_headers ? n->packet_headers : "");
+        dst = extra;
+    }
+    size_t len = strlen(name), used = strlen(dst);
+    if (!len || used + len + strlen(value) + 2 >= sizeof n->headers) return -1;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = name[i];
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -192,16 +198,21 @@ static inline int sl_xh_add_header(struct vless_node *n, const char *name, const
     if (xh_header_forbidden(key)) return -1;
     for (const unsigned char *p = (const unsigned char *)value; *p; p++)
         if (*p < 0x20 || *p == 0x7f) return -1;
-    for (const char *p = n->headers; *p; ) {
+    for (const char *p = dst; *p; ) {
         if (!strncmp(p, key, len) && p[len] == ':') return -1;
         p = strchr(p, '\n');
         if (!p) return -1;
         p++;
     }
-    memcpy(n->headers + used, key, len);
-    n->headers[used + len] = ':';
-    strcpy(n->headers + used + len + 1, value);
-    strcat(n->headers, "\n");
+    memcpy(dst + used, key, len);
+    dst[used + len] = ':';
+    strcpy(dst + used + len + 1, value);
+    strcat(dst, "\n");
+    if (special) {
+        const char *saved = sl_intern(dst, strlen(dst));
+        if (saved == SL_FULL) return -1;
+        n->packet_headers = saved;
+    }
     return 0;
 }
 

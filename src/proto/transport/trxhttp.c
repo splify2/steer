@@ -121,7 +121,7 @@ static int xh_request(const struct tr_node *n, struct h2 *h, const struct h2_io 
                       int method, const char *length) {
     const char *p = n->headers ? n->headers : "";
     int ordinary = sl_xh_layout_of(p) == SL_XH_DEFAULT;
-    if (!ordinary) p = "";
+    if (!ordinary) p = n->packet_headers ? n->packet_headers : "";
     char padded[2200], value[1601], header[32] = "referer", key[32] = "x_padding";
     const char *ref = NULL, *extra = NULL;
     char place = 'r', pad_method = 'x';
@@ -235,7 +235,8 @@ static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *i
                  (int)strcspn(x->up_path, "?"), x->up_path, opts->padding, value);
     if (n < 0 || (size_t)n >= sizeof(channel)) return H2_ETOOBIG;
 
-    struct h2_header fields[5] = { {opts->session, profile->session}, {opts->padding_header, channel} };
+    char extra[sizeof(((struct vless_node *)0)->headers)];
+    struct h2_header fields[sizeof extra / 3 + 5] = { {opts->session, profile->session}, {opts->padding_header, channel} };
     if (raw) {
         size_t encoded = header_base64(payload, raw, length);
         snprintf(key[0], sizeof(key[0]), "%s-0", opts->uplink);
@@ -246,6 +247,22 @@ static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *i
             payload[XH_HEADER_CHUNK] = 0;
             snprintf(key[1], sizeof(key[1]), "%s-1", opts->uplink);
             fields[3] = (struct h2_header){key[1], payload + XH_HEADER_CHUNK + 1};
+        }
+    }
+    if (x->node.packet_headers) {
+        if (strlen(x->node.packet_headers) >= sizeof extra) return H2_ETOOBIG;
+        strcpy(extra, x->node.packet_headers);
+        char *next = extra, *line;
+        size_t count = 2;
+        while (fields[count].name) count++;
+        while ((line = strsep(&next, "\n")) && *line) {
+            char *v = strchr(line, ':');
+            if (!v || v == line) return H2_EPROTO;
+            *v++ = 0;
+            /* Набивка и поля пакета заменяют одноимённые заголовки. */
+            size_t i = 0;
+            while (i < count && strcmp(fields[i].name, line)) i++;
+            if (i == count) fields[count++] = (struct h2_header){line, v};
         }
     }
     int method = !raw || opts->method == 'g' ? H2_GET : H2_POST;
@@ -370,7 +387,7 @@ static int node_keep(struct xh_state *x, const struct tr_node *n,
     const char *const *src[] = { &n->host, &n->type, &n->security, &n->sni, &n->fp, &n->pbk,
                                  &n->sid, &n->path, &n->http_host, &n->headers, &n->service,
                                  &n->mode, &n->pqv, &n->pcs, &n->pks, &n->vcn, &n->ech,
-                                 &n->encryption };
+                                 &n->encryption, &n->packet_headers };
     size_t cnt = sizeof(src) / sizeof(src[0]), total = 0;
     for (size_t i = 0; i < cnt; i++) if (*src[i]) total += strlen(*src[i]) + 1;
     size_t extra = profile ? sizeof(*profile) : 0;
@@ -385,7 +402,7 @@ static int node_keep(struct xh_state *x, const struct tr_node *n,
                            &x->node.fp, &x->node.pbk, &x->node.sid, &x->node.path,
                            &x->node.http_host, &x->node.headers, &x->node.service, &x->node.mode,
                            &x->node.pqv, &x->node.pcs, &x->node.pks, &x->node.vcn, &x->node.ech,
-                           &x->node.encryption };
+                           &x->node.encryption, &x->node.packet_headers };
     for (size_t i = 0; i < cnt; i++) {
         if (!*src[i]) { *dst[i] = NULL; continue; }
         size_t k = strlen(*src[i]) + 1;
