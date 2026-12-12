@@ -1299,8 +1299,8 @@ warp-transaction-test:
 	sh tests/warp-transaction.sh "$(PKG)"
 
 WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
-WARP_TXN_WRAP := clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
-$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+WARP_TXN_WRAP := pk_status_write clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/plugkit/plugkit.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
 		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread

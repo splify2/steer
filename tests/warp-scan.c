@@ -63,6 +63,8 @@ int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *ov
     (void)why;
     (void)n;
     assert(mark == 123 && ns == 42 && !strcmp(over, "underlay"));
+    const char *base = strrchr(conf, '/');
+    assert(base && !strncmp(base + 1, dev, strlen(dev)) && !strcmp(base + 1 + strlen(dev), ".conf"));
     observe_pair(conf);
     if (dev[1] != 'p') {
         assert(!live);
@@ -270,6 +272,10 @@ int main(void) {
     wb_scan_free(&s);
 
     /* Proof uses fresh devices, not the cached port list or HTTPS/geo. */
+    char long_dir[512];
+    strcpy(long_dir, tmp);
+    while (strlen(long_dir) < 502) strcat(long_dir, "/.");
+    s.dir = long_dir;
     s.attempt_ms = 0;
     s.deadline_ms = now + 6500;
     mode = 2;

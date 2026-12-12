@@ -1189,8 +1189,13 @@ static int load(struct wb *w, const struct pk_out *po) {
     if (!mem || mem->t != PKJ_ARR || !mem->n || mem->n > 255) return 2;
     w->m = calloc(pkj_len(mem) ? pkj_len(mem) : 1, sizeof(*w->m));
     if (!w->m) return 2;
-    snprintf(w->etc, sizeof(w->etc), "%s/warp", po->etc ? po->etc : plat()->etc_dir);
-    snprintf(w->st, sizeof(w->st), "%s/warp-%s", po->plugin_state ? po->plugin_state : steer_state_dir(), group);
+    const char *etc = po->etc ? po->etc : plat()->etc_dir;
+    const char *state = po->plugin_state ? po->plugin_state : steer_state_dir();
+    if ((size_t)snprintf(w->etc, sizeof w->etc, "%s/warp", etc) >= sizeof w->etc ||
+        (size_t)snprintf(w->st, sizeof w->st, "%s/warp-%s", state, group) >= sizeof w->st) {
+        LOG("слишком длинный путь к каталогу WARP для %s\n", group);
+        return 2;
+    }
     if (mkdir_p(w->etc, 0700) || mkdir_p(w->st, 0700)) {
         LOG("каталоги %s и %s не создать: %s\n", w->etc, w->st, strerror(errno));
         return 2;
@@ -1225,14 +1230,14 @@ static int load(struct wb *w, const struct pk_out *po) {
          * туннеля нет, и выводить путь из него нельзя. Тот же путь пишет разворот (cmd_warp_expand). */
         m->awg = !w->mq;
         snprintf(m->stem, sizeof m->stem, "%s-%zu", group, slot);
-        if (m->awg) snprintf(m->conf_path, sizeof(m->conf_path), "%.500s/%.31s-%zu.conf", w->etc, group, slot);
-        snprintf(m->reg_path, sizeof(m->reg_path), "%.500s/%.31s-%zu.reg", w->etc, group, slot);
+        if (m->awg) snprintf(m->conf_path, sizeof(m->conf_path), "%s/%s.conf", w->etc, m->stem);
+        snprintf(m->reg_path, sizeof(m->reg_path), "%s/%s.reg", w->etc, m->stem);
     }
     snprintf(w->scan.name, sizeof w->scan.name, "%s", group);
     w->scan.owner=w; w->scan.sock_req=w->m[0].sock_req; w->scan.sock_mark=w->m[0].sock_mark;
     snprintf(w->scan.over,sizeof w->scan.over,"%s",w->m[0].over);
     w->scan.said = 2;
-    snprintf(w->scan.reg_path, sizeof(w->scan.reg_path), "%.500s/%.31s-scan.reg", w->etc, group);
+    snprintf(w->scan.reg_path, sizeof(w->scan.reg_path), "%s/%s-scan.reg", w->etc, group);
     return w->n ? 0 : 2;
 }
 

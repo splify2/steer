@@ -114,8 +114,11 @@ static int judge_left(const struct wb_scan *s, int max) {
 
 static int dev_try(struct wb_scan *s, const char *dev, const char *ip, unsigned port, int addr, int keepalive,
                    int reuse) {
-    char conf[512], ep[40];
-    snprintf(conf, sizeof(conf), "%s/%s.conf", s->dir, dev);
+    char conf[600], ep[40];
+    if ((size_t)snprintf(conf, sizeof conf, "%s/%s.conf", s->dir, dev) >= sizeof conf) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     snprintf(ep, sizeof(ep), "%s:%u", ip, port);
     struct wb_conf c = { .reg = s->reg, .endpoint = ep, .shape = s->shape, .addr = addr,
                          .keepalive = keepalive };

@@ -20,7 +20,8 @@ static int64_t verify_offset;
 #ifdef WB_TEST_OFFLINE
 static int priority_fixture;
 static int64_t rotate_provisioned_at;
-int pk_status_write(const struct pk_out *po, const char *json) {
+const char *steer_state_dir(void) { abort(); }
+int __wrap_pk_status_write(const struct pk_out *po, const char *json) {
     (void)po;
     FILE *f = fopen("owner-state.json", "w");
     assert(f && fputs(json, f) >= 0 && !fclose(f));
@@ -732,6 +733,29 @@ static void live_country(void) {
     puts("PASS live WARP geo: ICMP/trace, apply/reset, country vs loc, no-candidate reserve, rollback and verified switch");
 }
 #ifdef WB_TEST_OFFLINE
+static void owner_paths(void) {
+    char dir[530] = ".", err[128];
+    while (strlen(dir) < 497) strcat(dir, "/.");
+    const char doc[] = "{\"members\":[{\"name\":\"cf.1\"}]}";
+    struct pkj *out = pkj_parse(doc, strlen(doc), err, sizeof err);
+    assert(out);
+    struct pk_out po = {.kind = "warp", .output = out, .plugin_state = ".", .etc = dir};
+    strcpy(po.tun.name, "cf");
+    for (int pass = 0; pass < 3; pass++) {
+        struct wb cfg = {0};
+        int rc = load(&cfg, &po);
+        if (!pass) {
+            assert(!rc);
+            check_owner(strstr(cfg.m->conf_path, "/warp/cf-1.conf") && strstr(cfg.m->reg_path, "/warp/cf-1.reg") &&
+                        strstr(cfg.scan.reg_path, "/warp/cf-scan.reg"), "полные пути слота и разведки");
+        } else check_owner(rc == 2, "отказ при переполнении пути каталога");
+        if (cfg.n) pthread_mutex_destroy(&cfg.m->live);
+        free(cfg.m);
+        if (!pass) strcat(dir, "/././././././././././.");
+        else { po.etc = "."; po.plugin_state = dir; }
+    }
+    pkj_free(out);
+}
 static void *priority_repair(void *arg) {
     struct wb *w = arg;
     assert(background_enter(w));
@@ -781,6 +805,10 @@ int main(int argc, char **argv) {
 #ifdef WB_TEST_OFFLINE
     if (argc == 4 && !strcmp(argv[1], "--owner-priority"))
         return owner_priority(atoi(argv[2]), !strcmp(argv[3], "switch"));
+#endif
+#ifdef WB_TEST_OFFLINE
+    owner_paths();
+    assert(!owner_errors);
 #endif
     init();
     struct wb_reg partial = {.priv = "same"};
