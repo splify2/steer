@@ -448,6 +448,8 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         if (!strcasecmp(obfs, "salamander")) n->obfs = 1;
         else if (!strcasecmp(obfs, "gecko")) n->obfs = 2;
         else {
+            obfs[20] = 0;
+            utf8_trim(obfs);
             snprintf(n->skip_reason, sizeof n->skip_reason, "obfs %.20s не поддержан", obfs);
             return 1;
         }
@@ -704,6 +706,8 @@ static int final_mask(const struct js *j, int fm, struct hy2_node *n) {
                 if (json_hop(j,set,"remotePorts",n)) goto invalid;
                 modern_hop = 1;
             } else {
+                type[20] = 0;
+                utf8_trim(type);
                 snprintf(n->skip_reason, sizeof n->skip_reason, "маска %.20s не поддержана", type);
                 return 1;
             }
@@ -756,7 +760,12 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     if (!port || port > 65535) return node_check(n);
     n->port = (uint16_t)port;
     j_get_str(j, st, "version", tmp, sizeof tmp);
-    if (tmp[0] && strcmp(tmp, "2")) { snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria версии %.4s не поддержан", tmp); return 1; }
+    if (tmp[0] && strcmp(tmp, "2")) {
+        tmp[4] = 0;
+        utf8_trim(tmp);
+        snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria версии %.4s не поддержан", tmp);
+        return 1;
+    }
     j_get_str(j, ob, "tag", n->name, sizeof n->name);
     utf8_trim(n->name);
 
@@ -943,7 +952,7 @@ static void skip_note(struct hy2_sub_stats *st, const struct hy2_node *n) {
     if (st->reasons_n < HY2_SKIP_REASONS) {
         struct hy2_skip *r = &st->reasons[st->reasons_n++];
         snprintf(r->reason, sizeof r->reason, "%s", n->skip_reason);
-        snprintf(r->example, sizeof r->example, "%.140s", ex);
+        set_str(r->example, sizeof r->example, ex, strlen(ex));
         r->count = 1;
     } else {
         st->reasons_dropped++;

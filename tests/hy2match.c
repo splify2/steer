@@ -408,6 +408,10 @@ static void test_panels(void) {
     CHECK(hy2_parse_url("hy2://p@h?lazy=typo",&n)==1);
     CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"lazy\":true}",&n,1,&st) && n.lazy);
     CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, lazy: true}]",&n,1,&st) && n.lazy);
+    char invalid_tag[512];
+    snprintf(invalid_tag, sizeof invalid_tag, SB "},\"tag\":\"%0126dя\"}", 1);
+    CHECK(!hy2_parse_sub(invalid_tag,&n,1,&st) && st.skipped==1 &&
+          strlen(st.reasons[0].example)==126);
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"
@@ -427,6 +431,14 @@ static void test_panels(void) {
     CHECK(hy2_parse_sub(XR "{\"brutalUp\":\"10 Mbps\",\"congestion\":\"reno\","
                         "\"disablePathMTUDiscovery\":true,\"disableGSO\":true}}}}",&n,1,&st)
           && n.reno && n.no_pmtud && n.no_gso && !n.up_bps);
+    CHECK(!hy2_parse_sub("{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443,"
+                         "\"version\":\"123я\"}}",&n,1,&st) &&
+          !strcmp(st.reasons[0].reason,"hysteria версии 123 не поддержан"));
+    CHECK(!hy2_parse_sub("{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},"
+                         "\"streamSettings\":{\"finalmask\":{\"udp\":[{\"type\":\"1234567890123456789я\"}]}}}",
+                         &n,1,&st) && !strcmp(st.reasons[0].reason,"маска 1234567890123456789 не поддержана"));
+    CHECK(!hy2_parse_sub("hy2://p@h?obfs=1234567890123456789я",&n,1,&st) &&
+          !strcmp(st.reasons[0].reason,"obfs 1234567890123456789 не поддержан"));
     #undef XR
 }
 
