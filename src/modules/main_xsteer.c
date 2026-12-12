@@ -47,6 +47,9 @@ static int r_dns(const struct pk_args *a) {
 }
 static int r_enroll(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1], 0); }
 static int r_revocations(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1], 1); }
+static int r_down(const struct pk_args *a) {
+    return cmd_xsteer_down(a->pos[0],a->pos[1],a->pos[2]);
+}
 static int r_s2p(const struct pk_args *a) {
     return cmd_xsteer_s2p(a->pos[0],a->pos[1],a->pos[2],a->pos[3],a->pos[4]);
 }
@@ -62,6 +65,7 @@ static const struct pk_cmd CMDS[] = {
     { "xsteer-bootstrap", "НОВЫЙ", 1, 1, "", "настройка по ссылке xsteer 2 со стандартного ввода", 0, r_bootstrap },
     { "xsteer-enroll", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "заявка и получение сертификата через xlink", 0, r_enroll },
     { "xsteer-revocations", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "получить список отзыва через xlink", 0, r_revocations },
+    { "xsteer-down", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать объект частями через xdown", 0, r_down },
     { "xsteer-s2p", "ПРОФИЛЬ ЦЕЛЬ КЛЮЧ ВЕРСИЯ НОВЫЙ", 5, 5, "", "проверить обновление и скачать пакет s2p", 0, r_s2p },
     { "xsteer-fetch", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать опубликованный объект через xdown", 0, r_fetch },
     { "xsteer-key", "", 0, 0, "", "новый ключ клиента", 0, r_key },

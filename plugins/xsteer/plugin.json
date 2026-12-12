@@ -120,6 +120,12 @@
         "usage": "ПРОФИЛЬ НОВЫЙ"
       },
       {
+        "name": "xsteer-down",
+        "prog": "bin/xsteer",
+        "help": "скачать объект частями через xdown",
+        "usage": "ПРОФИЛЬ SHA256 НОВЫЙ"
+      },
+      {
         "name": "xsteer-s2p",
         "prog": "bin/xsteer",
         "help": "проверить обновление и скачать пакет s2p",

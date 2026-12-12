@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Проверка команд плагина и Go на локальном хабе без TUN."""
 import hashlib
+import base64
+import struct
 import os
 from pathlib import Path
 import select
@@ -95,10 +97,17 @@ LosslessPort = {lossless.getsockname()[1]}
 PublicKey = {livepub}
 AllowedIPs = 10.77.0.254/32
 """)
-    blob = os.urandom(196613)
+    blob = os.urandom(2**21+17)
     Path('blob').write_bytes(blob)
     digest = run(go, 'publish', path, 'blob')
     assert digest == hashlib.sha256(blob).hexdigest()
+    run("openssl","genpkey","-algorithm","Ed25519","-out","updates.key")
+    der=sp.check_output(["openssl","pkey","-in","updates.key","-pubout","-outform","DER"])
+    pub=base64.b64encode(der[-32:]).decode()
+    data=b"XSU1\x08s2p-test"+struct.pack(">Q",42)+bytes.fromhex(digest)
+    Path("msg").write_bytes(data)
+    sig=sp.check_output(["openssl","pkeyutl","-sign","-rawin","-inkey","updates.key","-in","msg"])
+    (path / "s2p-test.update").write_bytes(data+sig)
     # В режиме с корнем нет сырых сокетов и не требуется менять firewall.
     Path('nft').write_text('#!/bin/sh\n: >called\nexit 1\n')
     Path('nft').chmod(0o700)
@@ -171,6 +180,17 @@ Endpoint = 127.0.0.1:{port}
                 part.write_bytes(blob[:7089])
                 run(*fetch, digest, out)
                 assert out.read_bytes() == blob and not part.exists()
+                new=Path(label+".new")
+                Path(str(new)+".part").write_bytes(b"xx"+blob[2:900000])
+                if tool==c:
+                    run(c,"xsteer-down",profile,digest,new)
+                    args=(c,"xsteer-s2p",profile,"s2p-test",pub)
+                    run(*args,"42",label+".old",fail=True)
+                    assert run(*args,"41",label+".s2p")=="42"
+                    assert Path(label+".s2p").read_bytes()==blob
+                else:
+                    run(go,"down",digest,"-c",profile,"-o",new,"-j","4")
+                assert new.read_bytes()==blob
                 signed = Path(label+'.signed')
                 signed.write_text(profile.read_text().replace(priv, live).replace('10.77.0.2/', '10.77.0.254/').replace(
                     '[Interface]', '[Interface]\nCertificate = '+active))

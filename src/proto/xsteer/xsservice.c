@@ -605,6 +605,21 @@ static int xd_fetch(const struct xs_conf *c, const char *digest, const char *out
     return rc;
 }
 
+int cmd_xsteer_down(const char *profile, const char *digest, const char *out) {
+    char err[256];
+    struct xs_conf c;
+    struct xs_secrets sec;
+    if (xs_conf_load(profile,XS_ROLE_SPOKE,&c,&sec,err,sizeof err)) {
+        fprintf(stderr,"%s\n",err);
+        return 1;
+    }
+    xs_conf_wipe(&sec);
+    if (!c.trust.enabled) return 1;
+    int rc=xd_fetch(&c,digest,out);
+    if (rc==-2) return cmd_xsteer_service(profile,digest,out,0);
+    return rc ? 1 : 0;
+}
+
 int cmd_xsteer_s2p(const char *profile, const char *target, const char *pin,
                    const char *current, const char *out) {
     char err[256];
@@ -725,7 +740,6 @@ int cmd_xsteer_service(const char *path, const char *digest, const char *output,
     }
     int fd = -1, rc = -1;
     if (!c.trust.enabled || (sync_list && !c.trust.chain_n) || (digest && xc_random(sec.priv, 32))) goto done;
-    if (digest && (rc=xd_fetch(&c,digest,output))!=-2) goto done;
     fd = service_connect(&c);
     if (fd < 0) goto done;
     struct xs_session *s = calloc(1, sizeof(*s));

@@ -451,6 +451,8 @@ for spec in $ISAS; do
     # Ключи официального репозитория (/usr/share/steer/keys/<роль>/) и семя (/usr/share/steer/seed)
     # кладёт конвейер выпуска, когда они есть; без ключа индекс официального репозитория не принимается.
     mkdir -p "$root/usr/lib/steer/plugins" "$root/etc/steer/plugins/repos.d"
+    cp files/usr/lib/steer/xdown-update "$root/usr/lib/steer/xdown-update"
+    chmod 0755 "$root/usr/lib/steer/xdown-update"
     _fw4_torrent=files/usr/lib/steer/fw4-torrent
     cp "$_fw4_torrent" "$root/usr/lib/steer/fw4-torrent"
     chmod 0755 "$root/usr/lib/steer/fw4-torrent"
