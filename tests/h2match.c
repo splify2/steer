@@ -133,7 +133,30 @@ static int pq_read(void *c, unsigned char *d, size_t cap, size_t *got) {
     return 0;
 }
 
+static void late_error(void) {
+    struct h2 h;
+    struct fake_io io;
+    unsigned char feed[32], out[H2_MIN_READ_CAP], cancel[4] = {0,0,0,8};
+    size_t got;
+    h2_open(&h, &io);
+    io.feed = feed;
+    io.feed_n = put_data(feed, h.sid, 4);
+    io.sent_n = sizeof(io.sent);
+    h.recv_credit = WINDOW_REFILL - 4;
+    int rc = h2_read(&h, out, sizeof out, &got);
+    check("не ушёл WINDOW_UPDATE, но данные доставлены", 1, !rc && got == 4 && !memcmp(out, "qqqq", 4));
+    io.sent_n = 0;
+    check("ошибка WINDOW_UPDATE на следующем чтении", H2_EIO, h2_read(&h, out, sizeof out, &got));
+
+    h2_open(&h, &io);
+    h2_next(&h, "example.org", "/2", NULL, NULL, H2_POST);
+    io.feed = feed;
+    io.feed_n = put_frame(feed, FR_RST_STREAM, 0, 1, cancel, 4);
+    check("сброс CANCEL ещё не отвеченного прошлого запроса", H2_ERESET, h2_read(&h, out, sizeof out, &got));
+}
+
 int main(void) {
+    late_error();
     {
         /* Окно, ушедшее в минус: сервер объявил INITIAL_WINDOW_SIZE = 1024, то есть
          * отнял 64511 байт от выданных по умолчанию 65535. */

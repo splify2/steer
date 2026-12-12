@@ -300,16 +300,20 @@ static int up_drain(struct xh_state *x) {
          * и ответ на самый старый кусок никогда не прочитался бы: его окно оставалось полным, и
          * выгрузка вставала навсегда (нового куска нет, значит нет и h2_next, который сбросил бы
          * done). */
-        if (u->h2.done && !u->h2.pend_err && h2_open_streams(&u->h2) > 0) u->h2.done = 0;
-        int more = !u->link.plain && tls13_has_record(&u->link.tls);
+        int more = u->h2.pend_err || (!u->link.plain && tls13_has_record(&u->link.tls));
         if (!more) {
             struct pollfd p = { .fd = u->link.fd, .events = POLLIN };
             more = poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
         }
         if (!more) return 0;
+        /* Даже после последнего ответа на прежней связи может прийти GOAWAY.
+         * Иначе h2_read возвращал конец потока, оставляя сокет читаемым навсегда. */
+        if (x->mode == XH_PACKET_UP && u->h2.done && !u->h2.pend_err) u->h2.done = 0;
         size_t got = 0;
         int rc = h2_read(&u->h2, sink, sizeof(sink), &got);
         if (rc) {
+            if (x->mode == XH_PACKET_UP && u->h2.goaway && !h2_open_streams(&u->h2) &&
+                (rc == TR_ECLOSED || rc == TLS13_ECLOSED || rc == TLS13_EIO)) return 0;
             if(rc==H2_ERESET && u->h2.done && !u->h2.why[0] && !u->h2.pend_err &&
                ((u->link.live & TR_LINK_WRITE_END) ||
                 (x->mode==XH_PACKET_UP && h2_open_streams(&u->h2)==0)))return 0;

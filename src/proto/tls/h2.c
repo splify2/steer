@@ -351,7 +351,7 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
         snprintf(g_reset_why, sizeof(g_reset_why), "%s", h->why);
         return H2_ERESET;
     }
-    h->pend_err = 0;                 /* конец прежнего куска к новому не переходит */
+    if (h->pend_err) return h->pend_err;
 
     /* Номер растёт на два: у клиента потоки нечётные (RFC 7540 §5.1.1), а переиспользовать
      * номер закрытого потока нельзя — сервер ответит на такое ошибкой соединения, а не
@@ -507,13 +507,16 @@ static int ctl_handle(struct h2 *h) {
             return 0;
         }
 
-        case FR_RST_STREAM:
+        case FR_RST_STREAM: {
+            unsigned before = h->open_n;
             open_end(h, h->frame_sid);
             /* Сброс ЗАКРЫТОГО потока — не наш конец. Go-сервер шлёт RST_STREAM(NO_ERROR) на
              * поток, обработчик которого уже отработал, и у packet-up он приходит по прежнему
              * куску, когда открыт следующий. Раньше такой кадр рвал всё соединение. */
-            if (!h->frame_ours) return 0;
-            return h2_reset(h, "RST_STREAM", h->ctl_n >= 4 ? get32(h->ctl) : 0);
+            uint32_t code = h->ctl_n >= 4 ? get32(h->ctl) : 0;
+            if (!h->frame_ours && (!code || before == h->open_n)) return 0;
+            return h2_reset(h, "RST_STREAM", code);
+        }
 
         case FR_GOAWAY: {
             /* Номер потока у GOAWAY всегда нулевой: это конец СОЕДИНЕНИЯ, чужим он не бывает.
@@ -769,7 +772,9 @@ deliver:
     /* Поток закончен отказом, который ждёт следующего вызова: растить его окно незачем. */
     if (h->pend_err) return 0;
     rc = window_refill(h);
-    if (rc) return rc;
+    /* Сокет мог закрыться сразу после ответа. Уже принятые DATA отдаём
+     * на тех же условиях, что и при RST_STREAM в конце записи. */
+    if (rc) H2_STOP(rc);
     /* Ноль байт — это законный результат: в записи мог приехать только PING или SETTINGS.
      * Возвращать при этом ошибку значило бы рвать рабочее соединение из-за служебного
      * кадра, а закрытие — потерять его. Вызывающий обязан отличать «нечего отдать» от

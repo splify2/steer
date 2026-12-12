@@ -559,6 +559,17 @@ static void t_packet_up_goaway(void) {
     int rcw = transport_write(&c, piece, sizeof(piece));
     check(rcw == H2_EWINDOW, "I-468: GOAWAY при неотвеченном куске — ждём ответа, связь не рвётся");
     xhttp_close(&c);
+
+    if (new_pair(&fd)) { check(0, "сокетная пара"); close(lf); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен последний кусок");
+    srv_drain();
+    srv_headers(1, 0x88, 1);
+    check(!transport_aux_drain(&c), "ответ на последний кусок прочитан");
+    srv_goaway(1);
+    check(!transport_aux_drain(&c) && c.xh.up.h2.goaway && !unread(fd),
+          "GOAWAY отдельным чтением после последнего ответа");
+    xhttp_close(&c);
     close(lf);
 }
 
