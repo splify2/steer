@@ -1,5 +1,6 @@
 """Проверка отдельными процессами: настоящие архив, rename, ссылки и state.json."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -10,13 +11,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 
 BIN = Path(sys.argv[1]).resolve()
 OLD, NEW = "1.0.0", "1.1.0"
 
 
-def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None):
+def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False, fields=None, hook=None):
     name = "demo-old" if version == OLD else "demo-new"
     manifest = {
         "schema": 1, "id": "demo", "version": version, "arch": "all",
@@ -27,22 +29,27 @@ def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, pa
         ]},
         "keep": [f"/fixture/keep-{version}"],
     }
+    if plain:
+        manifest["id"] = "plain"
+        del manifest["steer"], manifest["keep"]
     if missing_dep:
         manifest["requires"] = {"plugins": {"missing": "^1.0"}}
     if conf:
         manifest["steer"]["links"].append(
             {"path": "/fixture/conf", "target": name, "mode": "conf"})
+    if fields:
+        manifest.update(fields)
     files = {"plugin.json": json.dumps(manifest).encode(), name: (payload or version).encode()}
-    if hook_fail:
+    if hook_fail or hook:
         manifest["scripts"] = {"postinst": "postinst"}
         files["plugin.json"] = json.dumps(manifest).encode()
-        files["postinst"] = b'#!/bin/sh\n[ "$1" = --check ]\n'
+        files["postinst"] = hook or b'#!/bin/sh\n[ "$1" = --check ]\n'
     entries = "".join(f"{hashlib.sha256(b).hexdigest()} {len(b)} "
                       f"{'0755' if n == 'postinst' else '0644'} {n}\n"
                       for n, b in files.items())
     with tarfile.open(file, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
         for n, b in [("plugin.json", files["plugin.json"]),
-                     ("MANIFEST", f"s2p 1 demo {version} all\n{entries}".encode()),
+                     ("MANIFEST", f"s2p 1 {manifest['id']} {version} all\n{entries}".encode()),
                      ("MANIFEST.sig", b""), *((n, b) for n, b in files.items() if n != "plugin.json")]:
             member = tarfile.TarInfo(n)
             member.size = len(b)
@@ -243,6 +250,154 @@ def missing_dep(f):
     assert f.run("status").returncode == 0 and f.generation() == OLD
 
 
+def duplicate_group(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / "bad", "1.2.0", hook_fail=True)
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "bad")
+    assert f.generation() == OLD
+    assert r.returncode == 1 and result(r)["code"] == "plugin.duplicate_in_group", r.stdout
+
+
+def group_keep(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / "plain", NEW, plain=True)
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "plain", fault="eio:keep")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.write_failed", r.stdout
+    assert f.generation() == OLD and not (f.root / "plugins/plain").exists()
+    assert not json.loads(f.state.read_text())["plugins"]["demo"]["bad_versions"]
+
+
+def group_no_dir(f):
+    assert f.install(OLD).returncode == 0
+    (f.root / "plugins/demo").rename(f.root / "saved")
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "missing")
+    assert r.returncode == 1
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["version"] == OLD
+    assert not (f.root / "plugins/demo").exists()
+
+
+def group_restore(f):
+    assert f.install(OLD).returncode == 0
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "missing", fault="eio:restore")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.group_rollback_failed", r.stdout
+    assert (f.root / "plugins/.prev/demo/demo-old").read_text() == OLD
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["state"] == "failed"
+
+
+def unsigned_rollback(f):
+    assert f.install(OLD).returncode == 0
+    data = json.loads(f.state.read_text())
+    data["plugins"]["demo"].update(unsigned=False, auto_update=True, repo="signed")
+    f.state.write_text(json.dumps(data))
+    package(f.root / NEW, NEW, hook_fail=True)
+    assert f.install(NEW).returncode == 1 and f.generation() == OLD
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["auto_update"]
+
+
+def clock_reset(f, future=True):
+    assert f.install(OLD).returncode == 0
+    data = json.loads(f.state.read_text())
+    data["auto"] = {"last_check": "2099-01-01T00:00:00Z", "retry_s": 2**63 - 1}
+    data["plugins"]["demo"]["state"] = "pending"
+    if not future:
+        del data["auto"]["last_check"]
+    f.state.write_text(json.dumps(data))
+    r = f.run("update", "--auto", "--if-stale")
+    assert r.returncode == 0 and "next" in result(r), r.stdout
+    assert json.loads(f.state.read_text())["auto"]["retry_s"] == 3600
+
+
+def auto_save(f):
+    r = f.run("update", "--auto", fault="eio:state")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.write_failed", r.stdout
+
+
+def busy_timer(f):
+    # Только сокет, без --apply, сторожа и помощников. Менеджер уже занят,
+    # поэтому auto.next остаётся в прошлом после неудачи.
+    state_dir = f.root / "state"
+    state_dir.mkdir()
+    f.state.parent.mkdir()
+    f.state.write_text('{"plugins": {}, "auto": {"next": "2000-01-01T00:00:00Z"}}')
+    spec = f.root / "spec.yaml"
+    spec.write_text("version: 2\noutputs:\n  d: {kind: direct}\n")
+    lock = f.root / "plugins/.lock"
+    lock.parent.mkdir()
+    env = dict(f.env, STEER_PLUGIN_AUTO="1", STEER_PLUGINS_ROOT=str(lock.parent),
+               STEER_PLUGINS_ETC=str(f.state.parent))
+    log = f.root / "log"
+    with lock.open("w") as fd, log.open("w") as err:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen([BIN, "daemon", "--socket", env["STEER_SOCKET"],
+                                 "--spec", spec, "--state-dir", state_dir],
+                                cwd=f.root, stderr=err, env=env)
+        try:
+            until = time.monotonic() + 6
+            while "фоновое обновление" not in log.read_text() and time.monotonic() < until:
+                assert proc.poll() is None, log.read_text()
+                time.sleep(0.05)
+            time.sleep(1.4)
+            assert log.read_text().count("фоновое обновление") == 1, log.read_text()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def malformed_state(f, data):
+    f.state.parent.mkdir()
+    raw = json.dumps(data)
+    f.state.write_text(raw)
+    r = f.run("update", "--auto")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.file_unreadable", (r.returncode, r.stdout)
+    assert f.state.read_text() == raw
+
+
+def malformed_manifest(f, fields):
+    package(f.root / OLD, OLD, fields=fields)
+    r = f.install(OLD)
+    assert r.returncode == 1 and not result(r)["ok"], (r.returncode, r.stdout)
+    assert f.generation() is None
+
+
+def malformed_seed(f):
+    seed = f.root / "seed"
+    seed.mkdir()
+    (seed / "index.json").write_text('{"plugins":[{}]}')
+    r = f.run("migrate")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.seed_no_index", (r.returncode, r.stdout)
+
+
+def malformed_theme(f):
+    package(f.root / OLD, OLD, fields={"themes": [{"id": "test", "file": "theme.json"}]})
+    assert f.install(OLD).returncode == 0
+    (f.root / "plugins/demo/theme.json").write_text("[{}]")
+    r = f.run("status", "demo")
+    assert r.returncode == 0 and result(r)["ok"], (r.returncode, r.stdout)
+
+
+def unpack_error(f):
+    r = f.install("missing")
+    assert r.returncode == 1 and result(r)["args"].get("id") == "missing", r.stdout
+
+
+def long_ensure(f):
+    r = f.run("ensure", *(["demo"] * 15), "bad/name")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.bad_name", r.stdout
+
+
+def hook_eof(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / NEW, NEW, hook=b"""#!/bin/sh
+[ "$1" = --check ] && exit 0
+exec >/dev/null 2>&1
+: >"$STEER_PLUGIN_DIR/../../tick"
+sleep 1
+""")
+    r = f.install(NEW, "clock")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.health_failed_restored", r.stdout
+    assert "код 124" in result(r)["error"] and f.generation() == OLD
+
+
 def legacy(f):
     assert f.install(OLD).returncode == 0
     assert f.install(NEW).returncode == 0 and f.generation() == NEW
@@ -252,7 +407,16 @@ def legacy(f):
 if __name__ == "__main__":
     checks = [(fn.__name__, fn) for fn in (legacy, missing_dep, replay_error, unsafe, foreign,
                                          malformed_marker, unreadable_state, same_version,
-                                         legacy_conf, legacy_hook)]
+                                         legacy_conf, legacy_hook, duplicate_group, group_keep,
+                                         group_no_dir, group_restore, unsigned_rollback,
+                                         clock_reset, auto_save, busy_timer, malformed_seed,
+                                         malformed_theme, unpack_error, long_ensure, hook_eof)]
+    for data in ([{}], {"plugins": [{}]}, {"plugins": "lost"}, {"plugins": {"demo": []}},
+                 {"plugins": {"demo": {"bad_versions": ["1.0"]}}}, {"schema": 2, "plugins": {}}):
+        checks.append((f"state {data}", lambda f, d=data: malformed_state(f, d)))
+    for fields in ({"compat": ["1.0"]}, {"requires": {"plugins": ["missing"]}}):
+        checks.append((f"manifest {fields}", lambda f, d=fields: malformed_manifest(f, d)))
+    checks += [("retry_s", lambda f: clock_reset(f, False))]
     checks += [(f"EIO {s}", lambda f, s=s: io_error(f, s))
                for s in ("marker", "prev", "place", "link", "state", "keep")]
     checks += [(f"replay {s}", lambda f, s=s: replay_twice(f, s))

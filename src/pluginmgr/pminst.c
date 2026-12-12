@@ -114,18 +114,25 @@ static int has_str(const struct ynode *seq, const char *s) {
 
 /* ---- запуск программ ---- */
 
+static long long mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 /* Запустить argv (без shell) в каталоге dir с добавочным окружением env (NULL-конец); stdout и
  * stderr — в out (malloc, может быть NULL). Код выхода или -1. */
 static int run_prog(char *const argv[], const char *dir, char *const env[], char **out, int timeout_s) {
     int pp[2];
     if (out) *out = NULL;
+    long long deadline = timeout_s > 0 ? mono_ms() + (long long)timeout_s * 1000 : 0;
     if (pipe2(pp, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
     if (pid < 0) { close(pp[0]); close(pp[1]); return -1; }
     if (pid == 0) {
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
-        if (nul >= 0) dup2(nul, 0);
+        if (nul >= 0) { dup2(nul, 0); if (nul > 2) close(nul); }
         dup2(pp[1], 1);
         dup2(pp[1], 2);
         if (dir && chdir(dir) != 0) _exit(126);
@@ -138,27 +145,38 @@ static int run_prog(char *const argv[], const char *dir, char *const env[], char
     close(pp[1]);
     size_t cap = 4096, n = 0;
     char *b = pm_alloc(cap);
-    long deadline = timeout_s > 0 ? (long)time(NULL) + timeout_s : 0;
-    int killed = 0;
+    int eof = 0, st = 0, rc = 0;
     for (;;) {
-        struct pollfd pf = { pp[0], POLLIN, 0 };
-        int r = poll(&pf, 1, 1000);
-        if (r < 0 && errno == EINTR) continue;
-        if (r > 0) {
-            if (n + 4096 >= cap) { cap *= 2; b = pm_realloc(b, cap); }
-            ssize_t m = read(pp[0], b + n, cap - n - 1);
-            if (m < 0 && errno == EINTR) continue;
-            if (m <= 0) break;
-            n += (size_t)m;
+        /* EOF означает лишь, что скрипт закрыл вывод. До его выхода
+         * сохраняем тот же срок, в том числе при переводе часов. */
+        if (eof) {
+            pid_t w = waitpid(pid, &st, deadline ? WNOHANG : 0);
+            if (w == pid) break;
+            if (w < 0 && errno != EINTR) { close(pp[0]); free(b); return -1; }
         }
-        if (deadline && time(NULL) > deadline && !killed) { kill(-pid, SIGKILL); kill(pid, SIGKILL); killed = 1; }
+        long long left = deadline ? deadline - mono_ms() : INT_MAX;
+        if (left <= 0) { rc = 124; break; }
+        int nap = eof ? 10 : 1000;
+        struct pollfd pf = { pp[0], POLLIN, 0 };
+        int r = poll(&pf, eof ? 0 : 1, left < nap ? (int)left : nap);
+        if (!r || (r < 0 && errno == EINTR)) continue;
+        if (r < 0) { rc = -1; break; }
+        if (n + 4096 >= cap && out) { cap *= 2; b = pm_realloc(b, cap); }
+        ssize_t m = read(pp[0], b + n, cap - n - 1);
+        if (m < 0 && errno == EINTR) continue;
+        if (m < 0) { rc = -1; break; }
+        if (!m) eof = 1;
+        else if (out) n += (size_t)m;
     }
     close(pp[0]);
     b[n] = '\0';
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (out) *out = b; else free(b);
-    if (killed) return 124;
+    if (rc) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return rc;
+    }
     if (WIFEXITED(st)) return WEXITSTATUS(st);
     return 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 }
@@ -265,12 +283,8 @@ void pm_event(struct pm_ctx *x, const char *id, const char *state, const char *v
     free(buf);
 }
 
-/* Демон отвечает status с кодом 0 — спека прочитана. Нет — отказ plugin-reload не вина плагина:
- * спека была негодной и до него. */
-static int daemon_spec_ok(struct pm_ctx *x);
-
-/* Выходы видов плагина, которые сейчас подняты (по status демона). */
-struct outs { char **v; size_t n; };
+/* Имена принадлежат снимку команды. */
+struct outs { const char **v; size_t n; };
 
 static int kind_matches(const char *status_kind, const struct ynode *kinds) {
     for (size_t i = 0; i < ynode_len(kinds); i++) {
@@ -300,31 +314,41 @@ static struct ydoc *daemon_status(struct pm_ctx *x) {
     return d;
 }
 
-static int daemon_spec_ok(struct pm_ctx *x) {
-    struct ydoc *d = daemon_status(x);
-    if (!d) return 0;
-    ydoc_free(d);
-    return 1;
+static int output_up(const struct ynode *v) {
+    return yn_bool(v, "up", 0) && !yn_bool(v, "failed", 0);
 }
 
-static void outs_up(struct pm_ctx *x, const struct ynode *kinds, struct outs *o) {
-    memset(o, 0, sizeof(*o));
-    if (!ynode_len(kinds)) return;
+/* Даже предварительный plugin-reload заново применяет спеку. Между запуском
+ * помощника и проверкой сторожа нерабочий выход может выглядеть поднятым.
+ * Снимок общий для группы и для последовательных установок одной команды
+ * (например, update сначала меняет библиотеку). Весь status не храним. */
+static void status_before(struct pm_ctx *x) {
+    if (x->status_taken) return;
+    x->status_taken = 1;
     struct ydoc *d = daemon_status(x);
     if (!d) return;
+    x->spec_ok = 1;
     const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
-    for (size_t i = 0; i < ynode_len(outs); i++) {
+    for (size_t i = 0; outs && outs->kind == YN_MAP && i < ynode_len(outs); i++) {
         const struct ynode *v = ynode_val_at(outs, i);
         const char *k = yn_str(v, "kind");
-        if (!k || !kind_matches(k, kinds) || !yn_bool(v, "up", 0)) continue;
-        o->v = pm_realloc(o->v, sizeof(char *) * (o->n + 1));
-        o->v[o->n++] = pm_strdup(ynode_key_at(outs, i)->str);
+        if (!k || !output_up(v)) continue;
+        x->up = pm_realloc(x->up, sizeof(*x->up) * (x->nup + 1));
+        x->up[x->nup].name = pm_strdup(ynode_key_at(outs, i)->str);
+        x->up[x->nup++].kind = pm_strdup(k);
     }
     ydoc_free(d);
 }
 
+static void outs_up(const struct pm_ctx *x, const struct ynode *kinds, const struct ynode *old, struct outs *o) {
+    for (size_t i = 0; i < x->nup; i++) {
+        if (!kind_matches(x->up[i].kind, kinds) && !kind_matches(x->up[i].kind, old)) continue;
+        o->v = pm_realloc(o->v, sizeof(*o->v) * (o->n + 1));
+        o->v[o->n++] = x->up[i].name;
+    }
+}
+
 static void outs_free(struct outs *o) {
-    for (size_t i = 0; i < o->n; i++) free(o->v[i]);
     free(o->v);
     memset(o, 0, sizeof(*o));
 }
@@ -371,12 +395,6 @@ static int wake_drain(int fd) {
     }
 }
 
-static long long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 /* Ждать, пока выходы, бывшие up, снова up. 0 — дождались; -1 — причина в e. */
 static int wait_outs(struct pm_ctx *x, const struct outs *o, int timeout_s, struct pm_err *e) {
     if (!o->n || x->no_daemon) return 0;
@@ -390,7 +408,7 @@ static int wait_outs(struct pm_ctx *x, const struct outs *o, int timeout_s, stru
         if (d) {
             const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
             for (size_t i = 0; i < o->n && !down; i++)
-                if (!yn_bool(ynode_get(outs, o->v[i]), "up", 0)) down = o->v[i];
+                if (!output_up(ynode_get(outs, o->v[i]))) down = o->v[i];
             if (!down) { ydoc_free(d); rc = 0; break; }
         }
         long long now_ms = mono_ms();
@@ -492,6 +510,26 @@ static int pkg_add(const char *name, char **why, struct pm_err *e) {
 
 /* ---- план ---- */
 
+/* Одной записи в реестре недостаточно: файлы могли снять вручную,
+ * а pending ещё ждёт завершения установки. */
+int pm_inst_ready(const struct pm_inst *p) {
+    if (!p || !p->version || (p->state && (!strcmp(p->state, "failed") || !strcmp(p->state, "pending"))))
+        return 0;
+    char *path = pm_fmt("%s/%s/plugin.json", pm_root(), p->id);
+    struct stat st;
+    int here = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    free(path);
+    return here;
+}
+
+/* Ограничения фонового обновления действуют и на зависимости, включая добор по ABI. */
+int pm_auto_allowed(struct pm_ctx *x, const struct pm_inst *inst) {
+    if (!inst || !inst->repo || !inst->auto_update || inst->pinned || inst->unsigned_ ||
+        (inst->state && !strcmp(inst->state, "failed"))) return 0;
+    struct pm_repo *r = pm_repo_find(&x->repos, inst->repo);
+    return r && r->auto_update;
+}
+
 struct item { struct pm_cand c; };
 struct plan { struct item *v; size_t n; };
 
@@ -507,6 +545,12 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
                    struct pm_repo *prefer, const char *variant, const struct stk *up, int is_root,
                    const struct pm_opts *o, struct pm_repos *seedrs, struct pm_err *e);
 
+int pm_deps_check(const struct ynode *deps, struct pm_err *e) {
+    if (!deps || deps->kind == YN_MAP) return 0;
+    const char *why = "поле requires.plugins должно быть объектом";
+    return pm_errc(e, "plugin.json_invalid", PMA("why", why), "%s", why);
+}
+
 static int resolve_in(struct pm_ctx *x, struct plan *p, struct pm_repo *r, const char *id, const char *range,
                       const char *exact, const char *variant, const struct stk *up, const struct pm_opts *o,
                       struct pm_repos *seedrs, struct pm_err *e) {
@@ -520,10 +564,15 @@ static int resolve_in(struct pm_ctx *x, struct plan *p, struct pm_repo *r, const
             if (!first.msg[0]) first = se;
             break;
         }
+        /* После отказа зависимостей перебор идёт вниз. Ни сам плагин, ни
+         * стоящую библиотеку команда update понижать не должна. */
+        const struct pm_inst *inst = pm_state_find(&x->st, id);
+        if (o->update && inst && inst->version && pm_ver_cmp(c.version, inst->version) < 0) break;
         size_t save = p->n;
         struct stk me = { c.id, up };
         const struct ynode *deps = ynode_get(ynode_get(c.ver, "requires"), "plugins");
-        int ok = 1;
+        int ok = pm_deps_check(deps, &se) == 0;
+        if (!ok && !first.msg[0]) first = se;
         for (size_t i = 0; i < ynode_len(deps) && ok; i++) {
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);
@@ -574,9 +623,10 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
         return 0;
     }
     struct pm_inst *inst = pm_state_find(&x->st, id);
-    if (!is_root && inst && inst->version && (!range || pm_range_match(range, inst->version) > 0) &&
-        (!inst->state || strcmp(inst->state, "failed")))
+    if (!is_root && pm_inst_ready(inst) && (!range || pm_range_match(range, inst->version) > 0))
         return 0;
+    if (o->auto_ && !pm_auto_allowed(x, inst))
+        return pm_errc(e, "plugin.no_suitable_version", PMA("id", id), "автообновление %s недоступно", id);
     struct pm_repos *rs = o->seed_only ? seedrs : &x->repos;
     /* Обновление — только из репозитория, из которого плагин поставлен (index.md). */
     if (!o->seed_only && inst && inst->repo) {
@@ -903,7 +953,7 @@ static int unpack_verified(const char *archive, const char *stage, const char *i
     free(sd);
     struct uv u = {0};
     u.stage = stage;
-    u.id = id ? id : "из файла";
+    u.id = id ? id : archive;
     u.ks = ks;
     u.unsigned_ok = unsigned_ok;
     u.e = e;
@@ -912,20 +962,20 @@ static int unpack_verified(const char *archive, const char *stage, const char *i
     char why[512] = "";
     int rc = untar_gz_file(archive, stage, &uo, why, sizeof(why));
     if (rc != 0) {
-        if (!e->msg[0]) pm_errc(e, "plugin.unpack_failed", PMA("id", id, "why", why), "архив %s не распаковался: %s", id, why);
+        if (!e->msg[0]) pm_errc(e, "plugin.unpack_failed", PMA("id", u.id, "why", why), "архив %s не распаковался: %s", u.id, why);
         uv_free(&u);
         pm_rmrf(stage);
         return -1;
     }
-    if (u.count < 3) { pm_errc(e, "plugin.archive_incomplete", PMA("id", id), "архив %s: нет plugin.json, MANIFEST и MANIFEST.sig", id); goto bad; }
+    if (u.count < 3) { pm_errc(e, "plugin.archive_incomplete", PMA("id", u.id), "архив %s: нет plugin.json, MANIFEST и MANIFEST.sig", u.id); goto bad; }
     for (size_t i = 0; i < u.nm; i++)
-        if (!u.m[i].seen) { pm_errc(e, "plugin.archive_file_missing", PMA("id", id, "path", u.m[i].path), "в архиве %s нет файла %s из MANIFEST — подмена", id, u.m[i].path); goto bad; }
+        if (!u.m[i].seen) { pm_errc(e, "plugin.archive_file_missing", PMA("id", u.id, "path", u.m[i].path), "в архиве %s нет файла %s из MANIFEST — подмена", u.id, u.m[i].path); goto bad; }
     for (size_t i = 0; i < u.ndirs; i++) {
         size_t dl = strlen(u.dirs[i]);
         int used = 0;
         for (size_t j = 0; j < u.nm && !used; j++)
             if (!strncmp(u.m[j].path, u.dirs[i], dl) && u.m[j].path[dl] == '/') used = 1;
-        if (!used) { pm_errc(e, "plugin.extra_dir", PMA("id", id, "path", u.dirs[i]), "в архиве %s лишний каталог %s", id, u.dirs[i]); goto bad; }
+        if (!used) { pm_errc(e, "plugin.extra_dir", PMA("id", u.id, "path", u.dirs[i]), "в архиве %s лишний каталог %s", u.id, u.dirs[i]); goto bad; }
     }
     if (id && strcmp(u.hdr_id, id)) { pm_errc(e, "plugin.archive_name", PMA("got", u.hdr_id, "want", id), "архив назван %s, а ждали %s — подмена", u.hdr_id, id); goto bad; }
     *is_unsigned = u.is_unsigned;
@@ -1493,18 +1543,20 @@ int pm_links_repair(struct pm_ctx *x, const char *id, struct pm_err *e) {
 
 static char *s_or_null(const char *s) { return s ? pm_strdup(s) : NULL; }
 
-struct snap { char *repo, *version, *arch, *variant, *state, *why, *from, *installed_at; int unsigned_; int had; };
+struct snap { char *repo, *version, *arch, *variant, *state, *why, *from, *installed_at; int unsigned_, auto_update, had; };
 
 static void snap_take(struct snap *s, const struct pm_inst *p) {
     memset(s, 0, sizeof(*s));
     if (!p) return;
     s->had = 1;
+    s->auto_update = p->auto_update;
     s->repo = s_or_null(p->repo); s->version = s_or_null(p->version); s->arch = s_or_null(p->arch);
     s->variant = s_or_null(p->variant); s->state = s_or_null(p->state); s->why = s_or_null(p->why);
     s->from = s_or_null(p->from); s->installed_at = s_or_null(p->installed_at); s->unsigned_ = p->unsigned_;
 }
 
 static void snap_put(const struct snap *s, struct pm_inst *p) {
+    p->auto_update = s->auto_update;
     pm_inst_set(&p->repo, s->repo); pm_inst_set(&p->version, s->version); pm_inst_set(&p->arch, s->arch);
     pm_inst_set(&p->variant, s->variant); pm_inst_set(&p->state, s->state); pm_inst_set(&p->why, s->why);
     pm_inst_set(&p->from, s->from); pm_inst_set(&p->installed_at, s->installed_at); p->unsigned_ = s->unsigned_;
@@ -1788,29 +1840,55 @@ static void undo_clear(struct pm_ctx *x) {
 }
 
 /* Откат одной установки: файлы из .prev, состояние из снимка (нет прежнего — запись убирается). */
-static void undo_apply(struct pm_ctx *x, struct undo *u, const char *why) {
+static int undo_apply(struct pm_ctx *x, struct undo *u, const char *why, int unhealthy) {
     struct ydoc *nm = pm_manifest(u->id);
-    pm_rmrf(u->dir);
+    int failed = pm_rmrf(u->dir) != 0;
     int restored = 0;
-    if (u->had_dir && rename(u->prev, u->dir) == 0) restored = 1;
+    if (u->had_dir && !failed) {
+        if (rename(u->prev, u->dir) == 0) restored = 1;
+        else failed = 1;
+    }
     {
         /* Ссылки (steer.links) — к восстановленной версии. */
         struct ydoc *rd = restored ? pm_manifest(u->id) : NULL;
         struct pm_err le = {0};
-        links_apply(u->id, rd ? ydoc_root(rd) : NULL, nm ? ydoc_root(nm) : NULL, 0, &le);
+        if (links_apply(u->id, rd ? ydoc_root(rd) : NULL, nm ? ydoc_root(nm) : NULL, 0, &le) != 0) failed = 1;
         if (rd) ydoc_free(rd);
         if (nm) ydoc_free(nm);
     }
     struct pm_inst *inst = pm_state_find(&x->st, u->id);
     char *bad_why = restored ? pm_fmt("%s — возвращена %s", why, u->old_ver ? u->old_ver : "прежняя") : pm_strdup(why);
-    if (restored && inst) {
+    if (u->old.had && inst) {
         snap_put(&u->old, inst);
-        pm_bad_set(inst, u->mver, bad_why);
+        if (failed) {
+            pm_inst_set(&inst->state, "failed");
+            pm_inst_set(&inst->why, "не удалось восстановить файлы при откате группы");
+        }
+        if (unhealthy) pm_bad_set(inst, u->mver, bad_why);
     } else if (inst) {
         pm_state_del(&x->st, u->id);
     }
-    pm_event(x, u->id, restored ? "rolled-back" : "failed", restored ? u->old_ver : u->mver, u->mver, bad_why);
+    pm_event(x, u->id, restored && !failed ? "rolled-back" : "failed", restored ? u->old_ver : u->mver, u->mver, bad_why);
     free(bad_why);
+    return failed ? -1 : 0;
+}
+
+static int group_rollback_failed(struct pm_ctx *x, struct pm_err *e) {
+    x->install_degraded = 1;
+    return pm_errc(e, "plugin.group_rollback_failed", PMA("path", pm_root()),
+                   "откат группы не завершён — проверьте состояние плагинов и .prev в %s", pm_root());
+}
+
+static int undo_group(struct pm_ctx *x, const char *why, size_t unhealthy, struct pm_err *e) {
+    struct undo *u = x->undo;
+    int failed = 0;
+    for (size_t i = x->nundo; i-- > 0;)
+        if (undo_apply(x, &u[i], why, i == unhealthy) != 0) failed = 1;
+    struct pm_err se = {0};
+    if (pm_state_save(&x->st, &se) != 0) failed = 1;
+    if (pm_keepd_write(x) != 0) failed = 1;
+    if (pm_daemon_reload(x, &se) != 0) pm_progress(x, "%s", se.msg);
+    return failed ? group_rollback_failed(x, e) : 0;
 }
 
 /* Одна проверка здоровья на всю группу. 0 — здорова (прежние каталоги убраны); -1 — всё откатано, причина в e. */
@@ -1819,6 +1897,10 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
     size_t n = x->nundo;
     struct pm_err he = {0};
     int healthy = 1;
+    /* Отказ общего reload не указывает, какой плагин виноват. Если записать его всем
+     * участникам migrate, update уже не попробует ни одного из них по отдельности.
+     * У ожидания выходов известен владелец, у одиночной установки — единственный кандидат. */
+    size_t unhealthy = n == 1 ? 0 : n;
     int active = 0;
     for (size_t i = 0; i < n; i++) if (!u[i].was_disabled) active = 1;
     if (active && !x->no_daemon) {
@@ -1833,19 +1915,17 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
             free(gids);
         }
         for (size_t i = 0; healthy && i < n; i++)
-            if (!u[i].was_disabled && wait_outs(x, &u[i].before, u[i].timeout_s, &he) != 0) healthy = 0;
+            if (!u[i].was_disabled && wait_outs(x, &u[i].before, u[i].timeout_s, &he) != 0) {
+                healthy = 0;
+                unhealthy = i;
+            }
     }
-    struct pm_err se = {0};
     if (healthy) {
         for (size_t i = 0; i < n; i++) pm_rmrf(u[i].prev);
         return 0;
     }
     pm_progress(x, "откат группы (%zu): %s", n, he.msg);
-    for (size_t i = n; i-- > 0;) undo_apply(x, &u[i], he.msg);
-    pm_state_save(&x->st, &se);
-    pm_keepd_write(x);
-    struct pm_err re = {0};
-    pm_daemon_reload(x, &re);
+    if (undo_group(x, he.msg, unhealthy, e) != 0) return -1;
     pm_errc(e, "plugin.group_health_failed", PMA("why", he.msg), "группа плагинов не прошла проверку здоровья: %s — возвращены прежние версии", he.msg);
     return -1;
 }
@@ -2123,6 +2203,8 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
             goto out_stage;
         }
     }
+    const struct ynode *deps = ynode_get(ynode_get(m, "requires"), "plugins");
+    if (pm_deps_check(deps, e) != 0) goto out_stage;
     if (s->c) {
         static const char *same[] = { "compat", "requires", "conflicts", NULL };
         for (int i = 0; same[i]; i++)
@@ -2134,15 +2216,21 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         char cb[512];
         const char *cw = pm_compat_why(&x->tg, ynode_get(m, "compat"), cb, sizeof(cb));
         if (cw) { pm_compat_err(e, id, mver, cw); goto out_stage; }
-        const struct ynode *deps = ynode_get(ynode_get(m, "requires"), "plugins");
         for (size_t i = 0; i < ynode_len(deps); i++) {
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);
             struct pm_inst *d = pm_state_find(&x->st, did);
-            if (!d || !d->version || (yn_is_str(dr) && pm_range_match(dr->str, d->version) <= 0)) {
+            if (!pm_inst_ready(d) || (yn_is_str(dr) && pm_range_match(dr->str, d->version) <= 0)) {
                 pm_errc(e, "plugin.needs_plugin", PMA("id", id, "dep", did, "range", yn_is_str(dr) ? dr->str : ""), "%s требует плагин %s %s — поставьте его", id, did, yn_is_str(dr) ? dr->str : "");
                 goto out_stage;
             }
+        }
+    }
+    /* Второй архив того же плагина затёр бы исходный .prev до конца группы. */
+    for (size_t i = 0; i < x->nundo; i++) {
+        if (!strcmp(((struct undo *)x->undo)[i].id, id)) {
+            pm_errc(e, "plugin.duplicate_in_group", PMA("id", id), "плагин %s повторён в группе установки", id);
+            goto out_stage;
         }
     }
     if (manifest_checks(x, id, m, official, repo, e) != 0) goto out_stage;
@@ -2167,6 +2255,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         }
         marker = path;
     }
+    status_before(x);
     if (system_deps(x, id, m, &sys, &nsys, e) != 0) goto out_stage;
     if (run_script(id, stage, m, "postinst", "--check", e) != 0) goto out_stage;
     if (abi_check(x, id, mver, m, stage, res, e) != 0) goto out_stage;
@@ -2179,10 +2268,9 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     {
         /* Выходы видов прежней и новой версии, поднятые до обновления. */
         const struct ynode *k = ynode_get(ynode_get(m, "steer"), "kinds");
-        if (!ynode_len(k) && oldman) k = ynode_get(ynode_get(ydoc_root(oldman), "steer"), "kinds");
-        outs_up(x, k, &before);
+        const struct ynode *ok = oldman ? ynode_get(ynode_get(ydoc_root(oldman), "steer"), "kinds") : NULL;
+        outs_up(x, k, ok, &before);
     }
-    int spec_ok = x->no_daemon ? 1 : daemon_spec_ok(x);
     /* Что говорило ядро о перечитывании плагинов ДО установки: прежняя ошибка — не вина этого плагина. */
     if (!x->defer) x->before_bad = !x->no_daemon && pm_daemon_reload(x, &x->before_err) != 0;
     if (oldman) {
@@ -2196,9 +2284,10 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     }
     if (rename(stage, dir) != 0) {
         pm_errc(e, "plugin.place_failed", PMA("id", id, "why", strerror(errno)), "не поставить %s на место: %s", id, strerror(errno));
-        if (had_dir && rename(prev, dir) != 0 && marker) {
+        if (had_dir && rename(prev, dir) != 0) {
             x->install_degraded = 1;
-            install_degraded(e, marker);
+            if (marker) install_degraded(e, marker);
+            else group_rollback_failed(x, e);
         }
         goto out_stage;
     }
@@ -2244,7 +2333,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     if (healthy) {
         save_failed = pm_state_save(&x->st, &he) != 0;
         if (save_failed) healthy = 0;
-        else if (pm_keepd_write(x) != 0 && marker) {
+        else if (pm_keepd_write(x) != 0) {
             pm_errc(&he, "plugin.write_failed", PMA("path", pm_keepd()),
                     "не записать данные платформы или %s", pm_keepd());
             save_failed = 1;
@@ -2267,7 +2356,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         pm_progress(x, "проверка здоровья %s", id);
         if (pm_daemon_reload(x, &he) != 0) {
             char *self[] = { (char *)id };
-            if (!spec_ok) pm_progress(x, "спека не читалась и до установки — %s", he.msg);
+            if (!x->spec_ok) pm_progress(x, "спека не читалась и до установки — %s", he.msg);
             else if (x->before_bad && !strcmp(x->before_err.msg, he.msg)) pm_progress(x, "перечитывание плагинов не удавалось и до установки — %s", he.msg);
             else if (!abi_blame_others(x, self, 1, he.msg)) healthy = 0;
         }
@@ -2321,7 +2410,9 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
                 if (pm_state_save(&x->st, &se) != 0) rollback_bad = 1;
             }
         }
-        if (rollback_bad && marker) {
+        if (rollback_bad && !marker) {
+            group_rollback_failed(x, e);
+        } else if (rollback_bad) {
             x->install_degraded = 1;
             install_degraded(e, marker);
         } else {
@@ -2372,13 +2463,18 @@ out:
 
 /* ---- установка по запросу ---- */
 
-static int space_check(struct pm_ctx *x, const struct plan *p, struct pm_err *e) {
+/* Уже стоит ровно эта версия и вариант, повторной установки по ABI не требуется. */
+static int plan_skip(struct pm_ctx *x, const struct pm_cand *c, char *const *force, size_t nforce) {
+    struct pm_inst *inst = pm_state_find(&x->st, c->id);
+    return inst && inst->version && !strcmp(inst->version, c->version) &&
+           (!inst->variant || !strcmp(inst->variant, c->variant)) &&
+           !id_in(force, nforce, c->id) && pm_inst_ready(inst);
+}
+
+static int space_check(struct pm_ctx *x, const struct plan *p, const struct pm_opts *o, struct pm_err *e) {
     unsigned long long need = 0, need_tmp = 0;
     for (size_t i = 0; i < p->n; i++) {
-        const struct pm_inst *have = pm_state_find(&x->st, p->v[i].c.id);
-        if (have && have->version && !strcmp(have->version, p->v[i].c.version) &&
-            (!have->variant || !strcmp(have->variant, p->v[i].c.variant)))
-            continue;
+        if (plan_skip(x, &p->v[i].c, o->reinstall, o->nreinstall)) continue;
         long in = yn_long(p->v[i].c.asset, "installed", 0), sz = yn_long(p->v[i].c.asset, "size", 0);
         need += in > 0 ? (unsigned long long)in : 0;
         if (!p->v[i].c.repo->seed) need_tmp += sz > 0 ? (unsigned long long)sz : 0;
@@ -2413,10 +2509,9 @@ static int group_end(struct pm_ctx *x, int rc, struct pm_result *res, struct pm_
     x->defer = 0;
     struct undo *u = x->undo;
     if (rc != 0) {
-        /* Одна из группы не встала: откат всех, что уже стоят. */
-        struct pm_err se = {0};
-        for (size_t i = x->nundo; i-- > 0;) undo_apply(x, &u[i], e->msg);
-        if (x->nundo) { pm_state_save(&x->st, &se); pm_keepd_write(x); pm_daemon_reload(x, &se); }
+        /* Сама установка не дошла до общей проверки. За отказ соседа (например,
+         * в семени нет его архива) уже поставленные версии в bad_versions не попадают. */
+        if (x->nundo) undo_group(x, e->msg, x->nundo, e);
         pm_result_free(res);
         memset(res, 0, sizeof(*res));
     } else if (x->nundo) {
@@ -2439,6 +2534,7 @@ static int group_end(struct pm_ctx *x, int rc, struct pm_result *res, struct pm_
 static void group_begin(struct pm_ctx *x) {
     if (x->defer) return;
     x->defer = 1;
+    status_before(x);
     x->before_bad = !x->no_daemon && pm_daemon_reload(x, &x->before_err) != 0;
 }
 
@@ -2522,17 +2618,6 @@ static int abi_extend_plan(struct pm_ctx *x, struct plan *p, size_t at, const ch
     return rc ? -1 : 0;
 }
 
-/* Уже стоит ровно эта версия и вариант — нечего делать (кроме тех, что ставятся заново: несовместимы по ABI). */
-static int plan_skip(struct pm_ctx *x, const struct pm_cand *c, char *const *force, size_t nforce) {
-    struct pm_inst *inst = pm_state_find(&x->st, c->id);
-    char *cd = pm_path(pm_root(), c->id);
-    int here = pm_is_dir(cd);
-    free(cd);
-    return inst && inst->version && !strcmp(inst->version, c->version) && here &&
-           (!inst->variant || !strcmp(inst->variant, c->variant)) && (!inst->state || strcmp(inst->state, "failed")) &&
-           !id_in(force, nforce, c->id);
-}
-
 int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const struct pm_opts *o,
                struct pm_result *res, struct pm_err *e) {
     memset(res, 0, sizeof(*res));
@@ -2554,12 +2639,12 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
     if (o->group) group_begin(x);
     const char *variant = "full";
     int rc = plan_build(x, &p, req, nreq, "full", o, &seedrs, e);
-    if (rc == 0 && space_check(x, &p, e) != 0) {
+    if (rc == 0 && space_check(x, &p, o, e) != 0) {
         /* На полный вариант нет места: облегчённый, если он есть и помещается (manifest.md). */
         struct pm_err le = {0};
         struct plan lp = {0};
         char *full_why = pm_strdup(e->msg);
-        if (plan_build(x, &lp, req, nreq, "lite", o, &seedrs, &le) == 0 && space_check(x, &lp, &le) == 0) {
+        if (plan_build(x, &lp, req, nreq, "lite", o, &seedrs, &le) == 0 && space_check(x, &lp, o, &le) == 0) {
             free(p.v);
             p = lp;
             variant = "lite";
@@ -2591,7 +2676,7 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
         int lite = strcmp(c->variant, "full") != 0;
         struct src s = { c, NULL, 0, lite ? reason : NULL };
         if (install_one(x, &s, c->id, res, e) == 0) continue;
-        if (x->nabi_more) {
+        if (x->nabi_more && !x->install_degraded) {
             /* Библиотека несовместима со стоящими зависимыми: они — в ту же установку, всё — одной группой
              * (одна проверка здоровья, откат вместе), библиотека — ещё раз. Второй раз так не расширяется. */
             x->abi_extend = 0;
@@ -2602,7 +2687,8 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
             }
         }
         res->failed = pm_realloc(res->failed, sizeof(char *) * (res->nfailed + 1));
-        res->failed[res->nfailed++] = pm_strdup(c->id);
+        /* abi_extend_plan мог переместить p.v даже при отказе. */
+        res->failed[res->nfailed++] = pm_strdup(p.v[i].c.id);
         rc = -1;
         break;
     }
@@ -2738,7 +2824,7 @@ int pm_set_enabled(struct pm_ctx *x, const char *id, int on, struct pm_err *e) {
         }
         ydoc_free(man);
     }
-    int spec_ok = x->no_daemon ? 1 : daemon_spec_ok(x);
+    if (on) status_before(x);
     pm_inst_set(&inst->state, on ? "enabled" : "disabled");
     pm_inst_set(&inst->why, NULL);
     struct pm_err se = {0};
@@ -2746,7 +2832,7 @@ int pm_set_enabled(struct pm_ctx *x, const char *id, int on, struct pm_err *e) {
     platform_write(x);
     struct pm_err re = {0};
     if (pm_daemon_reload(x, &re) != 0) {
-        if (on && spec_ok) {
+        if (on && x->spec_ok) {
             inst = pm_state_find(&x->st, id);
             pm_inst_set(&inst->state, "failed");
             pm_inst_set(&inst->why, re.msg);
