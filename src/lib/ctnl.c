@@ -125,11 +125,10 @@ static int ctnl_delete(int fd, uint8_t family, uint32_t seq, const struct nlattr
     if (ctnl_copy_attr(&b, tuple) || ctnl_copy_attr(&b, id) || ctnl_copy_attr(&b, zone))
         return 0;
     nh->nlmsg_len = (uint32_t)(b.p - b.base);
-    struct sockaddr_nl k = { .nl_family = AF_NETLINK };
-    if (sendto(fd, req, nh->nlmsg_len, 0, (struct sockaddr *)&k, sizeof(k)) < 0) return 0;
+    if (nl_send_kernel(fd, req, nh->nlmsg_len) < 0) return 0;
     _Alignas(8) uint8_t ack[512];
     for (;;) {
-        ssize_t n = recv(fd, ack, sizeof(ack), 0);
+        ssize_t n = nl_recv_packet(fd, ack, sizeof(ack));
         if (n <= 0) return 0;
         int len = (int)n;
         for (struct nlmsghdr *h = (struct nlmsghdr *)ack; len > 0 && NLMSG_OK(h, (unsigned)len);
@@ -168,18 +167,17 @@ int ctnl_dump(int dfd, uint8_t family, int filter, uint32_t val, uint32_t mask,
         nlbuf_put_be32(&b, CTA_MARK_MASK, mask);
     }
     nh->nlmsg_len = (uint32_t)(b.p - b.base);
-    struct sockaddr_nl k = { .nl_family = AF_NETLINK };
-    if (sendto(dfd, req, nh->nlmsg_len, 0, (struct sockaddr *)&k, sizeof(k)) < 0) return -1;
+    if (nl_send_kernel(dfd, req, nh->nlmsg_len) < 0) return -1;
 
     for (;;) {
-        /* MSG_TRUNC: recv возвращает настоящую длину части. Больше буфера — значит часть
-         * обрезана, и разбирать её остаток нельзя; при CTNL_RCVBUF этого не бывает. */
-        ssize_t n = recv(dfd, buf, CTNL_RCVBUF, MSG_TRUNC);
-        if (n <= 0 || n > CTNL_RCVBUF) return -1;
+        ssize_t n = nl_recv_packet(dfd, buf, CTNL_RCVBUF);
+        if (n <= 0) return -1;
         int len = (int)n;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; len > 0 && NLMSG_OK(h, (unsigned)len);
              h = NLMSG_NEXT(h, len)) {
             if (h->nlmsg_seq != dseq) continue;
+            /* Обработчик мог уже снять записи. Повторять такой обход нельзя. */
+            if (h->nlmsg_flags & NLM_F_DUMP_INTR) return -1;
             /* Оборванный дамп (DONE с кодом) — не «записей больше нет»: снятие записей выхода
              * сочло бы недочитанные снятыми. */
             if (h->nlmsg_type == NLMSG_DONE) return nl_done_errno(h) ? -1 : 0;

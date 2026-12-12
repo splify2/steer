@@ -619,9 +619,9 @@ $(BUILD)/nftdump-tool: tests/nftdump-tool.c src/lib/nftdump.c src/lib/nftdump.h
 
 # Конец дампа netlink у читателей ядра steer (nftdump, nftvmap, rtnl, ctnl) — на подставном ядре:
 # sendto и recv подменяются ключами компоновщика, исходники собираются как есть (шапка стенда).
-$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nlbuf.h
+$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c src/lib/nlbuf.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=sendto -Wl,--wrap=recv -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c
+	$(CC) $(CFLAGS) -Wl,--wrap=sendto -Wl,--wrap=sendmsg -Wl,--wrap=recv -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c
 
 # Зависимость выхода от чужого firewall: fw_check судит о конфигурации по тексту дампа
 # nft, и проверить эвристику можно только примерами. Стенд включает исходник движка и
