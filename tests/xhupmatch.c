@@ -110,6 +110,7 @@ static void conn_init(struct transport *c, enum xhttp_mode xh, int fd) {
     c->link.fd = -1;
     c->fr = &tr_xhttp;
     c->xh.mode = xh;
+    c->xh.zombie_fd = -1;
     c->xh.up.link.fd = fd;
     c->xh.up.link.plain = 1;
     snprintf(c->xh.authority, sizeof(c->xh.authority), "stand.example");
@@ -390,6 +391,39 @@ static void t_packet_up_window_over_seq(void) {
 /* Вторая связь под наблюдение цикла: ответ на кусок не будит цикл по событию основного сокета, а клиент,
  * которому отказано в окне, молчит до своего таймера — выгрузка packet-up шла «окно, пауза» (5-7 Мбит/с
  * при 150 у stream-up). Транспорт называет дескриптор связи выгрузки (aux_fd) и сам сливает её (aux_drain). */
+static void t_aux_errors(void) {
+    int fd;
+    struct transport c;
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен первый кусок");
+    srv_drain();
+    srv_headers(1, 0x8c, 1);
+    check(transport_room(&c) > 0 && transport_write(&c, piece, sizeof piece) == H2_ESTATUS &&
+          c.xh.seq == 1, "packet-up: отказ при расчёте места не пропал");
+    close(fd);
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_STREAM_UP, fd);
+    check(!up_request(&c, -1, NULL, 0), "открыта выгрузка");
+    srv_drain();
+    c.xh.up.h2.send_win_conn = 0;
+    srv_headers(1, 0x8c, 1);
+    check(transport_write(&c, piece, sizeof piece) == H2_ESTATUS,
+          "stream-up: закрытое окно не скрывает отказ сервера");
+    close(fd);
+
+    int saved = dup(0);
+    if (new_pair(&fd) || dup2(fd, 0) != 0) { check(0, "дескриптор 0"); return; }
+    if (fd != 0) close(fd);
+    conn_init(&c, XH_PACKET_UP, 0);
+    xhttp_live(&c);
+    check(!transport_write(&c, piece, sizeof piece) && transport_aux_fd(&c) == 0 &&
+          c.xh.up.link.live, "слежка за выгрузкой на дескрипторе 0");
+    xhttp_close(&c);
+    check(fcntl(0, F_GETFD) < 0 && errno == EBADF, "дескриптор 0 выгрузки закрыт");
+    if (saved >= 0) { check(dup2(saved, 0) == 0, "восстановлен stdin"); close(saved); }
+}
+
 static void t_aux(void) {
     int fd;
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
@@ -501,7 +535,7 @@ static void t_packet_up_goaway(void) {
     for (int i = 0; i < nfill; i++) close(fill[i]);
     check(transport_aux_fd(&c) == c.xh.up.link.fd, "aux_fd называет новую связь");
     transport_aux_fd(&c);                                    /* второй обход цикла: прежняя связь закрыта */
-    check(c.xh.zombie_fd == 0, "прежняя связь закрыта не позже второго обхода цикла");
+    check(fcntl(oldfd, F_GETFD) < 0 && errno == EBADF, "прежняя связь закрыта не позже второго обхода цикла");
     transport_aux_fd(&c);                                    /* второй обход цикла: старая связь закрыта */
     struct pollfd pf = { .fd = lf, .events = POLLIN };
     int accepted = poll(&pf, 1, 1000) > 0;
@@ -583,6 +617,7 @@ static int capture(int issue_profile) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
+    t_aux_errors();
     t_session();
     t_authority_bounds();
     t_live_before_first_request();

@@ -210,6 +210,8 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
         t->enc = NULL;
     } else {
         memset(t, 0, sizeof(*t));
+        /* Отказ ALPN может вызвать close ещё до xhttp_open. */
+        if (fr == &tr_xhttp) t->xh.up.link.fd = t->xh.zombie_fd = -1;
     }
     t->fr = fr;
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);
