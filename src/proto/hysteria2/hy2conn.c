@@ -1439,6 +1439,7 @@ static void teardown(struct hq *h, const char *why) {
     h->state = S_IDLE;
     h->dead = 0;
     h->timer_due_ms = 0;
+    h->dg_seen = 0;
     set_err(h, "%s", why);
     for (struct hy2_flow *f = h->fl, *nx; f; f = nx) {
         nx = f->nx;
@@ -1474,7 +1475,9 @@ static void expire(struct hq *h, uint64_t now) {
             if (f->opening && f->deadline_ms <= now) flow_fail(f, HY2E_TIMEOUT, NULL, 1);
         }
     }
-    if (h->state == S_AUTH && now - h->state_at_ms > AUTH_S * 1000u && h->qc && !h->dead) {
+    /* Без кэша часов стека обработчик мог уже перейти в следующую миллисекунду. */
+    if (h->state == S_AUTH && now >= h->state_at_ms && now - h->state_at_ms > AUTH_S * 1000u &&
+        h->qc && !h->dead) {
         char why[160];
         snprintf(why, sizeof why, "узел не ответил на авторизацию за %d с", AUTH_S);
         dead_mark(h, QC_CLOSE_HANDSHAKE, why);
@@ -1563,7 +1566,7 @@ void hy2c_loop_poll(int ready) {
         h->dead_reason = 0;
     }
     expire(h, now);
-    if (h->qc && h->state == S_UP && now - h->status_at_ms >= STATUS_MS) {
+    if (h->qc && h->state == S_UP && now >= h->status_at_ms && now - h->status_at_ms >= STATUS_MS) {
         if (h->nworkers > 1 && h->cap_bps) {
             /* Доля QUIC задана в байт/с, hy2_worker_busy принимает бит/с. */
             rebalance(h, hy2_worker_busy(h->tx_bytes - h->tx_prev, now - h->status_at_ms, h->cur_bps * 8));
@@ -1648,7 +1651,8 @@ int hy2c_alive(void) {
     for (unsigned i = 0; i < g_hq.n && !alive; i++) {
         struct hq *h = g_hq.v[i];
         uint64_t rx = __atomic_load_n(&h->rx_at_ms, __ATOMIC_RELAXED);
-        alive = h->st.up && rx && now - rx <= within_ms;
+        /* Рабочий мог принять пакет после того, как сторож снял время. */
+        alive = h->st.up && rx && (now <= rx || now - rx <= within_ms);
     }
     pthread_mutex_unlock(&g_mu);
     return alive;

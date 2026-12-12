@@ -23,7 +23,11 @@ void qc_free(struct qc *q) { (void)q; }
 void qc_tls_free(struct qc_tls *t) { (void)t; }
 void qc_close(struct qc *q, uint64_t err) { (void)q; (void)err; }
 int qc_run(struct qc *q, int ms) { (void)q; (void)ms; return ++runs == 1 ? QC_ESOCK : QC_ECLOSED; }
-int qc_on_readable(struct qc *q) { (void)q; return 0; }
+int qc_on_readable(struct qc *q) {
+    struct hq *h = (struct hq *)q;
+    if (h->state == S_HS) { clock_ms++; on_handshake(h); }
+    return 0;
+}
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
 void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); }
 int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; (void)rate; return 0; }
@@ -63,6 +67,27 @@ static void test_auth(void) {
     check("исчерпан буфер ответа, ждать дальше незачем", 1, h.dead);
     hy2_probe(&node, 3, why, sizeof why, NULL);
     check("ошибка epoll завершает пробу без повторов", 1, runs);
+
+    H = &h;
+    h = (struct hq){ .state = S_HS, .qc = (struct qc *)&h };
+    clock_ms = 100;
+    hy2c_loop_poll(1);
+    check("смена миллисекунды в обработчике не означает таймаут", 1,
+          h.state == S_AUTH && !h.dead);
+    clock_ms += AUTH_S * 1000 + 1;
+    hy2c_loop_poll(0);
+    check("настоящий таймаут авторизации срабатывает", 1, h.dead);
+    h.st.up = 1;
+    h.rx_at_ms = mono_ms() + 100;
+    g_hq.v = &H;
+    g_hq.n = 1;
+    check("свежий пакет после снятия часов сторожем", 1, hy2c_alive());
+    g_hq.n = 0;
+    g_hq.v = NULL;
+    h.dg_seen = 100;
+    teardown(&h, "проверка");
+    check("новый QUIC начинает счёт потерь заново", 0, h.dg_seen);
+    H = NULL;
 }
 
 static void test_brutal(void) {
