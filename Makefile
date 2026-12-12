@@ -394,7 +394,7 @@ $(BUILD)/warmmatch: tests/warmmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/
 # срока, а на то, чем он кончается.
 $(BUILD)/tlsprobematch: tests/tlsprobematch.c src/proto/tls/tlsprobe.c src/proto/tls/reality.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
+	$(CC) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
 
 # Освобождение соединения наверх: чем обозначено «дескриптора нет» (I-204). Там же и по той
 # же причине: up_drop статическая.
