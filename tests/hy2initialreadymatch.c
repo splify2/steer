@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "hy2conn.h"
 #include "pool.h"
+#include "geo.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,7 +40,12 @@ static int detached;
 int __wrap_pthread_detach(pthread_t t) { (void)t; detached++; return 0; }
 
 static int step[2], reply[2], events[2];
-static int fail_create;
+static int fail_create, attempts;
+int geo_trace_exit(const char *dev, struct exit_sample *sample, char *why, size_t cap,
+                   int (*prepare)(int,void *), void *ctx) {
+    (void)dev; (void)sample; (void)why; (void)cap; (void)prepare; (void)ctx;
+    abort();
+}
 static time_t now;
 static struct hy2_node node = {.name = "local"};
 static const int id = 0;
@@ -84,6 +90,7 @@ int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
 
 int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 int __wrap_pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*run)(void *), void *arg) {
+    attempts++;
     return fail_create ? EAGAIN : __real_pthread_create(tid, attr, run, arg);
 }
 int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
@@ -119,27 +126,33 @@ static void expect_events(const char *want) {
 static void kick(void) { for (int i = 0; i < 3; i++) hy2_watch_seen(-1); }
 static void miss(void) { at('A'); answer(0); at('P'); answer(0); at('A'); answer(0); }
 
-enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, LAZY, NO_WATCHER };
+enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, LAZY, LAZY_EARLY, LAZY_GEO, NO_WATCHER };
 static void run(enum scenario scenario) {
     alarm(5); /* A blocked ready or a lost signal fails the fixture. */
     assert(pipe(step) == 0 && pipe(reply) == 0 && pipe2(events, O_NONBLOCK) == 0);
     char fd[32];
     snprintf(fd, sizeof(fd), "%d", events[1]);
     assert(setenv("STEER_EVENT_FD", fd, 1) == 0);
-    fail_create = scenario == NO_WATCHER;
+    node.lazy = scenario == LAZY || scenario == LAZY_EARLY || scenario == LAZY_GEO;
+    fail_create = scenario == NO_WATCHER || scenario == LAZY_GEO;
     if (fail_create) {
+        unsetenv("STEER_NO_EXIT_TRACE");
         hy2_test_ready(&node, &id, "hy");
+        /* Состояние и сторож запускаются всегда, геопроба при lazy ждёт трафика. */
+        assert(attempts == (node.lazy ? 2 : 3));
         assert(!detached);
         expect_events("{\"ev\":\"up\",\"dev\":\"hy\"}\n"); /* Device only; no watch verdict. */
         hy2_watch_seen(0); kick(); expect_events("");
         return;
     }
-    node.lazy = scenario == LAZY;
+    if (scenario == LAZY_EARLY) { now = 1; hy2_watch_seen(-1); }
     hy2_test_watch_start(&node, &id, 1, 0, scenario == CHECKED, "hy");
-    if (scenario == LAZY) {
-        at('I'); /* Полный интервал без трафика не запускает пробу. */
+    if (node.lazy) {
+        if (scenario == LAZY) {
+            at('I'); /* Полный интервал без трафика не запускает пробу. */
+            hy2_watch_seen(-1);
+        }
         expect_events(up);
-        hy2_watch_seen(-1);
         miss(); at('C'); expect_events("");
         kick(); miss(); at('P'); expect_events(down);
         answer(1); at('I');
