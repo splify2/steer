@@ -634,6 +634,24 @@ static void t_empty(void) {
     fixture("main", "body", sb);
     out = cap(call_fetch);
     ck_true("sing-box только с Hysteria2 сохранён", !g_rc && has(out, "\"foreign\":1") && !strcmp(rd(g_out),sb));
+    fixture("main", "body", "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"host\",\"server_ports\":[ ]}]}");
+    cap(call_fetch);
+    ck_true("без порта пустой список не даёт узел", g_rc && !strcmp(rd(g_out),sb));
+    const char *pins = "{\"outbounds\":[{\"streamSettings\":{\"tlsSettings\":{\"pinnedPeerCertSha256\":["
+        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]},\"hysteriaSettings\":{\"auth\":\"p\"}},"
+        "\"settings\":{\"address\":\"host\",\"port\":443},\"protocol\":\"hysteria\"},"
+        "{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\",\"port\":443,"
+        "\"id\":\"11111111-2222-3333-4444-555555555555\"}}]}";
+    fixture("main", "body", pins);
+    out = cap(call_fetch);
+    ck_true("массив pin у Hysteria не скрывает следующий VLESS", !g_rc && has(out,"\"foreign\":1") &&
+            has(out,"\"usable\":1") && !strcmp(rd(g_out),pins));
+    const char *alias = "proxies:\n  - {type: hy2, name: n, server: host, port: 443, password: p}\n";
+    fixture("main", "body", alias);
+    fixture("json", "body", xr);
+    cap(call_fetch);
+    ck_true("повтор не заменяет Clash с type hy2", !g_rc && !strcmp(rd(g_out),alias));
+    wr(g_out, sb);
     fixture("main", "body", "{}");
     fixture("json", "body", xr);
     fail_json_move = 1;

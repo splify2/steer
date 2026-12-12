@@ -792,45 +792,53 @@ static int xray_outbound_run(struct sj *j, struct vless_node *n) {
     /* Умолчание транспорта — tcp, как у ссылки: конфиг без streamSettings или без network
      * законен (так и подразумевает Xray), а пустое слово давало «транспорт  не поддержан». */
     snprintf(n->type, sizeof(n->type), "tcp");
-    int first = 1, is_vless = 0;
-    char k[64], proto[32] = "";
-    /* Какой это формат — Xray (protocol) или sing-box (type)? Предпросмотр ключей верхнего уровня, как
-     * у remarks: порядок ключей не задан, а разбор идёт единым проходом. */
-    {
-        const char *save = j->p;
-        int f0 = 1, has_protocol = 0, has_type = 0, has_ports = 0;
-        char k0[64];
-        while (sj_obj_key(j, &f0, k0, sizeof k0) == 0) {
-            if (!strcmp(k0, "protocol")) has_protocol = 1;
-            else if (!strcmp(k0, "type")) has_type = 1;
-            else if (!strcmp(k0, "server_ports")) {
-                sj_ws(j);
-                has_ports = *j->p == '[' || *j->p == '"';
-            }
-            sj_skip(j);
+    int first = 1;
+    char k[64], proto[32] = "", type[32] = "";
+    /* Предпросмотр определяет и формат, и протокол. У Hysteria2 читаем лишь адрес
+     * для sub-fetch. В частности, массив отпечатков нельзя отдавать строковому
+     * разбору TLS для VLESS, иначе потеряется и следующий исходящий. */
+    const char *save = j->p;
+    int has_protocol = 0, has_ports = 0;
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        if (!strcmp(k, "protocol")) {
+            has_protocol = 1;
+            if (!sj_str_soft(j, proto, sizeof proto)) continue;
+        } else if (!strcmp(k, "type")) {
+            if (!sj_str_soft(j, type, sizeof type)) continue;
+        } else if (!strcmp(k, "server_ports")) {
+            struct sj ports = *j;
+            sj_ws(&ports);
+            if (*ports.p == '[') { ports.p++; sj_ws(&ports); }
+            has_ports = *ports.p == '"' && ports.p[1] && ports.p[1] != '"';
         }
-        j->p = save;
-        if (has_type && !has_protocol) {
+        sj_skip(j);
+    }
+    j->p = save;
+    first = 1;
+    if (!has_protocol && type[0]) {
+        if (strcmp(type, "hysteria2")) {
             sb_outbound_body(j, n, proto, sizeof proto);
-            if (!strcmp(proto, "hysteria2") && n->host[0] && (n->port || has_ports)) return -1;
             return !strcmp(proto, "vless");
         }
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "server") && !sj_str(j, n->host, sizeof n->host)) continue;
+            if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
+            else sj_skip(j);
+        }
+        return n->host[0] && (n->port || has_ports) ? -1 : 0;
     }
-    /* Порядок ключей в JSON не задан, поэтому protocol может оказаться ПОСЛЕ settings.
-     * Значит читаем всё, а решаем в конце: разбор чужого исходящего в свободные поля никому
-     * не вредит, потому что узел всё равно не будет взят. */
+    int hy2 = !strcasecmp(proto, "hysteria");
     while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (!strcmp(k, "protocol")) sj_str(j, proto, sizeof(proto));
+        if (hy2 && strcmp(k, "settings")) { sj_skip(j); continue; }
         /* tag из конфигурации Xray обрезается тем же байтовым пределом, что и имя из
          * фрагмента ссылки, — и рвётся так же. */
-        else if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
+        if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
         else if (!strcmp(k, "settings")) xray_settings(j, n);
         else if (!strcmp(k, "streamSettings")) xray_stream(j, n);
         else sj_skip(j);
     }
-    if (!strcmp(proto, "hysteria") && n->host[0] && n->port) return -1;
-    is_vless = !strcmp(proto, "vless");
-    return is_vless;
+    if (hy2 && n->host[0] && n->port) return -1;
+    return !strcmp(proto, "vless");
 }
 
 /* Имя, которое панель показала человеку, лежит в remarks КОНФИГА, а не в tag исходящего.
@@ -1316,7 +1324,7 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             if (!clash_node(f, &node)) {
                 if (st) {
                     const char *type = yf_get(f, "type");
-                    if (type && !strcmp(type, "hysteria2")) st->hy2++;
+                    if (type && (!strcmp(type, "hysteria2") || !strcmp(type, "hy2"))) st->hy2++;
                     st->foreign++;
                 }
                 continue;
