@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
                                           env=env, stdout=sink, timeout=5)
             with subprocess.Popen([client, cmd, '--spec', str(spec), '--state-dir', str(state)],
                                   env=dict(env, STEER_TEST_SHUT_WR="1") if mode == "closed" else env,
-                                  stdout=subprocess.PIPE) as proc:
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 if mode == 'split':
                     # Продолжение придёт, когда клиент уже прочитал и вывел начало.
                     assert select.select([proc.stdout], [], [], 5)[0]
@@ -78,6 +78,8 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
                             assert split.wait(6)
                             conn.sendall(last)
                         elif mode == 'joined': conn.sendall(first + last + event)
+                        elif mode == 'incomplete': conn.sendall(first)
+                        elif mode == 'unframed': conn.sendall(first + last[:-1])
                         elif mode == 'full': conn.sendall(first + last)
                         elif mode == 'invalid': conn.sendall(b'{"code":0,}\n')
                         elif mode == 'overflow': conn.sendall(b'{"code":4294967296}\n')
@@ -96,6 +98,8 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
         return result, len(seen), calls.exists()
     failures = []
     for mode, output, code in [('split', last, 0), ('joined', first + last + event, 0),
+                               ('incomplete', first, 1), ('unframed', first + last[:-1], 1),
+                               ('drop', b'', 2),
                                ('full', None, 1), ('closed', b'', 3)]:
         r, n, fallback = run(mode, 'subscribe')
         if r.returncode != code or n != 1 or fallback or r.stdout != output:

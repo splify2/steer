@@ -225,8 +225,8 @@ static int do_subscribe(void) {
          * Запоминаем только первую строку, выводим поток без задержки. */
         char *nl = memchr(buf + used, '\n', (size_t)m);
         used += (size_t)m;
+        rc = 1;    /* Пока нет конца строки, ответ оборван. Код 2 — только без ответа. */
         if (!nl && used < sizeof(buf)) continue;
-        rc = 1;
         if (nl) {
             *nl = 0;
             struct ctlcall_resp r;
