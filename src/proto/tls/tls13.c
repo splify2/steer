@@ -1310,7 +1310,7 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
     while (n) {
         size_t chunk = n > TLS13_MAX_PLAIN ? TLS13_MAX_PLAIN : n;
         unsigned char out[TLS13_MAX_REC + 5];
-        size_t want = 0, sent = 0;
+        size_t want = 0;
         int rc = encode_cipher_record(t, 23, data, chunk, out, sizeof(out), &want);
         if (rc) return rc;
         if (t->live) {
@@ -1320,14 +1320,8 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
             n -= chunk;
             continue;
         }
-        while (sent < want) {
-            ssize_t w = write(t->fd, out + sent, want - sent);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                return post_failure(t, TLS13_EIO);
-            }
-            sent += (size_t)w;
-        }
+        rc = write_all_fd(t->fd, out, want);
+        if (rc) return post_failure(t, rc);
         data += chunk;
         n -= chunk;
     }
@@ -1704,7 +1698,7 @@ static void tls12_aad(unsigned char aad[13], uint64_t seq, unsigned char type, s
 static int write_all_fd(int fd, const unsigned char *p, size_t n) {
     size_t sent = 0;
     while (sent < n) {
-        ssize_t w = write(fd, p + sent, n - sent);
+        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
         if (w <= 0) { if (w < 0 && errno == EINTR) continue; return TLS13_EIO; }
         sent += (size_t)w;
     }

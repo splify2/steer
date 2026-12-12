@@ -4,6 +4,7 @@
 #endif
 #include <assert.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -39,7 +40,7 @@ ssize_t __wrap_write(int fd,const void *p,size_t n) {
     return __real_write(fd,p,n);
 }
 ssize_t __wrap_send(int fd,const void *p,size_t n,int flags) {
-    if(fd==fault_fd && fault_kind>=2) {
+    if(fd==fault_fd && fault_kind>=1) {
         if(!fault_calls++){if(n>3)n=3;return __real_send(fd,p,n,flags);}
         if(fault_kind==3){fault_alloc=1;errno=EAGAIN;}else errno=EIO;
         return -1;
@@ -313,7 +314,28 @@ static void engine_finish_control_order(int suite) {
     assert(tls13_engine_peer_finished(e)&&!tls13_engine_eof(e));
     tls13_engine_destroy(e);free(storage);tls13_free(&peer);close(sv[0]);close(sv[1]);
 }
+static volatile sig_atomic_t got_pipe;
+static void count_pipe(int signo) { (void)signo; got_pipe = 1; }
+
+static void closed_socket(void) {
+    void (*old)(int) = signal(SIGPIPE, count_pipe);
+    for (int v12 = 0; v12 <= 1; v12++) {
+        struct tls13 t;
+        int sv[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+        init(&t, sv[0], 0);
+        t.v12 = v12;
+        close(sv[1]);
+        assert(tls13_write(&t, (const unsigned char *)"abc", 3) == TLS13_EIO);
+        assert(!got_pipe);
+        tls13_free(&t);
+        close(sv[0]);
+    }
+    signal(SIGPIPE, old);
+}
+
 int main(void) {
+    closed_socket();
     oversized_records();
     server_hello_bounds();
     terminal_record_errors();

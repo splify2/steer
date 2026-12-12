@@ -73,10 +73,7 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
         if (l->live) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
         size_t sent = 0;
         while (sent < n) {
-            /* send с MSG_NOSIGNAL, а не write: закрытый узлом сокет — отказ записи (EPIPE), а не
-             * SIGPIPE, даже у процесса, который его не выключал (проба узла, стенды). Поверх TLS
-             * ту же роль для tls13_write играет выключенный SIGPIPE модульных команд
-             * (cli/modcmd.c): tls13.c защищён от правок, и флага там не поставить. */
+            /* При обрыве возвращаем ошибку даже в процессе с обычной обработкой SIGPIPE. */
             ssize_t w = send(l->fd, d + sent, n - sent, MSG_NOSIGNAL);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
