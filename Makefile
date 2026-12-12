@@ -466,9 +466,9 @@ FAILOVERMATCH_KINDS := $(filter-out src/kinds/awg.c src/kinds/awgdev.c,$(KINDS_B
 # Модель v2 и перевод спеки v1 (src/model/v1.c, src/kinds/group.c): каналы → правила, списки,
 # клиенты; пул devices → группа — модулями модели, без движка: см. шапку tests/modelmatch.c. С
 # awg.c — как у specmatch: перевод отвечает и за отказ пула у kind=awg.
-$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
+$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=spec_check_outputs -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Хуки официальных плагинов без сети (tests/pkhooks.c): программа bin/<id> каталога плагинов стендов ядра
 # (tests/plugroot.sh) — check и expand те же, что у настоящих программ протоколов.

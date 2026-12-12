@@ -26,6 +26,7 @@
 #include "spec.h"
 #include "device_check.h"
 #include "unit.h"
+#include "memcap.h"
 
 static char g_tmp[256];
 static struct spec g_spec;
@@ -55,6 +56,31 @@ static int load(const char *tmpl) {
         return -1;
     }
     return 0;
+}
+
+/* Второй разбор начинается, когда первый уже прочитал каналы, но ещё
+ * не проверил их allow_all. Контексты не должны освобождать друг друга. */
+static int nested;
+int __real_spec_check_outputs(const struct spec *, const char *, int *, struct err *);
+int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad, struct err *e) {
+    if (nested) {
+        nested = 0;
+        struct spec inner = {0};
+        char path[512];
+        snprintf(path, sizeof(path), "%s/spec.json", g_tmp);
+        int rc = load_spec(path, &inner, e);
+        spec_release(&inner);
+        if (rc) return -1;
+    }
+    return __real_spec_check_outputs(sp, word, bad, e);
+}
+
+static int nested_v1(void *arg) {
+    (void)arg;
+    nested = 1;
+    int rc = load("{\"schema\":1,\"outputs\":{\"d\":{\"kind\":\"direct\"}},"
+                  "\"channels\":[{\"name\":\"a\",\"out\":\"d\",\"match\":{\"any\":true,\"allow_all\":true}}]}");
+    return rc || nested ? -1 : 0;
 }
 
 static int has(const char *needle) { return strstr(g_msg, needle) != NULL; }
@@ -854,6 +880,7 @@ int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
+    check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
     t_reserved_device();
     t_rules();
     t_groups();
