@@ -116,4 +116,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not posts(lines) and ' enroll ' in lines[0], lines
         assert lines[1:] == [f'proof direct {api} keygen=0', 'ok'], lines
         assert run(d, up + 1, MQ=mq)[0] == ['ok']
+# Флаг verified нельзя получать усечением строки. Не трогаем повреждённый профиль.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    accepted = []
+    for tail in ('verified=10', 'verified=1\x00x', 'peer_pub=' + 'x' * 48, 'verified=0\nverified=1'):
+        data = 'priv=legacy\npeer_pub=peer\nv4=10.0.0.4\n' + tail + '\n'
+        (d/'one').write_text(data)
+        if run(d)[0] != ['io_error']:
+            accepted.append(tail)
+        assert (d/'one').read_text() == data
+    assert not accepted, accepted
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

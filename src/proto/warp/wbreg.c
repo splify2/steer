@@ -391,7 +391,7 @@ int wb_reg_save(const char *path, const struct wb_reg *r) {
     }
     for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++)
         fprintf(f, "%s=%s\n", FIELDS[i].k, (const char *)r + FIELDS[i].off);
-    int bad = fflush(f) != 0 || fsync(fileno(f)) != 0;
+    int bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
     bad |= fclose(f) != 0;
     if (bad || rename(tmp, path) != 0) {
         unlink(tmp);
@@ -412,19 +412,40 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
         return -1;
     }
     char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = '\0';
+    unsigned char seen[sizeof FIELDS / sizeof *FIELDS] = {0};
+    size_t bytes = 0;
+    int bad = 0;
+    while (!bad && fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        bytes += len;
+        if (len == sizeof line - 1 && line[len - 1] != '\n') {
+            bad = 1;
+            break;
+        }
+        if (len && line[len - 1] == '\n') line[--len] = 0;
+        if (len && line[len - 1] == '\r') line[--len] = 0;
         char *eq = strchr(line, '=');
-        if (!eq)
-            continue;
-        *eq = '\0';
-        for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++)
-            if (!strcmp(line, FIELDS[i].k))
-                snprintf((char *)r + FIELDS[i].off, FIELDS[i].n, "%s", eq + 1);
+        if (!eq) continue;
+        *eq++ = 0;
+        for (size_t i = 0; i < sizeof seen; i++) {
+            if (strcmp(line, FIELDS[i].k)) continue;
+            /* Не превращать повреждённое verified=10 в подтверждённое verified=1. */
+            size_t n = strlen(eq);
+            if (seen[i] || n >= FIELDS[i].n || strchr(eq, '\r')) {
+                bad = 1;
+                break;
+            }
+            seen[i] = 1;
+            memcpy((char *)r + FIELDS[i].off, eq, n + 1);
+            break;
+        }
     }
-    wipe(line, sizeof(line));
+    wipe(line, sizeof line);
+    bad |= ferror(f) || bytes != (size_t)st.st_size; /* обрыв или нулевой байт внутри строки */
     fclose(f);
-    return r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
+    if (!bad && r->priv[0] && r->peer_pub[0] && r->v4[0]) return 0;
+    wipe(r, sizeof *r);
+    return -1;
 }
 
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r) {
