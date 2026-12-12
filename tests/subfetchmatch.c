@@ -619,6 +619,29 @@ static void t_empty(void) {
     out = cap(call_fetch);
     ck_true("только непригодные узлы — отказ с их числом", has(out, "\"ok\":false") && has(out, "непригодных: 1"));
     ck_true("  прежняя подписка не тронута", strstr(rd(g_out), "прежнее") != NULL);
+    const char *sb = "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"host\","
+        "\"server_ports\":[\"8000:8100\"],\"password\":\"pass\",\"tls\":{\"enabled\":true}}]}";
+    const char *xr = "[{\"outbounds\":[{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"host\","
+        "\"port\":443,\"version\":2}}]}]";
+    fixture("main", "body", sb);
+    out = cap(call_fetch);
+    ck_true("sing-box только с Hysteria2 сохранён", !g_rc && has(out, "\"foreign\":1") && !strcmp(rd(g_out),sb));
+    fixture("main", "body", "{}");
+    fixture("json", "body", xr);
+    out = cap(call_fetch);
+    ck_true("Hysteria из /json сохранён", !g_rc && has(out, "/sub/json") && !strcmp(rd(g_out),xr));
+    fixture("main", "body", "hy2://x@h:443\n");
+    fixture("json", "body", "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\","
+        "\"port\":443,\"id\":\"11111111-2222-3333-4444-555555555555\"}}]}");
+    cap(call_fetch);
+    ck_true("повтор не теряет исходную ссылку Hysteria2", !g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    fixture("main", "body", "{\"inbounds\":[{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":1}]}");
+    fixture("json", "body", "{\"outbounds\":[{\"protocol\":\"hysteria\"}]}");
+    cap(call_fetch);
+    ck_true("одного имени протокола и inbound недостаточно", g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    fixture("main", "body", "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":1}]\n");
+    cap(call_fetch);
+    ck_true("оборванный JSON с узлом не заменяет файл", g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
     fixture("main", "body", NULL);
     fixture("json", "body", NULL);
 }

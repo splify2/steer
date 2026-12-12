@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "vless.h"
 #include "sublink.h"
 /* Ради vless_uuid_form: пригодность идентификатора — такая же часть пригодности узла, как
@@ -774,14 +775,14 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, si
     }
 }
 
-/* Один outbound. 1 — это узел vless и он записан в n, 0 — не наш. */
+/* Один outbound. 1 — VLESS в n, -1 — адрес Hysteria2 для sub-fetch, 0 — прочие. */
 static int xray_outbound_run(struct sj *j, struct vless_node *n);
 static int xray_outbound(struct sj *j, struct vless_node *n) {
     j->cut = 0;
     int ours = xray_outbound_run(j, n);
     /* Строка не влезла в поле узла: узел помечается, и node_usable отвергнет его с шириной поля
      * (sl_link_usable_pre). Для чужого протокола пометка ни к чему. */
-    if (ours && j->cut) sl_mark_cut(n, "значение", j->cut);
+    if (ours > 0 && j->cut) sl_mark_cut(n, "значение", j->cut);
     j->cut = 0;
     return ours;
 }
@@ -797,16 +798,21 @@ static int xray_outbound_run(struct sj *j, struct vless_node *n) {
      * у remarks: порядок ключей не задан, а разбор идёт единым проходом. */
     {
         const char *save = j->p;
-        int f0 = 1, has_protocol = 0, has_type = 0;
+        int f0 = 1, has_protocol = 0, has_type = 0, has_ports = 0;
         char k0[64];
         while (sj_obj_key(j, &f0, k0, sizeof k0) == 0) {
             if (!strcmp(k0, "protocol")) has_protocol = 1;
             else if (!strcmp(k0, "type")) has_type = 1;
+            else if (!strcmp(k0, "server_ports")) {
+                sj_ws(j);
+                has_ports = *j->p == '[' || *j->p == '"';
+            }
             sj_skip(j);
         }
         j->p = save;
         if (has_type && !has_protocol) {
             sb_outbound_body(j, n, proto, sizeof proto);
+            if (!strcmp(proto, "hysteria2") && n->host[0] && (n->port || has_ports)) return -1;
             return !strcmp(proto, "vless");
         }
     }
@@ -822,6 +828,7 @@ static int xray_outbound_run(struct sj *j, struct vless_node *n) {
         else if (!strcmp(k, "streamSettings")) xray_stream(j, n);
         else sj_skip(j);
     }
+    if (!strcmp(proto, "hysteria") && n->host[0] && n->port) return -1;
     is_vless = !strcmp(proto, "vless");
     return is_vless;
 }
@@ -880,13 +887,14 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
     size_t n = 0;
     sj_ws(&j);
     /* Один конфиг заворачивается в массив из одного: дальше путь общий. */
+    size_t hy2 = 0;
     int wrapped = (*j.p == '{');
-    int fa = 1;
+    int fa = 1, complete = 1;
     if (wrapped) fa = 0;                    /* массива нет — сразу разбираем объект */
     for (;;) {
         if (!wrapped) {
             int r = sj_arr_next(&j, &fa);
-            if (r != 0) break;
+            if (r != 0) { if (r < 0) complete = 0; break; }
         }
         const char *cfg_before = j.p;
         /* Тело одного конфига: узлы — из outbounds, имя им — из remarks (xray_remarks). */
@@ -895,16 +903,17 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
         size_t ord = 0;
         int fc = 1;
         char k[64];
-        int seen_ob = 0;
-        while (sj_obj_key(&j, &fc, k, sizeof(k)) == 0) {
+        int seen_ob = 0, rc;
+        while ((rc = sj_obj_key(&j, &fc, k, sizeof(k))) == 0) {
             if (strcmp(k, "outbounds") != 0) { sj_skip(&j); continue; }
             seen_ob = 1;
-            int fo = 1;
-            while (sj_arr_next(&j, &fo) == 0) {
+            int fo = 1, ar;
+            while ((ar = sj_arr_next(&j, &fo)) == 0) {
                 struct vless_node node;
                 const char *before = j.p;
                 int ours = xray_outbound(&j, &node);
                 if (j.p == before) break;               /* разбор не двинулся — уходим */
+                if (ours < 0) { hy2++; continue; }
                 if (!ours) continue;
                 /* До проверки пригодности: имя уходит и в список узлов, и в объяснение
                  * пропуска (sl_skip_note берёт его как пример), а человеку в обоих местах
@@ -920,10 +929,22 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                 if (node_usable(&node) == 0) out[n++] = node;
                 else sl_skip_note(st, &node, node.skip_reason);
             }
+            if (ar != 1) complete = 0;
         }
-        (void)seen_ob;
+        if (rc != 1) complete = 0;
+        if (!seen_ob && j.p != cfg_before) {
+            /* Панель может отдать один исходящий или массив без обёртки. */
+            struct sj single = { .p = cfg_before };
+            struct vless_node node;
+            if (xray_outbound(&single, &node) < 0) hy2++;
+        }
         if (wrapped) break;
         if (j.p == cfg_before) break;                   /* конфиг не разобрался — не крутимся */
+    }
+    sj_ws(&j);
+    if (st && hy2 && complete && !*j.p) {
+        st->foreign += hy2;
+        st->hy2 += hy2;
     }
     return n;
 }
@@ -1288,7 +1309,14 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             g_ycut = 0;
             p = y_item(f, p, end, dash);
             struct vless_node node;
-            if (!clash_node(f, &node)) { if (st) st->foreign++; continue; }
+            if (!clash_node(f, &node)) {
+                if (st) {
+                    const char *type = yf_get(f, "type");
+                    if (type && !strcmp(type, "hysteria2")) st->hy2++;
+                    st->foreign++;
+                }
+                continue;
+            }
             if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
             else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
             if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
@@ -1547,6 +1575,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                 /* hy2, ss, trojan и прочее. Считаем, но не трогаем: подписка общая, а
                  * «26 узлов в подписке, 17 у steer» должно объясняться числом. */
                 st->foreign++;
+                if (!strncasecmp(line, "hy2://", 6) || !strncasecmp(line, "hysteria2://", 12)) st->hy2++;
             }
             if (line != sbuf) free(line);
         }

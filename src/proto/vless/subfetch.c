@@ -656,7 +656,8 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * незачем. */
     const char *eff = url;
     char jurl[1024];
-    if (!usable) {
+    /* Повтор может вернуть только VLESS, потеряв все исходные узлы Hysteria2. */
+    if (!usable && !st.hy2) {
         size_t l = strlen(url);
         int already = (l >= 5 && !strcmp(url + l - 5, "/json")) ||
                       (l >= 6 && !strcmp(url + l - 6, "/json/"));
@@ -670,7 +671,7 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
             if (sub_get(jurl, tmp2, hdr2, have_id ? id : NULL, 0, &sent2, NULL, 0) == 1) {
                 struct vless_sub_stats st2;
                 size_t u2 = usable_nodes(tmp2, &st2);
-                if (u2 > 0) {
+                if (u2 > 0 || st2.hy2) {
                     /* Помогло — дальше работаем с этим ответом целиком: и файл, и его
                      * заголовки, и ссылка, по которой обновлять в следующий раз. */
                     rename(tmp2, tmp);
@@ -694,7 +695,7 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * причиной. */
     if (!usable && !st.foreign) {
         unlink(tmp); unlink(hdrp);
-        char why[160];
+        char why[192];
         if (st.skipped)
             snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — прежняя подписка оставлена",
                      st.skipped);
