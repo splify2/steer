@@ -32,10 +32,12 @@
 
 /* Годится ли строка в скаляр без кавычек: буквы, цифры и немного знаков, без пробелов и
  * служебных символов YAML, и не слово, которое YAML 1.1 прочёл бы логическим значением. */
+static int json_plain_number(const char *s);
+
 static int plain_ok(const char *s) {
     static const char *const RESERVED[] = { "true", "false", "null", "yes", "no", "on", "off", "y",
                                             "n", "~", NULL };
-    if (!*s || *s == '-' || *s == ':' || *s == '.') return 0;
+    if (!*s || *s == '-' || *s == ':' || *s == '.' || *s == '@' || json_plain_number(s)) return 0;
     for (const char *p = s; *p; p++) {
         char c = *p;
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -106,12 +108,13 @@ static void dns_up_flow(FILE *f, const struct spec *s, const struct spec_dns_up 
     struct flow w = { f, 0 };
     fputs("{ ", f);
     if (u->grp) {
-        const char **m = malloc((u->mem_n + 1) * sizeof(*m));
-        size_t n = 0;
-        for (size_t k = 0; m && k < u->mem_n; k++)
-            if (u->mem[k] < s->dns.up_n) m[n++] = s->dns.up[u->mem[k]].name;
-        if (m) fseq(&w, "servers", (const char *const *)m, n);
-        free(m);
+        fk(&w, "servers");
+        fputc('[', f);
+        for (size_t k = 0; k < u->mem_n; k++) {
+            if (k) fputs(", ", f);
+            yq(f, s->dns.up[u->mem[k]].name);
+        }
+        fputc(']', f);
         fs(&w, "mode", u->grp == DNSG_RACE ? "race" : "failover");
         fputs(" }", f);
         return;
@@ -136,7 +139,7 @@ static int name_used(const struct names *ns, const char *s) {
 /* Свободное имя из base (с суффиксом при совпадении); reserved — занятое словом формата. */
 static void name_take(struct names *ns, const char *base, const char *reserved, char *dst) {
     char b[32];
-    snprintf(b, sizeof(b), "%.24s", base);
+    snprintf(b, sizeof(b), "%.31s", base);
     snprintf(dst, 32, "%s", b);
     /* Суффикс — полным числом, а не k % 1000: на тысяче занятых имён с общим началом остаток
      * возвращался к уже занятым, и цикл не кончался (I-543). Основа ужимается ровно настолько,
@@ -145,7 +148,6 @@ static void name_take(struct names *ns, const char *base, const char *reserved, 
         int digits = 1;
         for (int t = k; t >= 10; t /= 10) digits++;
         int keep = 30 - digits;                 /* 32 - ноль - дефис - цифры */
-        if (keep > 24) keep = 24;
         snprintf(dst, 32, "%.*s-%d", keep, b, k);
     }
     if (ns->n == ns->cap) {
@@ -186,28 +188,31 @@ static void key_pad(FILE *f, const char *name, size_t w) {
 
 /* Записи клиента: адреса, MAC, приложения телефона (uid:N[-M]) и self. */
 static void client_flow(FILE *f, const struct spec_client *c) {
-    /* Три перечня — один кусок на 3 * from_n указателей (записей каждого вида не больше from_n). */
-    const char **buf = calloc(c->from_n * 3 + 1, sizeof(*buf));
-    if (!buf) return;
-    const char **addr = buf, **mac = buf + c->from_n, **uid = buf + 2 * c->from_n;
-    size_t an = 0, mn = 0, un = 0;
-    int self = 0;
-    for (size_t i = 0; i < c->from_n; i++) {
-        const char *v = c->from[i];
-        if (!strcmp(v, "self")) self = 1;
-        else if (!strncmp(v, "uid:", 4)) uid[un++] = v + 4;
-        /* MAC — по форме MAC, а не по двоеточию: с 1.9 в addr бывают и адреса IPv6. */
-        else if (spec_is_mac(v)) mac[mn++] = v;
-        else addr[an++] = v;
-    }
+    /* В одном клиенте записи одного вида. Печатаем сразу, без трёх временных массивов. */
     struct flow w = { f, 0 };
     fputs("{ ", f);
-    if (an) fseq(&w, "addr", addr, an);
-    if (mn) fseq(&w, "mac", mac, mn);
-    if (un) fseq(&w, "uid", uid, un);
-    if (self) { fk(&w, "self"); fputs("true", f); }
+    if (c->from_n && !strcmp(c->from[0], "self")) {
+        fk(&w, "self");
+        fputs("true", f);
+    } else if (c->from_n) {
+        int mac = spec_is_mac(c->from[0]), uid = from_is_local(c->from[0]);
+        fk(&w, mac ? "mac" : uid ? "uid" : "addr");
+        fputc('[', f);
+        for (size_t i = 0; i < c->from_n; i++) {
+            const char *v = c->from[i];
+            if (i) fputs(", ", f);
+            if (mac && spec_is_mac(v)) {
+                /* v1 допускает и одну цифру в октете, v2 требует две. */
+                for (const char *p = v; *p; p++) {
+                    if ((p == v || p[-1] == ':') && (p[1] == ':' || !p[1])) fputc('0', f);
+                    fputc(*p, f);
+                }
+            } else if (uid && !strncmp(v, "uid:", 4)) yq(f, v + 4);
+            else yq(f, v);
+        }
+        fputc(']', f);
+    }
     fputs(" }", f);
-    free(buf);
 }
 
 /* ПУТИ — АБСОЛЮТНЫМИ. У v1 относительный путь — от рабочего каталога движка, у v2 — от каталога
@@ -244,6 +249,7 @@ static void list_flow(FILE *f, const struct spec_list *l) {
     if (l->prefixes_n) fpaths(&w, "prefixes_file", l->prefixes_files, l->prefixes_n);
     if (l->domains_n) fpaths(&w, "domains_file", l->domains_files, l->domains_n);
     if (l->l4.proto != CH_PROTO_ANY) fs(&w, "proto", l->l4.proto == CH_PROTO_TCP ? "tcp" : "udp");
+    if (l->l4.override_port) { fk(&w, "override_port"); fprintf(f, "%u", l->l4.override_port); }
     if (l->l4.ports_n) {
         fk(&w, "ports");
         fputc('[', f);
@@ -589,10 +595,16 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
             fseq_s(&w, "bootstrap", s->dns.boot[0], sizeof(s->dns.boot[0]), s->dns.boot_n);
             fputc('\n', f);
         }
-        if (s->dns.general && s->dns.general <= s->dns.up_n)
-            fprintf(f, "  upstream: %s\n", s->dns.up[s->dns.general - 1].name);
-        if (s->dns.other && s->dns.other <= s->dns.up_n)
-            fprintf(f, "  other: %s\n", s->dns.up[s->dns.other - 1].name);
+        if (s->dns.general && s->dns.general <= s->dns.up_n) {
+            fputs("  upstream: ", f);
+            yq(f, s->dns.up[s->dns.general - 1].name);
+            fputc('\n', f);
+        }
+        if (s->dns.other && s->dns.other <= s->dns.up_n) {
+            fputs("  other: ", f);
+            yq(f, s->dns.up[s->dns.other - 1].name);
+            fputc('\n', f);
+        }
         if (named_up) {
             fputs("  upstreams:\n", f);
             for (size_t i = 0; i < s->dns.up_n; i++) {
@@ -638,7 +650,7 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
             }
             if (ru->quic_block) fs(&w, "quic", "block");
             if (ru->torrent) fs(&w, "torrent", ru->torrent == TORRENT_DIRECT ? "direct" : "block");
-            if (ru->family) fs(&w, "family", ru->family == 4 ? "4" : "6");
+            if (ru->family) { fk(&w, "family"); fprintf(f, "%d", ru->family); }
             if (ru->fam_block) fs(&w, "on_family_unavailable", "block");
             if (ru->dev_scope) fs(&w, "scope", "device");
             if (ru->disabled) { fk(&w, "enabled"); fputs("false", f); }
