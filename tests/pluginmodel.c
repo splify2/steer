@@ -344,6 +344,25 @@ static void t_alloc(void) {
     check("повторная подготовка после ошибки записи", 0, spec_prepare(path, &e));
     check("кэш не скрывает пропажу первой выдачи", 1, !pal_load(&a) && a.n == 1 &&
           !strcmp(a.e[0].owner, "plugin:hook") && a.e[0].qn == 1 && a.e[0].queues[0] == 4300);
+    const struct plugin *pl = plugin_find("hook");
+    char why[256];
+    const char *bad_index[] = {"{queue0x0}", "{queue4294967296}", "{queuebad0}"};
+    for (size_t i = 0; i < sizeof(bad_index) / sizeof(*bad_index); i++) {
+        char *val = plugin_subst(pl, NULL, bad_index[i], why, sizeof(why));
+        check(bad_index[i], 1, val == NULL);
+        free(val);
+    }
+    char *val = plugin_subst(pl, NULL, "{queue0}", why, sizeof(why));
+    check("номер очереди из выдачи", 1, val && !strcmp(val, "4300"));
+    free(val);
+    struct stat st;
+    if (stat(alloc, &st) || !a.n || !a.e[0].qn) exit(2);
+    struct timespec ts[2] = {st.st_atim, st.st_mtim};
+    a.e[0].queues[0]++;
+    if (pal_save(&a) || utimensat(AT_FDCWD, alloc, ts, 0)) exit(2);
+    val = plugin_subst(pl, NULL, "{queue0}", why, sizeof(why));
+    check("замена alloc.json того же размера и времени", 1, val && !strcmp(val, "4301"));
+    free(val);
     pal_free(&a);
 }
 

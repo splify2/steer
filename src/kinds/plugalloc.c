@@ -267,9 +267,11 @@ int pal_ensure_plugin(struct pal *a, const struct plugin *pl, int *changed, stru
 }
 
 /* Ресурсы плагина для подстановок ({mark}, {queue0}, {port0}): один разбор alloc.json на файл
- * (по размеру и времени), а не на каждое слово argv и правило nft. */
+ * (по файлу, размеру и времени), а не на каждое слово argv и правило nft. */
 static struct pal g_res_cache;
 static struct timespec g_res_mtime;
+static dev_t g_res_dev;
+static ino_t g_res_ino;
 static off_t g_res_size = -1;
 static int g_res_have;
 
@@ -279,10 +281,13 @@ int plugin_res_get(const struct plugin *pl, struct plugin_res *r) {
     alloc_path(p, sizeof(p));
     struct stat st;
     if (stat(p, &st) != 0) { if (g_res_have) pal_free(&g_res_cache); g_res_have = 0; g_res_size = -1; return -1; }
-    if (!g_res_have || st.st_size != g_res_size || st.st_mtim.tv_sec != g_res_mtime.tv_sec ||
+    if (!g_res_have || st.st_dev != g_res_dev || st.st_ino != g_res_ino ||
+        st.st_size != g_res_size || st.st_mtim.tv_sec != g_res_mtime.tv_sec ||
         st.st_mtim.tv_nsec != g_res_mtime.tv_nsec) {
         if (g_res_have) pal_free(&g_res_cache);
         g_res_have = pal_load(&g_res_cache) == 0;
+        g_res_dev = st.st_dev;
+        g_res_ino = st.st_ino;
         g_res_size = st.st_size;
         g_res_mtime = st.st_mtim;
         if (!g_res_have) return -1;

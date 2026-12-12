@@ -1746,6 +1746,13 @@ static void plugin_env(const struct plugin *pl, const struct plugin_prog *p) {
 
 /* ---- подстановки (steer-api.md, 1.3) ------------------------------------------------------- */
 
+static size_t resource_index(const char *s) {
+    char *end;
+    errno = 0;
+    unsigned long i = strtoul(s, &end, 10);
+    return end != s && !*end && !errno && i < 65536 ? (size_t)i : SIZE_MAX;
+}
+
 /* Подстановки в строке s: {out}, {conf}, {plugin_dir}, {plugin_conf}, {plugin_state}, {out_mark},
  * {out_table}, {steer_mask}, {tcp_port}, {mark}/{mark<N>}/{port<N>}/{queue<N>} (ресурсы плагина),
  * {out_port<N>} и {out_queue<N>} (ресурсы выхода); {{ и }} — буквальные скобки. o может быть NULL (подстановки выхода тогда — отказ).
@@ -1781,7 +1788,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
         else if (o && !strcmp(name, "out_table")) sb_printf(&b, "%d", o->table);
         else if (o && !strcmp(name, "tcp_port")) sb_printf(&b, "%d", out_tcp_port(o));
         else if (o && !strncmp(name, "out_port", 8) && isdigit((unsigned char)name[8])) {
-            size_t i = (size_t)atoi(name + 8);
+            size_t i = resource_index(name + 8);
             if (!kind_of(o)->plugin || i >= o->plg.ports_n) {
                 snprintf(why, wn, "{%s}: у выхода %s нет порта с номером %zu", name, o->name, i);
                 free(b.p);
@@ -1789,7 +1796,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
             }
             sb_printf(&b, "%u", o->plg.ports[i]);
         } else if (o && !strncmp(name, "out_queue", 9) && isdigit((unsigned char)name[9])) {
-            size_t i = (size_t)atoi(name + 9);
+            size_t i = resource_index(name + 9);
             if (!kind_of(o)->plugin || i >= o->plg.queues_n) {
                 snprintf(why, wn, "{%s}: у выхода %s нет очереди с номером %zu", name, o->name, i);
                 free(b.p);
@@ -1813,7 +1820,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
                 else sb_printf(&b, "0x%08x", m);
             } else {
                 int dl = !strncmp(name, "mark", 4) ? 4 : !strncmp(name, "queue", 5) ? 5 : 4;
-                size_t i = (size_t)atoi(name + dl);
+                size_t i = resource_index(name + dl);
                 if (!strncmp(name, "mark", 4)) { if (i >= r.bits_n) bad = 1; else sb_printf(&b, "0x%08x", 1u << r.bits[i]); }
                 else if (!strncmp(name, "queue", 5)) { if (i >= r.queues_n) bad = 1; else sb_printf(&b, "%u", r.queues[i]); }
                 else { if (i >= r.ports_n) bad = 1; else sb_printf(&b, "%u", r.ports[i]); }
