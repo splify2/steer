@@ -1458,7 +1458,7 @@ static struct srs_set *prescan(const char *path, struct err *e) {
 /* ---- кэш разборов ------------------------------------------------------------------------
  * Один файл спрашивают несколько мест одного процесса — группы компилятора, имена наборов
  * (group_set_name), резолвер, проверка размеров. Разбор делается один раз, пока файл не
- * изменился: смену выдают размер, время изменения и inode (обновление списков пишет файл
+ * изменился: смену выдают устройство, inode, размер и время (обновление списков пишет файл
  * заново и переименовывает). */
 #define SRS_CACHE 128
 static struct srs_set *g_cache[SRS_CACHE];
@@ -1477,14 +1477,18 @@ void srs_cache_drop(void) {
     g_cache_n = 0;
 }
 
+static int same_file(const struct srs_set *s, const struct stat *st) {
+    return s->dev == st->st_dev && s->ino == st->st_ino && s->size == st->st_size &&
+           s->mtime.tv_sec == st->st_mtim.tv_sec && s->mtime.tv_nsec == st->st_mtim.tv_nsec;
+}
+
 int srs_open(const char *path, const struct srs_set **out, struct err *e) {
     struct stat st;
     if (stat(path, &st) != 0) return errf(e, path, "не открылся (%s)", strerror(errno));
     for (size_t i = 0; i < g_cache_n; i++) {
         struct srs_set *c = g_cache[i];
         if (strcmp(c->path, path) != 0) continue;
-        if (c->dev == st.st_dev && c->ino == st.st_ino && c->size == st.st_size &&
-            c->mtime.tv_sec == st.st_mtim.tv_sec && c->mtime.tv_nsec == st.st_mtim.tv_nsec) {
+        if (same_file(c, &st)) {
             c->refs++;
             *out = c;
             return 0;
@@ -1924,8 +1928,7 @@ int srs_walk(const struct srs_set *s, unsigned want, const uint8_t *sel,
     /* Файл сменился между проходами (обновление списков переименовало новый поверх) — номера
      * клауз первого прохода к нему не относятся, и отдать элементы по ним значило бы разложить
      * их не туда. Отказ; следующий вызов srs_open разберёт новый файл. */
-    if (st.st_ino != s->ino || st.st_size != s->size || st.st_mtim.tv_sec != s->mtime.tv_sec ||
-        st.st_mtim.tv_nsec != s->mtime.tv_nsec) {
+    if (!same_file(s, &st)) {
         file_close(&f);
         return errf(e, s->path, "файл изменился во время чтения — повторите");
     }

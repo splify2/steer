@@ -18,6 +18,7 @@
  *
  * Модули линкуются (Makefile: MODEL_KINDS), запускается из корня репозитория. */
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -170,6 +171,15 @@ static void t_publisher(void) {
     }
 }
 
+/* Номер inode уникален только в пределах одного устройства. */
+static int other_dev;
+int __real_fstat(int fd, struct stat *st);
+int __wrap_fstat(int fd, struct stat *st) {
+    int rc = __real_fstat(fd, st);
+    if (!rc && other_dev) st->st_dev ^= 1;
+    return rc;
+}
+
 static void t_discord_clauses(void) {
     const struct srs_set *s;
     struct err e = {0};
@@ -187,6 +197,13 @@ static void t_discord_clauses(void) {
     l4_to_text(&c2->l4, t, sizeof(t));
     check_str("у клаузы 2 — udp 19000-20000", "udp/19000-20000", t);
     check("и один префикс", 1, (long)c2->n_v4);
+    struct coll changed = {0};
+    other_dev = 1;
+    int rc = srs_walk(s, SRS_EL_CIDR, NULL, collect, &changed, &e);
+    other_dev = 0;
+    check("тот же inode на другом устройстве — отказ до первого элемента", 1,
+          rc == -1 && strstr(e.msg, "файл изменился") && !changed.n4);
+    coll_free(&changed);
     srs_release(s);
     /* Выбор клауз: только клауза 2. */
     uint8_t sel[1] = { 1u << 2 };
