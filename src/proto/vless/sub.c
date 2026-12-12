@@ -1570,7 +1570,7 @@ const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_
 /* Подписка из файла целиком: буферы и массив узлов — в куче по размеру файла и числу узлов в нём.
  * Раньше буферы были статикой в 256 КиБ, а узлов — 128 (статика в 157 КБ): подписка длиннее
  * теряла хвост, узлов больше — «не помещаются». Места под узлы сначала берутся по подстрокам
- * («://», «"protocol"»), но это лишь первое приближение: в Clash YAML узел описан ключом `type`,
+ * («vless://», «"protocol"»), но это лишь первое приближение: в Clash YAML узел описан ключом `type`,
  * в sing-box JSON — тоже, и подписка из пяти узлов давала «пригодно 1, пропущено 4». Верное число
  * знает только сам разбор, поэтому массив расширяется по его собственному счёту: узлы, которым
  * не хватило места, он считает в st->overflow, и повторный разбор получает ровно столько
@@ -1598,15 +1598,25 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     /* b64_decode пишет первый байт только после чтения двух и дальше
      * всегда отстаёт от входа. На роутере не держим вторую копию файла. */
     const char *text = vless_sub_text(raw, n, raw, sz + 1);
-    size_t hint = 1;
-    for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
-    for (const char *q = text; (q = strstr(q, "\"protocol\"")); q += 10) hint++;
+    /* Чужие протоколы в смешанной подписке места в массиве не занимают.
+     * После первой тысячи кандидатов выгоднее уточнить число самим разбором. */
+    size_t hint = 0;
+    for (const char *q = text; hint < 1024 && (q = strstr(q, "vless://")); q += 8) hint++;
+    for (const char *q = text; hint < 1024 && (q = strstr(q, "\"protocol\"")); q += 10) hint++;
+    if (!hint) hint = 1;
     struct vless_node *nodes = NULL;
     size_t cap = hint;
     struct vless_sub_stats tmp;
     for (;;) {
         free(nodes);
         nodes = calloc(cap, sizeof(*nodes));
+        /* Оценка могла учесть и пропущенные узлы. Делаем одну попытку
+         * с единственным местом, после неё overflow даст точный размер. */
+        if (!nodes && cap == hint && hint > 1) {
+            hint = 0;
+            cap = 1;
+            continue;
+        }
         if (!nodes) break;
         *cnt = vless_parse_sub(text, nodes, cap, &tmp);
         if (!tmp.overflow) break;

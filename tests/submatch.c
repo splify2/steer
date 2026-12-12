@@ -23,6 +23,11 @@
 #include <stdlib.h>
 
 static int fail_json_buf, short_read, single_file_buf;
+static size_t max_array;
+static void *test_calloc(size_t count, size_t width) {
+    if (max_array && count > max_array / width) return NULL;
+    return calloc(count, width);
+}
 static void *test_malloc(size_t n) {
     if (single_file_buf && n >= 8192 && ++single_file_buf > 2) return NULL;
     if (fail_json_buf && n == 4096) return NULL;
@@ -31,11 +36,13 @@ static void *test_malloc(size_t n) {
 static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
     return short_read ? 0 : fread(p, size, count, f);
 }
+#define calloc test_calloc
 #define malloc test_malloc
 #define fread test_fread
 #include "../src/proto/vless/sub.c"
 #undef fread
 #undef malloc
+#undef calloc
 #include "nodesel.h"
 #include "memcap.h"
 /* Вывод UUID живёт в vless_proto.c, а проверка пригодности — в sub.c, и стенду нужны
@@ -1776,6 +1783,49 @@ int main(void) {
         check_n("мест одно: взят один", 1, (long)n);
         check_n("второй vless посчитан пропущенным", 1, (long)st.skipped);
         check_n("чужая ссылка за пределом мест посчитана", 1, (long)st.foreign);
+    }
+
+    /* Ссылки других протоколов не должны требовать памяти под узлы VLESS. */
+    {
+        char path[] = "/tmp/submatch-hint.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        for (int i = 0; f && i < 1500; i++) fputs("trojan://p@h:443\n", f);
+        if (f) {
+            fputs("vless://a@h:443\nvless://b@h:443\n", f);
+            fclose(f);
+        } else if (fd >= 0) close(fd);
+        size_t n = 0;
+        struct vless_sub_stats st;
+        max_array = 2 * sizeof(struct vless_node);
+        struct vless_node *nodes = vless_load_sub(path, &n, &st);
+        max_array = 0;
+        unlink(path);
+        check_n("смешанная подписка: памяти на два узла достаточно", 2, (long)n);
+        check_n("смешанная подписка: чужие ссылки посчитаны один раз", 1500, st.foreign);
+        free(nodes);
+    }
+
+    /* В Xray признак protocol есть и у служебных выходов. При отказе
+     * большого выделения число мест уточняет первый разбор. */
+    {
+        char path[] = "/tmp/submatch-json-hint.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        if (f) {
+            fputs("{\"outbounds\":[", f);
+            for (int i = 0; i < 10; i++) fputs("{\"protocol\":\"freedom\"},", f);
+            const char *entry = "{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\"}}";
+            fprintf(f, "%s,%s]}", entry, entry);
+            fclose(f);
+        } else if (fd >= 0) close(fd);
+        size_t n = 0;
+        max_array = 2 * sizeof(struct vless_node);
+        struct vless_node *nodes = vless_load_sub(path, &n, NULL);
+        max_array = 0;
+        unlink(path);
+        check_n("Xray: оценка памяти уточняется после отказа calloc", 2, (long)n);
+        free(nodes);
     }
 
     /* Под загрузку большого файла есть только один буфер. */
