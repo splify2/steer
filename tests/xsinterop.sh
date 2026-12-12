@@ -6,10 +6,12 @@ b=${BUILD:-build}
 w=$b/wolfssl-host
 ng=$b/ngtcp2-host/libngtcp2-cc.a
 lib=$w/libwolfssl-cc.a
+"$cc" -O2 -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections $(make -s print-inc) -o "$b/xspathmatch" tests/xspathmatch.c src/proto/xsteer/xspath.c
+"$b/xspathmatch"
 # shellcheck disable=SC2046
 "$cc" -O2 -Wall -Wextra -DQC_WITH_SERVER -ffunction-sections -fdata-sections -Wl,--gc-sections \
     $(make -s print-inc) $(cat "$ng.cflags" "$lib.cflags") -Itests -o "$b/xsinterop" \
-    tests/xsinterop.c tests/xsinterop-route.c src/tunnel/tun.c src/proto/xsteer/xsroute.c \
+    tests/xsinterop.c tests/xsinterop-route.c tests/xsinterop-switch.c src/tunnel/tun.c src/proto/xsteer/xsroute.c \
     src/platform/platform.c src/platform/openwrt.c src/platform/android.c src/profile/profile.c \
     src/proto/xsteer/xsquic.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c \
     src/proto/xsteer/xsprovider.c src/proto/xsteer/xscert.c src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c \

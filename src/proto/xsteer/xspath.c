@@ -78,7 +78,7 @@ uint32_t xp_available(struct xp_cap c) {
 }
 static int limited(struct xp_cap c, uint64_t hi) {
     return (c.cpu && (uint64_t)c.cpu*9 <= hi*10) ||
-        ((c.limit || (c.busy && c.uplink)) && (uint64_t)xp_available(c)*9 <= hi*10);
+        (c.limit && (uint64_t)xp_available(c)*9 <= hi*10);
 }
 void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote) {
     if (r->rtt && (!d->base || d->base > r->rtt)) d->base = r->rtt;
@@ -110,6 +110,8 @@ void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remot
             }
         }
     }
+    d->flat_windows = d->candidate ? d->flat_windows+1 : 0;
+    d->candidate = d->flat_windows>=2;
     d->streak = next == XP_SHELF ? d->streak+1 : 0;
     if (next == XP_SHELF && d->streak < 2) next = XP_UNKNOWN;
     if (next) {
@@ -126,9 +128,10 @@ void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t 
                 uint64_t received, struct xp_stats stats) {
     uint64_t ms = now - m->at;
     r->received = received;
-    r->rate = r->loss = 0;
+    r->rate = r->loss = m->outgoing = 0;
     if (m->at && ms && ms <= 6000 && ack >= m->ack && received >= m->received) {
         uint64_t a = ack-m->ack, b = received-m->received;
+        m->outgoing = clamp32(a*8/ms);
         r->rate = clamp32((a>b?a:b)*8/ms);
         if (stats.sent > m->prev.sent && stats.lost > m->prev.lost)
             r->loss = min32(1000,max32(1,clamp32((stats.lost-m->prev.lost)*1000/(stats.sent-m->prev.sent))));
@@ -245,6 +248,28 @@ done:
     free(l);
     return rc;
 }
+/* Оператор подписал адреса и права. Хаб дополняет их свежими оценками
+ * межнодового плеча только для сортировки кандидатов. Индексы в исходном
+ * каталоге сохраняются даже при локальном отзыве одного из ключей. */
+int xp_update(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now) {
+    if (n<6 || memcmp(b,"XSQ2",4)) return xp_verify(out,b,n,t,now);
+    size_t size=((size_t)b[4]<<8)+b[5];
+    b+=6;
+    if (size>n-6 || size<132 || memcmp(b,"XSN2",4) || xp_verify(out,b,size,t,now) || n-6-size!=(size-84)/48*8) return -1;
+    const uint8_t *rates=b+size;
+    for (size_t i=0;i<(size-84)/48;i++) {
+        uint32_t rate=get32(rates+i*8), rtt=get32(rates+i*8+4);
+        if (!rate || !rtt) continue;
+        for (unsigned j=0;j<out->count;j++) {
+            struct xp_node *v=&out->node[j];
+            if (memcmp(b+20+i*48,v->key,32)) continue;
+            v->rate=v->rate?min32(v->rate,rate):rate;
+            v->rtt=max32(v->rtt,rtt);
+        }
+    }
+    return 0;
+}
+
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c) {
     if (c->nodes_n && c->nodes_n<=XP_MAX &&
         !xp_verify(out,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) {
@@ -278,8 +303,10 @@ void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap r
         used=snprintf(buf,n,"Скорость упирается в ~%.1f Мбит/с, обе стороны могут ~%.1f. Похоже на ограничение пути (%u%%).",
             r->shelf/1000.,min32(xp_available(r->cap),xp_available(remote))/1000.,r->confidence);
     else used=snprintf(buf,n,"%s",why[r->kind]);
+    if (r->action && r->kind==XP_UNKNOWN && r->shelf)
+        used=snprintf(buf,n,"Прежняя полка ~%.1f Мбит/с.",r->shelf/1000.);
     if (r->action && used>=0 && (size_t)used<n)
-        snprintf(buf+used,n-(size_t)used," %s, %s, проба %.1f Мбит/с.",
+        snprintf(buf+used,n-(size_t)used," %s, %s, проба %.1f Мбит/с, сейчас %.1f Мбит/с.",
             r->action==1?"Смена прямого пути":r->action==2?"Через входную ноду":"Возврат на основной путь",
-            r->transport==2?"QUIC":"TCP",r->result/1000.);
+            r->transport==2?"QUIC":"TCP",r->result/1000.,r->rate/1000.);
 }

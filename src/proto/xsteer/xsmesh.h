@@ -7,12 +7,15 @@ struct xp_dial {
     const struct xs_secrets *sec;
     uint32_t mark;
     int required;
+    const struct xp_list *directory;
 };
 int xp_dial(const struct xp_dial *d, const struct xp_path *p);
 int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
              const struct xp_report *r, struct xp_quality *q);
 int xp_serve(struct xs_session *s, const struct xs_conf *c, const struct xs_secrets *sec, int nested);
 struct xp_stats xp_stats(int fd);
+void *xp_mesh_loop(void *arg);
+void xp_links(FILE *out, int comma);
 void xp_status(FILE *f, const struct xp_report *r, struct xp_cap remote);
 void xp_reply(struct xs_session *s, const struct xs_conf *c, struct xp_meter *m, struct xp_report *peer,
               uint32_t id);

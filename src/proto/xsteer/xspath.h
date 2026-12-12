@@ -5,7 +5,7 @@
 
 enum { XP_UNKNOWN, XP_SHELF, XP_CONGESTION, XP_ENDPOINT };
 enum { XP_REPORT = 7, XP_REPLY, XP_PROBE, XP_BURST, XP_DONE, XP_RELAY, XP_READY };
-enum { XP_SIZE = 72, XP_NODES = 256, XP_MAX = XS_DIRECTORY_MAX };
+enum { XP_SIZE=72, XP_NODES=256, XP_MAX=XS_DIRECTORY_MAX, XP_UPDATE_MAX=6+XP_MAX+8*XP_NODES };
 
 struct xp_node {
     char name[254];
@@ -30,14 +30,15 @@ struct xp_report {
 struct xp_sample { uint32_t rate, rtt, loss; };
 struct xp_detector {
     struct xp_sample window[6];
-    unsigned pos, base, streak, misses, kind, confidence, shelf, candidate;
+    unsigned pos, base, streak, flat_windows, misses, kind, confidence, shelf, candidate;
 };
 struct xp_stats { uint64_t sent, lost; uint32_t rtt, estimate; };
 struct xp_meter {
     struct xp_detector detector;
     struct xp_stats prev;
     uint64_t at, ack, received;
-    uint32_t peak, age;
+    uint32_t peak, age, outgoing;
+    struct xp_cap local;
 };
 struct xp_quality { uint32_t rate, rtt; };
 uint64_t xp_us(void);
@@ -50,6 +51,7 @@ void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t 
                 uint64_t received, struct xp_stats stats);
 void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now);
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);
+int xp_update(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c);
 int xp_better(struct xp_quality q, struct xp_quality base, int home, uint32_t shelf);
 void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap remote);
