@@ -33,20 +33,23 @@ cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; rm -rf "$W";
 trap cleanup EXIT INT TERM
 
 BASE=$((21000 + $$ % 20000))
-ECHO=$((BASE + 1)); XP_VIS=$((BASE + 2)); XP_PLAIN=$((BASE + 3)); SB_VIS=$((BASE + 4))
+BAD=$((BASE + 5)); ECHO=$((BASE + 1)); XP_VIS=$((BASE + 2)); XP_PLAIN=$((BASE + 3)); SB_VIS=$((BASE + 4))
 U=00000000-0000-0000-0000-000000000001
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$W/k.pem" -out "$W/c.pem" \
 	-subj "/CN=test.example" -days 2 -addext "subjectAltName=DNS:test.example" 2>/dev/null
 PCS=$(openssl x509 -in "$W/c.pem" -outform DER | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n')
 
-python3 - "$ECHO" <<'PY' &
-import socket, sys
+python3 - "$ECHO" "$BAD" <<'PY' &
+import socket, sys, select
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.1", int(sys.argv[1])))
+bad = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+bad.bind(("127.0.0.1", int(sys.argv[2])))
 while True:
-    d, a = s.recvfrom(65535)
-    s.sendto(b"echo:" + d, a)
+    for sock in select.select([s, bad], [], [])[0]:
+        d, a = sock.recvfrom(65535)
+        sock.sendto(b"echo:" + (d if sock is s else d[:-1] + b"!"), a)
 PY
 PIDS="$PIDS $!"
 
@@ -81,6 +84,7 @@ EOF
 fi
 sleep 2
 
+export XUDP_CHECK_ECHO=1
 FAILS=0
 run() { # название порт flow
 	name=$1; port=$2; flow=$3
@@ -94,6 +98,11 @@ run() { # название порт flow
 		fi
 	done
 	unset BURST || true
+	# Тот же размер, испорчен только последний байт. Таймаут или отказ соединения не считается.
+	rc=0
+	out=$(timeout 40 "$PROBE" "$url" 127.0.0.1 "$BAD" 1 2>&1) || rc=$?
+	if [ "$rc" = 7 ]; then echo "  ok   $name (подмена обнаружена)"
+	else echo "  FAIL $name (подмена, код $rc)"; echo "$out"; FAILS=$((FAILS + 1)); fi
 }
 [ $HAVE_X = 1 ] && run "Xray, vision: Mux и XUDP" $XP_VIS xtls-rprx-vision
 [ $HAVE_X = 1 ] && run "Xray, без flow: команда 2" $XP_PLAIN ""
