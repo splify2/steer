@@ -23,7 +23,7 @@ static int cc_list(const struct pk_out *o, const char *key, char (**cc)[3], size
     *cc = NULL;
     *n = 0;
     if (pk_key_strs(o, key, &s, &k) != 0) return -1;
-    if (!k) return 0;
+    if (!k) { free(s); return 0; }
     *cc = calloc(k, 3);
     if (!*cc) { free(s); return -1; }
     for (size_t i = 0; i < k; i++) snprintf((*cc)[i], 3, "%.2s", s[i]);
@@ -32,7 +32,17 @@ static int cc_list(const struct pk_out *o, const char *key, char (**cc)[3], size
     return 0;
 }
 
-int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn) {
+static void tun_free(struct pk_tun *t) {
+    free(t->nodes);
+    free(t->chosen);
+    free(t->excl.cc);
+    free(t->excl.only);
+    free(t->excl.names);
+    free(t->excl.only_names);
+    memset(t, 0, sizeof(*t));
+}
+
+static int tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn) {
     memset(t, 0, sizeof(*t));
     t->sub_file = pk_key_str(o, "subscription");
     if (!t->sub_file || !*t->sub_file) {
@@ -81,6 +91,12 @@ int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn
     long tol = pk_key_long(o, "tolerance", -1);
     if (tol >= 0) { p->tolerance_ms = (int)tol; p->tol_set = 1; }
     return 0;
+}
+
+int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn) {
+    int rc = tun_load(o, t, err, errn);
+    if (rc) tun_free(t);
+    return rc;
 }
 
 int pk_tun_check(const struct pk_tun *t, char *err, size_t errn) {
@@ -177,12 +193,13 @@ int pk_tun_check_hook(int (*extra)(const struct pk_tun *t, const struct pk_out *
     snprintf(o.tun.name, sizeof o.tun.name, "%s", pkj_str(pkj_get(o.output, "name")) ? pkj_str(pkj_get(o.output, "name")) : "");
     snprintf(o.kind, sizeof o.kind, "%s", pkj_str(pkj_get(o.output, "kind")) ? pkj_str(pkj_get(o.output, "kind")) : "");
     struct pk_tun t;
-    if (pk_tun_load(&o, &t, err, sizeof err) != 0 || pk_tun_check(&t, err, sizeof err) != 0 ||
-        (extra && extra(&t, &o, err, sizeof err) != 0)) {
-        fprintf(stderr, "%s\n", err);
-        return 2;
-    }
-    return 0;
+    int bad = pk_tun_load(&o, &t, err, sizeof err) != 0 ||
+              pk_tun_check(&t, err, sizeof err) != 0 ||
+              (extra && extra(&t, &o, err, sizeof err) != 0);
+    if (bad) fprintf(stderr, "%s\n", err);
+    tun_free(&t);
+    pkj_free(o.doc);
+    return bad ? 2 : 0;
 }
 
 void pk_diag_json(char **buf, const char *id, const char *verdict, const char *what, const char *why) {

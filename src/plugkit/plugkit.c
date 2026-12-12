@@ -3,6 +3,7 @@
 #include "plugkit.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -146,7 +147,10 @@ int pk_key_ints(const struct pk_out *o, const char *key, int **out, size_t *n) {
     if (!a) return -1;
     for (size_t i = 0; i < k; i++) {
         long v;
-        if (pkj_long(j->t == PKJ_ARR ? j->v[i] : j, &v) != 0) { free(a); return -1; }
+        if (pkj_long(j->t == PKJ_ARR ? j->v[i] : j, &v) != 0 || v < INT_MIN || v > INT_MAX) {
+            free(a);
+            return -1;
+        }
         a[i] = (int)v;
     }
     *out = a;
@@ -249,12 +253,12 @@ int pk_main(int argc, char **argv, const char *id, const char *version, const st
         argc -= 2;
         i--;
     }
-    /* hello — первое, что видит ядро (steer-api.md, 2.1): версия API, своя версия, id. */
-    evline_emit("hello", "api", EVLINE_STR, PK_API, "ver", EVLINE_STR, version, "mod", EVLINE_STR, id,
-                (const char *)NULL);
     /* Запись в закрытое соединение — отказ записи, а не смерть процесса со всеми соединениями
      * (прежний довод cli/modcmd.c: TLS пишет в сокет без MSG_NOSIGNAL). */
     signal(SIGPIPE, SIG_IGN);
+    /* hello — первое, что видит ядро (steer-api.md, 2.1): версия API, своя версия, id. */
+    evline_emit("hello", "api", EVLINE_STR, PK_API, "ver", EVLINE_STR, version, "mod", EVLINE_STR, id,
+                (const char *)NULL);
     if (argc < 2) {
         fprintf(stderr, "%s: нужна подкоманда:", id);
         for (size_t i = 0; i < n; i++) fprintf(stderr, " %s", cmds[i].name);
@@ -316,7 +320,11 @@ int pk_main(int argc, char **argv, const char *id, const char *version, const st
         pk_fail("%s: нужен --conf — файл настройки выхода (его пишет ядро steer; steer helper-conf <выход>)",
                 c->name);
     }
-    return c->run(&a);
+    int rc = c->run(&a);
+    free(a.pos);
+    free(a.fk);
+    free(a.fv);
+    return rc;
 }
 
 /* ---- раздел программ (PK_PROGRAM) ---- */

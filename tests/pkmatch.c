@@ -11,6 +11,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #include "pktun.h"
 #include "plugkit.h"
@@ -212,7 +214,13 @@ static void t_conf(const char *dir) {
     char line[64] = "";
     if (s) { if (!fgets(line, sizeof line, s)) line[0] = '\0'; fclose(s); }
     check_s("  содержимое", "{\"up\":true}\n", line);
+    free(e.chosen);
+    free(t.chosen); free(t.nodes); free(t.excl.cc); free(t.excl.names);
+    pkj_free(o.doc);
+    free(o.conf_path); free(o.etc); free(o.state); free(o.plugin_state);
+    free(o.plugin_conf); free(o.plugin_dir); free(o.fakeip); free(o.platform);
     unlink(o.status_path);
+    free(o.status_path);
     unlink(path);
 }
 
@@ -229,6 +237,80 @@ static const struct pk_cmd CMDS[] = {
     { "x-probe", "<выход|/файл>", 1, 1, "node: insecure", "проба", 0, r_probe },
 };
 
+/* Считаем только calloc внутри проверяемого вызова, не затрагивая libc. */
+static void *held[128];
+static size_t held_n;
+static int tracking;
+void *__real_calloc(size_t n, size_t size);
+void __real_free(void *p);
+void *__wrap_calloc(size_t n, size_t size) {
+    void *p = __real_calloc(n, size);
+    if (p && tracking) {
+        if (held_n >= sizeof held / sizeof *held) abort();
+        held[held_n++] = p;
+    }
+    return p;
+}
+void __wrap_free(void *p) {
+    if (tracking)
+        for (size_t i = 0; i < held_n; i++)
+            if (held[i] == p) { held[i] = held[--held_n]; break; }
+    __real_free(p);
+}
+
+static void t_cleanup(void) {
+    int *numbers = NULL;
+    size_t count = 0;
+    struct pk_out o = { .keys = J("{\"list\":[1,4294967297]}") };
+    check("номер не помещается в int", -1, pk_key_ints(&o, "list", &numbers, &count));
+    free(numbers);
+    pkj_free((struct pkj *)o.keys);
+    struct pk_tun t;
+    char err[160];
+    o.keys = J("{\"subscription\":\"s\",\"nodes\":[1],\"exclude\":[\"RU\"],\"only\":42}");
+    tracking = 1;
+    check("ошибка после выделения списков", -1, pk_tun_load(&o, &t, err, sizeof err));
+    tracking = 0;
+    check("списки освобождены при отказе", 0, held_n);
+    held_n = 0;
+    pkj_free((struct pkj *)o.keys);
+
+    int fds[2], saved = dup(0);
+    if (saved < 0 || pipe(fds) || dup2(fds[0], 0) < 0) exit(2);
+    close(fds[0]);
+    dprintf(fds[1], "{\"output\":{\"keys\":{\"subscription\":\"s\",\"nodes\":[1],\"only\":[]}}}");
+    close(fds[1]);
+    clearerr(stdin);
+    tracking = 1;
+    check("хук check: пустой список стран", 0, pk_tun_check_hook(NULL));
+    tracking = 0;
+    check("хук освободил документ и списки", 0, held_n);
+    held_n = 0;
+    if (dup2(saved, 0) < 0) exit(2);
+    clearerr(stdin);
+    close(saved);
+}
+
+static void t_closed_hello(void) {
+    pid_t pid = fork();
+    if (pid < 0) exit(2);
+    if (!pid) {
+        int fds[2];
+        if (pipe(fds)) _exit(2);
+        close(fds[0]);
+        char fd[32];
+        snprintf(fd, sizeof(fd), "%d", fds[1]);
+        unsetenv("STEER_SUPD");
+        setenv("STEER_EVENT_FD", fd, 1);
+        signal(SIGPIPE, SIG_DFL);
+        char *av[] = { "x", "x-probe", "/tmp/sub", NULL };
+        _exit(pk_main(3, av, "x", "1.0", CMDS, 1));
+    }
+    int st;
+    if (waitpid(pid, &st, 0) != pid) exit(2);
+    check("закрытая труба hello при ручном запуске", 7, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
 static void t_main(const char *dir) {
     char conf[512], txt[2048];
     snprintf(conf, sizeof conf, "%s/nl.json", dir);
@@ -237,7 +319,10 @@ static void t_main(const char *dir) {
     fputs(txt, f);
     fclose(f);
     char *a1[] = { "x", "x-probe", "/tmp/sub", "--node", "-1", "--insecure", NULL };
+    tracking = 1;
     check("main: код подкоманды", 7, pk_main(6, a1, "x", "1.0", CMDS, 1));
+    tracking = 0;
+    check("main: массивы аргументов освобождены", 0, held_n);
     check_s("main: позиционное, флаг со значением -1, флаг без значения", "x-probe|/tmp/sub|-1|i|-", g_seen);
     char *a2[] = { "x", "x-probe", "nl", "--conf", conf, NULL };
     check("main: с --conf", 7, pk_main(5, a2, "x", "1.0", CMDS, 1));
@@ -249,7 +334,9 @@ static void t_main(const char *dir) {
 int main(void) {
     char dir[] = "/tmp/pkmatch-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    t_closed_hello();
     t_json();
+    t_cleanup();
     t_names();
     t_conf(dir);
     t_main(dir);
