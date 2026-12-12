@@ -986,7 +986,7 @@ clean:
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
-	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
+	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/dns-pending $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
 
 $(BUILD)/hy2rasmbudget: tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h
 	@mkdir -p $(BUILD)
@@ -1338,3 +1338,11 @@ dns-burst-servfail-test: all
 	@if unshare -n true 2>/dev/null; then \
 	    unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'; \
 	else echo "dns-burst-servfail-test: нет прав на unshare -n — стенд пропущен"; fi
+
+.PHONY: dns-pending-test
+test: dns-pending-test
+dns-pending-test: $(BUILD)/dns-pending
+	python3 -B tests/dns_pending.py "$(abspath $(BUILD)/dns-pending)"
+$(BUILD)/dns-pending: tests/dns_pending.c $(DNSD_SRC) $(wildcard src/dnsd/*.h) src/lib/jsonw.c $(MODEL_KINDS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=getrandom,--wrap=send,--wrap=dup_ask -o $@ $< $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread

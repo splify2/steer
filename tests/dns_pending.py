@@ -1,0 +1,136 @@
+"""Очередь dnsd на петле. У каждого теста свой резолвер с чистой таблицей."""
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+BINARY = sys.argv.pop(1)
+LOCAL = "127.0.0.1"
+OPT = struct.pack("!BHHIH", 0, 41, 1232, 0x8000, 0)
+
+
+def query(i, name="same.test", flags=0x100, opt=b"", qt=1):
+    labels = b"".join(bytes([len(s)]) + s.encode() for s in name.split("."))
+    return struct.pack("!6H", i, flags, 1, 0, 0, int(bool(opt))) + labels + struct.pack("!BHH", 0, qt, 1) + opt
+
+
+def reply(q, code=0):
+    return q[:2] + bytes([0x81, 0x80 | code]) + q[4:]
+
+
+class Pending(unittest.TestCase):
+    def udp(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.settimeout(2)
+        s.bind((LOCAL, 0))
+        return s
+
+    def start(self, *args):
+        self.old = self.udp()
+        self.up = self.udp()
+        with self.udp() as port:
+            self.dst = port.getsockname()
+        self.client = self.udp()
+        self.client.connect(self.dst)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        spec = Path(tmp.name, "spec")
+        names = Path(tmp.name, "names")
+        names.write_text("ruled.test\n")
+        spec.write_text(f"""version: 2
+lan: {{ devices: [lo] }}
+outputs:
+  direct: {{ kind: direct }}
+lists:
+  names: {{ domains_file: "{names}" }}
+dns:
+  cache: 64
+  upstreams:
+    fast: {{ url: "udp://127.0.0.1:{self.up.getsockname()[1]}" }}
+rules:
+  - {{ name: chosen, to: [names], out: direct, resolve: realip, dns: fast }}
+""")
+        self.log = Path(tmp.name, "log")
+        with self.log.open("w") as log:
+            proc = subprocess.Popen([BINARY, "--listen-port", str(self.dst[1]), "--state-dir", tmp.name,
+                                     "--spec", str(spec), "--upstream-port", str(self.old.getsockname()[1]),
+                                     *args], stderr=log)
+        def stop():
+            proc.terminate()
+            proc.wait(timeout=3)
+        self.addCleanup(stop)
+        end = time.monotonic() + 3
+        while "listening on" not in self.log.read_text():
+            self.assertTrue(proc.poll() is None and time.monotonic() < end, self.log.read_text())
+            time.sleep(.01)
+
+    def test_client_header(self):
+        self.start()
+        self.client.send(b"x")
+        self.client.send(reply(query(1)))
+        self.client.send(query(2))
+        q, _ = self.old.recvfrom(4096)
+        self.assertEqual(q[2:], query(2)[2:])
+
+    def test_orig_id(self):
+        self.start("--upstream-origdst")
+        self.client.send(query(1))
+        self.client.send(query(2))
+        a, pa = self.old.recvfrom(4096)
+        b, pb = self.old.recvfrom(4096)
+        self.assertNotEqual(a[:2], b[:2])
+        self.old.sendto(reply(b), pb)
+        self.old.sendto(reply(a), pa)
+        self.assertEqual({self.client.recv(4096), self.client.recv(4096)}, {reply(query(1)), reply(query(2))})
+
+    def test_reuse(self):
+        self.start()
+        for i in range(65):
+            self.client.send(query(i))
+            q, peer = self.old.recvfrom(4096)
+            if i == 0:
+                delayed = reply(q, 3)
+            if i == 64:
+                self.old.sendto(delayed, peer)
+            self.old.sendto(reply(q), peer)
+            self.assertEqual(self.client.recv(4096), reply(query(i)))
+
+    def test_cache(self):
+        self.start()
+        hot = query(5, "hot.ruled.test")
+        self.client.send(hot)
+        q, peer = self.up.recvfrom(4096)
+        self.up.sendto(reply(q), peer)
+        self.assertEqual(self.client.recv(4096), reply(hot))
+        for i in range(1024):
+            self.client.send(query(i))
+            self.old.recvfrom(4096)
+        self.client.send(hot)
+        with self.subTest("кэш не требует места"):
+            self.assertEqual(self.client.recv(4096), reply(hot))
+        self.client.send(query(1025))
+        self.assertEqual(self.client.recv(4096), reply(query(1025), 2))
+
+    def test_send_error(self):
+        self.start()
+        q = query(7, "fail.test")
+        self.client.send(q)
+        self.assertEqual(self.client.recv(4096), reply(q, 2))
+
+    def test_timeout(self):
+        self.start()
+        with socket.create_connection(self.dst, 3) as c:
+            q = query(0x5678, "slow.ruled.test")
+            c.sendall(struct.pack("!H", len(q)) + q)
+            c.shutdown(socket.SHUT_WR)
+            self.assertEqual(c.recv(2 + len(q), socket.MSG_WAITALL), struct.pack("!H", len(q)) + reply(q, 2))
+            self.assertEqual(c.recv(1), b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

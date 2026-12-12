@@ -637,7 +637,7 @@ struct pending {
     /* Номер транзакции, с которым запрос пришёл ОТ КЛИЕНТА. Наверх уходит другой, наш, и в
      * ответе его надо вернуть на место: клиент сопоставляет ответ с запросом именно по нему. */
     uint16_t cli_id;
-    /* Поколение слота: младший байт нашего номера транзакции — это индекс слота, а старший —
+    /* Поколение слота: младшие биты номера транзакции — индекс слота, а старшие —
      * поколение. Без него запоздавший ответ на давно закрытое ожидание попал бы в чужой
      * слот, переиспользовавший тот же индекс. */
     uint8_t gen;
@@ -682,7 +682,8 @@ struct pending {
     /* Клиент для доли таблицы (pending_alloc, fakeip_client_key; 0 — петля, доли нет). Ставит
      * pending_alloc при выдаче места: вопрос этого места — его. */
     uint64_t ckey;
-    time_t expire;
+    time_t expire; /* CLOCK_MONOTONIC */
+    uint32_t order; /* порядок выдачи внутри одной секунды */
     /* Запрос ушёл на апстрим со своим транспортом (dup.h): его порядковый номер (0 — нет), чтобы
      * запоздалый ответ на прежнее содержимое слота не принять за ответ на нынешнее; соединение
      * клиента TCP (номер и поколение), которому ответ уйдёт; и признак «ответ положить в кэш» с
@@ -713,8 +714,7 @@ extern unsigned long g_other_fallback;
 int name_local(const char *q);
 
 extern struct pending g_pending[MAX_PENDING];
-extern uint8_t g_gen_next;
-uint8_t pending_next_gen(void);
+uint8_t pending_next_gen(const struct pending *p);
 /* Место таблицы для вопроса клиента from (доля на клиента — proxy.c, PENDING_PER_CLIENT); NULL —
  * мест нет. pending_client_count — сколько мест клиента занято. */
 struct pending *pending_alloc(const struct sockaddr_storage *from);

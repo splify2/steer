@@ -923,6 +923,20 @@ int main(void) {
               p3 != NULL && p3->ckey == fakeip_client_key(&cl[3]));
         for (int i = 0; i < MAX_PENDING; i++) pending_drop(&g_pending[i]);
         check("D6: после снятия счёт клиента — ноль", 0, (int)pending_client_count(k0));
+
+        /* Вся пачка пришла за одну секунду. Новый вопрос тоже получает тот же срок. */
+        for (int i = 0; i < MAX_PENDING / 8 + 2; i++) {
+            struct pending *p = pending_alloc(&cl[0]);
+            p->expire = base;
+            p->cli_id = (uint16_t)i;
+            pending_take(p);
+        }
+        int oldest = 0;
+        for (int i = 0; i < MAX_PENDING; i++) {
+            if (g_pending[i].in_use && g_pending[i].cli_id < 2) oldest++;
+            pending_drop(&g_pending[i]);
+        }
+        check("D6: из одновременной пачки вытеснены два первых вопроса", 0, oldest);
     }
 
     {
@@ -1821,16 +1835,14 @@ int main(void) {
          * дословно: слева — присваивание из handle_client_query, справа — сравнение из
          * handle_upstream_response. */
         int bad_gen = 0;
-        g_gen_next = 0;
         for (int round = 0; round < 256; round++) {
-            struct pending *p = &g_pending[round % MAX_PENDING];
-            p->gen = pending_next_gen();
+            struct pending *p = &g_pending[0];
+            p->gen = pending_next_gen(p);
             uint16_t tag = pending_tag(p);
             if (p->gen != (uint8_t)((tag >> PENDING_IDX_BITS) & PENDING_GEN_MASK))
                 bad_gen++;
         }
         check("поколение слота переживает весь круг счётчика (0..255)", 0, bad_gen);
-        g_gen_next = 0;
         memset(g_pending, 0, sizeof(g_pending));
 
         /* Два РАЗНЫХ вопроса в одном слоте с одним поколением — ровно тот случай, ради
