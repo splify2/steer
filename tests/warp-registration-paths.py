@@ -92,9 +92,18 @@ with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '405,200,429', RETRY='900')
     assert lines[-2] == 'down' and lines[-1].startswith('rate_limited'), lines
-    assert (d/'one.pending').exists()
+    # Отключение после POST сохраняет квитанцию. При включении нужен только PATCH.
+    pending = d/'one.pending'
+    receipt = pending.read_bytes()
+    settings = d/'plugins/conf/warpbox/settings.json'
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"registration_policy":{"builtin_bootstrap":false}}')
     lines, _ = run(d, 901, TUNNEL='1', SCRIPT='405,200')
+    assert lines == ['registration_failed'] and pending.read_bytes() == receipt, lines
+    settings.unlink()
+    lines, _ = run(d, 902, TUNNEL='1', SCRIPT='405,200')
     assert not posts(lines) and lines[-3:] == ['down', f'proof bootstrap {api} keygen=0', 'ok'], lines
+    assert not pending.exists()
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
