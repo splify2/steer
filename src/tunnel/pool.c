@@ -157,6 +157,7 @@ struct pl_sess {
     unsigned ep;                /* счёт смертей узлов на момент выбора (pl_stale) */
     int slot;                   /* -1 — нет */
     int nidx;                   /* индекс узла node; -1 — нет */
+    uint8_t retry_spare;              /* запасная закрыта или не открылась */
     uint8_t udp, opened, trace;        /* flow_open был, k — его ключ */
     struct flow_key k;
 };
@@ -325,6 +326,7 @@ static int pl_pick(const struct flow_key *k) {
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
+    s->retry_spare = 0;
     s->slot = slot;
     s->node = slot >= 0 ? pl_node(g_pl.slot[slot].node) : NULL;
     s->gen = slot >= 0 ? g_pl.slot[slot].gen : 0;
@@ -1594,7 +1596,7 @@ static int pl_spare_tail(unsigned d, unsigned i) {
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     struct pl_sess *s = sess;
-    if (!s->opened || !s->node) {
+    if (!s->node || s->retry_spare) {
         /* Привязка потока задаётся в pl_flow_open. У запасной после истечения
          * срока или отказа остаётся старый node, выбираем живой слот заново. */
         pthread_mutex_lock(&g_pl.mu);
@@ -1615,6 +1617,7 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
         if (pick < 0) return TR_ECONNECT;
     }
     int rc = g_pl.in->connect(s->node, INNER(s), timeout_s);
+    if (rc && !s->opened) s->retry_spare = 1;
     pl_seen(s, rc);
     return rc;
 }
@@ -1638,7 +1641,11 @@ static void pl_take(void *dst, void *src) {
     s->nidx = -1;
 }
 
-static void pl_close(void *sess) { g_pl.in->close(INNER(sess)); }
+static void pl_close(void *sess) {
+    struct pl_sess *s = sess;
+    g_pl.in->close(INNER(sess));
+    if (!s->opened) s->retry_spare = 1;
+}
 
 static void pl_clear(void *sess) {
     struct pl_sess *s = sess;
@@ -1646,6 +1653,7 @@ static void pl_clear(void *sess) {
     s->slot = -1;
     s->nidx = -1;
     s->opened = 0;
+    s->retry_spare = 0;
     g_pl.in->clear(INNER(s));
 }
 
