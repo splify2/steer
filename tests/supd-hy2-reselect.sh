@@ -19,5 +19,6 @@ for f in $(profile_var CORE_SRC); do
 done
 ${CC:-cc} "$@" $(profile_var THIRD_DEFS) "$out/supd.o" "$out/fixture.o" \
     -Wl,--gc-sections,--wrap=fork,--wrap=kill,--wrap=pipe2,--wrap=waitpid,--wrap=loop_child,--wrap=loop_fd_add \
+    -Wl,--wrap=realloc,--wrap=strdup \
     -pthread -ldl -o "$out/test"
 "$out/test"

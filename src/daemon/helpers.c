@@ -109,10 +109,11 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
             if (k >= max) { kind_helper_free(&hp); continue; }
             struct helper *h = &out[k];
             memset(h, 0, sizeof(*h));
-            if (!hp.cmd || helper_launch_set(h, &hp) != 0) {
-                helper_launch_free(h);
+            if (!hp.cmd) { kind_helper_free(&hp); continue; }
+            if (helper_launch_set(h, &hp) != 0) {
                 kind_helper_free(&hp);
-                continue;
+                helpers_launch_free(out, k);
+                return SIZE_MAX;
             }
             k++;
             snprintf(h->name, sizeof(h->name), "%s", o->name);
@@ -133,10 +134,11 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
         if (k >= max) { kind_helper_free(&hp); continue; }
         struct helper *h = &out[k];
         memset(h, 0, sizeof(*h));
-        if (!hp.cmd || helper_launch_set(h, &hp) != 0) {
-            helper_launch_free(h);
+        if (!hp.cmd) { kind_helper_free(&hp); continue; }
+        if (helper_launch_set(h, &hp) != 0) {
             kind_helper_free(&hp);
-            continue;
+            helpers_launch_free(out, k);
+            return SIZE_MAX;
         }
         k++;
         snprintf(h->name, sizeof(h->name), "%.31s", sv->name);

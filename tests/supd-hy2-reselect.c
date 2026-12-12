@@ -25,6 +25,17 @@ static struct supd_hy2_fixture f;
 static int writer = -1, terms, reap_during_stop;
 static pid_t last_pid = 10000;
 static int fail_add, killed, waited;
+static int fail_plan;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t n) {
+    if (fail_plan == 1 && n == sizeof(struct helper)) return NULL;
+    return __real_realloc(ptr, n);
+}
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *v) {
+    if (fail_plan == 2 && !strcmp(v, "dnsd")) return NULL;
+    return __real_strdup(v);
+}
 int __real_loop_child(struct loop *, pid_t, loop_child_cb, void *);
 int __wrap_loop_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
     if (fail_add == 1) return -1;
@@ -278,6 +289,28 @@ static void reloads(void) {
         teardown();
     }
 }
+/* Отказ при подготовке плана не означает, что все помощники удалены. */
+static void no_plan(void) {
+    static struct spec sp;
+    int failed = 0;
+    for (int i = 1; i <= 2; i++) {
+        setup();
+        daemon_state.sp = &sp;
+        daemon_state.have = 1;
+        struct supd_changes ch;
+        fail_plan = i;
+        supd_spec_changed(s, &ch, 0);
+        fail_plan = 0;
+        if (terms || slot()->gone || ch.helpers_n || ch.dnsd) {
+            fprintf(stderr, "ПРОВАЛ: остановка при нехватке памяти под %s\n", i == 1 ? "план" : "dnsd");
+            failed++;
+        }
+        supd_changes_free(&ch);
+        teardown();
+    }
+    assert(!failed);
+}
+
 int main(void) {
     for (int i = 1; i <= 2; i++) {
         fail_add = i;
@@ -286,6 +319,7 @@ int main(void) {
         teardown();
     }
     framing(); orders(); backoff(); repeated(); scopes(); reloads();
+    no_plan();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;
 }

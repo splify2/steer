@@ -1912,15 +1912,19 @@ static size_t supd_plan(struct supd *s) {
     size_t need = helpers_max(s->d->sp);
     if (need > s->fresh_cap) {
         struct helper *nf = realloc(s->fresh, need * sizeof(*nf));
-        if (!nf) return 0;
+        if (!nf) return SIZE_MAX;
         s->fresh = nf;
         s->fresh_cap = need;
     }
     n = helpers_plan(s->d->sp, s->fresh, s->fresh_cap - 1, NULL);
+    if (n == SIZE_MAX) return SIZE_MAX;
     if (dnsd_wanted()) {
         struct helper *h = &s->fresh[n++];
         memset(h, 0, sizeof(*h));
-        if (helper_set_cmd(h, "dnsd") != 0) { n--; return s->fresh_n = n; }
+        if (helper_set_cmd(h, "dnsd") != 0) {
+            helpers_launch_free(s->fresh, n - 1);
+            return SIZE_MAX;
+        }
         h->table = 1;
         h->sig = KIND_SIG_INIT;
         h->delay_ms = HELPERS_DELAY_MS;
@@ -1945,7 +1949,7 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     for (size_t i = 0; i < nfl; i++) s->dnsd_flags[i] = c->dnsd_flags[i];
     s->dnsd_flag_n = nfl;
     ssize_t el = readlink("/proc/self/exe", s->self, sizeof(s->self) - 1);
-    if (el <= 0) { free(s); return NULL; }
+    if (el <= 0) goto fail;
     s->self[el] = '\0';
     /* Шов стенда — тот же, что у `steer supervise`: помощником становится программа стенда. */
     const char *seam = getenv("STEER_SUPERVISE_EXE");
@@ -1954,10 +1958,16 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     s->tm = loop_timer_new(s->l, supd_timer, s);
     s->ad_tm = loop_timer_new(s->l, ad_timer, s);
     s->verdict_tm = loop_timer_new(s->l, verdict_timer, s);
-    if (!s->tm || !s->ad_tm || !s->verdict_tm) {
-        free(s);
-        return NULL;
-    }
+    if (!s->tm || !s->ad_tm || !s->verdict_tm) goto fail;
+    /* Сначала собрать весь план. До этого нельзя ни трогать прежние процессы,
+     * ни публиковать супервизор для status. Первый план сразу становится набором. */
+    size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) goto fail;
+    s->set.h = s->fresh;
+    s->set.cap = s->fresh_cap;
+    s->set.n = fn;
+    s->fresh = NULL;
+    s->fresh_cap = s->fresh_n = 0;
     s->me = getpid();
     snprintf(s->tag, sizeof(s->tag), "STEER_SUPD=%d:%llu:%s", (int)s->me,
              proc_start(s->me), steer_state_dir());
@@ -1969,11 +1979,6 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     g_probe_sup = s;
     probe_source(probe_mem);
     status_extra_source(status_fields);
-    size_t fn = supd_plan(s);
-    if (fn && helpers_reserve(&s->set, fn) != 0) { free(s->fresh); free(s); return NULL; }
-    for (size_t i = 0; i < fn; i++)
-        if (helper_clone(&s->set.h[s->set.n], &s->fresh[i]) == 0) s->set.n++;
-    fn = s->set.n;
     if (d->have && fn == (size_t)(dnsd_wanted() && (!s->enabled || s->enabled())))
         fprintf(stderr, "steer[info] supervise: выходов со своим процессом в спеке нет\n");
     int dn = 0;
@@ -1981,6 +1986,14 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     if (!dn) orphan_stop();
     supd_kick(s);
     return s;
+fail:
+    loop_timer_free(s->verdict_tm);
+    loop_timer_free(s->ad_tm);
+    loop_timer_free(s->tm);
+    free(s->dnsd_flags);
+    free(s->fresh);
+    free(s);
+    return NULL;
 }
 
 /* Кого тронет сверка: помощник новый (или возвращён, пока прежний гас), с новой подписью,
@@ -2029,6 +2042,10 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
     if (ch) memset(ch, 0, sizeof(*ch));
     if (!s || s->stopping) return;
     size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) {
+        fprintf(stderr, "steer[warn] supervise: нет памяти для плана — состав прежний\n");
+        return;
+    }
     if (ch) changes_of(s, fn, ch);
     helpers_merge(&s->set, s->fresh, fn);
     helpers_compact(&s->set);

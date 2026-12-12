@@ -79,9 +79,12 @@ static int sup_list(const char *spec, struct helper **outp, size_t *n) {
         for (size_t i = 0; i < cfg.out_n; i++)
             if (cfg.out[i].over[0]) { if (registry_assign(&cfg, &e) < 0) err_die(&e); marks = 1; break; }
         size_t k = helpers_plan(&cfg, h, helpers_max(&cfg), &need);
+        if (k == SIZE_MAX) _exit(1);
         if (need && !marks) {
+            helpers_launch_free(h, k);
             if (registry_assign(&cfg, &e) < 0) err_die(&e);
             k = helpers_plan(&cfg, h, helpers_max(&cfg), NULL);
+            if (k == SIZE_MAX) _exit(1);
         }
         if (fwrite(&k, sizeof(k), 1, w) != 1) _exit(1);
         for (size_t i = 0; i < k; i++) if (helper_write(w, &h[i]) != 0) _exit(1);
@@ -98,16 +101,24 @@ static int sup_list(const char *spec, struct helper **outp, size_t *n) {
         out = calloc(k, sizeof(*out));
         ok = out != NULL;
         for (size_t i = 0; ok && i < k; i++) ok = helper_read(r, &out[i]) == 0;
-        if (!ok && out) { helpers_launch_free(out, k); }
     }
     if (r) fclose(r); else close(pfd[0]);
     int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || !ok) { free(out); return -1; }
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    if (got < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0 || !ok) {
+        if (out) helpers_launch_free(out, k);
+        free(out);
+        return -1;
+    }
     *outp = out;
     *n = k;
     return 0;
 }
+
+#ifdef STEER_HELPERS_FIXTURE
+int helpers_fixture_list(struct helper **out, size_t *n) { return sup_list("test", out, n); }
+#endif
 
 struct sup_run {
     const char *exe, *self, *spec;
