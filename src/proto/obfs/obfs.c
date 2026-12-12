@@ -318,7 +318,8 @@ int obfs_parse(const uint8_t *pkt, size_t n, struct obfs_seg *s) {
     if ((ip->vhl >> 4) != 4) return -1;
     size_t ihl = (size_t)(ip->vhl & 0x0F) * 4;
     if (ihl < sizeof(struct ip4_hdr) || n < ihl + sizeof(struct tcp_hdr)) return -1;
-    if (ip->proto != 6) return -1;
+    /* RAW отдаёт уже собранный пакет. Не принимать обрезанный хвост за GRO. */
+    if (ip->proto != 6 || ntohs(ip->len) != n || (ntohs(ip->off) & 0x3fff)) return -1;
 
     const struct tcp_hdr *t = (const struct tcp_hdr *)(pkt + ihl);
     size_t thl = (size_t)(t->off >> 4) * 4;
@@ -428,7 +429,7 @@ static void raw_filter(int fd, struct sock_filter *code, unsigned short n) {
 void obfs_filter_quad(int fd, uint32_t server_be, uint16_t sport, uint16_t dport) {
     struct sock_filter code[] = {
         BPF_STMT(BPF_LD  | BPF_W   | BPF_ABS, 12),                  /* ip saddr */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(server_be), 0, 5),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(server_be), 0, 6),
         BPF_STMT(BPF_LDX | BPF_B   | BPF_MSH, 0),                   /* X = ihl */
         BPF_STMT(BPF_LD  | BPF_H   | BPF_IND, 0),                   /* tcp sport */
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, sport, 0, 3),
@@ -643,6 +644,26 @@ static uint8_t *build_ahead(struct fconn *c, uint8_t *base, size_t plen, size_t 
     c->last_ack = now;
     c->unacked = 0;
     return seg;
+}
+
+/* Отбросить усечённые датаграммы до изменения seq и адреса возврата.
+ * Индекс записи k не опережает чтение, данные остаются на месте. */
+static int build_batch(struct fconn *c, int got, struct sockaddr_in *peer) {
+    long long t = now_ms();
+    int k = 0;
+    for (int i = 0; i < got; i++) {
+        if (g_mm[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
+        if (peer) *peer = g_from[i];
+        size_t len;
+        uint8_t *seg = build_ahead(c, g_bat_tx[i], g_mm[i].msg_len, &len, t);
+        g_iov[k].iov_base = seg;
+        g_iov[k].iov_len = len;
+        memset(&g_mm[k].msg_hdr, 0, sizeof(g_mm[k].msg_hdr));
+        g_mm[k].msg_hdr.msg_iov = &g_iov[k];
+        g_mm[k].msg_hdr.msg_iovlen = 1;
+        k++;
+    }
+    return k;
 }
 
 static int conn_send(int fd, struct fconn *c, uint8_t flags,
@@ -860,7 +881,11 @@ static int client_connect(struct fconn *c, int *raw_fd, uint32_t daddr, int dpor
     /* Фильтр ставится ДО первого SYN: между socket() и настройкой очередь успевает
      * набрать чужого, и на нагруженном роутере это тысячи пакетов. */
     obfs_filter_quad(*raw_fd, daddr, c->dport, c->sport);
-    if (conn_send(*raw_fd, c, TH_SYN, NULL, 0, OBFS_SYN_OPTS) != 0) return -1;
+    if (conn_send(*raw_fd, c, TH_SYN, NULL, 0, OBFS_SYN_OPTS) != 0) {
+        close(*raw_fd);
+        *raw_fd = -1;
+        return -1;
+    }
     c->state = ST_SYN_SENT;
     c->syn_tries = 1;
     c->last_rx = now_ms();
@@ -893,6 +918,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
         fprintf(stderr, LOG_W "%s: не занять %s:%d — %s\n", out_name, listen_addr,
                 listen_port, strerror(errno));
         evline_emit("down", "why", EVLINE_STR, "порт занят", (const char *)NULL);
+        close(udp);
         return 1;
     }
     int fl = fcntl(udp, F_GETFL, 0);
@@ -908,7 +934,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
      * respawn заодно не даёт молотить сеть, которой ещё нет. */
     if (client_connect(&c, &raw, sa.s_addr, server_port) != 0) {
         evline_emit("down", "why", EVLINE_STR, "сырой сокет недоступен", (const char *)NULL);
-        return 1;
+        goto done;
     }
     long long began = now_ms(), redial_at = 0;
     int redial_wait = REDIAL_MIN_MS;
@@ -932,7 +958,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
         if (n < 0 && errno != EINTR) break;
 
         /* Наружу: пачка датаграмм WireGuard → пачка сегментов, без копирования. */
-        if (n > 0 && (fds[0].revents & POLLIN)) {
+        if (n > 0 && (fds[0].revents & (POLLIN | POLLERR))) {
             for (;;) {
                 for (int i = 0; i < BATCH; i++) {
                     g_iov[i].iov_base = g_bat_tx[i] + HDR_ROOM;
@@ -947,22 +973,20 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                 if (got <= 0) break;
                 /* Отвечать надо тому, кто прислал последним: WireGuard может сменить
                  * исходный порт, и запомненный адрес обязан быть свежим. */
-                peer = g_from[got - 1];
-                peer_len = sizeof(struct sockaddr_in);
-                if (c.state != ST_EST) { dropped += (unsigned)got; continue; }
-
-                int k = 0;
-                long long tx_now = now_ms();     /* одно на пачку — см. build_ahead */
-                for (int i = 0; i < got; i++) {
-                    size_t seglen;
-                    uint8_t *seg = build_ahead(&c, g_bat_tx[i], g_mm[i].msg_len, &seglen, tx_now);
-                    g_iov[k].iov_base = seg;
-                    g_iov[k].iov_len = seglen;
-                    memset(&g_mm[k].msg_hdr, 0, sizeof(g_mm[k].msg_hdr));
-                    g_mm[k].msg_hdr.msg_iov = &g_iov[k];
-                    g_mm[k].msg_hdr.msg_iovlen = 1;
-                    k++;
+                if (c.state != ST_EST) {
+                    for (int i = got - 1; i >= 0; i--) {
+                        if (g_mm[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
+                        peer = g_from[i];
+                        peer_len = sizeof peer;
+                        break;
+                    }
+                    dropped += (unsigned)got;
+                    continue;
                 }
+                int k = build_batch(&c, got, &peer);
+                dropped += (unsigned)(got - k);
+                if (!k) continue;
+                peer_len = sizeof peer;
                 int sent = sendmmsg(raw, g_mm, (unsigned)k, 0);
                 if (sent < 0) {
                     /* Неудачная отправка — это потеря датаграммы, а НЕ повод рвать
@@ -995,7 +1019,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
 
         /* Обратно: пачка сегментов → пачка датаграмм, тоже без копирования: iovec
          * указывает прямо в нагрузку принятого пакета. */
-        if (n > 0 && (fds[1].revents & POLLIN)) {
+        if (n > 0 && (fds[1].revents & (POLLIN | POLLERR))) {
             for (;;) {
                 for (int i = 0; i < BATCH; i++) {
                     g_iov[i].iov_base = g_bat_rx[i];
@@ -1017,8 +1041,6 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                     if (s.saddr != c.daddr || s.sport != c.dport ||
                         s.daddr != c.saddr || s.dport != c.sport) continue;
 
-                    c.last_rx = now_ms();
-
                     if (s.flags & TH_RST) {
                         /* Только с номером, которого ждём (RFC 5961 §3): в рукопожатии — подтверждение нашего
                          * ISN + 1 (c.seq после SYN), дальше — ровно c.ack. Свой «сессии нет» сервер шлёт именно
@@ -1033,7 +1055,10 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                         closed = 1;
                         break;
                     }
-                    if (c.state == ST_SYN_SENT && (s.flags & TH_SYN) && (s.flags & TH_ACK)) {
+                    if (c.state == ST_SYN_SENT && (!(s.flags & TH_SYN) || !(s.flags & TH_ACK) || s.ack != c.seq))
+                        continue;
+                    c.last_rx = now_ms();
+                    if (c.state == ST_SYN_SENT) {
                         c.ack = s.seq + 1;
                         c.state = ST_EST;
                         conn_send(raw, &c, TH_ACK, NULL, 0, 0);
@@ -1073,7 +1098,10 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                 c.state = ST_CLOSED;
             } else {
                 c.seq -= 1;                     /* повтор SYN — тот же сегмент, тот же номер */
-                conn_send(raw, &c, TH_SYN, NULL, 0, OBFS_SYN_OPTS);
+                if (conn_send(raw, &c, TH_SYN, NULL, 0, OBFS_SYN_OPTS)) {
+                    c.seq++;
+                    c.last_tx = t;
+                }
                 c.syn_tries++;
             }
         }
@@ -1109,12 +1137,15 @@ int obfs_client(const char *out_name, const char *server, int server_port,
             if (client_connect(&c, &raw, sa.s_addr, server_port) != 0) {
                 evline_emit("down", "why", EVLINE_STR, "сырой сокет недоступен",
                              (const char *)NULL);
-                return 1;
+                goto done;
             }
             began = now_ms();
         }
     }
     evline_emit("down", "why", EVLINE_STR, "poll отказал", (const char *)NULL);
+done:
+    if (raw >= 0) close(raw);
+    close(udp);
     obfs_guard_down();
     return 1;
 }
@@ -1147,7 +1178,8 @@ struct sess {
     int udp;                    /* к локальному WireGuard */
     int tx;                     /* сырой сокет к этому клиенту */
     int used;
-    int hnext;                  /* следующая в цепочке хэша, -1 — нет */
+    int hnext;
+    uint32_t local, client_isn;                  /* следующая в цепочке хэша, -1 — нет */
     long long born;             /* когда пришёл SYN (для полуоткрытых) */
 };
 
@@ -1164,10 +1196,10 @@ static unsigned sess_hash(uint32_t caddr, uint16_t cport) {
     return h & (unsigned)(g_sess_cap * 2 - 1);
 }
 
-static struct sess *sess_find(uint32_t caddr, uint16_t cport) {
+static struct sess *sess_find(uint32_t caddr, uint16_t cport, uint32_t local) {
     if (!g_sess_cap) return NULL;
     for (int i = g_sbucket[sess_hash(caddr, cport)]; i >= 0; i = g_sess[i].hnext)
-        if (g_sess[i].c.daddr == caddr && g_sess[i].c.dport == cport) return &g_sess[i];
+        if (g_sess[i].c.daddr == caddr && g_sess[i].c.dport == cport && g_sess[i].local == local) return &g_sess[i];
     return NULL;
 }
 
@@ -1273,6 +1305,7 @@ static struct sess *sess_alloc(uint32_t caddr, uint16_t cport, uint32_t our_addr
     fcntl(slot->udp, F_SETFL, fl | O_NONBLOCK);
 
     slot->used = 1;
+    slot->local = our_addr;
     slot->c.daddr = caddr;
     slot->c.dport = cport;
     slot->c.sport = our_port;
@@ -1365,7 +1398,7 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         int n = poll(fds, (nfds_t)nf, TICK_MS * 5);
         if (n < 0 && errno != EINTR) break;
 
-        if (n > 0 && (fds[0].revents & POLLIN)) {
+        if (n > 0 && (fds[0].revents & (POLLIN | POLLERR))) {
           for (;;) {
             for (int i = 0; i < BATCH; i++) {
                 g_iov[i].iov_base = g_bat_rx[i];
@@ -1381,23 +1414,26 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                 if (obfs_parse(g_bat_rx[bi], g_mm[bi].msg_len, &s) != 0) continue;
                 if (s.dport != (uint16_t)listen_port) continue;
 
-                struct sess *ss = sess_find(s.saddr, s.sport);
+                struct sess *ss = sess_find(s.saddr, s.sport, s.daddr);
 
                 if ((s.flags & TH_SYN) && !(s.flags & TH_ACK)) {
-                    /* Повторный SYN по живой сессии — клиент, потерявший наш ответ:
-                     * отвечаем заново по той же записи, а не заводим вторую. */
+                    /* Запоздалый повтор не возвращает живую сессию в полуоткрытые.
+                     * У нового подключения с тем же портом свой сокет к WireGuard. */
+                    if (ss && ss->client_isn != s.seq) { sess_free(ss); ss = NULL; }
                     if (!ss) {
                         ss = sess_alloc(s.saddr, s.sport, s.daddr, (uint16_t)listen_port,
                                         fa.s_addr, forward_port);
                         if (!ss) continue;
-                    } else {
-                        ss->c.seq -= 1;         /* повтор того же SYN-ACK */
-                        if (ss->c.state == ST_EST) { g_half_n++; ss->born = now_ms(); }
+                        ss->client_isn = s.seq;
+                    } else if (ss->c.state == ST_EST) {
+                        continue;
+                    } else if (ss->c.syn_tries) {
+                        ss->c.seq--;
                     }
                     ss->c.ack = s.seq + 1;
                     ss->c.state = ST_SYN_RCVD;
                     ss->c.last_rx = now_ms();
-                    conn_send(ss->tx, &ss->c, TH_SYN | TH_ACK, NULL, 0, OBFS_OPT_SCALE);
+                    ss->c.syn_tries = conn_send(ss->tx, &ss->c, TH_SYN | TH_ACK, NULL, 0, OBFS_OPT_SCALE) == 0;
                     continue;
                 }
                 if (!ss) {
@@ -1450,7 +1486,6 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                     }
                     continue;
                 }
-                ss->c.last_rx = now_ms();
                 if (s.flags & TH_RST) {
                     /* Только с номером, которого ждём (RFC 5961 §3), — как у xsteer. Прежде любой RST с
                      * четвёркой клиента снимал сессию: слепому хватало перебора порта клиента. */
@@ -1458,7 +1493,11 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                     else rst_rejected("сервер");
                     continue;
                 }
-                if (ss->c.state == ST_SYN_RCVD && (s.flags & TH_ACK)) sess_est(ss);
+                if (ss->c.state == ST_SYN_RCVD) {
+                    if (!ss->c.syn_tries || !(s.flags & TH_ACK) || s.ack != ss->c.seq) continue;
+                    sess_est(ss);
+                }
+                ss->c.last_rx = now_ms();
                 if (s.plen && ss->c.state == ST_EST) {
                     if (obfs_ack_take(&ss->c.ack, s.seq, s.plen)) ss->c.unacked++;
                     send(ss->udp, s.payload, s.plen, MSG_NOSIGNAL);
@@ -1469,7 +1508,7 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         }
 
         for (int i = 1; i < nf; i++) {
-            if (!(fds[i].revents & POLLIN)) continue;
+            if (!(fds[i].revents & (POLLIN | POLLERR))) continue;
             struct sess *ss = &g_sess[map[i]];
             if (!ss->used || ss->udp != fds[i].fd) continue;      /* закрыта или заменена приёмом выше */
             for (;;) {
@@ -1484,18 +1523,8 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                 }
                 int got = recvmmsg(ss->udp, g_mm, BATCH, MSG_DONTWAIT, NULL);
                 if (got <= 0) break;
-                long long tx_now = now_ms();     /* одно на пачку — см. build_ahead */
-                for (int b = 0; b < got; b++) {
-                    size_t seglen;
-                    uint8_t *seg = build_ahead(&ss->c, g_bat_tx[b], g_mm[b].msg_len, &seglen,
-                                               tx_now);
-                    g_iov[b].iov_base = seg;
-                    g_iov[b].iov_len = seglen;
-                    memset(&g_mm[b].msg_hdr, 0, sizeof(g_mm[b].msg_hdr));
-                    g_mm[b].msg_hdr.msg_iov = &g_iov[b];
-                    g_mm[b].msg_hdr.msg_iovlen = 1;
-                }
-                if (sendmmsg(ss->tx, g_mm, (unsigned)got, 0) < 0 &&
+                int k = build_batch(&ss->c, got, NULL);
+                if (k && sendmmsg(ss->tx, g_mm, (unsigned)k, 0) < 0 &&
                     errno != ENOBUFS && errno != EAGAIN && errno != EWOULDBLOCK)
                     break;
                 if (got < BATCH) break;
@@ -1514,6 +1543,14 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         }
     }
     evline_emit("down", "why", EVLINE_STR, "poll отказал", (const char *)NULL);
+    for (int i = 0; i < g_sess_cap; i++) if (g_sess[i].used) sess_free(&g_sess[i]);
+    free(g_sess); g_sess = NULL;
+    free(g_sbucket); g_sbucket = NULL;
+    g_sess_cap = 0;
+    free(fds);
+    free(map);
+    close(rx);
+    if (tx0 >= 0) close(tx0);
     obfs_guard_down();
     return 1;
 }
