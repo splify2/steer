@@ -340,11 +340,12 @@ src/
               transport/ (transport.h — struct transport_ops и security_ops; transport.c —
               сборка ярусов и транспорт tcp; trdial.c — сокет до узла; trsec.c — none, tls,
               reality; trgrpc.c; trxhttp.c; trupgrade.c — запрос Upgrade по HTTP/1.1 и
-              httpupgrade; trws.c — кадры WebSocket; trpath.c — путь запроса Upgrade; trvenc.c —
+              httpupgrade; trws.c — кадры WebSocket; trpath.c — пути Upgrade и XHTTP; trvenc.c —
               VLESS encryption)
               vless/ (vlmain.c — подкоманды vless*, vldial.c — дайлер стека, client.c —
               vless_connect и проверка узла, vless_proto, vision, sub,
-              subfetch; sublink.c — ссылка узла и поля транспорта, общие с плагином proxy)
+              subfetch, subjson.h — общий разбор JSON конфигураций и extra,
+              sublink.c — ссылка узла и поля транспорта, общие с плагином proxy)
               proxy/ (trojan, shadowsocks, socks, http, vmess: pxwire, pxsub, pxdial, pxtrojan,
               pxss, pxsocks, pxhttp, pxvmess, pxmain — плагин proxy, docs/proxy.md)
               hysteria2/ (клиент hysteria2 на QUIC — плагин hysteria2, docs/hysteria2.md)
@@ -617,7 +618,7 @@ Steer не запускает лишнего ребёнка.
   слотами; адреса слотов и память заявок установщиков остаются на месте. Plain TCP не записывает буферы
   отключённых слоёв;
 - **дайлер** — протокол поверх транспорта: заголовок запроса, обёртки, разбор ответа, обрамление
-  датаграмм. Дайлеры — VLESS (`src/proto/vless/vldial.c`: заголовок VLESS, Vision, UDP командой 2) и
+  датаграмм. Дайлеры — VLESS (`src/proto/vless/vldial.c`: заголовок VLESS, Vision, UDP командой 2 или XUDP) и
   протоколы прокси (`src/proto/proxy`: trojan, shadowsocks, socks, http, vmess — по файлу на
   протокол; docs/proxy.md), а hysteria2 ходит своим путём (QUIC, `src/proto/hysteria2`). Подкоманды
   `steer vless*` / `steer proxy*` и выбор первого узла — в программе плагина (`vlmain.c`/`pxmain.c`),
@@ -676,6 +677,10 @@ struct security_ops {            /* none, tls, reality */
   рукопожатием — после него у tls и reality одни и те же записи TLS 1.3, — поэтому у
   `security_ops` одна функция, а поток после рукопожатия общий. Вторая связь xhttp (stream-up,
   packet-up) поднимается тем же `tr_link_open`, что и основная.
+  У WS и HTTPUpgrade выбор HTTP/1.1 задаёт транспорт. Для остальных соединений
+  с TLS список ALPN берётся из `tr_node`, при отсутствии — из профиля ClientHello.
+  Параметры TLS `alpn` и REALITY `pbk` занимают одно место в узле. Форматы полей
+  перечислены в [таблице совместимости VLESS](vless-compat.md).
 - **У дайлера нет своих `open_tcp`/`open_udp`.** Узел у протокола один на соединение (у пула узлов —
   свой у каждого соединения, без пула — один на процесс), связь — одна на поток
   клиента, и открывает её установщик стека (`connect`); TCP и UDP различаются флагом в
