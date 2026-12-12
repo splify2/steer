@@ -210,6 +210,65 @@ check "explain: тот же ответ, что у подкоманды" \
     "$("$BIN" explain 10.1.2.3 --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)" \
     "$(printf '%s' "$r" | j stdout)"
 
+# Пока nft держит explain или diag читает список, цикл должен принять следующий запрос.
+quick_version() {
+    python3 - "$tmp/s.sock" <<'PY'
+import socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(1)
+    s.connect(sys.argv[1])
+    s.sendall(b'version\n')
+    try:
+        print(int(b'"code":0' in s.recv(4096)))
+    except socket.timeout:
+        print(0)
+PY
+}
+mv "$tmp/bin/nft" "$tmp/bin/nft.orig"
+cat > "$tmp/bin/nft" <<EOF
+#!/bin/sh
+touch "$tmp/nft-started"
+read release < "$tmp/gate"
+exit 1
+EOF
+chmod +x "$tmp/bin/nft"
+mkfifo "$tmp/gate"
+ctl explain 10.1.2.3 > "$tmp/slow" &
+qpid=$!
+wait_for 'test -e "$tmp/nft-started"' 3
+check "explain ждёт nft, демон отвечает" 1 "$(quick_version)"
+timeout 3 sh -c 'echo ok > "$1"' sh "$tmp/gate"
+wait "$qpid"
+mv "$tmp/bin/nft.orig" "$tmp/bin/nft"
+
+sed 's/"kind":"interface","device":"lo"/"kind":"vless","sub_file":"\/tmp\/fixture.json"/' "$tmp/A.json" > "$tmp/spec.json"
+serve 0
+mv "$tmp/p1.lst" "$tmp/p1.save"
+mkfifo "$tmp/p1.lst"
+ctl diag > "$tmp/slow" &
+qpid=$!
+(
+    exec 3>"$tmp/p1.lst"
+    touch "$tmp/reading"
+    read release < "$tmp/gate"
+    printf '1.1.1.1 # "dns"\n' >&3
+) &
+wpid=$!
+if wait_for 'test -e "$tmp/reading"' 3; then
+    check "diag ждёт список, демон отвечает" 1 "$(quick_version)"
+    echo ok > "$tmp/gate"
+else
+    kill "$wpid" 2>/dev/null
+    check "diag начал читать список" 1 0
+fi
+wait "$wpid"
+wait "$qpid"
+check "кавычки в строке списка не ломают JSON diag" 1 \
+    "$(j stdout < "$tmp/slow" | python3 -c 'import json,sys; print(int(any(c["id"]=="resolver" for c in json.load(sys.stdin)["checks"])))' 2>/dev/null)"
+mv "$tmp/p1.save" "$tmp/p1.lst"
+cp "$tmp/A.json" "$tmp/spec.json"
+serve 0
+
 r="$(ctl vless-nodes vpn)"
 check "vless-nodes (команда плагина vless): выход vpn не вида vless — отказ подкоманды (код 2), не сервера" "2 -" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j error)"

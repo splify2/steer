@@ -51,21 +51,22 @@
  * соединения, трубы детей, сигналы и таймеры — всё в одном epoll, и без событий он спит без
  * срока. Команды делятся на два рода.
  *
- *   В процессе, из памяти: version, status, explain, conns, dns-log и файлы списков. Спеку и
+ *   В процессе: version, status, быстрый diag, conns, dns-log и файлы списков. Спеку и
  *   группы демон держит в памяти (state.h) — прочитанными при старте и перечитанными после
- *   apply и reload, — поэтому status и explain не читают спеку на каждый вызов и не платят
+ *   apply и reload, — поэтому status и diag не читают спеку на каждый вызов и не платят
  *   запуском движка. Ответ при этом ровно тот же, что у подкоманды: его печатает тот же код
- *   (status_answer, explain_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
+ *   (status_answer, diag_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
  *   stdout, — а stderr на время команды перенаправлен в файл в памяти. Одна правда на двоих,
  *   как и прежде, только без второго процесса.
  *
  *   Через ребёнка: apply и reload (план и применение изменившихся частей — apply-сверка,
- *   recon.c; у reload ещё dnsd-sig), check, diag, vless-probe, vless-nodes, sub-check — работа
+ *   recon.c; у reload ещё dnsd-sig), check, vless-probe, vless-nodes, sub-check — работа
  *   ядра, компиляция или долгий срок. Ребёнок — fork+exec самого себя с подкомандой, в
  *   своей группе процессов; его stdout и stderr — неблокирующие трубы в том же epoll, выход —
  *   через signalfd, срок — таймером цикла. Пока ребёнок работает, демон отвечает остальным:
  *   долгий vless-probe больше не держит status. Сбой в ребёнке (die, зависание на nft) по-
- *   прежнему задевает только его.
+ *   прежнему задевает только его. Для explain и долгих проверок diag достаточно fork:
+ *   ребёнок отвечает по снимку спеки и состояния демона.
  *
  *   Изменяющие команды (apply, check, reload, rm-file) идут по одной: следующая ждёт в очереди
  *   демона, пока не кончится предыдущая. Раньше это делал flock на ctl.lock между процессами-
@@ -171,6 +172,7 @@
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
+#include "torrent.h"
 
 /* Путь сокета по умолчанию — путь платформы (ctl_sock, src/platform/platform.h). */
 
@@ -747,8 +749,8 @@ static void boot_retry_arm(struct ctl_srv *s);
 
 static void mem_version(struct conn *c, struct cbuf *r);
 static void mem_status(struct conn *c, struct cbuf *r);
-static void mem_diag(struct conn *c, struct cbuf *r);
-static void mem_explain(struct conn *c, struct cbuf *r);
+static void st_report(struct conn *c);
+static int report_run(struct conn *c, FILE *out);
 static void mem_conns(struct conn *c, struct cbuf *r);
 static void mem_dns_log(struct conn *c, struct cbuf *r);
 static void ctl_do_put_file(struct conn *c, struct cbuf *r);
@@ -790,8 +792,8 @@ static void mem_plugin_event(struct conn *c, struct cbuf *r);
 static const struct ctl_cmd CTL_CMDS[] = {
     {"version",     NULL, mem_version, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"status",      NULL, mem_status, NULL, 0, 0, 1, {{CA_LIT, "--fast", "fast", 0, 0}}, 0, 0, 0},
-    {"diag",        NULL, mem_diag, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
-    {"explain",     NULL, mem_explain, NULL, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 0, 0, 0},
+    {"diag",        NULL, NULL, st_report, 0, 0, 0, {{0}}, 120, 0, 0},
+    {"explain",     NULL, NULL, st_report, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 120, 0, 0},
     {"check",       NULL, NULL, st_check,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"apply",       NULL, NULL, st_apply,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"reload",      NULL, NULL, st_reload, 0, 0, 0, {{0}}, 0, 1, 1},
@@ -1255,6 +1257,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         fcntl(pe[0], F_SETFL, ef | O_NONBLOCK) < 0 ||
         loop_fd_add(s->l, po[0], EPOLLIN, job_pipe, c) != 0 ||
         loop_fd_add(s->l, pe[0], EPOLLIN, job_pipe, c) != 0) goto fail;
+    if (!argv) fflush(stdout);
     pid_t pid = fork();
     if (pid > 0 && loop_child(s->l, pid, job_child, c) != 0) {
         /* Без SIGCHLD не освободится очередь изменяющих команд. */
@@ -1270,11 +1273,23 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) dup2(nul, 0);
-        dup2(po[1], 1);
-        dup2(pe[1], 2);
+        if (dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
         /* Сигналы цикла заблокированы, SIGPIPE игнорируется — и то и другое наследуется
          * через exec, а подкоманды рассчитывают на обычное поведение. */
         loop_child_reset();
+        if (!argv) {
+            /* Отчёт без exec: не удерживать чужие сокеты, трубы и блокировки. */
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3u, ~0u, 0) != 0)
+#endif
+            {
+                long mx = sysconf(_SC_OPEN_MAX);
+                if (mx < 0 || mx > 1048576) mx = 1048576;
+                for (int fd = 3; fd < mx; fd++) close(fd);
+            }
+            int rc = report_run(c, stdout);
+            _exit(fflush(stdout) == 0 ? rc : 1);
+        }
         if (pmem) putenv(pmem);
         setenv("STEER_ERR_JSON", "1", 1);   /* отказ подкоманды — ещё и строкой JSON с кодом (docs/errors.md) */
         if (pc && pc->ctl_context && owner_context(c, pc) != 0) _exit(1);
@@ -1562,48 +1577,59 @@ static void mem_status(struct conn *c, struct cbuf *r) {
     mem_end(&m, r, code);
 }
 
-/* diag из памяти — тем же кодом, что подкоманда (diag_emit), и без единого процесса: прежде это
- * был ребёнок `steerd diag`, а он сам запускал около двадцати (nft, pgrep, ip, пробы `nft -c`).
- * Спека и группы — демона, устройство — по выбору сторожа, как у status. Цикл на время отчёта
- * занят: проверки — вопросы ядру по netlink, обход /proc и чтение файлов списков (публичный
- * резолвер в списке канала vless), то есть миллисекунды, а не секунды пробы. */
-static void mem_diag(struct conn *c, struct cbuf *r) {
-    struct steerd *d = &c->srv->d;
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    if (!d->have) {
-        code = mem_no_spec(d);
-    } else if (spec_clone(d->view, d->sp) != 0) {
-        fputs("steer: нет памяти для копии спеки\n", stderr);
-        code = 2;
-    } else {
-        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
-        fwcheck_reset_cache();
-        code = diag_emit(d->view, d->gr, f, supd_dnsd_state(d->sup));
-        spec_release(d->view);
-    }
-    mem_end(&m, r, code);
-}
-
-static void mem_explain(struct conn *c, struct cbuf *r) {
+/* Отчёт по снимку из памяти. Не перечитываем файл: во время apply на диске уже
+ * может лежать другая спека. */
+static int report_run(struct conn *c, FILE *out) {
     struct steerd *d = &c->srv->d;
     const char *what = c->q.argv[0];
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    /* Тот же порядок проверок, что у подкоманды (main.c): форма аргумента, затем спека. */
-    if (!addr_ok(what) && !looks_like_name(what)) {
-        fprintf(stderr, "%s%s%s\n", "steer: ", "это не адрес и не имя: ", what);
-        code = 2;
-    } else if (!d->have) {
-        code = mem_no_spec(d);
-    } else {
-        code = explain_emit(d->sp, d->gr, what, f);
+    if (what && !addr_ok(what) && !looks_like_name(what)) {
+        fprintf(stderr, "steer: это не адрес и не имя: %s\n", what);
+        return 2;
     }
-    mem_end(&m, r, code);
+    if (!d->have) return mem_no_spec(d);
+    if (what) return explain_emit(d->sp, d->gr, what, out);
+    fwcheck_reset_cache();
+    return diag_emit(d->view, d->gr, out, supd_dnsd_state(d->sup));
+}
+
+/* В обычном случае diag обходится быстрыми запросами netlink. Проба IPv6 ждёт
+ * до 800 мс на выход, поиск публичных резолверов читает списки целиком, а
+ * проверка offload вызывает программу fw4. Цикл их ждать не должен. */
+static int diag_slow(const struct steerd *d) {
+    if (torrent_used(d->gr, 0) || plugin_queue_used(d->sp)) return 1;
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *o = &d->sp->out[i];
+        enum out_ipv6 mode = out_ipv6_mode(o);
+        if (mode == OUT_V6_ROUTED || mode == OUT_V6_NAT || out_has_cap(o, KC_FLOW_UDP)) return 1;
+    }
+    return 0;
+}
+
+static void st_report(struct conn *c) {
+    struct steerd *d = &c->srv->d;
+    int diag = !c->q.argc;
+    if (diag && d->have) {
+        /* Выбор устройств и стран читаем до fork: exitwatch_sample берёт мьютекс. */
+        if (spec_clone(d->view, d->sp)) {
+            resp_error(&c->resp, "internal", "нет памяти под ответ");
+            conn_reply(c);
+            return;
+        }
+        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
+    }
+    if (d->have && (!diag || diag_slow(d))) {
+        int rc = job_start(c, NULL, c->q.cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, sub_done);
+        if (diag) spec_release(d->view);
+        if (!rc) return;
+        resp_error(&c->resp, "internal", "не удалось запустить ядро");
+    } else {
+        struct mem_run m;
+        FILE *f = mem_begin(&m);
+        if (f) mem_end(&m, &c->resp, report_run(c, f));
+        else resp_error(&c->resp, "internal", "нет памяти под ответ");
+        if (diag) spec_release(d->view);
+    }
+    conn_reply(c);
 }
 
 static void mem_conns(struct conn *c, struct cbuf *r) {
