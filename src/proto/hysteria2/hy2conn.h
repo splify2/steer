@@ -106,7 +106,7 @@ const char *hy2c_strerror(int rc);
 struct hy2c_status {
     int up;                     /* QUIC поднят и авторизован */
     int udp_ok;                 /* сервер принимает UDP */
-    int brutal;                 /* работает Brutal (иначе BBR) */
+    int brutal;                 /* работает Brutal (иначе BBR или Reno) */
     uint64_t brutal_bps;
     uint32_t hs_ms;             /* рукопожатие + авторизация последнего подъёма, мс */
     uint64_t rtt_us;

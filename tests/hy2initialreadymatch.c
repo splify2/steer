@@ -19,12 +19,13 @@ void hy2_test_ready(const struct hy2_node *, const int *, const char *);
 
 void hy2c_refresh_addr(void) { abort(); }
 void hy2_test_state(const struct hy2_node *node);
-static int writing, calls, fail_write, fail_close;
+static int writing, calls, fail_write, fail_close, check_reno;
 void hy2c_status(struct hy2c_status *s) { assert(writing); memset(s,0,sizeof *s); }
 const struct pk_out *pk_out(void) { assert(writing); return NULL; }
 int pk_status_write(const struct pk_out *o, const char *json) {
     (void)o;
     assert(writing && json && strstr(json,"\"flows\":0"));
+    if (check_reno) assert(strstr(json,"\"cc\":\"reno\""));
     calls++;
     return fail_write ? -1 : 0;
 }
@@ -175,6 +176,9 @@ int main(void) {
     hy2_test_state(&other);
     fprintf(stderr,"статус: после ошибки потока %d, с повтором записи %d\n",partial,calls);
     assert(!partial && calls == 2);
+    check_reno = 1;
+    other.reno = 1;
+    hy2_test_state(&other);
     writing = 0;
     hy2_test_underlay(12);
     assert(probe_idle == 12);

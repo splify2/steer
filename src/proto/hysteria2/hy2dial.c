@@ -27,7 +27,7 @@ static const char *h2_peer(const void *ctx) {
 static void h2_describe(const void *ctx, char *out, size_t n) {
     const struct hy2_node *nd = ctx;
     snprintf(out, n, "%s (%s:%u hysteria2%s%s%s)", nd->name, nd->host, nd->port,
-             nd->up_bps ? " brutal" : " bbr", nd->obfs == 2 ? " +gecko" : nd->obfs ? " +salamander" : "",
+             nd->up_bps ? " brutal" : nd->reno ? " reno" : " bbr", nd->obfs == 2 ? " +gecko" : nd->obfs ? " +salamander" : "",
              nd->hop_n ? " +hop" : "");
 }
 

@@ -391,6 +391,17 @@ static void test_panels(void) {
     CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"udp\"]}",&n,1,&st)==1 && n.no_tcp && !n.no_udp);
     CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[]}",&n,1,&st)==1 && !n.no_udp && !n.no_tcp);
     CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"tcp\",\"udp\",\"sctp\"]}",&n,1,&st));
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":true}",&n,1,&st)
+          && n.no_pmtud && !n.no_gso && !n.reno);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":\"yes!\"}",&n,1,&st));
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":[]}",&n,1,&st));
+    CHECK(!hy2_parse_url("hy2://p@h?disablePathMTUDiscovery=1&disableGSO=true&congestion=reno",&n)
+          && n.no_pmtud && n.no_gso && n.reno);
+    CHECK(!hy2_parse_url("hy2://p@h?disablePathMTUDiscovery=false&congestion=bbr",&n)
+          && !n.no_pmtud && !n.no_gso && !n.reno);
+    CHECK(hy2_parse_url("hy2://p@h?disableGSO=typo",&n)==1);
+    CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, disable-mtu-discovery: true}]",&n,1,&st)
+          && n.no_pmtud);
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"
@@ -407,6 +418,9 @@ static void test_panels(void) {
     CHECK(hy2_parse_url("hy2://p@h?maxIdleTimeout=121s",&n)==1);
     CHECK(hy2_parse_url("hy2://p@h?maxStreamReceiveWindow=4294967296",&n)==1);
     CHECK(hy2_parse_url("hy2://p@h?minHopInterval=12s&maxHopInterval=7s",&n)==1);
+    CHECK(hy2_parse_sub(XR "{\"brutalUp\":\"10 Mbps\",\"congestion\":\"reno\","
+                        "\"disablePathMTUDiscovery\":true,\"disableGSO\":true}}}}",&n,1,&st)
+          && n.reno && n.no_pmtud && n.no_gso && !n.up_bps);
     #undef XR
 }
 

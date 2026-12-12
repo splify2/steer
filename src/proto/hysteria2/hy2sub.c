@@ -246,6 +246,23 @@ static const struct {
 };
 
 static int option_set(struct hy2_node *n, const char *key, const char *val) {
+    uint8_t *flag = NULL;
+    if (!strcasecmp(key,"disablePathMTUDiscovery") || !strcasecmp(key,"disable_path_mtu_discovery") ||
+        !strcasecmp(key,"disable-mtu-discovery")) flag = &n->no_pmtud;
+    else if (!strcasecmp(key,"disableGSO")) flag = &n->no_gso;
+    if (flag) {
+        if (truthy(val)) *flag = 1;
+        else if (!strcmp(val,"0") || !strcasecmp(val,"false") || !strcasecmp(val,"no")) *flag = 0;
+        else {
+            snprintf(n->skip_reason, sizeof n->skip_reason, "неверно задан %.36s", key);
+            return -1;
+        }
+        return 1;
+    }
+    if (!strcasecmp(key,"congestion")) {
+        n->reno = !strcasecmp(val,"reno");
+        return 1;
+    }
     if (!strcasecmp(key,"connection_receive_window")) key = "maxConnReceiveWindow";
     for (size_t i = 0; i < sizeof options / sizeof *options; i++) {
         if (strcasecmp(key, options[i].name) &&
@@ -645,7 +662,6 @@ static int json_options(const struct js *j, int obj, struct hy2_node *n) {
         g_jcut = 0;
         if (j_str(j,k,key,sizeof key) || g_jcut) continue;
         g_jcut = 0;
-        if (j->t[k+1].type != J_STR && j->t[k+1].type != J_PRIM) continue;
         if (j_str(j,k+1,val,sizeof val) || g_jcut) *val = 0;
         if (option_set(n,key,val) < 0) return 1;
     }
@@ -701,7 +717,8 @@ static int final_mask(const struct js *j, int fm, struct hy2_node *n) {
         if (j_option(j,qp,"brutalDown",bw,sizeof bw)) goto invalid;
         if (*bw) n->down_bps = bandwidth(bw, 1);
         if (j_option(j,qp,"congestion",bw,sizeof bw)) goto invalid;
-        if (!strcasecmp(bw,"bbr")) n->up_bps = 0;
+        /* В Xray явно выбранные Reno и BBR имеют приоритет над brutalUp. */
+        if (!strcasecmp(bw,"bbr") || !strcasecmp(bw,"reno")) n->up_bps = 0;
         if (json_options(j,qp,n)) return 1;
     }
     return 0;
@@ -854,7 +871,7 @@ static int sb_network(const struct js *j, int t, struct hy2_node *n) {
 static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
     static const char *const keys[] = {"type","tag","server","server_port","server_ports","password","tls","obfs",
         "up_mbps","down_mbps","hop_interval","hop_interval_max","network","idle_timeout","keep_alive_period",
-        "stream_receive_window","connection_receive_window"};
+        "stream_receive_window","connection_receive_window","disable_path_mtu_discovery","disableGSO","congestion"};
     static const char *const tlskeys[] = {"enabled","server_name","insecure","alpn"};
     static const char *const obkeys[] = {"type","password","min_packet_size","max_packet_size"};
     char type[32];
@@ -1043,7 +1060,8 @@ static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list,
     static const char *const keys[] = {
         "type","name","server","port","password","sni","skip-cert-verify","fingerprint",
         "obfs","obfs-password","obfs-min-packet-size","obfs-max-packet-size",
-        "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<","udp",NULL
+        "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<","udp",
+        "disable-mtu-discovery","disablePathMTUDiscovery","disableGSO","congestion",NULL
     };
     struct hy2_node n = {.hop_s=30};
     unsigned seen = 0, port = 0;
@@ -1087,7 +1105,7 @@ static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list,
             if (!strcasecmp(v,"false") || !strcmp(v,"0")) n.no_udp = 1;
             else if (!truthy(v)) bad = 1;
         }
-        else if (*v) bad = 1;
+        else if (option_set(&n,key,v) != 1 && *v) bad = 1;
     }
     if (!ours) { st->foreign++; return 0; }
     if (!n.port || (n.hop_n && port)) n.port = (uint16_t)port;

@@ -182,7 +182,7 @@ struct hq {
     /* Для чтения из других потоков (hy2c_status, hy2c_alive). */
     struct hy2c_status st;          /* под g_mu */
     uint64_t tx_bytes, tx_prev;     /* отправлено вверх всего / к прошлому тику STATUS_MS (только поток рабочего) */
-    uint64_t cap_bps, cur_bps;      /* предел Brutal узла после ответа сервера (0 — BBR) / доля, что стоит сейчас */
+    uint64_t cap_bps, cur_bps;      /* предел Brutal узла после ответа сервера (0 — BBR или Reno) / доля, что стоит сейчас */
     int busy;                       /* учтён в g_nbusy */
     uint64_t rx_seen;               /* сколько пакетов принял QUIC этого соединения */
     uint64_t rx_at_ms;              /* последний пакет от узла: атомарно */
@@ -383,10 +383,13 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     if (n->extra_n) c->insecure = 1;    /* сам список проверяем в auth_begin, до передачи пароля */
     else if (n->has_pin) c->pin_sha256 = n->pin;
     else c->tls = tls;                  /* с отпечатком цепочка не проверяется — свой контекст без корней */
-    /* Скорость: заданный up включает Brutal сразу, без него — BBR. Ответ сервера на авторизацию
-     * может это изменить (apply_cc). */
-    c->brutal_bps = n->up_bps;
-    c->bbr = n->up_bps == 0;
+    /* При выборе Reno начинаем с него: после /auth ngtcp2 умеет
+     * переключиться на Brutal, а обратно только на BBR. */
+    c->reno = n->reno;
+    c->brutal_bps = n->reno ? 0 : n->up_bps;
+    c->bbr = !n->reno && !n->up_bps;
+    c->no_pmtud = n->no_pmtud;
+    c->no_gso = n->no_gso;
     c->datagram_max = 1500;
     c->idle_ms = idle_ms(n);
     c->keepalive_ms = ping_ms(n);
@@ -481,23 +484,16 @@ static int auth_feed(uint8_t *buf, size_t *used, size_t cap, const uint8_t *d, s
     return -1;
 }
 
-/* Применить ответ сервера к перегрузке. Возвращает скорость Brutal, с которой соединение работает
- * дальше (0 — BBR).
- *
- * Правило ядра hysteria2 (core/client/client.go): сервер ответил `auto` (у него ignoreClientBandwidth)
- * — BBR; иначе Brutal на меньшую из «своя скорость» и «предел приёма сервера», причём предел 0
- * значит «без предела» и остаётся своя скорость. При пределе 0 тот же
- * выбор у Xray-core (transport/internet/hysteria/dialer.go). Начинали
- * с Brutal на своём up или с BBR без up, поэтому меняем только при
- * расхождении. */
+/* При auto или без up остаётся алгоритм узла. Иначе выбираем меньшую из
+ * скоростей клиента и сервера, ноль у сервера означает отсутствие предела. */
 static uint64_t apply_cc(struct qc *q, const struct hy2_node *n, const struct hy2_auth_resp *r) {
-    if (!n->up_bps) return 0;                                /* уже BBR */
+    uint64_t start = n->reno ? 0 : n->up_bps;
     uint64_t want = r->rx_auto ? 0 : ((r->rx == 0 || r->rx > n->up_bps) ? n->up_bps : r->rx);
-    if (want == n->up_bps) return want;
+    if (want == start) return want;
     if (qc_set_cc(q, want) != 0) {
-        fprintf(stderr, LOG_W2 "hysteria2: сервер просит %s, а сменить перегрузку на ходу не вышло — "
-                        "остаётся Brutal на up узла\n", want ? "меньшую скорость" : "BBR");
-        return n->up_bps;
+        fprintf(stderr, LOG_W2 "hysteria2: сменить перегрузку после авторизации не вышло — остаётся %s\n",
+                n->reno ? "Reno" : "Brutal на up узла");
+        return start;
     }
     return want;
 }
@@ -1209,7 +1205,7 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     char who[24] = "";
     if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
     fprintf(stderr, LOG_I2 "hysteria2: узел %s принял авторизацию за %u мс (%s%s%s%s)%s\n",
-            g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : "BBR",
+            g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : g_node->reno ? "Reno" : "BBR",
             h->st.udp_ok ? ", UDP" : ", без UDP", g_node->obfs == 2 ? ", Gecko" : g_node->obfs ? ", Salamander" : "",
             g_node->hop_n ? ", прыжки по портам" : "", who);
     start_waiting(h);

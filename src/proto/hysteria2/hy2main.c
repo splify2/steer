@@ -293,7 +293,7 @@ static void state_write(void) {
     } else if (gs == 2) fputs(",\"geo_failed\":true", f);
     fprintf(f, ",\"up\":%s,\"hs_ms\":%u,\"cc\":\"%s\",\"brutal_bps\":%llu,\"udp\":%s,\"obfs\":\"%s\","
                "\"hop\":%s,\"rtt_ms\":%llu,\"flows\":%u,\"error\":",
-            s.up ? "true" : "false", s.hs_ms, s.brutal ? "brutal" : "bbr",
+            s.up ? "true" : "false", s.hs_ms, s.brutal ? "brutal" : g_cur->reno ? "reno" : "bbr",
             (unsigned long long)s.brutal_bps, s.udp_ok ? "true" : "false",
             g_cur->obfs == 2 ? "gecko" : g_cur->obfs ? "salamander" : "", g_cur->hop_n ? "true" : "false",
             (unsigned long long)(s.rtt_us / 1000), s.flows);
