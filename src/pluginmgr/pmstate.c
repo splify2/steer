@@ -245,6 +245,61 @@ void pm_bad_set(struct pm_inst *p, const char *ver, const char *why) {
     p->nbad++;
 }
 
+/* Старая групповая установка записывала один тайм-аут всем участникам.
+ * Сравниваем только точную форму wait_outs + undo_apply, без номера
+ * возвращённой версии (например, у net1 и vless они разные). */
+static size_t rollback_timeout(const struct pm_inst *p, const struct pm_bad *b) {
+    const char prefix[] = "выход ", wait[] = " не поднялся за ", tail[] = " с — возвращена ";
+    const char *why = b->why;
+    if (!why || !p->repo || p->unsigned_ || !p->version || pm_ver_cmp(b->ver, p->version) <= 0 ||
+        strncmp(why, prefix, sizeof(prefix) - 1)) return 0;
+    const char *name = why + sizeof(prefix) - 1;
+    const char *end = strchr(name, ' ');
+    if (!end || end == name || strncmp(end, wait, sizeof(wait) - 1)) return 0;
+    const char *sec = end + sizeof(wait) - 1;
+    end = sec + strspn(sec, "0123456789");
+    if (end == sec || strncmp(end, tail, sizeof(tail) - 1) || !pm_ver_ok(end + sizeof(tail) - 1)) return 0;
+    return (size_t)(end - why);
+}
+
+/* Только ручной update. Одиночный отказ оставляем, в том числе при повторной
+ * неудаче: новая проверка уже не ставит такую же пометку соседям. */
+size_t pm_bad_clear_group(struct pm_state *s, const char *id) {
+    size_t gone = 0;
+    for (size_t i = 0; i < s->n; i++) {
+        struct pm_inst *p = &s->v[i];
+        if (id && strcmp(id, p->id)) continue;
+        for (size_t j = 0; j < p->nbad; j++) {
+            struct pm_bad *b = &p->bad[j];
+            size_t len = rollback_timeout(p, b);
+            if (!len) continue;
+            int shared = 0;
+            for (size_t k = 0; k < s->n; k++) {
+                struct pm_inst *q = &s->v[k];
+                if (q == p || !q->repo || strcmp(q->repo, p->repo)) continue;
+                for (size_t t = 0; t < q->nbad; t++) {
+                    struct pm_bad *other = &q->bad[t];
+                    if (rollback_timeout(q, other) != len || memcmp(b->why, other->why, len)) continue;
+                    free(other->why);
+                    other->why = NULL;
+                    shared = 1;
+                }
+            }
+            if (shared) { free(b->why); b->why = NULL; }
+        }
+    }
+    for (size_t i = 0; i < s->n; i++) {
+        struct pm_inst *p = &s->v[i];
+        size_t k = 0;
+        for (size_t j = 0; j < p->nbad; j++) {
+            if (!p->bad[j].why) { free(p->bad[j].ver); gone++; }
+            else p->bad[k++] = p->bad[j];
+        }
+        p->nbad = k;
+    }
+    return gone;
+}
+
 /* Пометки «не прошла проверку здоровья» с ошибкой перечитывания плагинов ядром снимаются: прежнее
  * поведение метило версию и тогда, когда ошибка была и до установки (спека сломана чем-то другим), и
  * версия застревала. Зовётся при переходе на новое ядро (migrate). Возвращает, сколько снято. */

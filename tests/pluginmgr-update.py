@@ -191,6 +191,32 @@ for mode in ("transient", "failed", "lost", "revived"):
         else:
             check((mode, action), result["ok"] and installed() == new and not bad, result)
 
+# Реестр старого migrate: одна и та же причина записана всем, хотя выход
+# только у vless. Нельзя стирать причины postinst и одиночные тайм-ауты.
+timeout = "выход loc_2p2num не поднялся за 60 с — возвращена "
+for label, target in (("retry-all", []), ("retry-one", ["warpbox"]), ("retry-lost", [])):
+    base, state, data = scenario(label)
+    for name in old:
+        data["plugins"][name]["bad_versions"] = {new[name]: timeout + old[name], "3.0.0": "postinst вернул 3"}
+    state.write_text(json.dumps(data))
+    with daemon("revived" if label == "retry-lost" else "transient") as sock:
+        result = plugin("update", *target, rc=None, STEER_SOCKET=sock)
+    expected = {**old, "warpbox": new["warpbox"], "net1": new["net1"]} if target else dict(new)
+    if label == "retry-lost":
+        expected["vless"] = old["vless"]
+        again = plugin("update", "vless")
+        check("retry-once", not again["updated"], again)
+    bad = {k: v["bad_versions"] for k, v in json.loads(state.read_text())["plugins"].items()}
+    check(label, installed() == expected and all("3.0.0" in b for b in bad.values()) and
+          {k for k in old if new[k] in bad[k]} == ({"vless"} if label == "retry-lost" else set()), result)
+
+base, state, data = scenario("separate")
+data["plugins"]["warpbox"]["bad_versions"] = {new["warpbox"]: timeout + old["warpbox"]}
+data["plugins"]["vless"]["bad_versions"] = {new["vless"]: timeout.replace("60", "30") + old["vless"]}
+state.write_text(json.dumps(data))
+result = plugin("update", "warpbox")
+check("separate", not result["updated"] and installed() == old, result)
+
 # Нельзя обойти запрет автообновления через зависимость другого плагина.
 for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned=old["net1"])),
                      ("unsigned", dict(unsigned=True)), ("failed", dict(state="failed")),

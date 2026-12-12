@@ -763,6 +763,10 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     char **errs = NULL;
     size_t nerr = 0;
     struct pm_err first_err = {0};     /* первый отказ целиком — его код и подстановки уходят в ответ */
+    if (!auto_ && pm_bad_clear_group(&x->st, id)) {
+        if (pm_state_save(&x->st, &first_err) != 0) return fail_e(x, &first_err);
+        pm_progress(x, "повторная проверка версий после общего отката по тайм-ауту выхода");
+    }
     int waiting = 0, security_now = 0;
     const char *window = x->st.auto_window ? x->st.auto_window : "03:00-05:00";
     int inwin = in_window(window, now, NULL);
