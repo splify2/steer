@@ -401,7 +401,9 @@ int main(void) {
     compat_plugin("c-lt", "<1.0");
     compat_plugin("c-zero", "^0.9");
     compat_plugin("c-junk", "abc");
+    compat_plugin("c-big", "<9999999999999999999999999999");
     plugin_reload(NULL);
+    check("переполнение компонента версии", 0, plugin_find("c-big")->enabled);
     check("^1.0 — совместим с steer-api 1.7", 1, plugin_find("c-caret")->enabled);
     check("~1.7 — совместим", 1, plugin_find("c-tilde")->enabled);
     check(">=1.0 <2 — совместим", 1, plugin_find("c-ge")->enabled);

@@ -112,10 +112,12 @@ static int ver_parse(const char *s, long v[3], const char **end) {
     char *e;
     v[0] = v[1] = v[2] = 0;
     if (!isdigit((unsigned char)*s)) return -1;
-    v[0] = strtol(s, &e, 10);
-    if (*e == '.' && isdigit((unsigned char)e[1])) {
-        v[1] = strtol(e + 1, &e, 10);
-        if (*e == '.' && isdigit((unsigned char)e[1])) v[2] = strtol(e + 1, &e, 10);
+    for (int i = 0; i < 3; i++) {
+        errno = 0;
+        v[i] = strtol(s, &e, 10);
+        if (errno == ERANGE) return -1;
+        if (*e != '.' || !isdigit((unsigned char)e[1])) break;
+        s = e + 1;
     }
     if (end) *end = e;
     return 0;
@@ -145,15 +147,11 @@ static int cmp_one(const char *c, size_t n, const long have[3]) {
     if (!strcmp(op, ">")) return ver_cmp(have, want) > 0;
     if (!strcmp(op, "<=")) return ver_cmp(have, want) <= 0;
     if (!strcmp(op, "<")) return ver_cmp(have, want) < 0;
-    long hi[3] = { want[0], want[1], want[2] };
-    if (op[0] == '~' || want[0] == 0) {
-        if (op[0] == '^' && want[0] == 0 && want[1] == 0) hi[2]++;
-        else if (op[0] == '^' && want[0] == 0) hi[1]++, hi[2] = 0;
-        else hi[1]++, hi[2] = 0;
-    } else {
-        hi[0]++, hi[1] = hi[2] = 0;
-    }
-    return ver_cmp(have, want) >= 0 && ver_cmp(have, hi) < 0;
+    /* Сравниваем неизменную часть версии: верхняя граница +1 не всегда помещается в long. */
+    if (ver_cmp(have, want) < 0 || have[0] != want[0]) return 0;
+    if (op[0] == '^' && want[0]) return 1;
+    if (have[1] != want[1]) return 0;
+    return op[0] == '~' || want[1] || have[2] == want[2];
 }
 
 /* Диапазон «^1.0», «>=1.2 <2», «^1.0 || ^2.0» против версии. -1 — диапазон не разобран. */
