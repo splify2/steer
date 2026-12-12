@@ -289,6 +289,10 @@ int main(void) {
     mode = 2;
     stat_error = 1;
     assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == -1 && !live);
+    /* На известной точке отвечает только на эхо к концу обычного окна AWG. */
+    stat_error = mode = 0;
+    s.deadline_ms = now + 15000;
+    assert(!wb_scan_reg_proof(&s, "8.6.112.1", 987) && !live);
     puts("PASS WARP registration AWG proof: fresh handshake, silent key and bounded cleanup");
     assert(!rmdir(tmp));
 }

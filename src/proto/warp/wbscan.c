@@ -367,9 +367,10 @@ static int wait_hs(struct wb_scan *s, const char *dev, int64_t end) {
     for (;;) {
         int64_t hs;
         uint64_t rx, tx;
-        if (awg_scan_stat(dev, s->ns, &hs, &rx, &tx) == 0 && hs > 0) return 1;
+        int bad = awg_scan_stat(dev, s->ns, &hs, &rx, &tx);
+        if (!bad && hs > 0) return 1;
         int64_t left = end - mono_ms();
-        if (left <= 0 || !scan_left(s)) return 0;
+        if (left <= 0 || !scan_left(s)) return bad ? -1 : 0;
         sleep_ms(left < 250 ? (long)left : 250);
     }
 }
@@ -389,8 +390,9 @@ static int link_try(struct wb_scan *s, const char *dev, const char *ip, unsigned
         wb_ns_leave(old);
     }
     int answered = wait_hs(s, dev, end);
-    LOG("разведка по одной, %s %s:%u — %s\n", what, ip, port, answered ? "ответила" : "молчит");
-    return !answered;
+    LOG("разведка по одной, %s %s:%u — %s\n", what, ip, port,
+        answered < 0 ? "не удалось проверить" : answered ? "ответила" : "молчит");
+    return answered < 0 ? -1 : !answered;
 }
 
 /* A registration proof lives in a disposable namespace and never uses an
@@ -415,9 +417,16 @@ int wb_scan_reg_proof(struct wb_scan *s, const char *endpoint, unsigned port) {
     /* Give the actual endpoint first use of the candidate identity. */
     size_t first = endpoint && n && !strcmp(ips[0], endpoint) && ports[0] == port;
     int local = 1;
-    if (first && scan_left(s) && !prescreen(s, ips, ports, 1, ok, 3000, "проверка ключа")) {
-        if (ok[0]) return 0;
-        local = 0;
+    if (first && scan_left(s)) {
+        /* На известной точке даём ключу то же окно и эхо, что при
+         * подборе. Короткая проба пропускала второе рукопожатие AWG. */
+        char dev[16];
+        snprintf(dev, sizeof dev, "ws%06x", (unsigned)getpid() & 0xffffff);
+        int up = 0;
+        int rc = link_try(s, dev, ips[0], ports[0], &up, "проверка ключа");
+        if (up) awg_scan_down(dev, s->ns);
+        if (!rc) return 0;
+        if (rc > 0) local = 0;
     }
     if (scan_left(s) && !prescreen(s, ips + first, ports + first, n - first, ok + first, 4500, "проверка ключа")) {
         for (size_t j = first; j < n; j++) if (ok[j]) return 0;
