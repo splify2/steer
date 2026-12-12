@@ -1046,6 +1046,14 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
         "${CC:-cc}" -w $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/fp" "$n1fp/fp.c" 2>"$n1fp/log"
         check "abi.lst: отпечаток раскладки net1 на x86_64 = записанному для $n1ver (изменился — новая версия net1 и строка)" \
             "$(printf '%s' "$n1row" | awk '{print $3}')" "$("$n1fp/fp" 2>/dev/null || cat "$n1fp/log")"
+        # Те же размеры типов, меняется только порядок байт. Ни одна метка не должна совпадать с прежней.
+        n1old="$(awk '$1 == "1.9.10" {print $3}' "$N1LST")"
+        # shellcheck disable=SC2046
+        "${CC:-cc}" -U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ \
+            $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/be" "$n1fp/fp.c"
+        n1le="$("$n1fp/fp")"; n1be="$("$n1fp/be")"
+        check "net1: little-endian, big-endian и прежняя сборка различаются" "3" \
+            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
         rm -rf "$n1fp"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
