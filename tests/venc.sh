@@ -201,6 +201,10 @@ for mode in $modes; do
 			"$PROBE" bulk "$url" "$ECHO" 4 >"$W/$name.bulk" 2>&1 && rc=0 || rc=$?
 			[ $rc -eq 0 ] || { sed 's/^/      /' "$W/$name.bulk"; srvlog "$name"; }
 			result "$name: 4 МБ туда и обратно" $rc
+			if [ "$name" = e-native-x-1rtt ]; then
+				VENC_TAIL=1 "$PROBE" bulk "$url" "$ECHO" 1 >"$W/$name.tail" 2>&1 && rc=0 || rc=$?
+				result "$name: обрыв за последней записью виден без события сокета" $rc
+			fi
 			xray_stop
 		done
 	done

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "vless.h"
@@ -31,6 +32,30 @@ static int cmd_probe(const char *url, int n_probes) {
         if (r < 0) bad++;
     }
     return bad ? 1 : 0;
+}
+
+/* После штатного обмена по TCP получаем эхо ещё одного байта (пять
+ * байт заголовка, байт данных и тег). Рядом в то же чтение подкладываем
+ * неверный заголовок. Других событий от сервера уже не будет. */
+static int tail_read(struct transport *t, unsigned char *buf, size_t cap, size_t *got) {
+    if (cap < 27 || recv(transport_fd(t), buf, 22, MSG_WAITALL) != 22) return TR_EIO;
+    memset(buf + 22, 0, 5);
+    *got = 27;
+    return 0;
+}
+
+static int tail_test(struct transport *t) {
+    if (!t->enc || !t->link.plain || t->fr != &tr_tcp) return 1;
+    unsigned char buf[64], byte = 'V';
+    size_t n;
+    if (transport_write(t, &byte, 1)) return 1;
+    struct transport_ops fr = *t->fr;
+    fr.read = tail_read;
+    t->fr = &fr;
+    int rc = transport_read(t, buf, sizeof buf, &n);
+    t->fr = &tr_tcp;
+    if (rc || n != 1 || buf[0] != byte || !transport_has_data(t)) return 1;
+    return transport_read(t, buf, sizeof buf, &n) != TR_EVENC;
 }
 
 static int bulk_once(const struct vless_node *np, int port, int mb) {
@@ -97,6 +122,7 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
     int same = memcmp(in, out, total) == 0;
     printf("%d МБ туда и обратно: %s\n", mb, same ? "совпали" : "РАЗНЫЕ");
     result = !same;
+    if (!result && getenv("VENC_TAIL")) result = tail_test(&t);
 done:
     free(out);
     free(in);

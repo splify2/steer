@@ -711,10 +711,11 @@ int tr_venc_pending(const struct transport *t) {
     const struct venc *e = t->enc;
     if (!e) return 0;
     if (e->pl_len) return 1;
-    /* Целая запись уже лежит во входе: события сокета о ней не будет. */
+    /* Целая запись или уже разобранный негодный заголовок. В обоих
+     * случаях чтение завершится сразу, нового события сокета может не быть. */
     if (e->rs == RS_REC && e->rlen >= 5 && e->hdr_done) {
         int l = hdr_len(e->rbuf);
-        return l && e->rlen >= 5 + (size_t)l;
+        return !l || e->rlen >= 5 + (size_t)l;
     }
     return 0;
 }
