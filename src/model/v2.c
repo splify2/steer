@@ -496,8 +496,8 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
             const struct ynode *it = item(ud, i);
             char one[64];
             unsigned lo, hi;
-            snprintf(one, sizeof(one), "uid:%.50s", it->str);
-            if (from_uid_range(one, &lo, &hi) != 0)
+            int len = snprintf(one, sizeof(one), "uid:%s", it->str);
+            if (len < 0 || (size_t)len >= sizeof(one) || from_uid_range(one, &lo, &hi) != 0)
                 return fail(x, it, "spec.bad_uid", "%s: «%s» — не UID приложения (нужно N или N-M)", w, it->str);
             if (lo == 0)
                 return fail(x, it, "spec.uid_root", "%s: uid 0 — это root, то есть само ядро steer и системные демоны; их "
@@ -1975,9 +1975,8 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
             r->dns = (unsigned)(++s->dns.up_n);
         } else {
             if (str_of(x, v, w, &sv)) return -1;
-            size_t u = 0;
-            while (u < s->dns.up_n && strcmp(s->dns.up[u].name, sv)) u++;
-            if (u == s->dns.up_n) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
+            int u = up_named(s, sv);
+            if (u < 0) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
             r->dns = (unsigned)(u + 1);
         }
     }

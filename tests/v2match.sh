@@ -152,6 +152,21 @@ refused() {
     fi
 }
 
+y <<'EOF'
+version: 2
+outputs: { dir: {kind: direct} }
+rules:
+  - {name: hidden, to: all, out: dir, enabled: false, dns: {url: "udp://192.0.2.1"}}
+  - {to: all, out: dir, dns: hidden}
+EOF
+refused "встроенный DNS другого правила нельзя указать по имени" "апстрима «hidden» нет в dns.upstreams" 5
+
+printf 'version: 2\nclients: {phone: {uid: "%050dX"}}\n' 10123 > "$tmp/s.yaml"
+BIN="$ANDROID_BIN" refused "лишний знак за 50-м знаком UID" "не UID приложения" 2
+printf 'version: 2\nclients: {phone: {uid: "%050d4"}}\noutputs: {vpn: {kind: interface, device: wg0}}\nrules: [{for: phone, to: all, out: vpn}]\n' 10123 > "$tmp/s.yaml"
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+if echo "$out" | grep -q 'meta skuid 101234 '; then ok; else bad "длинный UID не обрезается" "$(echo "$out" | head -3)"; fi
+
 # Примеры из документов — с видами протоколов из манифестов плагинов (каталог выше). Пути в примерах
 # относительные — от каталога стенда.
 XK="$BIN"
