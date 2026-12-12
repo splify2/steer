@@ -541,7 +541,13 @@ $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/da
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
-# Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
+# Пауза перезапуска, планы и остановка помощников. С утечками стенда и
+# полученного по трубе плана разбирается отдельный прогон LeakSanitizer.
+.PHONY: helpersmatch-asan
+helpersmatch-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" $(BUILD)/asan/helpersmatch
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/asan/helpersmatch
+
 $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h src/daemon/supervise.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DSTEER_HELPERS_FIXTURE -Wl,--wrap=strdup,--wrap=waitpid,--wrap=helpers_launch_free \

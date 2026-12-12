@@ -57,6 +57,7 @@ static long stop_ms(int ordered) {
     long dt = helpers_now_ms() - t0;
     int alive = 0;
     for (int i = 0; i < 8; i++) if (st.h[i].pid) alive++;
+    free(st.h);
     return alive ? -2 : dt;
 }
 
@@ -142,6 +143,13 @@ static void launch_limits(void) {
     check(set.n == M && !strcmp(set.h[0].prog, "steer-plug"),
           "  и держит свои строки после освобождения плана сверки");
     helpers_launch_free(set.h, set.n);
+    free(set.h);
+    /* putenv хранит указатели на строки помощника. */
+    for (int i = 0; i < NE; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "STEERPL_%d", i);
+        unsetenv(name);
+    }
     helper_launch_free(&h);
     helper_launch_free(&c);
     helper_launch_free(&r);
@@ -276,6 +284,8 @@ int main(void) {
     check(u >= 0 && u < 90, "остановка без порядка: восемь помощников, вышедших на SIGTERM, убраны быстрее шага опроса (90 мс)");
     check(o >= 0 && o < 150, "остановка по порядку: восемь помощников убраны быстрее 150 мс (прежде шаг опроса на каждого)");
     if (u >= 90 || o >= 150) printf("  без порядка %ld мс, по порядку %ld мс\n", u, o);
+    helpers_launch_free(s.h, s.n);
+    free(s.h);
 
     printf(g_fail ? "\nhelpersmatch: ПРОВАЛ\n" : "\nвсе проверки прошли\n");
     return g_fail;
