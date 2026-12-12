@@ -284,6 +284,21 @@ int grp_ask(struct dup *g, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx
     return 0;
 }
 
+void grp_cancel(dup_done_fn cb, void *ctx) {
+    for (struct greq *r = g_greqs; r; r = r->link) {
+        if (r->done || r->cb != cb || r->ctx != ctx) continue;
+        /* Пока освобождаем потоки, диспетчер может завершить другой вопрос
+         * того же соединения. Как в greq_step, владеем r до конца обхода. */
+        r->busy = r->done = 1;
+        for (size_t i = 0; i < r->next; i++) {
+            struct gsub *s = &r->sub[r->order[i]];
+            if (s->st == 1) dup_cancel_one(member_done, s);
+        }
+        greq_unlink_free(r);
+        return;
+    }
+}
+
 /* Виток цикла: failover — спросить следующего тем, у кого отказ или срок ответа вышел. */
 void grp_tick(int64_t now) {
     for (struct greq *r = g_greqs, *nx; r; r = nx) {

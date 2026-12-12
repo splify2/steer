@@ -194,6 +194,8 @@ struct dreq {
 
 /* ---- группы серверов (dupgrp.c) ------------------------------------------------------------- */
 int grp_ask(struct dup *g, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx);
+int dup_cancel_one(dup_done_fn cb, void *ctx);
+void grp_cancel(dup_done_fn cb, void *ctx);
 void grp_tick(int64_t now);
 int64_t grp_deadline(void);                /* ближайший срок группы (мс монотонных часов) или -1 */
 int grp_busy(void);

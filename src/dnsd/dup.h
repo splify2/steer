@@ -92,6 +92,10 @@ void dup_apply(const struct dup_cfg *c, size_t n);
  * (dupgrp.c). */
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx);
 
+/* Вызывающий сам завершил вопрос при вытеснении или истечении срока.
+ * Отменить ожидание и повторы без обратного вызова. Только вне dup_event/dup_tick. */
+void dup_cancel(dup_done_fn cb, void *ctx);
+
 /* Событие epoll с data.ptr == ptr. 1 — ptr наш и событие обработано; 0 — чужой. */
 int dup_event(void *ptr, uint32_t evs);
 

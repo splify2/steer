@@ -513,6 +513,11 @@ int table_pipe_release(void) {
 void dnsd_rcvbuf(int fd) {
     int v = DNSD_RCVBUF;
     if (fd < 0) return;
+    /* Linux возвращает удвоенное значение. Уже больший системный
+     * буфер не уменьшаем ни принудительной установкой, ни запасной. */
+    int have = 0;
+    socklen_t len = sizeof(have);
+    if (!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &have, &len) && have >= 2 * v) return;
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &v, sizeof(v)) == 0) return;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
 }
@@ -2088,6 +2093,10 @@ static void pending_fail(struct pending *p, int evicted) {
     struct tcpc *cur = g_tcp_cur;
     struct tcpc *tc = p->sec ? sec_client(p) : NULL;
     pending_drop(p);
+    if (p->sec) {
+        uintptr_t tag = ((uintptr_t)p->sec << PENDING_IDX_BITS) | (uintptr_t)(p - g_pending);
+        dup_cancel(sec_done, (void *)tag);
+    }
     if (!p->quiet && p->qlen && tc != &g_tcp_dead) {
         pending_fail_note(p, evicted);
         g_tcp_cur = tc;

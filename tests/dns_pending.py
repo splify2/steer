@@ -1,4 +1,5 @@
 """Очередь dnsd на петле. У каждого теста свой резолвер с чистой таблицей."""
+import json
 import socket
 import struct
 import subprocess
@@ -30,7 +31,7 @@ class Pending(unittest.TestCase):
         s.bind((LOCAL, 0))
         return s
 
-    def start(self, *args, legacy=False):
+    def start(self, *args, legacy=False, group=False):
         self.old = self.udp()
         self.up = self.udp()
         with self.udp() as port:
@@ -42,6 +43,10 @@ class Pending(unittest.TestCase):
         spec = Path(tmp.name, "spec")
         names = Path(tmp.name, "names")
         names.write_text("ruled.test\n")
+        choose = "" if legacy else ", dns: " + ("both" if group else "fast")
+        extra = f"""    second: {{ url: "udp://127.0.0.1:{self.old.getsockname()[1]}" }}
+    both: {{ servers: [fast, second], mode: race }}
+""" if group else ""
         spec.write_text(f"""version: 2
 lan: {{ devices: [lo] }}
 outputs:
@@ -52,8 +57,8 @@ dns:
   cache: 64
   upstreams:
     fast: {{ url: "udp://127.0.0.1:{self.up.getsockname()[1]}" }}
-rules:
-  - {{ name: chosen, to: [names], out: direct, resolve: realip{"" if legacy else ", dns: fast"} }}
+{extra}rules:
+  - {{ name: chosen, to: [names], out: direct, resolve: realip{choose} }}
 """)
         self.log = Path(tmp.name, "log")
         with self.log.open("w") as log:
@@ -68,6 +73,62 @@ rules:
         while "listening on" not in self.log.read_text():
             self.assertTrue(proc.poll() is None and time.monotonic() < end, self.log.read_text())
             time.sleep(.01)
+
+    def status(self):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(str(self.log.parent / "dnsd.sock"))
+            with s.makefile() as f:
+                return json.load(f)
+
+    def test_buffer(self):
+        subprocess.run([BINARY, "--buffer"], check=True)
+
+    def test_quota_group(self):
+        self.check_quota(True)
+
+    def test_quota(self):
+        self.check_quota(False)
+
+    def check_quota(self, group):
+        self.start(group=group)
+        self.up.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        with socket.create_connection(self.dst, 2) as c:
+            def frame(q):
+                return struct.pack("!H", len(q)) + q
+            qs = [query(i, f"q{i:03}.ruled.test") for i in range(130)]
+            c.sendall(b"".join(map(frame, qs)))
+            c.shutdown(socket.SHUT_WR)
+            sent = [self.up.recvfrom(4096) for _ in qs]
+            if group:
+                for _ in qs:
+                    self.old.recvfrom(4096)
+            with self.subTest("в апстриме осталось только 128 вопросов"):
+                if group:
+                    self.assertEqual(self.status()["upstreams"][1]["inflight"], 128)
+                self.assertEqual(self.status()["upstreams"][0]["inflight"], 128)
+            # Два старых ответа и повтор последнего не должны уйти клиенту.
+            for q, peer in sent + sent[-1:]:
+                self.up.sendto(reply(q), peer)
+            size = len(frame(qs[0]))
+            got = [c.recv(size, socket.MSG_WAITALL) for _ in qs]
+            self.assertEqual(got[:2], [frame(reply(q, 2)) for q in qs[:2]])
+            self.assertCountEqual(got[2:], [frame(reply(q)) for q in qs[2:]])
+            self.assertEqual(c.recv(1), b"")
+            self.assertEqual(self.status()["upstreams"][0]["inflight"], 0)
+
+    def test_burst(self):
+        self.start()
+        for sock in (self.client, self.up, self.old):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        qs = [query(i, f"b{i}.ruled.test" if i % 2 else f"b{i}.test") for i in range(300)]
+        for q in qs:
+            self.client.send(q)
+        for server in (self.old, self.up):
+            for _ in range(150):
+                q, peer = server.recvfrom(4096)
+                server.sendto(reply(q), peer)
+        self.assertCountEqual([self.client.recv(4096) for _ in qs], [reply(q) for q in qs])
 
     def test_client_header(self):
         self.start()

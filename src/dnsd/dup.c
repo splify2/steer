@@ -295,6 +295,7 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     uint8_t *rx = r->rx;            /* ans при DoQ и DoH/h2 лежит внутри него: освободить после обратного вызова */
     r->rx = NULL;
     req_release(r);
+    if (!cb) { free(rx); return; }   /* клиент снял вопрос, серверу отказ не считаем */
     if (ans) {
         ans[0] = (uint8_t)(r->oid >> 8);
         ans[1] = (uint8_t)r->oid;
@@ -2004,6 +2005,31 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     up_kick(up);
     if (!r->used) return 0;                             /* отказ уже отдан обратным вызовом */
     return 0;
+}
+
+/* Место pending уже снято. Оставлять его копию до таймаута нельзя:
+ * очередная пачка клиента порождала ещё столько же вопросов и повторов. */
+int dup_cancel_one(dup_done_fn cb, void *ctx) {
+    for (int k = 0; k < g_req_hi; k++) {
+        struct dreq *r = &RQ(k);
+        if (!r->used || r->cb != cb || r->ctx != ctx) continue;
+        struct dup *up = r->up;
+        struct dconn *c = r->ci >= 0 ? CN(up, r->ci) : NULL;
+        r->cb = NULL;
+        req_finish(r, NULL, 0);          /* освобождает также поток HTTP/2 или QUIC */
+        if (c) {
+            /* В HTTP/1.1 старый ответ неотличим от ответа на следующий вопрос. */
+            if (up->cfg.u.proto == DNSP_DOH && !c->h2) conn_close(c, NULL);
+            else if (!quic_proto(up) && !c->h2 && c->busy > 0) c->busy--;
+            up_kick(up);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void dup_cancel(dup_done_fn cb, void *ctx) {
+    if (!dup_cancel_one(cb, ctx)) grp_cancel(cb, ctx);
 }
 
 int dup_event(void *ptr, uint32_t evs) {

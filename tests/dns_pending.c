@@ -2,7 +2,9 @@
 #include "dnsd_int.h"
 
 int dnsd_main(int argc, char **argv, int (*retire)(pid_t));
+static int check_rcvbuf(void);
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--buffer")) return check_rcvbuf();
     return dnsd_main(argc - 1, argv + 1, NULL);
 }
 
@@ -49,4 +51,52 @@ int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int timeout
         return 0;
     }
     return __real_epoll_wait(fd, events, count, timeout);
+}
+
+/* Сама связь остаётся на петле. У принятого TCP-клиента меняем только
+ * адрес для учёта доли, от которой пересыльщик на петле освобождён. */
+int __real_accept(int, struct sockaddr *, socklen_t *);
+int __wrap_accept(int fd, struct sockaddr *peer, socklen_t *len) {
+    int c = __real_accept(fd, peer, len);
+    if (c >= 0 && peer && (peer->sa_family == AF_INET6 || peer->sa_family == AF_INET)) {
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc0000201) };
+        memcpy(peer, &a, sizeof(a));
+        *len = sizeof(a);
+    }
+    return c;
+}
+
+/* Размеры ядра для трёх вариантов сокета, без изменения системных настроек. */
+static int rcvbuf, force, fallback;
+#define STUB_FD 0x1fffffff
+int __real_getsockopt(int, int, int, void *, socklen_t *);
+int __wrap_getsockopt(int fd, int level, int name, void *val, socklen_t *len) {
+    if (fd == STUB_FD && name == SO_RCVBUF) {
+        memcpy(val, &rcvbuf, sizeof(rcvbuf));
+        *len = sizeof(rcvbuf);
+        return 0;
+    }
+    return __real_getsockopt(fd, level, name, val, len);
+}
+int __real_setsockopt(int, int, int, const void *, socklen_t);
+int __wrap_setsockopt(int fd, int level, int name, const void *val, socklen_t len) {
+    if (fd == STUB_FD) {
+        if (name == SO_RCVBUFFORCE && !force) { errno = EPERM; return -1; }
+        if (name == SO_RCVBUF) fallback++;
+        rcvbuf = 2 * *(const int *)val;
+        return 0;
+    }
+    return __real_setsockopt(fd, level, name, val, len);
+}
+static int check_rcvbuf(void) {
+    rcvbuf = 212992;
+    dnsd_rcvbuf(STUB_FD);
+    if (fallback != 1 || rcvbuf != 2 * DNSD_RCVBUF) return 1;
+    force = 1;
+    rcvbuf = 65536;
+    dnsd_rcvbuf(STUB_FD);
+    if (fallback != 1 || rcvbuf != 2 * DNSD_RCVBUF) return 2;
+    rcvbuf = 4 * DNSD_RCVBUF;
+    dnsd_rcvbuf(STUB_FD);
+    return rcvbuf == 4 * DNSD_RCVBUF ? 0 : 3;
 }
