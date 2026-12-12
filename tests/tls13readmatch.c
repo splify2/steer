@@ -74,6 +74,14 @@ int main(void) {
     check("десять чтений подряд — ни одного poll", 0, g_poll_calls);
     check("служебная запись разобрана целиком", 1, g_t.rbuf_off == g_t.rbuf_n);
 
+    /* Соседний служебный кадр уже принёс заголовок недопустимой длины. */
+    const unsigned char pair[] = {20,3,3,0,1,1, 23,3,3,255,255};
+    if (write(sv[1], pair, sizeof pair) != (ssize_t)sizeof pair) return 1;
+    check("разобрана первая запись", 0, tls13_read(&g_t, out, sizeof out, &got));
+    check("ошибка длины видна сразу без следующего события", 1, tls13_has_record(&g_t));
+    check("недопустимая длина", TLS13_EBADREC, tls13_read(&g_t, out, sizeof out, &got));
+    g_t.rbuf_n = g_t.rbuf_off = 0;
+
     /* Узел закрыл: конец потока, а не «пока нечего» навсегда. */
     close(sv[1]);
     rc = tls13_read(&g_t, out, sizeof(out), &got);

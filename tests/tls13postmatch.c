@@ -79,7 +79,7 @@ static void init(struct tls13 *t, int fd, int suite) {
     t->ready=1;
 }
 static void record(int fd, struct tls13 *peer, unsigned char type, const void *p, size_t n) {
-    unsigned char rec[512]; assert(n+22<=sizeof(rec));
+    unsigned char rec[TLS13_MAX_REC + 5]; assert(n+22<=sizeof(rec));
     rec[0]=23; rec[1]=rec[2]=3; rec[3]=(unsigned char)((n+17)>>8);rec[4]=(unsigned char)(n+17);
     memcpy(rec+5,p,n);rec[5+n]=type;
     assert(!tls13_aead_seal(&peer->rd,peer->rd_seq++,rec,5,rec+5,n+1,rec+6+n));
@@ -222,6 +222,32 @@ static void blocked_close(void) {
     assert(seq==65);assert(read(sv[1],readback,1)==0);
     free(wire);tls13_free(&t);tls13_free(&peer);close(sv[0]);close(sv[1]);
 }
+static void oversized_records(void) {
+    int sv[2];
+    struct tls13 t, peer;
+    const unsigned char *data;
+    size_t n;
+    static const unsigned char large[TLS13_MAX_PLAIN + 1] = {0};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    init(&t, sv[0], 0);
+    init(&peer, sv[1], 0);
+    record(sv[1], &peer, 23, large, sizeof large - 1);
+    assert(!tls13_read_ref(&t, &data, &n) && n == sizeof large - 1);
+    record(sv[1], &peer, 23, large, sizeof large);
+    assert(tls13_read_ref(&t, &data, &n) == TLS13_ETOOBIG && !n);
+    failed_closed(&t, TLS13_ETOOBIG);
+    tls13_free(&t);
+    tls13_free(&peer);
+    init(&t, sv[0], 0);
+    const unsigned char header[] = {23,3,3,255,255};
+    assert(write(sv[1], header, sizeof header) == (ssize_t)sizeof header);
+    assert(tls13_read_ref(&t, &data, &n) == TLS13_EBADREC);
+    failed_closed(&t, TLS13_EBADREC);
+    tls13_free(&t);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void terminal_record_errors(void) {
     for(int kind=1;kind<=3;kind++) {
         int sv[2];struct tls13 t;unsigned char prefix[3];
@@ -288,6 +314,7 @@ static void engine_finish_control_order(int suite) {
     tls13_engine_destroy(e);free(storage);tls13_free(&peer);close(sv[0]);close(sv[1]);
 }
 int main(void) {
+    oversized_records();
     server_hello_bounds();
     terminal_record_errors();
     for(int i=0;i<3;i++){keyupdates(i);tls_halfclose(i);engine_finish_control_order(i);}

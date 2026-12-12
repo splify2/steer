@@ -890,6 +890,7 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
         if (pt == 0) return TLS13_EBADREC;
         unsigned char inner = rec[--pt];
         if (inner != 0x16) return TLS13_EBADREC;
+        if (pt > TLS13_MAX_PLAIN) return TLS13_ETOOBIG;
 
         rc = consume_handshake_messages(sec, t, &messages, auth, rec, pt);
         if (rc) return rc;
@@ -1002,7 +1003,8 @@ int tls13_has_record(const struct tls13 *t) {
     if (have < 5) return 0;
     const unsigned char *h = t->rbuf + t->rbuf_off;
     size_t len = ((size_t)h[3] << 8) | h[4];
-    return have >= 5 + len;
+    /* Заведомо неверный заголовок можно разобрать без следующего события сокета. */
+    return len > TLS13_MAX_REC || have >= 5 + len;
 }
 
 size_t tls13_buffered(const struct tls13 *t) {
@@ -1378,6 +1380,7 @@ static int decode_cipher_record(struct tls13 *t, unsigned char type,
     if (pt == 0) return post_failure(t, TLS13_EBADREC);
     unsigned char inner = rec[--pt];
 
+    if (pt > TLS13_MAX_PLAIN) return post_failure(t, TLS13_ETOOBIG);
     if (inner == 0x16) return legacy_io ? post_handshake(t, rec, pt) : parse_post_handshake(t, rec, pt);
     if (post_active(t) && (t->post.header_n || t->post.left)) return post_failure(t, TLS13_EBADREC);
     if (inner == 0x15) {
@@ -1486,7 +1489,6 @@ int tls13_engine_feed(struct tls13_engine *e, const unsigned char *data, size_t 
         if (e->header[0] != 23) return engine_failure(e, TLS13_EBADREC);
         rc = decode_cipher_record(e->tls, 23, e->tls->rbuf, e->record_length, &body, &body_length, 0);
         if (rc == TLS13_ECLOSED) rc = 0;
-        if (!rc && body_length > TLS13_MAX_PLAIN) rc = TLS13_ETOOBIG;
         if (!rc && body_length) { e->plaintext_offset = 0; e->plaintext_length = body_length; }
     }
     if (rc) return engine_failure(e, rc);
@@ -1623,7 +1625,7 @@ static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n)
     if (rc == TLS13_EAGAIN) return 0;
     if (rc) {
         if (rc == TLS13_ECLOSED && post_active(t) && (t->post.header_n || t->post.left)) return post_failure(t, TLS13_EBADREC);
-        if (rc == TLS13_ECLOSED && post_active(t)) return post_failure(t, TLS13_EIO); /* TLS truncation */
+        if (post_active(t)) return post_failure(t, rc == TLS13_ECLOSED ? TLS13_EIO : rc); /* TLS truncation */
         return rc;
     }
     if (t->v12) return tls12_read_rec(t, type, rec, n, body, body_n);
