@@ -1729,11 +1729,17 @@ static int ctl_read_file(const char *path, struct cbuf *b, size_t max) {
     char buf[16384];
     ssize_t m;
     b->max = max;
-    while ((m = read(fd, buf, sizeof(buf))) > 0) cb_put(b, buf, (size_t)m);
+    for (;;) {
+        m = read(fd, buf, sizeof(buf));
+        if (m < 0 && errno == EINTR) continue;
+        if (m <= 0) break;
+        cb_put(b, buf, (size_t)m);
+        if (b->trunc) break;
+    }
     close(fd);
     if (m < 0 || b->trunc) return -1;
     if (!b->p) cb_put(b, "", 0);
-    return 1;
+    return b->trunc ? -1 : 1;
 }
 
 /* Поле changed ответа и события applied (docs/ctl.md): что тронула сверка. Набор правил и
@@ -1996,6 +2002,12 @@ static void apply_planned(struct conn *c, int code) {
     free(c->old.p);
     memset(&c->old, 0, sizeof(c->old));
     c->had_old = ctl_read_file(spec, &c->old, 4 * CTL_BODY_MAX);
+    if (c->had_old < 0) {
+        unlink(c->tmp);
+        resp_error(&c->resp, "internal", "не удалось прочитать сохранённую спеку");
+        conn_reply(c);
+        return;
+    }
     if (rename(c->tmp, spec) != 0) {
         unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось заменить спеку");
@@ -4137,7 +4149,14 @@ int ctl_client_main(int argc, char **argv) {
         /* Предел клиента — с запасом выше предела сервера: слишком большое тело должен
          * отвергнуть сервер (too-large), а клиент — только не съесть всю память. */
         body.max = 4 * (size_t)CTL_FILE_MAX;
-        while ((m = read(from_fd, buf, sizeof(buf))) > 0) cb_put(&body, buf, (size_t)m);
+        for (;;) {
+            m = read(from_fd, buf, sizeof(buf));
+            if (m < 0 && errno == EINTR) continue;
+            if (m < 0) ctl_bad_flag("ctl", "не прочитать тело запроса", strerror(errno));
+            if (!m) break;
+            cb_put(&body, buf, (size_t)m);
+            if (body.trunc) break;
+        }
         if (from_fd > 0) close(from_fd);
         if (body.trunc) ctl_bad_flag("ctl", "тело больше 64 МиБ — такое сервер не примет", NULL);
         cb_fmt(&req, " %zu", body.n);

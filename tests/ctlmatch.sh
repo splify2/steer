@@ -329,6 +329,13 @@ r="$(ctl apply < "$tmp/bad.json")"
 check "apply негодной спеки: отказ, saved=false" "2 false false" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j saved) $(printf '%s' "$r" | j applied)"
 check "apply негодной спеки: spec.json не тронут" "$before" "$(sum)"
+cp "$tmp/spec.json" "$tmp/saved"
+head -c 4194305 /dev/zero >>"$tmp/spec.json"
+large="$(sum)"
+check "apply без читаемой копии для отката: отказ" "ctl.saved_spec_unreadable" \
+    "$(ctl apply < "$tmp/B.json" | j code)"
+check "apply без копии для отката: прежняя спека на месте" "$large" "$(sum)"
+mv "$tmp/saved" "$tmp/spec.json"
 check "  и временных файлов не осталось" "0" "$(ls "$tmp" | grep -c 'ctl-')"
 r="$(ctl apply < "$tmp/B.json")"
 check "apply при выключенном движке: сохранена, не применена" "0 true false false" \
@@ -378,6 +385,9 @@ r="$(ctl put-file yt.lst "$tmp/f1")"
 check "put-file: код 0, имя, размер и путь" "0 yt.lst 4 $L/yt.lst" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j name) $(printf '%s' "$r" | j size) $(printf '%s' "$r" | j path)"
 check "  файл на месте с присланным содержимым" "one" "$(cat "$L/yt.lst")"
+ctl put-file yt.lst "$tmp" >/dev/null 2>&1
+check "ошибка чтения вместо EOF: клиент не отправляет пустой put-file" "one" "$(cat "$L/yt.lst")"
+cp "$tmp/f1" "$L/yt.lst"
 check "  каталог создан с правами 0700" "700" "$(stat -c %a "$L")"
 # Атомарность: замена идёт переименованием нового файла, а не записью в прежний. Жёсткая
 # ссылка на прежний файл держит его inode: запись на месте переписала бы и её.
