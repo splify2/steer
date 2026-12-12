@@ -13,7 +13,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "../src/proto/hysteria2/hy2main.c"
+#include "plugkit.h"
+void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int, const char *);
+void hy2_test_ready(const struct hy2_node *, const int *, const char *);
 
 void hy2c_refresh_addr(void) { abort(); }
 void hy2c_status(struct hy2c_status *s) { (void)s; abort(); }
@@ -103,8 +105,7 @@ static void run(enum scenario scenario) {
     assert(setenv("STEER_EVENT_FD", fd, 1) == 0);
     fail_create = scenario == NO_WATCHER;
     if (fail_create) {
-        struct ready_arg args = { &node, &id, 1, 0, 0 };
-        h2_ready(&args, "hy");
+        hy2_test_ready(&node, &id, "hy");
         assert(!detached);
         expect_events("{\"ev\":\"up\",\"dev\":\"hy\"}\n"); /* Device only; no watch verdict. */
         hy2_watch_seen(0); kick(); expect_events("");

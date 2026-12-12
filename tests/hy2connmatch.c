@@ -1,8 +1,22 @@
 /* События настоящего рабочего с управляемыми часами и ответами QUIC. */
-#include "../src/proto/hysteria2/hy2conn.c"
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "hy2conn.h"
+#include "stack.h"
+#include "quic.h"
+
+unsigned hy2c_test_busy(void);
+uint64_t hy2c_test_sent(void);
+uint64_t hy2c_test_seen(void);
 #include "unit.h"
 
-static uint64_t clock_ms;
+static struct qc_ops cb;
+static void *user;
+static uint64_t clock_ms, drops;
+static unsigned closures;
+static int probe_fin, advance;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
 static struct hy2_udp_msg last;
@@ -16,20 +30,37 @@ void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
 const char *tls_cert_roots(void) { return NULL; }
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct qc **q) {
-    (void)cfg; (void)ops; *q = u; return 0;
+    (void)cfg;
+    cb = *ops;
+    user = u;
+    *q = u;
+    next_sid = 0;
+    return 0;
 }
 int qc_fd(const struct qc *q) { (void)q; return 1; }
 void qc_free(struct qc *q) { (void)q; }
+struct qc_tls *qc_tls_new(int insecure, const uint8_t *ca, size_t n, const char *path) {
+    (void)insecure; (void)ca; (void)n; (void)path;
+    return (struct qc_tls *)&node;
+}
 void qc_tls_free(struct qc_tls *t) { (void)t; }
-void qc_close(struct qc *q, uint64_t err) { (void)q; (void)err; }
-int qc_run(struct qc *q, int ms) { (void)q; (void)ms; return ++runs == 1 ? QC_ESOCK : QC_ECLOSED; }
+void qc_close(struct qc *q, uint64_t err) { (void)q; (void)err; closures++; }
+int qc_run(struct qc *q, int ms) {
+    (void)q; (void)ms;
+    if (++runs > 1) return QC_ECLOSED;
+    if (!probe_fin) return QC_ESOCK;
+    cb.on_handshake(user);
+    cb.on_stream_data(user, 0, (const uint8_t *)"\1\11", 2, 1);
+    return 0;
+}
 int qc_on_readable(struct qc *q) {
-    struct hq *h = (struct hq *)q;
-    if (h->state == S_HS) { clock_ms++; on_handshake(h); }
+    (void)q;
+    clock_ms += advance;
+    cb.on_handshake(user);
     return 0;
 }
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
-void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); }
+void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; }
 int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; (void)rate; return 0; }
 int qc_stream_open(struct qc *q, int64_t *sid) { (void)q; *sid = next_sid; next_sid += 4; return 0; }
 int qc_stream_open_uni(struct qc *q, int64_t *sid) { (void)q; *sid = 2; return 0; }
@@ -47,83 +78,105 @@ int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
     return ++sends <= accepted ? 0 : QC_EAGAIN;
 }
 
+static void worker_start(void) {
+    closures = 0;
+    hy2c_loop_start(0, 2);
+    hy2c_loop_poll(1);
+}
+
 static void test_auth(void) {
     const uint8_t bad[] = {1,9,0,0,0x5f,9,4,'2','3','3','x'};
-    struct hy2_auth_resp resp;
     char why[160];
-    check("233 с хвостом не разрешает доступ", -1, auth_check(bad, sizeof bad, &resp, why, sizeof why));
-    struct probe p = { .stage = 1 };
-    p_data(&p, 0, bad, 3, 1);
-    check("обрыв HEADERS сразу завершает пробу", -1, p.stage);
-    struct hq h = { .state = S_AUTH };
-    on_stream_data(&h, 0, bad, 3, 1);
-    check("обрыв HEADERS сразу завершает авторизацию", 1, h.dead);
-    h = (struct hq){ .state = S_AUTH };
-    on_stream_close(&h, 0, 7);
-    check("сброс потока авторизации замечен сразу", 1, h.dead);
-    uint8_t large[4096] = {1,0x60,0};
-    h = (struct hq){ .state = S_AUTH };
-    on_stream_data(&h, 0, large, sizeof large, 0);
-    check("исчерпан буфер ответа, ждать дальше незачем", 1, h.dead);
     hy2_probe(&node, 3, why, sizeof why, NULL);
     check("ошибка epoll завершает пробу без повторов", 1, runs);
+    runs = 0;
+    probe_fin = 1;
+    hy2_probe(&node, 3, why, sizeof why, NULL);
+    check("обрыв HEADERS сразу завершает пробу", 1, runs);
 
-    H = &h;
-    h = (struct hq){ .state = S_HS, .qc = (struct qc *)&h };
     clock_ms = 100;
-    hy2c_loop_poll(1);
-    check("смена миллисекунды в обработчике не означает таймаут", 1,
-          h.state == S_AUTH && !h.dead);
-    clock_ms += AUTH_S * 1000 + 1;
+    worker_start();
+    cb.on_stream_data(user, 0, bad, sizeof bad, 1);
+    check("233 с хвостом не разрешает доступ", 1, closures);
+    hy2c_loop_stop();
+    worker_start();
+    cb.on_stream_data(user, 0, bad, 3, 1);
+    check("обрыв HEADERS сразу завершает авторизацию", 1, closures);
+    hy2c_loop_stop();
+    worker_start();
+    cb.on_stream_close(user, 0, 7);
+    check("сброс потока авторизации замечен сразу", 1, closures);
+    hy2c_loop_stop();
+    uint8_t large[4096] = {1,0x60,0};
+    worker_start();
+    cb.on_stream_data(user, 0, large, sizeof large, 0);
+    check("исчерпан буфер ответа, ждать дальше незачем", 1, closures);
+    hy2c_loop_stop();
+
+    advance = 1;
+    worker_start();
+    check("смена миллисекунды в обработчике не означает таймаут", 0, closures);
+    clock_ms += 10001;
     hy2c_loop_poll(0);
-    check("настоящий таймаут авторизации срабатывает", 1, h.dead);
-    h.st.up = 1;
-    h.rx_at_ms = mono_ms() + 100;
-    g_hq.v = &H;
-    g_hq.n = 1;
-    check("свежий пакет после снятия часов сторожем", 1, hy2c_alive());
-    g_hq.n = 0;
-    g_hq.v = NULL;
-    h.dg_seen = 100;
-    teardown(&h, "проверка");
-    check("новый QUIC начинает счёт потерь заново", 0, h.dg_seen);
-    H = NULL;
+    check("настоящий таймаут авторизации срабатывает", 1, closures);
+    hy2c_loop_stop();
+    advance = 0;
 }
 
 static void test_brutal(void) {
-    struct hq *h = H = calloc(1, sizeof *h);
-    if (!h) exit(1);
-    h->qc = (struct qc *)h;
-    h->state = S_UP;
-    h->nworkers = 2;
-    h->cur_bps = h->cap_bps = 1000000; /* 8 Мбит/с */
-    h->tx_bytes = 124999;
-    clock_ms = 1000;
-    hy2c_loop_poll(0);
-    check("доля меньше восьмой не удерживает полосу", 0, h->busy);
-    h->tx_bytes += 125000;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_ms = (uint64_t)ts.tv_sec * 1000 + 3000;
+    node.up_bps = 1000000; /* 8 Мбит/с */
+    worker_start();
+    /* :status 233 и hysteria-udp true из ответа quic-go. */
+    const uint8_t ok[] = {1,23,0,0,0x5f,9,0x83,0x13,0x2c,0xff,
+        0x2f,2,0x9f,0xd2,0x12,0x5b,0x0c,0x35,0xad,0x92,0xbf,0x83,0x4d,0x96,0x97};
+    cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    check("свежий пакет после снятия часов сторожем", 1, hy2c_alive());
+    clock_ms += 1000;
+    hy2c_loop_poll(0); /* После первого замера рабочему достаётся вся полоса. */
+    struct hy2_flow tcp = { .dst = {127,0,0,1}, .dport = 80 };
+    hy2c_connect(&tcp, 3);
+    cb.on_stream_data(user, tcp.sid, (const uint8_t *)"\0\0\0", 3, 0);
+    static uint8_t d[125000];
+    hy2c_send(&tcp, d, 124999);
     clock_ms += 1000;
     hy2c_loop_poll(0);
-    check("восьмая доля загрузки занимает рабочего", 1, h->busy);
-    struct hy2_udpx ux = { .addr = "127.0.0.1:53" };
-    struct hy2_flow f = { .q = h, .ux = &ux, .state = FL_OPEN, .udp = 1, .usid = 7 };
-    uint8_t d[4000] = {0};
+    check("доля меньше восьмой не удерживает полосу", 0, hy2c_test_busy());
+    hy2c_send(&tcp, d, 125000);
+    clock_ms += 1000;
+    hy2c_loop_poll(0);
+    check("восьмая доля загрузки занимает рабочего", 1, hy2c_test_busy());
+    struct hy2_flow f = { .dst = {127,0,0,1}, .dport = 53, .udp = 1 };
+    hy2c_connect(&f, 3);
     accepted = 10;
-    uint64_t before = h->tx_bytes;
+    uint64_t before = hy2c_test_sent();
     hy2c_send(&f, d, 1000);
-    check("Brutal учитывает и UDP", 1000, h->tx_bytes - before);
-    check("целая датаграмма", 1, !last.pkt && last.nfrag == 1 && last.sid == 7 && last.n == 1000);
+    check("Brutal учитывает и UDP", 1000, hy2c_test_sent() - before);
+    check("целая датаграмма", 1, !last.pkt && last.nfrag == 1 && last.sid == f.usid && last.n == 1000);
     accepted = sends + 1;
-    hy2c_send(&f, d, sizeof d);
+    hy2c_send(&f, d, 4000);
     check("после потери фрагмента остаток не уходит", 1, sends == accepted + 1 &&
           last.pkt && last.frag == 1 && last.nfrag == 4);
-    check("отвергнутые фрагменты не расходуют долю", 1, h->tx_bytes - before == 1000 + last.n);
+    check("отвергнутые фрагменты не расходуют долю", 1, hy2c_test_sent() - before == 1000 + last.n);
     hy2c_loop_stop();
-    check("ушедший рабочий освобождает долю", 0, g_nbusy);
+    check("ушедший рабочий освобождает долю", 0, hy2c_test_busy());
+
+    worker_start();
+    cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    drops = 100;
+    clock_ms += 1000;
+    hy2c_loop_poll(0);
+    check("потери замечены", 100, hy2c_test_seen());
+    cb.on_closed(user, QC_CLOSE_PEER, "проверка");
+    hy2c_loop_poll(0);
+    check("новый QUIC начинает счёт потерь заново", 0, hy2c_test_seen());
+    hy2c_loop_stop();
 }
 
 int main(void) {
-    g_node = &node;
+    hy2c_init(&node);
     test_auth();
     test_brutal();
     return unit_done("hy2connmatch");

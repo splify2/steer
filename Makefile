@@ -1348,4 +1348,5 @@ $(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2
                        src/proto/hysteria2/hy2wire.c $(wildcard src/proto/hysteria2/*.h) src/proto/quic/quic.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
-	    tests/hy2connmatch.c src/proto/hysteria2/hy2wire.c -pthread
+	    -DSTEER_HY2_CONN_TEST tests/hy2connmatch.c src/proto/hysteria2/hy2conn.c \
+	    src/proto/hysteria2/hy2wire.c -pthread

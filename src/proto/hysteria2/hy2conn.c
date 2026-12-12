@@ -1613,6 +1613,13 @@ int hy2c_loop_wait(void) {
     return tmo;
 }
 
+#ifdef STEER_HY2_CONN_TEST
+/* Счётчики рабочего, не входящие в публичный статус. */
+unsigned hy2c_test_busy(void) { return g_nbusy; }
+uint64_t hy2c_test_sent(void) { return H->tx_bytes; }
+uint64_t hy2c_test_seen(void) { return H->dg_seen; }
+#endif
+
 void hy2c_loop_stop(void) {
     struct hq *h = H;
     if (!h) return;

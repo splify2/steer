@@ -723,6 +723,13 @@ static void h2_ready(void *arg, const char *dev) {
                         "таблица выхода не тронута\n", dev);
 }
 
+#ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_ready(const struct hy2_node *node, const int *id, const char *dev) {
+    struct ready_arg args = { node, id, 1, 0, 0 };
+    h2_ready(&args, dev);
+}
+#endif
+
 static const char *g_race_out;
 static void hy_race_start(void *arg, int id, size_t k, size_t n) {
     (void)arg; (void)id;
