@@ -2654,8 +2654,8 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
  *
  * Пределы и их причины:
  *  - DEFRAG_SLOTS = 16 одновременных сборок на поток обработки. Каждая держит до
- *    8 + UDP_DGRAM_ABS (65515) байт плюс три битовые карты по 1 КиБ, то есть 16 сборок —
- *    ~1 МиБ в худшем случае, и куча освобождается по готовности сборки. Больше одновременно незавершённых
+ *    8 + UDP_DGRAM_ABS (65515) байт плюс карту блоков на 8 КиБ, то есть 16 сборок —
+ *    около 1,13 МиБ в худшем случае, и куча освобождается по готовности сборки. Больше одновременно незавершённых
  *    датаграмм у LAN роутера не бывает: сборка живёт доли секунды, а потерянный хвост
  *    держится до срока. Когда все слоты заняты, вытесняется САМАЯ СТАРАЯ — новая
  *    датаграмма живее брошенной, — и это считается и попадает в журнал.
@@ -2666,7 +2666,7 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
  *  - Датаграмма не больше 8 + UDP_DGRAM_ABS = 65515: больше по IPv4 не бывает. Что из собранного
  *    возьмёт дайлер, решает он сам (dgram_max), а сборка от этого не зависит.
  *
- * Наложение и повтор. Точный повтор уже принятого фрагмента (те же смещение и длина)
+ * Наложение и повтор. Точный повтор уже принятого фрагмента (те же границы, флаг и данные)
  * молча пропускается: сеть иногда дублирует пакеты, и датаграмма от этого не портится.
  * Любое другое наложение — признак порчи или атаки (классический приём обхода фильтров и
  * основа ряда CVE в стеках IP), и вся датаграмма отбрасывается, как велит RFC 5722 для
@@ -2692,9 +2692,8 @@ struct frag_slot {
     uint64_t at;                                     /* когда пришёл первый кусок */
     uint32_t total;                                  /* длина целиком; 0 — последний ещё не пришёл */
     uint32_t got;                                    /* сколько байт уже лежит */
-    /* Карты по восьмибайтовым блокам: занят блок, с него начинается кусок, на нём кончается.
-     * Две последние нужны, чтобы отличить точный повтор от накрывшего два прежних. */
-    uint8_t have[DEFRAG_BLOCKS], start[DEFRAG_BLOCKS], end[DEFRAG_BLOCKS];
+    uint32_t more_end;                               /* правый край кусков с продолжением */
+    uint8_t blocks[DEFRAG_BLOCKS];                   /* занятость и границы кусков */
     unsigned char buf[DEFRAG_MAXLEN];
 };
 
@@ -2805,31 +2804,30 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
     struct frag_slot *s = g_frag[si];
 
     size_t b0 = off / 8, b1 = (off + len - 1) / 8;   /* блоки [b0, b1] */
-    /* Конец последнего куска задаёт длину всей датаграммы; два последних разной длины —
-     * наложение. Уже известная длина меньше конца этого куска — тоже брак. */
-    if (!more) {
+    /* Даже если хвост пришёл позже, все куски с продолжением должны кончаться
+     * строго раньше него. Иначе байты за концом компенсируют дыру в середине в got. */
+    if (more) {
+        if (s->total && off + len >= s->total) goto overlap;
+        if (off + len > s->more_end) s->more_end = (uint32_t)(off + len);
+    } else {
+        if (off + len <= s->more_end) goto overlap;
         if (s->total && s->total != off + len) goto overlap;
         s->total = (uint32_t)(off + len);
     }
-    if (s->total && off + len > s->total) goto overlap;
-
-    unsigned have = 0, starts = 0, ends = 0;
+    enum { OCCUPIED = 1, FIRST = 2, LAST = 4 };
+    int repeat = s->blocks[b0] != 0;
     for (size_t b = b0; b <= b1; b++) {
-        have += s->have[b];
-        if (b > b0) starts += s->start[b];
-        if (b < b1) ends += s->end[b];
+        unsigned expected = repeat ? OCCUPIED | (b == b0 ? FIRST : 0) | (b == b1 ? LAST : 0) : 0;
+        if (s->blocks[b] != expected) goto overlap;
     }
-    if (have) {
-        /* Точный повтор: ровно такой же кусок уже принят — занят весь диапазон, на краях
-         * стоят начало и конец, а внутри ни одного чужого. */
-        if (have == b1 - b0 + 1 && s->start[b0] && s->end[b1] && !starts && !ends)
-            return 0;
-        goto overlap;
+    if (repeat) {
+        if (memcmp(s->buf + off, pkt + ihl, len)) goto overlap;
+        return 0;
     }
     memcpy(s->buf + off, pkt + ihl, len);
-    for (size_t b = b0; b <= b1; b++) s->have[b] = 1;
-    s->start[b0] = 1;
-    s->end[b1] = 1;
+    memset(s->blocks + b0, OCCUPIED, b1 - b0 + 1);
+    s->blocks[b0] |= FIRST;
+    s->blocks[b1] |= LAST;
     s->got += (uint32_t)len;
     if (!s->total || s->got < s->total) return 0;    /* ждём остальное */
 
