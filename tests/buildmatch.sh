@@ -1280,6 +1280,10 @@ check "build.sh кладёт usr/share/steer/steer-abi в steer-core" "1" \
 check "plugabi.h: охранный макрос не совпадает с kinds/plugin.h" "" \
     "$(grep -h '^#ifndef ' src/daemon/plugabi.h src/kinds/plugin.h 2>/dev/null | sort | uniq -d)"
 check "tests/abimatch.sh в списке make test" "1" "$(grep -c 'sh tests/abimatch.sh' Makefile)"
+# В обычном дереве pkhooks уже собран целью test. Проверяем план отдельного
+# прогона libs-test с нуля, иначе tgwsmatch и снимок генератора останутся без каталога плагинов.
+check "make libs-test собирает pkhooks до проверки библиотек" "1" \
+    "$(MAKEFLAGS= make -Bn libs-test | awk '/tests\/pkhooks\.c/ { built=1 } /sh tests\/libs-test\.sh/ {print built+0}')"
 
 # ---- список изменений выпуска ---------------------------------------------------------------
 # release.yml берёт текст «что нового» из раздела «## <VERSION>» файла CHANGELOG.md, и стабильный
