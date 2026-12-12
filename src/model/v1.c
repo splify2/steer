@@ -712,6 +712,17 @@ static int chan_store(struct spec *s, struct v1_ctx *x, const struct v1_chan *c,
     return 0;
 }
 
+/* «Да» от jshn — ровно true или 1. js_skip пропускает и пробелы до запятой. */
+static int match_flag(struct js *j, int *value, struct err *e) {
+    js_ws(j);
+    const char *v = j->p;
+    if (js_skip(j, e) != 0) return -1;
+    size_t n = (size_t)(j->p - v);
+    while (n && strchr(" \t\n\r", v[n - 1])) n--;
+    *value = (n == 4 && !memcmp(v, "true", 4)) || (n == 1 && *v == '1');
+    return 0;
+}
+
 static int parse_channels(struct js *j, struct spec *s, struct v1_ctx *x, struct err *e) {
     if (js_lit(j, '[') != 0) return err_set(e, "channels: expected an array", NULL);
     js_ws(j);
@@ -882,8 +893,8 @@ static int parse_channels(struct js *j, struct spec *s, struct v1_ctx *x, struct
                      * канал, чьё `any` не понято, объявляется «не подходящим ни к чему» и
                      * роняет всю спеку. Ошибка при этом выглядит как «сплошной канал не
                      * работает», хотя написан он верно. */
-                    else if (!strcmp(mk, "any")) { js_ws(j); c.any = (*j->p == 't' || *j->p == '1'); if (js_skip(j, e) != 0) return -1; }
-                    else if (!strcmp(mk, "allow_all")) { js_ws(j); c.allow_all = (*j->p == 't' || *j->p == '1'); if (js_skip(j, e) != 0) return -1; }
+                    else if (!strcmp(mk, "any")) { if (match_flag(j, &c.any, e) != 0) return -1; }
+                    else if (!strcmp(mk, "allow_all")) { if (match_flag(j, &c.allow_all, e) != 0) return -1; }
                     else { if (js_skip(j, e) != 0) return -1; }
                     js_ws(j);
                     if (*j->p == ',') { j->p++; js_ws(j); }

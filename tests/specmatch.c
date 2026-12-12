@@ -135,6 +135,15 @@ int main(void) {
      * стенд на отказ (тесты правила 5 — про load_spec, см. load_from_str), им нужен просто
      * struct err, чтобы позвать функцию новой сигнатуры. */
     struct err e = {0};
+    /* Ни первая цифра числа, ни первая буква слова не разрешают весь трафик. */
+#define V1_ALL(any, permit) SPEC("\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}}," \
+                                "\"channels\":[{\"name\":\"all\",\"out\":\"vpn\"," \
+                                "\"match\":{\"any\":" any ",\"allow_all\":" permit "}}]")
+    check("any=10 — не true", 2, load_from_str(V1_ALL("10", "true")));
+    check("allow_all=10 — не согласие", 2, load_from_str(V1_ALL("1", "10")));
+    check("allow_all=truex — не согласие", 2, load_from_str(V1_ALL("true", "truex")));
+    check("согласие jshn с пробелами", 0, load_from_str(V1_ALL("1 ", " 1\t\n")));
+#undef V1_ALL
     {
         /* Минимальная валидная спека: один прямой выход, один доменный канал.
          * Заполняет g_spec.out_n=1, CH_N=1; выход — OUT_DIRECT, канал смотрит на «direct». */
