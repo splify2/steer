@@ -1208,7 +1208,7 @@ int main(void) {
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingMethod%%22%%3A%%22tokenish%%22%%7D#x", base);
         check_n("extra: xPaddingMethod=tokenish — пропущен", 1, vless_parse_url(url, &n));
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingObfsMode%%22%%3Atrue%%7D#x", base);
-        check_n("extra: xPaddingObfsMode — пропущен", 1, vless_parse_url(url, &n));
+        check_n("extra: xPaddingObfsMode по умолчанию в X-Padding", 0, vless_parse_url(url, &n));
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22downloadSettings%%22%%3A%%7B%%22address%%22%%3A%%22d.example%%22%%7D%%7D#x", base);
         check_n("extra: downloadSettings — пропущен", 1, vless_parse_url(url, &n));
     }

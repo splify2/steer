@@ -110,6 +110,7 @@ int sl_xh_setting_bad(const char *key, const char *val);
 /* Как и у двух профилей packet-up, признак хранится в поле headers.
  * Структуры на границе с net1 остаются прежними. */
 #define SL_XH_NO_GRPC "#xhttp-no-grpc1\n"
+#define SL_XH_PAD_PREFIX "#xhttp-pad1 "
 #define SL_XH_QUERY_PREFIX "#xhttp-query1 "
 #define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
 enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };
@@ -144,7 +145,6 @@ static inline int sl_xh_add_header(struct vless_node *n, const char *name, const
     if (xh_header_forbidden(key)) return -1;
     for (const unsigned char *p = (const unsigned char *)value; *p; p++)
         if (*p < 0x20 || *p == 0x7f) return -1;
-    if (!strcmp(key, "referer")) return 0;   /* Его задаёт набивка. */
     for (const char *p = n->headers; *p; ) {
         if (!strncmp(p, key, len) && p[len] == ':') return -1;
         p = strchr(p, '\n');

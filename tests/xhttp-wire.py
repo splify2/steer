@@ -171,3 +171,27 @@ h = requests('', stream=1, source=link)[0][1]
 assert h.get('user-agent') == 'lab/1' and h.get('x-id') == 'a:b', h
 assert 'sec-ch-ua' not in h and h.get('content-type') == 'application/grpc'
 print('xhttp-wire: дополнительные заголовки переданы без дублей')
+
+# Обычное размещение сессии и номера в пути не зависит от места набивки.
+padded = 'path: /pad\nx-padding-obfs-mode: true\nx-padding-bytes: 4'
+for place, key, value in [('', 'x-padding', 'https://node.example/pad/?x_padding=XXXX'),
+                          ('header', 'x-cdn', 'XXXX'), ('cookie', 'cookie', 'pad=XXXX'),
+                          ('queryInHeader', 'x-cdn', 'https://node.example/pad/?pad=XXXX'),
+                          ('query', '', '?pad=XXXX')]:
+    profile = padded
+    if place:
+        profile += f'\nx-padding-placement: {place}\nx-padding-key: pad\nx-padding-header: X-CDN'
+    for mode, count in [('packet-up', 0), ('stream-one', 1), ('stream-up', 2)]:
+        for i, (_, h, _, _) in enumerate(requests(profile + f'\nmode: {mode}', stream=count)):
+            expected = '/pad/' + ('' if count == 1 else session)
+            if not count and i:
+                expected += '/' + str(i - 1)
+            assert 'referer' not in h and h[':path'] == expected + ('' if key else value), h
+            if key:
+                assert h.get(key) == value, h
+h = requests(padded + '\nx-padding-method: tokenish\nmode: stream-one\nno-grpc-header: true',
+             stream=1)[0][1]
+assert h['x-padding'].endswith('?x_padding=00000') and 'content-type' not in h, h
+print('xhttp-wire: все размещения набивки с сессией в пути совпали')
+for _, h, _, _ in requests(padded + '\nx-padding-placement: cookie\nheaders: {Cookie: "a=1"}'):
+    assert h.get('cookie') == 'x_padding=XXXX; a=1', h

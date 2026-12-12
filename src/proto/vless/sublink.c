@@ -376,9 +376,33 @@ static int xh_key(const struct xh_opts *json, const char *option, const char *fa
     return 0;
 }
 
+/* Обычные пути сессии и номера пакета. Место набивки независимо от
+ * режима XHTTP. Обозначения r/h/q/c соответствуют четырём вариантам Xray. */
+static int xh_padding_settings(struct vless_node *n, const struct xh_opts *json,
+                               const struct sl_xh_headers *h) {
+    char v[32], header[32], place;
+    const char *path_keys[] = {"sessionIDPlacement", "sessionPlacement", "seqPlacement"};
+    for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
+        if (xh_value(json, path_keys[i], v, sizeof v) < 0 || (*v && strcmp(v, "path"))) return -1;
+    if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
+        (*v && strcmp(v, "body") && strcmp(v, "auto")) || h->method != 'p') return -1;
+    if (xh_value(json, "xPaddingPlacement", v, sizeof v) < 0) return -1;
+    if (!*v || !strcmp(v, "queryInHeader")) place = 'r';
+    else if (!strcmp(v, "header")) place = 'h';
+    else if (!strcmp(v, "cookie")) place = 'c';
+    else if (!strcmp(v, "query")) place = 'q';
+    else return -1;
+    if (place == 'q' || place == 'c') strcpy(header, "cookie");
+    else if (xh_key(json, "xPaddingHeader", "x-padding", header, 1) ||
+             xh_header_forbidden(header) || !strcmp(header, "content-type") ||
+             !strcmp(header, "user-agent")) return -1;
+    snprintf(n->headers, sizeof n->headers, SL_XH_PAD_PREFIX "%c%c %s %s\n",
+             place, h->pad_method, h->padding, header);
+    return 0;
+}
+
 static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
-    if (!xh_is_value(json, "xPaddingObfsMode", "true") || !xh_is_value(json, "seqPlacement", "query"))
-        return -1;
+    if (!xh_is_value(json, "xPaddingObfsMode", "true")) return -1;
     char v[32];
     if (xh_value(json, "downloadSettings", v, sizeof v) < 0 || (v[0] && strcmp(v, "null")))
         return -1;
@@ -393,6 +417,7 @@ static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) 
     else return -1;
     if (xh_key(json, "seqKey", "x_seq", h.seq, 0) ||
         xh_key(json, "xPaddingKey", "x_padding", h.padding, 0)) return -1;
+    if (!xh_is_value(json, "seqPlacement", "query")) return xh_padding_settings(n, json, &h);
     if (xh_is_value(json, "xPaddingPlacement", "query")) {
         const char *path_keys[] = { "sessionIDPlacement", "sessionPlacement" };
         for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
@@ -426,8 +451,11 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
     struct xh_opts opts = {0};
     xh_collect(&opts, extra);
     if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
-    if (xh_is_value(&opts, "noGRPCHeader", "true") && !n->headers[0])
-        strcpy(n->headers, SL_XH_NO_GRPC);
+    if (xh_is_value(&opts, "noGRPCHeader", "true") && sl_xh_layout_of(n->headers) == SL_XH_DEFAULT) {
+        size_t used = strlen(n->headers);
+        if (used + sizeof(SL_XH_NO_GRPC) > sizeof n->headers) n->headers_bad = 1;
+        else memcpy(n->headers + used, SL_XH_NO_GRPC, sizeof(SL_XH_NO_GRPC));
+    }
     if (opts.headers && !strcmp(n->type, "xhttp")) {
         struct sj j = { .p = opts.headers };
         int first = 1, rc;
@@ -1005,6 +1033,8 @@ int sl_link_usable_pre(struct vless_node *n) {
         if (!packet || n->pad_to > 1000 ||
             (layout == SL_XH_QUERY && strpbrk(n->path, "?#"))) n->xh_extra = 1;
     }
+    if (!strncmp(n->headers, SL_XH_PAD_PREFIX, sizeof(SL_XH_PAD_PREFIX) - 1) && n->pad_to > 1000)
+        n->xh_extra = 1;
     if (n->xh_extra && !strcmp(n->type, "xhttp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "xhttp: обфускация не поддержана");
         return 1;

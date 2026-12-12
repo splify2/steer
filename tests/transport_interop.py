@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Xray/sing-box TLS/REALITY interoperability on disposable loopback endpoints."""
 import base64
+from urllib.parse import quote_plus
 import argparse, json, os, pathlib, selectors, socket, socketserver, ssl, subprocess, tempfile, threading, time
 p=argparse.ArgumentParser()
 p.add_argument("--xray")
@@ -10,6 +11,7 @@ p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handsha
 p.add_argument("--probe",required=True)
 p.add_argument("--subscription",action="store_true",help="проверить полный путь от подписки до эха")
 p.add_argument("--xhttp-padding", default="32-48", help="xPaddingBytes с обеих сторон при --subscription")
+p.add_argument("--padding-place", choices=("cookie", "query", "header", "queryInHeader"))
 p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
 p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
@@ -58,6 +60,12 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         stream.pop("xhttpSettings")
         stream["network"]=a.network
         if a.network=="grpc":stream["grpcSettings"]={"serviceName":"lab"}
+    pad = {}
+    if a.padding_place:
+        if not (a.subscription and a.network == "xhttp"):
+            p.error("--padding-place требует --subscription с XHTTP")
+        pad = {"xPaddingObfsMode": True, "xPaddingPlacement": a.padding_place,
+               "xPaddingMethod": "tokenish", "xPaddingKey": "lab", "xPaddingHeader": "X-Lab-Pad"}
     if a.subscription:
         if a.oracle:
             p.error("--subscription требует Xray или sing-box")
@@ -66,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         elif a.network == "grpc" and a.xray:
             stream["grpcSettings"] = {"serviceName": "lab/1", "multiMode": True}
         elif a.network == "xhttp":
-            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding)
+            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding, **pad)
     mask = None
     mask_process = None
     public_key = None
@@ -156,19 +164,23 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                             client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example", user_agent="lab/1")
                         if a.network == "xhttp":
                             client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
-                                "extra": {"xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True,
+                                "extra": {**pad, "xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True,
                                           "headers": {"X-Lab": "ready", "User-Agent": "firefox"}}}
                         ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
                               "encryption": "none"}, "streamSettings": client}
                     env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
                     if mode == "packet-up":
+                        padding_yaml = (f"x-padding-obfs-mode: true, x-padding-placement: {a.padding_place}, "
+                                        "x-padding-method: tokenish, x-padding-key: lab, x-padding-header: X-Lab-Pad, "
+                                        if pad else "")
                         env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
                             ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
-                            "xhttp-opts: {path: '/lab?key=1', host: front.example, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
+                            "xhttp-opts: {" + padding_yaml + "path: '/lab?key=1', host: front.example, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
                     if mode == "stream-one":
+                        extra = quote_plus(json.dumps({**pad, "noGRPCHeader": True, "headers": {"X-Lab": "ready"}}))
                         link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
                                 "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=" + a.xhttp_padding +
-                                "&extra=%7B%22noGRPCHeader%22%3A+true%2C%22headers%22%3A%7B%22X-Lab%22%3A%22ready%22%7D%7D")
+                                "&extra=" + extra)
                         env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
                 subprocess.run(command,check=True,timeout=15,env=env)
                 print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)

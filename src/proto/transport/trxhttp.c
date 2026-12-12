@@ -44,43 +44,6 @@ static const char *xhttp_query(const struct tr_node *n) {
     return q && q[1] ? q : "";
 }
 
-/* Для GET и каждого POST настройки берём заново, в том числе при повторном
- * открытии потока. Ничего из временного массива h2_packet не сохраняет. */
-static int xh_request(const struct tr_node *n, struct h2 *h, const struct h2_io *io,
-                      const char *authority, const char *path, const char *ref,
-                      int method, const char *length) {
-    const char *p = n->headers ? n->headers : "";
-    if (sl_xh_layout_of(p) != SL_XH_DEFAULT) p = "";
-    int no_grpc = !strncmp(p, SL_XH_NO_GRPC, sizeof(SL_XH_NO_GRPC) - 1);
-    if (no_grpc) p += sizeof(SL_XH_NO_GRPC) - 1;
-    int stream = method == H2_POST && !length;
-    const char *ctype = stream && !no_grpc ? "application/grpc" : NULL;
-    if (!*p && stream) {
-        if (io) return h2_start_ex(h, io, authority, path, ctype, ref, method, 0, 1);
-        return h2_next(h, authority, path, ctype, ref, method);
-    }
-    char buf[sizeof(((struct vless_node *)0)->headers)];
-    /* Минимум три байта на пару, одно служебное поле и признак конца. */
-    struct h2_header fields[sizeof buf / 3 + 2];
-    size_t count = 0;
-    if (length) fields[count++] = (struct h2_header){"content-length", length};
-    if (ctype) fields[count++] = (struct h2_header){"content-type", ctype};
-    if (*p) {
-        if (strlen(p) >= sizeof buf) return H2_ETOOBIG;
-        strcpy(buf, p);
-        char *next = buf, *line;
-        while ((line = strsep(&next, "\n")) && *line) {
-            char *value = strchr(line, ':');
-            if (!value || value == line) return H2_EPROTO;
-            *value++ = 0;
-            if (ctype && !strcmp(line, "content-type")) continue;
-            fields[count++] = (struct h2_header){line, value};
-        }
-    }
-    fields[count] = (struct h2_header){NULL, NULL};
-    return h2_packet(h, io, authority, path, ref, method, method == H2_GET, count ? fields : NULL);
-}
-
 /* Режим xhttp узла. Пусто и «auto» решаются как у клиента Xray (splithttp/dialer.go): stream-one
  * при reality, иначе (tls, none) packet-up. Сервер вправе принимать только тот режим, на который
  * настроен, и сервер packet-up отвечает на stream-one 400, поэтому auto обязан выбрать то, что
@@ -108,38 +71,6 @@ static int session_id(char *out, size_t cap) {
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
              r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
-    return 0;
-}
-
-/* Referer с набивкой для одного запроса.
- *
- * Своя длина у КАЖДОГО запроса, а не одна на соединение: у packet-up запросов череда, и
- * одинаковая длина набивки во всех превратила бы саму набивку в признак — то есть в ровно
- * то, против чего она заведена. Диапазон 100..1000 знаков задан сервером Xray
- * (GetNormalizedXPaddingBytes), и выйти за него значит получить отказ. */
-static int xhttp_referer(char *out, size_t cap, const char *authority, const char *path,
-                         uint16_t pf, uint16_t pt, uint8_t pset) {
-    /* ДЛИНУ ЗАДАЁТ СЕРВЕР, А НЕ МЫ. Она приезжает в ссылке полем `xPaddingBytes` (см.
-     * pad_range в sub.c), и сервер её ПРОВЕРЯЕТ: не попал в диапазон — 400 и всё.
-     *
-     * Прежде здесь стояло жёсткое 150…660. Оно укладывается в умолчание Xray (100…1000) и
-     * потому работало почти везде — а на подписке, где продавец объявил «50-150», отвечали
-     * отказом ВСЕ его узлы xhttp. Выглядело это как «узлы мёртвые»: TLS проходит, Reality
-     * признаёт, и только потом 400.
-     *
-     * Пусто — умолчание Xray 100…1000 (GetNormalizedXPaddingBytes), а не прежние 150…660:
-     * повторяем upstream, чтобы у нас и у него совпадали не только границы, но и середина. */
-    size_t lo = pset ? pf : 100;
-    size_t hi = pset ? pt : 1000;
-    unsigned char r = 0;
-    if (getrandom(&r, 1, 0) != 1) r = 128;
-    size_t pad = lo + (size_t)r * (hi - lo + 1) / 256;
-    if (pad < lo) pad = lo;
-    if (pad > hi) pad = hi;
-    int k = snprintf(out, cap, "https://%s%s?x_padding=", authority, path);
-    if (k < 0 || (size_t)k + pad + 1 > cap) return H2_ETOOBIG;
-    memset(out + k, 'X', pad);
-    out[k + pad] = '\0';
     return 0;
 }
 
@@ -175,10 +106,93 @@ static int encode_padding(char *out, size_t cap, size_t target, char method) {
 
 static int packet_padding(const struct xh_state *x, char *value, size_t cap, char method) {
     unsigned char pick;
-    if (getrandom(&pick, 1, 0) != 1) return H2_EIO;
+    ssize_t got;
+    do got = getrandom(&pick, 1, 0); while (got < 0 && errno == EINTR);
+    if (got != 1) pick = 128;     /* Для длины набивки годится и середина диапазона. */
     size_t lo = x->pad_set ? x->pad_from : 100, hi = x->pad_set ? x->pad_to : 1000;
     size_t target = lo + (size_t)pick * (hi - lo + 1) / 256;
     return encode_padding(value, cap, target, method);
+}
+
+/* Для GET и каждого POST настройки берём заново, в том числе при повторном
+ * открытии потока. Ничего из временного массива h2_packet не сохраняет. */
+static int xh_request(const struct tr_node *n, struct h2 *h, const struct h2_io *io,
+                      const struct xh_state *x, const char *path,
+                      int method, const char *length) {
+    const char *p = n->headers ? n->headers : "";
+    int ordinary = sl_xh_layout_of(p) == SL_XH_DEFAULT;
+    if (!ordinary) p = "";
+    char padded[2200], value[1601], header[32] = "referer", key[32] = "x_padding";
+    const char *ref = NULL, *extra = NULL;
+    char place = 'r', pad_method = 'x';
+    if (!strncmp(p, SL_XH_PAD_PREFIX, sizeof(SL_XH_PAD_PREFIX) - 1)) {
+        const char *end = strchr(p, '\n');
+        if (!end || sscanf(p + sizeof(SL_XH_PAD_PREFIX) - 1, "%c%c %31s %31s",
+                           &place, &pad_method, key, header) != 4) return H2_EPROTO;
+        p = end + 1;
+    }
+    /* В специальном профиле с seq в query набивку уже поставил body_request. */
+    if (ordinary) {
+        int rc = packet_padding(x, value, sizeof value, pad_method);
+        if (rc) return rc;
+        int k = 0;
+        if (place == 'q') {
+            size_t len = strcspn(path, "?");
+            const char *query = path + len;
+            k = snprintf(padded, sizeof padded, "%.*s?%s=%s%s%s", (int)len, path, key, value,
+                         *query ? "&" : "", *query ? query + 1 : "");
+            path = padded;
+        } else if (place == 'h') {
+            extra = value;
+        } else if (place == 'c') {
+            k = snprintf(padded, sizeof padded, "%s=%s", key, value);
+            extra = padded;
+        } else {
+            /* Xray заменяет RawQuery до добавления сессии и номера POST. */
+            char base[320];
+            if (tr_xhttp_path(n->path, 1, base, sizeof base)) return H2_ETOOBIG;
+            k = snprintf(padded, sizeof padded, "https://%s%s?%s=%s", x->authority, base, key, value);
+            if (!strcmp(header, "referer")) ref = padded;
+            else extra = padded;
+        }
+        if (k < 0 || (size_t)k >= sizeof padded) return H2_ETOOBIG;
+    }
+    int no_grpc = !strncmp(p, SL_XH_NO_GRPC, sizeof(SL_XH_NO_GRPC) - 1);
+    if (no_grpc) p += sizeof(SL_XH_NO_GRPC) - 1;
+    int stream = method == H2_POST && !length;
+    const char *ctype = stream && !no_grpc ? "application/grpc" : NULL;
+    if (!*p && !extra && stream) {
+        if (io) return h2_start_ex(h, io, x->authority, path, ctype, ref, method, 0, 1);
+        return h2_next(h, x->authority, path, ctype, ref, method);
+    }
+    char buf[sizeof(((struct vless_node *)0)->headers)];
+    /* Минимум три байта на пару, два служебных поля и признак конца. */
+    struct h2_header fields[sizeof buf / 3 + 3];
+    size_t count = 0;
+    if (extra) fields[count++] = (struct h2_header){header, extra};
+    if (length) fields[count++] = (struct h2_header){"content-length", length};
+    if (ctype) fields[count++] = (struct h2_header){"content-type", ctype};
+    if (*p) {
+        if (strlen(p) >= sizeof buf) return H2_ETOOBIG;
+        strcpy(buf, p);
+        char *next = buf, *line;
+        while ((line = strsep(&next, "\n")) && *line) {
+            char *value = strchr(line, ':');
+            if (!value || value == line) return H2_EPROTO;
+            *value++ = 0;
+            if (place == 'c' && !strcmp(line, "cookie")) {
+                size_t used = strlen(padded);
+                int k = snprintf(padded + used, sizeof padded - used, "; %s", value);
+                if (k < 0 || (size_t)k >= sizeof padded - used) return H2_ETOOBIG;
+                continue;
+            }
+            if ((ref && !strcmp(line, "referer")) || (extra && !strcmp(line, header))) continue;
+            if (ctype && !strcmp(line, "content-type")) continue;
+            fields[count++] = (struct h2_header){line, value};
+        }
+    }
+    fields[count] = (struct h2_header){NULL, NULL};
+    return h2_packet(h, io, x->authority, path, ref, method, method == H2_GET, count ? fields : NULL);
 }
 
 static size_t header_base64(char *out, const unsigned char *raw, size_t length) {
@@ -242,8 +256,7 @@ static int header_packet(struct xh_state *x, struct h2 *h, const struct h2_io *i
  * метаданных сессии (FillStreamRequest/FillPacketRequest). */
 static int body_request(struct xh_state *x, struct h2 *h, const struct h2_io *io,
                         long long seq, size_t length) {
-    char path[2048], ref[1400], size[32];
-    const char *referer = NULL;
+    char path[2048], size[32];
     int n;
     if (sl_xh_layout_of(x->node.headers) == SL_XH_QUERY) {
         const struct xh_header_state *profile = (const void *)x->node_mem;
@@ -260,18 +273,13 @@ static int body_request(struct xh_state *x, struct h2 *h, const struct h2_io *io
             n = snprintf(path, sizeof path, "%s?%s=%s&%s=%lld", x->up_path, opts->padding, pad, opts->seq, seq);
         else n = snprintf(path, sizeof path, "%s?%s=%lld&%s=%s", x->up_path, opts->seq, seq, opts->padding, pad);
     } else {
-        char base[320];
-        if (tr_xhttp_path(x->node.path, 1, base, sizeof base)) return H2_ETOOBIG;
-        if (xhttp_referer(ref, sizeof ref, x->authority, base, x->pad_from, x->pad_to, x->pad_set))
-            return H2_ETOOBIG;
-        referer = ref;
         const char *query = xhttp_query(&x->node);
         if (seq < 0) n = snprintf(path, sizeof path, "%s%s", x->up_path, query);
         else n = snprintf(path, sizeof path, "%s/%lld%s", x->up_path, seq, query);
     }
     if (n < 0 || (size_t)n >= sizeof path) return H2_ETOOBIG;
     snprintf(size, sizeof size, "%zu", length);
-    return xh_request(&x->node, h, io, x->authority, path, referer,
+    return xh_request(&x->node, h, io, x, path,
                       seq < 0 ? H2_GET : H2_POST, seq < 0 ? NULL : size);
 }
 
@@ -419,19 +427,15 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
         if (!rc) u->started = 1;
         return rc;
     }
-    char path[512], base[320];
+    char path[512];
     int k = snprintf(path, sizeof path, "%s%s", x->up_path, xhttp_query(&x->node));
-    if (k < 0 || (size_t)k >= sizeof path || tr_xhttp_path(x->node.path, 1, base, sizeof base))
-        return H2_ETOOBIG;
-    static __thread char ref[1400];
-    if (xhttp_referer(ref, sizeof(ref), x->authority, base, x->pad_from, x->pad_to, x->pad_set))
-        return H2_ETOOBIG;
+    if (k < 0 || (size_t)k >= sizeof path) return H2_ETOOBIG;
 
     /* Content-Type: application/grpc только у запроса stream-up. Xray ставит его на запросы потока
      * (stream-up, stream-one), на куски packet-up — никогда; сервер его не проверяет, но кусок с
      * ним не похож на кусок Xray. */
     int rc = xh_request(&x->node, &u->h2, u->started ? NULL : &io,
-                        x->authority, path, ref, H2_POST, NULL);
+                        x, path, H2_POST, NULL);
     if (!rc) u->started = 1;
     return rc;
 }
@@ -508,20 +512,14 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     if (getrandom(&x->post_rng, sizeof x->post_rng, 0) != (ssize_t)sizeof x->post_rng)
         x->post_rng = (uint64_t)(uintptr_t)t ^ 0x9E3779B97F4A7C15ull;
 
-    /* __thread: буфер живёт между вызовами, но потоков теперь несколько, и один общий
-     * массив они переписывали бы друг под другом. Своя копия на поток — 1,4 КБ. */
-    static __thread char ref[1400];
-
     if (x->mode == XH_STREAM_ONE) {
-        if (xhttp_referer(ref, sizeof(ref), authority, path, x->pad_from, x->pad_to, x->pad_set))
-            return H2_ETOOBIG;
         /* Content-Type: application/grpc и здесь — так делает Xray (FillStreamRequest ставит
          * его на любой запрос С ТЕЛОМ), и посредники по нему не пытаются буферизовать поток.
          * Всё остальное в заголовках — облик БРАУЗЕРА, а не gRPC: см. put_headers в h2.c. */
         char target[512];
         int k = snprintf(target, sizeof target, "%s%s", path, xhttp_query(n));
         if (k < 0 || (size_t)k >= sizeof target) return H2_ETOOBIG;
-        return xh_request(n, &t->h2, &io, authority, target, ref, H2_POST, NULL);
+        return xh_request(n, &t->h2, &io, x, target, H2_POST, NULL);
     }
 
     /* Без случайного UUID разные сессии получили бы один и тот же путь. */
