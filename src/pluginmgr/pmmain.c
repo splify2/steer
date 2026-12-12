@@ -913,10 +913,7 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
 static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, char ***present, size_t *np,
                       struct pm_err *e) {
     struct pm_inst *p = pm_state_find(&x->st, id);
-    char *d = pm_path(pm_root(), id);
-    int here = pm_is_dir(d);
-    free(d);
-    if (p && here && (!p->state || strcmp(p->state, "failed"))) {
+    if (pm_inst_ready(p)) {
         for (size_t k = 0; k < *np; k++)
             if (!strcmp((*present)[k], id)) return 0;       /* уже учтён (сам или как зависимость) */
         /* Ссылки в системе (steer.links): убранную руками или снятую пакетом (файл прежнего пакета на том же
@@ -1154,11 +1151,7 @@ static void seed_prune(struct pm_ctx *x) {
     for (size_t i = 0; plugins && plugins->kind == YN_MAP && i < ynode_len(plugins); i++) {
         const char *id = ynode_key_at(plugins, i)->str;
         struct pm_inst *p = pm_state_find(&st, id);
-        if (!p || !p->version || (p->state && !strcmp(p->state, "failed"))) continue;
-        char *pd = pm_path(pm_root(), id);
-        int here = pm_is_dir(pd);
-        free(pd);
-        if (!here) continue;
+        if (!pm_inst_ready(p)) continue;
         const struct ynode *vers = ynode_get(ynode_val_at(plugins, i), "versions");
         for (size_t k = 0; k < ynode_len(vers); k++) {
             const struct ynode *v = ynode_at(vers, k);

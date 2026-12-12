@@ -256,6 +256,26 @@ for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned
     result = plugin("update", "warpbox", "--auto", rc=None)
     check(label, not result["updated"] and installed() == before, result)
 
+# У версии из реестра может не оказаться файлов или она ждёт системного пакета.
+for label in ("pending", "repair", "space", "ensure"):
+    base, state, data = scenario(label)
+    plugin("update", "net1")
+    path = base / "DIR/net1/plugin.json"
+    if label == "pending":
+        data = json.loads(state.read_text())
+        data["plugins"]["net1"]["state"] = "pending"
+        state.write_text(json.dumps(data))
+        result = plugin("update", "net1")
+        check(label, json.loads(state.read_text())["plugins"]["net1"]["state"] == "enabled", result)
+    else:
+        path.unlink()
+        if label == "space":
+            result = plugin("install", "net1", rc=None, STEER_PLUGIN_FREE="0")
+            check(label, result.get("code") == "plugin.no_space_root" and not path.exists(), result)
+        else:
+            result = plugin("ensure", "net1") if label == "ensure" else plugin("update", "warpbox")
+            check(label, path.exists() and json.loads(path.read_text())["version"] == new["net1"], result)
+
 # Установленной версии уже нет в индексе, а у новой не разрешаются зависимости.
 base, state, data = scenario("downgrade")
 plugin("update", "warpbox")

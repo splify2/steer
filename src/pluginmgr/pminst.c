@@ -498,6 +498,18 @@ static int pkg_add(const char *name, char **why, struct pm_err *e) {
 
 /* ---- план ---- */
 
+/* Одной записи в реестре недостаточно: файлы могли снять вручную,
+ * а pending ещё ждёт завершения установки. */
+int pm_inst_ready(const struct pm_inst *p) {
+    if (!p || !p->version || (p->state && (!strcmp(p->state, "failed") || !strcmp(p->state, "pending"))))
+        return 0;
+    char *path = pm_fmt("%s/%s/plugin.json", pm_root(), p->id);
+    struct stat st;
+    int here = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    free(path);
+    return here;
+}
+
 /* Ограничения фонового обновления действуют и на зависимости, включая добор по ABI. */
 int pm_auto_allowed(struct pm_ctx *x, const struct pm_inst *inst) {
     if (!inst || !inst->repo || !inst->auto_update || inst->pinned || inst->unsigned_ ||
@@ -599,8 +611,7 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
         return 0;
     }
     struct pm_inst *inst = pm_state_find(&x->st, id);
-    if (!is_root && inst && inst->version && (!range || pm_range_match(range, inst->version) > 0) &&
-        (!inst->state || strcmp(inst->state, "failed")))
+    if (!is_root && pm_inst_ready(inst) && (!range || pm_range_match(range, inst->version) > 0))
         return 0;
     if (o->auto_ && !pm_auto_allowed(x, inst))
         return pm_errc(e, "plugin.no_suitable_version", PMA("id", id), "автообновление %s недоступно", id);
@@ -2197,7 +2208,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);
             struct pm_inst *d = pm_state_find(&x->st, did);
-            if (!d || !d->version || (yn_is_str(dr) && pm_range_match(dr->str, d->version) <= 0)) {
+            if (!pm_inst_ready(d) || (yn_is_str(dr) && pm_range_match(dr->str, d->version) <= 0)) {
                 pm_errc(e, "plugin.needs_plugin", PMA("id", id, "dep", did, "range", yn_is_str(dr) ? dr->str : ""), "%s требует плагин %s %s — поставьте его", id, did, yn_is_str(dr) ? dr->str : "");
                 goto out_stage;
             }
@@ -2440,13 +2451,18 @@ out:
 
 /* ---- установка по запросу ---- */
 
-static int space_check(struct pm_ctx *x, const struct plan *p, struct pm_err *e) {
+/* Уже стоит ровно эта версия и вариант, повторной установки по ABI не требуется. */
+static int plan_skip(struct pm_ctx *x, const struct pm_cand *c, char *const *force, size_t nforce) {
+    struct pm_inst *inst = pm_state_find(&x->st, c->id);
+    return inst && inst->version && !strcmp(inst->version, c->version) &&
+           (!inst->variant || !strcmp(inst->variant, c->variant)) &&
+           !id_in(force, nforce, c->id) && pm_inst_ready(inst);
+}
+
+static int space_check(struct pm_ctx *x, const struct plan *p, const struct pm_opts *o, struct pm_err *e) {
     unsigned long long need = 0, need_tmp = 0;
     for (size_t i = 0; i < p->n; i++) {
-        const struct pm_inst *have = pm_state_find(&x->st, p->v[i].c.id);
-        if (have && have->version && !strcmp(have->version, p->v[i].c.version) &&
-            (!have->variant || !strcmp(have->variant, p->v[i].c.variant)))
-            continue;
+        if (plan_skip(x, &p->v[i].c, o->reinstall, o->nreinstall)) continue;
         long in = yn_long(p->v[i].c.asset, "installed", 0), sz = yn_long(p->v[i].c.asset, "size", 0);
         need += in > 0 ? (unsigned long long)in : 0;
         if (!p->v[i].c.repo->seed) need_tmp += sz > 0 ? (unsigned long long)sz : 0;
@@ -2590,17 +2606,6 @@ static int abi_extend_plan(struct pm_ctx *x, struct plan *p, size_t at, const ch
     return rc ? -1 : 0;
 }
 
-/* Уже стоит ровно эта версия и вариант — нечего делать (кроме тех, что ставятся заново: несовместимы по ABI). */
-static int plan_skip(struct pm_ctx *x, const struct pm_cand *c, char *const *force, size_t nforce) {
-    struct pm_inst *inst = pm_state_find(&x->st, c->id);
-    char *cd = pm_path(pm_root(), c->id);
-    int here = pm_is_dir(cd);
-    free(cd);
-    return inst && inst->version && !strcmp(inst->version, c->version) && here &&
-           (!inst->variant || !strcmp(inst->variant, c->variant)) && (!inst->state || strcmp(inst->state, "failed")) &&
-           !id_in(force, nforce, c->id);
-}
-
 int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const struct pm_opts *o,
                struct pm_result *res, struct pm_err *e) {
     memset(res, 0, sizeof(*res));
@@ -2622,12 +2627,12 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
     if (o->group) group_begin(x);
     const char *variant = "full";
     int rc = plan_build(x, &p, req, nreq, "full", o, &seedrs, e);
-    if (rc == 0 && space_check(x, &p, e) != 0) {
+    if (rc == 0 && space_check(x, &p, o, e) != 0) {
         /* На полный вариант нет места: облегчённый, если он есть и помещается (manifest.md). */
         struct pm_err le = {0};
         struct plan lp = {0};
         char *full_why = pm_strdup(e->msg);
-        if (plan_build(x, &lp, req, nreq, "lite", o, &seedrs, &le) == 0 && space_check(x, &lp, &le) == 0) {
+        if (plan_build(x, &lp, req, nreq, "lite", o, &seedrs, &le) == 0 && space_check(x, &lp, o, &le) == 0) {
             free(p.v);
             p = lp;
             variant = "lite";
