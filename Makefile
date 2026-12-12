@@ -796,14 +796,14 @@ $(BUILD)/tarmatch: tests/tarmatch.c tests/unit.h src/lib/untar.c src/lib/untar.h
 $(BUILD)/hy2match: tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h \
                    src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2.h tests/memcap.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=fread -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c
 
 # Разбор ссылок и подписки прокси (src/proto/proxy/pxsub.c) — без сети и криптографии, как submatch.
 # sublink.c, sub.c, vless_proto.c и trpath.c — те же общие части, что у разбора vless.
-$(BUILD)/pxsubmatch: tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
+$(BUILD)/pxsubmatch: tests/pxsubmatch.c tests/memcap.h src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
                    src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=fread -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
 		src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 
 # Дайлеры прокси (src/proto/proxy: trojan, http) через таблицы dialer_ops — транспорт и хеш подменены

@@ -588,8 +588,10 @@ void px_skip_note(struct px_sub_stats *st, const struct px_node *n, const char *
 
 /* ---- подписка -------------------------------------------------------------------------------- */
 
-size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_proto want,
-                    struct px_sub_stats *st) {
+/* Если массив выделяет загрузчик файла, растим его только при добавлении
+ * пригодного узла. Тысячи чужих ссылок не должны занимать по px_node. */
+static size_t parse_sub(const char *text, struct px_node **out, size_t max, int grow,
+                        enum px_proto want, struct px_sub_stats *st) {
     size_t n = 0;
     if (st) memset(st, 0, sizeof(*st));
     const char *p = text;
@@ -604,10 +606,18 @@ size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_p
         /* Строка — в куче своей длины: буфер постоянного размера был пределом длины ссылки, а
          * строка длиннее него читалась из неинициализированного буфера. */
         char *line = strndup(p, (size_t)(e - p));
-        if (!line) break;
+        if (!line) return grow ? SIZE_MAX : n;
         struct px_node node;
         int rc = px_parse_url(line, &node, want);
-        if (rc == 0 && n < max) out[n++] = node;
+        if (rc == 0 && grow && n == max) {
+            size_t cap = max ? max * 2 : 4;
+            if (cap < max || cap > SIZE_MAX / sizeof(node)) { free(line); return SIZE_MAX; }
+            struct px_node *more = realloc(*out, cap * sizeof(node));
+            if (!more) { free(line); return SIZE_MAX; }
+            *out = more;
+            max = cap;
+        }
+        if (rc == 0 && n < max) (*out)[n++] = node;
         else if (rc == 0) px_skip_note(st, &node, "узлов больше, чем помещается");
         else if (rc > 0) px_skip_note(st, &node, node.skip_reason);
         else if (strstr(line, "://") && st) st->foreign++;
@@ -615,6 +625,11 @@ size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_p
         p = e;
     }
     return n;
+}
+
+size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_proto want,
+                    struct px_sub_stats *st) {
+    return parse_sub(text, &out, max, 0, want, st);
 }
 
 const char *px_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n) {
@@ -633,24 +648,21 @@ struct px_node *px_load_sub(const char *path, enum px_proto want, size_t *cnt,
     if (st) memset(st, 0, sizeof(*st));
     FILE *f = fopen(path, "r");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return NULL; }
     long fl = ftell(f);
-    rewind(f);
-    if (fl < 0 || (size_t)fl > PX_SUB_FILE_MAX) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) || fl < 0 || (size_t)fl > PX_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
-    char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
-    if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
+    char *raw = malloc(sz + 1);
+    if (!raw) { fclose(f); return NULL; }
     size_t rn = fread(raw, 1, sz, f);
-    fclose(f);
+    if (fclose(f) || rn != sz) { free(raw); return NULL; }
     raw[rn] = '\0';
-    dec[0] = '\0';
-    const char *text = px_sub_text(raw, rn, dec, sz + 16);
-    size_t hint = 1;
-    for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
-    for (const char *q = text; (q = strstr(q, "\"type\"")); q += 6) hint++;
-    struct px_node *nodes = calloc(hint, sizeof(*nodes));
-    if (nodes) *cnt = px_parse_sub(text, nodes, hint, want, st);
+    /* base64 разворачивается на месте: запись всегда отстаёт от чтения. */
+    const char *text = px_sub_text(raw, rn, raw, sz + 1);
+    struct px_node *nodes = NULL;
+    size_t count = parse_sub(text, &nodes, 0, 1, want, st);
     free(raw);
-    free(dec);
-    return nodes;
+    if (count == SIZE_MAX) { free(nodes); return NULL; }
+    *cnt = count;
+    return nodes ? nodes : calloc(1, sizeof(*nodes)); /* Пустой список прочитан успешно. */
 }

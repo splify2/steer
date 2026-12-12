@@ -27,6 +27,12 @@
 #include "hy2.h"
 #include "memcap.h"
 
+static int short_read;
+size_t __real_fread(void *, size_t, size_t, FILE *);
+size_t __wrap_fread(void *ptr, size_t size, size_t n, FILE *file) {
+    return __real_fread(ptr, size, short_read ? n / 2 : n, file);
+}
+
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "hy2match: %s:%d: не выполнено: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
 
@@ -505,6 +511,11 @@ static void test_limits(void) {
     if (f) fclose(f);
     struct hy2_sub_stats st;
     size_t n = 0;
+    short_read = 1;
+    struct hy2_node *partial = hy2_load_sub(path, &n, &st);
+    CHECK(!partial && !n);
+    free(partial);
+    short_read = 0;
     struct hy2_node *nodes = hy2_load_sub(path, &n, &st);
     unlink(path);
     CHECK(nodes && n == 500 && st.skipped == 0);

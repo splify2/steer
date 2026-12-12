@@ -6,6 +6,14 @@
 #include <string.h>
 #include "proxy.h"
 #include "unit.h"
+#include "memcap.h"
+
+static int short_read;
+size_t __real_fread(void *, size_t, size_t, FILE *);
+size_t __wrap_fread(void *ptr, size_t size, size_t n, FILE *file) {
+    return __real_fread(ptr, size, short_read ? n / 2 : n, file);
+}
+
 
 static void test_parse(void) {
     struct px_node n;
@@ -233,7 +241,47 @@ static void test_insecure(void) {
     vless_set_insecure(0);
 }
 
+static int load_mixed(void *path) {
+    size_t n = 0;
+    struct px_sub_stats st;
+    struct px_node *nodes = px_load_sub(path, PX_SS, &n, &st);
+    int ok = nodes && n == 9 && st.foreign == 20000 && !strcmp(nodes[8].name, "ss8");
+    free(nodes);
+    return !ok;
+}
+
+static void test_file(void) {
+    char path[] = "/tmp/pxsubmatch.XXXXXX";
+    int fd = mkstemp(path);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) exit(2);
+    for (int i = 0; i < 9; i++) fprintf(f, "ss://aes-128-gcm:q@h.example:1234#ss%d\n", i);
+    for (int i = 0; i < 20000; i++) fputs("other://h.example:1234\n", f);
+    if (fclose(f)) exit(2);
+    check("подписка: память только под пригодные узлы", 1,
+          memcap_run(load_mixed, path, 12, 10) >= 0);
+    short_read = 1;
+    size_t n;
+    struct px_node *nodes = px_load_sub(path, PX_SS, &n, NULL);
+    check("подписка: ошибка чтения не даёт частичный список", 1, !nodes && !n);
+    free(nodes);
+    short_read = 0;
+    f = fopen(path, "w");
+    if (!f) exit(2);
+    fputs("c3M6Ly9hZXMtMTI4LWdjbTpxQGguZXhhbXBsZToxMjM0I2Jhc2U2NA==", f);
+    if (fclose(f)) exit(2);
+    nodes = px_load_sub(path, 0, &n, NULL);
+    check("подписка: base64 развёрнута на месте", 1,
+          nodes && n == 1 && !strcmp(nodes[0].name, "base64"));
+    free(nodes);
+    nodes = px_load_sub(path, PX_TROJAN, &n, NULL);
+    check("подписка: пустой результат отличим от ошибки", 1, nodes && n == 0);
+    free(nodes);
+    unlink(path);
+}
+
 int main(void) {
+    test_file();
     test_parse();
     test_sub();
     test_insecure();

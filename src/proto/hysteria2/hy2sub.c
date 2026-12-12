@@ -809,15 +809,14 @@ struct hy2_node *hy2_load_sub(const char *path, size_t *cnt, struct hy2_sub_stat
     if (st) memset(st, 0, sizeof(*st));
     FILE *f = fopen(path, "r");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return NULL; }
     long fl = ftell(f);
-    rewind(f);
-    if (fl < 0 || (size_t)fl > HY2_SUB_FILE_MAX) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) || fl < 0 || (size_t)fl > HY2_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
     char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
     if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
     size_t n = fread(raw, 1, sz, f);
-    fclose(f);
+    if (fclose(f) || n != sz) { free(raw); free(dec); return NULL; }
     raw[n] = '\0';
     dec[0] = '\0';
     const char *text = hy2_sub_text(raw, n, dec, sz + 16);
