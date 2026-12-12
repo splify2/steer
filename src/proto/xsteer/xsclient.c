@@ -1490,7 +1490,8 @@ static void *stream_main(struct spoke *s) {
                 size_t pn;
                 if (frames == 1) {
                     pn = off - XS_BATCH_HDR - 2;
-                    memmove(pay, pay + XS_BATCH_HDR + 2, pn);
+                    /* Заголовок записи помещается перед одиночным кадром. */
+                    rec += XS_BATCH_HDR + 2;
                 } else {
                     pay[0] = XS_CTL_BATCH;
                     pn = off;

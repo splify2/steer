@@ -216,17 +216,30 @@ static uint16_t csum_fin(uint32_t acc) {
 /* Псевдозаголовок TCP: адреса, протокол и длина. Ядро сырому сокету сумму не считает —
  * сегмент с неверной суммой уйдёт, и стек той стороны отбросит его молча, поэтому
  * считаем сами; на входе по той же причине проверяем. */
-uint16_t obfs_tcp_csum(uint32_t saddr, uint32_t daddr, const void *seg, size_t len) {
+static uint16_t tcp_sum_parts(uint32_t saddr, uint32_t daddr, const void *seg, size_t len,
+                              const void *data, size_t data_len) {
+    size_t total = len + data_len;
     uint8_t ph[12];
     memcpy(ph, &saddr, 4);
     memcpy(ph + 4, &daddr, 4);
     ph[8] = 0;
     ph[9] = 6;                                  /* IPPROTO_TCP */
-    ph[10] = (uint8_t)(len >> 8);
-    ph[11] = (uint8_t)(len & 0xFF);
+    ph[10] = (uint8_t)(total >> 8);
+    ph[11] = (uint8_t)(total & 0xFF);
     uint32_t acc = csum_add(ph, sizeof(ph), 0);
     acc = csum_add(seg, len, acc);
+    if (data_len) acc = csum_add(data, data_len, acc);
     return csum_fin(acc);
+}
+
+uint16_t obfs_tcp_csum(uint32_t saddr, uint32_t daddr, const void *seg, size_t len) {
+    return tcp_sum_parts(saddr, daddr, seg, len, NULL, 0);
+}
+
+/* У первого куска чётная длина. Хвост может начинаться на любой границе. */
+uint16_t obfs_tcp_csum_parts(uint32_t saddr, uint32_t daddr, const uint8_t hdr[20],
+                             const uint8_t *data, size_t n) {
+    return tcp_sum_parts(saddr, daddr, hdr, 20, data, n);
 }
 
 /* ---- случайность ----------------------------------------------------------

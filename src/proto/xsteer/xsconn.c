@@ -110,21 +110,6 @@ static uint8_t next_flags(struct xs_conn *c, long long now) {
     return TH_ACK;
 }
 
-/* Частичная сумма для сегментов, собранных из двух кусков: заголовок отдельно, часть записи
- * отдельно. Нужна потому, что obfs_tcp_csum требует непрерывный буфер, а мы нарочно не копируем. */
-static uint32_t sum_partial(const uint8_t *p, size_t n) {
-    uint32_t s = 0;
-    size_t i = 0;
-    for (; i + 1 < n; i += 2) s += ((uint32_t)p[i] << 8) | p[i + 1];
-    if (i < n) s += (uint32_t)p[i] << 8;
-    return s;
-}
-
-static uint16_t fold(uint32_t s) {
-    while (s >> 16) s = (s & 0xFFFF) + (s >> 16);
-    return (uint16_t)(~s & 0xFFFF);
-}
-
 int xs_conn_split_mm(struct xs_conn *c, const uint8_t *rec, size_t rec_len, size_t max_seg,
                      uint8_t hdrs[][20], struct iovec *iov, struct mmsghdr *mm,
                      size_t cap, long long now) {
@@ -150,11 +135,7 @@ int xs_conn_split_mm(struct xs_conn *c, const uint8_t *rec, size_t rec_len, size
         uint16_t w = next_win(c);
         h[14] = (uint8_t)(w >> 8); h[15] = (uint8_t)w;
         /* Сумма: псевдозаголовок, свой заголовок и часть записи. */
-        uint32_t sum = sum_partial((const uint8_t *)&c->saddr, 4) +
-                       sum_partial((const uint8_t *)&c->daddr, 4) +
-                       6 + (uint32_t)(20 + n) +
-                       sum_partial(h, 20) + sum_partial(rec + off, n);
-        uint16_t ck = fold(sum);
+        uint16_t ck = obfs_tcp_csum_parts(c->saddr, c->daddr, h, rec + off, n);
         h[16] = (uint8_t)(ck >> 8); h[17] = (uint8_t)ck;
         iov[2 * i].iov_base = h;
         iov[2 * i].iov_len = 20;
