@@ -4,7 +4,7 @@
  * ЗАЧЕМ ОТДЕЛЬНЫЙ ШАГ. Спеку читает десяток мест — status, diag, explain, сторож, супервизор, — и
  * fork/exec плагина в каждом из них был бы и медленным, и разным по времени. Поэтому load_spec хуков
  * не исполняет: их исполняет spec_prepare, а результат — ПОДГОТОВЛЕННАЯ СПЕКА, JSON той же формы v2 —
- * ложится в кэш рядом с ключом (sha256 байт спеки человека, версий и манифестов плагинов с хуками).
+ * ложится в кэш рядом с ключом (sha256 входов подготовки, см. prepare_key).
  * load_spec берёт её, если ключ совпал (spec_prepared_text, parse.c); не совпал — читает спеку
  * человека, а выходы видов с разворотом считает неготовыми («спека не подготовлена — нужен reload»).
  *
@@ -123,12 +123,19 @@ static int needs_prepare(void) {
     return 0;
 }
 
-/* Ключ подготовки: байты спеки человека, затем у каждого включённого плагина с хуками — id, версия,
+/* Ключ подготовки: текст и каталог спеки (от него зависят x-path), версия API и платформа
+ * из входа check и expand, затем у каждого включённого плагина с хуками — id, версия,
  * plugin.json, MANIFEST (если есть) и сборки библиотек, которые он требует (plugin_build_sig): переставленная
  * net1 той же версии — повод исполнить хуки заново. */
-static int prepare_key(const char *human, size_t hn, char key[65]) {
+static int prepare_key(const char *path, const char *human, size_t hn, char key[65]) {
+    char base[4096];
+    if (v2_base_dir(path && !strcmp(path, "-") ? "stdin" : path, base, sizeof(base))) return -1;
     struct sbuf b = { 0 };
     sb_put(&b, human, hn);
+    sb_put(&b, "\0" STEER_API_VERSION, sizeof(STEER_API_VERSION) + 1);
+    sb_put(&b, plat()->name, strlen(plat()->name) + 1);
+    sb_put(&b, plat()->etc_dir, strlen(plat()->etc_dir) + 1);
+    sb_str(&b, base);
     for (size_t i = 0; i < plugin_n(); i++) {
         const struct plugin *p = plugin_at(i);
         if (!p->enabled || !p->has_hooks) continue;
@@ -161,10 +168,9 @@ static void prepared_path(char *buf, size_t n, const char *key, const char *ext)
 
 int spec_prepared_text(const char *path, const char *human, size_t human_n, char **text, size_t *n,
                        char key[65]) {
-    (void)path;
     cache_perms_fix();
     if (!needs_prepare()) return 0;
-    if (prepare_key(human, human_n, key) != 0) return 0;
+    if (prepare_key(path, human, human_n, key) != 0) return 0;
     char pp[PATH_MAX + 80];
     prepared_path(pp, sizeof(pp), key, ".json");
     char *t = slurp(pp, n);
@@ -180,7 +186,7 @@ int spec_prepare_report(const char *path, char **json) {
     size_t hn;
     if (spec_read_text(path, &human, &hn, &e) != 0) return -1;
     char key[65];
-    int rc = prepare_key(human, hn, key);
+    int rc = prepare_key(path, human, hn, key);
     free(human);
     if (rc != 0) return -1;
     char pp[PATH_MAX + 80];
@@ -1084,7 +1090,7 @@ static int spec_prepare_inner(const char *path, struct err *e) {
     size_t hn = 0;
     if (spec_read_text(path, &human, &hn, e) != 0) return -1;
     char key[65];
-    if (prepare_key(human, hn, key) != 0) { free(human); return 0; }
+    if (prepare_key(path, human, hn, key) != 0) { free(human); return 0; }
     char pp[PATH_MAX + 80];
     prepared_path(pp, sizeof(pp), key, ".json");
     if (access(pp, F_OK) == 0) { free(human); return 0; }       /* уже подготовлена */

@@ -366,6 +366,28 @@ static void t_alloc(void) {
     pal_free(&a);
 }
 
+static void t_prepare_dir(void) {
+    put("hook/plugin.json",
+        "{\"id\":\"hook\",\"version\":\"1.3.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"keys\":\"schema.json\","
+        "\"check\":{\"prog\":\"bin/check\"}}]}}");
+    put("hook/schema.json",
+        "{\"properties\":{\"file\":{\"type\":\"string\",\"x-path\":\"etc\"}}}");
+    put("hook/bin/check", "#!/bin/sh\ncase $(cat) in */two/file*) echo 'другой файл' >&2; exit 2;; esac\nexit 0\n");
+    if (plugin_reload(NULL)) exit(2);
+    const char *txt = "version: 2\noutputs: {a: {kind: testcheck, file: file}}\n";
+    put("../one/spec.yaml", txt);
+    put("../two/spec.yaml", txt);
+    struct err e = {0};
+    char path[512];
+    snprintf(path, sizeof(path), "%s/one/spec.yaml", g_dir);
+    check("подготовка с относительным путём", 0, spec_prepare(path, &e));
+    snprintf(path, sizeof(path), "%s/two/spec.yaml", g_dir);
+    int rc = spec_prepare(path, &e);
+    check("в другом каталоге проверяем заново", 1, rc == -1 && strstr(e.msg, "другой файл"));
+    if (!strstr(e.msg, "другой файл")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+}
+
 static void compat_plugin(const char *id, const char *range) {
     char rel[128], text[512];
     snprintf(rel, sizeof(rel), "%s/plugin.json", id);
@@ -688,6 +710,7 @@ int main(void) {
     t_alloc();
     t_nft();
     t_schema();
+    t_prepare_dir();
     check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
