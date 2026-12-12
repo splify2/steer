@@ -545,6 +545,7 @@ void dch_build(const struct spec *sp);
 void dch_sig_write(void);
 
 /* dlog.c */
+extern unsigned g_rules_gen;    /* proxy.c: поколение правил для поля dns журнала */
 void dlog_note(const char *qname, int hit);
 size_t dlog_count(void);
 void dlog_listen(void);

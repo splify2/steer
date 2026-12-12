@@ -296,7 +296,7 @@ static void on_signal(int sig) {
  * SIGHUP посреди пятисекундного окна ожидания — редкость, но молча применить
  * старое решение к новым правилам — это класс ошибок, который снаружи не
  * виден вовсе. */
-static unsigned g_rules_gen;
+unsigned g_rules_gen;
 /* Cache keys contain table-local upstream indices. A retained transport may
  * complete after its index has acquired a different meaning in a new table. */
 static uint64_t g_cache_gen;

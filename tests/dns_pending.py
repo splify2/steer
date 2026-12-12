@@ -70,19 +70,21 @@ dns:
                                      "--spec", str(spec), "--upstream-port", str(self.old.getsockname()[1]),
                                      *args], stderr=log, env=dict(os.environ, **(env or {})))
         self.proc = proc
-        def stop():
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-        self.addCleanup(stop)
+        self.addCleanup(self.stop, proc)
         end = time.monotonic() + 3
         while "listening on" not in self.log.read_text():
             self.assertTrue(proc.poll() is None and time.monotonic() < end, self.log.read_text())
             time.sleep(.01)
+
+    @staticmethod
+    def stop(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     def status(self):
         with socket.socket(socket.AF_UNIX) as s:
@@ -111,6 +113,54 @@ dns:
         url = 'https://127.0.0.1/dns-query?tag="a"'
         self.start(url=url)
         self.assertEqual(self.status()["upstreams"][0]["url"], url)
+
+    def test_reload(self):
+        # Апстрим A сохранён, но после смены таблицы это имя спрашивают у B.
+        with tempfile.TemporaryDirectory() as tmp, self.udp() as port:
+            self.log = Path(tmp, "log")
+            rules = Path(tmp, "names")
+            rules.write_text("switch.test\n")
+            a, b, client = self.udp(), self.udp(), self.udp()
+            addr = port.getsockname()
+            port.close()
+            client.settimeout(3)
+
+            def table(label, number):
+                rows = "".join(f"{key}|udp://127.0.0.1:{sock.getsockname()[1]}|-|0|-|-\n"
+                               for key, sock in (("A", a), ("B", b)))
+                return (f"1 2 64 1 300 30\n{label}|out{label}|1|4|{label}|{rules}|dns:{number}\n" + rows).encode()
+
+            ctrl, child = socket.socketpair()
+            with ctrl, child, ctrl.makefile("rb") as receipts:
+                ctrl.settimeout(2)
+                ctrl.sendall(table("first", 1))
+                fd = child.fileno()
+                with subprocess.Popen([BINARY, "--listen-port", str(addr[1]), "--state-dir", tmp,
+                                       "--table-fd", str(fd)], pass_fds=(fd,), stderr=subprocess.PIPE) as p:
+                    child.close()
+                    try:
+                        self.assertEqual(receipts.read(9), struct.pack("!QB", 1, 1))
+                        q = query(222, "held.switch.test")
+                        client.sendto(q, addr)
+                        x, peer = a.recvfrom(1024)
+                        ctrl.sendall(f"1\ns|bad|0|4|bad|{tmp}/missing\n".encode() + table("second", 2))
+                        self.assertEqual(receipts.read(18), struct.pack("!QBQB", 2, 2, 3, 1))
+                        row, = self.status()["names"]
+                        self.assertEqual((row["channel"], row["out"], row["dns"]), ("first", "outfirst", "B"))
+                        a.sendto(reply(x), peer)
+                        self.assertEqual(client.recv(1024), reply(q))
+                        client.sendto(q, addr)
+                        y, other = b.recvfrom(1024)
+                        b.sendto(reply(y, 3), other)
+                        self.assertEqual(client.recv(1024), reply(q, 3))
+                        client.sendto(q, addr)
+                        self.assertEqual(client.recv(1024), reply(q, 3))
+                        status = self.status()
+                        self.assertEqual(status["cache"]["hits"], 1)
+                        row, = status["names"]
+                        self.assertEqual((row["channel"], row["out"], row["count"]), ("second", "outsecond", 3))
+                    finally:
+                        self.stop(p)
 
     def test_other(self):
         self.start(other=True)
