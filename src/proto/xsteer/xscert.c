@@ -21,29 +21,50 @@ static int revoked(const struct xs_trust *t, const uint8_t *k) {
 int xs_cert_verify(const struct xs_trust *t, const uint8_t *chain, size_t n,
                    const uint8_t key[32], int hub, uint16_t need, uint64_t now,
                    struct xs_cert *out) {
-    if (!n || n % XS_CERT_SIZE || n > sizeof(t->chain) || revoked(t, t->root)) return -1;
+    if (!n || n > sizeof(t->chain) || revoked(t, t->root)) return -1;
     uint64_t lo = 0, hi = UINT64_MAX;
     uint16_t mask = UINT16_MAX;
     const uint8_t *issuer = t->root;
-    for (const uint8_t *b = chain; n; n -= XS_CERT_SIZE, b += XS_CERT_SIZE) {
+    const uint8_t *zone = NULL, *b = chain;
+    size_t zone_n = 0;
+    int previous = 0;
+    while (n >= XS_CERT_SIZE) {
+        size_t len = b[5], size = XS_CERT_SIZE + len;
+        const uint8_t *name = b + 64;
+        if (size > n || len > 253 || memcmp(b,len ? "XSC3" : "XSC2",4)) return -1;
         uint64_t start = get_time64(b + 8), end = get_time64(b + 16);
         uint16_t rights = (uint16_t)((b[6] << 8) | b[7]);
-        if (memcmp(b, "XSC2", 4) || b[5] || revoked(t, b + 32) ||
-            start < lo || end > hi || now < start || now >= end ||
+        if (revoked(t,b+32) || start < lo || end > hi || now < start || now >= end ||
             !rights || (rights & ~mask) || (rights & need) != need ||
-            sc_ed25519_verify(issuer, b, 64, b + 64) != 0) return -1;
-        if (n == XS_CERT_SIZE) {
-            if (memcmp(key, b + 32, 32) || (hub ? b[4] != 2 : b[4] != 1 && b[4] != 3))
-                return -1;
-            *out = (struct xs_cert){ b[4], rights, end };
+            sc_ed25519_verify(issuer,b,64+len,b+64+len)) return -1;
+        int role = b[4];
+        if (role == 2 || role == 4 || role == 5) {
+            size_t dn = len;
+            const uint8_t *domain = name;
+            if (len && role == 2) {
+                if (!xs_node_name(name,len)) return -1;
+                domain = (const uint8_t *)memchr(name,'.',len) + 1;
+                dn = len - 4 - (size_t)(domain - name);
+            } else if (len && (len > 247 || !xs_labels(name,len))) return -1;
+            if (zone_n && (dn < zone_n || (dn > zone_n && domain[dn-zone_n-1] != '.') ||
+                           memcmp(domain+dn-zone_n,zone,zone_n))) return -1;
+            zone = domain;
+            zone_n = dn;
+        } else if (len) return -1;
+        if (size == n) {
+            if (memcmp(key,b+32,32) || (hub ? role != 2 : role != 1 && role != 3)) return -1;
+            *out = (struct xs_cert){.role=b[4], .rights=rights, .end=end};
+            memcpy(out->name,name,len);
             return 0;
         }
-        if (!(b[4] == 5 && b == chain) && !(b[4] == 4 && n == 2 * XS_CERT_SIZE))
-            return -1;
+        if (!(role == 5 && !previous) && !(role == 4 && (!previous || previous == 5))) return -1;
+        previous = role;
         issuer = b + 32;
         lo = start;
         hi = end;
         mask = rights;
+        b += size;
+        n -= size;
     }
     return -1;
 }

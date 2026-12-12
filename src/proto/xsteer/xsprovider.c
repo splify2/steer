@@ -38,7 +38,7 @@ int xs_stream_wait(struct xs_stream *st, size_t n, const uint8_t **out) {
 
 #define OFFER (4 + SC_MLKEM768_EK)
 #define REPLY (4 + SC_MLKEM768_CT)
-#define MAX_MSG (OFFER + 3 * XS_CERT_SIZE)
+#define MAX_MSG (OFFER + XS_CHAIN_MAX)
 struct exchange {
     uint8_t transcript[32 + 2 * MAX_MSG], dk[SC_MLKEM768_DK], ss[32], rnd[64];
     uint8_t record[XS_REC_HDR + MAX_MSG + XS_TAG];
@@ -119,6 +119,7 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
     } else {
         if (get(st, rx, 1, r, b, MAX_MSG, &bn) || bn < REPLY || memcmp(a, b, 4) ||
             xs_cert_verify(t, b + REPLY, bn - REPLY, hs->rs, 1, need, now, &ch->peer) ||
+            strcmp(t->expected,ch->peer.name) ||
             sc_mlkem768_decaps(x->ss, x->dk, b + 4)) return -1;
     }
     if ((!server || cert) && ch->peer.end < ch->until) ch->until = ch->peer.end;

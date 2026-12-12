@@ -86,8 +86,10 @@ static int provider_check(const struct xs_conf *c, struct xs_secrets *sec, int h
         xs_conf_wipe(sec);
         return -1;
     }
+    size_t depth=0;
+    for (size_t j=0; j<c->trust.chain_n; j+=XS_CERT_SIZE+c->trust.chain[j+5]) depth++;
     printf("цепочка %zu, роль %u, службы 0x%04x, действует до %llu Unix\n",
-           c->trust.chain_n / XS_CERT_SIZE, cert.role, cert.rights, (unsigned long long)cert.end);
+           depth, cert.role, cert.rights, (unsigned long long)cert.end);
     return 0;
 }
 
