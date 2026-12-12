@@ -45,7 +45,7 @@ static int route_live(const struct wb_reg_path *r, const char *addr, int wait_ms
                 ? (int)recvfrom(fd, buf.bytes, sizeof buf.bytes, 0, (void *)&kernel, &sl) : -1;
     close(fd);
     if (kernel.nl_pid || n < (int)NLMSG_LENGTH(sizeof(struct rtmsg)) || !NLMSG_OK(&buf.h, n) ||
-        buf.h.nlmsg_type != RTM_NEWROUTE) return 0;
+        buf.h.nlmsg_type != RTM_NEWROUTE || buf.h.nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) return 0;
     const struct rtmsg *rt = NLMSG_DATA(&buf.h);
     uint32_t table = rt->rtm_table;
     int len = RTM_PAYLOAD(&buf.h);
