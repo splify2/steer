@@ -696,27 +696,42 @@ static int nl_talk(int fd, void *msg, size_t len, nl_cb cb, void *ctx) {
     struct nlmsghdr *req = msg;
     int dump = (req->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
     struct sockaddr_nl to = { .nl_family = AF_NETLINK };
-    if (sendto(fd, msg, len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) return errno;
-    static _Alignas(8) uint8_t rbuf[65536];
+    /* Статус и подбор могут читать ответ одновременно. Буфер живёт
+     * только до конца запроса и не занимает стек потока. */
+    const size_t cap = 65536;
+    uint8_t *rbuf = malloc(cap);
+    if (!rbuf) return ENOMEM;
+    if (sendto(fd, msg, len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) {
+        int e = errno;
+        free(rbuf);
+        return e;
+    }
+    size_t used = 0;
     int rc = EIO, done = 0;
     while (!done) {
-        ssize_t n = recv(fd, rbuf, sizeof rbuf, 0);
+        ssize_t n = recv(fd, rbuf, cap, MSG_TRUNC);
         if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        if (!n) break;
+        if ((size_t)n > cap) { used = cap; rc = EMSGSIZE; break; }
+        if ((size_t)n > used) used = (size_t)n;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != req->nlmsg_seq) continue;
+            if (dump && (h->nlmsg_flags & NLM_F_DUMP_INTR)) { rc = EINTR; done = 1; break; }
             if (h->nlmsg_type == NLMSG_ERROR) {
+                if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) { done = 1; break; }
                 const struct nlmsgerr *e = NLMSG_DATA(h);
                 rc = e->error ? -e->error : 0;
                 done = 1;
                 break;
             }
-            if (h->nlmsg_type == NLMSG_DONE) { rc = 0; done = 1; break; }
+            if (h->nlmsg_type == NLMSG_DONE) { rc = nl_done_errno(h); done = 1; break; }
             if (cb) cb(h, ctx);
             if (!dump && !(req->nlmsg_flags & NLM_F_ACK)) { rc = 0; done = 1; break; }
         }
     }
-    wipe(rbuf, sizeof rbuf);
+    wipe(rbuf, used);
+    free(rbuf);
     return rc;
 }
 

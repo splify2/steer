@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
 
 #include "spec.h"
 
@@ -53,12 +55,37 @@ static unsigned long test_strtoul(const char *s, char **end, int base) {
 }
 #define read test_read
 #define strtoul test_strtoul
+static ssize_t test_recv(int fd, void *buf, size_t n, int flags);
+#define recv test_recv
+#define sendto(fd, msg, n, flags, dst, len) ((void)(dst), (ssize_t)(n))
 #include "../src/kinds/awgdev.c"
+#undef sendto
+#undef recv
 #undef strtoul
 #undef read
 #include "../src/kinds/awg.c"
 
 static int fails, passes;
+
+/* Между получением и разбором ответа проходит второй запрос. */
+static struct nlmsghdr dump = { .nlmsg_flags = NLM_F_DUMP, .nlmsg_seq = 7 };
+static int nested;
+static ssize_t test_recv(int fd, void *buf, size_t n, int flags) {
+    struct nlmsghdr *h = buf;
+    if (n < NLMSG_LENGTH(sizeof(int)) || (fd == 3 && nested)) { errno = EIO; return -1; }
+    *h = (struct nlmsghdr){ .nlmsg_len = NLMSG_LENGTH(sizeof(int)),
+        .nlmsg_seq = dump.nlmsg_seq, .nlmsg_type = NLMSG_DONE,
+        .nlmsg_flags = fd == 2 ? NLM_F_DUMP_INTR : 0 };
+    int err = fd == 1 ? -ENOBUFS : 0;
+    memcpy(NLMSG_DATA(h), &err, sizeof err);
+    if (fd == 5) return (ssize_t)n + !!(flags & MSG_TRUNC);
+    if (fd == 6) h->nlmsg_type = NLMSG_ERROR;
+    if (fd == 3) {
+        nested = 1;
+        if (nl_talk(4, &dump, sizeof dump, NULL, NULL)) exit(2);
+    }
+    return NLMSG_LENGTH(sizeof(int));
+}
 
 static void check(const char *what, long want, long got) {
     if (want == got) { passes++; printf("ok   %s\n", what); return; }
@@ -148,6 +175,11 @@ static int spec_str(const char *body) {
 }
 
 int main(void) {
+    check("дамп AWG оборван ядром", ENOBUFS, nl_talk(1, &dump, sizeof dump, NULL, NULL));
+    check("дамп AWG изменился", EINTR, nl_talk(2, &dump, sizeof dump, NULL, NULL));
+    check("два запроса AWG не затирают ответы друг друга", 0, nl_talk(3, &dump, sizeof dump, NULL, NULL));
+    check("обрезанная датаграмма AWG", EMSGSIZE, nl_talk(5, &dump, sizeof dump, NULL, NULL));
+    check("короткий NLMSG_ERROR у AWG", EIO, nl_talk(6, &dump, sizeof dump, NULL, NULL));
     /* ---- 1. разбор полного файла ------------------------------------------------------- */
     const char *full =
         "# файл Amnezia, как его выдаёт приложение\n"
