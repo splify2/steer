@@ -196,7 +196,7 @@ XS_COMMON_SRC := src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c src/proto/x
                  src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c \
                  src/proto/tls/tls13.c src/proto/tls/certverify.c \
                  src/proto/tls/reality.c src/tunnel/tun.c src/proto/tls/h2.c \
-                 src/proto/xsteer/xsadmin.c src/proto/obfs/obfs.c $(CRYPTO_SRC)
+                 src/proto/xsteer/xsinvite.c src/proto/xsteer/xsadmin.c src/proto/obfs/obfs.c $(CRYPTO_SRC)
 # Туннель VLESS — стек отдельно от протокола (шаг 2 выпуска 1.10, docs/architecture.md, «Туннели:
 # стек, дайлер, транспорт»). Три списка — по тому, куда файлы уйдут на шаге 4, когда появятся
 # libsteer.so и бинарники модулей; пока все три входят в расширенный профиль целиком:
@@ -339,7 +339,7 @@ VLESS_MODULE_SRC := $(VLESS_MOD_SRC) src/proto/vless/sub.c src/proto/vless/subfe
 XSTEER_MODULE_SRC := src/proto/xsteer/xsclient.c src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c \
                      src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c src/proto/xsteer/xsconn.c \
                      src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
-                     src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
+                     src/proto/xsteer/xsinvite.c src/proto/xsteer/xsbootstrap.c src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
 OBFS_MODULE_SRC := $(OBFS_MOD_SRC) src/modules/main_obfs.c
 # Мост Telegram (плагин tgws): код моста, хук check и TLS 1.3/1.2 с обликом Chrome — своя копия TLS и
 # wolfSSL внутри программы (build/build-libs.sh, plug_tls): net1 не экспортирует TLS-соединение (tls13_*),

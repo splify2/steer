@@ -102,6 +102,12 @@
         "usage": "[<файл|ссылка|->] [--config ФАЙЛ] [--name ИМЯ]"
       },
       {
+        "name": "xsteer-bootstrap",
+        "prog": "bin/xsteer",
+        "help": "получить профиль по ссылке xsteer 2 со стандартного ввода",
+        "usage": "НОВЫЙ_ФАЙЛ"
+      },
+      {
         "name": "xsteer-enroll",
         "prog": "bin/xsteer",
         "help": "заявка и получение сертификата через xlink",

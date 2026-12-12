@@ -14,6 +14,7 @@
 #include "err.h"
 #include "xsconf.h"
 #include "xslink.h"
+#include "xsinvite.h"
 #include "xswire.h"
 #include "reality.h"
 #include "wipe.h"
@@ -170,7 +171,10 @@ int cmd_xsteer_link(const char *what, const char *name) {
          * как имя интерфейса. */
         rc = xs_conf_render(&c, &sec, out, sizeof(out), err, sizeof(err));
     } else {
-        rc = xs_link_render(&c, &sec, name && *name ? name : NULL, out, sizeof(out),
+        if (c.trust.enabled) {
+            rc = xs_invite_export(&c,&sec,out);
+            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 1533 байт и поддержка выбранного PIN");
+        } else rc = xs_link_render(&c, &sec, name && *name ? name : NULL, out, sizeof(out),
                             err, sizeof(err));
     }
     /* Секреты живут ровно до печати и ни мгновением дольше — но затереть их можно только ПОСЛЕ

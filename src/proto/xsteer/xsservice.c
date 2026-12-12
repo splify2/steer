@@ -153,9 +153,7 @@ static int enroll(struct xs_session *s, struct xs_conf *c, struct xs_secrets *se
     if (xc_x25519_public(sec->priv, key) || emit(s, 1, 0, NULL, 0) ||
         read_frame(s, &op, &id, &p, &n) || id) return -1;
     if (op == 2 && !n) {
-        char pub[XS_KEY_B64 + 1];
-        xs_key_encode(key, pub);
-        fprintf(stderr, "заявка %s ожидает одобрения на хабе\n", pub);
+        fprintf(stderr, "заявка ожидает одобрения на хабе\n");
         emit(s, 4, 0, NULL, 0);
         return 2;
     }
@@ -192,7 +190,7 @@ static int save_profile(struct xs_session *s, struct xs_conf *c, struct xs_secre
         }
     }
     steer_wipe(buf, sizeof(buf));
-    if (!rc) emit(s, 4, 0, NULL, 0);
+    if (!rc && s) emit(s, 4, 0, NULL, 0);
     return rc;
 }
 
@@ -342,6 +340,21 @@ static int service_connect(const struct xs_conf *c) {
 done:
     if (fd >= 0) close(fd);
     return -1;
+}
+
+int xs_enroll_new(struct xs_conf *c, struct xs_secrets *sec, const char *path) {
+    int fd = service_connect(c);
+    int rc = -1;
+    struct xs_session *s = calloc(1,sizeof *s);
+    if (fd>=0 && s && !xs_session_start(s,fd,c,sec,0,XS_LINK,1)) {
+        rc=enroll(s,c,sec,path);
+        xs_session_stop(s);
+    }
+    if (fd>=0) close(fd);
+    free(s);
+    /* Сохраняем тот же ключ для продолжения заявки после одобрения. */
+    if (rc==2 && save_profile(NULL,c,sec,path)) return 1;
+    return rc<0 ? 1 : rc;
 }
 
 int cmd_xsteer_dns(const char *path, int port) {

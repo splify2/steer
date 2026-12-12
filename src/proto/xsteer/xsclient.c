@@ -38,6 +38,9 @@
 #include "xsconn.h"
 #include "xsconf.h"
 #include "xslink.h"
+#include "xsinvite.h"
+#include <sys/stat.h>
+#include "wipe.h"
 #include "xsepoch.h"
 #include "xshake.h"
 #include "xsprovider.h"
@@ -319,6 +322,7 @@ static void state_write(struct spoke *s) {
         fprintf(f, ",\"protocol\":2,\"service\":\"xtun\",\"hub_role\":%u,\"valid_until\":%llu",
                 s->channel.peer.role, (unsigned long long)s->channel.until);
     if (s->conf->trust.enabled) fprintf(f, ",\"transport\":\"%s\"", s->quic ? "quic" : "tcp");
+    xs_identity_json(f,s->conf);
     if (last_down) fprintf(f, ",\"last_down\":\"%s\"", last_down);
     fprintf(f, "}");
     fclose(f);
@@ -420,7 +424,7 @@ static int tun_up_queues(struct spoke *s, struct tun_dev *q, int want, const cha
         fprintf(stderr, LOG_W "не удалось настроить %s\n", dev);
         return -1;
     }
-    fprintf(stderr, LOG_I "%s: адрес %s, MTU %d (накладные %d)\n", dev, addr, s->mtu,
+    fprintf(stderr, LOG_I "%s: MTU %d (накладные %d)\n", dev, s->mtu,
             XS_OVERHEAD);
     return n;
 }
@@ -476,8 +480,7 @@ static int do_handshake(struct spoke *s) {
     for (;;) {
         long long left = deadline - xs_now_ms();
         if (left <= 0) {
-            fprintf(stderr, LOG_W "хаб %s:%d не ответил на рукопожатие\n",
-                    s->conf->peer[0].endpoint, s->hub_port);
+            fprintf(stderr, LOG_W "хаб не ответил на рукопожатие\n");
             goto failed;
         }
         struct pollfd p = { s->conn.fd, POLLIN, 0 };
@@ -516,9 +519,8 @@ static int do_handshake(struct spoke *s) {
          * признал (не тот ключ, нас нет в его конфигурации). Без этой ветки ждать пришлось бы
          * до конца срока, а человек увидел бы «не ответил на рукопожатие» — то есть неправду. */
         if (got >= 2 && in[0] == 0x15) {
-            fprintf(stderr, LOG_W "хаб %s:%d ответил отказом TLS: нас нет в его конфигурации "
-                                  "или публичный ключ не тот\n",
-                    s->conf->peer[0].endpoint, s->hub_port);
+            fprintf(stderr, LOG_W "хаб ответил отказом TLS: нас нет в его конфигурации "
+                                  "или публичный ключ не тот\n");
             goto failed;
         }
         if (!xs_hs_response_complete(in, got)) continue;
@@ -565,8 +567,7 @@ static int do_handshake(struct spoke *s) {
     s->up = 1;
     xs_emit_up(s);
     s->handshake_at = xs_now_ms();
-    fprintf(stderr, LOG_I "рукопожатие с %s:%d прошло, порт %u, шифр %s\n",
-            s->conf->peer[0].endpoint, s->hub_port, s->conn.sport,
+    fprintf(stderr, LOG_I "рукопожатие с хабом прошло, порт %u, шифр %s\n", s->conn.sport,
             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
     return 0;
 
@@ -820,6 +821,25 @@ static int xs_load_out(const struct pk_out *po, const char *path, struct xs_conf
             pk_fail("нет памяти");
         path = own;
     }
+#ifdef STEER_NET1_PLUGIN_xsteer
+    const char *invite_path = pk_key_str(po,"bootstrap_file");
+    if (invite_path && access(path,F_OK) && errno==ENOENT) {
+        struct stat st;
+        char link[XS_INVITE_MAX+2] = {0};
+        int fd=open(invite_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        ssize_t size = fd>=0 && !fstat(fd,&st) && S_ISREG(st.st_mode) && !(st.st_mode&077)
+            ? read(fd,link,sizeof(link)-1) : -1;
+        if (fd>=0) close(fd);
+        link[strcspn(link,"\r\n")]=0;
+        int failed = size<=0 || xs_bootstrap(link,path);
+        steer_wipe(link,sizeof link);
+        if (failed) {
+            snprintf(err,errlen,"не удалось завершить начальную настройку xsteer");
+            free(own);
+            return -1;
+        }
+    }
+#endif
     int rc = xs_conf_load_any(path, XS_ROLE_SPOKE, conf, sec, NULL, 0, NULL, err, errlen);
     free(own);
     if (rc) return rc;
@@ -880,7 +900,7 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
     s.hub_port = g_cf.peer[0].endpoint_port;
     struct in_addr hin;
     if (inet_pton(AF_INET, g_cf.peer[0].endpoint, &hin) != 1) {
-        fprintf(stderr, LOG_W "адрес хаба не разобран: %s\n", g_cf.peer[0].endpoint);
+        fprintf(stderr, LOG_W "адрес хаба не разобран\n");
         return 2;
     }
     s.hub_addr = hin.s_addr;
@@ -966,7 +986,7 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         s->hub_port = s->conf->peer[0].endpoint_port;
         struct in_addr h2;
         if (inet_pton(AF_INET, s->conf->peer[0].endpoint, &h2) != 1) {
-            fprintf(stderr, LOG_W "адрес хаба не разобран: %s\n", s->conf->peer[0].endpoint);
+            fprintf(stderr, LOG_W "адрес хаба не разобран\n");
             return 2;
         }
         s->hub_addr = h2.s_addr;
@@ -1194,8 +1214,7 @@ static int stream_dial(struct spoke *s) {
     to.sin_port = htons((uint16_t)stream_port(s));
     to.sin_addr.s_addr = s->hub_addr;
     if (connect(fd, (struct sockaddr *)&to, sizeof(to)) != 0 && errno != EINPROGRESS) {
-        fprintf(stderr, LOG_W "поток к %s:%d не открылся: %s\n",
-                s->conf->peer[0].endpoint, stream_port(s), strerror(errno));
+        fprintf(stderr, LOG_W "поток к хабу не открылся: %s\n", strerror(errno));
         close(fd);
         return -1;
     }
@@ -1208,12 +1227,10 @@ static int stream_dial(struct spoke *s) {
          * или фильтр, а «отказал» — как правило, никого нет на порту. Без этого различия
          * снаружи видно только «туннель не поднялся». */
         if (n == 0)
-            fprintf(stderr, LOG_W "%s:%d не отвечает на SYN (%d мс): хаб не запущен, порт "
-                                  "закрыт или режим потока на хабе не включён\n",
-                    s->conf->peer[0].endpoint, stream_port(s), XSC_STREAM_DIAL_MS);
+            fprintf(stderr, LOG_W "хаб не отвечает на SYN (%d мс): хаб не запущен, порт "
+                                  "закрыт или режим потока на хабе не включён\n", XSC_STREAM_DIAL_MS);
         else
-            fprintf(stderr, LOG_W "поток к %s:%d не открылся: %s\n",
-                    s->conf->peer[0].endpoint, stream_port(s), strerror(err ? err : errno));
+            fprintf(stderr, LOG_W "поток к хабу не открылся: %s\n", strerror(err ? err : errno));
         close(fd);
         return -1;
     }
@@ -1272,8 +1289,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
         const uint8_t *h;
         int pr = stream_need(s, XS_REC_HDR, &h, deadline);
         if (pr <= 0) {
-            fprintf(stderr, LOG_W "хаб %s:%d %s на рукопожатие\n", s->conf->peer[0].endpoint,
-                    stream_port(s), pr == 0 ? "не ответил" : "оборвал соединение");
+            fprintf(stderr, LOG_W "хаб %s на рукопожатие\n", pr == 0 ? "не ответил" : "оборвал соединение");
             xs_hs_wipe(&hs);
             return -1;
         }
@@ -1281,16 +1297,15 @@ static int stream_handshake(struct spoke *s, const char *dev) {
          * нас не признал (не тот ключ, не тот пир в конфигурации). Ждать после него до конца
          * срока значило бы показать человеку «не отвечает» там, где ответ был. */
         if (an == 0 && h[0] == 0x15) {
-            fprintf(stderr, LOG_W "хаб %s:%d ответил отказом TLS: нас нет в его конфигурации "
-                                  "или публичный ключ не тот\n",
-                    s->conf->peer[0].endpoint, stream_port(s));
+            fprintf(stderr, LOG_W "хаб ответил отказом TLS: нас нет в его конфигурации "
+                                  "или публичный ключ не тот\n");
             xs_hs_wipe(&hs);
             return -1;
         }
         size_t rn = ((size_t)h[3] << 8) | h[4];
         if (an + XS_REC_HDR + rn > sizeof(acc) || rn > XS_MAX_RECORD) {
-            fprintf(stderr, LOG_W "хаб %s:%d ответил не тем: %zu байт без узнаваемого конца "
-                                  "рукопожатия\n", s->conf->peer[0].endpoint, stream_port(s),
+            fprintf(stderr, LOG_W "хаб ответил не тем: %zu байт без узнаваемого конца "
+                                  "рукопожатия\n",
                     an + rn);
             xs_hs_wipe(&hs);
             return -1;
@@ -1352,9 +1367,8 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     s->handshake_at = xs_now_ms();
     s->stream_rx = s->handshake_at;
     s->batch_max = XS_BATCH_FRAMES_MAX;
-    fprintf(stderr, LOG_I "рукопожатие с %s:%d прошло потоком, шифр %s, MTU %d, ключи меняются "
+    fprintf(stderr, LOG_I "рукопожатие с хабом прошло потоком, шифр %s, MTU %d, ключи меняются "
                           "каждые %llu МиБ\n",
-            s->conf->peer[0].endpoint, stream_port(s),
             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305",
             s->mtu_agreed, (unsigned long long)(XS_EPOCH_BYTES >> 20));
     /* Устройство и общее значение для остальных воркеров: тот же путь, что после пробоя в
@@ -1414,8 +1428,7 @@ static void *stream_main(struct spoke *s) {
                 }
                 s->st->fd = -1;
             }
-            fprintf(stderr, LOG_I "подключаюсь к %s:%d в режиме потока\n",
-                    s->conf->peer[0].endpoint, stream_port(s));
+            fprintf(stderr, LOG_I "подключаюсь к хабу в режиме потока\n");
             int fd = -1;
             s->quic = 0;
 #ifdef STEER_NET1_PLUGIN_xsteer
@@ -1664,8 +1677,7 @@ static void *worker_main(void *arg) {
             /* Печатается ВСЕГДА и до ожидания. Первая версия молчала до конца рукопожатия,
              * и «пир ничего не делает» было не отличить от «SYN не уходит»: ровно на это
              * ушёл первый прогон живого стенда. Знать надо до замеров, а не после. */
-            fprintf(stderr, LOG_I "подключаюсь к %s:%d с порта %u\n",
-                    s->conf->peer[0].endpoint, s->hub_port, s->conn.sport);
+            fprintf(stderr, LOG_I "подключаюсь к хабу с порта %u\n", s->conn.sport);
             /* Ждём установления поддельного TCP, потом здороваемся. */
             long long deadline = xs_now_ms() + XSC_SYN_RETRY_MS * XSC_SYN_RETRIES;
             while (s->conn.state != XSC_EST && xs_now_ms() < deadline) {
@@ -1682,10 +1694,9 @@ static void *worker_main(void *arg) {
                              * тишина: на порту либо нет нашего хаба, либо у него не встало
                              * правило против RST, и его же ядро рвёт нам сессию. Сказать это
                              * надо здесь: иначе видно только «не отвечает». */
-                            fprintf(stderr, LOG_W "%s:%d ответил RST — на этом порту не наш "
+                            fprintf(stderr, LOG_W "хаб ответил RST — на этом порту не наш "
                                                   "хаб, либо у него не встало правило против "
-                                                  "RST собственного ядра\n",
-                                    s->conf->peer[0].endpoint, s->hub_port);
+                                                  "RST собственного ядра\n");
                             break;
                         }
                     }
@@ -1711,10 +1722,9 @@ static void *worker_main(void *arg) {
                  * и на живом роутере это выглядело так: «подключаюсь…» — и всё, процесса нет,
                  * причины нет. А причина типовая: на той стороне никто не слушает, либо её
                  * ядро отвечает RST (у хаба не встало правило против RST), либо путь режут. */
-                fprintf(stderr, LOG_W "%s:%d не отвечает на поддельный SYN (%d попыток): "
+                fprintf(stderr, LOG_W "хаб не отвечает на поддельный SYN (%d попыток): "
                                       "хаб не запущен, порт закрыт, или у хаба не встало "
-                                      "правило против RST собственного ядра\n",
-                        s->conf->peer[0].endpoint, s->hub_port, XSC_SYN_RETRIES);
+                                      "правило против RST собственного ядра\n", XSC_SYN_RETRIES);
                 session_down_why(s, "хаб не ответил на SYN");
                 if (!s->conn_id) state_write(s);
                 if (worker_give_up(s)) return (void *)1;

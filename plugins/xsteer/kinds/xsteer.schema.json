@@ -6,6 +6,11 @@
       "minLength": 1,
       "x-path": "etc"
     },
+    "bootstrap_file": {
+      "type": "string",
+      "minLength": 1,
+      "x-path": "etc"
+    },
     "stream": {
       "type": "boolean"
     },

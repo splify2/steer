@@ -7,6 +7,17 @@
 
 #include "plugkit.h"
 #include "xscmd.h"
+#include "xsinvite.h"
+#include "wipe.h"
+
+static int r_bootstrap(const struct pk_args *a) {
+    char link[XS_INVITE_MAX+2];
+    if (!fgets(link,sizeof link,stdin)) return 1;
+    link[strcspn(link,"\r\n")]=0;
+    int rc=xs_bootstrap(link,a->pos[0]);
+    steer_wipe(link,sizeof link);
+    return rc;
+}
 #include "xshook.h"
 
 
@@ -45,6 +56,7 @@ static const struct pk_cmd CMDS[] = {
     { "xsteer-peers", "<выход>", 1, 1, "config:", "узлы звезды выхода и его живое состояние", 0, r_peers },
     { "xsteer-lossless", "ПРОФИЛЬ", 1, 1, "port:", "локальный UDP для xlossless", 0, r_lossless },
     { "xsteer-dns", "ПРОФИЛЬ", 1, 1, "port:", "локальный UDP для xdns", 0, r_dns },
+    { "xsteer-bootstrap", "НОВЫЙ", 1, 1, "", "настройка по ссылке xsteer 2 со стандартного ввода", 0, r_bootstrap },
     { "xsteer-enroll", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "заявка и получение сертификата через xlink", 0, r_enroll },
     { "xsteer-revocations", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "получить список отзыва через xlink", 0, r_revocations },
     { "xsteer-fetch", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать опубликованный объект через xdown", 0, r_fetch },
