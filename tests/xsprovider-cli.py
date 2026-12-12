@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Проверка команд плагина и Go на локальном хабе без TUN."""
 import hashlib
+import base64
 import os
 from pathlib import Path
 import select
@@ -56,6 +57,18 @@ def bridge(tool, name, profile, upstream):
                 upstream.sendto(a, sender)
                 requester.settimeout(3)
                 assert requester.recv(4096) == a
+                if name == 'dns':
+                    for label, typ, count, ip in (
+                            (b'AA', 1, 2, socket.inet_aton('10.77.0.1')),
+                            (b'aa', 28, 1, socket.inet_pton(socket.AF_INET6, 'fd00::7')),
+                            (b'zz', 1, 0, None)):
+                        query = q[:12]+bytes([2])+label+bytes([5])+b'bench'+bytes([3])+b'XST'+bytes([0, 0, typ, 0, 1])
+                        requester.sendto(query, ('127.0.0.1', port))
+                        sockets = select.select([requester, upstream], [], [], 3)[0]
+                        assert requester in sockets and upstream not in sockets
+                        answer = requester.recv(4096)
+                        assert answer[7] == count and answer[3] == (0 if count else 3)
+                        assert not ip or answer.endswith(ip)
                 return
             raise RuntimeError(f'{name} не передал запрос')
     finally:
@@ -64,7 +77,7 @@ def bridge(tool, name, profile, upstream):
 
 
 def check():
-    root = run(go, 'ca', 'init', 'root')
+    root = run(go, 'ca', 'init', 'root', 'bench')
     issuer = run(go, 'ca', 'init', 'issuer')
     parent = run(go, 'ca', 'intermediate', 'root', issuer, '31', '720h')
     assert Path('root').stat().st_mode & 0o777 == 0o600
@@ -73,17 +86,27 @@ def check():
     live, livepub = pair()
     active = run(go, "ca", "device", "issuer", livepub, "25", "24h", parent)
     known, remote = pair()[1], pair()[1]
-    cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', parent)
+    cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.bench.xst', parent)
     path = Path('objects').resolve()
     path.mkdir(mode=0o700)
     with socket.socket() as test:
         test.bind(('127.0.0.1', 0))
         port = test.getsockname()[1]
+    entries = [f"aa.bench.xst,{hpub},127.0.0.1:{port},auto,0,0,0,fd00::7,10.77.0.1"]
+    for i in range(1, 256):
+        pk = base64.b64encode(hashlib.sha256(str(i).encode()).digest()).decode()
+        entries.append(f"n{i}.bench.xst,{pk},192.0.2.{i}:8443,tcp,0,0,0")
+    run(go, 'ca', 'nodes', 'root', path/'nodes.xsn', '24h', *entries)
+    nodes = base64.b64encode((path/'nodes.xsn').read_bytes()).decode()
+    run(go, 'ca', 'nodes', 'root', 'alias.xsn', '24h', entries[0].replace('aa.', 'ab.'))
+    alias = base64.b64encode(Path('alias.xsn').read_bytes()).decode()
+    run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.other.xst', parent, fail=True)
     Path('hub.conf').write_text(f"""[Interface]
 PrivateKey = {host}
 Address = 10.77.0.1/24
 ListenPort = {port}
 ProviderRoot = {root}
+TLSMode = legacy
 Certificate = {cert}
 ServiceDir = {path}
 Revoked = {known}
@@ -122,12 +145,14 @@ AllowedIPs = 10.77.0.254/32
 PrivateKey = {priv}
 Address = 10.77.0.2/24
 ProviderRoot = {root}
+TLSMode = legacy
+# XNodes64 {nodes}
 Transport = {proto}
 Revoked = {known}
 [Peer]
 PublicKey = {hpub}
 AllowedIPs = 10.77.0.0/24
-Endpoint = 127.0.0.1:{port}
+Endpoint = aa.bench.xst:{port}
 """)
                 dest = Path(label+'.issued')
                 prefix = 'xsteer-' if tool == c else ''
@@ -135,6 +160,15 @@ Endpoint = 127.0.0.1:{port}
                 empty.write_text(profile.read_text().replace(root, 'A'*43+'='))
                 run(c, 'xsteer-check', '--config', empty, fail=True)
                 run(go, 'check', empty, fail=True)
+                wrong = Path(label+'.wrong')
+                wrong.write_text(profile.read_text().replace('aa.bench.xst', 'n1.bench.xst'))
+                run(c, 'xsteer-check', '--config', wrong, fail=True)
+                run(go, 'check', wrong, fail=True)
+                # Оба каталога подписаны тем же CA. IP и ключ совпадают,
+                # но в реальном рукопожатии хаб предъявит сертификат aa.
+                wrong.write_text(profile.read_text().replace('aa.bench.xst', 'ab.bench.xst').replace(nodes, alias))
+                run(tool, prefix+'fetch', wrong, digest, label+'.mismatch', fail=True)
+                assert not Path(label+'.mismatch').exists()
                 enroll = (tool, prefix+'enroll', profile, dest)
                 run(*enroll, fail=True)
                 assert not dest.exists()

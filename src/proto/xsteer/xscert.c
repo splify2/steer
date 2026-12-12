@@ -1,4 +1,4 @@
-/* XSC2. Проверяем от закреплённого корня к статическому ключу Noise.
+/* XSC2 и XSC3. Проверяем от закреплённого корня к статическому ключу Noise.
  * Только последний элемент может удостоверять участника. */
 #include <string.h>
 #include "xscert.h"
@@ -19,7 +19,7 @@ static int revoked(const struct xs_trust *t, const uint8_t *k) {
 }
 
 int xs_name_valid(const uint8_t *s, size_t n, int hub) {
-    if (n>253 || n<5 || memcmp(s+n-4,".xst",4)) return 0;
+    if (n>(hub ? 253u : 251u) || n<5 || memcmp(s+n-4,".xst",4)) return 0;
     unsigned labels=0;
     size_t len=0;
     for (size_t j=0;j<n;j++) {
