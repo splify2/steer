@@ -560,7 +560,7 @@ static int plugin_load(const char *root, const char *dirname, struct plugin *p, 
     struct err e;
     memset(&e, 0, sizeof(e));
     struct ydoc *d = ydoc_parse_buf(txt, n, path, &e);
-    if (!d) { snprintf(why, sizeof(why), "plugin.json не читается: %s", e.msg); goto bad; }
+    if (!d) { snprintf(why, sizeof(why), "plugin.json не читается: %.460s", e.msg); goto bad; }
     const struct ynode *root_n = ydoc_root(d);
     const char *id = m_str(root_n, "id"), *ver = m_str(root_n, "version");
     if (!id || !ver) { snprintf(why, sizeof(why), "plugin.json: нужны id и version"); ydoc_free(d); goto bad; }
@@ -2430,6 +2430,16 @@ static void pn_fail(char *why, size_t wn, const char *path, unsigned line, const
     snprintf(why, wn, "%s:%u: %s", path, line, tail);
 }
 
+/* До байта за закрывающей кавычкой. Содержимое строк не участвует
+ * в поиске скобок, разделителей, комментариев и ссылок на наборы. */
+static const char *pn_quoted(const char *p) {
+    for (p++; *p; p++) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\' && p[1]) p++;
+    }
+    return p;
+}
+
 /* Тело блока [b, e) → логические строки/операторы. semis — разделитель операторов не только \n, но
  * и ';'. Скобки группируют: разделитель внутри { } не режет, перенос внутри скобок — пробел.
  * Комментарий # — до конца строки. line0 — строка файла, с которой начинается тело. */
@@ -2441,6 +2451,13 @@ static int pn_split(const char *b, const char *e, unsigned line0, int semis,
     int depth = 0, rc = 0;
     for (const char *p = b; p <= e && !rc; p++) {
         int c = p < e ? (unsigned char)*p : '\n';
+        if (c == '"') {
+            const char *next = pn_quoted(p);
+            if (!cur.n) start = line;
+            sb_put(&cur, p, (size_t)(next - p));
+            p = next - 1;
+            continue;
+        }
         if (c == '#') { while (p < e && *p != '\n') p++; c = '\n'; }
         if ((c == '\n' || (semis && c == ';')) && depth == 0) {
             if (cur.n) {
@@ -2463,8 +2480,8 @@ static int pn_split(const char *b, const char *e, unsigned line0, int semis,
         if (!cur.n) start = line;
         if (c == '{') depth++;
         else if (c == '}' && --depth < 0) { pn_fail(why, wn, path, line, "лишняя «}»"); rc = -2; break; }
-        int ch = c == '\n' ? ' ' : c;
-        sb_put(&cur, (const char *)&ch, 1);
+        char ch = c == '\n' ? ' ' : (char)c;
+        sb_put(&cur, &ch, 1);
         if (c == '\n') line++;
     }
     if (!rc && depth) { pn_fail(why, wn, path, line, "не закрыта «{»"); rc = -2; }
@@ -2497,18 +2514,23 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
         const char *v = p + 4;
         while (isspace((unsigned char)*v)) v++;
         if (!*v) { pn_fail(why, wn, path, line, "после type нужен тип ключа"); return -1; }
+        free(it->type);
+        free(it->data);
+        it->type = it->data = NULL;
         if (it->kind == PN_MAP) {
             const char *colon = strchr(v, ':');
             if (!colon) { pn_fail(why, wn, path, line, "у map нужно «type ключ : значение»"); return -1; }
-            char *k = strndup(v, (size_t)(colon - v)), *d = strdup(colon + 1);
-            if (!k || !d) return -1;
-            size_t kl = strlen(k);
-            while (kl && isspace((unsigned char)k[kl - 1])) k[--kl] = '\0';
-            char *dd = d;
-            while (isspace((unsigned char)*dd)) dd++;
-            it->type = k;
-            it->data = strdup(dd);
+            const char *end = colon, *data = colon + 1;
+            while (end > v && isspace((unsigned char)end[-1])) end--;
+            while (isspace((unsigned char)*data)) data++;
+            if (end == v || !*data) { pn_fail(why, wn, path, line, "у map нужно «type ключ : значение»"); return -1; }
+            it->type = strndup(v, (size_t)(end - v));
+            it->data = strdup(data);
         } else it->type = strdup(v);
+        if (!it->type || (it->kind == PN_MAP && !it->data)) {
+            snprintf(why, wn, "нет памяти");
+            return -1;
+        }
         return 0;
     }
     if (l == 5 && !strncmp(p, "flags", 5)) {
@@ -2532,7 +2554,12 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
         while (q < e) {
             const char *s = q;
             int d = 0;
-            while (q < e && !(d == 0 && *q == ',')) { if (*q == '{') d++; if (*q == '}') d--; q++; }
+            while (q < e && !(d == 0 && *q == ',')) {
+                if (*q == '"') { q = pn_quoted(q); continue; }
+                if (*q == '{') d++;
+                if (*q == '}') d--;
+                q++;
+            }
             char *el = strndup(s, (size_t)(q - s));
             if (!el) return -1;
             char *t = el;
@@ -2551,11 +2578,13 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
 
 static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t wn) {
     size_t n;
-    char *txt = slurp(path, &n);
+    char *txt = pl_read(path, &n);
     if (!txt) { snprintf(why, wn, "файл nft %s не читается", path); return NULL; }
     struct pnft *f = calloc(1, sizeof(*f));
     if (!f) { free(txt); snprintf(why, wn, "нет памяти"); return NULL; }
+    if (memchr(txt, 0, n)) { pn_fail(why, wn, path, 1, "нулевой байт в файле nft"); goto bad; }
     f->path = strdup(path);
+    if (!f->path) { snprintf(why, wn, "нет памяти"); goto bad; }
     f->per_out = per_out;
     const char *p = txt, *end = txt + n;
     unsigned line = 1;
@@ -2585,12 +2614,14 @@ static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t w
         while (p < end && nm_ch((unsigned char)*p)) p++;
         if (p == nm) { pn_fail(why, wn, path, bl, "нужно имя"); goto bad; }
         char *name = strndup(nm, (size_t)(p - nm));
+        if (!name) { snprintf(why, wn, "нет памяти"); goto bad; }
         while (p < end && isspace((unsigned char)*p)) { if (*p == '\n') line++; p++; }
         if (p >= end || *p != '{') { free(name); pn_fail(why, wn, path, bl, "после имени нужна «{»"); goto bad; }
         const char *bs = ++p;
         int depth = 1;
         unsigned body_line = line;
         while (p < end && depth) {
+            if (*p == '"') { p = pn_quoted(p); continue; }
             if (*p == '#') { while (p < end && *p != '\n') p++; continue; }
             if (*p == '{') depth++;
             else if (*p == '}') { depth--; if (!depth) break; }
@@ -2617,11 +2648,14 @@ static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t w
         it->line = bl;
         char **st; unsigned *sl; size_t sn;
         if (pn_split(bs, be, body_line, kind != PN_CHAIN, &st, &sl, &sn, why, wn, path) != 0) goto bad;
+        if (kind == PN_CHAIN && sn && !(it->rule = calloc(sn, sizeof(*it->rule)))) {
+            vec_free(st, sn);
+            free(sl);
+            snprintf(why, wn, "нет памяти");
+            goto bad;
+        }
         for (size_t i = 0; i < sn; i++) {
             if (kind == PN_CHAIN) {
-                struct pn_rule *nr = realloc(it->rule, (it->rule_n + 1) * sizeof(*nr));
-                if (!nr) { snprintf(why, wn, "нет памяти"); goto bad; }
-                it->rule = nr;
                 it->rule[it->rule_n].text = st[i];
                 it->rule[it->rule_n].line = sl[i];
                 it->rule_n++;
@@ -2660,6 +2694,12 @@ static char *pn_rule_text(const struct plugin *pl, const struct spec *sp, const 
     if (!sub) return NULL;
     struct sbuf b = { 0 };
     for (const char *p = sub; *p; p++) {
+        if (*p == '"') {
+            const char *next = pn_quoted(p);
+            sb_put(&b, p, (size_t)(next - p));
+            p = next - 1;
+            continue;
+        }
         if (*p != '@') { sb_put(&b, p, 1); continue; }
         const char *s = ++p;
         while (nm_ch((unsigned char)*p)) p++;
@@ -2733,7 +2773,9 @@ static void wan_dev_add(const char *dev, void *arg) {
 /* Наборы ядра, которые читает плагин: @lan_dev — устройства раздачи спеки; @wan_dev — устройства
  * маршрутов по умолчанию таблицы main, v4 и v6 (open.md О-9; steer-api 1.2). */
 static void pn_kernel_sets(struct pn_emit *pe, const char *text) {
-    for (const char *p = text; (p = strchr(p, '@')); p++) {
+    for (const char *p = text; *p; p++) {
+        if (*p == '"') { p = pn_quoted(p) - 1; continue; }
+        if (*p != '@') continue;
         if (!strncmp(p + 1, "lan_dev", 7) && !nm_ch((unsigned char)p[8]) && !pe->lan_set) {
             pe->lan_set = 1;
             struct nft_set *s = ir_set_add(pe->t, "lan_dev", "ifname");

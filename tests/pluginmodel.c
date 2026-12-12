@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "spec.h"
+#include "ir.h"
 #include "plugin.h"
 #include "plugalloc.h"
 #include "unit.h"
@@ -180,6 +181,77 @@ static int many_queues(void *arg) {
              pal_ensure(&a, "b", 0, SIZE_MAX, &ch, &e) == -1 && strstr(e.msg, "NFQUEUE");
     pal_free(&a);
     return ok ? 0 : -1;
+}
+
+/* Манифест и фрагмент встроенного плагина берутся из одной сборки. */
+static const struct plugin_embed_file built_files[] = {
+    {"plugin.json", "{\"id\":\"emb\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+                    "\"steer\":{\"nft\":[\"rules.nft\"]}}"},
+    {"rules.nft", "map ports { type inet_service : verdict; elements = { 53 : accept } }\n"
+                  "chain input { udp dport vmap @ports }\n"},
+    {NULL, NULL}
+};
+const struct plugin_embed steer_plugin_embed[] = {{"emb", built_files}, {NULL, NULL}};
+
+static int fail_name, fail_data;
+char *__real_strndup(const char *s, size_t n);
+char *__wrap_strndup(const char *s, size_t n) {
+    if (fail_name && n == 5 && !memcmp(s, "input", n)) { errno = ENOMEM; return NULL; }
+    return __real_strndup(s, n);
+}
+char *__real_strdup(const char *s);
+char *__wrap_strdup(const char *s) {
+    if (fail_data && !strcmp(s, "verdict")) { errno = ENOMEM; return NULL; }
+    return __real_strdup(s);
+}
+
+static int nft_oom(void *arg) {
+    const char *id = arg;
+    fail_name = !strcmp(id, "named");
+    fail_data = !fail_name;
+    int rc = plugin_reload(NULL);
+    const struct plugin *pl = plugin_find(id);
+    return rc || (pl && !pl->enabled) ? 0 : -1;
+}
+
+static void t_nft(void) {
+    put("named/plugin.json",
+        "{\"id\":\"named\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"nft\":[\"rules.nft\"]}}");
+    put("named/rules.nft", "chain input { iifname \"br#1@a\" accept }\n");
+    if (plugin_reload(NULL)) exit(2);
+    struct nft_rs rs;
+    nft_rs_init(&rs);
+    struct nft_table *t = ir_table_add(&rs, NFT_FAM_INET, "steer");
+    struct spec sp = {0};
+    struct err e = {0};
+    int rc = plugin_emit_all(&rs, &sp, &e);
+    struct nft_chain *c = ir_chain_find(t, "plugin_emb_input");
+    check("встроенный плагин читает свой фрагмент nft", 1,
+          !rc && c && c->rules && ir_rule_has(c->rules, "udp dport vmap @p_emb_ports"));
+    c = ir_chain_find(t, "plugin_named_input");
+    check("знак # внутри имени интерфейса — часть правила", 1,
+          !rc && c && c->rules && ir_rule_has(c->rules, "iifname \"br#1@a\" accept"));
+    nft_rs_free(&rs);
+    put("named/rules.nft", "chain input { accept }\n");
+    put("data/plugin.json",
+        "{\"id\":\"data\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"nft\":[\"rules.nft\"]}}");
+    put("data/rules.nft", "map ports { type inet_service : verdict }\n");
+    check("отказ выделения имени цепочки", 1, memcap_run(nft_oom, "named", 16, 5) >= 0);
+    check("карта без типа значения не загружается", 1, memcap_run(nft_oom, "data", 16, 5) >= 0);
+    put("data/rules.nft", "map ports { type inet_service : }\n");
+    if (plugin_reload(NULL)) exit(2);
+    check("пустой тип значения карты", 0, plugin_find("data")->enabled);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/data/rules.nft", g_root);
+    FILE *f = fopen(path, "w");
+    if (!f) exit(2);
+    static const char broken[] = "chain input { accept\0 drop }";
+    fwrite(broken, 1, sizeof(broken) - 1, f);
+    fclose(f);
+    if (plugin_reload(NULL)) exit(2);
+    check("нулевой байт внутри правила nft", 0, plugin_find("data")->enabled);
 }
 
 static int fail_alloc_save;
@@ -541,6 +613,7 @@ int main(void) {
     t_hook();
     t_expand_name();
     t_alloc();
+    t_nft();
     check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
