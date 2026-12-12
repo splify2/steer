@@ -658,6 +658,7 @@ int main(void) {
         check("ошибка ngtcp2 при отправке датаграммы закрывает соединение", QC_ECLOSED,
               qc_datagram_send(c.q, data, 32));
         check("закрытие сообщено приложению", 1, c.closed);
+        check("закрытое соединение не обещает места для датаграмм", 0, qc_datagram_max(c.q));
         dg_error = 0;
         qc_free(c.q);
         qc_free(s.q);
@@ -780,6 +781,21 @@ int main(void) {
         qc_free(c.q);
     }
 
+    /* Сервер разрешил датаграммы, клиент выключил. */
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 1200, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.datagram_max = 0;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        check("клиент отключил датаграммы", 0, qc_datagram_max(c.q));
+        check("локальный запрет отправки", QC_ETOOBIG, qc_datagram_send(c.q, (const uint8_t *)"x", 1));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
     /* Сервер без датаграмм. */
     {
         struct srv s;

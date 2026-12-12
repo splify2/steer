@@ -1706,7 +1706,7 @@ int qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err) {
 }
 
 size_t qc_datagram_max(const struct qc *q) {
-    if (!q || !q->conn || !q->hs_done) return 0;
+    if (!q || !q->conn || q->closed || !q->datagram_max || !q->hs_done) return 0;
     const ngtcp2_transport_params *rp = ngtcp2_conn_get_remote_transport_params2(q->conn);
     if (!rp || rp->max_datagram_frame_size == 0) return 0;
     /* Пакет: короткий заголовок (1 + cid + номер до 4) + тег 16 + кадр (тип 1 + длина до 2). */
@@ -1718,8 +1718,8 @@ size_t qc_datagram_max(const struct qc *q) {
      * rotation. This conservative cap needs no dependency ABI extension. */
     size_t over = 1 + NGTCP2_MAX_CIDLEN + 4 + 16 + 3;
     size_t cap = udp > over ? udp - over : 0;
-    size_t peer = rp->max_datagram_frame_size > 3 ? (size_t)rp->max_datagram_frame_size - 3 : 0;
-    return cap < peer ? cap : peer;
+    uint64_t peer = rp->max_datagram_frame_size > 3 ? rp->max_datagram_frame_size - 3 : 0;
+    return cap < peer ? cap : (size_t)peer;
 }
 
 int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
