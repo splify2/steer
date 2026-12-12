@@ -23,12 +23,33 @@
 #include "spec.h"
 #include "plugin.h"
 #include "unit.h"
+#include "memcap.h"
+#include "v2.h"
 
 static char g_root[256], g_etc[256], g_st[256], g_dir[256];
 
 /* Только модель: один обычный отказ роста массива пакетов с одного до двух.
  * Другие выделения работают; отказ не требует исчерпания памяти. */
-static int fail_growth, hits;
+static int fail_growth, hits, alloc_no;
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (alloc_no && !--alloc_no) { errno = ENOMEM; return NULL; }
+    return __real_calloc(n, size);
+}
+
+/* Для каждого узла схемы по очереди проверяем отказ при его создании. */
+static int schema_oom(void *arg) {
+    (void)arg;
+    FILE *f = fopen("/dev/null", "w");
+    if (!f) return -1;
+    for (int i = 1; ; i++) {
+        struct err e = {0};
+        alloc_no = i;
+        int rc = v2_schema_print(f, 1, &e);
+        if (alloc_no) { fclose(f); return rc; }
+        if (rc != -1 || !e.msg[0]) return -1;
+    }
+}
 void *__real_realloc(void *p, size_t n);
 void *__wrap_realloc(void *p, size_t n) {
     if (fail_growth && p && n == 2 * sizeof(struct plugin)) {
@@ -91,6 +112,9 @@ int main(void) {
     setenv("STEER_PLUGINS_ETC", g_etc, 1);
     steer_set_state_dir(g_st);
 
+    plugin_reload(NULL);
+    check("не хватило памяти на узел схемы — отказ без падения", 1,
+          memcap_run(schema_oom, NULL, 64, 15) >= 0);
     /* ---- совместимость ---- */
     compat_plugin("c-caret", "^1.0");
     compat_plugin("c-tilde", "~1.7");
