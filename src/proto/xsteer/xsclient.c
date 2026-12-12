@@ -103,11 +103,11 @@
  * (он же ведёт пробой пути), остальные ЧИТАЮТ: им это нужно для подрезки MSS и для предела
  * чтения из TUN. Тип int и одно слово: чтение и запись целого слова на всех наших
  * архитектурах неделимы, а согласовывать больше нечего — значение меняется раз в минуты. */
-static volatile int g_mtu_now;
+static _Atomic int g_mtu_now;
 /* И отдельно — ПОДТВЕРЖДЁННОЕ пробоем значение. Разница нужна: g_mtu_now в начале равен
  * безопасному низу, и остальные соединения, назвав его хабу, заставляли бы хаб опускать MTU
  * устройства на низ, пока пробой не закончится. Хабу называется только подтверждённое. */
-static volatile int g_mtu_pub;
+static _Atomic int g_mtu_pub;
 
 /* Название `spoke` в коде оставлено НАРОЧНО, хотя в текстах, журнале и настройках эта сторона
  * называется ПИРОМ. Причина простая: `xs_peer` в xsconf.h — уже занято, там это пир ИЗ
@@ -228,7 +228,28 @@ static struct xs_secrets g_sc;
  * счётчиках, которые меняются каждые две секунды: их status читает из файла сам, когда спросят. */
 static char *g_state_key;
 
+/* Снимки передаются при смене состояния и по таймеру. Так даже на 32-битном
+ * роутере счётчик читается целиком, без блокировки на каждом пакете. */
+static pthread_mutex_t g_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct spoke_stats {
+    unsigned long long up_pkts, up_bytes, down_pkts, down_bytes, dropped, resets;
+    long long handshake_at;
+    int up;
+} g_stats[XS_CONNS_MAX];
+
+static void stats_publish(const struct spoke *s) {
+    pthread_mutex_lock(&g_stats_lock);
+    g_stats[s->conn_id] = (struct spoke_stats){
+        s->up_pkts, s->up_bytes, s->down_pkts, s->down_bytes, s->dropped, s->resets,
+        s->handshake_at, s->up
+    };
+    pthread_mutex_unlock(&g_stats_lock);
+}
+
 static void state_write(struct spoke *s) {
+    stats_publish(s);
+    /* Файл и ключ последнего события принадлежат только первому воркеру. */
+    if (s->conn_id) return;
     const struct pk_out *po = pk_out();
     /* Без {conf}: ребёнок демона с трубой событий файла не пишет (демон знает здоровье из up/down);
      * клиент, поднятый netifd или руками, пишет xsteer-<устройство>.json, как раньше. */
@@ -239,23 +260,21 @@ static void state_write(struct spoke *s) {
     if (!f) return;
     char fp[12];
     xs_key_fp(s->hub_pub, fp);
-    /* Счётчики СУММИРУЮТСЯ по всем соединениям: наружу пир одна, и «отдано байт» должно
-     * означать отданное туннелем, а не одним из его соединений. Читаем без замка: значения
-     * только растут, и расхождение на несколько пакетов в файле состояния безвредно, а замок
-     * на пути, который ведёт счёт на каждый пакет, — нет.
-     *
-     * `up` считается по ЛЮБОМУ живому соединению: туннель работает, пока работает хотя бы
-     * одно, и сторож обязан видеть именно это. */
-    unsigned long long tp = 0, tb2 = 0, rp = 0, rb = 0, dr = 0;
+    /* Туннель работает, пока живо хотя бы одно соединение. */
+    unsigned long long tp = 0, tb2 = 0, rp = 0, rb = 0, dr = 0, resets = 0;
     int any_up = 0;
     long long hs_at = 0;
+    pthread_mutex_lock(&g_stats_lock);
     for (int i = 0; i < g_conns; i++) {
-        tp += g_sp[i].up_pkts;   tb2 += g_sp[i].up_bytes;
-        rp += g_sp[i].down_pkts; rb  += g_sp[i].down_bytes;
-        dr += g_sp[i].dropped;
-        if (g_sp[i].up) any_up = 1;
-        if (g_sp[i].handshake_at > hs_at) hs_at = g_sp[i].handshake_at;
+        const struct spoke_stats *v = &g_stats[i];
+        tp += v->up_pkts;   tb2 += v->up_bytes;
+        rp += v->down_pkts; rb  += v->down_bytes;
+        dr += v->dropped;
+        resets += v->resets;
+        if (v->up) any_up = 1;
+        if (v->handshake_at > hs_at) hs_at = v->handshake_at;
     }
+    pthread_mutex_unlock(&g_stats_lock);
     /* Разгрузка сегментации: что УДАЛОСЬ договориться с ядром, а не что просили.
      *
      * ЗАЧЕМ ЭТО СНАРУЖИ. Разгрузка — самая крупная прибавка к скорости из всего, что здесь есть
@@ -268,14 +287,7 @@ static void state_write(struct spoke *s) {
      * Берётся у ПЕРВОЙ очереди: флаги у всех очередей одни (tun_open открывает их одним набором),
      * а очередь ноль есть всегда. */
     const struct tun_dev *t0 = &g_sp[0].tun;
-    unsigned long long resets = 0;
-    const char *last_down = NULL;
-    for (int i = 0; i < g_conns; i++) {
-        resets += g_sp[i].resets;
-        /* Причина берётся у соединения 0: их несколько, а вопрос у человека один — «почему рвётся».
-         * Складывать причины разных соединений в одно поле значило бы отвечать не на него. */
-    }
-    last_down = g_sp[0].last_down;
+    const char *last_down = s->last_down;
     fprintf(f, "{\"schema\":1,\"out\":\"%s\",\"up\":%s,\"mtu\":%d,\"conns\":%d"
                ",\"hub\":\"%s:%d\""
                ",\"hub_key\":\"%s\",\"handshake_age\":%lld"
@@ -704,6 +716,7 @@ static void session_down_why(struct spoke *s, const char *why) {
     memset(&s->tx, 0, sizeof(s->tx));
     memset(&s->rx, 0, sizeof(s->rx));
     s->up = 0;
+    if (s->conn_id) stats_publish(s);
     xs_conn_close(&s->conn);
 }
 
@@ -1043,6 +1056,7 @@ static void stream_down_why(struct spoke *s, const char *why) {
     xs_epoch_stop(&s->ep_tx);
     xs_epoch_stop(&s->ep_rx);
     s->up = 0;
+    if (s->conn_id) stats_publish(s);
     if (s->st) {
         if (s->st->fd >= 0) close(s->st->fd);
         free(s->st);
@@ -1498,14 +1512,15 @@ static void *stream_main(struct spoke *s) {
          * каждого соединения на хабе своя сессия, и подрезку MSS обратного трафика он делает по
          * MTU ТОЙ сессии, в которую отправляет. */
         if (s->conn_id) {
-            if (g_mtu_now > 0 && s->mtu != g_mtu_now) s->mtu = g_mtu_now;
-            if (g_mtu_pub > 0 && s->mtu_told != g_mtu_pub) {
+            int current = g_mtu_now, confirmed = g_mtu_pub;
+            if (current > 0) s->mtu = current;
+            if (confirmed > 0 && s->mtu_told != confirmed) {
                 uint8_t fin[8];
-                size_t fnn = xs_mtu_build(fin, sizeof(fin), g_mtu_pub);
-                if (fnn && stream_frame(s, fin, fnn) == 0) s->mtu_told = g_mtu_pub;
+                size_t fnn = xs_mtu_build(fin, sizeof(fin), confirmed);
+                if (fnn && stream_frame(s, fin, fnn) == 0) s->mtu_told = confirmed;
             }
         }
-        if (!s->conn_id && now - last_state >= 2000) { state_write(s); last_state = now; }
+        if (now - last_state >= 2000) { state_write(s); last_state = now; }
     }
     stream_down(s);
     if (!s->conn_id) xs_conf_wipe(s->sec);
@@ -1854,11 +1869,12 @@ static void *worker_main(void *arg) {
          * обратного трафика хаб делает по MTU ТОЙ сессии, в которую отправляет. Не сказав, мы
          * получили бы «через одно соединение большие пакеты ходят, через другое нет». */
         if (s->conn_id) {
-            if (g_mtu_now > 0 && s->mtu != g_mtu_now) s->mtu = g_mtu_now;
-            if (g_mtu_pub > 0 && s->mtu_told != g_mtu_pub) {
+            int current = g_mtu_now, confirmed = g_mtu_pub;
+            if (current > 0) s->mtu = current;
+            if (confirmed > 0 && s->mtu_told != confirmed) {
                 uint8_t fin[8];
-                size_t fn = xs_mtu_build(fin, sizeof(fin), g_mtu_pub);
-                if (fn && send_frame(s, fin, fn, now) == 0) s->mtu_told = g_mtu_pub;
+                size_t fn = xs_mtu_build(fin, sizeof(fin), confirmed);
+                if (fn && send_frame(s, fin, fn, now) == 0) s->mtu_told = confirmed;
             }
         }
         /* «Активная отправка» — это «мы отправили НАГРУЗКУ после того, как получили», а не «мы
@@ -1913,7 +1929,7 @@ static void *worker_main(void *arg) {
             xc_random((unsigned char *)&j, sizeof(j));
             s->keep_next = keepalive_ms * 8 / 10 + (long long)(j % (uint32_t)(keepalive_ms * 4 / 10 + 1));
         }
-        if (!s->conn_id && now - last_state >= 2000) { state_write(s); last_state = now; }
+        if (now - last_state >= 2000) { state_write(s); last_state = now; }
     }
     session_down(s);
     if (!s->conn_id) xs_conf_wipe(s->sec);

@@ -171,5 +171,31 @@ int main(void) {
         close(pair[1]);
     }
 
+    /* Два воркера делят путь и файл .tmp. Пишет только нулевой,
+     * второй публикует снимок счётчиков и продолжает работу. */
+    {
+        char dir[] = "/tmp/spokematch.XXXXXX", line[2048];
+        if (!mkdtemp(dir)) return 2;
+        g_conns = 2;
+        for (int i = 0; i < g_conns; i++) {
+            g_sp[i].conf = &g_cf;
+            g_sp[i].out_name = "xs-test";
+            snprintf(g_sp[i].state_path, sizeof(g_sp[i].state_path), "%s/state", dir);
+        }
+        g_sp[1].up = 1;
+        g_sp[1].up_bytes = 4294967297ULL;
+        state_write(&g_sp[1]);
+        check("общий файл пишет только первый воркер", -1, access(g_sp[0].state_path, F_OK));
+        g_sp[1].up_bytes++;
+        state_write(&g_sp[0]);
+        FILE *f = fopen(g_sp[0].state_path, "r");
+        if (!f || !fgets(line, sizeof(line), f)) return 2;
+        fclose(f);
+        check("состояние взято из последнего снимка", 1,
+              strstr(line, "\"tx_bytes\":4294967297,") && strstr(line, "\"up\":true,"));
+        unlink(g_sp[0].state_path);
+        rmdir(dir);
+    }
+
     return unit_done("spokematch");
 }
