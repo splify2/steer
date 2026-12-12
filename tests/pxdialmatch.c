@@ -643,7 +643,7 @@ static void test_udp_partial(const char *who, const struct dialer_ops *ops, stru
     g_udp_fd = FAKE_UDP_FD;
     int sp[2] = { -1, -1 };
     if (n->proto == PX_SOCKS) {          /* управляющее TCP: выбор метода и ответ ASSOCIATE (0.0.0.0:0) */
-        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
         g_tcp_fd = sp[0];
     }
@@ -671,14 +671,14 @@ static void test_udp_partial(const char *who, const struct dialer_ops *ops, stru
 
 /* socks5: ответ авторизации — версия 1 (RFC 1929), а не 5; пароль принят только при 01 00. */
 static int g_sock_wrote;
-static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user) {
+static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user, int ver) {
     const struct dialer_ops *ops = &proxy_socks_dialer;
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return -999;
     if (write(sp[1], rep, rep_n) != (ssize_t)rep_n) return -999;
     g_tcp_fd = sp[0];
     struct px_node n; memset(&n, 0, sizeof n);
-    n.proto = PX_SOCKS; n.socks_ver = 5;
+    n.proto = PX_SOCKS; n.socks_ver = ver;
     if (with_user) { snprintf(n.user, sizeof n.user, "u"); snprintf(n.pass, sizeof n.pass, "p"); }
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
@@ -698,7 +698,7 @@ static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user) 
 /* Выбор метода, авторизация, ответ CONNECT. */
 static int socks_auth_try_n(unsigned char method, unsigned char ver, unsigned char status, int with_user) {
     unsigned char rep[] = { 5, method, ver, status, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-    return socks_try_rep(rep, sizeof rep, with_user);
+    return socks_try_rep(rep, sizeof rep, with_user, 5);
 }
 
 static int socks_auth_try(unsigned char ver, unsigned char status) {
@@ -736,7 +736,53 @@ static void test_socks_udp_short(void) {
     munmap(m, (size_t)pg * 2);
 }
 
+static void test_udp_read(int socks, int port) {
+    const struct dialer_ops *ops = socks ? &proxy_socks_dialer : &proxy_ss_dialer;
+    struct px_node n = { .proto = socks ? PX_SOCKS : PX_SS, .socks_ver = 5, .ss_method = SS_NONE };
+    struct flow_key k = {0};
+    int dg[2], sp[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dg) || socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) abort();
+    unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, (unsigned char)port };
+    if (write(sp[1], rep, sizeof rep) != sizeof rep) abort();
+    g_tcp_fd = sp[0]; g_udp_fd = dg[0];
+    void *s = calloc(1, ops->sess_size);
+    ops->clear(s);
+    ops->flow_open(&n, s, &k, 1);
+    int rc = ops->connect(&n, s, 2);
+    check("UDP: нужен порт ретранслятора", port ? 0 : PX_EPROTO, rc);
+    if (!rc) {
+        unsigned char buf[64];
+        static unsigned char big[UDP_DGRAM_ABS + 2];
+        const unsigned char *data;
+        size_t got;
+        if (send(dg[1], "", 0, 0) || send(dg[1], big, sizeof big, 0) != sizeof big ||
+            send(dg[1], "x", 1, 0) != 1) abort();
+        check("UDP: пустой пакет не закрывает связь", 0, ops->read(s, buf, sizeof buf, &data, &got));
+        check("UDP: усечённый пакет отброшен", 1, !ops->read(s, buf, sizeof buf, &data, &got) && !got);
+        check("UDP: следующий пакет цел", 1, !ops->read(s, buf, sizeof buf, &data, &got) && got == 1 && *data == 'x');
+    } else close(dg[0]);
+    ops->close(s); free(s);
+    close(dg[1]); close(sp[1]);
+    if (!socks) close(sp[0]);
+    g_tcp_fd = g_udp_fd = -1;
+}
+
 static void test_socks(void) {
+    unsigned char v4[8] = {4, 0x5a};
+    check("socks4: первый байт ответа не ноль", PX_EPROTO, socks_try_rep(v4, sizeof v4, 0, 4));
+    unsigned char empty[] = {5, 0, 5, 0, 0, 3, 0, 0, 1};
+    check("socks5: пустое имя в ответе", PX_EPROTO, socks_try_rep(empty, sizeof empty, 0, 5));
+    test_udp_read(1, 0);
+    test_udp_read(1, 1);
+    test_udp_read(0, 1);
+    unsigned char rsv[] = {5, 0, 5, 0, 1, 1, 0, 0, 0, 0, 0, 1};
+    check("socks5: неверный RSV ответа", PX_EPROTO, socks_try_rep(rsv, sizeof rsv, 0, 5));
+    unsigned char bad[][11] = {{1, 0, 0, 1}, {0, 0, 0, 3, 0}};
+    for (size_t i = 0; i < 2; i++) {
+        g_em_calls = 0;
+        proxy_socks_dialer.deliver(NULL, NULL, 1, bad[i], 11, emit, NULL);
+        check("socks5: неверный RSV или пустое имя в UDP", 0, (long)g_em_calls);
+    }
     test_socks_udp_short();
     check("socks5: авторизация 01 00 принята", 0, socks_auth_try(1, 0));
     check("socks5: ответ авторизации с чужой версией (00 00) — PX_EPROTO", PX_EPROTO, socks_auth_try(0, 0));
@@ -748,7 +794,7 @@ static void test_socks(void) {
     check("socks5: ответ FF (ничего не подошло) — PX_EAUTH", PX_EAUTH, socks_auth_try_n(0xFF, 1, 0, 1));
     {
         unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };    /* метод 00 и сразу ответ CONNECT */
-        check("socks5: имя задано, сервер выбрал 00 — принято", 0, socks_try_rep(rep, sizeof rep, 1));
+        check("socks5: имя задано, сервер выбрал 00 — принято", 0, socks_try_rep(rep, sizeof rep, 1, 5));
     }
     struct px_node n; memset(&n, 0, sizeof n);
     n.proto = PX_SOCKS; n.socks_ver = 5;
@@ -825,7 +871,7 @@ static void test_big_dgram(void) {
         g_udp_fd = FAKE_UDP_FD;
         int sp[2] = { -1, -1 };
         if (!who) {
-            unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+            unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
             g_tcp_fd = sp[0];
         }
@@ -1088,7 +1134,7 @@ static void test_v6_edge(void) {
         n.proto = PX_SOCKS; n.socks_ver = 5;
         void *sess = calloc(1, ops->sess_size);
         int sp[2];
-        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
         g_tcp_fd = sp[0];
         g_udp_fd = FAKE_UDP_FD;

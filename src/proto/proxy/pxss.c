@@ -400,7 +400,8 @@ static int ss_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
         /* Датаграмма от узла целиком, до UDP_DGRAM_ABS: буфер стека (cap) её обрезал бы молча. */
         unsigned char *rb = px_scratch(0, UDP_DGRAM_ABS + 1);
         if (rb) { buf = rb; cap = UDP_DGRAM_ABS + 1; *data = rb; }
-        ssize_t r = recv(s->udpfd, buf, cap, MSG_DONTWAIT);
+        ssize_t r = recv(s->udpfd, buf, cap, MSG_DONTWAIT | MSG_TRUNC);
+        if (r == 0 || r > (ssize_t)cap || r > UDP_DGRAM_ABS) return 0;
         if (r > 0) { *got = (size_t)r; return 0; }
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
         return -1;
