@@ -149,3 +149,7 @@ for count, mode in enumerate(('stream-one', 'stream-up'), 1):
 link = 'vless://u@h:443?type=xhttp&mode=stream-one&extra=%7B%22noGRPCHeader%22%3A+true%7D'
 assert 'content-type' not in requests('', stream=1, source=link)[0][1]
 print('xhttp-wire: параметры пути и noGRPCHeader совпали')
+
+body_profile('path: /exchange/\nx-padding-bytes: 0',
+             ['/exchange/' + session + suffix for suffix in ('', '/0', '/1')],
+             ['https://node.example/exchange/?x_padding=' + 'X'*n for n in (100, 325, 550)])

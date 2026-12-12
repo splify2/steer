@@ -9,6 +9,7 @@ p.add_argument("--oracle")
 p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handshake target")
 p.add_argument("--probe",required=True)
 p.add_argument("--subscription",action="store_true",help="проверить полный путь от подписки до эха")
+p.add_argument("--xhttp-padding", default="32-48", help="xPaddingBytes с обеих сторон при --subscription")
 p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
 p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
@@ -65,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         elif a.network == "grpc" and a.xray:
             stream["grpcSettings"] = {"serviceName": "lab/1", "multiMode": True}
         elif a.network == "xhttp":
-            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes="32-48")
+            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding)
     mask = None
     mask_process = None
     public_key = None
@@ -155,17 +156,17 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                             client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example")
                         if a.network == "xhttp":
                             client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
-                                "extra": {"xPaddingBytes": "32-48", "noGRPCHeader": True}}
+                                "extra": {"xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True}}
                         ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
                               "encryption": "none"}, "streamSettings": client}
                     env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
                     if mode == "packet-up":
                         env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
                             ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
-                            "xhttp-opts: {path: '/lab?key=1', host: front.example, x-padding-bytes: 32-48}}")
+                            "xhttp-opts: {path: '/lab?key=1', host: front.example, x-padding-bytes: " + a.xhttp_padding + "}}")
                     if mode == "stream-one":
                         link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
-                                "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=32-48"
+                                "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=" + a.xhttp_padding +
                                 "&extra=%7B%22noGRPCHeader%22%3A+true%7D")
                         env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
                 subprocess.run(command,check=True,timeout=15,env=env)

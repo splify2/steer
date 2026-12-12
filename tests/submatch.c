@@ -1137,7 +1137,7 @@ int main(void) {
         check_n("extra: нижняя граница", 50, (int)n.pad_from);
         check_n("extra: верхняя граница", 150, (int)n.pad_to);
 
-        /* I-215: «0» — объявленная набивка ноль (узел её отключил), а не «не объявлено». */
+        /* I-215: «0» сохраняется при разборе. На проводе это умолчание Xray. */
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingBytes%%22%%3A%%220%%22%%7D#x", base);
         vless_parse_url(url, &n);
         check_n("extra: «0» — объявлено", 1, (int)n.pad_set);

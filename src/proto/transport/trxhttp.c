@@ -465,7 +465,9 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     memcpy(x->authority, authority, authority_n + 1);
     x->pad_from = n->pad_from;
     x->pad_to = n->pad_to;
-    x->pad_set = n->pad_set;
+    /* Xray при нулевой верхней границе берёт 100…1000. Пустую
+     * набивку его IsPaddingValid отклоняет даже при явном нуле. */
+    x->pad_set = n->pad_set && n->pad_to;
     /* Предел тела POST: диапазон scMaxEachPostBytes узла; не объявлен — умолчание Xray, 1000000
      * (сервер на тело больше своего предела отвечает 413). Размер каждого POST выбирается при его
      * отправке (post_pick). */
@@ -483,7 +485,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     static __thread char ref[1400];
 
     if (x->mode == XH_STREAM_ONE) {
-        if (xhttp_referer(ref, sizeof(ref), authority, path, n->pad_from, n->pad_to, n->pad_set))
+        if (xhttp_referer(ref, sizeof(ref), authority, path, x->pad_from, x->pad_to, x->pad_set))
             return H2_ETOOBIG;
         /* Content-Type: application/grpc и здесь — так делает Xray (FillStreamRequest ставит
          * его на любой запрос С ТЕЛОМ), и посредники по нему не пытаются буферизовать поток.
