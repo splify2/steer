@@ -219,3 +219,6 @@ build/table-ack-test
 
 # Private packages must remain outside the recursive public index input (out/).
 /out-private/
+/build/warp-masque-frames
+/build/warpscan
+/build/warp-recovery

@@ -1219,6 +1219,14 @@ test: warp-control-test
 warp-owner-netns-test:
 	@set -e; for t in awg masque; do for f in drop direct; do for a in plain offload; do \
 	    sh tests/warp-owner-netns.sh $$t $$f "$(PKG)" $$a; done; done; done
+$(BUILD)/warp-masque-frames: tests/warp-masque-frames.c src/proto/warp/wbmq.c src/proto/warp/wbmq.h src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< -pthread
+.PHONY: warp-masque-frames-test
+warp-masque-frames-test: $(BUILD)/warp-masque-frames
+	$<
+test: warp-masque-frames-test
+
 .PHONY: warp-masque-peer-test
 warp-masque-peer-test:
 	python3 -B tests/warp-masque-probe.py "$(PKG)"
