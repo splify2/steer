@@ -27,6 +27,18 @@ static void *worker(void *arg){const struct fixture *f=arg;for(unsigned i=0;i<32
 int main(void){
     for(unsigned suite=0;suite<2;suite++){
         struct fixture f;make_fixture(&f,suite?48:32);assert(!cert_reality_check(f.certificate,f.certificate_n,f.auth));assert(!verify(&f));
+        /* Внешняя длина обязана охватывать весь список, а у каждого
+         * сертификата должно быть поле длины расширений, в том числе пустых. */
+        f.certificate[3]--;
+        assert(cert_reality_check(f.certificate, f.certificate_n, f.auth) == CERTV_EPARSE);
+        assert(verify(&f) == CERTV_EPARSE);
+        f.certificate_n--;
+        assert(verify(&f) == CERTV_EPARSE);
+        f.certificate_n += 2;
+        f.certificate[3] += 2;
+        assert(verify(&f) == CERTV_EPARSE);
+        f.certificate_n--;
+        f.certificate[3]--;
         f.cv[67]^=1;assert(verify(&f)==CERTV_ESIG);f.cv[67]^=1;
         f.hash[0]^=1;assert(verify(&f)==CERTV_ESIG);f.hash[0]^=1;
         unsigned char message[176],other[32]={43};size_t length;content(&f,message,&length);assert(!tcg_ed25519_sign(other,message,length,f.cv+4));assert(verify(&f)==CERTV_ESIG);

@@ -84,6 +84,7 @@ int chello_parse(const uint8_t *rec, size_t n, struct chello_ref *out) {
     if (u16(&c, &v) != 0) return -1;               /* extensions */
     if (!need(&c, v)) return -1;
     size_t ext_end = c.i + v;
+    if (ext_end != n) return -1;
 
     while (c.i < ext_end) {
         unsigned type, len;
@@ -91,7 +92,7 @@ int chello_parse(const uint8_t *rec, size_t n, struct chello_ref *out) {
         if (!need(&c, len) || c.i + len > ext_end) return -1;
         size_t body = c.i;
 
-        if (type == 0x0000 && len >= 5) {          /* server_name */
+        if (type == 0x0000) {          /* server_name */
             struct cur e = { rec, body + len, body };
             unsigned list_len, nt, nlen;
             /* Длина списка имён обязана сходиться с тем, что в нём лежит (RFC 6066: один
@@ -101,16 +102,17 @@ int chello_parse(const uint8_t *rec, size_t n, struct chello_ref *out) {
             if (u16(&e, &list_len) != 0 || u8(&e, &nt) != 0 || u16(&e, &nlen) != 0 ||
                 2 + (size_t)list_len != len || list_len != 3 + nlen)
                 return -1;
+            if (!nlen || (nt == 0 && memchr(rec + e.i, 0, nlen))) return -1;
             if (nt == 0 && nlen < sizeof(out->sni) && need(&e, nlen)) {
                 memcpy(out->sni, rec + e.i, nlen);
                 out->sni[nlen] = '\0';
             }
-        } else if (type == 0x0033 && len >= 6) {   /* key_share */
+        } else if (type == 0x0033) {   /* key_share */
             struct cur e = { rec, body + len, body };
             unsigned shares_len;
             if (u16(&e, &shares_len) != 0) return -1;
             size_t shares_end = e.i + shares_len;
-            if (shares_end > body + len) return -1;
+            if (shares_end != body + len) return -1;
             while (e.i < shares_end) {
                 unsigned grp, klen;
                 if (u16(&e, &grp) != 0 || u16(&e, &klen) != 0) return -1;
