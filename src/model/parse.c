@@ -192,8 +192,10 @@ static void l4seen_add(void *ctx, const struct l4match *m) {
     c->v[c->n++] = *m;
 }
 
-static int l4_disc(const struct spec *sp, const struct l4match *m) {
-    if (l4match_empty(m)) return 0;
+/* Прямой поиск — номер по сужению. Обратный нужен только для проверки
+ * совпадения с именем парного набора: получить само сужение по номеру. */
+static int l4_lookup(const struct spec *sp, const struct l4match *m, int num, struct l4match *out) {
+    if (!out && l4match_empty(m)) return 0;
     int idx = 0;
     for (size_t i = 0; i < sp->rule_n; i++) {
         const struct l4match *c = rule_l4(sp, i);
@@ -203,7 +205,10 @@ static int l4_disc(const struct spec *sp, const struct l4match *m) {
             seen = l4match_same(rule_l4(sp, k), c);
         if (seen) continue;                 /* посчитан при первом появлении */
         idx++;
-        if (l4match_same(c, m)) return idx;
+        if (out ? idx == num : l4match_same(c, m)) {
+            if (out) *out = *c;
+            return idx;
+        }
     }
     /* Сужение не из канала — значит из набора .srs (у клаузы набора своё сужение, см.
      * src/model/srsplan.c). Такие нумеруются ПОСЛЕ сужений каналов, в порядке каналов, файлов и
@@ -215,13 +220,27 @@ static int l4_disc(const struct spec *sp, const struct l4match *m) {
         const struct spec_list *l = rule_list(sp, &sp->rule[i]);
         if (l->srs_n) srs_list_l4_each(l, l4seen_add, &c);
     }
-    for (size_t k = 0; k < c.n; k++)
-        if (l4match_same(&c.v[k], m)) { free(c.v); return idx + 1 + (int)k; }
+    for (size_t k = 0; k < c.n; k++) {
+        int id = idx + 1 + (int)k;
+        if (out ? id == num : l4match_same(&c.v[k], m)) {
+            if (out) *out = c.v[k];
+            free(c.v);
+            return id;
+        }
+    }
     free(c.v);
+    if (out) return 0;
     /* Недостижимо: сужение приходит из спеки или её наборов. Возвращать здесь нуль значило бы
      * отдать имя без суффикса, то есть ровно то слияние наборов, от которого функция и
      * заведена, — поэтому число, которого ни у кого нет. */
     return idx + 1 + (int)c.n;
+}
+
+struct twin_check { struct l4match l4; int found; };
+
+static void check_twin(void *ctx, const struct l4match *m) {
+    struct twin_check *t = ctx;
+    if (l4match_same(&t->l4, m)) t->found = 1;
 }
 
 /* Имя набора совпало бы с именем двойника IPv6 другого набора. Двойник — «<имя>6»
@@ -240,14 +259,22 @@ static int twin_clash(const struct spec *sp, const char *out, int cd, int pd) {
     int num = pd ? pd : cd;
     if (num < 16 || num % 10 != 6) return 0;
     int sib = num / 10;
+    struct twin_check t = {0};
+    if (pd && !l4_lookup(sp, NULL, sib, &t.l4)) return 1;
     for (size_t i = 0; i < sp->rule_n; i++) {
         const struct spec_rule *r = &sp->rule[i];
         const struct spec_list *l = rule_list(sp, r);
         if (r->disabled || l->all || strcmp(rule_out(sp, r)->name, out) != 0) continue;
         size_t fn;
         const char (*f)[64] = rule_from(sp, r, &fn);
-        int rc = from_disc(sp, f, fn), rp = l4_disc(sp, &l->l4);
-        if (pd ? rc == cd && rp == sib : rc == sib && rp == 0) return 1;
+        int rc = from_disc(sp, f, fn);
+        if (!pd) {
+            if (rc == sib && l4match_empty(&l->l4)) return 1;
+        } else if (rc == cd) {
+            if (l4match_same(&t.l4, &l->l4)) return 1;
+            if (l->srs_n) srs_list_l4_each(l, check_twin, &t);
+            if (t.found) return 1;
+        }
     }
     return 0;
 }
@@ -296,7 +323,7 @@ void group_set_name(const struct spec *sp, char *dst, size_t n, const char *out,
     size_t sl = seg_suffix(ss, sizeof ss, seg);
     /* realip различает только доменные группы: у адресных резолвер не участвует. */
     int rip = realip && !strcmp(kind, "dom");
-    int pd = l4_disc(sp, l4);
+    int pd = l4_lookup(sp, l4, 0, NULL);
     /* Ветки без сужения оставлены КАК БЫЛИ, до последнего символа формата. От имени набора
      * зависит перенос счётчиков между применениями (см. counter_find в compile/generate.c), и
      * переименование стоило бы обнулённых объёмов у каждого канала на каждом установленном

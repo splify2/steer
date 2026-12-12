@@ -300,6 +300,20 @@ check "… последний порт на месте" yes "$(has "$M" '198.51.
 check "… все 300 ящиков" 300 "$(printf '%s' "$M" | grep -o '198.51.100.0/24 \. 17 \. ' | wc -l)"
 check "… без жалоб на пределы" "" "$(grep -E 'больше 64|не вошли' "$tmp/many.err")"
 
+python3 - "$tmp/twins.json" <<'PY'
+import json, sys
+rules = [{"ip_cidr": ["203.0.113.8/32"], "port": [8000+i]} for i in range(16)]
+rules[0]["ip_cidr"].append("2001:db8::8/128")
+json.dump(rules, open(sys.argv[1], "w"))
+PY
+python3 "$FIX/mksrs.py" "$tmp/twins.json" "$tmp/twins.srs"
+run twins env STEER_NFT_CONCAT=0 <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "a", "match": { "srs_file": "TMP/twins.srs" }, "out": "vpn" } ] }
+EOF
+check "IPv6 первого сужения .srs не совпадает с IPv4 шестнадцатого" 1 "$(grep -c 'set vpn_ip_c0_p16 {' "$tmp/twins.nft")"
+check "шестнадцатое сужение получило своё имя" yes "$(has "$(cat "$tmp/twins.nft")" 'set vpn_ip_c0_p16x {')"
+
 # Одна физическая строка — максимум один адрес, и только если она целая.
 printf '#%0510d192.0.3.88\n192.0.3.92\000хвост\n2001:db8::/ 64\nbad.example\n192.0.3.96 \t\r\n2001:db8::9 \r\n' 0 > "$tmp/lines.pfx"
 for mode in 0 1; do
