@@ -395,7 +395,9 @@ static int rule_same_action(const struct spec *sp, const struct spec_rule *a, co
 /* Вид записи клиента для проверки пересечения: 1 — MAC, 2 — один адрес IPv4, 3 — владелец сокета
  * (uid:N), 0 — прочее (подсеть, IPv6, устройство): про такое пересечение не решаем. */
 static int who_kind(const char *s) {
-    if (spec_is_mac(s)) return 1;
+    /* В v1 допускаются однозначные октеты MAC. Для такой записи сравнение
+     * строк не доказывает, что это разные устройства. */
+    if (spec_is_mac(s)) return strlen(s) == 17 ? 1 : 0;
     if (!strncmp(s, "uid:", 4)) return 3;
     if (strchr(s, '/') || strchr(s, ':')) return 0;
     struct in_addr a;
@@ -412,9 +414,16 @@ static int rule_who_overlap(const struct spec *sp, const struct spec_rule *a, co
     if (!k) return 1;
     for (size_t i = 0; i < wa->from_n; i++) if (who_kind(wa->from[i]) != k) return 1;
     for (size_t i = 0; i < wb->from_n; i++) if (who_kind(wb->from[i]) != k) return 1;
-    for (size_t i = 0; i < wa->from_n; i++)
-        for (size_t j = 0; j < wb->from_n; j++)
-            if (!strcasecmp(wa->from[i], wb->from[j])) return 1;
+    for (size_t i = 0; i < wa->from_n; i++) {
+        unsigned lo = 0, hi = 0;
+        if (k == 3 && from_uid_range(wa->from[i], &lo, &hi)) return 1;
+        for (size_t j = 0; j < wb->from_n; j++) {
+            if (k == 3) {
+                unsigned x, y;
+                if (from_uid_range(wb->from[j], &x, &y) || (lo <= y && x <= hi)) return 1;
+            } else if (!strcasecmp(wa->from[i], wb->from[j])) return 1;
+        }
+    }
     return 0;
 }
 

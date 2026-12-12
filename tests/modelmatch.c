@@ -706,6 +706,30 @@ static void t_set_name_twin(void) {
 /* Строка списка: годный адрес, имя или испорченный адрес (parse.c, «что такое строка списка»).
  * Компилятор берёт только годные (spec_line_family), резолвер не берёт ничего адресного по форме
  * (spec_line_is_addr) — испорченную строку не берёт никто, и в текст nft она не попадает. */
+static void t_overlap(void) {
+    /* A, B, A: последнее правило нельзя поднимать над B у общего клиента. */
+    char from[2][1][64] = { { "uid:10000-10010" }, { "uid:10010" } };
+    struct output out[] = { { .name = "A" }, { .name = "B" } };
+    struct spec_client clients[] = { { .from = from[0], .from_n = 1 }, { .from = from[1], .from_n = 1 } };
+    unsigned idx[] = {0, 1};
+    struct spec_rule rules[] = { { .clients = &idx[0], .clients_n = 1 },
+                                 { .clients = &idx[1], .clients_n = 1, .out = 1 },
+                                 { .clients = &idx[0], .clients_n = 1 } };
+    struct spec s = { .rule = rules, .rule_n = 3, .client = clients, .out = out };
+    int *seg = rule_segs(&s);
+    check("UID на границе диапазона — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[1][0], "uid:10011-10020");
+    seg = rule_segs(&s);
+    check("соседние диапазоны UID — одна группа A", 0, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[0][0], "a:b:c:d:e:f");
+    strcpy(from[1][0], "0A:0B:0C:0D:0E:0F");
+    seg = rule_segs(&s);
+    check("короткая и полная запись одного MAC v1 — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+}
+
 static void t_line_class(void) {
     static const struct { const char *s; int fam, shaped; } T[] = {
         { "1.1.1.1", 4, 1 }, { "8.8.8.0/24", 4, 1 }, { "0.0.0.0/0", 4, 1 }, { "10.0.0.5/32", 4, 1 },
@@ -795,6 +819,7 @@ int main(void) {
     t_rules();
     t_groups();
     t_set_name_twin();
+    t_overlap();
     t_v2();
     t_groups_v2();
     t_pick();
