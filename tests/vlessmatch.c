@@ -160,6 +160,7 @@ static int fd_count(void) {
 
 struct plan {
     const char *name;
+    size_t split_hello;
     int no_keyshare;      /* ServerHello без key_share — отказ ДО вывода ключей */
     int bad_finished;     /* испортить серверный Finished */
     int cert;             /* 0 — не присылать, 1 — мусорный Certificate, 2 — сжатый (0x19) */
@@ -700,9 +701,14 @@ static void *server_half(void *arg) {
 
     unsigned char rec[5 + 256];
     rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x03;
-    rec[3] = (unsigned char)(m >> 8); rec[4] = (unsigned char)m;
-    memcpy(rec + 5, sh, m);
-    if (wr_all(s->fd, rec, 5 + m)) return NULL;
+    for (size_t off = 0; off < m; ) {
+        size_t part = !off && pl->split_hello ? pl->split_hello : m - off;
+        if (part > m - off) return NULL;
+        rec[3] = (unsigned char)(part >> 8); rec[4] = (unsigned char)part;
+        memcpy(rec + 5, sh + off, part);
+        if (wr_all(s->fd, rec, 5 + part)) return NULL;
+        off += part;
+    }
 
     if (sc_hash_init(&s->tr, SC_SHA256) != 0) return NULL;
     sc_hash_update(&s->tr, ch, ch_n);
@@ -1246,6 +1252,13 @@ int main(void) {
         }
 
         /* Valid record keys and signed transcript: failures must be parser decisions. */
+        for (size_t cut = 2; cut <= 90; cut += 44) {
+            struct plan split = {.chain = LEAF_OK, .split_hello = cut};
+            struct vless_node w;
+            node_tls(&w, "tcp");
+            check("TLS: ServerHello в двух записях, подпись и Finished сошлись", 0,
+                  run_case(&split, &w, NULL, 0, NULL));
+        }
         for (int fault = 1; fault <= 16; fault++) {
             struct plan malformed = {.name="strict TLS phase/EE", .chain=LEAF_OK,
                 .phase_fault=fault, .alpn=fault == 12 ? "h2xjunk" : fault == 13 ? "ftp" : "h2"};

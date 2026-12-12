@@ -13,7 +13,7 @@ static int offer_has_u16(const unsigned char *p, size_t n, unsigned value) {
     for (size_t i = 0; i + 1 < n; i += 2) if (offer_u16(p + i) == value) return 1;
     return 0;
 }
-static int offer_has_alpn(const struct tls13_offered *o, const unsigned char *p, size_t n) {
+static inline int offer_has_alpn(const struct tls13_offered *o, const unsigned char *p, size_t n) {
     size_t at = 0;
     while (at < o->alpn_n) {
         size_t length = o->alpn[at++];
@@ -76,7 +76,7 @@ static int parse_client_offer(const unsigned char *p, size_t n, struct tls13_off
     if (!version13 || !o.shares_n || !o.signatures_n) return TLS13_EBADREC;
     *out = o; return 0;
 }
-static int match_server_offer(const struct tls13_offered *o, const unsigned char *p, size_t n) {
+static inline int match_server_offer(const struct tls13_offered *o, const unsigned char *p, size_t n) {
     /* ServerHello structural bounds have already been checked. */
     size_t sid = p[38], at = 39 + sid;
     if (sid != o->session_n || memcmp(p + 39, o->session, sid) ||

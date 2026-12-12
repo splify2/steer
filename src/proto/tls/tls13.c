@@ -808,11 +808,23 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
     unsigned char type;
     size_t n;
 
-    /* ServerHello. */
-    int rc = read_record_fd(fd, &type, rec, sizeof(rec), &n);
-    if (rc) return rc;
-    if (type == 0x15) return TLS13_ECLOSED; /* явный alert до ServerHello */
-    if (type != 0x16 || n < 44 || rec[0] != 0x02) return TLS13_EBADREC;
+    /* ServerHello может быть разбит даже посреди четырёхбайтного заголовка.
+     * После первого фрагмента таймаут уже относится к начатому рукопожатию. */
+    int rc;
+    n = 0;
+    for (unsigned i = 0; ; i++) {
+        if (i == 64) return TLS13_ETOOBIG;
+        size_t part;
+        rc = read_record_fd(fd, &type, rec + n, sizeof(rec) - n, &part);
+        if (rc) return n && rc == TLS13_ETIMEOUT ? TLS13_EHS_TIMEOUT : rc;
+        if (type == 0x15 && !n) return TLS13_ECLOSED;
+        if (type != 0x16 || !part || rec[0] != 2) return TLS13_EBADREC;
+        n += part;
+        if (n < 4) continue;
+        size_t body = ((size_t)rec[1] << 16) | offer_u16(rec + 2);
+        if (body > sizeof(rec) - 4) return TLS13_ETOOBIG;
+        if (n >= body + 4) break;  /* точную длину сверит validate_server_hello */
+    }
     if (tr_add(t, rec, n)) return TLS13_ECRYPTO;
 
     struct hs_negotiated negotiated = {0};
