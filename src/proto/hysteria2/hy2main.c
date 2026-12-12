@@ -299,9 +299,12 @@ static void state_write(void) {
             (unsigned long long)(s.rtt_us / 1000), s.flows);
     jsonw_str(f, s.up ? "" : s.err);
     fputc('}', f);
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) || failed || !buf) { free(buf); return; }
     if (!g_state_last || strcmp(g_state_last, buf) != 0) {
-        pk_status_write(pk_out(), buf);
+        /* После отказа записи повторяем попытку на следующем опросе,
+         * даже если за эти три секунды ничего не изменилось. */
+        if (pk_status_write(pk_out(), buf)) { free(buf); return; }
         free(g_state_last);
         g_state_last = buf;
     } else free(buf);
@@ -726,6 +729,10 @@ static void h2_ready(void *arg, const char *dev) {
 }
 
 #ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_state(const struct hy2_node *node) {
+    g_cur = node;
+    state_write();
+}
 void hy2_test_underlay(int silence) {
     struct pk_out o = {0};
     g_t.pool.silence_s = silence;

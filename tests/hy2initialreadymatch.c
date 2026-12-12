@@ -18,9 +18,21 @@ void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int
 void hy2_test_ready(const struct hy2_node *, const int *, const char *);
 
 void hy2c_refresh_addr(void) { abort(); }
-void hy2c_status(struct hy2c_status *s) { (void)s; abort(); }
-const struct pk_out *pk_out(void) { abort(); }
-int pk_status_write(const struct pk_out *o, const char *json) { (void)o; (void)json; abort(); }
+void hy2_test_state(const struct hy2_node *node);
+static int writing, calls, fail_write, fail_close;
+void hy2c_status(struct hy2c_status *s) { assert(writing); memset(s,0,sizeof *s); }
+const struct pk_out *pk_out(void) { assert(writing); return NULL; }
+int pk_status_write(const struct pk_out *o, const char *json) {
+    (void)o;
+    assert(writing && json && strstr(json,"\"flows\":0"));
+    calls++;
+    return fail_write ? -1 : 0;
+}
+int __real_fclose(FILE *f);
+int __wrap_fclose(FILE *f) {
+    int rc = __real_fclose(f);
+    return fail_close ? EOF : rc;
+}
 static int detached;
 int __wrap_pthread_detach(pthread_t t) { (void)t; detached++; return 0; }
 
@@ -149,6 +161,21 @@ void hy2c_set_mark(uint32_t mark, int required) { (void)mark; (void)required; }
 void hy2c_set_idle(int silence) { probe_idle = silence; }
 
 int main(void) {
+    writing = 1;
+    fail_close = 1;
+    hy2_test_state(&node);
+    int partial = calls;
+    fail_close = 0;
+    calls = 0;
+    struct hy2_node other = {.name="second"};
+    fail_write = 1;
+    hy2_test_state(&other);
+    fail_write = 0;
+    hy2_test_state(&other);
+    hy2_test_state(&other);
+    fprintf(stderr,"статус: после ошибки потока %d, с повтором записи %d\n",partial,calls);
+    assert(!partial && calls == 2);
+    writing = 0;
     hy2_test_underlay(12);
     assert(probe_idle == 12);
     hy2_test_underlay(-1);
