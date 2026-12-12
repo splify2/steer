@@ -78,6 +78,50 @@ static void check_str(const char *what, const char *want, const char *got) {
     if (!ok) { fails++; printf("     хочу: %s\n     есть: %s\n", want, got); }
 }
 
+/* На первой сборке с .srs нечем расширить массив раскладок. Соседнее
+ * правило из обычного списка не зависит от него. */
+static int fail_plans;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t n) {
+    if (fail_plans && !ptr &&
+        (n == 2 * sizeof(struct srs_plan) || n == 2 * sizeof(int) ||
+         n == 2 * sizeof(struct srs_plan *))) {
+        fail_plans++;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_realloc(ptr, n);
+}
+
+static void check_plan_oom(void) {
+    char path[] = "/tmp/dnsmatch-plan.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) exit(2);
+    FILE *f = fdopen(fd, "w");
+    if (!f) exit(2);
+    fputs("{\"schema\":1,\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
+          "\"channels\":[{\"name\":\"n\",\"match\":{\"srs_file\":\"tests/srs/dnsmixed.srs\"},\"out\":\"vl\"},"
+          "{\"name\":\"m\",\"match\":{\"domains_file\":\"tests/srs/dnsmixed.json\"},\"out\":\"vl\"}]}\n", f);
+    fclose(f);
+    static struct spec cfg;
+    struct err e = {0};
+    int rc = load_spec(path, &cfg, &e);
+    unlink(path);
+    if (rc < 0) err_die(&e);
+    srs_concat_override = 1;
+    fail_plans = 1;
+    dch_build(&cfg);
+    int hit = fail_plans > 1;
+    fail_plans = 0;
+    check("srs: при отказе памяти обычный список сохранён", 1,
+          hit && g_dch_n == 1 && !strcmp(g_dch[0].chan, "m"));
+    dch_build(&cfg);
+    check("srs: повтор после отказа собирает оба канала", 2, (int)g_dch_n);
+    srs_concat_override = -1;
+    static const struct spec empty;
+    dch_build(&empty);
+}
+
 /* EOF посреди таблицы, затем adoption. Только анонимные трубы и epoll, без запуска DNS. */
 static void check_table_adoption(void) {
     static const char good[] = "1\nlast_good|out|0|4|old\n";
@@ -241,6 +285,7 @@ static int pool_live_stub(uint8_t *bits) {
 }
 
 int main(void) {
+    check_plan_oom();
     check_table_adoption();
     check_table_rules_transaction();
     check_table_oom_upstream_transaction();
