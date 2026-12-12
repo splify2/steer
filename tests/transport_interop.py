@@ -80,7 +80,9 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         elif a.network == "grpc" and a.xray:
             stream["grpcSettings"] = {"serviceName": "lab/1", "multiMode": True}
         elif a.network == "xhttp":
-            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding, **pad)
+            # Заголовок VLESS и эхо должны пройти несколькими POST у packet-up.
+            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes=a.xhttp_padding,
+                                           scMaxEachPostBytes=24, **pad)
     mask = None
     mask_process = None
     public_key = None
@@ -166,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                     else:
                         client = {"method": a.network, "security": stream["security"]}
                         if public_key:
-                            client["realitySettings"] = {"password": public_key, "shortId": "abcd",
+                            client["realitySettings"] = {"password": public_key, "publicKey": "x"*64, "shortId": "abcd",
                                                          "serverName": "localhost", "fingerprint": "HelloFirefox_148"}
                         else:
                             client["tlsSettings"] = {"serverName": "localhost", "fingerprint": "HelloSafari_26_3",
@@ -181,14 +183,20 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                                           "headers": {"X-Lab": "ready", "User-Agent": "firefox"}}}
                         ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
                               "encryption": "none"}, "streamSettings": client}
-                    env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
+                        if a.network == "grpc":
+                            ob["settings"] = {"vnext": [None, {"address": "test.example", "port": port,
+                                              "users": [None, {"id": user, "encryption": "none"}]}]}
+                    # Другой протокол до VLESS. Поле address у него имеет свой формат.
+                    other = {"protocol": "wireguard", "settings": {"address": ["192.0.2.1/32"]}}
+                    env["STEER_TEST_SUB"] = json.dumps({"outbounds": [None, other, ob]})
                     if mode == "packet-up":
                         padding_yaml = (f"x-padding-obfs-mode: true, x-padding-placement: {a.padding_place}, "
                                         "x-padding-method: tokenish, x-padding-key: lab, x-padding-header: X-Lab-Pad, "
                                         if pad else "")
                         env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
                             ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
-                            "xhttp-opts: {" + padding_yaml + "path: '/lab?key=1', host: front.example, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
+                            "xhttp-opts: {" + padding_yaml + "path: '/lab?key=1', host: front.example, "
+                            "sc-max-each-post-bytes: 24, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
                     if mode == "stream-one":
                         extra = quote_plus(json.dumps({**pad, "noGRPCHeader": True, "headers": {"X-Lab": "ready"}}))
                         link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
