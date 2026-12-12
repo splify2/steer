@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "err.h"
+#include "utf8text.h"
 
 /* Прежний немедленный отказ — оставлен для точек входа. Печатает ровно то же, что печатал
  * всегда: "steer: " + fmt%a + "\n" в stderr, потом exit(2). */
@@ -33,30 +34,48 @@ int err_set(struct err *e, const char *fmt, const char *a) {
     return -1;
 }
 
-void err_args_add(char *args, size_t cap, const char *name, const char *val) {
-    char v[256];
-    size_t n = strlen(val ? val : "");
-    if (n > 240) {
-        n = 240;
-        while (n && ((unsigned char)val[n] & 0xC0) == 0x80) n--;   /* не посреди символа UTF-8 */
+/* Буфер назначения — не менее 6 байт на каждый входной и ещё один на NUL.
+ * В сообщении после snprintf может остаться часть символа, в имени файла —
+ * произвольный байт. В обоих случаях JSON должен остаться текстом UTF-8. */
+static void err_escape(char *dst, const char *src) {
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p) {
+        if (*p >= 0x80) {
+            size_t n = utf8_multibyte(p);
+            if (n) { memcpy(dst, p, n); dst += n; p += n; }
+            else { memcpy(dst, "\xef\xbf\xbd", 3); dst += 3; p++; }
+        } else {
+            unsigned char c = *p++;
+            if (c < 0x20) { snprintf(dst, 7, "\\u%04x", c); dst += 6; }
+            else {
+                if (c == '"' || c == '\\') *dst++ = '\\';
+                *dst++ = (char)c;
+            }
+        }
     }
-    memcpy(v, val ? val : "", n);
+    *dst = 0;
+}
+
+static void args_add_n(char *args, size_t cap, const char *name, const char *val, int precision) {
+    char v[241];
+    size_t n = 0;
+    while (n < 240 && (precision < 0 || n < (size_t)precision) && val[n]) n++;
+    if (n == 240 && (precision < 0 || precision > 240))
+        while (n && ((unsigned char)val[n] & 0xC0) == 0x80) n--;
+    memcpy(v, val, n);
     v[n] = 0;
-    char esc[6 * 256 + 8];
-    size_t o = 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)v[i];
-        if (c == '"' || c == '\\') { esc[o++] = '\\'; esc[o++] = (char)c; }
-        else if (c < 0x20) o += (size_t)snprintf(esc + o, 8, "\\u%04x", c);
-        else esc[o++] = (char)c;
-    }
-    esc[o] = 0;
+    char esc[6 * 240 + 1];
+    err_escape(esc, v);
     size_t len = strlen(args);
     char item[6 * 256 + 64];
     int w = snprintf(item, sizeof(item), "\"%s\":\"%s\"}", name, esc);
-    if (w < 0 || len + (size_t)w + 2 > cap) return;
+    if (w < 0 || (size_t)w >= sizeof(item) || len + (size_t)w + 2 > cap) return;
     if (len == 0) { args[0] = '{'; memcpy(args + 1, item, (size_t)w + 1); }
     else { args[len - 1] = ','; memcpy(args + len, item, (size_t)w + 1); }
+}
+
+void err_args_add(char *args, size_t cap, const char *name, const char *val) {
+    args_add_n(args, cap, name, val ? val : "", -1);
 }
 
 int err_setc(struct err *e, const char *code, const char *fmt, const char *a) {
@@ -78,24 +97,48 @@ int err_vsetc(struct err *e, const char *code, const char *fmt, va_list ap) {
         if (*p != '%') continue;
         p++;
         if (*p == '%') continue;
-        int star = 0;
-        while (*p && strchr("-+ #0123456789.*", *p)) { if (*p == '*') star = 1; p++; }
-        if (star) (void)va_arg(ap, int);
-        int lng = 0;
-        while (*p == 'l' || *p == 'z' || *p == 'h') { lng++; p++; }
+        while (*p && strchr("-+ #0", *p)) p++;
+        if (*p == '*') { (void)va_arg(ap, int); p++; }
+        else p += strspn(p, "0123456789");
+        int precision = -1;
+        if (*p == '.') {
+            p++;
+            if (*p == '*') { precision = va_arg(ap, int); p++; }
+            else {
+                precision = 0;
+                while (*p >= '0' && *p <= '9') {
+                    if (precision <= 240) precision = 10 * precision + *p - '0';
+                    p++;
+                }
+            }
+        }
+        char mod = 0;
+        if (*p == 'l' || *p == 'z' || *p == 'h') {
+            mod = *p++;
+            if (mod == 'l' && *p == 'l') { mod = 'L'; p++; }
+            else if (mod == 'h' && *p == 'h') p++;
+        }
         char name[16], val[64];
         const char *sv = val;
         switch (*p) {
-        case 's': sv = va_arg(ap, const char *); if (!sv) sv = "(null)"; break;
+        case 's':
+            if (mod) return -1;
+            sv = va_arg(ap, const char *);
+            if (!sv) sv = "(null)";
+            break;
         case 'd': case 'i':
-            snprintf(val, sizeof(val), "%lld", lng ? (long long)va_arg(ap, long) : (long long)va_arg(ap, int)); break;
+            snprintf(val, sizeof(val), "%lld", mod == 'L' ? va_arg(ap, long long) :
+                     mod == 'l' ? (long long)va_arg(ap, long) :
+                     mod == 'z' ? (long long)va_arg(ap, ptrdiff_t) : (long long)va_arg(ap, int)); break;
         case 'u': case 'x': case 'o':
-            snprintf(val, sizeof(val), "%llu", lng ? (unsigned long long)va_arg(ap, unsigned long) : (unsigned long long)va_arg(ap, unsigned)); break;
+            snprintf(val, sizeof(val), "%llu", mod == 'L' ? va_arg(ap, unsigned long long) :
+                     mod == 'l' ? (unsigned long long)va_arg(ap, unsigned long) :
+                     mod == 'z' ? (unsigned long long)va_arg(ap, size_t) : (unsigned long long)va_arg(ap, unsigned)); break;
         case 'c': snprintf(val, sizeof(val), "%c", va_arg(ap, int)); break;
         default: return -1;   /* спецификатор, которого здесь нет, — код остаётся, подстановки пропущены */
         }
         snprintf(name, sizeof(name), "%d", ++idx);
-        err_args_add(e->args, sizeof(e->args), name, sv);
+        args_add_n(e->args, sizeof(e->args), name, sv, *p == 's' ? precision : -1);
         if (!*p) break;
     }
     return -1;
@@ -111,14 +154,7 @@ int err_setf(struct err *e, const char *code, const char *fmt, ...) {
 
 int err_json(const struct err *e, char *buf, size_t cap) {
     char m[6 * 1024 + 8];
-    size_t o = 0;
-    for (const char *p = e->msg; *p && o < sizeof(m) - 8; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') { m[o++] = '\\'; m[o++] = (char)c; }
-        else if (c < 0x20) o += (size_t)snprintf(m + o, 8, "\\u%04x", c);
-        else m[o++] = (char)c;
-    }
-    m[o] = 0;
+    err_escape(m, e->msg);
     int w = snprintf(buf, cap, "{\"ok\":false,\"error\":\"%s\"", m);
     if (w < 0 || (size_t)w >= cap) return -1;
     if (e->code[0]) w += snprintf(buf + w, cap - (size_t)w, ",\"code\":\"%s\",\"args\":%s", e->code, e->args[0] ? e->args : "{}");
