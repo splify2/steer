@@ -14,6 +14,13 @@ static const struct event *events;
 static int ms, start, part, opens, closes, live;
 static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
 static int vision, transport_error, fail_after;
+static int parses;
+
+int __real_vless_uuid_parse(const char *, unsigned char [16]);
+int __wrap_vless_uuid_parse(const char *s, unsigned char uuid[16]) {
+    parses++;
+    return __real_vless_uuid_parse(s, uuid);
+}
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
     assert(clk == CLOCK_MONOTONIC);
@@ -48,6 +55,7 @@ int transport_open(struct transport *t, const struct tr_node *node, int timeout)
     if (transport_error && fail_after-- == 0) return transport_error;
     live = 1;
     opens++;
+    parses = 0;
     part = 0;
     t->link.fd = 42;
     return 0;
@@ -55,6 +63,22 @@ int transport_open(struct transport *t, const struct tr_node *node, int timeout)
 int transport_write(struct transport *t, const unsigned char *b, size_t len) {
     (void)t;
     assert(live && len > 26 && b[0] == 0);
+    /* Один разбор UUID, одна запись. Заголовок остаётся снаружи Vision. */
+    assert(parses == 1);
+    assert((b[17] != 0) == vision);
+    size_t off = 26u + b[17];
+    assert(off < len && b[off - 8] == 1);
+    size_t http_n = len - off;
+    if (b[17]) {
+        assert(http_n > 21 && !memcmp(b + off, b + 1, 16) && b[off + 16] == 1);
+        http_n = 256u * b[off + 17] + b[off + 18];
+        size_t pad = 256u * b[off + 19] + b[off + 20];
+        off += 21;
+        assert(off + http_n + pad == len);
+    }
+    static const char get[] = "GET / HTTP/1.1\r\nHost: ";
+    assert(http_n >= sizeof get && !memcmp(b + off, get, sizeof get - 1));
+    assert(!memcmp(b + off + http_n - 4, "\r\n\r\n", 4));
     start = ms;
     return 0;
 }
@@ -120,6 +144,7 @@ int main(void) {
     const struct event padding_only[] = {{73, 25}, {400, -1}};
     fail |= run("Vision padding then payload", padded, 0, 1, 870);
     fail |= run("Vision padding only", padding_only, TR_ECLOSED, 2, 800);
+    vision = 0;
     char why[160];
     struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
     const struct event silent[] = {{2000, -1}};
