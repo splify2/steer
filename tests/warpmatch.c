@@ -300,6 +300,14 @@ static void t_conf(void) {
     check_s("  значение", "162.159.192.1:2408", ep);
     struct stat st;
     check("файл — 0600", 0600, stat(path, &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+    char tmp[sizeof path + 4];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!link(path, tmp)) {
+        check("права старого временного файла", 0, chmod(tmp, 0644));
+        check("повторная запись", 0, wb_conf_write(path, &c));
+        check("новый ключ сохраняется с 0600", 0600, stat(path, &st) ? -1 : (long)(st.st_mode & 0777));
+        unlink(tmp);
+    } else check("создание временного файла", 0, -1);
     unlink(path);
 }
 
