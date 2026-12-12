@@ -409,6 +409,12 @@ static void test_errors(void) {
     refuse_has("синтаксис: место — начало конструкции, а не где заметили", "x: 1\na:\n  b: 1\n c: 2\n",
                "t.yaml:1:1:", "замечено в строке 4");
     refuse_has("табуляция в отступе названа", "a:\n\tb: 1\n", "t.yaml:2:", "табуляция");
+    refuse_has("табуляция после кириллицы", "ключ:\n\tb: 1\n", "t.yaml:2:1:", "табуляция");
+    static const char utf16[] = "\xff\xfe" "a\0:\0\n\0\t\0b\0:\0 \0" "1\0\n\0";
+    struct err tab = {0};
+    struct ydoc *bad = ydoc_parse_buf(utf16, sizeof(utf16) - 1, "t.yaml", &tab);
+    check_str("табуляция в UTF-16", "yaml.tab", tab.code);
+    ydoc_free(bad);
     refuse_eq("повторный ключ: второе вхождение, строка первого",
               "a: 1\nb: 2\na: 3\n", "t.yaml:3:1: ключ \"a\" повторяется (первый раз — строка 1)");
     refuse_eq("повторный ключ в JSON",
