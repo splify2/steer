@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import socket
+import select
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,26 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
     spy.write_text('#!/bin/sh\necho invoked >> "$SPY_CALLS"\nexit 42\n')
     spy.chmod(0o755)
     env = dict(os.environ, STEER_SOCKET=str(sock), STEER_ENGINE=str(spy), SPY_CALLS=str(calls))
-    def invoke(cmd):
+    split = threading.Event()
+    first = b'{"cmd":"subscribe","co'
+    last = b'de":0}\n'
+    event = b'{"event":"plugin","error":"x"}\n'
+    def invoke(cmd, mode=None):
+        if cmd == 'subscribe':
+            if mode == 'full':
+                with open('/dev/full', 'wb') as sink:
+                    return subprocess.run([client, cmd, '--spec', str(spec), '--state-dir', str(state)],
+                                          env=env, stdout=sink, timeout=5)
+            with subprocess.Popen([client, cmd, '--spec', str(spec), '--state-dir', str(state)],
+                                  env=dict(env, STEER_TEST_SHUT_WR="1") if mode == "closed" else env,
+                                  stdout=subprocess.PIPE) as proc:
+                if mode == 'split':
+                    # Продолжение придёт, когда клиент уже прочитал и вывел начало.
+                    assert select.select([proc.stdout], [], [], 5)[0]
+                    assert proc.stdout.read(len(first)) == first
+                    split.set()
+                out, _ = proc.communicate(timeout=5)
+                return subprocess.CompletedProcess(proc.args, proc.returncode, out)
         return subprocess.run([client, cmd, '--spec', str(spec), '--state-dir', str(state)],
                               env=env, capture_output=True, timeout=30)
     def run(mode, command='apply'):
@@ -53,7 +73,13 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
                                 body += part
                             assert len(body) == n
                         seen.append(line)
-                        if mode == 'invalid': conn.sendall(b'{"code":0,}\n')
+                        if mode == 'split':
+                            conn.sendall(first)
+                            assert split.wait(6)
+                            conn.sendall(last)
+                        elif mode == 'joined': conn.sendall(first + last + event)
+                        elif mode == 'full': conn.sendall(first + last)
+                        elif mode == 'invalid': conn.sendall(b'{"code":0,}\n')
                         elif mode == 'overflow': conn.sendall(b'{"code":4294967296}\n')
                         elif mode == 'fraction': conn.sendall(b'{"code":0.5}\n')
                         elif mode == 'duplicate': conn.sendall(b'{"stdout":"first","stdout":"broken\\u12"}\n')
@@ -64,10 +90,17 @@ with tempfile.TemporaryDirectory(prefix='steer-cli-') as tmp:
             except (BrokenPipeError, ConnectionResetError):
                 pass
         thread = threading.Thread(target=serve, daemon=True); thread.start()
-        result = invoke(command)
+        result = invoke(command, mode)
         thread.join(3); server.close(); sock.unlink(missing_ok=True)
         assert not thread.is_alive(), mode
         return result, len(seen), calls.exists()
+    failures = []
+    for mode, output, code in [('split', last, 0), ('joined', first + last + event, 0),
+                               ('full', None, 1), ('closed', b'', 3)]:
+        r, n, fallback = run(mode, 'subscribe')
+        if r.returncode != code or n != 1 or fallback or r.stdout != output:
+            failures.append((mode, r.returncode, r.stdout))
+    assert not failures, failures
     r = invoke('apply'); assert r.returncode == 42 and calls.exists(), ('offline', r)
     for mode in ('drop', 'invalid', 'overflow', 'fraction', 'duplicate', 'nocode', 'partial'):
         r, n, fallback = run(mode)

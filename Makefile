@@ -73,9 +73,9 @@ ctlcall-parse-asan:
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -O1 -fsanitize=address -fno-omit-frame-pointer -Wl,--wrap=malloc,--wrap=realloc,--wrap=strndup -o $(BUILD)/ctlcall-parse-asan tests/ctlcall-parse-test.c src/lib/ctlcall.c $(PLATFORM_SRC)
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(BUILD)/ctlcall-parse-asan
-$(BUILD)/client-delivery-steer: $(CLIENT_SRC) src/lib/ctlcall.h src/platform/platform.h
+$(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctlcall.h src/platform/platform.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
+	$(CC) $(CFLAGS) -Wl,--wrap=connect -o $@ tests/client-connect.c $(CLIENT_SRC)
 
 # Серверная половина обфускации (VPS, server/install.sh и архив steer-obfs-<версия>-<арх>.tar.gz в build.sh):
 # программа плагина obfs из тех же исходников (PROFILE_plug_obfs) — её команда obfs-server. Ядро (steerd)
