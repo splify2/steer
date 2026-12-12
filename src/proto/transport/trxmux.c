@@ -58,7 +58,7 @@ struct conn {
 struct session {
     struct session *next;
     struct xm_result *result;
-    int fd, idx, error, opened, eof, ended, timeout;
+    int fd, idx, error, opened, eof, ended, timeout, fin_pending;
     int64_t deadline, next_post;
     struct xh_request_state x, *download;
     struct xh_config cfg, down_cfg;
@@ -497,6 +497,14 @@ static long room(struct session *s, int64_t now) {
     return c->ctl.send_win_conn;
 }
 
+static int finish_upload(struct session *s) {
+    s->eof = 1;
+    if (s->x.mode == XH_PACKET_UP) return 0;
+    int rc = h2_end_stream(&s->writer->h);
+    if (rc) s->up->failure = rc;
+    return rc;
+}
+
 static int upload(struct session *s, int64_t now) {
     int packet = s->x.mode == XH_PACKET_UP;
     if (packet) {
@@ -505,7 +513,18 @@ static int upload(struct session *s, int64_t now) {
     }
     struct conn *c = s->up;
     long cap = room(s, now);
-    if (cap <= 0) return 0;
+    if (cap <= 0) {
+        if (packet || !s->writer || s->eof) return 0;
+        /* Пустой END_STREAM не расходует окно. Если перед FIN ещё есть
+         * данные, до следующего чтения не слушаем постоянно готовый RDHUP. */
+        unsigned char byte;
+        ssize_t n;
+        do n = recv(s->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); while (n < 0 && errno == EINTR);
+        if (!n) return finish_upload(s);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return TR_EIO;
+        s->fin_pending = n > 0;
+        return 0;
+    }
     unsigned char buf[65535];
     if (cap > (long)sizeof buf) cap = sizeof buf;
     int body = packet && sl_xh_layout_of(s->x.node.headers) != SL_XH_HEADER;
@@ -520,11 +539,9 @@ static int upload(struct session *s, int64_t now) {
     if (body && !cap) cap = 1;
     size_t n;
     int rc = tr_sock_read(s->fd, buf, (size_t)cap, &n);
-    if (rc == TR_ECLOSED) {
-        s->eof = 1;
-        return packet ? 0 : h2_end_stream(&s->writer->h);
-    }
+    if (rc == TR_ECLOSED) return finish_upload(s);
     if (rc || !n) return rc;
+    s->fin_pending = 0;
     if (!packet) {
         rc = h2_write(&s->writer->h, buf, n);
         c->ctl.send_win_conn = s->writer->h.send_win_conn;
@@ -655,6 +672,8 @@ static void *owner(void *arg) {
             s->idx = i;
             short events = outq_pending(&s->out) ? POLLOUT : 0;
             if (!s->error && room(s, now) > 0) events |= POLLIN;
+            else if (s->writer && !s->eof && !s->fin_pending && !s->error && !s->ended)
+                events |= POLLRDHUP;
             pf[i++] = (struct pollfd){.fd = s->fd, .events = events};
         }
         int64_t ms = until - now_ms();
@@ -688,7 +707,8 @@ static void *owner(void *arg) {
                 for (struct request *r = s->down->requests; r; r = r->next)
                     if (r->s == s && credit_stream(s->down, r)) s->error = H2_EIO;
             }
-            if ((re & POLLIN) && !s->error && (!s->up->failure || s->x.mode == XH_PACKET_UP)) s->error = upload(s, now);
+            if ((re & (POLLIN | POLLRDHUP)) && !s->error &&
+                (!s->up->failure || s->x.mode == XH_PACKET_UP)) s->error = upload(s, now);
         }
     }
 }

@@ -338,6 +338,26 @@ def packet_return():
         assert not a.recv(1), "связь осталась занята после GOAWAY и закрытия сеанса"
 
 
+def finish_full_window():
+    with Lab() as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        lab.cmd("o 1")
+        request(a, 3)
+        a.sendall(frame(4, 0, struct.pack("!HI", 4, 0)))
+        take(a, 4, 0)
+        # В потоке 1 нет данных, в потоке 3 перед FIN ждут два байта.
+        lab.cmd("w 1 2")
+        lab.cmd("f 1")
+        lab.cmd("f 0")
+        assert take(a, 0, 1) == (1, b"")
+        quiet(a)
+        a.sendall(frame(8, 3, struct.pack("!I", 2)))
+        assert take(a, 0, 3) == (0, b"bb")
+        assert take(a, 0, 3) == (1, b"")
+
+
 def zero_window():
     with Lab("packet-up", interval=5) as lab:
         lab.cmd("o 0")
@@ -420,6 +440,7 @@ tests = {"настройки параллельных установщиков":
          "повторное открытие без буферов TLS": low_memory,
          "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
          "возврат на связь GET": packet_return,
+         "конец записи при нулевом окне": finish_full_window,
          "нулевое окно POST": zero_window, "медленный читатель": backpressure,
          "предел потоков сервера и повторное использование": peer_limit}
 failed = 0
