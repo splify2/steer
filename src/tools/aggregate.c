@@ -82,7 +82,7 @@ static int parse_addr(const char *s, const char *end, uint32_t *out) {
         v = (v << 8) | o;
         octets++;
         if (s == end) break;
-        if (*s != '.') return -1;
+        if (*s != '.' || s + 1 == end) return -1;
         s++;
     }
     if (octets != 4) return -1;
@@ -511,15 +511,36 @@ static int v6_excluded(const struct v6r *r) {
 static void read_file(const char *path, struct list *l, unsigned long *bad, struct v6list *v6) {
     FILE *f = strcmp(path, "-") ? fopen(path, "r") : stdin;
     if (!f) { fprintf(stderr, "steer aggregate: %s: %s\n", path, strerror(errno)); exit(2); }
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
+    /* Нужна только первая колонка. Хвост длинного комментария не должен
+     * стать ещё одним адресом, а длина строки — определять расход памяти. */
+    for (;;) {
+        char line[256];
+        size_t n = 0;
+        int c;
+        do c = getc_unlocked(f); while (c == ' ' || c == '\t');
+        if (c == EOF) break;
+        while (c != EOF && c != '\n' && c != '\r' && c != ' ' && c != '\t') {
+            if (n < sizeof(line)) line[n++] = (char)c;
+            c = getc_unlocked(f);
+        }
+        while (c != EOF && c != '\n') c = getc_unlocked(f);
+        if (n == sizeof(line) || memchr(line, 0, n)) {
+            if (bad) (*bad)++;
+            continue;
+        }
+        line[n] = 0;
         uint32_t lo, hi;
         struct v6r r;
         if (parse_line(line, &lo, &hi) == 0) list_push(l, lo, hi);
-        else if (v6 && parse_v6(line + strspn(line, " \t"), &r) == 0) v6_push(v6, line, &r);
+        else if (v6 && parse_v6(line, &r) == 0) v6_push(v6, line, &r);
         else if (bad) (*bad)++;
     }
-    if (f != stdin) fclose(f);
+    int error = ferror(f) ? (errno ? errno : EIO) : 0;
+    if (f != stdin && fclose(f) && !error) error = errno;
+    if (error) {
+        fprintf(stderr, "steer fit: %s не прочитан до конца: %s\n", path, strerror(error));
+        exit(2);
+    }
 }
 
 /* Флаги фиттера печатает он сам, а не таблица в src/cli/cli.c: у fit свой разбор
@@ -544,8 +565,9 @@ void aggregate_usage_flags(FILE *out) {
  * роутера, о чём никто не узнает. Контракт обещает отказ на не-числе — вот он. */
 static unsigned long num_arg(const char *flag, const char *s) {
     char *end;
+    errno = 0;
     unsigned long v = strtoul(s, &end, 10);
-    if (!*s || *end) {
+    if (end == s || *end || errno == ERANGE || s[strspn(s, " \t\r\n\v\f")] == '-') {
         fprintf(stderr, "steer: fit: %s: нужно целое число, а не «%s»\n", flag, s);
         exit(2);
     }
@@ -618,7 +640,7 @@ int aggregate_main(int argc, char **argv) {
         const char *p = levels;
         while (*p && l.n > budget) {
             char *endp = NULL;
-            unsigned lvl = (unsigned)strtoul(p, &endp, 10);
+            unsigned long lvl = strtoul(p, &endp, 10);
             if (endp == p) break;
             p = endp;
             /* Optional per-level threshold, "24:2". A wider network MUST demand more
