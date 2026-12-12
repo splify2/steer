@@ -9,7 +9,7 @@ obj="$host/obj/plug-xsteer/src_proto_xsteer"
 export STEER_XNODE_PACKET="$host/xsnodepacket"
 # Используем объекты установленного плагина с тем же API net1.
 cc -Wall -Wextra -Werror -Wl,--gc-sections $(make -s print-inc) tests/xsnodepacket.c \
-    "${obj}_xspath.c.o" "${obj}_xsquic.c.o" "${obj}_xschannel.c.o" "${obj}_xscert.c.o" "${obj}_xsprovider.c.o" \
+    "${obj}_xsservice.c.o" "${obj}_xslink.c.o" "${obj}_xspath.c.o" "${obj}_xsquic.c.o" "${obj}_xschannel.c.o" "${obj}_xscert.c.o" "${obj}_xsprovider.c.o" \
     "${obj}_xsconf.c.o" "${obj}_xsstream.c.o" "${obj}_xsepoch.c.o" \
     "${obj}_xswire.c.o" "${obj}_xshake.c.o" "${obj}_xsconn.c.o" \
     "$host/plugins/net1/lib/libs2p-net.so.1" -lpthread -o "$STEER_XNODE_PACKET"

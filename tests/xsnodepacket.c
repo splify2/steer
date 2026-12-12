@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "xschannel.h"
+#include "xsservice.h"
 #include "xswire.h"
 #include "xsquic.h"
 
@@ -12,11 +13,26 @@ int main(int argc, char **argv) {
     struct xs_secrets sec;
     struct xs_session s;
     char err[256];
-    if (argc != 2 || xs_conf_load(argv[1], XS_ROLE_SPOKE, &c, &sec, err, sizeof err) ||
-        c.addr != 0x0a4d0003 || strcmp(c.peer[0].endpoint, "127.0.0.1")) return 1;
+    if ((argc != 2 && argc != 3) || xs_conf_load(argv[1], XS_ROLE_SPOKE, &c, &sec, err, sizeof err) ||
+        (argc == 2 && c.addr != 0x0a4d0003) || strcmp(c.peer[0].endpoint, "127.0.0.1")) return 1;
     if (!*c.tls_ca || !*c.trust.expected || strcmp(c.transport,"quic")) return 2;
     struct qc_cfg q = { .host=c.peer[0].endpoint, .port=c.peer[0].endpoint_port };
     int fd = xs_quic_profile(&c,&q,NULL);
+    if (argc==3) {
+        uint8_t prior[32];
+        uint64_t revision=0;
+        memcpy(prior,c.trust.root,32);
+        if (fd<0 || xs_fetch_update(fd,&c,&sec,&revision) || !revision ||
+            !memcmp(prior,c.trust.root,32)) return 7;
+        close(fd);
+        fd=xs_quic_profile(&c,&q,NULL);
+        if (fd<0 || xs_session_start(&s,fd,&c,&sec,0,XS_TUN,0)) return 8;
+        xs_session_stop(&s);
+        close(fd);
+        int rc=xs_save_settings(&c,&sec,argv[2]);
+        xs_conf_wipe(&sec);
+        return rc;
+    }
     if (fd < 0 ||
         xs_session_start(&s, fd, &c, &sec, 0, XS_TUN, 0)) return 2;
     xs_conf_wipe(&sec);

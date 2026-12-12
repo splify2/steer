@@ -548,3 +548,121 @@ done:
     if (rc) fprintf(stderr, "отказ xlossless, требуется QUIC и право службы 5\n");
     return rc;
 }
+
+/* Режим 1 удостоверяет статический ключ даже при продлении без права
+ * интерактивного xlink. Изменяем только копию проверенного профиля. */
+static uint64_t update_time(const uint8_t *p) {
+    uint64_t n=0;
+    for (int i=0;i<8;i++) n=(n<<8)|p[i];
+    return n;
+}
+static size_t update_len(const uint8_t *p) { return (size_t)p[0]*256+p[1]; }
+
+static int issuer_ok(const struct xs_trust *t, const uint8_t *p, size_t n,
+                     int role, uint64_t now) {
+    const char *zone=strchr(t->expected,'.');
+    if (!zone || strlen(++zone)<5 || n<128 || n!=128u+p[5] ||
+        memcmp(p,"XSC3",4) || p[4]!=role || update_len(p+6)!=31 ||
+        strlen(zone)-4!=p[5] || memcmp(zone,p+64,p[5]) ||
+        update_time(p+8)>now || now>=update_time(p+16)) return 0;
+    for (size_t i=0;i<t->revoked_n;i++)
+        if (!memcmp(t->revoked[i],p+32,32) || !memcmp(t->revoked[i],t->root,32)) return 0;
+    return !sc_ed25519_verify(t->root,p,n-64,p+n-64);
+}
+
+/* У клиента единственный закреплённый хаб. Сверяем весь XSR2, включая
+ * ключи обоих издателей. Локальный Revoked при этом остаётся в силе. */
+static int check_crl(const struct xs_conf *c, const uint8_t *p,size_t n,
+                     const uint8_t pub[32],const uint8_t hub_ca[32],
+                     uint64_t now,uint64_t *revision) {
+    if (n<22+128+64 || memcmp(p,"XSR2",4)) return -1;
+    uint64_t stamp=update_time(p+4), rev=update_time(p+12);
+    size_t ca=update_len(p+20);
+    if (stamp>now+300 || stamp+300<now || rev<*revision ||
+        ca>n-86 || (n-ca-86)%40 || (n-ca-86)/40>65536 ||
+        !issuer_ok(&c->trust,p+22,ca,4,now) ||
+        stamp<update_time(p+30) || stamp>=update_time(p+38) ||
+        sc_ed25519_verify(p+54,p,n-64,p+n-64)) return -1;
+    for (size_t i=22+ca;i<n-64;i+=40) {
+        uint64_t end=update_time(p+i+32);
+        if (end<=stamp) return -1;
+        if (end<=now) continue;
+        if (!memcmp(p+i,pub,32) || !memcmp(p+i,c->peer->pub,32) ||
+            !memcmp(p+i,c->trust.root,32) || !memcmp(p+i,hub_ca,32) ||
+            !memcmp(p+i,c->trust.chain+32,32) || !memcmp(p+i,p+54,32)) return -2;
+    }
+    *revision=rev;
+    return 0;
+}
+
+int xs_apply_update(struct xs_conf *c, const struct xs_secrets *sec,
+                    const uint8_t hub_ca[32],const uint8_t *p, size_t n,uint64_t *revision) {
+    if (n<10 || memcmp(p,"XSU2",4) || c->nodes_n<58 || memcmp(c->nodes,"XSN4",4)) return -1;
+    const uint8_t *field[3], *old=xs_leaf(&c->trust,NULL);
+    if (!old) return -1;
+    uint64_t now=(uint64_t)time(NULL), old_end=update_time(old+16);
+    unsigned old_role=old[4], rights=(unsigned)update_len(old+6);
+    size_t len[3];
+    p+=4; n-=4;
+    for (int i=0;i<3;i++) {
+        if (n<2 || (len[i]=update_len(p))>n-2) return -1;
+        field[i]=p+2;
+        p+=2+len[i]; n-=2+len[i];
+    }
+    struct xs_trust *t=&c->trust;
+    int changed=0;
+    if (len[0]) {
+        const uint8_t *proof=field[0];
+        if (len[0]<128 || len[0]>375) return -1;
+        if (memcmp(proof+32,t->root,32)) {
+            if (!issuer_ok(t,proof,len[0],5,now) ||
+                update_time(proof+16)-update_time(proof+8)>604800) return -1;
+            memcpy(t->root,proof+32,32);
+            changed=1;
+        }
+    }
+    uint8_t pub[32];
+    struct xs_cert me;
+    if (len[1]>sizeof t->chain || xc_x25519_public(sec->priv,pub) ||
+        xs_cert_verify(t,field[1],len[1],pub,0,XS_TUN,now,&me) ||
+        me.role!=old_role || me.rights!=rights || (!changed && me.end<old_end) ||
+        len[2]>sizeof c->nodes || len[2]<58 || memcmp(field[2],"XSN4",4) ||
+        memcmp(c->nodes+20,field[2]+20,37) ||
+        update_time(field[2]+4)<update_time(c->nodes+4)) return -1;
+    memcpy(t->chain,field[1],len[1]); t->chain_n=len[1];
+    memcpy(c->nodes,field[2],len[2]); c->nodes_n=len[2];
+    if (xs_bind_node(c)) return -1;
+    return check_crl(c,p,n,pub,hub_ca,now,revision);
+}
+
+int xs_fetch_update(int fd,struct xs_conf *c, const struct xs_secrets *sec,uint64_t *revision) {
+    struct xs_session *s=calloc(1,sizeof *s);
+    int rc=-1;
+    uint8_t *raw=NULL;
+    if (!s || xs_session_start(s,fd,c,sec,0,XS_LINK,1)) goto done;
+    if (emit(s,14,0,NULL,0)) goto stop;
+    size_t used=0, cap=0;
+    for (;;) {
+        uint8_t op,*p;
+        size_t n;
+        uint32_t id;
+        if (read_frame(s,&op,&id,&p,&n) || id || !n || n>8000 ||
+            (op!=34 && (op!=33 || n!=8000)) || used+n>3*1024*1024) goto stop;
+        if (used+n>cap) {
+            cap=cap ? cap*2 : 8192;
+            uint8_t *b=realloc(raw,cap);
+            if (!b) goto stop;
+            raw=b;
+        }
+        memcpy(raw+used,p,n); used+=n;
+        if (op==34) break;
+    }
+    rc=xs_apply_update(c,sec,s->channel.peer.issuer,raw,used,revision);
+    if (!rc) emit(s,4,0,NULL,0);
+stop:
+    xs_session_stop(s);
+done:
+    free(raw);
+    free(s);
+    return rc;
+}
