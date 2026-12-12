@@ -26,6 +26,7 @@
 #include "unit.h"
 #include "memcap.h"
 #include "v2.h"
+#include "ynode.h"
 
 static char g_root[256], g_etc[256], g_st[256], g_dir[256];
 
@@ -123,6 +124,44 @@ static void t_hook(void) {
     check("закрытие труб до завершения хука не снимает таймаут", 1,
           rc == -1 && !strcmp(e.code, "plugprep.hook_timeout"));
     if (strcmp(e.code, "plugprep.hook_timeout")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+}
+
+/* Стираем имя вместе с документом ответа: диагностика должна быть готова
+ * к моменту освобождения арены. */
+void __real_ydoc_free(struct ydoc *);
+void __wrap_ydoc_free(struct ydoc *d) {
+    if (d && !strcmp(ydoc_name(d), "ответ expand")) {
+        const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
+        if (outs && ynode_len(outs)) {
+            char *key = (char *)ynode_key_at(outs, 0)->str;
+            memset(key, '?', strlen(key));
+        }
+    }
+    __real_ydoc_free(d);
+}
+
+static void t_expand_name(void) {
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"caps\":[\"mark\"],"
+        "\"expand\":{\"prog\":\"bin/check\",\"argv\":[\"{out}\"]}}]}}");
+    put("hook/bin/check", "#!/bin/sh\ncat >/dev/null\n"
+        "case $1 in bad) n='bad name';; *) n=dup;; esac\n"
+        "echo \"{\\\"self\\\":{\\\"kind\\\":\\\"direct\\\"},\\\"outputs\\\":{\\\"$n\\\":{\\\"kind\\\":\\\"direct\\\"}}}\"\n");
+    if (plugin_reload(NULL)) exit(2);
+    const char *names[] = {"bad", "one", "one"};
+    const char *more[] = {"", ", dup: {kind: direct}", ", two: {kind: testcheck}"};
+    const char *codes[] = {"plugprep.expand_bad_name", "plugprep.expand_name_taken", "plugprep.expand_name_made"};
+    for (int i = 0; i < 3; i++) {
+        char path[512], spec[256];
+        snprintf(spec, sizeof(spec), "version: 2\noutputs: {%s: {kind: testcheck}%s}\n", names[i], more[i]);
+        put("../hook.yaml", spec);
+        snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+        struct err e = {0};
+        int rc = spec_prepare(path, &e);
+        check(codes[i], 1, rc == -1 && !strcmp(e.code, codes[i]) &&
+              strstr(e.msg, i ? "outputs.dup:" : "outputs.bad name:"));
+    }
 }
 
 static void compat_plugin(const char *id, const char *range) {
@@ -441,6 +480,7 @@ int main(void) {
     spec_release(&sp2);
     if (unlink(state)) return 2;
     t_hook();
+    t_expand_name();
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
     if (system(cmd) != 0) {}

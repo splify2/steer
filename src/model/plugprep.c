@@ -825,18 +825,21 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
         const char *nn = ynode_key_at(outs, i)->str;
         char w2[300];
         if (!fragment_name_ok(nn, w2, sizeof(w2))) {
+            err_setf(e, "plugprep.expand_bad_name", "плагин %s: разворот %s — outputs.%s: %s", pl->id, name, nn, w2);
             ydoc_free(fd); free(kjson);
-            return err_setf(e, "plugprep.expand_bad_name", "плагин %s: разворот %s — outputs.%s: %s", pl->id, name, nn, w2);
+            return -1;
         }
         for (size_t k = 0; k < p->names_n; k++)
             if (!strcmp(p->names[k], nn)) {
+                err_setf(e, "plugprep.expand_name_taken", "плагин %s: разворот %s — outputs.%s: такой выход уже есть в спеке", pl->id, name, nn);
                 ydoc_free(fd); free(kjson);
-                return err_setf(e, "plugprep.expand_name_taken", "плагин %s: разворот %s — outputs.%s: такой выход уже есть в спеке", pl->id, name, nn);
+                return -1;
             }
         for (size_t k = 0; k < p->made_n; k++)
             if (!strcmp(p->made[k].name, nn)) {
+                err_setf(e, "plugprep.expand_name_made", "плагин %s: разворот %s — outputs.%s: уже заведён плагином %s", pl->id, name, nn, p->made[k].plugin);
                 ydoc_free(fd); free(kjson);
-                return err_setf(e, "plugprep.expand_name_made", "плагин %s: разворот %s — outputs.%s: уже заведён плагином %s", pl->id, name, nn, p->made[k].plugin);
+                return -1;
             }
     }
     /* self — выход под прежним именем; с помощником — помечен владельцем (помощник вида ведёт
