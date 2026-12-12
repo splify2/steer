@@ -43,12 +43,13 @@ static void tj_describe(const void *ctx, char *out, size_t n) {
              nd->vn.security, nd->vn.type);
 }
 
-static void pw_hex(const char *pass, char out[57]) {
+static int pw_hex(const char *pass, char out[57]) {
     unsigned char h[28];
-    sc_hash(SC_SHA224, pass, strlen(pass), h);
+    if (sc_hash(SC_SHA224, pass, strlen(pass), h)) return -1;
     static const char hx[] = "0123456789abcdef";
     for (int i = 0; i < 28; i++) { out[2 * i] = hx[h[i] >> 4]; out[2 * i + 1] = hx[h[i] & 15]; }
     out[56] = '\0';
+    return 0;
 }
 
 static int tj_connect(const void *ctx, void *sess, int timeout_s) {
@@ -82,8 +83,7 @@ static int tj_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     (void)k; (void)udp;
     struct trojan_sess *s = sess;
     s->header_sent = 0;
-    pw_hex(((const struct px_node *)ctx)->pass, s->pwhex);
-    return 0;
+    return pw_hex(((const struct px_node *)ctx)->pass, s->pwhex);
 }
 
 /* Собрать заголовок запроса (hex пароля + CRLF + CMD + адрес + CRLF). */
@@ -108,12 +108,26 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     size_t cap = sizeof(small);
     size_t len = 0;
     unsigned char *heap = NULL;
-    /* Крупная датаграмма UDP не влезает в буфер записи: на неё берётся буфер по размеру (I-528). */
-    /* Запас — заголовок (до 80 байт при IPv6) и по 21 байту обрамления на датаграмму: 160 покрывает первую. */
-    if (udp && n + 160 > cap) {
-        cap = n + 64 + PX_ADDR_MAX + 2 + 2 + 56 + 16;
-        heap = out = malloc(cap);
-        if (!out) return SEND_FATAL;
+    if (!udp && s->header_sent) {
+        int rc = transport_write(&s->t, data, n);
+        return rc == H2_EWINDOW ? SEND_AGAIN : rc ? SEND_FATAL : SEND_OK;
+    }
+    /* В пачке каждая датаграмма получает свой адрес и CRLF. */
+    size_t al = k->v6 ? 19 : 7;
+    if (udp) {
+        size_t need = s->header_sent ? 0 : 80;
+        for (size_t i = 0; i < n; ) {
+            if (n - i < 2) return SEND_FATAL;
+            size_t dl = ((size_t)data[i] << 8) | data[i + 1];
+            if (dl > n - i - 2 || need > SIZE_MAX - al - 4 - dl) return SEND_FATAL;
+            need += al + 4 + dl;
+            i += 2 + dl;
+        }
+        if (need > cap) {
+            cap = need;
+            heap = out = malloc(cap);
+            if (!out) return SEND_FATAL;
+        }
     }
     if (!s->header_sent) {
         len = tj_header(s, k, udp, out, cap);
@@ -122,10 +136,11 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     if (!udp) {
         if (len + n > cap) {
             /* Заголовок уже собран, но данные с ним не влезают: отправим заголовок отдельно. */
-            if (transport_write(&s->t, out, len)) return SEND_FATAL;
+            int hr = transport_write(&s->t, out, len);
+            if (hr) return hr == H2_EWINDOW ? SEND_AGAIN : SEND_FATAL;
             s->header_sent = 1;
             int rc = transport_write(&s->t, data, n);
-            return rc ? SEND_FATAL : SEND_OK;
+            return rc == H2_EWINDOW ? SEND_AGAIN : rc ? SEND_FATAL : SEND_OK;
         }
         memcpy(out + len, data, n);
         len += n;
@@ -137,7 +152,7 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
             size_t dl = ((size_t)p[0] << 8) | p[1];
             p += 2; left -= 2;
             if (dl > left) { free(heap); return SEND_FATAL; }
-            size_t need = PX_ADDR_MAX + 2 + 2 + dl;       /* адрес + длина + CRLF + данные */
+            size_t need = al + 2 + 2 + dl;       /* адрес + длина + CRLF + данные */
             if (len + need > cap) { free(heap); return SEND_FATAL; }
             len += px_socks_addr(out + len, k->v6, flow_dst_bytes(k), k->dport);
             out[len++] = (unsigned char)(dl >> 8);
@@ -217,8 +232,12 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             break;
         case TJ_CRLF: {
             size_t take = s->alen < n ? s->alen : n;
+            if (memcmp(d, "\r\n" + (2 - s->alen), take)) return -1;
             d += take; n -= take; s->alen = (uint8_t)(s->alen - take);
-            if (!s->alen) s->rx = TJ_DATA;
+            if (!s->alen) {
+                s->rx = s->dg_want ? TJ_DATA : TJ_ADDR;
+                if (!s->dg_want && emit(arg, s->dg, 0)) return -1;
+            }
             break;
         }
         default: {                                /* TJ_DATA */

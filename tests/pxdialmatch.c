@@ -71,7 +71,9 @@ int transport_read_zc(struct transport *t, unsigned char *buf, size_t cap,
 int transport_has_data(const struct transport *t) { (void)t; return 0; }
 void transport_moved(struct transport *t) { (void)t; }
 void transport_close(struct transport *t) { t->link.fd = -1; }
+static int g_hash_fail;
 int sc_hash(enum sc_hash h, const void *d, size_t n, unsigned char *out) {
+    if (g_hash_fail) return SC_ECRYPTO;
     (void)h; (void)d; (void)n; memset(out, 0xab, 28); return 0;
 }
 size_t px_socks_addr(unsigned char *out, int v6, const unsigned char *dst_net, uint16_t dport_host) {
@@ -175,10 +177,48 @@ static void trojan_deliver_bytes(const unsigned char *pkt, size_t n, size_t step
     feed_reset(NULL, 0);
     for (size_t o = 0; o < n; o += step)
         ops->deliver(&node, sess, 1, pkt + o, n - o < step ? n - o : step, emit, NULL);
+    ops->close(sess);
     free(sess);
 }
 
 static void test_trojan_udp(void) {
+    {
+        const struct dialer_ops *ops = &proxy_trojan_dialer;
+        struct px_node node = {0};
+        struct flow_key k = { .v6 = 1 };
+        void *s = calloc(1, ops->sess_size);
+        ops->clear(s);
+        g_hash_fail = 1;
+        check("trojan: отказ SHA224", 1, ops->flow_open(&node, s, &k, 1) != 0);
+        g_hash_fail = 0;
+        ops->flow_open(&node, s, &k, 1);
+        static unsigned char big[TUNNEL_BUF + 1];
+        feed_reset(NULL, 0);
+        g_win = 0; g_win_base = 0;
+        check("trojan: окно меньше заголовка", SEND_AGAIN, ops->send(&node, s, &k, 0, big, sizeof big));
+        g_win = 80;
+        check("trojan: окно только на заголовок", SEND_AGAIN, ops->send(&node, s, &k, 0, big, sizeof big));
+        g_win = -1;
+        check("trojan: повтор без второго заголовка", 1,
+              ops->send(&node, s, &k, 0, big, sizeof big) == SEND_OK && g_tx_n == 80 + sizeof big);
+        ops->close(s);
+        ops->clear(s);
+        ops->flow_open(&node, s, &k, 1);
+        static unsigned char batch[20 * 1002];
+        for (size_t i = 0; i < sizeof batch; i += 1002) { batch[i] = 3; batch[i+1] = 232; }
+        feed_reset(NULL, 0);
+        g_win = -1;
+        check("trojan: обрамление всех датаграмм пачки", 1,
+              ops->send(&node, s, &k, 1, batch, sizeof batch) == SEND_OK && g_tx_n == 80 + 20 * 1023);
+        unsigned char pkt[12] = {1,0,0,0,0,0,0,0,0,'\r','\n','x'};
+        ops->deliver(&node, s, 1, pkt, 11, emit, NULL);
+        check("trojan: пустая датаграмма без ожидания следующей", 1, (long)g_em_calls);
+        pkt[8] = 1;
+        pkt[10] = 'x';
+        ops->deliver(&node, s, 1, pkt, 10, emit, NULL);
+        check("trojan: ошибка CRLF на границе чтений", -1, ops->deliver(&node, s, 1, pkt + 10, 2, emit, NULL));
+        ops->close(s); free(s);
+    }
     /* Ответ с адресом-именем (ATYP 3): [3][len][имя][порт][длина(2)][CRLF][данные]. */
     static const unsigned char dom[] = {
         3, 11, 'e','x','a','m','p','l','e','.','c','o','m', 0x00, 0x35,
