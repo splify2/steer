@@ -72,6 +72,9 @@ struct wb_scan {
     char why[256];
 };
 
+/* После успеха устройство остаётся в s->ns до явного awg_scan_down. */
+int wb_scan_boot(struct wb_scan *s, char dev[16], unsigned *next);
+
 /* Подбор. 0 — найдена хотя бы одна точка (s->out[0] — лучшая); -1 — нет, причина в s->why.
  * Ход — строками в stderr (журнал демона). */
 int wb_scan_reg_proof(struct wb_scan *s, const char *endpoint, unsigned port);

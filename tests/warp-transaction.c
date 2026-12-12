@@ -232,6 +232,8 @@ int wb_mq_start(const struct wb_mq_cfg *cfg, struct wb_mq **out, char *why, size
 }
 /* The registration transaction is wrapped below; none of these may run. */
 int wb_ns_new(void) { abort(); }
+int wb_ns_enter(int ns, int *old) { (void)ns; (void)old; abort(); }
+void wb_ns_leave(int old) { (void)old; abort(); }
 int wb_mq_probe(const struct wb_mq_cfg *cfg, int timeout, int *rtt, char *why, size_t n) {
     (void)cfg; (void)timeout; (void)rtt; (void)why; (void)n;
     abort();
@@ -1078,6 +1080,15 @@ int main(int argc, char **argv) {
 #endif
     init();
     competing_registration();
+    struct wb_reg boot = {.priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                         .peer_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", .v4 = "192.0.2.9"};
+    assert(!wb_reg_save("./bootstrap.reg", &boot) && !wb_reg_boot_load("./bootstrap.reg", &boot));
+    assert(!chmod("./bootstrap.reg", 0644) && wb_reg_boot_load("./bootstrap.reg", &boot));
+    assert(!chmod("./bootstrap.reg", 0600) && !wb_reg_boot_load("./bootstrap.reg", &boot));
+    assert(!wb_reg_save("./duplicate.reg", &boot));
+    struct reg_probe probe = {.m = members, .dir = "."};
+    assert(reg_boot_next(&probe, mono_s() * 1000 + 30000, &(struct wb_route){0}));
+    assert(!unlink("./duplicate.reg") && !unlink("./bootstrap.reg"));
     struct wb_reg partial = {.priv = "same"};
     assert(!wb_reg_save("other.pending", &partial));
     assert(!identity_free(&w, w.scan.reg_path, &partial));

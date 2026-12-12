@@ -28,6 +28,45 @@ def logs(*parts):
     return [f'steer-warpbox: регистрация: путь {via}, адрес {host} — {outcome}' for via, host, outcome in parts]
 
 
+# Все обычные пути недоступны. После рукопожатия первая точка не видит
+# API, вторая даёт HTTP 405 на GET. POST использует исходный локальный ключ.
+miss = '-1,-1,-1,-1,-1,-1,'
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '-1,405,200,200')
+    assert lines[-8:] == [f'via bootstrap GET {paths[0]}', 'down', f'via bootstrap GET {paths[0]}',
+                          f'via bootstrap POST {paths[0]}', f'via bootstrap enable {paths[0]}/long-test-id-1234567',
+                          'down', f'proof bootstrap {api} keygen=1', 'ok'], lines
+    assert lines.count('down') == 2 and 'via=bootstrap\n' in (d/'one').read_text()
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '405,200,429', RETRY='900')
+    assert lines[-2] == 'down' and lines[-1].startswith('rate_limited'), lines
+    assert (d/'one.pending').exists()
+    lines, _ = run(d, 901, TUNNEL='1', SCRIPT='405,200')
+    assert not posts(lines) and lines[-3:] == ['down', f'proof bootstrap {api} keygen=0', 'ok'], lines
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '-1,-1')
+    assert lines.count('down') == 2 and lines[-1].startswith('registration_failed'), lines
+    assert not (d/'one.pending').exists()
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    folder = d / 'plugins/conf/warpbox'
+    folder.mkdir(parents=True)
+    (folder/'settings.json').write_text('{"registration_policy":{"fallback":"allow_external_key"}}')
+    lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '-1,-1,403')
+    assert lines[-3:-1] == ['down', 'via direct external santa-atmo.ru/warp/warp.php'], lines
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, TUNNEL='1', CANCEL_GET='1', SCRIPT=miss + '405')
+    assert lines[-2] == 'down' and lines[-1].startswith('cancelled_by_owner'), lines
+    assert not (d/'one.pending').exists()
+
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     lines, journal = run(d, SCRIPT='-1,200,200,200,200', REJECT='direct')

@@ -82,9 +82,10 @@ int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *ov
 int awg_scan_retarget(const char *dev, const char *conf, uint32_t mark, int ns, char *why, size_t n) {
     (void)why;
     (void)n;
-    assert(mark == 123 && ns == 42 && live == 1 && dev[1] != 'p' && poked);
+    assert(mark == 123 && ns == 42 && live == 1 && dev[1] != 'p' && (poked || dev[1] == 'b'));
     if (dev[1] == 's' && !matrix) assert(now - started == 8000);
     resets++;
+    if (dev[1] == 'b') observe_pair(conf);
     set_point(dev, conf);
     return 0;
 }
@@ -100,7 +101,9 @@ int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *
     assert(ns == 42 && live);
     if (stat_error) return -1;
     *rx = *tx = 0;
-    if (dev[1] == 'p')
+    if (dev[1] == 'b')
+        *hs = mode == 2 || (mode == 3 && current.mask == 4 && !strcmp(last, "162.159.192.1:500"));
+    else if (dev[1] == 'p')
         *hs = parallel_reply[strtol(dev + 8, NULL, 16)];
     else {
         assert(poked && now - started <= 8000);
@@ -302,5 +305,25 @@ int main(void) {
     s.deadline_ms = now + 15000;
     assert(!wb_scan_reg_proof(&s, "8.6.112.1", 987) && !live);
     puts("PASS WARP registration AWG proof: fresh handshake, silent key and bounded cleanup");
+    char dev[16];
+    unsigned next = 0;
+    steps_n = 0;
+    s.obfs = matrix = 1;
+    mode = 3;
+    s.deadline_ms = now + 60000;
+    assert(!wb_scan_boot(&s, dev, &next) && live == 1 && next == 17);
+    assert(steps_n == 2 && steps[0].mask == 0 && steps[1].mask == 4);
+    awg_scan_down(dev, s.ns);
+    mode = 2;
+    assert(!wb_scan_boot(&s, dev, &next) && live == 1 && next == 18 && !strcmp(last, "188.114.97.1:500"));
+    awg_scan_down(dev, s.ns);
+    mode = 1;
+    matrix = s.obfs = 0;
+    next = 0;
+    s.deadline_ms = now + 3100;
+    assert(wb_scan_boot(&s, dev, &next) && !live && now == s.deadline_ms);
+    s.deadline_ms = now + 50000;
+    assert(wb_scan_boot(&s, dev, &next) && !live && serial_up == serial_down);
+    puts("PASS WARP bootstrap: порты, адреса, I1, следующий путь, таймаут и снятие устройства");
     assert(!rmdir(tmp));
 }

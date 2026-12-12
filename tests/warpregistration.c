@@ -43,12 +43,33 @@ size_t wb_p256_spki(const unsigned char a[65], unsigned char b[91]) {
     memset(b, a[0], 91);
     return 91;
 }
+static int up, openings;
+static _Atomic int cancel;
+static int boot_next(void *arg, int64_t deadline, struct wb_route *rt) {
+    assert(arg && deadline > 0 && !up);
+    if (++openings > 2) return -1;
+    up = 1;
+    *rt = (struct wb_route){.dev = "boot0"};
+    return 0;
+}
+static void boot_close(void *arg) {
+    assert(arg && up);
+    up = 0;
+    puts("down");
+}
 int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *res, char *why, size_t wn,
                      struct wb_delivery *d) {
     (void)why;
     (void)wn;
     assert(rt && (*env("PLAN") || rt->mark == 777));
-    const char *op = !strcmp(q->method, "POST")   ? "POST"
+    if (up) {
+        assert(rt->dev && !strcmp(rt->dev, "boot0") && !rt->mark);
+        assert(strcmp(q->host, "santa-atmo.ru"));
+        printf("via bootstrap ");
+        if (*env("CANCEL_GET")) cancel = 1;
+        if (!strcmp(q->method, "POST")) assert(strstr(q->body, "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="));
+    }
+    const char *op = up && !strcmp(q->method, "GET") ? "GET" : !strcmp(q->method, "POST")   ? "POST"
                      : !strcmp(q->method, "GET")  ? "external"
                      : strstr(q->body, "enabled") ? "enable"
                                                   : "enroll";
@@ -112,12 +133,12 @@ int wb_reg_https(const struct wb_req *q, const struct wb_reg_path *p, struct wb_
     return wb_https_tracked(q, &rt, out, why, wn, d);
 }
 static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
-    assert(deadline > 0);
+    assert(deadline > 0 && !up);
     char pending[1024];
     snprintf(pending, sizeof pending, "%s.pending", (const char *)arg);
     assert(strcmp(r->verified, "1"));
     if (*r->via) assert(wb_reg_matches_disk(pending, r));
-    printf("proof %s %s keygen=%d\n", *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
+    printf("proof %s %s keygen=%d\n", !strcmp(r->via, WB_BOOT_VIA) ? "bootstrap" : *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
     fflush(stdout);
     if (!strcmp(env("HOLD"), "proof")) pause();
     proved = 1;
@@ -143,8 +164,14 @@ int main(int argc, char **argv) {
     if (!strcmp(env("PLAN"), "preferred")) { routes[0] = finka; routes[1] = direct; }
     struct wb_reg_plan plan = {.paths = routes, .n = sizeof routes / sizeof *routes, .verify = verify, .arg = argv[2],
                                .verify_cached = !!*env("RECHECK_CACHE")};
+    if (*env("TUNNEL")) {
+        plan.owner_stop = &cancel;
+        plan.boot_next = boot_next;
+        plan.boot_close = boot_close;
+    }
     int rc = wb_provision_until(*env("EXPIRED") ? 1 : 0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
                                 env("ACTIVE_ID"), *env("PLAN") ? &plan : NULL);
+    assert(!up);
     puts(rc ? why : "ok");
     return !!rc;
 }

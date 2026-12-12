@@ -111,6 +111,7 @@ static int reg_fields(const char *doc, struct wb_reg *r) {
 struct cycle {
     struct wb_budget budget;
     const struct wb_route *route;
+    struct wb_route boot;
     const struct wb_reg_path *net;
     const char *pending;
     const _Atomic int *owner_stop;
@@ -147,7 +148,7 @@ static void report_attempt(struct cycle *x, const char *outcome) {
     snprintf(code, sizeof code, "HTTP %d", x->status);
     if (x->via)
         fprintf(stderr, "steer-warpbox: регистрация: путь %s, адрес %s — %s\n",
-                strcmp(x->via, "direct") ? x->via : "напрямую", x->attempt_host,
+                !strcmp(x->via, WB_BOOT_VIA) ? "загрузочный туннель" : strcmp(x->via, "direct") ? x->via : "напрямую", x->attempt_host,
                 outcome ? outcome : x->status ? code : "таймаут");
     x->attempt_host = NULL;
 }
@@ -205,6 +206,33 @@ static enum delivery exchange(struct cycle *x, const struct wb_req *q, struct wb
         return d.sent ? NO_REPLY : UNSENT;
     }
     return ANSWER;
+}
+static void boot_close(struct cycle *x, const struct wb_reg_plan *plan) {
+    if (x->route != &x->boot) return;
+    plan->boot_close(plan->arg);
+    x->route = NULL;
+}
+/* Рукопожатие ещё не доказывает доступность API. Любой HTTP-ответ
+ * подтверждает путь, на 429 остаётся общий запрет. */
+static int boot_connect(struct cycle *x, const struct wb_reg_plan *plan, char *why, size_t wn) {
+    if (x->route == &x->boot) return 0;
+    x->net = NULL;
+    x->via = WB_BOOT_VIA;
+    const struct wb_req q = {.host = REG_HOSTS[0].host, .method = "GET", .path = REG_HOSTS[0].path,
+                             .timeout_ms = 3500};
+    int64_t end = x->deadline_ms - 20000;
+    while (!stopped(x, why, wn) && now_ms() < end && !plan->boot_next(plan->arg, end, &x->boot)) {
+        x->route = &x->boot;
+        struct wb_resp res;
+        enum delivery result = exchange(x, &q, &res, why, wn);
+        if (result == ANSWER) {
+            wb_resp_free(&res);
+            return 0;
+        }
+        boot_close(x, plan);
+        if (result == STOP) return -1;
+    }
+    return stopped(x, why, wn) ? -1 : 1;
 }
 static int enable(struct cycle *x, const char *host, const char *path, struct wb_reg *r, char *why, size_t wn) {
     char p[160], hdr[400];
@@ -423,14 +451,15 @@ int wb_reg_save(const char *path, const struct wb_reg *r) {
     return sync_parent(path);
 }
 
-int wb_reg_load(const char *path, struct wb_reg *r) {
+static int reg_load(const char *path, struct wb_reg *r, int private_file) {
     memset(r, 0, sizeof(*r));
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return -1;
     struct stat st;
     FILE *f;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 8192 || !(f = fdopen(fd, "r"))) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 8192 ||
+        (private_file && (st.st_uid != geteuid() || (st.st_mode & 077))) || !(f = fdopen(fd, "r"))) {
         close(fd);
         return -1;
     }
@@ -468,6 +497,20 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     fclose(f);
     /* identity_free сверяет и ключи незавершённых .pending без ответа провайдера. */
     return !bad && r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
+}
+
+int wb_reg_load(const char *path, struct wb_reg *r) {
+    return reg_load(path, r, 0);
+}
+
+int wb_reg_boot_load(const char *path, struct wb_reg *r) {
+    unsigned char key[32], ip[4];
+    int ok = !reg_load(path, r, 1) && !r->step[0] && !r->uncertain[0] && !r->mq_priv[0] &&
+             inet_pton(AF_INET, r->v4, ip) == 1 && wb_b64_decode(r->priv, key, sizeof key) == 32 &&
+             wb_b64_decode(r->peer_pub, key, sizeof key) == 32;
+    wipe(key, sizeof key);
+    r->v6[0] = 0;
+    return ok ? 0 : -1;
 }
 
 /* В intent должна попасть именно та регистрация, по которой построен
@@ -789,10 +832,11 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     int external = !rotate && policy.external && masque != 1;
+    int bootstrap = plan && plan->boot_next && plan->boot_close;
     if (plan && staged) {
         for (; pi < plan->n; pi++)
             if (!strcmp(plan->paths[pi].name, *r->via ? r->via : "direct")) break;
-        if (pi == plan->n) {
+        if (pi == plan->n && !(bootstrap && !strcmp(r->via, WB_BOOT_VIA))) {
             snprintf(why, wn, "registration_failed");
             goto end;
         }
@@ -804,7 +848,21 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
     }
     if (plan && plan->on_admit && plan->on_admit(plan->arg)) goto io_error;
 next:
-    if (plan) {
+    if (plan && pi == plan->n) {
+        x.via = WB_BOOT_VIA;
+        /* Полная запись ждёт только проверки собственного ключа. */
+        if (create_new || *r->step || (masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
+            int connected = boot_connect(&x, plan, why, wn);
+            if (connected < 0) {
+                if (create_new && !keep && !x.unknown && unlink(pending) && errno != ENOENT) goto io_error;
+                goto end;
+            }
+            if (connected > 0) {
+                if (staged) goto failed;
+                goto advance;
+            }
+        }
+    } else if (plan) {
         const struct wb_reg_path *p = &plan->paths[pi];
         x.net = p;
         x.via = p->name;
@@ -867,6 +925,7 @@ next:
         r->step[0] = 0;
     }
 verify:
+    boot_close(&x, plan);
     if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
         /* Пока проба не завершена, в .pending нет действующего подтверждения. */
         r->verified[0] = 0;
@@ -902,7 +961,8 @@ reject:
     start = i + 1;
     if (start < REG_COUNT) goto next;
 advance:
-    if (plan && pi + 1 < plan->n) {
+    boot_close(&x, plan);
+    if (plan && (pi + 1 < plan->n || (pi + 1 == plan->n && bootstrap && !x.relay_only && !x.unknown))) {
         pi++;
         start = 0;
         goto next;
@@ -939,6 +999,7 @@ io_error:
     snprintf(why, wn, "io_error");
     goto end;
 publish:
+    if (!strcmp(r->via, WB_BOOT_VIA)) strcpy(r->via, "bootstrap");
     r->uncertain[0] = 0;
     if (wb_reg_save(pending, r) || rename(pending, path) || sync_parent(path) ||
         (!x.relay_only && wb_budget_success(&x.budget))) {
@@ -948,6 +1009,7 @@ publish:
     rc = 0;
     report_attempt(&x, "ok");
 end:
+    boot_close(&x, plan);
     report_attempt(&x, NULL);
     wb_budget_end(&x.budget);
     if (rc) {

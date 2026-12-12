@@ -680,7 +680,44 @@ struct reg_probe {
     unsigned port;
     int mq, obfs;
     struct wb_pair pair;
+    unsigned boot_index;
+    int boot_ns, old_ns;
+    char boot_dev[16];
 };
+
+static void reg_boot_close(void *arg) {
+    struct reg_probe *p = arg;
+    wb_ns_leave(p->old_ns);
+    awg_scan_down(p->boot_dev, p->boot_ns);
+    close(p->boot_ns);
+}
+static int reg_boot_next(void *arg, int64_t end, struct wb_route *route) {
+    struct reg_probe *p = arg;
+    const struct member *m = p->m;
+    const struct wb *w = m->owner;
+    char path[544];
+    snprintf(path, sizeof path, "%s/bootstrap.reg", w->etc);
+    struct wb_reg boot = {0};
+    int rc = -1;
+    if (cancel_reason() || wb_reg_boot_load(path, &boot) || !identity_free(w, path, &boot)) goto out;
+    p->boot_ns = wb_ns_new();
+    if (p->boot_ns < 0) goto out;
+    struct wb_scan sc = {.fwmark = m->sock_mark, .ns = p->boot_ns, .over = *m->over ? m->over : NULL,
+                         .reg = &boot, .dir = p->dir, .obfs = p->obfs, .deadline_ms = end,
+                         .stop = &g_stop, .owner_stop = owner_stop};
+    if (wb_scan_boot(&sc, p->boot_dev, &p->boot_index)) {
+        close(p->boot_ns);
+    } else if (wb_ns_enter(p->boot_ns, &p->old_ns)) {
+        awg_scan_down(p->boot_dev, p->boot_ns);
+        close(p->boot_ns);
+    } else {
+        *route = (struct wb_route){.dev = p->boot_dev};
+        rc = 0;
+    }
+out:
+    wb_reg_wipe(&boot);
+    return rc;
+}
 
 static int key_admitted(void *arg);
 
@@ -766,6 +803,7 @@ static int provision_member(struct member *m, int64_t deadline, const char *path
     struct reg_probe probe = {.repair = repair, .m = m, .ip = ip, .port = port, .dir = w->st, .obfs = w->obfs,
                               .mq = w->mq, .pair = pair};
     struct wb_reg_plan plan = {.paths = list, .n = n, .reregister = !!repair,
+                               .boot_next = reg_boot_next, .boot_close = reg_boot_close,
                                .on_admit = repair ? key_admitted : NULL,
                                .verify_cached = m == &w->scan || (!rotate && !m->ip[0]),
                                .verify = reg_verify, .arg = &probe, .owner_stop = owner_stop};
