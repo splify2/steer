@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "pktun.h"
 #include "plugkit.h"
@@ -56,6 +57,23 @@ static void t_json(void) {
     check("json: мусор после документа — отказ", 1, pkj_parse("{} x", 4, err, sizeof err) == NULL);
     check("json: управляющий байт в строке — отказ", 1, pkj_parse("\"a\nb\"", 5, err, sizeof err) == NULL);
     check("json: строка не закрыта — отказ", 1, pkj_parse("\"abc", 4, err, sizeof err) == NULL);
+    check("json: точка без цифры", 1, J("1.") == NULL);
+    check("json: пустая дробная часть перед порядком", 1, J("[1.e2]") == NULL);
+    j = J("[1.0,2.1e-2,3e+1,4,5,6,7,8,9]");
+    check("json: дробь, порядок и рост массива", 9, pkj_len(j));
+    pkj_free(j);
+    /* После полного объекта чтение даёт EAGAIN вместо EOF. */
+    int fd[2], saved = dup(0);
+    if (saved < 0 || pipe2(fd, O_NONBLOCK) || write(fd[1], "{}", 2) != 2 || dup2(fd[0], 0) < 0)
+        exit(2);
+    j = pkj_load("-", err, sizeof err);
+    check("json: сбой чтения после объекта", 1, !j && err[0]);
+    pkj_free(j);
+    if (dup2(saved, 0) < 0) exit(2);
+    clearerr(stdin);
+    close(saved);
+    close(fd[0]);
+    close(fd[1]);
     check("json: пустой документ — отказ", 1, pkj_parse("", 0, err, sizeof err) == NULL);
 }
 
