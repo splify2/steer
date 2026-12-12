@@ -189,7 +189,7 @@ def check(tmp, kind, pin):
                   "tls": {"enabled": True, "server_name": "localhost", "alpn": ["h3"]},
                   "stream_receive_window": "16 KiB", "connection_receive_window": "32 KiB",
                   "idle_timeout": "4s", "keep_alive_period": "2s", "hop_interval": "5s",
-                  "hop_interval_max": "5s", "up_mbps": 12, "down_mbps": 20}
+                  "hop_interval_max": "6s", "up_mbps": 12, "down_mbps": 20}
             sb["network"] = "tcp"
             exercise(tmp, kind, "sing-box, простой и прыжки", json.dumps({"outbounds": [sb]}), delay=6.5)
         udp_only = {"type": "hysteria2", "server": IP, "server_port": port, "password": AUTH,
@@ -206,6 +206,13 @@ def check(tmp, kind, pin):
                     f"    obfs: {mask}\n    obfs-password: '{PSK}'\n    up: 12 Mbps\n    down: 20 Mbps\n    udp: false\n"
                     "    obfs-min-packet-size: 600\n    obfs-max-packet-size: 900\n")
             exercise(tmp, kind, "Mihomo " + mask, yaml)
+            obfs = {"type": mask, "password": PSK}
+            if mask == "gecko":
+                obfs.update(min_packet_size=600, max_packet_size=900)
+            sb = {"type": "hysteria2", "server": IP, "server_port": port, "password": AUTH,
+                  "tls": {"enabled": True, "server_name": "localhost"}, "obfs": obfs,
+                  "network": ["tcp", "udp"], "vendor": {"ignored": True}}
+            exercise(tmp, kind, "JSON sing-box " + mask, json.dumps(sb))
             opts = {"password": PSK}
             if mask == "gecko":
                 opts["packetSize"] = "600-900"
@@ -218,6 +225,11 @@ def check(tmp, kind, pin):
                                      "tlsSettings": {"serverName": "localhost", "pinnedPeerCertSha256": [BAD, pin]},
                                      "finalmask": fm}}
             exercise(tmp, kind, "Xray " + mask, json.dumps([{"outbounds": [xr]}]))
+            # Современная маска отменяет старую настройку прыжков, BBR отменяет brutalUp.
+            fm["udp"].append({"type": "udphop", "settings": {"remotePorts": str(port), "interval": "5-10"}})
+            fm["quicParams"].update(congestion="bbr", udpHop={"ports": "1"}, initConnectionReceiveWindow=65536,
+                                    maxConnectionReceiveWindow=131072, keepAlivePeriod=2, maxIdleTimeout=10)
+            exercise(tmp, kind, "udphop и BBR " + mask, json.dumps(xr))
 
 
 with tempfile.TemporaryDirectory() as work:
