@@ -1581,14 +1581,15 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     rewind(f);
     if (fl < 0 || (size_t)fl > VLESS_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
-    char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
-    if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
+    char *raw = malloc(sz + 1);
+    if (!raw) { fclose(f); return NULL; }
     size_t n = fread(raw, 1, sz, f);
     fclose(f);
-    if (n != sz) { free(raw); free(dec); return NULL; }
+    if (n != sz) { free(raw); return NULL; }
     raw[n] = '\0';
-    dec[0] = '\0';
-    const char *text = vless_sub_text(raw, n, dec, sz + 16);
+    /* b64_decode пишет первый байт только после чтения двух и дальше
+     * всегда отстаёт от входа. На роутере не держим вторую копию файла. */
+    const char *text = vless_sub_text(raw, n, raw, sz + 1);
     size_t hint = 1;
     for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
     for (const char *q = text; (q = strstr(q, "\"protocol\"")); q += 10) hint++;
@@ -1609,6 +1610,5 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     if (!nodes) *cnt = 0;
     else if (st) *st = tmp;
     free(raw);
-    free(dec);
     return nodes;
 }

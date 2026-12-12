@@ -22,8 +22,9 @@
 
 #include <stdlib.h>
 
-static int fail_json_buf, short_read;
+static int fail_json_buf, short_read, single_file_buf;
 static void *test_malloc(size_t n) {
+    if (single_file_buf && n >= 8192 && ++single_file_buf > 2) return NULL;
     if (fail_json_buf && n == 4096) return NULL;
     return malloc(n);
 }
@@ -1743,6 +1744,23 @@ int main(void) {
         check_n("мест одно: взят один", 1, (long)n);
         check_n("второй vless посчитан пропущенным", 1, (long)st.skipped);
         check_n("чужая ссылка за пределом мест посчитана", 1, (long)st.foreign);
+    }
+
+    /* Под загрузку большого файла есть только один буфер. */
+    {
+        char path[] = "/tmp/submatch-base64.XXXXXX";
+        int fd = mkstemp(path);
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+        for (int i = 0; f && i < 500; i++) fputs("dmxlc3M6Ly91QGg6NDQzI2xhYgo=\n", f);
+        if (f) fclose(f);
+        else if (fd >= 0) close(fd);
+        size_t n = 0;
+        single_file_buf = 1;
+        struct vless_node *nodes = vless_load_sub(path, &n, NULL);
+        single_file_buf = 0;
+        unlink(path);
+        check_n("base64 из файла: одного буфера достаточно", 500, (long)n);
+        free(nodes);
     }
 
     /* ---- подписка на пятьсот узлов из файла: места растут по числу ссылок -------- */
