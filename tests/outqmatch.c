@@ -14,10 +14,29 @@
 #include "unit.h"
 #include "../src/lib/outq.h"
 
-static long ms_now(void) {
+/* На прежней проверке суммы не даём стенду скопировать невозможное число байт. */
+void *__real_memcpy(void *, const void *, size_t);
+void *__wrap_memcpy(void *dst, const void *src, size_t n) {
+    return n == SIZE_MAX ? dst : __real_memcpy(dst, src, n);
+}
+
+static time_t mono, wall;
+time_t __wrap_time(time_t *t) {
+    if (t) *t = wall;
+    return wall;
+}
+
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    if (!mono || id != CLOCK_MONOTONIC) return __real_clock_gettime(id, ts);
+    *ts = (struct timespec){ .tv_sec = mono };
+    return 0;
+}
+
+static int64_t ms_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
 }
 
 int main(void) {
@@ -42,9 +61,9 @@ int main(void) {
     enum { BIG = 3 * OUTQ_HIWAT };
     unsigned char *big = malloc(BIG);
     for (size_t i = 0; i < BIG; i++) big[i] = (unsigned char)(i * 31 + (i >> 8));
-    long t0 = ms_now();
+    int64_t t0 = ms_now();
     int rc = outq_send(sv[0], &q, big, BIG);
-    long dt = ms_now() - t0;
+    int64_t dt = ms_now() - t0;
     check("outq: крупная запись принята без ожидания (< 100 мс)", 1, rc == 0 && dt < 100);
     check("outq: почти всё в очереди", 1, outq_pending(&q) > BIG - 200000);
 
@@ -84,7 +103,30 @@ int main(void) {
     memset(&cq, 0, sizeof cq);
     unsigned char *blk = calloc(1, OUTQ_MAX);
     check("outq: до потолка OUTQ_MAX очередь принимает", 0, outq_add(&cq, blk, OUTQ_MAX));
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    if (!log || saved < 0 || dup2(fileno(log), STDERR_FILENO) < 0) return 2;
+    mono = 1;
+    wall = 100;
     check("outq: байт сверх потолка — отказ", -1, outq_add(&cq, blk, 1));
+    fflush(stderr);
+    long first = ftell(log);
+    check("первое предупреждение сразу", 1, first > 0);
+    mono += 1;
+    wall += 3600;
+    outq_add(&cq, blk, 1);
+    fflush(stderr);
+    check("перевод часов вперёд не дублирует запись", first, ftell(log));
+    mono += 9;
+    long second = ftell(log);
+    wall = 50;
+    outq_add(&cq, blk, 1);
+    fflush(stderr);
+    check("через десять секунд предупреждение повторяется", second + first, ftell(log));
+    check("длина не помещается в сумму", -1, outq_add(&cq, blk, SIZE_MAX));
+    if (dup2(saved, STDERR_FILENO) < 0) return 2;
+    close(saved);
+    fclose(log);
     check("outq: отказ очередь не тронул", 1, outq_pending(&cq) == OUTQ_MAX);
     outq_free(&cq);
     free(blk);

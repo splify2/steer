@@ -697,7 +697,7 @@ $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certv
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -o $@ tests/outqmatch.c
+	$(CC) $(CFLAGS) -Isrc/lib -fno-builtin-memcpy -Wl,--wrap=memcpy,--wrap=time,--wrap=clock_gettime -o $@ tests/outqmatch.c
 
 $(BUILD)/tls13readmatch: tests/tls13readmatch.c tests/unit.h src/proto/tls/tls13.c src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)

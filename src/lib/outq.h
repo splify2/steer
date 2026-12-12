@@ -11,6 +11,8 @@
 #define STEER_OUTQ_H
 #include <errno.h>
 #include <stddef.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,15 +55,19 @@ static inline void outq_free(struct outq *q) {
 
 static inline int outq_add(struct outq *q, const unsigned char *d, size_t n) {
     if (!n) return 0;
-    if (outq_pending(q) + n > OUTQ_MAX) {
+    if (n > OUTQ_MAX - outq_pending(q)) {
         /* Строка — не чаще раза в десять секунд (на единицу трансляции: функция в заголовке). */
-        static time_t said;
-        time_t now = time(NULL);
-        if (now - said >= 10) {
-            said = now;
+        static _Atomic uint32_t said;
+        uint32_t last = atomic_load_explicit(&said, memory_order_relaxed);
+        struct timespec ts = {0};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint32_t now = (uint32_t)ts.tv_sec + 1;    /* ноль — ещё не писали */
+        if ((!last || now - last >= 10) &&
+            atomic_compare_exchange_strong_explicit(&said, &last, now, memory_order_relaxed,
+                                                    memory_order_relaxed)) {
             fprintf(stderr, "steer[warn] связь с узлом: в очереди отправки было бы %zu байт при пределе %d — узел "
                             "заказывает ответы (PING, SETTINGS, ping), не читая их; связь закрыта\n",
-                    outq_pending(q) + n, (int)OUTQ_MAX);
+                    n > SIZE_MAX - outq_pending(q) ? SIZE_MAX : outq_pending(q) + n, (int)OUTQ_MAX);
         }
         errno = ENOBUFS;
         return -1;
