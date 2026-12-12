@@ -136,3 +136,24 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
 
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')
+
+# Возобновление после срока задания не получает квитанции на создание.
+# При отказе PATCH или пробы новое устройство внутри этого вызова не создаём.
+for failure in ('enable', 'proof'):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, SLOT='cf.2', LATE_PROOF='1')[0][-1].startswith('job_deadline:')
+        receipt = d/'one.pending'
+        if failure == 'enable':
+            receipt.write_text(receipt.read_text().replace('step=\n', 'step=enable\n'))
+            opts = dict(SCRIPT='503')
+        else:
+            opts = dict(REJECT='all')
+        lines, _ = run(d, 2, SLOT='cf.2', **opts)
+        assert not posts(lines) and not (d/'one').exists(), (failure, lines)
+        if failure == 'enable':
+            assert lines[-1].startswith('registration_failed:') and receipt.exists(), lines
+            assert run(d, 3, SLOT='cf.2')[0][-1] == 'ok'
+        else:
+            assert lines[-1] == 'key_not_accepted' and not receipt.exists(), lines
+            assert run(d, 121, SLOT='cf.2')[0] == ['rate_limited']

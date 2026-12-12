@@ -659,7 +659,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
     if (cancelled(&x, why, wn)) return -1;
     if (deadline && deadline <= x.deadline_ms / 1000) x.deadline_ms = deadline * 1000;
     size_t pi = 0, start = 0, i = REG_COUNT;
-    int fresh = 1, keep = 0, rejected = 0, external_tried = 0, resume_uncertain = 0;
+    int fresh = 1, keep = 0, rejected = 0, external_tried = 0;
     struct wb_clock c;
     int64_t wait;
     if (wb_clock_read(&c)) {
@@ -715,8 +715,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         create_new = 1;
     }
     if (staged) {
-        resume_uncertain = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
-        x.unknown = resume_uncertain;
+        x.unknown = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
         keep = 1;
     }
     struct wb_reg_policy policy;
@@ -775,7 +774,8 @@ next:
         if (enabled < 0) goto end;
         if (enabled > 0) {
             report_attempt(&x, NULL);
-            if (!strcmp(r->step, "enable_only")) goto failed;
+            /* У продолжения .pending нет новой квитанции на POST. */
+            if (staged || !strcmp(r->step, "enable_only")) goto failed;
             /* Preserve a known PATCH to resume after a crash. Never replay a POST. */
             strcpy(r->step, "enable_only");
             if (!r->pub[0] || wb_reg_save(pending, r)) goto io_error;
@@ -841,7 +841,7 @@ reject:
         if (wb_reg_save(pending, r)) goto io_error;
     } else if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) goto io_error;
     keep = 0;
-    if ((!create_new && !staged) || resume_uncertain || external_tried) goto failed;
+    if (!create_new || external_tried) goto failed;
     create_new = fresh = 1;
     start = i + 1;
     if (start < REG_COUNT) goto next;
