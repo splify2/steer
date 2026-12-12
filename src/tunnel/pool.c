@@ -1594,8 +1594,9 @@ static int pl_spare_tail(unsigned d, unsigned i) {
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     struct pl_sess *s = sess;
-    if (!s->node) {
-        /* Запасная: к живым слотам по кругу. */
+    if (!s->opened || !s->node) {
+        /* Привязка потока задаётся в pl_flow_open. У запасной после истечения
+         * срока или отказа остаётся старый node, выбираем живой слот заново. */
         pthread_mutex_lock(&g_pl.mu);
         int pick = -1;
         for (int d = 0; d < g_pl.n && pick < 0; d++) {
