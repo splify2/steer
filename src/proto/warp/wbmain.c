@@ -1955,7 +1955,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             snprintf(rotate_path, sizeof rotate_path, "%s/%s.rotate", w->etc, m->stem);
             wb_work_phase(work, r->slot, "register");
             if (reregister)
-                LOG("%s: ключ не принят Cloudflare%s — перерегистрирую\n", m->name,
+                LOG("%s: нет рукопожатия WARP%s — перерегистрирую\n", m->name,
                     key->fresh ? " (точка отвечает ключу разведки)" :
                     cand ? " (повторная попытка)" : " (нет подтверждения ключа, туннель не ожил)");
             if (provision_member(m, prepare, rotate_path, m->name, reregister, pt.ip, pt.port,
@@ -2444,8 +2444,6 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
             if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) m->retry_at = time(NULL) + row.retry;
             pthread_mutex_unlock(&w->counters);
         }
-        if (strcmp(row.error, WB_CANCEL_OWNER))
-            row.error = WB_KEY_REJECTED;
     } else {
         row.state = "reregistered";
     }

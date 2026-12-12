@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define WB_KEY_REJECTED "key_rejected"
-#define WB_KEY_REJECTED_MSG "Cloudflare не принимает ключ туннеля WARP"
+#define WB_KEY_REJECTED_MSG "Нет рукопожатия WARP. Проверьте сеть и доступность точек через steer warp-scan."
 
 static inline void wb_cc_normalize(char cc[3]) {
     for (int i = 0; i < 2; ++i) {

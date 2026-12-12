@@ -675,7 +675,7 @@ static void rejected_key_repair(void) {
     int staged = staged_refreshes, old = refreshes;
     assert(auto_one(&w, 2, 0) && key_attempts == 1 && m->recovery && !m->ok);
     assert(staged_refreshes == staged + 1 && refreshes == old + 1); /* old key failed, including rollback */
-    assert(!strcmp(w.fix.slot[2].result, WB_KEY_REJECTED) && !strcmp(m->paused, "rate_limited"));
+    assert(!strcmp(w.fix.slot[2].result, "rate_limited") && !strcmp(m->paused, "rate_limited"));
     assert(!strcmp(m->reg.priv, "old") && !holds);
     fclose(w.snapshot);
     w.snapshot = NULL; /* retries must not require another scan */
