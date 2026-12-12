@@ -358,24 +358,25 @@ static int same_key(const char *a, const char *b) {
     explicit_bzero(y, sizeof y);
     return equal;
 }
-/* Даже после потери .reg живой AWG продолжает использовать ключ
- * из .conf. В файле wb_conf_write он сразу за заголовком интерфейса. */
+/* Даже после потери .reg живой AWG продолжает использовать ключ из .conf.
+ * При смене профиля wb_image_peer вставляет перед ключом блок J и длинную I1. */
 static int conf_uses_key(int dir, const char *name, const char *key) {
     int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno != ENOENT;
-    char buf[128];
     struct stat st;
-    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, sizeof buf - 1) : -1;
-    close(fd);
-    if (n < 0) return 1;
-    buf[n] = 0;
-    char *value = strstr(buf, "\nPrivateKey = ");
+    FILE *f = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size <= WB_IMAGE_MAX ? fdopen(fd, "r") : NULL;
+    if (!f) { close(fd); return 1; }
+    char buf[WB_I1_MAX + 32];
     int same = 0;
-    if (value) {
-        value += sizeof "\nPrivateKey = " - 1;
+    while (fgets(buf, sizeof buf, f)) {
+        if (strncmp(buf, "PrivateKey = ", sizeof "PrivateKey = " - 1)) continue;
+        char *value = buf + sizeof "PrivateKey = " - 1;
         value[strcspn(value, " \t\r\n")] = 0;
         same = same_key(value, key);
+        break;
     }
+    same |= !!ferror(f);
+    fclose(f);
     explicit_bzero(buf, sizeof buf);
     return same;
 }

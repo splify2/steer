@@ -982,6 +982,17 @@ int main(int argc, char **argv) {
     struct wb_conf orphan = {.reg = &foreign, .endpoint = "192.0.2.9:500", .addr = 1};
     assert(!wb_conf_write("other-1.conf", &orphan));
     assert(!identity_free(&w, w.scan.reg_path, &foreign));
+    /* После смены маски строка ключа идёт за длинной I1. */
+    struct wb_slot reshaped;
+    struct wb_shape shape = {0};
+    const char *mask;
+    assert(wb_mask(0, shape.i1, sizeof shape.i1, &mask));
+    struct wb_endpoint ep = {.ip = "192.0.2.9", .port = 500};
+    assert(!wb_slot_start(&reshaped, dir, "other-1", job.t.id, rev));
+    assert(!wb_image_peer(&reshaped.r.next, &ep, NULL, &shape));
+    assert(!wb_slot_stage(&reshaped) && !wb_slot_decide(&reshaped, WB_SWITCHING));
+    assert(!wb_slot_decide(&reshaped, WB_COMMITTED) && !wb_slot_publish(&reshaped) && !wb_slot_retire(&reshaped));
+    assert(!identity_free(&w, w.scan.reg_path, &foreign));
     assert(!unlink("other-1.conf") && identity_free(&w, w.scan.reg_path, &foreign));
     FILE *old_mask = fopen("mask", "w");
     assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));
