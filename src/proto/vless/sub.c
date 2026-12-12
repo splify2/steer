@@ -31,6 +31,15 @@
 /* Метка негодного encryption: разбор не удался, причина названа в node_usable. */
 static const char SUB_BAD_ENC[] = "!encryption";
 
+/* В старых конфигах Xray закрепляли всю цепочку. Подмена проверкой
+ * отдельного сертификата (pcs) меняла бы требование подписки. */
+#define CHAIN_PIN "pinnedPeerCertificateChainSha256"
+static void reject_chain_pin(struct vless_node *n) {
+    static const char why[] = CHAIN_PIN ": хеш цепочки не поддержан";
+    _Static_assert(sizeof why <= sizeof n->skip_reason, "причина отказа обрезана");
+    memcpy(n->skip_reason, why, sizeof why);
+}
+
 /* encryption узла. Пусто и «none» — шифрования нет. Остальное обязано разобраться по правилу Xray
  * (vencp.h): иначе узел помечается меткой и отбраковывается в node_usable. Значение приходит уже
  * раскодированным, с завершающим нулём. */
@@ -55,6 +64,7 @@ static int node_usable(struct vless_node *n);
  * (sl_link_param). */
 static int vless_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET_PCT(n, flow, v, vlen);
+    else if (klen == sizeof CHAIN_PIN - 1 && !strncasecmp(k, CHAIN_PIN, klen)) reject_chain_pin(n);
     else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) {
         char enc[5];
         n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp")
@@ -321,6 +331,7 @@ static void xray_security(struct sj *j, struct vless_node *n) {
         }
         else if (reality) sj_skip(j);
         else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
+        else if (ci_eq(k2, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
         else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
             char pv[1100] = "";
             sj_str(j, pv, sizeof pv);
@@ -600,6 +611,7 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
     char k[64], alpn[sizeof n->alpn] = "";
     while (sj_obj_key(j, &f, k, sizeof k) == 0) {
         if (!strcmp(k, "alpn")) json_alpn(j, alpn, sizeof alpn);
+        else if (ci_eq(k, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
         else if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
         else if (!strcmp(k, "server_name")) sj_str(j, n->sni, sizeof n->sni);
         else if (!strcmp(k, "insecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
@@ -1187,6 +1199,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
     if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
+    if (yf_geti(f, CHAIN_PIN) || yf_geti(f, CHAIN_PIN ".0")) reject_chain_pin(n);
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
     if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
     /* Clash/mihomo: `fingerprint` — SHA-256 сертификата узла (то же, что pinnedPeerCertSha256 Xray),

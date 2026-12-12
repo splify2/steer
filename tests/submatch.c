@@ -1784,6 +1784,35 @@ int main(void) {
         const char bom[] = "\xef\xbb\xbf[]";
         check("UTF-8 BOM", "[]", vless_sub_text(bom, sizeof(bom)-1, dec, sizeof dec));
         check("base64 UTF-8 BOM", "[]", vless_sub_text("77u/W10=", 8, dec, sizeof dec));
+        /* Старое поле задавало отпечаток цепочки. Рабочий pcs и явное
+         * разрешение insecure не могут заменить эту проверку. */
+#define PIN64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        const char *chain[] = {
+            XO("{\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]},\"security\":\"tls\"}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":\"old\","
+               "\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pcs\":\"" PIN64 "\",\"PinnedPeerCertificateChainSha256\":[]}}"),
+            "vless://u@h:443?pinnedPeerCertificateChainSha256=old&security=tls&pcs=" PIN64,
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+            "\"tls\":{\"enabled\":true,\"pinnedPeerCertificateChainSha256\":[\"old\"]}}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: [old]}",
+        };
+        for (size_t i = 0; i < sizeof chain / sizeof *chain; i++) {
+            vless_set_insecure(i & 1);
+            n = vless_parse_sub(chain[i], nodes, 4, &st);
+            check_n("закрепление цепочки: явный отказ даже с pcs", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 &&
+                    strstr(st.reasons[0].reason, "pinnedPeerCertificateChainSha256") &&
+                    strstr(st.reasons[0].reason, "цепочк") && !strcmp(st.reasons[0].example, "h:443"));
+        }
+        vless_set_insecure(0);
+        n = vless_parse_sub(XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+                            nodes, 4, &st);
+        check("закрепление сертификата по-прежнему работает", PIN64, n && nodes[0].pcs ? nodes[0].pcs : "");
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"password\":\"k\"},"
+                               "\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]}}"), nodes, 4, &st);
+        check_n("невыбранная секция TLS не влияет на REALITY", 1, n);
+#undef PIN64
 #undef XO
     }
     /* ---- ссылка: порт и границы имени --------------------------------------- */

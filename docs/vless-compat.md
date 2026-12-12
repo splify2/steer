@@ -133,7 +133,7 @@
 | Другие uTLS-профили | `ios`, `android`, `edge`, `360`, `qq`, `randomized`, `randomizednoalpn`, `hellogolang`, исторические версии и `unsafe` зависят от реализации Xray и типа защиты | Нет | Имена без отдельного профиля дают Chrome. Нет побайтовой эквивалентности всем версиям uTLS |
 | `pinnedPeerCertSha256` | `pcs`, SHA-256 DER в hex, через запятую. В YAML это `fingerprint` | Да | Да. Лист и удостоверяющий центр проверяются по-разному, см. [проверку сертификата](vless.md#проверка-сертификата-узла) |
 | `verifyPeerCertByName` | `vcn`, имена через запятую | Да | Да |
-| `pinnedPeerCertificateChainSha256` | Старое закрепление цепочки, отсутствует в текущем `TLSConfig` | Нет | Нет. Обычная проверка сертификата не обеспечивает такое закрепление. Не использовать это поле как гарантию проверки цепочки в Steer |
+| `pinnedPeerCertificateChainSha256` | Старое закрепление цепочки, отсутствует в текущем `TLSConfig` | Игнорировалось | Узел отклоняется с пояснением даже при наличии `pcs` или разрешённом `insecure`. Хеш цепочки не равен хешу сертификата или SPKI. У Xray проверяется только выбранная секция защиты |
 | `certificate_public_key_sha256` | sing-box, SHA-256 SPKI | Да | Да, отдельно от `pcs` |
 | `allowInsecure` | `allowInsecure`/`insecure`, `skip-cert-verify` в YAML. Xray удалил `allowInsecure: true` | Требует разрешения в спеке | Как прежде, подписка сама не отключает проверку |
 | `echConfigList` | `ech`, `ech-opts.config`, `tls.ech.config` | Готовый список base64 | Да, X25519, HKDF-SHA256 и AES-128-GCM либо ChaCha20-Poly1305. Нет DNS-загрузки, `echSockopt`, HRR с ECH и повтора с открытым именем |
