@@ -228,6 +228,9 @@ int xp_serve_report(struct xs_session *s,const struct xs_conf *c,const struct xs
     if (mesh || op==XP_RELAY) {
         if (!xp_load(&l,list,c) || xc_x25519_public(sec->priv,me) || !lookup(&l,me) ||
             (mesh && (!lookup(&l,s->key) || !memcmp(me,s->key,32)))) return -1;
+        const uint8_t *leaf=xs_leaf(&c->trust,NULL);
+        const char *name=lookup(&l,me)->name;
+        if (!leaf || leaf[5]!=strlen(name) || memcmp(leaf+64,name,leaf[5])) return -1;
     }
     if (mesh && strcmp(lookup(&l,s->key)->name,s->channel.peer.name)) return -1;
     if (op==XP_PROBE) {

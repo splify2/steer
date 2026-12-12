@@ -967,6 +967,10 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         uint8_t pub[32];
         struct xs_cert me;
         const struct xs_trust *t = &s->conf->trust;
+        if (*t->expected && s->stream_port && s->stream_port!=s->conf->peer[0].endpoint_port) {
+            fprintf(stderr, LOG_W "порт именованной ноды задан подписанным каталогом\n");
+            return 2;
+        }
         if (xc_x25519_public(s->sec->priv, pub) ||
             xs_cert_verify(t, t->chain, t->chain_n, pub, 0, XS_TUN, (uint64_t)time(NULL), &me)) {
             fprintf(stderr, LOG_W "для xtun нужен действующий сертификат устройства с правом xtun\n");

@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "xsquic.h"
+#include "xsconf.h"
 
 /* У статических профилей без net1 нет ngtcp2. */
 #if defined(STEER_NET1_PLUGIN_xsteer) || defined(QC_WITH_SERVER) || defined(STEER_LIBSTEER)
@@ -192,7 +193,6 @@ int xs_quic_stats(int fd, struct qc_stats *out) { (void)fd; (void)out; return -1
 int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; return -1; }
 #endif
 
-#include "xsconf.h"
 
 /* qc_open загружает корень синхронно. IP берётся только из проверенной записи XSN3. */
 int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
