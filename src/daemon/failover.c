@@ -3247,7 +3247,7 @@ static void fo_step(struct fo_run *r) {
                 for (size_t k = 0; k < r->cand_n; k++) {
                     struct folat_rec rc;
                     r->ms[k] = -1;
-                    if (folat_rec_get(r->st, o->name, fog_lat_key(r->cand[k]), &rc)) {
+                    if (folat_rec_get(r->st, o, r->cand[k], r->cand[k]->device, &rc)) {
                         long age = mono_now() - rc.at;
                         r->ms[k] = rc.ms;
                         /* У демона срок замера — его таймер (folat.c), а не проход. */
@@ -3296,6 +3296,7 @@ static void fo_step(struct fo_run *r) {
                     rec[k].ms4 = mine && r->v6 ? r->ms4[k] : -2;
                     rec[k].ms6 = mine && r->v6 ? r->ms6[k] : -2;
                     rec[k].at = now;
+                    rec[k].target = folat_target(o, r->cand[k]->device);
                 }
                 folat_rec_put(r->st, o->name, r->cand, rec, r->cand_n, r->lat_extern);
                 free(rec);

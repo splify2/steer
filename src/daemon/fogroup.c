@@ -18,8 +18,7 @@
  *             состояния роутера — tmpfs), пишется только при изменении, атомарно и с fsync;
  *   groups  — `группа член|- живые,через,запятую|-`: итог прохода для status и для следующего
  *             прохода (кто был выбран — у вложенных групп устройство листа неоднозначно);
- *   latency — прежняя запись замеров; у именованного члена ключ — его имя, у безымянного —
- *             устройство (fog_lat_key).
+ *   latency — замеры по ключу члена (fog_lat_key) и отпечатку URL и устройства (folat.c).
  *
  * СВЕРКА КАРТЫ balance — по факту в ядре (nfv_map_read), а не по памяти, тем же доводом, что
  * сверка маршрутизации в failover.c: после apply или внешней правки прежняя копия карты
@@ -226,7 +225,8 @@ static int pick_known(const struct spec *sp, struct fo_store *st, const struct o
         for (size_t k = 0; k < n; k++) {
             struct folat_rec rc;
             ms[k] = -1;
-            if (alive[k] && folat_rec_get(st, go->name, fog_lat_key(spec_out(sp, g->members[k])), &rc))
+            const struct output *m = spec_out(sp, g->members[k]);
+            if (alive[k] && folat_rec_get(st, go, m, m->device, &rc))
                 ms[k] = rc.ms;
         }
         int p = group_latency_pick(ms, n, group_tolerance_ms(g), &best);
@@ -515,7 +515,6 @@ int fog_groups_alive(struct fo_store *st, const struct spec *sp, const struct ou
 
 void fog_adopt(struct spec *sp, struct fo_store *st) {
     char *groups = rec_read(st, "groups"), *sel = rec_read(st, "select");
-    char *lat = rec_read(st, "latency");
     for (size_t i = 0; i < sp->out_n; i++) {
         struct group_cfg *g = (struct group_cfg *)out_group(&sp->out[i]);
         if (!g) continue;
@@ -545,9 +544,9 @@ void fog_adopt(struct spec *sp, struct fo_store *st) {
             g->lat_ms[k] = -1;
             g->lat4_ms[k] = g->lat6_ms[k] = -2;
         }
-        for (size_t k = 0; lat && k < g->members_n; k++) {
+        for (size_t k = 0; g->pick == PICK_LATENCY && k < g->members_n; k++) {
             struct folat_rec rc;
-            if (!folat_rec_get(st, sp->out[i].name, fog_lat_key(spec_out(sp, g->members[k])), &rc))
+            if (!folat_rec_get(st, &sp->out[i], spec_out(sp, g->members[k]), NULL, &rc))
                 continue;
             g->lat_ms[k] = rc.ms;
             g->lat4_ms[k] = rc.ms4;
@@ -556,7 +555,6 @@ void fog_adopt(struct spec *sp, struct fo_store *st) {
     }
     free(groups);
     free(sel);
-    free(lat);
 }
 
 /* ---- select ------------------------------------------------------------------------------- */
