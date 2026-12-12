@@ -290,7 +290,7 @@ static void json_alpn(struct sj *j, char *out, size_t cap) {
 
 static void xray_security(struct sj *j, struct vless_node *n) {
     int reality = !strcmp(n->security, "reality");
-    char password[sizeof n->pbk] = "";
+    const char *public_key = NULL;
     int f2 = 1;
     char k2[64];
     while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
@@ -301,8 +301,8 @@ static void xray_security(struct sj *j, struct vless_node *n) {
             if (!sj_str_soft(j, fp, sizeof fp)) sl_set_fp(n, fp);
             else sj_skip(j);
         }
-        else if (reality && !strcmp(k2, "password")) sj_str(j, password, sizeof password);
-        else if (reality && !strcmp(k2, "publicKey")) sj_str(j, n->pbk, sizeof(n->pbk));
+        else if (reality && !strcmp(k2, "password")) sj_str(j, n->pbk, sizeof n->pbk);
+        else if (reality && !strcmp(k2, "publicKey")) { public_key = j->p; sj_skip(j); }
         else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
         else if (reality && (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv"))) {
             char *pv = malloc(4096);
@@ -330,7 +330,12 @@ static void xray_security(struct sj *j, struct vless_node *n) {
         else sj_skip(j);
     }
     /* У REALITY непустой password заменяет publicKey независимо от порядка ключей. */
-    if (password[0]) strcpy(n->pbk, password);
+    if (public_key && !n->pbk[0]) {
+        const char *end = j->p;
+        j->p = public_key;
+        sj_str(j, n->pbk, sizeof n->pbk);
+        j->p = end;
+    }
 }
 
 /* Сначала запоминаем начало секций. Выбор транспорта и защиты может идти
@@ -470,7 +475,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
         if (strcmp(k, "vnext") != 0) { sj_skip(j); continue; }
         int fa = 1, taken = 0;
         while (sj_arr_next(j, &fa) == 0) {
-            if (taken) { sj_skip(j); continue; }
+            if (taken || *j->p != '{') { sj_skip(j); continue; }
             taken = 1;
             int fo = 1;
             char k2[64];
@@ -481,7 +486,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
                 } else if (!strcmp(k2, "users")) {
                     int fu = 1, u_taken = 0;
                     while (sj_arr_next(j, &fu) == 0) {
-                        if (u_taken) { sj_skip(j); continue; }
+                        if (u_taken || *j->p != '{') { sj_skip(j); continue; }
                         u_taken = 1;
                         int fu2 = 1;
                         char k3[64];
@@ -700,18 +705,14 @@ static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, st
     }
 }
 
-/* Один outbound sing-box уже прочитан в поля; здесь — свести в узел. Вызывается из xray_outbound,
- * когда встретился ключ type (у Xray его на этом уровне нет). */
-static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, size_t proto_n) {
-    /* Возврат сюда после первого ключа невозможен: разбор идёт единым проходом в xray_outbound,
-     * поэтому функция читает остаток объекта сама. */
+/* Исходящий sing-box. Тип уже проверен при просмотре ключей объекта. */
+static void sb_outbound_body(struct sj *j, struct vless_node *n) {
     int first = 1, tls_on = 0, reality = 0;
     char k[64];
     struct sb_ws w; struct upg_cfg u;
     memset(&w, 0, sizeof w); memset(&u, 0, sizeof u);
     while (sj_obj_key(j, &first, k, sizeof k) == 0) {
-        if (!strcmp(k, "type")) sj_str(j, proto, proto_n);
-        else if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof n->name); sl_utf8_trim_tail(n->name); }
+        if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof n->name); sl_utf8_trim_tail(n->name); }
         else if (!strcmp(k, "server")) sj_str(j, n->host, sizeof n->host);
         else if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
         else if (!strcmp(k, "uuid")) sj_str(j, n->uuid, sizeof n->uuid);
@@ -736,57 +737,45 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, si
     }
 }
 
-/* Один outbound. 1 — это узел vless и он записан в n, 0 — не наш. */
-static int xray_outbound_run(struct sj *j, struct vless_node *n);
-static int xray_outbound(struct sj *j, struct vless_node *n) {
-    j->cut = 0;
-    int ours = xray_outbound_run(j, n);
-    /* Строка не влезла в поле узла: узел помечается, и node_usable отвергнет его с шириной поля
-     * (sl_link_usable_pre). Для чужого протокола пометка ни к чему. */
-    if (ours && j->cut == SIZE_MAX) sl_mark_cut(n, "нулевой байт в значении", 1);
-    else if (ours && j->cut) sl_mark_cut(n, "значение", j->cut);
-    j->cut = 0;
-    return ours;
-}
-
-static int xray_outbound_run(struct sj *j, struct vless_node *n) {
-    memset(n, 0, sizeof(*n));
-    /* Умолчание транспорта — tcp, как у ссылки: конфиг без streamSettings или без network
-     * законен (так и подразумевает Xray), а пустое слово давало «транспорт  не поддержан». */
-    snprintf(n->type, sizeof(n->type), "tcp");
-    int first = 1, is_vless = 0;
-    char k[64], proto[32] = "";
-    /* Какой это формат — Xray (protocol) или sing-box (type)? Предпросмотр ключей верхнего уровня, как
-     * у remarks: порядок ключей не задан, а разбор идёт единым проходом. */
-    {
-        const char *save = j->p;
-        int f0 = 1, has_protocol = 0, has_type = 0;
-        char k0[64];
-        while (sj_obj_key(j, &f0, k0, sizeof k0) == 0) {
-            if (!strcmp(k0, "protocol")) has_protocol = 1;
-            else if (!strcmp(k0, "type")) has_type = 1;
-            sj_skip(j);
-        }
-        j->p = save;
-        if (has_type && !has_protocol) {
-            sb_outbound_body(j, n, proto, sizeof proto);
-            return !strcmp(proto, "vless");
-        }
-    }
-    /* Порядок ключей в JSON не задан, поэтому protocol может оказаться ПОСЛЕ settings.
-     * Значит читаем всё, а решаем в конце: разбор чужого исходящего в свободные поля никому
-     * не вредит, потому что узел всё равно не будет взят. */
-    while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (!strcmp(k, "protocol")) sj_str(j, proto, sizeof(proto));
+static void xray_outbound_body(struct sj *j, struct vless_node *n) {
+    char k[64];
+    int first = 1;
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
         /* tag из конфигурации Xray обрезается тем же байтовым пределом, что и имя из
          * фрагмента ссылки, — и рвётся так же. */
-        else if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
+        if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
         else if (!strcmp(k, "settings")) xray_settings(j, n);
         else if (!strcmp(k, "streamSettings")) xray_stream(j, n);
         else sj_skip(j);
     }
-    is_vless = !strcmp(proto, "vless");
-    return is_vless;
+}
+
+/* Сначала определяем протокол. У чужих исходящих даже знакомые ключи
+ * имеют другие типы. Их разбор как VLESS мог остановить весь массив.
+ * Внешний указатель сразу оставляем за объектом, поля читаем своей копией. */
+static int xray_outbound(struct sj *j, struct vless_node *n) {
+    struct sj body = { .p = j->p };
+    const char *protocol = NULL, *type = NULL;
+    int first = 1;
+    char k[64];
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        if (!strcmp(k, "protocol")) protocol = j->p;
+        else if (!strcmp(k, "type")) type = j->p;
+        sj_skip(j);
+    }
+    if (!protocol && !type) return 0;
+    struct sj kind = { .p = protocol ? protocol : type };
+    char proto[sizeof "vless"];
+    if (sj_str(&kind, proto, sizeof proto) || kind.cut || strcmp(proto, "vless")) return 0;
+
+    memset(n, 0, sizeof(*n));
+    strcpy(n->type, "tcp");
+    if (protocol) xray_outbound_body(&body, n);
+    else sb_outbound_body(&body, n);
+
+    if (body.cut == SIZE_MAX) sl_mark_cut(n, "нулевой байт в значении", 1);
+    else if (body.cut) sl_mark_cut(n, "значение", body.cut);
+    return 1;
 }
 
 /* Имя, которое панель показала человеку, лежит в remarks КОНФИГА, а не в tag исходящего.

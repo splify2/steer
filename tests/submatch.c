@@ -1745,6 +1745,21 @@ int main(void) {
         check_n("ссылка: нулевой байт не обрезает id до чужого", 0, (long)n);
         n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":{\"path\":\"/lab\\u0000more\"}}"), nodes, 4, &st);
         check_n("JSON: нулевой байт не обрезает путь", 0, (long)n);
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"publicKey\":"
+            "\"012345678901234567890123456789012345678901234567890123456789abcd\","
+            "\"password\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}}"), nodes, 4, &st);
+        check("Reality: ширина заменённого publicKey не влияет на password",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", n ? nodes[0].pbk : "");
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"password\":\"\","
+            "\"publicKey\":\"012345678901234567890123456789012345678901234567890123456789abcd\"}}"), nodes, 4, &st);
+        check_n("Reality: пустой password не отменяет проверку publicKey", 0, (long)n);
+        n = vless_parse_sub("{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[null,"
+            "{\"address\":\"host\",\"port\":443,\"users\":[null,{\"id\":\"first\"},{\"id\":\"second\"}]}]}}]}",
+            nodes, 4, &st);
+        check("Xray: выбираем первый объект в vnext и users после null", "first", n ? nodes[0].uuid : "");
+        n = vless_parse_sub("{\"outbounds\":[{\"protocol\":\"other\",\"settings\":{\"address\":[\"a\"]}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\"}}]}", nodes, 4, &st);
+        check_n("Xray: чужой settings.address перед VLESS не обязан быть строкой", 1, (long)n);
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);
