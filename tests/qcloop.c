@@ -106,7 +106,7 @@ struct srv {
     struct qc *q;
     int hs, closed, close_reason;
     size_t stream_in, dg_in;
-    int nested_tx;
+    int nested_tx, small_seen;
 };
 
 static void srv_hs(void *u) { ((struct srv *)u)->hs = 1; }
@@ -123,6 +123,7 @@ static void srv_stream(void *u, int64_t sid, const uint8_t *d, size_t n, int fin
 static void srv_dg(void *u, const uint8_t *d, size_t n) {
     struct srv *s = u;
     s->dg_in++;
+    if (n == 21 && d[0] == 1) s->small_seen = 1;
     struct qc_stats before, after;
     qc_stats_get(s->q, &before);
     (void)qc_datagram_send(s->q, d, n);
@@ -374,6 +375,8 @@ static void scenario_fail(const char *name, const char *alpn, const char *sni, c
  * не влезавшая в пакет, оставалась головой очереди навсегда, и всё соединение замирало. */
 static int c_bigdg_done(struct srv *s, struct cli *c) { (void)s; return c->fin; }
 
+static int small_received(struct srv *s, struct cli *c) { (void)c; return s->small_seen; }
+
 static void scenario_bigdg(void) {
     struct srv s;
     struct cli c;
@@ -416,7 +419,9 @@ static void scenario_bigdg(void) {
     check("крупные датаграммы: малая датаграмма принята", 0, qc_datagram_send(c.q, small, sizeof small));
     check("крупные датаграммы: после них эхо потока вернулось (соединение не замерло)", 1,
           pump(&s, &c, c_bigdg_done, 3000));
-    check("крупные датаграммы: после них дошла и малая", 1, s.dg_in > got_before);
+    /* FIN потока может опередить отправку датаграммы по таймеру пейсинга.
+     * Ждём именно её: прирост счётчика мог дать и запоздавший большой пакет. */
+    check("крупные датаграммы: после них дошла и малая", 1, pump(&s, &c, small_received, 3000));
     free(c.sendbuf);
     qc_free(c.q);
     qc_free(s.q);
