@@ -143,6 +143,27 @@ printf 'SRS\001' > "$T/bad.body"; printf 'мусормусормусор' >> "$T
 "$STEER" srs-read "$T/bad.body" >/dev/null 2>"$T/e4"
 check "тело не zlib — отказ" "1" "$?"
 
+# Правильная контрольная сумма сама по себе не подтверждает структуру набора.
+python3 - "$T" <<'PY'
+from pathlib import Path
+import sys, zlib
+def put(name, body, tail=b'', bad_window=False):
+    data = zlib.compress(body)
+    if bad_window:
+        data = bytes([0x88, -(0x88 << 8) % 31]) + data[2:]
+    (Path(sys.argv[1]) / name).write_bytes(b'SRS\x01' + data + tail)
+put('varint', b'\x80' * 9 + b'\x02')
+put('package', bytes([1, 0, 13, 0, 255, 0]))
+put('nul', bytes([1, 0, 13, 1, 3]) + b'a\x00b\xff\x00')
+put('mode', bytes([1, 1, 2, 1, 0, 255, 0, 0]))
+put('tail', b'\0', tail=b'x')
+put('window', b'\0', bad_window=True)
+PY
+for broken in varint package nul mode tail window; do
+    "$STEER" srs-read "$T/$broken" >/dev/null 2>"$T/broken.err"
+    check "повреждённое поле $broken — отказ" 1 "$?"
+done
+
 # ---- пути вывода ----------------------------------------------------------------------
 # Без --prefixes-out подсети идут туда же, куда домены: так набор можно посмотреть одной
 # командой, и именно поэтому такой файл объявлен негодным к применению.

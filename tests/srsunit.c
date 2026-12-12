@@ -644,6 +644,10 @@ static void t_l4(void) {
     struct l4match back;
     check("текст сужения читается обратно", 0, l4_from_text(t, strlen(t), &back));
     check("… в то же самое", 1, l4match_same(&back, &u2));
+    const char *bad[] = { "udp/18446744073709551617", "tcp/3-18446744073709551621",
+                          "udp+80", "tcp/80/443" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        check(bad[i], -1, l4_from_text(bad[i], strlen(bad[i]), &back));
     check("испорченный текст — отказ", -1, l4_from_text("udp/9-1", 7, &back));
 }
 

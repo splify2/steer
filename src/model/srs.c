@@ -263,7 +263,8 @@ static int file_open(const char *path, struct srs_file *f, struct stat *st, stru
     const unsigned char *z = f->map + 4;
     size_t zn = f->size - 4;
     unsigned cmf = z[0], flg = z[1];
-    if (zn < 6 || (cmf & 0x0F) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
+    if (zn < 6 || (cmf & 0x0F) != 8 || (cmf >> 4) > 7 ||
+        ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
         file_close(f);
         return errf(e, path, "тело сжато не zlib-ом (CMF %02x FLG %02x)", cmf, flg);
     }
@@ -339,10 +340,11 @@ static uint64_t rd_uvarint(struct rd *r) {
     for (;;) {
         const unsigned char *q = rd_take(r, 1);
         if (!q) return 0;
+        /* В десятом байте помещается только старший бит числа. */
+        if (shift == 63 && *q > 1) { r->err = 1; return 0; }
         v |= (uint64_t)(*q & 0x7F) << shift;
         if (!(*q & 0x80)) return v;
         shift += 7;
-        if (shift > 63) { r->err = 1; return 0; }  /* больше 64 бит — не наш файл */
     }
 }
 
@@ -365,6 +367,7 @@ static int rd_finish(struct rd *r, const char *path, struct err *e) {
         return errf(e, path, k > 0 ? "после разбора остались байты" : "тело не распаковалось");
     unsigned long at = r->ps.incnt;
     if (at + 4 > r->zlen) return errf(e, path, "нет контрольной суммы zlib");
+    if (at + 4 < r->zlen) return errf(e, path, "лишние байты после контрольной суммы zlib");
     const unsigned char *t = r->zbody + at;
     unsigned long want = ((unsigned long)t[0] << 24) | ((unsigned long)t[1] << 16) |
                          ((unsigned long)t[2] << 8) | t[3];
@@ -758,13 +761,14 @@ static int scan_default(struct rd *r, struct drule *d) {
         }
         case IT_PACKAGE_NAME: {
             uint64_t n = rd_uvarint(r);
-            if (r->err || n > 100000u) { r->err = 1; return -1; }
+            /* Пустой фильтр приложения не должен стать правилом «весь трафик». */
+            if (r->err || !n || n > 100000u) { r->err = 1; return -1; }
             d->items |= G_PKG;
             for (uint64_t i = 0; i < n; i++) {
                 uint64_t l = rd_uvarint(r);
                 if (r->err || l > MAX_STR) { r->err = 1; return -1; }
                 const unsigned char *q = rd_take(r, (size_t)l);
-                if (!q) return -1;
+                if (!q || !l || memchr(q, 0, (size_t)l)) { r->err = 1; return -1; }
                 if (d->pkg_n == d->pkg_cap) {
                     size_t cap = d->pkg_cap ? d->pkg_cap * 2 : 16;
                     char **v = realloc(d->pkg, cap * sizeof(*v));
@@ -870,7 +874,8 @@ static struct lnode *scan_rule(struct rd *r, int depth, uint32_t *occ, size_t *l
     }
     if (kind == 1) {
         n->logical = 1;
-        n->mode = rd_u8(r) ? 1 : 0;
+        n->mode = rd_u8(r);
+        if (n->mode > 1) { r->err = 1; lnode_free(n); return NULL; }
         uint64_t cnt = rd_uvarint(r);
         if (r->err || cnt > 100000u) { r->err = 1; lnode_free(n); return NULL; }
         /* Каждый ребёнок — узел бюджета: объявленное число сверх остатка отвергается до calloc,
@@ -2098,19 +2103,19 @@ int l4_from_text(const char *s, size_t len, struct l4match *m) {
     else return -1;
     i = 3;
     while (i < len) {
-        if (s[i] != '/' && s[i] != '+') return -1;
+        if (s[i] != (m->ports_n ? '+' : '/')) return -1;
         i++;
-        unsigned long lo = 0, hi;
         size_t st = i;
-        while (i < len && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (unsigned long)(s[i++] - '0');
-        if (i == st || lo > 65535) return -1;
-        hi = lo;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        long lo = port_text((const unsigned char *)s + st, i - st);
+        if (lo < 0) return -1;
+        long hi = lo;
         if (i < len && s[i] == '-') {
             i++;
             st = i;
-            hi = 0;
-            while (i < len && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (unsigned long)(s[i++] - '0');
-            if (i == st || hi > 65535 || hi < lo) return -1;
+            while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+            hi = port_text((const unsigned char *)s + st, i - st);
+            if (hi < lo) return -1;
         }
         if (m->ports_n >= L4_PORTS_MAX) return -1;
         m->ports[m->ports_n].lo = (unsigned short)lo;
