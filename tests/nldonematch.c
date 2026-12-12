@@ -164,6 +164,13 @@ ssize_t __wrap_recv(int fd, void *buf, size_t cap, int flags) {
     return (ssize_t)n;
 }
 
+/* При -O1 glibc может заменить recv на __recv_chk. Проверяем размер так же,
+ * иначе стенд ждал бы ответ в настоящем сокете на подставной запрос. */
+ssize_t __wrap___recv_chk(int fd, void *buf, size_t cap, size_t size, int flags) {
+    if (cap > size) abort();
+    return __wrap_recv(fd, buf, cap, flags);
+}
+
 static int pass, fail;
 static void check(const char *what, long want, long got) {
     if (want == got) { pass++; return; }
