@@ -189,6 +189,15 @@ int main(int argc, char **argv) {
             size_t rn;
             REQUIRE(!xs_dns_query(&s, q, sizeof(q), &r, &rn));
             REQUIRE(rn == sizeof(q) + 16 && r[rn-1] == 7);
+            uint8_t z[] = {12,34,1,0,0,1,0,0,0,0,0,0,2,'a','a',4,'t','e','s','t',3,'x','s','t',0,0,1,0,1};
+            REQUIRE(!xs_dns_query(&s,z,sizeof z,&r,&rn));
+            REQUIRE(rn==sizeof z+32 && r[7]==2 && !memcmp(r+rn-4,(uint8_t[]){10,77,0,1},4));
+            z[sizeof z-3]=28;
+            REQUIRE(!xs_dns_query(&s,z,sizeof z,&r,&rn));
+            REQUIRE(rn==sizeof z+28 && r[7]==1 && r[rn-16]==0xfd);
+            z[13]='z';
+            REQUIRE(!xs_dns_query(&s,z,sizeof z,&r,&rn));
+            REQUIRE(r[3]==3 && !r[7]);
         }
         goto done;
     }
