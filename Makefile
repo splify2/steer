@@ -1254,9 +1254,13 @@ test: warp-candidate-test
 $(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbpolicy.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
+$(BUILD)/warp-ping: tests/warp-ping.c src/proto/warp/wbping.c src/proto/warp/wbping.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=sendto,--wrap=recv -o $@ $(filter %.c,$^)
 .PHONY: warp-scan-test
-warp-scan-test: $(BUILD)/warpscan
+warp-scan-test: $(BUILD)/warpscan $(BUILD)/warp-ping
 	$<
+	$(BUILD)/warp-ping
 test: warp-scan-test
 
 .PHONY: warp-scan-owner-test
