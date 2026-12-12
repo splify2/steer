@@ -29,6 +29,7 @@
 #include "groups.h"
 #include "generate.h"
 #include "unit.h"
+#include "memcap.h"
 
 /* Проба nft -c. Подставляем только процесс пробы, без запуска nft и без прав. */
 static int probe_wait, waits;
@@ -188,6 +189,37 @@ static int build_mode(struct nft_rs *rs, int live) {
 }
 
 static int build(struct nft_rs *rs) { return build_mode(rs, 0); }
+
+/* По очереди отказываем каждому выделению при сборке правил. Список
+ * устройств, карта группы и защита IPv6 должны попасть в дерево целиком. */
+static int fail_at;
+static int no_mem(void) {
+    if (!fail_at || --fail_at) return 0;
+    errno = ENOMEM;
+    return 1;
+}
+void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
+void *__real_realloc(void *, size_t);
+void *__wrap_malloc(size_t n) { return no_mem() ? NULL : __real_malloc(n); }
+void *__wrap_calloc(size_t n, size_t sz) { return no_mem() ? NULL : __real_calloc(n, sz); }
+void *__wrap_realloc(void *p, size_t n) { return no_mem() ? NULL : __real_realloc(p, n); }
+
+static int rules_oom(void *arg) {
+    (void)arg;
+    g_nftc = NFTC_INGRESS;
+    setenv("STEER_NFT_INGRESS", "all", 1);
+    for (int i = 1; ; i++) {
+        struct nft_rs rs;
+        struct err e = {0};
+        nft_rs_init(&rs);
+        fail_at = i;
+        int rc = nft_build(&rs, &g_spec, &g_gr, probe_nat, NULL, 0, &e);
+        nft_rs_free(&rs);
+        if (fail_at) return rc;
+        if (rc != -1 || !e.msg[0]) return -1;
+    }
+}
 
 static const struct group *group_of(const char *out, int domains) {
     for (size_t i = 0; i < g_gr.n; i++)
@@ -574,6 +606,8 @@ static void t_balance(void) {
     struct nft_rs rs;
     if (build(&rs) < 0) return;
     struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
+    check("нехватка памяти при сборке правил — отказ без падения", 1,
+          memcap_run(rules_oom, NULL, 32, 5) >= 0);
     const struct output *top = oname("top"), *in = oname("in"), *res = oname("res"),
                         *a = oname("a"), *b = oname("b"), *c = oname("c");
     char bc[32], bm[32], ic[32], rc[32], mres[32], ma[32], mb[32], mc[32], mtop[32];

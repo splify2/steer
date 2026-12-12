@@ -519,13 +519,13 @@ $(BUILD)/srsunit: tests/srsunit.c tests/unit.h tests/memcap.h $(MODEL_KINDS) $(C
 # Дерево набора правил (src/lib/ir.h): генератор проверяется запросами к дереву, а не текстом —
 # см. шапку tests/irmatch.c. Модули компилятора линкуются с моделью отдельными объектами (само
 # дерево приходит с моделью, MODEL_SRC). Дважды — роутер и телефон (цепочки на output).
-IR_WRAP := -Wl,--wrap=fork,--wrap=waitpid
+IR_WRAP := -Wl,--wrap=fork,--wrap=waitpid,--wrap=malloc,--wrap=calloc,--wrap=realloc
 COMPILE_SRC := $(filter-out $(MODEL_SRC),$(filter src/compile/%,$(CORE_SRC)))
-$(BUILD)/irmatch: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(IR_WRAP) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
-$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(IR_WRAP) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 

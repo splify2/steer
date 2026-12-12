@@ -94,7 +94,7 @@ static void mark_chain(struct nft_table *t, const struct spec *sp, const struct 
 static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct spec *sp,
                           const struct output *g, int depth) {
     const struct group_cfg *gc = out_group(g);
-    for (size_t k = 0; gc && k < gc->members_n && (size_t)depth <= sp->out_n; k++) {
+    for (size_t k = 0; !t->rs->oom && gc && k < gc->members_n && (size_t)depth <= sp->out_n; k++) {
         const struct output *m = spec_out(sp, gc->members[k]);
         if (is_balance(m)) {
             restore_rules(t, c, sp, m, depth + 1);
@@ -118,7 +118,7 @@ static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct
 static void build_one(struct nft_table *t, const struct spec *sp, const struct output *g, int depth, int live) {
     char chain[32], map[32], fall[32];
     group_bal_chain(g, chain, sizeof(chain));
-    if (ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
+    if (t->rs->oom || ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
     group_bal_map(g, map, sizeof(map));
     group_mark_chain(g, fall, sizeof(fall));
     const struct group_cfg *gc = out_group(g);
@@ -146,6 +146,7 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     }
 
     struct nft_chain *c = ir_chain_add(t, ir_strdup(t->rs, chain));
+    if (!c) return;
     /* IPv6. Группа несёт IPv6, только если его несут все члены (свойства группы — пересечение,
      * KC_IPV6): тогда IPv6 раздаётся той же картой и держится той же меткой соединения, а метка
      * члена ведёт в его таблицу IPv6 (ip -6 rule члена). Иначе IPv6 группы — в метку самой группы
