@@ -178,7 +178,9 @@ int main(void) {
     assert(!partial && calls == 2);
     check_reno = 1;
     other.reno = 1;
+    strcpy(other.name, "reno");
     hy2_test_state(&other);
+    assert(calls == 3);
     writing = 0;
     hy2_test_underlay(12);
     assert(probe_idle == 12);
