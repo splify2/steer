@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "vless.h"
 #include "transport.h"
 
@@ -60,6 +61,13 @@ static inline void sl_set_pct_nf(struct vless_node *n, const char *what, char *d
 }
 #define SL_SET_PCT(n, f, v, l) sl_set_pct_nf((n), #f, (n)->f, sizeof((n)->f), (v), (l))
 /* Снять с конца строки неполную последовательность UTF-8. */
+/* Полные имена uTLS длиннее поля fp. Храним короткое имя того же профиля. */
+static inline void sl_set_fp(struct vless_node *n, const char *fp) {
+    if (!strcasecmp(fp, "hellofirefox_148")) fp = "firefox";
+    else if (!strcasecmp(fp, "hellosafari_26_3")) fp = "safari";
+    sl_set_field(n->fp, sizeof n->fp, fp, strlen(fp));
+}
+
 void sl_utf8_trim_tail(char *s);
 /* Имя узла: процентная форма, обрезка по буферу без оборванных знаков. */
 void sl_set_name(char *dst, size_t n, const char *src);
@@ -184,7 +192,8 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->security = n->security;
     t->sni = n->sni;
     t->fp = n->fp;
-    t->pbk = n->pbk;
+    if (!strcmp(n->security, "tls")) t->alpn = n->alpn;
+    else t->pbk = n->pbk;
     t->sid = n->sid;
     t->path = n->path;
     t->service = n->service;

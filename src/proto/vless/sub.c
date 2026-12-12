@@ -262,6 +262,29 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
 
 static int sj_bool(struct sj *j);
 
+/* Панели передают ALPN и массивом, и строкой с запятыми. Длинный
+ * неизвестный список оставляем отпечатку, целиком пропустив его в JSON. */
+static void json_alpn(struct sj *j, char *out, size_t cap) {
+    int first = 1;
+    int r = sj_arr_next(j, &first);
+    out[0] = 0;
+    int full = 0;
+    while (r != 1) {
+        char value[64];
+        if (sj_str_soft(j, value, sizeof value)) sj_skip(j);
+        else if (value[0] && !full) {
+            size_t len = strlen(out);
+            if (len + !!len + strlen(value) >= cap) full = 1;
+            else {
+                if (len) out[len++] = ',';
+                strcpy(out + len, value);
+            }
+        }
+        if (r < 0 || (r = sj_arr_next(j, &first)) < 0) break;
+    }
+    if (full) out[0] = 0;
+}
+
 static void xray_security(struct sj *j, struct vless_node *n) {
     int reality = !strcmp(n->security, "reality");
     char password[sizeof n->pbk] = "";
@@ -271,7 +294,11 @@ static void xray_security(struct sj *j, struct vless_node *n) {
         sj_ws(j);
         if (!strncmp(j->p, "null", 4)) { sj_skip(j); continue; }
         if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
-        else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, n->fp, sizeof(n->fp));
+        else if (!strcmp(k2, "fingerprint")) {
+            char fp[48];
+            if (!sj_str_soft(j, fp, sizeof fp)) sl_set_fp(n, fp);
+            else sj_skip(j);
+        }
         else if (reality && !strcmp(k2, "password")) sj_str(j, password, sizeof password);
         else if (reality && !strcmp(k2, "publicKey")) sj_str(j, n->pbk, sizeof(n->pbk));
         else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
@@ -281,6 +308,7 @@ static void xray_security(struct sj *j, struct vless_node *n) {
             else { n->pqv = SL_FULL; sj_skip(j); }
         }
         else if (reality) sj_skip(j);
+        else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
         else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
             char pv[1100] = "";
             sj_str(j, pv, sizeof pv);
@@ -539,9 +567,10 @@ struct sb_ws { long ed; char ed_hdr[40]; };
 
 static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *reality) {
     int f = 1;
-    char k[64];
+    char k[64], alpn[sizeof n->alpn] = "";
     while (sj_obj_key(j, &f, k, sizeof k) == 0) {
-        if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
+        if (!strcmp(k, "alpn")) json_alpn(j, alpn, sizeof alpn);
+        else if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
         else if (!strcmp(k, "server_name")) sj_str(j, n->sni, sizeof n->sni);
         else if (!strcmp(k, "insecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
         else if (!strcmp(k, "ech")) {
@@ -603,13 +632,13 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
         }
         else if (!strcmp(k, "utls")) {
             int f2 = 1, on = 1;
-            char k2[64], fp[sizeof n->fp] = "";
+            char k2[64], fp[48] = "";
             while (sj_obj_key(j, &f2, k2, sizeof k2) == 0) {
                 if (!strcmp(k2, "enabled")) on = sj_bool(j);
                 else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, fp, sizeof fp);
                 else sj_skip(j);
             }
-            if (on && fp[0]) snprintf(n->fp, sizeof n->fp, "%s", fp);
+            if (on && fp[0]) sl_set_fp(n, fp);
         } else if (!strcmp(k, "reality")) {
             int f2 = 1;
             char k2[64];
@@ -621,6 +650,7 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
             }
         } else sj_skip(j);
     }
+    if (!*reality) strcpy(n->alpn, alpn);
 }
 
 static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, struct upg_cfg *u) {
@@ -1125,7 +1155,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
-    if ((v = yf_get(f, "client-fingerprint"))) sl_set_field(n->fp, sizeof n->fp, v, strlen(v));
+    if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
     /* Clash/mihomo: `fingerprint` — SHA-256 сертификата узла (то же, что pinnedPeerCertSha256 Xray),
      * `skip-cert-verify` — allowInsecure. */
     if ((v = yf_get(f, "fingerprint")) && v[0]) sl_add_pins(n, v, 0);
@@ -1140,6 +1170,11 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     } else {
         v = yf_get(f, "tls");
         snprintf(n->security, sizeof n->security, "%s", v && (!strcmp(v, "true") || !strcmp(v, "True")) ? "tls" : "none");
+        if ((v = yf_get(f, "alpn"))) sl_set_field(n->alpn, sizeof n->alpn, v, strlen(v));
+        else if ((v = yf_get(f, "alpn.0")) && !yf_get(f, "alpn.2")) {
+            const char *second = yf_get(f, "alpn.1");
+            snprintf(n->alpn, sizeof n->alpn, "%s%s%s", v, second ? "," : "", second ? second : "");
+        }
     }
     if ((v = yf_get(f, "encryption"))) set_encryption(n, v);
     const char *net = yf_get(f, "network");

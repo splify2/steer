@@ -72,7 +72,10 @@ struct tr_node {
     const char *security;      /* none | tls | reality */
     const char *sni;           /* маскировочный домен — он же SNI в ClientHello */
     const char *fp;            /* отпечаток браузера */
-    const char *pbk;           /* публичный ключ Reality, base64url */
+    union {
+        const char *pbk;       /* публичный ключ Reality, base64url */
+        const char *alpn;      /* список ALPN у security=tls */
+    };
     const char *sid;           /* short id Reality, hex */
     const char *path;          /* xhttp, ws, httpupgrade; у ws/httpupgrade — с `?ed=` (trpath.h) */
     /* ws и httpupgrade: заголовок Host (пусто — sni, затем адрес узла, как у Xray) и свои

@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
@@ -217,9 +218,9 @@ static void pick_random_profile(void) {
 
 static enum hello_profile hello_profile_of(const char *fp) {
     if (!fp) return HELLO_CHROME;
-    if (!strcmp(fp, "firefox")) return HELLO_FIREFOX;
-    if (!strcmp(fp, "safari")) return HELLO_SAFARI;
-    if (!strcmp(fp, "random")) {
+    if (!strcasecmp(fp, "firefox") || !strcasecmp(fp, "hellofirefox_148")) return HELLO_FIREFOX;
+    if (!strcasecmp(fp, "safari") || !strcasecmp(fp, "hellosafari_26_3")) return HELLO_SAFARI;
+    if (!strcasecmp(fp, "random")) {
         pthread_once(&random_profile_once, pick_random_profile);
         return random_profile;
     }
@@ -451,18 +452,21 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         px[pn].type = 0x0000; px[pn].body = b_sni; px[pn].n = sb.len; pn++;
     }
 
-    /* ALPN: ВСЕГДА h2 и http/1.1, как браузер, независимо от транспорта узла.
-     *
-     * Раньше ALPN ставился только для grpc и xhttp — и это само было отличием от браузера,
-     * который присылает его всегда. Транспорту это не вредит: h2 стоит первым, поэтому
-     * сервер, желающий h2, его и выберет, а признавший нас Reality не выбирает ничего
-     * (NextProtos nil в Xray) и присылает пустые EncryptedExtensions. */
+    /* У REALITY остаётся пара браузера. У обычного TLS учитываем
+     * явный выбор панели. Upgrade требует только http/1.1. */
     {
         struct buf ab = { b_alpn, 0, sizeof(b_alpn) };
-        if (car && car->alpn_http11) {
-            /* Только http/1.1: см. объяснение у поля в reality.h. */
+        const char *list = cfg->plain ? cfg->alpn : NULL;
+        if ((car && car->alpn_http11) || (list && !strcmp(list, "http/1.1"))) {
             put16(&ab, 9);
             put8(&ab, 8); put(&ab, "http/1.1", 8);
+        } else if (list && !strcmp(list, "h2")) {
+            put16(&ab, 3);
+            put8(&ab, 2); put(&ab, "h2", 2);
+        } else if (list && !strcmp(list, "http/1.1,h2")) {
+            put16(&ab, 12);
+            put8(&ab, 8); put(&ab, "http/1.1", 8);
+            put8(&ab, 2); put(&ab, "h2", 2);
         } else {
             put16(&ab, 12);
             put8(&ab, 2); put(&ab, "h2", 2);

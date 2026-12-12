@@ -58,10 +58,10 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
     const char *verify_host = n->sni[0] ? n->sni : n->host;
     struct reality_cfg cfg = {
         .sni = is_tls ? verify_host : n->sni,
-        .pbk = n->pbk, .sid = n->sid, .fp = n->fp,
-        /* ALPN просим ровно тогда, когда он нужен транспорту. Для tcp его нет — и Hello
-         * остаётся тем самым, который проверен на живых узлах. */
-        .alpn = alpn,
+        .pbk = is_tls ? NULL : n->pbk, .sid = n->sid, .fp = n->fp,
+        /* Транспорт требует h2 или HTTP/1.1, а список для Hello задаёт узел.
+         * Без явного списка сохраняем прежний профиль браузера. */
+        .alpn = is_tls ? n->alpn : alpn,
         .plain = is_tls,
         /* Гибрид X25519MLKEM768 в ClientHello — как у Chrome 131+, uTLS HelloChrome_Auto и Go 1.24+,
          * то есть у любого клиента Xray с fp=chrome и без fp. Без него наш Hello — «Chrome позапрошлого

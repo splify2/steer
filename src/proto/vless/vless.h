@@ -39,7 +39,11 @@ struct vless_node {
     char security[16];     /* none | tls | reality */
     char sni[128];         /* маскировочный домен — он же SNI в ClientHello */
     char fp[16];           /* отпечаток браузера: chrome, firefox, qq… */
-    char pbk[64];          /* публичный ключ сервера, base64url */
+    /* Настройки взаимоисключающих видов защиты занимают одно место. */
+    union {
+        char pbk[64];      /* REALITY: публичный ключ сервера, base64url */
+        char alpn[64];     /* TLS: протоколы через запятую */
+    };
     char sid[32];          /* short id, hex */
     char flow[32];         /* xtls-rprx-vision или пусто */
     /* xhttp, ws, httpupgrade. У ws и httpupgrade — как в ссылке, вместе с `?ed=N`: ранние данные

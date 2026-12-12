@@ -795,7 +795,12 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     }
     else if (klen == 8 && !strncmp(k, "security", 8)) SL_SET(n, security, v, vlen);
     else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET(n, sni, v, vlen);
-    else if (klen == 2 && !strncmp(k, "fp", 2)) sl_set_field(n->fp, sizeof(n->fp), v, vlen);   /* имя отпечатка: длинное незнакомое — умолчание, не отказ */
+    else if (klen == 2 && !strncmp(k, "fp", 2)) {
+        char fp[48];
+        sl_set_field(fp, sizeof fp, v, vlen);
+        sl_pct_decode(fp);
+        sl_set_fp(n, fp);
+    }   /* имя отпечатка: длинное незнакомое — умолчание, не отказ */
     else if (klen == 3 && !strncmp(k, "pbk", 3)) SL_SET(n, pbk, v, vlen);
     else if (klen == 3 && !strncmp(k, "sid", 3)) SL_SET(n, sid, v, vlen);
     else if (klen == 10 && !strncmp(k, "headerType", 10)) { if (vlen == 4 && !strncmp(v, "http", 4)) n->tcp_http = 1; }
@@ -920,6 +925,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     snprintf(n->type, sizeof(n->type), "tcp");
     if (qmark) {
         const char *end = hash && hash > qmark ? hash : qmark + strlen(qmark);
+        char alpn[sizeof n->alpn] = "";
         const char *authority = NULL;
         size_t authority_n = 0;
         const char *k = qmark + 1;
@@ -930,7 +936,10 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
             if (eq) {
                 size_t klen = (size_t)(eq - k), vlen = (size_t)(stop - eq - 1);
                 const char *v = eq + 1;
-                if (klen == 9 && !strncmp(k, "authority", 9)) {
+                if (klen == 4 && !strncmp(k, "alpn", 4)) {
+                    sl_set_field(alpn, sizeof alpn, v, vlen);
+                    sl_pct_decode(alpn);
+                } else if (klen == 9 && !strncmp(k, "authority", 9)) {
                     authority = v;
                     authority_n = vlen;
                 } else if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
@@ -938,6 +947,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
             if (!amp) break;
             k = amp + 1;
         }
+        if (!strcmp(n->security, "tls")) strcpy(n->alpn, alpn);
         /* type может стоять в конце. У gRPC за :authority отвечает только
          * одноимённый параметр, host относится к другим транспортам. */
         if (!strcmp(n->type, "grpc")) {

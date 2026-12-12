@@ -1656,6 +1656,25 @@ int main(void) {
         n = vless_parse_sub("proxies:\n - {type: vless, server: h, port: 443, uuid: u, network: xhttp,"
                             " xhttp-opts: {host: cdn.example}}", nodes, 4, &st);
         check("Mihomo: host для XHTTP", "cdn.example", n ? nodes[0].http_host : "");
+        n = vless_parse_sub("vless://u@h:443?fp=HelloFirefox_148&security=tls", nodes, 4, &st);
+        check("полное имя профиля не обрезается", "firefox", n ? nodes[0].fp : "");
+        n = vless_parse_sub(XO("{\"security\":\"tls\",\"tlsSettings\":{\"fingerprint\":\"HelloSafari_26_3\"}}"), nodes, 4, &st);
+        check("Xray JSON: профиль Safari", "safari", n ? nodes[0].fp : "");
+        const char *profiles[] = {
+            "vless://u@h:443?alpn=http%2F1.1%2Ch2&security=tls",
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"http/1.1\",\"h2\"]}}"),
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+            "\"tls\":{\"enabled\":true,\"alpn\":[\"http/1.1\",\"h2\"]}}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, alpn: [http/1.1, h2]}"
+        };
+        for (size_t i = 0; i < sizeof profiles / sizeof *profiles; i++) {
+            n = vless_parse_sub(profiles[i], nodes, 4, &st);
+            struct tr_node tr = {0};
+            if (n) sl_tr_node(nodes, &tr);
+            check("TLS: порядок ALPN в настройках транспорта", "http/1.1,h2", tr.alpn ? tr.alpn : "");
+        }
+        n = vless_parse_sub("vless://u@h:443?pbk=key&alpn=h2&security=reality", nodes, 4, &st);
+        check("Reality: список ALPN не меняет ключ", "key", n ? nodes[0].pbk : "");
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);
