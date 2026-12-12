@@ -706,9 +706,11 @@ struct ready_arg {
  * (docs/ctl.md); без демона его не ставит никто — об этом одна строка в журнал. */
 static void h2_ready(void *arg, const char *dev) {
     const struct ready_arg *ra = arg;
-    static pthread_t st;
-    pthread_create(&st, NULL, state_thread, NULL);
-    pthread_detach(st);
+    pthread_t st;
+    int err = pthread_create(&st, NULL, state_thread, NULL);
+    if (!err) pthread_detach(st);
+    else fprintf(stderr, LOG_W2 "поток состояния не создался (%s) — состояние и адрес узла "
+                                "не будут обновляться\n", strerror(err));
     watch_start(ra->nodes, ra->sel, ra->sel_n, ra->cur, ra->checked, dev);
     if (geo_trace_exit && !getenv("STEER_NO_EXIT_TRACE") && dev && dev[0]) {
         static char gdev[16];
