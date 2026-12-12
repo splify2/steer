@@ -770,6 +770,8 @@ next:
         if (wb_reg_save(pending, r)) goto io_error;
     }
     if ((masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
+        /* При смене транспорта старое рукопожатие не подтверждает новый ключ. */
+        r->verified[0] = 0;
         strcpy(r->step, "enrolling");
         if (wb_reg_save(pending, r)) goto io_error;
         if (masque ? enroll_masque(&x, r, why, wn) : enroll_wireguard(&x, r, why, wn)) {

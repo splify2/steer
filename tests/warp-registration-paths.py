@@ -106,4 +106,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines[-1].startswith('key_not_accepted:'), lines
     assert not (d/'one').exists() and not (d/'one.pending').exists()
 
+
+# Доказательство относится к ключу конкретного транспорта.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d)[0][-1] == 'ok'
+    for up, mq in [(121, '1'), (241, '0')]:
+        lines, _ = run(d, up, MQ=mq)
+        assert not posts(lines) and ' enroll ' in lines[0], lines
+        assert lines[1:] == [f'proof direct {api} keygen=0', 'ok'], lines
+        assert run(d, up + 1, MQ=mq)[0] == ['ok']
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')
