@@ -304,8 +304,7 @@ static int sock_prepare(int fd) {
 static int via_forbids(const struct tr_addr *a) {
     if (!g_sock_mark_req || a->ss.ss_family != AF_INET6) return 0;
     static int told;
-    if (!told) {
-        told = 1;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
         fprintf(stderr, "steer[warn] via: адрес узла по IPv6 пропущен — через выход-цель туннель "
                         "идёт только по IPv4 (без этого он ушёл бы мимо цели); нужен адрес IPv4 "
                         "или имя с записью A\n");
@@ -328,8 +327,7 @@ static int attempt_start(const struct tr_addr *ip, int *done) {
      * метке, то есть по таблице выхода-цели. */
     if (steer_sock_mark(fd, g_sock_mark) != 0 && g_sock_mark_req) {
         static int told;
-        if (!told) {
-            told = 1;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
             fprintf(stderr, "steer[warn] via: метка 0x%08x на сокет к узлу не встала (%s) — "
                             "соединение не открываю: без метки оно ушло бы мимо выхода via\n",
                     g_sock_mark, strerror(errno));

@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <dirent.h>
 #include <time.h>
 #include <netdb.h>
@@ -48,13 +49,11 @@ static const struct fake_name g_names[] = {
 };
 static char g_marker[] = "steer-test-fake";
 
-static int g_gai_calls;
 
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
                 struct addrinfo **res) {
     static int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
     if (!real) real = dlsym(RTLD_NEXT, "getaddrinfo");
-    g_gai_calls++;
     const struct fake_name *f = NULL;
     for (const struct fake_name *p = g_names; node && p->name; p++)
         if (!strcmp(p->name, node)) f = p;
@@ -175,6 +174,33 @@ static int prep_cb(void *ctx, int fd) {
 }
 
 static void conn_reset(void) { g_conn_n = 0; memset(g_conn, 0, sizeof g_conn); }
+
+/* Вызвать оба однократных предупреждения из разных установщиков.
+ * В сборке с ThreadSanitizer видна гонка, даже если в журнал попала одна строка. */
+static _Thread_local int mark_fails;
+int __real_setsockopt(int, int, int, const void *, socklen_t);
+int __wrap_setsockopt(int fd, int level, int opt, const void *value, socklen_t len) {
+    if (mark_fails && level == SOL_SOCKET && opt == SO_MARK) { errno = EPERM; return -1; }
+    return __real_setsockopt(fd, level, opt, value, len);
+}
+static void *via_refusal(void *arg) {
+    mark_fails = 1;
+    int a = tr_dial_udp("v6only.test", 9);
+    int b = tr_dial("v4only.test", 9, 1);
+    mark_fails = 0;
+    return a == TR_ECONNECT && b == TR_ECONNECT ? NULL : arg;
+}
+static void via_race(void) {
+    pthread_t tid[4];
+    int n = 0, ok = 1;
+    for (; n < 4; n++)
+        if (pthread_create(&tid[n], NULL, via_refusal, tid) != 0) break;
+    for (int i = 0; i < n; i++) {
+        void *result;
+        if (pthread_join(tid[i], &result) || result) ok = 0;
+    }
+    check("via: одновременный запрет IPv6 и отказ SO_MARK у TCP", 1, n == 4 && ok);
+}
 
 int main(void) {
     /* IPv6 на петле: без него ни одной проверки не выйдет. */
@@ -320,6 +346,7 @@ int main(void) {
     l4 = listen_on(AF_INET, &port);
     l6 = listen_on(AF_INET6, &port);
     transport_set_sock_mark(0x1234, 1);
+    via_race();
     conn_reset();
     fd = tr_dial("::1", port, 2);
     check("via: литерал IPv6 — отказ", TR_ECONNECT, fd);
