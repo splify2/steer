@@ -229,7 +229,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
             burst(s,1) || expect(s,4,0,0) ? -1 : 0;
     }
     if (nested || op!=XP_RELAY || n!=32 || !(s->channel.peer.rights&XS_TUN) ||
-        !(c->trust.chain[c->trust.chain_n-XS_CERT_SIZE+7]&XS_TUN)) return -1;
+        !xs_leaf(&c->trust) || !(xs_leaf(&c->trust)[7]&XS_TUN)) return -1;
     const struct xp_node *to=lookup(&l,b);
     if (!to) return -1;
     if (l.end<s->channel.until) s->channel.until=l.end;
