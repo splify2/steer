@@ -52,7 +52,26 @@ ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
                                                         accepted, flags, id, v, count, ts);
 }
 static int fail_add, fail_wait, empty_batches;
-static int fail_alloc, fail_chunk, fail_large_rx;
+static int fail_alloc, fail_chunk, fail_large_rx, fail_roots;
+
+static ssize_t broken_roots(void *cookie, char *out, size_t cap) {
+    size_t *off = cookie;
+    size_t n = sizeof qc_cert_pem - 1 - *off;
+    if (!n) { errno = EIO; return -1; }
+    if (n > cap) n = cap;
+    memcpy(out, qc_cert_pem + *off, n);
+    *off += n;
+    return (ssize_t)n;
+}
+FILE *__real_fopen(const char *, const char *);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+    if (!strcmp(path, "roots-with-read-error")) {
+        static size_t off;
+        off = 0;
+        return fopencookie(&off, "r", (cookie_io_functions_t){.read=broken_roots});
+    }
+    return __real_fopen(path, mode);
+}
 void *__real_calloc(size_t, size_t);
 void *__wrap_calloc(size_t n, size_t size) {
     if (fail_alloc && !--fail_alloc) return NULL;
@@ -60,6 +79,7 @@ void *__wrap_calloc(size_t n, size_t size) {
 }
 void *__real_malloc(size_t);
 void *__wrap_malloc(size_t n) {
+    if (fail_roots && n == (1u << 20) + 1) return NULL;
     if (fail_large_rx && n == (1u << 20)) return NULL;
     if (n == 68 * 1024) count_filter_buffers++;
     if (fail_chunk && n >= 32768 && !--fail_chunk) return NULL;
@@ -536,6 +556,21 @@ int main(void) {
         check("пустые и обрезанные пакеты тоже расходуют лимит приёма", 4, empty_batches);
         empty_batches = 0;
         qc_free(s.q);
+    }
+    {
+        struct qc_tls *tls = qc_tls_new(0,NULL,0,"roots-with-read-error");
+        check("ошибка чтения после целого сертификата замечена", 1, tls == NULL);
+        qc_tls_free(tls);
+        char name[] = "/tmp/qcloop-roots.XXXXXX";
+        int fd = mkstemp(name);
+        if (fd < 0 || write(fd,qc_cert_pem,sizeof qc_cert_pem-1) != sizeof qc_cert_pem-1) return 1;
+        close(fd);
+        fail_roots = 1;
+        tls = qc_tls_new(0,NULL,0,name);
+        fail_roots = 0;
+        unlink(name);
+        check("короткий файл корней не требует мегабайта", 1, tls != NULL);
+        qc_tls_free(tls);
     }
     fail_large_rx = 1;
     scenario_echo("GRO при нехватке памяти", 0, 1, 1);
