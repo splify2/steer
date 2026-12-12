@@ -841,6 +841,18 @@ static void test_rasm(void) {
     rasm_msg(&m,100,1,2,p3,2);got=hy2_rasm_feed(&ras,&m,130,0,&tot);CHECK(!got);free(got);
     rasm_msg(&m,119,1,2,p3,2);got=hy2_rasm_feed(&ras,&m,131,0,&tot);CHECK(got&&tot==6);free(got);
     hy2_rasm_free(&ras);
+    /* За один виток стека все датаграммы получают одно время. */
+    for (unsigned i=1; i<=HY2_RASM_MAX+1; i++) {
+        rasm_msg(&m,i,0,2,p1,4);
+        CHECK(!hy2_rasm_feed(&ras,&m,140,0,&tot));
+    }
+    rasm_msg(&m,HY2_RASM_MAX,1,2,p3,2);
+    got=hy2_rasm_feed(&ras,&m,141,0,&tot);
+    CHECK(got && tot==6); free(got);
+    rasm_msg(&m,1,1,2,p3,2);
+    got=hy2_rasm_feed(&ras,&m,141,0,&tot);
+    CHECK(!got); free(got);
+    hy2_rasm_free(&ras);
     /* Reject before allocating an oversized fragment or accumulating >65507. */
     static uint8_t oversized[65508];
     rasm_msg(&m,200,0,2,oversized,sizeof oversized);CHECK(!hy2_rasm_feed(&ras,&m,200,0,&tot));CHECK(ras==NULL);

@@ -763,7 +763,7 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
     *total = 0;
     if (!m->nfrag || m->frag >= m->nfrag || m->n > 65507 || (!m->data && m->n)) return NULL;
     if(!memchr(m->addr,0,sizeof m->addr))return NULL;
-    struct hy2_rasm *r = NULL, **pp = head;
+    struct hy2_rasm *r = NULL, **pp = head, **oldest = head;
     unsigned count = 0;
     while (*pp) {
         struct hy2_rasm *c = *pp;
@@ -775,14 +775,12 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
             *pp = c->next; rasm_free_one(c); continue;
         }
         if (c->pkt == m->pkt) r = c;
+        oldest = pp;  /* новые сборки идут в голову, в том числе в одну миллисекунду */
         count++;
         pp = &c->next;
     }
     if (!r) {
         if (count >= HY2_RASM_MAX) {
-            struct hy2_rasm **oldest = head;
-            for (pp = head; *pp; pp = &(*pp)->next)
-                if ((*pp)->t < (*oldest)->t) oldest = pp;
             struct hy2_rasm *old = *oldest;
             *oldest = old->next; rasm_free_one(old);
         }
