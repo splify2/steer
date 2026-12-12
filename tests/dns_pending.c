@@ -3,7 +3,7 @@
 #include "dupint.h"
 #include <sys/resource.h>
 
-static int pending_idle, slow_fd = -1;
+static int pools[32], pool_n, udp_n, pending_idle, slow_fd = -1;
 static const char *slow_path;
 static time_t shift;
 
@@ -27,6 +27,11 @@ int main(int argc, char **argv) {
         if (setrlimit(RLIMIT_NOFILE, &rl)) return 3;
     }
     int rc = dnsd_main(argc - 1, argv + 1, NULL);
+    if (getenv("DNS_TEST_POOL")) {
+        if (!pool_n) return 4;
+        for (int i = 0; i < pool_n; i++)
+            if (fcntl(pools[i], F_GETFD) >= 0) return 5;
+    }
     return rc;
 }
 
@@ -157,4 +162,33 @@ ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags) {
         }
     }
     return __real_sendmsg(fd, msg, flags);
+}
+
+/* В режиме origdst первые два UDP-сокета — слушающий и основной.
+ * Остальные должны закрыться вместе с пулом, даже при отказе epoll. */
+int __real_epoll_ctl(int, int, int, struct epoll_event *);
+int __wrap_epoll_ctl(int ep, int op, int fd, struct epoll_event *ev) {
+    if (op == EPOLL_CTL_ADD && getenv("DNS_TEST_ADD")) {
+        int kind;
+        socklen_t len = sizeof(kind);
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &len) && kind == SOCK_DGRAM &&
+            ++udp_n == atoi(getenv("DNS_TEST_ADD"))) {
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    if (op == EPOLL_CTL_ADD && getenv("DNS_TEST_POOL")) {
+        int kind, family;
+        socklen_t len = sizeof(kind);
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &len) && kind == SOCK_DGRAM &&
+            !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &len) &&
+            (family == AF_INET || family == AF_INET6) && ++udp_n > 2 && pool_n < 32) {
+            pools[pool_n++] = fd;
+            if (getenv("DNS_TEST_EPOLL")) {
+                errno = ENOMEM;
+                return -1;
+            }
+        }
+    }
+    return __real_epoll_ctl(ep, op, fd, ev);
 }

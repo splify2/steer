@@ -2370,6 +2370,9 @@ int run_proxy(int listen_port, int upstream_port) {
      *
      * Falls back to AF_INET if the kernel has no IPv6 at all, so a build for a
      * v4-only box keeps working exactly as before. */
+    int exit_code = 1;
+    for (int i = 0; i < UP_POOL; i++) g_up_pool[i] = g_up_pool6[i] = -1;
+    g_up_pool6_n = 0;
     int reuse = 1, on = 1;
     g_listen_fd = socket(AF_INET6, SOCK_DGRAM, 0);
     if (g_listen_fd >= 0) {
@@ -2394,7 +2397,7 @@ int run_proxy(int listen_port, int upstream_port) {
     }
     if (g_listen_fd < 0) {
         g_listen_fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if (g_listen_fd < 0) { perror("socket"); return 1; }
+        if (g_listen_fd < 0) { perror("socket"); goto done; }
         setsockopt(g_listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
         struct sockaddr_in addr = {0};
         addr.sin_family = AF_INET;
@@ -2402,7 +2405,7 @@ int run_proxy(int listen_port, int upstream_port) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
         if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
             perror("bind");
-            return 1;
+            goto done;
         }
         fprintf(stderr, "steer dnsd: в ядре Linux нет IPv6 — слушаю только IPv4\n");
     }
@@ -2411,14 +2414,14 @@ int run_proxy(int listen_port, int upstream_port) {
     dnsd_rcvbuf(g_listen_fd);
     /* Неблокирующий: цикл событий дочитывает очередь датаграмм до EAGAIN, и
      * готовность от epoll перестаёт быть обещанием, что recvmsg не повиснет. */
-    fcntl(g_listen_fd, F_SETFL, O_NONBLOCK);
+    if (fcntl(g_listen_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
     g_listen_port = listen_port;
     g_epfd = epoll_create1(0);
-    if (g_epfd < 0) { perror("epoll_create1"); return 1; }
+    if (g_epfd < 0) { perror("epoll_create1"); goto done; }
     struct epoll_event ev = {0};
     ev.events = EPOLLIN;
     ev.data.ptr = NULL; /* NULL marks the listen socket */
-    epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_listen_fd, &ev);
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_listen_fd, &ev) != 0) goto ep_error;
     /* И TCP на том же порту — см. «DNS по TCP» выше. */
     tcp_listen_open(listen_port);
     /* Сокет журнала имён — см. «журнал имён» выше. */
@@ -2429,11 +2432,11 @@ int run_proxy(int listen_port, int upstream_port) {
      * — здесь труба заводится в epoll только ради СЛЕДУЮЩИХ. Неблокирующая по той же причине,
      * что и остальные сокеты цикла: готовность epoll не обещает, что read не заблокируется. */
     if (g_table_fd >= 0) {
-        fcntl(g_table_fd, F_SETFL, O_NONBLOCK);
+        if (fcntl(g_table_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
         struct epoll_event tev = {0};
         tev.events = EPOLLIN;
         tev.data.ptr = &g_table_fd;
-        epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_table_fd, &tev);
+        if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_table_fd, &tev) != 0) goto ep_error;
     }
 
     /* Один сокет наверх на весь процесс — см. комментарий у struct pending. Открывается
@@ -2441,7 +2444,7 @@ int run_proxy(int listen_port, int upstream_port) {
      * «DNS иногда не работает». Неблокирующий, как и слушающий: готовность epoll не
      * гарантирует, что recv не заблокируется, а блокировка стоит всего цикла. */
     g_up_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_up_fd < 0) { perror("upstream socket"); return 1; }
+    if (g_up_fd < 0) { perror("upstream socket"); goto done; }
     dnsd_rcvbuf(g_up_fd);
     struct sockaddr_in up = {0};
     up.sin_family = AF_INET;
@@ -2461,17 +2464,15 @@ int run_proxy(int listen_port, int upstream_port) {
     /* В режиме origdst серверы наверху разные — сокет не connect'нут (см. g_origdst). */
     if (!g_origdst && connect(g_up_fd, (struct sockaddr *)&up, sizeof(up)) != 0) {
         perror("upstream connect");
-        return 1;
+        goto done;
     }
-    fcntl(g_up_fd, F_SETFL, O_NONBLOCK);
+    if (fcntl(g_up_fd, F_SETFL, O_NONBLOCK) < 0) { perror("steer dnsd: неблокирующий режим"); goto done; }
     struct epoll_event uev = {0};
     uev.events = EPOLLIN;
     uev.data.ptr = &g_up_fd;            /* не NULL — значит это ответ сверху */
-    epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_up_fd, &uev);
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_up_fd, &uev) != 0) goto ep_error;
     /* Пул сокетов наверх на случайных портах — только в режиме origdst (см. g_up_pool).
      * bind на порт 0: ядро выдаёт эфемерный порт случайно. */
-    for (int i = 0; i < UP_POOL; i++) g_up_pool[i] = g_up_pool6[i] = -1;
-    g_up_pool6_n = 0;
     memset(g_txmap, 0xff, sizeof(g_txmap));
     if (g_origdst) {
         for (int i = 0; i < UP_POOL; i++) {
@@ -2489,7 +2490,10 @@ int run_proxy(int listen_port, int upstream_port) {
             struct epoll_event pev = {0};
             pev.events = EPOLLIN;
             pev.data.ptr = &g_up_pool[i];
-            epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &pev);
+            if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &pev) != 0) {
+                close(fd);
+                g_up_pool[i] = -1;
+            }
         }
         /* Пул AF_INET6 — для запросов по IPv6 (см. g_origdst). Только IPv6 (V6ONLY): IPv4
          * ходит своим пулом. Не открылся ни один — IPv6-запросы уходят на петлю. */
@@ -2511,7 +2515,12 @@ int run_proxy(int listen_port, int upstream_port) {
             struct epoll_event pev = {0};
             pev.events = EPOLLIN;
             pev.data.ptr = &g_up_pool6[k];
-            epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &pev);
+            if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &pev) != 0) {
+                close(fd);
+                g_up_pool6[k] = -1;
+                g_up_pool6_n--;
+                break;
+            }
         }
     }
 
@@ -2530,7 +2539,7 @@ int run_proxy(int listen_port, int upstream_port) {
 
     if (g_table_fd < 0) reload_rules();
     apply_upstreams();
-    if (g_table_fd >= 0 && table_ack_emit(g_table_fd, 1) != 0) return 1;
+    if (g_table_fd >= 0 && table_ack_emit(g_table_fd, 1) != 0) goto done;
     if (g_table_fd >= 0 && g_table_feed.len && !table_pipe_readable()) table_pipe_lost();
     if (g_fakeip_state_path) fakeip_state_load(g_fakeip_state_path);
 
@@ -2650,25 +2659,38 @@ int run_proxy(int listen_port, int upstream_port) {
      * состояния — его прочитают следующий резолвер и засев следующей загрузки набора правил, и
      * имена последней минуты иначе терялись бы (fakeip_state_flush, fakeip.c). */
     fakeip_state_flush();
+    exit_code = 0;
+    goto done;
+
+ep_error:
+    fprintf(stderr, "steer dnsd: не удалось добавить дескриптор в epoll: %s\n", strerror(errno));
+done:
     tcp_close_all();
     dup_close_all();
     dlog_close();
     if (g_nlk_fd >= 0) close(g_nlk_fd);
     if (g_up_fd >= 0) close(g_up_fd);
     if (g_table_fd >= 0) close(g_table_fd);
-    close(g_listen_fd);
+    if (g_listen_fd >= 0) close(g_listen_fd);
+    if (g_ct_fd >= 0) close(g_ct_fd);
+    for (int i = 0; i < UP_POOL; i++) {
+        if (g_up_pool[i] >= 0) close(g_up_pool[i]);
+        if (g_up_pool6[i] >= 0) close(g_up_pool6[i]);
+    }
+    g_ct_fd = g_listen_fd = g_up_fd = g_table_fd = g_nlk_fd = -1;
     /* EOF подтверждает преемнику, что порт уже свободен (dnsd_retire_orphan). */
     adopt_close();
     /* Последняя строка резолвера без демона («… — выхожу») записана прямо перед выходом из
      * цикла и лежит в трубе stderr → syslog непрочитанной: дочитать её здесь (adopt.c), после
      * всего, что при уборке ещё могло что-то сказать. */
     slog_stop();
-    close(g_epfd);
+    if (g_epfd >= 0) close(g_epfd);
+    g_epfd = -1;
     for (size_t i = 0; i < g_dch_n; i++) {
         ruleset_free(&g_dch[i].rules);
         dch_parts_free(g_dch[i].parts, g_dch[i].parts_n);
         g_dch[i].parts = NULL;
         g_dch[i].parts_n = 0;
     }
-    return 0;
+    return exit_code;
 }

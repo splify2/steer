@@ -119,6 +119,36 @@ dns:
         self.assertEqual(self.client.recv(4096), reply(query(41, "late.test")))
         self.assertGreater(self.status()["other"]["pause"], 0)
 
+    def test_register(self):
+        for slot in ("1", "2"):
+            with self.subTest(slot=slot), self.udp() as port:
+                dst = port.getsockname()
+                port.close()
+                with tempfile.TemporaryDirectory() as d:
+                    cfg = Path(d, "spec")
+                    cfg.write_text('{"schema":1,"outputs":{"direct":{"kind":"direct"}},"channels":[]}')
+                    with subprocess.Popen([BINARY, "--listen-port", str(dst[1]), "--state-dir", d,
+                                           "--spec", str(cfg)], env=dict(os.environ, DNS_TEST_ADD=slot),
+                                          stderr=subprocess.PIPE) as p:
+                        try:
+                            self.assertEqual(p.wait(timeout=1), 1)
+                            self.assertIn(b"epoll", p.stderr.read())
+                        finally:
+                            p.terminate()
+
+    def test_pool_close(self):
+        self.start("--upstream-origdst", env={"DNS_TEST_POOL": "1"})
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(timeout=2), 0)
+
+    def test_pool_epoll(self):
+        self.start("--upstream-origdst", env={"DNS_TEST_POOL": "1", "DNS_TEST_EPOLL": "1"})
+        q = query(17)
+        self.client.send(q)
+        sent, peer = self.old.recvfrom(4096)
+        self.old.sendto(reply(sent), peer)
+        self.assertEqual(self.client.recv(4096), reply(q))
+
     def test_idle(self):
         self.start(env={"DNS_TEST_IDLE": "1"})
         with socket.create_connection(self.dst, 2) as c:
