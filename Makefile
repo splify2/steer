@@ -556,7 +556,7 @@ $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/help
 # Выбор записей conntrack по интервалам наборов (src/daemon/conns.c, rr_keep) — conns.c целиком.
 $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups.h src/model/spec.h src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=ctnl_evict_mark_keep,--wrap=nfd_set_elems,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
 $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h

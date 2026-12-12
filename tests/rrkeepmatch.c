@@ -8,6 +8,9 @@
 #include "groups.h"
 #include "spec.h"
 #include "kind.h"
+#include "ctnl.h"
+#include "nftdump.h"
+#include <errno.h>
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +25,27 @@ struct output *out_by_name(const struct spec *sp, const char *n) {
 }
 const struct group_cfg *out_group(const struct output *o) { (void)o; return NULL; }
 int group_carded(const struct output *o) { return o->grp.members_n != 0; }
-void conntrack_evict(unsigned mark, unsigned mask) { (void)mark; (void)mask; }
+static int evictions, filtered, filter_error, set_error, keep_ok;
+void conntrack_evict(unsigned mark, unsigned mask) { (void)mark; (void)mask; evictions++; }
 
-static int evictions;
+static const uint8_t addr[] = {10, 0, 0, 1};
+int __wrap_nfd_set_elems(uint8_t family, const char *table, const char *set, nfd_elem_fn fn,
+                         void (*reset)(void *), void *arg, int *stable) {
+    (void)family; (void)table; (void)reset;
+    if (strcmp(set, "a_ip")) return ENOENT;  /* у группы нет двойника IPv6 */
+    if (set_error) return set_error;
+    struct nfd_elem e = { .key = addr, .klen = sizeof(addr) };
+    fn(arg, &e);
+    *stable = 1;
+    return 0;
+}
+
+int __wrap_ctnl_evict_mark_keep(uint32_t mark, uint32_t mask, ctnl_keep_fn keep, void *ctx) {
+    (void)mark; (void)mask;
+    filtered++;
+    keep_ok = keep(AF_INET, addr, ctx) && !keep(AF_INET, (const uint8_t[]){10, 0, 0, 2}, ctx);
+    return filter_error ? -1 : 1;
+}
 /* Снимок группы: под первую метку память есть, под следующую уже нет. */
 static int fail_grow;
 static void *marks;
@@ -107,6 +128,11 @@ int main(void) {
     ports[0].grp.cur = 1;
     reroute_evict(old, &sp, &gr);
     check(!evictions, "смена члена группы не снимает записи её листьев");
+    ports[0].grp.members_n = 1;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions, "изменился состав группы, но не выход правила — полной очистки нет");
+    ports[0].grp.members_n = 2;
+    evictions = 0;
     rule.disabled = 1;
     reroute_evict(old, &sp, &gr);
     check(evictions == 3, "удаление самого правила, напротив, затрагивает группу и оба листа");
@@ -129,6 +155,35 @@ int main(void) {
     evictions = 0;
     reroute_evict(old, &sp, &gr);
     check(evictions == 1 && last_mark == ports[1].mark, "удаление одного из двух снимает только его метку");
+    reroute_snap_free(old);
+
+    /* p ушло на b, но q осталось на a. Ни один сбой фильтра не разрешает снять всю a. */
+    struct spec_rule shared[] = { { .name = "p", .out = 1 }, { .name = "q", .out = 1 } };
+    sp.rule = shared;
+    old = reroute_snap(&sp);
+    shared[0].out = 2;
+    struct group g = { .name = "a_ip", .out = "a", .all = 1 };
+    gr.g = &g; gr.n = 1;
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && !filtered, "весь трафик q — не трогаем общую метку");
+    g.all = 0; g.files_n = 1;
+    set_error = EIO;
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && !filtered, "ошибка чтения набора q — не трогаем общую метку");
+    set_error = ENOENT;
+    evictions = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && !filtered, "исчез обязательный набор q — не трогаем общую метку");
+    set_error = 0; filter_error = 1;
+    evictions = filtered = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && filtered == 1, "ошибка выборочного снятия — нет полной очистки");
+    filter_error = 0;
+    evictions = filtered = keep_ok = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && filtered == 1 && keep_ok, "набор q прочитан — сохраняем только его адрес");
     reroute_snap_free(old);
 
     /* Перекрытия: длинный [10,1000] накрывает короткие после себя; [2000,2010] отдельно. */

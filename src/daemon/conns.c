@@ -261,8 +261,8 @@ int ctnl_conns_print(FILE *out) {
  * неизменившееся правило, снимается целиком. Метку держит и неизменившееся правило — тогда
  * снимаются только записи, чьё назначение не лежит ни в одном наборе групп, ведущих в выход с
  * этой меткой (наборы новых правил из ядра, после nft -f: у fake-IP — поддельные адреса
- * резолвера); у такой группы нет набора («весь трафик») или наборы не прочитать — снимается
- * целиком. Привязка выхода сторожем (failover.c, bind_device) — отдельный случай: там правило то
+ * резолвера). Если назначения определить не удалось, общую метку не трогаем.
+ * Привязка выхода сторожем (failover.c, bind_device) — отдельный случай: там правило то
  * же, меняется устройство. */
 
 #define LOG_I "steer[info] ctl: "
@@ -403,19 +403,19 @@ static int rr_iv_push(struct rr_ivs *iv, int v6, const uint8_t *lo, const uint8_
     return 0;
 }
 
-/* Набор name (семейство по alen) — в интервалы. 0 — прочитан или его нет; -1 — не прочитать. */
-static int rr_load_set(struct rr_ivs *iv, const char *name, size_t alen) {
+/* Набор name (семейство по alen) — в интервалы. Отсутствовать может только необязательный двойник IPv6. */
+static int rr_load_set(struct rr_ivs *iv, const char *name, size_t alen, int optional) {
     struct rr_rawset r = { NULL, 0, 0, alen, 0 };
     int stable = 0, rc = 0;
     for (int tries = 0; !stable; tries++) {
         if (tries == 3) { rc = -1; break; }
         rr_raw_reset(&r);
         int e = nfd_set_elems(NFD_INET, nft_table(), name, rr_raw_elem, rr_raw_reset, &r, &stable);
-        if (e == ENOENT) { free(r.e); return 0; }
+        if (optional && e == ENOENT) { free(r.e); return 0; }
         if (e != 0) { rc = -1; break; }
     }
     if (rc == 0 && r.bad) rc = -1;
-    if (rc == 0) {
+    if (rc == 0 && r.n) {
         qsort(r.e, r.n, sizeof(*r.e), rr_raw_cmp);
         int has_end = 0;
         for (size_t i = 0; i < r.n; i++) has_end |= r.e[i].end;
@@ -470,41 +470,42 @@ int rr_keep(uint8_t family, const uint8_t *dst, void *ctx) {
 }
 
 /* Снятие для одной метки, которую держат и неизменившиеся правила: оставить записи с
- * назначением в наборах групп, ведущих в выход с этой меткой. 0 — снято по наборам; -1 — по
- * наборам нельзя (группа без набора, набор не прочитан): вызывающий снимает целиком. */
-static int rr_evict_filtered(const struct spec *sp, const struct groups *gr, unsigned mark,
-                             int *evicted) {
-    struct rr_ivs iv;
-    memset(&iv, 0, sizeof(iv));
-    int rc = 0, any = 0;
-    for (size_t i = 0; i < gr->n && rc == 0; i++) {
+ * назначением в наборах групп, ведущих в выход с этой меткой. Возвращаем причину пропуска
+ * или NULL при успехе. Даже частичный сбой снятия не разрешает снимать всю метку. */
+static const char *rr_evict_filtered(const struct spec *sp, const struct groups *gr, unsigned mark,
+                                     int *evicted) {
+    struct rr_ivs iv = {0};
+    const char *why = NULL;
+    for (size_t i = 0; i < gr->n && !why; i++) {
         const struct group *g = &gr->g[i];
         const struct output *o = out_by_name(sp, g->out);
         unsigned *m = NULL;
         size_t mn = 0;
-        if (rr_marks_of(sp, o, &m, &mn, 0) < 0) rc = -1;
+        if (rr_marks_of(sp, o, &m, &mn, 0) < 0) why = "нет памяти для меток";
         int hit = 0;
         for (size_t k = 0; k < mn; k++) hit |= m[k] == mark;
         free(m);
-        if (rc || !hit) continue;
-        any = 1;
-        if (!group_has_set(g)) { rc = -1; break; }
+        if (why || !hit) continue;
+        if (!group_has_set(g)) { why = "у группы нет набора назначений"; break; }
         char s6[80];
         group_set6_name(g, s6, sizeof(s6));
-        if (rr_load_set(&iv, g->name, 4) < 0 || rr_load_set(&iv, s6, 16) < 0) rc = -1;
+        /* В памяти демона файлы списков не пересчитаны: даже при нулевом addrs6
+         * двойник может быть в ядре. Читаем оба, требуем все заведомо созданные. */
+        if (rr_load_set(&iv, g->name, 4, 0) < 0 || rr_load_set(&iv, s6, 16, !group_has_set6(g)) < 0)
+            why = "не удалось прочитать набор назначений";
     }
-    if (rc == 0 && !any) rc = -1;
-    if (rc == 0) {
-        qsort(iv.v4, iv.n4, sizeof(*iv.v4), rr_iv_cmp);
-        qsort(iv.v6, iv.n6, sizeof(*iv.v6), rr_iv_cmp);
+    if (!why && !iv.n4 && !iv.n6) why = "нет адресов для сохранения";
+    if (!why) {
+        if (iv.n4) qsort(iv.v4, iv.n4, sizeof(*iv.v4), rr_iv_cmp);
+        if (iv.n6) qsort(iv.v6, iv.n6, sizeof(*iv.v6), rr_iv_cmp);
         rr_iv_ready(iv.v4, iv.n4);
         rr_iv_ready(iv.v6, iv.n6);
         *evicted = ctnl_evict_mark_keep(mark, spec_mark_write_mask(sp), rr_keep, &iv);
-        if (*evicted < 0) rc = -1;
+        if (*evicted < 0) why = "ошибка снятия по наборам";
     }
     free(iv.v4);
     free(iv.v6);
-    return rc;
+    return why;
 }
 
 /* Имя правила может повторяться. Сначала сохраняем все пары имя–выход,
@@ -541,18 +542,7 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
             /* Правило то же — его выход держит свои метки (в новой спеке). */
             for (size_t k = 0; k < nr->marks_n && !oom; k++)
                 oom = rr_mark_add(&pin, &pin_n, nr->marks[k]) < 0;
-            if (nr->marks_n == r->marks_n && (!r->marks_n ||
-                !memcmp(r->marks, nr->marks, r->marks_n * sizeof(*r->marks)))) continue;
-            /* Удалённый из группы лист может по-прежнему нести другое правило. В ct
-             * только метка листа: не снимать чужие соединения по одной этой метке. */
-            for (size_t k = 0; k < r->marks_n && !oom; k++) {
-                unsigned m = r->marks[k];
-                int used = 0;
-                for (size_t j = 0; !used && j < now->n; j++)
-                    for (size_t l = 0; l < now->r[j].marks_n; l++)
-                        if (now->r[j].marks[l] == m) { used = 1; break; }
-                if (!used) oom = rr_mark_add(&cand, &cand_n, m) < 0;
-            }
+            /* Само изменение состава группы — не смена выхода правила. */
             continue;
         }
         nr = rr_match(now, r, i, 0);
@@ -574,8 +564,17 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
         int pinned = 0, n = -1;
         for (size_t k = 0; k < pin_n; k++) pinned |= pin[k] == m;
         const char *how = "целиком";
-        if (pinned && rr_evict_filtered(sp, gr, m, &n) == 0) how = "по наборам";
-        else n = ctnl_evict_mark(m, spec_mark_write_mask(sp));
+        if (pinned) {
+            const char *why = rr_evict_filtered(sp, gr, m, &n);
+            if (why) {
+                fprintf(stderr, LOG_I "смена выхода правил (%s): метку 0x%08x целиком не снимаем — %s\n",
+                        names, m, why);
+                continue;
+            }
+            how = "по наборам";
+        } else {
+            n = ctnl_evict_mark(m, spec_mark_write_mask(sp));
+        }
         if (n < 0) {
             conntrack_evict(m, spec_mark_write_mask(sp)); /* запасной путь — внешний conntrack */
             fprintf(stderr, LOG_I "смена выхода правил (%s): соединения метки 0x%08x сняты "
