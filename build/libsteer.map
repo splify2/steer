@@ -103,7 +103,6 @@ LIBSTEER_1 {
     ir_prio_str;
     ir_rule;
     ir_rule_fam;
-    ir_rule_has;
     ir_set_add;
     ir_set_fakeip_state;
     ir_set_file;
@@ -237,6 +236,7 @@ LIBSTEER_1 {
     spec_print_v2;
     spec_print_v2_json;
     spec_source_json;
+    spec_text_line;
     srs_clause;
     srs_clause_n;
     srs_open;

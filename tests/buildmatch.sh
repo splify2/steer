@@ -1110,11 +1110,17 @@ fi
 # build/libs-exports.sh check (в tests/libs-test.sh), а здесь сторожится форма и то, что сборка его
 # читает. То же для libsteer-wolfssl.
 # В статических стендах эти ссылки разрешаются без карты. С разделяемыми
-# библиотеками их требуют urltls.c в steerd и sub.c в плагине VLESS.
+# библиотеками их требуют steerd и программы плагинов.
 check "libsteer: ожидание данных TLS в steerd" "1" \
     "$(grep -c '^    tls13_read_ref;$' build/libsteer.map)"
 check "net1: общий признак нехватки памяти при разборе подписки" "1" \
     "$(grep -c '^    s2p_SL_FULL;$' build/net1/libs2p-net.map)"
+check "libsteer: чтение строк списков в компиляторе steerd" "1" \
+    "$(grep -c '^    spec_text_line;$' build/libsteer.map)"
+check "net1: чтение строковых полей регистрации warpbox" "1" \
+    "$(grep -c '^    s2p_wb_json_string;$' "$N1MAP")"
+check "net1: список опубликованных имён совпадает с картой" "1" \
+    "$(sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | cmp -s - build/net1/exports.lst && echo 1)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \

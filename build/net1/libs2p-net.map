@@ -150,6 +150,7 @@ LIBS2P_NET_1 {
     s2p_wb_https;
     s2p_wb_https_tracked;
     s2p_wb_json_get;
+    s2p_wb_json_string;
     s2p_wb_resp_free;
     s2p_x25519_shared_ext;
     s2p_xc_cpu_has_aes;
