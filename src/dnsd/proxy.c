@@ -2566,14 +2566,14 @@ int run_proxy(int listen_port, int upstream_port) {
              * ждёт. Не чаще раза в FAKEIP_STATE_DEBOUNCE_S — пачка новых имён ложится одной
              * записью. Там, где из файла читают, он пишется сразу: перед засевом по просьбе
              * загрузчика и при выходе (fakeip_state_flush, fakeip.c). */
-            if (now - g_fakeip_last_rewrite >= FAKEIP_STATE_DEBOUNCE_S) fakeip_state_flush_async();
+            if (tick - g_fakeip_last_rewrite >= FAKEIP_STATE_DEBOUNCE_S) fakeip_state_flush_async();
         }
         /* Тишина — спать до события: сигнал перезагрузки или остановки будит epoll_wait
          * через EINTR. Грязная таблица fake-IP — проснуться к сроку её перезаписи. */
         int timeout = -1;
-        if (g_live) timeout = 1000;
+        if (fakeip_state_pending() || g_live) timeout = 1000;
         else if (g_fakeip_dirty) {
-            time_t left = g_fakeip_last_rewrite + FAKEIP_STATE_DEBOUNCE_S - now;
+            time_t left = g_fakeip_last_rewrite + FAKEIP_STATE_DEBOUNCE_S - tick;
             timeout = left > 0 ? (int)left * 1000 : 0;
         }
         /* Вопросы к апстримам со своим транспортом: проснуться к ближайшему сроку (dup.h). */

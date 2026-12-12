@@ -496,6 +496,7 @@ void fakeip_state_flush(void);
 /* То же, но запись на носитель идёт в фоне (поток; цикл резолвера не ждёт fsync) — для срока перезаписи в цикле.
  * fakeip_state_wait дожидается фона: перед чтением файла и при выходе. */
 void fakeip_state_flush_async(void);
+int fakeip_state_pending(void);
 void fakeip_state_wait(void);
 /* Сколько подмен последний fakeip_rehydrate нашёл в ядре с другим значением и заменил. */
 extern size_t g_fakeip_fixed;
