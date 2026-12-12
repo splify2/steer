@@ -45,6 +45,8 @@ build/tgwsfailmatch
 build/bench
 build/dnsmatch
 build/dns-pending
+build/dnsload
+build/legacy49-dnstool
 build/dnsd-recovery
 build/specmatch
 build/failovermatch
