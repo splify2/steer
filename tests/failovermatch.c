@@ -36,6 +36,7 @@
 #include "rtnl.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <linux/rtnetlink.h>
 
 /* Имитируем только однослотовую карту all; никакого сетевого сокета хоста. */
 static char all_slot[NFV_CHAIN_MAX];
@@ -58,12 +59,28 @@ int __wrap_nfv_map_write(uint8_t fam, const char *table, const char *map,
     return 0;
 }
 
-/* Единственный адрес, нужный пробе в этом стенде, — lo. libc получает
- * список адресов через rtnetlink, которого в изолированной сборке нет. */
+/* Адреса для пробы и вывода префикса донора. */
+static int donor_routes;
+int __wrap_rtnl_main6_routes(struct rtnl_route6 **v) {
+    *v = NULL;
+    if (!donor_routes) return 0;
+    *v = calloc(6, sizeof(**v));
+    if (!*v) abort();
+    for (int i = 0; i < 6; i++) {
+        (*v)[i].type = RTN_UNREACHABLE;
+        (*v)[i].dst_len = 48 + (donor_routes == 1 ? 0 : i);
+        inet_pton(AF_INET6, "2001:db8::", (*v)[i].dst);
+    }
+    return 6;
+}
 int __wrap_getifaddrs(struct ifaddrs **v) {
+    static struct sockaddr_in6 addr = { .sin6_family = AF_INET6 };
+    static struct ifaddrs lan = { .ifa_name = "lan", .ifa_addr = (struct sockaddr *)&addr };
+    inet_pton(AF_INET6, "2001:db8::1", &addr.sin6_addr);
     static struct sockaddr_in local = { .sin_family = AF_INET };
     static struct ifaddrs lo = { .ifa_name = "lo", .ifa_addr = (struct sockaddr *)&local };
     local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lo.ifa_next = donor_routes ? &lan : NULL;
     *v = &lo;
     return 0;
 }
@@ -251,6 +268,19 @@ static const struct kind_ops kind_t_vless = {
 };
 #define OUT_XSTEER (&kind_t_xsteer)
 #define OUT_VLESS (&kind_t_vless)
+
+static int helper_allocs;
+static int test_helper(const struct spec *sp, const struct output *o, struct kind_helper *h) {
+    (void)sp; (void)o;
+    if (kind_helper_cmd(h, "obfs") || kind_helper_arg(h, "lo")) abort();
+    helper_allocs++;
+    return 0;
+}
+void __real_kind_helper_free(struct kind_helper *);
+void __wrap_kind_helper_free(struct kind_helper *h) {
+    if (h->cmd && !strcmp(h->cmd, "obfs")) helper_allocs--;
+    __real_kind_helper_free(h);
+}
 
 /* Спека — значение, а не глобалы (правило 6, docs/architecture.md, раздел 2): один экземпляр
  * на весь стенд, ровно как в других стендах модели. load_spec/registry_assign здесь мокнуты —
@@ -970,6 +1000,18 @@ int main(int argc, char **argv) {
     g_revive_step = fake_step;
     g_upstream_probe = fake_upstream;
     g_dev_rx = fake_rx;
+
+    {
+        char lan[][64] = { "lan" };
+        struct spec sp = { .lan_dev = lan, .lan_dev_n = 1 };
+        struct output d = {0};
+        struct v6pfx p;
+        donor_routes = 1;
+        check("повторы одного префикса донора", v6donor_derive(&sp, &d, &p), 1);
+        donor_routes = 6;
+        check("шесть разных префиксов донора", v6donor_derive(&sp, &d, &p), -1);
+        donor_routes = 0;
+    }
 
     if (argc > 1 && !strcmp(argv[1], "blackhole4")) {
         blackhole_events();
@@ -2134,6 +2176,15 @@ int main(int argc, char **argv) {
         check("оживление: завершившегося помощника поднимет супервизор", g_slept, 0);
         state_read("restart-lo", rec, sizeof(rec));
         check("оживление: не ставим отметку перезапуска за супервизор", rec[0], 0);
+
+        struct kind_ops iface = *OUT_INTERFACE;
+        iface.helper = test_helper;
+        out_set_wg("lo");
+        g_spec.out[0].kind = &iface;
+        WG_RESET("wg -\n");
+        tick(RULES_WITH, "blackhole default\n");
+        check("оживление: обфускатор перезапущен", cmd_seen("ubus call service"), 1);
+        check("оживление: параметры обфускатора освобождены", helper_allocs, 0);
         /* То же, но после перезапуска туннель отвечает: выход остаётся на устройстве, запрета
          * нет, а маршрут в таблице цел — соединения не снимаются. */
         out_set_wg("lo");

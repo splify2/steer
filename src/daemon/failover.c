@@ -1031,7 +1031,7 @@ int v6donor_derive(const struct spec *sp, const struct output *d, struct v6pfx *
     }
     freeifaddrs(ifa);
     int donor_if = d->device[0] ? (int)if_nametoindex(d->device) : 0;
-    struct v6pfx found[4];
+    struct v6pfx found;
     int fn = 0;
     for (int i = 0; i < n; i++) {
         if (rt[i].type != RTN_UNREACHABLE || !rt[i].dst_len || rt[i].dst_len > 64) continue;
@@ -1052,16 +1052,13 @@ int v6donor_derive(const struct spec *sp, const struct output *d, struct v6pfx *
                 isp = 1;
         }
         if (isp) continue;
-        int dup = 0;
-        for (int k = 0; k < fn; k++)
-            if (found[k].len == c.len && !memcmp(found[k].a, c.a, 16)) dup = 1;
-        if (dup) continue;
-        if (fn < 4) found[fn] = c;
-        fn++;
+        /* Достаточно двух разных префиксов, чтобы выбор был неоднозначным. */
+        if (!fn) { found = c; fn = 1; }
+        else if (found.len != c.len || memcmp(found.a, c.a, 16)) { fn = 2; break; }
     }
     free(lan);
     free(rt);
-    if (fn == 1) { *p = found[0]; return 1; }
+    if (fn == 1) { *p = found; return 1; }
     return fn ? -1 : 0;
 }
 
@@ -3662,6 +3659,7 @@ static void fo_step(struct fo_run *r) {
             int have_hp = hk->helper && hk->helper(sp, ro, &hp) == 0;
             if (have_hp && r->hs->ops->restart &&
                 r->hs->ops->restart(r->hs, ro->name, hp.cmd) == 0) {
+                kind_helper_free(&hp);
                 r->s = RV_UBUS_R;
                 continue;
             }
@@ -3673,10 +3671,12 @@ static void fo_step(struct fo_run *r) {
                 snprintf(inst, sizeof(inst), "{\"name\":\"steer\",\"instance\":\"%.7s_%.24s\","
                                              "\"signal\":15}", hp.cmd, ro->name);
                 const char *sig[] = { "ubus", "call", "service", "signal", inst, NULL };
+                kind_helper_free(&hp);
                 r->s = RV_UBUS_R;
                 if (cmd_start(r, sig)) return;
                 continue;
             }
+            kind_helper_free(&hp);
             r->s = RV_DOWN;
             continue;
         }
