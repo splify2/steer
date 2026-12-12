@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include "wbreg.h"
 #include "wbhttps.h"
 #include "wbbudget.h"
@@ -15,6 +16,13 @@ int __wrap_wb_clock_read(struct wb_clock *c) {
     memset(c->boot, *env("BOOT") ?: '1', 36);
     c->up = atoll(env("UP"));
     return 0;
+}
+static int late;
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
+    int rc = __real_clock_gettime(id, t);
+    if (!rc && late && id == CLOCK_BOOTTIME) t->tv_sec += 121;
+    return rc;
 }
 static int generated;
 int xc_x25519_keypair(unsigned char a[32], unsigned char b[32]) {
@@ -110,6 +118,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
     printf("proof %s %s keygen=%d\n", *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
     fflush(stdout);
     if (!strcmp(env("HOLD"), "proof")) pause();
+    late = !!*env("LATE_PROOF");
     const char *rejected = env("REJECT");
     return !strcmp(rejected, "all") || !strcmp(rejected, *r->via ? r->via : "legacy");
 }

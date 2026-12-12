@@ -128,4 +128,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (d/'one').read_text() == data
     assert not accepted, accepted
 
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, LATE_PROOF='1')
+    assert lines[-1].split(':')[0] == 'job_deadline', lines
+    assert (d/'one.pending').exists() and not (d/'one').exists()
+    assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

@@ -1234,7 +1234,7 @@ warp-masque-peer-test:
 .PHONY: warp-registration-test
 $(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read,--wrap=clock_gettime -o $@ $(filter %.c,$^)
 warp-registration-test: $(BUILD)/warpregistration
 	python3 -B tests/warpregistration.py $<
 	python3 -B tests/warp-registration-paths.py $<

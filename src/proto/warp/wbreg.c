@@ -822,7 +822,7 @@ verify:
             snprintf(why, wn, "verification_unavailable");
             goto end;
         }
-        if (proof > 0 && now_ms() >= x.deadline_ms) {
+        if (now_ms() >= x.deadline_ms) {
             snprintf(why, wn, "job_deadline");
             goto end;
         }
