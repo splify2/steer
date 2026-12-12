@@ -559,7 +559,7 @@ $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h
 # эхо-ответов в пространствах имён).
 $(BUILD)/loopfairmatch: tests/loopfairmatch.c src/daemon/loop.c src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/loopfairmatch.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=epoll_create1 -o $@ tests/loopfairmatch.c src/daemon/loop.c
 
 .PHONY: loopfd-test
 test: loopfd-test
