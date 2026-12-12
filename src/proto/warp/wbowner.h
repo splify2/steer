@@ -73,10 +73,10 @@ struct member {
     unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
     struct wb_mq *mq;           /* туннель MASQUE (transport: masque) */
     long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
-    time_t bad_until;
+    int64_t bad_until;          /* BOOTTIME, без скачков настенных часов */
     const char *reg_error;
     char reg_reason[256];
-    time_t reg_retry;
+    int64_t reg_retry;          /* BOOTTIME */
 };
 
 struct wb {

@@ -17,6 +17,7 @@ static const char *live_colo;
 static int64_t last_handshake;
 static int key_fixture, key_attempts, key_reject;
 static int64_t verify_offset;
+static int bootstrap_calls;
 #ifdef WB_TEST_OFFLINE
 static int priority_fixture;
 static int64_t rotate_provisioned_at;
@@ -236,6 +237,12 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
                               const struct wb_route *rt, struct wb_reg *r, char *why, size_t n, wb_reg_guard guard,
                               const void *owner, const struct wb_reg_plan *plan) {
     assert(plan && plan->n && plan->verify);
+    if (!rotate) {
+        assert(!strcmp(path, "./bootstrap.reg") && !deadline);
+        bootstrap_calls++;
+        snprintf(why, n, "registration_failed");
+        return -1;
+    }
     assert(deadline > mono_s() && deadline <= mono_s() + 300);
     (void)etc;
     assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
@@ -467,8 +474,11 @@ static void choose(void) {
     assert(!replacement(&w, m, 1) && replacement(&w, m, 0));
     strcpy(m->bad_ip, b.ip);
     m->bad_port = b.port;
-    m->bad_until = time(NULL) + 100;
-    assert(!replacement(&w, m, 0));
+    m->bad_until = mono_s() + 100;
+    check_owner(!replacement(&w, m, 0) && mq_point_busy(&w, m, b.ip, b.port), "пауза снятой точки по BOOTTIME");
+    verify_offset += 101;
+    check_owner(replacement(&w, m, 0) && !mq_point_busy(&w, m, b.ip, b.port), "повтор после паузы точки");
+    verify_offset -= 101;
     m->bad_until = 0;
     w.candidates.pt[1].rtt = 2;
     assert(replacement(&w, m, 1));
@@ -821,6 +831,14 @@ int main(int argc, char **argv) {
     assert(old_pair.mask == 5 && old_pair.junk == 0);
     assert(!unlink("mask"));
     choose();
+    struct member bootstrap = {.owner = &w, .reg_path = "./bootstrap.reg"};
+    assert(member_reg(&bootstrap) && bootstrap_calls == 1);
+    verify_offset += WB_REG_RETRY_S - 1;
+    assert(member_reg(&bootstrap) && bootstrap_calls == 1);
+    verify_offset += 2;
+    check_owner(member_reg(&bootstrap) && bootstrap_calls == 2, "повтор регистрации по BOOTTIME");
+    verify_offset -= WB_REG_RETRY_S + 1;
+    assert(!owner_errors);
     deny = 1;
     job.t.flags = WB_PIN_REQUEST;
     act(WB_APPLY);

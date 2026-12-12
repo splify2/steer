@@ -184,7 +184,7 @@ static int provision_member(struct member *m, int64_t deadline, const char *path
 static int member_reg(struct member *m) {
     char why[256] = "";
     if (cancel_reason()) return -1;
-    if (time(NULL) < m->reg_retry) return -1;
+    if (mono_s() < m->reg_retry) return -1;
     if ((m->sock_req || m->over[0]) && (!m->sock_mark || !m->probe_safe))
         return -1;
     struct wb_reg r;
@@ -213,7 +213,8 @@ static int member_reg(struct member *m) {
         m->reg_error = reg_error(why);
         snprintf(m->reg_reason, sizeof m->reg_reason, "%s", why);
         LOG("%s: %s\n",m->name,why);
-        m->reg_retry=time(NULL)+WB_REG_RETRY_S; return -1;
+        m->reg_retry = mono_s() + WB_REG_RETRY_S;
+        return -1;
     }
     wb_reg_wipe(&m->reg);
     m->reg = r;
@@ -450,7 +451,7 @@ static int assign(struct wb *w, const int *need) {
     if (!bc || !bi) { free(bc); free(bi); return -1; }
     size_t bcn = 0, bin = 0;
     for (size_t i = 0; i < w->n; i++) {
-        if (need[i] && w->m[i].bad_ip[0] && time(NULL) < w->m[i].bad_until)
+        if (need[i] && w->m[i].bad_ip[0] && mono_s() < w->m[i].bad_until)
             snprintf(bi[bin++], 16, "%.15s", w->m[i].bad_ip);
         if (need[i] || !w->m[i].ip[0]) continue;
         if (w->m[i].colo[0]) snprintf(bc[bcn++], 4, "%s", w->m[i].colo);
@@ -731,7 +732,7 @@ static int mq_point_busy(const struct wb *w, const struct member *self, const ch
     for (size_t i = 0; i < w->n; i++) {
         const struct member *m = &w->m[i];
         if (m == self) {
-            if (m->bad_ip[0] && time(NULL) < m->bad_until && !strcmp(m->bad_ip, ep) && m->bad_port == port) return 1;
+            if (m->bad_ip[0] && mono_s() < m->bad_until && !strcmp(m->bad_ip, ep) && m->bad_port == port) return 1;
             continue;
         }
         if (m->ip[0] && !strcmp(m->ip, ep) && m->port == port) return 1;
@@ -1707,7 +1708,7 @@ static const struct wb_candidate *replacement(struct wb *w, struct member *m, in
             cur = c;
             continue;
         }
-        if (time(NULL) < m->bad_until && !strcmp(m->bad_ip, c->ip) && m->bad_port == c->port)
+        if (mono_s() < m->bad_until && !strcmp(m->bad_ip, c->ip) && m->bad_port == c->port)
             continue;
         int busy = 0, same_colo = 0;
         for (size_t j = 0; j < w->n; j++) {
@@ -2050,7 +2051,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         if (strcmp(m->ip, pt.ip) || m->port != pt.port) {
                             strcpy(m->bad_ip, m->ip);
                             m->bad_port = m->port;
-                            m->bad_until = time(NULL) + WB_BAD_S;
+                            m->bad_until = mono_s() + WB_BAD_S;
                         }
                         strcpy(m->ip, pt.ip);
                         m->port = pt.port;
