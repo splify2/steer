@@ -150,8 +150,9 @@ static int parse_num(const char *s, unsigned long lo, unsigned long hi, unsigned
     if (!*s) return -1;
     for (const char *p = s; *p; p++) if (*p < '0' || *p > '9') return -1;
     if (strlen(s) > 10) return -1;
+    errno = 0;
     unsigned long v = strtoul(s, NULL, 10);
-    if (v < lo || v > hi) return -1;
+    if (errno || v < lo || v > hi) return -1;
     *out = v;
     return 0;
 }
@@ -248,6 +249,7 @@ int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_se
         line_no++;
         size_t len = e - pos;
         if (len >= AWG_MAX_ISTR + 256) PERR("строка %d длиннее допустимого", line_no);
+        if (memchr(text + pos, 0, len)) PERR("строка %d: нулевой байт", line_no);
         memcpy(line, text + pos, len);
         line[len] = '\0';
         pos = e + 1;
@@ -288,7 +290,8 @@ int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_se
                 s->has_priv = 1;
             } else if (!strcasecmp(key, "Address")) {
                 /* Через запятую и повторными строками — оба способа wg-quick. */
-                for (char *t = strtok(val, ","); t; t = strtok(NULL, ",")) {
+                char *save;
+                for (char *t = strtok_r(val, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
                     t = awg_dev_trim(t);
                     if (!*t) continue;
                     if (c->addr_n >= AWG_MAX_ADDRS) PERR("строка %d: адресов больше %d", line_no, AWG_MAX_ADDRS);
@@ -375,7 +378,8 @@ int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_se
             } else if (!strcasecmp(key, "AllowedIPs")) {
                 /* Пир обязан владеть непрерывным срезом общего массива: AllowedIPs после
                  * следующего [Peer] сюда не попадает по построению (pe — последний пир). */
-                for (char *t = strtok(val, ","); t; t = strtok(NULL, ",")) {
+                char *save;
+                for (char *t = strtok_r(val, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
                     t = awg_dev_trim(t);
                     if (!*t) continue;
                     if (c->aips_n >= AWG_MAX_AIPS)
@@ -421,9 +425,11 @@ int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_se
             uint32_t blo = (uint32_t)c->h[b], bhi = (uint32_t)(c->h[b] >> 32);
             if (alo <= bhi && blo <= ahi) PERR("H%d и H%d пересекаются — модуль их не примет", a + 1, b + 1);
         }
+    wipe(line, AWG_MAX_ISTR + 256);
     free(line);
     return 0;
 fail:
+    wipe(line, AWG_MAX_ISTR + 256);
     free(line);
     awg_conf_free(c);
     awg_secrets_wipe(s);
@@ -438,7 +444,12 @@ int awg_conf_load(const char *path, struct awg_conf *c, struct awg_secrets *s,
     if (fd < 0) { snprintf(err, errn, "%s: %s", path, strerror(errno)); return -1; }
     struct stat st;
     /* Предел размера — от худшего законного файла: пять I по 16 КБ и тысяча AllowedIPs. */
-    if (fstat(fd, &st) != 0 || st.st_size > 256 * 1024) {
+    if (fstat(fd, &st) != 0) {
+        snprintf(err, errn, "%s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (st.st_size < 0 || st.st_size > 256 * 1024) {
         close(fd);
         snprintf(err, errn, "%s: файл слишком большой для конфигурации туннеля", path);
         return -1;
@@ -446,16 +457,22 @@ int awg_conf_load(const char *path, struct awg_conf *c, struct awg_secrets *s,
     size_t cap = (size_t)st.st_size + 1, got = 0;
     char *buf = malloc(cap);
     if (!buf) { close(fd); snprintf(err, errn, "нет памяти"); return -1; }
-    for (;;) {
-        ssize_t r = read(fd, buf + got, cap - 1 - got);
+    int rc = -1;
+    /* Один запасной байт отличает EOF от роста файла после fstat. */
+    while (got < cap) {
+        ssize_t r = read(fd, buf + got, cap - got);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
+        if (r < 0) { snprintf(err, errn, "%s: %s", path, strerror(errno)); goto out; }
+        if (!r) break;
         got += (size_t)r;
-        if (got >= cap - 1) break;
     }
+    if (got != cap - 1) {
+        snprintf(err, errn, "%s: размер файла изменился при чтении", path);
+        goto out;
+    }
+    rc = awg_conf_parse(buf, got, c, s, err, errn);
+out:
     close(fd);
-    buf[got] = '\0';
-    int rc = awg_conf_parse(buf, got, c, s, err, errn);
     wipe(buf, cap);   /* в буфере был текст с приватным ключом */
     free(buf);
     return rc;

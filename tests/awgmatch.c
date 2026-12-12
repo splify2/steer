@@ -24,12 +24,38 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "spec.h"
 
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
+/* После первой полной секции [Peer] имитируем обрыв чтения. */
+static size_t read_left;
+static int read_fault;
+static ssize_t test_read(int fd, void *p, size_t n) {
+    if (read_fault && !read_left) {
+        if (read_fault == 1) return 0;
+        errno = EIO;
+        return -1;
+    }
+    if (read_fault && n > read_left) n = read_left;
+    ssize_t r = read(fd, p, n);
+    if (read_fault && r > 0) read_left -= (size_t)r;
+    return r;
+}
+
+/* На ARM32 переполнение strtoul даёт ровно верхнюю границу H1. */
+static unsigned long test_strtoul(const char *s, char **end, int base) {
+    unsigned long v = strtoul(s, end, base);
+    if (v > 0xffffffffUL) { errno = ERANGE; return 0xffffffffUL; }
+    return v;
+}
+#define read test_read
+#define strtoul test_strtoul
 #include "../src/kinds/awgdev.c"
+#undef strtoul
+#undef read
 #include "../src/kinds/awg.c"
 
 static int fails, passes;
@@ -204,6 +230,31 @@ int main(void) {
     /* ---- 3. ошибки, и в тексте ошибки нет значений ------------------------------------ */
 #define IFACE "[Interface]\nPrivateKey = " PRIV "\n"
 #define PEER1 "[Peer]\nPublicKey = " PUB1 "\n"
+    check("H1 больше 32 бит", -1, parse(IFACE "H1=4294967296\n" PEER1));
+    check("верхняя граница H1", 0, parse(IFACE "H1=4294967295\n" PEER1));
+    {
+        const char broken[] = IFACE PEER1 "AllowedIPs=10.0.0.0/8\0,::/0\n";
+        check("нуль посреди AllowedIPs", -1,
+              awg_conf_parse(broken, sizeof broken - 1, &C, &S, E, sizeof E));
+        char path[] = "/tmp/awgmatch-conf-XXXXXX";
+        int fd = mkstemp(path);
+        const char txt[] = IFACE PEER1 "AllowedIPs=::/0\n";
+        if (fd < 0 || write(fd, txt, sizeof txt - 1) != sizeof txt - 1) exit(2);
+        close(fd);
+        for (read_fault = 2; read_fault; read_fault--) {
+            read_left = sizeof(IFACE PEER1) - 1;
+            check(read_fault == 1 ? "файл укоротился" : "ошибка после первого пира", -1,
+                  awg_conf_load(path, &C, &S, E, sizeof E));
+        }
+        unlink(path);
+    }
+    {
+        char csv[] = "a,b";
+        strtok(csv, ",");
+        parse(IFACE "Address=10.0.0.2\n" PEER1 "AllowedIPs=::/0\n");
+        char *next = strtok(NULL, ",");
+        check("разбор списка не сбивает внешний strtok", 1, next && !strcmp(next, "b"));
+    }
     check("без PrivateKey — отказ", -1, parse("[Interface]\nAddress = 10.0.0.2\n" PEER1));
     check("без [Peer] — отказ", -1, parse(IFACE));
     check("неизвестный параметр — отказ", -1, parse(IFACE "Foo = 1\n" PEER1));
