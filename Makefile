@@ -589,7 +589,7 @@ $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urlt
 
 # Hello замера по https:// (src/proto/tls/urltls.c): ALPN только http/1.1 через носитель alpn_http11.
 # Модуль линкуется со стендом (без #include .c): замер заводится публичным urltls_start.
-$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h
+$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/urltlsmatch.c src/proto/tls/urltls.c -lpthread
 
@@ -771,13 +771,13 @@ $(BUILD)/subfetchmatch: tests/subfetchmatch.c src/proto/vless/subfetch.c src/pro
 # Ожидание данных HTTPS в httpc.c — poll до срока, а не холостая петля (аудит 2.1.0, F2): настоящий http_get
 # по https:// к серверу на петле, чтение TLS — настоящий tls13.c (записи ChangeCipherSpec — без криптографии);
 # рукопожатие, запись и освобождение TLS подменены обёрткой компоновщика, вызовы чтения считаются.
-$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c
+$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ tests/httpcspinmatch.c src/proto/tls/httpc.c src/proto/tls/tls13.c \
 	      -Wl,--wrap=tls13_read_ref -Wl,--wrap=tls13_handshake_auth -Wl,--wrap=tls13_write -Wl,--wrap=tls13_free \
 	      -Wl,--unresolved-symbols=ignore-all -lpthread -ldl
 
-$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h
+$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -Wl,--wrap=strdup,--wrap=strndup -lpthread
 

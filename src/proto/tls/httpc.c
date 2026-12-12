@@ -42,7 +42,7 @@
 
 #include "reality.h"
 #include "wipe.h"
-#include "monotime.h"
+#include "tlswait.h"
 #include "tls13.h"
 #include "roots.h"
 #include "httpc.h"
@@ -460,20 +460,10 @@ static int conn_recv(struct conn *k, long wait, const unsigned char **p, size_t 
          * 1,4 млн вызовов за 3 с), а срок молчания idle_ms не наступал никогда. Теперь ждём сами: poll до
          * конца срока, и «0 байт» после служебной записи (билет сессии) — повод читать дальше, а не порция.
          * Срок общий на вызов: сервер, капающий служебными записями или кусками записи, его не продлевает. */
-        long end = steer_mono_ms() + wait;
-        for (;;) {
-            int rc = tls13_read_ref(k->t, p, n);
-            if (rc == TLS13_ECLOSED) return 1;
-            if (rc) return rc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_EIO;
-            if (*n) return 0;
-            if (tls13_has_record(k->t)) continue;          /* целая запись уже у нас — сокет не спрашиваем */
-            int64_t left = end - steer_mono_ms();
-            if (left <= 0) return HTTPC_ETIMEOUT;
-            struct pollfd pf = { k->fd, POLLIN, 0 };
-            int pr = poll(&pf, 1, (int)left);
-            if (pr < 0 && errno != EINTR) return HTTPC_EIO;
-            if (pr == 0) return HTTPC_ETIMEOUT;
-        }
+        int rc = tls_wait_data(k->t, k->fd, steer_mono_after(steer_mono_ms(), wait), p, n);
+        if (rc == TLS13_ECLOSED) return 1;
+        if (rc) return rc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_EIO;
+        return 0;
     }
     ssize_t r = recv(k->fd, k->buf, sizeof k->buf, 0);
     if (r == 0) return 1;
