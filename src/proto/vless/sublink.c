@@ -895,6 +895,8 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     snprintf(n->type, sizeof(n->type), "tcp");
     if (qmark) {
         const char *end = hash && hash > qmark ? hash : qmark + strlen(qmark);
+        const char *authority = NULL;
+        size_t authority_n = 0;
         const char *k = qmark + 1;
         while (k < end) {
             const char *amp = memchr(k, '&', (size_t)(end - k));
@@ -903,10 +905,19 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
             if (eq) {
                 size_t klen = (size_t)(eq - k), vlen = (size_t)(stop - eq - 1);
                 const char *v = eq + 1;
-                if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
+                if (klen == 9 && !strncmp(k, "authority", 9)) {
+                    authority = v;
+                    authority_n = vlen;
+                } else if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
             }
             if (!amp) break;
             k = amp + 1;
+        }
+        /* type может стоять в конце. У gRPC за :authority отвечает только
+         * одноимённый параметр, host относится к другим транспортам. */
+        if (!strcmp(n->type, "grpc")) {
+            n->http_host[0] = 0;
+            if (authority) SL_SET_PCT(n, http_host, authority, authority_n);
         }
     }
 
@@ -1049,6 +1060,14 @@ int sl_link_usable_post(struct vless_node *n) {
     if (n->flow[0] && strcmp(n->type, "tcp") != 0) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "vision поверх %s не бывает", n->type);
         return 1;
+    }
+    if (!strcmp(n->type, "grpc")) {
+        for (const unsigned char *p = (const unsigned char *)n->http_host; *p; p++) {
+            if (*p <= 0x20 || *p == 0x7f) {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "негодный authority у grpc");
+                return 1;
+            }
+        }
     }
     if (upg && upg_node_bad(n, upg_ws)) return 1;
 

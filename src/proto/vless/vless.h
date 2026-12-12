@@ -47,7 +47,7 @@ struct vless_node {
     char path[128];
     char service[64];      /* grpc serviceName */
     char mode[16];         /* grpc: multi/gun; xhttp: auto/packet-up… */
-    /* ws и httpupgrade: заголовок Host — параметр `host` ссылки, `host` в wsSettings или
+    /* У grpc — authority, у xhttp — host. У ws и httpupgrade заголовок Host — параметр `host` ссылки, `host` в wsSettings или
      * httpupgradeSettings конфига Xray. Пусто — sni, затем адрес узла (правило Xray). */
     char http_host[128];
     /* ws и httpupgrade: свои заголовки запроса — `headers` конфига Xray, строками «Имя: значение\n».

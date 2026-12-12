@@ -1632,6 +1632,14 @@ int main(void) {
         n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":null,\"security\":\"tls\","
                                "\"tlsSettings\":{\"serverName\":\"ok\"}}"), nodes, 4, &st);
         check("Xray: null вместо настроек не теряет следующие поля", "ok", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"a/b\","
+                               "\"multiMode\":true,\"authority\":\"front.example:8443\"}}"), nodes, 4, &st);
+        check("Xray gRPC: multiMode", "multi", n ? nodes[0].mode : "");
+        check("Xray gRPC: authority", "front.example:8443", n ? nodes[0].http_host : "");
+        n = vless_parse_sub("vless://u@h:443?authority=front.example%3A8443&type=grpc&host=unused&mode=multi", nodes, 4, &st);
+        check("ссылка gRPC: authority независимо от порядка ключей", "front.example:8443", n ? nodes[0].http_host : "");
+        check_n("ссылка gRPC: перевод строки в authority", 0,
+                vless_parse_sub("vless://u@h:443?type=grpc&authority=x%0Ay", nodes, 4, &st));
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

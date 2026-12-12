@@ -17,33 +17,51 @@
  * повторов получается сам, потому что мы читаем поля до конца сообщения.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "transport.h"
 
-/* Путь запроса для gRPC.
- *
- * Обычная форма: serviceName без ведущего слэша, тогда путь — /<service>/Tun. Новая форма
- * из Xray: serviceName начинается со слэша и УЖЕ содержит имя метода целиком, тогда путь
- * это он сам. Различать обязательно: перепутав, мы попадём в несуществующий метод, и
- * сервер ответит 404 — то есть узел будет выглядеть неисправным. */
-static void grpc_path(const struct tr_node *n, char *out, size_t cap) {
+/* Xray применяет url.PathEscape к каждому сегменту. Обычное имя сервиса —
+ * один сегмент, даже если внутри есть косая черта. */
+static int grpc_path(const struct tr_node *n, char *out, size_t cap) {
+    const char *service = n->service;
     int multi = !strcmp(n->mode, "multi");
-    if (n->service[0] == '/') {
-        /* Форма «/a/b/MyTun» или «/a/b/MyTun|MyTunMulti»: берём нужную половину. */
-        const char *bar = strchr(n->service, '|');
-        size_t len = bar ? (size_t)(bar - n->service) : strlen(n->service);
-        if (multi && bar) {
-            const char *slash = strrchr(n->service, '/');
-            size_t head = slash ? (size_t)(slash - n->service) : 0;
-            snprintf(out, cap, "%.*s/%s", (int)head, n->service, bar + 1);
-            return;
-        }
-        snprintf(out, cap, "%.*s", (int)len, n->service);
-        return;
+    const char *method = multi ? "TunMulti" : "Tun";
+    const char *end = service + strlen(service);
+    int custom = *service == '/';
+    if (custom) {
+        const char *slash = strrchr(service, '/');
+        service++;
+        end = slash < service ? service : slash;
+        method = slash + 1;
+        const char *bar = strchr(method, '|');
+        if (multi && bar) method = bar + 1;
     }
-    snprintf(out, cap, "/%s/%s", n->service, multi ? "TunMulti" : "Tun");
+    const char *last = method + strcspn(method, "|");
+    size_t off = 0;
+    for (int i = 0; i < 2; i++) {
+        const char *p = i ? method : service;
+        if (off + 1 >= cap) return -1;
+        out[off++] = '/';
+        for (; p < (i ? last : end); p++) {
+            unsigned char c = (unsigned char)*p;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                strchr("-_.~$&+:=@", c) || (custom && c == '/')) {
+                if (off + 1 >= cap) return -1;
+                out[off++] = (char)c;
+            } else {
+                static const char hex[] = "0123456789ABCDEF";
+                if (off + 3 >= cap) return -1;
+                out[off++] = '%';
+                out[off++] = hex[c >> 4];
+                out[off++] = hex[c & 15];
+            }
+        }
+    }
+    out[off] = 0;
+    return 0;
 }
 
 /* Обернуть данные в сообщение gRPC. */
@@ -137,14 +155,23 @@ static int grpc_open(struct transport *t, const struct tr_node *n, int timeout_s
     struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
     /* Имя хоста в :authority — маскировочный домен, как и в SNI: сервер прикрывается им,
      * и запрос к другому имени выдал бы нас сразу. */
-    const char *authority = n->sni[0] ? n->sni : n->host;
+    /* grpc.WithAuthority: у TLS запасным именем служит serverName.
+     * Без него для IP и для REALITY grpc-go берёт цель вместе с портом. */
+    const char *authority = n->http_host;
     char abuf[136];
-    if (authority == n->host && strchr(authority, ':')) {   /* адрес IPv6 в :authority — в скобках */
-        snprintf(abuf, sizeof(abuf), "[%s]", authority);
-        authority = abuf;
+    if (!authority || !authority[0]) {
+        struct in_addr addr;
+        int ipv6 = strchr(n->host, ':') != NULL;
+        if (n->security && !strcmp(n->security, "tls") && n->sni[0]) authority = n->sni;
+        else if (ipv6 || inet_pton(AF_INET, n->host, &addr) == 1 ||
+                 (n->security && !strcmp(n->security, "reality"))) {
+            int k = snprintf(abuf, sizeof abuf, ipv6 ? "[%s]:%u" : "%s:%u", n->host, n->port);
+            if (k < 0 || (size_t)k >= sizeof abuf) return H2_ETOOBIG;
+            authority = abuf;
+        } else authority = n->host;
     }
     char path[320];
-    grpc_path(n, path, sizeof(path));
+    if (grpc_path(n, path, sizeof path)) return H2_ETOOBIG;
     memset(&t->de, 0, sizeof(t->de));
     return h2_start(&t->h2, &io, authority, path, "application/grpc", NULL);
 }

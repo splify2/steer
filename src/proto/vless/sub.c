@@ -476,6 +476,8 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
         j->p = section[GRPC];
         while (sj_obj_key(j, &first, k, sizeof k) == 0) {
             if (!strcmp(k, "serviceName")) sj_str(j, n->service, sizeof n->service);
+            else if (!strcmp(k, "authority")) sj_str(j, n->http_host, sizeof n->http_host);
+            else if (!strcmp(k, "multiMode")) strcpy(n->mode, sj_bool(j) ? "multi" : "gun");
             else sj_skip(j);
         }
     } else if (!strcmp(n->type, "xhttp") && (section[XHTTP] || section[SPLIT])) {

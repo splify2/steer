@@ -241,7 +241,36 @@ static void t_halfclose(void) {
     check(transport_read_end(&c,rc)==2,"partial gRPC message with status0 is truncation");transport_close(&c);
 }
 
+/* Кодировщик HPACK пишет строки буквально, поэтому проверяем кадр целиком
+ * без зависимости от разбиения записи на пакеты. */
+static void request_fields(const char *svc, const char *path, const char *auth) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) { check(0, "сокетная пара"); return; }
+    struct transport c = {0};
+    c.fr = &tr_grpc;
+    c.link.plain = 1;
+    c.link.fd = sp[0];
+    struct tr_node n = { .host = "2001:db8::1", .port = 444, .sni = "mask", .security = "reality",
+                         .http_host = auth, .service = svc, .mode = "multi" };
+    check(!tr_grpc.open(&c, &n, 1), "запрос gRPC отправлен");
+    unsigned char wire[2048];
+    ssize_t len = recv(sp[1], wire, sizeof wire, MSG_DONTWAIT);
+    const char *want[] = {path, auth ? auth : "[2001:db8::1]:444"};
+    for (int i = 0; i < 2; i++) {
+        size_t size = strlen(want[i]);
+        int found = 0;
+        for (ssize_t j = 1; j + (ssize_t)size <= len; j++)
+            if (wire[j-1] == size && !memcmp(wire+j, want[i], size)) found = 1;
+        check(found, want[i]);
+    }
+    transport_close(&c);
+    close(sp[1]);
+}
+
 int main(void) {
+    request_fields("lab/1 ?+@", "/lab%2F1%20%3F+@/TunMulti", "front.example:8443");
+    request_fields("/a/b c/Call|Multi?", "/a/b%20c/Multi%3F", NULL);
+    request_fields("/Call", "//Call", "front.example");
     t_halfclose();
     t_end_in_one_record(1, 1, "данные + END_STREAM + RST_STREAM одной записью");
     t_end_in_one_record(0, 1, "данные + END_STREAM без RST_STREAM");
