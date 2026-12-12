@@ -161,14 +161,16 @@ void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now) {
     c->busy = clamp32(sum-rate);
     pthread_mutex_unlock(&lock);
 }
-int xp_verify(struct xp_list *out,const uint8_t *b,size_t n,const struct xs_trust *t,uint64_t now) {
+static int parse_list(struct xp_list *l,const uint8_t *b,size_t n,const struct xs_trust *t,uint64_t now) {
     static const uint8_t zero[32];
     int named=n>=132 && !memcmp(b,"XSN3",4);
     if (n<132 || n>XP_MAX || (!named && memcmp(b,"XSN2",4)) ||
         !memcmp(t->root,zero,32) || sc_ed25519_verify(t->root,b,n-64,b+n-64)) return -1;
     for (size_t j=0;j<t->revoked_n;j++) if (!memcmp(t->root,t->revoked[j],32)) return -1;
-    struct xp_list l={.start=get64(b+4),.end=get64(b+12)};
-    if (now<l.start || now>=l.end) return -1;
+    l->start=get64(b+4);
+    l->end=get64(b+12);
+    l->count=0;
+    if (now<l->start || now>=l->end) return -1;
     const uint8_t *p=b+20,*end=b+n-64;
     char domain[248]={0};
     if (named) {
@@ -178,7 +180,7 @@ int xp_verify(struct xp_list *out,const uint8_t *b,size_t n,const struct xs_trus
         p+=len;
     }
     while (p<end) {
-        if (end-p<48 || l.count>=XP_NODES) return -1;
+        if (end-p<48 || l->count>=XP_NODES) return -1;
         struct xp_node v={.port=(uint16_t)((p[36]<<8)|p[37]),.modes=p[38],.load=p[39],
                          .rate=get32(p+40),.rtt=get32(p+44)};
         memcpy(&v.addr,p+32,4);
@@ -208,21 +210,29 @@ int xp_verify(struct xp_list *out,const uint8_t *b,size_t n,const struct xs_trus
                 p+=size;
             }
         }
-        for (unsigned i=0;i<l.count;i++) {
-            const struct xp_node *old=&l.node[i];
+        for (unsigned i=0;i<l->count;i++) {
+            const struct xp_node *old=&l->node[i];
             if ((v.addr.s_addr==old->addr.s_addr && v.port==old->port) ||
                 (named && (!memcmp(v.key,old->key,32) || !strcmp(old->name,v.name)))) return -1;
         }
-        l.node[l.count++]=v;
+        l->node[l->count++]=v;
     }
     unsigned keep=0;
-    for (unsigned i=0;i<l.count;i++) {
+    for (unsigned i=0;i<l->count;i++) {
         int banned=0;
-        for (size_t j=0;j<t->revoked_n;j++) if (!memcmp(l.node[i].key,t->revoked[j],32)) banned=1;
-        if (!banned) l.node[keep++]=l.node[i];
+        for (size_t j=0;j<t->revoked_n;j++) if (!memcmp(l->node[i].key,t->revoked[j],32)) banned=1;
+        if (!banned) l->node[keep++]=l->node[i];
     }
-    l.count=keep;
-    *out=l;
+    l->count=keep;
+    return 0;
+}
+
+/* out принадлежит вызывающему. Даже при ошибке не публикуем частичный каталог. */
+int xp_verify(struct xp_list *out,const uint8_t *b,size_t n,const struct xs_trust *t,uint64_t now) {
+    if (!out || parse_list(out,b,n,t,now)) {
+        if (out) out->count=0;
+        return -1;
+    }
     return 0;
 }
 

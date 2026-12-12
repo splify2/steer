@@ -1597,12 +1597,13 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
             raw=p->pending;
             size=p->used==total?total:0;
         }
-        struct xp_list next;
-        if (size && !xp_update(&next,raw,size,&s->conf->trust,(uint64_t)time(NULL)) && next.start>=p->list.start) {
-            for (unsigned i=0;i<next.count;i++)
-                if (!memcmp(next.node[i].key,p->home.key,32) &&
-                    !strcmp(next.node[i].name,s->conf->trust.expected)) {p->list=next; break;}
+        struct xp_list *next=size?malloc(sizeof(*next)):NULL;
+        if (next && !xp_update(next,raw,size,&s->conf->trust,(uint64_t)time(NULL)) && next->start>=p->list.start) {
+            for (unsigned i=0;i<next->count;i++)
+                if (!memcmp(next->node[i].key,p->home.key,32) &&
+                    !strcmp(next->node[i].name,s->conf->trust.expected)) {p->list=*next; break;}
         }
+        free(next);
     }
     p->remote=peer.cap;
     struct xp_report *r=&p->report;

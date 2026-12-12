@@ -299,19 +299,21 @@ void *xp_mesh_loop(void *arg) {
     const struct xp_dial *base=arg;
     uint8_t me[32],raw[XP_MAX];
     if (xc_x25519_public(base->sec->priv,me)) return NULL;
+    struct xp_list *l=malloc(sizeof(*l));
+    struct xs_conf *c=malloc(sizeof(*c));
+    if (!l || !c) { free(l); free(c); return NULL; }
     unsigned index=0;
     for (;;) {
         sleep(60);
-        struct xp_list l;
-        if (!xp_load(&l,raw,base->conf) || !lookup(&l,me)) continue;
-        const struct xp_node *n=&l.node[index++%l.count];
+        if (!xp_load(l,raw,base->conf) || !lookup(l,me)) continue;
+        const struct xp_node *n=&l->node[index++%l->count];
         if (!memcmp(n->key,me,32)) continue;
-        struct xs_conf c=*base->conf;
-        struct xp_dial d={.conf=&c,.sec=base->sec};
+        *c=*base->conf;
+        struct xp_dial d={.conf=c,.sec=base->sec};
         struct xp_path p={.addr=n->addr,.port=n->port,.transport=(n->modes&1)?1:2};
-        memcpy(c.peer[0].pub,n->key,32);
-        strcpy(c.trust.expected,n->name);
-        c.trust.names_until=l.end;
+        memcpy(c->peer[0].pub,n->key,32);
+        strcpy(c->trust.expected,n->name);
+        c->trust.names_until=l->end;
         memcpy(p.key,n->key,32);
         struct xp_quality q=link_quality(n->key,0,NULL);
         struct xp_report r={.rate=q.rate,.rtt=q.rtt};
@@ -319,15 +321,14 @@ void *xp_mesh_loop(void *arg) {
     }
 }
 
-int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested) {
+static int serve_path(struct xp_list *l,struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested) {
     uint8_t op,*b,me[32],list[XP_MAX];
     size_t n;
     int mesh=s->channel.mode==XS_MESH;
-    struct xp_list l={0};
     if ((!mesh && s->channel.mode!=XS_TEST_PATH) || take_op(s,&op,0,&b,&n) || !admit(s->key)) return -1;
     if (mesh || op==XP_RELAY) {
-        if (!xp_load(&l,list,c) || xc_x25519_public(sec->priv,me) || !lookup(&l,me) ||
-            (mesh && (!lookup(&l,s->key) || strcmp(lookup(&l,s->key)->name,s->channel.peer.name) || !memcmp(me,s->key,32)))) return -1;
+        if (!xp_load(l,list,c) || xc_x25519_public(sec->priv,me) || !lookup(l,me) ||
+            (mesh && (!lookup(l,s->key) || strcmp(lookup(l,s->key)->name,s->channel.peer.name) || !memcmp(me,s->key,32)))) return -1;
     }
     if (op==XP_PROBE) {
         struct xp_report remote, local={.cap={.cpu=xp_cpu(s->tx.aead),.limit=c->link_kbps}};
@@ -346,9 +347,9 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
     }
     if (nested || op!=XP_RELAY || n<32 || !(s->channel.peer.rights&XS_TUN) ||
         !xs_leaf(&c->trust) || !(xs_leaf(&c->trust)[7]&XS_TUN)) return -1;
-    const struct xp_node *to=lookup(&l,b);
+    const struct xp_node *to=lookup(l,b);
     if (!to || n!=32+strlen(to->name) || memcmp(b+32,to->name,n-32)) return -1;
-    if (l.end<s->channel.until) s->channel.until=l.end;
+    if (l->end<s->channel.until) s->channel.until=l->end;
     if (mesh) return !memcmp(me,b,32) && !send_op(s,XP_READY,0,NULL,0) ? 1 : -1;
     if (!memcmp(me,b,32)) return -1;
     struct xp_path path={.addr=to->addr,.port=to->port,.transport=(to->modes&1)?1:2};
@@ -362,7 +363,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         *cfg=*c;
         memcpy(cfg->peer[0].pub,to->key,32);
         strcpy(cfg->trust.expected,to->name);
-        cfg->trust.names_until=l.end;
+        cfg->trust.names_until=l->end;
         if (!xs_session_start(out,fd,cfg,sec,0,XS_LINK,XS_MESH)) {
             if (!request(out,to->key,to->name) && !send_op(s,XP_READY,0,NULL,0)) {
                 if (out->channel.until<s->channel.until) s->channel.until=out->channel.until;
@@ -375,6 +376,14 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
     free(out);
     free(cfg);
     close(fd);
+    return rc;
+}
+
+int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested) {
+    struct xp_list *l=malloc(sizeof(*l));
+    if (!l) return -1;
+    int rc=serve_path(l,s,c,sec,nested);
+    free(l);
     return rc;
 }
 
@@ -407,9 +416,10 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     r.loss=loss;
     uint8_t msg[XP_SIZE+XP_UPDATE_MAX];
     xp_encode(msg,&r);
-    struct xp_list l;
     unsigned seq=(id-1)%15;
-    size_t n=seq<5?xp_load(&l,msg+XP_SIZE,c):0;
+    struct xp_list *l=seq<5?malloc(sizeof(*l)):NULL;
+    size_t n=l?xp_load(l,msg+XP_SIZE,c):0;
+    free(l);
     if (n>8000 && seq*8000<n) {
         size_t off=seq*8000, len=n-off<8000?n-off:8000;
         uint8_t *b=msg+XP_SIZE;
