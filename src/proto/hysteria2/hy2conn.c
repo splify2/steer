@@ -91,8 +91,8 @@
 /* Окна приёма, которые мы выдаём серверу, — это и есть предел памяти под очереди к клиентам.
  *
  * Очередь к клиенту (flow.ph) копит ровно то, что сервер прислал, а клиент ещё не принял, и окно
- * продлевается только за принятое (qc_stream_consumed). Поэтому во всех очередях туннеля лежит не
- * больше RX_CONN_WIN байт, у одного потока — не больше RX_STREAM_WIN: сервер, соблюдающий
+ * продлевается только за принятое (qc_stream_consumed). Поэтому во всех очередях туннеля лежит по умолчанию не
+ * больше RX_CONN_WIN байт, у одного потока — до половины: сервер, соблюдающий
  * управление потоком, сверх окна не пришлёт ни байта, а несоблюдающего ngtcp2 закрывает ошибкой
  * управления потоком. Числа взяты не с потолка, а от двух вещей:
  *   • пропускная способность на длинном пути: окно обязано вмещать «скорость × задержка» с
@@ -155,7 +155,7 @@ static void udpx_free(struct hy2_udpx *x) {
 /* Соединение рабочего потока. Всё, кроме pub (под g_mu) и атомарных полей, — только поток рабочего. */
 struct hq {
     int worker, nworkers;
-    unsigned conn_win, stream_win;
+    unsigned stream_win;            /* потолок очереди одного потока после роста окна */
     struct qc *qc;
     struct qc_tls *tls;             /* корни проверки разобраны один раз на рабочего, а не на каждый подъём */
     int state;
@@ -272,20 +272,23 @@ const char *hy2c_strerror(int rc) {
     return "ошибка";
 }
 
-/* net1 объявляет фиксированное окно. Если указаны обе границы, стартуем с
- * начальной. На нескольких рабочих делим бюджет, сохраняя минимум протокола. */
-static unsigned window_share(unsigned initial, unsigned max, unsigned fallback, unsigned workers) {
-    if (!initial && !max) return fallback;
-    unsigned share = (initial ? initial : max) / workers;
+/* Явные окна задаются на узел. Одно значение оставляет окно фиксированным,
+ * две разные границы разрешают ngtcp2 растить его по скорости возврата кредита. */
+static unsigned window_share(unsigned bytes, unsigned workers) {
+    unsigned share = bytes / workers;
     return share < 16384 ? 16384 : share;
 }
 
-static void win_for(const struct hy2_node *n, int nworkers, unsigned *conn, unsigned *stream) {
+static void win_for(const struct hy2_node *n, int nworkers, struct qc_cfg *c) {
     unsigned workers = nworkers > 0 ? (unsigned)nworkers : 1;
-    unsigned c = RX_CONN_WIN / workers;
-    if (c < WIN_FLOOR) c = WIN_FLOOR;
-    *conn = window_share(n->init_conn, n->max_conn, c, workers);
-    *stream = window_share(n->init_stream, n->max_stream, c / 2, workers);
+    unsigned base = RX_CONN_WIN / workers;
+    if (base < WIN_FLOOR) base = WIN_FLOOR;
+    unsigned conn = n->init_conn ? n->init_conn : n->max_conn;
+    unsigned stream = n->init_stream ? n->init_stream : n->max_stream;
+    c->max_data = conn ? window_share(conn, workers) : base;
+    c->max_stream_data = stream ? window_share(stream, workers) : base / 2;
+    if (n->max_conn > conn) c->max_window = window_share(n->max_conn, workers);
+    if (n->max_stream > stream) c->max_stream_window = window_share(n->max_stream, workers);
 }
 
 static int resolve_ip(const struct hy2_node *n, char *ip, size_t cap) {
@@ -361,7 +364,7 @@ struct obfs_state {
  * без неё сервер отверг бы как чужой трафик, и узел «молча не работал» без причины. */
 static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
                      struct obfs_state *ob, uint32_t mark, int mark_req,
-                     unsigned conn_win, unsigned stream_win, struct qc_tls *tls) {
+                     int nworkers, struct qc_tls *tls) {
     memset(c, 0, sizeof *c);
     c->host = ip;
     c->port = n->port;
@@ -388,8 +391,7 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     c->idle_ms = idle_ms(n);
     c->keepalive_ms = ping_ms(n);
     c->flow_manual = 1;
-    c->max_data = conn_win;
-    c->max_stream_data = stream_win;
+    win_for(n, nworkers, c);
     c->sock_mark = mark;
     c->mark_required = mark_req;
     memset(ob, 0, sizeof *ob);
@@ -577,9 +579,7 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
     }
     struct obfs_state ob;
     struct qc_cfg c;
-    unsigned conn, stream;
-    win_for(n, 1, &conn, &stream);
-    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, conn, stream, NULL) != 0) {
+    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, 1, NULL) != 0) {
         snprintf(why, why_n, "обфускация Gecko: размеры пакетов заданы неверно (min %u, max %u)",
                  n->gecko_min, n->gecko_max);
         return -1;
@@ -1447,7 +1447,7 @@ static int connect_now(struct hq *h) {
     struct qc_cfg c;
     h->ob = calloc(1, sizeof *h->ob);
     if (!h->ob) { set_err(h, "нет памяти"); h->next_try_ms = now_ms() + RETRY_MS; bg_schedule(h, 1); return -1; }
-    if (make_cfg(g_node, ip, &c, h->ob, g_mark, g_mark_req, h->conn_win, h->stream_win, h->tls) != 0) {
+    if (make_cfg(g_node, ip, &c, h->ob, g_mark, g_mark_req, h->nworkers, h->tls) != 0) {
         set_err(h, "обфускация Gecko: размеры пакетов заданы неверно (min %u, max %u)",
                 g_node->gecko_min, g_node->gecko_max);
         ob_drop(h);
@@ -1455,6 +1455,7 @@ static int connect_now(struct hq *h) {
         bg_schedule(h, 1);
         return -1;
     }
+    h->stream_win = (unsigned)(c.max_stream_window ? c.max_stream_window : c.max_stream_data);
     h->dead = 0;
     h->dead_why[0] = '\0';
     h->hs_start_ms = now_ms();
@@ -1561,7 +1562,6 @@ void hy2c_loop_start(int worker, int nworkers) {
     }
     h->worker = worker;
     h->nworkers = nworkers;
-    win_for(g_node, nworkers, &h->conn_win, &h->stream_win);
     h->want_up = 1;                     /* соединение — сразу: первый поток клиента не платит за рукопожатие */
     h->bg_try_ms = 0;
     if (!g_node->has_pin) {
