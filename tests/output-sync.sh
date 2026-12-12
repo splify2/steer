@@ -20,6 +20,7 @@ expect() {
 expect "fit после сигнала" 0 signal fit "$tmp/in" --budget 1 --report "$tmp/report"
 expect "srs после сигнала" 0 signal srs-read tests/srs/youtube.srs --out "$tmp/dom"
 expect "ошибка каталога после замены" 1 dir srs-read tests/srs/youtube.srs --out "$tmp/dom2"
+grep -Fq "steer: srs: не сохранить изменения каталога $tmp/" "$tmp/err" || exit 1
 [ -s "$tmp/dom2" ] && [ -z "$(find "$tmp" -name '.steer-srs.*')" ] || exit 1
 echo "output-sync: $((3-failed)) passed, $failed failed"
 [ "$failed" = 0 ]
