@@ -211,6 +211,7 @@ static int l4_disc(const struct spec *sp, const struct l4match *m) {
      * наборов у прежних каналов — а от них зависит перенос счётчиков — остаются прежними. */
     struct l4seen c = { sp, NULL, 0, 0 };
     for (size_t i = 0; i < sp->rule_n; i++) {
+        if (sp->rule[i].disabled) continue;
         const struct spec_list *l = rule_list(sp, &sp->rule[i]);
         if (l->srs_n) srs_list_l4_each(l, l4seen_add, &c);
     }
@@ -432,9 +433,12 @@ static int rule_who_overlap(const struct spec *sp, const struct spec_rule *a, co
  * сливает и с доменным другого режима, и номер части у таких правил обязан быть общим. */
 static int rule_same_key(const struct spec *sp, const struct spec_rule *a, const struct spec_rule *b) {
     if (strcmp(rule_out(sp, a)->name, rule_out(sp, b)->name) != 0) return 0;
-    if (!l4match_same(&rule_list(sp, a)->l4, &rule_list(sp, b)->l4)) return 0;
+    /* У .srs сужение задаёт ещё и каждая клауза. Разные сужения в спеке
+     * не исключают общей группы после раскладки набора. */
+    const struct spec_list *la = rule_list(sp, a), *lb = rule_list(sp, b);
+    if (!la->srs_n && !lb->srs_n && !l4match_same(&la->l4, &lb->l4)) return 0;
     if (a->family != b->family || a->fam_block != b->fam_block) return 0;
-    if (rule_list(sp, a)->all != rule_list(sp, b)->all) return 0;
+    if (la->all != lb->all) return 0;
     const struct spec_client *wa = rule_who(sp, a), *wb = rule_who(sp, b);
     return from_same(wa->from, wa->from_n, wb->from, wb->from_n);
 }
@@ -463,7 +467,9 @@ int *rule_segs(const struct spec *sp) {
                  * адресного режима нет), и через барьер им сливаться нельзя. */
                 int want = seg[ord[q]] + barrier;
                 if (want > s) s = want;
-                if (same) break;            /* часть этого правила уже учла всех прежних */
+                /* Обычное правило учло только своё сужение. Для .srs нужно
+                 * проверить и остальные, вплоть до предыдущего .srs. */
+                if (same && (!rule_list(sp, c)->srs_n || rule_list(sp, d)->srs_n)) break;
                 /* Тот же ключ, другой режим резолвера или сервер DNS: у резолвера это другой канал,
                  * и для правил за ним он — барьер (первым для общих имён должен остаться он). */
             }

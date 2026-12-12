@@ -83,6 +83,29 @@ check "одно сужение: тот же текст, что канал с pro
 check "… и правило с сужением" yes "$(has "$(cat "$tmp/uni_srs.nft")" 'meta l4proto udp th dport 50000-65535 ip daddr @vpn_ip_c0_p1')"
 
 # ---- 4. смешанное сужение без составных наборов — по группе на вариант ----------------------
+printf '203.0.113.8\n' > "$tmp/later.pfx"
+run order env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"],
+  "outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "dir": { "kind": "direct" } },
+  "channels": [
+    { "name": "first", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" },
+    { "name": "middle", "match": { "prefixes_file": "TMP/later.pfx" }, "out": "dir" },
+    { "name": "last", "match": { "prefixes_file": "TMP/later.pfx", "proto": "udp",
+                                  "ports": ["50000-65535"] }, "out": "vpn" } ] }
+EOF
+check "сужение из .srs совпало с явным: среднее правило осталось раньше последнего" \
+    "vpn_ip_c0_p1 dir_ip vpn_ip_c0_p1_s2" \
+    "$(sed -n 's/.*comment "steer:\([^"]*\)"/\1/p' "$tmp/order.nft" | paste -sd ' ' -)"
+
+# Имя работающего набора не зависит от содержимого выключенного.
+run off env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [
+    { "name": "off", "enabled": false, "match": { "srs_file": "FIX/logic.srs" }, "out": "vpn" },
+    { "name": "on", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" } ] }
+EOF
+check "выключенный .srs не сдвигает номер сужения" same "$(cmp_nft uni_srs off)"
+
 printf 'mixed.example\n' > "$tmp/mx.dom"
 printf '198.51.100.0/24\n203.0.113.0/25\n' > "$tmp/mx1.pfx"
 printf '192.0.2.0/24\n' > "$tmp/mx2.pfx"
