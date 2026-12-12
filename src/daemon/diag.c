@@ -294,7 +294,7 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
     snprintf(path, sizeof(path), "%s/%s", uci_dir(), cfg);
     FILE *f = fopen(path, "r");
     if (!f) return -1;
-    char line[512], cur_type[64] = "", cur_name[64] = "", cur_want[128] = "";
+    char line[512], cur_type[64] = "", cur_name[64] = "";
     int match = 0, found = 0;
     out[0] = '\0';
     if (sec && sn) sec[0] = '\0';
@@ -308,7 +308,6 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
         }
         if (eof || !strcmp(w, "config")) {
             if (match && !strcmp(cur_type, type)) {
-                snprintf(out, on, "%s", cur_want);
                 if (sec && sn) snprintf(sec, sn, "%s", cur_name);
                 found = 1;
                 break;
@@ -316,17 +315,22 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
             if (eof) break;
             uci_word(&p, cur_type, sizeof(cur_type));
             uci_word(&p, cur_name, sizeof(cur_name));
-            cur_want[0] = '\0';
+            out[0] = '\0';
             match = 0;
             continue;
         }
         if (strcmp(w, "option") && strcmp(w, "list")) continue;
-        char k[64], v[128];
+        char k[64];
         uci_word(&p, k, sizeof(k));
-        uci_word(&p, v, sizeof(v));
-        if (!strcmp(k, key) && !strcmp(v, val)) match = 1;
-        if (!strcmp(k, want)) snprintf(cur_want, sizeof(cur_want), "%s", v);
+        if (!strcmp(k, key)) {
+            const char *q = p;
+            char v[128];
+            uci_word(&q, v, sizeof(v));
+            if (!strcmp(v, val)) match = 1;
+        }
+        if (!strcmp(k, want)) uci_word(&p, out, on);
     }
+    if (!found) out[0] = '\0';
     fclose(f);
     return found;
 }

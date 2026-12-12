@@ -57,7 +57,8 @@ static unsigned long test_strtoul(const char *s, char **end, int base) {
 #define strtoul test_strtoul
 static ssize_t test_recv(int fd, void *buf, size_t n, int flags);
 #define recv test_recv
-#define sendto(fd, msg, n, flags, dst, len) ((void)(dst), (ssize_t)(n))
+#define sendto(fd, msg, n, flags, dst, len) \
+    ((void)(fd), (void)(msg), (void)(flags), (void)(dst), (void)(len), (ssize_t)(n))
 #include "../src/kinds/awgdev.c"
 #undef sendto
 #undef recv
