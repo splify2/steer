@@ -155,7 +155,56 @@ static void late_error(void) {
     check("сброс CANCEL ещё не отвеченного прошлого запроса", H2_ERESET, h2_read(&h, out, sizeof out, &got));
 }
 
+static void control_bounds(void) {
+    struct h2 h;
+    struct fake_io io;
+    unsigned char feed[96], body[66] = {0}, out[H2_MIN_READ_CAP];
+    size_t got;
+    static const struct { unsigned char type, flags, sid, len; const char *what; } bad[] = {
+        {FR_PING, 0, 0, 7, "PING короче восьми байт"},
+        {FR_PING, 0, 1, 8, "PING с ненулевым потоком"},
+        {FR_SETTINGS, FLAG_ACK, 0, 6, "непустое подтверждение SETTINGS"},
+        {FR_SETTINGS, 0, 0, 5, "оборванная настройка"},
+        {FR_WINDOW_UPDATE, 0, 1, 4, "нулевое пополнение окна"},
+        {FR_WINDOW_UPDATE, 0, 1, 3, "короткое пополнение окна"},
+        {FR_GOAWAY, 0, 0, 4, "GOAWAY без кода"},
+        {FR_RST_STREAM, 0, 1, 0, "RST_STREAM без кода"},
+        {FR_DATA, 0, 0, 3, "DATA без потока"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        h2_open(&h, &io);
+        io.feed = feed;
+        io.feed_n = put_frame(feed, bad[i].type, bad[i].flags, bad[i].sid, body, bad[i].len);
+        check(bad[i].what, H2_EPROTO, h2_read(&h, out, sizeof out, &got));
+    }
+    h2_open(&h, &io);
+    io.feed = feed;
+    io.feed_n = put_frame(feed, FR_DATA, 0, 1, NULL, 0);
+    feed[1] = 64; feed[2] = 1;
+    check("кадр больше объявленного предела", H2_EPROTO, h2_read(&h, out, sizeof out, &got));
+
+    body[61] = 4;
+    put32(body + 62, 1234);
+    for (size_t chunk = 1; chunk <= sizeof feed; chunk += sizeof feed - 1) {
+        h2_open(&h, &io);
+        io.feed = feed;
+        io.chunk = chunk;
+        io.feed_n = put_frame(feed, FR_SETTINGS, 0, 0, body, sizeof body);
+        int rc = 0;
+        while (!rc && io.feed_pos < io.feed_n) rc = h2_read(&h, out, sizeof out, &got);
+        check("одиннадцатая настройка меняет окно", 1234, rc ? rc : h.send_win);
+        check("одно подтверждение на весь SETTINGS", 9, (int)io.sent_n);
+    }
+    const unsigned char code[] = {0x48, 0x82, 0x0c, 0x00}; /* 00001 100000 00000 */
+    h2_open(&h, &io);
+    h.status = 0;
+    io.feed = feed;
+    io.feed_n = put_frame(feed, FR_HEADERS, FLAG_END_HEADERS, 1, code, sizeof code);
+    check("нецифровой код Хаффмана не образует статус 200", H2_EPROTO, h2_read(&h, out, sizeof out, &got));
+}
+
 int main(void) {
+    control_bounds();
     late_error();
     {
         /* Окно, ушедшее в минус: сервер объявил INITIAL_WINDOW_SIZE = 1024, то есть
