@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess as sp
 import sys
@@ -24,12 +25,53 @@ def pair():
     return private, run(go, 'pubkey', data=private+'\n')
 
 
+def udp():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(('127.0.0.1', 0))
+    return sock
+
+
+def bridge(tool, name, profile, upstream):
+    with udp() as tmp:
+        port = tmp.getsockname()[1]
+    command = [tool, 'xsteer-'+name, profile, '--port'] if tool == c else [tool, name, profile]
+    if name == 'dns':
+        q = bytes.fromhex('12340100000100000000000001610000010001')
+        a = bytes.fromhex('123481800001000100000000') + q[12:] + bytes.fromhex('c00c000100010000000a00047f000007')
+    else:
+        q = a = os.urandom(1100)
+    proc = sp.Popen(command+[str(port)])
+    try:
+        # Петля с двумя сокетами. Внешнего DNS и сетевых служб здесь нет.
+        with udp() as requester:
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f'{name} завершился с кодом {proc.returncode}')
+                requester.sendto(q, ('127.0.0.1', port))
+                if not select.select([upstream], [], [], .15)[0]:
+                    continue
+                request, sender = upstream.recvfrom(4096)
+                assert request == q
+                upstream.sendto(a, sender)
+                requester.settimeout(3)
+                assert requester.recv(4096) == a
+                return
+            raise RuntimeError(f'{name} не передал запрос')
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def check():
     root = run(go, 'ca', 'init', 'root')
     issuer = run(go, 'ca', 'init', 'issuer')
     parent = run(go, 'ca', 'intermediate', 'root', issuer, '31', '720h')
     assert Path('root').stat().st_mode & 0o777 == 0o600
     host, hpub = pair()
+    dns, lossless = udp(), udp()
+    live, livepub = pair()
+    active = run(go, "ca", "device", "issuer", livepub, "25", "24h", parent)
     known, remote = pair()[1], pair()[1]
     cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', parent)
     path = Path('objects').resolve()
@@ -46,8 +88,10 @@ Certificate = {cert}
 ServiceDir = {path}
 Revoked = {known}
 Revoked = {remote}
+ResolverPort = {dns.getsockname()[1]}
+LosslessPort = {lossless.getsockname()[1]}
 [Peer]
-PublicKey = {pair()[1]}
+PublicKey = {livepub}
 AllowedIPs = 10.77.0.254/32
 """)
     blob = os.urandom(196613)
@@ -112,6 +156,10 @@ Endpoint = 127.0.0.1:{port}
                 assert remote not in dest.read_text()
                 fetch = (tool, prefix+'fetch', profile)
                 out = Path(label+'.pkg')
+                foreign = Path(label+'.foreign')
+                foreign.write_text(profile.read_text().replace(root, issuer))
+                run(tool, prefix+'fetch', foreign, digest, out, fail=True)
+                assert not out.exists()
                 run(*fetch, '00'*32, out, fail=True)
                 assert not out.exists()
                 part = Path(str(out)+'.part')
@@ -121,10 +169,20 @@ Endpoint = 127.0.0.1:{port}
                 part.write_bytes(blob[:7089])
                 run(*fetch, digest, out)
                 assert out.read_bytes() == blob and not part.exists()
+                signed = Path(label+'.signed')
+                signed.write_text(profile.read_text().replace(priv, live).replace('10.77.0.2/', '10.77.0.254/').replace(
+                    '[Interface]', '[Interface]\nCertificate = '+active))
+                run(tool, prefix+'revocations', signed, label+'.denied', fail=True)
+                assert not Path(label+'.denied').exists()
+                bridge(tool, 'dns', signed, dns)
+                if proto == 'quic':
+                    bridge(tool, 'lossless', signed, lossless)
                 print(label, 'ok', flush=True)
     finally:
         hub.terminate()
         hub.wait(timeout=10)
+        dns.close()
+        lossless.close()
 
 
 with tempfile.TemporaryDirectory() as tmp:
