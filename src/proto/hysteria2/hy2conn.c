@@ -607,8 +607,9 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
         ret = 0;
         if (hs_ms) *hs_ms = (int)(mono_ms() - t0);
     }
-    if (!ret) why[0] = '\0';
-    else snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
+    if (!ret) {
+        if (why_n) why[0] = '\0';
+    } else snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
     if (!pr->closed) qc_close(pr->q, 0x100);
     qc_free(pr->q);
     hy2_gecko_free(&ob.gk);

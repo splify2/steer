@@ -64,7 +64,10 @@ int qc_run(struct qc *q, int ms) {
     if (++runs > 1) return QC_ECLOSED;
     if (!probe_fin) return QC_ESOCK;
     cb.on_handshake(user);
-    cb.on_stream_data(user, 0, (const uint8_t *)"\1\11", 2, 1);
+    if (probe_fin == 2) {
+        const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
+        cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    } else cb.on_stream_data(user, 0, (const uint8_t *)"\1\11", 2, 1);
     return 0;
 }
 int qc_on_readable(struct qc *q) {
@@ -112,6 +115,12 @@ static void test_auth(void) {
     probe_fin = 1;
     hy2_probe(&node, 3, why, sizeof why, NULL);
     check("обрыв HEADERS сразу завершает пробу", 1, runs);
+
+    runs = 0;
+    probe_fin = 2;
+    why[0] = 'x';
+    check("успешная проба без места для причины", 0, hy2_probe(&node,3,why,0,NULL));
+    check("проба не пишет в буфер нулевой длины", 'x', why[0]);
 
     node.has_pin = node.extra_n = 1;
     node.insecure = 1;
