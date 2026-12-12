@@ -121,7 +121,7 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
  * подглядывала заголовок и ждала дособирания записи на каждой итерации — это давало
  * 16 000 чтений в секунду по 600 байт и 80% времени цикла внутри чтения.
  *
- * may_wait разделяет два режима: рукопожатие ЖДЁТ (оно синхронное, продолжить с середины
+ * Рукопожатие читает отдельно и ждёт (оно синхронное, продолжить с середины
  * некому), поток данных не ждёт — недособранную запись оставляем в буфере и уходим к
  * другим соединениям. */
 /* Сдвигать остаток к началу буфера стоит только когда хвост кончился: при
@@ -131,7 +131,7 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
  * взять осмысленный кусок, а не дочитывать буфер по сотне байт. */
 #define RBUF_MIN_FILL 4096
 
-static int rbuf_fill(struct tls13 *t, int may_wait) {
+static int rbuf_fill(struct tls13 *t) {
     /* Компактим, когда непрерывного места под чтение осталось мало. Порядок
      * важен: сначала сдвиг, потом проверка переполнения — полный буфер со
      * сдвинутым началом это не переполнение, а повод освободить место. */
@@ -146,13 +146,12 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     /* Поток данных не ждёт — и спрашивает не poll перед чтением, а само чтение: recv с MSG_DONTWAIT
      * на пустом сокете сразу даёт EAGAIN. Прежде здесь стоял poll(…, 0) перед каждым read — второй
      * системный вызов на каждое чтение: 66–115 вызовов poll на МБ у gRPC и Vision (замер R-148),
-     * а сокет узла блокирующий и со сроком, так что read без проверки ждал бы до его конца. Рукопожатие
-     * (may_wait) читает как раньше — ждёт. */
-    ssize_t r = may_wait ? read(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n)
-                         : recv(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n, MSG_DONTWAIT);
+     * а сокет узла блокирующий и со сроком, так что read без проверки ждал бы до его конца. */
+    ssize_t r;
+    do r = recv(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n, MSG_DONTWAIT);
+    while (r < 0 && errno == EINTR);
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
-        if (errno == EINTR) return 0;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_EAGAIN;
         return TLS13_EIO;
     }
@@ -176,8 +175,10 @@ static int read_record_fd(int fd, unsigned char *type, unsigned char *body, size
 }
 
 static int read_record(struct tls13 *t, unsigned char *type, unsigned char **body,
-                       size_t *body_n, int may_wait) {
-    for (int guard = 0; guard < 64; guard++) {
+                       size_t *body_n) {
+    /* Каждый успех rbuf_fill добавляет хотя бы байт. Ограничение уже задаёт
+     * длина записи. После короткого recv нового фронта EPOLLET может не быть. */
+    for (;;) {
         size_t have = t->rbuf_n - t->rbuf_off;
         if (have >= 5) {
             const unsigned char *h = t->rbuf + t->rbuf_off;
@@ -191,10 +192,9 @@ static int read_record(struct tls13 *t, unsigned char *type, unsigned char **bod
                 return 0;
             }
         }
-        int rc = rbuf_fill(t, may_wait);
+        int rc = rbuf_fill(t);
         if (rc) return rc;
     }
-    return TLS13_EAGAIN;
 }
 
 /* ---- AEAD ------------------------------------------------------------------ */
@@ -1614,7 +1614,7 @@ static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n)
     unsigned char *rec = NULL;
     unsigned char type;
     size_t n = 0;
-    int rc = read_record(t, &type, &rec, &n, 0);
+    int rc = read_record(t, &type, &rec, &n);
     /* Записи целиком нет — это «пока нечего», а не сбой: вызывающий просто придёт снова. */
     if (rc == TLS13_EAGAIN) return 0;
     if (rc) {

@@ -20,7 +20,13 @@
 #include "unit.h"
 #include "../src/proto/tls/tls13.h"
 
-static int g_poll_calls;
+static int g_poll_calls, bytewise;
+
+ssize_t recv(int fd, void *p, size_t n, int flags) {
+    static ssize_t (*real)(int, void *, size_t, int);
+    if (!real) real = dlsym(RTLD_NEXT, "recv");
+    return real(fd, p, bytewise && n ? 1 : n, flags);
+}
 
 int poll(struct pollfd *fds, nfds_t n, int timeout) {
     static int (*real)(struct pollfd *, nfds_t, int);
@@ -82,8 +88,15 @@ int main(void) {
     check("недопустимая длина", TLS13_EBADREC, tls13_read(&g_t, out, sizeof out, &got));
     g_t.rbuf_n = g_t.rbuf_off = 0;
 
-    /* Узел закрыл: конец потока, а не «пока нечего» навсегда. */
+    /* Данные и FIN уже в сокете, но recv отдаёт по байту. Запись длиннее
+     * прежнего предела в 64 вызова, последнего байта не хватило. */
+    unsigned char tail[80] = {23,3,3,0,76};
+    if (write(sv[1], tail, sizeof tail) != (ssize_t)sizeof tail) return 1;
     close(sv[1]);
+    bytewise = 1;
+    check("короткие чтения до FIN без нового события", TLS13_ECLOSED,
+          tls13_read(&g_t, out, sizeof out, &got));
+    bytewise = 0;
     rc = tls13_read(&g_t, out, sizeof(out), &got);
     check("закрытый сокет: конец потока (TLS13_ECLOSED)", TLS13_ECLOSED, rc);
 
