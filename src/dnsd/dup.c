@@ -188,7 +188,6 @@ static struct dup **g_store;
 static size_t g_store_n, g_store_cap;
 struct dup **g_dups;                /* dupint.h: видны стенду */
 size_t g_dups_n;
-static size_t g_dups_cap;
 /* Вопросы в полёте — блоками по DUP_REQ_BLOCK: адрес вопроса стабилен (его держат вызовы
  * обратной связи), рост — новый блок. */
 static struct dreq **g_reqb;
@@ -1808,19 +1807,32 @@ static int cfg_same(const struct dup_cfg *a, const struct dup_cfg *b) {
     return 1;
 }
 
+/* Сами номера членов могли сохраниться при полной замене серверов.
+ * С такой группой нельзя продолжать ни старый обход, ни старые паузы. */
+static int group_same(const struct dup_cfg *group, const struct dup_cfg *cfg, size_t n) {
+    for (size_t i = 0; i < group->gm_n; i++) {
+        unsigned idx = group->gm[i];
+        if (idx >= n || idx >= g_dups_n || !cfg_same(&g_dups[idx]->cfg, &cfg[idx])) return 0;
+    }
+    return 1;
+}
+
 void dup_apply(const struct dup_cfg *c, size_t n) {
     /* Число апстримов не ограничено: таблицы прежних и новых — по n. */
     size_t oldn = g_dups_n;
-    struct dup **old = oldn ? malloc(oldn * sizeof(*old)) : NULL;
     struct dup **nw = n ? calloc(n, sizeof(*nw)) : NULL;
-    int *taken = oldn ? calloc(oldn, sizeof(int)) : NULL;
-    if ((oldn && (!old || !taken)) || (n && !nw)) { free(old); free(nw); free(taken); return; }
-    if (oldn) memcpy(old, g_dups, oldn * sizeof(*old));
+    uint8_t *taken = n && oldn ? calloc(oldn, 1) : NULL;
+    if (n && (!nw || (oldn && !taken))) goto failed;
     for (size_t i = 0; i < n; i++) {
+        if (c[i].grp && !group_same(&c[i], c, n)) continue;
         for (size_t j = 0; j < oldn; j++)
-            if (!taken[j] && cfg_same(&old[j]->cfg, &c[i])) { taken[j] = 1; nw[i] = old[j]; break; }
+            if (!taken[j] && cfg_same(&g_dups[j]->cfg, &c[i])) {
+                taken[j] = 1;
+                nw[i] = g_dups[j];
+                break;
+            }
     }
-    for (size_t j = 0; j < oldn; j++) if (!taken[j]) up_retire(old[j]);
+    for (size_t j = 0; j < oldn; j++) if (!taken || !taken[j]) up_retire(g_dups[j]);
     for (size_t i = 0; i < n; i++) {
         if (nw[i]) continue;
         struct dup *up = NULL;
@@ -1830,12 +1842,12 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
             if (g_store_n == g_store_cap) {
                 size_t nc = g_store_cap ? g_store_cap * 2 : 8;
                 struct dup **ns = realloc(g_store, nc * sizeof(*ns));
-                if (!ns) continue;
+                if (!ns) goto failed;
                 g_store = ns;
                 g_store_cap = nc;
             }
             up = calloc(1, sizeof(*up));
-            if (!up) continue;
+            if (!up) goto failed;
             g_store[g_store_n++] = up;
         }
         unsigned gen = up->gen;
@@ -1861,23 +1873,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         if (up->cfg.u.ips_n) {
             up->ips_own = memdup(up->cfg.u.ips, up->cfg.u.ips_n * sizeof(*up->cfg.u.ips));
             up->cfg.u.ips = up->ips_own;
-            if (!up->ips_own) up->cfg.u.ips_n = 0;
+            if (!up->ips_own) goto failed;
         }
         if (up->cfg.u.boot_n) {
             up->boot_own = memdup(up->cfg.u.boot, up->cfg.u.boot_n * sizeof(*up->cfg.u.boot));
             up->cfg.u.boot = up->boot_own;
-            if (!up->boot_own) up->cfg.u.boot_n = 0;
+            if (!up->boot_own) goto failed;
         }
         up->cfg.gm = NULL;
         if (up->cfg.grp && c[i].gm_n) {
             /* Группа: свои копии номеров членов и место паузы на каждого (dupgrp.c). */
             up->gm_own = memdup(c[i].gm, c[i].gm_n * sizeof(*c[i].gm));
             up->gp = calloc(c[i].gm_n, sizeof(*up->gp));
-            if (!up->gm_own || !up->gp) {
-                free(up->gm_own); free(up->gp);
-                up->gm_own = NULL; up->gp = NULL;
-                up->cfg.gm_n = 0;
-            }
+            if (!up->gm_own || !up->gp) goto failed;
             up->cfg.gm = up->gm_own;
         } else {
             up->cfg.gm_n = 0;
@@ -1907,16 +1915,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         }
         nw[i] = up;
     }
-    if (n > g_dups_cap) {
-        struct dup **nd = realloc(g_dups, n * sizeof(*nd));
-        if (nd) { g_dups = nd; g_dups_cap = n; }
-    }
+    free(g_dups);
+    g_dups = nw;
+    g_dups_n = n;
+    free(taken);
+    return;
+failed:
+    /* Новые номера уже используются правилами. До следующей таблицы
+     * безопаснее отказать, чем отправить вопрос серверу под прежним номером. */
+    for (size_t k = 0; k < g_store_n; k++) up_retire(g_store[k]);
     g_dups_n = 0;
-    if (n <= g_dups_cap)
-        for (size_t i = 0; i < n; i++) g_dups[g_dups_n++] = nw[i];
-    free(old);
     free(nw);
     free(taken);
+    fprintf(stderr, "steer dnsd: не хватило памяти на таблицу апстримов, апстримы отключены\n");
 }
 
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
@@ -1936,6 +1947,14 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
         up_err(up, "в этой сборке нет QUIC: %s недоступен", qname(up));
         return -1;
     }
+    /* Сначала найти свободный номер и только потом занимать место вопроса.
+     * Памяти на карту нет или все номера заняты — отказ без коллизии. */
+    if (!up->wid_used) up->wid_used = calloc(8192, 1);
+    if (!up->wid_used) return -1;
+    uint16_t wid = up->next_id;
+    while (up->wid_used[wid >> 3] & (1u << (wid & 7)))
+        if (++wid == up->next_id) return -1;
+    up->next_id = (uint16_t)(wid + 1);
     struct dreq *r = NULL;
     for (int k = g_req_free; k < g_req_cap; k++) if (!RQ(k).used) { r = &RQ(k); break; }
     if (!r) {
@@ -1957,15 +1976,8 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     r->up = up;
     r->up_gen = up->gen;
     r->oid = (uint16_t)((q[0] << 8) | q[1]);
-    /* Номер, не занятый другим вопросом апстрима: занятые помнит битовая карта на 65536 номеров —
-     * 8 КиБ на апстрим вместо прохода по всем вопросам на каждый новый. */
-    if (!up->wid_used) up->wid_used = calloc(8192, 1);
-    for (int tries = 0;; tries++) {
-        r->wid = up->next_id++;
-        if (!up->wid_used || !(up->wid_used[r->wid >> 3] & (1u << (r->wid & 7)))) break;
-        if (tries >= 65536) break;                      /* заняты все 65536 — невозможно: вопросов меньше */
-    }
-    if (up->wid_used) up->wid_used[r->wid >> 3] |= (uint8_t)(1u << (r->wid & 7));
+    r->wid = wid;
+    up->wid_used[wid >> 3] |= (uint8_t)(1u << (wid & 7));
     r->q[0] = (uint8_t)(r->wid >> 8);
     r->q[1] = (uint8_t)r->wid;
     r->cb = cb;

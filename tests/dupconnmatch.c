@@ -24,6 +24,13 @@
 #include "reality.h"
 #include "unit.h"
 
+static size_t fail_size;
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (size * n == fail_size && fail_size) { fail_size = 0; return NULL; }
+    return __real_calloc(n, size);
+}
+
 #define CN(up, i) ((up)->c[i])
 #define RQ(k) (*req_ref(k))
 static int64_t now_ms(void) { return steer_mono_ms(); }
@@ -275,6 +282,40 @@ static struct dreq *nth_req(struct dup *up, int n) {
 int main(void) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
+
+    {
+        struct dup_cfg cfg = {0};
+        fail_size = sizeof(struct dup);
+        dup_apply(&cfg, 1);
+        check("апстрим: отказ памяти не публикует пустое место", 0, g_dups_n);
+        if (g_dups_n) g_dups_n = 0;  /* прежний код иначе падает в следующем dup_apply */
+        struct dup *up = mk_up("tls://127.0.0.1");
+        add_conn(up, CS_READY, 0);
+        fail_size = 8192;
+        check("апстрим: нет карты номеров — вопрос не принят", -1, dup_ask(0, g_qbuf, qn, on_done, NULL));
+        fail_size = 0;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        if (up->wid_used) {
+            memset(up->wid_used, 255, 8192);
+            check("апстрим: все номера заняты — вопрос не принят", -1, dup_ask(0, g_qbuf, qn, on_done, NULL));
+        }
+        fail_size = sizeof(struct dup *);
+        dup_apply(&cfg, 1);
+        check("апстрим: при отказе выделения таблицы прежний сервер не используется", 0, g_dups_n);
+        fail_size = 0;
+        mk_group();
+        struct dup_cfg group[3];
+        for (int i = 0; i < 3; i++) group[i] = g_dups[i]->cfg;
+        static unsigned members[] = {0, 1};
+        group[2].gm = members;
+        g_dups[2]->gp[0].step_ms = 5000;
+        dup_apply(group, 3);
+        check("группа прежняя — пауза сохраняется", 5000, g_dups[2]->gp[0].step_ms);
+        strcpy(group[0].u.url, "tls://127.0.0.3");
+        strcpy(group[0].u.host, "127.0.0.3");
+        dup_apply(group, 3);
+        check("группа: новый сервер не наследует паузу старого", 0, g_dups[2]->gp[0].step_ms);
+    }
 
     for (int h2 = 0; h2 < 2; h2++) {
         struct dup *up = mk_up("https://[::1]:8443/dns-query");

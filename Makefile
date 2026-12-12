@@ -359,7 +359,7 @@ $(BUILD)/dupmatch: tests/dupmatch.c $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dnsd_int
 $(BUILD)/dupconnmatch: tests/dupconnmatch.c tests/unit.h $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dupint.h src/dnsd/dnsd_int.h \
                        src/dnsd/doh2.h src/lib/jsonw.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread -Wl,--wrap=calloc
 
 # ClientHello DoT/DoH двумя записями TLS (`fragment: true`): разрез, заголовки, пауза, ключ спеки и
 # седьмое поле таблицы без сети — tests/dupfragmatch.c.
