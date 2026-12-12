@@ -389,6 +389,15 @@ static void t_prepare_dir(void) {
     if (!strstr(e.msg, "другой файл")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
 }
 
+/* При переполнении удвоение ёмкости зацикливалось, а сложение длины
+ * и завершающего нуля могло оставить запись без выделенного буфера. */
+static int buffer_limit(void *arg) {
+    struct sbuf b = {0};
+    sb_put(&b, "x", *(size_t *)arg);
+    free(b.p);
+    return b.oom ? 0 : -1;
+}
+
 static int n_rules, fail_rule;
 void __real_plugin_node_json(struct sbuf *, const struct ynode *);
 void __wrap_plugin_node_json(struct sbuf *b, const struct ynode *n) {
@@ -753,6 +762,10 @@ int main(void) {
     t_schema();
     t_prepare_dir();
     t_pre_apply();
+    size_t limit = SIZE_MAX / 2 + 1;
+    check("удвоение ёмкости буфера", 1, memcap_run(buffer_limit, &limit, 8, 2) >= 0);
+    limit = SIZE_MAX;
+    check("байт для нуля сверх SIZE_MAX", 1, memcap_run(buffer_limit, &limit, 8, 2) >= 0);
     check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
