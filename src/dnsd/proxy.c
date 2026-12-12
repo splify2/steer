@@ -169,7 +169,7 @@ struct tcpc;
 struct tcpc *g_tcp_cur;
 static void tcpc_reply(struct tcpc *c, const void *b, size_t n);
 static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union dnsd_sa *up,
-                     uint16_t tag, size_t qend, uint32_t ctmark, int have_mark);
+                     uint16_t tag, uint32_t ctmark, int have_mark);
 
 /* Ответ по UDP — с адреса назначения после redirect. Без явного источника wildcard-сокет
  * может ответить с другого адреса (например, с ULA вместо GUA на LAN). Conntrack не узнает
@@ -541,6 +541,10 @@ void dnsd_rcvbuf(int fd) {
 static void pending_keep_question(struct pending *p, const uint8_t *buf, size_t n, size_t qend) {
     p->qlen = 0;
     p->qrd = (uint8_t)(buf[2] & 0x79);
+    p->cd = buf[3] & 0x10;
+    const uint8_t *opt = dns_query_opt(buf, n, qend);
+    p->edns = opt != NULL;
+    p->dnssec_ok = opt ? opt[7] & 0x80 : 0;
     if (qend <= 12 || qend > n || qend - 12 > DNSD_QKEEP) return;
     memcpy(p->q, buf + 12, qend - 12);
     p->qlen = (uint16_t)(qend - 12);
@@ -578,15 +582,22 @@ static const char *g_fail_path = "";
 static void pending_fail(struct pending *p, int evicted);
 static void pending_servfail(const struct pending *p) {
     if (p->quiet) return;
-    uint8_t out[12 + DNSD_QKEEP];
+    uint8_t out[12 + DNSD_QKEEP + 11];
     out[0] = (uint8_t)(p->cli_id >> 8);
     out[1] = (uint8_t)(p->cli_id & 0xff);
     out[2] = (uint8_t)(0x80 | p->qrd);            /* QR */
-    out[3] = 0x80 | 0x02;                         /* RA, RCODE 2 — SERVFAIL */
+    out[3] = 0x82 | p->cd;                       /* RA, CD, RCODE 2 — SERVFAIL */
     out[4] = 0; out[5] = p->qlen != 0;
     memset(out + 6, 0, 6);
     memcpy(out + 12, p->q, p->qlen);
-    reply_client(out, 12 + (size_t)p->qlen, &p->client, p->client_len, &p->local, p->have_local);
+    size_t n = 12 + p->qlen;
+    if (p->edns) {
+        const uint8_t opt[11] = { 0, 0, 41, MAX_PKT >> 8, MAX_PKT & 255, 0, 0, p->dnssec_ok };
+        out[11] = 1;
+        memcpy(out + n, opt, sizeof(opt));
+        n += sizeof(opt);
+    }
+    reply_client(out, n, &p->client, p->client_len, &p->local, p->have_local);
 }
 
 static void pending_fail_note(const struct pending *p, int evicted) {
@@ -596,15 +607,18 @@ static void pending_fail_note(const struct pending *p, int evicted) {
                          : "прежний путь (DNS роутера)";
 }
 
-static void pending_fail_report(time_t now) {
-    static time_t said;
-    if (!g_fail_timeout && !g_fail_evict) return;
-    if (now - said < 60) return;
-    said = now;
+/* После последнего вопроса цикл может заснуть без срока. Если со времени первой
+ * строки накопились ещё отказы, разбудить его ровно к следующей строке. */
+static int pending_fail_report(time_t now) {
+    static time_t next;
+    if (!g_fail_timeout && !g_fail_evict) return -1;
+    if (now < next) return (int)(next - now) * 1000;
+    next = now + 60;
     fprintf(stderr, "steer dnsd: за минуту без ответа сверху %lu вопрос(ов), вытеснено долей "
                     "клиента %lu — клиентам ушёл SERVFAIL; последнее: %s через %s\n",
             g_fail_timeout, g_fail_evict, g_fail_name, g_fail_path);
     g_fail_timeout = g_fail_evict = 0;
+    return -1;
 }
 
 /* Снятие протухших ожиданий. Вызывается из секундного тика цикла событий, а не
@@ -1122,7 +1136,7 @@ static void forward_old(struct pending *p, uint8_t *buf, size_t n) {
      * рукопожатия. */
     int tcpu = -1;
     if (g_tcp_cur && !p->quiet) {
-        tcpu = tcpu_open(p, buf, (size_t)n, &up, tag, p->qsec_end, ctmark, have_mark);
+        tcpu = tcpu_open(p, buf, (size_t)n, &up, tag, ctmark, have_mark);
         if (tcpu < 0) return;                  /* ответ SERVFAIL уже ушёл клиенту */
     } else if ((g_origdst ? sendto(ufd, buf, (size_t)n, 0, &up.sa, uplen)
                    : send(g_up_fd, buf, (size_t)n, 0)) < 0) {
@@ -1211,7 +1225,7 @@ static int handle_upstream_response(int ufd) {
  * выхода, который выбрал человек (аудит 2.1.0, D5: прежде так и было). SERVFAIL резолверы клиентов
  * держат секунды, и имя спросят снова, когда адрес найдётся. rc -2 — предел клиента: строка журнала
  * называет его адрес и число, не чаще раза в WARN_EVERY_SEC. */
-static void fakeip_refuse(struct pending *p, const uint8_t *buf, size_t qend, int rc) {
+static void fakeip_refuse(struct pending *p, int rc) {
     if (rc == -2) {
         static time_t said;
         if (warn_due(&said, time(NULL))) {
@@ -1226,12 +1240,7 @@ static void fakeip_refuse(struct pending *p, const uint8_t *buf, size_t qend, in
                     g_fakeip_idle);
         }
     }
-    if (p->quiet) return;
-    uint8_t out[512];
-    size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 0, 0);
-    if (!len) return;
-    out[3] = (uint8_t)((out[3] & 0xf0) | 0x02);              /* RCODE 2 — SERVFAIL */
-    reply_client(out, len, &p->client, p->client_len, &p->local, p->have_local);
+    pending_servfail(p);
 }
 
 /* Ответ сверху, уже сверенный со своим ожиданием, — один путь для UDP и TCP: доменные каналы,
@@ -1419,7 +1428,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         if (arc == -2) {
             /* Предел клиента: SERVFAIL, как у A, — пустой AAAA увёл бы его на A, которое
              * откажут тем же. Исчерпанный пул (-1) — пустой ответ ниже, как прежде. */
-            fakeip_refuse(p, buf, qend, arc);
+            fakeip_refuse(p, arc);
             return 1;
         }
         if (arc == 0) {
@@ -1486,7 +1495,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         uint32_t fake_addr;
         int arc = fakeip_lookup_or_alloc_for(qname, fakeip_client_key(&p->client), &fake_addr);
         if (arc != 0) {
-            fakeip_refuse(p, buf, qend, arc);
+            fakeip_refuse(p, arc);
             return 1;
         }
         {
@@ -1558,15 +1567,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                  * Кэшировать SERVFAIL резолверы не имеют права дольше пары секунд. Без
                  * netlink вовсе (g_nlk_fd < 0) поведение прежнее — там подмены нет и не
                  * будет, и настоящий адрес лучше тишины. */
-                if (!quiet) {
-                    uint8_t out[512];
-                    size_t len = build_rewritten_response(buf, qend, out, sizeof(out), 0, 0);
-                    if (len) {
-                        make_response_flags(out);
-                        out[3] = (uint8_t)((out[3] & 0xf0) | 0x02);   /* RCODE 2 — SERVFAIL */
-                        reply_client(out, len, &p->client, p->client_len, &p->local, p->have_local);
-                    }
-                }
+                pending_servfail(p);
                 static time_t warned;
                 time_t now = time(NULL);
                 if (now - warned > 60) {
@@ -1710,8 +1711,6 @@ struct tcpu {
     int conn;                       /* соединение клиента и его поколение */
     uint32_t conn_gen;
     uint16_t tag;                   /* номер транзакции, с которым вопрос ушёл наверх */
-    uint16_t cli_id;                /* номер клиента — для SERVFAIL */
-    size_t qend;                    /* конец вопроса в q + 2 (0 — не разобрался) */
     int connected;
     uint8_t *q;                     /* вопрос с двумя байтами длины */
     size_t qlen, qoff;              /* сколько отправлять и сколько ушло */
@@ -1867,21 +1866,6 @@ static void tcpc_read(struct tcpc *c) {
     }
 }
 
-/* SERVFAIL клиенту — из заголовка и вопроса его же запроса. Вопрос не разобрался — только
- * заголовок, без секции вопроса. */
-static void tcp_servfail(struct tcpc *c, const uint8_t *q, size_t qend, uint16_t cli_id) {
-    if (!c || c->fd < 0) return;
-    uint8_t out[512];
-    size_t use = (qend >= 12 && qend <= sizeof(out)) ? qend : 12;
-    size_t len = build_rewritten_response(q, use, out, sizeof(out), 0, 0);
-    if (!len) return;
-    if (use == 12) { out[4] = 0; out[5] = 0; }
-    out[0] = (uint8_t)(cli_id >> 8);
-    out[1] = (uint8_t)cli_id;
-    out[3] = (uint8_t)((out[3] & 0xf0) | 0x02);     /* RCODE 2 — SERVFAIL */
-    tcpc_reply(c, out, len);
-}
-
 static struct tcpc *tcpu_conn(const struct tcpu *u) {
     struct tcpc *c = u->conn >= 0 && u->conn < g_tcpc_n ? TCPC(u->conn) : &g_tcp_dead;
     return (c->fd >= 0 && c->gen == u->conn_gen) ? c : &g_tcp_dead;
@@ -1911,13 +1895,18 @@ static struct pending *tcpu_pending(const struct tcpu *u) {
 /* Наверх не вышло (не соединился, оборвал, ответил не то) — SERVFAIL клиенту и конец. */
 static void tcpu_fail(struct tcpu *u) {
     struct pending *p = tcpu_pending(u);
-    if (p) pending_drop(p);
-    tcp_servfail(tcpu_conn(u), u->q + 2, u->qend, u->cli_id);
+    if (p) {
+        pending_drop(p);
+        struct tcpc *cur = g_tcp_cur;
+        g_tcp_cur = tcpu_conn(u);
+        pending_servfail(p);
+        g_tcp_cur = cur;
+    }
     tcpu_close(u);
 }
 
 static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union dnsd_sa *up,
-                     uint16_t tag, size_t qend, uint32_t ctmark, int have_mark) {
+                     uint16_t tag, uint32_t ctmark, int have_mark) {
     struct tcpc *c = g_tcp_cur;
     struct tcpu *u = NULL;
     int ui = -1;
@@ -1976,8 +1965,6 @@ static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union 
             u->conn = c->idx;
             u->conn_gen = c->gen;
             u->tag = tag;
-            u->cli_id = p->cli_id;
-            u->qend = qend;
             u->connected = rc == 0;
             u->q = fq;
             u->qlen = n + 2;
@@ -1998,8 +1985,7 @@ static int tcpu_open(struct pending *p, const uint8_t *q, size_t n, const union 
     static time_t said;
     if (warn_due(&said, time(NULL)))
         fprintf(stderr, "steer dnsd: запрос по TCP не ушёл наверх: %s — клиенту SERVFAIL\n", why);
-    uint16_t cli = p->cli_id;
-    tcp_servfail(c, q, qend, cli);
+    pending_servfail(p);
     return -1;
 }
 
@@ -2571,7 +2557,6 @@ int run_proxy(int listen_port, int upstream_port) {
             /* Секундный тик: снять протухшие ожидания (см. pending_reap). */
             g_live = pending_reap(tick);
             g_live |= tcp_reap(now);
-            pending_fail_report(now);
             last_reap = tick;
         }
         if (g_fakeip_dirty) {
@@ -2590,6 +2575,8 @@ int run_proxy(int listen_port, int upstream_port) {
             timeout = left > 0 ? (int)left * 1000 : 0;
         }
         /* Вопросы к апстримам со своим транспортом: проснуться к ближайшему сроку (dup.h). */
+        int report = pending_fail_report(tick);
+        if (report >= 0 && (timeout < 0 || timeout > report)) timeout = report;
         int dw = dup_wait_ms();
         if (dw >= 0 && (timeout < 0 || timeout > dw)) timeout = dw ? dw : 1;
         /* Без демона — проснуться к концу срока ожидания нового (table_pipe_lost). */

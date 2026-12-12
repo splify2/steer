@@ -454,6 +454,7 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]);
  * пустых меток, не длиннее MAX_HOSTNAME - 1): 1 — да. Им проверяются имена, пришедшие не из провода
  * (файл состояния fake-IP, команда --fakeip). Корень (пустое имя) — нет: fake-IP его не получает. */
 int dns_name_ok(const char *s);
+const uint8_t *dns_query_opt(const uint8_t *pkt, size_t len, size_t qend);
 int query_noforward(const uint8_t *pkt, size_t len, size_t qend);
 int parse_query(const uint8_t *pkt, size_t len, char *out_qname,
                  size_t qname_len, uint16_t *out_qtype, size_t *out_qend);
@@ -697,12 +698,12 @@ struct pending {
     /* Имя вне правил ушло на сервер `dns.other`: не ответит — вопрос уходит прежним путём
      * (proxy.c, sec_done), а не SERVFAIL клиенту. */
     uint8_t oth;
-    /* Вопрос клиента (секция вопроса без заголовка) и его бит RD — чтобы ответить SERVFAIL, если
+    /* Вопрос клиента (секция вопроса без заголовка) и флаги opcode/RD/CD, EDNS и DO — чтобы ответить SERVFAIL, если
      * ответ сверху так и не пришёл (pending_fail в proxy.c): протухшее или вытесненное ожидание
      * прежде снималось молча, и клиент ждал свой таймаут (1-5 с), не зная, что спрашивать снова.
      * qlen 0 — вопрос не сохранён (не разобрался или длиннее места): тогда, как раньше, молча. */
     uint16_t qlen;
-    uint8_t qrd;
+    uint8_t qrd, cd, edns, dnssec_ok;
     uint8_t q[DNSD_QKEEP];
 };
 

@@ -122,6 +122,34 @@ rules:
         self.client.send(q)
         self.assertEqual(self.client.recv(4096), reply(q, 2))
 
+    def test_report(self):
+        self.start()
+        for i in (1, 2):
+            q = query(i, f"slow.{i}.ruled.test")
+            self.client.send(q)
+            self.assertEqual(self.client.recv(4096), reply(q, 2))
+        end = time.monotonic() + 1
+        while self.log.read_text().count("без ответа сверху 1 ") < 2:
+            self.assertLess(time.monotonic(), end, self.log.read_text())
+            time.sleep(.01)
+        self.assertIn("slow.2.ruled.test через апстрим канала", self.log.read_text())
+
+    def test_edns(self):
+        self.start()
+        # CD и DO возвращаются, AD и данные опции клиента — нет. RD выключен.
+        opt = OPT[:-2] + struct.pack("!HHH", 6, 12, 2) + bytes(2)
+        q = query(1234, "slow.MiXeD.ruled.test", 0x30, opt)
+        self.client.send(q)
+        self.assertEqual(self.client.recv(4096),
+                         query(1234, "slow.MiXeD.ruled.test", 0x8092, OPT[:3] + b"\x10\0" + OPT[5:]))
+
+    def test_tcp_reset(self):
+        self.start()
+        with socket.create_connection(self.dst, 3) as c:
+            q = query(100, flags=0x110)
+            c.sendall(struct.pack("!H", len(q)) + q)
+            self.assertEqual(c.recv(2 + len(q), socket.MSG_WAITALL)[2:], query(100, flags=0x8192))
+
     def test_timeout(self):
         self.start()
         with socket.create_connection(self.dst, 3) as c:

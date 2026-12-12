@@ -33,3 +33,20 @@ int __wrap_dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void 
     }
     return __real_dup_ask(idx, q, n, cb, ctx);
 }
+
+/* Перематываем только длинное ожидание следующего отчёта, без изменения часов ОС. */
+static time_t shift;
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
+    int rc = __real_clock_gettime(clock, t);
+    if (!rc && clock == CLOCK_MONOTONIC) t->tv_sec += shift;
+    return rc;
+}
+int __real_epoll_wait(int, struct epoll_event *, int, int);
+int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int timeout) {
+    if (timeout > 50000 && timeout <= 60000) {
+        shift += (timeout + 999) / 1000;
+        return 0;
+    }
+    return __real_epoll_wait(fd, events, count, timeout);
+}

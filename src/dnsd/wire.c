@@ -201,6 +201,17 @@ int parse_query(const uint8_t *pkt, size_t len, char *out_qname,
     return 0;
 }
 
+/* Единственная дополнительная запись — OPT версии 0. Длина включает все опции,
+ * но их содержимое в свой ответ переносить нельзя. */
+const uint8_t *dns_query_opt(const uint8_t *pkt, size_t len, size_t qend) {
+    if (qend < 12 || qend > len || len - qend < 11 ||
+        pkt[6] || pkt[7] || pkt[8] || pkt[9] || pkt[10] || pkt[11] != 1) return NULL;
+    const uint8_t *o = pkt + qend;
+    if (o[0] || o[1] || o[2] != 41 || o[5] || o[6] ||
+        len - qend - 11 != (size_t)((o[9] << 8) | o[10])) return NULL;
+    return o;
+}
+
 /* Есть ли в запросе опция EDNS «не пересылать» (DNSD_OPT_NOFORWARD, dnsd_int.h). Ищется в записи
  * OPT дополнительной секции — сразу за вопросом (qend): в запросе секций ответа и полномочий нет.
  * Испорченная запись — «нет»: тогда вопрос идёт прежним путём. */
