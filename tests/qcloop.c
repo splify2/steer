@@ -38,6 +38,34 @@
 #include "qccert.h"
 #include "unit.h"
 
+#ifdef QC_FAULT_TEST
+#include <sys/epoll.h>
+static int fail_add, fail_wait, empty_batches;
+int __real_epoll_ctl(int, int, int, struct epoll_event *);
+int __wrap_epoll_ctl(int fd, int op, int sock, struct epoll_event *ev) {
+    if (fail_add) { errno = ENOMEM; return -1; }
+    return __real_epoll_ctl(fd, op, sock, ev);
+}
+int __real_epoll_wait(int, struct epoll_event *, int, int);
+int __wrap_epoll_wait(int fd, struct epoll_event *ev, int n, int ms) {
+    if (fail_wait) { errno = EBADF; return -1; }
+    return __real_epoll_wait(fd, ev, n, ms);
+}
+int __real_recvmmsg(int, struct mmsghdr *, unsigned, int, struct timespec *);
+int __wrap_recvmmsg(int fd, struct mmsghdr *mm, unsigned n, int flags, struct timespec *ts) {
+    if (empty_batches) {
+        --empty_batches;
+        for (unsigned i = 0; i < n; ++i) {
+            mm[i].msg_len = 0;
+            mm[i].msg_hdr.msg_controllen = 0;
+            mm[i].msg_hdr.msg_flags = i % 2 ? MSG_TRUNC : 0;
+        }
+        return (int)n;
+    }
+    return __real_recvmmsg(fd, mm, n, flags, ts);
+}
+#endif
+
 #define ALPN "qcecho"
 #define STREAM_N (300 * 1000)
 #define DG_N 40
@@ -362,6 +390,46 @@ static void scenario_bigdg(void) {
 }
 
 int main(void) {
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.handshake_ms = 10;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q)) return 1;
+        struct sockaddr_in addr;
+        socklen_t len = sizeof addr;
+        if (getsockname(qc_fd(c.q), (struct sockaddr *)&addr, &len) ||
+            sendto(qc_fd(s.q), "", 0, 0, (struct sockaddr *)&addr, len)) return 1;
+        usleep(30000);
+        qc_run(c.q, 0);
+        check("готовность сокета не отодвигает срок рукопожатия", 1,
+              c.closed && c.close_reason == QC_CLOSE_HANDSHAKE);
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+#ifdef QC_FAULT_TEST
+    {
+        struct srv s;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        fail_add = 1;
+        check("epoll_ctl: ошибка регистрации", QC_ESOCK, qc_run(s.q, 0));
+        check("epoll_ctl: повторная регистрация после отказа", QC_ESOCK, qc_run(s.q, 0));
+        fail_add = 0;
+        fail_wait = 1;
+        check("epoll_wait: ошибка ожидания", QC_ESOCK, qc_run(s.q, 0));
+        fail_wait = 0;
+        qc_io_force(s.q, 0, 0);
+        empty_batches = 12;
+        qc_on_readable(s.q);
+        check("пустые и обрезанные пакеты тоже расходуют лимит приёма", 4, empty_batches);
+        empty_batches = 0;
+        qc_free(s.q);
+    }
+#endif
     scenario_echo("CUBIC", 0, -1, -1);
     scenario_echo("Brutal", 50u * 1000 * 1000, -1, -1);
     /* Запасные пути ввода-вывода: без GSO — sendmmsg, без GRO — recvmmsg, без обоих; с GRO принудительно. */

@@ -1198,8 +1198,8 @@ static int rx_recv(struct qc *q) {
 
 int qc_on_readable(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
-    /* Не больше 256 датаграмм за проход (как было): линия событий потребителя не должна стоять в
-     * одном соединении, остальное её ждёт по уровню (EPOLLIN не гасится). */
+    /* После 256 датаграмм дочитываем только уже принятую пачку. Пустые и обрезанные
+     * тоже считаем, иначе непрерывный приём задержит таймеры и соседние сокеты. */
     for (int budget = 256; budget > 0;) {
         int cnt = rx_recv(q);
         if (cnt == 0) break;
@@ -1213,7 +1213,10 @@ int qc_on_readable(struct qc *q) {
         if (cnt < 0) break;
         for (int m = 0; m < cnt; m++) {
             struct msghdr *mh = &q->rx->mm[m].msg_hdr;
-            if (mh->msg_flags & MSG_TRUNC) continue;    /* не влезла в слот: ngtcp2 такую всё равно не примет */
+            if ((mh->msg_flags & MSG_TRUNC) || !q->rx->mm[m].msg_len) {
+                budget--;
+                continue;
+            }
             uint8_t *base = rx_slot(q, m);
             size_t total = q->rx->mm[m].msg_len;
             size_t seg = q->gro_on ? gro_seg(mh) : 0;
@@ -1238,13 +1241,21 @@ int qc_run(struct qc *q, int timeout_ms) {
         q->epfd = epoll_create1(EPOLL_CLOEXEC);
         if (q->epfd < 0) return QC_ESOCK;
         struct epoll_event ev = { .events = EPOLLIN, .data.fd = q->fd };
-        if (epoll_ctl(q->epfd, EPOLL_CTL_ADD, q->fd, &ev) != 0) return QC_ESOCK;
+        if (epoll_ctl(q->epfd, EPOLL_CTL_ADD, q->fd, &ev) != 0) {
+            close(q->epfd);
+            q->epfd = -1;
+            return QC_ESOCK;
+        }
     }
     int t = qc_timeout_ms(q);
     if (t >= 0 && (timeout_ms < 0 || t < timeout_ms)) timeout_ms = t;
     struct epoll_event ev;
     int r = epoll_wait(q->epfd, &ev, 1, timeout_ms);
-    if (r > 0) return qc_on_readable(q);
+    if (r < 0 && errno != EINTR) return QC_ESOCK;
+    if (r > 0) {
+        int rc = qc_on_readable(q);
+        if (rc || qc_timeout_ms(q) != 0) return rc;
+    }
     /* Срок мог наступить и без пакета; вызов безвреден, если наступил не он: handle_expiry
      * проверяет время сам. */
     return qc_on_timer(q);

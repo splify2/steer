@@ -33,6 +33,7 @@ for test in hy2respmatch hy2finmatch; do
     "$OUT/$test"
 done
 # shellcheck disable=SC2086
-$CC $FLAGS $NGFLAGS $WFLAGS @"$OUT/includes.rsp" -Itests -DQC_WITH_SERVER \
+$CC $FLAGS $NGFLAGS $WFLAGS @"$OUT/includes.rsp" -Itests -DQC_WITH_SERVER -DQC_FAULT_TEST \
+    -Wl,--wrap=epoll_ctl,--wrap=epoll_wait,--wrap=recvmmsg \
     tests/qcloop.c src/proto/quic/quic.c src/proto/quic/qcssl.c "$NGLIB" "$WLIB" -lpthread -lm -o "$OUT/qcloop"
 "$OUT/qcloop"
