@@ -78,17 +78,25 @@ uint64_t hy2_parse_bandwidth(const char *s) {
     /* !(v > 0), а не v <= 0: «nan» разбирается strtod и на сравнении с нулём ложен в обе стороны,
      * то есть проходил, а приведение NaN к целому не определено (I-543). */
     if (end == s || !(v > 0) || v > 1e300) return 0;   /* «inf» — тоже не скорость */
-    while (*end == ' ') end++;
-    double mul = 1000000.0;             /* без единицы — Мбит/с (так пишут ссылки) */
+    while (isspace((unsigned char)*end)) end++;
+    double mul = 1e6;                   /* без единицы — Мбит/с (так пишут ссылки) */
     if (*end) {
-        if (!strncasecmp(end, "bps", 3) || !strcasecmp(end, "b")) mul = 1.0;
-        else if (!strncasecmp(end, "kbps", 4) || !strcasecmp(end, "k") || !strcasecmp(end, "kb")) mul = 1e3;
-        else if (!strncasecmp(end, "mbps", 4) || !strcasecmp(end, "m") || !strcasecmp(end, "mb")) mul = 1e6;
-        else if (!strncasecmp(end, "gbps", 4) || !strcasecmp(end, "g") || !strcasecmp(end, "gb")) mul = 1e9;
-        else return 0;
+        size_t len = strlen(end);
+        while (len && isspace((unsigned char)end[len-1])) len--;
+        if (len >= 3 && !strncasecmp(end + len - 3, "bps", 3)) len -= 3;
+        else if (len && tolower((unsigned char)end[len-1]) == 'b') len--;
+        if (!len) mul = 1;
+        else if (len != 1) return 0;
+        else switch (tolower((unsigned char)*end)) {
+        case 'k': mul = 1e3; break;
+        case 'm': mul = 1e6; break;
+        case 'g': mul = 1e9; break;
+        case 't': mul = 1e12; break;
+        default: return 0;
+        }
     }
     double bps = v * mul / 8.0;
-    if (bps > 4e9) bps = 4e9;           /* потолок обёртки QUIC — 2^31 байт/с */
+    if (bps > 4e9) bps = 4e9;           /* предел подписки, отдельно от ограничения отправки в ngtcp2 */
     return (uint64_t)bps;
 }
 
@@ -107,7 +115,7 @@ int hy2_parse_ports(const char *s, uint16_t *first, uint16_t *hop, unsigned *hop
             b = strtol(q, &e, 10);
             if (e == q || b < a || b > 65535) return -1;
         }
-        if (*e && *e != ',') return -1;
+        if (*e && (*e != ',' || !e[1])) return -1;
         if (!parts) *first = (uint16_t)a;
         parts++;
         /* Диапазонов в списке портов — не больше HY2_HOP_RANGES (8): они лежат в самой записи
@@ -123,6 +131,35 @@ int hy2_parse_ports(const char *s, uint16_t *first, uint16_t *hop, unsigned *hop
     if (!parts) return -1;
     /* Один порт без диапазона — не прыжки. */
     *hop_n = (parts == 1 && hop[0] == hop[1]) ? 0 : ranges;
+    return 0;
+}
+
+/* В mport и remotePorts даже единственный порт заменяет основной. */
+static int node_ports(struct hy2_node *n, const char *ports, const char *key) {
+    uint16_t first;
+    int rc = hy2_parse_ports(ports, &first, n->hop, &n->hop_n);
+    if (rc == -2) snprintf(n->skip_reason, sizeof n->skip_reason, "%s: диапазонов больше %d", key, HY2_HOP_RANGES);
+    else if (rc) snprintf(n->skip_reason, sizeof n->skip_reason, "%s не разбирается", key);
+    else if (!n->hop_n || !n->port) n->port = first;
+    return rc;
+}
+
+static int number(const char *s, unsigned limit, unsigned *out) {
+    if (!*s || s[strspn(s, "0123456789")]) return -1;
+    unsigned long v = strtoul(s, NULL, 10);
+    if (v > limit) return -1;
+    *out = (unsigned)v;
+    return 0;
+}
+
+static int gecko_size(struct hy2_node *n, const char *value, int max) {
+    unsigned v;
+    if (number(value, 2048, &v)) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "неверный размер пакета Gecko");
+        return -1;
+    }
+    if (max) n->gecko_max = (uint16_t)v;
+    else n->gecko_min = (uint16_t)v;
     return 0;
 }
 
@@ -163,6 +200,11 @@ static int node_check(struct hy2_node *n) {
         return 1;
     }
     if (!n->host[0] || !n->port) { snprintf(n->skip_reason, sizeof n->skip_reason, "нет адреса или порта"); return 1; }
+    if (n->obfs == 2 && (n->gecko_min ? n->gecko_min : HY2_GECKO_MIN_DEF) >
+                        (n->gecko_max ? n->gecko_max : HY2_GECKO_MAX_DEF)) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "диапазон Gecko перевёрнут");
+        return 1;
+    }
     if (n->obfs && !n->obfs_pass[0]) {
         snprintf(n->skip_reason, sizeof n->skip_reason, "salamander без пароля");
         return 1;
@@ -205,12 +247,12 @@ int hy2_parse_url(const char *url, struct hy2_node *n) {
 static int parse_url_buf(char *buf, struct hy2_node *n) {
     char *frag = strchr(buf, '#');
     if (frag) { *frag++ = '\0'; pct_decode(frag); set_str(n->name, sizeof n->name, frag, strlen(frag)); }
+    char *query = strchr(buf, '?');
+    if (query) *query++ = '\0';
     if (strstr(buf, "%00")) {
         snprintf(n->skip_reason, sizeof n->skip_reason, "нулевой байт в ссылке");
         return 1;
     }
-    char *query = strchr(buf, '?');
-    if (query) *query++ = '\0';
     char *slash = strchr(buf, '/');
     if (slash) *slash = '\0';
 
@@ -252,12 +294,14 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         char *amp = strchr(kv, '&');
         if (amp) *amp = '\0';
         char *eq = strchr(kv, '=');
-        const char *k = kv, *v = "";
-        if (eq) { *eq = '\0'; v = eq + 1; }
-        /* Значение раскодируется на месте: копия в 512 байт обрезала длинный obfs-password молча (узел с
-         * чужим ключом обфускации), хотя рабочая копия ссылки и так наша. */
-        char none[1] = "";
-        char *val = eq ? (char *)v : none;      /* v у ссылки без «=» — литерал: писать в него нельзя */
+        char *k = kv, *val = eq ? eq + 1 : kv + strlen(kv);
+        if (eq) *eq = '\0';
+        /* net/url.QueryUnescape: плюс означает пробел только в query, до раскрытия %2B.
+         * Неизвестный ключ можно пропустить и с двоичными данными в значении. */
+        int nul = strstr(val, "%00") != NULL;
+        if (strstr(k, "%00")) { kv = amp ? amp + 1 : NULL; continue; }
+        pct_decode(k);
+        for (char *p = val; *p; p++) if (*p == '+') *p = ' ';
         pct_decode(val);
         if (!strcasecmp(k, "sni")) set_fld(n, "sni", n->sni, sizeof n->sni, val, strlen(val));
         else if (!strcasecmp(k, "insecure")) n->insecure = truthy(val);
@@ -274,24 +318,24 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
             set_fld(n, "obfs-password", n->obfs_pass, sizeof n->obfs_pass, val, strlen(val));
         else if (!strcasecmp(k, "up")) n->up_bps = hy2_parse_bandwidth(val);
         else if (!strcasecmp(k, "down")) n->down_bps = hy2_parse_bandwidth(val);
-        else if (!strcasecmp(k, "mport")) {
-            uint16_t first;
-            int prc = hy2_parse_ports(val, &first, n->hop, &n->hop_n);
-            if (prc != 0) {
-                snprintf(n->skip_reason, sizeof n->skip_reason, prc == -2 ?
-                         "mport: диапазонов больше %d" : "mport не разбирается", HY2_HOP_RANGES);
-                return 1;
-            }
+        else if (!strcasecmp(k, "minPacketSize") || !strcasecmp(k, "maxPacketSize")) {
+            if (gecko_size(n, val, !strcasecmp(k, "maxPacketSize"))) return 1;
+        } else if (!strcasecmp(k, "mport") || !strcasecmp(k, "ports")) {
+            if (*val && node_ports(n, val, "mport")) return 1;
         } else if (!strcasecmp(k, "hop-interval") || !strcasecmp(k, "hop_interval") ||
                    !strcasecmp(k, "hopInterval")) {
             long s = strtol(val, NULL, 10);
             if (s >= 5 && s <= 3600) n->hop_s = (unsigned)s;
+        } else nul = 0;
+        if (nul) {
+            snprintf(n->skip_reason, sizeof n->skip_reason, "нулевой байт в ссылке");
+            return 1;
         }
         kv = amp ? amp + 1 : NULL;
     }
-    if (obfs[0]) {
+    if (obfs[0] && strcasecmp(obfs, "plain")) {
         if (!strcasecmp(obfs, "salamander")) n->obfs = 1;
-        else if (!strcasecmp(obfs, "gecko")) n->obfs = 2;         /* размеры в ссылке не задаются: умолчания */
+        else if (!strcasecmp(obfs, "gecko")) n->obfs = 2;
         else {
             snprintf(n->skip_reason, sizeof n->skip_reason, "obfs %.20s не поддержан", obfs);
             return 1;
@@ -529,14 +573,7 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
             } else if (!strcasecmp(type, "udphop")) {
                 char pl[128];
                 j_get_str(j, set, "remotePorts", pl, sizeof pl);
-                uint16_t first;
-                int prc = pl[0] ? hy2_parse_ports(pl, &first, n->hop, &n->hop_n) : 0;
-                if (prc != 0) {
-                    snprintf(n->skip_reason, sizeof n->skip_reason, prc == -2 ?
-                             "remotePorts: диапазонов больше %d" : "remotePorts не разбирается",
-                             HY2_HOP_RANGES);
-                    return 1;
-                }
+                if (*pl && node_ports(n, pl, "remotePorts")) return 1;
                 j_get_str(j, set, "interval", pl, sizeof pl);
                 long s = strtol(pl, NULL, 10);
                 if (s >= 5 && s <= 3600) n->hop_s = (unsigned)s;

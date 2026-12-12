@@ -196,6 +196,13 @@ static void test_gecko(void) {
 }
 
 static void test_auth_response(void) {
+    /* Как у AuthResponseFromHeader, «1» включает UDP, мусор после числа не задаёт потолок. */
+    const uint8_t fields[] = "\1\54\0\0\x5f\11\3" "233" "\47\5hysteria-udp\1" "1"
+                             "\47\7hysteria-cc-rx\3" "25x";
+    struct hy2_auth_resp parsed;
+    CHECK(hy2_auth_response_strict(fields, sizeof fields - 1, &parsed, NULL) == 1);
+    CHECK(parsed.udp);
+    CHECK(!parsed.rx);
     /* 103 не завершает авторизацию. Поля промежуточного ответа не наследуются. */
     const uint8_t interim[] = {1,22,0,0,0xd8,0x27,5,'h','y','s','t','e','r','i','a','-','u','d','p',
                                 4,'t','r','u','e', 1,8,0,0,0x5f,9,3,'2','3','3'};
@@ -341,6 +348,18 @@ static void test_urls(void) {
     CHECK(hy2_parse_url("hy2://p@[::1]wrong:8443", &n) == 1);
     CHECK(hy2_parse_bandwidth("100") == 12500000 && hy2_parse_bandwidth("1 gbps") == 125000000);
     CHECK(hy2_parse_bandwidth("8mbps") == 1000000 && hy2_parse_bandwidth("abc") == 0);
+    CHECK(!hy2_parse_url("hy2://a+b:p%2Bq@h?obfs=salamander&obfs-password=a+b%2Bc&up=8+Mbps"
+                         "&%73ni=s.example&x=1#A+B", &n));
+    CHECK(!strcmp(n.auth,"a+b:p+q") && !strcmp(n.name,"A+B"));
+    CHECK(!strcmp(n.obfs_pass,"a b+c") && n.up_bps == 1000000 && !strcmp(n.sni,"s.example"));
+    CHECK(!hy2_parse_url("hy2://a@h?obfs=plain&extra=%00&mport=444", &n) && n.port == 444 && !n.hop_n);
+    CHECK(!hy2_parse_url("hy2://a@h?mport=444", &n) && n.port == 444);
+    CHECK(!hy2_parse_url("hy2://a@h?obfs=gecko&minPacketSize=620&maxPacketSize=870&obfs-password=test", &n)
+          && n.gecko_min == 620 && n.gecko_max == 870);
+    CHECK(hy2_parse_url("hy2://a@h?obfs=gecko&minPacketSize=1201&obfs-password=test", &n) == 1);
+    CHECK(hy2_parse_url("hy2://a@h?obfs=gecko&maxPacketSize=2049&obfs-password=test", &n) == 1);
+    CHECK(hy2_parse_url("hy2://a@h:443,", &n) == 1);
+    CHECK(!hy2_parse_bandwidth("10Mbpsjunk") && hy2_parse_bandwidth("0.001 tbps") == 125000000);
     /* I-543: «nan» и «inf» разбираются strtod; NaN не меньше нуля, и приведение его к целому не определено. */
     CHECK(hy2_parse_bandwidth("nan") == 0 && hy2_parse_bandwidth("-nan mbps") == 0);
     CHECK(hy2_parse_bandwidth("inf") == 0 && hy2_parse_bandwidth("infinity gbps") == 0);
@@ -421,6 +440,11 @@ static void test_sub(void) {
     n = hy2_parse_sub(jsn, nodes, 8, &st);
     CHECK(n == 1 && !strcmp(nodes[0].name, "\xE2\x9A\xA1 \xF0\x9F\x93\xB1 \xD0\x93\xD0\xB5\xD1\x80"));
 
+    const char *one_port = "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"h\",\"port\":443},"
+        "\"streamSettings\":{\"finalmask\":{\"udp\":[{\"type\":\"udphop\",\"settings\":{\"remotePorts\":8443}}]}}}";
+    CHECK(hy2_parse_sub(one_port, nodes, 8, &st) == 1 && nodes[0].port == 8443 && !nodes[0].hop_n);
+    CHECK(!hy2_parse_url("hy2://x@h?obfs=plain", nodes) && !nodes[0].obfs);
+    CHECK(!hy2_parse_url("hy2://x@h?extra=%00", nodes));
     /* salamander с packetSize в Xray-core — Gecko. */
     const char *js2 =
         "[{\"outbounds\":[{\"protocol\":\"hysteria\",\"tag\":\"g\",\"settings\":{\"version\":2,\"address\":\"g.example\",\"port\":443},"

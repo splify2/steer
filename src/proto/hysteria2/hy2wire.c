@@ -273,10 +273,11 @@ static int note_header(struct hy2_auth_resp *r, const char *name, const char *va
             r->status = (val[0] - '0') * 100 + (val[1] - '0') * 10 + val[2] - '0';
         } else r->status = atoi(val);
     }
-    else if (!strcasecmp(name, "hysteria-udp")) r->udp = !strcasecmp(val, "true");
+    else if (!strcasecmp(name, "hysteria-udp"))
+        r->udp = !strcmp(val, "1") || !strcasecmp(val, "t") || !strcasecmp(val, "true");
     else if (!strcasecmp(name, "hysteria-cc-rx")) {
         if (!strcasecmp(val, "auto")) r->rx_auto = 1;
-        else r->rx = strtoull(val, NULL, 10);
+        else r->rx = strspn(val, "0123456789") == strlen(val) ? strtoull(val, NULL, 10) : 0;
     }
     return 0;
 }
