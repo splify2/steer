@@ -3,6 +3,8 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 int __real_rename(const char *from, const char *to);
 int __real_unlink(const char *path);
@@ -57,4 +59,15 @@ struct loop;
 int __wrap_wandev_start(struct loop *l, void (*changed)(void *), void *arg) {
     (void)l; (void)changed; (void)arg;
     return 0;
+}
+
+/* Сдвигаем время только после того, как postinst закрыл оба канала.
+ * Так стенд проходит реальный срок ожидания скрипта без пятиминутной паузы. */
+int __real_clock_gettime(clockid_t id, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    int r = __real_clock_gettime(id, ts);
+    const char *fault = getenv("PM_TEST_FAULT");
+    if (!r && id == CLOCK_MONOTONIC && fault && !strcmp(fault, "clock") && access("tick", F_OK) == 0)
+        ts->tv_sec += 301;
+    return r;
 }

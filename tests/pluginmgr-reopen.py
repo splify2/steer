@@ -18,7 +18,7 @@ BIN = Path(sys.argv[1]).resolve()
 OLD, NEW = "1.0.0", "1.1.0"
 
 
-def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False, fields=None):
+def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False, fields=None, hook=None):
     name = "demo-old" if version == OLD else "demo-new"
     manifest = {
         "schema": 1, "id": "demo", "version": version, "arch": "all",
@@ -40,10 +40,10 @@ def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, pa
     if fields:
         manifest.update(fields)
     files = {"plugin.json": json.dumps(manifest).encode(), name: (payload or version).encode()}
-    if hook_fail:
+    if hook_fail or hook:
         manifest["scripts"] = {"postinst": "postinst"}
         files["plugin.json"] = json.dumps(manifest).encode()
-        files["postinst"] = b'#!/bin/sh\n[ "$1" = --check ]\n'
+        files["postinst"] = hook or b'#!/bin/sh\n[ "$1" = --check ]\n'
     entries = "".join(f"{hashlib.sha256(b).hexdigest()} {len(b)} "
                       f"{'0755' if n == 'postinst' else '0644'} {n}\n"
                       for n, b in files.items())
@@ -385,6 +385,19 @@ def long_ensure(f):
     assert r.returncode == 1 and result(r)["code"] == "plugin.bad_name", r.stdout
 
 
+def hook_eof(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / NEW, NEW, hook=b"""#!/bin/sh
+[ "$1" = --check ] && exit 0
+exec >/dev/null 2>&1
+: >"$STEER_PLUGIN_DIR/../../tick"
+sleep 1
+""")
+    r = f.install(NEW, "clock")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.health_failed_restored", r.stdout
+    assert "код 124" in result(r)["error"] and f.generation() == OLD
+
+
 def legacy(f):
     assert f.install(OLD).returncode == 0
     assert f.install(NEW).returncode == 0 and f.generation() == NEW
@@ -397,7 +410,7 @@ if __name__ == "__main__":
                                          legacy_conf, legacy_hook, duplicate_group, group_keep,
                                          group_no_dir, group_restore, unsigned_rollback,
                                          clock_reset, auto_save, busy_timer, malformed_seed,
-                                         malformed_theme, unpack_error, long_ensure)]
+                                         malformed_theme, unpack_error, long_ensure, hook_eof)]
     for data in ([{}], {"plugins": [{}]}, {"plugins": "lost"}, {"plugins": {"demo": []}},
                  {"plugins": {"demo": {"bad_versions": ["1.0"]}}}, {"schema": 2, "plugins": {}}):
         checks.append((f"state {data}", lambda f, d=data: malformed_state(f, d)))

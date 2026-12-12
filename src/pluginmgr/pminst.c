@@ -114,18 +114,25 @@ static int has_str(const struct ynode *seq, const char *s) {
 
 /* ---- запуск программ ---- */
 
+static long long mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 /* Запустить argv (без shell) в каталоге dir с добавочным окружением env (NULL-конец); stdout и
  * stderr — в out (malloc, может быть NULL). Код выхода или -1. */
 static int run_prog(char *const argv[], const char *dir, char *const env[], char **out, int timeout_s) {
     int pp[2];
     if (out) *out = NULL;
+    long long deadline = timeout_s > 0 ? mono_ms() + (long long)timeout_s * 1000 : 0;
     if (pipe2(pp, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
     if (pid < 0) { close(pp[0]); close(pp[1]); return -1; }
     if (pid == 0) {
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
-        if (nul >= 0) dup2(nul, 0);
+        if (nul >= 0) { dup2(nul, 0); if (nul > 2) close(nul); }
         dup2(pp[1], 1);
         dup2(pp[1], 2);
         if (dir && chdir(dir) != 0) _exit(126);
@@ -138,27 +145,38 @@ static int run_prog(char *const argv[], const char *dir, char *const env[], char
     close(pp[1]);
     size_t cap = 4096, n = 0;
     char *b = pm_alloc(cap);
-    long deadline = timeout_s > 0 ? (long)time(NULL) + timeout_s : 0;
-    int killed = 0;
+    int eof = 0, st = 0, rc = 0;
     for (;;) {
-        struct pollfd pf = { pp[0], POLLIN, 0 };
-        int r = poll(&pf, 1, 1000);
-        if (r < 0 && errno == EINTR) continue;
-        if (r > 0) {
-            if (n + 4096 >= cap) { cap *= 2; b = pm_realloc(b, cap); }
-            ssize_t m = read(pp[0], b + n, cap - n - 1);
-            if (m < 0 && errno == EINTR) continue;
-            if (m <= 0) break;
-            n += (size_t)m;
+        /* EOF означает лишь, что скрипт закрыл вывод. До его выхода
+         * сохраняем тот же срок, в том числе при переводе часов. */
+        if (eof) {
+            pid_t w = waitpid(pid, &st, deadline ? WNOHANG : 0);
+            if (w == pid) break;
+            if (w < 0 && errno != EINTR) { close(pp[0]); free(b); return -1; }
         }
-        if (deadline && time(NULL) > deadline && !killed) { kill(-pid, SIGKILL); kill(pid, SIGKILL); killed = 1; }
+        long long left = deadline ? deadline - mono_ms() : INT_MAX;
+        if (left <= 0) { rc = 124; break; }
+        int nap = eof ? 10 : 1000;
+        struct pollfd pf = { pp[0], POLLIN, 0 };
+        int r = poll(&pf, eof ? 0 : 1, left < nap ? (int)left : nap);
+        if (!r || (r < 0 && errno == EINTR)) continue;
+        if (r < 0) { rc = -1; break; }
+        if (n + 4096 >= cap && out) { cap *= 2; b = pm_realloc(b, cap); }
+        ssize_t m = read(pp[0], b + n, cap - n - 1);
+        if (m < 0 && errno == EINTR) continue;
+        if (m < 0) { rc = -1; break; }
+        if (!m) eof = 1;
+        else if (out) n += (size_t)m;
     }
     close(pp[0]);
     b[n] = '\0';
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (out) *out = b; else free(b);
-    if (killed) return 124;
+    if (rc) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return rc;
+    }
     if (WIFEXITED(st)) return WEXITSTATUS(st);
     return 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 }
@@ -375,12 +393,6 @@ static int wake_drain(int fd) {
         if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) return 1;
         return 0;
     }
-}
-
-static long long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 /* Ждать, пока выходы, бывшие up, снова up. 0 — дождались; -1 — причина в e. */
