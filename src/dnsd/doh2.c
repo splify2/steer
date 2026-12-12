@@ -161,7 +161,10 @@ int h2d_status(const uint8_t *blk, size_t n) {
             int64_t idx = hp_dint(blk, n, &i, 7);
             if (idx <= 0 || idx > 61) return -1; /* 0 не бывает, выше 61 — динамическая таблица */
             static const int st[] = { 200, 204, 206, 304, 400, 404, 500 };
-            if (idx >= 8 && idx <= 14 && !status) status = st[idx - 8];
+            if (idx >= 8 && idx <= 14) {
+                if (status) return -1;
+                status = st[idx - 8];
+            }
             continue;
         }
         if ((b & 0xE0) == 0x20) {                /* новый размер таблицы: значение нам безразлично */
@@ -172,20 +175,21 @@ int h2d_status(const uint8_t *blk, size_t n) {
         unsigned bits = (b & 0x40) ? 6 : 4;
         int64_t nidx = hp_dint(blk, n, &i, bits);
         if (nidx < 0 || nidx > 61) return -1;
-        int is_status = nidx == 8;
+        int is_status = nidx >= 8 && nidx <= 14;
         if (nidx == 0) {                         /* имя строкой */
             if (i >= n) return -1;
             int nh = (blk[i] & 0x80) != 0;
             int64_t nl = hp_dint(blk, n, &i, 7);
-            if (nl < 0 || (size_t)nl > n - i) return -1;
+            if (nl < 0 || (uint64_t)nl > n - i) return -1;
             is_status = !nh && nl == 7 && memcmp(blk + i, ":status", 7) == 0;
             i += (size_t)nl;
         }
         if (i >= n) return -1;
         int vh = (blk[i] & 0x80) != 0;
         int64_t vl = hp_dint(blk, n, &i, 7);
-        if (vl < 0 || (size_t)vl > n - i) return -1;
-        if (is_status && !status) {
+        if (vl < 0 || (uint64_t)vl > n - i) return -1;
+        if (is_status) {
+            if (status) return -1;
             int v = h2d_status_value(blk + i, (size_t)vl, vh);
             if (v < 100 || v > 599) return -1;
             status = v;

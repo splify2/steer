@@ -349,7 +349,7 @@ libs-exports:
 $(BUILD)/dnsmatch: tests/dnsmatch.c $(DNSD_SRC) src/lib/sindex.h src/lib/nftnl.h src/lib/ctnl.h \
                    src/lib/jsonw.c src/dnsd/dnsd_int.h src/dnsd/tabfmt.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dnsmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/dnsmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS)
 
 # Апстримы резолвера без сети (разбор адреса, спека, таблица, кэш): tests/dupmatch.c.
 $(BUILD)/dupmatch: tests/dupmatch.c $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dnsd_int.h src/dnsd/tabfmt.h \
@@ -362,7 +362,7 @@ $(BUILD)/dupmatch: tests/dupmatch.c $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dnsd_int
 $(BUILD)/dupconnmatch: tests/dupconnmatch.c tests/unit.h $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dupint.h src/dnsd/dnsd_int.h \
                        src/dnsd/doh2.h src/lib/jsonw.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread -Wl,--wrap=calloc
 
 # ClientHello DoT/DoH двумя записями TLS (`fragment: true`): разрез, заголовки, пауза, ключ спеки и
 # седьмое поле таблицы без сети — tests/dupfragmatch.c.
@@ -1001,7 +1001,7 @@ clean:
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
-	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
+	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/dns-pending $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
 
 $(BUILD)/hy2rasmbudget: tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h
 	@mkdir -p $(BUILD)
@@ -1375,3 +1375,19 @@ hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
 	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
 	    src/lib/scrypto.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
 	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
+
+.PHONY: dns-pending-test
+test: dns-pending-test
+dns-pending-test: $(BUILD)/dns-pending
+	python3 -B tests/dns_pending.py "$(abspath $(BUILD)/dns-pending)"
+$(BUILD)/dns-pending: tests/dns_pending.c $(DNSD_SRC) $(wildcard src/dnsd/*.h) src/lib/jsonw.c $(MODEL_KINDS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=getrandom,--wrap=send,--wrap=sendmsg,--wrap=epoll_ctl,--wrap=dup_ask,--wrap=connect,--wrap=accept,--wrap=getsockopt,--wrap=setsockopt,--wrap=clock_gettime,--wrap=epoll_wait -o $@ $< $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+
+.PHONY: dns-tools-test
+test: dns-tools-test
+dns-tools-test: $(BUILD)/dnsload $(BUILD)/legacy49-dnstool
+	python3 -B tests/dns_tools.py $^
+$(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<

@@ -225,7 +225,7 @@ void adopt_conn_event(int *slot) {
         /* Загрузчик сейчас засеет карту и наборы из файла состояния (fpseed.c): файл обязан
          * быть тем, что знает память, а не тем, что было до минуты назад (fakeip_state_flush). */
         fakeip_state_flush();
-        say(*slot, "ok\n");
+        say(*slot, g_fakeip_dirty ? "busy\n" : "ok\n");
         conn_drop(slot);
         return;
     }

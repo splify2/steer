@@ -88,6 +88,9 @@ static int parse_name_adv(const uint8_t *pkt, size_t len, size_t pos, char *out,
             break;
         }
         if ((lbl & 0xC0) == 0xC0) {
+            /* У первого вопроса нет предыдущих имён. Указатель за пределы вопроса
+             * остался бы без цели в собранном заново ответе. */
+            if (strict) return -1;
             if (cursor + 1 >= len) return -1;
             size_t target = ((size_t)(lbl & 0x3F) << 8) | pkt[cursor + 1];
             if (!pointer_taken) {
@@ -151,19 +154,19 @@ int parse_response(const uint8_t *pkt, size_t len, char *out_qname,
     *out_qend = pos;
 
     int found = 0;
-    for (uint16_t a = 0; a < ancount && pos < len; a++) {
+    for (unsigned a = 0; a < ancount; a++) {
         char rrname[MAX_HOSTNAME];
         if (parse_name_adv(pkt, len, pos, rrname, sizeof(rrname), &next, 0) != 0)
-            break;
+            return -1;
         pos = next;
-        if (pos + 10 > len) break;
+        if (pos + 10 > len) return -1;
         uint16_t rtype = (pkt[pos] << 8) | pkt[pos + 1];
         uint16_t rclass = (pkt[pos + 2] << 8) | pkt[pos + 3];
         uint32_t ttl = ((uint32_t)pkt[pos + 4] << 24) | ((uint32_t)pkt[pos + 5] << 16) |
                        ((uint32_t)pkt[pos + 6] << 8) | pkt[pos + 7];
         uint16_t rdlen = (pkt[pos + 8] << 8) | pkt[pos + 9];
         pos += 10;
-        if (pos + rdlen > len) break;
+        if (pos + rdlen > len) return -1;
         if (rtype == DNS_TYPE_A && rclass == 1 /* IN */ && rdlen == 4 &&
             found < max_ips) {
             uint32_t addr;
@@ -199,6 +202,48 @@ int parse_query(const uint8_t *pkt, size_t len, char *out_qname,
     *out_qtype = (uint16_t)((pkt[next] << 8) | pkt[next + 1]);
     *out_qend = next + 4;
     return 0;
+}
+
+/* Вопрос на проводе пригоден для сравнения и при двоичных метках, которые
+ * не годятся для строковых правил (например, DNS-SD с пробелами). */
+size_t dns_question_end(const uint8_t *pkt, size_t len) {
+    if (len < 17 || pkt[4] || pkt[5] != 1) return 0;
+    size_t i = 12;
+    while (i < len && i < 12 + 255) {
+        uint8_t l = pkt[i++];
+        if (!l) return i + 4 <= len ? i + 4 : 0;
+        if (l > 63) return 0;
+        i += l;
+    }
+    return 0;
+}
+
+/* Сравниваем всю сохранённую секцию. Регистр может измениться только у букв
+ * имени, последние четыре байта — двоичные тип и класс. */
+int dns_answer_matches(const uint8_t *q, size_t qlen, uint8_t flags, const uint8_t *ans, size_t n) {
+    if (n < 12 || !(ans[2] & 0x80) || ((ans[2] ^ flags) & 0x78)) return 0;
+    if (!qlen) return 1;
+    if (qlen < 5 || n - 12 < qlen || ans[4] || ans[5] != 1) return 0;
+    const uint8_t *a = ans + 12;
+    if (!memcmp(q, a, qlen)) return 1;
+    if (memcmp(q + qlen - 4, a + qlen - 4, 4)) return 0;
+    for (size_t i = 0; i < qlen - 4; i++) {
+        if (q[i] == a[i]) continue;
+        unsigned c = q[i] | 32;
+        if (c < 'a' || c > 'z' || c != (unsigned)(a[i] | 32)) return 0;
+    }
+    return 1;
+}
+
+/* Единственная дополнительная запись — OPT версии 0. Длина включает все опции,
+ * но их содержимое в свой ответ переносить нельзя. */
+const uint8_t *dns_query_opt(const uint8_t *pkt, size_t len, size_t qend) {
+    if (qend < 12 || qend > len || len - qend < 11 ||
+        pkt[6] || pkt[7] || pkt[8] || pkt[9] || pkt[10] || pkt[11] != 1) return NULL;
+    const uint8_t *o = pkt + qend;
+    if (o[0] || o[1] || o[2] != 41 || o[5] || o[6] ||
+        len - qend - 11 != (size_t)((o[9] << 8) | o[10])) return NULL;
+    return o;
 }
 
 /* Есть ли в запросе опция EDNS «не пересылать» (DNSD_OPT_NOFORWARD, dnsd_int.h). Ищется в записи

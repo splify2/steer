@@ -1,4 +1,5 @@
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "nftnl.h"
 #include "srs.h"
 #include "ctnl.h"
@@ -183,6 +184,8 @@ void fakeip_state_load(const char *path) {
         if (!tab1) continue;
         *tab1 = '\0';
         if (!dns_name_ok(line)) { bad++; continue; }
+        /* В старых файлах встречается регистр клиента, ключ индекса всегда строчный. */
+        str_lower(line);
         /* Terminate the fake-IP field BEFORE parsing it. inet_aton() rejects a
          * string with anything after the address, so reading the 3-field form
          * without cutting at the second tab fed it "198.18.0.0\t104.20.39.144"
@@ -234,6 +237,8 @@ void fakeip_state_load(const char *path) {
             uint8_t r6[16];
             if (tab3 && inet_pton(AF_INET6, tab3 + 1, r6) == 1) {
                 struct fakeip_entry *e = &g_fakeip.entries[g_fakeip.n - 1];
+                static const uint8_t zero[16];
+                if (!memcmp(r6, zero, 16) || fakeip6_to4(r6)) { bad++; continue; }
                 memcpy(e->real6, r6, 16);
                 e->has_real6 = 1;
                 e->has_real6_saved = 1;
@@ -252,20 +257,27 @@ void fakeip_state_load(const char *path) {
     }
 }
 
-static int fakeip_writer_active(void);
+/* Только главный поток меняет флаг таблицы и пишет предупреждения. */
+static void state_failed(void) {
+    static time_t said;
+    g_fakeip_dirty = 1;
+    if (warn_due(&said, time(NULL)))
+        fprintf(stderr, "steer dnsd: не удалось сохранить состояние fake-IP в %s, запись будет повторена\n",
+                g_fakeip_state_path);
+}
 
 static void fakeip_state_append(const char *path, const char *domain, uint32_t addr) {
     /* Поток записи (ниже) держит снимок, снятый ДО этого имени, и его rename затёр бы дописанную строку:
      * имя пропало бы из файла, а флаг «грязно» уже снят. Строка не дописывается — таблица грязная, и ближайшая
      * перезапись (по сроку, по просьбе загрузчика, при выходе) унесёт имя в файл вместе со всеми. */
-    if (fakeip_writer_active()) { g_fakeip_dirty = 1; return; }
+    if (fakeip_state_pending()) { g_fakeip_dirty = 1; return; }
     FILE *f = fopen(path, "a");
-    if (!f) return;
+    if (!f) { state_failed(); return; }
     struct in_addr a; a.s_addr = htonl(addr);
     char ipstr[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &a, ipstr, sizeof(ipstr)))
-        fprintf(f, "%s\t%s\n", domain, ipstr);
-    fclose(f);
+    int ok = inet_ntop(AF_INET, &a, ipstr, sizeof(ipstr)) &&
+             fprintf(f, "%s\t%s\n", domain, ipstr) > 0;
+    if (fclose(f) != 0 || !ok) state_failed();
 }
 
 /* Rewrites the whole state file from g_fakeip in the extended 3-field format.
@@ -304,35 +316,38 @@ static char *fakeip_state_serialize(size_t *len) {
         else
             fprintf(f, "%s\t%s\n", en->domain, fstr);
     }
-    if (fclose(f) != 0) { free(buf); return NULL; }
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed) { free(buf); return NULL; }
     return buf;
 }
 
 /* Записать содержимое в файл состояния атомарно: временный файл, fsync, rename. Может стоять на носителе
  * сотни миллисекунд (флеш), поэтому из цикла резолвера её не зовут — только синхронные места (fakeip_state_flush)
  * и поток записи (ниже). */
-static void fakeip_state_store(const char *path, const char *buf, size_t len) {
+static int fakeip_state_store(const char *path, const char *buf, size_t len) {
     /* Буфер — по длине ПУТИ, а не имени хоста: путь состояния задаёт снаружи
      * (--state-file/--state-dir), и обрезка «%s.tmp» на произвольном месте давала
      * чужое имя — от несуществующего до самого файла состояния или существующего
      * каталога. Обрезка проверяется явно: писать некуда лучше, чем писать не туда. */
     char tmp[PATH_MAX];
     int need = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    if (need < 0 || (size_t)need >= sizeof(tmp)) return;
+    if (need < 0 || (size_t)need >= sizeof(tmp)) return -1;
     FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    if (len && fwrite(buf, 1, len, f) != len) { fclose(f); unlink(tmp); return; }
+    if (!f) return -1;
+    if (len && fwrite(buf, 1, len, f) != len) { fclose(f); unlink(tmp); return -1; }
     /* Данные должны лечь на носитель ДО rename: иначе отключение питания между
      * rename и фактической записью оставляет пустой state-файл — ровно ту
      * потерю всей таблицы, от которой защищается разбор в fakeip_state_load. */
     if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
         fclose(f);
         unlink(tmp);
-        return;
+        return -1;
     }
-    fclose(f);
-    if (rename(tmp, path) != 0)
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
         unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 /* ПОТОК ЗАПИСИ (I-534). Перезапись с fsync в цикле резолвера останавливала все вопросы клиентов на время записи
@@ -348,7 +363,7 @@ static struct {
     size_t len;
     char *path;                 /* копия пути: g_fakeip_state_path меняется только при старте, но поток живёт дольше */
     int busy;                   /* поток пишет сейчас */
-    int started;
+    int started, failed;
 } g_fw = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 static void *fakeip_writer(void *arg) {
@@ -363,30 +378,33 @@ static void *fakeip_writer(void *arg) {
         g_fw.path = NULL;
         g_fw.busy = 1;
         pthread_mutex_unlock(&g_fw.mu);
-        fakeip_state_store(path, buf, len);
+        int failed = fakeip_state_store(path, buf, len) != 0;
         free(buf);
         free(path);
         pthread_mutex_lock(&g_fw.mu);
+        g_fw.failed = failed;
         g_fw.busy = 0;
         pthread_cond_broadcast(&g_fw.cv);
     }
     return NULL;
 }
 
-/* Занят ли поток записи или ждёт ли его снимок. */
-static int fakeip_writer_active(void) {
+/* Последний полный снимок включает все предыдущие. Проверка нужна до сна,
+ * даже если больше не пришло ни одного запроса. */
+static int state_poll(int wait) {
+    if (!g_fw.started) return 0;
     pthread_mutex_lock(&g_fw.mu);
-    int a = g_fw.buf != NULL || g_fw.busy;
+    while (wait && (g_fw.buf || g_fw.busy)) pthread_cond_wait(&g_fw.cv, &g_fw.mu);
+    int active = g_fw.buf != NULL || g_fw.busy;
+    int failed = !active && g_fw.failed;
+    if (failed) g_fw.failed = 0;
     pthread_mutex_unlock(&g_fw.mu);
-    return a;
+    if (failed) state_failed();
+    return active;
 }
 
-/* Дождаться, пока поток записи отдаст то, что принял и что ждёт. */
-void fakeip_state_wait(void) {
-    pthread_mutex_lock(&g_fw.mu);
-    while (g_fw.buf || g_fw.busy) pthread_cond_wait(&g_fw.cv, &g_fw.mu);
-    pthread_mutex_unlock(&g_fw.mu);
-}
+int fakeip_state_pending(void) { return state_poll(0); }
+void fakeip_state_wait(void) { state_poll(1); }
 
 /* Перезапись файла в фоне: цикл не ждёт носителя. 0 — снимок передан, -1 — не вышло (нет памяти или потока:
  * вызывающий оставит таблицу грязной и повторит). */
@@ -419,12 +437,12 @@ int fakeip_state_rewrite_async(void) {
 }
 
 void fakeip_state_rewrite(void) {
-    if (!g_fakeip_state_path) return;
+    if (!g_fakeip_state_path) { g_fakeip_dirty = 0; return; }
     fakeip_state_wait();                      /* не наперегонки с потоком записи: тот же временный файл */
     size_t len;
     char *buf = fakeip_state_serialize(&len);
-    if (!buf) return;
-    fakeip_state_store(g_fakeip_state_path, buf, len);
+    if (!buf || fakeip_state_store(g_fakeip_state_path, buf, len) != 0) state_failed();
+    else g_fakeip_dirty = 0;
     free(buf);
 }
 
@@ -443,8 +461,7 @@ void fakeip_state_flush(void) {
     fakeip_state_wait();
     if (!g_fakeip_dirty) return;
     fakeip_state_rewrite();
-    g_fakeip_dirty = 0;
-    g_fakeip_last_rewrite = time(NULL);
+    g_fakeip_last_rewrite = steer_mono_ms() / 1000;
 }
 
 /* Возврат адресов — ниже, после работы с наборами каналов (ей нужны dch_del и карта). */
@@ -455,9 +472,10 @@ static void fakeip_reclaim_try(time_t now);
  * таблица остаётся грязной, и срок придёт снова. */
 void fakeip_state_flush_async(void) {
     if (!g_fakeip_dirty) return;
-    if (fakeip_state_rewrite_async() != 0) return;
-    g_fakeip_dirty = 0;
-    g_fakeip_last_rewrite = time(NULL);
+    /* Даже при нехватке памяти следующая попытка по таймеру, без горячего цикла. */
+    g_fakeip_last_rewrite = steer_mono_ms() / 1000;
+    if (fakeip_state_rewrite_async() != 0) state_failed();
+    else g_fakeip_dirty = 0;
 }
 
 /* ПРЕДЕЛ ВЫДАЧИ НА КЛИЕНТА (аудит 2.1.0, D5).
@@ -968,8 +986,11 @@ void fakeip_pool_reset(void) {
 
 /* Номера записей сдвинулись — индекс строится заново (один проход по таблице). */
 static void fakeip_reindex(void) {
-    sindex_free(&g_fakeip_idx);
-    memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+    /* После удаления прежней ёмкости заведомо хватает. Не рискуем потерять
+     * индекс оставшихся имён при нехватке памяти на повторное выделение. */
+    if (g_fakeip_idx.cap)
+        memset(g_fakeip_idx.slot, 0, g_fakeip_idx.cap * sizeof(*g_fakeip_idx.slot));
+    g_fakeip_idx.n = 0;
     for (size_t k = 0; k < g_fakeip.n; k++)
         if (sindex_put(&g_fakeip_idx, &g_fakeip, fakeip_key, g_fakeip.entries[k].domain,
                        (uint32_t)k, 0) != 0)
@@ -1034,8 +1055,11 @@ void fakeip_entry_blocked(const char *domain, int v6) {
 
 size_t fakeip_reclaim(time_t now) {
     size_t bytes = FAKEIP_POOL_SIZE / 8;
-    uint8_t *live = calloc(1, bytes), *used = calloc(1, bytes);
-    if (!live || !used) {
+    /* До края пула возврат по квоте снимает старые записи, но НЕ строит
+     * список свободных: линейная выдача сразу сделала бы его устаревшим. */
+    int at_end = g_fakeip_next >= FAKEIP_POOL_SIZE - 1;
+    uint8_t *live = calloc(1, bytes), *used = at_end ? calloc(1, bytes) : NULL;
+    if (!live || (at_end && !used)) {
         free(live);
         free(used);
         return 0;
@@ -1057,7 +1081,7 @@ size_t fakeip_reclaim(time_t now) {
             free(e->domain);
             continue;
         }
-        if (in_pool) used[i >> 3] |= (uint8_t)(1u << (i & 7));
+        if (used && in_pool) used[i >> 3] |= (uint8_t)(1u << (i & 7));
         if (w != r) g_fakeip.entries[w] = *e;
         w++;
     }
@@ -1067,8 +1091,12 @@ size_t fakeip_reclaim(time_t now) {
         /* Случай редкий: пул кончается раз в много часов. */
         fakeip_reindex();
         fakeip_state_rewrite();
-        g_fakeip_dirty = 0;
-        g_fakeip_last_rewrite = now;
+        g_fakeip_last_rewrite = steer_mono_ms() / 1000;
+    }
+    if (!at_end) {
+        fakeip_pool_reset();
+        free(live);
+        return freed;
     }
     /* Свободные адреса — все, что не заняты (и дыры от прежних запусков: файл состояния уплотнял
      * пул не сам), по кругу от последней выдачи. Первый и последний адрес пула не выдаются. */

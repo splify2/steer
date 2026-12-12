@@ -14,6 +14,7 @@
  * tests/doh2up.sh. */
 #define _GNU_SOURCE
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include "doh2.h"
 #include "dupq.h"
@@ -23,13 +24,16 @@
 #include "reality.h"
 #include "unit.h"
 
+static size_t fail_size;
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (size * n == fail_size && fail_size) { fail_size = 0; return NULL; }
+    return __real_calloc(n, size);
+}
+
 #define CN(up, i) ((up)->c[i])
 #define RQ(k) (*req_ref(k))
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t now_ms(void) { return steer_mono_ms(); }
 
 /* ---- подмена TLS --------------------------------------------------------------------------- */
 
@@ -37,6 +41,7 @@ struct frec { uint8_t *d; size_t n; };
 static struct frec g_rq[1024];
 static int g_rh, g_rt;
 static size_t g_wrote;
+static int g_ipv6_host;
 
 static void rec_push(const uint8_t *d, size_t n) {
     g_rq[g_rt].d = malloc(n);
@@ -64,7 +69,10 @@ int tls13_read(struct tls13 *t, unsigned char *out, size_t cap, size_t *got) {
     return 0;
 }
 int tls13_has_record(const struct tls13 *t) { (void)t; return g_rh != g_rt; }
-int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) { (void)t; (void)data; g_wrote += n; return 0; }
+int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) { (void)t;
+    if (memmem(data, n, "[::1]:8443", 10)) g_ipv6_host = 1;
+    g_wrote += n;
+    return 0; }
 void tls13_free(struct tls13 *t) { (void)t; }
 /* Нужны только затем, чтобы dup_have_tls() был истинным; установки соединения стенд не ведёт. */
 int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *client_hello, size_t hello_n,
@@ -114,11 +122,11 @@ int dupq_stream_reset(struct dupq *q, int64_t sid, uint64_t app_err) { (void)q; 
 /* ---- проверки ----------------------------------------------------------------------------- */
 
 
-static int g_ans, g_fail;
+static int g_ans, g_fail, g_fail_id;
 static size_t g_last_n;
 static void on_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, size_t qn) {
     (void)ctx; (void)q; (void)qn;
-    if (ans) { g_ans++; g_last_n = n; } else g_fail++;
+    if (ans) { g_ans++; g_last_n = n; } else { g_fail++; g_fail_id = q[0] * 256 + q[1]; }
 }
 
 static int g_peer[256], g_peer_n;
@@ -154,6 +162,13 @@ static struct dconn *add_conn(struct dup *up, int st, int h2) {
         c->idx = up->c_n;
         up->c[up->c_n++] = c;
     }
+    if (st == CS_DIAL) {
+        /* Пока поток не закончил установку, соединение не владеет сокетом и TLS. */
+        c->up = up;
+        c->st = st;
+        c->fd = c->qfd = -1;
+        return c;
+    }
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv);
     g_peer[g_peer_n++] = sv[1];
@@ -175,6 +190,21 @@ static struct dconn *add_conn(struct dup *up, int st, int h2) {
     struct epoll_event e = { .events = st == CS_TCPCONN ? EPOLLOUT : EPOLLIN, .data.ptr = &c->tag };
     epoll_ctl(g_epfd, EPOLL_CTL_ADD, c->fd, &e);
     return c;
+}
+
+/* Установка в отдельном потоке переживает отмену. В настоящем цикле
+ * её результат освобождает dup_event, на стенде надо дочитать его самим. */
+static void cancel_dial(struct dup *up) {
+    struct dial *d = NULL;
+    for (int i = 0; i < up->c_n; i++)
+        if (CN(up, i)->dial) d = CN(up, i)->dial;
+    int fd = d ? d->rfd : -1;
+    dup_apply(NULL, 0);
+    struct epoll_event ev;
+    int ok = d && epoll_wait(g_epfd, &ev, 1, DUP_DIAL_MS + 1000) == 1 &&
+             ev.data.ptr == &d->tag && dup_event(ev.data.ptr, ev.events) &&
+             fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    check("отменённая установка: результат разобран и сокет закрыт", 1, ok);
 }
 
 /* Готовое соединение QUIC — каким его оставляет quic_after по завершении рукопожатия. */
@@ -274,6 +304,114 @@ static struct dreq *nth_req(struct dup *up, int n) {
 int main(void) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
+
+    /* В пуле origdst epoll передаёт int *, у нечётных мест на LP64 нет
+     * выравнивания struct dtag. Старое чтение метки ловит -fsanitize=alignment. */
+    _Alignas(struct dtag) int pool[] = { 8, 9 };
+    check("epoll: нечётное место пула origdst не относится к dup", 0, dup_event(&pool[1], EPOLLIN));
+
+    {
+        struct dup_cfg cfg = {0};
+        fail_size = sizeof(struct dup);
+        dup_apply(&cfg, 1);
+        check("апстрим: отказ памяти не публикует пустое место", 0, g_dups_n);
+        if (g_dups_n) g_dups_n = 0;  /* прежний код иначе падает в следующем dup_apply */
+        struct dup *up = mk_up("tls://127.0.0.1");
+        add_conn(up, CS_READY, 0);
+        fail_size = 8192;
+        check("апстрим: нет карты номеров — вопрос не принят", -1, dup_ask(0, g_qbuf, qn, on_done, NULL));
+        fail_size = 0;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        if (up->wid_used) {
+            memset(up->wid_used, 255, 8192);
+            check("апстрим: все номера заняты — вопрос не принят", -1, dup_ask(0, g_qbuf, qn, on_done, NULL));
+        }
+        fail_size = sizeof(struct dup *);
+        dup_apply(&cfg, 1);
+        check("апстрим: при отказе выделения таблицы прежний сервер не используется", 0, g_dups_n);
+        fail_size = 0;
+        mk_group();
+        struct dup_cfg group[3];
+        for (int i = 0; i < 3; i++) group[i] = g_dups[i]->cfg;
+        static unsigned members[] = {0, 1};
+        group[2].gm = members;
+        g_dups[2]->gp[0].step_ms = 5000;
+        dup_apply(group, 3);
+        check("группа прежняя — пауза сохраняется", 5000, g_dups[2]->gp[0].step_ms);
+        strcpy(group[0].u.url, "tls://127.0.0.3");
+        strcpy(group[0].u.host, "127.0.0.3");
+        dup_apply(group, 3);
+        check("группа: новый сервер не наследует паузу старого", 0, g_dups[2]->gp[0].step_ms);
+    }
+
+    for (int h2 = 0; h2 < 2; h2++) {
+        struct dup *up = mk_up("https://[::1]:8443/dns-query");
+        add_conn(up, CS_READY, h2);
+        g_ipv6_host = 0;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        check(h2 ? "h2: IPv6 в :authority" : "DoH: IPv6 в Host", 1, g_ipv6_host);
+    }
+    {
+        struct dup *up = mk_up("https://127.0.0.1/dns-query");
+        struct dconn *c = add_conn(up, CS_READY, 1);
+        c->h2_maxs = 1;
+        up->next_id = 123;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        struct dreq *first = nth_req(up, 0), *second = nth_req(up, 1);
+        check("h2: второй вопрос ждёт потока", -1, second->ci);
+        c->qrx_ms = now_ms() + 1;
+        first->deadline = now_ms() - 1;
+        req_rekey(first);
+        dup_tick();
+        check("h2: отказ вернул номер клиента", 0, g_fail_id);
+        check("h2: поток освободился по таймеру, второй вопрос отправлен", 0, second->ci);
+    }
+    for (int bad = 0; bad < 4; bad++) {
+        struct dup *up = mk_up("https://127.0.0.1/dns-query");
+        struct dconn *c = add_conn(up, CS_READY, 0);
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        size_t len = bad ? qn : 65536;
+        uint8_t *a = mk_answer(nth_req(up, 0), len);
+        char hd[160];
+        int hn = bad ? snprintf(hd, sizeof(hd),
+                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", len)
+                     : snprintf(hd, sizeof(hd), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", len);
+        rec_push((uint8_t *)hd, (size_t)hn);
+        for (size_t i = 0; i < len; i += 8192) rec_push(a + i, len - i > 8192 ? 8192 : len - i);
+        const char *end = bad == 1 ? "\r\nx\r\n\r\n" : bad == 2 ? "xx0\r\n\r\n" : "\r\n0\r\nT:";
+        if (bad) rec_push((const uint8_t *)end, strlen(end));
+        dup_event(&c->tag, EPOLLIN);
+        check("DoH: длинное или незаконченное тело не принимается", 0, g_ans);
+        if (bad == 3) {
+            rec_push((const uint8_t *)" v\r\n\r\n", 6);
+            dup_event(&c->tag, EPOLLIN);
+            check("DoH: после конца завершающих полей ответ принят", 1, g_ans);
+        }
+        free(a);
+    }
+
+    {
+        struct dpause pause = {0};
+        int64_t start = (int64_t)INT32_MAX - 100;
+        dpause_fail(&pause, start);
+        check("пауза пересекает границу знаковых 32 бит", 1,
+              pause.until_ms == start + 5000 && dpause_on(&pause, start + 200));
+        int64_t edge = INT64_MAX - 100;
+        dpause_fail(&pause, edge);
+        check("срок паузы не меняет знак при переполнении", 1, pause.until_ms == INT64_MAX);
+    }
+    {
+        struct dup *up = mk_up("tls://127.0.0.1");
+        add_conn(up, CS_READY, 0);
+        struct dconn *extra = add_conn(up, CS_READY, 0);
+        extra->last_ms = now_ms() - 20000;
+        int wait = dup_wait_ms();
+        check("DoT: сон ограничен сроком простоя лишнего соединения", 1, wait > 9000 && wait <= 10001);
+        extra->last_ms -= 11000;
+        dup_tick();
+        check("DoT: лишнее соединение закрыто", CS_FREE, extra->st);
+    }
 
     /* 1. Больше 64 записей TLS, уже прочитанных у сокета. Слой TLS читает сокет порциями до 16 КиБ, и
      *    в одну порцию помещается сотня коротких ответов DoT — каждый своей записью. Цикл чтения
@@ -489,6 +627,7 @@ int main(void) {
         check("  срок вышел: молчавшее соединение закрыто", 1, c->qc == NULL);
         check("  вопрос не отказан, а ждёт нового соединения (одна попытка)", 1,
               g_fail == 0 && r->used && r->tries == 1);
+        cancel_dial(up);
     }
 
     /* 10. DoQ без вопросов: PING и его повторы остались без ответа — соединение закрывается сразу, не
@@ -533,7 +672,7 @@ int main(void) {
 
         mk_group();
         a = add_conn(g_dups[0], CS_DIAL, 0);      /* первый сервер ещё соединяется */
-        a->tls = NULL;
+        check("устанавливаемое соединение ещё не владеет сокетом и TLS", 1, a->fd < 0 && !a->tls);
         b = add_conn(g_dups[1], CS_READY, 0);
         dup_ask(2, g_qbuf, qn, on_done, NULL);
         check("группа: первый сервер без готового соединения — вопрос ждёт его", 0, b->busy);
@@ -636,6 +775,7 @@ int main(void) {
         dup_event(&c0->tag, EPOLLIN | EPOLLERR);
         check("DoT: обрыв под вопросом, другого соединения нет — заводится новое", 1, up->dialing);
         check("  вопрос ждёт его, а не отказан", 1, g_fail == 0 && nth_req(up, 0) && nth_req(up, 0)->ci == -1);
+        cancel_dial(up);
     }
 
     /* 16. Соединение TCP, за которым следит ядро: на готовом соединении стоят TCP_USER_TIMEOUT
@@ -676,5 +816,6 @@ int main(void) {
 
     dup_apply(NULL, 0);
     for (int i = 0; i < g_peer_n; i++) close(g_peer[i]);
+    close(g_epfd);
     return unit_done("dupconnmatch");
 }

@@ -417,9 +417,14 @@ static void dch_name(const struct spec *sp, char *dst, size_t n, const struct sp
  * компилятора, поэтому имена наборов и то, какие клаузы в какой набор, совпадают без сговора.
  * Доменная «единица» — это обычный канал или часть такого канала; имя её набора считается так
  * же, как его считает build_groups для группы этой части. */
-static struct srs_plan *g_plans;       /* по правилу спеки; растёт (dch_build) */
-static int *g_plan_ok;
+/* Сама раскладка (больше килобайта) нужна лишь правилу с .srs и только
+ * на время сборки. NULL означает, что части для этого правила нет. */
+static struct srs_plan **g_plans;
 static size_t g_plan_cap;
+
+static struct srs_plan *rule_plan(size_t i) {
+    return i < g_plan_cap ? g_plans[i] : NULL;
+}
 
 static void unit_name(const struct spec *sp, const struct spec_rule *c, const struct srs_part *p,
                       int realip, char *dst, size_t n) {
@@ -547,9 +552,10 @@ static int dch_join_domain_group(const struct spec *sp, const struct spec_rule *
             const struct spec_list *dl = rule_list(sp, d);
             if ((pass == 0) != (d->dev_scope != 0)) continue;
             if (d->disabled) continue;
-            size_t np = dl->srs_n ? (g_plan_ok[j] ? g_plans[j].n : 0) : 1;
+            const struct srs_plan *plan = rule_plan(j);
+            size_t np = dl->srs_n ? (plan ? plan->n : 0) : 1;
             for (size_t k = 0; k < np; k++) {
-                const struct srs_part *dp = dl->srs_n ? &g_plans[j].p[k] : NULL;
+                const struct srs_part *dp = dl->srs_n ? &plan->p[k] : NULL;
                 if (dp ? !dp->has_dom : !dl->domains_n) continue;
                 char want[64], mine[64];
                 unit_name(sp, d, dp, d->realip, want, sizeof(want));
@@ -630,9 +636,10 @@ static void dch_src(struct dchan *d, const char *src) {
 static void dch_add_srs_channel(const struct spec *sp, size_t ci) {
     const struct spec_rule *c = &sp->rule[ci];
     const struct spec_list *l = rule_list(sp, c);
-    if (!g_plan_ok[ci]) return;
-    for (size_t pi = 0; pi < g_plans[ci].n; pi++) {
-        const struct srs_part *p = &g_plans[ci].p[pi];
+    const struct srs_plan *plan = rule_plan(ci);
+    if (!plan) return;
+    for (size_t pi = 0; pi < plan->n; pi++) {
+        const struct srs_part *p = &plan->p[pi];
         char set[64];
         int realip = c->realip;
         int up = rule_up(sp, c);
@@ -769,24 +776,20 @@ void dch_build(const struct spec *sp) {
     for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);     /* только массив: строки взаймы */
     g_dch_n = 0;
     strs_free();
-    /* Раскладки наборов .srs — по правилу спеки; массивы растут вместе с ней. */
-    if (sp->rule_n > g_plan_cap) {
-        struct srs_plan *np = realloc(g_plans, sp->rule_n * sizeof(*np));
-        int *nok = realloc(g_plan_ok, sp->rule_n * sizeof(int));
-        if (np) g_plans = np;
-        if (nok) g_plan_ok = nok;
-        if (np && nok) {
-            memset(g_plans + g_plan_cap, 0, (sp->rule_n - g_plan_cap) * sizeof(*np));
-            memset(g_plan_ok + g_plan_cap, 0, (sp->rule_n - g_plan_cap) * sizeof(int));
+    for (size_t i = 0; i < sp->rule_n; i++) {
+        if (!rule_list(sp, &sp->rule[i])->srs_n || sp->rule[i].disabled) continue;
+        if (sp->rule_n > g_plan_cap) {
+            struct srs_plan **np = realloc(g_plans, sp->rule_n * sizeof(*np));
+            if (!np) break;
+            memset(np + g_plan_cap, 0, (sp->rule_n - g_plan_cap) * sizeof(*np));
+            g_plans = np;
             g_plan_cap = sp->rule_n;
         }
-    }
-    for (size_t i = 0; i < sp->rule_n && i < g_plan_cap; i++) {
-        if (g_plan_ok[i]) srs_plan_free(&g_plans[i]);
-        g_plan_ok[i] = 0;
-        if (!rule_list(sp, &sp->rule[i])->srs_n || sp->rule[i].disabled) continue;
+        struct srs_plan *plan = malloc(sizeof(*plan));
+        if (!plan) continue;
         struct err e = {0};
-        g_plan_ok[i] = srs_plan_rule(sp, &sp->rule[i], -1, &g_plans[i], &e) == 0;
+        if (srs_plan_rule(sp, &sp->rule[i], -1, plan, &e) == 0) g_plans[i] = plan;
+        else free(plan);
     }
     /* Части групп — той же функцией, что у компилятора. Без памяти — все нули, то есть прежнее
      * слияние: имена тогда разойдутся с компилятором лишь у правил, которым часть нужна. */
@@ -880,6 +883,12 @@ void dch_build(const struct spec *sp) {
          * категорий издателя (список «Хостинги и CDN» лежит в адресных и целиком состоит
          * из имён), и раньше они пропадали с предупреждением. */
         for (size_t f = 0; f < l->prefixes_n; f++) dch_src(&g_dch[k], l->prefixes_files[f]);
+    }
+    for (size_t i = 0; i < sp->rule_n && i < g_plan_cap; i++) {
+        if (!g_plans[i]) continue;
+        srs_plan_free(g_plans[i]);
+        free(g_plans[i]);
+        g_plans[i] = NULL;
     }
     dch_up_finalize(sp);
 }
