@@ -95,7 +95,8 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
     if (status / 100 != 2)
         body = "secret-response-must-not-leak";
     d->status = res->status = status;
-    snprintf(d->retry_after, sizeof d->retry_after, "%s", env("RETRY"));
+    snprintf(d->retry_after, sizeof d->retry_after, "%s",
+             relay && *env("RELAY_RETRY") ? env("RELAY_RETRY") : env("RETRY"));
     res->body = strdup(body);
     res->body_n = strlen(body);
     return 0;

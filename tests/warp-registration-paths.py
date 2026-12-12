@@ -50,14 +50,32 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines[-2:] == [f'proof recheck {api} keygen=1', 'ok']
     assert journal[-1] == logs(('recheck', api, 'ok'))[0] and len(journal) == len(posts(lines))
 
+# После 429 сохраняем общий запрет даже при успехе реле в том же цикле.
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
-    lines, journal = run(d, SCRIPT='200,200,429', REJECT='all', RETRY='900', SLOT='cf.1')
-    assert posts(lines) == [f'via direct {p}' for p in paths[:2]], lines
+    lines, journal = run(d, SCRIPT='429,200,200', RETRY='900')
+    assert posts(lines) == [f'via direct {paths[0]}', f'via direct {edge}'], lines
+    assert lines[-2:] == [f'proof direct {relay} keygen=1', 'ok'], lines
+    assert journal == logs(('напрямую', api, 'HTTP 429'), ('напрямую', relay, 'ok'))
+    (d/'one').rename(d/'saved')
+    assert run(d, 900)[0] == ['rate_limited']
+    assert run(d, 901)[0][-1] == 'ok'
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, journal = run(d, SCRIPT='200,200,429,429', REJECT='all', RETRY='900', RELAY_RETRY='120')
+    assert posts(lines) == [f'via direct {p}' for p in paths[:2] + [edge]], lines
     assert lines[-1].startswith('rate_limited: ')
-    assert journal == logs(('напрямую', api, 'ключ не принят'), ('напрямую', api, 'HTTP 429')), journal
+    assert journal == logs(('напрямую', api, 'ключ не принят'), ('напрямую', api, 'HTTP 429'),
+                           ('напрямую', relay, 'HTTP 429')), journal
     assert not (d/'one').exists() and not (d/'one.pending').exists()
     assert run(d, 900)[0] == ['rate_limited']
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, SCRIPT='429,-1,200,200')
+    assert posts(lines) == [f'via direct {paths[0]}', f'via direct {edge}', f'via finka {edge}'], lines
+    assert lines[-2:] == [f'proof finka {relay} keygen=1', 'ok']
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)

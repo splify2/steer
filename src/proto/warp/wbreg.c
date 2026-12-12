@@ -9,7 +9,7 @@
  *
  * POST выдаётся только по долговечной квитанции роутера. В одном цикле адреса перебираются с тем же
  * ключом; после сбоя известная регистрация продолжается с записанного шага, а потерянный
- * POST без сохранённого ответа не повторяется. 429 останавливает весь цикл. См. docs/warp-owner.md. */
+ * POST без сохранённого ответа не повторяется. После 429 на POST API остаётся реле в этом цикле. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -119,6 +119,7 @@ struct cycle {
     const char *attempt_host;
     int status;
     int unknown;
+    int relay_only;
     const char *last_host;
     char attempts[192];
 };
@@ -151,7 +152,7 @@ static void report_attempt(struct cycle *x, const char *outcome) {
     x->attempt_host = NULL;
 }
 
-enum delivery { STOP = -1, ANSWER, UNSENT, NO_REPLY };
+enum delivery { STOP = -1, ANSWER, UNSENT, NO_REPLY, THROTTLED };
 
 /* Only fixed host/method names, HTTP codes and local labels go into diagnostics. */
 static void note(struct cycle *x, const struct wb_req *q, int status, const char *outcome) {
@@ -181,16 +182,22 @@ static enum delivery exchange(struct cycle *x, const struct wb_req *q, struct wb
     int rc = x->net ? wb_reg_https(&bounded, x->net, res, discard, sizeof discard, &d)
                     : wb_https_tracked(&bounded, x->route, res, discard, sizeof discard, &d);
     x->status = d.status ? d.status : !rc ? res->status : 0;
-    if (d.status == 429 || !rc)
-        note(x, q, d.status == 429 ? 429 : res->status, NULL);
+    if (x->status == 429 || !rc)
+        note(x, q, x->status, NULL);
     else
         note(x, q, 0, d.sent ? "нет ответа" : "нет связи");
-    if (d.status == 429) {
+    if (x->status == 429) {
         struct wb_clock c;
         int bad = wb_clock_read(&c) || wb_budget_429(&x->budget, &c, d.retry_after, time(NULL));
         snprintf(why, wn, "%s", bad ? "io_error" : "rate_limited");
         if (!rc)
             wb_resp_free(res);
+        /* Квитанция и пауза уже записаны. Для PATCH устройство известно,
+         * новую регистрацию вместо продолжения не начинаем. */
+        if (!bad && !strcmp(q->method, "POST") && !strcmp(q->host, REG_HOSTS[0].host)) {
+            x->relay_only = 1;
+            return THROTTLED;
+        }
         return STOP;
     }
     if (rc) {
@@ -311,6 +318,10 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, in
         return -1;
     }
     for (size_t i = start; i < REG_COUNT;) {
+        if (x->relay_only && !strcmp(REG_HOSTS[i].host, REG_HOSTS[0].host)) {
+            i = next_host(i);
+            continue;
+        }
         struct wb_req q = {.host = REG_HOSTS[i].host,
                            .method = "POST",
                            .path = REG_HOSTS[i].path,
@@ -886,7 +897,7 @@ reject:
         if (wb_reg_save(pending, r)) goto io_error;
     } else if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) goto io_error;
     keep = 0;
-    if (!create_new || external_tried) goto failed;
+    if (!create_new || external_tried || x.relay_only) goto failed;
     create_new = fresh = 1;
     start = i + 1;
     if (start < REG_COUNT) goto next;
@@ -896,7 +907,7 @@ advance:
         start = 0;
         goto next;
     }
-    if (external && !x.unknown) {
+    if (external && !x.unknown && !x.relay_only) {
         if (plan) {
             for (pi = 0; pi < plan->n && strcmp(plan->paths[pi].name, "direct"); pi++) {}
             if (pi == plan->n) goto failed;
@@ -921,7 +932,7 @@ advance:
     }
 failed:
     if (!keep && !x.unknown && create_new && unlink(pending) && errno != ENOENT) goto io_error;
-    snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" :
+    snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" : x.relay_only ? "rate_limited" :
                             rejected ? "key_not_accepted" : "registration_failed");
     goto end;
 io_error:
@@ -929,7 +940,8 @@ io_error:
     goto end;
 publish:
     r->uncertain[0] = 0;
-    if (wb_reg_save(pending, r) || rename(pending, path) || sync_parent(path) || wb_budget_success(&x.budget)) {
+    if (wb_reg_save(pending, r) || rename(pending, path) || sync_parent(path) ||
+        (!x.relay_only && wb_budget_success(&x.budget))) {
         snprintf(why, wn, "io_error");
         goto end;
     }

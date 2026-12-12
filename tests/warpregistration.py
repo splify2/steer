@@ -54,7 +54,8 @@ for step in ('POST', 'enable', 'enroll'):
     with router() as tmp:
         d = Path(tmp)
         seen = call(d, 1, mq=1, FAIL=step, HTTP='429', RETRY='900', EXTERNAL='yes')
-        assert seen[:-1] == ['POST', 'enable', 'enroll'][:1 + ('POST','enable','enroll').index(step)], seen
+        expected = ['POST', 'POST'] if step == 'POST' else ['POST', 'enable', 'enroll'][:1 + ('POST','enable','enroll').index(step)]
+        assert seen[:-1] == expected, seen
         assert seen[-1].startswith('rate_limited: ') and '429' in seen[-1], seen
         assert call(d, 900, 'other') == ['rate_limited']
         again = call(d, 901, mq=1)
@@ -72,7 +73,8 @@ with router() as tmp:
 with router() as tmp:
     d = Path(tmp)
     for i, t in enumerate([1, 301, 1201, 4801, 26401]):
-        assert call(d, t, FAIL='POST', HTTP='429') == ['POST','rate_limited: api.cloudflareclient.com: 429']
+        assert call(d, t, SCRIPT='429,-1') == ['POST', 'POST',
+            'rate_limited: api.cloudflareclient.com: 429; edge-client-api.vercel.app: нет связи']
         delay = [300,900,3600,21600,21600][i]
         assert call(d, t+delay-1) == ['rate_limited']
 
