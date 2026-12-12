@@ -62,6 +62,7 @@ LIBS2P_NET_1 {
     s2p_sc_aes_block;
     s2p_sc_blake3_derive_key;
     s2p_sc_blake3_hash;
+    s2p_sc_ed25519_verify;
     s2p_sc_hash;
     s2p_sc_hash_final;
     s2p_sc_hash_free;
@@ -71,6 +72,10 @@ LIBS2P_NET_1 {
     s2p_sc_hkdf_expand;
     s2p_sc_hkdf_extract;
     s2p_sc_hmac;
+    s2p_sc_mlkem768_decaps;
+    s2p_sc_mlkem768_ek_check;
+    s2p_sc_mlkem768_encaps;
+    s2p_sc_mlkem768_keygen;
     s2p_sc_p256_keygen;
     s2p_sc_p256_public;
     s2p_sc_p256_sign;

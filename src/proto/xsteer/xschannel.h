@@ -1,0 +1,20 @@
+#ifndef STEER_XSCHANNEL_H
+#define STEER_XSCHANNEL_H
+#include "xsprovider.h"
+#include "xsepoch.h"
+
+struct xs_session {
+    struct xs_stream stream;
+    struct tls13_keys tx, rx;
+    struct xs_epoch et, er;
+    struct xs_channel channel;
+    int peer, conn_id, mtu;
+    uint8_t key[32], service;
+    uint64_t stamp;
+};
+int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
+                     const struct xs_secrets *sec, int server, uint16_t mask, uint8_t mode);
+void xs_session_stop(struct xs_session *s);
+int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n);
+int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p, size_t *n);
+#endif

@@ -40,6 +40,7 @@
 #include "xslink.h"
 #include "xsepoch.h"
 #include "xshake.h"
+#include "xsprovider.h"
 #include "xsroute.h"
 #include "xsstream.h"
 #include "tun.h"
@@ -201,6 +202,7 @@ struct spoke {
      * на роутере с 128 МБ четыре таких буфера это уже заметно. */
     int stream, stream_port;
     struct xs_stream *st;
+    struct xs_channel channel;
     /* Ратчет эпох: по одному на направление. Включается только в потоке — почему, сказано в
      * шапке xsepoch.h (в поддельном TCP смещение выбирает отправитель сегмента). */
     struct xs_epoch ep_tx, ep_rx;
@@ -309,6 +311,9 @@ static void state_write(struct spoke *s) {
             tp, tb2, rp, rb, dr);
     /* Причина последнего обрыва — только если он был. Пустая строка вместо отсутствия поля
      * читалась бы как «обрыв был, причина неизвестна», а это другое утверждение. */
+    if (s->conf->trust.enabled)
+        fprintf(f, ",\"protocol\":2,\"service\":\"xtun\",\"hub_role\":%u,\"valid_until\":%llu",
+                s->channel.peer.role, (unsigned long long)s->channel.until);
     if (last_down) fprintf(f, ",\"last_down\":\"%s\"", last_down);
     fprintf(f, "}");
     fclose(f);
@@ -911,6 +916,7 @@ static int worker_give_up(struct spoke *s) {
 /* Установка: одно устройство, одно правило nft — и N воркеров. Привязку таблицы выхода к
  * устройству делает демон по первому up (xs_emit_up). */
 static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, int managed) {
+    if (s->conf->trust.enabled) s->stream = 1;
     if (!s->hub_port) {
         /* Режим netifd: подготовка проще, но те же три величины обязаны быть посчитаны. */
         memcpy(s->hub_pub, s->conf->peer[0].pub, 32);
@@ -1266,6 +1272,11 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     size_t fn = 0;
     rc = xs_hs_client_confirm(&hs, &s->tx, s->txb, sizeof(s->txb), &fn);
     if (rc == 0 && xs_stream_write_raw(s->st, s->txb, fn) != 0) rc = -1;
+    if (!rc && s->conf->trust.enabled) {
+        s->channel = (struct xs_channel){ .mask = XS_TUN };
+        rc = xs_upgrade(s->st, &hs, &s->conf->trust, &s->channel, &s->tx, &s->rx);
+        if (rc) fprintf(stderr, LOG_W "отказ xsteer 2 при проверке цепочки, прав или ключей\n");
+    }
     int peer_mtu = hs.peer.mtu;
     /* Корни эпох забираются ДО xs_hs_wipe: он затирает состояние рукопожатия целиком, и
      * первая версия этой правки читала уже занулённые байты — ратчет пошёл бы от нуля у обеих
@@ -1318,6 +1329,12 @@ static int stream_handshake(struct spoke *s, const char *dev) {
 static int stream_record(struct spoke *s, uint8_t *rec, size_t pn) {
     /* Пока не ушёл хвост, смещение следующей записи занимать нельзя. */
     if (xs_stream_busy(s->st)) return -2;
+    if (s->conf->trust.enabled) {
+        if ((uint64_t)time(NULL) >= s->channel.until) return -1;
+        rec -= XS_CHANNEL_HDR;
+        xs_frame_put(rec + XS_REC_HDR, 1, 1, 0);
+        pn += XS_CHANNEL_HDR;
+    }
     uint64_t off = xs_stream_tx_next(s->st);
     if (xs_rec_build(rec, pn + XS_TAG) != 0) return -1;
     if (xs_epoch_seal(&s->ep_tx, &s->tx, off, rec, XS_REC_HDR, rec + XS_REC_HDR, pn,
@@ -1410,7 +1427,7 @@ static void *stream_main(struct spoke *s) {
             /* Пачка всегда полного размера: разрезанных записей в потоке не бывает, поэтому
              * обратной связи по сборке (и схлопывания пачки) здесь нет вовсе. */
             while (frames < XS_BATCH_FRAMES_MAX) {
-                if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG > XS_MAX_RECORD) break;
+                if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
                 ssize_t r = tun_read_packet(&s->tun, pay + off + 2, (size_t)s->mtu);
                 if (r <= 0) break;
                 xs_mss_clamp(pay + off + 2, (size_t)r, s->mtu);
@@ -1485,6 +1502,14 @@ static void *stream_main(struct spoke *s) {
                 }
                 s->stream_rx = now;
                 size_t pn = bn - XS_TAG;
+                if (s->conf->trust.enabled) {
+                    if ((uint64_t)time(NULL) >= s->channel.until || xs_frame_read(ct, pn, 1, 1, 0)) {
+                        stream_down(s);
+                        break;
+                    }
+                    ct += XS_CHANNEL_HDR;
+                    pn -= XS_CHANNEL_HDR;
+                }
                 struct spoke_fctx fc = { s, dev, now };
                 if (pn && ct[0] == XS_CTL_BATCH) {
                     if (xs_batch_iter(ct, pn, spoke_frame_cb, &fc) != 0) s->dropped++;
@@ -1686,7 +1711,7 @@ static void *worker_main(void *arg) {
             while (frames < max) {
                 /* Проверка ДО чтения: прочитанный кадр девать некуда, если он не влезет, а
                  * откладывать его до следующего круга значило бы менять порядок пакетов. */
-                if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG > XS_MAX_RECORD) break;
+                if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
                 ssize_t r = tun_read_packet(&s->tun, pay + off + 2, (size_t)s->mtu);
                 if (r <= 0) break;
                 /* Подрезка MSS в ОБОИХ направлениях, и это не перестраховка: сюда приходят SYN от
