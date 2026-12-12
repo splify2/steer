@@ -76,6 +76,7 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
     if (relay && !strcmp(op, "POST"))
         body = "{\"id\":\"relay-id\",\"token\":\"relay-token\",\"config\":{\"peers\":[{\"public_key\":\"bb\"}],"
                "\"interface\":{\"addresses\":{\"v4\":\"10.0.0.3\"}}}}";
+    if (!strcmp(op, "POST") && *env("POST_BODY")) body = env("POST_BODY");
     int status = 200;
     static const char *script;
     if (!script)

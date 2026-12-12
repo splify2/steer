@@ -11,6 +11,7 @@
  * ключом; после сбоя известная регистрация продолжается с записанного шага, а потерянный
  * POST без сохранённого ответа не повторяется. 429 останавливает весь цикл. См. docs/warp-owner.md. */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,11 +95,14 @@ static int reg_fields(const char *doc, struct wb_reg *r) {
     if (wb_json_get(doc, "result.id", tmp, sizeof(tmp)) != 0)
         pfx[0] = '\0';
     char path[96];
-#define F(field, dst) (snprintf(path, sizeof(path), "%s" field, pfx), wb_json_get(doc, path, dst, sizeof(dst)))
+    unsigned char addr[16];
+#define F(field, dst) (snprintf(path, sizeof(path), "%s" field, pfx), wb_json_string(doc, path, dst, sizeof(dst)))
     if (F("id", r->id) || F("token", r->token) || F("config.peers.0.public_key", r->peer_pub) ||
-        F("config.interface.addresses.v4", r->v4))
+        F("config.interface.addresses.v4", r->v4) || !*r->id || !*r->token || !*r->peer_pub ||
+        inet_pton(AF_INET, r->v4, addr) != 1)
         return -1;
-    F("config.interface.addresses.v6", r->v6);
+    if (!F("config.interface.addresses.v6", r->v6) && *r->v6 && inet_pton(AF_INET6, r->v6, addr) != 1)
+        return -1;
     F("config.client_id", r->client_id);
 #undef F
     return 0;

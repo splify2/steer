@@ -237,4 +237,19 @@ for failure in (dict(LATE_PROOF='1'), dict(REJECT='all')):
             assert not (d/'one.pending').exists() and 'mq_priv=\n' in (d/'one').read_text()
 assert not errors, errors
 
+# Успех HTTP с неполным ответом не даёт права включать устройство или повторять POST.
+invalid = []
+for key, value in (('id', 'null'), ('id', '""'), ('v4', 'null'), ('v4', '"не адрес"'), ('public_key', 'null')):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        response = ('{"id":"device","token":"secret-fixture","config":{"peers":[{"public_key":"aa"}],'
+                    '"interface":{"addresses":{"v4":"10.0.0.3"}}}}')
+        old = dict(id='"device"', v4='"10.0.0.3"', public_key='"aa"')[key]
+        lines, _ = run(d, POST_BODY=response.replace(old, value))
+        if len(lines) != 2 or not lines[-1].startswith('register_outcome_unknown'):
+            invalid.append((key, value, lines))
+        else:
+            assert run(d, 121)[0] == ['register_outcome_unknown']
+assert not invalid, invalid
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

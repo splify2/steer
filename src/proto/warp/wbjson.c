@@ -144,7 +144,7 @@ static int arr_idx(struct js *j, unsigned long idx, struct err *e) {
     }
 }
 
-int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
+static int get_value(const char *doc, const char *path, char *out, size_t n, int string_only) {
     if (!doc || !n) return -1;
     struct js j = { doc };
     struct err e;
@@ -165,12 +165,20 @@ int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
         out[0] = 0; /* необязательное поле не должно оставить обрывок адреса или города */
         return -1;
     }
-    if (*j.p == '{' || *j.p == '[' || !*j.p) return -1;
+    if (string_only || *j.p == '{' || *j.p == '[' || !*j.p) return -1;
     size_t vl = strcspn(j.p, ",}] \t\r\n");
     if (!vl || vl >= n) return -1;
     memcpy(out, j.p, vl);
     out[vl] = '\0';
     return 0;
+}
+
+int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
+    return get_value(doc, path, out, n, 0);
+}
+
+int wb_json_string(const char *doc, const char *path, char *out, size_t n) {
+    return get_value(doc, path, out, n, 1);
 }
 
 /* Разобрать ответ целиком: статус, заголовки, тело (Content-Length, chunked или до закрытия). Тело
