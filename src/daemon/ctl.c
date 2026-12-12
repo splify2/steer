@@ -1212,6 +1212,16 @@ static void job_timer(struct loop *l, struct loop_timer *t, void *arg) {
     job_check(c);
 }
 
+/* Без регистрации выхода навсегда останется занятой очередь команд или
+ * фоновое обновление. Ребёнок ещё мог не успеть создать свою группу. */
+static int ctl_track_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    if (loop_child(l, pid, cb, arg) == 0) return 0;
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return -1;
+}
+
 /* Запустить движок с argv: вывод копится в job.out/job.err (с пределами outmax/errmax), по
  * выходу — done(c, код) (убитый сигналом — 128 + номер, как в shell). -1 — запустить не
  * удалось (done не будет). */
@@ -1235,7 +1245,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     /* Ход перебора узлов vless из памяти супервизора (--supervise) — ребёнку в окружение: клиенты
      * с трубой событий файлов probe-* не пишут, а подкоманды спрашивают probe_read. Запись
      * потерянного узла несёт причину (закодированной — до пятисот байт на выход), отсюда запас. */
-    char *pmem = supd_probe_env(s->d.sup);      /* без предела: строка в куче по числу выходов */
+    char *pmem = argv ? supd_probe_env(s->d.sup) : NULL;  /* без exec доступен сам супервизор */
     if (pipe2(po, O_CLOEXEC) != 0) { free(pmem); return -1; }
     if (pipe2(pe, O_CLOEXEC) != 0) { close(po[0]); close(po[1]); free(pmem); return -1; }
     const struct plugin_cmd *pc = c->q.cmd == &c->pcmd ? plugin_cmd_find(c->q.cmd->name) : NULL;
@@ -1259,13 +1269,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
         loop_fd_add(s->l, pe[0], EPOLLIN, job_pipe, c) != 0) goto fail;
     if (!argv) fflush(stdout);
     pid_t pid = fork();
-    if (pid > 0 && loop_child(s->l, pid, job_child, c) != 0) {
-        /* Без SIGCHLD не освободится очередь изменяющих команд. */
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        goto fail;
-    }
+    if (pid > 0 && ctl_track_child(s->l, pid, job_child, c) != 0) goto fail;
     if (pid < 0) goto fail;
     if (pid == 0) {
         /* Своя группа процессов: по сроку убивается и то, что команда успела запустить
@@ -2971,7 +2975,10 @@ static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
     (void)t;
     if (g_plugauto_pid) return;
     pid_t pid = fork();
-    if (pid < 0) { loop_timer_set(g_plugauto_tm, 600000L); return; }
+    if (pid < 0 || (pid > 0 && ctl_track_child(l, pid, plugauto_exit, s) != 0)) {
+        loop_timer_set(g_plugauto_tm, 600000L);
+        return;
+    }
     if (pid == 0) {
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDWR);
@@ -2982,7 +2989,6 @@ static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
         _exit(127);
     }
     g_plugauto_pid = pid;
-    loop_child(l, pid, plugauto_exit, s);
 }
 
 static void plugauto_start(struct ctl_srv *s) {
@@ -4258,6 +4264,21 @@ int ctl_client_main(int argc, char **argv) {
 }
 
 #ifdef STEER_WATCH_FIXTURE
+int ctl_fixture_auto(struct loop *l) {
+    struct ctl_srv s = {.l = l};
+    strcpy(s.cf.exe, "/bin/true");
+    g_plugauto_tm = loop_timer_new(l, plugauto_fire, &s);
+    plugauto_fire(l, g_plugauto_tm, &s);
+    int busy = g_plugauto_pid != 0;
+    if (busy) {
+        while (waitpid(g_plugauto_pid, NULL, 0) < 0 && errno == EINTR) {}
+        g_plugauto_pid = 0;
+    }
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
+    return busy;
+}
+
 void ctl_fixture_status(struct spec *sp) {
     struct spec view = {0};
     struct ctl_srv s = { .d = { .have = 1, .sp = sp, .view = &view } };

@@ -40,6 +40,7 @@ static void reset(int on, int hold, int running) {
 
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
 int ctl_fixture_commit(struct loop *, struct watchd *, struct recon_plan *);
+int ctl_fixture_auto(struct loop *);
 void ctl_fixture_status(struct spec *);
 struct fo_run **watchd_fixture_pass(struct watchd *);
 void fo_fixture_down(struct fo_run *);
@@ -117,6 +118,14 @@ static void commit_faults(void) {
         loop_free(l);
     }
     recon_plan_free(&p);
+    struct loop *l = loop_new();
+    if (!l) abort();
+    delay = -1;
+    fail_reg = 1;
+    check("после отказа надзора фоновое обновление не занято навсегда", 0, ctl_fixture_auto(l));
+    check("после отказа надзора назначен повтор обновления", 600000, delay);
+    fail_reg = 0;
+    loop_free(l);
 }
 
 
