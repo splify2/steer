@@ -35,11 +35,10 @@
 #include "quic.h"
 
 #define S2P_NET_ABI_MAJOR 1
-/* С 1.8 sl_link_parse/sl_set_name ограничивают декодированное имя, не его запись %XX.
- * Помощник не должен молча принять библиотеку со старым поведением при прямом запуске. */
-#define S2P_NET_ABI_MINOR 8
+/* С 1.9 отпечаток различает порядок байт. Новый помощник требует эту сверку и при прямом запуске. */
+#define S2P_NET_ABI_MINOR 9
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.9.10"
+#define S2P_NET_VERSION "1.10.0"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */
@@ -56,7 +55,9 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, sizeof(void *));
     S2P_FP_MIX(h, sizeof(long));
     S2P_FP_MIX(h, sizeof(time_t));
-    S2P_FP_MIX(h, (uint16_t)0x0102 == *(const uint8_t *)&(const uint16_t){0x0102} ? 1 : 2);
+    /* Байты числа 0x0102 в порядке хранения. Обе метки отличны от прежней константы 2,
+     * чтобы проба отвергала старые программы и на mips, и на mipsel. */
+    S2P_FP_MIX(h, __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ ? 0x0201u : 0x0102u);
     S2P_FP_MIX(h, sizeof(struct tun_out));
     S2P_FP_MIX(h, sizeof(struct platform_ops));
     S2P_FP_MIX(h, sizeof(struct profile));

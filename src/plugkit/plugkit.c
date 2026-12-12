@@ -3,6 +3,8 @@
 #include "plugkit.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -145,7 +147,10 @@ int pk_key_ints(const struct pk_out *o, const char *key, int **out, size_t *n) {
     if (!a) return -1;
     for (size_t i = 0; i < k; i++) {
         long v;
-        if (pkj_long(j->t == PKJ_ARR ? j->v[i] : j, &v) != 0) { free(a); return -1; }
+        if (pkj_long(j->t == PKJ_ARR ? j->v[i] : j, &v) != 0 || v < INT_MIN || v > INT_MAX) {
+            free(a);
+            return -1;
+        }
         a[i] = (int)v;
     }
     *out = a;
@@ -172,13 +177,24 @@ int pk_key_strs(const struct pk_out *o, const char *key, const char ***out, size
 
 int pk_status_write(const struct pk_out *o, const char *json) {
     if (!o || !o->status_path) return 0;
+    /* Снимок живёт на tmpfs. Каждый пишущий открывает свой файл, сохраняя
+     * обычные права создания с учётом umask. Старый снимок виден до rename. */
     char *tmp;
-    if (asprintf(&tmp, "%s.tmp", o->status_path) < 0) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) { free(tmp); return -1; }
-    fputs(json, f);
-    fputc('\n', f);
-    int rc = fclose(f) == 0 && rename(tmp, o->status_path) == 0 ? 0 : -1;
+    int fd;
+    for (unsigned i = 0;; i++) {
+        if (asprintf(&tmp, "%s.tmp.%ld.%u", o->status_path, (long)getpid(), i) < 0) return -1;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0) break;
+        int retry = errno == EEXIST && i < 63;
+        free(tmp);
+        if (!retry) return -1;
+    }
+    FILE *f = fdopen(fd, "w");
+    int rc = -1;
+    if (f) {
+        int ok = fputs(json, f) >= 0 && fputc('\n', f) != EOF && !ferror(f);
+        if (fclose(f) == 0 && ok) rc = rename(tmp, o->status_path);
+    } else close(fd);
     if (rc) unlink(tmp);
     free(tmp);
     if (!rc) evline_emit("state", (const char *)NULL);
@@ -237,12 +253,12 @@ int pk_main(int argc, char **argv, const char *id, const char *version, const st
         argc -= 2;
         i--;
     }
-    /* hello — первое, что видит ядро (steer-api.md, 2.1): версия API, своя версия, id. */
-    evline_emit("hello", "api", EVLINE_STR, PK_API, "ver", EVLINE_STR, version, "mod", EVLINE_STR, id,
-                (const char *)NULL);
     /* Запись в закрытое соединение — отказ записи, а не смерть процесса со всеми соединениями
      * (прежний довод cli/modcmd.c: TLS пишет в сокет без MSG_NOSIGNAL). */
     signal(SIGPIPE, SIG_IGN);
+    /* hello — первое, что видит ядро (steer-api.md, 2.1): версия API, своя версия, id. */
+    evline_emit("hello", "api", EVLINE_STR, PK_API, "ver", EVLINE_STR, version, "mod", EVLINE_STR, id,
+                (const char *)NULL);
     if (argc < 2) {
         fprintf(stderr, "%s: нужна подкоманда:", id);
         for (size_t i = 0; i < n; i++) fprintf(stderr, " %s", cmds[i].name);
@@ -304,7 +320,11 @@ int pk_main(int argc, char **argv, const char *id, const char *version, const st
         pk_fail("%s: нужен --conf — файл настройки выхода (его пишет ядро steer; steer helper-conf <выход>)",
                 c->name);
     }
-    return c->run(&a);
+    int rc = c->run(&a);
+    free(a.pos);
+    free(a.fk);
+    free(a.fv);
+    return rc;
 }
 
 /* ---- раздел программ (PK_PROGRAM) ---- */

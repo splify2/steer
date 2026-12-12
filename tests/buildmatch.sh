@@ -243,15 +243,15 @@ done
 # заканчиваются кодом 2 и до журнала не доходят, о чём сказано в контракте §5. Больше ни в
 # одном файле голых быть не должно.
 #
-# srsread.c: десять строк, и все десять — отказы команды `srs-read`: набор не разобран (текст
+# srsread.c: девять строк — отказы команды `srs-read`: набор не разобран (текст
 # отказа — от читателя, src/model/srs.c), не выразим тремя файлами, сужение есть, а печатать
-# его некуда, файл вывода не создался или не записался до конца. Команда в этих случаях
-# заканчивается кодом 1 или 2, а напечатанный список объявлен негодным к применению (см. шапку
+# его некуда, файл не создался, не записался до конца или не удалось сохранить каталог.
+# Команда завершается с кодом 1 или 2, а список объявлен негодным к применению (см. шапку
 # srsread.h), то есть до журнала эти строки не доходят так же, как die(). Сам читатель
 # (src/model/srs.c, srsplan.c) в stderr не пишет вовсе — он возвращает отказ и текст снятого.
 # Две строки srsread.c печатаются при УДАВШЕМСЯ разборе — снятые правила и пропущенные подсети
 # IPv6, — и у них уровень есть; проверка ниже сторожит именно это различие.
-check "голых «steer: » ровно столько, сколько отказов вызывающему" "src/daemon/main.c:4 src/cli/modcmd.c:2 src/tools/srsread.c:8 " "$bare"
+check "голых «steer: » ровно столько, сколько отказов вызывающему" "src/daemon/main.c:4 src/cli/modcmd.c:2 src/tools/srsread.c:9 " "$bare"
 # Строки, которые печатаются при успехе, обязаны иметь уровень: разбор удался, значит это
 # журнал во время работы, а не отказ вызывающему.
 check "предупреждения srs-read при удавшемся разборе идут с уровнем" "2" \
@@ -782,7 +782,7 @@ if [ -x ./build/steer ] && [ -x ./build/pkhooks ]; then
     sh tests/plugroot.sh "$pr/plugins" build >/dev/null
     for c in apply status diag explain outputs needs-dnsd dnsd failover fit \
              vless-nodes vless-probe sub-fetch sub-quota hysteria2-nodes proxy-nodes warp-scan warp-reg obfs-server; do
-        cat README.md docs/guide.md | grep -q "\`$c" || continue
+        grep -q "\`$c" README.md docs/guide.md || continue
         STEER_PLUGINS_ROOT="$pr/plugins" ./build/steer help "$c" >/dev/null 2>&1 || bad_cmd="$bad_cmd$c "
     done
     rm -rf "$pr"
@@ -1046,6 +1046,14 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
         "${CC:-cc}" -w $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/fp" "$n1fp/fp.c" 2>"$n1fp/log"
         check "abi.lst: отпечаток раскладки net1 на x86_64 = записанному для $n1ver (изменился — новая версия net1 и строка)" \
             "$(printf '%s' "$n1row" | awk '{print $3}')" "$("$n1fp/fp" 2>/dev/null || cat "$n1fp/log")"
+        # Те же размеры типов, меняется только порядок байт. Ни одна метка не должна совпадать с прежней.
+        n1old="$(awk '$1 == "1.9.10" {print $3}' "$N1LST")"
+        # shellcheck disable=SC2046
+        "${CC:-cc}" -U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ \
+            $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/be" "$n1fp/fp.c"
+        n1le="$("$n1fp/fp")"; n1be="$("$n1fp/be")"
+        check "net1: little-endian, big-endian и прежняя сборка различаются" "3" \
+            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
         rm -rf "$n1fp"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
@@ -1272,6 +1280,10 @@ check "build.sh кладёт usr/share/steer/steer-abi в steer-core" "1" \
 check "plugabi.h: охранный макрос не совпадает с kinds/plugin.h" "" \
     "$(grep -h '^#ifndef ' src/daemon/plugabi.h src/kinds/plugin.h 2>/dev/null | sort | uniq -d)"
 check "tests/abimatch.sh в списке make test" "1" "$(grep -c 'sh tests/abimatch.sh' Makefile)"
+# В обычном дереве pkhooks уже собран целью test. Проверяем план отдельного
+# прогона libs-test с нуля, иначе tgwsmatch и снимок генератора останутся без каталога плагинов.
+check "make libs-test собирает pkhooks до проверки библиотек" "1" \
+    "$(MAKEFLAGS= make -Bn libs-test | awk '/tests\/pkhooks\.c/ { built=1 } /sh tests\/libs-test\.sh/ {print built+0}')"
 
 # ---- список изменений выпуска ---------------------------------------------------------------
 # release.yml берёт текст «что нового» из раздела «## <VERSION>» файла CHANGELOG.md, и стабильный

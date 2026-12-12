@@ -52,27 +52,24 @@ static int rtnl_talk(void *msg, size_t len, rtnl_cb cb, void *ctx) {
     int fd = rtnl_open();
     if (fd < 0) return errno ? errno : EIO;
     struct nlmsghdr *req = msg;
-    struct sockaddr_nl to;
-    memset(&to, 0, sizeof(to));
-    to.nl_family = AF_NETLINK;
     int rc = EIO, intr = 0;
-    if (sendto(fd, msg, len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) {
+    if (nl_send_kernel(fd, msg, len) < 0) {
         rc = errno;
         close(fd);
         return rc;
     }
     static _Alignas(8) uint8_t rbuf[65536];
     for (int done = 0; !done; ) {
-        ssize_t n = recv(fd, rbuf, sizeof(rbuf), 0);
-        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        ssize_t n = nl_recv_packet(fd, rbuf, sizeof(rbuf));
+        if (n < 0) { rc = errno; break; }
         if (n == 0) break;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != req->nlmsg_seq) continue;
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) intr = 1;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 const struct nlmsgerr *e = NLMSG_DATA(h);
-                rc = e->error ? -e->error : 0;
+                rc = h->nlmsg_len < NLMSG_LENGTH(sizeof(*e)) ? EPROTO : -e->error;
                 done = 1;
                 break;
             }
@@ -393,11 +390,14 @@ int rtnl_table_flush(int table) {
         h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
         h->nlmsg_seq = ++g_rtnl_seq;
         h->nlmsg_pid = 0;
-        rtnl_talk(h, len, NULL, NULL);
+        /* За время обхода маршрут мог исчезнуть сам. При отказе ядра продолжаем
+         * с остальными, но возвращаем первую ошибку. */
+        int err = rtnl_talk(h, len, NULL, NULL);
+        if (!rc && err != ESRCH && err != ENOENT) rc = err;
         off += NLMSG_ALIGN(len);
     }
     free(c.raw);
-    return 0;
+    return rc;
 }
 
 int rtnl_rule_from(int add, struct in_addr src, int table, int prio) {

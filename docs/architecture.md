@@ -94,6 +94,13 @@ DoQ, замер групп — по HTTPS (`urltls.c`), менеджер пла�
 раскладки (`src/net1/s2pnet.h`): плагин сверяет его и minor ABI при запуске (`src/net1/s2pcheck.c`) и
 отказывает строкой, а не портит память. Смена раскладки структуры границы — major (`net2`).
 
+В `net1` 1.10.0 (ABI 1.9) исправлен учёт порядка байт. Раньше в отпечаток всегда попадало
+число 2. Теперь little-endian даёт метку `0x0201`, big-endian — `0x0102`. На обеих архитектурах
+нужно обновить библиотеку вместе с `vless`, `hysteria2`, `proxy`, `xsteer` и `warpbox`
+(`requires.plugins.net1` равен `^1.10.0`). При обновлении ядра их ставит из семени
+`steer plugin migrate`. Плагины со своей сборкой на net1 также нужно пересобрать.
+SONAME, экспорт, оси `steer-abi` и `steer-crypto` остались прежними.
+
 **Где ядро ищет протокол.** Только в манифесте плагина: вид (`steer.kinds[]`, ключи — по схеме вида),
 помощник выхода (`helper`), хуки `check` и `expand`, подкоманды и команды сокета (`steer.commands[]`).
 Программа плагина `<каталог плагинов>/<id>/bin/<id>` (`STEER_PLUGINS_ROOT`, иначе `/usr/lib/steer/plugins`)
@@ -328,7 +335,7 @@ src/
               репозиторий splify2-extended-plugins, его исходник здесь (plugins/tgws)
   net1/       s2pnet.c и s2pnet.h (версия ABI и отпечаток раскладки библиотеки net1), s2pcheck.c (сверка
               в программе плагина при запуске)
-  tools/      aggregate.c (fit), srsread.c, hwid.c
+  tools/      aggregate.c (fit), srsread.c, output_file.c (запись результатов), hwid.c
   tunnel/     стек туннеля без протокола: tun.c (TUN: очереди, разгрузка, запись пакетов),
               rtx.c (кольцо недописанного клиенту), stack.c и stack.h (соединения TCP от слушателя и
               датаграммы UDP из TUN ↔ потоки к узлу, рабочие потоки, таблица соединений, пул
@@ -363,7 +370,7 @@ src/
 Куда файлы уходят в разделяемой раскладке (раздел 1, списки — `build/sources.mk`): модель, виды,
 платформа, `cli/cli.c`, `tools/hwid.c`, TLS, HTTP-клиент, подпись и распаковка плагинов, QUIC — в
 `libsteer.so`; `src/daemon`, `src/dnsd`, `src/compile`, `src/pluginmgr`, `tools/aggregate.c`,
-`tools/srsread.c`, `tls/urltls.c` — в `steerd`; `src/tunnel`, `src/proto/transport`, `sublink.c` и вторая
+`tools/srsread.c`, `tools/output_file.c`, `tls/urltls.c` — в `steerd`; `src/tunnel`, `src/proto/transport`, `sublink.c` и вторая
 копия TLS и QUIC — в `net1`; код протоколов (`proto/vless` с `tls/tlsprobe.c`, `proto/hysteria2`,
 `proto/proxy`, `proto/xsteer` без `xshub.c`, `proto/warp`, `proto/obfs`, `proto/tgws`) — в программы
 плагинов; `xshub.c` — только в хаб на VPS.

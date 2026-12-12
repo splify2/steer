@@ -452,6 +452,10 @@ static void test_mldsa(void) {
     memcpy(sg, DSA_SIG, sizeof sg); sg[100] ^= 1;
     check("ML-DSA-65: испорченная подпись — SC_ESIG", SC_ESIG, sc_mldsa65_verify(DSA_PK, DSA_MSG, 32, sg, sizeof sg));
     check("ML-DSA-65: короткая подпись — SC_ESIG", SC_ESIG, sc_mldsa65_verify(DSA_PK, DSA_MSG, 32, DSA_SIG, 100));
+#if SIZE_MAX > UINT32_MAX
+    check("ML-DSA-65: длина не помещается в word32", SC_EINVAL,
+          sc_mldsa65_verify(DSA_PK, DSA_MSG, (size_t)UINT32_MAX + 1, DSA_SIG, sizeof DSA_SIG));
+#endif
 }
 
 static void test_x25519(void) {

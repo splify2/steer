@@ -73,9 +73,9 @@ ctlcall-parse-asan:
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -O1 -fsanitize=address -fno-omit-frame-pointer -Wl,--wrap=malloc,--wrap=realloc,--wrap=strndup -o $(BUILD)/ctlcall-parse-asan tests/ctlcall-parse-test.c src/lib/ctlcall.c $(PLATFORM_SRC)
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(BUILD)/ctlcall-parse-asan
-$(BUILD)/client-delivery-steer: $(CLIENT_SRC) src/lib/ctlcall.h src/platform/platform.h
+$(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctlcall.h src/platform/platform.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
+	$(CC) $(CFLAGS) -Wl,--wrap=connect -o $@ tests/client-connect.c $(CLIENT_SRC)
 
 # Серверная половина обфускации (VPS, server/install.sh и архив steer-obfs-<версия>-<арх>.tar.gz в build.sh):
 # программа плагина obfs из тех же исходников (PROFILE_plug_obfs) — её команда obfs-server. Ядро (steerd)
@@ -108,7 +108,7 @@ spec-source-test: all
 spec-source-netns-test: all
 	unshare -n sh tests/spec-source/netns.sh "$(abspath $(BUILD)/steer)"
 
-test: $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
+test: $(BUILD)/tgpickmatch $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
 test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
 	@$(BUILD)/hy2rasmbudget
 	@$(BUILD)/clock64match
@@ -161,6 +161,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/abimatch.sh
 	@sh tests/srsmatch.sh
 	@sh tests/fit-output.sh
+	@STEERD=$(BUILD)/steerd sh tests/output-sync.sh
 	@python3 tests/fit-waste.py
 	@$(BUILD)/srsunit
 	@$(BUILD)/procscanmatch
@@ -186,6 +187,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(BUILD)/warmmatch
 	@$(BUILD)/upmatch
 	@$(BUILD)/tgwsfailmatch
+	@$(BUILD)/tgpickmatch
 	@$(BUILD)/h2match
 	@$(BUILD)/grpcmatch
 	@$(BUILD)/xhupmatch
@@ -331,7 +333,7 @@ ext-test: all $(BUILD)/pkhooks
 # модули) на хосте — тем же build/build-libs.sh, что кладёт файлы в пакеты, и с теми же исходниками
 # wolfSSL, что ext-test. В `make test` не входит по той же причине, что ext-test (нужна
 # библиотека); ext-test зовёт этот стенд последним шагом. Вся логика — в tests/libs-test.sh.
-libs-test: all $(BUILD)/steer-android $(BUILD)/abihost
+libs-test: all $(BUILD)/steer-android $(BUILD)/abihost $(BUILD)/pkhooks
 	@BUILD=$(BUILD) CC="$(CC)" sh tests/libs-test.sh
 
 # Переписать списки экспорта libsteer.so и libsteer-wolfssl.so по коду (build/libs-exports.sh).
@@ -479,10 +481,14 @@ $(BUILD)/pkhooks: tests/pkhooks.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/pkhooks.c $(PKHOOKS_SRC)
 
+$(BUILD)/tgpickmatch: tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) src/lib/monotime.h tests/unit.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=posix_spawn,--wrap=posix_spawn_file_actions_addopen,--wrap=pthread_create,--wrap=sleep,--wrap=clock_gettime -o $@ tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) -lpthread
+
 # Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
 $(BUILD)/pkmatch: tests/pkmatch.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
+	$(CC) $(CFLAGS) -Wl,--wrap=fputs,--wrap=calloc,--wrap=free -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
 
 # Хост стенда tests/abimatch.sh: настоящий загрузчик .so-плагинов (src/daemon/plugso.c) с циклом, подписчиками
 # и моделью спеки, без демона (шапка tests/abihost.c). Плагины стенда собирает сам стенд из tests/abi/plugin.c.
@@ -509,7 +515,7 @@ $(BUILD)/pluginmodel: tests/pluginmodel.c tests/unit.h $(MODEL_KINDS) src/kinds/
 # Обход /proc (src/lib/procscan.c): хвост длинной командной строки.
 $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c src/lib/procscan.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/procscanmatch.c src/lib/procscan.c
+	$(CC) $(CFLAGS) -Wl,--wrap=read -o $@ tests/procscanmatch.c src/lib/procscan.c
 
 # Читатель наборов sing-box (src/model/srs.c) и раскладка канала с ними (srsplan.c) — модулями
 # модели, без движка: см. шапку tests/srsunit.c.
@@ -552,9 +558,9 @@ $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups
 	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
-$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h
+$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/runmatch.c src/lib/run.c -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=poll -o $@ tests/runmatch.c src/lib/run.c -lpthread
 
 # Проба ICMP сторожа (src/daemon/foprobe.c) одним вызовом — для tests/foprobe.sh (потери и задержки
 # эхо-ответов в пространствах имён).
@@ -620,9 +626,9 @@ $(BUILD)/nftdump-tool: tests/nftdump-tool.c src/lib/nftdump.c src/lib/nftdump.h
 
 # Конец дампа netlink у читателей ядра steer (nftdump, nftvmap, rtnl, ctnl) — на подставном ядре:
 # sendto и recv подменяются ключами компоновщика, исходники собираются как есть (шапка стенда).
-$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nlbuf.h
+$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c src/lib/nlbuf.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=sendto -Wl,--wrap=recv -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c
+	$(CC) $(CFLAGS) -Wl,--wrap=sendto,--wrap=sendmsg,--wrap=recv,--wrap=__recv_chk -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c
 
 # Зависимость выхода от чужого firewall: fw_check судит о конфигурации по тексту дампа
 # nft, и проверить эвристику можно только примерами. Стенд включает исходник движка и
@@ -698,7 +704,7 @@ $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certv
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -o $@ tests/outqmatch.c
+	$(CC) $(CFLAGS) -Isrc/lib -fno-builtin-memcpy -Wl,--wrap=memcpy,--wrap=time,--wrap=clock_gettime -o $@ tests/outqmatch.c
 
 $(BUILD)/tls13readmatch: tests/tls13readmatch.c tests/unit.h src/proto/tls/tls13.c src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)
@@ -955,7 +961,7 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
 $(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
+	$(CC) $(CFLAGS) -Wl,--wrap=write -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
 
 # Виды ядра под impl: core и плагины выходов спеки для `steer plugin migrate` (src/pluginmgr/pmkind.c):
 # модуль менеджера без менеджера вокруг — только ynode; стенд читает манифесты plugins/<id>/plugin.json.
@@ -977,7 +983,7 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
-	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
+	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch tgpickmatch)
 	@rm -rf $(BUILD)/hy2-audit
 	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \

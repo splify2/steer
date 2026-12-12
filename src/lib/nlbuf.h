@@ -24,6 +24,30 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include <linux/netlink.h>
+#include <errno.h>
+#include <sys/socket.h>
+
+/* Датаграмма netlink неделима. После сигнала повторяем сам вызов, после усечения
+ * отвергаем всю часть дампа, даже если в неё вошло несколько полных записей. */
+static inline int nl_send_kernel(int fd, const void *buf, size_t len) {
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK };
+    ssize_t n;
+    do {
+        n = sendto(fd, buf, len, 0, (struct sockaddr *)&to, sizeof(to));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    if ((size_t)n != len) { errno = EMSGSIZE; return -1; }
+    return 0;
+}
+
+static inline ssize_t nl_recv_packet(int fd, void *buf, size_t cap) {
+    ssize_t n;
+    do {
+        n = recv(fd, buf, cap, MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0 && (size_t)n > cap) { errno = EMSGSIZE; return -1; }
+    return n;
+}
 
 /* NLA_F_NESTED, NLA_HDRLEN, NLA_ALIGN come from <linux/netlink.h>. */
 struct nlbuf {
@@ -42,7 +66,7 @@ static inline struct nlattr *nlbuf_reserve(struct nlbuf *b, uint16_t type, size_
     /* Длина атрибута — 16 бит: полезная нагрузка больше 65531 байта не выражается вовсе, и
      * усечение дало бы атрибут, который ядро читает короче, а хвост — как следующие
      * атрибуты. Такой атрибут не пишется, как и не влезший в буфер. */
-    if (NLA_HDRLEN + pay_len > 0xffff || (size_t)(b->end - b->p) < aligned) {
+    if (pay_len > UINT16_MAX - NLA_HDRLEN || (size_t)(b->end - b->p) < aligned) {
         b->overflow = 1;
         return NULL;
     }

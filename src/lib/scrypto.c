@@ -715,6 +715,7 @@ int sc_mlkem768_decaps(unsigned char ss[SC_MLKEM768_SS], const unsigned char dk[
 int sc_mldsa65_verify(const unsigned char pk[SC_MLDSA65_PK], const unsigned char *msg, size_t msg_n,
                       const unsigned char *sig, size_t sig_n) {
     if (sig_n != SC_MLDSA65_SIG) return SC_ESIG;
+    if (msg_n > UINT32_MAX) return SC_EINVAL;
     wc_MlDsaKey *k = wc_MlDsaKey_New(NULL, INVALID_DEVID);
     if (!k) return SC_ENOMEM;
     int rc = SC_EPARSE, res = 0;
@@ -733,8 +734,9 @@ static int mgf_of(enum sc_hash h) {
         case SC_SHA256: return WC_MGF1SHA256;
         case SC_SHA384: return WC_MGF1SHA384;
         case SC_SHA512: return WC_MGF1SHA512;
-        default: return WC_MGF1NONE;
+        case SC_SHA1: case SC_SHA224: case SC_MD5: break;
     }
+    return WC_MGF1NONE;
 }
 
 static int verify_rsa(const unsigned char *spki, word32 spki_n, enum sc_sig_alg alg,

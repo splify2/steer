@@ -19,6 +19,7 @@
 set -u
 BUILD=${BUILD:-build}
 CC=${CC:-cc}
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 command -v python3 >/dev/null 2>&1 || { echo "pluginmgrmatch: python3 нет — ПРОПУСК"; exit 0; }
 S2P="${S2P:-}"
 if [ -z "$S2P" ]; then
@@ -366,6 +367,44 @@ P disable foo --json >/dev/null
 check "disable" "disabled" "$(jq_ 'd["plugins"]["foo"]["state"]' < etc/state.json)"
 P enable foo --json >/dev/null
 check "enable" "enabled" "$(jq_ 'd["plugins"]["foo"]["state"]' < etc/state.json)"
+
+# У стоящего foo диапазон ^1.2 разрешает обновление net1. Решает проба настоящего
+# конструктора s2pcheck.c с отпечатком 1.9.10 из abi.lst и с текущим заголовком.
+if [ "$(uname -m)" = x86_64 ]; then
+    mkdir -p candidate/lib
+    cp -R "$ROOT/plugins/net1/." candidate/
+    n1ver="$(jq_ 'd["version"]' < candidate/plugin.json)"
+    n1old="$(awk '$1 == "1.9.10" {print $3}' "$ROOT/build/net1/abi.lst")"
+    cat > old.h <<E
+#include "s2pnet.h"
+#undef S2P_NET_ABI_MINOR
+#define S2P_NET_ABI_MINOR 8
+#define s2p_net_fingerprint_calc() UINT64_C(0x$n1old)
+E
+    echo 'int main(void) { return 3; }' > main.c
+    (
+        cd "$ROOT" || exit 1
+        . build/sources.sh
+        set --
+        for dir in $(profile_var INC_DIRS); do set -- "$@" "-I$dir"; done
+        lib="$T/candidate/lib/libs2p-net.so.1"
+        $CC "$@" -shared -fPIC src/net1/s2pnet.c -Wl,-soname,libs2p-net.so.1 -o "$lib" || exit 1
+        $CC "$@" -include "$T/old.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/old" || exit 1
+        $CC "$@" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/new"
+    ) || exit 1
+    "$S2P" build candidate --arch x86_64 --key proto.sec -o . >/dev/null || exit 1
+    cp root/foo/bin/foo original
+    cp old root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: отказ до подмены со старым плагином" "1 plugin.lib_abi_breaks foo 1.2.0" \
+        "$rc $(printf '%s' "$o" | jq_ 'd.get("code","")+" "+d.get("args",{}).get("deps","")') $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина и способ обновления" "у плагина $n1old" "$o"
+    has "  обновление вместе" "steer plugin migrate" "$o"
+    cp new root/foo/bin/foo
+    P install --file "net1-$n1ver-x86_64.s2p" --json >out.txt 2>err.txt
+    check "net1: с новым плагином обновление проходит" "0 $n1ver" "$? $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    cp original root/foo/bin/foo
+fi
 
 # ---- удаление ----
 o="$(P remove net1 --json 2>/dev/null)"; rc=$?

@@ -409,6 +409,12 @@ static void test_errors(void) {
     refuse_has("синтаксис: место — начало конструкции, а не где заметили", "x: 1\na:\n  b: 1\n c: 2\n",
                "t.yaml:1:1:", "замечено в строке 4");
     refuse_has("табуляция в отступе названа", "a:\n\tb: 1\n", "t.yaml:2:", "табуляция");
+    refuse_has("табуляция после кириллицы", "ключ:\n\tb: 1\n", "t.yaml:2:1:", "табуляция");
+    static const char utf16[] = "\xff\xfe" "a\0:\0\n\0\t\0b\0:\0 \0" "1\0\n\0";
+    struct err tab = {0};
+    struct ydoc *bad = ydoc_parse_buf(utf16, sizeof(utf16) - 1, "t.yaml", &tab);
+    check_str("табуляция в UTF-16", "yaml.tab", tab.code);
+    ydoc_free(bad);
     refuse_eq("повторный ключ: второе вхождение, строка первого",
               "a: 1\nb: 2\na: 3\n", "t.yaml:3:1: ключ \"a\" повторяется (первый раз — строка 1)");
     refuse_eq("повторный ключ в JSON",
@@ -501,5 +507,16 @@ int main(int argc, char **argv) {
     test_json();
     test_scalars();
     test_errors();
+    struct err e;
+    err_setf(&e, "test", "%.*s %.3s %zu %lld", 2, "abXX", "abcXX", (size_t)7, 4294967297LL);
+    check_str("подстановки ограничены точностью строк", "{\"1\":\"ab\",\"2\":\"abc\",\"3\":\"7\",\"4\":\"4294967297\"}", e.args);
+    char text[1025], json[8192];
+    memset(text, 'x', 1022);
+    strcpy(text + 1022, "я");
+    err_set(&e, "%s", text);
+    check("обрыв UTF-8 на краю сообщения не ломает JSON", 1,
+          err_json(&e, json, sizeof(json)) > 0 && strstr(json, "x�\"}") != NULL);
+    err_setf(&e, "test", "файл %s", "x\xff");
+    check("имя файла с нетекстовым байтом в args", 1, strstr(e.args, "x�") != NULL);
     return unit_done("yamlmatch");
 }

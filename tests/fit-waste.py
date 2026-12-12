@@ -46,6 +46,27 @@ def check(src, budget, levels, *extra):
 
 
 def main():
+    errors = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for args in ([tmp], ["--exclude", tmp], ["--budget", "-1"],
+                     ["--min-count", "9" * 40]):
+            r = subprocess.run([BIN, "fit", *args], input="192.0.2.1\n", text=True,
+                               capture_output=True, timeout=5)
+            if r.returncode != 2 or r.stdout or args[-1] not in r.stderr:
+                errors.append((args, r.returncode, r.stdout, r.stderr))
+    for src, expected, bad in [
+        (["#" * 255 + "192.0.2.1", "192.0.2.2"], ["192.0.2.2"], 1),
+        (["192.0.2.1 " + "x" * 501 + "192.0.2.3"], ["192.0.2.1"], 0),
+        (["192.0.2.1.", "192.0.2.2/ 0"], [], 2),
+    ]:
+        rows, r = run(src, 0, "24")
+        if rows != expected or r["malformed"] != bad:
+            errors.append((rows, r))
+    rows, r = run(["192.0.2.1", "192.0.2.3"], 1, "4294967320:2")
+    if len(rows) != 2 or r["fits"]:
+        errors.append((rows, r))
+    assert not errors, errors
+
     both = [(8, 18), (22, 22), (25, 25), (28, 36)]
     for spans, expected, delta in [
         ([(17, 17), (20, 20)], "192.0.2.16/28", 14),

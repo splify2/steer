@@ -1,6 +1,5 @@
-/* Compile ONLY with the frozen net1 1.6.3 headers, and link against that
- * provider. Both old and candidate providers must carry the datagram using
- * the same already linked binary. Replace just the TUN with a socketpair. */
+/* Сборка только с заголовками и библиотекой net1 1.6.3 или 1.9.10. Со своей библиотекой проверяем
+ * передачу через socketpair вместо TUN, с новой — отказ в конструкторе до main. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dlfcn.h>
@@ -21,7 +20,7 @@
 #include "pool.h"
 #include "s2pnet.h"
 
-_Static_assert(S2P_NET_ABI_MINOR == 5, "use frozen headers");
+_Static_assert(S2P_NET_ABI_MINOR == 5 || S2P_NET_ABI_MINOR == 8, "use frozen headers");
 static int tun[2], fake_tun = -1;
 
 int open(const char *path, int flags, ...) {

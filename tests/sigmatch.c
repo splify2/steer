@@ -26,6 +26,7 @@ static char *slurp(const char *path, size_t *n) {
         if (len == cap) b = realloc(b, cap *= 2);
     }
     fclose(f);
+    b[len] = 0;
     *n = len;
     return b;
 }
@@ -124,11 +125,11 @@ int main(void) {
         check("  испорченное сообщение: ни один не годится", SIGV_EBAD, sigv_verify_blocks(set, 2, &ss, m2, mn, NULL));
         char hx[17];
         sigv_keynum_hex(ss.v[0].keynum, hx);
-        check("  номер ключа первого блока (B) — hex как у usign -F", 0, memcmp(hx, "24df5d4f", 0) | (int)(strlen(hx) != 16));
+        check("  номер ключа первого блока (B) — hex как у usign -F", 0, strcmp(hx, "24df5d4fd33f68ce"));
         sigv_keynum_hex(ka.keynum, hx);
         check("  номер ключа A — 8cdafa7f8d811d1c, как в «signed by key» у usign", 0, strcmp(hx, "8cdafa7f8d811d1c"));
         sigv_sigs_free(&ss);
-        char *three = malloc(sbn + sn + sbn);
+        char *three = malloc(sn + sbn + sn);
         memcpy(three, sigA, sn);
         memcpy(three + sn, sigB, sbn);
         memcpy(three + sn + sbn, sigA, sn);
