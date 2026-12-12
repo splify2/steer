@@ -251,6 +251,24 @@ int xs_chain_decode(struct xs_trust *t, const char *val) {
     return xs_leaf(t,NULL) ? 0 : -1;
 }
 
+/* Автономные утилиты без криптографии отклоняют именной профиль. */
+extern int xs_bind_node(struct xs_conf *) __attribute__((weak));
+
+static int nodes64(struct xs_conf *c, const char *b, size_t n) {
+    if (!n || n%4 || c->nodes_n) return -1;
+    size_t pad=(b[n-1]=='=')+(b[n-2]=='=');
+    if (n/4*3-pad>sizeof(c->nodes)) return -1;
+    unsigned bits=0, acc=0;
+    for (size_t i=0; i<n-pad; i++) {
+        int v=b64v((unsigned char)b[i]);
+        if (v<0) return -1;
+        acc=(acc<<6)|(unsigned)v;
+        bits+=6;
+        if (bits>=8) c->nodes[c->nodes_n++]=(uint8_t)(acc>>(bits-=8));
+    }
+    return (acc & ((1u<<bits)-1)) ? -1 : 0;
+}
+
 static int parse_text(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     memset(c, 0, sizeof(*c));
@@ -271,7 +289,14 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
          * туннель с исключениями — до шестидесяти четырёх префиксов (XS_ALLOWED_MAX) — это
          * под тысячу символов. С прежними 512 такая строка отвергалась как «слишком длинная»
          * ещё до подсчёта префиксов, то есть у самого частого сценария. */
-        char raw[2048];
+        if (len>=11 && !memcmp(p,"# XNodes64 ",11)) {
+            if (len && p[len-1]=='\r') len--;
+            if (nodes64(c,p+11,len-11)) FAIL("ошибка XNodes64");
+            p=nl ? nl+1 : end;
+            line_no++;
+            continue;
+        }
+        char raw[2400];
         if (len >= sizeof(raw)) FAIL("строка %d: слишком длинная", line_no + 1);
         memcpy(raw, p, len);
         raw[len] = '\0';
@@ -281,6 +306,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
             memcpy(c->label,raw+9,len-9+1);
         if (!strncmp(raw,"# XNodesHex ",12) && len>12 && len<=12+2*sizeof(c->nodes) && !(len%2) &&
             strspn(raw+12,"0123456789abcdef")==len-12) {
+            if (c->nodes_n) FAIL("повтор каталога");
             c->nodes_n=(len-12)/2;
             for (size_t j=0;j<c->nodes_n;j++) sscanf(raw+12+2*j,"%2hhx",c->nodes+j);
         }
@@ -350,6 +376,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 if (role != XS_ROLE_HUB || *c->service_dir || strlen(val) >= sizeof(c->service_dir))
                     FAIL("строка %d: ServiceDir допускается один раз у хаба", line_no);
                 strcpy(c->service_dir, val);
+            } else if (ieq(key, "TLSMode")) {
+                if (!ieq(val,"legacy")) FAIL("профиль требует внешнего TLS");
             } else if (ieq(key, "Transport")) {
                 if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
                     FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
@@ -563,6 +591,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 save = comma + 1;
             }
         } else if (ieq(key, "Endpoint")) {
+            if (*c->trust.expected || pe->endpoint_port) FAIL("повтор Endpoint");
+            if (xs_node_name((const uint8_t *)val,strlen(val))) {
+                strcpy(c->trust.expected,val);
+                continue;
+            }
             char *colon = strrchr(val, ':');
             if (!colon) FAIL("строка %d: Endpoint должен быть вида адрес:порт", line_no);
             *colon = '\0';
@@ -606,6 +639,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
      * предупреждает шапка spec.h, — поэтому требования проверяются здесь, по роли. */
     if (!c->trust.enabled && (c->resolver_port || *c->service_dir || c->brutal_bps || c->link_kbps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
         FAIL("для параметров xsteer 2 нужен ProviderRoot");
+    if (role==XS_ROLE_HUB && *c->trust.expected) FAIL("имя входа у хаба");
     if (role == XS_ROLE_HUB && c->trust.enabled && !c->trust.chain_n)
         FAIL("хабу провайдера нужен Certificate");
     if (!s->has_priv) FAIL("нет PrivateKey в [Interface]");
@@ -639,6 +673,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         if (c->peer_n != 1)
             FAIL("у пира ровно одна секция [Peer] — хаб; сети других пиров задаются их "
                  "префиксами в AllowedIPs этого пира");
+        if ((c->nodes_n || *c->trust.expected) &&
+            (!c->trust.enabled || !xs_bind_node || xs_bind_node(c))) FAIL("неверный каталог или имя хаба");
         if (!c->peer[0].endpoint_port)
             FAIL("единственному пиру нужен Endpoint: соединение начинает пир, а не хаб");
         /* Умолчание wg — 25 секунд, и оно же здесь: пир за NAT обязан поддерживать
@@ -725,7 +761,8 @@ int xs_conf_load(const char *path, enum xs_role role,
 void xs_identity_json(FILE *out, const struct xs_conf *c) {
     if (!c->trust.enabled || c->peer_n!=1) return;
     fputs(",\"node\":\"",out);
-    for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
+    if (*c->trust.expected) fputs(c->trust.expected,out);
+    else for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
     fputs("\",\"token_label\":\"",out);
     for (const unsigned char *p=(const unsigned char *)c->label; *p; p++) {
         if (*p=='"' || *p=='\\') fputc('\\',out);

@@ -1,7 +1,7 @@
 #ifndef STEER_XSMESH_H
 #define STEER_XSMESH_H
 #include "xspath.h"
-struct xp_path { struct in_addr addr; uint16_t port; uint8_t transport, key[32]; };
+struct xp_path { struct in_addr addr; uint16_t port; uint8_t transport, key[32]; char name[254]; };
 struct xp_dial {
     const struct xs_conf *conf;
     const struct xs_secrets *sec;

@@ -5,9 +5,11 @@
 
 enum { XP_UNKNOWN, XP_SHELF, XP_CONGESTION, XP_ENDPOINT };
 enum { XP_REPORT = 7, XP_REPLY, XP_PROBE, XP_BURST, XP_DONE, XP_RELAY, XP_READY };
-enum { XP_SIZE = 72, XP_NODES = 8, XP_MAX = 84 + 48 * XP_NODES };
+enum { XP_SIZE = 72, XP_NODES = XS_NODES_MAX, XP_MAX = XS_DIRECTORY_MAX };
 
 struct xp_node {
+    char name[254];
+    uint8_t ip4[4], ip6[16], tunnel[4];
     uint8_t key[32], modes, load;
     struct in_addr addr;
     uint16_t port;

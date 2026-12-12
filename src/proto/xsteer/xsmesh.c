@@ -70,8 +70,11 @@ static int burst(struct xs_session *s, int write_data) {
             expect(s,XP_BURST,i,sizeof(block)))) return -1;
     return 0;
 }
-static int request(struct xs_session *s, const uint8_t key[32]) {
-    return send_op(s,XP_RELAY,0,key,32) || expect(s,XP_READY,0,0) ? -1 : 0;
+static int request(struct xs_session *s, const uint8_t key[32], const char *name) {
+    uint8_t body[32+253];
+    memcpy(body,key,32);
+    memcpy(body+32,name,strlen(name));
+    return send_op(s,XP_RELAY,0,body,32+strlen(name)) || expect(s,XP_READY,0,0) ? -1 : 0;
 }
 
 static int connect_path(const struct xp_dial *d, const struct xp_path *p) {
@@ -115,8 +118,9 @@ int xp_dial(const struct xp_dial *d, const struct xp_path *p) {
     if (cfg && s) {
         *cfg=*d->conf;
         memcpy(cfg->peer[0].pub,p->key,32);
+        strcpy(cfg->trust.expected,p->name);
         if (!xs_session_start(s,fd,cfg,d->sec,0,XS_LINK,XS_TEST_PATH)) {
-            rc=request(s,d->conf->peer[0].pub);
+            rc=request(s,d->conf->peer[0].pub,d->conf->trust.expected);
             xs_session_stop(s);
         }
     }
@@ -220,6 +224,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         if (!xp_load(&l,list,c) || xc_x25519_public(sec->priv,me) || !lookup(&l,me) ||
             (mesh && (!lookup(&l,s->key) || !memcmp(me,s->key,32)))) return -1;
     }
+    if (mesh && strcmp(lookup(&l,s->key)->name,s->channel.peer.name)) return -1;
     if (op==XP_PROBE) {
         struct xp_report remote, local={.cap={.cpu=xp_cpu(s->tx.aead),.limit=c->link_kbps}};
         uint8_t msg[XP_SIZE];
@@ -228,10 +233,10 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         return send_op(s,XP_REPLY,0,msg,sizeof(msg)) || burst(s,0) || send_op(s,XP_DONE,0,NULL,0) ||
             burst(s,1) || expect(s,4,0,0) ? -1 : 0;
     }
-    if (nested || op!=XP_RELAY || n!=32 || !(s->channel.peer.rights&XS_TUN) ||
-        !(c->trust.chain[c->trust.chain_n-XS_CERT_SIZE+7]&XS_TUN)) return -1;
+    if (nested || op!=XP_RELAY || (n<32 || n>285) || !(s->channel.peer.rights&XS_TUN) ||
+        !xs_leaf(&c->trust,NULL) || !(xs_leaf(&c->trust,NULL)[7]&XS_TUN)) return -1;
     const struct xp_node *to=lookup(&l,b);
-    if (!to) return -1;
+    if (!to || strlen(to->name)!=n-32 || memcmp(to->name,b+32,n-32)) return -1;
     if (l.end<s->channel.until) s->channel.until=l.end;
     if (mesh) return !memcmp(me,b,32) && !send_op(s,XP_READY,0,NULL,0) ? 1 : -1;
     if (!memcmp(me,b,32)) return -1;
@@ -245,8 +250,9 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
     if (cfg && out) {
         *cfg=*c;
         memcpy(cfg->peer[0].pub,to->key,32);
+        strcpy(cfg->trust.expected,to->name);
         if (!xs_session_start(out,fd,cfg,sec,0,XS_LINK,XS_MESH)) {
-            if (!request(out,to->key) && !send_op(s,XP_READY,0,NULL,0)) {
+            if (!request(out,to->key,to->name) && !send_op(s,XP_READY,0,NULL,0)) {
                 if (out->channel.until<s->channel.until) s->channel.until=out->channel.until;
                 forward(s->stream.fd,fd,s->channel.until);
                 rc=0;
@@ -285,5 +291,16 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     xp_encode(msg,&r);
     struct xp_list l;
     size_t n=id%15==1?xp_load(&l,msg+XP_SIZE,c):0;
+    if (n>8000) {
+        size_t off=((id-1)/15) % ((n+7999)/8000) * 8000;
+        size_t chunk=n-off<8000?n-off:8000;
+        memmove(msg+XP_SIZE+8,msg+XP_SIZE+off,chunk);
+        memcpy(msg+XP_SIZE,"XSF3",4);
+        msg[XP_SIZE+4]=(uint8_t)(n>>8);
+        msg[XP_SIZE+5]=(uint8_t)n;
+        msg[XP_SIZE+6]=(uint8_t)(off>>8);
+        msg[XP_SIZE+7]=(uint8_t)off;
+        n=8+chunk;
+    }
     if (xs_session_send(s,XP_REPLY,id,msg,n+XP_SIZE)) s->stream.dead=1;
 }

@@ -88,9 +88,9 @@ static int serve_request(struct xs_session *s, const char *dir, uint32_t id,
             return rc ? -1 : emit(s, 2, id, NULL, 0);
         }
         struct stat st;
-        ssize_t k = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, 513) : -1;
+        ssize_t k = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, XS_CHAIN_MAX+32) : -1;
         close(fd);
-        return k > 0 && k <= 512 ? emit(s, 3, id, buf, (size_t)k) : -1;
+        return k > 0 && k < XS_CHAIN_MAX+32 ? emit(s, 3, id, buf, (size_t)k) : -1;
     }
     if (s->channel.mask != XS_DOWN || n != 40 || file_name(path, dir, body, "pub")) return -1;
     uint64_t off = 0;

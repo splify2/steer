@@ -165,7 +165,7 @@ int cmd_xsteer_link(const char *what, const char *name) {
         err_print(&t);
         return 2;
     }
-    char out[XS_URI_MAX];
+    char out[XS_INVITE_MAX+1];
     int rc;
     if (was_link) {
         /* Пришла ссылка — печатаем файл. Имя из фрагмента при этом ТЕРЯЕТСЯ, и это не потеря:
