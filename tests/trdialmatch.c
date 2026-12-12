@@ -31,7 +31,12 @@
 /* ---- подмена резолвера и connect ------------------------------------------------------------ */
 
 struct fake_name { const char *name; const char *ips[4]; };
+/* Длина ровно по прежнему буферу ключа без нуля. */
+#define PREFIX95 "01234567890123456789012345678901234567890123456.01234567890123456789012345678901234567890123456"
 static const struct fake_name g_names[] = {
+    { PREFIX95 ".test", { "127.0.0.1", NULL } },
+    { PREFIX95,          { "::1", "127.0.0.1", NULL } },
+    { "net.invalid.test", { NULL } },
     { "v6only.test",  { "::1", NULL } },
     { "v4only.test",  { "127.0.0.1", NULL } },
     { "mixed.test",   { "::1", "127.0.0.1", NULL } },      /* v6 первым, как отдаёт RFC 6724 */
@@ -94,7 +99,7 @@ void freeaddrinfo(struct addrinfo *ai) {
 #define CONN_LOG 32
 static struct { int fam; unsigned scope; char ip[INET6_ADDRSTRLEN]; } g_conn[CONN_LOG];
 static int g_conn_n;
-static int g_connect_errno4, g_connect_errno6;
+static int g_connect_errno4, g_connect_errno6, g_interrupt;
 
 int connect(int fd, const struct sockaddr *sa, socklen_t len) {
     static int (*real)(int, const struct sockaddr *, socklen_t);
@@ -115,7 +120,9 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len) {
     int err = sa->sa_family == AF_INET ? g_connect_errno4 :
               sa->sa_family == AF_INET6 ? g_connect_errno6 : 0;
     if (err) { errno = err; return -1; }
-    return real(fd, sa, len);
+    int rc = real(fd, sa, len);
+    if (g_interrupt && (!rc || errno == EINPROGRESS)) { errno = EINTR; return -1; }
+    return rc;
 }
 
 /* ---- помощники ------------------------------------------------------------------------------ */
@@ -185,6 +192,20 @@ int main(void) {
     int fd;
 
     /* ---- TCP: литералы ---- */
+    fd = tr_dial(PREFIX95 ".test", port, 3);
+    check("кэш: длинное имя доступно по IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    fd = tr_dial(PREFIX95, port, 3);
+    check("кэш: совпадение начала имени не меняет порядок адресов", AF_INET6,
+          fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    g_interrupt = 1;
+    fd = tr_dial("::1", port, 3);
+    g_interrupt = 0;
+    check("TCP: начатое соединение после EINTR дождалось готовности", AF_INET6,
+          fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+
     fd = tr_dial("::1", port, 3);
     check("TCP: литерал ::1 соединяется", 1, fd >= 0);
     check("TCP: ::1 — сокет IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
