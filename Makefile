@@ -514,7 +514,7 @@ $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c sr
 # модели, без движка: см. шапку tests/srsunit.c.
 $(BUILD)/srsunit: tests/srsunit.c tests/unit.h tests/memcap.h $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=strdup -o $@ tests/srsunit.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=strdup,--wrap=fopen -o $@ tests/srsunit.c $(MODEL_KINDS)
 
 # Дерево набора правил (src/lib/ir.h): генератор проверяется запросами к дереву, а не текстом —
 # см. шапку tests/irmatch.c. Модули компилятора линкуются с моделью отдельными объектами (само

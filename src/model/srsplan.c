@@ -66,37 +66,73 @@ static void warn_add(struct srs_plan *pl, const char *fmt, ...) {
 /* ---- приложения: имя пакета → UID ---------------------------------------------------------
  * /data/system/packages.list: «имя uid отлаживаемый каталог seinfo gid…» строкой на пакет.
  * Путь — у платформы; STEER_PACKAGES_LIST переопределяет (стенды). */
-static long pkg_uid(const char *name) {
+struct pkg_entry { char *name; long uid; size_t line; };
+struct pkg_index { struct pkg_entry *v; size_t n; int loaded; };
+
+static int pkg_cmp(const void *a, const void *b) {
+    const struct pkg_entry *x = a, *y = b;
+    int d = strcmp(x->name, y->name);
+    return d ? d : (x->line > y->line) - (x->line < y->line);
+}
+
+/* Одно чтение на раскладку, без кэша между вызовами: приложения могут
+ * переустановить. Для повторного имени берём первую строку, как при поиске в файле. */
+static int pkg_load(struct pkg_index *idx) {
+    idx->loaded = 1;
     const char *path = getenv("STEER_PACKAGES_LIST");
     if (!path || !*path) path = plat()->packages_list;
-    if (!path) return -1;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
+    FILE *f = path ? fopen(path, "r") : NULL;
+    if (!f) return 0;
     char line[1024];
-    long uid = -1;
-    size_t nl = strlen(name);
     int rc;
+    size_t cap = 0;
     while ((rc = spec_text_line(f, line, sizeof(line)))) {
-        if (rc < 0 || strncmp(line, name, nl) || line[nl] != ' ') continue;
-        char *p = line + nl + 1;
+        if (rc < 0) continue;
+        char *p = strchr(line, ' ');
+        if (!p) continue;
+        *p++ = '\0';
         while (*p == ' ' || *p == '\t') p++;
         char *end;
         errno = 0;
         long v = strtol(p, &end, 10);
-        if (!errno && *p >= '0' && *p <= '9' && v > 0 && v <= 0x7fffffffL &&
-            (!*end || *end == ' ' || *end == '\t')) uid = v;
-        break;
+        if (errno || *p < '0' || *p > '9' || v <= 0 || v > 0x7fffffffL ||
+            (*end && *end != ' ' && *end != '\t')) v = -1;
+        if (idx->n == cap) {
+            cap = cap ? cap * 2 : 128;
+            struct pkg_entry *nv = realloc(idx->v, cap * sizeof(*nv));
+            if (!nv) { fclose(f); return -1; }
+            idx->v = nv;
+        }
+        char *name = strdup(line);
+        if (!name) { fclose(f); return -1; }
+        idx->v[idx->n] = (struct pkg_entry){name, v, idx->n};
+        idx->n++;
     }
     fclose(f);
-    return uid;
+    if (idx->n) qsort(idx->v, idx->n, sizeof(*idx->v), pkg_cmp);
+    return 0;
+}
+
+static long pkg_uid(const struct pkg_index *idx, const char *name) {
+    size_t lo = 0, hi = idx->n;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (strcmp(idx->v[m].name, name) < 0) lo = m + 1;
+        else hi = m;
+    }
+    return lo < idx->n && !strcmp(idx->v[lo].name, name) ? idx->v[lo].uid : -1;
 }
 
 /* UID приложений клаузы, которые покрывает «кому» канала на телефоне. */
-static size_t uids_for(const struct spec_client *c, const struct srs_clause *cl, char (*out)[64],
-                       int *unknown) {
+static size_t uids_for(const struct pkg_index *idx, const struct spec_client *c,
+                       const struct srs_clause *cl, char (*out)[64], int *unknown) {
+    size_t cap = 16;
+    while (cap < cl->pkg_n * 2) cap *= 2;
+    uint32_t *seen = calloc(cap, sizeof(*seen));
+    if (!seen) return SIZE_MAX;
     size_t n = 0;
     for (size_t i = 0; i < cl->pkg_n; i++) {
-        long u = pkg_uid(cl->pkg[i]);
+        long u = pkg_uid(idx, cl->pkg[i]);
         if (u < 0) { (*unknown)++; continue; }
         int in = 0;
         for (size_t k = 0; k < c->from_n && !in; k++) {
@@ -105,12 +141,13 @@ static size_t uids_for(const struct spec_client *c, const struct srs_clause *cl,
             else if (from_uid_range(c->from[k], &lo, &hi) == 0) in = (unsigned long)u >= lo && (unsigned long)u <= hi;
         }
         if (!in) continue;
-        int dup = 0;
-        char s[64];
-        snprintf(s, sizeof(s), "uid:%ld", u);
-        for (size_t k = 0; k < n && !dup; k++) dup = !strcmp(out[k], s);
-        if (!dup) snprintf(out[n++], 64, "%s", s);
+        size_t pos = ((uint32_t)u * 2654435761u) & (cap - 1);
+        while (seen[pos] && seen[pos] != (uint32_t)u) pos = (pos + 1) & (cap - 1);
+        if (seen[pos]) continue;
+        seen[pos] = (uint32_t)u;
+        snprintf(out[n++], 64, "uid:%ld", u);
     }
+    free(seen);
     return n;
 }
 
@@ -252,6 +289,7 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
     struct item *items = NULL;
     void **uidmem = NULL;       /* массивы UID пакетов клауз: пока жива раскладка */
     size_t nuidmem = 0;
+    struct pkg_index packages = {0};
     struct l4match *var = NULL;
     int rc = -1;
     if (!sets || !pl->held) goto oom;
@@ -311,7 +349,9 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
                 uidmem = um;
                 uidmem[nuidmem++] = ub;
                 tmp.uid = ub;
-                tmp.uid_n = uids_for(w, cl, ub, &pkg_unknown);
+                if (!packages.loaded && pkg_load(&packages)) goto oom;
+                tmp.uid_n = uids_for(&packages, w, cl, ub, &pkg_unknown);
+                if (tmp.uid_n == SIZE_MAX) goto oom;
                 if (!tmp.uid_n) { tmp.uid = NULL; continue; }
                 tmp.extra = 1;
             }
@@ -492,6 +532,8 @@ out:
     free(items);
     for (size_t u = 0; u < nuidmem; u++) free(uidmem[u]);
     free(uidmem);
+    for (size_t i = 0; i < packages.n; i++) free(packages.v[i].name);
+    free(packages.v);
     free(sets);
     free(var);
     if (rc != 0) srs_plan_free(pl);

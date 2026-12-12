@@ -500,6 +500,7 @@ static void t_union_many(void) {
 /* Клауза набора с источниками, пакетами и исключениями сверх прежних 64/16/64: правило не
  * снимается, всё доезжает до клаузы. Набор собирает mksrs.py (python3 есть у всех стендов). */
 static int plan_many(void *arg);
+static void t_packages(const char *path, const char *file);
 
 static void t_limits(void) {
     char dir[] = "/tmp/srsunit.XXXXXX";
@@ -541,6 +542,7 @@ static void t_limits(void) {
     check("ничего не снято", 1, srs_skipped(s) == NULL || !srs_skipped(s)[0]);
     srs_release(s);
 
+    t_packages(sp, js);
     f = fopen(js, "w");
     if (!f) exit(2);
     fputc('[', f);
@@ -684,6 +686,41 @@ static struct spec_rule *chan(const char *srs, const char *l4) {
     l->srs_n = 1;
     if (l4) l4_from_text(l4, strlen(l4), &l->l4);
     return c;
+}
+
+static const char *packages;
+static int reads;
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+    if (packages && !strcmp(packages, path)) reads++;
+    return __real_fopen(path, mode);
+}
+
+static void t_packages(const char *path, const char *file) {
+    FILE *f = fopen(file, "w");
+    if (!f) exit(2);
+    for (int i = 29; i >= 0; i--) fprintf(f, "com.example.app%d %d 0\n", i, 10020 - i / 2);
+    fputs("com.example.app0 11000 0\n", f);
+    fclose(f);
+    packages = file;
+    setenv("STEER_PACKAGES_LIST", file, 1);
+    struct spec_rule *r = chan(path, NULL);
+    char from[][64] = {"uid:10006-11000"};
+    g_sp.lan.from = from;
+    g_sp.lan.from_n = 1;
+    struct err e = {0};
+    struct srs_plan pl;
+    check("приложения в двух клаузах", 0, srs_plan_rule(&g_sp, r, 1, &pl, &e));
+    check("одно чтение packages.list на правило", 1, reads);
+    int ok = 0;
+    for (size_t i = 0; i < pl.n; i++)
+        if (pl.p[i].uid_n == 15 && !strcmp(pl.p[i].uid[0], "uid:10020") &&
+            !strcmp(pl.p[i].uid[14], "uid:10006")) ok++;
+    check("общие UID без дублей, в порядке набора", 1, ok);
+    srs_plan_free(&pl);
+    spec_release(&g_sp);
+    packages = NULL;
+    unsetenv("STEER_PACKAGES_LIST");
 }
 
 /* У каждой части одно сужение. Таблица из 1500 сужений на каждую здесь не поместится. */
