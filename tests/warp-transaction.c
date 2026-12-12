@@ -873,6 +873,17 @@ static int owner_priority(int fd, int switching) {
     w.po = &po;
     w.fix.version = WF_VERSION;
     members->ok = 0;
+    if (switching == 2) {
+        w.fix.key[0] = (struct wf_key){.rejected = 1, .attempts = WF_KEY_MAX, .anchor = fake};
+        strcpy(w.fix.slot[0].result, WB_KEY_REJECTED);
+        strcpy(members->paused, WB_KEY_REJECTED);
+        assert(!fix_save(&w));
+        reset_worker(&w);
+        assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[0].rejected && !w.fix.key[0].attempts);
+        assert(wf_key_wait(w.fix.key, &fake) == WF_KEY_INTERVAL && !members->paused[0]);
+        assert(!strcmp(w.fix.slot[0].result, WB_KEY_REJECTED) && !calls && !probes);
+        return 0;
+    }
     members->fails = WB_FAILS;
     w.snapshot = tmpfile();
     assert(w.snapshot && !fcntl(fileno(w.snapshot), F_SETFD, FD_CLOEXEC) &&
@@ -901,7 +912,7 @@ int main(int argc, char **argv) {
         return probe_fixture();
 #ifdef WB_TEST_OFFLINE
     if (argc == 4 && !strcmp(argv[1], "--owner-priority"))
-        return owner_priority(atoi(argv[2]), !strcmp(argv[3], "switch"));
+        return owner_priority(atoi(argv[2]), !strcmp(argv[3], "reset") ? 2 : !strcmp(argv[3], "switch"));
 #endif
 #ifdef WB_TEST_OFFLINE
     owner_paths();

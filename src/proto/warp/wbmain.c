@@ -2801,6 +2801,13 @@ static void *reset_worker(void *arg) {
                         struct wf_state *s = w->fix.slot + i;
                         if (w->scheduled && !wb_clock_read(&c) && wf_reset(s, &w->policy, &c, time(NULL), !!s->dead))
                             changed[i + 1] = 1;
+                        /* Возвращаем слот к обычной проверке. wf_key_clear
+                         * сохраняет минимальный интервал, общий бюджет не трогаем. */
+                        if (wf_key_clear(w->fix.key + i)) {
+                            changed[i + 1] = 1;
+                            w->m[i].paused[0] = 0;
+                            w->m[i].retry_at = 0;
+                        }
                         wf_event(&w->fix, (int)i + 1, time(NULL), "repair_reset");
                     }
                 }
