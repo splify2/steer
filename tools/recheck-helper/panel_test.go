@@ -331,6 +331,7 @@ func TestPresetInfo(t *testing.T) {
 	const cdn = `{"name":"fake-md5+split","ok":2,"total":3,"direct":32,"dead":1,"hosts":36,"at":124,"no_bypass":false,"freeze_checked":true}`
 	const pending = `{"name":null,"ok":0,"total":0,"direct":0,"dead":0,"hosts":0,"at":0,"no_bypass":false,"freeze_checked":false}`
 	for _, tc := range []struct{ name, presets string }{
+		{"с пробелами", `{"sites":` + legacy + `, "youtube":` + score + `, "quic":null, "running":false, "phase":"idle"}`},
 		{"0.3.3", `{"sites":` + legacy + `,"youtube":{"name":"direct","ok":3,"total":3,"at":123},"quic":{"sites":{"name":"quic-split","ok":1,"total":3,"at":123}},"running":false,"phase":"idle"}`},
 		{"0.3.4", `{"sites":` + score + `,"cdn":` + cdn + `,"youtube":` + score + `,"quic":{"sites":` + score + `,"youtube":` + score + `},"running":false,"phase":"idle"}`},
 		{"0.3.4 CDN pending", `{"sites":` + score + `,"cdn":` + pending + `,"youtube":` + score + `,"quic":null,"running":true,"phase":"dns"}`},
@@ -422,5 +423,23 @@ func checkPanelRoundTrip(t *testing.T, d string, epoch uint32, pid int, call fun
 	}
 	if _, e := os.Stat(filepath.Join(d, "conf", "other.checkpoint")); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestEqualRank(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint")
+	const now = 1800000000000
+	const host = "video.example.net"
+	// При одинаковом ранге выбирается запись с более свежим подтверждением.
+	a := dpi9Entry(42, host, "192.0.2.1", 6, 0, 1, "1 1 0 1 0 0 0", now+1000, now+2000, emptyHistory+" 11 1 200 65536 1800000010000")
+	b := dpi9Entry(42, host, "192.0.2.2", 6, 0, 1, "2 1 1 1 0 0 0", now+3000, now+4000, emptyHistory+" 11 2 200 65536 1800000020000")
+	for _, body := range []string{a + b, b + a} {
+		if err := os.WriteFile(path, []byte("DPI9 1800000000000\n"+body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rows, _, err := readSites(path, 42, time.UnixMilli(now))
+		if err != nil || len(rows) != 1 || rows[0].RecipeID != 2 || rows[0].Recipe != "Перестановка" || rows[0].RecipeName != rows[0].Recipe {
+			t.Fatalf("несогласованные поля: %+v (%v)", rows, err)
+		}
 	}
 }

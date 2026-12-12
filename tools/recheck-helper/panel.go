@@ -443,11 +443,9 @@ func readSites(path string, epoch uint32, now time.Time) ([]site, *int64, error)
 		r := &rows[g.i]
 		g.ips[ip.String()] = true
 		r.Addresses = len(g.ips)
-		if rank > g.rank {
+		if rank > g.rank || (rank == g.rank && evidenceUntil > g.rankedEvidence) {
 			r.State = [...]string{"none", "trial", "confirmed"}[rank]
 			r.Recipe = legacyRecipe
-		}
-		if rank > g.rank || (rank == g.rank && evidenceUntil > g.rankedEvidence) {
 			g.rank, g.rankedEvidence = rank, evidenceUntil
 			r.Stage, r.Variant = stage, variant
 			r.RecipeID, r.RecipeName = uint32(id), recipe
@@ -585,12 +583,13 @@ func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg confi
 	v := info{Output: cfg.Output.Name, CountersAt: at.Unix()}
 	var probes []panelEvent
 	v.engineStatus, v.Events, probes = p.snapshot()
-	if n, _ := fmt.Sscan(line, &v.Counters.Prefix, &v.Counters.Watch, &v.Counters.Verdicts, &v.Counters.Probes); n != 4 {
+	reply := strings.NewReader(line)
+	if n, _ := fmt.Fscan(reply, &v.Counters.Prefix, &v.Counters.Watch, &v.Counters.Verdicts, &v.Counters.Probes); n != 4 {
 		return unavailable
 	}
-	if fields := strings.Fields(line); len(fields) == 5 {
+	if rest := strings.TrimSpace(line[len(line)-reply.Len():]); rest != "" {
 		var presets presetInfo
-		if json.Unmarshal([]byte(fields[4]), &presets) == nil && presets.Phase != "" {
+		if json.Unmarshal([]byte(rest), &presets) == nil && presets.Phase != "" {
 			v.Presets = &presets
 		}
 	}
