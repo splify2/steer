@@ -601,6 +601,19 @@ static void info_for(const char *out_path, char *buf, size_t n) {
 
 /* ---- sub-fetch -------------------------------------------------------------------- */
 
+/* rename и unlink действуют на имя в каталоге. Сравнение самих файлов
+ * не годится при первой загрузке, когда обоих ещё нет. */
+static int same_entry(const char *a, const char *b) {
+    const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
+    if (strcmp(x ? x + 1 : a, y ? y + 1 : b)) return 0;
+    char dir[PATH_MAX];
+    struct stat one, two;
+    if (x) { size_t n = (size_t)(x + 1 - a); memcpy(dir, a, n); dir[n] = 0; }
+    if (stat(x ? dir : ".", &one)) return 0;
+    if (y) { size_t n = (size_t)(y + 1 - b); memcpy(dir, b, n); dir[n] = 0; }
+    return !stat(y ? dir : ".", &two) && one.st_dev == two.st_dev && one.st_ino == two.st_ino;
+}
+
 int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) {
     if (!url_ok(url)) {
         fprintf(stderr, "steer: нужна ссылка на подписку (http:// или https://)\n");
@@ -612,7 +625,7 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
     }
     char info[PATH_MAX];
     if (strlen(out_path) > sizeof info - sizeof ".userinfo" ||
-        (info_path && (strlen(info_path) >= sizeof info || !strcmp(info_path, out_path)))) {
+        (info_path && (strlen(info_path) >= sizeof info || same_entry(info_path, out_path)))) {
         printf("{\"ok\":false,\"error\":\"неверный путь подписки или остатка трафика\"}\n");
         return 1;
     }

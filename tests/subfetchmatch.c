@@ -927,6 +927,11 @@ static void t_multi(void) {
     ck_true("подписка легла по названному пути", strstr(rd(out2), "vless://") != NULL);
     ck_true("остаток лёг по НАЗВАННОМУ пути", strstr(rd(info2), "total=9") != NULL);
     ck_true("а по выведенному не появился", access(derived, F_OK) != 0);
+    snprintf(g_info, sizeof g_info, "%s/./subs-green.txt", T);
+    wr(out2, "прежняя подписка");
+    cap(call_fetch);
+    ck_true("путь квоты через точку не затирает подписку", g_rc && !strcmp(rd(out2), "прежняя подписка"));
+    snprintf(g_info, sizeof g_info, "%s", info2);
 
     /* Первая подписка при этом не тронута: у неё свои файлы, и работа со второй в них не
      * заглядывает. */
