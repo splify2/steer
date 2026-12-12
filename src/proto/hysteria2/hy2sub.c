@@ -1240,8 +1240,9 @@ struct hy2_node *hy2_load_sub(const char *path, size_t *cnt, struct hy2_sub_stat
     size_t sz = (size_t)fl;
     char *raw = malloc(sz + 1);
     if (!raw) { fclose(f); return NULL; }
-    size_t n = fread(raw, 1, sz, f);
-    if (fclose(f) || n != sz || memchr(raw, 0, n)) { free(raw); return NULL; }
+    size_t n = fread(raw, 1, sz + 1, f);
+    int failed = ferror(f);
+    if (fclose(f) || failed || n != sz || memchr(raw, 0, n)) { free(raw); return NULL; }
     raw[n] = '\0';
     /* Второй буфер нужен только когда возможна обёртка base64. */
     char *dec = NULL;

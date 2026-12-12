@@ -27,13 +27,13 @@
 #include "hy2.h"
 #include "memcap.h"
 
-/* Файл стал короче между измерением и чтением. У fread с защитой
+/* Размер файла изменился между измерением и чтением. У fread с защитой
  * границ другое имя в libc, поэтому подменяем только измерение. */
-static int short_read;
+static int size_delta;
 long __real_ftell(FILE *);
 long __wrap_ftell(FILE *file) {
     long len = __real_ftell(file);
-    return short_read && len > 0 ? len + 1 : len;
+    return size_delta && len > 0 ? len + size_delta : len;
 }
 
 static int g_fail;
@@ -667,11 +667,15 @@ static void test_limits(void) {
     if (f) fclose(f);
     struct hy2_sub_stats st;
     size_t n = 0;
-    short_read = 1;
+    size_delta = 1;
     struct hy2_node *partial = hy2_load_sub(path, &n, &st);
     CHECK(!partial && !n);
     free(partial);
-    short_read = 0;
+    size_delta = -1;
+    partial = hy2_load_sub(path, &n, &st);
+    CHECK(!partial && !n);
+    free(partial);
+    size_delta = 0;
     struct hy2_node *nodes = hy2_load_sub(path, &n, &st);
     unlink(path);
     CHECK(nodes && n == 500 && st.skipped == 0);
