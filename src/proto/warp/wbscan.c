@@ -509,7 +509,7 @@ static void judge_also(struct wb_scan *s, const char *dev, int *up) {
 
 enum { WB_ROUND_MAX = POOLS_N + WB_RAND, WB_CAND_MAX = POOLS_N + (1 + WB_EXTRA_ROUNDS) * WB_RAND };
 struct wb_batch {
-    size_t good, eligible, working, russian, reserve;
+    size_t good, eligible, reserve;
     int altleft, stop;
 };
 
@@ -619,16 +619,15 @@ static void scan_round(struct wb_scan *s, struct wb_batch *batch, char (*cand)[1
             continue;
         }
         round_record(stats, &ns, &p);
-        batch->working++;
-        int ru = !strcmp(p.cc, "RU");
-        batch->russian += ru;
+        int reserve = !strcmp(p.cc, "RU") &&
+                      wb_ru_reserve(s->cc, s->cc_n, s->xcc, s->xcc_n, s->allow_ru_fallback);
         p.seen_rank = wb_seen_rank(&p, s->xcc, s->xcc_n);
         int verdict = wb_geo_verdict(&p, s->cc, s->cc_n, s->xcc, s->xcc_n, 0);
-        if (verdict != 1) {
+        if (s->match_country && !p.cc[0]) verdict = -1;
+        if (verdict != 1 || reserve) {
             s->rufilt++;
             if (s->diagnostic) s->diagnostic(s->arg, &p, verdict ? WB_UNKNOWN : WB_REJECTED);
-            if (ru && s->allow_ru_fallback && !s->cc_n && wb_cc_has(s->xcc, s->xcc_n, "RU") &&
-                !batch->eligible) {
+            if (reserve && !s->match_country && !batch->eligible) {
                 p.cls = WB_RU_FALLBACK;
                 if (batch->reserve < s->want + 2) {
                     out_add(s, &p);
@@ -684,7 +683,7 @@ int wb_scan_run(struct wb_scan *s) {
         s->attempt_ms = s->deadline_ms;
         if (judge_left(s, 3800) < 3800) break;
     }
-    if (stopped(s) || (!batch.eligible && batch.working != batch.russian)) s->out_n = 0;
+    if (stopped(s)) s->out_n = 0;
     if (s->out_n) {
         qsort(s->out, s->out_n, sizeof(*s->out), pt_cmp);
         if (!cached) ports_save(s, ports, pn);

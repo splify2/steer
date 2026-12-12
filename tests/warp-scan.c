@@ -253,11 +253,19 @@ int main(void) {
     assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.rufilt == 55 && !live);
     assert(s.out_n && s.out[0].cls == WB_RU_FALLBACK && strstr(s.why, WB_COUNTRY_RESERVE_MSG));
     mode = 8; checks = 0; s.deadline_ms = 0;
-    assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
+    assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.out_n && s.out[0].cls == WB_RU_FALLBACK);
+    s.xcc_n = 0;
+    mode = 5; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 27 && !strcmp(s.out[0].cc, "FI"));
+    mode = 6; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.out[0].cls == WB_RU_FALLBACK);
+    s.cc = exclude; s.cc_n = 1; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 2 && s.out[0].cls == WB_GOOD);
+    s.cc = only; s.xcc_n = 1;
     mode = 6; checks = 0; s.deadline_ms = 0; s.cc_n = 1;
     assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
     s.cc_n = 0;
-    puts("PASS WARP country: all four rounds, RU fallback only when all working colos are RU and no allowlist");
+    puts("PASS WARP country: foreign first, RU reserve with unknown colo, explicit allowlist");
 
     s.allow_ru_fallback = 0; checks = 0; probe_ms = 300; begin = now;
     s.deadline_ms = now + 13000;

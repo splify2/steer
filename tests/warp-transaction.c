@@ -903,6 +903,18 @@ static void live_country(void) {
     reset_live_geo(m);
     assert(member_alive(m) == 1 && live_traces == 1 && m->verdict == 1 && m->observed_at);
 
+    check_owner(m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_RESERVE),
+                "повторное обнаружение резерва без фильтра");
+    check_owner(!auto_one(&w, 0, 0), "после выбора резерва выдерживается пауза");
+    verify_offset += w.policy.delay;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("country miss", w.snapshot) >= 0 && !fflush(w.snapshot));
+    check_owner(auto_one(&w, 0, 0) && m->ok && !strcmp(m->ip, "192.0.2.77"),
+                "ищем зарубежную точку и сохраняем резерв");
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    assert(!owner_errors);
+
     /* A new helper after apply has no live sample/deadline even with the same endpoint. */
     w.xcc_n = 1;
     reset_live_geo(m);

@@ -318,6 +318,25 @@ static void pt_load(const struct wb *w, struct member *m) {
     fclose(f);
 }
 
+static int ru_reserve(const struct member *m) {
+    const struct wb *w = m->owner;
+    return m->awg && wb_ru_reserve(w->cc, w->cc_n, w->xcc, w->xcc_n, !m->strict);
+}
+static int on_reserve(const struct member *m) {
+    return !strcmp(m->country_reason ?: "", WB_COUNTRY_RESERVE);
+}
+static void set_reserve(struct member *m, int reserve) {
+    if (reserve) {
+        if (on_reserve(m)) return;
+        LOG("%s: %s — %s\n", m->name, WB_COUNTRY_RESERVE, WB_COUNTRY_RESERVE_MSG);
+        m->country_reason = WB_COUNTRY_RESERVE;
+        m->geo_repick_at = mono_s() + m->owner->policy.delay;
+    } else if (on_reserve(m)) {
+        m->country_reason = NULL;
+        m->geo_repick_at = 0;
+    }
+}
+
 /* Поставить точку члену: файл и событие демону. */
 static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int fresh, const struct wb_shape *shape) {
     char ep[40];
@@ -330,7 +349,8 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
     opt_reset(w, m);
-    m->country_reason = p->cls == WB_RU_FALLBACK ? WB_COUNTRY_RESERVE : NULL;
+    m->country_reason = NULL;
+    set_reserve(m, p->cls == WB_RU_FALLBACK);
     m->pair = shape ? shape->pair : (struct wb_pair){-1, -1};
     m->generation++;
     snprintf(m->colo, sizeof(m->colo), "%s", p->colo);
@@ -546,16 +566,9 @@ static void observe_live_geo(struct member *m, const struct wb_pt *p) {
     m->observed = *p;
     m->observed_at = time(NULL);
     m->verdict = p->warp ? wb_geo_verdict(p, w->cc, w->cc_n, w->xcc, w->xcc_n, 0) : -1;
-    if (m->verdict != 0)
-        m->geo_repick_at = 0;
-    if (m->verdict == 0 && !strcmp(wb_colo_country(p), "RU")) {
-        if (strcmp(m->country_reason ?: "", WB_COUNTRY_RESERVE))
-            LOG("%s: %s — российская колония %s не проходит фильтр; оставляю до подтверждения подходящей точки\n",
-                m->name, WB_COUNTRY_RESERVE, p->colo);
-        m->country_reason = WB_COUNTRY_RESERVE;
-    } else if (p->cc[0] && !strcmp(m->country_reason ?: "", WB_COUNTRY_RESERVE)) {
-        m->country_reason = NULL;
-    }
+    if (p->warp && *wb_colo_country(p))
+        set_reserve(m, !strcmp(wb_colo_country(p), "RU") && (ru_reserve(m) || m->verdict == 0));
+    if (m->verdict != 0 && !on_reserve(m)) m->geo_repick_at = 0;
     if (strcmp(m->colo, p->colo) || strcmp(m->seen, p->seen)) m->pt_saved = 0;
     strcpy(m->colo, p->colo);
     strcpy(m->seen, p->seen);
@@ -609,6 +622,8 @@ static int member_alive(struct member *m) {
         m->observed_at = m->geo.sampled;
         m->verdict = m->geo.verdict;
         pthread_mutex_unlock(&m->geo.mu);
+        if (m->awg && m->verdict >= 0 && *wb_colo_country(&m->observed))
+            set_reserve(m, m->verdict == 1 && ru_reserve(m) && !strcmp(wb_colo_country(&m->observed), "RU"));
         return echo || (m->observed_at && m->verdict >= 0);
     }
     if (echo && m->geo_probe_at && mono_s() < m->geo_probe_at) return 1;
@@ -1422,7 +1437,8 @@ int wb_diag_child(const struct pk_args *a) {
         sc.rot = (unsigned)(slot - 1);
         sc.diagnostic = diagnostic_point;
         sc.arg = &out.points;
-        sc.allow_ru_fallback = !m->strict && !match_country;
+        sc.allow_ru_fallback = !m->strict;
+        sc.match_country = match_country;
         out.points.country_miss = wb_scan_profiles(&sc, &out.shape) != 0 && sc.rufilt;
         for (size_t i = 0; i < sc.out_n; i++)
             diagnostic_point(&out.points, &sc.out[i], WB_ELIGIBLE);
@@ -1473,7 +1489,9 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     int ignore_ports = !w->mq && reset_stale_ports(w);
     char scan_until[32];
     snprintf(scan_until, sizeof scan_until, "%lld", (long long)(stop - 2));
-    if (work->t.flags & WB_MATCH_COUNTRY)
+    if ((work->t.flags & WB_MATCH_COUNTRY) && on_reserve(m) && m->verdict == 1)
+        LOG("%s: работает российский резерв — ищу зарубежную точку WARP\n", m->name);
+    else if (work->t.flags & WB_MATCH_COUNTRY)
         LOG("%s: колония %s не проходит фильтр стран — ищу подходящую точку WARP\n", m->name, m->observed.colo);
     else if (work->dir >= 0)
         LOG("%s: разведка точек WARP по запросу пользователя\n", m->name);
@@ -1697,8 +1715,11 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             if (!trace && (m->strict || country))
                 return "geo_unknown";
             int verdict = wb_geo_verdict(&p->geo, w->cc, w->cc_n, w->xcc, w->xcc_n, 0);
+            const char *cc = wb_colo_country(&p->geo);
+            int reserve = !strcmp(cc, "RU") && ru_reserve(m);
+            if (country == VERIFY_MATCH && (!*cc || reserve)) return *cc ? "geo_rejected" : "geo_unknown";
             if ((m->strict || country) && verdict != 1 &&
-                !(country == VERIFY_RESERVE && !m->strict && !strcmp(wb_colo_country(&p->geo), "RU")))
+                !((country == VERIFY_RESERVE || country == VERIFY_REPAIR) && reserve))
                 return verdict ? "geo_unknown" : "geo_rejected";
             traffic |= trace;
         }
@@ -1754,19 +1775,21 @@ static const struct wb_candidate *find_token(struct wb *w, struct member *m, con
     int ok = !wb_reg_load(w->scan.reg_path, &r) && !sc_hash(SC_SHA256, &r, sizeof r, b.profile);
     wb_reg_wipe(&r);
     const struct wb_candidate *c = ok ? wb_candidate_find(&w->candidates, &b, mono_s(), work->t.candidate) : NULL;
-    return c && c->ru_fallback && (m->strict || m->ok) ? NULL : c;
+    return c && c->ru_fallback && (m->ok || !ru_reserve(m)) ? NULL : c;
 }
 static const struct wb_candidate *replacement(struct wb *w, struct member *m, int flags, int retry_current) {
     const struct wb_candidate *best = NULL, *cur = NULL;
     int rank = 6;
     for (int k = 0; k < w->candidates.n; k++) {
         const struct wb_candidate *c = &w->candidates.pt[k];
-        if (c->verdict != WB_ELIGIBLE || (c->ru_fallback && (m->ok || m->strict)))
+        if (c->verdict != WB_ELIGIBLE || (c->ru_fallback && (m->ok || !ru_reserve(m))))
             continue;
         if (flags & WB_MATCH_COUNTRY) {
             struct wb_pt p = {.warp = c->warp > 0};
             strcpy(p.colo, c->colo);
             strcpy(p.cc, c->cc);
+            const char *cc = wb_colo_country(&p);
+            if (!*cc || (!strcmp(cc, "RU") && ru_reserve(m))) continue;
             if (wb_geo_verdict(&p, w->cc, w->cc_n, w->xcc, w->xcc_n, 0) != 1) continue;
         }
         if (!strcmp(c->ip, m->ip) && c->port == m->port) {
@@ -2135,9 +2158,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         m->pin_since = pin;
                         m->colo[0] = m->seen[0] = 0;
                         m->geo_repick_at = 0;
-                        m->country_reason = cand && cand->ru_fallback && !strcmp(wb_colo_country(&p.geo), "RU")
-                                                ? WB_COUNTRY_RESERVE : NULL;
-                        if (m->country_reason) LOG("%s: %s\n", m->name, WB_COUNTRY_RESERVE_MSG);
+                        m->country_reason = NULL;
+                        set_reserve(m, ru_reserve(m) && !strcmp(wb_colo_country(&p.geo), "RU"));
                         m->pt_saved = 0;
                         if (act == WB_ROTATE)
                             m->reg = rotated;
@@ -2505,7 +2527,8 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (!m->have_reg || !m->ip[0])
         return 0;
     int check_point = 0;
-    int geo_rejected = m->ok && !m->strict && m->verdict == 0 && live_geo_fresh(m, time(NULL));
+    int reserve = m->awg && on_reserve(m);
+    int geo_rejected = m->ok && (reserve || (!m->strict && m->verdict == 0 && live_geo_fresh(m, time(NULL))));
     int action = 0;
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
@@ -2517,9 +2540,9 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         } else if (!m->ok && !timed && !w->repair_off && m->fails >= WB_FAILS)
             action = m->replaced + 1 >= WB_REKEY_AT ? WB_ROTATE : WB_REPICK;
         else if (geo_rejected) {
-            if (mono_s() >= m->geo_repick_at) {
+            if (!w->repair_off && mono_s() >= m->geo_repick_at) {
                 action = WB_REPICK;
-                m->geo_repick_at = mono_s() + WB_LIVE_GEO_S;
+                m->geo_repick_at = mono_s() + (reserve ? w->policy.delay : WB_LIVE_GEO_S);
             }
         } else if (m->ok && optimize)
             check_point = 1;
