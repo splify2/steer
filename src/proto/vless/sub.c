@@ -371,107 +371,137 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
 
 static int sj_bool(struct sj *j);
 
-/* streamSettings: транспорт, security и всё, что зависит от них. */
+static void xray_security(struct sj *j, struct vless_node *n) {
+    int reality = !strcmp(n->security, "reality");
+    char password[sizeof n->pbk] = "";
+    int f2 = 1;
+    char k2[64];
+    while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
+        sj_ws(j);
+        if (!strncmp(j->p, "null", 4)) { sj_skip(j); continue; }
+        if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
+        else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, n->fp, sizeof(n->fp));
+        else if (reality && !strcmp(k2, "password")) sj_str(j, password, sizeof password);
+        else if (reality && !strcmp(k2, "publicKey")) sj_str(j, n->pbk, sizeof(n->pbk));
+        else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
+        else if (reality && (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv"))) {
+            char *pv = malloc(4096);
+            if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
+            else { n->pqv = SL_FULL; sj_skip(j); }
+        }
+        else if (reality) sj_skip(j);
+        else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
+            char pv[1100] = "";
+            sj_str(j, pv, sizeof pv);
+            sl_add_pins(n, pv, 0);
+        }
+        else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
+            char vv[300] = "";
+            sj_str(j, vv, sizeof vv);
+            sl_set_vcn(n, vv);
+        }
+        else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
+        else if (!strcmp(k2, "echConfigList")) {
+            char ev[1400] = "";
+            sj_str(j, ev, sizeof ev);
+            sl_set_ech(n, ev);
+        }
+        else sj_skip(j);
+    }
+    /* У REALITY непустой password заменяет publicKey независимо от порядка ключей. */
+    if (password[0]) strcpy(n->pbk, password);
+}
+
+/* Сначала запоминаем начало секций. Выбор транспорта и защиты может идти
+ * последним. Из невыбранных секций нельзя брать даже ошибку обрезки. */
 static void xray_stream(struct sj *j, struct vless_node *n) {
+    enum { NET, METHOD, SEC, TLS, REALITY, RAW, TCP, WS, HU, GRPC, XHTTP, SPLIT, COUNT };
+    static const char *const keys[COUNT] = {
+        "network", "method", "security", "tlsSettings", "realitySettings",
+        "rawSettings", "tcpSettings", "wsSettings", "httpupgradeSettings",
+        "grpcSettings", "xhttpSettings", "splithttpSettings"
+    };
+    const char *section[COUNT] = {0};
     int first = 1;
     char k[64];
-    struct upg_cfg ws, hu;
-    memset(&ws, 0, sizeof(ws));
-    memset(&hu, 0, sizeof(hu));
-    while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (!strcmp(k, "network")) {
-            sj_str(j, n->type, sizeof(n->type));
-            /* raw — каноническое имя tcp у Xray с 24.9.30; панели пишут его всё чаще. */
-            if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
-            if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
-            /* websocket — второе имя ws у Xray (infra/conf: case "ws", "websocket"). */
-            if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
-        }
-        else if (!strcmp(k, "tcpSettings") || !strcmp(k, "rawSettings")) {
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (strcmp(k2, "header") != 0) { sj_skip(j); continue; }
-                int f3 = 1;
-                char k3[64], ty[16] = "";
-                while (sj_obj_key(j, &f3, k3, sizeof(k3)) == 0) {
-                    if (!strcmp(k3, "type")) sj_str(j, ty, sizeof ty); else sj_skip(j);
-                }
-                if (!strcmp(ty, "http")) n->tcp_http = 1;
+    sj_ws(j);
+    if (*j->p != '{') { sj_skip(j); return; }
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        sj_ws(j);
+        for (int i = 0; i < COUNT; i++) {
+            if (ci_eq(k, keys[i])) {
+                section[i] = *j->p == (i <= SEC ? '"' : '{') ? j->p : NULL;
+                break;
             }
         }
-        else if (!strcmp(k, "wsSettings")) xray_upg(j, &ws, 0);
-        else if (!strcmp(k, "httpupgradeSettings")) xray_upg(j, &hu, 1);
-        else if (!strcmp(k, "security")) sj_str(j, n->security, sizeof(n->security));
-        else if (!strcmp(k, "realitySettings") || !strcmp(k, "tlsSettings")) {
-            /* Оба объекта несут serverName и fingerprint; publicKey и shortId бывают только
-             * у reality. Разбирать их одним куском можно потому, что имена полей не спорят:
-             * узел объявляет ровно один из двух. */
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
-                else if (!strcmp(k2, "fingerprint")) sj_str_soft(j, n->fp, sizeof(n->fp));
-                else if (!strcmp(k2, "publicKey")) sj_str(j, n->pbk, sizeof(n->pbk));
-                else if (!strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
-                else if (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv")) {
-                    char *pv = malloc(4096);
-                    if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
-                    else { n->pqv = SL_FULL; sj_skip(j); }
-                }
-                else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
-                    char pv[1100] = "";
-                    sj_str(j, pv, sizeof pv);
-                    sl_add_pins(n, pv, 0);
-                }
-                else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
-                    char vv[300] = "";
-                    sj_str(j, vv, sizeof vv);
-                    sl_set_vcn(n, vv);
-                }
-                else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
-                else if (!strcmp(k2, "echConfigList")) {
-                    char ev[1400] = "";
-                    sj_str(j, ev, sizeof ev);
-                    sl_set_ech(n, ev);
-                }
-                else sj_skip(j);
-            }
-        } else if (!strcmp(k, "grpcSettings")) {
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "serviceName")) sj_str(j, n->service, sizeof(n->service));
-                else sj_skip(j);
-            }
-        } else if (!strcmp(k, "xhttpSettings") || !strcmp(k, "splithttpSettings")) {
+        sj_skip(j);
+    }
+    const char *end = j->p;
+    const char *net = section[METHOD] ? section[METHOD] : section[NET];
+    if (net) {
+        j->p = net;
+        sj_str(j, n->type, sizeof n->type);
+    }
+    if (section[SEC]) {
+        j->p = section[SEC];
+        sj_str(j, n->security, sizeof n->security);
+    }
+    for (char *p = n->type; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    for (char *p = n->security; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+    if (!strcmp(n->type, "raw")) strcpy(n->type, "tcp");
+    if (!strcmp(n->type, "splithttp")) strcpy(n->type, "xhttp");
+    if (!strcmp(n->type, "websocket")) strcpy(n->type, "ws");
+
+    const char *sec = !strcmp(n->security, "tls") ? section[TLS] :
+                      !strcmp(n->security, "reality") ? section[REALITY] : NULL;
+    if (sec) {
+        j->p = sec;
+        xray_security(j, n);
+    }
+    first = 1;
+    if (!strcmp(n->type, "tcp") && (section[RAW] || section[TCP])) {
+        j->p = section[RAW] ? section[RAW] : section[TCP];
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
             sj_ws(j);
-            const char *settings = j->p;
-            int f2 = 1;
-            char k2[64];
-            while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-                if (!strcmp(k2, "path")) sj_str(j, n->path, sizeof(n->path));
-                else if (!strcmp(k2, "mode")) sj_str(j, n->mode, sizeof(n->mode));
-                else if (!strcmp(k2, "host")) sj_str(j, n->http_host, sizeof(n->http_host));
+            if (strcmp(k, "header") || *j->p != '{') { sj_skip(j); continue; }
+            int f = 1;
+            char ty[16] = "";
+            while (sj_obj_key(j, &f, k, sizeof k) == 0) {
+                if (!strcmp(k, "type")) sj_str(j, ty, sizeof ty);
                 else sj_skip(j);
             }
-            size_t len = (size_t)(j->p - settings);
-            char *raw = strndup(settings, len);
-            if (raw) {
-                sl_parse_extra(n, raw);
-                free(raw);
-            } else {
-                n->xh_extra = 1;
-            }
-        } else sj_skip(j);
+            n->tcp_http = !strcmp(ty, "http");
+        }
+    } else if (!strcmp(n->type, "grpc") && section[GRPC]) {
+        j->p = section[GRPC];
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "serviceName")) sj_str(j, n->service, sizeof n->service);
+            else sj_skip(j);
+        }
+    } else if (!strcmp(n->type, "xhttp") && (section[XHTTP] || section[SPLIT])) {
+        const char *settings = section[XHTTP] ? section[XHTTP] : section[SPLIT];
+        j->p = settings;
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "path")) sj_str(j, n->path, sizeof n->path);
+            else if (!strcmp(k, "mode")) sj_str(j, n->mode, sizeof n->mode);
+            else if (!strcmp(k, "host")) sj_str(j, n->http_host, sizeof n->http_host);
+            else sj_skip(j);
+        }
+        char *raw = strndup(settings, (size_t)(j->p - settings));
+        if (raw) { sl_parse_extra(n, raw); free(raw); }
+        else n->xh_extra = 1;
+    } else if ((!strcmp(n->type, "ws") && section[WS]) ||
+               (!strcmp(n->type, "httpupgrade") && section[HU])) {
+        struct upg_cfg u = {0};
+        int hu = !strcmp(n->type, "httpupgrade");
+        j->p = section[hu ? HU : WS];
+        xray_upg(j, &u, hu);
+        strcpy(n->path, u.path);
+        strcpy(n->http_host, u.host);
+        strcpy(n->headers, u.headers);
+        n->headers_bad = u.bad;
     }
-    const struct upg_cfg *u = !strcmp(n->type, "ws") ? &ws : !strcmp(n->type, "httpupgrade") ? &hu : NULL;
-    if (u) {
-        snprintf(n->path, sizeof(n->path), "%s", u->path);
-        snprintf(n->http_host, sizeof(n->http_host), "%s", u->host);
-        snprintf(n->headers, sizeof(n->headers), "%s", u->headers);
-        n->headers_bad = u->bad;
-    }
+    j->p = end;
 }
 
 /* settings исходящего vless: vnext[0] — адрес, порт и первый пользователь.

@@ -1614,6 +1614,24 @@ int main(void) {
         check("конфиг xhttp с чужим wsSettings: путь xhttp", "/x", n ? nodes[0].path : "");
         n = vless_parse_sub(XO("{\"network\":\"splithttp\",\"splithttpSettings\":{\"path\":\"/split\"}}"), nodes, 4, &st);
         check("Xray splithttp: path", "/split", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"realitySettings\":{\"password\":\"new\",\"publicKey\":\"old\",\"serverName\":\"mask\"},"
+                               "\"tlsSettings\":{\"serverName\":\"wrong\"},\"security\":\"reality\"}"), nodes, 4, &st);
+        check("Reality: password главнее publicKey", "new", n ? nodes[0].pbk : "");
+        check("Reality: не брать SNI из tlsSettings", "mask", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"security\":\"REALITY\",\"realitySettings\":{\"password\":\"key\"}}"), nodes, 4, &st);
+        check("Reality: одного password достаточно", "key", n ? nodes[0].pbk : "");
+        n = vless_parse_sub(XO("{\"method\":\"WebSocket\",\"network\":\"tcp\",\"wsSettings\":{\"path\":\"/w\"}}"), nodes, 4, &st);
+        check("Xray: method главнее network, регистр свободный", "/w", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/x\"},"
+                               "\"splithttpSettings\":{\"path\":\"/old\"}}"), nodes, 4, &st);
+        check("Xray: xhttpSettings главнее splithttpSettings", "/x", n ? nodes[0].path : "");
+        n = vless_parse_sub(XO("{\"network\":\"raw\",\"rawSettings\":{},\"tcpSettings\":{\"header\":{\"type\":\"http\"}},"
+                               "\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"ok\"},"
+                               "\"realitySettings\":{\"serverName\":\"wrong\",\"pqv\":\"invalid\"}}"), nodes, 4, &st);
+        check("Xray: rawSettings главнее tcpSettings, Reality не выбрана", "ok", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":null,\"security\":\"tls\","
+                               "\"tlsSettings\":{\"serverName\":\"ok\"}}"), nodes, 4, &st);
+        check("Xray: null вместо настроек не теряет следующие поля", "ok", n ? nodes[0].sni : "");
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);
