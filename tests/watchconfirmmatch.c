@@ -20,7 +20,10 @@ static struct helper h = { .cmd = "fixture", .name = "a", .st.running = 1 };
 struct watchd *watchd_fixture(int on, int hold, int running);
 static long delay;
 static int arms;
-void __wrap_loop_timer_set(struct loop_timer *t, int64_t ms) {
+/* Компоновщик не проверяет типы при --wrap. В частности, на ARM32
+ * long и int64_t передаются по-разному. */
+extern __typeof__(loop_timer_set) __wrap_loop_timer_set;
+void __wrap_loop_timer_set(struct loop_timer *t, long ms) {
     (void)t;
     delay = ms;
     arms++;
