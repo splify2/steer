@@ -236,7 +236,10 @@ fi
 
 echo "venc: REALITY с гибридом X25519MLKEM768 и подписью ML-DSA-65"
 DEST=${VENC_DEST:-www.apple.com}
-if python3 -c "import socket,sys; socket.create_connection(('$DEST',443),3).close()" 2>/dev/null; then
+# Для локальной проверки можно поднять маскировочный TLS-сервер на свободном порту.
+DEST_PORT=${VENC_DEST_PORT:-443}
+SNI=${VENC_SNI:-$DEST}
+if python3 -c 'import socket,sys; socket.create_connection((sys.argv[1],int(sys.argv[2])),3).close()' "$DEST" "$DEST_PORT" 2>/dev/null; then
 	xray_cmd x25519 >"$W/x25519.txt"
 	PRIV=$(awk '/PrivateKey/{print $2}' "$W/x25519.txt")
 	PUB=$(awk '/Password|PublicKey/{print $NF}' "$W/x25519.txt" | head -1)
@@ -248,10 +251,10 @@ if python3 -c "import socket,sys; socket.create_connection(('$DEST',443),3).clos
 	SID=0123456789abcdef
 	for variant in plain mldsa; do
 		port; p=$PORT
-		python3 - "$W" "reality-$variant" "$p" "$UUID" "$DEST" "$PRIV" "$SID" "$variant" "$SEED" <<'PY'
+		python3 - "$W" "reality-$variant" "$p" "$UUID" "$DEST" "$PRIV" "$SID" "$variant" "$SEED" "$DEST_PORT" "$SNI" <<'PY'
 import json, os, sys
-w, name, port, uuid, dest, priv, sid, variant, seed = sys.argv[1:10]
-rs = {"show": False, "dest": dest + ":443", "serverNames": [dest], "privateKey": priv, "shortIds": [sid]}
+w, name, port, uuid, dest, priv, sid, variant, seed, dest_port, sni = sys.argv[1:12]
+rs = {"show": False, "dest": dest + ":" + dest_port, "serverNames": [sni], "privateKey": priv, "shortIds": [sid]}
 if variant == "mldsa": rs["mldsa65Seed"] = seed
 srv = {"log": {"loglevel": "warning"},
        "inbounds": [{"port": int(port), "listen": "127.0.0.1", "protocol": "vless",
@@ -266,7 +269,7 @@ PY
 		# молчит; снято тем же клиентом против Xray 26.9.9: 7 из 10 запусков, при паузе 0,5 с — ни одного).
 		# Порт уже открыт, а сервер ещё нет, поэтому пауза здесь, а не в wait_port.
 		sleep 1
-		base="vless://$UUID@localhost:$p?encryption=none&type=tcp&security=reality&sni=$DEST&pbk=$PUB&sid=$SID&fp=chrome"
+		base="vless://$UUID@localhost:$p?encryption=none&type=tcp&security=reality&sni=$SNI&pbk=$PUB&sid=$SID&fp=chrome"
 		STEER_PQ_TRACE=1 "$PROBE" bulk "$base#r" "$ECHO" 1 >"$W/r-$variant.probe" 2>&1 && rc=0 || rc=$?
 		[ $rc -eq 0 ] || { sed 's/^/      /' "$W/r-$variant.probe"; srvlog "reality-$variant"; }
 		result "reality ($variant): 1 МБ туда и обратно" $rc
@@ -281,7 +284,7 @@ PY
 		xray_stop
 	done
 else
-	echo "  ПРОПУЩЕНО: маскировочный сайт $DEST:443 недоступен (VENC_DEST=…). Это не падение."
+	echo "  ПРОПУЩЕНО: маскировочный сайт $DEST:$DEST_PORT недоступен (VENC_DEST=…). Это не падение."
 fi
 
 echo

@@ -43,6 +43,8 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
     vless_uuid_parse(n.uuid, uuid);
     size_t rn = vless_build_request(uuid, VLESS_CMD_TCP, NULL, ip, (uint16_t)port, n.flow, req, sizeof req);
     unsigned char *out = malloc(total ? total : 1), *in = malloc(total + 64), *buf = malloc(1 << 15);
+    int result = 1;
+    if (!rn || !out || !in || !buf) goto done;
     for (size_t i = 0; i < total; i++) out[i] = (unsigned char)((i * 2654435761u) >> 13);
     size_t sent = 0, recvd = 0;
     int hdr_done = 0, first = 1;
@@ -54,40 +56,46 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
             size_t k = 1 + (seed >> 8) % 20000;
             if (sent + k > total) k = total - sent;
             unsigned char *w = malloc(rn + k);
+            if (!w) goto done;
             size_t wn = 0;
             if (first) { memcpy(w, req, rn); wn = rn; first = 0; }
             memcpy(w + wn, out + sent, k);
             wn += k;
             rc = transport_write(&t, w, wn);
             free(w);
-            if (rc) { printf("запись после %zu байт: %s\n", sent, transport_strerror(rc)); return 1; }
+            if (rc) { printf("запись после %zu байт: %s\n", sent, transport_strerror(rc)); goto done; }
             sent += k;
         }
-        for (;;) {
+        while (recvd < total) {
             struct pollfd p = { .fd = transport_fd(&t), .events = POLLIN };
             if (!transport_has_data(&t) && poll(&p, 1, sent < total ? 0 : 5000) <= 0) break;
             size_t got = 0;
             rc = transport_read(&t, buf, 1 << 15, &got);
-            if (rc) { printf("чтение после %zu байт: %s\n", recvd, transport_strerror(rc)); return 1; }
+            if (rc) { printf("чтение после %zu байт: %s\n", recvd, transport_strerror(rc)); goto done; }
             if (!got) { if (sent >= total) continue; break; }
             const unsigned char *d = buf;
             size_t dn = got;
             if (!hdr_done) {
                 size_t skip = 0;
-                if (vless_parse_response(buf, got, &skip)) { printf("ответ не VLESS\n"); return 1; }
+                if (vless_parse_response(buf, got, &skip)) { printf("ответ не VLESS\n"); goto done; }
                 d += skip; dn -= skip; hdr_done = 1;
             }
-            if (recvd + dn > total) { printf("лишние данные\n"); return 1; }
+            if (recvd + dn > total) { printf("лишние данные\n"); goto done; }
             memcpy(in + recvd, d, dn);
             recvd += dn;
         }
         /* Всё отправлено, а за 5 с ожидания не пришло ни байта: зависание, а не повод ждать вечно. */
-        if (sent >= total && recvd == before) { printf("зависание: получено %zu из %zu\n", recvd, total); return 1; }
+        if (sent >= total && recvd == before) { printf("зависание: получено %zu из %zu\n", recvd, total); goto done; }
     }
     int same = memcmp(in, out, total) == 0;
     printf("%d МБ туда и обратно: %s\n", mb, same ? "совпали" : "РАЗНЫЕ");
+    result = !same;
+done:
+    free(out);
+    free(in);
+    free(buf);
     transport_close(&t);
-    return same ? 0 : 1;
+    return result;
 }
 
 /* Между соединениями стенд может остановиться и дать сделать что-то с сервером снаружи (перезапуск: у нового
