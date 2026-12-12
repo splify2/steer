@@ -727,6 +727,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     int create_new = !staged && (!cached || rotate);
+    int proof_saved = 0;
     char cached_id[sizeof r->id] = "";
     if (cached && !rotate) strcpy(cached_id, r->id);
     if (staged && wb_reg_load(pending, r)) {
@@ -752,6 +753,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         create_new = 1;
     }
     if (staged) {
+        proof_saved = !*r->step && !*r->verified;
         x.unknown = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
         keep = 1;
     }
@@ -829,10 +831,10 @@ next:
             goto advance;
         }
         r->step[0] = 0;
-        if (wb_reg_save(pending, r)) goto io_error;
     }
     if ((masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
         /* При смене транспорта старое рукопожатие не подтверждает новый ключ. */
+        proof_saved = 0;
         r->verified[0] = 0;
         strcpy(r->step, "enrolling");
         if (wb_reg_save(pending, r)) goto io_error;
@@ -853,7 +855,7 @@ verify:
     if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
         /* Пока проба не завершена, в .pending нет действующего подтверждения. */
         r->verified[0] = 0;
-        if (wb_reg_save(pending, r)) goto io_error;
+        if (!proof_saved && wb_reg_save(pending, r)) goto io_error;
         if (cancelled(&x, why, wn)) goto end;
         if (now_ms() + 1500 >= x.deadline_ms) {
             snprintf(why, wn, "job_deadline");

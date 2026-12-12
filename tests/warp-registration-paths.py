@@ -133,7 +133,14 @@ with tempfile.TemporaryDirectory() as tmp:
     lines, _ = run(d, LATE_PROOF='1')
     assert lines[-1].split(':')[0] == 'job_deadline', lines
     assert (d/'one.pending').exists() and not (d/'one').exists()
-    assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+    with (d/'one.pending').open('rb') as previous:
+        lines, _ = run(d, 121, LATE_PROOF='1')
+        assert lines[-1] == 'job_deadline'
+        assert os.fstat(previous.fileno()).st_ino == (d/'one.pending').stat().st_ino, 'лишняя запись .pending'
+    ledger = d/'warp-registration/ledger'
+    with ledger.open('rb') as previous:
+        assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+        assert os.fstat(previous.fileno()).st_ino == ledger.stat().st_ino, 'лишняя запись бюджета при проверке'
 
 # Возобновление после срока задания не получает квитанции на создание.
 # При отказе PATCH или пробы новое устройство внутри этого вызова не создаём.
