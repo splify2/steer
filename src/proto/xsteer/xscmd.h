@@ -3,6 +3,7 @@
 #define STEER_XSCMD_H
 
 struct pk_out;
+int cmd_xsteer_lossless(const char *path, int port);
 int cmd_xsteer_dns(const char *path, int port);
 int cmd_xsteer_service(const char *path, const char *digest, const char *output);
 

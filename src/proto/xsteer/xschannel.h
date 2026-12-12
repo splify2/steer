@@ -17,4 +17,12 @@ int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
 void xs_session_stop(struct xs_session *s);
 int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n);
 int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p, size_t *n);
+struct xs_datagrams {
+    struct tls13_keys tx, rx;
+    uint64_t seq, top, seen, until;
+};
+int xs_datagrams_start(struct xs_datagrams *d, const struct xs_session *s);
+void xs_datagrams_stop(struct xs_datagrams *d);
+int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n);
+int xs_datagram_open(struct xs_datagrams *d, uint8_t *packet, size_t n);
 #endif

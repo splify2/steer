@@ -15,6 +15,7 @@
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
 int main(int argc, char **argv) {
     REQUIRE(argc == 5 || argc == 7);
+    int dg = -1, loss = argc > 5 && !strcmp(argv[5],"loss");
     int hub = !strcmp(argv[1], "hub"), port = atoi(argv[3]), fd;
     struct xs_conf c;
     struct xs_secrets sec;
@@ -28,12 +29,12 @@ int main(int argc, char **argv) {
             struct qc_srv_cfg cfg = { .bind_host = "127.0.0.1",
                 .cert_der = qc_cert_der, .cert_n = sizeof qc_cert_der,
                 .key_der = qc_key_der, .key_n = sizeof qc_key_der };
-            fd = xs_quic_serve(&cfg, &p);
+            fd = xs_quic_serve(&cfg, &p, loss ? &dg : NULL);
             REQUIRE(fd >= 0);
             printf("%u\n", p); fflush(stdout);
         } else {
             struct qc_cfg cfg = { .host = "127.0.0.1", .port = (uint16_t)port, .insecure = 1, .sni = "localhost" };
-            fd = xs_quic_connect(&cfg);
+            fd = xs_quic_connect(&cfg, loss ? &dg : NULL);
         }
     } else {
         struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
@@ -52,8 +53,34 @@ int main(int argc, char **argv) {
     struct xs_session s;
     int link = argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending"));
     int dns = argc > 5 && !strcmp(argv[5], "dns");
-    uint16_t mask = argc == 5 ? XS_TUN : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns ? 0 : link ? 1 : 2));
+    uint16_t mask = argc == 5 ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss ? 0 : link ? 1 : 2));
+    if (loss) {
+        struct xs_datagrams d;
+        REQUIRE(dg >= 0 && !xs_datagrams_start(&d, &s));
+        uint8_t packet[1132], saved[1132];
+        if (!hub) {
+            memcpy(packet+16, "test", 4);
+            REQUIRE(!xs_datagram_seal(&d, packet, 4));
+            REQUIRE(send(dg, packet, 36, 0) == 36);
+        }
+        struct pollfd ready = { .fd = dg, .events = POLLIN };
+        REQUIRE(poll(&ready, 1, 3000) > 0 && recv(dg, packet, sizeof(packet), 0) == 36);
+        memcpy(saved, packet, 36);
+        packet[0] ^= 1;
+        REQUIRE(xs_datagram_open(&d, packet, 36));
+        memcpy(packet, saved, 36);
+        REQUIRE(!xs_datagram_open(&d, packet, 36) && !memcmp(packet+16, "test", 4));
+        REQUIRE(xs_datagram_open(&d, saved, 36));
+        if (hub) {
+            REQUIRE(!xs_datagram_seal(&d, packet, 4) && send(dg, packet, 36, 0) == 36);
+            struct pollfd f = { .fd = fd, .events = POLLIN };
+            REQUIRE(poll(&f, 1, 5000) > 0);
+        }
+        close(dg);
+        xs_datagrams_stop(&d);
+        goto done;
+    }
     if (dns) {
         if (hub) REQUIRE(!xs_dns_serve(&s, c.resolver_port));
         else {

@@ -15,7 +15,7 @@
 
 struct bridge {
     struct qc *q;
-    int fd, server, ready, dead;
+    int fd, dg, server, ready, dead;
     uint8_t rx[65536];
     size_t off, n;
 };
@@ -33,7 +33,13 @@ static void receive(void *arg, int64_t sid, const uint8_t *p, size_t n, int fin)
     b->n += n;
 }
 
-static const struct qc_ops ops = { .on_handshake = ready, .on_stream_data = receive };
+/* Переполненная очередь теряет датаграмму, поток продолжает работать. */
+static void datagram(void *arg, const uint8_t *p, size_t n) {
+    struct bridge *b = arg;
+    if (b->dg >= 0 && n > 32 && n <= 1132) send(b->dg, p, n, MSG_NOSIGNAL);
+}
+
+static const struct qc_ops ops = { .on_datagram = datagram, .on_handshake = ready, .on_stream_data = receive };
 
 static void *pump(void *arg) {
     struct bridge *b = arg;
@@ -46,16 +52,21 @@ static void *pump(void *arg) {
             opened = 1;
         }
         size_t room = opened ? qc_stream_room(b->q, 0) : 0;
-        struct pollfd f[2] = {
-            { .fd = qc_fd(b->q), .events = POLLIN },
+        struct pollfd f[3] = {
+            [2] = { .fd = b->dg, .events = POLLIN },
+            [0] = { .fd = qc_fd(b->q), .events = POLLIN },
             { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
         };
         int ms = qc_timeout_ms(b->q);
-        int rc = poll(f, 2, ms < 0 || ms > 1000 ? 1000 : ms);
+        int rc = poll(f, 3, ms < 0 || ms > 1000 ? 1000 : ms);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP))) break;
         if (f[0].revents && qc_on_readable(b->q)) break;
         if (!qc_timeout_ms(b->q) && qc_on_timer(b->q)) break;
+        if (f[2].revents & POLLIN) {
+            ssize_t n = recv(b->dg, tx, 1132, 0);
+            if (n > 0) (void)qc_datagram_send(b->q, tx, (size_t)n);
+        }
         if (b->n) {
             ssize_t n = send(b->fd, b->rx + b->off, b->n, MSG_NOSIGNAL);
             if (n < 0 && errno != EAGAIN && errno != EINTR) break;
@@ -77,12 +88,21 @@ static void *pump(void *arg) {
     qc_close(b->q, 0);
     qc_free(b->q);
     close(b->fd);
+    if (b->dg >= 0) close(b->dg);
     free(b);
     return NULL;
 }
 
-static int start(struct bridge *b) {
-    int fd[2];
+static int start(struct bridge *b, int *dg) {
+    int fd[2], pair[2], cap = 8192;
+    b->dg = -1;
+    if (dg) {
+        *dg = -1;
+        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) goto fail;
+        b->dg = pair[0];
+        *dg = pair[1];
+        for (int j = 0; j < 2; j++) setsockopt(pair[j], SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap));
+    }
     if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd)) {
         b->fd = fd[0];
         pthread_t th;
@@ -93,16 +113,19 @@ static int start(struct bridge *b) {
         close(fd[0]);
         close(fd[1]);
     }
+    if (dg) { close(*dg); *dg = -1; close(b->dg); }
+fail:
     qc_free(b->q);
     free(b);
     return -1;
 }
 
-int xs_quic_connect(const struct qc_cfg *cfg) {
+int xs_quic_connect(const struct qc_cfg *cfg, int *dg) {
     struct bridge *b = calloc(1, sizeof(*b));
     if (!b) return -1;
     struct qc_cfg c = *cfg;
     c.alpn = "xsteer/2";
+    c.datagram_max = dg ? 1200 : 0;
     c.flow_manual = 1;
     c.max_stream_data = c.max_data = sizeof(b->rx);
     c.max_window = c.max_stream_window = sizeof(b->rx);
@@ -110,22 +133,23 @@ int xs_quic_connect(const struct qc_cfg *cfg) {
     c.early_data = 0;
     c.bbr = !c.brutal_bps;
     if (qc_open(&c, &ops, b, &b->q)) { free(b); return -1; }
-    return start(b);
+    return start(b, dg);
 }
 
 #ifdef QC_WITH_SERVER
-int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port) {
+int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
     struct bridge *b = calloc(1, sizeof(*b));
     if (!b) return -1;
     b->server = 1;
     struct qc_srv_cfg c = *cfg;
     c.alpn = "xsteer/2";
+    c.datagram_max = dg ? 1200 : 0;
     c.max_streams = 1;
     if (qc_listen(&c, &ops, b, &b->q)) { free(b); return -1; }
     *port = qc_local_port(b->q);
-    return start(b);
+    return start(b, dg);
 }
 #endif
 #else
-int xs_quic_connect(const struct qc_cfg *cfg) { (void)cfg; return -1; }
+int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; return -1; }
 #endif

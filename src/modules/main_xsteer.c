@@ -28,6 +28,9 @@ static int r_link(const struct pk_args *a) {
     return cmd_xsteer_link(a->npos ? a->pos[0] : pk_opt(a, "config"), pk_opt(a, "name"));
 }
 
+static int r_lossless(const struct pk_args *a) {
+    return cmd_xsteer_lossless(a->pos[0], (int)pk_opt_long(a, "port", 5355, 1, 65535));
+}
 static int r_dns(const struct pk_args *a) {
     return cmd_xsteer_dns(a->pos[0], (int)pk_opt_long(a, "port", 5354, 1, 65535));
 }
@@ -39,6 +42,7 @@ static const struct pk_cmd CMDS[] = {
     { "xsteer", "[<выход>]", 0, 1, "config: device: stream no-stream stream-port:",
       "поднять клиент xsteer: для выхода по его {conf} или для готового устройства (--config, --device)", 0, r_run },
     { "xsteer-peers", "<выход>", 1, 1, "config:", "узлы звезды выхода и его живое состояние", 0, r_peers },
+    { "xsteer-lossless", "ПРОФИЛЬ", 1, 1, "port:", "локальный UDP для xlossless", 0, r_lossless },
     { "xsteer-dns", "ПРОФИЛЬ", 1, 1, "port:", "локальный UDP для xdns", 0, r_dns },
     { "xsteer-enroll", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "заявка и получение сертификата через xlink", 0, r_enroll },
     { "xsteer-fetch", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать опубликованный объект через xdown", 0, r_fetch },

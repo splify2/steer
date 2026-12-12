@@ -118,6 +118,12 @@
         "prog": "bin/xsteer",
         "help": "локальный UDP для xdns",
         "usage": "ПРОФИЛЬ [--port ПОРТ]"
+      },
+      {
+        "name": "xsteer-lossless",
+        "prog": "bin/xsteer",
+        "help": "локальный UDP для xlossless",
+        "usage": "ПРОФИЛЬ [--port ПОРТ]"
       }
     ]
   },

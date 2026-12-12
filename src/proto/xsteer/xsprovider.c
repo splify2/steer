@@ -83,7 +83,7 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
         ch->mode = a[1];
         ch->mask = mask;
     }
-    if (!ch->mask || ch->mask > XS_DNS || (ch->mask & (ch->mask - 1)) ||
+    if (!ch->mask || ch->mask > XS_LOSSLESS || (ch->mask & (ch->mask - 1)) ||
         ch->mode > 2 || (ch->mode == 1 && ch->mask != XS_LINK) ||
         (ch->mode == 2 && ch->mask != XS_DOWN)) return -1;
     ch->until = UINT64_MAX;

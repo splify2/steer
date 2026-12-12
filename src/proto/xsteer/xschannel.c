@@ -6,6 +6,7 @@
 #include "xschannel.h"
 #include "xswire.h"
 #include "wipe.h"
+#include "scrypto.h"
 
 static int take(struct xs_stream *st, const uint8_t **r, size_t *n) {
     if (xs_stream_wait(st, 5, r)) return -1;
@@ -27,7 +28,7 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
         if (take(st, &r, &n) || xs_hs_server_read(hs, sec, r, n, s->key)) return -1;
         for (size_t j = 0; j < c->peer_n; j++)
             if (!memcmp(c->peer[j].pub, s->key, 32)) s->peer = (int)j;
-        if (s->peer < 0) s->channel.mask &= (uint16_t)~(XS_TUN | XS_DNS);
+        if (s->peer < 0) s->channel.mask &= (uint16_t)~(XS_TUN | XS_DNS | XS_LOSSLESS);
         if (!s->channel.mask ||
             xs_hs_server_write(hs, s->mtu, buf, sizeof(buf), &n, &s->tx, &s->rx) ||
             xs_stream_write_raw(st, buf, n) || take(st, &r, &n) ||
@@ -109,4 +110,62 @@ int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p
     *p = b + XS_CHANNEL_HDR;
     *n -= XS_TAG + XS_CHANNEL_HDR;
     return 1;
+}
+
+/* Счётчик xlossless не пересекается со смещениями потока. */
+static int dg_key(struct tls13_keys *k, const uint8_t root[32], enum tls13_aead aead) {
+    const char label[] = "xsteer/2 xlossless";
+    uint8_t buf[44];
+    int rc = sc_hkdf_expand(SC_SHA256, root, 32, label, sizeof(label)-1, buf, sizeof(buf));
+    if (!rc) {
+        k->aead = aead;
+        k->key_n = aead == TLS13_AEAD_AES128 ? 16 : 32;
+        memcpy(k->key, buf, k->key_n);
+        memcpy(k->iv, buf+32, 12);
+        rc = tls13_keys_setup(k);
+    }
+    steer_wipe(buf, sizeof(buf));
+    return rc;
+}
+
+void xs_datagrams_stop(struct xs_datagrams *d) {
+    tls13_keys_free(&d->tx);
+    tls13_keys_free(&d->rx);
+    steer_wipe(d, sizeof(*d));
+}
+
+int xs_datagrams_start(struct xs_datagrams *d, const struct xs_session *s) {
+    memset(d, 0, sizeof(*d));
+    if (s->channel.mask != XS_LOSSLESS || s->channel.mode ||
+        dg_key(&d->tx, s->et.root, s->tx.aead) || dg_key(&d->rx, s->er.root, s->rx.aead)) {
+        xs_datagrams_stop(d);
+        return -1;
+    }
+    d->until = s->channel.until;
+    return 0;
+}
+
+/* Нагрузка начинается на смещении 16, за ней нужно место для тега. */
+int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n) {
+    if (!n || n > 1100 || (uint64_t)time(NULL) >= d->until || d->seq == UINT64_MAX) return -1;
+    d->seq++;
+    for (int i = 0; i < 8; i++) packet[7-i] = (uint8_t)(d->seq >> (i*8));
+    xs_frame_put(packet + 8, 5, 1, 0);
+    return tls13_aead_seal(&d->tx, d->seq, packet, 8, packet+8, n+8, packet+16+n);
+}
+
+int xs_datagram_open(struct xs_datagrams *d, uint8_t *packet, size_t n) {
+    if (n <= 32 || n > 1132 || (uint64_t)time(NULL) >= d->until) return -1;
+    uint64_t seq = 0;
+    for (int i = 0; i < 8; i++) seq = (seq << 8) | packet[i];
+    if (!seq || (seq <= d->top && (d->top-seq >= 64 ||
+        (d->seen & (UINT64_C(1) << (d->top-seq)))))) return -1;
+    if (tls13_aead_open(&d->rx, seq, packet, 8, packet+8, n-8) ||
+        xs_frame_read(packet+8, n-24, 5, 1, 0)) return -1;
+    if (seq > d->top) {
+        d->seen = seq-d->top < 64 ? d->seen << (seq-d->top) : 0;
+        d->top = seq;
+    }
+    d->seen |= UINT64_C(1) << (d->top-seq);
+    return 0;
 }

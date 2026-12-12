@@ -293,7 +293,7 @@ static int service_connect(const struct xs_conf *c) {
     if (!strcmp(c->transport, "quic")) {
         struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
             .sni = c->sni, .insecure = 1, .brutal_bps = c->brutal_bps };
-        fd = xs_quic_connect(&q);
+        fd = xs_quic_connect(&q, NULL);
     } else
 #endif
     {
@@ -385,4 +385,59 @@ done:
     if (fd >= 0) close(fd);
     if (rc < 0) fprintf(stderr, "отказ службы xsteer 2, проверьте профиль, права и файл назначения\n");
     return rc < 0 ? 1 : rc;
+}
+
+/* Ровно один источник на локальный порт, как у подключённого UDP-сокета. */
+int cmd_xsteer_lossless(const char *path, int port) {
+    char err[256];
+    struct xs_conf c;
+    struct xs_secrets sec;
+    if (xs_conf_load(path, XS_ROLE_SPOKE, &c, &sec, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    int fd = -1, dg = -1, local = -1, rc = 1;
+    struct xs_session *s = calloc(1, sizeof(*s));
+    if (!s || !c.trust.enabled || !c.trust.chain_n || !strcmp(c.transport, "tcp")) goto done;
+    local = loop_socket(port, 1);
+    if (local < 0) goto done;
+    struct qc_cfg q = { .host = c.peer[0].endpoint, .port = (uint16_t)c.peer[0].endpoint_port,
+                        .sni = c.sni, .insecure = 1, .brutal_bps = c.brutal_bps };
+    fd = xs_quic_connect(&q, &dg);
+    if (fd < 0 || xs_session_start(s, fd, &c, &sec, 0, XS_LOSSLESS, 0)) goto done;
+    struct xs_datagrams d;
+    if (xs_datagrams_start(&d, s)) goto done;
+    struct sockaddr_in source = {0};
+    struct pollfd f[] = { { .fd = dg, .events = POLLIN }, { .fd = local, .events = POLLIN },
+                          { .fd = fd, .events = POLLIN } };
+    uint8_t packet[1133];
+    for (;;) {
+        int n = poll(f, 3, 30000);
+        if (!n) { rc = 0; break; }
+        if (n < 0 || f[2].revents || (uint64_t)time(NULL) >= d.until) break;
+        if (f[1].revents & POLLIN) {
+            struct sockaddr_in from;
+            socklen_t len = sizeof(from);
+            ssize_t k = recvfrom(local, packet + 16, 1101, 0, (void *)&from, &len);
+            if (k <= 0 || k > 1100) continue;
+            if (!source.sin_port) source = from;
+            if (from.sin_port != source.sin_port || from.sin_addr.s_addr != source.sin_addr.s_addr) continue;
+            if (!xs_datagram_seal(&d, packet, (size_t)k))
+                send(dg, packet, (size_t)k + 32, MSG_NOSIGNAL);
+        }
+        if (f[0].revents & POLLIN) {
+            ssize_t k = recv(dg, packet, sizeof(packet), 0);
+            if (source.sin_port && k > 0 && !xs_datagram_open(&d, packet, (size_t)k))
+                sendto(local, packet+16, (size_t)k-32, 0, (void *)&source, sizeof(source));
+        }
+    }
+    xs_datagrams_stop(&d);
+done:
+    if (s) { xs_session_stop(s); free(s); }
+    if (local >= 0) close(local);
+    if (fd >= 0) close(fd);
+    if (dg >= 0) close(dg);
+    xs_conf_wipe(&sec);
+    if (rc) fprintf(stderr, "отказ xlossless, требуется QUIC и право службы 5\n");
+    return rc;
 }
