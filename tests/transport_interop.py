@@ -5,6 +5,8 @@ from urllib.parse import quote_plus
 import argparse, json, os, pathlib, selectors, socket, socketserver, ssl, subprocess, tempfile, threading, time
 p=argparse.ArgumentParser()
 p.add_argument("--xray")
+p.add_argument("--xmux", action="store_true", help="два сеанса на общей связи, отдельное скачивание и таймер POST")
+p.add_argument("--relay-sing-box", help="пропустить XHTTP к Xray через TCP-входы sing-box")
 p.add_argument("--sing-box")
 p.add_argument("--oracle")
 p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handshake target")
@@ -17,6 +19,12 @@ p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with
 p.add_argument("--network",choices=("xhttp","tcp","grpc","ws","httpupgrade"),default="xhttp")
 a=p.parse_args()
 if sum(map(bool,(a.xray,a.sing_box,a.oracle)))!=1:p.error("choose --xray, --sing-box or --oracle")
+if a.relay_sing_box and not a.xmux:
+    p.error("--relay-sing-box требует --xmux")
+if a.xmux:
+    if not a.xray or a.network != "xhttp" or a.halfclose:
+        p.error("--xmux требует --xray и XHTTP без --halfclose")
+    a.subscription = True
 upgrade = a.network in ("ws", "httpupgrade")
 if upgrade and (a.oracle or a.halfclose or not a.subscription):
     p.error("ws и httpupgrade требуют --subscription и Xray или sing-box без --halfclose")
@@ -139,6 +147,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
     with (work/"server.log").open("wb") as log:
         command=[a.xray or a.sing_box,"run","-c",str(work/"config.json")] if not a.oracle else [a.oracle,"raw" if a.network=="tcp" else "http",str(work/"cert.pem"),str(work/"key.pem")]
         server=subprocess.Popen(command,stdout=log if not a.oracle else subprocess.PIPE,stderr=log)
+        relay = forward = None
         try:
             if a.oracle:port=read_port(server)
             for attempt in range(100):
@@ -149,6 +158,52 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
             else:raise RuntimeError(peer+" startup timeout")
             modes=("stream-one","stream-up") if a.halfclose else ("stream-one","stream-up","packet-up")
             if a.network!="xhttp":modes=(a.network,)
+            if a.xmux:
+                # Обоим направлениям нужен один обработчик Xray, с общей таблицей UUID.
+                target = port
+                if a.relay_sing_box:
+                    peer = "sing-box (TCP) → Xray"
+                    with socket.socket() as up, socket.socket() as down:
+                        up.bind(("127.0.0.1", 0))
+                        down.bind(("127.0.0.1", 0))
+                        port, down_port = up.getsockname()[1], down.getsockname()[1]
+                    conf = {"inbounds": [
+                        dict(type="direct", tag=tag, listen="127.0.0.1", listen_port=endpoint,
+                             override_address="127.0.0.1", override_port=target)
+                        for tag, endpoint in (("up", port), ("down", down_port))],
+                        "outbounds": [{"type": "direct"}]}
+                    (work/"relay.json").write_text(json.dumps(conf))
+                    relay = subprocess.Popen([a.relay_sing_box, "run", "-c", str(work/"relay.json")],
+                                             stdout=log, stderr=log)
+                    for attempt in range(100):
+                        if relay.poll() is not None:
+                            raise RuntimeError("sing-box startup failed")
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=.1):
+                                break
+                        except OSError:
+                            time.sleep(.02)
+                    else:
+                        raise RuntimeError("sing-box startup timeout")
+                else:
+                    class Forward(socketserver.BaseRequestHandler):
+                        def handle(self):
+                            with socket.create_connection(("127.0.0.1", target)) as remote:
+                                with selectors.DefaultSelector() as sel:
+                                    sel.register(self.request, selectors.EVENT_READ, remote)
+                                    sel.register(remote, selectors.EVENT_READ, self.request)
+                                    while True:
+                                        for key, _ in sel.select():
+                                            try:
+                                                data = key.fileobj.recv(65536)
+                                                if not data:
+                                                    return
+                                                key.data.sendall(data)
+                                            except ConnectionError:
+                                                return
+                    forward = Server(("127.0.0.1", 0), Forward)
+                    threading.Thread(target=forward.serve_forever, daemon=True).start()
+                    down_port = forward.server_address[1]
             for mode in modes:
                 command=[a.probe,str(port),mode,str(echo.server_address[1]),"independent-Xray-echo"]
                 if a.halfclose:command.append("halfclose")
@@ -206,12 +261,29 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                                 "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=" + a.xhttp_padding +
                                 "&extra=" + extra)
                         env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
+                    if a.xmux:
+                        extra = client["xhttpSettings"]["extra"]
+                        extra.update(xmux={"maxConcurrency": 4}, scMaxEachPostBytes=16, scMinPostsIntervalMs=75)
+                        if mode != "stream-one":
+                            extra["downloadSettings"] = dict(address="down.example", port=down_port,
+                                network="xhttp", security="tls", tlsSettings=dict(serverName="localhost", alpn=["h2"]),
+                                xhttpSettings=dict(host="front.example", path="/lab?key=1",
+                                    xPaddingBytes=a.xhttp_padding, xmux={"maxConcurrency": 4}, **pad))
+                        env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
+                        env["STEER_TEST_XMUX"] = "1"
                 subprocess.run(command,check=True,timeout=15,env=env)
                 print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
         except Exception:
             print((work/"server.log").read_text(errors="replace"),flush=True)
             raise
         finally:
+            if forward:
+                forward.shutdown()
+                forward.server_close()
+            if relay:
+                relay.terminate()
+                try: relay.wait(timeout=5)
+                except subprocess.TimeoutExpired: relay.kill(); relay.wait(timeout=5)
             server.terminate()
             try:server.wait(timeout=5)
             except subprocess.TimeoutExpired:server.kill();server.wait(timeout=5)
