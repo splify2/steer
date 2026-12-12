@@ -1,7 +1,8 @@
 /* Транспорт xhttp: поток протокола в теле запросов HTTP/2 — одним запросом или двумя связями.
  *
  * Верхний ярус транспорта (transport.h). Вторая связь под выгрузку поднимается тем же
- * tr_link_open, что и основная.
+ * tr_link_open, что и основная. С xmux, downloadSettings или интервалом POST
+ * соединения ведёт trxmux.c. Пути, UUID, заголовки и набивка у обоих вариантов общие.
  *
  * xhttp в режиме stream-one не оборачивает ничего: тело запроса — это поток наверх, тело
  * ответа — поток вниз. Зато он требует набивки: сервер проверяет длину x_padding в
@@ -20,6 +21,7 @@
 #include "transport.h"
 #include "sublink.h"
 #include "trpath.h"
+#include "trxmux.h"
 
 /* Пакет, переданный заголовками, ограничен до кодирования base64. Даже с набивкой
  * и псевдозаголовками он помещается в один HEADERS меньше начального предела 16 КиБ. */
@@ -49,11 +51,13 @@ static const char *xhttp_query(const struct tr_node *n) {
  * настроен, и сервер packet-up отвечает на stream-one 400, поэтому auto обязан выбрать то, что
  * выбрал бы клиент Xray. Всё остальное названо в ссылке явно, и разбор подписки уже отсеял то, чего
  * мы не умеем (sub.c), так что сюда доходят только эти три. */
-static enum xhttp_mode xhttp_mode_of(const struct tr_node *n) {
-    if (!strcmp(n->mode, "packet-up")) return XH_PACKET_UP;
-    if (!strcmp(n->mode, "stream-up")) return XH_STREAM_UP;
-    if (!strcmp(n->mode, "stream-one")) return XH_STREAM_ONE;
-    return n->security && !strcmp(n->security, "reality") ? XH_STREAM_ONE : XH_PACKET_UP;
+enum xhttp_mode xhttp_mode_of(const struct tr_node *n) {
+    if (n->mode && !strcmp(n->mode, "packet-up")) return XH_PACKET_UP;
+    if (n->mode && !strcmp(n->mode, "stream-up")) return XH_STREAM_UP;
+    if (n->mode && !strcmp(n->mode, "stream-one")) return XH_STREAM_ONE;
+    if (n->security && !strcmp(n->security, "reality"))
+        return n->xh && n->xh->download ? XH_STREAM_UP : XH_STREAM_ONE;
+    return XH_PACKET_UP;
 }
 
 /* Идентификатор сессии. Ровно им сервер связывает запрос выгрузки с запросом загрузки, и
@@ -382,34 +386,48 @@ static int up_drain(struct xh_state *x) {
 
 /* Копия строк узла в одном выделении: нужна, чтобы позже переоткрыть вторую связь (up_reopen).
  * 0 — готово, иначе -1 (нет памяти). */
-static int node_keep(struct xh_state *x, const struct tr_node *n,
-                     const struct xh_header_state *profile) {
-    const char *const *src[] = { &n->host, &n->type, &n->security, &n->sni, &n->fp, &n->pbk,
-                                 &n->sid, &n->path, &n->http_host, &n->headers, &n->service,
-                                 &n->mode, &n->pqv, &n->pcs, &n->pks, &n->vcn, &n->ech,
-                                 &n->encryption, &n->packet_headers };
-    size_t cnt = sizeof(src) / sizeof(src[0]), total = 0;
-    for (size_t i = 0; i < cnt; i++) if (*src[i]) total += strlen(*src[i]) + 1;
-    size_t extra = profile ? sizeof(*profile) : 0;
-    char *mem = malloc(total + extra ? total + extra : 1);
-    if (!mem) return -1;
+/* Перечень один для копирования и для сравнения ключей пула. Сессии
+ * с разными адресами, проверкой сертификата или обликом не делят связь. */
+#define XH_STRINGS(n) &(n)->host, &(n)->type, &(n)->security, &(n)->sni, &(n)->fp, &(n)->pbk, \
+    &(n)->sid, &(n)->path, &(n)->http_host, &(n)->headers, &(n)->service, &(n)->mode, \
+    &(n)->pqv, &(n)->pcs, &(n)->pks, &(n)->vcn, &(n)->ech, &(n)->encryption, &(n)->packet_headers
+
+int xh_same_node(const struct tr_node *a, const struct tr_node *b) {
+    if (a->port != b->port || a->insecure != b->insecure || a->pad_set != b->pad_set ||
+        a->pad_from != b->pad_from || a->pad_to != b->pad_to ||
+        a->post_from != b->post_from || a->post_to != b->post_to) return 0;
+    const char *const *left[] = { XH_STRINGS(a) }, *const *right[] = { XH_STRINGS(b) };
+    for (size_t i = 0; i < sizeof left / sizeof *left; i++) {
+        const char *x = *left[i], *y = *right[i];
+        if (x != y && (!x || !y || strcmp(x, y))) return 0;
+    }
+    return 1;
+}
+
+char *xh_copy_node(struct tr_node *out, const struct tr_node *n, size_t extra) {
+    *out = *n;
+    const char **fields[] = { XH_STRINGS(out) };
+    size_t cnt = sizeof fields / sizeof *fields, total = extra;
+    for (size_t i = 0; i < cnt; i++) if (*fields[i]) total += strlen(*fields[i]) + 1;
+    char *mem = malloc(total ? total : 1);
+    if (!mem) return NULL;
     char *w = mem + extra;
-    if (profile) memcpy(mem, profile, extra);
-    x->node = *n;
-    /* Те же поля, в том же порядке, но уже в копии: сдвиг указателя в x->node равен сдвигу
-     * соответствующего поля в n. */
-    const char **dst[] = { &x->node.host, &x->node.type, &x->node.security, &x->node.sni,
-                           &x->node.fp, &x->node.pbk, &x->node.sid, &x->node.path,
-                           &x->node.http_host, &x->node.headers, &x->node.service, &x->node.mode,
-                           &x->node.pqv, &x->node.pcs, &x->node.pks, &x->node.vcn, &x->node.ech,
-                           &x->node.encryption, &x->node.packet_headers };
     for (size_t i = 0; i < cnt; i++) {
-        if (!*src[i]) { *dst[i] = NULL; continue; }
-        size_t k = strlen(*src[i]) + 1;
-        memcpy(w, *src[i], k);
-        *dst[i] = w;
+        if (!*fields[i]) continue;
+        size_t k = strlen(*fields[i]) + 1;
+        memcpy(w, *fields[i], k);
+        *fields[i] = w;
         w += k;
     }
+    return mem;
+}
+#undef XH_STRINGS
+
+static int node_keep(struct xh_state *x, const struct tr_node *n,
+                     const struct xh_header_state *profile) {
+    char *mem = xh_copy_node(&x->node, n, profile ? sizeof *profile : 0);
+    if (!mem) return -1;
+    if (profile) memcpy(mem, profile, sizeof *profile);
     free(x->node_mem);
     x->node_mem = mem;
     return 0;
@@ -437,22 +455,8 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
     struct xh_state *x = &t->xh;
     struct xh_up *u = &x->up;
     struct h2_io io = { .ctx = u, .write = up_write, .read = up_read };
-    if (seq >= 0) {
-        const struct h2_io *first = u->started ? NULL : &io;
-        int rc = header_state(x) ? header_packet(x, &u->h2, first, (unsigned long long)seq, raw, length)
-                                 : body_request(x, &u->h2, first, seq, length);
-        if (!rc) u->started = 1;
-        return rc;
-    }
-    char path[512];
-    int k = snprintf(path, sizeof path, "%s%s", x->up_path, xhttp_query(&x->node));
-    if (k < 0 || (size_t)k >= sizeof path) return H2_ETOOBIG;
-
-    /* Content-Type: application/grpc только у запроса stream-up. Xray ставит его на запросы потока
-     * (stream-up, stream-one), на куски packet-up — никогда; сервер его не проверяет, но кусок с
-     * ним не похож на кусок Xray. */
-    int rc = xh_request(&x->node, &u->h2, u->started ? NULL : &io,
-                        x, path, H2_POST, NULL);
+    int rc = xh_headers(x, &u->h2, u->started ? NULL : &io,
+                        seq < 0 ? XH_UP : XH_POST, raw, length);
     if (!rc) u->started = 1;
     return rc;
 }
@@ -482,10 +486,7 @@ static int up_open(struct transport *t, const struct tr_node *n, int timeout_s) 
 /* scMaxEachPostBytes, когда узел его не объявил: умолчание Xray и клиента, и сервера. */
 #define XH_POST_DEFAULT 1000000u
 
-static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    struct xh_state *x = &t->xh;
-    x->up.link.fd = x->zombie_fd = -1;
-    struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
+int xh_prepare(struct xh_state *x, const struct tr_node *n, enum xhttp_mode mode, char id[40]) {
     /* :authority так, как клиент Xray собирает URL: настройка host узла, иначе SNI (маскировочный
      * домен, которым прикрывается сервер), иначе адрес. Сервер с заданным host сравнивает его с
      * :authority и на любое другое имя отвечает 404 (hub.go). */
@@ -503,7 +504,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
 
     /* Режим определяется ЗДЕСЬ, один раз: дальше он читается и при открытии потоков, и при
      * каждой отправке, и три независимых разбора строки разошлись бы. */
-    x->mode = xhttp_mode_of(n);
+    x->mode = mode;
     struct xh_header_state profile = {0};
     int layout = sl_xh_headers_decode(n->headers, &profile.options);
     int with_headers = layout == SL_XH_HEADER;
@@ -525,44 +526,48 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     if (with_headers && x->post_max > XH_HEADER_PAYLOAD) x->post_max = XH_HEADER_PAYLOAD;
     if (x->post_min > x->post_max) x->post_min = x->post_max;
     x->node_mem = NULL;
-    x->open_timeout = timeout_s;
+
     if (getrandom(&x->post_rng, sizeof x->post_rng, 0) != (ssize_t)sizeof x->post_rng)
-        x->post_rng = (uint64_t)(uintptr_t)t ^ 0x9E3779B97F4A7C15ull;
+        x->post_rng = (uint64_t)(uintptr_t)x ^ 0x9E3779B97F4A7C15ull;
 
-    if (x->mode == XH_STREAM_ONE) {
-        /* Content-Type: application/grpc и здесь — так делает Xray (FillStreamRequest ставит
-         * его на любой запрос С ТЕЛОМ), и посредники по нему не пытаются буферизовать поток.
-         * Всё остальное в заголовках — облик БРАУЗЕРА, а не gRPC: см. put_headers в h2.c. */
-        char target[512];
-        int k = snprintf(target, sizeof target, "%s%s", path, xhttp_query(n));
-        if (k < 0 || (size_t)k >= sizeof target) return H2_ETOOBIG;
-        return xh_request(n, &t->h2, &io, x, target, H2_POST, NULL);
+    if (mode != XH_STREAM_ONE) {
+        if (!*id && session_id(id, 40)) return H2_EIO;
+        strcpy(profile.session, id);
     }
-
-    /* Без случайного UUID разные сессии получили бы один и тот же путь. */
-    if (session_id(profile.session, sizeof(profile.session))) return H2_EIO;
-    if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
-
-    if (with_headers) {
-        if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, xhttp_query(n)) >= (int)sizeof(x->up_path))
-            return H2_ETOOBIG;
-        int rc = header_packet(x, &t->h2, &io, 0, NULL, 0);
-        return rc ? rc : up_open(t, n, timeout_s);
-    }
-
-    /* Два оставшихся режима начинаются одинаково: сессия получает имя, и по этому имени
-     * сервер потом свяжет с ней запросы выгрузки. Имя дописывается к пути — так у Xray
-     * задано по умолчанию (session placement = path), и так его читает hub.go. */
-    if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, profile.session) >= (int)sizeof(x->up_path))
+    const char *suffix = with_headers ? xhttp_query(n) : id;
+    if (snprintf(x->up_path, sizeof x->up_path, "%s%s", path, suffix) >= (int)sizeof x->up_path)
         return H2_ETOOBIG;
+    return node_keep(x, n, layout ? &profile : NULL) ? TR_ESOCK : 0;
+}
 
-    /* ЭТА связь — за загрузкой, и запрос у неё GET без тела. Метод здесь не украшение:
-     * сервер отличает выгрузку от загрузки именно им (hub.go: GET без номера куска — это
-     * stream-down). POST без тела сервер счёл бы выгрузкой и стал бы ждать байт, которых
-     * не будет, а вниз не отдал бы ничего. */
-    int rc = body_request(x, &t->h2, &io, -1, 0);
+/* Общий код запросов для выделенной и разделяемой связи. */
+int xh_headers(struct xh_state *x, struct h2 *h, const struct h2_io *io,
+               enum xh_request_kind kind, const unsigned char *data, size_t n) {
+    if (kind == XH_DOWN && x->mode != XH_STREAM_ONE) {
+        if (header_state(x)) return header_packet(x, h, io, 0, NULL, 0);
+        return body_request(x, h, io, -1, 0);
+    }
+    if (kind == XH_POST) {
+        if (header_state(x)) return header_packet(x, h, io, x->seq, data, n);
+        return body_request(x, h, io, (long long)x->seq, n);
+    }
+    char target[512];
+    int k = snprintf(target, sizeof target, "%s%s", x->up_path, xhttp_query(&x->node));
+    if (k < 0 || (size_t)k >= sizeof target) return H2_ETOOBIG;
+    return xh_request(&x->node, h, io, x, target, H2_POST, NULL);
+}
+
+static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_s) {
+    struct xh_state *x = &t->xh;
+    x->up.link.fd = x->zombie_fd = -1;
+    x->open_timeout = timeout_s;
+    char id[40] = "";
+    int rc = xh_prepare(x, n, xhttp_mode_of(n), id);
     if (rc) return rc;
-    return up_open(t, n, timeout_s);
+    struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
+    rc = xh_headers(x, &t->h2, &io, XH_DOWN, NULL, 0);
+    if (x->mode == XH_STREAM_ONE) { free(x->node_mem); x->node_mem = NULL; }
+    return rc ? rc : up_open(t, n, timeout_s);
 }
 
 /* packet-up: нижняя граница размера POST — меньшее из post_min и окна потока (окно каждого нового

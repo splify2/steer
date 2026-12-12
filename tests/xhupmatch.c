@@ -626,7 +626,68 @@ static int capture(int issue_profile) {
     return rc != 0;
 }
 
+/* Синхронные команды стенда. События сети, таймеры и владение сокетами
+ * проходят обычный путь транспорта. Все физические адреса — петля. */
+static int mux_lab(int port) {
+    char config[8192], line[128];
+    struct vless_node node;
+    struct tr_node n, down;
+    struct xh_config cfg;
+    if (!fgets(config, sizeof config, stdin) || vless_parse_sub(config, &node, 1, NULL) != 1) return 2;
+    sl_tr_node(&node, &n);
+    n.host = "127.0.0.1";
+    n.port = (uint16_t)port;
+    if (n.xh && n.xh->download) {
+        cfg = *n.xh;
+        down = *cfg.download;
+        down.host = "127.0.0.1";
+        cfg.download = &down;
+        n.xh = &cfg;
+    }
+    static struct transport sessions[8];
+    unsigned open = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        char op;
+        unsigned i, len = 0;
+        if (sscanf(line, "%c %u %u", &op, &i, &len) < 2 || i >= 8) return 2;
+        struct transport *t = &sessions[i];
+        int rc = 0;
+        if (op == 'o') {
+            if (open & (1u << i)) return 2;
+            rc = transport_open(t, &n, 3);
+            if (!rc) { transport_live(t); open |= 1u << i; }
+        } else if (!(open & (1u << i))) return 2;
+        else if (op == 'c') {
+            transport_close(t);
+            open &= ~(1u << i);
+        } else if (op == 'w') {
+            static unsigned char payload[131072];
+            if (len > sizeof payload) return 2;
+            memset(payload, 'a' + i, len);
+            rc = transport_write(t, payload, len);
+        } else if (op == 'f') rc = transport_shutdown_write(t);
+        else if (op == 'r') {
+            unsigned char payload[H2_MIN_READ_CAP];
+            do {
+                struct pollfd p = {.fd = transport_fd(t), .events = POLLIN};
+                if (!transport_has_data(t) && poll(&p, 1, 2000) <= 0) return 3;
+                size_t got;
+                rc = transport_read(t, payload, sizeof payload, &got);
+                if (rc) break;
+                if (got > len) return 4;
+                for (size_t j = 0; j < got; j++) if (payload[j] != 'A' + i) return 4;
+                len -= got;
+            } while (len);
+        } else return 2;
+        printf("%d\n", rc);
+        fflush(stdout);
+    }
+    for (unsigned i = 0; i < 8; i++) if (open & (1u << i)) transport_close(&sessions[i]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--mux")) return mux_lab(atoi(argv[2]));
     if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
     t_aux_errors();
     t_session();

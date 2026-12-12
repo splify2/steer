@@ -1,4 +1,4 @@
-/* Минимальный клиент HTTP/2: один запрос, один поток, тело в обе стороны.
+/* Клиент HTTP/2. У каждого запроса своё состояние потока.
  *
  * Зачем он здесь. Транспорты grpc и xhttp — это не «другой способ упаковать байты», а
  * HTTP/2: сервер ждёт преамбулу, кадры и управление потоком, и без них соединение просто
@@ -7,10 +7,9 @@
  *
  * Чего здесь сознательно НЕТ, и почему это можно:
  *
- *   - мультиплексирования. Поток всегда один, номер 1. Xray на каждое соединение VLESS
- *     открывает своё TCP+TLS, и мы делаем так же: мультиплексирование экономило бы
- *     рукопожатия, но потребовало бы планировщика окон между потоками — то есть кода,
- *     который на роутере с одним ядром отлаживать дороже, чем он стоит;
+ *   - распределения запросов по соединениям. Этим занимается trxmux.c,
+ *     он же передаёт сюда кадры по номерам потоков и ведёт общее окно.
+ *     Отдельные соединения gRPC и XHTTP по-прежнему читаются через h2_read;
  *   - динамической таблицы HPACK на приём. Ограниченный scanner проверяет :status и grpc-status,
  *     статические индексы и длины остальных литералов; известные имена/цифры допускают Huffman.
  *     (Go-сервер пишет так 502, 401, 301 — см. status_huff). Полный HPACK
@@ -295,6 +294,51 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
     return 0;
 }
 
+static void h2_preface(struct wbuf *b, uint32_t stream_window) {
+    /* Преамбула. Байт в байт из RFC 7540 §3.5 — сервер сверяет её дословно. */
+    wb(b, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+
+    /* SETTINGS: запретить push (нам он не нужен и только усложнил бы разбор) и объявить
+     * своё окно потока. */
+    {
+        unsigned char s[18];
+        s[0] = 0; s[1] = 0x02; put32(s + 2, 0);              /* ENABLE_PUSH = 0 */
+        s[6] = 0; s[7] = 0x04; put32(s + 8, stream_window);     /* INITIAL_WINDOW_SIZE */
+        s[12] = 0; s[13] = 0x01; put32(s + 14, 0);         /* HEADER_TABLE_SIZE = 0 */
+        unsigned char hdr[9] = { 0, 0, 18, FR_SETTINGS, 0, 0, 0, 0, 0 };
+        wb(b, hdr, 9);
+        wb(b, s, sizeof(s));
+    }
+
+    /* Окно СОЕДИНЕНИЯ настройками не задаётся — только этим кадром. Без него сервер
+     * пришлёт 65535 байт и остановится, а выглядеть это будет как «скачивание зависает
+     * на 64 килобайтах». */
+    {
+        unsigned char wu[4];
+        put32(wu, OUR_WINDOW - 65535);
+        unsigned char hdr[9] = { 0, 0, 4, FR_WINDOW_UPDATE, 0, 0, 0, 0, 0 };
+        wb(b, hdr, 9);
+        wb(b, wu, 4);
+    }
+}
+
+/* Владелец нескольких запросов отправляет преамбулу только один раз.
+ * Окно отдельного потока ограничивает память медленного читателя. */
+int h2_mux_begin(struct h2 *h, const struct h2_io *io) {
+    unsigned char buf[64];
+    struct wbuf b = {buf, 0, sizeof buf};
+    h2_preface(&b, H2_MUX_WINDOW);
+    *h = (struct h2){.io = *io, .started = 1, .sid = UINT32_MAX,
+                     .send_win = 65535, .send_win_conn = 65535, .peer_init_win = 65535};
+    return b.n > b.cap ? H2_ETOOBIG : io->write(io->ctx, buf, b.n);
+}
+
+int h2_mux_control(struct h2 *h, unsigned type, uint32_t sid, uint32_t value) {
+    unsigned char body[8] = {0};
+    put32(body, value);
+    return frame_out(h, (unsigned char)type, 0, sid, body, type == FR_PING ? 8 : 4);
+}
+
 static int start_headers(struct h2 *h, const struct h2_io *io, const char *authority,
                 const char *path, const char *content_type, const char *referer,
                 int method, int end_stream, int browser, const struct h2_header *headers) {
@@ -311,32 +355,7 @@ static int start_headers(struct h2 *h, const struct h2_io *io, const char *autho
     static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
     struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
 
-    /* Преамбула. Байт в байт из RFC 7540 §3.5 — сервер сверяет её дословно. */
-    wb(&b, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
-
-    /* SETTINGS: запретить push (нам он не нужен и только усложнил бы разбор) и объявить
-     * своё окно потока. */
-    {
-        unsigned char s[18];
-        s[0] = 0; s[1] = 0x02; put32(s + 2, 0);              /* ENABLE_PUSH = 0 */
-        s[6] = 0; s[7] = 0x04; put32(s + 8, OUR_WINDOW);     /* INITIAL_WINDOW_SIZE */
-        s[12] = 0; s[13] = 0x01; put32(s + 14, 0);         /* HEADER_TABLE_SIZE = 0 */
-        unsigned char hdr[9] = { 0, 0, 18, FR_SETTINGS, 0, 0, 0, 0, 0 };
-        wb(&b, hdr, 9);
-        wb(&b, s, sizeof(s));
-    }
-
-    /* Окно СОЕДИНЕНИЯ настройками не задаётся — только этим кадром. Без него сервер
-     * пришлёт 65535 байт и остановится, а выглядеть это будет как «скачивание зависает
-     * на 64 килобайтах». */
-    {
-        unsigned char wu[4];
-        put32(wu, OUR_WINDOW - 65535);
-        unsigned char hdr[9] = { 0, 0, 4, FR_WINDOW_UPDATE, 0, 0, 0, 0, 0 };
-        wb(&b, hdr, 9);
-        wb(&b, wu, 4);
-    }
-
+    h2_preface(&b, OUR_WINDOW);
     if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream, headers) != 0)
         return H2_ETOOBIG;
 
@@ -629,7 +648,8 @@ static int header_finish(struct h2 *h) {
  * записью, потому что вызывающие смотрят на код раньше, чем на got. */
 #define H2_STOP(code) do { int e_ = (code); if (*got) { h->pend_err = e_; goto deliver; } return e_; } while (0)
 
-static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got) {
+static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got,
+                      const unsigned char *frame, size_t avail) {
     *got = 0;
     if (!h->started) return H2_EPROTO;
     if (h->pend_err) {
@@ -646,18 +666,19 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
 
     /* Общий буфер на всех: разбор идёт в один поток, и держать по 16 КБ на соединение
      * значило бы мегабайт там, где хватает одного буфера. */
-    static __thread unsigned char rec[TLS13_MAX_PLAIN + sizeof(h->pend)];
-    size_t avail = 0;
-    if (h->pend_n) {
-        memcpy(rec, h->pend, h->pend_n);
+    int rc;
+    const unsigned char *rec = frame;
+    if (!frame) {
+        static __thread unsigned char buf[TLS13_MAX_PLAIN + sizeof(h->pend)];
+        rec = buf;
         avail = h->pend_n;
+        if (avail) memcpy(buf, h->pend, avail);
         h->pend_n = 0;
+        size_t r = 0;
+        rc = h->io.read(h->io.ctx, buf + avail, sizeof buf - avail, &r);
+        if (rc) return rc;
+        avail += r;
     }
-
-    size_t r = 0;
-    int rc = h->io.read(h->io.ctx, rec + avail, sizeof(rec) - avail, &r);
-    if (rc) return rc;
-    avail += r;
 
     size_t p = 0;
     while (p < avail) {
@@ -824,7 +845,9 @@ deliver:
     if (h->status >= 200 && h->status != 200) { g_last_status = h->status; return H2_ESTATUS; }
     if (h->old_status) { g_last_status = h->old_status; return H2_ESTATUS; }
     /* Поток закончен отказом, который ждёт следующего вызова: растить его окно незачем. */
-    if (h->pend_err) return 0;
+    /* При разделении потоков кредит возвращает владелец, когда потребитель
+     * забрал данные. Чужой поток не может распоряжаться общим окном. */
+    if (h->pend_err || frame) return 0;
     rc = window_refill(h);
     /* Сокет мог закрыться сразу после ответа. Уже принятые DATA отдаём
      * на тех же условиях, что и при RST_STREAM в конце записи. */
@@ -836,8 +859,15 @@ deliver:
     return 0;
 }
 
+int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
+                unsigned char *out, size_t *got) {
+    return h2_read_in(h, out, H2_MIN_READ_CAP, got, frame, len);
+}
+
+void h2_set_status(int status) { g_last_status = status; }
+
 int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got) {
-    int rc = h2_read_in(h, out, cap, got);
+    int rc = h2_read_in(h, out, cap, got, NULL, 0);
     if (rc == H2_ERESET) snprintf(g_reset_why, sizeof(g_reset_why), "%s", h->why[0] ? h->why : "конец потока");
     return rc;
 }

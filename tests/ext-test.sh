@@ -240,7 +240,7 @@ done
 echo "ext-test: собираю и прогоняю vlessmatch (ASan: ${ASAN:-нет})..."
 $CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_aead_seal -o "$BUILD/vlessmatch" tests/vlessmatch.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -254,7 +254,7 @@ $CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_aead
 echo "ext-test: собираю vencprobe и прогоняю venc.sh (сквозные проверки против Xray-core)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/vencprobe" tests/vencprobe.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -268,7 +268,7 @@ BUILD="$BUILD" sh tests/venc.sh
 echo "ext-test: собираю xudpprobe и прогоняю xudp.sh (UDP по vision против Xray-core и sing-box)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/xudpprobe" tests/xudpprobe.c src/proto/vless/vldial.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -318,7 +318,7 @@ $CC -O2 -w $STEER_INC -o "$BUILD/devupmatch" tests/devupmatch.c \
 	src/proto/vless/client.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/sub.c src/proto/vless/sublink.c \
 	src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/h2.c \
@@ -345,7 +345,7 @@ $CC -O1 -g -w $STEER_INC -o "$BUILD/pxprobe" tests/pxprobe.c \
 	src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
 	src/proto/vless/client.c \
 	src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/tunnel/tun.c src/tunnel/rtx.c src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \

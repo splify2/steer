@@ -649,12 +649,13 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 # транспорт xhttp (trxhttp.c) включается целиком (up_drain статическая), остальные ярусы
 # транспорта и h2.c настоящие и компонуются отдельно, TLS и Reality подменены — связь
 # выгрузки голая, на сокетной паре. Подробности — в шапке стенда.
-XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
+XHUPMATCH_SRC = src/proto/transport/trxmux.c src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
 $(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
     src/proto/vless/subjson.h src/proto/vless/sublink.h src/lib/utf8text.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
+$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxmux.h
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
@@ -665,6 +666,7 @@ $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/tr
 test: xhttp-wire-test
 xhttp-wire-test: $(BUILD)/xhupmatch
 	python3 -B tests/xhttp-wire.py $<
+	python3 -B tests/xhttp-mux.py $<
 
 # Конец потока grpc от сервера (issue 39): данные, отданные вместе с концевыми HEADERS и RST_STREAM одной
 # записью, не теряются, а конец виден через transport_has_data. Тот же приём, что у xhupmatch: транспорт
@@ -684,7 +686,7 @@ $(BUILD)/grpcmatch: tests/grpcmatch.c src/proto/transport/trgrpc.c src/proto/tra
 # vlessmatch в ext-test.
 WSMATCH_SRC = src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c \
               src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/transport/trdial.c \
-              src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/tls/h2.c \
+              src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/tls/h2.c \
               src/proto/tls/roots.c
 # BLAKE3 против Go (lukechampine.com/blake3, как у Xray): src/lib/blake3.h самодостаточен, библиотеки нет.
 $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h

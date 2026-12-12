@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 
 #include "transport.h"
+#include "trxmux.h"
 #include "reality.h"
 #include "ech.h"
 
@@ -20,7 +21,7 @@
 int transport_can_halfclose(const struct transport *t) {
     if(t->enc)return 0;
     if(t->fr==&tr_grpc)return 1;
-    if(t->fr==&tr_xhttp)return t->xh.mode!=XH_PACKET_UP;
+    if(t->fr==&tr_xhttp || t->fr==&tr_xmux)return t->xh.mode!=XH_PACKET_UP;
     return t->fr==&tr_tcp && (t->link.plain || (!t->link.tls.v12 && t->link.tls.post.phase==TLS13_POST_PHASE));
 }
 int transport_shutdown_write(struct transport *t) {
@@ -51,6 +52,7 @@ int transport_shutdown_write(struct transport *t) {
 int transport_read_end(const struct transport *t,int result) {
     if(!result)return 0;
     if(t->enc)return 2;
+    if(t->fr==&tr_xmux) return result == TR_ECLOSED ? 1 : 2;
     if(t->fr==&tr_tcp) {
         if(t->link.plain || t->link.rx_direct)return result==TR_ECLOSED?1:2;
         return result==TLS13_ECLOSED && t->link.tls.post.phase==TLS13_POST_PHASE && t->link.tls.post.read_closed?1:2;
@@ -211,6 +213,12 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
         memset(t, 0, sizeof(*t));
         /* Отказ ALPN может вызвать close ещё до xhttp_open. */
         if (fr == &tr_xhttp) t->xh.up.link.fd = t->xh.zombie_fd = -1;
+    }
+    if (fr == &tr_xhttp && n->xh) {
+        t->fr = &tr_xmux;
+        t->link.fd = -1;
+        int rc = tr_xmux.open(t, n, timeout_s);
+        return rc ? rc : tr_venc_after(t, n, timeout_s);
     }
     t->fr = fr;
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);

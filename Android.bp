@@ -279,6 +279,7 @@ cc_binary {
         "src/proto/tls/ech.c",
         "src/proto/transport/trgrpc.c",
         "src/proto/transport/trxhttp.c",
+        "src/proto/transport/trxmux.c",
         "src/proto/transport/trupgrade.c",
         "src/proto/transport/trws.c",
         "src/proto/transport/trpath.c",

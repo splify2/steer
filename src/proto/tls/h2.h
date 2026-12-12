@@ -1,4 +1,4 @@
-/* Минимальный клиент HTTP/2 на один поток. Зачем и с какими границами — в h2.c. */
+/* Состояние потока HTTP/2. Зачем и с какими границами — в h2.c. */
 #ifndef STEER_H2_H
 #define STEER_H2_H
 #include <stdint.h>
@@ -102,10 +102,8 @@ struct h2 {
      * было правдой ровно до packet-up: там выгрузка идёт чередой коротких запросов, а номер
      * потока HTTP/2 переиспользовать нельзя — он растёт на два (RFC 7540 §5.1.1).
      *
-     * Одновременно открытым поток по-прежнему ОДИН. Мультиплексора здесь нет и не
-     * появилось: запросы идут друг за другом, каждый закрывается прежде, чем откроется
-     * следующий, и планировать окна между потоками не нужно. Кадры, опоздавшие от уже
-     * закрытого потока, узнаются по номеру и отбрасываются — см. разбор заголовка кадра. */
+     * В прямом режиме packet-up здесь состояние последнего запроса.
+     * При xmux у каждого открытого запроса отдельная struct h2. */
     uint32_t sid;
     /* Потоки, которые мы открыли и ответ на которые не закончился (END_STREAM или RST_STREAM от
      * сервера), по номерам, до H2_OPEN_MAX. packet-up оставляет запрос каждого куска открытым до
@@ -203,6 +201,14 @@ long h2_room(const struct h2 *h);
  * влезает в запись, и тогда за один вызов отдаётся всё, что пришло. */
 int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got);
 
+/* Внутренний интерфейс владельца XHTTP. В feed передаётся ровно
+ * один кадр с заголовком, out вмещает H2_MIN_READ_CAP. */
+#define H2_MUX_WINDOW 65535
+int h2_mux_begin(struct h2 *h, const struct h2_io *io);
+int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
+                unsigned char *out, size_t *got);
+int h2_mux_control(struct h2 *h, unsigned type, uint32_t sid, uint32_t value);
+void h2_set_status(int status);
 const char *h2_strerror(int rc);
 
 #endif

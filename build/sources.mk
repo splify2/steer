@@ -216,7 +216,7 @@ STACK_SRC := src/tunnel/stack.c src/tunnel/rtx.c src/tunnel/pool.c src/tunnel/ge
              src/proto/warp/wbhttps.c src/proto/warp/wbjson.c src/proto/tls/httpc.c src/proto/tls/plughttp.c
 TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c \
                  src/proto/transport/trsec.c src/proto/tls/ech.c src/proto/transport/trgrpc.c \
-                 src/proto/transport/trxhttp.c src/proto/transport/trupgrade.c \
+                 src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trupgrade.c \
                  src/proto/transport/trws.c src/proto/transport/trpath.c src/proto/tls/roots.c \
                  src/proto/transport/trvenc.c
 # Примитивы менеджера плагинов (PLUGINS.md, раздел 3), каждый отдельно от формата плагина:
@@ -383,7 +383,7 @@ NET1_BASE_SRC := $(PLATFORM_SRC) src/lib/err.c src/lib/jsonr.c src/lib/run.c src
 TUNNEL_SRC := src/tunnel/stack.c src/tunnel/rtx.c src/tunnel/pool.c src/tunnel/geo.c src/tunnel/tun.c
 TRANSPORT_ONLY_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c \
                       src/proto/transport/trsec.c src/proto/transport/trgrpc.c \
-                      src/proto/transport/trxhttp.c src/proto/transport/trupgrade.c \
+                      src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trupgrade.c \
                       src/proto/transport/trws.c src/proto/transport/trpath.c src/proto/transport/trvenc.c
 # TLS и всё, на чём он стоит, — ДВАЖДЫ: в ядре (для себя) и в net1 (для протоколов). Исходник один.
 TLS_CORE_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
