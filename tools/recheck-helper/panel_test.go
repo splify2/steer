@@ -71,7 +71,7 @@ func dpi9Entry(epoch uint32, host, ip string, proto, variant, confirmed int, win
 func TestDPI9(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "checkpoint")
 	const ip = "192.0.2.1"
-	const nt = 1800000000000
+	const nt int64 = 1800000000000
 	const media = "rr.googlevideo.com"
 	const web = "www.youtube.com"
 	const noWinner = "0 0"
