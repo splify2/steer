@@ -82,6 +82,12 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
 }
 int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int timeout) {
+    /* Сигнал уже доставлен, а ядро ещё не начало ждать события. */
+    static int signalled;
+    if (!signalled && timeout < 0 && getenv("DNS_TEST_SIGNAL")) {
+        signalled = 1;
+        raise(atoi(getenv("DNS_TEST_SIGNAL")));
+    }
     if (pending_idle) {
         pending_idle = 0;
         shift += 12;

@@ -1,6 +1,7 @@
 """Очередь dnsd на петле. У каждого теста свой резолвер с чистой таблицей."""
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -71,7 +72,12 @@ dns:
         self.proc = proc
         def stop():
             proc.terminate()
-            proc.wait(timeout=3)
+            try:
+                proc.wait(timeout=3)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
         self.addCleanup(stop)
         end = time.monotonic() + 3
         while "listening on" not in self.log.read_text():
@@ -190,6 +196,18 @@ dns:
 
     def test_buffer(self):
         subprocess.run([BINARY, "--buffer"], check=True)
+
+    def test_signal(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                self.start(env={"DNS_TEST_SIGNAL": str(int(sig))})
+                if sig == signal.SIGTERM:
+                    self.assertEqual(self.proc.wait(timeout=1), 0)
+                else:
+                    end = time.monotonic() + 1
+                    while self.log.read_text().count("1 rule(s)") < 2:
+                        self.assertLess(time.monotonic(), end, self.log.read_text())
+                        time.sleep(.01)
 
     def test_quota_group(self):
         self.check_quota(True)

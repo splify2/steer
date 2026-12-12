@@ -3,6 +3,7 @@
 #include "sindex.h"
 #include "nftnl.h"
 #include "tabfmt.h"
+#include <sys/eventfd.h>
 
 #define MAX_PKT 4096
 
@@ -273,11 +274,22 @@ static int map_refusal_is_window(int rc, time_t now) {
     return now - g_map_fail_since < MAP_WINDOW_SEC;
 }
 
-static volatile int g_reload_pending = 0;
-static volatile int g_running = 1;
+static volatile sig_atomic_t g_reload_pending;
+static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_signal_fd = -1;
 
-static void on_sighup(int sig) { (void)sig; g_reload_pending = 1; }
-static void on_sigterm(int sig) { (void)sig; g_running = 0; }
+/* Одного EINTR мало: сигнал может прийти до входа в epoll_wait или
+ * достаться потоку записи. Счётчик остаётся читаемым до пробуждения цикла. */
+static void on_signal(int sig) {
+    int saved = errno;
+    if (sig == SIGHUP) g_reload_pending = 1;
+    else g_running = 0;
+    uint64_t one = 1;
+    int fd = g_signal_fd;
+    if (fd >= 0)
+        while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    errno = saved;
+}
 
 /* Поколение правил: pending несёт результат матчинга, вычисленный на приёме
  * запроса, и ответ вправе переиспользовать его только пока правила те же.
@@ -2524,9 +2536,13 @@ int run_proxy(int listen_port, int upstream_port) {
         }
     }
 
-    signal(SIGHUP, on_sighup);
-    signal(SIGTERM, on_sigterm);
-    signal(SIGINT, on_sigterm);
+    g_signal_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_signal_fd < 0) { perror("steer dnsd: eventfd для сигналов"); goto done; }
+    struct epoll_event sev = { .events = EPOLLIN, .data.ptr = (void *)&g_signal_fd };
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_signal_fd, &sev) != 0) goto ep_error;
+    signal(SIGHUP, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
     /* Open the long-lived nfnetlink socket BEFORE we load state, so the
@@ -2587,8 +2603,8 @@ int run_proxy(int listen_port, int upstream_port) {
              * загрузчика и при выходе (fakeip_state_flush, fakeip.c). */
             if (tick - g_fakeip_last_rewrite >= FAKEIP_STATE_DEBOUNCE_S) fakeip_state_flush_async();
         }
-        /* Тишина — спать до события: сигнал перезагрузки или остановки будит epoll_wait
-         * через EINTR. Грязная таблица fake-IP — проснуться к сроку её перезаписи. */
+        /* В тишине спим до события, в том числе сигнала через eventfd.
+         * Грязная таблица fake-IP — проснуться к сроку её перезаписи. */
         int timeout = -1;
         if (fakeip_state_pending() || g_live) timeout = 1000;
         else if (g_fakeip_dirty) {
@@ -2623,6 +2639,9 @@ int run_proxy(int listen_port, int upstream_port) {
                  * upstream, которые ждут в этом же массиве событий. */
                 for (int k = 0; k < 64; k++)
                     if (!handle_client_query()) break;
+            } else if (events[i].data.ptr == &g_signal_fd) {
+                uint64_t count;
+                while (read(g_signal_fd, &count, sizeof(count)) < 0 && errno == EINTR) {}
             } else if (events[i].data.ptr == &g_dlog_fd) {
                 dlog_serve();
             } else if (events[i].data.ptr == &g_table_fd) {
@@ -2665,6 +2684,11 @@ int run_proxy(int listen_port, int upstream_port) {
 ep_error:
     fprintf(stderr, "steer dnsd: не удалось добавить дескриптор в epoll: %s\n", strerror(errno));
 done:
+    if (g_signal_fd >= 0) {
+        int fd = g_signal_fd;
+        g_signal_fd = -1;
+        close(fd);
+    }
     tcp_close_all();
     dup_close_all();
     dlog_close();
