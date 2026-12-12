@@ -1885,6 +1885,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     struct wb_endpoint pt = endpoint(m);
     long long pin = m->pin_since;
     char rotate_path[640] = {0};
+    int own_rotation = 0;
     const struct wb_shape *shape = NULL;
     if (act != WB_RESTART) {
         if (act == WB_REPICK && pin && !(work->t.flags & WB_ALLOW_UNPIN)) {
@@ -1967,7 +1968,10 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                     check_budget(m, !reregister, &r->retry);
                 goto out;
             }
-            if (wb_slot_import_rotation(store) || (w->mq && mq_config(&rotated, m, &next))) {
+            own_rotation = 1;
+            size_t len = 0;
+            const char *image = wb_slot_import_rotation(store) ? NULL : wb_slot_get(&store->r.next, WB_REGFILE, &len);
+            if (!wb_reg_matches_image(image, len, &rotated) || (w->mq && mq_config(&rotated, m, &next))) {
                 r->error = "io_error";
                 goto out;
             }
@@ -2007,6 +2011,13 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             close(lease);
         goto out;
     }
+    int silent = 0, rollback_silent = 0;
+    /* За время разведки или регистрации активный комплект мог смениться. */
+    if (!wb_reg_matches_disk(m->reg_path, &m->reg)) {
+        r->error = "no_active_config";
+        close(lease);
+        goto release;
+    }
     if (store && (wb_slot_stage(store) || wb_slot_decide(store, WB_SWITCHING))) {
         r->error = "io_error";
         m->recovery = wb_slot_read(store, dir, m->stem) != 1;
@@ -2023,7 +2034,6 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     m->generation++;
     m->ok = 0;
     m->said = 2;
-    int silent = 0, rollback_silent = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (attempt)
             wb_work_phase(work, r->slot, "rollback");
@@ -2149,7 +2159,7 @@ out:
         explicit_bzero(store, sizeof *store);
         free(store);
     }
-    if (*rotate_path)
+    if (own_rotation && wb_reg_matches_disk(rotate_path, &rotated))
         unlink(rotate_path);
     wb_reg_wipe(&rotated);
     explicit_bzero(&next, sizeof next);

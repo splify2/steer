@@ -455,6 +455,21 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     return !bad && r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
 }
 
+/* В intent должна попасть именно та регистрация, по которой построен
+ * новый туннель. Сверяем уже прочитанный образ .rotate в формате wb_reg_save. */
+int wb_reg_matches_image(const char *data, size_t n, const struct wb_reg *r) {
+    if (!data) return 0;
+    for (size_t i = 0; i < sizeof FIELDS / sizeof *FIELDS; i++) {
+        const char *key = FIELDS[i].k, *value = (const char *)r + FIELDS[i].off;
+        size_t k = strlen(key), v = strlen(value), len = k + v + 2;
+        if (n < len || memcmp(data, key, k) || data[k] != '=' ||
+            memcmp(data + k + 1, value, v) || data[len - 1] != '\n') return 0;
+        data += len;
+        n -= len;
+    }
+    return !n;
+}
+
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r) {
     struct wb_reg disk;
     int same = !wb_reg_load(path, &disk);

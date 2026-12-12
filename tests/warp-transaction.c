@@ -17,7 +17,8 @@ static const char *live_colo;
 static int64_t last_handshake;
 static int key_fixture, key_attempts, key_reject, unexpected_posts, forbid_post;
 static int64_t verify_offset;
-static int bootstrap_calls;
+static int bootstrap_calls, rotation_race;
+static const struct wb_reg foreign = {.priv = "foreign", .peer_pub = "peer", .v4 = "10.0.0.9"};
 #ifdef WB_TEST_OFFLINE
 static int priority_fixture;
 static int64_t rotate_provisioned_at;
@@ -273,6 +274,16 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
         *r = (struct wb_reg){.priv = "repaired", .peer_pub = "new-peer", .v4 = "10.0.0.8", .verified = "1"};
         return wb_reg_save(path, r);
     }
+    if (rotation_race) {
+        if (rotation_race == 1) {
+            assert(!wb_reg_save(path, &foreign));
+            snprintf(why, n, "busy");
+            return -1;
+        }
+        *r = (struct wb_reg){.priv = "own", .peer_pub = "peer", .v4 = "10.0.0.4"};
+        if (rotation_race == 3) assert(!wb_reg_save("cf-1.reg", &foreign));
+        return wb_reg_save(path, rotation_race == 2 ? &foreign : r);
+    }
     if (++calls > postlimit) {
         block_budget();
         snprintf(why, n, "rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429");
@@ -358,6 +369,20 @@ static void act(int a) {
     job.t.act = a;
     change_one(&w, members, &job, &result, mono_s() + 100, NULL);
     assert(!holds);
+}
+static void competing_registration(void) {
+    for (rotation_race = 1; rotation_race <= 3; rotation_race++) {
+        int before = probes;
+        act(WB_ROTATE);
+        check_owner(result.error && probes == before &&
+                    wb_reg_matches_disk(rotation_race == 3 ? "cf-1.reg" : "cf-1.rotate", &foreign),
+                    rotation_race == 1 ? "busy сохраняет чужую ротацию" :
+                    rotation_race == 2 ? "не импортируем подменённый ключ" : "изменилась исходная регистрация");
+        unlink("cf-1.rotate");
+        assert(!wb_reg_save(members->reg_path, &members->reg));
+    }
+    rotation_race = 0;
+    assert(!owner_errors);
 }
 static void scheduler(void) {
     static struct pk_out po;
@@ -919,6 +944,7 @@ int main(int argc, char **argv) {
     assert(!owner_errors);
 #endif
     init();
+    competing_registration();
     struct wb_reg partial = {.priv = "same"};
     assert(!wb_reg_save("other.pending", &partial));
     assert(!identity_free(&w, w.scan.reg_path, &partial));

@@ -74,6 +74,7 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
 int wb_reg_save(const char *path, const struct wb_reg *r);
 int wb_reg_load(const char *path, struct wb_reg *r);
 void wb_reg_wipe(struct wb_reg *r);
+int wb_reg_matches_image(const char *data, size_t n, const struct wb_reg *r);
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r);
 /* Есть ли у регистрации всё для MASQUE. */
 int wb_reg_has_masque(const struct wb_reg *r);
