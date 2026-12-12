@@ -80,9 +80,9 @@
  *   резолвер на таблице. reload и apply тогда не ищут резолвер и супервизор по /proc и не шлют
  *   им сигналов: демон сам сверяет помощников и пишет резолверу новую таблицу, перечитав спеку.
  *
- *   SIGTERM гасит всех детей демона: помощников и резолвер (supd_stop), проход сторожа и детей
- *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL), — демон не
- *   оставляет после себя процессов без присмотра.
+ *   SIGTERM гасит помощников, резолвер (кроме перезапуска службы), проход сторожа и детей
+ *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL).
+ *   Уже начатое фоновое обновление плагинов менеджер доводит до конца самостоятельно.
  *
  * КОГО ПУСКАТЬ. Первый замок — SELinux: connectto к steerd разрешён splify2_app, и кроме него
  * к сокету может прийти разве что root (su на userdebug) и init. Второй замок — здесь, по
@@ -141,6 +141,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -2930,12 +2931,26 @@ static const char *plugauto_root(void) {
     return v && *v ? v : "/usr/lib/steer/plugins";
 }
 
-static long plugauto_delay_ms(void) {
+/* До срабатывания таймера без срока ждём первые пять минут, после — запускаем
+ * сразу. За это время прежний менеджер мог дописать новый срок в state.json. */
+static long plugauto_delay_ms(int fired) {
     const char *etc = getenv("STEER_PLUGIN_ETC");
     char p[PATH_MAX];
+    if (fired) {
+        /* Прежнее обновление ещё идёт. Не плодить детей с отказом busy раз
+         * в секунду, пока срок в state.json просрочен. Сам менеджер перед
+         * изменениями по-прежнему берёт исключительную блокировку. */
+        snprintf(p, sizeof(p), "%s/.lock", plugauto_root());
+        int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            int busy = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+            close(fd);
+            if (busy) return 60000L;
+        }
+    }
     snprintf(p, sizeof(p), "%s/state.json", etc && *etc ? etc : "/etc/steer/plugins");
     struct cbuf b = {0};
-    long ms = 24L * 3600 * 1000;
+    long ms = fired ? 0 : PLUGAUTO_FIRST_MS;
     if (ctl_read_file(p, &b, 64L * 1024 * 1024) == 1) {
         struct err e = {0};
         struct ydoc *d = ydoc_parse_buf(b.p, b.n, "state.json", &e);
@@ -2944,17 +2959,13 @@ static long plugauto_delay_ms(void) {
             struct tm tm = {0};
             if (strptime(nx->str, "%Y-%m-%dT%H:%M:%SZ", &tm)) {
                 time_t t = timegm(&tm), now = time(NULL);
-                ms = t > now ? (long)(t - now) * 1000L : 1000L;
-            }
-        } else {
-            ms = PLUGAUTO_FIRST_MS;
+                if (t <= now) ms = fired ? 0 : 1000L;
+                else ms = t - now > LONG_MAX / 1000 ? LONG_MAX : (long)(t - now) * 1000L;
+            } else if (!fired) ms = 24L * 3600 * 1000;
         }
         if (d) ydoc_free(d);
-    } else {
-        ms = PLUGAUTO_FIRST_MS;
     }
     free(b.p);
-    if (ms < 1000) ms = 1000;
     return ms;
 }
 
@@ -2967,13 +2978,14 @@ static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
         fprintf(stderr, LOG_W "фоновое обновление плагинов не прошло (код %d) — подробности в steer plugin status\n",
                 WIFEXITED(status) ? WEXITSTATUS(status) : 128);
-    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms());
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms(0));
 }
 
 static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
     struct ctl_srv *s = arg;
-    (void)t;
     if (g_plugauto_pid) return;
+    long ms = plugauto_delay_ms(1);
+    if (ms > 0) { loop_timer_set(t, ms); return; }
     pid_t pid = fork();
     if (pid < 0 || (pid > 0 && ctl_track_child(l, pid, plugauto_exit, s) != 0)) {
         loop_timer_set(g_plugauto_tm, 600000L);
@@ -2982,8 +2994,15 @@ static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
     if (pid == 0) {
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); }
+        if (nul >= 0) {
+            dup2(nul, 0);
+            dup2(nul, 1);
+            if (nul > STDERR_FILENO) close(nul);
+        }
         loop_child_reset();
+        /* При остановке службы procd может закрыть читающий конец журнала.
+         * Запись хода установки в stderr не должна оборвать транзакцию. */
+        signal(SIGPIPE, SIG_IGN);
         char *av[] = { s->cf.exe, "plugin", "update", "--auto", NULL };
         execv(s->cf.exe, av);
         _exit(127);
@@ -2997,7 +3016,7 @@ static void plugauto_start(struct ctl_srv *s) {
     struct stat st;
     if (stat(plugauto_root(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
     g_plugauto_tm = loop_timer_new(s->l, plugauto_fire, s);
-    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms());
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms(0));
 }
 
 /* ---- запрос ------------------------------------------------------------------------------------ */
@@ -3511,6 +3530,11 @@ static void srv_term(struct loop *l, int signo, void *arg) {
     struct stat sb;
     if (s->ino && stat(s->cf.sock, &sb) == 0 && sb.st_ino == s->ino) unlink(s->cf.sock);
     watchd_stop(s->watch);
+    /* Снимаем только таймер. Менеджер в своей группе сам закончит обновление
+     * и запишет срок в state.json. Ждать его нельзя — он сам может вызывать
+     * перезапуск службы. */
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
     /* Детям команд — SIGTERM сразу: гаснут, пока демон по одному гасит помощников. */
     for (struct conn *c = s->conns; c; c = c->next)
         if (c->job.running) kill(-c->job.pid, SIGTERM);
@@ -4264,19 +4288,24 @@ int ctl_client_main(int argc, char **argv) {
 }
 
 #ifdef STEER_WATCH_FIXTURE
-int ctl_fixture_auto(struct loop *l) {
+pid_t ctl_fixture_auto(struct loop *l, const char *exe) {
     struct ctl_srv s = {.l = l};
-    strcpy(s.cf.exe, "/bin/true");
+    snprintf(s.cf.exe, sizeof(s.cf.exe), "%s", exe);
     g_plugauto_tm = loop_timer_new(l, plugauto_fire, &s);
     plugauto_fire(l, g_plugauto_tm, &s);
-    int busy = g_plugauto_pid != 0;
-    if (busy) {
-        while (waitpid(g_plugauto_pid, NULL, 0) < 0 && errno == EINTR) {}
-        g_plugauto_pid = 0;
-    }
+    pid_t pid = g_plugauto_pid;
+    if (pid) srv_term(l, SIGTERM, &s);
+    g_plugauto_pid = 0;
     loop_timer_free(g_plugauto_tm);
     g_plugauto_tm = NULL;
-    return busy;
+    return pid;
+}
+
+void ctl_fixture_auto_restart(struct loop *l) {
+    struct ctl_srv s = {.l = l};
+    plugauto_start(&s);
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
 }
 
 void ctl_fixture_status(struct spec *sp) {
