@@ -361,19 +361,19 @@ static void plug_hello(struct supd *s, struct helper *h, const struct evline *e)
     }
     unsigned pa = 0, pi = 0, ka = 0, ki = 0;
     if (sscanf(api, "%u.%u", &pa, &pi) != 2 || sscanf(STEER_API_VERSION, "%u.%u", &ka, &ki) != 2 || pa != ka || pi > ki) {
-        char a[160], aj[96];
+        char a[41], aj[96];
         snprintf(why, sizeof(why), "говорит steer-api %.16s, ядро — %s", api, STEER_API_VERSION);
         steerd_json_str(a, sizeof(a), api);
-        snprintf(aj, sizeof(aj), "{\"1\":%.40s,\"2\":\"%s\"}", a, STEER_API_VERSION);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":\"%s\"}", a, STEER_API_VERSION);
         mod_reject(s, h, why, "supd.hello_api_mismatch", aj);
         return;
     }
     if (mod && strcmp(mod, h->plugin) != 0) {
-        char a[160], b[160], aj[400];
+        char a[71], b[71], aj[160];
         snprintf(why, sizeof(why), "представился плагином %.32s, а запущен как %.32s", mod, h->plugin);
         steerd_json_str(a, sizeof(a), mod);
         steerd_json_str(b, sizeof(b), h->plugin);
-        snprintf(aj, sizeof(aj), "{\"1\":%.70s,\"2\":%.70s}", a, b);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":%s}", a, b);
         mod_reject(s, h, why, "supd.hello_wrong_mod", aj);
         return;
     }
@@ -577,6 +577,9 @@ static void ev_active(struct helper_state *st, const struct evline *e) {
 }
 
 static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *ep) {
+    /* В трубе остались сообщения старого процесса. Даже если выход уже вернули под
+     * тем же именем, его маршрут и готовность прежний процесс менять не должен. */
+    if (h->gone || h->restart || h->reselect_until_ms < 0) return;
     const struct evline e = *ep;
     struct helper_state *st = &h->st;
     long v, t;
@@ -844,6 +847,12 @@ static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {
 }
 
 /* ---- резолвер: таблица в трубу ------------------------------------------------------------ */
+
+/* Конец демона не должен ждать, пока помощник разберёт предыдущую порцию. */
+static int supd_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
 
 static void tab_close(struct supd *s) {
     if (s->dn_fd >= 0) {
@@ -1463,7 +1472,10 @@ static void ad_spawn_own(struct supd *s) {
         struct helper *h = &s->set.h[i];
         if (!h->table || h->pid != old) continue;
         h->pid = 0;
-        (void)dnsd_spawn(s, h);
+        /* Пока ждали прежнего резолвера, движок могли выключить. Слот
+         * удалённого процесса освобождаем так же, как при обычном выходе. */
+        if (h->gone) helpers_compact(&s->set);
+        else if (!s->enabled || s->enabled()) (void)dnsd_spawn(s, h);
         break;
     }
     supd_kick(s);
@@ -1503,7 +1515,8 @@ static void ad_conn_cb(struct supd *s) {
             if(s->ad_p1>=0) { close(s->ad_p1);s->ad_p1=-1; }
             for(size_t i=0;i<s->set.n;i++) {
                 struct helper *h=&s->set.h[i];
-                if(h->table&&h->pid==old && adopt_dnsd_mode(s,h,1))return;
+                if (h->table && h->pid == old && !h->gone && (!s->enabled || s->enabled()) &&
+                    adopt_dnsd_mode(s, h, 1)) return;
             }
             ad_spawn_own(s);return;
         }
@@ -1518,15 +1531,19 @@ static void ad_conn_cb(struct supd *s) {
     s->ad_ans[s->ad_an] = '\0';
     if (!memchr(s->ad_ans, '\n', s->ad_an) && s->ad_an < sizeof(s->ad_ans) - 1) return;
     if (!strcmp(s->ad_ans, "ok\n")) {
-        fcntl(s->ad_p1, F_SETFL, fcntl(s->ad_p1, F_GETFL) | O_NONBLOCK);
         tab_close(s);
-        if(s->ad_legacy) s->dn_fd=s->ad_p1;
-        else if(tab_socket_attach(s,s->ad_p1)!=0) {
-            close(s->ad_p1);s->ad_p1=-1;ad_spawn_own(s);return;
-        }
+        int fd = s->ad_p1;
         s->ad_p1 = -1;
         s->ad_ph = 0;
         loop_timer_stop(s->ad_tm);
+        if (supd_nonblock(fd) < 0 || (!s->ad_legacy && tab_socket_attach(s, fd) != 0)) {
+            /* Ответ «ok» уже пришёл. Резолвер жив, поэтому повторяем забор
+             * по паузе, как при ошибке передачи таблицы. */
+            close(fd);
+            child_cb(s->l, s->ad_pid, -1, s);
+            return;
+        }
+        if (s->ad_legacy) s->dn_fd = fd;
         fprintf(stderr, "steer[info] supervise: dnsd подхвачен (pid %d) — резолвер пережил прежний "
                         "демон\n", (int)s->ad_pid);
         if (!tab_send(s, 1, NULL)) {
@@ -1644,6 +1661,7 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     s->replace_pid = 0;
     int p[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) != 0) return -1;
+    if (supd_nonblock(p[1]) < 0) { close(p[0]); close(p[1]); return -1; }
     const char **av = malloc((10 + s->dnsd_flag_n) * sizeof(*av));
     if (!av) { close(p[0]); close(p[1]); return -1; }
     size_t n = 0;
@@ -1676,7 +1694,6 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     }
     free(av);
     close(p[0]);
-    fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
     tab_close(s);
     if (loop_child(s->l, pid, child_cb, s) != 0) {
         /* Без регистрации SIGCHLD не снимет pid из слота и не назначит повтор. */
@@ -1761,11 +1778,22 @@ static int start_one(struct helper *h, void *arg) {
         }
         free(av);
         close(p[1]);
-        fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+        /* Не публиковать pid, за которым цикл не сможет следить. Иначе после выхода
+         * процесса слот останется занят, а блокирующее чтение остановит весь демон. */
+        if (supd_nonblock(p[0]) < 0 ||
+            loop_fd_add(s->l, p[0], EPOLLIN, ev_cb, s) != 0 ||
+            loop_child(s->l, pid, child_cb, s) != 0) {
+            loop_fd_del(s->l, p[0]);
+            close(p[0]);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            fprintf(stderr, LOG_SW "%s %s: не удалось поставить процесс под надзор — повторю запуск\n",
+                    h->cmd, h->name);
+            return -1;
+        }
         h->evfd = p[0];
         h->evlen = 0;
         h->ev_discard = 0;
-        if (loop_fd_add(s->l, h->evfd, EPOLLIN, ev_cb, s) != 0) { close(h->evfd); h->evfd = -1; }
         if (h->st.started) h->st.restarts++;
         h->st.running = 1;
         h->st.up = h->st.known = h->st.said_down = h->st.watch = 0;
@@ -1778,7 +1806,6 @@ static int start_one(struct helper *h, void *arg) {
         h->st.started = (long)time(NULL);
         helper_started(h, pid);
     }
-    loop_child(s->l, h->pid, child_cb, s);
     return 0;
 }
 
@@ -1851,6 +1878,25 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg) {
 }
 
 #ifdef STEER_HY2_RESELECT_FIXTURE
+/* Таймер истёк после того, как из состава убрали подхватываемый dnsd. */
+void supd_fixture_ad_timeout(struct supd *s, pid_t pid) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 3;
+    ad_timer(s->l, s->ad_tm, s);
+}
+
+void supd_fixture_ad_reply(struct supd *s, pid_t pid, int conn, int table) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 1;
+    s->dn_conn = conn;
+    s->ad_p1 = table;
+    ad_conn_cb(s);
+}
+
 /* One isolated supervisor, no orphan scan or DNS adoption. The test drives the
  * actual event-loop callbacks and frees its helper set and loop between cases. */
 struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f) {
@@ -1898,15 +1944,19 @@ static size_t supd_plan(struct supd *s) {
     size_t need = helpers_max(s->d->sp);
     if (need > s->fresh_cap) {
         struct helper *nf = realloc(s->fresh, need * sizeof(*nf));
-        if (!nf) return 0;
+        if (!nf) return SIZE_MAX;
         s->fresh = nf;
         s->fresh_cap = need;
     }
     n = helpers_plan(s->d->sp, s->fresh, s->fresh_cap - 1, NULL);
+    if (n == SIZE_MAX) return SIZE_MAX;
     if (dnsd_wanted()) {
         struct helper *h = &s->fresh[n++];
         memset(h, 0, sizeof(*h));
-        if (helper_set_cmd(h, "dnsd") != 0) { n--; return s->fresh_n = n; }
+        if (helper_set_cmd(h, "dnsd") != 0) {
+            helpers_launch_free(s->fresh, n - 1);
+            return SIZE_MAX;
+        }
         h->table = 1;
         h->sig = KIND_SIG_INIT;
         h->delay_ms = HELPERS_DELAY_MS;
@@ -1931,7 +1981,7 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     for (size_t i = 0; i < nfl; i++) s->dnsd_flags[i] = c->dnsd_flags[i];
     s->dnsd_flag_n = nfl;
     ssize_t el = readlink("/proc/self/exe", s->self, sizeof(s->self) - 1);
-    if (el <= 0) { free(s); return NULL; }
+    if (el <= 0) goto fail;
     s->self[el] = '\0';
     /* Шов стенда — тот же, что у `steer supervise`: помощником становится программа стенда. */
     const char *seam = getenv("STEER_SUPERVISE_EXE");
@@ -1940,10 +1990,16 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     s->tm = loop_timer_new(s->l, supd_timer, s);
     s->ad_tm = loop_timer_new(s->l, ad_timer, s);
     s->verdict_tm = loop_timer_new(s->l, verdict_timer, s);
-    if (!s->tm || !s->ad_tm || !s->verdict_tm) {
-        free(s);
-        return NULL;
-    }
+    if (!s->tm || !s->ad_tm || !s->verdict_tm) goto fail;
+    /* Сначала собрать весь план. До этого нельзя ни трогать прежние процессы,
+     * ни публиковать супервизор для status. Первый план сразу становится набором. */
+    size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) goto fail;
+    s->set.h = s->fresh;
+    s->set.cap = s->fresh_cap;
+    s->set.n = fn;
+    s->fresh = NULL;
+    s->fresh_cap = s->fresh_n = 0;
     s->me = getpid();
     snprintf(s->tag, sizeof(s->tag), "STEER_SUPD=%d:%llu:%s", (int)s->me,
              proc_start(s->me), steer_state_dir());
@@ -1955,11 +2011,6 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     g_probe_sup = s;
     probe_source(probe_mem);
     status_extra_source(status_fields);
-    size_t fn = supd_plan(s);
-    if (fn && helpers_reserve(&s->set, fn) != 0) { free(s->fresh); free(s); return NULL; }
-    for (size_t i = 0; i < fn; i++)
-        if (helper_clone(&s->set.h[s->set.n], &s->fresh[i]) == 0) s->set.n++;
-    fn = s->set.n;
     if (d->have && fn == (size_t)(dnsd_wanted() && (!s->enabled || s->enabled())))
         fprintf(stderr, "steer[info] supervise: выходов со своим процессом в спеке нет\n");
     int dn = 0;
@@ -1967,6 +2018,14 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     if (!dn) orphan_stop();
     supd_kick(s);
     return s;
+fail:
+    loop_timer_free(s->verdict_tm);
+    loop_timer_free(s->ad_tm);
+    loop_timer_free(s->tm);
+    free(s->dnsd_flags);
+    free(s->fresh);
+    free(s);
+    return NULL;
 }
 
 /* Кого тронет сверка: помощник новый (или возвращён, пока прежний гас), с новой подписью,
@@ -2015,6 +2074,10 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
     if (ch) memset(ch, 0, sizeof(*ch));
     if (!s || s->stopping) return;
     size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) {
+        fprintf(stderr, "steer[warn] supervise: нет памяти для плана — состав прежний\n");
+        return;
+    }
     if (ch) changes_of(s, fn, ch);
     helpers_merge(&s->set, s->fresh, fn);
     helpers_compact(&s->set);

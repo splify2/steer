@@ -1,10 +1,12 @@
 /* Drive the separately linked supervisor's callbacks in either delivery order.
  * The packaged netns gate covers real children, authentication, readiness and GET. */
 #include <assert.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "helpers.h"
@@ -24,8 +26,38 @@ static struct supd_hy2_fixture f;
 static int writer = -1, terms, reap_during_stop;
 static int reselect;
 static pid_t last_pid = 10000;
+static int fail_add, killed, waited;
+static int fail_plan, dns_forks;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t n) {
+    if (fail_plan == 1 && n == sizeof(struct helper)) return NULL;
+    return __real_realloc(ptr, n);
+}
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *v) {
+    if (fail_plan == 2 && !strcmp(v, "dnsd")) return NULL;
+    return __real_strdup(v);
+}
+int __real_loop_child(struct loop *, pid_t, loop_child_cb, void *);
+int __wrap_loop_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    if (fail_add == 1) return -1;
+    return __real_loop_child(l, pid, cb, arg);
+}
+int __real_loop_fd_add(struct loop *, int, uint32_t, loop_fd_cb, void *);
+int __wrap_loop_fd_add(struct loop *l, int fd, uint32_t ev, loop_fd_cb cb, void *arg) {
+    if (fail_add == 2 && writer >= 0) return -1;
+    return __real_loop_fd_add(l, fd, ev, cb, arg);
+}
+pid_t __wrap_waitpid(pid_t pid, int *st, int flags) {
+    (void)st; (void)flags;
+    if (!fail_add) { errno = ECHILD; return -1; }
+    assert(pid == last_pid && killed == 1);
+    waited++;
+    return pid;
+}
 
 pid_t __wrap_fork(void) {
+    if (f.set->n == 1 && f.set->h[0].table) { dns_forks++; return -1; }
     assert(writer >= 0);
     unsetenv("STEER_HY2_RESELECT");
     helper_putenv(f.set->h);
@@ -34,6 +66,11 @@ pid_t __wrap_fork(void) {
     return ++last_pid; /* parent path of the real start_one */
 }
 int __wrap_kill(pid_t pid, int sig) {
+    if (fail_add) {
+        assert(pid == last_pid && sig == SIGKILL);
+        killed++;
+        return 0;
+    }
     assert(pid == last_pid && sig == SIGTERM);
     terms++;
     if (reap_during_stop) {
@@ -65,6 +102,15 @@ static void setup_mode(int seam) {
     assert(f.timer);
     helpers_merge(f.set, &spec, 1);
     tick();
+    if (fail_add) {
+        assert(!slot()->pid && !slot()->st.running && slot()->evfd == -1);
+        assert(killed == 1 && waited == 1 && loop_timer_armed(f.timer));
+        assert(!close(writer));
+        writer = -1;
+        slot()->next_ms = 0;
+        fail_add = 0;
+        tick();
+    }
     assert(!reselect);
     assert(slot()->pid == last_pid && slot()->st.running && !slot()->st.restarts);
 }
@@ -229,6 +275,17 @@ static void scopes(void) {
 static void reloads(void) {
     struct helper fresh = {.cmd = "hysteria2", .name = "hy", .plugin = "hysteria2",
                            .prog = "/proc/self/exe", .sig = 1};
+    /* Во время паузы после повторного перевыбора пришла новая спека.
+     * Прежний запрос относится только к старому набору узлов. */
+    setup();
+    send_text(WIN); reap(0, 0);
+    send_text(WIN); reap(0, HELPERS_DELAY_MS);
+    assert(slot()->hy2_reselect);
+    helpers_merge(f.set, &fresh, 1);
+    tick();
+    assert(slot()->pid && !reselect);
+    teardown();
+
     /* Admin restarts already have their own reasons and do not require exit 0. */
     for (int revive = 0; revive < 2; revive++) {
         setup(); send_text(WIN); read_pipe();
@@ -255,8 +312,82 @@ static void reloads(void) {
         teardown();
     }
 }
+/* Отказ при подготовке плана не означает, что все помощники удалены. */
+static void no_plan(void) {
+    static struct spec sp;
+    int failed = 0;
+    for (int i = 1; i <= 2; i++) {
+        setup();
+        daemon_state.sp = &sp;
+        daemon_state.have = 1;
+        struct supd_changes ch;
+        fail_plan = i;
+        supd_spec_changed(s, &ch, 0);
+        fail_plan = 0;
+        if (terms || slot()->gone || ch.helpers_n || ch.dnsd) {
+            fprintf(stderr, "ПРОВАЛ: остановка при нехватке памяти под %s\n", i == 1 ? "план" : "dnsd");
+            failed++;
+        }
+        supd_changes_free(&ch);
+        teardown();
+    }
+    assert(!failed);
+}
+
+void supd_fixture_ad_timeout(struct supd *s, pid_t pid);
+void supd_fixture_ad_reply(struct supd *s, pid_t pid, int conn, int table);
+static void no_table_watch(void) {
+    /* Резолвер ответил «ok», но цикл не принял сокет квитанций. Пока
+     * он обслуживает старую таблицу, второй процесс занял бы тот же порт. */
+    struct helper dns = {.cmd = "dnsd", .table = 1, .evfd = -1, .pid = last_pid,
+                         .delay_ms = HELPERS_DELAY_MS};
+    assert((daemon_state.loop = loop_new()));
+    s = supd_hy2_fixture_init(&daemon_state, 0, &f);
+    helpers_merge(f.set, &dns, 1);
+    int conn[2], table[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, conn));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, table));
+    assert(write(conn[0], "ok\n", 3) == 3);
+    writer = table[0];
+    fail_add = 2;
+    supd_fixture_ad_reply(s, last_pid, conn[1], table[1]);
+    fail_add = 0;
+    assert(!dns_forks);
+    assert(!slot()->pid && loop_timer_armed(f.timer));
+    char ch;
+    assert(recv(conn[0], &ch, 1, MSG_DONTWAIT) == 0);
+    assert(recv(table[0], &ch, 1, MSG_DONTWAIT) == 0);
+    close(conn[0]);
+    teardown();
+}
+
+static void disabled_during_adopt(void) {
+    /* Резолвер прежнего демона уже гаснет. Выключение движка убирает
+     * его из плана до того, как сработает таймер замены. */
+    struct helper dns = {.cmd = "dnsd", .table = 1, .evfd = -1, .pid = last_pid};
+    assert((daemon_state.loop = loop_new()));
+    s = supd_hy2_fixture_init(&daemon_state, 0, &f);
+    helpers_merge(f.set, &dns, 1);
+    assert(slot()->pid == last_pid);
+    helpers_merge(f.set, NULL, 0);
+    assert(slot()->gone);
+    supd_fixture_ad_timeout(s, last_pid);
+    assert(!dns_forks);
+    assert(!f.set->n && !loop_timer_armed(f.timer));
+    teardown();
+}
+
 int main(void) {
+    for (int i = 1; i <= 2; i++) {
+        fail_add = i;
+        killed = waited = 0;
+        setup();
+        teardown();
+    }
     framing(); orders(); backoff(); repeated(); scopes(); reloads();
+    disabled_during_adopt();
+    no_table_watch();
+    no_plan();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;
 }

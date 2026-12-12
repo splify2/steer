@@ -3,7 +3,9 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -17,6 +19,22 @@
 static struct steerd d;
 static pid_t registered;
 static int fail_watch = 1, fail_table = 1, killed, saw_retry;
+static int fail_nonblock;
+int __real_fcntl(int, int, ...);
+int __wrap_fcntl(int fd, int cmd, ...) {
+    if (cmd == F_GETFL || cmd == F_GETFD) return __real_fcntl(fd, cmd);
+    assert(cmd == F_SETFL || cmd == F_SETFD || cmd == F_DUPFD_CLOEXEC || cmd == F_DUPFD);
+    va_list ap;
+    va_start(ap, cmd);
+    int val = va_arg(ap, int);
+    va_end(ap);
+    if (fail_nonblock && cmd == F_SETFL && (val & O_NONBLOCK)) {
+        fail_nonblock = 0;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fcntl(fd, cmd, val);
+}
 int __real_loop_child(struct loop *, pid_t, loop_child_cb, void *);
 int __wrap_loop_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
     if (fail_watch) { fail_watch = 0; return -1; }
@@ -89,8 +107,11 @@ int main(int argc, char **argv) {
     d.sp = &sp;
     d.have = 1;
     assert((d.loop = loop_new()));
+    fail_nonblock = 1;
     assert(supd_start(&d, &(struct supd_conf){0}));
-    assert(!fail_watch && supd_dnsd_state(d.sup) == DNSD_RETRY);
+    /* Таблица бывает больше буфера сокета. С блокирующей записью ребёнка
+     * вообще не запускаем, отказ регистрации проверяем на следующей попытке. */
+    assert(!fail_nonblock && fail_watch && supd_dnsd_state(d.sup) == DNSD_RETRY);
     assert(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
     char path[512];
     assert(snprintf(path, sizeof(path), "%s/steerd", argv[1]) < (int)sizeof(path));
@@ -99,6 +120,7 @@ int main(int argc, char **argv) {
     assert(t);
     loop_timer_set(t, 0);
     assert(!loop_run(d.loop));
+    assert(!fail_watch);
     supd_stop(d.sup);
     loop_free(d.loop);
     puts("PASS dnsd: registration and initial-table faults, unlinked executable, crash and retry");

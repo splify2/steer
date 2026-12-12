@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "kind.h"
 #include "loop.h"
@@ -23,6 +26,48 @@
 #include "state.h"
 #include "platform.h"
 #include "groups.h"
+
+#ifdef STEER_ABI_TEST
+/* Сторож взял снимок вызова и задержался до его завершения. Время следующей
+ * проверки уже за пределом пяти секунд, но ронять процесс нельзя. */
+static atomic_int phase;
+static pthread_t owner;
+int __real_clock_gettime(clockid_t, struct timespec *);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    int rc = __real_clock_gettime(id, ts);
+    if (id == CLOCK_MONOTONIC && phase == 1 && !pthread_equal(pthread_self(), owner)) {
+        phase = 2;
+        while (phase == 2) usleep(1000);
+        ts->tv_sec += 6;
+    } else if (phase == 4 && sizeof(time_t) == 8) ts->tv_sec = (time_t)(INT64_MAX / 1000 + 1);
+    return rc;
+}
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    if (getenv("ABI_NO_THREAD")) { errno = 0; return EAGAIN; }
+    return __real_pthread_create(th, attr, fn, arg);
+}
+static int watch_test(struct plugso *p) {
+    struct plugso_guard a, b;
+    owner = pthread_self();
+    phase = 4;
+    plugso_enter(&a, p, "test");
+    plugso_enter(&b, p, "nested");
+    if (sizeof(time_t) != 8 || (unsigned long)b.t == (unsigned long)INT64_MAX) puts("CLOCK ok");
+    plugso_leave(&b);
+    plugso_leave(&a);
+    phase = 0;
+    plugso_enter(&a, p, "test");
+    phase = 1;
+    for (int i = 0; i < 400 && phase == 1; i++) usleep(10000);
+    plugso_leave(&a);
+    if (phase != 2) return 1;
+    phase = 3;
+    usleep(200000);
+    puts("WATCH done");
+    return 0;
+}
+#endif
 
 /* Заглушки того, что принадлежит демону целиком. */
 void watchd_preempt(struct watchd *w) { (void)w; printf("WAKE\n"); }
@@ -119,6 +164,9 @@ int main(int argc, char **argv) {
         return rc == 0 ? 0 : 1;
     }
     if (rc != 0) return 1;
+#ifdef STEER_ABI_TEST
+    if (!strcmp(sc, "watchdog")) return watch_test(p);
+#endif
     const struct steer_kind_v1 *k = plugso_kind_find(p, "abikind");
     if (!strcmp(sc, "calls")) {
         char w[256] = "";

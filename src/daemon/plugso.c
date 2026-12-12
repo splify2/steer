@@ -26,6 +26,7 @@
 #include "helpers.h"
 #include "kind.h"
 #include "loop.h"
+#include "monotime.h"
 #include "marks.h"
 #include "platform.h"
 #include "sockmark.h"
@@ -137,19 +138,13 @@ static void say(char *why, size_t n, const struct plugso *p) {
 
 /* ---- сторож вызовов и журнал виновного ---------------------------------------------------- */
 
-static struct plugso *volatile g_cur_p;
-static const char *volatile g_cur_fn;
-static volatile long g_cur_t;
+static _Atomic(struct plugso *) g_cur_p;
+static _Atomic(const char *) g_cur_fn;
+static _Atomic unsigned long g_cur_t;
 static volatile unsigned g_seq;
-static volatile int g_wd_fired;
+static _Atomic int g_wd_fired;
 static int g_crash_fd = -1;
 static int g_armed;
-
-static long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn) {
     saved->p = g_cur_p;
@@ -158,7 +153,9 @@ void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn) 
     __atomic_add_fetch(&g_seq, 1, __ATOMIC_SEQ_CST);
     g_cur_p = p;
     g_cur_fn = fn;
-    g_cur_t = mono_ms();
+    /* Для разности в несколько секунд достаточно машинного слова. На 32 битах
+     * переход через ноль определён у беззнакового счётчика, libatomic не нужна. */
+    g_cur_t = (unsigned long)steer_mono_ms();
     __atomic_add_fetch(&g_seq, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -279,9 +276,13 @@ static void *watchdog(void *arg) {
         if (s1 & 1) continue;
         struct plugso *p = g_cur_p;
         const char *fn = g_cur_fn;
-        long t = g_cur_t;
-        if (__atomic_load_n(&g_seq, __ATOMIC_SEQ_CST) != s1 || !p) continue;
-        if (mono_ms() - t <= PLUGSO_CALL_LIMIT_MS) continue;
+        unsigned long t = g_cur_t;
+        if (!p) continue;
+        int64_t now = steer_mono_ms();
+        /* Пока поток не получал процессор, вызов мог уже вернуться. Проверять
+         * поколение нужно после чтения часов, когда известен срок снимка. */
+        if (!now || (unsigned long)now - t <= PLUGSO_CALL_LIMIT_MS ||
+            __atomic_load_n(&g_seq, __ATOMIC_SEQ_CST) != s1) continue;
         g_wd_fired = 1;
         crash_record(p, fn, "WATCHDOG", "so");
         abort();
@@ -310,9 +311,10 @@ static void arm_crash_machinery(const char *rootdir) {
     pthread_attr_t at;
     int ok = pthread_attr_init(&at) == 0;
     if (ok) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, ok ? &at : NULL, watchdog, NULL) != 0)
+    int rc = pthread_create(&th, ok ? &at : NULL, watchdog, NULL);
+    if (rc != 0)
         fprintf(stderr, "steer[warn] plugin: сторожевой поток не создан: %s — зависание плагина не будет замечено\n",
-                strerror(errno));
+                strerror(rc));
     if (ok) pthread_attr_destroy(&at);
     g_armed = 1;
 }
@@ -850,7 +852,7 @@ static int h_emit(struct steer_host *h, const char *ev, const char *fields_json)
         for (const char *s = a; s < e; s++)
             if (*s == '\n' || *s == '\r') return -1;
         size_t n = (size_t)(e - a) - 2;
-        if (n) {
+        if (n && strspn(a + 1, " \t") != n) {
             fields = malloc(n + 2);
             if (!fields) return -1;
             fields[0] = ',';

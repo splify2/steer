@@ -100,6 +100,10 @@ struct fo_run *fo_pass_start(struct loop *l, struct spec *sp, struct fo_store *s
 /* Прервать идущий проход: снять пробу (правило пробы, сокет), убить команду оживления,
  * бросить разрешение имён. done не зовётся. Решения, уже применённые к ядру, остаются. */
 void fo_pass_abort(struct fo_run *r);
+/* Смена спеки или ручной выбор. Если ifdown уже запущен, довести пару до ifup:
+ * 1 — ждём done, 0 — проход уже освобождён. */
+int fo_pass_preempt(struct fo_run *r);
+#define FO_PASS_PREEMPTED 4
 
 /* Тот же проход синхронно (`steer failover`): свой цикл, крутится до конца прохода. Возврат — 0. */
 int failover_pass(struct spec *sp, struct fo_store *st, int verbose, fo_event_fn ev, void *arg);
@@ -127,7 +131,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st);
  *   память демона — демон с --watch и --supervise (watchd.c).
  *
  * РЕШЕНИЯ ОДНИ. Источник только отвечает на вопрос; что с ответом делать, решает проход, одним
- * кодом для обоих источников: «не поднят» (DOWN, STARTING, PROBING, NONODE) — устройство не
+ * кодом для обоих источников: «не поднят» (DOWN, STOPPED, STARTING, PROBING, NONODE) — устройство не
  * живо, без пробы; «поднят» (UP) — дальше прежняя мера устройства (наличие, мера вида, проба
  * TCP у vless). Перебор узлов (PROBING) при оживлении — ожидание, а не отказ; номер узла вне
  * подписки (NONODE) — отказ с причиной, ждать нечего.
@@ -147,10 +151,11 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st);
 enum fo_hs {
     FO_HS_UNKNOWN = 0,   /* сказать нечего: прежняя мера устройства */
     FO_HS_UP,            /* помощник поднят и сообщил up */
-    FO_HS_DOWN,          /* сообщил down, или процесса нет */
+    FO_HS_DOWN,          /* сообщил down */
     FO_HS_STARTING,      /* процесс запущен и ещё ничего не сообщил */
     FO_HS_PROBING,       /* перебирает узлы подписки: проверяется node из total */
     FO_HS_NONODE,        /* выбранного номера узла (node) нет в подписке из total пригодных */
+    FO_HS_STOPPED,       /* процесса нет, его запуском ведает супервизор */
 };
 struct fo_hstate {
     enum fo_hs st;
@@ -190,7 +195,7 @@ typedef int (*fo_traffic_fn)(void *arg, const struct spec *sp, const struct outp
 /* Звать сразу после fo_pass_start, как fo_pass_helpers. */
 void fo_pass_traffic(struct fo_run *r, fo_traffic_fn fn, void *arg);
 /* ОЖИВЛЕНИЕ ЧЛЕНОВ ГРУПП v2 — НЕ В ЭТОМ ПРОХОДЕ. Член группы — выход со своим проходом, и молчащий
- * член в нём оживляется: ifdown/ifup и до десяти шагов ожидания с пробой (≈70 с), либо ожидание
+ * член в нём оживляется: ifdown/ifup и до десяти секунд с пробами, либо ожидание
  * подъёма туннеля. Группа судит по приговору члена в том же обходе и идёт после него (fog_order),
  * поэтому всё это время она держала трафик на мёртвом члене: переключение группы запаздывало на
  * длину оживления — вдвое против пула v1, который при живом запасном не оживляет вовсе. С этим

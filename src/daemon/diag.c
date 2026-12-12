@@ -28,6 +28,7 @@
 #include "srs.h"
 #include "ctl.h"
 #include "daemon.h"
+#include "state.h"
 #include "groups.h"
 #include "generate.h"
 #include "nftquery.h"
@@ -107,8 +108,13 @@ static void diag(const char *id, const char *verdict, const char *what, const ch
     /* note намеренно не считается: см. пояснение выше. */
     if (!strcmp(verdict, "warn")) g_diag_warn++;
     if (!strcmp(verdict, "fail")) g_diag_fail++;
-    fprintf(g_diag_out, "%s{\"id\":\"%s\",\"verdict\":\"%s\",\"what\":\"%s\",\"why\":\"%s\"}",
-            g_diag_first ? "" : ",", id, verdict, what, why);
+    /* Текст проверки может прийти из списка, UCI или от помощника. */
+    char text[4096];
+    steerd_json_str(text, sizeof(text), what);
+    fprintf(g_diag_out, "%s{\"id\":\"%s\",\"verdict\":\"%s\",\"what\":%s,\"why\":",
+            g_diag_first ? "" : ",", id, verdict, text);
+    steerd_json_str(text, sizeof(text), why);
+    fprintf(g_diag_out, "%s}", text);
     g_diag_first = 0;
 }
 

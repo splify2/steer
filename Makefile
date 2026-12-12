@@ -152,6 +152,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/reconmatch.sh
 	@sh tests/swapmatch.sh
 	@sh tests/netrestart.sh
+	@$(BUILD)/foprobematch no-child
 	@sh tests/foprobe.sh
 	@sh tests/watchevents.sh
 	@sh tests/daemonmatch.sh
@@ -505,7 +506,7 @@ $(BUILD)/steerd-static: $(CORE_SRC) $(CORE_HDR) VERSION
 
 $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
+	$(CC) $(CFLAGS) -DSTEER_ABI_TEST -Wl,--wrap=clock_gettime,--wrap=pthread_create -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
 
 # Плагинная модель ядра (реестр манифестов, совместимость, помощник вида, {conf}) — тем же набором
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.
@@ -540,24 +541,31 @@ $(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_
 # Проход сторожа — автомат на цикле событий: с ним компонуются цикл (loop.c), ожидания
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в
 # ядро или в сеть, стенд подменяет швами failover_int.h.
-FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
+FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/wandev.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
                      src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/exitview.c src/daemon/urltest.c src/lib/nftvmap.c \
                      src/daemon/folat.c
-$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h \
+$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h src/daemon/folat.h \
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set,--wrap=fospawn_start -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
-# Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
-$(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h $(MODEL_KINDS) src/model/spec.h
+# Пауза перезапуска, планы и остановка помощников. С утечками стенда и
+# полученного по трубе плана разбирается отдельный прогон LeakSanitizer.
+.PHONY: helpersmatch-asan
+helpersmatch-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" $(BUILD)/asan/helpersmatch
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/asan/helpersmatch
+
+$(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h src/daemon/supervise.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/helpersmatch.c src/daemon/helpers.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -DSTEER_HELPERS_FIXTURE -Wl,--wrap=strdup,--wrap=waitpid,--wrap=helpers_launch_free \
+	    -Wl,--wrap=load_spec,--wrap=registry_assign -o $@ tests/helpersmatch.c src/daemon/helpers.c src/daemon/supervise.c $(MODEL_KINDS)
 
 # Выбор записей conntrack по интервалам наборов (src/daemon/conns.c, rr_keep) — conns.c целиком.
 $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups.h src/model/spec.h src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=ctnl_evict_mark_keep,--wrap=nfd_set_elems,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
 $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime.h
@@ -568,7 +576,7 @@ $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime
 # эхо-ответов в пространствах имён).
 $(BUILD)/loopfairmatch: tests/loopfairmatch.c src/daemon/loop.c src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/loopfairmatch.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=epoll_create1 -o $@ tests/loopfairmatch.c src/daemon/loop.c
 
 .PHONY: loopfd-test
 test: loopfd-test
@@ -587,7 +595,7 @@ $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h 
 $(BUILD)/foprobematch: tests/foprobematch.c src/daemon/foprobe.c src/daemon/foprobe.h src/daemon/loop.c \
                        src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
 
 # Замер urltest (src/daemon/urltest.c): свой цикл и ответчики на 127.0.0.1 — см. шапку стенда.
 $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urltest.h src/kinds/grpurl.c \
@@ -1086,7 +1094,7 @@ watch-confirm-test: $(BUILD)/watchconfirmmatch
 	@$(BUILD)/watchconfirmmatch
 $(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
 	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
-		-Wl,--gc-sections,--wrap=loop_timer_set -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+		-Wl,--gc-sections,--wrap=loop_timer_set,--wrap=status_answer,--wrap=realloc,--wrap=loop_child,--wrap=loop_fd_add -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
 supervisor-events-test: all $(BUILD)/pkhooks
 	STEER=$(BUILD)/steer sh tests/supdmatch.sh
 
@@ -1355,7 +1363,7 @@ dnsd-recovery-test: $(BUILD)/dnsd-recovery
 $(BUILD)/dnsd-recovery: tests/dnsd-recovery.c $(CORE_SRC) $(CORE_HDR)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -o $@ tests/dnsd-recovery.c $(filter-out src/daemon/main.c,$(CORE_SRC)) \
-	    -Wl,--wrap=loop_child,--wrap=open_memstream -ffunction-sections -fdata-sections -Wl,--gc-sections
+	    -Wl,--wrap=loop_child,--wrap=open_memstream,--wrap=fcntl -ffunction-sections -fdata-sections -Wl,--gc-sections
 
 # Пачка вопросов не теряется в очереди сокета резолвера, а вопрос к молчащему серверу кончается
 # SERVFAIL с записью в журнале (2.4.10). Своё сетевое пространство: unshare -n.

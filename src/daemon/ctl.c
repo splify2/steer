@@ -51,21 +51,22 @@
  * соединения, трубы детей, сигналы и таймеры — всё в одном epoll, и без событий он спит без
  * срока. Команды делятся на два рода.
  *
- *   В процессе, из памяти: version, status, explain, conns, dns-log и файлы списков. Спеку и
+ *   В процессе: version, status, быстрый diag, conns, dns-log и файлы списков. Спеку и
  *   группы демон держит в памяти (state.h) — прочитанными при старте и перечитанными после
- *   apply и reload, — поэтому status и explain не читают спеку на каждый вызов и не платят
+ *   apply и reload, — поэтому status и diag не читают спеку на каждый вызов и не платят
  *   запуском движка. Ответ при этом ровно тот же, что у подкоманды: его печатает тот же код
- *   (status_answer, explain_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
+ *   (status_answer, diag_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
  *   stdout, — а stderr на время команды перенаправлен в файл в памяти. Одна правда на двоих,
  *   как и прежде, только без второго процесса.
  *
  *   Через ребёнка: apply и reload (план и применение изменившихся частей — apply-сверка,
- *   recon.c; у reload ещё dnsd-sig), check, diag, vless-probe, vless-nodes, sub-check — работа
+ *   recon.c; у reload ещё dnsd-sig), check, vless-probe, vless-nodes, sub-check — работа
  *   ядра, компиляция или долгий срок. Ребёнок — fork+exec самого себя с подкомандой, в
  *   своей группе процессов; его stdout и stderr — неблокирующие трубы в том же epoll, выход —
  *   через signalfd, срок — таймером цикла. Пока ребёнок работает, демон отвечает остальным:
  *   долгий vless-probe больше не держит status. Сбой в ребёнке (die, зависание на nft) по-
- *   прежнему задевает только его.
+ *   прежнему задевает только его. Для explain и долгих проверок diag достаточно fork:
+ *   ребёнок отвечает по снимку спеки и состояния демона.
  *
  *   Изменяющие команды (apply, check, reload, rm-file) идут по одной: следующая ждёт в очереди
  *   демона, пока не кончится предыдущая. Раньше это делал flock на ctl.lock между процессами-
@@ -79,9 +80,9 @@
  *   резолвер на таблице. reload и apply тогда не ищут резолвер и супервизор по /proc и не шлют
  *   им сигналов: демон сам сверяет помощников и пишет резолверу новую таблицу, перечитав спеку.
  *
- *   SIGTERM гасит всех детей демона: помощников и резолвер (supd_stop), проход сторожа и детей
- *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL), — демон не
- *   оставляет после себя процессов без присмотра.
+ *   SIGTERM гасит помощников, резолвер (кроме перезапуска службы), проход сторожа и детей
+ *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL).
+ *   Уже начатое фоновое обновление плагинов менеджер доводит до конца самостоятельно.
  *
  * КОГО ПУСКАТЬ. Первый замок — SELinux: connectto к steerd разрешён splify2_app, и кроме него
  * к сокету может прийти разве что root (su на userdebug) и init. Второй замок — здесь, по
@@ -140,6 +141,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -171,6 +173,7 @@
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
+#include "torrent.h"
 
 /* Путь сокета по умолчанию — путь платформы (ctl_sock, src/platform/platform.h). */
 
@@ -747,8 +750,8 @@ static void boot_retry_arm(struct ctl_srv *s);
 
 static void mem_version(struct conn *c, struct cbuf *r);
 static void mem_status(struct conn *c, struct cbuf *r);
-static void mem_diag(struct conn *c, struct cbuf *r);
-static void mem_explain(struct conn *c, struct cbuf *r);
+static void st_report(struct conn *c);
+static int report_run(struct conn *c, FILE *out);
 static void mem_conns(struct conn *c, struct cbuf *r);
 static void mem_dns_log(struct conn *c, struct cbuf *r);
 static void ctl_do_put_file(struct conn *c, struct cbuf *r);
@@ -790,8 +793,8 @@ static void mem_plugin_event(struct conn *c, struct cbuf *r);
 static const struct ctl_cmd CTL_CMDS[] = {
     {"version",     NULL, mem_version, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"status",      NULL, mem_status, NULL, 0, 0, 1, {{CA_LIT, "--fast", "fast", 0, 0}}, 0, 0, 0},
-    {"diag",        NULL, mem_diag, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
-    {"explain",     NULL, mem_explain, NULL, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 0, 0, 0},
+    {"diag",        NULL, NULL, st_report, 0, 0, 0, {{0}}, 120, 0, 0},
+    {"explain",     NULL, NULL, st_report, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 120, 0, 0},
     {"check",       NULL, NULL, st_check,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"apply",       NULL, NULL, st_apply,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"reload",      NULL, NULL, st_reload, 0, 0, 0, {{0}}, 0, 1, 1},
@@ -1210,6 +1213,16 @@ static void job_timer(struct loop *l, struct loop_timer *t, void *arg) {
     job_check(c);
 }
 
+/* Без регистрации выхода навсегда останется занятой очередь команд или
+ * фоновое обновление. Ребёнок ещё мог не успеть создать свою группу. */
+static int ctl_track_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    if (loop_child(l, pid, cb, arg) == 0) return 0;
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return -1;
+}
+
 /* Запустить движок с argv: вывод копится в job.out/job.err (с пределами outmax/errmax), по
  * выходу — done(c, код) (убитый сигналом — 128 + номер, как в shell). -1 — запустить не
  * удалось (done не будет). */
@@ -1233,7 +1246,7 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     /* Ход перебора узлов vless из памяти супервизора (--supervise) — ребёнку в окружение: клиенты
      * с трубой событий файлов probe-* не пишут, а подкоманды спрашивают probe_read. Запись
      * потерянного узла несёт причину (закодированной — до пятисот байт на выход), отсюда запас. */
-    char *pmem = supd_probe_env(s->d.sup);      /* без предела: строка в куче по числу выходов */
+    char *pmem = argv ? supd_probe_env(s->d.sup) : NULL;  /* без exec доступен сам супервизор */
     if (pipe2(po, O_CLOEXEC) != 0) { free(pmem); return -1; }
     if (pipe2(pe, O_CLOEXEC) != 0) { close(po[0]); close(po[1]); free(pmem); return -1; }
     const struct plugin_cmd *pc = c->q.cmd == &c->pcmd ? plugin_cmd_find(c->q.cmd->name) : NULL;
@@ -1248,23 +1261,40 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
             return -1;
         }
     }
+    /* До запуска проверяем оба канала. Потеря stdout лишила бы нас плана, а
+     * блокирующее чтение остановило бы заодно и таймер команды. */
+    int of = fcntl(po[0], F_GETFL), ef = fcntl(pe[0], F_GETFL);
+    if (of < 0 || ef < 0 || fcntl(po[0], F_SETFL, of | O_NONBLOCK) < 0 ||
+        fcntl(pe[0], F_SETFL, ef | O_NONBLOCK) < 0 ||
+        loop_fd_add(s->l, po[0], EPOLLIN, job_pipe, c) != 0 ||
+        loop_fd_add(s->l, pe[0], EPOLLIN, job_pipe, c) != 0) goto fail;
+    if (!argv) fflush(stdout);
     pid_t pid = fork();
-    if (pid < 0) {
-        close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
-        free(pmem);
-        return -1;
-    }
+    if (pid > 0 && ctl_track_child(s->l, pid, job_child, c) != 0) goto fail;
+    if (pid < 0) goto fail;
     if (pid == 0) {
         /* Своя группа процессов: по сроку убивается и то, что команда успела запустить
          * (nft, ip, iptables), а не только она сама. */
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) dup2(nul, 0);
-        dup2(po[1], 1);
-        dup2(pe[1], 2);
+        if (dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
         /* Сигналы цикла заблокированы, SIGPIPE игнорируется — и то и другое наследуется
          * через exec, а подкоманды рассчитывают на обычное поведение. */
         loop_child_reset();
+        if (!argv) {
+            /* Отчёт без exec: не удерживать чужие сокеты, трубы и блокировки. */
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3u, ~0u, 0) != 0)
+#endif
+            {
+                long mx = sysconf(_SC_OPEN_MAX);
+                if (mx < 0 || mx > 1048576) mx = 1048576;
+                for (int fd = 3; fd < mx; fd++) close(fd);
+            }
+            int rc = report_run(c, stdout);
+            _exit(fflush(stdout) == 0 ? rc : 1);
+        }
         if (pmem) putenv(pmem);
         setenv("STEER_ERR_JSON", "1", 1);   /* отказ подкоманды — ещё и строкой JSON с кодом (docs/errors.md) */
         if (pc && pc->ctl_context && owner_context(c, pc) != 0) _exit(1);
@@ -1285,18 +1315,18 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     free(pmem);
     close(po[1]);
     close(pe[1]);
-    /* Неблокирующим — только наш конец: у ребёнка stdout обычный. */
-    fcntl(po[0], F_SETFL, fcntl(po[0], F_GETFL) | O_NONBLOCK);
-    fcntl(pe[0], F_SETFL, fcntl(pe[0], F_GETFL) | O_NONBLOCK);
     j->pid = pid;
     j->po = po[0];
     j->pe = pe[0];
     j->running = 1;
-    if (loop_fd_add(s->l, j->po, EPOLLIN, job_pipe, c) != 0) { close(j->po); j->po = -1; }
-    if (loop_fd_add(s->l, j->pe, EPOLLIN, job_pipe, c) != 0) { close(j->pe); j->pe = -1; }
-    loop_child(s->l, pid, job_child, c);
     loop_timer_set(j->tm, (long)timeout_s * 1000L);
     return 0;
+fail:
+    loop_fd_del(s->l, po[0]);
+    loop_fd_del(s->l, pe[0]);
+    close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
+    free(pmem);
+    return -1;
 }
 
 /* Общий случай: подкоманда целиком — её код и вывод. */
@@ -1536,8 +1566,10 @@ static void mem_status(struct conn *c, struct cbuf *r) {
         /* запомненное отдано */
     } else if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
         /* Выбор устройств — из памяти сторожа, если сторож — сам демон (--watch); иначе из
          * файла, который пишет `steer failover`. */
         outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
@@ -1545,49 +1577,64 @@ static void mem_status(struct conn *c, struct cbuf *r) {
          * всё время, и дамп берётся заново на каждый ответ. */
         fwcheck_reset_cache();
         status_answer(d->view, d->gr, f);
+        spec_release(d->view);
     }
     mem_end(&m, r, code);
 }
 
-/* diag из памяти — тем же кодом, что подкоманда (diag_emit), и без единого процесса: прежде это
- * был ребёнок `steerd diag`, а он сам запускал около двадцати (nft, pgrep, ip, пробы `nft -c`).
- * Спека и группы — демона, устройство — по выбору сторожа, как у status. Цикл на время отчёта
- * занят: проверки — вопросы ядру по netlink, обход /proc и чтение файлов списков (публичный
- * резолвер в списке канала vless), то есть миллисекунды, а не секунды пробы. */
-static void mem_diag(struct conn *c, struct cbuf *r) {
-    struct steerd *d = &c->srv->d;
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    if (!d->have) {
-        code = mem_no_spec(d);
-    } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
-        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
-        fwcheck_reset_cache();
-        code = diag_emit(d->view, d->gr, f, supd_dnsd_state(d->sup));
-    }
-    mem_end(&m, r, code);
-}
-
-static void mem_explain(struct conn *c, struct cbuf *r) {
+/* Отчёт по снимку из памяти. Не перечитываем файл: во время apply на диске уже
+ * может лежать другая спека. */
+static int report_run(struct conn *c, FILE *out) {
     struct steerd *d = &c->srv->d;
     const char *what = c->q.argv[0];
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    /* Тот же порядок проверок, что у подкоманды (main.c): форма аргумента, затем спека. */
-    if (!addr_ok(what) && !looks_like_name(what)) {
-        fprintf(stderr, "%s%s%s\n", "steer: ", "это не адрес и не имя: ", what);
-        code = 2;
-    } else if (!d->have) {
-        code = mem_no_spec(d);
-    } else {
-        code = explain_emit(d->sp, d->gr, what, f);
+    if (what && !addr_ok(what) && !looks_like_name(what)) {
+        fprintf(stderr, "steer: это не адрес и не имя: %s\n", what);
+        return 2;
     }
-    mem_end(&m, r, code);
+    if (!d->have) return mem_no_spec(d);
+    if (what) return explain_emit(d->sp, d->gr, what, out);
+    fwcheck_reset_cache();
+    return diag_emit(d->view, d->gr, out, supd_dnsd_state(d->sup));
+}
+
+/* В обычном случае diag обходится быстрыми запросами netlink. Проба IPv6 ждёт
+ * до 800 мс на выход, поиск публичных резолверов читает списки целиком, а
+ * проверка offload вызывает программу fw4. Цикл их ждать не должен. */
+static int diag_slow(const struct steerd *d) {
+    if (torrent_used(d->gr, 0) || plugin_queue_used(d->sp)) return 1;
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *o = &d->sp->out[i];
+        enum out_ipv6 mode = out_ipv6_mode(o);
+        if (mode == OUT_V6_ROUTED || mode == OUT_V6_NAT || out_has_cap(o, KC_FLOW_UDP)) return 1;
+    }
+    return 0;
+}
+
+static void st_report(struct conn *c) {
+    struct steerd *d = &c->srv->d;
+    int diag = !c->q.argc;
+    if (diag && d->have) {
+        /* Выбор устройств и стран читаем до fork: exitwatch_sample берёт мьютекс. */
+        if (spec_clone(d->view, d->sp)) {
+            resp_error(&c->resp, "internal", "нет памяти под ответ");
+            conn_reply(c);
+            return;
+        }
+        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
+    }
+    if (d->have && (!diag || diag_slow(d))) {
+        int rc = job_start(c, NULL, c->q.cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, sub_done);
+        if (diag) spec_release(d->view);
+        if (!rc) return;
+        resp_error(&c->resp, "internal", "не удалось запустить ядро");
+    } else {
+        struct mem_run m;
+        FILE *f = mem_begin(&m);
+        if (f) mem_end(&m, &c->resp, report_run(c, f));
+        else resp_error(&c->resp, "internal", "нет памяти под ответ");
+        if (diag) spec_release(d->view);
+    }
+    conn_reply(c);
 }
 
 static void mem_conns(struct conn *c, struct cbuf *r) {
@@ -1618,11 +1665,14 @@ static void mem_select(struct conn *c, struct cbuf *r) {
     int code;
     if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
         watchd_preempt(s->watch);
-        memcpy(d->view, d->sp, sizeof(*d->view));
         code = fog_select(d->view, d->outs ? d->outs : &fo_store_files, c->q.argv[0], c->q.argv[1],
                           ctl_enabled(), sel_emit, d, f);
+        spec_release(d->view);
         if (code == 0) watchd_spec_changed(s->watch);
     }
     mem_end(&m, r, code);
@@ -1678,13 +1728,13 @@ static void srv_snap(struct loop *l, struct loop_timer *t, void *arg) {
     struct steerd *d = &s->d;
     if (d->have && !s->lock_owner) {
         FILE *f = fopen("/dev/null", "w");
-        if (f) {
-            memcpy(d->view, d->sp, sizeof(*d->view));
+        if (f && !spec_clone(d->view, d->sp)) {
             outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
             fwcheck_reset_cache();
             status_answer(d->view, d->gr, f);
-            fclose(f);
+            spec_release(d->view);
         }
+        if (f) fclose(f);
     }
     /* Выключенному движку снимок не нужен (и пробуждение раз в пять минут — тоже): таймер
      * заведёт srv_set_enabled, когда движок включат. */
@@ -1729,11 +1779,17 @@ static int ctl_read_file(const char *path, struct cbuf *b, size_t max) {
     char buf[16384];
     ssize_t m;
     b->max = max;
-    while ((m = read(fd, buf, sizeof(buf))) > 0) cb_put(b, buf, (size_t)m);
+    for (;;) {
+        m = read(fd, buf, sizeof(buf));
+        if (m < 0 && errno == EINTR) continue;
+        if (m <= 0) break;
+        cb_put(b, buf, (size_t)m);
+        if (b->trunc) break;
+    }
     close(fd);
     if (m < 0 || b->trunc) return -1;
     if (!b->p) cb_put(b, "", 0);
-    return 1;
+    return b->trunc ? -1 : 1;
 }
 
 /* Поле changed ответа и события applied (docs/ctl.md): что тронула сверка. Набор правил и
@@ -1785,6 +1841,8 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
      * правил: без него маршрут соединений не менялся. */
     struct rr_snap *rr = d && d->ruleset && s->d.have ? reroute_snap(s->d.sp) : NULL;
     if (steerd_load(&s->d) == 0) {
+        /* SIGHUP и перечитывание без apply-commit тоже могут сменить выходы. */
+        if (watch) watchd_preempt(s->watch);
         if (rr) reroute_evict(rr, s->d.sp, s->d.gr);
         supd_spec_changed(s->d.sup, &ch, d && d->ruleset);
         changed_json(&cj, d, &ch);
@@ -1794,6 +1852,7 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
         if (cj.p) cb_put(&f, cj.p, cj.n);
         steerd_emit(&s->d, "applied", f.p ? f.p : "");
         free(f.p);
+        if (ch.helpers_n && !watch) watchd_preempt(s->watch);
         if (watch || ch.helpers_n) watchd_spec_changed(s->watch);
     } else {
         changed_json(&cj, d, NULL);
@@ -1895,7 +1954,7 @@ static int plan_start(struct conn *c, const char *path, int start, job_done_fn d
 /* План пришёл: разобрать и запомнить его stderr (предупреждения проверки). 0 — годный. */
 static int plan_take(struct conn *c) {
     struct job *j = &c->job;
-    if (recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
+    if (j->out.trunc || recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
     free(c->perr.p);
     c->perr = j->err;
     memset(&j->err, 0, sizeof(j->err));
@@ -1916,11 +1975,18 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     rulewd_settle(s->rules);
     /* Спека в памяти — последняя применённая: по ней сверка знает, как должна стоять
      * маршрутизация выходов, чья подпись не изменилась; память сторожа — какие из них в отказе. */
-    recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff);
+    if (recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff)) {
+        cb_str(&c->perr, LOG_W "нет памяти для сверки маршрутов\n");
+        done(c, -1);
+        return;
+    }
     /* Расхождение в ядре — сторожу внеочередной проход после применения (recon.c). */
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
     int unchanged = !recon_diff_any(&c->diff);
+    /* busy запрещает начать новый проход, но уже идущий мог бы записать старый
+     * выбор и маршруты поверх работы ребёнка. При пустой сверке его не трогаем. */
+    if (!unchanged || c->watch) watchd_preempt(s->watch);
     /* Обычный reload по событию сети остаётся дешёвым. Явный apply повторяет
      * проверку fw4, даже если спека не менялась (например, после отказа UCI). */
     int fw4_only = unchanged && explicit_apply && fw4_offload_available();
@@ -1996,6 +2062,12 @@ static void apply_planned(struct conn *c, int code) {
     free(c->old.p);
     memset(&c->old, 0, sizeof(c->old));
     c->had_old = ctl_read_file(spec, &c->old, 4 * CTL_BODY_MAX);
+    if (c->had_old < 0) {
+        unlink(c->tmp);
+        resp_error(&c->resp, "internal", "не удалось прочитать сохранённую спеку");
+        conn_reply(c);
+        return;
+    }
     if (rename(c->tmp, spec) != 0) {
         unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось заменить спеку");
@@ -2860,12 +2932,33 @@ static const char *plugauto_root(void) {
     return v && *v ? v : "/usr/lib/steer/plugins";
 }
 
-static long plugauto_delay_ms(void) {
+/* До срабатывания таймера без срока ждём первые пять минут, после — запускаем
+ * сразу. За это время прежний менеджер мог дописать новый срок в state.json. */
+static long plugauto_delay_ms(int fired) {
     const char *etc = getenv("STEER_PLUGIN_ETC");
     char p[PATH_MAX];
+    if (fired) {
+        /* Прежнее обновление ещё идёт. Не плодить детей с отказом busy раз
+         * в секунду, пока срок в state.json просрочен. Сам менеджер перед
+         * изменениями по-прежнему берёт исключительную блокировку. */
+        static int busy_reported;
+        snprintf(p, sizeof(p), "%s/.lock", plugauto_root());
+        int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            int busy = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+            close(fd);
+            if (busy) {
+                if (!busy_reported)
+                    fprintf(stderr, LOG_I "фоновое обновление плагинов отложено — менеджер занят\n");
+                busy_reported = 1;
+                return 60000L;
+            }
+        }
+        busy_reported = 0;
+    }
     snprintf(p, sizeof(p), "%s/state.json", etc && *etc ? etc : "/etc/steer/plugins");
     struct cbuf b = {0};
-    long ms = PLUGAUTO_FIRST_MS;
+    long ms = fired ? 0 : PLUGAUTO_FIRST_MS;
     if (ctl_read_file(p, &b, 64L * 1024 * 1024) == 1) {
         struct err e = {0};
         struct ydoc *d = ydoc_parse_buf(b.p, b.n, "state.json", &e);
@@ -2875,15 +2968,15 @@ static long plugauto_delay_ms(void) {
             if (strptime(nx->str, "%Y-%m-%dT%H:%M:%SZ", &tm)) {
                 time_t t = timegm(&tm), now = time(NULL);
                 /* Менеджер планирует максимум на 25 часов. После сброса часов
-                 * не ждать годами и не умножать такую разность в 32-битном long. */
-                if (t <= now) ms = 1000L;
-                else if (t - now <= 25 * 3600) ms = (long)(t - now) * 1000L;
+                 * более далёкий срок считаем отсутствующим и при повторном чтении. */
+                double left = difftime(t, now);
+                if (t != (time_t)-1 && left <= 0) ms = fired ? 0 : 1000L;
+                else if (left > 0 && left <= 25 * 3600) ms = (long)left * 1000L;
             }
         }
         if (d) ydoc_free(d);
     }
     free(b.p);
-    if (ms < 1000) ms = 1000;
     return ms;
 }
 
@@ -2893,7 +2986,7 @@ static pid_t g_plugauto_pid;
 static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
     (void)l; (void)pid; (void)arg;
     g_plugauto_pid = 0;
-    long ms = plugauto_delay_ms();
+    long ms = plugauto_delay_ms(0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         /* При занятом менеджере или ошибке записи auto.next остаётся в прошлом. */
         if (ms < PLUGAUTO_RETRY_MS) ms = PLUGAUTO_RETRY_MS;
@@ -2905,21 +2998,31 @@ static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
 
 static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
     struct ctl_srv *s = arg;
-    (void)t;
     if (g_plugauto_pid) return;
+    long ms = plugauto_delay_ms(1);
+    if (ms > 0) { loop_timer_set(t, ms); return; }
     pid_t pid = fork();
-    if (pid < 0) { loop_timer_set(g_plugauto_tm, PLUGAUTO_RETRY_MS); return; }
+    if (pid < 0 || (pid > 0 && ctl_track_child(l, pid, plugauto_exit, s) != 0)) {
+        loop_timer_set(t, PLUGAUTO_RETRY_MS);
+        return;
+    }
     if (pid == 0) {
         setpgid(0, 0);
-        int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); }
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) {
+            dup2(nul, 0);
+            dup2(nul, 1);
+            if (nul > STDERR_FILENO) close(nul);
+        }
         loop_child_reset();
+        /* При остановке службы procd может закрыть читающий конец журнала.
+         * Запись хода установки в stderr не должна оборвать транзакцию. */
+        signal(SIGPIPE, SIG_IGN);
         char *av[] = { s->cf.exe, "plugin", "update", "--auto", NULL };
         execv(s->cf.exe, av);
         _exit(127);
     }
     g_plugauto_pid = pid;
-    loop_child(l, pid, plugauto_exit, s);
 }
 
 static void plugauto_start(struct ctl_srv *s) {
@@ -2928,7 +3031,7 @@ static void plugauto_start(struct ctl_srv *s) {
     struct stat st;
     if (stat(plugauto_root(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
     g_plugauto_tm = loop_timer_new(s->l, plugauto_fire, s);
-    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms());
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms(0));
 }
 
 /* ---- запрос ------------------------------------------------------------------------------------ */
@@ -3442,6 +3545,11 @@ static void srv_term(struct loop *l, int signo, void *arg) {
     struct stat sb;
     if (s->ino && stat(s->cf.sock, &sb) == 0 && sb.st_ino == s->ino) unlink(s->cf.sock);
     watchd_stop(s->watch);
+    /* Снимаем только таймер. Менеджер в своей группе сам закончит обновление
+     * и запишет срок в state.json. Ждать его нельзя — он сам может вызывать
+     * перезапуск службы. */
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
     /* Детям команд — SIGTERM сразу: гаснут, пока демон по одному гасит помощников. */
     for (struct conn *c = s->conns; c; c = c->next)
         if (c->job.running) kill(-c->job.pid, SIGTERM);
@@ -4141,7 +4249,14 @@ int ctl_client_main(int argc, char **argv) {
         /* Предел клиента — с запасом выше предела сервера: слишком большое тело должен
          * отвергнуть сервер (too-large), а клиент — только не съесть всю память. */
         body.max = 4 * (size_t)CTL_FILE_MAX;
-        while ((m = read(from_fd, buf, sizeof(buf))) > 0) cb_put(&body, buf, (size_t)m);
+        for (;;) {
+            m = read(from_fd, buf, sizeof(buf));
+            if (m < 0 && errno == EINTR) continue;
+            if (m < 0) ctl_bad_flag("ctl", "не прочитать тело запроса", strerror(errno));
+            if (!m) break;
+            cb_put(&body, buf, (size_t)m);
+            if (body.trunc) break;
+        }
         if (from_fd > 0) close(from_fd);
         if (body.trunc) ctl_bad_flag("ctl", "тело больше 64 МиБ — такое сервер не примет", NULL);
         cb_fmt(&req, " %zu", body.n);
@@ -4186,3 +4301,53 @@ int ctl_client_main(int argc, char **argv) {
     free(resp.p);
     return ok ? 0 : 1;
 }
+
+#ifdef STEER_WATCH_FIXTURE
+pid_t ctl_fixture_auto(struct loop *l, const char *exe) {
+    struct ctl_srv s = {.l = l};
+    snprintf(s.cf.exe, sizeof(s.cf.exe), "%s", exe);
+    g_plugauto_tm = loop_timer_new(l, plugauto_fire, &s);
+    plugauto_fire(l, g_plugauto_tm, &s);
+    pid_t pid = g_plugauto_pid;
+    if (pid) srv_term(l, SIGTERM, &s);
+    g_plugauto_pid = 0;
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
+    return pid;
+}
+
+void ctl_fixture_auto_restart(struct loop *l) {
+    struct ctl_srv s = {.l = l};
+    plugauto_start(&s);
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
+}
+
+void ctl_fixture_status(struct spec *sp) {
+    struct spec view = {0};
+    struct ctl_srv s = { .d = { .have = 1, .sp = sp, .view = &view } };
+    struct conn c = { .srv = &s };
+    mem_status(&c, &c.resp);
+    free(c.resp.p);
+}
+
+/* Сверка и постановка ребёнка под надзор без обращения к таблицам хоста. */
+static void fixture_done(struct conn *c, int code) { c->rcode = code; }
+int ctl_fixture_commit(struct loop *l, struct watchd *w, struct recon_plan *p) {
+    struct ctl_srv s = { .l = l, .watch = w };
+    struct conn c = { .srv = &s, .plan = *p, .watch = 1 };
+    strcpy(s.cf.exe, "/bin/true");
+    s.cf.spec = "fixture";
+    recon_init(&s.rec);
+    commit_start(&c, fixture_done, 0);
+    if (c.job.running) {
+        while (waitpid(c.job.pid, NULL, 0) < 0 && errno == EINTR) {}
+        job_close_pipe(&c, &c.job.po);
+        job_close_pipe(&c, &c.job.pe);
+    }
+    loop_timer_free(c.job.tm);
+    free(c.perr.p);
+    recon_diff_free(&c.diff);
+    return c.rcode;
+}
+#endif

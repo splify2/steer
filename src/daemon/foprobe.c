@@ -411,12 +411,12 @@ struct fospawn *fospawn_start(struct loop *l, const char *const argv[], int time
     setpgid(pid, pid);
     s->pid = pid;
     if (loop_child(l, pid, spawn_reaped, s) != 0) {
-        /* Следить не за чем — ждём здесь: это отказ памяти, а не обычный путь. */
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        /* Без регистрации не сработает и таймер команды. Не ждём её добровольного
+         * выхода в главном цикле. */
+        spawn_timeout(l, s->tm, s);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         loop_timer_free(s->tm);
         free(s);
-        *rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
         return NULL;
     }
     loop_timer_set(s->tm, timeout_ms);

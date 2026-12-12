@@ -117,6 +117,7 @@ has "ctl: неизвестная команда" "$out" "CTL-UNKNOWN -1"
 has "nft_rule вне emit — отказ" "$out" "NFT-OUTSIDE rc=-1"
 has "emit: событие дошло подписчику с полями" "$out" 'SUB {"v":1,"ev":"abievent","a":1,"b":"x"}'
 has "emit: пустые поля" "$out" 'SUB {"v":1,"ev":"abiempty"}'
+has "emit: пробелы в пустом объекте" "$out" 'SUB {"v":1,"ev":"abispace"}'
 has "emit: NULL вместо полей" "$out" 'SUB {"v":1,"ev":"abinull"}'
 has "emit: плохое имя и перевод строки — отказ" "$out" "EMIT-EV 0 -1 0 0 -1"
 has "on_event получил событие подписки" "$out" 'EVENT {"v":1,"ev":"abievent","a":1,"b":"x"}'
@@ -161,6 +162,12 @@ r="$(load "$tmp/нет.so" abitest)"
 has "нет файла" "$r" "нет файла"
 r="$(load "$tmp/ok.so" abitest 1.0.0)"
 has "годный: loaded в status" "$r" '"plugins_so":[{"id":"abitest","state":"loaded","crashes":0,"version":"1.0.0"}]'
+
+out="$("$HOST" "$tmp/ok.so" abitest watchdog 2>&1)"
+has "сторож: срок принадлежит текущему вызову" "$out" 'WATCH done'
+has "сторож: время без знакового переполнения" "$out" 'CLOCK ok'
+out="$(LC_ALL=C ABI_NO_THREAD=1 "$HOST" "$tmp/ok.so" abitest load 2>&1)"
+has "сторож: причина отказа pthread_create" "$out" 'сторожевой поток не создан: Resource temporarily unavailable'
 
 # ---- 6. падения, журнал, отключение ------------------------------------------------------------------
 crash_of() {   # crash_of ФАЙЛ СЦЕНАРИЙ — одна жизнь процесса; код выхода в $rc, вывод в $out
