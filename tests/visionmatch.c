@@ -17,9 +17,20 @@
  * держало стенд под храповиком tests/buildmatch.sh зря). */
 #include <stdio.h>
 #include <string.h>
+#include <sys/random.h>
+#include <errno.h>
 #include "../src/proto/vless/vision.h"
 
 static int fails;
+
+/* Выбор длины проходит, а получение самой набивки может отказать. */
+static int fail_pad;
+ssize_t getrandom(void *buf, size_t n, unsigned flags) {
+    (void)flags;
+    if (fail_pad && n > 2) { errno = EIO; return -1; }
+    memset(buf, 0, n);
+    return (ssize_t)n;
+}
 
 static void check(const char *what, long want, long got) {
     if (want == got) { printf("%-58s ok\n", what); return; }
@@ -77,6 +88,29 @@ static size_t drain(struct vision *v, const unsigned char *in, size_t n, size_t 
 }
 
 int main(void) {
+    {
+        unsigned char wire[2048], b = 1;
+        struct vision v;
+        vision_init(&v, UUID);
+        fail_pad = 1;
+        check("отказ при набивке первого кадра", 0, vision_wrap(&v, &b, 1, wire, sizeof wire));
+        fail_pad = 0;
+        memset(wire, 0, sizeof wire);
+        size_t n = vision_wrap(&v, &b, 1, wire, sizeof wire);
+        check("повтор после отказа набивки сохраняет UUID", 1, n > 21 && !memcmp(wire, UUID, 16));
+    }
+    {
+        static unsigned char data[65536], wire[sizeof data + 512];
+        struct vision v;
+        vision_init(&v, UUID);
+        check("Vision: 65536 байт не помещаются в длину кадра", 0,
+              vision_wrap(&v, data, sizeof data, wire, sizeof wire));
+        size_t n = vision_wrap(&v, data, 65535, wire, sizeof wire);
+        check("после отказа первый кадр содержит UUID и верную длину", 1,
+              n >= 65535 + 21 && !memcmp(wire, UUID, 16) && wire[17] == 255 && wire[18] == 255);
+        check("после END ограничение кадра снято", sizeof data,
+              vision_wrap(&v, data, sizeof data, wire, sizeof wire));
+    }
     unsigned char stream[256];
     const char *msg = "полезная нагрузка кадра";
     size_t msg_n = strlen(msg);

@@ -146,6 +146,24 @@ static int pins_link(void *arg) {
 }
 
 int main(void) {
+    {
+        unsigned char uuid[16] = {0}, ip[4] = {127,0,0,1}, buf[64];
+        const char *flow = "xtls-rprx-vision";
+        int bad = 0;
+        for (int cmd = VLESS_CMD_TCP; cmd <= VLESS_CMD_MUX; cmd++) {
+            for (int vision = 0; vision <= 1; vision++) {
+                size_t want = (cmd == VLESS_CMD_MUX ? 19 : 26) + (vision ? 2 + strlen(flow) : 0);
+                for (size_t cap = 0; cap <= want; cap++) {
+                    memset(buf, 0xa5, sizeof buf);
+                    size_t got = vless_build_request(uuid, cmd, NULL, ip, 443,
+                                                     vision ? flow : NULL, buf, cap);
+                    if (got != (cap == want ? want : 0)) bad++;
+                    for (size_t i = cap; i < sizeof buf; i++) if (buf[i] != 0xa5) bad++;
+                }
+            }
+        }
+        check_n("заголовок VLESS: точный размер и границы буфера с flow и без", 0, bad);
+    }
     /* ---- таблица длинных значений без предела (I-526) ------------------------------------------ */
     {
         enum { N = 1500 };
