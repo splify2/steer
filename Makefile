@@ -486,9 +486,10 @@ $(BUILD)/tgpickmatch: tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC)
 	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=posix_spawn,--wrap=posix_spawn_file_actions_addopen,--wrap=pthread_create,--wrap=sleep,--wrap=clock_gettime -o $@ tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) -lpthread
 
 # Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
-$(BUILD)/pkmatch: tests/pkmatch.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
+$(BUILD)/pkmatch: tests/pkmatch.c src/proto/vless/vlmain.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=fputs,--wrap=calloc,--wrap=free -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=fputs,--wrap=calloc,--wrap=free \
+		-o $@ $(filter %.c,$^)
 
 # Хост стенда tests/abimatch.sh: настоящий загрузчик .so-плагинов (src/daemon/plugso.c) с циклом, подписчиками
 # и моделью спеки, без демона (шапка tests/abihost.c). Плагины стенда собирает сам стенд из tests/abi/plugin.c.
