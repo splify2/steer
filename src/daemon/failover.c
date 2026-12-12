@@ -2007,7 +2007,8 @@ static void fo_emit(fo_event_fn ev, void *arg, enum fo_ev_kind kind, const struc
  * ни одного процесса; процесс появляется только на ДЕЙСТВИЕ — ifdown/ifup, сигнал помощнику
  * через ubus, перепривязку, — или на пробу там, где проба ICMP из процесса запрещена (foprobe.h).
  *
- * ОЖИДАНИЕ ПОДЪЁМА при оживлении — десять шагов по секунде, как и было, но шаг — это таймер
+ * ОЖИДАНИЕ ПОДЪЁМА при оживлении — до десяти секунд вместе с пробами. Уже начатую пробу
+ * доводим до конца, чтобы не потерять успешный ответ. Шаг в секунду — таймер
  * цикла, а не sleep; и событие netlink о самом устройстве (появилось, поднялось, получило
  * адрес) проверяет его сразу, не дожидаясь конца шага. Такая внеочередная проверка шагом не
  * считается — предел ожидания прежний, — и за шаг она одна: пачка событий от одного ifup не
@@ -2261,6 +2262,7 @@ struct fo_run {
         const struct output *ow;
         char dev[32];
         int i, extra, timer_fired;
+        int64_t deadline;
         struct loop_timer *tm;
         int nl;
         struct fospawn *sp;
@@ -2556,14 +2558,14 @@ static void rv_nl_open(struct fo_run *r) {
     r->rv.nl = fd;
 }
 
-/* Устройство dev создаёт процесс, который жив, сам следит за узлом и сказал down (fostate.h,
- * watch): оживлять его нечем и незачем — клиент ищет узел сам, и его up позовёт проход сам.
- * Спрашивается у ВЛАДЕЛЬЦА устройства, как и всё о здоровье. */
-static int rv_self_watched(struct fo_run *r, const struct output *o, const char *dev) {
+/* Клиент ищет узел сам либо супервизор запустит его заново. В обоих случаях up позовёт
+ * проход сам. Спрашивается у ВЛАДЕЛЬЦА устройства, как и всё о здоровье. */
+static enum fo_hs rv_async(struct fo_run *r, const struct output *o, const char *dev) {
     const struct output *ow = out_for_device(r->sp, o, dev);
     struct fo_hstate h = { FO_HS_UNKNOWN, 0, 0, 0 };
-    return out_engine_managed(ow) && r->hs->ops->state(r->hs, ow->name, &h) == 0 &&
-           h.st == FO_HS_DOWN && h.watch;
+    if (out_engine_managed(ow) && r->hs->ops->state(r->hs, ow->name, &h) == 0 &&
+        (h.st == FO_HS_STOPPED || (h.st == FO_HS_DOWN && h.watch))) return h.st;
+    return FO_HS_UNKNOWN;
 }
 
 /* Начать оживление устройства dev выхода o; итог (1 — ожило) — в r->res в состоянии ret. */
@@ -3445,11 +3447,11 @@ static void fo_step(struct fo_run *r) {
                  * (fo_pass_defer_revive): группа, которая идёт после него, не должна ждать
                  * его ifdown/ifup и шагов ожидания, чтобы уйти на живого члена. */
                 if (r->defer_rev && named_member(sp, o)) {
-                    /* Член, чей клиент сам ищет узел, оживления не ждёт (rv_self_watched): его
+                    /* Член с самостоятельным восстановлением не ждёт оживления (rv_async): его
                      * up позовёт проход сам, и лишний проход ради него ничего бы не сделал. */
                     for (size_t k = 0; k < r->cand_n; k++)
                         if (!r->path_error[k] && restart_due(r->st, r->cand[k]->device) &&
-                            !rv_self_watched(r, o, r->cand[k]->device))
+                            !rv_async(r, o, r->cand[k]->device))
                             r->rev_wanted = 1;
                     r->s = S_FIN;
                     continue;
@@ -3538,9 +3540,11 @@ static void fo_step(struct fo_run *r) {
              * ожидания в проходе — выход вернёт внеочередной проход по его up. Раньше
              * restart_allowed: отметка «перезапускали» тут была бы неправдой и на пять минут
              * отложила бы настоящее оживление, если процесс потом упадёт. */
-            if (rv_self_watched(r, ro, dev)) {
-                fprintf(stderr, LOG_W "%s: узел не отвечает — клиент ищет узел сам; жду его "
-                                "сообщения\n", dev);
+            enum fo_hs async = rv_async(r, ro, dev);
+            if (async) {
+                if (async == FO_HS_DOWN)
+                    fprintf(stderr, LOG_W "%s: узел не отвечает — клиент ищет узел сам; жду его "
+                                    "сообщения\n", dev);
                 rv_done(r, 0);
                 continue;
             }
@@ -3710,12 +3714,16 @@ static void fo_step(struct fo_run *r) {
 
         case RV_WAIT_INIT:
             r->rv.i = 0;
+            r->rv.deadline = loop_now_ms() + REVIVE_WAIT_STEPS * REVIVE_STEP_MS;
             rv_nl_open(r);
             r->s = RV_WAIT_ARM;
             continue;
 
         case RV_WAIT_ARM:
-            if (r->rv.i >= REVIVE_WAIT_STEPS) { rv_done(r, 0); continue; }
+            if (r->rv.i >= REVIVE_WAIT_STEPS || loop_now_ms() >= r->rv.deadline) {
+                rv_done(r, 0);
+                continue;
+            }
             r->rv.extra = 0;
             r->rv.timer_fired = 0;
             r->s = RV_WAITING;
@@ -3742,6 +3750,7 @@ static void fo_step(struct fo_run *r) {
 
         case RV_EV_R:
             if (r->res) { rv_done(r, 1); continue; }
+            if (loop_now_ms() >= r->rv.deadline) { rv_done(r, 0); continue; }
             if (r->rv.timer_fired) {
                 r->rv.timer_fired = 0;
                 r->rv.i++;

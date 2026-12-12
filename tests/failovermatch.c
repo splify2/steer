@@ -193,7 +193,12 @@ static int fake_ip_show(int table, char *out, size_t n) {
  * ли существующее устройство, g_icmp_after_ifup — отвечает ли оно после перезапуска. */
 static int cmd_seen(const char *needle);
 static int g_icmp_ok = 1, g_icmp_after_ifup;
+static int slow_probe;
+static int64_t probe_elapsed;
+int64_t __real_loop_now_ms(void);
+int64_t __wrap_loop_now_ms(void) { return __real_loop_now_ms() + probe_elapsed; }
 static int fake_icmp_probe(const char *dev) {
+    if (slow_probe && cmd_seen("ifup")) probe_elapsed += 6000;
     if (g_cmd_n + 2 <= (int)(sizeof(g_cmd) / sizeof(*g_cmd))) {
         snprintf(g_cmd[g_cmd_n++], sizeof(g_cmd[0]), "probe-rule from %s table 299", dev);
         snprintf(g_cmd[g_cmd_n++], sizeof(g_cmd[0]), "icmp-probe -I %s 1.1.1.1", dev);
@@ -764,7 +769,7 @@ static int geo_fixture_state(struct fo_hsrc *src, const char *name, struct fo_hs
 }
 static void geo_fixture_done(void *l, int res) { loop_stop(l, res); }
 static void strict_gate_pass(enum fo_hs health) {
-    static const struct fo_hsrc_ops ops = {.state = geo_fixture_state};
+    static const struct fo_hsrc_ops ops = {.state = geo_fixture_state, .respawn = "поднимет демон"};
     struct fo_hsrc src = {.ops = &ops};
     struct loop *l = loop_new();
     geo_fixture_health = health;
@@ -2113,6 +2118,22 @@ int main(int argc, char **argv) {
         check("серия: не ожил — выход записан в отказе", !strcmp(dev, "-"), 1);
         state_read("doubt-wg", rec, sizeof(rec));
         check("серия: приговор стирает запись сомнения", rec[0] == '\0', 1);
+        /* Проба по двум молчащим адресам занимает шесть секунд. */
+        out_set_wg("lo");
+        WG_RESET("wg -\n");
+        slow_probe = 1;
+        tick(RULES_WITH, "blackhole default\n");
+        check("оживление: время проб входит в десять секунд", g_slept, 2);
+        slow_probe = 0;
+        probe_elapsed = 0;
+
+        out_set_wg("lo");
+        g_spec.out[0].kind = OUT_XSTEER;
+        WG_RESET("wg -\n");
+        strict_gate_pass(FO_HS_STOPPED);
+        check("оживление: завершившегося помощника поднимет супервизор", g_slept, 0);
+        state_read("restart-lo", rec, sizeof(rec));
+        check("оживление: не ставим отметку перезапуска за супервизор", rec[0], 0);
         /* То же, но после перезапуска туннель отвечает: выход остаётся на устройстве, запрета
          * нет, а маршрут в таблице цел — соединения не снимаются. */
         out_set_wg("lo");

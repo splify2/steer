@@ -127,7 +127,7 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st);
  *   память демона — демон с --watch и --supervise (watchd.c).
  *
  * РЕШЕНИЯ ОДНИ. Источник только отвечает на вопрос; что с ответом делать, решает проход, одним
- * кодом для обоих источников: «не поднят» (DOWN, STARTING, PROBING, NONODE) — устройство не
+ * кодом для обоих источников: «не поднят» (DOWN, STOPPED, STARTING, PROBING, NONODE) — устройство не
  * живо, без пробы; «поднят» (UP) — дальше прежняя мера устройства (наличие, мера вида, проба
  * TCP у vless). Перебор узлов (PROBING) при оживлении — ожидание, а не отказ; номер узла вне
  * подписки (NONODE) — отказ с причиной, ждать нечего.
@@ -147,10 +147,11 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st);
 enum fo_hs {
     FO_HS_UNKNOWN = 0,   /* сказать нечего: прежняя мера устройства */
     FO_HS_UP,            /* помощник поднят и сообщил up */
-    FO_HS_DOWN,          /* сообщил down, или процесса нет */
+    FO_HS_DOWN,          /* сообщил down */
     FO_HS_STARTING,      /* процесс запущен и ещё ничего не сообщил */
     FO_HS_PROBING,       /* перебирает узлы подписки: проверяется node из total */
     FO_HS_NONODE,        /* выбранного номера узла (node) нет в подписке из total пригодных */
+    FO_HS_STOPPED,       /* процесса нет, его запуском ведает супервизор */
 };
 struct fo_hstate {
     enum fo_hs st;

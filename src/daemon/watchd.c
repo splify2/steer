@@ -276,7 +276,7 @@ static int hmem_state(struct fo_hsrc *hs, const char *out, struct fo_hstate *h) 
         h->node = (int)st->nonode;
         h->total = (int)st->total;
     } else if (!st->running) {
-        h->st = FO_HS_DOWN;
+        h->st = FO_HS_STOPPED;
     } else if (st->up) {
         h->st = FO_HS_UP;
     } else if (st->known) {
