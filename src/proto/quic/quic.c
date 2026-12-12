@@ -435,8 +435,7 @@ static int handshake_completed_cb(ngtcp2_conn *conn, void *ud) {
         }
     }
     if (q->pin_on) {
-        /* Отпечаток листа — вместо цепочки (так у эталона: pinSHA256 заменяет проверку, а не
-         * дополняет её). Сравнение не за постоянное время: отпечаток не секрет. */
+        /* В steer отпечаток листа заменяет проверку цепочки. Отпечаток не секрет. */
         uint8_t h[32];
         if (qcssl_peer_sha256(q->ssl, h) != 0 || memcmp(h, q->pin, 32) != 0) {
             q->why = "сертификат сервера не совпал с pinSHA256";
@@ -1314,7 +1313,8 @@ static void settings_fill(ngtcp2_settings *st, ngtcp2_transport_params *tp, uint
     ngtcp2_settings_default(st);       /* без суффикса версии: поле Brutal есть только у последней */
     ngtcp2_transport_params_default(tp);
     st->initial_ts = now_ns();
-    st->handshake_timeout = (hs_ms ? hs_ms : 10000) * NGTCP2_MILLISECONDS;    if (brutal_bps) {
+    st->handshake_timeout = (hs_ms ? hs_ms : 10000) * NGTCP2_MILLISECONDS;
+    if (brutal_bps) {
         st->cc_algo = NGTCP2_CC_ALGO_BRUTAL;
         /* Потолок — чтобы bps * RTT не переполнял 64 бита (ngtcp2_brutal.c): 2^31 байт/с — 17 Гбит/с. */
         st->cc_brutal_bps = brutal_bps > 0x7fffffffULL ? 0x7fffffffULL : brutal_bps;
@@ -1476,8 +1476,21 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     ngtcp2_transport_params tp;
     settings_fill(&st, &tp, cfg->brutal_bps, cfg->datagram_max, cfg->idle_ms, cfg->handshake_ms,
                   cfg->max_data, cfg->max_stream_data, cfg->max_streams);
-    /* BBR — когда скорость не задана (hysteria2 без up: эталон берёт BBR, а не CUBIC). */
-    if (cfg->bbr && !cfg->brutal_bps) st.cc_algo = NGTCP2_CC_ALGO_BBR;
+    if (tp.initial_max_data > NGTCP2_MAX_VARINT || tp.initial_max_stream_data_bidi_local > NGTCP2_MAX_VARINT ||
+        cfg->max_window > NGTCP2_MAX_VARINT || cfg->max_stream_window > NGTCP2_MAX_VARINT ||
+        (cfg->max_window && cfg->max_window < tp.initial_max_data) ||
+        (cfg->max_stream_window && cfg->max_stream_window < tp.initial_max_stream_data_bidi_local)) {
+        rc = QC_EINVAL;
+        goto fail;
+    }
+    st.max_window = cfg->max_window;
+    st.max_stream_window = cfg->max_stream_window;
+    st.no_pmtud = !!cfg->no_pmtud;
+    if (cfg->no_gso) q->gso_ok = 0;
+    if (!cfg->brutal_bps) {
+        if (cfg->reno) st.cc_algo = NGTCP2_CC_ALGO_RENO;
+        else if (cfg->bbr) st.cc_algo = NGTCP2_CC_ALGO_BBR;
+    }
     q->datagram_max = cfg->datagram_max;
     q->send_buf = cfg->send_buf ? cfg->send_buf : (1u << 20);
     q->brutal = cfg->brutal_bps != 0;

@@ -41,6 +41,22 @@
 #ifdef QC_FAULT_TEST
 #include <sys/epoll.h>
 #include <ngtcp2/ngtcp2.h>
+/* Снимаем настройки на входе в настоящую библиотеку. */
+static ngtcp2_settings settings;
+extern __typeof__(ngtcp2_conn_client_new_versioned) __real_ngtcp2_conn_client_new_versioned;
+int __wrap_ngtcp2_conn_client_new_versioned(
+    ngtcp2_conn **conn, const ngtcp2_cid *dcid, const ngtcp2_cid *scid, const ngtcp2_path *path,
+    uint32_t version, int cv, const ngtcp2_callbacks *cb, int sv, const ngtcp2_settings *st,
+    int pv, const ngtcp2_transport_params *tp, const ngtcp2_mem *mem, void *ud) {
+    settings = *st;
+    return __real_ngtcp2_conn_client_new_versioned(conn,dcid,scid,path,version,cv,cb,sv,st,pv,tp,mem,ud);
+}
+static int no_gso_fd = -1, gso_calls;
+extern __typeof__(sendmsg) __real_sendmsg;
+ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (fd == no_gso_fd && msg->msg_controllen) gso_calls++;
+    return __real_sendmsg(fd,msg,flags);
+}
 static int dg_error, count_filter_buffers;
 extern __typeof__(ngtcp2_conn_writev_datagram_versioned) __real_ngtcp2_conn_writev_datagram_versioned;
 ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
@@ -314,11 +330,18 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
     cfg_default(&cfg, port);
     cfg.datagram_max = 1200;
     cfg.brutal_bps = cli_brutal;
+    cfg.no_gso = gso == 0;
     rc = qc_open(&cfg, &cli_ops, &c, &c.q);
     snprintf(nm, sizeof nm, "%s: qc_open", tag);
     check(nm, 0, rc);
     if (rc) { qc_free(s.q); return; }
-    if (gso >= 0) { qc_io_force(c.q, gso, gro); qc_io_force(s.q, gso, gro); }
+    if (gso >= 0) {
+        if (gro >= 0) qc_io_force(c.q, gso, gro);
+        qc_io_force(s.q, gso, gro);
+    }
+#ifdef QC_FAULT_TEST
+    if (!gso && gro < 0) no_gso_fd = qc_fd(c.q);
+#endif
     snprintf(nm, sizeof nm, "%s: рукопожатие TLS 1.3 + ALPN + проверка сертификата", tag);
     check(nm, 1, pump(&s, &c, c_hs, 5000));
     snprintf(nm, sizeof nm, "%s: клиент знает, что рукопожатие завершено", tag);
@@ -464,6 +487,35 @@ int main(void) {
         struct cli c = {0};
         struct qc_cfg cfg;
         uint16_t port;
+        if (start_srv(&s, 65535, 0, &port)) return 1;
+        cfg_default(&cfg,port);
+        cfg.max_data = cfg.max_stream_data = 16384;
+        cfg.max_window = 20u << 20;
+        cfg.max_stream_window = 8u << 20;
+        cfg.reno = cfg.no_pmtud = 1;
+        cfg.datagram_max = 1500;
+        if (qc_open(&cfg,&cli_ops,&c,&c.q)) return 1;
+        check("ngtcp2: потолок окна соединения", 20u << 20, settings.max_window);
+        check("ngtcp2: потолок окна потока", 8u << 20, settings.max_stream_window);
+        check("ngtcp2: Reno", NGTCP2_CC_ALGO_RENO, settings.cc_algo);
+        check("ngtcp2: отключение проб MTU", 1, settings.no_pmtud);
+        check("рукопожатие с Reno", 1, pump(&s,&c,c_hs,3000));
+        check("без PMTU размер пути остаётся 1200", 1156, qc_datagram_max(c.q));
+        qc_free(c.q);
+        cfg.max_window = 16383;
+        check("потолок меньше начального окна", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        cfg.max_window = 0;
+        cfg.max_stream_window = UINT64_MAX;
+        check("потолок больше целого QUIC", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
         if (start_srv(&s, 1200, 0, &port)) return 1;
         cfg_default(&cfg, port);
         cfg.datagram_max = 1200;
@@ -572,6 +624,9 @@ int main(void) {
         check("короткий файл корней не требует мегабайта", 1, tls != NULL);
         qc_tls_free(tls);
     }
+    scenario_echo("запрет GSO в настройках", 0, 0, -1);
+    check("с no_gso не запрашиваем UDP_SEGMENT", 0, gso_calls);
+    no_gso_fd = -1;
     fail_large_rx = 1;
     scenario_echo("GRO при нехватке памяти", 0, 1, 1);
     fail_large_rx = 0;
