@@ -33,7 +33,8 @@ int main(int argc,char **argv) {
     }
     struct transport initial;int rc=transport_open(&initial,&node,5);
     if(rc){fprintf(stderr,"open error %d\n",rc);return 1;}
-    if (profile && !strcmp(node.security, "tls") && !strcmp(node.type, "tcp") &&
+    if (profile && !strcmp(node.security, "tls") &&
+        (!strcmp(node.type, "tcp") || !strcmp(node.type, "ws") || !strcmp(node.type, "httpupgrade")) &&
         strcmp(initial.link.tls.alpn, "http/1.1")) {
         fprintf(stderr, "сервер выбрал другой ALPN: %s\n", initial.link.tls.alpn);
         transport_close(&initial);

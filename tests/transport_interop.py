@@ -14,10 +14,13 @@ p.add_argument("--xhttp-padding", default="32-48", help="xPaddingBytes с обе
 p.add_argument("--padding-place", choices=("cookie", "query", "header", "queryInHeader"))
 p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
-p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
+p.add_argument("--network",choices=("xhttp","tcp","grpc","ws","httpupgrade"),default="xhttp")
 a=p.parse_args()
 if sum(map(bool,(a.xray,a.sing_box,a.oracle)))!=1:p.error("choose --xray, --sing-box or --oracle")
-if a.sing_box and a.network=="xhttp":p.error("sing-box requires --network tcp or grpc")
+upgrade = a.network in ("ws", "httpupgrade")
+if upgrade and (a.oracle or a.halfclose or not a.subscription):
+    p.error("ws и httpupgrade требуют --subscription и Xray или sing-box без --halfclose")
+if a.sing_box and a.network=="xhttp":p.error("у sing-box нет XHTTP")
 peer="Xray" if a.xray else "sing-box" if a.sing_box else "Go oracle"
 if a.reality and (a.oracle or a.network!="tcp"):p.error("REALITY requires --xray or --sing-box and --network tcp")
 if a.reality_mask and not a.reality:p.error("--reality-mask requires --reality")
@@ -60,6 +63,9 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         stream.pop("xhttpSettings")
         stream["network"]=a.network
         if a.network=="grpc":stream["grpcSettings"]={"serviceName":"lab"}
+        if upgrade:
+            stream[a.network + "Settings"] = {"path": "/lab"}
+            stream["tlsSettings"]["alpn"] = ["h2", "http/1.1"]
     pad = {}
     if a.padding_place:
         if not (a.subscription and a.network == "xhttp"):
@@ -113,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
     config={"log":{"loglevel":"debug" if os.environ.get("STEER_TEST_DEBUG") else "warning"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless","settings":settings,"streamSettings":stream}],"outbounds":[outbound]}
     if a.sing_box:
         tls = {"enabled":True, "certificate_path":str(work/"cert.pem"), "key_path":str(work/"key.pem")}
-        if a.subscription and a.network == "tcp": tls["alpn"] = ["h2", "http/1.1"]
+        if a.subscription and (a.network == "tcp" or upgrade): tls["alpn"] = ["h2", "http/1.1"]
         if a.reality:
             tls = {"enabled":True,"server_name":"localhost","reality":{"enabled":True,
                    "handshake":{"server":"127.0.0.1","server_port":mask_port},
@@ -121,6 +127,8 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         inbound = {"type":"vless","listen":"127.0.0.1","listen_port":port,"tls":tls,
                    "users":[{"uuid":settings["clients"][0]["id"]}]}
         if a.network=="grpc":inbound["transport"]={"type":"grpc","service_name":"lab"}
+        if upgrade:
+            inbound["transport"] = {"type": a.network, "path": "/lab"}
         config={"inbounds":[inbound],"outbounds":[{"type":"direct"}]}
     (work/"config.json").write_text(json.dumps(config))
     with (work/"server.log").open("wb") as log:
@@ -152,6 +160,9 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                         if a.network == "grpc":
                             client_tls["alpn"] = ["h2"]
                             ob["transport"] = inbound["transport"]
+                        if upgrade:
+                            client_tls["alpn"] = ["h2", "http/1.1"]
+                            ob["transport"] = dict(inbound["transport"], headers={"X-Lab": "ready"})
                     else:
                         client = {"method": a.network, "security": stream["security"]}
                         if public_key:
@@ -162,6 +173,8 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                                                      "alpn": ["http/1.1" if a.network == "tcp" else "h2"]}
                         if a.network == "grpc":
                             client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example", user_agent="lab/1")
+                        if upgrade:
+                            client[a.network + "Settings"] = {"path": "/lab", "headers": {"X-Lab": "ready"}}
                         if a.network == "xhttp":
                             client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
                                 "extra": {**pad, "xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True,
