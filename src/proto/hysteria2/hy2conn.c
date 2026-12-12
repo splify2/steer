@@ -344,6 +344,8 @@ void hy2c_refresh_addr(void) {
 
 int hy2c_init(const struct hy2_node *node) {
     g_node = node;
+    /* Сохранять последний адрес при сбое DNS можно лишь в пределах одного узла. */
+    g_ip.ip[0] = 0;
     g_down_warned = 0;
     if (addr_store() != 0)
         fprintf(stderr, LOG_W2 "hysteria2: адрес узла %s не разрешился — соединения не будет, пока он не "

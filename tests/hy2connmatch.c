@@ -1,6 +1,7 @@
 /* События настоящего рабочего с управляемыми часами и ответами QUIC. */
 #define _GNU_SOURCE
 #include <stdlib.h>
+#include <netdb.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +29,10 @@ static size_t auth_len, tcp_len;
 static struct hy2_udp_msg last;
 static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 
+int getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **out) {
+    (void)host; (void)service; (void)hints; (void)out;
+    return EAI_NONAME;
+}
 /* Ноль у стека означает переход на системные часы, даже в первую миллисекунду. */
 uint64_t stack_now_ns(void) { return clock_ms * 1000000 + 1; }
 int stack_loop_watch(int fd) { (void)fd; return 0; }
@@ -430,5 +435,11 @@ int main(void) {
     test_down_log();
     test_brutal();
     test_lazy();
+    strcpy(node.host,"new.invalid");
+    hy2c_init(&node);
+    opens = 0;
+    worker_start();
+    check("новый узел без адреса не использует IP старого", 0, opens);
+    hy2c_loop_stop();
     return unit_done("hy2connmatch");
 }
