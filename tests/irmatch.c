@@ -27,6 +27,7 @@
 
 #include "spec.h"
 #include "check.h"
+#include "plugin.h"
 #include "groups.h"
 #include "generate.h"
 #include "nftdump.h"
@@ -671,6 +672,20 @@ static int nested_groups(void *arg) {
              plat()->local_channels ? "clients: {me: {self: true}}\n" : "",
              plat()->local_channels ? ", for: me" : "");
     if (load(spec)) return -1;
+    if (arg == &g_gr) {
+        struct plugin pl = {.id = "warpbox", .dir = "/tmp", .version = "1"};
+        struct plugin_kind pk = {.owner = &pl};
+        for (int bad = 0; bad < 2; bad++) {
+            if (bad) out_by_name(&g_spec, "g0")->owner_plugin = "warpbox";
+            char *json = plugin_conf_json(&g_spec, oname("up"), &pk);
+            const char *paths = json ? strstr(json, "\"registration_paths\":[") : NULL;
+            int ok = paths && strstr(paths, "\"name\":\"g1\"") &&
+                     (!!strstr(paths, "\"name\":\"g41\"") != bad);
+            free(json);
+            if (!ok) return -1;
+        }
+        return 0;
+    }
     if (arg) {
         struct output *up = out_by_name(&g_spec, "up");
         up->kind = &kind_plugin_device;
@@ -945,6 +960,7 @@ int main(void) {
           memcap_run(nested_groups, NULL, 32, 3) >= 0);
     check("общие подгруппы: подложка и петля через её устройство", 1,
           memcap_run(nested_groups, &g_spec, 32, 3) >= 0);
+    check("общие подгруппы: пути регистрации WARP", 1, memcap_run(nested_groups, &g_gr, 32, 3) >= 0);
     t_tree();
     t_router_basic();
     if (!plat()->local_channels) {

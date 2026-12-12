@@ -1843,25 +1843,35 @@ const struct plugin_kind *plugin_helper_kind(const struct output *o) {
     return NULL;
 }
 
-/* Never bootstrap through WARP itself, including nested groups or an underlay
- * chain that depends on a WARP owner. */
-static int warp_registration_safe(const struct spec *sp, const struct output *o, size_t depth) {
-    if (!o || depth > sp->out_n || out_owned_by(o, "warpbox", NULL)) return 0;
+/* Регистрация не должна зависеть от самого WARP. Проверяем общие
+ * подгруппы один раз. Возврат в незавершённую ветвь означает петлю. */
+static int warp_registration_safe(const struct spec *sp, size_t idx, unsigned char *state) {
+    const struct output *o = spec_out(sp, idx);
+    unsigned char *slot = spec_is_named(idx) ? &state[idx] : NULL;
+    if (slot && *slot) return *slot == 2;
+    if (slot) *slot = 1;
     const struct plugin_kind *k = out_plugin_kind(o);
-    if (k && !strcmp(k->owner->id, "warpbox")) return 0;
-    if (o->over[0] && !warp_registration_safe(sp, out_over(sp, o), depth + 1)) return 0;
-    for (size_t i = 0; out_group(o) && i < out_members_n(sp, o); i++)
-        if (!warp_registration_safe(sp, out_member(sp, o, i), depth + 1)) return 0;
+    if (out_owned_by(o, "warpbox", NULL) || (k && !strcmp(k->owner->id, "warpbox"))) return 0;
+    if (o->over[0]) {
+        const struct output *under = out_over(sp, o);
+        if (!under || !warp_registration_safe(sp, (size_t)(under - sp->out), state)) return 0;
+    }
+    const struct group_cfg *g = out_group(o);
+    for (size_t i = 0; g && i < g->members_n; i++)
+        if (!warp_registration_safe(sp, g->members[i], state)) return 0;
+    if (slot) *slot = 2;
     return 1;
 }
 
 static void warp_registration_paths(struct sbuf *b, const struct spec *sp, const struct output *self) {
     sb_printf(b, ",\"registration_direct_mark\":%u,\"registration_paths\":[", STEER_SELF_MARK);
+    unsigned char *state = calloc(sp && sp->out_n ? sp->out_n : 1, 1);
+    if (!state) { b->oom = 1; return; }
     size_t n = 0;
     for (int pass = 0; pass < 2; pass++)
         for (size_t i = 0; sp && i < sp->out_n; i++) {
             const struct output *o = &sp->out[i];
-            if (o == self || !o->mark || o->unavail || !warp_registration_safe(sp, o, 0)) continue;
+            if (o == self || !o->mark || o->unavail || !warp_registration_safe(sp, i, state)) continue;
             const struct plugin_kind *k = out_plugin_kind(o);
             unsigned probe = k && k->queue.original && o->plg.queues_n && !strcmp(k->owner->id, "recheck")
                                  ? k->queue.probe : 0;
@@ -1873,6 +1883,7 @@ static void warp_registration_paths(struct sbuf *b, const struct spec *sp, const
                       probe ? o->mark | probe : o->mark | STEER_TUNNEL_BIT,
                       probe ? 0 : o->table, probe ? o->plg.queues[0] + 1u : 0);
         }
+    free(state);
     sb_str(b, "]");
 }
 
