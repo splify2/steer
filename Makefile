@@ -954,7 +954,7 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
 $(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
+	$(CC) $(CFLAGS) -Wl,--wrap=write -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
 
 # Виды ядра под impl: core и плагины выходов спеки для `steer plugin migrate` (src/pluginmgr/pmkind.c):
 # модуль менеджера без менеджера вокруг — только ynode; стенд читает манифесты plugins/<id>/plugin.json.
