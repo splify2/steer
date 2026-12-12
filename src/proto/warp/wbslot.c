@@ -13,15 +13,12 @@ static int trusted(int fd, int dir) {
     return !fstat(fd, &b) && b.st_uid == geteuid() && !(b.st_mode & 077) &&
            (dir ? S_ISDIR(b.st_mode) : S_ISREG(b.st_mode));
 }
-static int setup(struct wb_slot *s, int dir, const char *stem) {
-    size_t n = strnlen(stem, sizeof s->stem);
-    if (!trusted(dir, 1) || !n || n == sizeof s->stem ||
-        strspn(stem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != n)
-        return -1;
-    memset(s, 0, sizeof *s);
-    s->dir = dir;
-    memcpy(s->stem, stem, n);
-    return 0;
+/* Для .point и .pin нужны только каталог и имя, без двух образов по 24 КиБ. */
+static int location_ok(int dir, const char *stem) {
+    size_t cap = sizeof ((struct wb_slot *)0)->stem;
+    size_t n = strnlen(stem, cap);
+    return trusted(dir, 1) && n && n < cap &&
+           strspn(stem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == n;
 }
 static int hex(const char v[33]) { return !v[32] && strnlen(v, 33) == 32 && strspn(v, "0123456789abcdef") == 32; }
 static size_t used(const struct wb_image *im) {
@@ -56,10 +53,10 @@ int wb_slot_put(struct wb_image *im, int part, const void *data, size_t n) {
         memset(im->bytes + sum - was + n, 0, was - n);
     return 0;
 }
-static int readfile(const struct wb_slot *s, const char *ext, void *buf, size_t cap, size_t *n) {
+static int readfile(int dir, const char *stem, const char *ext, void *buf, size_t cap, size_t *n) {
     char name[80];
-    snprintf(name, sizeof name, "%s%s", s->stem, ext);
-    int fd = openat(s->dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    snprintf(name, sizeof name, "%s%s", stem, ext);
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 1 : -1;
     struct stat b;
@@ -80,15 +77,15 @@ end:
     close(fd);
     return rc;
 }
-static int writefile(const struct wb_slot *s, const char *ext, const void *data, size_t n) {
+static int writefile(int dir, const char *stem, const char *ext, const void *data, size_t n) {
     char name[80], tmp[88];
-    snprintf(name, sizeof name, "%s%s", s->stem, ext);
+    snprintf(name, sizeof name, "%s%s", stem, ext);
     snprintf(tmp, sizeof tmp, "%s.tmp", name);
     if (!n)
-        return (unlinkat(s->dir, name, 0) && errno != ENOENT) || fsync(s->dir) ? -1 : 0;
-    if (unlinkat(s->dir, tmp, 0) && errno != ENOENT)
+        return (unlinkat(dir, name, 0) && errno != ENOENT) || fsync(dir) ? -1 : 0;
+    if (unlinkat(dir, tmp, 0) && errno != ENOENT)
         return -1;
-    int fd = openat(s->dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return -1;
     size_t off = 0;
@@ -102,17 +99,19 @@ static int writefile(const struct wb_slot *s, const char *ext, const void *data,
     }
     int bad = off != n || fsync(fd);
     bad |= close(fd) != 0;
-    if (bad || renameat(s->dir, tmp, s->dir, name)) {
-        unlinkat(s->dir, tmp, 0);
+    if (bad || renameat(dir, tmp, dir, name)) {
+        unlinkat(dir, tmp, 0);
         return -1;
     }
-    return fsync(s->dir);
+    return fsync(dir);
 }
 int wb_slot_read(struct wb_slot *s, int dir, const char *stem) {
-    if (setup(s, dir, stem))
-        return -1;
+    if (!location_ok(dir, stem)) return -1;
+    memset(s, 0, sizeof *s);
+    s->dir = dir;
+    strcpy(s->stem, stem);
     size_t n;
-    int rc = readfile(s, ".intent", &s->r, sizeof s->r, &n);
+    int rc = readfile(s->dir, s->stem, ".intent", &s->r, sizeof s->r, &n);
     if (rc)
         return rc;
     return n == sizeof s->r && s->r.version == 1 && s->r.phase >= WB_STAGED && s->r.phase <= WB_COMMITTED &&
@@ -129,7 +128,7 @@ int wb_slot_start(struct wb_slot *s, int dir, const char *stem, const char *id, 
     size_t pos = 0;
     for (int k = 0; k < WB_PARTS; k++) {
         size_t n = 0;
-        int rc = readfile(s, suffix[k], s->r.old.bytes + pos, WB_IMAGE_MAX - pos, &n);
+        int rc = readfile(s->dir, s->stem, suffix[k], s->r.old.bytes + pos, WB_IMAGE_MAX - pos, &n);
         if (rc < 0)
             return -1;
         if (rc == 0) {
@@ -155,17 +154,17 @@ int wb_slot_stage(struct wb_slot *s) {
     if (s->r.phase || used(&s->r.next) > WB_IMAGE_MAX)
         return -1;
     s->r.phase = WB_STAGED;
-    if (writefile(s, ".intent", &s->r, sizeof s->r))
+    if (writefile(s->dir, s->stem, ".intent", &s->r, sizeof s->r))
         return -1;
     size_t n;
     const void *p = wb_slot_get(&s->r.next, WB_CONF, &n);
-    return p ? writefile(s, ".conf.next", p, n) : -1;
+    return p ? writefile(s->dir, s->stem, ".conf.next", p, n) : -1;
 }
 int wb_slot_decide(struct wb_slot *s, enum wb_phase next) {
     if (next != s->r.phase + 1 || next < WB_SWITCHING || next > WB_COMMITTED)
         return -1;
     s->r.phase = next; /* On any uncertain I/O result re-read intent; never guess commit. */
-    return writefile(s, ".intent", &s->r, sizeof s->r);
+    return writefile(s->dir, s->stem, ".intent", &s->r, sizeof s->r);
 }
 int wb_slot_publish(struct wb_slot *s) {
     const struct wb_image *im = s->r.phase == WB_COMMITTED ? &s->r.next : &s->r.old;
@@ -174,13 +173,13 @@ int wb_slot_publish(struct wb_slot *s) {
     for (int k = 0; k < WB_PARTS; k++) {
         size_t n;
         const void *p = wb_slot_get(im, k, &n);
-        if (!p || writefile(s, suffix[k], p, n))
+        if (!p || writefile(s->dir, s->stem, suffix[k], p, n))
             return -1;
     }
     return 0;
 }
 int wb_slot_retire(struct wb_slot *s) {
-    return writefile(s, ".conf.next", NULL, 0) || writefile(s, ".intent", NULL, 0) ? -1 : 0;
+    return writefile(s->dir, s->stem, ".conf.next", NULL, 0) || writefile(s->dir, s->stem, ".intent", NULL, 0) ? -1 : 0;
 }
 
 #include "wbreg.h"
@@ -194,12 +193,11 @@ static int point_format(const struct wb_endpoint *p, char buf[112]) {
     return snprintf(buf, 112, "%s %u %lld\n", p->ip, p->port, p->since);
 }
 int wb_point_get(int dir, const char *stem, int pin, struct wb_endpoint *p) {
-    struct wb_slot s;
     char b[112], extra;
     size_t n = 0;
-    if (setup(&s, dir, stem))
+    if (!location_ok(dir, stem))
         return -1;
-    int rc = readfile(&s, pin ? ".pin" : ".point", b, sizeof b - 1, &n);
+    int rc = readfile(dir, stem, pin ? ".pin" : ".point", b, sizeof b - 1, &n);
     if (rc)
         return rc;
     b[n] = 0;
@@ -209,10 +207,9 @@ int wb_point_get(int dir, const char *stem, int pin, struct wb_endpoint *p) {
     return point_format(p, canonical) == (int)n && !memcmp(b, canonical, n) ? 0 : -1;
 }
 int wb_point_set(int dir, const char *stem, int pin, const struct wb_endpoint *p) {
-    struct wb_slot s;
     char b[112];
     int n = p ? point_format(p, b) : 0;
-    return n < 0 || setup(&s, dir, stem) ? -1 : writefile(&s, pin ? ".pin" : ".point", b, n);
+    return n < 0 || !location_ok(dir, stem) ? -1 : writefile(dir, stem, pin ? ".pin" : ".point", b, n);
 }
 int wb_point_image(struct wb_image *i, int pin, const struct wb_endpoint *p) {
     char b[112];
@@ -288,7 +285,7 @@ int wb_image_peer(struct wb_image *im, const struct wb_endpoint *p, const struct
 int wb_slot_import_rotation(struct wb_slot *s) {
     char buf[8192];
     size_t n;
-    int rc = readfile(s, ".rotate", buf, sizeof buf, &n);
+    int rc = readfile(s->dir, s->stem, ".rotate", buf, sizeof buf, &n);
     if (!rc)
         rc = wb_slot_put(&s->r.next, WB_REGFILE, buf, n);
     explicit_bzero(buf, sizeof buf);
