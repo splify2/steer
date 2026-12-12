@@ -40,16 +40,14 @@
 
 /* ---- Noise: транскрипт и цепочка ключей ------------------------------------ */
 
-/* Отказ хеша не возвращается: у SHA-256 без устройств отказать нечему, а если всё-таки
- * случилось — h выйдет не тем, транскрипт разойдётся с собеседником, и рукопожатие упадёт на
- * первой же проверке тега, а не пройдёт. */
-static void mix_hash(struct xs_hs *hs, const uint8_t *data, size_t n) {
+static int mix_hash(struct xs_hs *hs, const uint8_t *data, size_t n) {
     struct sc_hash_ctx c;
-    if (sc_hash_init(&c, SC_SHA256) != 0) { memset(hs->h, 0, 32); return; }
-    sc_hash_update(&c, hs->h, 32);
-    sc_hash_update(&c, data, n);
-    sc_hash_final(&c, hs->h);
+    if (sc_hash_init(&c, SC_SHA256) != 0) return XS_ECRYPTO;
+    int bad = sc_hash_update(&c, hs->h, 32) != 0 ||
+              sc_hash_update(&c, data, n) != 0 ||
+              sc_hash_final(&c, hs->h) != 0;
     sc_hash_free(&c);
+    return bad ? XS_ECRYPTO : 0;
 }
 
 /* MixKey(ikm) = HKDF(ck, ikm, 2): ck' и k одним расширением на 64 байта.
@@ -90,8 +88,7 @@ static int mix_key(struct xs_hs *hs, const uint8_t *ikm, size_t ikm_n) {
 static int encrypt_and_hash(struct xs_hs *hs, const uint8_t *plain, size_t n, uint8_t *out) {
     if (n) memcpy(out, plain, n);
     if (tls13_aead_seal(&hs->hk, 0, hs->h, 32, out, n, out + n) != 0) return XS_ECRYPTO;
-    mix_hash(hs, out, n + XS_TAG);
-    return 0;
+    return mix_hash(hs, out, n + XS_TAG);
 }
 
 /* Расшифровать и вобрать в транскрипт. Шифротекст копируется до расшифровки: она идёт на
@@ -105,8 +102,7 @@ static int decrypt_and_hash(struct xs_hs *hs, const uint8_t *ct, size_t ct_n, ui
     memcpy(tmp, ct, ct_n);
     if (tls13_aead_open(&hs->hk, 0, hs->h, 32, tmp, ct_n) != 0) return XS_EAUTH;
     if (n && plain) memcpy(plain, tmp, n);
-    mix_hash(hs, ct, ct_n);
-    return 0;
+    return mix_hash(hs, ct, ct_n);
 }
 
 /* Split: транспортные ключи. Ключ и iv на каждое направление, а за ними — корни эпох, по
@@ -168,12 +164,11 @@ static int hs_begin(struct xs_hs *hs, enum tls13_aead aead, const uint8_t rs[32]
         memcpy(hs->h, name, nl < 32 ? nl : 32);
     }
     memcpy(hs->ck, hs->h, 32);
-    mix_hash(hs, (const uint8_t *)NOISE_PROLOGUE, strlen(NOISE_PROLOGUE));
+    if (mix_hash(hs, (const uint8_t *)NOISE_PROLOGUE, strlen(NOISE_PROLOGUE)) != 0) return XS_ECRYPTO;
     /* IK: статический публичный ключ отвечающего известен инициатору заранее и входит в
      * транскрипт как предварительное сообщение. Именно это связывает рукопожатие с
      * КОНКРЕТНЫМ хабом: тот же Hello, отправленный другому, не сойдётся. */
-    mix_hash(hs, hs->rs, 32);
-    return 0;
+    return mix_hash(hs, hs->rs, 32);
 }
 
 void xs_hs_wipe(struct xs_hs *hs) {
@@ -219,7 +214,7 @@ static enum tls13_aead aead_from_suite(uint16_t suite) {
 
 /* ---- полезная нагрузка ------------------------------------------------------ */
 
-static void payload_pack(const struct xs_payload *p, uint8_t out[XS_SID_PLAIN]) {
+static int payload_pack(const struct xs_payload *p, uint8_t out[XS_SID_PLAIN]) {
     out[0] = p->ver;
     out[1] = p->flags;
     out[2] = (uint8_t)(p->mtu >> 8);
@@ -227,7 +222,7 @@ static void payload_pack(const struct xs_payload *p, uint8_t out[XS_SID_PLAIN]) 
     for (int i = 0; i < 8; i++) out[4 + i] = (uint8_t)(p->stamp >> (8 * (7 - i)));
     /* Четыре байта запаса — случайные, а не нулевые: постоянные нули в подписанном блоке
      * дали бы наблюдателю известный открытый текст в фиксированном месте. */
-    xc_random(out + 12, 4);
+    return xc_random(out + 12, 4) == 0 ? 0 : XS_ECRYPTO;
 }
 
 static void payload_unpack(const uint8_t in[XS_SID_PLAIN], struct xs_payload *p) {
@@ -279,7 +274,7 @@ static int carry_ech(void *ctx, unsigned char *ech, size_t ech_n,
     struct xs_hs *hs = c->hs;
     if (ech_n < XS_ECH_USED) { c->rc = XS_ESMALL; return -1; }
 
-    mix_hash(hs, hs->e_pub, 32);                       /* e */
+    if ((c->rc = mix_hash(hs, hs->e_pub, 32)) != 0) return -1;                       /* e */
     if ((c->rc = mix_key(hs, shared, 32)) != 0) return -1;      /* es */
     if ((c->rc = encrypt_and_hash(hs, c->our_static, 32, ech)) != 0) return -1;   /* s */
     uint8_t ss[32];
@@ -308,11 +303,9 @@ static int carry_sid(void *ctx, unsigned char sid[32],
                      const unsigned char shared[32]) {
     (void)shared;
     struct carry_ctx *c = ctx;
+    if ((c->rc = payload_pack(&c->pay, sid)) != 0) return -1;
     struct tls13_keys ak;
     if ((c->rc = auth_key(c->hs, &ak)) != 0) return -1;
-    uint8_t plain[XS_SID_PLAIN];
-    payload_pack(&c->pay, plain);
-    memcpy(sid, plain, XS_SID_PLAIN);
     int rc = tls13_aead_seal(&ak, 0, hsmsg, hsmsg_n, sid, XS_SID_PLAIN, sid + XS_SID_PLAIN);
     tls13_keys_free(&ak);
     if (rc != 0) { c->rc = XS_ECRYPTO; return -1; }
@@ -341,7 +334,7 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
                        const uint8_t hub_pub[32], const char *sni, int mtu, int conn_id,
                        uint8_t *out, size_t cap, size_t *out_n) {
     enum tls13_aead aead = xs_aead_for_cpu();
-    hs_begin(hs, aead, hub_pub);
+    if (hs_begin(hs, aead, hub_pub) != 0) return XS_ECRYPTO;
     hs->role_init = 1;
     if (xc_x25519_keypair(hs->e_priv, hs->e_pub) != 0) return XS_ECRYPTO;
 
@@ -385,7 +378,7 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     struct chello_ref ref;
     if (chello_parse(out, n, &ref) != 0) return XS_EFORMAT;
     memcpy(hs->sid, out + ref.sid_off, 32);
-    mix_hash(hs, out + ref.hs_off, ref.hs_n);
+    if (mix_hash(hs, out + ref.hs_off, ref.hs_n) != 0) return XS_ECRYPTO;
     *out_n = n;
     return 0;
 }
@@ -409,7 +402,7 @@ static int xs_hs_server_read_impl(struct xs_hs *hs, const struct xs_secrets *sec
 
     uint8_t our_pub[32];
     if (xc_x25519_public(sec->priv, our_pub) != 0) return XS_ECRYPTO;
-    hs_begin(hs, aead_from_suite(ref.suite), our_pub);
+    if (hs_begin(hs, aead_from_suite(ref.suite), our_pub) != 0) return XS_ECRYPTO;
     memcpy(hs->s_priv, sec->priv, 32);
     hs->role_init = 0;
     memcpy(hs->e_pub, rec + ref.ks_off, 32);
@@ -418,8 +411,8 @@ static int xs_hs_server_read_impl(struct xs_hs *hs, const struct xs_secrets *sec
     uint8_t es[32];
     if (x25519_shared_ext(sec->priv, hs->e_pub, es) != 0) { steer_wipe(es, sizeof(es)); return XS_ECRYPTO; }
 
-    mix_hash(hs, hs->e_pub, 32);
-    int rc = mix_key(hs, es, 32);
+    int rc = mix_hash(hs, hs->e_pub, 32);
+    if (!rc) rc = mix_key(hs, es, 32);
     steer_wipe(es, sizeof(es));
     if (rc != 0) return rc;
 
@@ -453,7 +446,7 @@ static int xs_hs_server_read_impl(struct xs_hs *hs, const struct xs_secrets *sec
     if (hs->peer.ver != XS_PROTO_VER) return XS_EVERSION;
 
     memcpy(hs->sid, rec + ref.sid_off, 32);
-    mix_hash(hs, rec + ref.hs_off, ref.hs_n);
+    if (mix_hash(hs, rec + ref.hs_off, ref.hs_n) != 0) return XS_ECRYPTO;
     /* Личность пира нужна ещё раз — на шаге se при сборке ответа. */
     memcpy(hs->peer_static, peer_static, 32);
     return 0;
@@ -473,7 +466,8 @@ static size_t build_server_hello(const struct xs_hs *hs, uint16_t suite,
     out[o++] = 0x02;
     size_t hs_len_at = o; o += 3;
     out[o++] = 0x03; out[o++] = 0x03;
-    xc_random(out + o, 32); o += 32;
+    if (xc_random(out + o, 32) != 0) return 0;
+    o += 32;
     out[o++] = 32;
     memcpy(out + o, sid, 32); o += 32;
     out[o++] = (uint8_t)(suite >> 8); out[o++] = (uint8_t)(suite & 0xFF);
@@ -513,9 +507,10 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
     if (xc_x25519_keypair(hs->e_priv, hs->e_pub) != 0) return XS_ECRYPTO;
 
     size_t o = build_server_hello(hs, suite, hs->sid, out);
+    if (!o) return XS_ECRYPTO;
     /* Транскрипт вбирает ВСЁ сообщение ServerHello, а не только ключ: так подмена любого
      * поля ответа (набора шифров, версии) ломает подтверждение. */
-    mix_hash(hs, out + 5, o - 5);
+    if (mix_hash(hs, out + 5, o - 5) != 0) return XS_ECRYPTO;
 
     uint8_t ee[32], se[32];
     if (x25519_shared_ext(hs->e_priv, peer_e, ee) != 0) { steer_wipe(ee, sizeof(ee)); return XS_ECRYPTO; }
@@ -539,7 +534,7 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
      * невелика, потому что весь ответ обязан влезть в один сегмент. Набивка входит в
      * транскрипт, поэтому её подмена ломает подтверждение, а не проходит молча. */
     uint8_t rnd[2];
-    xc_random(rnd, 2);
+    if (xc_random(rnd, 2) != 0) return XS_ECRYPTO;
     size_t pad = XS_CERT_MIN + (((size_t)rnd[0] << 8 | rnd[1]) % (XS_CERT_MAX - XS_CERT_MIN));
     size_t body = XS_SID_PLAIN + XS_TAG + pad;
     if (o + XS_REC_HDR + body + XS_FIN_REC > cap) return XS_ESMALL;
@@ -547,11 +542,11 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
     out[o++] = (uint8_t)(body >> 8); out[o++] = (uint8_t)(body & 0xFF);
     struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT, (uint16_t)mtu, (uint64_t)time(NULL) };
     uint8_t plain[XS_SID_PLAIN];
-    payload_pack(&mine, plain);
+    if (payload_pack(&mine, plain) != 0) return XS_ECRYPTO;
     if ((rc = encrypt_and_hash(hs, plain, XS_SID_PLAIN, out + o)) != 0) return rc;
     o += XS_SID_PLAIN + XS_TAG;
     if (xc_random(out + o, pad) != 0) return XS_ECRYPTO;
-    mix_hash(hs, out + o, pad);
+    if (mix_hash(hs, out + o, pad) != 0) return XS_ECRYPTO;
     o += pad;
 
     if ((rc = split_keys(hs, rx, tx)) != 0) return rc;   /* у хаба rx — от пира, tx — к ней */
@@ -607,7 +602,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     }
     if (!peer_e) return XS_EFORMAT;
 
-    mix_hash(hs, sh, sh_len);
+    if (mix_hash(hs, sh, sh_len) != 0) return XS_ECRYPTO;
     uint8_t ee[32], se[32];
     if (x25519_shared_ext(hs->e_priv, peer_e, ee) != 0) { steer_wipe(ee, sizeof(ee)); return XS_ECRYPTO; }
     int rc = mix_key(hs, ee, 32);
@@ -633,7 +628,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     if ((rc = decrypt_and_hash(hs, cbody, XS_SID_PLAIN + XS_TAG, plain)) != 0) return rc;
     payload_unpack(plain, &hs->peer);
     if (hs->peer.ver != XS_PROTO_VER) return XS_EVERSION;
-    mix_hash(hs, cbody + XS_SID_PLAIN + XS_TAG, clen - XS_SID_PLAIN - XS_TAG);
+    if (mix_hash(hs, cbody + XS_SID_PLAIN + XS_TAG, clen - XS_SID_PLAIN - XS_TAG) != 0) return XS_ECRYPTO;
     i += XS_REC_HDR + clen;
 
     if ((rc = split_keys(hs, tx, rx)) != 0) return rc;   /* у пира tx — к хабу */
@@ -710,10 +705,7 @@ size_t xs_hs_alert(uint8_t *out, size_t cap) {
  * состояние уже чистое. Контракт для вызывающего простой — при отказе трогать состояние не
  * нужно, при успехе оно живёт до Split, а после Split ключ шага освобождает сам split_keys. */
 static int hs_cleanup(struct xs_hs *hs, int rc) {
-    if (rc != 0) {
-        tls13_keys_free(&hs->hk);
-        memset(&hs->hk, 0, sizeof(hs->hk));
-    }
+    if (rc != 0) xs_hs_wipe(hs);
     return rc;
 }
 

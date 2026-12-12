@@ -29,6 +29,22 @@
 #include "../src/proto/tls/reality.h"
 #include "unit.h"
 
+#ifdef XS_FAULT_TEST
+#include "scrypto.h"
+static int fail_hash;
+static size_t fail_random;
+int __real_xc_random(unsigned char *, size_t);
+int __wrap_xc_random(unsigned char *p, size_t n) {
+    if (fail_random && n == fail_random) { fail_random = 0; return -1; }
+    return __real_xc_random(p, n);
+}
+int __real_sc_hash_init(struct sc_hash_ctx *, enum sc_hash);
+int __wrap_sc_hash_init(struct sc_hash_ctx *c, enum sc_hash h) {
+    if (fail_hash) { fail_hash = 0; return -1; }
+    return __real_sc_hash_init(c, h);
+}
+#endif
+
 static uint32_t rnd_state = 0x5EED1234u;
 static uint32_t rnd(void) {
     rnd_state ^= rnd_state << 13;
@@ -317,8 +333,27 @@ int main(void) {
         const uint8_t *raw = (const uint8_t *)&q.cs;
         for (size_t i = 0; i < sizeof(q.cs); i++) if (raw[i]) nz++;
         check("затирание: состояние рукопожатия обнулено", 0, nz);
+        pair_free(&q);
     }
 
     pair_free(&p);
+#ifdef XS_FAULT_TEST
+    static const struct xs_hs wiped;
+    for (int i = 0; i < 4; i++) {
+        static struct pair q;
+        keys_for(&q);
+        uint8_t peer[32];
+        if (xs_hs_client_hello(&q.cs, &q.spoke, q.hub_pub, "www.example.com", 1400, 0,
+                               q.hello, sizeof q.hello, &q.hello_n) ||
+            xs_hs_server_read(&q.ss, &q.hub, q.hello, q.hello_n, peer)) return 2;
+        const size_t sizes[] = {32, 2, 4, 0};
+        fail_random = sizes[i];
+        fail_hash = i == 3;
+        int rc = xs_hs_server_write(&q.ss, 1400, q.resp, sizeof q.resp, &q.resp_n, &q.s_tx, &q.s_rx);
+        check("ошибка генератора или хеша останавливает ответ хаба", XS_ECRYPTO, rc);
+        check("при отказе хаб затёр состояние", 0, memcmp(&q.ss, &wiped, sizeof q.ss));
+        pair_free(&q);
+    }
+#endif
     return unit_done("xsloop");
 }

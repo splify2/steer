@@ -148,7 +148,7 @@ $CC -O2 -w $STEER_INC -o "$BUILD/xsepochmatch" tests/xsepochmatch.c src/proto/xs
 
 # xsloop — рукопожатие целиком.
 echo "ext-test: собираю и прогоняю xsloop..."
-$CC -O2 -w $STEER_INC -o "$BUILD/xsloop" tests/xsloop.c \
+$CC -O2 -w $STEER_INC -DXS_FAULT_TEST -Wl,--wrap=xc_random,--wrap=sc_hash_init -o "$BUILD/xsloop" tests/xsloop.c \
 	src/proto/xsteer/xshake.c src/proto/tls/chello.c src/proto/xsteer/xswire.c src/proto/tls/reality.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c $CRYPTO -lpthread
 "$BUILD/xsloop"
