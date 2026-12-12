@@ -55,6 +55,15 @@ ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags) {
     memcpy((char *)buf + sizeof ip, &echo, sizeof echo);
     return sizeof ip + sizeof echo;
 }
+/* В сборке с санитайзерами glibc может вызвать проверяемый вариант напрямую. */
+int __wrap___poll_chk(struct pollfd *p, nfds_t n, int ms, size_t bytes) {
+    assert(n <= bytes / sizeof *p);
+    return __wrap_poll(p, n, ms);
+}
+ssize_t __wrap___recv_chk(int fd, void *b, size_t n, size_t cap, int flags) {
+    assert(n <= cap);
+    return __wrap_recv(fd, b, n, flags);
+}
 int main(void) {
     struct wb_ping r;
     fail_first = 1;

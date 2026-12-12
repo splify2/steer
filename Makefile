@@ -1256,7 +1256,7 @@ $(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbsc
 	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
 $(BUILD)/warp-ping: tests/warp-ping.c src/proto/warp/wbping.c src/proto/warp/wbping.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=sendto,--wrap=recv -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recv,--wrap=__recv_chk -o $@ $(filter %.c,$^)
 .PHONY: warp-scan-test
 warp-scan-test: $(BUILD)/warpscan $(BUILD)/warp-ping
 	$<
@@ -1282,7 +1282,7 @@ warp-gate-test: $(BUILD)/warpgate
 test: warp-gate-test
 $(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbregnet.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbdns.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=sendto,--wrap=recvfrom,--wrap=fopen -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk,--wrap=fopen -o $@ $(filter %.c,$^)
 .PHONY: warp-route-test
 warp-route-test: $(BUILD)/warp-route
 	$<
