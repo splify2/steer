@@ -34,6 +34,8 @@ for custom in (False, True):
 # Две настройки одного лимита нельзя свести к первой по порядку.
 for raw in ('{"registration_policy":{"min_interval_s":120,"min_interval_s":900}}',
             '{"registration_policy":{},"registration_policy":{"router_max_24h":1}}',
+            '{"registration_policy":{"builtin_bootstrap":false,"builtin_bootstrap":true}}',
+            '{"registration_policy":{"builtin_bootstrap":"false"}}',
             '{"registration_policy":{"fallback":"allow_external_key","fallback":"local_key_only"}}'):
     with router() as tmp:
         d = Path(tmp)

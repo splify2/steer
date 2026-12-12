@@ -1,5 +1,8 @@
 """Offline matrix: the linked HTTPS / handshake fixtures never open sockets."""
+import base64
+import json
 import os
+import re
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -31,6 +34,45 @@ def logs(*parts):
 # Все обычные пути недоступны. После рукопожатия первая точка не видит
 # API, вторая даёт HTTP 405 на GET. POST использует исходный локальный ключ.
 miss = '-1,-1,-1,-1,-1,-1,'
+# Выбор профиля проходит через настоящий загрузчик, сеть и AWG заменены стендом.
+errors = []
+for file, builtin, expected in [
+    (None, None, 'встроенный'), (None, True, 'встроенный'), (None, False, None),
+    ('own', None, 'из файла bootstrap.reg'), ('own', False, 'из файла bootstrap.reg'),
+    ('broken', None, None), ('public', None, None), ('link', None, None),
+]:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        if builtin is not None:
+            folder = d / 'plugins/conf/warpbox'
+            folder.mkdir(parents=True)
+            (folder/'settings.json').write_text(json.dumps({'registration_policy': {'builtin_bootstrap': builtin}}))
+        path = d/'bootstrap.reg'
+        if file == 'link':
+            path.symlink_to('absent')
+        elif file:
+            key = base64.b64encode(bytes([7]) * 32).decode()
+            peer = base64.b64encode(bytes([8]) * 32).decode()
+            path.write_text('priv=bad\n' if file == 'broken' else f'priv={key}\npeer_pub={peer}\nv4=192.0.2.9\n')
+            path.chmod(0o644 if file == 'public' else 0o600)
+        lines, journal = run(d, TUNNEL='1', SCRIPT=miss + '-1,405,200,200', OWN=str(int(file == 'own')))
+        profiles = [line for line in journal if 'загрузочный профиль' in line]
+        assert not re.search(r'[A-Za-z0-9+/]{43}=', '\n'.join(journal))
+        if expected:
+            if lines[-1] != 'ok' or profiles != [f'steer-warpbox: регистрация: загрузочный профиль {expected}']:
+                errors.append((file, builtin, profiles, lines[-1]))
+            assert 'priv=' + base64.b64encode(bytes([1]) * 32).decode() + '\n' in (d/'one').read_text()
+        elif profiles or any('bootstrap' in s for s in lines) or not lines[-1].startswith('registration_failed'):
+            errors.append((file, builtin, profiles, lines[-1]))
+        if not file:
+            assert not path.exists()
+assert not errors, errors
+
+with tempfile.TemporaryDirectory() as tmp:
+    lines, journal = run(Path(tmp), TUNNEL='1', SCRIPT=miss + '405,200,200', BUSY_BOOT='1')
+    assert lines[-1].startswith('registration_failed') and not any('bootstrap' in s for s in lines)
+    assert not any('загрузочный профиль' in line for line in journal)
+
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '-1,405,200,200')

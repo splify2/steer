@@ -1087,13 +1087,14 @@ int main(int argc, char **argv) {
     competing_registration();
     struct wb_reg boot = {.priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
                          .peer_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", .v4 = "192.0.2.9"};
-    assert(!wb_reg_save("./bootstrap.reg", &boot) && !wb_reg_boot_load("./bootstrap.reg", &boot));
-    assert(!chmod("./bootstrap.reg", 0644) && wb_reg_boot_load("./bootstrap.reg", &boot));
-    assert(!chmod("./bootstrap.reg", 0600) && !wb_reg_boot_load("./bootstrap.reg", &boot));
+    assert(!wb_reg_save("./bootstrap.reg", &boot) && !wb_reg_boot_load("./bootstrap.reg", &boot, 1));
+    assert(!chmod("./bootstrap.reg", 0644) && wb_reg_boot_load("./bootstrap.reg", &boot, 1) < 0);
+    assert(!chmod("./bootstrap.reg", 0600) && !wb_reg_boot_load("./bootstrap.reg", &boot, 1));
     assert(!wb_reg_save("./duplicate.reg", &boot));
-    struct reg_probe probe = {.m = members, .dir = "."};
-    assert(reg_boot_next(&probe, mono_s() * 1000 + 30000, &(struct wb_route){0}));
+    assert(!identity_free(&w, "./bootstrap.reg", &boot));
     assert(!unlink("./duplicate.reg") && !unlink("./bootstrap.reg"));
+    assert(wb_reg_boot_load("./bootstrap.reg", &boot, 1) == 1 && !strcmp(boot.v4, "172.16.0.3"));
+    assert(wb_reg_boot_load("./bootstrap.reg", &boot, 0) < 0 && !*boot.priv);
     struct wb_reg partial = {.priv = "same"};
     assert(!wb_reg_save("other.pending", &partial));
     assert(!identity_free(&w, w.scan.reg_path, &partial));

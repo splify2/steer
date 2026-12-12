@@ -32,7 +32,8 @@ static int limit(const struct pkj *o, const char *k, int min, int max, int *v) {
     return 0;
 }
 int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
-    *p = (struct wb_reg_policy){WB_INTERVAL, WB_DAILY, 0};
+    *p = (struct wb_reg_policy){.interval = WB_INTERVAL, .daily = WB_DAILY, .builtin_bootstrap = 1};
+    if (!etc) return 0; /* warp-caps без каталога роутера показывает умолчания. */
     const char *base = getenv("STEER_PLUGINS_ETC");
     int custom = base && *base;
     int fd = open(custom ? base : etc, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -63,6 +64,9 @@ int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
              repeated(o, "fallback") || limit(o, "router_max_24h", 1, WB_DAILY, &p->daily) ||
              limit(o, "min_interval_s", WB_INTERVAL, WB_DAY, &p->interval) ||
              limit(o, "member_rotate_min_s", WB_DAY, WB_DAY, &day);
+    const struct pkj *builtin = pkj_get(o, "builtin_bootstrap");
+    if (builtin && (repeated(o, "builtin_bootstrap") || pkj_bool(builtin, &p->builtin_bootstrap)))
+        rc = 1;
     if (pkj_get(o, "fallback")) {
         const char *v = pkj_str(pkj_get(o, "fallback"));
         if (v && !strcmp(v, "allow_external_key"))

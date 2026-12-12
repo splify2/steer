@@ -214,25 +214,40 @@ static void boot_close(struct cycle *x, const struct wb_reg_plan *plan) {
 }
 /* Рукопожатие ещё не доказывает доступность API. Любой HTTP-ответ
  * подтверждает путь, на 429 остаётся общий запрет. */
-static int boot_connect(struct cycle *x, const struct wb_reg_plan *plan, char *why, size_t wn) {
+static int boot_connect(struct cycle *x, const struct wb_reg_plan *plan, int builtin, wb_reg_guard guard,
+                        const void *owner, char *why, size_t wn) {
     if (x->route == &x->boot) return 0;
     x->net = NULL;
     x->via = WB_BOOT_VIA;
     const struct wb_req q = {.host = REG_HOSTS[0].host, .method = "GET", .path = REG_HOSTS[0].path,
                              .timeout_ms = 3500};
     int64_t end = x->deadline_ms - 20000;
-    while (!stopped(x, why, wn) && now_ms() < end && !plan->boot_next(plan->arg, end, &x->boot)) {
+    if (stopped(x, why, wn)) return -1;
+    if (now_ms() >= end) return 1;
+    struct wb_reg boot;
+    int source = wb_reg_boot_load(plan->boot_path, &boot, builtin);
+    int rc = 1, logged = 0;
+    while (source >= 0 && !stopped(x, why, wn) && now_ms() < end) {
+        if (guard && !guard(owner, plan->boot_path, &boot)) break;
+        if (!logged) {
+            fprintf(stderr, "steer-warpbox: регистрация: загрузочный профиль %s\n",
+                    source ? "встроенный" : "из файла bootstrap.reg");
+            logged = 1;
+        }
+        if (plan->boot_next(plan->arg, &boot, end, &x->boot)) break;
         x->route = &x->boot;
         struct wb_resp res;
         enum delivery result = exchange(x, &q, &res, why, wn);
         if (result == ANSWER) {
             wb_resp_free(&res);
-            return 0;
+            rc = 0;
+            break;
         }
         boot_close(x, plan);
-        if (result == STOP) return -1;
+        if (result == STOP) { rc = -1; break; }
     }
-    return stopped(x, why, wn) ? -1 : 1;
+    wb_reg_wipe(&boot);
+    return rc > 0 && stopped(x, why, wn) ? -1 : rc;
 }
 static int enable(struct cycle *x, const char *host, const char *path, struct wb_reg *r, char *why, size_t wn) {
     char p[160], hdr[400];
@@ -451,11 +466,12 @@ int wb_reg_save(const char *path, const struct wb_reg *r) {
     return sync_parent(path);
 }
 
+/* Для загрузочного профиля отличаем отсутствие файла (1) от ошибки (-1). */
 static int reg_load(const char *path, struct wb_reg *r, int private_file) {
     memset(r, 0, sizeof(*r));
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
-        return -1;
+        return private_file && errno == ENOENT ? 1 : -1;
     struct stat st;
     FILE *f;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 8192 ||
@@ -503,14 +519,25 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     return reg_load(path, r, 0);
 }
 
-int wb_reg_boot_load(const char *path, struct wb_reg *r) {
+int wb_reg_boot_load(const char *path, struct wb_reg *r, int builtin) {
+    /* Только отсутствие файла разрешает подстановку. Ошибки прав и содержимого — отказ. */
+    int source = reg_load(path, r, 1);
+    if (source < 0 || (source && !builtin)) return -1;
+    if (source) {
+        /* Zapret-Manager, Copyright 2026 StressOzz, Apache-2.0 (plugins/warpbox/NOTICE).
+         * ZapretManager_LuCI.sh: AWG_BOOT_PRIV, AWG_WARP_PEER, AWG_BOOT_IP.
+         * Общий профиль только для транспорта регистрации, ключ слота создаёт new_key. */
+        strcpy(r->priv, "4OnO86dDLpqJ2U10ODwX3tarx6xlRGLfkmbSBtMgaHg=");
+        strcpy(r->peer_pub, "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=");
+        strcpy(r->v4, "172.16.0.3");
+    }
     unsigned char key[32], ip[4];
-    int ok = !reg_load(path, r, 1) && !r->step[0] && !r->uncertain[0] && !r->mq_priv[0] &&
+    int ok = !r->step[0] && !r->uncertain[0] && !r->mq_priv[0] &&
              inet_pton(AF_INET, r->v4, ip) == 1 && wb_b64_decode(r->priv, key, sizeof key) == 32 &&
              wb_b64_decode(r->peer_pub, key, sizeof key) == 32;
     wipe(key, sizeof key);
     r->v6[0] = 0;
-    return ok ? 0 : -1;
+    return ok ? source : -1;
 }
 
 /* В intent должна попасть именно та регистрация, по которой построен
@@ -832,7 +859,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     int external = !rotate && policy.external && masque != 1;
-    int bootstrap = plan && plan->boot_next && plan->boot_close;
+    int bootstrap = plan && plan->boot_path && plan->boot_next && plan->boot_close;
     if (plan && staged) {
         for (; pi < plan->n; pi++)
             if (!strcmp(plan->paths[pi].name, *r->via ? r->via : "direct")) break;
@@ -852,7 +879,7 @@ next:
         x.via = WB_BOOT_VIA;
         /* Полная запись ждёт только проверки собственного ключа. */
         if (create_new || *r->step || (masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
-            int connected = boot_connect(&x, plan, why, wn);
+            int connected = boot_connect(&x, plan, policy.builtin_bootstrap, guard, owner, why, wn);
             if (connected < 0) {
                 if (create_new && !keep && !x.unknown && unlink(pending) && errno != ENOENT) goto io_error;
                 goto end;
