@@ -183,6 +183,8 @@ void fakeip_state_load(const char *path) {
         if (!tab1) continue;
         *tab1 = '\0';
         if (!dns_name_ok(line)) { bad++; continue; }
+        /* В старых файлах встречается регистр клиента, ключ индекса всегда строчный. */
+        str_lower(line);
         /* Terminate the fake-IP field BEFORE parsing it. inet_aton() rejects a
          * string with anything after the address, so reading the 3-field form
          * without cutting at the second tab fed it "198.18.0.0\t104.20.39.144"
@@ -234,6 +236,8 @@ void fakeip_state_load(const char *path) {
             uint8_t r6[16];
             if (tab3 && inet_pton(AF_INET6, tab3 + 1, r6) == 1) {
                 struct fakeip_entry *e = &g_fakeip.entries[g_fakeip.n - 1];
+                static const uint8_t zero[16];
+                if (!memcmp(r6, zero, 16) || fakeip6_to4(r6)) { bad++; continue; }
                 memcpy(e->real6, r6, 16);
                 e->has_real6 = 1;
                 e->has_real6_saved = 1;
@@ -968,8 +972,11 @@ void fakeip_pool_reset(void) {
 
 /* Номера записей сдвинулись — индекс строится заново (один проход по таблице). */
 static void fakeip_reindex(void) {
-    sindex_free(&g_fakeip_idx);
-    memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+    /* После удаления прежней ёмкости заведомо хватает. Не рискуем потерять
+     * индекс оставшихся имён при нехватке памяти на повторное выделение. */
+    if (g_fakeip_idx.cap)
+        memset(g_fakeip_idx.slot, 0, g_fakeip_idx.cap * sizeof(*g_fakeip_idx.slot));
+    g_fakeip_idx.n = 0;
     for (size_t k = 0; k < g_fakeip.n; k++)
         if (sindex_put(&g_fakeip_idx, &g_fakeip, fakeip_key, g_fakeip.entries[k].domain,
                        (uint32_t)k, 0) != 0)
@@ -1034,8 +1041,11 @@ void fakeip_entry_blocked(const char *domain, int v6) {
 
 size_t fakeip_reclaim(time_t now) {
     size_t bytes = FAKEIP_POOL_SIZE / 8;
-    uint8_t *live = calloc(1, bytes), *used = calloc(1, bytes);
-    if (!live || !used) {
+    /* До края пула возврат по квоте снимает старые записи, но НЕ строит
+     * список свободных: линейная выдача сразу сделала бы его устаревшим. */
+    int at_end = g_fakeip_next >= FAKEIP_POOL_SIZE - 1;
+    uint8_t *live = calloc(1, bytes), *used = at_end ? calloc(1, bytes) : NULL;
+    if (!live || (at_end && !used)) {
         free(live);
         free(used);
         return 0;
@@ -1057,7 +1067,7 @@ size_t fakeip_reclaim(time_t now) {
             free(e->domain);
             continue;
         }
-        if (in_pool) used[i >> 3] |= (uint8_t)(1u << (i & 7));
+        if (used && in_pool) used[i >> 3] |= (uint8_t)(1u << (i & 7));
         if (w != r) g_fakeip.entries[w] = *e;
         w++;
     }
@@ -1069,6 +1079,11 @@ size_t fakeip_reclaim(time_t now) {
         fakeip_state_rewrite();
         g_fakeip_dirty = 0;
         g_fakeip_last_rewrite = now;
+    }
+    if (!at_end) {
+        fakeip_pool_reset();
+        free(live);
+        return freed;
     }
     /* Свободные адреса — все, что не заняты (и дыры от прежних запусков: файл состояния уплотнял
      * пул не сам), по кругу от последней выдачи. Первый и последний адрес пула не выдаются. */

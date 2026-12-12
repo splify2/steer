@@ -1009,6 +1009,8 @@ int main(void) {
         uint32_t addr = 0;
         int all_ok = 1;
         for (size_t i = 0; i < cap; i++) {
+            /* Возврат по квоте клиента случается и ДО линейной выдачи последнего адреса. */
+            if (i == 100) fakeip_reclaim(time(NULL));
             snprintf(nm, sizeof(nm), "h%zu.pool.test", i);
             if (fakeip_lookup_or_alloc(nm, &addr) != 0) all_ok = 0;
         }
@@ -1725,7 +1727,9 @@ int main(void) {
         check_str("состояние: строка с IPv6 и без IPv4 — «-» на месте IPv4", want, line);
 
         f = fopen(path, "w");
-        fputs("old.test\t198.18.0.9\t93.184.216.34\n"
+        fputs("Old.TEST\t198.18.0.9\t93.184.216.34\n"
+              "loop.test\t198.18.0.13\t-\tfdfe:dcba:9876::c612:1\n"
+              "zero.test\t198.18.0.14\t-\t::\n"
               "both.test\t198.18.0.10\t93.184.216.35\t2001:db8::a\n"
               "only6.test\t198.18.0.11\t-\t2001:db8::b\n"
               "bad6.test\t198.18.0.12\t93.184.216.36\tне-адрес\n", f);
@@ -1733,7 +1737,9 @@ int main(void) {
         fakeip_test_clear();
         g_fakeip_next = 1;
         fakeip_state_load(path);
-        check("состояние: все четыре строки загружены", 4, (int)g_fakeip.n);
+        check("состояние: все шесть строк загружены", 6, (int)g_fakeip.n);
+        check("состояние: fake-IP не служит настоящим IPv6", 1, !fakeip_entry_get_real6("loop.test"));
+        check("состояние: :: не служит настоящим IPv6", 1, !fakeip_entry_get_real6("zero.test"));
         check("состояние: прежняя трёхполевая — IPv4 есть, IPv6 нет", 1,
               fakeip_entry_get_real("old.test") == 0x5DB8D822u && !fakeip_entry_get_real6("old.test"));
         uint8_t w6[16];
