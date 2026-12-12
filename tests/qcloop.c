@@ -40,6 +40,17 @@
 
 #ifdef QC_FAULT_TEST
 #include <sys/epoll.h>
+#include <ngtcp2/ngtcp2.h>
+static int dg_error, count_filter_buffers;
+extern __typeof__(ngtcp2_conn_writev_datagram_versioned) __real_ngtcp2_conn_writev_datagram_versioned;
+ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
+    ngtcp2_conn *c, ngtcp2_path *path, int version, ngtcp2_pkt_info *pi,
+    uint8_t *d, size_t cap, int *accepted, uint32_t flags, uint64_t id,
+    const ngtcp2_vec *v, size_t count, ngtcp2_tstamp ts) {
+    if (dg_error) return dg_error;
+    return __real_ngtcp2_conn_writev_datagram_versioned(c, path, version, pi, d, cap,
+                                                        accepted, flags, id, v, count, ts);
+}
 static int fail_add, fail_wait, empty_batches;
 static int fail_alloc, fail_chunk;
 void *__real_calloc(size_t, size_t);
@@ -49,6 +60,7 @@ void *__wrap_calloc(size_t n, size_t size) {
 }
 void *__real_malloc(size_t);
 void *__wrap_malloc(size_t n) {
+    if (n == 68 * 1024) count_filter_buffers++;
     if (fail_chunk && n >= 32768 && !--fail_chunk) return NULL;
     return __real_malloc(n);
 }
@@ -429,7 +441,9 @@ int main(void) {
         if (start_srv(&s, 1200, 0, &port)) return 1;
         cfg_default(&cfg, port);
         cfg.datagram_max = 1200;
+        count_filter_buffers = 0;
         if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        check("без фильтра не выделяем 68 КиБ под его результат", 0, count_filter_buffers);
         int64_t sid;
         if (qc_stream_open_uni(c.q, &sid) || qc_stream_open(c.q, &sid)) return 1;
         fail_alloc = 1;
@@ -449,6 +463,16 @@ int main(void) {
                   qc_stream_send(c.q, sid, data + sent, sizeof data - sent, 1) == (ssize_t)sizeof data - sent &&
                   pump(&s, &c, c_bigdg_done, 3000) && c.got == sizeof data && !c.bad);
         }
+        check("после FIN места для записи нет", 0, qc_stream_room(c.q, sid));
+        check("у неизвестного потока места для записи нет", 0, qc_stream_room(c.q, 4000));
+        dg_error = NGTCP2_ERR_INVALID_ARGUMENT;
+        check("размер датаграммы изменился, соединение живо", 1,
+              !qc_datagram_send(c.q, data, 32) && !c.closed);
+        dg_error = NGTCP2_ERR_NOMEM;
+        check("ошибка ngtcp2 при отправке датаграммы закрывает соединение", QC_ECLOSED,
+              qc_datagram_send(c.q, data, 32));
+        check("закрытие сообщено приложению", 1, c.closed);
+        dg_error = 0;
         qc_free(c.q);
         qc_free(s.q);
     }
@@ -562,6 +586,7 @@ int main(void) {
         pump(&s, &c, c_hs, 5000);
         uint8_t d[10] = { 0 };
         check("сервер без датаграмм: qc_datagram_max() == 0", 0, (long)qc_datagram_max(c.q));
+        check("сервер без датаграмм: пустая тоже не уходит", QC_ETOOBIG, qc_datagram_send(c.q, d, 0));
         check("сервер без датаграмм: отправка — QC_ETOOBIG", QC_ETOOBIG, qc_datagram_send(c.q, d, sizeof d));
         qc_free(c.q);
         qc_free(s.q);
