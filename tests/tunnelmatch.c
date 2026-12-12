@@ -4135,6 +4135,7 @@ static size_t own_pkt(unsigned char *p, uint32_t src, uint32_t dst, unsigned pro
     p[20] = (unsigned char)(sport >> 8); p[21] = (unsigned char)sport;
     p[22] = (unsigned char)(dport >> 8); p[23] = (unsigned char)dport;
     if (proto == 6) { p[32] = 0x50; p[33] = (unsigned char)flags; p[24] = (unsigned char)flags; p[28] = (unsigned char)(pay); }
+    if (proto == 17) { p[24] = (unsigned char)((8 + pay) >> 8); p[25] = (unsigned char)(8 + pay); }
     return hl + pay;
 }
 
@@ -4150,6 +4151,17 @@ static int ff_filter(void *ctx, const struct flow_key *k, int udp) {
 
 static void t_flow_filter(void) {
     static unsigned char p[2048];
+    struct flow_key key;
+    size_t off, len = own_pkt(p, CLI_IP, SRV_IP, 17, 41000, 5300, 20, 0);
+    check(ip_parse(p, len - 1, &key, &off) < 0 && ip_parse(p, len + 1, &key, &off) < 0,
+          "IPv4: длина IP расходится с размером пакета из TUN");
+    p[25] = 7;
+    int tiny = ip_parse(p, len, &key, &off);
+    p[25] = 29;
+    check(tiny < 0 && ip_parse(p, len, &key, &off) < 0, "UDP: длина меньше заголовка или за пакетом");
+    static unsigned char large[66000];
+    check(!tcp_build(large, sizeof large, CLI_IP, SRV_IP, 1, 2, 0, 0, TCP_ACK,
+                     g_fr_dgram, 65536 - 40, 0, 0, -1), "IPv4: пакет TCP длиной 65536 не собирается");
     dev_drain(NULL);
     stack_set_flow_filter(ff_filter, NULL);
     g_ff_reject_port = 5300;
@@ -4168,6 +4180,8 @@ static void t_flow_filter(void) {
     /* Пропущенный поток заводится, и на следующих пакетах политику не спрашивают. */
     g_ff_calls = 0;
     l = own_pkt(p, CLI_IP, SRV_IP, 17, 41001, 5301, 20, 0);
+    p[25] = 18;
+    g_sent_n = 0;
     handle_packet(&g_tun, p, l);
     handle_packet(&g_tun, p, l);
     struct flow_key uk;
@@ -4177,6 +4191,7 @@ static void t_flow_filter(void) {
     check(uc && g_ff_calls == 1, "политика хоста: пропущенный UDP заведён, спрошена один раз на поток");
     if (uc) {
         if (uc->pending) wait_ready(uc, 2000);
+        check(g_sent_n == 26 + 2 * (2 + 10), "UDP: дважды переданы только 10 байт данных без хвоста IP");
         conn_drop(uc);
     }
 
@@ -5106,6 +5121,10 @@ static void t_v6_malformed(void) {
     gl[0] = tcp_build6(good[0], sizeof good[0], V6_CLI, V6_SRV, 40000, 443, 1, 0, TCP_SYN, NULL, 0, 65535, 1460, 7);
     gl[1] = pkt6(good[1], V6_CLI, V6_SRV, 17, 5353, 53, 30);
     gl[2] = pkt6(good[2], V6_CLI, V6_SRV, 6, 40001, 443, 16);
+    check(ip_parse(good[1], gl[1] + 1, &k, &off) < 0, "IPv6: лишний байт за концом пакета");
+    static unsigned char large[66000];
+    check(!tcp_build6(large, sizeof large, V6_CLI, V6_SRV, 1, 2, 0, 0, TCP_ACK,
+                      g_fr_dgram, 65536 - 20, 0, 0, -1), "IPv6: полезная нагрузка 65536 не кодируется");
     /* Первый фрагмент UDP: заголовок фрагментации (следующий — UDP, смещение 0, M=1), за ним UDP. */
     {
         unsigned char *p = good[3];

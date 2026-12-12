@@ -3112,7 +3112,12 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
 
     struct conn *c = conn_find(&k);
 
-    if (k.proto == 17) { udp_packet(tun, c, &k, pkt, n, off); return; }
+    if (k.proto == 17) {
+        /* Длина UDP проверена в ip_parse. Лишние байты IP не принадлежат датаграмме. */
+        size_t udp_len = (size_t)pkt[off - 4] << 8 | pkt[off - 3];
+        udp_packet(tun, c, &k, pkt, off - 8 + udp_len, off);
+        return;
+    }
 
     /* TCP через TUN не несём (R-152): соединения клиентов перенаправляет к слушателю модуля правило nat
      * steer, и в устройство TCP попадает, только когда перенаправления нет — карта не успела получить
