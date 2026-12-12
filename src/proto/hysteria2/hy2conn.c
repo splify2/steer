@@ -493,8 +493,11 @@ static uint64_t apply_cc(struct qc *q, const struct hy2_node *n, const struct hy
     uint64_t want = r->rx_auto ? 0 : ((r->rx == 0 || r->rx > n->up_bps) ? n->up_bps : r->rx);
     if (want == start) return want;
     if (qc_set_cc(q, want) != 0) {
-        fprintf(stderr, LOG_W2 "hysteria2: сменить перегрузку после авторизации не вышло — остаётся %s\n",
-                n->reno ? "Reno" : "Brutal на up узла");
+        if (n->reno)
+            fprintf(stderr, LOG_W2 "hysteria2: перейти на Brutal после авторизации не вышло — остаётся Reno\n");
+        else
+            fprintf(stderr, LOG_W2 "hysteria2: сервер просит %s, а сменить перегрузку на ходу не вышло — "
+                            "остаётся Brutal на up узла\n", want ? "меньшую скорость" : "BBR");
         return start;
     }
     return want;

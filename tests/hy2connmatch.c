@@ -22,7 +22,7 @@ static uint64_t clock_ms, drops, received;
 static unsigned closures, ready, opens;
 static int ready_rc;
 static uint64_t chosen_rate;
-static int probe_fin, advance;
+static int probe_fin, advance, fail_cc;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
 static size_t auth_len, tcp_len;
@@ -85,7 +85,7 @@ int qc_timeout_ms(struct qc *q) { (void)q; return 100; }
 void qc_flush_credit(struct qc *q) { (void)q; }
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
 void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; s->pkt_recv = received; }
-int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; chosen_rate = rate; return 0; }
+int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; chosen_rate = rate; return fail_cc ? -1 : 0; }
 int qc_stream_open(struct qc *q, int64_t *sid) { (void)q; *sid = next_sid; next_sid += 4; return 0; }
 int qc_stream_open_uni(struct qc *q, int64_t *sid) { (void)q; *sid = 2; return 0; }
 int qc_stream_reset(struct qc *q, int64_t sid, uint64_t e) { (void)q; (void)sid; (void)e; return 0; }
@@ -305,7 +305,7 @@ static void test_down_log(void) {
     int saved = dup(STDERR_FILENO);
     if (!log || saved < 0 || dup2(fileno(log),STDERR_FILENO) < 0) exit(1);
     node.down_bps = 100000;
-    int count = 0, first = 0;
+    int count = 0, first = 0, reno = 0;
     for (int i = 0; i < 3; i++) {
         node.up_bps = i ? 100000 : 0;
         worker_start();
@@ -314,17 +314,27 @@ static void test_down_log(void) {
         fflush(stderr);
         if (!i) first = (int)ftell(log);
     }
+    node.reno = fail_cc = 1;
+    worker_start();
+    cb.on_stream_data(user,0,ok,sizeof ok,1);
+    struct hy2c_status st;
+    hy2c_status(&st);
+    hy2c_loop_stop();
+    node.reno = fail_cc = 0;
+    fflush(stderr);
     if (dup2(saved,STDERR_FILENO) < 0) exit(1);
     close(saved);
     rewind(log);
     char line[1024];
     int early = 0;
     while (fgets(line,sizeof line,log)) {
+        if (strstr(line,"Brutal") && strstr(line,"остаётся Reno")) reno++;
         if (!strstr(line,"down")) continue;
         count++;
         if (ftell(log) <= first) early++;
     }
     fclose(log);
+    check("при отказе смены на Brutal остаётся Reno", 1, reno == 1 && st.up && !st.brutal);
     check("о down предупреждаем и без up", 1, early);
     check("повторный подъём не повторяет предупреждение о down", 1, count);
     node.up_bps = node.down_bps = 0;
