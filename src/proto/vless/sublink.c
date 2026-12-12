@@ -178,8 +178,8 @@ static size_t utf8_put(unsigned cp, char out[4]) {
 }
 
 /* Ровно n шестнадцатеричных цифр (строка оканчивается нулём, за него не читаем): -1, если их меньше. */
-static long hex_run(const char *p, int n) {
-    long v = 0;
+static int64_t hex_run(const char *p, int n) {
+    int64_t v = 0;
     for (int i = 0; i < n; i++) {
         int h = pct_hex((unsigned char)p[i]);
         if (h < 0) return -1;
@@ -199,7 +199,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
     case 'b': out[0] = '\b'; return 1;
     case 'f': out[0] = '\f'; return 1;
     case 'u': {
-        long u = hex_run(p + 1, 4);
+        int64_t u = hex_run(p + 1, 4);
         if (u < 0) break;
         size_t used = 5;
         if (u >= 0xD800 && u <= 0xDBFF) {
@@ -213,7 +213,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
     case 'U': case 'x': {
         if (!yaml) break;
         int nd = c == 'U' ? 8 : 2;
-        long u = hex_run(p + 1, nd);
+        int64_t u = hex_run(p + 1, nd);
         if (u < 0 || u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF)) break;
         *olen = utf8_put((unsigned)u, out);
         return (size_t)nd + 1;
@@ -428,9 +428,9 @@ static int xh_packet_settings(struct vless_node *n, const char *json) {
 void sl_parse_extra(struct vless_node *n, const char *extra) {
     if (xh_extra_bad(extra) && xh_packet_settings(n, extra)) n->xh_extra = 1;
     const char *k = strstr(extra, "\"xPaddingBytes\"");
-    if (k && (k = strchr(k + 15, ':'))) sl_pad_range(n, k + 1);
+    if (k && (k = strchr(k + sizeof "\"xPaddingBytes\"" - 1, ':'))) sl_pad_range(n, k + 1);
     k = strstr(extra, "\"scMaxEachPostBytes\"");
-    if (k && (k = strchr(k + 20, ':'))) sl_post_range(n, k + 1);
+    if (k && (k = strchr(k + sizeof "\"scMaxEachPostBytes\"" - 1, ':'))) sl_post_range(n, k + 1);
 }
 
 

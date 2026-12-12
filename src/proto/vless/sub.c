@@ -101,6 +101,11 @@ static int node_usable(struct vless_node *n) {
     }
     if (sl_link_usable_pre(n)) return 1;
 
+    if (!n->port) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "порт не задан или вне диапазона");
+        return 1;
+    }
+
     /* Идентификатор пользователя. Проверяется ЗДЕСЬ по той же причине, что и всё
      * остальное в этом блоке: непригодный узел не должен попасть в кандидаты.
      *
@@ -179,6 +184,7 @@ static void sj_ws(struct sj *j) {
  * единственное поле, которому позволено быть любым. */
 static int sj_str_x(struct sj *j, char *buf, size_t n, int soft) {
     sj_ws(j);
+    if (n) buf[0] = 0;
     if (*j->p != '"') return -1;
     j->p++;
     size_t i = 0;
@@ -195,7 +201,11 @@ static int sj_str_x(struct sj *j, char *buf, size_t n, int soft) {
         memcpy(buf + i, o, ol);
         i += ol;
     }
-    if (*j->p != '"') return -1;
+    if (*j->p != '"') {
+        if (n) buf[0] = 0;
+        if (!soft) j->cut = 1;
+        return -1;
+    }
     j->p++;
     if (n) buf[i] = '\0';
     if (full && !soft && !j->cut) j->cut = n;
@@ -407,7 +417,7 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
                 else if (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv")) {
                     char *pv = malloc(4096);
                     if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
-                    else sj_skip(j);
+                    else { n->pqv = SL_FULL; sj_skip(j); }
                 }
                 else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
                     char pv[1100] = "";
@@ -471,11 +481,14 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
  * умеем больше. */
 static void json_encryption(struct sj *j, struct vless_node *n) {
     char *ev = malloc(4096);
-    if (!ev) { sj_skip(j); return; }
+    if (!ev) { n->encryption = SL_FULL; sj_skip(j); return; }
     ev[0] = '\0';
     if (sj_str(j, ev, 4096) == 0) set_encryption(n, ev);
     free(ev);
 }
+
+static long sj_num(struct sj *j);
+static uint16_t port_of_num(long v);
 
 static void xray_settings(struct sj *j, struct vless_node *n) {
     int first = 1;
@@ -488,16 +501,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
         if (!strcmp(k, "flow")) { sj_str(j, n->flow, sizeof(n->flow)); continue; }
         if (!strcmp(k, "encryption")) { json_encryption(j, n); continue; }
         if (!strcmp(k, "port")) {
-            sj_ws(j);
-            char num[16];
-            if (*j->p == '"') sj_str(j, num, sizeof(num));
-            else {
-                size_t i = 0;
-                while (*j->p >= '0' && *j->p <= '9' && i + 1 < sizeof(num)) num[i++] = *j->p++;
-                num[i] = '\0';
-                if (!i) sj_skip(j);
-            }
-            n->port = sl_port_of(num);
+            n->port = port_of_num(sj_num(j));
             continue;
         }
         if (strcmp(k, "vnext") != 0) { sj_skip(j); continue; }
@@ -510,19 +514,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
             while (sj_obj_key(j, &fo, k2, sizeof(k2)) == 0) {
                 if (!strcmp(k2, "address")) sj_str(j, n->host, sizeof(n->host));
                 else if (!strcmp(k2, "port")) {
-                    sj_ws(j);
-                    char num[16];
-                    /* Число или число строкой: панели пишут и так, и так. Прочее — брак,
-                     * пропускается как значение, чтобы разбор не разъехался по объекту. */
-                    if (*j->p == '"') sj_str(j, num, sizeof(num));
-                    else {
-                        size_t i = 0;
-                        while (*j->p >= '0' && *j->p <= '9' && i + 1 < sizeof(num))
-                            num[i++] = *j->p++;
-                        num[i] = '\0';
-                        if (!i) sj_skip(j);
-                    }
-                    n->port = sl_port_of(num);
+                    n->port = port_of_num(sj_num(j));
                 } else if (!strcmp(k2, "users")) {
                     int fu = 1, u_taken = 0;
                     while (sj_arr_next(j, &fu) == 0) {
@@ -582,7 +574,7 @@ static long str_num(const char *s) {
     char *e;
     errno = 0;
     long v = strtol(s, &e, 10);
-    return errno == ERANGE ? -1 : v;
+    return errno == ERANGE || e == s || *e ? -1 : v;
 }
 
 /* Число: либо 123, либо "123". Цифры сверх буфера не бросаются (раньше разбор вставал посреди
@@ -601,7 +593,10 @@ static long sj_num(struct sj *j) {
             j->p++;
         }
         b[i] = 0;
-        if (!i) sj_skip(j);
+        if (!i || (*j->p && !strchr(",}] \t\n\r", *j->p))) {
+            sj_skip(j);
+            over = 1;
+        }
     }
     return over ? -1 : str_num(b);
 }
@@ -712,7 +707,7 @@ static void sb_transport(struct sj *j, struct vless_node *n, struct sb_ws *w, st
         else if (!strcmp(k, "path")) sj_str(j, u->path, sizeof u->path);
         else if (!strcmp(k, "host")) {
             sj_ws(j);
-            if (*j->p == '[') { int fa = 1; char h[sizeof u->host]; int got = 0;
+            if (*j->p == '[') { int fa = 1; char h[sizeof u->host] = ""; int got = 0;
                 while (sj_arr_next(j, &fa) == 0) { if (got++) sj_skip(j); else sj_str(j, h, sizeof h); }
                 if (got) snprintf(u->host, sizeof u->host, "%s", h); }
             else sj_str(j, u->host, sizeof u->host);
@@ -868,8 +863,11 @@ static void xray_remarks(struct sj *j, char *out, size_t n) {
  * Обрезка возможна только у remarks длиной почти в весь буфер имени; тогда номер до имени
  * не доедет и два узла снова совпадут. Это лучше, чем ради номера отрезать человеку имя. */
 static void xray_name(struct vless_node *nd, const char *remarks, size_t ord) {
-    if (ord == 0) snprintf(nd->name, sizeof(nd->name), "%s", remarks);
-    else snprintf(nd->name, sizeof(nd->name), "%s (%zu)", remarks, ord + 1);
+    sl_set_field(nd->name, sizeof nd->name, remarks, strlen(remarks));
+    if (ord) {
+        size_t used = strlen(nd->name);
+        snprintf(nd->name + used, sizeof nd->name - used, " (%zu)", ord + 1);
+    }
     sl_utf8_trim_tail(nd->name);
 }
 
@@ -1006,7 +1004,8 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
     while (p < end && (*p == '&' || *p == '!')) { while (p < end && *p != ' ' && *p != '\t') p++; while (p < end && (*p == ' ' || *p == '\t')) p++; }
     if (p < end && (*p == '"' || *p == '\'')) {
         char q = *p++;
-        while (p < end && *p != q) {
+        while (p < end) {
+            if (*p == q && !(q == '\'' && p + 1 < end && p[1] == q)) break;
             char e[4] = { *p, 0, 0, 0 };
             size_t el = 1;
             if (q == '"' && *p == '\\' && p + 1 < end) p += sl_unescape(p + 1, 1, e, &el);
@@ -1103,15 +1102,12 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             while (s < e && *s == ' ') { s++; ind++; }
             if (s < e && *s == '{') {
                 char none[1] = "";
-                y_flow(f, s, end, none, 0, 0);
-                int d = 0;
-                const char *q = s;
-                for (; q < end; q++) { if (*q == '{') d++; else if (*q == '}' && --d == 0) break; }
+                const char *q = y_flow(f, s, end, none, 0, 0);
                 while (q < end && *q != '\n') q++;
                 return q < end ? q + 1 : q;
             }
         } else if (ind <= dash) {
-            if (!(ind == dash && 0)) return p;
+            return p;
         }
         if (!first && ind > dash && (*s == '-' && (e - s == 1 || s[1] == ' '))) {
             char v[3300];
@@ -1604,6 +1600,7 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
     size_t n = fread(raw, 1, sz, f);
     fclose(f);
+    if (n != sz) { free(raw); free(dec); return NULL; }
     raw[n] = '\0';
     dec[0] = '\0';
     const char *text = vless_sub_text(raw, n, dec, sz + 16);

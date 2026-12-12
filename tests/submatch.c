@@ -20,7 +20,21 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <stdlib.h>
+
+static int fail_json_buf, short_read;
+static void *test_malloc(size_t n) {
+    if (fail_json_buf && n == 4096) return NULL;
+    return malloc(n);
+}
+static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
+    return short_read ? 0 : fread(p, size, count, f);
+}
+#define malloc test_malloc
+#define fread test_fread
 #include "../src/proto/vless/sub.c"
+#undef fread
+#undef malloc
 #include "nodesel.h"
 #include "memcap.h"
 /* Вывод UUID живёт в vless_proto.c, а проверка пригодности — в sub.c, и стенду нужны
@@ -145,7 +159,49 @@ static int pins_link(void *arg) {
     return rc == 0 && n.pcs && !strcmp(n.pcs, last) ? 0 : 1;
 }
 
+static void sub_input_errors(void) {
+    struct vless_node nodes[3] = {0};
+    struct vless_sub_stats st;
+    const char *invalid[] = {
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443.5}}]}",
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"users\":[{\"id\":\"u\"}],\"port\":65536}]}}]}",
+        "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":\"443x\"}]}",
+        "proxies:\n - {name: x, type: vless, server: h, uuid: u, port: 0}\n"
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++)
+        check_n("порт узла не задан целым числом от 1 до 65535", 0,
+                vless_parse_sub(invalid[i], nodes, 3, &st));
+
+    const char *yaml = "proxies:\n"
+        " - {type: vless, server: h, uuid: u, port: 1, name: 'Bob''s {1'}\n"
+        " - {type: vless, server: h, uuid: u, port: 2, name: 'two'}\n";
+    check_n("скобка в имени Clash не поглощает следующий узел", 2,
+            vless_parse_sub(yaml, nodes, 3, &st));
+    check("апостроф в имени Clash", "Bob's {1", nodes[0].name);
+
+    char buf[32] = "старое значение";
+    struct sj j = { .p = "\"нет конца" };
+    sj_str(&j, buf, sizeof buf);
+    check("незакрытая строка не оставляет хвост старого значения", "", buf);
+    const char *enc = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443,\"encryption\":\"unknown\"}}]}";
+    const char *pqv = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443},\"streamSettings\":{"
+        "\"security\":\"reality\",\"realitySettings\":{\"publicKey\":\"x\",\"pqv\":\"abc\"}}}]}";
+    fail_json_buf = 1;
+    check_n("не хватает памяти на encryption — узел пропущен", 0, vless_parse_sub(enc, nodes, 3, &st));
+    check_n("не хватает памяти на pqv — узел пропущен", 0, vless_parse_sub(pqv, nodes, 3, &st));
+    fail_json_buf = 0;
+    short_read = 1;
+    size_t cnt;
+    struct vless_node *v = vless_load_sub(__FILE__, &cnt, &st);
+    short_read = 0;
+    check_n("недочитанная подписка — ошибка загрузки", 1, v == NULL);
+    free(v);
+}
+
 int main(void) {
+    sub_input_errors();
     {
         unsigned char uuid[16] = {0}, ip[4] = {127,0,0,1}, buf[64];
         const char *flow = "xtls-rprx-vision";
