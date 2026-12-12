@@ -205,12 +205,17 @@ static int part_take(struct srs_part *p, const struct item *it, const char *path
         n->set = set;
         n->ncl = srs_clause_n(set);
         n->sel = calloc((n->ncl + 7) / 8 + 1, 1);
-        n->eff = calloc(n->ncl ? n->ncl : 1, sizeof(*n->eff));
-        if (!n->sel || !n->eff) return -1;
+        if (!n->sel) return -1;
+        /* В обычной части одно сужение на всех. Таблица на каждую такую
+         * часть росла как произведение числа частей на число клауз. */
+        if (p->kind == SP_COMPOSITE) {
+            n->eff = calloc(n->ncl, sizeof(*n->eff));
+            if (!n->eff) return -1;
+        }
     }
     struct srs_psel *s = &p->sel[k];
     s->sel[it->ci >> 3] |= (uint8_t)(1u << (it->ci & 7));
-    s->eff[it->ci] = it->eff;
+    if (s->eff) s->eff[it->ci] = it->eff;
     if (it->cl->kind == SRS_C_DOM) { s->has_dom = 1; p->has_dom = 1; }
     if (it->cl->kind == SRS_C_CIDR && (it->cl->flags & SRS_F_V4)) {
         s->has_v4 = 1;
@@ -369,7 +374,8 @@ int srs_plan_rule(const struct spec *sp, const struct spec_rule *r, int concat,
         for (size_t i = 0; i < nitems; i++) {
             if (items[i].extra) continue;
             if (items[i].own) n += count_addr_lines(c);
-            else if (items[i].cl->kind == SRS_C_CIDR) n += items[i].cl->n_v4;
+            else if (items[i].cl->kind == SRS_C_CIDR)
+                n += items[i].cl->n_v4 + items[i].cl->n_v6;
         }
         if (n > SRS_MIXED_MAX) {
             warn_add(pl, "канал «%s»: у списка смешанное сужение, но элементов %zu (больше %d) — "

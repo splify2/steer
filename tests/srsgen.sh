@@ -259,8 +259,10 @@ import json, sys
 r = [{"ip_cidr": ["10.%d.%d.%d/32" % (i >> 16 & 255, i >> 8 & 255, i & 255) for i in range(0, 34000, 2)]},
      {"network": ["udp"], "ip_cidr": ["192.0.2.0/24"], "port_range": ["50000:65535"]}]
 json.dump({"rules": r}, open(sys.argv[1], "w"))
+r[0]["ip_cidr"] = ["198.51.100.0/24"] + ["2001:db8::%x/128" % i for i in range(2, 34000, 2)]
+json.dump({"rules": r}, open(sys.argv[2], "w"))
 PY
-    python3 "$tmp/big.py" "$tmp/big.json"
+    python3 "$tmp/big.py" "$tmp/big.json" "$tmp/big6.json"
     python3 "$FIX/mksrs.py" "$tmp/big.json" "$tmp/big.srs"
     run big env STEER_NFT_CONCAT=1 <<EOF
 { "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
@@ -269,6 +271,13 @@ EOF
     check "большой смешанный список: принят" 0 "$rc"
     check "… составного набора нет" no "$(has "$(cat "$tmp/big.nft")" 'inet_proto')"
     check "… и сказано почему" yes "$(has "$(cat "$tmp/big.err")" 'элементов 17001 (больше 16384)')"
+    python3 "$FIX/mksrs.py" "$tmp/big6.json" "$tmp/big6.srs"
+    run big6 env STEER_NFT_CONCAT=1 <<EOF
+{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "big", "match": { "srs_file": "TMP/big6.srs" }, "out": "vpn" } ] }
+EOF
+    check "IPv6 тоже входит в предел составного набора" yes "$(has "$(cat "$tmp/big6.err")" 'элементов 17001 (больше 16384)')"
+    check "… и разбиение сохранило IPv6" yes "$(has "$(cat "$tmp/big6.nft")" '2001:db8::84ce')"
 fi
 
 # ---- 9. больше прежних пределов: 300 разных сужений в одном составном наборе ------------------

@@ -463,6 +463,8 @@ static void t_union_many(void) {
 
 /* Клауза набора с источниками, пакетами и исключениями сверх прежних 64/16/64: правило не
  * снимается, всё доезжает до клаузы. Набор собирает mksrs.py (python3 есть у всех стендов). */
+static int plan_many(void *arg);
+
 static void t_limits(void) {
     char dir[] = "/tmp/srsunit.XXXXXX";
     if (!mkdtemp(dir)) return;
@@ -502,6 +504,16 @@ static void t_limits(void) {
     check("имя пакета в 200 знаков (было до 127)", 1, lp != NULL);
     check("ничего не снято", 1, srs_skipped(s) == NULL || !srs_skipped(s)[0]);
     srs_release(s);
+
+    f = fopen(js, "w");
+    if (!f) exit(2);
+    fputc('[', f);
+    for (int i = 1; i <= 1500; i++)
+        fprintf(f, "%s{\"ip_cidr\":[\"192.0.2.0/24\"],\"port\":[%d]}", i == 1 ? "" : ",", i);
+    fputc(']', f);
+    fclose(f);
+    check("1500 сужений без составных наборов укладываются в 32 МиБ", 1,
+          !system(cmd) && memcap_run(plan_many, sp, 32, 10) >= 0);
     char rm[400];
     snprintf(rm, sizeof(rm), "rm -rf %s", dir);
     if (system(rm)) { }
@@ -632,6 +644,17 @@ static struct spec_rule *chan(const char *srs, const char *l4) {
     l->srs_n = 1;
     if (l4) l4_from_text(l4, strlen(l4), &l->l4);
     return c;
+}
+
+/* У каждой части одно сужение. Таблица из 1500 сужений на каждую здесь не поместится. */
+static int plan_many(void *arg) {
+    struct srs_plan pl;
+    struct err e = {0};
+    struct spec_rule *c = chan(arg, NULL);
+    if (srs_plan_rule(&g_sp, c, 0, &pl, &e)) return -1;
+    int ok = pl.n == 1500 && !pl.p[0].sel[0].eff;
+    srs_plan_free(&pl);
+    return ok ? 0 : -1;
 }
 
 static void t_plan(void) {
