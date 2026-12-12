@@ -188,7 +188,9 @@ static int read_line(const char *path, char *out, size_t n) {
 static int mac_usable(const char *m) {
     if (strlen(m) != 17) return 0;
     if (!strcmp(m, "00:00:00:00:00:00") || !strcmp(m, "ff:ff:ff:ff:ff:ff")) return 0;
-    if (m[2] != ':') return 0;
+    for (size_t i = 0; i < 17; i++) {
+        if (i % 3 == 2 ? m[i] != ':' : !strchr("0123456789abcdef", m[i])) return 0;
+    }
     switch (m[1]) {
         case '2': case '3': case '6': case '7':
         case 'a': case 'b': case 'e': case 'f': return 0;
@@ -255,8 +257,8 @@ int steer_hwid(char *out, size_t n) {
     if (k <= 0) return 0;
     unsigned char dg[32];
     steer_sha256((const unsigned char *)msg, (size_t)k, dg);
-    char hex[41];
-    for (int i = 0; i < 20; i++) snprintf(hex + i * 2, 3, "%02x", dg[i]);
+    char hex[21];
+    for (int i = 0; i < 10; i++) snprintf(hex + i * 2, 3, "%02x", dg[i]);
     hex[20] = 0;   /* ровно то, что брал `cut -c1-20` от вывода sha256sum */
     snprintf(out, n, "splify2-%s", hex);
     return 1;
@@ -298,14 +300,23 @@ void steer_dev_os(char *out, size_t n) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             static const char KEY[] = "DISTRIB_RELEASE=";
-            if (strncmp(line, KEY, sizeof KEY - 1)) continue;
+            if (strncmp(line, KEY, sizeof KEY - 1)) {
+                /* Не считать продолжение длинной строки новым ключом. */
+                if (!strchr(line, '\n')) {
+                    int c;
+                    do c = getc(f); while (c != EOF && c != '\n');
+                }
+                continue;
+            }
             char *v = line + sizeof KEY - 1;
             /* Кавычки вокруг значения — часть формата файла, а не значение. */
             if (*v == '\'' || *v == '"') v++;
             size_t l = strlen(v);
             while (l && (v[l - 1] == '\n' || v[l - 1] == '\r' ||
                          v[l - 1] == '\'' || v[l - 1] == '"')) v[--l] = 0;
-            snprintf(ver, sizeof ver, "%s", v);
+            if (l >= sizeof ver) l = sizeof ver - 1;
+            memcpy(ver, v, l);
+            ver[l] = 0;
             break;
         }
         fclose(f);
@@ -354,10 +365,11 @@ int steer_dev_id(char *out, size_t n) {
     unsigned iters = DEVID_ITERS;
     const char *e = getenv("STEER_DEVID_ITERS");
     if (e && *e) {
-        long v = strtol(e, NULL, 10);
+        char *end;
+        long v = strtol(e, &end, 10);
         /* Шов только для стендов, поэтому и предел скромный: он существует затем, чтобы
          * проверка не считала секунды, а не затем, чтобы кто-то ослабил счёт на роутере. */
-        if (v > 0 && v <= DEVID_ITERS) iters = (unsigned)v;
+        if (!*end && v > 0 && v <= DEVID_ITERS) iters = (unsigned)v;
     }
     unsigned char dk[16];
     steer_pbkdf2_sha256((const unsigned char *)msg, (size_t)k,

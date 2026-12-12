@@ -92,6 +92,10 @@ check "eth старше lan" "$(expect_hwid 10:00:00:00:00:0c)" "$(hwid_of)"
 # ЛОКАЛЬНО НАЗНАЧЕННЫЙ АДРЕС НЕ ГОДИТСЯ: его выдумывает ядро (так бывает у wifi-чипов и
 # USB-адаптеров), и после перезагрузки он другой. Признак — второй младший бит первого
 # октета, то есть вторая шестнадцатеричная цифра из 2,3,6,7,a,b,e,f.
+for addr in 10:bb-cc:dd:ee:ff 10:zz:cc:dd:ee:ff; do
+    rm -rf "$T/net"; mkdev eth0 "$addr" 1; mkdev eth1 "10:00:00:00:00:99" 1
+    check "неверная запись MAC $addr пропущена" "$(expect_hwid 10:00:00:00:00:99)" "$(hwid_of)"
+done
 for bad in 02 06 0a 0e 12 f2; do
     rm -rf "$T/net"; mkdev eth0 "$bad:11:22:33:44:55" 1; mkdev eth1 "10:00:00:00:00:99" 1
     check "локальный адрес $bad:… пропущен" "$(expect_hwid 10:00:00:00:00:99)" "$(hwid_of)"
@@ -180,6 +184,8 @@ check "число проходов доходит до счёта" "yes" "$([ "$
 # Мусор в шве не должен ослаблять счёт молча: непонятное значение означает «считай полностью».
 c="$(STEER_SYSNET="$T/net" STEER_DEVID_ITERS=привет "$STEER" dev-id)"
 d="$(STEER_SYSNET="$T/net" "$STEER" dev-id)"
+check "мусор после числа проходов — полный счёт" "$d" \
+      "$(STEER_SYSNET="$T/net" STEER_DEVID_ITERS=1000x "$STEER" dev-id)"
 check "непонятное значение шва — полный счёт" "yes" "$([ "$c" = "$d" ] && echo yes || echo no)"
 
 # ---- PBKDF2 против известных ответов RFC 6070 -----------------------------------------
@@ -213,6 +219,10 @@ check "модель прочитана" "Xiaomi AX3000T" \
       "$(printf '%s' "$out" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"
 # Файлов нет — умолчания, а не пустота: «router» и «OpenWrt» человеку в панели полезнее
 # пустой строки, и именно так отвечал прежний код.
+printf '%0255dDISTRIB_RELEASE=wrong\nDISTRIB_RELEASE=24.10.1\n' 0 > "$T/release"
+out="$(STEER_SYSNET="$T/net" STEER_OPENWRT_RELEASE="$T/release" "$STEER" sub-hwid)"
+check "хвост соседней строки не задаёт версию" "OpenWrt 24.10.1" \
+      "$(printf '%s' "$out" | sed -n 's/.*"os":"\([^"]*\)".*/\1/p')"
 out="$(STEER_SYSNET="$T/net" STEER_OPENWRT_RELEASE="$T/нет" STEER_SYSINFO_MODEL="$T/нет" \
        "$STEER" sub-hwid)"
 check "без файла версии — просто OpenWrt" "OpenWrt" \
