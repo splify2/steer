@@ -1953,6 +1953,34 @@ int main(void) {
         free(nodes);
     }
 
+    /* В массиве одно место. После первого узла идут только непригодные:
+     * расширение массива не должно понадобиться даже при чтении из файла. */
+    {
+        const char *subs[] = {
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\"},"
+            "{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old\"}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: old}\n"
+        };
+        for (size_t i = 0; i < sizeof subs / sizeof *subs; i++) {
+            struct vless_node node;
+            struct vless_sub_stats st;
+            size_t n = vless_parse_sub(subs[i], &node, 1, &st);
+            check_n("полный массив не подменяет причину отказа", 1, n == 1 && st.skipped == 1 &&
+                    !st.overflow && strstr(st.reasons[0].reason, "flow=old"));
+            char path[] = "/tmp/submatch-cap-XXXXXX";
+            int fd = mkstemp(path);
+            if (fd < 0 || write(fd, subs[i], strlen(subs[i])) != (ssize_t)strlen(subs[i])) exit(2);
+            close(fd);
+            max_array = sizeof node;
+            struct vless_node *nodes = vless_load_sub(path, &n, &st);
+            max_array = 0;
+            unlink(path);
+            check_n("отказы не требуют памяти под дополнительные узлы", 1, nodes && n == 1 && st.skipped == 1);
+            free(nodes);
+        }
+    }
+
     /* Xray сравнивает flow целиком и с учётом регистра, в том числе у старого vnext. */
     {
         struct vless_node nodes[4];

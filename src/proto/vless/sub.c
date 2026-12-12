@@ -162,6 +162,15 @@ static int node_usable(struct vless_node *n) {
     return sl_link_usable_post(n);
 }
 
+/* Место в массиве требуется только пригодным узлам. По числу таких
+ * пропусков vless_load_sub решает, нужно ли повторно выделять память. */
+static void add_node(const struct vless_node *node, int rc, struct vless_node *out,
+                     size_t *count, size_t max, struct vless_sub_stats *st) {
+    if (rc) sl_skip_note(st, node, rc > 0 ? node->skip_reason : "ссылка не разобрана");
+    else if (*count >= max) sl_skip_note(st, node, VLESS_SKIP_OVERFLOW);
+    else out[(*count)++] = *node;
+}
+
 /* ---- подписка в виде конфига Xray -------------------------------------------
  *
  * ЗАЧЕМ ЭТО ВООБЩЕ ЕСТЬ. Панели с привязкой к устройствам выбирают формат ответа по
@@ -894,14 +903,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                  * нужно одно и то же слово — то, которое он видит в панели. */
                 if (remarks[0]) xray_name(&node, remarks, ord);
                 ord++;
-                if (n >= max) {
-                    /* Мест больше нет. Считаем как пропущенный, а не теряем молча: то же
-                     * обещание, что у списка ссылок — арифметика обязана сходиться. */
-                    sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                    continue;
-                }
-                if (node_usable(&node) == 0) out[n++] = node;
-                else sl_skip_note(st, &node, node.skip_reason);
+                add_node(&node, node_usable(&node), out, &n, max, st);
             }
         }
         if (wrapped) break;
@@ -1298,9 +1300,7 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             if (!clash_node(f, &node)) { if (st) st->foreign++; continue; }
             if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
             else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
-            if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
-            if (node_usable(&node) == 0) out[n++] = node;
-            else sl_skip_note(st, &node, node.skip_reason);
+            add_node(&node, node_usable(&node), out, &n, max, st);
             continue;
         }
         p = next;
@@ -1543,13 +1543,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                  * двоеточие оказывается внутри скобок, порт читается как 0, разбор
                  * возвращает -1. Заголовок этого файла обещает обратное: «в ней 26
                  * узлов, а steer видит 17» должно объясняться цифрой. */
-                /* Мест больше нет — считаем как пропущенный, а не бросаем остаток текста
-                 * непрочитанным: то же обещание, что у конфига Xray, — арифметика
-                 * usable + skipped + foreign обязана сходиться с числом ссылок. */
-                if (rc == 0 && n < max) out[n++] = node;
-                else if (rc == 0) sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                else sl_skip_note(st, &node, rc > 0 ? node.skip_reason
-                                                 : "ссылка не разобрана");
+                add_node(&node, rc, out, &n, max, st);
             } else if (strstr(line, "://") && st) {
                 /* hy2, ss, trojan и прочее. Считаем, но не трогаем: подписка общая, а
                  * «26 узлов в подписке, 17 у steer» должно объясняться числом. */
