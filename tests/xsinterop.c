@@ -1,0 +1,84 @@
+/* Второй конец стенда hub/interop_test.go. Все сокеты только на loopback. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "xschannel.h"
+#include "xsquic.h"
+#include "xswire.h"
+#include "qccert.h"
+
+#define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
+int main(int argc, char **argv) {
+    REQUIRE(argc == 5);
+    int hub = !strcmp(argv[1], "hub"), port = atoi(argv[3]), fd;
+    struct xs_conf c;
+    struct xs_secrets sec;
+    char err[256];
+    if (xs_conf_load(argv[4], hub ? XS_ROLE_HUB : XS_ROLE_SPOKE, &c, &sec, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err); return 2;
+    }
+    if (!strcmp(argv[2], "quic")) {
+        uint16_t p;
+        if (hub) {
+            struct qc_srv_cfg cfg = { .bind_host = "127.0.0.1",
+                .cert_der = qc_cert_der, .cert_n = sizeof qc_cert_der,
+                .key_der = qc_key_der, .key_n = sizeof qc_key_der };
+            fd = xs_quic_serve(&cfg, &p);
+            REQUIRE(fd >= 0);
+            printf("%u\n", p); fflush(stdout);
+        } else {
+            struct qc_cfg cfg = { .host = "127.0.0.1", .port = (uint16_t)port, .insecure = 1, .sni = "localhost" };
+            fd = xs_quic_connect(&cfg);
+        }
+    } else {
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                                 .sin_port = htons((uint16_t)port) };
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (!hub) REQUIRE(!connect(fd, (void *)&a, sizeof(a)));
+        else {
+            socklen_t len = sizeof(a);
+            REQUIRE(!bind(fd, (void *)&a, len) && !listen(fd, 1) && !getsockname(fd, (void *)&a, &len));
+            printf("%d\n", ntohs(a.sin_port)); fflush(stdout);
+            int l = fd;
+            fd = accept(l, NULL, NULL); close(l);
+        }
+    }
+    REQUIRE(fd >= 0);
+    struct xs_session s;
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, XS_TUN, 0));
+    uint8_t b[128], op, *p;
+    uint32_t id;
+    size_t n;
+    if (!hub) {
+        REQUIRE(xs_probe_build(b, sizeof(b), 128) == 128);
+        REQUIRE(!xs_session_send(&s, 1, 0, b, 128));
+    }
+    for (;;) {
+        int rc = xs_session_recv(&s, &op, &id, &p, &n);
+        REQUIRE(rc >= 0);
+        if (rc) break;
+        struct pollfd f = { .fd = fd, .events = POLLIN };
+        REQUIRE(poll(&f, 1, 5000) > 0);
+    }
+    REQUIRE(op == 1 && !id);
+    if (hub) {
+        REQUIRE(xs_probe_size(p, n) == 128);
+        n = xs_pack_build(b, sizeof(b), 128);
+        REQUIRE(n && !xs_session_send(&s, 1, 0, b, n));
+        struct pollfd f = { .fd = fd, .events = POLLIN };
+        REQUIRE(poll(&f, 1, 5000) > 0);
+    } else REQUIRE(xs_pack_size(p, n) == 128);
+    if (!hub && !strcmp(argv[2], "quic")) {
+        shutdown(fd, SHUT_WR);
+        struct pollfd f = { .fd = fd, .events = POLLIN };
+        REQUIRE(poll(&f, 1, 2000) > 0);
+    }
+    xs_session_stop(&s);
+    xs_conf_wipe(&sec);
+    close(fd);
+    return 0;
+}

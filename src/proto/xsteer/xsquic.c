@@ -1,0 +1,125 @@
+/* Один поток QUIC на сессию. Сокет между циклами событий ограничивает
+ * очередь, закрытие его клиентской стороны останавливает владельца QUIC. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "xsquic.h"
+
+struct bridge {
+    struct qc *q;
+    int fd, server, ready, dead;
+    uint8_t rx[65536];
+    size_t off, n;
+};
+
+static void ready(void *arg) { ((struct bridge *)arg)->ready = 1; }
+
+static void receive(void *arg, int64_t sid, const uint8_t *p, size_t n, int fin) {
+    struct bridge *b = arg;
+    if (sid || fin || n > sizeof(b->rx) - b->n) { b->dead = 1; return; }
+    if (b->off + b->n + n > sizeof(b->rx)) {
+        memmove(b->rx, b->rx + b->off, b->n);
+        b->off = 0;
+    }
+    if (n) memcpy(b->rx + b->off + b->n, p, n);
+    b->n += n;
+}
+
+static const struct qc_ops ops = { .on_handshake = ready, .on_stream_data = receive };
+
+static void *pump(void *arg) {
+    struct bridge *b = arg;
+    uint8_t tx[16384];
+    int opened = b->server;
+    while (!b->dead) {
+        if (b->ready && !opened) {
+            int64_t sid;
+            if (qc_stream_open(b->q, &sid) || sid != 0) break;
+            opened = 1;
+        }
+        size_t room = opened ? qc_stream_room(b->q, 0) : 0;
+        struct pollfd f[2] = {
+            { .fd = qc_fd(b->q), .events = POLLIN },
+            { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
+        };
+        int ms = qc_timeout_ms(b->q);
+        int rc = poll(f, 2, ms < 0 || ms > 1000 ? 1000 : ms);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP))) break;
+        if (f[0].revents && qc_on_readable(b->q)) break;
+        if (!qc_timeout_ms(b->q) && qc_on_timer(b->q)) break;
+        if (b->n) {
+            ssize_t n = send(b->fd, b->rx + b->off, b->n, MSG_NOSIGNAL);
+            if (n < 0 && errno != EAGAIN && errno != EINTR) break;
+            if (n > 0) {
+                b->off += (size_t)n;
+                b->n -= (size_t)n;
+                if (!b->server) {
+                    qc_stream_consumed(b->q, 0, (size_t)n);
+                    qc_flush_credit(b->q);
+                }
+            }
+        }
+        if (f[1].revents & POLLIN) {
+            ssize_t n = recv(b->fd, tx, room < sizeof(tx) ? room : sizeof(tx), 0);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n <= 0 || qc_stream_send(b->q, 0, tx, (size_t)n, 0) != n) break;
+        }
+    }
+    qc_close(b->q, 0);
+    qc_free(b->q);
+    close(b->fd);
+    free(b);
+    return NULL;
+}
+
+static int start(struct bridge *b) {
+    int fd[2];
+    if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd)) {
+        b->fd = fd[0];
+        pthread_t th;
+        if (!pthread_create(&th, NULL, pump, b)) {
+            pthread_detach(th);
+            return fd[1];
+        }
+        close(fd[0]);
+        close(fd[1]);
+    }
+    qc_free(b->q);
+    free(b);
+    return -1;
+}
+
+int xs_quic_connect(const struct qc_cfg *cfg) {
+    struct bridge *b = calloc(1, sizeof(*b));
+    if (!b) return -1;
+    struct qc_cfg c = *cfg;
+    c.alpn = "xsteer/2";
+    c.flow_manual = 1;
+    c.max_stream_data = c.max_data = sizeof(b->rx);
+    c.max_window = c.max_stream_window = sizeof(b->rx);
+    c.send_buf = 256 * 1024;
+    c.early_data = 0;
+    c.bbr = !c.brutal_bps;
+    if (qc_open(&c, &ops, b, &b->q)) { free(b); return -1; }
+    return start(b);
+}
+
+#ifdef QC_WITH_SERVER
+int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port) {
+    struct bridge *b = calloc(1, sizeof(*b));
+    if (!b) return -1;
+    b->server = 1;
+    struct qc_srv_cfg c = *cfg;
+    c.alpn = "xsteer/2";
+    c.max_streams = 1;
+    if (qc_listen(&c, &ops, b, &b->q)) { free(b); return -1; }
+    *port = qc_local_port(b->q);
+    return start(b);
+}
+#endif
