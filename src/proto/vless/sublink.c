@@ -217,7 +217,9 @@ void sl_set_name(char *dst, size_t n, const char *src) {
 static int sl_range(const char *v, unsigned long max, unsigned long *from, unsigned long *to) {
     unsigned long a = 0, b = 0;
     const char *p = v;
-    while (*p == ' ' || *p == '"') p++;
+    while (*p == ' ') p++;
+    int quoted = *p == '"';
+    if (quoted) p++;
     if (*p < '0' || *p > '9') return -1;
     while (*p >= '0' && *p <= '9') { a = a * 10 + (unsigned)(*p - '0'); p++; if (a > max) return -1; }
     if (*p == '-') {
@@ -227,7 +229,9 @@ static int sl_range(const char *v, unsigned long max, unsigned long *from, unsig
     } else {
         b = a;
     }
-    if (b < a) return -1;
+    if (quoted && *p++ != '"') return -1;
+    while (*p == ' ') p++;
+    if (*p || b < a) return -1;
     *from = a;
     *to = b;
     return 0;

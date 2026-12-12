@@ -1290,6 +1290,9 @@ int main(void) {
         check_n("extra: мусор — узел пригоден", 0, vless_parse_url(url, &n));
         check_n("extra: мусор — границ не выдумали", 0, (int)n.pad_to);
 
+        snprintf(url, sizeof url, "%s&extra={\"xPaddingBytes\":\"4-8-16\",\"scMaxEachPostBytes\":\"1e6\"}", base);
+        check_n("XHTTP: хвост после числа не задаёт ложный предел", 1,
+                !vless_parse_url(url, &n) && !n.pad_set && !n.post_to);
         /* Перевёрнутый диапазон — тоже мусор: из него нельзя выбрать длину. */
         snprintf(url, sizeof(url), "%s&extra=%%7B%%22xPaddingBytes%%22%%3A%%22900-100%%22%%7D#x", base);
         vless_parse_url(url, &n);
