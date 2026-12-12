@@ -47,7 +47,8 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
     if (!rn || !out || !in || !buf) goto done;
     for (size_t i = 0; i < total; i++) out[i] = (unsigned char)((i * 2654435761u) >> 13);
     size_t sent = 0, recvd = 0;
-    int hdr_done = 0, first = 1;
+    struct vless_response_stream hdr = {0};
+    int first = 1;
     unsigned seed = 12345;
     while (recvd < total) {
         const size_t before = recvd;
@@ -75,10 +76,12 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
             if (!got) { if (sent >= total) continue; break; }
             const unsigned char *d = buf;
             size_t dn = got;
-            if (!hdr_done) {
+            if (!hdr.done) {
                 size_t skip = 0;
-                if (vless_parse_response(buf, got, &skip)) { printf("ответ не VLESS\n"); goto done; }
-                d += skip; dn -= skip; hdr_done = 1;
+                int hr = vless_response_feed(&hdr, buf, got, &skip);
+                if (hr == VLESS_EAGAIN) continue;
+                if (hr) { printf("ответ не VLESS\n"); goto done; }
+                d += skip; dn -= skip;
             }
             if (recvd + dn > total) { printf("лишние данные\n"); goto done; }
             memcpy(in + recvd, d, dn);

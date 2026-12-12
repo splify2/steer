@@ -24,6 +24,35 @@ PROBE="$BUILD/vencprobe"
 [ -x "$PROBE" ] || { echo "venc: нет $PROBE (собирает tests/ext-test.sh)"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "venc: ПРОПУСК — нужен python3"; exit 0; }
 
+# Один байт версии в первом чтении, затем дополнение и данные. У клиента
+# стенда должен работать тот же потоковый разбор, что и у туннеля.
+python3 - "$PROBE" <<'PY'
+import socket, subprocess, sys, time
+with socket.socket() as srv:
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(5)
+    url = f"vless://u@localhost:{srv.getsockname()[1]}?type=tcp&security=none"
+    with subprocess.Popen([sys.argv[1], "bulk", url, "443", "1"]) as child:
+        try:
+            with srv.accept()[0] as c:
+                c.settimeout(5)
+                # Запрос TCP с IPv4 без дополнений занимает 26 байт.
+                assert len(c.recv(26, socket.MSG_WAITALL)) == 26
+                c.sendall(b"\0")
+                time.sleep(0.1)
+                c.sendall(b"\x03abc")
+                while True:
+                    data = c.recv(65536)
+                    if not data:
+                        break
+                    c.sendall(data)
+            sys.exit(child.wait(timeout=5))
+        finally:
+            if child.poll() is None:
+                child.kill()
+PY
+
 IMG=${XRAY_IMAGE:-ghcr.io/xtls/xray-core:latest}
 if [ -n "${XRAY:-}" ] && [ -x "$XRAY" ]; then
 	MODE=bin
