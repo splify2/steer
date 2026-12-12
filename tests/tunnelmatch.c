@@ -989,6 +989,35 @@ static void t_halfclose_contract(void) {
     check(!c->used && cli_end(peer) == 2, "halfclose: unknown terminal is reset, never clean EOF");
     g_flow_ext = NULL;
     if (c->used) conn_drop(c);
+
+    c = ready_conn(sock_conn(45679, SRV_IP));
+    if (!c) { check(0, "FIN после паузы: не открылась пара"); return; }
+    c->sent_any = 1;
+    c->last = g_now_s - 10;
+    shutdown(cli_fd(c), SHUT_WR);
+    cli_pump(c);
+    check(!conn_deadlines(c, &g_tun, g_now_ns) && c->client_fin,
+          "FIN после паузы дольше пяти секунд оставляет время на ответ");
+    if (c->used) {
+        g_recv_buf[0] = 'Z'; g_recv_n = 1;
+        drain_conn(c, &g_tun);
+        unsigned char b;
+        check(cli_get(cli_fd(c), &b, 1) == 1 && b == 'Z', "после FIN ответ дошёл");
+        conn_drop(c);
+    }
+
+    c = ready_conn(sock_conn(45680, SRV_IP));
+    if (!c) { check(0, "FIN при закрытом окне: не открылась пара"); return; }
+    c->flow_checked = c->tx_fin = 0;
+    g_flow_ext = &test_flow_ext;
+    c->client_fin = 1;
+    c->last = g_now_s - IDLE_EVICT_S - 1;
+    g_send_rc = H2_EWINDOW;
+    check(conn_deadlines(c, &g_tun, g_now_ns) && !c->used,
+          "после FIN закрытое окно первого запроса не отменяет срок простоя");
+    g_send_rc = 0;
+    g_flow_ext = NULL;
+    if (c->used) conn_drop(c);
 }
 
 static void t_close_drain_stall_reset(void) {

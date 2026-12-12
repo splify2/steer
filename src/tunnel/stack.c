@@ -3501,7 +3501,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (c->client_fin && !c->early && conn_halfclose(c) && !c->tx_fin) {
         if (!c->sent_any) {
             int sr = upstream_send(c, NULL, 0);
-            if (sr == SEND_AGAIN) return 0;
+            if (sr == SEND_AGAIN) goto housekeeping;
             if (sr != SEND_OK) { conn_reset(c, tun); return 1; }
         }
         int rc = g_flow_ext->shutdown_write(g_flow_ext->context, g_dl->ctx, SESS(c));
@@ -4029,7 +4029,13 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
             conn_reset(c, tun);
             return;
         }
-        if (n == 0) { c->client_fin = 1; c->carmed &= (uint8_t)~CRD; return; }
+        if (n == 0) {
+            /* Срок ожидания ответа начинается с FIN, даже если перед ним была пауза. */
+            c->last = g_now_s;
+            c->client_fin = 1;
+            c->carmed &= (uint8_t)~CRD;
+            return;
+        }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) { c->carmed &= (uint8_t)~CRD; return; }
         c->client_gone = 1;
