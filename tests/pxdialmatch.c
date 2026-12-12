@@ -16,6 +16,7 @@
 
 #include "proxy.h"
 #include "pxdial.h"
+#include "pool.h"
 #include "pxwire.h"
 #include "scrypto.h"
 #include "unit.h"
@@ -34,8 +35,13 @@ static const unsigned char *g_rx;    /* ответ сервера: отдаёт�
 static size_t g_rx_n, g_rx_off, g_rx_chunk = 4096;
 
 time_t stack_now_s(void) { return time(NULL); }
-const char *px_strerror(int rc) { (void)rc; return "?"; }
-int px_stream_open(const struct px_node *n, struct transport *t, int timeout_s) {
+static int probe_window;
+const char *transport_strerror(int rc) { (void)rc; return "?"; }
+int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
+    (void)o; (void)pc; (void)ready; (void)arg;
+    abort();
+}
+int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
     (void)n; (void)timeout_s; t->link.fd = 99; return 0;
 }
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {
@@ -56,6 +62,14 @@ size_t transport_out_pending(const struct transport *t) { (void)t; return 0; }
 int transport_out_flush(struct transport *t) { (void)t; return 0; }
 int transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
     (void)t;
+    if (probe_window) {
+        if (g_win == 0) { /* WINDOW_UPDATE без данных приложения */
+            *got = 0;
+            g_win = -1;
+            return 0;
+        }
+        if (!g_tx_n) return TR_ECLOSED;
+    }
     size_t k = g_rx_n - g_rx_off;
     if (!k) return TR_ECLOSED;
     if (k > g_rx_chunk) k = g_rx_chunk;
@@ -1251,7 +1265,25 @@ static void test_v6_edge(void) {
     }
 }
 
+static void test_probe(void) {
+    struct px_node node = { .proto = PX_SS, .ss_method = SS_NONE };
+    char why[128];
+    probe_window = 1;
+    g_win = 0;
+    g_tx_n = g_win_base = g_rx_off = 0;
+    g_rx = (const unsigned char *)"HTTP";
+    g_rx_n = 4;
+    check("проба: после открытия окна запрос повторён", 0,
+          px_probe(&node, 1, why, sizeof why, NULL));
+    check("проба: запрос ушёл один раз с адресом", 1,
+          g_tx_n == 7 + strlen("GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n") &&
+          !memcmp(g_tx + 7, "GET /", 5));
+    probe_window = 0;
+    g_rx_n = g_rx_off = g_tx_n = 0;
+}
+
 int main(void) {
+    test_probe();
     test_ss_first_tail();
     test_ss_again_nonce();
     test_socks();
