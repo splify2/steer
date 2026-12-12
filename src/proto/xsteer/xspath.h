@@ -28,7 +28,7 @@ struct xp_report {
 struct xp_sample { uint32_t rate, rtt, loss; };
 struct xp_detector {
     struct xp_sample window[6];
-    unsigned pos, base, streak, misses, kind, confidence, shelf, candidate;
+    unsigned pos, base, streak, flat_windows, misses, kind, confidence, shelf, candidate;
 };
 struct xp_stats { uint64_t sent, lost; uint32_t rtt, estimate; };
 struct xp_meter {

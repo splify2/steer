@@ -109,6 +109,8 @@ void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remot
             }
         }
     }
+    d->flat_windows = d->candidate ? d->flat_windows+1 : 0;
+    d->candidate = d->flat_windows>=2;
     d->streak = next == XP_SHELF ? d->streak+1 : 0;
     if (next == XP_SHELF && d->streak < 2) next = XP_UNKNOWN;
     if (next) {

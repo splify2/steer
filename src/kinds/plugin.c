@@ -2371,6 +2371,29 @@ static int plg_latency_events(const struct spec *sp, const struct output *o, con
     return -1;
 }
 
+/* Помощник сам объясняет оценку пути. Ядро не инициирует сетевую пробу. */
+static void helper_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
+    (void)sp;
+    char *txt = plugin_out_state(o);
+    if (!txt) return;
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(txt, strlen(txt), "диагностика выхода", &e);
+    if (d) {
+        const struct ynode *root = ydoc_root(d);
+        const char *summary = m_str(root, "path_summary");
+        int warn = 0, up = 0;
+        ynode_bool(ynode_get(root, "up"), &up);
+        ynode_bool(ynode_get(root, "path_warning"), &warn);
+        if (up && summary && *summary) {
+            char label[180];
+            snprintf(label, sizeof(label), "Путь выхода %.40s", o->name);
+            put("output_path", warn ? "warn" : "note", label, summary);
+        }
+        ydoc_free(d);
+    }
+    free(txt);
+}
+
 static void plugin_kind_ops_init(struct plugin_kind *k) {
     struct kind_ops *o = &k->ops;
     memset(o, 0, sizeof(*o));
@@ -2386,6 +2409,7 @@ static void plugin_kind_ops_init(struct plugin_kind *k) {
     o->keys_of = plg_keys_of;
     o->status = plg_status;
     if (k->health_events) {
+        o->diag = helper_diag;
         o->health = plg_health_events;
         o->latency = plg_latency_events;
     }
