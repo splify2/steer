@@ -218,8 +218,9 @@ static void pick_random_profile(void) {
 
 static enum hello_profile hello_profile_of(const char *fp) {
     if (!fp) return HELLO_CHROME;
-    if (!strcasecmp(fp, "firefox") || !strcasecmp(fp, "hellofirefox_148")) return HELLO_FIREFOX;
-    if (!strcasecmp(fp, "safari") || !strcasecmp(fp, "hellosafari_26_3")) return HELLO_SAFARI;
+    fp = reality_fp_name(fp);
+    if (!strcasecmp(fp, "firefox")) return HELLO_FIREFOX;
+    if (!strcasecmp(fp, "safari")) return HELLO_SAFARI;
     if (!strcasecmp(fp, "random")) {
         pthread_once(&random_profile_once, pick_random_profile);
         return random_profile;

@@ -1721,6 +1721,23 @@ int main(void) {
         n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"headers\":{\"Content-Length\":\"1\"}}}"),
                             nodes, 4, &st);
         check_n("XHTTP: нельзя подменить длину POST", 0, (long)n);
+        n = vless_parse_sub("vless://u@h:443?security=reality&pbk=k%2D%5F&sid=%61%62&fp=HelloFirefox_Auto",
+                            nodes, 4, &st);
+        check("REALITY: процентная форма pbk", "k-_", n ? nodes[0].pbk : "");
+        check("REALITY: процентная форма sid", "ab", n ? nodes[0].sid : "");
+        check("REALITY: профиль Firefox Auto", "firefox", n ? nodes[0].fp : "");
+        n = vless_parse_sub("vless://u@h:443?security=T%4CS&type=R%41W&flow=xtls%2Drprx%2Dvision%2Dudp443",
+                            nodes, 4, &st);
+        check("ссылка: регистр и процентная форма транспорта", "tcp", n ? nodes[0].type : "");
+        check("ссылка: регистр и процентная форма защиты", "tls", n ? nodes[0].security : "");
+        check("ссылка: процентная форма flow", "xtls-rprx-vision", n ? nodes[0].flow : "");
+        n = vless_parse_sub("vless://u@h:443?type=grpc&mode=m%75lti&packetEncoding=x%75dp", nodes, 4, &st);
+        check("ссылка: процентная форма mode", "multi", n ? nodes[0].mode : "");
+        check_n("ссылка: процентная форма packetEncoding", 1, n && nodes[0].xudp);
+        n = vless_parse_sub("vless://u%00other@h:443?security=tls", nodes, 4, &st);
+        check_n("ссылка: нулевой байт не обрезает id до чужого", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":{\"path\":\"/lab\\u0000more\"}}"), nodes, 4, &st);
+        check_n("JSON: нулевой байт не обрезает путь", 0, (long)n);
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

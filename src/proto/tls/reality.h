@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
 
 #define REALITY_EBADKEY (-2)   /* pbk или sid не разобрались */
 #define REALITY_ECRYPTO (-3)   /* сбой примитива или источника случайности */
@@ -22,6 +23,13 @@ static inline enum hello_alpn hello_alpn_of(const char *list, int http11) {
     if (list && !strcmp(list, "h2")) return HELLO_H2;
     if (list && !strcmp(list, "http/1.1,h2")) return HELLO_H1_H2;
     return HELLO_H2_H1;
+}
+
+/* Полные имена в конфигурациях Xray длиннее поля fp узла. */
+static inline const char *reality_fp_name(const char *fp) {
+    if (!strcasecmp(fp, "hellofirefox_148") || !strcasecmp(fp, "hellofirefox_auto")) return "firefox";
+    if (!strcasecmp(fp, "hellosafari_26_3") || !strcasecmp(fp, "hellosafari_auto")) return "safari";
+    return fp;
 }
 
 struct reality_cfg {

@@ -101,33 +101,7 @@ int sl_host_is_name(const char *h) {
     return 0;
 }
 
-static int pct_hex(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    c |= 32;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-static void pct_copy(char *dst, size_t cap, const char *src) {
-    if (!cap) return;
-    char *w = dst;
-    for (const char *r = src; *r && (size_t)(w - dst) < cap - 1; r++) {
-        if (*r == '%' && r[1] && r[2]) {
-            /* Только шестнадцатеричные цифры: прежняя арифметика считала «@» и «`» девяткой
-             * (0x40|32 = 0x60 → 9), и «%@@» в имени узла давал байт 0x99 — битый UTF-8. */
-            int hi = pct_hex(r[1]), lo = pct_hex(r[2]);
-            if (hi >= 0 && lo >= 0) {
-                *w++ = (char)((hi << 4) | lo);
-                r += 2;
-                continue;
-            }
-        }
-        *w++ = *r;
-    }
-    *w = '\0';
-}
-
-void sl_pct_decode(char *s) { pct_copy(s, SIZE_MAX, s); }
+void sl_pct_decode(char *s) { sl_pct_copy(s, SIZE_MAX, s, strlen(s)); }
 
 void sl_set_field(char *dst, size_t n, const char *src, size_t len) {
     if (len >= n) len = n - 1;
@@ -182,7 +156,7 @@ static size_t utf8_put(unsigned cp, char out[4]) {
 static int64_t hex_run(const char *p, int n) {
     int64_t v = 0;
     for (int i = 0; i < n; i++) {
-        int h = pct_hex((unsigned char)p[i]);
+        int h = sl_pct_hex((unsigned char)p[i]);
         if (h < 0) return -1;
         v = v * 16 + h;
     }
@@ -227,7 +201,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
 /* Лимит относится к байтам имени, а не к втрое более длинной записи %XX. */
 void sl_set_name(char *dst, size_t n, const char *src) {
     if (!n) return;
-    pct_copy(dst, n, src);
+    sl_pct_copy(dst, n, src, strlen(src));
     sl_utf8_trim_tail(dst);
 }
 
@@ -815,23 +789,21 @@ static int upg_node_bad(struct vless_node *n, int ws) {
  * параметров vless:// в sub.c; VLESS-своё (flow, encryption) разбирает own вызывающего. */
 int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if (klen == 4 && !strncmp(k, "type", 4)) {
-        SL_SET(n, type, v, vlen);
-        /* Те же вторые имена, что у конфига Xray (sub.c): raw — каноническое имя tcp с Xray 24.9.30,
-         * websocket — ws. Без этого ссылка с type=raw отсеивалась «транспорт raw не поддержан». */
-        if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
-        else if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
-        else if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
+        SL_SET_PCT(n, type, v, vlen);
+        sl_normalize_type(n);
     }
-    else if (klen == 8 && !strncmp(k, "security", 8)) SL_SET(n, security, v, vlen);
+    else if (klen == 8 && !strncmp(k, "security", 8)) {
+        SL_SET_PCT(n, security, v, vlen);
+        sl_lower(n->security);
+    }
     else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET_PCT(n, sni, v, vlen);
     else if (klen == 2 && !strncmp(k, "fp", 2)) {
         char fp[48];
-        sl_set_field(fp, sizeof fp, v, vlen);
-        sl_pct_decode(fp);
+        sl_pct_copy(fp, sizeof fp, v, vlen);
         sl_set_fp(n, fp);
     }   /* имя отпечатка: длинное незнакомое — умолчание, не отказ */
-    else if (klen == 3 && !strncmp(k, "pbk", 3)) SL_SET(n, pbk, v, vlen);
-    else if (klen == 3 && !strncmp(k, "sid", 3)) SL_SET(n, sid, v, vlen);
+    else if (klen == 3 && !strncmp(k, "pbk", 3)) SL_SET_PCT(n, pbk, v, vlen);
+    else if (klen == 3 && !strncmp(k, "sid", 3)) SL_SET_PCT(n, sid, v, vlen);
     else if (klen == 10 && !strncmp(k, "headerType", 10)) { if (vlen == 4 && !strncmp(v, "http", 4)) n->tcp_http = 1; }
     /* pqv — постквантовая часть Xray-core (паритет 26.9): проверка подписи ML-DSA-65 сертификата
      * Reality. Значение длинное — см. sl_intern. */
@@ -859,7 +831,7 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     }
     else if (klen == 4 && !strncmp(k, "path", 4)) SL_SET_PCT(n, path, v, vlen);
     else if (klen == 11 && !strncmp(k, "serviceName", 11)) SL_SET_PCT(n, service, v, vlen);
-    else if (klen == 4 && !strncmp(k, "mode", 4)) SL_SET(n, mode, v, vlen);
+    else if (klen == 4 && !strncmp(k, "mode", 4)) SL_SET_PCT(n, mode, v, vlen);
     /* host — заголовок Host у ws и httpupgrade, :authority у xhttp. */
     else if (klen == 4 && !strncmp(k, "host", 4)) SL_SET_PCT(n, http_host, v, vlen);
     /* extra — настройки транспорта в JSON. Читается ради длины набивки: сервер её ПРОВЕРЯЕТ и на
@@ -966,8 +938,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
                 size_t klen = (size_t)(eq - k), vlen = (size_t)(stop - eq - 1);
                 const char *v = eq + 1;
                 if (klen == 4 && !strncmp(k, "alpn", 4)) {
-                    sl_set_field(alpn, sizeof alpn, v, vlen);
-                    sl_pct_decode(alpn);
+                    sl_pct_copy(alpn, sizeof alpn, v, vlen);
                 } else if (klen == 9 && !strncmp(k, "authority", 9)) {
                     authority = v;
                     authority_n = vlen;

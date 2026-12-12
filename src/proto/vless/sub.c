@@ -54,8 +54,11 @@ static int node_usable(struct vless_node *n);
  * значение длинное, см. sl_intern). Остальные параметры ссылки — транспорт и безопасность
  * (sl_link_param). */
 static int vless_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
-    if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET(n, flow, v, vlen);
-    else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) n->xudp = vlen == 4 && !memcmp(v, "xudp", 4);
+    if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET_PCT(n, flow, v, vlen);
+    else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) {
+        char enc[5];
+        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp");
+    }
     else if (klen == 10 && !strncmp(k, "encryption", 10)) {
         char *d = sl_param_dup(v, vlen);
         if (d) { set_encryption(n, d); free(d); } else n->encryption = SUB_BAD_ENC;
@@ -364,11 +367,8 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
         j->p = section[SEC];
         sj_str(j, n->security, sizeof n->security);
     }
-    for (char *p = n->type; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
-    for (char *p = n->security; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
-    if (!strcmp(n->type, "raw")) strcpy(n->type, "tcp");
-    if (!strcmp(n->type, "splithttp")) strcpy(n->type, "xhttp");
-    if (!strcmp(n->type, "websocket")) strcpy(n->type, "ws");
+    sl_normalize_type(n);
+    sl_lower(n->security);
 
     const char *sec = !strcmp(n->security, "tls") ? section[TLS] :
                       !strcmp(n->security, "reality") ? section[REALITY] : NULL;
@@ -743,7 +743,8 @@ static int xray_outbound(struct sj *j, struct vless_node *n) {
     int ours = xray_outbound_run(j, n);
     /* Строка не влезла в поле узла: узел помечается, и node_usable отвергнет его с шириной поля
      * (sl_link_usable_pre). Для чужого протокола пометка ни к чему. */
-    if (ours && j->cut) sl_mark_cut(n, "значение", j->cut);
+    if (ours && j->cut == SIZE_MAX) sl_mark_cut(n, "нулевой байт в значении", 1);
+    else if (ours && j->cut) sl_mark_cut(n, "значение", j->cut);
     j->cut = 0;
     return ours;
 }

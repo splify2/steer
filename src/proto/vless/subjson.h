@@ -33,6 +33,7 @@ static inline int sj_str_x(struct sj *j, char *buf, size_t n, int soft) {
         } else {
             j->p++;
         }
+        if (!soft && !o[0]) j->cut = SIZE_MAX;
         if (full || i + ol >= n) { full = 1; continue; }
         memcpy(buf + i, o, ol);
         i += ol;

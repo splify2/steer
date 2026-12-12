@@ -257,6 +257,8 @@ int main(int argc, char **argv) {
     int firefox_ok = profile_matches("firefox", 0x1301, firefox, sizeof(firefox) / sizeof(*firefox));
     int safari_ok = profile_matches("safari", 0x1302, safari, sizeof(safari) / sizeof(*safari));
     if (!profile_matches("FireFox", 0x1301, firefox, sizeof firefox / sizeof *firefox) ||
+        !profile_matches("HelloFirefox_Auto", 0x1301, firefox, sizeof firefox / sizeof *firefox) ||
+        !profile_matches("HelloSafari_Auto", 0x1302, safari, sizeof safari / sizeof *safari) ||
         !profile_matches("HelloSafari_26_3", 0x1302, safari, sizeof safari / sizeof *safari)) {
         puts("ПРОВАЛ: регистр или полное имя профиля Xray");
         fails++;
