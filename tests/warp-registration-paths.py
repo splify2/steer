@@ -197,4 +197,21 @@ for initial, new in [('0', '1'), ('1', '0')]:
         assert run(d, 122, MQ=new)[0] == ['register_outcome_unknown']
 assert not errors, errors
 
+# Пока ждали рукопожатия, ключ занял живой член. Не публикуем его для разведки.
+errors = []
+for legacy in (False, True):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        if legacy:
+            (d/'one').write_text('priv=old\npeer_pub=peer\nv4=10.0.0.9\n')
+        lines, _ = run(d, RECHECK_CACHE='1', ACTIVE_DURING_PROOF='1')
+        if not lines[-1].startswith('register_outcome_unknown'):
+            errors.append((legacy, lines))
+            continue
+        assert 'proof ' in lines[-2]
+        assert not (d/'one').exists() or 'verified=1' not in (d/'one').read_text()
+        lines, _ = run(d, 2, RECHECK_CACHE='1')
+        assert not posts(lines) and lines[-1] == 'ok'
+assert not errors, errors
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

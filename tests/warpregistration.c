@@ -17,7 +17,7 @@ int __wrap_wb_clock_read(struct wb_clock *c) {
     c->up = atoll(env("UP"));
     return 0;
 }
-static int late;
+static int late, proved;
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
     int rc = __real_clock_gettime(id, t);
@@ -118,6 +118,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
     printf("proof %s %s keygen=%d\n", *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
     fflush(stdout);
     if (!strcmp(env("HOLD"), "proof")) pause();
+    proved = 1;
     late = !!*env("LATE_PROOF");
     const char *rejected = env("REJECT");
     return !strcmp(rejected, "all") || !strcmp(rejected, *r->via ? r->via : "legacy");
@@ -125,6 +126,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
 static int unique(const void *id, const char *path, const struct wb_reg *r) {
     (void)path;
+    if (proved && *env("ACTIVE_DURING_PROOF")) return 0;
     return !*(const char *)id || strcmp(id, r->id) != 0;
 }
 int main(int argc, char **argv) {

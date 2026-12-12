@@ -635,6 +635,20 @@ out:
     return rc;
 }
 
+static int verify_profile(const struct cycle *x, const struct wb_reg_plan *plan, const struct wb_reg *r,
+                          wb_reg_guard guard, const void *owner, const char *path, char *why, size_t wn) {
+    int proof = plan->verify(plan->arg, r, x->deadline_ms);
+    if (cancelled(x, why, wn)) return -1;
+    /* Во время пробы этот ключ мог занять другой слот. */
+    if (guard && !guard(owner, path, r)) {
+        snprintf(why, wn, "register_outcome_unknown");
+        return -1;
+    }
+    if (stopped(x, why, wn)) return -1;
+    if (proof < 0) snprintf(why, wn, "verification_unavailable");
+    return proof;
+}
+
 /* Caller supplies private storage, never an API-selected host or a userspace URL. */
 int wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int masque,
                        const struct wb_route *route, struct wb_reg *r, char *why, size_t wn, wb_reg_guard guard,
@@ -707,12 +721,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             snprintf(why, wn, "register_outcome_unknown");
             goto end;
         }
-        int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (stopped(&x, why, wn)) goto end;
-        if (proof < 0) {
-            snprintf(why, wn, "verification_unavailable");
-            goto end;
-        }
+        int proof = verify_profile(&x, plan, r, guard, owner, path, why, wn);
+        if (proof < 0) goto end;
         if (!proof) {
             strcpy(r->verified, "1");
             if (wb_reg_save(path, r)) goto io_error;
@@ -825,12 +835,8 @@ verify:
             snprintf(why, wn, "job_deadline");
             goto end;
         }
-        int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (stopped(&x, why, wn)) goto end;
-        if (proof < 0) {
-            snprintf(why, wn, "verification_unavailable");
-            goto end;
-        }
+        int proof = verify_profile(&x, plan, r, guard, owner, path, why, wn);
+        if (proof < 0) goto end;
         if (proof > 0) {
             rejected = 1;
             report_attempt(&x, "ключ не принят");
