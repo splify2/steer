@@ -493,6 +493,8 @@ static size_t build_server_hello(const struct xs_hs *hs, uint16_t suite,
     return o;
 }
 
+static const uint8_t ccs[] = {0x14, XS_REC_V0, XS_REC_V1, 0, 1, 1};
+
 static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size_t cap, size_t *out_n,
                        struct tls13_keys *tx, struct tls13_keys *rx) {
     if (cap < 2048) return XS_ESMALL;
@@ -526,8 +528,8 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
 
     /* Фальшивый ChangeCipherSpec: настоящий TLS 1.3 его посылает ради посредников, и его
      * отсутствие было бы отличием. Шесть байт. */
-    out[o++] = 0x14; out[o++] = 0x03; out[o++] = 0x03; out[o++] = 0x00; out[o++] = 0x01;
-    out[o++] = 0x01;
+    memcpy(out + o, ccs, sizeof ccs);
+    o += sizeof ccs;
 
     /* Запись формы «Certificate»: наша нагрузка плюс случайная набивка правдоподобной
      * длины. Длина СЛУЧАЙНАЯ, потому что постоянная сама стала бы отпечатком; и она
@@ -569,11 +571,15 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
 
 /* ---- пир: разбор ответа --------------------------------------------------- */
 
+static int record_type(const uint8_t *in, uint8_t type) {
+    return in[0] == type && in[1] == XS_REC_V0 && in[2] == XS_REC_V1;
+}
+
 static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t n,
                         struct tls13_keys *tx, struct tls13_keys *rx, size_t *consumed) {
     size_t i = 0;
     /* ServerHello */
-    if (n < 5 || in[0] != 0x16) return XS_EFORMAT;
+    if (n < 5 || !record_type(in, 0x16)) return XS_EFORMAT;
     size_t sh_len = ((size_t)in[3] << 8) | in[4];
     if (n < 5 + sh_len) return XS_EFORMAT;
     /* Разбираем ровно то, что нам нужно: эхо session_id и ключ обмена. Всё остальное в
@@ -615,11 +621,14 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     if (rc != 0) return rc;
     i = 5 + sh_len;
 
-    /* ChangeCipherSpec — пропускаем, он фальшивый у обеих сторон. */
-    if (i + 6 <= n && in[i] == 0x14) i += 6;
+    /* ChangeCipherSpec необязателен, но если пришёл, его форма фиксирована. */
+    if (i < n && in[i] == 0x14) {
+        if (n - i < sizeof ccs || memcmp(in + i, ccs, sizeof ccs)) return XS_EFORMAT;
+        i += sizeof ccs;
+    }
 
     /* Запись формы «Certificate»: наша нагрузка в начале, дальше набивка. */
-    if (i + XS_REC_HDR > n || in[i] != 0x17) return XS_EFORMAT;
+    if (i + XS_REC_HDR > n || !record_type(in + i, XS_REC_TYPE)) return XS_EFORMAT;
     size_t clen = ((size_t)in[i + 3] << 8) | in[i + 4];
     if (i + XS_REC_HDR + clen > n) return XS_EFORMAT;
     if (clen < XS_SID_PLAIN + XS_TAG) return XS_EFORMAT;
@@ -636,7 +645,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     /* Подтверждение хаба. Проверяется не только тегом, но и равенством транскрипта: тег без
      * этого сказал бы «не сошлось», а равенство говорит «не сошлось ИМЕННО здесь». Тот же
      * урок, что стоит в tls13.c кодом TLS13_EFINISHED. */
-    if (i + XS_FIN_REC > n || in[i] != 0x17) return XS_EFORMAT;
+    if (i + XS_FIN_REC > n || !record_type(in + i, XS_REC_TYPE)) return XS_EFORMAT;
     size_t flen = ((size_t)in[i + 3] << 8) | in[i + 4];
     if (flen != XS_FIN_BODY || i + XS_REC_HDR + flen > n) return XS_EFORMAT;
     uint8_t fin[XS_FIN_BODY];
@@ -667,7 +676,7 @@ int xs_hs_client_confirm(struct xs_hs *hs, struct tls13_keys *tx,
 
 int xs_hs_server_confirm(struct xs_hs *hs, struct tls13_keys *rx,
                          const uint8_t *in, size_t n, size_t *consumed) {
-    if (n < XS_FIN_REC || in[0] != 0x17) return XS_EFORMAT;
+    if (n < XS_FIN_REC || !record_type(in, XS_REC_TYPE)) return XS_EFORMAT;
     size_t flen = ((size_t)in[3] << 8) | in[4];
     if (flen != XS_FIN_BODY || XS_REC_HDR + flen > n) return XS_EFORMAT;
     uint8_t fin[XS_FIN_BODY];
