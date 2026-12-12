@@ -731,7 +731,9 @@ static int cmd_install(struct pm_ctx *x, const char *id, const char *ver, const 
 /* Окно установки «ЧЧ:ММ-ЧЧ:ММ» местного времени. */
 static int window_parse(const char *w, int *a, int *b) {
     int h1, m1, h2, m2;
-    if (!w || sscanf(w, "%d:%d-%d:%d", &h1, &m1, &h2, &m2) != 4) return -1;
+    char extra;
+    if (!w || sscanf(w, "%2d:%2d-%2d:%2d%c", &h1, &m1, &h2, &m2, &extra) != 4 ||
+        m1 < 0 || m1 > 59 || m2 < 0 || m2 > 59) return -1;
     *a = h1 * 60 + m1;
     *b = h2 * 60 + m2;
     return *a >= 0 && *a <= 1440 && *b >= 0 && *b <= 1440 ? 0 : -1;
@@ -756,7 +758,7 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     time_t now = time(NULL);
     if (auto_ && if_stale && x->st.last_check) {
         time_t lc = pm_parse_time(x->st.last_check);
-        if (lc >= 0 && now - lc < 24 * 3600) {
+        if (lc >= 0 && lc <= now && now - lc < 24 * 3600) {
             if (x->json) puts("{\"ok\":true,\"skipped\":\"проверка была меньше суток назад\"}");
             return 0;
         }
@@ -848,8 +850,8 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
         for (size_t i = 0; i < x->st.n; i++) if (x->st.v[i].state && !strcmp(x->st.v[i].state, "pending")) pend = 1;
         if (pend) {
             /* Повтор плагинов pending: 10 минут с удвоением до часа (migration-2.1.md, 3.4). */
-            long rs = x->st.retry_s ? x->st.retry_s * 2 : 600;
-            if (rs > 3600) rs = 3600;
+            long prior = x->st.retry_s;
+            long rs = prior <= 0 ? 600 : prior >= 1800 ? 3600 : prior * 2;
             x->st.retry_s = rs;
             if (now + rs < next) next = now + rs;
         } else {
@@ -857,8 +859,12 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
         }
         pm_time_str(next, ts, sizeof(ts));
         pm_inst_set(&x->st.next_check, ts);
-        struct pm_err se;
-        pm_state_save(&x->st, &se);
+        struct pm_err se = {0};
+        if (pm_state_save(&x->st, &se) != 0) {
+            if (!nerr) first_err = se;
+            errs = pm_realloc(errs, sizeof(*errs) * (nerr + 1));
+            errs[nerr++] = pm_strdup(se.msg);
+        }
     }
     int rc = 0;
     if (nerr && !all.n && !auto_) {

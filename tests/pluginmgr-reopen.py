@@ -1,5 +1,6 @@
 """Проверка отдельными процессами: настоящие архив, rename, ссылки и state.json."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 
 BIN = Path(sys.argv[1]).resolve()
@@ -290,6 +292,55 @@ def unsigned_rollback(f):
     assert json.loads(f.state.read_text())["plugins"]["demo"]["auto_update"]
 
 
+def clock_reset(f, future=True):
+    assert f.install(OLD).returncode == 0
+    data = json.loads(f.state.read_text())
+    data["auto"] = {"last_check": "2099-01-01T00:00:00Z", "retry_s": 2**63 - 1}
+    data["plugins"]["demo"]["state"] = "pending"
+    if not future:
+        del data["auto"]["last_check"]
+    f.state.write_text(json.dumps(data))
+    r = f.run("update", "--auto", "--if-stale")
+    assert r.returncode == 0 and "next" in result(r), r.stdout
+    assert json.loads(f.state.read_text())["auto"]["retry_s"] == 3600
+
+
+def auto_save(f):
+    r = f.run("update", "--auto", fault="eio:state")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.write_failed", r.stdout
+
+
+def busy_timer(f):
+    # Только сокет, без --apply, сторожа и помощников. Менеджер уже занят,
+    # поэтому auto.next остаётся в прошлом после неудачи.
+    state_dir = f.root / "state"
+    state_dir.mkdir()
+    f.state.parent.mkdir()
+    f.state.write_text('{"plugins": {}, "auto": {"next": "2000-01-01T00:00:00Z"}}')
+    spec = f.root / "spec.yaml"
+    spec.write_text("version: 2\noutputs:\n  d: {kind: direct}\n")
+    lock = f.root / "plugins/.lock"
+    lock.parent.mkdir()
+    env = dict(f.env, STEER_PLUGIN_AUTO="1", STEER_PLUGINS_ROOT=str(lock.parent),
+               STEER_PLUGINS_ETC=str(f.state.parent))
+    log = f.root / "log"
+    with lock.open("w") as fd, log.open("w") as err:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen([BIN, "daemon", "--socket", env["STEER_SOCKET"],
+                                 "--spec", spec, "--state-dir", state_dir],
+                                cwd=f.root, stderr=err, env=env)
+        try:
+            until = time.monotonic() + 6
+            while "фоновое обновление" not in log.read_text() and time.monotonic() < until:
+                assert proc.poll() is None, log.read_text()
+                time.sleep(0.05)
+            time.sleep(1.4)
+            assert log.read_text().count("фоновое обновление") == 1, log.read_text()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def legacy(f):
     assert f.install(OLD).returncode == 0
     assert f.install(NEW).returncode == 0 and f.generation() == NEW
@@ -300,7 +351,9 @@ if __name__ == "__main__":
     checks = [(fn.__name__, fn) for fn in (legacy, missing_dep, replay_error, unsafe, foreign,
                                          malformed_marker, unreadable_state, same_version,
                                          legacy_conf, legacy_hook, duplicate_group, group_keep,
-                                         group_no_dir, group_restore, unsigned_rollback)]
+                                         group_no_dir, group_restore, unsigned_rollback,
+                                         clock_reset, auto_save, busy_timer)]
+    checks += [("retry_s", lambda f: clock_reset(f, False))]
     checks += [(f"EIO {s}", lambda f, s=s: io_error(f, s))
                for s in ("marker", "prev", "place", "link", "state", "keep")]
     checks += [(f"replay {s}", lambda f, s=s: replay_twice(f, s))

@@ -51,3 +51,10 @@ int __wrap_unlink(const char *path) {
     if (k == 2 && r == 0) raise(SIGKILL);
     return r;
 }
+
+/* Для таймера запускается сам демон. Не трогаем набор wan_dev машины стенда. */
+struct loop;
+int __wrap_wandev_start(struct loop *l, void (*changed)(void *), void *arg) {
+    (void)l; (void)changed; (void)arg;
+    return 0;
+}

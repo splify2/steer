@@ -9,6 +9,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 
 
 binary, s2p, port = sys.argv[1:]
@@ -231,6 +232,14 @@ for label in ("offline", "wrong304", "removed"):
         result = plugin("update", rc=1)
         requests = Path(label + ".requests").stat().st_size
         check(label, requests == 1 and result["code"] == "plugin.index_download", requests)
+
+# Минуты 60 не превращают ошибочное окно в круглосуточное.
+base, state, data = scenario("bad-window")
+data["auto_window"] = "00:00-23:60"
+state.write_text(json.dumps(data))
+zone = "UTC%+d" % (time.gmtime().tm_hour - 12)
+result = plugin("update", "warpbox", "--auto", TZ=zone)
+check("bad-window", result["waiting"] == 1 and installed() == old, result)
 
 # Нельзя обойти запрет автообновления через зависимость другого плагина.
 for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned=old["net1"])),
