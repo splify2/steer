@@ -669,10 +669,18 @@ static int mux_lab(int port) {
         int rc = 0;
         if (op == 'o' || op == 'm') {
             if (open & (1u << i)) return 2;
+            /* На общей связи не нужны и встроенные буферы TLS транспорта.
+             * Повторное открытие может получить слот с прежними данными. */
+            if (op == 'm') memset(t, 0xa5, sizeof *t);
             atomic_store(&small_only, op == 'm');
             rc = transport_open(t, &n, 3);
             atomic_store(&small_only, 0);
-            if (!rc) { transport_live(t); open |= 1u << i; }
+            if (!rc) {
+                transport_live(t);
+                open |= 1u << i;
+                if (op == 'm' && (t->link.tls.rbuf[4096] != 0xa5 ||
+                                  t->xh.up.link.tls.rbuf[4096] != 0xa5)) return 6;
+            }
         } else if (!(open & (1u << i))) return 2;
         else if (op == 'c') {
             transport_close(t);
