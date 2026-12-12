@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "wipe.h"
 #include "xsconf.h"
 #include "xswire.h"
 
@@ -176,9 +177,8 @@ static int parse_pfx(const char *s, struct xs_allowed *a) {
     char *slash = strchr(buf, '/');
     if (slash) {
         *slash = '\0';
-        char *end = NULL;
-        long v = strtol(slash + 1, &end, 10);
-        if (!end || *end || v < 0 || v > 32) return -1;
+        long v;
+        if (num_strict(slash + 1, &v) || v > 32) return -1;
         plen = (int)v;
     }
     struct in_addr in;
@@ -235,12 +235,13 @@ static int parse_decoy_name(const char *in, char *out, size_t outn, const char *
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); return -1; } while (0)
 
-int xs_conf_parse(const char *text, size_t n, enum xs_role role,
+static int parse_text(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     memset(c, 0, sizeof(*c));
     memset(s, 0, sizeof(*s));
     if (n > XS_CONF_MAX) FAIL("файл больше %d КиБ", XS_CONF_MAX / 1024);
 
+    if (memchr(text, 0, n)) FAIL("нулевой байт в конфигурации");
     int in_peer = -1;                 /* -1 — секции ещё не было; -2 — [Interface] */
     int have_addr = 0;
     int line_no = 0;
@@ -620,6 +621,13 @@ int xs_conf_parse(const char *text, size_t n, enum xs_role role,
     return 0;
 }
 
+int xs_conf_parse(const char *text, size_t n, enum xs_role role,
+                  struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
+    int rc = parse_text(text, n, role, c, s, err, errn);
+    if (rc) xs_conf_wipe(s);
+    return rc;
+}
+
 int xs_conf_load(const char *path, enum xs_role role,
                  struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     /* lstat, а не stat: символьная ссылка отвергается до открытия. Нацеленная на
@@ -639,11 +647,17 @@ int xs_conf_load(const char *path, enum xs_role role,
 
     FILE *f = fopen(path, "r");
     if (!f) FAIL("%s: %s", path, strerror(errno));
-    static char buf[XS_CONF_MAX + 1];
-    size_t got = fread(buf, 1, XS_CONF_MAX, f);
+    char buf[XS_CONF_MAX + 1];
+    size_t got = fread(buf, 1, sizeof buf, f);
+    int bad = ferror(f);
     fclose(f);
-    buf[got] = '\0';
-    return xs_conf_parse(buf, got, role, c, s, err, errn);
+    if (bad) {
+        steer_wipe(buf, got);
+        FAIL("%s: ошибка чтения", path);
+    }
+    int rc = xs_conf_parse(buf, got, role, c, s, err, errn);
+    steer_wipe(buf, got);
+    return rc;
 }
 
 void xs_conf_json(FILE *out, const struct xs_conf *c) {
