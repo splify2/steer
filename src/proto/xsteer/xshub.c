@@ -1269,7 +1269,7 @@ static void hs_confirm(struct worker *w, struct sess *s, const struct obfs_seg *
      * что пир в неё больше не отправляет. */
     XSH_STORE(s->last_auth, xsh_ms_of(now));
     pthread_mutex_lock(&g_ctl);
-    g_last_stamp[s->peer] = peer_stamp;
+    if (peer_stamp > g_last_stamp[s->peer]) g_last_stamp[s->peer] = peer_stamp;
     g_peer_sess[s->peer][conn_id] = (int16_t)(s - g_sess);
     /* Пир поднялся заново: остальные его соединения могут вести в точку, которой больше нет, — и
      * трафик в них уезжает в никуда. Проверяем это пробой, а не догадкой. */
