@@ -173,12 +173,15 @@ struct qc {
     int       gso_ok;           /* отправка пачкой через UDP_SEGMENT ещё не отказывала */
     int       gro_batch;        /* число выделенных слотов по 64 КиБ */
     int       gro_on;           /* приём склеенных датаграмм (UDP_GRO) включён на сокете */
-    /* Прыжки по портам сервера (quic.h): диапазоны, интервал, текущий порт и момент последней
-     * смены. Сокет тогда не connect()-нут: адрес назначения выбирает каждая отправка. */
+    /* Прыжки по портам сервера (quic.h): диапазоны, интервал, текущий порт и срок смены.
+     * С hop_rebind цикл ждёт epfd, в нём текущий и предыдущий сокеты. Сокет тогда не connect()-нут: адрес назначения выбирает каждая отправка. */
     uint16_t  hop[QC_HOP_RANGES * 2];
-    unsigned  hop_n, hop_ms;
+    unsigned  hop_n, hop_ms, hop_max_ms;
     uint16_t  hop_port;
-    uint64_t  hop_at_ns;
+    uint64_t  hop_due;
+    int       hop_rebind, prev_fd;
+    uint32_t  sock_mark;
+    int       mark_required;
     /* pinSHA256 (quic.h): сверка листового сертификата вместо цепочки. why — причина закрытия,
      * которую колбэк ngtcp2 не может вернуть иначе, чем кодом. */
     int       pin_on;
@@ -630,6 +633,18 @@ static uint16_t hop_pick(const struct qc *q) {
     return q->hop[0];
 }
 
+static void hop_schedule(struct qc *q, uint64_t now) {
+    unsigned ms = q->hop_ms;
+    if (q->hop_max_ms > ms) {
+        uint32_t r;
+        fill_random((uint8_t *)&r, sizeof r);
+        ms += r % (q->hop_max_ms - ms + 1);
+    }
+    q->hop_due = ms ? now + ms * NGTCP2_MILLISECONDS : 0;
+}
+
+static void hop_rebind(struct qc *q, uint64_t now);
+
 static void raw_send(struct qc *q, const uint8_t *p, size_t n);
 
 /* Выход фильтра из нескольких датаграмм (tx_multi): каждая уходит в сокет как есть. */
@@ -654,13 +669,13 @@ static void send_udp(struct qc *q, const uint8_t *p, size_t n) {
 /* Куда слать. 0 — сокет connect()-нут, адрес не нужен; иначе длина адреса, сам адрес — в *to. */
 static socklen_t tx_dest(struct qc *q, struct sockaddr_storage *to) {
     if (q->hop_n) {
-        /* Смена порта — при отправке, а не по своему таймеру: молчащее соединение шлёт
-         * keepalive, и следующий пакет уйдёт уже на новый порт; отдельный таймер ради этого
-         * стоил бы ещё одного срока в qc_timeout_ms. Пачка уходит на один порт целиком. */
-        uint64_t now = now_ns();
-        if (!q->hop_port || (q->hop_ms && now - q->hop_at_ns >= (uint64_t)q->hop_ms * 1000000ull)) {
-            q->hop_port = hop_pick(q);
-            q->hop_at_ns = now;
+        /* Без смены сокета сохраняем прежний режим: прыжок перед отправкой. */
+        if (!q->hop_rebind && q->hop_due) {
+            uint64_t now = now_ns();
+            if (now >= q->hop_due) {
+                q->hop_port = hop_pick(q);
+                hop_schedule(q, now);
+            }
         }
         *to = q->remote;
         *sa_port(to) = htons(q->hop_port);
@@ -1109,6 +1124,7 @@ uint16_t qc_local_port(const struct qc *q) {
 int qc_timeout_ms(struct qc *q) {
     if (!q || q->closed || !q->conn) return -1;
     uint64_t exp = ngtcp2_conn_get_expiry(q->conn), now = now_ns();
+    if (q->hop_rebind && q->hop_due < exp) exp = q->hop_due;
     if (exp == UINT64_MAX) return -1;
     if (exp <= now) return 0;
     uint64_t ms = (exp - now + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS;
@@ -1118,7 +1134,9 @@ int qc_timeout_ms(struct qc *q) {
 int qc_on_timer(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
     if (!q->conn) return 0;         /* сервер стенда до первого пакета */
-    int rv = ngtcp2_conn_handle_expiry(q->conn, now_ns());
+    uint64_t now = now_ns();
+    if (q->hop_rebind && now >= q->hop_due) hop_rebind(q, now);
+    int rv = ngtcp2_conn_handle_expiry(q->conn, now);
     if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) { fail_close(q, rv); return QC_ECLOSED; }
     rv = flush(q);
@@ -1191,7 +1209,7 @@ static uint8_t *rx_slot(const struct qc *q, int i) {
     return q->rxbuf + (size_t)i * (q->gro_on ? 65536 : QC_RX_SLOT);
 }
 
-static int rx_recv(struct qc *q) {
+static int rx_recv(struct qc *q, int fd) {
     struct qc_rx *r = q->rx;
     int cnt = rx_batch(q);
     for (int i = 0; i < cnt; i++) {
@@ -1209,7 +1227,7 @@ static int rx_recv(struct qc *q) {
     }
     for (;;) {
         q->rx_calls++;
-        int got = recvmmsg(q->fd, r->mm, (unsigned)cnt, MSG_DONTWAIT, NULL);
+        int got = recvmmsg(fd, r->mm, (unsigned)cnt, MSG_DONTWAIT, NULL);
         if (got >= 0) return got;
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
@@ -1217,12 +1235,11 @@ static int rx_recv(struct qc *q) {
     }
 }
 
-int qc_on_readable(struct qc *q) {
-    if (q->closed) return QC_ECLOSED;
-    /* После 256 датаграмм дочитываем только уже принятую пачку. Пустые и обрезанные
+static int read_socket(struct qc *q, int fd, int budget) {
+    /* После исчерпания лимита дочитываем только уже принятую пачку. Пустые и обрезанные
      * тоже считаем, иначе непрерывный приём задержит таймеры и соседние сокеты. */
-    for (int budget = 256; budget > 0;) {
-        int cnt = rx_recv(q);
+    while (budget > 0) {
+        int cnt = rx_recv(q, fd);
         if (cnt == 0) break;
         if (cnt == -1) { /* ICMP «порт закрыт»: сервера нет */
             /* Причина — первой: fail_close закрыл бы соединение своим текстом («ERR_CLOSING»), и
@@ -1251,6 +1268,23 @@ int qc_on_readable(struct qc *q) {
         /* recvmmsg вернул меньше, чем просили, — сокет опустел: лишний вызов с EAGAIN не нужен. */
         if (cnt < rx_batch(q)) break;
     }
+    return 0;
+}
+
+int qc_on_readable(struct qc *q) {
+    if (q->closed) return QC_ECLOSED;
+    if (q->hop_rebind) {
+        /* Внешний цикл видит один дескриптор, даже если на старый порт
+         * ещё прилетают ответы. Буфер у сокетов общий, читаем по очереди. */
+        struct epoll_event events[2];
+        int n = epoll_wait(q->epfd, events, 2, 0);
+        if (n < 0 && errno != EINTR) {
+            closed(q, QC_CLOSE_ERROR, "ошибка ожидания сокетов QUIC");
+            return QC_ECLOSED;
+        }
+        for (int i = 0; i < n; i++)
+            if (read_socket(q, events[i].data.fd, 256 / n)) return QC_ECLOSED;
+    } else if (read_socket(q, q->fd, 256)) return QC_ECLOSED;
     int rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) { fail_close(q, rv); return QC_ECLOSED; }
     return q->closed ? QC_ECLOSED : 0;
@@ -1350,15 +1384,19 @@ static int addr_parse(const char *host, uint16_t port, struct sockaddr_storage *
     return -1;
 }
 
-/* Без UDP_GRO хватает 64 КиБ на всю пачку. С GRO можно пережить
- * отказ в выделении 1 МиБ, принимая по одной склейке за вызов. */
-static int sock_tune(struct qc *q) {
-    int fd = q->fd;
+static void sock_buffers(int fd) {
     /* Буферы побольше: пачка Brutal и приём на скорости в десятки мегабит. Потолок задаёт ядро
      * (rmem_max/wmem_max); отказ безвреден. */
     int sz = 1 << 20;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+}
+
+/* Без UDP_GRO хватает 64 КиБ на всю пачку. С GRO можно пережить
+ * отказ в выделении 1 МиБ, принимая по одной склейке за вызов. */
+static int sock_tune(struct qc *q) {
+    int fd = q->fd;
+    sock_buffers(fd);
     int one = 1;
     q->gro_on = setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one) == 0;
     if (q->gro_on && (q->rxbuf = malloc(QC_RXBUF_GRO))) {
@@ -1373,7 +1411,7 @@ static int sock_tune(struct qc *q) {
 static struct qc *qc_alloc(const struct qc_ops *ops, void *user) {
     struct qc *q = calloc(1, sizeof *q);
     if (!q) return NULL;
-    q->fd = q->epfd = -1;
+    q->fd = q->epfd = q->prev_fd = -1;
     q->ops = *ops;
     q->user = user;
     q->txbuf = malloc(QC_TXBUF);
@@ -1397,6 +1435,45 @@ void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx) {
     g_sock_prepare_ctx = ctx;
 }
 
+/* Подготовка хостом и метка via обязательны для каждого нового сокета. */
+static int client_socket(struct qc *q) {
+    int fd = socket(q->remote.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if ((g_sock_prepare && g_sock_prepare(g_sock_prepare_ctx, fd) != 0) ||
+        (steer_sock_mark(fd, q->sock_mark) != 0 && q->mark_required)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int hop_bind(struct qc *q, int fd) {
+    struct sockaddr_storage any = { .ss_family = q->remote.ss_family };
+    if (bind(fd, (struct sockaddr *)&any, q->remote_len) != 0) return -1;
+    if (!q->hop_rebind) return 0;
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+    return epoll_ctl(q->epfd, EPOLL_CTL_ADD, fd, &ev);
+}
+
+static void hop_rebind(struct qc *q, uint64_t now) {
+    /* Пока новый сокет не готов, оба старых остаются в работе. При отказе
+     * пропускаем один прыжок, не повторяем попытку на каждом пакете. */
+    hop_schedule(q, now);
+    int fd = client_socket(q);
+    if (fd < 0) return;
+    sock_buffers(fd);
+    int one = 1;
+    if ((q->gro_on && setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one)) || hop_bind(q, fd)) {
+        close(fd);
+        return;
+    }
+    if (q->prev_fd >= 0) close(q->prev_fd);
+    q->prev_fd = q->fd;
+    q->fd = fd;
+    q->hop_port = hop_pick(q);
+    /* Путь ngtcp2 не меняется: rx_dgram подставляет ту же пару адресов. */
+}
+
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out) {
     if (!cfg || !ops || !out || !cfg->host || !cfg->port || !cfg->alpn) return QC_EINVAL;
     *out = NULL;
@@ -1416,21 +1493,22 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
         rc = QC_EINVAL;
         goto fail;
     }
-    q->fd = socket(q->remote.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    q->sock_mark = cfg->sock_mark;
+    q->mark_required = cfg->mark_required;
+    q->fd = client_socket(q);
     if (q->fd < 0) goto fail;
-    if (g_sock_prepare && g_sock_prepare(g_sock_prepare_ctx, q->fd) != 0) goto fail;   /* rc = QC_ESOCK */
     if (sock_tune(q)) { rc = QC_ENOMEM; goto fail; }
-    if (steer_sock_mark(q->fd, cfg->sock_mark) != 0 && cfg->mark_required) {
-        rc = QC_ESOCK;
-        goto fail;
-    }
     if (cfg->filter) q->filter = *cfg->filter;
     if (q->filter.tx && !(q->obuf = malloc(QC_OBUF))) { rc = QC_ENOMEM; goto fail; }
     if (q->filter.rx && !(q->fbuf = malloc(QC_FILTER_RX_MAX))) { rc = QC_ENOMEM; goto fail; }
     q->flow_manual = cfg->flow_manual;
     if (cfg->pin_sha256) { memcpy(q->pin, cfg->pin_sha256, 32); q->pin_on = 1; }
     if (cfg->hop_n) {
-        if (cfg->hop_n > QC_HOP_RANGES) { rc = QC_EINVAL; goto fail; }
+        if (cfg->hop_n > QC_HOP_RANGES ||
+            (cfg->hop_max_ms && (!cfg->hop_ms || cfg->hop_max_ms < cfg->hop_ms))) {
+            rc = QC_EINVAL;
+            goto fail;
+        }
         for (unsigned i = 0; i < cfg->hop_n; i++) {
             if (cfg->hop[2 * i] > cfg->hop[2 * i + 1] || !cfg->hop[2 * i]) { rc = QC_EINVAL; goto fail; }
             q->hop[2 * i] = cfg->hop[2 * i];
@@ -1438,16 +1516,16 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
         }
         q->hop_n = cfg->hop_n;
         q->hop_ms = cfg->hop_ms;
-    }
-    if (q->hop_n) {
+        q->hop_max_ms = cfg->hop_max_ms;
+        q->hop_rebind = cfg->hop_rebind && cfg->hop_ms;
+        if (q->hop_rebind && (q->epfd = epoll_create1(EPOLL_CLOEXEC)) < 0) goto fail;
+        q->hop_port = hop_pick(q);
+        hop_schedule(q, now_ns());
         /* Без connect(): адрес назначения меняется с каждым прыжком. Локальный адрес для пути
          * ngtcp2 берём из связанного сокета — bind на любой порт, семейство по серверу. Платим
          * ICMP-ошибками connect() (мёртвый порт виден только по истечению рукопожатия) — у
          * прыжков «мёртвый порт» и так обычное дело, не всякий порт диапазона открыт. */
-        struct sockaddr_storage any;
-        memset(&any, 0, sizeof any);
-        any.ss_family = q->remote.ss_family;
-        if (bind(q->fd, (struct sockaddr *)&any, q->remote_len) != 0) goto fail;
+        if (hop_bind(q, q->fd) != 0) goto fail;
     } else {
         /* connect() выбирает локальный адрес и включает ICMP-ошибки (ECONNREFUSED), которых у
          * несвязанного сокета нет: без них мёртвый порт виден только по истечению рукопожатия. */
@@ -1553,7 +1631,7 @@ fail:
 
 int qc_handshake_done(const struct qc *q) { return q && q->hs_done; }
 int qc_early_ready(const struct qc *q) { return q && q->early_ok && !q->hs_done && !q->closed; }
-int qc_fd(const struct qc *q) { return q->fd; }
+int qc_fd(const struct qc *q) { return q->hop_rebind ? q->epfd : q->fd; }
 
 static int stream_open(struct qc *q, int64_t *sid, int uni) {
     if (!q || q->closed) return QC_ECLOSED;
@@ -1696,6 +1774,7 @@ void qc_free(struct qc *q) {
     }
     if (q->epfd >= 0) close(q->epfd);
     if (q->fd >= 0) close(q->fd);
+    if (q->prev_fd >= 0) close(q->prev_fd);
     free(q->txbuf);
     free(q->rxbuf);
     free(q->obuf);

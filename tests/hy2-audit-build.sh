@@ -34,6 +34,6 @@ for test in hy2respmatch hy2finmatch; do
 done
 # shellcheck disable=SC2086
 $CC $FLAGS $NGFLAGS $WFLAGS @"$OUT/includes.rsp" -Itests -DQC_WITH_SERVER -DQC_FAULT_TEST \
-    -Wl,--wrap=epoll_ctl,--wrap=epoll_wait,--wrap=recvmmsg,--wrap=fopen,--wrap=ngtcp2_conn_writev_datagram_versioned,--wrap=calloc,--wrap=malloc,--wrap=ngtcp2_conn_client_new_versioned,--wrap=sendmsg \
+    -Wl,--wrap=epoll_ctl,--wrap=epoll_wait,--wrap=recvmmsg,--wrap=fopen,--wrap=ngtcp2_conn_writev_datagram_versioned,--wrap=calloc,--wrap=malloc,--wrap=ngtcp2_conn_client_new_versioned,--wrap=sendmsg,--wrap=getrandom,--wrap=clock_gettime \
     tests/qcloop.c src/proto/quic/quic.c src/proto/quic/qcssl.c "$NGLIB" "$WLIB" -lpthread -lm -o "$OUT/qcloop"
 "$OUT/qcloop"

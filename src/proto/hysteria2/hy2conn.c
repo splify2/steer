@@ -411,12 +411,8 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     if (n->hop_n) {
         c->hop_n = n->hop_n;
         c->hop_ms = n->hop_s * 1000u;
-        if (n->hop_max_s > n->hop_s) {
-            /* В net1 интервал один на соединение. Рабочие выбирают его независимо. */
-            uint32_t r;
-            if (getrandom(&r, sizeof r, 0) == sizeof r)
-                c->hop_ms += r % ((n->hop_max_s - n->hop_s) * 1000u + 1);
-        }
+        c->hop_max_ms = n->hop_max_s * 1000u;
+        c->hop_rebind = 1;
         memcpy(c->hop, n->hop, sizeof c->hop);
     }
     return 0;

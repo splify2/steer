@@ -166,7 +166,9 @@ static void test_options(void) {
     check("простой узла", 18000, opened.idle_ms);
     check("период PING", 2500, opened.keepalive_ms);
     check("диапазон портов", 8450, opened.hop[1]);
-    check("интервал в пределах диапазона", 1, opened.hop_ms >= 5000 && opened.hop_ms <= 8000);
+    check("нижняя граница интервала", 5000, opened.hop_ms);
+    check("верхняя граница интервала", 8000, opened.hop_max_ms);
+    check("смена локального порта вместе с удалённым", 1, opened.hop_rebind);
     hy2c_loop_stop();
     node.init_conn = 32768;
     node.max_conn = 20u << 20;
