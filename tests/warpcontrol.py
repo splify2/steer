@@ -58,6 +58,14 @@ def call(cmd, *args, context=ctx, code=0, body=None, fds=(), error=None, env=Non
     return j
 
 
+points = [dict(verdict="eligible", colo="DME", fallback="ru_colo_fallback", token="SECRET"),
+          dict(verdict="eligible", colo="HEL")]
+job = dict(state="succeeded", scan=dict(points=points))
+cli = json.loads(sp.check_output([binary, "scan-cli"], env=dict(os.environ, TEST_JOB=json.dumps(job)), timeout=3))
+assert cli["points"][0].get("fallback") == "ru_colo_fallback", cli
+assert "fallback" not in cli["points"][1] and "SECRET" not in str(cli)
+
+
 def check_busy_state():
     def member(state):
         return state["members"][0]

@@ -1203,7 +1203,7 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
 .PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbclient.c src/proto/warp/wbclient.h src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 $(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
