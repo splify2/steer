@@ -437,6 +437,8 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
     struct xh_opts opts = {0};
     xh_collect(&opts, extra);
     if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
+    if (xh_is_value(&opts, "noGRPCHeader", "true") && !n->headers[0])
+        strcpy(n->headers, SL_XH_NO_GRPC);
     char v[32];
     if (xh_value(&opts, "xPaddingBytes", v, sizeof v) > 0) sl_pad_range(n, v);
     if (xh_value(&opts, "scMaxEachPostBytes", v, sizeof v) > 0) sl_post_range(n, v);

@@ -298,3 +298,19 @@ int tr_upgrade_target_ed(const char *path, int ws, char *out, size_t cap, const 
     out[o.n] = '\0';
     return 0;
 }
+
+int tr_xhttp_path(const char *path, int slash, char *out, size_t cap) {
+    struct sb b = { out, 0, cap, 0 };
+    if (!path) path = "";
+    size_t n = strcspn(path, "?");
+    if (!n || path[0] != '/') put_c(&b, '/');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (esc_path(c)) put_pct(&b, c);
+        else put_c(&b, (char)c);
+    }
+    if (slash && n && path[n - 1] != '/') put_c(&b, '/');
+    if (b.over) return -1;
+    out[b.n] = 0;
+    return 0;
+}

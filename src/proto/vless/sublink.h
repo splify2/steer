@@ -99,6 +99,9 @@ void sl_post_range(struct vless_node *n, const char *v);
 int sl_xh_setting_bad(const char *key, const char *val);
 /* Для xhttp поле headers несёт проверенные настройки пакетной выгрузки. Строковая форма
  * сохраняет размер vless_node и ABI tr_node. Для ws/httpupgrade headers по-прежнему HTTP. */
+/* Как и у двух профилей packet-up, признак хранится в поле headers.
+ * Структуры на границе с net1 остаются прежними. */
+#define SL_XH_NO_GRPC "#xhttp-no-grpc1\n"
 #define SL_XH_QUERY_PREFIX "#xhttp-query1 "
 #define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
 enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };

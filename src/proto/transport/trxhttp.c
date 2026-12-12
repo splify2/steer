@@ -19,6 +19,7 @@
 
 #include "transport.h"
 #include "sublink.h"
+#include "trpath.h"
 
 /* Пакет, переданный заголовками, ограничен до кодирования base64. Даже с набивкой
  * и псевдозаголовками он помещается в один HEADERS меньше начального предела 16 КиБ. */
@@ -36,17 +37,15 @@ static const struct xh_header_state *header_state(const struct xh_state *x) {
     return (const void *)x->node_mem;
 }
 
-/* Путь xhttp: с ведущим и завершающим слэшем.
- *
- * Завершающий слэш — не косметика. Сервер вычисляет идентификатор сессии как остаток
- * пути после своего, и режим stream-one опознаётся именно по ПУСТОМУ остатку. Путь без
- * завершающего слэша даёт непустой остаток, сервер уходит в режим packet-up и отвечает
- * 400 — а выглядит это как «узел не работает». */
-static void xhttp_path(const struct tr_node *n, char *out, size_t cap) {
-    const char *p = n->path && n->path[0] ? n->path : "/";
-    size_t len = strlen(p);
-    snprintf(out, cap, "%s%s%s", p[0] == '/' ? "" : "/", p,
-             len && p[len - 1] == '/' ? "" : "/");
+/* В Xray путь и RawQuery хранятся отдельно. Сессия и номер POST
+ * дописываются к пути, параметры запроса следуют за ними. */
+static const char *xhttp_query(const struct tr_node *n) {
+    const char *q = n->path ? strchr(n->path, '?') : NULL;
+    return q && q[1] ? q : "";
+}
+
+static const char *stream_type(const struct tr_node *n) {
+    return n->headers && !strcmp(n->headers, SL_XH_NO_GRPC) ? NULL : "application/grpc";
 }
 
 /* Режим xhttp узла. Пусто и «auto» решаются как у клиента Xray (splithttp/dialer.go): stream-one
@@ -229,12 +228,13 @@ static int body_request(struct xh_state *x, struct h2 *h, const struct h2_io *io
         else n = snprintf(path, sizeof path, "%s?%s=%lld&%s=%s", x->up_path, opts->seq, seq, opts->padding, pad);
     } else {
         char base[320];
-        xhttp_path(&x->node, base, sizeof base);
+        if (tr_xhttp_path(x->node.path, 1, base, sizeof base)) return H2_ETOOBIG;
         if (xhttp_referer(ref, sizeof ref, x->authority, base, x->pad_from, x->pad_to, x->pad_set))
             return H2_ETOOBIG;
         referer = ref;
-        if (seq < 0) n = snprintf(path, sizeof path, "%s", x->up_path);
-        else n = snprintf(path, sizeof path, "%s/%lld", x->up_path, seq);
+        const char *query = xhttp_query(&x->node);
+        if (seq < 0) n = snprintf(path, sizeof path, "%s%s", x->up_path, query);
+        else n = snprintf(path, sizeof path, "%s/%lld%s", x->up_path, seq, query);
     }
     if (n < 0 || (size_t)n >= sizeof path) return H2_ETOOBIG;
     snprintf(size, sizeof size, "%zu", length);
@@ -387,15 +387,18 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
         if (!rc) u->started = 1;
         return rc;
     }
-    const char *path = x->up_path;
+    char path[512], base[320];
+    int k = snprintf(path, sizeof path, "%s%s", x->up_path, xhttp_query(&x->node));
+    if (k < 0 || (size_t)k >= sizeof path || tr_xhttp_path(x->node.path, 1, base, sizeof base))
+        return H2_ETOOBIG;
     static __thread char ref[1400];
-    if (xhttp_referer(ref, sizeof(ref), x->authority, path, x->pad_from, x->pad_to, x->pad_set))
+    if (xhttp_referer(ref, sizeof(ref), x->authority, base, x->pad_from, x->pad_to, x->pad_set))
         return H2_ETOOBIG;
 
     /* Content-Type: application/grpc только у запроса stream-up. Xray ставит его на запросы потока
      * (stream-up, stream-one), на куски packet-up — никогда; сервер его не проверяет, но кусок с
      * ним не похож на кусок Xray. */
-    const char *ctype = "application/grpc";
+    const char *ctype = stream_type(&x->node);
     if (!u->started) {
         int rc = h2_start_ex(&u->h2, &io, x->authority, path, ctype, ref, H2_POST, 0, 1);
         if (rc) return rc;
@@ -458,12 +461,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     if (layout < 0 || (layout && (x->mode != XH_PACKET_UP || n->pad_to > 1000 ||
                                            n->pad_from > n->pad_to)))
         return H2_EPROTO;
-    if (with_headers) {
-        const char *base = n->path[0] ? n->path : "/";
-        snprintf(path, sizeof(path), "%s%s", base[0] == '/' ? "" : "/", base);
-    } else {
-        xhttp_path(n, path, sizeof(path));
-    }
+    if (tr_xhttp_path(n->path, !with_headers, path, sizeof path)) return H2_ETOOBIG;
     memcpy(x->authority, authority, authority_n + 1);
     x->pad_from = n->pad_from;
     x->pad_to = n->pad_to;
@@ -490,7 +488,10 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
         /* Content-Type: application/grpc и здесь — так делает Xray (FillStreamRequest ставит
          * его на любой запрос С ТЕЛОМ), и посредники по нему не пытаются буферизовать поток.
          * Всё остальное в заголовках — облик БРАУЗЕРА, а не gRPC: см. put_headers в h2.c. */
-        return h2_start_ex(&t->h2, &io, authority, path, "application/grpc", ref,
+        char target[512];
+        int k = snprintf(target, sizeof target, "%s%s", path, xhttp_query(n));
+        if (k < 0 || (size_t)k >= sizeof target) return H2_ETOOBIG;
+        return h2_start_ex(&t->h2, &io, authority, target, stream_type(n), ref,
                            H2_POST, 0, 1);
     }
 
@@ -499,7 +500,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
 
     if (with_headers) {
-        if (snprintf(x->up_path, sizeof(x->up_path), "%s", path) >= (int)sizeof(x->up_path))
+        if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, xhttp_query(n)) >= (int)sizeof(x->up_path))
             return H2_ETOOBIG;
         int rc = header_packet(x, &t->h2, &io, 0, NULL, 0);
         return rc ? rc : up_open(t, n, timeout_s);

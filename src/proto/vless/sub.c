@@ -1079,6 +1079,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
  * произвольный YAML-текст (кавычки, escape и т.п.) в синтетический JSON. */
 static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
     static const struct { const char *yaml, *json; } keys[] = {
+        {"no-grpc-header", "noGRPCHeader"},
         {"x-padding-obfs-mode", "xPaddingObfsMode"}, {"x-padding-method", "xPaddingMethod"},
         {"x-padding-placement", "xPaddingPlacement"}, {"x-padding-key", "xPaddingKey"},
         {"x-padding-header", "xPaddingHeader"}, {"seq-placement", "seqPlacement"}, {"seq-key", "seqKey"},

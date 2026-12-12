@@ -42,7 +42,7 @@ def headers(payload):
     return fields
 
 
-def requests(opts):
+def requests(opts, host='node.example', stream=0, source=None):
     config = '''proxies:
   - name: issue43
     server: node.example
@@ -53,6 +53,8 @@ def requests(opts):
     tls: true
     xhttp-opts:
 ''' + ''.join('      ' + line + '\n' for line in opts.strip().splitlines())
+    if source is not None:
+        config = source
     cmd = [sys.argv[1], '--wire']
     if 'sc-max-each-post-bytes' in opts:
         cmd.append('check-post-range')
@@ -75,8 +77,11 @@ def requests(opts):
             assert sid == r[0] and not r[3]
             r[2] += payload
             r[3] = flags & 1
+    if stream:
+        assert len(result) == stream and result[-1][2] == b'\0\xfb\xff\0'
+        return result
     assert [r[0] for r in result] == [1, 1, 3]
-    assert all(r[3] and r[1][':scheme'] == 'https' and r[1][':authority'] == 'node.example' for r in result)
+    assert all(r[3] and r[1][':scheme'] == 'https' and r[1][':authority'] == host for r in result)
     return result
 
 
@@ -129,3 +134,18 @@ for i, (_, h, body, _) in enumerate(requests(opts)):
     assert h.get('x-data-0') == [None, 'APv_', 'AA'][i] and not body
     assert not {'referer', 'content-length', 'content-type'} & h.keys()
 print('xhttp-wire: GET и два пакета для каждого профиля совпали')
+
+# У Xray параметры запроса следуют за идентификатором сессии и номером POST.
+for i, (_, h, _, _) in enumerate(requests('path: "/a b?key=1"\nhost: front.example\nx-padding-bytes: 4', 'front.example')):
+    assert h[':path'] == '/a%20b/' + session + ['', '/0', '/1'][i] + '?key=1', h
+    assert h['referer'] == 'https://front.example/a%20b/?x_padding=XXXX'
+for count, mode in enumerate(('stream-one', 'stream-up'), 1):
+    for flag in ('true', 'false'):
+        fields = f'mode: {mode}\npath: "/lab?k=1"\nno-grpc-header: {flag}\nx-padding-bytes: 4'
+        for _, h, _, _ in requests(fields, stream=count):
+            assert h[':path'] == '/lab/' + (session if count == 2 else '') + '?k=1', h
+            assert h['referer'] == 'https://node.example/lab/?x_padding=XXXX', h
+            assert ('content-type' in h) == (flag == 'false' and h[':method'] == 'POST'), h
+link = 'vless://u@h:443?type=xhttp&mode=stream-one&extra=%7B%22noGRPCHeader%22%3A+true%7D'
+assert 'content-type' not in requests('', stream=1, source=link)[0][1]
+print('xhttp-wire: параметры пути и noGRPCHeader совпали')
