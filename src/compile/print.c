@@ -33,23 +33,15 @@ static size_t emit_elements(FILE *f, const char *path, size_t already, int fam) 
         fprintf(stderr, LOG_W "%s: список исчез во время сборки набора правил\n", path);
         return 0;
     }
-    /* 512, а не 128: строка длиннее просто обрезалась бы посередине, и в набор уехал бы
-     * обломок адреса — то есть тихо не тот адрес. */
     char line[512];
     size_t n = already;
-    while (fgets(line, sizeof(line), in)) {
-        char *nl = strpbrk(line, "\r\n");
-        if (nl) *nl = '\0';
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p || *p == '#' || *p == ';') continue;
-        /* Не-адреса пропускаем молча: про них уже сказал check_address_lists, а nft на
-         * них отвергает ВЕСЬ набор, а не одну строку. */
-        if (spec_line_family(p) != fam) continue;
+    int rc;
+    while ((rc = spec_text_line(in, line, sizeof(line)))) {
+        if (rc < 0 || !*line || *line == '#' || *line == ';' || spec_line_family(line) != fam) continue;
         /* fputs, а не fprintf: на списке в сотни тысяч элементов разбор
          * форматной строки на каждый — это заметная доля времени apply. */
         if (n) fputs(", ", f);
-        fputs(p, f);
+        fputs(line, f);
         n++;
     }
     fclose(in);
@@ -301,14 +293,11 @@ static void emit_mixed(FILE *f, const struct ir_mixed *mix, const struct ir_seed
         }
         int l4 = mx_l4(&m, s->l4);
         char line[512];
-        while (fgets(line, sizeof(line), in)) {
-            char *nl = strpbrk(line, "\r\n");
-            if (nl) *nl = '\0';
-            char *p = line;
-            while (*p == ' ' || *p == '\t') p++;
-            if (!*p || *p == '#' || *p == ';' || spec_line_family(p) != 4) continue;
+        int rc;
+        while ((rc = spec_text_line(in, line, sizeof(line)))) {
+            if (rc < 0 || !*line || *line == '#' || *line == ';' || spec_line_family(line) != 4) continue;
             uint32_t lo, hi;
-            if (line_range(p, &lo, &hi) && mx_add(&m, lo, hi, l4) != 0) break;
+            if (line_range(line, &lo, &hi) && mx_add(&m, lo, hi, l4) != 0) break;
         }
         fclose(in);
     }
@@ -548,14 +537,11 @@ static void emit_mixed6(FILE *f, const struct ir_mixed *mix, const struct ir_see
         }
         int l4 = mx_l4(&m.lm, s->l4);
         char line[512];
-        while (fgets(line, sizeof(line), in)) {
-            char *nl = strpbrk(line, "\r\n");
-            if (nl) *nl = '\0';
-            char *p = line;
-            while (*p == ' ' || *p == '\t') p++;
-            if (!*p || *p == '#' || *p == ';' || spec_line_family(p) != 6) continue;
+        int rc;
+        while ((rc = spec_text_line(in, line, sizeof(line)))) {
+            if (rc < 0 || !*line || *line == '#' || *line == ';' || spec_line_family(line) != 6) continue;
             struct a128 lo, hi;
-            if (line_range6(p, &lo, &hi) && mx6_add(&m, lo, hi, l4) != 0) break;
+            if (line_range6(line, &lo, &hi) && mx6_add(&m, lo, hi, l4) != 0) break;
         }
         fclose(in);
     }

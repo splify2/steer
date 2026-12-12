@@ -32,7 +32,7 @@ struct groups;
 int torrent_used(const struct groups *gr, int pol);
 /* Наборы памяти и цепочки распознавания тех политик, что есть у каналов gr. Ставится ДО цепочки
  * разметки: правило с переходом в цепочку, объявленную ниже по тексту, nft -f не примет. */
-void torrent_emit(struct nft_table *t, const struct groups *gr);
+void torrent_emit(struct nft_table *t, const struct groups *gr, unsigned mask);
 /* Поле status `torrent` (только если у каналов есть политика): счётчики отвергнутого и пущенного
  * напрямую из ядра и число запомненных записей. */
 void torrent_status_print(FILE *out, const struct groups *gr);

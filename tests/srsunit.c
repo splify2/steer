@@ -18,6 +18,7 @@
  *
  * Модули линкуются (Makefile: MODEL_KINDS), запускается из корня репозитория. */
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -99,6 +100,7 @@ static int walk(const char *path, unsigned want, const uint8_t *sel, struct coll
     memset(c, 0, sizeof(*c));
     if (srs_open(path, &s, &e) != 0) { printf("  (%s)\n", e.msg); return -1; }
     int rc = srs_walk(s, want, sel, collect, c, &e);
+    srs_release(s);
     if (rc) printf("  (%s)\n", e.msg);
     return rc;
 }
@@ -164,8 +166,18 @@ static void t_publisher(void) {
         free(m.p);
         snprintf(what, sizeof(what), "%s: ничего не снято", names[i]);
         check(what, 1, srs_skipped(s) == NULL);
+        srs_release(s);
         coll_free(&c);
     }
+}
+
+/* Номер inode уникален только в пределах одного устройства. */
+static int other_dev;
+int __real_fstat(int fd, struct stat *st);
+int __wrap_fstat(int fd, struct stat *st) {
+    int rc = __real_fstat(fd, st);
+    if (!rc && other_dev) st->st_dev ^= 1;
+    return rc;
 }
 
 static void t_discord_clauses(void) {
@@ -185,6 +197,14 @@ static void t_discord_clauses(void) {
     l4_to_text(&c2->l4, t, sizeof(t));
     check_str("у клаузы 2 — udp 19000-20000", "udp/19000-20000", t);
     check("и один префикс", 1, (long)c2->n_v4);
+    struct coll changed = {0};
+    other_dev = 1;
+    int rc = srs_walk(s, SRS_EL_CIDR, NULL, collect, &changed, &e);
+    other_dev = 0;
+    check("тот же inode на другом устройстве — отказ до первого элемента", 1,
+          rc == -1 && strstr(e.msg, "файл изменился") && !changed.n4);
+    coll_free(&changed);
+    srs_release(s);
     /* Выбор клауз: только клауза 2. */
     uint8_t sel[1] = { 1u << 2 };
     struct coll c;
@@ -290,6 +310,7 @@ static void t_logic(void) {
     check("… с двумя назначениями", 1, strstr(sk, "двумя назначениями") != NULL);
     check("… с правилом без назначения", 1, strstr(sk, "без назначения") != NULL);
     check("… и их число", 1, strstr(sk, "снято правил: 4") != NULL);
+    srs_release(s);
     struct coll c;
     walk(FIX "logic.srs", SRS_EL_DOMAIN | SRS_EL_CIDR, NULL, &c);
     check_str("исключение-имя отдано с пометкой excl", "=y.x.example\n", S(&c.xdom));
@@ -329,6 +350,7 @@ static void t_v6(void) {
     const struct srs_clause *c = srs_clause(s, 0);
     check("IPv6: флаги v4 и v6", SRS_F_V4 | SRS_F_V6, c ? (long)(c->flags & (SRS_F_V4 | SRS_F_V6)) : -1);
     check("IPv6: префиксов v6 два", 2, c ? (long)c->n_v6 : -1);
+    srs_release(s);
     struct coll k;
     walk(FIX "v6.srs", SRS_EL_CIDR, NULL, &k);
     check("отданы с семейством 6", 2, (long)k.n6);
@@ -342,6 +364,22 @@ static int write_file(const char *path, const void *b, size_t n) {
     fwrite(b, 1, n, f);
     fclose(f);
     return 0;
+}
+
+/* Отказ при копировании имени из дерева в клаузу, после успешного чтения файла. */
+static int fail_pkg;
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *s) {
+    if (fail_pkg && !strcmp(s, "org.telegram.messenger")) return NULL;
+    return __real_strdup(s);
+}
+
+static int pkg_oom(void *arg) {
+    (void)arg;
+    const struct srs_set *s;
+    struct err e = {0};
+    fail_pkg = 1;
+    return srs_open(FIX "logic.srs", &s, &e) == -1 && e.msg[0] ? 0 : -1;
 }
 
 static void t_broken(void) {
@@ -393,6 +431,18 @@ static void t_broken(void) {
     memset(&e, 0, sizeof(e));
     check("тело — мусор: отказ", -1, srs_open(p, &s, &e));
 
+    /* package_name «a» и единственное, неподдерживаемое назначение
+     * adguard_domain «?». После его снятия клауза НЕ становится «всё». */
+    static const unsigned char odd[] = {
+        83, 82, 83, 3, 120, 156, 99, 100, 224, 101, 100, 76, 20, 96, 96, 100, 128, 0, 38, 24, 131, 141, 209, 254, 63, 3, 0, 15, 242, 1, 203
+    };
+    snprintf(p, sizeof(p), "%s/odd.srs", dir);
+    write_file(p, (const char *)odd, sizeof(odd));
+    check("снятое назначение не расширяет правило до всего трафика приложения", 1,
+          !srs_open(p, &s, &e) && !srs_clause_n(s) && srs_skipped(s));
+    srs_release(s);
+    s = NULL;
+
     snprintf(p, sizeof(p), "%s/none.srs", dir);
     memset(&e, 0, sizeof(e));
     check("нет файла — отказ", -1, srs_open(p, &s, &e));
@@ -416,10 +466,13 @@ static void t_broken(void) {
     memset(&e, 0, sizeof(e));
     check("файл сменился между проходами — отказ", 1,
           s && srs_walk(s, SRS_EL_DOMAIN, NULL, collect, &c, &e) != 0 && strstr(e.msg, "изменился"));
+    srs_release(s);
     coll_free(&c);
     srs_cache_drop();
     free(v);
     free(good);
+    check("не хватило памяти на имя приложения — отказ без падения", 1,
+          memcap_run(pkg_oom, NULL, 32, 5) >= 0);
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
     if (system(cmd) != 0) printf("  (не убран %s)\n", dir);
@@ -463,6 +516,9 @@ static void t_union_many(void) {
 
 /* Клауза набора с источниками, пакетами и исключениями сверх прежних 64/16/64: правило не
  * снимается, всё доезжает до клаузы. Набор собирает mksrs.py (python3 есть у всех стендов). */
+static int plan_many(void *arg);
+static void t_packages(const char *path, const char *file);
+
 static void t_limits(void) {
     char dir[] = "/tmp/srsunit.XXXXXX";
     if (!mkdtemp(dir)) return;
@@ -502,6 +558,17 @@ static void t_limits(void) {
     check("имя пакета в 200 знаков (было до 127)", 1, lp != NULL);
     check("ничего не снято", 1, srs_skipped(s) == NULL || !srs_skipped(s)[0]);
     srs_release(s);
+
+    t_packages(sp, js);
+    f = fopen(js, "w");
+    if (!f) exit(2);
+    fputc('[', f);
+    for (int i = 1; i <= 1500; i++)
+        fprintf(f, "%s{\"ip_cidr\":[\"192.0.2.0/24\"],\"port\":[%d]}", i == 1 ? "" : ",", i);
+    fputc(']', f);
+    fclose(f);
+    check("1500 сужений без составных наборов укладываются в 32 МиБ", 1,
+          !system(cmd) && memcap_run(plan_many, sp, 32, 10) >= 0);
     char rm[400];
     snprintf(rm, sizeof(rm), "rm -rf %s", dir);
     if (system(rm)) { }
@@ -608,6 +675,10 @@ static void t_l4(void) {
     struct l4match back;
     check("текст сужения читается обратно", 0, l4_from_text(t, strlen(t), &back));
     check("… в то же самое", 1, l4match_same(&back, &u2));
+    const char *bad[] = { "udp/18446744073709551617", "tcp/3-18446744073709551621",
+                          "udp+80", "tcp/80/443" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        check(bad[i], -1, l4_from_text(bad[i], strlen(bad[i]), &back));
     check("испорченный текст — отказ", -1, l4_from_text("udp/9-1", 7, &back));
 }
 
@@ -632,6 +703,52 @@ static struct spec_rule *chan(const char *srs, const char *l4) {
     l->srs_n = 1;
     if (l4) l4_from_text(l4, strlen(l4), &l->l4);
     return c;
+}
+
+static const char *packages;
+static int reads;
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+    if (packages && !strcmp(packages, path)) reads++;
+    return __real_fopen(path, mode);
+}
+
+static void t_packages(const char *path, const char *file) {
+    FILE *f = fopen(file, "w");
+    if (!f) exit(2);
+    for (int i = 29; i >= 0; i--) fprintf(f, "com.example.app%d %d 0\n", i, 10020 - i / 2);
+    fputs("com.example.app0 11000 0\n", f);
+    fclose(f);
+    packages = file;
+    setenv("STEER_PACKAGES_LIST", file, 1);
+    struct spec_rule *r = chan(path, NULL);
+    char from[][64] = {"uid:10006-11000"};
+    g_sp.lan.from = from;
+    g_sp.lan.from_n = 1;
+    struct err e = {0};
+    struct srs_plan pl;
+    check("приложения в двух клаузах", 0, srs_plan_rule(&g_sp, r, 1, &pl, &e));
+    check("одно чтение packages.list на правило", 1, reads);
+    int ok = 0;
+    for (size_t i = 0; i < pl.n; i++)
+        if (pl.p[i].uid_n == 15 && !strcmp(pl.p[i].uid[0], "uid:10020") &&
+            !strcmp(pl.p[i].uid[14], "uid:10006")) ok++;
+    check("общие UID без дублей, в порядке набора", 1, ok);
+    srs_plan_free(&pl);
+    spec_release(&g_sp);
+    packages = NULL;
+    unsetenv("STEER_PACKAGES_LIST");
+}
+
+/* У каждой части одно сужение. Таблица из 1500 сужений на каждую здесь не поместится. */
+static int plan_many(void *arg) {
+    struct srs_plan pl;
+    struct err e = {0};
+    struct spec_rule *c = chan(arg, NULL);
+    if (srs_plan_rule(&g_sp, c, 0, &pl, &e)) return -1;
+    int ok = pl.n == 1500 && !pl.p[0].sel[0].eff;
+    srs_plan_free(&pl);
+    return ok ? 0 : -1;
 }
 
 static void t_plan(void) {
@@ -704,5 +821,7 @@ int main(void) {
     t_limits();
     t_tree_budget();
     t_plan();
+    spec_release(&g_sp);
+    srs_cache_drop();
     return unit_done("srsunit");
 }

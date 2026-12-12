@@ -192,8 +192,10 @@ static void l4seen_add(void *ctx, const struct l4match *m) {
     c->v[c->n++] = *m;
 }
 
-static int l4_disc(const struct spec *sp, const struct l4match *m) {
-    if (l4match_empty(m)) return 0;
+/* Прямой поиск — номер по сужению. Обратный нужен только для проверки
+ * совпадения с именем парного набора: получить само сужение по номеру. */
+static int l4_lookup(const struct spec *sp, const struct l4match *m, int num, struct l4match *out) {
+    if (!out && l4match_empty(m)) return 0;
     int idx = 0;
     for (size_t i = 0; i < sp->rule_n; i++) {
         const struct l4match *c = rule_l4(sp, i);
@@ -203,7 +205,10 @@ static int l4_disc(const struct spec *sp, const struct l4match *m) {
             seen = l4match_same(rule_l4(sp, k), c);
         if (seen) continue;                 /* посчитан при первом появлении */
         idx++;
-        if (l4match_same(c, m)) return idx;
+        if (out ? idx == num : l4match_same(c, m)) {
+            if (out) *out = *c;
+            return idx;
+        }
     }
     /* Сужение не из канала — значит из набора .srs (у клаузы набора своё сужение, см.
      * src/model/srsplan.c). Такие нумеруются ПОСЛЕ сужений каналов, в порядке каналов, файлов и
@@ -211,16 +216,31 @@ static int l4_disc(const struct spec *sp, const struct l4match *m) {
      * наборов у прежних каналов — а от них зависит перенос счётчиков — остаются прежними. */
     struct l4seen c = { sp, NULL, 0, 0 };
     for (size_t i = 0; i < sp->rule_n; i++) {
+        if (sp->rule[i].disabled) continue;
         const struct spec_list *l = rule_list(sp, &sp->rule[i]);
         if (l->srs_n) srs_list_l4_each(l, l4seen_add, &c);
     }
-    for (size_t k = 0; k < c.n; k++)
-        if (l4match_same(&c.v[k], m)) { free(c.v); return idx + 1 + (int)k; }
+    for (size_t k = 0; k < c.n; k++) {
+        int id = idx + 1 + (int)k;
+        if (out ? id == num : l4match_same(&c.v[k], m)) {
+            if (out) *out = c.v[k];
+            free(c.v);
+            return id;
+        }
+    }
     free(c.v);
+    if (out) return 0;
     /* Недостижимо: сужение приходит из спеки или её наборов. Возвращать здесь нуль значило бы
      * отдать имя без суффикса, то есть ровно то слияние наборов, от которого функция и
      * заведена, — поэтому число, которого ни у кого нет. */
     return idx + 1 + (int)c.n;
+}
+
+struct twin_check { struct l4match l4; int found; };
+
+static void check_twin(void *ctx, const struct l4match *m) {
+    struct twin_check *t = ctx;
+    if (l4match_same(&t->l4, m)) t->found = 1;
 }
 
 /* Имя набора совпало бы с именем двойника IPv6 другого набора. Двойник — «<имя>6»
@@ -239,14 +259,22 @@ static int twin_clash(const struct spec *sp, const char *out, int cd, int pd) {
     int num = pd ? pd : cd;
     if (num < 16 || num % 10 != 6) return 0;
     int sib = num / 10;
+    struct twin_check t = {0};
+    if (pd && !l4_lookup(sp, NULL, sib, &t.l4)) return 1;
     for (size_t i = 0; i < sp->rule_n; i++) {
         const struct spec_rule *r = &sp->rule[i];
         const struct spec_list *l = rule_list(sp, r);
         if (r->disabled || l->all || strcmp(rule_out(sp, r)->name, out) != 0) continue;
         size_t fn;
         const char (*f)[64] = rule_from(sp, r, &fn);
-        int rc = from_disc(sp, f, fn), rp = l4_disc(sp, &l->l4);
-        if (pd ? rc == cd && rp == sib : rc == sib && rp == 0) return 1;
+        int rc = from_disc(sp, f, fn);
+        if (!pd) {
+            if (rc == sib && l4match_empty(&l->l4)) return 1;
+        } else if (rc == cd) {
+            if (l4match_same(&t.l4, &l->l4)) return 1;
+            if (l->srs_n) srs_list_l4_each(l, check_twin, &t);
+            if (t.found) return 1;
+        }
     }
     return 0;
 }
@@ -295,7 +323,7 @@ void group_set_name(const struct spec *sp, char *dst, size_t n, const char *out,
     size_t sl = seg_suffix(ss, sizeof ss, seg);
     /* realip различает только доменные группы: у адресных резолвер не участвует. */
     int rip = realip && !strcmp(kind, "dom");
-    int pd = l4_disc(sp, l4);
+    int pd = l4_lookup(sp, l4, 0, NULL);
     /* Ветки без сужения оставлены КАК БЫЛИ, до последнего символа формата. От имени набора
      * зависит перенос счётчиков между применениями (см. counter_find в compile/generate.c), и
      * переименование стоило бы обнулённых объёмов у каждого канала на каждом установленном
@@ -395,7 +423,9 @@ static int rule_same_action(const struct spec *sp, const struct spec_rule *a, co
 /* Вид записи клиента для проверки пересечения: 1 — MAC, 2 — один адрес IPv4, 3 — владелец сокета
  * (uid:N), 0 — прочее (подсеть, IPv6, устройство): про такое пересечение не решаем. */
 static int who_kind(const char *s) {
-    if (spec_is_mac(s)) return 1;
+    /* В v1 допускаются однозначные октеты MAC. Для такой записи сравнение
+     * строк не доказывает, что это разные устройства. */
+    if (spec_is_mac(s)) return strlen(s) == 17 ? 1 : 0;
     if (!strncmp(s, "uid:", 4)) return 3;
     if (strchr(s, '/') || strchr(s, ':')) return 0;
     struct in_addr a;
@@ -412,9 +442,16 @@ static int rule_who_overlap(const struct spec *sp, const struct spec_rule *a, co
     if (!k) return 1;
     for (size_t i = 0; i < wa->from_n; i++) if (who_kind(wa->from[i]) != k) return 1;
     for (size_t i = 0; i < wb->from_n; i++) if (who_kind(wb->from[i]) != k) return 1;
-    for (size_t i = 0; i < wa->from_n; i++)
-        for (size_t j = 0; j < wb->from_n; j++)
-            if (!strcasecmp(wa->from[i], wb->from[j])) return 1;
+    for (size_t i = 0; i < wa->from_n; i++) {
+        unsigned lo = 0, hi = 0;
+        if (k == 3 && from_uid_range(wa->from[i], &lo, &hi)) return 1;
+        for (size_t j = 0; j < wb->from_n; j++) {
+            if (k == 3) {
+                unsigned x, y;
+                if (from_uid_range(wb->from[j], &x, &y) || (lo <= y && x <= hi)) return 1;
+            } else if (!strcasecmp(wa->from[i], wb->from[j])) return 1;
+        }
+    }
     return 0;
 }
 
@@ -423,9 +460,12 @@ static int rule_who_overlap(const struct spec *sp, const struct spec_rule *a, co
  * сливает и с доменным другого режима, и номер части у таких правил обязан быть общим. */
 static int rule_same_key(const struct spec *sp, const struct spec_rule *a, const struct spec_rule *b) {
     if (strcmp(rule_out(sp, a)->name, rule_out(sp, b)->name) != 0) return 0;
-    if (!l4match_same(&rule_list(sp, a)->l4, &rule_list(sp, b)->l4)) return 0;
+    /* У .srs сужение задаёт ещё и каждая клауза. Разные сужения в спеке
+     * не исключают общей группы после раскладки набора. */
+    const struct spec_list *la = rule_list(sp, a), *lb = rule_list(sp, b);
+    if (!la->srs_n && !lb->srs_n && !l4match_same(&la->l4, &lb->l4)) return 0;
     if (a->family != b->family || a->fam_block != b->fam_block) return 0;
-    if (rule_list(sp, a)->all != rule_list(sp, b)->all) return 0;
+    if (la->all != lb->all) return 0;
     const struct spec_client *wa = rule_who(sp, a), *wb = rule_who(sp, b);
     return from_same(wa->from, wa->from_n, wb->from, wb->from_n);
 }
@@ -454,7 +494,9 @@ int *rule_segs(const struct spec *sp) {
                  * адресного режима нет), и через барьер им сливаться нельзя. */
                 int want = seg[ord[q]] + barrier;
                 if (want > s) s = want;
-                if (same) break;            /* часть этого правила уже учла всех прежних */
+                /* Обычное правило учло только своё сужение. Для .srs нужно
+                 * проверить и остальные, вплоть до предыдущего .srs. */
+                if (same && (!rule_list(sp, c)->srs_n || rule_list(sp, d)->srs_n)) break;
                 /* Тот же ключ, другой режим резолвера или сервер DNS: у резолвера это другой канал,
                  * и для правил за ним он — барьер (первым для общих имён должен остаться он). */
             }
@@ -469,15 +511,15 @@ int *rule_segs(const struct spec *sp) {
 /* Доменный набор с половиной IPv6 — объяснение у объявления в spec.h. Условия — те же, по
  * которым компилятор даёт группе v6-двойника (generate.c: out_v6_ok, who6_ok): выход несёт IPv6
  * или метки не ставит вовсе (direct), а «кто» выражается для IPv6 — устройством, MAC, адресом
- * IPv6, клиентами по умолчанию или владельцем сокета на телефоне («uid:N» — тоже с двоеточием,
- * как адрес IPv6, и у generate.c считается так же). */
+ * IPv6, клиентами по умолчанию или владельцем сокета на телефоне (uid и self). */
 int dom6_ok(const struct spec *sp, const struct output *o, const char (*from)[64], size_t from_n) {
     if (out_needs_mark(o) && !out_has_cap(o, KC_IPV6)) return 0;
     /* IPv6 выхода снят (spec_v6_resolve): `ipv6: off` или выход рядом с донором. Отдельной
      * строкой ради direct — у него метки нет, и строка выше его не касается, а рядом с донором
      * IPv6 из префикса хоста напрямую не пускается (forward_v6), и адрес ему отвечать незачем. */
     if (o->v6_denied) return 0;
-    int who = !from_n || spec_is_mac(from[0]) || from_same(from, from_n, sp->lan.from, sp->lan.from_n);
+    int who = !from_n || from_is_local(from[0]) || spec_is_mac(from[0]) ||
+              from_same(from, from_n, sp->lan.from, sp->lan.from_n);
     for (size_t i = 0; i < from_n && !who; i++) who = strchr(from[i], ':') != NULL;
     if (!who) return 0;
     return 1;
@@ -689,22 +731,24 @@ static int spec_read_resolved(const char **selected, char **buf, size_t *n, stru
     /* Текст читается в кучу по мере надобности. Потолок — 16 МиБ: столько же,
      * сколько принимает ctl (CTL_FILE_MAX), — защита от файла-невпопад (лог вместо спеки), а не
      * размер спеки: спека на тысячи правил — сотни килобайт. */
+    /* cap считает только байты текста. Место под завершающий нуль — отдельно. */
     size_t cap = 16384, len = 0;
-    char *b = malloc(cap);
+    char *b = malloc(cap + 1);
     if (!b) { if (f != stdin) fclose(f); return err_set(e, "%s", "недостаточно памяти для спеки"); }
     for (;;) {
-        if (len + 1 >= cap) {
+        if (len == cap) {
             if (cap >= SPEC_TEXT_MAX) {
+                if (fgetc(f) == EOF) break;
                 free(b);
                 if (f != stdin) fclose(f);
                 return err_set(e, "%s", "spec too large (max 16 MiB)");
             }
-            char *nb = realloc(b, cap * 2);
+            char *nb = realloc(b, cap * 2 + 1);
             if (!nb) { free(b); if (f != stdin) fclose(f); return err_set(e, "%s", "недостаточно памяти для спеки"); }
             b = nb;
             cap *= 2;
         }
-        size_t got = fread(b + len, 1, cap - 1 - len, f);
+        size_t got = fread(b + len, 1, cap - len, f);
         if (!got) break;
         len += got;
     }
@@ -759,8 +803,8 @@ int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
     char *buf = NULL;
     size_t n = 0;
     if (spec_read_resolved(&path, &buf, &n, e) != 0) return -1;
-    /* ПОДГОТОВЛЕННАЯ СПЕКА (kinds/plugprep.c, steer-api.md 3.1): если хуки плагинов исполнены над
-     * этой спекой и ключ совпал (байты спеки, версии и манифесты плагинов), читается она: выходы
+    /* ПОДГОТОВЛЕННАЯ СПЕКА (model/plugprep.c, steer-api.md 3.1): если ключ совпал (см. prepare_key),
+     * читается результат хуков плагинов: выходы
      * видов с разворотом заведены, номера ресурсов выданы. Хуков load_spec не исполняет. Имя и
      * каталог для путей остаются спеки человека. */
     if (!(flags & LOAD_HUMAN)) {
@@ -772,9 +816,8 @@ int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
             return err_set(e, "%s", "недостаточно памяти для спеки");
         }
         if (pr > 0) {
-            /* Отказ по подготовленной спеке называл бы место в ней, а не в спеке человека (её ключ —
-             * байты спеки, а не платформа: подготовленная телефоном спека с uid на роутере не
-             * годится). Уточняем только место ТОГО ЖЕ отказа в спеке человека. */
+            /* Отказ по подготовленной спеке называл бы место в ней, а не в спеке человека. Уточняем только
+             * место ТОГО ЖЕ отказа в спеке человека. */
             s->prepared = 1;
             memcpy(s->prepared_key, key, sizeof(key));
             int rc = load_text(pt, pn, path, s, e);
@@ -819,6 +862,7 @@ static int load_text(char *buf, size_t n, const char *path, struct spec *s, stru
             return err_setc(e, "spec.both_formats", "в спеке и version, и schema — это два формата (version: 2 — спека v2, "
                            "schema — v1); оставьте одно", NULL);
         if (!ver) {
+            if (memchr(buf, 0, n)) return err_setc(e, "spec.v1_error", "%s", "нулевой байт в тексте спеки v1");
             int rc = spec_parse_v1(buf, s, e);
             if (rc == 0 || sch || !strstr(buf, "version")) return rc;
             int lf = s->load_flags, pr = s->prepared;
@@ -924,7 +968,7 @@ static int addr6_half_ok(const char *s, const char *end, int with_len, struct in
     if (!strchr(buf, ':')) return 0;
     char *sl = strchr(buf, '/');
     if (sl) {
-        if (!with_len) return 0;
+        if (!with_len || sl[1] < '0' || sl[1] > '9') return 0;
         *sl = '\0';
         char *e = NULL;
         long len = strtol(sl + 1, &e, 10);
@@ -990,6 +1034,23 @@ int from_uid_range(const char *s, unsigned *lo, unsigned *hi) {
     *lo = (unsigned)a;
     *hi = (unsigned)b;
     return 0;
+}
+
+/* Поток принадлежит вызывающему. Даже при длинном комментарии читаем до
+ * конца строки: его хвост никогда не должен становиться отдельным адресом. */
+int spec_text_line(FILE *in, char *line, size_t cap) {
+    size_t n = 0;
+    int c = getc_unlocked(in);
+    if (c == EOF) return 0;
+    int bad = 0;
+    for (; c != '\n' && c != EOF; c = getc_unlocked(in)) {
+        if (!n && (c == ' ' || c == '\t')) continue;
+        if (!c || n + 1 >= cap) bad = 1;
+        else line[n++] = (char)c;
+    }
+    while (n && (line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+    line[n] = '\0';
+    return bad ? -1 : 1;
 }
 
 /* Семейство адресной строки (docs/architecture.md, «4б»): 4 — IPv4 (адрес, подсеть, диапазон),
@@ -1111,6 +1172,12 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
         }
         hn = (size_t)(e - p - 1);
         memcpy(host, p + 1, hn);
+        host[hn] = '\0';
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, host, &a6) != 1) {
+            snprintf(why, why_n, "адрес IPv6 в скобках не разобрался");
+            return -1;
+        }
         p = e + 1;
     } else {
         while (p[hn] && p[hn] != ':' && p[hn] != '/') hn++;
@@ -1126,7 +1193,7 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
     if (*p == ':') {
         char *end;
         port = strtol(p + 1, &end, 10);
-        if (end == p + 1 || port < 1 || port > 65535 || (*end && *end != '/')) {
+        if (p[1] < '0' || p[1] > '9' || port < 1 || port > 65535 || (*end && *end != '/')) {
             snprintf(why, why_n, "порт — число от 1 до 65535");
             return -1;
         }
@@ -1147,8 +1214,13 @@ int dnsurl_parse(const char *url, struct spec_dns_up *u, char *why, size_t why_n
         snprintf(why, why_n, "путь длиннее %zu байт", sizeof(u->path) - 1);
         return -1;
     }
+    for (const char *c = path; *c; c++)
+        if ((unsigned char)*c <= ' ' || *c == 127 || *c == '#') {
+            snprintf(why, why_n, "недопустимый символ в пути DNS");
+            return -1;
+        }
     for (const char *c = host; *c; c++)
-        if ((unsigned char)*c <= ' ' || *c == '|' || *c == ',' || *c == '"') {
+        if ((unsigned char)*c <= ' ' || *c == 127 || strchr("|,\"@?#[]\\", *c)) {
             snprintf(why, why_n, "недопустимый символ в имени сервера");
             return -1;
         }

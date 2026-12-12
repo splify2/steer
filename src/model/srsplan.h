@@ -21,7 +21,7 @@ struct srs_psel {
     const char *path;
     const struct srs_set *set;
     uint8_t *sel;               /* бит на клаузу */
-    struct l4match *eff;        /* сужение каждой клаузы с учётом сужения канала (по номеру) */
+    struct l4match *eff;        /* только SP_COMPOSITE: сужение клаузы с учётом сужения канала */
     size_t ncl;
     int has_dom, has_v4;
     int has_v6;                 /* подсети IPv6 назначения — в парный набор <группа>6 (1.9) */

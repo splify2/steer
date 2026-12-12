@@ -140,7 +140,7 @@ static void torrent_udp(struct nft_chain *pc, const char *peer, const char *lear
     ir_x(r, "goto %s", learn);
 }
 
-static void torrent_policy(struct nft_table *t, int pol) {
+static void torrent_policy(struct nft_table *t, int pol, unsigned mask) {
     const char *pc_name = pol == TORRENT_DIRECT ? TORRENT_CHAIN_DIRECT : TORRENT_CHAIN_BLOCK;
     char peer[48], learn[48], hit[48];
     snprintf(peer, sizeof(peer), "%s_peer", pc_name);
@@ -225,7 +225,7 @@ static void torrent_policy(struct nft_table *t, int pol) {
      * путём, напрямую. */
     for (int k = 0; k < 2; k++) {
         r = ir_rule(ch);
-        if (pol == TORRENT_DIRECT) ir_x(r, "ct mark and 0x%08x != 0x00000000", STEER_MARK_MASK);
+        if (pol == TORRENT_DIRECT) ir_x(r, "ct mark and 0x%08x != 0x00000000", mask);
         if (!k) ir_x(r, "meta l4proto tcp");
         ir_counter(r, 0, 0);
         ir_x(r, "%s", k ? "reject with icmpx admin-prohibited" : "reject with tcp reset");
@@ -261,15 +261,15 @@ static void torrent_emit_offload(struct nft_table *t) {
     ir_x(r, "ct mark set ct mark and 0x%08x", ~TORRENT_OFFLOAD_BIT);
 }
 
-void torrent_emit(struct nft_table *t, const struct groups *gr) {
+void torrent_emit(struct nft_table *t, const struct groups *gr, unsigned mask) {
     if (!torrent_used(gr, 0)) return;
     struct nft_set *first = dyn_set(t, "torrent_src", "ipv4_addr . inet_service");
     if (first) ir_gap(first);
     dyn_set(t, "torrent_src6", "ipv6_addr . inet_service");
     dyn_set(t, "torrent_peer", "ipv4_addr . ipv4_addr . inet_service");
     dyn_set(t, "torrent_peer6", "ipv6_addr . ipv6_addr . inet_service");
-    if (torrent_used(gr, TORRENT_BLOCK)) torrent_policy(t, TORRENT_BLOCK);
-    if (torrent_used(gr, TORRENT_DIRECT)) torrent_policy(t, TORRENT_DIRECT);
+    if (torrent_used(gr, TORRENT_BLOCK)) torrent_policy(t, TORRENT_BLOCK, mask);
+    if (torrent_used(gr, TORRENT_DIRECT)) torrent_policy(t, TORRENT_DIRECT, mask);
     torrent_emit_offload(t);
 }
 

@@ -152,6 +152,64 @@ refused() {
     fi
 }
 
+y <<'EOF'
+version: 2
+outputs: { dir: {kind: direct} }
+rules:
+  - {name: hidden, to: all, out: dir, enabled: false, dns: {url: "udp://192.0.2.1"}}
+  - {to: all, out: dir, dns: hidden}
+EOF
+refused "встроенный DNS другого правила нельзя указать по имени" "апстрима «hidden» нет в dns.upstreams" 5
+
+printf 'version: 2\nclients: {phone: {uid: "%050dX"}}\n' 10123 > "$tmp/s.yaml"
+BIN="$ANDROID_BIN" refused "лишний знак за 50-м знаком UID" "не UID приложения" 2
+printf 'version: 2\nclients: {phone: {uid: "%050d4"}}\noutputs: {vpn: {kind: interface, device: wg0}}\nrules: [{for: phone, to: all, out: vpn}]\n' 10123 > "$tmp/s.yaml"
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+if echo "$out" | grep -q 'meta skuid 101234 '; then ok; else bad "длинный UID не обрезается" "$(echo "$out" | head -3)"; fi
+
+# Преобразование не должно терять сужение, ссылки или менять тип имён в JSON.
+y <<'EOF'
+version: 2
+lists: { site: {domains_file: TMP/d.lst, override_port: 8443} }
+outputs:
+  provider-frankfurt-very-long: {kind: interface, device: wg0}
+  inner: {kind: awg, over: provider-frankfurt-very-long}
+rules: [{name: "@rule", to: site, out: inner}]
+EOF
+"$BIN" spec convert --spec "$tmp/s.yaml" > "$tmp/conv.yaml"
+if grep -q 'override_port: 8443' "$tmp/conv.yaml"; then ok; else bad "потерян override_port"; fi
+if grep -q '^  provider-frankfurt-very-long:' "$tmp/conv.yaml"; then ok; else bad "обрезано имя выхода для over"; fi
+if "$BIN" spec convert --spec "$tmp/conv.yaml" > "$tmp/again" 2>"$tmp/why" && cmp -s "$tmp/conv.yaml" "$tmp/again"; then
+    ok
+else bad "имя с @ и over после перевода" "$(cat "$tmp/why")"; fi
+y <<'EOF'
+version: 2
+outputs: {dir: {kind: direct}}
+rules: [{name: "1.", to: all, out: dir}, {name: "+123", to: all, out: dir}]
+EOF
+"$BIN" spec convert --json --spec "$tmp/s.yaml" > "$tmp/num.json"
+if python3 -c 'import json, sys; assert [r["name"] for r in json.load(open(sys.argv[1]))["rules"]] == ["1.", "+123"]' "$tmp/num.json" 2>/dev/null; then
+    ok
+else bad "имена с цифрами в JSON" "$(cat "$tmp/num.json")"; fi
+
+printf '%s\n' '{"schema":1,"outputs":{"d":{"kind":"direct"}},"channels":[{"name":"a","from":["a:b:c:d:e:f"],"out":"d","match":{"any":true,"allow_all":true}}]}' > "$tmp/mac.json"
+if "$BIN" spec convert --spec "$tmp/mac.json" > "$tmp/mac.yaml" &&
+   "$BIN" spec convert --spec "$tmp/mac.yaml" > "$tmp/again" 2>"$tmp/why" &&
+   grep -q '0a:0b:0c:0d:0e:0f' "$tmp/again"; then ok; else bad "короткий MAC v1 стал полным в v2"; fi
+
+y <<'EOF'
+version: 2
+clients: { me: { self: true } }
+lists: { site: {domains_file: TMP/d.lst} }
+outputs: { vpn: {kind: interface, device: wg0} }
+rules: [{name: six, for: me, to: site, family: 6, out: vpn}]
+EOF
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+tab="$("$ANDROID_BIN" dnsd-table --spec "$tmp/s.yaml" 2>/dev/null)"
+if echo "$out" | grep -q 'meta skuid >= 10000 .*ip6 daddr @vpn_dom_c0w6' &&
+   ! echo "$out" | grep -q 'ip daddr @vpn_dom_c0w '; then ok; else bad "self: family 6 без отката на IPv4"; fi
+if echo "$tab" | grep -q '^vpn_dom_c0w|vpn|0|6|six|'; then ok; else bad "self: семейство DNS совпадает с nft" "$tab"; fi
+
 # Примеры из документов — с видами протоколов из манифестов плагинов (каталог выше). Пути в примерах
 # относительные — от каталога стенда.
 XK="$BIN"

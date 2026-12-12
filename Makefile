@@ -469,9 +469,9 @@ FAILOVERMATCH_KINDS := $(filter-out src/kinds/awg.c src/kinds/awgdev.c,$(KINDS_B
 # Модель v2 и перевод спеки v1 (src/model/v1.c, src/kinds/group.c): каналы → правила, списки,
 # клиенты; пул devices → группа — модулями модели, без движка: см. шапку tests/modelmatch.c. С
 # awg.c — как у specmatch: перевод отвечает и за отказ пула у kind=awg.
-$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
+$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=spec_check_outputs -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Хуки официальных плагинов без сети (tests/pkhooks.c): программа bin/<id> каталога плагинов стендов ядра
 # (tests/plugroot.sh) — check и expand те же, что у настоящих программ протоколов.
@@ -509,9 +509,9 @@ $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daem
 
 # Плагинная модель ядра (реестр манифестов, совместимость, помощник вида, {conf}) — тем же набором
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.
-$(BUILD)/pluginmodel: tests/pluginmodel.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
+$(BUILD)/pluginmodel: tests/pluginmodel.c src/tools/hwid.c src/lib/jsonw.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/pluginmodel.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=realloc,--wrap=calloc,--wrap=pipe,--wrap=fork,--wrap=ydoc_free,--wrap=plugin_node_json,--wrap=rename,--wrap=strdup,--wrap=strndup -o $@ tests/pluginmodel.c src/tools/hwid.c src/lib/jsonw.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Обход /proc (src/lib/procscan.c): хвост длинной командной строки.
 $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c src/lib/procscan.h
@@ -522,19 +522,20 @@ $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c sr
 # модели, без движка: см. шапку tests/srsunit.c.
 $(BUILD)/srsunit: tests/srsunit.c tests/unit.h tests/memcap.h $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/srsunit.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=strdup,--wrap=fopen,--wrap=fstat -o $@ tests/srsunit.c $(MODEL_KINDS)
 
 # Дерево набора правил (src/lib/ir.h): генератор проверяется запросами к дереву, а не текстом —
 # см. шапку tests/irmatch.c. Модули компилятора линкуются с моделью отдельными объектами (само
 # дерево приходит с моделью, MODEL_SRC). Дважды — роутер и телефон (цепочки на output).
+IR_WRAP := -Wl,--wrap=fork,--wrap=waitpid,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=nfd_chain_rules
 COMPILE_SRC := $(filter-out $(MODEL_SRC),$(filter src/compile/%,$(CORE_SRC)))
-$(BUILD)/irmatch: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
-$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
 # Проход сторожа — автомат на цикле событий: с ним компонуются цикл (loop.c), ожидания
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в

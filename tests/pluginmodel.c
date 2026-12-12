@@ -14,6 +14,7 @@
  * Модель линкуется отдельными объектами (MODEL_KINDS + awg.c), как у modelmatch. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,16 +22,46 @@
 #include <unistd.h>
 
 #include "spec.h"
+#include "ir.h"
 #include "plugin.h"
+#include "plugalloc.h"
+#include "plugutil.h"
 #include "unit.h"
+#include "memcap.h"
+#include "v2.h"
+#include "ynode.h"
 
 static char g_root[256], g_etc[256], g_st[256], g_dir[256];
 
 /* Только модель: один обычный отказ роста массива пакетов с одного до двух.
  * Другие выделения работают; отказ не требует исчерпания памяти. */
-static int fail_growth, hits;
+static int fail_growth, hits, alloc_no, fail_names;
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (alloc_no && !--alloc_no) { errno = ENOMEM; return NULL; }
+    return __real_calloc(n, size);
+}
+
+/* Для каждого узла схемы по очереди проверяем отказ при его создании. */
+static int schema_oom(void *arg) {
+    (void)arg;
+    FILE *f = fopen("/dev/null", "w");
+    if (!f) return -1;
+    for (int i = 1; ; i++) {
+        struct err e = {0};
+        alloc_no = i;
+        int rc = v2_schema_print(f, 1, &e);
+        if (alloc_no) { fclose(f); return rc; }
+        if (rc != -1 || !e.msg[0]) return -1;
+    }
+}
 void *__real_realloc(void *p, size_t n);
 void *__wrap_realloc(void *p, size_t n) {
+    if (fail_names && !p && n == 32 * 32) {
+        fail_names = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
     if (fail_growth && p && n == 2 * sizeof(struct plugin)) {
         fail_growth = 0; hits++;
         errno = ENOMEM;
@@ -49,6 +80,367 @@ static void put(const char *rel, const char *text) {
     if (!f) { perror(p); exit(2); }
     fputs(text, f);
     fclose(f);
+}
+
+/* До запуска хука могут кончиться дескрипторы или процессы. Проверяем
+ * именно те дескрипторы, которые созданы удачными pipe. */
+static int fail_pipe, fail_fork, pipes_n, pipes_fd[6];
+int __real_pipe(int fd[2]);
+int __wrap_pipe(int fd[2]) {
+    if (fail_pipe && !--fail_pipe) { errno = EMFILE; return -1; }
+    int rc = __real_pipe(fd);
+    if (!rc && (fail_pipe || fail_fork) && pipes_n <= 4) {
+        pipes_fd[pipes_n++] = fd[0];
+        pipes_fd[pipes_n++] = fd[1];
+    }
+    return rc;
+}
+pid_t __real_fork(void);
+pid_t __wrap_fork(void) {
+    if (fail_fork) { errno = EAGAIN; return -1; }
+    return __real_fork();
+}
+
+static void t_hook(void) {
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.0.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"caps\":[\"mark\"],"
+        "\"check\":{\"prog\":\"bin/check\",\"timeout_s\":1}}]}}");
+    put("hook/bin/check", "#!/bin/sh\nexec </dev/null >/dev/null 2>&1\nexec sleep 2\n");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/hook/bin/check", g_root);
+    if (chmod(path, 0700) || plugin_reload(NULL)) exit(2);
+    put("../hook.yaml", "version: 2\noutputs: {a: {kind: testcheck}}\n");
+    snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+    struct err e = {0};
+    for (int i = 1; i <= 3; i++) {
+        pipes_n = 0;
+        fail_pipe = i < 3 ? i+1 : 0;
+        fail_fork = i == 3;
+        int rc = spec_prepare(path, &e);
+        fail_pipe = fail_fork = 0;
+        int leaked = 0;
+        for (int j = 0; j < pipes_n; j++) {
+            if (fcntl(pipes_fd[j], F_GETFD) < 0 && errno == EBADF) continue;
+            close(pipes_fd[j]);
+            leaked++;
+        }
+        check("отказ pipe или fork: закрыты все трубы хука", 1,
+              rc == -1 && pipes_n == 2*i && !leaked);
+    }
+    int rc = spec_prepare(path, &e);
+    check("закрытие труб до завершения хука не снимает таймаут", 1,
+          rc == -1 && !strcmp(e.code, "plugprep.hook_timeout"));
+    if (strcmp(e.code, "plugprep.hook_timeout")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+}
+
+/* Стираем имя вместе с документом ответа: диагностика должна быть готова
+ * к моменту освобождения арены. */
+void __real_ydoc_free(struct ydoc *);
+void __wrap_ydoc_free(struct ydoc *d) {
+    if (d && ydoc_name(d) && !strcmp(ydoc_name(d), "ответ expand")) {
+        const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
+        if (outs && ynode_len(outs)) {
+            char *key = (char *)ynode_key_at(outs, 0)->str;
+            memset(key, '?', strlen(key));
+        }
+    }
+    __real_ydoc_free(d);
+}
+
+static void t_expand_name(void) {
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"caps\":[\"mark\"],"
+        "\"expand\":{\"prog\":\"bin/check\",\"argv\":[\"{out}\"]}}]}}");
+    put("hook/bin/check", "#!/bin/sh\ncat >/dev/null\n"
+        "case $1 in bad) n='bad name';; *) n=dup;; esac\n"
+        "echo \"{\\\"self\\\":{\\\"kind\\\":\\\"direct\\\"},\\\"outputs\\\":{\\\"$n\\\":{\\\"kind\\\":\\\"direct\\\"}}}\"\n");
+    if (plugin_reload(NULL)) exit(2);
+    const char *names[] = {"bad", "one", "one"};
+    const char *more[] = {"", ", dup: {kind: direct}", ", two: {kind: testcheck}"};
+    const char *codes[] = {"plugprep.expand_bad_name", "plugprep.expand_name_taken", "plugprep.expand_name_made"};
+    for (int i = 0; i < 3; i++) {
+        char path[512], spec[256];
+        snprintf(spec, sizeof(spec), "version: 2\noutputs: {%s: {kind: testcheck}%s}\n", names[i], more[i]);
+        put("../hook.yaml", spec);
+        snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+        struct err e = {0};
+        int rc = spec_prepare(path, &e);
+        check(codes[i], 1, rc == -1 && !strcmp(e.code, codes[i]) &&
+              strstr(e.msg, i ? "outputs.dup:" : "outputs.bad name:"));
+    }
+}
+
+/* Повторный поиск с начала для каждого номера при линейном поиске
+ * владельца занимал кубическое время. */
+static int many_queues(void *arg) {
+    (void)arg;
+    struct pal a = {0};
+    struct err e = {0};
+    int ch = 0;
+    int ok = !pal_ensure(&a, "a", 0, 1, &ch, &e) &&
+             !pal_ensure(&a, "b", 0, 16000, &ch, &e) &&
+             !pal_ensure(&a, "a", 0, 2, &ch, &e) &&
+             a.n == 2 && a.e[0].queues[0] == 4300 && a.e[0].queues[1] == 20301 &&
+             a.e[1].qn == 16000 && a.e[1].queues[15999] == 20300 &&
+             pal_ensure(&a, "b", 0, SIZE_MAX, &ch, &e) == -1 && strstr(e.msg, "NFQUEUE");
+    pal_free(&a);
+    return ok ? 0 : -1;
+}
+
+/* Манифест и фрагмент встроенного плагина берутся из одной сборки. */
+static const struct plugin_embed_file built_files[] = {
+    {"plugin.json", "{\"id\":\"emb\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+                    "\"steer\":{\"nft\":[\"rules.nft\"]}}"},
+    {"rules.nft", "map ports { type inet_service : verdict; elements = { 53 : accept } }\n"
+                  "chain input { udp dport vmap @ports }\n"},
+    {NULL, NULL}
+};
+const struct plugin_embed steer_plugin_embed[] = {{"emb", built_files}, {NULL, NULL}};
+
+static int fail_name, fail_data;
+char *__real_strndup(const char *s, size_t n);
+char *__wrap_strndup(const char *s, size_t n) {
+    if (fail_name && n == 5 && !memcmp(s, "input", n)) { errno = ENOMEM; return NULL; }
+    return __real_strndup(s, n);
+}
+char *__real_strdup(const char *s);
+char *__wrap_strdup(const char *s) {
+    if (fail_data && !strcmp(s, "verdict")) { errno = ENOMEM; return NULL; }
+    return __real_strdup(s);
+}
+
+static int nft_oom(void *arg) {
+    const char *id = arg;
+    fail_name = !strcmp(id, "named");
+    fail_data = !fail_name;
+    int rc = plugin_reload(NULL);
+    const struct plugin *pl = plugin_find(id);
+    return rc || (pl && !pl->enabled) ? 0 : -1;
+}
+
+static void t_nft(void) {
+    put("named/plugin.json",
+        "{\"id\":\"named\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"nft\":[\"rules.nft\"]}}");
+    put("named/rules.nft", "chain input { iifname \"br#1@a\" accept }\n");
+    if (plugin_reload(NULL)) exit(2);
+    struct nft_rs rs;
+    nft_rs_init(&rs);
+    struct nft_table *t = ir_table_add(&rs, NFT_FAM_INET, "steer");
+    struct spec sp = {0};
+    struct err e = {0};
+    int rc = plugin_emit_all(&rs, &sp, &e);
+    struct nft_chain *c = ir_chain_find(t, "plugin_emb_input");
+    check("встроенный плагин читает свой фрагмент nft", 1,
+          !rc && c && c->rules && ir_rule_has(c->rules, "udp dport vmap @p_emb_ports"));
+    c = ir_chain_find(t, "plugin_named_input");
+    check("знак # внутри имени интерфейса — часть правила", 1,
+          !rc && c && c->rules && ir_rule_has(c->rules, "iifname \"br#1@a\" accept"));
+    nft_rs_free(&rs);
+    put("named/rules.nft", "chain input { accept }\n");
+    put("data/plugin.json",
+        "{\"id\":\"data\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"nft\":[\"rules.nft\"]}}");
+    put("data/rules.nft", "map ports { type inet_service : verdict }\n");
+    check("отказ выделения имени цепочки", 1, memcap_run(nft_oom, "named", 16, 5) >= 0);
+    check("карта без типа значения не загружается", 1, memcap_run(nft_oom, "data", 16, 5) >= 0);
+    put("data/rules.nft", "map ports { type inet_service : }\n");
+    if (plugin_reload(NULL)) exit(2);
+    check("пустой тип значения карты", 0, plugin_find("data")->enabled);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/data/rules.nft", g_root);
+    FILE *f = fopen(path, "w");
+    if (!f) exit(2);
+    static const char broken[] = "chain input { accept\0 drop }";
+    fwrite(broken, 1, sizeof(broken) - 1, f);
+    fclose(f);
+    if (plugin_reload(NULL)) exit(2);
+    check("нулевой байт внутри правила nft", 0, plugin_find("data")->enabled);
+}
+
+static void t_schema(void) {
+    put("sch/plugin.json",
+        "{\"id\":\"sch\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"schkind\",\"keys\":\"schema.json\"}]}}");
+    put("sch/schema.json",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"n\":{\"type\":\"integer\"},\"ratio\":{\"type\":\"number\"},"
+        "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-path\":\"etc\"},\"default\":[\"a\",\"b\"]},"
+        "\"options\":{\"type\":\"object\",\"default\":{\"mode\":\"fast\"}},"
+        "\"file\":{\"type\":\"string\",\"x-path\":\"etc\"}}}");
+    if (plugin_reload(NULL)) exit(2);
+    const struct plugin_kind *pk = plugin_kind_find("schkind");
+    struct err e = {0};
+    const char *txt = "{n: +002, ratio: .75}";
+    struct ydoc *d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    char *json = NULL;
+    if (!d || !pk) exit(2);
+    check("числа YAML и составные умолчания", 0,
+          plugin_keys_check(pk, ydoc_root(d), "/etc", "/conf", &json, NULL, &e));
+    check("непустые список и объект по умолчанию", 1, json &&
+          strstr(json, "\"paths\":[\"/etc/a\",\"/etc/b\"]") && strstr(json, "\"options\":{\"mode\":\"fast\"}"));
+    check("числа записаны в синтаксисе JSON", 1, json && strstr(json, "\"n\":2,\"ratio\":0.75,"));
+    free(json);
+    ydoc_free(d);
+    txt = "{ratio: NaN}";
+    d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    check("NaN не попадает в JSON помощника", -1,
+          plugin_keys_check(pk, ydoc_root(d), "/etc", "/conf", &json, NULL, &e));
+    free(json);
+    ydoc_free(d);
+    char base[4096];
+    memset(base, 'a', sizeof(base)-1);
+    base[sizeof(base)-1] = 0;
+    txt = "{file: x}";
+    d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    check("путь ключа с каталогом не усекается", -1,
+          plugin_keys_check(pk, ydoc_root(d), base, "/conf", &json, NULL, &e));
+    free(json);
+    ydoc_free(d);
+    const char *bad[] = {
+        "{\"properties\":{\"x\":{\"type\":[]}}}",
+        "{\"properties\":{\"x\":{\"x-path\":null}}}",
+        "{\"required\":[{}]}", "{\"properties\":[{}]}",
+        "{\"properties\":{\"x\":{\"enum\":[{}]}}}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        put("sch/schema.json", bad[i]);
+        if (plugin_reload(NULL)) exit(2);
+        check(bad[i], 1, !plugin_kind_find("schkind"));
+    }
+}
+
+static int fail_alloc_save;
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+    if (fail_alloc_save && strstr(to, "/alloc.json")) { errno = EIO; return -1; }
+    return __real_rename(from, to);
+}
+
+static void t_alloc(void) {
+    char path[512], alloc[512];
+    snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+    snprintf(alloc, sizeof(alloc), "%s/alloc.json", g_etc);
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.2.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"resources\":{\"queues\":1}}");
+    put("../hook.yaml", "version: 2\noutputs: {a: {kind: direct}}\n");
+    if (plugin_reload(NULL)) exit(2);
+    struct pal a;
+    struct err e = {0};
+    const char *bad[] = {
+        "{", "{\"outputs\":[]}", "{\"outputs\":{\"x\":{\"mark_bits\":[32]}}}",
+        "{\"outputs\":{\"x\":{\"queues\":[4400,\"bad\",4500]}}}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        put("../etc/alloc.json", bad[i]);
+        check("повреждённую выдачу нельзя считать пустой или сдвигать индексы", -1, pal_load(&a));
+        pal_free(&a);
+    }
+    if (unlink(alloc) || mkdir(alloc, 0700)) exit(2);
+    check("ошибка чтения alloc.json — отказ", -1, pal_load(&a));
+    pal_free(&a);
+    if (rmdir(alloc)) exit(2);
+    fail_alloc_save = 1;
+    int rc = spec_prepare(path, &e);
+    fail_alloc_save = 0;
+    check("отказ записи выдачи прерывает подготовку", 1, rc == -1 && strstr(e.msg, "alloc.json"));
+    check("повторная подготовка после ошибки записи", 0, spec_prepare(path, &e));
+    check("кэш не скрывает пропажу первой выдачи", 1, !pal_load(&a) && a.n == 1 &&
+          !strcmp(a.e[0].owner, "plugin:hook") && a.e[0].qn == 1 && a.e[0].queues[0] == 4300);
+    const struct plugin *pl = plugin_find("hook");
+    char why[256];
+    const char *bad_index[] = {"{queue0x0}", "{queue4294967296}", "{queuebad0}"};
+    for (size_t i = 0; i < sizeof(bad_index) / sizeof(*bad_index); i++) {
+        char *val = plugin_subst(pl, NULL, bad_index[i], why, sizeof(why));
+        check(bad_index[i], 1, val == NULL);
+        free(val);
+    }
+    char *val = plugin_subst(pl, NULL, "{queue0}", why, sizeof(why));
+    check("номер очереди из выдачи", 1, val && !strcmp(val, "4300"));
+    free(val);
+    struct stat st;
+    if (stat(alloc, &st) || !a.n || !a.e[0].qn) exit(2);
+    struct timespec ts[2] = {st.st_atim, st.st_mtim};
+    a.e[0].queues[0]++;
+    if (pal_save(&a) || utimensat(AT_FDCWD, alloc, ts, 0)) exit(2);
+    val = plugin_subst(pl, NULL, "{queue0}", why, sizeof(why));
+    check("замена alloc.json того же размера и времени", 1, val && !strcmp(val, "4301"));
+    free(val);
+    pal_free(&a);
+}
+
+static void t_prepare_dir(void) {
+    put("hook/plugin.json",
+        "{\"id\":\"hook\",\"version\":\"1.3.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"keys\":\"schema.json\","
+        "\"check\":{\"prog\":\"bin/check\"}}]}}");
+    put("hook/schema.json",
+        "{\"properties\":{\"file\":{\"type\":\"string\",\"x-path\":\"etc\"}}}");
+    put("hook/bin/check", "#!/bin/sh\ncase $(cat) in */two/file*) echo 'другой файл' >&2; exit 2;; esac\nexit 0\n");
+    if (plugin_reload(NULL)) exit(2);
+    const char *txt = "version: 2\noutputs: {a: {kind: testcheck, file: file}}\n";
+    put("../one/spec.yaml", txt);
+    put("../two/spec.yaml", txt);
+    struct err e = {0};
+    char path[512];
+    snprintf(path, sizeof(path), "%s/one/spec.yaml", g_dir);
+    check("подготовка с относительным путём", 0, spec_prepare(path, &e));
+    snprintf(path, sizeof(path), "%s/two/spec.yaml", g_dir);
+    int rc = spec_prepare(path, &e);
+    check("в другом каталоге проверяем заново", 1, rc == -1 && strstr(e.msg, "другой файл"));
+    if (!strstr(e.msg, "другой файл")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+}
+
+/* При переполнении удвоение ёмкости зацикливалось, а сложение длины
+ * и завершающего нуля могло оставить запись без выделенного буфера. */
+static int buffer_limit(void *arg) {
+    struct sbuf b = {0};
+    sb_put(&b, "x", *(size_t *)arg);
+    free(b.p);
+    return b.oom ? 0 : -1;
+}
+
+static int n_rules, fail_rule;
+void __real_plugin_node_json(struct sbuf *, const struct ynode *);
+void __wrap_plugin_node_json(struct sbuf *b, const struct ynode *n) {
+    __real_plugin_node_json(b, n);
+    if (ynode_get(n, "to") && ++n_rules == fail_rule) b->oom = 1;
+}
+
+static void t_pre_apply(void) {
+    put("hook/plugin.json",
+        "{\"id\":\"hook\",\"version\":\"1.4.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"hooks\":{\"pre_apply\":{\"prog\":\"bin/check\"}}}}");
+    put("hook/bin/check", "#!/bin/sh\ncat\n");
+    if (plugin_reload(NULL)) exit(2);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pre.yaml", g_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) exit(2);
+    fputs("version: 2\noutputs: {a: {kind: direct}}\nrules:\n", f);
+    for (int i = 0; i < 200; i++) fprintf(f, "  - {name: r%d, out: a, to: all}\n", i);
+    fclose(f);
+    struct err e = {0};
+    n_rules = 0;
+    fail_rule = 1;
+    int rc = spec_prepare(path, &e);
+    check("ошибка сравнения правил не меняет владельца", 1, rc == -1 && !strcmp(e.code, "spec.no_memory"));
+    f = fopen(path, "a");
+    if (!f) exit(2);
+    fputs("# отдельный ключ кэша для замера\n", f);
+    fclose(f);
+    n_rules = fail_rule = 0;
+    rc = spec_prepare(path, &e);
+    if (rc) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+    check("сравнение правил pre_apply", 0, rc);
+    check("по одной сериализации каждого старого и нового правила", 400, n_rules);
+    char *report = NULL;
+    check("неизменённые правила не принадлежат плагину", 1,
+          !spec_prepare_report(path, &report) && report && strstr(report, "\"pre_apply\":[]"));
+    free(report);
 }
 
 static void compat_plugin(const char *id, const char *range) {
@@ -91,6 +483,9 @@ int main(void) {
     setenv("STEER_PLUGINS_ETC", g_etc, 1);
     steer_set_state_dir(g_st);
 
+    plugin_reload(NULL);
+    check("не хватило памяти на узел схемы — отказ без падения", 1,
+          memcap_run(schema_oom, NULL, 64, 15) >= 0);
     /* ---- совместимость ---- */
     compat_plugin("c-caret", "^1.0");
     compat_plugin("c-tilde", "~1.7");
@@ -102,7 +497,9 @@ int main(void) {
     compat_plugin("c-lt", "<1.0");
     compat_plugin("c-zero", "^0.9");
     compat_plugin("c-junk", "abc");
+    compat_plugin("c-big", "<9999999999999999999999999999");
     plugin_reload(NULL);
+    check("переполнение компонента версии", 0, plugin_find("c-big")->enabled);
     check("^1.0 — совместим с steer-api 1.7", 1, plugin_find("c-caret")->enabled);
     check("~1.7 — совместим", 1, plugin_find("c-tilde")->enabled);
     check(">=1.0 <2 — совместим", 1, plugin_find("c-ge")->enabled);
@@ -167,6 +564,19 @@ int main(void) {
     struct output *o = out_by_name(&sp, "h1");
     check("выход разобран и знает свой вид", 1, o && out_plugin_kind(o) == pk);
     check_str("  ключи вида — по схеме", "{\"token\":\"aaa\"}", o && out_plugin_keys(o) ? out_plugin_keys(o) : "");
+    FILE *sink = fopen("/dev/null", "w");
+    if (!sink) exit(2);
+    struct err pe = {0};
+    fail_names = 1;
+    int prc = spec_print_v2(sink, &sp, &pe);
+    check("не запомнили занятое имя — отказ печати", 1, !fail_names && prc == -1 && pe.msg[0]);
+    /* За шестью таблицами печати идёт документ с ключами помощника. */
+    memset(&pe, 0, sizeof(pe));
+    alloc_no = 7;
+    prc = spec_print_v2(sink, &sp, &pe);
+    check("не прочитали ключи плагина — отказ печати", 1, !alloc_no && prc == -1 && pe.msg[0]);
+    alloc_no = 0;
+    fclose(sink);
     check("  владельца нет (выход человека)", 0, o && out_owned_by(o, NULL, NULL));
     check("  вид доступен", 1, o && out_unavail(o) == NULL);
     struct kind_helper h = { .sig = KIND_SIG_INIT };
@@ -362,6 +772,19 @@ int main(void) {
 
     spec_release(&sp);
     spec_release(&sp2);
+    if (unlink(state)) return 2;
+    t_hook();
+    t_expand_name();
+    t_alloc();
+    t_nft();
+    t_schema();
+    t_prepare_dir();
+    t_pre_apply();
+    size_t limit = SIZE_MAX / 2 + 1;
+    check("удвоение ёмкости буфера", 1, memcap_run(buffer_limit, &limit, 8, 2) >= 0);
+    limit = SIZE_MAX;
+    check("байт для нуля сверх SIZE_MAX", 1, memcap_run(buffer_limit, &limit, 8, 2) >= 0);
+    check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
     if (system(cmd) != 0) {}

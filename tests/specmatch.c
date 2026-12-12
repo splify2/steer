@@ -91,7 +91,7 @@ static void reset_globals(void) {
  * сообщение die(). При провале конкретный текст, если он нужен для разбора, видно на
  * снимке apply --dry-run (tests/snapshot.sh). Код 2 — то же число, каким точка входа отвечает
  * на -1 от load_spec (err_die), а 0 — успешный разбор. */
-static int load_from_str(const char *spec) {
+static int load_bytes(const char *spec, size_t n) {
     reset_globals();
     /* Относительное имя во временной директории ОС: работает и на Linux (/tmp), и в
      * любой другой среде сборки. PID гарантирует уникальность, unlink — очистку.
@@ -101,13 +101,15 @@ static int load_from_str(const char *spec) {
     if (!td) td = "/tmp";
     snprintf(tmp, sizeof(tmp), "%s/specmatch.%d.json", td, (int)getpid());
     FILE *f = fopen(tmp, "w");
-    if (f) { fputs(spec, f); fclose(f); }
+    if (f) { if (fwrite(spec, 1, n, f) != n) exit(2); fclose(f); }
 
     struct err e = {0};
     int rc = load_spec(tmp, &g_spec, &e) < 0 ? 2 : 0;
     unlink(tmp);
     return rc;
 }
+
+static int load_from_str(const char *spec) { return load_bytes(spec, strlen(spec)); }
 
 /* Удобные конструкторы спек: from_default вынесен в обёртку, чтобы каждый тест-случай
  * оставался читаемым и описывал только то, что проверяет.
@@ -135,6 +137,17 @@ int main(void) {
      * стенд на отказ (тесты правила 5 — про load_spec, см. load_from_str), им нужен просто
      * struct err, чтобы позвать функцию новой сигнатуры. */
     struct err e = {0};
+    /* Ни первая цифра числа, ни первая буква слова не разрешают весь трафик. */
+#define V1_ALL(any, permit) SPEC("\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}}," \
+                                "\"channels\":[{\"name\":\"all\",\"out\":\"vpn\"," \
+                                "\"match\":{\"any\":" any ",\"allow_all\":" permit "}}]")
+    check("any=10 — не true", 2, load_from_str(V1_ALL("10", "true")));
+    check("allow_all=10 — не согласие", 2, load_from_str(V1_ALL("1", "10")));
+    check("allow_all=truex — не согласие", 2, load_from_str(V1_ALL("true", "truex")));
+    check("согласие jshn с пробелами", 0, load_from_str(V1_ALL("1 ", " 1\t\n")));
+    const char nul[] = V1_ALL("1", "1") "\0{\"schema\":1}";
+    check("нулевой байт скрывает хвост спеки v1", 2, load_bytes(nul, sizeof(nul) - 1));
+#undef V1_ALL
     {
         /* Минимальная валидная спека: один прямой выход, один доменный канал.
          * Заполняет g_spec.out_n=1, CH_N=1; выход — OUT_DIRECT, канал смотрит на «direct». */
@@ -595,6 +608,14 @@ int main(void) {
             *p = ' ';
             over[big_sz - 1] = '}';
             check("спека больше 16 МиБ: отказ (защита от файла-не-спеки)", 2, load_from_str(over));
+            size_t limit = (size_t)16 << 20;
+            over[limit - 2] = '}';
+            over[limit + 1] = '\0';
+            check("спека на байт длиннее предела", 2, load_from_str(over));
+            over[limit] = '\0';
+            check("спека ровно 16 МиБ", 0, load_from_str(over));
+            over[limit - 1] = '\0';
+            check("спека на байт короче предела", 0, load_from_str(over));
             free(over);
         }
     }
@@ -1225,6 +1246,24 @@ int main(void) {
                              (long)getpid(), (long)time(NULL) - 3600); fclose(f); }
             check("устаревшая запись — не знаем", PROBE_NONE, probe_read("vl").state);
             unlink(path);
+        }
+
+        if (d) {
+            /* Различается только хвост имени за прежними 255 байтами пути. */
+            char longdir[249];
+            snprintf(longdir, sizeof(longdir), "%s/", d);
+            size_t off = strlen(longdir);
+            memset(longdir + off, 'x', sizeof(longdir) - off - 1);
+            longdir[sizeof(longdir) - 1] = 0;
+            steer_set_state_dir(longdir);
+            probe_report("vl1", PROBE_RUNNING, 1, 5);
+            probe_report("vl2", PROBE_RUNNING, 2, 5);
+            check("длинный путь: свои данные у первого выхода", 1, probe_read("vl1").node);
+            probe_clear("vl1");
+            check("длинный путь: не стёрт соседний выход", 2, probe_read("vl2").node);
+            probe_clear("vl2");
+            steer_set_state_dir(d);
+            rmdir(longdir);
         }
 
         /* Узел потерян живым клиентом (слежка под демоном) — только из окружения детей демона:

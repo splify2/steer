@@ -74,11 +74,10 @@ int urltest_url_parse(const char *url, struct urltest_url *u, char *why, size_t 
         u->port = (unsigned short)v;
         p += dl;
     }
-    if (*p == '#') return fail(why, wn, "якорь (#) в адресе проверки не нужен");
+    if (strchr(p, '#')) return fail(why, wn, "якорь (#) в адресе проверки не нужен");
     if (!*p) {
         snprintf(u->path, sizeof(u->path), "/");
     } else if (*p == '/') {
-        if (strchr(p, '#')) return fail(why, wn, "якорь (#) в адресе проверки не нужен");
         if (strlen(p) >= sizeof(u->path)) return fail(why, wn, "путь длиннее 159 байт");
         snprintf(u->path, sizeof(u->path), "%s", p);
     } else if (*p == '?') {

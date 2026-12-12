@@ -83,6 +83,29 @@ check "одно сужение: тот же текст, что канал с pro
 check "… и правило с сужением" yes "$(has "$(cat "$tmp/uni_srs.nft")" 'meta l4proto udp th dport 50000-65535 ip daddr @vpn_ip_c0_p1')"
 
 # ---- 4. смешанное сужение без составных наборов — по группе на вариант ----------------------
+printf '203.0.113.8\n' > "$tmp/later.pfx"
+run order env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"],
+  "outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "dir": { "kind": "direct" } },
+  "channels": [
+    { "name": "first", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" },
+    { "name": "middle", "match": { "prefixes_file": "TMP/later.pfx" }, "out": "dir" },
+    { "name": "last", "match": { "prefixes_file": "TMP/later.pfx", "proto": "udp",
+                                  "ports": ["50000-65535"] }, "out": "vpn" } ] }
+EOF
+check "сужение из .srs совпало с явным: среднее правило осталось раньше последнего" \
+    "vpn_ip_c0_p1 dir_ip vpn_ip_c0_p1_s2" \
+    "$(sed -n 's/.*comment "steer:\([^"]*\)"/\1/p' "$tmp/order.nft" | paste -sd ' ' -)"
+
+# Имя работающего набора не зависит от содержимого выключенного.
+run off env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [
+    { "name": "off", "enabled": false, "match": { "srs_file": "FIX/logic.srs" }, "out": "vpn" },
+    { "name": "on", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" } ] }
+EOF
+check "выключенный .srs не сдвигает номер сужения" same "$(cmp_nft uni_srs off)"
+
 printf 'mixed.example\n' > "$tmp/mx.dom"
 printf '198.51.100.0/24\n203.0.113.0/25\n' > "$tmp/mx1.pfx"
 printf '192.0.2.0/24\n' > "$tmp/mx2.pfx"
@@ -137,6 +160,19 @@ run mx_own env STEER_NFT_CONCAT=1 <<EOF
 EOF
 check "свои списки + набор: адреса своего списка без сужения накрывают подсеть набора" yes \
     "$(has "$(cat "$tmp/mx_own.nft")" '192.0.2.0/24 . 17 . 19000-20000, 198.51.100.0/24 . 0-255 . 0-65535, 203.0.113.0/25 . 17 . 50000-65535')"
+
+printf '203.0.113.200\n2001:db8::8\n' > "$tmp/second.pfx"
+run missing env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [
+    { "name": "first", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/absent" }, "out": "vpn" },
+    { "name": "second", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/second.pfx",
+                                    "proto": "udp" }, "out": "vpn" } ] }
+EOF
+for addr in 203.0.113.200 2001:db8::8; do
+    check "список перед $addr исчез — осталось сужение своего списка" yes \
+        "$(has "$(cat "$tmp/missing.nft")" "$addr . 17 . 0-65535")"
+done
 
 # discord.srs — тот же случай на настоящем файле издателя.
 run dc env STEER_NFT_CONCAT=1 <<EOF
@@ -207,6 +243,11 @@ check "«весь трафик приложения» — правило без 
 check "… и набора у него нет" no "$(has "$P" 'set vpn_all_c0_e')"
 check "клиенты (source_ip_cidr) у канала на телефон сняты" yes "$(has "$(cat "$tmp/phone.err")" 'source_ip_cidr) сняты')"
 
+printf 'org.telegram.messenger 10123xyz 0\ncom.example.app 999999999999999999999999 0\n' > "$tmp/bad.list"
+run bad_uid env STEER_PLATFORM=android STEER_PACKAGES_LIST="$tmp/bad.list" < "$tmp/phone.json"
+check "битые UID в packages.list не ломают сборку" 0 "$rc"
+check "битые UID не задают клиентов" yes "$(has "$(cat "$tmp/bad_uid.err")" 'на устройстве нет (2)')"
+
 # ---- 11. таблица резолвера: выбор клауз и сужение -------------------------------------------
 # Семейство «46»: выход-интерфейс несёт IPv6, перевод v1 в модель его не отнимает.
 tab="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/mx_comp.json" 2>/dev/null)"
@@ -223,8 +264,10 @@ import json, sys
 r = [{"ip_cidr": ["10.%d.%d.%d/32" % (i >> 16 & 255, i >> 8 & 255, i & 255) for i in range(0, 34000, 2)]},
      {"network": ["udp"], "ip_cidr": ["192.0.2.0/24"], "port_range": ["50000:65535"]}]
 json.dump({"rules": r}, open(sys.argv[1], "w"))
+r[0]["ip_cidr"] = ["198.51.100.0/24"] + ["2001:db8::%x/128" % i for i in range(2, 34000, 2)]
+json.dump({"rules": r}, open(sys.argv[2], "w"))
 PY
-    python3 "$tmp/big.py" "$tmp/big.json"
+    python3 "$tmp/big.py" "$tmp/big.json" "$tmp/big6.json"
     python3 "$FIX/mksrs.py" "$tmp/big.json" "$tmp/big.srs"
     run big env STEER_NFT_CONCAT=1 <<EOF
 { "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
@@ -233,6 +276,13 @@ EOF
     check "большой смешанный список: принят" 0 "$rc"
     check "… составного набора нет" no "$(has "$(cat "$tmp/big.nft")" 'inet_proto')"
     check "… и сказано почему" yes "$(has "$(cat "$tmp/big.err")" 'элементов 17001 (больше 16384)')"
+    python3 "$FIX/mksrs.py" "$tmp/big6.json" "$tmp/big6.srs"
+    run big6 env STEER_NFT_CONCAT=1 <<EOF
+{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "big", "match": { "srs_file": "TMP/big6.srs" }, "out": "vpn" } ] }
+EOF
+    check "IPv6 тоже входит в предел составного набора" yes "$(has "$(cat "$tmp/big6.err")" 'элементов 17001 (больше 16384)')"
+    check "… и разбиение сохранило IPv6" yes "$(has "$(cat "$tmp/big6.nft")" '2001:db8::84ce')"
 fi
 
 # ---- 9. больше прежних пределов: 300 разных сужений в одном составном наборе ------------------
@@ -254,6 +304,43 @@ check "… первый порт на месте" yes "$(has "$M" '198.51.100.0/
 check "… последний порт на месте" yes "$(has "$M" '198.51.100.0/24 . 17 . 20598')"
 check "… все 300 ящиков" 300 "$(printf '%s' "$M" | grep -o '198.51.100.0/24 \. 17 \. ' | wc -l)"
 check "… без жалоб на пределы" "" "$(grep -E 'больше 64|не вошли' "$tmp/many.err")"
+
+python3 - "$tmp/twins.json" <<'PY'
+import json, sys
+rules = [{"ip_cidr": ["203.0.113.8/32"], "port": [8000+i]} for i in range(16)]
+rules[0]["ip_cidr"].append("2001:db8::8/128")
+json.dump(rules, open(sys.argv[1], "w"))
+PY
+python3 "$FIX/mksrs.py" "$tmp/twins.json" "$tmp/twins.srs"
+run twins env STEER_NFT_CONCAT=0 <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "a", "match": { "srs_file": "TMP/twins.srs" }, "out": "vpn" } ] }
+EOF
+check "IPv6 первого сужения .srs не совпадает с IPv4 шестнадцатого" 1 "$(grep -c 'set vpn_ip_c0_p16 {' "$tmp/twins.nft")"
+check "шестнадцатое сужение получило своё имя" yes "$(has "$(cat "$tmp/twins.nft")" 'set vpn_ip_c0_p16x {')"
+
+# Одна физическая строка — максимум один адрес, и только если она целая.
+printf '#%0510d192.0.3.88\n192.0.3.92\000хвост\n2001:db8::/ 64\nbad.example\n192.0.3.96 \t\r\n2001:db8::9 \r\n' 0 > "$tmp/lines.pfx"
+for mode in 0 1; do
+    run "lines$mode" env STEER_NFT_CONCAT="$mode" <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [ { "name": "lines", "match": { "prefixes_file": "TMP/lines.pfx", "srs_file": "FIX/mixed.srs" }, "out": "vpn" } ] }
+EOF
+    L="$(cat "$tmp/lines$mode.nft")"
+    check "длинный комментарий не даёт адреса ($mode)" no "$(has "$L" '192.0.3.88')"
+    check "адрес до нулевого байта пропущен ($mode)" no "$(has "$L" '192.0.3.92')"
+    check "битая длина IPv6 не даёт ни префикса, ни ::/0 ($mode)" no "$(printf '%s' "$L" | grep -Eq '2001:db8::/ 64|::/0 \.' && echo yes || echo no)"
+    check "пробелы в конце IPv4 допустимы ($mode)" yes "$(has "$L" '192.0.3.96')"
+    check "пробелы в конце IPv6 допустимы ($mode)" yes "$(has "$L" '2001:db8::9')"
+done
+printf '999.0.0.1\nfirst.example\n203.0.113.8\n' > "$tmp/lines.pfx"
+run sample env < "$tmp/lines0.json"
+check "после битого адреса названы первая доменная строка и её номер" yes "$(has "$(cat "$tmp/sample.err")" '2: «first.example»')"
+
+mkdir "$tmp/dir"
+sed "s|lines.pfx|dir|" "$tmp/lines0.json" > "$tmp/dir-list.json"
+run unreadable env < "$tmp/dir-list.json"
+check "каталог вместо списка не считается пустым файлом" yes "$(has "$(cat "$tmp/unreadable.err")" 'список канала не читается')"
 
 printf '\nsrsgen: %d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi
