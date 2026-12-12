@@ -158,6 +158,23 @@ void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now) {
     c->busy = clamp32(sum-rate);
     pthread_mutex_unlock(&lock);
 }
+static int valid_sni(const char *name, size_t size) {
+    if (!strcmp(name,"xst") || (size>=4 && !strcmp(name+size-4,".xst"))) return 0;
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET,name,&v4)==1)
+        return v4.s_addr!=0 && !IN_MULTICAST(ntohl(v4.s_addr));
+    if (inet_pton(AF_INET6,name,&v6)==1) {
+        char canon[INET6_ADDRSTRLEN];
+        return !IN6_IS_ADDR_UNSPECIFIED(&v6) && !IN6_IS_ADDR_V4MAPPED(&v6) &&
+               !IN6_IS_ADDR_MULTICAST(&v6) && inet_ntop(AF_INET6,&v6,canon,sizeof canon) && !strcmp(canon,name);
+    }
+    return strspn(name,"0123456789.")<size && xs_labels((const uint8_t *)name,size);
+}
+static int valid_pool(uint32_t ip, unsigned plen) {
+    if (plen<8 || plen>29 || (ip & (UINT32_MAX >> plen))) return 0;
+    return (ip>>24)==10 || (plen>=12 && (ip>>20)==0xac1) || (plen>=16 && (ip>>16)==0xc0a8);
+}
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now) {
     static const uint8_t zero[32];
     if (n < 132 || n > XP_MAX || (memcmp(b,"XSN2",4) && memcmp(b,"XSN3",4) && memcmp(b,"XSN4",4)) ||
@@ -171,7 +188,7 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
         out->pool=get32(p+32);
         out->plen=p[36];
         out->sni_n=p[37];
-        if (!out->sni_n || out->sni_n>16 || out->plen<8 || out->plen>30) return -1;
+        if (!out->sni_n || out->sni_n>16 || !valid_pool(out->pool,out->plen) || !memcmp(out->ca_hash,zero,32)) return -1;
         p+=38;
         for (unsigned i=0;i<out->sni_n;i++) {
             if (end-p<2 || !*p || *p>127 || end-p<=1+*p) return -1;
@@ -179,9 +196,7 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
             char *name=out->sni[i];
             memcpy(name,p,size);
             name[size]=0;
-            uint8_t ip[16];
-            if (strlen(name)!=size || (size>=4 && !strcmp(name+size-4,".xst")) ||
-                (!xs_labels(p,size) && inet_pton(AF_INET6,name,ip)!=1)) return -1;
+            if (strlen(name)!=size || !valid_sni(name,size)) return -1;
             for (unsigned j=0;j<i;j++) if (!strcmp(out->sni[j],name)) return -1;
             p+=size;
         }
