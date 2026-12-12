@@ -12,7 +12,7 @@ static void check_owner(int ok, const char *name) {
         owner_errors++;
     }
 }
-static int live_traces, live_trace_fail;
+static int live_traces, live_trace_fail, repair_traces;
 static int echo_mode, second_echo;
 static const char *live_colo;
 static int64_t last_handshake;
@@ -144,6 +144,7 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
         else pthread_mutex_unlock(probe_lock);
     }
     probes++;
+    if (fault == 13 && step == 1) verify_offset += 45;
     if (echo_mode) {
         int second = !strcmp(dst, "8.8.8.8");
         second_echo += second;
@@ -182,6 +183,10 @@ int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *own
 #else
     (void)owner_stop;
 #endif
+    if ((fault == 13 || fault == 14) && step == 1) {
+        repair_traces++;
+        return -1;
+    }
     memset(p, 0, sizeof *p);
     p->warp = p->warp_known = 1;
     strcpy(p->seen, "DE");
@@ -547,6 +552,37 @@ static void choose(void) {
     assert(replacement(&w, m, 0, 0) == other);
     w.candidates.n = 2;
     assert(replacement(&w, m, 0, 0) == shared);
+}
+static void repair_rollback(void) {
+    struct member *m = members;
+    m->strict = 0;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("scan snapshot", w.snapshot) >= 0 && !fflush(w.snapshot));
+    postlimit = calls + 1;
+    for (int i = 0; i < 2; i++) {
+        struct wb_work work = job;
+        work.t.slot = 1;
+        work.t.act = i ? WB_ROTATE : WB_REPICK;
+        struct wb_row row = {.slot = 1};
+        struct key_switch key = {0};
+        fault = 13 + i;
+        m->ok = 0;
+        repair_traces = 0;
+        change_one(&w, m, &work, &row, mono_s() + 420, &key);
+        struct wb_slot intent;
+        char ep[80];
+        check_owner(repair_traces == 1 && row.error && !strcmp(row.error, "geo_unknown") &&
+                    !strcmp(row.state, "rolled_back") && row.preserved && !m->recovery && m->ok && !holds &&
+                    !strcmp(m->reg.priv, "old") && wb_reg_matches_disk(m->reg_path, &m->reg) &&
+                    !wb_conf_endpoint(m->conf_path, ep, sizeof ep) && !strcmp(ep, "192.0.2.7:777") &&
+                    wb_slot_read(&intent, dir, m->stem) == 1,
+                    i ? "откат ключа и точки при сбое геопроверки" : "геопроверка после эха на 45-й секунде и откат");
+    }
+    fault = 0;
+    m->strict = 1;
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    assert(!owner_errors && calls == postlimit);
 }
 static void recovery_repick(void) {
     struct member *m = members + 2;
@@ -1159,6 +1195,7 @@ int main(int argc, char **argv) {
            strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
     optimization();
+    repair_rollback();
     recovery_repick();
     failed_discovery();
     uncertain_switch();

@@ -1648,10 +1648,13 @@ static int current_proof(struct member *m, struct proof *p) {
     int traffic;
     return session_proof(m, p, &traffic) > 0 && traffic;
 }
-enum verify_country { VERIFY_DEFAULT, VERIFY_RESERVE, VERIFY_MATCH };
+enum verify_country { VERIFY_DEFAULT, VERIFY_RESERVE, VERIFY_MATCH, VERIFY_REPAIR };
 static const char *verify(struct wb *w, struct member *m, struct proof *p, int64_t limit,
                           enum verify_country country, int *silent) {
-    int64_t end = mono_s() + 30;
+    /* На подъём AWG даём минуту. Геопроверка после позднего эха
+     * не должна отнимать время, оставленное для отката. */
+    int repair = m->awg && country != VERIFY_DEFAULT;
+    int64_t end = mono_s() + (repair ? 60 : 30);
     if (end > limit) {
         end = limit;
         silent = NULL; /* a shortened job deadline is not a full handshake test */
@@ -1683,8 +1686,10 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             usleep(100000);
             continue;
         }
+        int64_t finish = end;
         if (m->strict || country || !traffic) {
-            if (mono_s() + 20 > end)
+            if (repair && mono_s() <= end) finish = limit;
+            if (mono_s() + 20 > finish)
                 return "verify_timeout";
             memset(&p->geo, 0, sizeof p->geo);
             int trace = !wb_trace_dev(m->device, &p->geo, owner_stop) && p->geo.warp_known && p->geo.warp;
@@ -1701,7 +1706,7 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             wb_mq_stats(m->mq, &b);
             traffic = traffic && a.rx < b.rx && a.tx < b.tx;
         }
-        if (traffic && mono_s() <= end && current_proof(m, p))
+        if (traffic && mono_s() <= finish && current_proof(m, p))
             return NULL;
         usleep(100000);
     }
@@ -1862,6 +1867,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     int act = work->t.act;
     int recovering = m->recovery;
     int reregister = key && key->reregister;
+    int repair = key && m->awg && !m->ok;
     /* В scheduled решение о ротации принимает только сама политика. */
     int detect_key = key && m->awg && !reregister && !w->scheduled && act == WB_REPICK && !m->ok;
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
@@ -2095,7 +2101,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                 wb_work_phase(work, r->slot, "verify");
             enum verify_country country = attempt ? VERIFY_DEFAULT :
                 work->t.flags & WB_MATCH_COUNTRY ? VERIFY_MATCH :
-                cand && cand->ru_fallback ? VERIFY_RESERVE : VERIFY_DEFAULT;
+                cand && cand->ru_fallback ? VERIFY_RESERVE : repair ? VERIFY_REPAIR : VERIFY_DEFAULT;
             /* Оба замера должны дойти до конца. Ошибка применения или
              * чтения счётчиков при откате ничего не говорит о ключе. */
             int *probe = attempt ? (silent ? &rollback_silent : NULL)
