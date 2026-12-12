@@ -11,6 +11,7 @@
 
 #include "hy2wire.h"
 
+#define HY2_PINS_MAX 4
 #define HY2_HOP_RANGES 8        /* равно QC_HOP_RANGES (проверяет hy2conn.c) */
 
 struct hy2_node {
@@ -22,6 +23,7 @@ struct hy2_node {
     uint8_t insecure;           /* insecure=1: сертификат не проверяется */
     uint8_t has_pin;            /* pinSHA256 задан: проверяется отпечаток листа, а не цепочка */
     uint8_t pin[32];
+    uint8_t extra_pins[HY2_PINS_MAX - 1][32], extra_n;   /* ротация сертификатов */
     uint8_t obfs;               /* 1 — Salamander, 2 — Gecko (Salamander и нарезка пакетов рукопожатия) */
     char obfs_pass[HY2_OBFS_PASS_MAX + 1];
     uint16_t gecko_min, gecko_max;      /* размер датаграммы Gecko; 0 — умолчания эталона (512, 1200) */

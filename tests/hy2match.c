@@ -445,6 +445,18 @@ static void test_sub(void) {
     CHECK(hy2_parse_sub(one_port, nodes, 8, &st) == 1 && nodes[0].port == 8443 && !nodes[0].hop_n);
     CHECK(!hy2_parse_url("hy2://x@h?obfs=plain", nodes) && !nodes[0].obfs);
     CHECK(!hy2_parse_url("hy2://x@h?extra=%00", nodes));
+    #define PIN1 "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    #define PIN2 "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    CHECK(!hy2_parse_url("hy2://p@h?pinSHA256=" PIN1 "%2C" PIN2, nodes) && nodes[0].has_pin);
+    CHECK(!hy2_parse_url("hy2://p@h?pinSHA256=00-112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", nodes));
+    #define XRAY_PIN "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"h\",\"port\":443}," \
+        "\"streamSettings\":{\"tlsSettings\":{\"pinnedPeerCertSha256\":"
+    CHECK(!hy2_parse_sub(XRAY_PIN "\"" PIN1 ",broken\"}}}", nodes, 8, &st) && st.skipped == 1);
+    CHECK(hy2_parse_sub(XRAY_PIN "[\"" PIN1 "\",\"" PIN2 "\"]}}}", nodes, 8, &st) && nodes[0].has_pin);
+    CHECK(!hy2_parse_sub(XRAY_PIN "{} }}}", nodes, 8, &st) && st.skipped == 1);
+    #undef XRAY_PIN
+    #undef PIN1
+    #undef PIN2
     /* salamander с packetSize в Xray-core — Gecko. */
     const char *js2 =
         "[{\"outbounds\":[{\"protocol\":\"hysteria\",\"tag\":\"g\",\"settings\":{\"version\":2,\"address\":\"g.example\",\"port\":443},"

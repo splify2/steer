@@ -74,6 +74,7 @@
 #include "stack.h"
 #include "hy2conn.h"
 #include "quic.h"
+#include "scrypto.h"
 #include "roots.h"
 #include "tun.h"
 
@@ -367,7 +368,8 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
      * проверялся, по hysteria2 не поднимался: файла роутера там нет (по PR #16). Нужен и здесь, а не
      * только в общем контексте рабочего: замер узла (hy2_probe) идёт со своим. */
     c->ca_file = tls_cert_roots();
-    if (n->has_pin) c->pin_sha256 = n->pin;
+    if (n->extra_n) c->insecure = 1;    /* сам список проверяем в auth_begin, до передачи пароля */
+    else if (n->has_pin) c->pin_sha256 = n->pin;
     else c->tls = tls;                  /* с отпечатком цепочка не проверяется — свой контекст без корней */
     /* Скорость: заданный up включает Brutal сразу, без него — BBR. Ответ сервера на авторизацию
      * может это изменить (apply_cc). */
@@ -407,7 +409,24 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
 
 /* Начало сессии HTTP/3: управляющий поток с SETTINGS и запрос POST /auth. Вызывается, когда
  * рукопожатие QUIC завершено. Возвращает 0 или причину. */
+/* Через границу net1 передаётся только один отпечаток. Для ротации запрашиваем
+ * лист в том же колбэке рукопожатия, и у пробы, и у рабочего. */
+static int pin_matches(struct qc *q, const struct hy2_node *n) {
+    uint8_t hash[32];
+    uint8_t *der = malloc(65536);
+    if (!der) return 0;
+    int len = qc_peer_cert(q, der, 65536);
+    int ok = len > 0 && !sc_hash(SC_SHA256, der, (size_t)len, hash);
+    free(der);
+    if (!ok) return 0;
+    if (!memcmp(hash, n->pin, sizeof hash)) return 1;
+    for (unsigned i = 0; i < n->extra_n; i++)
+        if (!memcmp(hash, n->extra_pins[i], sizeof hash)) return 1;
+    return 0;
+}
+
 static const char *auth_begin(struct qc *q, const struct hy2_node *n, int64_t *asid) {
+    if (n->extra_n && !pin_matches(q,n)) return "сертификат сервера не совпал с pinSHA256";
     uint8_t b[1400];
     int64_t ctl;
     if (qc_stream_open_uni(q, &ctl) != 0) return "не открылся управляющий поток HTTP/3";

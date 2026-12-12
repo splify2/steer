@@ -6,6 +6,7 @@
 #include "hy2conn.h"
 #include "stack.h"
 #include "quic.h"
+#include "scrypto.h"
 
 unsigned hy2c_test_busy(void);
 uint64_t hy2c_test_sent(void);
@@ -37,6 +38,12 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct 
     *q = u;
     next_sid = 0;
     return 0;
+}
+int qc_peer_cert(struct qc *q, uint8_t *out, size_t cap) {
+    (void)q; (void)cap; *out = 5; return 1;
+}
+int sc_hash(enum sc_hash h, const void *d, size_t n, unsigned char *out) {
+    (void)h; (void)n; memset(out, *(const uint8_t *)d, 32); return 0;
 }
 int qc_fd(const struct qc *q) { (void)q; return 1; }
 void qc_free(struct qc *q) { (void)q; }
@@ -94,6 +101,18 @@ static void test_auth(void) {
     probe_fin = 1;
     hy2_probe(&node, 3, why, sizeof why, NULL);
     check("обрыв HEADERS сразу завершает пробу", 1, runs);
+
+    node.has_pin = node.extra_n = 1;
+    node.insecure = 1;
+    worker_start();
+    check("без совпадения пароль не отправлен", 0, next_sid);
+    check("несовпадение всех отпечатков закрывает QUIC", 1, closures);
+    hy2c_loop_stop();
+    memset(node.extra_pins[0], 5, 32);
+    worker_start();
+    check("совпал второй отпечаток, начата авторизация", 4, next_sid);
+    hy2c_loop_stop();
+    node.has_pin = node.extra_n = node.insecure = 0;
 
     clock_ms = 100;
     worker_start();

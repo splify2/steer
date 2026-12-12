@@ -163,16 +163,26 @@ static int gecko_size(struct hy2_node *n, const char *value, int max) {
     return 0;
 }
 
-static int parse_pin(const char *s, uint8_t out[32]) {
-    size_t k = 0;
-    for (; *s; s++) {
-        if (*s == ':') continue;
-        int hi = hexv(s[0]), lo = s[1] ? hexv(s[1]) : -1;
-        if (hi < 0 || lo < 0 || k >= 32) return -1;
-        out[k++] = (uint8_t)(hi * 16 + lo);
-        s++;
+/* 3x-ui передаёт все отпечатки через запятую, Xray допускает пробелы вокруг них. */
+static int add_pins(struct hy2_node *n, const char *s) {
+    for (;;) {
+        if (n->extra_n >= HY2_PINS_MAX - 1) return -1;
+        uint8_t *pin = n->has_pin ? n->extra_pins[n->extra_n++] : n->pin;
+        size_t k = 0;
+        while (*s == ' ') s++;
+        while (*s && *s != ',' && *s != ' ') {
+            if (*s == ':' || *s == '-') { s++; continue; }
+            int hi = hexv(s[0]), lo = hexv(s[1]);
+            if (hi < 0 || lo < 0 || k == 32) return -1;
+            pin[k++] = (uint8_t)(hi * 16 + lo);
+            s += 2;
+        }
+        if (k != 32) return -1;
+        n->has_pin = 1;
+        while (*s == ' ') s++;
+        if (!*s) return 0;
+        if (*s++ != ',') return -1;
     }
-    return k == 32 ? 0 : -1;
 }
 
 static int truthy(const char *v) {
@@ -307,11 +317,10 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         else if (!strcasecmp(k, "insecure")) n->insecure = truthy(val);
         else if (!strcasecmp(k, "pinSHA256")) {
             if (val[0]) {
-                if (parse_pin(val, n->pin) != 0) {
+                if (n->has_pin || add_pins(n, val)) {
                     snprintf(n->skip_reason, sizeof n->skip_reason, "pinSHA256 не разбирается");
                     return 1;
                 }
-                n->has_pin = 1;
             }
         } else if (!strcasecmp(k, "obfs")) set_str(obfs, sizeof obfs, val, strlen(val));   /* имя вида: длинное — «не поддержан» */
         else if (!strcasecmp(k, "obfs-password") || !strcasecmp(k, "obfs_password"))
@@ -528,19 +537,20 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     j_fld(j, hs, "auth", n, n->auth, sizeof n->auth);
     int tls = j_get(j, ss, "tlsSettings");
     j_fld(j, tls, "serverName", n, n->sni, sizeof n->sni);
-    char pins[400];
-    int pin_rc = j_get_str(j, tls, "pinnedPeerCertSha256", pins, sizeof pins);
-    if (pin_rc == -2) {
-        snprintf(n->skip_reason, sizeof n->skip_reason, "pinnedPeerCertSha256 не разбирается");
-        return 1;
-    }
-    if (pin_rc == 0 && pins[0]) {
-        /* Список через запятую; сверяется отпечаток листа — берём первый (подмена цепочки из
-         * нескольких отпечатков в эталоне нужна ротации сертификатов, у нас это узел на выбор). */
-        char *c = strchr(pins, ',');
-        if (c) *c = '\0';
-        if (parse_pin(pins, n->pin) != 0) { snprintf(n->skip_reason, sizeof n->skip_reason, "pinnedPeerCertSha256 не разбирается"); return 1; }
-        n->has_pin = 1;
+    int pins = j_get(j, tls, "pinnedPeerCertSha256");
+    if (pins >= 0) {
+        int array = j->t[pins].type == J_ARR;
+        int count = array ? j->t[pins].size : 1;
+        int t = pins + array;
+        for (int i = 0; i < count; i++, t = j_next(j,t)) {
+            char part[HY2_PINS_MAX * 100];
+            g_jcut = 0;
+            if (j->t[t].type != J_STR || j_str(j,t,part,sizeof part) || g_jcut ||
+                ((array || *part) && add_pins(n, part))) {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "pinnedPeerCertSha256 не разбирается");
+                return 1;
+            }
+        }
     }
     int fm = j_get(j, ss, "finalmask");
     int udp = j_get(j, fm, "udp");

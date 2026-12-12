@@ -733,8 +733,8 @@ static int mgf_of(enum sc_hash h) {
         case SC_SHA256: return WC_MGF1SHA256;
         case SC_SHA384: return WC_MGF1SHA384;
         case SC_SHA512: return WC_MGF1SHA512;
+        default: return WC_MGF1NONE;
     }
-    return WC_MGF1NONE;
 }
 
 static int verify_rsa(const unsigned char *spki, word32 spki_n, enum sc_sig_alg alg,
