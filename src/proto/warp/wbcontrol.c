@@ -771,9 +771,13 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         failure = "helper_unavailable";
         goto end;
     }
-    DIR *d = fdopendir(dup(dir));
-    if (!d)
+    int scan_fd = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    if (scan_fd < 0) goto end;
+    DIR *d = fdopendir(scan_fd);
+    if (!d) {
+        close(scan_fd);
         goto end;
+    }
     int ids = 0;
     struct dirent *ent;
     for (;;) {
@@ -793,8 +797,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         }
         if (now - item.created >= DAY) {
             char detail[300];
-            const char *side[] = {":phase-", ":rows-"};
-            for (size_t k = 0; k < 2; k++) {
+            const char *side[] = {":phase-", ":rows-", ":result-"};
+            for (size_t k = 0; k < sizeof side / sizeof side[0]; k++) {
                 snprintf(detail, sizeof detail, "%s%s", side[k], ent->d_name);
                 if (unlinkat(dir, detail, 0) && errno != ENOENT) {
                     ids = -1;
@@ -808,8 +812,7 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             }
             if (ids < 0)
                 break;
-            snprintf(detail, sizeof detail, ":result-%s", ent->d_name);
-            if ((unlinkat(dir, detail, 0) && errno != ENOENT) || unlinkat(dir, ent->d_name, 0)) {
+            if (unlinkat(dir, ent->d_name, 0)) {
                 ids = -1;
                 break;
             }
