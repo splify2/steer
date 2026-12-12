@@ -45,6 +45,7 @@ struct wb_reg_plan {
     size_t n;
     int reregister;   /* dead-key recovery has a separate durable per-member limit */
     int verify_cached; /* legacy cached profile not serving an active slot */
+    int (*on_admit)(void *); /* под блокировкой бюджета до первого запроса */
     /* 0 = usable, 1 = no handshake, -1 = cannot test locally. */
     int (*verify)(void *, const struct wb_reg *, int64_t deadline_ms);
     void *arg;

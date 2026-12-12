@@ -179,7 +179,7 @@ static const char *reg_error(const char *s) {
     return "registration_failed";
 }
 static int identity_free(const void *, const char *, const struct wb_reg *);
-static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, int reregister,
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, struct wb *repair,
                             const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn);
 static int member_reg(struct member *m) {
     char why[256] = "";
@@ -205,7 +205,7 @@ static int member_reg(struct member *m) {
             return -1;
         }
     }
-    if (provision_member(m, 0, m->reg_path, NULL, 0, m->ip, m->port, m->pair, &r, why, sizeof why)) {
+    if (provision_member(m, 0, m->reg_path, NULL, NULL, m->ip, m->port, m->pair, &r, why, sizeof why)) {
         if (owner_stop && *owner_stop) {
             wb_reg_wipe(&r);
             return -1;
@@ -614,12 +614,15 @@ static int mq_config(const struct wb_reg *reg, const struct member *m, struct wb
 }
 
 struct reg_probe {
+    struct wb *repair;
     const struct member *m;
     const char *ip, *dir;
     unsigned port;
     int mq, obfs;
     struct wb_pair pair;
 };
+
+static int key_admitted(void *arg);
 
 static int reg_verify(void *arg, const struct wb_reg *r, int64_t end) {
     const struct reg_probe *p = arg;
@@ -666,7 +669,7 @@ static int reg_verify(void *arg, const struct wb_reg *r, int64_t end) {
     return rc;
 }
 
-static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, int reregister,
+static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, struct wb *repair,
                             const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn) {
     const struct wb *w = m->owner;
     const struct pkj *cfg = w->po ? w->po->output : NULL;
@@ -700,9 +703,10 @@ static int provision_member(struct member *m, int64_t deadline, const char *path
         strcpy(list[0].name, m->over);
         n++;
     }
-    struct reg_probe probe = {.m = m, .ip = ip, .port = port, .dir = w->st, .obfs = w->obfs,
+    struct reg_probe probe = {.repair = repair, .m = m, .ip = ip, .port = port, .dir = w->st, .obfs = w->obfs,
                               .mq = w->mq, .pair = pair};
-    struct wb_reg_plan plan = {.paths = list, .n = n, .reregister = reregister,
+    struct wb_reg_plan plan = {.paths = list, .n = n, .reregister = !!repair,
+                               .on_admit = repair ? key_admitted : NULL,
                                .verify_cached = m == &w->scan || (!rotate && !m->ip[0]),
                                .verify = reg_verify, .arg = &probe, .owner_stop = owner_stop};
     struct wb_route rt = {.mark = m->sock_mark};
@@ -1956,11 +1960,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             close(lease);
             snprintf(rotate_path, sizeof rotate_path, "%s/%s.rotate", w->etc, m->stem);
             wb_work_phase(work, r->slot, "register");
-            if (reregister)
-                LOG("%s: нет рукопожатия WARP%s — перерегистрирую\n", m->name,
-                    key->fresh ? " (точка отвечает ключу разведки)" :
-                    cand ? " (повторная попытка)" : " (нет подтверждения ключа, туннель не ожил)");
-            if (provision_member(m, prepare, rotate_path, m->name, reregister, pt.ip, pt.port,
+            if (provision_member(m, prepare, rotate_path, m->name, reregister ? w : NULL, pt.ip, pt.port,
                                  shape ? shape->pair : m->pair,
                                  &rotated, r->detail, sizeof r->detail)) {
                 r->error = cancel_reason() ?: reg_error(r->detail);
@@ -2403,8 +2403,23 @@ static const char *check_budget(struct member *m, enum budget_use use, int64_t *
     wb_budget_end(&b);
     return e;
 }
-/* A known rejected key stays on this path even when admission is deferred:
- * neither a cooldown nor exhaustion is a reason to run another endpoint scan. */
+/* Между предварительной проверкой и регистрацией квитанцию может
+ * забрать сосед. Записываем попытку только после фактического допуска. */
+static int key_admitted(void *arg) {
+    const struct reg_probe *p = arg;
+    struct wb *w = p->repair;
+    size_t i = p->m - w->m;
+    struct wb_clock c;
+    int bad = 1;
+    pthread_mutex_lock(&w->counters);
+    if (!w->fix_bad && !wb_clock_read(&c) && wf_key_start(w->fix.key + i, &c)) {
+        w->fix.slot[i].running = 1;
+        bad = fix_save(w);
+    }
+    pthread_mutex_unlock(&w->counters);
+    if (!bad) LOG("%s: нет рукопожатия WARP — перерегистрирую\n", p->m->name);
+    return bad;
+}
 static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, struct key_switch *key) {
     size_t i = m - w->m;
     if (cancel_reason()) return 0;
@@ -2442,14 +2457,6 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
     int lease = -1;
     if (!e) e = phase(&q, OG_CHECK, &lease);
     pthread_mutex_lock(&w->counters);
-    if (!e) {
-        if (w->fix_bad || wb_clock_read(&c) || !wf_key_start(k, &c))
-            e = "io_error";
-        else {
-            w->fix.slot[i].running = 1;
-            if (fix_save(w)) e = "io_error";
-        }
-    }
     if (e) {
         snprintf(m->paused, sizeof m->paused, "%s", e);
         m->retry_at = wait > 0 && wait < INT64_MAX - time(NULL) ? time(NULL) + wait : 0;
@@ -2466,13 +2473,15 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
     struct wb_row row = {.slot = job->t.slot};
     change_one(w, m, job, &row, mono_s() + 360, key);
     if (row.error) {
-        LOG("%s: перерегистрация WARP: %s\n", m->name, row.error);
-        if (!strcmp(row.error, "rate_limited")) {
-            pthread_mutex_lock(&w->counters);
-            strcpy(m->paused, "rate_limited");
+        pthread_mutex_lock(&w->counters);
+        int started = w->fix.slot[i].running;
+        if (!started || !strcmp(row.error, "rate_limited")) {
+            snprintf(m->paused, sizeof m->paused, "%s", row.error);
             if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) m->retry_at = time(NULL) + row.retry;
-            pthread_mutex_unlock(&w->counters);
         }
+        pthread_mutex_unlock(&w->counters);
+        if (!started) return changed;
+        LOG("%s: перерегистрация WARP: %s\n", m->name, row.error);
     } else {
         row.state = "reregistered";
     }

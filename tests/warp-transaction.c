@@ -261,6 +261,11 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
         const struct reg_probe *probe = plan->arg;
         assert(!strcmp(probe->ip, "192.0.2.79") && probe->port == 987 && probe->obfs &&
                probe->pair.mask == 2 && probe->pair.junk == 1);
+        if (key_reject == 3) {
+            snprintf(why, n, "busy");
+            return -1;
+        }
+        assert(plan->on_admit && !plan->on_admit(plan->arg));
         key_attempts++;
         if (key_reject == 1) {
             block_budget();
@@ -729,6 +734,12 @@ static void rejected_key_repair(void) {
                 "отказ WAN не тратит попытку ключа");
     offline = 0;
     assert(!owner_errors);
+    key_reject = 3;
+    auto_one(&w, 2, 0);
+    check_owner(key_attempts == 1 && !wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 1 &&
+                !w.fix.slot[2].running && !strcmp(m->paused, "busy"), "гонка за бюджет не тратит попытку ключа");
+    assert(!owner_errors);
+    key_reject = 2;
     assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
     fake.up += WF_KEY_INTERVAL;

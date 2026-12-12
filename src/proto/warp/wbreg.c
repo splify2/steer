@@ -776,8 +776,13 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             snprintf(why, wn, "registration_failed");
             goto end;
         }
+        if (guard && !guard(owner, path, r)) {
+            snprintf(why, wn, "register_outcome_unknown");
+            goto end;
+        }
         x.attempt_host = wb_reg_api_host(r->api);
     }
+    if (plan && plan->on_admit && plan->on_admit(plan->arg)) goto io_error;
 next:
     if (plan) {
         const struct wb_reg_path *p = &plan->paths[pi];
@@ -790,7 +795,7 @@ next:
         if (made < 0) goto end;
         if (made > 0) goto advance;
     }
-    if (guard && !guard(owner, path, r)) {
+    if (!(plan && staged) && guard && !guard(owner, path, r)) {
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
     }
