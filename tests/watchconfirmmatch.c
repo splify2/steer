@@ -8,6 +8,7 @@
 #include "state.h"
 #include "plugin.h"
 #include "unit.h"
+#include "jsonr.h"
 #include <string.h>
 
 void supd_fixture_event(struct steerd *, struct helper *, const char *line);
@@ -35,6 +36,33 @@ static void reset(int on, int hold, int running) {
 #define DOWN "{\"ev\":\"down\"}"
 
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
+
+static void retired(void) {
+    for (int i = 0; i < 3; i++) {
+        reset(1, 0, 0);
+        h.gone = i == 0;
+        h.restart = i == 1;
+        if (i == 2) h.reselect_until_ms = -1;
+        event(UP);
+        check("запоздалый up уходящего процесса не поднимает выход", 1,
+              !h.st.known && !h.st.up && !arms);
+    }
+}
+
+static void hello_args(void) {
+    for (int i = 0; i < 2; i++) {
+        reset(1, 0, 0);
+        strcpy(h.plugin, "vless");
+        char line[256];
+        snprintf(line, sizeof(line), "{\"ev\":\"hello\",%s\"%s\":\"%090d\"}",
+                 i ? "\"api\":\"" STEER_API_VERSION "\"," : "", i ? "mod" : "api", 0);
+        event(line);
+        struct js j = { h.st.why_args };
+        struct err e = {0};
+        check("длинное поле hello: аргументы отказа остаются JSON", 1,
+              h.rejected && strstr(h.st.why_args, "0\",\"2\":") && !js_skip(&j, &e) && !*j.p && strstr(h.st.why_args, "\"plugin\""));
+    }
+}
 
 static void why_text(void) {
     /* A valid reason must stay valid at the fixed-size boundaries in ctl. */
@@ -93,5 +121,7 @@ int main(void) {
     plat_select("openwrt");
     why_text();
     pool_device();
+    retired();
+    hello_args();
     return unit_done("watchconfirmmatch");
 }

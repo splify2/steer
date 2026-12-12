@@ -361,19 +361,19 @@ static void plug_hello(struct supd *s, struct helper *h, const struct evline *e)
     }
     unsigned pa = 0, pi = 0, ka = 0, ki = 0;
     if (sscanf(api, "%u.%u", &pa, &pi) != 2 || sscanf(STEER_API_VERSION, "%u.%u", &ka, &ki) != 2 || pa != ka || pi > ki) {
-        char a[160], aj[96];
+        char a[41], aj[96];
         snprintf(why, sizeof(why), "говорит steer-api %.16s, ядро — %s", api, STEER_API_VERSION);
         steerd_json_str(a, sizeof(a), api);
-        snprintf(aj, sizeof(aj), "{\"1\":%.40s,\"2\":\"%s\"}", a, STEER_API_VERSION);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":\"%s\"}", a, STEER_API_VERSION);
         mod_reject(s, h, why, "supd.hello_api_mismatch", aj);
         return;
     }
     if (mod && strcmp(mod, h->plugin) != 0) {
-        char a[160], b[160], aj[400];
+        char a[71], b[71], aj[160];
         snprintf(why, sizeof(why), "представился плагином %.32s, а запущен как %.32s", mod, h->plugin);
         steerd_json_str(a, sizeof(a), mod);
         steerd_json_str(b, sizeof(b), h->plugin);
-        snprintf(aj, sizeof(aj), "{\"1\":%.70s,\"2\":%.70s}", a, b);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":%s}", a, b);
         mod_reject(s, h, why, "supd.hello_wrong_mod", aj);
         return;
     }
@@ -577,6 +577,9 @@ static void ev_active(struct helper_state *st, const struct evline *e) {
 }
 
 static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *ep) {
+    /* В трубе остались сообщения старого процесса. Даже если выход уже вернули под
+     * тем же именем, его маршрут и готовность прежний процесс менять не должен. */
+    if (h->gone || h->restart || h->reselect_until_ms < 0) return;
     const struct evline e = *ep;
     struct helper_state *st = &h->st;
     long v, t;
