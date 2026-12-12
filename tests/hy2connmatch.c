@@ -19,6 +19,7 @@ static struct qc_cfg opened;
 static void *user;
 static uint64_t clock_ms, drops, received;
 static unsigned closures, ready;
+static int ready_rc;
 static int probe_fin, advance;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
@@ -29,7 +30,7 @@ static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 /* Ноль у стека означает переход на системные часы, даже в первую миллисекунду. */
 uint64_t stack_now_ns(void) { return clock_ms * 1000000 + 1; }
 int stack_loop_watch(int fd) { (void)fd; return 0; }
-void stack_sess_ready(void *s, int r) { (void)s; (void)r; ready++; }
+void stack_sess_ready(void *s, int r) { (void)s; ready_rc = r; ready++; }
 void stack_sess_rx(void *s) { (void)s; }
 void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
@@ -210,6 +211,21 @@ static void test_fast_open(void) {
     hy2c_loop_stop();
 }
 
+static void test_network(void) {
+    for (int udp = 0; udp <= 1; udp++) {
+        struct hy2_flow f = {.dst={127,0,0,1}, .dport=80, .udp=udp};
+        node.no_tcp = !udp;
+        node.no_udp = udp;
+        worker_start();
+        ready = 0;
+        hy2c_connect(&f,3);
+        check("запрещённый подпиской транспорт сразу отклонён", 1, ready == 1 && ready_rc == HY2E_NETWORK);
+        check("нет ожидающего потока", 1, !f.q);
+        hy2c_loop_stop();
+    }
+    node.no_tcp = node.no_udp = 0;
+}
+
 static void test_down_log(void) {
     const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
     FILE *log = tmpfile();
@@ -315,6 +331,7 @@ int main(void) {
     test_auth();
     test_options();
     test_fast_open();
+    test_network();
     test_down_log();
     test_brutal();
     return unit_done("hy2connmatch");

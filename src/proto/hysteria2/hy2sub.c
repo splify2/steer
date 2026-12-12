@@ -835,17 +835,21 @@ static int sb_ports(const struct js *j, int t, struct hy2_node *n) {
     return node_ports(n,ports,"server_ports");
 }
 
-static int sb_network(const struct js *j, int t) {
+static int sb_network(const struct js *j, int t, struct hy2_node *n) {
     if (t < 0) return 1;
     int array = j->t[t].type == J_ARR;
-    int tcp = 0, udp = 0, k = t + array;
-    for (int c = 0; c < (array ? j->t[t].size : 1); c++, k = j_next(j,k)) {
+    int count = array ? j->t[t].size : 1;
+    if (!count) return 1;
+    n->no_tcp = n->no_udp = 1;
+    int k = t + array;
+    for (int c = 0; c < count; c++, k = j_next(j,k)) {
         char net[16];
-        if (j_str(j,k,net,sizeof net)) return 0;
-        if (!strcmp(net,"tcp")) tcp = 1;
-        if (!strcmp(net,"udp")) udp = 1;
+        if (j->t[k].type != J_STR || j_str(j,k,net,sizeof net)) return 0;
+        if (!strcmp(net,"tcp")) n->no_tcp = 0;
+        else if (!strcmp(net,"udp")) n->no_udp = 0;
+        else return 0;
     }
-    return tcp && udp;
+    return 1;
 }
 
 static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
@@ -877,7 +881,7 @@ static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
         n->port = (uint16_t)v;
     }
     char tmp[64];
-    if (!sb_network(j,j_get(j,ob,"network")) ||
+    if (!sb_network(j,j_get(j,ob,"network"),n) ||
         j_option(j,ob,"hop_interval",tmp,sizeof tmp) || (*tmp && hop_period(n,tmp,0)) ||
         j_option(j,ob,"hop_interval_max",tmp,sizeof tmp) || (*tmp && hop_period(n,tmp,1))) goto unsupported;
     if (json_options(j,ob,n)) return 1;
@@ -1040,7 +1044,7 @@ static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list,
     static const char *const keys[] = {
         "type","name","server","port","password","sni","skip-cert-verify","fingerprint",
         "obfs","obfs-password","obfs-min-packet-size","obfs-max-packet-size",
-        "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<",NULL
+        "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<","udp",NULL
     };
     struct hy2_node n = {.hop_s=30};
     unsigned seen = 0, port = 0;
@@ -1080,6 +1084,10 @@ static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list,
         else if (!strcmp(key,"up")) n.up_bps = hy2_parse_bandwidth(v);
         else if (!strcmp(key,"down")) n.down_bps = hy2_parse_bandwidth(v);
         else if (!strcmp(key,"fast-open")) n.fast_open = truthy(v);
+        else if (!strcmp(key,"udp")) {
+            if (!strcasecmp(v,"false") || !strcmp(v,"0")) n.no_udp = 1;
+            else if (!truthy(v)) bad = 1;
+        }
         else if (*v) bad = 1;
     }
     if (!ours) { st->foreign++; return 0; }

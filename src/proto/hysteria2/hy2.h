@@ -35,6 +35,7 @@ struct hy2_node {
     unsigned idle_ms, keepalive_ms;
     unsigned init_stream, max_stream, init_conn, max_conn; /* байт на узел */
     uint8_t fast_open;
+    uint8_t no_tcp, no_udp;    /* явное ограничение транспорта в подписке */
     /* Первое поле, не влезшее в свой буфер: узел с урезанным паролем или SNI выглядит исправным и не
      * авторизуется без единого слова причины. node_check отвергает такой узел с названием и шириной.
      * NULL — всё влезло; имя узла в счёт не идёт. */

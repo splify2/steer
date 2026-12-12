@@ -190,7 +190,11 @@ def check(tmp, kind, pin):
                   "stream_receive_window": "16 KiB", "connection_receive_window": "32 KiB",
                   "idle_timeout": "4s", "keep_alive_period": "2s", "hop_interval": "5s",
                   "hop_interval_max": "5s", "up_mbps": 12, "down_mbps": 20}
+            sb["network"] = "tcp"
             exercise(tmp, kind, "sing-box, простой и прыжки", json.dumps({"outbounds": [sb]}), delay=6.5)
+        udp_only = {"type": "hysteria2", "server": IP, "server_port": port, "password": AUTH,
+                    "network": ["udp"], "tls": {"enabled": True, "server_name": "localhost"}}
+        exercise(tmp, kind, "sing-box только UDP", json.dumps(udp_only), "udp")
     for mask in ("salamander", "gecko"):
         with server(tmp, kind, mask) as port:
             url = f"hysteria2://{auth}@{IP}:1?sni=localhost&mport={port}&obfs={mask}&obfs-password=one+%2B+two"
@@ -199,7 +203,7 @@ def check(tmp, kind, pin):
             exercise(tmp, kind, mask, url + "&insecure=1&alpn=h3&vendor=1")
             yaml = (f"proxies:\n  - type: hysteria2\n    name: test\n    password: '{AUTH}'\n"
                     f"    server: {IP}\n    port: {port}\n    sni: localhost\n    fingerprint: {pin}\n"
-                    f"    obfs: {mask}\n    obfs-password: '{PSK}'\n    up: 12 Mbps\n    down: 20 Mbps\n"
+                    f"    obfs: {mask}\n    obfs-password: '{PSK}'\n    up: 12 Mbps\n    down: 20 Mbps\n    udp: false\n"
                     "    obfs-min-packet-size: 600\n    obfs-max-packet-size: 900\n")
             exercise(tmp, kind, "Mihomo " + mask, yaml)
             opts = {"password": PSK}

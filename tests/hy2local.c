@@ -43,10 +43,16 @@ int stack_run_ex(const struct tun_out *o, const struct dialer *d, const struct s
     uint64_t until = now() + 12000;
     hy2c_loop_start(0,1);
     hy2c_loop_poll(0);
+    if (node->no_tcp || node->no_udp) {
+        struct hy2_flow denied = f;
+        denied.udp = !udp;
+        if (hy2c_connect(&denied,4) || ready != 1 || result != HY2E_NETWORK || denied.q) return 10;
+        ready = 0;
+    }
     if (hy2c_connect(&f,4)) return 1;
     while (!ready && now() < until) if (pump()) return 1;
     hy2c_status(&st);
-    if (ready != 1 || result || !st.up || !st.udp_ok || st.brutal_bps != node->up_bps ||
+    if (ready != 1 || result || !st.up || st.udp_ok != !node->no_udp || st.brutal_bps != node->up_bps ||
         (!udp && f.opening != node->fast_open)) {
         fprintf(stderr,"открытие %d, код %d, скорость %llu, %s\n",ready,result,
                 (unsigned long long)st.brutal_bps,st.err);

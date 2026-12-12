@@ -345,6 +345,7 @@ static void test_mihomo(void) {
     char dec[200];
     CHECK(hy2_parse_sub(hy2_sub_text(encoded,strlen(encoded),dec,sizeof dec),&n,1,&st)==1 &&
           !strcmp(n.auth,"hi") && n.port==1234);
+    CHECK(hy2_parse_sub(MI "udp: false}",&n,1,&st)==1 && n.no_udp);
     #undef MI
 }
 
@@ -386,6 +387,10 @@ static void test_panels(void) {
     const char *binary = "aHkyOi8vcEBoAGp1bms=";
     char decoded[64];
     CHECK(!hy2_parse_sub(hy2_sub_text(binary,strlen(binary),decoded,sizeof decoded),&n,1,&st));
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":\"tcp\"}",&n,1,&st)==1 && n.no_udp && !n.no_tcp);
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"udp\"]}",&n,1,&st)==1 && n.no_tcp && !n.no_udp);
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[]}",&n,1,&st)==1 && !n.no_udp && !n.no_tcp);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"tcp\",\"udp\",\"sctp\"]}",&n,1,&st));
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"

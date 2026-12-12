@@ -265,6 +265,7 @@ const char *hy2c_strerror(int rc) {
     case HY2E_TIMEOUT: return "узел не ответил вовремя";
     case HY2E_DOWN: snprintf(buf, sizeof buf, "нет соединения с узлом: %s", g_lasterr); return buf;
     case HY2E_DENIED: snprintf(buf, sizeof buf, "сервер отказал: %s", g_lasterr); return buf;
+    case HY2E_NETWORK: return "транспорт выключен в подписке";
     case HY2E_NOUDP: return "сервер не принимает UDP";
     case HY2E_BUSY: return "нет свободных потоков";
     case HY2E_SYS: return "нет памяти или соединение с узлом не заведено";
@@ -1101,6 +1102,11 @@ static void start_flow(struct hy2_flow *f) {
 int hy2c_connect(struct hy2_flow *f, int timeout_s) {
     struct hq *h = H;
     if (!h) { snprintf(g_lasterr, sizeof g_lasterr, "соединение с узлом не заведено"); return HY2E_SYS; }
+    /* Локальный запрет не говорит о состоянии сервера. */
+    if (f->udp ? g_node->no_udp : g_node->no_tcp) {
+        stack_sess_ready(f, HY2E_NETWORK);
+        return 0;
+    }
     uint64_t now = now_ms();
     f->q = h;
     f->state = FL_WAIT;
@@ -1198,7 +1204,7 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     __atomic_store_n(&h->rx_at_ms, h->status_at_ms, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
     h->st.up = 1;
-    h->st.udp_ok = r.udp;
+    h->st.udp_ok = r.udp && !g_node->no_udp;
     h->st.brutal = eff != 0;
     h->st.brutal_bps = eff;
     h->st.hs_ms = (uint32_t)(now_ms() - h->hs_start_ms);
@@ -1209,7 +1215,7 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
     fprintf(stderr, LOG_I2 "hysteria2: узел %s принял авторизацию за %u мс (%s%s%s%s)%s\n",
             g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : "BBR",
-            r.udp ? ", UDP" : ", без UDP", g_node->obfs == 2 ? ", Gecko" : g_node->obfs ? ", Salamander" : "",
+            h->st.udp_ok ? ", UDP" : ", без UDP", g_node->obfs == 2 ? ", Gecko" : g_node->obfs ? ", Salamander" : "",
             g_node->hop_n ? ", прыжки по портам" : "", who);
     start_waiting(h);
 }
