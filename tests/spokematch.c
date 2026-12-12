@@ -45,12 +45,27 @@ static void model_wipe(struct xs_hs *h) {
     xs_hs_wipe(h);
 }
 #define xs_hs_wipe model_wipe
+#include <sys/socket.h>
+static int raw_turns, batches;
+static int model_recv(int fd, struct mmsghdr *mm, unsigned count, int flags, struct timespec *tm) {
+    (void)fd; (void)flags; (void)tm;
+    if (++batches > 9) return 0;
+    for (unsigned i = 0; i < count; i++) mm[i].msg_len = 0;
+    return (int)count;
+}
+#define recvmmsg model_recv
 #define poll model_poll
 #include "../src/proto/xsteer/xsclient.c"
 #undef poll
+#undef recvmmsg
 #undef xs_hs_wipe
 
 static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
+    if (raw_turns) {
+        if (raw_turns++ == 1) { fds[1].revents = POLLIN; return 1; }
+        errno = EIO;
+        return -1;
+    }
     if (n == 1) {
         if (++hs_polls == 1 && fail_first) { errno = EIO; return -1; }
         if (hs_polls > 3) abort();
@@ -274,5 +289,18 @@ int main(void) {
         check("нет файла конфигурации для списка пиров", 2, cmd_xsteer_peers(&po, NULL));
         check("нет файла конфигурации для запуска", 2, cmd_xsteer_out(&po, NULL, 0, 0));
     }
+    {
+        static struct spoke s;
+        s.conf = &g_cf;
+        s.up = s.conn_id = 1;
+        s.conn.fd = s.tun.fd = -1;
+        s.conn.state = XSC_EST;
+        s.conn.last_rx = xs_now_ms();
+        s.mtu_told = g_mtu_pub;
+        raw_turns = 1;
+        worker_main(&s);
+        check("очередь пира уступила место таймерам", 1, batches > 0 && batches <= XS_BATCH_FRAMES_MAX);
+    }
+
     return unit_done("spokematch");
 }

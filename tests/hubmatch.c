@@ -97,7 +97,33 @@ static int log_lines_with(const char *log, const char *level) {
     return n;
 }
 
+#include <sys/socket.h>
+#include <errno.h>
+#include "xsconn.h"
+
+/* Один оборот настоящего цикла при непрерывном приёме и заданных часах. */
+static long long model_now;
+static int model_turns, batches;
+static long long model_clock(void) { return model_now ? model_now : xs_now_ms(); }
+static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
+    if (!model_now) return poll(fds, n, ms);
+    if (++model_turns == 1) { fds[0].revents = POLLIN; return 1; }
+    errno = EIO;
+    return -1;
+}
+static int model_recv(int fd, struct mmsghdr *mm, unsigned count, int flags, struct timespec *tm) {
+    (void)fd; (void)flags; (void)tm;
+    if (++batches > 9) return 0;
+    for (unsigned i = 0; i < count; i++) mm[i].msg_len = 0;
+    return (int)count;
+}
+#define recvmmsg model_recv
+#define xs_now_ms model_clock
+#define poll model_poll
 #include "../src/proto/xsteer/xshub.c"
+#undef poll
+#undef xs_now_ms
+#undef recvmmsg
 #include "chello-frozen.h"
 
 static int fails;
@@ -400,6 +426,18 @@ int main(void) {
         check("подавленное не сосчитано ограничителем метки времени", 0,
               (long)w.rl_stamp.held);
         check("оно сосчитано своим ограничителем", 1, (long)w.rl_reasm.held);
+        model_now = 4294967296LL - 2000;
+        s->peer_split = 1;
+        s->conn.last_rx = s->conn.last_data_tx = model_now;
+        hub_frame(&w, s, loss, ln, model_now);
+        worker_loop(&w);
+        check("очередь хаба уступила место таймерам", 1, batches > 0 && batches <= XS_BATCH_FRAMES_MAX);
+        check("на переходе через ноль пачка не растёт", 1, (long)s->batch_max);
+        model_now += XSH_REASM_COOL_MS + 2;
+        model_turns = 0;
+        worker_loop(&w);
+        check("после паузы рост возобновился", 2, (long)s->batch_max);
+        model_now = 0;
     }
 
     /* ---- кадр IPv6 и нижняя граница MTU (I-073, I-075) -----------------------

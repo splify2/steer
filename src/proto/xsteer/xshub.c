@@ -1610,7 +1610,8 @@ static void *worker_loop(void *arg) {
 
         /* ---- со пиров -------------------------------------------------------- */
         if (n > 0 && (fds[0].revents & POLLIN)) {
-          for (;;) {
+          /* Даже при заполненном сокете даём ход TUN и таймерам после 128 пакетов. */
+          for (int batch = 0; batch < XS_BATCH_FRAMES_MAX; batch++) {
             for (int i = 0; i < XSH_BATCH; i++) {
                 w->iov[i].iov_base = w->rx_buf[i];
                 w->iov[i].iov_len = XS_ROW_RX;
@@ -1879,7 +1880,9 @@ static void *worker_loop(void *arg) {
             }
             /* Рост пачки на чистом пути: медленно вверх, мгновенно вниз (см. hub_frame). */
             int bm = XSH_LOAD(s->batch_max);
-            if (!g_compat && s->peer_split && s->phase == PH_EST && now >= XSH_LOAD(s->cool_until) &&
+            xsh_ms until = XSH_LOAD(s->cool_until);
+            if (!g_compat && s->peer_split && s->phase == PH_EST &&
+                (!until || xsh_ms_since(now, until) >= 0) &&
                 now - s->last_grow >= XSH_REASM_GROW_MS && bm < XS_BATCH_FRAMES_MAX) {
                 bm *= 2;
                 if (bm > XS_BATCH_FRAMES_MAX) bm = XS_BATCH_FRAMES_MAX;
