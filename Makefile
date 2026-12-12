@@ -504,9 +504,12 @@ $(BUILD)/steerd-static: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -static -o $@ $(CORE_SRC) 2>/dev/null
 
+# Сторожевые проверки abimatch подменяют clock_gettime и pthread_create через --wrap. zig cc (стенды
+# расширенной части) такого ключа не знает: там abihost собирается без них, abimatch эти стенды не запускают.
+ABIHOST_TEST = $(if $(findstring zig,$(CC)),,-DSTEER_ABI_TEST -Wl,--wrap=clock_gettime,--wrap=pthread_create)
 $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_ABI_TEST -Wl,--wrap=clock_gettime,--wrap=pthread_create -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
+	$(CC) $(CFLAGS) $(ABIHOST_TEST) -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
 
 # Плагинная модель ядра (реестр манифестов, совместимость, помощник вида, {conf}) — тем же набором
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.

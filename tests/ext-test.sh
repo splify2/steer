@@ -48,6 +48,15 @@
 set -e
 
 CC=${CC:-cc}
+
+# Проверки отказов подменяют функции через -Wl,--wrap. zig cc (образ сборщика) такого ключа не
+# знает: там эти стенды собираются без подмен и проверяют остальное.
+WRAP_OK=0
+probe_dir=$(mktemp -d)
+printf 'int f(void);int __real_f(void);int __wrap_f(void){return __real_f();}int f(void){return 0;}int main(void){return f();}\n' > "$probe_dir/w.c"
+if $CC -Wl,--wrap=f -o "$probe_dir/w" "$probe_dir/w.c" >/dev/null 2>&1; then WRAP_OK=1; fi
+rm -rf "$probe_dir"
+[ "$WRAP_OK" = 1 ] || echo "ext-test: $CC не знает -Wl,--wrap, проверки отказов шифрования и потоков пропущены"
 # -I на все каталоги слоёв — из того же манифеста, что у сборки (build/sources.mk).
 . build/sources.sh
 STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done)"
@@ -148,7 +157,9 @@ $CC -O2 -w $STEER_INC -o "$BUILD/xsepochmatch" tests/xsepochmatch.c src/proto/xs
 
 # xsloop — рукопожатие целиком.
 echo "ext-test: собираю и прогоняю xsloop..."
-$CC -O2 -w $STEER_INC -DXS_FAULT_TEST -Wl,--wrap=xc_random,--wrap=sc_hash_init -o "$BUILD/xsloop" tests/xsloop.c \
+XS_FAULT=
+[ "$WRAP_OK" = 1 ] && XS_FAULT="-DXS_FAULT_TEST -Wl,--wrap=xc_random,--wrap=sc_hash_init"
+$CC -O2 -w $STEER_INC $XS_FAULT -o "$BUILD/xsloop" tests/xsloop.c \
 	src/proto/xsteer/xshake.c src/proto/tls/chello.c src/proto/xsteer/xswire.c src/proto/tls/reality.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c $CRYPTO -lpthread
 "$BUILD/xsloop"
@@ -209,6 +220,7 @@ $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
 "$BUILD/spokematch"
 
 # xsbench обязан завершаться с ошибкой, если какого-либо результата нет.
+if [ "$WRAP_OK" = 1 ]; then
 echo "ext-test: проверяю запуск потоков и ошибки замера xsbench..."
 $CC -O1 -g $STEER_INC $ASAN -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wl,--wrap=pthread_create,--wrap=pthread_setaffinity_np,--wrap=pthread_join,--wrap=xs_rec_build,--wrap=sc_aead_seal \
@@ -224,6 +236,7 @@ for mode in normal early create join packet cipher; do
         exit 1
     fi
 done
+fi
 
 # vlessmatch — ветви отказа vless_connect, под тем же AddressSanitizer.
 #
@@ -237,8 +250,10 @@ done
 # Выпуск сертификатов для случаев security=tls (R-118) — tests/certgen.c на wolfSSL стендов, он
 # есть всегда, поэтому STEER_HAVE_X509WRITE задаётся безусловно (прежде — пробой mbedtls на
 # MBEDTLS_X509_CRT_WRITE_C, которого в урезанной конфигурации роутера не было).
+SEAL_FAULT=
+[ "$WRAP_OK" = 1 ] && SEAL_FAULT="-DVLESS_SEAL_FAULT -Wl,--wrap=sc_aead_seal"
 echo "ext-test: собираю и прогоняю vlessmatch (ASan: ${ASAN:-нет})..."
-$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_aead_seal -o "$BUILD/vlessmatch" tests/vlessmatch.c \
+$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE $SEAL_FAULT -o "$BUILD/vlessmatch" tests/vlessmatch.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
 	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \

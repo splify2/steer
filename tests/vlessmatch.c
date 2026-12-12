@@ -1073,9 +1073,10 @@ static void heap_check_selftest(void) {
 #endif
 }
 
-/* В момент отказа шифрования ни один кусок рукопожатия не должен уйти узлу. */
+/* В момент отказа шифрования ни один кусок рукопожатия не должен уйти узлу. Отказ подставляется
+ * через -Wl,--wrap=sc_aead_seal (VLESS_SEAL_FAULT); без него проверяются только ошибки набивки. */
+#ifdef VLESS_SEAL_FAULT
 static _Thread_local int fail_seal;
-static int hello_writes;
 int __real_sc_aead_seal(struct sc_aead *, const unsigned char[12], const void *, size_t,
                         unsigned char *, size_t, unsigned char[16]);
 int __wrap_sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *aad,
@@ -1083,6 +1084,8 @@ int __wrap_sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const 
     if (fail_seal && !--fail_seal) return -1;
     return __real_sc_aead_seal(k, nonce, aad, aad_n, buf, n, tag);
 }
+#endif
+static int hello_writes;
 static int hello_write(struct transport *t, const unsigned char *data, size_t n) {
     (void)t; (void)data; (void)n;
     hello_writes++;
@@ -1093,6 +1096,7 @@ static void venc_failure(void) {
     struct transport t = { .fr = &sink };
 #define ENC(pad) "mlkem768x25519plus.native.1rtt." pad ".xNlHRs0RY8mJhMhOVWRxg8ykpZmqHrjKQqm3-1lQF3E"
     struct tr_node node = { .encryption = ENC("100-64-64") };
+#ifdef VLESS_SEAL_FAULT
     for (int i = 1; i <= 4; i++) {
         hello_writes = 0;
         fail_seal = i;
@@ -1100,6 +1104,7 @@ static void venc_failure(void) {
         check("шифрование вызвано", 0, fail_seal);
         check("после ошибки шифрования ничего не записано", 0, hello_writes);
     }
+#endif
     hello_writes = 0;
     node.encryption = ENC("100-40000-40000.100-0-0.100-40000-40000");
     check("длина набивки больше двух байт", TR_EVENC, tr_venc_open(&t, &node, 1));

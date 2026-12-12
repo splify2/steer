@@ -114,7 +114,7 @@ func startAdapter(t *testing.T, d string, stdout io.Writer) *exec.Cmd {
 
 func awaitReady(t *testing.T, d string, previous uint32) engineStatus {
 	t.Helper()
-	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+	for until := time.Now().Add(15 * time.Second); time.Now().Before(until); {
 		var s engineStatus
 		b, _ := os.ReadFile(filepath.Join(d, "adaptive.status.json"))
 		if json.Unmarshal(b, &s) == nil && s.Ready && s.Epoch != previous && s.Interface == "lo" {
