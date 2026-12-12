@@ -257,6 +257,7 @@ cc_binary {
         "src/proto/tls/reality.c",
         "src/tunnel/tun.c",
         "src/proto/tls/h2.c",
+        "src/proto/xsteer/xsinvite.c",
         "src/proto/xsteer/xsadmin.c",
         // CRYPTO_SRC in build/sources.mk: the primitives layer, the only file that includes
         // wolfSSL headers (they come with libsteer_wolfssl below, with -DWOLFSSL_USER_SETTINGS).
