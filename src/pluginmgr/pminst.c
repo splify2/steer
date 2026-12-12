@@ -1513,18 +1513,20 @@ int pm_links_repair(struct pm_ctx *x, const char *id, struct pm_err *e) {
 
 static char *s_or_null(const char *s) { return s ? pm_strdup(s) : NULL; }
 
-struct snap { char *repo, *version, *arch, *variant, *state, *why, *from, *installed_at; int unsigned_; int had; };
+struct snap { char *repo, *version, *arch, *variant, *state, *why, *from, *installed_at; int unsigned_, auto_update, had; };
 
 static void snap_take(struct snap *s, const struct pm_inst *p) {
     memset(s, 0, sizeof(*s));
     if (!p) return;
     s->had = 1;
+    s->auto_update = p->auto_update;
     s->repo = s_or_null(p->repo); s->version = s_or_null(p->version); s->arch = s_or_null(p->arch);
     s->variant = s_or_null(p->variant); s->state = s_or_null(p->state); s->why = s_or_null(p->why);
     s->from = s_or_null(p->from); s->installed_at = s_or_null(p->installed_at); s->unsigned_ = p->unsigned_;
 }
 
 static void snap_put(const struct snap *s, struct pm_inst *p) {
+    p->auto_update = s->auto_update;
     pm_inst_set(&p->repo, s->repo); pm_inst_set(&p->version, s->version); pm_inst_set(&p->arch, s->arch);
     pm_inst_set(&p->variant, s->variant); pm_inst_set(&p->state, s->state); pm_inst_set(&p->why, s->why);
     pm_inst_set(&p->from, s->from); pm_inst_set(&p->installed_at, s->installed_at); p->unsigned_ = s->unsigned_;
@@ -1808,29 +1810,55 @@ static void undo_clear(struct pm_ctx *x) {
 }
 
 /* Откат одной установки: файлы из .prev, состояние из снимка (нет прежнего — запись убирается). */
-static void undo_apply(struct pm_ctx *x, struct undo *u, const char *why, int unhealthy) {
+static int undo_apply(struct pm_ctx *x, struct undo *u, const char *why, int unhealthy) {
     struct ydoc *nm = pm_manifest(u->id);
-    pm_rmrf(u->dir);
+    int failed = pm_rmrf(u->dir) != 0;
     int restored = 0;
-    if (u->had_dir && rename(u->prev, u->dir) == 0) restored = 1;
+    if (u->had_dir && !failed) {
+        if (rename(u->prev, u->dir) == 0) restored = 1;
+        else failed = 1;
+    }
     {
         /* Ссылки (steer.links) — к восстановленной версии. */
         struct ydoc *rd = restored ? pm_manifest(u->id) : NULL;
         struct pm_err le = {0};
-        links_apply(u->id, rd ? ydoc_root(rd) : NULL, nm ? ydoc_root(nm) : NULL, 0, &le);
+        if (links_apply(u->id, rd ? ydoc_root(rd) : NULL, nm ? ydoc_root(nm) : NULL, 0, &le) != 0) failed = 1;
         if (rd) ydoc_free(rd);
         if (nm) ydoc_free(nm);
     }
     struct pm_inst *inst = pm_state_find(&x->st, u->id);
     char *bad_why = restored ? pm_fmt("%s — возвращена %s", why, u->old_ver ? u->old_ver : "прежняя") : pm_strdup(why);
-    if (restored && inst) {
+    if (u->old.had && inst) {
         snap_put(&u->old, inst);
+        if (failed) {
+            pm_inst_set(&inst->state, "failed");
+            pm_inst_set(&inst->why, "не удалось восстановить файлы при откате группы");
+        }
         if (unhealthy) pm_bad_set(inst, u->mver, bad_why);
     } else if (inst) {
         pm_state_del(&x->st, u->id);
     }
-    pm_event(x, u->id, restored ? "rolled-back" : "failed", restored ? u->old_ver : u->mver, u->mver, bad_why);
+    pm_event(x, u->id, restored && !failed ? "rolled-back" : "failed", restored ? u->old_ver : u->mver, u->mver, bad_why);
     free(bad_why);
+    return failed ? -1 : 0;
+}
+
+static int group_rollback_failed(struct pm_ctx *x, struct pm_err *e) {
+    x->install_degraded = 1;
+    return pm_errc(e, "plugin.group_rollback_failed", PMA("path", pm_root()),
+                   "откат группы не завершён — проверьте состояние плагинов и .prev в %s", pm_root());
+}
+
+static int undo_group(struct pm_ctx *x, const char *why, size_t unhealthy, struct pm_err *e) {
+    struct undo *u = x->undo;
+    int failed = 0;
+    for (size_t i = x->nundo; i-- > 0;)
+        if (undo_apply(x, &u[i], why, i == unhealthy) != 0) failed = 1;
+    struct pm_err se = {0};
+    if (pm_state_save(&x->st, &se) != 0) failed = 1;
+    if (pm_keepd_write(x) != 0) failed = 1;
+    if (pm_daemon_reload(x, &se) != 0) pm_progress(x, "%s", se.msg);
+    return failed ? group_rollback_failed(x, e) : 0;
 }
 
 /* Одна проверка здоровья на всю группу. 0 — здорова (прежние каталоги убраны); -1 — всё откатано, причина в e. */
@@ -1862,17 +1890,12 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
                 unhealthy = i;
             }
     }
-    struct pm_err se = {0};
     if (healthy) {
         for (size_t i = 0; i < n; i++) pm_rmrf(u[i].prev);
         return 0;
     }
     pm_progress(x, "откат группы (%zu): %s", n, he.msg);
-    for (size_t i = n; i-- > 0;) undo_apply(x, &u[i], he.msg, i == unhealthy);
-    pm_state_save(&x->st, &se);
-    pm_keepd_write(x);
-    struct pm_err re = {0};
-    pm_daemon_reload(x, &re);
+    if (undo_group(x, he.msg, unhealthy, e) != 0) return -1;
     pm_errc(e, "plugin.group_health_failed", PMA("why", he.msg), "группа плагинов не прошла проверку здоровья: %s — возвращены прежние версии", he.msg);
     return -1;
 }
@@ -2172,6 +2195,13 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
             }
         }
     }
+    /* Второй архив того же плагина затёр бы исходный .prev до конца группы. */
+    for (size_t i = 0; i < x->nundo; i++) {
+        if (!strcmp(((struct undo *)x->undo)[i].id, id)) {
+            pm_errc(e, "plugin.duplicate_in_group", PMA("id", id), "плагин %s повторён в группе установки", id);
+            goto out_stage;
+        }
+    }
     if (manifest_checks(x, id, m, official, repo, e) != 0) goto out_stage;
     if (links_validate(x, id, m, stage, e) != 0) goto out_stage;
     dir = pm_path(pm_root(), id);
@@ -2223,9 +2253,10 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     }
     if (rename(stage, dir) != 0) {
         pm_errc(e, "plugin.place_failed", PMA("id", id, "why", strerror(errno)), "не поставить %s на место: %s", id, strerror(errno));
-        if (had_dir && rename(prev, dir) != 0 && marker) {
+        if (had_dir && rename(prev, dir) != 0) {
             x->install_degraded = 1;
-            install_degraded(e, marker);
+            if (marker) install_degraded(e, marker);
+            else group_rollback_failed(x, e);
         }
         goto out_stage;
     }
@@ -2271,7 +2302,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     if (healthy) {
         save_failed = pm_state_save(&x->st, &he) != 0;
         if (save_failed) healthy = 0;
-        else if (pm_keepd_write(x) != 0 && marker) {
+        else if (pm_keepd_write(x) != 0) {
             pm_errc(&he, "plugin.write_failed", PMA("path", pm_keepd()),
                     "не записать данные платформы или %s", pm_keepd());
             save_failed = 1;
@@ -2348,7 +2379,9 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
                 if (pm_state_save(&x->st, &se) != 0) rollback_bad = 1;
             }
         }
-        if (rollback_bad && marker) {
+        if (rollback_bad && !marker) {
+            group_rollback_failed(x, e);
+        } else if (rollback_bad) {
             x->install_degraded = 1;
             install_degraded(e, marker);
         } else {
@@ -2442,9 +2475,7 @@ static int group_end(struct pm_ctx *x, int rc, struct pm_result *res, struct pm_
     if (rc != 0) {
         /* Сама установка не дошла до общей проверки. За отказ соседа (например,
          * в семени нет его архива) уже поставленные версии в bad_versions не попадают. */
-        struct pm_err se = {0};
-        for (size_t i = x->nundo; i-- > 0;) undo_apply(x, &u[i], e->msg, 0);
-        if (x->nundo) { pm_state_save(&x->st, &se); pm_keepd_write(x); pm_daemon_reload(x, &se); }
+        if (x->nundo) undo_group(x, e->msg, x->nundo, e);
         pm_result_free(res);
         memset(res, 0, sizeof(*res));
     } else if (x->nundo) {
@@ -2620,7 +2651,7 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
         int lite = strcmp(c->variant, "full") != 0;
         struct src s = { c, NULL, 0, lite ? reason : NULL };
         if (install_one(x, &s, c->id, res, e) == 0) continue;
-        if (x->nabi_more) {
+        if (x->nabi_more && !x->install_degraded) {
             /* Библиотека несовместима со стоящими зависимыми: они — в ту же установку, всё — одной группой
              * (одна проверка здоровья, откат вместе), библиотека — ещё раз. Второй раз так не расширяется. */
             x->abi_extend = 0;

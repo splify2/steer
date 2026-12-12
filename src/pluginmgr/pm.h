@@ -243,7 +243,7 @@ struct pm_ctx {
     int before_bad;
     int status_taken, spec_ok;
     struct pm_output *up; size_t nup; /* работали до первого plugin-reload команды */
-    int install_degraded;       /* журнал оставлен: эту команду нельзя продолжать */
+    int install_degraded;       /* незавершённая установка: команду нельзя продолжать */
     const char *pkg_tx;          /* --pkg ИМЯ: менеджер зовёт скрипт этого системного пакета изнутри
                                     транзакции apk/opkg — пакет считается стоящим, база заперта */
     struct pm_mslot *mc;         /* кэш манифестов команд только чтения (pm_mcache_on): хеш по id */

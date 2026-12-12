@@ -16,7 +16,7 @@ BIN = Path(sys.argv[1]).resolve()
 OLD, NEW = "1.0.0", "1.1.0"
 
 
-def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None):
+def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False):
     name = "demo-old" if version == OLD else "demo-new"
     manifest = {
         "schema": 1, "id": "demo", "version": version, "arch": "all",
@@ -27,6 +27,9 @@ def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, pa
         ]},
         "keep": [f"/fixture/keep-{version}"],
     }
+    if plain:
+        manifest["id"] = "plain"
+        del manifest["steer"], manifest["keep"]
     if missing_dep:
         manifest["requires"] = {"plugins": {"missing": "^1.0"}}
     if conf:
@@ -42,7 +45,7 @@ def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, pa
                       for n, b in files.items())
     with tarfile.open(file, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
         for n, b in [("plugin.json", files["plugin.json"]),
-                     ("MANIFEST", f"s2p 1 demo {version} all\n{entries}".encode()),
+                     ("MANIFEST", f"s2p 1 {manifest['id']} {version} all\n{entries}".encode()),
                      ("MANIFEST.sig", b""), *((n, b) for n, b in files.items() if n != "plugin.json")]:
             member = tarfile.TarInfo(n)
             member.size = len(b)
@@ -243,6 +246,50 @@ def missing_dep(f):
     assert f.run("status").returncode == 0 and f.generation() == OLD
 
 
+def duplicate_group(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / "bad", "1.2.0", hook_fail=True)
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "bad")
+    assert f.generation() == OLD
+    assert r.returncode == 1 and result(r)["code"] == "plugin.duplicate_in_group", r.stdout
+
+
+def group_keep(f):
+    assert f.install(OLD).returncode == 0
+    package(f.root / "plain", NEW, plain=True)
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "plain", fault="eio:keep")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.write_failed", r.stdout
+    assert f.generation() == OLD and not (f.root / "plugins/plain").exists()
+    assert not json.loads(f.state.read_text())["plugins"]["demo"]["bad_versions"]
+
+
+def group_no_dir(f):
+    assert f.install(OLD).returncode == 0
+    (f.root / "plugins/demo").rename(f.root / "saved")
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "missing")
+    assert r.returncode == 1
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["version"] == OLD
+    assert not (f.root / "plugins/demo").exists()
+
+
+def group_restore(f):
+    assert f.install(OLD).returncode == 0
+    r = f.run("install", "--unsigned", "--file", NEW, "--file", "missing", fault="eio:restore")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.group_rollback_failed", r.stdout
+    assert (f.root / "plugins/.prev/demo/demo-old").read_text() == OLD
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["state"] == "failed"
+
+
+def unsigned_rollback(f):
+    assert f.install(OLD).returncode == 0
+    data = json.loads(f.state.read_text())
+    data["plugins"]["demo"].update(unsigned=False, auto_update=True, repo="signed")
+    f.state.write_text(json.dumps(data))
+    package(f.root / NEW, NEW, hook_fail=True)
+    assert f.install(NEW).returncode == 1 and f.generation() == OLD
+    assert json.loads(f.state.read_text())["plugins"]["demo"]["auto_update"]
+
+
 def legacy(f):
     assert f.install(OLD).returncode == 0
     assert f.install(NEW).returncode == 0 and f.generation() == NEW
@@ -252,7 +299,8 @@ def legacy(f):
 if __name__ == "__main__":
     checks = [(fn.__name__, fn) for fn in (legacy, missing_dep, replay_error, unsafe, foreign,
                                          malformed_marker, unreadable_state, same_version,
-                                         legacy_conf, legacy_hook)]
+                                         legacy_conf, legacy_hook, duplicate_group, group_keep,
+                                         group_no_dir, group_restore, unsigned_rollback)]
     checks += [(f"EIO {s}", lambda f, s=s: io_error(f, s))
                for s in ("marker", "prev", "place", "link", "state", "keep")]
     checks += [(f"replay {s}", lambda f, s=s: replay_twice(f, s))

@@ -1002,7 +1002,7 @@ static void spec_plugins(const char *path, const struct ynode *plugins, struct i
  * pminst.c, «ABI библиотек»): они и библиотеки, к которым они не подходят, ставятся из семени заново ОТКУДА БЫ
  * ни стояли и при той же версии (лишь бы в семени не ниже стоящей): та же версия — не та же сборка, а
  * сломанный помощник хуже чужого происхождения. */
-static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idset *bad, size_t *nfail) {
+static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idset *bad, size_t *nfail, struct pm_err *fatal) {
     struct pm_repo *sr = pm_seed_repo();
     if (!sr) return;
     struct pm_err e = {0};
@@ -1074,6 +1074,7 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
         struct pm_result res;
         struct pm_err ie = {0};
         if (pm_install(x, rq, ids.n, &o, &res, &ie) != 0) {
+            if (x->install_degraded) *fatal = ie;
             char *m = pm_fmt("обновление из семени: %s", ie.msg);
             idset_add(bad, m);
             free(m);
@@ -1269,7 +1270,7 @@ static int cmd_migrate(struct pm_ctx *x) {
             if (x->install_degraded) { e = ee; break; }
         }
     }
-    if (!x->install_degraded) migrate_refresh(x, &all, &bad, &nfail);
+    if (!x->install_degraded) migrate_refresh(x, &all, &bad, &nfail, &e);
     if (x->install_degraded) {
         fail_e(x, &e);
     } else if (bad.n) {
