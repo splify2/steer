@@ -29,13 +29,13 @@
 | `transport.type` по умолчанию `udp` | UDP | `streamSettings.network: hysteria` | QUIC поверх UDP | Без изменений |
 | Порты и диапазоны в `server` | `server_ports` со строками `начало:конец` | `finalmask.udp[].type: udphop`, `settings.remotePorts` | Диапазон в URI, `mport`, Xray | Добавлены sing-box, `ports`, старый `quicParams.udpHop.ports`. Одиночный порт заменяет основной. До восьми диапазонов |
 | `transport.udp.hopInterval` по умолчанию 30 с, минимум 5 с | `hop_interval` по умолчанию 30 с | `udphop.settings.interval` | Фиксированный период | От 5 до 3600 целых секунд. URI принимает `hop-interval`, `hop_interval`, `hopInterval`, также `5s` и `1m` |
-| `minHopInterval`, `maxHopInterval` вместо фиксированного периода | `hop_interval`, `hop_interval_max` | Интервал `10-20`, `mode`, `remoteIPs` | Нет разброса | Один случайный период на соединение. Hysteria выбирает его заново при каждом прыжке и меняет локальный сокет. В steer меняется порт назначения при отправке. Режимы смены IP и локального порта не реализованы |
+| `minHopInterval`, `maxHopInterval` вместо фиксированного периода | `hop_interval`, `hop_interval_max` | Интервал `10-20`, `mode`, `remoteIPs` | Нет разброса | При каждом прыжке выбираются период до следующего прыжка и порт назначения, открывается новый локальный сокет. Предыдущий принимает до следующей смены. Смена IP не поддержана |
 | `obfs.type`, URI `obfs`, по умолчанию нет | `obfs.type` | Маска `salamander` | Salamander и Gecko, в sing-box только Salamander | Добавлены `plain` в URI, Gecko в sing-box и оба вида в Mihomo. Неизвестный тип отклоняется |
 | `obfs.salamander.password`, `obfs.gecko.password`, URI `obfs-password` | `obfs.password` | `settings.password` | Да | 4–128 байт. Правила query распространяются на пароли с пробелами и плюсами |
 | `obfs.gecko.minPacketSize`, `maxPacketSize`, по умолчанию 512 и 1200 | `min_packet_size`, `max_packet_size` | `settings.packetSize` диапазоном | Только Xray | Также URI 3x-ui, sing-box, Mihomo и `fm`. Верхняя граница 2048 |
 | TCP и UDP, сервер сообщает `Hysteria-UDP` | `network` строкой или массивом, по умолчанию оба | `hysteriaSettings.udpIdleTimeout` относится к серверу | Требовались оба транспорта | Соблюдаются `tcp`, `udp`, оба и пустой список, в Mihomo также `udp: false`. Запрет не считается сбоем узла |
 | `fastOpen` по умолчанию false | Отдельного параметра HY2 нет | Отдельного параметра HY2 нет | Нет | `fastOpen=1` или `fast-open` в ссылке, `fast-open` в Mihomo. Данные уходят до TCPResponse, при отказе поток обрывается |
-| `lazy` по умолчанию false | Жизненный цикл клиента sing-box | Жизненный цикл Xray | Нет | Рабочие сразу подключаются и поддерживают готовность, в том числе для сторожа |
+| `lazy` по умолчанию false | Жизненный цикл клиента sing-box | Жизненный цикл Xray | Нет | По умолчанию подключение при запуске. При `lazy=1` в URI или `lazy: true` в описании узла рабочий ждёт первого TCP или UDP. [Готовность и перевыбор](hysteria2.md#отложенное-подключение) |
 
 ## Скорость и QUIC
 
@@ -47,15 +47,15 @@ QUIC располагаются на верхнем уровне исходящ�
 |---|---|---|---|---|
 | `bandwidth.up`, `down`, по умолчанию 0 | `up_mbps`, `down_mbps` | `brutalUp`, `brutalDown` | Общий разбор чисел URI и Xray | Без единиц в Xray бит/с, в URI и Mihomo Мбит/с. Принимаются `bps`, `kbps`, `mbps`, `gbps`, `tbps`. В sing-box целые Мбит/с |
 | `bandwidth.disableLossCompensation` по умолчанию false | `brutal_debug` управляет журналом | `brutalDisableLossCompensation`, `debug` | Нет | Компенсация потерь в патче ngtcp2. Переключателя и специального журнала нет |
-| `congestion.type` по умолчанию `bbr`, также `reno` | Без заданной полосы BBR | `congestion` пусто, `brutal`, `bbr`, `reno`, `force-brutal` | BBR или Brutal | Явный `bbr` в Xray учитывается. Для остальных работает согласование Hysteria. Нет Reno и принудительного Brutal |
+| `congestion.type` по умолчанию `bbr`, также `reno` | Без заданной полосы BBR | `congestion` пусто, `brutal`, `bbr`, `reno`, `force-brutal` | BBR или Brutal | `congestion=reno` выбирает Reno вместо BBR. В Xray явные `reno` и `bbr` отменяют `brutalUp`. Принудительного Brutal нет |
 | `congestion.bbrProfile` по умолчанию `standard` | `bbr_profile` | `bbrProfile` | BBR ngtcp2 | Профилей `standard`, `conservative`, `aggressive` из quic-go нет |
-| `quic.initStreamReceiveWindow`, `maxStreamReceiveWindow` по 8 МиБ | `stream_receive_window` | Оба имени как в Hysteria | 8 МиБ на одного рабочего | Задаются в подписке. При двух границах берётся начальная, при одной заданной — она |
-| `quic.initConnReceiveWindow`, `maxConnReceiveWindow` по 20 МиБ | `connection_receive_window` | `initConnectionReceiveWindow`, `maxConnectionReceiveWindow` | 16 МиБ на одного рабочего | Тот же принцип. По умолчанию 16 МиБ с учётом памяти роутера. Автоматического роста нет |
+| `quic.initStreamReceiveWindow`, `maxStreamReceiveWindow` по 8 МиБ | `stream_receive_window` | Оба имени как в Hysteria | 8 МиБ на одного рабочего | При двух разных границах ngtcp2 увеличивает окно от начального до максимального по скорости чтения и RTT. При одной границе размер фиксирован |
+| `quic.initConnReceiveWindow`, `maxConnReceiveWindow` по 20 МиБ | `connection_receive_window` | `initConnectionReceiveWindow`, `maxConnectionReceiveWindow` | 16 МиБ на одного рабочего | Тот же принцип. По умолчанию 16 МиБ. Для фиксированных 20 МиБ задайте `maxConnReceiveWindow=20971520` |
 | `quic.maxIdleTimeout` по умолчанию 30 с | `idle_timeout` | `maxIdleTimeout` 30 с | Только `silence` | 4–120 с у узла. Явный `silence` приоритетнее, в том числе при пробе выхода |
 | `quic.keepAlivePeriod` по умолчанию 10 с | `keep_alive_period` | `keepAlivePeriod`, при 0 клиент Xray не задаёт 10 с | Минимум из 10 с и трети простоя | Период 2–60 с, не больше трети простоя. Короткий срок сервера также учитывается |
-| `quic.disablePathMTUDiscovery`, по умолчанию false | `disable_path_mtu_discovery`, `initial_packet_size` | `disablePathMTUDiscovery` | Нет настройки | Действуют настройки транспорта ngtcp2 |
+| `quic.disablePathMTUDiscovery`, по умолчанию false | `disable_path_mtu_discovery`, `initial_packet_size` | `disablePathMTUDiscovery` | Нет настройки | Пробы PMTU включены. Отключаются через `disablePathMTUDiscovery=1`, поле sing-box или `disable-mtu-discovery: true` в Mihomo. Начальный размер пакета не задаётся |
 | `quic.disableChromeParrot` по умолчанию false | `disable_chrome_parrot` | `disableChromeParrot` | Нет | TLS wolfSSL и QUIC ngtcp2 без имитации Chrome |
-| `DisableGSO` в core, в приложении связан с mimic | — | `disableGSO` | Автоматически | Выбор UDP_SEGMENT или sendmmsg по возможностям ядра. При нехватке памяти для GRO достаточно одного слота |
+| `DisableGSO` в core, в приложении связан с mimic | — | `disableGSO` | Автоматически | `disableGSO=1` выключает UDP_SEGMENT. По умолчанию доступность определяет ядро. Приём через GRO настраивается независимо |
 | Ограничения входящих потоков и stateless reset | `max_concurrent_streams` | `maxIncomingStreams`, `disableStatelessReset` | Нет настройки | Из подписки не настраиваются |
 | `quic.sockopts.bindInterface`, `fwmark`, `fdControlUnixSocket` | Поля Dial, в том числе `bind_interface`, `routing_mark`, `detour` | `sockopt` | Метка от steer | Маршрут и метку задаёт выход steer. Ограничения пути sing-box могут приводить к пропуску узла |
 
@@ -63,7 +63,7 @@ QUIC располагаются на верхнем уровне исходящ�
 Заданные окна принимаются от 16 КиБ до 64 МиБ, делятся между рабочими с минимумом 16 КиБ.
 Единицы размеров — байты, KB, MB, KiB и MiB. `up` делится между активными отправителями.
 Сервер получает `down` отдельно для каждого соединения. Предупреждение выводится один раз.
-Для `Hysteria-CC-RX: auto` выбирается BBR, при нуле остаётся свой предел, иначе меньший из двух.
+Для `Hysteria-CC-RX: auto` выбирается BBR или явно запрошенный Reno, при нуле остаётся свой предел, иначе меньший из двух.
 
 ## Настройки приложения и сервера
 
@@ -102,7 +102,8 @@ sing-box `f2f39e6` (`option/hysteria2.go`, `option/http.go`, `protocol/hysteria2
 (исполняемые файлы), `NGTCP2_LIBRARY`, `WOLFSSL_LIBRARY` (архивы с соседними `.cflags`).
 Нужны Python 3 и openssl. Сценарий запускает два независимых сервера на 127.0.0.1,
 создаёт временный сертификат и передаёт события непосредственно дайлеру без TUN.
-Проверяются ответ после паузы дольше таймера простоя, пересылка через несколько портов,
+Проверяются первое открытие TCP и UDP при `lazy`, рост обоих окон с 16 до 64 КиБ
+при быстрой выдаче данных, ответ после паузы 13,5 с с двумя сменами локального порта,
 фрагментация UDP, допуск по второму pin, отказ в авторизации, смена форматов и обфускации.
 
 В отдельном опыте после 3000 байт запроса передаётся FIN, цель ждёт 250 мс и отвечает

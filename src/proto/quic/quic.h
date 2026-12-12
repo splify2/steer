@@ -220,7 +220,7 @@ void qc_tls_early(struct qc_tls *t);
  * соединение; иначе QC_E*. ops копируется; user возвращается в колбэках. */
 int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
 /* Подготовка сокета хостом (по PR #12) — то же, что transport_set_socket_prepare (transport.h), для
- * сокета qc_open: после socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
+ * сокета qc_open и каждой его замены при прыжке. После socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
  * закрывает сам (крючок его не закрывает). Сокет
  * сервера (qc_listen) крючок не видит: он ничего не соединяет. */
 typedef int (*qc_socket_prepare_fn)(void *ctx, int fd);
@@ -271,7 +271,7 @@ unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);
-/* Наибольшая датаграмма, что влезает сейчас (0 — сервер датаграмм не принимает). */
+/* Наибольшая датаграмма, что влезает сейчас (0 — отправка сейчас невозможна). */
 size_t qc_datagram_max(const struct qc *q);
 
 /* Вернуть окна приёма (только при cfg.flow_manual): n байт потока sid отданы дальше. Ставит
