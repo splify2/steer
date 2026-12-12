@@ -145,7 +145,11 @@ static struct conn *acquire(struct session *s, int download, int64_t now) {
         if (c->download != download || memcmp(&c->cfg, cfg, offsetof(struct xh_config, download)) ||
             !xh_same_node(&c->node, &x->node)) continue;
         pool = c;
-        if (!reusable(c, now) || !c->uses_left) continue;
+        if (!reusable(c, now)) continue;
+        /* После смены лимита сервера POST может снова поместиться на
+         * связи GET. Сеанс уже учтён на ней до release(). */
+        if (c == s->down && c->streams + c->reserved < c->peer_max) return c;
+        if (!c->uses_left) continue;
         count++;
         if (c->users >= c->concurrency || c->streams + c->reserved >= c->peer_max) continue;
         if (!best || c->users < best->users) best = c;

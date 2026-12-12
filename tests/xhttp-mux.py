@@ -249,6 +249,31 @@ def packet_rotate():
         post(lab.accept(), 1, path + "/2", b"a")
 
 
+def packet_return():
+    with Lab("packet-up", interval=5) as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        path = request(a, 1)[":path"]
+        # На первой связи пока помещается только GET.
+        a.sendall(frame(4, 0, struct.pack("!HI", 3, 1)))
+        assert take(a, 4, 0) == (1, b"")
+        lab.cmd("w 0 1")
+        b = lab.accept()
+        post(b, 1, path + "/0", b"a")
+        b.sendall(frame(1, 1, b"\x88", 5) + frame(7, 0, struct.pack("!II", 1, 0)) +
+                  frame(6, 0, b"12345678"))
+        assert take(b, 6, 0) == (1, b"12345678")
+        a.sendall(frame(4, 0, struct.pack("!HI", 3, 2)))
+        assert take(a, 4, 0) == (1, b"")
+        lab.cmd("w 0 1")
+        post(a, 3, path + "/1", b"a")
+        # Выгрузка вернулась на связь скачивания. Сеанс всё ещё один.
+        a.sendall(frame(1, 3, b"\x88", 5) + frame(7, 0, struct.pack("!II", 3, 0)) +
+                  frame(1, 1, b"\x88", 5))
+        lab.cmd("r 0", -34)
+        assert not a.recv(1), "связь осталась занята после GOAWAY и закрытия сеанса"
+
+
 def zero_window():
     with Lab("packet-up", interval=5) as lab:
         lab.cmd("o 0")
@@ -325,6 +350,7 @@ tests = {"настройки параллельных установщиков":
          "maxConnections": connections, "окна": windows, "GOAWAY": drain,
          "hKeepAlivePeriod и hMaxReusableSecs": age, "downloadSettings": split,
          "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
+         "возврат на связь GET": packet_return,
          "нулевое окно POST": zero_window, "медленный читатель": backpressure,
          "предел потоков сервера и повторное использование": peer_limit}
 failed = 0
