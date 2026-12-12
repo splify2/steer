@@ -7,6 +7,7 @@
  * виртуальной машине, где признаков Android нет, а /etc/openwrt_release может и быть. Затем
  * признаки среды, и последним — роутер: с него движок начинался, и сборка без умолчания на
  * машине разработчика собирает ruleset роутера, как собирала всегда. */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,13 +73,15 @@ const char *plat_setting(const char *name) {
     if (!loaded) {
         loaded = 1;
         const char *dir = getenv("STEER_PLUGIN_ETC");
-        char path[512];
-        snprintf(path, sizeof path, "%s/platform.env", dir && *dir ? dir : "/etc/steer/plugins");
+        char *path;
+        if (asprintf(&path, "%s/platform.env", dir && *dir ? dir : "/etc/steer/plugins") < 0)
+            return NULL;
         FILE *f = fopen(path, "re");
+        free(path);
         if (f) {
             size_t cap = 0;
             ssize_t got = getdelim(&text, &cap, 0, f);
-            if (got <= 0) { free(text); text = NULL; }
+            if (got <= 0 || ferror(f)) { free(text); text = NULL; }
             else {
                 text_len = (size_t)got;
                 /* Разделяем весь снимок сразу: указатели стабильны, поиск его не меняет. */

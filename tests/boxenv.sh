@@ -38,12 +38,19 @@ check "restore — цепочка на dstnat + 10" "1" "$(printf '%s\n' "$r" | 
 check "restore — только прямое направление, только при пустом поле" "1" \
     "$(printf '%s\n' "$r" | grep -c 'ct direction original meta mark and 0x000000ff == 0 ct mark and 0x000000ff != 0 meta mark set ct mark and 0x400000ff')"
 # Отдельные процессы нужны для проверки снимка и обоих порядков первого поиска.
-${CC:-cc} -Wall -Wextra -Isrc/platform -Isrc/profile -o "$tmp/platform-setting-test" \
+${CC:-cc} -Wall -Wextra -Isrc/platform -Isrc/profile -Wl,--wrap=fopen -o "$tmp/platform-setting-test" \
     tests/platform_setting_test.c src/platform/platform.c src/platform/openwrt.c src/platform/android.c || exit 1
 mkdir "$tmp/plugin"
-for order in forward reverse; do
-    printf '\nSTEER_MARK_FIELD=0x000000ff\n\nSTEER_RULE_PREF=100\nSTEER_ROUTER_SELF=1\nSTEER_MARK_RESTORE=1\nPLAT_EMPTY=\nPLAT_DUP=first\nPLAT_DUP=second\n\nPLAT_LAST=tail' > "$tmp/plugin/platform.env"
-    if "$tmp/platform-setting-test" "$tmp/plugin" "$order"; then
+"$tmp/platform-setting-test" "$tmp/plugin" partial
+check "оборванный снимок настроек не применяется" 0 "$?"
+long="$tmp/plugin"
+while [ "${#long}" -lt 530 ]; do long="$long/каталог"; done
+mkdir -p "$long"
+for order in forward reverse long; do
+    dir="$tmp/plugin"
+    if [ "$order" = long ]; then dir="$long"; fi
+    printf '\nSTEER_MARK_FIELD=0x000000ff\n\nSTEER_RULE_PREF=100\nSTEER_ROUTER_SELF=1\nSTEER_MARK_RESTORE=1\nPLAT_EMPTY=\nPLAT_DUP=first\nPLAT_DUP=second\n\nPLAT_LAST=tail' > "$dir/platform.env"
+    if "$tmp/platform-setting-test" "$dir" "$order"; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
