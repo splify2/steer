@@ -543,9 +543,12 @@ static void t_balance(void) {
              "  res: { kind: group, pick: order, members: [a, b] }\n"
              "  in:  { kind: group, pick: balance, members: [b, c] }\n"
              "  top: { kind: group, pick: balance, members: [res, in, a], weights: [2, 1, 1] }\n"
-             "rules:\n  - { name: t, to: [l], out: top }\n") < 0) return;
+             "rules:\n  - { name: t, to: [l], out: top }\n") < 0) {
+        check("разбор balance", 0, 1);
+        return;
+    }
     struct nft_rs rs;
-    if (build(&rs) < 0) return;
+    if (build(&rs) < 0) { check("дерево balance построено", 0, 1); return; }
     struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
     const struct output *top = oname("top"), *in = oname("in"), *res = oname("res"),
                         *a = oname("a"), *b = oname("b"), *c = oname("c");
@@ -681,9 +684,12 @@ static void t_balance_by(void) {
              "  in:  { kind: group, pick: balance, by: site, members: [b, c] }\n"
              "  st:  { kind: group, pick: balance, by: site, members: [a, in] }\n"
              "  sc:  { kind: group, pick: balance, by: site_client, members: [a, b], weights: [1, 3] }\n"
-             "rules:\n  - { name: t, to: [l], out: st }\n  - { name: u, to: [m], out: sc }\n") < 0) return;
+             "rules:\n  - { name: t, to: [l], out: st }\n  - { name: u, to: [m], out: sc }\n") < 0) {
+        check("разбор balance by", 0, 1);
+        return;
+    }
     struct nft_rs rs;
-    if (build(&rs) < 0) return;
+    if (build(&rs) < 0) { check("дерево balance by построено", 0, 1); return; }
     struct nft_table *t = ir_table_find(&rs, NFT_FAM_INET, NULL);
     const struct output *st = oname("st"), *in = oname("in"), *sc = oname("sc");
     char c_st[32], m_st[32], c_in[32], m_in[32], c_sc[32], m_sc[32];
