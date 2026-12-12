@@ -430,6 +430,15 @@ static void scheduler(void) {
     auto_one(&w, 0, 0);
     assert(s->attempts == 2 && calls == before && !strcmp(m->paused, "rate_limited"));
     fake.up += 4501;
+    /* POST уже прошёл, от провайдера остался повтор PATCH после 429.
+     * Суточный запрет относится к следующему POST этого слота. */
+    struct wb_budget ledger;
+    int64_t wait;
+    assert(!wb_budget_lock(&ledger, ".", &fake));
+    assert(!wb_budget_admit(&ledger, 1, m->name, WB_INTERVAL, WB_DAILY, &wait));
+    wb_budget_end(&ledger);
+    struct wb_reg pending = {.priv = "candidate", .peer_pub = "peer", .v4 = "10.0.0.4", .step = "enable"};
+    assert(!wb_reg_save("cf-1.rotate.pending", &pending));
     postlimit = calls;
     auto_one(&w, 0, 0);
     assert(s->attempts == 3 && calls == before + 1 && !strcmp(s->result, "rate_limited"));
@@ -438,6 +447,7 @@ static void scheduler(void) {
     fake.up += 4501;
     auto_one(&w, 0, 0);
     assert(s->attempts == 4 && calls == before + 2);
+    assert(!unlink("cf-1.rotate.pending"));
     fake.up += 4501;
     auto_one(&w, 0, 0);
     assert(calls == before + 2);

@@ -1382,7 +1382,8 @@ int wb_diag_child(const struct pk_args *a) {
         snprintf(out.error, sizeof out.error, "%s", error);
     return send(1, &out, sizeof out, MSG_NOSIGNAL) == sizeof out ? 0 : 1;
 }
-static const char *check_budget(struct member *, int, int64_t *);
+enum budget_use { BUDGET_SCAN, BUDGET_ROTATE, BUDGET_REPAIR };
+static const char *check_budget(struct member *, enum budget_use, int64_t *);
 static void run_scan(struct wb *w, const struct wb_work *work, char *error, int64_t deadline) {
     wb_work_phase(work, work->t.slot, "scan");
     char slot[8];
@@ -1498,7 +1499,7 @@ done:
         m->owner_active = 0;
         int64_t wait = 0;
         if (err && !strcmp(err, "rate_limited"))
-            check_budget(m, 0, &wait);
+            check_budget(m, BUDGET_SCAN, &wait);
         wb_finish_report(work, err ? "failed" : "succeeded", err, points, wait);
     }
 }
@@ -1965,7 +1966,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                 r->error = cancel_reason() ?: reg_error(r->detail);
                 r->message = r->detail;
                 if (!strcmp(reg_error(r->detail), "rate_limited"))
-                    check_budget(m, !reregister, &r->retry);
+                    check_budget(m, reregister ? BUDGET_REPAIR : BUDGET_ROTATE, &r->retry);
                 goto out;
             }
             own_rotation = 1;
@@ -2370,7 +2371,7 @@ static void record_result(struct wb *w, struct member *m, const struct wb_row *r
     pthread_mutex_unlock(&w->counters);
     (void)manual;
 }
-static const char *check_budget(struct member *m, int rotate, int64_t *wait) {
+static const char *check_budget(struct member *m, enum budget_use use, int64_t *wait) {
     struct wb_reg_policy p;
     struct wb_clock c;
     struct wb_budget b;
@@ -2380,7 +2381,25 @@ static const char *check_budget(struct member *m, int rotate, int64_t *wait) {
     const char *e = wb_budget_lock(&b, etc, &c);
     if (e)
         return e;
-    e = wb_budget_peek(&b, 1, rotate ? m->name : NULL, p.interval, p.daily, wait);
+    /* Продолжение .pending проходит общий барьер 429, но новый POST
+     * не требуется. Повторный допуск в wb_provision_until обязателен. */
+    char path[640];
+    if (use == BUDGET_SCAN)
+        snprintf(path, sizeof path, "%s.pending", m->owner->scan.reg_path);
+    else
+        snprintf(path, sizeof path, "%s/%s.rotate.pending", m->owner->etc, m->stem);
+    struct stat st;
+    int create = lstat(path, &st) != 0;
+    if (create && errno != ENOENT)
+        e = "io_error";
+    else if (!create) {
+        struct wb_reg pending;
+        if (wb_reg_load(path, &pending) || !strcmp(pending.step, "enrolling"))
+            e = "register_outcome_unknown";
+        wb_reg_wipe(&pending);
+    }
+    if (!e)
+        e = wb_budget_peek(&b, create, create && use == BUDGET_ROTATE ? m->name : NULL, p.interval, p.daily, wait);
     wb_budget_end(&b);
     return e;
 }
@@ -2414,7 +2433,7 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
     pthread_mutex_unlock(&w->counters);
 
     int64_t wait = !strcmp(e ?: "", WB_KEY_REJECTED) ? delay : 0;
-    if (!e) e = check_budget(m, 0, &wait);
+    if (!e) e = check_budget(m, BUDGET_REPAIR, &wait);
     if (!e) e = path_gate(m);
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, job->t.rev);
@@ -2549,7 +2568,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         wb_reg_wipe(&probe);
     }
     if (!e && !cached)
-        e = check_budget(m, action == WB_ROTATE, &wait);
+        e = check_budget(m, action == WB_ROTATE ? BUDGET_ROTATE : BUDGET_SCAN, &wait);
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, job.t.rev);
     strcpy(q.member, m->name);
