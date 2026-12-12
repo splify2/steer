@@ -117,8 +117,8 @@ int xs_mss_clamp(uint8_t *ip, size_t n, int mtu) {
      * считать сумму по чужой памяти. */
     size_t total = ((size_t)ip[2] << 8) | ip[3];
     if (total < hl + 20 || total > n) return 0;
-    /* Фрагмент, кроме первого, заголовка TCP не несёт вовсе. */
-    if ((((ip[6] << 8) | ip[7]) & 0x1FFF) != 0) return 0;
+    /* Даже в первом фрагменте (MF) нет всех данных для контрольной суммы TCP. */
+    if ((((ip[6] << 8) | ip[7]) & 0x3FFF) != 0) return 0;
     uint8_t *tcp = ip + hl;
     size_t thl = (size_t)(tcp[12] >> 4) * 4;
     if (thl < 20 || hl + thl > total) return 0;
@@ -157,7 +157,7 @@ uint32_t xs_flow_hash(const uint8_t *ip, size_t n) {
      * (ICMP, фрагменты) поток определяется адресами, и это верно — фрагменты одного пакета
      * обязаны уйти по одному пути. */
     if ((ip[9] == 6 || ip[9] == 17) && hl >= 20 && n >= hl + 4 &&
-        (((ip[6] << 8) | ip[7]) & 0x1FFF) == 0)
+        (((ip[6] << 8) | ip[7]) & 0x3FFF) == 0)
         for (size_t i = hl; i < hl + 4; i++) { h ^= ip[i]; h *= 16777619u; }
     return h;
 }
@@ -199,7 +199,6 @@ static void sidx_rehash(struct xs_sidx *x) {
 int xs_sidx_insert(struct xs_sidx *x, uint32_t addr, uint16_t port, int idx) {
     if (x->used + x->dead >= XS_SIDX_SLOTS - 1) {
         if (x->dead) sidx_rehash(x);
-        if (x->used >= XS_SIDX_SLOTS - 1) return -1;
     }
     unsigned h = xs_sess_hash(addr, port);
     /* Первое встреченное надгробие запоминается, но занимается НЕ СРАЗУ: за ним по цепочке
@@ -220,6 +219,7 @@ int xs_sidx_insert(struct xs_sidx *x, uint32_t addr, uint16_t port, int idx) {
         /* Пустая ячейка: дальше этого ключа в таблице быть не может — поиск обрывается на
          * ней так же. Значит запись новая, и место ей — в самом раннем надгробии цепочки
          * (короче проба), а если надгробий не было, здесь же. */
+        if (x->used >= XS_SIDX_SLOTS - 1) return -1;
         if (grave) { e = grave; x->dead--; }
         e->addr = addr;
         e->port = port;
