@@ -920,15 +920,15 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
          * пути) возвращаем. */
         if (pm_links_repair(x, id, e) != 0) return -1;
         *present = pm_realloc(*present, sizeof(char *) * (*np + 1));
-        (*present)[(*np)++] = (char *)id;
+        /* После возврата из рекурсии манифеста с именем уже не будет. */
+        (*present)[(*np)++] = pm_strdup(id);
         /* Зависимости стоящего плагина тоже должны стоять: убранную руками библиотеку возвращаем
          * из семени, а стоящие попадают в present — повторный запуск показывает весь набор. */
         struct ydoc *m = pm_manifest(id);
         const struct ynode *deps = m ? ynode_get(ynode_get(ydoc_root(m), "requires"), "plugins") : NULL;
         if (pm_deps_check(deps, e) != 0) { ydoc_free(m); return -1; }
         for (size_t k = 0; k < ynode_len(deps); k++) {
-            /* имя переживает manifest: present держит указатели до конца команды (команда короткая) */
-            char *dep = pm_strdup(ynode_key_at(deps, k)->str);
+            const char *dep = ynode_key_at(deps, k)->str;
             if (ensure_one(x, dep, all, present, np, e) != 0) { ydoc_free(m); return -1; }
         }
         ydoc_free(m);
@@ -939,7 +939,7 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
     o.allow_seed = 1;
     struct pm_result res;
     int rc = pm_install(x, &rq, 1, &o, &res, e);
-    if (rc != 0 && !x->install_degraded && pm_seed_repo()) {
+    if (rc != 0 && !x->install_degraded && pm_seed_available()) {
         struct pm_err se = {0};
         pm_result_free(&res);
         o.seed_only = 1;
@@ -963,6 +963,11 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
     return 0;
 }
 
+static void present_free(char **present, size_t n) {
+    for (size_t i = 0; i < n; i++) free(present[i]);
+    free(present);
+}
+
 static int cmd_ensure(struct pm_ctx *x, char **ids, size_t n) {
     struct pm_result all = {0};
     char **present = NULL;
@@ -970,13 +975,13 @@ static int cmd_ensure(struct pm_ctx *x, char **ids, size_t n) {
     for (size_t i = 0; i < n; i++) {
         struct pm_err e = {0};
         if (ensure_one(x, ids[i], &all, &present, &np, &e) != 0) {
-            free(present);
+            present_free(present, np);
             pm_result_free(&all);
             return fail_e(x, &e);
         }
     }
     emit_result(x, &all, "present", present, np);
-    free(present);
+    present_free(present, np);
     pm_result_free(&all);
     return 0;
 }
@@ -1298,7 +1303,7 @@ static int cmd_migrate(struct pm_ctx *x) {
         free(dn);
     }
     free(mj);
-    free(present);
+    present_free(present, np);
     pm_result_free(&all);
     ydoc_free(idx);
     return nfail || x->install_degraded ? 1 : 0;

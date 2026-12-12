@@ -725,7 +725,8 @@ check "  стоит версия семени" "foo 1.3.0" "$(root/foo/bin/foo)"
 check "семя после установки: архивы вставших плагинов сняты, индекс остался (2.1.4)" "no no yes yes" \
     "$([ -e seed/net1-1.2.0-all.s2p ] && echo yes || echo no) $([ -e seed/foo-1.3.0-all.s2p ] && echo yes || echo no) $([ -f seed/index.json ] && echo yes || echo no) $([ -f seed/index.json.sig ] && echo yes || echo no)"
 has "  и говорит, сколько освободил" "семя: убраны архивы стоящих плагинов (foo 1.3.0, net1 1.2.0)" "$(cat err.txt)"
-o="$(P ensure foo net1 --json 2>/dev/null)"
+o="$(P ensure foo net1 --json 2>/dev/null)"; rc=$?
+check "ensure: повтор с зависимостью завершается без ошибок" "0" "$rc"
 check "ensure уже стоящих — ничего не ставит" "[] ['foo', 'net1']" "$(printf '%s\n' "$o" | jq_ 'str(d["installed"])+" "+str(d["present"])')"
 P remove foo --force --json >/dev/null 2>&1
 o="$(P ensure foo --json 2>/dev/null)"; rc=$?

@@ -183,6 +183,7 @@ int pm_repos_load(struct pm_repos *r, struct pm_err *e);
 void pm_repos_free(struct pm_repos *r);
 struct pm_repo *pm_repo_find(struct pm_repos *r, const char *name);
 int pm_repo_save(const struct pm_repo *p, struct pm_err *e);
+int pm_seed_available(void);
 /* Семя как репозиторий (официальный, база — каталог семени). NULL — семени нет. */
 struct pm_repo *pm_seed_repo(void);
 

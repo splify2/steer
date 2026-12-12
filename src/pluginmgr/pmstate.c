@@ -444,11 +444,15 @@ int pm_repo_save(const struct pm_repo *x, struct pm_err *e) {
     return 0;
 }
 
-struct pm_repo *pm_seed_repo(void) {
+int pm_seed_available(void) {
     char *ip = pm_path(pm_seed(), "index.json");
     int have = pm_exists(ip);
     free(ip);
-    if (!have) return NULL;
+    return have;
+}
+
+struct pm_repo *pm_seed_repo(void) {
+    if (!pm_seed_available()) return NULL;
     struct pm_repo *r = pm_alloc(sizeof(*r));
     r->seed = 1;
     r->official = 1;
