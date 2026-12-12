@@ -492,6 +492,14 @@ static int pkg_add(const char *name, char **why, struct pm_err *e) {
 
 /* ---- план ---- */
 
+/* Ограничения фонового обновления действуют и на зависимости, включая добор по ABI. */
+int pm_auto_allowed(struct pm_ctx *x, const struct pm_inst *inst) {
+    if (!inst || !inst->repo || !inst->auto_update || inst->pinned || inst->unsigned_ ||
+        (inst->state && !strcmp(inst->state, "failed"))) return 0;
+    struct pm_repo *r = pm_repo_find(&x->repos, inst->repo);
+    return r && r->auto_update;
+}
+
 struct item { struct pm_cand c; };
 struct plan { struct item *v; size_t n; };
 
@@ -520,6 +528,10 @@ static int resolve_in(struct pm_ctx *x, struct plan *p, struct pm_repo *r, const
             if (!first.msg[0]) first = se;
             break;
         }
+        /* После отказа зависимостей перебор идёт вниз. Ни сам плагин, ни
+         * стоящую библиотеку команда update понижать не должна. */
+        const struct pm_inst *inst = pm_state_find(&x->st, id);
+        if (o->update && inst && inst->version && pm_ver_cmp(c.version, inst->version) < 0) break;
         size_t save = p->n;
         struct stk me = { c.id, up };
         const struct ynode *deps = ynode_get(ynode_get(c.ver, "requires"), "plugins");
@@ -577,6 +589,8 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
     if (!is_root && inst && inst->version && (!range || pm_range_match(range, inst->version) > 0) &&
         (!inst->state || strcmp(inst->state, "failed")))
         return 0;
+    if (o->auto_ && !pm_auto_allowed(x, inst))
+        return pm_errc(e, "plugin.no_suitable_version", PMA("id", id), "автообновление %s недоступно", id);
     struct pm_repos *rs = o->seed_only ? seedrs : &x->repos;
     /* Обновление — только из репозитория, из которого плагин поставлен (index.md). */
     if (!o->seed_only && inst && inst->repo) {

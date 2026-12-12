@@ -21,7 +21,7 @@ def sdk(*args):
     subprocess.run([s2p, *args], check=True, stdout=subprocess.DEVNULL)
 
 
-def publish(versions):
+def publish(versions, requirement=None):
     for name, version in versions.items():
         src = Path("core-src", name)
         src.mkdir(parents=True, exist_ok=True)
@@ -33,7 +33,7 @@ def publish(versions):
             (src / "lib").mkdir(exist_ok=True)
             (src / "lib/libs2p-net.so.1").write_text(version)
         else:
-            manifest["requires"] = {"plugins": {"net1": "^" + versions["net1"]}}
+            manifest["requires"] = {"plugins": {"net1": requirement or "^" + versions["net1"]}}
         if name == "vless":
             (src / "bin").mkdir(exist_ok=True)
             helper = src / "bin/vless"
@@ -44,7 +44,7 @@ def publish(versions):
         (src / "plugin.json").write_text(json.dumps(manifest))
         sdk("build", src, "--key", "proto.sec", "-o", "core-dist")
     Path("core-meta").write_text(json.dumps({"plugins": {
-        name: {"key_role": "protocols"} for name in versions}}))
+        name: {"key_role": "protocols"} for name in old}}))
     sdk("index", "core-dist", "-o", repo, "--repo", "splify2", "--pub", "proto.pub",
         "--key", "idx.sec", "--mirror", "https://127.0.0.1:1/", "--meta", "core-meta")
 
@@ -52,7 +52,7 @@ def publish(versions):
 def plugin(*args, rc=0, **env):
     p = subprocess.run([binary, "plugin", *args, "--json"], env={**os.environ, **env},
                        capture_output=True, text=True, timeout=15)
-    assert p.returncode == rc, (args, p.returncode, p.stdout, p.stderr)
+    assert p.returncode in ((0, 1) if rc is None else (rc,)), (args, p.returncode, p.stdout, p.stderr)
     return json.loads(p.stdout)
 
 
@@ -134,4 +134,45 @@ for mode, reason in errors.items():
             for name, version in expected.items():
                 assert json.loads((base / "DIR" / name / "plugin.json").read_text())["version"] == version
             print("PASS", mode, "update", *target)
+def scenario(name):
+    base, state = configure(name)
+    shutil.copytree("initial", base)
+    data = json.loads(state.read_text())
+    data["auto_window"] = "00:00-24:00"
+    return base, state, data
+
+
+def check(label, ok, result):
+    global failed
+    if ok:
+        print("PASS", label)
+    else:
+        failed += 1
+        print("FAIL", label, result)
+
+
+# Нельзя обойти запрет автообновления через зависимость другого плагина.
+for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned=old["net1"])),
+                     ("unsigned", dict(unsigned=True)), ("failed", dict(state="failed")),
+                     ("external", dict(repo=None)), ("absent", None)):
+    base, state, data = scenario(label)
+    if props is None:
+        del data["plugins"]["net1"]
+        shutil.rmtree(base / "DIR/net1")
+    else:
+        data["plugins"]["net1"].update(props)
+    state.write_text(json.dumps(data))
+    before = installed()
+    result = plugin("update", "warpbox", "--auto", rc=None)
+    check(label, not result["updated"] and installed() == before, result)
+
+# Установленной версии уже нет в индексе, а у новой не разрешаются зависимости.
+base, state, data = scenario("downgrade")
+plugin("update", "warpbox")
+before = installed()
+Path("core-dist/warpbox-2.4.10-all.s2p").unlink()
+shutil.rmtree(repo)
+publish({"warpbox": "2.4.11"}, "^9.0")
+result = plugin("update", "warpbox", rc=None)
+check("downgrade", result.get("code") == "plugin.dependency_failed" and installed() == before, result)
 sys.exit(bool(failed))

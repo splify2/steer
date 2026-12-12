@@ -777,9 +777,9 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             if ((pass == 0) != lib) continue;
             if (!p->repo || p->unsigned_) continue;
             if (!id && p->pinned) continue;
-            if (auto_ && (!p->auto_update || p->pinned || (p->state && !strcmp(p->state, "failed")))) continue;
+            if (auto_ && !pm_auto_allowed(x, p)) continue;
             struct pm_repo *r = pm_repo_find(&x->repos, p->repo);
-            if (!r || (auto_ && !r->auto_update)) continue;
+            if (!r) continue;
             struct pm_err e = {0};
             if (pm_index_get(r, 1, &e) != 0) {
                 if (!nerr) first_err = e;
@@ -800,7 +800,6 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             o.allow_seed = 1;
             struct pm_req rq = { p->id, NULL };
             struct pm_result res;
-            char *pid = pm_strdup(p->id);
             if (pm_install(x, &rq, 1, &o, &res, &e) != 0) {
                 if (!nerr || x->install_degraded) first_err = e;
                 errs = pm_realloc(errs, sizeof(char *) * (nerr + 1));
@@ -813,7 +812,6 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             free(res.v);
             res.v = NULL; res.n = 0;
             pm_result_free(&res);
-            free(pid);
         }
     }
     if (x->install_degraded) {
@@ -856,9 +854,7 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     }
     int rc = 0;
     if (nerr && !all.n && !auto_) {
-        char *m = pm_strdup(errs[0]);
         rc = fail_e(x, &first_err);
-        free(m);
     } else if (x->json) {
         struct jw w;
         jw_init(&w, stdout);
