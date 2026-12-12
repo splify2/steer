@@ -2128,6 +2128,7 @@ release:
             key->point = cand;
             key->shape = shape;
             key->fresh = 1;
+            m->transport_down = 1;
             /* WB_SWITCHING still selects the unchanged old image on disk. A
              * key repair may rebase it; no need to refresh it two more times. */
             m->recovery_ready = 1;
@@ -2219,6 +2220,7 @@ static int start_saved_mq(struct wb *w, struct member *m) {
     return rc;
 }
 static void recovery_run(struct wb *w, struct member *m, int replay_only) {
+    m->transport_down = 0;
     int dir = cache_dir(w);
     if (dir < 0)
         return;
@@ -2241,7 +2243,10 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
             close(lease);
         goto out;
     }
-    int bad = wb_slot_publish(s) || saved_point(w, m, dir) || !m->ip[0] || wb_reg_load(m->reg_path, &m->reg);
+    /* Уже восстановленный образ не переписываем во флеш при каждом
+     * повторе рукопожатия. После смены решения ready всегда сбрасывается. */
+    int bad = (!m->recovery_ready && wb_slot_publish(s)) || saved_point(w, m, dir) || !m->ip[0] ||
+              (m->recovery_ready ? !wb_reg_matches_disk(m->reg_path, &m->reg) : wb_reg_load(m->reg_path, &m->reg));
     m->recovery_ready = !bad;
     close(lease);
     m->have_reg = !bad;
@@ -2261,11 +2266,8 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
     if (!bad) {
         if (m->awg)
             m->recovery_refreshes++;
-        m->transport_down = 0;
         if (!activate(w, m, &q, 0, &c, &p)) {
-            const char *error = replay_only ? NULL : verify(w, m, &p, mono_s() + 30, VERIFY_DEFAULT, NULL);
-            int traffic;
-            m->transport_down = error && session_proof(m, &p, &traffic) == 0;
+            const char *error = replay_only ? NULL : verify(w, m, &p, mono_s() + 31, VERIFY_DEFAULT, &m->transport_down);
             if (!error && !phase(&q, OG_COMMIT, &lease)) {
                 if ((replay_only || current_proof(m, &p)) && !wb_slot_retire(s))
                     m->recovery = 0;
@@ -2276,6 +2278,7 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
     }
     int released = !phase(&q, OG_RELEASE, &lease);
     if (released) close(lease);
+    else m->transport_down = 0;
     /* После retire на диске нет задания для повторного восстановления.
      * При потере подтверждения живость установит следующая проверка. */
     if (!m->recovery) {
@@ -2287,7 +2290,10 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
     if (m->ok) {
         m->fails = m->replaced = 0;
         m->key_point.port = 0;
+        m->key_probe_at = 0;
         pthread_mutex_lock(&w->counters);
+        m->paused[0] = 0;
+        m->retry_at = 0;
         if (!w->fix_bad && wf_key_clear(w->fix.key + (m - w->m))) fix_save(w);
         pthread_mutex_unlock(&w->counters);
     }
@@ -2336,6 +2342,8 @@ static void record_result(struct wb *w, struct member *m, const struct wb_row *r
         snprintf(s->result, sizeof s->result, "%s", r->error ? r->error : r->state);
         if (m->ok) {
             wf_key_clear(w->fix.key + slot - 1);
+            m->paused[0] = 0;
+            m->retry_at = m->key_probe_at = 0;
             m->fails = m->replaced = 0;
             m->key_point.port = 0;
         }
@@ -2391,11 +2399,13 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
     struct wb_clock c;
     int clock_bad = wb_clock_read(&c);
     int delay = clock_bad ? 0 : wf_key_wait(k, &c);
+    if (!clock_bad && key->fresh) m->key_probe_at = c.up + WF_KEY_INTERVAL;
     const char *e = w->fix_bad || clock_bad ? "io_error" : delay ? WB_KEY_REJECTED : NULL;
     pthread_mutex_unlock(&w->counters);
 
     int64_t wait = !strcmp(e ?: "", WB_KEY_REJECTED) ? delay : 0;
-    if (!e) e = check_budget(m, 0, &wait); /* keep the router-wide budget and HTTP 429 barrier */
+    if (!e) e = check_budget(m, 0, &wait);
+    if (!e) e = path_gate(m);
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, job->t.rev);
     strcpy(q.member, m->name);
@@ -2453,16 +2463,22 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_unlock(&w->counters);
     int recovering = m->recovery && m->recovery_ready &&
                      (rejected || (m->awg && m->recovery_refreshes >= WB_RECOVERY_REFRESHES));
-    if (m->recovery && !recovering) {
+    struct wb_clock c;
+    if (rejected && wb_clock_read(&c)) return 0;
+    /* Сторож пропускает слот с intent. Даже пока запрещён новый POST,
+     * раз в десять минут проверяем сохранённый комплект без регистрации. */
+    if (m->recovery && (!recovering || (rejected && c.up >= m->key_probe_at))) {
         uint64_t generation = m->generation;
+        if (rejected) m->key_probe_at = c.up + WF_KEY_INTERVAL;
         recovery_one(w, m);
-        return generation != m->generation;
+        if (!rejected || !m->recovery || !m->recovery_ready || !m->transport_down || cancel_reason())
+            return generation != m->generation;
     }
+    if (rejected && !m->transport_down) return 0;
     if (recovering && (w->repair_off || mono_s() < m->recovery_retry))
         return 0;
     if (!m->have_reg || !m->ip[0])
         return 0;
-    struct wb_clock c;
     int scheduled = w->scheduled && !m->ok;
     if (scheduled && wb_clock_read(&c)) return 0;
     int check_point = 0;
@@ -2473,7 +2489,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (!w->fix_bad && !m->pin_since && !s->running) {
         if (rejected) {
             /* При долгой паузе не запрашиваем допуск у демона каждые пять секунд. */
-            if (!wb_clock_read(&c) && !wf_key_wait(w->fix.key + i, &c)) action = WB_ROTATE;
+            if (!wf_key_wait(w->fix.key + i, &c)) action = WB_ROTATE;
         } else if (recovering && !scheduled)
             action = WB_REPICK;
         else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
@@ -2976,7 +2992,11 @@ int cmd_warp(const struct pk_out *po) {
                 m->key_point.port = 0;
                 pthread_mutex_lock(&w.counters);
                 m->fails = m->replaced = 0;
-                if (!w.fix_bad && wf_key_clear(w.fix.key + i)) fix_save(&w);
+                if (!w.fix_bad && wf_key_clear(w.fix.key + i)) {
+                    m->paused[0] = 0;
+                    m->retry_at = m->key_probe_at = 0;
+                    fix_save(&w);
+                }
                 pthread_mutex_unlock(&w.counters);
                 alive++;
                 continue;

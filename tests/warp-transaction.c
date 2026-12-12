@@ -635,6 +635,29 @@ static void failed_discovery(void) {
     m->transport_down = m->fails = 0;
     assert(!owner_errors);
 }
+static void resumed_key(void) {
+    struct member *m = members + 2;
+    struct wb_slot s;
+    assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) &&
+           !wb_slot_decide(&s, WB_SWITCHING));
+    m->ok = 0;
+    m->recovery = m->recovery_ready = m->transport_down = 1;
+    struct wf_key *k = &w.fix.key[2];
+    *k = (struct wf_key){.rejected = 1, .attempts = WF_KEY_MAX, .anchor = fake};
+    strcpy(m->paused, "rate_limited");
+    m->retry_at = time(NULL) + 3600;
+    forbid_post = 1;
+    unexpected_posts = 0;
+    fake.up += WF_KEY_INTERVAL;
+    assert(!wf_save(dir, "cf", &w.fix));
+    last_handshake = 0;
+    auto_one(&w, 2, 0);
+    check_owner(m->ok && !m->recovery && !m->paused[0] && !m->retry_at && !unexpected_posts &&
+                !wf_load(dir, "cf", &w.fix) && !k->rejected && !k->attempts &&
+                wb_slot_read(&s, dir, m->stem) == 1, "старый ключ снова работает во время паузы");
+    assert(!owner_errors);
+    forbid_post = 0;
+}
 static void rejected_key_repair(void) {
     struct member *m = members + 2;
     struct wb_slot s;
@@ -665,6 +688,12 @@ static void rejected_key_repair(void) {
     assert(key_attempts == 1 && !strcmp(m->paused, "rate_limited"));
     fake.up += 4500;
     key_reject = 2;
+    offline = 1;
+    auto_one(&w, 2, 0);
+    check_owner(key_attempts == 1 && w.fix.key[2].attempts == 1 && !strcmp(m->paused, "wan_unavailable"),
+                "отказ WAN не тратит попытку ключа");
+    offline = 0;
+    assert(!owner_errors);
     assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
     fake.up += WF_KEY_INTERVAL;
@@ -676,7 +705,7 @@ static void rejected_key_repair(void) {
     fake.up++;
     key_reject = 0;
     assert(auto_one(&w, 2, 0) && key_attempts == 4 && !m->recovery && m->ok && !holds);
-    assert(staged_refreshes == staged + 2 && refreshes == old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
+    assert(staged_refreshes == staged + 2 && refreshes > old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
     assert(!strcmp(m->ip, "192.0.2.79") && !strcmp(m->reg.priv, "repaired") && !strcmp(m->reg.verified, "1"));
     assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&
            !strcmp(w.fix.slot[2].result, "reregistered"));
@@ -995,6 +1024,7 @@ int main(int argc, char **argv) {
     recovery_repick();
     failed_discovery();
     uncertain_switch();
+    resumed_key();
     rejected_key_repair();
     country_repair();
     live_country();
