@@ -46,6 +46,24 @@ mk() {   # mk ВЫХОД ОПЦИИ… — собрать вариант пла�
 }
 st() { rm -rf "$tmp/st"; mkdir -p "$tmp/st"; STEER_STATE_DIR="$tmp/st"; export STEER_STATE_DIR; }
 
+# Прямая сверка net1 до main, в том числе с тем же minor и коротким qc_cfg.
+if [ "$(uname -m)" = x86_64 ]; then
+    echo 'int main(void) { return 42; }' > "$tmp/main.c"
+    inc="$(make -s --no-print-directory print-inc)"
+    cc $inc -c src/net1/s2pnet.c -o "$tmp/net.o" || exit 2
+    for fp in "$(awk '$1 == "1.9.10" {print $3}' build/net1/abi.lst)" e4b4d7d54aab128e; do
+        printf '#include "s2pnet.h"\n#define s2p_net_fingerprint_calc() UINT64_C(0x%s)\n' "$fp" > "$tmp/config.h"
+        cc $inc -include "$tmp/config.h" src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+        report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+        check "net1: отказ до входа в main" 2 "$rc"
+        has "net1: отпечаток несовместимого плагина" "$report" "у плагина $fp"
+    done
+    cc $inc src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+    report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+    check "net1: проба своей версии" 0 "$rc"
+    has "net1: отпечаток из реестра" "$report" "$(awk '$1=="1.10.0" {print $3}' build/net1/abi.lst)) подходит"
+fi
+
 # Моды plugin.c: 0 ok, 1 крах в init, 2 отказ init, 3 крах таймера, 4 зависание таймера, 5 крах health,
 # 6 зависание health, 7 крах on_event, 8 abort в health.
 mk "$tmp/ok.so"

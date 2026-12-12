@@ -1052,8 +1052,8 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
         "${CC:-cc}" -U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ \
             $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/be" "$n1fp/fp.c"
         n1le="$("$n1fp/fp")"; n1be="$("$n1fp/be")"
-        check "net1: little-endian, big-endian и прежняя сборка различаются" "3" \
-            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
+        check "net1: порядок байт, ABI 1.8 и прежний qc_cfg различаются" "4" \
+            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" e4b4d7d54aab128e | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
         rm -rf "$n1fp"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
