@@ -167,6 +167,7 @@ static int reset_stale_ports(struct wb *w) {
 
 static const char *path_gate(struct member *m);
 static int64_t mono_s(void);
+static void opt_reset(const struct wb *w, struct member *m);
 static const char *reg_error(const char *s) {
     static const char *const known[] = {
         "io_error", "rate_limited", "enrollment_failed", "register_outcome_unknown", "registration_failed",
@@ -325,6 +326,7 @@ static int member_set(struct wb *w, struct member *m, const struct wb_pt *p, int
     }
     snprintf(m->ip, sizeof(m->ip), "%s", p->ip);
     m->port = p->port;
+    opt_reset(w, m);
     m->country_reason = p->cls == WB_RU_FALLBACK ? WB_COUNTRY_RESERVE : NULL;
     m->pair = shape ? shape->pair : (struct wb_pair){-1, -1};
     m->generation++;
@@ -820,6 +822,7 @@ static int mq_assign(struct wb *w, const int *need) {
         memset(c.priv, 0, sizeof(c.priv));
         snprintf(m->ip, sizeof(m->ip), "%.47s", t[best].c.ep);
         m->port = t[best].c.port;
+        opt_reset(w, m);
         struct wb_endpoint ep = {.port = m->port, .since = time(NULL)};
         strcpy(ep.ip, m->ip);
         int dir = open(w->etc, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -899,14 +902,26 @@ static int opt_interval(const struct wb *w) {
  * сторож (repair), как раньше. После полного замера лучшая задержка учится заново — точка могла
  * смениться. */
 #define WB_OPT_FULL_S (6 * 3600)
+static void opt_schedule(const struct wb *w, struct member *m, int64_t now) {
+    int interval = opt_interval(w);
+    m->opt_at = now + (interval < WB_OPT_FULL_S ? interval : WB_OPT_FULL_S);
+    if (m->opt_full_at > now && m->opt_full_at < m->opt_at) m->opt_at = m->opt_full_at;
+}
+static void opt_reset(const struct wb *w, struct member *m) {
+    int64_t now = mono_s();
+    m->opt_full_at = now + WB_OPT_FULL_S;
+    m->opt_base_rtt = -1;
+    opt_schedule(w, m, now);
+}
 static int opt_needed(const struct wb *w, struct member *m) {
-    time_t now = time(NULL);
-    if (!m->opt_full_at) m->opt_full_at = now + WB_OPT_FULL_S;
+    int64_t now = mono_s();
+    /* При отказе до замера повторим через interval, не откладывая ещё на шесть часов. */
+    opt_schedule(w, m, now);
     int why = 0;
     struct wb_ping pg = {0};
     if (now >= m->opt_full_at) why = 1;
     else if (!wb_ping_dev(m->device, "1.1.1.1", 3, 100, 900, &pg) && pg.got) {
-        if (m->opt_base_rtt <= 0 || pg.rtt < m->opt_base_rtt) m->opt_base_rtt = pg.rtt;
+        if (m->opt_base_rtt < 0 || pg.rtt < m->opt_base_rtt) m->opt_base_rtt = pg.rtt;
         if (pg.loss >= 34) why = 2;
         else if (pg.rtt > m->opt_base_rtt + opt_tol(w)) why = 3;
     }
@@ -916,8 +931,6 @@ static int opt_needed(const struct wb *w, struct member *m) {
     else
         LOG("%s: точка стала хуже (потери %d%%, %d мс при лучших %d мс) — ищу лучшую\n", m->name,
             pg.loss, pg.rtt, m->opt_base_rtt);
-    m->opt_full_at = now + WB_OPT_FULL_S;
-    m->opt_base_rtt = 0;
     return 1;
 }
 
@@ -1395,6 +1408,12 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
     int ignore_ports = !w->mq && reset_stale_ports(w);
     char scan_until[32];
     snprintf(scan_until, sizeof scan_until, "%lld", (long long)(stop - 2));
+    if (work->t.flags & WB_MATCH_COUNTRY)
+        LOG("%s: колония %s не проходит фильтр стран — ищу подходящую точку WARP\n", m->name, m->observed.colo);
+    else if (work->dir >= 0)
+        LOG("%s: разведка точек WARP по запросу пользователя\n", m->name);
+    else if (!(work->t.flags & WB_IMPROVE))
+        LOG("%s: подбираю точку WARP для восстановления туннеля\n", m->name);
     pid_t owner = getpid(), pid = fork();
     if (!pid) {
         int conf = fileno(w->snapshot);
@@ -1444,6 +1463,8 @@ static void run_scan(struct wb *w, const struct wb_work *work, char *error, int6
             if (result.error[0])
                 err = result.error;
             else if (!wb_candidates_finish(&result.points, &b, mono_s(), time(NULL))) {
+                /* Диагностика по запросу не меняет расписание владельца. */
+                if (error) opt_reset(w, m);
                 w->candidates = result.points;
                 w->candidate_shape = result.shape;
                 points = &w->candidates;
@@ -2025,6 +2046,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                         }
                         strcpy(m->ip, pt.ip);
                         m->port = pt.port;
+                        opt_reset(w, m);
                         m->pin_since = pin;
                         m->colo[0] = m->seen[0] = 0;
                         m->geo_repick_at = 0;
@@ -2424,9 +2446,9 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (!m->have_reg || !m->ip[0])
         return 0;
     struct wb_clock c;
-    if (wb_clock_read(&c))
-        return 0;
     int scheduled = w->scheduled && !m->ok;
+    if (scheduled && wb_clock_read(&c)) return 0;
+    int check_point = 0;
     int geo_rejected = m->ok && !m->strict && m->verdict == 0 && live_geo_fresh(m, time(NULL));
     int action = 0;
     pthread_mutex_lock(&w->counters);
@@ -2446,14 +2468,16 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
                 action = WB_REPICK;
                 m->geo_repick_at = mono_s() + WB_LIVE_GEO_S;
             }
-        } else if (m->ok && optimize && opt_needed(w, m))
-            action = WB_REPICK;
+        } else if (m->ok && optimize)
+            check_point = 1;
     }
     if (m->pin_since)
         strcpy(m->paused, "pinned");
     else if ((!rejected && !s->dead) || !strcmp(m->paused, "pinned"))
         m->paused[0] = 0;
     pthread_mutex_unlock(&w->counters);
+    /* Под live и mutation. Пока ждём эхо, счётчики доступны для статуса остальных членов. */
+    if (check_point && opt_needed(w, m)) action = WB_REPICK;
     if (!action)
         return 0;
     int dead_key = rejected || (!m->ok && m->repair_missed && m->transport_down && strcmp(m->reg.verified, "1"));
@@ -2554,14 +2578,11 @@ static void *automatic(void *arg) {
     struct wb *w = arg;
     while (!g_stop) {
         if (background_enter(w)) {
-            int optimize = w->optimization && time(NULL) >= w->opt_at;
-            if (optimize)
-                w->opt_at = time(NULL) + opt_interval(w);
             for (size_t i = 0; i < w->n && !cancel_reason(); i++) {
                 struct member *m = w->m + i;
                 if (pthread_mutex_trylock(&m->live)) continue;
                 w->background_slot = (int)i + 1;
-                int refresh = auto_one(w, i, optimize);
+                int refresh = auto_one(w, i, w->optimization && mono_s() >= m->opt_at);
                 w->background_slot = 0;
                 wb_member_done(w, m, refresh);
             }
@@ -2837,13 +2858,13 @@ int cmd_warp(const struct pk_out *po) {
     }
     if (dir >= 0)
         close(dir);
+    for (size_t i = 0; i < w.n; i++) opt_reset(&w, w.m + i);
     pthread_t worker;
     int socktype;
     socklen_t sl = sizeof socktype;
     int has_worker = evline_enabled() && !getsockopt(3, SOL_SOCKET, SO_TYPE, &socktype, &sl) &&
                      !pthread_create(&worker, &attr, reset_worker, &w);
     int said_up = -1;
-    w.opt_at = time(NULL) + opt_interval(&w);      /* подъём уже выбрал лучшую: первый замер — через срок */
     pthread_t auto_worker;
     int have_auto = has_worker && !pthread_create(&auto_worker, &attr, automatic, &w);
     pthread_attr_destroy(&attr);
