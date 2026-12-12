@@ -1640,6 +1640,22 @@ int main(void) {
         check("ссылка gRPC: authority независимо от порядка ключей", "front.example:8443", n ? nodes[0].http_host : "");
         check_n("ссылка gRPC: перевод строки в authority", 0,
                 vless_parse_sub("vless://u@h:443?type=grpc&authority=x%0Ay", nodes, 4, &st));
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"xPaddingBytes\":17,\"path\":\"/x\","
+                               "\"extra\":{\"xPaddingBytes\":53,\"path\":\"/wrong\"}}}"), nodes, 4, &st);
+        check_n("Xray: у extra приоритет над внешней набивкой", 53, n ? nodes[0].pad_from : 0);
+        check("Xray: path только из внешних настроек", "/x", n ? nodes[0].path : "");
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra={\"other\":{\"downloadSettings\":{},"
+                            "\"xPaddingBytes\":7},\"xPaddingBytes\":45}", nodes, 4, &st);
+        check_n("extra: вложенные поля неизвестного объекта не влияют", 45, n ? nodes[0].pad_from : 0);
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra=%7B%22xPaddingBytes%22%3A+%2244-48%22%7D", nodes, 4, &st);
+        check_n("Marzban: пробел из urlencode в extra", 48, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("vless://u@h:443?x_padding_bytes=91-93&type=xhttp", nodes, 4, &st);
+        check_n("3x-ui: отдельное x_padding_bytes", 93, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("vless://u@h:443?type=xhttp&extra={\"xPaddingBytes\":35}&x_padding_bytes=99", nodes, 4, &st);
+        check_n("3x-ui: extra главнее отдельного x_padding_bytes", 35, n ? nodes[0].pad_to : 0);
+        n = vless_parse_sub("proxies:\n - {type: vless, server: h, port: 443, uuid: u, network: xhttp,"
+                            " xhttp-opts: {host: cdn.example}}", nodes, 4, &st);
+        check("Mihomo: host для XHTTP", "cdn.example", n ? nodes[0].http_host : "");
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

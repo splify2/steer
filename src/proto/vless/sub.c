@@ -167,116 +167,7 @@ static int node_usable(struct vless_node *n) {
  * криптобиблиотеки, — это его главное свойство: чужой текст из интернета проверяется без сети и без
  * docker.
  */
-/* cut — ширина первой строки, не влезшей в свой буфер (sj_str): значение с обрезкой — уже другое значение
- * (ключ, путь, имя сервера), и узел с ним объявляется непригодным (xray_outbound), а не уходит урезанным
- * (I-526). Имена и пропускаемые значения читает sj_str_soft — им обрезка не вредит. */
-struct sj { const char *p; size_t cut; };
-
-static void sj_ws(struct sj *j) {
-    while (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r') j->p++;
-}
-
-/* Строка в buf. Экранирование раскрывается целиком (sl_unescape): имена узлов приходят из панели
- * и содержат что угодно, а панели на Python и PHP пишут не-ASCII как \uXXXX, эмодзи — суррогатной
- * парой (\ud83d\udcf1). Прежний разбор снимал косую черту и оставлял «ud83dudcf1». Знак, которому
- * в buf не хватило места, не пишется вовсе: строка кончается на границе знака, а не посреди него.
- * Непонятая последовательность попадает в buf знаком без косой черты, и это лучше отказа: имя —
- * единственное поле, которому позволено быть любым. */
-static int sj_str_x(struct sj *j, char *buf, size_t n, int soft) {
-    sj_ws(j);
-    if (n) buf[0] = 0;
-    if (*j->p != '"') return -1;
-    j->p++;
-    size_t i = 0;
-    int full = 0;
-    while (*j->p && *j->p != '"') {
-        char o[4] = { *j->p, 0, 0, 0 };
-        size_t ol = 1;
-        if (*j->p == '\\' && j->p[1]) {
-            j->p += 1 + sl_unescape(j->p + 1, 0, o, &ol);
-        } else {
-            j->p++;
-        }
-        if (full || i + ol >= n) { full = 1; continue; }
-        memcpy(buf + i, o, ol);
-        i += ol;
-    }
-    if (*j->p != '"') {
-        if (n) buf[0] = 0;
-        if (!soft) j->cut = 1;
-        return -1;
-    }
-    j->p++;
-    if (n) buf[i] = '\0';
-    if (full && !soft && !j->cut) j->cut = n;
-    return 0;
-}
-static int sj_str(struct sj *j, char *buf, size_t n) { return sj_str_x(j, buf, n, 0); }
-static int sj_str_soft(struct sj *j, char *buf, size_t n) { return sj_str_x(j, buf, n, 1); }
-
-/* Пропустить одно значение любого типа. Нужен за тем же, за чем js_skip ридеру спеки
- * (src/lib/jsonr.c): чтобы незнакомый ключ
- * не толковался молча, а именно пропускался. */
-static void sj_skip(struct sj *j) {
-    sj_ws(j);
-    if (*j->p == '"') { char t[8]; sj_str_soft(j, t, sizeof(t)); return; }
-    if (*j->p == '{' || *j->p == '[') {
-        char open = *j->p, close = open == '{' ? '}' : ']';
-        int depth = 0;
-        do {
-            if (*j->p == '"') { char t[8]; sj_str_soft(j, t, sizeof(t)); continue; }
-            if (*j->p == open) depth++;
-            else if (*j->p == close) depth--;
-            j->p++;
-        } while (*j->p && depth > 0);
-        return;
-    }
-    while (*j->p && *j->p != ',' && *j->p != '}' && *j->p != ']') j->p++;
-}
-
-/* Войти в объект и отдавать его ключи по одному. 0 — ключ в key, 1 — объект кончился,
- * -1 — это не объект. Значение читает вызывающий; не прочитал — обязан позвать sj_skip. */
-static int sj_obj_key(struct sj *j, int *first, char *key, size_t key_n) {
-    sj_ws(j);
-    if (*first) {
-        if (*j->p != '{') return -1;
-        j->p++;
-        *first = 0;
-    } else {
-        sj_ws(j);
-        if (*j->p == ',') j->p++;
-    }
-    sj_ws(j);
-    if (*j->p == '}') { j->p++; return 1; }
-    if (sj_str_soft(j, key, key_n) != 0) return -1;
-    sj_ws(j);
-    if (*j->p != ':') return -1;
-    j->p++;
-    return 0;
-}
-
-/* Тот же приём для массива: 0 — элемент начинается здесь, 1 — массив кончился. */
-static int sj_arr_next(struct sj *j, int *first) {
-    sj_ws(j);
-    if (*first) {
-        if (*j->p != '[') return -1;
-        j->p++;
-        *first = 0;
-    } else {
-        sj_ws(j);
-        if (*j->p == ',') j->p++;
-        /* После элемента бывает только запятая или конец массива. Всё прочее — брак, и на
-         * нём разбор обязан ОСТАНОВИТЬСЯ: прежде он отвечал «есть следующий элемент», не
-         * сдвигая указатель, а читатель элемента на не-объекте тоже не сдвигался — и цикл
-         * крутился вечно на `[null]`, `[}`, порте строкой и ещё четырёх формах кривого JSON,
-         * который приходит из интернета (подписка с панели). Висел и процесс туннеля, и
-         * интерфейс. */
-        else if (*j->p != ']') return -1;
-    }
-    sj_ws(j);
-    if (*j->p == ']') { j->p++; return 1; }
-    return 0;
-}
+#include "subjson.h"
 
 /* Настройки ws или httpupgrade из конфига — до того, как станет известно, какой из двух у узла.
  * Конфиг вправе нести оба объекта (и ещё xhttpSettings) сразу, а решает network — который может
@@ -482,16 +373,20 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
         }
     } else if (!strcmp(n->type, "xhttp") && (section[XHTTP] || section[SPLIT])) {
         const char *settings = section[XHTTP] ? section[XHTTP] : section[SPLIT];
+        const char *extra = NULL;
         j->p = settings;
         while (sj_obj_key(j, &first, k, sizeof k) == 0) {
             if (!strcmp(k, "path")) sj_str(j, n->path, sizeof n->path);
             else if (!strcmp(k, "mode")) sj_str(j, n->mode, sizeof n->mode);
             else if (!strcmp(k, "host")) sj_str(j, n->http_host, sizeof n->http_host);
-            else sj_skip(j);
+            else {
+                sj_ws(j);
+                if (!strcmp(k, "extra") && *j->p == '{') extra = j->p;
+                sj_skip(j);
+            }
         }
-        char *raw = strndup(settings, (size_t)(j->p - settings));
-        if (raw) { sl_parse_extra(n, raw); free(raw); }
-        else n->xh_extra = 1;
+        /* В Xray extra заменяет настройки, кроме host, path и mode. */
+        sl_parse_extra(n, extra ? extra : settings);
     } else if ((!strcmp(n->type, "ws") && section[WS]) ||
                (!strcmp(n->type, "httpupgrade") && section[HU])) {
         struct upg_cfg u = {0};
@@ -1277,6 +1172,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
         if ((v = yf_get(f, "grpc-opts.grpc-service-name"))) SL_SET(n, service, v, strlen(v));
     } else if (!strcmp(n->type, "xhttp")) {
         if ((v = yf_get(f, "xhttp-opts.path"))) SL_SET(n, path, v, strlen(v));
+        if ((v = yf_get(f, "xhttp-opts.host"))) SL_SET(n, http_host, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.mode"))) SL_SET(n, mode, v, strlen(v));
         if ((v = yf_get(f, "xhttp-opts.x-padding-bytes"))) sl_pad_range(n, v);
         clash_xhttp(f, n);

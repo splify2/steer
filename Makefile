@@ -645,6 +645,7 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
+$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): src/proto/vless/subjson.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)

@@ -11,6 +11,7 @@
 #include <strings.h>
 #include "vless.h"
 #include "sublink.h"
+#include "subjson.h"
 /* Ради tr_upgrade_target: путь ws и httpupgrade, на котором Xray споткнулся бы, отбраковывается
  * здесь тем же правилом, по которому транспорт собирает запрос (src/proto/transport/trpath.c —
  * чистые строки, без сети и библиотек). */
@@ -280,14 +281,6 @@ void sl_post_range(struct vless_node *n, const char *v) {
     n->post_to = (uint32_t)b;
 }
 
-/* `extra` ссылки — это кусок настроек транспорта в JSON, и нас в нём занимает ровно одно
- * поле. Полного разбора здесь нет намеренно: остальное (xmux, сроки переиспользования
- * соединений) относится к мультиплексору, которого у нас нет, и разбирать его значило бы
- * читать чужие настройки, чтобы их выбросить.
- *
- * Поиск по имени поля, а не разбор объекта: `extra` приезжает уже раскодированным из
- * процентной формы, вложенность в нём одна, и вытащить одно число дешевле, чем заводить
- * второй разбор JSON рядом с тем, что уже есть в этом файле. */
 /* Настройки xhttp, меняющие запросы на проводе в форму, которой клиент не делает (имена Xray
  * 26.3): идентификатор сессии или seq не в пути, данные выгрузки в заголовках или куках,
  * tokenish-набивка, обфусцированная набивка, отдельный сервер скачивания. Узел с одной из них не
@@ -310,37 +303,52 @@ int sl_xh_setting_bad(const char *key, const char *val) {
     return 0;
 }
 
-/* Строки ключей этого профиля не могут содержать escape или пробелы. Остальные значения
- * нужны только как признак сформированного JSON-объекта или для проверки умолчаний. */
-static int xh_value(const char *json, const char *key, char *out, size_t cap) {
-    char field[48];
-    snprintf(field, sizeof(field), "\"%s\"", key);
-    const char *k = strstr(json, field);
-    if (!k) { out[0] = 0; return 0; }
-    k += strlen(field);
-    k += strspn(k, " \t\r\n");
-    if (*k++ != ':') return -1;
-    k += strspn(k, " \t\r\n");
-    size_t len;
-    if (*k == '"') {
-        const char *value = ++k;
-        while (*k && *k != '"' && *k != '\\' && (unsigned char)*k >= 0x20) k++;
-        if (*k != '"') return -1;
-        len = (size_t)(k - value);
-        k = value;
-    } else if (*k == '{' || *k == '[') {
-        len = 1;
-    } else {
-        len = strcspn(k, ",} \t\r\n");
-        if (!len) return -1;
+/* Сохраняем позиции только известных ключей верхнего уровня. В неизвестном
+ * объекте, например настройках панели, могут встретиться те же имена. */
+static const char *const xh_names[] = {
+    "downloadSettings", "sessionPlacement", "sessionIDPlacement", "seqPlacement",
+    "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
+    "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
+    "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader", "headers"
+};
+#define XH_KEYS (sizeof xh_names / sizeof *xh_names)
+struct xh_opts { const char *at[XH_KEYS]; };
+
+static void xh_collect(struct xh_opts *opts, const char *raw) {
+    struct sj j = { .p = raw };
+    int first = 1;
+    char k[48];
+    while (sj_obj_key(&j, &first, k, sizeof k) == 0) {
+        sj_ws(&j);
+        for (size_t i = 0; i < XH_KEYS; i++) {
+            if (!strcasecmp(k, xh_names[i])) {
+                opts->at[i] = j.p;
+                break;
+            }
+        }
+        sj_skip(&j);
     }
-    if (len >= cap) return -1;
-    memcpy(out, k, len);
-    out[len] = 0;
-    return 1;
 }
 
-static int xh_extra_bad(const char *json) {
+static int xh_value(const struct xh_opts *opts, const char *key, char *out, size_t cap) {
+    out[0] = 0;
+    for (size_t i = 0; i < XH_KEYS; i++) {
+        if (strcmp(key, xh_names[i])) continue;
+        const char *p = opts->at[i];
+        if (!p || !strncmp(p, "null", 4)) return 0;
+        if (*p == '"') {
+            struct sj j = { .p = p };
+            return sj_str(&j, out, cap) || j.cut ? -1 : 1;
+        }
+        size_t len = *p == '{' || *p == '[' ? 1 : strcspn(p, ",} \t\r\n");
+        if (!len || len >= cap) return -1;
+        sl_set_field(out, cap, p, len);
+        return 1;
+    }
+    return 0;
+}
+
+static int xh_extra_bad(const struct xh_opts *json) {
     static const char *const keys[] = { "downloadSettings", "sessionPlacement", "sessionIDPlacement",
                                         "seqPlacement", "uplinkDataPlacement", "xPaddingMethod",
                                         "xPaddingObfsMode", "uplinkHTTPMethod" };
@@ -352,12 +360,12 @@ static int xh_extra_bad(const char *json) {
     return 0;
 }
 
-static int xh_is_value(const char *json, const char *key, const char *value) {
+static int xh_is_value(const struct xh_opts *json, const char *key, const char *value) {
     char v[32];
     return xh_value(json, key, v, sizeof v) >= 0 && !strcmp(v, value);
 }
 
-static int xh_key(const char *json, const char *option, const char *fallback, char key[32], int header) {
+static int xh_key(const struct xh_opts *json, const char *option, const char *fallback, char key[32], int header) {
     if (xh_value(json, option, key, 32) < 0) return -1;
     if (!key[0]) snprintf(key, 32, "%s", fallback);
     for (char *p = key; *p; p++) {
@@ -379,7 +387,7 @@ static int xh_header_forbidden(const char *name) {
     return 0;
 }
 
-static int xh_packet_settings(struct vless_node *n, const char *json) {
+static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
     if (!xh_is_value(json, "xPaddingObfsMode", "true") || !xh_is_value(json, "seqPlacement", "query"))
         return -1;
     char v[32];
@@ -426,11 +434,12 @@ static int xh_packet_settings(struct vless_node *n, const char *json) {
 }
 
 void sl_parse_extra(struct vless_node *n, const char *extra) {
-    if (xh_extra_bad(extra) && xh_packet_settings(n, extra)) n->xh_extra = 1;
-    const char *k = strstr(extra, "\"xPaddingBytes\"");
-    if (k && (k = strchr(k + sizeof "\"xPaddingBytes\"" - 1, ':'))) sl_pad_range(n, k + 1);
-    k = strstr(extra, "\"scMaxEachPostBytes\"");
-    if (k && (k = strchr(k + sizeof "\"scMaxEachPostBytes\"" - 1, ':'))) sl_post_range(n, k + 1);
+    struct xh_opts opts = {0};
+    xh_collect(&opts, extra);
+    if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
+    char v[32];
+    if (xh_value(&opts, "xPaddingBytes", v, sizeof v) > 0) sl_pad_range(n, v);
+    if (xh_value(&opts, "scMaxEachPostBytes", v, sizeof v) > 0) sl_post_range(n, v);
 }
 
 
@@ -815,15 +824,29 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     else if (klen == 4 && !strncmp(k, "path", 4)) SL_SET_PCT(n, path, v, vlen);
     else if (klen == 11 && !strncmp(k, "serviceName", 11)) SL_SET_PCT(n, service, v, vlen);
     else if (klen == 4 && !strncmp(k, "mode", 4)) SL_SET(n, mode, v, vlen);
-    /* host — заголовок Host у ws и httpupgrade. У xhttp в ссылке он тоже бывает, но xhttp его не
-     * читает: :authority там — sni, как было. */
+    /* host — заголовок Host у ws и httpupgrade, :authority у xhttp. */
     else if (klen == 4 && !strncmp(k, "host", 4)) SL_SET_PCT(n, http_host, v, vlen);
     /* extra — настройки транспорта в JSON. Читается ради длины набивки: сервер её ПРОВЕРЯЕТ и на
      * чужую отвечает 400 (см. sl_pad_range). Буфер под ПРОЦЕНТНУЮ форму: она втрое длиннее текста,
      * и 256 байт обрезали JSON до раскодирования — xPaddingBytes дальше ~85 знаков пропадал молча. */
+    else if (klen == 15 && !strncmp(k, "x_padding_bytes", 15)) {
+        if (!n->pad_set && vlen < 64) {
+            char range[64];
+            sl_set_field(range, sizeof range, v, vlen);
+            sl_pct_decode(range);
+            sl_pad_range(n, range);
+        }
+    }
     else if (klen == 5 && !strncmp(k, "extra", 5)) {
-        char *ex = sl_param_dup(v, vlen);      /* по длине значения, а не 2048 байт с обрезкой */
-        if (ex) { sl_parse_extra(n, ex); free(ex); }
+        char *ex = malloc(vlen + 1);
+        if (ex) {
+            sl_set_field(ex, vlen + 1, v, vlen);
+            /* urlencode у Marzban пишет пробел как '+', сам плюс — как %2B. */
+            for (char *p = ex; *p; p++) if (*p == '+') *p = ' ';
+            sl_pct_decode(ex);
+            sl_parse_extra(n, ex);
+            free(ex);
+        }
         else sl_mark_cut(n, "extra", 1);
     }
     else return 0;
