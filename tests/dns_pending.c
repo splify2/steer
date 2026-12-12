@@ -1,10 +1,21 @@
 /* Стенд очереди: настоящий цикл и сокеты, управляемые отказы только в этом бинарнике. */
 #include "dnsd_int.h"
+#include "dupint.h"
+
+static int bootstrap_port;
 
 int dnsd_main(int argc, char **argv, int (*retire)(pid_t));
 static int check_rcvbuf(void);
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--buffer")) return check_rcvbuf();
+    if (argc == 3 && !strcmp(argv[1], "--bootstrap")) {
+        bootstrap_port = atoi(argv[2]);
+        const char servers[][46] = { "127.0.0.1" };
+        struct sockaddr_storage addr;
+        long ttl;
+        int n = dup_bootstrap("boot.test", servers, 1, 0, 400, &addr, 1, &ttl);
+        return n > 0 ? 1 : 0;
+    }
     return dnsd_main(argc - 1, argv + 1, NULL);
 }
 
@@ -99,4 +110,15 @@ static int check_rcvbuf(void) {
     rcvbuf = 4 * DNSD_RCVBUF;
     dnsd_rcvbuf(STUB_FD);
     return rcvbuf == 4 * DNSD_RCVBUF ? 0 : 3;
+}
+
+/* Стенд bootstrap слушает на свободном порту петли. */
+int __real_connect(int, const struct sockaddr *, socklen_t);
+int __wrap_connect(int fd, const struct sockaddr *peer, socklen_t len) {
+    if (bootstrap_port && peer->sa_family == AF_INET) {
+        struct sockaddr_in local = *(const struct sockaddr_in *)peer;
+        local.sin_port = htons(bootstrap_port);
+        return __real_connect(fd, (const struct sockaddr *)&local, sizeof(local));
+    }
+    return __real_connect(fd, peer, len);
 }

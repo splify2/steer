@@ -81,6 +81,22 @@ dns:
             with s.makefile() as f:
                 return json.load(f)
 
+    def test_bootstrap(self):
+        for kind in ("name", "tc", "oversize"):
+            with self.subTest(kind=kind), self.udp() as server:
+                with subprocess.Popen([BINARY, "--bootstrap", str(server.getsockname()[1])]) as proc:
+                    q, peer = server.recvfrom(1024)
+                    head = reply(q)[:6] + b"\x00\x01" + q[8:]
+                    a = head + struct.pack("!HHHIHI", 0xc00c, 1, 1, 120, 4, 0xc0000201)
+                    if kind == "name":
+                        a = a.replace(b"boot", b"else")
+                    if kind == "tc":
+                        a = a[:2] + b"\x83" + a[3:]
+                    if kind == "oversize":
+                        a += bytes(1500)
+                    server.sendto(a, peer)
+                    self.assertEqual(proc.wait(timeout=2), 0)
+
     def test_buffer(self):
         subprocess.run([BINARY, "--buffer"], check=True)
 

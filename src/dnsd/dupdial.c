@@ -136,8 +136,14 @@ static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const cha
             int pr = poll(&p, 1, (int)left);
             if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0) break;
-            ssize_t n = recv(fd, r, sizeof(r), 0);
-            if (n < 12 || r[0] != q[0] || r[1] != q[1] || !(r[2] & 0x80)) continue;
+            ssize_t n = recv(fd, r, sizeof(r), MSG_TRUNC);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) break;
+            if (n < 12 || r[0] != q[0] || r[1] != q[1]) continue;
+            /* Не запоминать вместо сервера адрес другого имени либо
+             * неполный набор адресов из обрезанной датаграммы. */
+            if ((size_t)n > sizeof(r) || (r[2] & 2)) break;
+            if (!dns_answer_matches(q + 12, qn - 12, q[2], r, (size_t)n)) continue;
             if ((r[3] & 0x0F) != 0) break;
             char qn_[MAX_HOSTNAME];
             uint16_t qt = 0;
