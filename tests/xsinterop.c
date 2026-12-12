@@ -100,18 +100,32 @@ int main(int argc, char **argv) {
     uint8_t b[128], op, *p;
     uint32_t id;
     size_t n;
+    /* Два IPv4/UDP-пакета, второй с адресом за пределами AllowedIPs. */
+    uint8_t ip[] = { 0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x66, 0x35, 10, 77, 0, 1,
+                     10, 77, 0, 2, 4, 0, 4, 1, 0, 8, 0, 0 };
+    uint8_t other[sizeof(ip)];
+    memcpy(other, ip, sizeof(ip));
+    other[11] = 0x33;
+    other[15] = 3;
+    struct xs_frame batch[] = { { ip, sizeof(ip) }, { other, sizeof(other) } };
+    size_t size = xs_batch_build(b, sizeof(b), batch, 2);
+    REQUIRE(size > 0);
     if (!hub) {
+        REQUIRE(!xs_session_send(&s, 1, 0, b, size));
         REQUIRE(xs_probe_build(b, sizeof(b), 128) == 128);
         REQUIRE(!xs_session_send(&s, 1, 0, b, 128));
     }
-    for (;;) {
-        int rc = xs_session_recv(&s, &op, &id, &p, &n);
-        REQUIRE(rc >= 0);
-        if (rc) break;
-        struct pollfd f = { .fd = fd, .events = POLLIN };
-        REQUIRE(poll(&f, 1, 5000) > 0);
+    for (int j = hub ? 0 : 1; j < 2; j++) {
+        for (;;) {
+            int rc = xs_session_recv(&s, &op, &id, &p, &n);
+            REQUIRE(rc >= 0);
+            if (rc) break;
+            struct pollfd f = { .fd = fd, .events = POLLIN };
+            REQUIRE(poll(&f, 1, 5000) > 0);
+        }
+        REQUIRE(op == 1 && !id);
+        if (!j) REQUIRE(n == size && !memcmp(b, p, n));
     }
-    REQUIRE(op == 1 && !id);
     if (hub) {
         REQUIRE(xs_probe_size(p, n) == 128);
         n = xs_pack_build(b, sizeof(b), 128);
