@@ -704,22 +704,24 @@ static int spec_read_resolved(const char **selected, char **buf, size_t *n, stru
     /* Текст читается в кучу по мере надобности. Потолок — 16 МиБ: столько же,
      * сколько принимает ctl (CTL_FILE_MAX), — защита от файла-невпопад (лог вместо спеки), а не
      * размер спеки: спека на тысячи правил — сотни килобайт. */
+    /* cap считает только байты текста. Место под завершающий нуль — отдельно. */
     size_t cap = 16384, len = 0;
-    char *b = malloc(cap);
+    char *b = malloc(cap + 1);
     if (!b) { if (f != stdin) fclose(f); return err_set(e, "%s", "недостаточно памяти для спеки"); }
     for (;;) {
-        if (len + 1 >= cap) {
+        if (len == cap) {
             if (cap >= SPEC_TEXT_MAX) {
+                if (fgetc(f) == EOF) break;
                 free(b);
                 if (f != stdin) fclose(f);
                 return err_set(e, "%s", "spec too large (max 16 MiB)");
             }
-            char *nb = realloc(b, cap * 2);
+            char *nb = realloc(b, cap * 2 + 1);
             if (!nb) { free(b); if (f != stdin) fclose(f); return err_set(e, "%s", "недостаточно памяти для спеки"); }
             b = nb;
             cap *= 2;
         }
-        size_t got = fread(b + len, 1, cap - 1 - len, f);
+        size_t got = fread(b + len, 1, cap - len, f);
         if (!got) break;
         len += got;
     }

@@ -595,6 +595,14 @@ int main(void) {
             *p = ' ';
             over[big_sz - 1] = '}';
             check("спека больше 16 МиБ: отказ (защита от файла-не-спеки)", 2, load_from_str(over));
+            size_t limit = (size_t)16 << 20;
+            over[limit - 2] = '}';
+            over[limit + 1] = '\0';
+            check("спека на байт длиннее предела", 2, load_from_str(over));
+            over[limit] = '\0';
+            check("спека ровно 16 МиБ", 0, load_from_str(over));
+            over[limit - 1] = '\0';
+            check("спека на байт короче предела", 0, load_from_str(over));
             free(over);
         }
     }
