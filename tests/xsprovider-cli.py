@@ -30,6 +30,7 @@ def check():
     parent = run(go, 'ca', 'intermediate', 'root', issuer, '31', '720h')
     assert Path('root').stat().st_mode & 0o777 == 0o600
     host, hpub = pair()
+    known, remote = pair()[1], pair()[1]
     cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', parent)
     path = Path('objects').resolve()
     path.mkdir(mode=0o700)
@@ -43,6 +44,8 @@ ListenPort = {port}
 ProviderRoot = {root}
 Certificate = {cert}
 ServiceDir = {path}
+Revoked = {known}
+Revoked = {remote}
 [Peer]
 PublicKey = {pair()[1]}
 AllowedIPs = 10.77.0.254/32
@@ -76,6 +79,7 @@ PrivateKey = {priv}
 Address = 10.77.0.2/24
 ProviderRoot = {root}
 Transport = {proto}
+Revoked = {known}
 [Peer]
 PublicKey = {hpub}
 AllowedIPs = 10.77.0.0/24
@@ -83,10 +87,14 @@ Endpoint = 127.0.0.1:{port}
 """)
                 dest = Path(label+'.issued')
                 prefix = 'xsteer-' if tool == c else ''
+                empty = Path(label+'.invalid')
+                empty.write_text(profile.read_text().replace(root, 'A'*43+'='))
+                run(c, 'xsteer-check', '--config', empty, fail=True)
+                run(go, 'check', empty, fail=True)
                 enroll = (tool, prefix+'enroll', profile, dest)
                 run(*enroll, fail=True)
                 assert not dest.exists()
-                chain = run(go, 'ca', 'device', 'issuer', key, '25', '24h', parent)
+                chain = run(go, 'ca', 'device', 'issuer', key, '27', '24h', parent)
                 run(go, 'approve', path, key, chain, '10.77.0.7/24')
                 run(*enroll)
                 assert '10.77.0.7/24' in dest.read_text()
@@ -95,6 +103,13 @@ Endpoint = 127.0.0.1:{port}
                     bad = Path(label+'.revoked')
                     bad.write_text(dest.read_text().replace('[Interface]', '[Interface]\n'+run(go, 'ca', 'revoke', issuer)))
                     run(*checker, bad, fail=True)
+                refreshed = Path(label+'.list')
+                run(tool, prefix+'revocations', profile, refreshed, fail=True)
+                assert not refreshed.exists()
+                run(tool, prefix+'revocations', dest, refreshed)
+                updated = refreshed.read_text()
+                assert updated.count(known) == updated.count(remote) == 1
+                assert remote not in dest.read_text()
                 fetch = (tool, prefix+'fetch', profile)
                 out = Path(label+'.pkg')
                 run(*fetch, '00'*32, out, fail=True)

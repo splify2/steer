@@ -113,13 +113,37 @@ static int serve_request(struct xs_session *s, const char *dir, uint32_t id,
     return rc;
 }
 
-int xs_service_serve(struct xs_session *s, const char *dir) {
+int xs_service_serve(struct xs_session *s, const struct xs_conf *c) {
     uint8_t op, *p;
     uint32_t id, ack;
     size_t n;
-    if (!*dir || read_frame(s, &op, &id, &p, &n) || op != 1 ||
-        serve_request(s, dir, id, p, n) || read_frame(s, &op, &ack, &p, &n)) return -1;
+    if (!*c->service_dir || read_frame(s, &op, &id, &p, &n)) return -1;
+    if (s->channel.mask == XS_LINK && !s->channel.mode) {
+        if (op != 5 || id || n || c->trust.revoked_n > 64 ||
+            emit(s, 6, 0, c->trust.revoked, c->trust.revoked_n * 32)) return -1;
+    } else if (op != 1 || serve_request(s, c->service_dir, id, p, n)) return -1;
+    if (read_frame(s, &op, &ack, &p, &n)) return -1;
     return op == 4 && id == ack && !n ? 0 : -1;
+}
+
+static int save_profile(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec, const char *out);
+
+static int revocations(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec, const char *out) {
+    uint8_t op, *p;
+    uint32_t id;
+    size_t n;
+    if (emit(s, 5, 0, NULL, 0) || read_frame(s, &op, &id, &p, &n) ||
+        op != 6 || id || n % 32 || n > sizeof(c->trust.revoked)) return -1;
+    struct xs_trust t = c->trust;
+    for (size_t j = 0; j < n; j += 32) {
+        size_t k = 0;
+        while (k < t.revoked_n && memcmp(t.revoked[k], p + j, 32)) k++;
+        if (k < t.revoked_n) continue;
+        if (t.revoked_n == 64) return -1;
+        memcpy(t.revoked[t.revoked_n++], p + j, 32);
+    }
+    c->trust = t;
+    return save_profile(s, c, sec, out);
 }
 
 static int enroll(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec, const char *out) {
@@ -152,6 +176,10 @@ static int enroll(struct xs_session *s, struct xs_conf *c, struct xs_secrets *se
     c->addr_plen = atoi(slash);
     memcpy(c->trust.chain, p + 2, len);
     c->trust.chain_n = len;
+    return save_profile(s, c, sec, out);
+}
+
+static int save_profile(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec, const char *out) {
     char buf[XS_CONF_MAX], err[256];
     int rc = xs_conf_render(c, sec, buf, sizeof(buf), err, sizeof(err));
     if (!rc) {
@@ -214,7 +242,8 @@ done:
 
 int xs_service_client(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec,
                       const char *digest, const char *output) {
-    int rc = digest ? download(s, digest, output) : enroll(s, c, sec, output);
+    int rc = digest ? download(s, digest, output) :
+             s->channel.mode ? enroll(s, c, sec, output) : revocations(s, c, sec, output);
     /* Даём подтверждению уйти до закрытия несущего соединения QUIC. */
     if (rc >= 0) wait_io(s, POLLIN);
     return rc;
@@ -362,7 +391,7 @@ done:
     return 1;
 }
 
-int cmd_xsteer_service(const char *path, const char *digest, const char *output) {
+int cmd_xsteer_service(const char *path, const char *digest, const char *output, int sync_list) {
     struct xs_conf c;
     struct xs_secrets sec;
     char err[256];
@@ -371,11 +400,11 @@ int cmd_xsteer_service(const char *path, const char *digest, const char *output)
         return 1;
     }
     int fd = -1, rc = -1;
-    if (!c.trust.enabled || (digest && xc_random(sec.priv, 32))) goto done;
+    if (!c.trust.enabled || (sync_list && !c.trust.chain_n) || (digest && xc_random(sec.priv, 32))) goto done;
     fd = service_connect(&c);
     if (fd < 0) goto done;
     struct xs_session *s = calloc(1, sizeof(*s));
-    if (s && !xs_session_start(s, fd, &c, &sec, 0, digest ? XS_DOWN : XS_LINK, digest ? 2 : 1)) {
+    if (s && !xs_session_start(s, fd, &c, &sec, 0, digest ? XS_DOWN : XS_LINK, digest ? 2 : sync_list ? 0 : 1)) {
         rc = xs_service_client(s, &c, &sec, digest, output);
         xs_session_stop(s);
     }

@@ -944,6 +944,14 @@ static int worker_give_up(struct spoke *s) {
  * устройству делает демон по первому up (xs_emit_up). */
 static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, int managed) {
     if (s->conf->trust.enabled) {
+        uint8_t pub[32];
+        struct xs_cert me;
+        const struct xs_trust *t = &s->conf->trust;
+        if (xc_x25519_public(s->sec->priv, pub) ||
+            xs_cert_verify(t, t->chain, t->chain_n, pub, 0, XS_TUN, (uint64_t)time(NULL), &me)) {
+            fprintf(stderr, LOG_W "для xtun нужен действующий сертификат устройства с правом xtun\n");
+            return 2;
+        }
         s->stream = 1;
 #ifndef STEER_NET1_PLUGIN_xsteer
         if (!strcmp(s->conf->transport, "quic")) {

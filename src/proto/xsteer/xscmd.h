@@ -5,7 +5,7 @@
 struct pk_out;
 int cmd_xsteer_lossless(const char *path, int port);
 int cmd_xsteer_dns(const char *path, int port);
-int cmd_xsteer_service(const char *path, const char *digest, const char *output);
+int cmd_xsteer_service(const char *path, const char *digest, const char *output, int sync_list);
 
 /* Клиент звезды: выход по {conf} (po) или готовое устройство (po NULL, нужны conf_path и device).
  * stream: 1 — --stream, -1 — --no-stream, 0 — как в ключах выхода. */

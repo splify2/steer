@@ -51,10 +51,11 @@ int main(int argc, char **argv) {
     }
     REQUIRE(fd >= 0);
     struct xs_session s;
-    int link = argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending"));
+    int sync_list = argc > 5 && !strcmp(argv[5], "list");
+    int link = sync_list || (argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending")));
     int dns = argc > 5 && !strcmp(argv[5], "dns");
     uint16_t mask = argc == 5 ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss ? 0 : link ? 1 : 2));
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss || sync_list ? 0 : link ? 1 : 2));
     if (loss) {
         struct xs_datagrams d;
         REQUIRE(dg >= 0 && !xs_datagrams_start(&d, &s));
@@ -92,7 +93,7 @@ int main(int argc, char **argv) {
         goto done;
     }
     if (argc > 5) {
-        if (hub) REQUIRE(!xs_service_serve(&s, c.service_dir));
+        if (hub) REQUIRE(!xs_service_serve(&s, &c));
         else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==
                      (!strcmp(argv[5], "pending") ? 2 : 0));
         goto done;

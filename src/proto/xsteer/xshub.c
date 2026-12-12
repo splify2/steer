@@ -1946,7 +1946,7 @@ static void *v2_accept(void *arg) {
             static _Atomic int active;
             if (++active <= 8) {
                 if (p->s.channel.mask == XS_DNS) xs_dns_serve(&p->s, g_conf.resolver_port);
-                else xs_service_serve(&p->s, g_conf.service_dir);
+                else xs_service_serve(&p->s, &g_conf);
             }
             active--;
             v2_close(p);
@@ -2156,6 +2156,14 @@ int cmd_xsteer_hub(const char *conf_path) {
     struct tun_dev tq[XSH_WORKERS_MAX];
     const char *dev = g_dev;
     if (g_conf.trust.enabled) {
+        uint8_t pub[32];
+        struct xs_cert me;
+        const struct xs_trust *t = &g_conf.trust;
+        if (xc_x25519_public(g_sec.priv, pub) ||
+            xs_cert_verify(t, t->chain, t->chain_n, pub, 1, 0, (uint64_t)time(NULL), &me)) {
+            fprintf(stderr, LOG_W "нужен действующий сертификат хаба\n");
+            return 2;
+        }
         if (!strcmp(g_conf.transport, "quic")) {
             fprintf(stderr, LOG_W "серверная сборка поддерживает xsteer 2 по TCP\n");
             return 2;
