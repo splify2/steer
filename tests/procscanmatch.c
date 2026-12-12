@@ -5,6 +5,7 @@
  * Дочерний процесс — sh с четырьмя тысячами байт заполнителя и --qnum=<номер> в самом конце; номер
  * свой у каждого запуска, чтобы искомое не нашлось в чужой командной строке (в том числе в той, что
  * запустила стенд). */
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,23 @@
 
 #include "procscan.h"
 #include "unit.h"
+
+/* Прерываем только чтение cmdline своего ребёнка, не полагаясь на порядок /proc. */
+static char target[64];
+ssize_t __real_read(int fd, void *buf, size_t n);
+ssize_t __wrap_read(int fd, void *buf, size_t n) {
+    if (*target) {
+        char path[64], link[128];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        ssize_t len = readlink(path, link, sizeof(link));
+        if (len == (ssize_t)strlen(target) && !memcmp(link, target, (size_t)len)) {
+            target[0] = 0;
+            errno = EINTR;
+            return -1;
+        }
+    }
+    return __real_read(fd, buf, n);
+}
 
 static void dns_case(const char *exe, const char *cmd, const char *state, const char *extra, int expected) {
     int ready[2];
@@ -31,6 +49,11 @@ static void dns_case(const char *exe, const char *cmd, const char *state, const 
     check("child exec", 1, read(ready[0], &c, 1));
     close(ready[0]);
     check(cmd, expected, proc_dnsd_find(state, "/default"));
+    if (expected) {
+        snprintf(target, sizeof(target), "/proc/%d/cmdline", (int)pid);
+        check("чтение cmdline после сигнала", 1, proc_dnsd_find(state, "/default"));
+        check("сигнал подставлен", 0, *target);
+    }
     check("не чужой экземпляр", 0, proc_dnsd_find("/different-instance", "/default"));
     kill(pid, SIGTERM);
     waitpid(pid, NULL, 0);

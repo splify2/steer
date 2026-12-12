@@ -508,7 +508,7 @@ $(BUILD)/pluginmodel: tests/pluginmodel.c tests/unit.h $(MODEL_KINDS) src/kinds/
 # Обход /proc (src/lib/procscan.c): хвост длинной командной строки.
 $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c src/lib/procscan.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/procscanmatch.c src/lib/procscan.c
+	$(CC) $(CFLAGS) -Wl,--wrap=read -o $@ tests/procscanmatch.c src/lib/procscan.c
 
 # Читатель наборов sing-box (src/model/srs.c) и раскладка канала с ними (srsplan.c) — модулями
 # модели, без движка: см. шапку tests/srsunit.c.
