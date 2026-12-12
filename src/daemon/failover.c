@@ -1092,12 +1092,10 @@ void v6donor_sync(const struct spec *sp) {
                 wn ? ps : "не найден (у LAN нет адреса из префикса хоста)");
 }
 
-/* announce=0 — то же самое приведение состояния в порядок, но без объявления отказа:
- * сторож зовёт apply_failed не только когда выход ТОЛЬКО ЧТО отказал, но и когда отказ
- * длится, а состояние в ядре с тех пор разъехалось (см. сверку ниже). Строку «живых
- * устройств нет» в этом случае печатает вызывающий, и печатает вместе с причиной
- * расхождения — иначе журнал раз в минуту повторял бы одно и то же без новостей. */
-static int apply_failed(const struct output *o, int announce) {
+/* При сверке причину расхождения уже напечатал вызывающий. Первый отказ без
+ * шлюза тоже объявлен отдельно, но это всё же переход на другой путь. */
+enum fail_action { FAIL_ENTER, FAIL_ENTER_QUIET, FAIL_REPAIR };
+static int apply_failed(const struct output *o, enum fail_action action) {
     char tbl[16];
     snprintf(tbl, sizeof(tbl), "%d", o->table);
 
@@ -1125,7 +1123,7 @@ static int apply_failed(const struct output *o, int announce) {
         /* Запрет поставлен — теперь он обязан касаться и уже установленных соединений,
          * иначе on_fail=drop это обещание только для новых. */
         evict_output(o);
-        if (announce && !rc4 && !rc6)
+        if (action == FAIL_ENTER && !rc4 && !rc6)
             fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик остановлен "
                             "(on_fail=drop)\n", o->name);
         return rc4 || rc6;
@@ -1147,9 +1145,11 @@ static int apply_failed(const struct output *o, int announce) {
         route6_flush(o->table);
     }
     failopen_mark(o, 1);
-    evict_output(o);
+    /* При повторной сверке direct соединения уже идут напрямую. Для drop
+     * выше снятие обязательно и при сверке, иначе запрет коснётся не всех. */
+    if (action != FAIL_REPAIR || o->on_fail != FAIL_DIRECT) evict_output(o);
 
-    if (!announce) return 0;
+    if (action != FAIL_ENTER) return 0;
     if (o->on_fail == FAIL_ZAPRET && !zapret_running())
         fprintf(stderr, LOG_W "выход %s: живых устройств нет, трафик пущен напрямую, "
                         "но zapret не запущен — обхода DPI не будет\n", o->name);
@@ -1161,7 +1161,7 @@ static int apply_failed(const struct output *o, int announce) {
 }
 
 int fo_fail_apply(const struct output *o) {
-    return apply_failed(o, 1);
+    return apply_failed(o, FAIL_ENTER);
 }
 
 /* Привязать таблицу выхода к устройству. Правило проверяется и при нужде возвращается,
@@ -3015,7 +3015,8 @@ static void out_finish(struct fo_run *r) {
         if (pending || strcmp(was, "-") != 0) {
             int no_gateway = r->cand_n == 1 && r->path_error[0] == ENODATA;
             const char *why = r->via_down ? "via" : no_gateway ? "no_gateway" : "down";
-            if (apply_failed(o, !no_gateway && strcmp(was, "-") != 0) ||
+            enum fail_action action = no_gateway || !strcmp(was, "-") ? FAIL_ENTER_QUIET : FAIL_ENTER;
+            if (apply_failed(o, action) ||
                 (pin_map && fog_balance_sync(r->sp, o, r->galive, -1, NULL) < 0)) {
                 if (pin_map) r->grp_cur[r->i] = r->prev_member;
                 transition_pending(a, why);
@@ -3040,7 +3041,7 @@ static void out_finish(struct fo_run *r) {
                                 "маршрутизация разъехалась (%s) — возвращаю "
                                 "on_fail=%s\n",
                         o->name, failed_why(&f, o->on_fail), on_fail_name(o->on_fail));
-                apply_failed(o, 0);
+                apply_failed(o, FAIL_REPAIR);
                 r->changed = 1;
             } else if (out_route6(o)) {
                 /* IPv4 в порядке — сверить IPv6 тем же правилом отказа. */
@@ -3050,7 +3051,7 @@ static void out_finish(struct fo_run *r) {
                                     "маршрутизация IPv6 разъехалась (%s) — возвращаю "
                                     "on_fail=%s\n",
                             o->name, failed_why(&f6, o->on_fail), on_fail_name(o->on_fail));
-                    apply_failed(o, 0);
+                    apply_failed(o, FAIL_REPAIR);
                     r->changed = 1;
                 }
             }

@@ -1348,6 +1348,11 @@ int main(int argc, char **argv) {
           cmd_seen("ip rule del fwmark 0x00100000/0x0ff00000 table 300"), 1);
     check("мёртвый выход direct с правилом — выход отмечен «пущен напрямую»",
           cmd_seen("nft add element inet steer failopen { 0x00100000 }"), 1);
+    check("повторная сверка direct сохраняет соединения",
+          cmd_seen("ctnl evict") + cmd_seen("conntrack -D"), 0);
+    state_write("active", "vl nodev0\n");
+    tick(RULES_WITH, "");
+    check("первый отказ direct снимает соединения", cmd_seen("ctnl evict"), 1);
     /* То же при on_fail=drop: напрямую ничего не идёт, отметка снимается, а не ставится. */
     out_set("nodev0", FAIL_DROP);
     state_write("active", "vl -\n");
@@ -1361,6 +1366,7 @@ int main(int argc, char **argv) {
           cmd_seen("nft add element inet steer failopen"), 0);
     check("мёртвый выход drop — прежняя отметка снимается",
           cmd_seen("nft delete element inet steer failopen { 0x00100000 }"), 1);
+    check("повторная сверка drop снимает соединения", cmd_seen("ctnl evict"), 1);
 
     /* 9b. ПЕРЕПРИВЯЗКА БЕЗ ОКНА. Прежде bind_device делал `ip rule del` → `ip rule add` и
      *     `ip route flush` → `ip route add`: между командами у помеченного трафика не было ни
