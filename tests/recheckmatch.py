@@ -98,6 +98,11 @@ rules: [{name: chosen, to: all, out: learn}]
         assert f'ct mark and 0x0ff00000 == {mark} ct mark set ct mark or 0x80000000' in rules
     for text in ('output priority -401', 'meta mark and 0xe0000000 == 0xe0000000 notrack', 'postrouting priority 104', '0x00101000', 'meta mark set mark and 0xbfffffff queue'):
         assert text in rules, text
+    spec.write_text(source + 'dns: { mesh_clients: true }\n')
+    mesh = run('apply', '--dry-run')
+    assert mesh.count('ct mark and 0x0f000000 == ') == 6, mesh
+    assert mesh.count('ct mark and 0x0f001000 == ') == 8, mesh
+    spec.write_text(source)
     stale = state/'plugin/recheck/learn.status.json'; stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_text('{"pid":2147483647,"ready":true,"epoch":3}')
     status = json.loads(run('status'))['outputs']['learn']

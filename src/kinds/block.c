@@ -23,7 +23,7 @@ static void block_chain(struct nft_table *t, const char *name, const char *hook)
 }
 
 static void block_emit(struct nft_rs *rs, const struct spec *sp, const struct output *o) {
-    (void)sp;
+    unsigned mask = spec_mark_write_mask(sp);
     struct nft_table *t = ir_table_find(rs, NFT_FAM_INET, NULL);
     if (!ir_chain_find(t, "forward_block")) {
         block_chain(t, "forward_block", "forward");
@@ -37,14 +37,14 @@ static void block_emit(struct nft_rs *rs, const struct spec *sp, const struct ou
          * несёт ту же метку — без условия output_block отбрасывал бы уже его, и клиент ждал бы
          * своего срока вместо мгновенного отказа (стенд QEMU 2026-10-13). */
         ir_x(r, "ct direction original");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", mask, o->mark);
         ir_x(r, "meta l4proto tcp");
         ir_counter(r, 0, 0);
         ir_x(r, "reject with tcp reset");
         ir_comment(r, "steer:block:%s", o->name);
         r = ir_rule(c);
         ir_x(r, "ct direction original");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", mask, o->mark);
         ir_counter(r, 0, 0);
         ir_x(r, "reject with icmpx admin-prohibited");
         ir_comment(r, "steer:block:%s", o->name);

@@ -2434,7 +2434,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     struct nft_table *t = ir_table_add(rs, NFT_FAM_INET, nft_table());
     build_group_sets(t, gr);
     build_v6donor_set(t, sp);
-    torrent_emit(t, gr);
+    torrent_emit(t, gr, spec_mark_write_mask(sp));
     if (build_mark(t, sp, gr, e) != 0) return -1;
     /* Группы balance: цепочки, карты и цепочки меток (compile/balance.c). Без таких групп — ничего,
      * и текст прежний до байта. */

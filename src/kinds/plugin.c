@@ -2821,6 +2821,7 @@ static struct nft_chain *queue_chain(struct nft_table *t, const char *name, cons
 
 static int emit_queue_handler(struct nft_table *t, const struct spec *sp, const struct plugin_kind *k, const struct output *o, int first, struct err *e) {
     if (o->plg.queues_n < 2 || !o->mark) return err_set(e, "outputs.%s: не выданы очереди или метка", o->name);
+    unsigned mask = spec_mark_write_mask(sp);
     unsigned probe = k->queue.probe, gen = k->queue.generated;
     struct nft_rule *r;
     if (first) {
@@ -2830,12 +2831,12 @@ static int emit_queue_handler(struct nft_table *t, const struct spec *sp, const 
     }
     r = ir_rule(queue_chain(t, "queue_probe", "output", -150));
     ir_x(r, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK | probe, o->mark | probe);
-    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), o->mark | probe);
+    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~mask, o->mark | probe);
     /* After torrent's short observation window has been released, but before fw4/forward. */
     struct nft_chain *guard = ir_chain_find(t, "forward_torrent");
     if (!guard) guard = queue_chain(t, "queue_slow_path", "forward", -1);
     r = ir_rule(guard);
-    ir_x(r, "ct mark and 0x%08x == 0x%08x ct mark set ct mark or 0x%08x", STEER_MARK_MASK, o->mark, TORRENT_OFFLOAD_BIT);
+    ir_x(r, "ct mark and 0x%08x == 0x%08x ct mark set ct mark or 0x%08x", mask, o->mark, TORRENT_OFFLOAD_BIT);
     for (int reply = 0; reply <= 1; reply++) {
         struct nft_chain *c = reply ? queue_chain(t, "queue_in", "prerouting", -147)
                                     : queue_chain(t, "queue_out", "postrouting", 104);
@@ -2843,13 +2844,13 @@ static int emit_queue_handler(struct nft_table *t, const struct spec *sp, const 
         unsigned n = reply ? k->queue.reply : k->queue.original;
         r = ir_rule(c);
         ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto { tcp, udp } ct direction %s ct %s packets 1-%u",
-             STEER_MARK_MASK, o->mark, dir, dir, n);
+             mask, o->mark, dir, dir, n);
         if (!reply) ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
         ir_x(r, "queue num %u%s", o->plg.queues[0], o->on_fail == FAIL_DIRECT ? " bypass" : "");
         ir_comment(r, "steer:queue:%s", o->name);
         for (int late = 0; late <= 1; late++) {
             r = ir_rule(c);
-            ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto tcp ct direction %s", STEER_MARK_MASK | probe, o->mark, dir);
+            ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto tcp ct direction %s", mask | probe, o->mark, dir);
             if (late) ir_x(r, "ct %s packets > %u tcp flags and (fin | rst) != 0", dir, k->queue.watch);
             else ir_x(r, "ct %s packets %u-%u", dir, n + 1, k->queue.watch);
             ir_x(r, "queue num %u bypass", o->plg.queues[1]);
