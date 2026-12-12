@@ -18,18 +18,20 @@
  * живёт в `make test`. */
 #define _GNU_SOURCE
 #include <sys/random.h>
+#include <errno.h>
 #include <string.h>
 #include "transport.h"
 
 /* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
  * этом режиме фиксируем энтропию, чтобы тест сверял полные, а не случайные URL. */
-static int wire;
+static int wire, random_error;
 static int test_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout) {
     if (!wire) return tr_link_open(l, n, alpn, timeout);
     l->fd = -1;
     return 0;
 }
 static ssize_t test_random(void *p, size_t n, unsigned flags) {
+    if (n == 16 && random_error) { errno = random_error; random_error = 0; return -1; }
     if (!wire) return getrandom(p, n, flags);
     static unsigned pick;
     memset(p, n == 1 ? 64 * (pick++ % 4) : 0, n);
@@ -170,6 +172,7 @@ static void t_post_max(void) {
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.post_max = 4;
+    check(!transport_write(&c, piece, 0) && !c.xh.seq, "пустая запись не открывает POST");
     unsigned char d[10];
     memset(d, 'p', sizeof(d));
     int rc = transport_write(&c, d, sizeof(d));
@@ -538,6 +541,21 @@ static void t_live_before_first_request(void) {
     close(fd);
 }
 
+static void t_session(void) {
+    struct transport t = {0};
+    struct tr_node n = {.host="127.0.0.1", .sni="", .mode="packet-up", .path="/"};
+    t.link.fd = -1;
+    t.link.plain = 1;
+    random_error = EIO;
+    check(xhttp_open(&t, &n, 1) == H2_EIO && !t.xh.node_mem && !t.h2.sid,
+          "packet-up: отказ источника случайности до первого запроса");
+    xhttp_close(&t);
+    char id[40] = {0};
+    random_error = EINTR;
+    session_id(id, sizeof id);
+    check(strlen(id) == 36 && id[14] == '4', "UUID после прерывания чтения случайных байтов");
+}
+
 static void t_authority_bounds(void) {
     struct transport t;memset(&t,0,sizeof(t));
     char authority[140];memset(authority,'a',sizeof(authority)-1);authority[sizeof(authority)-1]=0;
@@ -565,6 +583,7 @@ static int capture(int issue_profile) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
+    t_session();
     t_authority_bounds();
     t_live_before_first_request();
     t_packet_up_goaway();

@@ -65,21 +65,18 @@ static enum xhttp_mode xhttp_mode_of(const struct tr_node *n) {
  * поэтому он обязан быть непредсказуемым: угадав его, посторонний влил бы свои байты в чужую
  * сессию. Форма — как у Xray по умолчанию, строка UUID: она же встречается в путях обычных
  * приложений и ничем не выделяется. */
-static void session_id(char *out, size_t cap) {
+static int session_id(char *out, size_t cap) {
     unsigned char r[16];
-    if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
-        /* Источник случайности отказал. Нули здесь были бы ХУЖЕ отказа: сессия стала бы
-         * предсказуемой, оставаясь на вид рабочей. Пусть будет заведомо негодная строка —
-         * сервер её примет, но такой узел не поднимется, и это заметят. */
-        snprintf(out, cap, "00000000-0000-0000-0000-000000000000");
-        return;
-    }
+    ssize_t n;
+    do n = getrandom(r, sizeof r, 0); while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof r) return H2_EIO;
     r[6] = (unsigned char)((r[6] & 0x0F) | 0x40);   /* версия 4 */
     r[8] = (unsigned char)((r[8] & 0x3F) | 0x80);   /* вариант   */
     snprintf(out, cap,
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
              r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+    return 0;
 }
 
 /* Referer с набивкой для одного запроса.
@@ -492,7 +489,8 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
                            H2_POST, 0, 1);
     }
 
-    if (with_headers) session_id(profile.session, sizeof(profile.session));
+    /* Без случайного UUID разные сессии получили бы один и тот же путь. */
+    if (session_id(profile.session, sizeof(profile.session))) return H2_EIO;
     if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
 
     if (with_headers) {
@@ -505,9 +503,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     /* Два оставшихся режима начинаются одинаково: сессия получает имя, и по этому имени
      * сервер потом свяжет с ней запросы выгрузки. Имя дописывается к пути — так у Xray
      * задано по умолчанию (session placement = path), и так его читает hub.go. */
-    char sid[40];
-    session_id(sid, sizeof(sid));
-    if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, sid) >= (int)sizeof(x->up_path))
+    if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, profile.session) >= (int)sizeof(x->up_path))
         return H2_ETOOBIG;
 
     /* ЭТА связь — за загрузкой, и запрос у неё GET без тела. Метод здесь не украшение:
@@ -656,6 +652,7 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             /* Слив до проверки: GOAWAY, лежащий в сокете непрочитанным, иначе не виден, и кусок
              * ушёл бы на поток сверх last_stream_id — сервер его молча отбросит. Запрос на кусок
              * дороже одного poll, так что цена здесь пренебрежима. */
+            if (!n) return 0;
             if (x->up.started) {
                 int pre = up_drain(x);
                 if (pre) return pre;        /* отказ на прошлый кусок (I-219): поток уже не цел */
@@ -674,11 +671,11 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             size_t piece = floor_sz && floor_sz < n ? floor_sz : n;
             /* Куски этой записи обязаны уместиться среди неотвеченных; запись, которой одной нужно
              * больше PACKET_INFLIGHT (крошечный scMaxEachPostBytes), никого не ждёт. */
-            int pieces = (int)((n + piece - 1) / piece);
+            size_t pieces = 1 + (n - 1) / piece;
             int in_headers = header_state(x) != NULL;
 #define PACKET_FITS() ((in_headers || ((long)piece <= packet_room(&x->up) && \
                                       (long)n <= packet_conn_room(&x->up))) && \
-                       (packet_slots(&x->up) >= pieces || \
+                       ((size_t)packet_slots(&x->up) >= pieces || \
                         (pieces > PACKET_INFLIGHT && !h2_open_streams(&x->up.h2))))
             if (!PACKET_FITS()) up_drain(x);
             if (!PACKET_FITS()) return H2_EWINDOW;
