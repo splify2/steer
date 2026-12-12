@@ -52,7 +52,7 @@ ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
                                                         accepted, flags, id, v, count, ts);
 }
 static int fail_add, fail_wait, empty_batches;
-static int fail_alloc, fail_chunk;
+static int fail_alloc, fail_chunk, fail_large_rx;
 void *__real_calloc(size_t, size_t);
 void *__wrap_calloc(size_t n, size_t size) {
     if (fail_alloc && !--fail_alloc) return NULL;
@@ -60,6 +60,7 @@ void *__wrap_calloc(size_t n, size_t size) {
 }
 void *__real_malloc(size_t);
 void *__wrap_malloc(size_t n) {
+    if (fail_large_rx && n == (1u << 20)) return NULL;
     if (n == 68 * 1024) count_filter_buffers++;
     if (fail_chunk && n >= 32768 && !--fail_chunk) return NULL;
     return __real_malloc(n);
@@ -536,6 +537,9 @@ int main(void) {
         empty_batches = 0;
         qc_free(s.q);
     }
+    fail_large_rx = 1;
+    scenario_echo("GRO при нехватке памяти", 0, 1, 1);
+    fail_large_rx = 0;
 #endif
     scenario_echo("CUBIC", 0, -1, -1);
     scenario_echo("Brutal", 50u * 1000 * 1000, -1, -1);
