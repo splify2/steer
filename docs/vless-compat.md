@@ -138,7 +138,7 @@
 | `shortId` | `sid`, `short_id`, `short-id`. От 0 до 16 hex-цифр, чётная длина | Да | Также процентная запись. Формат проверяется при сборке ClientHello |
 | `mldsa65Verify` | `pqv`, в YAML `reality-opts.mldsa65-verify` или `pqv` | Да | Да. При наличии ключа обязательна корректная подпись ML-DSA-65 |
 | `spiderX` | `spx`, по умолчанию `/`. Относится к запасному посещению сайта при неудаче REALITY | Нет | Дополнительные HTTP-запросы к сайту не выполняются |
-| Сервер REALITY | `show`, `target`/`dest`, `type`, `xver`, `serverNames`, `privateKey`, `minClientVer`, `maxClientVer`, `maxTimeDiff`, `shortIds`, `mldsa65Seed`, `limitFallbackUpload`, `limitFallbackDownload` | — | Не импортируются. В версии клиента внутри рукопожатия сохранено 26.9.8. Сервер с более высоким `minClientVer` может отказать |
+| Сервер REALITY | `show`, `target`/`dest`, `type`, `xver`, `serverNames`, `privateKey`, `minClientVer`, `maxClientVer`, `maxTimeDiff`, `shortIds`, `mldsa65Seed`, `limitFallbackUpload`, `limitFallbackDownload` | — | Не импортируются. Версия клиента в `session_id` — 26.11.9. Проверено на локальном Xray с `minClientVer` и `maxClientVer`, равными 26.11.9 |
 
 ## Проверки на локальных серверах
 
