@@ -124,7 +124,7 @@ int dns_resolve_main(int argc, char **argv) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     if (g_epfd < 0) { perror("steer resolve: epoll_create1"); return 1; }
     dup_apply(g_dup_cfg, g_dup_cfg_n);
-    long deadline = dup_now_ms() + timeout;
+    int64_t deadline = dup_now_ms() + timeout;
     while ((active || next < count) && dup_now_ms() < deadline) {
         /* Не открывать по соединению DoH сразу для каждого имени на малом роутере. */
         while (next < count && active < RESOLVE_WINDOW && dup_now_ms() < deadline) {
@@ -133,7 +133,7 @@ int dns_resolve_main(int argc, char **argv) {
             active++;
             if (dup_ask(up - 1, q, qn, on_answer, l) != 0) active--;
         }
-        long left = deadline - dup_now_ms();
+        int64_t left = deadline - dup_now_ms();
         if (!active || left <= 0) break;
         int wait = dup_wait_ms();
         if (wait < 0 || wait > left) wait = (int)left;

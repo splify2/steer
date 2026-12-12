@@ -14,6 +14,7 @@
  * tests/doh2up.sh. */
 #define _GNU_SOURCE
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include "doh2.h"
 #include "dupq.h"
@@ -25,11 +26,7 @@
 
 #define CN(up, i) ((up)->c[i])
 #define RQ(k) (*req_ref(k))
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t now_ms(void) { return steer_mono_ms(); }
 
 /* ---- подмена TLS --------------------------------------------------------------------------- */
 
@@ -274,6 +271,28 @@ static struct dreq *nth_req(struct dup *up, int n) {
 int main(void) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
+
+    {
+        struct dpause pause = {0};
+        int64_t start = (int64_t)INT32_MAX - 100;
+        dpause_fail(&pause, start);
+        check("пауза пересекает границу знаковых 32 бит", 1,
+              pause.until_ms == start + 5000 && dpause_on(&pause, start + 200));
+        int64_t edge = INT64_MAX - 100;
+        dpause_fail(&pause, edge);
+        check("срок паузы не меняет знак при переполнении", 1, pause.until_ms == INT64_MAX);
+    }
+    {
+        struct dup *up = mk_up("tls://127.0.0.1");
+        add_conn(up, CS_READY, 0);
+        struct dconn *extra = add_conn(up, CS_READY, 0);
+        extra->last_ms = now_ms() - 20000;
+        int wait = dup_wait_ms();
+        check("DoT: сон ограничен сроком простоя лишнего соединения", 1, wait > 9000 && wait <= 10001);
+        extra->last_ms -= 11000;
+        dup_tick();
+        check("DoT: лишнее соединение закрыто", CS_FREE, extra->st);
+    }
 
     /* 1. Больше 64 записей TLS, уже прочитанных у сокета. Слой TLS читает сокет порциями до 16 КиБ, и
      *    в одну порцию помещается сотня коротких ответов DoT — каждый своей записью. Цикл чтения

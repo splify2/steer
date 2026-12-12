@@ -42,6 +42,7 @@
  * спрошенных, новых не задаёт и паузы не трогает. Чисел членов и вопросов константой нет. */
 
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 
 /* Сколько ждать ответа члена failover, прежде чем спросить и следующего. Рукопожатие TLS к DoH
@@ -57,11 +58,7 @@
 #define PAUSE_FIRST_MS 5000L
 #define PAUSE_MAX_MS 300000L
 
-long dup_now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+int64_t dup_now_ms(void) { return steer_mono_ms(); }
 
 static long pause_first(void) {
     static long v;
@@ -79,7 +76,7 @@ void dpause_ok(struct dpause *p) {
     p->until_ms = 0;
 }
 
-void dpause_ok_at(struct dpause *p, long sent_ms) {
+void dpause_ok_at(struct dpause *p, int64_t sent_ms) {
     if (sent_ms < p->fail_ms) {         /* вопрос старше последнего отказа: в счёт, но паузу не трогает */
         p->ok++;
         return;
@@ -87,15 +84,15 @@ void dpause_ok_at(struct dpause *p, long sent_ms) {
     dpause_ok(p);
 }
 
-void dpause_fail(struct dpause *p, long now) {
+void dpause_fail(struct dpause *p, int64_t now) {
     p->fail++;
     p->fail_ms = now;
     p->step_ms = p->step_ms ? p->step_ms * 2 : pause_first();
     if (p->step_ms > PAUSE_MAX_MS) p->step_ms = PAUSE_MAX_MS;
-    p->until_ms = now + p->step_ms;
+    p->until_ms = steer_mono_after(now, p->step_ms);
 }
 
-void dpause_fail_at(struct dpause *p, long sent_ms, long now) {
+void dpause_fail_at(struct dpause *p, int64_t sent_ms, int64_t now) {
     if (sent_ms < p->fail_ms) {         /* вопрос старше последнего отказа: тот же сбой, не новый */
         p->fail++;
         return;
@@ -103,7 +100,7 @@ void dpause_fail_at(struct dpause *p, long sent_ms, long now) {
     dpause_fail(p, now);
 }
 
-int dpause_on(const struct dpause *p, long now) { return p->until_ms > now; }
+int dpause_on(const struct dpause *p, int64_t now) { return p->until_ms > now; }
 
 int dup_ans_good(const uint8_t *ans, size_t n) {
     if (!ans || n < 12) return 0;
@@ -118,7 +115,7 @@ struct gsub {
     struct greq *r;
     size_t pos;                 /* номер члена в группе (в cfg.gm) */
     int st;                     /* 0 — не спрошен, 1 — ждём, 2 — вернулся */
-    long sent_ms;               /* когда вопрос ушёл члену (для dpause_ok_at) */
+    int64_t sent_ms;               /* когда вопрос ушёл члену (для dpause_ok_at) */
 };
 struct greq {
     struct greq *link;          /* список живых вопросов (g_greqs) */
@@ -131,7 +128,7 @@ struct greq {
     int want;                   /* failover: спросить следующего (отказ или срок) */
     int outstanding;            /* принятых вопросов членов, чей ответ ещё не вернулся */
     size_t n, next;             /* членов; сколько из order уже спрошено */
-    long step_at;               /* failover: когда спросить следующего, если ответа нет (0 — не ждём) */
+    int64_t step_at;               /* failover: когда спросить следующего, если ответа нет (0 — не ждём) */
     size_t *order;              /* порядок опроса: номера членов */
     uint8_t q[DUP_QMAX];
     uint16_t qn;
@@ -162,7 +159,7 @@ static void greq_settle(struct greq *r) {
 
 /* Итог члена: отказ — пауза (dpause), годный ответ её снимает, но только если вопрос ушёл позже
  * последнего отказа. Одинаково у failover и race: по паузам группа решает, кого спрашивать (grp_ask). */
-static void member_note(struct dup *g, size_t pos, int good, long sent_ms) {
+static void member_note(struct dup *g, size_t pos, int good, int64_t sent_ms) {
     struct dpause *p = &g->gp[pos];
     if (good) dpause_ok_at(p, sent_ms);
     else dpause_fail_at(p, sent_ms, dup_now_ms());
@@ -255,7 +252,7 @@ int grp_ask(struct dup *g, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx
      * следующим вопросом наименее плохим становится другой. Часть на паузе: race спрашивает только
      * тех, кто без паузы (известно плохих не дёргает), failover ставит их следом, по сроку окончания
      * паузы, — запасной ход, если отказали все без паузы. */
-    long now = dup_now_ms();
+    int64_t now = dup_now_ms();
     size_t k = 0;
     for (size_t i = 0; i < m; i++)
         if (!dpause_on(&g->gp[i], now)) ord[k++] = i;
@@ -288,7 +285,7 @@ int grp_ask(struct dup *g, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx
 }
 
 /* Виток цикла: failover — спросить следующего тем, у кого отказ или срок ответа вышел. */
-void grp_tick(long now) {
+void grp_tick(int64_t now) {
     for (struct greq *r = g_greqs, *nx; r; r = nx) {
         nx = r->link;
         if (r->done) continue;
@@ -313,12 +310,12 @@ void grp_tick(long now) {
     }
 }
 
-long grp_deadline(void) {
-    long best = -1;
+int64_t grp_deadline(void) {
+    int64_t best = -1;
     for (const struct greq *r = g_greqs; r; r = r->link) {
         /* Спрашивать больше некого или группа перенастроена: ждём только ответов, сроки — у dup. */
         if (r->done || r->next >= r->n || !greq_alive(r)) continue;
-        long t = r->want > 0 ? 0 : r->step_at ? r->step_at : -1;
+        int64_t t = r->want > 0 ? 0 : r->step_at ? r->step_at : -1;
         if (t >= 0 && (best < 0 || t < best)) best = t;
     }
     return best;
@@ -330,7 +327,7 @@ int grp_busy(void) { return g_greqs != NULL; }
  * connecting), down — все на паузе или не могут работать. Члены — с паузой и счётчиками; active —
  * кого failover спросит первым сейчас. */
 void grp_render(FILE *f, const struct dup *g) {
-    long now = dup_now_ms();
+    int64_t now = dup_now_ms();
     int alive = 0;
     long active = -1;
     for (size_t i = 0; i < g->cfg.gm_n; i++) {
@@ -346,7 +343,7 @@ void grp_render(FILE *f, const struct dup *g) {
     fprintf(f, "\"proto\":\"group\",\"mode\":\"%s\",\"via\":null,\"state\":\"%s\",\"sent\":%lu,"
                "\"ok\":%lu,\"failed\":%lu,\"last_ok_ago\":",
             g->cfg.grp == DNSG_RACE ? "race" : "failover", state, g->q_sent, g->q_ok, g->q_fail);
-    if (g->ok_ms) fprintf(f, "%ld", (now - g->ok_ms) / 1000); else fputs("null", f);
+    if (g->ok_ms) fprintf(f, "%ld", (long)((now - g->ok_ms) / 1000)); else fputs("null", f);
     fputs(",\"active\":", f);
     if (g->cfg.grp == DNSG_FAILOVER && active >= 0)
         fprintf(f, "\"%s\"", g_dups[g->cfg.gm[active]]->cfg.u.name);

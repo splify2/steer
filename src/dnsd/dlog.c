@@ -216,7 +216,7 @@ static char *dlog_render(size_t *len) {
      * годных ответов, отказов и вопросов, ушедших вместо него прежним путём. null — не задан. */
     fputs(",\"other\":", f);
     if (g_dup_other && g_dup_other <= g_dup_cfg_n) {
-        long now = dup_now_ms();
+        int64_t now = dup_now_ms();
         long left = dpause_on(&g_other_pause, now) ? (g_other_pause.until_ms - now + 999) / 1000 : 0;
         fputs("{\"name\":", f);
         jsonw_str(f, g_dup_cfg[g_dup_other - 1].u.name);

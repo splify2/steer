@@ -60,6 +60,7 @@
 #include <stddef.h>
 #include <netinet/tcp.h>
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include "tls13.h"
 #include "doq.h"
@@ -218,11 +219,7 @@ static int req_grow(void) {
 }
 #define CN(up, i) ((up)->c[i])
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t now_ms(void) { return steer_mono_ms(); }
 
 static int sa_len(const struct sockaddr_storage *a) {
     return a->ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -334,12 +331,12 @@ static void up_kick(struct dup *up);
  * тогда при срабатывании срок пересчитывается и вопрос ложится в кучу заново; позже нужного она быть
  * не должна, поэтому req_rekey зовётся там, где срок приближается: при постановке вопроса, при
  * открытии потока QUIC (срок «сервер молчит») и после каждого срабатывания. */
-struct hent { long due; int slot; uint32_t seq; };
+struct hent { int64_t due; int slot; uint32_t seq; };
 static struct hent *g_heap;
 static size_t g_heap_n, g_heap_cap;
 static uint32_t g_req_seq;
 
-static int heap_push(long due, int slot, uint32_t seq) {
+static int heap_push(int64_t due, int slot, uint32_t seq) {
     if (g_heap_n == g_heap_cap) {
         size_t nc = g_heap_cap ? g_heap_cap * 2 : 256;
         struct hent *nh = realloc(g_heap, nc * sizeof(*nh));
@@ -372,7 +369,7 @@ static void heap_pop(void) {
     if (g_heap_n) g_heap[i] = last;
 }
 
-static long req_due(const struct dreq *r);
+static int64_t req_due(const struct dreq *r);
 
 /* Запись в кучу не удалась (нет памяти): вопросы без записи подбирает следующий тик проходом по
  * таблице (dup_tick), пока память не появится, а цикл просыпается раз в 100 мс (dup_wait_ms). */
@@ -380,7 +377,7 @@ static int g_heap_lost;
 
 void req_rekey(struct dreq *r) {
     if (!r->used) return;
-    long due = req_due(r);
+    int64_t due = req_due(r);
     if (r->hkey && r->hkey <= due) return;             /* уже стоит раньше или тогда же */
     if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
     else g_heap_lost = 1;
@@ -774,7 +771,7 @@ static void up_dial(struct dup *up) {
     d->quic = quic_proto(up);
     d->timeout_ms = DUP_DIAL_MS;
     if (g_dup_ca_file) snprintf(d->ca, sizeof(d->ca), "%s", g_dup_ca_file);
-    long now = now_ms();
+    int64_t now = now_ms();
     d->cached_n = up->ad_n;
     d->cached_fresh = up->ad_n && now < up->ad_exp_ms;
     for (int i = 0; i < up->ad_n; i++) d->cached[i] = up->ad[i];
@@ -1997,7 +1994,7 @@ int dup_event(void *ptr, uint32_t evs) {
 }
 
 /* Соединение QUIC к моменту at молчит дольше, чем молчит живой путь с PING (DUP_QUIC_QUIET_MS). */
-static int quic_quiet(const struct dconn *c, long at) { return at - c->qrx_ms > DUP_QUIC_QUIET_MS; }
+static int quic_quiet(const struct dconn *c, int64_t at) { return at - c->qrx_ms > DUP_QUIC_QUIET_MS; }
 
 /* Сколько вопрос r ждёт первого пакета от сервера, прежде чем соединение c считается мёртвым.
  * Зовётся, пока после вопроса пакетов не было (qrx_ms <= t0), поэтому qrx_ms здесь — последний
@@ -2008,9 +2005,9 @@ static long quic_dead_ms(const struct dreq *r, const struct dconn *c) {
 
 /* Ближайший срок вопроса: общий срок ответа, а раньше него — повтор по UDP или проверка мёртвого
  * соединения QUIC, пока они ещё возможны (условия те же, что в tick_req). */
-static long req_due(const struct dreq *r) {
+static int64_t req_due(const struct dreq *r) {
     const struct dup *up = r->up;
-    long t = r->deadline;
+    int64_t t = r->deadline;
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && r->t0 + DUP_UDP_RETRY_MS < t)
         t = r->t0 + DUP_UDP_RETRY_MS;
     if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 &&
@@ -2022,7 +2019,7 @@ static long req_due(const struct dreq *r) {
 
 /* Что делает срок с вопросом r в момент now: повтор по UDP, закрытие мёртвого соединения QUIC или
  * отказ по сроку ответа. Тело прежнего прохода dup_tick. */
-static void tick_req(struct dreq *r, long now) {
+static void tick_req(struct dreq *r, int64_t now) {
     struct dup *up = r->up;
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && now - r->t0 >= DUP_UDP_RETRY_MS &&
         now < r->deadline) {
@@ -2037,7 +2034,7 @@ static void tick_req(struct dreq *r, long now) {
          * молчавшее и до вопроса — DUP_QUIC_DEAD_QUIET_MS). conn_close переставит этот вопрос и
          * остальные в ожидание, up_kick заведёт соединение. */
         struct dconn *dc = CN(up, r->ci);
-        up_err(up, "%s: сервер молчит %ld мс — соединение пересоздаётся", qname(up), now - dc->qrx_ms);
+        up_err(up, "%s: сервер молчит %ld мс — соединение пересоздаётся", qname(up), (long)(now - dc->qrx_ms));
         conn_close(dc, NULL);
         up_kick(up);
         return;
@@ -2079,7 +2076,7 @@ static void heap_clean(void) {
 }
 
 void dup_tick(void) {
-    long now = now_ms();
+    int64_t now = now_ms();
     if (g_heap_lost) {
         g_heap_lost = 0;
         for (int k = 0; k < g_req_hi; k++)
@@ -2096,7 +2093,7 @@ void dup_tick(void) {
         if (r->used && r->hseq == e.seq) {
             /* Срок не наступил или действие его не сняло — не раньше следующей миллисекунды: иначе
              * вопрос, чей срок «уже» и который ничего не сдвинул, крутил бы этот цикл вечно. */
-            long due = req_due(r);
+            int64_t due = req_due(r);
             if (due <= now) due = now + 1;
             if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
             else g_heap_lost = 1;
@@ -2134,7 +2131,7 @@ void dup_tick(void) {
 }
 
 int dup_wait_ms(void) {
-    long now = now_ms(), best = grp_deadline();
+    int64_t now = now_ms(), best = grp_deadline();
     heap_clean();
     if (g_heap_n && (best < 0 || g_heap[0].due < best)) best = g_heap[0].due;
     if (g_heap_lost && (best < 0 || now + 100 < best)) best = now + 100;
@@ -2145,17 +2142,21 @@ int dup_wait_ms(void) {
         for (int k = 0; k < up->c_n; k++) {
             struct dconn *c = CN(up, k);
             if (c->st == CS_TCPCONN) {
-                long t = c->last_ms + DUP_DIAL_MS + 1;
+                int64_t t = c->last_ms + DUP_DIAL_MS + 1;
                 if (best < 0 || t < best) best = t;
                 continue;
+            }
+            /* Лишние соединения TCP, DoT и DoH закрываются и в тишине.
+             * В dup_tick сравнение строгое, поэтому будим через ещё 1 мс. */
+            if (c->st == CS_READY && !c->busy) {
+                int64_t t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L) + 1;
+                if (best < 0 || t < best) best = t;
             }
             if (!c->qc || (c->st != CS_READY && c->st != CS_QHS)) continue;
             int qt = dupq_timeout_ms ? dupq_timeout_ms(c->qc) : -1;
             if (qt >= 0 && (best < 0 || now + qt < best)) best = now + qt;
             if (c->st == CS_READY && !c->busy) {
-                long t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L);
-                if (best < 0 || t < best) best = t;
-                t = c->qrx_ms + DUP_QUIC_LOST_MS + 1;       /* PING без ответа: закрыть (dup_tick) */
+                int64_t t = c->qrx_ms + DUP_QUIC_LOST_MS + 1;       /* PING без ответа: закрыть (dup_tick) */
                 if (t < best) best = t;
             }
         }
@@ -2178,7 +2179,7 @@ void dup_close_all(void) {
  * страхуется следующим сервером раньше (dupgrp.c, GRP_STEP_COLD_MS). */
 int dup_warm(const struct dup *up) {
     if (!stream_proto(up)) return 1;
-    long now = now_ms();
+    int64_t now = now_ms();
     for (int i = 0; i < up->c_n; i++) {
         const struct dconn *c = CN(up, i);
         if (c->st != CS_READY || (c->h2 && c->h2_go)) continue;
@@ -2221,7 +2222,7 @@ const char *dup_error(size_t idx) {
 }
 
 void dup_render(FILE *f) {
-    long now = now_ms();
+    int64_t now = now_ms();
     for (size_t i = 0; i < g_dups_n; i++) {
         const struct dup *up = g_dups[i];
         int conns = 0, queued = 0;
@@ -2239,7 +2240,7 @@ void dup_render(FILE *f) {
         if (up->cfg.via[0]) fprintf(f, "\"%s\"", up->cfg.via); else fputs("null", f);
         fprintf(f, ",\"state\":\"%s\",\"conns\":%d,\"inflight\":%d,\"sent\":%lu,\"ok\":%lu,\"failed\":%lu,"
                    "\"last_ok_ago\":", dup_state(up), conns, queued, up->q_sent, up->q_ok, up->q_fail);
-        if (up->ok_ms) fprintf(f, "%ld", (now - up->ok_ms) / 1000); else fputs("null", f);
+        if (up->ok_ms) fprintf(f, "%ld", (long)((now - up->ok_ms) / 1000)); else fputs("null", f);
         /* DoQ: сколько вопросов ушло в 0-RTT и сколько раз сервер его отверг. Только когда 0-RTT был. */
         if (up->q_early || up->q_early_rej)
             fprintf(f, ",\"early\":%lu,\"early_rejected\":%lu", up->q_early, up->q_early_rej);
@@ -2250,7 +2251,7 @@ void dup_render(FILE *f) {
                 if (*p == '"' || *p == '\\') fputc('\\', f);
                 if ((unsigned char)*p >= 0x20) fputc(*p, f);
             }
-            fprintf(f, "\",\"error_ago\":%ld", (now - up->err_ms) / 1000);
+            fprintf(f, "\",\"error_ago\":%ld", (long)((now - up->err_ms) / 1000));
         } else {
             fputs("null,\"error_ago\":null", f);
         }
