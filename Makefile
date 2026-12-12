@@ -1351,3 +1351,14 @@ $(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2
 	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
 	    -DSTEER_HY2_CONN_TEST tests/hy2connmatch.c src/proto/hysteria2/hy2conn.c \
 	    src/proto/hysteria2/hy2wire.c -pthread
+
+# Обе реализации сервера на loopback, без TUN и загрузки зависимостей.
+.PHONY: hy2-interop-local-test
+hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
+	@test -x "$(HY2_SERVER)" && test -x "$(SING_BOX)" && test -r "$(NGTCP2_LIBRARY).cflags" && test -r "$(WOLFSSL_LIBRARY).cflags"
+	@mkdir -p "$(BUILD)/hy2-audit"
+	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags" "$(WOLFSSL_LIBRARY).cflags") \
+	    -ffunction-sections -fdata-sections -Wl,--gc-sections -o "$(BUILD)/hy2-audit/hy2local" \
+	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
+	    src/lib/scrypto.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
+	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
