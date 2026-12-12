@@ -978,6 +978,7 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 clean:
 	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
 	@rm -rf $(BUILD)/hy2-audit
+	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
 	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
@@ -1338,3 +1339,13 @@ dns-burst-servfail-test: all
 	@if unshare -n true 2>/dev/null; then \
 	    unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'; \
 	else echo "dns-burst-servfail-test: нет прав на unshare -n — стенд пропущен"; fi
+
+test: hy2-conn-test
+.PHONY: hy2-conn-test
+hy2-conn-test: $(BUILD)/hy2connmatch
+	@$(BUILD)/hy2connmatch
+$(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2conn.c \
+                       src/proto/hysteria2/hy2wire.c $(wildcard src/proto/hysteria2/*.h) src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
+	    tests/hy2connmatch.c src/proto/hysteria2/hy2wire.c -pthread

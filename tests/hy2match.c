@@ -187,6 +187,13 @@ static void test_gecko(void) {
 }
 
 static void test_auth_response(void) {
+    /* 103 не завершает авторизацию. Поля промежуточного ответа не наследуются. */
+    const uint8_t interim[] = {1,22,0,0,0xd8,0x27,5,'h','y','s','t','e','r','i','a','-','u','d','p',
+                                4,'t','r','u','e', 1,8,0,0,0x5f,9,3,'2','3','3'};
+    struct hy2_auth_resp reply;
+    CHECK(hy2_auth_response_strict(interim, 24, &reply, NULL) == 0);
+    CHECK(hy2_auth_response_strict(interim, sizeof interim, &reply, NULL) == 1 &&
+          reply.status == 233 && !reply.udp);
     static const char *R233 = "01406800005f0983132cff2f029fd2125b0c35ad92bf834d96972f039fd2125b0c358845acf3831da93f2f059fd2125b0c35ab1c921aa9bfb21c6490b2cd39ba75a29a8f5f6b109b7bf8f3ebdc376f5fc187163c997367d1a756bd9b776fe1c797e73fd0044cb4db8ebcff";
     static const char *R404 = "01040000dbf5";
     static const char *R233B = "012b00005f0983132cff2f029fd2125b0c35ad92bf84947420bf2f039fd2125b0c358845acf386089b0000007f";

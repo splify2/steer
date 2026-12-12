@@ -119,6 +119,7 @@
  * такой поток закрывается с числами в журнале, а не растит память. */
 #define PEND_MAX(h)    ((h)->stream_win + (1u << 20))
 #define AUTH_S      10          /* срок ответа на авторизацию */
+#define AUTH_CAP    4096
 #define RETRY_MS    1000
 #define BG_MAX_MS   30000       /* потолок паузы между попытками поднять упавшее соединение */
 #define OPEN_TICK_MS 100        /* как часто смотрим сроки открытия потоков, пока они есть */
@@ -171,7 +172,7 @@ struct hq {
     uint64_t open_at_ms, status_at_ms, dg_seen, dg_log_ms, rasm_at_ms;
     struct obfs_state *ob;          /* обфускация текущего соединения (make_cfg) */
     int64_t auth_sid;
-    uint8_t abuf[4096];
+    uint8_t abuf[AUTH_CAP];
     size_t an;
     uint64_t hs_start_ms;
     struct hy2_flow *fl;            /* все потоки рабочего, список */
@@ -422,7 +423,7 @@ static const char *auth_begin(struct qc *q, const struct hy2_node *n, int64_t *a
 /* Разобрать накопленный ответ. Возвращает 1 — принят (r заполнен), 0 — ждать, -1 — отказ (why). */
 static int auth_check(const uint8_t *d, size_t n, struct hy2_auth_resp *r, char *why, size_t whyn) {
     const char *w = NULL;
-    int rc = hy2_auth_response(d, n, r, &w);
+    int rc = hy2_auth_response_strict(d, n, r, &w);
     if (rc < 0) { snprintf(why, whyn, "%s", w ? w : "ответ авторизации негоден"); return -1; }
     if (rc == 0) return 0;
     if (r->status != HY2_AUTH_OK) {
@@ -431,6 +432,19 @@ static int auth_check(const uint8_t *d, size_t n, struct hy2_auth_resp *r, char 
         return -1;
     }
     return 1;
+}
+
+/* Один предел и одинаковая обработка неполного ответа в пробе и рабочем соединении. */
+static int auth_feed(uint8_t *buf, size_t *used, size_t cap, const uint8_t *d, size_t n, int fin,
+                     struct hy2_auth_resp *r, char *why, size_t whyn) {
+    if (n > cap - *used) n = cap - *used;
+    if (n) memcpy(buf + *used, d, n);
+    *used += n;
+    int rc = auth_check(buf, *used, r, why, whyn);
+    if (rc || (!fin && *used < cap)) return rc;
+    snprintf(why, whyn, "%s", *used == cap ? "ответ авторизации слишком велик" :
+             "сервер оборвал ответ авторизации");
+    return -1;
 }
 
 /* Применить ответ сервера к перегрузке. Возвращает скорость Brutal, с которой соединение работает
@@ -486,7 +500,7 @@ struct probe {
     struct qc *q;
     int stage;                  /* 0 рукопожатие, 1 ждём ответ, 2 принят, -1 отказ */
     int64_t asid;
-    uint8_t buf[2048];
+    uint8_t buf[AUTH_CAP];
     size_t bn;
     char why[160];
     int closed;
@@ -500,16 +514,16 @@ static void p_hs(void *u) {
 }
 static void p_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct probe *p = u;
-    (void)fin;
-    if (sid != p->asid) { qc_stream_consumed(p->q, sid, n); return; }
-    if (p->bn + n > sizeof p->buf) n = sizeof p->buf - p->bn;
-    memcpy(p->buf + p->bn, d, n);
-    p->bn += n;
     qc_stream_consumed(p->q, sid, n);
+    if (p->stage != 1 || sid != p->asid) return;
     struct hy2_auth_resp r;
-    int rc = auth_check(p->buf, p->bn, &r, p->why, sizeof p->why);
+    int rc = auth_feed(p->buf, &p->bn, sizeof p->buf, d, n, fin, &r, p->why, sizeof p->why);
     if (rc > 0) p->stage = 2;
     else if (rc < 0) p->stage = -1;
+}
+static void p_stream_close(void *u, int64_t sid, uint64_t err) {
+    (void)err;
+    p_data(u, sid, NULL, 0, 1);
 }
 static void p_closed(void *u, int reason, const char *why) {
     struct probe *p = u;
@@ -537,7 +551,8 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
     struct probe *pr = calloc(1, sizeof *pr);
     if (!pr) { snprintf(why, why_n, "нет памяти"); return -1; }
     pr->n = n;
-    struct qc_ops ops = { .on_handshake = p_hs, .on_stream_data = p_data, .on_closed = p_closed };
+    struct qc_ops ops = { .on_handshake = p_hs, .on_stream_data = p_data,
+                          .on_stream_close = p_stream_close, .on_closed = p_closed };
     int rc = qc_open(&c, &ops, pr, &pr->q);
     if (rc != 0) {
         snprintf(why, why_n, "QUIC не открылся (%d)", rc);
@@ -556,7 +571,9 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
         }
         uint64_t t = mono_ms();
         if (t >= lim) { snprintf(pr->why, sizeof pr->why, "узел не ответил за %d с", timeout_s); break; }
-        if (qc_run(pr->q, (int)(lim - t > 200 ? 200 : lim - t)) == QC_ECLOSED) break;
+        rc = qc_run(pr->q, (int)(lim - t > 200 ? 200 : lim - t));
+        if (rc == QC_ESOCK) snprintf(pr->why, sizeof pr->why, "ошибка ожидания сокета QUIC");
+        if (rc < 0) break;
     }
     if (pr->stage == 2) {
         ret = 0;
@@ -1103,13 +1120,10 @@ static void on_handshake(void *u) {
     h->an = 0;
 }
 
-static void auth_data(struct hq *h, const uint8_t *d, size_t n) {
-    if (h->an + n > sizeof h->abuf) n = sizeof h->abuf - h->an;
-    memcpy(h->abuf + h->an, d, n);
-    h->an += n;
+static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     struct hy2_auth_resp r;
     char why[160];
-    int rc = auth_check(h->abuf, h->an, &r, why, sizeof why);
+    int rc = auth_feed(h->abuf, &h->an, sizeof h->abuf, d, n, fin, &r, why, sizeof why);
     if (rc == 0) return;
     if (rc < 0) {
         dead_mark(h, QC_CLOSE_ERROR, why);
@@ -1155,7 +1169,7 @@ static void on_stream_data(void *u, int64_t sid, const uint8_t *d, size_t n, int
     struct hq *h = u;
     if (h->state == S_AUTH && sid == h->auth_sid) {
         qc_stream_consumed(h->qc, sid, n);
-        auth_data(h, d, n);
+        auth_data(h, d, n, fin);
         return;
     }
     struct hy2_flow *f = flow_by_sid(h, sid);
@@ -1230,6 +1244,10 @@ int hy2c_test_response(const uint8_t *wire,size_t length,size_t split,uint8_t *o
 #endif
 static void on_stream_close(void *u, int64_t sid, uint64_t err) {
     struct hq *h = u;
+    if (h->state == S_AUTH && sid == h->auth_sid && !h->dead) {
+        auth_data(h, NULL, 0, 1);
+        return;
+    }
     unsigned terminal=qc_stream_terminal_flags(h->qc,sid);
     struct hy2_flow *f = flow_by_sid(h, sid);
     if (!f) return;

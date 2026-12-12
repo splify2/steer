@@ -345,7 +345,9 @@ static int auth_response(const uint8_t *d, size_t n, struct hy2_auth_resp *r, co
         if (type == 0x01) {
             if (qpack_section(d + off + hdr, (size_t)len, r, why, strict) != 0) return -1;
             if (!r->status) { if (why) *why = "в ответе нет :status"; return -1; }
-            return 1;
+            if (!strict || r->status >= 200) return 1;
+            /* За промежуточными HEADERS придёт окончательный ответ со своими полями. */
+            memset(r, 0, sizeof *r);
         }
         if (type == 0x00) { if (why) *why = "данные раньше заголовков ответа"; return -1; }
         off += hdr + (size_t)len;                       /* незнакомый кадр, GREASE — пропустить */
