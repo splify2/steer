@@ -97,9 +97,23 @@ int __wrap_rtnl_device_path(int fam, const char *dev, struct rtnl_path *p) {
     if (fam == 4 && gw4) { p->len = 4; inet_pton(AF_INET, gw4, p->via); }
     return gw_error;
 }
+static int wan_fail, wan_writes, wan_error;
 int __wrap_rtnl_default_devs(void (*cb)(const char *, void *), void *ctx) {
     if (test_default) cb(test_default, ctx);
+    if (wan_fail) cb("wan6", ctx);
     return defaults_error;
+}
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *s) {
+    if (wan_fail && !strcmp(s, "wan6")) return NULL;
+    return __real_strdup(s);
+}
+int __wrap_nfv_ifnames_write(uint8_t family, const char *table, const char *set,
+                             const char *const *names, size_t n) {
+    (void)family; (void)table; (void)set; (void)names; (void)n;
+    wan_writes++;
+    errno = wan_error;
+    return wan_error ? -1 : 0;
 }
 
 int rule_added = 0;
@@ -244,6 +258,7 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "fogroup.h"
 #include "folat.h"
 #include "loop.h"
+#include "wandev.h"
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
  * сторожу важны только их свойства, и стенд держит записи с теми же свойствами, что у манифестов
@@ -1066,6 +1081,23 @@ int main(int argc, char **argv) {
     g_revive_step = fake_step;
     g_upstream_probe = fake_upstream;
     g_dev_rx = fake_rx;
+
+    test_default = "wan4";
+    wan_fail = 1;
+    wandev_sync(1);
+    check("не заменять wan_dev частичным списком при нехватке памяти", wan_writes, 0);
+    wan_fail = 0;
+    for (int i = 0; i < 3; i++) {
+        wandev_sync(1);
+        defaults_error = i == 0 ? -1 : 0;
+        wan_error = i == 1 ? ENOENT : i == 2 ? EIO : 0;
+        wandev_sync(1);
+        defaults_error = wan_error = wan_writes = 0;
+        wandev_sync(0);
+        wandev_sync(0);
+        check("после неудачной сверки apply повторить запись wan_dev ровно раз", wan_writes, 1);
+    }
+    test_default = NULL;
 
     {
         char lan[][64] = { "lan" };
