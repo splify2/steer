@@ -384,7 +384,8 @@ int main(void) {
     transport_set_socket_prepare(NULL, NULL);
 
     /* ---- мёртвый узел в журнале — не каждую попытку (2.4.10) ---- */
-    {
+    for (int long_name = 0; long_name < 2; long_name++) {
+        const char *name = long_name ? PREFIX95 ".test" : "127.0.0.1";
         uint16_t dp = 0;
         int tmp = listen_on(AF_INET, &dp);          /* свободный порт, у которого никто не слушает */
         close(tmp);
@@ -393,15 +394,15 @@ int main(void) {
         int saved = dup(2);
         fflush(stderr);
         dup2(lf, 2);
-        for (int i = 0; i < 3; i++) { fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd); }
+        for (int i = 0; i < 3; i++) { fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd); }
         extern int64_t g_trdial_deadlog_every_ms;
         int64_t every = g_trdial_deadlog_every_ms;
         g_trdial_deadlog_every_ms = 0;
-        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
         g_trdial_deadlog_every_ms = every;
         int back = listen_on(AF_INET, &dp);
-        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
-        fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd);
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
         if (back >= 0) close(back);
         fflush(stderr);
         dup2(saved, 2); close(saved);
