@@ -1092,16 +1092,16 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     fputs(",\"next_attempt_at\":", f);
     int known = !w->repair_off && !s.running && !w->fix_bad &&
                 (key || waiting) && !wb_clock_read(&c);
-    int delay = known && waiting ? wf_wait(&s, &c) : 0;
+    int64_t delay = known && waiting ? wf_wait(&s, &c) : 0;
     if (known && key && (!waiting || s.attempts >= 2) && wf_key_wait(&k, &c) > delay)
         delay = wf_key_wait(&k, &c);
-    long long at = known ? (long long)time(NULL) + delay : 0;
     if (why) {
         known = known && m->retry_at > 0;
-        if (m->retry_at > at)
-            at = m->retry_at;
+        if (known && m->retry_at - c.up > delay) delay = m->retry_at - c.up;
     }
-    nullable_num(f, known, at);
+    int64_t now = time(NULL);
+    known = known && now >= 0 && delay <= INT64_MAX - now;
+    nullable_num(f, known, known ? now + delay : 0);
     fputs(",\"last_result\":", f);
     nullable_str(f, w->fix_bad ? NULL : s.result);
     fputc('}', f);
@@ -2537,6 +2537,10 @@ static int key_admitted(void *arg) {
     if (!bad) LOG("%s: нет рукопожатия WARP — перерегистрирую\n", p->m->name);
     return bad;
 }
+static int64_t budget_retry(int64_t wait) {
+    struct wb_clock c;
+    return wait > 0 && !wb_clock_read(&c) && wait <= INT64_MAX - c.up ? c.up + wait : 0;
+}
 /* Нужен ли внеочередной проход сторожа после освобождения члена? */
 static int auto_one(struct wb *w, size_t i, int optimize) {
     struct member *m = w->m + i;
@@ -2574,7 +2578,11 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         if (timed && s->dead && !wf_wait(s, &c)) {
             int number = s->attempts < w->policy.max ? s->attempts + 1 : s->attempts;
             action = w->policy.rotate && number >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
-            if (action == WB_ROTATE && rejected && wf_key_wait(w->fix.key + i, &c)) action = 0;
+            /* При суточном запрете не делаем HTTPS-пробу WAN и запрос
+             * владельцу каждые пять секунд. Сторож продолжает проверять слот. */
+            if (action == WB_ROTATE && ((rejected && wf_key_wait(w->fix.key + i, &c)) ||
+                                        (c.up < m->retry_at && !strcmp(m->paused, "rate_limited"))))
+                action = 0;
         } else if (!m->ok && !timed && !w->repair_off && m->fails >= WB_FAILS)
             action = m->replaced + 1 >= WB_REKEY_AT ? WB_ROTATE : WB_REPICK;
         else if (geo_rejected) {
@@ -2637,7 +2645,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         e = phase(&q, OG_CHECK, &lease);
     pthread_mutex_lock(&w->counters);
     snprintf(m->paused, sizeof m->paused, "%s", e ? e : "");
-    m->retry_at = e && wait > 0 && wait < INT64_MAX - time(NULL) ? time(NULL) + wait : 0;
+    m->retry_at = budget_retry(wait);
     if (!e && timed && !key.reregister) {
         if (wb_clock_read(&c) || !wf_start(s, &w->policy, &c))
             e = "busy";
@@ -2678,10 +2686,10 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         m->replaced = action == WB_ROTATE ? 0 : m->replaced + 1;
     if (recovering && m->recovery && timed)
         m->recovery_retry = 0; /* интервал уже записан в .wfix */
-    if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
+    if (row.retry > 0) {
         pthread_mutex_lock(&w->counters);
         strcpy(m->paused, "rate_limited");
-        m->retry_at = time(NULL) + row.retry;
+        m->retry_at = budget_retry(row.retry);
         pthread_mutex_unlock(&w->counters);
     }
     record_result(w, m, &row, 0);

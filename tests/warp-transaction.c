@@ -448,7 +448,12 @@ static void scheduler(void) {
     block_budget();
     auto_one(&w, 0, 0);
     assert(s->attempts == 2 && calls == before && !strcmp(m->paused, "rate_limited"));
-    fake.up += 4501;
+    was = wan_checks;
+    int requests = info_calls;
+    fake.up += 4499;
+    auto_one(&w, 0, 0);
+    assert(requests == info_calls && was == wan_checks && s->attempts == 2);
+    fake.up += 2;
     /* POST уже прошёл, от провайдера остался повтор PATCH после 429.
      * Суточный запрет относится к следующему POST этого слота. */
     struct wb_budget ledger;
@@ -744,7 +749,7 @@ static void resumed_key(void) {
     struct wf_key *k = &w.fix.key[2];
     *k = (struct wf_key){.rejected = 1, .attempts = WF_KEY_MAX, .anchor = fake};
     strcpy(m->paused, "rate_limited");
-    m->retry_at = time(NULL) + 3600;
+    m->retry_at = fake.up + 3600;
     forbid_post = 1;
     unexpected_posts = 0;
     fake.up += WF_KEY_INTERVAL;
