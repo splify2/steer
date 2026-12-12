@@ -1495,11 +1495,6 @@ int main(void) {
         check_n("pcs испорчен, затем годен: узел непригоден", 1, vless_parse_url(u, &n));
     }
 
-    printf("\n%d проверок пройдено", g_pass);
-    if (g_fail) {
-        printf(", %d ПРОВАЛЕНО\n", g_fail);
-        return 1;
-    }
     /* ---- кривой JSON: разбор возвращается ------------------------------------- */
     {
         static const char *const bad[] = {
@@ -1883,6 +1878,20 @@ int main(void) {
         check_n("  UTF-8 цел", 1, utf8_ok(n.name));
     }
 
+    /* Восемь цифр YAML помещаются в uint32_t, но не всегда в long на роутере. */
+    {
+        char out[4];
+        size_t len;
+        size_t used = sl_unescape("UFFFFFFFF", 1, out, &len);
+        check_n("Clash: код за пределом Unicode не превращается в символ", 1,
+                used == 1 && len == 1 && out[0] == 'U');
+    }
+
+    printf("\n%d проверок пройдено", g_pass);
+    if (g_fail) {
+        printf(", %d ПРОВАЛЕНО\n", g_fail);
+        return 1;
+    }
     printf("\nвсе проверки прошли\n");
     return 0;
 }
