@@ -223,9 +223,13 @@ conf: /etc/steer/xsteer/home.conf
 bootstrap_file: /etc/steer/xsteer/invite.txt
 ```
 
-В состоянии выхода и диагностике профиля доступны `node` (первые
+В `steer status` откройте `outputs.<имя>.plugin.state`. Поля
+этого снимка и ответа `steer xsteer-peers <имя>` включают `node` (первые
 шесть байт ключа хаба в hex), `token_label` и `device_until`
-(секунды Unix при наличии сертификата). Метку выбирайте без секретов.
+(секунды Unix при наличии сертификата). В `steer diag` проверка
+`device_certificate` показывает идентификатор ноды, метку приглашения
+и срок в UTC. Для истёкшего сертификата выводится предупреждение.
+Метка не должна содержать секретов.
 Для переноса на другое устройство выполните с закрытой маской файлов
 `steer xsteer-link /etc/steer/xsteer/home.conf > device.link` и
 импортируйте результат той же командой bootstrap. Новый экземпляр
