@@ -14,7 +14,7 @@
 
 static int live, peak, serial_up, serial_down, serial_ports, serial_points, resets, poked;
 static int mode; /* 0: serial only, 1: silent, 2: fast, 3: one good pair, 4: torn then good, >=5: country cases */
-static int checks, probe_ms;
+static int checks, probe_ms, stat_error;
 static char checked[55][64];
 static unsigned random_calls;
 static int live_trace_gets, live_meta_gets;
@@ -98,6 +98,7 @@ void awg_scan_down(const char *dev, int ns) {
 }
 int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
     assert(ns == 42 && live);
+    if (stat_error) return -1;
     *rx = *tx = 0;
     if (dev[1] == 'p')
         *hs = parallel_reply[strtol(dev + 8, NULL, 16)];
@@ -283,6 +284,11 @@ int main(void) {
     mode = 1;
     begin = now;
     assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == 1 && !live && now - begin == 6500);
+    /* При ошибке чтения netlink рукопожатие могло состояться. */
+    s.deadline_ms = now + 12000;
+    mode = 2;
+    stat_error = 1;
+    assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == -1 && !live);
     puts("PASS WARP registration AWG proof: fresh handshake, silent key and bounded cleanup");
     assert(!rmdir(tmp));
 }

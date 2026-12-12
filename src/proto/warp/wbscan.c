@@ -132,18 +132,17 @@ static int dev_try(struct wb_scan *s, const char *dev, const char *ip, unsigned 
 }
 
 /* Разведка: рукопожатие с каждой точкой eps[i] разом, по WB_PAR устройств. ok[i] = 1 — ответила.
- * -1 — устройства подбора не создаются вовсе (проверять так нельзя). */
+ * -1 — нет ни одного результата (не удалось создать устройство или прочесть счётчики). */
 static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, size_t n, int *ok, long wait_ms,
                      const char *what) {
-    size_t made_total = 0;
+    size_t measured = 0;
     for (size_t b = 0; b < n && scan_left(s); b += WB_PAR) {
         size_t m = n - b < WB_PAR ? n - b : WB_PAR;
-        int up[WB_PAR] = { 0 };
+        int up[WB_PAR] = {0}, read_ok[WB_PAR] = {0};
         char dev[WB_PAR][16];
         for (size_t k = 0; k < m && scan_left(s); k++) {
             snprintf(dev[k], sizeof(dev[k]), "wp%06x%02x", (unsigned)getpid()&0xffffff, (unsigned)k);
             up[k] = dev_try(s, dev[k], ips[b + k], ports[b + k], 0, 5, 0) == 0;
-            made_total += (size_t)up[k];
             ok[b + k] = 0;
         }
         int64_t end = until(until(mono_ms() + wait_ms, s->attempt_ms), s->deadline_ms);
@@ -153,7 +152,8 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
                 if (!up[k] || ok[b + k]) continue;
                 int64_t hs;
                 uint64_t rx, tx;
-                if (awg_scan_stat(dev[k], s->ns, &hs, &rx, &tx) == 0 && hs > 0) ok[b + k] = 1;
+                read_ok[k] = !awg_scan_stat(dev[k], s->ns, &hs, &rx, &tx);
+                if (read_ok[k] && hs > 0) ok[b + k] = 1;
                 else left++;
             }
             int64_t remaining = end - mono_ms();
@@ -162,11 +162,12 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
         }
         for (size_t k = 0; k < m; k++) {
             if (up[k]) awg_scan_down(dev[k], s->ns);
+            measured += read_ok[k];
             LOG("разведка разом, %s %s:%u — %s\n", what, ips[b + k], ports[b + k],
-                ok[b + k] ? "ответила" : up[k] ? "молчит" : "не удалось проверить");
+                ok[b + k] ? "ответила" : read_ok[k] ? "молчит" : "не удалось проверить");
         }
     }
-    return made_total ? 0 : -1;
+    return measured ? 0 : -1;
 }
 
 static int link_try(struct wb_scan *, const char *, const char *, unsigned, int *, const char *);
