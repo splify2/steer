@@ -108,7 +108,7 @@ spec-source-test: all
 spec-source-netns-test: all
 	unshare -n sh tests/spec-source/netns.sh "$(abspath $(BUILD)/steer)"
 
-test: $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
+test: $(BUILD)/tgpickmatch $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
 test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
 	@$(BUILD)/hy2rasmbudget
 	@$(BUILD)/clock64match
@@ -186,6 +186,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(BUILD)/warmmatch
 	@$(BUILD)/upmatch
 	@$(BUILD)/tgwsfailmatch
+	@$(BUILD)/tgpickmatch
 	@$(BUILD)/h2match
 	@$(BUILD)/grpcmatch
 	@$(BUILD)/xhupmatch
@@ -478,6 +479,10 @@ PKHOOKS_SRC := src/plugkit/plugkit.c src/plugkit/pkjson.c src/plugkit/pktun.c sr
 $(BUILD)/pkhooks: tests/pkhooks.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/pkhooks.c $(PKHOOKS_SRC)
+
+$(BUILD)/tgpickmatch: tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) src/lib/monotime.h tests/unit.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=posix_spawn,--wrap=posix_spawn_file_actions_addopen,--wrap=pthread_create,--wrap=sleep,--wrap=clock_gettime -o $@ tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) -lpthread
 
 # Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
 $(BUILD)/pkmatch: tests/pkmatch.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
@@ -977,7 +982,7 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
-	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
+	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch tgpickmatch)
 	@rm -rf $(BUILD)/hy2-audit
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
