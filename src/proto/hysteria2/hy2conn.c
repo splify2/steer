@@ -875,25 +875,25 @@ static int up_append(struct hy2_flow *f, const uint8_t *d, size_t n) {
 static int udp_send(struct hy2_flow *f, const uint8_t *d, size_t n) {
     struct hq *h = f->q;
     uint8_t msg[1600];
-    uint8_t hdr[320];
     size_t dmax = qc_datagram_max(h->qc);
-    size_t hl = hy2_udp_header(hdr, sizeof hdr, f->usid, 0, 0, 1, f->ux->addr);
+    size_t hl = hy2_udp_header(msg, sizeof msg, f->usid, 0, 0, 1, f->ux->addr);
     if (!hl || dmax <= hl) return SEND_OK;                  /* сервер датаграмм не принимает */
     size_t room = dmax - hl;
     if (room > sizeof msg - hl) room = sizeof msg - hl;
-    size_t nfrag = (n + room - 1) / room;
+    size_t nfrag = n / room + (n % room != 0);
     if (nfrag > 255) return SEND_OK;
     /* Целая датаграмма идёт с packet id 0, как у эталона; у фрагментированной id ненулевой и
      * свой на каждую: приёмник эталона склеивает фрагменты одного id, а нулевой у него
      * значит «состояния нет». */
-    uint16_t pid = 0;
     if (nfrag > 1 && ++f->ux->pkt == 0) f->ux->pkt = 1;
-    if (nfrag > 1) pid = f->ux->pkt;
     for (size_t fi = 0; fi < nfrag; fi++) {
         size_t off = fi * room, len = n - off < room ? n - off : room;
-        hl = hy2_udp_header(msg, sizeof msg, f->usid, pid, (uint8_t)fi, (uint8_t)nfrag, f->ux->addr);
+        if (nfrag > 1)
+            hy2_udp_header(msg, sizeof msg, f->usid, f->ux->pkt, (uint8_t)fi, (uint8_t)nfrag, f->ux->addr);
         memcpy(msg + hl, d + off, len);
-        (void)qc_datagram_send(h->qc, msg, hl + len);       /* очередь полна — датаграмма пропала, как в сети */
+        /* Без одного фрагмента остаток уже не собрать. Учитываем только принятые байты. */
+        if (qc_datagram_send(h->qc, msg, hl + len) != 0) break;
+        h->tx_bytes += len;
     }
     return SEND_OK;
 }
@@ -1432,8 +1432,8 @@ static int connect_now(struct hq *h) {
 /* Соединение кончилось: открывающиеся потоки отказывают, открытые — оборваны (связь пропала, а не закрыта:
  * клиенту RST, и стек увидит это при чтении). Сами сессии остаются у стека, пока он их не закроет. */
 static void teardown(struct hq *h, const char *why) {
-    if (h->busy) { h->busy = 0; __atomic_sub_fetch(&g_nbusy, 1, __ATOMIC_RELAXED); }
     h->cap_bps = h->cur_bps = 0;
+    rebalance(h, 0);
     if (h->qc) { qc_free(h->qc); h->qc = NULL; }
     ob_drop(h);
     h->state = S_IDLE;
@@ -1565,7 +1565,8 @@ void hy2c_loop_poll(int ready) {
     expire(h, now);
     if (h->qc && h->state == S_UP && now - h->status_at_ms >= STATUS_MS) {
         if (h->nworkers > 1 && h->cap_bps) {
-            rebalance(h, hy2_worker_busy(h->tx_bytes - h->tx_prev, now - h->status_at_ms, h->cur_bps));
+            /* Доля QUIC задана в байт/с, hy2_worker_busy принимает бит/с. */
+            rebalance(h, hy2_worker_busy(h->tx_bytes - h->tx_prev, now - h->status_at_ms, h->cur_bps * 8));
             h->tx_prev = h->tx_bytes;
         }
         h->status_at_ms = now;
@@ -1618,6 +1619,7 @@ void hy2c_loop_stop(void) {
         h->qc = NULL;
     }
     ob_drop(h);
+    rebalance(h, 0);
     qc_tls_free(h->tls);
     while (h->fl) flow_release(h->fl, 0);
     while (h->freeb) {

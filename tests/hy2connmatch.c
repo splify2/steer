@@ -65,8 +65,41 @@ static void test_auth(void) {
     check("ошибка epoll завершает пробу без повторов", 1, runs);
 }
 
+static void test_brutal(void) {
+    struct hq *h = H = calloc(1, sizeof *h);
+    if (!h) exit(1);
+    h->qc = (struct qc *)h;
+    h->state = S_UP;
+    h->nworkers = 2;
+    h->cur_bps = h->cap_bps = 1000000; /* 8 Мбит/с */
+    h->tx_bytes = 124999;
+    clock_ms = 1000;
+    hy2c_loop_poll(0);
+    check("доля меньше восьмой не удерживает полосу", 0, h->busy);
+    h->tx_bytes += 125000;
+    clock_ms += 1000;
+    hy2c_loop_poll(0);
+    check("восьмая доля загрузки занимает рабочего", 1, h->busy);
+    struct hy2_udpx ux = { .addr = "127.0.0.1:53" };
+    struct hy2_flow f = { .q = h, .ux = &ux, .state = FL_OPEN, .udp = 1, .usid = 7 };
+    uint8_t d[4000] = {0};
+    accepted = 10;
+    uint64_t before = h->tx_bytes;
+    hy2c_send(&f, d, 1000);
+    check("Brutal учитывает и UDP", 1000, h->tx_bytes - before);
+    check("целая датаграмма", 1, !last.pkt && last.nfrag == 1 && last.sid == 7 && last.n == 1000);
+    accepted = sends + 1;
+    hy2c_send(&f, d, sizeof d);
+    check("после потери фрагмента остаток не уходит", 1, sends == accepted + 1 &&
+          last.pkt && last.frag == 1 && last.nfrag == 4);
+    check("отвергнутые фрагменты не расходуют долю", 1, h->tx_bytes - before == 1000 + last.n);
+    hy2c_loop_stop();
+    check("ушедший рабочий освобождает долю", 0, g_nbusy);
+}
+
 int main(void) {
     g_node = &node;
     test_auth();
+    test_brutal();
     return unit_done("hy2connmatch");
 }
