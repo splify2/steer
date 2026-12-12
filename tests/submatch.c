@@ -1685,6 +1685,26 @@ int main(void) {
             n = vless_parse_sub(xudp[i], nodes, 4, &st);
             check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp && !nodes[0].flow[0]);
         }
+        n = vless_parse_sub("vless://a%40b%2Bc@h:443?security=tls&sni=front%2Eexample", nodes, 4, &st);
+        check("ссылка: короткий id в процентной форме", "a@b+c", n ? nodes[0].uuid : "");
+        check("ссылка: SNI в процентной форме", "front.example", n ? nodes[0].sni : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"authority\":null,\"serviceName\":\"lab\",\"multiMode\":true}}"),
+                            nodes, 4, &st);
+        check("Xray: после пустой authority читается serviceName", "lab", n ? nodes[0].service : "");
+        n = vless_parse_sub("{\"outbounds\":[null,{\"type\":\"vless\",\"uuid\":\"u\",\"server\":\"h\",\"server_port\":443}]}",
+                            nodes, 4, &st);
+        check_n("JSON: пропускаем пустой исходящий, читаем следующий", 1, (long)n);
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"uuid\":\"u\",\"flow\":null,\"transport\":null,"
+                            "\"server\":\"h\",\"server_port\":443}]}", nodes, 4, &st);
+        check_n("sing-box: null до адреса не теряет узел", 1, (long)n);
+        n = vless_parse_sub("proxies:\r\n\r\n  - {type: vless, server: h, port: 443, uuid: u}\r\n", nodes, 4, &st);
+        check_n("Clash: список с CRLF", 1, (long)n);
+        n = vless_parse_sub("proxies:\n  - type: vless\n    other: {\n      server: bad,\n      port: 1}\n"
+                            "    server: good\n    port: 443\n    uuid: u\n", nodes, 4, &st);
+        check("Clash: поля из вложенного словаря не попадают в узел", "good", n ? nodes[0].host : "");
+        char yaml[4096];
+        snprintf(yaml, sizeof yaml, "proxies:\n  - {type: vless, custom: %03500d, server: h, port: 443, uuid: u}\n", 1);
+        check_n("Clash: длинное неизвестное значение не портит узел", 1, (long)vless_parse_sub(yaml, nodes, 4, &st));
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

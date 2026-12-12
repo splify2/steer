@@ -72,7 +72,7 @@ static inline void sj_skip(struct sj *j) {
 
 /* Войти в объект и отдавать его ключи по одному. 0 — ключ в key, 1 — объект кончился,
  * -1 — это не объект. Значение читает вызывающий; не прочитал — обязан позвать sj_skip. */
-static inline int sj_obj_key(struct sj *j, int *first, char *key, size_t key_n) {
+static inline int sj_obj_key_raw(struct sj *j, int *first, char *key, size_t key_n) {
     sj_ws(j);
     if (*first) {
         if (*j->p != '{') return -1;
@@ -89,6 +89,19 @@ static inline int sj_obj_key(struct sj *j, int *first, char *key, size_t key_n) 
     if (*j->p != ':') return -1;
     j->p++;
     return 0;
+}
+
+/* Панель может оставить пустой ключ (authority, flow, tls и другие) со
+ * значением null. Для необязательного поля это то же, что отсутствие ключа.
+ * Съедаем null здесь, иначе читатель строки или объекта остановится на нём. */
+static inline int sj_obj_key(struct sj *j, int *first, char *key, size_t key_n) {
+    for (;;) {
+        int rc = sj_obj_key_raw(j, first, key, key_n);
+        if (rc) return rc;
+        sj_ws(j);
+        if (strncmp(j->p, "null", 4)) return 0;
+        j->p += 4;
+    }
 }
 
 /* Тот же приём для массива: 0 — элемент начинается здесь, 1 — массив кончился. */

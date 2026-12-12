@@ -794,7 +794,7 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
         else if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
     }
     else if (klen == 8 && !strncmp(k, "security", 8)) SL_SET(n, security, v, vlen);
-    else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET(n, sni, v, vlen);
+    else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET_PCT(n, sni, v, vlen);
     else if (klen == 2 && !strncmp(k, "fp", 2)) {
         char fp[48];
         sl_set_field(fp, sizeof fp, v, vlen);
@@ -874,7 +874,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     /* Протокол с собственной копией секрета (trojan: pass, длиннее uuid[64]) просит указатель — для него
      * эта копия справочная, и её обрезка узел не портит. Без указателя (vless) uuid и есть данные. */
     if (secret) sl_set_field(n->uuid, sizeof(n->uuid), p, (size_t)(at - p));
-    else SL_SET(n, uuid, p, (size_t)(at - p));
+    else SL_SET_PCT(n, uuid, p, (size_t)(at - p));
     if (secret) *secret = p;
     if (secret_n) *secret_n = (size_t)(at - p);
 

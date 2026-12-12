@@ -292,7 +292,6 @@ static void xray_security(struct sj *j, struct vless_node *n) {
     char k2[64];
     while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
         sj_ws(j);
-        if (!strncmp(j->p, "null", 4)) { sj_skip(j); continue; }
         if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
         else if (!strcmp(k2, "fingerprint")) {
             char fp[48];
@@ -852,6 +851,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
         if (!wrapped) {
             int r = sj_arr_next(&j, &fa);
             if (r != 0) break;
+            if (*j.p != '{') { sj_skip(&j); continue; }
         }
         const char *cfg_before = j.p;
         /* Тело одного конфига: узлы — из outbounds, имя им — из remarks (xray_remarks). */
@@ -860,12 +860,11 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
         size_t ord = 0;
         int fc = 1;
         char k[64];
-        int seen_ob = 0;
         while (sj_obj_key(&j, &fc, k, sizeof(k)) == 0) {
             if (strcmp(k, "outbounds") != 0) { sj_skip(&j); continue; }
-            seen_ob = 1;
             int fo = 1;
             while (sj_arr_next(&j, &fo) == 0) {
+                if (*j.p != '{') { sj_skip(&j); continue; }
                 struct vless_node node;
                 const char *before = j.p;
                 int ours = xray_outbound(&j, &node);
@@ -886,7 +885,6 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                 else sl_skip_note(st, &node, node.skip_reason);
             }
         }
-        (void)seen_ob;
         if (wrapped) break;
         if (j.p == cfg_before) break;                   /* конфиг не разобрался — не крутимся */
     }
@@ -909,20 +907,30 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
 /* Пары растут по надобности: прежде их было не больше 96 на 12 КБ, а то, что не влезло, пропадало молча
  * (узел с длинным ech-opts или набором заголовков терял поля после него и работал «чуть иначе»,
  * I-526). Значения лежат в одном буфере, пары хранят смещения — буфер вправе переехать при росте. */
+/* Переполнение скаляра важно только при чтении поля узла. Незнакомые
+ * настройки панели могут быть сколько угодно длинными. */
+#define Y_SCALAR_CAP 3300
+static __thread size_t g_ycut;
+
 struct yflat {
     char *buf;
     size_t used, cap, n, kvcap;
-    struct yf_kv { size_t k, v; } *kv;
+    struct yf_kv { size_t k, v; int cut; } *kv;
     int oom;                         /* не хватило памяти на запись: узел с неполным набором ключей */
 };
 
 static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = 0; }
 static void yf_free(struct yflat *f) { free(f->buf); free(f->kv); free(f); }
 static const char *yf_k(const struct yflat *f, size_t i) { return f->buf + f->kv[i].k; }
-static const char *yf_v(const struct yflat *f, size_t i) { return f->buf + f->kv[i].v; }
+static const char *yf_v(const struct yflat *f, size_t i) {
+    if (f->kv[i].cut) g_ycut = Y_SCALAR_CAP;
+    return f->buf + f->kv[i].v;
+}
 
 static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val, size_t vn) {
     if (f->oom) return;
+    int cut = vn == Y_SCALAR_CAP;
+    if (cut) vn = strlen(val);
     if (f->used + pn + vn + 2 > f->cap) {
         size_t nc = f->cap ? f->cap : 4096;
         while (nc < f->used + pn + vn + 2) nc *= 2;
@@ -942,6 +950,7 @@ static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val
     memcpy(k, path, pn); k[pn] = 0;
     char *v = k + pn + 1;
     memcpy(v, val, vn); v[vn] = 0;
+    f->kv[f->n].cut = cut;
     f->kv[f->n].k = f->used;
     f->kv[f->n].v = f->used + pn + 1;
     f->used += pn + vn + 2;
@@ -958,14 +967,11 @@ static const char *yf_geti(const struct yflat *f, const char *path) {
     return NULL;
 }
 
-/* Ширина первого значения узла, не влезшего в буфер скаляра (y_scalar): обрезанное значение узлу не
- * годится — как sj_str у JSON. Сбрасывается на каждый узел. */
-static __thread size_t g_ycut;
-
 /* Скаляр с p: в кавычках или простой. flow != 0 — простой кончается на , } ]. Возвращает указатель за
  * скаляром; значение — в out (раскавыченное), длина в *on. */
 static const char *y_scalar(const char *p, const char *end, int flow, char *out, size_t cap, size_t *on) {
     size_t o = 0;
+    int cut = 0;
     while (p < end && (*p == ' ' || *p == '\t')) p++;
     /* Якорь/тег перед значением. */
     while (p < end && (*p == '&' || *p == '!')) { while (p < end && *p != ' ' && *p != '\t') p++; while (p < end && (*p == ' ' || *p == '\t')) p++; }
@@ -978,7 +984,7 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
             if (q == '"' && *p == '\\' && p + 1 < end) p += sl_unescape(p + 1, 1, e, &el);
             else if (q == '\'' && *p == '\'' && p + 1 < end && p[1] == '\'') p++;
             if (o + el < cap) { memcpy(out + o, e, el); o += el; }
-            else if (flow != 2 && !g_ycut) g_ycut = cap;
+            else cut = 1;
             p++;
         }
         if (p < end) p++;
@@ -990,13 +996,13 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
             if (flow == 2 && *p == ':' && (p + 1 >= end || p[1] == ' ' || p[1] == '\n' || p[1] == '\r')) break;
             if (*p == '#' && p > st0 && (p[-1] == ' ' || p[-1] == '\t')) break;
             if (o + 1 < cap) out[o++] = *p;
-            else if (flow != 2 && !g_ycut) g_ycut = cap;
+            else cut = 1;
             p++;
         }
         while (o && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
     }
     out[o] = 0;
-    *on = o;
+    *on = cut ? cap : o;
     return p;
 }
 
@@ -1006,7 +1012,7 @@ static const char *y_flow(struct yflat *f, const char *p, const char *end, char 
 static const char *y_flow_val(struct yflat *f, const char *p, const char *end, char *path, size_t pn, int depth) {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
     if (p < end && (*p == '{' || *p == '[')) return y_flow(f, p, end, path, pn, depth + 1);
-    char v[3300];
+    char v[Y_SCALAR_CAP];
     size_t vn;
     p = y_scalar(p, end, 1, v, sizeof v, &vn);
     if (v[0] != '*') yf_add(f, path, pn, v, vn);
@@ -1077,7 +1083,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             return p;
         }
         if (!first && ind > dash && (*s == '-' && (e - s == 1 || s[1] == ' '))) {
-            char v[3300];
+            char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(s + 1, e, 0, v, sizeof v, &vn);
             char np[200];
@@ -1102,9 +1108,12 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             seq = 0;
             if (sp < 6) { st[sp].ind = ind; snprintf(st[sp].path, sizeof st[sp].path, "%s", np); sp++; }
         } else if (*c == '{' || *c == '[') {
-            y_flow(f, c, end, np, (size_t)n2, 0);
+            /* Вложенный словарь может занимать несколько строк. */
+            next = y_flow(f, c, end, np, (size_t)n2, 0);
+            while (next < end && *next != '\n') next++;
+            if (next < end) next++;
         } else {
-            char v[3300];
+            char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(c, e, 0, v, sizeof v, &vn);
             if (v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
@@ -1239,6 +1248,7 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
         const char *e;
         const char *s = y_line(p, end, &ind, &e);
         const char *next = e < end ? e + 1 : e;
+        if (e > s && e[-1] == '\r') e--;
         if (!in_list) {
             if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
                 const char *c = s + (s[0] == 'p' ? 8 : 6);
