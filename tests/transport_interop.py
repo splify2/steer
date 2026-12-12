@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Xray/sing-box TLS/REALITY interoperability on disposable loopback endpoints."""
+import base64
 import argparse, json, os, pathlib, selectors, socket, socketserver, ssl, subprocess, tempfile, threading, time
 p=argparse.ArgumentParser()
 p.add_argument("--xray")
@@ -7,6 +8,7 @@ p.add_argument("--sing-box")
 p.add_argument("--oracle")
 p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handshake target")
 p.add_argument("--probe",required=True)
+p.add_argument("--subscription",action="store_true",help="проверить полный путь от подписки до эха")
 p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
 p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
@@ -55,6 +57,15 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         stream.pop("xhttpSettings")
         stream["network"]=a.network
         if a.network=="grpc":stream["grpcSettings"]={"serviceName":"lab"}
+    if a.subscription:
+        if a.oracle:
+            p.error("--subscription требует Xray или sing-box")
+        if a.network == "tcp":
+            stream["tlsSettings"]["alpn"] = ["h2", "http/1.1"]
+        elif a.network == "grpc" and a.xray:
+            stream["grpcSettings"] = {"serviceName": "lab/1", "multiMode": True}
+        elif a.network == "xhttp":
+            stream["xhttpSettings"].update(path="/lab?key=1", host="front.example", xPaddingBytes="32-48")
     mask = None
     mask_process = None
     public_key = None
@@ -93,6 +104,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
     config={"log":{"loglevel":"debug" if os.environ.get("STEER_TEST_DEBUG") else "warning"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless","settings":settings,"streamSettings":stream}],"outbounds":[outbound]}
     if a.sing_box:
         tls = {"enabled":True, "certificate_path":str(work/"cert.pem"), "key_path":str(work/"key.pem")}
+        if a.subscription and a.network == "tcp": tls["alpn"] = ["h2", "http/1.1"]
         if a.reality:
             tls = {"enabled":True,"server_name":"localhost","reality":{"enabled":True,
                    "handshake":{"server":"127.0.0.1","server_port":mask_port},
@@ -120,6 +132,42 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                 if a.halfclose:command.append("halfclose")
                 env=dict(os.environ)
                 if public_key:env["STEER_TEST_REALITY_KEY"]=public_key
+                if a.subscription:
+                    user = settings["clients"][0]["id"]
+                    if a.sing_box:
+                        client_tls = {"enabled": True, "server_name": "localhost", "alpn": ["http/1.1"]}
+                        if public_key:
+                            client_tls["reality"] = {"enabled": True, "public_key": public_key, "short_id": "abcd"}
+                        ob = {"type": "vless", "uuid": user, "server": "test.example", "server_port": port,
+                              "tls": client_tls}
+                        if a.network == "grpc":
+                            client_tls["alpn"] = ["h2"]
+                            ob["transport"] = inbound["transport"]
+                    else:
+                        client = {"method": a.network, "security": stream["security"]}
+                        if public_key:
+                            client["realitySettings"] = {"password": public_key, "shortId": "abcd",
+                                                         "serverName": "localhost", "fingerprint": "HelloFirefox_148"}
+                        else:
+                            client["tlsSettings"] = {"serverName": "localhost", "fingerprint": "HelloSafari_26_3",
+                                                     "alpn": ["http/1.1" if a.network == "tcp" else "h2"]}
+                        if a.network == "grpc":
+                            client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example")
+                        if a.network == "xhttp":
+                            client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
+                                "extra": {"xPaddingBytes": "32-48", "noGRPCHeader": True}}
+                        ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
+                              "encryption": "none"}, "streamSettings": client}
+                    env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
+                    if mode == "packet-up":
+                        env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
+                            ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
+                            "xhttp-opts: {path: '/lab?key=1', host: front.example, x-padding-bytes: 32-48}}")
+                    if mode == "stream-one":
+                        link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
+                                "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=32-48"
+                                "&extra=%7B%22noGRPCHeader%22%3A+true%7D")
+                        env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
                 subprocess.run(command,check=True,timeout=15,env=env)
                 print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
         except Exception:
