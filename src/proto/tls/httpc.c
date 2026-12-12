@@ -135,6 +135,27 @@ static char *host_header(const struct url *u) {
     return h;
 }
 
+/* RFC 3986 §5.2.4. После разбора Location путь начинается с '/', фрагмента уже
+ * нет. Пустые сегменты, процентные коды и строку запроса оставляем как есть. */
+static void redirect_path(char *path) {
+    char *dst = path, *p = path;
+    while (*p == '/') {
+        char *end = p + 1 + strcspn(p + 1, "/?");
+        size_t n = (size_t)(end - p);
+        int parent = n == 3 && !memcmp(p, "/..", 3);
+        if (parent || (n == 2 && p[1] == '.')) {
+            if (parent)
+                while (dst > path && *--dst != '/') {}
+            if (*end != '/') *dst++ = '/';
+        } else {
+            memmove(dst, p, n);
+            dst += n;
+        }
+        p = end;
+    }
+    if (dst != p) memmove(dst, p, strlen(p) + 1);
+}
+
 /* Адрес переадресации Location относительно base. malloc, NULL — нет памяти. */
 static char *resolve_loc(const struct url *base, const char *loc, size_t ll) {
     char *l = strndup(loc, ll);
@@ -154,6 +175,7 @@ static char *resolve_loc(const struct url *base, const char *loc, size_t ll) {
             size_t pl = strcspn(base->target, "?");
             while (pl > 1 && base->target[pl - 1] != '/') pl--;
             if (l[0] == '?') pl = strcspn(base->target, "?");
+            if (l[0] == '#') pl = strlen(base->target);
             snprintf(out, cap, "%s://%s%.*s%s", scheme, hh, (int)pl, base->target, l);
         }
     }
@@ -863,6 +885,7 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
                     conn_close(&k); reply_free(&y);
                     goto out;
                 }
+                redirect_path(nx.target);
                 if (u.tls && !nx.tls) {
                     WHY("переадресация с https на http отвергнута: %.200s", nu);
                     free(nu); url_free(&nx);

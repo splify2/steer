@@ -175,6 +175,12 @@ static void *serve(void *arg) {
         sends(fd, "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n");
     } else if (!strcmp(path, "/r2")) {
         sends(fd, "HTTP/1.1 301 Moved\r\nLocation: /r1\r\nContent-Length: 0\r\n\r\n");
+    } else if (!strcmp(path, "/dir/up?old")) {
+        sends(fd, "HTTP/1.1 302 Found\r\nLocation: .././../list//%2E/sub/..?n=/../#end\r\nContent-Length: 0\r\n\r\n");
+    } else if (!strcmp(path, "/list//%2E/?n=/../")) {
+        sends(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlist");
+    } else if (!strcmp(path, "/dir/page?id=1")) {
+        sends(fd, "HTTP/1.1 302 Found\r\nLocation: #anchor\r\nContent-Length: 0\r\n\r\n");
     } else if (!strcmp(path, "/dir/rel")) {
         sends(fd, "HTTP/1.1 302 Found\r\nLocation: sibling?x=1\r\nContent-Length: 0\r\n\r\n");
     } else if (!strcmp(path, "/dir/sibling?x=1")) {
@@ -638,6 +644,14 @@ int main(void) {
     NEW();
     check("относительный Location: sibling?x=1 от /dir/rel", 0, get("/dir/rel", &a, &r, why, sizeof why));
     check("  тело «sib»", 1, is_text(&a, "sib"));
+    DONE();
+    NEW();
+    check("переход к родителю от /dir/up", 0, get("/dir/up?old", &a, &r, why, sizeof why));
+    check("  убраны только сегменты . и .. пути", 1, is_text(&a, "list"));
+    DONE();
+    NEW();
+    check("Location из одного фрагмента сохраняет путь и запрос", HTTPC_EREDIR,
+          get("/dir/page?id=1", &a, &r, why, sizeof why));
     DONE();
     NEW();
     check("абсолютный Location", 0, get("/rabs", &a, &r, why, sizeof why));
