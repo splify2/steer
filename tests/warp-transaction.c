@@ -668,8 +668,14 @@ static void rejected_key_repair(void) {
     assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
     fake.up += WF_KEY_INTERVAL;
+    assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->recovery);
+    assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == WF_KEY_MAX);
+    fake.up += WB_DAY - 1;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 3);
+    fake.up++;
     key_reject = 0;
-    assert(auto_one(&w, 2, 0) && key_attempts == 3 && !m->recovery && m->ok && !holds);
+    assert(auto_one(&w, 2, 0) && key_attempts == 4 && !m->recovery && m->ok && !holds);
     assert(staged_refreshes == staged + 2 && refreshes == old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
     assert(!strcmp(m->ip, "192.0.2.79") && !strcmp(m->reg.priv, "repaired") && !strcmp(m->reg.verified, "1"));
     assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&

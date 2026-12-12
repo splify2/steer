@@ -969,24 +969,25 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     const char *why = w->fix_bad ? "io_error" : m->paused[0] ? m->paused : NULL;
     struct wb_clock c;
     struct wf_key k = w->fix.key[i];
-    int exhausted = k.rejected ? k.attempts >= WF_KEY_MAX : w->scheduled && s.attempts >= w->policy.max;
+    int key = !w->scheduled && !w->repair_off && !w->fix_bad && k.rejected;
+    int exhausted = w->scheduled && s.attempts >= w->policy.max;
     const char *state = w->repair_off ? "off"
                         : w->fix_bad  ? "paused"
                         : s.running   ? "running"
                         : exhausted   ? "exhausted"
                         : why         ? "paused"
-                        : s.dead      ? "waiting"
+                        : key || (w->scheduled && s.dead) ? "waiting"
                                       : "idle";
     fprintf(f, ",\"fix\":{\"state\":\"%s\",\"reason\":", state);
-    nullable_str(f, why);
+    nullable_str(f, why ?: (key && !s.running ? WB_KEY_REJECTED : NULL));
     fputs(",\"attempts\":", f);
     nullable_num(f, w->scheduled && !w->fix_bad, s.attempts);
     fputs(",\"dead_since\":", f);
     nullable_num(f, !w->fix_bad && s.dead, s.dead);
     fputs(",\"next_attempt_at\":", f);
     int known = !w->repair_off && !exhausted && !s.running && !w->fix_bad &&
-                (k.rejected || (w->scheduled && s.dead)) && !wb_clock_read(&c);
-    long long at = known ? time(NULL) + (k.rejected ? wf_key_wait(&k, &c) : wf_wait(&s, &c)) : 0;
+                (key || (w->scheduled && s.dead)) && !wb_clock_read(&c);
+    long long at = known ? (long long)time(NULL) + (key ? wf_key_wait(&k, &c) : wf_wait(&s, &c)) : 0;
     if (why) {
         known = known && m->retry_at > 0;
         if (m->retry_at > at)
@@ -2390,8 +2391,7 @@ static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, 
     struct wb_clock c;
     int clock_bad = wb_clock_read(&c);
     int delay = clock_bad ? 0 : wf_key_wait(k, &c);
-    const char *e = w->fix_bad || clock_bad ? "io_error" : k->attempts >= WF_KEY_MAX ? "key_attempts_exhausted" :
-                    delay ? WB_KEY_REJECTED : NULL;
+    const char *e = w->fix_bad || clock_bad ? "io_error" : delay ? WB_KEY_REJECTED : NULL;
     pthread_mutex_unlock(&w->counters);
 
     int64_t wait = !strcmp(e ?: "", WB_KEY_REJECTED) ? delay : 0;
@@ -2471,9 +2471,10 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
     if (!w->fix_bad && !m->pin_since && !s->running) {
-        if (rejected)
-            action = WB_ROTATE;
-        else if (recovering && !scheduled)
+        if (rejected) {
+            /* При долгой паузе не запрашиваем допуск у демона каждые пять секунд. */
+            if (!wb_clock_read(&c) && !wf_key_wait(w->fix.key + i, &c)) action = WB_ROTATE;
+        } else if (recovering && !scheduled)
             action = WB_REPICK;
         else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
             action = w->policy.rotate && s->attempts + 1 >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
