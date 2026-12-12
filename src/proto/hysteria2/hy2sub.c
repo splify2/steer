@@ -157,6 +157,7 @@ static void finish_name(struct hy2_node *n) {
 
 /* Итоговая проверка узла: 0 — годен, 1 — негоден (skip_reason). */
 static int node_check(struct hy2_node *n) {
+    if (n->skip_reason[0]) return 1;
     if (n->trunc_what) {
         snprintf(n->skip_reason, sizeof n->skip_reason, "%s длиннее %u байт", n->trunc_what, (unsigned)n->trunc_cap);
         return 1;
@@ -204,6 +205,10 @@ int hy2_parse_url(const char *url, struct hy2_node *n) {
 static int parse_url_buf(char *buf, struct hy2_node *n) {
     char *frag = strchr(buf, '#');
     if (frag) { *frag++ = '\0'; pct_decode(frag); set_str(n->name, sizeof n->name, frag, strlen(frag)); }
+    if (strstr(buf, "%00")) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "нулевой байт в ссылке");
+        return 1;
+    }
     char *query = strchr(buf, '?');
     if (query) *query++ = '\0';
     char *slash = strchr(buf, '/');
@@ -224,6 +229,7 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         *rb = '\0';
         set_fld(n, "host", n->host, sizeof n->host, host + 1, strlen(host + 1));
         if (rb[1] == ':') ports = rb + 2;
+        else if (rb[1]) { snprintf(n->skip_reason, sizeof n->skip_reason, "мусор после адреса"); return 1; }
     } else {
         char *colon = strchr(host, ':');
         if (colon) { *colon = '\0'; ports = colon + 1; }
@@ -353,7 +359,7 @@ static int j_value(struct js *j, const char **p, const char *e, int depth) {
         int me = jt_new(j, J_STR, (int)(*p - j->s) + 1);
         if (me < 0) return -1;
         (*p)++;
-        while (*p < e && **p != '"') { if (**p == '\\') (*p)++; (*p)++; }
+        while (*p < e && **p != '"') { if (**p == '\\' && ++*p == e) return -1; (*p)++; }
         if (*p >= e) return -1;
         j->t[me].end = (int)(*p - j->s);
         (*p)++;
@@ -412,6 +418,7 @@ static int j_str(const struct js *j, int i, char *out, size_t cap) {
                 for (int q = 1; q <= 4; q++) u = u * 16 + (unsigned)(hexv(j->s[p + q]) < 0 ? 0 : hexv(j->s[p + q]));
                 p += 4;
                 /* Суррогатная пара \ud83d\udcf1 — один знак вне BMP (эмодзи), а не два трёхбайтовых. */
+                if (!u) { out[0] = 0; return -2; }
                 if (u >= 0xd800 && u <= 0xdbff && p + 6 < j->t[i].end && j->s[p + 1] == '\\' && j->s[p + 2] == 'u') {
                     unsigned lo = 0;
                     for (int q = 3; q <= 6; q++) lo = lo * 16 + (unsigned)(hexv(j->s[p + q]) < 0 ? 0 : hexv(j->s[p + q]));
@@ -447,7 +454,8 @@ static int j_get_str(const struct js *j, int obj, const char *key, char *out, si
 /* Поле узла из конфига Xray без молчаливой обрезки (как set_fld у ссылки). */
 static void j_fld(const struct js *j, int obj, const char *key, struct hy2_node *n, char *dst, size_t cap) {
     g_jcut = 0;
-    j_get_str(j, obj, key, dst, cap);
+    if (j_get_str(j, obj, key, dst, cap) == -2)
+        snprintf(n->skip_reason, sizeof n->skip_reason, "нулевой байт в поле %s", key);
     if (g_jcut && !n->trunc_what) { n->trunc_what = key; n->trunc_cap = (uint16_t)(cap - 1); }
     g_jcut = 0;
 }
@@ -460,10 +468,14 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     n->hop_s = 30;
     int st = j_get(j, ob, "settings");
     j_fld(j, st, "address", n, n->host, sizeof n->host);
-    j_get_str(j, st, "port", tmp, sizeof tmp);
-    n->port = (uint16_t)atoi(tmp);
+    g_jcut = 0;
+    if (j_get_str(j, st, "port", tmp, sizeof tmp) || g_jcut || !tmp[0] ||
+        strspn(tmp, "0123456789") != strlen(tmp)) return node_check(n);
+    unsigned long port = strtoul(tmp, NULL, 10);
+    if (!port || port > 65535) return node_check(n);
+    n->port = (uint16_t)port;
     j_get_str(j, st, "version", tmp, sizeof tmp);
-    if (tmp[0] && atoi(tmp) != 2) { snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria версии %.4s не поддержан", tmp); return 1; }
+    if (tmp[0] && strcmp(tmp, "2")) { snprintf(n->skip_reason, sizeof n->skip_reason, "hysteria версии %.4s не поддержан", tmp); return 1; }
     j_get_str(j, ob, "tag", n->name, sizeof n->name);
     utf8_trim(n->name);
 
@@ -473,7 +485,12 @@ static int xray_outbound(const struct js *j, int ob, struct hy2_node *n) {
     int tls = j_get(j, ss, "tlsSettings");
     j_fld(j, tls, "serverName", n, n->sni, sizeof n->sni);
     char pins[400];
-    if (j_get_str(j, tls, "pinnedPeerCertSha256", pins, sizeof pins) == 0 && pins[0]) {
+    int pin_rc = j_get_str(j, tls, "pinnedPeerCertSha256", pins, sizeof pins);
+    if (pin_rc == -2) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "pinnedPeerCertSha256 не разбирается");
+        return 1;
+    }
+    if (pin_rc == 0 && pins[0]) {
         /* Список через запятую; сверяется отпечаток листа — берём первый (подмена цепочки из
          * нескольких отпечатков в эталоне нужна ротации сертификатов, у нас это узел на выбор). */
         char *c = strchr(pins, ',');
