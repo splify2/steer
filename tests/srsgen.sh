@@ -243,6 +243,11 @@ check "«весь трафик приложения» — правило без 
 check "… и набора у него нет" no "$(has "$P" 'set vpn_all_c0_e')"
 check "клиенты (source_ip_cidr) у канала на телефон сняты" yes "$(has "$(cat "$tmp/phone.err")" 'source_ip_cidr) сняты')"
 
+printf 'org.telegram.messenger 10123xyz 0\ncom.example.app 999999999999999999999999 0\n' > "$tmp/bad.list"
+run bad_uid env STEER_PLATFORM=android STEER_PACKAGES_LIST="$tmp/bad.list" < "$tmp/phone.json"
+check "битые UID в packages.list не ломают сборку" 0 "$rc"
+check "битые UID не задают клиентов" yes "$(has "$(cat "$tmp/bad_uid.err")" 'на устройстве нет (2)')"
+
 # ---- 11. таблица резолвера: выбор клауз и сужение -------------------------------------------
 # Семейство «46»: выход-интерфейс несёт IPv6, перевод v1 в модель его не отнимает.
 tab="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/mx_comp.json" 2>/dev/null)"

@@ -40,6 +40,7 @@
  * испорченный файл — как непрочитанный адресный список: его элементы не попадут никуда, про
  * это сказано, остальные списки канала работают. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,11 +75,17 @@ static long pkg_uid(const char *name) {
     char line[1024];
     long uid = -1;
     size_t nl = strlen(name);
-    while (uid < 0 && fgets(line, sizeof(line), f)) {
-        if (strncmp(line, name, nl) != 0 || line[nl] != ' ') continue;
-        char *end = NULL;
-        long v = strtol(line + nl + 1, &end, 10);
-        if (end != line + nl + 1 && v > 0) uid = v;
+    int rc;
+    while ((rc = spec_text_line(f, line, sizeof(line)))) {
+        if (rc < 0 || strncmp(line, name, nl) || line[nl] != ' ') continue;
+        char *p = line + nl + 1;
+        while (*p == ' ' || *p == '\t') p++;
+        char *end;
+        errno = 0;
+        long v = strtol(p, &end, 10);
+        if (!errno && *p >= '0' && *p <= '9' && v > 0 && v <= 0x7fffffffL &&
+            (!*end || *end == ' ' || *end == '\t')) uid = v;
+        break;
     }
     fclose(f);
     return uid;
