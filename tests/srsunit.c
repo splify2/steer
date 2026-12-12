@@ -99,6 +99,7 @@ static int walk(const char *path, unsigned want, const uint8_t *sel, struct coll
     memset(c, 0, sizeof(*c));
     if (srs_open(path, &s, &e) != 0) { printf("  (%s)\n", e.msg); return -1; }
     int rc = srs_walk(s, want, sel, collect, c, &e);
+    srs_release(s);
     if (rc) printf("  (%s)\n", e.msg);
     return rc;
 }
@@ -164,6 +165,7 @@ static void t_publisher(void) {
         free(m.p);
         snprintf(what, sizeof(what), "%s: ничего не снято", names[i]);
         check(what, 1, srs_skipped(s) == NULL);
+        srs_release(s);
         coll_free(&c);
     }
 }
@@ -185,6 +187,7 @@ static void t_discord_clauses(void) {
     l4_to_text(&c2->l4, t, sizeof(t));
     check_str("у клаузы 2 — udp 19000-20000", "udp/19000-20000", t);
     check("и один префикс", 1, (long)c2->n_v4);
+    srs_release(s);
     /* Выбор клауз: только клауза 2. */
     uint8_t sel[1] = { 1u << 2 };
     struct coll c;
@@ -290,6 +293,7 @@ static void t_logic(void) {
     check("… с двумя назначениями", 1, strstr(sk, "двумя назначениями") != NULL);
     check("… с правилом без назначения", 1, strstr(sk, "без назначения") != NULL);
     check("… и их число", 1, strstr(sk, "снято правил: 4") != NULL);
+    srs_release(s);
     struct coll c;
     walk(FIX "logic.srs", SRS_EL_DOMAIN | SRS_EL_CIDR, NULL, &c);
     check_str("исключение-имя отдано с пометкой excl", "=y.x.example\n", S(&c.xdom));
@@ -329,6 +333,7 @@ static void t_v6(void) {
     const struct srs_clause *c = srs_clause(s, 0);
     check("IPv6: флаги v4 и v6", SRS_F_V4 | SRS_F_V6, c ? (long)(c->flags & (SRS_F_V4 | SRS_F_V6)) : -1);
     check("IPv6: префиксов v6 два", 2, c ? (long)c->n_v6 : -1);
+    srs_release(s);
     struct coll k;
     walk(FIX "v6.srs", SRS_EL_CIDR, NULL, &k);
     check("отданы с семейством 6", 2, (long)k.n6);
@@ -342,6 +347,22 @@ static int write_file(const char *path, const void *b, size_t n) {
     fwrite(b, 1, n, f);
     fclose(f);
     return 0;
+}
+
+/* Отказ при копировании имени из дерева в клаузу, после успешного чтения файла. */
+static int fail_pkg;
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *s) {
+    if (fail_pkg && !strcmp(s, "org.telegram.messenger")) return NULL;
+    return __real_strdup(s);
+}
+
+static int pkg_oom(void *arg) {
+    (void)arg;
+    const struct srs_set *s;
+    struct err e = {0};
+    fail_pkg = 1;
+    return srs_open(FIX "logic.srs", &s, &e) == -1 && e.msg[0] ? 0 : -1;
 }
 
 static void t_broken(void) {
@@ -416,10 +437,13 @@ static void t_broken(void) {
     memset(&e, 0, sizeof(e));
     check("файл сменился между проходами — отказ", 1,
           s && srs_walk(s, SRS_EL_DOMAIN, NULL, collect, &c, &e) != 0 && strstr(e.msg, "изменился"));
+    srs_release(s);
     coll_free(&c);
     srs_cache_drop();
     free(v);
     free(good);
+    check("не хватило памяти на имя приложения — отказ без падения", 1,
+          memcap_run(pkg_oom, NULL, 32, 5) >= 0);
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
     if (system(cmd) != 0) printf("  (не убран %s)\n", dir);
@@ -727,5 +751,7 @@ int main(void) {
     t_limits();
     t_tree_budget();
     t_plan();
+    spec_release(&g_sp);
+    srs_cache_drop();
     return unit_done("srsunit");
 }

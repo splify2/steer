@@ -1209,7 +1209,9 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
         s->cl = n;
         s->cl_cap = cap;
     }
-    struct srs_clause *d = &s->cl[s->cl_n];
+    /* С этого места set_free отвечает и за частично заполненную клаузу. */
+    uint32_t idx = (uint32_t)s->cl_n++;
+    struct srs_clause *d = &s->cl[idx];
     *d = *c;
     d->src = NULL;
     d->pkg = NULL;
@@ -1222,10 +1224,10 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
     if (c->pkg_n) {
         char **p = calloc(c->pkg_n, sizeof(*p));
         if (!p) return OCC_NONE;
-        for (size_t i = 0; i < c->pkg_n; i++) p[i] = strdup(c->pkg[i]);
         d->pkg = (const char *const *)p;
+        for (size_t i = 0; i < c->pkg_n; i++)
+            if (!(p[i] = strdup(c->pkg[i]))) return OCC_NONE;
     }
-    uint32_t idx = (uint32_t)s->cl_n++;
     if (mergeable) {
         if ((s->cl_n) * 2 > s->hash_cap && hash_grow(s) != 0) return OCC_NONE;
         size_t k = clause_hash(d) & (s->hash_cap - 1);
