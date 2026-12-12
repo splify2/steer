@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,8 +27,8 @@ static int steer_slot_table(unsigned slot) {
     return TABLE_BASE + (int)slot;
 }
 static int steer_table_slot(int table) {
+    if (table < TABLE_BASE) return -1;
     int t = table - TABLE_BASE;
-    if (t < 0) return -1;
     return (unsigned)t < steer_mark_slots() ? t : -1;
 }
 
@@ -36,29 +38,57 @@ static int steer_table_slot(int table) {
  * and the symptom is traffic silently taking someone else's path. */
 static void rt_tables_write(const struct spec *s);
 
+/* Реестр переживает обновления. Проверяем запись целиком, не заимствуя
+ * недостающие поля у следующей и не меняя таблицу старой раскладки. */
+static int registry_pair(char *line, unsigned *mark, int *table) {
+    char *p = strpbrk(line, " \t");
+    if (!p) return -1;
+    *p++ = '\0';
+    p += strspn(p, " \t");
+    if (!*p || *p == '-' || *p == '+') return -1;
+    char *end;
+    errno = 0;
+    unsigned long m = strtoul(p, &end, 16);
+    if (errno || m > UINT_MAX || (*end != ' ' && *end != '\t')) return -1;
+    p = end + strspn(end, " \t");
+    if (*p < '0' || *p > '9') return -1;
+    long t = strtol(p, &end, 10);
+    if (errno || *end || t <= 0 || t > INT_MAX) return -1;
+    *mark = (unsigned)m;
+    *table = (int)t;
+    return 0;
+}
+
 static int registry_plan_impl(struct spec *s, struct err *e, int *migration) {
     unsigned mask = spec_mark_write_mask(s);
     char path[512];
     snprintf(path, sizeof(path), "%s/registry", steer_state_dir());
     FILE *f = fopen(path, "r");
     if (f) {
-        char name[32];
+        char name[128];
         unsigned mark;
-        int table;
-        while (fscanf(f, "%31s %x %d\n", name, &mark, &table) == 3) {
+        int table, rc;
+        while ((rc = spec_text_line(f, name, sizeof(name)))) {
+            if (rc < 0 || registry_pair(name, &mark, &table)) continue;
             /* Метка вне НАШЕЙ маски — не наша: реестр остался от сборки с другим диапазоном
              * (мини-сборка до своего бита писала 08000000). Взять её значило бы ставить
              * `and ~маска or метка` с битом за пределами маски, который сравнение
              * `mark and маска == метка` не увидит никогда, — то есть правило стоит, а не
              * срабатывает. Такой выход получает метку заново, как новый. */
             if (!mark || (mark & ~STEER_MARK_MASK)) continue;
-            for (size_t i = 0; i < s->out_n; i++)
-                if (!strcmp(s->out[i].name, name) && out_needs_mark(&s->out[i])) {
-                    if (migration && mask != STEER_MARK_MASK && ((mark & ~mask) || mark == mask))
-                        *migration = 1;
-                    s->out[i].mark = mark;
-                    s->out[i].table = table;
-                }
+            struct output *o = out_by_name(s, name);
+            if (!o || !out_needs_mark(o)) continue;
+            /* При повторном расчёте в памяти уже может быть новая метка.
+             * Для уборки важна именно старая, которая ещё на диске. */
+            if (migration && mask != STEER_MARK_MASK && ((mark & ~mask) || mark == mask))
+                *migration = 1;
+            if (o->mark) continue;
+            /* При дубле сохраняем первую пару. Второй выход получит свободное место. */
+            size_t i = 0;
+            while (i < s->out_n && s->out[i].mark != mark && s->out[i].table != table) i++;
+            if (i != s->out_n) continue;
+            o->mark = mark;
+            o->table = table;
         }
         fclose(f);
     }

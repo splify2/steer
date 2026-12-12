@@ -827,6 +827,29 @@ static void t_names(void) {
           load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  -vpn: { kind: interface, device: wg0 }\n"));
 }
 
+static void t_registry_bad(void) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    FILE *f = fopen(p, "w");
+    if (!f) exit(2);
+    fputs("a 100000 305\nb 100000 306\nc 200000 305\nd 300000 -1\n"
+          "e 400000 300лишнее\nоборвано\nf 500000 308\n", f);
+    fclose(f);
+    check("повреждённые записи не мешают загрузке", 0,
+          load("version: 2\noutputs:\n"
+               "  a: {kind: interface, device: wg0}\n  b: {kind: interface, device: wg1}\n"
+               "  c: {kind: interface, device: wg2}\n  d: {kind: interface, device: wg3}\n"
+               "  e: {kind: interface, device: wg4}\n  f: {kind: interface, device: wg5}\n"));
+    if (g_spec.out_n != 6) return;
+    const struct output *o = g_spec.out;
+    check("первая пара сохранена", 1, o[0].mark == 0x100000 && o[0].table == 305);
+    check("двум выходам не выдана одна метка", 1, o[0].mark != o[1].mark);
+    check("двум выходам не выдана одна таблица", 1, o[0].table != o[2].table);
+    check("отрицательная таблица отброшена", 1, o[3].table >= 300);
+    check("часть числа не становится таблицей", 1, o[4].table != 300);
+    check("после обрыва читается следующая пара", 1, o[5].mark == 0x500000 && o[5].table == 308);
+}
+
 int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
@@ -842,6 +865,7 @@ int main(void) {
     t_dns_url();
     t_line_class();
     t_names();
+    t_registry_bad();
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_tmp);
     if (system(cmd) != 0) fprintf(stderr, "modelmatch: не убран %s\n", g_tmp);
