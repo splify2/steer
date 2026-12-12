@@ -14,7 +14,7 @@ uint64_t hy2c_test_seen(void);
 
 static struct qc_ops cb;
 static void *user;
-static uint64_t clock_ms, drops;
+static uint64_t clock_ms, drops, received;
 static unsigned closures;
 static int probe_fin, advance;
 static unsigned sends, accepted, runs;
@@ -22,7 +22,8 @@ static int64_t next_sid;
 static struct hy2_udp_msg last;
 static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 
-uint64_t stack_now_ns(void) { return clock_ms * 1000000; }
+/* Ноль у стека означает переход на системные часы, даже в первую миллисекунду. */
+uint64_t stack_now_ns(void) { return clock_ms * 1000000 + 1; }
 int stack_loop_watch(int fd) { (void)fd; return 0; }
 void stack_sess_ready(void *s, int r) { (void)s; (void)r; }
 void stack_sess_rx(void *s) { (void)s; }
@@ -56,11 +57,11 @@ int qc_run(struct qc *q, int ms) {
 int qc_on_readable(struct qc *q) {
     (void)q;
     clock_ms += advance;
-    cb.on_handshake(user);
+    if (!next_sid) cb.on_handshake(user);
     return 0;
 }
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
-void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; }
+void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; s->pkt_recv = received; }
 int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; (void)rate; return 0; }
 int qc_stream_open(struct qc *q, int64_t *sid) { (void)q; *sid = next_sid; next_sid += 4; return 0; }
 int qc_stream_open_uni(struct qc *q, int64_t *sid) { (void)q; *sid = 2; return 0; }
@@ -172,6 +173,23 @@ static void test_brutal(void) {
     cb.on_closed(user, QC_CLOSE_PEER, "проверка");
     hy2c_loop_poll(0);
     check("новый QUIC начинает счёт потерь заново", 0, hy2c_test_seen());
+    hy2c_loop_stop();
+
+    /* С момента авторизации прошло больше двух PING. Одной готовности
+     * сокета, например при пустой датаграмме, для сторожа недостаточно. */
+    drops = 0;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000;
+    clock_ms = now > 22000 ? now - 22000 : 0;
+    received = 1;
+    worker_start();
+    cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    clock_ms = now + 1000;
+    hy2c_loop_poll(1);
+    check("без принятого пакета сторож не видит активности", 0, hy2c_alive());
+    received++;
+    hy2c_loop_poll(1);
+    check("принятый QUIC-пакет оживляет соединение", 1, hy2c_alive());
     hy2c_loop_stop();
 }
 

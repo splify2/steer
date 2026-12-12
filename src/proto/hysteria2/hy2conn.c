@@ -187,6 +187,7 @@ struct hq {
     uint64_t tx_bytes, tx_prev;     /* отправлено вверх всего / к прошлому тику STATUS_MS (только поток рабочего) */
     uint64_t cap_bps, cur_bps;      /* предел Brutal узла после ответа сервера (0 — BBR) / доля, что стоит сейчас */
     int busy;                       /* учтён в g_nbusy */
+    uint64_t rx_seen;               /* сколько пакетов принял QUIC этого соединения */
     uint64_t rx_at_ms;              /* последний пакет от узла: атомарно */
     unsigned nflows;                /* атомарно */
 };
@@ -1147,6 +1148,8 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
                     "приёма down у каждого: сервер может слать до down на каждое, а не на все (Brutal вверх "
                     "рабочие делят)\n", h->nworkers);
     }
+    /* Сторож может проснуться ещё до возврата из qc_on_readable. */
+    __atomic_store_n(&h->rx_at_ms, h->status_at_ms, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
     h->st.up = 1;
     h->st.udp_ok = r.udp;
@@ -1439,7 +1442,7 @@ static void teardown(struct hq *h, const char *why) {
     h->state = S_IDLE;
     h->dead = 0;
     h->timer_due_ms = 0;
-    h->dg_seen = 0;
+    h->dg_seen = h->rx_seen = 0;
     set_err(h, "%s", why);
     for (struct hy2_flow *f = h->fl, *nx; f; f = nx) {
         nx = f->nx;
@@ -1533,9 +1536,20 @@ void hy2c_loop_poll(int ready) {
         h->want_up = 0;
         (void)connect_now(h);
     }
+    struct qc_stats qs;
+    int have_stats = 0;
     if (ready && h->qc) {
-        __atomic_store_n(&h->rx_at_ms, now, __ATOMIC_RELAXED);
         if (qc_on_readable(h->qc) == QC_ECLOSED && !h->dead) h->dead = 1;
+        /* EPOLLIN бывает и на пустой или отброшенной датаграмме. Снимаем
+         * счётчик ngtcp2 один раз на всю пачку, включая ответы на PING. */
+        if (!h->dead) {
+            qc_stats_get(h->qc, &qs);
+            have_stats = 1;
+            if (qs.pkt_recv != h->rx_seen) {
+                h->rx_seen = qs.pkt_recv;
+                __atomic_store_n(&h->rx_at_ms, now, __ATOMIC_RELAXED);
+            }
+        }
         ev = 1;
     }
     /* Срок таймера QUIC снят перед ожиданием (hy2c_loop_wait): виток без пакета и без срока QUIC не трогает. */
@@ -1573,8 +1587,7 @@ void hy2c_loop_poll(int ready) {
             h->tx_prev = h->tx_bytes;
         }
         h->status_at_ms = now;
-        struct qc_stats qs;
-        qc_stats_get(h->qc, &qs);
+        if (!have_stats) qc_stats_get(h->qc, &qs);
         pthread_mutex_lock(&g_mu);
         h->st.rtt_us = qs.rtt_us;
         pthread_mutex_unlock(&g_mu);
