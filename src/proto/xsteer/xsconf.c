@@ -793,8 +793,8 @@ int xs_conf_load(const char *path, enum xs_role role,
 void xs_identity_json(FILE *out, const struct xs_conf *c) {
     if (!c->trust.enabled || c->peer_n!=1) return;
     fputs(",\"node\":\"",out);
-    if (*c->trust.expected) fputs(c->trust.expected,out);
-    else for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
+    if (*c->trust.expected) fprintf(out,"%s\",\"node_id\":\"",c->trust.expected);
+    for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
     fputs("\",\"token_label\":\"",out);
     for (const unsigned char *p=(const unsigned char *)c->label; *p; p++) {
         if (*p=='"' || *p=='\\') fputc('\\',out);

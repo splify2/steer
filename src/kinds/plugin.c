@@ -2321,11 +2321,17 @@ static void device_diag(kind_diag_fn *put, const struct spec *sp, const struct o
     const struct ynode *root = ydoc_root(d);
     const char *node = m_str(root, "node"), *label = m_str(root, "token_label");
     const char *until = m_str(root, "device_until");
-    if (node && strlen(node) == 12 && strspn(node, "0123456789abcdef") == 12 &&
+    const char *id = m_str(root, "node_id");
+    size_t len = node ? strlen(node) : 0;
+    int named = len >= 7 && len <= 253 && !strcmp(node + len - 4, ".xst") &&
+                strspn(node, "abcdefghijklmnopqrstuvwxyz0123456789-.") == len;
+    if (!named) id = node;
+    if (id && strlen(id) == 12 && strspn(id, "0123456789abcdef") == 12 &&
         label && strlen(label) <= 64 && until && *until && strlen(until) <= 19 &&
         strspn(until, "0123456789") == strlen(until)) {
-        char what[256], why[128], date[40];
-        snprintf(what, sizeof what, "Выход %.40s · нода %s · метка %s", o->name, node, *label ? label : "—");
+        char what[512], why[128], date[40];
+        snprintf(what, sizeof what, "Выход %.40s · нода %.253s%s%.12s · метка %.64s", o->name, node,
+                 named ? " · ID " : "", named ? id : "", *label ? label : "—");
         long long end = strtoll(until, NULL, 10);
         time_t t = (time_t)end;
         struct tm utc;

@@ -207,6 +207,10 @@ report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "diag показывает ноду и метку устройства" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*0123456789ab.*Ноутбук')"
 check "diag показывает срок сертификата в UTC" "1" "$(printf '%s' "$report" | grep -c '01.01.2030 00:00 UTC')"
 
+printf '%s\n' '{"schema":1,"protocol":2,"node":"aa.example.xst","node_id":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
+report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "diag показывает имя ноды перед ID" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*aa.example.xst.*0123456789ab.*Ноутбук')"
+
 printf '\n%d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi
 printf '\nвсе проверки прошли\n'
