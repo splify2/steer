@@ -120,6 +120,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
 	@sh tests/tgwsmatch.sh
+	@sh tests/proto-netns-cleanup.sh
 	@BUILD=$(BUILD) sh tests/obfsserver.sh
 	@BUILD=$(BUILD) sh tests/noforward.sh
 	@BUILD=$(BUILD) sh tests/boxenv.sh

@@ -29,9 +29,10 @@ SECS="${1:-12}"
 EXT=${STEER_EXT_BIN:-./build/steer-ext}
 GO_XS=${XSTEER_BIN:-../xsteer/build/xsteer}
 PORT=${XS_STREAM_PORT:-443}
-NSH=xss-hub
-NSA=xss-a
+NSH=xss-hub-$$
+NSA=xss-a-$$
 WORK=
+CREATED=
 
 fail=0
 ok()   { printf '%-58s ok\n' "$1"; }
@@ -39,7 +40,7 @@ bad()  { printf '%-58s ПРОВАЛ\n' "$1"; fail=$((fail + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1"; printf '     хочу: %s\n     есть: %s\n' "$2" "$3"; fi; }
 
 cleanup() {
-    for ns in $NSH $NSA; do
+    for ns in $CREATED; do
         ip netns pids $ns 2>/dev/null | xargs -r kill 2>/dev/null || true
         ip netns del $ns 2>/dev/null || true
     done
@@ -52,8 +53,8 @@ cleanup() {
 # PIPE в списке потому, что вывод стенда часто читают через `| head`: без него оболочка гибнет
 # от SIGPIPE, уборка не выполняется, и в системе остаются процессы в пространствах имён,
 # которые портят ЛЮБОЙ следующий прогон.
-trap cleanup EXIT INT TERM PIPE HUP
-cleanup
+trap cleanup EXIT
+trap 'exit 1' INT TERM PIPE HUP
 
 [ "$(id -u)" = 0 ] || { echo "нужен root: стенд делает пространства имён"; exit 2; }
 [ -c /dev/net/tun ] || { echo "нет /dev/net/tun — туннель не поднять"; exit 2; }
@@ -65,7 +66,11 @@ WORK="$(mktemp -d)"; chmod 700 "$WORK"
 mkdir -p "$WORK/state-a"
 
 # ---- сеть: хаб и пир, veth между ними ----------------------------------------
-for ns in $NSH $NSA; do ip netns add $ns; ip -n $ns link set lo up; done
+for ns in $NSH $NSA; do
+    ip netns add "$ns" || exit 2
+    CREATED="$CREATED $ns"
+    ip -n "$ns" link set lo up || exit 2
+done
 # Пересылку выключаем ЯВНО: значение наследуется от хозяйской системы, и на машине с
 # включённой пересылкой стенд проверял бы не то, что обещает.
 for ns in $NSH $NSA; do ip netns exec $ns sysctl -qw net.ipv4.ip_forward=0; done

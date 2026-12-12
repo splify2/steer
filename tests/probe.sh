@@ -29,24 +29,25 @@ BUILD=${BUILD:-build}
 # просит именно серверный бинарник, а не расширенный: перепутать их легко, и молчаливо это
 # выглядело бы как «хаб не поднялся».
 BIN=${STEER_HUB_BIN:-$BUILD/steer-hub-native}
-NSH=xsp-hub
-NSA=xsp-probe
+NSH=xsp-hub-$$
+NSA=xsp-probe-$$
 WORK=
+CREATED=
 fails=0
 pass=0
 ok()  { pass=$((pass + 1)); printf '    %-58s ok\n' "$1"; }
 bad() { fails=$((fails + 1)); printf '    %-58s ПРОВАЛ\n' "$1"; }
 
 cleanup() {
-    for ns in $NSH $NSA; do
+    for ns in $CREATED; do
         ip netns pids $ns 2>/dev/null | xargs -r kill 2>/dev/null || true
         ip netns del $ns 2>/dev/null || true
     done
     [ -n "$WORK" ] && [ -z "${XSP_KEEP:-}" ] && rm -rf "$WORK"
     return 0
 }
-trap cleanup EXIT INT TERM HUP
-cleanup
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
 # ГРОМКИЙ пропуск, а не падение и не тишина: стенд требует root, сетевых пространств и openssl,
 # и на машине без них он должен сказать это вслух. Молчаливый пропуск читается как «прошло» —
@@ -60,11 +61,13 @@ command -v ip >/dev/null 2>&1 || { echo "probe: ПРОПУЩЕН — нет ipro
     echo "        и wolfSSL из build/wolfssl-host) — запустите его, он и позовёт этот стенд."
     exit 0
 }
-ip netns add "$NSH" 2>/dev/null || { echo "probe: ПРОПУЩЕН — netns недоступны в этом окружении"; exit 0; }
-ip netns del "$NSH" 2>/dev/null
 
 WORK="$(mktemp -d)"; chmod 700 "$WORK"
-for ns in $NSH $NSA; do ip netns add $ns; ip -n $ns link set lo up; done
+for ns in $NSH $NSA; do
+    ip netns add "$ns" || { echo "probe: ПРОПУЩЕН — netns недоступны в этом окружении"; exit 0; }
+    CREATED="$CREATED $ns"
+    ip -n "$ns" link set lo up || exit 2
+done
 ip link add hp netns $NSH type veth peer name ph netns $NSA
 ip -n $NSH addr add 10.214.1.1/24 dev hp
 ip -n $NSA addr add 10.214.1.2/24 dev ph
