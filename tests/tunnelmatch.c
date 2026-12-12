@@ -4228,7 +4228,10 @@ static void t_flow_filter(void) {
     check(uc && g_ff_calls == 1, "политика хоста: пропущенный UDP заведён, спрошена один раз на поток");
     if (uc) {
         if (uc->pending) wait_ready(uc, 2000);
-        check(g_sent_n == 26 + 2 * (2 + 10), "UDP: дважды переданы только 10 байт данных без хвоста IP");
+        /* UDP/5301: заголовок Mux, New и Keep. Проверяем длину обеих датаграмм. */
+        check(g_sent_n == 19 + 22 + 12 + 6 + 12 && g_sent[18] == VLESS_CMD_MUX &&
+              g_sent[41] == 0 && g_sent[42] == 10 && g_sent[59] == 0 && g_sent[60] == 10,
+              "UDP: дважды переданы только 10 байт данных без хвоста IP");
         conn_drop(uc);
     }
 
@@ -5380,6 +5383,7 @@ static void t_vless_resp_split(void) {
     struct flow_key key;
     memset(&key, 0, sizeof key);
     key.proto = 17;
+    key.dport = 53;
     g_node.flow[0] = 0;
     vless_dialer.flow_open(&g_node, vs, &key, 1);
     const unsigned char wire[] = { 0, 2, 0x11, 0x22, 0, 3, 'a', 'b', 'c', 0, 2, 'd', 'e' };
@@ -5407,6 +5411,34 @@ static void t_vless_resp_split(void) {
         rc = vless_dialer.deliver(&xu, vs, 1, resp + i, 1, vr_emit, NULL);
     check(!rc && g_vr.cnt == 1 && g_vr.n == 3 && !memcmp(g_vr.buf, "abc", 3),
           "явный XUDP без Vision: снята рамка Keep, ответ по одному байту");
+    /* Один узел, разные назначения и повторное использование слота. Проверяем
+     * обе стороны: в deliver порта уже нет, ответ должен читаться в том же режиме. */
+    const struct { uint16_t port; int mode, vision, mux; } cases[] = {
+        {1234, 0, 0, 1}, {53, 0, 0, 0}, {443, 0, 0, 0}, {853, 0, 0, 1},
+        {53, 1, 0, 1}, {443, 1, 0, 1}, {1234, 2, 0, 0},
+        {53, 0, 1, 1}, {443, 0, 1, 1}, {1234, 2, 1, 0}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        key.dport = cases[i].port;
+        xu.xudp = cases[i].mode;
+        strcpy(xu.flow, cases[i].vision ? "xtls-rprx-vision" : "");
+        vless_dialer.clear(vs);
+        rc = vless_dialer.flow_open(&xu, vs, &key, 1);
+        g_sent_n = 0;
+        if (!rc) rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+        int mux = cases[i].mux;
+        size_t cmd = 18 + (mux && cases[i].vision ? 18 : 0);
+        char title[128];
+        snprintf(title, sizeof title, "UDP/%u, режим %d, Vision %d: команда %d и ответ",
+                 key.dport, xu.xudp, cases[i].vision, mux ? 3 : 2);
+        int sent = rc == SEND_OK && g_sent_n > cmd && g_sent[17] == cmd - 18 &&
+                   g_sent[cmd] == (mux ? VLESS_CMD_MUX : VLESS_CMD_UDP);
+        memset(&g_vr, 0, sizeof g_vr);
+        rc = mux ? vless_dialer.deliver(&xu, vs, 1, resp, sizeof resp, vr_emit, NULL)
+                 : vless_dialer.deliver(&xu, vs, 1, wire, sizeof wire, vr_emit, NULL);
+        check(sent && !rc && g_vr.cnt == (mux ? 1 : 2) && g_vr.n == (mux ? 3u : 5u) &&
+              !memcmp(g_vr.buf, "abcde", g_vr.n), title);
+    }
     /* Закрытие и новый поток в той же сессии: состояние разбора сброшено, чужая версия — отказ. */
     vless_dialer.clear(vs);
     vless_dialer.flow_open(&g_node, vs, &key, 1);

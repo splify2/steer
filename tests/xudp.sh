@@ -56,7 +56,7 @@ PIDS="$PIDS $!"
 if [ $HAVE_X = 1 ]; then
 	# finalRules allow: freedom по умолчанию не соединяется с loopback и частными адресами.
 	cat > "$W/x.json" <<EOF
-{"log": {"loglevel": "warning"},
+{"log": {"loglevel": "info"},
  "inbounds": [
   {"listen": "127.0.0.1", "port": $XP_VIS, "protocol": "vless",
    "settings": {"clients": [{"id": "$U", "flow": "xtls-rprx-vision"}], "decryption": "none"},
@@ -64,7 +64,9 @@ if [ $HAVE_X = 1 ]; then
   {"listen": "127.0.0.1", "port": $XP_PLAIN, "protocol": "vless",
    "settings": {"clients": [{"id": "$U"}], "decryption": "none"},
    "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"certificates": [{"certificateFile": "$W/c.pem", "keyFile": "$W/k.pem"}]}}}],
- "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
+ "routing": {"rules": [{"type": "field", "network": "udp", "port": "53,443", "outboundTag": "echo"}]},
+ "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}},
+               {"tag": "echo", "protocol": "freedom", "settings": {"redirect": "127.0.0.1:$ECHO", "finalRules": [{"action": "allow"}]}}]}
 EOF
 	"$XRAY" run -c "$W/x.json" >"$W/x.log" 2>&1 &
 	PIDS="$PIDS $!"
@@ -108,10 +110,41 @@ run() { # название порт flow
 	else echo "  FAIL $name (подмена, код $rc)"; echo "$out"; FAILS=$((FAILS + 1)); fi
 }
 [ $HAVE_X = 1 ] && run "Xray, vision: Mux и XUDP" $XP_VIS xtls-rprx-vision
-[ $HAVE_X = 1 ] && run "Xray, без flow: команда 2" $XP_PLAIN ""
+[ $HAVE_X = 1 ] && run "Xray, явная команда 2 без дополнений" $XP_VIS xtls-rprx-vision "&packetEncoding=none"
+[ $HAVE_X = 1 ] && run "Xray, без flow: автовыбор XUDP" $XP_PLAIN ""
+[ $HAVE_X = 1 ] && run "Xray, без flow: команда 2" $XP_PLAIN "" "&packetEncoding=none"
 [ $HAVE_S = 1 ] && run "sing-box, vision: Mux и XUDP" $SB_VIS xtls-rprx-vision
 
 [ $HAVE_X = 1 ] && run "Xray, XUDP без Vision" $XP_PLAIN "" "&packetEncoding=xudp"
 [ $HAVE_S = 1 ] && run "sing-box, XUDP без Vision" $SB_PLAIN "" "&packetEncoding=xudp"
+
+# Эхо вернётся и при неверном выборе команды. Смотрим, что разобрал сам Xray
+# до перенаправления на локальное эхо (занимать системные 53 и 443 не нужно).
+check_cmd() {
+	dst=$1; option=$2; cmd=$3
+	url="vless://$U@localhost:$XP_PLAIN?security=tls&sni=test.example&pcs=$PCS$option"
+	offset=$(wc -c < "$W/x.log")
+	if [ "$cmd" = 3 ]; then target=tcp:v1.mux.cool:; else target=udp:127.0.0.1:$dst; fi
+	if out=$(timeout 15 "$PROBE" "$url" 127.0.0.1 "$dst" 1 2>&1); then
+		for i in 1 2 3 4 5; do
+			if tail -c "+$((offset + 1))" "$W/x.log" | grep -Fq "proxy/vless/inbound: received request for $target"; then
+				echo "  ok   Xray, UDP/$dst$option, команда $cmd"
+				return
+			fi
+			sleep 0.1
+		done
+	fi
+	echo "  FAIL Xray, UDP/$dst$option, ожидалась команда $cmd"; echo "$out"
+	tail -c "+$((offset + 1))" "$W/x.log"
+	FAILS=$((FAILS + 1))
+}
+if [ $HAVE_X = 1 ]; then
+	check_cmd "$ECHO" "" 3
+	check_cmd 53 "" 2
+	check_cmd 443 "" 2
+	check_cmd "$ECHO" "&packetEncoding=" 2
+	check_cmd 53 "&packetEncoding=xudp" 3
+	check_cmd 443 "&packetEncoding=xudp" 3
+fi
 
 [ $FAILS = 0 ] && echo "xudp: все проверки прошли" || { echo "xudp: провалов: $FAILS"; exit 1; }

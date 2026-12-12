@@ -28,6 +28,9 @@ static inline struct vless_hostfmt vless_host_fmt(const char *host) {
     return o;
 }
 
+/* Только отсутствие packetEncoding оставляет выбор за портом назначения и Vision. */
+enum { VLESS_UDP_AUTO, VLESS_UDP_XUDP, VLESS_UDP_PLAIN };
+
 /* Узел подписки. Строки, а не разобранные структуры: всё это едет в конфиг как есть, и
  * лишнее преобразование туда-обратно только добавило бы место для расхождения. */
 struct vless_node {
@@ -74,7 +77,7 @@ struct vless_node {
      * (GetNormalizedXPaddingBytes). */
     uint16_t pad_from, pad_to;
     uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
-    uint8_t xudp;              /* явный запрос XUDP без Vision */
+    uint8_t xudp;              /* VLESS_UDP_* */
     /* xhttp packet-up: сколько самое большее несёт тело POST (scMaxEachPostBytes у Xray: число или
      * диапазон, клиент выбирает одно значение на соединение). Больше сервер отвечает 413.
      * post_to == 0 — не объявлено: умолчание Xray 1000000, больше любого нашего куска. */

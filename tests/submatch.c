@@ -1691,8 +1691,25 @@ int main(void) {
         };
         for (size_t i = 0; i < sizeof xudp / sizeof *xudp; i++) {
             n = vless_parse_sub(xudp[i], nodes, 4, &st);
-            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp && !nodes[0].flow[0]);
+            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp == 1 && !nodes[0].flow[0]);
         }
+        const char *plain_udp[] = {
+            "vless://u@h:443?packetEncoding=",
+            "vless://u@h:443?packetEncoding=none",
+            "vless://u@h:443?packetEncoding=xudp2",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443,\"packetEncoding\":\"none\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"packetEncoding\":\"\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,\"packet_encoding\":\"\"}]}",
+            "proxies:\n  - {server: h, port: 443, uuid: u, type: vless, packet-encoding: packetaddr}\n"
+        };
+        for (size_t i = 0; i < sizeof plain_udp / sizeof *plain_udp; i++) {
+            n = vless_parse_sub(plain_udp[i], nodes, 4, &st);
+            check_n("явное отключение XUDP отличается от автовыбора", 2, n ? nodes[0].xudp : -1);
+        }
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,"
+                            "\"packet_encoding\":null}]}", nodes, 4, &st);
+        check_n("null оставляет автовыбор XUDP", 0, n ? nodes[0].xudp : -1);
         n = vless_parse_sub("vless://a%40b%2Bc@h:443?security=tls&sni=front%2Eexample", nodes, 4, &st);
         check("ссылка: короткий id в процентной форме", "a@b+c", n ? nodes[0].uuid : "");
         check("ссылка: SNI в процентной форме", "front.example", n ? nodes[0].sni : "");

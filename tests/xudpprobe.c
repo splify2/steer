@@ -4,7 +4,7 @@
  * Дайлер драйвится напрямую (connect, flow_open, dgram_frame, send, read, deliver), без TUN и стека: для
  * проверки провода это то же самое, что делает стек, а поднимать устройство ради него не нужно (и нельзя
  * без root). Так проверяется именно то, что отправляет и разбирает клиент: у узла с flow=xtls-rprx-vision
- * UDP идёт командой Mux с рамками XUDP (vldial.c, блок XUDP), у узла без flow — командой 2.
+ * UDP идёт командой Mux с рамками XUDP (vldial.c, блок XUDP), без flow проверяются обе команды.
  *
  * N датаграмм по одной, каждая ждёт эхо. BURST=1 — вместо этого три датаграммы ОДНИМ вызовом send (так их
  * склеивает early_hold стека, пока идёт рукопожатие) и затем датаграмма 1400 байт: рамки нескольких
@@ -29,8 +29,9 @@ int stack_run(const struct tun_out *o, const struct dialer *d, stack_ready_fn re
     (void)o; (void)d; (void)ready; (void)arg;
     return 1;
 }
-int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
-    (void)o; (void)pc; (void)ready; (void)arg;
+int pool_run_ex(const struct tun_out *o, const struct pool_cfg *pc, const struct stack_flow_extensions *ext,
+                stack_ready_fn ready, void *arg) {
+    (void)o; (void)pc; (void)ext; (void)ready; (void)arg;
     return 1;
 }
 

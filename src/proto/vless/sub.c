@@ -57,7 +57,8 @@ static int vless_own(struct vless_node *n, const char *k, size_t klen, const cha
     if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET_PCT(n, flow, v, vlen);
     else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) {
         char enc[5];
-        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp");
+        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp")
+                  ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     }
     else if (klen == 10 && !strncmp(k, "encryption", 10)) {
         char *d = sl_param_dup(v, vlen);
@@ -454,7 +455,7 @@ static void json_packet_encoding(struct sj *j, struct vless_node *n) {
     char enc[16];
     sj_ws(j);
     if (*j->p != '"') { sj_skip(j); return; }
-    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp");
+    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
 }
 
 static void xray_settings(struct sj *j, struct vless_node *n) {
@@ -1169,7 +1170,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "server"))) SL_SET(n, host, v, strlen(v));
     if ((v = yf_get(f, "port"))) n->port = sl_port_of(v);
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
-    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp");
+    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
     if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
