@@ -17,6 +17,7 @@
 #include "xsservice.h"
 #include "xslink.h"
 #include "xsquic.h"
+#include "xspath.h"
 #include "xscmd.h"
 #include "scrypto.h"
 #include "reality.h"
@@ -283,17 +284,79 @@ static int loop_socket(int port, int server) {
     return fd;
 }
 
+/* Все вопросы зоны xst завершаются на хабе, включая отрицательные ответы. */
+static size_t zone(const struct xs_conf *c,const uint8_t *q,size_t end,uint8_t *out) {
+    char name[256];
+    size_t used=0,last=0;
+    int bad=0;
+    for (size_t i=12;q[i];) {
+        unsigned n=q[i++];
+        if (used) name[used++]='.';
+        last=used;
+        for (unsigned j=0;j<n;j++) {
+            unsigned ch=q[i++];
+            if (!ch || ch=='.') bad=1;
+            name[used++]=(char)(ch>='A' && ch<='Z'?ch+32:ch);
+        }
+    }
+    name[used]=0;
+    if (used-last!=3 || memcmp(name+last,"xst",3)) return 0;
+    memcpy(out,q,end);
+    out[2]=(uint8_t)(0x84|(q[2]&1));out[3]=3;
+    out[10]=out[11]=0;
+    if (!c || bad) return end;
+    struct xp_list l;
+    uint8_t raw[XP_MAX];
+    if (!xp_load(&l,raw,c)) return end;
+    unsigned typ=q[end-3];
+    for (unsigned i=0;i<l.count;i++) {
+        struct xp_node *v=l.node+i;
+        if (strcmp(v->name,name)) continue;
+        out[3]=0;
+        if (typ!=1 && typ!=28) break;
+        static const uint8_t mapped[12]={0,0,0,0,0,0,0,0,0,0,255,255}, zero[16];
+        const uint8_t *val=typ==1?(uint8_t *)&v->addr:v->ipv6;
+        unsigned n=typ==1?4:16;
+        uint64_t now=(uint64_t)time(NULL);
+        if (now>=l.end) break;
+        uint8_t ttl=(uint8_t)(l.end-now>60?60:l.end-now);
+        for (unsigned j=0;j<2;j++) {
+            const uint8_t *ip=val;
+            if (j) {
+                if ((typ==1)!=(!memcmp(v->tunnel,mapped,12))) continue;
+                ip=v->tunnel+(16-n);
+                if (!memcmp(ip,val,n)) continue;
+            }
+            if (!memcmp(ip,zero,n)) continue;
+            uint8_t rr[]={192,12,0,(uint8_t)typ,0,1,0,0,0,ttl,0,(uint8_t)n};
+            memcpy(out+end,rr,sizeof rr);end+=sizeof rr;
+            memcpy(out+end,ip,n);end+=n;out[7]++;
+        }
+        break;
+    }
+    return end;
+}
+
 int xs_dns_serve(struct xs_session *s, int port) {
+    return xs_dns_zone(s,port,NULL);
+}
+int xs_dns_zone(struct xs_session *s, int port,const struct xs_conf *c) {
     if (s->channel.mask != XS_DNS || s->channel.mode) return -1;
     int fd = loop_socket(port, 0);
-    if (fd < 0) return -1;
+    if (fd<0 && !c) return -1;
     int count = 0;
     while (count < 256) {
         uint8_t op, *q, buf[4097];
         size_t n;
         uint32_t id;
-        if (read_frame(s, &op, &id, &q, &n) || op != 1 || !dns_question(q, n) ||
-            send(fd, q, n, 0) != (ssize_t)n) break;
+        if (read_frame(s,&op,&id,&q,&n) || op!=1 || !dns_question(q,n)) break;
+        size_t local=zone(c,q,dns_question(q,n),buf);
+        if (local) {
+            if (emit(s,2,id,buf,local)) break;
+            count++;
+            continue;
+        }
+        if (fd<0 || send(fd,q,n,0)!=(ssize_t)n) break;
         struct pollfd f = { .fd = fd, .events = POLLIN };
         if (poll(&f, 1, 2000) <= 0) break;
         ssize_t k = recv(fd, buf, sizeof(buf), 0);

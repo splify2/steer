@@ -70,8 +70,13 @@ static int burst(struct xs_session *s, int write_data) {
             expect(s,XP_BURST,i,sizeof(block)))) return -1;
     return 0;
 }
-static int request(struct xs_session *s, const uint8_t key[32]) {
-    return send_op(s,XP_RELAY,0,key,32) || expect(s,XP_READY,0,0) ? -1 : 0;
+static int request(struct xs_session *s, const uint8_t key[32],const char *name) {
+    uint8_t msg[32+253];
+    size_t n=strlen(name);
+    if (n>253) return -1;
+    memcpy(msg,key,32);
+    memcpy(msg+32,name,n);
+    return send_op(s,XP_RELAY,0,msg,32+n) || expect(s,XP_READY,0,0) ? -1 : 0;
 }
 
 static int connect_path(const struct xp_dial *d, const struct xp_path *p) {
@@ -116,8 +121,21 @@ int xp_dial(const struct xp_dial *d, const struct xp_path *p) {
     if (cfg && s) {
         *cfg=*d->conf;
         memcpy(cfg->peer[0].pub,p->key,32);
-        if (!xs_session_start(s,fd,cfg,d->sec,0,XS_LINK,XS_TEST_PATH)) {
-            rc=request(s,d->conf->peer[0].pub);
+        struct xp_list l;
+        uint8_t raw[XP_MAX];
+        int ok=!*cfg->trust.expected;
+        if (xp_load(&l,raw,cfg)) {
+            for (unsigned j=0;j<l.count;j++) {
+                const struct xp_node *v=l.node+j;
+                if (memcmp(v->key,p->key,32) || v->addr.s_addr!=p->addr.s_addr || v->port!=p->port) continue;
+                memcpy(cfg->trust.expected,v->name,sizeof v->name);
+                cfg->trust.names_until=l.end;
+                ok=1;
+                break;
+            }
+        }
+        if (ok && !xs_session_start(s,fd,cfg,d->sec,0,XS_LINK,XS_TEST_PATH)) {
+            rc=request(s,d->conf->peer[0].pub,d->conf->trust.expected);
             xs_session_stop(s);
         }
     }
@@ -219,7 +237,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
     if ((!mesh && s->channel.mode!=XS_TEST_PATH) || take_op(s,&op,0,&b,&n) || !admit(s->key)) return -1;
     if (mesh || op==XP_RELAY) {
         if (!xp_load(&l,list,c) || xc_x25519_public(sec->priv,me) || !lookup(&l,me) ||
-            (mesh && (!lookup(&l,s->key) || !memcmp(me,s->key,32)))) return -1;
+            (mesh && (!lookup(&l,s->key) || strcmp(lookup(&l,s->key)->name,s->channel.peer.name) || !memcmp(me,s->key,32)))) return -1;
     }
     if (op==XP_PROBE) {
         struct xp_report remote, local={.cap={.cpu=xp_cpu(s->tx.aead),.limit=c->link_kbps}};
@@ -229,10 +247,10 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         return send_op(s,XP_REPLY,0,msg,sizeof(msg)) || burst(s,0) || send_op(s,XP_DONE,0,NULL,0) ||
             burst(s,1) || expect(s,4,0,0) ? -1 : 0;
     }
-    if (nested || op!=XP_RELAY || n!=32 || !(s->channel.peer.rights&XS_TUN) ||
+    if (nested || op!=XP_RELAY || n<32 || !(s->channel.peer.rights&XS_TUN) ||
         (!xs_leaf(&c->trust) || !(xs_leaf(&c->trust)[7]&XS_TUN))) return -1;
     const struct xp_node *to=lookup(&l,b);
-    if (!to) return -1;
+    if (!to || n!=32+strlen(to->name) || memcmp(b+32,to->name,n-32)) return -1;
     if (l.end<s->channel.until) s->channel.until=l.end;
     if (mesh) return !memcmp(me,b,32) && !send_op(s,XP_READY,0,NULL,0) ? 1 : -1;
     if (!memcmp(me,b,32)) return -1;
@@ -246,8 +264,10 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
     if (cfg && out) {
         *cfg=*c;
         memcpy(cfg->peer[0].pub,to->key,32);
+        memcpy(cfg->trust.expected,to->name,sizeof to->name);
+        cfg->trust.names_until=l.end;
         if (!xs_session_start(out,fd,cfg,sec,0,XS_LINK,XS_MESH)) {
-            if (!request(out,to->key) && !send_op(s,XP_READY,0,NULL,0)) {
+            if (!request(out,to->key,to->name) && !send_op(s,XP_READY,0,NULL,0)) {
                 if (out->channel.until<s->channel.until) s->channel.until=out->channel.until;
                 forward(s->stream.fd,fd,s->channel.until);
                 rc=0;
@@ -286,5 +306,11 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     xp_encode(msg,&r);
     struct xp_list l;
     size_t n=id%15==1?xp_load(&l,msg+XP_SIZE,c):0;
-    if (xs_session_send(s,XP_REPLY,id,msg,n+XP_SIZE)) s->stream.dead=1;
+    n+=XP_SIZE;
+    size_t off=0;
+    while (n-off>8000) {
+        if (send_op(s,14,id,msg+off,8000)) { s->stream.dead=1;return; }
+        off+=8000;
+    }
+    if (xs_session_send(s,XP_REPLY,id,msg+off,n-off)) s->stream.dead=1;
 }
