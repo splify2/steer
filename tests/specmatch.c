@@ -91,7 +91,7 @@ static void reset_globals(void) {
  * сообщение die(). При провале конкретный текст, если он нужен для разбора, видно на
  * снимке apply --dry-run (tests/snapshot.sh). Код 2 — то же число, каким точка входа отвечает
  * на -1 от load_spec (err_die), а 0 — успешный разбор. */
-static int load_from_str(const char *spec) {
+static int load_bytes(const char *spec, size_t n) {
     reset_globals();
     /* Относительное имя во временной директории ОС: работает и на Linux (/tmp), и в
      * любой другой среде сборки. PID гарантирует уникальность, unlink — очистку.
@@ -101,13 +101,15 @@ static int load_from_str(const char *spec) {
     if (!td) td = "/tmp";
     snprintf(tmp, sizeof(tmp), "%s/specmatch.%d.json", td, (int)getpid());
     FILE *f = fopen(tmp, "w");
-    if (f) { fputs(spec, f); fclose(f); }
+    if (f) { if (fwrite(spec, 1, n, f) != n) exit(2); fclose(f); }
 
     struct err e = {0};
     int rc = load_spec(tmp, &g_spec, &e) < 0 ? 2 : 0;
     unlink(tmp);
     return rc;
 }
+
+static int load_from_str(const char *spec) { return load_bytes(spec, strlen(spec)); }
 
 /* Удобные конструкторы спек: from_default вынесен в обёртку, чтобы каждый тест-случай
  * оставался читаемым и описывал только то, что проверяет.
@@ -143,6 +145,8 @@ int main(void) {
     check("allow_all=10 — не согласие", 2, load_from_str(V1_ALL("1", "10")));
     check("allow_all=truex — не согласие", 2, load_from_str(V1_ALL("true", "truex")));
     check("согласие jshn с пробелами", 0, load_from_str(V1_ALL("1 ", " 1\t\n")));
+    const char nul[] = V1_ALL("1", "1") "\0{\"schema\":1}";
+    check("нулевой байт скрывает хвост спеки v1", 2, load_bytes(nul, sizeof(nul) - 1));
 #undef V1_ALL
     {
         /* Минимальная валидная спека: один прямой выход, один доменный канал.

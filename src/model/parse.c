@@ -862,6 +862,7 @@ static int load_text(char *buf, size_t n, const char *path, struct spec *s, stru
             return err_setc(e, "spec.both_formats", "в спеке и version, и schema — это два формата (version: 2 — спека v2, "
                            "schema — v1); оставьте одно", NULL);
         if (!ver) {
+            if (memchr(buf, 0, n)) return err_setc(e, "spec.v1_error", "%s", "нулевой байт в тексте спеки v1");
             int rc = spec_parse_v1(buf, s, e);
             if (rc == 0 || sch || !strstr(buf, "version")) return rc;
             int lf = s->load_flags, pr = s->prepared;
