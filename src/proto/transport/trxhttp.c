@@ -907,10 +907,6 @@ static size_t xhttp_aux_pending(const struct transport *t) {
     return tr_link_pending(&x->up.link);
 }
 
-/* Одним вызовом принимает любую запись только packet-up: режет её на POST сам. У stream-up и
- * stream-one запись — это DATA в одном потоке с окном, и стек собирает для них не больше записи TLS.
- * Vision (flow) сюда не доходит: узел xhttp с flow отсеивается при разборе ссылки, а у дайлера
- * VLESS узел с flow большой записи не получает в любом случае (vl_up_max). */
 /* Основная связь отдана циклу (transport_live): вторая — тоже, и поднятая позже — тоже. */
 static void xhttp_live(struct transport *t) {
     t->xh.live = 1;
@@ -919,8 +915,6 @@ static void xhttp_live(struct transport *t) {
     if (t->xh.req.mode != XH_STREAM_ONE && t->xh.up.link.fd >= 0)
         tr_link_live(&t->xh.up.link);
 }
-
-static int xhttp_big_write(const struct transport *t) { return t->xh.req.mode == XH_PACKET_UP; }
 
 const struct transport_ops tr_xhttp = {
     .name = "xhttp", .alpn = "h2", .zc = 0,

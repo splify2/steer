@@ -313,6 +313,13 @@ def packet_rotate():
         post(lab.accept(), 1, path + "/2", b"a")
 
 
+def gather():
+    for mode in ("stream-one", "stream-up", "packet-up"):
+        with Lab(mode) as lab:
+            lab.cmd("o 0")
+            lab.cmd("b 0", int(mode == "packet-up"))
+
+
 def packet_gap():
     with Lab("packet-up", interval=1) as lab:
         lab.cmd("o 0")
@@ -461,6 +468,7 @@ tests = {"настройки параллельных установщиков":
          "hKeepAlivePeriod и hMaxReusableSecs": age, "downloadSettings": split,
          "повторное открытие без буферов TLS": low_memory,
          "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
+         "крупные записи packet-up": gather,
          "поздний ответ на POST после GOAWAY": packet_gap,
          "возврат на связь GET": packet_return,
          "конец записи при нулевом окне": finish_full_window,

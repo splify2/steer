@@ -699,7 +699,8 @@ static int mux_lab(int port) {
             if (len > sizeof payload) return 2;
             memset(payload, 'a' + i, len);
             rc = transport_write(t, payload, len);
-        } else if (op == 'f') rc = transport_shutdown_write(t);
+        } else if (op == 'b') rc = transport_big_write(t);
+        else if (op == 'f') rc = transport_shutdown_write(t);
         else if (op == 'r' || op == 'e') {
             unsigned char payload[H2_MIN_READ_CAP];
             do {

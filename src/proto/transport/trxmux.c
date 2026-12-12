@@ -820,5 +820,5 @@ static int xm_write(struct transport *t, const unsigned char *buf, size_t n) {
 
 const struct transport_ops tr_xmux = {
     .name = "xhttp", .alpn = "h2", .open = xm_open, .close = xm_close,
-    .read = xm_read, .write = xm_write
+    .read = xm_read, .write = xm_write, .big_write = xhttp_big_write
 };
