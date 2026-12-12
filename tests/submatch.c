@@ -1675,6 +1675,16 @@ int main(void) {
         }
         n = vless_parse_sub("vless://u@h:443?pbk=key&alpn=h2&security=reality", nodes, 4, &st);
         check("Reality: список ALPN не меняет ключ", "key", n ? nodes[0].pbk : "");
+        const char *xudp[] = {
+            "vless://u@h:443?packetEncoding=xudp",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443,\"packetEncoding\":\"xudp\"}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,\"packet_encoding\":\"xudp\"}]}",
+            "proxies:\n  - {server: h, port: 443, uuid: u, type: vless, packet-encoding: xudp}\n"
+        };
+        for (size_t i = 0; i < sizeof xudp / sizeof *xudp; i++) {
+            n = vless_parse_sub(xudp[i], nodes, 4, &st);
+            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp && !nodes[0].flow[0]);
+        }
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

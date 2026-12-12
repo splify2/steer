@@ -55,6 +55,7 @@ static int node_usable(struct vless_node *n);
  * (sl_link_param). */
 static int vless_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET(n, flow, v, vlen);
+    else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) n->xudp = vlen == 4 && !memcmp(v, "xudp", 4);
     else if (klen == 10 && !strncmp(k, "encryption", 10)) {
         char *d = sl_param_dup(v, vlen);
         if (d) { set_encryption(n, d); free(d); } else n->encryption = SUB_BAD_ENC;
@@ -90,9 +91,8 @@ int vless_parse_url(const char *url, struct vless_node *n) {
 static int node_usable(struct vless_node *n) {
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
 
-    /* flow=xtls-rprx-vision-udp443 — тот же Vision, но с разрешением UDP/443 в потоке (Xray-core). У нас
-     * UDP идёт отдельной командой и без flow, поэтому разрешение ничего не меняет, а имя приводится к
-     * обычному: в запросе VLESS Xray тоже отправляет flow без суффикса. */
+    /* В запросе Xray снимает суффикс -udp443. Для обоих вариантов Vision
+     * UDP идёт через XUDP, решение о пропуске UDP/443 остаётся у маршрутизатора. */
     if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) snprintf(n->flow, sizeof(n->flow), "xtls-rprx-vision");
 
     if (n->encryption == SUB_BAD_ENC) {
@@ -445,6 +445,13 @@ static void json_encryption(struct sj *j, struct vless_node *n) {
 static long sj_num(struct sj *j);
 static uint16_t port_of_num(long v);
 
+static void json_packet_encoding(struct sj *j, struct vless_node *n) {
+    char enc[16];
+    sj_ws(j);
+    if (*j->p != '"') { sj_skip(j); return; }
+    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp");
+}
+
 static void xray_settings(struct sj *j, struct vless_node *n) {
     int first = 1;
     char k[64];
@@ -454,6 +461,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
         if (!strcmp(k, "address")) { sj_str(j, n->host, sizeof(n->host)); continue; }
         if (!strcmp(k, "id")) { sj_str(j, n->uuid, sizeof(n->uuid)); continue; }
         if (!strcmp(k, "flow")) { sj_str(j, n->flow, sizeof(n->flow)); continue; }
+        if (!strcmp(k, "packetEncoding")) { json_packet_encoding(j, n); continue; }
         if (!strcmp(k, "encryption")) { json_encryption(j, n); continue; }
         if (!strcmp(k, "port")) {
             n->port = port_of_num(sj_num(j));
@@ -480,6 +488,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
                         while (sj_obj_key(j, &fu2, k3, sizeof(k3)) == 0) {
                             if (!strcmp(k3, "id")) sj_str(j, n->uuid, sizeof(n->uuid));
                             else if (!strcmp(k3, "flow")) sj_str(j, n->flow, sizeof(n->flow));
+                            else if (!strcmp(k3, "packetEncoding")) json_packet_encoding(j, n);
                             else if (!strcmp(k3, "encryption")) json_encryption(j, n);
                             else sj_skip(j);
                         }
@@ -707,6 +716,7 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, si
         else if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
         else if (!strcmp(k, "uuid")) sj_str(j, n->uuid, sizeof n->uuid);
         else if (!strcmp(k, "flow")) sj_str(j, n->flow, sizeof n->flow);
+        else if (!strcmp(k, "packet_encoding")) json_packet_encoding(j, n);
         else if (!strcmp(k, "tls")) sb_tls(j, n, &tls_on, &reality);
         else if (!strcmp(k, "transport")) sb_transport(j, n, &w, &u);
         else sj_skip(j);
@@ -1153,6 +1163,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "server"))) SL_SET(n, host, v, strlen(v));
     if ((v = yf_get(f, "port"))) n->port = sl_port_of(v);
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
+    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp");
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
     if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);

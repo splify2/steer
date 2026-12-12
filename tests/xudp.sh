@@ -33,7 +33,7 @@ cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; rm -rf "$W";
 trap cleanup EXIT INT TERM
 
 BASE=$((21000 + $$ % 20000))
-BAD=$((BASE + 5)); ECHO=$((BASE + 1)); XP_VIS=$((BASE + 2)); XP_PLAIN=$((BASE + 3)); SB_VIS=$((BASE + 4))
+BAD=$((BASE + 5)); ECHO=$((BASE + 1)); XP_VIS=$((BASE + 2)); XP_PLAIN=$((BASE + 3)); SB_VIS=$((BASE + 4)); SB_PLAIN=$((BASE + 6))
 U=00000000-0000-0000-0000-000000000001
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$W/k.pem" -out "$W/c.pem" \
@@ -73,7 +73,10 @@ fi
 if [ $HAVE_S = 1 ]; then
 	cat > "$W/s.json" <<EOF
 {"log": {"level": "warn"},
- "inbounds": [{"type": "vless", "tag": "in", "listen": "127.0.0.1", "listen_port": $SB_VIS,
+ "inbounds": [{"type": "vless", "tag": "plain", "listen": "127.0.0.1", "listen_port": $SB_PLAIN,
+   "users": [{"uuid": "$U"}],
+   "tls": {"enabled": true, "server_name": "test.example", "certificate_path": "$W/c.pem", "key_path": "$W/k.pem"}},
+   {"type": "vless", "tag": "in", "listen": "127.0.0.1", "listen_port": $SB_VIS,
    "users": [{"uuid": "$U", "flow": "xtls-rprx-vision"}],
    "tls": {"enabled": true, "server_name": "test.example", "certificate_path": "$W/c.pem", "key_path": "$W/k.pem"}}],
  "outbounds": [{"type": "direct", "tag": "d"}]}
@@ -88,7 +91,7 @@ export XUDP_CHECK_ECHO=1
 FAILS=0
 run() { # название порт flow
 	name=$1; port=$2; flow=$3
-	url="vless://$U@localhost:$port?type=tcp&security=tls&sni=test.example&pcs=$PCS${flow:+&flow=$flow}"
+	url="vless://$U@localhost:$port?type=tcp&security=tls&sni=test.example&pcs=$PCS${flow:+&flow=$flow}${4:-}"
 	for mode in single burst; do
 		if [ $mode = burst ]; then export BURST=1; else unset BURST || true; fi
 		if out=$(timeout 40 "$PROBE" "$url" 127.0.0.1 "$ECHO" 5 2>&1); then
@@ -107,5 +110,8 @@ run() { # название порт flow
 [ $HAVE_X = 1 ] && run "Xray, vision: Mux и XUDP" $XP_VIS xtls-rprx-vision
 [ $HAVE_X = 1 ] && run "Xray, без flow: команда 2" $XP_PLAIN ""
 [ $HAVE_S = 1 ] && run "sing-box, vision: Mux и XUDP" $SB_VIS xtls-rprx-vision
+
+[ $HAVE_X = 1 ] && run "Xray, XUDP без Vision" $XP_PLAIN "" "&packetEncoding=xudp"
+[ $HAVE_S = 1 ] && run "sing-box, XUDP без Vision" $SB_PLAIN "" "&packetEncoding=xudp"
 
 [ $FAILS = 0 ] && echo "xudp: все проверки прошли" || { echo "xudp: провалов: $FAILS"; exit 1; }

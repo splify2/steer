@@ -74,6 +74,7 @@ struct vless_node {
      * (GetNormalizedXPaddingBytes). */
     uint16_t pad_from, pad_to;
     uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t xudp;              /* явный запрос XUDP без Vision */
     /* xhttp packet-up: сколько самое большее несёт тело POST (scMaxEachPostBytes у Xray: число или
      * диапазон, клиент выбирает одно значение на соединение). Больше сервер отвечает 413.
      * post_to == 0 — не объявлено: умолчание Xray 1000000, больше любого нашего куска. */
