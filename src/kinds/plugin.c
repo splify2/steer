@@ -40,6 +40,7 @@
 #include "plugutil.h"
 #include "module.h"
 #include "ynode.h"
+#include "utf8text.h"
 #include "offkinds.h"
 #include "ir.h"
 #include "marks.h"
@@ -446,7 +447,9 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
         k->schema_doc = ydoc_parse_buf(txt, n, path, &e);
         free(txt);
         if (!k->schema_doc) {
-            snprintf(why, wn, "вид %s: %s", name, e.msg);
+            int off = snprintf(why, wn, "вид %s: ", name);
+            if (off >= 0 && (size_t)off < wn)
+                utf8_text_copy(why + off, wn - (size_t)off, e.msg);
             kind_free(k);
             return NULL;
         }

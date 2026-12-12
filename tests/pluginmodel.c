@@ -310,6 +310,25 @@ static void t_schema(void) {
         if (plugin_reload(NULL)) exit(2);
         check(bad[i], 1, !plugin_kind_find("schkind"));
     }
+    /* Длинный повторный ключ попадает в причину отключения. Сдвиг начала
+     * на байт даёт обе границы двухбайтовой буквы в конце буфера. */
+    char key[401], schema[850], manifest[300];
+    for (int i = 0; i < 200; i++) memcpy(key + i * 2, "я", 2);
+    key[400] = 0;
+    snprintf(schema, sizeof(schema), "{\"%s\":1,\"%s\":2}", key, key);
+    put("sch/schema.json", schema);
+    for (int n = 100; n <= 101; n++) {
+        snprintf(manifest, sizeof(manifest),
+                 "{\"id\":\"sch\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+                 "\"steer\":{\"kinds\":[{\"name\":\"k%0*d\",\"keys\":\"schema.json\"}]}}", n, 1);
+        put("sch/plugin.json", manifest);
+        if (plugin_reload(NULL)) exit(2);
+        const struct plugin *pl = plugin_find("sch");
+        const char *why = pl && pl->why ? pl->why : "";
+        size_t len = strlen(why);
+        check("причина отказа схемы заканчивается целой буквой", 1,
+              len >= 510 && !strcmp(why + len - 2, "я"));
+    }
 }
 
 static int fail_alloc_save;
