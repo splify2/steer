@@ -161,6 +161,19 @@ EOF
 check "свои списки + набор: адреса своего списка без сужения накрывают подсеть набора" yes \
     "$(has "$(cat "$tmp/mx_own.nft")" '192.0.2.0/24 . 17 . 19000-20000, 198.51.100.0/24 . 0-255 . 0-65535, 203.0.113.0/25 . 17 . 50000-65535')"
 
+printf '203.0.113.200\n2001:db8::8\n' > "$tmp/second.pfx"
+run missing env <<EOF
+{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
+  "channels": [
+    { "name": "first", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/absent" }, "out": "vpn" },
+    { "name": "second", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/second.pfx",
+                                    "proto": "udp" }, "out": "vpn" } ] }
+EOF
+for addr in 203.0.113.200 2001:db8::8; do
+    check "список перед $addr исчез — осталось сужение своего списка" yes \
+        "$(has "$(cat "$tmp/missing.nft")" "$addr . 17 . 0-65535")"
+done
+
 # discord.srs — тот же случай на настоящем файле издателя.
 run dc env STEER_NFT_CONCAT=1 <<EOF
 { "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,

@@ -535,14 +535,21 @@ int check_address_lists(struct groups *gr, struct err *e) {
          * важна — про пропажу надо сказать. Причина почти всегда одна: обновление образа
          * сохранило спеку (она в keep.d) и не сохранило каталог списков — он там не
          * объявлен намеренно, это решение владельца (splicicd#6). */
-        for (size_t k = 0; k < g->files_n; ) {
+        size_t kept = 0;
+        for (size_t k = 0; k < g->files_n; k++) {
             FILE *probe = fopen(g->files[k], "r");
-            if (probe) { fclose(probe); k++; continue; }
+            if (probe) {
+                fclose(probe);
+                /* Сужение принадлежит файлу и перемещается вместе с ним. */
+                g->files[kept] = g->files[k];
+                if (g->composite) g->files_l4[kept] = g->files_l4[k];
+                kept++;
+                continue;
+            }
             fprintf(stderr, LOG_W "%s: список канала не читается (%s) — его адреса в набор "
                             "не попадут\n", g->files[k], strerror(errno));
-            for (size_t m = k + 1; m < g->files_n; m++) g->files[m - 1] = g->files[m];
-            g->files_n--;
         }
+        g->files_n = kept;
         if (!g->files_n && !g->srs_n && !g->domains && !g->all) {
             /* Ни одного читаемого адресного списка, доменов нет. Канал остаётся пустым —
              * почему именно так, сказано у поля `emptied`. */
