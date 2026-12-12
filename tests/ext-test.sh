@@ -208,6 +208,23 @@ $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
 "$BUILD/spokematch"
 
+# xsbench обязан завершаться с ошибкой, если какого-либо результата нет.
+echo "ext-test: проверяю запуск потоков и ошибки замера xsbench..."
+$CC -O1 -g $STEER_INC $ASAN -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -Wl,--wrap=pthread_create,--wrap=pthread_setaffinity_np,--wrap=pthread_join,--wrap=xs_rec_build,--wrap=sc_aead_seal \
+    -o "$BUILD/xsbench-check" tests/xsbench.c tests/xsbenchfault.c src/proto/xsteer/xswire.c \
+    src/proto/tls/reality.c src/proto/tls/certverify.c $CRYPTO -lpthread
+for mode in normal early create join packet cipher; do
+    case "$mode" in create|join|packet|cipher) want=2 ;; *) want=0 ;; esac
+    rc=0
+    err=$(XS_BENCH_TEST=$mode "$BUILD/xsbench-check" 1200 0.001 2 2>&1 >/dev/null) || rc=$?
+    if [ "$rc" -ne "$want" ]; then
+        echo "xsbench: $mode, ждали код $want, получили $rc" >&2
+        echo "$err" >&2
+        exit 1
+    fi
+done
+
 # vlessmatch — ветви отказа vless_connect, под тем же AddressSanitizer.
 #
 # ASAN здесь уже определён пробой выше: второй экземпляр этой пробы разошёлся бы с первым. Если

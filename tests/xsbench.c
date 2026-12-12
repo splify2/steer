@@ -72,14 +72,19 @@ static void keys_init(struct tls13_keys *k, enum tls13_aead aead) {
     if (tls13_keys_setup(k) != 0) { puts("не развернулся ключ"); exit(2); }
 }
 
+static void packet_failed(void) {
+    fprintf(stderr, "xsbench: ошибка обработки пакета, замер прерван\n");
+    exit(2);
+}
+
 /* Один пакет ровно так, как его собирает цикл пересылки: шифрование на месте, заголовки
  * ПЕРЕД нагрузкой в том же буфере, сумма по готовому сегменту. */
-static inline int one_packet(struct tls13_keys *k, uint8_t *row, size_t plen,
+static inline void one_packet(struct tls13_keys *k, uint8_t *row, size_t plen,
                             uint32_t rel, uint32_t saddr, uint32_t daddr) {
     uint8_t *pt = row + XS_HDR_ROOM;
     uint8_t *rec = pt - XS_REC_HDR;
-    if (xs_rec_build(rec, plen + XS_TAG) != 0) return -1;
-    if (tls13_aead_seal(k, rel, rec, XS_REC_HDR, pt, plen, pt + plen) != 0) return -1;
+    if (xs_rec_build(rec, plen + XS_TAG) != 0) packet_failed();
+    if (tls13_aead_seal(k, rel, rec, XS_REC_HDR, pt, plen, pt + plen) != 0) packet_failed();
     struct tcp_hdr *t = (struct tcp_hdr *)(rec - sizeof(struct tcp_hdr));
     memset(t, 0, sizeof(*t));
     t->sport = htons(41234);
@@ -91,7 +96,6 @@ static inline int one_packet(struct tls13_keys *k, uint8_t *row, size_t plen,
     t->win = htons(OBFS_WIN);
     size_t seglen = sizeof(*t) + XS_REC_HDR + plen + XS_TAG;
     t->sum = htons(obfs_tcp_csum(saddr, daddr, t, seglen));
-    return 0;
 }
 
 /* ---- многопоточный прогон ---------------------------------------------------
@@ -114,10 +118,9 @@ static void *worker_main(void *arg) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(w->cpu, &set);
-    pthread_setaffinity_np(w->th, sizeof(set), &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 
-    uint8_t *row = aligned_alloc(64, XS_ROW);
-    if (!row) return NULL;
+    _Alignas(64) uint8_t row[XS_ROW];
     for (size_t i = 0; i < XS_ROW; i++) row[i] = (uint8_t)i;
     struct tls13_keys k;
     keys_init(&k, TLS13_AEAD_CHACHA);
@@ -139,22 +142,30 @@ static void *worker_main(void *arg) {
     w->pkts = pkts;
     w->secs = t1 - t0;
     tls13_keys_free(&k);
-    free(row);
     return NULL;
 }
 
 static double run_threads(int n, size_t plen, double budget) {
     struct worker w[64];
     memset(w, 0, sizeof(w));
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     for (int i = 0; i < n; i++) {
         w[i].plen = plen;
         w[i].budget = budget;
-        w[i].cpu = i % (int)sysconf(_SC_NPROCESSORS_ONLN);
-        pthread_create(&w[i].th, NULL, worker_main, &w[i]);
+        w[i].cpu = cpus > 0 ? (int)(i % cpus) : 0;
+        int rc = pthread_create(&w[i].th, NULL, worker_main, &w[i]);
+        if (rc) {
+            fprintf(stderr, "xsbench: поток %d не создался (%s)\n", i, strerror(rc));
+            exit(2);
+        }
     }
     double total = 0;
     for (int i = 0; i < n; i++) {
-        pthread_join(w[i].th, NULL);
+        int rc = pthread_join(w[i].th, NULL);
+        if (rc) {
+            fprintf(stderr, "xsbench: не дождался потока %d (%s)\n", i, strerror(rc));
+            exit(2);
+        }
         if (w[i].secs > 0) total += (double)w[i].pkts * (double)plen / w[i].secs / 1e6;
     }
     return total;
@@ -214,8 +225,8 @@ int main(int argc, char **argv) {
         t0 = now_s();
         do {
             for (int i = 0; i < 1000; i++) {
-                tls13_aead_seal(&k, rel, row, XS_REC_HDR, row + XS_HDR_ROOM, plen,
-                                row + XS_HDR_ROOM + plen);
+                if (tls13_aead_seal(&k, rel, row, XS_REC_HDR, row + XS_HDR_ROOM, plen,
+                                     row + XS_HDR_ROOM + plen)) packet_failed();
                 rel += (uint32_t)(plen + XS_REC_HDR + XS_TAG);
                 if (rel >= XS_REL_RETIRE) rel = 1;
             }
@@ -239,7 +250,6 @@ int main(int argc, char **argv) {
         report("только сумма TCP", t1 - t0, pkts, plen);
 
         /* Только расшифровка: путь вниз, он же самый частый при скачивании. */
-        keys_init(&k, CIPHERS[ci].aead);
         struct tls13_keys w;
         keys_init(&w, CIPHERS[ci].aead);
         pkts = 0;
@@ -248,9 +258,9 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 1000; i++) {
                 uint8_t *pt = row + XS_HDR_ROOM;
                 uint8_t *rec = pt - XS_REC_HDR;
-                xs_rec_build(rec, plen + XS_TAG);
-                tls13_aead_seal(&w, 1, rec, XS_REC_HDR, pt, plen, pt + plen);
-                tls13_aead_open(&k, 1, rec, XS_REC_HDR, pt, plen + XS_TAG);
+                if (xs_rec_build(rec, plen + XS_TAG) ||
+                    tls13_aead_seal(&w, 1, rec, XS_REC_HDR, pt, plen, pt + plen) ||
+                    tls13_aead_open(&k, 1, rec, XS_REC_HDR, pt, plen + XS_TAG)) packet_failed();
             }
             pkts += 1000;
             t1 = now_s();
