@@ -335,7 +335,7 @@ src/
               репозиторий splify2-extended-plugins, его исходник здесь (plugins/tgws)
   net1/       s2pnet.c и s2pnet.h (версия ABI и отпечаток раскладки библиотеки net1), s2pcheck.c (сверка
               в программе плагина при запуске)
-  tools/      aggregate.c (fit), srsread.c, hwid.c
+  tools/      aggregate.c (fit), srsread.c, output_file.c (запись результатов), hwid.c
   tunnel/     стек туннеля без протокола: tun.c (TUN: очереди, разгрузка, запись пакетов),
               rtx.c (кольцо недописанного клиенту), stack.c и stack.h (соединения TCP от слушателя и
               датаграммы UDP из TUN ↔ потоки к узлу, рабочие потоки, таблица соединений, пул
@@ -370,7 +370,7 @@ src/
 Куда файлы уходят в разделяемой раскладке (раздел 1, списки — `build/sources.mk`): модель, виды,
 платформа, `cli/cli.c`, `tools/hwid.c`, TLS, HTTP-клиент, подпись и распаковка плагинов, QUIC — в
 `libsteer.so`; `src/daemon`, `src/dnsd`, `src/compile`, `src/pluginmgr`, `tools/aggregate.c`,
-`tools/srsread.c`, `tls/urltls.c` — в `steerd`; `src/tunnel`, `src/proto/transport`, `sublink.c` и вторая
+`tools/srsread.c`, `tools/output_file.c`, `tls/urltls.c` — в `steerd`; `src/tunnel`, `src/proto/transport`, `sublink.c` и вторая
 копия TLS и QUIC — в `net1`; код протоколов (`proto/vless` с `tls/tlsprobe.c`, `proto/hysteria2`,
 `proto/proxy`, `proto/xsteer` без `xshub.c`, `proto/warp`, `proto/obfs`, `proto/tgws`) — в программы
 плагинов; `xshub.c` — только в хаб на VPS.
