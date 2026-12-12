@@ -31,7 +31,23 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <poll.h>
+#include <errno.h>
+static int turns, second_wait, rx_before_close, tun_events;
+static int model_poll(struct pollfd *fds, nfds_t n, int ms);
+
+#define poll model_poll
 #include "../src/proto/xsteer/xsclient.c"
+#undef poll
+
+static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
+    (void)n;
+    if (++turns == 1) { tun_events = fds[0].events; fds[1].revents = POLLIN; return 1; }
+    if (turns == 2) { second_wait = ms; return 0; }
+    rx_before_close = (int)g_sp[1].st->rx_off;
+    errno = EIO;
+    return -1;
+}
 #include "unit.h"
 
 /* Заглушка того, что живёт в src/lib/run.c: ни команд, ни устройств стенду не нужно. Заглушки
@@ -120,6 +136,39 @@ int main(void) {
             session_down(&s);
         }
         check("двадцать попыток: контекст не остался развёрнутым", 0, s.tx.ctx_ready);
+    }
+
+    /* Один вызов recv забрал всё, а бюджет цикла закончился за запись до конца. */
+    {
+        struct spoke *s = &g_sp[1];
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0) return 2;
+        s->conn_id = 1;
+        s->conf = &g_cf;
+        s->tun.fd = -1;
+        s->st = calloc(1, sizeof(*s->st));
+        if (!s->st || keys_up(&s->tx) || keys_up(&s->rx)) return 2;
+        xs_stream_init(s->st, pair[0]);
+        for (int i = 0; i <= XSC_BATCH * XS_BATCH_FRAMES_MAX; i++) {
+            uint8_t *h = s->st->rbuf + s->st->rn;
+            if (xs_rec_build(h, XS_TAG) ||
+                tls13_aead_seal(&s->tx, 1 + s->st->rn, h, XS_REC_HDR,
+                                h + XS_REC_HDR, 0, h + XS_REC_HDR)) return 2;
+            s->st->rn += XS_REC_HDR + XS_TAG;
+        }
+        int end = (int)s->st->rn + 1;
+        s->up = 1;
+        s->stream_rx = xs_now_ms();
+        s->st->wn = 1;
+        uint8_t rec[64] = {0};
+        check("поток: при занятой очереди проба ждёт", -2, stream_record(s, rec, 1));
+        check("поток: проба не зашифрована заранее", 0, rec[0]);
+        s->st->wn = 1;
+        stream_main(s);
+        check("поток: занятая очередь не будится по TUN", 0, tun_events & POLLIN);
+        check("поток: продолжение без ожидания", 0, second_wait);
+        check("поток: последняя запись без нового POLLIN", end, rx_before_close);
+        close(pair[1]);
     }
 
     return unit_done("spokematch");

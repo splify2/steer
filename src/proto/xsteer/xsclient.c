@@ -1271,6 +1271,8 @@ static int stream_handshake(struct spoke *s, const char *dev) {
  * отправить нужно как одно действие, иначе две записи уедут под одним nonce. То же неделимое
  * правило, что у xs_conn_rel_next в поддельном TCP. */
 static int stream_record(struct spoke *s, uint8_t *rec, size_t pn) {
+    /* Пока не ушёл хвост, смещение следующей записи занимать нельзя. */
+    if (xs_stream_busy(s->st)) return -2;
     uint64_t off = xs_stream_tx_next(s->st);
     if (xs_rec_build(rec, pn + XS_TAG) != 0) return -1;
     if (xs_epoch_seal(&s->ep_tx, &s->tx, off, rec, XS_REC_HDR, rec + XS_REC_HDR, pn,
@@ -1293,6 +1295,7 @@ static int stream_frame(struct spoke *s, const uint8_t *pt, size_t pn) {
 static void *stream_main(struct spoke *s) {
     const char *dev = s->dev;
     long long last_state = 0, last_probe = 0, last_tx = 0;
+    int resume_rx = 0;
     int keepalive_ms = s->conf->peer[0].keepalive * 1000;
 
     for (;;) {
@@ -1336,9 +1339,9 @@ static void *stream_main(struct spoke *s) {
          * не уехал, следующую запись отправлять нельзя (половина записи в потоке это не
          * потерянный пакет, а разъехавшийся поток). */
         int busy = xs_stream_busy(s->st);
-        struct pollfd fds[2] = { { s->tun.fd, POLLIN, 0 },
+        struct pollfd fds[2] = { { s->tun.fd, busy ? 0 : POLLIN, 0 },
                                  { s->st->fd, (short)(POLLIN | (busy ? POLLOUT : 0)), 0 } };
-        int n = poll(fds, 2, XSC_TICK_MS);
+        int n = poll(fds, 2, resume_rx ? 0 : XSC_TICK_MS);
         long long now = xs_now_ms();
         if (n < 0 && errno != EINTR) break;
         if (busy && xs_stream_flush(s->st) < 0) {
@@ -1401,7 +1404,8 @@ static void *stream_main(struct spoke *s) {
         }
 
         /* ---- обратно: поток → TUN ----------------------------------------------- */
-        if (s->up && n > 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (s->up && (resume_rx || (n > 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))))) {
+            resume_rx = 0;
             /* Записей за один круг — не больше предела, и это не микрооптимизация.
              *
              * Поток надёжен и при насыщенной загрузке приносит байты быстрее, чем мы успеваем
@@ -1449,6 +1453,9 @@ static void *stream_main(struct spoke *s) {
                  * одной записи. */
                 tun_gro_flush(&s->tun, &s->gro);
             }
+            /* recv мог уже вычитать сокет целиком. После исчерпания бюджета
+             * дадим ход TUN и продолжим без ожидания нового POLLIN. */
+            if (left_recs < 0 && s->up && s->st->rn > s->st->roff) resume_rx = 1;
         }
 
         if (!s->up) continue;
