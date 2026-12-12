@@ -33,15 +33,16 @@ static void alloc_path(char *buf, size_t n) {
     snprintf(buf, n, "%s/alloc.json", etc);
 }
 
-static int pal_nums(const struct ynode *l, uint32_t **dst, size_t *n, long lo) {
-    *dst = NULL;
-    *n = 0;
-    for (size_t i = 0; l && l->kind == YN_SEQ && i < l->len; i++) {
+static int pal_nums(const struct ynode *l, uint32_t **dst, size_t *n, long lo, long hi) {
+    if (!l) return 0;
+    if (l->kind != YN_SEQ) return -1;
+    if (!l->len) return 0;
+    *dst = malloc(l->len * sizeof(**dst));
+    if (!*dst) return -1;
+    /* Номер подставляется по индексу: пропуск испорченного сдвинул бы все последующие. */
+    for (size_t i = 0; i < l->len; i++) {
         long v;
-        if (ynode_long(ynode_at(l, i), &v) != 0 || v < lo || v > 65535) continue;
-        uint32_t *nd = realloc(*dst, (*n + 1) * sizeof(uint32_t));
-        if (!nd) return -1;
-        *dst = nd;
+        if (ynode_long(ynode_at(l, i), &v) != 0 || v < lo || v > hi) return -1;
         (*dst)[(*n)++] = (uint32_t)v;
     }
     return 0;
@@ -53,30 +54,32 @@ int pal_load(struct pal *a) {
     alloc_path(p, sizeof(p));
     size_t n;
     char *t = slurp(p, &n);
-    if (!t) return 0;
+    if (!t) return errno == ENOENT ? 0 : -1;
     struct err e;
     memset(&e, 0, sizeof(e));
     struct ydoc *d = ydoc_parse_buf(t, n, p, &e);
     free(t);
-    if (!d) return 0;
+    if (!d) return -1;
     const struct ynode *o = ynode_get(ydoc_root(d), "outputs");
-    for (size_t i = 0; o && o->kind == YN_MAP && i < ynode_len(o); i++) {
-        struct pal_ent *ne = realloc(a->e, (a->n + 1) * sizeof(*ne));
-        if (!ne) { ydoc_free(d); pal_free(a); return -1; }
-        a->e = ne;
-        struct pal_ent *en = &a->e[a->n];
-        memset(en, 0, sizeof(*en));
+    const struct ynode *schema = ynode_get(ydoc_root(d), "schema");
+    long version;
+    if (!o || o->kind != YN_MAP || (schema && (ynode_long(schema, &version) || version != 1))) {
+        ydoc_free(d);
+        return -1;
+    }
+    if (ynode_len(o) && !(a->e = calloc(ynode_len(o), sizeof(*a->e)))) { ydoc_free(d); return -1; }
+    for (size_t i = 0; i < ynode_len(o); i++) {
+        struct pal_ent *en = &a->e[a->n++];
         en->owner = strdup(ynode_key_at(o, i)->str);
         const struct ynode *v = ynode_val_at(o, i);
-        if (!en->owner || pal_nums(ynode_get(v, "ports"), &en->ports, &en->pn, 1) != 0 ||
-            pal_nums(ynode_get(v, "queues"), &en->queues, &en->qn, 1) != 0 ||
-            pal_nums(ynode_get(v, "mark_bits"), &en->bits, &en->bn, 0) != 0) {
+        if (!en->owner || v->kind != YN_MAP ||
+            pal_nums(ynode_get(v, "ports"), &en->ports, &en->pn, 1, 65535) != 0 ||
+            pal_nums(ynode_get(v, "queues"), &en->queues, &en->qn, 1, 65535) != 0 ||
+            pal_nums(ynode_get(v, "mark_bits"), &en->bits, &en->bn, 0, 31) != 0) {
             ydoc_free(d);
-            a->n++;
             pal_free(a);
             return -1;
         }
-        a->n++;
     }
     ydoc_free(d);
     return 0;
@@ -334,7 +337,7 @@ int plugin_alloc_out(struct spec *sp, const struct plugin_kind *pk, const char *
                      uint32_t **ports, size_t *pn, uint32_t **queues, size_t *qn, struct err *e) {
     if (plugin_alloc_lookup(sp, pk, out, ports, pn, queues, qn) == 0) return 0;
     struct pal a;
-    if (pal_load(&a) != 0) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
+    if (pal_load(&a) != 0) return err_set(e, "%s", "не прочитать выдачу ресурсов (alloc.json)");
     char owner[200];
     snprintf(owner, sizeof(owner), "%s/%s", pk->owner->id, out);
     int ch = 0;

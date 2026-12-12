@@ -1147,7 +1147,7 @@ static int spec_prepare_inner(const char *path, struct err *e) {
             }
         }
     }
-    if (pal_load(&p.al) != 0) { err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для подготовки"); goto done; }
+    if (pal_load(&p.al) != 0) { err_set(e, "%s", "не прочитать выдачу ресурсов (alloc.json)"); goto done; }
     for (size_t i = 0; i < plugin_n(); i++) {
         const struct plugin *pl = plugin_at(i);
         if (pl->enabled && (pl->res_ports || pl->res_queues || pl->res_marks) &&
@@ -1226,15 +1226,16 @@ static int spec_prepare_inner(const char *path, struct err *e) {
         char cdir[PATH_MAX], pdir[PATH_MAX + 16];
         cache_dir(cdir, sizeof(cdir));
         snprintf(pdir, sizeof(pdir), "%s/prepared", cdir);
+        /* Разбор подготовленной спеки берёт номера из alloc.json. Публикуем
+         * кэш лишь после записи выдачи: иначе повторная попытка пропустит её. */
+        if (p.al_changed && pal_save(&p.al) != 0) {
+            err_set(e, "%s", "не записать выдачу ресурсов (alloc.json)");
+            goto done;
+        }
         if (cache_mkdir(pdir) != 0 || pu_write_atomic(pp, text, strlen(text), 0600) != 0) {
             err_setf(e, "plugprep.write_failed", "не записать подготовленную спеку в %s: %s", pdir, strerror(errno));
             goto done;
         }
-        /* Выдача ресурсов — на диск ДО пробной загрузки: подготовленную спеку читает разбор ядра, и порты и
-         * очереди выхода вида плагина он берёт из alloc.json (plugin_alloc_lookup). Сохранённая после, она
-         * не находилась при первой подготовке — «ресурсы выхода не выданы — нужен reload», и reload падал
-         * тем же. Номера выданы насовсем (steer-api.md, 6), так что отказ пробы их не отнимает. */
-        if (p.al_changed) { pal_save(&p.al); p.al_changed = 0; }
         struct spec *trial = calloc(1, sizeof(*trial));
         struct err te;
         memset(&te, 0, sizeof(te));
@@ -1257,7 +1258,6 @@ static int spec_prepare_inner(const char *path, struct err *e) {
         if (!rep.oom && rep.p) pu_write_atomic(rp, rep.p, rep.n, 0600);
         free(rep.p);
         prune_old(pdir, key);
-        if (p.al_changed) pal_save(&p.al);
     }
     rc = 0;
 done:

@@ -23,6 +23,7 @@
 
 #include "spec.h"
 #include "plugin.h"
+#include "plugalloc.h"
 #include "unit.h"
 #include "memcap.h"
 #include "v2.h"
@@ -130,7 +131,7 @@ static void t_hook(void) {
  * к моменту освобождения арены. */
 void __real_ydoc_free(struct ydoc *);
 void __wrap_ydoc_free(struct ydoc *d) {
-    if (d && !strcmp(ydoc_name(d), "ответ expand")) {
+    if (d && ydoc_name(d) && !strcmp(ydoc_name(d), "ответ expand")) {
         const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
         if (outs && ynode_len(outs)) {
             char *key = (char *)ynode_key_at(outs, 0)->str;
@@ -162,6 +163,47 @@ static void t_expand_name(void) {
         check(codes[i], 1, rc == -1 && !strcmp(e.code, codes[i]) &&
               strstr(e.msg, i ? "outputs.dup:" : "outputs.bad name:"));
     }
+}
+
+static int fail_alloc_save;
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+    if (fail_alloc_save && strstr(to, "/alloc.json")) { errno = EIO; return -1; }
+    return __real_rename(from, to);
+}
+
+static void t_alloc(void) {
+    char path[512], alloc[512];
+    snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+    snprintf(alloc, sizeof(alloc), "%s/alloc.json", g_etc);
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.2.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"resources\":{\"queues\":1}}");
+    put("../hook.yaml", "version: 2\noutputs: {a: {kind: direct}}\n");
+    if (plugin_reload(NULL)) exit(2);
+    struct pal a;
+    struct err e = {0};
+    const char *bad[] = {
+        "{", "{\"outputs\":[]}", "{\"outputs\":{\"x\":{\"mark_bits\":[32]}}}",
+        "{\"outputs\":{\"x\":{\"queues\":[4400,\"bad\",4500]}}}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        put("../etc/alloc.json", bad[i]);
+        check("повреждённую выдачу нельзя считать пустой или сдвигать индексы", -1, pal_load(&a));
+        pal_free(&a);
+    }
+    if (unlink(alloc) || mkdir(alloc, 0700)) exit(2);
+    check("ошибка чтения alloc.json — отказ", -1, pal_load(&a));
+    pal_free(&a);
+    if (rmdir(alloc)) exit(2);
+    fail_alloc_save = 1;
+    int rc = spec_prepare(path, &e);
+    fail_alloc_save = 0;
+    check("отказ записи выдачи прерывает подготовку", 1, rc == -1 && strstr(e.msg, "alloc.json"));
+    check("повторная подготовка после ошибки записи", 0, spec_prepare(path, &e));
+    check("кэш не скрывает пропажу первой выдачи", 1, !pal_load(&a) && a.n == 1 &&
+          !strcmp(a.e[0].owner, "plugin:hook") && a.e[0].qn == 1 && a.e[0].queues[0] == 4300);
+    pal_free(&a);
 }
 
 static void compat_plugin(const char *id, const char *range) {
@@ -481,6 +523,7 @@ int main(void) {
     if (unlink(state)) return 2;
     t_hook();
     t_expand_name();
+    t_alloc();
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
     if (system(cmd) != 0) {}

@@ -4,6 +4,7 @@
 #ifndef STEER_PLUGUTIL_H
 #define STEER_PLUGUTIL_H
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,11 +75,13 @@ static inline char *slurp(const char *path, size_t *len) {
             cap *= 2;
         }
         size_t got = fread(buf + n, 1, cap - 1 - n, f);
+        if (ferror(f)) { free(buf); buf = NULL; errno = EIO; break; }
         if (!got) break;
         n += got;
     }
+    int saved = errno;
     fclose(f);
-    if (!buf) return NULL;
+    if (!buf) { errno = saved; return NULL; }
     buf[n] = '\0';
     if (len) *len = n;
     return buf;
@@ -101,7 +104,6 @@ static inline int vec_add(char ***v, size_t *n, const char *s) {
 
 
 /* ---- файлы ---- */
-#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
