@@ -280,6 +280,10 @@ static void test_auth_request(void) {
     CHECK(memmem(s, len, "hysteria-auth", 13) != NULL && memmem(s, len, "s3cret", 6) != NULL);
     CHECK(memmem(s, len, "12500000", 8) != NULL);
     CHECK(hy2_auth_request(b, 30, "s3cret", 1, 40) == 0);             /* не влезло */
+    uint8_t full[2560];
+    CHECK(hy2_auth_request(full,sizeof full,"pw",1,2047) > 2047);
+    CHECK(!hy2_auth_request(full,1024,"pw",1,2047));
+    CHECK(!hy2_auth_request(full,sizeof full,"pw",1,SIZE_MAX));
     uint8_t ctl[16];
     size_t cl = hy2_h3_control(ctl, sizeof ctl);
     hex_eq(ctl, cl, "000400", __LINE__);       /* тип 0 · SETTINGS · длина 0: ни одной настройки */
@@ -301,6 +305,7 @@ static void test_tcp(void) {
     CHECK(memmem(b, l, "[2001:db8::1]:80", 16) != NULL);            /* IPv6 в скобках */
 
     /* Ответ сервера: статус 0, сообщение «ok», набивка 5 байт, следом данные потока. */
+    CHECK(!hy2_tcp_request(b,sizeof b,"one",80,SIZE_MAX));
     uint8_t r[64] = { 0x00, 0x02, 'o', 'k', 0x05, 'x', 'x', 'x', 'x', 'x', 'D', 'A', 'T', 'A' };
     struct hy2_tcp_resp tr;
     CHECK(hy2_tcp_response(r, sizeof r, &tr) == 10 && tr.ok && !strcmp(tr.msg, "ok"));

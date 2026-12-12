@@ -53,7 +53,7 @@ struct wr {
     int over;
 };
 static void w_bytes(struct wr *w, const void *d, size_t n) {
-    if (w->over || w->n + n > w->cap) { w->over = 1; return; }
+    if (w->over || n > w->cap - w->n) { w->over = 1; return; }
     if (n) memcpy(w->p + w->n, d, n);
     w->n += n;
 }
@@ -67,14 +67,12 @@ static void w_vi(struct wr *w, uint64_t v) {
 static void w_pad(struct wr *w, size_t n) {
     /* Набивка — печатные знаки: сервер её не читает, а в отладочном журнале эталона видно, что это. */
     static const char al[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    uint8_t r[64];
-    while (n) {
-        size_t k = n < sizeof r ? n : sizeof r;
-        if (getrandom(r, k, 0) != (ssize_t)k) memset(r, 0x55, k);
-        for (size_t i = 0; i < k; i++) r[i] = (uint8_t)al[r[i] % (sizeof al - 1)];
-        w_bytes(w, r, k);
-        n -= k;
-    }
+    if (!n) return;
+    if (w->over || n > w->cap - w->n) { w->over = 1; return; }
+    uint8_t *r = w->p + w->n;
+    if (getrandom(r, n, 0) != (ssize_t)n) memset(r, 0x55, n);
+    for (size_t i = 0; i < n; i++) r[i] = (uint8_t)al[r[i] % (sizeof al - 1)];
+    w->n += n;
 }
 
 /* ---- управляющий поток HTTP/3 --------------------------------------------------------------- */
@@ -137,20 +135,18 @@ size_t hy2_auth_request(uint8_t *out, size_t cap, const char *auth, uint64_t rx_
     char rx[24];
     snprintf(rx, sizeof rx, "%llu", (unsigned long long)rx_bps);
     w_field(&s, "hysteria-cc-rx", rx);
-    /* Набивка: значение из pad знаков. Собирается отдельно — w_field берёт строку. */
-    {
-        char padv[256];
-        size_t k = pad < sizeof padv - 1 ? pad : sizeof padv - 1;
-        struct wr p = { (uint8_t *)padv, sizeof padv - 1, 0, 0 };
-        w_pad(&p, k);
-        padv[p.n] = '\0';
-        w_field(&s, "hysteria-padding", padv);
-    }
-    if (s.over) return 0;
+    /* Длина секции включает набивку. Её саму сразу пишем в выходной
+     * буфер, без временной строки и без обрезания на 255-м знаке. */
+    static const char name[] = "hysteria-padding";
+    w_qint(&s, 0x20, 3, sizeof name - 1);
+    w_bytes(&s, name, sizeof name - 1);
+    w_qint(&s, 0, 7, pad);
+    if (s.over || pad > cap || s.n > cap - pad) return 0;
     struct wr w = { out, cap, 0, 0 };
     w_u8(&w, 0x01);                         /* HEADERS */
-    w_vi(&w, s.n);
+    w_vi(&w, s.n + pad);
     w_bytes(&w, sec, s.n);
+    w_pad(&w, pad);
     return w.over ? 0 : w.n;
 }
 

@@ -21,6 +21,7 @@ static unsigned closures, ready;
 static int probe_fin, advance;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
+static size_t auth_len, tcp_len;
 static struct hy2_udp_msg last;
 static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 
@@ -77,7 +78,10 @@ int qc_stream_reset(struct qc *q, int64_t sid, uint64_t e) { (void)q; (void)sid;
 unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid) { (void)q; (void)sid; return 0; }
 size_t qc_stream_buffered(const struct qc *q, int64_t sid) { (void)q; (void)sid; return 0; }
 ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin) {
-    (void)q; (void)sid; (void)d; (void)fin; return (ssize_t)n;
+    (void)q; (void)d; (void)fin;
+    if (!sid) auth_len = n;
+    else if (sid == 4 && n > 10) tcp_len = n;
+    return (ssize_t)n;
 }
 void qc_stream_consumed(struct qc *q, int64_t sid, size_t n) { (void)q; (void)sid; (void)n; }
 size_t qc_datagram_max(const struct qc *q) { (void)q; return 1200; }
@@ -185,6 +189,10 @@ static void test_fast_open(void) {
         ready = 0;
         node.fast_open = i != 0;
         hy2c_connect(&f, 3);
+        if (!i) {
+            check("набивка авторизации от 256 байт", 1, auth_len >= 256+75);
+            check("набивка TCP от 64 байт", 1, tcp_len >= 64+16);
+        }
         check("готовность до ответа только с fastOpen", i != 0, ready);
         check("отправка до ответа", i ? SEND_OK : SEND_FATAL, hy2c_send(&f, ok, 1));
         if (i == 1) check("FIN до ответа", SEND_OK, hy2c_shutdown_write(&f));

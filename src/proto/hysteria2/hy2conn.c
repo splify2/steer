@@ -443,15 +443,16 @@ static int pin_matches(struct qc *q, const struct hy2_node *n) {
 
 static const char *auth_begin(struct qc *q, const struct hy2_node *n, int64_t *asid) {
     if (n->extra_n && !pin_matches(q,n)) return "сертификат сервера не совпал с pinSHA256";
-    uint8_t b[1400];
+    uint8_t b[2560];
     int64_t ctl;
     if (qc_stream_open_uni(q, &ctl) != 0) return "не открылся управляющий поток HTTP/3";
     size_t l = hy2_h3_control(b, sizeof b);
     if (!l || qc_stream_send(q, ctl, b, l, 0) != (ssize_t)l) return "управляющий поток не принял SETTINGS";
     if (qc_stream_open(q, asid) != 0) return "не открылся поток авторизации";
-    uint8_t r;
-    if (getrandom(&r, 1, 0) != 1) r = 64;
-    l = hy2_auth_request(b, sizeof b, n->auth, n->down_bps, 32 + (size_t)r % 192);
+    /* Диапазоны набивки из core/internal/protocol/padding.go. */
+    uint16_t r;
+    if (getrandom(&r, sizeof r, 0) != sizeof r) r = 64;
+    l = hy2_auth_request(b, sizeof b, n->auth, n->down_bps, 256 + r % (2048 - 256));
     if (!l || qc_stream_send(q, *asid, b, l, 1) != (ssize_t)l) return "запрос авторизации не ушёл";
     return NULL;
 }
@@ -1087,10 +1088,10 @@ static void start_flow(struct hy2_flow *f) {
     f->sid = sid;
     f->state = FL_RESP;
     sid_add(h, f);
-    uint8_t pad;
-    if (getrandom(&pad, 1, 0) != 1) pad = 16;
+    uint16_t pad;
+    if (getrandom(&pad, sizeof pad, 0) != sizeof pad) pad = 16;
     uint8_t b[600];
-    size_t l = hy2_tcp_request(b, sizeof b, host, f->dport, pad % 64);
+    size_t l = hy2_tcp_request(b, sizeof b, host, f->dport, 64 + pad % (512 - 64));
     if (!l || qc_stream_send(h->qc, sid, b, l, 0) != (ssize_t)l)
         flow_fail(f, HY2E_BUSY, "запрос не ушёл", 1);
     else if (g_node->fast_open) {
