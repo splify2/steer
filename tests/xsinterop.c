@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,9 @@
 #include "xsservice.h"
 #include "xswire.h"
 #include "qccert.h"
+
+int xs_interop_route(struct xs_session *, const struct xs_conf *, const uint8_t *, size_t,
+                     const uint8_t *, size_t);
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
 int main(int argc, char **argv) {
@@ -54,7 +58,8 @@ int main(int argc, char **argv) {
     int sync_list = argc > 5 && !strcmp(argv[5], "list");
     int link = sync_list || (argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending")));
     int dns = argc > 5 && !strcmp(argv[5], "dns");
-    uint16_t mask = argc == 5 ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
+    int live = hub && argc > 5 && !strcmp(argv[5],"live");
+    uint16_t mask = argc == 5 || live ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
     REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss || sync_list ? 0 : link ? 1 : 2));
     if (loss) {
         struct xs_datagrams d;
@@ -92,7 +97,7 @@ int main(int argc, char **argv) {
         }
         goto done;
     }
-    if (argc > 5) {
+    if (argc > 5 && !live) {
         if (hub) REQUIRE(!xs_service_serve(&s, &c));
         else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==
                      (!strcmp(argv[5], "pending") ? 2 : 0));
@@ -120,12 +125,24 @@ int main(int argc, char **argv) {
         for (;;) {
             int rc = xs_session_recv(&s, &op, &id, &p, &n);
             REQUIRE(rc >= 0);
-            if (rc) break;
+            if (rc) {
+                if (live && n && (p[0] == XS_CTL_PROBE || p[0] == XS_CTL_MTU)) continue;
+                break;
+            }
             struct pollfd f = { .fd = fd, .events = POLLIN };
             REQUIRE(poll(&f, 1, 5000) > 0);
         }
         REQUIRE(op == 1 && !id);
-        if (!j) REQUIRE(n == size && !memcmp(b, p, n));
+        if (!j) {
+            REQUIRE(n == size && !memcmp(b, p, n));
+            REQUIRE(!xs_interop_route(&s, &c, p, n, ip, sizeof(ip)));
+            if (live) {
+                REQUIRE(!xs_session_send(&s, 1, 0, ip, sizeof(ip)));
+                struct pollfd f = { .fd = fd, .events = POLLIN };
+                REQUIRE(poll(&f, 1, 5000) > 0);
+                goto done;
+            }
+        }
     }
     if (hub) {
         REQUIRE(xs_probe_size(p, n) == 128);
@@ -143,5 +160,7 @@ done:
     xs_session_stop(&s);
     xs_conf_wipe(&sec);
     close(fd);
+    /* Насос должен успеть отправить CONNECTION_CLOSE до выхода процесса. */
+    if (!strcmp(argv[2], "quic")) pthread_exit(NULL);
     return 0;
 }

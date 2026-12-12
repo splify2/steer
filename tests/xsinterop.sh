@@ -9,7 +9,9 @@ lib=$w/libwolfssl-cc.a
 # shellcheck disable=SC2046
 "$cc" -O2 -Wall -Wextra -DQC_WITH_SERVER -ffunction-sections -fdata-sections -Wl,--gc-sections \
     $(make -s print-inc) $(cat "$ng.cflags" "$lib.cflags") -Itests -o "$b/xsinterop" \
-    tests/xsinterop.c src/proto/xsteer/xsquic.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsservice.c \
+    tests/xsinterop.c tests/xsinterop-route.c src/tunnel/tun.c src/proto/xsteer/xsroute.c \
+    src/platform/platform.c src/platform/openwrt.c src/platform/android.c src/profile/profile.c \
+    src/proto/xsteer/xsquic.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsservice.c \
     src/proto/xsteer/xsprovider.c src/proto/xsteer/xscert.c src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c \
     src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/xsteer/xsepoch.c \
     src/proto/xsteer/xswire.c src/proto/tls/chello.c src/proto/tls/reality.c \
