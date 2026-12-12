@@ -150,6 +150,8 @@ struct qc {
     uint64_t  dg_dropped;       /* датаграммы, выброшенные из очереди, не дойдя до пакета */
 
     int       hs_done;
+    int       close_pending;
+    uint64_t  close_code;
     int       closed;           /* on_closed уже вызвано */
     int       stateless_reset;  /* draining без CONNECTION_CLOSE */
     int       in_cb;            /* внутри колбэка потребителя: qc_free запрещён */
@@ -437,7 +439,7 @@ static int handshake_completed_cb(ngtcp2_conn *conn, void *ud) {
     }
     q->hs_done = 1;
     keepalive_tune(q);
-    if (q->ops.on_handshake) {
+    if (!q->closed && q->ops.on_handshake) {
         q->in_cb++;
         q->ops.on_handshake(q->user);
         q->in_cb--;
@@ -450,7 +452,7 @@ static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, u
     struct qc *q = ud;
     (void)offset; (void)sud;
     if (!stream_get(q, sid)) return NGTCP2_ERR_CALLBACK_FAILURE;
-    if (q->ops.on_stream_data) {
+    if (!q->closed && q->ops.on_stream_data) {
         q->in_cb++;
         q->ops.on_stream_data(q->user, sid, data, datalen, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
         q->in_cb--;
@@ -506,7 +508,7 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
     uint64_t err = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) ? rx_err : 0;
     struct qc_stream *s = stream_find(q, sid);
     if (s) stream_drop(q, s);
-    if (q->ops.on_stream_close) {
+    if (!q->closed && q->ops.on_stream_close) {
         int64_t previous_stream=q->terminal_stream;unsigned previous_flags=q->terminal_flags;
         q->terminal_stream=sid;q->terminal_flags=QC_STREAM_TERMINAL_AVAILABLE;
         if(flags&NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_RX_RESET;
@@ -561,7 +563,7 @@ static int extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t sid, uint64_t ma
 static int recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data, size_t datalen, void *ud) {
     struct qc *q = ud;
     (void)conn; (void)flags;
-    if (q->ops.on_datagram) {
+    if (!q->closed && q->ops.on_datagram) {
         q->in_cb++;
         q->ops.on_datagram(q->user, data, datalen);
         q->in_cb--;
@@ -891,8 +893,14 @@ static void peer_closed(struct qc *q) {
     closed(q, QC_CLOSE_PEER, why);
 }
 
+static void send_pending_close(struct qc *q);
+
 /* Отправить всё, что можно сейчас. Возврат — 0 или причина закрытия (<0 из ngtcp2). */
 static int flush(struct qc *q) {
+    /* ngtcp2 запрещает писать пакеты из колбэков. Очереди заберёт внешний
+     * вызов после приёма пачки или обработки таймера. */
+    if (q->in_cb) return 0;
+    if (q->close_pending) send_pending_close(q);
     if (q->closed || !q->conn) return QC_ECLOSED;
     q->credit_dirty = 0;
     if (ngtcp2_conn_in_closing_period(q->conn) || ngtcp2_conn_in_draining_period(q->conn)) return 0;
@@ -1100,6 +1108,7 @@ int qc_on_timer(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
     if (!q->conn) return 0;         /* сервер стенда до первого пакета */
     int rv = ngtcp2_conn_handle_expiry(q->conn, now_ns());
+    if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) { fail_close(q, rv); return QC_ECLOSED; }
     rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) { fail_close(q, rv); return QC_ECLOSED; }
@@ -1140,6 +1149,7 @@ static int rx_dgram(struct qc *q, uint8_t *buf, size_t n, const struct sockaddr_
     };
     ngtcp2_pkt_info pi = { 0 };
     int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, buf, n, now_ns());
+    if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) {
         if (rv == NGTCP2_ERR_DROP_CONN) { closed(q, QC_CLOSE_ERROR, "dropped"); return QC_ECLOSED; }
         fail_close(q, rv);
@@ -1615,16 +1625,23 @@ int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
     return 0;
 }
 
-void qc_close(struct qc *q, uint64_t app_err) {
-    if (!q || q->closed || !q->conn) return;
+static void send_pending_close(struct qc *q) {
+    q->close_pending = 0;
     ngtcp2_ccerr ce;
     ngtcp2_path_storage ps;
     ngtcp2_pkt_info pi;
     ngtcp2_ccerr_default(&ce);
-    ngtcp2_ccerr_set_application_error(&ce, app_err, NULL, 0);
+    ngtcp2_ccerr_set_application_error(&ce, q->close_code, NULL, 0);
     ngtcp2_path_storage_zero(&ps);
     ngtcp2_ssize n = ngtcp2_conn_write_connection_close(q->conn, &ps.path, &pi, q->txbuf, QC_TXBUF, &ce, now_ns());
     if (n > 0) send_udp(q, q->txbuf, (size_t)n);
+}
+
+void qc_close(struct qc *q, uint64_t app_err) {
+    if (!q || q->closed || !q->conn) return;
+    q->close_pending = 1;
+    q->close_code = app_err;
+    if (!q->in_cb) send_pending_close(q);
     closed(q, QC_CLOSE_LOCAL, "closed by us");
 }
 

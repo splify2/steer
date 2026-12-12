@@ -83,19 +83,28 @@ struct srv {
     struct qc *q;
     int hs, closed, close_reason;
     size_t stream_in, dg_in;
+    int nested_tx;
 };
 
 static void srv_hs(void *u) { ((struct srv *)u)->hs = 1; }
 static void srv_stream(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct srv *s = u;
     s->stream_in += n;
+    struct qc_stats before, after;
+    qc_stats_get(s->q, &before);
     /* Буфер потока 1 МиБ, тест шлёт 300 КБ: принимается всё; иначе стенд упал бы в проверке ниже. */
     if (qc_stream_send(s->q, sid, d, n, fin) != (ssize_t)n) s->stream_in = (size_t)-1;
+    qc_stats_get(s->q, &after);
+    if (after.tx_calls != before.tx_calls) s->nested_tx = 1;
 }
 static void srv_dg(void *u, const uint8_t *d, size_t n) {
     struct srv *s = u;
     s->dg_in++;
+    struct qc_stats before, after;
+    qc_stats_get(s->q, &before);
     (void)qc_datagram_send(s->q, d, n);
+    qc_stats_get(s->q, &after);
+    if (after.tx_calls != before.tx_calls) s->nested_tx = 1;
 }
 static void srv_closed(void *u, int reason, const char *why) {
     struct srv *s = u;
@@ -221,6 +230,7 @@ static void echo_round(const char *tag, struct srv *s, struct cli *c) {
     int ok = pump(s, c, c_echo_done, 10000);
     snprintf(nm, sizeof nm, "%s: эхо потока и 40 датаграмм вернулось", tag);
     check(nm, 1, ok);
+    check("эхо не пишет пакет внутри колбэка приёма ngtcp2", 0, s->nested_tx);
     snprintf(nm, sizeof nm, "%s: поток вернулся целиком (300000 байт)", tag);
     check(nm, STREAM_N, (long)c->got);
     snprintf(nm, sizeof nm, "%s: ни одного искажённого байта", tag);
@@ -389,7 +399,31 @@ static void scenario_bigdg(void) {
     qc_free(s.q);
 }
 
+static void close_on_hs(void *u) {
+    struct cli *c = u;
+    struct qc_stats before, after;
+    qc_stats_get(c->q, &before);
+    qc_close(c->q, 7);
+    qc_stats_get(c->q, &after);
+    check("CONNECTION_CLOSE отправляется после выхода из колбэка", 1, before.tx_calls == after.tx_calls);
+}
+
 int main(void) {
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        struct qc_ops ops = cli_ops;
+        ops.on_handshake = close_on_hs;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        if (qc_open(&cfg, &ops, &c, &c.q)) return 1;
+        check("закрытие из колбэка дошло до сервера", 1,
+              pump(&s, &c, c_srv_closed, 3000) && c.closed && s.close_reason == QC_CLOSE_PEER);
+        qc_free(c.q);
+        qc_free(s.q);
+    }
     {
         struct srv s;
         struct cli c = {0};
