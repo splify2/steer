@@ -49,10 +49,11 @@ static int request(const uint8_t *t, struct xs_conf *c, struct xs_secrets *sec) 
     size_t offset=38u+b[37];
     for (int j=0;j<b[37];j++) if (b[38+j]<32 || b[38+j]==127) return -1;
     struct xp_list list;
+    unsigned index=b[36]&127;
     memcpy(c->trust.root,t+70,32);
     if (xp_verify(&list,b+offset,reply.n-offset,&c->trust,(uint64_t)time(NULL)) ||
-        b[36]>=list.count || !(list.node[b[36]].modes&1)) return -1;
-    struct xp_node *node=&list.node[b[36]];
+        index>=list.count || !(list.node[index].modes&1)) return -1;
+    struct xp_node *node=&list.node[index];
     memcpy(c->label,b+38,b[37]);
     memcpy(c->nodes,b+offset,reply.n-offset);
     c->nodes_n=reply.n-offset;
@@ -67,7 +68,7 @@ static int request(const uint8_t *t, struct xs_conf *c, struct xs_secrets *sec) 
     pe->endpoint_port=node->port;
     pe->allowed_n=1;
     pe->allowed[0]=(struct xs_allowed){0x0a4d0000,0xffffff00,24};
-    return 0;
+    return (b[36]&128) ? 1 : 0;
 }
 int xs_bootstrap(const char *link, const char *path) {
     struct stat st;
@@ -78,8 +79,10 @@ int xs_bootstrap(const char *link, const char *path) {
     struct xs_conf c={0};
     struct xs_secrets sec={0};
     int rc=1;
-    if (kind==1 && !request(body,&c,&sec)) {
-        rc=xs_enroll_new(&c,&sec,path);
+    if (kind==1) {
+        int settings=request(body,&c,&sec);
+        if (!settings) rc=xs_enroll_new(&c,&sec,path);
+        if (settings==1) rc=xs_save_settings(&c,&sec,path);
     } else if (kind==2) {
         char err[256];
         uint8_t key[32];

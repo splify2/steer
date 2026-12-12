@@ -342,6 +342,10 @@ done:
     return -1;
 }
 
+int xs_save_settings(struct xs_conf *c, struct xs_secrets *sec, const char *path) {
+    return save_profile(NULL,c,sec,path) ? 1 : 0;
+}
+
 int xs_enroll_new(struct xs_conf *c, struct xs_secrets *sec, const char *path) {
     int fd = service_connect(c);
     int rc = -1;
