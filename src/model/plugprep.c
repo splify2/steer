@@ -575,7 +575,8 @@ static char *owner_json_of(const char *plugin, const char *out, long ttl) {
     if (ttl) sb_printf(&b, ",\"verdict_ttl\":%ld", ttl);
     if (out) { sb_str(&b, ",\"out\":"); sb_json(&b, out); }
     sb_str(&b, "}");
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Владелец развёрнутого выхода с помощником: {plugin, out, kind, keys}. */
@@ -593,7 +594,8 @@ static char *owner_self_json(const char *plugin, const char *out, const char *ki
     sb_str(&b, ",\"keys\":");
     sb_str(&b, keys_json && *keys_json ? keys_json : "{}");
     sb_str(&b, "}");
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Имя выхода из фрагмента expand: [A-Za-z0-9_.-], не длиннее 31 знака (предел имени выхода в сокете,
@@ -640,11 +642,11 @@ static int prep_made(struct prep *p, const char *name, const char *plugin, const
     void *nm = realloc(p->made, (p->made_n + 1) * sizeof(*p->made));
     if (!nm) return -1;
     p->made = nm;
-    p->made[p->made_n].name = strdup(name);
-    p->made[p->made_n].plugin = strdup(plugin);
-    p->made[p->made_n].from = strdup(from);
-    p->made_n++;
-    return 0;
+    size_t i = p->made_n++;
+    p->made[i].name = strdup(name);
+    p->made[i].plugin = strdup(plugin);
+    p->made[i].from = strdup(from);
+    return p->made[i].name && p->made[i].plugin && p->made[i].from ? 0 : -1;
 }
 
 static void warn_collect(struct prep *p, const struct plugin *pl, const char *out_name, const char *stdout_txt) {
@@ -893,41 +895,41 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
 static char *node_text(const struct ynode *n) {
     struct sbuf b = { 0 };
     plugin_node_json(&b, n);
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Порядок pre_apply: плагины с хуком, затем по id, но requires.plugins — раньше зависимого. */
 static size_t pre_order(const struct plugin **order, size_t max) {
     size_t n = 0, total = 0;
-    const struct plugin **all = calloc(plugin_n() ? plugin_n() : 1, sizeof(*all));
-    if (!all) return 0;
-    for (size_t i = 0; i < plugin_n(); i++)
-        if (plugin_at(i)->enabled && plugin_at(i)->pre_apply.prog) all[total++] = plugin_at(i);
-    char *used = calloc(total ? total : 1, 1);
-    if (!used) { free(all); return 0; }
-    while (n < total && n < max) {
-        size_t pick = total;
-        for (size_t i = 0; i < total && pick == total; i++) {
-            if (used[i]) continue;
+    /* Уже выбранные — в начале order. В хвосте сохраняем порядок реестра.
+     * Дополнительный массив не нужен: отказ его выделения пропускал все хуки. */
+    for (size_t i = 0; i < max; i++)
+        if (plugin_at(i)->enabled && plugin_at(i)->pre_apply.prog) order[total++] = plugin_at(i);
+    while (n < total) {
+        size_t pick = n;
+        for (; pick < total; pick++) {
             int ready = 1;
-            for (size_t r = 0; r < all[i]->requires_n; r++)
-                for (size_t j = 0; j < total; j++)
-                    if (!used[j] && j != i && !strcmp(all[j]->id, all[i]->requires[r])) ready = 0;
-            if (ready) pick = i;
+            for (size_t r = 0; r < order[pick]->requires_n; r++)
+                for (size_t j = n; j < total; j++)
+                    if (j != pick && !strcmp(order[j]->id, order[pick]->requires[r])) ready = 0;
+            if (ready) break;
         }
-        if (pick == total)                          /* круг зависимостей — по id */
-            for (size_t i = 0; i < total; i++) if (!used[i]) { pick = i; break; }
-        used[pick] = 1;
-        order[n++] = all[pick];
+        if (pick == total) pick = n;   /* круг зависимостей — по id */
+        const struct plugin *pl = order[pick];
+        memmove(order + n + 1, order + n, (pick - n) * sizeof(*order));
+        order[n++] = pl;
     }
-    free(used);
-    free(all);
     return n;
 }
 
 static void list_add(struct sbuf *b, size_t *cnt, const char *s) {
     if ((*cnt)++) sb_str(b, ",");
     sb_json(b, s);
+}
+
+static int rule_text_cmp(const void *pa, const void *pb) {
+    return strcmp(*(char *const *)pa, *(char *const *)pb);
 }
 
 /* Новая спека после pre_apply (nw) против прежней (old) → текст JSON с owner на добавленном и отчёт
@@ -960,12 +962,14 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
                     record_json(&b, rec, oj);
                 } else {
                     char *a = node_text(rec), *o = node_text(orec);
-                    if (a && o && strcmp(a, o) != 0) {
+                    if (!a || !o) b.oom = 1;
+                    else if (strcmp(a, o) != 0) {
                         /* что именно изменилось — по ключам записи */
                         for (size_t f = 0; rec->kind == YN_MAP && f < ynode_len(rec); f++) {
                             const char *fk = ynode_key_at(rec, f)->str;
                             char *fa = node_text(ynode_val_at(rec, f)), *fo = node_text(ynode_get(orec, fk) ? ynode_get(orec, fk) : rec);
-                            if (!ynode_get(orec, fk) || (fa && fo && strcmp(fa, fo) != 0)) {
+                            if (!fa || !fo) b.oom = 1;
+                            else if (!ynode_get(orec, fk) || strcmp(fa, fo) != 0) {
                                 char fp[300];
                                 snprintf(fp, sizeof(fp), "%s.%s", path, fk);
                                 list_add(changed, nc, fp);
@@ -984,6 +988,7 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
                     const struct ynode *oo = ynode_get(orec, "owner");
                     if (oo && !ynode_get(rec, "owner")) {
                         char *oy = node_text(oo);
+                        if (!oy) b.oom = 1;
                         record_json(&b, rec, oy);
                         free(oy);
                     } else record_json(&b, rec, NULL);
@@ -991,38 +996,46 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
             }
             sb_str(&b, "\n  }");
         } else if (!strcmp(k, "rules") && v->kind == YN_SEQ) {
+            /* До и после хука сравниваются полные записи, независимо от порядка.
+             * Сериализуем каждую ровно раз, одинаковые строки достаточно найти один раз. */
+            size_t count = ov && ov->kind == YN_SEQ && v->len ? ov->len : 0;
+            char **rules = count ? calloc(count, sizeof(*rules)) : NULL;
+            if (count && !rules) { b.oom = 1; break; }
+            for (size_t q = 0; q < count; q++) {
+                rules[q] = node_text(ynode_at(ov, q));
+                if (!rules[q]) { b.oom = 1; break; }
+            }
+            if (!b.oom && count > 1) qsort(rules, count, sizeof(*rules), rule_text_cmp);
             sb_str(&b, "[");
-            for (size_t j = 0; j < v->len; j++) {
+            for (size_t j = 0; !b.oom && j < v->len; j++) {
                 const struct ynode *rec = ynode_at(v, j);
                 char *a = node_text(rec);
-                int had = 0;
-                for (size_t q = 0; ov && ov->kind == YN_SEQ && q < ov->len && !had; q++) {
-                    char *o = node_text(ynode_at(ov, q));
-                    if (a && o && !strcmp(a, o)) had = 1;
-                    free(o);
-                }
-                free(a);
+                if (!a) { b.oom = 1; break; }
+                int had = count && bsearch(&a, rules, count, sizeof(*rules), rule_text_cmp);
                 if (j) sb_str(&b, ",");
                 sb_str(&b, "\n    ");
-                if (had) record_json(&b, rec, NULL);
+                if (had) sb_str(&b, a);
                 else {
                     char path[64];
                     snprintf(path, sizeof(path), "rules[%zu]", j);
                     list_add(added, na, path);
                     record_json(&b, rec, oj);
                 }
+                free(a);
             }
+            vec_free(rules, count);
             sb_str(&b, "\n  ]");
         } else {
             char *a = node_text(v), *o = ov ? node_text(ov) : NULL;
-            if (!ov || (a && o && strcmp(a, o) != 0)) list_add(changed, nc, k);
+            if (!a || (ov && !o)) b.oom = 1;
+            else if (!ov || strcmp(a, o) != 0) list_add(changed, nc, k);
             if (a) sb_str(&b, a);
             free(a); free(o);
         }
     }
     sb_str(&b, "\n}\n");
     free(oj);
-    if (b.oom) { free(b.p); return NULL; }
+    if (b.oom || added->oom || changed->oom) { free(b.p); return NULL; }
     return b.p;
 }
 

@@ -25,6 +25,7 @@
 #include "ir.h"
 #include "plugin.h"
 #include "plugalloc.h"
+#include "plugutil.h"
 #include "unit.h"
 #include "memcap.h"
 #include "v2.h"
@@ -388,6 +389,46 @@ static void t_prepare_dir(void) {
     if (!strstr(e.msg, "другой файл")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
 }
 
+static int n_rules, fail_rule;
+void __real_plugin_node_json(struct sbuf *, const struct ynode *);
+void __wrap_plugin_node_json(struct sbuf *b, const struct ynode *n) {
+    __real_plugin_node_json(b, n);
+    if (ynode_get(n, "to") && ++n_rules == fail_rule) b->oom = 1;
+}
+
+static void t_pre_apply(void) {
+    put("hook/plugin.json",
+        "{\"id\":\"hook\",\"version\":\"1.4.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"hooks\":{\"pre_apply\":{\"prog\":\"bin/check\"}}}}");
+    put("hook/bin/check", "#!/bin/sh\ncat\n");
+    if (plugin_reload(NULL)) exit(2);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pre.yaml", g_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) exit(2);
+    fputs("version: 2\noutputs: {a: {kind: direct}}\nrules:\n", f);
+    for (int i = 0; i < 200; i++) fprintf(f, "  - {name: r%d, out: a, to: all}\n", i);
+    fclose(f);
+    struct err e = {0};
+    n_rules = 0;
+    fail_rule = 1;
+    int rc = spec_prepare(path, &e);
+    check("ошибка сравнения правил не меняет владельца", 1, rc == -1 && !strcmp(e.code, "spec.no_memory"));
+    f = fopen(path, "a");
+    if (!f) exit(2);
+    fputs("# отдельный ключ кэша для замера\n", f);
+    fclose(f);
+    n_rules = fail_rule = 0;
+    rc = spec_prepare(path, &e);
+    if (rc) printf("rc=%d %s %s\n", rc, e.code, e.msg);
+    check("сравнение правил pre_apply", 0, rc);
+    check("по одной сериализации каждого старого и нового правила", 400, n_rules);
+    char *report = NULL;
+    check("неизменённые правила не принадлежат плагину", 1,
+          !spec_prepare_report(path, &report) && report && strstr(report, "\"pre_apply\":[]"));
+    free(report);
+}
+
 static void compat_plugin(const char *id, const char *range) {
     char rel[128], text[512];
     snprintf(rel, sizeof(rel), "%s/plugin.json", id);
@@ -711,6 +752,7 @@ int main(void) {
     t_nft();
     t_schema();
     t_prepare_dir();
+    t_pre_apply();
     check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
