@@ -27,10 +27,13 @@
 #include "hy2.h"
 #include "memcap.h"
 
+/* Файл стал короче между измерением и чтением. У fread с защитой
+ * границ другое имя в libc, поэтому подменяем только измерение. */
 static int short_read;
-size_t __real_fread(void *, size_t, size_t, FILE *);
-size_t __wrap_fread(void *ptr, size_t size, size_t n, FILE *file) {
-    return __real_fread(ptr, size, short_read ? n / 2 : n, file);
+long __real_ftell(FILE *);
+long __wrap_ftell(FILE *file) {
+    long len = __real_ftell(file);
+    return short_read && len > 0 ? len + 1 : len;
 }
 
 static int g_fail;
