@@ -15,7 +15,7 @@ static void check_owner(int ok, const char *name) {
 static int live_traces, live_trace_fail;
 static const char *live_colo;
 static int64_t last_handshake;
-static int key_fixture, key_attempts, key_reject;
+static int key_fixture, key_attempts, key_reject, unexpected_posts, forbid_post;
 static int64_t verify_offset;
 static int bootstrap_calls;
 #ifdef WB_TEST_OFFLINE
@@ -247,6 +247,11 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
     (void)etc;
     assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
     assert(!deny && guard && owner);
+    if (forbid_post) {
+        unexpected_posts++;
+        snprintf(why, n, "registration_failed");
+        return -1;
+    }
     if (plan->reregister) {
         assert(key_fixture && !strcmp(rotate, "cf.3") && !mq && !holds);
         const struct reg_probe *probe = plan->arg;
@@ -573,6 +578,30 @@ static int probe_fixture(void) {
     perror("fixture diagnostic send");
     return 1;
 }
+static void failed_discovery(void) {
+    struct member *m = members + 2;
+    m->ok = 0;
+    m->transport_down = 1;
+    forbid_post = 1;
+    /* Не удалось запустить процесс разведки. До смены точки и проверки
+     * ключа дело не дошло, независимо от формата сохранённого профиля. */
+    for (int verified = 1; verified >= 0; verified--) {
+        if (verified) strcpy(m->reg.verified, "1");
+        else m->reg.verified[0] = 0;
+        assert(!wb_reg_save(m->reg_path, &m->reg));
+        unexpected_posts = 0;
+        for (int i = 0; i < 3; i++) {
+            m->fails = WB_FAILS;
+            auto_one(&w, 2, 0);
+        }
+        check_owner(!unexpected_posts && !w.fix.key[2].rejected,
+                    verified ? "сбой разведки не запускает третью ротацию" : "сбой разведки не бракует старый профиль");
+    }
+    forbid_post = 0;
+    m->ok = 1;
+    m->transport_down = m->fails = 0;
+    assert(!owner_errors);
+}
 static void rejected_key_repair(void) {
     struct member *m = members + 2;
     struct wb_slot s;
@@ -613,18 +642,8 @@ static void rejected_key_repair(void) {
     assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&
            !strcmp(w.fix.slot[2].result, "reregistered"));
 
-    /* No scout is available: the unverified key gets one ordinary repair cycle before re-registration. */
-    fake.up += WF_KEY_INTERVAL;
-    m->reg.verified[0] = 0;
-    assert(!wb_reg_save(m->reg_path, &m->reg));
-    m->ok = 0;
-    m->transport_down = 1;
-    m->fails = WB_FAILS;
-    assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->repair_missed);
-    m->fails = WB_FAILS;
-    assert(auto_one(&w, 2, 0) && key_attempts == 4 && m->ok && !m->repair_missed);
     key_fixture = w.obfs = 0;
-    puts("PASS dead key: fresh scout, failed rollback, same endpoint/pair, durable cooldown/429, unverified fallback");
+    puts("PASS dead key: fresh scout, failed rollback, same endpoint/pair, durable cooldown/429");
 }
 static void country_repair(void) {
     struct member *m = members;
@@ -773,7 +792,7 @@ static void *priority_repair(void *arg) {
     pthread_mutex_lock(&members->live);
     auto_one(w, 0, 0);
     wb_member_done(w, members, 1);
-    assert(!strcmp(w->fix.slot[0].result, WB_CANCEL_OWNER) && !members->repair_missed);
+    assert(!strcmp(w->fix.slot[0].result, WB_CANCEL_OWNER) && !w->fix.key[0].rejected);
     background_leave(w);
     return NULL;
 }
@@ -935,6 +954,7 @@ int main(int argc, char **argv) {
     scheduler();
     optimization();
     recovery_repick();
+    failed_discovery();
     rejected_key_repair();
     country_repair();
     live_country();

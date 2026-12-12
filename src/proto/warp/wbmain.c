@@ -2277,7 +2277,7 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
     m->ok = !m->recovery && released && !replay_only;
     port_health(w, m, m->ok);
     if (m->ok) {
-        m->repair_missed = 0;
+        m->fails = m->replaced = 0;
         m->key_point.port = 0;
         pthread_mutex_lock(&w->counters);
         if (!w->fix_bad && wf_key_clear(w->fix.key + (m - w->m))) fix_save(w);
@@ -2328,7 +2328,7 @@ static void record_result(struct wb *w, struct member *m, const struct wb_row *r
         snprintf(s->result, sizeof s->result, "%s", r->error ? r->error : r->state);
         if (m->ok) {
             wf_key_clear(w->fix.key + slot - 1);
-            m->fails = m->replaced = m->repair_missed = 0;
+            m->fails = m->replaced = 0;
             m->key_point.port = 0;
         }
         if (!r->error && (!strcmp(r->state, "changed") || !strcmp(r->state, "reregistered")) && m->ok &&
@@ -2490,8 +2490,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (check_point && opt_needed(w, m)) action = WB_REPICK;
     if (!action)
         return 0;
-    int dead_key = rejected || (!m->ok && m->repair_missed && m->transport_down && strcmp(m->reg.verified, "1"));
-    if (recovering && !dead_key) {
+    if (recovering && !rejected) {
         m->recovery_retry = mono_s() + WB_CHECK_S;
         LOG("%s: сохранённая точка %s:%u не ожила после %u перенастроек — подбираю другую\n",
             m->name, m->ip, m->port, m->recovery_refreshes);
@@ -2506,7 +2505,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     const char *e = current_info(m, &job, &used) ? "not_applied" : scheduled && !used ? "not_in_use" : NULL;
     if (cancel_reason()) return 0;
     struct key_switch key = {0};
-    if (!e && dead_key)
+    if (!e && rejected)
         return auto_reregister(w, m, &job, &key);
     int64_t wait = 0;
     if (!e)
@@ -2539,25 +2538,24 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
                 e = "io_error";
         }
     }
-    if (!e && !scheduled && !m->ok) {
+    if (!e && !scheduled && !m->ok)
         m->fails = 0;
-        m->replaced = action == WB_ROTATE ? 0 : m->replaced + 1;
-    }
     pthread_mutex_unlock(&w->counters);
     if (lease >= 0)
         close(lease);
     if (e)
         return 0;
     struct wb_row row = {.slot = slot};
+    uint64_t generation = m->generation;
     change_one(w, m, &job, &row, mono_s() + 300 + 60, &key);
     if (key.point && !cancel_reason()) {
         auto_reregister(w, m, &job, &key);
         return 1;
     }
-    if (row.error && !m->ok && m->transport_down && strcmp(row.error, "rate_limited") &&
-        strcmp(row.error, "cancelled_by_apply") && strcmp(row.error, WB_CANCEL_OWNER) &&
-        strcmp(row.error, "interrupted"))
-        m->repair_missed = 1;
+    /* Ошибка разведки или подготовки ещё не была заменой точки.
+     * Пустое verified у старого кэша ничего не говорит об отказе ключа. */
+    if (!w->scheduled && !m->ok && m->generation != generation && !cancel_reason())
+        m->replaced = action == WB_ROTATE ? 0 : m->replaced + 1;
     if (recovering && m->recovery)
         m->recovery_retry = mono_s() + WB_CHECK_S;
     if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
@@ -2968,7 +2966,6 @@ int cmd_warp(const struct pk_out *po) {
                 if (m->colo[0] && m->seen[0] && !m->pt_saved) { pt_save(&w, m); m->pt_saved = 1; }
                 if (!m->ok) LOG("%s: работает (%s%s%s)\n", m->name, m->ip, m->colo[0] ? ", колония " : "", m->colo);
                 m->ok = 1;
-                m->repair_missed = 0;
                 m->key_point.port = 0;
                 pthread_mutex_lock(&w.counters);
                 m->fails = m->replaced = 0;
