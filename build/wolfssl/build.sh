@@ -81,10 +81,15 @@ DEFS="-DWOLFSSL_USER_SETTINGS $ASMDEF ${STEER_WOLFSSL_DEFS:-}"
 # with the same target/compiler/flags before stamping and compiling any object.
 MACROS=$(printf '%s\n' '#include <wolfssl/wolfcrypt/wc_port.h>' | \
     $CC $CFLAGS $DEFS -I"$HERE" -I"$SRC" -dM -E -x c -)
-if printf '%s\n' "$MACROS" | grep -Eq '^#define (__linux__|__APPLE__) ' && \
-   ! printf '%s\n' "$MACROS" | grep -q '^#define _WIN32' && \
-   printf '%s\n' "$MACROS" | grep -q '^#define HAVE_GMTIME_R' && \
-   printf '%s\n' "$MACROS" | grep -q '^#define XGMTIME.*gmtime_r'; then
+# Читаем весь вывод один раз. Ранний выход grep -q обрывает запись printf,
+# когда сборщик унаследовал игнорирование SIGPIPE.
+if printf '%s\n' "$MACROS" | awk '
+    /^#define (__linux__|__APPLE__) / { posix = 1 }
+    /^#define _WIN32/                 { win = 1 }
+    /^#define HAVE_GMTIME_R/          { have = 1 }
+    /^#define XGMTIME.*gmtime_r/      { safe = 1 }
+    END { exit !(posix && !win && have && safe) }
+'; then
     DEFS="$DEFS -DSTEER_WOLFSSL_POSIX_TIME_SAFE=1"
 fi
 OBJ="$OUT.obj"

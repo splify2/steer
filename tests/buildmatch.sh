@@ -883,6 +883,25 @@ check "$W: отказ файла назван словом барьера рел
     "$([ "$(grep -c 'сборка файла \$f не удалась' "$W"; true)" -ge 1 ] && echo 1 || echo 0)"
 check "$W: провал любого файла роняет сборку" "1" \
     "$(grep -c 'сборка не удалась у файлов:\$failed" >&2; exit 1' "$W")"
+# У компилятора вывод -dM длиннее буфера канала. При унаследованном
+# игнорировании SIGPIPE ранний выход читателя даёт ошибку записи у printf.
+wd="$(mktemp -d)"
+mkdir -p "$wd/wolfssl/wolfcrypt"
+: > "$wd/wolfssl/wolfcrypt/settings.h"
+cat > "$wd/cc" <<'EOF'
+case " $* " in
+    *" -dM "*) cat >/dev/null
+        echo '#define __linux__ 1'
+        echo '#define HAVE_GMTIME_R'
+        echo '#define XGMTIME gmtime_r'
+        awk 'BEGIN { for (i=0;i<10000;i++) print "#define UNUSED_" i " 1" }' ;;
+esac
+EOF
+check "$W: длинный вывод препроцессора без ошибки записи" "" \
+    "$(trap '' PIPE; CC="sh $wd/cc" AR=true sh "$W" "$wd" "$wd/lib.a" 2>&1 || echo отказ)"
+check "$W: профиль с gmtime_r сохранился" 1 \
+    "$(grep -c 'STEER_WOLFSSL_POSIX_TIME_SAFE=1' "$wd/lib.a.cflags")"
+rm -rf "$wd"
 for f in build/build-ext.sh build/build-ext-sdk.sh build/bench.sh tests/ext-test.sh; do
     check "$f: wolfSSL собирает общим рецептом build/wolfssl/build.sh" "1" \
         "$([ "$(grep -v '^[[:space:]]*#' "$f" | grep -c 'build/wolfssl/build\.sh')" -ge 1 ] && echo 1 || echo 0)"
