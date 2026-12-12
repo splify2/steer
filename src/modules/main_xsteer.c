@@ -36,6 +36,7 @@ static int r_dns(const struct pk_args *a) {
 }
 static int r_enroll(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1], 0); }
 static int r_revocations(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1], 1); }
+static int r_probe(const struct pk_args *a) { return cmd_xsteer_probe(a->pos[0]); }
 static int r_fetch(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], a->pos[1], a->pos[2], 0); }
 static int r_hook(const struct pk_args *a) { (void)a; return xs_check_hook(); }
 
@@ -47,6 +48,7 @@ static const struct pk_cmd CMDS[] = {
     { "xsteer-dns", "ПРОФИЛЬ", 1, 1, "port:", "локальный UDP для xdns", 0, r_dns },
     { "xsteer-enroll", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "заявка и получение сертификата через xlink", 0, r_enroll },
     { "xsteer-revocations", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "получить список отзыва через xlink", 0, r_revocations },
+    { "xsteer-probe", "ПРОФИЛЬ", 1, 1, "", "измерить доставку в обе стороны через xlink", 0, r_probe },
     { "xsteer-fetch", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать опубликованный объект через xdown", 0, r_fetch },
     { "xsteer-key", "", 0, 0, "", "новый ключ клиента", 0, r_key },
     { "xsteer-check", "", 0, 0, "config:", "проверить файл настройки", 0, r_check },

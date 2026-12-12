@@ -85,6 +85,12 @@
         "conf": true
       },
       {
+        "name": "xsteer-probe",
+        "prog": "bin/xsteer",
+        "help": "измерить доставку в обе стороны через xlink",
+        "usage": "ПРОФИЛЬ"
+      },
+      {
         "name": "xsteer-key",
         "prog": "bin/xsteer",
         "help": "новый ключ клиента"

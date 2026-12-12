@@ -2062,6 +2062,7 @@ static void v2_status(const struct v2_table *t) {
         fputc('}',f);
         comma=1;
     }
+    xp_links(f,comma);
     fputs("}\n",f);
     int ok=!ferror(f);
     if (!fclose(f) && ok) rename(tmp,path);
@@ -2080,6 +2081,11 @@ static int v2_hub(struct tun_dev *tun) {
     }
     struct v2_table t = { .tun = tun };
     long long next_status=0;
+    if (*g_conf.service_dir && xs_path_allowed(&g_conf.trust)) {
+        static struct xp_dial d={.conf=&g_conf,.sec=&g_sec};
+        pthread_t th;
+        if (!pthread_create(&th,NULL,xp_mesh_loop,&d)) pthread_detach(th);
+    }
     struct pollfd f[3 + V2_SLOTS] = {
         { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
         { .fd = tun->fd, .events = POLLIN }
