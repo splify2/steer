@@ -71,6 +71,7 @@ has() {   # описание, подстрока, текст
 }
 jq_() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
 
+UPDATE_TEST="$PWD/tests/pluginmgr-update.py"
 cd "$T" || exit 1
 "$S2P" keygen -o idx >/dev/null && "$S2P" keygen -o proto >/dev/null && "$S2P" keygen -o plg >/dev/null &&
     "$S2P" keygen -o evil >/dev/null && "$S2P" keygen -o third >/dev/null || { echo "s2p keygen не работает"; exit 1; }
@@ -98,7 +99,7 @@ build() {   # КАТАЛОГ КЛЮЧ
 }
 index() {   # индекс репозитория splify2 из dist, подпись ключом index
     "$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key "${1:-idx.sec}" \
-        --mirror https://mirror.invalid/ --meta meta.json ${2:-} >/dev/null 2>idx.err || { cat idx.err; exit 1; }
+        --mirror https://127.0.0.1:1/ --meta meta.json ${2:-} >/dev/null 2>idx.err || { cat idx.err; exit 1; }
 }
 cat > meta.json <<'E'
 {"plugins":{"net1":{"key_role":"protocols","default":true},"foo":{"key_role":"protocols","default":true},
@@ -133,7 +134,7 @@ build src/pk-1.0.0 plg.sec
 build src/kern-1.0.0 plg.sec
 # evil: архив протокола подписан ключом plugins (а индекс говорит key_role protocols).
 build src/evil-1.0.0 plg.sec
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json >/dev/null 2>idx.err || { cat idx.err; exit 1; }
 
 python3 - "$T/repo" > port.txt 2>http.log <<'PY' &
@@ -159,6 +160,8 @@ export STEER_PLUGIN_RUN="$T/run" STEER_PLUGIN_TMP="$T/tmp" STEER_PLUGIN_KEEPD="$
 export STEER_SOCKET="$T/none.sock" STEER_PLUGIN_SPEC="$T/spec.yaml" STEER_PLUGIN_HOST_API="" STEER_PLUGIN_SPLIFY2="" STEER_PLUGIN_PANEL_DIR="$T/nopanel"
 export STEER_PLUGIN_AUTO=0
 P() { "$BIN" plugin "$@"; }
+
+python3 "$UPDATE_TEST" "$BIN" "$S2P" "$PORT" || fail=$((fail + 1))
 
 # ---- версия ядра для оси compat ----
 check "steer version --json: core, api, abi, crypto" "2.1.0 1.7 1.0 2.0" \
@@ -252,7 +255,7 @@ check "архив протокола подписан ключом plugins: от
 has "  называет номер ключа" "подписан ключом $(sed -n 2p plg.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')" "$o"
 # Индекс, подписанный чужим ключом (зеркало подменило и индекс, и подпись).
 cp -r repo repo.good
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key evil.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key evil.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json --replace >/dev/null 2>&1
 rm -rf run/splify2
 o="$(P search --json 2>/dev/null)"
@@ -264,14 +267,14 @@ rm -rf repo && mv repo.good repo
 cp repo/index.json index.good
 cp repo/index.json.sig index.good.sig
 "$S2P" index dist -o foreign-index --repo other --pub proto.pub --pub plg.pub --key idx.sec \
-    --mirror https://mirror.invalid/ --meta meta.json >/dev/null 2>&1 || exit 1
+    --mirror https://127.0.0.1:1/ --meta meta.json >/dev/null 2>&1 || exit 1
 cp foreign-index/index.json repo/index.json
 cp foreign-index/index.json.sig repo/index.json.sig
 rm -rf run/splify2
 o="$(P search --json 2>/dev/null)"
 has "чужой подписанный индекс называет его id" "назван «other»" "$o"
 "$S2P" index dist -o expired-index --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec \
-    --mirror https://mirror.invalid/ --meta meta.json --now 2001-01-01T00:00:00Z >/dev/null 2>&1 || exit 1
+    --mirror https://127.0.0.1:1/ --meta meta.json --now 2001-01-01T00:00:00Z >/dev/null 2>&1 || exit 1
 cp expired-index/index.json repo/index.json
 cp expired-index/index.json.sig repo/index.json.sig
 rm -rf run/splify2
@@ -349,7 +352,7 @@ PY
 check "  last_check записан" "yes" "$(jq_ '"yes" if d["auto"]["last_check"] else "no"' < etc/state.json)"
 o="$(P update --auto --if-stale --json 2>/dev/null)"
 has "--if-stale: проверка была только что — пропуск" "skipped" "$o"
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json --yank foo@1.2.0 --why "уязвимость" --security >/dev/null 2>&1
 P search --json >/dev/null 2>&1
 check "list: стоящая отозвана по безопасности" "уязвимость True" \
@@ -669,7 +672,7 @@ check "  bar не поставлен" "no" "$([ -d root/bar ] && echo yes || ech
 mkdir -p repo3 dist3
 mk qux 1.0.0 ''
 "$S2P" build src/qux-1.0.0 --key third.sec -o dist3 >/dev/null
-"$S2P" index dist3 -o repo3 --repo third --pub third.pub --key third.sec --mirror https://x.invalid/ >/dev/null 2>&1
+"$S2P" index dist3 -o repo3 --repo third --pub third.pub --key third.sec --mirror https://127.0.0.1:1/ >/dev/null 2>&1
 cp -r repo3 repo/third
 KID="$(sed -n 2p third.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')"
 EID="$(sed -n 2p evil.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')"
@@ -995,7 +998,7 @@ PY
     has "  проверка здоровья одна, на группу" "проверка здоровья группы" "$(cat err.txt)"
     printf 'version: 2\noutputs:\n  d: { kind: direct }\n' > dspec.yaml
     "$BIN" ctl --socket "$T/s.sock" plugin-reload >/dev/null 2>&1
-    # Версии, не прошедшие проверку, помечены (bad_versions) и не берутся снова: здоровая группа — новыми версиями.
+    # Следующий пакет ядра приносит исправленную группу.
     mk net1 1.4.1 ''
     build src/net1-1.4.1 proto.sec
     mk foo 1.7.0 "$FOOK"

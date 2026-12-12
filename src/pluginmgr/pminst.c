@@ -1788,7 +1788,7 @@ static void undo_clear(struct pm_ctx *x) {
 }
 
 /* Откат одной установки: файлы из .prev, состояние из снимка (нет прежнего — запись убирается). */
-static void undo_apply(struct pm_ctx *x, struct undo *u, const char *why) {
+static void undo_apply(struct pm_ctx *x, struct undo *u, const char *why, int unhealthy) {
     struct ydoc *nm = pm_manifest(u->id);
     pm_rmrf(u->dir);
     int restored = 0;
@@ -1805,7 +1805,7 @@ static void undo_apply(struct pm_ctx *x, struct undo *u, const char *why) {
     char *bad_why = restored ? pm_fmt("%s — возвращена %s", why, u->old_ver ? u->old_ver : "прежняя") : pm_strdup(why);
     if (restored && inst) {
         snap_put(&u->old, inst);
-        pm_bad_set(inst, u->mver, bad_why);
+        if (unhealthy) pm_bad_set(inst, u->mver, bad_why);
     } else if (inst) {
         pm_state_del(&x->st, u->id);
     }
@@ -1819,6 +1819,10 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
     size_t n = x->nundo;
     struct pm_err he = {0};
     int healthy = 1;
+    /* Отказ общего reload не указывает, какой плагин виноват. Если записать его всем
+     * участникам migrate, update уже не попробует ни одного из них по отдельности.
+     * У ожидания выходов известен владелец, у одиночной установки — единственный кандидат. */
+    size_t unhealthy = n == 1 ? 0 : n;
     int active = 0;
     for (size_t i = 0; i < n; i++) if (!u[i].was_disabled) active = 1;
     if (active && !x->no_daemon) {
@@ -1833,7 +1837,10 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
             free(gids);
         }
         for (size_t i = 0; healthy && i < n; i++)
-            if (!u[i].was_disabled && wait_outs(x, &u[i].before, u[i].timeout_s, &he) != 0) healthy = 0;
+            if (!u[i].was_disabled && wait_outs(x, &u[i].before, u[i].timeout_s, &he) != 0) {
+                healthy = 0;
+                unhealthy = i;
+            }
     }
     struct pm_err se = {0};
     if (healthy) {
@@ -1841,7 +1848,7 @@ static int group_finish(struct pm_ctx *x, int before_bad, const char *before_msg
         return 0;
     }
     pm_progress(x, "откат группы (%zu): %s", n, he.msg);
-    for (size_t i = n; i-- > 0;) undo_apply(x, &u[i], he.msg);
+    for (size_t i = n; i-- > 0;) undo_apply(x, &u[i], he.msg, i == unhealthy);
     pm_state_save(&x->st, &se);
     pm_keepd_write(x);
     struct pm_err re = {0};
@@ -2413,9 +2420,10 @@ static int group_end(struct pm_ctx *x, int rc, struct pm_result *res, struct pm_
     x->defer = 0;
     struct undo *u = x->undo;
     if (rc != 0) {
-        /* Одна из группы не встала: откат всех, что уже стоят. */
+        /* Сама установка не дошла до общей проверки. За отказ соседа (например,
+         * в семени нет его архива) уже поставленные версии в bad_versions не попадают. */
         struct pm_err se = {0};
-        for (size_t i = x->nundo; i-- > 0;) undo_apply(x, &u[i], e->msg);
+        for (size_t i = x->nundo; i-- > 0;) undo_apply(x, &u[i], e->msg, 0);
         if (x->nundo) { pm_state_save(&x->st, &se); pm_keepd_write(x); pm_daemon_reload(x, &se); }
         pm_result_free(res);
         memset(res, 0, sizeof(*res));
