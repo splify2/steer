@@ -233,7 +233,11 @@ int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
     (void)c; (void)buf; (void)cap;
     g_recv_calls++;
-    if (g_room_on_read != -2) { g_room = g_room_on_read; g_room_on_read = -2; }
+    if (g_room_on_read != -2) {
+        g_room = g_room_on_read;
+        g_room_on_read = -2;
+        if (g_room > 0) g_send_again_n = 0;
+    }
     *got = 0;
     if (g_recv_rc) return g_recv_rc;
     if (g_recv_empty > 0) { g_recv_empty--; *data = g_recv_buf; return 0; }
@@ -5140,6 +5144,28 @@ static void test_vless_big_up(void) {
     int r6 = vless_dialer.send(&node, vs, &key, 1, d2, sizeof d2);
     check(r5 == SEND_OK && vs->utail && r6 == SEND_AGAIN,
           "VLESS вверх: пока хвост не ушёл, новая датаграмма — SEND_AGAIN");
+    /* 5. Сервер открыл окно одним служебным кадром и ждёт остаток.
+     * Ни следующей датаграммы, ни новых событий чтения не будет. */
+    g_send_again_n = 1;
+    g_room_on_read = 65535;
+    g_recv_rc = 0;
+    g_recv_empty = 1;
+    const unsigned char *data;
+    size_t got;
+    unsigned char buf[64];
+    int rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && !got && !vs->utail && g_sent_n - base == sizeof d1 &&
+          !memcmp(g_sent + base, d1, sizeof d1),
+          "VLESS вверх: один WINDOW_UPDATE досылает остаток без следующей датаграммы");
+    g_room = -1;
+    free(vs->utail);
+    vs->utail = NULL;
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail && !vless_dialer.aux_drain(vs) && !vs->utail &&
+          g_sent_n == sizeof d1 && !memcmp(g_sent, d1, sizeof d1),
+          "VLESS вверх: окно открылось на второй связи XHTTP");
     g_send_again_n = 0;
     free(vs->utail);
     free(vs);

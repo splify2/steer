@@ -124,11 +124,6 @@ static int vl_aux_fd(const void *sess) {
     return transport_aux_fd(&s->t);
 }
 
-static int vl_aux_drain(void *sess) {
-    struct vl_sess *s = sess;
-    return transport_aux_drain(&s->t);
-}
-
 static size_t vl_aux_pending(const void *sess) {
     const struct vl_sess *s = sess;
     return transport_aux_pending(&s->t);
@@ -292,6 +287,22 @@ static int vl_tail_flush(struct vl_sess *s) {
     s->utail = NULL;
     s->utail_n = s->utail_off = 0;
     return 0;
+}
+
+/* WINDOW_UPDATE мог быть единственным событием. Досылаем остаток сразу
+ * после чтения с основной связи или со связи выгрузки XHTTP. */
+static int vl_resume_tail(struct vl_sess *s) {
+    if (!s->utail) return 0;
+    int rc = vl_tail_flush(s);
+    if (rc == H2_EWINDOW) return 0;
+    if (rc) s->established |= 4u;
+    return rc;
+}
+
+static int vl_aux_drain(void *sess) {
+    struct vl_sess *s = sess;
+    int rc = transport_aux_drain(&s->t);
+    return rc ? rc : vl_resume_tail(s);
 }
 
 /* Запись узлу. Датаграмма крупнее VL_PIECE уходит кусками; первый кусок — всё или ничего (H2_EWINDOW —
@@ -561,13 +572,9 @@ static size_t vl_dgram_frame(const unsigned char *p, size_t n, unsigned char *ou
 static int vl_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data,
                    size_t *got) {
     struct vl_sess *s = sess;
-    if (s->utail) {
-        /* Окно могло открыться тем, что мы сейчас прочтём; хвост — до чтения, чтобы порядок не менялся. */
-        int tr = vl_tail_flush(s);
-        if (tr && tr != H2_EWINDOW) {s->established|=4u;return tr;}
-    }
-    int rc=transport_read_zc(&s->t, buf, cap, data, got);
-    if(rc) {
+    int rc = transport_read_zc(&s->t, buf, cap, data, got);
+    if (!rc) return vl_resume_tail(s);
+    {
         int partial_vision=s->vis.rx_data_left||s->vis.rx_pad_left||s->vis.rx_hdr_n||
             (!s->vis.recv_uuid_seen && !s->vis.recv_done && s->vis.rx_pre_n);
         s->established |= transport_read_end(&s->t,rc)==1 && (s->established & 1u) && !partial_vision?2u:4u;
