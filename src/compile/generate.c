@@ -404,11 +404,13 @@ static int ctr_grow(struct ctrtab *t) {
     struct ctr *nv = realloc(t->v, nc * sizeof(*nv));
     if (!nv) return -1;
     t->v = nv;
-    t->cap = nc;
     size_t ns = 4;
     while (ns < 2 * nc) ns *= 2;
     uint32_t *sl = calloc(ns, sizeof(*sl));
     if (!sl) return -1;
+    /* Пока индекс прежний, оставляем прежний предел вставки: в нём
+     * всегда нужно свободное место для завершения поиска. */
+    t->cap = nc;
     free(t->slot);
     t->slot = sl;
     t->slots = ns;
@@ -487,8 +489,12 @@ void counters_load(void) {
     static const char *const chains[] = {
         "ingress_mark", "prerouting_mark", "postrouting_down", "output_mark", "input_down",
     };
-    nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
-                    ctr_take, NULL);
+    if (nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
+                        ctr_take, NULL) != 0) {
+        /* В оборванном дампе у канала может не хватать части правил. */
+        ctr_reset(&g_ctr[0]);
+        ctr_reset(&g_ctr[1]);
+    }
 }
 
 /* Найти прежнее значение. -1 — канала в ядре не было (первый apply или новый канал). */

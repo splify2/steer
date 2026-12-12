@@ -28,6 +28,7 @@
 #include "spec.h"
 #include "groups.h"
 #include "generate.h"
+#include "nftdump.h"
 #include "unit.h"
 #include "memcap.h"
 
@@ -204,6 +205,49 @@ void *__real_realloc(void *, size_t);
 void *__wrap_malloc(size_t n) { return no_mem() ? NULL : __real_malloc(n); }
 void *__wrap_calloc(size_t n, size_t sz) { return no_mem() ? NULL : __real_calloc(n, sz); }
 void *__wrap_realloc(void *p, size_t n) { return no_mem() ? NULL : __real_realloc(p, n); }
+
+/* Вместо дампа ядра даём счётчики с комментариями правил. */
+static const char *counter_name;
+static int partial_dump;
+int __wrap_nfd_chain_rules(uint8_t family, const char *table, const char *const *chains,
+                           size_t n, nfd_rule_fn fn, void *arg) {
+    (void)family; (void)table; (void)chains; (void)n;
+    if (counter_name) {
+        char comment[96];
+        snprintf(comment, sizeof(comment), "steer:%s", counter_name);
+        fn(arg, comment, 1, 7, 700);
+        return partial_dump ? ENOBUFS : 0;
+    }
+    for (int i = 0; i < 80; i++) {
+        char comment[32];
+        snprintf(comment, sizeof(comment), "steer:c%d", i);
+        /* На 33-м имени вырос массив счётчиков, а под новый индекс памяти нет. */
+        if (i == 32) fail_at = 2;
+        fn(arg, comment, 1, i, 700);
+    }
+    return 0;
+}
+
+static int counter_growth(void *arg) {
+    (void)arg;
+    unsigned long p, b;
+    counters_load();
+    return counter_find("c79", 0, &p, &b) || p != 79;
+}
+
+static void t_counters(void) {
+    check("после отказа роста индекса не зацикливаемся", 1,
+          memcap_run(counter_growth, NULL, 16, 2) >= 0);
+    unsigned long p, b;
+    counter_name = "incomplete";
+    partial_dump = 1;
+    counters_load();
+    check("счётчик из оборванного дампа не попал в сумму", -1, counter_find(counter_name, 0, &p, &b));
+    partial_dump = 0;
+    counters_load();
+    check("полный дамп читается", 0, counter_find(counter_name, 0, &p, &b));
+    counter_name = NULL;
+}
 
 static int rules_oom(void *arg) {
     (void)arg;
@@ -838,6 +882,7 @@ int main(void) {
     plugroot();
     put("d.lst", "example.com\n");
     if (!plat()->local_channels) t_nft_probe();
+    t_counters();
     t_tree();
     t_router_basic();
     if (!plat()->local_channels) {
