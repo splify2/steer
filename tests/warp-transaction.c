@@ -519,17 +519,17 @@ static void choose(void) {
     w.candidates.pt[0] = a;
     w.candidates.pt[1] = b;
     w.tol_ms = 10;
-    assert(!replacement(&w, m, 1) && replacement(&w, m, 0));
+    assert(!replacement(&w, m, 1, 0) && replacement(&w, m, 0, 0));
     strcpy(m->bad_ip, b.ip);
     m->bad_port = b.port;
     m->bad_until = mono_s() + 100;
-    check_owner(!replacement(&w, m, 0) && mq_point_busy(&w, m, b.ip, b.port), "пауза снятой точки по BOOTTIME");
+    check_owner(!replacement(&w, m, 0, 0) && mq_point_busy(&w, m, b.ip, b.port), "пауза снятой точки по BOOTTIME");
     verify_offset += 101;
-    check_owner(replacement(&w, m, 0) && !mq_point_busy(&w, m, b.ip, b.port), "повтор после паузы точки");
+    check_owner(replacement(&w, m, 0, 0) && !mq_point_busy(&w, m, b.ip, b.port), "повтор после паузы точки");
     verify_offset -= 101;
     m->bad_until = 0;
     w.candidates.pt[1].rtt = 2;
-    assert(replacement(&w, m, 1));
+    assert(replacement(&w, m, 1, 0));
     w.candidates.n = 3;
     struct wb_candidate *shared = w.candidates.pt + 1, *other = w.candidates.pt + 2;
     strcpy(shared->colo, "FRA");
@@ -537,9 +537,9 @@ static void choose(void) {
     *other = *shared;
     strcpy(other->colo, "AMS");
     other->port = 501;
-    assert(replacement(&w, m, 0) == other);
+    assert(replacement(&w, m, 0, 0) == other);
     w.candidates.n = 2;
-    assert(replacement(&w, m, 0) == shared);
+    assert(replacement(&w, m, 0, 0) == shared);
 }
 static void recovery_repick(void) {
     struct member *m = members + 2;
@@ -580,6 +580,14 @@ static void recovery_repick(void) {
     assert(!wb_conf_pair(m->conf_path, &disk) && disk.mask == 2 && disk.junk == 1);
     assert(m->pair.mask == disk.mask && m->pair.junk == disk.junk && saved.mask == disk.mask && saved.junk == disk.junk);
     assert(!w.ports_stale && access("warp-ports", F_OK) < 0);
+    /* После обрыва разведка нашла только текущую пару с прежней маской.
+     * Ручной repick не меняется. Автомат должен проверить её ключом члена. */
+    m->ok = 0;
+    m->transport_down = forbid_post = w.obfs = 1;
+    m->fails = WB_FAILS;
+    assert(!replacement(&w, m, 0, 0));
+    assert(auto_one(&w, 2, 0) && m->ok && !unexpected_posts && staged_refreshes == staged + 2);
+    forbid_post = w.obfs = 0;
     fclose(w.snapshot);
     w.snapshot = NULL;
     puts("PASS AWG recovery: two failed refreshes, retry gap, closed stdin, stale port cache removed, verified pair persisted");
@@ -792,7 +800,7 @@ static void country_repair(void) {
     fallback_trace = 0;
     assert(!result.error && !withdrawn && !m->country_withdrawn && m->ok &&
            !strcmp(m->ip, "192.0.2.77") && !strcmp(m->country_reason, WB_COUNTRY_RESERVE));
-    assert(!replacement(&w, m, 0));
+    assert(!replacement(&w, m, 0, 0));
     fclose(w.snapshot);
     w.snapshot = NULL;
     puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");

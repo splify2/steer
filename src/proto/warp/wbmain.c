@@ -1705,7 +1705,7 @@ static const struct wb_candidate *find_token(struct wb *w, struct member *m, con
     const struct wb_candidate *c = ok ? wb_candidate_find(&w->candidates, &b, mono_s(), work->t.candidate) : NULL;
     return c && c->ru_fallback && (m->strict || m->ok) ? NULL : c;
 }
-static const struct wb_candidate *replacement(struct wb *w, struct member *m, int flags) {
+static const struct wb_candidate *replacement(struct wb *w, struct member *m, int flags, int retry_current) {
     const struct wb_candidate *best = NULL, *cur = NULL;
     int rank = 6;
     for (int k = 0; k < w->candidates.n; k++) {
@@ -1759,6 +1759,9 @@ static const struct wb_candidate *replacement(struct wb *w, struct member *m, in
                 return NULL;
         }
     }
+    /* Разведка видит только текущую точку. Перед заменой ключа ещё
+     * раз поднимем её с ключом члена. Ручному repick нужна другая пара. */
+    if (!best && cur && !m->ok && m->awg && retry_current) return cur;
     if (!best && cur && !m->ok && m->awg && w->candidate_shape.i1[0] && wb_pair_valid(w->candidate_shape.pair) &&
         (!wb_pair_valid(m->pair) || pair_index(m->pair) != pair_index(w->candidate_shape.pair)))
         return cur; /* тот же адрес с новым, проверенным сочетанием — не старая конфигурация */
@@ -1927,7 +1930,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                     goto out;
                 }
             } else
-                cand = replacement(w, m, work->t.flags);
+                cand = replacement(w, m, work->t.flags, detect_key && m->transport_down);
             if (!cand && act != WB_ROTATE) {
                 if (m->ok && (work->t.flags & WB_IMPROVE))
                     r->state = "unchanged";
