@@ -238,6 +238,12 @@ int cmd_hysteria2_probe(const struct pk_out *po, const char *out_name, int node,
 /* ---- файл состояния для status и diag --------------------------------------------------------- */
 
 static const struct hy2_node *g_cur;
+/* До результата первого потока lazy готов принять трафик. Отсутствие
+ * рабочего QUIC само по себе не является ни отказом, ни ответом узла. */
+static int g_first_result, g_lazy_down, g_watch_on;
+static int lazy_idle(const struct hy2_node *node) {
+    return node->lazy && !__atomic_load_n(&g_first_result, __ATOMIC_ACQUIRE);
+}
 
 /* СТРАНА ВЫХОДА. node_cc — по флагу в имени узла, geo_cc — какую видят сайты через выход (одна проверка
  * geo.c после подъёма: узел у hysteria2 на ходу не меняется — клиент перезапускается). Поля состояния
@@ -274,6 +280,8 @@ static char *g_state_last;
 static void state_write(void) {
     struct hy2c_status s;
     hy2c_status(&s);
+    if (g_cur->lazy && !__atomic_load_n(&g_lazy_down, __ATOMIC_ACQUIRE) &&
+        (lazy_idle(g_cur) || __atomic_load_n(&g_watch_on, __ATOMIC_ACQUIRE))) s.up = 1;
     char *buf = NULL;
     size_t bn = 0;
     FILE *f = open_memstream(&buf, &bn);
@@ -310,11 +318,22 @@ static void state_write(void) {
     } else free(buf);
 }
 
+static char geo_dev[16];
+static void start_geo(void) {
+    pthread_t gt;
+    if (pthread_create(&gt, NULL, geo_thread, geo_dev) == 0) pthread_detach(gt);
+}
+
 static void *state_thread(void *arg) {
+    int deferred = g_cur->lazy && geo_dev[0];
     (void)arg;
     for (;;) {
         /* Имя узла разрешается тут, а не в цикле рабочего: getaddrinfo блокирует (hy2conn.c). */
         hy2c_refresh_addr();
+        if (deferred && hy2c_alive()) {
+            deferred = 0;
+            start_geo();
+        }
         state_write();
         struct timespec ts = { 3, 0 };
         nanosleep(&ts, NULL);
@@ -335,7 +354,7 @@ static int g_nw_period_s = NW_PERIOD_S;
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int on, streak, kick, path_lost, retry_kick;
+    int streak, kick, path_lost, retry_kick;
     uint64_t retry_event_after, retry_not_before;
     struct peer_path path;
     const struct hy2_node *nodes;
@@ -367,6 +386,7 @@ static void nw_signal_retry(void) {
 
 static void nw_network(int event) {
     const struct hy2_node *cur = &g_nw.nodes[g_nw.cur];
+    if (lazy_idle(cur)) return;
     struct peer_path old = g_nw.path, now = peer_route(cur->host, nw_peer_mark);
     if (now.state == PEER_UNKNOWN) return;
     int moved = old.state == PEER_UP && now.state == PEER_UP && old.ifindex != now.ifindex;
@@ -388,6 +408,7 @@ static void nw_network(int event) {
 }
 
 static void nw_up(int watch) {
+    __atomic_store_n(&g_lazy_down, 0, __ATOMIC_RELEASE);
     if (g_nw.dev[0] && watch)
         evline_emit("up", "watch", EVLINE_INT, 1L, "dev", EVLINE_STR, g_nw.dev, (const char *)NULL);
     else if (g_nw.dev[0])
@@ -400,14 +421,18 @@ static void nw_up(int watch) {
 
 /* Исход открытия потока (от дайлера): серия отказов зовёт проверку раньше срока. */
 void hy2_watch_seen(int rc) {
-    if (!__atomic_load_n(&g_nw.on, __ATOMIC_ACQUIRE)) return;
+    int expected = 0;
+    int first = !__atomic_load_n(&g_first_result, __ATOMIC_RELAXED) &&
+                __atomic_compare_exchange_n(&g_first_result, &expected, rc ? -1 : 1, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&g_watch_on, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_nw.mu);
     int kick;
     if (rc == 0) {
         g_nw.streak = 0;
         kick = g_nw.initial;   /* не приговор: разбудить слежку, пусть сверит QUIC */
     } else {
-        kick = ++g_nw.streak >= NW_STREAK;
+        kick = ++g_nw.streak >= NW_STREAK || (first && g_nw.nodes[g_nw.cur].lazy);
     }
     if (kick) {
         g_nw.kick = 1;
@@ -449,6 +474,7 @@ static int nw_wait(uint64_t due, int up) {
  * ней по шесть знаков на байт), обрезка по границе знака UTF-8. Довод — pl_down_event в src/tunnel/pool.c. */
 #define NW_WHY_ESC 440
 static void nw_down(const char *why) {
+    __atomic_store_n(&g_lazy_down, 1, __ATOMIC_RELEASE);
     char w[160];
     size_t n = 0, esc = 0;
     for (const unsigned char *s = (const unsigned char *)why; *s && n + 1 < sizeof(w); ) {
@@ -555,6 +581,10 @@ static void *nw_thread(void *arg) {
         pthread_mutex_lock(&g_nw.mu);
         if (nw_wait(due, up)) retry = WATCH_RETRY_FIRST_MS;
         pthread_mutex_unlock(&g_nw.mu);
+        if (up && lazy_idle(cur)) {
+            due = nw_now_ms() + (uint64_t)g_nw_period_s * 1000ull;
+            continue;
+        }
         if (up) {
             /* Соединение туннеля с узлом живо (поднято, и узел отвечает на PING) — это и есть
              * ответ проверки: отдельное рукопожатие и авторизация раз в interval ничего к нему не
@@ -658,6 +688,7 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
     g_nw.sel = sel;
     g_nw.sel_n = sel_n;
     g_nw.cur = cur;
+    checked |= nodes[cur].lazy;
     g_nw.initial = !checked;
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -676,7 +707,9 @@ static void watch_start(const struct hy2_node *nodes, const int *sel, size_t sel
         return;
     }
     if (nw_watch_path) peer_watch_start(&nw_pathwatch, nw_network);
-    __atomic_store_n(&g_nw.on, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_watch_on, 1, __ATOMIC_RELEASE);
+    if (nodes[cur].lazy && __atomic_load_n(&g_first_result, __ATOMIC_ACQUIRE) < 0)
+        g_nw.kick = 1;   /* рабочий мог получить отказ ещё до запуска сторожа */
     if (checked) nw_up(1);
     pthread_mutex_unlock(&g_nw.mu);
 }
@@ -711,18 +744,15 @@ struct ready_arg {
  * (docs/ctl.md); без демона его не ставит никто — об этом одна строка в журнал. */
 static void h2_ready(void *arg, const char *dev) {
     const struct ready_arg *ra = arg;
+    if (geo_trace_exit && !getenv("STEER_NO_EXIT_TRACE") && dev && dev[0])
+        snprintf(geo_dev, sizeof geo_dev, "%s", dev);
     pthread_t st;
     int err = pthread_create(&st, NULL, state_thread, NULL);
     if (!err) pthread_detach(st);
     else fprintf(stderr, LOG_W2 "поток состояния не создался (%s) — состояние и адрес узла "
                                 "не будут обновляться\n", strerror(err));
     watch_start(ra->nodes, ra->sel, ra->sel_n, ra->cur, ra->checked, dev);
-    if (geo_trace_exit && !getenv("STEER_NO_EXIT_TRACE") && dev && dev[0]) {
-        static char gdev[16];
-        static pthread_t gt;
-        snprintf(gdev, sizeof(gdev), "%s", dev);
-        if (pthread_create(&gt, NULL, geo_thread, gdev) == 0) pthread_detach(gt);
-    }
+    if (!ra->nodes[ra->cur].lazy && geo_dev[0]) start_geo();
     if (!evline_enabled())
         fprintf(stderr, LOG_I2 "%s поднят; маршрут выхода к нему ставит демон — без демона "
                         "таблица выхода не тронута\n", dev);
@@ -744,7 +774,6 @@ void hy2_test_ready(const struct hy2_node *node, const int *id, const char *dev)
 }
 #endif
 
-static const char *g_race_out;
 static void hy_race_start(void *arg, int id, size_t k, size_t n) {
     (void)arg; (void)id;
     h2_probe_report("running", (int)k, (int)n);
@@ -754,11 +783,48 @@ static void hy_race_fail(void *arg, int id, const char *why) {
     fprintf(stderr, LOG_I2 "%s — %s\n", ((const struct hy2_node *)arg)[id].name, why);
 }
 
+/* На холодном старте гоняются только обычные узлы. Первый lazy остаётся
+ * запасным. После подтверждённого отказа нужна новая проверка всех кандидатов,
+ * иначе пришлось бы вслепую снова выбрать тот же недоступный узел. */
+static int hy_choose(struct hy2_node *nodes, const int *sel, size_t n) {
+    const char *retry = getenv("STEER_HY2_RESELECT");
+    int fallback = -1, *eager = NULL;
+    if (!retry || strcmp(retry, "1")) {
+        for (size_t i = 0; i < n; i++) {
+            if (nodes[sel[i]].lazy) { fallback = sel[i]; break; }
+        }
+        if (fallback >= 0) {
+            eager = calloc(n, sizeof *eager);
+            if (!eager) return fallback;
+            size_t k = 0;
+            for (size_t i = 0; i < n; i++)
+                if (!nodes[sel[i]].lazy) eager[k++] = sel[i];
+            sel = eager;
+            n = k;
+        }
+    }
+    int chosen = -1;
+    if (n) {
+        char why[256];
+        struct pool_race pr = { .n = n, .ids = sel, .probe = hy_race_probe, .arg = nodes,
+                                .on_start = hy_race_start, .on_fail = hy_race_fail };
+        chosen = pool_race_first(&pr, why, sizeof why);
+        if (chosen >= 0) fprintf(stderr, LOG_I2 "выбран %s (%s)\n", nodes[chosen].name, why);
+    }
+    free(eager);
+    return chosen >= 0 ? chosen : fallback;
+}
+
+#ifdef STEER_HY2_INITIAL_READY_TEST
+int hy2_test_choose(struct hy2_node *nodes, const int *sel, size_t n) {
+    return hy_choose(nodes, sel, n);
+}
+#endif
+
 int cmd_hysteria2(const struct pk_out *po) {
     if (device_name_reserved(po->tun.device))
         pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
-    const char *out_name = po->tun.name;
     size_t cnt = 0;
     struct hy2_sub_stats st;
     int rc = load_nodes(po, &cnt, &st);
@@ -800,18 +866,7 @@ int cmd_hysteria2(const struct pk_out *po) {
                         "исключение и подписку\n", before);
         return 1;
     }
-    int chosen = -1;
-    if (pk_node_named(o)) {
-        chosen = sel[0];
-    } else {
-        /* Кандидаты — наперегонки (pool_race_first, I-535), как у VLESS. */
-        char why[256];
-        g_race_out = out_name;
-        struct pool_race pr = { .n = sel_n, .ids = sel, .probe = hy_race_probe, .arg = nodes,
-                                .on_start = hy_race_start, .on_fail = hy_race_fail };
-        chosen = pool_race_first(&pr, why, sizeof why);
-        if (chosen >= 0) fprintf(stderr, LOG_I2 "выбран %s (%s)\n", nodes[chosen].name, why);
-    }
+    int chosen = pk_node_named(o) ? sel[0] : hy_choose(nodes, sel, sel_n);
     if (chosen < 0) {
         h2_probe_report("failed", 0, (int)sel_n);
         evline_emit("down", "why", EVLINE_STR, "ни один узел подписки не отвечает", (const char *)NULL);

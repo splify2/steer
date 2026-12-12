@@ -19,12 +19,13 @@ void hy2_test_ready(const struct hy2_node *, const int *, const char *);
 
 void hy2c_refresh_addr(void) { abort(); }
 void hy2_test_state(const struct hy2_node *node);
-static int writing, calls, fail_write, fail_close, check_reno;
+static int check_idle, writing, calls, fail_write, fail_close, check_reno;
 void hy2c_status(struct hy2c_status *s) { assert(writing); memset(s,0,sizeof *s); }
 const struct pk_out *pk_out(void) { assert(writing); return NULL; }
 int pk_status_write(const struct pk_out *o, const char *json) {
     (void)o;
     assert(writing && json && strstr(json,"\"flows\":0"));
+    if (check_idle) assert(strstr(json,"\"up\":true,\"hs_ms\":0"));
     if (check_reno) assert(strstr(json,"\"cc\":\"reno\""));
     calls++;
     return fail_write ? -1 : 0;
@@ -40,7 +41,7 @@ int __wrap_pthread_detach(pthread_t t) { (void)t; detached++; return 0; }
 static int step[2], reply[2], events[2];
 static int fail_create;
 static time_t now;
-static const struct hy2_node node = {.name = "local"};
+static struct hy2_node node = {.name = "local"};
 static const int id = 0;
 static const char up[] = "{\"ev\":\"up\",\"watch\":1,\"dev\":\"hy\"}\n";
 static const char down[] = "{\"ev\":\"down\",\"why\":\"no auth\"}\n";
@@ -71,9 +72,14 @@ int hy2_probe_watch(const struct hy2_node *n, int secs, char *why, size_t cap,
     int ms;
     return initial ? hy2_probe_initial(n, secs, why, cap) : hy2_probe(n, secs, why, cap, &ms);
 }
+int hy2_test_choose(struct hy2_node *, const int *, size_t);
+static size_t race_count;
+static int race_result;
 int pool_race_first(const struct pool_race *r, char *why, size_t cap) {
-    (void)r; (void)why; (void)cap;
-    abort(); /* Only the named node is eligible. */
+    assert(race_count && r->n == race_count);
+    assert(r->ids[0] == (race_count == 1 ? 1 : 2));
+    snprintf(why,cap,"проверка");
+    return race_result;
 }
 
 int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
@@ -87,6 +93,10 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *t) {
 }
 int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *t) {
     assert(t->tv_sec > now);
+    if (node.lazy && !now) {
+        now = t->tv_sec;
+        return ETIMEDOUT;
+    }
     if (t->tv_sec - now == 1) { /* Down: advance the recovery deadline. */
         now = t->tv_sec;
         return ETIMEDOUT;
@@ -109,7 +119,7 @@ static void expect_events(const char *want) {
 static void kick(void) { for (int i = 0; i < 3; i++) hy2_watch_seen(-1); }
 static void miss(void) { at('A'); answer(0); at('P'); answer(0); at('A'); answer(0); }
 
-enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, NO_WATCHER };
+enum scenario { COLD_PROBE, COLD_WORKER, COLD_CONFIRM, COLD_DOWN, CHECKED, LAZY, NO_WATCHER };
 static void run(enum scenario scenario) {
     alarm(5); /* A blocked ready or a lost signal fails the fixture. */
     assert(pipe(step) == 0 && pipe(reply) == 0 && pipe2(events, O_NONBLOCK) == 0);
@@ -124,8 +134,16 @@ static void run(enum scenario scenario) {
         hy2_watch_seen(0); kick(); expect_events("");
         return;
     }
+    node.lazy = scenario == LAZY;
     hy2_test_watch_start(&node, &id, 1, 0, scenario == CHECKED, "hy");
-    if (scenario == CHECKED) {
+    if (scenario == LAZY) {
+        at('I'); /* Полный интервал без трафика не запускает пробу. */
+        expect_events(up);
+        hy2_watch_seen(-1);
+        miss(); at('C'); expect_events("");
+        kick(); miss(); at('P'); expect_events(down);
+        answer(1); at('I');
+    } else if (scenario == CHECKED) {
         at('I'); /* No extra probe on startup. */
     } else {
         at('A'); answer(0);
@@ -181,6 +199,11 @@ int main(void) {
     strcpy(other.name, "reno");
     hy2_test_state(&other);
     assert(calls == 3);
+    check_reno = 0;
+    other.lazy = check_idle = 1;
+    strcpy(other.name, "lazy");
+    hy2_test_state(&other);
+    assert(calls == 4);
     writing = 0;
     hy2_test_underlay(12);
     assert(probe_idle == 12);
@@ -197,6 +220,20 @@ int main(void) {
             return 1;
         }
     }
+    struct hy2_node nodes[3] = { {.lazy=1}, {.lazy=0}, {.lazy=1} };
+    const int ids[] = {2,0,1};
+    unsetenv("STEER_HY2_RESELECT");
+    assert(hy2_test_choose(nodes,ids,2) == 2);
+    race_count = 1;
+    race_result = 1;
+    assert(hy2_test_choose(nodes,ids,3) == 1);
+    race_result = -1;
+    assert(hy2_test_choose(nodes,ids,3) == 2);
+    setenv("STEER_HY2_RESELECT","1",1);
+    race_count = 3;
+    assert(hy2_test_choose(nodes,ids,3) == -1);
+    race_result = 0;
+    assert(hy2_test_choose(nodes,ids,3) == 0);
     puts("hy2initialreadymatch: ok");
     return 0;
 }
