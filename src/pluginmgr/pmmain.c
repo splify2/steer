@@ -1548,6 +1548,8 @@ out_nojob:
     pm_unlock();
 out:
     fflush(stdout);
+    for (size_t i = 0; i < x.nup; i++) { free(x.up[i].name); free(x.up[i].kind); }
+    free(x.up);
     pm_mcache_free(&x);
     pm_state_free(&x.st);
     pm_repos_free(&x.repos);

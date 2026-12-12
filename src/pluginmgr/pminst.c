@@ -265,12 +265,8 @@ void pm_event(struct pm_ctx *x, const char *id, const char *state, const char *v
     free(buf);
 }
 
-/* Демон отвечает status с кодом 0 — спека прочитана. Нет — отказ plugin-reload не вина плагина:
- * спека была негодной и до него. */
-static int daemon_spec_ok(struct pm_ctx *x);
-
-/* Выходы видов плагина, которые сейчас подняты (по status демона). */
-struct outs { char **v; size_t n; };
+/* Имена принадлежат снимку команды. */
+struct outs { const char **v; size_t n; };
 
 static int kind_matches(const char *status_kind, const struct ynode *kinds) {
     for (size_t i = 0; i < ynode_len(kinds); i++) {
@@ -300,31 +296,41 @@ static struct ydoc *daemon_status(struct pm_ctx *x) {
     return d;
 }
 
-static int daemon_spec_ok(struct pm_ctx *x) {
-    struct ydoc *d = daemon_status(x);
-    if (!d) return 0;
-    ydoc_free(d);
-    return 1;
+static int output_up(const struct ynode *v) {
+    return yn_bool(v, "up", 0) && !yn_bool(v, "failed", 0);
 }
 
-static void outs_up(struct pm_ctx *x, const struct ynode *kinds, struct outs *o) {
-    memset(o, 0, sizeof(*o));
-    if (!ynode_len(kinds)) return;
+/* Даже предварительный plugin-reload заново применяет спеку. Между запуском
+ * помощника и проверкой сторожа нерабочий выход может выглядеть поднятым.
+ * Снимок общий для группы и для последовательных установок одной команды
+ * (например, update сначала меняет библиотеку). Весь status не храним. */
+static void status_before(struct pm_ctx *x) {
+    if (x->status_taken) return;
+    x->status_taken = 1;
     struct ydoc *d = daemon_status(x);
     if (!d) return;
+    x->spec_ok = 1;
     const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
-    for (size_t i = 0; i < ynode_len(outs); i++) {
+    for (size_t i = 0; outs && outs->kind == YN_MAP && i < ynode_len(outs); i++) {
         const struct ynode *v = ynode_val_at(outs, i);
         const char *k = yn_str(v, "kind");
-        if (!k || !kind_matches(k, kinds) || !yn_bool(v, "up", 0)) continue;
-        o->v = pm_realloc(o->v, sizeof(char *) * (o->n + 1));
-        o->v[o->n++] = pm_strdup(ynode_key_at(outs, i)->str);
+        if (!k || !output_up(v)) continue;
+        x->up = pm_realloc(x->up, sizeof(*x->up) * (x->nup + 1));
+        x->up[x->nup].name = pm_strdup(ynode_key_at(outs, i)->str);
+        x->up[x->nup++].kind = pm_strdup(k);
     }
     ydoc_free(d);
 }
 
+static void outs_up(const struct pm_ctx *x, const struct ynode *kinds, const struct ynode *old, struct outs *o) {
+    for (size_t i = 0; i < x->nup; i++) {
+        if (!kind_matches(x->up[i].kind, kinds) && !kind_matches(x->up[i].kind, old)) continue;
+        o->v = pm_realloc(o->v, sizeof(*o->v) * (o->n + 1));
+        o->v[o->n++] = x->up[i].name;
+    }
+}
+
 static void outs_free(struct outs *o) {
-    for (size_t i = 0; i < o->n; i++) free(o->v[i]);
     free(o->v);
     memset(o, 0, sizeof(*o));
 }
@@ -390,7 +396,7 @@ static int wait_outs(struct pm_ctx *x, const struct outs *o, int timeout_s, stru
         if (d) {
             const struct ynode *outs = ynode_get(ydoc_root(d), "outputs");
             for (size_t i = 0; i < o->n && !down; i++)
-                if (!yn_bool(ynode_get(outs, o->v[i]), "up", 0)) down = o->v[i];
+                if (!output_up(ynode_get(outs, o->v[i]))) down = o->v[i];
             if (!down) { ydoc_free(d); rc = 0; break; }
         }
         long long now_ms = mono_ms();
@@ -2188,6 +2194,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         }
         marker = path;
     }
+    status_before(x);
     if (system_deps(x, id, m, &sys, &nsys, e) != 0) goto out_stage;
     if (run_script(id, stage, m, "postinst", "--check", e) != 0) goto out_stage;
     if (abi_check(x, id, mver, m, stage, res, e) != 0) goto out_stage;
@@ -2200,10 +2207,9 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
     {
         /* Выходы видов прежней и новой версии, поднятые до обновления. */
         const struct ynode *k = ynode_get(ynode_get(m, "steer"), "kinds");
-        if (!ynode_len(k) && oldman) k = ynode_get(ynode_get(ydoc_root(oldman), "steer"), "kinds");
-        outs_up(x, k, &before);
+        const struct ynode *ok = oldman ? ynode_get(ynode_get(ydoc_root(oldman), "steer"), "kinds") : NULL;
+        outs_up(x, k, ok, &before);
     }
-    int spec_ok = x->no_daemon ? 1 : daemon_spec_ok(x);
     /* Что говорило ядро о перечитывании плагинов ДО установки: прежняя ошибка — не вина этого плагина. */
     if (!x->defer) x->before_bad = !x->no_daemon && pm_daemon_reload(x, &x->before_err) != 0;
     if (oldman) {
@@ -2288,7 +2294,7 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         pm_progress(x, "проверка здоровья %s", id);
         if (pm_daemon_reload(x, &he) != 0) {
             char *self[] = { (char *)id };
-            if (!spec_ok) pm_progress(x, "спека не читалась и до установки — %s", he.msg);
+            if (!x->spec_ok) pm_progress(x, "спека не читалась и до установки — %s", he.msg);
             else if (x->before_bad && !strcmp(x->before_err.msg, he.msg)) pm_progress(x, "перечитывание плагинов не удавалось и до установки — %s", he.msg);
             else if (!abi_blame_others(x, self, 1, he.msg)) healthy = 0;
         }
@@ -2461,6 +2467,7 @@ static int group_end(struct pm_ctx *x, int rc, struct pm_result *res, struct pm_
 static void group_begin(struct pm_ctx *x) {
     if (x->defer) return;
     x->defer = 1;
+    status_before(x);
     x->before_bad = !x->no_daemon && pm_daemon_reload(x, &x->before_err) != 0;
 }
 
@@ -2761,7 +2768,7 @@ int pm_set_enabled(struct pm_ctx *x, const char *id, int on, struct pm_err *e) {
         }
         ydoc_free(man);
     }
-    int spec_ok = x->no_daemon ? 1 : daemon_spec_ok(x);
+    if (on) status_before(x);
     pm_inst_set(&inst->state, on ? "enabled" : "disabled");
     pm_inst_set(&inst->why, NULL);
     struct pm_err se = {0};
@@ -2769,7 +2776,7 @@ int pm_set_enabled(struct pm_ctx *x, const char *id, int on, struct pm_err *e) {
     platform_write(x);
     struct pm_err re = {0};
     if (pm_daemon_reload(x, &re) != 0) {
-        if (on && spec_ok) {
+        if (on && x->spec_ok) {
             inst = pm_state_find(&x->st, id);
             pm_inst_set(&inst->state, "failed");
             pm_inst_set(&inst->why, re.msg);

@@ -1,5 +1,6 @@
 """Обновление после отката migrate. Ключи и локальный HTTP-сервер даёт pluginmgrmatch.sh."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -57,16 +58,46 @@ def plugin(*args, rc=0, **env):
 
 
 class Daemon(socketserver.StreamRequestHandler):
-    """Перечитывание всей новой группы перед перезапуском ядра не удалось."""
+    """Ответы сокета ядра до и после перечитывания плагинов."""
     def handle(self):
         cmd = self.rfile.readline().split()
         if cmd[0] == b"plugin-event":
             self.rfile.read(int(cmd[1]))
+        mode = self.server.mode
+        if cmd[0] == b"plugin-reload":
+            self.server.reloads += 1
         refuse = mode == "reload" and cmd[0] == b"plugin-reload" and installed() == new
         reply = dict(code=int(refuse), stdout="{}", stderr="сбой reload" if refuse else "")
         if mode == "output" and cmd[0] == b"status":
             reply["stdout"] = json.dumps({"outputs": {"vpn": {"kind": "vless", "up": installed() != new}}})
+        if mode in ("transient", "failed", "lost", "revived") and cmd[0] == b"status":
+            # После предварительного reload помощник уже запустился, но сторож
+            # ещё не вернул отказ. До и после обновления узел мёртв.
+            active = self.server.reloads > 0 and installed()["vless"] == old["vless"]
+            was_up = mode == "lost" or (mode == "revived" and self.server.reloads == 0)
+            up = was_up or (mode == "transient" and active) or (mode == "failed" and not self.server.reloads)
+            dead = not was_up and not (mode == "transient" and active)
+            if mode == "lost" and installed()["vless"] == new["vless"]:
+                dead = True
+            reply["stdout"] = json.dumps({"outputs": {
+                "loc_2p2num": dict(kind="vless", up=up, failed=dead),
+                "other": dict(kind="vless", up=True)}})
         self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+@contextmanager
+def daemon(mode):
+    sock = str(base / "daemon.sock")
+    with socketserver.UnixStreamServer(sock, Daemon) as server:
+        server.mode = mode
+        server.reloads = 0
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,))
+        worker.start()
+        try:
+            yield sock
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def installed():
@@ -102,16 +133,9 @@ for mode, reason in errors.items():
         if mode == "archive":
             # Обрыв установки последнего пакета ещё до общей проверки.
             shutil.rmtree(seed / "vless/2.4.10")
-        sock = str(base / "daemon.sock")
-        with socketserver.UnixStreamServer(sock, Daemon) as server:
-            worker = threading.Thread(target=server.serve_forever, args=(0.02,))
-            worker.start()
-            try:
-                result = plugin("migrate", rc=1, STEER_SOCKET=sock,
-                                STEER_SPEC=str(base / "no-spec"), STEER_PLUGIN_TXN="kmod-tun")
-            finally:
-                server.shutdown()
-                worker.join()
+        with daemon(mode) as sock:
+            result = plugin("migrate", rc=1, STEER_SOCKET=sock,
+                            STEER_SPEC=str(base / "no-spec"), STEER_PLUGIN_TXN="kmod-tun")
         assert reason in result["error"], result
         assert installed() == old
         if mode == "output":
@@ -150,6 +174,22 @@ def check(label, ok, result):
         failed += 1
         print("FAIL", label, result)
 
+
+# Вся команда сравнивает со снимком до первого reload, даже когда
+# update сначала обновляет библиотеку, а потом её зависимых.
+for mode in ("transient", "failed", "lost", "revived"):
+    for action in ("migrate", "update"):
+        base, state, data = scenario(mode + "-" + action)
+        if action == "migrate":
+            shutil.copytree(repo, base / "SEED")
+        with daemon(mode) as sock:
+            result = plugin(action, rc=None, STEER_SOCKET=sock, STEER_SPEC=str(base / "no-spec"))
+        bad = {k for k, v in json.loads(state.read_text())["plugins"].items() if v["bad_versions"]}
+        if mode in ("lost", "revived"):
+            check((mode, action), not result["ok"] and bad == {"vless"} and
+                  installed()["vless"] == old["vless"], result)
+        else:
+            check((mode, action), result["ok"] and installed() == new and not bad, result)
 
 # Нельзя обойти запрет автообновления через зависимость другого плагина.
 for label, props in (("manual", dict(auto_update=False)), ("pinned", dict(pinned=old["net1"])),

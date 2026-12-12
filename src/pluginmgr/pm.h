@@ -225,6 +225,7 @@ const char *pm_compat_why(const struct pm_target *t, const struct ynode *compat,
                           size_t n);
 
 /* ---- общий контекст команды ---- */
+struct pm_output { char *name, *kind; };
 struct pm_ctx {
     struct pm_state st;
     struct pm_repos repos;
@@ -239,6 +240,8 @@ struct pm_ctx {
     size_t nundo;
     struct pm_err before_err;    /* ошибка plugin-reload до установки (before_bad) */
     int before_bad;
+    int status_taken, spec_ok;
+    struct pm_output *up; size_t nup; /* работали до первого plugin-reload команды */
     int install_degraded;       /* журнал оставлен: эту команду нельзя продолжать */
     const char *pkg_tx;          /* --pkg ИМЯ: менеджер зовёт скрипт этого системного пакета изнутри
                                     транзакции apk/opkg — пакет считается стоящим, база заперта */
