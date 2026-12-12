@@ -49,8 +49,6 @@ void pm_err_arg(struct pm_err *e, const char *name, const char *val);
 /* Число и восьмеричный режим строкой для подстановок (буферы по кругу, живут до восьми вызовов). */
 const char *pm_itoa(long long v);
 const char *pm_oct(unsigned v);
-/* Отказ как объект JSON одной строкой с ok:false, error, code, args. */
-void pm_err_json(const struct pm_err *e, char *buf, size_t cap);
 
 /* ---- пути (pmutil.c). Подмены — переменные окружения STEER_PLUGIN_* (стенды). ---- */
 const char *pm_root(void);      /* /usr/lib/steer/plugins            STEER_PLUGIN_DIR */

@@ -64,14 +64,6 @@ const char *pm_oct(unsigned v) {
     return r;
 }
 
-void pm_err_json(const struct pm_err *e, char *buf, size_t cap) {
-    struct err t;
-    snprintf(t.msg, sizeof(t.msg), "%s", e->msg);
-    snprintf(t.code, sizeof(t.code), "%s", e->code);
-    snprintf(t.args, sizeof(t.args), "%s", e->args);
-    if (err_json(&t, buf, cap) < 0 && cap) buf[0] = 0;
-}
-
 void *pm_alloc(size_t n) {
     void *p = calloc(1, n ? n : 1);
     if (!p) { fputs("steer plugin: нет памяти\n", stderr); exit(1); }
