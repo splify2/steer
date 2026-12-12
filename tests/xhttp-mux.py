@@ -247,12 +247,74 @@ def packet_rotate():
         post(lab.accept(), 1, path + "/2", b"a")
 
 
+def zero_window():
+    with Lab("packet-up", interval=5) as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        path = request(a, 1)[":path"]
+        a.sendall(frame(4, 0, struct.pack("!HI", 4, 0)))
+        assert take(a, 4, 0) == (1, b"")
+        lab.cmd("w 0 3")
+        assert request(a, 3)[":path"] == path + "/0"
+        quiet(a)
+        a.sendall(frame(8, 3, struct.pack("!I", 1)) + frame(4, 0, struct.pack("!HI", 4, 8)))
+        take(a, 4, 0)
+        assert take(a, 0, 3)[1] == b"a"
+        assert take(a, 0, 3) == (1, b"")
+        post(a, 5, path + "/1", b"aa")
+
+
+def backpressure():
+    with Lab() as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        lab.cmd("o 1")
+        request(a, 3)
+        a.sendall(frame(1, 1, b"\x88", 4) + frame(1, 3, b"\x88", 4))
+        # Перестаём читать первый поток. Общий кредит продолжает поступать.
+        block = frame(0, 1, b"A"*16384)*2
+        total = 0
+        for _ in range(12):
+            a.sendall(block)
+            total += 32768
+            assert take(a, 8, 0)[1] == struct.pack("!I", 32768)
+            if not select.select([a], [], [], .12)[0]:
+                break
+            take(a, 8, 1)
+        else:
+            raise AssertionError("окно остановленного читателя осталось открытым")
+        a.sendall(frame(0, 3, b"B"))
+        lab.cmd("r 1 1")
+        lab.cmd(f"r 0 {total}")
+        assert take(a, 8, 1)[1] == struct.pack("!I", 32768)
+
+
+def peer_limit():
+    with Lab() as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        a.sendall(frame(4, 0, struct.pack("!HI", 3, 1)))
+        assert take(a, 4, 0) == (1, b"")
+        lab.cmd("o 1")
+        b = lab.accept()
+        request(b, 1)
+        lab.cmd("c 0")
+        assert take(a, 3, 1)[1] == struct.pack("!I", 8)
+        lab.cmd("o 2")
+        request(a, 3)
+        quiet(lab.up)
+
+
 tests = {"maxConcurrency": lambda: distribution(maxConcurrency=2),
          "cMaxReuseTimes": lambda: distribution(cMaxReuseTimes=2),
          "hMaxRequestTimes": lambda: distribution(hMaxRequestTimes=2),
          "maxConnections": connections, "окна": windows, "GOAWAY": drain,
          "hKeepAlivePeriod и hMaxReusableSecs": age, "downloadSettings": split,
-         "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate}
+         "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
+         "нулевое окно POST": zero_window, "медленный читатель": backpressure,
+         "предел потоков сервера и повторное использование": peer_limit}
 failed = 0
 for name, test in tests.items():
     try:

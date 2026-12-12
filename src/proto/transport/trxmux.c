@@ -215,6 +215,7 @@ static int request(struct session *s, enum xh_request_kind kind, const unsigned 
     c->requests = r;
     if (kind == XH_POST) {
         s->posts++;
+        x->seq++;          /* номер занят с отправкой HEADERS, даже при нулевом окне */
         c->requests_left--;
         if (sl_xh_layout_of(x->node.headers) != SL_XH_HEADER) {
             if (!r->h.send_win) {
@@ -227,7 +228,6 @@ static int request(struct session *s, enum xh_request_kind kind, const unsigned 
             if (!rc) rc = h2_end_stream(&r->h);
             if (rc) c->failure = rc;
         }
-        x->seq++;
     } else if (kind == XH_UP || x->mode == XH_STREAM_ONE) s->writer = r;
     return rc;
 }
