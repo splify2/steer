@@ -51,8 +51,19 @@ int main(int argc, char **argv) {
     REQUIRE(fd >= 0);
     struct xs_session s;
     int link = argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending"));
-    uint16_t mask = argc == 5 ? XS_TUN : link ? XS_LINK : XS_DOWN;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 ? 0 : link ? 1 : 2));
+    int dns = argc > 5 && !strcmp(argv[5], "dns");
+    uint16_t mask = argc == 5 ? XS_TUN : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns ? 0 : link ? 1 : 2));
+    if (dns) {
+        if (hub) REQUIRE(!xs_dns_serve(&s, c.resolver_port));
+        else {
+            uint8_t q[] = { 12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1 }, *r;
+            size_t rn;
+            REQUIRE(!xs_dns_query(&s, q, sizeof(q), &r, &rn));
+            REQUIRE(rn == sizeof(q) + 16 && r[rn-1] == 7);
+        }
+        goto done;
+    }
     if (argc > 5) {
         if (hub) REQUIRE(!xs_service_serve(&s, c.service_dir));
         else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==

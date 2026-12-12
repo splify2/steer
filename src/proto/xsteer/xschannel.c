@@ -27,7 +27,7 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
         if (take(st, &r, &n) || xs_hs_server_read(hs, sec, r, n, s->key)) return -1;
         for (size_t j = 0; j < c->peer_n; j++)
             if (!memcmp(c->peer[j].pub, s->key, 32)) s->peer = (int)j;
-        if (s->peer < 0) s->channel.mask &= (uint16_t)~XS_TUN;
+        if (s->peer < 0) s->channel.mask &= (uint16_t)~(XS_TUN | XS_DNS);
         if (!s->channel.mask ||
             xs_hs_server_write(hs, s->mtu, buf, sizeof(buf), &n, &s->tx, &s->rx) ||
             xs_stream_write_raw(st, buf, n) || take(st, &r, &n) ||

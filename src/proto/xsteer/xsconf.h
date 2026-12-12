@@ -125,6 +125,7 @@ struct xs_conf {
     struct xs_trust trust;
     char transport[5], service_dir[512];
     uint32_t brutal_bps;
+    int resolver_port;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;
     int      mtu;               /* 0 — вывести из MTU канала через xs_mtu() */

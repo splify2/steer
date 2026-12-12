@@ -112,6 +112,12 @@
         "prog": "bin/xsteer",
         "help": "скачать опубликованный объект через xdown",
         "usage": "ПРОФИЛЬ SHA256 НОВЫЙ"
+      },
+      {
+        "name": "xsteer-dns",
+        "prog": "bin/xsteer",
+        "help": "локальный UDP для xdns",
+        "usage": "ПРОФИЛЬ [--port ПОРТ]"
       }
     ]
   },

@@ -1940,10 +1940,14 @@ static void *v2_accept(void *arg) {
     struct v2_peer *p = calloc(1, sizeof(*p));
     uint16_t mask = XS_TUN;
     if (*g_conf.service_dir) mask |= XS_LINK | XS_DOWN;
+    if (g_conf.resolver_port) mask |= XS_DNS;
     if (p && !xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
         if (p->s.channel.mask != XS_TUN) {
             static _Atomic int active;
-            if (++active <= 8) xs_service_serve(&p->s, g_conf.service_dir);
+            if (++active <= 8) {
+                if (p->s.channel.mask == XS_DNS) xs_dns_serve(&p->s, g_conf.resolver_port);
+                else xs_service_serve(&p->s, g_conf.service_dir);
+            }
             active--;
             v2_close(p);
         } else if (send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);

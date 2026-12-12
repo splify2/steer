@@ -220,6 +220,148 @@ int xs_service_client(struct xs_session *s, struct xs_conf *c, struct xs_secrets
     return rc;
 }
 
+/* Принимаем один стандартный вопрос IN. До проверки имени и границ
+ * запись не покидает обработчик службы. */
+static size_t dns_question(const uint8_t *q, size_t n) {
+    if (n < 17 || n > 4096 || (q[2] & 0xf8) || q[4] || q[5] != 1 ||
+        q[6] || q[7] || q[8] || q[9]) return 0;
+    for (size_t i = 12; i < n && i < 267;) {
+        unsigned len = q[i++];
+        if (len > 63) return 0;
+        if (!len) {
+            if (n - i < 4 || q[i+2] || q[i+3] != 1 || ((q[i] << 8) | q[i+1]) >= 251) return 0;
+            return i + 4;
+        }
+        i += len;
+    }
+    return 0;
+}
+
+static int dns_answer(const uint8_t *q, size_t n, const uint8_t *r, size_t rn) {
+    size_t end = dns_question(q, n);
+    return end && rn >= end && rn <= 4096 && (r[2] & 0xf8) == 0x80 &&
+           !memcmp(q, r, 2) && !memcmp(q + 4, r + 4, 2) && !memcmp(q + 12, r + 12, end - 12);
+}
+
+static int loop_socket(int port, int server) {
+    if (port < 1 || port > 65535) return -1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                             .sin_port = htons((uint16_t)port) };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (server ? bind(fd, (void *)&a, sizeof(a)) : connect(fd, (void *)&a, sizeof(a))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int xs_dns_serve(struct xs_session *s, int port) {
+    if (s->channel.mask != XS_DNS || s->channel.mode) return -1;
+    int fd = loop_socket(port, 0);
+    if (fd < 0) return -1;
+    int count = 0;
+    while (count < 256) {
+        uint8_t op, *q, buf[4097];
+        size_t n;
+        uint32_t id;
+        if (read_frame(s, &op, &id, &q, &n) || op != 1 || !dns_question(q, n) ||
+            send(fd, q, n, 0) != (ssize_t)n) break;
+        struct pollfd f = { .fd = fd, .events = POLLIN };
+        if (poll(&f, 1, 2000) <= 0) break;
+        ssize_t k = recv(fd, buf, sizeof(buf), 0);
+        if (k <= 0 || !dns_answer(q, n, buf, (size_t)k) || emit(s, 2, id, buf, (size_t)k)) break;
+        count++;
+    }
+    close(fd);
+    return count ? 0 : -1;
+}
+
+int xs_dns_query(struct xs_session *s, const uint8_t *q, size_t n, uint8_t **r, size_t *rn) {
+    if (!dns_question(q, n) || s->channel.mask != XS_DNS) return -1;
+    uint8_t op;
+    uint32_t id, tag = ((uint32_t)q[0] << 8) | q[1];
+    if (emit(s, 1, tag, q, n) || read_frame(s, &op, &id, r, rn) || op != 2 || id != tag ||
+        !dns_answer(q, n, *r, *rn)) return -1;
+    return 0;
+}
+
+static int service_connect(const struct xs_conf *c) {
+    int fd = -1;
+    const struct xs_peer *pe = &c->peer[0];
+#ifdef STEER_NET1_PLUGIN_xsteer
+    if (!strcmp(c->transport, "quic")) {
+        struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
+            .sni = c->sni, .insecure = 1, .brutal_bps = c->brutal_bps };
+        fd = xs_quic_connect(&q);
+    } else
+#endif
+    {
+        if (!strcmp(c->transport, "quic")) goto done;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1) goto done;
+        if (connect(fd, (void *)&a, sizeof(a))) {
+            int error = 0;
+            socklen_t len = sizeof(error);
+            struct pollfd f = { .fd = fd, .events = POLLOUT };
+            if (errno != EINPROGRESS || poll(&f, 1, 5000) <= 0 ||
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto done;
+        }
+    }
+    return fd;
+done:
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+int cmd_xsteer_dns(const char *path, int port) {
+    struct xs_conf c;
+    struct xs_secrets sec;
+    char err[256];
+    if (xs_conf_load(path, XS_ROLE_SPOKE, &c, &sec, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    int fd = -1, local = -1;
+    struct xs_session *s = calloc(1, sizeof(*s));
+    if (!s || !c.trust.enabled || !c.trust.chain_n || (local = loop_socket(port, 1)) < 0) goto done;
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t len = sizeof(from);
+        uint8_t buf[4097], *r;
+        size_t rn;
+        ssize_t n = recvfrom(local, buf, sizeof(buf), 0, (void *)&from, &len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) break;
+        if (!dns_question(buf, (size_t)n)) continue;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (fd < 0) {
+                fd = service_connect(&c);
+                if (fd < 0) break;
+                if (xs_session_start(s, fd, &c, &sec, 0, XS_DNS, 0)) {
+                    close(fd);
+                    fd = -1;
+                    break;
+                }
+            }
+            if (!xs_dns_query(s, buf, (size_t)n, &r, &rn)) {
+                sendto(local, r, rn, 0, (void *)&from, len);
+                break;
+            }
+            xs_session_stop(s);
+            close(fd);
+            fd = -1;
+        }
+    }
+done:
+    if (fd >= 0) { xs_session_stop(s); close(fd); }
+    if (local >= 0) close(local);
+    xs_conf_wipe(&sec);
+    free(s);
+    return 1;
+}
+
 int cmd_xsteer_service(const char *path, const char *digest, const char *output) {
     struct xs_conf c;
     struct xs_secrets sec;
@@ -230,21 +372,8 @@ int cmd_xsteer_service(const char *path, const char *digest, const char *output)
     }
     int fd = -1, rc = -1;
     if (!c.trust.enabled || (digest && xc_random(sec.priv, 32))) goto done;
-    struct xs_peer *pe = &c.peer[0];
-#ifdef STEER_NET1_PLUGIN_xsteer
-    if (!strcmp(c.transport, "quic")) {
-        struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
-            .sni = c.sni, .insecure = 1, .brutal_bps = c.brutal_bps };
-        fd = xs_quic_connect(&q);
-    } else
-#endif
-    {
-        if (!strcmp(c.transport, "quic")) goto done;
-        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
-        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1 ||
-            connect(fd, (void *)&a, sizeof(a))) goto done;
-    }
+    fd = service_connect(&c);
+    if (fd < 0) goto done;
     struct xs_session *s = calloc(1, sizeof(*s));
     if (s && !xs_session_start(s, fd, &c, &sec, 0, digest ? XS_DOWN : XS_LINK, digest ? 2 : 1)) {
         rc = xs_service_client(s, &c, &sec, digest, output);
