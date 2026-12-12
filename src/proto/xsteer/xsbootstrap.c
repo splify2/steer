@@ -40,7 +40,16 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
         q.roots=pin;
     }
     struct http_resp resp = {0};
-    int bad = http_get(&q,&resp,NULL,0) || resp.status!=200;
+    int rc = http_get(&q,&resp,NULL,0);
+    /* Смена резервного листа на ACME. Повторяем только неудачное
+     * рукопожатие, до отправки POST, с проверкой цепочки и IP. */
+    if (rc==HTTPC_ETLS && q.roots==pin && !resp.status && !reply.n) {
+        http_resp_free(&resp);
+        memset(&resp,0,sizeof resp);
+        q.roots=getenv("XSTEER_CA_FILE");
+        rc=http_get(&q,&resp,NULL,0);
+    }
+    int bad = rc || resp.status!=200;
     http_resp_free(&resp);
     steer_wipe(req,sizeof req);
     uint8_t *b=reply.b;
