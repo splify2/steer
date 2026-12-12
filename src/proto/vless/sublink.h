@@ -105,6 +105,11 @@ static inline void sl_set_fp(struct vless_node *n, const char *fp) {
 
 /* Снять с конца строки неполную последовательность UTF-8. */
 void sl_utf8_trim_tail(char *s);
+/* Поля подписки в сообщении журнала не должны разрывать строку. */
+static inline void sl_one_line(char *s) {
+    for (unsigned char *p = (unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) *p = '?';
+}
 /* Имя узла: процентная форма, обрезка по буферу без оборванных знаков. */
 void sl_set_name(char *dst, size_t n, const char *src);
 /* Escape-последовательность строки JSON или YAML в двойных кавычках: p указывает на знак ПОСЛЕ

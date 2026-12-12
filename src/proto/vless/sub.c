@@ -112,8 +112,7 @@ static int node_usable(struct vless_node *n) {
     if (n->flow[0] && strcmp(n->flow, "xtls-rprx-vision")) {
         /* Значение попадёт и в однострочный журнал. */
         sl_utf8_trim_tail(n->flow);
-        for (unsigned char *p = (unsigned char *)n->flow; *p; p++)
-            if (*p < 0x20 || *p == 0x7f) *p = '?';
+        sl_one_line(n->flow);
         snprintf(n->skip_reason, sizeof n->skip_reason, "flow=%s не поддержан", n->flow);
         return 1;
     }

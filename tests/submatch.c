@@ -2034,6 +2034,8 @@ int main(void) {
             " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow:\n    - old\n", nodes, 4, &st);
         check_n("Clash: список вместо строки flow", 1,
                 !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow"));
+        n = vless_parse_sub("vless://u@h:443?flow=old#имя%0Aузла", nodes, 4, &st);
+        check("пример для журнала занимает одну строку", "имя?узла", st.reasons[0].example);
     }
 
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---
