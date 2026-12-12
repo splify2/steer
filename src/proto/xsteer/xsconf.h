@@ -123,7 +123,7 @@ struct xs_peer {
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_conf {
     struct xs_trust trust;
-    char transport[5];
+    char transport[5], service_dir[512];
     uint32_t brutal_bps;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;

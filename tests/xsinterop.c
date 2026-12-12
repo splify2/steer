@@ -8,12 +8,13 @@
 #include <unistd.h>
 #include "xschannel.h"
 #include "xsquic.h"
+#include "xsservice.h"
 #include "xswire.h"
 #include "qccert.h"
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
 int main(int argc, char **argv) {
-    REQUIRE(argc == 5);
+    REQUIRE(argc == 5 || argc == 7);
     int hub = !strcmp(argv[1], "hub"), port = atoi(argv[3]), fd;
     struct xs_conf c;
     struct xs_secrets sec;
@@ -49,7 +50,15 @@ int main(int argc, char **argv) {
     }
     REQUIRE(fd >= 0);
     struct xs_session s;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, XS_TUN, 0));
+    int link = argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending"));
+    uint16_t mask = argc == 5 ? XS_TUN : link ? XS_LINK : XS_DOWN;
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 ? 0 : link ? 1 : 2));
+    if (argc > 5) {
+        if (hub) REQUIRE(!xs_service_serve(&s, c.service_dir));
+        else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==
+                     (!strcmp(argv[5], "pending") ? 2 : 0));
+        goto done;
+    }
     uint8_t b[128], op, *p;
     uint32_t id;
     size_t n;
@@ -72,6 +81,7 @@ int main(int argc, char **argv) {
         struct pollfd f = { .fd = fd, .events = POLLIN };
         REQUIRE(poll(&f, 1, 5000) > 0);
     } else REQUIRE(xs_pack_size(p, n) == 128);
+done:
     if (!hub && !strcmp(argv[2], "quic")) {
         shutdown(fd, SHUT_WR);
         struct pollfd f = { .fd = fd, .events = POLLIN };

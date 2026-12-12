@@ -100,6 +100,18 @@
         "prog": "bin/xsteer",
         "help": "ссылка на настройку",
         "usage": "[<файл|ссылка|->] [--config ФАЙЛ] [--name ИМЯ]"
+      },
+      {
+        "name": "xsteer-enroll",
+        "prog": "bin/xsteer",
+        "help": "заявка и получение сертификата через xlink",
+        "usage": "ПРОФИЛЬ НОВЫЙ"
+      },
+      {
+        "name": "xsteer-fetch",
+        "prog": "bin/xsteer",
+        "help": "скачать опубликованный объект через xdown",
+        "usage": "ПРОФИЛЬ SHA256 НОВЫЙ"
       }
     ]
   },

@@ -3,6 +3,7 @@
 #define STEER_XSCMD_H
 
 struct pk_out;
+int cmd_xsteer_service(const char *path, const char *digest, const char *output);
 
 /* Клиент звезды: выход по {conf} (po) или готовое устройство (po NULL, нужны conf_path и device).
  * stream: 1 — --stream, -1 — --no-stream, 0 — как в ключах выхода. */

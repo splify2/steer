@@ -57,6 +57,7 @@
 #include "xslink.h"
 #include "xshake.h"
 #include "xschannel.h"
+#include "xsservice.h"
 #include "xsroute.h"
 #include "tun.h"
 #include "reality.h"
@@ -1937,8 +1938,15 @@ static void v2_close(struct v2_peer *p) {
 static void *v2_accept(void *arg) {
     int fd = (int)(intptr_t)arg;
     struct v2_peer *p = calloc(1, sizeof(*p));
-    if (p && !xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, XS_TUN, 0)) {
-        if (send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
+    uint16_t mask = XS_TUN;
+    if (*g_conf.service_dir) mask |= XS_LINK | XS_DOWN;
+    if (p && !xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
+        if (p->s.channel.mask != XS_TUN) {
+            static _Atomic int active;
+            if (++active <= 8) xs_service_serve(&p->s, g_conf.service_dir);
+            active--;
+            v2_close(p);
+        } else if (send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
     } else {
         close(fd);
         free(p);

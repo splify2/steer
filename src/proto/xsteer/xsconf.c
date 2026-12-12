@@ -130,7 +130,7 @@ static const struct { const char *key; const char *why; } REFUSED[] = {
 /* Известные ключи — для подсказки при опечатке. Тот же приём, что у «возможно, вы имели в
  * виду» в cli.c: опечатка в имени ключа не должна требовать чтения документации. */
 static const char *KNOWN[] = {
-    "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
+    "ServiceDir", "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
     "Decoy", "DecoyDest", "DecoySNI",
     "PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 };
@@ -334,6 +334,10 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 t->revoked_n++;
             } else if (ieq(key, "Certificate")) {
                 if (xs_chain_decode(t, val)) FAIL("строка %d: неверный Certificate", line_no);
+            } else if (ieq(key, "ServiceDir")) {
+                if (role != XS_ROLE_HUB || *c->service_dir || strlen(val) >= sizeof(c->service_dir))
+                    FAIL("строка %d: ServiceDir допускается один раз у хаба", line_no);
+                strcpy(c->service_dir, val);
             } else if (ieq(key, "Transport")) {
                 if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
                     FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
@@ -583,7 +587,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
      * Роль в файле не написана: её задаёт подкоманда, которая файл читает. Но разбор один
      * — иначе получились бы два представления об одной сущности, ровно то, от чего
      * предупреждает шапка spec.h, — поэтому требования проверяются здесь, по роли. */
-    if (!c->trust.enabled && (c->brutal_bps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
+    if (!c->trust.enabled && (*c->service_dir || c->brutal_bps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
         FAIL("для параметров xsteer 2 нужен ProviderRoot");
     if (role == XS_ROLE_HUB && c->trust.enabled && !c->trust.chain_n)
         FAIL("хабу провайдера нужен Certificate");

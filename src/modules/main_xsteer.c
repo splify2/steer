@@ -28,12 +28,16 @@ static int r_link(const struct pk_args *a) {
     return cmd_xsteer_link(a->npos ? a->pos[0] : pk_opt(a, "config"), pk_opt(a, "name"));
 }
 
+static int r_enroll(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1]); }
+static int r_fetch(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], a->pos[1], a->pos[2]); }
 static int r_hook(const struct pk_args *a) { (void)a; return xs_check_hook(); }
 
 static const struct pk_cmd CMDS[] = {
     { "xsteer", "[<выход>]", 0, 1, "config: device: stream no-stream stream-port:",
       "поднять клиент xsteer: для выхода по его {conf} или для готового устройства (--config, --device)", 0, r_run },
     { "xsteer-peers", "<выход>", 1, 1, "config:", "узлы звезды выхода и его живое состояние", 0, r_peers },
+    { "xsteer-enroll", "ПРОФИЛЬ НОВЫЙ", 2, 2, "", "заявка и получение сертификата через xlink", 0, r_enroll },
+    { "xsteer-fetch", "ПРОФИЛЬ SHA256 НОВЫЙ", 3, 3, "", "скачать опубликованный объект через xdown", 0, r_fetch },
     { "xsteer-key", "", 0, 0, "", "новый ключ клиента", 0, r_key },
     { "xsteer-check", "", 0, 0, "config:", "проверить файл настройки", 0, r_check },
     { "xsteer-link", "[<файл|ссылка|->]", 0, 1, "config: name:", "ссылка на настройку", 0, r_link },

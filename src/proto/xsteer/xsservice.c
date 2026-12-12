@@ -1,0 +1,259 @@
+/* Службы провайдера работают вне маршрутизатора. Имя объекта на диске
+ * выводится только из 32 байт ключа или хеша и фиксированного суффикса. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "xsservice.h"
+#include "xslink.h"
+#include "xsquic.h"
+#include "xscmd.h"
+#include "scrypto.h"
+#include "reality.h"
+#include "wipe.h"
+
+#define FILE_LIMIT (1u << 30)
+
+static int wait_io(struct xs_session *s, short events) {
+    struct pollfd f = { .fd = s->stream.fd, .events = events };
+    return poll(&f, 1, 5000) > 0 && (f.revents & events) ? 0 : -1;
+}
+
+static int emit(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n) {
+    if (xs_session_send(s, op, id, p, n)) return -1;
+    while (xs_stream_busy(&s->stream))
+        if (wait_io(s, POLLOUT) || xs_stream_flush(&s->stream) < 0) return -1;
+    return 0;
+}
+
+static int read_frame(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **b, size_t *n) {
+    for (;;) {
+        int rc = xs_session_recv(s, op, id, b, n);
+        if (rc) return rc == 1 ? 0 : -1;
+        if (wait_io(s, POLLIN)) return -1;
+    }
+}
+
+static int file_name(char *path, const char *dir, const uint8_t *id, const char *suffix) {
+    char hex[65];
+    for (int j = 0; j < 32; j++) snprintf(hex + 2*j, 3, "%02x", id[j]);
+    int n = snprintf(path, PATH_MAX, "%s/%s.%s", dir, hex, suffix);
+    return n >= 0 && n < PATH_MAX ? 0 : -1;
+}
+
+static int pending(const char *dir, const uint8_t key[32]) {
+    char path[PATH_MAX], pub[XS_KEY_B64 + 2];
+    if (file_name(path, dir, key, "request")) return -1;
+    if (!access(path, F_OK)) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(d)))
+        if (strlen(entry->d_name) == 72 && !strcmp(entry->d_name + 64, ".request")) count++;
+    closedir(d);
+    if (count >= 256) return -1;
+    int fd = open(path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    xs_key_encode(key, pub);
+    pub[XS_KEY_B64] = '\n';
+    ssize_t n = write(fd, pub, XS_KEY_B64 + 1);
+    close(fd);
+    return n == XS_KEY_B64 + 1 ? 0 : -1;
+}
+
+static int serve_request(struct xs_session *s, const char *dir, uint32_t id,
+                         const uint8_t *body, size_t n) {
+    char path[PATH_MAX];
+    uint8_t buf[8168];
+    if (s->channel.mask == XS_LINK) {
+        if (s->channel.mode != 1 || id || n || file_name(path, dir, s->key, "approved")) return -1;
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) {
+            if (errno != ENOENT) return -1;
+            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            pthread_mutex_lock(&lock);
+            int rc = pending(dir, s->key);
+            pthread_mutex_unlock(&lock);
+            return rc ? -1 : emit(s, 2, id, NULL, 0);
+        }
+        struct stat st;
+        ssize_t k = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, 513) : -1;
+        close(fd);
+        return k > 0 && k <= 512 ? emit(s, 3, id, buf, (size_t)k) : -1;
+    }
+    if (s->channel.mask != XS_DOWN || n != 40 || file_name(path, dir, body, "pub")) return -1;
+    uint64_t off = 0;
+    for (int j = 32; j < 40; j++) off = (off << 8) | body[j];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    int rc = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size <= FILE_LIMIT &&
+        off <= (uint64_t)st.st_size && lseek(fd, (off_t)off, SEEK_SET) >= 0) {
+        time_t until = time(NULL) + 120;
+        while (off < (uint64_t)st.st_size && time(NULL) < until) {
+            ssize_t k = read(fd, buf, sizeof(buf));
+            if (k <= 0 || off + (size_t)k > (uint64_t)st.st_size || emit(s, 2, id, buf, (size_t)k)) break;
+            off += (size_t)k;
+        }
+        if (off == (uint64_t)st.st_size) rc = emit(s, 3, id, NULL, 0);
+    }
+    close(fd);
+    return rc;
+}
+
+int xs_service_serve(struct xs_session *s, const char *dir) {
+    uint8_t op, *p;
+    uint32_t id, ack;
+    size_t n;
+    if (!*dir || read_frame(s, &op, &id, &p, &n) || op != 1 ||
+        serve_request(s, dir, id, p, n) || read_frame(s, &op, &ack, &p, &n)) return -1;
+    return op == 4 && id == ack && !n ? 0 : -1;
+}
+
+static int enroll(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec, const char *out) {
+    uint8_t op, *p, key[32];
+    size_t n;
+    uint32_t id;
+    if (xc_x25519_public(sec->priv, key) || emit(s, 1, 0, NULL, 0) ||
+        read_frame(s, &op, &id, &p, &n) || id) return -1;
+    if (op == 2 && !n) {
+        char pub[XS_KEY_B64 + 1];
+        xs_key_encode(key, pub);
+        fprintf(stderr, "заявка %s ожидает одобрения на хабе\n", pub);
+        emit(s, 4, 0, NULL, 0);
+        return 2;
+    }
+    if (op != 3 || n < 2) return -1;
+    size_t len = ((size_t)p[0] << 8) | p[1];
+    struct xs_cert cert;
+    if (len + 2 >= n || n - len - 2 > 18 || memchr(p + 2 + len, 0, n - len - 2) ||
+        xs_cert_verify(&c->trust, p + 2, len, key, 0, XS_TUN, (uint64_t)time(NULL), &cert)) return -1;
+    char address[20] = {0};
+    memcpy(address, p + len + 2, n - len - 2);
+    char *slash = strchr(address, '/');
+    if (!slash) return -1;
+    *slash++ = 0;
+    struct in_addr ip;
+    if (inet_pton(AF_INET, address, &ip) != 1 || !*slash || strlen(slash) > 2 ||
+        strspn(slash, "0123456789") != strlen(slash) || atoi(slash) > 32) return -1;
+    c->addr = ntohl(ip.s_addr);
+    c->addr_plen = atoi(slash);
+    memcpy(c->trust.chain, p + 2, len);
+    c->trust.chain_n = len;
+    char buf[XS_CONF_MAX], err[256];
+    int rc = xs_conf_render(c, sec, buf, sizeof(buf), err, sizeof(err));
+    if (!rc) {
+        int fd = open(out, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd < 0) rc = -1;
+        else {
+            if (write(fd, buf, strlen(buf)) != (ssize_t)strlen(buf)) rc = -1;
+            if (close(fd)) rc = -1;
+            if (rc) unlink(out);
+        }
+    }
+    steer_wipe(buf, sizeof(buf));
+    if (!rc) emit(s, 4, 0, NULL, 0);
+    return rc;
+}
+
+static int download(struct xs_session *s, const char *digest, const char *output) {
+    uint8_t req[40] = {0}, hash[32], buf[8192];
+    if (strlen(digest) != 64 || strspn(digest, "0123456789abcdefABCDEF") != 64) return -1;
+    for (size_t j = 0; j < 32; j++)
+        if (sscanf(digest + j*2, "%2hhx", req + j) != 1) return -1;
+    char part[PATH_MAX];
+    if (snprintf(part, sizeof(part), "%s.part", output) >= (int)sizeof(part)) return -1;
+    int fd = open(part, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat info;
+    struct sc_hash_ctx h;
+    int rc = -1;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+        info.st_size > FILE_LIMIT || sc_hash_init(&h, SC_SHA256)) goto done;
+    uint64_t off = 0;
+    while (off < (uint64_t)info.st_size) {
+        ssize_t k = read(fd, buf, sizeof(buf));
+        if (k <= 0 || sc_hash_update(&h, buf, (size_t)k)) goto failed;
+        off += (size_t)k;
+    }
+    for (int j = 0; j < 8; j++) req[39-j] = (uint8_t)(off >> (8*j));
+    if (emit(s, 1, 1, req, sizeof(req))) goto failed;
+    for (;;) {
+        uint8_t op, *p;
+        uint32_t id;
+        size_t n;
+        if (read_frame(s, &op, &id, &p, &n) || id != 1) goto failed;
+        if (op == 3 && !n) break;
+        if (op != 2 || !n || off + n > FILE_LIMIT || sc_hash_update(&h, p, n) ||
+            write(fd, p, n) != (ssize_t)n) goto failed;
+        off += n;
+    }
+    if (!sc_hash_final(&h, hash) && !memcmp(req, hash, 32) && !fsync(fd) &&
+        !link(part, output) && !unlink(part)) {
+        emit(s, 4, 1, NULL, 0);
+        rc = 0;
+    }
+failed:
+    sc_hash_free(&h);
+done:
+    close(fd);
+    return rc;
+}
+
+int xs_service_client(struct xs_session *s, struct xs_conf *c, struct xs_secrets *sec,
+                      const char *digest, const char *output) {
+    int rc = digest ? download(s, digest, output) : enroll(s, c, sec, output);
+    /* Даём подтверждению уйти до закрытия несущего соединения QUIC. */
+    if (rc >= 0) wait_io(s, POLLIN);
+    return rc;
+}
+
+int cmd_xsteer_service(const char *path, const char *digest, const char *output) {
+    struct xs_conf c;
+    struct xs_secrets sec;
+    char err[256];
+    if (xs_conf_load(path, XS_ROLE_SPOKE, &c, &sec, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    int fd = -1, rc = -1;
+    if (!c.trust.enabled || (digest && xc_random(sec.priv, 32))) goto done;
+    struct xs_peer *pe = &c.peer[0];
+#ifdef STEER_NET1_PLUGIN_xsteer
+    if (!strcmp(c.transport, "quic")) {
+        struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
+            .sni = c.sni, .insecure = 1, .brutal_bps = c.brutal_bps };
+        fd = xs_quic_connect(&q);
+    } else
+#endif
+    {
+        if (!strcmp(c.transport, "quic")) goto done;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1 ||
+            connect(fd, (void *)&a, sizeof(a))) goto done;
+    }
+    struct xs_session *s = calloc(1, sizeof(*s));
+    if (s && !xs_session_start(s, fd, &c, &sec, 0, digest ? XS_DOWN : XS_LINK, digest ? 2 : 1)) {
+        rc = xs_service_client(s, &c, &sec, digest, output);
+        xs_session_stop(s);
+    }
+    free(s);
+done:
+    xs_conf_wipe(&sec);
+    if (fd >= 0) close(fd);
+    if (rc < 0) fprintf(stderr, "отказ службы xsteer 2, проверьте профиль, права и файл назначения\n");
+    return rc < 0 ? 1 : rc;
+}
