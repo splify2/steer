@@ -30,6 +30,37 @@ static int b64v(unsigned char c) {
     return -1;
 }
 
+extern int xs_select_node(struct xs_conf *) __attribute__((weak));
+
+static int catalog(struct xs_conf *c,const char *p,size_t n,int hex) {
+    if (c->nodes_n || !n) return -1;
+    unsigned bits=0, acc=0;
+    size_t pad=0;
+    if (!hex) {
+        if (n%4) return -1;
+        while (n && p[n-1]=='=') {pad++; n--;}
+        if (pad>2) return -1;
+    } else if (n%2) return -1;
+    for (size_t i=0;i<n;i++) {
+        int v;
+        if (hex) {
+            const char *digits="0123456789abcdef";
+            const char *at=strchr(digits,p[i]);
+            if (!at) return -1;
+            v=(int)(at-digits);
+        } else v=b64v((unsigned char)p[i]);
+        if (v<0) return -1;
+        unsigned width=hex?4:6;
+        bits+=width;
+        acc=(acc<<width)|(unsigned)v;
+        if (bits>=8) {
+            if (c->nodes_n>=sizeof c->nodes) return -1;
+            c->nodes[c->nodes_n++]=(uint8_t)(acc>>(bits-=8));
+        }
+    }
+    return bits!=2*pad || (acc&((1u<<bits)-1)) ? -1 : 0;
+}
+
 int xs_key_decode(const char *b64, uint8_t out[32]) {
     if (strlen(b64) != XS_KEY_B64) return -1;
     if (b64[XS_KEY_B64 - 1] != '=') return -1;
@@ -272,7 +303,16 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
          * туннель с исключениями — до шестидесяти четырёх префиксов (XS_ALLOWED_MAX) — это
          * под тысячу символов. С прежними 512 такая строка отвергалась как «слишком длинная»
          * ещё до подсчёта префиксов, то есть у самого частого сценария. */
-        char raw[2048];
+        if (len && p[len-1]=='\r') len--;
+        if ((len>=12 && !memcmp(p,"# XNodesHex ",12)) || (len>=11 && !memcmp(p,"# XNodes64 ",11))) {
+            int hex=p[8]=='H';
+            size_t off=hex?12:11;
+            if (catalog(c,p+off,len-off,hex)) FAIL("неверный список нод");
+            p=nl ? nl+1 : end;
+            line_no++;
+            continue;
+        }
+        char raw[2400];
         if (len >= sizeof(raw)) FAIL("строка %d: слишком длинная", line_no + 1);
         memcpy(raw, p, len);
         raw[len] = '\0';
@@ -280,12 +320,6 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         line_no++;
         if (!strncmp(raw,"# XToken ",9) && len<=73 && len>=9 && !strpbrk(raw+9,"\r\n"))
             memcpy(c->label,raw+9,len-9+1);
-        if (!strncmp(raw,"# XNodesHex ",12) && len>12 && len<=12+2*sizeof(c->nodes) && !(len%2) &&
-            strspn(raw+12,"0123456789abcdef")==len-12) {
-            c->nodes_n=(len-12)/2;
-            for (size_t j=0;j<c->nodes_n;j++) sscanf(raw+12+2*j,"%2hhx",c->nodes+j);
-        }
-
         /* Комментарий в конце строки: «#» после пробела или табуляции и всё за ним. Так
          * пишет пояснения docs/xsteer.md («MTU = 1439  # необязательно…») и так же срезает
          * их wg-quick. Снимается до разбора значения и у всех ключей: иначе строгий разбор
@@ -332,7 +366,9 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
 
         if (in_peer == -2) {                    /* [Interface] */
             struct xs_trust *t = &c->trust;
-            if (ieq(key, "ProviderRoot")) {
+            if (ieq(key,"TLSMode")) {
+                if (strcmp(val,"legacy")) FAIL("в этой сборке нет внешнего TLS");
+            } else if (ieq(key, "ProviderRoot")) {
                 if (t->enabled || xs_key_decode(val, t->root) || !memcmp(t->root, (uint8_t[32]){0}, 32))
                     FAIL("строка %d: ошибочный или повторный ProviderRoot", line_no);
                 t->enabled = s->provider = 1;
@@ -564,6 +600,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 save = comma + 1;
             }
         } else if (ieq(key, "Endpoint")) {
+            if (*c->trust.expected || pe->endpoint_port) FAIL("повтор Endpoint");
+            if (!strchr(val,':') && role==XS_ROLE_SPOKE && *val && strlen(val)<=253) {
+                strcpy(c->trust.expected,val);
+                continue;
+            }
             char *colon = strrchr(val, ':');
             if (!colon) FAIL("строка %d: Endpoint должен быть вида адрес:порт", line_no);
             *colon = '\0';
@@ -640,6 +681,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         if (c->peer_n != 1)
             FAIL("у пира ровно одна секция [Peer] — хаб; сети других пиров задаются их "
                  "префиксами в AllowedIPs этого пира");
+        if ((c->nodes_n || *c->trust.expected) && (!c->trust.enabled || !xs_select_node || xs_select_node(c)))
+            FAIL("имя или адрес не совпадает с подписанным списком");
         if (!c->peer[0].endpoint_port)
             FAIL("единственному пиру нужен Endpoint: соединение начинает пир, а не хаб");
         /* Умолчание wg — 25 секунд, и оно же здесь: пир за NAT обязан поддерживать

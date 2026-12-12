@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
         goto done;
     }
     if (dns) {
-        if (hub) REQUIRE(!xs_dns_serve(&s, c.resolver_port));
+        if (hub) REQUIRE(!xs_dns_serve(&s, &c));
         else {
             uint8_t q[] = { 12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1 }, *r;
             size_t rn;

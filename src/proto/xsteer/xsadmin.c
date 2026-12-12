@@ -174,7 +174,7 @@ int cmd_xsteer_link(const char *what, const char *name) {
     } else {
         if (c.trust.enabled) {
             rc = xs_invite_export(&c,&sec,out);
-            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 2045 байт и поддержка выбранного PIN");
+            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 65535 байт и поддержка выбранного PIN");
         } else {
             rc = -1;
             snprintf(err,sizeof err,"Новые ссылки требуют сертификат xsteer 2");
