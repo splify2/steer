@@ -1011,6 +1011,10 @@ static void nullable_num(FILE *f, int known, long long v) {
         fputs("null", f);
 }
 
+static int timed_repair(const struct wb *w) {
+    return !w->repair_off && (!w->mq || w->scheduled);
+}
+
 static void fix_json(FILE *f, struct wb *w, size_t i) {
     struct member *m = w->m + i;
     pthread_mutex_lock(&w->counters);
@@ -1019,24 +1023,26 @@ static void fix_json(FILE *f, struct wb *w, size_t i) {
     struct wb_clock c;
     struct wf_key k = w->fix.key[i];
     int key = !w->scheduled && !w->repair_off && !w->fix_bad && k.rejected;
-    int exhausted = w->scheduled && s.attempts >= w->policy.max;
+    int waiting = timed_repair(w) && s.dead;
     const char *state = w->repair_off ? "off"
                         : w->fix_bad  ? "paused"
                         : s.running   ? "running"
-                        : exhausted   ? "exhausted"
                         : why         ? "paused"
-                        : key || (w->scheduled && s.dead) ? "waiting"
+                        : key || waiting ? "waiting"
                                       : "idle";
     fprintf(f, ",\"fix\":{\"state\":\"%s\",\"reason\":", state);
     nullable_str(f, why ?: (key && !s.running ? WB_KEY_REJECTED : NULL));
     fputs(",\"attempts\":", f);
-    nullable_num(f, w->scheduled && !w->fix_bad, s.attempts);
+    nullable_num(f, timed_repair(w) && !w->fix_bad, s.attempts);
     fputs(",\"dead_since\":", f);
     nullable_num(f, !w->fix_bad && s.dead, s.dead);
     fputs(",\"next_attempt_at\":", f);
-    int known = !w->repair_off && !exhausted && !s.running && !w->fix_bad &&
-                (key || (w->scheduled && s.dead)) && !wb_clock_read(&c);
-    long long at = known ? (long long)time(NULL) + (key ? wf_key_wait(&k, &c) : wf_wait(&s, &c)) : 0;
+    int known = !w->repair_off && !s.running && !w->fix_bad &&
+                (key || waiting) && !wb_clock_read(&c);
+    int delay = known && waiting ? wf_wait(&s, &c) : 0;
+    if (known && key && (!waiting || s.attempts >= 2) && wf_key_wait(&k, &c) > delay)
+        delay = wf_key_wait(&k, &c);
+    long long at = known ? (long long)time(NULL) + delay : 0;
     if (why) {
         known = known && m->retry_at > 0;
         if (m->retry_at > at)
@@ -1227,7 +1233,7 @@ static int load(struct wb *w, const struct pk_out *po) {
     w->repair_off = mode && !strcmp(mode, "off");
     w->scheduled = mode && !strcmp(mode, "scheduled");
     long n;
-    w->policy.delay = !pkj_long(pkj_path(po->keys, "repair.delay_s"), &n) ? n : 1800;
+    w->policy.delay = !pkj_long(pkj_path(po->keys, "repair.delay_s"), &n) ? n : 300;
     w->policy.max = !pkj_long(pkj_path(po->keys, "repair.max_attempts"), &n) ? n : 4;
     const struct pkj *rot = pkj_path(po->keys, "repair.rotate_from");
     w->policy.rotate = rot && rot->t == PKJ_NULL ? 0 : 3;
@@ -1842,7 +1848,7 @@ static void withdraw_country_dead(struct member *m, struct og_request *q) {
 struct key_switch {
     const struct wb_candidate *point; /* from this member's scan, under mutation */
     const struct wb_shape *shape;
-    int reregister, fresh;
+    int reregister;
 };
 static void change_one(struct wb *w, struct member *m, const struct wb_work *work, struct wb_row *r, int64_t deadline,
                        struct key_switch *key) {
@@ -1857,7 +1863,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     int recovering = m->recovery;
     int reregister = key && key->reregister;
     /* В scheduled решение о ротации принимает только сама политика. */
-    int detect_key = key && !reregister && !w->scheduled && act == WB_REPICK && !m->ok;
+    int detect_key = key && m->awg && !reregister && !w->scheduled && act == WB_REPICK && !m->ok;
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, work->t.rev);
     strcpy(q.member, m->name);
@@ -1962,7 +1968,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                 goto out;
             }
             if (*r->detail && strcmp(r->detail, "no_candidate")) {
-                if (act != WB_ROTATE || !strcmp(r->detail, "rate_limited") ||
+                if (act != WB_ROTATE || (key && m->awg && !w->scheduled) || !strcmp(r->detail, "rate_limited") ||
                     !strcmp(r->detail, "register_outcome_unknown") || !strcmp(r->detail, "cancelled_by_apply") ||
                     !strcmp(r->detail, WB_CANCEL_OWNER) ||
                     !strcmp(r->detail, "job_deadline")) {
@@ -1971,7 +1977,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
                 }
             } else
                 cand = replacement(w, m, work->t.flags, detect_key && m->transport_down);
-            if (!cand && act != WB_ROTATE) {
+            if (!cand && (act != WB_ROTATE || (key && m->awg && !w->scheduled))) {
                 if (m->ok && (work->t.flags & WB_IMPROVE))
                     r->state = "unchanged";
                 else
@@ -2183,7 +2189,6 @@ release:
         if (silent && rollback_silent && r->error && !strcmp(r->error, "rollback_failed")) {
             key->point = cand;
             key->shape = shape;
-            key->fresh = 1;
             m->transport_down = 1;
             /* WB_SWITCHING still selects the unchanged old image on disk. A
              * key repair may rebase it; no need to refresh it two more times. */
@@ -2353,7 +2358,7 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
         if (!w->fix_bad && wf_key_clear(w->fix.key + (m - w->m))) fix_save(w);
         pthread_mutex_unlock(&w->counters);
     }
-    if (m->awg && m->recovery_ready && w->scheduled) {
+    if (m->awg && m->recovery_ready && timed_repair(w)) {
         struct wb_clock c;
         pthread_mutex_lock(&w->counters);
         if (!w->fix_bad && !wb_clock_read(&c) &&
@@ -2457,81 +2462,14 @@ static int key_admitted(void *arg) {
     struct wb_clock c;
     int bad = 1;
     pthread_mutex_lock(&w->counters);
-    if (!w->fix_bad && !wb_clock_read(&c) && wf_key_start(w->fix.key + i, &c)) {
-        w->fix.slot[i].running = 1;
+    if (!w->fix_bad && !wb_clock_read(&c) && !wf_key_wait(w->fix.key + i, &c) &&
+        wf_start(w->fix.slot + i, &w->policy, &c) && wf_key_start(w->fix.key + i, &c)) {
+        wf_event(&w->fix, i + 1, time(NULL), "rotate_started");
         bad = fix_save(w);
     }
     pthread_mutex_unlock(&w->counters);
     if (!bad) LOG("%s: нет рукопожатия WARP — перерегистрирую\n", p->m->name);
     return bad;
-}
-static int auto_reregister(struct wb *w, struct member *m, struct wb_work *job, struct key_switch *key) {
-    size_t i = m - w->m;
-    if (cancel_reason()) return 0;
-    if (key->fresh) {
-        m->key_point = *key->point;
-        m->key_shape = key->shape ? *key->shape : (struct wb_shape){0};
-    } else if (m->key_point.port) {
-        key->point = &m->key_point;
-        key->shape = &m->key_shape;
-    }
-    pthread_mutex_lock(&w->counters);
-    struct wf_key *k = w->fix.key + i;
-    int changed = !k->rejected;
-    if (changed && !w->fix_bad) {
-        k->rejected = 1;
-        strcpy(w->fix.slot[i].result, WB_KEY_REJECTED);
-        w->fix.slot[i].running = 0;
-        wf_event(&w->fix, i + 1, time(NULL), WB_KEY_REJECTED);
-        fix_save(w);
-    }
-    struct wb_clock c;
-    int clock_bad = wb_clock_read(&c);
-    int delay = clock_bad ? 0 : wf_key_wait(k, &c);
-    if (!clock_bad && key->fresh) m->key_probe_at = c.up + WF_KEY_INTERVAL;
-    const char *e = w->fix_bad || clock_bad ? "io_error" : delay ? WB_KEY_REJECTED : NULL;
-    pthread_mutex_unlock(&w->counters);
-
-    int64_t wait = !strcmp(e ?: "", WB_KEY_REJECTED) ? delay : 0;
-    if (!e) e = check_budget(m, BUDGET_REPAIR, &wait);
-    if (!e) e = path_gate(m);
-    struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
-    strcpy(q.rev, job->t.rev);
-    strcpy(q.member, m->name);
-    strcpy(q.job, job->t.id);
-    int lease = -1;
-    if (!e) e = phase(&q, OG_CHECK, &lease);
-    pthread_mutex_lock(&w->counters);
-    if (e) {
-        snprintf(m->paused, sizeof m->paused, "%s", e);
-        m->retry_at = wait > 0 && wait < INT64_MAX - time(NULL) ? time(NULL) + wait : 0;
-    } else {
-        m->paused[0] = 0;
-        m->retry_at = 0;
-    }
-    pthread_mutex_unlock(&w->counters);
-    if (lease >= 0) close(lease);
-    if (e) return changed;
-
-    job->t.act = WB_ROTATE;
-    key->reregister = 1;
-    struct wb_row row = {.slot = job->t.slot};
-    change_one(w, m, job, &row, mono_s() + 360, key);
-    if (row.error) {
-        pthread_mutex_lock(&w->counters);
-        int started = w->fix.slot[i].running;
-        if (!started || !strcmp(row.error, "rate_limited")) {
-            snprintf(m->paused, sizeof m->paused, "%s", row.error);
-            if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) m->retry_at = time(NULL) + row.retry;
-        }
-        pthread_mutex_unlock(&w->counters);
-        if (!started) return changed;
-        LOG("%s: перерегистрация WARP: %s\n", m->name, row.error);
-    } else {
-        row.state = "reregistered";
-    }
-    record_result(w, m, &row, 0);
-    return 1;
 }
 /* Нужен ли внеочередной проход сторожа после освобождения члена? */
 static int auto_one(struct wb *w, size_t i, int optimize) {
@@ -2542,40 +2480,35 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     int rejected = !w->fix_bad && !w->scheduled && !w->repair_off && !m->ok && w->fix.key[i].rejected;
     pthread_mutex_unlock(&w->counters);
+    struct wb_clock c;
+    int timed = timed_repair(w) && !m->ok;
+    if ((timed || m->recovery) && wb_clock_read(&c)) return 0;
+    /* Пока есть intent, сторож пропускает слот. Проверяем старый комплект
+     * даже в суточной паузе, не расходуя попыток и квитанций на регистрацию. */
     int recovering = m->recovery && m->recovery_ready &&
                      (rejected || (m->awg && m->recovery_refreshes >= WB_RECOVERY_REFRESHES));
-    struct wb_clock c;
-    if (rejected && wb_clock_read(&c)) return 0;
-    /* Сторож пропускает слот с intent. Даже пока запрещён новый POST,
-     * раз в десять минут проверяем сохранённый комплект без регистрации. */
     if (m->recovery && (!recovering || (rejected && c.up >= m->key_probe_at))) {
         uint64_t generation = m->generation;
-        if (rejected) m->key_probe_at = c.up + WF_KEY_INTERVAL;
+        m->key_probe_at = c.up + WF_KEY_INTERVAL;
         recovery_one(w, m);
-        if (!rejected || !m->recovery || !m->recovery_ready || !m->transport_down || cancel_reason())
+        if (!recovering || !m->recovery || !m->recovery_ready || cancel_reason())
             return generation != m->generation;
     }
-    if (rejected && !m->transport_down) return 0;
     if (recovering && (w->repair_off || mono_s() < m->recovery_retry))
         return 0;
     if (!m->have_reg || !m->ip[0])
         return 0;
-    int scheduled = w->scheduled && !m->ok;
-    if (scheduled && wb_clock_read(&c)) return 0;
     int check_point = 0;
     int geo_rejected = m->ok && !m->strict && m->verdict == 0 && live_geo_fresh(m, time(NULL));
     int action = 0;
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
     if (!w->fix_bad && !m->pin_since && !s->running) {
-        if (rejected) {
-            /* При долгой паузе не запрашиваем допуск у демона каждые пять секунд. */
-            if (!wf_key_wait(w->fix.key + i, &c)) action = WB_ROTATE;
-        } else if (recovering && !scheduled)
-            action = WB_REPICK;
-        else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
-            action = w->policy.rotate && s->attempts + 1 >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
-        else if (!m->ok && !w->scheduled && !w->repair_off && m->fails >= WB_FAILS)
+        if (timed && s->dead && !wf_wait(s, &c)) {
+            int number = s->attempts < w->policy.max ? s->attempts + 1 : s->attempts;
+            action = w->policy.rotate && number >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
+            if (action == WB_ROTATE && rejected && wf_key_wait(w->fix.key + i, &c)) action = 0;
+        } else if (!m->ok && !timed && !w->repair_off && m->fails >= WB_FAILS)
             action = m->replaced + 1 >= WB_REKEY_AT ? WB_ROTATE : WB_REPICK;
         else if (geo_rejected) {
             if (mono_s() >= m->geo_repick_at) {
@@ -2594,7 +2527,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     if (check_point && opt_needed(w, m)) action = WB_REPICK;
     if (!action)
         return 0;
-    if (recovering && !rejected) {
+    if (recovering && !rejected && action == WB_REPICK) {
         m->recovery_retry = mono_s() + WB_CHECK_S;
         LOG("%s: сохранённая точка %s:%u не ожила после %u перенастроек — подбираю другую\n",
             m->name, m->ip, m->port, m->recovery_refreshes);
@@ -2606,11 +2539,16 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         return 0;
     strcpy(job.t.out, w->po->tun.name);
     int used = 0;
-    const char *e = current_info(m, &job, &used) ? "not_applied" : scheduled && !used ? "not_in_use" : NULL;
+    const char *e = current_info(m, &job, &used) ? "not_applied" : w->scheduled && timed && !used ? "not_in_use" : NULL;
     if (cancel_reason()) return 0;
     struct key_switch key = {0};
-    if (!e && rejected)
-        return auto_reregister(w, m, &job, &key);
+    if (action == WB_ROTATE && rejected && m->transport_down) {
+        key.reregister = 1;
+        if (m->key_point.port) {
+            key.point = &m->key_point;
+            key.shape = &m->key_shape;
+        }
+    }
     int64_t wait = 0;
     if (!e)
         e = path_gate(m);
@@ -2622,7 +2560,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         wb_reg_wipe(&probe);
     }
     if (!e && !cached)
-        e = check_budget(m, action == WB_ROTATE ? BUDGET_ROTATE : BUDGET_SCAN, &wait);
+        e = check_budget(m, key.reregister ? BUDGET_REPAIR : action == WB_ROTATE ? BUDGET_ROTATE : BUDGET_SCAN, &wait);
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, job.t.rev);
     strcpy(q.member, m->name);
@@ -2633,7 +2571,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     snprintf(m->paused, sizeof m->paused, "%s", e ? e : "");
     m->retry_at = e && wait > 0 && wait < INT64_MAX - time(NULL) ? time(NULL) + wait : 0;
-    if (!e && scheduled) {
+    if (!e && timed && !key.reregister) {
         if (wb_clock_read(&c) || !wf_start(s, &w->policy, &c))
             e = "busy";
         else {
@@ -2642,7 +2580,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
                 e = "io_error";
         }
     }
-    if (!e && !scheduled && !m->ok)
+    if (!e && !timed && !m->ok)
         m->fails = 0;
     pthread_mutex_unlock(&w->counters);
     if (lease >= 0)
@@ -2651,17 +2589,28 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         return 0;
     struct wb_row row = {.slot = slot};
     uint64_t generation = m->generation;
-    change_one(w, m, &job, &row, mono_s() + 300 + 60, &key);
-    if (key.point && !cancel_reason()) {
-        auto_reregister(w, m, &job, &key);
-        return 1;
+    change_one(w, m, &job, &row, mono_s() + 420, &key);
+    if (key.reregister) {
+        pthread_mutex_lock(&w->counters);
+        int started = s->running;
+        if (!started && row.error) snprintf(m->paused, sizeof m->paused, "%s", row.error);
+        pthread_mutex_unlock(&w->counters);
+        if (!started) return 0;
+        if (!row.error) row.state = "reregistered";
+    } else if (key.point && !cancel_reason()) {
+        /* Подтверждённое молчание не сокращает серию из двух смен точки. */
+        m->key_point = *key.point;
+        m->key_shape = key.shape ? *key.shape : (struct wb_shape){0};
+        m->key_probe_at = c.up + WF_KEY_INTERVAL;
+        pthread_mutex_lock(&w->counters);
+        w->fix.key[i].rejected = 1;
+        pthread_mutex_unlock(&w->counters);
+        row.error = WB_KEY_REJECTED;
     }
-    /* Ошибка разведки или подготовки ещё не была заменой точки.
-     * Пустое verified у старого кэша ничего не говорит об отказе ключа. */
-    if (!w->scheduled && !m->ok && m->generation != generation && !cancel_reason())
+    if (!timed && !m->ok && m->generation != generation && !cancel_reason())
         m->replaced = action == WB_ROTATE ? 0 : m->replaced + 1;
-    if (recovering && m->recovery)
-        m->recovery_retry = mono_s() + WB_CHECK_S;
+    if (recovering && m->recovery && timed)
+        m->recovery_retry = 0; /* интервал уже записан в .wfix */
     if (row.retry > 0 && row.retry < INT64_MAX - time(NULL)) {
         pthread_mutex_lock(&w->counters);
         strcpy(m->paused, "rate_limited");
@@ -2880,7 +2829,7 @@ static void *reset_worker(void *arg) {
                     if (!w->fix_bad) {
                         struct wb_clock c;
                         struct wf_state *s = w->fix.slot + i;
-                        if (w->scheduled && !wb_clock_read(&c) && wf_reset(s, &w->policy, &c, time(NULL), !!s->dead))
+                        if (timed_repair(w) && !wb_clock_read(&c) && wf_reset(s, &w->policy, &c, time(NULL), !!s->dead))
                             changed[i + 1] = 1;
                         /* Возвращаем слот к обычной проверке. wf_key_clear
                          * сохраняет минимальный интервал, общий бюджет не трогаем. */
@@ -2962,13 +2911,19 @@ int cmd_warp(const struct pk_out *po) {
     }
     w.fix_bad = dir < 0 || wf_load(dir, po->tun.name, &w.fix);
     int interrupted = 0;
-    for (size_t i = 0; !w.fix_bad && i < w.n; i++)
-        if (w.fix.slot[i].running) {
+    for (size_t i = 0; !w.fix_bad && i < w.n; i++) {
+        struct wf_state *s = &w.fix.slot[i];
+        /* Применяем изменённую паузу к прежней отметке времени. У старых
+         * exhausted в файле записана обычная пауза, а не сутки. */
+        if (timed_repair(&w) && s->dead)
+            s->wait = s->attempts >= w.policy.max ? WB_DAY : w.policy.delay;
+        if (s->running) {
             w.fix.slot[i].running = 0;
             strcpy(w.fix.slot[i].result, w.fix.key[i].rejected ? WB_KEY_REJECTED : "interrupted");
             wf_event(&w.fix, i + 1, time(NULL), "interrupted");
             interrupted = 1;
         }
+    }
     if (interrupted)
         fix_save(&w);
     if (intent) {
@@ -3051,7 +3006,7 @@ int cmd_warp(const struct pk_out *po) {
                 if (m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_MISS)) m->country_reason = NULL;
             }
             m->last_probe = time(NULL);
-            if (w.scheduled && (al >= 0 || m->had_device)) {
+            if (timed_repair(&w) && (al >= 0 || m->had_device)) {
                 struct wb_clock c;
                 pthread_mutex_lock(&w.counters);
                 if (!w.fix_bad && !wb_clock_read(&c) &&
@@ -3090,8 +3045,8 @@ int cmd_warp(const struct pk_out *po) {
                 continue;
             }
             m->ok = 0;
-            member_say(m, 0);           /* трафик — с него сразу; точку меняем после WB_FAILS проверок */
-            if (w.scheduled || m->pin_since || w.repair_off)
+            member_say(m, 0);           /* трафик уходит сразу, ремонт ждёт своей очереди */
+            if (timed_repair(&w) || m->pin_since || w.repair_off)
                 continue;
             /* Without an authenticated owner channel we monitor but cannot safely change an existing slot. */
             if (has_worker) {

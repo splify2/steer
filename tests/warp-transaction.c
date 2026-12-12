@@ -561,8 +561,10 @@ static void recovery_repick(void) {
         assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_ready && !m->ok);
     assert(refreshes - before == WB_RECOVERY_REFRESHES);
     fault = 0;
+    assert(!auto_one(&w, 2, 0)); /* после восстановления действует та же пауза */
+    fake.up += w.policy.delay;
     /* A failed discovery leaves the intent and opens a manual-action window. */
-    assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_retry > mono_s());
+    assert(auto_one(&w, 2, 0) && m->recovery && wf_wait(&w.fix.slot[2], &fake) == w.policy.delay);
     assert(!auto_one(&w, 2, 0) && refreshes - before == WB_RECOVERY_REFRESHES);
     assert(!wb_slot_read(&s, dir, m->stem) && !strcmp(s.r.id, job.t.id));
 
@@ -580,6 +582,7 @@ static void recovery_repick(void) {
     assert(w.snapshot && fileno(w.snapshot) == 0 && !fcntl(0, F_SETFD, FD_CLOEXEC));
     assert(fputs("scan snapshot", w.snapshot) >= 0 && !fflush(w.snapshot));
     m->recovery_retry = 0;
+    fake.up += w.policy.delay;
     assert(auto_one(&w, 2, 0) && !m->recovery && m->ok && !strcmp(m->ip, "192.0.2.75") && m->port == 987);
     assert(refreshes - before == WB_RECOVERY_REFRESHES && staged_refreshes == staged + 1);
     assert(wb_slot_read(&s, dir, m->stem) == 1);
@@ -591,7 +594,8 @@ static void recovery_repick(void) {
      * Ручной repick не меняется. Автомат должен проверить её ключом члена. */
     m->ok = 0;
     m->transport_down = forbid_post = w.obfs = 1;
-    m->fails = WB_FAILS;
+    assert(wf_reset(&w.fix.slot[2], &w.policy, &fake, time(NULL), 1));
+    fake.up += w.policy.delay;
     assert(!replacement(&w, m, 0, 0));
     assert(auto_one(&w, 2, 0) && m->ok && !unexpected_posts && staged_refreshes == staged + 2);
     forbid_post = w.obfs = 0;
@@ -678,8 +682,10 @@ static void failed_discovery(void) {
         else m->reg.verified[0] = 0;
         assert(!wb_reg_save(m->reg_path, &m->reg));
         unexpected_posts = 0;
+        w.fix.slot[2] = (struct wf_state){.dead = 1};
         for (int i = 0; i < 3; i++) {
             m->fails = WB_FAILS;
+            fake.up += w.policy.delay;
             auto_one(&w, 2, 0);
         }
         check_owner(!unexpected_posts && !w.fix.key[2].rejected,
@@ -721,6 +727,9 @@ static void rejected_key_repair(void) {
     assert(!wb_reg_save(m->reg_path, &m->reg));
     assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) && !wb_slot_decide(&s, WB_SWITCHING));
     m->recovery = 1;
+    w.policy.delay = 300;
+    w.fix.slot[2] = (struct wf_state){0};
+    m->recovery_retry = 0;
     key_fixture = w.obfs = key_reject = 1;
     for (unsigned i = 0; i < WB_RECOVERY_REFRESHES; i++)
         assert(auto_one(&w, 2, 0) && m->recovery && !m->ok);
@@ -728,14 +737,24 @@ static void rejected_key_repair(void) {
     w.snapshot = tmpfile();
     assert(w.snapshot && fputs("dead key", w.snapshot) >= 0 && !fflush(w.snapshot));
     int staged = staged_refreshes, old = refreshes;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        fake.up += w.policy.delay - 1;
+        auto_one(&w, 2, 0);
+        assert(staged_refreshes == staged + attempt - 1 && !key_attempts);
+        fake.up++;
+        assert(auto_one(&w, 2, 0) && m->recovery && !m->ok && !key_attempts);
+        assert(staged_refreshes == staged + attempt && refreshes >= old + attempt);
+        assert(!wf_load(dir, "cf", &w.fix) && w.fix.slot[2].attempts == attempt && w.fix.key[2].rejected);
+    }
+    fake.up += w.policy.delay;
     assert(auto_one(&w, 2, 0) && key_attempts == 1 && m->recovery && !m->ok);
-    assert(staged_refreshes == staged + 1 && refreshes == old + 1); /* old key failed, including rollback */
+    assert(w.fix.slot[2].attempts == 3);
     assert(!strcmp(w.fix.slot[2].result, "rate_limited") && !strcmp(m->paused, "rate_limited"));
     assert(!strcmp(m->reg.priv, "old") && !holds);
     fclose(w.snapshot);
     w.snapshot = NULL; /* retries must not require another scan */
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].rejected && w.fix.key[2].attempts == 1);
-    fake.up += WF_KEY_INTERVAL - 1;
+    fake.up += w.policy.delay - 1;
     auto_one(&w, 2, 0);
     assert(key_attempts == 1);
     fake.up++;
@@ -757,7 +776,11 @@ static void rejected_key_repair(void) {
     key_reject = 2;
     assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
-    fake.up += WF_KEY_INTERVAL;
+    assert(w.fix.slot[2].attempts == 4);
+    fake.up += WB_DAY - 1;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 2);
+    fake.up++;
     assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == WF_KEY_MAX);
     fake.up += WB_DAY - 1;
@@ -766,7 +789,7 @@ static void rejected_key_repair(void) {
     fake.up++;
     key_reject = 0;
     assert(auto_one(&w, 2, 0) && key_attempts == 4 && !m->recovery && m->ok && !holds);
-    assert(staged_refreshes == staged + 2 && refreshes > old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
+    assert(staged_refreshes == staged + 3 && refreshes > old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
     assert(!strcmp(m->ip, "192.0.2.79") && !strcmp(m->reg.priv, "repaired") && !strcmp(m->reg.verified, "1"));
     assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&
            !strcmp(w.fix.slot[2].result, "reregistered"));
@@ -927,6 +950,7 @@ static void owner_paths(void) {
         int rc = load(&cfg, &po);
         if (!pass) {
             assert(!rc);
+            check_owner(cfg.policy.delay == 300, "пауза ремонта по умолчанию 5 минут");
             check_owner(strstr(cfg.m->conf_path, "/warp/cf-1.conf") && strstr(cfg.m->reg_path, "/warp/cf-1.reg") &&
                         strstr(cfg.scan.reg_path, "/warp/cf-scan.reg"), "полные пути слота и разведки");
         } else check_owner(rc == 2, "отказ при переполнении пути каталога");
@@ -969,6 +993,8 @@ static int owner_priority(int fd, int switching) {
         return 0;
     }
     members->fails = WB_FAILS;
+    w.policy = (struct wf_policy){300, 4, 3};
+    w.fix.slot[0].dead = 1;
     w.snapshot = tmpfile();
     assert(w.snapshot && !fcntl(fileno(w.snapshot), F_SETFD, FD_CLOEXEC) &&
            fputs(switching ? "scan snapshot" : "priority scan", w.snapshot) >= 0 && !fflush(w.snapshot));

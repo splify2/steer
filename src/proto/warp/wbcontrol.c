@@ -242,7 +242,7 @@ static int status(const struct pkj *ctx) {
     else
         fputs("null", stdout);
     fputs(",\"max_attempts\":", stdout);
-    if (!strcmp(mode, "scheduled"))
+    if (!strcmp(mode, "scheduled") || (!mq && !strcmp(mode, "legacy")))
         printf("%ld", num(pkj_get(keys, "repair"), "max_attempts", 4));
     else
         fputs("null", stdout);
