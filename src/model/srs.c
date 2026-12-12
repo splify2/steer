@@ -1078,6 +1078,9 @@ static void conj_init(struct conj *c) {
 
 static int conj_pos(struct conj *c, const struct drule *d) {
     if (d->drop) { c->why |= d->drop; return -1; }
+    /* Если из группы назначений сняты все элементы, правило невыполнимо.
+     * Без этой проверки один оставшийся package_name стал бы SRS_C_ALL. */
+    if (d->skip && !d->has) { c->why |= d->skip; return -1; }
     if (!c->npos++) c->first = d;
     c->pm &= pm_of(d);
     if (d->items & G_PORT) {

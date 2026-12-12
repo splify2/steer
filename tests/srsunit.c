@@ -414,6 +414,18 @@ static void t_broken(void) {
     memset(&e, 0, sizeof(e));
     check("тело — мусор: отказ", -1, srs_open(p, &s, &e));
 
+    /* package_name «a» и единственное, неподдерживаемое назначение
+     * adguard_domain «?». После его снятия клауза НЕ становится «всё». */
+    static const unsigned char odd[] = {
+        83, 82, 83, 3, 120, 156, 99, 100, 224, 101, 100, 76, 20, 96, 96, 100, 128, 0, 38, 24, 131, 141, 209, 254, 63, 3, 0, 15, 242, 1, 203
+    };
+    snprintf(p, sizeof(p), "%s/odd.srs", dir);
+    write_file(p, (const char *)odd, sizeof(odd));
+    check("снятое назначение не расширяет правило до всего трафика приложения", 1,
+          !srs_open(p, &s, &e) && !srs_clause_n(s) && srs_skipped(s));
+    srs_release(s);
+    s = NULL;
+
     snprintf(p, sizeof(p), "%s/none.srs", dir);
     memset(&e, 0, sizeof(e));
     check("нет файла — отказ", -1, srs_open(p, &s, &e));
