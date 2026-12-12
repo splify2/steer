@@ -104,6 +104,7 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
         }
         step = q->op == OG_REFRESH_NEXT ? 1 : 2;
         if (fault == 5 && step == 1) last_handshake = 0;
+        if (fault == 7 && step == 2) return OG_IO;
         if (fault == 1 && step == 1)
             return OG_IO;
         if (fault == 4 && step == 1)
@@ -145,7 +146,8 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
     ms.tx++;
     if (key_fixture && !last_handshake) {
         verify_offset += 31;
-        *pg = (struct wb_ping){0};
+        *pg = (struct wb_ping){.sent = 2, .got = fault == 9};
+        if (fault == 10) return -1;
     } else {
         if (fault == 5 && step == 1) verify_offset += 31; /* echo cannot replace the handshake proof */
         *pg = (struct wb_ping){.got = 1, .rtt = 12};
@@ -155,6 +157,7 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
 int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
     (void)ns;
     assert(!strcmp(dev, "slotdev"));
+    if (fault == 8 && step == 2) return -1;
     *hs = last_handshake;
     *rx = key_fixture && !last_handshake ? 0 : 4;
     *tx = 4;
@@ -578,6 +581,36 @@ static int probe_fixture(void) {
     perror("fixture diagnostic send");
     return 1;
 }
+static void uncertain_switch(void) {
+    struct member *m = members + 2;
+    const char *why[] = {"откат не запустился", "при откате недоступны счётчики", "эхо прошло без метки времени",
+                         "эхо не отправлено", "запрет ротации по расписанию", "первая попытка по расписанию"};
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("dead key", w.snapshot) >= 0 && !fflush(w.snapshot));
+    forbid_post = w.obfs = 1;
+    for (int i = 0; i < 6; i++) {
+        w.scheduled = i >= 4;
+        w.policy.rotate = i == 4 ? 0 : 3;
+        w.fix.key[2] = (struct wf_key){0};
+        w.fix.slot[2] = (struct wf_state){.dead = 1};
+        m->ok = 0;
+        m->transport_down = 1;
+        m->fails = WB_FAILS;
+        last_handshake = unexpected_posts = 0;
+        key_fixture = 1;
+        fault = i + 7;
+        assert(auto_one(&w, 2, 0) && !holds);
+        check_owner(!unexpected_posts && !w.fix.key[2].rejected && !w.fix.slot[2].running, why[i]);
+        fault = key_fixture = 0;
+        if (m->recovery) recovery_one(&w, m);
+        assert(!m->recovery);
+    }
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    w.scheduled = forbid_post = w.obfs = 0;
+    w.fix.slot[2] = (struct wf_state){0};
+    assert(!owner_errors);
+}
 static void failed_discovery(void) {
     struct member *m = members + 2;
     m->ok = 0;
@@ -955,6 +988,7 @@ int main(int argc, char **argv) {
     optimization();
     recovery_repick();
     failed_discovery();
+    uncertain_switch();
     rejected_key_repair();
     country_repair();
     live_country();

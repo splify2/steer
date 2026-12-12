@@ -1599,7 +1599,7 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
         end = limit;
         silent = NULL; /* a shortened job deadline is not a full handshake test */
     }
-    int saw_session = 0;
+    int saw_session = 0, sent = 0;
     while (!cancel_reason() && mono_s() < end) {
         struct wb_mq_stats a = {0}, b = {0};
         if (!m->awg) {
@@ -1612,12 +1612,16 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             saw_session = 1;
         }
         struct wb_ping pg;
-        int traffic = !wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg) && pg.got;
+        int ping = wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg);
+        int traffic = !ping && pg.got;
+        sent |= !ping;
         if (cancel_reason()) return cancel_reason();
         if (silent) {
             int counters;
             int session = session_proof(m, p, &counters);
-            saw_session |= session > 0;
+            /* Даже если часы ушли назад и свежесть не доказать, полученное
+             * эхо исключает диагноз «ключ молчит». */
+            saw_session |= session > 0 || traffic;
             if (session < 0) return "verify_timeout";
             if (!session) { usleep(100000); continue; }
         }
@@ -1648,7 +1652,9 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
         usleep(100000);
     }
     int counters;
-    if (silent && !cancel_reason() && !saw_session && session_proof(m, p, &counters) == 0) *silent = 1;
+    if (silent && !cancel_reason() && !saw_session && (!m->awg || sent) &&
+        session_proof(m, p, &counters) == 0)
+        *silent = 1;
     return cancel_reason() ?: "verify_timeout";
 }
 static int cache_dir(struct wb *w) { return open(w->etc, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC); }
@@ -1799,7 +1805,8 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     int act = work->t.act;
     int recovering = m->recovery;
     int reregister = key && key->reregister;
-    int detect_key = key && !reregister && act == WB_REPICK && !m->ok;
+    /* В scheduled решение о ротации принимает только сама политика. */
+    int detect_key = key && !reregister && !w->scheduled && act == WB_REPICK && !m->ok;
     struct og_request q = {.magic = OG_MAGIC, .generation = m->generation};
     strcpy(q.rev, work->t.rev);
     strcpy(q.member, m->name);
@@ -2015,7 +2022,7 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
     m->generation++;
     m->ok = 0;
     m->said = 2;
-    int silent = 0;
+    int silent = 0, rollback_silent = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (attempt)
             wb_work_phase(work, r->slot, "rollback");
@@ -2026,11 +2033,11 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
             enum verify_country country = attempt ? VERIFY_DEFAULT :
                 work->t.flags & WB_MATCH_COUNTRY ? VERIFY_MATCH :
                 cand && cand->ru_fallback ? VERIFY_RESERVE : VERIFY_DEFAULT;
-            e = verify(w, m, &p, deadline, country,
-                       !attempt && cand && detect_key && (!w->obfs || shape) ? &silent : NULL);
-            int traffic;
-            if (attempt && silent && session_proof(m, &p, &traffic) > 0)
-                silent = 0; /* the old endpoint accepts the key, even if its traffic/geo check failed */
+            /* Оба замера должны дойти до конца. Ошибка применения или
+             * чтения счётчиков при откате ничего не говорит о ключе. */
+            int *probe = attempt ? (silent ? &rollback_silent : NULL)
+                                 : cand && detect_key && (!w->obfs || shape) ? &silent : NULL;
+            e = verify(w, m, &p, deadline, country, probe);
         }
         if (!e) {
             e = phase(&q, OG_COMMIT, &lease);
@@ -2116,7 +2123,7 @@ release:
         m->ok = 0;
     } else {
         close(lease);
-        if (silent && r->error && !strcmp(r->error, "rollback_failed")) {
+        if (silent && rollback_silent && r->error && !strcmp(r->error, "rollback_failed")) {
             key->point = cand;
             key->shape = shape;
             key->fresh = 1;
@@ -2442,7 +2449,7 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
         return 0;
     int slot = i + 1;
     pthread_mutex_lock(&w->counters);
-    int rejected = !w->fix_bad && w->fix.key[i].rejected;
+    int rejected = !w->fix_bad && !w->scheduled && !w->repair_off && !m->ok && w->fix.key[i].rejected;
     pthread_mutex_unlock(&w->counters);
     int recovering = m->recovery && m->recovery_ready &&
                      (rejected || (m->awg && m->recovery_refreshes >= WB_RECOVERY_REFRESHES));
@@ -2464,12 +2471,11 @@ static int auto_one(struct wb *w, size_t i, int optimize) {
     pthread_mutex_lock(&w->counters);
     struct wf_state *s = w->fix.slot + i;
     if (!w->fix_bad && !m->pin_since && !s->running) {
-        if (rejected && !m->ok && !w->repair_off)
+        if (rejected)
             action = WB_ROTATE;
-        else if (recovering) {
-            if (!scheduled || (s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max))
-                action = WB_REPICK;
-        } else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
+        else if (recovering && !scheduled)
+            action = WB_REPICK;
+        else if (scheduled && s->dead && !wf_wait(s, &c) && s->attempts < w->policy.max)
             action = w->policy.rotate && s->attempts + 1 >= w->policy.rotate ? WB_ROTATE : WB_REPICK;
         else if (!m->ok && !w->scheduled && !w->repair_off && m->fails >= WB_FAILS)
             action = m->replaced + 1 >= WB_REKEY_AT ? WB_ROTATE : WB_REPICK;
