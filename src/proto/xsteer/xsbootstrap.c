@@ -54,12 +54,19 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
         if (index || offset==reply.n) return -1;
         index=b[offset++];
     }
-    /* Без поддержки проверенного внешнего TLS не переходим на открытый носитель. */
-    if (b[36]&64) return -1;
+    if (b[36]&64) {
+        if (reply.n-offset<2) return -1;
+        size_t ca_n=(size_t)b[offset]<<8 | b[offset+1];
+        offset+=2;
+        if (!ca_n || ca_n>reply.n-offset || ca_n>1536 || b[offset]!=0x30) return -1;
+        xs_b64_encode(c->tls_ca,b+offset,ca_n);
+        offset+=ca_n;
+    } else if (b[3]=='3' || tn>102) return -1;
     memcpy(c->trust.root,t+70,32);
     if (xp_verify(&list,b+offset,reply.n-offset,&c->trust,(uint64_t)time(NULL)) ||
-        index>=list.count || !(list.node[index].modes&1)) return -1;
+        index>=list.count || !(list.node[index].modes&(*c->tls_ca ? 2 : 1))) return -1;
     struct xp_node *node=&list.node[index];
+    if (*c->tls_ca && !*node->name) return -1;
     if (tn>102) {
         unsigned i=0;
         for (; i<list.count; i++)
@@ -74,7 +81,7 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
     c->trust.enabled=sec->provider=sec->has_priv=1;
     c->addr=0x0a4d0002;
     c->addr_plen=24;
-    strcpy(c->transport,"auto");
+    strcpy(c->transport,*c->tls_ca ? "quic" : "auto");
     c->peer_n=1;
     struct xs_peer *pe=&c->peer[0];
     memcpy(pe->pub,node->key,32);

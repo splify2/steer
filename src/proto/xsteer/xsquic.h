@@ -1,6 +1,8 @@
 #ifndef STEER_XSQUIC_H
 #define STEER_XSQUIC_H
 #include "quic.h"
+struct xs_conf;
+int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg);
 int xs_quic_stats(int fd, struct qc_stats *out);
 int xs_quic_connect(const struct qc_cfg *cfg, int *dg);
 #ifdef QC_WITH_SERVER

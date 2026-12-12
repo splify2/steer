@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include "xschannel.h"
 #include "xswire.h"
+#include "xsquic.h"
 
 int main(int argc, char **argv) {
     struct xs_conf c;
@@ -13,10 +14,10 @@ int main(int argc, char **argv) {
     char err[256];
     if (argc != 2 || xs_conf_load(argv[1], XS_ROLE_SPOKE, &c, &sec, err, sizeof err) ||
         c.addr != 0x0a4d0003 || strcmp(c.peer[0].endpoint, "127.0.0.1")) return 1;
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
-                             .sin_port = htons(c.peer[0].endpoint_port) };
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (void *)&a, sizeof a) ||
+    if (!*c.tls_ca || !*c.trust.expected || strcmp(c.transport,"quic")) return 2;
+    struct qc_cfg q = { .host=c.peer[0].endpoint, .port=c.peer[0].endpoint_port };
+    int fd = xs_quic_profile(&c,&q,NULL);
+    if (fd < 0 ||
         xs_session_start(&s, fd, &c, &sec, 0, XS_TUN, 0)) return 2;
     xs_conf_wipe(&sec);
     uint8_t ip[] = {0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x66, 0x33, 10, 77, 0, 3,

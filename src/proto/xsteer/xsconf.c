@@ -254,17 +254,33 @@ int xs_chain_decode(struct xs_trust *t, const char *val) {
 /* Автономные утилиты без криптографии отклоняют именной профиль. */
 extern int xs_bind_node(struct xs_conf *) __attribute__((weak));
 
-static int nodes64(struct xs_conf *c, const char *b, size_t n) {
-    if (!n || n%4 || c->nodes_n) return -1;
+size_t xs_b64_encode(char *out, const uint8_t *data, size_t n) {
+    static const char a[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o=0;
+    for (size_t j=0;j<n;j+=3) {
+        unsigned v=(unsigned)data[j]<<16;
+        if (j+1<n) v|=(unsigned)data[j+1]<<8;
+        if (j+2<n) v|=data[j+2];
+        out[o++]=a[v>>18];
+        out[o++]=a[(v>>12)&63];
+        out[o++]=j+1<n ? a[(v>>6)&63] : '=';
+        out[o++]=j+2<n ? a[v&63] : '=';
+    }
+    out[o]=0;
+    return o;
+}
+
+static int decode64(uint8_t *out, size_t cap, size_t *written, const char *b, size_t n) {
+    if (!n || n%4 || *written) return -1;
     size_t pad=(b[n-1]=='=')+(b[n-2]=='=');
-    if (n/4*3-pad>sizeof(c->nodes)) return -1;
+    if (n/4*3-pad>cap) return -1;
     unsigned bits=0, acc=0;
     for (size_t i=0; i<n-pad; i++) {
         int v=b64v((unsigned char)b[i]);
         if (v<0) return -1;
         acc=(acc<<6)|(unsigned)v;
         bits+=6;
-        if (bits>=8) c->nodes[c->nodes_n++]=(uint8_t)(acc>>(bits-=8));
+        if (bits>=8) out[(*written)++]=(uint8_t)(acc>>(bits-=8));
     }
     return (acc & ((1u<<bits)-1)) ? -1 : 0;
 }
@@ -277,7 +293,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
 
     if (memchr(text, 0, n)) FAIL("нулевой байт в конфигурации");
     int in_peer = -1;                 /* -1 — секции ещё не было; -2 — [Interface] */
-    int have_addr = 0;
+    int have_addr = 0, tls_node = 0, legacy = 0;
     int line_no = 0;
     const char *p = text;
     const char *end = text + n;
@@ -291,7 +307,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
          * ещё до подсчёта префиксов, то есть у самого частого сценария. */
         if (len>=11 && !memcmp(p,"# XNodes64 ",11)) {
             if (len && p[len-1]=='\r') len--;
-            if (nodes64(c,p+11,len-11)) FAIL("ошибка XNodes64");
+            if (decode64(c->nodes,sizeof c->nodes,&c->nodes_n,p+11,len-11)) FAIL("ошибка XNodes64");
             p=nl ? nl+1 : end;
             line_no++;
             continue;
@@ -377,7 +393,16 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                     FAIL("строка %d: ServiceDir допускается один раз у хаба", line_no);
                 strcpy(c->service_dir, val);
             } else if (ieq(key, "TLSMode")) {
-                if (!ieq(val,"legacy")) FAIL("профиль требует внешнего TLS");
+                if (legacy++ || !ieq(val,"legacy")) FAIL("недопустимый TLSMode");
+            } else if (ieq(key,"TLSName")) {
+                if (tls_node++ || strcmp(val,"@node")) FAIL("ожидается TLSName = @node");
+            } else if (ieq(key,"TLSCA")) {
+                uint8_t der[1536];
+                size_t written=0;
+                if (*c->tls_ca || strlen(val)>=sizeof c->tls_ca ||
+                    decode64(der,sizeof der,&written,val,strlen(val)) || !written || der[0]!=0x30)
+                    FAIL("неверный TLSCA");
+                strcpy(c->tls_ca,val);
             } else if (ieq(key, "Transport")) {
                 if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
                     FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
@@ -660,6 +685,13 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 FAIL("пиры %zu и %zu: один и тот же PublicKey", k + 1, i + 1);
     }
 
+    if (tls_node || *c->tls_ca) {
+        if (role!=XS_ROLE_SPOKE || !tls_node || !*c->tls_ca || legacy ||
+            !*c->trust.expected || !strcmp(c->transport,"tcp"))
+            FAIL("для TLSCA нужны имя ноды, TLSName = @node и QUIC");
+        /* У плагина проверенный внешний TLS доступен через QUIC. */
+        strcpy(c->transport,"quic");
+    }
     if (role == XS_ROLE_SPOKE) {
         if (c->listen_port)
             FAIL("ListenPort — это конфигурация хаба: пир никуда не слушает");

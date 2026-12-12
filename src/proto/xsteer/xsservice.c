@@ -380,11 +380,11 @@ static int service_connect(const struct xs_conf *c) {
     if (!strcmp(c->transport, "quic")) {
         struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
             .sni = c->sni, .insecure = 1, .brutal_bps = c->brutal_bps };
-        fd = xs_quic_connect(&q, NULL);
+        fd = xs_quic_profile(c, &q, NULL);
     } else
 #endif
     {
-        if (!strcmp(c->transport, "quic")) goto done;
+        if (*c->tls_ca || !strcmp(c->transport, "quic")) goto done;
         struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1) goto done;
@@ -509,7 +509,7 @@ int cmd_xsteer_lossless(const char *path, int port) {
     if (local < 0) goto done;
     struct qc_cfg q = { .host = c.peer[0].endpoint, .port = (uint16_t)c.peer[0].endpoint_port,
                         .sni = c.sni, .insecure = 1, .brutal_bps = c.brutal_bps };
-    fd = xs_quic_connect(&q, &dg);
+    fd = xs_quic_profile(&c, &q, &dg);
     if (fd < 0 || xs_session_start(s, fd, &c, &sec, 0, XS_LOSSLESS, 0)) goto done;
     struct xs_datagrams d;
     if (xs_datagrams_start(&d, s)) goto done;

@@ -125,6 +125,7 @@ struct xs_conf {
     char label[65];
     uint8_t nodes[XS_DIRECTORY_MAX];
     size_t nodes_n;
+    char tls_ca[2049];  /* DER в base64 для TLSName = @node */
     struct xs_trust trust;
     char transport[5], service_dir[512];
     uint32_t brutal_bps, link_kbps;
@@ -209,6 +210,7 @@ int xs_conf_load(const char *path, enum xs_role role,
 void xs_conf_wipe(struct xs_secrets *s);
 
 /* Ключ в base64 и обратно, СТРОГО. Возвращают 0 или -1. */
+size_t xs_b64_encode(char *out, const uint8_t *data, size_t n);
 int xs_key_decode(const char *b64, uint8_t out[32]);
 void xs_key_encode(const uint8_t key[32], char out[XS_KEY_B64 + 1]);
 

@@ -191,3 +191,24 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 int xs_quic_stats(int fd, struct qc_stats *out) { (void)fd; (void)out; return -1; }
 int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; return -1; }
 #endif
+
+#include "xsconf.h"
+
+/* qc_open загружает корень синхронно. IP берётся только из проверенной записи XSN3. */
+int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
+    if (!*c->tls_ca) return xs_quic_connect(q,dg);
+    if (!q->host || !*q->host || !*c->trust.expected) return -1;
+    char pem[sizeof c->tls_ca + 128]="-----BEGIN CERTIFICATE-----\n";
+    size_t n=strlen(pem);
+    for (size_t i=0;c->tls_ca[i];i++) {
+        if (i && !(i%64)) pem[n++]='\n';
+        pem[n++]=c->tls_ca[i];
+    }
+    strcpy(pem+n,"\n-----END CERTIFICATE-----\n");
+    struct qc_cfg cfg=*q;
+    cfg.sni=q->host;
+    cfg.insecure=0;
+    cfg.ca_pem=(const uint8_t *)pem;
+    cfg.ca_pem_n=strlen(pem);
+    return xs_quic_connect(&cfg,dg);
+}
