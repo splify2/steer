@@ -208,6 +208,19 @@ def split():
         lab.cmd("r 1 3")
 
 
+def low_memory():
+    with Lab("stream-up", True) as lab:
+        lab.cmd("o 0")
+        a, b = lab.accept(), lab.accept(True)
+        request(a, 1)
+        request(b, 1)
+        lab.cmd("m 1")
+        request(a, 3)
+        request(b, 3)
+        lab.cmd("w 1 4")
+        assert take(a, 0, 3)[1] == b"bbbb"
+
+
 def post(a, sid, path, body):
     assert request(a, sid)[":path"] == path
     assert take(a, 0, sid)[1] == body
@@ -349,6 +362,7 @@ tests = {"настройки параллельных установщиков":
          "hMaxRequestTimes": lambda: distribution(hMaxRequestTimes=2),
          "maxConnections": connections, "окна": windows, "GOAWAY": drain,
          "hKeepAlivePeriod и hMaxReusableSecs": age, "downloadSettings": split,
+         "повторное открытие без буферов TLS": low_memory,
          "scMinPostsIntervalMs": interval, "смена связи packet-up": packet_rotate,
          "возврат на связь GET": packet_return,
          "нулевое окно POST": zero_window, "медленный читатель": backpressure,

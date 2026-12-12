@@ -21,7 +21,7 @@
 int transport_can_halfclose(const struct transport *t) {
     if(t->enc)return 0;
     if(t->fr==&tr_grpc)return 1;
-    if(t->fr==&tr_xhttp || t->fr==&tr_xmux)return t->xh.mode!=XH_PACKET_UP;
+    if(t->fr==&tr_xhttp || t->fr==&tr_xmux)return t->xh.req.mode!=XH_PACKET_UP;
     return t->fr==&tr_tcp && (t->link.plain || (!t->link.tls.v12 && t->link.tls.post.phase==TLS13_POST_PHASE));
 }
 int transport_shutdown_write(struct transport *t) {
@@ -30,7 +30,7 @@ int transport_shutdown_write(struct transport *t) {
     struct h2 *h=NULL;
     if(t->fr==&tr_grpc || t->fr==&tr_xhttp) {
         h=&t->h2;
-        if(t->fr==&tr_xhttp && t->xh.mode==XH_STREAM_UP){link=&t->xh.up.link;h=&t->xh.up.h2;}
+        if(t->fr==&tr_xhttp && t->xh.req.mode==XH_STREAM_UP){link=&t->xh.up.link;h=&t->xh.up.h2;}
         if(!(link->live & TR_LINK_WRITE_END)) {
             if(h2_end_stream(h))return -1;
             link->live|=TR_LINK_WRITE_END;t->link.live|=TR_LINK_WRITE_END;

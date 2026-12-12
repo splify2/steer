@@ -87,7 +87,9 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, offsetof(struct vless_node, packet_headers));
     S2P_FP_MIX(h, offsetof(struct tr_node, xh));
     S2P_FP_MIX(h, offsetof(struct tr_node, packet_headers));
+    S2P_FP_MIX(h, sizeof(struct xh_request_state));
     S2P_FP_MIX(h, offsetof(struct xh_state, mux));
+    S2P_FP_MIX(h, offsetof(struct xh_state, up));
     S2P_FP_MIX(h, sizeof(struct xh_config));
     S2P_FP_MIX(h, offsetof(struct xh_config, concurrency));
     S2P_FP_MIX(h, offsetof(struct xh_config, connections));

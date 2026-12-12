@@ -60,7 +60,7 @@ struct session {
     struct xm_result *result;
     int fd, idx, error, opened, eof, ended, timeout;
     int64_t deadline, next_post;
-    struct xh_state x, *download;
+    struct xh_request_state x, *download;
     struct xh_config cfg, down_cfg;
     struct conn *down, *up;
     struct request *writer, *blocked;
@@ -137,7 +137,7 @@ static int reusable(const struct conn *c, int64_t now) {
  * один GET и произвольное число коротких запросов, в том числе на новой
  * связи после GOAWAY. Резервируем поток до начала асинхронного dial. */
 static struct conn *acquire(struct session *s, int download, int64_t now) {
-    struct xh_state *x = download ? s->download : &s->x;
+    struct xh_request_state *x = download ? s->download : &s->x;
     const struct xh_config *cfg = download ? &s->down_cfg : &s->cfg;
     struct conn *best = NULL, *pool = NULL;
     unsigned count = 0;
@@ -203,7 +203,7 @@ static int reserve(struct session *s, int64_t now) {
 
 static int request(struct session *s, enum xh_request_kind kind, const unsigned char *data, size_t n) {
     struct conn *c = kind == XH_DOWN ? s->down : s->up;
-    struct xh_state *x = kind == XH_DOWN && s->download ? s->download : &s->x;
+    struct xh_request_state *x = kind == XH_DOWN && s->download ? s->download : &s->x;
     if (c->ctl.goaway || c->last >= INT32_MAX) return H2_ERESET;
     struct request *r = calloc(1, sizeof *r);
     if (!r) return TR_ESOCK;
@@ -711,21 +711,21 @@ static int xm_open(struct transport *t, const struct tr_node *n, int timeout) {
     t->xh.mux = s->result = result;
     t->link.fd = pair[0];
     t->link.plain = 1;
-    t->xh.mode = xhttp_mode_of(n);
+    t->xh.req.mode = xhttp_mode_of(n);
     s->fd = pair[1];
     s->timeout = timeout > 0 && timeout <= INT_MAX / 1000 ? timeout : 10;
     s->deadline = now_ms() + 1000LL * s->timeout;
     s->cfg = *n->xh;
     s->cfg.download = NULL;
     char id[40] = "";
-    int rc = xh_prepare(&s->x, n, t->xh.mode, id);
+    int rc = xh_prepare(&s->x, n, t->xh.req.mode, id);
     s->x.node.xh = &s->cfg;
     if (!rc && n->xh->download) {
         const struct tr_node *d = n->xh->download;
         s->download = calloc(1, sizeof *s->download);
         if (!s->download) rc = TR_ESOCK;
         else {
-            rc = xh_prepare(s->download, d, t->xh.mode, id);
+            rc = xh_prepare(s->download, d, t->xh.req.mode, id);
             if (d->xh) s->down_cfg = *d->xh;
             s->download->node.xh = &s->down_cfg;
         }

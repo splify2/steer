@@ -22,6 +22,7 @@
 #include <string.h>
 #include "transport.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include "platform.h"
 
 /* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
@@ -111,12 +112,12 @@ static void conn_init(struct transport *c, enum xhttp_mode xh, int fd) {
     memset(c, 0, sizeof(*c));
     c->link.fd = -1;
     c->fr = &tr_xhttp;
-    c->xh.mode = xh;
+    c->xh.req.mode = xh;
     c->xh.zombie_fd = -1;
     c->xh.up.link.fd = fd;
     c->xh.up.link.plain = 1;
-    snprintf(c->xh.authority, sizeof(c->xh.authority), "stand.example");
-    snprintf(c->xh.up_path, sizeof(c->xh.up_path), "/xh/0f1e2d3c");
+    snprintf(c->xh.req.authority, sizeof(c->xh.req.authority), "stand.example");
+    snprintf(c->xh.req.up_path, sizeof(c->xh.req.up_path), "/xh/0f1e2d3c");
 }
 
 static int new_pair(int *cli) {
@@ -174,17 +175,17 @@ static void t_post_max(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_max = 4;
-    check(!transport_write(&c, piece, 0) && !c.xh.seq, "пустая запись не открывает POST");
+    c.xh.req.post_max = 4;
+    check(!transport_write(&c, piece, 0) && !c.xh.req.seq, "пустая запись не открывает POST");
     unsigned char d[10];
     memset(d, 'p', sizeof(d));
     int rc = transport_write(&c, d, sizeof(d));
     srv_drain();
-    check(rc == 0 && c.xh.seq == 3, "packet-up: запись в 10 байт при пределе 4 — три куска (4+4+2)");
-    c.xh.post_max = 0;
+    check(rc == 0 && c.xh.req.seq == 3, "packet-up: запись в 10 байт при пределе 4 — три куска (4+4+2)");
+    c.xh.req.post_max = 0;
     rc = transport_write(&c, d, sizeof(d));
     srv_drain();
-    check(rc == 0 && c.xh.seq == 4, "packet-up: без предела запись остаётся одним куском");
+    check(rc == 0 && c.xh.req.seq == 4, "packet-up: без предела запись остаётся одним куском");
     close(fd);
 }
 
@@ -226,8 +227,8 @@ static void t_post_range(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 1000;
-    c.xh.post_max = 3000;
+    c.xh.req.post_min = 1000;
+    c.xh.req.post_max = 3000;
     int rc = transport_write(&c, d, sizeof(d));
     int cnt = srv_posts(sz, 256);
     unsigned sum = 0, big = 0, small_mid = 0, distinct = 0;
@@ -249,8 +250,8 @@ static void t_post_range(void) {
      * два, но никак не пятнадцать по 2 КБ (прежний потолок сборки). */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 20000;
-    c.xh.post_max = 40000;
+    c.xh.req.post_min = 20000;
+    c.xh.req.post_max = 40000;
     rc = transport_write(&c, d, sizeof(d));
     cnt = srv_posts(sz, 256);
     check(rc == 0 && cnt >= 1 && cnt <= 2, "packet-up: запись в 30000 при 20000-40000 — один-два POST");
@@ -260,8 +261,8 @@ static void t_post_range(void) {
      * мест, чем осталось (сверх PACKET_INFLIGHT), отказывается целиком — H2_EWINDOW и ни байта. */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 1000;
-    c.xh.post_max = 1000;
+    c.xh.req.post_min = 1000;
+    c.xh.req.post_max = 1000;
     rc = transport_write(&c, d, 100);                 /* один POST остался без ответа */
     srv_posts(sz, 256);
     int rc2 = transport_write(&c, d, 20 * 1000);      /* 20 POST: больше свободных мест */
@@ -336,7 +337,7 @@ static void t_room_drains_up_link(void) {
     /* Окно потока у настоящего сервера — мегабайт (SETTINGS); без кадра SETTINGS стенд держит прежние
      * 65535, и они, а не места под куски, оказались бы потолком. */
     c.xh.up.h2.peer_init_win = 1 << 20;
-    c.xh.post_max = 8192;                                   /* место = свободные места × наименьший POST */
+    c.xh.req.post_max = 8192;                                   /* место = свободные места × наименьший POST */
     srv_window_update(0);
     room = transport_room(&c);
     check(rc == 0 && before < 10000 && room == (PACKET_INFLIGHT - 1) * 8192L,
@@ -402,7 +403,7 @@ static void t_aux_errors(void) {
     srv_drain();
     srv_headers(1, 0x8c, 1);
     check(transport_room(&c) > 0 && transport_write(&c, piece, sizeof piece) == H2_ESTATUS &&
-          c.xh.seq == 1, "packet-up: отказ при расчёте места не пропал");
+          c.xh.req.seq == 1, "packet-up: отказ при расчёте места не пропал");
     close(fd);
     if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_STREAM_UP, fd);
@@ -512,7 +513,7 @@ static void t_packet_up_goaway(void) {
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    check(node_keep(&c.xh, &n, NULL) == 0, "I-468: копия узла для переоткрытия снята");
+    check(node_keep(&c.xh.req, &n, NULL) == 0, "I-468: копия узла для переоткрытия снята");
     n.host = "стёрто";                                  /* узел вызывающего пережить открытие не обязан */
 
     int rc0 = transport_write(&c, piece, sizeof(piece));     /* кусок 0, поток 1 */
@@ -542,7 +543,7 @@ static void t_packet_up_goaway(void) {
     struct pollfd pf = { .fd = lf, .events = POLLIN };
     int accepted = poll(&pf, 1, 1000) > 0;
     int nfd = accepted ? accept(lf, NULL, NULL) : -1;
-    check(rc0 == 0 && rc1 == 0 && c.xh.seq == 2 && accepted,
+    check(rc0 == 0 && rc1 == 0 && c.xh.req.seq == 2 && accepted,
           "I-468: GOAWAY на связи выгрузки — кусок уходит по переоткрытой связи, а не H2_ERESET");
     check(c.xh.up.link.fd > 0 && !c.xh.up.h2.goaway && nfd >= 0,
           "I-468: новую связь принял слушатель, состояние HTTP/2 у неё свежее");
@@ -553,7 +554,7 @@ static void t_packet_up_goaway(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    node_keep(&c.xh, &n, NULL);
+    node_keep(&c.xh.req, &n, NULL);
     n.host = "127.0.0.1";
     transport_write(&c, piece, sizeof(piece));
     srv_drain();
@@ -594,7 +595,7 @@ static void t_session(void) {
     t.link.fd = -1;
     t.link.plain = 1;
     random_error = EIO;
-    check(xhttp_open(&t, &n, 1) == H2_EIO && !t.xh.node_mem && !t.h2.sid,
+    check(xhttp_open(&t, &n, 1) == H2_EIO && !t.xh.req.node_mem && !t.h2.sid,
           "packet-up: отказ источника случайности до первого запроса");
     xhttp_close(&t);
     char id[40] = {0};
@@ -621,7 +622,7 @@ static int capture(int issue_profile) {
     sl_tr_node(&node, &n);
     const unsigned char body[] = {0x00, 0xfb, 0xff};
     int rc = xhttp_open(&t, &n, 1);
-    if (!rc && issue_profile && (t.xh.post_min != 131072 || t.xh.post_max != 262144)) rc = -1;
+    if (!rc && issue_profile && (t.xh.req.post_min != 131072 || t.xh.req.post_max != 262144)) rc = -1;
     if (!rc) rc = xhttp_write(&t, body, sizeof body);
     if (!rc) rc = xhttp_write(&t, body, 1);
     xhttp_close(&t);
@@ -630,6 +631,18 @@ static int capture(int issue_profile) {
 
 /* Синхронные команды стенда. События сети, таймеры и владение сокетами
  * проходят обычный путь транспорта. Все физические адреса — петля. */
+/* Если обе связи уже открыты, для нового сеанса не нужен ещё
+ * один буфер TLS. Имитируем нехватку крупных блоков в куче. */
+static atomic_int small_only;
+void *__real_calloc(size_t count, size_t bytes);
+void *__wrap_calloc(size_t count, size_t bytes) {
+    if (atomic_load(&small_only) && count && bytes > (sizeof(struct tr_link) - 1) / count) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_calloc(count, bytes);
+}
+
 static int mux_lab(int port) {
     char config[8192], line[128];
     struct vless_node node;
@@ -654,9 +667,11 @@ static int mux_lab(int port) {
         if (sscanf(line, "%c %u %u", &op, &i, &len) < 2 || i >= 8) return 2;
         struct transport *t = &sessions[i];
         int rc = 0;
-        if (op == 'o') {
+        if (op == 'o' || op == 'm') {
             if (open & (1u << i)) return 2;
+            atomic_store(&small_only, op == 'm');
             rc = transport_open(t, &n, 3);
+            atomic_store(&small_only, 0);
             if (!rc) { transport_live(t); open |= 1u << i; }
         } else if (!(open & (1u << i))) return 2;
         else if (op == 'c') {

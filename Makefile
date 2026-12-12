@@ -661,7 +661,7 @@ $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxm
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
+	$(CC) $(CFLAGS) -Wl,--wrap=calloc -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
 		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
 
 .PHONY: xhttp-wire-test
