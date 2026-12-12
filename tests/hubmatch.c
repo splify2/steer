@@ -811,6 +811,21 @@ int main(void) {
             route_packet(&w, from, pt, pn, 1000);
             printf("  размера не назвал никто:\n");
             check("  MSS не тронут", 1460, (long)syn_mss(pt));
+
+            /* Имитируем смену владельца между выбором индекса и отправкой. */
+            d->phase = PH_EST;
+            d->peer = 0;
+            d->tx.aead = TLS13_AEAD_AES128;
+            d->tx.key_n = 16;
+            if (tls13_keys_setup(&d->tx) != 0) return 2;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("чужая сессия не шифрует пакет по старому индексу", 0, d->conn.seq);
+            d->peer = 1;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("свой пакет зашифрован ровно один раз", XS_REC_HDR + pn + XS_TAG, d->conn.seq);
+            tls13_keys_free(&d->tx);
         }
     }
 
