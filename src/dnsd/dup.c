@@ -61,6 +61,7 @@
 #include <netinet/tcp.h>
 #include "dnsd_int.h"
 #include "monotime.h"
+#include "jsonw.h"
 #include "dupint.h"
 #include "tls13.h"
 #include "doq.h"
@@ -2297,16 +2298,19 @@ void dup_render(FILE *f) {
         int conns = 0, queued = 0;
         for (int k = 0; k < up->c_n; k++) conns += CN(up, k)->st == CS_READY;
         for (int k = 0; k < g_req_hi; k++) queued += RQ(k).used && RQ(k).up == up;
+        if (i) fputc(',', f);
+        fputs("{\"name\":", f);
+        jsonw_str(f, up->cfg.u.name);
+        fputs(",\"url\":", f);
+        jsonw_str(f, up->cfg.grp ? "" : up->cfg.u.url);
         if (up->cfg.grp) {
-            /* Группа серверов: свои поля (dupgrp.c), имя и пустой url — как у сервера. */
-            fprintf(f, "%s{\"name\":\"%s\",\"url\":\"\",", i ? "," : "", up->cfg.u.name);
+            fputc(',', f);
             grp_render(f, up);
             fputs(",\"error\":null,\"error_ago\":null}", f);
             continue;
         }
-        fprintf(f, "%s{\"name\":\"%s\",\"url\":\"%s\",\"proto\":\"%s\",\"via\":", i ? "," : "",
-                up->cfg.u.name, up->cfg.u.url, proto_name(up->cfg.u.proto));
-        if (up->cfg.via[0]) fprintf(f, "\"%s\"", up->cfg.via); else fputs("null", f);
+        fprintf(f, ",\"proto\":\"%s\",\"via\":", proto_name(up->cfg.u.proto));
+        if (up->cfg.via[0]) jsonw_str(f, up->cfg.via); else fputs("null", f);
         fprintf(f, ",\"state\":\"%s\",\"conns\":%d,\"inflight\":%d,\"sent\":%lu,\"ok\":%lu,\"failed\":%lu,"
                    "\"last_ok_ago\":", dup_state(up), conns, queued, up->q_sent, up->q_ok, up->q_fail);
         if (up->ok_ms) fprintf(f, "%ld", (long)((now - up->ok_ms) / 1000)); else fputs("null", f);

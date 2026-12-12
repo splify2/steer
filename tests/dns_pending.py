@@ -31,7 +31,7 @@ class Pending(unittest.TestCase):
         s.bind((LOCAL, 0))
         return s
 
-    def start(self, *args, legacy=False, group=False):
+    def start(self, *args, legacy=False, group=False, url=None):
         self.old = self.udp()
         self.up = self.udp()
         with self.udp() as port:
@@ -47,6 +47,7 @@ class Pending(unittest.TestCase):
         extra = f"""    second: {{ url: "udp://127.0.0.1:{self.old.getsockname()[1]}" }}
     both: {{ servers: [fast, second], mode: race }}
 """ if group else ""
+        url = url or f"udp://127.0.0.1:{self.up.getsockname()[1]}"
         spec.write_text(f"""version: 2
 lan: {{ devices: [lo] }}
 outputs:
@@ -56,7 +57,7 @@ lists:
 dns:
   cache: 64
   upstreams:
-    fast: {{ url: "udp://127.0.0.1:{self.up.getsockname()[1]}" }}
+    fast: {{ url: '{url}' }}
 {extra}rules:
   - {{ name: chosen, to: [names], out: direct, resolve: realip{choose} }}
 """)
@@ -96,6 +97,11 @@ dns:
                         a += bytes(1500)
                     server.sendto(a, peer)
                     self.assertEqual(proc.wait(timeout=2), 0)
+
+    def test_log(self):
+        url = 'https://127.0.0.1/dns-query?tag="a"'
+        self.start(url=url)
+        self.assertEqual(self.status()["upstreams"][0]["url"], url)
 
     def test_buffer(self):
         subprocess.run([BINARY, "--buffer"], check=True)
