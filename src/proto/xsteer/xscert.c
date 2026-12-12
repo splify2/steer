@@ -18,32 +18,60 @@ static int revoked(const struct xs_trust *t, const uint8_t *k) {
     return 0;
 }
 
+int xs_name_valid(const uint8_t *s, size_t n, int hub) {
+    if (n>253 || n<5 || memcmp(s+n-4,".xst",4)) return 0;
+    unsigned labels=0;
+    size_t len=0;
+    for (size_t j=0;j<n;j++) {
+        unsigned ch=s[j];
+        if (ch=='.') {
+            if (!len || s[j-1]=='-') return 0;
+            labels++;
+            len=0;
+        } else if (!((ch>='a' && ch<='z') || (ch>='0' && ch<='9') || (len && ch=='-')) || ++len>63) return 0;
+    }
+    return labels>=(hub?2u:1u);
+}
+
 int xs_cert_verify(const struct xs_trust *t, const uint8_t *chain, size_t n,
                    const uint8_t key[32], int hub, uint16_t need, uint64_t now,
                    struct xs_cert *out) {
-    if (!n || n % XS_CERT_SIZE || n > sizeof(t->chain) || revoked(t, t->root)) return -1;
+    if (!n || n > sizeof(t->chain) || revoked(t, t->root)) return -1;
     uint64_t lo = 0, hi = UINT64_MAX;
     uint16_t mask = UINT16_MAX;
-    const uint8_t *issuer = t->root;
-    for (const uint8_t *b = chain; n; n -= XS_CERT_SIZE, b += XS_CERT_SIZE) {
-        uint64_t start = get_time64(b + 8), end = get_time64(b + 16);
-        uint16_t rights = (uint16_t)((b[6] << 8) | b[7]);
-        if (memcmp(b, "XSC2", 4) || b[5] || revoked(t, b + 32) ||
-            start < lo || end > hi || now < start || now >= end ||
-            !rights || (rights & ~mask) || (rights & need) != need ||
-            sc_ed25519_verify(issuer, b, 64, b + 64) != 0) return -1;
-        if (n == XS_CERT_SIZE) {
-            if (memcmp(key, b + 32, 32) || (hub ? b[4] != 2 : b[4] != 1 && b[4] != 3))
-                return -1;
-            *out = (struct xs_cert){ b[4], rights, end };
+    const uint8_t *issuer = t->root, *scope = NULL;
+    size_t scope_n=0;
+    int parent=0;
+    for (const uint8_t *b=chain; n>=XS_CERT_SIZE; ) {
+        size_t len=b[5], size=XS_CERT_SIZE+len;
+        unsigned role=b[4];
+        if (n<size || memcmp(b,len?"XSC3":"XSC2",4) ||
+            (len && ((role!=2 && role!=4 && role!=5) || !xs_name_valid(b+64,len,role==2)))) return -1;
+        if (scope && (role==2 || role==4)) {
+            if (len<scope_n || (role==2 && len==scope_n) ||
+                (len>scope_n && b[63+len-scope_n]!='.') ||
+                memcmp(b+64+len-scope_n,scope,scope_n)) return -1;
+        }
+        uint64_t start=get_time64(b+8), end=get_time64(b+16);
+        uint16_t rights=(uint16_t)((b[6]<<8)|b[7]);
+        if (revoked(t,b+32) || start<lo || end>hi || now<start || now>=end ||
+            !rights || (rights & ~mask) || (rights & need)!=need ||
+            sc_ed25519_verify(issuer,b,64+len,b+64+len)) return -1;
+        if (n==size) {
+            if (memcmp(key,b+32,32) || (hub ? role!=2 : role!=1 && role!=3)) return -1;
+            *out=(struct xs_cert){.role=b[4],.rights=rights,.end=end};
+            memcpy(out->name,b+64,len);
             return 0;
         }
-        if (!(b[4] == 5 && b == chain) && !(b[4] == 4 && n == 2 * XS_CERT_SIZE))
-            return -1;
-        issuer = b + 32;
-        lo = start;
-        hi = end;
-        mask = rights;
+        if (!(role==5 && !parent) && !(role==4 && parent!=4)) return -1;
+        parent=(int)role;
+        if (len) {scope=b+64;scope_n=len;}
+        issuer=b+32;
+        lo=start;
+        hi=end;
+        mask=rights;
+        n-=size;
+        b+=size;
     }
     return -1;
 }

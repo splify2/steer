@@ -237,7 +237,7 @@ static int parse_decoy_name(const char *in, char *out, size_t outn, const char *
 
 int xs_chain_decode(struct xs_trust *t, const char *val) {
     size_t n = strlen(val);
-    if (!n || t->chain_n || n % (2 * XS_CERT_SIZE) || n > 2 * sizeof(t->chain)) return -1;
+    if (!n || t->chain_n || n % 2 || n < 2*XS_CERT_SIZE || n > 2 * sizeof(t->chain)) return -1;
     for (size_t j = 0; j < n; j++) {
         const char *digits = "0123456789abcdefABCDEF";
         const char *d = strchr(digits, val[j]);
@@ -769,7 +769,7 @@ void xs_conf_json(FILE *out, const struct xs_conf *c) {
         char fp[12];
         xs_key_fp(c->trust.root, fp);
         fprintf(out, ",\"protocol\":2,\"provider\":\"%s\",\"chain\":[", fp);
-        for (size_t j = 0; j < c->trust.chain_n; j += XS_CERT_SIZE) {
+        for (size_t j = 0; j + XS_CERT_SIZE <= c->trust.chain_n; j += XS_CERT_SIZE + c->trust.chain[j+5]) {
             const uint8_t *b = c->trust.chain + j;
             unsigned long long end = 0;
             for (int k = 16; k < 24; k++) end = (end << 8) | b[k];

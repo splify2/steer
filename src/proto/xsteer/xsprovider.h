@@ -8,7 +8,7 @@
 #define XS_MESH 4
 #define XS_TEST_PATH 5
 static inline int xs_path_allowed(const struct xs_trust *t) {
-    return t->chain_n >= XS_CERT_SIZE && (t->chain[t->chain_n - XS_CERT_SIZE + 7] & XS_LINK);
+    return xs_leaf(t) && (xs_leaf(t)[7] & XS_LINK);
 }
 struct xs_channel {
     uint16_t mask;
