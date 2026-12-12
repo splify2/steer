@@ -251,7 +251,14 @@ static void test_http_early_bytes(void) {
      * Они — начало потока цели и обязаны дойти до клиента. */
     struct px_node n;
     http_node(&n, "", "");
-    static const char resp[] = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0-x\r\n";
+    const char *bad[] = {
+        "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.x 200 OK\r\n\r\n", "HTTP/1.1\r\nX: 200 OK\r\n\r\n"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        check("http: неверная строка статуса", PX_EPROTO, http_connect_with(&n, bad[i], strlen(bad[i]), NULL));
+    const char *ok = "HTTP/1.0 204 No Content\r\n\r\n";
+    check("http: CONNECT принимает 2xx", 0, http_connect_with(&n, ok, strlen(ok), NULL));
+    static const char resp[] = "HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\nHTTP/1.1 200 OK\r\n\r\nSSH-2.0-x\r\n";
     void *sess = NULL;
     check("http: ответ 200 с данными цели — CONNECT прошёл", 0, http_connect_with(&n, resp, sizeof resp - 1, &sess));
     const struct dialer_ops *ops = &proxy_http_dialer;
