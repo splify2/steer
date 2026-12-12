@@ -2624,7 +2624,8 @@ int pm_install(struct pm_ctx *x, const struct pm_req *req, size_t nreq, const st
             }
         }
         res->failed = pm_realloc(res->failed, sizeof(char *) * (res->nfailed + 1));
-        res->failed[res->nfailed++] = pm_strdup(c->id);
+        /* abi_extend_plan мог переместить p.v даже при отказе. */
+        res->failed[res->nfailed++] = pm_strdup(p.v[i].c.id);
         rc = -1;
         break;
     }

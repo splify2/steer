@@ -878,6 +878,19 @@ mkabl 1.1.0 C; mkabu abu 1.1.0 C; mkabu abv 1.1.0 C
 for p in abl1-1.1.0-C abu-1.1.0-C abv-1.1.0-C; do abuild "src/$p" dist; done
 index
 rm -rf run/splify2
+# Первый зависимый расширяет план, второй недоступен. При realloc прежний адрес
+# элемента библиотеки больше нельзя читать даже при формировании списка отказов.
+cp etc/state.json abi-state.json
+python3 - <<'PYABI'
+import json
+s = json.load(open("abi-state.json"))
+s["plugins"]["abv"]["repo"] = "missing"
+json.dump(s, open("etc/state.json", "w"))
+PYABI
+o="$(P update abl1 --json 2>abi-err.txt)"; rc=$?
+check "abi: отказ второго зависимого после расширения плана" "1 plugin.lib_abi_no_update B" \
+    "$rc $(printf '%s\n' "$o" | jq_ 'd["code"]') $(cat root/abl1/lib/libs2p-abl.so.1)"
+mv abi-state.json etc/state.json
 o="$(P update abl1 --json 2>err.txt)"; rc=$?
 check "update abl1: несовместимые зависимые обновлены вместе с ней" "0 abl1 1.1.0,abu 1.1.0,abv 1.1.0" \
     "$rc $(printf '%s\n' "$o" | jq_ '",".join(sorted(x["id"]+" "+x["version"] for x in d["updated"]))')"
