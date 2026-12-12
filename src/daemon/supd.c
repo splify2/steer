@@ -1466,7 +1466,10 @@ static void ad_spawn_own(struct supd *s) {
         struct helper *h = &s->set.h[i];
         if (!h->table || h->pid != old) continue;
         h->pid = 0;
-        (void)dnsd_spawn(s, h);
+        /* Пока ждали прежнего резолвера, движок могли выключить. Слот
+         * удалённого процесса освобождаем так же, как при обычном выходе. */
+        if (h->gone) helpers_compact(&s->set);
+        else if (!s->enabled || s->enabled()) (void)dnsd_spawn(s, h);
         break;
     }
     supd_kick(s);
@@ -1506,7 +1509,8 @@ static void ad_conn_cb(struct supd *s) {
             if(s->ad_p1>=0) { close(s->ad_p1);s->ad_p1=-1; }
             for(size_t i=0;i<s->set.n;i++) {
                 struct helper *h=&s->set.h[i];
-                if(h->table&&h->pid==old && adopt_dnsd_mode(s,h,1))return;
+                if (h->table && h->pid == old && !h->gone && (!s->enabled || s->enabled()) &&
+                    adopt_dnsd_mode(s, h, 1)) return;
             }
             ad_spawn_own(s);return;
         }
@@ -1865,6 +1869,15 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg) {
 }
 
 #ifdef STEER_HY2_RESELECT_FIXTURE
+/* Таймер истёк после того, как из состава убрали подхватываемый dnsd. */
+void supd_fixture_ad_timeout(struct supd *s, pid_t pid) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 3;
+    ad_timer(s->l, s->ad_tm, s);
+}
+
 /* One isolated supervisor, no orphan scan or DNS adoption. The test drives the
  * actual event-loop callbacks and frees its helper set and loop between cases. */
 struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f) {

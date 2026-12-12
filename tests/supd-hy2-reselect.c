@@ -25,7 +25,7 @@ static struct supd_hy2_fixture f;
 static int writer = -1, terms, reap_during_stop;
 static pid_t last_pid = 10000;
 static int fail_add, killed, waited;
-static int fail_plan;
+static int fail_plan, dns_forks;
 void *__real_realloc(void *, size_t);
 void *__wrap_realloc(void *ptr, size_t n) {
     if (fail_plan == 1 && n == sizeof(struct helper)) return NULL;
@@ -55,6 +55,7 @@ pid_t __wrap_waitpid(pid_t pid, int *st, int flags) {
 }
 
 pid_t __wrap_fork(void) {
+    if (f.set->n == 1 && f.set->h[0].table) { dns_forks++; return -1; }
     assert(writer >= 0);
     return ++last_pid; /* parent path of the real start_one */
 }
@@ -311,6 +312,23 @@ static void no_plan(void) {
     assert(!failed);
 }
 
+void supd_fixture_ad_timeout(struct supd *s, pid_t pid);
+static void disabled_during_adopt(void) {
+    /* Резолвер прежнего демона уже гаснет. Выключение движка убирает
+     * его из плана до того, как сработает таймер замены. */
+    struct helper dns = {.cmd = "dnsd", .table = 1, .evfd = -1, .pid = last_pid};
+    assert((daemon_state.loop = loop_new()));
+    s = supd_hy2_fixture_init(&daemon_state, 0, &f);
+    helpers_merge(f.set, &dns, 1);
+    assert(slot()->pid == last_pid);
+    helpers_merge(f.set, NULL, 0);
+    assert(slot()->gone);
+    supd_fixture_ad_timeout(s, last_pid);
+    assert(!dns_forks);
+    assert(!f.set->n && !loop_timer_armed(f.timer));
+    teardown();
+}
+
 int main(void) {
     for (int i = 1; i <= 2; i++) {
         fail_add = i;
@@ -319,6 +337,7 @@ int main(void) {
         teardown();
     }
     framing(); orders(); backoff(); repeated(); scopes(); reloads();
+    disabled_during_adopt();
     no_plan();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;
