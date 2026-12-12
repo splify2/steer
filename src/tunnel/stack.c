@@ -4138,6 +4138,7 @@ static void *worker_loop(void *arg) {
             close(ep);
             conn_table_free();
             close(tun_fd);
+            __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
             return NULL;
         }
     }
@@ -4183,6 +4184,14 @@ static void *worker_loop(void *arg) {
     if (g_inloop) g_dl->ops->loop_start(w->id, g_workers_plan);
     w->served = 1;      /* очередь встала в epoll — дальше она несёт трафик */
     __atomic_store_n(&w->state, 1, __ATOMIC_RELEASE);
+    /* Слушатель TCP и отдельные очереди TUN уже получают события. Ждём
+     * окончательной нумерации и почты всех рабочих. При отказе следующего
+     * рабочего публикации не будет, но будет останов. */
+    while (rw && !__atomic_load_n(&g_rw, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_ring_stop, __ATOMIC_RELAXED)) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
 
     for (;;) {
         /* Читатель ушёл (ошибка устройства) или другой рабочий упал: выходим и мы, чтобы процесс
@@ -5004,6 +5013,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
                 return 1;
             }
             if (failed) {
+                pthread_mutex_destroy(&rw->mail.mu);
                 spsc_free(&rw->ring);       /* номер не занят — следующий рабочий встанет на него */
                 continue;
             }
@@ -5019,7 +5029,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
         /* Остался один рабочий (на остальных не хватило памяти или потока) — читатель всё равно
          * нужен: рабочий уже запущен без устройства в epoll. Хэш при одном рабочем даёт 0. */
         g_nwork = (unsigned)made;
-        g_rw = rws;
+        __atomic_store_n(&g_rw, rws, __ATOMIC_RELEASE);
     }
 
     /* Печатается всегда: без второй очереди скорость падает в разы, и знать, что досталось, надо до

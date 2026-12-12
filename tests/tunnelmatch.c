@@ -5438,6 +5438,45 @@ static int t_spare_clock(void) {
     return failures != 0;
 }
 
+static void t_worker_start(void) {
+    /* /dev/null нельзя поставить в epoll. На этой ветви родитель ждал вечно. */
+    struct worker w = { .tun.fd = open("/dev/null", O_RDONLY | O_CLOEXEC) };
+    pthread_t tid;
+    if (w.tun.fd < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим дескриптором");
+        return;
+    }
+    pthread_join(tid, NULL);
+    check(w.state == 2 && !w.served, "рабочий сообщает об отказе epoll_ctl при запуске");
+
+    /* В режиме нескольких очередей ядро может дать пакет до запуска соседей. */
+    struct ring_work rw = { .mail.mu = PTHREAD_MUTEX_INITIALIZER };
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки запуска"); return;
+    }
+    g_steered = 1;
+    w = (struct worker){ .tun.fd = pair[0], .rw = &rw };
+    unsigned char pkt[64];
+    size_t n = own_pkt(pkt, CLI_IP, SRV_IP, 6, CLI_PORT, SRV_PORT, 0, TCP_SYN);
+    if (write(pair[1], pkt, n) != (ssize_t)n || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с очередью"); close(pair[0]);
+    } else {
+        for (int i = 0; i < 2000 && !__atomic_load_n(&w.state, __ATOMIC_ACQUIRE); i++) usleep(1000);
+        check(__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == 1 && !net_wait(pair[1], POLLIN, 100),
+              "очередь ждёт публикации списка рабочих до обработки пакетов");
+        __atomic_store_n(&g_rw, &rw, __ATOMIC_RELEASE);
+        check(net_wait(pair[1], POLLIN, 2000), "после публикации рабочий разобрал пакет");
+        __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
+        pthread_join(tid, NULL);
+        g_rw = NULL;
+        g_ring_stop = 0;
+    }
+    g_steered = 0;
+    close(pair[1]);
+    pthread_mutex_destroy(&rw.mail.mu);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
     if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
@@ -5465,6 +5504,7 @@ int main(int argc, char **argv) {
     g_spare_want = 0;
     stack_setup(&g_dial);
     g_slots_want = TEST_SLOTS;
+    t_worker_start();
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
