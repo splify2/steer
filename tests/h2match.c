@@ -462,6 +462,17 @@ int main(void) {
         check(":status 502 в Huffman: код назван", 502, g_last_status);
 
         h2_open(&h, &io);
+        g_last_status = 0;
+        h.status = 0;
+        io.feed = feed;
+        io.feed_n = put_frame(feed, FR_HEADERS, FLAG_END_HEADERS, h.sid, st502, sizeof st502);
+        io.feed_n += put_frame(feed + io.feed_n, FR_DATA, FLAG_END_STREAM, h.sid,
+                               (const unsigned char *)"ошибка", strlen("ошибка"));
+        check("502 вместе с телом: та же ошибка статуса", H2_ESTATUS, h2_read(&h, out, sizeof(out), &got));
+        check("502 вместе с телом: код назван", 502, g_last_status);
+        check("тело ошибки не уходит в туннель", 0, (int)got);
+
+        h2_open(&h, &io);
         io.feed = feed; io.feed_pos = 0;
         h.status=0;
         io.feed_n = put_frame(feed, FR_HEADERS, FLAG_END_HEADERS, h.sid, st200, sizeof st200);

@@ -776,7 +776,12 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
          * выгрузку, читать в нём нечего. */
         h->frame_ours = (sid == h->sid);
         if(h->frame_ours && h->done && (h->frame_type==FR_DATA || h->frame_type==FR_HEADERS))H2_STOP(H2_EPROTO);
-        if(h->frame_type==FR_DATA && h->frame_ours && h->status!=200)H2_STOP(H2_EPROTO);
+        if (h->frame_type == FR_DATA && h->frame_ours && h->status != 200) {
+            /* HEADERS и тело ошибки могут прийти в одной записи TLS.
+             * Сохраняем код ответа, как при раздельном чтении. */
+            if (h->status >= 200) goto deliver;
+            H2_STOP(H2_EPROTO);
+        }
         h->frame_sid = sid;
         if(!continuing) {
             h->frame_peeked &= H2_GRPC_STATUS_OK|H2_GRPC_STATUS_ERROR;h->ctl_n=0;
