@@ -1,6 +1,7 @@
 /* Drive the separately linked supervisor's callbacks in either delivery order.
  * The packaged netns gate covers real children, authentication, readiness and GET. */
 #include <assert.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,12 +24,35 @@ static struct supd *s;
 static struct supd_hy2_fixture f;
 static int writer = -1, terms, reap_during_stop;
 static pid_t last_pid = 10000;
+static int fail_add, killed, waited;
+int __real_loop_child(struct loop *, pid_t, loop_child_cb, void *);
+int __wrap_loop_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    if (fail_add == 1) return -1;
+    return __real_loop_child(l, pid, cb, arg);
+}
+int __real_loop_fd_add(struct loop *, int, uint32_t, loop_fd_cb, void *);
+int __wrap_loop_fd_add(struct loop *l, int fd, uint32_t ev, loop_fd_cb cb, void *arg) {
+    if (fail_add == 2 && writer >= 0) return -1;
+    return __real_loop_fd_add(l, fd, ev, cb, arg);
+}
+pid_t __wrap_waitpid(pid_t pid, int *st, int flags) {
+    (void)st; (void)flags;
+    if (!fail_add) { errno = ECHILD; return -1; }
+    assert(pid == last_pid && killed == 1);
+    waited++;
+    return pid;
+}
 
 pid_t __wrap_fork(void) {
     assert(writer >= 0);
     return ++last_pid; /* parent path of the real start_one */
 }
 int __wrap_kill(pid_t pid, int sig) {
+    if (fail_add) {
+        assert(pid == last_pid && sig == SIGKILL);
+        killed++;
+        return 0;
+    }
     assert(pid == last_pid && sig == SIGTERM);
     terms++;
     if (reap_during_stop) {
@@ -60,6 +84,15 @@ static void setup_mode(int seam) {
     assert(f.timer);
     helpers_merge(f.set, &spec, 1);
     tick();
+    if (fail_add) {
+        assert(!slot()->pid && !slot()->st.running && slot()->evfd == -1);
+        assert(killed == 1 && waited == 1 && loop_timer_armed(f.timer));
+        assert(!close(writer));
+        writer = -1;
+        slot()->next_ms = 0;
+        fail_add = 0;
+        tick();
+    }
     assert(slot()->pid == last_pid && slot()->st.running && !slot()->st.restarts);
 }
 static void setup(void) { setup_mode(0); }
@@ -246,6 +279,12 @@ static void reloads(void) {
     }
 }
 int main(void) {
+    for (int i = 1; i <= 2; i++) {
+        fail_add = i;
+        killed = waited = 0;
+        setup();
+        teardown();
+    }
     framing(); orders(); backoff(); repeated(); scopes(); reloads();
     puts("PASS supd-hy2-reselect: pipe/exit order, framing, backoff, scope, lifecycle");
     return 0;

@@ -1761,11 +1761,23 @@ static int start_one(struct helper *h, void *arg) {
         }
         free(av);
         close(p[1]);
-        fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+        /* Не публиковать pid, за которым цикл не сможет следить. Иначе после выхода
+         * процесса слот останется занят, а блокирующее чтение остановит весь демон. */
+        int flags = fcntl(p[0], F_GETFL);
+        if (flags < 0 || fcntl(p[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+            loop_fd_add(s->l, p[0], EPOLLIN, ev_cb, s) != 0 ||
+            loop_child(s->l, pid, child_cb, s) != 0) {
+            loop_fd_del(s->l, p[0]);
+            close(p[0]);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            fprintf(stderr, LOG_SW "%s %s: не удалось поставить процесс под надзор — повторю запуск\n",
+                    h->cmd, h->name);
+            return -1;
+        }
         h->evfd = p[0];
         h->evlen = 0;
         h->ev_discard = 0;
-        if (loop_fd_add(s->l, h->evfd, EPOLLIN, ev_cb, s) != 0) { close(h->evfd); h->evfd = -1; }
         if (h->st.started) h->st.restarts++;
         h->st.running = 1;
         h->st.up = h->st.known = h->st.said_down = h->st.watch = 0;
@@ -1778,7 +1790,6 @@ static int start_one(struct helper *h, void *arg) {
         h->st.started = (long)time(NULL);
         helper_started(h, pid);
     }
-    loop_child(s->l, h->pid, child_cb, s);
     return 0;
 }
 
