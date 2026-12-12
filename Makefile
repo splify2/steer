@@ -539,7 +539,7 @@ $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/da
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=kind_helper_free -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=kind_helper_free,--wrap=loop_timer_set -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
 # Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
 $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h src/daemon/supervise.c $(MODEL_KINDS) src/model/spec.h

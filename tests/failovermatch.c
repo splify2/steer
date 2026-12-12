@@ -242,6 +242,7 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "daemon.h"
 #include "failover_int.h"
 #include "fogroup.h"
+#include "folat.h"
 #include "loop.h"
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
@@ -712,6 +713,69 @@ static void pin_pass(struct route_events *e) {
     failover_pass(&g_spec, &fo_store_files, 0, pin_event, e);
 }
 
+static struct loop *lat_loop;
+static struct loop_timer *lat_timer;
+static long lat_delay;
+static int lat_change, lat_calls;
+void __real_loop_timer_set(struct loop_timer *, long);
+void __wrap_loop_timer_set(struct loop_timer *t, long ms) {
+    if (lat_loop) { lat_timer = t; lat_delay = ms; }
+    __real_loop_timer_set(t, ms);
+}
+static const struct spec *lat_spec(void *arg) { (void)arg; return &g_spec; }
+static int lat_changed(const struct spec *sp, const struct output *o, const char *dev) {
+    (void)sp; (void)o; (void)dev;
+    if (++lat_calls == 1) {
+        if (lat_change == 1) strcpy(g_spec.out[1].grp.url, "http://localhost/new");
+        if (lat_change == 2) g_spec.out[0].mark++;
+        if (lat_change == 3) state_write("active", "wg lo2 0\nbackup lo 0\n");
+        loop_stop(lat_loop, 0);
+    }
+    return lat_calls == 1 ? 250 : 5;
+}
+static void lat_expire(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)t; (void)arg;
+    loop_stop(l, 1);
+}
+
+/* Между ответами двух членов пришёл apply, имена остались прежними. */
+static void lat_during_apply(void) {
+    static const char *const checks[] = {
+        "обычный замер записан", "замер с двумя URL отброшен",
+        "замер со старой меткой отброшен", "замер с прежним активным устройством отброшен"
+    };
+    struct group_cfg *g = &g_spec.out[1].grp;
+    g_latency_probe = lat_changed;
+    state_write("groups", "all wg wg,backup\n");
+    for (lat_change = 0; lat_change <= 3; lat_change++) {
+        state_write("latency", "all wg 1 11\nall backup 200 11\n");
+        state_write("active", "wg lo 0\nbackup lo 0\n");
+        lat_loop = loop_new();
+        struct folat_conf cf = {.l = lat_loop, .st = &fo_store_files, .spec = lat_spec};
+        struct folat *f = folat_new(&cf);
+        g->lat_interval_s = 180;
+        folat_sync(f);
+        g->lat_interval_s = 5;
+        folat_sync(f);
+        if (!lat_change) check("при сокращении интервала не ждём прежние 180 секунд", lat_delay, 5000);
+        lat_calls = 0;
+        __real_loop_timer_set(loop_timer_new(lat_loop, lat_expire, NULL), 500);
+        __real_loop_timer_set(lat_timer, 0);
+        int rc = loop_run(lat_loop);
+        struct folat_rec rec;
+        check(checks[lat_change], !rc && lat_calls && folat_rec_get(&fo_store_files, "all", "wg", &rec)
+              && rec.ms == (lat_change ? 1 : 250), 1);
+        folat_stop(f);
+        free(f);
+        loop_free(lat_loop);
+        lat_loop = NULL;
+        g->url[0] = 0;
+        g->lat_interval_s = 0;
+        g_spec.out[0].mark = 0x100000;
+    }
+    g_latency_probe = NULL;
+}
+
 static void pin_events(void) {
     out_set_wg_group();
     struct output *group = &g_spec.out[1], *backup = &g_spec.out[2];
@@ -785,6 +849,8 @@ static void pin_events(void) {
           !strcmp(ev.from, "lo") && !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") &&
           !strcmp(ev.why, "down") && !ev.by[0] && !strcmp(all_slot, "mark_302") &&
           !cmd_seen("ctnl evict 2097152/") && !cmd_seen("ctnl evict 3145728/"), 1);
+    g_spec.out[0].unavail = NULL;
+    lat_during_apply();
     state_rm("groups"); state_rm("select"); state_rm("latency"); state_rm("active");
     steer_set_keep_dir_of(NULL);
 }
