@@ -313,9 +313,40 @@ static void test_tcp(void) {
     CHECK(hy2_tcp_response(huge, sizeof huge, &tr) == -1);
 }
 
+static void test_mihomo(void) {
+    struct hy2_node n = {0};
+    struct hy2_sub_stats st;
+    const char *yaml = "mixed-port: 7890\nproxies:\n"
+        "  - {type: ss, name: other}\n"
+        "  - name: 'узел #1'\n    server: one\n    type: hysteria2\n    password: 'a: b #x'\n"
+        "    ports: 5001-5003,8443\n    port: 443\n    hop-interval: 15\n    sni: example.org\n"
+        "    alpn: [h3]\n    obfs: gecko\n    obfs-password: test\n    obfs-min-packet-size: 600\n"
+        "    obfs-max-packet-size: 900\n    skip-cert-verify: true\n    client-fingerprint: chrome\n"
+        "    fingerprint: 0101010101010101010101010101010101010101010101010101010101010101\n"
+        "    up: 20 Mbps\n    down: 100\n    vendor: {server: two, port: 555}\n"
+        "proxy-groups: [{type: hysteria2, server: group, port: 80}]\n";
+    CHECK(hy2_parse_sub(yaml,&n,1,&st)==1 && st.foreign==1 && !st.skipped);
+    CHECK(!strcmp(n.name,"узел #1") && !strcmp(n.host,"one") && !strcmp(n.auth,"a: b #x") &&
+          !strcmp(n.sni,"example.org") && n.insecure && n.has_pin && n.pin[31]==1);
+    CHECK(n.hop_n==2 && n.hop[1]==5003 && n.hop_s==15 && n.obfs==2 && n.gecko_min==600 &&
+          n.gecko_max==900 && n.up_bps==2500000 && n.down_bps==12500000);
+    #define MI "proxies:\n- {type: hysteria2, server: one, port: 443, password: p, "
+    CHECK(hy2_parse_sub(MI "obfs: salamander, obfs-password: abcd}",&n,1,&st)==1 && n.obfs==1);
+    CHECK(!hy2_parse_sub(MI "fingerprint: broken}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(MI "skip-cert-verify: false, skip-cert-verify: true}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(MI "dialer-proxy: other}",&n,1,&st) && st.skipped==1);
+    CHECK(!hy2_parse_sub(MI "name: ok}\n- [",&n,1,&st) && st.skipped==1);
+    const char encoded[] = "cHJveGllczoKLSB7dHlwZTogaHlzdGVyaWEyLCBzZXJ2ZXI6IHMsIHBvcnQ6IDEyMzQsIHBhc3N3b3JkOiBoaX0K";
+    char dec[200];
+    CHECK(hy2_parse_sub(hy2_sub_text(encoded,strlen(encoded),dec,sizeof dec),&n,1,&st)==1 &&
+          !strcmp(n.auth,"hi") && n.port==1234);
+    #undef MI
+}
+
 static void test_panels(void) {
     struct hy2_node n;
     struct hy2_sub_stats st;
+    CHECK(!hy2_parse_url("hy2://p@h?insecure=t",&n) && n.insecure);
     const char *fm = "hysteria2://p@h:443/?obfs=salamander&obfs-password=test&fm="
         "%7B%22udp%22:%5B%7B%22type%22:%22salamander%22,%22settings%22:%7B%22password%22:%22test%22,"
         "%22packetSize%22:%22600-900%22%7D%7D%5D,%22quicParams%22:%7B%22brutalDown%22:%228+Mbps%22,"
@@ -607,6 +638,12 @@ static void test_limits(void) {
     CHECK(nodes && n == 500 && st.skipped == 0);
     if (nodes && n == 500) CHECK(!strcmp(nodes[499].name, "node499") && !strcmp(nodes[0].host, "h0.example"));
     free(nodes);
+    f = fopen(path, "w");
+    if (f) { fprintf(f, "hy2://p@one%cignored", 0); fclose(f); }
+    nodes = hy2_load_sub(path, &n, &st);
+    CHECK(!nodes && !n);
+    free(nodes);
+    unlink(path);
     CHECK(hy2_load_sub("/tmp/hy2match-нет-такого-файла", &n, &st) == NULL && n == 0);
 
     static char big[6000];
@@ -809,6 +846,7 @@ int main(void) {
     test_auth_request();
     test_tcp();
     test_urls();
+    test_mihomo();
     test_panels();
     test_sub();
     if (g_fail) { fprintf(stderr, "hy2match: провалено %d\n", g_fail); return 1; }

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <yaml.h>
 
 #include "hy2.h"
 
@@ -395,7 +396,7 @@ static int parse_url_buf(char *buf, struct hy2_node *n) {
         for (char *p = val; *p; p++) if (*p == '+') *p = ' ';
         pct_decode(val);
         if (!strcasecmp(k, "sni")) set_fld(n, "sni", n->sni, sizeof n->sni, val, strlen(val));
-        else if (!strcasecmp(k, "insecure")) n->insecure = truthy(val);
+        else if (!strcasecmp(k, "insecure")) n->insecure = truthy(val) || !strcasecmp(val,"t");
         else if (!strcasecmp(k, "pinSHA256")) {
             if (val[0]) {
                 if (n->has_pin || add_pins(n, val)) {
@@ -956,7 +957,11 @@ static void parse_json_doc(const char *text, struct node_list *list, struct hy2_
             if (rc < 0) continue;
             if (remarks[0]) {
                 if (!ord) snprintf(nd.name,sizeof nd.name,"%s",remarks);
-                else snprintf(nd.name,sizeof nd.name,"%s (%zu)",remarks,ord+1);
+                else {
+                    char label[sizeof nd.name + 32];
+                    snprintf(label,sizeof label,"%s (%zu)",remarks,ord+1);
+                    set_str(nd.name,sizeof nd.name,label,strlen(label));
+                }
                 utf8_trim(nd.name);
             }
             ord++;
@@ -964,6 +969,134 @@ static void parse_json_doc(const char *text, struct node_list *list, struct hy2_
         }
     }
     free(j.t);
+}
+
+/* ---- Clash / Mihomo --------------------------------------------------------------------------
+ * Храним только очередной узел. Вложенные данные других протоколов и proxy-groups
+ * пропускаем целиком, не раскрывая якоря и не строя дерево всей подписки. */
+static int looks_clash(const char *p) {
+    while (p) {
+        if (!strncmp(p,"proxies:",8) || !strncmp(p,"Proxy:",6)) return 1;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+
+static int yaml_next(yaml_parser_t *p, yaml_event_t *e) {
+    yaml_event_delete(e);
+    return yaml_parser_parse(p,e) ? e->type : YAML_NO_EVENT;
+}
+
+static char *scalar(yaml_event_t *e) {
+    if (e->type != YAML_SCALAR_EVENT) return NULL;
+    char *s = (char *)e->data.scalar.value;
+    return strlen(s) == e->data.scalar.length ? s : NULL;
+}
+
+static int yaml_skip(yaml_parser_t *p, yaml_event_t *e) {
+    int depth = 0;
+    for (;;) {
+        switch (e->type) {
+        case YAML_SEQUENCE_START_EVENT: case YAML_MAPPING_START_EVENT:
+            if (++depth > 64) return -1;
+            break;
+        case YAML_SEQUENCE_END_EVENT: case YAML_MAPPING_END_EVENT: depth--; break;
+        case YAML_SCALAR_EVENT: case YAML_ALIAS_EVENT: break;
+        default: return -1;
+        }
+        if (depth <= 0) return depth;
+        if (!yaml_next(p,e)) return -1;
+    }
+}
+
+static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list, struct hy2_sub_stats *st) {
+    static const char *const keys[] = {
+        "type","name","server","port","password","sni","skip-cert-verify","fingerprint",
+        "obfs","obfs-password","obfs-min-packet-size","obfs-max-packet-size",
+        "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<",NULL
+    };
+    struct hy2_node n = {.hop_s=30};
+    unsigned seen = 0, port = 0;
+    int ours = 0, bad = 0;
+    while (yaml_next(p,e) != YAML_MAPPING_END_EVENT) {
+        const char *key = scalar(e);
+        if (!key) return -1;
+        unsigned i = 0;
+        while (keys[i] && strcmp(key,keys[i])) i++;
+        if (!yaml_next(p,e)) return -1;
+        char *v = scalar(e);
+        if (!keys[i] || !v) {
+            if (keys[i]) bad = 1;
+            if (yaml_skip(p,e)) return -1;
+            continue;
+        }
+        if (seen & (1u << i)) bad = 1;
+        seen |= 1u << i;
+        key = keys[i];
+        if (!strcmp(key,"type")) ours |= !strcmp(v,"hysteria2") || !strcmp(v,"hy2");
+        else if (!strcmp(key,"name")) set_str(n.name,sizeof n.name,v,strlen(v));
+        else if (!strcmp(key,"server")) set_fld(&n,key,n.host,sizeof n.host,v,strlen(v));
+        else if (!strcmp(key,"port")) bad |= number(v,65535,&port);
+        else if (!strcmp(key,"password")) set_fld(&n,key,n.auth,sizeof n.auth,v,strlen(v));
+        else if (!strcmp(key,"sni")) set_fld(&n,key,n.sni,sizeof n.sni,v,strlen(v));
+        else if (!strcmp(key,"skip-cert-verify")) n.insecure = truthy(v);
+        else if (!strcmp(key,"fingerprint")) bad |= *v && add_pins(&n,v);
+        else if (!strcmp(key,"obfs")) {
+            if (!strcasecmp(v,"salamander")) n.obfs = 1;
+            else if (!strcasecmp(v,"gecko")) n.obfs = 2;
+            else if (*v && strcasecmp(v,"plain")) bad = 1;
+        } else if (!strcmp(key,"obfs-password")) set_fld(&n,key,n.obfs_pass,sizeof n.obfs_pass,v,strlen(v));
+        else if (!strcmp(key,"obfs-min-packet-size")) bad |= gecko_size(&n,v,0);
+        else if (!strcmp(key,"obfs-max-packet-size")) bad |= gecko_size(&n,v,1);
+        else if (!strcmp(key,"ports")) bad |= *v && node_ports(&n,v,key);
+        else if (!strcmp(key,"hop-interval")) bad |= hop_period(&n,v,0);
+        else if (!strcmp(key,"up")) n.up_bps = hy2_parse_bandwidth(v);
+        else if (!strcmp(key,"down")) n.down_bps = hy2_parse_bandwidth(v);
+        else if (!strcmp(key,"fast-open")) n.fast_open = truthy(v);
+        else if (*v) bad = 1;
+    }
+    if (!ours) { st->foreign++; return 0; }
+    if (!n.port || (n.hop_n && port)) n.port = (uint16_t)port;
+    if (bad && !n.skip_reason[0]) snprintf(n.skip_reason,sizeof n.skip_reason,"неверное поле Mihomo");
+    finish_name(&n);
+    take(list,&n,node_check(&n),st);
+    return 0;
+}
+
+static void parse_clash(const char *text, struct node_list *list, struct hy2_sub_stats *st) {
+    yaml_parser_t p;
+    yaml_event_t e = {0};
+    int found = 0;
+    if (!yaml_parser_initialize(&p)) { list->failed = 1; return; }
+    yaml_parser_set_input_string(&p,(const unsigned char *)text,strlen(text));
+    if (yaml_next(&p,&e) != YAML_STREAM_START_EVENT || yaml_next(&p,&e) != YAML_DOCUMENT_START_EVENT ||
+        yaml_next(&p,&e) != YAML_MAPPING_START_EVENT) goto bad;
+    while (yaml_next(&p,&e) != YAML_MAPPING_END_EVENT) {
+        char *k = scalar(&e);
+        if (!k) goto bad;
+        int proxies = !strcmp(k,"proxies") || !strcmp(k,"Proxy");
+        if (!yaml_next(&p,&e)) goto bad;
+        if (!proxies) {
+            if (yaml_skip(&p,&e)) goto bad;
+            continue;
+        }
+        if (found++ || e.type != YAML_SEQUENCE_START_EVENT) goto bad;
+        while (yaml_next(&p,&e) != YAML_SEQUENCE_END_EVENT) {
+            if (e.type == YAML_MAPPING_START_EVENT) {
+                if (clash_node(&p,&e,list,st)) goto bad;
+            } else if (yaml_skip(&p,&e)) goto bad;
+        }
+    }
+    if (yaml_next(&p,&e) != YAML_DOCUMENT_END_EVENT || yaml_next(&p,&e) != YAML_STREAM_END_EVENT) goto bad;
+    goto done;
+bad:
+    list->n = 0;
+    memset(st,0,sizeof *st);
+    skip_note(st,&(struct hy2_node){.name="YAML",.skip_reason="подписка Mihomo не разобрана"});
+done:
+    yaml_event_delete(&e);
+    yaml_parser_delete(&p);
 }
 
 static void parse_sub(const char *text, struct node_list *list, struct hy2_sub_stats *st) {
@@ -974,27 +1107,16 @@ static void parse_sub(const char *text, struct node_list *list, struct hy2_sub_s
         parse_json_doc(s, list, st);
         return;
     }
+    if (looks_clash(s)) { parse_clash(s,list,st); return; }
     /* Список ссылок: разделители — перевод строки и пробел. */
     while (*s) {
         while (*s && isspace((unsigned char)*s)) s++;
         const char *e = s + strcspn(s, " \t\r\n");
         if (e > s) {
-            /* Короткая ссылка — в стековый буфер, длинная — в кучу по длине: предела длины ссылки
-             * нет (поля узла режет по ширине hy2_parse_url). */
-            char sbuf[1600];
-            size_t l = (size_t)(e - s);
-            char *line = l < sizeof sbuf ? sbuf : malloc(l + 1);
-            if (line) {
-                memcpy(line, s, l);
-                line[l] = '\0';
-                struct hy2_node nd;
-                int rc = hy2_parse_url(line, &nd);
-                if (rc < 0) { if (strstr(line, "://")) st->foreign++; }
-                else take(list, &nd, rc, st);
-                if (line != sbuf) free(line);
-            } else if (strstr(s, "://") && strstr(s, "://") < e) {
-                st->foreign++;
-            }
+            struct hy2_node nd;
+            int rc = hy2_parse_url(s, &nd);
+            if (rc < 0) { if (memmem(s, (size_t)(e-s), "://", 3)) st->foreign++; }
+            else take(list, &nd, rc, st);
         }
         s = e;
     }
@@ -1038,14 +1160,14 @@ const char *hy2_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n)
     if (strstr(raw, "://")) return raw;
     const char *s = raw;
     while (isspace((unsigned char)*s)) s++;
-    if (*s == '{' || *s == '[') return raw;
+    if (!dec_n || *s == '{' || *s == '[' || looks_clash(s)) return raw;
     size_t o = b64(raw, raw_n, dec, dec_n);
     if (o) {
         char *text = dec;
         if (o >= 3 && !memcmp(text, "\xef\xbb\xbf", 3)) text += 3;
         s = text;
         while (isspace((unsigned char)*s)) s++;
-        if (strstr(text, "://") || *s == '{' || *s == '[') return text;
+        if (strstr(text, "://") || *s == '{' || *s == '[' || looks_clash(s)) return text;
     }
     return raw;
 }
@@ -1064,13 +1186,18 @@ struct hy2_node *hy2_load_sub(const char *path, size_t *cnt, struct hy2_sub_stat
     long fl = ftell(f);
     if (fseek(f, 0, SEEK_SET) || fl < 0 || (size_t)fl > HY2_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
-    char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
-    if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
+    char *raw = malloc(sz + 1);
+    if (!raw) { fclose(f); return NULL; }
     size_t n = fread(raw, 1, sz, f);
-    if (fclose(f) || n != sz) { free(raw); free(dec); return NULL; }
+    if (fclose(f) || n != sz || memchr(raw, 0, n)) { free(raw); return NULL; }
     raw[n] = '\0';
-    dec[0] = '\0';
-    const char *text = hy2_sub_text(raw, n, dec, sz + 16);
+    /* Второй буфер нужен только когда возможна обёртка base64. */
+    char *dec = NULL;
+    if (!strpbrk(raw,":{[")) {
+        dec = malloc(n + 1);
+        if (!dec) { free(raw); return NULL; }
+    }
+    const char *text = hy2_sub_text(raw,n,dec,dec ? n+1 : 0);
     /* Grow only for supported nodes. A mixed feed need not reserve one large
      * hy2_node for every foreign URL (or every nested JSON type field). */
     struct hy2_sub_stats tmp;

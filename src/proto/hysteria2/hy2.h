@@ -60,7 +60,7 @@ struct hy2_sub_stats {
  * skip_reason); -1 — это не ссылка hysteria2. */
 int hy2_parse_url(const char *url, struct hy2_node *n);
 
-/* Подписка целиком: список ссылок по строкам либо конфиг Xray-core (объект с outbounds, массив
+/* Подписка целиком: список ссылок, Mihomo, sing-box или Xray-core (объект с outbounds, массив
  * конфигов или массив outbound). Возвращает число пригодных узлов, записанных в out. */
 size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct hy2_sub_stats *st);
 /* Тело подписки → текст: base64 разворачивается, если это он (как у vless_sub_text); иначе то же. */
