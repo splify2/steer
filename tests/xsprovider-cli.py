@@ -147,6 +147,7 @@ Endpoint = 127.0.0.1:{port}
                     bad = Path(label+'.revoked')
                     bad.write_text(dest.read_text().replace('[Interface]', '[Interface]\n'+run(go, 'ca', 'revoke', issuer)))
                     run(*checker, bad, fail=True)
+                assert 'Мбит/с' in run(tool, prefix+'probe', dest)
                 refreshed = Path(label+'.list')
                 run(tool, prefix+'revocations', profile, refreshed, fail=True)
                 assert not refreshed.exists()
