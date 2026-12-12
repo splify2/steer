@@ -544,7 +544,7 @@ $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/da
 # Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
 $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/helpersmatch.c src/daemon/helpers.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=strdup -o $@ tests/helpersmatch.c src/daemon/helpers.c $(MODEL_KINDS)
 
 # Выбор записей conntrack по интервалам наборов (src/daemon/conns.c, rr_keep) — conns.c целиком.
 $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups.h src/model/spec.h src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c

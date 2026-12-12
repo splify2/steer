@@ -252,7 +252,11 @@ int helper_write(FILE *w, const struct helper *h) {
 }
 
 int helper_read(FILE *r, struct helper *h) {
-    if (fread(h, sizeof(*h), 1, r) != 1) return -1;
+    if (fread(h, sizeof(*h), 1, r) != 1) {
+        /* Даже часть заголовка может содержать указатели процесса-писателя. */
+        memset(h, 0, sizeof(*h));
+        return -1;
+    }
     size_t an = h->arg_n, en = h->env_n;
     h->cmd = h->prog = NULL;
     h->arg = h->env = NULL;
@@ -278,13 +282,6 @@ static const char *hname(const struct helper *h, char *buf, size_t n) {
 static int same_helper(const struct helper *a, const struct helper *b) {
     return a->service == b->service && !strcmp(a->cmd ? a->cmd : "", b->cmd ? b->cmd : "") &&
            !strcmp(a->name, b->name);
-}
-
-/* Параметры запуска — из нового состава: у помощника-программы они в аргументах (очередь,
- * файл ключей zapret), и перезапуск ради новой подписи обязан взять новые. */
-static void take_params(struct helper *h, const struct helper *f) {
-    /* Нет памяти — параметры остаются прежними: следующая сверка возьмёт новые. */
-    launch_copy(h, f->cmd, f->prog, f->arg, f->arg_n, f->env, f->env_n);
 }
 
 int helpers_reserve(struct helper_set *s, size_t n) {
@@ -313,35 +310,30 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
             if (h[i].pid) kill(h[i].pid, SIGTERM);
         }
     }
-    /* Оставленные выходы с новыми параметрами: запомнить подпись и перезапустить живого
-     * помощника. Не запущенный (ждёт паузы после падения) поднимется уже с новыми — его
-     * достаточно запомнить. */
-    for (size_t i = 0; i < s->n; i++) {
-        if (h[i].gone) continue;
-        for (size_t k = 0; k < fn; k++) {
-            if (!same_helper(&h[i], &fresh[k])) continue;
-            take_params(&h[i], &fresh[k]);
-            if (h[i].sig == fresh[k].sig) continue;
-            h[i].sig = fresh[k].sig;
-            h[i].revive = 0;      /* причина перезапуска теперь — параметры */
-            if (h[i].pid && !h[i].restart) {
-                h[i].restart = 1;
-                kill(h[i].pid, SIGTERM);
-            }
-        }
-    }
     for (size_t k = 0; k < fn; k++) {
-        int have = 0;
-        for (size_t i = 0; i < s->n; i++) {
-            if (!same_helper(&h[i], &fresh[k])) continue;
-            /* Выход вернули в спеку, пока его прежний помощник ещё гаснет: не второй экземпляр
-             * рядом, а тот же слот — перезапустится, когда прежний выйдет. */
-            h[i].gone = 0;
-            h[i].sig = fresh[k].sig;
-            take_params(&h[i], &fresh[k]);
-            have = 1;
+        const struct helper *f = &fresh[k];
+        size_t i = 0;
+        while (i < s->n && !same_helper(&h[i], f)) i++;
+        if (i == s->n) {
+            if (helper_clone(&h[i], f) == 0) s->n++;
+            continue;
         }
-        if (!have && helper_clone(&h[s->n], &fresh[k]) == 0) s->n++;
+        /* При отказе памяти не менять подпись и не гасить процесс: следующая сверка
+         * должна снова увидеть разницу. Параметры копируем один раз. */
+        if (launch_copy(&h[i], f->cmd, f->prog, f->arg, f->arg_n, f->env, f->env_n)) continue;
+        int changed = h[i].sig != f->sig || strcmp(h[i].plugin, f->plugin);
+        h[i].sig = f->sig;
+        h[i].paths = f->paths;
+        snprintf(h[i].plugin, sizeof(h[i].plugin), "%s", f->plugin);
+        /* Если выход уже вернули, старый процесс и так гаснет. */
+        int gone = h[i].gone;
+        h[i].gone = 0;
+        if (!changed || gone) continue;
+        h[i].revive = 0;
+        if (h[i].pid && !h[i].restart) {
+            h[i].restart = 1;
+            kill(h[i].pid, SIGTERM);
+        }
     }
     /* Спеку исправили — упавшему незачем досиживать растущую паузу до пяти минут. */
     for (size_t i = 0; i < s->n; i++)

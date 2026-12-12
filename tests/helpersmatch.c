@@ -146,7 +146,42 @@ static void launch_limits(void) {
     helper_launch_free(&r);
 }
 
+static int fail_copy;
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *v) {
+    if (fail_copy && !strcmp(v, "new")) return NULL;
+    return __real_strdup(v);
+}
+
+static void failed_plan(void) {
+    struct helper h = { .cmd = "plug", .prog = "old", .name = "a", .sig = 1 };
+    struct helper r = {0};
+    FILE *f = tmpfile();
+    if (!f || fwrite(&h, 1, sizeof h - 1, f) != sizeof h - 1) abort();
+    rewind(f);
+    check(helper_read(f, &r) == -1 && !r.cmd && !r.prog && !r.arg && !r.env,
+          "обрыв заголовка плана не оставляет указателей дочернего процесса");
+    fclose(f);
+
+    struct helper_set s = {0};
+    helpers_merge(&s, &h, 1);
+    h.prog = "new";
+    h.sig = 2;
+    h.paths = 1;
+    fail_copy = 1;
+    helpers_merge(&s, &h, 1);
+    fail_copy = 0;
+    check(s.n == 1 && s.h->sig == 1 && !strcmp(s.h->prog, "old"),
+          "при нехватке памяти подпись остаётся от прежних параметров");
+    helpers_merge(&s, &h, 1);
+    check(s.n == 1 && s.h->sig == 2 && !strcmp(s.h->prog, "new") && s.h->paths,
+          "следующая сверка переносит и параметры, и режим путей");
+    helpers_launch_free(s.h, s.n);
+    free(s.h);
+}
+
 int main(void) {
+    failed_plan();
     struct helper_set s;
     memset(&s, 0, sizeof s);
     if (helpers_reserve(&s, 1) != 0) return 2;
