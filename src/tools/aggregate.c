@@ -38,6 +38,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "output_sync.h"
 #include <arpa/inet.h>
 
 /* An inclusive address range. Everything downstream of parsing works in ranges
@@ -358,7 +359,7 @@ static int finish_output(FILE *f, const char *path, int named) {
         if (!error) {
             struct stat st;
             int fd = fileno(f);
-            if (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && fsync(fd) != 0)) error = errno;
+            if (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && output_sync(fd) != 0)) error = errno;
         }
         if (fclose(f) != 0 && !error) error = errno;
     }

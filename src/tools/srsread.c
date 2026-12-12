@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "output_sync.h"
 
 #include "srs.h"
 #include "srsread.h"
@@ -153,6 +154,7 @@ struct output_file {
     mode_t mode;
     struct stat previous;
     int existed;
+    const char *published_dir;
 };
 
 static int open_output(struct output_file *out, mode_t create_mode) {
@@ -225,7 +227,7 @@ static int finish_output(struct output_file *out, int check) {
                      fchown(fd, out->previous.st_uid, out->previous.st_gid) != 0))
                     error = errno;
             }
-            if (!error && (fchmod(fd, out->mode) != 0 || fsync(fd) != 0)) error = errno;
+            if (!error && (fchmod(fd, out->mode) != 0 || output_sync(fd) != 0)) error = errno;
         }
     }
     if (file != stdout && fclose(file) != 0 && !error) error = errno;
@@ -276,13 +278,37 @@ done:
             fprintf(stderr, "steer: srs: не заменить %s: %s\n", out[i].name, strerror(errno));
             rc = 1;
         } else {
-            free(out[i].temp);
-            out[i].temp = NULL;
+            /* Имя временного файла свободно. Оставляем в буфере только каталог. */
+            char *slash = strrchr(out[i].temp, '/');
+            if (slash) slash[1] = 0;
+            out[i].published_dir = slash ? out[i].temp : ".";
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        /* fsync файла не сохраняет переименование. По одному сбросу на каталог,
+         * в том числе если следующее переименование не удалось. */
+        const char *dir = out[i].published_dir;
+        if (!dir) continue;
+        size_t j = 0;
+        while (j < i && (!out[j].published_dir || strcmp(dir, out[j].published_dir))) j++;
+        if (j < i) continue;
+        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int error = 0;
+        if (fd < 0) {
+            /* В каталог можно иметь право записи без права чтения. */
+            if (errno != EACCES) error = errno;
+        } else {
+            if (output_sync(fd) != 0 && errno != EINVAL && errno != EOPNOTSUPP) error = errno;
+            if (close(fd) != 0 && !error) error = errno;
+        }
+        if (error) {
+            fprintf(stderr, "steer: srs: не сохранить изменения каталога %s: %s\n", dir, strerror(error));
+            rc = 1;
         }
     }
     for (size_t i = 0; i < count; i++) {
         if (out[i].temp) {
-            unlink(out[i].temp);
+            if (!out[i].published_dir) unlink(out[i].temp);
             free(out[i].temp);
         }
         free(out[i].resolved);

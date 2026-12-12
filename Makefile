@@ -160,6 +160,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/abimatch.sh
 	@sh tests/srsmatch.sh
 	@sh tests/fit-output.sh
+	@STEERD=$(BUILD)/steerd sh tests/output-sync.sh
 	@python3 tests/fit-waste.py
 	@$(BUILD)/srsunit
 	@$(BUILD)/procscanmatch
