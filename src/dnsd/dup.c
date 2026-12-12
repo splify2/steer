@@ -268,6 +268,8 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     uint8_t q[DUP_QMAX];
     uint16_t qn = r->qn;
     memcpy(q, r->q, qn);
+    q[0] = (uint8_t)(r->oid >> 8);
+    q[1] = (uint8_t)r->oid;
     dup_done_fn cb = r->cb;
     void *ctx = r->ctx;
     struct dup *up = r->up;
@@ -510,6 +512,14 @@ static int conn_write(struct dconn *c, const uint8_t *b, size_t n) {
     return 0;
 }
 
+/* Одна и та же запись адреса в Host и :authority всех версий HTTP. */
+static void doh_authority(const struct dup *up, char *auth, size_t cap) {
+    const char *host = up->cfg.u.host;
+    int n = snprintf(auth, cap, strchr(host, ':') ? "[%s]" : "%s", host);
+    if (up->cfg.u.port != 443 && n > 0 && (size_t)n < cap)
+        snprintf(auth + n, cap - (size_t)n, ":%u", up->cfg.u.port);
+}
+
 /* Поставить вопрос r на готовое соединение c. */
 static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (quic_proto(up)) {
@@ -522,10 +532,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (h3_proto(up)) {
             if (c->st != CS_READY) return 1;           /* поток управления уходит с рукопожатием (quic_after) */
             char auth[160];
-            if (strchr(up->cfg.u.host, ':')) snprintf(auth, sizeof(auth), "[%s]", up->cfg.u.host);  /* IPv6 — в скобках */
-            else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
-            size_t al = strlen(auth);
-            if (up->cfg.u.port != 443) snprintf(auth + al, sizeof(auth) - al, ":%u", up->cfg.u.port);
+            doh_authority(up, auth, sizeof(auth));
             fn = h3d_request(buf, sizeof(buf), auth, up->cfg.u.path, r->q, r->qn);
         } else {
             fn = doq_frame_query(buf, sizeof(buf), r->q, r->qn);
@@ -561,8 +568,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (c->busy >= 0 && (uint32_t)c->busy >= c->h2_maxs) return 1;
         if (c->h2_win < r->qn || c->h2_iwin < r->qn) return 1;
         char auth[160];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         uint8_t buf[1200 + DUP_QMAX];
         size_t bn = h2d_request(buf, sizeof(buf), c->h2_next, auth, up->cfg.u.path, r->q, r->qn);
         if (!bn) return -1;
@@ -581,8 +587,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (up->cfg.u.proto == DNSP_DOH) {
         /* Порт в Host — только нестандартный (RFC 9110, 7.2), как у остальных HTTPS движка. */
         char auth[160], hdr[512];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         int hn = snprintf(hdr, sizeof(hdr),
                           "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/dns-message\r\n"
                           "Accept: application/dns-message\r\nContent-Length: %u\r\n\r\n",
@@ -1256,8 +1261,19 @@ static int doh_parse(struct dconn *c) {
         c->close_after = 0;
         for (char *ln = strstr(h, "\r\n"); ln; ln = strstr(ln + 2, "\r\n")) {
             char *v = ln + 2;
-            if (ci_lower(v, "content-length:")) c->clen = strtol(v + 15, NULL, 10);
-            else if (ci_lower(v, "transfer-encoding:")) {
+            if (ci_lower(v, "content-length:")) {
+                char *start = v + 15;
+                start += strspn(start, " \t");
+                char *end;
+                long len = strtol(start, &end, 10);
+                end += strspn(end, " \t");
+                if (!isdigit((unsigned char)*start) || (*end && *end != '\r') ||
+                    len > DOQ_MSG_MAX || (c->clen >= 0 && c->clen != len)) {
+                    free(h);
+                    return -1;
+                }
+                c->clen = len;
+            } else if (ci_lower(v, "transfer-encoding:")) {
                 char *t = v + 18;
                 size_t l = strcspn(t, "\r\n");
                 for (size_t i = 0; i + 7 <= l; i++) if (strncasecmp(t + i, "chunked", 7) == 0) c->chunked = 1;
@@ -1296,12 +1312,25 @@ static int doh_parse(struct dconn *c) {
             if (o + l + 2 > have) { if (l == sizeof(sz) - 1) return -1; break; }
             if (body[o + l] != '\r' || body[o + l + 1] != '\n') return -1;
             sz[l] = '\0';
+            size_t digits = strspn(sz, "0123456789abcdefABCDEF");
+            if (!digits || (digits < l && sz[digits] != ';')) return -1;
             long cl = strtol(sz, NULL, 16);
-            if (cl < 0 || (size_t)cl > sizeof(dec)) return -1;
+            if (cl < 0 || (size_t)cl > sizeof(dec) - out) return -1;
             o += l + 2;
-            if (cl == 0) { done = o + 2 <= have; break; }
+            if (!cl) {
+                /* После последнего куска возможны завершающие поля. Их конец —
+                 * пустая строка, которая может прийти уже следующей записью TLS. */
+                while (o + 2 <= have) {
+                    const uint8_t *nl = memchr(body + o, '\r', have - o);
+                    if (!nl || nl + 1 == body + have) break;
+                    if (nl[1] != '\n') return -1;
+                    if (nl == body + o) { done = 1; break; }
+                    o = (size_t)(nl - body) + 2;
+                }
+                break;
+            }
             if (o + (size_t)cl + 2 > have) break;
-            if (out + (size_t)cl > sizeof(dec)) return -1;
+            if (memcmp(body + o + cl, "\r\n", 2)) return -1;
             memcpy(dec + out, body + o, (size_t)cl);
             out += (size_t)cl;
             o += (size_t)cl + 2;
@@ -1310,7 +1339,7 @@ static int doh_parse(struct dconn *c) {
         msg = dec;
         mlen = out;
     } else {
-        if ((long)have < c->clen) return c->clen > DUP_RBUF_MAX ? -1 : 0;
+        if ((long)have < c->clen) return 0;
         msg = c->rb + c->body_off;
         mlen = (size_t)c->clen;
     }
@@ -2060,7 +2089,9 @@ static void tick_req(struct dreq *r, int64_t now) {
         } else closed = 0;
         /* Вопросы закрытого соединения conn_close переставил в ожидание — отправить их сейчас (по
          * другому соединению или новому), а не в следующий раз, когда кто-нибудь спросит апстрим. */
-        if (closed) up_kick(up);
+        /* На живом HTTP/2 освобождение последнего разрешённого потока
+         * тоже будит очередь. Нового события чтения может уже не быть. */
+        if (closed || CN(up, ci)->h2 || quic_proto(up)) up_kick(up);
     }
 }
 

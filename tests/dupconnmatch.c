@@ -34,6 +34,7 @@ struct frec { uint8_t *d; size_t n; };
 static struct frec g_rq[1024];
 static int g_rh, g_rt;
 static size_t g_wrote;
+static int g_ipv6_host;
 
 static void rec_push(const uint8_t *d, size_t n) {
     g_rq[g_rt].d = malloc(n);
@@ -61,7 +62,10 @@ int tls13_read(struct tls13 *t, unsigned char *out, size_t cap, size_t *got) {
     return 0;
 }
 int tls13_has_record(const struct tls13 *t) { (void)t; return g_rh != g_rt; }
-int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) { (void)t; (void)data; g_wrote += n; return 0; }
+int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) { (void)t;
+    if (memmem(data, n, "[::1]:8443", 10)) g_ipv6_host = 1;
+    g_wrote += n;
+    return 0; }
 void tls13_free(struct tls13 *t) { (void)t; }
 /* Нужны только затем, чтобы dup_have_tls() был истинным; установки соединения стенд не ведёт. */
 int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *client_hello, size_t hello_n,
@@ -111,11 +115,11 @@ int dupq_stream_reset(struct dupq *q, int64_t sid, uint64_t app_err) { (void)q; 
 /* ---- проверки ----------------------------------------------------------------------------- */
 
 
-static int g_ans, g_fail;
+static int g_ans, g_fail, g_fail_id;
 static size_t g_last_n;
 static void on_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, size_t qn) {
     (void)ctx; (void)q; (void)qn;
-    if (ans) { g_ans++; g_last_n = n; } else g_fail++;
+    if (ans) { g_ans++; g_last_n = n; } else { g_fail++; g_fail_id = q[0] * 256 + q[1]; }
 }
 
 static int g_peer[256], g_peer_n;
@@ -271,6 +275,53 @@ static struct dreq *nth_req(struct dup *up, int n) {
 int main(void) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
+
+    for (int h2 = 0; h2 < 2; h2++) {
+        struct dup *up = mk_up("https://[::1]:8443/dns-query");
+        add_conn(up, CS_READY, h2);
+        g_ipv6_host = 0;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        check(h2 ? "h2: IPv6 в :authority" : "DoH: IPv6 в Host", 1, g_ipv6_host);
+    }
+    {
+        struct dup *up = mk_up("https://127.0.0.1/dns-query");
+        struct dconn *c = add_conn(up, CS_READY, 1);
+        c->h2_maxs = 1;
+        up->next_id = 123;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        struct dreq *first = nth_req(up, 0), *second = nth_req(up, 1);
+        check("h2: второй вопрос ждёт потока", -1, second->ci);
+        c->qrx_ms = now_ms() + 1;
+        first->deadline = now_ms() - 1;
+        req_rekey(first);
+        dup_tick();
+        check("h2: отказ вернул номер клиента", 0, g_fail_id);
+        check("h2: поток освободился по таймеру, второй вопрос отправлен", 0, second->ci);
+    }
+    for (int bad = 0; bad < 4; bad++) {
+        struct dup *up = mk_up("https://127.0.0.1/dns-query");
+        struct dconn *c = add_conn(up, CS_READY, 0);
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        size_t len = bad ? qn : 65536;
+        uint8_t *a = mk_answer(nth_req(up, 0), len);
+        char hd[160];
+        int hn = bad ? snprintf(hd, sizeof(hd),
+                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", len)
+                     : snprintf(hd, sizeof(hd), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", len);
+        rec_push((uint8_t *)hd, (size_t)hn);
+        for (size_t i = 0; i < len; i += 8192) rec_push(a + i, len - i > 8192 ? 8192 : len - i);
+        const char *end = bad == 1 ? "\r\nx\r\n\r\n" : bad == 2 ? "xx0\r\n\r\n" : "\r\n0\r\nT:";
+        if (bad) rec_push((const uint8_t *)end, strlen(end));
+        dup_event(&c->tag, EPOLLIN);
+        check("DoH: длинное или незаконченное тело не принимается", 0, g_ans);
+        if (bad == 3) {
+            rec_push((const uint8_t *)" v\r\n\r\n", 6);
+            dup_event(&c->tag, EPOLLIN);
+            check("DoH: после конца завершающих полей ответ принят", 1, g_ans);
+        }
+        free(a);
+    }
 
     {
         struct dpause pause = {0};
