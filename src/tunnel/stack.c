@@ -3618,7 +3618,7 @@ struct fake_pair {
 };
 static __thread struct fake_pair *g_fp;
 static __thread size_t g_fp_n;
-static __thread time_t g_fp_mtime;
+static __thread struct stat g_fp_stat;
 
 static int fp_cmp(const void *a, const void *b) {
     uint32_t x = ((const struct fake_pair *)a)->fake, y = ((const struct fake_pair *)b)->fake;
@@ -3637,10 +3637,15 @@ static void fake_load(void) {
     if (g_fakeip_path) snprintf(path, sizeof(path), "%s", g_fakeip_path);
     else if (snprintf(path, sizeof(path), "%s/fakeip.state", steer_state_dir()) >= (int)sizeof(path)) return;
     struct stat st;
-    if (stat(path, &st) != 0 || st.st_mtime == g_fp_mtime) return;
+    /* Резолвер заменяет файл целиком. Даже за одну секунду по прежнему ключу
+     * может смениться адрес. Время само по себе не отличает две такие версии. */
+    if (stat(path, &st) != 0) return;
+    if (g_fp && st.st_dev == g_fp_stat.st_dev && st.st_ino == g_fp_stat.st_ino &&
+        st.st_size == g_fp_stat.st_size && st.st_mtim.tv_sec == g_fp_stat.st_mtim.tv_sec &&
+        st.st_mtim.tv_nsec == g_fp_stat.st_mtim.tv_nsec) return;
     FILE *f = fopen(path, "r");
     if (!f) return;
-    g_fp_mtime = st.st_mtime;
+    if (fstat(fileno(f), &st) != 0) { fclose(f); return; }
     size_t cap = 256, n = 0;
     struct fake_pair *a = malloc(cap * sizeof(*a));
     char line[512];
@@ -3671,19 +3676,21 @@ static void fake_load(void) {
         if (!x.real && !x.has6) continue;
         if (n == cap) {
             struct fake_pair *b2 = realloc(a, cap * 2 * sizeof(*a));
-            if (!b2) break;
+            if (!b2) { free(a); a = NULL; break; }
             a = b2;
             cap *= 2;
         }
         x.fake = ntohl(fk.s_addr);
         a[n++] = x;
     }
+    if (ferror(f)) { free(a); a = NULL; }
     fclose(f);
     if (!a) return;
     qsort(a, n, sizeof(*a), fp_cmp);
     free(g_fp);
     g_fp = a;
     g_fp_n = n;
+    g_fp_stat = st;
 }
 
 /* Атрибут netlink в buf[*n]: заголовок и значение, с выравниванием. Возврат — смещение атрибута (для
@@ -3779,18 +3786,19 @@ static int fake_kernel_lookup(const char *set, const void *key_p, size_t klen, v
 }
 
 /* Настоящий адрес для поддельного (сетевой порядок) или 0 — не знаем: карта ядра, затем файл. */
-static uint32_t fake_real(uint32_t fake_be) {
-    uint32_t k = 0;
-    if (fake_kernel_lookup("fakeip", &fake_be, 4, &k, 4) && k) return k;
+static const struct fake_pair *fake_file_lookup(uint32_t fake_be) {
+    fake_load();
     struct fake_pair key;
     memset(&key, 0, sizeof(key));
     key.fake = ntohl(fake_be);
-    for (int pass = 0; pass < 2; pass++) {
-        struct fake_pair *hit = g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
-        if (hit && hit->real) return hit->real;
-        if (pass == 0) fake_load();
-    }
-    return 0;
+    return g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
+}
+
+static uint32_t fake_real(uint32_t fake_be) {
+    uint32_t k = 0;
+    if (fake_kernel_lookup("fakeip", &fake_be, 4, &k, 4) && k) return k;
+    const struct fake_pair *hit = fake_file_lookup(fake_be);
+    return hit ? hit->real : 0;
 }
 
 /* Поддельный IPv6 из пула? Тогда в младших четырёх байтах — поддельный IPv4 той же записи. */
@@ -3800,16 +3808,10 @@ static int fake6_is(const uint8_t a[16]) { return !memcmp(a, FAKE6_PREFIX, 12); 
  * ставит до ответа клиенту, как fakeip), затем файл: запись IPv4 с тем же младшим словом и её IPv6. */
 static int fake_real6(const uint8_t fake[16], uint8_t real[16]) {
     if (fake_kernel_lookup("fakeip6", fake, 16, real, 16)) return 1;
-    struct fake_pair key;
-    memset(&key, 0, sizeof(key));
     uint32_t lo;
     memcpy(&lo, fake + 12, 4);
-    key.fake = ntohl(lo);
-    for (int pass = 0; pass < 2; pass++) {
-        struct fake_pair *hit = g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
-        if (hit && hit->has6) { memcpy(real, hit->real6, 16); return 1; }
-        if (pass == 0) fake_load();
-    }
+    const struct fake_pair *hit = fake_file_lookup(lo);
+    if (hit && hit->has6) { memcpy(real, hit->real6, 16); return 1; }
     return 0;
 }
 

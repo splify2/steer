@@ -4679,6 +4679,29 @@ static void t_v6(void) {
             inet_pton(AF_INET, "1.2.3.4", &rl7);
             check(fake_real(fk5) == rl5 && fake_real(fk7) == rl7 && fake_real(fk6) == 0,
                   "fake-IP IPv4 с четырёхпольным файлом: настоящие адреса прежние, у записи «-» его нет");
+            struct stat st;
+            char tmp[144];
+            snprintf(tmp, sizeof tmp, "%s.new", path);
+            f = fopen(tmp, "w");
+            if (f && !stat(path, &st)) {
+                struct timespec times[2] = { st.st_atim, st.st_mtim };
+                fputs("a.test\t198.18.0.5\t104.20.1.2\t2606:4700::1112\n"
+                      "b.test\t198.18.0.6\t-\t2606:4700::2223\n"
+                      "c.test\t198.18.0.8\t1.2.3.4\n", f);
+                fclose(f);
+                check(!utimensat(AT_FDCWD, tmp, times, 0) && !rename(tmp, path),
+                      "fake-IP: замена файла с сохранением времени и размера");
+                inet_pton(AF_INET, "104.20.1.2", &rl5);
+                inet_pton(AF_INET6, "fdfe:dcba:9876::c612:5", f6);
+                inet_pton(AF_INET6, "2606:4700::1112", want);
+                check(fake_real(fk5) == rl5 && fake_real(fk7) == 0,
+                      "fake-IP: обновлённый IPv4 и удалённая запись при попадании в кэш");
+                check(fake_real6(f6, r6) && !memcmp(r6, want, 16), "fake-IP: обновлённый IPv6");
+            } else {
+                if (f) fclose(f);
+                check(0, "fake-IP: подготовка новой версии");
+            }
+            unlink(tmp);
             unlink(path);
             rmdir(dir);
         }
