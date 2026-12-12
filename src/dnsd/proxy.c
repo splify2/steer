@@ -1068,6 +1068,7 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
         pending_take(p);
         p->expire = mono_sec() + PENDING_TTL_SEC;
         p->oth = (uint8_t)oth;
+        if (oth) p->other_sent_ms = dup_now_ms();
         g_sec_seq = (g_sec_seq + 1) & 0x3FFFFF;
         if (!g_sec_seq) g_sec_seq = 1;
         p->sec = g_sec_seq;
@@ -2122,9 +2123,9 @@ static void sec_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, 
          * имена сразу идут прежним путём); SERVFAIL или REFUSED — без паузы (сервер жив, не смог с
          * одним именем). В обоих случаях вопрос уходит прежним путём, а не SERVFAIL клиенту. */
         if (ok && dup_ans_good(ans, n)) {
-            dpause_ok(&g_other_pause);
+            dpause_ok_at(&g_other_pause, p->other_sent_ms);
         } else {
-            if (!ok) dpause_fail(&g_other_pause, dup_now_ms());
+            if (!ok) dpause_fail_at(&g_other_pause, p->other_sent_ms, dup_now_ms());
             else g_other_pause.fail++;
             g_other_fallback++;
             uint8_t qb[MAX_PKT];

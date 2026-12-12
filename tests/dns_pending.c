@@ -44,6 +44,7 @@ int __wrap_dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void 
         g_pending[(uintptr_t)ctx & PENDING_IDX_MASK].expire = 0;
         return 0;
     }
+    if (n >= 17 && !memcmp(q + 12, "\004down", 5)) return -1;
     return __real_dup_ask(idx, q, n, cb, ctx);
 }
 

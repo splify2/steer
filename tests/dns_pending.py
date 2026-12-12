@@ -31,7 +31,7 @@ class Pending(unittest.TestCase):
         s.bind((LOCAL, 0))
         return s
 
-    def start(self, *args, legacy=False, group=False, url=None):
+    def start(self, *args, legacy=False, group=False, other=False, url=None):
         self.old = self.udp()
         self.up = self.udp()
         with self.udp() as port:
@@ -56,6 +56,7 @@ lists:
   names: {{ domains_file: "{names}" }}
 dns:
   cache: 64
+  {"other: fast" if other else ""}
   upstreams:
     fast: {{ url: '{url}' }}
 {extra}rules:
@@ -102,6 +103,19 @@ dns:
         url = 'https://127.0.0.1/dns-query?tag="a"'
         self.start(url=url)
         self.assertEqual(self.status()["upstreams"][0]["url"], url)
+
+    def test_other(self):
+        self.start(other=True)
+        self.client.send(query(41, "late.test"))
+        a, pa = self.up.recvfrom(4096)
+        time.sleep(.02)
+        self.client.send(query(42, "down.test"))
+        b, pb = self.old.recvfrom(4096)
+        self.old.sendto(reply(b), pb)
+        self.assertEqual(self.client.recv(4096), reply(query(42, "down.test")))
+        self.up.sendto(reply(a), pa)
+        self.assertEqual(self.client.recv(4096), reply(query(41, "late.test")))
+        self.assertGreater(self.status()["other"]["pause"], 0)
 
     def test_buffer(self):
         subprocess.run([BINARY, "--buffer"], check=True)
