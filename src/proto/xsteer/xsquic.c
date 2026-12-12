@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include "xsquic.h"
 
+/* У статических профилей без net1 нет ngtcp2. */
+#if defined(STEER_NET1_PLUGIN_xsteer) || defined(QC_WITH_SERVER) || defined(STEER_LIBSTEER)
+
 struct bridge {
     struct qc *q;
     int fd, server, ready, dead;
@@ -122,4 +125,7 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port) {
     *port = qc_local_port(b->q);
     return start(b);
 }
+#endif
+#else
+int xs_quic_connect(const struct qc_cfg *cfg) { (void)cfg; return -1; }
 #endif
