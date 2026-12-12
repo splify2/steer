@@ -519,6 +519,12 @@ int main(void) {
         check("пачка: предельное число кадров принимается", 0, xs_batch_iter(dst, nlim, collect, NULL));
         check("пачка: и доставлено ровно столько", XS_BATCH_FRAMES_MAX, got_n);
         size_t nover = xs_batch_build(dst, sizeof(dst), frm, XS_BATCH_FRAMES_MAX + 1);
+        check("пачка: отправитель не собирает девятый кадр", 0, (long)nover);
+        nover = nlim;
+        dst[nover++] = 0; dst[nover++] = 1; dst[nover++] = 0x55;
+        frm[0].n = 0;
+        check("пачка: нет кадра нулевой длины", 0, (long)xs_batch_build(dst, sizeof dst, frm, 2));
+        check("пачка: пустой контейнер", -1, xs_batch_iter(dst, 1, collect, NULL));
         got_n = 0;
         check("пачка: кадров больше предела отвергнуто", -1, xs_batch_iter(dst, nover, collect, NULL));
         check("пачка: из переполненного контейнера не доставлено ни кадра", 0, got_n);
@@ -664,5 +670,22 @@ int main(void) {
         check("склейка с обрывом: ничего не выброшено", 0, (long)r.dropped);
     }
 
+    {
+        uint8_t rec[XS_REC_HDR + XS_MAX_RECORD + 1] = {XS_REC_TYPE, XS_REC_V0, XS_REC_V1, 0x20, 1};
+        const uint8_t *body, *hdr;
+        size_t bn, used;
+        uint32_t rel;
+        check("запись: тег уже входит в предел", -1, xs_rec_parse(rec, sizeof rec, &body, &bn));
+        xs_rec_build(rec, 40);
+        size_t ok = 0;
+        for (size_t cut = 1; cut < XS_REC_MIN; cut++) {
+            struct xs_reasm r = {0};
+            xs_reasm_feed(&r, 101, 100, rec, cut, &body, &bn, &hdr, &rel, &used);
+            int done = xs_reasm_feed(&r, 101 + (uint32_t)cut, 100, rec + cut, 46 - cut,
+                                     &body, &bn, &hdr, &rel, &used);
+            if (done && rel == 1 && bn == 40 && used == 45 - cut && !memcmp(hdr, rec, 45)) ok++;
+        }
+        check("сборка: короткое начало вплоть до одного байта", XS_REC_MIN - 1, (long)ok);
+    }
     return unit_done("xswirematch");
 }
