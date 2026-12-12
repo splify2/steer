@@ -107,7 +107,7 @@ def distribution(**limits):
         lab.cmd("r 0 2")
         lab.cmd("r 1 4")
         a.sendall(frame(3, 1, struct.pack("!I", 8)))
-        lab.cmd("r 0", -53)
+        lab.cmd("e 0", -53)
         lab.cmd("f 1")
         assert take(a, 0, 3) == (1, b"")
         a.sendall(frame(0, 3, flags=1))

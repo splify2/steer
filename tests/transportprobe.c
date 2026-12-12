@@ -51,6 +51,19 @@ int main(int argc,char **argv) {
         cfg.download = &down;
         node.xh = &cfg;
     }
+    if (mux && !strcmp(node.mode, "stream-one")) {
+        /* Самоподписанный сертификат стенда. Причина отказа должна перейти
+         * от установщика TLS в поток, который печатает результат пробы. */
+        struct transport rejected;
+        node.insecure = 0;
+        int err = transport_open(&rejected, &node, 5);
+        if (!err) transport_close(&rejected);
+        if (err != TLS13_ECERT || !tls13_verify_reason()[0]) {
+            fprintf(stderr, "потеряна причина отказа TLS, код %d\n", err);
+            return 1;
+        }
+        node.insecure = 1;
+    }
     if (mux) transport_set_socket_prepare(count_socket, NULL);
     struct transport initial;int rc=transport_open(&initial,&node,5);
     if(rc){fprintf(stderr,"open error %d\n",rc);return 1;}

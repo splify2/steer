@@ -666,7 +666,7 @@ static int mux_lab(int port) {
             memset(payload, 'a' + i, len);
             rc = transport_write(t, payload, len);
         } else if (op == 'f') rc = transport_shutdown_write(t);
-        else if (op == 'r') {
+        else if (op == 'r' || op == 'e') {
             unsigned char payload[H2_MIN_READ_CAP];
             do {
                 struct pollfd p = {.fd = transport_fd(t), .events = POLLIN};
@@ -678,6 +678,7 @@ static int mux_lab(int port) {
                 for (size_t j = 0; j < got; j++) if (payload[j] != 'A' + i) return 4;
                 len -= got;
             } while (len);
+            if (op == 'e' && (rc != H2_ERESET || !strstr(transport_strerror(rc), "CANCEL"))) return 5;
         } else return 2;
         printf("%d\n", rc);
         fflush(stdout);

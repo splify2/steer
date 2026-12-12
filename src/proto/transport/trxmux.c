@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -24,6 +25,7 @@ enum { DATA = 0, HEADERS = 1, RESET = 3, SETTINGS = 4, PING = 6, GOAWAY = 7,
 struct xm_result {
     atomic_int refs, error;
     int status;
+    char why[96];
 };
 
 struct request {
@@ -41,6 +43,7 @@ struct conn {
     int download, timeout, idx, failure;
     enum { WAIT, DIAL, LIVE } state;
     atomic_int dial_result;
+    char verify_reason[96];
     struct tr_link link;
     struct h2 ctl;
     struct request *requests;
@@ -103,6 +106,8 @@ static void *dial(void *arg) {
     if (tr_watch_end() && !rc) rc = TR_ECONNECT;
     if (!rc && !c->link.plain && c->link.tls.alpn[0] && strcmp(c->link.tls.alpn, "h2"))
         rc = TR_ENOH2;
+    if (rc == TLS13_ECERT)
+        snprintf(c->verify_reason, sizeof c->verify_reason, "%s", tls13_verify_reason());
     pthread_mutex_lock(&lock);
     atomic_store(&c->dial_result, rc ? rc : 1);
     wake();
@@ -270,7 +275,11 @@ static int frame(struct conn *c) {
         c->ctl.goaway = 1;
         uint32_t last = u32(p) & INT32_MAX;
         for (struct request *r = c->requests; r; r = r->next)
-            if (r->h.sid > last) { r->h.done = 2; r->s->error = H2_ERESET; }
+            if (r->h.sid > last) {
+                r->h.done = 2;
+                r->s->error = H2_ERESET;
+                strcpy(r->s->result->why, "GOAWAY: поток не принят");
+            }
         return 0;
     }
     if (!sid) {
@@ -305,6 +314,8 @@ static int frame(struct conn *c) {
     int rc = h2_mux_feed(&r->h, c->frame, c->have, out, &got);
     r->h.recv_credit_conn = 0;
     if (rc) {
+        if (s->error) return 0;
+        if (rc == H2_ERESET) strcpy(s->result->why, r->h.why);
         if (type == RESET) r->h.done = 2;
         if (rc == H2_ESTATUS) s->result->status = r->h.status;
         s->error = rc;
@@ -414,6 +425,10 @@ static void release(struct session *s) {
                 c->failure = H2_EIO;
             remove_request(c, pp);
         }
+    }
+    if (s->error == TLS13_ECERT) {
+        const struct conn *failed = s->down->failure == TLS13_ECERT ? s->down : s->up;
+        strcpy(s->result->why, failed->verify_reason);
     }
     if (s->error) atomic_store(&s->result->error, s->error);
     close(s->fd);
@@ -663,7 +678,8 @@ static void *owner(void *arg) {
 static int result_error(const struct transport *t, int fallback) {
     const struct xm_result *r = t->xh.mux;
     int err = atomic_load(&r->error);
-    if (err == H2_ESTATUS) h2_set_status(r->status);
+    if (err == H2_ESTATUS || err == H2_ERESET) h2_restore_error(r->status, r->why);
+    if (err == TLS13_ECERT) tls13_restore_verify_reason(r->why);
     return err ? err : fallback;
 }
 

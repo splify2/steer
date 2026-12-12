@@ -330,6 +330,9 @@ static int aead_seal_once(const struct tls13_keys *src, uint64_t seq,
 static __thread char g_verify_reason[96];
 
 const char *tls13_verify_reason(void) { return g_verify_reason; }
+void tls13_restore_verify_reason(const char *reason) {
+    snprintf(g_verify_reason, sizeof g_verify_reason, "%s", reason);
+}
 
 /* Секреты расписания ключей одним куском. Раньше лежали отдельными массивами на стеке handshake(), и
  * ни один из многочисленных выходов (return на каждой ошибке разбора) их не стирал: после рукопожатия

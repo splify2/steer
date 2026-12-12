@@ -208,7 +208,7 @@ int h2_mux_begin(struct h2 *h, const struct h2_io *io);
 int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
                 unsigned char *out, size_t *got);
 int h2_mux_control(struct h2 *h, unsigned type, uint32_t sid, uint32_t value);
-void h2_set_status(int status);
+void h2_restore_error(int status, const char *why);
 const char *h2_strerror(int rc);
 
 #endif

@@ -864,7 +864,10 @@ int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
     return h2_read_in(h, out, H2_MIN_READ_CAP, got, frame, len);
 }
 
-void h2_set_status(int status) { g_last_status = status; }
+void h2_restore_error(int status, const char *why) {
+    g_last_status = status;
+    snprintf(g_reset_why, sizeof g_reset_why, "%s", why);
+}
 
 int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got) {
     int rc = h2_read_in(h, out, cap, got, NULL, 0);
