@@ -163,6 +163,13 @@ static void check_table_rules_transaction(void) {
     close(fd);
     check("snapshot: пустой файл списка допустим", 1, tabfmt_feed(&feed, table, strlen(table)));
     check("snapshot: пустой список заменил правила", 0, dch_matches(&g_dch[0], "new.example"));
+    FILE *longfile = fopen(path, "w");
+    if (!longfile) exit(2);
+    fprintf(longfile, "#%510sphantom.test\nactual.test\n", "");
+    fclose(longfile);
+    check("snapshot: длинный комментарий допустим", 1, tabfmt_feed(&feed, table, strlen(table)));
+    check("snapshot: хвост комментария не стал правилом", 1,
+          !dch_matches(&g_dch[0], "phantom.test") && dch_matches(&g_dch[0], "actual.test"));
     check("snapshot: пустая таблица принята", 1, tabfmt_feed(&feed, "0\n", 2));
     check("snapshot: пустая таблица заменила прежнюю", 0, (int)g_dch_n);
     free(feed.buf);

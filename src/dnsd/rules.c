@@ -185,8 +185,11 @@ int load_rules_into(const char *path, struct ruleset *rs) {
     if (srs_sniff(path)) return load_srs_all(path, rs);
     FILE *f = fopen(path, "r");
     if (!f) return -1; /* missing file: caller keeps what it has, not an error */
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    /* Одна физическая строка — одно правило. Хвост длинного комментария
+     * или регулярного выражения не должен стать самостоятельным именем. */
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) >= 0) {
         if (!clean_line(line)) continue;
         /* Адресные строки — не наши: их из этого же файла возьмёт компилятор набора правил
          * (emit_elements). Пропуск обязателен, а не косметичен: без него `8.8.8.0/24` стал
@@ -194,9 +197,10 @@ int load_rules_into(const char *path, struct ruleset *rs) {
          * которое не совпадёт ни с одним запросом и займёт место в индексе. На списке из
          * девятнадцати тысяч префиксов таких правил было бы девятнадцать тысяч. */
         if (spec_line_is_addr(line)) continue;
-        if (ruleset_add(rs, line) != 0) { fclose(f); return -1; }
+        if (ruleset_add(rs, line) != 0) { free(line); fclose(f); return -1; }
     }
-    int failed = ferror(f);
+    free(line);
+    int failed = ferror(f) || !feof(f);
     if (fclose(f) != 0) failed = 1;
     return failed ? -1 : 0;
 }
