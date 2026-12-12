@@ -1415,6 +1415,7 @@ static const struct qc_ops G_OPS = {
 /* Следующая попытка поднять соединение без потока: сразу после обрыва — через секунду, после
  * отказа подъёма — с удвоенной паузой, до BG_MAX_MS. */
 static void bg_schedule(struct hq *h, int failed) {
+    if (g_node->lazy) return;
     if (!failed) h->bg_ms = RETRY_MS;
     else h->bg_ms = h->bg_ms ? (h->bg_ms * 2 > BG_MAX_MS ? BG_MAX_MS : h->bg_ms * 2) : RETRY_MS;
     h->bg_try_ms = now_ms() + h->bg_ms;
@@ -1554,7 +1555,7 @@ void hy2c_loop_start(int worker, int nworkers) {
     }
     h->worker = worker;
     h->nworkers = nworkers;
-    h->want_up = 1;                     /* соединение — сразу: первый поток клиента не платит за рукопожатие */
+    h->want_up = !g_node->lazy;         /* при lazy первый разрешённый поток сам вызовет connect_now */
     h->bg_try_ms = 0;
     if (!g_node->has_pin) {
         h->tls = qc_tls_new(g_node->insecure, NULL, 0, tls_cert_roots());   /* корни — как в make_cfg */
@@ -1615,8 +1616,8 @@ void hy2c_loop_poll(int ready) {
             fprintf(stderr, LOG_W2 "hysteria2: узел %s не принял соединение: %s%s\n", g_node->name, why, who);
         teardown(h, why);
         /* Пауза перед повтором — только после провала подъёма или обрыва; своё закрытие
-         * поднятого соединения повтора не ждёт. Без потока соединение поднимается снова само
-         * (bg_schedule): туннель держит связь с узлом всё время, а не по первому потоку. */
+         * поднятого соединения повтора не ждёт. Фоновый повтор нужен только
+         * при выключенном lazy. */
         h->next_try_ms = (wasup && reason == QC_CLOSE_LOCAL) ? 0 : now + RETRY_MS;
         bg_schedule(h, !wasup);
         h->dead_why[0] = '\0';

@@ -402,6 +402,12 @@ static void test_panels(void) {
     CHECK(hy2_parse_url("hy2://p@h?disableGSO=typo",&n)==1);
     CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, disable-mtu-discovery: true}]",&n,1,&st)
           && n.no_pmtud);
+    CHECK(!hy2_parse_url("hy2://p@h?lazy=1",&n) && n.lazy);
+    CHECK(!hy2_parse_url("hy2://p@h?lazy=false",&n) && !n.lazy);
+    CHECK(!hy2_parse_url("hy2://p@h",&n) && !n.lazy);
+    CHECK(hy2_parse_url("hy2://p@h?lazy=typo",&n)==1);
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"lazy\":true}",&n,1,&st) && n.lazy);
+    CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, lazy: true}]",&n,1,&st) && n.lazy);
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"

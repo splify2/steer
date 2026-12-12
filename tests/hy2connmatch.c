@@ -18,7 +18,7 @@ static struct qc_ops cb;
 static struct qc_cfg opened;
 static void *user;
 static uint64_t clock_ms, drops, received;
-static unsigned closures, ready;
+static unsigned closures, ready, opens;
 static int ready_rc;
 static uint64_t chosen_rate;
 static int probe_fin, advance;
@@ -37,6 +37,7 @@ void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
 const char *tls_cert_roots(void) { return NULL; }
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct qc **q) {
+    opens++;
     opened = *cfg;
     cb = *ops;
     user = u;
@@ -72,6 +73,8 @@ int qc_on_readable(struct qc *q) {
     if (!next_sid) cb.on_handshake(user);
     return 0;
 }
+int qc_timeout_ms(struct qc *q) { (void)q; return 100; }
+void qc_flush_credit(struct qc *q) { (void)q; }
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
 void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; s->pkt_recv = received; }
 int qc_set_cc(struct qc *q, uint64_t rate) { (void)q; chosen_rate = rate; return 0; }
@@ -382,6 +385,32 @@ static void test_brutal(void) {
     hy2c_loop_stop();
 }
 
+static void test_lazy(void) {
+    node.lazy = node.no_udp = 1;
+    struct hy2_flow denied = {.udp=1}, a = {0}, b = {0}, c = {0};
+    opens = 0;
+    hy2c_loop_start(0, 1);
+    hy2c_loop_poll(0);
+    clock_ms += 60000;
+    hy2c_loop_poll(0);
+    check("lazy до трафика", 1, !opens && hy2c_loop_wait() == -1 && !hy2c_alive());
+    hy2c_connect(&denied, 4);
+    check("запрет сети не будит lazy", 1, ready_rc == HY2E_NETWORK && !opens);
+    hy2c_connect(&a, 4);
+    hy2c_connect(&b, 4);
+    check("два потока ждут общего соединения", 1, opens == 1 && a.q && b.q);
+    cb.on_closed(user, QC_CLOSE_PEER, "проверка");
+    hy2c_loop_poll(0);
+    clock_ms += 60000;
+    hy2c_loop_poll(0);
+    check("lazy после разрыва", 1, opens == 1 && hy2c_loop_wait() == -1);
+    hy2c_connect(&c, 4);
+    check("новый поток снова поднимает QUIC", 1, opens == 2 && c.q);
+    hy2c_close(&c);
+    hy2c_loop_stop();
+    node.lazy = node.no_udp = 0;
+}
+
 int main(void) {
     hy2c_init(&node);
     test_auth();
@@ -391,5 +420,6 @@ int main(void) {
     test_network();
     test_down_log();
     test_brutal();
+    test_lazy();
     return unit_done("hy2connmatch");
 }

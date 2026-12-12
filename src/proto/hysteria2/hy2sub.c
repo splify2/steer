@@ -250,6 +250,7 @@ static int option_set(struct hy2_node *n, const char *key, const char *val) {
     if (!strcasecmp(key,"disablePathMTUDiscovery") || !strcasecmp(key,"disable_path_mtu_discovery") ||
         !strcasecmp(key,"disable-mtu-discovery")) flag = &n->no_pmtud;
     else if (!strcasecmp(key,"disableGSO")) flag = &n->no_gso;
+    else if (!strcasecmp(key,"lazy")) flag = &n->lazy;
     if (flag) {
         if (truthy(val)) *flag = 1;
         else if (!strcmp(val,"0") || !strcasecmp(val,"false") || !strcasecmp(val,"no")) *flag = 0;
@@ -871,7 +872,7 @@ static int sb_network(const struct js *j, int t, struct hy2_node *n) {
 static int sb_outbound(const struct js *j, int ob, struct hy2_node *n) {
     static const char *const keys[] = {"type","tag","server","server_port","server_ports","password","tls","obfs",
         "up_mbps","down_mbps","hop_interval","hop_interval_max","network","idle_timeout","keep_alive_period",
-        "stream_receive_window","connection_receive_window","disable_path_mtu_discovery","disableGSO","congestion"};
+        "stream_receive_window","connection_receive_window","disable_path_mtu_discovery","disableGSO","congestion","lazy"};
     static const char *const tlskeys[] = {"enabled","server_name","insecure","alpn"};
     static const char *const obkeys[] = {"type","password","min_packet_size","max_packet_size"};
     char type[32];
@@ -1061,7 +1062,7 @@ static int clash_node(yaml_parser_t *p, yaml_event_t *e, struct node_list *list,
         "type","name","server","port","password","sni","skip-cert-verify","fingerprint",
         "obfs","obfs-password","obfs-min-packet-size","obfs-max-packet-size",
         "ports","hop-interval","up","down","fast-open","dialer-proxy","ca","ca-str","<<","udp",
-        "disable-mtu-discovery","disablePathMTUDiscovery","disableGSO","congestion",NULL
+        "disable-mtu-discovery","disablePathMTUDiscovery","disableGSO","congestion","lazy",NULL
     };
     struct hy2_node n = {.hop_s=30};
     unsigned seen = 0, port = 0;
