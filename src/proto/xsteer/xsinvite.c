@@ -44,7 +44,7 @@ int xs_invite_open(const char *link, const char *pin, uint8_t *body, size_t *siz
     const char *p = link + sizeof(PREFIX)-1;
     size_t n = strlen(p), used = 0;
     uint8_t raw[XS_PROFILE_PAD + 64];
-    if (n != 299 && n != 2134) return -1;
+    if (n != 299 && n != XS_INVITE_MAX - (sizeof(PREFIX)-1)) return -1;
     unsigned bits = 0, acc = 0;
     for (; *p; p++) {
         const char *v = strchr(alphabet, *p);
