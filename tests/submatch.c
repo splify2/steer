@@ -22,6 +22,7 @@
 
 #include <stdlib.h>
 
+static const char *grow_path;
 static int fail_json_buf, short_read, single_file_buf;
 static size_t max_array;
 static void *test_calloc(size_t count, size_t width) {
@@ -34,6 +35,10 @@ static void *test_malloc(size_t n) {
     return malloc(n);
 }
 static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
+    if (grow_path) {
+        FILE *extra = fopen(grow_path, "a");
+        if (extra) { fputs("ещё\n", extra); fclose(extra); }
+    }
     return short_read ? 0 : fread(p, size, count, f);
 }
 #define calloc test_calloc
@@ -206,6 +211,28 @@ static void sub_input_errors(void) {
     short_read = 0;
     check_n("недочитанная подписка — ошибка загрузки", 1, v == NULL);
     free(v);
+    char path[] = "/tmp/vless-grow.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) exit(2);
+    const char raw[] = "vless://u@h:443\n";
+    if (write(fd, raw, sizeof raw - 1) != sizeof raw - 1) exit(2);
+    close(fd);
+    grow_path = path;
+    v = vless_load_sub(path, &cnt, &st);
+    grow_path = NULL;
+    check_n("подписка выросла после измерения — не брать обрезок", 1, !v && !cnt);
+    free(v);
+    for (int i = 0; i < 2; i++) {
+        FILE *out = fopen(path, "w");
+        if (!out) exit(2);
+        if (!i) fputs("dmxlc3M6Ly91QGg6NDQzAHRhaWw=", out);
+        else fwrite(raw, 1, sizeof raw, out);
+        fclose(out);
+        v = vless_load_sub(path, &cnt, &st);
+        check_n(i ? "нулевой байт в файле" : "нулевой байт внутри base64", 0, cnt);
+        free(v);
+    }
+    unlink(path);
 }
 
 int main(void) {

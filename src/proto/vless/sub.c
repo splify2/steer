@@ -1647,6 +1647,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
  *
  * Возвращает raw или dec; ни то, ни другое не освобождается — буферы вызывающего. */
 const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n) {
+    if (memchr(raw, 0, raw_n)) return "";
     if (raw_n >= 3 && !memcmp(raw, "\xef\xbb\xbf", 3)) { raw += 3; raw_n -= 3; }
     const char *p = raw;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -1654,6 +1655,7 @@ const char *vless_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_
     if (looks_clash(p)) return raw;
     if (strstr(raw, "://")) return raw;
     size_t n = b64_decode(raw, raw_n, dec, dec_n);
+    if (memchr(dec, 0, n)) return "";
     return n >= 3 && !memcmp(dec, "\xef\xbb\xbf", 3) ? dec + 3 : dec;
 }
 
@@ -1674,16 +1676,16 @@ struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_su
     if (st) memset(st, 0, sizeof(*st));
     FILE *f = fopen(path, "r");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return NULL; }
     long fl = ftell(f);
-    rewind(f);
-    if (fl < 0 || (size_t)fl > VLESS_SUB_FILE_MAX) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) || fl < 0 || (size_t)fl > VLESS_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
     char *raw = malloc(sz + 1);
     if (!raw) { fclose(f); return NULL; }
-    size_t n = fread(raw, 1, sz, f);
-    fclose(f);
-    if (n != sz) { free(raw); return NULL; }
+    /* Лишний байт выявит рост файла между ftell и чтением. */
+    size_t n = fread(raw, 1, sz + 1, f);
+    int bad = ferror(f);
+    if (fclose(f) || bad || n != sz) { free(raw); return NULL; }
     raw[n] = '\0';
     /* b64_decode пишет первый байт только после чтения двух и дальше
      * всегда отстаёт от входа. На роутере не держим вторую копию файла. */
