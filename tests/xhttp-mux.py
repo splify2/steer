@@ -1,6 +1,8 @@
 """Живые локальные соединения XHTTP. Часы и дескрипторы настоящие."""
 import contextlib
 import json
+import os
+import tempfile
 import select
 import socket
 import struct
@@ -307,7 +309,17 @@ def peer_limit():
         quiet(lab.up)
 
 
-tests = {"maxConcurrency": lambda: distribution(maxConcurrency=2),
+def parallel_profile():
+    with tempfile.TemporaryDirectory() as path:
+        fifo = os.path.join(path, "platform.env")
+        os.mkfifo(fifo)
+        env = dict(os.environ, STEER_PLUGIN_ETC=path, STEER_PLATFORM="openwrt")
+        env.pop("STEER_MARK_FIELD", None)
+        subprocess.run([sys.argv[1], "--mark", fifo], check=True, timeout=4, env=env)
+
+
+tests = {"настройки параллельных установщиков": parallel_profile,
+         "maxConcurrency": lambda: distribution(maxConcurrency=2),
          "cMaxReuseTimes": lambda: distribution(cMaxReuseTimes=2),
          "hMaxRequestTimes": lambda: distribution(hMaxRequestTimes=2),
          "maxConnections": connections, "окна": windows, "GOAWAY": drain,

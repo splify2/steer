@@ -9,6 +9,7 @@
  * машине разработчика собирает ruleset роутера, как собирала всегда. */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -64,35 +65,37 @@ static const struct platform_ops *plat_choose(void) {
  * пишет то, что просят включённые плагины, в <каталог менеджера>/platform.env строками `ИМЯ=значение`;
  * его читает каждый процесс ядра — steerd, apply, status, — поэтому все видят одно поле метки.
  * Переменная окружения сильнее файла: стенды и ручной запуск задают своё. */
+static char *settings_text;
+static size_t settings_len;
+
+static void settings_load(void) {
+    const char *dir = getenv("STEER_PLUGIN_ETC");
+    char *path;
+    if (asprintf(&path, "%s/platform.env", dir && *dir ? dir : "/etc/steer/plugins") < 0)
+        return;
+    FILE *f = fopen(path, "re");
+    free(path);
+    if (f) {
+        size_t cap = 0;
+        ssize_t got = getdelim(&settings_text, &cap, 0, f);
+        if (got <= 0 || ferror(f)) { free(settings_text); settings_text = NULL; }
+        else {
+            settings_len = (size_t)got;
+            /* Разделяем весь снимок сразу: указатели стабильны, поиск его не меняет. */
+            for (size_t i = 0; i < settings_len; i++)
+                if (settings_text[i] == '\n') settings_text[i] = '\0';
+        }
+        fclose(f);
+    }
+}
+
 const char *plat_setting(const char *name) {
     const char *e = getenv(name);
     if (e) return e;
-    static char *text;
-    static size_t text_len;
-    static int loaded;
-    if (!loaded) {
-        loaded = 1;
-        const char *dir = getenv("STEER_PLUGIN_ETC");
-        char *path;
-        if (asprintf(&path, "%s/platform.env", dir && *dir ? dir : "/etc/steer/plugins") < 0)
-            return NULL;
-        FILE *f = fopen(path, "re");
-        free(path);
-        if (f) {
-            size_t cap = 0;
-            ssize_t got = getdelim(&text, &cap, 0, f);
-            if (got <= 0 || ferror(f)) { free(text); text = NULL; }
-            else {
-                text_len = (size_t)got;
-                /* Разделяем весь снимок сразу: указатели стабильны, поиск его не меняет. */
-                for (size_t i = 0; i < text_len; i++)
-                    if (text[i] == '\n') text[i] = '\0';
-            }
-            fclose(f);
-        }
-    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, settings_load);
     size_t nl = strlen(name);
-    for (char *l = text; l && l < text + text_len;) {
+    for (char *l = settings_text; l && l < settings_text + settings_len;) {
         size_t len = strlen(l);
         if (len > nl && !memcmp(l, name, nl) && l[nl] == '=')
             return l + nl + 1;
@@ -186,8 +189,15 @@ static const struct platform_ops *plat_profiled(const struct platform_ops *p) {
     return &copy;
 }
 
-const struct platform_ops *plat(void) {
+/* Явный выбор при запуске остаётся в силе. При ленивом выборе
+ * установщики net1 должны увидеть один полностью готовый профиль. */
+static void plat_init(void) {
     if (!g_plat) g_plat = plat_profiled(plat_choose());
+}
+
+const struct platform_ops *plat(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, plat_init);
     return g_plat;
 }
 

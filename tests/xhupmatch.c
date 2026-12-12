@@ -21,6 +21,8 @@
 #include <errno.h>
 #include <string.h>
 #include "transport.h"
+#include <pthread.h>
+#include "platform.h"
 
 /* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
  * этом режиме фиксируем энтропию, чтобы тест сверял полные, а не случайные URL. */
@@ -687,7 +689,31 @@ static int mux_lab(int port) {
     return 0;
 }
 
+/* Первая пара установщиков скачивания и выгрузки может одновременно
+ * попасть в plat() ещё до загрузки platform.env. Чтение задерживает FIFO. */
+static void *read_mask(void *out) {
+    *(uint32_t *)out = plat()->mark_mask;
+    return NULL;
+}
+
+static int mask_lab(const char *fifo) {
+    pthread_t first, second;
+    uint32_t mask[2] = {0};
+    if (pthread_create(&first, NULL, read_mask, &mask[0])) return 2;
+    FILE *f = fopen(fifo, "w");
+    if (!f || pthread_create(&second, NULL, read_mask, &mask[1])) return 2;
+    usleep(100000);
+    fputs("STEER_MARK_FIELD=0x0000f000\n", f);
+    fclose(f);
+    pthread_join(first, NULL);
+    pthread_join(second, NULL);
+    if (mask[0] == 0xf000 && mask[1] == 0xf000) return 0;
+    fprintf(stderr, "разные маски у установщиков: %x и %x\n", mask[0], mask[1]);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--mark")) return mask_lab(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--mux")) return mux_lab(atoi(argv[2]));
     if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
     t_aux_errors();

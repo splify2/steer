@@ -656,7 +656,8 @@ XHUPMATCH_SRC = src/proto/transport/trxmux.c src/proto/tls/h2.c src/proto/transp
 $(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
     src/proto/vless/subjson.h src/proto/vless/sublink.h src/lib/utf8text.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
-$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxmux.h
+$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxmux.h \
+    src/proto/transport/trxhttp.c tests/trvenc-stub.c $(PLATFORM_SRC) src/platform/platform.h
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
