@@ -162,6 +162,13 @@ static struct dconn *add_conn(struct dup *up, int st, int h2) {
         c->idx = up->c_n;
         up->c[up->c_n++] = c;
     }
+    if (st == CS_DIAL) {
+        /* Пока поток не закончил установку, соединение не владеет сокетом и TLS. */
+        c->up = up;
+        c->st = st;
+        c->fd = c->qfd = -1;
+        return c;
+    }
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv);
     g_peer[g_peer_n++] = sv[1];
@@ -183,6 +190,21 @@ static struct dconn *add_conn(struct dup *up, int st, int h2) {
     struct epoll_event e = { .events = st == CS_TCPCONN ? EPOLLOUT : EPOLLIN, .data.ptr = &c->tag };
     epoll_ctl(g_epfd, EPOLL_CTL_ADD, c->fd, &e);
     return c;
+}
+
+/* Установка в отдельном потоке переживает отмену. В настоящем цикле
+ * её результат освобождает dup_event, на стенде надо дочитать его самим. */
+static void cancel_dial(struct dup *up) {
+    struct dial *d = NULL;
+    for (int i = 0; i < up->c_n; i++)
+        if (CN(up, i)->dial) d = CN(up, i)->dial;
+    int fd = d ? d->rfd : -1;
+    dup_apply(NULL, 0);
+    struct epoll_event ev;
+    int ok = d && epoll_wait(g_epfd, &ev, 1, DUP_DIAL_MS + 1000) == 1 &&
+             ev.data.ptr == &d->tag && dup_event(ev.data.ptr, ev.events) &&
+             fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    check("отменённая установка: результат разобран и сокет закрыт", 1, ok);
 }
 
 /* Готовое соединение QUIC — каким его оставляет quic_after по завершении рукопожатия. */
@@ -605,6 +627,7 @@ int main(void) {
         check("  срок вышел: молчавшее соединение закрыто", 1, c->qc == NULL);
         check("  вопрос не отказан, а ждёт нового соединения (одна попытка)", 1,
               g_fail == 0 && r->used && r->tries == 1);
+        cancel_dial(up);
     }
 
     /* 10. DoQ без вопросов: PING и его повторы остались без ответа — соединение закрывается сразу, не
@@ -649,7 +672,7 @@ int main(void) {
 
         mk_group();
         a = add_conn(g_dups[0], CS_DIAL, 0);      /* первый сервер ещё соединяется */
-        a->tls = NULL;
+        check("устанавливаемое соединение ещё не владеет сокетом и TLS", 1, a->fd < 0 && !a->tls);
         b = add_conn(g_dups[1], CS_READY, 0);
         dup_ask(2, g_qbuf, qn, on_done, NULL);
         check("группа: первый сервер без готового соединения — вопрос ждёт его", 0, b->busy);
@@ -752,6 +775,7 @@ int main(void) {
         dup_event(&c0->tag, EPOLLIN | EPOLLERR);
         check("DoT: обрыв под вопросом, другого соединения нет — заводится новое", 1, up->dialing);
         check("  вопрос ждёт его, а не отказан", 1, g_fail == 0 && nth_req(up, 0) && nth_req(up, 0)->ci == -1);
+        cancel_dial(up);
     }
 
     /* 16. Соединение TCP, за которым следит ядро: на готовом соединении стоят TCP_USER_TIMEOUT
@@ -792,5 +816,6 @@ int main(void) {
 
     dup_apply(NULL, 0);
     for (int i = 0; i < g_peer_n; i++) close(g_peer[i]);
+    close(g_epfd);
     return unit_done("dupconnmatch");
 }
