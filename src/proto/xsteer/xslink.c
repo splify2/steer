@@ -520,11 +520,28 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
             o += snprintf(out+o,outn-(size_t)o,"# XToken %s\n",c->label);
             if (o<0 || (size_t)o>=outn) LFAIL("не влезла метка");
         }
+        if (c->ca_len) {
+            const char *v=c->ca_pem+28;
+            o+=snprintf(out+o,outn-(size_t)o,"TLSCA = %.*s\n",(int)strcspn(v,"\n"),v);
+            if (o<0 || (size_t)o>=outn) LFAIL("не влез TLSCA");
+        }
+        if (c->legacy) {
+            o+=snprintf(out+o,outn-(size_t)o,"TLSMode = legacy\n");
+            if (o<0 || (size_t)o>=outn) LFAIL("не влез TLSMode");
+        }
         if (c->nodes_n) {
-            if (c->nodes_n>sizeof(c->nodes) || outn-(size_t)o<14+2*c->nodes_n) LFAIL("не влез список нод");
-            memcpy(out+o,"# XNodesHex ",12);
-            o+=12;
-            for (size_t j=0;j<c->nodes_n;j++,o+=2) snprintf(out+o,3,"%02x",c->nodes[j]);
+            static const char enc[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            if (c->nodes_n>sizeof(c->nodes) || outn-(size_t)o<14+4*((c->nodes_n+2)/3)) LFAIL("не влез список нод");
+            memcpy(out+o,"# XNodes64 ",11);
+            o+=11;
+            for (size_t j=0;j<c->nodes_n;j+=3) {
+                unsigned v=(unsigned)c->nodes[j]<<16;
+                if (j+1<c->nodes_n) v|=(unsigned)c->nodes[j+1]<<8;
+                if (j+2<c->nodes_n) v|=c->nodes[j+2];
+                out[o++]=enc[v>>18];out[o++]=enc[(v>>12)&63];
+                out[o++]=j+1<c->nodes_n?enc[(v>>6)&63]:'=';
+                out[o++]=j+2<c->nodes_n?enc[v&63]:'=';
+            }
             out[o++]='\n';
         }
         char key[XS_KEY_B64 + 1], hex[2 * sizeof(c->trust.chain) + 1];
@@ -569,7 +586,7 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
         if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     }
     o += snprintf(out + o, outn - (size_t)o, "\nEndpoint = %s:%d\n",
-                  pe->endpoint, pe->endpoint_port);
+                  *c->trust.expected?c->trust.expected:pe->endpoint, pe->endpoint_port);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (pe->keepalive_set)
         o += snprintf(out + o, outn - (size_t)o, "PersistentKeepalive = %d\n", pe->keepalive);

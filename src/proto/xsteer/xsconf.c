@@ -30,6 +30,39 @@ static int b64v(unsigned char c) {
     return -1;
 }
 
+int xs_set_ca(struct xs_conf *c,const char *v) {
+    size_t n=strlen(v);
+    if (!n || n%4 || n>5500 || c->legacy || c->ca_len) return -1;
+    size_t chars=strspn(v,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    if (chars+2<n || strspn(v+chars,"=")!=n-chars) return -1;
+    int count=snprintf(c->ca_pem,sizeof(c->ca_pem),"-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n",v);
+    if (count<=0 || (size_t)count>=sizeof c->ca_pem) return -1;
+    c->ca_len=(size_t)count;
+    return 0;
+}
+
+static int nodes64(struct xs_conf *c,const char *val) {
+    size_t n=strlen(val);
+    if (!n || n%4 || c->nodes_n) return -1;
+    uint32_t acc=0;
+    unsigned bits=0;
+    size_t i=0;
+    while (i<n && val[i]!='=') {
+        int v=b64v((unsigned char)val[i++]);
+        if (v<0) return -1;
+        acc=(acc<<6)|(unsigned)v;
+        bits+=6;
+        if (bits>=8) {
+            if (c->nodes_n>=sizeof c->nodes) return -1;
+            c->nodes[c->nodes_n++]=(uint8_t)(acc>>(bits-=8));
+        }
+    }
+    return bits>=6 || (acc&((1u<<bits)-1)) || n-i!=bits/2 || strspn(val+i,"=")!=n-i ? -1 : 0;
+}
+
+/* Сборки диагностики без криптобиблиотеки закрывают доступ к именованным профилям. */
+extern int xp_bind(struct xs_conf *) __attribute__((weak));
+
 int xs_key_decode(const char *b64, uint8_t out[32]) {
     if (strlen(b64) != XS_KEY_B64) return -1;
     if (b64[XS_KEY_B64 - 1] != '=') return -1;
@@ -248,6 +281,7 @@ int xs_chain_decode(struct xs_trust *t, const char *val) {
         else t->chain[j/2] = (uint8_t)(v << 4);
     }
     t->chain_n = n/2;
+    if (!xs_leaf(t)) return -1;
     return 0;
 }
 
@@ -271,7 +305,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
          * туннель с исключениями — до шестидесяти четырёх префиксов (XS_ALLOWED_MAX) — это
          * под тысячу символов. С прежними 512 такая строка отвергалась как «слишком длинная»
          * ещё до подсчёта префиксов, то есть у самого частого сценария. */
-        char raw[2048];
+        char raw[2*XS_DIRECTORY_MAX+16];
         if (len >= sizeof(raw)) FAIL("строка %d: слишком длинная", line_no + 1);
         memcpy(raw, p, len);
         raw[len] = '\0';
@@ -279,6 +313,9 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         line_no++;
         if (!strncmp(raw,"# XToken ",9) && len<=73 && len>=9 && !strpbrk(raw+9,"\r\n"))
             memcpy(c->label,raw+9,len-9+1);
+        if (!strncmp(raw,"# XNodes64 ",11) && nodes64(c,raw+11)) FAIL("неверный каталог");
+        if (!strncmp(raw,"# XNodesHex ",12) && (c->nodes_n || len<=12 || len>12+2*sizeof(c->nodes) || len%2 ||
+            strspn(raw+12,"0123456789abcdef")!=len-12)) FAIL("неверный каталог");
         if (!strncmp(raw,"# XNodesHex ",12) && len>12 && len<=12+2*sizeof(c->nodes) && !(len%2) &&
             strspn(raw+12,"0123456789abcdef")==len-12) {
             c->nodes_n=(len-12)/2;
@@ -515,6 +552,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                     if (!comma) break;
                     save = comma + 1;
                 }
+            } else if (ieq(key,"TLSCA")) {
+                if (xs_set_ca(c,val)) FAIL("неверный TLSCA");
+            } else if (ieq(key,"TLSMode")) {
+                if (c->legacy || c->ca_len || strcmp(val,"legacy")) FAIL("неподдерживаемый TLSMode");
+                c->legacy=1;
             } else if (ieq(key, "Device")) {
                 /* Имя устройства ядра: те же ограничения, что у ip link — буквы, цифры и
                  * несколько знаков, короче IFNAMSIZ. Иначе `ip` откажет уже на подъёме, а
@@ -572,12 +614,15 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
             if (port < 1 || port > 65535)
                 FAIL("строка %d: Endpoint: порт вне 1..65535", line_no);
             struct in_addr in;
-            if (inet_pton(AF_INET, val, &in) != 1)
-                FAIL("строка %d: Endpoint задаётся адресом, а не именем: разрешение имени "
-                     "пошло бы через DNS, который сам может идти в этот туннель", line_no);
-            if (strlen(val) >= sizeof(pe->endpoint))
-                FAIL("строка %d: Endpoint длиннее буфера", line_no);
-            snprintf(pe->endpoint, sizeof(pe->endpoint), "%s", val);
+            size_t size=strlen(val);
+            if (pe->endpoint_port) FAIL("повтор Endpoint");
+            if (inet_pton(AF_INET,val,&in)!=1) {
+                if (size<5 || size>=sizeof(c->trust.expected) || strcmp(val+size-4,".xst")) FAIL("неверный Endpoint");
+                memcpy(c->trust.expected,val,size+1);
+            } else {
+                if (size>=sizeof(pe->endpoint)) FAIL("длинный Endpoint");
+                memcpy(pe->endpoint,val,size+1);
+            }
             pe->endpoint_port = (int)port;
         } else if (ieq(key, "PersistentKeepalive")) {
             long v;
@@ -686,6 +731,15 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
 int xs_conf_parse(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     int rc = parse_text(text, n, role, c, s, err, errn);
+    if (!rc && c->ca_len && (role!=XS_ROLE_SPOKE || !*c->trust.expected || !strcmp(c->transport,"tcp"))) {
+        snprintf(err,errn,"для TLSCA нужен именованный вход QUIC");
+        rc=-1;
+    }
+    if (!rc && role==XS_ROLE_SPOKE && (c->nodes_n || *c->trust.expected) &&
+        (!c->trust.enabled || !xp_bind || xp_bind(c))) {
+        snprintf(err,errn,"имя или ключ ноды не совпадает с каталогом CA");
+        rc=-1;
+    }
     if (rc) xs_conf_wipe(s);
     return rc;
 }
@@ -725,7 +779,8 @@ int xs_conf_load(const char *path, enum xs_role role,
 void xs_identity_json(FILE *out, const struct xs_conf *c) {
     if (!c->trust.enabled || c->peer_n!=1) return;
     fputs(",\"node\":\"",out);
-    for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
+    if (*c->trust.expected) fputs(c->trust.expected,out);
+    else for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
     fputs("\",\"token_label\":\"",out);
     for (const unsigned char *p=(const unsigned char *)c->label; *p; p++) {
         if (*p=='"' || *p=='\\') fputc('\\',out);

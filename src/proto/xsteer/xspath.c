@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
@@ -159,26 +160,80 @@ void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now) {
 }
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now) {
     static const uint8_t zero[32];
-    if (n < 132 || n > XP_MAX || (n-84)%48 || memcmp(b,"XSN2",4) ||
+    if (n<132 || n>XP_MAX || (memcmp(b,"XSN2",4) && memcmp(b,"XSN3",4)) ||
         !memcmp(t->root,zero,32) || sc_ed25519_verify(t->root,b,n-64,b+n-64)) return -1;
-    for (size_t j=0; j<t->revoked_n; j++) if (!memcmp(t->root,t->revoked[j],32)) return -1;
-    struct xp_list l = { .start=get64(b+4), .end=get64(b+12) };
-    if (now < l.start || now >= l.end) return -1;
-    for (const uint8_t *p=b+20; p<b+n-64; p+=48) {
-        struct xp_node v = { .port=(uint16_t)((p[36]<<8)|p[37]), .modes=p[38], .load=p[39],
-                             .rate=get32(p+40), .rtt=get32(p+44) };
+    for (size_t j=0;j<t->revoked_n;j++) if (!memcmp(t->root,t->revoked[j],32)) return -1;
+    const uint8_t *p=b+20,*end=b+n-64,*domain=NULL;
+    size_t dn=0;
+    out->start=get64(b+4);
+    out->end=get64(b+12);
+    out->count=0;
+    if (now<out->start || now>=out->end) return -1;
+    if (b[3]=='3') {
+        dn=*p++;
+        if (!dn || dn>247 || dn>=(size_t)(end-p) || memchr(p,'.',1)) return -1;
+        domain=p;
+        p+=dn;
+    }
+    while (p<end) {
+        if (end-p<48 || out->count>=XP_NODES) return -1;
+        struct xp_node v={.port=(uint16_t)((p[36]<<8)|p[37]),.modes=p[38],.load=p[39],
+                         .rate=get32(p+40),.rtt=get32(p+44)};
         memcpy(&v.addr,p+32,4);
         memcpy(v.key,p,32);
         if (!memcmp(p,zero,32) || !v.port || !v.addr.s_addr || (p[32]>>4)==14 ||
             v.load>100 || !v.modes || v.modes>3) return -1;
-        int banned=0;
-        for (size_t j=0; j<t->revoked_n; j++) if (!memcmp(p,t->revoked[j],32)) banned=1;
-        for (unsigned i=0; i<l.count; i++)
-            if (v.addr.s_addr==l.node[i].addr.s_addr && v.port==l.node[i].port) return -1;
-        if (!banned) l.node[l.count++]=v;
+        p+=48;
+        if (domain) {
+            if (end-p<33) return -1;
+            size_t len=*p++;
+            if (!len || len>63 || len+dn+5>253 || (size_t)(end-p)<len+32 || memchr(p,'.',len)) return -1;
+            memcpy(v.name,p,len);
+            v.name[len]='.';
+            memcpy(v.name+len+1,domain,dn);
+            memcpy(v.name+len+1+dn,".xst",4);
+            if (!xs_name_valid((uint8_t *)v.name,len+dn+5,1)) return -1;
+            p+=len;
+            memcpy(v.ipv6,p,16);
+            memcpy(v.tunnel,p+16,16);
+            static const uint8_t mapped[12]={0,0,0,0,0,0,0,0,0,0,255,255};
+            if (p[0]==255 || !memcmp(p,mapped,12) || p[16]==255 ||
+                (!memcmp(p+16,mapped,12) && ((p[28]>>4)==14 || !memcmp(p+28,zero,4)))) return -1;
+            p+=32;
+        }
+        for (unsigned i=0;i<out->count;i++) {
+            const struct xp_node *prev=out->node+i;
+            if ((v.addr.s_addr==prev->addr.s_addr && v.port==prev->port) ||
+                (domain && (!memcmp(v.key,prev->key,32) || !strcmp(v.name,prev->name)))) return -1;
+        }
+        out->node[out->count++]=v;
     }
-    *out=l;
+    unsigned keep=0;
+    for (unsigned i=0;i<out->count;i++) {
+        int banned=0;
+        for (size_t j=0;j<t->revoked_n;j++) if (!memcmp(out->node[i].key,t->revoked[j],32)) banned=1;
+        if (!banned) out->node[keep++]=out->node[i];
+    }
+    out->count=keep;
     return 0;
+}
+
+int xp_bind(struct xs_conf *c) {
+    struct xp_list *l=malloc(sizeof(*l));
+    int rc=-1;
+    struct xs_peer *pe=c->peer;
+    if (l && !xp_verify(l,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) {
+        for (unsigned i=0;i<l->count;i++) {
+            const struct xp_node *v=l->node+i;
+            if (memcmp(pe->pub,v->key,32) || pe->endpoint_port!=v->port || strcmp(c->trust.expected,v->name)) continue;
+            if (!inet_ntop(AF_INET,&v->addr,pe->endpoint,sizeof pe->endpoint)) break;
+            c->trust.names_until=l->end;
+            rc=0;
+            break;
+        }
+    }
+    free(l);
+    return rc;
 }
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c) {
     if (c->nodes_n && c->nodes_n<=XP_MAX &&

@@ -1437,12 +1437,12 @@ static void *stream_main(struct spoke *s) {
                 struct qc_cfg q = { .host = s->conf->peer[0].endpoint, .port = (uint16_t)stream_port(s),
                     .sni = s->conf->sni, .insecure = 1, .brutal_bps = s->conf->brutal_bps,
                     .sock_mark = s->sock_mark, .mark_required = s->mark_required };
-                fd = xs_quic_connect(&q, NULL);
+                fd = xs_quic_client(&q,s->conf,NULL);
                 s->quic = fd >= 0;
                 s->retry_udp = xs_now_ms() + 60000;
             }
 #endif
-            if (fd < 0 && strcmp(s->conf->transport, "quic")) fd = stream_dial(s);
+            if (fd < 0 && !s->conf->ca_len && strcmp(s->conf->transport, "quic")) fd = stream_dial(s);
             if (fd < 0) {
                 stream_down(s);
                 if (!s->conn_id) state_write(s);

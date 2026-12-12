@@ -51,7 +51,7 @@
 #define XS_DNS_MAX     8
 /* Предел файла. Зеркально правилу про 256 КиБ у спеки: больший файл отвергается, а не
  * читается частично. */
-#define XS_CONF_MAX    (16 * 1024)
+#define XS_CONF_MAX    (96 * 1024)
 /* Имён прикрытия, которые хаб разрешает при подъёме (ключ DecoySNI). Восемь — не предел
  * возможностей, а предел осмысленного: список пишется руками и служит одному, чтобы прибор,
  * назвавший в SNI знакомое имя, получил сертификат ИМЕННО ЭТОГО имени. Каждое имя стоит одного
@@ -123,7 +123,10 @@ struct xs_peer {
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_conf {
     char label[65];
-    uint8_t nodes[468];
+    uint8_t nodes[XS_DIRECTORY_MAX];
+    int legacy;
+    char ca_pem[6144];
+    size_t ca_len;
     size_t nodes_n;
     struct xs_trust trust;
     char transport[5], service_dir[512];
@@ -194,6 +197,7 @@ struct xs_secrets { uint8_t priv[32]; int has_priv; int provider; };
  * строки. Чистая функция: ни файлов, ни времени, ни exit() — поэтому её и проверяет стенд
  * литералами (tests/xsconfmatch.c). Это единственное место, куда в движок попадает текст,
  * написанный человеком руками. */
+int xs_set_ca(struct xs_conf *c,const char *b64);
 int xs_chain_decode(struct xs_trust *t, const char *val);
 int xs_conf_parse(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn);
