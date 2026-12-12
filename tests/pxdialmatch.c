@@ -74,19 +74,15 @@ void transport_close(struct transport *t) { t->link.fd = -1; }
 static int g_hash_fail;
 int sc_hash(enum sc_hash h, const void *d, size_t n, unsigned char *out) {
     if (g_hash_fail) return SC_ECRYPTO;
-    (void)h; (void)d; (void)n; memset(out, 0xab, 28); return 0;
+    (void)h; (void)d; (void)n; memset(out, 0xab, h == SC_MD5 ? 16 : h == SC_SHA224 ? 28 : 32); return 0;
 }
-size_t px_socks_addr(unsigned char *out, int v6, const unsigned char *dst_net, uint16_t dport_host) {
-    size_t al = v6 ? 16 : 4;
-    out[0] = v6 ? 4 : 1; memcpy(out + 1, dst_net, al);
-    out[1 + al] = (unsigned char)(dport_host >> 8); out[2 + al] = (unsigned char)dport_host;
-    return 3 + al;
-}
-
-/* vmess: слой scrypto и вывод ключей (pxwire.c) — заглушки; g_shake_fail — отказ SHAKE128. */
+/* vmess: вызовы scrypto — заглушки; g_shake_fail — отказ SHAKE128. */
 static int g_shake_fail;
+enum { F_OKAY, F_SEAL, F_SHAKE, F_KEY, F_MD5, F_KDF, F_AES };
+static int g_fault;
 size_t sc_aead_key_len(enum sc_aead_alg a) { return a == SC_AES128_GCM ? 16 : 32; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
+    if (g_fault == F_KEY) return SC_ECRYPTO;
     (void)key; k->alg = (int)a; return 0;
 }
 void sc_aead_free(struct sc_aead *k) { k->alg = 0; }
@@ -94,6 +90,7 @@ int sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *a
                  unsigned char *buf, size_t n, unsigned char tag[16]) {
     (void)k; (void)aad_n; (void)buf; (void)n;
     if (!aad) {
+        if (g_fault == F_SEAL) return SC_ECRYPTO;
         if (g_first_cnt < 0) g_first_cnt = (nonce[0] << 8) | nonce[1];
         g_body_seals++;
     }
@@ -107,31 +104,36 @@ int sc_shake128_init(struct sc_shake *s, const void *in, size_t n) {
     (void)in; (void)n; s->ready = !g_shake_fail; return g_shake_fail ? SC_ECRYPTO : 0;
 }
 int sc_shake128_read(struct sc_shake *s, unsigned char *out, size_t n) {
-    if (!s->ready) return SC_EINVAL;
-    memset(out, 0, n); return 0;
+    memset(out, 0, n);
+    return !s->ready || g_fault == F_SHAKE ? SC_EINVAL : 0;
 }
 void sc_shake128_free(struct sc_shake *s) { s->ready = 0; }
-void px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]) { memcpy(cmdkey, uuid, 16); }
-void px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
-                  unsigned char *out, size_t out_n) {
-    (void)paths; (void)npaths; memset(out, key[0], out_n);
+int sc_hash_init(struct sc_hash_ctx *c, enum sc_hash h) {
+    (void)c; (void)h; return g_fault == F_MD5 ? SC_ECRYPTO : 0;
 }
-void px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
-                     unsigned char out[16]) {
-    (void)ts; (void)rand4; memcpy(out, cmdkey, 16);
+int sc_hash_update(struct sc_hash_ctx *c, const void *d, size_t n) {
+    (void)c; (void)d; (void)n; return 0;
 }
-uint32_t px_fnv1a(const unsigned char *p, size_t n) { (void)p; (void)n; return 0; }
-/* shadowsocks: вывод ключей и UDP — заглушки (AEAD-заглушка выше не шифрует: открытый текст на месте). */
-int px_ss_evp_key(const char *pass, unsigned char *key, size_t key_n) { (void)pass; memset(key, 1, key_n); return 0; }
-int px_ss_subkey(const unsigned char *key, size_t key_n, const unsigned char *salt, unsigned char *subkey) {
-    (void)key; (void)salt; memset(subkey, 2, key_n); return 0;
+int sc_hash_final(struct sc_hash_ctx *c, unsigned char *out) {
+    (void)c; memset(out, 1, 16); return 0;
 }
-void px_ss2022_subkey(const unsigned char *psk, size_t key_n, const unsigned char *salt, unsigned char *subkey) {
-    (void)psk; (void)salt; memset(subkey, 3, key_n);
+void sc_hash_free(struct sc_hash_ctx *c) { (void)c; }
+int sc_hmac(enum sc_hash h, const void *key, size_t kn, const void *msg, size_t n, unsigned char *out) {
+    (void)h; (void)key; (void)kn; (void)msg; (void)n;
+    memset(out, 1, 32); return g_fault == F_KDF ? SC_ECRYPTO : 0;
 }
-int px_ss2022_eih(const unsigned char *ipsk, size_t key_n, const unsigned char *upsk,
-                  const unsigned char *salt, unsigned char out[16]) {
-    (void)ipsk; (void)key_n; (void)upsk; (void)salt; memset(out, 4, 16); return 0;
+int sc_aes_block(const unsigned char *key, size_t kn, int dec, const unsigned char in[16], unsigned char out[16]) {
+    (void)key; (void)kn; (void)dec; memcpy(out, in, 16); return g_fault == F_AES ? SC_ECRYPTO : 0;
+}
+int sc_hkdf(enum sc_hash h, const void *salt, size_t sn, const void *ikm, size_t kn,
+            const void *info, size_t in, unsigned char *out, size_t n) {
+    (void)h; (void)salt; (void)sn; (void)ikm; (void)kn; (void)info; (void)in; memset(out, 2, n); return 0;
+}
+void sc_blake3_hash(unsigned char out[32], const void *in, size_t n) {
+    (void)in; (void)n; memset(out, 3, 32);
+}
+void sc_blake3_derive_key(unsigned char *out, size_t n, const void *ctx, size_t cn, const void *m, size_t mn) {
+    (void)ctx; (void)cn; (void)m; (void)mn; memset(out, 4, n);
 }
 /* UDP-сокет узла: g_udp_fd < 0 — не открывается; иначе подменный дескриптор, на который send() ниже
  * не пишет, а считает вызовы и в g_udp_eagain-й по счёту отвечает EAGAIN (0 — никогда). */
@@ -354,6 +356,49 @@ static void *vm_open(const struct dialer_ops *ops, struct px_node *n, struct flo
     feed_reset(NULL, 0);
     g_first_cnt = -1; g_body_seals = 0; g_win = -1; g_win_base = 0;
     return sess;
+}
+
+static void test_vmess_faults(void) {
+    const struct dialer_ops *ops = &proxy_vmess_dialer;
+    struct px_node n = { .proto = PX_VMESS, .vmess_sec = VMESS_AES128_GCM };
+    struct flow_key k = {0};
+    const unsigned char msg[] = "abc";
+    int failures[] = {F_SEAL, F_SHAKE, F_MD5, F_KDF, F_AES, F_OKAY};
+    for (size_t i = 0; i < sizeof failures / sizeof *failures; i++) {
+        void *s = vm_open(ops, &n, &k);
+        g_fault = failures[i];
+        g_hash_fail = g_fault == F_OKAY;
+        check("vmess: отказ криптографии, в транспорт ничего не попало", 1,
+              ops->send(&n, s, &k, 0, msg, 3) == SEND_FATAL && !g_tx_n);
+        g_fault = g_hash_fail = 0;
+        ops->close(s); free(s);
+    }
+    for (int i = 0; i < 6; i++) {
+        void *s = vm_open(ops, &n, &k);
+        ops->send(&n, s, &k, 0, msg, 3);
+        unsigned char rx[40] = {0, 4};
+        rx[18] = g_tx[16 + 18 + 8 + 33];
+        rx[39] = 16;
+        if (i == 0) rx[1] = 1;
+        if (i == 1) rx[21] = 1;
+        if (i == 2) rx[0] = 0xff;
+        if (i == 3 || i == 4) g_fault = F_KEY;
+        if (i == 5) g_fault = F_SHAKE;
+        if (i == 4) {
+            g_fault = 0;
+            ops->deliver(&n, s, 0, rx, 18, emit, NULL);
+            g_fault = F_KEY;
+        }
+        check("vmess: ошибка ответа до выдачи данных", -1,
+              ops->deliver(&n, s, 0, rx + (i == 4 ? 18 : 0), i == 4 ? 20 : i == 2 ? 18 : i == 0 ? 35 : i == 5 ? 40 : 38, emit, NULL));
+        g_fault = 0;
+        ops->close(s); free(s);
+    }
+    void *s = vm_open(ops, &n, &k);
+    g_win = 107 + 18 + 3;
+    check("vmess: окно ровно на IPv4 и один кусок", SEND_OK, ops->send(&n, s, &k, 0, msg, 3));
+    g_win = -1;
+    ops->close(s); free(s);
 }
 
 static void test_vmess_window(void) {
@@ -1215,6 +1260,7 @@ int main(void) {
     test_ss_down_room();
     test_vmess_down_room();
     test_vmess_key_fail();
+    test_vmess_faults();
     test_vmess_window();
     test_http_early_bytes();
     test_trojan_udp();

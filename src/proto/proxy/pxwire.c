@@ -68,44 +68,46 @@ int px_ss2022_eih(const unsigned char *ipsk, size_t key_n, const unsigned char *
 
 /* ---- vmess ---------------------------------------------------------------------------------- */
 
-void px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]) {
+int px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]) {
     static const char magic[] = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
     struct sc_hash_ctx h;
-    sc_hash_init(&h, SC_MD5);
-    sc_hash_update(&h, uuid, 16);
-    sc_hash_update(&h, magic, sizeof(magic) - 1);
-    sc_hash_final(&h, cmdkey);
+    if (sc_hash_init(&h, SC_MD5)) return -1;
+    int rc = sc_hash_update(&h, uuid, 16) || sc_hash_update(&h, magic, sizeof(magic) - 1) ||
+             sc_hash_final(&h, cmdkey);
     sc_hash_free(&h);
+    return rc ? -1 : 0;
 }
 
 /* Вложенный HMAC-SHA256 KDF v2ray (pxwire.h). H(level) — хеш этого уровня над сообщением; база
  * (level < 0) — HMAC с ключом «VMess AEAD KDF». Блок HMAC — 64 байта (SHA-256). */
-static void vmess_h(const struct px_kdf_path *path, int level, const unsigned char *msg, size_t mn,
+static int vmess_h(const struct px_kdf_path *path, int level, const unsigned char *msg, size_t mn,
                     unsigned char out[32]) {
     if (level < 0) {
-        sc_hmac(SC_SHA256, "VMess AEAD KDF", 14, msg, mn, out);
-        return;
+        return sc_hmac(SC_SHA256, "VMess AEAD KDF", 14, msg, mn, out);
     }
     unsigned char keyb[64] = { 0 }, ipad[64], opad[64];
     const unsigned char *k = path[level].p;
     size_t kn = path[level].n;
-    if (kn > 64) vmess_h(path, level - 1, k, kn, keyb);  /* key → H(key) */
-    else memcpy(keyb, k, kn);
+    if (kn > 64) {
+        if (vmess_h(path, level - 1, k, kn, keyb)) return -1;
+    } else memcpy(keyb, k, kn);
     for (int i = 0; i < 64; i++) { ipad[i] = keyb[i] ^ 0x36; opad[i] = keyb[i] ^ 0x5c; }
     unsigned char buf[512], inner[32];   /* сообщение растёт на 64 (блок) на каждый уровень; 4 пути ≤ 288 */
+    if (mn > sizeof buf - 64) return -1;
     memcpy(buf, ipad, 64);
     memcpy(buf + 64, msg, mn);
-    vmess_h(path, level - 1, buf, 64 + mn, inner);
+    if (vmess_h(path, level - 1, buf, 64 + mn, inner)) return -1;
     memcpy(buf, opad, 64);
     memcpy(buf + 64, inner, 32);
-    vmess_h(path, level - 1, buf, 96, out);
+    return vmess_h(path, level - 1, buf, 96, out);
 }
 
-void px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
+int px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
                   unsigned char *out, size_t out_n) {
     unsigned char full[32];
-    vmess_h(paths, (int)npaths - 1, key, 16, full);
-    memcpy(out, full, out_n > 32 ? 32 : out_n);
+    if (npaths > 4 || out_n > sizeof full || vmess_h(paths, (int)npaths - 1, key, 16, full)) return -1;
+    memcpy(out, full, out_n);
+    return 0;
 }
 
 uint32_t px_fnv1a(const unsigned char *p, size_t n) {
@@ -123,7 +125,7 @@ uint32_t px_crc32(const unsigned char *p, size_t n) {
     return c ^ 0xffffffffu;
 }
 
-void px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
+int px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
                      unsigned char out[16]) {
     unsigned char plain[16], key[16];
     struct px_kdf_path p[] = { { (const unsigned char *)"AES Auth ID Encryption", 22 } };
@@ -131,6 +133,6 @@ void px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned
     memcpy(plain + 8, rand4, 4);
     uint32_t crc = px_crc32(plain, 12);
     for (int i = 0; i < 4; i++) plain[12 + i] = (unsigned char)(crc >> (24 - 8 * i));
-    px_vmess_kdf(cmdkey, p, 1, key, 16);
-    sc_aes_block(key, 16, 0, plain, out);
+    if (px_vmess_kdf(cmdkey, p, 1, key, 16)) return -1;
+    return sc_aes_block(key, 16, 0, plain, out);
 }
