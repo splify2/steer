@@ -254,6 +254,58 @@ static void t_nft(void) {
     check("нулевой байт внутри правила nft", 0, plugin_find("data")->enabled);
 }
 
+static void t_schema(void) {
+    put("sch/plugin.json",
+        "{\"id\":\"sch\",\"version\":\"1.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"schkind\",\"keys\":\"schema.json\"}]}}");
+    put("sch/schema.json",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"n\":{\"type\":\"integer\"},\"ratio\":{\"type\":\"number\"},"
+        "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-path\":\"etc\"},\"default\":[\"a\",\"b\"]},"
+        "\"options\":{\"type\":\"object\",\"default\":{\"mode\":\"fast\"}},"
+        "\"file\":{\"type\":\"string\",\"x-path\":\"etc\"}}}");
+    if (plugin_reload(NULL)) exit(2);
+    const struct plugin_kind *pk = plugin_kind_find("schkind");
+    struct err e = {0};
+    const char *txt = "{n: +002, ratio: .75}";
+    struct ydoc *d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    char *json = NULL;
+    if (!d || !pk) exit(2);
+    check("числа YAML и составные умолчания", 0,
+          plugin_keys_check(pk, ydoc_root(d), "/etc", "/conf", &json, NULL, &e));
+    check("непустые список и объект по умолчанию", 1, json &&
+          strstr(json, "\"paths\":[\"/etc/a\",\"/etc/b\"]") && strstr(json, "\"options\":{\"mode\":\"fast\"}"));
+    check("числа записаны в синтаксисе JSON", 1, json && strstr(json, "\"n\":2,\"ratio\":0.75,"));
+    free(json);
+    ydoc_free(d);
+    txt = "{ratio: NaN}";
+    d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    check("NaN не попадает в JSON помощника", -1,
+          plugin_keys_check(pk, ydoc_root(d), "/etc", "/conf", &json, NULL, &e));
+    free(json);
+    ydoc_free(d);
+    char base[4096];
+    memset(base, 'a', sizeof(base)-1);
+    base[sizeof(base)-1] = 0;
+    txt = "{file: x}";
+    d = ydoc_parse_buf(txt, strlen(txt), "keys", &e);
+    check("путь ключа с каталогом не усекается", -1,
+          plugin_keys_check(pk, ydoc_root(d), base, "/conf", &json, NULL, &e));
+    free(json);
+    ydoc_free(d);
+    const char *bad[] = {
+        "{\"properties\":{\"x\":{\"type\":[]}}}",
+        "{\"properties\":{\"x\":{\"x-path\":null}}}",
+        "{\"required\":[{}]}", "{\"properties\":[{}]}",
+        "{\"properties\":{\"x\":{\"enum\":[{}]}}}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        put("sch/schema.json", bad[i]);
+        if (plugin_reload(NULL)) exit(2);
+        check(bad[i], 1, !plugin_kind_find("schkind"));
+    }
+}
+
 static int fail_alloc_save;
 int __real_rename(const char *from, const char *to);
 int __wrap_rename(const char *from, const char *to) {
@@ -614,6 +666,7 @@ int main(void) {
     t_expand_name();
     t_alloc();
     t_nft();
+    t_schema();
     check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);

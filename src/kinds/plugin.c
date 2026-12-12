@@ -346,6 +346,34 @@ static int queue_value(const struct ynode *q, const char *key, uint32_t max, uin
     return 0;
 }
 
+/* Список строк: x-when-set, значения x-when и x-needs, also у x-ref. */
+static int str_list_ok(const struct ynode *n, int nonempty) {
+    if (!n || n->kind != YN_SEQ || (nonempty && !ynode_len(n))) return 0;
+    for (size_t i = 0; i < ynode_len(n); i++)
+        if (ynode_at(n, i)->kind != YN_SCALAR) return 0;
+    return 1;
+}
+
+/* Схемой пользуются и подсказки, ещё до проверки ключей конкретного выхода. */
+static int schema_shape(const struct ynode *s) {
+    if (!s || s->kind != YN_MAP) return 0;
+    const struct ynode *ty = ynode_get(s, "type"), *props = ynode_get(s, "properties");
+    if (ty && ty->kind != YN_SCALAR && !str_list_ok(ty, 1)) return 0;
+    if (ynode_get(s, "x-path") && !m_str(s, "x-path")) return 0;
+    const char *const scalar[] = { "minimum", "maximum", "const", NULL };
+    for (size_t i = 0; scalar[i]; i++) {
+        const struct ynode *n = ynode_get(s, scalar[i]);
+        if (n && n->kind != YN_SCALAR) return 0;
+    }
+    const struct ynode *req = ynode_get(s, "required"), *en = ynode_get(s, "enum");
+    if ((req && !str_list_ok(req, 0)) || (en && !str_list_ok(en, 0))) return 0;
+    if (props && props->kind != YN_MAP) return 0;
+    for (size_t i = 0; props && i < ynode_len(props); i++)
+        if (!schema_shape(ynode_val_at(props, i))) return 0;
+    const struct ynode *items = ynode_get(s, "items");
+    return !items || schema_shape(items);
+}
+
 static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode *kn, char *why, size_t wn) {
     const char *name = m_str(kn, "name");
     if (!name || !*name) { snprintf(why, wn, "вид без имени"); return NULL; }
@@ -425,6 +453,11 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
             return NULL;
         }
         k->schema = ydoc_root(k->schema_doc);
+        if (!schema_shape(k->schema)) {
+            snprintf(why, wn, "вид %.128s: неверная структура схемы %.300s", name, path);
+            kind_free(k);
+            return NULL;
+        }
         k->schema_path = strdup(path);
         /* x-watch (manifest.md, «Слова схемы»): ключ-путь (x-path), содержимое файла которого помощник
          * читает при старте — подпись перезапуска берёт и его (подписка обновилась — клиент
@@ -1204,7 +1237,7 @@ static int is_plain_num(const struct ynode *v, int integer) {
     long l;
     if (v->kind != YN_SCALAR || v->style != YS_PLAIN) return 0;
     if (ynode_long(v, &l) == 0) return 1;
-    if (integer || !*v->str) return 0;
+    if (integer || !*v->str || v->str[strspn(v->str, "+-0123456789.eE")]) return 0;
     char *end;
     strtod(v->str, &end);
     return !*end;
@@ -1215,7 +1248,19 @@ static void sch_scalar_json(struct sbuf *b, const struct ynode *v, const char *t
     if (!strcmp(t, "string")) { sb_json(b, v->str); return; }
     if (!strcmp(t, "boolean")) { int x = 0; ynode_bool(v, &x); sb_str(b, x ? "true" : "false"); return; }
     if (!strcmp(t, "null")) { sb_str(b, "null"); return; }
-    sb_str(b, v->str);              /* integer, number */
+    /* Без округления дроби: +002, .75 и 1.e2 в JSON пишутся 2, 0.75 и 1.0e2. */
+    const char *s = v->str;
+    if (*s == '-') sb_str(b, "-");
+    if (*s == '-' || *s == '+') s++;
+    while (*s == '0' && isdigit((unsigned char)s[1])) s++;
+    if (*s == '.') sb_str(b, "0");
+    const char *dot = strchr(s, '.');
+    if (dot && !isdigit((unsigned char)dot[1])) {
+        sb_put(b, s, (size_t)(dot + 1 - s));
+        sb_str(b, "0");
+        s = dot + 1;
+    }
+    sb_str(b, s);
 }
 
 /* Какой тип у скаляра без type в схеме: по записи (как строки JSON без кавычек читает YAML). */
@@ -1248,14 +1293,6 @@ static int item_eq(const struct ynode *a, const struct ynode *b, int mixed) {
         if (ax || by) return ax && by && x == y;
     }
     return scalar_eq(a, b);
-}
-
-/* Список строк: x-when-set, значения x-when и x-needs, also у x-ref. */
-static int str_list_ok(const struct ynode *n, int nonempty) {
-    if (!n || n->kind != YN_SEQ || (nonempty && !ynode_len(n))) return 0;
-    for (size_t i = 0; i < ynode_len(n); i++)
-        if (ynode_at(n, i)->kind != YN_SCALAR) return 0;
-    return 1;
 }
 
 /* Отображение «значение → [соседи]»: x-when и x-needs. */
@@ -1312,18 +1349,18 @@ static int sch_path(struct sch *c, const struct ynode *sch, const struct ynode *
     const char *xp = m_str(sch, "x-path");
     char abs[PATH_MAX];
     const char *s = v->str;
-    if (!strcmp(xp, "abs")) {
+    const char *base = NULL;
+    if (xp && !strcmp(xp, "etc")) base = c->etc;
+    else if (xp && !strcmp(xp, "conf")) base = c->conf;
+    else if (xp && !strcmp(xp, "abs")) {
         if (s[0] != '/') return sch_fail(c, v, path, "schema.abs_path", "«%s» — нужен абсолютный путь файла", s);
-        snprintf(abs, sizeof(abs), "%s", s);
-    } else if (s[0] == '/') {
-        snprintf(abs, sizeof(abs), "%s", s);
-    } else if (!strcmp(xp, "etc")) {
-        snprintf(abs, sizeof(abs), "%s/%s", c->etc, s);
-    } else if (!strcmp(xp, "conf")) {
-        snprintf(abs, sizeof(abs), "%s/%s", c->conf, s);
     } else {
-        return sch_fail(c, sch, path, "schema.xpath_word", "x-path — etc, conf или abs, а не «%s»", xp);
+        return sch_fail(c, sch, path, "schema.xpath_word", "x-path — etc, conf или abs, а не «%s»", xp ? xp : "");
     }
+    int n = s[0] == '/' || !base ? snprintf(abs, sizeof(abs), "%s", s) :
+                                    snprintf(abs, sizeof(abs), "%s/%s", base, s);
+    if (n < 0 || (size_t)n >= sizeof(abs))
+        return sch_fail(c, v, path, "schema.path_long", "слишком длинный путь файла");
     sb_json(dst, abs);
     return 0;
 }
@@ -1396,13 +1433,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             if (put++) sb_str(c->out, ",");
             sb_json(c->out, pk->str);
             sb_str(c->out, ":");
-            if (df->kind == YN_SCALAR) {
-                const struct ynode *pt = ynode_get(ps, "type");
-                const char *t = pt && pt->kind == YN_SCALAR ? pt->str : scalar_infer(df);
-                if (ynode_get(ps, "x-path")) {
-                    if (sch_path(c, ps, df, np, c->out)) return -1;
-                } else sch_scalar_json(c->out, df, t);
-            } else sb_str(c->out, df->kind == YN_SEQ ? "[]" : "{}");
+            snprintf(np, sizeof(np), "%s%s%s", path, *path ? "." : "", pk->str);
+            if (sch_node(c, ps, df, np)) return -1;
         }
         sb_str(c->out, "}");
         return 0;
@@ -1528,10 +1560,7 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
         if (strcmp(want, "string")) return sch_fail(c, sch, path, "schema.xpath_string", "x-path — у строки");
         return sch_path(c, sch, v, path, c->out);
     }
-    long integer;
-    if (integer_or_string(ty) && !strcmp(want, "integer") && ynode_long(v, &integer) == 0)
-        sb_printf(c->out, "%ld", integer);    /* +2, 02 — в JSON целое записывается как 2 */
-    else sch_scalar_json(c->out, v, want);
+    sch_scalar_json(c->out, v, want);
     return 0;
 }
 
