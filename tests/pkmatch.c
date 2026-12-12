@@ -114,6 +114,13 @@ static void t_names(void) {
     free(t.chosen); free(t.nodes); pkj_free(o.doc);
 }
 
+/* Сбой во время записи, само закрытие файла проходит успешно. */
+static int fail_puts;
+int __real_fputs(const char *, FILE *);
+int __wrap_fputs(const char *s, FILE *f) {
+    return fail_puts ? EOF : __real_fputs(s, f);
+}
+
 static void t_conf(const char *dir) {
     char path[512], txt[2048], err[300];
     snprintf(path, sizeof path, "%s/nl.json", dir);
@@ -190,7 +197,17 @@ static void t_conf(const char *dir) {
     check("  причина названа", 1, strstr(err, "RU") != NULL);
 
     /* Файл состояния: атомарно, в своё место. */
+    char busy[640];
+    snprintf(busy, sizeof busy, "%s.tmp", sp);
+    FILE *other = fopen(busy, "w");
+    if (!other) exit(2);
+    fputs("другой снимок\n", other);
+    fclose(other);
     check("состояние записано", 0, pk_status_write(&o, "{\"up\":true}"));
+    check("временный файл другого писателя остался на месте", 0, unlink(busy));
+    fail_puts = 1;
+    check("сбой записи до fclose — отказ", -1, pk_status_write(&o, "{}"));
+    fail_puts = 0;
     FILE *s = fopen(o.status_path, "r");
     char line[64] = "";
     if (s) { if (!fgets(line, sizeof line, s)) line[0] = '\0'; fclose(s); }

@@ -481,7 +481,7 @@ $(BUILD)/pkhooks: tests/pkhooks.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 # Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
 $(BUILD)/pkmatch: tests/pkmatch.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
+	$(CC) $(CFLAGS) -Wl,--wrap=fputs -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
 
 # Хост стенда tests/abimatch.sh: настоящий загрузчик .so-плагинов (src/daemon/plugso.c) с циклом, подписчиками
 # и моделью спеки, без демона (шапка tests/abihost.c). Плагины стенда собирает сам стенд из tests/abi/plugin.c.

@@ -3,6 +3,7 @@
 #include "plugkit.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -172,13 +173,24 @@ int pk_key_strs(const struct pk_out *o, const char *key, const char ***out, size
 
 int pk_status_write(const struct pk_out *o, const char *json) {
     if (!o || !o->status_path) return 0;
+    /* Снимок живёт на tmpfs. Каждый пишущий открывает свой файл, сохраняя
+     * обычные права создания с учётом umask. Старый снимок виден до rename. */
     char *tmp;
-    if (asprintf(&tmp, "%s.tmp", o->status_path) < 0) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) { free(tmp); return -1; }
-    fputs(json, f);
-    fputc('\n', f);
-    int rc = fclose(f) == 0 && rename(tmp, o->status_path) == 0 ? 0 : -1;
+    int fd;
+    for (unsigned i = 0;; i++) {
+        if (asprintf(&tmp, "%s.tmp.%ld.%u", o->status_path, (long)getpid(), i) < 0) return -1;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0) break;
+        int retry = errno == EEXIST && i < 63;
+        free(tmp);
+        if (!retry) return -1;
+    }
+    FILE *f = fdopen(fd, "w");
+    int rc = -1;
+    if (f) {
+        int ok = fputs(json, f) >= 0 && fputc('\n', f) != EOF && !ferror(f);
+        if (fclose(f) == 0 && ok) rc = rename(tmp, o->status_path);
+    } else close(fd);
     if (rc) unlink(tmp);
     free(tmp);
     if (!rc) evline_emit("state", (const char *)NULL);
