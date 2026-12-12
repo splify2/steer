@@ -1,8 +1,8 @@
 #!/bin/sh
-# UDP по vision-записи против НАСТОЯЩИХ серверов: Xray-core (XRAY=/путь/к/xray) и sing-box (SINGBOX=/путь/к/sing-box).
+# UDP с Vision и без него против Xray-core (XRAY=/путь/к/xray) и sing-box (SINGBOX=/путь/к/sing-box).
 #
-# Ради чего. У узла с flow=xtls-rprx-vision UDP идёт не командой 2, а Mux.Cool с рамками XUDP поверх потока
-# Vision (src/proto/vless/vldial.c, блок XUDP): команду 2 к такой записи не принимает ни Xray-core, ни sing-box.
+# Автовыбор у узла с flow=xtls-rprx-vision даёт Mux.Cool с рамками XUDP поверх потока Vision.
+# Команду 2 с дополнением Vision не принимает ни Xray-core, ни sing-box. Без дополнения Xray её принимает.
 # Формат рамок сверялся по исходникам обоих серверов, но исходник — не провод: заголовок запроса Mux без порта
 # и адреса выяснился только прогоном (sing-box читал лишние байты как начало потока и рвал соединение).
 # Этот стенд гоняет провод: клиент — дайлер VLESS (tests/xudpprobe.c), сервер — настоящий, за ним эхо UDP.
@@ -122,7 +122,7 @@ run() { # название порт flow
 # до перенаправления на локальное эхо (занимать системные 53 и 443 не нужно).
 check_cmd() {
 	dst=$1; option=$2; cmd=$3
-	url="vless://$U@localhost:$XP_PLAIN?security=tls&sni=test.example&pcs=$PCS$option"
+	url="vless://$U@localhost:${4:-$XP_PLAIN}?security=tls&sni=test.example&pcs=$PCS$option"
 	offset=$(wc -c < "$W/x.log")
 	if [ "$cmd" = 3 ]; then target=tcp:v1.mux.cool:; else target=udp:127.0.0.1:$dst; fi
 	if out=$(timeout 15 "$PROBE" "$url" 127.0.0.1 "$dst" 1 2>&1); then
@@ -145,6 +145,10 @@ if [ $HAVE_X = 1 ]; then
 	check_cmd "$ECHO" "&packetEncoding=" 2
 	check_cmd 53 "&packetEncoding=xudp" 3
 	check_cmd 443 "&packetEncoding=xudp" 3
+	check_cmd 53 "&flow=xtls-rprx-vision" 3 "$XP_VIS"
+	check_cmd 443 "&flow=xtls-rprx-vision" 3 "$XP_VIS"
+	check_cmd 443 "&flow=xtls-rprx-vision-udp443" 3 "$XP_VIS"
+	check_cmd "$ECHO" "&flow=xtls-rprx-vision&packetEncoding=none" 2 "$XP_VIS"
 fi
 
 [ $FAILS = 0 ] && echo "xudp: все проверки прошли" || { echo "xudp: провалов: $FAILS"; exit 1; }
