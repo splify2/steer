@@ -128,4 +128,123 @@ static inline int sj_arr_next(struct sj *j, int *first) {
     return 0;
 }
 
+/* В старых конфигах Xray закрепляли всю цепочку. Подмена проверкой
+ * отдельного сертификата (pcs) меняла бы требование подписки. */
+#define CHAIN_PIN "pinnedPeerCertificateChainSha256"
+static inline void reject_chain_pin(struct vless_node *n) {
+    static const char why[] = CHAIN_PIN ": хеш цепочки не поддержан";
+    _Static_assert(sizeof why <= sizeof n->skip_reason, "причина отказа обрезана");
+    memcpy(n->skip_reason, why, sizeof why);
+}
+
+static inline int ci_eq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+
+static inline int sj_bool(struct sj *j) {
+    sj_ws(j);
+    if (!strncmp(j->p, "true", 4)) { j->p += 4; return 1; }
+    if (!strncmp(j->p, "false", 5)) { j->p += 5; return 0; }
+    sj_skip(j);
+    return 0;
+}
+
+/* Панели передают ALPN и массивом, и строкой с запятыми. Длинный
+ * неизвестный список оставляем отпечатку, целиком пропустив его в JSON. */
+static inline void json_alpn(struct sj *j, char *out, size_t cap) {
+    int first = 1;
+    int r = sj_arr_next(j, &first);
+    out[0] = 0;
+    int full = 0;
+    while (r != 1) {
+        char value[64];
+        if (sj_str_soft(j, value, sizeof value)) sj_skip(j);
+        else if (value[0] && !full) {
+            size_t len = strlen(out);
+            if (len + !!len + strlen(value) >= cap) full = 1;
+            else {
+                if (len) out[len++] = ',';
+                strcpy(out + len, value);
+            }
+        }
+        if (r < 0 || (r = sj_arr_next(j, &first)) < 0) break;
+    }
+    if (full) out[0] = 0;
+}
+
+static inline void xray_security(struct sj *j, struct vless_node *n) {
+    int reality = !strcmp(n->security, "reality");
+    const char *public_key = NULL;
+    int f2 = 1;
+    char k2[64];
+    while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
+        sj_ws(j);
+        if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
+        else if (!strcmp(k2, "fingerprint")) {
+            char fp[48];
+            if (!sj_str_soft(j, fp, sizeof fp)) sl_set_fp(n, fp);
+            else sj_skip(j);
+        }
+        else if (reality && !strcmp(k2, "password")) sj_str(j, n->pbk, sizeof n->pbk);
+        else if (reality && !strcmp(k2, "publicKey")) { public_key = j->p; sj_skip(j); }
+        else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
+        else if (reality && (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv"))) {
+            char *pv = malloc(4096);
+            if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
+            else { n->pqv = SL_FULL; sj_skip(j); }
+        }
+        else if (reality) sj_skip(j);
+        else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
+        else if (ci_eq(k2, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
+        else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
+            char pv[1100] = "";
+            sj_str(j, pv, sizeof pv);
+            sl_add_pins(n, pv, 0);
+        }
+        else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
+            char vv[300] = "";
+            sj_str(j, vv, sizeof vv);
+            sl_set_vcn(n, vv);
+        }
+        else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
+        else if (!strcmp(k2, "echConfigList")) {
+            char ev[1400] = "";
+            sj_str(j, ev, sizeof ev);
+            sl_set_ech(n, ev);
+        }
+        else sj_skip(j);
+    }
+    /* У REALITY непустой password заменяет publicKey независимо от порядка ключей. */
+    if (public_key && !n->pbk[0]) {
+        const char *end = j->p;
+        j->p = public_key;
+        sj_str(j, n->pbk, sizeof n->pbk);
+        j->p = end;
+    }
+}
+
+static inline const char *xray_xhttp(struct sj *j, struct vless_node *n, const char *settings) {
+    int first = 1;
+    char k[64];
+    const char *extra = NULL;
+    j->p = settings;
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        if (!strcmp(k, "path")) sj_str(j, n->path, sizeof n->path);
+        else if (!strcmp(k, "mode")) sj_str(j, n->mode, sizeof n->mode);
+        else if (!strcmp(k, "host")) sj_str(j, n->http_host, sizeof n->http_host);
+        else {
+            sj_ws(j);
+            if (!strcmp(k, "extra") && *j->p == '{') extra = j->p;
+            sj_skip(j);
+        }
+    }
+    /* В Xray extra заменяет настройки, кроме host, path и mode. */
+    return extra ? extra : settings;
+}
 #endif

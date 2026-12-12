@@ -238,6 +238,61 @@ static void sub_input_errors(void) {
 int main(void) {
     sub_input_errors();
     {
+        const char *prefix = "vless://u@up.example:443?type=xhttp&mode=packet-up&extra=";
+        const char *settings = "{\"xmux\":{\"maxConcurrency\":\"2-4\",\"cMaxReuseTimes\":7,"
+            "\"hMaxRequestTimes\":\"20-40\",\"hMaxReusableSecs\":60,\"hKeepAlivePeriod\":-1},"
+            "\"scMinPostsIntervalMs\":\"17-31\",\"downloadSettings\":{\"address\":\"down.example\","
+            "\"port\":8443,\"network\":\"splithttp\",\"security\":\"tls\",\"tlsSettings\":{"
+            "\"serverName\":\"cdn.example\",\"alpn\":[\"h2\"]},\"xhttpSettings\":{\"path\":\"/down\","
+            "\"host\":\"front.example\",\"xmux\":{\"maxConnections\":2}}}}";
+        char url[2048];
+        struct vless_node n;
+        snprintf(url, sizeof url, "%s%s", prefix, settings);
+        check_n("XHTTP: раздельная загрузка в ссылке", 0, vless_parse_url(url, &n));
+        const struct xh_config *x = n.xh;
+        check_n("xmux: границы и сроки", 1, x && x->concurrency.from == 2 && x->concurrency.to == 4 &&
+                x->reuse.to == 7 && x->requests.from == 20 && x->requests.to == 40 &&
+                x->seconds.to == 60 && x->keepalive == -1);
+        check_n("XHTTP: интервал", 1, x && x->interval.from == 17 && x->interval.to == 31);
+        const struct tr_node *d = x ? x->download : NULL;
+        check_n("XHTTP: отдельные адрес, транспорт, защита и лимит", 1,
+                d && !strcmp(d->host, "down.example") && d->port == 8443 && !strcmp(d->path, "/down") &&
+                !strcmp(d->http_host, "front.example") && !strcmp(d->sni, "cdn.example") &&
+                !strcmp(d->alpn, "h2") && d->xh && d->xh->connections.from == 2);
+        snprintf(url, sizeof url, "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"id\":\"u\","
+                 "\"address\":\"h\",\"port\":443},\"streamSettings\":{\"network\":\"xhttp\","
+                 "\"xhttpSettings\":{\"extra\":%s}}}]}", settings);
+        check_n("XHTTP: те же настройки в JSON хранятся один раз", 1,
+                vless_parse_sub(url, &n, 1, NULL) == 1 && x && x == n.xh);
+        const char *bad[] = {
+            "\"xmux\":{\"maxConcurrency\":3,\"maxConnections\":2}",
+            "\"xmux\":{\"hMaxRequestTimes\":4294967297}",
+            "\"xmux\":{\"maxConnections\":\"1x\"}",
+            "\"scMinPostsIntervalMs\":\"9-2\"",
+            "\"downloadSettings\":{\"address\":\"d\",\"port\":443,\"network\":\"ws\"}",
+            "\"downloadSettings\":{\"address\":\"d\",\"port\":443,\"network\":\"xhttp\",\"security\":\"tls\","
+            "\"tlsSettings\":{\"allowInsecure\":true}}",
+            "\"downloadSettings\":{\"address\":\"d\",\"port\":443,\"network\":\"xhttp\",\"xhttpSettings\":{"
+            "\"downloadSettings\":{}}}",
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            snprintf(url, sizeof url, "%s{%s}", prefix, bad[i]);
+            check_n("XHTTP: ошибочные настройки не включают умолчания", 1, vless_parse_url(url, &n));
+        }
+        snprintf(url, sizeof url, "%s{\"xmux\":{}}", prefix);
+        check_n("xmux: пустой блок получает умолчания Xray", 1, !vless_parse_url(url, &n) &&
+                n.xh && n.xh->connections.from == 3 && n.xh->requests.to == 900 &&
+                n.xh->seconds.from == 1800 && n.xh->interval.from == 30);
+        snprintf(url, sizeof url, "%s{\"xmux\":{\"hKeepAlivePeriod\":1},\"scMinPostsIntervalMs\":0}", prefix);
+        check_n("XHTTP: нулевой интервал даёт 30 мс", 1, !vless_parse_url(url, &n) &&
+                n.xh && n.xh->interval.from == 30 && n.xh->keepalive == 1 && !n.xh->requests.to);
+        check_n("Clash: интервал и число связей", 1, vless_parse_sub(
+                "proxies: [{type: vless, server: h, port: 443, uuid: u, network: xhttp,"
+                " xhttp-opts: {sc-min-posts-interval-ms: 15, xmux: {max-connections: 2}}}]",
+                &n, 1, NULL) && n.xh && n.xh->interval.to == 15 && n.xh->connections.to == 2);
+    }
+
+    {
         unsigned char uuid[16] = {0}, ip[4] = {127,0,0,1}, buf[64];
         const char *flow = "xtls-rprx-vision";
         int bad = 0;

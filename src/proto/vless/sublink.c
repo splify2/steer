@@ -254,7 +254,7 @@ void sl_post_range(struct vless_node *n, const char *v) {
 
 /* Настройки xhttp, меняющие запросы на проводе в форму, которой клиент не делает (имена Xray
  * 26.3): идентификатор сессии или seq не в пути, данные выгрузки в заголовках или куках,
- * tokenish-набивка, обфусцированная набивка, отдельный сервер скачивания. Узел с одной из них не
+ * tokenish-набивка, обфусцированная набивка. Узел с одной из них не
  * откроется, потому что сервер ждёт другого запроса, так что отсев сразу, с названной причиной,
  * ничего не теряет.
  *
@@ -263,7 +263,6 @@ void sl_post_range(struct vless_node *n, const char *v) {
  * поддержанные нестандартные сочетания проверяет xh_packet_settings. */
 int sl_xh_setting_bad(const char *key, const char *val) {
     if (!val || !val[0] || !strcmp(val, "null")) return 0;
-    if (!strcmp(key, "downloadSettings")) return 1;
     if (!strcmp(key, "sessionPlacement") || !strcmp(key, "sessionIDPlacement") ||
         !strcmp(key, "seqPlacement"))
         return strcmp(val, "path") != 0;
@@ -277,13 +276,13 @@ int sl_xh_setting_bad(const char *key, const char *val) {
 /* Сохраняем позиции только известных ключей верхнего уровня. В неизвестном
  * объекте, например настройках панели, могут встретиться те же имена. */
 static const char *const xh_names[] = {
-    "downloadSettings", "sessionPlacement", "sessionIDPlacement", "seqPlacement",
+    "sessionPlacement", "sessionIDPlacement", "seqPlacement",
     "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
     "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
     "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader"
 };
 #define XH_KEYS (sizeof xh_names / sizeof *xh_names)
-struct xh_opts { const char *at[XH_KEYS], *headers; };
+struct xh_opts { const char *at[XH_KEYS], *headers, *mux, *interval, *download; };
 
 static void xh_collect(struct xh_opts *opts, const char *raw) {
     struct sj j = { .p = raw };
@@ -291,6 +290,9 @@ static void xh_collect(struct xh_opts *opts, const char *raw) {
     char k[48];
     while (sj_obj_key(&j, &first, k, sizeof k) == 0) {
         if (!strcasecmp(k, "headers")) opts->headers = j.p;
+        else if (!strcasecmp(k, "xmux")) opts->mux = j.p;
+        else if (!strcasecmp(k, "downloadSettings")) opts->download = j.p;
+        else if (!strcasecmp(k, "scMinPostsIntervalMs")) opts->interval = j.p;
         for (size_t i = 0; i < XH_KEYS; i++) {
             if (!strcasecmp(k, xh_names[i])) {
                 opts->at[i] = j.p;
@@ -320,7 +322,7 @@ static int xh_value(const struct xh_opts *opts, const char *key, char *out, size
 }
 
 static int xh_extra_bad(const struct xh_opts *json) {
-    static const char *const keys[] = { "downloadSettings", "sessionPlacement", "sessionIDPlacement",
+    static const char *const keys[] = { "sessionPlacement", "sessionIDPlacement",
                                         "seqPlacement", "uplinkDataPlacement", "xPaddingMethod",
                                         "xPaddingObfsMode", "uplinkHTTPMethod" };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
@@ -378,8 +380,6 @@ static int xh_padding_settings(struct vless_node *n, const struct xh_opts *json,
 static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
     if (!xh_is_value(json, "xPaddingObfsMode", "true")) return -1;
     char v[32];
-    if (xh_value(json, "downloadSettings", v, sizeof v) < 0 || (v[0] && strcmp(v, "null")))
-        return -1;
     struct sl_xh_headers h;
     if (xh_value(json, "xPaddingMethod", v, sizeof v) < 0) return -1;
     if (!strcmp(v, "tokenish")) h.pad_method = 't';
@@ -421,9 +421,158 @@ static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) 
     return len < 0 || (size_t)len >= sizeof(n->headers) ? -1 : 0;
 }
 
-void sl_parse_extra(struct vless_node *n, const char *extra) {
+/* Сначала проверяем цифру, затем умножаем. На 32-битных машинах
+ * промежуточный результат для 2147483648 уже не помещается в int. */
+static int xh_limit(const char *p, struct xh_range *out, int keep) {
+    char text[32];
+    if (*p == '"') {
+        struct sj j = {.p = p};
+        if (sj_str(&j, text, sizeof text) || j.cut) return -1;
+        p = text;
+    } else {
+        size_t n = strcspn(p, ",} \t\r\n");
+        if (n >= sizeof text) return -1;
+        sl_set_field(text, sizeof text, p, n);
+        p = text;
+    }
+    int negative = keep && *p == '-';
+    if (negative) p++;
+    for (int i = 0; i < 2; i++) {
+        if (*p < '0' || *p > '9') return -1;
+        uint32_t v = 0;
+        do {
+            unsigned d = (unsigned)(*p++ - '0');
+            if (v > (INT32_MAX - d) / 10u) return -1;
+            v = v * 10u + d;
+        } while (*p >= '0' && *p <= '9');
+        if (!i) out->from = v;
+        out->to = v;
+        if (keep || *p != '-' || i) break;
+        p++;
+    }
+    if (*p || out->from > out->to) return -1;
+    return negative && out->to ? 1 : 0;
+}
+
+static int xh_limits(struct xh_config *x, const char *raw) {
+    struct sj j = {.p = raw};
+    int first = 1, rc;
+    char k[48];
+    while ((rc = sj_obj_key(&j, &first, k, sizeof k)) == 0) {
+        struct xh_range *r = NULL;
+        if (!strcasecmp(k, "maxConcurrency")) r = &x->concurrency;
+        else if (!strcasecmp(k, "maxConnections")) r = &x->connections;
+        else if (!strcasecmp(k, "cMaxReuseTimes")) r = &x->reuse;
+        else if (!strcasecmp(k, "hMaxRequestTimes")) r = &x->requests;
+        else if (!strcasecmp(k, "hMaxReusableSecs")) r = &x->seconds;
+        else if (!strcasecmp(k, "hKeepAlivePeriod")) {
+            struct xh_range tmp;
+            int sign = xh_limit(j.p, &tmp, 1);
+            if (sign < 0) return -1;
+            x->keepalive = sign ? -1 : (int32_t)tmp.to;
+        }
+        if (r && xh_limit(j.p, r, 0)) return -1;
+        sj_skip(&j);
+    }
+    if (rc != 1 || (x->concurrency.to && x->connections.to)) return -1;
+    if (!x->concurrency.to && !x->connections.to && !x->reuse.to &&
+        !x->requests.to && !x->seconds.to && !x->keepalive) {
+        x->connections = (struct xh_range){3, 3};
+        x->requests = (struct xh_range){600, 900};
+        x->seconds = (struct xh_range){1800, 3000};
+    }
+    return 0;
+}
+
+static void xh_parse(struct vless_node *n, const char *extra, int nested);
+
+/* У скачивания своя защита и свои HTTP-настройки. Секции могут
+ * предшествовать security. Отсутствие защиты означает none. */
+static const struct tr_node *xh_download(const char *raw) {
+    struct vless_node d = {0};
+    struct sj j = {.p = raw};
+    const char *tls = NULL, *reality = NULL, *settings = NULL, *split = NULL, *method = NULL;
+    int first = 1, rc;
+    char key[48];
+    while ((rc = sj_obj_key(&j, &first, key, sizeof key)) == 0) {
+        if (!strcasecmp(key, "address")) {
+            if (sj_str(&j, d.host, sizeof d.host)) return NULL;
+        } else if (!strcasecmp(key, "port")) {
+            struct xh_range port;
+            if (xh_limit(j.p, &port, 1) || !port.to || port.to > 65535) return NULL;
+            d.port = (uint16_t)port.to;
+            sj_skip(&j);
+        } else if (!strcasecmp(key, "network")) {
+            if (sj_str(&j, d.type, sizeof d.type)) return NULL;
+        } else if (!strcasecmp(key, "security")) {
+            if (sj_str(&j, d.security, sizeof d.security)) return NULL;
+        } else {
+            if (!strcasecmp(key, "method")) method = j.p;
+            if (!strcasecmp(key, "tlsSettings")) tls = j.p;
+            if (!strcasecmp(key, "realitySettings")) reality = j.p;
+            if (!strcasecmp(key, "xhttpSettings")) settings = j.p;
+            if (!strcasecmp(key, "splithttpSettings")) split = j.p;
+            sj_skip(&j);
+        }
+    }
+    if (rc != 1 || !d.port) return NULL;
+    if (method) {
+        j.p = method;
+        if (sj_str(&j, d.type, sizeof d.type)) return NULL;
+    }
+    sl_normalize_type(&d);
+    sl_lower(d.security);
+    if (strcmp(d.type, "xhttp")) return NULL;
+    const char *sec = !strcmp(d.security, "tls") ? tls : !strcmp(d.security, "reality") ? reality : NULL;
+    if (sec) {
+        j.p = sec;
+        if (*sec != '{') return NULL;
+        xray_security(&j, &d);
+    }
+    if (!settings) settings = split;
+    if (settings) {
+        if (*settings != '{') return NULL;
+        xh_parse(&d, xray_xhttp(&j, &d, settings), 1);
+    }
+    if (j.cut || d.skip_reason[0] || sl_link_usable_pre(&d) || sl_link_usable_post(&d)) return NULL;
+    /* Узлы копируются по значению. В общей таблице не должно остаться
+     * ни одного указателя на временные поля d или исходный JSON. */
+    struct tr_node t;
+    memset(&t, 0, sizeof t);
+    sl_tr_node(&d, &t);
+    const char **fields[] = {&t.host, &t.type, &t.security, &t.sni, &t.fp, &t.pbk, &t.sid,
+                             &t.path, &t.service, &t.mode, &t.http_host, &t.headers};
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+        const char *s = *fields[i];
+        *fields[i] = sl_intern(s, strlen(s));
+        if (*fields[i] == SL_FULL) return NULL;
+    }
+    const char *saved = sl_intern((const char *)&t, sizeof t);
+    return saved == SL_FULL ? NULL : (const void *)saved;
+}
+
+static int xh_configure(struct vless_node *n, const struct xh_opts *opts, int nested) {
+    struct xh_config x;
+    memset(&x, 0, sizeof x);
+    if (xh_limits(&x, opts->mux ? opts->mux : "{}"))
+        sl_mark_cut(n, "xhttp: неверные пределы xmux", 1);
+    else if (opts->interval && xh_limit(opts->interval, &x.interval, 0))
+        sl_mark_cut(n, "xhttp: неверный scMinPostsIntervalMs", 1);
+    else if (opts->download && (nested || !(x.download = xh_download(opts->download))))
+        n->xh_extra = 1;
+    if (n->trunc_what) return -1;
+    if (!x.interval.to) x.interval = (struct xh_range){30, 30};
+    const char *saved = sl_intern((const char *)&x, sizeof x);
+    if (saved == SL_FULL) { sl_mark_cut(n, "нет памяти под настройки xhttp", 1); return -1; }
+    n->xh = (const void *)saved;
+    return 0;
+}
+
+static void xh_parse(struct vless_node *n, const char *extra, int nested) {
+
     struct xh_opts opts = {0};
     xh_collect(&opts, extra);
+    if ((opts.mux || opts.interval || opts.download) && xh_configure(n, &opts, nested)) return;
     if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
     if (xh_is_value(&opts, "noGRPCHeader", "true") && sl_xh_layout_of(n->headers) == SL_XH_DEFAULT) {
         size_t used = strlen(n->headers);
@@ -448,6 +597,10 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
 }
 
 
+void sl_parse_extra(struct vless_node *n, const char *extra) {
+    xh_parse(n, extra, 0);
+}
+
 /* ---- длинные значения узла: encryption и pqv ---------------------------------------------------
  *
  * Значения длинные (ключ ML-DSA-65 в base64url — 2603 знака, реле VLESS encryption с ключом ML-KEM-768 —
@@ -461,7 +614,10 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
  * непригодными («таблица полна»): подписка на 300 узлов с разными ключами теряла последние, и каждое
  * обновление с новыми ключами постепенно выбирало таблицу насовсем (I-526). Теперь таблица — открытая
  * хеш-таблица, растёт по надобности; рост ограничен памятью, а не константой. */
-static struct { const char **t; size_t cap, n; } g_intern;
+/* У двоичных настроек есть нулевые байты. Длину храним явно, память
+ * malloc сохраняет выравнивание и для структур с указателями. */
+struct intern_entry { const char *data; size_t len; };
+static struct { struct intern_entry *t; size_t cap, n; } g_intern;
 static volatile int g_intern_lock;
 /* Метки непригодных значений: разбор не удался, причина уже названа в node_usable. SL_FULL остаётся
  * ответом при нехватке памяти (таблицы больше нет). */
@@ -477,13 +633,13 @@ static size_t intern_hash(const char *v, size_t n) {
 /* Таблица удваивается, пока занято больше половины; строки переезжают указателями, не копиями. */
 static int intern_grow(void) {
     size_t nc = g_intern.cap ? g_intern.cap * 2 : 256;
-    const char **nt = calloc(nc, sizeof *nt);
+    struct intern_entry *nt = calloc(nc, sizeof *nt);
     if (!nt) return -1;
     for (size_t i = 0; i < g_intern.cap; i++) {
-        const char *s = g_intern.t[i];
-        if (!s) continue;
-        size_t k = intern_hash(s, strlen(s)) & (nc - 1);
-        while (nt[k]) k = (k + 1) & (nc - 1);
+        struct intern_entry s = g_intern.t[i];
+        if (!s.data) continue;
+        size_t k = intern_hash(s.data, s.len) & (nc - 1);
+        while (nt[k].data) k = (k + 1) & (nc - 1);
         nt[k] = s;
     }
     free(g_intern.t);
@@ -498,13 +654,13 @@ const char *sl_intern(const char *v, size_t n) {
     if ((g_intern.n + 1) * 2 > g_intern.cap && intern_grow() != 0 && !g_intern.cap) goto out;
     size_t k = intern_hash(v, n) & (g_intern.cap - 1);
     for (;;) {
-        const char *s = g_intern.t[k];
+        const char *s = g_intern.t[k].data;
         if (!s) {
             char *c = (g_intern.n + 1) * 2 <= g_intern.cap + g_intern.cap / 2 ? malloc(n + 1) : NULL;
-            if (c) { memcpy(c, v, n); c[n] = '\0'; g_intern.t[k] = c; g_intern.n++; r = c; }
+            if (c) { memcpy(c, v, n); c[n] = '\0'; g_intern.t[k] = (struct intern_entry){c, n}; g_intern.n++; r = c; }
             break;
         }
-        if (strlen(s) == n && !memcmp(s, v, n)) { r = s; break; }
+        if (g_intern.t[k].len == n && !memcmp(s, v, n)) { r = s; break; }
         k = (k + 1) & (g_intern.cap - 1);
     }
 out:
@@ -970,6 +1126,8 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
  * причин у VLESS от этого не меняется. Поля, которых в ссылке не было, к этому моменту уже
  * заполнены умолчаниями: делает это первая строка. */
 int sl_link_usable_pre(struct vless_node *n) {
+    if (n->xh && n->xh->download && !strcmp(n->mode, "stream-one"))
+        sl_mark_cut(n, "downloadSettings несовместим с stream-one", 1);
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
 
     /* Значение не влезло в поле узла: обрезанное — уже другое (ключ, путь, имя сервера), и узел с ним

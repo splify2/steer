@@ -17,6 +17,7 @@
 #include <strings.h>
 #include "vless.h"
 #include "sublink.h"
+#include "subjson.h"
 /* Ради vless_uuid_form: пригодность идентификатора — такая же часть пригодности узла, как
  * транспорт и security, а правило, по которому он превращается в 16 байт, живёт в одном
  * месте — в vless_proto.c. Библиотек это не тянет. */
@@ -31,15 +32,6 @@
 
 /* Метка негодного encryption: разбор не удался, причина названа в node_usable. */
 static const char SUB_BAD_ENC[] = "!encryption";
-
-/* В старых конфигах Xray закрепляли всю цепочку. Подмена проверкой
- * отдельного сертификата (pcs) меняла бы требование подписки. */
-#define CHAIN_PIN "pinnedPeerCertificateChainSha256"
-static void reject_chain_pin(struct vless_node *n) {
-    static const char why[] = CHAIN_PIN ": хеш цепочки не поддержан";
-    _Static_assert(sizeof why <= sizeof n->skip_reason, "причина отказа обрезана");
-    memcpy(n->skip_reason, why, sizeof why);
-}
 
 /* encryption узла. Пусто и «none» — шифрования нет. Остальное обязано разобраться по правилу Xray
  * (vencp.h): иначе узел помечается меткой и отбраковывается в node_usable. Значение приходит уже
@@ -198,7 +190,6 @@ static void add_node(const struct vless_node *node, int rc, struct vless_node *o
  * криптобиблиотеки, — это его главное свойство: чужой текст из интернета проверяется без сети и без
  * docker.
  */
-#include "subjson.h"
 
 /* Настройки ws или httpupgrade из конфига — до того, как станет известно, какой из двух у узла.
  * Конфиг вправе нести оба объекта (и ещё xhttpSettings) сразу, а решает network — который может
@@ -210,16 +201,6 @@ struct upg_cfg {
     char headers[sizeof(((struct vless_node *)0)->headers)];
     uint8_t bad;
 };
-
-static int ci_eq(const char *a, const char *b) {
-    for (; *a && *b; a++, b++) {
-        char x = *a, y = *b;
-        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-        if (x != y) return 0;
-    }
-    return *a == *b;
-}
 
 /* headers конфига Xray (map[string]string) — в строки «Имя: значение\n».
  *
@@ -291,82 +272,6 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
     }
 }
 
-static int sj_bool(struct sj *j);
-
-/* Панели передают ALPN и массивом, и строкой с запятыми. Длинный
- * неизвестный список оставляем отпечатку, целиком пропустив его в JSON. */
-static void json_alpn(struct sj *j, char *out, size_t cap) {
-    int first = 1;
-    int r = sj_arr_next(j, &first);
-    out[0] = 0;
-    int full = 0;
-    while (r != 1) {
-        char value[64];
-        if (sj_str_soft(j, value, sizeof value)) sj_skip(j);
-        else if (value[0] && !full) {
-            size_t len = strlen(out);
-            if (len + !!len + strlen(value) >= cap) full = 1;
-            else {
-                if (len) out[len++] = ',';
-                strcpy(out + len, value);
-            }
-        }
-        if (r < 0 || (r = sj_arr_next(j, &first)) < 0) break;
-    }
-    if (full) out[0] = 0;
-}
-
-static void xray_security(struct sj *j, struct vless_node *n) {
-    int reality = !strcmp(n->security, "reality");
-    const char *public_key = NULL;
-    int f2 = 1;
-    char k2[64];
-    while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
-        sj_ws(j);
-        if (!strcmp(k2, "serverName")) sj_str(j, n->sni, sizeof(n->sni));
-        else if (!strcmp(k2, "fingerprint")) {
-            char fp[48];
-            if (!sj_str_soft(j, fp, sizeof fp)) sl_set_fp(n, fp);
-            else sj_skip(j);
-        }
-        else if (reality && !strcmp(k2, "password")) sj_str(j, n->pbk, sizeof n->pbk);
-        else if (reality && !strcmp(k2, "publicKey")) { public_key = j->p; sj_skip(j); }
-        else if (reality && !strcmp(k2, "shortId")) sj_str(j, n->sid, sizeof(n->sid));
-        else if (reality && (!strcmp(k2, "mldsa65Verify") || !strcmp(k2, "pqv"))) {
-            char *pv = malloc(4096);
-            if (pv) { pv[0] = '\0'; sj_str(j, pv, 4096); sl_set_pqv(n, pv); free(pv); }
-            else { n->pqv = SL_FULL; sj_skip(j); }
-        }
-        else if (reality) sj_skip(j);
-        else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
-        else if (ci_eq(k2, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
-        else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
-            char pv[1100] = "";
-            sj_str(j, pv, sizeof pv);
-            sl_add_pins(n, pv, 0);
-        }
-        else if (!strcmp(k2, "verifyPeerCertByName") || !strcmp(k2, "vcn")) {
-            char vv[300] = "";
-            sj_str(j, vv, sizeof vv);
-            sl_set_vcn(n, vv);
-        }
-        else if (!strcmp(k2, "allowInsecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
-        else if (!strcmp(k2, "echConfigList")) {
-            char ev[1400] = "";
-            sj_str(j, ev, sizeof ev);
-            sl_set_ech(n, ev);
-        }
-        else sj_skip(j);
-    }
-    /* У REALITY непустой password заменяет publicKey независимо от порядка ключей. */
-    if (public_key && !n->pbk[0]) {
-        const char *end = j->p;
-        j->p = public_key;
-        sj_str(j, n->pbk, sizeof n->pbk);
-        j->p = end;
-    }
-}
-
 /* Сначала запоминаем начало секций. Выбор транспорта и защиты может идти
  * последним. Из невыбранных секций нельзя брать даже ошибку обрезки. */
 static void xray_stream(struct sj *j, struct vless_node *n) {
@@ -435,20 +340,7 @@ static void xray_stream(struct sj *j, struct vless_node *n) {
         }
     } else if (!strcmp(n->type, "xhttp") && (section[XHTTP] || section[SPLIT])) {
         const char *settings = section[XHTTP] ? section[XHTTP] : section[SPLIT];
-        const char *extra = NULL;
-        j->p = settings;
-        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
-            if (!strcmp(k, "path")) sj_str(j, n->path, sizeof n->path);
-            else if (!strcmp(k, "mode")) sj_str(j, n->mode, sizeof n->mode);
-            else if (!strcmp(k, "host")) sj_str(j, n->http_host, sizeof n->http_host);
-            else {
-                sj_ws(j);
-                if (!strcmp(k, "extra") && *j->p == '{') extra = j->p;
-                sj_skip(j);
-            }
-        }
-        /* В Xray extra заменяет настройки, кроме host, path и mode. */
-        sl_parse_extra(n, extra ? extra : settings);
+        sl_parse_extra(n, xray_xhttp(j, n, settings));
     } else if ((!strcmp(n->type, "ws") && section[WS]) ||
                (!strcmp(n->type, "httpupgrade") && section[HU])) {
         struct upg_cfg u = {0};
@@ -562,14 +454,6 @@ static int hdr_append(char *dst, size_t cap, const char *k, const char *v) {
 }
 
 static uint16_t port_of_num(long v) { return (v > 0 && v < 65536) ? (uint16_t)v : 0; }
-
-static int sj_bool(struct sj *j) {
-    sj_ws(j);
-    if (!strncmp(j->p, "true", 4)) { j->p += 4; return 1; }
-    if (!strncmp(j->p, "false", 5)) { j->p += 5; return 0; }
-    sj_skip(j);
-    return 0;
-}
 
 /* Десятичное число из строки без переполнения: atol на длинной строке не определён, а strtol
  * насыщается молча. -1 — не влезло в long (вызывающие так же понимают «не число»: порт и размер
@@ -1203,6 +1087,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
 static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
     static const struct { const char *yaml, *json; } keys[] = {
         {"no-grpc-header", "noGRPCHeader"},
+        {"sc-min-posts-interval-ms", "scMinPostsIntervalMs"},
         {"x-padding-obfs-mode", "xPaddingObfsMode"}, {"x-padding-method", "xPaddingMethod"},
         {"x-padding-placement", "xPaddingPlacement"}, {"x-padding-key", "xPaddingKey"},
         {"x-padding-header", "xPaddingHeader"}, {"seq-placement", "seqPlacement"}, {"seq-key", "seqKey"},
@@ -1233,6 +1118,25 @@ static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
         if (k < 0 || (size_t)k + 2 > sizeof extra - off) { n->xh_extra = 1; return; }
         off += k;
     }
+    static const char *const mux[][2] = {
+        {"max-concurrency", "maxConcurrency"}, {"max-connections", "maxConnections"},
+        {"c-max-reuse-times", "cMaxReuseTimes"}, {"h-max-request-times", "hMaxRequestTimes"},
+        {"h-max-reusable-secs", "hMaxReusableSecs"}, {"h-keep-alive-period", "hKeepAlivePeriod"}
+    };
+    int opened = 0;
+    for (size_t i = 0; i < sizeof mux / sizeof *mux; i++) {
+        char key[64];
+        snprintf(key, sizeof key, "xhttp-opts.xmux.%s", mux[i][0]);
+        v = yf_get(f, key);
+        if (!v) continue;
+        if (strspn(v, "0123456789-") != strlen(v)) { n->xh_extra = 1; return; }
+        int k = snprintf(extra + off, sizeof extra - off, "%s%s\"%s\":\"%s\"",
+                         off > 1 ? "," : "", opened ? "" : "\"xmux\":{", mux[i][1], v);
+        if (k < 0 || (size_t)k + 3 > sizeof extra - off) { n->xh_extra = 1; return; }
+        off += k;
+        opened = 1;
+    }
+    if (opened) extra[off++] = '}';
     if (off > 1) { strcpy(extra + off, "}"); sl_parse_extra(n, extra); }
     const char prefix[] = "xhttp-opts.headers.";
     for (size_t i = 0; i < f->n; i++) {
