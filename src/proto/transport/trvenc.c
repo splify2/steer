@@ -381,6 +381,11 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
     unsigned pgaps[VENC_MAX_PAD];
     size_t pad_n = 0;
     if (!zrtt) pad_n = make_padding(&c, plens, pgaps, &nl, &ng);
+    /* Длина зашифрованной набивки (включая тег) занимает два байта. */
+    if (pad_n && (pad_n < 34 || pad_n - 18 > UINT16_MAX)) {
+        rc = fail(TR_EVENC, "набивка не помещается в поле длины");
+        goto out;
+    }
     size_t hello_n = head_n + (zrtt ? 18 + 32 : pfs_n + pad_n);
     hello = calloc(1, hello_n + 1);
     if (!hello) { rc = TR_EIO; goto out; }
@@ -424,9 +429,9 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
         memcpy(e->united + 64, nfs, 32);
         unsigned char *p = hello + head_n;
         p[0] = 0; p[1] = 32;
-        va_seal(&nfs_a, NULL, NULL, 0, p, 2, p + 2);
+        if (va_seal(&nfs_a, NULL, NULL, 0, p, 2, p + 2) != 0) { rc = TR_EIO; goto out; }
         memcpy(p + 18, t_tk, 16);
-        va_seal(&nfs_a, NULL, NULL, 0, p + 18, 16, p + 34);
+        if (va_seal(&nfs_a, NULL, NULL, 0, p + 18, 16, p + 34) != 0) { rc = TR_EIO; goto out; }
         e->prewrite_n = head_n + 18 + 32;
         e->prewrite = malloc(e->prewrite_n);
         if (!e->prewrite) { rc = TR_EIO; goto out; }
@@ -448,20 +453,20 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
     /* Полное рукопожатие. */
     unsigned char *pfs = hello + head_n;
     pfs[0] = (unsigned char)((pfs_n - 18) >> 8); pfs[1] = (unsigned char)(pfs_n - 18);
-    va_seal(&nfs_a, NULL, NULL, 0, pfs, 2, pfs + 2);
+    if (va_seal(&nfs_a, NULL, NULL, 0, pfs, 2, pfs + 2) != 0) { rc = TR_EIO; goto out; }
     unsigned char seed[SC_MLKEM768_SEED];
     if (xc_random(seed, sizeof seed) != 0 || xc_x25519_keypair(xpriv, xpub) != 0) { rc = TR_EIO; goto out; }
     unsigned char pfs_pub[1184 + 32];
     if (sc_mlkem768_keygen(pfs_pub, mlk_dk, seed) != 0) { rc = TR_EIO; goto out; }
     memcpy(pfs_pub + 1184, xpub, 32);
     memcpy(pfs + 18, pfs_pub, sizeof pfs_pub);
-    va_seal(&nfs_a, NULL, NULL, 0, pfs + 18, sizeof pfs_pub, pfs + 18 + sizeof pfs_pub);
+    if (va_seal(&nfs_a, NULL, NULL, 0, pfs + 18, sizeof pfs_pub, pfs + 18 + sizeof pfs_pub) != 0) { rc = TR_EIO; goto out; }
 
     unsigned char *pad = hello + head_n + pfs_n;
     if (pad_n) {
         pad[0] = (unsigned char)((pad_n - 18) >> 8); pad[1] = (unsigned char)(pad_n - 18);
-        va_seal(&nfs_a, NULL, NULL, 0, pad, 2, pad + 2);
-        va_seal(&nfs_a, NULL, NULL, 0, pad + 18, pad_n - 34, pad + pad_n - 16);
+        if (va_seal(&nfs_a, NULL, NULL, 0, pad, 2, pad + 2) != 0) { rc = TR_EIO; goto out; }
+        if (va_seal(&nfs_a, NULL, NULL, 0, pad + 18, pad_n - 34, pad + pad_n - 16) != 0) { rc = TR_EIO; goto out; }
     }
 
     /* Отправка кусками с паузами — переменный рисунок трафика, пока VLESS не взял управление. */

@@ -1073,6 +1073,42 @@ static void heap_check_selftest(void) {
 #endif
 }
 
+/* В момент отказа шифрования ни один кусок рукопожатия не должен уйти узлу. */
+static _Thread_local int fail_seal;
+static int hello_writes;
+int __real_sc_aead_seal(struct sc_aead *, const unsigned char[12], const void *, size_t,
+                        unsigned char *, size_t, unsigned char[16]);
+int __wrap_sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *aad,
+                        size_t aad_n, unsigned char *buf, size_t n, unsigned char tag[16]) {
+    if (fail_seal && !--fail_seal) return -1;
+    return __real_sc_aead_seal(k, nonce, aad, aad_n, buf, n, tag);
+}
+static int hello_write(struct transport *t, const unsigned char *data, size_t n) {
+    (void)t; (void)data; (void)n;
+    hello_writes++;
+    return TR_EIO;
+}
+static void venc_failure(void) {
+    static const struct transport_ops sink = { .write = hello_write };
+    struct transport t = { .fr = &sink };
+#define ENC(pad) "mlkem768x25519plus.native.1rtt." pad ".xNlHRs0RY8mJhMhOVWRxg8ykpZmqHrjKQqm3-1lQF3E"
+    struct tr_node node = { .encryption = ENC("100-64-64") };
+    for (int i = 1; i <= 4; i++) {
+        hello_writes = 0;
+        fail_seal = i;
+        check("рукопожатие: ошибка шифрования", TR_EIO, tr_venc_open(&t, &node, 1));
+        check("шифрование вызвано", 0, fail_seal);
+        check("после ошибки шифрования ничего не записано", 0, hello_writes);
+    }
+    hello_writes = 0;
+    node.encryption = ENC("100-40000-40000.100-0-0.100-40000-40000");
+    check("длина набивки больше двух байт", TR_EVENC, tr_venc_open(&t, &node, 1));
+    node.encryption = ENC("100-64-64x");
+    check("мусор после числа в набивке", TR_EVENC, tr_venc_open(&t, &node, 1));
+    check("при неверной набивке ничего не записано", 0, hello_writes);
+#undef ENC
+}
+
 int main(void) {
     /* Серверная половина пишет в сокет, который клиент уже закрыл, — на отказе проверки он
      * закрывается, не дочитав. Без этого стенд умирал бы от SIGPIPE вместо того, чтобы
@@ -1080,6 +1116,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     heap_check_selftest();
+    venc_failure();
 
     struct vless_node node;
     node_reality(&node, "tcp");
