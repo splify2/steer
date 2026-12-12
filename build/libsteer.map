@@ -256,6 +256,7 @@ LIBSTEER_1 {
     tls13_handshake_auth;
     tls13_has_record;
     tls13_read;
+    tls13_read_ref;
     tls13_verify_reason;
     tls13_write;
     tls_cert_roots;

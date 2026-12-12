@@ -1109,6 +1109,12 @@ fi
 # Экспорт libsteer — version-script (не «всё видимое»): список порождён из кода, сверяет его
 # build/libs-exports.sh check (в tests/libs-test.sh), а здесь сторожится форма и то, что сборка его
 # читает. То же для libsteer-wolfssl.
+# В статических стендах эти ссылки разрешаются без карты. С разделяемыми
+# библиотеками их требуют urltls.c в steerd и sub.c в плагине VLESS.
+check "libsteer: ожидание данных TLS в steerd" "1" \
+    "$(grep -c '^    tls13_read_ref;$' build/libsteer.map)"
+check "net1: общий признак нехватки памяти при разборе подписки" "1" \
+    "$(grep -c '^    s2p_SL_FULL;$' build/net1/libs2p-net.map)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \
