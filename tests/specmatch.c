@@ -1235,6 +1235,24 @@ int main(void) {
             unlink(path);
         }
 
+        if (d) {
+            /* Различается только хвост имени за прежними 255 байтами пути. */
+            char longdir[249];
+            snprintf(longdir, sizeof(longdir), "%s/", d);
+            size_t off = strlen(longdir);
+            memset(longdir + off, 'x', sizeof(longdir) - off - 1);
+            longdir[sizeof(longdir) - 1] = 0;
+            steer_set_state_dir(longdir);
+            probe_report("vl1", PROBE_RUNNING, 1, 5);
+            probe_report("vl2", PROBE_RUNNING, 2, 5);
+            check("длинный путь: свои данные у первого выхода", 1, probe_read("vl1").node);
+            probe_clear("vl1");
+            check("длинный путь: не стёрт соседний выход", 2, probe_read("vl2").node);
+            probe_clear("vl2");
+            steer_set_state_dir(d);
+            rmdir(longdir);
+        }
+
         /* Узел потерян живым клиентом (слежка под демоном) — только из окружения детей демона:
          * время и причина доезжают, причина — с пробелами, «:» и «%» (кодируются) и кириллицей
          * (идёт как есть). Соседняя запись без причины читается по-прежнему. */
