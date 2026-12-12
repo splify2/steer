@@ -142,7 +142,17 @@ static void run(enum scenario scenario) {
     kick(); at('A'); answer(1); at('I'); expect_events("");
 }
 
+void hy2_test_underlay(int silence);
+static int probe_idle;
+uint32_t pk_sock_mark(const struct pk_out *o) { (void)o; return 0; }
+void hy2c_set_mark(uint32_t mark, int required) { (void)mark; (void)required; }
+void hy2c_set_idle(int silence) { probe_idle = silence; }
+
 int main(void) {
+    hy2_test_underlay(12);
+    assert(probe_idle == 12);
+    hy2_test_underlay(-1);
+    assert(probe_idle == -1);
     for (enum scenario s = COLD_PROBE; s <= NO_WATCHER; s++) {
         pid_t pid = fork();
         assert(pid >= 0);
