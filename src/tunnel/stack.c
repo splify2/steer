@@ -2716,6 +2716,16 @@ static void defrag_say(const char *why) {
 
 static void frag_free(int i) { free(g_frag[i]); g_frag[i] = NULL; }
 
+/* Даже если новых фрагментов нет, отдаём память незаконченных сборок по таймеру. */
+static void frag_expire(void) {
+    for (int i = 0; i < DEFRAG_SLOTS; i++)
+        if (g_frag[i] && g_now_ns - g_frag[i]->at > DEFRAG_TTL_NS) {
+            frag_free(i);
+            g_dfs.expired++;
+            defrag_say("срок сборки 30 с вышел");
+        }
+}
+
 /* Собрать датаграмму из фрагментов. Возвращает длину готового пакета в out (то есть
  * собранная датаграмма выглядит как обычный нефрагментированный пакет и разбирается тем же
  * ip_parse), 0 — ждём следующий фрагмент, и 0 же при отказе: для UDP это одно и то же —
@@ -2755,13 +2765,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
         memcpy(dst, pkt + 16, 4);
     }
 
-    /* Просроченные сборки — прочь. Каждый приём: слотов шестнадцать, обход дешёвый. */
-    for (int i = 0; i < DEFRAG_SLOTS; i++)
-        if (g_frag[i] && g_now_ns - g_frag[i]->at > DEFRAG_TTL_NS) {
-            frag_free(i);
-            g_dfs.expired++;
-            defrag_say("срок сборки 30 с вышел");
-        }
+    frag_expire();
 
     int si = -1;
     for (int i = 0; i < DEFRAG_SLOTS; i++)
@@ -3447,6 +3451,10 @@ static void nodes_sweep(unsigned *seen, uint64_t now) {
 static void sock_read(struct conn *c, const struct tun_dev *tun);
 static inline int sock_want_read(const struct conn *c);
 
+static int waits_for_server(const struct conn *c) {
+    return !c->is_udp && !c->sent_any && !c->early && !c->srv_closed && c->estab_ns;
+}
+
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     conn_flow_init(c);
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
@@ -3459,8 +3467,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     /* Клиент молчит с самого рукопожатия: открыть поток без его данных, чтобы мог заговорить
      * сервер, говорящий первым (dialer.h, send с n == 0). Клиента, который говорил, обслуживает
      * путь ранних данных выше. */
-    if (!c->is_udp && !c->sent_any && !c->early && !c->srv_closed && c->estab_ns &&
-        now - c->estab_ns >= SERVER_FIRST_MS * 1000000ull) {
+    if (waits_for_server(c) && now - c->estab_ns >= SERVER_FIRST_MS * 1000000ull) {
         int sr = upstream_send(c, NULL, 0);
         if (sr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -4209,19 +4216,23 @@ static void *worker_loop(void *arg) {
          * Здесь считается сразу всё, что нужно перед ожиданием: состав набора epoll, число
          * заявок в работе, соединения с уже прочитанными данными и ближайший срок повтора. */
         int pend = 0, forced = 0, rx_any = 0, rx_dirty = 0;
-        /* Таймаут — до ближайшего срока повтора, а не всегда секунда: иначе повтор ждал бы,
-         * пока цикл проснётся сам. При живом трафике это происходит сразу, а при потере
-         * последнего сегмента просыпаться уже нечему — ровно тот случай, для которого
-         * таймер и нужен. */
+        /* Без трафика раз в секунду убираем просроченные соединения и сборки. */
         int wait_ms = 1000;
         for (int li = 0; li < g_live_n; li++) {
             struct conn *c = &g_conns[g_live[li]];
             if (c->pending) {
                 pend++;
-                /* Дайлер с DC_INLOOP ответил, не дожидаясь витка (отказ на месте): будить некому, разбор
-                 * заявки — в этом же ожидании без сна. */
-                if (g_inloop && __atomic_load_n(&c->done, __ATOMIC_RELAXED)) forced++;
+                /* Установщик мог ответить между прошлым обходом заявок и чтением
+                 * eventfd. Его сигнал уже снят, повторного не будет. */
+                if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) forced++;
                 continue;
+            }
+
+            if (waits_for_server(c)) {
+                /* После SEND_AGAIN не крутимся впустую, даём окну открыться. */
+                uint64_t elapsed = (now - c->estab_ns) / 1000000ull;
+                int left = elapsed >= SERVER_FIRST_MS ? 10 : SERVER_FIRST_MS - (int)elapsed;
+                if (wait_ms > left) wait_ms = left;
             }
 
             /* Спрашивать сервер о новых данных, пока клиент не разгрёб прежние, нельзя.
@@ -4590,6 +4601,7 @@ static void *worker_loop(void *arg) {
         if (maintenance) {
             spare_at = now;
             spare_sweep();
+            frag_expire();
         }
         nodes_sweep(&nodes_seen, now);
         for (int li = 0; li < g_live_n; ) {
@@ -4609,6 +4621,7 @@ static void *worker_loop(void *arg) {
         if (g_inloop) g_dl->ops->loop_stop();
         conn_table_free();
     }
+    for (int i = 0; i < DEFRAG_SLOTS; i++) frag_free(i);
     tun_wq_free();
     if (efd >= 0) close(efd);
     g_conn_efd = -1;

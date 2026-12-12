@@ -150,7 +150,11 @@ int run_quiet(const char *const argv[]) {
 static int clock_test_lock(pthread_mutex_t *);
 #define pthread_mutex_lock clock_test_lock
 #include <sys/wait.h>
+#include <sys/epoll.h>
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms);
+#define epoll_wait worker_test_wait
 #include "../src/tunnel/stack.c"
+#undef epoll_wait
 #undef pthread_mutex_lock
 #include "vldial.h"
 #include "vless_proto.h"
@@ -5464,6 +5468,67 @@ static int t_spare_clock(void) {
     return failures != 0;
 }
 
+/* Подменяем только ожидание. EINTR даёт перейти к новому расчёту таймаута, не
+ * отдавая искусственный слот на обработку настоящей сессии. */
+static int wait_step, expired_without_input, first_wait_ms, completed_wait_ms;
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms) {
+    if (!wait_step) return epoll_wait(ep, ev, n, ms);
+    struct conn *c = &g_conns[0];
+    switch (wait_step++) {
+    case 1:
+        g_frag[0] = calloc(1, sizeof *g_frag[0]);
+        if (!g_frag[0]) { errno = ENOMEM; return -1; }
+        g_frag[0]->at = g_now_ns - DEFRAG_TTL_NS - 1;
+        return 0;
+    case 2:
+        expired_without_input = g_frag[0] == NULL;
+        if (conn_slot() != c) { errno = ENOMEM; return -1; }
+        frag_free(0);
+        g_live_n = 1;
+        g_live[0] = 0;
+        c->armed = ARM_IN;
+        c->fd = -1;
+        c->aux = -2;
+        c->estab_ns = now_ns();
+        errno = EINTR;
+        return -1;
+    case 3:
+        first_wait_ms = ms;
+        c->pending = 1;
+        __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+        errno = EINTR;
+        return -1;
+    default:
+        completed_wait_ms = ms;
+        c->pending = 0;
+        g_live_n = 0;
+        errno = EIO;
+        return -1;
+    }
+}
+
+static void t_worker_wait(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки ожидания"); return;
+    }
+    pthread_t tid;
+    struct worker w = { .tun.fd = pair[0] };
+    wait_step = 1;
+    if (pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего для проверки ожидания"); close(pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(wait_step == 5 && first_wait_ms <= SERVER_FIRST_MS,
+              "если первым говорит сервер, epoll не спит дольше срока заголовка");
+        check(wait_step == 5 && completed_wait_ms == 0,
+              "готовая заявка после чтения eventfd не ждёт следующего события");
+        check(expired_without_input, "память просроченной сборки отдана и без следующих фрагментов");
+    }
+    wait_step = 0;
+    close(pair[1]);
+}
+
 static void t_worker_start(void) {
     /* /dev/null нельзя поставить в epoll. На этой ветви родитель ждал вечно. */
     struct worker w = { .tun.fd = open("/dev/null", O_RDONLY | O_CLOEXEC) };
@@ -5530,6 +5595,7 @@ int main(int argc, char **argv) {
     g_spare_want = 0;
     stack_setup(&g_dial);
     g_slots_want = TEST_SLOTS;
+    t_worker_wait();
     t_worker_start();
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
