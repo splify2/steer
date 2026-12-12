@@ -41,6 +41,7 @@
 #include "xsepoch.h"
 #include "xshake.h"
 #include "xsprovider.h"
+#include "xsquic.h"
 #include "xsroute.h"
 #include "xsstream.h"
 #include "tun.h"
@@ -203,6 +204,9 @@ struct spoke {
     int stream, stream_port;
     struct xs_stream *st;
     struct xs_channel channel;
+    uint32_t sock_mark;
+    int mark_required, quic;
+    long long retry_udp;
     /* Ратчет эпох: по одному на направление. Включается только в потоке — почему, сказано в
      * шапке xsepoch.h (в поддельном TCP смещение выбирает отправитель сегмента). */
     struct xs_epoch ep_tx, ep_rx;
@@ -314,6 +318,7 @@ static void state_write(struct spoke *s) {
     if (s->conf->trust.enabled)
         fprintf(f, ",\"protocol\":2,\"service\":\"xtun\",\"hub_role\":%u,\"valid_until\":%llu",
                 s->channel.peer.role, (unsigned long long)s->channel.until);
+    if (s->conf->trust.enabled) fprintf(f, ",\"transport\":\"%s\"", s->quic ? "quic" : "tcp");
     if (last_down) fprintf(f, ",\"last_down\":\"%s\"", last_down);
     fprintf(f, "}");
     fclose(f);
@@ -817,7 +822,27 @@ static int xs_load_out(const struct pk_out *po, const char *path, struct xs_conf
     }
     int rc = xs_conf_load_any(path, XS_ROLE_SPOKE, conf, sec, NULL, 0, NULL, err, errlen);
     free(own);
-    return rc;
+    if (rc) return rc;
+    const char *root = pk_key_str(po, "provider_root"), *cert = pk_key_str(po, "certificate");
+    const char *path_mode = pk_key_str(po, "transport");
+    if (root || cert) {
+        if (!root || !cert || conf->trust.enabled || xs_key_decode(root, conf->trust.root) ||
+            xs_chain_decode(&conf->trust, cert)) {
+            snprintf(err, errlen, "задайте корень и сертификат один раз, вместе");
+            xs_conf_wipe(sec);
+            return -1;
+        }
+        sec->provider = conf->trust.enabled = 1;
+    }
+    if (path_mode) {
+        if (!sec->provider || (strcmp(path_mode,"tcp") && strcmp(path_mode,"quic") && strcmp(path_mode,"auto"))) {
+            snprintf(err, errlen, "для transport требуется профиль провайдера и tcp, quic или auto");
+            xs_conf_wipe(sec);
+            return -1;
+        }
+        strcpy(conf->transport, path_mode);
+    }
+    return 0;
 }
 
 static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int stream, int stream_port) {
@@ -833,6 +858,8 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
     obfs_set_sock_mark(pk_sock_mark(po), po->sock_mark_required);
 
     static struct spoke s;
+    s.sock_mark = pk_sock_mark(po);
+    s.mark_required = po->sock_mark_required;
     s.out_name = po->tun.name;
     /* Ключ командной строки СИЛЬНЕЕ спеки, а не наоборот: спека описывает постоянную
      * настройку выхода, а ключом человек проверяет руками — и «проверил ключом, а работало по
@@ -916,7 +943,15 @@ static int worker_give_up(struct spoke *s) {
 /* Установка: одно устройство, одно правило nft — и N воркеров. Привязку таблицы выхода к
  * устройству делает демон по первому up (xs_emit_up). */
 static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, int managed) {
-    if (s->conf->trust.enabled) s->stream = 1;
+    if (s->conf->trust.enabled) {
+        s->stream = 1;
+#ifndef STEER_NET1_PLUGIN_xsteer
+        if (!strcmp(s->conf->transport, "quic")) {
+            fprintf(stderr, LOG_W "для QUIC требуется плагин xsteer с net1\n");
+            return 2;
+        }
+#endif
+    }
     if (!s->hub_port) {
         /* Режим netifd: подготовка проще, но те же три величины обязаны быть посчитаны. */
         memcpy(s->hub_pub, s->conf->peer[0].pub, 32);
@@ -1224,7 +1259,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * порча; копить дальше значило бы позволить чужому раздуть память. */
     uint8_t acc[2 * XS_ROW];
     size_t an = 0;
-    long long deadline = xs_now_ms() + XSC_STREAM_HS_MS;
+    long long deadline = xs_now_ms() + (s->quic ? 2000 : XSC_STREAM_HS_MS);
     while (!xs_hs_response_complete(acc, an)) {
         const uint8_t *h;
         int pr = stream_need(s, XS_REC_HDR, &h, deadline);
@@ -1371,9 +1406,22 @@ static void *stream_main(struct spoke *s) {
                 }
                 s->st->fd = -1;
             }
-            fprintf(stderr, LOG_I "подключаюсь к %s:%d настоящим TCP (режим потока)\n",
+            fprintf(stderr, LOG_I "подключаюсь к %s:%d в режиме потока\n",
                     s->conf->peer[0].endpoint, stream_port(s));
-            int fd = stream_dial(s);
+            int fd = -1;
+            s->quic = 0;
+#ifdef STEER_NET1_PLUGIN_xsteer
+            if (s->conf->trust.enabled && strcmp(s->conf->transport, "tcp") &&
+                (xs_now_ms() >= s->retry_udp || !strcmp(s->conf->transport, "quic"))) {
+                struct qc_cfg q = { .host = s->conf->peer[0].endpoint, .port = (uint16_t)stream_port(s),
+                    .sni = s->conf->sni, .insecure = 1, .brutal_bps = s->conf->brutal_bps,
+                    .sock_mark = s->sock_mark, .mark_required = s->mark_required };
+                fd = xs_quic_connect(&q);
+                s->quic = fd >= 0;
+                s->retry_udp = xs_now_ms() + 60000;
+            }
+#endif
+            if (fd < 0 && strcmp(s->conf->transport, "quic")) fd = stream_dial(s);
             if (fd < 0) {
                 stream_down(s);
                 if (!s->conn_id) state_write(s);
@@ -1383,6 +1431,7 @@ static void *stream_main(struct spoke *s) {
             xs_stream_init(s->st, fd);
             if (stream_handshake(s, dev) != 0) {
                 stream_down(s);
+                if (s->quic && strcmp(s->conf->transport, "quic")) continue;
                 if (!s->conn_id) state_write(s);
                 if (worker_give_up(s)) return (void *)1;
                 continue;

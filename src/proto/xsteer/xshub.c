@@ -56,6 +56,7 @@
 #include "xsconf.h"
 #include "xslink.h"
 #include "xshake.h"
+#include "xschannel.h"
 #include "xsroute.h"
 #include "tun.h"
 #include "reality.h"
@@ -1911,6 +1912,176 @@ static void *worker_loop(void *arg) {
     return NULL;
 }
 
+/* Поток провайдера. Дорогой обмен ключами вынесен из цикла TUN, а
+ * установленными сессиями владеет только этот цикл. */
+#define V2_SLOTS (XS_PEERS_MAX * XS_CONNS_MAX)
+struct v2_peer {
+    struct xs_session s;
+    long long seen;
+};
+struct v2_table {
+    struct v2_peer *slot[V2_SLOTS];
+    struct tun_dev *tun;
+    struct xs_route_cache cache;
+    struct v2_peer *from;
+};
+static int v2_ready[2];
+static _Atomic int v2_pending;
+
+static void v2_close(struct v2_peer *p) {
+    close(p->s.stream.fd);
+    xs_session_stop(&p->s);
+    free(p);
+}
+
+static void *v2_accept(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct v2_peer *p = calloc(1, sizeof(*p));
+    if (p && !xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, XS_TUN, 0)) {
+        if (send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
+    } else {
+        close(fd);
+        free(p);
+    }
+    v2_pending--;
+    return NULL;
+}
+
+static void v2_frame(void *ctx, const uint8_t *frame, size_t n) {
+    struct v2_table *t = ctx;
+    struct xs_session *src = t->from ? &t->from->s : NULL;
+    if (src && n && frame[0] == XS_CTL_PROBE) {
+        int size = xs_probe_size(frame, n);
+        uint8_t b[8];
+        if (size > 0) {
+            size_t k = xs_pack_build(b, sizeof(b), size);
+            if (k) xs_session_send(src, 1, 0, b, k);
+        }
+        return;
+    }
+    if (xs_frame_kind(frame, n) != XS_IPV4 || n > XS_MTU_DEF ||
+        (frame[0] & 15) < 5 || 4u * (frame[0] & 15) > n ||
+        ((size_t)frame[2] << 8 | frame[3]) != n) return;
+    uint32_t sip, dip;
+    memcpy(&sip, frame + 12, 4);
+    memcpy(&dip, frame + 16, 4);
+    if (src && !xs_src_ok(&g_conf.peer[src->peer], ntohl(sip))) return;
+    int to = xs_route(&g_router, ntohl(dip), &t->cache);
+    if (to < 0 || (src && to == src->peer)) {
+        if (src) tun_write_ctl(t->tun, frame, n);
+        return;
+    }
+    unsigned first = xs_flow_hash(frame, n) % XS_CONNS_MAX;
+    for (unsigned j = 0; j < XS_CONNS_MAX; j++) {
+        struct v2_peer *peer = t->slot[to * XS_CONNS_MAX + (first+j) % XS_CONNS_MAX];
+        if (!peer) continue;
+        uint8_t packet[XS_MTU_DEF];
+        memcpy(packet, frame, n);
+        if (src && xs_ttl_dec(packet, n)) return;
+        xs_mss_clamp(packet, n, src ? hub_min_mtu(src->mtu, peer->s.mtu) : peer->s.mtu);
+        if (!xs_stream_busy(&peer->s.stream) && xs_session_send(&peer->s, 1, 0, packet, n))
+            peer->s.stream.dead = 1;
+        return;
+    }
+}
+
+static int v2_read(struct v2_table *t, struct v2_peer *p) {
+    if (xs_stream_flush(&p->s.stream) < 0) return -1;
+    t->from = p;
+    for (int j = 0; j < 64; j++) {
+        uint8_t op, *body;
+        uint32_t id;
+        size_t n;
+        int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
+        if (rc <= 0) return rc;
+        if (op != 1 || id) return -1;
+        p->seen = xs_now_ms();
+        if (n && body[0] == XS_CTL_BATCH) {
+            if (xs_batch_iter(body, n, v2_frame, t)) return -1;
+        } else v2_frame(t, body, n);
+    }
+    return 1;
+}
+
+static int v2_hub(struct tun_dev *tun) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
+    if (l < 0) return 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_conf.listen_port) };
+    if (bind(l, (void *)&a, sizeof(a)) || listen(l, 128) ||
+        socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, v2_ready)) {
+        perror("xsteer 2");
+        close(l);
+        return 1;
+    }
+    struct v2_table t = { .tun = tun };
+    struct pollfd f[3 + V2_SLOTS] = {
+        { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
+        { .fd = tun->fd, .events = POLLIN }
+    };
+    int again = 0;
+    for (;;) {
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct xs_stream *st = t.slot[i] ? &t.slot[i]->s.stream : NULL;
+            f[i+3].fd = st ? st->fd : -1;
+            f[i+3].events = (short)(POLLIN | (st && xs_stream_busy(st) ? POLLOUT : 0));
+        }
+        int drain = again;
+        if (poll(f, 3 + V2_SLOTS, drain ? 0 : 1000) < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        again = 0;
+        if (f[0].revents & POLLIN) {
+            int fd = accept(l, NULL, NULL);
+            if (fd >= 0) {
+                pthread_t th;
+                v2_pending++;
+                if (v2_pending > 32 || pthread_create(&th, NULL, v2_accept, (void *)(intptr_t)fd)) {
+                    v2_pending--;
+                    close(fd);
+                } else pthread_detach(th);
+            }
+        }
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct v2_peer *p = t.slot[i];
+            if (!p) continue;
+            int rc = (drain || f[i+3].revents) ? v2_read(&t, p) : 0;
+            if (rc < 0 || xs_now_ms() - p->seen >= 180000 ||
+                (uint64_t)time(NULL) >= p->s.channel.until) {
+                v2_close(p);
+                t.slot[i] = NULL;
+            } else if (rc) again = 1;
+        }
+        if (f[1].revents & POLLIN) {
+            struct v2_peer *p;
+            if (recv(v2_ready[0], &p, sizeof(p), 0) == sizeof(p)) {
+                int peer = p->s.peer;
+                if (peer < 0 || p->s.conn_id >= XS_CONNS_MAX || p->s.stamp < g_last_stamp[peer]) {
+                    v2_close(p);
+                } else {
+                    int i = peer * XS_CONNS_MAX + p->s.conn_id;
+                    g_last_stamp[peer] = p->s.stamp;
+                    if (t.slot[i]) v2_close(t.slot[i]);
+                    t.slot[i] = p;
+                    p->seen = xs_now_ms();
+                    again = 1;
+                }
+            }
+        }
+        if (drain || (f[2].revents & POLLIN)) {
+            t.from = NULL;
+            for (int j = 0; j < 64; j++) {
+                uint8_t packet[XS_MTU_DEF];
+                ssize_t n = tun_read_packet(tun, packet, sizeof(packet));
+                if (n <= 0) break;
+                v2_frame(&t, packet, (size_t)n);
+                if (j == 63) again = 1;
+            }
+        }
+    }
+}
+
 int cmd_xsteer_hub(const char *conf_path) {
     char dflt[512];
     const char *path = conf_path ? conf_path : plat_etc_path(dflt, sizeof dflt, "xsteer/hub.conf");
@@ -1972,6 +2143,13 @@ int cmd_xsteer_hub(const char *conf_path) {
      * кругу, просто будут делить её с соседом. */
     struct tun_dev tq[XSH_WORKERS_MAX];
     const char *dev = g_dev;
+    if (g_conf.trust.enabled) {
+        if (!strcmp(g_conf.transport, "quic")) {
+            fprintf(stderr, LOG_W "серверная сборка поддерживает xsteer 2 по TCP\n");
+            return 2;
+        }
+        n = 1;
+    }
     int nq = tun_open(tq, n, dev);
     if (nq < 0) {
         fprintf(stderr, LOG_W "нет /dev/net/tun (на LXC и OpenVZ его часто нет вовсе) — "
@@ -1998,6 +2176,7 @@ int cmd_xsteer_hub(const char *conf_path) {
     }
 
 
+    if (g_conf.trust.enabled) return v2_hub(tq);
     int per = hub_sess_table(n, g_conf.peer_n);
     if (per < 0) {
         fprintf(stderr, LOG_W "нет памяти под таблицу сессий (%zu пиров, %d воркеров)\n",

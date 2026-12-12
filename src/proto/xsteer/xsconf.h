@@ -123,6 +123,8 @@ struct xs_peer {
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_conf {
     struct xs_trust trust;
+    char transport[5];
+    uint32_t brutal_bps;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;
     int      mtu;               /* 0 — вывести из MTU канала через xs_mtu() */
@@ -188,6 +190,7 @@ struct xs_secrets { uint8_t priv[32]; int has_priv; int provider; };
  * строки. Чистая функция: ни файлов, ни времени, ни exit() — поэтому её и проверяет стенд
  * литералами (tests/xsconfmatch.c). Это единственное место, куда в движок попадает текст,
  * написанный человеком руками. */
+int xs_chain_decode(struct xs_trust *t, const char *val);
 int xs_conf_parse(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn);
 

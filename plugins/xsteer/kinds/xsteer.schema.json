@@ -13,6 +13,24 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 65535
+    },
+    "provider_root": {
+      "type": "string",
+      "minLength": 44,
+      "maxLength": 44
+    },
+    "certificate": {
+      "type": "string",
+      "minLength": 256,
+      "maxLength": 768
+    },
+    "transport": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "tcp",
+        "quic"
+      ]
     }
   },
   "additionalProperties": false

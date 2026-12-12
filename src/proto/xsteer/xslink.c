@@ -520,6 +520,10 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
         xs_key_encode(c->trust.root, key);
         o += snprintf(out + o, outn - (size_t)o, "ProviderRoot = %s\n", key);
         if (o < 0 || (size_t)o >= outn) LFAIL("не влез корень");
+        if (*c->transport) o += snprintf(out + o, outn - (size_t)o, "Transport = %s\n", c->transport);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез транспорт");
+        if (c->brutal_bps) o += snprintf(out + o, outn - (size_t)o, "BrutalBPS = %u\n", c->brutal_bps);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез BrutalBPS");
         if (c->trust.chain_n) {
             for (size_t j = 0; j < c->trust.chain_n; j++)
                 snprintf(hex + 2*j, 3, "%02x", c->trust.chain[j]);

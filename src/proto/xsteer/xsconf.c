@@ -130,7 +130,7 @@ static const struct { const char *key; const char *why; } REFUSED[] = {
 /* Известные ключи — для подсказки при опечатке. Тот же приём, что у «возможно, вы имели в
  * виду» в cli.c: опечатка в имени ключа не должна требовать чтения документации. */
 static const char *KNOWN[] = {
-    "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
+    "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
     "Decoy", "DecoyDest", "DecoySNI",
     "PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 };
@@ -235,6 +235,22 @@ static int parse_decoy_name(const char *in, char *out, size_t outn, const char *
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); return -1; } while (0)
 
+int xs_chain_decode(struct xs_trust *t, const char *val) {
+    size_t n = strlen(val);
+    if (!n || t->chain_n || n % (2 * XS_CERT_SIZE) || n > 2 * sizeof(t->chain)) return -1;
+    for (size_t j = 0; j < n; j++) {
+        const char *digits = "0123456789abcdefABCDEF";
+        const char *d = strchr(digits, val[j]);
+        if (!d) return -1;
+        int v = (int)(d - digits);
+        if (v >= 16) v -= 6;
+        if (j % 2) t->chain[j/2] |= (uint8_t)v;
+        else t->chain[j/2] = (uint8_t)(v << 4);
+    }
+    t->chain_n = n/2;
+    return 0;
+}
+
 static int parse_text(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     memset(c, 0, sizeof(*c));
@@ -317,17 +333,17 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                     FAIL("строка %d: неверный Revoked или больше 64 ключей", line_no);
                 t->revoked_n++;
             } else if (ieq(key, "Certificate")) {
-                size_t len_hex = strlen(val);
-                if (t->chain_n || len_hex % (2 * XS_CERT_SIZE) || len_hex > 2 * sizeof(t->chain))
-                    FAIL("строка %d: неверная длина или повтор Certificate", line_no);
-                for (size_t j = 0; j < len_hex; j++) {
-                    const char *digits = "0123456789abcdefABCDEF";
-                    const char *d = strchr(digits, val[j]);
-                    if (!d) FAIL("строка %d: Certificate требует hex", line_no);
-                    int v = (int)(d - digits);
-                    t->chain[j/2] = (uint8_t)(t->chain[j/2] * 16 + (v >= 16 ? v-6 : v));
-                }
-                t->chain_n = len_hex / 2;
+                if (xs_chain_decode(t, val)) FAIL("строка %d: неверный Certificate", line_no);
+            } else if (ieq(key, "Transport")) {
+                if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
+                    FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
+                strcpy(c->transport, val);
+            } else if (ieq(key, "BrutalBPS")) {
+                char *end;
+                unsigned long long rate = strtoull(val, &end, 10);
+                if (*end || rate < 1024 || rate > UINT32_MAX || strspn(val, "0123456789") != strlen(val))
+                    FAIL("строка %d: неверный BrutalBPS", line_no);
+                c->brutal_bps = (uint32_t)rate;
             } else if (ieq(key, "PrivateKey")) {
                 if (xs_key_decode(val, s->priv) != 0)
                     FAIL("строка %d: PrivateKey должен быть 32 байта в base64 "
@@ -567,8 +583,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
      * Роль в файле не написана: её задаёт подкоманда, которая файл читает. Но разбор один
      * — иначе получились бы два представления об одной сущности, ровно то, от чего
      * предупреждает шапка spec.h, — поэтому требования проверяются здесь, по роли. */
-    if (!c->trust.enabled && (c->trust.chain_n || c->trust.revoked_n))
-        FAIL("для Certificate и Revoked нужен ProviderRoot");
+    if (!c->trust.enabled && (c->brutal_bps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
+        FAIL("для параметров xsteer 2 нужен ProviderRoot");
     if (role == XS_ROLE_HUB && c->trust.enabled && !c->trust.chain_n)
         FAIL("хабу провайдера нужен Certificate");
     if (!s->has_priv) FAIL("нет PrivateKey в [Interface]");
@@ -709,5 +725,20 @@ void xs_conf_json(FILE *out, const struct xs_conf *c) {
         }
         fprintf(out, "]}");
     }
-    fprintf(out, "]}");
+    fprintf(out, "]");
+    if (c->trust.enabled) {
+        char fp[12];
+        xs_key_fp(c->trust.root, fp);
+        fprintf(out, ",\"protocol\":2,\"provider\":\"%s\",\"chain\":[", fp);
+        for (size_t j = 0; j < c->trust.chain_n; j += XS_CERT_SIZE) {
+            const uint8_t *b = c->trust.chain + j;
+            unsigned long long end = 0;
+            for (int k = 16; k < 24; k++) end = (end << 8) | b[k];
+            xs_key_fp(b + 32, fp);
+            fprintf(out, "%s{\"key\":\"%s\",\"role\":%u,\"until\":%llu,\"services\":%u}",
+                    j ? "," : "", fp, b[4], end, (b[6] << 8) | b[7]);
+        }
+        fprintf(out, "]");
+    }
+    fprintf(out, "}");
 }
