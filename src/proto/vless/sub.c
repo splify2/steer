@@ -936,22 +936,25 @@ static __thread size_t g_ycut;
 struct yflat {
     char *buf;
     size_t used, cap, n, kvcap;
-    struct yf_kv { size_t k, v; int cut; } *kv;
+    struct yf_kv { size_t k, v, cut; } *kv;
+    int flow_collection;
     int oom;                         /* не хватило памяти на запись: узел с неполным набором ключей */
 };
 
-static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = 0; }
+static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = f->flow_collection = 0; }
 static void yf_free(struct yflat *f) { free(f->buf); free(f->kv); free(f); }
 static const char *yf_k(const struct yflat *f, size_t i) { return f->buf + f->kv[i].k; }
 static const char *yf_v(const struct yflat *f, size_t i) {
-    if (f->kv[i].cut) g_ycut = Y_SCALAR_CAP;
+    if (f->kv[i].cut) g_ycut = f->kv[i].cut;
     return f->buf + f->kv[i].v;
 }
 
 static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val, size_t vn) {
-    if (f->oom) return;
-    int cut = vn == Y_SCALAR_CAP;
-    if (cut) vn = strlen(val);
+    if (f->oom || vn == SIZE_MAX) return;
+    if (!strncmp(path, "flow.", 5)) f->flow_collection = 1;
+    size_t cut = 0;
+    if (vn == Y_SCALAR_CAP) { cut = vn; vn = strlen(val); }
+    else if (memchr(val, 0, vn)) cut = SIZE_MAX;
     if (f->used + pn + vn + 2 > f->cap) {
         size_t nc = f->cap ? f->cap : 4096;
         while (nc < f->used + pn + vn + 2) nc *= 2;
@@ -989,7 +992,8 @@ static const char *yf_geti(const struct yflat *f, const char *path) {
 }
 
 /* Скаляр с p: в кавычках или простой. flow != 0 — простой кончается на , } ]. Возвращает указатель за
- * скаляром; значение — в out (раскавыченное), длина в *on. */
+ * скаляром; значение — в out (раскавыченное), длина в *on. SIZE_MAX означает
+ * ссылку на якорь. Звёздочка внутри кавычек — часть строки. */
 static const char *y_scalar(const char *p, const char *end, int flow, char *out, size_t cap, size_t *on) {
     size_t o = 0;
     int cut = 0;
@@ -1020,6 +1024,7 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
             else cut = 1;
             p++;
         }
+        if (st0 < p && *st0 == '*') { *on = SIZE_MAX; out[0] = 0; return p; }
         while (o && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
     }
     out[o] = 0;
@@ -1036,12 +1041,16 @@ static const char *y_flow_val(struct yflat *f, const char *p, const char *end, c
     char v[Y_SCALAR_CAP];
     size_t vn;
     p = y_scalar(p, end, 1, v, sizeof v, &vn);
-    if (v[0] != '*') yf_add(f, path, pn, v, vn);
+    yf_add(f, path, pn, v, vn);
     return p;
 }
 
 static const char *y_flow(struct yflat *f, const char *p, const char *end, char *path, size_t pn, int depth) {
     if (depth > 6 || p >= end) return end;
+    /* Даже у пустой коллекции ключ задан, но при разворачивании в
+     * отдельные пары от неё не останется ни одной записи. */
+    if (!strcmp(path, "flow")) f->flow_collection = 1;
+    if (ci_eq(path, CHAIN_PIN)) yf_add(f, path, pn, "", 0);
     char open = *p++;
     unsigned idx = 0;
     for (;;) {
@@ -1109,7 +1118,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             y_scalar(s + 1, e, 0, v, sizeof v, &vn);
             char np[200];
             int n2 = snprintf(np, sizeof np, "%s.%u", lastkey, seq++);
-            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np && v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np) yf_add(f, np, (size_t)n2, v, vn);
             p = next;
             continue;
         }
@@ -1137,7 +1146,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(c, e, 0, v, sizeof v, &vn);
-            if (v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            yf_add(f, np, (size_t)n2, v, vn);
         }
         p = next;
     }
@@ -1201,6 +1210,7 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
     if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
+    if (f->flow_collection) strcpy(n->skip_reason, "flow должен быть строкой");
     if (yf_geti(f, CHAIN_PIN) || yf_geti(f, CHAIN_PIN ".0")) reject_chain_pin(n);
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
     if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
@@ -1299,6 +1309,7 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             struct vless_node node;
             if (!clash_node(f, &node)) { if (st) st->foreign++; continue; }
             if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
+            else if (g_ycut == SIZE_MAX) sl_mark_cut(&node, "нулевой байт в значении", 1);
             else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
             add_node(&node, node_usable(&node), out, &n, max, st);
             continue;

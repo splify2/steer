@@ -1796,6 +1796,7 @@ int main(void) {
             "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
             "\"tls\":{\"enabled\":true,\"pinnedPeerCertificateChainSha256\":[\"old\"]}}]}",
             "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: [old]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: []}",
         };
         for (size_t i = 0; i < sizeof chain / sizeof *chain; i++) {
             vless_set_insecure(i & 1);
@@ -2017,6 +2018,22 @@ int main(void) {
                             "\"flow\":false,\"tag\":\"после\"}]}", nodes, 4, &st);
         check_n("flow не строка: отказ с именем, даже когда tag стоит после flow", 1,
                 !n && strstr(st.reasons[0].reason, "flow") && !strcmp(st.reasons[0].example, "после"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: \"xtls-rprx-vision\\u0000old\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: \"u\\x00v\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, x-extra: \"a\\x00b\"}", nodes, 4, &st);
+        check_n("Clash: нулевой байт в поле узла не оставляет рабочий префикс", 1,
+                n == 1 && st.skipped == 2 && strstr(st.reasons[0].reason, "нулевой байт"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: '*old'}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow: \"*old\"\n", nodes, 4, &st);
+        check_n("Clash: звёздочка в кавычках — часть flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow=*old"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: [old]}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow:\n    - old\n", nodes, 4, &st);
+        check_n("Clash: список вместо строки flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow"));
     }
 
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---
