@@ -516,6 +516,10 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
     int o = snprintf(out, outn, "[Interface]\nPrivateKey = %s\nAddress = %s\n", privb, ip);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (c->trust.enabled) {
+        if (c->explicit_legacy) {
+            o+=snprintf(out+o,outn-(size_t)o,"TLSMode = legacy\n");
+            if (o<0 || (size_t)o>=outn) LFAIL("не влез режим TLS");
+        }
         if (c->label[0]) {
             o += snprintf(out+o,outn-(size_t)o,"# XToken %s\n",c->label);
             if (o<0 || (size_t)o>=outn) LFAIL("не влезла метка");

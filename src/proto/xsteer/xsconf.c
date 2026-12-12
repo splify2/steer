@@ -367,7 +367,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         if (in_peer == -2) {                    /* [Interface] */
             struct xs_trust *t = &c->trust;
             if (ieq(key,"TLSMode")) {
-                if (strcmp(val,"legacy")) FAIL("в этой сборке нет внешнего TLS");
+                if (strcmp(val,"legacy") || c->explicit_legacy) FAIL("в этой сборке допустим только один TLSMode = legacy");
+                c->explicit_legacy=1;
             } else if (ieq(key, "ProviderRoot")) {
                 if (t->enabled || xs_key_decode(val, t->root) || !memcmp(t->root, (uint8_t[32]){0}, 32))
                     FAIL("строка %d: ошибочный или повторный ProviderRoot", line_no);

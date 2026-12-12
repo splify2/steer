@@ -128,6 +128,7 @@ struct xs_conf {
     size_t nodes_n;
     struct xs_trust trust;
     char transport[5], service_dir[512];
+    uint8_t explicit_legacy;
     uint32_t brutal_bps, link_kbps;
     int resolver_port;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
