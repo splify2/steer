@@ -811,7 +811,7 @@ $(BUILD)/pxsubmatch: tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/proxy/
 $(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
                     src/proto/proxy/proxy.h src/proto/proxy/pxdial.h src/proto/proxy/pxwire.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c
+	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c -pthread
 
 # Установление сокета до узла (trdial.c) по IPv4 и IPv6: литералы, имя только с AAAA, смешанный набор,
 # кэш победителя с семейством, scope id, UDP (issue #7). Резолвер и connect подменены в самом стенде,

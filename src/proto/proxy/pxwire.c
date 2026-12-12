@@ -3,8 +3,53 @@
  * (BLAKE3), v2ray vmess AEAD (KDF на вложенном HMAC-SHA256). */
 #define _GNU_SOURCE
 #include <string.h>
+#include <pthread.h>
 #include "pxwire.h"
 #include "scrypto.h"
+
+/* SOCKS и Shadowsocks работают в одном цикле. Общие буферы растут по мере
+ * надобности, а при выходе потока освобождаются деструктором ключа pthread.
+ * В обычном пути регистрации и поиска по ключу нет. */
+struct px_buffers {
+    unsigned char *p[2];
+    size_t cap[2];
+};
+static __thread struct px_buffers *buffers;
+static pthread_once_t buf_once = PTHREAD_ONCE_INIT;
+static pthread_key_t buf_key;
+static int buf_err;
+
+static void buf_free(void *arg) {
+    struct px_buffers *b = arg;
+    free(b->p[0]);
+    free(b->p[1]);
+    free(b);
+    buffers = NULL;
+}
+
+static void buf_init(void) {
+    buf_err = pthread_key_create(&buf_key, buf_free);
+}
+
+unsigned char *px_scratch(int slot, size_t n) {
+    if (slot < 0 || slot > 1 || !n) return NULL;
+    if (!buffers) {
+        pthread_once(&buf_once, buf_init);
+        if (buf_err) return NULL;
+        struct px_buffers *b = calloc(1, sizeof *b);
+        if (!b) return NULL;
+        if (pthread_setspecific(buf_key, b)) { free(b); return NULL; }
+        buffers = b;
+    }
+    if (buffers->cap[slot] < n) {
+        size_t nc = n < 2048 ? 2048 : n;
+        unsigned char *np = realloc(buffers->p[slot], nc);
+        if (!np) return NULL;
+        buffers->p[slot] = np;
+        buffers->cap[slot] = nc;
+    }
+    return buffers->p[slot];
+}
 
 size_t px_socks_addr(unsigned char *out, int v6, const unsigned char *dst_net, uint16_t dport_host) {
     size_t al = v6 ? 16 : 4;

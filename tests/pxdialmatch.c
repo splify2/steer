@@ -8,6 +8,7 @@
 #include <time.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -1282,7 +1283,22 @@ static void test_probe(void) {
     g_rx_n = g_rx_off = g_tx_n = 0;
 }
 
+/* Освобождение после pthread_join проверяет также LeakSanitizer. */
+static void *scratch_worker(void *arg) {
+    unsigned char *a = px_scratch(0, 65536), *b = px_scratch(1, 200);
+    if (!a || !b || a == b) return NULL;
+    a[65535] = 17;
+    b[0] = 11;
+    b = px_scratch(1, 8192);
+    return b && b[0] == 11 && px_scratch(0, 64) == a && a[65535] == 17 ? arg : NULL;
+}
+
 int main(void) {
+    pthread_t tid;
+    int sentinel;
+    void *result = NULL;
+    if (pthread_create(&tid, NULL, scratch_worker, &sentinel) || pthread_join(tid, &result)) return 2;
+    check("UDP: буферы рабочего независимы и переиспользуются", 1, result == &sentinel);
     test_probe();
     test_ss_first_tail();
     test_ss_again_nonce();
