@@ -805,3 +805,30 @@ void wb_mq_stop(struct wb_mq *t) {
     memset(t->cfg.priv, 0, sizeof(t->cfg.priv));
     free(t);
 }
+
+#ifdef STEER_WBMQ_TEST
+/* Точки входа автономного стенда с подменённым QUIC и eventfd вместо TUN. */
+int wb_mq_test_frames(const uint8_t *d, size_t n, size_t step, int fin) {
+    struct mq m = {.state = 1};
+    while (n && m.state == 1) {
+        size_t k = n > step ? step : n;
+        mq_on_stream_data(&m, 0, d, k, fin && k == n);
+        d += k;
+        n -= k;
+    }
+    return m.state;
+}
+int wb_mq_test_reply(const uint8_t *ip, size_t n, uint16_t id) {
+    struct probe pr = {.sent_at = mono_ms(), .id = id};
+    probe_ip(&pr, ip, n);
+    return pr.got;
+}
+void wb_mq_test_loop(int tun, int ev, atomic_int **stop, char *why, size_t n) {
+    struct wb_mq t = {.ticket = 1, .ev = ev, .tun = tun, .mu = PTHREAD_MUTEX_INITIALIZER};
+    *stop = &t.stop;
+    mq_thread(&t);
+    *stop = NULL;
+    snprintf(why, n, "%s", t.why);
+    pthread_mutex_destroy(&t.mu);
+}
+#endif
