@@ -295,6 +295,10 @@ static void t_groups(void) {
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg0\"]}},"
         "\"channels\":[]}"));
     check("… прежним текстом", 1, has("указано дважды"));
+    check("запасное устройство пула ведёт в LAN — отказ", -1, load(
+        "{\"schema\":2,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"br-lan\"]}}}"));
+    check("… названы выход и запасное устройство", 1,
+          !strcmp(g_code, "spec.device_is_lan") && has("p ведёт в br-lan"));
 
     check("пул с obfs — отказ", -1, load(
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"],"
