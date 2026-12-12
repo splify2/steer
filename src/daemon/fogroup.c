@@ -539,18 +539,10 @@ void fog_adopt(struct spec *sp, struct fo_store *st) {
             free(sv);
             if (g->sel < 0 && g->pick == PICK_MANUAL) g->sel = g->def >= 0 ? g->def : 0;
         }
-        /* Замеры: запись latency (формат — folat.h). */
+        /* Замеры подхватим после выбора листьев вложенных групп. */
         for (size_t k = 0; k < g->members_n; k++) {
             g->lat_ms[k] = -1;
             g->lat4_ms[k] = g->lat6_ms[k] = -2;
-        }
-        for (size_t k = 0; g->pick == PICK_LATENCY && k < g->members_n; k++) {
-            struct folat_rec rc;
-            if (!folat_rec_get(st, &sp->out[i], spec_out(sp, g->members[k]), NULL, &rc))
-                continue;
-            g->lat_ms[k] = rc.ms;
-            g->lat4_ms[k] = rc.ms4;
-            g->lat6_ms[k] = rc.ms6;
         }
     }
     free(groups);

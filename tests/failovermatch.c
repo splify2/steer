@@ -785,14 +785,14 @@ static void lat_after_apply(void) {
     check("повторный проход без изменений берёт сохранённые замеры", lat_calls, 2);
     check("до apply быстрее второй член", fog_pick_known(&g_spec, &fo_store_files, go, alive, -1), 1);
     strcpy(go->grp.url, "http://localhost/changed");
-    fog_adopt(&g_spec, &fo_store_files);
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
     check("новый URL — status без прежних замеров", go->grp.lat_ms[0] == -1 && go->grp.lat_ms[1] == -1, 1);
     check("новый URL — подхват по порядку", fog_pick_known(&g_spec, &fo_store_files, go, alive, -1), 0);
     lat_calls = 0;
     pin_pass(&ev);
     check("новый URL — свежий замер в первом проходе", lat_calls, 2);
     strcpy(backup->device, "other0");
-    fog_adopt(&g_spec, &fo_store_files);
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
     check("новое устройство — устарел только замер второго члена",
           go->grp.lat_ms[0] == 200 && go->grp.lat_ms[1] == -1, 1);
     check("новое устройство — подхват без старого победителя",
@@ -928,6 +928,25 @@ static void pin_events(void) {
     g_spec.out[0].unavail = NULL;
     lat_after_apply();
     lat_during_apply();
+
+    /* Вложенная группа прежде вела через other0. При apply её лист уже lo,
+     * а запись active обновится только по окончании прохода. */
+    backup->kind = OUT_GROUP;
+    group_cfg_init(&backup->grp);
+    backup->grp.pick = PICK_MANUAL;
+    if (group_members_alloc(&g_spec, &backup->grp, 1)) exit(1);
+    backup->grp.members[0] = 0;
+    backup->grp.members_n = 1;
+    struct err err = {0};
+    if (group_seal(&g_spec, backup, &err) || group_seal(&g_spec, group, &err)) exit(1);
+    strcpy(backup->device, "other0");
+    lat_seed(200, 1);
+    state_write("active", "wg lo 0\nbackup other0 0\n");
+    state_rm("groups");
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
+    check("новый лист вложенной группы — status без прежнего замера",
+          !strcmp(backup->device, "lo") && group->grp.lat_ms[0] == 200 && group->grp.lat_ms[1] == -1, 1);
+    check("новый лист вложенной группы — выбор по свежему замеру", group->grp.cur, 0);
     state_rm("groups"); state_rm("select"); state_rm("latency"); state_rm("active");
     steer_set_keep_dir_of(NULL);
 }

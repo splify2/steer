@@ -1812,7 +1812,7 @@ void outputs_adopt_active(struct spec *sp) {
 }
 
 void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
-    /* Состояние групп из записей (выбранный член, живые, выбор человека, замеры) — первым: у
+    /* Состояние групп из записей (выбранный член, живые, выбор человека) — первым: у
      * группы v2 ниже выбранный член и живые считаются заново и ложатся поверх записи. */
     fog_adopt(sp, st);
     /* В порядке прохода (fog_order): у вложенной группы устройство — лист её выбора, и внешней
@@ -1840,6 +1840,16 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
         size_t mn = out_members_n(sp, o);
 #define M(k) out_member(sp, o, (k))
         struct group_cfg *g = &o->grp;
+        /* Устройство вложенной группы уже выбрано по новой спеке, в active
+         * до следующего прохода ещё может стоять прежнее. Для status сверяем
+         * замер с тем же листом, по которому ниже выбирает fog_pick_known. */
+        for (size_t k = 0; g->pick == PICK_LATENCY && k < mn; k++) {
+            struct folat_rec rc;
+            if (!folat_rec_get(st, o, M(k), M(k)->device, &rc)) continue;
+            g->lat_ms[k] = rc.ms;
+            g->lat4_ms[k] = rc.ms4;
+            g->lat6_ms[k] = rc.ms6;
+        }
         if (group_named(g)) {
             /* Приговор члена — его проход в том же обходе, и член стоит в порядке раньше группы:
              * его failed и device (у вложенной группы — её лист) выше уже подхвачены. Живые —
