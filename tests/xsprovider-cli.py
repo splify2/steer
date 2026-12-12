@@ -84,6 +84,7 @@ PrivateKey = {host}
 Address = 10.77.0.1/24
 ListenPort = {port}
 ProviderRoot = {root}
+TLSMode = legacy
 Certificate = {cert}
 ServiceDir = {path}
 Revoked = {known}
@@ -122,6 +123,7 @@ AllowedIPs = 10.77.0.254/32
 PrivateKey = {priv}
 Address = 10.77.0.2/24
 ProviderRoot = {root}
+TLSMode = legacy
 Transport = {proto}
 Revoked = {known}
 [Peer]

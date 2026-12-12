@@ -11,6 +11,7 @@ struct xp_dial {
 int xp_dial(const struct xp_dial *d, const struct xp_path *p);
 int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
              const struct xp_report *r, struct xp_quality *q);
+int xp_serve_report(struct xs_session *, const struct xs_conf *, const struct xs_secrets *, int, struct xp_report *);
 int xp_serve(struct xs_session *s, const struct xs_conf *c, const struct xs_secrets *sec, int nested);
 struct xp_stats xp_stats(int fd);
 void xp_status(FILE *f, const struct xp_report *r, struct xp_cap remote);

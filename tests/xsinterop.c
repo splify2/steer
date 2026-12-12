@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "xschannel.h"
+#include "xsmesh.h"
 #include "xsquic.h"
 #include "xsservice.h"
 #include "xswire.h"
@@ -26,6 +27,24 @@ int main(int argc, char **argv) {
     char err[256];
     if (xs_conf_load(argv[4], hub ? XS_ROLE_HUB : XS_ROLE_SPOKE, &c, &sec, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err); return 2;
+    }
+    int probe=argc>5 && !strcmp(argv[5],"probe");
+    int relay=argc>5 && !strcmp(argv[5],"relay");
+    int switching=argc>5 && !strcmp(argv[5],"switch");
+    int mesh=argc>5 && !strcmp(argv[5],"mesh");
+    int meter=switching || (argc>5 && !strcmp(argv[5],"meter"));
+    if (probe && !hub) {
+        struct xp_dial dial={.conf=&c,.sec=&sec};
+        struct xp_path path={.addr.s_addr=htonl(INADDR_LOOPBACK),.port=(uint16_t)port,
+                              .transport=!strcmp(argv[2],"quic") ? 2 : 1};
+        memcpy(path.key,c.peer[0].pub,32);
+        struct xp_quality quality={0};
+        struct xp_report report={.rate=8000};
+        REQUIRE(!xp_probe(&dial,&path,0,&report,&quality));
+        REQUIRE(quality.rate && quality.rtt);
+        xs_conf_wipe(&sec);
+        if (path.transport==2) pthread_exit(NULL);
+        return 0;
     }
     if (!strcmp(argv[2], "quic")) {
         uint16_t p;
@@ -59,8 +78,84 @@ int main(int argc, char **argv) {
     int link = sync_list || (argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending")));
     int dns = argc > 5 && !strcmp(argv[5], "dns");
     int live = hub && argc > 5 && !strcmp(argv[5],"live");
-    uint16_t mask = argc == 5 || live ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss || sync_list ? 0 : link ? 1 : 2));
+    uint16_t mask = (probe || relay || mesh) ? XS_LINK : argc == 5 || live || meter ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
+    int mode=meter ? XS_PATH : hub || argc==5 || dns || loss || sync_list ? 0 : link ? 1 : 2;
+    if (xs_session_start(&s,fd,&c,&sec,hub,mask,(uint8_t)mode)) {
+        close(fd);
+        /* Даём насосу QUIC закрыть соединение при отказе в проверке. */
+        if (!strcmp(argv[2],"quic")) usleep(100000);
+        return 1;
+    }
+    if (relay || mesh) {
+        struct xp_report remote={0};
+        int rc=xp_serve_report(&s,&c,&sec,0,&remote);
+        REQUIRE(rc>=0);
+        if (mesh) {
+            char key[XS_KEY_B64+1];
+            xs_key_encode(s.key,key);
+            printf("{\"хаб/%s/1\":{\"rate_kbps\":%u,\"rtt_us\":%u}}\n",key,remote.rate,remote.rtt);
+            goto done;
+        }
+        if (!rc) goto done;
+        xs_session_stop(&s);
+        REQUIRE(!xs_session_start(&s,fd,&c,&sec,1,XS_TUN,0));
+    }
+    if (probe) {
+        REQUIRE(!xp_serve(&s,&c,&sec,0));
+        goto done;
+    }
+    if (meter) {
+        uint8_t bytes[XP_SIZE], what, *body;
+        uint32_t channel;
+        size_t len;
+        struct xp_report report={.cap.cpu=90000,.rate=8000,.kind=XP_SHELF,.confidence=95};
+        if (!hub) {
+            xp_encode(bytes,&report);
+            REQUIRE(!xs_session_send(&s,XP_REPORT,1,bytes,sizeof(bytes)));
+        }
+        for (;;) {
+            int rc=xs_session_recv(&s,&what,&channel,&body,&len);
+            REQUIRE(rc>=0);
+            if (rc) break;
+            struct pollfd f={.fd=fd,.events=POLLIN};
+            REQUIRE(poll(&f,1,5000)>0);
+        }
+        REQUIRE(channel==1 && what==(hub ? XP_REPORT : XP_REPLY) && len>=XP_SIZE && !xp_decode(&report,body,XP_SIZE));
+        if (hub) {
+            struct xp_meter m={0};
+            xp_reply(&s,&c,&m,&report,1);
+            struct pollfd ack={.fd=fd,.events=POLLIN};
+            REQUIRE(poll(&ack,1,4000)>0);
+        } else REQUIRE(report.cap.cpu && report.received);
+        if (switching) {
+            REQUIRE(len>XP_SIZE+6 && !memcmp(body+XP_SIZE,"XSQ2",4));
+            const uint8_t *raw=body+XP_SIZE+6;
+            size_t size=((size_t)raw[-2]<<8)|raw[-1];
+            struct xp_list list;
+            REQUIRE(size<=len-XP_SIZE-6 && !xp_verify(&list,raw,size,&c.trust,(uint64_t)time(NULL)));
+            REQUIRE(list.count==2 && len==XP_SIZE+6+size+list.count*8);
+            struct xp_node *entry=&list.node[1];
+            uint32_t rate,rtt;
+            memcpy(&rate,raw+size+8,4);
+            memcpy(&rtt,raw+size+12,4);
+            REQUIRE(ntohl(rate)>0 && ntohl(rtt)>0 && entry->modes&1);
+            struct xp_path path={.addr=entry->addr,.port=entry->port,.transport=1};
+            memcpy(path.key,entry->key,32);
+            strcpy(path.name,entry->name);
+            struct xp_dial dial={.conf=&c,.sec=&sec};
+            struct xp_quality quality={0};
+            REQUIRE(!xp_probe(&dial,&path,0,&report,&quality) && quality.rate);
+            int next=xp_dial(&dial,&path);
+            REQUIRE(next>=0);
+            struct xs_session alt;
+            REQUIRE(!xs_session_start(&alt,next,&c,&sec,0,XS_TUN,XS_PATH));
+            REQUIRE(!memcmp(alt.key,c.peer[0].pub,32));
+            xs_session_stop(&alt);
+            close(next);
+        }
+
+        goto done;
+    }
     if (loss) {
         struct xs_datagrams d;
         REQUIRE(dg >= 0 && !xs_datagrams_start(&d, &s));
@@ -97,7 +192,7 @@ int main(int argc, char **argv) {
         }
         goto done;
     }
-    if (argc > 5 && !live) {
+    if (argc > 5 && !live && !relay) {
         if (hub) REQUIRE(!xs_service_serve(&s, &c));
         else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==
                      (!strcmp(argv[5], "pending") ? 2 : 0));

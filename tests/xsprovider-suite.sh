@@ -12,3 +12,4 @@ export LD_LIBRARY_PATH="$host:$host/plugins/net1/lib${LD_LIBRARY_PATH:+:$LD_LIBR
 plugin=$host/plugins/xsteer/bin/xsteer
 sh tests/xscheck-secret.sh "$plugin" "$tmp/xsteer-go"
 python3 tests/xsprovider-cli.py "$plugin" "$tmp/xsteer-go"
+python3 tests/xsnames.py "$plugin" "$tmp/xsteer-go"

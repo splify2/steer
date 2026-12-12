@@ -215,6 +215,10 @@ static int admit(const uint8_t *key) {
     return ok;
 }
 int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested) {
+    return xp_serve_report(s,c,sec,nested,NULL);
+}
+int xp_serve_report(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,
+                    int nested,struct xp_report *peer) {
     uint8_t op,*b,me[32],list[XP_MAX];
     size_t n;
     int mesh=s->channel.mode==XS_MESH;
@@ -229,6 +233,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         struct xp_report remote, local={.cap={.cpu=xp_cpu(s->tx.aead),.limit=c->link_kbps}};
         uint8_t msg[XP_SIZE];
         if (xp_decode(&remote,b,n)) return -1;
+        if (peer) *peer=remote;
         xp_encode(msg,&local);
         return send_op(s,XP_REPLY,0,msg,sizeof(msg)) || burst(s,0) || send_op(s,XP_DONE,0,NULL,0) ||
             burst(s,1) || expect(s,4,0,0) ? -1 : 0;
