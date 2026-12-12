@@ -1218,7 +1218,7 @@ perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
 	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
 
 .PHONY: warp-control-test warp-owner-netns-test
-$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbclient.c src/proto/warp/wbclient.h src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 $(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
@@ -1234,6 +1234,14 @@ test: warp-control-test
 warp-owner-netns-test:
 	@set -e; for t in awg masque; do for f in drop direct; do for a in plain offload; do \
 	    sh tests/warp-owner-netns.sh $$t $$f "$(PKG)" $$a; done; done; done
+$(BUILD)/warp-masque-frames: tests/warp-masque-frames.c tests/unit.h src/proto/warp/wbmq.c src/proto/warp/wbmq.h src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_WBMQ_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
+.PHONY: warp-masque-frames-test
+warp-masque-frames-test: $(BUILD)/warp-masque-frames
+	$<
+test: warp-masque-frames-test
+
 .PHONY: warp-masque-peer-test
 warp-masque-peer-test:
 	python3 -B tests/warp-masque-probe.py "$(PKG)"
@@ -1241,7 +1249,7 @@ warp-masque-peer-test:
 .PHONY: warp-registration-test
 $(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read,--wrap=clock_gettime -o $@ $(filter %.c,$^)
 warp-registration-test: $(BUILD)/warpregistration
 	python3 -B tests/warpregistration.py $<
 	python3 -B tests/warp-registration-paths.py $<
@@ -1261,9 +1269,13 @@ test: warp-candidate-test
 $(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbpolicy.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
+$(BUILD)/warp-ping: tests/warp-ping.c src/proto/warp/wbping.c src/proto/warp/wbping.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recv,--wrap=__recv_chk -o $@ $(filter %.c,$^)
 .PHONY: warp-scan-test
-warp-scan-test: $(BUILD)/warpscan
+warp-scan-test: $(BUILD)/warpscan $(BUILD)/warp-ping
 	$<
+	$(BUILD)/warp-ping
 test: warp-scan-test
 
 .PHONY: warp-scan-owner-test
@@ -1285,7 +1297,7 @@ warp-gate-test: $(BUILD)/warpgate
 test: warp-gate-test
 $(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbregnet.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbdns.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=sendto,--wrap=recvfrom,--wrap=fopen -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk,--wrap=fopen -o $@ $(filter %.c,$^)
 .PHONY: warp-route-test
 warp-route-test: $(BUILD)/warp-route
 	$<
@@ -1302,8 +1314,8 @@ warp-transaction-test:
 	sh tests/warp-transaction.sh "$(PKG)"
 
 WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
-WARP_TXN_WRAP := clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
-$(BUILD)/warp-recovery: tests/warp-transaction.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+WARP_TXN_WRAP := pk_status_write clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/plugkit/plugkit.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
 		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread

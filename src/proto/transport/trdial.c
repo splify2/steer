@@ -19,6 +19,10 @@
 #include <arpa/inet.h>
 #include <time.h>
 #include <pthread.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "transport.h"
 #include "sockmark.h"
@@ -191,56 +195,114 @@ static int64_t now_ms(void) {
  * владельца — 570 одинаковых строк за 26 минут, и журнал (128 КБ) держал всего 25 минут, вытесняя
  * всё, по чему потом ищут причину сбоя. Теперь первая ошибка узла (имя и порт) пишется сразу,
  * повторы — раз в DEADLOG_EVERY с числом пропущенных, а первое удачное соединение после них —
- * одной строкой «снова отвечает». Таблица общая на процесс (работники — потоки), под мьютексом:
- * путь редкий, только неудачи и первое соединение после них. Срок — переменная ради стенда. */
+ * одной строкой «снова отвечает». У помощников одного демона счётчик переживает
+ * exec: одна небольшая таблица в каталоге состояния (на OpenWrt — tmpfs). Без супервизора
+ * или при ошибке разделения остаётся таблица процесса. */
 #define DEADLOG_MAX 16
 int64_t g_trdial_deadlog_every_ms = 600000;
+struct deadlog_entry {
+    char host[256];
+    uint16_t port;
+    int64_t said_ms;
+    unsigned quiet;
+};
+struct deadlog {
+    char owner[48];
+    unsigned n;
+    struct deadlog_entry row[DEADLOG_MAX];
+};
 static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { char host[256]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
-static unsigned g_dl_n;
+static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
+static struct deadlog g_local;
+static struct deadlog *g_dl = &g_local;
+static int g_dl_fd = -1;
 
-/* Писать ли эту неудачу: 1 — да, *quiet — сколько повторов промолчали с прошлой строки. */
-static int deadlog_fail(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
-    int say = 0;
-    *quiet = 0;
-    pthread_mutex_lock(&g_dl_mu);
-    unsigned i = 0;
-    while (i < g_dl_n && !(g_dl[i].port == port && !strcmp(g_dl[i].host, host))) i++;
-    if (i == g_dl_n) {
-        if (g_dl_n < DEADLOG_MAX) g_dl_n++;
-        else {                                         /* полна — вытеснить самую давнюю строку */
-            i = 0;
-            for (unsigned k = 1; k < DEADLOG_MAX; k++) if (g_dl[k].said_ms < g_dl[i].said_ms) i = k;
-        }
-        snprintf(g_dl[i].host, sizeof(g_dl[i].host), "%s", host);
-        g_dl[i].port = port;
-        g_dl[i].said_ms = now;
-        g_dl[i].quiet = 0;
-        say = 1;
-    } else if (now - g_dl[i].said_ms >= g_trdial_deadlog_every_ms) {
-        *quiet = g_dl[i].quiet;
-        g_dl[i].quiet = 0;
-        g_dl[i].said_ms = now;
-        say = 1;
-    } else {
-        g_dl[i].quiet++;
+static void deadlog_init(void) {
+    /* supd.c: STEER_SUPD=<pid>:<время старта>:<каталог состояния>. */
+    const char *tag = getenv("STEER_SUPD");
+    const char *sep = tag ? strchr(tag, ':') : NULL;
+    if (!sep || !(sep = strchr(sep + 1, ':')) || !sep[1]) return;
+    size_t len = (size_t)(sep - tag);
+    if (len >= sizeof g_local.owner) return;
+    int dir = open(sep + 1, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return;
+    struct stat st;
+    int fd = -1;
+    if (!fstat(dir, &st) && st.st_uid == geteuid() && !(st.st_mode & 022))
+        fd = openat(dir, ".trdial-deadlog", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    close(dir);
+    if (fd < 0) return;
+    if (flock(fd, LOCK_EX) || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & 077)) goto fail;
+    /* Сначала выделяем место записью: на заполненном tmpfs запись через mmap дала бы SIGBUS. */
+    if (!st.st_size && write(fd, &g_local, sizeof g_local) != sizeof g_local) goto fail;
+    if (st.st_size && st.st_size != sizeof g_local) goto fail;
+    struct deadlog *d = mmap(NULL, sizeof *d, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (d == MAP_FAILED) goto fail;
+    if (memcmp(d->owner, tag, len) || d->owner[len] || d->n > DEADLOG_MAX) {
+        memset(d, 0, sizeof *d);
+        memcpy(d->owner, tag, len);
     }
+    g_dl = d;
+    g_dl_fd = fd;
+    flock(fd, LOCK_UN);
+    return;
+fail:
+    close(fd);
+}
+
+/* Потоки делят один дескриптор, поэтому поверх flock нужен мьютекс.
+ * Успех при пустой таблице обходится без системных вызовов. */
+static int deadlog_update(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
+    int say = 0;
+    if (quiet) *quiet = 0;
+    pthread_once(&g_dl_once, deadlog_init);
+    if (!quiet && !__atomic_load_n(&g_dl->n, __ATOMIC_RELAXED)) return 0;
+    pthread_mutex_lock(&g_dl_mu);
+    if (g_dl_fd >= 0 && flock(g_dl_fd, LOCK_EX)) {
+        pthread_mutex_unlock(&g_dl_mu);
+        return quiet != NULL;
+    }
+    unsigned n = __atomic_load_n(&g_dl->n, __ATOMIC_RELAXED);
+    struct deadlog_entry *row = g_dl->row;
+    unsigned i = 0;
+    while (i < n && (row[i].port != port || strncmp(row[i].host, host, sizeof row[i].host))) i++;
+    if (!quiet) {
+        if (i < n) {
+            row[i] = row[--n];
+            __atomic_store_n(&g_dl->n, n, __ATOMIC_RELAXED);
+            say = 1;
+        }
+    } else if (i == n) {
+        if (n == DEADLOG_MAX) {
+            i = 0;
+            for (unsigned k = 1; k < n; k++) if (row[k].said_ms < row[i].said_ms) i = k;
+        }
+        snprintf(row[i].host, sizeof row[i].host, "%s", host);
+        row[i].port = port;
+        row[i].said_ms = now;
+        row[i].quiet = 0;
+        if (i == n) __atomic_store_n(&g_dl->n, n + 1, __ATOMIC_RELAXED);
+        say = 1;
+    } else if (row[i].said_ms < 0 || now - row[i].said_ms >= g_trdial_deadlog_every_ms) {
+        *quiet = row[i].quiet;
+        row[i].quiet = 0;
+        row[i].said_ms = now;
+        say = 1;
+    } else if (row[i].quiet < UINT_MAX) {
+        row[i].quiet++;
+    }
+    if (g_dl_fd >= 0) flock(g_dl_fd, LOCK_UN);
     pthread_mutex_unlock(&g_dl_mu);
     return say;
 }
 
-/* Соединились: был ли узел в списке молчащих (тогда — строка «снова отвечает»). */
+static int deadlog_fail(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
+    return deadlog_update(host, port, now, quiet);
+}
+
 static int deadlog_ok(const char *host, uint16_t port) {
-    int was = 0;
-    pthread_mutex_lock(&g_dl_mu);
-    for (unsigned i = 0; i < g_dl_n; i++)
-        if (g_dl[i].port == port && !strcmp(g_dl[i].host, host)) {
-            g_dl[i] = g_dl[--g_dl_n];
-            was = 1;
-            break;
-        }
-    pthread_mutex_unlock(&g_dl_mu);
-    return was;
+    return deadlog_update(host, port, 0, NULL);
 }
 
 /* Готовит установленный сокет к работе остального кода: снимает O_NONBLOCK (чтение и

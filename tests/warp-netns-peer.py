@@ -94,15 +94,17 @@ class Geo(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         cc = "DE" if wan else Path("country-" + ip).read_text().strip()
+        # Фильтр смотрит на колонию. Одной смены loc для отказа недостаточно.
+        colo, city = {"DE": ("FRA", "Frankfurt"), "RU": ("DME", "Moscow")}[cc]
         if self.path == "/cdn-cgi/trace":
-            body = ("colo=FRA\nloc=" + cc + "\nwarp=" + ("off" if wan else "on") + "\n").encode()
+            body = (f"colo={colo}\nloc=" + cc + "\nwarp=" + ("off" if wan else "on") + "\n").encode()
         elif self.path in (
             "/dns-query?name=speed.cloudflare.com&type=A",
             "/dns-query?name=api.cloudflareclient.com&type=A",
         ):
             body = b'{"Status":0,"Answer":[{"type":1,"data":"1.1.1.1"}]}'
         elif not wan and self.path == "/meta":
-            body = json.dumps({"colo": {"iata": "FRA", "cca2": "DE", "city": "Frankfurt"}}).encode()
+            body = json.dumps({"colo": {"iata": colo, "cca2": cc, "city": city}}).encode()
         else:
             self.send_error(404)
             return

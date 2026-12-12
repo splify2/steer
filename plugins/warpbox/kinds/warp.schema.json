@@ -146,11 +146,9 @@
         },
         "delay_s": {
           "type": "integer",
-          "enum": [
-            1800,
-            3600,
-            10800
-          ]
+          "minimum": 1,
+          "maximum": 10800,
+          "description": "Пауза до ремонта и между попытками в секундах. Для AWG по умолчанию 300."
         },
         "max_attempts": {
           "type": "integer",

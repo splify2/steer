@@ -4,6 +4,7 @@
  * форма чужая и меняется без спроса, поэтому нужен поиск: пройти к значению по пути, пропуская всё
  * остальное (js_skip). Поверх тех же js_*, своего разбора не заводим. */
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,7 @@ static int get_str(const char *p, char *out, size_t n) {
     size_t o = 0;
     while (*p && *p != '"') {
         unsigned c = (unsigned char)*p++;
+        if (c < 0x20) return -1;
         if (c == '\\') {
             switch (*p++) {
             case 'n': c = '\n'; break;
@@ -74,7 +76,7 @@ static int get_str(const char *p, char *out, size_t n) {
             case '/': c = '/'; break;
             case 'u': {
                 unsigned v = 0;
-                if (hex4(p, &v) != 0) return -1;
+                if (hex4(p, &v) != 0 || !v) return -1;
                 p += 4;
                 /* Суррогатная пара \uD83D\uDE00 — один знак за пределами BMP (эмодзи в имени
                  * устройства, в названии точки). Кодировать половины порознь значило писать CESU-8,
@@ -142,7 +144,7 @@ static int arr_idx(struct js *j, unsigned long idx, struct err *e) {
     }
 }
 
-int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
+static int get_value(const char *doc, const char *path, char *out, size_t n, int string_only) {
     if (!doc || !n) return -1;
     struct js j = { doc };
     struct err e;
@@ -158,13 +160,25 @@ int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
         if (*s == '.') s++;
     }
     js_ws(&j);
-    if (*j.p == '"') return get_str(j.p, out, n);
-    if (*j.p == '{' || *j.p == '[' || !*j.p) return -1;
+    if (*j.p == '"') {
+        if (!get_str(j.p, out, n)) return 0;
+        out[0] = 0; /* необязательное поле не должно оставить обрывок адреса или города */
+        return -1;
+    }
+    if (string_only || *j.p == '{' || *j.p == '[' || !*j.p) return -1;
     size_t vl = strcspn(j.p, ",}] \t\r\n");
     if (!vl || vl >= n) return -1;
     memcpy(out, j.p, vl);
     out[vl] = '\0';
     return 0;
+}
+
+int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
+    return get_value(doc, path, out, n, 0);
+}
+
+int wb_json_string(const char *doc, const char *path, char *out, size_t n) {
+    return get_value(doc, path, out, n, 1);
 }
 
 /* Разобрать ответ целиком: статус, заголовки, тело (Content-Length, chunked или до закрытия). Тело
@@ -173,57 +187,74 @@ int wb_json_get(const char *doc, const char *path, char *out, size_t n) {
  * ответа, и усечённое тело принималось за целое (I-543). Без Content-Length и chunked концом тела
  * служит закрытие соединения — вызывающий обязан отличить его от обрыва сам. */
 int wb_http_split(char *buf, size_t n, int *status, size_t *body_off, size_t *body_n) {
-    if (n < 12 || strncmp(buf, "HTTP/1.", 7) || buf[8] != ' ') return -1;
-    *status = atoi(buf + 9);
-    char *end = memmem(buf, n, "\r\n\r\n", 4);
-    if (!end) return -1;
-    size_t hoff = (size_t)(end - buf) + 4;
-    int chunked = 0;
-    long clen = -1;
-    for (char *l = memchr(buf, '\n', hoff); l && l < end; l = memchr(l + 1, '\n', (size_t)(end - l))) {
-        const char *h = l + 1;
-        if (!strncasecmp(h, "Transfer-Encoding:", 18) && strstr(h, "chunked") && strstr(h, "chunked") < end)
+    if (n < 12 || memcmp(buf, "HTTP/1.", 7) || (buf[7] != '0' && buf[7] != '1') || buf[8] != ' ') return -1;
+    *status = 0;
+    for (int i = 9; i < 12; i++) {
+        if (buf[i] < '0' || buf[i] > '9') return -1;
+        *status = *status * 10 + buf[i] - '0';
+    }
+    const char *end = memmem(buf, n, "\r\n\r\n", 4);
+    if (!end || (buf[12] != '\r' && buf[12] != ' ')) return -1;
+    size_t hoff = (size_t)(end - buf) + 4, clen = 0;
+    int chunked = 0, have_len = 0;
+    /* Ответ ограничен n байтами и не обязан оканчиваться нулём. */
+    const char *line = memmem(buf, hoff, "\r\n", 2);
+    while (line < end) {
+        const char *h = line + 2;
+        line = memmem(h, (size_t)(end + 2 - h), "\r\n", 2);
+        if (!line) return -1;
+        const char *last = line;
+        while (last > h && (last[-1] == ' ' || last[-1] == '\t')) last--;
+        if (last - h >= 18 && !strncasecmp(h, "Transfer-Encoding:", 18)) {
+            h += 18;
+            while (h < last && (*h == ' ' || *h == '\t')) h++;
+            if (last - h != 7 || strncasecmp(h, "chunked", 7)) return -1;
             chunked = 1;
-        if (!strncasecmp(h, "Content-Length:", 15)) clen = atol(h + 15);
+        } else if (last - h >= 15 && !strncasecmp(h, "Content-Length:", 15)) {
+            h += 15;
+            while (h < last && (*h == ' ' || *h == '\t')) h++;
+            if (h == last) return -1;
+            size_t len = 0;
+            for (; h < last; h++) {
+                unsigned d = (unsigned)(*h - '0');
+                if (d > 9 || len > (SIZE_MAX - d) / 10) return -1;
+                len = len * 10 + d;
+            }
+            if (have_len && len != clen) return -1;
+            clen = len;
+            have_len = 1;
+        }
     }
     *body_off = hoff;
     if (!chunked) {
-        size_t have = n - hoff;
-        if (clen >= 0 && (size_t)clen > have) return -2;
-        *body_n = clen >= 0 ? (size_t)clen : have;
+        if (clen > n - hoff) return -2;
+        *body_n = have_len ? clen : n - hoff;
         return 0;
     }
-    /* chunked: <hex>\r\n<data>\r\n ... 0\r\n\r\n — данные сдвигаются к началу тела. */
     size_t r = hoff, w = hoff;
-    int term = 0;                        /* пришёл завершающий кусок «0» */
     for (;;) {
-        if (r >= n) break;
-        char *nl = memchr(buf + r, '\n', n - r);
-        if (!nl) break;
-        /* Размер — шестнадцатеричные цифры без знака (до «;расширения» или CRLF). strtoul принимал «-1» и
-         * ULONG_MAX, а сумма r + len переполнялась и пропускала memmove с размером 2^64-1. Число сверх
-         * длины буфера — заведомо не кусок этого ответа, разбор на этом кончается. */
+        const char *nl = memmem(buf + r, n - r, "\r\n", 2);
+        if (!nl) return -2;
         size_t len = 0;
-        int nd = 0, bad = 0;
-        for (const char *p = buf + r; p < nl; p++) {
-            int dv = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10
-                   : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
-            if (dv < 0) break;
-            if (len > n) { bad = 1; break; }
-            len = len * 16 + (size_t)dv;
-            nd++;
+        const char *p = buf + r;
+        for (; p < nl && *p != ';'; p++) {
+            int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10
+                  : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+            if (d < 0 || len > (SIZE_MAX - d) / 16) return -1;
+            len = len * 16 + d;
         }
-        r = (size_t)(nl - buf) + 1;
-        if (bad || !nd) return -1;       /* размер куска — не число: это не chunked */
-        if (!len) { term = 1; break; }
-        if (len > n - r) break;          /* кусок оборван */
+        if (p == buf + r) return -1;
+        r = (size_t)(nl - buf) + 2;
+        if (!len) {
+            /* После нулевого куска идут необязательные трейлеры и пустая строка. */
+            if (!memmem(nl, n - r + 2, "\r\n\r\n", 4)) return -2;
+            *body_n = w - hoff;
+            return 0;
+        }
+        if (len > n - r || n - r - len < 2) return -2;
+        if (memcmp(buf + r + len, "\r\n", 2)) return -1;
         memmove(buf + w, buf + r, len);
         w += len;
-        /* + 2 — CRLF после данных; len <= n - r, поэтому r не уйдёт за n больше чем на 2, а цикл проверяет r >= n. */
         r += len + 2;
     }
-    if (!term) return -2;
-    *body_n = w - hoff;
-    return 0;
 }
-

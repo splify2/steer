@@ -58,6 +58,14 @@ def call(cmd, *args, context=ctx, code=0, body=None, fds=(), error=None, env=Non
     return j
 
 
+points = [dict(verdict="eligible", colo="DME", fallback="ru_colo_fallback", token="SECRET"),
+          dict(verdict="eligible", colo="HEL")]
+job = dict(state="succeeded", scan=dict(points=points))
+cli = json.loads(sp.check_output([binary, "scan-cli"], env=dict(os.environ, TEST_JOB=json.dumps(job)), timeout=3))
+assert cli["points"][0].get("fallback") == "ru_colo_fallback", cli
+assert "fallback" not in cli["points"][1] and "SECRET" not in str(cli)
+
+
 def check_busy_state():
     def member(state):
         return state["members"][0]
@@ -96,7 +104,12 @@ def check_busy_state():
     assert status["selected"] == 1 and "блокировки через них не снимаются" in member(status)["reason_message"]
     print("PASS WARP status: typed country refusal, withdrawn endpoint, healthy Russian fallback warning")
     status = call("warp-status", "cf", context=dict(strict, state=rejected))
-    assert member(status)["reason"] == "key_rejected" and "Cloudflare не принимает ключ" in member(status)["reason_message"]
+    fix = status["repair"]["members"][0]
+    assert fix["state"] == "waiting" and fix["reason"] == "key_rejected", fix
+    assert 86390 <= fix["next_attempt_at"] - time.time() <= 86401, fix
+    assert member(status)["registration"] == {"via": None, "api": "edge-client-api.vercel.app", "verified": False}
+    assert member(status)["reason"] == "key_rejected"
+    assert "рукопожатия" in member(status)["reason_message"] and "warp-scan" in member(status)["reason_message"]
     assert status["repair"]["members"][0]["last_result"] == "key_rejected"
     status = call("warp-status", "cf", context=dict(single, state=reregistered))
     assert member(status)["reason"] is None and status["repair"]["members"][0]["last_result"] == "reregistered"
@@ -186,6 +199,13 @@ with tempfile.TemporaryDirectory() as tmp:
     conf = root / "conf" / "warpbox"
     os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
     caps = call("warp-caps")
+    assert caps["registration_policy"]["builtin_bootstrap"] is True
+    with tempfile.TemporaryDirectory() as etc:
+        settings = Path(etc) / "plugins/conf/warpbox/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"registration_policy":{"builtin_bootstrap":false}}')
+        disabled = call("warp-caps", context=dict(ctx, router_etc=etc), env={"STEER_PLUGINS_ETC": ""})
+        assert disabled["registration_policy"]["builtin_bootstrap"] is False
     assert caps["actions"] == [
         "repair_reset",
         "scan",
@@ -353,4 +373,11 @@ with tempfile.TemporaryDirectory() as tmp:
     data[2] = "1"
     receipt.write_text(" ".join(data) + "\n")
     call("warp-job", "cf", rid, code=1, error="job_expired")
+    # После гибели владельца могли остаться незавершённые записи отчёта.
+    sides = [directory / (prefix + receipt.name + suffix)
+             for prefix in (":phase-", ":rows-", ":result-") for suffix in ("", ".tmp")]
+    for path in sides:
+        path.touch(mode=0o600)
+    action(body)
+    assert not receipt.exists() and not any(path.exists() for path in sides), list(filter(Path.exists, sides))
 print("warpcontrol: offline acceptance, revocation, recovery, idempotency, privacy and budgets OK")

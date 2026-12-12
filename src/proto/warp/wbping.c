@@ -25,10 +25,12 @@
 
 #define WB_TORN 3
 
-static long now_us(void) {
+/* На 32-битном роутере микросекунды от загрузки переполняют long за 36 минут.
+ * Считаем от начала серии, включая переход через границу секунды. */
+static int64_t now_us(time_t origin) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000000L + t.tv_nsec / 1000L;
+    return ((int64_t)t.tv_sec - origin) * 1000000 + t.tv_nsec / 1000;
 }
 
 static uint16_t csum(const void *p, size_t n) {
@@ -51,54 +53,59 @@ static int burst(const char *dev, const char *dst, int count, int step_ms, int w
         close(fd);
         return -1;
     }
-    uint16_t id = (uint16_t)(getpid() ^ (now_us() & 0xffff));
-    long sent_at[64] = { 0 };
-    int seen[64] = { 0 };
-    long rtt_sum = 0;
-    int hi = -1, next = 0;
-    long t0 = now_us(), next_at = t0, end = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint16_t id = (uint16_t)(getpid() ^ start.tv_nsec ^ start.tv_sec);
+    int64_t sent_at[64], rtt_sum = 0, next_at = 0, end = 0;
+    /* Порядок успешно отправленных пакетов, ноль — не отправлен или уже учтён. */
+    unsigned char order[64] = {0};
+    int hi = 0, next = 0;
     for (;;) {
-        long now = now_us();
+        int64_t now = now_us(start.tv_sec);
         if (next < count && now >= next_at) {
-            uint8_t pkt[64] = { 0 };
+            _Alignas(struct icmphdr) uint8_t pkt[64] = { 0 };
             struct icmphdr *ic = (struct icmphdr *)pkt;
             ic->type = ICMP_ECHO;
             ic->un.echo.id = htons(id);
             ic->un.echo.sequence = htons((uint16_t)next);
             ic->checksum = csum(pkt, sizeof(pkt));
-            sent_at[next] = now;
-            if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&to, sizeof(to)) > 0) r->sent++;
+            if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&to, sizeof(to)) == sizeof pkt) {
+                sent_at[next] = now;
+                order[next] = ++r->sent;
+            }
             next++;
-            next_at = now + step_ms * 1000L;
-            if (next == count) end = now + wait_ms * 1000L;
+            next_at = now + step_ms * INT64_C(1000);
+            if (next == count) end = now + wait_ms * INT64_C(1000);
         }
         if (next == count && (now >= end || r->got == r->sent)) break;
-        long until = next < count ? next_at : end;
+        int64_t until = next < count ? next_at : end;
         int ms = (int)((until - now + 999) / 1000);
         struct pollfd p = { fd, POLLIN, 0 };
         if (poll(&p, 1, ms > 0 ? ms : 0) <= 0) continue;
-        uint8_t buf[1500];
+        _Alignas(struct iphdr) uint8_t buf[1500];
         ssize_t n;
-        while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+        /* Даже при непрерывном чужом ICMP возвращаемся к проверке срока. */
+        for (int k = 0; k < 64 && (n = recv(fd, buf, sizeof(buf), 0)) > 0; k++) {
+            if ((size_t)n < sizeof(struct iphdr)) continue;
             const struct iphdr *ip = (const struct iphdr *)buf;
             size_t hl = (size_t)ip->ihl * 4;
-            if ((size_t)n < hl + sizeof(struct icmphdr)) continue;
+            if (hl < sizeof *ip || (size_t)n < hl + sizeof(struct icmphdr)) continue;
             const struct icmphdr *ic = (const struct icmphdr *)(buf + hl);
             if (ic->type != ICMP_ECHOREPLY || ntohs(ic->un.echo.id) != id) continue;
             if (ip->saddr != to.sin_addr.s_addr) continue;
             int seq = ntohs(ic->un.echo.sequence);
-            if (seq >= next || seen[seq]) continue;
-            seen[seq] = 1;
+            if (seq >= next || !order[seq]) continue;
+            if (order[seq] > hi) hi = order[seq];
+            order[seq] = 0;
             r->got++;
-            rtt_sum += now_us() - sent_at[seq];
-            if (seq > hi) hi = seq;
+            rtt_sum += now_us(start.tv_sec) - sent_at[seq];
         }
     }
     close(fd);
     if (!r->sent) return -1;
     r->loss = (r->sent - r->got) * 100 / r->sent;
     if (r->got) r->rtt = (int)(rtt_sum / r->got / 1000);
-    r->torn = r->got > 0 && r->sent - 1 - hi >= WB_TORN;
+    r->torn = r->got > 0 && r->sent - hi >= WB_TORN;
     return 0;
 }
 

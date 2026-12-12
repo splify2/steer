@@ -66,15 +66,18 @@ int warp_expand(const struct pkj *d, FILE *f) {
     if (fix) {
         if (!mode)
             return 2;
+        const struct pkj *delay = pkj_get(fix, "delay_s");
+        long n;
+        if (delay && (pkj_long(delay, &n) || n < 1 || n > 10800)) return 2;
         if (!strcmp(mode, "scheduled")) {
-            long n;
-            if (pkj_long(pkj_get(fix, "delay_s"), &n) || (n != 1800 && n != 3600 && n != 10800))
-                return 2;
+            if (!delay) return 2;
             if (pkj_get(fix, "max_attempts") && (pkj_long(pkj_get(fix, "max_attempts"), &n) || n < 1 || n > 4))
                 return 2;
             const struct pkj *r = pkj_get(fix, "rotate_from");
             if (r && r->t != PKJ_NULL && (pkj_long(r, &n) || n != 3))
                 return 2;
+        } else if (!strcmp(mode, "legacy") && !mq) {
+            if (fix->n != 1u + !!delay) return 2;
         } else if (fix->n != 1 || (strcmp(mode, "off") && strcmp(mode, "legacy")))
             return 2;
     }

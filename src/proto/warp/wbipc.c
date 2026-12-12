@@ -38,10 +38,10 @@ static int ask(int fd, int lease, int slot, unsigned char changed[256], const st
         if (poll(&p, 1, WB_OWNER_ACK_MS) > 0) {
             if (w) {
                 char ack;
-                if (recv(pair[0], &ack, 1, MSG_DONTWAIT) == 1)
+                if (recv(pair[0], &ack, 1, MSG_DONTWAIT | MSG_TRUNC) == 1)
                     rc = ack == 'A' ? 0 : ack == 'B' ? 1 : ack == 'T' ? 2 : -1;
             } else {
-                ssize_t n = recv(pair[0], changed, 256, MSG_DONTWAIT);
+                ssize_t n = recv(pair[0], changed, 256, MSG_DONTWAIT | MSG_TRUNC);
                 if (n == 256)
                     rc = 0;
                 else if (n == 1 && changed[0] == 'B')

@@ -2,7 +2,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,11 +91,12 @@ func TestAdapterChild(t *testing.T) {
 	}
 }
 
-func startAdapter(t *testing.T, d string) *exec.Cmd {
+func startAdapter(t *testing.T, d string, stdout io.Writer) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdapterChild$")
 	cmd.Env = append(os.Environ(), "RECHECK_TEST_ROOT="+d, "PATH="+filepath.Join(d, "bin")+":"+os.Getenv("PATH"),
 		"STEER_HELPER_SPEC="+filepath.Join(d, "spec custom.yaml"))
+	cmd.Stdout = stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -159,10 +162,17 @@ read ep dev < "$RECHECK_TEST_ROOT/adaptive.path"
 echo "event=probe-evidence ms=12 host=video.example.net ip=192.0.2.1 port=443 af=4 proto=6 variant=0 epoch=$ep recipe=19 reason=2 status=403 bytes=0"
 echo "event=probe-evidence ms=13 host=live-only.example.net ip=192.0.2.1 port=443 af=4 proto=17 variant=2 epoch=$ep recipe=106 reason=1 status=0 bytes=0"
 echo 'event=probe-evidence ms=14 host=video.example.net ip=192.0.2.1 port=443 af=4 proto=6 variant=0 epoch=0 recipe=20 reason=7 status=0 bytes=0'
+for code in 0 0 11 11 111 111; do
+  echo "event=probe-io stage=2 errno=$code openssl=0 reason=none headers=0 pending=0 buffered=0"
+done
+echo 'event=probe-io stage=3 errno=0 openssl=0 reason=none headers=0 pending=0 buffered=0'
+echo 'event=probe-io stage=2 errno=0 openssl=1 reason=none headers=0 pending=0 buffered=0'
+echo 'event=probe-io stage=2 errno=0 openssl=0 reason=broken pipe'
 echo 'event=ready queue=4311'
 while :; do sleep .02; done
 `)
-	cmd := startAdapter(t, d)
+	var log bytes.Buffer
+	cmd := startAdapter(t, d, &log)
 	first := awaitReady(t, d, 0)
 	checkPanelRoundTrip(t, d, first.Epoch, first.PID, func(cmd string) string {
 		return callPanel(t, d, cmd, "adaptive", 0)
@@ -185,6 +195,18 @@ while :; do sleep .02; done
 	cmd.Process.Signal(syscall.SIGTERM)
 	if e := cmd.Wait(); e != nil {
 		t.Fatal(e)
+	}
+	for line, want := range map[string]int{
+		"stage=2 errno=0 openssl=0 reason=none": 1,
+		"stage=2 errno=11 ":                     1,
+		"stage=2 errno=111 ":                    2,
+		"stage=3 errno=0 ":                      1,
+		"openssl=1 reason=none":                 1,
+		"reason=broken pipe":                    1,
+	} {
+		if got := strings.Count(log.String(), line); got != want {
+			t.Errorf("строка %q встречается %d раз, ожидалось %d", line, got, want)
+		}
 	}
 	if _, e := os.Stat(filepath.Join(d, "adaptive.status.json")); !os.IsNotExist(e) {
 		t.Fatal("status survived exit")
@@ -226,7 +248,7 @@ while :; do sleep .02; done
 			t.Fatal(err)
 		}
 	}
-	cmd := startAdapter(t, d)
+	cmd := startAdapter(t, d, nil)
 	first := awaitReady(t, d, 0)
 	begin := time.Now()
 	got := callPanel(t, d, "forget", "adaptive", 1)
@@ -240,11 +262,21 @@ while :; do sleep .02; done
 	if !timer.Stop() || err == nil || syscall.Kill(first.PID, 0) != syscall.ESRCH {
 		t.Fatal("зависший движок не остановлен", err)
 	}
-	startAdapter(t, d)
+	startAdapter(t, d, nil)
 	second := awaitReady(t, d, 0)
 	got = callPanel(t, d, "info", "adaptive", 0)
 	var fresh info
 	if json.Unmarshal([]byte(got), &fresh) != nil || fresh.PID == first.PID || fresh.PID != second.PID || fresh.Counters.Prefix != 17 {
 		t.Fatalf("нет ответа нового движка: %s", got)
+	}
+}
+
+func TestProbeInterval(t *testing.T) {
+	last := make(probeLog)
+	start := time.Now()
+	line := "event=probe-io stage=3 errno=0 openssl=0 reason=none"
+	if !last.allow(line, start) || last.allow(line, start.Add(599*time.Second)) ||
+		!last.allow(line, start.Add(600*time.Second)) {
+		t.Fatal("нарушен интервал повтора probe-io")
 	}
 }

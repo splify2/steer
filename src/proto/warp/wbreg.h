@@ -40,11 +40,19 @@ struct wb_resp;
 struct wb_delivery;
 int wb_reg_https(const struct wb_req *q, const struct wb_reg_path *p, struct wb_resp *out,
                  char *why, size_t wn, struct wb_delivery *d);
+/* В .pending метка не должна совпадать с именем выхода пользователя. */
+#define WB_BOOT_VIA "@bootstrap"
 struct wb_reg_plan {
     const struct wb_reg_path *paths;
     size_t n;
     int reregister;   /* dead-key recovery has a separate durable per-member limit */
     int verify_cached; /* legacy cached profile not serving an active slot */
+    const char *boot_path;
+    /* При успехе поток до boot_close находится в отдельном сетевом пространстве.
+     * Профиль нужен только на время вызова boot_next. */
+    int (*boot_next)(void *, const struct wb_reg *, int64_t deadline_ms, struct wb_route *);
+    void (*boot_close)(void *);
+    int (*on_admit)(void *); /* под блокировкой бюджета до первого запроса */
     /* 0 = usable, 1 = no handshake, -1 = cannot test locally. */
     int (*verify)(void *, const struct wb_reg *, int64_t deadline_ms);
     void *arg;
@@ -73,7 +81,10 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
 /* Кэш регистрации (0600, запись заменой). 0 — прочитан/записан. */
 int wb_reg_save(const char *path, const struct wb_reg *r);
 int wb_reg_load(const char *path, struct wb_reg *r);
+/* 0 — файл, 1 — встроенный профиль, -1 — загрузочный путь недоступен. */
+int wb_reg_boot_load(const char *path, struct wb_reg *r, int builtin);
 void wb_reg_wipe(struct wb_reg *r);
+int wb_reg_matches_image(const char *data, size_t n, const struct wb_reg *r);
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r);
 /* Есть ли у регистрации всё для MASQUE. */
 int wb_reg_has_masque(const struct wb_reg *r);

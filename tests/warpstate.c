@@ -86,7 +86,11 @@ int main(void) {
     wb_state_write(&w, NULL);
     m.ok = 0;
     m.country_reason = NULL;
+    w.fix.slot[0].running = 0;
     w.fix.key[0].rejected = 1;
+    w.fix.key[0].attempts = WF_KEY_MAX;
+    assert(!wb_clock_read(&w.fix.key[0].anchor));
+    m.reg = (struct wb_reg){.api = "edge-client-api.vercel.app/v0a4005/reg"};
     strcpy(w.fix.slot[0].result, WB_KEY_REJECTED);
     wb_state_write(&w, NULL);
     m.ok = 1;

@@ -207,6 +207,15 @@ static void t_json(void) {
         check("  и лежит с off", 0, memcmp(r4 + off, "abcdefgh", 8));
         char r5[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nпросто до закрытия";
         check("http: без длины тело — всё до конца", 0, wb_http_split(r5, strlen(r5), &st, &off, &bl));
+        char cut[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        check("http: нет конца трейлеров", -2, wb_http_split(cut, strlen(cut), &st, &off, &bl));
+        char bad[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx!!0\r\n\r\n";
+        check("http: нет CRLF за данными", -1, wb_http_split(bad, strlen(bad), &st, &off, &bl));
+        char mixed[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;ext\r\nx\r\n0\r\nFoo: bar\r\n\r\n";
+        check("http: регистр chunked", 0, wb_http_split(mixed, strlen(mixed), &st, &off, &bl));
+        check("http: без расширения и трейлеров", 1, bl);
+        char badlen[] = "HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nab";
+        check("http: мусор в длине", -1, wb_http_split(badlen, strlen(badlen), &st, &off, &bl));
         char r6[] = "garbage";
         check("http: не HTTP", -1, wb_http_split(r6, strlen(r6), &st, &off, &bl));
     }
@@ -219,7 +228,10 @@ static void t_json(void) {
     check("json: нет пути", -1, wb_json_get(d, "result.nope", o, sizeof o));
     check("json: за концом массива", -1, wb_json_get(d, "result.x.5", o, sizeof o));
     check("json: объект — не значение", -1, wb_json_get(d, "result.config", o, sizeof o));
+    check("json: встроенный нуль", -1, wb_json_get("{\"k\":\"DE\\u0000x\"}", "k", o, sizeof o));
+    check("json: сырой перевод строки", -1, wb_json_get("{\"k\":\"DE\nx\"}", "k", o, sizeof o));
     check("json: не уместилось", -1, wb_json_get(d, "result.config.interface.addresses.v4", o, 4));
+    check("json: нет обрывка значения", 0, o[0]);
     /* Строка длиннее 512 байт перед искомым полем: обход её пропускает, не копируя (ответ API на
      * включение MASQUE несёт длинные поля до config). */
     static char big[2048];
@@ -300,6 +312,14 @@ static void t_conf(void) {
     check_s("  значение", "162.159.192.1:2408", ep);
     struct stat st;
     check("файл — 0600", 0600, stat(path, &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+    char tmp[sizeof path + 4];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!link(path, tmp)) {
+        check("права старого временного файла", 0, chmod(tmp, 0644));
+        check("повторная запись", 0, wb_conf_write(path, &c));
+        check("новый ключ сохраняется с 0600", 0600, stat(path, &st) ? -1 : (long)(st.st_mode & 0777));
+        unlink(tmp);
+    } else check("создание временного файла", 0, -1);
     unlink(path);
 }
 

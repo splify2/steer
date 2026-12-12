@@ -14,7 +14,7 @@
 
 static int live, peak, serial_up, serial_down, serial_ports, serial_points, resets, poked;
 static int mode; /* 0: serial only, 1: silent, 2: fast, 3: one good pair, 4: torn then good, >=5: country cases */
-static int checks, probe_ms;
+static int checks, probe_ms, stat_error;
 static char checked[55][64];
 static unsigned random_calls;
 static int live_trace_gets, live_meta_gets;
@@ -63,6 +63,8 @@ int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *ov
     (void)why;
     (void)n;
     assert(mark == 123 && ns == 42 && !strcmp(over, "underlay"));
+    const char *base = strrchr(conf, '/');
+    assert(base && !strncmp(base + 1, dev, strlen(dev)) && !strcmp(base + 1 + strlen(dev), ".conf"));
     observe_pair(conf);
     if (dev[1] != 'p') {
         assert(!live);
@@ -80,9 +82,10 @@ int awg_scan_up(const char *dev, const char *conf, uint32_t mark, const char *ov
 int awg_scan_retarget(const char *dev, const char *conf, uint32_t mark, int ns, char *why, size_t n) {
     (void)why;
     (void)n;
-    assert(mark == 123 && ns == 42 && live == 1 && dev[1] != 'p' && poked);
+    assert(mark == 123 && ns == 42 && live == 1 && dev[1] != 'p' && (poked || dev[1] == 'b'));
     if (dev[1] == 's' && !matrix) assert(now - started == 8000);
     resets++;
+    if (dev[1] == 'b') observe_pair(conf);
     set_point(dev, conf);
     return 0;
 }
@@ -96,8 +99,11 @@ void awg_scan_down(const char *dev, int ns) {
 }
 int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
     assert(ns == 42 && live);
+    if (stat_error) return -1;
     *rx = *tx = 0;
-    if (dev[1] == 'p')
+    if (dev[1] == 'b')
+        *hs = mode == 2 || (mode == 3 && current.mask == 4 && !strcmp(last, "162.159.192.1:500"));
+    else if (dev[1] == 'p')
         *hs = parallel_reply[strtol(dev + 8, NULL, 16)];
     else {
         assert(poked && now - started <= 8000);
@@ -250,11 +256,19 @@ int main(void) {
     assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.rufilt == 55 && !live);
     assert(s.out_n && s.out[0].cls == WB_RU_FALLBACK && strstr(s.why, WB_COUNTRY_RESERVE_MSG));
     mode = 8; checks = 0; s.deadline_ms = 0;
-    assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
+    assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.out_n && s.out[0].cls == WB_RU_FALLBACK);
+    s.xcc_n = 0;
+    mode = 5; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 27 && !strcmp(s.out[0].cc, "FI"));
+    mode = 6; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 55 && s.out[0].cls == WB_RU_FALLBACK);
+    s.cc = exclude; s.cc_n = 1; checks = 0; s.deadline_ms = 0;
+    assert(!wb_scan_profiles(&s, &shape) && checks == 2 && s.out[0].cls == WB_GOOD);
+    s.cc = only; s.xcc_n = 1;
     mode = 6; checks = 0; s.deadline_ms = 0; s.cc_n = 1;
     assert(wb_scan_profiles(&s, &shape) && checks == 55 && !s.out_n && s.rufilt == 55);
     s.cc_n = 0;
-    puts("PASS WARP country: all four rounds, RU fallback only when all working colos are RU and no allowlist");
+    puts("PASS WARP country: foreign first, RU reserve with unknown colo, explicit allowlist");
 
     s.allow_ru_fallback = 0; checks = 0; probe_ms = 300; begin = now;
     s.deadline_ms = now + 13000;
@@ -270,6 +284,10 @@ int main(void) {
     wb_scan_free(&s);
 
     /* Proof uses fresh devices, not the cached port list or HTTPS/geo. */
+    char long_dir[512];
+    strcpy(long_dir, tmp);
+    while (strlen(long_dir) < 502) strcat(long_dir, "/.");
+    s.dir = long_dir;
     s.attempt_ms = 0;
     s.deadline_ms = now + 6500;
     mode = 2;
@@ -277,6 +295,35 @@ int main(void) {
     mode = 1;
     begin = now;
     assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == 1 && !live && now - begin == 6500);
+    /* При ошибке чтения netlink рукопожатие могло состояться. */
+    s.deadline_ms = now + 12000;
+    mode = 2;
+    stat_error = 1;
+    assert(wb_scan_reg_proof(&s, "192.0.2.1", 500) == -1 && !live);
+    /* На известной точке отвечает только на эхо к концу обычного окна AWG. */
+    stat_error = mode = 0;
+    s.deadline_ms = now + 15000;
+    assert(!wb_scan_reg_proof(&s, "8.6.112.1", 987) && !live);
     puts("PASS WARP registration AWG proof: fresh handshake, silent key and bounded cleanup");
+    char dev[16];
+    unsigned next = 0;
+    steps_n = 0;
+    s.obfs = matrix = 1;
+    mode = 3;
+    s.deadline_ms = now + 60000;
+    assert(!wb_scan_boot(&s, dev, &next) && live == 1 && next == 17);
+    assert(steps_n == 2 && steps[0].mask == 0 && steps[1].mask == 4);
+    awg_scan_down(dev, s.ns);
+    mode = 2;
+    assert(!wb_scan_boot(&s, dev, &next) && live == 1 && next == 18 && !strcmp(last, "188.114.97.1:500"));
+    awg_scan_down(dev, s.ns);
+    mode = 1;
+    matrix = s.obfs = 0;
+    next = 0;
+    s.deadline_ms = now + 3100;
+    assert(wb_scan_boot(&s, dev, &next) && !live && now == s.deadline_ms);
+    s.deadline_ms = now + 50000;
+    assert(wb_scan_boot(&s, dev, &next) && !live && serial_up == serial_down);
+    puts("PASS WARP bootstrap: порты, адреса, I1, следующий путь, таймаут и снятие устройства");
     assert(!rmdir(tmp));
 }

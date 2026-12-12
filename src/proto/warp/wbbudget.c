@@ -122,13 +122,13 @@ static const char *budget_check(struct wb_budget *b, int create, const char *slo
         *wait = deadline - now;
         return "rate_limited";
     }
-    if (!reserve)
+    /* Проверка или PATCH старой квитанции не меняют бюджет.
+     * Новый ответ 429 и сброс серии ошибок записываются отдельно. */
+    if (!reserve || !create)
         return NULL;
-    if (create) {
-        struct wb_ticket *t = &l->tickets[l->used++];
-        t->at = now;
-        snprintf(t->slot, sizeof t->slot, "%s", slot ? slot : "");
-    }
+    struct wb_ticket *t = &l->tickets[l->used++];
+    t->at = now;
+    snprintf(t->slot, sizeof t->slot, "%s", slot ? slot : "");
     if (save(b))
         return "io_error";
     return NULL;
@@ -169,7 +169,9 @@ int wb_budget_429(struct wb_budget *b, const struct wb_clock *c, const char *hea
         b->l.strikes++;
     if (d < WB_INTERVAL)
         d = WB_INTERVAL;
-    b->l.until = d > INT64_MAX - b->l.logical ? INT64_MAX : b->l.logical + d;
+    /* Второй 429 от реле не сокращает Retry-After основного API. */
+    int64_t until = d > INT64_MAX - b->l.logical ? INT64_MAX : b->l.logical + d;
+    if (until > b->l.until) b->l.until = until;
     return save(b);
 }
 int wb_budget_success(struct wb_budget *b) {

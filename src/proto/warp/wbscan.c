@@ -114,8 +114,11 @@ static int judge_left(const struct wb_scan *s, int max) {
 
 static int dev_try(struct wb_scan *s, const char *dev, const char *ip, unsigned port, int addr, int keepalive,
                    int reuse) {
-    char conf[512], ep[40];
-    snprintf(conf, sizeof(conf), "%s/%s.conf", s->dir, dev);
+    char conf[600], ep[40];
+    if ((size_t)snprintf(conf, sizeof conf, "%s/%s.conf", s->dir, dev) >= sizeof conf) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     snprintf(ep, sizeof(ep), "%s:%u", ip, port);
     struct wb_conf c = { .reg = s->reg, .endpoint = ep, .shape = s->shape, .addr = addr,
                          .keepalive = keepalive };
@@ -129,18 +132,17 @@ static int dev_try(struct wb_scan *s, const char *dev, const char *ip, unsigned 
 }
 
 /* Разведка: рукопожатие с каждой точкой eps[i] разом, по WB_PAR устройств. ok[i] = 1 — ответила.
- * -1 — устройства подбора не создаются вовсе (проверять так нельзя). */
+ * -1 — нет ни одного результата (не удалось создать устройство или прочесть счётчики). */
 static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, size_t n, int *ok, long wait_ms,
                      const char *what) {
-    size_t made_total = 0;
+    size_t measured = 0;
     for (size_t b = 0; b < n && scan_left(s); b += WB_PAR) {
         size_t m = n - b < WB_PAR ? n - b : WB_PAR;
-        int up[WB_PAR] = { 0 };
+        int up[WB_PAR] = {0}, read_ok[WB_PAR] = {0};
         char dev[WB_PAR][16];
         for (size_t k = 0; k < m && scan_left(s); k++) {
             snprintf(dev[k], sizeof(dev[k]), "wp%06x%02x", (unsigned)getpid()&0xffffff, (unsigned)k);
             up[k] = dev_try(s, dev[k], ips[b + k], ports[b + k], 0, 5, 0) == 0;
-            made_total += (size_t)up[k];
             ok[b + k] = 0;
         }
         int64_t end = until(until(mono_ms() + wait_ms, s->attempt_ms), s->deadline_ms);
@@ -150,7 +152,8 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
                 if (!up[k] || ok[b + k]) continue;
                 int64_t hs;
                 uint64_t rx, tx;
-                if (awg_scan_stat(dev[k], s->ns, &hs, &rx, &tx) == 0 && hs > 0) ok[b + k] = 1;
+                read_ok[k] = !awg_scan_stat(dev[k], s->ns, &hs, &rx, &tx);
+                if (read_ok[k] && hs > 0) ok[b + k] = 1;
                 else left++;
             }
             int64_t remaining = end - mono_ms();
@@ -159,11 +162,12 @@ static int prescreen(struct wb_scan *s, char (*ips)[16], const unsigned *ports, 
         }
         for (size_t k = 0; k < m; k++) {
             if (up[k]) awg_scan_down(dev[k], s->ns);
+            measured += read_ok[k];
             LOG("разведка разом, %s %s:%u — %s\n", what, ips[b + k], ports[b + k],
-                ok[b + k] ? "ответила" : up[k] ? "молчит" : "не удалось проверить");
+                ok[b + k] ? "ответила" : read_ok[k] ? "молчит" : "не удалось проверить");
         }
     }
-    return made_total ? 0 : -1;
+    return measured ? 0 : -1;
 }
 
 static int link_try(struct wb_scan *, const char *, const char *, unsigned, int *, const char *);
@@ -363,11 +367,51 @@ static int wait_hs(struct wb_scan *s, const char *dev, int64_t end) {
     for (;;) {
         int64_t hs;
         uint64_t rx, tx;
-        if (awg_scan_stat(dev, s->ns, &hs, &rx, &tx) == 0 && hs > 0) return 1;
+        int bad = awg_scan_stat(dev, s->ns, &hs, &rx, &tx);
+        if (!bad && hs > 0) return 1;
         int64_t left = end - mono_ms();
-        if (left <= 0 || !scan_left(s)) return 0;
+        if (left <= 0 || !scan_left(s)) return bad ? -1 : 0;
         sleep_ms(left < 250 ? (long)left : 250);
     }
+}
+
+/* Единственное устройство в одноразовом пространстве. Keepalive запускает
+ * рукопожатие, пользовательских маршрутов и пробных пакетов здесь нет. */
+int wb_scan_boot(struct wb_scan *s, char dev[16], unsigned *next) {
+    static const char *const ips[] = {"188.114.96.3", "162.159.192.1", "188.114.97.1"};
+    static const unsigned ports[] = {2408, 500, 4500, 1701};
+    static const int masks[] = {0, 4, 1};
+    const unsigned hosts = sizeof ips / sizeof *ips, pairs = hosts * (sizeof ports / sizeof *ports);
+    const unsigned plain = sizeof masks / sizeof *masks;
+    if (s->ns < 0 || !s->deadline_ms) return -1;
+    if (!s->obfs && *next < pairs * plain) *next = pairs * plain;
+    snprintf(dev, 16, "wb%06x", (unsigned)getpid() & 0xffffff);
+    int up = 0;
+    struct wb_scan sc = *s;
+    while (*next < pairs * (plain + 1) && scan_left(s)) {
+        unsigned idx = (*next)++, mask = idx / pairs;
+        struct wb_shape shape = {0};
+        sc.shape = NULL;
+        if (mask < plain) {
+            const char *name;
+            shape.pair.mask = masks[mask];
+            if (!wb_mask(masks[mask], shape.i1, sizeof shape.i1, &name)) break;
+            sc.shape = &shape;
+        }
+        if (dev_try(&sc, dev, ips[idx % hosts], ports[idx % pairs / hosts], 1, 5, up)) {
+            if (!up && mask < plain) {
+                *next = pairs * plain; /* ядро может не поддерживать I1 */
+                continue;
+            }
+            break;
+        }
+        up = 1;
+        int hs = wait_hs(s, dev, until(mono_ms() + 2000, s->deadline_ms));
+        if (hs > 0 && scan_left(s)) return 0;
+        if (hs < 0) break;
+    }
+    if (up) awg_scan_down(dev, s->ns);
+    return -1;
 }
 
 /* Рукопожатие с ip:port на устройстве приговора; эхо-запрос его подталкивает. */
@@ -385,8 +429,9 @@ static int link_try(struct wb_scan *s, const char *dev, const char *ip, unsigned
         wb_ns_leave(old);
     }
     int answered = wait_hs(s, dev, end);
-    LOG("разведка по одной, %s %s:%u — %s\n", what, ip, port, answered ? "ответила" : "молчит");
-    return !answered;
+    LOG("разведка по одной, %s %s:%u — %s\n", what, ip, port,
+        answered < 0 ? "не удалось проверить" : answered ? "ответила" : "молчит");
+    return answered < 0 ? -1 : !answered;
 }
 
 /* A registration proof lives in a disposable namespace and never uses an
@@ -411,9 +456,16 @@ int wb_scan_reg_proof(struct wb_scan *s, const char *endpoint, unsigned port) {
     /* Give the actual endpoint first use of the candidate identity. */
     size_t first = endpoint && n && !strcmp(ips[0], endpoint) && ports[0] == port;
     int local = 1;
-    if (first && scan_left(s) && !prescreen(s, ips, ports, 1, ok, 3000, "проверка ключа")) {
-        if (ok[0]) return 0;
-        local = 0;
+    if (first && scan_left(s)) {
+        /* На известной точке даём ключу то же окно и эхо, что при
+         * подборе. Короткая проба пропускала второе рукопожатие AWG. */
+        char dev[16];
+        snprintf(dev, sizeof dev, "ws%06x", (unsigned)getpid() & 0xffffff);
+        int up = 0;
+        int rc = link_try(s, dev, ips[0], ports[0], &up, "проверка ключа");
+        if (up) awg_scan_down(dev, s->ns);
+        if (!rc) return 0;
+        if (rc > 0) local = 0;
     }
     if (scan_left(s) && !prescreen(s, ips + first, ports + first, n - first, ok + first, 4500, "проверка ключа")) {
         for (size_t j = first; j < n; j++) if (ok[j]) return 0;
@@ -496,7 +548,7 @@ static void judge_also(struct wb_scan *s, const char *dev, int *up) {
 
 enum { WB_ROUND_MAX = POOLS_N + WB_RAND, WB_CAND_MAX = POOLS_N + (1 + WB_EXTRA_ROUNDS) * WB_RAND };
 struct wb_batch {
-    size_t good, eligible, working, russian, reserve;
+    size_t good, eligible, reserve;
     int altleft, stop;
 };
 
@@ -606,16 +658,15 @@ static void scan_round(struct wb_scan *s, struct wb_batch *batch, char (*cand)[1
             continue;
         }
         round_record(stats, &ns, &p);
-        batch->working++;
-        int ru = !strcmp(p.cc, "RU");
-        batch->russian += ru;
+        int reserve = !strcmp(p.cc, "RU") &&
+                      wb_ru_reserve(s->cc, s->cc_n, s->xcc, s->xcc_n, s->allow_ru_fallback);
         p.seen_rank = wb_seen_rank(&p, s->xcc, s->xcc_n);
         int verdict = wb_geo_verdict(&p, s->cc, s->cc_n, s->xcc, s->xcc_n, 0);
-        if (verdict != 1) {
+        if (s->match_country && !p.cc[0]) verdict = -1;
+        if (verdict != 1 || reserve) {
             s->rufilt++;
             if (s->diagnostic) s->diagnostic(s->arg, &p, verdict ? WB_UNKNOWN : WB_REJECTED);
-            if (ru && s->allow_ru_fallback && !s->cc_n && wb_cc_has(s->xcc, s->xcc_n, "RU") &&
-                !batch->eligible) {
+            if (reserve && !s->match_country && !batch->eligible) {
                 p.cls = WB_RU_FALLBACK;
                 if (batch->reserve < s->want + 2) {
                     out_add(s, &p);
@@ -671,7 +722,7 @@ int wb_scan_run(struct wb_scan *s) {
         s->attempt_ms = s->deadline_ms;
         if (judge_left(s, 3800) < 3800) break;
     }
-    if (stopped(s) || (!batch.eligible && batch.working != batch.russian)) s->out_n = 0;
+    if (stopped(s)) s->out_n = 0;
     if (s->out_n) {
         qsort(s->out, s->out_n, sizeof(*s->out), pt_cmp);
         if (!cached) ports_save(s, ports, pn);

@@ -20,9 +20,11 @@ struct member {
     unsigned recovery_refreshes;
     int owner_rollback;         /* finish replaying an interrupted automatic switch before a manual mutation */
     _Atomic int owner_active;   /* a manual change needs live; stop a concurrent health probe of this slot */
+    int64_t key_probe_at;       /* BOOTTIME, повторная проверка прежнего ключа при откате */
     int64_t recovery_retry;     /* BOOTTIME: окно для ручных действий после неудачной разведки */
     int64_t owner_retry;        /* BOOTTIME: one watchdog cycle after a manual action, under mutation */
-    long long pin_since, retry_at;
+    long long pin_since;
+    int64_t retry_at;           /* BOOTTIME, ближайший допуск регистрации */
     int streak;
     char paused[32];
     char stem[48];
@@ -42,11 +44,10 @@ struct member {
     int fails;                  /* проходов подряд без жизни */
     /* Здоровый член точку не перебирает (wbmain.c, opt_needed): полный замер — по ухудшению
      * относительно лучшей замеченной задержки opt_base_rtt или раз в WB_OPT_FULL_S (opt_full_at). */
-    time_t opt_full_at;
+    int64_t opt_at, opt_full_at; /* BOOTTIME, сроки дешёвой и полной проверки */
     int opt_base_rtt;
     struct wb_candidate key_point; /* reuse a proved endpoint during this owner run, without another scan */
     struct wb_shape key_shape;
-    int repair_missed;          /* failed repair cycle with transport down (not a geo rejection) */
     int replaced;               /* замен подряд без успеха */
     int pt_saved;               /* колония и страна точки записаны в .pt */
     int awg;                    /* член awg (transport: awg); иначе MASQUE */
@@ -73,10 +74,10 @@ struct member {
     unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
     struct wb_mq *mq;           /* туннель MASQUE (transport: masque) */
     long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
-    time_t bad_until;
+    int64_t bad_until;          /* BOOTTIME, без скачков настенных часов */
     const char *reg_error;
     char reg_reason[256];
-    time_t reg_retry;
+    int64_t reg_retry;          /* BOOTTIME */
 };
 
 struct wb {
@@ -87,7 +88,6 @@ struct wb {
     struct member *m;
     size_t n;
     struct member scan;         /* своя регистрация замера awg: точки мерятся не ключом живого туннеля */
-    time_t opt_at;              /* следующий замер «самой быстрой точки» */
     int ns;
     int obfs;
     FILE *snapshot;

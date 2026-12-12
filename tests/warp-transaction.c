@@ -4,15 +4,27 @@
 #include <assert.h>
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
 static int refreshes, staged_refreshes, withdrawn, fallback_trace;
-static int live_traces, live_trace_fail;
+static pthread_mutex_t *probe_lock;
+static int locked_ping, owner_errors;
+static void check_owner(int ok, const char *name) {
+    if (!ok) {
+        fprintf(stderr, "FAIL owner: %s\n", name);
+        owner_errors++;
+    }
+}
+static int live_traces, live_trace_fail, repair_traces;
+static int echo_mode, second_echo;
 static const char *live_colo;
 static int64_t last_handshake;
-static int key_fixture, key_attempts, key_reject;
+static int key_fixture, key_attempts, key_reject, unexpected_posts, forbid_post;
 static int64_t verify_offset;
+static int bootstrap_calls, rotation_race;
+static const struct wb_reg foreign = {.priv = "foreign", .peer_pub = "peer", .v4 = "10.0.0.9"};
 #ifdef WB_TEST_OFFLINE
 static int priority_fixture;
 static int64_t rotate_provisioned_at;
-int pk_status_write(const struct pk_out *po, const char *json) {
+const char *steer_state_dir(void) { abort(); }
+int __wrap_pk_status_write(const struct pk_out *po, const char *json) {
     (void)po;
     FILE *f = fopen("owner-state.json", "w");
     assert(f && fputs(json, f) >= 0 && !fclose(f));
@@ -45,6 +57,7 @@ static struct wb_mq_cfg last_cfg;
 uint64_t __wrap_wb_mq_reconfigure(struct wb_mq *m, const struct wb_mq_cfg *cfg) {
     assert(m);
     last_cfg = *cfg;
+    if (cfg->session) cfg->session(cfg->session_arg, 1);
     ms.generation++;
     ms.connected_ms = 123;
     return ++ms.connected_ticket;
@@ -69,8 +82,10 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
         holds = 1;
     }
     if (q->op == OG_RELEASE) {
+        if (!holds && fault == 6) return OG_DENIED;
         assert(holds);
         holds = 0;
+        if (fault == 6) return OG_LOST;
     }
     if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
         assert(holds);
@@ -91,6 +106,7 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
         }
         step = q->op == OG_REFRESH_NEXT ? 1 : 2;
         if (fault == 5 && step == 1) last_handshake = 0;
+        if (fault == 7 && step == 2) return OG_IO;
         if (fault == 1 && step == 1)
             return OG_IO;
         if (fault == 4 && step == 1)
@@ -123,12 +139,24 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
     (void)pace;
     (void)wait;
     assert(!strcmp(dev, "slotdev"));
+    if (probe_lock) {
+        if (pthread_mutex_trylock(probe_lock)) locked_ping++;
+        else pthread_mutex_unlock(probe_lock);
+    }
     probes++;
+    if (fault == 13 && step == 1) verify_offset += 45;
+    if (echo_mode) {
+        int second = !strcmp(dst, "8.8.8.8");
+        second_echo += second;
+        *pg = (struct wb_ping){.sent = count, .got = echo_mode == 1 && second};
+        return 0;
+    }
     ms.rx++;
     ms.tx++;
     if (key_fixture && !last_handshake) {
         verify_offset += 31;
-        *pg = (struct wb_ping){0};
+        *pg = (struct wb_ping){.sent = 2, .got = fault == 9};
+        if (fault == 10) return -1;
     } else {
         if (fault == 5 && step == 1) verify_offset += 31; /* echo cannot replace the handshake proof */
         *pg = (struct wb_ping){.got = 1, .rtt = 12};
@@ -138,6 +166,7 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
 int __wrap_awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx) {
     (void)ns;
     assert(!strcmp(dev, "slotdev"));
+    if (fault == 8 && step == 2) return -1;
     *hs = last_handshake;
     *rx = key_fixture && !last_handshake ? 0 : 4;
     *tx = 4;
@@ -154,6 +183,10 @@ int __wrap_wb_trace_dev(const char *dev, struct wb_pt *p, const _Atomic int *own
 #else
     (void)owner_stop;
 #endif
+    if ((fault == 13 || fault == 14) && step == 1) {
+        repair_traces++;
+        return -1;
+    }
     memset(p, 0, sizeof *p);
     p->warp = p->warp_known = 1;
     strcpy(p->seen, "DE");
@@ -199,6 +232,8 @@ int wb_mq_start(const struct wb_mq_cfg *cfg, struct wb_mq **out, char *why, size
 }
 /* The registration transaction is wrapped below; none of these may run. */
 int wb_ns_new(void) { abort(); }
+int wb_ns_enter(int ns, int *old) { (void)ns; (void)old; abort(); }
+void wb_ns_leave(int old) { (void)old; abort(); }
 int wb_mq_probe(const struct wb_mq_cfg *cfg, int timeout, int *rtt, char *why, size_t n) {
     (void)cfg; (void)timeout; (void)rtt; (void)why; (void)n;
     abort();
@@ -220,15 +255,31 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
                               const struct wb_route *rt, struct wb_reg *r, char *why, size_t n, wb_reg_guard guard,
                               const void *owner, const struct wb_reg_plan *plan) {
     assert(plan && plan->n && plan->verify);
+    if (!rotate) {
+        assert(!strcmp(path, "./bootstrap.reg") && !deadline);
+        bootstrap_calls++;
+        snprintf(why, n, "registration_failed");
+        return -1;
+    }
     assert(deadline > mono_s() && deadline <= mono_s() + 300);
     (void)etc;
     assert(rt->mark == 123 && strstr(path, ".rotate") && rotate);
     assert(!deny && guard && owner);
+    if (forbid_post) {
+        unexpected_posts++;
+        snprintf(why, n, "registration_failed");
+        return -1;
+    }
     if (plan->reregister) {
         assert(key_fixture && !strcmp(rotate, "cf.3") && !mq && !holds);
         const struct reg_probe *probe = plan->arg;
         assert(!strcmp(probe->ip, "192.0.2.79") && probe->port == 987 && probe->obfs &&
                probe->pair.mask == 2 && probe->pair.junk == 1);
+        if (key_reject == 3) {
+            snprintf(why, n, "busy");
+            return -1;
+        }
+        assert(plan->on_admit && !plan->on_admit(plan->arg));
         key_attempts++;
         if (key_reject == 1) {
             block_budget();
@@ -241,6 +292,16 @@ int __wrap_wb_provision_until(int64_t deadline, const char *etc, const char *pat
         }
         *r = (struct wb_reg){.priv = "repaired", .peer_pub = "new-peer", .v4 = "10.0.0.8", .verified = "1"};
         return wb_reg_save(path, r);
+    }
+    if (rotation_race) {
+        if (rotation_race == 1) {
+            assert(!wb_reg_save(path, &foreign));
+            snprintf(why, n, "busy");
+            return -1;
+        }
+        *r = (struct wb_reg){.priv = "own", .peer_pub = "peer", .v4 = "10.0.0.4"};
+        if (rotation_race == 3) assert(!wb_reg_save("cf-1.reg", &foreign));
+        return wb_reg_save(path, rotation_race == 2 ? &foreign : r);
     }
     if (++calls > postlimit) {
         block_budget();
@@ -328,6 +389,20 @@ static void act(int a) {
     change_one(&w, members, &job, &result, mono_s() + 100, NULL);
     assert(!holds);
 }
+static void competing_registration(void) {
+    for (rotation_race = 1; rotation_race <= 3; rotation_race++) {
+        int before = probes;
+        act(WB_ROTATE);
+        check_owner(result.error && probes == before &&
+                    wb_reg_matches_disk(rotation_race == 3 ? "cf-1.reg" : "cf-1.rotate", &foreign),
+                    rotation_race == 1 ? "busy сохраняет чужую ротацию" :
+                    rotation_race == 2 ? "не импортируем подменённый ключ" : "изменилась исходная регистрация");
+        unlink("cf-1.rotate");
+        assert(!wb_reg_save(members->reg_path, &members->reg));
+    }
+    rotation_race = 0;
+    assert(!owner_errors);
+}
 static void scheduler(void) {
     static struct pk_out po;
     strcpy(po.tun.name, "cf");
@@ -373,7 +448,21 @@ static void scheduler(void) {
     block_budget();
     auto_one(&w, 0, 0);
     assert(s->attempts == 2 && calls == before && !strcmp(m->paused, "rate_limited"));
-    fake.up += 4501;
+    was = wan_checks;
+    int requests = info_calls;
+    fake.up += 4499;
+    auto_one(&w, 0, 0);
+    assert(requests == info_calls && was == wan_checks && s->attempts == 2);
+    fake.up += 2;
+    /* POST уже прошёл, от провайдера остался повтор PATCH после 429.
+     * Суточный запрет относится к следующему POST этого слота. */
+    struct wb_budget ledger;
+    int64_t wait;
+    assert(!wb_budget_lock(&ledger, ".", &fake));
+    assert(!wb_budget_admit(&ledger, 1, m->name, WB_INTERVAL, WB_DAILY, &wait));
+    wb_budget_end(&ledger);
+    struct wb_reg pending = {.priv = "candidate", .peer_pub = "peer", .v4 = "10.0.0.4", .step = "enable"};
+    assert(!wb_reg_save("cf-1.rotate.pending", &pending));
     postlimit = calls;
     auto_one(&w, 0, 0);
     assert(s->attempts == 3 && calls == before + 1 && !strcmp(s->result, "rate_limited"));
@@ -382,6 +471,7 @@ static void scheduler(void) {
     fake.up += 4501;
     auto_one(&w, 0, 0);
     assert(s->attempts == 4 && calls == before + 2);
+    assert(!unlink("cf-1.rotate.pending"));
     fake.up += 4501;
     auto_one(&w, 0, 0);
     assert(calls == before + 2);
@@ -392,6 +482,24 @@ static void scheduler(void) {
     m->ok = 1;
     puts("PASS scheduled owner: not in use/pin/WAN/over, two repicks, pre-existing cooldown vs charged 429, 4th "
          "exhausted");
+}
+static void optimization(void) {
+    struct member *m = members;
+    int before = probes;
+    m->opt_full_at = mono_s() + WB_OPT_FULL_S;
+    m->opt_base_rtt = 12;
+    probe_lock = &w.counters;
+    check_owner(!auto_one(&w, 0, 1), "до срока нет перебора");
+    probe_lock = NULL;
+    check_owner(probes == before + 1 && !locked_ping, "дешёвая проба без блокировки счётчиков");
+    verify_offset += WB_OPT_FULL_S;
+    check_owner(opt_needed(&w, m), "шесть часов по BOOTTIME");
+    m->opt_full_at = 1;
+    offline = 1;
+    assert(!auto_one(&w, 0, 1));
+    check_owner(m->opt_full_at == 1, "отказ WAN до разведки не переносит срок");
+    offline = 0;
+    verify_offset -= WB_OPT_FULL_S;
 }
 static void masque_rotate(void) {
     struct member *m = members;
@@ -412,6 +520,13 @@ static void masque_rotate(void) {
     act(WB_ROTATE);
     assert(!result.error && ms.connected_ticket && last_cfg.priv[0] != 0 && last_cfg.mark == 123 &&
            !strcmp(last_cfg.v4, "10.0.0.8") && !strcmp(last_cfg.ep, m->ip));
+    struct wb_slot intent;
+    assert(!wb_slot_start(&intent, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&intent) &&
+           !wb_slot_decide(&intent, WB_SWITCHING));
+    m->strict = m->recovery = 1;
+    recovery_run(&w, m, 1);
+    assert(!m->recovery && !holds);
+    check_owner(m->geo.enabled && m->geo.verdict == -1, "после replay CONNECT допускает новую строгую проверку");
     puts("PASS MASQUE owner rotates registration, assigned address and P-256 together; verified ticket/traffic");
 }
 static void choose(void) {
@@ -423,14 +538,17 @@ static void choose(void) {
     w.candidates.pt[0] = a;
     w.candidates.pt[1] = b;
     w.tol_ms = 10;
-    assert(!replacement(&w, m, 1) && replacement(&w, m, 0));
+    assert(!replacement(&w, m, 1, 0) && replacement(&w, m, 0, 0));
     strcpy(m->bad_ip, b.ip);
     m->bad_port = b.port;
-    m->bad_until = time(NULL) + 100;
-    assert(!replacement(&w, m, 0));
+    m->bad_until = mono_s() + 100;
+    check_owner(!replacement(&w, m, 0, 0) && mq_point_busy(&w, m, b.ip, b.port), "пауза снятой точки по BOOTTIME");
+    verify_offset += 101;
+    check_owner(replacement(&w, m, 0, 0) && !mq_point_busy(&w, m, b.ip, b.port), "повтор после паузы точки");
+    verify_offset -= 101;
     m->bad_until = 0;
     w.candidates.pt[1].rtt = 2;
-    assert(replacement(&w, m, 1));
+    assert(replacement(&w, m, 1, 0));
     w.candidates.n = 3;
     struct wb_candidate *shared = w.candidates.pt + 1, *other = w.candidates.pt + 2;
     strcpy(shared->colo, "FRA");
@@ -438,9 +556,40 @@ static void choose(void) {
     *other = *shared;
     strcpy(other->colo, "AMS");
     other->port = 501;
-    assert(replacement(&w, m, 0) == other);
+    assert(replacement(&w, m, 0, 0) == other);
     w.candidates.n = 2;
-    assert(replacement(&w, m, 0) == shared);
+    assert(replacement(&w, m, 0, 0) == shared);
+}
+static void repair_rollback(void) {
+    struct member *m = members;
+    m->strict = 0;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("scan snapshot", w.snapshot) >= 0 && !fflush(w.snapshot));
+    postlimit = calls + 1;
+    for (int i = 0; i < 2; i++) {
+        struct wb_work work = job;
+        work.t.slot = 1;
+        work.t.act = i ? WB_ROTATE : WB_REPICK;
+        struct wb_row row = {.slot = 1};
+        struct key_switch key = {0};
+        fault = 13 + i;
+        m->ok = 0;
+        repair_traces = 0;
+        change_one(&w, m, &work, &row, mono_s() + 420, &key);
+        struct wb_slot intent;
+        char ep[80];
+        check_owner(repair_traces == 1 && row.error && !strcmp(row.error, "geo_unknown") &&
+                    !strcmp(row.state, "rolled_back") && row.preserved && !m->recovery && m->ok && !holds &&
+                    !strcmp(m->reg.priv, "old") && wb_reg_matches_disk(m->reg_path, &m->reg) &&
+                    !wb_conf_endpoint(m->conf_path, ep, sizeof ep) && !strcmp(ep, "192.0.2.7:777") &&
+                    wb_slot_read(&intent, dir, m->stem) == 1,
+                    i ? "откат ключа и точки при сбое геопроверки" : "геопроверка после эха на 45-й секунде и откат");
+    }
+    fault = 0;
+    m->strict = 1;
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    assert(!owner_errors && calls == postlimit);
 }
 static void recovery_repick(void) {
     struct member *m = members + 2;
@@ -455,8 +604,10 @@ static void recovery_repick(void) {
         assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_ready && !m->ok);
     assert(refreshes - before == WB_RECOVERY_REFRESHES);
     fault = 0;
+    assert(!auto_one(&w, 2, 0)); /* после восстановления действует та же пауза */
+    fake.up += w.policy.delay;
     /* A failed discovery leaves the intent and opens a manual-action window. */
-    assert(auto_one(&w, 2, 0) && m->recovery && m->recovery_retry > mono_s());
+    assert(auto_one(&w, 2, 0) && m->recovery && wf_wait(&w.fix.slot[2], &fake) == w.policy.delay);
     assert(!auto_one(&w, 2, 0) && refreshes - before == WB_RECOVERY_REFRESHES);
     assert(!wb_slot_read(&s, dir, m->stem) && !strcmp(s.r.id, job.t.id));
 
@@ -474,6 +625,7 @@ static void recovery_repick(void) {
     assert(w.snapshot && fileno(w.snapshot) == 0 && !fcntl(0, F_SETFD, FD_CLOEXEC));
     assert(fputs("scan snapshot", w.snapshot) >= 0 && !fflush(w.snapshot));
     m->recovery_retry = 0;
+    fake.up += w.policy.delay;
     assert(auto_one(&w, 2, 0) && !m->recovery && m->ok && !strcmp(m->ip, "192.0.2.75") && m->port == 987);
     assert(refreshes - before == WB_RECOVERY_REFRESHES && staged_refreshes == staged + 1);
     assert(wb_slot_read(&s, dir, m->stem) == 1);
@@ -481,6 +633,15 @@ static void recovery_repick(void) {
     assert(!wb_conf_pair(m->conf_path, &disk) && disk.mask == 2 && disk.junk == 1);
     assert(m->pair.mask == disk.mask && m->pair.junk == disk.junk && saved.mask == disk.mask && saved.junk == disk.junk);
     assert(!w.ports_stale && access("warp-ports", F_OK) < 0);
+    /* После обрыва разведка нашла только текущую пару с прежней маской.
+     * Ручной repick не меняется. Автомат должен проверить её ключом члена. */
+    m->ok = 0;
+    m->transport_down = forbid_post = w.obfs = 1;
+    assert(wf_reset(&w.fix.slot[2], &w.policy, &fake, time(NULL), 1));
+    fake.up += w.policy.delay;
+    assert(!replacement(&w, m, 0, 0));
+    assert(auto_one(&w, 2, 0) && m->ok && !unexpected_posts && staged_refreshes == staged + 2);
+    forbid_post = w.obfs = 0;
     fclose(w.snapshot);
     w.snapshot = NULL;
     puts("PASS AWG recovery: two failed refreshes, retry gap, closed stdin, stale port cache removed, verified pair persisted");
@@ -522,6 +683,85 @@ static int probe_fixture(void) {
     perror("fixture diagnostic send");
     return 1;
 }
+static void uncertain_switch(void) {
+    struct member *m = members + 2;
+    const char *why[] = {"откат не запустился", "при откате недоступны счётчики", "эхо прошло без метки времени",
+                         "эхо не отправлено", "запрет ротации по расписанию", "первая попытка по расписанию"};
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("dead key", w.snapshot) >= 0 && !fflush(w.snapshot));
+    forbid_post = w.obfs = 1;
+    for (int i = 0; i < 6; i++) {
+        w.scheduled = i >= 4;
+        w.policy.rotate = i == 4 ? 0 : 3;
+        w.fix.key[2] = (struct wf_key){0};
+        w.fix.slot[2] = (struct wf_state){.dead = 1};
+        m->ok = 0;
+        m->transport_down = 1;
+        m->fails = WB_FAILS;
+        last_handshake = unexpected_posts = 0;
+        key_fixture = 1;
+        fault = i + 7;
+        assert(auto_one(&w, 2, 0) && !holds);
+        check_owner(!unexpected_posts && !w.fix.key[2].rejected && !w.fix.slot[2].running, why[i]);
+        fault = key_fixture = 0;
+        if (m->recovery) recovery_one(&w, m);
+        assert(!m->recovery);
+    }
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    w.scheduled = forbid_post = w.obfs = 0;
+    w.fix.slot[2] = (struct wf_state){0};
+    assert(!owner_errors);
+}
+static void failed_discovery(void) {
+    struct member *m = members + 2;
+    m->ok = 0;
+    m->transport_down = 1;
+    forbid_post = 1;
+    /* Не удалось запустить процесс разведки. До смены точки и проверки
+     * ключа дело не дошло, независимо от формата сохранённого профиля. */
+    for (int verified = 1; verified >= 0; verified--) {
+        if (verified) strcpy(m->reg.verified, "1");
+        else m->reg.verified[0] = 0;
+        assert(!wb_reg_save(m->reg_path, &m->reg));
+        unexpected_posts = 0;
+        w.fix.slot[2] = (struct wf_state){.dead = 1};
+        for (int i = 0; i < 3; i++) {
+            m->fails = WB_FAILS;
+            fake.up += w.policy.delay;
+            auto_one(&w, 2, 0);
+        }
+        check_owner(!unexpected_posts && !w.fix.key[2].rejected,
+                    verified ? "сбой разведки не запускает третью ротацию" : "сбой разведки не бракует старый профиль");
+    }
+    forbid_post = 0;
+    m->ok = 1;
+    m->transport_down = m->fails = 0;
+    assert(!owner_errors);
+}
+static void resumed_key(void) {
+    struct member *m = members + 2;
+    struct wb_slot s;
+    assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) &&
+           !wb_slot_decide(&s, WB_SWITCHING));
+    m->ok = 0;
+    m->recovery = m->recovery_ready = m->transport_down = 1;
+    struct wf_key *k = &w.fix.key[2];
+    *k = (struct wf_key){.rejected = 1, .attempts = WF_KEY_MAX, .anchor = fake};
+    strcpy(m->paused, "rate_limited");
+    m->retry_at = fake.up + 3600;
+    forbid_post = 1;
+    unexpected_posts = 0;
+    fake.up += WF_KEY_INTERVAL;
+    assert(!wf_save(dir, "cf", &w.fix));
+    last_handshake = 0;
+    auto_one(&w, 2, 0);
+    check_owner(m->ok && !m->recovery && !m->paused[0] && !m->retry_at && !unexpected_posts &&
+                !wf_load(dir, "cf", &w.fix) && !k->rejected && !k->attempts &&
+                wb_slot_read(&s, dir, m->stem) == 1, "старый ключ снова работает во время паузы");
+    assert(!owner_errors);
+    forbid_post = 0;
+}
 static void rejected_key_repair(void) {
     struct member *m = members + 2;
     struct wb_slot s;
@@ -530,6 +770,9 @@ static void rejected_key_repair(void) {
     assert(!wb_reg_save(m->reg_path, &m->reg));
     assert(!wb_slot_start(&s, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&s) && !wb_slot_decide(&s, WB_SWITCHING));
     m->recovery = 1;
+    w.policy.delay = 300;
+    w.fix.slot[2] = (struct wf_state){0};
+    m->recovery_retry = 0;
     key_fixture = w.obfs = key_reject = 1;
     for (unsigned i = 0; i < WB_RECOVERY_REFRESHES; i++)
         assert(auto_one(&w, 2, 0) && m->recovery && !m->ok);
@@ -537,14 +780,24 @@ static void rejected_key_repair(void) {
     w.snapshot = tmpfile();
     assert(w.snapshot && fputs("dead key", w.snapshot) >= 0 && !fflush(w.snapshot));
     int staged = staged_refreshes, old = refreshes;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        fake.up += w.policy.delay - 1;
+        auto_one(&w, 2, 0);
+        assert(staged_refreshes == staged + attempt - 1 && !key_attempts);
+        fake.up++;
+        assert(auto_one(&w, 2, 0) && m->recovery && !m->ok && !key_attempts);
+        assert(staged_refreshes == staged + attempt && refreshes >= old + attempt);
+        assert(!wf_load(dir, "cf", &w.fix) && w.fix.slot[2].attempts == attempt && w.fix.key[2].rejected);
+    }
+    fake.up += w.policy.delay;
     assert(auto_one(&w, 2, 0) && key_attempts == 1 && m->recovery && !m->ok);
-    assert(staged_refreshes == staged + 1 && refreshes == old + 1); /* old key failed, including rollback */
-    assert(!strcmp(w.fix.slot[2].result, WB_KEY_REJECTED) && !strcmp(m->paused, "rate_limited"));
+    assert(w.fix.slot[2].attempts == 3);
+    assert(!strcmp(w.fix.slot[2].result, "rate_limited") && !strcmp(m->paused, "rate_limited"));
     assert(!strcmp(m->reg.priv, "old") && !holds);
     fclose(w.snapshot);
     w.snapshot = NULL; /* retries must not require another scan */
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].rejected && w.fix.key[2].attempts == 1);
-    fake.up += WF_KEY_INTERVAL - 1;
+    fake.up += w.policy.delay - 1;
     auto_one(&w, 2, 0);
     assert(key_attempts == 1);
     fake.up++;
@@ -552,28 +805,40 @@ static void rejected_key_repair(void) {
     assert(key_attempts == 1 && !strcmp(m->paused, "rate_limited"));
     fake.up += 4500;
     key_reject = 2;
+    offline = 1;
+    auto_one(&w, 2, 0);
+    check_owner(key_attempts == 1 && w.fix.key[2].attempts == 1 && !strcmp(m->paused, "wan_unavailable"),
+                "отказ WAN не тратит попытку ключа");
+    offline = 0;
+    assert(!owner_errors);
+    key_reject = 3;
+    auto_one(&w, 2, 0);
+    check_owner(key_attempts == 1 && !wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 1 &&
+                !w.fix.slot[2].running && !strcmp(m->paused, "busy"), "гонка за бюджет не тратит попытку ключа");
+    assert(!owner_errors);
+    key_reject = 2;
     assert(auto_one(&w, 2, 0) && key_attempts == 2 && m->recovery);
     assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == 2);
-    fake.up += WF_KEY_INTERVAL;
+    assert(w.fix.slot[2].attempts == 4);
+    fake.up += WB_DAY - 1;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 2);
+    fake.up++;
+    assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->recovery);
+    assert(!wf_load(dir, "cf", &w.fix) && w.fix.key[2].attempts == WF_KEY_MAX);
+    fake.up += WB_DAY - 1;
+    auto_one(&w, 2, 0);
+    assert(key_attempts == 3);
+    fake.up++;
     key_reject = 0;
-    assert(auto_one(&w, 2, 0) && key_attempts == 3 && !m->recovery && m->ok && !holds);
-    assert(staged_refreshes == staged + 2 && refreshes == old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
+    assert(auto_one(&w, 2, 0) && key_attempts == 4 && !m->recovery && m->ok && !holds);
+    assert(staged_refreshes == staged + 3 && refreshes > old + 1 && wb_slot_read(&s, dir, m->stem) == 1);
     assert(!strcmp(m->ip, "192.0.2.79") && !strcmp(m->reg.priv, "repaired") && !strcmp(m->reg.verified, "1"));
     assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[2].rejected && !w.fix.key[2].attempts &&
            !strcmp(w.fix.slot[2].result, "reregistered"));
 
-    /* No scout is available: the unverified key gets one ordinary repair cycle before re-registration. */
-    fake.up += WF_KEY_INTERVAL;
-    m->reg.verified[0] = 0;
-    assert(!wb_reg_save(m->reg_path, &m->reg));
-    m->ok = 0;
-    m->transport_down = 1;
-    m->fails = WB_FAILS;
-    assert(auto_one(&w, 2, 0) && key_attempts == 3 && m->repair_missed);
-    m->fails = WB_FAILS;
-    assert(auto_one(&w, 2, 0) && key_attempts == 4 && m->ok && !m->repair_missed);
     key_fixture = w.obfs = 0;
-    puts("PASS dead key: fresh scout, failed rollback, same endpoint/pair, durable cooldown/429, unverified fallback");
+    puts("PASS dead key: fresh scout, failed rollback, same endpoint/pair, durable cooldown/429");
 }
 static void country_repair(void) {
     struct member *m = members;
@@ -608,10 +873,33 @@ static void country_repair(void) {
     fallback_trace = 0;
     assert(!result.error && !withdrawn && !m->country_withdrawn && m->ok &&
            !strcmp(m->ip, "192.0.2.77") && !strcmp(m->country_reason, WB_COUNTRY_RESERVE));
-    assert(!replacement(&w, m, 0));
+    assert(!replacement(&w, m, 0, 0));
     fclose(w.snapshot);
     w.snapshot = NULL;
     puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");
+}
+static void awg_liveness(void) {
+    struct member *m = members;
+    live_colo = "HEL";
+    last_handshake = time(NULL) - 301;
+    check_owner(!member_alive(m), "старое рукопожатие, но есть эхо");
+    last_handshake = time(NULL);
+    echo_mode = 1;
+    live_trace_fail = 1;
+    check_owner(member_alive(m) == 1 && second_echo == 1, "отвечает только второй адрес");
+    echo_mode = 2;
+    live_trace_fail = 0;
+    check_owner(!member_alive(m), "HTTPS без эха");
+    m->strict = 1;
+    m->geo.enabled = m->geo.verdict = 1;
+    m->geo.sampled = time(NULL);
+    check_owner(!member_alive(m) && !m->geo.enabled, "старый допуск при отказе эха");
+    m->strict = echo_mode = live_traces = 0;
+    last_handshake = 0;
+    check_owner(!member_alive(m), "нет первого рукопожатия");
+    last_handshake = time(NULL);
+    live_traces = 0;
+    assert(!owner_errors);
 }
 static void live_country(void) {
     struct member *m = members;
@@ -621,6 +909,18 @@ static void live_country(void) {
     live_colo = "DME";
     reset_live_geo(m);
     assert(member_alive(m) == 1 && live_traces == 1 && m->verdict == 1 && m->observed_at);
+
+    check_owner(m->country_reason && !strcmp(m->country_reason, WB_COUNTRY_RESERVE),
+                "повторное обнаружение резерва без фильтра");
+    check_owner(!auto_one(&w, 0, 0), "после выбора резерва выдерживается пауза");
+    verify_offset += w.policy.delay;
+    w.snapshot = tmpfile();
+    assert(w.snapshot && fputs("country miss", w.snapshot) >= 0 && !fflush(w.snapshot));
+    check_owner(auto_one(&w, 0, 0) && m->ok && !strcmp(m->ip, "192.0.2.77"),
+                "ищем зарубежную точку и сохраняем резерв");
+    fclose(w.snapshot);
+    w.snapshot = NULL;
+    assert(!owner_errors);
 
     /* A new helper after apply has no live sample/deadline even with the same endpoint. */
     w.xcc_n = 1;
@@ -643,6 +943,10 @@ static void live_country(void) {
     free(json);
 
     int staged = staged_refreshes, before = refreshes;
+    m->opt_base_rtt = 37;
+    FILE *log = tmpfile();
+    int saved = dup(2);
+    assert(log && saved >= 0 && dup2(fileno(log), 2) == 2);
     const char *snapshots[] = {"country miss", "country reserve", "live geo", "live geo", "live geo"};
     for (int i = 0; i < 5; i++) {
         w.snapshot = tmpfile();
@@ -662,6 +966,16 @@ static void live_country(void) {
         w.snapshot = NULL;
     }
     assert(!strcmp(m->ip, "192.0.2.75") && !m->observed_at && !m->country_reason);
+    assert(!fflush(stderr) && dup2(saved, 2) == 2);
+    close(saved);
+    rewind(log);
+    char line[1024];
+    int reasons = 0;
+    while (fgets(line, sizeof line, log))
+        reasons += strstr(line, "не проходит фильтр стран") != NULL;
+    fclose(log);
+    check_owner(reasons == 5, "причина каждого геоподбора в журнале");
+    check_owner(m->opt_base_rtt <= 0, "новая точка не наследует задержку старой");
     live_colo = "HEL";
     live_trace_fail = 1;
     assert(member_alive(m) == 1 && !m->observed_at && m->verdict == -1);
@@ -678,6 +992,30 @@ static void live_country(void) {
     puts("PASS live WARP geo: ICMP/trace, apply/reset, country vs loc, no-candidate reserve, rollback and verified switch");
 }
 #ifdef WB_TEST_OFFLINE
+static void owner_paths(void) {
+    char dir[530] = ".", err[128];
+    while (strlen(dir) < 497) strcat(dir, "/.");
+    const char doc[] = "{\"members\":[{\"name\":\"cf.1\"}]}";
+    struct pkj *out = pkj_parse(doc, strlen(doc), err, sizeof err);
+    assert(out);
+    struct pk_out po = {.kind = "warp", .output = out, .plugin_state = ".", .etc = dir};
+    strcpy(po.tun.name, "cf");
+    for (int pass = 0; pass < 3; pass++) {
+        struct wb cfg = {0};
+        int rc = load(&cfg, &po);
+        if (!pass) {
+            assert(!rc);
+            check_owner(cfg.policy.delay == 300, "пауза ремонта по умолчанию 5 минут");
+            check_owner(strstr(cfg.m->conf_path, "/warp/cf-1.conf") && strstr(cfg.m->reg_path, "/warp/cf-1.reg") &&
+                        strstr(cfg.scan.reg_path, "/warp/cf-scan.reg"), "полные пути слота и разведки");
+        } else check_owner(rc == 2, "отказ при переполнении пути каталога");
+        if (cfg.n) pthread_mutex_destroy(&cfg.m->live);
+        free(cfg.m);
+        if (!pass) strcat(dir, "/././././././././././.");
+        else { po.etc = "."; po.plugin_state = dir; }
+    }
+    pkj_free(out);
+}
 static void *priority_repair(void *arg) {
     struct wb *w = arg;
     assert(background_enter(w));
@@ -685,7 +1023,7 @@ static void *priority_repair(void *arg) {
     pthread_mutex_lock(&members->live);
     auto_one(w, 0, 0);
     wb_member_done(w, members, 1);
-    assert(!strcmp(w->fix.slot[0].result, WB_CANCEL_OWNER) && !members->repair_missed);
+    assert(!strcmp(w->fix.slot[0].result, WB_CANCEL_OWNER) && !w->fix.key[0].rejected);
     background_leave(w);
     return NULL;
 }
@@ -698,7 +1036,20 @@ static int owner_priority(int fd, int switching) {
     w.po = &po;
     w.fix.version = WF_VERSION;
     members->ok = 0;
+    if (switching == 2) {
+        w.fix.key[0] = (struct wf_key){.rejected = 1, .attempts = WF_KEY_MAX, .anchor = fake};
+        strcpy(w.fix.slot[0].result, WB_KEY_REJECTED);
+        strcpy(members->paused, WB_KEY_REJECTED);
+        assert(!fix_save(&w));
+        reset_worker(&w);
+        assert(!wf_load(dir, "cf", &w.fix) && !w.fix.key[0].rejected && !w.fix.key[0].attempts);
+        assert(wf_key_wait(w.fix.key, &fake) == WF_KEY_INTERVAL && !members->paused[0]);
+        assert(!strcmp(w.fix.slot[0].result, WB_KEY_REJECTED) && !calls && !probes);
+        return 0;
+    }
     members->fails = WB_FAILS;
+    w.policy = (struct wf_policy){300, 4, 3};
+    w.fix.slot[0].dead = 1;
     w.snapshot = tmpfile();
     assert(w.snapshot && !fcntl(fileno(w.snapshot), F_SETFD, FD_CLOEXEC) &&
            fputs(switching ? "scan snapshot" : "priority scan", w.snapshot) >= 0 && !fflush(w.snapshot));
@@ -726,15 +1077,58 @@ int main(int argc, char **argv) {
         return probe_fixture();
 #ifdef WB_TEST_OFFLINE
     if (argc == 4 && !strcmp(argv[1], "--owner-priority"))
-        return owner_priority(atoi(argv[2]), !strcmp(argv[3], "switch"));
+        return owner_priority(atoi(argv[2]), !strcmp(argv[3], "reset") ? 2 : !strcmp(argv[3], "switch"));
+#endif
+#ifdef WB_TEST_OFFLINE
+    owner_paths();
+    assert(!owner_errors);
 #endif
     init();
+    competing_registration();
+    struct wb_reg boot = {.priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                         .peer_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", .v4 = "192.0.2.9"};
+    assert(!wb_reg_save("./bootstrap.reg", &boot) && !wb_reg_boot_load("./bootstrap.reg", &boot, 1));
+    assert(!chmod("./bootstrap.reg", 0644) && wb_reg_boot_load("./bootstrap.reg", &boot, 1) < 0);
+    assert(!chmod("./bootstrap.reg", 0600) && !wb_reg_boot_load("./bootstrap.reg", &boot, 1));
+    assert(!wb_reg_save("./duplicate.reg", &boot));
+    assert(!identity_free(&w, "./bootstrap.reg", &boot));
+    assert(!unlink("./duplicate.reg") && !unlink("./bootstrap.reg"));
+    assert(wb_reg_boot_load("./bootstrap.reg", &boot, 1) == 1 && !strcmp(boot.v4, "172.16.0.3"));
+    assert(wb_reg_boot_load("./bootstrap.reg", &boot, 0) < 0 && !*boot.priv);
+    struct wb_reg partial = {.priv = "same"};
+    assert(!wb_reg_save("other.pending", &partial));
+    assert(!identity_free(&w, w.scan.reg_path, &partial));
+    assert(!unlink("other.pending") && identity_free(&w, w.scan.reg_path, &partial));
+    /* Слот всё ещё работает из .conf, но его .reg потерян. */
+    struct wb_conf orphan = {.reg = &foreign, .endpoint = "192.0.2.9:500", .addr = 1};
+    assert(!wb_conf_write("other-1.conf", &orphan));
+    assert(!identity_free(&w, w.scan.reg_path, &foreign));
+    /* После смены маски строка ключа идёт за длинной I1. */
+    struct wb_slot reshaped;
+    struct wb_shape shape = {0};
+    const char *mask;
+    assert(wb_mask(0, shape.i1, sizeof shape.i1, &mask));
+    struct wb_endpoint ep = {.ip = "192.0.2.9", .port = 500};
+    assert(!wb_slot_start(&reshaped, dir, "other-1", job.t.id, rev));
+    assert(!wb_image_peer(&reshaped.r.next, &ep, NULL, &shape));
+    assert(!wb_slot_stage(&reshaped) && !wb_slot_decide(&reshaped, WB_SWITCHING));
+    assert(!wb_slot_decide(&reshaped, WB_COMMITTED) && !wb_slot_publish(&reshaped) && !wb_slot_retire(&reshaped));
+    assert(!identity_free(&w, w.scan.reg_path, &foreign));
+    assert(!unlink("other-1.conf") && identity_free(&w, w.scan.reg_path, &foreign));
     FILE *old_mask = fopen("mask", "w");
     assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));
     struct wb_pair old_pair = mask_load(&w);
     assert(old_pair.mask == 5 && old_pair.junk == 0);
     assert(!unlink("mask"));
     choose();
+    struct member bootstrap = {.owner = &w, .reg_path = "./bootstrap.reg"};
+    assert(member_reg(&bootstrap) && bootstrap_calls == 1);
+    verify_offset += WB_REG_RETRY_S - 1;
+    assert(member_reg(&bootstrap) && bootstrap_calls == 1);
+    verify_offset += 2;
+    check_owner(member_reg(&bootstrap) && bootstrap_calls == 2, "повтор регистрации по BOOTTIME");
+    verify_offset -= WB_REG_RETRY_S + 1;
+    assert(!owner_errors);
     deny = 1;
     job.t.flags = WB_PIN_REQUEST;
     act(WB_APPLY);
@@ -829,11 +1223,26 @@ int main(int argc, char **argv) {
     assert(strstr(buf, "\"retry_after_s\":4500") && strstr(buf, "\"code\":\"rate_limited\"") &&
            strstr(buf, "\"message\":\"rate_limited: api.cloudflareclient.com: 403; edge-client-api.vercel.app: 429\""));
     scheduler();
+    optimization();
+    repair_rollback();
     recovery_repick();
+    failed_discovery();
+    uncertain_switch();
+    resumed_key();
     rejected_key_repair();
     country_repair();
+    awg_liveness();
     live_country();
     masque_rotate();
+    struct wb_slot pending;
+    assert(!wb_slot_start(&pending, dir, members->stem, job.t.id, rev) && !wb_slot_stage(&pending) &&
+           !wb_slot_decide(&pending, WB_SWITCHING));
+    members->recovery = 1;
+    fault = 6;
+    recovery_one(&w, members);
+    assert(!holds && wb_slot_read(&pending, dir, members->stem) == 1);
+    check_owner(!members->recovery && !members->ok, "утрата ответа RELEASE после удаления intent");
+    assert(!owner_errors);
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
          "gate and partial rotate all");
 }

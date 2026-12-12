@@ -8,6 +8,7 @@
         "min_interval_s": { "type": "integer", "minimum": 120, "maximum": 86400, "default": 120 },
         "router_max_24h": { "type": "integer", "minimum": 1, "maximum": 12, "default": 12 },
         "member_rotate_min_s": { "type": "integer", "enum": [86400], "default": 86400 },
+        "builtin_bootstrap": { "type": "boolean", "default": true },
         "fallback": { "type": "string", "enum": ["local_key_only", "allow_external_key"], "default": "local_key_only" }
       }
     }

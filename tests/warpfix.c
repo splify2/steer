@@ -25,8 +25,13 @@ int main(void) {
             s->running = 0;
             wf_event(&disk, 1, 100000 - a, "verify_timeout");
         }
-        c.up += 2 * p.delay;
-        assert(!wf_start(s, &p, &c));
+        for (int repeat = 0; repeat < 2; repeat++) {
+            c.up += WB_DAY - 1;
+            assert(!wf_start(s, &p, &c) && wf_wait(s, &c) == 1);
+            c.up++;
+            assert(wf_start(s, &p, &c) == 4 && s->attempts == 4);
+            s->running = 0;
+        }
         assert(!wf_observe(s, &p, &c, 500, 1, &streak));
         assert(wf_observe(s, &p, &c, 500, 1, &streak) && !s->dead && !s->attempts);
         strcpy(s->result, "rate_limited");
@@ -40,6 +45,11 @@ int main(void) {
         char path[] = "/tmp/wfix-XXXXXX";
         assert(mkdtemp(path));
         int dir = open(path, O_DIRECTORY);
+        struct wf_state saved = *s;
+        s->attempts = 4;
+        s->wait = WB_DAY;
+        assert(!wf_save(dir, "cf", &disk) && !wf_load(dir, "cf", &load));
+        *s = saved;
         assert(!wf_save(dir, "cf", &disk) && !wf_load(dir, "cf", &load) && !memcmp(&load, &disk, sizeof disk));
         assert(wf_save(dir, "../cf", &disk) < 0);
         if (!k) {
@@ -65,7 +75,18 @@ int main(void) {
             assert(wf_key_start(key, &c) == WF_KEY_MAX);
             assert(!wf_save(dir, "cf", &load) && !wf_load(dir, "cf", &load));
             c.up += WF_KEY_INTERVAL;
-            assert(!wf_key_start(key, &c) && wf_key_clear(key));
+            assert(!wf_key_start(key, &c));
+            c.up += WB_DAY - WF_KEY_INTERVAL - 1;
+            assert(wf_key_wait(key, &c) == 1 && !wf_key_start(key, &c));
+            c.up++;
+            assert(wf_key_start(key, &c) && key->attempts == WF_KEY_MAX);
+            assert(!wf_save(dir, "cf", &load) && !wf_load(dir, "cf", &load));
+            strcpy(c.boot, "again");
+            c.up = WB_DAY - 1;
+            assert(wf_key_wait(key, &c) == 1 && !wf_key_start(key, &c));
+            c.up++;
+            assert(wf_key_start(key, &c) && wf_key_clear(key));
+            c.up += WF_KEY_INTERVAL;
             key->rejected = 1;
             assert(wf_key_start(key, &c) == 1 && wf_key_clear(key));
             key->rejected = 1;

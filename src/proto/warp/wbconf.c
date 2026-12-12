@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,9 +155,13 @@ int wb_conf_pair(const char *path, struct wb_pair *p) {
 }
 
 int wb_conf_write(const char *path, const struct wb_conf *c) {
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    char tmp[PATH_MAX];
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= sizeof tmp) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    /* Ключ всегда пишем в новый файл с правами 0600. */
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) return -1;
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); unlink(tmp); return -1; }
@@ -175,7 +180,7 @@ int wb_conf_write(const char *path, const struct wb_conf *c) {
     fprintf(f, "\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0%s\nEndpoint = %s\n", r->peer_pub,
             c->addr && r->v6[0] ? ", ::/0" : "", c->endpoint);
     if (c->keepalive > 0) fprintf(f, "PersistentKeepalive = %d\n", c->keepalive);
-    int bad = fflush(f) != 0 || fsync(fileno(f)) != 0;
+    int bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
     bad |= fclose(f) != 0;
     if (bad || rename(tmp, path) != 0) { unlink(tmp); return -1; }
     return 0;

@@ -16,7 +16,6 @@
 #include "wbpolicy.h"
 #include "wbtask.h"
 #include "wbregpolicy.h"
-#include "wbbudget.h"
 #include "jsonw.h"
 
 #define DAY 86400
@@ -242,7 +241,7 @@ static int status(const struct pkj *ctx) {
     else
         fputs("null", stdout);
     fputs(",\"max_attempts\":", stdout);
-    if (!strcmp(mode, "scheduled"))
+    if (!strcmp(mode, "scheduled") || (!mq && !strcmp(mode, "legacy")))
         printf("%ld", num(pkj_get(keys, "repair"), "max_attempts", 4));
     else
         fputs("null", stdout);
@@ -771,9 +770,13 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         failure = "helper_unavailable";
         goto end;
     }
-    DIR *d = fdopendir(dup(dir));
-    if (!d)
+    int scan_fd = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    if (scan_fd < 0) goto end;
+    DIR *d = fdopendir(scan_fd);
+    if (!d) {
+        close(scan_fd);
         goto end;
+    }
     int ids = 0;
     struct dirent *ent;
     for (;;) {
@@ -793,8 +796,8 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
         }
         if (now - item.created >= DAY) {
             char detail[300];
-            const char *side[] = {":phase-", ":rows-"};
-            for (size_t k = 0; k < 2; k++) {
+            const char *side[] = {":phase-", ":rows-", ":result-"};
+            for (size_t k = 0; k < sizeof side / sizeof side[0]; k++) {
                 snprintf(detail, sizeof detail, "%s%s", side[k], ent->d_name);
                 if (unlinkat(dir, detail, 0) && errno != ENOENT) {
                     ids = -1;
@@ -808,8 +811,7 @@ static int perform(const struct pkj *ctx, const struct pk_args *a, int read_job,
             }
             if (ids < 0)
                 break;
-            snprintf(detail, sizeof detail, ":result-%s", ent->d_name);
-            if ((unlinkat(dir, detail, 0) && errno != ENOENT) || unlinkat(dir, ent->d_name, 0)) {
+            if (unlinkat(dir, ent->d_name, 0)) {
                 ids = -1;
                 break;
             }
@@ -898,8 +900,11 @@ int wb_control(const struct pk_args *a) {
     int rc = 0;
     struct pkj *req = NULL;
     if (!strcmp(a->cmd, "warp-caps")) {
-        struct wb_reg_policy p={WB_INTERVAL,WB_DAILY,0};
-        if(str(ctx,"router_etc") && wb_read_policy(str(ctx,"router_etc"),&p)) {pkj_free(ctx);return err("io_error");}
+        struct wb_reg_policy p;
+        if (wb_read_policy(str(ctx, "router_etc"), &p)) {
+            pkj_free(ctx);
+            return err("io_error");
+        }
         printf(
             "{\"schema\":1,\"ok\":true,\"api\":1,\"features\":[\"warp-status\",\"warp-action\",\"warp-job\",\"member_"
             "order\",\"optimization\",\"geo_policy\",\"metrics\"],\"transports\":[\"awg\",\"masque\"],\"sources\":["
@@ -908,8 +913,9 @@ int wb_control(const struct pk_args *a) {
             "255,\"body_bytes\":8192,\"jobs_24h\":128,\"retention_s\":86400,\"geo_ttl_s\":180,\"candidate_ttl_s\":600,"
             "\"scan_points\":64,\"all_timeout_s\":900},\"registration_policy\":{\"min_interval_s\":%d,\"router_max_"
             "24h\":%d,"
-            "\"member_rotate_min_s\":86400,\"fallback\":\"%s\"}}\n",
-            p.interval, p.daily, p.external ? "allow_external_key" : "local_key_only");
+            "\"member_rotate_min_s\":86400,\"builtin_bootstrap\":%s,\"fallback\":\"%s\"}}\n",
+            p.interval, p.daily, p.builtin_bootstrap ? "true" : "false",
+            p.external ? "allow_external_key" : "local_key_only");
     }
     else if (!strcmp(a->cmd, "warp-status"))
         rc = status(ctx);
