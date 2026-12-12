@@ -2,6 +2,8 @@
 #include "dnsd_int.h"
 #include "sindex.h"
 #include "jsonw.h"
+#include "monotime.h"
+#include <poll.h>
 
 /* ---- журнал имён: `steer dns-log` (команда dns-log управляющего сокета) ----------------
  *
@@ -292,9 +294,6 @@ void dlog_serve(void) {
         int c = accept(g_dlog_fd, NULL, NULL);
         if (c < 0) return;
         fcntl(c, F_SETFD, FD_CLOEXEC);
-        /* Принятый сокет наследует O_NONBLOCK слушающего только в BSD; в Linux — нет, но
-         * полагаться на это незачем: запись ниже идёт со сроком, а не с неблокирующим. */
-        fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK);
         struct dnsd_ucred uc;
         socklen_t l = sizeof(uc);
         if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &uc, &l) != 0 ||
@@ -305,13 +304,19 @@ void dlog_serve(void) {
         size_t n = 0;
         char *js = dlog_render(&n);
         if (js) {
-            struct timeval tv = { 0, 200000 };
-            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            /* SO_SNDTIMEO начинается с нуля с каждой частичной записью.
+             * Весь ответ должен укладываться в один срок. */
+            int64_t end = steer_mono_after(steer_mono_ms(), 200);
             size_t off = 0;
-            while (off < n) {
-                ssize_t w = send(c, js + off, n - off, MSG_NOSIGNAL);
-                if (w <= 0) break;
-                off += (size_t)w;
+            while (off < n && steer_mono_ms() < end) {
+                ssize_t w = send(c, js + off, n - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
+                struct pollfd p = { .fd = c, .events = POLLOUT };
+                int64_t left = end - steer_mono_ms();
+                if (left <= 0) break;
+                if (poll(&p, 1, (int)left) < 0 && errno != EINTR) break;
             }
             free(js);
         }

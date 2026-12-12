@@ -46,6 +46,10 @@ ssize_t __wrap_getrandom(void *buf, size_t n, unsigned flags) {
 /* Один UDP-вопрос совсем не ушёл на петлю. */
 ssize_t __real_send(int, const void *, size_t, int);
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
+    if (getenv("DNS_TEST_DLOG") && n > 2 && *(const char *)buf == '{') {
+        shift++;
+        return __real_send(fd, buf, 1, flags);
+    }
     if (slow_path && fd == slow_fd && access(slow_path, F_OK) != 0) {
         usleep(10000);
         errno = EAGAIN;

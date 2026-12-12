@@ -119,6 +119,14 @@ dns:
         self.assertEqual(self.client.recv(4096), reply(query(41, "late.test")))
         self.assertGreater(self.status()["other"]["pause"], 0)
 
+    def test_log_deadline(self):
+        self.start(env={"DNS_TEST_DLOG": "1"})
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(str(self.log.parent / "dnsd.sock"))
+            with s.makefile("rb") as f:
+                self.assertEqual(f.read(), b"{")
+
     def test_register(self):
         for slot in ("1", "2"):
             with self.subTest(slot=slot), self.udp() as port:
