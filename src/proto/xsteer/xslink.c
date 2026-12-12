@@ -446,6 +446,7 @@ static int pfx_str(uint32_t net, int plen, char *out, size_t outn) {
 int xs_link_render(const struct xs_conf *c, const struct xs_secrets *sec, const char *name,
                    char *out, size_t outn, char *err, size_t errn) {
     if (render_common(c, sec, err, errn) != 0) return -1;
+    if (c->trust.enabled) LFAIL("ссылка xs:// не переносит цепочку провайдера");
     const struct xs_peer *pe = &c->peer[0];
     char privu[XS_KEY_B64], pubu[XS_KEY_B64];
     key_encode_url(sec->priv, privu);
@@ -514,6 +515,23 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
     pfx_str(c->addr, c->addr_plen, ip, sizeof(ip));
     int o = snprintf(out, outn, "[Interface]\nPrivateKey = %s\nAddress = %s\n", privb, ip);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+    if (c->trust.enabled) {
+        char key[XS_KEY_B64 + 1], hex[2 * sizeof(c->trust.chain) + 1];
+        xs_key_encode(c->trust.root, key);
+        o += snprintf(out + o, outn - (size_t)o, "ProviderRoot = %s\n", key);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез корень");
+        if (c->trust.chain_n) {
+            for (size_t j = 0; j < c->trust.chain_n; j++)
+                snprintf(hex + 2*j, 3, "%02x", c->trust.chain[j]);
+            o += snprintf(out + o, outn - (size_t)o, "Certificate = %s\n", hex);
+            if (o < 0 || (size_t)o >= outn) LFAIL("не влез сертификат");
+        }
+        for (size_t j = 0; j < c->trust.revoked_n; j++) {
+            xs_key_encode(c->trust.revoked[j], key);
+            o += snprintf(out + o, outn - (size_t)o, "Revoked = %s\n", key);
+            if (o < 0 || (size_t)o >= outn) LFAIL("не влез отзыв");
+        }
+    }
     if (c->sni[0]) o += snprintf(out + o, outn - (size_t)o, "SNI = %s\n", c->sni);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (c->mtu)    o += snprintf(out + o, outn - (size_t)o, "MTU = %d\n", c->mtu);

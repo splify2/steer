@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include "xscert.h"
 
 /* Пиров в звезде на один хаб. Тридцать два, а не тысяча: это домашние роутеры, а поиск
  * пира по статическому ключу линейный (он зовётся раз на рукопожатие, то есть примерно
@@ -121,6 +122,7 @@ struct xs_peer {
 
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_conf {
+    struct xs_trust trust;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;
     int      mtu;               /* 0 — вывести из MTU канала через xs_mtu() */
@@ -180,7 +182,7 @@ struct xs_conf {
     int      unknown_n;
 };
 
-struct xs_secrets { uint8_t priv[32]; int has_priv; };
+struct xs_secrets { uint8_t priv[32]; int has_priv; int provider; };
 
 /* Разобрать текст. 0 — разобрано, -1 — отказ, и тогда в err лежит объяснение с номером
  * строки. Чистая функция: ни файлов, ни времени, ни exit() — поэтому её и проверяет стенд
