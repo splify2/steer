@@ -244,26 +244,6 @@ uint16_t pending_tag(const struct pending *p) {
                       (uint16_t)((p - g_pending) & PENDING_IDX_MASK));
 }
 
-/* Отпечаток СЕКЦИИ ВОПРОСА: имя, тип и класс, то есть всё, что делает вопрос вопросом.
- *
- * Зачем он есть. Ответ приходит на общий сокет, и единственное, чем он связан со своим
- * ожиданием, — номер транзакции. Номер составной (слот плюс поколение), и поколение
- * когда-нибудь повторится: запоздавший ответ на давно закрытый вопрос имеет шанс попасть
- * в живой слот и уехать клиенту КАК ОТВЕТ НА ДРУГОЙ ВОПРОС — то есть чужой адрес вместо
- * нужного, молча. Отпечаток это закрывает по существу: ответ обязан нести тот же вопрос,
- * что мы задали, иначе он не наш, каким бы ни был номер.
- *
- * FNV-1a по сырым байтам, без разбора имени: ответ echo'ит секцию вопроса дословно — на
- * этом уже держится быстрый путь (см. pending.hit), — и сравнивать байты и дешевле, и
- * строже, чем разбирать их второй раз. */
-uint16_t question_fp(const uint8_t *pkt, size_t qend) {
-    uint32_t h = 2166136261u;
-    for (size_t i = 12; i < qend; i++) {
-        h ^= pkt[i];
-        h *= 16777619u;
-    }
-    return (uint16_t)((h ^ (h >> 16)) | 1u);   /* ненулевой: 0 значит «отпечатка нет» */
-}
 
 /* Сколько секунд подряд отказ ядра ещё считается окном пересборки таблицы.
  *
@@ -647,7 +627,7 @@ static int pending_reap(time_t now) {
  * устройства, а живой клиент за раз держит десятки (страница — 20-40 имён) и отпускает их за
  * миллисекунды ответа. Петля доли не имеет: за ней пересыльщики всей сети (коннектор, AdGuard Home).
  * Вытесненный вопрос — то же, что протухший (pending_reap): его ответ, если придёт, уже не
- * совпадёт ни поколением, ни отпечатком, ни номером вопроса своего транспорта.
+ * совпадёт ни поколением, ни секцией вопроса, ни номером вопроса своего транспорта.
  *
  * Счёт мест клиента — в g_pend_kc, и меняется он только парой pending_take/pending_drop: всякое
  * «занято/свободно» слота идёт через них. Проход по таблице ради подсчёта на каждый вопрос стоил бы
@@ -736,15 +716,13 @@ static void pending_init(struct pending *p, const struct sockaddr_storage *from,
                          int quiet, const uint8_t *buf, size_t n, size_t qend) {
     p->cli_id = (uint16_t)((buf[0] << 8) | buf[1]);
     p->oth = 0;
-    pending_keep_question(p, buf, n, qend);
+    pending_keep_question(p, buf, n, qend ? qend : dns_question_end(buf, n));
     p->tcp_up = -1;
     p->sec = 0;
     p->sconn = -1;
     p->cput = 0;
     p->cup = 0;
     p->cache_gen = g_cache_gen;
-    p->qfp = p->qlen ? question_fp(buf, qend) : 0;
-    p->qsec_end = p->qlen ? (uint16_t)qend : 0;
     p->quiet = quiet;
     p->hit = hit;
     p->sets = sets;
@@ -862,6 +840,7 @@ static int handle_client_query(void) {
     };
     ssize_t n = recvmsg(g_listen_fd, &mh, 0);
     if (n <= 0) return 0;
+    if (mh.msg_flags & MSG_TRUNC) return 1;
     struct dnsd_local local = {0};
     int have_local = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
@@ -914,7 +893,8 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
      * любое имя вне их. */
     int hit = -2;
     chm_t sets = 0;
-    if (parse_query(buf, (size_t)n, qname, sizeof(qname), &qtype, &qend) == 0) {
+    if (parse_query(buf, (size_t)n, qname, sizeof(qname), &qtype, &qend) == 0 &&
+        !(buf[2] & 0x78) && !buf[qend - 2] && buf[qend - 1] == 1) {
         /* Совпавшие каналы — ВСЕ, а решает ответ первый из них: он старший по
          * порядку правил, а ответ клиенту всё равно один. */
         sets = match_for(qname, qtype);
@@ -1179,7 +1159,7 @@ static int handle_upstream_response(int ufd) {
     union dnsd_sa src;
     socklen_t srclen = sizeof(src);
     memset(&src, 0, sizeof(src));
-    ssize_t n = recvfrom(ufd, buf, sizeof(buf), 0, &src.sa, &srclen);
+    ssize_t n = recvfrom(ufd, buf, sizeof(buf), MSG_TRUNC, &src.sa, &srclen);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;   /* очередь пуста */
         /* Прочая ошибка — это ОДНА отложенная ошибка сокета (обычно ECONNREFUSED с
@@ -1213,10 +1193,16 @@ static int handle_upstream_response(int ufd) {
     /* И ГЛАВНОЕ: ответ обязан отвечать на НАШ вопрос. Поколение когда-нибудь повторится
      * (шесть бит), и без этой проверки запоздавший ответ уехал бы клиенту как ответ на
      * другой вопрос — чужой адрес вместо нужного, молча и без единой строки в журнале. */
-    if (p->qfp && ((size_t)n < p->qsec_end || question_fp(buf, p->qsec_end) != p->qfp))
-        return 1;
-    /* Ожидание, ушедшее наверх по TCP, ждёт ответа на своём соединении, а не здесь. */
-    if (p->tcp_up >= 0 || p->sec) return 1;
+    if (p->tcp_up >= 0 || p->sec ||
+        !dns_answer_matches(p->q, p->qlen, p->qrd, buf, (size_t)n)) return 1;
+    if ((size_t)n > sizeof(buf)) {
+        /* Обрыв на границе буфера — повод переспросить по TCP. */
+        buf[2] |= 0x02;
+        buf[5] = p->qlen != 0;
+        buf[4] = 0;
+        memset(buf + 6, 0, 6);
+        n = 12 + p->qlen;
+    }
     return upstream_answer(p, buf, n);
 }
 
@@ -1257,6 +1243,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
     buf[0] = (uint8_t)(p->cli_id >> 8);
     buf[1] = (uint8_t)(p->cli_id & 0xFF);
 
+    if (p->qlen) memcpy(buf + 12, p->q, p->qlen);
     pending_drop(p);
     int quiet = p->quiet;
 
@@ -1265,7 +1252,10 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
      * пор не менялись. Разбирать пакет и матчить его второй раз — значит
      * оплачивать разбор каждой RR и проход по индексам всех каналов ради
      * вывода, который уже известен: реле как есть. */
-    if (p->hit == -1 && p->rules_gen == g_rules_gen) {
+    /* Усечённый ответ и ошибка не дают адресов для маршрутизации. Иначе,
+     * например, NXDOMAIN на HTTPS превращался в успешный пустой ответ. */
+    if (p->hit == -2 || (buf[2] & 2) || (buf[3] & 15) ||
+        (p->hit == -1 && p->rules_gen == g_rules_gen)) {
         if (!quiet)
             reply_client(buf, (size_t)n, &p->client, p->client_len, &p->local, p->have_local);
         return 1;
@@ -2040,7 +2030,7 @@ static void tcpu_poke(struct tcpu *u) {
      * наше собственное, так что чужой ответ здесь — это сбой сервера, а не подделка, и клиент
      * получает SERVFAIL, а не молчание. */
     if (((u->r[0] << 8) | u->r[1]) != u->tag ||
-        (p->qfp && (u->rlen < p->qsec_end || question_fp(u->r, p->qsec_end) != p->qfp))) {
+        !dns_answer_matches(p->q, p->qlen, p->qrd, u->r, u->rlen)) {
         tcpu_fail(u);
         return;
     }
@@ -2105,7 +2095,7 @@ static void sec_done(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, 
     struct tcpc *tc = sec_client(p);
     g_tcp_cur = tc;
     /* Ответ обязан отвечать на НАШ вопрос (как у ответа по UDP, handle_upstream_response). */
-    int ok = ans && !(p->qfp && (n < p->qsec_end || question_fp(ans, p->qsec_end) != p->qfp));
+    int ok = ans && dns_answer_matches(p->q, p->qlen, p->qrd, ans, n);
     if (p->oth) {
         /* Имя вне правил, сервер dns.other: годный ответ снимает паузу; нет ответа — пауза (следующие
          * имена сразу идут прежним путём); SERVFAIL или REFUSED — без паузы (сервер жив, не смог с

@@ -258,31 +258,9 @@ static void up_err(struct dup *up, const char *fmt, ...) {
     up->err_ms = now_ms();
 }
 
-/* Конец секции вопроса пакета (после имени, типа и класса); 0 — не разобралось. */
-static size_t qsec_end(const uint8_t *p, size_t n) {
-    if (n < 17 || ((p[4] << 8) | p[5]) != 1) return 0;
-    size_t off = 12;
-    for (;;) {
-        if (off >= n) return 0;
-        uint8_t l = p[off];
-        if (!l) { off++; break; }
-        if (l & 0xC0) return 0;
-        off += 1u + l;
-    }
-    return off + 4 <= n ? off + 4 : 0;
-}
-
-/* Вопрос ответа совпадает с вопросом запроса (без учёта регистра имени). */
 static int same_question(const struct dreq *r, const uint8_t *a, size_t an) {
-    size_t qe = qsec_end(r->q, r->qn);
-    if (!qe || an < qe) return 0;
-    for (size_t i = 12; i < qe; i++) {
-        uint8_t x = r->q[i], y = a[i];
-        if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32);
-        if (x != y) return 0;
-    }
-    return 1;
+    size_t qe = dns_question_end(r->q, r->qn);
+    return qe && dns_answer_matches(r->q + 12, qe - 12, r->q[2], a, an);
 }
 
 /* ---- запросы --------------------------------------------------------------------------------- */
@@ -1733,7 +1711,7 @@ static int udp_send(struct dup *up, struct dreq *r) {
 static void udp_readable(struct dup *up) {
     for (int guard = 0; guard < 64; guard++) {
         uint8_t buf[4096];
-        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT);
+        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -1746,7 +1724,7 @@ static void udp_readable(struct dup *up) {
         /* UDP-вопросы живут с ci == -2: не «ждёт соединения» (-1), а «в полёте по UDP». */
         if (!r) r = find_by_wid(up, -2, (uint16_t)((buf[0] << 8) | buf[1]));
         if (!r || r->tcp || !same_question(r, buf, (size_t)n)) continue;
-        if (buf[2] & 0x02) {                                      /* TC: то же самое по TCP */
+        if ((size_t)n > sizeof(buf) || (buf[2] & 0x02)) {                                      /* TC: то же самое по TCP */
             r->tcp = 1;
             r->ci = -1;
             up_kick(up);

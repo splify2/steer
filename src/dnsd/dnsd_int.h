@@ -450,6 +450,8 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]);
 #define DNSD_OPT_NOFORWARD 65001
 
 /* wire.c */
+size_t dns_question_end(const uint8_t *pkt, size_t len);
+int dns_answer_matches(const uint8_t *q, size_t qlen, uint8_t flags, const uint8_t *ans, size_t n);
 /* Имя-строка из тех, что может дать разбор вопроса (метки без байтов 0x00-0x20, '.' и 0x7F, без
  * пустых меток, не длиннее MAX_HOSTNAME - 1): 1 — да. Им проверяются имена, пришедшие не из провода
  * (файл состояния fake-IP, команда --fakeip). Корень (пустое имя) — нет: fake-IP его не получает. */
@@ -589,7 +591,7 @@ struct dnsd_ucred { pid_t pid; uid_t uid; gid_t gid; };
 /* proxy.c */
 int run_proxy(int listen_port, int upstream_port);
 
-/* proxy.c — таблица ожиданий: номер транзакции (слот+поколение) и отпечаток вопроса, чем
+/* proxy.c — таблица ожиданий: номер транзакции (слот+поколение) и секция вопроса, чем
  * ответ апстрима сверяется со своим запросом. "static" снят только с этого подмножества —
  * tests/dnsmatch.c проверяет круг «собрать — разобрать» номера транзакции по ВСЕМ слотам и
  * ВСЕМ поколениям (правило юнит-стендов, docs/architecture.md, раздел 4): обе стороны ломаются
@@ -610,7 +612,7 @@ int run_proxy(int listen_port, int upstream_port);
  * MAX_PENDING выдач, а поколение — байт, то есть при 256 слотах оно возвращалось к тому же
  * значению РОВНО тогда, когда слот шёл по второму кругу. Теперь поколения мало (6 бит), и
  * оно больше не единственная защита — главная проверка в том, что ответ обязан отвечать на
- * наш вопрос (см. question_fp). */
+ * наш вопрос (см. dns_answer_matches). */
 /* ПРЕДЕЛ ЗДЕСЬ НАСТОЯЩИЙ: номер транзакции DNS — 16 бит, из них PENDING_IDX_BITS идут на слот.
  * Каждый лишний бит слота — бит поколения меньше (и вдвое ёмче таблица), а ответ на общий сокет
  * опознаётся именно по номеру. Переполнение не молчит: строка журнала называет число мест. */
@@ -642,11 +644,6 @@ struct pending {
      * поколение. Без него запоздавший ответ на давно закрытое ожидание попал бы в чужой
      * слот, переиспользовавший тот же индекс. */
     uint8_t gen;
-    /* Отпечаток вопроса и его длина — чем ответ сверяется с ожиданием (см. question_fp).
-     * qfp == 0 значит «вопрос не разобрался», и тогда проверки нет: такой запрос пересылается
-     * как есть и разбирается по полному пути. */
-    uint16_t qfp;
-    uint16_t qsec_end;
     int in_use;
     /* Клиенту уже ответили из быстрого пути: ответ upstream нужен только чтобы обновить
      * DNAT-карту и реальный адрес, отправлять его клиенту нельзя — второй ответ на тот же id
@@ -724,7 +721,7 @@ unsigned pending_client_count(uint64_t key);
 void pending_take(struct pending *p);
 void pending_drop(struct pending *p);
 uint16_t pending_tag(const struct pending *p);
-uint16_t question_fp(const uint8_t *pkt, size_t qend);
+
 
 /* origdst.c */
 int ct_origdst(const struct sockaddr_storage *cli, const struct dnsd_local *local,

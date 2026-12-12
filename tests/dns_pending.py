@@ -122,6 +122,56 @@ rules:
         self.client.send(q)
         self.assertEqual(self.client.recv(4096), reply(q, 2))
 
+    def test_answers(self):
+        self.start()
+        for name, server in (("x.test", self.old), ("x.ruled.test", self.up)):
+            for kind in ("query", "qd", "opcode", "case", "type"):
+                with self.subTest(name=name, kind=kind):
+                    orig = query(10, kind + "." + name, qt=68 if kind == "type" else 1)
+                    self.client.send(orig)
+                    q, peer = server.recvfrom(4096)
+                    a = bytearray(reply(q, 3))
+                    if kind == "query":
+                        a[2] &= 0x7f
+                    if kind == "qd":
+                        a[5] = 2
+                    if kind == "opcode":
+                        a[2] |= 8
+                    if kind == "case":
+                        a[13] = ord("C")
+                        a[3] = 0x80
+                    if kind == "type":
+                        a[-3] = 100
+                    server.sendto(a, peer)
+                    if kind != "case":
+                        server.sendto(reply(q), peer)
+                    self.assertEqual(self.client.recv(4096), reply(orig))
+
+    def test_cut(self):
+        self.start()
+        q = query(77)
+        self.client.send(q)
+        sent, peer = self.old.recvfrom(4096)
+        self.old.sendto(reply(sent) + bytes(4500), peer)
+        self.assertEqual(self.client.recv(8192), query(77, flags=0x8380))
+
+    def test_binary(self):
+        self.start()
+        q = query(78, "My Printer.local")
+        self.client.send(q)
+        sent, peer = self.old.recvfrom(4096)
+        self.old.sendto(reply(sent.replace(b"Printer", b"Scanner")), peer)
+        self.old.sendto(reply(sent), peer)
+        self.assertEqual(self.client.recv(4096), reply(q))
+
+    def test_nxdomain(self):
+        self.start()
+        q = query(79, "tc.ruled.test", qt=65)
+        self.client.send(q)
+        sent, peer = self.up.recvfrom(4096)
+        self.up.sendto(reply(sent, 3), peer)
+        self.assertEqual(self.client.recv(4096), reply(q, 3))
+
     def test_report(self):
         self.start()
         for i in (1, 2):
