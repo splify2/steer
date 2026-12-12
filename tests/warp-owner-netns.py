@@ -222,7 +222,8 @@ def setup():
                     "8.34.70",
                 ):
                     net("peer", "addr", "add", prefix + ".1/32", "dev", "lo")
-                (reg / "cf-scan.reg").write_text(data)
+                # Проверенный профиль разведки при чтении не должен переписываться.
+                (reg / "cf-scan.reg").write_text(data + "verified=1\n")
                 continue
             (reg / f"cf-{i}.conf").write_text(
                 f"[Interface]\nPrivateKey = {client.decode().strip()}\nAddress = {addr}/32\nMTU = 1280\n[Peer]\nPublicKey = {pub}\nEndpoint = 192.0.2.2:{port}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 5\n"
@@ -236,6 +237,7 @@ def setup():
             priv=base64.b64encode(secrets.token_bytes(32)).decode(),
             mq_priv=base64.b64encode(secrets.token_bytes(32)).decode(),
             v4="172.16.0.99",
+            verified="1",
         )
         (reg / "cf-scan.reg").write_text("".join(f"{k}={v}\n" for k, v in keys.items()))
     (etc / "targets").write_text(target + "/32\n")
