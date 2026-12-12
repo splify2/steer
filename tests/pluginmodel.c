@@ -165,6 +165,23 @@ static void t_expand_name(void) {
     }
 }
 
+/* Повторный поиск с начала для каждого номера при линейном поиске
+ * владельца занимал кубическое время. */
+static int many_queues(void *arg) {
+    (void)arg;
+    struct pal a = {0};
+    struct err e = {0};
+    int ch = 0;
+    int ok = !pal_ensure(&a, "a", 0, 1, &ch, &e) &&
+             !pal_ensure(&a, "b", 0, 16000, &ch, &e) &&
+             !pal_ensure(&a, "a", 0, 2, &ch, &e) &&
+             a.n == 2 && a.e[0].queues[0] == 4300 && a.e[0].queues[1] == 20301 &&
+             a.e[1].qn == 16000 && a.e[1].queues[15999] == 20300 &&
+             pal_ensure(&a, "b", 0, SIZE_MAX, &ch, &e) == -1 && strstr(e.msg, "NFQUEUE");
+    pal_free(&a);
+    return ok ? 0 : -1;
+}
+
 static int fail_alloc_save;
 int __real_rename(const char *from, const char *to);
 int __wrap_rename(const char *from, const char *to) {
@@ -524,6 +541,7 @@ int main(void) {
     t_hook();
     t_expand_name();
     t_alloc();
+    check("массовая выдача очередей без повторных обходов", 1, memcap_run(many_queues, NULL, 16, 3) >= 0);
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
     if (system(cmd) != 0) {}

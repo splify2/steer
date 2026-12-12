@@ -121,8 +121,13 @@ static struct pal_ent *pal_find(struct pal *a, const char *owner) {
     return NULL;
 }
 
-/* Порты и очереди, занятые у ядра: сокеты /proc/net/{tcp,udp}{,6}. */
-static void sockets_used(unsigned char *used /* 65536 */) {
+/* Номер порта или очереди — 16 бит, на весь диапазон хватает 8 КиБ. */
+static void occupy(unsigned char *used, unsigned n) {
+    used[n / 8] |= 1u << (n % 8);
+}
+
+/* Занятые порты: сокеты /proc/net/{tcp,udp}{,6}. */
+static void sockets_used(unsigned char *used) {
     static const char *const F[] = { "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6", NULL };
     for (size_t i = 0; F[i]; i++) {
         FILE *f = fopen(F[i], "r");
@@ -135,7 +140,7 @@ static void sockets_used(unsigned char *used /* 65536 */) {
             c = strchr(c + 1, ':');                     /* порт — после двоеточия адреса */
             if (!c) continue;
             unsigned long p = strtoul(c + 1, NULL, 16);
-            if (p < 65536) used[p] = 1;
+            if (p < 65536) occupy(used, (unsigned)p);
         }
         fclose(f);
     }
@@ -145,6 +150,41 @@ static void sockets_used(unsigned char *used /* 65536 */) {
 #define PORT_FIRST  PLUGIN_PORT_FIRST
 #define QUEUE_FIRST 4300
 
+/* Один обход выдачи и один проход по номерам, в прежнем порядке. */
+static int give_numbers(const struct pal *a, int ports, uint32_t **dst, size_t *count, size_t need,
+                        int *changed, struct err *e) {
+    if (*count >= need) return 0;
+    unsigned char *used = calloc(65536 / 8, 1);
+    if (!used) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
+    if (ports) sockets_used(used);
+    size_t taken = 0;
+    for (size_t i = 0; i < a->n; i++) {
+        const struct pal_ent *en = &a->e[i];
+        const uint32_t *v = ports ? en->ports : en->queues;
+        size_t n = ports ? en->pn : en->qn;
+        for (size_t k = 0; k < n; k++) occupy(used, v[k]);
+        taken += n;
+    }
+    if (need <= 65535) {
+        uint32_t *v = realloc(*dst, need * sizeof(**dst));
+        if (!v) { free(used); return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов"); }
+        *dst = v;
+        for (unsigned p = ports ? PORT_FIRST : QUEUE_FIRST; p < 65536 && *count < need; p++) {
+            if (used[p / 8] & (1u << (p % 8))) continue;
+            v[(*count)++] = p;
+            taken++;
+            *changed = 1;
+        }
+    }
+    free(used);
+    if (*count == need) return 0;
+    if (!ports) return err_set(e, "%s", "очереди NFQUEUE: свободных нет — выдано всё от 4300 до 65535");
+    char msg[300];
+    snprintf(msg, sizeof(msg), "порты: свободных нет — от %d до 65535 занято сокетами и выдано %zu "
+             "портов выходам плагинов", PORT_FIRST, taken);
+    return err_set(e, "%s", msg);
+}
+
 /* Выдать выходу owner n портов и m очередей (сколько уже есть — остаётся). 0 — готово; -1 — отказ,
  * называющий число свободных и занятых (steer-api.md, 6: «ресурс кончается только вместе с номерами»). */
 int pal_ensure(struct pal *a, const char *owner, size_t n, size_t m, int *changed, struct err *e) {
@@ -153,57 +193,15 @@ int pal_ensure(struct pal *a, const char *owner, size_t n, size_t m, int *change
         struct pal_ent *ne = realloc(a->e, (a->n + 1) * sizeof(*ne));
         if (!ne) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
         a->e = ne;
-        en = &a->e[a->n++];
+        en = &a->e[a->n];
         memset(en, 0, sizeof(*en));
         en->owner = strdup(owner);
         if (!en->owner) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
+        a->n++;
         *changed = 1;
     }
-    unsigned char *used = NULL;
-    while (en->pn < n) {
-        if (!used) {
-            used = calloc(65536, 1);
-            if (!used) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
-            sockets_used(used);
-            for (size_t i = 0; i < a->n; i++)
-                for (size_t k = 0; k < a->e[i].pn; k++) used[a->e[i].ports[k]] = 1;
-        }
-        unsigned p = PORT_FIRST;
-        while (p < 65536 && used[p]) p++;
-        if (p >= 65536) {
-            size_t taken = 0;
-            for (size_t i = 0; i < a->n; i++) taken += a->e[i].pn;
-            free(used);
-            char msg[300];
-            snprintf(msg, sizeof(msg), "порты: свободных нет — от %d до 65535 занято сокетами и выдано %zu "
-                     "портов выходам плагинов", PORT_FIRST, taken);
-            return err_set(e, "%s", msg);
-        }
-        uint32_t *np = realloc(en->ports, (en->pn + 1) * sizeof(uint32_t));
-        if (!np) { free(used); return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов"); }
-        en->ports = np;
-        en->ports[en->pn++] = p;
-        used[p] = 1;
-        *changed = 1;
-    }
-    free(used);
-    while (en->qn < m) {
-        unsigned q = QUEUE_FIRST;
-        for (;;) {
-            int busy = 0;
-            for (size_t i = 0; i < a->n && !busy; i++)
-                for (size_t k = 0; k < a->e[i].qn; k++) if (a->e[i].queues[k] == q) busy = 1;
-            if (!busy) break;
-            q++;
-        }
-        if (q > 65535) return err_set(e, "%s", "очереди NFQUEUE: свободных нет — выдано всё от 4300 до 65535");
-        uint32_t *nq = realloc(en->queues, (en->qn + 1) * sizeof(uint32_t));
-        if (!nq) return err_set(e, "%s", "недостаточно памяти для выдачи ресурсов");
-        en->queues = nq;
-        en->queues[en->qn++] = q;
-        *changed = 1;
-    }
-    return 0;
+    if (give_numbers(a, 1, &en->ports, &en->pn, n, changed, e) != 0) return -1;
+    return give_numbers(a, 0, &en->queues, &en->qn, m, changed, e);
 }
 
 /* Биты метки, которые плагину нельзя отдавать: поле метки steer, бит туннеля платформы (телефон: бит 28 —
