@@ -22,11 +22,8 @@
  *     обычных соединений одного пароля;
  *   • память под рукопожатие и буферы — N раз; окна приёма делятся поровну (win_for), чтобы наихудший
  *     расход на очереди оставался прежними 16 МиБ на туннель (пока N не больше четырёх);
- *   • Brutal у каждого соединения со своей полной скоростью (up и down из узла, как у одного прежде):
- *     делить на N нельзя — одно скачивание живёт у одного рабочего и получило бы 1/N скорости. Платит за
- *     это только тот, кто нагрузил все N рабочих разом на канале, равном заданной скорости, — у него
- *     суммарная скорость до N раз выше заданной (BBR, умолчание, такого не знает: каждое соединение
- *     само меряет канал).
+ *   • Brutal вверх делится между занятыми рабочими (rebalance), а down
+ *     объявляется заново на каждом соединении при авторизации.
  *
  * ОБРАТНОЕ ДАВЛЕНИЕ. Окно приёма QUIC продлевается не сразу, а когда байты ушли стеку (cfg.flow_manual,
  * qc_stream_consumed в hy2c_read): медленный клиент тормозит сервер, а не копит очередь в памяти роутера.
@@ -204,6 +201,7 @@ static struct {
 static __thread struct hq *H;
 /* Сколько рабочих сейчас гонят данные вверх: Brutal узла делится между ними (rebalance). Атомарно. */
 static unsigned g_nbusy;
+static int g_down_warned;
 static __thread char g_lasterr[160];
 
 /* Кэш разрешённого адреса сервера: пишет hy2c_init (старт) и поток состояния, читают рабочие. */
@@ -343,6 +341,7 @@ void hy2c_refresh_addr(void) {
 
 int hy2c_init(const struct hy2_node *node) {
     g_node = node;
+    g_down_warned = 0;
     if (addr_store() != 0)
         fprintf(stderr, LOG_W2 "hysteria2: адрес узла %s не разрешился — соединения не будет, пока он не "
                         "разрешится\n", node->host);
@@ -489,11 +488,9 @@ static int auth_feed(uint8_t *buf, size_t *used, size_t cap, const uint8_t *d, s
  *
  * Правило ядра hysteria2 (core/client/client.go): сервер ответил `auto` (у него ignoreClientBandwidth)
  * — BBR; иначе Brutal на меньшую из «своя скорость» и «предел приёма сервера», причём предел 0
- * значит «без предела» и остаётся своя скорость. Клиент Xray-core (transport/internet/hysteria/
- * dialer.go) при пределе 0 тоже уходит в BBR — это расходится с ядром, и здесь выбрано ядро:
- * сервер без bandwidth в настройках отвечает именно 0, и по правилу Xray заданный в узле `up`
- * не действовал бы ни против одного такого сервера. Свой up не задан — BBR при любом ответе (у обоих
- * эталонов). Начинали мы с Brutal на своём up (или BBR без up), поэтому меняем только при
+ * значит «без предела» и остаётся своя скорость. При пределе 0 тот же
+ * выбор у Xray-core (transport/internet/hysteria/dialer.go). Начинали
+ * с Brutal на своём up или с BBR без up, поэтому меняем только при
  * расхождении. */
 static uint64_t apply_cc(struct qc *q, const struct hy2_node *n, const struct hy2_auth_resp *r) {
     if (!n->up_bps) return 0;                                /* уже BBR */
@@ -1190,11 +1187,13 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
         if (!h->busy) { h->busy = 1; __atomic_add_fetch(&g_nbusy, 1, __ATOMIC_RELAXED); }
         uint64_t sh = hy2_brutal_share(eff, (unsigned)h->nworkers);
         if (qc_set_cc(h->qc, sh) == 0) h->cur_bps = sh;
-        if (g_node->down_bps)
-            fprintf(stderr, LOG_W2 "hysteria2: рабочих %d, у каждого своё соединение, и серверу объявлена скорость "
+    }
+    /* Сервер получает down и при BBR вверх. Одного предупреждения
+     * на процесс узла достаточно, в том числе при переподключениях. */
+    if (g_node->down_bps && h->nworkers > 1 && !__atomic_exchange_n(&g_down_warned, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, LOG_W2 "hysteria2: рабочих %d, у каждого своё соединение, и серверу объявлена скорость "
                     "приёма down у каждого: сервер может слать до down на каждое, а не на все (Brutal вверх "
                     "рабочие делят)\n", h->nworkers);
-    }
     /* Сторож может проснуться ещё до возврата из qc_on_readable. */
     __atomic_store_n(&h->rx_at_ms, h->status_at_ms, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);

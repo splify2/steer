@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "hy2conn.h"
 #include "stack.h"
 #include "quic.h"
@@ -209,6 +210,37 @@ static void test_fast_open(void) {
     hy2c_loop_stop();
 }
 
+static void test_down_log(void) {
+    const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    if (!log || saved < 0 || dup2(fileno(log),STDERR_FILENO) < 0) exit(1);
+    node.down_bps = 100000;
+    int count = 0, first = 0;
+    for (int i = 0; i < 3; i++) {
+        node.up_bps = i ? 100000 : 0;
+        worker_start();
+        cb.on_stream_data(user,0,ok,sizeof ok,1);
+        hy2c_loop_stop();
+        fflush(stderr);
+        if (!i) first = (int)ftell(log);
+    }
+    if (dup2(saved,STDERR_FILENO) < 0) exit(1);
+    close(saved);
+    rewind(log);
+    char line[1024];
+    int early = 0;
+    while (fgets(line,sizeof line,log)) {
+        if (!strstr(line,"down")) continue;
+        count++;
+        if (ftell(log) <= first) early++;
+    }
+    fclose(log);
+    check("о down предупреждаем и без up", 1, early);
+    check("повторный подъём не повторяет предупреждение о down", 1, count);
+    node.up_bps = node.down_bps = 0;
+}
+
 static void test_brutal(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -283,6 +315,7 @@ int main(void) {
     test_auth();
     test_options();
     test_fast_open();
+    test_down_log();
     test_brutal();
     return unit_done("hy2connmatch");
 }
