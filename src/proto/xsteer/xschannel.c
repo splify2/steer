@@ -92,7 +92,7 @@ int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
 }
 
 static uint8_t service_for(const struct xs_session *s, uint8_t op) {
-    return s->channel.mode == XS_PATH && (op == 7 || op == 8) ? 2 : s->service;
+    return s->channel.mode == XS_PATH && (op == 7 || op == 8 || op == 14) ? 2 : s->service;
 }
 
 int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n) {

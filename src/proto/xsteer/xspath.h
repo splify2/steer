@@ -49,6 +49,7 @@ void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remot
 void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t ack,
                 uint64_t received, struct xp_stats stats);
 void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now);
+int xp_directory(struct xp_list *,const uint8_t *,size_t,const struct xs_trust *,uint64_t);
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);
 size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c);
 int xp_better(struct xp_quality q, struct xp_quality base, int home, uint32_t shelf);

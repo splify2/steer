@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include "xschannel.h"
 #include "xsquic.h"
+#include "xsmesh.h"
 #include "xsservice.h"
 #include "xswire.h"
 #include "qccert.h"
@@ -59,8 +61,77 @@ int main(int argc, char **argv) {
     int link = sync_list || (argc > 5 && (!strcmp(argv[5], "link") || !strcmp(argv[5], "pending")));
     int dns = argc > 5 && !strcmp(argv[5], "dns");
     int live = hub && argc > 5 && !strcmp(argv[5],"live");
-    uint16_t mask = argc == 5 || live ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
-    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, hub || argc == 5 || dns || loss || sync_list ? 0 : link ? 1 : 2));
+    int relay=argc>5 && !strcmp(argv[5],"relay");
+    int mesh=argc>5 && !strcmp(argv[5],"mesh");
+    int change=argc>5 && !strcmp(argv[5],"switch");
+    int meter=change || (argc>5 && !strcmp(argv[5],"meter"));
+    int probe=argc>5 && !strcmp(argv[5],"probe");
+    uint16_t mask = mesh || relay || probe?XS_LINK:meter?XS_TUN: argc == 5 || live ? XS_TUN : loss ? XS_LOSSLESS : dns ? XS_DNS : link ? XS_LINK : XS_DOWN;
+    REQUIRE(!xs_session_start(&s, fd, &c, &sec, hub, mask, probe?XS_TEST_PATH:meter?XS_PATH:hub || argc == 5 || dns || loss || sync_list ? 0 : link ? 1 : 2));
+    if (relay || mesh) {
+        struct xp_report remote={0};
+        int inner=xp_serve_report(&s,&c,&sec,0,&remote);
+        REQUIRE(inner>=0);
+        if (mesh) {
+            char pub[XS_KEY_B64+1];
+            xs_key_encode(s.key,pub);
+            printf("{\"хаб/%s/1\":{",pub);
+            printf("\"rate_kbps\":%u,\"rtt_us\":%u",remote.rate,remote.rtt);
+            puts("}}");
+        }
+        if (!inner) goto done;
+        xs_session_stop(&s);
+        REQUIRE(!xs_session_start(&s,fd,&c,&sec,1,XS_TUN,0));
+    }
+    if (probe) {
+        struct xp_report report={.rate=8000};
+        struct xp_quality quality={0};
+        if (hub) REQUIRE(!xp_serve(&s,&c,&sec,0));
+        else REQUIRE(!xp_measure_session(&s,&report,&quality) && quality.rate && quality.rtt);
+        goto done;
+    }
+    if (meter) {
+        struct xp_report report={.rate=8000,.kind=XP_SHELF,.confidence=95,.cap={.cpu=90000}};
+        struct xp_meter m={0};
+        uint8_t buf[XP_SIZE],op,*body;
+        uint32_t id;
+        size_t n;
+        if (!hub) {
+            xp_encode(buf,&report);
+            REQUIRE(!xs_session_send(&s,XP_REPORT,1,buf,sizeof buf));
+        }
+        for (;;) {
+            int rc=xs_session_recv(&s,&op,&id,&body,&n);
+            REQUIRE(rc>=0);
+            if (rc>0) break;
+            struct pollfd f={.fd=fd,.events=POLLIN};
+            REQUIRE(poll(&f,1,3000)>0);
+        }
+        REQUIRE(id==1 && op==(hub?XP_REPORT:XP_REPLY) && n>=XP_SIZE && !xp_decode(&report,body,XP_SIZE));
+        if (change) {
+            struct xp_list l;
+            REQUIRE(!xp_directory(&l,body+XP_SIZE,n-XP_SIZE,&c.trust,(uint64_t)time(NULL)) && l.count==2);
+            const struct xp_node *v=l.node+1;
+            REQUIRE(v->rate==51000 && v->rtt==23000 && (v->modes&1));
+            struct xp_path path={.transport=1,.addr=v->addr,.port=v->port};
+            memcpy(path.key,v->key,32);
+            struct xp_dial d={.conf=&c,.sec=&sec};
+            struct xp_quality q={0};
+            REQUIRE(!xp_probe(&d,&path,0,&report,&q) && q.rate && q.rtt);
+            int next=xp_dial(&d,&path);
+            struct xs_session replacement;
+            REQUIRE(next>=0 && !xs_session_start(&replacement,next,&c,&sec,0,XS_TUN,XS_PATH));
+            xs_session_stop(&replacement);
+            close(next);
+        }
+        if (hub) {
+            REQUIRE(report.kind==XP_SHELF && report.rate==8000 && report.cap.cpu==90000);
+            xp_reply(&s,&c,&m,&report,id);
+            struct pollfd f={.fd=fd,.events=POLLIN};
+            REQUIRE(poll(&f,1,5000)>0);
+        } else REQUIRE(report.cap.cpu && report.received);
+        goto done;
+    }
     if (loss) {
         struct xs_datagrams d;
         REQUIRE(dg >= 0 && !xs_datagrams_start(&d, &s));
@@ -97,7 +168,7 @@ int main(int argc, char **argv) {
         }
         goto done;
     }
-    if (argc > 5 && !live) {
+    if (argc > 5 && !live && !relay) {
         if (hub) REQUIRE(!xs_service_serve(&s, &c));
         else REQUIRE(xs_service_client(&s, &c, &sec, link ? NULL : argv[5], argv[6]) ==
                      (!strcmp(argv[5], "pending") ? 2 : 0));

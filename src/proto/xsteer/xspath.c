@@ -218,6 +218,26 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
     return 0;
 }
 
+/* XSQ2 добавляет только измерения. Сначала проверяем подписанное ядро. */
+int xp_directory(struct xp_list *l,const uint8_t *b,size_t n,const struct xs_trust *t,uint64_t now) {
+    if (n<6 || memcmp(b,"XSQ2",4)) return xp_verify(l,b,n,t,now);
+    size_t size=((size_t)b[4]<<8)|b[5];
+    b+=6;
+    if (size<132 || size>n-6 || memcmp(b,"XSN2",4) || (size-84)%48 ||
+        n-6-size!=(size-84)/48*8 || xp_verify(l,b,size,t,now)) return -1;
+    const uint8_t *q=b+size;
+    for (size_t j=20;j<size-64;j+=48,q+=8) {
+        uint32_t rate=get32(q),rtt=get32(q+4);
+        if (!rate || !rtt) continue;
+        for (unsigned i=0;i<l->count;i++) {
+            struct xp_node *v=l->node+i;
+            if (memcmp(v->key,b+j,32)) continue;
+            v->rate=v->rate?min32(v->rate,rate):rate;
+            v->rtt=max32(v->rtt,rtt);
+        }
+    }
+    return 0;
+}
 int xp_bind(struct xs_conf *c) {
     struct xp_list *l=malloc(sizeof(*l));
     int rc=-1;

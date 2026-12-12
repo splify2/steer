@@ -144,6 +144,26 @@ int xp_dial(const struct xp_dial *d, const struct xp_path *p) {
     if (rc) { close(fd); return -1; }
     return fd;
 }
+int xp_measure_session(struct xs_session *s,const struct xp_report *r,struct xp_quality *q) {
+    uint8_t msg[XP_SIZE],op,*b;
+    size_t n;
+    struct xp_report remote;
+    xp_encode(msg,r);
+    uint64_t start=xp_us();
+    if (send_op(s,XP_PROBE,0,msg,sizeof(msg)) || take_op(s,&op,0,&b,&n) ||
+        op!=XP_REPLY || xp_decode(&remote,b,n)) return -1;
+    uint64_t rtt=xp_us()-start;
+    start=xp_us();
+    if (burst(s,1) || expect(s,XP_DONE,0,0)) return -1;
+    uint64_t up=xp_us()-start;
+    up=up>rtt ? up-rtt : 1;
+    start=xp_us();
+    if (burst(s,0) || send_op(s,4,0,NULL,0)) return -1;
+    uint64_t down=xp_us()-start;
+    q->rate=(uint32_t)(384000000/(up>down?up:down));
+    q->rtt=(uint32_t)(rtt?rtt:1);
+    return 0;
+}
 int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
              const struct xp_report *r, struct xp_quality *q) {
     int fd=xp_dial(d,p);
@@ -151,25 +171,7 @@ int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
     int rc=-1;
     struct xs_session *s=calloc(1,sizeof(*s));
     if (s && !xs_session_start(s,fd,d->conf,d->sec,0,XS_LINK,mesh?XS_MESH:XS_TEST_PATH)) {
-        uint8_t msg[XP_SIZE],op,*b;
-        size_t n;
-        struct xp_report remote;
-        xp_encode(msg,r);
-        uint64_t start=xp_us();
-        if (send_op(s,XP_PROBE,0,msg,sizeof(msg)) || take_op(s,&op,0,&b,&n) ||
-            op!=XP_REPLY || xp_decode(&remote,b,n)) goto done;
-        uint64_t rtt=xp_us()-start;
-        start=xp_us();
-        if (burst(s,1) || expect(s,XP_DONE,0,0)) goto done;
-        uint64_t up=xp_us()-start;
-        up=up>rtt ? up-rtt : 1;
-        start=xp_us();
-        if (burst(s,0) || send_op(s,4,0,NULL,0)) goto done;
-        uint64_t down=xp_us()-start;
-        q->rate=(uint32_t)(384000000/(up>down?up:down));
-        q->rtt=(uint32_t)(rtt?rtt:1);
-        rc=0;
-done:
+        rc=xp_measure_session(s,r,q);
         xs_session_stop(s);
     }
     close(fd);
@@ -230,6 +232,9 @@ static int admit(const uint8_t *key) {
     return ok;
 }
 int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested) {
+    return xp_serve_report(s,c,sec,nested,NULL);
+}
+int xp_serve_report(struct xs_session *s,const struct xs_conf *c,const struct xs_secrets *sec,int nested,struct xp_report *peer) {
     uint8_t op,*b,me[32],list[XP_MAX];
     size_t n;
     int mesh=s->channel.mode==XS_MESH;
@@ -243,6 +248,7 @@ int xp_serve(struct xs_session *s,const struct xs_conf *c,const struct xs_secret
         struct xp_report remote, local={.cap={.cpu=xp_cpu(s->tx.aead),.limit=c->link_kbps}};
         uint8_t msg[XP_SIZE];
         if (xp_decode(&remote,b,n)) return -1;
+        if (peer) *peer=remote;
         xp_encode(msg,&local);
         return send_op(s,XP_REPLY,0,msg,sizeof(msg)) || burst(s,0) || send_op(s,XP_DONE,0,NULL,0) ||
             burst(s,1) || expect(s,4,0,0) ? -1 : 0;
