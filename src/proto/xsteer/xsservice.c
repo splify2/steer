@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "xsservice.h"
+#include "xspath.h"
 #include "xslink.h"
 #include "xsquic.h"
 #include "xscmd.h"
@@ -283,24 +284,83 @@ static int loop_socket(int port, int server) {
     return fd;
 }
 
-int xs_dns_serve(struct xs_session *s, int port) {
+static size_t dns_rr(uint8_t *b, size_t n, unsigned type, unsigned ttl, const uint8_t *ip, size_t len) {
+    static const uint8_t zero[16];
+    if (!memcmp(ip,zero,len)) return n;
+    uint8_t rr[]={0xc0,12,0,(uint8_t)type,0,1,0,0,0,(uint8_t)ttl,0,(uint8_t)len};
+    b[7]++;
+    memcpy(b+n,rr,sizeof(rr));
+    memcpy(b+n+sizeof(rr),ip,len);
+    return n+sizeof(rr)+len;
+}
+
+/* Любой запрос xst остаётся на хабе, в том числе при ошибке каталога. */
+static size_t dns_internal(const struct xs_conf *c, const uint8_t *q, size_t end, uint8_t *b) {
+    char name[256];
+    size_t off=0, last=0;
+    for (size_t i=12; q[i];) {
+        size_t len=q[i++];
+        if (off) name[off++]='.';
+        last=off;
+        for (size_t j=0; j<len; j++) {
+            uint8_t ch=q[i++];
+            name[off++]=(char)(ch=='.' || !ch ? '?' : (ch>='A' && ch<='Z' ? ch+32 : ch));
+        }
+    }
+    name[off]=0;
+    if (strcmp(name+last,"xst")) return 0;
+    memcpy(b,q,end);
+    b[2]=(uint8_t)(0x84|(q[2]&1));
+    b[3]=2;
+    memset(b+6,0,6);
+    struct xp_list *l=malloc(sizeof(*l));
+    uint8_t *raw=malloc(XP_MAX);
+    size_t n=end;
+    uint64_t now=(uint64_t)time(NULL);
+    if (l && raw && xp_load(l,raw,c) && now<l->end) {
+        b[3]=3;
+        unsigned ttl=l->end-now<60 ? (unsigned)(l->end-now) : 60;
+        for (unsigned i=0; i<l->count; i++) {
+            struct xp_node *v=l->node+i;
+            if (strcmp(v->name,name)) continue;
+            b[3]=0;
+            unsigned type=((unsigned)q[end-4]<<8)|q[end-3];
+            if (type==1) {
+                n=dns_rr(b,n,type,ttl,v->ip4,4);
+                if (memcmp(v->ip4,v->tunnel,4)) n=dns_rr(b,n,type,ttl,v->tunnel,4);
+            } else if (type==28) n=dns_rr(b,n,type,ttl,v->ip6,16);
+            break;
+        }
+    }
+    free(raw);
+    free(l);
+    return n;
+}
+
+int xs_dns_serve(struct xs_session *s, const struct xs_conf *c) {
     if (s->channel.mask != XS_DNS || s->channel.mode) return -1;
-    int fd = loop_socket(port, 0);
-    if (fd < 0) return -1;
+    int fd = -1;
     int count = 0;
     while (count < 256) {
         uint8_t op, *q, buf[4097];
         size_t n;
         uint32_t id;
-        if (read_frame(s, &op, &id, &q, &n) || op != 1 || !dns_question(q, n) ||
-            send(fd, q, n, 0) != (ssize_t)n) break;
+        if (read_frame(s, &op, &id, &q, &n) || op != 1 || !dns_question(q,n)) break;
+        size_t local=dns_internal(c,q,dns_question(q,n),buf);
+        if (local) {
+            if (emit(s,2,id,buf,local)) break;
+            count++;
+            continue;
+        }
+        if (fd<0) fd=loop_socket(c->resolver_port,0);
+        if (fd<0 || send(fd,q,n,0)!=(ssize_t)n) break;
         struct pollfd f = { .fd = fd, .events = POLLIN };
         if (poll(&f, 1, 2000) <= 0) break;
         ssize_t k = recv(fd, buf, sizeof(buf), 0);
         if (k <= 0 || !dns_answer(q, n, buf, (size_t)k) || emit(s, 2, id, buf, (size_t)k)) break;
         count++;
     }
-    close(fd);
+    if (fd>=0) close(fd);
     return count ? 0 : -1;
 }
 
