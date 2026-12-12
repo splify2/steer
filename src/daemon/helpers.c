@@ -309,6 +309,7 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
             if (same_helper(&h[i], &fresh[k])) keep = 1;
         if (!keep && !h[i].gone) {
             h[i].gone = 1;
+            h[i].hy2_reselect = 0;
             h[i].reselect_until_ms = -1;  /* even if re-added before this PID exits */
             if (h[i].pid) kill(h[i].pid, SIGTERM);
         }
@@ -323,6 +324,7 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
             take_params(&h[i], &fresh[k]);
             if (h[i].sig == fresh[k].sig) continue;
             h[i].sig = fresh[k].sig;
+            h[i].hy2_reselect = 0;
             h[i].revive = 0;      /* причина перезапуска теперь — параметры */
             if (h[i].pid && !h[i].restart) {
                 h[i].restart = 1;
@@ -379,9 +381,9 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         /* First generation or one which itself lived a full stable interval.
          * A succession of short-lived replacements cannot bypass crash backoff,
          * even with valid hints every time. Never transfer readiness to the child. */
-        if (reselect_until > 0 && now <= reselect_until && !h->gone && !h->rejected &&
-            WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
-            (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
+        h->hy2_reselect = reselect_until > 0 && now <= reselect_until && !h->gone && !h->rejected &&
+                          WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (h->hy2_reselect && (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
             h->next_ms = 0;
             fprintf(stderr, "steer[info] supervise: %s — подтверждён запасной узел, запускаю перевыбор\n",
                     hname(h, nb, sizeof(nb)));
@@ -432,6 +434,7 @@ long helpers_due(struct helper_set *s, helper_start_fn start, void *arg) {
 
 void helper_started(struct helper *h, pid_t pid) {
     h->reselect_until_ms = 0;
+    h->hy2_reselect = 0;
     h->pid = pid;
     h->started_ms = helpers_now_ms();
     char nb[48];
@@ -484,6 +487,7 @@ const char **helper_argv(const struct helper *h, const char *exe, const char *se
 
 void helper_putenv(const struct helper *h) {
     for (size_t i = 0; i < h->env_n; i++) putenv(h->env[i]);
+    if (h->hy2_reselect) putenv("STEER_HY2_RESELECT=1");
 }
 
 const char *helper_argv0(const char *exe, char *buf, size_t n) {
