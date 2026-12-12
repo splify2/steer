@@ -698,6 +698,11 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     int fd = mkstemp(tmp);
     if (fd < 0) die("не создать временный файл набора правил", NULL);
     FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        die("не открыть поток для набора правил", NULL);
+    }
     /* Крупный буфер на чисто дозаписывающий поток: musl по умолчанию даёт
      * BUFSIZ в 1 КБ, и набор на сотни тысяч элементов дробился на тысячи
      * мелких write. Статический — чтобы не зависеть от кучи в момент,
@@ -748,9 +753,16 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     failopen_seed_begin(cfg);
     int grc = generate(cfg, gr, f, 1, &e);
     failopen_seed_end();
-    if (grc < 0) err_die(&e);
     seed_end();
-    fclose(f);
+    /* Ошибка может проявиться и при заполнении буфера, и на последнем
+     * сбросе. Начало файла само по себе уже удаляет прежнюю таблицу. */
+    int bad = ferror(f);
+    if (fclose(f) != 0 || bad || grc != 0) {
+        unlink(tmp);
+        if (grc != 0) err_die(&e);
+        fprintf(stderr, LOG_W "не записать набор правил во временный файл, прежний остаётся\n");
+        return 1;
+    }
 
     const char *load[] = { "nft", "-f", tmp, NULL };
     int rc = run(load);
