@@ -2020,10 +2020,10 @@ static void fo_emit(fo_event_fn ev, void *arg, enum fo_ev_kind kind, const struc
 #define TCP_PROBE_TIMEOUT_MS  (TCP_PROBE_TIMEOUT * 1000)
 #define REVIVE_WAIT_STEPS 10
 #define REVIVE_STEP_MS 1000
-/* Предел внешней команды оживления (ifdown, ifup, ubus): не ответила — SIGKILL её группе.
- * Раньше предел был один на весь проход (десять минут у ребёнка демона); теперь зависнуть
- * может только команда, а не проход. */
-#define CMD_MAX_MS 60000
+/* Между ifdown и завершением ifup проход нельзя прервать даже ради apply.
+ * По 25 с на команду ограничивают ожидание пары 50 секундами. */
+#define IF_CMD_MAX_MS 25000
+#define UBUS_MAX_MS   60000
 
 /* Швы для стенда failovermatch (объявления — в failover_int.h). В бою все NULL. */
 int (*g_icmp_probe)(const char *dev);
@@ -2464,10 +2464,10 @@ static void cmd_cb(void *arg, int rc) {
 
 /* 1 — команда идёт; 0 — кончилась (итог в r->res). Шов g_cmd_hook — стенду: команда
  * «выполняется» его журналом и кончается сразу. */
-static int cmd_start(struct fo_run *r, const char *const argv[]) {
+static int cmd_start(struct fo_run *r, const char *const argv[], int timeout_ms) {
     if (g_cmd_hook) { r->res = g_cmd_hook(argv); return 0; }
     int rc = -1;
-    r->rv.sp = fospawn_start(r->l, argv, CMD_MAX_MS, cmd_cb, r, &rc);
+    r->rv.sp = fospawn_start(r->l, argv, timeout_ms, cmd_cb, r, &rc);
     if (r->rv.sp) return 1;
     r->res = rc;
     return 0;
@@ -3692,7 +3692,7 @@ static void fo_step(struct fo_run *r) {
                 const char *sig[] = { "ubus", "call", "service", "signal", inst, NULL };
                 kind_helper_free(&hp);
                 r->s = RV_UBUS_R;
-                if (cmd_start(r, sig)) return;
+                if (cmd_start(r, sig, UBUS_MAX_MS)) return;
                 continue;
             }
             kind_helper_free(&hp);
@@ -3714,14 +3714,14 @@ static void fo_step(struct fo_run *r) {
             if (restart_protected(r->rv.dev)) { rv_done(r, 0); continue; }
             const char *down[] = { "ifdown", r->rv.dev, NULL };
             r->s = RV_DOWN_R;
-            if (cmd_start(r, down)) return;
+            if (cmd_start(r, down, IF_CMD_MAX_MS)) return;
             continue;
         }
 
         case RV_DOWN_R: {
             const char *up[] = { "ifup", r->rv.dev, NULL };
             r->s = RV_UP_R;
-            if (cmd_start(r, up)) return;
+            if (cmd_start(r, up, IF_CMD_MAX_MS)) return;
             continue;
         }
 

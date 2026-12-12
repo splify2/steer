@@ -257,8 +257,20 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "failover_int.h"
 #include "fogroup.h"
 #include "folat.h"
+#include "foprobe.h"
 #include "loop.h"
 #include "wandev.h"
+
+/* Срок фиксируем на границе запуска, команды на машине стенда не исполняем. */
+static int down_ms, up_ms;
+struct fospawn *__wrap_fospawn_start(struct loop *l, const char *const argv[], int timeout_ms,
+                                     fospawn_cb cb, void *arg, int *rc) {
+    (void)l; (void)cb; (void)arg;
+    if (!strcmp(argv[0], "ifdown")) down_ms = timeout_ms;
+    if (!strcmp(argv[0], "ifup")) up_ms = timeout_ms;
+    *rc = run_quiet(argv);
+    return NULL;
+}
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
  * сторожу важны только их свойства, и стенд держит записи с теми же свойствами, что у манифестов
@@ -2252,7 +2264,11 @@ int main(int argc, char **argv) {
         tick(RULES_WITH, WG_ROUTES);
         check("серия: второй проход — выход не тронут", touched(), 0);
         check("серия: до приговора шагов ожидания нет", g_slept, 0);
+        g_cmd_hook = NULL;
         tick(RULES_WITH, WG_ROUTES);
+        g_cmd_hook = run_quiet;
+        check("срок ifdown, мс", down_ms, 25000);
+        check("срок ifup, мс", up_ms, 25000);
         check("серия: третий проход — интерфейс перезапущен",
               cmd_seen("ifdown lo") && cmd_seen("ifup lo"), 1);
         check("серия: ifdown раньше ifup", cmd_at("ifdown lo") < cmd_at("ifup lo"), 1);
