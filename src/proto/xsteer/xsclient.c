@@ -801,13 +801,18 @@ int cmd_xsteer(const struct pk_out *po, const char *conf_path, const char *devic
 }
 
 /* Путь конфигурации выхода: ключ conf или {etc}/xsteer/<выход>.conf (умолчание вида). В куче. */
-static char *xs_conf_of(const struct pk_out *po) {
-    const char *c = pk_key_str(po, "conf");
-    char *p = NULL;
-    if (c) p = strdup(c);
-    else if (asprintf(&p, "%s/xsteer/%s.conf", po->etc ? po->etc : "/etc/steer", po->tun.name) < 0) p = NULL;
-    if (!p) pk_fail("нет памяти");
-    return p;
+static int xs_load_out(const struct pk_out *po, const char *path, struct xs_conf *conf,
+                       struct xs_secrets *sec, char *err, size_t errlen) {
+    char *own = NULL;
+    if (!path) path = pk_key_str(po, "conf");
+    if (!path) {
+        if (asprintf(&own, "%s/xsteer/%s.conf", po->etc ? po->etc : "/etc/steer", po->tun.name) < 0)
+            pk_fail("нет памяти");
+        path = own;
+    }
+    int rc = xs_conf_load_any(path, XS_ROLE_SPOKE, conf, sec, NULL, 0, NULL, err, errlen);
+    free(own);
+    return rc;
 }
 
 static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int stream, int stream_port) {
@@ -831,9 +836,7 @@ static int cmd_xsteer_out(const struct pk_out *po, const char *conf_path, int st
     s.stream = stream ? stream > 0 : xs_stream;
     s.stream_port = stream_port ? stream_port : xs_stream_port;
     char err[256];
-    const char *path = conf_path ? conf_path : xs_conf_of(po);
-    if (xs_conf_load_any(path, XS_ROLE_SPOKE, &g_cf, &g_sc, NULL, 0, NULL,
-                         err, sizeof(err)) != 0) {
+    if (xs_load_out(po, conf_path, &g_cf, &g_sc, err, sizeof(err)) != 0) {
         fprintf(stderr, LOG_W "%s\n", err);
         return 2;
     }
@@ -1969,8 +1972,7 @@ int cmd_xsteer_peers(const struct pk_out *po, const char *conf_path) {
     struct xs_conf c;
     struct xs_secrets sec;
     char err[256];
-    const char *path = conf_path ? conf_path : xs_conf_of(po);
-    if (xs_conf_load_any(path, XS_ROLE_SPOKE, &c, &sec, NULL, 0, NULL, err, sizeof(err)) != 0) {
+    if (xs_load_out(po, conf_path, &c, &sec, err, sizeof(err)) != 0) {
         fprintf(stderr, LOG_W "%s\n", err);
         return 2;
     }

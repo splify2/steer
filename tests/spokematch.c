@@ -269,5 +269,10 @@ int main(void) {
         }
     }
 
+    {
+        struct pk_out po = { .kind = "xsteer", .etc = "/dev/null" };
+        check("нет файла конфигурации для списка пиров", 2, cmd_xsteer_peers(&po, NULL));
+        check("нет файла конфигурации для запуска", 2, cmd_xsteer_out(&po, NULL, 0, 0));
+    }
     return unit_done("spokematch");
 }
