@@ -615,6 +615,21 @@ static void test_ss_first_tail(void) {
 /* Отказ окна без единой записи не двигает счётчик nonce: повтор тех же байтов запечатывается теми же
  * номерами, иначе сервер не открыл бы ни одного куска. */
 static void test_ss_again_nonce(void) {
+    {
+        const struct dialer_ops *ops = &proxy_ss_dialer;
+        struct px_node n; struct flow_key k;
+        void *ss = ss_tcp_open(&n, SS_NONE, 0, &k);
+        for (int i = 0; i < 2; i++) {
+            g_win = 0; g_win_base = g_tx_n;
+            check("ss none: повтор при закрытом окне", SEND_AGAIN,
+                  ops->send(&n, ss, &k, 0, (const unsigned char *)"abc", 3));
+            g_win = -1;
+            check("ss none: после открытия окна", SEND_OK,
+                  ops->send(&n, ss, &k, 0, (const unsigned char *)"abc", 3));
+        }
+        check("ss none: адрес ушёл один раз", 1, g_tx_n == 13 && g_tx[0] == 1 && !memcmp(g_tx + 7, "abcabc", 6));
+        ops->close(ss); free(ss);
+    }
     const struct dialer_ops *ops = &proxy_ss_dialer;
     struct px_node n; struct flow_key k;
     void *sess = ss_tcp_open(&n, SS_AES128_GCM, 16, &k);

@@ -200,21 +200,25 @@ static int ss_send_tcp(const struct px_node *n, struct ss_sess *s, const unsigne
                        size_t dn) {
     static __thread unsigned char out[TUNNEL_BUF];
     size_t o = 0;
+    if (n->ss_method == SS_NONE) {
+        if (!s->header_sent) {
+            o = px_socks_addr(out, s->v6, s->dst, s->dport);
+            if (dn > sizeof out - o) return SEND_FATAL;
+            memcpy(out + o, data, dn);
+            data = out;
+        }
+        int rc = transport_write(&s->t, data, dn + o);
+        if (rc == H2_EWINDOW) return SEND_AGAIN;
+        if (rc) return SEND_FATAL;
+        s->header_sent = 1;
+        return SEND_OK;
+    }
     if (!s->header_sent) {
         unsigned char salt[32], subkey[32];
         if (getrandom(salt, s->keylen, 0) != (ssize_t)s->keylen) return SEND_FATAL;
         memcpy(s->salt_sent, salt, s->keylen);
         memcpy(out, salt, s->keylen);
         o = s->keylen;
-        if (n->ss_method == SS_NONE) {
-            /* none: соль не нужна, но адрес и данные идут в открытую. Перепишем: без соли. */
-            o = 0;
-            o += px_socks_addr(out + o, s->v6, s->dst, s->dport);
-            if (o + dn > sizeof out) return SEND_FATAL;
-            memcpy(out + o, data, dn); o += dn;
-            s->header_sent = 1;
-            return transport_write(&s->t, out, o) ? SEND_FATAL : SEND_OK;
-        }
         if (ss_subkey(n, salt, subkey) != 0) return SEND_FATAL;
         if (s->has_enc) { sc_aead_free(&s->enc); s->has_enc = 0; }   /* повтор после закрытого окна */
         if (sc_aead_setkey(&s->enc, ss_alg(n->ss_method), subkey) != 0) return SEND_FATAL;
@@ -279,8 +283,6 @@ static int ss_send_tcp(const struct px_node *n, struct ss_sess *s, const unsigne
         return rc ? SEND_FATAL : SEND_OK;
     }
     /* Продолжение: обычные куски. */
-    if (n->ss_method == SS_NONE)
-        return transport_write(&s->t, data, dn) ? SEND_FATAL : SEND_OK;
     /* SEND_AGAIN значит «ничего не ушло, повторите те же байты»: а счётчик nonce за это время уже
      * ушёл вперёд — повтор запечатал бы те же данные со следующим номером, и сервер не открыл бы
      * ни одного куска. Поэтому при отказе без единой записи счётчик возвращается. */
