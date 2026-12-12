@@ -561,20 +561,31 @@ static void observe_live_geo(struct member *m, const struct wb_pt *p) {
     strcpy(m->seen, p->seen);
 }
 
-/* Жив ли член: 1 — эхо-запросы через его устройство возвращаются (или, если ICMP молчит, идёт HTTPS);
- * 0 — нет; -1 — устройства нет: демон его ещё не поднял (модуль стартует вместе с демоном, раньше
- * применения спеки) — это не приговор точке, а повод попросить демон поднять член ещё раз.
- *
- * Проверка ДЕЛОМ на каждом проходе, а не по свежести рукопожатия: рукопожатие считается свежим ещё
- * три минуты после обрыва (WireGuard обновляет ключи раз в две), и по нему отказ замечался через
- * 118 с после того, как точку перерезали (стенд QEMU 2026-10-12). Три эхо-запроса — три пакета в
- * 30 с; trace — сразу для нового сеанса, периодически для страны и при молчащем ICMP. */
+/* Для AWG нужны свежее рукопожатие и эхо хотя бы от одного адреса.
+ * Сбой отправки отличаем от молчания при диагностике ключа. */
+static int member_echo(struct member *m, int count, int step, int wait, int *sent) {
+    const char *const dst[] = {"1.1.1.1", "8.8.8.8"};
+    for (int i = 0; i < (m->awg ? 2 : 1) && !cancel_reason(); i++) {
+        struct wb_ping pg;
+        if (!wb_ping_dev(m->device, dst[i], count, step, wait, &pg)) {
+            if (sent) *sent = 1;
+            if (pg.got) return 1;
+        }
+    }
+    return 0;
+}
+
+/* -1 — устройства ещё нет. У MASQUE при молчащем ICMP остаётся проверка HTTPS. */
 static int member_alive(struct member *m) {
     int64_t hs = 0;
     uint64_t rx = 0, tx = 0;
     /* Устройство есть? У awg — спросом WireGuard (оно же «наше по виду»), у MASQUE — TUN модуля,
      * который держит сам поток туннеля (mq_alive зовёт сюда, только когда туннель поднят). */
     if (m->awg && awg_scan_stat(m->device, -1, &hs, &rx, &tx) != 0) return -1;
+    int echo = member_echo(m, 3, 200, 1500, NULL);
+    /* Эхо могло запустить первое рукопожатие или обновить старое. */
+    if (m->awg && echo && (hs <= 0 || time(NULL) - hs > 300) &&
+        awg_scan_stat(m->device, -1, &hs, &rx, &tx)) return -1;
     /* Старый handshake/RX — свидетельство после рестарта помощника, но
      * не повод сбрасывать кэш на каждом опросе. */
     if (m->awg) {
@@ -583,8 +594,13 @@ static int member_alive(struct member *m) {
         m->last_rx = rx;
     }
     m->had_device=1;
-    struct wb_ping pg;
-    int echo = wb_ping_dev(m->device, "1.1.1.1", 3, 200, 1500, &pg) == 0 && pg.got > 0;
+    if (m->awg && (!echo || hs <= 0 || time(NULL) - hs > 300)) {
+        if (!cancel_reason()) {
+            reset_live_geo(m);
+            if (m->strict) geo_session(m, 0);
+        }
+        return 0;
+    }
 
     if (m->strict) {
         pthread_mutex_lock(&m->geo.mu);
@@ -1646,10 +1662,7 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             p->gen = a.generation;
             saw_session = 1;
         }
-        struct wb_ping pg;
-        int ping = wb_ping_dev(m->device, "1.1.1.1", 2, 100, 600, &pg);
-        int traffic = !ping && pg.got;
-        sent |= !ping;
+        int traffic = member_echo(m, 2, 100, 600, &sent);
         if (cancel_reason()) return cancel_reason();
         if (silent) {
             int counters;
@@ -1660,7 +1673,7 @@ static const char *verify(struct wb *w, struct member *m, struct proof *p, int64
             if (session < 0) return "verify_timeout";
             if (!session) { usleep(100000); continue; }
         }
-        if (country == VERIFY_MATCH && !current_proof(m, p)) {
+        if ((m->awg && !traffic) || ((m->awg || country == VERIFY_MATCH) && !current_proof(m, p))) {
             usleep(100000);
             continue;
         }

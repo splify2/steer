@@ -13,6 +13,7 @@ static void check_owner(int ok, const char *name) {
     }
 }
 static int live_traces, live_trace_fail;
+static int echo_mode, second_echo;
 static const char *live_colo;
 static int64_t last_handshake;
 static int key_fixture, key_attempts, key_reject, unexpected_posts, forbid_post;
@@ -143,6 +144,12 @@ int __wrap_wb_ping_dev(const char *dev, const char *dst, int count, int pace, in
         else pthread_mutex_unlock(probe_lock);
     }
     probes++;
+    if (echo_mode) {
+        int second = !strcmp(dst, "8.8.8.8");
+        second_echo += second;
+        *pg = (struct wb_ping){.sent = count, .got = echo_mode == 1 && second};
+        return 0;
+    }
     ms.rx++;
     ms.tx++;
     if (key_fixture && !last_handshake) {
@@ -805,6 +812,29 @@ static void country_repair(void) {
     w.snapshot = NULL;
     puts("PASS WARP country repair: withdraw only a dead unpinned endpoint; fallback can replace it");
 }
+static void awg_liveness(void) {
+    struct member *m = members;
+    live_colo = "HEL";
+    last_handshake = time(NULL) - 301;
+    check_owner(!member_alive(m), "старое рукопожатие, но есть эхо");
+    last_handshake = time(NULL);
+    echo_mode = 1;
+    live_trace_fail = 1;
+    check_owner(member_alive(m) == 1 && second_echo == 1, "отвечает только второй адрес");
+    echo_mode = 2;
+    live_trace_fail = 0;
+    check_owner(!member_alive(m), "HTTPS без эха");
+    m->strict = 1;
+    m->geo.enabled = m->geo.verdict = 1;
+    m->geo.sampled = time(NULL);
+    check_owner(!member_alive(m) && !m->geo.enabled, "старый допуск при отказе эха");
+    m->strict = echo_mode = live_traces = 0;
+    last_handshake = 0;
+    check_owner(!member_alive(m), "нет первого рукопожатия");
+    last_handshake = time(NULL);
+    live_traces = 0;
+    assert(!owner_errors);
+}
 static void live_country(void) {
     struct member *m = members;
     assert(m->ok && !m->strict && !m->pin_since && !w.snapshot);
@@ -1109,6 +1139,7 @@ int main(int argc, char **argv) {
     resumed_key();
     rejected_key_repair();
     country_repair();
+    awg_liveness();
     live_country();
     masque_rotate();
     struct wb_slot pending;
