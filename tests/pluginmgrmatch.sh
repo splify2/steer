@@ -384,6 +384,7 @@ E
     # Сборка до расширения qc_cfg уже называла свой ABI 1.9.
     echo '#include "s2pnet.h"
 #define s2p_net_fingerprint_calc() UINT64_C(0xe4b4d7d54aab128e)' > draft.h
+    sed 's/e4b4d7d54aab128e/e4983fb090285882/' draft.h > before-xhttp.h
     echo 'int main(void) { return 3; }' > main.c
     (
         cd "$ROOT" || exit 1
@@ -394,6 +395,7 @@ E
         $CC "$@" -shared -fPIC src/net1/s2pnet.c -Wl,-soname,libs2p-net.so.1 -o "$lib" || exit 1
         $CC "$@" -include "$T/old.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/old" || exit 1
         $CC "$@" -include "$T/draft.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/draft" || exit 1
+        $CC "$@" -include "$T/before-xhttp.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/before-xhttp" || exit 1
         $CC "$@" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/new"
     ) || exit 1
     "$S2P" build candidate --arch x86_64 --key proto.sec -o . >/dev/null || exit 1
@@ -408,6 +410,10 @@ E
     o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
     check "net1: несовместимый qc_cfg при том же minor" "1 1.2.0" "$rc $(jq_ 'd["version"]' < root/net1/plugin.json)"
     has "  причина — прежний отпечаток ABI 1.9" "у плагина e4b4d7d54aab128e" "$o"
+    cp before-xhttp root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: несовместимый XHTTP при том же minor" "1 1.2.0" "$rc $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина — прежний отпечаток XHTTP" "у плагина e4983fb090285882" "$o"
     cp new root/foo/bin/foo
     P install --file "net1-$n1ver-x86_64.s2p" --json >out.txt 2>err.txt
     check "net1: с новым плагином обновление проходит" "0 $n1ver" "$? $(jq_ 'd["version"]' < root/net1/plugin.json)"

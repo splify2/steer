@@ -63,6 +63,15 @@
 #define TR_EVENC0RTT  (-48)  /* VLESS encryption: сервер отклонил билет 0-RTT, следующее соединение — полное */
 #define TR_EREFUSED   (-49)  /* Все TCP-адреса узла явно отказали, не таймаут и не ошибка маршрута. */
 
+/* Настройки XHTTP хранятся вместе с подпиской. Один неизменяемый
+ * экземпляр на набор значений. download не может содержать следующий download. */
+struct xh_range { uint32_t from, to; };
+struct xh_config {
+    struct xh_range concurrency, connections, reuse, requests, seconds, interval;
+    int32_t keepalive;
+    const struct tr_node *download;
+};
+
 /* Узел глазами транспорта: только то, что касается связи. Указатели — в узел подписки
  * (struct vless_node), без копий: узел живёт дольше любого соединения к нему. */
 struct tr_node {
@@ -104,6 +113,8 @@ struct tr_node {
     /* VLESS encryption: строка `encryption` узла без изменений (mlkem768x25519plus.…) или NULL —
      * шифрования нет. Разбирает и исполняет vlenc.c поверх готовой связи. */
     const char *encryption;
+    const struct xh_config *xh;
+    const char *packet_headers;  /* дополнительные заголовки особых профилей packet-up */
 };
 
 /* Связь: сокет и безопасность над ним — один защищённый поток байт.
@@ -186,6 +197,7 @@ struct xh_up {
 /* Состояние xhttp. У stream-one всё, кроме mode, здесь не используется. */
 struct xh_state {
     enum xhttp_mode mode;
+    struct xm_result *mux;      /* ответ владельца общих сеансов HTTP/2 */
     struct xh_up up;           /* выгрузка stream-up и packet-up */
     uint64_t seq;              /* номер куска packet-up, с нуля */
     char authority[128];       /* повторяется в каждом запросе череды */

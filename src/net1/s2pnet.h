@@ -32,11 +32,12 @@
 #include "pool.h"
 #include "dialer.h"
 #include "transport.h"
+#include "vless.h"
 #include "tun.h"
 #include "quic.h"
 
 #define S2P_NET_ABI_MAJOR 1
-/* С 1.9 отпечаток различает порядок байт и раскладку расширения QUIC. Новый помощник требует эту сверку и при прямом запуске. */
+/* С 1.9 отпечаток различает порядок байт и раскладку расширений QUIC и XHTTP. Новый помощник требует эту сверку и при прямом запуске. */
 #define S2P_NET_ABI_MINOR 9
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
 #define S2P_NET_VERSION "1.10.0"
@@ -79,6 +80,23 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, offsetof(struct qc_cfg, no_pmtud));
     S2P_FP_MIX(h, offsetof(struct qc_cfg, reno));
     S2P_FP_MIX(h, offsetof(struct qc_cfg, no_gso));
+    /* Узлы разбирает net1, память для них выделяет плагин. */
+    S2P_FP_MIX(h, sizeof(struct vless_node));
+    S2P_FP_MIX(h, sizeof(struct vless_sub_stats));
+    S2P_FP_MIX(h, offsetof(struct vless_node, xh));
+    S2P_FP_MIX(h, offsetof(struct vless_node, packet_headers));
+    S2P_FP_MIX(h, offsetof(struct tr_node, xh));
+    S2P_FP_MIX(h, offsetof(struct tr_node, packet_headers));
+    S2P_FP_MIX(h, offsetof(struct xh_state, mux));
+    S2P_FP_MIX(h, sizeof(struct xh_config));
+    S2P_FP_MIX(h, offsetof(struct xh_config, concurrency));
+    S2P_FP_MIX(h, offsetof(struct xh_config, connections));
+    S2P_FP_MIX(h, offsetof(struct xh_config, reuse));
+    S2P_FP_MIX(h, offsetof(struct xh_config, requests));
+    S2P_FP_MIX(h, offsetof(struct xh_config, seconds));
+    S2P_FP_MIX(h, offsetof(struct xh_config, interval));
+    S2P_FP_MIX(h, offsetof(struct xh_config, keepalive));
+    S2P_FP_MIX(h, offsetof(struct xh_config, download));
     return h;
 }
 

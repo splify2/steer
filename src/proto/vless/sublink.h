@@ -300,6 +300,8 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->ech = tls ? n->ech : NULL;
     t->insecure = tls && n->insecure;
     t->encryption = n->encryption;
+    t->xh = n->xh;
+    t->packet_headers = n->packet_headers;
 }
 
 #endif

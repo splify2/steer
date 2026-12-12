@@ -91,8 +91,10 @@ struct vless_node {
     /* Настройки, которых клиент не умеет и которые сервер ТРЕБУЕТ (иначе соединение не откроется): узел
      * объявляется непригодным сразу, с названной причиной, а не тратит попытки сторожа. tcp_http —
      * заголовок HTTP-маскировки tcp (headerType=http); xh_extra — обфускация запросов xhttp
-     * (xPaddingObfsMode, размещения sessionID/seq/данных, downloadSettings). */
+     * (xPaddingObfsMode, размещения sessionID/seq/данных). */
     uint8_t tcp_http, xh_extra;
+    const struct xh_config *xh;
+    const char *packet_headers;
     /* Клиентская проверка сертификата узла security=tls (Xray-core: pinnedPeerCertSha256 / `pcs`,
      * verifyPeerCertByName / `vcn`; sing-box: certificate_public_key_sha256). Строки из общей таблицы
      * sub_intern, NULL — поля нет. pcs и pks — SHA-256 в hex строчными, через запятую: pcs от всего

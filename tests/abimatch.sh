@@ -53,7 +53,7 @@ if [ "$(uname -m)" = x86_64 ]; then
     cc $inc -Wall -Wextra -Werror tests/abi/netfirst.c -pthread -o "$tmp/netfirst" || exit 2
     check "net1: однократная инициализация при одновременном вызове" 1 "$("$tmp/netfirst")"
     cc $inc -c src/net1/s2pnet.c -o "$tmp/net.o" || exit 2
-    for fp in "$(awk '$1 == "1.9.10" {print $3}' build/net1/abi.lst)" e4b4d7d54aab128e; do
+    for fp in "$(awk '$1 == "1.9.10" {print $3}' build/net1/abi.lst)" e4b4d7d54aab128e e4983fb090285882; do
         printf '#include "s2pnet.h"\n#define s2p_net_fingerprint_calc() UINT64_C(0x%s)\n' "$fp" > "$tmp/config.h"
         cc $inc -include "$tmp/config.h" src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
         report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
