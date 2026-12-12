@@ -283,6 +283,11 @@ int main(void) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
 
+    /* В пуле origdst epoll передаёт int *, у нечётных мест на LP64 нет
+     * выравнивания struct dtag. Старое чтение метки ловит -fsanitize=alignment. */
+    _Alignas(struct dtag) int pool[] = { 8, 9 };
+    check("epoll: нечётное место пула origdst не относится к dup", 0, dup_event(&pool[1], EPOLLIN));
+
     {
         struct dup_cfg cfg = {0};
         fail_size = sizeof(struct dup);

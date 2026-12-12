@@ -2034,8 +2034,13 @@ void dup_cancel(dup_done_fn cb, void *ctx) {
 }
 
 int dup_event(void *ptr, uint32_t evs) {
+    /* Сокеты origdst передают указатель на int из массива. Пока метка
+     * не проверена, у указателя нет ни типа, ни выравнивания struct dtag. */
+    if (!ptr) return 0;
+    uint32_t magic;
+    memcpy(&magic, ptr, sizeof(magic));
+    if (magic != DTAG_MAGIC) return 0;
     struct dtag *t = ptr;
-    if (!t || t->magic != DTAG_MAGIC) return 0;
     switch (t->kind) {
     case DT_UDP: {
         struct dup *up = t->obj;
