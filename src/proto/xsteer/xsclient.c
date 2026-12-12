@@ -1446,7 +1446,8 @@ static void *stream_main(struct spoke *s) {
                 s->retry_udp = xs_now_ms() + 60000;
             }
 #endif
-            if (fd < 0 && !*s->conf->tls_ca && strcmp(s->conf->transport, "quic")) fd = stream_dial(s);
+            if (fd < 0 && strcmp(s->conf->transport, "quic"))
+                fd = xs_tcp_profile(s->conf,stream_dial(s));
             if (fd < 0) {
                 stream_down(s);
                 if (!s->conn_id) state_write(s);

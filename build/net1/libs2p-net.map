@@ -53,6 +53,7 @@ LIBS2P_NET_1 {
     s2p_qc_timeout_ms;
     s2p_qc_tls_free;
     s2p_qc_tls_new;
+    s2p_qcssl_tcp;
     s2p_reality_build_hello_carry;
     s2p_run_quiet;
     s2p_sc_aead_free;

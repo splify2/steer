@@ -108,6 +108,9 @@
     wc_ed25519_import_public;
     wc_ed25519_init;
     wc_ed25519_verify_msg;
+    wolfSSL_ALPN_GetProtocol;
+    wolfSSL_CTX_SetIORecv;
+    wolfSSL_CTX_SetIOSend;
     wolfSSL_CTX_UseSessionTicket;
     wolfSSL_CTX_free;
     wolfSSL_CTX_load_verify_buffer;
@@ -139,6 +142,8 @@
     wolfSSL_RAND_bytes;
     wolfSSL_SESSION_free;
     wolfSSL_SESSION_get_max_early_data;
+    wolfSSL_SetIOReadCtx;
+    wolfSSL_SetIOWriteCtx;
     wolfSSL_UseALPN;
     wolfSSL_UseSNI;
     wolfSSL_X509_STORE_CTX_free;
@@ -155,6 +160,7 @@
     wolfSSL_X509_verify_cert;
     wolfSSL_check_domain_name;
     wolfSSL_check_ip_address;
+    wolfSSL_connect;
     wolfSSL_d2i_SSL_SESSION;
     wolfSSL_free;
     wolfSSL_get_app_data;
@@ -164,6 +170,7 @@
     wolfSSL_get_peer_quic_transport_params;
     wolfSSL_i2d_SSL_SESSION;
     wolfSSL_new;
+    wolfSSL_pending;
     wolfSSL_process_quic_post_handshake;
     wolfSSL_provide_quic_data;
     wolfSSL_quic_aead_decrypt;
@@ -179,6 +186,7 @@
     wolfSSL_quic_hkdf;
     wolfSSL_quic_hkdf_expand;
     wolfSSL_quic_hkdf_extract;
+    wolfSSL_read;
     wolfSSL_set_accept_state;
     wolfSSL_set_app_data;
     wolfSSL_set_connect_state;
@@ -188,6 +196,7 @@
     wolfSSL_sk_X509_new_null;
     wolfSSL_sk_X509_pop_free;
     wolfSSL_sk_X509_push;
+    wolfSSL_write;
     wolfTLSv1_3_client_method;
   local:
     *;

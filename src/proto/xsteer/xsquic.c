@@ -194,21 +194,41 @@ int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; re
 #endif
 
 
-/* qc_open загружает корень синхронно. IP берётся только из проверенной записи XSN3. */
-int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
-    if (!*c->tls_ca) return xs_quic_connect(q,dg);
-    if (!q->host || !*q->host || !*c->trust.expected) return -1;
-    char pem[sizeof c->tls_ca + 128]="-----BEGIN CERTIFICATE-----\n";
+static void root_pem(const struct xs_conf *c, char *pem) {
+    strcpy(pem,"-----BEGIN CERTIFICATE-----\n");
     size_t n=strlen(pem);
     for (size_t i=0;c->tls_ca[i];i++) {
         if (i && !(i%64)) pem[n++]='\n';
         pem[n++]=c->tls_ca[i];
     }
     strcpy(pem+n,"\n-----END CERTIFICATE-----\n");
+}
+
+/* qc_open загружает корень синхронно. IP берётся только из проверенной записи XSN3. */
+int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
+    if (!*c->tls_ca) return xs_quic_connect(q,dg);
+    if (!q->host || !*q->host || !*c->trust.expected) return -1;
+    char pem[sizeof c->tls_ca + 128];
+    root_pem(c,pem);
     struct qc_cfg cfg=*q;
     cfg.sni=c->nodes_n>=4 && c->nodes[3]=='4' ? c->sni : q->host;
     cfg.insecure=0;
     cfg.ca_pem=(const uint8_t *)pem;
     cfg.ca_pem_n=strlen(pem);
     return xs_quic_connect(&cfg,dg);
+}
+
+#include "tlsstream.h"
+int xs_tcp_profile(const struct xs_conf *c, int fd) {
+    if (fd < 0 || !*c->tls_ca) return fd;
+#if defined(STEER_NET1_PLUGIN_xsteer) || defined(STEER_LIBSTEER)
+    if (*c->trust.expected) {
+        char pem[sizeof c->tls_ca + 128];
+        root_pem(c,pem);
+        const char *name=c->nodes_n>=4 && c->nodes[3]=='4' ? c->sni : c->peer[0].endpoint;
+        return qcssl_tcp(fd,name,"xsteer/2",pem);
+    }
+#endif
+    close(fd);
+    return -1;
 }

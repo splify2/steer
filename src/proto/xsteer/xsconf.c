@@ -689,10 +689,9 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
 
     if (tls_node || *c->tls_ca) {
         if (role!=XS_ROLE_SPOKE || !tls_node || !*c->tls_ca || legacy ||
-            !*c->trust.expected || !strcmp(c->transport,"tcp"))
-            FAIL("для TLSCA нужны имя ноды, TLSName = @node и QUIC");
-        /* У плагина проверенный внешний TLS доступен через QUIC. */
-        strcpy(c->transport,"quic");
+            !*c->trust.expected)
+            FAIL("для TLSCA нужны имя ноды, TLSName = @node");
+        if (!*c->transport) strcpy(c->transport,"quic");
     }
     if (role == XS_ROLE_SPOKE) {
         if (c->listen_port)

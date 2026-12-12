@@ -384,7 +384,7 @@ static int service_connect(const struct xs_conf *c) {
     } else
 #endif
     {
-        if (*c->tls_ca || !strcmp(c->transport, "quic")) goto done;
+        if (!strcmp(c->transport, "quic")) goto done;
         struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1) goto done;
@@ -395,6 +395,7 @@ static int service_connect(const struct xs_conf *c) {
             if (errno != EINPROGRESS || poll(&f, 1, 5000) <= 0 ||
                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) goto done;
         }
+        return xs_tcp_profile(c,fd);
     }
     return fd;
 done:

@@ -85,7 +85,6 @@ static int connect_path(const struct xp_dial *d, const struct xp_path *p) {
             .brutal_bps=d->conf->brutal_bps, .sock_mark=d->mark, .mark_required=d->required };
         return xs_quic_profile(d->conf,&q,NULL);
     }
-    if (*d->conf->tls_ca) return -1;
     struct sockaddr_in a = { .sin_family=AF_INET, .sin_addr=p->addr, .sin_port=htons(p->port) };
     int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if (fd<0) return -1;
@@ -104,7 +103,7 @@ static int connect_path(const struct xp_dial *d, const struct xp_path *p) {
 #endif
     if (connect(fd,(void *)&a,sizeof(a)) && (errno!=EINPROGRESS || wait_fd(fd,POLLOUT) ||
         getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&len) || error)) goto fail;
-    return fd;
+    return xs_tcp_profile(d->conf,fd);
 fail:
     close(fd);
     return -1;
