@@ -42,6 +42,7 @@
 
 #include "reality.h"
 #include "wipe.h"
+#include "monotime.h"
 #include "tls13.h"
 #include "roots.h"
 #include "httpc.h"
@@ -53,14 +54,6 @@
 #endif
 
 #define WHY(...) do { if (why && wn) snprintf(why, wn, __VA_ARGS__); } while (0)
-
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* ---- ссылка ------------------------------------------------------------------------------------ */
 
 struct url {
     int tls;
@@ -314,7 +307,7 @@ struct ctx {
     struct http_resp *r;
     char *why;
     size_t wn;
-    long end_ms;                    /* общий срок (mono_ms), 0 — нет */
+    int64_t end_ms;                    /* общий срок (mono_ms), 0 — нет */
     int sink_fd;
     struct jar jar;
     const char *addr_host;          /* (копия) хост первой ссылки — только для него действует q->addr */
@@ -324,10 +317,10 @@ struct ctx {
 
 /* 0 — срок вышел. Причину выбираем до ожидания: поток может проснуться уже после обоих сроков. */
 static long budget(const struct ctx *c, long want, int *by_total) {
-    long left = c->end_ms ? c->end_ms - mono_ms() : want;
+    int64_t left = c->end_ms ? c->end_ms - steer_mono_ms() : want;
     if (by_total) *by_total = c->end_ms && left <= want;
     if (left <= 0) return 0;
-    return left < want ? left : want;
+    return left < want ? (long)left : want;
 }
 
 static void set_timeo(int fd, long ms) {
@@ -371,9 +364,9 @@ static int connect_one(struct ctx *c, const struct sockaddr *sa, socklen_t sl, l
         if (errno != EINPROGRESS) { WHY("соединение: %s", strerror(errno)); close(fd); return -1; }
         struct pollfd p = { fd, POLLOUT, 0 };
         int pr;
-        long t0 = mono_ms();
+        int64_t t0 = steer_mono_ms();
         do {
-            long left = wait - (mono_ms() - t0);
+            int64_t left = wait - (steer_mono_ms() - t0);
             pr = left > 0 ? poll(&p, 1, (int)left) : 0;
         } while (pr < 0 && errno == EINTR);
         int err = 0;
@@ -439,11 +432,12 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     /* Эфемерный ключ нужен только до конца рукопожатия: дальше его держит лишь стек. */
     steer_wipe(&rst, sizeof rst);
     if (hrc != 0) {
+        int timeout = hrc == TLS13_ETIMEOUT || hrc == TLS13_EHS_TIMEOUT;
         const char *vr = hrc == TLS13_ECERT ? tls13_verify_reason() : NULL;
         if (vr && vr[0]) WHY("сертификат %s не принят: %s", u->host, vr);
-        else if (hrc == TLS13_ETIMEOUT) WHY("рукопожатие TLS с %s не уложилось в срок", u->host);
+        else if (timeout) WHY("рукопожатие TLS с %s не уложилось в срок", u->host);
         else WHY("рукопожатие TLS с %s не удалось (код %d)", u->host, hrc);
-        int rc = hrc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_ETLS;
+        int rc = timeout ? HTTPC_ETIMEOUT : HTTPC_ETLS;
         conn_close(k);
         return rc;
     }
@@ -466,14 +460,14 @@ static int conn_recv(struct conn *k, long wait, const unsigned char **p, size_t 
          * 1,4 млн вызовов за 3 с), а срок молчания idle_ms не наступал никогда. Теперь ждём сами: poll до
          * конца срока, и «0 байт» после служебной записи (билет сессии) — повод читать дальше, а не порция.
          * Срок общий на вызов: сервер, капающий служебными записями или кусками записи, его не продлевает. */
-        long end = mono_ms() + wait;
+        long end = steer_mono_ms() + wait;
         for (;;) {
             int rc = tls13_read_ref(k->t, p, n);
             if (rc == TLS13_ECLOSED) return 1;
             if (rc) return rc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_EIO;
             if (*n) return 0;
             if (tls13_has_record(k->t)) continue;          /* целая запись уже у нас — сокет не спрашиваем */
-            long left = end - mono_ms();
+            int64_t left = end - steer_mono_ms();
             if (left <= 0) return HTTPC_ETIMEOUT;
             struct pollfd pf = { k->fd, POLLIN, 0 };
             int pr = poll(&pf, 1, (int)left);
@@ -712,6 +706,43 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
 
 /* ---- запрос --------------------------------------------------------------------------------------- */
 
+/* Сервер может принять соединение и вовсе не читать POST. Пересчитываем
+ * остаток общего срока и при частичной записи, и между записями TLS. */
+static int request_write(struct ctx *c, struct conn *k, const unsigned char *p, size_t n) {
+    int idle = c->q->idle_ms > 0 ? c->q->idle_ms : 30000;
+    int64_t until = steer_mono_after(steer_mono_ms(), idle);
+    if (c->end_ms && c->end_ms < until) until = c->end_ms;
+    while (n) {
+        int64_t left = until - steer_mono_ms();
+        if (left <= 0) return HTTPC_ETIMEOUT;
+        size_t used;
+        if (k->t) {
+            used = n > TLS13_MAX_PLAIN ? TLS13_MAX_PLAIN : n;
+            set_timeo(k->fd, (long)left);
+            errno = 0;
+            if (tls13_write(k->t, p, used))
+                return errno == EAGAIN || errno == EWOULDBLOCK ? HTTPC_ETIMEOUT : HTTPC_EIO;
+        } else {
+            ssize_t w = send(k->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd fd = { k->fd, POLLOUT, 0 };
+                int rc = poll(&fd, 1, (int)left);
+                if (!rc) return HTTPC_ETIMEOUT;
+                if (rc < 0 && errno != EINTR) return HTTPC_EIO;
+                continue;
+            }
+            if (w <= 0) return HTTPC_EIO;
+            used = (size_t)w;
+        }
+        n -= used;
+        p += used;
+        until = steer_mono_after(steer_mono_ms(), idle);
+        if (c->end_ms && c->end_ms < until) until = c->end_ms;
+    }
+    return 0;
+}
+
 static int send_request(struct ctx *c, struct conn *k, const struct url *u, const char *method, const void *body, size_t body_n) {
     char *hh = host_header(u);
     if (!hh) return HTTPC_ENOMEM;
@@ -762,14 +793,11 @@ static int send_request(struct ctx *c, struct conn *k, const struct url *u, cons
     }
     sb_str(&b, "\r\n");
     if (b.oom) { free(b.p); return HTTPC_ENOMEM; }
-    int rc = 0;
-    if (k->t) {
-        if (tls13_write(k->t, (const unsigned char *)b.p, b.n) != 0) rc = HTTPC_EIO;
-        else if (body && body_n && tls13_write(k->t, body, body_n) != 0) rc = HTTPC_EIO;
-    } else if (write_all(k->fd, (const unsigned char *)b.p, b.n) != 0) rc = HTTPC_EIO;
-    else if (body && body_n && write_all(k->fd, body, body_n) != 0) rc = HTTPC_EIO;
+    int rc = request_write(c, k, (const unsigned char *)b.p, b.n);
+    if (!rc && body && body_n) rc = request_write(c, k, body, body_n);
     free(b.p);
-    if (rc && c->why && c->wn) snprintf(c->why, c->wn, "запрос не отправился");
+    if (rc && c->why && c->wn) snprintf(c->why, c->wn, "%s",
+        rc == HTTPC_ETIMEOUT ? "срок вышел при отправке запроса" : "запрос не отправился");
     return rc;
 }
 
@@ -792,7 +820,7 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
     /* Общий срок есть всегда, если его не сняли явно (total_ms < 0): без него сервер, отдающий тело по байту
      * чаще idle_ms, держал вызов бесконечно (аудит 2.1.0, F2). См. HTTPC_TOTAL_DEFAULT_MS. */
     long total = q->total_ms > 0 ? q->total_ms : q->total_ms < 0 ? 0 : HTTPC_TOTAL_DEFAULT_MS;
-    if (total) c.end_ms = mono_ms() + total;
+    if (total) c.end_ms = steer_mono_after(steer_mono_ms(), total);
     int max_redir = q->max_redirects == 0 ? 10 : q->max_redirects;
     struct url u;
     int rc = url_parse(q->url ? q->url : "", &u);

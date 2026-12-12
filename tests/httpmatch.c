@@ -55,7 +55,7 @@ char *__wrap_strdup(const char *s) {
     return no_copy && !strcmp(s, no_copy) ? NULL : __real_strdup(s);
 }
 char *__wrap_strndup(const char *s, size_t n) {
-    return no_copy && strlen(no_copy) == n && !memcmp(s, no_copy, n) ? NULL : __real_strndup(s, n);
+    return no_copy && *no_copy == '"' && strlen(no_copy) == n && !memcmp(s, no_copy, n) ? NULL : __real_strndup(s, n);
 }
 
 static int g_lfd, g_port;
@@ -118,7 +118,9 @@ static void *serve(void *arg) {
     char hdr[1024];
     #define R(fmt, ...) do { snprintf(hdr, sizeof hdr, fmt, ##__VA_ARGS__); sends(fd, hdr); } while (0)
 
-    if (!strcmp(path, "/ok")) {
+    if (!strcmp(path, "/blocked")) {
+        sleep(1);
+    } else if (!strcmp(path, "/ok")) {
         sends(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world");
     } else if (!strcmp(path, "/echo")) {
         R("HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", n);
@@ -789,6 +791,14 @@ int main(void) {
             check("  получено байт до срока", body ? 10 : 0, (long)a.cnt);
             DONE();
         }
+    }
+
+    {
+        static const char data[8 << 20];
+        struct http_req q = { .url = url("/blocked"), .method = "POST",
+                              .body = data, .body_n = sizeof data, .total_ms = 150 };
+        check("сервер не читает POST: общий срок записи", HTTPC_ETIMEOUT, http_get(&q, &r, why, sizeof why));
+        http_resp_free(&r);
     }
 
     /* ---- ссылки и соединение --------------------------------------------------------------------------- */
