@@ -498,7 +498,7 @@ $(BUILD)/steerd-static: $(CORE_SRC) $(CORE_HDR) VERSION
 
 $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
+	$(CC) $(CFLAGS) -DSTEER_ABI_TEST -Wl,--wrap=clock_gettime,--wrap=pthread_create -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
 
 # Плагинная модель ядра (реестр манифестов, совместимость, помощник вида, {conf}) — тем же набором
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.
