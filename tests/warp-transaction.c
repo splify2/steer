@@ -783,6 +783,10 @@ int main(int argc, char **argv) {
         return owner_priority(atoi(argv[2]), !strcmp(argv[3], "switch"));
 #endif
     init();
+    struct wb_reg partial = {.priv = "same"};
+    assert(!wb_reg_save("other.pending", &partial));
+    assert(!identity_free(&w, w.scan.reg_path, &partial));
+    assert(!unlink("other.pending") && identity_free(&w, w.scan.reg_path, &partial));
     FILE *old_mask = fopen("mask", "w");
     assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));
     struct wb_pair old_pair = mask_load(&w);

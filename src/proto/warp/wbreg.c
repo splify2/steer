@@ -443,9 +443,8 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     wipe(line, sizeof line);
     bad |= ferror(f) || bytes != (size_t)st.st_size; /* обрыв или нулевой байт внутри строки */
     fclose(f);
-    if (!bad && r->priv[0] && r->peer_pub[0] && r->v4[0]) return 0;
-    wipe(r, sizeof *r);
-    return -1;
+    /* identity_free сверяет и ключи незавершённых .pending без ответа провайдера. */
+    return !bad && r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
 }
 
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r) {
