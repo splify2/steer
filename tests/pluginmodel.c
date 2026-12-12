@@ -14,6 +14,7 @@
  * Модель линкуется отдельными объектами (MODEL_KINDS + awg.c), как у modelmatch. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,58 @@ static void put(const char *rel, const char *text) {
     if (!f) { perror(p); exit(2); }
     fputs(text, f);
     fclose(f);
+}
+
+/* До запуска хука могут кончиться дескрипторы или процессы. Проверяем
+ * именно те дескрипторы, которые созданы удачными pipe. */
+static int fail_pipe, fail_fork, pipes_n, pipes_fd[6];
+int __real_pipe(int fd[2]);
+int __wrap_pipe(int fd[2]) {
+    if (fail_pipe && !--fail_pipe) { errno = EMFILE; return -1; }
+    int rc = __real_pipe(fd);
+    if (!rc && (fail_pipe || fail_fork) && pipes_n <= 4) {
+        pipes_fd[pipes_n++] = fd[0];
+        pipes_fd[pipes_n++] = fd[1];
+    }
+    return rc;
+}
+pid_t __real_fork(void);
+pid_t __wrap_fork(void) {
+    if (fail_fork) { errno = EAGAIN; return -1; }
+    return __real_fork();
+}
+
+static void t_hook(void) {
+    put("hook/plugin.json",
+        "{\"schema\":1,\"id\":\"hook\",\"version\":\"1.0.0\",\"compat\":{\"steer-api\":\"^1.0\"},"
+        "\"steer\":{\"kinds\":[{\"name\":\"testcheck\",\"caps\":[\"mark\"],"
+        "\"check\":{\"prog\":\"bin/check\",\"timeout_s\":1}}]}}");
+    put("hook/bin/check", "#!/bin/sh\nexec </dev/null >/dev/null 2>&1\nexec sleep 2\n");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/hook/bin/check", g_root);
+    if (chmod(path, 0700) || plugin_reload(NULL)) exit(2);
+    put("../hook.yaml", "version: 2\noutputs: {a: {kind: testcheck}}\n");
+    snprintf(path, sizeof(path), "%s/hook.yaml", g_dir);
+    struct err e = {0};
+    for (int i = 1; i <= 3; i++) {
+        pipes_n = 0;
+        fail_pipe = i < 3 ? i+1 : 0;
+        fail_fork = i == 3;
+        int rc = spec_prepare(path, &e);
+        fail_pipe = fail_fork = 0;
+        int leaked = 0;
+        for (int j = 0; j < pipes_n; j++) {
+            if (fcntl(pipes_fd[j], F_GETFD) < 0 && errno == EBADF) continue;
+            close(pipes_fd[j]);
+            leaked++;
+        }
+        check("отказ pipe или fork: закрыты все трубы хука", 1,
+              rc == -1 && pipes_n == 2*i && !leaked);
+    }
+    int rc = spec_prepare(path, &e);
+    check("закрытие труб до завершения хука не снимает таймаут", 1,
+          rc == -1 && !strcmp(e.code, "plugprep.hook_timeout"));
+    if (strcmp(e.code, "plugprep.hook_timeout")) printf("rc=%d %s %s\n", rc, e.code, e.msg);
 }
 
 static void compat_plugin(const char *id, const char *range) {
@@ -386,6 +439,8 @@ int main(void) {
 
     spec_release(&sp);
     spec_release(&sp2);
+    if (unlink(state)) return 2;
+    t_hook();
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpl);
     if (system(cmd) != 0) {}

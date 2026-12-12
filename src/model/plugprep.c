@@ -335,16 +335,19 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
         k++;
     }
     av[k] = NULL;
-    int pin[2], pout[2], perr[2];
-    if (pipe(pin) != 0 || pipe(pout) != 0 || pipe(perr) != 0) {
-        for (size_t j = 1; j < k; j++) free(av[j]);
-        free(av);
-        return err_setc(e, "plugprep.hook_pipe", "%s", "не создать трубы для хука");
-    }
-    pid_t pid = fork();
+    int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1};
+    int ready = pipe(pin) == 0 && pipe(pout) == 0 && pipe(perr) == 0 &&
+                fcntl(pin[1], F_SETFL, O_NONBLOCK) == 0;
+    pid_t pid = ready ? fork() : -1;
     if (pid < 0) {
+        for (int i = 0; i < 2; i++) {
+            if (pin[i] >= 0) close(pin[i]);
+            if (pout[i] >= 0) close(pout[i]);
+            if (perr[i] >= 0) close(perr[i]);
+        }
         for (size_t j = 1; j < k; j++) free(av[j]);
         free(av);
+        if (!ready) return err_setc(e, "plugprep.hook_pipe", "%s", "не создать трубы для хука");
         return err_setc(e, "plugprep.hook_fork", "%s", "не запустить хук: fork отказал");
     }
     if (pid == 0) {
@@ -371,7 +374,6 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     close(pin[0]); close(pout[1]); close(perr[1]);
     for (size_t j = 1; j < k; j++) free(av[j]);
     free(av);
-    fcntl(pin[1], F_SETFL, O_NONBLOCK);
     struct sigaction ign = { .sa_handler = SIG_IGN }, old;
     sigaction(SIGPIPE, &ign, &old);
     size_t inl = strlen(in), off = 0;
@@ -379,7 +381,19 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     if (!inl) { close(win); win = -1; }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    while (win >= 0 || rout >= 0 || rerr >= 0) {
+    int st = 0, failed = 0;
+    for (;;) {
+        /* Хук может закрыть все три трубы и продолжать работать. Срок
+         * действует до завершения процесса, в том числе после EOF. */
+        if (win < 0 && rout < 0 && rerr < 0) {
+            pid_t got = waitpid(pid, &st, WNOHANG);
+            if (got == pid) break;
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                break;
+            }
+        }
         struct pollfd pf[3];
         int np = 0, wi = -1, oi = -1, ei = -1;
         if (win >= 0) { wi = np; pf[np++] = (struct pollfd){ win, POLLOUT, 0 }; }
@@ -387,11 +401,13 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
         if (rerr >= 0) { ei = np; pf[np++] = (struct pollfd){ rerr, POLLIN, 0 }; }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        long left = (long)timeout_s * 1000 - ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        int64_t left = (int64_t)timeout_s * 1000 - ((int64_t)(t1.tv_sec - t0.tv_sec) * 1000 +
+                                                     (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if (!np && left > 10) left = 10;
         if (left <= 0) { r->timeout = 1; kill(pid, SIGKILL); break; }
         int pr = poll(pf, (nfds_t)np, (int)(left > 1000000 ? 1000000 : left));
         if (pr < 0 && errno == EINTR) continue;
-        if (pr < 0) break;
+        if (pr < 0) { failed = 1; kill(pid, SIGKILL); break; }
         if (wi >= 0 && (pf[wi].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t w = write(win, in + off, inl - off);
             if (w > 0) off += (size_t)w;
@@ -413,9 +429,9 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     if (rout >= 0) close(rout);
     if (rerr >= 0) close(rerr);
     sigaction(SIGPIPE, &old, NULL);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    r->code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
+    if (failed || r->timeout)
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    r->code = failed ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
     if (r->out.oom || r->err.oom) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
     return 0;
 }
@@ -450,14 +466,16 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     free(kb.p);
     char cdir[PATH_MAX], cfile[PATH_MAX + 120];
     cache_dir(cdir, sizeof(cdir));
-    snprintf(cfile, sizeof(cfile), "%s/%s/%s.json", cdir, pl->id, ck);
     if (have_key) {
+        snprintf(cfile, sizeof(cfile), "%s/%s/%s.json", cdir, pl->id, ck);
         char *hit = slurp(cfile, NULL);
         if (hit) { *stdout_txt = hit; return 0; }
     }
     struct hrun r;
-    if (hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e) != 0) return -1;
-    char m[600];
+    if (hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e) != 0) {
+        hrun_free(&r);
+        return -1;
+    }
     if (r.timeout) {
         int tmo = p->timeout_s ? p->timeout_s : dflt_timeout;
         hrun_free(&r);
@@ -466,12 +484,13 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     if (r.code == 0) {
         *stdout_txt = r.out.p ? r.out.p : strdup("");
         r.out.p = NULL;
+        hrun_free(&r);
+        if (!*stdout_txt) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
         if (have_key) {
             char sub[PATH_MAX + 16];
             snprintf(sub, sizeof(sub), "%s/%s", cdir, pl->id);
             if (cache_mkdir(sub) == 0) pu_write_atomic(cfile, *stdout_txt, strlen(*stdout_txt), 0600);
         }
-        hrun_free(&r);
         return 0;
     }
     if (r.code == 2) {
@@ -479,9 +498,9 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
         *why = l && *l ? l : strdup("отказ без причины");
         if (l && !*l) free(l);
         hrun_free(&r);
+        if (!*why) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
         return 2;
     }
-    (void)m;
     int rcode = r.code;
     if (rcode == 3) {
         hrun_free(&r);
