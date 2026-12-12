@@ -519,6 +519,16 @@ static void test_resp(void) {
     memset(&r, 0, sizeof(r));
     tr_h1_resp_feed(&r, 0, NULL, (const unsigned char *)big, strlen(big), &used);
     check(tr_h1_resp_verdict(&r, 0) == 0, "строка в 1000 байт посредине — не помеха");
+    snprintf(big, sizeof big, "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade%300sx\r\n\r\n", "");
+    memset(&r, 0, sizeof r);
+    tr_h1_resp_feed(&r, 0, NULL, (const unsigned char *)big, strlen(big), &used);
+    check(tr_h1_resp_verdict(&r, 0) == TR_ENOUPGRADE, "хвост за длинным отступом не теряется");
+    snprintf(big, sizeof big, "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: %0300d,%300sUpgrade\r\n"
+             "Sec-WebSocket-Accept: %s\r\n\r\n", 1, "", acc);
+    memset(&r, 0, sizeof r);
+    for (size_t i = 0; big[i]; i++)
+        tr_h1_resp_feed(&r, 1, acc, (const unsigned char *)big + i, 1, &used);
+    check(tr_h1_resp_verdict(&r, 1) == 0, "слово Upgrade после длинного элемента списка разобрано по байтам");
     memset(big, 'x', sizeof(big));
     memcpy(big, "HTTP/1.1 101 x\r\nX: ", 19);
     memset(&r, 0, sizeof(r));
