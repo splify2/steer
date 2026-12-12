@@ -1,4 +1,4 @@
-/* Узлы hysteria2: ссылки hysteria2:// и конфиги Xray-core, sing-box (docs/hysteria2.md, «Формат узла»).
+/* Узлы hysteria2 из ссылок, JSON Xray-core и sing-box, YAML Clash и Mihomo (docs/hysteria2.md).
  *
  * ЭТАЛОНЫ. Ссылка — «URI Scheme» документации apernet/hysteria: hysteria2://[auth@]хост[:порт[,порты]]
  * /?sni=&insecure=&pinSHA256=&obfs=salamander&obfs-password=. Ключи up, down, mport и hop-interval
@@ -8,12 +8,11 @@
  * transport_finalmask.go, transport_security.go): settings.address/port, streamSettings.
  * hysteriaSettings.auth, tlsSettings.serverName и pinnedPeerCertSha256, finalmask.udp с масками
  * salamander (password) и udphop (remotePorts, interval), finalmask.quicParams.brutalUp/brutalDown.
- * allowInsecure в Xray снят (его конфиг с ним не собирается), поэтому «не проверять сертификат»
- * читаем только у ссылки; у конфига это отпечаток или проверка цепочки.
+ * В Xray allowInsecure снят. У него используем отпечаток или проверку цепочки.
  *
  * ЧТО ДЕЛАЕМ С ЧУЖИМ. Ссылки других протоколов считаются («foreign») и не мешают: подписка
  * бывает общая, с VLESS и hysteria2 в одном списке. Узел hysteria2, которого мы не потянем
- * (obfs не Salamander, отпечаток негодный), не выбрасывается молча, а идёт в причины пропуска —
+ * (неизвестный вид obfs, негодный отпечаток), не выбрасывается молча, а идёт в причины пропуска —
  * по тому же приёму, что у подписки VLESS. */
 #define _GNU_SOURCE
 #include <ctype.h>
