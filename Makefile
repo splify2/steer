@@ -551,9 +551,9 @@ $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups
 	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
-$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h
+$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/runmatch.c src/lib/run.c -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=poll -o $@ tests/runmatch.c src/lib/run.c -lpthread
 
 # Проба ICMP сторожа (src/daemon/foprobe.c) одним вызовом — для tests/foprobe.sh (потери и задержки
 # эхо-ответов в пространствах имён).
