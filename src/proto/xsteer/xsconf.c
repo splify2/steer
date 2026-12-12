@@ -617,7 +617,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
             size_t size=strlen(val);
             if (pe->endpoint_port) FAIL("повтор Endpoint");
             if (inet_pton(AF_INET,val,&in)!=1) {
-                if (size<5 || size>=sizeof(c->trust.expected) || strcmp(val+size-4,".xst")) FAIL("неверный Endpoint");
+                if (size < 5 || size >= sizeof(c->trust.expected) || strcmp(val + size - 4, ".xst"))
+                    FAIL("строка %d: укажите IPv4 или имя .xst из подписанного списка. Внешний DNS может зависеть от этого туннеля", line_no);
                 memcpy(c->trust.expected,val,size+1);
             } else {
                 if (size>=sizeof(pe->endpoint)) FAIL("длинный Endpoint");
