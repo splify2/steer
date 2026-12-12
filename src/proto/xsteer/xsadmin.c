@@ -138,6 +138,7 @@ int cmd_xsteer_check(const char *conf_path) {
 int cmd_xsteer_link(const char *what, const char *name) {
     struct xs_conf c;
     struct xs_secrets sec;
+    (void)name;
     char err[384], from_link[XS_LINK_NAME_MAX] = "";
     if (!what) {
         struct err t;
@@ -174,8 +175,10 @@ int cmd_xsteer_link(const char *what, const char *name) {
         if (c.trust.enabled) {
             rc = xs_invite_export(&c,&sec,out);
             if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 1533 байт и поддержка выбранного PIN");
-        } else rc = xs_link_render(&c, &sec, name && *name ? name : NULL, out, sizeof(out),
-                            err, sizeof(err));
+        } else {
+            rc = -1;
+            snprintf(err,sizeof err,"Новые ссылки требуют сертификат xsteer 2");
+        }
     }
     /* Секреты живут ровно до печати и ни мгновением дольше — но затереть их можно только ПОСЛЕ
      * печати: приватный ключ и есть то, что печатается. Отсюда порядок: напечатали, затёрли. */
