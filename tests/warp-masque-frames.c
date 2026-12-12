@@ -13,7 +13,74 @@ static void check(int ok, const char *what) {
         errors++;
     }
 }
+/* Сокет постоянно готов к чтению, но таймер QUIC уже истёк. */
+static struct wb_mq worker;
+static int ready_fd, ticks, reads;
+int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct qc **q) {
+    (void)cfg; (void)ops;
+    *q = u;
+    return 0;
+}
+int qc_fd(const struct qc *q) { (void)q; return ready_fd; }
+int qc_timeout_ms(struct qc *q) { (void)q; return 0; }
+int qc_on_readable(struct qc *q) {
+    (void)q;
+    if (++reads == 4) worker.stop = 1;
+    return 0;
+}
+int qc_on_timer(struct qc *q) {
+    (void)q;
+    ticks++;
+    worker.stop = 1;
+    return 0;
+}
+void qc_free(struct qc *q) { (void)q; worker.stop = 1; }
+int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
+    (void)q; (void)d; (void)n;
+    abort();
+}
+int wb_mq_cert(const unsigned char priv[32], unsigned char *out, size_t cap, size_t *n) {
+    (void)priv; (void)out; (void)cap; *n = 0;
+    return 0;
+}
+int sc_p256_public(const unsigned char priv[32], unsigned char pub[65]) {
+    (void)priv; memset(pub, 0, 65); return 0;
+}
+size_t wb_p256_sec1(const unsigned char priv[32], const unsigned char pub[65], unsigned char out[WB_SEC1_P256]) {
+    (void)priv; (void)pub; (void)out; return 0;
+}
+/* Рукопожатие в этом сценарии не начинается. */
+int qc_peer_cert(struct qc *q, uint8_t *out, size_t cap) {
+    (void)q; (void)out; (void)cap; abort();
+}
+int wb_cert_spki(const unsigned char *cert, size_t n, const unsigned char **key, size_t *len) {
+    (void)cert; (void)n; (void)key; (void)len; abort();
+}
+int qc_stream_open(struct qc *q, int64_t *sid) { (void)q; (void)sid; abort(); }
+int qc_stream_open_uni(struct qc *q, int64_t *sid) { (void)q; (void)sid; abort(); }
+ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin) {
+    (void)q; (void)sid; (void)d; (void)n; (void)fin; abort();
+}
+static void loop_test(void) {
+    worker.ticket = 1;
+    worker.ev = eventfd(0, EFD_NONBLOCK);
+    worker.tun = eventfd(0, EFD_NONBLOCK);
+    ready_fd = eventfd(1, EFD_NONBLOCK);
+    assert(worker.ev >= 0 && worker.tun >= 0 && ready_fd >= 0);
+    pthread_mutex_init(&worker.mu, NULL);
+    mq_thread(&worker);
+    check(ticks == 1, "таймер QUIC при постоянной готовности сокета");
+    close(ready_fd);
+    ready_fd = -1;
+    worker.stop = ticks = 0;
+    mq_thread(&worker);
+    check(!ticks && strstr(worker.why, "epoll"), "ошибка добавления дескриптора в epoll");
+    close(worker.tun);
+    close(worker.ev);
+    pthread_mutex_destroy(&worker.mu);
+}
 int main(void) {
+    loop_test();
     const uint8_t frames[] = {0x21, 0, 1, 3, 0, 0, 0xd8, 1, 3, 0, 0, 0xd9};
     struct mq m = {.state = 1};
     for (size_t i = 0; i < sizeof frames; i++)

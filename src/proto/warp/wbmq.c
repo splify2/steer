@@ -601,18 +601,23 @@ static void *mq_thread(void *arg) {
             pthread_mutex_unlock(&t->mu);
         } else {
             int ep = epoll_create1(EPOLL_CLOEXEC);
-            struct epoll_event e = { .events = EPOLLIN };
-            e.data.u32 = 1; epoll_ctl(ep, EPOLL_CTL_ADD, qc_fd(t->m.q), &e);
-            e.data.u32 = 2; epoll_ctl(ep, EPOLL_CTL_ADD, t->tun, &e);
-            e.data.u32 = 3; epoll_ctl(ep, EPOLL_CTL_ADD, t->ev, &e);
+            int fds[] = {qc_fd(t->m.q), t->tun, t->ev};
+            int ready = ep >= 0;
+            for (unsigned i = 0; ready && i < sizeof fds / sizeof fds[0]; i++) {
+                struct epoll_event e = {.events = EPOLLIN, .data.u32 = i + 1};
+                ready = !epoll_ctl(ep, EPOLL_CTL_ADD, fds[i], &e);
+            }
+            if (!ready) snprintf(t->m.why, sizeof t->m.why, "настройка epoll: %s", strerror(errno));
             int64_t up_at = 0;
-            while (!t->stop && !t->retarget && t->m.state >= 0) {
+            while (ready && !t->stop && !t->retarget && t->m.state >= 0) {
                 int was = t->m.state;
                 struct epoll_event ev[8];
                 int to = qc_timeout_ms(t->m.q);
                 int n = epoll_wait(ep, ev, 8, to < 0 ? 1000 : to);
-                if (n < 0 && errno != EINTR) break;
-                if (n == 0) qc_on_timer(t->m.q);
+                if (n < 0 && errno != EINTR) {
+                    snprintf(t->m.why, sizeof t->m.why, "ожидание epoll: %s", strerror(errno));
+                    break;
+                }
                 for (int i = 0; i < n; i++) {
                     if (ev[i].data.u32 == 1) qc_on_readable(t->m.q);
                     else if (ev[i].data.u32 == 3) { uint64_t x; if (read(t->ev, &x, sizeof(x)) < 0) {} }
@@ -632,6 +637,9 @@ static void *mq_thread(void *arg) {
                         }
                     }
                 }
+                /* Непрерывный поток через TUN может не оставить epoll_wait ни одного таймаута.
+                 * Обработка пакетов меняет срок, поэтому сверяем его заново. */
+                if (t->m.state >= 0 && qc_timeout_ms(t->m.q) == 0) qc_on_timer(t->m.q);
                 if (t->m.state == 2 && was != 2) {
                     up_at = mono_ms();
                     pthread_mutex_lock(&t->mu);
@@ -654,7 +662,7 @@ static void *mq_thread(void *arg) {
             t->stats.connected_ms = 0;
             if (t->m.why[0]) snprintf(t->why, sizeof(t->why), "%s", t->m.why);
             pthread_mutex_unlock(&t->mu);
-            close(ep);
+            if (ep >= 0) close(ep);
             if (t->m.state >= 0) qc_close(t->m.q, 0x0100);
             qc_free(t->m.q);
             t->m.q = NULL;
