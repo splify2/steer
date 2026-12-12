@@ -521,6 +521,12 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
                    struct pm_repo *prefer, const char *variant, const struct stk *up, int is_root,
                    const struct pm_opts *o, struct pm_repos *seedrs, struct pm_err *e);
 
+int pm_deps_check(const struct ynode *deps, struct pm_err *e) {
+    if (!deps || deps->kind == YN_MAP) return 0;
+    const char *why = "поле requires.plugins должно быть объектом";
+    return pm_errc(e, "plugin.json_invalid", PMA("why", why), "%s", why);
+}
+
 static int resolve_in(struct pm_ctx *x, struct plan *p, struct pm_repo *r, const char *id, const char *range,
                       const char *exact, const char *variant, const struct stk *up, const struct pm_opts *o,
                       struct pm_repos *seedrs, struct pm_err *e) {
@@ -541,7 +547,8 @@ static int resolve_in(struct pm_ctx *x, struct plan *p, struct pm_repo *r, const
         size_t save = p->n;
         struct stk me = { c.id, up };
         const struct ynode *deps = ynode_get(ynode_get(c.ver, "requires"), "plugins");
-        int ok = 1;
+        int ok = pm_deps_check(deps, &se) == 0;
+        if (!ok && !first.msg[0]) first = se;
         for (size_t i = 0; i < ynode_len(deps) && ok; i++) {
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);
@@ -923,7 +930,7 @@ static int unpack_verified(const char *archive, const char *stage, const char *i
     free(sd);
     struct uv u = {0};
     u.stage = stage;
-    u.id = id ? id : "из файла";
+    u.id = id ? id : archive;
     u.ks = ks;
     u.unsigned_ok = unsigned_ok;
     u.e = e;
@@ -932,20 +939,20 @@ static int unpack_verified(const char *archive, const char *stage, const char *i
     char why[512] = "";
     int rc = untar_gz_file(archive, stage, &uo, why, sizeof(why));
     if (rc != 0) {
-        if (!e->msg[0]) pm_errc(e, "plugin.unpack_failed", PMA("id", id, "why", why), "архив %s не распаковался: %s", id, why);
+        if (!e->msg[0]) pm_errc(e, "plugin.unpack_failed", PMA("id", u.id, "why", why), "архив %s не распаковался: %s", u.id, why);
         uv_free(&u);
         pm_rmrf(stage);
         return -1;
     }
-    if (u.count < 3) { pm_errc(e, "plugin.archive_incomplete", PMA("id", id), "архив %s: нет plugin.json, MANIFEST и MANIFEST.sig", id); goto bad; }
+    if (u.count < 3) { pm_errc(e, "plugin.archive_incomplete", PMA("id", u.id), "архив %s: нет plugin.json, MANIFEST и MANIFEST.sig", u.id); goto bad; }
     for (size_t i = 0; i < u.nm; i++)
-        if (!u.m[i].seen) { pm_errc(e, "plugin.archive_file_missing", PMA("id", id, "path", u.m[i].path), "в архиве %s нет файла %s из MANIFEST — подмена", id, u.m[i].path); goto bad; }
+        if (!u.m[i].seen) { pm_errc(e, "plugin.archive_file_missing", PMA("id", u.id, "path", u.m[i].path), "в архиве %s нет файла %s из MANIFEST — подмена", u.id, u.m[i].path); goto bad; }
     for (size_t i = 0; i < u.ndirs; i++) {
         size_t dl = strlen(u.dirs[i]);
         int used = 0;
         for (size_t j = 0; j < u.nm && !used; j++)
             if (!strncmp(u.m[j].path, u.dirs[i], dl) && u.m[j].path[dl] == '/') used = 1;
-        if (!used) { pm_errc(e, "plugin.extra_dir", PMA("id", id, "path", u.dirs[i]), "в архиве %s лишний каталог %s", id, u.dirs[i]); goto bad; }
+        if (!used) { pm_errc(e, "plugin.extra_dir", PMA("id", u.id, "path", u.dirs[i]), "в архиве %s лишний каталог %s", u.id, u.dirs[i]); goto bad; }
     }
     if (id && strcmp(u.hdr_id, id)) { pm_errc(e, "plugin.archive_name", PMA("got", u.hdr_id, "want", id), "архив назван %s, а ждали %s — подмена", u.hdr_id, id); goto bad; }
     *is_unsigned = u.is_unsigned;
@@ -2173,6 +2180,8 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
             goto out_stage;
         }
     }
+    const struct ynode *deps = ynode_get(ynode_get(m, "requires"), "plugins");
+    if (pm_deps_check(deps, e) != 0) goto out_stage;
     if (s->c) {
         static const char *same[] = { "compat", "requires", "conflicts", NULL };
         for (int i = 0; same[i]; i++)
@@ -2184,7 +2193,6 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         char cb[512];
         const char *cw = pm_compat_why(&x->tg, ynode_get(m, "compat"), cb, sizeof(cb));
         if (cw) { pm_compat_err(e, id, mver, cw); goto out_stage; }
-        const struct ynode *deps = ynode_get(ynode_get(m, "requires"), "plugins");
         for (size_t i = 0; i < ynode_len(deps); i++) {
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);

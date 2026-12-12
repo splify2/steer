@@ -18,7 +18,7 @@ BIN = Path(sys.argv[1]).resolve()
 OLD, NEW = "1.0.0", "1.1.0"
 
 
-def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False):
+def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, payload=None, plain=False, fields=None):
     name = "demo-old" if version == OLD else "demo-new"
     manifest = {
         "schema": 1, "id": "demo", "version": version, "arch": "all",
@@ -37,6 +37,8 @@ def package(file, version, *, missing_dep=False, conf=False, hook_fail=False, pa
     if conf:
         manifest["steer"]["links"].append(
             {"path": "/fixture/conf", "target": name, "mode": "conf"})
+    if fields:
+        manifest.update(fields)
     files = {"plugin.json": json.dumps(manifest).encode(), name: (payload or version).encode()}
     if hook_fail:
         manifest["scripts"] = {"postinst": "postinst"}
@@ -341,6 +343,48 @@ def busy_timer(f):
             proc.wait(timeout=5)
 
 
+def malformed_state(f, data):
+    f.state.parent.mkdir()
+    raw = json.dumps(data)
+    f.state.write_text(raw)
+    r = f.run("update", "--auto")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.file_unreadable", (r.returncode, r.stdout)
+    assert f.state.read_text() == raw
+
+
+def malformed_manifest(f, fields):
+    package(f.root / OLD, OLD, fields=fields)
+    r = f.install(OLD)
+    assert r.returncode == 1 and not result(r)["ok"], (r.returncode, r.stdout)
+    assert f.generation() is None
+
+
+def malformed_seed(f):
+    seed = f.root / "seed"
+    seed.mkdir()
+    (seed / "index.json").write_text('{"plugins":[{}]}')
+    r = f.run("migrate")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.seed_no_index", (r.returncode, r.stdout)
+
+
+def malformed_theme(f):
+    package(f.root / OLD, OLD, fields={"themes": [{"id": "test", "file": "theme.json"}]})
+    assert f.install(OLD).returncode == 0
+    (f.root / "plugins/demo/theme.json").write_text("[{}]")
+    r = f.run("status", "demo")
+    assert r.returncode == 0 and result(r)["ok"], (r.returncode, r.stdout)
+
+
+def unpack_error(f):
+    r = f.install("missing")
+    assert r.returncode == 1 and result(r)["args"].get("id") == "missing", r.stdout
+
+
+def long_ensure(f):
+    r = f.run("ensure", *(["demo"] * 15), "bad/name")
+    assert r.returncode == 1 and result(r)["code"] == "plugin.bad_name", r.stdout
+
+
 def legacy(f):
     assert f.install(OLD).returncode == 0
     assert f.install(NEW).returncode == 0 and f.generation() == NEW
@@ -352,7 +396,13 @@ if __name__ == "__main__":
                                          malformed_marker, unreadable_state, same_version,
                                          legacy_conf, legacy_hook, duplicate_group, group_keep,
                                          group_no_dir, group_restore, unsigned_rollback,
-                                         clock_reset, auto_save, busy_timer)]
+                                         clock_reset, auto_save, busy_timer, malformed_seed,
+                                         malformed_theme, unpack_error, long_ensure)]
+    for data in ([{}], {"plugins": [{}]}, {"plugins": "lost"}, {"plugins": {"demo": []}},
+                 {"plugins": {"demo": {"bad_versions": ["1.0"]}}}, {"schema": 2, "plugins": {}}):
+        checks.append((f"state {data}", lambda f, d=data: malformed_state(f, d)))
+    for fields in ({"compat": ["1.0"]}, {"requires": {"plugins": ["missing"]}}):
+        checks.append((f"manifest {fields}", lambda f, d=fields: malformed_manifest(f, d)))
     checks += [("retry_s", lambda f: clock_reset(f, False))]
     checks += [(f"EIO {s}", lambda f, s=s: io_error(f, s))
                for s in ("marker", "prev", "place", "link", "state", "keep")]

@@ -59,11 +59,16 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
         free(p);
         return -1;
     }
-    free(p);
     const struct ynode *r = ydoc_root(d);
     const struct ynode *pl = ynode_get(r, "plugins");
+    /* Не переписывать неизвестный или испорченный реестр пустым списком
+     * при очередном update --auto. У старых реестров schema может не быть. */
+    if (r->kind != YN_MAP || (ynode_get(r, "schema") && yn_long(r, "schema", -1) != 1) ||
+        (pl && pl->kind != YN_MAP)) goto invalid;
     for (size_t i = 0; i < ynode_len(pl); i++) {
         const struct ynode *k = ynode_key_at(pl, i), *v = ynode_val_at(pl, i);
+        const struct ynode *bad = ynode_get(v, "bad_versions");
+        if (!pm_id_ok(k->str) || v->kind != YN_MAP || (bad && bad->kind != YN_MAP)) goto invalid;
         struct pm_inst *x = pm_state_add(s, k->str);
         pm_inst_set(&x->repo, yn_str(v, "repo"));
         pm_inst_set(&x->version, yn_str(v, "version"));
@@ -73,7 +78,6 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
         pm_inst_set(&x->why, yn_str(v, "why"));
         x->auto_update = yn_bool(v, "auto_update", 1);
         pm_inst_set(&x->pinned, yn_str(v, "pinned"));
-        const struct ynode *bad = ynode_get(v, "bad_versions");
         for (size_t j = 0; j < ynode_len(bad); j++)
             pm_bad_set(x, ynode_key_at(bad, j)->str, yn_is_str(ynode_val_at(bad, j)) ? ynode_val_at(bad, j)->str : "");
         free_list(x->system, x->nsystem);
@@ -89,8 +93,16 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
     s->last_check = pm_strdup(yn_str(au, "last_check"));
     s->next_check = pm_strdup(yn_str(au, "next"));
     s->retry_s = yn_long(au, "retry_s", 0);
+    free(p);
     ydoc_free(d);
     return 0;
+invalid:
+    pm_errc(e, "plugin.file_unreadable", PMA("path", p, "why", "неверный формат реестра"),
+            "%s не читается: неверный формат реестра", p);
+    free(p);
+    ydoc_free(d);
+    pm_state_free(s);
+    return -1;
 }
 
 int pm_state_save(const struct pm_state *s, struct pm_err *e) {

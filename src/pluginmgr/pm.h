@@ -264,6 +264,7 @@ struct pm_ctx {
 void pm_progress(struct pm_ctx *x, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* ---- установка (pminst.c) ---- */
+int pm_deps_check(const struct ynode *deps, struct pm_err *e);
 int pm_auto_allowed(struct pm_ctx *x, const struct pm_inst *inst);
 struct pm_req { const char *id, *version; };
 struct pm_opts {

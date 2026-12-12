@@ -157,7 +157,8 @@ void pm_compat_err(struct pm_err *e, const char *id, const char *ver, const char
 }
 
 const char *pm_compat_why(const struct pm_target *t, const struct ynode *compat, char *buf, size_t n) {
-    cw_code[0] = 0;
+    cw_code[0] = cw_args[0] = 0;
+    if (compat && compat->kind != YN_MAP) return "поле compat должно быть объектом";
     for (size_t i = 0; i < ynode_len(compat); i++) {
         const char *axis = ynode_key_at(compat, i)->str;
         const struct ynode *rv = ynode_val_at(compat, i);
@@ -234,7 +235,8 @@ static struct ydoc *idx_verify(struct pm_repo *r, const char *body, size_t bn, c
     struct ydoc *d = pm_json_parse(body, bn, "index.json", e);
     if (!d) return NULL;
     const struct ynode *root = ydoc_root(d);
-    if (yn_long(root, "schema", -1) != 1) {
+    const struct ynode *plugins = ynode_get(root, "plugins");
+    if (yn_long(root, "schema", -1) != 1 || !plugins || plugins->kind != YN_MAP) {
         ydoc_free(d);
         pm_errc(e, "plugin.index_new_format", PMA("name", r->name), "индекс репозитория %s нового формата — обновите ядро", r->name);
         return NULL;

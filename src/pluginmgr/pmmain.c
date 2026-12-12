@@ -168,6 +168,7 @@ static void emit_themes(struct jw *w, const char *dir, const struct ynode *theme
     jw_arr(w);
     for (size_t i = 0; i < ynode_len(themes); i++) {
         const struct ynode *t = ynode_at(themes, i);
+        if (!t || t->kind != YN_MAP) continue;
         const char *file = yn_str(t, "file");
         struct ydoc *td = NULL;
         if (dir && file && file[0] != '/' && !strstr(file, "..")) {
@@ -181,7 +182,7 @@ static void emit_themes(struct jw *w, const char *dir, const struct ynode *theme
         for (size_t j = 0; j < ynode_len(t); j++) jw_knode(w, ynode_key_at(t, j)->str, ynode_val_at(t, j));
         if (td) {
             const struct ynode *r = ydoc_root(td);
-            for (size_t j = 0; j < ynode_len(r); j++) {
+            for (size_t j = 0; r->kind == YN_MAP && j < ynode_len(r); j++) {
                 const char *k = ynode_key_at(r, j)->str;
                 if (ynode_get(t, k)) continue;
                 jw_knode(w, k, ynode_val_at(r, j));
@@ -927,6 +928,7 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
          * из семени, а стоящие попадают в present — повторный запуск показывает весь набор. */
         struct ydoc *m = pm_manifest(id);
         const struct ynode *deps = m ? ynode_get(ynode_get(ydoc_root(m), "requires"), "plugins") : NULL;
+        if (pm_deps_check(deps, e) != 0) { ydoc_free(m); return -1; }
         for (size_t k = 0; k < ynode_len(deps); k++) {
             /* имя переживает manifest: present держит указатели до конца команды (команда короткая) */
             char *dep = pm_strdup(ynode_key_at(deps, k)->str);
@@ -1149,7 +1151,7 @@ static void seed_prune(struct pm_ctx *x) {
     const struct ynode *plugins = ynode_get(ydoc_root(d), "plugins");
     char *done = NULL;
     unsigned long long freed = 0;
-    for (size_t i = 0; i < ynode_len(plugins); i++) {
+    for (size_t i = 0; plugins && plugins->kind == YN_MAP && i < ynode_len(plugins); i++) {
         const char *id = ynode_key_at(plugins, i)->str;
         struct pm_inst *p = pm_state_find(&st, id);
         if (!p || !p->version || (p->state && !strcmp(p->state, "failed"))) continue;
@@ -1222,7 +1224,10 @@ static int cmd_migrate(struct pm_ctx *x) {
     struct ydoc *idx = pm_json_load(ip, &e);
     free(ip);
     const struct ynode *plugins = idx ? ynode_get(ydoc_root(idx), "plugins") : NULL;
-    if (!plugins) {
+    if (!plugins || plugins->kind != YN_MAP) {
+        if (idx) ydoc_free(idx);
+        for (size_t i = 0; i < want.n; i++) free(want.v[i]);
+        free(want.v);
         free(mj);
         return failc(x, "plugin.seed_no_index", NULL, "в семени нет индекса: нечего ставить");
     }
@@ -1438,10 +1443,8 @@ int pm_main(int argc, char **argv) {
     struct pm_ctx x;
     memset(&x, 0, sizeof(x));
     x.by = "human";
-    const char *pos[16];
+    char **pos = pm_alloc(sizeof(*pos) * (size_t)argc);
     size_t npos = 0;
-    char **ens = NULL;
-    size_t nens = 0;
     const char *keyfile = NULL;
     const char **files = NULL;
     size_t nfiles = 0;
@@ -1462,15 +1465,16 @@ int pm_main(int argc, char **argv) {
         else if (!strcmp(a, "--key-file") && i + 1 < argc) keyfile = argv[++i];
         else if (!strcmp(a, "--by") && i + 1 < argc) x.by = argv[++i];
         else if (!strcmp(a, "--pkg") && i + 1 < argc) x.pkg_tx = argv[++i];
-        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) return usage();
-        else if (a[0] == '-' && a[1]) { fprintf(stderr, "steer plugin: неизвестный флаг %s\n", a); return usage(); }
-        else {
-            if (npos < sizeof(pos) / sizeof(pos[0])) pos[npos++] = a;
-            ens = pm_realloc(ens, sizeof(char *) * (nens + 1));
-            ens[nens++] = (char *)a;
-        }
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) goto bad_args;
+        else if (a[0] == '-' && a[1]) { fprintf(stderr, "steer plugin: неизвестный флаг %s\n", a); goto bad_args; }
+        else pos[npos++] = argv[i];
     }
-    if (!npos) { free(ens); return usage(); }
+    if (!npos) {
+bad_args:
+        free(files);
+        free(pos);
+        return usage();
+    }
     const char *act = pos[0];
     if (auto_) x.by = "auto";
     int rc = 2;
@@ -1510,7 +1514,7 @@ int pm_main(int argc, char **argv) {
                 (!strcmp(act, "repo") && npos >= 2 && ((!strcmp(pos[1], "add") && npos == 4) || (!strcmp(pos[1], "del") && npos == 3))) ||
                 (!strcmp(act, "ensure") && npos >= 2) || (!strcmp(act, "migrate") && npos == 1);
     if (!known) { rc = usage(); goto out; }
-    if (!(!strcmp(act, "repo"))) {
+    if (strcmp(act, "repo")) {
         for (size_t i = 1; i < npos; i++) {
             if (!strcmp(act, "install") && i == 2) { if (!pm_ver_ok(pos[i])) { rc = failc(&x, "plugin.bad_version", NULL, "недопустимая версия"); goto out; } continue; }
             if (!strcmp(act, "autoupdate") && i == 2) continue;
@@ -1526,7 +1530,7 @@ int pm_main(int argc, char **argv) {
     }
     if (!strcmp(act, "install")) rc = cmd_install(&x, nfiles ? NULL : pos[1], npos == 3 ? pos[2] : NULL, files, nfiles, unsigned_ok);
     else if (!strcmp(act, "update")) rc = cmd_update(&x, npos == 2 ? pos[1] : NULL, auto_, if_stale);
-    else if (!strcmp(act, "ensure")) rc = cmd_ensure(&x, ens + 1, nens - 1);
+    else if (!strcmp(act, "ensure")) rc = cmd_ensure(&x, pos + 1, npos - 1);
     else if (!strcmp(act, "migrate")) rc = cmd_migrate(&x);
     else if (!strcmp(act, "remove")) {
         rc = pm_remove(&x, pos[1], force, purge, &e) == 0 ? 0 : fail_e(&x, &e);
@@ -1569,7 +1573,7 @@ out:
     pm_state_free(&x.st);
     pm_repos_free(&x.repos);
     free(x.tg.core); free(x.tg.api); free(x.tg.abi); free(x.tg.crypto); free(x.tg.host); free(x.tg.splify2); free(x.tg.arch);
-    free(ens);
+    free(pos);
     free(files);
     (void)g_job_log;
     return rc;
