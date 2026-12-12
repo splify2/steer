@@ -9,6 +9,10 @@
 int wb_json_get(const char *doc, const char *path, char *out, size_t n);
 
 /* Только строка JSON. В частности, null не становится именем устройства. */
+#ifdef STEER_NET1_PLUGIN_warpbox
+/* Со старой net1 причину отказа должен назвать s2pcheck.c ещё до первого вызова. */
+__attribute__((weak))
+#endif
 int wb_json_string(const char *doc, const char *path, char *out, size_t n);
 
 /* Разобрать ответ HTTP/1.x целиком (в buf, n байт): статус, смещение и длина тела; chunked сжимается на

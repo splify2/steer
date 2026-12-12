@@ -64,6 +64,16 @@ if [ "$(uname -m)" = x86_64 ]; then
     report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
     check "net1: проба своей версии" 0 "$rc"
     has "net1: отпечаток из реестра" "$report" "$(awk '$1=="1.10.0" {print $3}' build/net1/abi.lst)) подходит"
+    # У net.o правильные версия и отпечаток, но нет новых экспортов net1.
+    for entry in vless:SL_FULL warpbox:wb_json_string; do
+        name=${entry%:*}
+        sym=${entry#*:}
+        cc $inc -DSTEER_NET1_PLUGIN_"$name" -D"$sym=s2p_$sym" src/net1/s2pcheck.c \
+            "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+        report="$(LD_BIND_NOW=1 STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+        check "net1: $name отвергает неполную библиотеку" 2 "$rc"
+        has "net1: назван недостающий экспорт для $name" "$report" "нет s2p_$sym"
+    done
 fi
 
 # Моды plugin.c: 0 ok, 1 крах в init, 2 отказ init, 3 крах таймера, 4 зависание таймера, 5 крах health,

@@ -138,7 +138,12 @@ char *sl_param_dup(const char *v, size_t vlen);
 /* ---- длинные значения и проверка сертификата ------------------------------------------------ */
 
 /* Метки непригодных значений: указатель сравнивается с адресом, поэтому они — одни на libsteer. */
-extern const char SL_BAD_PQV[], SL_FULL[], SL_BAD_PIN[], SL_BAD_ECH[], SL_ECH_DNS[];
+extern const char SL_BAD_PQV[], SL_BAD_PIN[], SL_BAD_ECH[], SL_ECH_DNS[];
+#ifdef STEER_NET1_PLUGIN_vless
+/* Без копии в программе: net1 сравнивает эту метку по адресу. Наличие проверяет s2pcheck.c. */
+__attribute__((weak))
+#endif
+extern const char SL_FULL[];
 /* Общая таблица длинных строк (pqv, encryption, отпечатки): одинаковые значения — один экземпляр. */
 const char *sl_intern(const char *v, size_t n);
 void sl_set_pqv(struct vless_node *n, const char *v);

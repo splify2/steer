@@ -76,6 +76,10 @@ for name in $(profile_var PLUGINS_NET1); do
     fi
     printf 'PASS candidate %s: rc=%s, %s\n' "$name" "$rc" "$(cat "$work/reject")"
 done
+# У ссылки на данные не должно быть своей копии в программе: net1 сравнивает
+# SL_FULL по адресу и сама связана с -Bsymbolic.
+nm -D -u "$NEW/plugins/vless/bin/vless" | grep -Eq '[[:space:]][vw] s2p_SL_FULL(@|$)'
+nm -D -u "$NEW/plugins/warpbox/bin/warpbox" | grep -Eq '[[:space:]]w s2p_wb_json_string(@|$)'
 nm -D -u "$NEW/plugins/vless/bin/vless" | grep -Eq '[[:space:]]w s2p_pool_run_with_extensions(@|$)'
 nm -D -u "$NEW/plugins/hysteria2/bin/hysteria2" | grep -q 's2p_stack_run_ex@'
 echo 'PASS new VLESS watch entry and existing HY2 flow entry'
