@@ -7,6 +7,7 @@
 
 ```sh
 export CC=cc
+export STEER_NGTCP2="$PWD/.ngtcp2"
 make -j4
 make -j4 build/pkhooks build/abihost build/steer-android
 sh tests/ext-test.sh
@@ -37,13 +38,15 @@ go test -race -count=1 ./...
 |Администрирование, состояние, конфигурация плагина|pkhooks, libs-test, проверка exports, CLI check, xsprovider-cli.py|Общий формат JSON сохранён, расширена диагностика xtun. Для остальных служб нет единой живой статистики.|
 |ML-KEM-768 и XSC2|scryptomatch, тесты crypto/mlkem, provider, cmd/xsteer, TestInterop|Проверены векторы, отказы и обмен двух реализаций. Формальной сертификации и независимой экспертизы конструкции нет.|
 |xtun|TestInterop и TestInteropRun|Стандартный клиент Go с устройством в памяти, общий код сессии C, обработка пачки на обоих хабах и переход к TCP при отсутствии UDP.|
-|xlink|TestInterop, TestMergeRevoked, xsprovider-cli.py|Ожидание, одобрение, выдача, отказ без права, объединение отзывов. Управление и телеметрия не реализованы.|
+|xlink|TestInterop, TestMergeRevoked, xsprovider-cli.py|Ожидание, одобрение, выдача, отказ без права, объединение отзывов. Двусторонние пробы по TCP и QUIC.|
+|Диагностика xlink|xspathmatch, xlink.TestModel, TestChoose, TestBook|Модель на 8 Мбит/с, рост RTT, пределы процессора и аплинка, ровное приложение, возврат на основной путь.|
+|Смена входа|TestAutoPlateau, TestInteropRelay, TestInteropSwitch, TestInteropMesh|На петле с настоящими рукопожатиями. Полку задают темп источника и счётчик потерь. Проверены обе роли в цепочке C↔Go, фильтр выхода, подпись и срок каталога, обмен замерами хабов, отказ хабу вне списка, смена порта у одного из двух параллельных соединений.|
 |xdown|TestInterop и xsprovider-cli.py|Анонимная докачка, неверный корень, неопубликованный объект и повреждённый префикс файла. Один поток на объект.|
 |xdns|TestInterop, TestDNSCache, xsprovider-cli.py|Запрос и ответ через оба клиента с локальным резолвером. Работа в живом dnsd на роутере не проверялась.|
 |xlossless|TestInterop, noise/datagram_test.go, xsprovider-cli.py|Подмена, повтор и эхо UDP через QUIC DATAGRAM. Сервер C только на стенде. Нет замера задержки под конкурирующей нагрузкой.|
 
 Тесты TestInterop используют обе роли C на TCP и QUIC. Негативные
-проверки цепочек и ожидание одобрения выполняются на TCP. Все
+проверки цепочек и ожидание одобрения выполняются на TCP. Основные
 положительные случаи используют цепочку с перекрёстной подписью
 корня и промежуточным издателем. В TestInteropRun клиент Go
 с Transport=auto соединяется с концом C, принимающим только один
