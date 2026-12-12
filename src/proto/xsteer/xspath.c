@@ -77,7 +77,7 @@ uint32_t xp_available(struct xp_cap c) {
 }
 static int limited(struct xp_cap c, uint64_t hi) {
     return (c.cpu && (uint64_t)c.cpu*9 <= hi*10) ||
-        ((c.limit || (c.busy && c.uplink)) && (uint64_t)xp_available(c)*9 <= hi*10);
+        (c.limit && (uint64_t)xp_available(c)*9 <= hi*10);
 }
 void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote) {
     if (r->rtt && (!d->base || d->base > r->rtt)) d->base = r->rtt;
@@ -127,9 +127,10 @@ void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t 
                 uint64_t received, struct xp_stats stats) {
     uint64_t ms = now - m->at;
     r->received = received;
-    r->rate = r->loss = 0;
+    r->rate = r->loss = m->outgoing = 0;
     if (m->at && ms && ms <= 6000 && ack >= m->ack && received >= m->received) {
         uint64_t a = ack-m->ack, b = received-m->received;
+        m->outgoing = clamp32(a*8/ms);
         r->rate = clamp32((a>b?a:b)*8/ms);
         if (stats.sent > m->prev.sent && stats.lost > m->prev.lost)
             r->loss = min32(1000,max32(1,clamp32((stats.lost-m->prev.lost)*1000/(stats.sent-m->prev.sent))));
@@ -210,8 +211,10 @@ void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap r
         used=snprintf(buf,n,"Скорость упирается в ~%.1f Мбит/с, обе стороны могут ~%.1f. Похоже на ограничение пути (%u%%).",
             r->shelf/1000.,min32(xp_available(r->cap),xp_available(remote))/1000.,r->confidence);
     else used=snprintf(buf,n,"%s",why[r->kind]);
+    if (r->action && r->kind==XP_UNKNOWN && r->shelf)
+        used=snprintf(buf,n,"Прежняя полка ~%.1f Мбит/с.",r->shelf/1000.);
     if (r->action && used>=0 && (size_t)used<n)
-        snprintf(buf+used,n-(size_t)used," %s, %s, проба %.1f Мбит/с.",
+        snprintf(buf+used,n-(size_t)used," %s, %s, проба %.1f Мбит/с, сейчас %.1f Мбит/с.",
             r->action==1?"Смена прямого пути":r->action==2?"Через входную ноду":"Возврат на основной путь",
-            r->transport==2?"QUIC":"TCP",r->result/1000.);
+            r->transport==2?"QUIC":"TCP",r->result/1000.,r->rate/1000.);
 }

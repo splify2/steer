@@ -11,6 +11,12 @@ int xs_interop_switch(struct xs_session *old, const struct xs_conf *c,
     memcpy(j.home.key,c->peer[0].pub,32);
     if (inet_pton(AF_INET,c->peer[0].endpoint,&j.home.addr)!=1 ||
         xp_verify(&j.list,b,n,&c->trust,(uint64_t)time(NULL))) return -1;
+    struct xp_list bad;
+    uint8_t changed[XP_MAX];
+    memcpy(changed,b,n);
+    changed[52]^=1;
+    if (!xp_verify(&bad,changed,n,&c->trust,j.list.start) ||
+        !xp_verify(&bad,b,n,&c->trust,j.list.end)) return -1;
     j.current=j.home;
     path_search(&j);
     if (!j.next) return -1;

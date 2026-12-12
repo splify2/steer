@@ -34,7 +34,10 @@ struct xp_stats xp_stats(int fd) {
         r.rtt = (uint32_t)q.rtt_us;
         r.lost = q.pkt_lost;
         r.sent = q.pkt_sent;
-        if (q.rtt_us) r.estimate=(uint32_t)(q.cwnd*8000/q.rtt_us);
+        if (q.rtt_us) {
+            uint64_t rate=q.cwnd*8000/q.rtt_us;
+            r.estimate=rate>UINT32_MAX?UINT32_MAX:(uint32_t)rate;
+        }
     }
     return r;
 }
@@ -126,6 +129,8 @@ int xp_dial(const struct xp_dial *d, const struct xp_path *p) {
     if (rc) { close(fd); return -1; }
     return fd;
 }
+static struct xp_quality link_quality(const uint8_t *key, int incoming, const struct xp_quality *value);
+
 int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
              const struct xp_report *r, struct xp_quality *q) {
     int fd=xp_dial(d,p);
@@ -148,6 +153,10 @@ int xp_probe(const struct xp_dial *d, const struct xp_path *p, int mesh,
         start=xp_us();
         if (burst(s,0) || send_op(s,4,0,NULL,0)) goto done;
         uint64_t down=xp_us()-start;
+        if (mesh && remote.rate && remote.rtt) {
+            struct xp_quality heard={remote.rate,remote.rtt};
+            link_quality(p->key,1,&heard);
+        }
         q->rate=(uint32_t)(384000000/(up>down?up:down));
         q->rtt=(uint32_t)(rtt?rtt:1);
         if (p->transport==2) {
@@ -362,7 +371,8 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     xp_measure(m,&r,now,peer->received,s->stream.rx_off,xp_stats(s->stream.fd));
     r.cap.cpu=xp_cpu(s->tx.aead);
     r.cap.limit=c->link_kbps;
-    xp_capacity(&r.cap,(unsigned)(s->peer*XS_CONNS_MAX+s->conn_id),r.rate,now);
+    xp_capacity(&r.cap,(unsigned)(s->peer*XS_CONNS_MAX+s->conn_id),m->outgoing,now);
+    m->local=r.cap;
     xp_classify(&m->detector,&r,peer->cap);
     uint8_t msg[XP_SIZE+XP_MAX];
     xp_encode(msg,&r);

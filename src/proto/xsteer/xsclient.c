@@ -122,6 +122,7 @@ struct path_job {
     struct xp_report report;
     struct xp_quality quality;
     int conn_id, back;
+    long long generation;
     struct xs_session *next;
     _Atomic int done;
 };
@@ -193,6 +194,8 @@ static void *path_search(void *arg) {
         if (score>top) { top=score; j->quality=q; j->best=paths[i]; }
     }
     if (!top) goto done;
+    if ((j->best.addr.s_addr!=j->home.addr.s_addr || j->best.port!=j->home.port) &&
+        j->list.end<=(uint64_t)time(NULL)) goto done;
     int fd=xp_dial(&j->dial,&j->best);
     if (fd<0) goto done;
     j->next=calloc(1,sizeof(*j->next));
@@ -1572,7 +1575,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     if (!stats.rtt || memcmp(p->current.key,p->home.key,32))
         stats.rtt=now>p->sent?(uint32_t)(now-p->sent)*1000:1;
     xp_measure(&p->meter,r,(uint64_t)now,peer.received,s->st->rx_off,stats);
-    xp_capacity(&r->cap,(unsigned)s->conn_id,r->rate,(uint64_t)now);
+    xp_capacity(&r->cap,(unsigned)s->conn_id,p->meter.outgoing,(uint64_t)now);
     if (peer.loss>r->loss) r->loss=peer.loss;
     xp_classify(&p->meter.detector,r,p->remote);
     if (!r->shelf && r->action) r->shelf=p->shelf;
@@ -1596,6 +1599,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     j->list=p->list;
     j->report=*r;
     j->conn_id=s->conn_id;
+    j->generation=s->handshake_at;
     j->back=back;
     pthread_t th;
     if (pthread_create(&th,NULL,path_search,j)) { free(j); path_busy=0; }
@@ -1609,7 +1613,7 @@ static int path_switch(struct spoke *s) {
     if (!j || !j->done) return 0;
     p->job=NULL;
     if (!j->next) { free(j); return 0; }
-    if (s->up && s->channel.mode==XS_PATH && same_path(&j->current,&p->current)) {
+    if (s->up && j->generation==s->handshake_at && s->channel.mode==XS_PATH && same_path(&j->current,&p->current)) {
         if (p->active) path_free(p->active);
         else {
             tls13_keys_free(&s->tx);

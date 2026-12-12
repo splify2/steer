@@ -2057,8 +2057,7 @@ static void v2_status(const struct v2_table *t) {
         char key[XS_KEY_B64+1];
         xs_key_encode(p->s.key,key);
         fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,p->s.conn_id);
-        struct xp_cap cap={.cpu=xp_cpu(p->s.tx.aead),.limit=g_conf.link_kbps};
-        xp_status(f,&p->remote,cap);
+        xp_status(f,&p->remote,p->meter.local);
         fputc('}',f);
         comma=1;
     }

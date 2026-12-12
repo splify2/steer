@@ -35,7 +35,8 @@ struct xp_meter {
     struct xp_detector detector;
     struct xp_stats prev;
     uint64_t at, ack, received;
-    uint32_t peak, age;
+    uint32_t peak, age, outgoing;
+    struct xp_cap local;
 };
 struct xp_quality { uint32_t rate, rtt; };
 uint64_t xp_us(void);
