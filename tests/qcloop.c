@@ -41,6 +41,17 @@
 #ifdef QC_FAULT_TEST
 #include <sys/epoll.h>
 static int fail_add, fail_wait, empty_batches;
+static int fail_alloc, fail_chunk;
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (fail_alloc && !--fail_alloc) return NULL;
+    return __real_calloc(n, size);
+}
+void *__real_malloc(size_t);
+void *__wrap_malloc(size_t n) {
+    if (fail_chunk && n >= 32768 && !--fail_chunk) return NULL;
+    return __real_malloc(n);
+}
 int __real_epoll_ctl(int, int, int, struct epoll_event *);
 int __wrap_epoll_ctl(int fd, int op, int sock, struct epoll_event *ev) {
     if (fail_add) { errno = ENOMEM; return -1; }
@@ -409,6 +420,39 @@ static void close_on_hs(void *u) {
 }
 
 int main(void) {
+#ifdef QC_FAULT_TEST
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 1200, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.datagram_max = 1200;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        int64_t sid;
+        if (qc_stream_open_uni(c.q, &sid) || qc_stream_open(c.q, &sid)) return 1;
+        fail_alloc = 1;
+        check("не хватило памяти на однонаправленный поток", QC_ENOMEM, qc_stream_open_uni(c.q, &sid));
+        check("отказ не расходует номер управляющего потока", 1, !qc_stream_open_uni(c.q, &sid) && sid == 6);
+        fail_alloc = 1;
+        check("не хватило памяти на двунаправленный поток", QC_ENOMEM, qc_stream_open(c.q, &sid));
+        check("отказ не расходует номер потока", 1, !qc_stream_open(c.q, &sid) && sid == 4);
+        static uint8_t data[65536];
+        for (size_t i = 0; i < sizeof data; ++i) data[i] = pat(i);
+        fail_chunk = 2;
+        ssize_t sent = qc_stream_send(c.q, sid, data, sizeof data, 1);
+        check("ошибка второго блока: принято ровно столько, сколько в очереди", 1,
+              sent > 0 && sent < (ssize_t)sizeof data && qc_stream_buffered(c.q, sid) == (size_t)sent);
+        if (sent > 0 && sent < (ssize_t)sizeof data) {
+            check("досылка хвоста с FIN после отказа", 1,
+                  qc_stream_send(c.q, sid, data + sent, sizeof data - sent, 1) == (ssize_t)sizeof data - sent &&
+                  pump(&s, &c, c_bigdg_done, 3000) && c.got == sizeof data && !c.bad);
+        }
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+#endif
     {
         struct srv s;
         struct cli c = {0};

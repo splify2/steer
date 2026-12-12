@@ -311,14 +311,18 @@ static struct qc_stream *stream_find(struct qc *q, int64_t id) {
     return NULL;
 }
 
+static void stream_link(struct qc *q, struct qc_stream *s, int64_t id) {
+    s->id = id;
+    s->next = q->streams;
+    q->streams = s;
+}
+
 static struct qc_stream *stream_get(struct qc *q, int64_t id) {
     struct qc_stream *s = stream_find(q, id);
     if (s) return s;
     s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->id = id;
-    s->next = q->streams;
-    q->streams = s;
+    stream_link(q, s, id);
     return s;
 }
 
@@ -346,12 +350,13 @@ static void stream_trim(struct qc_stream *s) {
 }
 
 /* Дописать в буфер потока (место проверил вызывающий). Блоки не двигаются: см. QC_CHUNK. */
-static int stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
+static size_t stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
+    size_t requested = n;
     while (n > 0) {
         struct qc_chunk *c = s->tail;
         if (!c || c->len == QC_CHUNK) {
             c = malloc(sizeof *c);
-            if (!c) return -1;
+            if (!c) break;
             c->next = NULL;
             c->off = s->total;
             c->len = 0;
@@ -366,7 +371,7 @@ static int stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
         d += k;
         n -= k;
     }
-    return 0;
+    return requested - n;
 }
 
 /* ---- колбэки ngtcp2 -------------------------------------------------------------------------- */
@@ -1524,25 +1529,24 @@ int qc_handshake_done(const struct qc *q) { return q && q->hs_done; }
 int qc_early_ready(const struct qc *q) { return q && q->early_ok && !q->hs_done && !q->closed; }
 int qc_fd(const struct qc *q) { return q->fd; }
 
-int qc_stream_open(struct qc *q, int64_t *sid) {
+static int stream_open(struct qc *q, int64_t *sid, int uni) {
     if (!q || q->closed) return QC_ECLOSED;
-    if (!q->hs_done && !q->early_ok) return QC_EAGAIN;
-    int rv = ngtcp2_conn_open_bidi_stream(q->conn, sid, NULL);
-    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) return QC_EAGAIN;
-    if (rv != 0) return QC_EQUIC;
-    if (!stream_get(q, *sid)) return QC_ENOMEM;
+    if (!q->hs_done && (uni || !q->early_ok)) return QC_EAGAIN;
+    /* Номер и квоту у пира можно занять только после выделения своей записи. */
+    struct qc_stream *s = calloc(1, sizeof *s);
+    if (!s) return QC_ENOMEM;
+    int rv = uni ? ngtcp2_conn_open_uni_stream(q->conn, sid, NULL)
+                 : ngtcp2_conn_open_bidi_stream(q->conn, sid, NULL);
+    if (rv != 0) {
+        free(s);
+        return rv == NGTCP2_ERR_STREAM_ID_BLOCKED ? QC_EAGAIN : QC_EQUIC;
+    }
+    stream_link(q, s, *sid);
     return 0;
 }
 
-int qc_stream_open_uni(struct qc *q, int64_t *sid) {
-    if (!q || q->closed) return QC_ECLOSED;
-    if (!q->hs_done) return QC_EAGAIN;
-    int rv = ngtcp2_conn_open_uni_stream(q->conn, sid, NULL);
-    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) return QC_EAGAIN;
-    if (rv != 0) return QC_EQUIC;
-    if (!stream_get(q, *sid)) return QC_ENOMEM;
-    return 0;
-}
+int qc_stream_open(struct qc *q, int64_t *sid) { return stream_open(q, sid, 0); }
+int qc_stream_open_uni(struct qc *q, int64_t *sid) { return stream_open(q, sid, 1); }
 
 ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin) {
     if (!q || q->closed) return QC_ECLOSED;
@@ -1559,7 +1563,10 @@ ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, in
     size_t used = (size_t)(s->total - s->acked);
     size_t room = used < q->send_buf ? q->send_buf - used : 0;
     size_t take = n < room ? n : room;
-    if (take > 0 && stream_append(s, d, take) != 0) return QC_ENOMEM;
+    if (take) {
+        take = stream_append(s, d, take);
+        if (!take) return QC_ENOMEM;
+    }
     if (fin && take == n) s->fin_req = 1;
     int rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) fail_close(q, rv);
