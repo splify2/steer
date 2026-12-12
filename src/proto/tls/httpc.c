@@ -29,6 +29,7 @@
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -84,10 +85,12 @@ static int url_parse(const char *s, struct url *u) {
     if (ci_prefix(s, "https://")) { u->tls = 1; s += 8; }
     else if (ci_prefix(s, "http://")) { s += 7; }
     else return HTTPC_EURL;
+    for (size_t i = 0; s[i] && s[i] != '#'; i++)
+        if ((unsigned char)s[i] <= ' ' || s[i] == 127) return HTTPC_EURL;
     size_t al = strcspn(s, "/?#");
     const char *a = s, *rest = s + al;
     for (size_t i = 0; i < al; i++)
-        if (a[i] == '@' || (unsigned char)a[i] <= ' ') return HTTPC_EURL;
+        if (a[i] == '@') return HTTPC_EURL;
     const char *hs, *he;
     if (al && a[0] == '[') {
         const char *rb = memchr(a, ']', al);
@@ -179,12 +182,12 @@ static void jar_free(struct jar *j) {
 
 /* Set-Cookie: имя=значение; атрибуты. Max-Age<=0 удаляет. Domain и Path не читаются: cookie ходит
  * только на тот же хост. */
-static void jar_set(struct jar *j, const char *host, const char *sc, size_t len) {
+static int jar_set(struct jar *j, const char *host, const char *sc, size_t len) {
     char *c = strndup(sc, len);
-    if (!c) return;
+    if (!c) return HTTPC_ENOMEM;
     char *semi = strchr(c, ';');
     char *eq = strchr(c, '=');
-    if (!eq || (semi && eq > semi)) { free(c); return; }
+    if (!eq || (semi && eq > semi)) { free(c); return 0; }
     int del = 0;
     if (semi) {
         for (char *a = semi; a; a = strchr(a + 1, ';')) {
@@ -198,25 +201,32 @@ static void jar_set(struct jar *j, const char *host, const char *sc, size_t len)
     char *name = c, *val = eq + 1;
     for (size_t i = 0; i < j->n; i++)
         if (!strcmp(j->v[i].host, host) && !strcmp(j->v[i].name, name)) {
+            char *copy = del ? NULL : strdup(val);
+            if (!del && !copy) { free(c); return HTTPC_ENOMEM; }
             free(j->v[i].val);
             if (del) {
                 free(j->v[i].host); free(j->v[i].name);
                 j->v[i] = j->v[--j->n];
-            } else j->v[i].val = strdup(val);
+            } else j->v[i].val = copy;
             free(c);
-            return;
+            return 0;
         }
     if (!del) {
         struct cookie *nv = realloc(j->v, (j->n + 1) * sizeof *nv);
-        if (nv) {
-            j->v = nv;
-            j->v[j->n].host = strdup(host);
-            j->v[j->n].name = strdup(name);
-            j->v[j->n].val = strdup(val);
-            if (j->v[j->n].host && j->v[j->n].name && j->v[j->n].val) j->n++;
+        if (!nv) { free(c); return HTTPC_ENOMEM; }
+        j->v = nv;
+        struct cookie *entry = &j->v[j->n];
+        entry->host = strdup(host);
+        entry->name = strdup(name);
+        entry->val = strdup(val);
+        if (!entry->host || !entry->name || !entry->val) {
+            free(entry->host); free(entry->name); free(entry->val); free(c);
+            return HTTPC_ENOMEM;
         }
+        j->n++;
     }
     free(c);
+    return 0;
 }
 
 /* ---- строка запроса --------------------------------------------------------------------------- */
@@ -548,14 +558,11 @@ static int body_push(struct ctx *c, struct body *b, const unsigned char *p, size
             if (v >= 0) {
                 if (b->size >> 60) { if (c->why && c->wn) snprintf(c->why, c->wn, "размер куска не влезает в 64 бита"); return HTTPC_EPROTO; }
                 b->size = b->size << 4 | (unsigned)v;
-                b->digits++;
+                b->digits = 1;
                 i++;
-            } else if (ch == ';' || ch == ' ' || ch == '\t' || ch == '\r') {
+            } else if (ch == ';' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
                 if (!b->digits) return HTTPC_EPROTO;
                 b->ck = CK_EXT;
-            } else if (ch == '\n') {
-                if (!b->digits) return HTTPC_EPROTO;
-                b->ck = CK_LF;
             } else return HTTPC_EPROTO;
             break;
         }
@@ -648,13 +655,19 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
     for (;;) {
         /* 1xx — промежуточный ответ: отбрасываем и ждём настоящий. */
         size_t e = hdr_end(y->raw, y->raw_n, scan);
+        if ((e ? e : y->raw_n) > HTTPC_HDR_MAX) {
+            WHY("заголовки ответа длиннее %u байт", HTTPC_HDR_MAX);
+            return HTTPC_EHDR;
+        }
         if (e) {
-            int st = 0;
-            if (e < 12 || strncmp(y->raw, "HTTP/1.", 7) != 0 || y->raw[8] != ' ' ||
-                sscanf(y->raw + 9, "%3d", &st) != 1 || st < 100 || st > 599) {
+            const char *line = y->raw;
+            if (e < 14 || memcmp(line, "HTTP/1.", 7) || line[7] < '0' || line[7] > '9' || line[8] != ' ' ||
+                line[9] < '1' || line[9] > '5' || line[10] < '0' || line[10] > '9' ||
+                line[11] < '0' || line[11] > '9' || !memchr(" \r\n", line[12], 3) || memchr(line, 0, e)) {
                 WHY("ответ не похож на HTTP");
                 return HTTPC_EPROTO;
             }
+            int st = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
             if (st >= 100 && st < 200 && st != 101) {
                 memmove(y->raw, y->raw + e, y->raw_n - e);
                 y->raw_n -= e;
@@ -673,7 +686,6 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
             return 0;
         }
         scan = y->raw_n > 3 ? y->raw_n - 3 : 0;
-        if (y->raw_n > HTTPC_HDR_MAX) { WHY("заголовки ответа длиннее %u байт", HTTPC_HDR_MAX); return HTTPC_EHDR; }
         int by_total;
         long b = budget(c, ims, &by_total);
         const unsigned char *p;
@@ -786,7 +798,8 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
     int rc = url_parse(q->url ? q->url : "", &u);
     if (rc) { WHY(rc == HTTPC_ENOMEM ? "нет памяти" : "ссылка не http:// и не https:// или разобрана не до конца: %.200s", q->url ? q->url : ""); return rc; }
     int ims = q->idle_ms > 0 ? q->idle_ms : 30000;
-    c.addr_host = strdup(u.host);                     /* u.host меняется на переадресациях */
+    c.addr_host = strdup(u.host);  /* u.host меняется на переадресациях */
+    if (!c.addr_host) { url_free(&u); WHY("нет памяти"); return HTTPC_ENOMEM; }
     c.orig_tls = u.tls;
     c.orig_port = u.port;
 
@@ -806,7 +819,10 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
             const char *next = NULL;
             size_t vn;
             const char *v;
-            while ((v = field_find(y.text, y.text_n, "Set-Cookie", &vn, &next)) != NULL) jar_set(&c.jar, u.host, v, vn);
+            while ((v = field_find(y.text, y.text_n, "Set-Cookie", &vn, &next)) != NULL) {
+                rc = jar_set(&c.jar, u.host, v, vn);
+                if (rc) { WHY("нет памяти"); conn_close(&k); reply_free(&y); goto out; }
+            }
         }
 
         if (is_redirect(y.status) && max_redir >= 0) {
@@ -865,7 +881,14 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
             char *hh = host_header(&u);
             size_t ul = strlen(u.target) + (hh ? strlen(hh) : 0) + 16;
             r->url = malloc(ul);
-            if (r->url && hh) snprintf(r->url, ul, "%s://%s%s", u.tls ? "https" : "http", hh, u.target);
+            if (!r->url || !hh || (v && vn && !r->etag)) {
+                free(hh);
+                free(r->url);
+                r->url = NULL;
+                WHY("нет памяти");
+                rc = HTTPC_ENOMEM; conn_close(&k); reply_free(&y); goto out;
+            }
+            snprintf(r->url, ul, "%s://%s%s", u.tls ? "https" : "http", hh, u.target);
             free(hh);
         }
         int want_body = !head && (y.status / 100 == 2 || (q->any_status && y.status >= 200)) && y.status != 204 &&
@@ -875,13 +898,22 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
         /* Как кончается тело. */
         size_t ten = 0, cln = 0;
         const char *te = field_find(r->headers, r->headers_n, "Transfer-Encoding", &ten, NULL);
-        const char *cl = field_find(r->headers, r->headers_n, "Content-Length", &cln, NULL);
+        const char *next = NULL;
+        const char *cl = field_find(r->headers, r->headers_n, "Content-Length", &cln, &next);
         if (te && has_token(te, ten, "chunked")) b.mode = B_CHUNKED;
         else if (cl) {
+            size_t other_n;
+            const char *other;
+            while ((other = field_find(r->headers, r->headers_n, "Content-Length", &other_n, &next))) {
+                if (cln != other_n || memcmp(cl, other, cln)) {
+                    WHY("разные значения Content-Length");
+                    rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out;
+                }
+            }
             unsigned long long len = 0;
             if (!cln) { WHY("пустой Content-Length"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
             for (size_t i = 0; i < cln; i++) {
-                if (cl[i] < '0' || cl[i] > '9' || (len >> 60)) { WHY("Content-Length не число"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
+                if (cl[i] < '0' || cl[i] > '9' || len > (ULLONG_MAX - (unsigned)(cl[i] - '0')) / 10) { WHY("Content-Length не число"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
                 len = len * 10 + (unsigned)(cl[i] - '0');
             }
             /* Объявленная длина сверх предела — отказ до первого байта тела и до файла. */

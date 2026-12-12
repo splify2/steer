@@ -779,7 +779,7 @@ $(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc
 
 $(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -lpthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -Wl,--wrap=strdup,--wrap=strndup -lpthread
 
 # Распаковка ustar+gzip (src/lib/untar.c, gz.c) на настоящих архивах tests/tarvec. SHA-256 файлов в
 # распаковщике — sc_hash_* слоя scrypto; здесь (без криптобиблиотеки) стенд подставляет свои

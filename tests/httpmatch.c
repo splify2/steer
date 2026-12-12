@@ -47,6 +47,17 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
 
 /* ---- сервер ------------------------------------------------------------------------------------ */
 
+/* Ошибка выделения памяти только у клиента, в запросе с выбранным полем. */
+static _Thread_local const char *no_copy;
+char *__real_strdup(const char *);
+char *__real_strndup(const char *, size_t);
+char *__wrap_strdup(const char *s) {
+    return no_copy && !strcmp(s, no_copy) ? NULL : __real_strdup(s);
+}
+char *__wrap_strndup(const char *s, size_t n) {
+    return no_copy && strlen(no_copy) == n && !memcmp(s, no_copy, n) ? NULL : __real_strndup(s, n);
+}
+
 static int g_lfd, g_port;
 /* Второй слушатель на другом порту — «чужой» источник для переадресации (тот же serve). */
 static int g_lfd2, g_port2;
@@ -112,6 +123,21 @@ static void *serve(void *arg) {
     } else if (!strcmp(path, "/echo")) {
         R("HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", n);
         sendall(fd, req, n);
+    } else if (!strcmp(path, "/chunk-lf")) {
+        sends(fd, "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n3\nabc\n0\n\n");
+    } else if (!strcmp(path, "/badstatus")) {
+        sends(fd, "HTTP/1.1 2000 OK\r\n\r\n");
+    } else if (!strcmp(path, "/two-cl")) {
+        sends(fd, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab");
+    } else if (!strcmp(path, "/max-cl")) {
+        sends(fd, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n");
+    } else if (!strcmp(path, "/edge-hdr")) {
+        static char edge[HTTPC_HDR_MAX + 1];
+        memset(edge, 'x', sizeof edge);
+        const char *h = "HTTP/1.1 200 OK\r\nX-Test: ";
+        memcpy(edge, h, strlen(h));
+        memcpy(edge + sizeof edge - 4, "\r\n\r\n", 4);
+        sendall(fd, edge, sizeof edge);
     } else if (!strcmp(path, "/chunked")) {
         sends(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nHel\r\n3\r\nlo \r\n8\r\nworld!!!\r\n0\r\nX-Trailer: 1\r\n\r\n");
     } else if (!strcmp(path, "/chunked-up")) {
@@ -165,6 +191,8 @@ static void *serve(void *arg) {
         sends(fd, "HTTP/1.1 302 Found\r\nContent-Length: 4\r\n\r\nnope");
     } else if (!strcmp(path, "/rtls")) {
         R("HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:%d/ok\r\nContent-Length: 0\r\n\r\n", g_port);
+    } else if (!strcmp(path, "/change-cookie")) {
+        sends(fd, "HTTP/1.1 200 OK\r\nSet-Cookie: id=a\r\nSet-Cookie: id=b\r\nContent-Length: 0\r\n\r\n");
     } else if (!strcmp(path, "/cookie")) {
         if (strstr(req, "Cookie: sid=abc; theme=dark\r\n"))
             sends(fd, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncookie ok");
@@ -302,6 +330,42 @@ int main(void) {
 
     /* ---- обычный ответ, заголовки, последний вызов -------------------------------------------------- */
     NEW();
+    check("перенос строки в адресе", HTTPC_EURL, get("/ok\r\n", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    check("четыре цифры в статусе", HTTPC_EPROTO, get("/badstatus", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    check("разные Content-Length", HTTPC_EPROTO, get("/two-cl", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    check("максимальная длина uint64 разобрана", HTTPC_ETRUNC, get("/max-cl", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    check("конец заголовков на байт за пределом", HTTPC_EHDR, get("/edge-hdr", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    check("chunked с LF", 0, get("/chunk-lf", &a, &r, why, sizeof why));
+    check("LF после размера не попал в данные", 1, is_text(&a, "abc"));
+    DONE();
+    NEW();
+    no_copy = "127.0.0.1";
+    check("нет памяти для имени источника", HTTPC_ENOMEM, get("/ok", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    no_copy = "id";
+    check("нет памяти для новой cookie", HTTPC_ENOMEM, get("/change-cookie", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    no_copy = "b";
+    check("нет памяти для замены cookie", HTTPC_ENOMEM, get("/change-cookie", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    no_copy = "\"v1\"";
+    check("нет памяти для ETag", HTTPC_ENOMEM, get("/etag", &a, &r, why, sizeof why));
+    DONE();
+    NEW();
+    no_copy = NULL;
     check("GET /ok", 0, get("/ok", &a, &r, why, sizeof why));
     check("  статус 200", 200, r.status);
     check("  тело «hello world»", 1, is_text(&a, "hello world"));
