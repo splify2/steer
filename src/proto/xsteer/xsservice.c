@@ -300,6 +300,7 @@ static size_t local_dns(const struct xs_conf *c,const uint8_t *q,size_t end,uint
     }
     if (strcmp(name,"xst") && (off<4 || strcmp(name+off-4,".xst"))) return 0;
     memcpy(r,q,end);
+    r[10]=r[11]=0; /* В ответе нет дополнительной записи OPT запроса. */
     r[2]=0x84|(q[2]&1);
     r[3]=3;
     unsigned type=((unsigned)q[end-4]<<8)|q[end-3];
