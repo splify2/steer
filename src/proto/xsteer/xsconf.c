@@ -787,8 +787,9 @@ void xs_identity_json(FILE *out, const struct xs_conf *c) {
         if (*p>=32) fputc(*p,out);
     }
     fputc('"',out);
-    if (c->trust.chain_n>=128) {
-        const uint8_t *b=c->trust.chain+c->trust.chain_n-112;
+    const uint8_t *leaf = xs_leaf(&c->trust);
+    if (leaf && (leaf[4] == 1 || leaf[4] == 3)) {
+        const uint8_t *b = leaf + 16;
         unsigned long long end=0;
         for (int j=0;j<8;j++) end=(end<<8)|b[j];
         fprintf(out,",\"device_until\":%llu",end);
@@ -808,7 +809,7 @@ void xs_conf_json(FILE *out, const struct xs_conf *c) {
         xs_key_fp(pe->pub, fp);
         fprintf(out, "%s{\"key\":\"%s\",\"keepalive\":%d,\"endpoint\":", i ? "," : "",
                 fp, pe->keepalive);
-        if (pe->endpoint_port) fprintf(out, "\"%s:%d\"", pe->endpoint, pe->endpoint_port);
+        if (pe->endpoint_port) fprintf(out, "\"%s:%d\"", *c->trust.expected ? c->trust.expected : pe->endpoint, pe->endpoint_port);
         else fprintf(out, "null");
         fprintf(out, ",\"allowed\":[");
         for (size_t a = 0; a < pe->allowed_n; a++) {

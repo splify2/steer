@@ -59,7 +59,7 @@ static void check_report(const char *path, const char *role, const struct xs_con
             in.s_addr = htonl(p->allowed[a].net);
             printf("%s%s/%d", a ? ", " : "", inet_ntoa(in), p->allowed[a].plen);
         }
-        if (p->endpoint_port) printf("  через %s:%d", p->endpoint, p->endpoint_port);
+        if (p->endpoint_port) printf("  через %s:%d", *c->trust.expected ? c->trust.expected : p->endpoint, p->endpoint_port);
         if (p->keepalive_set) printf("  keepalive %d с", p->keepalive);
         printf("\n");
     }
@@ -82,12 +82,14 @@ static int provider_check(const struct xs_conf *c, struct xs_secrets *sec, int h
     if (xc_x25519_public(sec->priv, key) ||
         xs_cert_verify(&c->trust, c->trust.chain, c->trust.chain_n, key, hub, 0,
                        (uint64_t)time(NULL), &cert)) {
-        fprintf(stderr, "отказ XSC2, проверьте подпись, ключ, роль, срок и отзыв\n");
+        fprintf(stderr, "отказ XSC2/XSC3, проверьте подпись, имя, ключ, роль, срок и отзыв\n");
         xs_conf_wipe(sec);
         return -1;
     }
+    size_t count = 0;
+    for (size_t i = 0; i < c->trust.chain_n; i += XS_CERT_SIZE + c->trust.chain[i+5]) count++;
     printf("цепочка %zu, роль %u, службы 0x%04x, действует до %llu Unix\n",
-           c->trust.chain_n / XS_CERT_SIZE, cert.role, cert.rights, (unsigned long long)cert.end);
+           count, cert.role, cert.rights, (unsigned long long)cert.end);
     return 0;
 }
 
@@ -174,7 +176,7 @@ int cmd_xsteer_link(const char *what, const char *name) {
     } else {
         if (c.trust.enabled) {
             rc = xs_invite_export(&c,&sec,out);
-            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 2045 байт и поддержка выбранного PIN");
+            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 65533 байт и поддержка выбранного PIN");
         } else {
             rc = -1;
             snprintf(err,sizeof err,"Новые ссылки требуют сертификат xsteer 2");
