@@ -5170,6 +5170,23 @@ static void test_vless_big_up(void) {
     check(rc == SEND_OK && vs->utail && !vless_dialer.aux_drain(vs) && !vs->utail &&
           g_sent_n == sizeof d1 && !memcmp(g_sent, d1, sizeof d1),
           "VLESS вверх: окно открылось на второй связи XHTTP");
+    /* Вместе с окном пришёл ответ. Ошибка досылки не должна его затереть. */
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail, "VLESS вверх: приготовили остаток к досылке");
+    const unsigned char answer[] = {0, 0, 0, 1, 'a'};
+    memcpy(g_recv_buf, answer, sizeof answer);
+    g_recv_n = sizeof answer;
+    g_send_rc = TR_EIO;
+    rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && got == sizeof answer && !memcmp(data, answer, got),
+          "VLESS вверх: отказ досылки не теряет уже пришедший ответ");
+    g_send_rc = 0;
+    int calls = g_send_calls;
+    check(vless_dialer.has_data(vs) &&
+          vless_dialer.read(vs, buf, sizeof buf, &data, &got) == TR_EIO && !got &&
+          g_send_calls == calls, "VLESS вверх: ошибка досылки видна без нового события и повтора записи");
     g_send_again_n = 0;
     free(vs->utail);
     free(vs);
