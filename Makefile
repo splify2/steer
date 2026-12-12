@@ -694,7 +694,7 @@ $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transp
 # Хранилище корней по пути (I-217): библиотека корней подменена самим стендом, certverify.c — отдельным объектом.
 $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certverify.c src/proto/tls/certverify.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -lpthread
+	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -Wl,--wrap=fread -lpthread
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
