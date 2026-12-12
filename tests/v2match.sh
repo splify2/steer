@@ -197,6 +197,19 @@ if "$BIN" spec convert --spec "$tmp/mac.json" > "$tmp/mac.yaml" &&
    "$BIN" spec convert --spec "$tmp/mac.yaml" > "$tmp/again" 2>"$tmp/why" &&
    grep -q '0a:0b:0c:0d:0e:0f' "$tmp/again"; then ok; else bad "короткий MAC v1 стал полным в v2"; fi
 
+y <<'EOF'
+version: 2
+clients: { me: { self: true } }
+lists: { site: {domains_file: TMP/d.lst} }
+outputs: { vpn: {kind: interface, device: wg0} }
+rules: [{name: six, for: me, to: site, family: 6, out: vpn}]
+EOF
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+tab="$("$ANDROID_BIN" dnsd-table --spec "$tmp/s.yaml" 2>/dev/null)"
+if echo "$out" | grep -q 'meta skuid >= 10000 .*ip6 daddr @vpn_dom_c0w6' &&
+   ! echo "$out" | grep -q 'ip daddr @vpn_dom_c0w '; then ok; else bad "self: family 6 без отката на IPv4"; fi
+if echo "$tab" | grep -q '^vpn_dom_c0w|vpn|0|6|six|'; then ok; else bad "self: семейство DNS совпадает с nft" "$tab"; fi
+
 # Примеры из документов — с видами протоколов из манифестов плагинов (каталог выше). Пути в примерах
 # относительные — от каталога стенда.
 XK="$BIN"
