@@ -1354,14 +1354,15 @@ static void *profile_loop(void *arg) {
         int fd=-1;
         *next=*cfg;
 #ifdef STEER_NET1_PLUGIN_xsteer
-        if (!strcmp(cfg->transport,"quic")) {
+        if (strcmp(cfg->transport,"tcp")) {
             struct qc_cfg q={ .host=cfg->peer->endpoint, .port=(uint16_t)stream_port(s),
                 .sni=cfg->sni, .insecure=1, .brutal_bps=cfg->brutal_bps,
                 .sock_mark=s->sock_mark, .mark_required=s->mark_required };
             fd=xs_quic_profile(cfg,&q,NULL);
-        } else
+        }
 #endif
-        fd=xs_tcp_profile(cfg,stream_dial(s));
+        if (fd<0 && strcmp(cfg->transport,"quic"))
+            fd=xs_tcp_profile(cfg,stream_dial(s));
         int rc=fd<0 ? -1 : xs_fetch_update(fd,next,s->sec,&revision);
         if (fd>=0) close(fd);
         updating=0;
