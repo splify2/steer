@@ -1248,12 +1248,22 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
             return -1;
         }
     }
+    /* До запуска проверяем оба канала. Потеря stdout лишила бы нас плана, а
+     * блокирующее чтение остановило бы заодно и таймер команды. */
+    int of = fcntl(po[0], F_GETFL), ef = fcntl(pe[0], F_GETFL);
+    if (of < 0 || ef < 0 || fcntl(po[0], F_SETFL, of | O_NONBLOCK) < 0 ||
+        fcntl(pe[0], F_SETFL, ef | O_NONBLOCK) < 0 ||
+        loop_fd_add(s->l, po[0], EPOLLIN, job_pipe, c) != 0 ||
+        loop_fd_add(s->l, pe[0], EPOLLIN, job_pipe, c) != 0) goto fail;
     pid_t pid = fork();
-    if (pid < 0) {
-        close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
-        free(pmem);
-        return -1;
+    if (pid > 0 && loop_child(s->l, pid, job_child, c) != 0) {
+        /* Без SIGCHLD не освободится очередь изменяющих команд. */
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        goto fail;
     }
+    if (pid < 0) goto fail;
     if (pid == 0) {
         /* Своя группа процессов: по сроку убивается и то, что команда успела запустить
          * (nft, ip, iptables), а не только она сама. */
@@ -1285,18 +1295,18 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     free(pmem);
     close(po[1]);
     close(pe[1]);
-    /* Неблокирующим — только наш конец: у ребёнка stdout обычный. */
-    fcntl(po[0], F_SETFL, fcntl(po[0], F_GETFL) | O_NONBLOCK);
-    fcntl(pe[0], F_SETFL, fcntl(pe[0], F_GETFL) | O_NONBLOCK);
     j->pid = pid;
     j->po = po[0];
     j->pe = pe[0];
     j->running = 1;
-    if (loop_fd_add(s->l, j->po, EPOLLIN, job_pipe, c) != 0) { close(j->po); j->po = -1; }
-    if (loop_fd_add(s->l, j->pe, EPOLLIN, job_pipe, c) != 0) { close(j->pe); j->pe = -1; }
-    loop_child(s->l, pid, job_child, c);
     loop_timer_set(j->tm, (long)timeout_s * 1000L);
     return 0;
+fail:
+    loop_fd_del(s->l, po[0]);
+    loop_fd_del(s->l, pe[0]);
+    close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
+    free(pmem);
+    return -1;
 }
 
 /* Общий случай: подкоманда целиком — её код и вывод. */
@@ -1901,7 +1911,7 @@ static int plan_start(struct conn *c, const char *path, int start, job_done_fn d
 /* План пришёл: разобрать и запомнить его stderr (предупреждения проверки). 0 — годный. */
 static int plan_take(struct conn *c) {
     struct job *j = &c->job;
-    if (recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
+    if (j->out.trunc || recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
     free(c->perr.p);
     c->perr = j->err;
     memset(&j->err, 0, sizeof(j->err));
@@ -1922,7 +1932,11 @@ static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     rulewd_settle(s->rules);
     /* Спека в памяти — последняя применённая: по ней сверка знает, как должна стоять
      * маршрутизация выходов, чья подпись не изменилась; память сторожа — какие из них в отказе. */
-    recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff);
+    if (recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff)) {
+        cb_str(&c->perr, LOG_W "нет памяти для сверки маршрутов\n");
+        done(c, -1);
+        return;
+    }
     /* Расхождение в ядре — сторожу внеочередной проход после применения (recon.c). */
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
@@ -4201,3 +4215,25 @@ int ctl_client_main(int argc, char **argv) {
     free(resp.p);
     return ok ? 0 : 1;
 }
+
+#ifdef STEER_WATCH_FIXTURE
+/* Сверка и постановка ребёнка под надзор без обращения к таблицам хоста. */
+static void fixture_done(struct conn *c, int code) { c->rcode = code; }
+int ctl_fixture_commit(struct loop *l, struct watchd *w, struct recon_plan *p) {
+    struct ctl_srv s = { .l = l, .watch = w };
+    struct conn c = { .srv = &s, .plan = *p, .watch = 1 };
+    strcpy(s.cf.exe, "/bin/true");
+    s.cf.spec = "fixture";
+    recon_init(&s.rec);
+    commit_start(&c, fixture_done, 0);
+    if (c.job.running) {
+        while (waitpid(c.job.pid, NULL, 0) < 0 && errno == EINTR) {}
+        job_close_pipe(&c, &c.job.po);
+        job_close_pipe(&c, &c.job.pe);
+    }
+    loop_timer_free(c.job.tm);
+    free(c.perr.p);
+    recon_diff_free(&c.diff);
+    return c.rcode;
+}
+#endif

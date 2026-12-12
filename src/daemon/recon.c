@@ -322,23 +322,24 @@ static int room(void **arr, size_t *cap, size_t n, size_t esz) {
 int recon_plan_parse(const char *text, size_t n, struct recon_plan *p) {
     recon_plan_free(p);
     p->nftc = -1;
-    int have_fp = 0;
+    int have_fp = 0, counts = 0;
     const char *end = text + n;
     for (const char *ln = text; ln < end; ) {
         const char *e = memchr(ln, '\n', (size_t)(end - ln));
         size_t len = e ? (size_t)(e - ln) : (size_t)(end - ln);
         char line[256];
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        if (!e || len >= sizeof(line)) return -1;
         memcpy(line, ln, len);
         line[len] = '\0';
         ln = e ? e + 1 : end;
         if (!strncmp(line, "nftc ", 5)) {
-            p->nftc = atoi(line + 5);
+            if (sscanf(line + 5, "%d", &p->nftc) != 1) return -1;
         } else if (!strncmp(line, "ruleset ", 8)) {
-            p->fp = strtoull(line + 8, NULL, 16);
+            if (sscanf(line + 8, "%llx", &p->fp) != 1) return -1;
             have_fp = 1;
         } else if (!strncmp(line, "counts ", 7)) {
             if (sscanf(line + 7, "%zu %zu", &p->ch_n, &p->out_n) != 2) return -1;
+            counts = 1;
         } else if (!strncmp(line, "out ", 4)) {
             if (room((void **)&p->out, &p->cap, p->n, sizeof(*p->out)) != 0) return -1;
             struct recon_out *o = &p->out[p->n];
@@ -356,11 +357,11 @@ int recon_plan_parse(const char *text, size_t n, struct recon_plan *p) {
         } else if (!strncmp(line, "stale ", 6)) {
             if (room((void **)&p->stale, &p->stale_cap, p->stale_n, sizeof(*p->stale)) != 0) return -1;
             if (sscanf(line + 6, "%x %d", &p->stale[p->stale_n].mark,
-                       &p->stale[p->stale_n].table) == 2)
-                p->stale_n++;
+                       &p->stale[p->stale_n].table) != 2) return -1;
+            p->stale_n++;
         }
     }
-    return have_fp && p->nftc >= 0 ? 0 : -1;
+    return have_fp && counts && p->n == p->out_n && p->nftc >= 0 ? 0 : -1;
 }
 
 static const struct recon_out *out_find(const struct recon_out *v, size_t n, const char *name) {
@@ -369,19 +370,20 @@ static const struct recon_out *out_find(const struct recon_out *v, size_t n, con
     return NULL;
 }
 
-static void drop_add(struct recon_diff *d, const struct recon_plan *p, unsigned mark, int table) {
-    if (!mark) return;
+static int drop_add(struct recon_diff *d, const struct recon_plan *p, unsigned mark, int table) {
+    if (!mark) return 0;
     for (size_t i = 0; i < p->n; i++)
-        if (p->out[i].mark == mark && p->out[i].table == table) return;
+        if (p->out[i].mark == mark && p->out[i].table == table) return 0;
     for (size_t i = 0; i < d->drop_n; i++)
-        if (d->drop[i].mark == mark && d->drop[i].table == table) return;
-    if (room((void **)&d->drop, &d->drop_cap, d->drop_n, sizeof(*d->drop)) != 0) return;
+        if (d->drop[i].mark == mark && d->drop[i].table == table) return 0;
+    if (room((void **)&d->drop, &d->drop_cap, d->drop_n, sizeof(*d->drop)) != 0) return -1;
     d->drop[d->drop_n].mark = mark;
     d->drop[d->drop_n].table = table;
     d->drop_n++;
+    return 0;
 }
 
-void recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
+int recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
                   struct fo_store *outs, struct recon_diff *d) {
     memset(d, 0, sizeof(*d));
     int full = !st->valid;
@@ -449,17 +451,18 @@ void recon_decide(const struct recon_state *st, const struct recon_plan *p, cons
         }
         /* route и route_kern растут вместе (одна ёмкость): рост route_kern — по ёмкости route. */
         size_t old_cap = d->route_cap;
-        if (room((void **)&d->route, &d->route_cap, d->route_n, sizeof(*d->route)) != 0) continue;
+        if (room((void **)&d->route, &d->route_cap, d->route_n, sizeof(*d->route)) != 0) goto fail;
         if (d->route_cap != old_cap) {
             unsigned char *nk = realloc(d->route_kern, d->route_cap);
-            if (!nk) { d->route_cap = old_cap; continue; }
+            if (!nk) goto fail;
             d->route_kern = nk;
         }
         d->route_kern[d->route_n] = (unsigned char)kern;
         snprintf(d->route[d->route_n++], sizeof(d->route[0]), "%s", o->name);
         if (o->awg) d->awg = 1;
     }
-    for (size_t i = 0; i < p->stale_n; i++) drop_add(d, p, p->stale[i].mark, p->stale[i].table);
+    for (size_t i = 0; i < p->stale_n; i++)
+        if (drop_add(d, p, p->stale[i].mark, p->stale[i].table)) goto fail;
     if (st->valid)
         for (size_t i = 0; i < st->n; i++) {
             const struct recon_out *was = &st->out[i];
@@ -471,12 +474,18 @@ void recon_decide(const struct recon_state *st, const struct recon_plan *p, cons
              * стенд QEMU 2026-10-12). */
             if (was->awg && (!now || !now->awg)) d->awg = 1;
             if (now && now->mark == was->mark && now->table == was->table) continue;
-            drop_add(d, p, was->mark, was->table);
+            if (drop_add(d, p, was->mark, was->table)) goto fail;
         }
     free(rules);
     free(rules6);
     if (full) d->awg = d->masq = 1;
     else d->masq = d->route_n || d->drop_n;
+    return 0;
+fail:
+    free(rules);
+    free(rules6);
+    recon_diff_free(d);
+    return -1;
 }
 
 int recon_diff_any(const struct recon_diff *d) {

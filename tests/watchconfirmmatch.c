@@ -9,6 +9,8 @@
 #include "plugin.h"
 #include "unit.h"
 #include "jsonr.h"
+#include "recon.h"
+#include <stdlib.h>
 #include <string.h>
 
 void supd_fixture_event(struct steerd *, struct helper *, const char *line);
@@ -36,6 +38,43 @@ static void reset(int on, int hold, int running) {
 #define DOWN "{\"ev\":\"down\"}"
 
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
+int ctl_fixture_commit(struct loop *, struct watchd *, struct recon_plan *);
+static int fail_alloc, fail_reg;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t n) {
+    if (fail_alloc > 0 && !--fail_alloc) return NULL;
+    return __real_realloc(ptr, n);
+}
+int __real_loop_child(struct loop *, pid_t, loop_child_cb, void *);
+int __wrap_loop_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    return fail_reg == 1 ? -1 : __real_loop_child(l, pid, cb, arg);
+}
+int __real_loop_fd_add(struct loop *, int, uint32_t, loop_fd_cb, void *);
+int __wrap_loop_fd_add(struct loop *l, int fd, uint32_t ev, loop_fd_cb cb, void *arg) {
+    return fail_reg == 2 ? -1 : __real_loop_fd_add(l, fd, ev, cb, arg);
+}
+
+static void commit_faults(void) {
+    struct recon_plan p = {0};
+    const char *plan = "nftc 0\nruleset 1111\ncounts 0 1\nout a 100000 300 1 0 1 2\nstale 200000 301\n";
+    check("план без числа выходов", -1, recon_plan_parse(plan, strstr(plan, "counts") - plan, &p));
+    check("оборван до выхода", -1, recon_plan_parse(plan, strstr(plan, "out a") - plan, &p));
+    check("оборван на снятии таблицы", -1, recon_plan_parse(plan, strlen(plan) - 4, &p));
+    check("полный план", 0, recon_plan_parse(plan, strlen(plan), &p));
+    for (int i = 1; i <= 5; i++) {
+        struct loop *l = loop_new();
+        if (!l) abort();
+        fail_alloc = i <= 3 ? i : 0;
+        fail_reg = i > 3 ? i - 3 : 0;
+        check(i <= 3 ? "не применять неполный набор маршрутов при отказе памяти" :
+                       "ошибка надзора завершает команду и освобождает очередь",
+              -1, ctl_fixture_commit(l, NULL, &p));
+        fail_alloc = fail_reg = 0;
+        loop_free(l);
+    }
+    recon_plan_free(&p);
+}
+
 
 static void retired(void) {
     for (int i = 0; i < 3; i++) {
@@ -123,5 +162,6 @@ int main(void) {
     pool_device();
     retired();
     hello_args();
+    commit_faults();
     return unit_done("watchconfirmmatch");
 }
