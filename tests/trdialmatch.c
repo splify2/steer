@@ -18,6 +18,11 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <dirent.h>
+#include <sys/wait.h>
+#include <assert.h>
+
+#define LONG_HOST "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa." \
+                  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.test"
 #include <time.h>
 #include <netdb.h>
 #include <net/if.h>
@@ -39,6 +44,7 @@ static const struct fake_name g_names[] = {
     { "cache4.test",  { "::1", "127.0.0.1", NULL } },
     { "cache6.test",  { "127.0.0.1", "::1", NULL } },
     { "udpmix.test",  { "::1", "127.0.0.1", NULL } },
+    { LONG_HOST, { "127.0.0.1", NULL } },
     { NULL, { NULL } },
 };
 static char g_marker[] = "steer-test-fake";
@@ -50,6 +56,7 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
     static int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
     if (!real) real = dlsym(RTLD_NEXT, "getaddrinfo");
     g_gai_calls++;
+    if (node && !strcmp(node, "net.invalid.test")) return EAI_NONAME;
     const struct fake_name *f = NULL;
     for (const struct fake_name *p = g_names; node && p->name; p++)
         if (!strcmp(p->name, node)) f = p;
@@ -169,7 +176,60 @@ static int prep_cb(void *ctx, int fd) {
 
 static void conn_reset(void) { g_conn_n = 0; memset(g_conn, 0, sizeof g_conn); }
 
-int main(void) {
+/* Перезапуск помощника с тем же каталогом демона, включая первое удачное соединение. */
+static void deadlog_restart(void) {
+    char dir[] = "/tmp/trdial-restart-XXXXXX", tag[128];
+    assert(mkdtemp(dir));
+    snprintf(tag, sizeof tag, "123:456:%s", dir);
+    FILE *f = tmpfile();
+    assert(f);
+    uint16_t port = 0;
+    int listener = listen_on(AF_INET, &port);
+    assert(listener >= 0);
+    for (int i = 0; i < 5; i++) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            char num[16];
+            snprintf(num, sizeof num, "%u", port);
+            assert(dup2(fileno(f), 2) == 2 && !setenv("STEER_SUPD", tag, 1));
+            execl("/proc/self/exe", "trdialmatch", num, i < 2 ? "fail" : i == 2 ? "repeat" : "ok", NULL);
+            _exit(1);
+        }
+        int st;
+        assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st));
+    }
+    close(listener);
+    rewind(f);
+    char line[1024];
+    int failed = 0, back = 0, repeats = 0;
+    while (fgets(line, sizeof line, f)) {
+        failed += !!strstr(line, "ни один адрес не ответил");
+        back += !!strstr(line, "снова отвечает");
+        repeats += !!strstr(line, "с прошлой строки ещё 3 раз");
+    }
+    fclose(f);
+    check("перезапуски: первая строка и повтор", 2, failed);
+    check("счётчик сохраняется после exec", 1, repeats);
+    check("после перезапуска узел ожил один раз", 1, back);
+    snprintf(tag, sizeof tag, "%s/.trdial-deadlog", dir);
+    unlink(tag);
+    assert(!rmdir(dir));
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        extern int64_t g_trdial_deadlog_every_ms;
+        if (!strcmp(argv[2], "repeat")) g_trdial_deadlog_every_ms = 0;
+        if (strcmp(argv[2], "ok")) g_connect_errno4 = ECONNREFUSED;
+        for (int i = 0; i < (!strcmp(argv[2], "fail") ? 2 : 1); i++) {
+            int fd = tr_dial("v4only.test", atoi(argv[1]), 1);
+            if (fd >= 0) close(fd);
+            assert(g_connect_errno4 ? fd == TR_EREFUSED : fd >= 0);
+        }
+        return 0;
+    }
+    deadlog_restart();
     /* IPv6 на петле: без него ни одной проверки не выйдет. */
     uint16_t p6 = 0;
     int probe = listen_on(AF_INET6, &p6);
@@ -346,6 +406,10 @@ int main(void) {
         fflush(stderr);
         dup2(lf, 2);
         for (int i = 0; i < 3; i++) { fd = tr_dial("127.0.0.1", dp, 1); if (fd >= 0) close(fd); }
+        for (int i = 0; i < 2; i++) {
+            fd = tr_dial(LONG_HOST, dp, 1);
+            if (fd >= 0) close(fd);
+        }
         extern int64_t g_trdial_deadlog_every_ms;
         int64_t every = g_trdial_deadlog_every_ms;
         g_trdial_deadlog_every_ms = 0;
@@ -365,7 +429,10 @@ int main(void) {
         int fails = 0, said = 0;
         for (const char *q = log; (q = strstr(q, "ни один адрес не ответил")); q++) fails++;
         for (const char *q = log; (q = strstr(q, "снова отвечает")); q++) said++;
-        check("журнал: три неудачи подряд — одна строка", 2, fails);   /* первая + после срока */
+        int long_lines = 0;
+        for (const char *q = log; (q = strstr(q, LONG_HOST)); q++) long_lines++;
+        check("журнал: длинное имя не теряет счётчик", 1, long_lines);
+        check("журнал: три неудачи подряд — одна строка", 2, fails - long_lines);   /* первая + после срока */
         check("журнал: строка после срока считает промолчанные", 1,
               strstr(log, "с прошлой строки ещё 2 раз") != NULL);
         check("журнал: узел ожил — одна строка «снова отвечает»", 1, said);
