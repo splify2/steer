@@ -52,12 +52,14 @@ def quiet(sock):
 
 
 class Lab(contextlib.ExitStack):
-    def __init__(self, mode="stream-one", split=False, interval=300, **limits):
+    def __init__(self, mode="stream-one", split=False, interval=300, defaults=False, **limits):
         super().__init__()
         self.up = self.enter_context(listener())
         self.down = self.enter_context(listener())
         extra = dict(xmux=limits or {"maxConcurrency": 8}, scMinPostsIntervalMs=interval,
                      scMaxEachPostBytes=4)
+        if defaults:
+            extra = {}
         if split:
             extra["downloadSettings"] = dict(address="down.example", port=self.down.getsockname()[1],
                 network="xhttp", security="none", xhttpSettings=dict(path="/get", host="other.example",
@@ -87,6 +89,55 @@ class Lab(contextlib.ExitStack):
         take(sock, 4, 0)
         take(sock, 8, 0)
         return sock
+
+
+def defaults(mode):
+    with Lab(mode, defaults=True) as lab:
+        pool = []
+        for i in range(3):
+            lab.cmd(f"o {i}")
+            a = lab.accept()
+            pool.append(a)
+            request(a, 1)
+            if mode == "stream-up":
+                request(a, 3)
+        lab.cmd("o 3")
+        (shared,), _, _ = select.select([*pool, lab.up], [], [], 2)
+        assert shared in pool, "четвёртый сеанс открыл лишнюю связь"
+        sid = 5 if mode == "stream-up" else 3
+        path = request(shared, sid)[":path"]
+        if mode == "stream-up":
+            request(shared, sid + 2)
+        lab.cmd("w 3 2")
+        if mode == "packet-up":
+            post(shared, sid + 2, path + "/0", b"dd")
+        else:
+            assert take(shared, 0, sid + (2 if mode == "stream-up" else 0))[1] == b"dd"
+        shared.sendall(frame(1, sid, b"\x88", 4) + frame(0, sid, b"DD"))
+        lab.cmd("r 3 2")
+        quiet(lab.up)
+
+
+def single_use():
+    with Lab(cMaxReuseTimes=1) as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        lab.cmd("c 0")
+        take(a, 3, 1)
+        lab.cmd("o 1")
+        request(lab.accept(), 1)
+    with Lab(maxConcurrency=1) as lab:
+        lab.cmd("o 0")
+        a = lab.accept()
+        request(a, 1)
+        lab.cmd("o 1")
+        b = lab.accept()
+        request(b, 1)
+        lab.cmd("c 0")
+        take(a, 3, 1)
+        lab.cmd("o 2")
+        request(a, 3)
 
 
 def distribution(**limits):
@@ -357,6 +408,10 @@ def parallel_profile():
 
 
 tests = {"настройки параллельных установщиков": parallel_profile,
+         "без xmux, stream-one": lambda: defaults("stream-one"),
+         "без xmux, stream-up": lambda: defaults("stream-up"),
+         "без xmux, packet-up": lambda: defaults("packet-up"),
+         "один сеанс на связь": single_use,
          "maxConcurrency": lambda: distribution(maxConcurrency=2),
          "cMaxReuseTimes": lambda: distribution(cMaxReuseTimes=2),
          "hMaxRequestTimes": lambda: distribution(hMaxRequestTimes=2),

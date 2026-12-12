@@ -152,6 +152,16 @@ void sl_set_pqv(struct vless_node *n, const char *v);
 void sl_add_pins(struct vless_node *n, const char *v, int spki);
 void sl_set_vcn(struct vless_node *n, const char *v);
 void sl_set_ech(struct vless_node *n, const char *v);
+/* SplitHTTPConfig.Build и GetNormalizedScMinPostsIntervalMs в Xray.
+ * Для обычного узла не нужны разбор пустого JSON и запись в таблице строк. */
+static inline const struct xh_config *sl_xh_defaults(void) {
+    static const struct xh_config cfg = {
+        .connections = {3, 3}, .requests = {600, 900}, .seconds = {1800, 3000},
+        .interval = {30, 30}
+    };
+    return &cfg;
+}
+
 /* xhttp: длина набивки «512» или «50-150» и поле extra ссылки (JSON). */
 void sl_pad_range(struct vless_node *n, const char *v);
 void sl_post_range(struct vless_node *n, const char *v);

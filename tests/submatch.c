@@ -247,6 +247,26 @@ int main(void) {
             "\"host\":\"front.example\",\"xmux\":{\"maxConnections\":2}}}}";
         char url[2048];
         struct vless_node n;
+        const char *profiles[] = {
+            "vless://u@h:443?type=xhttp",
+            "vless://u@h:443?type=splithttp&extra={\"noGRPCHeader\":true}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"id\":\"u\",\"address\":\"h\",\"port\":443},"
+            "\"streamSettings\":{\"network\":\"xhttp\"}}]}",
+            "proxies: [{type: vless, server: h, port: 443, uuid: u, network: xhttp}]",
+        };
+        for (size_t i = 0; i < sizeof profiles / sizeof *profiles; i++) {
+            check_n("XHTTP без xmux: пределы Xray", 1,
+                    vless_parse_sub(profiles[i], &n, 1, NULL) == 1 && n.xh &&
+                    n.xh->connections.from == 3 && n.xh->connections.to == 3 &&
+                    !n.xh->concurrency.to && !n.xh->reuse.to && !n.xh->keepalive &&
+                    n.xh->requests.from == 600 && n.xh->requests.to == 900 &&
+                    n.xh->seconds.from == 1800 && n.xh->seconds.to == 3000 &&
+                    n.xh->interval.from == 30 && n.xh->interval.to == 30);
+        }
+        check_n("TCP без настроек XHTTP", 1, !vless_parse_url("vless://u@h:443", &n) && !n.xh);
+        snprintf(url, sizeof url, "%s{\"downloadSettings\":{\"address\":\"d\",\"port\":443,\"network\":\"xhttp\"}}", prefix);
+        check_n("XHTTP: свои умолчания у скачивания без xhttpSettings", 1, !vless_parse_url(url, &n) &&
+                n.xh && n.xh->download && n.xh->download->xh && n.xh->download->xh->connections.to == 3);
         snprintf(url, sizeof url, "%s%s", prefix, settings);
         check_n("XHTTP: раздельная загрузка в ссылке", 0, vless_parse_url(url, &n));
         const struct xh_config *x = n.xh;

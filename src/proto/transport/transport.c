@@ -172,7 +172,7 @@ const struct transport_ops tr_tcp = {
  * доходят только эти пять; всё прочее — tcp, как было всегда. */
 static const struct transport_ops *transport_of(const char *type) {
     if (!strcmp(type, "grpc")) return &tr_grpc;
-    if (!strcmp(type, "xhttp")) return &tr_xhttp;
+    if (!strcmp(type, "xhttp")) return &tr_xmux;
     if (!strcmp(type, "ws")) return &tr_ws;
     if (!strcmp(type, "httpupgrade")) return &tr_httpupgrade;
     return &tr_tcp;
@@ -211,10 +211,8 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
         t->enc = NULL;
     } else {
         memset(t, 0, sizeof(*t));
-        /* Отказ ALPN может вызвать close ещё до xhttp_open. */
-        if (fr == &tr_xhttp) t->xh.up.link.fd = t->xh.zombie_fd = -1;
     }
-    if (fr == &tr_xhttp && n->xh) {
+    if (fr == &tr_xmux) {
         t->fr = &tr_xmux;
         t->link.fd = -1;
         int rc = tr_xmux.open(t, n, timeout_s);

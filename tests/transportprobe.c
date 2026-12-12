@@ -43,6 +43,8 @@ int main(int argc,char **argv) {
     struct xh_config cfg;
     struct tr_node down;
     int mux = getenv("STEER_TEST_XMUX") != NULL;
+    int defaults = !mux && !half && !strcmp(node.type, "xhttp");
+    int others = defaults ? 3 : mux ? 1 : 0;
     if (node.xh && node.xh->download) {
         cfg = *node.xh;
         down = *cfg.download;
@@ -64,7 +66,7 @@ int main(int argc,char **argv) {
         }
         node.insecure = 1;
     }
-    if (mux) transport_set_socket_prepare(count_socket, NULL);
+    if (others) transport_set_socket_prepare(count_socket, NULL);
     struct transport initial;int rc=transport_open(&initial,&node,5);
     if(rc){fprintf(stderr,"open error %d\n",rc);return 1;}
     if (profile && !strcmp(node.security, "tls") &&
@@ -79,12 +81,12 @@ int main(int argc,char **argv) {
     memcpy(t,&initial,sizeof(*t));memset(&initial,0,sizeof(initial));initial.link.fd=-1;
     transport_moved(t);
     transport_live(t);
-    struct transport second;
-    if (mux) {
-        rc = transport_open(&second, &node, 5);
-        if (rc) { fprintf(stderr, "второй сеанс: %d\n", rc); return 1; }
-        transport_live(&second);
-        int expected = node.xh && node.xh->download ? 2 : 1;
+    static struct transport extra[3];
+    for (int i = 0; i < others; i++) {
+        rc = transport_open(&extra[i], &node, 5);
+        if (rc) { fprintf(stderr, "сеанс %d: %d\n", i + 2, rc); return 1; }
+        transport_live(&extra[i]);
+        int expected = defaults ? (i == 0 ? 2 : 3) : node.xh && node.xh->download ? 2 : 1;
         if (atomic_load(&sockets) != expected) {
             fprintf(stderr, "соединений %d, ожидалось %d\n", atomic_load(&sockets), expected);
             return 1;
@@ -99,9 +101,9 @@ int main(int argc,char **argv) {
     memcpy(request+26,argv[4],length);
     rc=transport_write(t,request,26+length);
     if(rc){fprintf(stderr,"write error %d\n",rc);transport_close(t);free(t);return 1;}
-    if (mux) {
-        request[26] ^= 1;
-        if (transport_write(&second, request, 26 + length)) return 1;
+    for (int i = 0; i < others; i++) {
+        request[26] = argv[4][0] ^ (i + 1);
+        if (transport_write(&extra[i], request, 26 + length)) return 1;
     }
     if(half) {
         for(int tries=0;tries<5000;tries++) {
@@ -119,18 +121,21 @@ int main(int argc,char **argv) {
         memcpy(received+count,buf,n);count+=n;
         struct timespec ts={0,1000000};nanosleep(&ts,NULL);
     }
-    if (mux) {
+    for (int k = 0; k < others; k++) {
         unsigned char other[64];
         size_t used = 0;
         for (int i = 0; i < 5000 && used < length + 2; i++) {
             size_t n;
-            if (transport_read(&second, other + used, sizeof other - used, &n)) return 1;
+            if (transport_read(&extra[k], other + used, sizeof other - used, &n)) return 1;
             used += n;
             struct timespec ts = {0, 1000000};
             nanosleep(&ts, NULL);
         }
-        transport_close(&second);
+        transport_close(&extra[k]);
+        request[26] = argv[4][0] ^ (k + 1);
         if (used != length + 2 || other[0] || other[1] || memcmp(other + 2, request + 26, length)) return 1;
+    }
+    if (mux) {
         struct timespec end;
         clock_gettime(CLOCK_MONOTONIC, &end);
         long ms = (end.tv_sec - begin.tv_sec) * 1000 + (end.tv_nsec - begin.tv_nsec) / 1000000;

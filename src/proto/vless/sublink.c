@@ -477,9 +477,7 @@ static int xh_limits(struct xh_config *x, const char *raw) {
     if (rc != 1 || (x->concurrency.to && x->connections.to)) return -1;
     if (!x->concurrency.to && !x->connections.to && !x->reuse.to &&
         !x->requests.to && !x->seconds.to && !x->keepalive) {
-        x->connections = (struct xh_range){3, 3};
-        x->requests = (struct xh_range){600, 900};
-        x->seconds = (struct xh_range){1800, 3000};
+        *x = *sl_xh_defaults();
     }
     return 0;
 }
@@ -554,14 +552,15 @@ static const struct tr_node *xh_download(const char *raw) {
 static int xh_configure(struct vless_node *n, const struct xh_opts *opts, int nested) {
     struct xh_config x;
     memset(&x, 0, sizeof x);
-    if (xh_limits(&x, opts->mux ? opts->mux : "{}"))
+    if (!opts->mux) x = *sl_xh_defaults();
+    if (opts->mux && xh_limits(&x, opts->mux))
         sl_mark_cut(n, "xhttp: неверные пределы xmux", 1);
     else if (opts->interval && xh_limit(opts->interval, &x.interval, 0))
         sl_mark_cut(n, "xhttp: неверный scMinPostsIntervalMs", 1);
     else if (opts->download && (nested || !(x.download = xh_download(opts->download))))
         n->xh_extra = 1;
     if (n->trunc_what) return -1;
-    if (!x.interval.to) x.interval = (struct xh_range){30, 30};
+    if (!x.interval.to) x.interval = sl_xh_defaults()->interval;
     const char *saved = sl_intern((const char *)&x, sizeof x);
     if (saved == SL_FULL) { sl_mark_cut(n, "нет памяти под настройки xhttp", 1); return -1; }
     n->xh = (const void *)saved;
@@ -1126,6 +1125,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
  * причин у VLESS от этого не меняется. Поля, которых в ссылке не было, к этому моменту уже
  * заполнены умолчаниями: делает это первая строка. */
 int sl_link_usable_pre(struct vless_node *n) {
+    if (!n->xh && !strcmp(n->type, "xhttp")) n->xh = sl_xh_defaults();
     if (n->xh && n->xh->download && !strcmp(n->mode, "stream-one"))
         sl_mark_cut(n, "downloadSettings несовместим с stream-one", 1);
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");

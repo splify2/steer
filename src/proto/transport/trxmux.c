@@ -140,9 +140,13 @@ static struct conn *acquire(struct session *s, int download, int64_t now) {
     struct xh_request_state *x = download ? s->download : &s->x;
     const struct xh_config *cfg = download ? &s->down_cfg : &s->cfg;
     struct conn *best = NULL, *pool = NULL;
-    unsigned count = 0;
+    /* Интервал POST и downloadSettings не входят в шесть полей xmux.
+     * Для своих пределов узла сохраняем прежний выбор по нагрузке. */
+    int defaults = !cfg->keepalive && !memcmp(cfg, sl_xh_defaults(), offsetof(struct xh_config, interval));
+    unsigned count = 0, eligible = 0;
     for (struct conn *c = conns; c; c = c->next) {
-        if (c->download != download || memcmp(&c->cfg, cfg, offsetof(struct xh_config, download)) ||
+        if (c->download != download || c->cfg.keepalive != cfg->keepalive ||
+            memcmp(&c->cfg, cfg, offsetof(struct xh_config, keepalive)) ||
             !xh_same_node(&c->node, &x->node)) continue;
         pool = c;
         if (!reusable(c, now)) continue;
@@ -152,7 +156,10 @@ static struct conn *acquire(struct session *s, int download, int64_t now) {
         if (!c->uses_left) continue;
         count++;
         if (c->users >= c->concurrency || c->streams + c->reserved >= c->peer_max) continue;
-        if (!best || c->users < best->users) best = c;
+        /* Равновероятный выбор Xray за один проход без массива кандидатов. */
+        if (defaults) {
+            if (!pick(s, (struct xh_range){0, eligible++})) best = c;
+        } else if (!best || c->users < best->users) best = c;
     }
     if (!best || count < pool->connections) {
         struct conn *c = calloc(1, sizeof *c);
@@ -168,9 +175,16 @@ static struct conn *acquire(struct session *s, int download, int64_t now) {
         c->concurrency = pool ? pool->concurrency : limit(s, cfg->concurrency);
         c->connections = pool ? pool->connections : pick(s, cfg->connections);
         c->uses_left = limit(s, cfg->reuse);
-        c->requests_left = limit(s, cfg->requests);
+        /* RandBetween в Xray не включает правый конец диапазона.
+         * pick включает оба конца, как и для явно заданных пределов steer. */
+        struct xh_range requests = cfg->requests, seconds = cfg->seconds;
+        if (defaults) {
+            requests.to--;
+            seconds.to--;
+        }
+        c->requests_left = limit(s, requests);
         c->peer_max = UINT32_MAX;
-        uint32_t secs = pick(s, cfg->seconds);
+        uint32_t secs = pick(s, seconds);
         c->expiry = secs ? now + 1000LL * secs : INT64_MAX;
         c->next = conns;
         conns = c;
@@ -715,18 +729,19 @@ static int xm_open(struct transport *t, const struct tr_node *n, int timeout) {
     s->fd = pair[1];
     s->timeout = timeout > 0 && timeout <= INT_MAX / 1000 ? timeout : 10;
     s->deadline = now_ms() + 1000LL * s->timeout;
-    s->cfg = *n->xh;
+    const struct xh_config *cfg = n->xh ? n->xh : sl_xh_defaults();
+    s->cfg = *cfg;
     s->cfg.download = NULL;
     char id[40] = "";
     int rc = xh_prepare(&s->x, n, t->xh.req.mode, id);
     s->x.node.xh = &s->cfg;
-    if (!rc && n->xh->download) {
-        const struct tr_node *d = n->xh->download;
+    if (!rc && cfg->download) {
+        const struct tr_node *d = cfg->download;
         s->download = calloc(1, sizeof *s->download);
         if (!s->download) rc = TR_ESOCK;
         else {
             rc = xh_prepare(s->download, d, t->xh.req.mode, id);
-            if (d->xh) s->down_cfg = *d->xh;
+            s->down_cfg = d->xh ? *d->xh : *sl_xh_defaults();
             s->download->node.xh = &s->down_cfg;
         }
     }
