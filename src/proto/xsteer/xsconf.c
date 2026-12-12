@@ -403,6 +403,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                     decode64(der,sizeof der,&written,val,strlen(val)) || !written || der[0]!=0x30)
                     FAIL("неверный TLSCA");
                 strcpy(c->tls_ca,val);
+                memcpy(c->ca_der,der,written);
+                c->ca_n=written;
             } else if (ieq(key, "Transport")) {
                 if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
                     FAIL("строка %d: Transport требует tcp, quic или auto", line_no);

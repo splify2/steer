@@ -49,10 +49,14 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
     size_t offset=38u+b[37];
     for (int j=0;j<b[37];j++) if (b[38+j]<32 || b[38+j]==127) return -1;
     struct xp_list list;
-    unsigned index=b[36]&63;
+    unsigned index=b[36]&63, sni=0;
     if (b[3]=='3') {
-        if (index || offset==reply.n) return -1;
+        if ((index&15) || offset==reply.n) return -1;
         index=b[offset++];
+        if (b[36]&32) {
+            if (offset==reply.n) return -1;
+            sni=b[offset++];
+        }
     }
     if (b[36]&64) {
         if (reply.n-offset<2) return -1;
@@ -60,6 +64,8 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
         offset+=2;
         if (!ca_n || ca_n>reply.n-offset || ca_n>1536 || b[offset]!=0x30) return -1;
         xs_b64_encode(c->tls_ca,b+offset,ca_n);
+        memcpy(c->ca_der,b+offset,ca_n);
+        c->ca_n=ca_n;
         offset+=ca_n;
     } else if (b[3]=='3' || tn>102) return -1;
     memcpy(c->trust.root,t+70,32);
@@ -90,6 +96,14 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
     pe->allowed_n=1;
     pe->allowed[0]=(struct xs_allowed){0x0a4d0000,0xffffff00,24};
     if (*node->name) pe->allowed[0]=(struct xs_allowed){0x0a4c0000,0xfffe0000,15};
+    if (list.sni_n) {
+        uint8_t hash[32];
+        if (b[3]!='3' || !(b[36]&32) || sni>=list.sni_n ||
+            sc_hash(SC_SHA256,c->ca_der,c->ca_n,hash) || memcmp(hash,list.ca_hash,32)) return -1;
+        strcpy(c->sni,list.sni[sni]);
+        pe->allowed[0]=(struct xs_allowed){list.pool,UINT32_MAX<<(32-list.plen),list.plen};
+        if (b[36]&16) pe->allowed[0]=(struct xs_allowed){0,0,0};
+    } else if (b[3]=='3' && (b[36]&48)) return -1;
     return (b[36]&128) ? 1 : 0;
 }
 int xs_bootstrap(const char *link, const char *path) {

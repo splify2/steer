@@ -7,7 +7,7 @@
 #define XS_CERT_SIZE 128
 #define XS_CHAIN_MAX (3 * (128 + 253))
 #define XS_NODES_MAX 256
-#define XS_DIRECTORY_MAX (332 + XS_NODES_MAX * 136)
+#define XS_DIRECTORY_MAX (332 + 38 + 16 * 128 + XS_NODES_MAX * 136)
 #define XS_TUN 1
 #define XS_LINK 2
 #define XS_DOWN 4

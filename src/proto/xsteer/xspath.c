@@ -160,12 +160,33 @@ void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now) {
 }
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now) {
     static const uint8_t zero[32];
-    if (n < 132 || n > XP_MAX || (memcmp(b,"XSN2",4) && memcmp(b,"XSN3",4)) ||
+    if (n < 132 || n > XP_MAX || (memcmp(b,"XSN2",4) && memcmp(b,"XSN3",4) && memcmp(b,"XSN4",4)) ||
         !memcmp(t->root,zero,32) || sc_ed25519_verify(t->root,b,n-64,b+n-64)) return -1;
     for (size_t j=0; j<t->revoked_n; j++) if (!memcmp(t->root,t->revoked[j],32)) return -1;
     const uint8_t *p=b+20, *end=b+n-64, *zone=NULL;
     unsigned dn=0;
-    if (b[3]=='3') {
+    out->sni_n=0;
+    if (b[3]=='4') {
+        memcpy(out->ca_hash,p,32);
+        out->pool=get32(p+32);
+        out->plen=p[36];
+        out->sni_n=p[37];
+        if (!out->sni_n || out->sni_n>16 || out->plen<8 || out->plen>30) return -1;
+        p+=38;
+        for (unsigned i=0;i<out->sni_n;i++) {
+            if (end-p<2 || !*p || *p>127 || end-p<=1+*p) return -1;
+            unsigned size=*p++;
+            char *name=out->sni[i];
+            memcpy(name,p,size);
+            name[size]=0;
+            uint8_t ip[16];
+            if (strlen(name)!=size || (size>=4 && !strcmp(name+size-4,".xst")) ||
+                (!xs_labels(p,size) && inet_pton(AF_INET6,name,ip)!=1)) return -1;
+            for (unsigned j=0;j<i;j++) if (!strcmp(out->sni[j],name)) return -1;
+            p+=size;
+        }
+    }
+    if (b[3]!='2') {
         dn=*p++;
         if (dn>247 || (size_t)(end-p)<=dn || !xs_labels(p,dn)) return -1;
         zone=p;
@@ -226,6 +247,13 @@ int xs_bind_node(struct xs_conf *c) {
     int rc=-1;
     struct xs_peer *pe=c->peer;
     if (!xp_verify(l,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) {
+        if (l->sni_n) {
+            unsigned j=0;
+            for (;j<l->sni_n;j++) if (!strcmp(l->sni[j],c->sni)) break;
+            uint8_t hash[32];
+            if (j==l->sni_n || !c->ca_n || sc_hash(SC_SHA256,c->ca_der,c->ca_n,hash) ||
+                memcmp(hash,l->ca_hash,32)) { free(l); return -1; }
+        }
         for (unsigned i=0; i<l->count; i++) {
             const struct xp_node *v=l->node+i;
             if (memcmp(v->key,pe->pub,32) || strcmp(v->name,c->trust.expected)) continue;

@@ -125,6 +125,8 @@ struct xs_conf {
     char label[65];
     uint8_t nodes[XS_DIRECTORY_MAX];
     size_t nodes_n;
+    uint8_t ca_der[1536];
+    size_t ca_n;
     char tls_ca[2049];  /* DER в base64 для TLSName = @node */
     struct xs_trust trust;
     char transport[5], service_dir[512];

@@ -16,6 +16,10 @@ struct xp_node {
     uint32_t rate, rtt;
 };
 struct xp_list {
+    unsigned sni_n, plen;
+    uint32_t pool;
+    uint8_t ca_hash[32];
+    char sni[16][128];
     uint64_t start, end;
     struct xp_node node[XP_NODES];
     unsigned count;

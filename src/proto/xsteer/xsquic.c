@@ -206,7 +206,7 @@ int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
     }
     strcpy(pem+n,"\n-----END CERTIFICATE-----\n");
     struct qc_cfg cfg=*q;
-    cfg.sni=q->host;
+    cfg.sni=c->nodes_n>=4 && c->nodes[3]=='4' ? c->sni : q->host;
     cfg.insecure=0;
     cfg.ca_pem=(const uint8_t *)pem;
     cfg.ca_pem_n=strlen(pem);
