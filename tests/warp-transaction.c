@@ -5,11 +5,11 @@
 static int deny, fault, calls, probes, step, holds, info_calls, postlimit, offline;
 static int refreshes, staged_refreshes, withdrawn, fallback_trace;
 static pthread_mutex_t *probe_lock;
-static int locked_ping, opt_errors;
-static void check_opt(int ok, const char *name) {
+static int locked_ping, owner_errors;
+static void check_owner(int ok, const char *name) {
     if (!ok) {
-        fprintf(stderr, "FAIL optimization: %s\n", name);
-        opt_errors++;
+        fprintf(stderr, "FAIL owner: %s\n", name);
+        owner_errors++;
     }
 }
 static int live_traces, live_trace_fail;
@@ -53,6 +53,7 @@ static struct wb_mq_cfg last_cfg;
 uint64_t __wrap_wb_mq_reconfigure(struct wb_mq *m, const struct wb_mq_cfg *cfg) {
     assert(m);
     last_cfg = *cfg;
+    if (cfg->session) cfg->session(cfg->session_arg, 1);
     ms.generation++;
     ms.connected_ms = 123;
     return ++ms.connected_ticket;
@@ -77,8 +78,10 @@ int __wrap_wb_gate(int fd, const struct og_request *q, int *lease) {
         holds = 1;
     }
     if (q->op == OG_RELEASE) {
+        if (!holds && fault == 6) return OG_DENIED;
         assert(holds);
         holds = 0;
+        if (fault == 6) return OG_LOST;
     }
     if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
         assert(holds);
@@ -411,15 +414,15 @@ static void optimization(void) {
     m->opt_full_at = mono_s() + WB_OPT_FULL_S;
     m->opt_base_rtt = 12;
     probe_lock = &w.counters;
-    check_opt(!auto_one(&w, 0, 1), "до срока нет перебора");
+    check_owner(!auto_one(&w, 0, 1), "до срока нет перебора");
     probe_lock = NULL;
-    check_opt(probes == before + 1 && !locked_ping, "дешёвая проба без блокировки счётчиков");
+    check_owner(probes == before + 1 && !locked_ping, "дешёвая проба без блокировки счётчиков");
     verify_offset += WB_OPT_FULL_S;
-    check_opt(opt_needed(&w, m), "шесть часов по BOOTTIME");
+    check_owner(opt_needed(&w, m), "шесть часов по BOOTTIME");
     m->opt_full_at = 1;
     offline = 1;
     assert(!auto_one(&w, 0, 1));
-    check_opt(m->opt_full_at == 1, "отказ WAN до разведки не переносит срок");
+    check_owner(m->opt_full_at == 1, "отказ WAN до разведки не переносит срок");
     offline = 0;
     verify_offset -= WB_OPT_FULL_S;
 }
@@ -442,6 +445,13 @@ static void masque_rotate(void) {
     act(WB_ROTATE);
     assert(!result.error && ms.connected_ticket && last_cfg.priv[0] != 0 && last_cfg.mark == 123 &&
            !strcmp(last_cfg.v4, "10.0.0.8") && !strcmp(last_cfg.ep, m->ip));
+    struct wb_slot intent;
+    assert(!wb_slot_start(&intent, dir, m->stem, job.t.id, rev) && !wb_slot_stage(&intent) &&
+           !wb_slot_decide(&intent, WB_SWITCHING));
+    m->strict = m->recovery = 1;
+    recovery_run(&w, m, 1);
+    assert(!m->recovery && !holds);
+    check_owner(m->geo.enabled && m->geo.verdict == -1, "после replay CONNECT допускает новую строгую проверку");
     puts("PASS MASQUE owner rotates registration, assigned address and P-256 together; verified ticket/traffic");
 }
 static void choose(void) {
@@ -704,8 +714,8 @@ static void live_country(void) {
     while (fgets(line, sizeof line, log))
         reasons += strstr(line, "не проходит фильтр стран") != NULL;
     fclose(log);
-    check_opt(reasons == 5, "причина каждого геоподбора в журнале");
-    check_opt(m->opt_base_rtt <= 0, "новая точка не наследует задержку старой");
+    check_owner(reasons == 5, "причина каждого геоподбора в журнале");
+    check_owner(m->opt_base_rtt <= 0, "новая точка не наследует задержку старой");
     live_colo = "HEL";
     live_trace_fail = 1;
     assert(member_alive(m) == 1 && !m->observed_at && m->verdict == -1);
@@ -879,7 +889,15 @@ int main(int argc, char **argv) {
     country_repair();
     live_country();
     masque_rotate();
-    assert(!opt_errors);
+    struct wb_slot pending;
+    assert(!wb_slot_start(&pending, dir, members->stem, job.t.id, rev) && !wb_slot_stage(&pending) &&
+           !wb_slot_decide(&pending, WB_SWITCHING));
+    members->recovery = 1;
+    fault = 6;
+    recovery_one(&w, members);
+    assert(!holds && wb_slot_read(&pending, dir, members->stem) == 1);
+    check_owner(!members->recovery && !members->ok, "утрата ответа RELEASE после удаления intent");
+    assert(!owner_errors);
     puts("PASS owner transaction: slot bind, netlink/geo rollback, interrupted switch/replay, pin/unpin/restart, WAN "
          "gate and partial rotate all");
 }

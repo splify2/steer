@@ -232,7 +232,9 @@ static void geo_session(void *arg, int enabled) {
     if (!m->strict) return;
     pthread_mutex_lock(&m->geo.mu);
     ++m->geo.epoch;
-    m->geo.enabled = enabled && !m->recovery;
+    /* CONNECT может завершиться до снятия recovery. Сохраняем состояние сессии,
+     * а допуск к проверке и публикации контролирует сам монитор. */
+    m->geo.enabled = enabled;
     m->geo.verdict = -1;
     m->geo.sampled = 0;
     evline_emit("member", "out", EVLINE_STR, m->name, "ok", EVLINE_INT, 0L, (const char *)NULL);
@@ -244,7 +246,7 @@ static void *geo_monitor(void *arg) {
     for (; !g_stop;) {
         pthread_mutex_lock(&m->geo.mu);
         unsigned epoch = m->geo.epoch;
-        int enabled = m->geo.enabled;
+        int enabled = m->geo.enabled && !m->recovery;
         pthread_mutex_unlock(&m->geo.mu);
         if (!enabled) {
             nap(1);
@@ -1504,7 +1506,8 @@ static const char *phase(struct og_request *q, unsigned op, int *lease) {
         const char *cancel = cancel_reason();
         if (op != OG_RELEASE && cancel) return cancel;
         rc = wb_gate(3, q, lease);
-        if (rc != OG_BUSY)
+        /* RELEASE привязан к заданию и поколению, повтор не снимет чужую блокировку. */
+        if (rc != OG_BUSY && !(op == OG_RELEASE && (rc == OG_IO || rc == OG_LOST)))
             break;
         usleep(20000);
     } while (!g_stop && mono_s() < end);
@@ -2257,14 +2260,15 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
         }
         m->last_probe = time(NULL);
     }
-    if (!phase(&q, OG_RELEASE, &lease))
-        close(lease);
-    else
-        m->recovery = 1;
-    if (!m->recovery)
+    int released = !phase(&q, OG_RELEASE, &lease);
+    if (released) close(lease);
+    /* После retire на диске нет задания для повторного восстановления.
+     * При потере подтверждения живость установит следующая проверка. */
+    if (!m->recovery) {
         m->recovery_ready = m->recovery_refreshes = m->owner_rollback = 0;
-    else if (owner_stop && *owner_stop) m->owner_rollback = 1;
-    m->ok = !m->recovery && !replay_only;
+        opt_reset(w, m);
+    } else if (owner_stop && *owner_stop) m->owner_rollback = 1;
+    m->ok = !m->recovery && released && !replay_only;
     port_health(w, m, m->ok);
     if (m->ok) {
         m->repair_missed = 0;
@@ -2283,7 +2287,7 @@ static void recovery_run(struct wb *w, struct member *m, int replay_only) {
     }
     m->said = 2;
     member_say(m, m->ok);
-    if (m->strict && (!replay_only || m->awg || m->recovery))
+    if (m->strict && (m->awg || m->recovery))
         geo_session(m, m->ok);
 out:
     explicit_bzero(&c, sizeof c);
