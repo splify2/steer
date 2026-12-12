@@ -275,6 +275,10 @@ func TestNotRunning(t *testing.T) {
 	}
 }
 
+type fakeEngine struct{ bytes.Buffer }
+
+func (*fakeEngine) SetDeadline(time.Time) error { return nil }
+
 // Exercise the same panel command round trip without network syscalls. The
 // lifecycle test also runs these assertions through the real Unix sockets.
 func TestPanelRoundTrip(t *testing.T) {
@@ -310,8 +314,11 @@ func TestPanelRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var engine bytes.Buffer
-		v := p.handle(strings.NewReader(op), &engine, bufio.NewReader(strings.NewReader(reply)), cfg)
+		var engine fakeEngine
+		v, err := p.handle(strings.NewReader(op), &engine, bufio.NewReader(strings.NewReader(reply)), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		b, err := json.Marshal(v)
 		if err != nil || engine.String() != op {
 			t.Fatalf("request=%q response=%s err=%v", engine.String(), b, err)
@@ -340,9 +347,8 @@ func TestPresetInfo(t *testing.T) {
 			`,"youtube":` + score + `,"quic":null,"running":false,"phase":"idle"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var engine bytes.Buffer
 			line := "0 0 0 0 " + tc.presets + "\n"
-			v, ok := p.handle(strings.NewReader("I"), &engine, bufio.NewReader(strings.NewReader(line)), cfg).(info)
+			v, ok := p.reply('I', line, cfg).(info)
 			if !ok || v.Presets == nil {
 				t.Fatal("нет результата подбора")
 			}

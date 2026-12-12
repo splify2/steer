@@ -295,10 +295,17 @@ func run(c config, acct string) error {
 	if e != nil {
 		return e
 	}
-	control := os.NewFile(uintptr(pair[0]), "panel-control")
-	defer control.Close()
+	parent := os.NewFile(uintptr(pair[0]), "panel-control")
 	child := os.NewFile(uintptr(pair[1]), "engine-control")
 	defer child.Close()
+	// У обычного блокирующего os.NewFile нет сроков ввода-вывода. FileConn
+	// подключает нашу сторону к сетевому опросу Go, fd 3 движка остаётся блокирующим.
+	control, e := net.FileConn(parent)
+	parent.Close()
+	if e != nil {
+		return e
+	}
+	defer control.Close()
 	cmd.ExtraFiles = []*os.File{child}
 	var ui panel
 	// Linux ties Pdeathsig to the creating thread; keep that thread until Wait.
@@ -313,7 +320,15 @@ func run(c config, acct string) error {
 		return e
 	}
 	child.Close() // only the engine owns its end, so exit wakes any pending read
-	go ui.serve(listener, control, c)
+	go func() {
+		if err := ui.serve(listener, control, c); err != nil {
+			// У fd 3 нет переподключения. После ответа панели закрываем канал и
+			// завершаем зависший процесс. Новый socketpair создаст следующий запуск
+			// помощника супервизором steerd, старый ответ в него уже не попадёт.
+			control.Close()
+			_ = cmd.Process.Kill()
+		}
+	}()
 	defer os.Remove(base + ".status.json")
 	lines := make(chan string, 8)
 	go func() {
