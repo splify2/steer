@@ -17,7 +17,7 @@ static struct qc_ops cb;
 static struct qc_cfg opened;
 static void *user;
 static uint64_t clock_ms, drops, received;
-static unsigned closures;
+static unsigned closures, ready;
 static int probe_fin, advance;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
@@ -27,7 +27,7 @@ static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 /* Ноль у стека означает переход на системные часы, даже в первую миллисекунду. */
 uint64_t stack_now_ns(void) { return clock_ms * 1000000 + 1; }
 int stack_loop_watch(int fd) { (void)fd; return 0; }
-void stack_sess_ready(void *s, int r) { (void)s; (void)r; }
+void stack_sess_ready(void *s, int r) { (void)s; (void)r; ready++; }
 void stack_sess_rx(void *s) { (void)s; }
 void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
@@ -176,6 +176,31 @@ static void test_options(void) {
     hy2c_loop_stop();
 }
 
+static void test_fast_open(void) {
+    const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
+    worker_start();
+    cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    for (int i = 0; i < 4; i++) {
+        struct hy2_flow f = { .dst = {127,0,0,1}, .dport = 80 };
+        ready = 0;
+        node.fast_open = i != 0;
+        hy2c_connect(&f, 3);
+        check("готовность до ответа только с fastOpen", i != 0, ready);
+        check("отправка до ответа", i ? SEND_OK : SEND_FATAL, hy2c_send(&f, ok, 1));
+        if (i == 1) check("FIN до ответа", SEND_OK, hy2c_shutdown_write(&f));
+        if (i == 2) cb.on_stream_data(user, f.sid, (const uint8_t *)"\1\0\0", 3, 1);
+        if (i == 3) { clock_ms += 3100; hy2c_loop_poll(0); }
+        cb.on_stream_data(user, f.sid, (const uint8_t *)"\0", 1, 0);
+        cb.on_stream_data(user, f.sid, (const uint8_t *)"\0\0abc", 5, 1);
+        check("один исход открытия", 1, ready);
+        check("отказ или таймаут после ранней отправки обрывает поток", i >= 2, hy2c_aborted(&f));
+        check("в очередь идёт только принятая нагрузка", i < 2 ? 3 : 0, f.pend_n);
+        hy2c_close(&f);
+    }
+    node.fast_open = 0;
+    hy2c_loop_stop();
+}
+
 static void test_brutal(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -249,6 +274,7 @@ int main(void) {
     hy2c_init(&node);
     test_auth();
     test_options();
+    test_fast_open();
     test_brutal();
     return unit_done("hy2connmatch");
 }

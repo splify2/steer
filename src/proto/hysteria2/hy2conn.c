@@ -808,13 +808,29 @@ static void flow_release(struct hy2_flow *f, int reset) {
     status_flows(h, -1);
 }
 
+/* Поток оборван (очередь вышла за окно, отправка не удалась): стек увидит ошибку чтения и ответит
+ * клиенту RST. */
+static void flow_kill(struct hy2_flow *f, int reset) {
+    struct hq *h = f->q;
+    if (reset && h->qc && !f->gone && !f->sclosed && !f->udp) (void)qc_stream_reset(h->qc, f->sid, 0);
+    if (f->opening) { f->opening = 0; h->nopen--; }
+    f->sclosed = 1;
+    f->aborted = 1;
+    f->rx_fin = 1;
+    act_del(h, f);
+    stack_sess_rx(f);
+}
+
 /* Открытие не удалось: освободить поток и сказать стеку и слежке за узлом. Исход «сервер отказал в этом
  * адресе» узел не порочит — он ответил. */
 static void flow_fail(struct hy2_flow *f, int rc, const char *msg, int reset) {
     struct hq *h = f->q;
     if (msg) set_err(h, "%s", msg);
-    flow_release(f, reset);
     hy2_watch_seen(rc == HY2E_DENIED || rc == HY2E_NOUDP ? 0 : rc);
+    /* После ранней готовности сессией уже владеет стек. Отказ узла
+     * сообщаем ему через чтение, повторно открывать сессию нельзя. */
+    if (f->fast_open) { flow_kill(f, reset); return; }
+    flow_release(f, reset);
     stack_sess_ready(f, rc);
 }
 
@@ -823,19 +839,7 @@ static void flow_ready(struct hy2_flow *f) {
     f->state = FL_OPEN;
     if (f->opening) { f->opening = 0; h->nopen--; }
     hy2_watch_seen(0);
-    stack_sess_ready(f, 0);
-}
-
-/* Поток оборван (очередь вышла за окно, отправка не удалась): стек увидит ошибку чтения и ответит
- * клиенту RST. */
-static void flow_kill(struct hy2_flow *f, int reset) {
-    struct hq *h = f->q;
-    if (reset && h->qc && !f->gone && !f->sclosed && !f->udp) (void)qc_stream_reset(h->qc, f->sid, 0);
-    f->sclosed = 1;
-    f->aborted = 1;
-    f->rx_fin = 1;
-    act_del(h, f);
-    stack_sess_rx(f);
+    if (!f->fast_open) stack_sess_ready(f, 0);
 }
 
 /* Байты от сервера — в очередь клиента. */
@@ -941,7 +945,7 @@ int hy2c_send(struct hy2_flow *f, const unsigned char *d, size_t n) {
     /* A server-first connection gets a zero-byte dialer kick before the local
      * FIN. Its request was already opened: this doesn't send anything. */
     if (!n && h && f->tx_stopped && !f->aborted && !f->gone) return SEND_OK;
-    if (!h || !h->qc || h->dead || f->gone || f->sclosed || f->state != FL_OPEN) return SEND_FATAL;
+    if (!h || !h->qc || h->dead || f->gone || f->sclosed || (f->state != FL_OPEN && !f->fast_open)) return SEND_FATAL;
     if (f->udp) return udp_send(f, d, n);
     if (f->tx_fin_requested) return SEND_FATAL;
     if (!n) return SEND_OK;         /* запрос потока ушёл при открытии: серверу, говорящему первым, нечего добавить */
@@ -1035,7 +1039,7 @@ int hy2c_shutdown_write(struct hy2_flow *f) {
     if(f->udp) return SEND_UNSUPPORTED;
     if(h && f->tx_stopped && !f->aborted && !f->gone) return SEND_OK;
     if(f->tx_fin_queued) return SEND_OK;
-    if(!h||!h->qc||h->dead||f->gone||f->sclosed||f->state!=FL_OPEN) return SEND_FATAL;
+    if(!h||!h->qc||h->dead||f->gone||f->sclosed||(f->state!=FL_OPEN && !f->fast_open)) return SEND_FATAL;
     f->tx_fin_requested=1;
     flow_up_flush(f);
     if(f->aborted||f->gone) return SEND_FATAL;
@@ -1089,6 +1093,11 @@ static void start_flow(struct hy2_flow *f) {
     size_t l = hy2_tcp_request(b, sizeof b, host, f->dport, pad % 64);
     if (!l || qc_stream_send(h->qc, sid, b, l, 0) != (ssize_t)l)
         flow_fail(f, HY2E_BUSY, "запрос не ушёл", 1);
+    else if (g_node->fast_open) {
+        /* Срок ответа и разбор заголовка остаются в силе. */
+        f->fast_open = 1;
+        stack_sess_ready(f, 0);
+    }
 }
 
 int hy2c_connect(struct hy2_flow *f, int timeout_s) {
@@ -1213,7 +1222,7 @@ static void on_stream_data(void *u, int64_t sid, const uint8_t *d, size_t n, int
         return;
     }
     struct hy2_flow *f = flow_by_sid(h, sid);
-    if (!f) { qc_stream_consumed(h->qc, sid, n); return; }
+    if (!f || f->aborted) { qc_stream_consumed(h->qc, sid, n); return; }
     if (f->state == FL_RESP) {
         if (!f->hbuf) f->hbuf = calloc(1,sizeof(struct hy2_tcp_response_stream));
         if (!f->hbuf) { qc_stream_consumed(h->qc, sid, n); flow_fail(f, HY2E_BUSY, NULL, 1); return; }
@@ -1290,7 +1299,7 @@ static void on_stream_close(void *u, int64_t sid, uint64_t err) {
     }
     unsigned terminal=qc_stream_terminal_flags(h->qc,sid);
     struct hy2_flow *f = flow_by_sid(h, sid);
-    if (!f) return;
+    if (!f || f->aborted) return;
     /* A completed download may end with STOP_SENDING(0) on our *send*
      * half. Snapshot before act_del: a live upload remains active until its
      * accepted application bytes have been acknowledged. Never turn a failed

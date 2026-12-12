@@ -29,6 +29,7 @@ struct hy2_flow {
     struct hq *q;
     uint8_t state;              /* FL_* (hy2conn.c) */
     uint8_t udp;
+    uint8_t fast_open;          /* готовность уже передана стеку до ответа узла */
     uint8_t opening;            /* открытие не закончено: считается в hq.nopen и ждёт срока */
     uint8_t rx_fin;             /* сервер закончил передачу: после очереди — конец потока */
     uint8_t tx_fin_requested;   /* no further application bytes accepted */
