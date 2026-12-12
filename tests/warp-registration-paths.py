@@ -175,4 +175,26 @@ with tempfile.TemporaryDirectory() as tmp:
     lines, _ = run(d, 2, SLOT='cf.2')
     assert lines[-1] == 'ok' and len(posts(lines)) == 1, lines
 
+# Определённый ответ PATCH допускает повтор смены транспорта с тем же ключом.
+errors = []
+for initial, new in [('0', '1'), ('1', '0')]:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, MQ=initial)[0][-1] == 'ok'
+        before = (d/'one').read_bytes()
+        for up in (121, 122):
+            lines, _ = run(d, up, MQ=new, SCRIPT='503')
+            if len(lines) != 2 or ' enroll ' not in lines[0]:
+                errors.append((initial, up, lines))
+            assert (d/'one').read_bytes() == before and not posts(lines)
+        lines, _ = run(d, 123, MQ=new)
+        if ' enroll ' not in lines[0] or lines[1:] != [f'proof direct {api} keygen=0', 'ok']:
+            errors.append((initial, lines))
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, MQ=initial)[0][-1] == 'ok'
+        assert run(d, 121, MQ=new, SCRIPT='0')[0][-1].startswith('register_outcome_unknown')
+        assert run(d, 122, MQ=new)[0] == ['register_outcome_unknown']
+assert not errors, errors
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

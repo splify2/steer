@@ -803,15 +803,16 @@ next:
         r->verified[0] = 0;
         strcpy(r->step, "enrolling");
         if (wb_reg_save(pending, r)) goto io_error;
+        x.status = 0;
         if (masque ? enroll_masque(&x, r, why, wn) : enroll_wireguard(&x, r, why, wn)) {
-            if (!strcmp(why, "rate_limited") || !strcmp(why, "registration_failed") || !strcmp(why, WB_CANCEL_OWNER)) {
-                r->step[0] = 0;
-                if (wb_reg_save(pending, r)) goto io_error;
-            }
-            int definite = !strcmp(why, "registration_failed") ||
-                           (!strcmp(why, "enrollment_failed") && x.status >= 300 && x.status != 429);
-            if (!plan || (!create_new && !staged) || !definite) goto end;
-            goto reject;
+            /* Не повторяем PATCH после потери ответа или неполного успеха.
+             * При явном отказе можно продолжить смену тем же ключом. */
+            if (!strcmp(why, "register_outcome_unknown") || x.status / 100 == 2) goto end;
+            if (plan && create_new && (!strcmp(why, "registration_failed") ||
+                                       (x.status >= 300 && x.status != 429))) goto reject;
+            r->step[0] = 0;
+            if (wb_reg_save(pending, r)) goto io_error;
+            goto end;
         }
         r->step[0] = 0;
     }
