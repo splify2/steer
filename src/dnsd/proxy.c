@@ -524,6 +524,8 @@ static void pending_keep_question(struct pending *p, const uint8_t *buf, size_t 
     p->cd = buf[3] & 0x10;
     const uint8_t *opt = dns_query_opt(buf, n, qend);
     p->edns = opt != NULL;
+    p->udp_max = opt ? (uint16_t)((opt[3] << 8) | opt[4]) : 512;
+    if (p->udp_max < 512) p->udp_max = 512;
     p->dnssec_ok = opt ? opt[7] & 0x80 : 0;
     if (qend <= 12 || qend > n || qend - 12 > DNSD_QKEEP) return;
     memcpy(p->q, buf + 12, qend - 12);
@@ -1019,7 +1021,9 @@ static int dns_query(uint8_t *buf, ssize_t n, struct sockaddr_storage from, sock
      * отказа — прежний путь сразу; ответ из кэша годится и тогда. */
     int oth = hit == -1 && g_dup_other && !name_local(qname);
     if (oth) cup = g_dup_other;
-    int cacheable = (hit >= 0 || oth) && dcache_on();
+    /* Номер 0 в origdst обозначает сразу несколько серверов разных сетей. */
+    int cacheable = (hit >= 0 || oth) && dcache_on() && (cup || !g_origdst) &&
+                    dcache_query(buf, (size_t)n, qend);
     if (cacheable) {
         uint8_t cbuf[MAX_PKT];
         size_t cn = dcache_get(cup, buf, (size_t)n, cbuf, sizeof(cbuf), (long)mono_sec());
@@ -1246,6 +1250,14 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
     if (p->qlen) memcpy(buf + 12, p->q, p->qlen);
     pending_drop(p);
     int quiet = p->quiet;
+    /* Кэш и потоковый апстрим могут дать ответ больше предела клиента UDP.
+     * Попросить переспросить по TCP, не отправляя обломок секции записей. */
+    if (!quiet && !g_tcp_cur && p->qlen && n > p->udp_max) {
+        buf[2] |= 0x02;
+        memset(buf + 6, 0, 6);
+        reply_client(buf, 12 + p->qlen, &p->client, p->client_len, &p->local, p->have_local);
+        return 1;
+    }
 
     /* Несовпавший домен (подавляющее большинство трафика): решение уже принято
      * на приёме запроса, имя вопроса в ответе — те же байты, а правила с тех

@@ -30,7 +30,7 @@ class Pending(unittest.TestCase):
         s.bind((LOCAL, 0))
         return s
 
-    def start(self, *args):
+    def start(self, *args, legacy=False):
         self.old = self.udp()
         self.up = self.udp()
         with self.udp() as port:
@@ -53,7 +53,7 @@ dns:
   upstreams:
     fast: {{ url: "udp://127.0.0.1:{self.up.getsockname()[1]}" }}
 rules:
-  - {{ name: chosen, to: [names], out: direct, resolve: realip, dns: fast }}
+  - {{ name: chosen, to: [names], out: direct, resolve: realip{"" if legacy else ", dns: fast"} }}
 """)
         self.log = Path(tmp.name, "log")
         with self.log.open("w") as log:
@@ -171,6 +171,41 @@ rules:
         sent, peer = self.up.recvfrom(4096)
         self.up.sendto(reply(sent, 3), peer)
         self.assertEqual(self.client.recv(4096), reply(q, 3))
+
+    def test_cache_scope(self):
+        self.start()
+        for kind, flags, opt in (("do", 0x100, OPT), ("cd", 0x110, b""), ("rd", 0, b""),
+                                 ("ecs", 0x100, OPT[:7] + bytes(2) + struct.pack("!HHHHBB", 8, 8, 4, 1, 0, 0))):
+            with self.subTest(kind=kind):
+                name = kind + ".ruled.test"
+                self.client.send(query(41, name, flags, opt))
+                sent, peer = self.up.recvfrom(4096)
+                self.up.sendto(query(int.from_bytes(sent[:2], "big"), name, 0x8183), peer)
+                self.assertEqual(self.client.recv(4096)[3] & 15, 3)
+                original = query(42, name)
+                self.client.send(original)
+                sent, peer = self.up.recvfrom(4096)
+                self.up.sendto(reply(sent), peer)
+                self.assertEqual(self.client.recv(4096), reply(original))
+
+    def test_orig_cache(self):
+        self.start("--upstream-origdst", legacy=True)
+        for i in (1, 2):
+            q = query(i, "legacy.ruled.test")
+            self.client.send(q)
+            sent, peer = self.old.recvfrom(4096)
+            self.old.sendto(reply(sent), peer)
+            self.assertEqual(self.client.recv(4096), reply(q))
+
+    def test_payload(self):
+        self.start()
+        q = query(44, "large.ruled.test")
+        self.client.send(q)
+        sent, peer = self.up.recvfrom(4096)
+        answer = reply(sent)[:6] + struct.pack("!H", 32) + sent[8:]
+        answer += struct.pack("!HHHIHI", 0xc00c, 1, 1, 120, 4, 0xc0000201) * 32
+        self.up.sendto(answer, peer)
+        self.assertEqual(self.client.recv(4096), query(44, "large.ruled.test", 0x8380))
 
     def test_report(self):
         self.start()

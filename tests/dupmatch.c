@@ -348,6 +348,33 @@ int main(void) {
     dcache_put(1, a, an, 4000);
     qn = mk_query(q, "z.TEST");
     check("имя без учёта регистра", 1, dcache_get(1, q, qn, out, sizeof(out), 4001) > 0);
+    q[3] = 0x10;
+    check("CD: без общего кэша", 0, dcache_get(1, q, qn, out, sizeof(out), 4001));
+    q[3] = 0;
+    q[2] = 0;
+    check("RD=0: без рекурсивного ответа из кэша", 0, dcache_get(1, q, qn, out, sizeof(out), 4001));
+    q[2] = 1;
+    q[11] = 1;
+    static const uint8_t opt[] = {0,0,41,4,208,0,0,128,0,0,0};
+    memcpy(q + qn, opt, sizeof(opt));
+    check("DO: обычный ответ из кэша не годится", 0,
+          dcache_get(1, q, qn + sizeof(opt), out, sizeof(out), 4001));
+    a[11] = 1;
+    memcpy(a + an, opt, sizeof(opt));
+    a[an + 5] = 1;
+    check("расширенный код ошибки EDNS не кэшируется", 0, dcache_put(1, a, an + sizeof(opt), 4001));
+    a[an + 5] = 0; a[an + 7] = 0; a[an + 10] = 4;
+    memcpy(a + an + 11, "\0\014\0\0", 4);
+    check("чужие опции EDNS в кэш не попадают", 0, dcache_put(1, a, an + 15, 4001));
+    struct dcache_cfg one = { 1, 0, 60, 30 };
+    dcache_config(&one);
+    an = mk_answer(a, "one.test", 60, 0, 1);
+    dcache_put(1, a, an, 4001);
+    an = mk_answer(a, "two.test", 60, 0, 1);
+    dcache_put(1, a, an, 4001);
+    qn = mk_query(q, "one.test");
+    check("cache: 1 — вторая запись вытесняет первую", 0, dcache_get(1, q, qn, out, sizeof(out), 4002));
+    dcache_config(&cc);
     for (int i = 0; i < 40; i++) {
         char nm[32]; snprintf(nm, sizeof(nm), "e%d.test", i);
         an = mk_answer(a, nm, 60, 0, 1);

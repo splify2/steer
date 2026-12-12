@@ -153,6 +153,7 @@ extern const char *g_dup_ca_file;
 void dcache_config(const struct dcache_cfg *c);        /* задать и сбросить */
 void dcache_flush(void);
 int dcache_on(void);
+int dcache_query(const uint8_t *q, size_t n, size_t end);
 /* Положить ответ апстрима up (номер настройки плюс один; 0 — прежний путь наверх). 1 — положен. */
 int dcache_put(unsigned up, const uint8_t *ans, size_t n, long now_s);
 /* Ответ на вопрос q из кэша: в out (cap), с номером вопроса и вопросом как у q, со сроками,

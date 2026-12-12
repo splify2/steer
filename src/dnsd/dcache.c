@@ -22,8 +22,8 @@
  * серверов (например, у разных стран) — два разных ответа.
  *
  * ПАМЯТЬ. Записей не больше dns.cache. Таблица — корзины по четыре места; при переполнении
- * корзины вытесняется запись с ближайшим концом срока. Каждая запись — два malloc (заголовок с
- * именем и сам ответ), ответ до DC_MAXWIRE (4096) байт — всё, что проходит датаграммным путём; больше не кладётся.
+ * корзины вытесняется запись с ближайшим концом срока. Каждая запись — один malloc (заголовок,
+ * имя и сам ответ), ответ до DC_MAXWIRE (4096) байт — всё, что проходит датаграммным путём; больше не кладётся.
  * Не потоко-безопасен: цикл резолвера однопоточный. */
 
 #include "dnsd_int.h"
@@ -37,9 +37,10 @@
 
 struct dent {
     uint32_t h;
-    uint16_t up, qtype, qclass;
+    unsigned up;
+    uint16_t qtype, qclass;
     uint16_t len;
-    uint8_t nlen;
+    uint8_t nlen, edns;
     long exp, stored;
     uint8_t *data;
     char name[];
@@ -54,14 +55,12 @@ static size_t g_n;
 int dcache_on(void) { return g_tab != NULL; }
 
 static void ent_free(struct dent *e) {
-    if (!e) return;
-    free(e->data);
     free(e);
 }
 
 void dcache_flush(void) {
     if (!g_tab) return;
-    for (size_t i = 0; i < g_nb * DC_WAYS; i++) { ent_free(g_tab[i]); g_tab[i] = NULL; }
+    for (size_t i = 0; i < (size_t)g_cfg.entries; i++) { ent_free(g_tab[i]); g_tab[i] = NULL; }
     g_n = 0;
 }
 
@@ -73,7 +72,7 @@ void dcache_config(const struct dcache_cfg *c) {
     g_cfg = *c;
     if (c->entries <= 0) return;
     g_nb = ((size_t)c->entries + DC_WAYS - 1) / DC_WAYS;
-    g_tab = calloc(g_nb * DC_WAYS, sizeof(*g_tab));
+    g_tab = calloc((size_t)c->entries, sizeof(*g_tab));
     if (!g_tab) g_nb = 0;
 }
 
@@ -114,6 +113,23 @@ static long skip_name(const uint8_t *p, size_t n, size_t off) {
     }
 }
 
+/* Для последней неполной корзины тоже действует точный предел dns.cache. */
+static size_t ways(size_t base) {
+    size_t left = (size_t)g_cfg.entries - base;
+    return left < DC_WAYS ? left : DC_WAYS;
+}
+
+/* Ключ общего кэша не содержит флагов DNSSEC и опций клиента (ECS, COOKIE).
+ * Такие вопросы нельзя ни обслуживать из общего кэша, ни наполнять ими его,
+ * даже если в ответе сервера вообще нет OPT. Пустой EDNS0 допустим. */
+int dcache_query(const uint8_t *q, size_t n, size_t end) {
+    if (end < 17 || end > n || q[2] != 1 || q[3] || q[4] || q[5] != 1 ||
+        q[6] || q[7] || q[8] || q[9]) return 0;
+    if (!q[10] && !q[11]) return n == end;
+    const uint8_t *o = dns_query_opt(q, n, end);
+    return o && !o[7] && !o[8] && n - end == 11;
+}
+
 static uint32_t key_hash(unsigned up, const char *name, size_t nl, unsigned qt, unsigned qc) {
     uint32_t h = 2166136261u ^ up;
     for (size_t i = 0; i < nl; i++) h = (h ^ (uint8_t)name[i]) * 16777619u;
@@ -123,7 +139,7 @@ static uint32_t key_hash(unsigned up, const char *name, size_t nl, unsigned qt, 
 
 /* Обход записей ответа. Для каждой (кроме OPT) зовёт fn(ttl_ptr, section, ctx). */
 typedef void (*rr_fn)(uint8_t *ttl, int section, void *ctx);
-static int rr_walk(uint8_t *p, size_t n, rr_fn fn, void *ctx) {
+static int rr_walk(uint8_t *p, size_t n, rr_fn fn, void *ctx, uint8_t *edns) {
     if (n < 12) return -1;
     unsigned qd = (p[4] << 8) | p[5];
     unsigned cnt[3] = { (unsigned)((p[6] << 8) | p[7]), (unsigned)((p[8] << 8) | p[9]),
@@ -141,10 +157,19 @@ static int rr_walk(uint8_t *p, size_t n, rr_fn fn, void *ctx) {
             unsigned type = (p[o] << 8) | p[o + 1];
             unsigned rdl = (p[o + 8] << 8) | p[o + 9];
             if ((size_t)o + 10 + rdl > n) return -1;
-            if (type != 41) fn(p + o + 4, s, ctx);
+            if (type == 41) {
+                if (s != 2 || p[off] || rdl || p[o+4] || p[o+5] || p[o+6] || p[o+7]) return -1;
+                if (edns) {
+                    if (*edns) return -1;
+                    *edns = 1;
+                }
+            } else {
+                if (type == 250) return -1; /* TSIG привязан к конкретному обмену */
+                fn(p + o + 4, s, ctx);
+            }
             off = (size_t)o + 10 + rdl;
         }
-    return 0;
+    return off == n ? 0 : -1;
 }
 
 static uint32_t get32(const uint8_t *p) {
@@ -187,7 +212,7 @@ static void age_ttl(uint8_t *ttl, int section, void *ctx) {
 
 int dcache_put(unsigned up, const uint8_t *ans, size_t n, long now_s) {
     if (!g_tab || n < 12 || n > DC_MAXWIRE) return 0;
-    if (!(ans[2] & 0x80) || (ans[2] & 0x02)) return 0;             /* не ответ или усечён */
+    if ((ans[2] & 0xfb) != 0x81 || (ans[3] & 0x10)) return 0;             /* не ответ или усечён */
     unsigned rcode = ans[3] & 0x0F;
     if (rcode != 0 && rcode != 3) return 0;                        /* SERVFAIL и прочее не кэшируем */
     if (((ans[4] << 8) | ans[5]) != 1) return 0;
@@ -213,7 +238,7 @@ int dcache_put(unsigned up, const uint8_t *ans, size_t n, long now_s) {
         ttl = (uint32_t)g_cfg.ttl_neg;
     } else {
         struct scan sc = { 0, 0 };
-        if (rr_walk(tmp, n, scan_min, &sc) != 0 || !sc.any) return 0;
+        if (rr_walk(tmp, n, scan_min, &sc, NULL) != 0 || !sc.any) return 0;
         ttl = sc.min;
         if (ttl < (uint32_t)g_cfg.ttl_min) ttl = (uint32_t)g_cfg.ttl_min;
         if (ttl > (uint32_t)g_cfg.ttl_max) ttl = (uint32_t)g_cfg.ttl_max;
@@ -221,33 +246,35 @@ int dcache_put(unsigned up, const uint8_t *ans, size_t n, long now_s) {
     if (!ttl) return 0;
     struct clampctx cc = { (uint32_t)g_cfg.ttl_min, (uint32_t)g_cfg.ttl_max, neg ? ttl : 0 };
     if (neg) cc.lo = 0;
-    if (rr_walk(tmp, n, clamp_ttl, &cc) != 0) return 0;
+    uint8_t edns = 0;
+    if (rr_walk(tmp, n, clamp_ttl, &cc, &edns) != 0) return 0;
 
     uint32_t h = key_hash(up, name, nl, qt, qc);
-    struct dent **b = &g_tab[(h % g_nb) * DC_WAYS];
+    size_t base = (h % g_nb) * DC_WAYS, count = ways(base);
+    struct dent **b = g_tab + base;
+    struct dent *e = malloc(sizeof(*e) + nl + 1 + n);
+    if (!e) return 0;
     struct dent **slot = NULL;
-    for (int i = 0; i < DC_WAYS; i++) {
+    for (size_t i = 0; i < count; i++) {
         if (b[i] && b[i]->h == h && b[i]->up == up && b[i]->qtype == qt && b[i]->qclass == qc &&
             b[i]->nlen == nl && !memcmp(b[i]->name, name, nl)) { slot = &b[i]; break; }
     }
     if (!slot)
-        for (int i = 0; i < DC_WAYS; i++)
+        for (size_t i = 0; i < count; i++)
             if (!b[i] || b[i]->exp <= now_s) { slot = &b[i]; break; }
     if (!slot) {
         slot = &b[0];
-        for (int i = 1; i < DC_WAYS; i++) if (b[i]->exp < (*slot)->exp) slot = &b[i];
+        for (size_t i = 1; i < count; i++) if (b[i]->exp < (*slot)->exp) slot = &b[i];
         g_evict++;
     }
     if (*slot) { ent_free(*slot); g_n--; *slot = NULL; }
-    struct dent *e = malloc(sizeof(*e) + nl + 1);
-    uint8_t *d = e ? malloc(n) : NULL;
-    if (!e || !d) { free(e); free(d); return 0; }
-    e->h = h; e->up = (uint16_t)up; e->qtype = (uint16_t)qt; e->qclass = (uint16_t)qc;
+    e->edns = edns;
+    e->h = h; e->up = up; e->qtype = (uint16_t)qt; e->qclass = (uint16_t)qc;
     e->len = (uint16_t)n; e->nlen = (uint8_t)nl;
     e->exp = now_s + (long)ttl; e->stored = now_s;
     memcpy(e->name, name, nl + 1);
-    memcpy(d, tmp, n);
-    e->data = d;
+    e->data = (uint8_t *)e->name + nl + 1;
+    memcpy(e->data, tmp, n);
     *slot = e;
     g_n++;
     g_puts++;
@@ -260,24 +287,25 @@ size_t dcache_get(unsigned up, const uint8_t *q, size_t qn, uint8_t *out, size_t
     char name[256];
     size_t nl = 0;
     long qo = qname_lower(q, qn, 12, name, sizeof(name), &nl);
-    if (qo < 0 || (size_t)qo + 4 > qn) return 0;
+    if (qo < 0 || !dcache_query(q, qn, (size_t)qo + 4)) return 0;
     unsigned qt = (q[qo] << 8) | q[qo + 1], qc = (q[qo + 2] << 8) | q[qo + 3];
     uint32_t h = key_hash(up, name, nl, qt, qc);
-    struct dent **b = &g_tab[(h % g_nb) * DC_WAYS];
-    for (int i = 0; i < DC_WAYS; i++) {
+    size_t base = (h % g_nb) * DC_WAYS, count = ways(base);
+    struct dent **b = g_tab + base;
+    for (size_t i = 0; i < count; i++) {
         struct dent *e = b[i];
         if (!e || e->h != h || e->up != up || e->qtype != qt || e->qclass != qc || e->nlen != nl ||
             memcmp(e->name, name, nl))
             continue;
         if (e->exp <= now_s) { ent_free(e); b[i] = NULL; g_n--; break; }
         long eo = skip_name(e->data, e->len, 12);
-        if (e->len > cap || eo != qo) break;      /* имя той же длины — вопрос совпал по построению */
+        if (e->len > cap || eo != qo || (e->edns && !q[11])) break;      /* имя той же длины — вопрос совпал по построению */
         memcpy(out, e->data, e->len);
         /* Номер и вопрос — как у спрашивающего (регистр имени у клиентов с DNS-0x20 свой). */
         out[0] = q[0]; out[1] = q[1];
         memcpy(out + 12, q + 12, (size_t)qo + 4 - 12);
         struct agectx a = { (uint32_t)(now_s - e->stored), (uint32_t)(e->exp - now_s) };
-        rr_walk(out, e->len, age_ttl, &a);
+        rr_walk(out, e->len, age_ttl, &a, NULL);
         g_hits++;
         return e->len;
     }
@@ -287,5 +315,5 @@ size_t dcache_get(unsigned up, const uint8_t *q, size_t qn, uint8_t *out, size_t
 
 void dcache_render(FILE *f) {
     fprintf(f, "{\"entries\":%zu,\"max\":%zu,\"hits\":%lu,\"misses\":%lu,\"stored\":%lu,"
-               "\"evicted\":%lu}", g_n, g_nb * DC_WAYS, g_hits, g_miss, g_puts, g_evict);
+               "\"evicted\":%lu}", g_n, g_tab ? (size_t)g_cfg.entries : 0, g_hits, g_miss, g_puts, g_evict);
 }
