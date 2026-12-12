@@ -151,6 +151,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/reconmatch.sh
 	@sh tests/swapmatch.sh
 	@sh tests/netrestart.sh
+	@$(BUILD)/foprobematch no-child
 	@sh tests/foprobe.sh
 	@sh tests/watchevents.sh
 	@sh tests/daemonmatch.sh
@@ -578,7 +579,7 @@ $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h 
 $(BUILD)/foprobematch: tests/foprobematch.c src/daemon/foprobe.c src/daemon/foprobe.h src/daemon/loop.c \
                        src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
 
 # Замер urltest (src/daemon/urltest.c): свой цикл и ответчики на 127.0.0.1 — см. шапку стенда.
 $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urltest.h src/kinds/grpurl.c \
