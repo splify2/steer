@@ -514,6 +514,25 @@ static void t_phone(void) {
     nft_rs_free(&rs);
 }
 
+static void t_phone_counter6(void) {
+    if (load("version: 2\nclients: {me: {self: true}}\n"
+             "lists: {site: {domains_file: TMP/d.lst}}\n"
+             "outputs: {vpn: {kind: interface, device: wg0}}\n"
+             "rules: [{name: six, for: me, to: site, family: 6, out: vpn}]\n") || !g_gr.n) {
+        check("спека self с IPv6 разобрана", 1, 0);
+        return;
+    }
+    counter_name = g_gr.g[0].name;
+    counters_load();
+    struct nft_rs rs;
+    if (build(&rs)) { check("дерево self построено", 1, 0); return; }
+    struct nft_chain *c = ir_chain_find(ir_table_find(&rs, NFT_FAM_INET, NULL), "output_mark");
+    struct nft_rule *r = rule_fam(c, cm("steer:", counter_name), 6);
+    check("self только по IPv6: перенесён исходящий счётчик", 700, r ? (long)r->bytes : -1);
+    counter_name = NULL;
+    nft_rs_free(&rs);
+}
+
 /* ---- 3б. IPv6 правил (docs/architecture.md, «4б») --------------------------------------------
  *
  * Строки IPv6 списков — в парный набор «<имя>6» (ipv6_addr), у правила — v6-двойник с тем же
@@ -938,6 +957,7 @@ int main(void) {
         t_router_v6();
     } else {
         t_phone();
+        t_phone_counter6();
     }
     groups_free(&g_gr);
     char cmd[300];

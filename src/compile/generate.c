@@ -2189,7 +2189,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
             ir_comment(r, "steer-v6:%s", g->name);
             continue;
         }
-        local_verdict(r, sp, o, 0, g->name);
+        local_verdict(r, sp, o, !(g->fam & 1), g->name);
         ir_comment(r, "steer:%s", g->name);
     }
 
