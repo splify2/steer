@@ -35,7 +35,6 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/random.h>
-#include <stdlib.h>
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
@@ -76,11 +75,12 @@ static int b64url_decode(const char *in, unsigned char *out, size_t out_n) {
 
 static int hex_decode(const char *in, unsigned char *out, size_t out_n) {
     size_t o = 0;
-    for (const char *p = in; p[0] && p[1]; p += 2) {
+    for (const char *p = in; *p; p += 2) {
+        if (!p[1] || !strchr("0123456789ABCDEFabcdef", p[0]) ||
+            !strchr("0123456789ABCDEFabcdef", p[1])) return -1;
         if (o >= out_n) return -1;
         int hi = p[0] <= '9' ? p[0] - '0' : (p[0] | 32) - 'a' + 10;
         int lo = p[1] <= '9' ? p[1] - '0' : (p[1] | 32) - 'a' + 10;
-        if (hi < 0 || hi > 15 || lo < 0 || lo > 15) return -1;
         out[o++] = (unsigned char)((hi << 4) | lo);
     }
     return (int)o;
@@ -97,6 +97,7 @@ static int fill_random(unsigned char *buf, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (!r) return -1;
         got += (size_t)r;
     }
     return 0;
@@ -233,7 +234,7 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,
                               const struct reality_carrier *car,
                               unsigned char *out, size_t out_n, size_t *out_len) {
-    unsigned char pbk[32], sid[16];
+    unsigned char pbk[32], sid[8];
     int sid_n = 0;
     enum hello_profile profile = hello_profile_of(cfg->fp);
     int grease = profile != HELLO_FIREFOX;
@@ -245,9 +246,10 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * «не выведен». */
     memset(st, 0, sizeof(*st));
     if (!cfg->plain) {
+        if (!cfg->pbk) return REALITY_EBADKEY;
         int pbk_n = b64url_decode(cfg->pbk, pbk, sizeof(pbk));
         if (pbk_n != 32) return REALITY_EBADKEY;
-        sid_n = cfg->sid[0] ? hex_decode(cfg->sid, sid, sizeof(sid)) : 0;
+        sid_n = cfg->sid && cfg->sid[0] ? hex_decode(cfg->sid, sid, sizeof(sid)) : 0;
         if (sid_n < 0) return REALITY_EBADKEY;
     }
 
@@ -255,6 +257,7 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
     if (car && car->priv) {
         /* Пара пришла снаружи: xsteer выводит из неё общий секрет ещё до сборки Hello,
          * потому что этим секретом запечатывается статический ключ в набивке ECH. */
+        if (!car->pub) return REALITY_EBADKEY;
         memcpy(st->priv, car->priv, 32);
         memcpy(st->pub, car->pub, 32);
     } else if (x25519_keypair(st->priv, st->pub) != 0) return REALITY_ECRYPTO;
@@ -282,7 +285,7 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
         sess[5] = (unsigned char)(now >> 16);
         sess[6] = (unsigned char)(now >> 8);
         sess[7] = (unsigned char)now;
-        if (sid_n > 0) memcpy(sess + 8, sid, (size_t)(sid_n > 8 ? 8 : sid_n));
+        if (sid_n > 0) memcpy(sess + 8, sid, (size_t)sid_n);
     }
     memcpy(st->session_id, sess, 32);
 
@@ -437,8 +440,9 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
      * Расширение с именем нулевой длины — не то же самое: такого ClientHello не строит ни
      * один браузер и ни один клиент, и сверка на сервере его не узнаёт. Живой пример —
      * подписка, где узел объявлен без `sni` во всех форматах разом (см. sub.c). */
-    if (cfg->sni[0]) {
+    if (cfg->sni && cfg->sni[0]) {
         size_t sni_len = strlen(cfg->sni);
+        if (sni_len > sizeof b_sni - 5) return REALITY_ETOOBIG;
         struct buf sb = { b_sni, 0, sizeof(b_sni) };
         put16(&sb, (unsigned)(sni_len + 3));
         put8(&sb, 0);
