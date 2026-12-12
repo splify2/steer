@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
     if (!strcmp(env("PLAN"), "preferred")) { routes[0] = finka; routes[1] = direct; }
     struct wb_reg_plan plan = {.paths = routes, .n = sizeof routes / sizeof *routes, .verify = verify, .arg = argv[2],
                                .verify_cached = !!*env("RECHECK_CACHE")};
-    int rc = wb_provision_until(0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
+    int rc = wb_provision_until(*env("EXPIRED") ? 1 : 0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
                                 env("ACTIVE_ID"), *env("PLAN") ? &plan : NULL);
     puts(rc ? why : "ok");
     return !!rc;

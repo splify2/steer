@@ -128,6 +128,14 @@ static int64_t now_ms(void) {
     return clock_gettime(CLOCK_BOOTTIME, &t) ? -1 : (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static int stopped(const struct cycle *x, char *why, size_t wn) {
+    if (cancelled(x, why, wn)) return 1;
+    int64_t now = now_ms();
+    if (now >= 0 && now < x->deadline_ms) return 0;
+    snprintf(why, wn, "%s", now < 0 ? "io_error" : "job_deadline");
+    return 1;
+}
+
 static void report_attempt(struct cycle *x, const char *outcome) {
     if (!x->attempt_host) return;
     char code[24];
@@ -658,6 +666,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
                       .owner_stop = plan ? plan->owner_stop : NULL};
     if (cancelled(&x, why, wn)) return -1;
     if (deadline && deadline <= x.deadline_ms / 1000) x.deadline_ms = deadline * 1000;
+    if (stopped(&x, why, wn)) return -1;
     size_t pi = 0, start = 0, i = REG_COUNT;
     int fresh = 1, keep = 0, rejected = 0, external_tried = 0;
     struct wb_clock c;
@@ -699,9 +708,9 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             goto end;
         }
         int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (cancelled(&x, why, wn)) goto end;
-        if (proof < 0 || now_ms() >= x.deadline_ms) {
-            snprintf(why, wn, "%s", proof < 0 ? "verification_unavailable" : "job_deadline");
+        if (stopped(&x, why, wn)) goto end;
+        if (proof < 0) {
+            snprintf(why, wn, "verification_unavailable");
             goto end;
         }
         if (!proof) {
@@ -728,7 +737,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     const char *rotate_ticket = create_new && !(plan && plan->reregister) ? rotate : NULL;
-    if (cancelled(&x, why, wn)) goto end;
+    if (stopped(&x, why, wn)) goto end;
     error = wb_budget_admit(&x.budget, create_new, rotate_ticket, policy.interval, policy.daily, &wait);
     if (error) {
         snprintf(why, wn, "%s", error);
@@ -816,13 +825,9 @@ verify:
             goto end;
         }
         int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (cancelled(&x, why, wn)) goto end;
+        if (stopped(&x, why, wn)) goto end;
         if (proof < 0) {
             snprintf(why, wn, "verification_unavailable");
-            goto end;
-        }
-        if (now_ms() >= x.deadline_ms) {
-            snprintf(why, wn, "job_deadline");
             goto end;
         }
         if (proof > 0) {

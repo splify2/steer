@@ -135,8 +135,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (d/'one.pending').exists() and not (d/'one').exists()
     assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
 
-print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')
-
 # Возобновление после срока задания не получает квитанции на создание.
 # При отказе PATCH или пробы новое устройство внутри этого вызова не создаём.
 for failure in ('enable', 'proof'):
@@ -169,3 +167,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (d/'one').exists() and (d/'one').read_text() == legacy
     assert run(d, 3, RECHECK_CACHE='1')[0] == [f'proof legacy {relay} keygen=0', 'ok']
     assert 'verified=1\n' in (d/'one').read_text()
+
+# Задание протухло ещё до допуска. Квитанцию слота расходовать нельзя.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d, SLOT='cf.2', EXPIRED='1')[0] == ['job_deadline']
+    lines, _ = run(d, 2, SLOT='cf.2')
+    assert lines[-1] == 'ok' and len(posts(lines)) == 1, lines
+
+print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')
