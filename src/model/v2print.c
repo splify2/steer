@@ -129,7 +129,7 @@ static void dns_up_flow(FILE *f, const struct spec *s, const struct spec_dns_up 
 
 /* ---- имена ----------------------------------------------------------------------------------- */
 
-struct names { char (*v)[32]; size_t n, cap; };
+struct names { char (*v)[32]; size_t n, cap; int oom; };
 
 static int name_used(const struct names *ns, const char *s) {
     for (size_t i = 0; i < ns->n; i++) if (!strcmp(ns->v[i], s)) return 1;
@@ -153,7 +153,7 @@ static void name_take(struct names *ns, const char *base, const char *reserved, 
     if (ns->n == ns->cap) {
         size_t nc = ns->cap ? ns->cap * 2 : 32;
         char (*nv)[32] = realloc(ns->v, nc * sizeof(*nv));
-        if (!nv) return;                /* без памяти имя не запоминается: печать всё равно идёт */
+        if (!nv) { ns->oom = 1; return; }
         ns->v = nv;
         ns->cap = nc;
     }
@@ -311,7 +311,7 @@ static void flow_node(FILE *f, const struct ynode *n) {
 
 /* Выход вида плагина (и недоступного вида — его ключи записаны как есть): вид и ключи из keys_json.
  * Имя вида — как в манифесте: «tunnel:vless» пишется kind: tunnel, protocol: vless. */
-static void plugin_flow(struct flow *w, const struct output *o) {
+static int plugin_flow(struct flow *w, const struct output *o, struct err *e) {
     const struct kind_ops *k = kind_of(o);
     const char *name = k == &kind_unavail ? (o->plg.shown ? o->plg.shown : "unavail")
                                           : k->plugin->name;
@@ -322,23 +322,27 @@ static void plugin_flow(struct flow *w, const struct output *o) {
     char dflt[32];
     awg_default_ifname(o->name, dflt, sizeof(dflt));
     if (out_has_device(o) && o->device[0] && strcmp(o->device, dflt) != 0) fs(w, "device", o->device);
-    if (!o->plg.keys_json) return;
+    if (!o->plg.keys_json) return 0;
     struct err pe = {0};
     struct ydoc *d = ydoc_parse_buf(o->plg.keys_json, strlen(o->plg.keys_json), "keys", &pe);
-    if (!d) return;
+    if (!d) { if (e) *e = pe; return -1; }
     const struct ynode *r = ydoc_root(d);
+    if (!r || r->kind != YN_MAP) {
+        ydoc_free(d);
+        return e ? err_set(e, "выход %s: ключи вида должны быть отображением", o->name) : -1;
+    }
     for (size_t i = 0; i < ynode_len(r); i++) {
         fk(w, ynode_key_at(r, i)->str);
         flow_node(w->f, ynode_val_at(r, i));
     }
     ydoc_free(d);
+    return 0;
 }
 
-static void output_flow(FILE *f, const struct spec *s, const struct output *o, const struct onames *oname) {
+static int output_flow(FILE *f, struct err *e, const struct output *o, const struct onames *oname) {
     const struct kind_ops *k = kind_of(o);
     const struct group_cfg *g = out_group(o);
     struct flow w = { f, 0 };
-    (void)s;
     fputs("{ ", f);
     if (o->tags.n) ftags(&w, "tags", o->tags);
     if (g) {
@@ -383,7 +387,7 @@ static void output_flow(FILE *f, const struct spec *s, const struct output *o, c
         }
         if (g->pick == PICK_BALANCE && g->by != BY_CONNECTION) fs(&w, "by", group_by_name(g->by));
     } else if (k->plugin || k == &kind_unavail) {
-        plugin_flow(&w, o);
+        if (plugin_flow(&w, o, e)) return -1;
     } else {
         struct out_keys kk;
         memset(&kk, 0, sizeof(kk));
@@ -420,6 +424,7 @@ static void output_flow(FILE *f, const struct spec *s, const struct output *o, c
         }
     }
     fputs(" }", f);
+    return 0;
 }
 
 /* Рабочие таблицы печати: имена всех сущностей модели — выходы (именованные и безымянные члены),
@@ -524,6 +529,8 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
         }
     }
 
+    if (on->oom || cn->oom || ln->oom)
+        return e ? err_set(e, "%s", "недостаточно памяти для печати спеки") : -1;
     fputs("version: 2\n\n", f);
 
     /* lan */
@@ -566,13 +573,13 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
         for (size_t i = 0; i < s->out_n; i++) {
             if (out_derived_from(&s->out[i]) || out_owned_by(&s->out[i], NULL, NULL)) continue;     /* выход плагина (разворот его хука expand) — часть записи владельца */
             key_pad(f, oname[i], ow);
-            output_flow(f, s, &s->out[i], &onm);
+            if (output_flow(f, e, &s->out[i], &onm)) return -1;
             fputc('\n', f);
         }
         for (size_t i = 0; i < anon_n; i++) {
             const struct output *m = spec_out(s, SPEC_ANON_BASE + (anon_order[i] - s->out_n));
             key_pad(f, oname[anon_order[i]], ow);
-            output_flow(f, s, m, &onm);
+            if (output_flow(f, e, m, &onm)) return -1;
             fputc('\n', f);
         }
     }

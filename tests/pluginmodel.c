@@ -35,7 +35,7 @@ static char g_root[256], g_etc[256], g_st[256], g_dir[256];
 
 /* Только модель: один обычный отказ роста массива пакетов с одного до двух.
  * Другие выделения работают; отказ не требует исчерпания памяти. */
-static int fail_growth, hits, alloc_no;
+static int fail_growth, hits, alloc_no, fail_names;
 void *__real_calloc(size_t n, size_t size);
 void *__wrap_calloc(size_t n, size_t size) {
     if (alloc_no && !--alloc_no) { errno = ENOMEM; return NULL; }
@@ -57,6 +57,11 @@ static int schema_oom(void *arg) {
 }
 void *__real_realloc(void *p, size_t n);
 void *__wrap_realloc(void *p, size_t n) {
+    if (fail_names && !p && n == 32 * 32) {
+        fail_names = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
     if (fail_growth && p && n == 2 * sizeof(struct plugin)) {
         fail_growth = 0; hits++;
         errno = ENOMEM;
@@ -559,6 +564,19 @@ int main(void) {
     struct output *o = out_by_name(&sp, "h1");
     check("выход разобран и знает свой вид", 1, o && out_plugin_kind(o) == pk);
     check_str("  ключи вида — по схеме", "{\"token\":\"aaa\"}", o && out_plugin_keys(o) ? out_plugin_keys(o) : "");
+    FILE *sink = fopen("/dev/null", "w");
+    if (!sink) exit(2);
+    struct err pe = {0};
+    fail_names = 1;
+    int prc = spec_print_v2(sink, &sp, &pe);
+    check("не запомнили занятое имя — отказ печати", 1, !fail_names && prc == -1 && pe.msg[0]);
+    /* За шестью таблицами печати идёт документ с ключами помощника. */
+    memset(&pe, 0, sizeof(pe));
+    alloc_no = 7;
+    prc = spec_print_v2(sink, &sp, &pe);
+    check("не прочитали ключи плагина — отказ печати", 1, !alloc_no && prc == -1 && pe.msg[0]);
+    alloc_no = 0;
+    fclose(sink);
     check("  владельца нет (выход человека)", 0, o && out_owned_by(o, NULL, NULL));
     check("  вид доступен", 1, o && out_unavail(o) == NULL);
     struct kind_helper h = { .sig = KIND_SIG_INIT };
