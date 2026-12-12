@@ -519,6 +519,21 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     return reg_load(path, r, 0);
 }
 
+/* В файл AWG ключ идёт как есть. Проверяем тот же формат, что и key_from_b64:
+ * обычный base64 с заполнением и нулевыми остаточными битами. */
+static int boot_key_valid(const char *s) {
+    unsigned char key[32];
+    char encoded[45];
+    int ok = wb_b64_decode(s, key, sizeof key) == 32;
+    if (ok) {
+        b64(key, sizeof key, encoded);
+        ok = !strcmp(s, encoded);
+        wipe(encoded, sizeof encoded);
+    }
+    wipe(key, sizeof key);
+    return ok;
+}
+
 int wb_reg_boot_load(const char *path, struct wb_reg *r, int builtin) {
     /* Только отсутствие файла разрешает подстановку. Ошибки прав и содержимого — отказ. */
     int source = reg_load(path, r, 1);
@@ -531,11 +546,9 @@ int wb_reg_boot_load(const char *path, struct wb_reg *r, int builtin) {
         strcpy(r->peer_pub, "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=");
         strcpy(r->v4, "172.16.0.3");
     }
-    unsigned char key[32], ip[4];
+    struct in_addr ip;
     int ok = !r->step[0] && !r->uncertain[0] && !r->mq_priv[0] &&
-             inet_pton(AF_INET, r->v4, ip) == 1 && wb_b64_decode(r->priv, key, sizeof key) == 32 &&
-             wb_b64_decode(r->peer_pub, key, sizeof key) == 32;
-    wipe(key, sizeof key);
+             inet_pton(AF_INET, r->v4, &ip) == 1 && boot_key_valid(r->priv) && boot_key_valid(r->peer_pub);
     r->v6[0] = 0;
     return ok ? source : -1;
 }

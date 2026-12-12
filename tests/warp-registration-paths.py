@@ -40,6 +40,7 @@ for file, builtin, expected in [
     (None, None, 'встроенный'), (None, True, 'встроенный'), (None, False, None),
     ('own', None, 'из файла bootstrap.reg'), ('own', False, 'из файла bootstrap.reg'),
     ('broken', None, None), ('public', None, None), ('link', None, None),
+    ('suffix', None, None), ('unpadded', None, None), ('tail_bits', None, None),
 ]:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -53,9 +54,15 @@ for file, builtin, expected in [
         elif file:
             key = base64.b64encode(bytes([7]) * 32).decode()
             peer = base64.b64encode(bytes([8]) * 32).decode()
+            if file == 'suffix':
+                key += 'x'
+            elif file == 'unpadded':
+                peer = peer[:-1]
+            elif file == 'tail_bits':
+                peer = peer[:-2] + 'h='  # вместо g=, те же 32 байта и ненулевые биты заполнения
             path.write_text('priv=bad\n' if file == 'broken' else f'priv={key}\npeer_pub={peer}\nv4=192.0.2.9\n')
             path.chmod(0o644 if file == 'public' else 0o600)
-        lines, journal = run(d, TUNNEL='1', SCRIPT=miss + '-1,405,200,200', OWN=str(int(file == 'own')))
+        lines, journal = run(d, TUNNEL='1', SCRIPT=miss + '-1,405,200,200', OWN='1' if file else '0')
         profiles = [line for line in journal if 'загрузочный профиль' in line]
         assert not re.search(r'[A-Za-z0-9+/]{43}=', '\n'.join(journal))
         if expected:
