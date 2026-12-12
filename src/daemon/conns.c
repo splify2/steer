@@ -258,9 +258,10 @@ int ctnl_conns_print(FILE *out) {
  * ЧТО СНИМАЕТСЯ. Правило узнаётся по имени (без имени — по номеру). Изменилось — выход у правила
  * другой, правило снято или выключено. Метки прежнего выхода такого правила — его метка и, у
  * группы balance, метки членов (они и пишутся в соединение). Метка, которую не держит ни одно
- * неизменившееся правило, снимается целиком. Метку держит и неизменившееся правило — тогда
- * снимаются только записи, чьё назначение не лежит ни в одном наборе групп, ведущих в выход с
- * этой меткой (наборы новых правил из ядра, после nft -f: у fake-IP — поддельные адреса
+ * неизменившееся правило, снимается целиком. Если метку держит и неизменившееся правило,
+ * одного удаления мало. При смене выхода снимаются только записи, чьё назначение не лежит
+ * ни в одном наборе групп, ведущих в выход с этой меткой (наборы новых правил из ядра,
+ * после nft -f: у fake-IP — поддельные адреса
  * резолвера). Если назначения определить не удалось, общую метку не трогаем.
  * Привязка выхода сторожем (failover.c, bind_device) — отдельный случай: там правило то
  * же, меняется устройство. */
@@ -282,9 +283,13 @@ struct rr_snap {
     size_t owners_n;
 };
 
+static int rr_mark_has(const unsigned *v, size_t n, unsigned m) {
+    for (size_t i = 0; i < n; i++) if (v[i] == m) return 1;
+    return 0;
+}
+
 static int rr_mark_add(unsigned **v, size_t *n, unsigned m) {
-    if (!m) return 0;
-    for (size_t i = 0; i < *n; i++) if ((*v)[i] == m) return 0;
+    if (!m || rr_mark_has(*v, *n, m)) return 0;
     unsigned *nv = realloc(*v, (*n + 1) * sizeof(**v));
     if (!nv) return -1;
     nv[(*n)++] = m;
@@ -526,28 +531,30 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
     if (!old || !old->n || !sp || !gr) return;
     struct rr_snap *now = reroute_snap(sp);
     if (!now) return;
-    struct rr_rule **pairs = calloc(old->n, sizeof(*pairs));
-    if (!pairs) { reroute_snap_free(now); return; }
-    for (size_t i = 0; i < old->n; i++)
-        pairs[i] = rr_match(now, &old->r[i], i, 1);
+    unsigned char *same = calloc(old->n, 1);
+    if (!same) { reroute_snap_free(now); return; }
     unsigned *cand = NULL, *pin = NULL;
     size_t cand_n = 0, pin_n = 0;
     char names[512] = "";
     size_t nl = 0;
     int oom = 0;
+    /* Сначала собрать все метки неизменившихся правил. Само изменение
+     * состава группы — не смена выхода правила. */
     for (size_t i = 0; i < old->n && !oom; i++) {
+        const struct rr_rule *nr = rr_match(now, &old->r[i], i, 1);
+        if (!nr) continue;
+        same[i] = 1;
+        for (size_t k = 0; k < nr->marks_n && !oom; k++)
+            oom = rr_mark_add(&pin, &pin_n, nr->marks[k]) < 0;
+    }
+    for (size_t i = 0; i < old->n && !oom; i++) {
+        if (same[i]) continue;
         const struct rr_rule *r = &old->r[i];
-        const struct rr_rule *nr = pairs[i];
-        if (nr) {
-            /* Правило то же — его выход держит свои метки (в новой спеке). */
-            for (size_t k = 0; k < nr->marks_n && !oom; k++)
-                oom = rr_mark_add(&pin, &pin_n, nr->marks[k]) < 0;
-            /* Само изменение состава группы — не смена выхода правила. */
-            continue;
-        }
-        nr = rr_match(now, r, i, 0);
-        for (size_t k = 0; k < r->marks_n && !oom; k++)
+        const struct rr_rule *nr = rr_match(now, r, i, 0);
+        for (size_t k = 0; k < r->marks_n && !oom; k++) {
+            if (!nr && rr_mark_has(pin, pin_n, r->marks[k])) continue;
             oom = rr_mark_add(&cand, &cand_n, r->marks[k]) < 0;
+        }
         if (nl < sizeof(names) - 1)
             nl += (size_t)snprintf(names + nl, sizeof(names) - nl, "%s%s → %s", nl ? ", " : "",
                                    r->key[0] == 'n' ? r->key + 2 : r->key, nr ? nr->out : "—");
@@ -561,10 +568,9 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
         for (size_t k = 0; k < old->owners_n; k++)
             if (old->owners[k].mark == m) { owner = out_by_name(sp, old->owners[k].name); break; }
         if (!owner || owner->mark != m) continue;
-        int pinned = 0, n = -1;
-        for (size_t k = 0; k < pin_n; k++) pinned |= pin[k] == m;
+        int n = -1;
         const char *how = "целиком";
-        if (pinned) {
+        if (rr_mark_has(pin, pin_n, m)) {
             const char *why = rr_evict_filtered(sp, gr, m, &n);
             if (why) {
                 fprintf(stderr, LOG_I "смена выхода правил (%s): метку 0x%08x целиком не снимаем — %s\n",
@@ -586,6 +592,6 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
     }
     free(cand);
     free(pin);
-    free(pairs);
+    free(same);
     reroute_snap_free(now);
 }

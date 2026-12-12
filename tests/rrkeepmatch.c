@@ -184,6 +184,10 @@ int main(void) {
     evictions = filtered = keep_ok = 0;
     reroute_evict(old, &sp, &gr);
     check(!evictions && filtered == 1 && keep_ok, "набор q прочитан — сохраняем только его адрес");
+    shared[0].disabled = 1;
+    evictions = filtered = 0;
+    reroute_evict(old, &sp, &gr);
+    check(!evictions && !filtered, "удалено только p, метку держит q — соединения оставлены");
     reroute_snap_free(old);
 
     /* Перекрытия: длинный [10,1000] накрывает короткие после себя; [2000,2010] отдельно. */
