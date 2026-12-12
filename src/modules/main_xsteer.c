@@ -7,6 +7,7 @@
 
 #include "plugkit.h"
 #include "xscmd.h"
+#include "xshook.h"
 #include "xsinvite.h"
 #include "wipe.h"
 
@@ -18,7 +19,6 @@ static int r_bootstrap(const struct pk_args *a) {
     steer_wipe(link,sizeof link);
     return rc;
 }
-#include "xshook.h"
 
 
 static int r_run(const struct pk_args *a) {

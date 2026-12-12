@@ -294,6 +294,7 @@ cc_binary {
         "src/proto/transport/trvenc.c",
         "src/proto/tls/roots.c",
         "src/proto/xsteer/xsclient.c",
+        "src/proto/xsteer/xsbootstrap.c",
         "src/proto/vless/subfetch.c",
         "src/proto/tgws/tgws.c",
         "src/proto/tgws/tghook.c",
