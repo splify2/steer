@@ -1924,6 +1924,44 @@ int main(void) {
         free(nodes);
     }
 
+    /* Xray сравнивает flow целиком и с учётом регистра, в том числе у старого vnext. */
+    {
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        const char *bad[] = {
+            "vless://u@h:443?flow=old%2Dflow#узел",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\",\"flow\":\"old-flow\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"flow\":\"old-flow\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"узел\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old-flow\"}]}",
+            "proxies:\n - {name: узел, type: vless, server: h, port: 443, uuid: u, flow: old-flow}"
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            size_t n = vless_parse_sub(bad[i], nodes, 4, &st);
+            check_n("неизвестный flow: узел пропущен один раз", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 && st.reasons[0].count == 1);
+            check("неизвестный flow: причина со значением", "flow=old-flow не поддержан", st.reasons[0].reason);
+            check("неизвестный flow: имя узла", "узел", st.reasons[0].example);
+        }
+        const char *mixed = "{\"remarks\":\"Группа\",\"outbounds\":["
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\",\"port\":443,\"id\":\"u\",\"flow\":\"\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"b\",\"port\":443,\"id\":\"u\",\"flow\":\"XTLS-RPRX-VISION\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"c\",\"port\":443,\"id\":\"u\",\"flow\":\"xtls-rprx-vision-udp443\"}}]}";
+        size_t n = vless_parse_sub(mixed, nodes, 4, &st);
+        check_n("у пригодных плотные индексы, суффикс имени до отсева", 1,
+                n == 2 && !strcmp(nodes[0].name, "Группа") && !strcmp(nodes[1].name, "Группа (3)") &&
+                !strcmp(nodes[1].host, "c") && !strcmp(nodes[1].flow, "xtls-rprx-vision"));
+        check("имя отклонённого исходящего сохраняет номер", "Группа (2)", st.reasons[0].example);
+        check("регистр flow значим", "flow=XTLS-RPRX-VISION не поддержан", st.reasons[0].reason);
+        n = vless_parse_sub("vless://u@h:443?flow=bad%0Aflow#первый\nvless://u@h:443?flow=bad%0Aflow#второй", nodes, 4, &st);
+        check_n("отказы с одинаковым flow сгруппированы, причина в одну строку", 1,
+                !n && st.reasons_n == 1 && st.reasons[0].count == 2 && !strchr(st.reasons[0].reason, '\n'));
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+                            "\"flow\":false,\"tag\":\"после\"}]}", nodes, 4, &st);
+        check_n("flow не строка: отказ с именем, даже когда tag стоит после flow", 1,
+                !n && strstr(st.reasons[0].reason, "flow") && !strcmp(st.reasons[0].example, "после"));
+    }
+
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---
      *
      * Xray 26.3.27 на узле с flow=xtls-rprx-vision и network, отличном от raw/tcp, отвечает

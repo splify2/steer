@@ -93,11 +93,20 @@ int vless_parse_url(const char *url, struct vless_node *n) {
  * Поля, которых во ссылке не было, к этому моменту уже заполнены умолчаниями: делает это
  * первая же строка. */
 static int node_usable(struct vless_node *n) {
-    if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
+    /* Ошибку поля запоминаем при чтении, но дочитываем узел ради имени. */
+    if (n->skip_reason[0]) return 1;
 
     /* В запросе Xray снимает суффикс -udp443. Для обоих вариантов Vision
-     * UDP идёт через XUDP, решение о пропуске UDP/443 остаётся у маршрутизатора. */
-    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) snprintf(n->flow, sizeof(n->flow), "xtls-rprx-vision");
+     * решение о пропуске UDP/443 остаётся у маршрутизатора. */
+    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) strcpy(n->flow, "xtls-rprx-vision");
+    if (n->flow[0] && strcmp(n->flow, "xtls-rprx-vision")) {
+        /* Значение попадёт и в однострочный журнал. */
+        sl_utf8_trim_tail(n->flow);
+        for (unsigned char *p = (unsigned char *)n->flow; *p; p++)
+            if (*p < 0x20 || *p == 0x7f) *p = '?';
+        snprintf(n->skip_reason, sizeof n->skip_reason, "flow=%s не поддержан", n->flow);
+        return 1;
+    }
 
     if (n->encryption == SUB_BAD_ENC) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "encryption не поддержан");
@@ -451,6 +460,12 @@ static void json_encryption(struct sj *j, struct vless_node *n) {
 static long sj_num(struct sj *j);
 static uint16_t port_of_num(long v);
 
+static void json_flow(struct sj *j, struct vless_node *n) {
+    if (!sj_str(j, n->flow, sizeof n->flow)) return;
+    strcpy(n->skip_reason, "flow должен быть строкой");
+    sj_skip(j);
+}
+
 static void json_packet_encoding(struct sj *j, struct vless_node *n) {
     char enc[16];
     sj_ws(j);
@@ -466,7 +481,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
          * без vnext и users. */
         if (!strcmp(k, "address")) { sj_str(j, n->host, sizeof(n->host)); continue; }
         if (!strcmp(k, "id")) { sj_str(j, n->uuid, sizeof(n->uuid)); continue; }
-        if (!strcmp(k, "flow")) { sj_str(j, n->flow, sizeof(n->flow)); continue; }
+        if (ci_eq(k, "flow")) { json_flow(j, n); continue; }
         if (!strcmp(k, "packetEncoding")) { json_packet_encoding(j, n); continue; }
         if (!strcmp(k, "encryption")) { json_encryption(j, n); continue; }
         if (!strcmp(k, "port")) {
@@ -493,7 +508,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
                         char k3[64];
                         while (sj_obj_key(j, &fu2, k3, sizeof(k3)) == 0) {
                             if (!strcmp(k3, "id")) sj_str(j, n->uuid, sizeof(n->uuid));
-                            else if (!strcmp(k3, "flow")) sj_str(j, n->flow, sizeof(n->flow));
+                            else if (ci_eq(k3, "flow")) json_flow(j, n);
                             else if (!strcmp(k3, "packetEncoding")) json_packet_encoding(j, n);
                             else if (!strcmp(k3, "encryption")) json_encryption(j, n);
                             else sj_skip(j);
@@ -717,7 +732,7 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n) {
         else if (!strcmp(k, "server")) sj_str(j, n->host, sizeof n->host);
         else if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
         else if (!strcmp(k, "uuid")) sj_str(j, n->uuid, sizeof n->uuid);
-        else if (!strcmp(k, "flow")) sj_str(j, n->flow, sizeof n->flow);
+        else if (!strcmp(k, "flow")) json_flow(j, n);
         else if (!strcmp(k, "packet_encoding")) json_packet_encoding(j, n);
         else if (!strcmp(k, "tls")) sb_tls(j, n, &tls_on, &reality);
         else if (!strcmp(k, "transport")) sb_transport(j, n, &w, &u);
