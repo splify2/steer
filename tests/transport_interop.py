@@ -153,7 +153,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                             client["tlsSettings"] = {"serverName": "localhost", "fingerprint": "HelloSafari_26_3",
                                                      "alpn": ["http/1.1" if a.network == "tcp" else "h2"]}
                         if a.network == "grpc":
-                            client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example")
+                            client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example", user_agent="lab/1")
                         if a.network == "xhttp":
                             client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
                                 "extra": {"xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True}}

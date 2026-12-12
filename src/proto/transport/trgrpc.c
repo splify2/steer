@@ -153,8 +153,6 @@ static int grpc_unwrap(struct grpc_de *de, const unsigned char *in, size_t n,
 static int grpc_open(struct transport *t, const struct tr_node *n, int timeout_s) {
     (void)timeout_s;
     struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
-    /* Имя хоста в :authority — маскировочный домен, как и в SNI: сервер прикрывается им,
-     * и запрос к другому имени выдал бы нас сразу. */
     /* grpc.WithAuthority: у TLS запасным именем служит serverName.
      * Без него для IP и для REALITY grpc-go берёт цель вместе с портом. */
     const char *authority = n->http_host;
@@ -173,7 +171,13 @@ static int grpc_open(struct transport *t, const struct tr_node *n, int timeout_s
     char path[320];
     if (grpc_path(n, path, sizeof path)) return H2_ETOOBIG;
     memset(&t->de, 0, sizeof(t->de));
-    return h2_start(&t->h2, &io, authority, path, "application/grpc", NULL);
+    /* Слова из grpc/dial.go. Произвольное значение уходит без суффикса grpc-go. */
+    const char *ua = n->headers;
+    if (!ua || !*ua || !strcmp(ua, "chrome")) ua = UA_CHROME;
+    else if (!strcmp(ua, "firefox")) ua = UA_FIREFOX;
+    else if (!strcmp(ua, "edge")) ua = UA_EDGE;
+    else if (!strcmp(ua, "golang")) ua = "";
+    return h2_grpc(&t->h2, &io, authority, path, ua);
 }
 
 static int grpc_write(struct transport *t, const unsigned char *d, size_t n) {

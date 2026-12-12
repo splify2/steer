@@ -133,6 +133,9 @@ struct h2 {
 #define UA_CHROME \
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
     "Chrome/" UA_CHROME_MAJOR ".0.0.0 Safari/537.36"
+#define UA_FIREFOX \
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+#define UA_EDGE UA_CHROME "Edg/" UA_CHROME_MAJOR ".0.0.0"
 #define UA_CH_CHROME \
     "\"Google Chrome\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
     "\", \"Not)A;Brand\";v=\"24\""
@@ -151,6 +154,10 @@ struct h2 {
  * referer нужен xhttp (в нём едет набивка), gRPC его не посылает. */
 int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
              const char *path, const char *content_type, const char *referer);
+
+/* Постоянный POST gRPC с выбранным User-Agent. */
+int h2_grpc(struct h2 *h, const struct h2_io *io, const char *authority,
+            const char *path, const char *user_agent);
 
 /* То же, но с выбором метода и с возможностью сразу закрыть свою половину потока.
  * end_stream нужен GET: у него нет тела, и сервер ждёт END_STREAM прямо на HEADERS. */

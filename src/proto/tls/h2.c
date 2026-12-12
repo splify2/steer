@@ -250,7 +250,7 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
         /* te: trailers — единственный заголовок из «запрещённых для HTTP/2», который
          * разрешён явно, и gRPC его требует. */
         hp_new(&hp, "te", "trailers");
-        hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
+        if (!headers) hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
     }
     for (const struct h2_header *f = headers; f && f->name; f++)
         hp_new(&hp, f->name, f->value);
@@ -325,6 +325,12 @@ static int start_headers(struct h2 *h, const struct h2_io *io, const char *autho
      * сразу, HTTP/2 это разрешает. Статус узнаем при первом чтении. */
     h->started = 1;
     return h->io.write(h->io.ctx, buf, b.n);
+}
+
+int h2_grpc(struct h2 *h, const struct h2_io *io, const char *authority,
+            const char *path, const char *user_agent) {
+    const struct h2_header fields[] = {{"user-agent", user_agent}, {NULL, NULL}};
+    return start_headers(h, io, authority, path, "application/grpc", NULL, H2_POST, 0, 0, fields);
 }
 
 int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,

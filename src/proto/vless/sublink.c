@@ -923,8 +923,8 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     if (qmark) {
         const char *end = hash && hash > qmark ? hash : qmark + strlen(qmark);
         char alpn[sizeof n->alpn] = "";
-        const char *authority = NULL;
-        size_t authority_n = 0;
+        const char *authority = NULL, *extra = NULL;
+        size_t authority_n = 0, extra_n = 0;
         const char *k = qmark + 1;
         while (k < end) {
             const char *amp = memchr(k, '&', (size_t)(end - k));
@@ -939,12 +939,16 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
                 } else if (klen == 9 && !strncmp(k, "authority", 9)) {
                     authority = v;
                     authority_n = vlen;
+                } else if (klen == 5 && !strncmp(k, "extra", 5)) {
+                    extra = v;
+                    extra_n = vlen;
                 } else if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
             }
             if (!amp) break;
             k = amp + 1;
         }
         if (!strcmp(n->security, "tls")) strcpy(n->alpn, alpn);
+        if (extra && !strcmp(n->type, "xhttp")) sl_link_param(n, "extra", 5, extra, extra_n);
         /* type может стоять в конце. У gRPC за :authority отвечает только
          * одноимённый параметр, host относится к другим транспортам. */
         if (!strcmp(n->type, "grpc")) {
@@ -1094,6 +1098,12 @@ int sl_link_usable_post(struct vless_node *n) {
         return 1;
     }
     if (!strcmp(n->type, "grpc")) {
+        for (const unsigned char *p = (const unsigned char *)n->headers; *p; p++) {
+            if (*p < 0x20 || *p == 0x7f) {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "негодный user_agent у grpc");
+                return 1;
+            }
+        }
         for (const unsigned char *p = (const unsigned char *)n->http_host; *p; p++) {
             if (*p <= 0x20 || *p == 0x7f) {
                 snprintf(n->skip_reason, sizeof n->skip_reason, "негодный authority у grpc");

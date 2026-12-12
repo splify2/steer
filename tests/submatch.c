@@ -1706,6 +1706,12 @@ int main(void) {
         char yaml[4096];
         snprintf(yaml, sizeof yaml, "proxies:\n  - {type: vless, custom: %03500d, server: h, port: 443, uuid: u}\n", 1);
         check_n("Clash: длинное неизвестное значение не портит узел", 1, (long)vless_parse_sub(yaml, nodes, 4, &st));
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"lab/1\"}}"),
+                            nodes, 4, &st);
+        check("gRPC: user_agent из конфига", "lab/1", n ? nodes[0].headers : "");
+        n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"bad\\r\\nfield\"}}"),
+                            nodes, 4, &st);
+        check_n("gRPC: перенос строки в user_agent", 0, (long)n);
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);
