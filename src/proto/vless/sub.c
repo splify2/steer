@@ -875,8 +875,12 @@ static void xray_remarks(struct sj *j, char *out, size_t n) {
  * Обрезка возможна только у remarks длиной почти в весь буфер имени; тогда номер до имени
  * не доедет и два узла снова совпадут. Это лучше, чем ради номера отрезать человеку имя. */
 static void xray_name(struct vless_node *nd, const char *remarks, size_t ord) {
-    if (ord == 0) snprintf(nd->name, sizeof(nd->name), "%s", remarks);
-    else snprintf(nd->name, sizeof(nd->name), "%s (%zu)", remarks, ord + 1);
+    if (ord == 0) sl_set_field(nd->name, sizeof nd->name, remarks, strlen(remarks));
+    else {
+        char label[sizeof nd->name + 32];
+        snprintf(label, sizeof label, "%s (%zu)", remarks, ord + 1);
+        sl_set_field(nd->name, sizeof nd->name, label, strlen(label));
+    }
     sl_utf8_trim_tail(nd->name);
 }
 
