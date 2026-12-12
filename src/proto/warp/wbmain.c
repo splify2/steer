@@ -358,6 +358,27 @@ static int same_key(const char *a, const char *b) {
     explicit_bzero(y, sizeof y);
     return equal;
 }
+/* Даже после потери .reg живой AWG продолжает использовать ключ
+ * из .conf. В файле wb_conf_write он сразу за заголовком интерфейса. */
+static int conf_uses_key(int dir, const char *name, const char *key) {
+    int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno != ENOENT;
+    char buf[128];
+    struct stat st;
+    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, sizeof buf - 1) : -1;
+    close(fd);
+    if (n < 0) return 1;
+    buf[n] = 0;
+    char *value = strstr(buf, "\nPrivateKey = ");
+    int same = 0;
+    if (value) {
+        value += sizeof "\nPrivateKey = " - 1;
+        value[strcspn(value, " \t\r\n")] = 0;
+        same = same_key(value, key);
+    }
+    explicit_bzero(buf, sizeof buf);
+    return same;
+}
 static int identity_free(const void *owner, const char *own_path, const struct wb_reg *r) {
     const struct wb *w = owner;
     DIR *d = opendir(w->etc);
@@ -368,6 +389,11 @@ static int identity_free(const void *owner, const char *own_path, const struct w
         struct dirent *e = readdir(d);
         if (!e) { ok = !errno; break; }
         size_t n = strlen(e->d_name);
+        if (*r->priv && ((n > 5 && !strcmp(e->d_name + n - 5, ".conf")) ||
+                         (n > 10 && !strcmp(e->d_name + n - 10, ".conf.next")))) {
+            if (conf_uses_key(dirfd(d), e->d_name, r->priv)) break;
+            continue;
+        }
         int reg = n > 4 && !strcmp(e->d_name + n - 4, ".reg"), stage = n > 7 && !strcmp(e->d_name + n - 7, ".rotate"),
             partial = n > 8 && !strcmp(e->d_name + n - 8, ".pending");
         if (!reg && !stage && !partial)

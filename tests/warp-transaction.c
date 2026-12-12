@@ -978,6 +978,11 @@ int main(int argc, char **argv) {
     assert(!wb_reg_save("other.pending", &partial));
     assert(!identity_free(&w, w.scan.reg_path, &partial));
     assert(!unlink("other.pending") && identity_free(&w, w.scan.reg_path, &partial));
+    /* Слот всё ещё работает из .conf, но его .reg потерян. */
+    struct wb_conf orphan = {.reg = &foreign, .endpoint = "192.0.2.9:500", .addr = 1};
+    assert(!wb_conf_write("other-1.conf", &orphan));
+    assert(!identity_free(&w, w.scan.reg_path, &foreign));
+    assert(!unlink("other-1.conf") && identity_free(&w, w.scan.reg_path, &foreign));
     FILE *old_mask = fopen("mask", "w");
     assert(old_mask && fputs("5\n", old_mask) >= 0 && !fclose(old_mask));
     struct wb_pair old_pair = mask_load(&w);
