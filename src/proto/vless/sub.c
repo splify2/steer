@@ -1161,6 +1161,12 @@ static void clash_xhttp(const struct yflat *f, struct vless_node *n) {
         off += k;
     }
     if (off > 1) { strcpy(extra + off, "}"); sl_parse_extra(n, extra); }
+    const char prefix[] = "xhttp-opts.headers.";
+    for (size_t i = 0; i < f->n; i++) {
+        const char *k = yf_k(f, i);
+        if (!strncmp(k, prefix, sizeof prefix - 1) &&
+            sl_xh_add_header(n, k + sizeof prefix - 1, yf_v(f, i))) n->headers_bad = 1;
+    }
 }
 
 /* Плоский узел → узел vless. 1 — это vless и он записан в n. */

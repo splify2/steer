@@ -44,8 +44,41 @@ static const char *xhttp_query(const struct tr_node *n) {
     return q && q[1] ? q : "";
 }
 
-static const char *stream_type(const struct tr_node *n) {
-    return n->headers && !strcmp(n->headers, SL_XH_NO_GRPC) ? NULL : "application/grpc";
+/* Для GET и каждого POST настройки берём заново, в том числе при повторном
+ * открытии потока. Ничего из временного массива h2_packet не сохраняет. */
+static int xh_request(const struct tr_node *n, struct h2 *h, const struct h2_io *io,
+                      const char *authority, const char *path, const char *ref,
+                      int method, const char *length) {
+    const char *p = n->headers ? n->headers : "";
+    if (sl_xh_layout_of(p) != SL_XH_DEFAULT) p = "";
+    int no_grpc = !strncmp(p, SL_XH_NO_GRPC, sizeof(SL_XH_NO_GRPC) - 1);
+    if (no_grpc) p += sizeof(SL_XH_NO_GRPC) - 1;
+    int stream = method == H2_POST && !length;
+    const char *ctype = stream && !no_grpc ? "application/grpc" : NULL;
+    if (!*p && stream) {
+        if (io) return h2_start_ex(h, io, authority, path, ctype, ref, method, 0, 1);
+        return h2_next(h, authority, path, ctype, ref, method);
+    }
+    char buf[sizeof(((struct vless_node *)0)->headers)];
+    /* Минимум три байта на пару, одно служебное поле и признак конца. */
+    struct h2_header fields[sizeof buf / 3 + 2];
+    size_t count = 0;
+    if (length) fields[count++] = (struct h2_header){"content-length", length};
+    if (ctype) fields[count++] = (struct h2_header){"content-type", ctype};
+    if (*p) {
+        if (strlen(p) >= sizeof buf) return H2_ETOOBIG;
+        strcpy(buf, p);
+        char *next = buf, *line;
+        while ((line = strsep(&next, "\n")) && *line) {
+            char *value = strchr(line, ':');
+            if (!value || value == line) return H2_EPROTO;
+            *value++ = 0;
+            if (ctype && !strcmp(line, "content-type")) continue;
+            fields[count++] = (struct h2_header){line, value};
+        }
+    }
+    fields[count] = (struct h2_header){NULL, NULL};
+    return h2_packet(h, io, authority, path, ref, method, method == H2_GET, count ? fields : NULL);
 }
 
 /* Режим xhttp узла. Пусто и «auto» решаются как у клиента Xray (splithttp/dialer.go): stream-one
@@ -238,9 +271,8 @@ static int body_request(struct xh_state *x, struct h2 *h, const struct h2_io *io
     }
     if (n < 0 || (size_t)n >= sizeof path) return H2_ETOOBIG;
     snprintf(size, sizeof size, "%zu", length);
-    struct h2_header fields[] = {{"content-length", size}, {NULL, NULL}};
-    return h2_packet(h, io, x->authority, path, referer, seq < 0 ? H2_GET : H2_POST,
-                     seq < 0, seq < 0 ? NULL : fields);
+    return xh_request(&x->node, h, io, x->authority, path, referer,
+                      seq < 0 ? H2_GET : H2_POST, seq < 0 ? NULL : size);
 }
 
 /* ---- вторая связь: под выгрузку ------------------------------------------------------- */
@@ -398,14 +430,10 @@ static int up_request(struct transport *t, long long seq, const unsigned char *r
     /* Content-Type: application/grpc только у запроса stream-up. Xray ставит его на запросы потока
      * (stream-up, stream-one), на куски packet-up — никогда; сервер его не проверяет, но кусок с
      * ним не похож на кусок Xray. */
-    const char *ctype = stream_type(&x->node);
-    if (!u->started) {
-        int rc = h2_start_ex(&u->h2, &io, x->authority, path, ctype, ref, H2_POST, 0, 1);
-        if (rc) return rc;
-        u->started = 1;
-        return 0;
-    }
-    return h2_next(&u->h2, x->authority, path, ctype, ref, H2_POST);
+    int rc = xh_request(&x->node, &u->h2, u->started ? NULL : &io,
+                        x->authority, path, ref, H2_POST, NULL);
+    if (!rc) u->started = 1;
+    return rc;
 }
 
 /* Поднять выгрузку, если она нужна этому режиму. Для stream-one не делает ничего: там
@@ -493,8 +521,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
         char target[512];
         int k = snprintf(target, sizeof target, "%s%s", path, xhttp_query(n));
         if (k < 0 || (size_t)k >= sizeof target) return H2_ETOOBIG;
-        return h2_start_ex(&t->h2, &io, authority, target, stream_type(n), ref,
-                           H2_POST, 0, 1);
+        return xh_request(n, &t->h2, &io, authority, target, ref, H2_POST, NULL);
     }
 
     /* Без случайного UUID разные сессии получили бы один и тот же путь. */

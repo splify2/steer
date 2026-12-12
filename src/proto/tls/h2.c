@@ -207,6 +207,12 @@ uint32_t h2_oldest_open(const struct h2 *h) {
 
 #define H2_PACKET_HEADERS_MAX 9216
 
+static const char *header_value(const struct h2_header *fields, const char *name) {
+    for (const struct h2_header *f = fields; f && f->name; f++)
+        if (!strcmp(f->name, name)) return f->value;
+    return NULL;
+}
+
 /* HEADERS одного запроса. Псевдозаголовки обязаны идти первыми и в этом порядке.
  *
  * Вынесено из h2_start потому, что запросов на соединении стало больше одного: packet-up
@@ -228,23 +234,41 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
     hp_field(&hp, HP_AUTHORITY, authority);
     if (content_type) hp_field(&hp, HP_CONTENT_TYPE, content_type);
     if (browser) {
-        /* Порядок — как у Chrome: приметы клиента, потом кто он, потом чего хочет и откуда
-         * пришёл. Referer здесь же, среди прочих, а не отдельно: в нём едет набивка xhttp, и
-         * стоять он должен там, где браузер его и ставит. */
-        hp_new(&hp, "sec-ch-ua", UA_CH_CHROME);
-        hp_new(&hp, "sec-ch-ua-mobile", "?0");
-        hp_new(&hp, "sec-ch-ua-platform", "\"Windows\"");
-        hp_new(&hp, "dnt", "1");
-        hp_field(&hp, HP_USER_AGENT, UA_CHROME);
-        hp_field(&hp, HP_ACCEPT, "*/*");
-        hp_new(&hp, "sec-fetch-site", "same-origin");
-        hp_new(&hp, "sec-fetch-mode", "cors");
-        hp_new(&hp, "sec-fetch-dest", "empty");
+        /* TryDefaultHeadersWith(..., "fetch"). Если User-Agent задан
+         * буквально, Xray оставляет только заголовки из конфига и набивку. */
+        const char *ua = header_value(headers, "user-agent");
+        int chrome = !ua || !strcmp(ua, "chrome");
+        int edge = ua && !strcmp(ua, "edge");
+        int firefox = ua && !strcmp(ua, "firefox");
+        int safari = ua && !strcmp(ua, "safari");
+        int defaults = chrome || edge || firefox || safari;
+        if (chrome || edge) {
+            if (!header_value(headers, "sec-ch-ua")) hp_new(&hp, "sec-ch-ua", edge ? UA_CH_EDGE : UA_CH_CHROME);
+            if (!header_value(headers, "sec-ch-ua-mobile")) hp_new(&hp, "sec-ch-ua-mobile", "?0");
+            if (!header_value(headers, "sec-ch-ua-platform")) hp_new(&hp, "sec-ch-ua-platform", "\"Windows\"");
+        }
+        if (defaults && !safari && !header_value(headers, "dnt")) hp_new(&hp, "dnt", "1");
+        if (chrome) ua = UA_CHROME;
+        else if (edge) ua = UA_EDGE;
+        else if (firefox) ua = UA_FIREFOX;
+        else if (safari) ua = UA_SAFARI;
+        else if (!strcmp(ua, "curl")) ua = UA_CURL;
+        else if (!strcmp(ua, "golang")) ua = "Go-http-client/2.0";
+        hp_field(&hp, HP_USER_AGENT, ua);
+        if (defaults) {
+            if (!header_value(headers, "accept")) hp_field(&hp, HP_ACCEPT, "*/*");
+            if (!header_value(headers, "sec-fetch-site")) hp_new(&hp, "sec-fetch-site", "same-origin");
+            if (!header_value(headers, "sec-fetch-mode")) hp_new(&hp, "sec-fetch-mode", "cors");
+            if (!header_value(headers, "sec-fetch-dest")) hp_new(&hp, "sec-fetch-dest", "empty");
+        }
         if (referer) hp_field(&hp, HP_REFERER, referer);
-        hp_field(&hp, HP_ACCEPT_LANG, "en-US,en;q=0.9");
-        hp_new(&hp, "priority", "u=1, i");
-        hp_field(&hp, HP_CACHE_CTRL, "no-cache");
-        hp_new(&hp, "pragma", "no-cache");
+        if (defaults) {
+            if (!header_value(headers, "accept-language"))
+                hp_field(&hp, HP_ACCEPT_LANG, firefox ? "en-US,en;q=0.5" : "en-US,en;q=0.9");
+            if (!header_value(headers, "priority")) hp_new(&hp, "priority", firefox ? "u=4" : safari ? "u=3, i" : "u=1, i");
+            if (!header_value(headers, "cache-control")) hp_field(&hp, HP_CACHE_CTRL, "no-cache");
+            if (!header_value(headers, "pragma")) hp_new(&hp, "pragma", "no-cache");
+        }
     } else {
         if (referer) hp_field(&hp, HP_REFERER, referer);
         /* te: trailers — единственный заголовок из «запрещённых для HTTP/2», который
@@ -253,7 +277,7 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
         if (!headers) hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
     }
     for (const struct h2_header *f = headers; f && f->name; f++)
-        hp_new(&hp, f->name, f->value);
+        if (!browser || strcmp(f->name, "user-agent")) hp_new(&hp, f->name, f->value);
     if (hp.n > hp.cap) return -1;
 
     /* END_STREAM по требованию вызывающего. У постоянного потока его нет: тело запроса —

@@ -1712,6 +1712,15 @@ int main(void) {
         n = vless_parse_sub(XO("{\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"bad\\r\\nfield\"}}"),
                             nodes, 4, &st);
         check_n("gRPC: перенос строки в user_agent", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"extra\":{\"headers\":{\"X-Lab\":\"1\"}}}}"),
+                            nodes, 4, &st);
+        check("XHTTP: заголовок из extra", "x-lab:1\n", n ? nodes[0].headers : "");
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"headers\":{\"X-Lab\":\"a\\nb\"}}}"),
+                            nodes, 4, &st);
+        check_n("XHTTP: перенос строки в заголовке", 0, (long)n);
+        n = vless_parse_sub(XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"headers\":{\"Content-Length\":\"1\"}}}"),
+                            nodes, 4, &st);
+        check_n("XHTTP: нельзя подменить длину POST", 0, (long)n);
         struct vless_node nd;
         check_n("link splithttp", 0, vless_parse_url("vless://u@h:443?type=splithttp&path=/split", &nd));
         check("link splithttp: transport", "xhttp", nd.type);

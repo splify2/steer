@@ -60,7 +60,6 @@ static inline void sl_set_pct_nf(struct vless_node *n, const char *what, char *d
     if (t != sb) free(t);
 }
 #define SL_SET_PCT(n, f, v, l) sl_set_pct_nf((n), #f, (n)->f, sizeof((n)->f), (v), (l))
-/* Снять с конца строки неполную последовательность UTF-8. */
 /* Полные имена uTLS длиннее поля fp. Храним короткое имя того же профиля. */
 static inline void sl_set_fp(struct vless_node *n, const char *fp) {
     if (!strcasecmp(fp, "hellofirefox_148")) fp = "firefox";
@@ -68,6 +67,7 @@ static inline void sl_set_fp(struct vless_node *n, const char *fp) {
     sl_set_field(n->fp, sizeof n->fp, fp, strlen(fp));
 }
 
+/* Снять с конца строки неполную последовательность UTF-8. */
 void sl_utf8_trim_tail(char *s);
 /* Имя узла: процентная форма, обрезка по буферу без оборванных знаков. */
 void sl_set_name(char *dst, size_t n, const char *src);
@@ -118,6 +118,46 @@ static inline enum sl_xh_layout sl_xh_layout_of(const char *stored) {
     if (stored && !strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1)) return SL_XH_HEADER;
     return SL_XH_DEFAULT;
 }
+static inline int xh_header_forbidden(const char *name) {
+    const char *const forbidden[] = { "connection", "content-length", "host", "keep-alive",
+                                      "proxy-connection", "te", "transfer-encoding", "upgrade" };
+    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; i++)
+        if (!strcmp(name, forbidden[i])) return 1;
+    return 0;
+}
+
+/* У обычного XHTTP после необязательного признака noGRPCHeader хранятся
+ * пары «имя:значение». Имена на проводе HTTP/2 только в нижнем регистре. */
+static inline int sl_xh_add_header(struct vless_node *n, const char *name, const char *value) {
+    char key[sizeof n->headers];
+    size_t len = strlen(name), used = strlen(n->headers);
+    if (!len || used + len + strlen(value) + 2 >= sizeof n->headers ||
+        sl_xh_layout_of(n->headers) != SL_XH_DEFAULT) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = name[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+            !strchr("!#$%&'*+-.^_`|~", c)) return -1;
+        key[i] = (char)c;
+    }
+    key[len] = 0;
+    if (xh_header_forbidden(key)) return -1;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return -1;
+    if (!strcmp(key, "referer")) return 0;   /* Его задаёт набивка. */
+    for (const char *p = n->headers; *p; ) {
+        if (!strncmp(p, key, len) && p[len] == ':') return -1;
+        p = strchr(p, '\n');
+        if (!p) return -1;
+        p++;
+    }
+    memcpy(n->headers + used, key, len);
+    n->headers[used + len] = ':';
+    strcpy(n->headers + used + len + 1, value);
+    strcat(n->headers, "\n");
+    return 0;
+}
+
 struct sl_xh_headers {
     char session[32], seq[32], uplink[32], padding[32], padding_header[32];
     char method, pad_method;  /* g/p — GET/POST, t/x — tokenish/repeat-x */

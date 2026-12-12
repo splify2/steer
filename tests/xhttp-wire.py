@@ -153,3 +153,21 @@ print('xhttp-wire: параметры пути и noGRPCHeader совпали')
 body_profile('path: /exchange/\nx-padding-bytes: 0',
              ['/exchange/' + session + suffix for suffix in ('', '/0', '/1')],
              ['https://node.example/exchange/?x_padding=' + 'X'*n for n in (100, 325, 550)])
+
+# Одни и те же заголовки нужны на GET, на первом и на последующих POST.
+custom = '''path: /lab
+headers:
+  X-Lab: ready
+  Accept: text/plain'''
+for _, h, _, _ in requests(custom):
+    assert h.get('x-lab') == 'ready' and h['accept'] == 'text/plain', h
+    assert 'Chrome/' in h['user-agent']
+for count, mode in enumerate(('stream-one', 'stream-up'), 1):
+    for _, h, _, _ in requests(custom + f'\nmode: {mode}\nno-grpc-header: true', stream=count):
+        assert h.get('x-lab') == 'ready' and 'content-type' not in h, h
+link = ('vless://u@h:443?extra=%7B%22headers%22%3A%7B%22User-Agent%22%3A%22lab%2F1%22%2C'
+        '%22X-Id%22%3A%22a%3Ab%22%7D%7D&type=xhttp&mode=stream-one')
+h = requests('', stream=1, source=link)[0][1]
+assert h.get('user-agent') == 'lab/1' and h.get('x-id') == 'a:b', h
+assert 'sec-ch-ua' not in h and h.get('content-type') == 'application/grpc'
+print('xhttp-wire: дополнительные заголовки переданы без дублей')

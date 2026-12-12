@@ -140,6 +140,14 @@ struct h2 {
     "\"Google Chrome\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
     "\", \"Not)A;Brand\";v=\"24\""
 
+#define UA_SAFARI \
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " \
+    "Version/26.6 Safari/605.1.15"
+#define UA_CH_EDGE \
+    "\"Microsoft Edge\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
+    "\", \"Not)A;Brand\";v=\"24\""
+#define UA_CURL "curl/8.20.0"
+
 /* Сколько места обязан дать вызывающий h2_read. В одной записи TLS приезжает до 16384
  * байт, и все они могут оказаться телом DATA — плюс перенесённый обрывок заголовка.
  * Меньший буфер означал бы H2_ETOOBIG на совершенно законном кадре. */

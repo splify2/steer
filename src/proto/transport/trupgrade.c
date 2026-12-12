@@ -254,14 +254,6 @@ static void hm_set_empty(struct hmap *m, const char *k, const char *v) {
  * значением формулы на сентябрь 2026 при срединном сдвиге. Edge у Xray — ChromeUA и сразу, без
  * пробела, «Edg/…»: так в browser.go, так и здесь. sec-ch-ua у Edge собран правилом
  * getGreasedChUa для версии 149 (перестановка {2,1,0}, та же поддельная марка, что у Chrome). */
-#define UA_SAFARI \
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " \
-    "Version/26.6 Safari/605.1.15"
-#define UA_CH_EDGE \
-    "\"Microsoft Edge\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Not)A;Brand\";v=\"24\""
-#define UA_CURL "curl/8.20.0"
-
 enum browser { BR_CHROME, BR_EDGE, BR_FIREFOX, BR_SAFARI, BR_CURL, BR_GOLANG };
 
 /* applyMasqueradedHeaders(header, browser, "ws") — построчно. */

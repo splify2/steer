@@ -156,18 +156,19 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                             client["grpcSettings"] = dict(stream["grpcSettings"], authority="front.example", user_agent="lab/1")
                         if a.network == "xhttp":
                             client["xhttpSettings"] = {"mode": mode, "path": "/lab?key=1", "host": "front.example",
-                                "extra": {"xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True}}
+                                "extra": {"xPaddingBytes": a.xhttp_padding, "noGRPCHeader": True,
+                                          "headers": {"X-Lab": "ready", "User-Agent": "firefox"}}}
                         ob = {"protocol": "vless", "settings": {"id": user, "address": "test.example", "port": port,
                               "encryption": "none"}, "streamSettings": client}
                     env["STEER_TEST_SUB"] = json.dumps({"outbounds": [ob]})
                     if mode == "packet-up":
                         env["STEER_TEST_SUB"] = ("proxies:\n  - {type: vless, uuid: " + user +
                             ", server: test.example, port: 443, network: xhttp, tls: true, servername: localhost, "
-                            "xhttp-opts: {path: '/lab?key=1', host: front.example, x-padding-bytes: " + a.xhttp_padding + "}}")
+                            "xhttp-opts: {path: '/lab?key=1', host: front.example, headers: {X-Lab: ready}, x-padding-bytes: " + a.xhttp_padding + "}}")
                     if mode == "stream-one":
                         link = (f"vless://{user}@test.example:{port}?type=xhttp&mode=stream-one&host=front.example"
                                 "&security=tls&sni=localhost&path=%2Flab%3Fkey%3D1&x_padding_bytes=" + a.xhttp_padding +
-                                "&extra=%7B%22noGRPCHeader%22%3A+true%7D")
+                                "&extra=%7B%22noGRPCHeader%22%3A+true%2C%22headers%22%3A%7B%22X-Lab%22%3A%22ready%22%7D%7D")
                         env["STEER_TEST_SUB"] = base64.b64encode(link.encode()).decode()
                 subprocess.run(command,check=True,timeout=15,env=env)
                 print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)

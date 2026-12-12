@@ -306,17 +306,17 @@ static const char *const xh_names[] = {
     "downloadSettings", "sessionPlacement", "sessionIDPlacement", "seqPlacement",
     "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
     "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
-    "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader", "headers"
+    "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader"
 };
 #define XH_KEYS (sizeof xh_names / sizeof *xh_names)
-struct xh_opts { const char *at[XH_KEYS]; };
+struct xh_opts { const char *at[XH_KEYS], *headers; };
 
 static void xh_collect(struct xh_opts *opts, const char *raw) {
     struct sj j = { .p = raw };
     int first = 1;
     char k[48];
     while (sj_obj_key(&j, &first, k, sizeof k) == 0) {
-        sj_ws(&j);
+        if (!strcasecmp(k, "headers")) opts->headers = j.p;
         for (size_t i = 0; i < XH_KEYS; i++) {
             if (!strcasecmp(k, xh_names[i])) {
                 opts->at[i] = j.p;
@@ -376,14 +376,6 @@ static int xh_key(const struct xh_opts *json, const char *option, const char *fa
     return 0;
 }
 
-static int xh_header_forbidden(const char *name) {
-    const char *const forbidden[] = { "connection", "content-length", "host", "keep-alive",
-                                      "proxy-connection", "te", "transfer-encoding", "upgrade" };
-    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; i++)
-        if (!strcmp(name, forbidden[i])) return 1;
-    return 0;
-}
-
 static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
     if (!xh_is_value(json, "xPaddingObfsMode", "true") || !xh_is_value(json, "seqPlacement", "query"))
         return -1;
@@ -436,6 +428,18 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
     if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
     if (xh_is_value(&opts, "noGRPCHeader", "true") && !n->headers[0])
         strcpy(n->headers, SL_XH_NO_GRPC);
+    if (opts.headers && !strcmp(n->type, "xhttp")) {
+        struct sj j = { .p = opts.headers };
+        int first = 1, rc;
+        char key[sizeof n->headers], value[sizeof n->headers];
+        while ((rc = sj_obj_key(&j, &first, key, sizeof key)) == 0) {
+            if (sj_str(&j, value, sizeof value) || j.cut || sl_xh_add_header(n, key, value)) {
+                n->headers_bad = 1;
+                break;
+            }
+        }
+        if (rc < 0) n->headers_bad = 1;
+    }
     char v[32];
     if (xh_value(&opts, "xPaddingBytes", v, sizeof v) > 0) sl_pad_range(n, v);
     if (xh_value(&opts, "scMaxEachPostBytes", v, sizeof v) > 0) sl_post_range(n, v);
@@ -988,6 +992,10 @@ int sl_link_usable_pre(struct vless_node *n) {
     }
     if (n->tcp_http && !strcmp(n->type, "tcp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "tcp headerType=http не поддержан");
+        return 1;
+    }
+    if (n->headers_bad && !strcmp(n->type, "xhttp")) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "негодные headers у xhttp");
         return 1;
     }
     enum sl_xh_layout layout = sl_xh_layout_of(n->headers);
