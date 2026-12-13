@@ -45,6 +45,7 @@
 #include "xshake.h"
 #include "xsprovider.h"
 #include "xsservice.h"
+#include "xschannel.h"
 #include "xsquic.h"
 #include "xsroute.h"
 #include "xsstream.h"
@@ -119,7 +120,15 @@ static _Atomic int g_mtu_pub;
  * называется ПИРОМ. Причина простая: `xs_peer` в xsconf.h — уже занято, там это пир ИЗ
  * КОНФИГУРАЦИИ, и два разных `peer` в одном файле читались бы хуже, чем одно историческое имя.
  * Здесь `spoke` — состояние НАШЕЙ стороны (соединение, ключи, буферы одного воркера). */
+struct rhythm {
+    uint8_t key[13], score[2];
+    long long at[2];
+};
+
 struct spoke {
+    long long priority_until;
+    struct xs_datagrams packets;
+    int dg;
     /* Конфигурация и секреты — ОДНИ на все воркеры, по указателю. Копия у каждого означала бы
      * четыре копии приватного ключа в памяти вместо одной. */
     const struct xs_conf *conf;
@@ -266,14 +275,30 @@ static int scale_sample(struct plateau *p, long long now, uint64_t rate, int lim
     return p->expanded ? XS_CONNS_MAX : 1;
 }
 
-static ssize_t flow_read(struct spoke *s, uint8_t *b, size_t cap) {
+static int interactive(const uint8_t *p, size_t n, int rx, long long now);
+
+static ssize_t flow_read(struct spoke *s, uint8_t *b, size_t cap, long long now, int *priority) {
+    *priority = 0;
     if (!s->conf->trust.enabled) return tun_read_packet(&s->tun, b, cap);
     if (s->conn_id) return recv(flow_pair[s->conn_id][1], b, cap, MSG_DONTWAIT);
     for (unsigned i=0; i<32; i++) {
         ssize_t n = tun_read_packet(&s->tun, b, cap);
-        if (n <= 0 || flow_target == 1) return n;
-        unsigned id = xs_flow_hash(b,(size_t)n) % XS_CONNS_MAX;
-        if (!id || !flow_live[id]) return n;
+        if (n <= 0) return n;
+        /* Классификация выполняется один раз, до распределения потоков.
+         * Срочный пакет остаётся на основном пути и может уйти DATAGRAM. */
+        if (interactive(b, (size_t)n, 0, now)) {
+            s->priority_until = now + 2000;
+            *priority = 1;
+            return n;
+        }
+        if (flow_target == 1) return n;
+        unsigned ids[XS_CONNS_MAX], count = 0;
+        if (now >= s->priority_until) ids[count++] = 0;
+        for (unsigned j = 1; j < XS_CONNS_MAX; j++)
+            if (flow_live[j]) ids[count++] = j;
+        if (!count) return n;
+        unsigned id = ids[xs_flow_hash(b, (size_t)n) % count];
+        if (!id) return n;
         if (send(flow_pair[id][0],b,(size_t)n,MSG_DONTWAIT|MSG_NOSIGNAL) != n) s->dropped++;
     }
     return -1;
@@ -1135,10 +1160,41 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
  * Вынесено в функцию, потому что кадр теперь приходит двумя путями: одиночной записью и внутри
  * пачки, которую разбор отдаёт по одному через обратный вызов. Две копии этой обработки означали бы
  * два места, где можно по-разному ошибиться в том, что делать с внутренним пакетом. */
+/* Адреса и порты упорядочены относительно локального устройства.
+ * Прямая адресация ограничивает память, коллизия сбрасывает оценку. */
+static int interactive(const uint8_t *p, size_t n, int rx, long long now) {
+    /* Ответ на пакет может прийти через другое соединение. */
+    static struct rhythm flows[256];
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (n<28 || p[0]!=0x45 || (p[6]&63) || p[7] || (p[9]!=6 && p[9]!=17)) return 0;
+    uint8_t key[13]={p[9]};
+    for (int i=0;i<2;i++) {
+        memcpy(key+1+4*i,p+12+4*(i^rx),4);
+        memcpy(key+9+2*i,p+20+2*(i^rx),2);
+    }
+    unsigned h=0;
+    for (unsigned i=0;i<sizeof key;i++) h=h*31+key[i];
+    struct rhythm *r=&flows[h%256];
+    pthread_mutex_lock(&lock);
+    if (memcmp(key,r->key,sizeof key)) {
+        memset(r,0,sizeof *r);
+        memcpy(r->key,key,sizeof key);
+    }
+    long long gap=now-r->at[rx];
+    r->at[rx]=now;
+    if (gap>250 || n>768) r->score[rx]=0;
+    else if (gap>=5 && gap<=50 && r->score[rx]<20) r->score[rx]++;
+    else if ((gap<5 || gap>50) && r->score[rx]) r->score[rx]--;
+    int fast = n<=768 && r->score[0]>=6 && r->score[1]>=6 && now-r->at[1-rx]<250;
+    pthread_mutex_unlock(&lock);
+    return fast;
+}
+
 static void spoke_frame(struct spoke *s, const uint8_t *pt, size_t pn, const char *dev,
                         long long now) {
     enum xs_kind kind = xs_frame_kind(pt, pn);
     if (kind == XS_IPV4 || kind == XS_IPV6) {
+        if (s->conf && s->conf->trust.enabled) interactive(pt,pn,1,now);
         xs_mss_clamp((uint8_t *)(uintptr_t)pt, pn, s->mtu);
         /* Отдача идёт через склейку: восемь пакетов одного потока уезжают одной записью, и
          * ядро проходит стек один раз вместо восьми. Условия склейки строгие, всё
@@ -1208,6 +1264,9 @@ static void spoke_frame_cb(void *ctx, const uint8_t *f, size_t n) {
 static void stream_down_why(struct spoke *s, const char *why) {
     if (s->conn_id) flow_live[s->conn_id] = 0;
     else if (s->conf && s->conf->trust.enabled) flow_target = 1;
+    if (s->packets.service) xs_datagrams_stop(&s->packets);
+    if (s->quic && s->dg>=0) close(s->dg);
+    s->dg=-1;
     /* Счётчик и причина — те же, что у поддельного TCP, и по тем же основаниям: снаружи режим
      * транспорта не виден, а «сколько раз чинилось» человек спрашивает одинаково про оба.
      * Событие — тоже по факту смены состояния (s->up был установлен). */
@@ -1415,7 +1474,8 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * и в тех же числах называет реализация на Go. */
     int say = XS_MTU_DEF;
     if (s->mtu_cap > 0 && s->mtu_cap < say) say = s->mtu_cap;
-    int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni, say, s->conn_id,
+    int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni, say,
+                                s->conn_id | (s->quic && s->dg>=0 ? XS_FLAG_DATAGRAM : 0),
                                 s->txb, sizeof(s->txb), &hn);
     if (rc != 0) {
         fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc);
@@ -1491,6 +1551,8 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * сторон одинаково, то есть отказ не проявился бы вовсе, а прямая секретность исчезла. */
     uint8_t troot[32], rroot[32];
     xs_hs_roots(&hs, troot, rroot);
+    if (!rc && s->quic && s->dg>=0 && (hs.peer.flags & XS_FLAG_DATAGRAM))
+        rc=xs_tun_datagrams(&s->packets,troot,rroot,s->tx.aead,s->channel.until);
     xs_hs_wipe(&hs);
     if (rc != 0) {
         volatile uint8_t *a = troot, *b = rroot;
@@ -1593,13 +1655,14 @@ static void *stream_main(struct spoke *s) {
             fprintf(stderr, LOG_I "подключаюсь к хабу в режиме потока\n");
             int fd = -1;
             s->quic = 0;
+            s->dg=-1;
 #ifdef STEER_NET1_PLUGIN_xsteer
             if (s->conf->trust.enabled && strcmp(s->conf->transport, "tcp") &&
                 (xs_now_ms() >= s->retry_udp || !strcmp(s->conf->transport, "quic"))) {
                 struct qc_cfg q = { .host = s->conf->peer[0].endpoint, .port = (uint16_t)stream_port(s),
                     .sni = s->conf->sni, .insecure = 1, .brutal_bps = s->conf->brutal_bps,
                     .sock_mark = s->sock_mark, .mark_required = s->mark_required };
-                fd = xs_quic_profile(s->conf, &q, NULL);
+                fd = xs_quic_profile(s->conf, &q, &s->dg);
                 s->quic = fd >= 0;
                 s->retry_udp = xs_now_ms() + 60000;
             }
@@ -1636,11 +1699,25 @@ static void *stream_main(struct spoke *s) {
          * не уехал, следующую запись отправлять нельзя (половина записи в потоке это не
          * потерянный пакет, а разъехавшийся поток). */
         int busy = xs_stream_busy(s->st);
-        struct pollfd fds[2] = { { input, busy ? 0 : POLLIN, 0 },
-                                 { s->st->fd, (short)(POLLIN | (busy ? POLLOUT : 0)), 0 } };
-        int n = poll(fds, 2, resume_rx ? 0 : XSC_TICK_MS);
+        struct pollfd fds[3] = { { input, busy ? 0 : POLLIN, 0 },
+                                 { s->st->fd, (short)(POLLIN | (busy ? POLLOUT : 0)), 0 },
+                                 { s->packets.service ? s->dg : -1, POLLIN, 0 } };
+        int n = poll(fds, 3, resume_rx ? 0 : XSC_TICK_MS);
         long long now = xs_now_ms();
         if (n < 0 && errno != EINTR) break;
+        /* DATAGRAM обслуживается до очереди потока, не более восьми за круг. */
+        if (n>0 && (fds[2].revents&POLLIN)) {
+            uint8_t pkt[1133];
+            for (int i=0;i<8;i++) {
+                ssize_t k=recv(s->dg,pkt,sizeof pkt,MSG_DONTWAIT);
+                if (k<0) break;
+                if (xs_datagram_open(&s->packets,pkt,(size_t)k) ||
+                    xs_frame_kind(pkt+16,(size_t)k-32)!=XS_IPV4) { s->dropped++; continue; }
+                s->stream_rx=now;
+                spoke_frame(s,pkt+16,(size_t)k-32,dev,now);
+                tun_gro_flush(&s->tun,&s->gro);
+            }
+        }
         if (busy && xs_stream_flush(s->st) < 0) {
             fprintf(stderr, LOG_W "поток оборвался при досылке записи\n");
             stream_down(s);
@@ -1661,11 +1738,24 @@ static void *stream_main(struct spoke *s) {
             unsigned long long payload = 0;
             /* Пачка всегда полного размера: разрезанных записей в потоке не бывает, поэтому
              * обратной связи по сборке (и схлопывания пачки) здесь нет вовсе. */
-            while (frames < XS_BATCH_FRAMES_MAX) {
+            int urgent=0;
+            while (frames < XS_BATCH_FRAMES_MAX && urgent<8) {
                 if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
-                ssize_t r = flow_read(s, pay + off + 2, (size_t)s->mtu);
+                int priority;
+                ssize_t r = flow_read(s, pay + off + 2, (size_t)s->mtu, now, &priority);
                 if (r <= 0) break;
                 xs_mss_clamp(pay + off + 2, (size_t)r, s->mtu);
+                if (s->packets.service && priority) {
+                    uint8_t pkt[1132];
+                    memcpy(pkt+16,pay+off+2,(size_t)r);
+                    if (!xs_datagram_seal(&s->packets,pkt,(size_t)r) &&
+                        send(s->dg,pkt,(size_t)r+32,MSG_DONTWAIT|MSG_NOSIGNAL)==r+32) {
+                        s->up_pkts++; s->up_bytes+=(unsigned long long)r;
+                        last_tx=now;
+                    } else s->dropped++;
+                    urgent++;
+                    continue;
+                }
                 pay[off] = (uint8_t)((size_t)r >> 8);
                 pay[off + 1] = (uint8_t)((size_t)r & 0xFF);
                 off += 2 + (size_t)r;

@@ -352,6 +352,7 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     cc.our_priv = sec->priv;
     cc.pay.ver = XS_PROTO_VER;
     cc.pay.flags = (uint8_t)((conn_id & 0x07) | XS_FLAG_SPLIT | hs->provider_flag);
+    if (sec->provider && (conn_id & XS_FLAG_DATAGRAM)) cc.pay.flags |= XS_FLAG_DATAGRAM;
     cc.pay.mtu = (uint16_t)mtu;
     cc.pay.stamp = (uint64_t)time(NULL);
 

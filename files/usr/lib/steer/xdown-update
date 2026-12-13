@@ -1,0 +1,27 @@
+#!/bin/sh
+# Запуск из cron. Состояние хранится в закрытом каталоге администратора.
+set -eu
+umask 077
+[ "$#" = 4 ] || { echo "xdown-update профиль s2p-имя-арх открытый-ключ начальная-версия" >&2; exit 2; }
+case "$2" in *[!a-z0-9_-]*|'') exit 2 ;; esac
+dir=/etc/steer/xdown
+mkdir -p "$dir"
+mkdir "$dir/$2.lock" || exit 1
+trap 'rmdir "$dir/$2.lock"' EXIT
+work=$(mktemp -d)
+trap 'rm -f "$work/package.s2p" "$work/package.s2p.part" "$dir/$2.tmp"; rmdir "$work" "$dir/$2.lock"' EXIT
+floor=$4
+case "$floor" in *[!0-9]*|''|0?*) exit 2 ;; esac
+if [ -f "$dir/$2" ]; then
+    stored=$(cat "$dir/$2")
+    case "$stored" in *[!0-9]*|''|0?*) exit 1 ;; esac
+    # Сравнение десятичных u64 без округления или переполнения shell.
+    if [ "${#stored}" -gt "${#floor}" ] || {
+        [ "${#stored}" -eq "${#floor}" ] && [ "$(printf '%s\n' "$stored" "$floor" | LC_ALL=C sort | tail -n 1)" = "$stored" ]
+    }; then floor=$stored; fi
+fi
+build=$(steer xsteer-s2p "$1" "$2" "$3" "$floor" "$work/package.s2p")
+case "$build" in *[!0-9]*|'') exit 1 ;; esac
+printf '%s\n' "$build" > "$dir/$2.tmp"
+steer plugin install --file "$work/package.s2p"
+mv "$dir/$2.tmp" "$dir/$2"

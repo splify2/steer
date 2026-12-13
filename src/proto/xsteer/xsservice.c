@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 #include "xsservice.h"
@@ -401,6 +402,266 @@ static int service_connect(const struct xs_conf *c) {
 done:
     if (fd >= 0) close(fd);
     return -1;
+}
+
+/* Каждый поток имеет собственные IK, буфер и состояние эпох. Между
+ * потоками делятся только таблица заданий и дескриптор для pwrite. */
+struct xd_job {
+    const struct xs_conf *conf;
+    struct xp_list *nodes;
+    pthread_mutex_t lock;
+    unsigned next, count, size, piece;
+    int fd;
+    uint8_t id[32], hashes[128][32], root[32], state[128];
+};
+
+static uint64_t xd_num(const uint8_t *p, size_t n) {
+    uint64_t v=0;
+    while (n--) v=(v<<8)|*p++;
+    return v;
+}
+
+static int xd_manifest(struct xd_job *j, const uint8_t *p, size_t n, int init) {
+    if (n<80 || memcmp(p,"XDM1",4) || memcmp(p+16,j->id,32) || xd_num(p+4,8)>FILE_LIMIT) return -1;
+    unsigned size=(unsigned)xd_num(p+4,8), piece=256u<<10;
+    while (size>piece*128u) piece*=2;
+    unsigned count=(size+piece-1)/piece;
+    if (xd_num(p+12,4)!=piece || n!=80+32*count) return -1;
+    if (!init) return j->size==size && !memcmp(j->root,p+48,32) && !memcmp(j->hashes,p+80,n-80) ? 0 : -1;
+    uint8_t tree[128][32], pair[64];
+    memcpy(tree,p+80,n-80);
+    if (!count && sc_hash(SC_SHA256,"",0,tree[0])) return -1;
+    for (unsigned k=count;k>1;k=(k+1)/2) {
+        for (unsigned i=0;i<k;i+=2) {
+            memcpy(pair,tree[i],32);
+            memcpy(pair+32,tree[i+1<k?i+1:i],32);
+            if (sc_hash(SC_SHA256,pair,sizeof pair,tree[i/2])) return -1;
+        }
+    }
+    if (memcmp(tree[0],p+48,32)) return -1;
+    j->count=count; j->size=size; j->piece=piece;
+    memcpy(j->root,p+48,32);
+    memcpy(j->hashes,p+80,n-80);
+    return 0;
+}
+
+static void xd_close(struct xs_session *s, int ack) {
+    if (ack && !emit(s,4,0,NULL,0)) wait_io(s,POLLIN);
+    close(s->stream.fd);
+    xs_session_stop(s);
+    free(s);
+}
+
+static struct xs_session *xd_open(struct xd_job *j, unsigned path, int init) {
+    struct xs_conf *c=malloc(sizeof *c);
+    struct xs_session *s=calloc(1,sizeof *s);
+    struct xs_secrets sec={.provider=1,.has_priv=1};
+    int fd=-1;
+    if (!c || !s || xc_random(sec.priv,32)) goto fail;
+    *c=*j->conf;
+    if (path && j->nodes->count) {
+        struct xp_node *node=&j->nodes->node[(path-1)%j->nodes->count];
+        if ((uint64_t)time(NULL)>=j->nodes->end ||
+            !inet_ntop(AF_INET,&node->addr,c->peer[0].endpoint,sizeof c->peer[0].endpoint)) goto fail;
+        c->peer[0].endpoint_port=node->port;
+        memcpy(c->peer[0].pub,node->key,32);
+        snprintf(c->trust.expected,sizeof c->trust.expected,"%s",node->name);
+        if (!strcmp(c->transport,"tcp") && !(node->modes&1)) goto fail;
+        if (!strcmp(c->transport,"quic") && !(node->modes&2)) goto fail;
+        if (strcmp(c->transport,"tcp") && strcmp(c->transport,"quic") && !(node->modes&1))
+            strcpy(c->transport,"quic");
+    }
+    fd=service_connect(c);
+    if (fd<0 || xs_session_start(s,fd,c,&sec,0,XS_DOWN,2)) goto fail;
+    free(c);
+    xs_conf_wipe(&sec);
+    if (init<0) return s;
+    uint8_t op,*p;
+    uint32_t id;
+    size_t n;
+    if (!emit(s,7,0,j->id,32) && !read_frame(s,&op,&id,&p,&n) && !id && op==8 &&
+        !xd_manifest(j,p,n,init)) return s;
+    xd_close(s,0);
+    return NULL;
+fail:
+    xs_conf_wipe(&sec);
+    if (fd>=0) close(fd);
+    free(c); free(s);
+    return NULL;
+}
+
+static int xd_piece(struct xd_job *j, struct xs_session *s, unsigned i, uint8_t *buf) {
+    unsigned off=i*j->piece, len=j->size-off;
+    if (len>j->piece) len=j->piece;
+    uint8_t hash[32];
+    if (pread(j->fd,buf,len,off)==(ssize_t)len && !sc_hash(SC_SHA256,buf,len,hash) &&
+        !memcmp(hash,j->hashes[i],32)) return 0;
+    if (emit(s,9,i+1,NULL,0)) return -1;
+    size_t pos=0;
+    for (;;) {
+        uint8_t op,*p;
+        size_t n;
+        uint32_t id;
+        if (read_frame(s,&op,&id,&p,&n) || id!=i+1) return -1;
+        if (op==3 && !n && pos==len) break;
+        if (op!=2 || !n || n>len-pos) return -1;
+        memcpy(buf+pos,p,n);
+        pos+=n;
+    }
+    if (sc_hash(SC_SHA256,buf,len,hash) || memcmp(hash,j->hashes[i],32)) return -1;
+    return pwrite(j->fd,buf,len,off)==(ssize_t)len ? 0 : -1;
+}
+
+struct xd_worker { struct xd_job *j; struct xs_session *s; unsigned path; };
+static void *xd_work(void *ptr) {
+    struct xd_worker *w=ptr;
+    struct xd_job *j=w->j;
+    struct xs_session *s=w->s ? w->s : xd_open(j,w->path,0);
+    if (!s) return NULL;
+    uint8_t *buf=malloc(j->piece);
+    int rc=0;
+    while (buf) {
+        pthread_mutex_lock(&j->lock);
+        unsigned i=0;
+        while (i<j->count && j->state[i]) i++;
+        if (i<j->count) j->state[i]=1;
+        pthread_mutex_unlock(&j->lock);
+        if (i==j->count) break;
+        rc=xd_piece(j,s,i,buf);
+        pthread_mutex_lock(&j->lock);
+        j->state[i]=rc ? 0 : 2;
+        pthread_mutex_unlock(&j->lock);
+        if (rc) break;
+    }
+    free(buf);
+    xd_close(s,!rc);
+    return NULL;
+}
+
+static int xd_file(struct xd_job *j, const char *output) {
+    char part[PATH_MAX];
+    if (snprintf(part,sizeof part,"%s.part",output)>=(int)sizeof part) return -1;
+    struct xs_session *s=NULL;
+    unsigned home=0;
+    for (;home<=j->nodes->count;home++) if ((s=xd_open(j,home,1))) break;
+    if (!s) return -2;
+    int rc=-1;
+    j->fd=open(part,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+    struct stat st;
+    if (j->fd<0 || fstat(j->fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_size>FILE_LIMIT ||
+        flock(j->fd,LOCK_EX|LOCK_NB)) {
+        xd_close(s,0);
+        goto done;
+    }
+    struct xd_worker workers[4]={{j,s,home}};
+    pthread_t threads[3];
+    unsigned started=0;
+    for (unsigned i=1;i<4 && i<j->count;i++) {
+        workers[i]=(struct xd_worker){j,NULL,j->nodes->count ? i : 0};
+        if (!pthread_create(threads+started,NULL,xd_work,workers+i)) started++;
+    }
+    xd_work(workers);
+    for (unsigned i=0;i<started;i++) pthread_join(threads[i],NULL);
+    for (unsigned i=0;i<j->count;i++) {
+        if (j->state[i]!=2) {
+            workers[0].s=NULL;
+            xd_work(workers);
+            break;
+        }
+    }
+    for (unsigned i=0;i<j->count;i++) if (j->state[i]!=2) goto done;
+    uint8_t buf[16384],hash[32];
+    struct sc_hash_ctx h;
+    if (ftruncate(j->fd,j->size) || sc_hash_init(&h,SC_SHA256)) goto done;
+    unsigned pos=0;
+    while (pos<j->size) {
+        ssize_t n=read(j->fd,buf,sizeof buf);
+        if (n<=0 || sc_hash_update(&h,buf,(size_t)n)) break;
+        pos+=(unsigned)n;
+    }
+    if (pos==j->size && !sc_hash_final(&h,hash) && !memcmp(hash,j->id,32) &&
+        !fsync(j->fd) && !link(part,output) && !unlink(part)) rc=0;
+    sc_hash_free(&h);
+done:
+    if (j->fd>=0) close(j->fd);
+    return rc;
+}
+
+static int xd_nodes(struct xd_job *j) {
+    j->nodes=calloc(1,sizeof *j->nodes);
+    const struct xs_conf *c=j->conf;
+    if (!j->nodes) return -1;
+    if (c->nodes_n && xp_verify(j->nodes,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) return -1;
+    return 0;
+}
+
+static int xd_fetch(const struct xs_conf *c, const char *digest, const char *out) {
+    struct xd_job j={.conf=c,.lock=PTHREAD_MUTEX_INITIALIZER};
+    if (strlen(digest)!=64 || strspn(digest,"0123456789abcdefABCDEF")!=64) return -1;
+    for (unsigned i=0;i<32;i++) if (sscanf(digest+2*i,"%2hhx",j.id+i)!=1) return -1;
+    int rc=xd_nodes(&j) ? -1 : xd_file(&j,out);
+    free(j.nodes);
+    pthread_mutex_destroy(&j.lock);
+    return rc;
+}
+
+int cmd_xsteer_down(const char *profile, const char *digest, const char *out) {
+    char err[256];
+    struct xs_conf c;
+    struct xs_secrets sec;
+    if (xs_conf_load(profile,XS_ROLE_SPOKE,&c,&sec,err,sizeof err)) {
+        fprintf(stderr,"%s\n",err);
+        return 1;
+    }
+    xs_conf_wipe(&sec);
+    if (!c.trust.enabled) return 1;
+    int rc=xd_fetch(&c,digest,out);
+    if (rc==-2) return cmd_xsteer_service(profile,digest,out,0);
+    return rc ? 1 : 0;
+}
+
+int cmd_xsteer_s2p(const char *profile, const char *target, const char *pin,
+                   const char *current, const char *out) {
+    char err[256];
+    struct xs_conf c;
+    struct xs_secrets sec;
+    uint8_t key[32];
+    size_t len=strlen(target);
+    if (len<5 || len>63 || strncmp(target,"s2p-",4) ||
+        strspn(target,"abcdefghijklmnopqrstuvwxyz0123456789_-")!=len || xs_key_decode(pin,key) ||
+        !*current || strspn(current,"0123456789")!=strlen(current)) return 1;
+    errno=0;
+    unsigned long long floor=strtoull(current,NULL,10);
+    if (errno || xs_conf_load(profile,XS_ROLE_SPOKE,&c,&sec,err,sizeof err)) return 1;
+    xs_conf_wipe(&sec);
+    struct xd_job j={.conf=&c,.lock=PTHREAD_MUTEX_INITIALIZER};
+    int rc=1;
+    if (!c.trust.enabled || xd_nodes(&j)) goto done;
+    for (unsigned i=0;i<=j.nodes->count;i++) {
+        struct xs_session *s=xd_open(&j,i,-1);
+        if (!s) continue;
+        uint8_t op,*p;
+        uint32_t id;
+        size_t n;
+        if (emit(s,11,0,target,len) || read_frame(s,&op,&id,&p,&n) || op!=12 || id ||
+            n!=109+len || memcmp(p,"XSU1",4) || p[4]!=len || memcmp(p+5,target,len) ||
+            sc_ed25519_verify(key,p,n-64,p+n-64) || xd_num(p+5+len,8)<=floor) {
+            xd_close(s,0);
+            continue;
+        }
+        unsigned long long build=xd_num(p+5+len,8);
+        memcpy(j.id,p+13+len,32);
+        xd_close(s,1);
+        if (!xd_file(&j,out)) {
+            printf("%llu\n",build);
+            rc=0;
+        }
+        break;
+    }
+done:
+    free(j.nodes);
+    pthread_mutex_destroy(&j.lock);
+    return rc;
 }
 
 int xs_save_settings(struct xs_conf *c, struct xs_secrets *sec, const char *path) {

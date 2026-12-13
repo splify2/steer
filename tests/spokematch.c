@@ -95,6 +95,15 @@ static int keys_up(struct tls13_keys *k) {
 }
 
 int main(void) {
+    /* Обратные пакеты видны всем воркерам, а выбор выполняет читатель TUN. */
+    uint8_t a[28] = { [0]=0x45, [9]=17, [12]=1, [16]=2, [21]=3, [23]=4 };
+    uint8_t b[28] = { [0]=0x45, [9]=17, [12]=2, [16]=1, [21]=4, [23]=3 };
+    for (int i=0; i<10; i++) {
+        interactive(a, sizeof a, 0, 1000+i*20);
+        interactive(b, sizeof b, 1, 1010+i*20);
+    }
+    check("класс срочного потока", 1, interactive(a, sizeof a, 0, 1200));
+    check("после паузы поток обычный", 0, interactive(a, sizeof a, 0, 3000));
     struct plateau test = {0};
     for (int ms=1000; ms<=31000; ms+=2000)
         if (scale_sample(&test,ms,1000,0)!=1) return 1;

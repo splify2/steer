@@ -22,7 +22,10 @@ int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p
 struct xs_datagrams {
     struct tls13_keys tx, rx;
     uint64_t seq, top, seen, until;
+    uint8_t service;
 };
+int xs_tun_datagrams(struct xs_datagrams *d, const uint8_t tx[32], const uint8_t rx[32],
+                     enum tls13_aead cipher, uint64_t until);
 int xs_datagrams_start(struct xs_datagrams *d, const struct xs_session *s);
 void xs_datagrams_stop(struct xs_datagrams *d);
 int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n);
