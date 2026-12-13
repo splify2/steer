@@ -95,6 +95,14 @@ static int keys_up(struct tls13_keys *k) {
 }
 
 int main(void) {
+    struct plateau test = {0};
+    for (int ms=1000; ms<=31000; ms+=2000)
+        if (scale_sample(&test,ms,1000,0)!=1) return 1;
+    if (scale_sample(&test,33000,1001,0)!=4) return 1;
+    for (int ms=35000; ms<=39000; ms+=2000)
+        if (scale_sample(&test,ms,0,0)!=4) return 1;
+    if (scale_sample(&test,41000,0,0)!=1) return 1;
+
     /* I-278: пробой, не подтвердивший ничего выше низа. Устройство опускается на низ, и этот
      * размер обязаны назвать хабу ВСЕ соединения, а не только нулевое, — прочие называют
      * g_mtu_pub и только когда он сменился. Прежде ветка низа его не трогала, и сессии

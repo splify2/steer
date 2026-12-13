@@ -22,6 +22,7 @@ struct xs_trust {
 };
 
 struct xs_cert {
+    uint8_t issuer[32];
     uint8_t role;
     uint16_t rights;
     uint64_t end;

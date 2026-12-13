@@ -28,6 +28,14 @@ int xs_cert_verify(const struct xs_trust *t, const uint8_t *chain, size_t n,
     const uint8_t *zone = NULL, *b = chain;
     size_t zone_n = 0;
     int previous = 0;
+    /* После закрепления нового корня префикс перехода можно пропустить.
+     * Следующий сертификат обязан иметь подпись уже закреплённого ключа. */
+    if (n >= XS_CERT_SIZE && b[4]==5 && !memcmp(b+32,t->root,32)) {
+        size_t step=XS_CERT_SIZE+b[5];
+        if (step>=n || memcmp(b,b[5] ? "XSC3" : "XSC2",4)) return -1;
+        b+=step;
+        n-=step;
+    }
     while (n >= XS_CERT_SIZE) {
         size_t len = b[5], size = XS_CERT_SIZE + len;
         const uint8_t *name = b + 64;
@@ -54,6 +62,7 @@ int xs_cert_verify(const struct xs_trust *t, const uint8_t *chain, size_t n,
         if (size == n) {
             if (memcmp(key,b+32,32) || (hub ? role != 2 : role != 1 && role != 3)) return -1;
             *out = (struct xs_cert){.role=b[4], .rights=rights, .end=end};
+            memcpy(out->issuer,issuer,32);
             memcpy(out->name,name,len);
             return 0;
         }
