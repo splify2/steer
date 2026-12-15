@@ -12,6 +12,10 @@
 - `steer amnezia-import` и функция для JNI читают ссылки `vpn://` и файлы wg-quick. Из клиентского экспорта получаются выходы AWG, WireGuard, VLESS с Reality и Shadowsocks. Для ключа подписки сервиса Amnezia команда предлагает экспортировать профиль в приложении. [Импорт и настройка](docs/amnezia.md).
 - net1 обновлена до 1.13.0 (ABI 1.12). Обновляйте вместе с ней плагины vless, hysteria2, proxy, xsteer и warpbox из этого выпуска.
 
+### Снимок DNS для мониторов
+
+- [`steer dns-map`](docs/ctl.md#dns-map) отдаёт локальным мониторам связки доменов с IPv4 и IPv6 из памяти DNSD. В JSON есть канал, выход, оставшийся срок real-IP и настоящий адрес за fake-IP. Доступны фильтры по имени, адресу и каналу, а также постраничное чтение. По умолчанию читать может только root. Параметр `dns.export_map: false` отключает выдачу. [Запрос Nightfall Monitor #45](https://github.com/splify2/steer/issues/45).
+
 ## 2.6.0
 
 ### xsteer 2

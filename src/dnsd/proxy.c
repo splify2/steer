@@ -1399,7 +1399,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                     dch_add(c, qname, ntohl(ips[k].addr), set_ttl_clamp(ips[k].ttl));
             }
             for (int k = 0; k < nips; k++)
-                realip_note(qname, ntohl(ips[k].addr), set_ttl_clamp(ips[k].ttl));
+                realip_note(qname, ntohl(ips[k].addr), set_ttl_clamp(ips[k].ttl), hit);
         }
         /* real-ip v6: настоящие AAAA — в парные наборы «<канал>6» с тем же сроком ответа.
          * Сюда доходит только имя, у всех каналов которого половина IPv6 есть (выше). */
@@ -1410,7 +1410,7 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
                     dch_add6(c, qname, ips6[k].addr, set_ttl_clamp(ips6[k].ttl));
             }
             for (int k = 0; k < n6; k++)
-                realip_note6(qname, ips6[k].addr, set_ttl_clamp(ips6[k].ttl));
+                realip_note6(qname, ips6[k].addr, set_ttl_clamp(ips6[k].ttl), hit);
         }
         if (!quiet)
             reply_client(buf, (size_t)n, &p->client, p->client_len, &p->local, p->have_local);
@@ -2436,8 +2436,8 @@ int run_proxy(int listen_port, int upstream_port) {
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_listen_fd, &ev) != 0) goto ep_error;
     /* И TCP на том же порту — см. «DNS по TCP» выше. */
     tcp_listen_open(listen_port);
-    /* Сокет журнала имён — см. «журнал имён» выше. */
-    dlog_listen();
+    dnsd_local_listen(&g_dlog_sock, "dnsd.sock", SOCK_STREAM);
+    dnsd_local_listen(&g_dmap_sock, DMAP_SOCK, SOCK_SEQPACKET);
     /* Управляющий сокет — только резолверу на таблице: забирать его есть смысл лишь демону. */
     if (g_table_fd >= 0) adopt_listen();
     /* --table-fd: первая таблица уже разобрана (dnsd_main, tabfmt_read_first, ДО этой функции)
@@ -2642,8 +2642,10 @@ int run_proxy(int listen_port, int upstream_port) {
             } else if (events[i].data.ptr == &g_signal_fd) {
                 uint64_t count;
                 while (read(g_signal_fd, &count, sizeof(count)) < 0 && errno == EINTR) {}
-            } else if (events[i].data.ptr == &g_dlog_fd) {
+            } else if (events[i].data.ptr == &g_dlog_sock) {
                 dlog_serve();
+            } else if (dmap_event(events[i].data.ptr)) {
+                /* Одна просьба или один приём соединения, без ожидания собеседника. */
             } else if (events[i].data.ptr == &g_table_fd) {
                 /* Труба могла смениться в этой же пачке (adopt_conn_event раньше по массиву):
                  * событие прежней — не повод читать новую, но и вреда от чтения нет. */
@@ -2691,7 +2693,8 @@ done:
     }
     tcp_close_all();
     dup_close_all();
-    dlog_close();
+    dnsd_local_close(&g_dlog_sock);
+    dmap_close();
     if (g_nlk_fd >= 0) close(g_nlk_fd);
     if (g_up_fd >= 0) close(g_up_fd);
     if (g_table_fd >= 0) close(g_table_fd);

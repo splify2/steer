@@ -586,6 +586,16 @@
 | `dnslog.socket` | `1`, `2` | dns-log: {1}: {2} |
 | `dnslog.no_reply` | — | dns-log: резолвер не отдал журнал |
 
+### `steer dns-map` (`dnsmap.*`)
+
+| Код | Подстановки | Текст (русский, как в журнале) |
+|---|---|---|
+| `dnsmap.disabled` | — | dns-map: выдача отключена в спеке (dns.export_map) |
+| `dnsmap.query` | — | dns-map: неверный фильтр, курсор или предел (1–128) |
+| `dnsmap.path_long` | — | dns-map: путь сокета слишком длинный |
+| `dnsmap.socket` | `1`, `2` | dns-map: {1}: {2} |
+| `dnsmap.no_reply` | — | dns-map: резолвер не отдал страницу целиком |
+
 ### `steer xsteer-link` (`xslink.*`)
 
 | Код | Подстановки | Текст (русский, как в журнале) |

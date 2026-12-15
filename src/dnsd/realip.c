@@ -11,9 +11,9 @@
  * 1.9 на QEMU-роутере.
  *
  * ЧТО ХРАНИТСЯ. По записи на (имя, семейство, адрес): имя нижним регистром — по нему после новой
- * таблицы заново выводятся каналы (как у fake-IP: набор каналов и его имена могли смениться, и
- * помнить номер канала бессмысленно) и сужение составного набора (dch_add, dch_boxes); адрес;
- * монотонный срок. Проход после таблицы ставит каждый живой элемент в каждый совпавший канал
+ * таблицы заново выводятся каналы и сужение составного набора (dch_add, dch_boxes), адрес,
+ * монотонный срок. Номер старшего канала нужен только для dns-map и годится до смены правил.
+ * Проход после таблицы ставит каждый живой элемент в каждый совпавший канал
  * real-ip с ОСТАВШИМСЯ сроком — ровно столько, сколько клиент ещё держит ответ в кэше. Элемент,
  * уцелевший в ядре, от повторной вставки не страдает.
  *
@@ -27,14 +27,6 @@
  * которые клиенты ещё держат. Прежде 2048 записей с тихим вытеснением самых ранних оставляли
  * клиентов с адресом в кэше без набора на сервере с сотнями клиентов. Поиск повтора — по
  * открытому хэшу (индекс пересобирается при очистке и росте), а не линейным проходом. */
-
-struct realip_ent {
-    char *domain;
-    uint32_t hash;
-    uint8_t v6;
-    uint8_t addr[16];           /* IPv4 — первые 4 байта, порядок сети */
-    time_t expires;             /* CLOCK_MONOTONIC, секунды */
-};
 
 static struct realip_ent *g_ri;
 static size_t g_ri_n, g_ri_cap;
@@ -86,7 +78,7 @@ static void ri_purge(time_t now) {
 
 /* Запомнить элемент (qname — уже нижним регистром, proxy.c). ttl — тот, с которым элемент лёг
  * в набор (set_ttl_clamp). Повторный ответ продлевает срок — клиент получил тот же адрес заново. */
-static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl) {
+static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl, int hit) {
     size_t alen = v6 ? 16 : 4;
     uint32_t h = sidx_hash(qname);
     time_t now = ri_mono();
@@ -95,6 +87,8 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
         for (size_t k = h & (g_ri_ixn - 1); g_ri_ix[k]; k = (k + 1) & (g_ri_ixn - 1)) {
             struct realip_ent *e = &g_ri[g_ri_ix[k] - 1];
             if (ri_same(e, h, v6, addr, alen, qname)) {
+                e->hit = hit;
+                e->rules_gen = g_rules_gen;
                 if (exp > e->expires) e->expires = exp;
                 return;
             }
@@ -103,6 +97,8 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
         for (size_t i = 0; i < g_ri_n; i++) {
             struct realip_ent *e = &g_ri[i];
             if (ri_same(e, h, v6, addr, alen, qname)) {
+                e->hit = hit;
+                e->rules_gen = g_rules_gen;
                 if (exp > e->expires) e->expires = exp;
                 return;
             }
@@ -122,6 +118,8 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
     struct realip_ent *e = &g_ri[g_ri_n++];
     memset(e, 0, sizeof(*e));
     e->domain = d;
+    e->hit = hit;
+    e->rules_gen = g_rules_gen;
     e->hash = h;
     e->v6 = (uint8_t)(v6 != 0);
     memcpy(e->addr, addr, alen);
@@ -133,23 +131,24 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
     }
 }
 
-void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl) {
+void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit) {
     uint32_t n = htonl(addr_host);
-    ri_note(qname, 0, (const uint8_t *)&n, ttl);
+    ri_note(qname, 0, (const uint8_t *)&n, ttl, hit);
 }
 
-void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl) {
-    ri_note(qname, 1, addr, ttl);
+void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit) {
+    ri_note(qname, 1, addr, ttl, hit);
 }
+
+/* Заимствование до следующего оборота цикла. Чтение не чистит и не переставляет записи. */
+const struct realip_ent *realip_at(size_t i) { return i < g_ri_n ? &g_ri[i] : NULL; }
+size_t realip_count(void) { return g_ri_n; }
 
 /* Вернуть в наборы каналов real-ip все живые элементы — с оставшимся сроком. Каналы выводятся
  * заново тем же правилом, что у ответа (proxy.c): IPv4 — во все совпавшие каналы real-ip с
  * половиной IPv4; IPv6 — только если у ВСЕХ совпавших каналов есть половина IPv6 (иначе на AAAA
  * имени теперь отвечают пустым ответом, и адресу в наборе делать нечего). Имя, больше не
  * входящее ни в один канал real-ip, из памяти уходит. Возвращает число вставок. */
-/* Сколько элементов помнится сейчас (для проверки). */
-size_t realip_count(void) { return g_ri_n; }
-
 size_t realip_reassert(void) {
     time_t now = ri_mono();
     ri_purge(now);
@@ -165,6 +164,8 @@ size_t realip_reassert(void) {
         }
         if (e->v6 && !dch_all_v6(all)) m = 0;
         if (!m) { ri_drop(i); continue; }
+        e->hit = dch_first(m);
+        e->rules_gen = g_rules_gen;
         uint32_t left = (uint32_t)(e->expires - now);
         if (left < 1) left = 1;
         for (size_t c = 0; c < g_dch_n; c++) {

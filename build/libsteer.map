@@ -132,6 +132,7 @@ LIBSTEER_1 {
     l4_to_text;
     l4_union_alloc;
     l4match_same;
+    label_ok;
     load_spec;
     load_spec_mode;
     name_ok;

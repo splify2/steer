@@ -1661,6 +1661,11 @@ static int p_dns(struct v2 *x, const struct ynode *n) {
     }
     if ((v = ynode_get(n, "mesh_clients")) && bool_of(x, v, "dns.mesh_clients", &s->dns.mesh_clients))
         return -1;
+    if ((v = ynode_get(n, "export_map"))) {
+        int enabled;
+        if (bool_of(x, v, "dns.export_map", &enabled)) return -1;
+        s->dns.map_disabled = !enabled;
+    }
     if ((v = ynode_get(n, "traceroute_hops")) && bool_of(x, v, "dns.traceroute_hops", &s->traceroute_hops))
         return -1;
     if ((v = ynode_get(n, "cache")) && long_sk(x, v, "dns.cache", V2S_DNS, "cache", &s->dns.cache)) return -1;

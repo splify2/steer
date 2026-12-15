@@ -284,6 +284,69 @@ static int pool_live_stub(uint8_t *bits) {
     return 0;
 }
 
+/* После проверки 5000 адресов. Читаем с конца той же таблицы без её очистки. */
+static void check_dns_map(void) {
+    char page[DMAP_PAGE_MAX], query[96];
+    check("dns-map: редкий фильтр ограничен и на пустой странице", 1,
+          dmap_render("name=absent.test", page) > 0 &&
+          strstr(page, "\"entries\":[],\"next\":\"r512\""));
+    int n = dmap_render("limit=128", page);
+    check("dns-map: предел байт останавливает страницу до 128 записей", 1,
+          n > 0 && n < DMAP_PAGE_MAX && n == (int)strlen(page) &&
+          page[n - 1] == '\n' && strstr(page, "\"next\":\"r") && !strstr(page, "ri127.example.com"));
+
+    dch_zero(2);
+    g_dch_n = 2;
+    strcpy(g_dch[0].chan, "Мои сайты");
+    strcpy(g_dch[0].out, "vpn");
+    strcpy(g_dch[1].chan, "other");
+    strcpy(g_dch[1].out, "wan");
+    size_t start = realip_count();
+    snprintf(query, sizeof(query), "cursor=r%zu", start);
+    realip_note("gone.test", 0xc0000201, 0, 0);
+    realip_note("one.test", 0xc0000201, 300, 0);
+    realip_note("two.test", 0xc0000201, 300, 1);
+    realip_note("one.test", 0xc0000202, 300, 0);
+    realip_note("x\"\\.test", 0xc0000203, 300, 0);
+    realip_note("x\xff.test", 0xc0000204, 300, 0);
+    fakeip_test_clear();
+    fakeip_pool_reset();
+    g_fakeip_state_path = NULL;
+    g_fakeip_next = 1;
+    uint32_t addr;
+    if (fakeip_lookup_or_alloc("pair.test", &addr)) { check("dns-map: пул", 0, 1); return; }
+    struct fakeip_entry *e = &g_fakeip.entries[0];
+    e->real_host = 0xc0000201;
+    e->sets = chm2(0, 1);
+    e->has_real6_saved = 1;
+    inet_pton(AF_INET6, "2001:db8::1", e->real6);
+    e->sets6 = chm_one(1);
+    struct fakeip_entry before;
+    memcpy(&before, e, sizeof(before));
+    g_fakeip_dirty = 0;
+    check("dns-map: истёкшее пропущено, кавычка, косая и байт вне UTF-8 экранированы", 1,
+          dmap_render(query, page) > 0 && !strstr(page, "gone.test") &&
+          strstr(page, "x\\\"\\\\.test") && strstr(page, "x\\u00ff.test"));
+    check("dns-map: обе подмены, постоянный адрес, канал по порядку", 1,
+          strstr(page, "\"ip\":\"198.18.0.1\"") &&
+          strstr(page, "\"ttl\":null,\"backend\":\"192.0.2.1\",\"channel\":\"Мои сайты\"") &&
+          strstr(page, "\"ip\":\"fdfe:dcba:9876::c612:1\"") &&
+          strstr(page, "\"backend\":\"2001:db8::1\",\"channel\":\"other\""));
+    snprintf(query, sizeof(query), "cursor=r%zu&ip=192.0.2.1", start);
+    check("dns-map: один адрес, разные имена и подмена", 1,
+          dmap_render(query, page) > 0 && strstr(page, "one.test") && strstr(page, "two.test") &&
+          strstr(page, "pair.test") && !strstr(page, "192.0.2.2"));
+    check("dns-map: без очистки, продления и записи состояния", 1,
+          realip_count() == start + 6 && !g_fakeip_dirty && !memcmp(&before, e, sizeof(before)));
+    g_rules_gen++;
+    check("dns-map: номер канала прежней таблицы не указывает в новую", 1,
+          dmap_render(query, page) > 0 && strstr(page, "\"channel\":null,\"out\":null"));
+    g_dmap_disabled = 1;
+    check("dns-map: запрет проверяется в самом резолвере", -1, dmap_render("", page));
+    g_dmap_disabled = 0;
+    fakeip_test_clear();
+}
+
 int main(void) {
     check_plan_oom();
     check_table_adoption();
@@ -2115,12 +2178,12 @@ int main(void) {
         for (int i = 0; i < 5000; i++) {
             char nm[64];
             snprintf(nm, sizeof(nm), "ri%d.example.com", i);
-            realip_note(nm, 0x0a000000u + (uint32_t)i, 300);
+            realip_note(nm, 0x0a000000u + (uint32_t)i, 300, -1);
         }
-        realip_note("ri7.example.com", 0x0a000000u + 7u, 600);
+        realip_note("ri7.example.com", 0x0a000000u + 7u, 600, -1);
         check("real-ip: 5000 элементов помнятся все (прежний предел 2048)", 5000, (int)realip_count());
         uint8_t a6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-        realip_note6("ri7.example.com", a6, 300);
+        realip_note6("ri7.example.com", a6, 300, -1);
         check("real-ip: адрес другого семейства — своя запись", 5001, (int)realip_count());
 
         /* Разбор ответа: 100 записей A и 100 AAAA — прежде собирались 32 и 16. */
@@ -2255,6 +2318,7 @@ int main(void) {
         for (size_t i = 0; i < g_dch_n; i++) ruleset_free(&g_dch[i].rules);
     }
 
+    check_dns_map();
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;
 }

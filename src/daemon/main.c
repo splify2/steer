@@ -398,11 +398,12 @@ int main(int argc, char **argv) {
         tabfmt_build(&cfg, stdout);
         return 0;
     }
-    /* Спеку обе не читают: соединения сопоставляются с выходами по реестру меток (метки
-     * ПРИМЕНЁННОЙ спеки — см. ctnl_conns_print), журнал отдаёт сам резолвер. --spec они
-     * принимают ради управляющего сокета, который передаёт его каждой подкоманде. */
+    /* Эти команды не читают спеку. Соединения сопоставляются с выходами по реестру
+     * меток применённой спеки (ctnl_conns_print), журнал и связки отдаёт сам резолвер.
+     * --spec принимают ради управляющего сокета. */
     if (!strcmp(cmd, "conns")) return ctnl_conns_print(stdout);
     if (!strcmp(cmd, "dns-log")) return dlog_print(stdout);
+    if (!strcmp(cmd, "dns-map")) return dmap_print(stdout, a.map.word);
     if (!strcmp(cmd, "needs-dnsd")) {
         /* ВСЕГДА 0 — решение владельца, и оно про устройство, а не про экономию.
          *

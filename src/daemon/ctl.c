@@ -569,6 +569,7 @@ enum ctl_argkind {
     CA_MEMBER, /* имя или --auto */
     CA_NAME,      /* имя выхода: [A-Za-z0-9_.-], до 31 знака, не с «-» и не с «.» */
     CA_TARGET,    /* адрес или имя для explain: ещё «:» и «/», до 253 знаков */
+    CA_DMAP,      /* параметры одной страницы dns-map */
     CA_INT,       /* целое в [lo, hi] */
     CA_LIT,       /* ровно слово lit; уходит в argv одним флагом без значения */
     CA_FILE,      /* имя файла списка: [A-Za-z0-9_.-], до 64 знаков, не с «-»/«.», без «..» */
@@ -654,6 +655,7 @@ struct conn {
     int fd;
     enum conn_state st;
     int counted;              /* занимает одно из четырёх мест (CTL_CLIENTS_MAX) */
+    int map_allowed;          /* root или явно разрешённый uid */
     int hup;                  /* собеседник ушёл, пока команда шла: ответ отдавать некому */
     int eof;                  /* подписчик закрыл свою половину — читать больше нечего */
     struct loop_timer *tm;    /* срок запроса, отдачи или дочитывания */
@@ -753,7 +755,7 @@ static void mem_status(struct conn *c, struct cbuf *r);
 static void st_report(struct conn *c);
 static int report_run(struct conn *c, FILE *out);
 static void mem_conns(struct conn *c, struct cbuf *r);
-static void mem_dns_log(struct conn *c, struct cbuf *r);
+static void mem_dns(struct conn *c, struct cbuf *r);
 static void ctl_do_put_file(struct conn *c, struct cbuf *r);
 static void ctl_do_list_files(struct conn *c, struct cbuf *r);
 static void ctl_do_rm_file(struct conn *c, struct cbuf *r);
@@ -800,7 +802,8 @@ static const struct ctl_cmd CTL_CMDS[] = {
     {"reload",      NULL, NULL, st_reload, 0, 0, 0, {{0}}, 0, 1, 1},
     {"conns",       NULL, mem_conns, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"helper",      NULL, mem_helper, NULL, 0, 1, 1, {{CA_NAME, NULL, NULL, 0, 0}}, 0, 0, 0},
-    {"dns-log",     NULL, mem_dns_log, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
+    {"dns-log",     NULL, mem_dns, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
+    {"dns-map",     NULL, mem_dns, NULL, 0, 0, 1, {{CA_DMAP, NULL, NULL, 0, 0}}, 0, 0, 0},
     {"put-file",    NULL, ctl_do_put_file, NULL, CTL_FILE_MAX, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 0},
     {"list-files",  NULL, ctl_do_list_files, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"rm-file",     NULL, ctl_do_rm_file, NULL, 0, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 1},
@@ -855,6 +858,8 @@ static const struct ctl_cmd *ctl_lookup(const char *name) {
 static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
     size_t n = strlen(w);
     switch (a->kind) {
+    case CA_DMAP:
+        return dmap_valid(w) ? NULL : "неверные параметры dns-map";
     case CA_LIT:
         return strcmp(w, a->lit) ? "здесь понимается только одно слово" : NULL;
     case CA_INT: {
@@ -1699,15 +1704,22 @@ static void mem_helper(struct conn *c, struct cbuf *r) {
     mem_end(&m, r, code);
 }
 
-/* Журнал резолвера — разговор с его сокетом (dlog_print): он отвечает из памяти, за
- * миллисекунды; зависший резолвер держит демон не дольше трёх секунд срока чтения. */
-static void mem_dns_log(struct conn *c, struct cbuf *r) {
-    (void)c;
+/* Резолвер отвечает из памяти. Демон ждёт до трёх секунд у журнала, до одной у dns-map. */
+static void mem_dns(struct conn *c, struct cbuf *r) {
+    int map = !strcmp(c->q.cmd->name, "dns-map");
+    if (map && !c->map_allowed) {
+        resp_error(r, "denied", "dns-map доступен только root и явно разрешённым uid");
+        return;
+    }
     struct mem_run m;
     FILE *f = mem_begin(&m);
     if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
     setenv("STEER_ERR_JSON", "1", 1);          /* отказ — ещё и строкой JSON с кодом, как у подкоманд */
-    int code = dlog_print(f);
+    struct steerd *d = &c->srv->d;
+    int code;
+    if (!map) code = dlog_print(f);
+    else if (d->have && d->sp->dns.map_disabled) code = dmap_refuse();
+    else code = dmap_print(f, c->q.argc ? c->q.argv[0] : "");
     unsetenv("STEER_ERR_JSON");
     mem_end(&m, r, code);
 }
@@ -3309,7 +3321,7 @@ static int ctl_ctx_domain_is(const char *ctx, const char *dom) {
 }
 
 /* 1 — пустить. who — для журнала при отказе. */
-static int ctl_peer_ok(int c, const struct ctl_conf *cf, char *who, size_t wn) {
+static int ctl_peer_ok(int c, const struct ctl_conf *cf, char *who, size_t wn, int *map_allowed) {
     struct ucred uc;
     socklen_t l = sizeof(uc);
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &uc, &l) != 0) {
@@ -3317,9 +3329,12 @@ static int ctl_peer_ok(int c, const struct ctl_conf *cf, char *who, size_t wn) {
         return 0;
     }
     snprintf(who, wn, "uid %u pid %d", (unsigned)uc.uid, (int)uc.pid);
-    if (uc.uid == 0 || uc.uid == CTL_AID_SYSTEM) return 1;
+    /* На роутере uid 1000 может принадлежать обычному пользователю. История связок
+     * требует явного допуска, даже когда остальное управление разрешено платформой. */
+    *map_allowed = uc.uid == 0;
     for (int i = 0; i < cf->allow_uid_n; i++)
-        if (cf->allow_uid[i] == uc.uid) return 1;
+        if (cf->allow_uid[i] == uc.uid) *map_allowed = 1;
+    if (*map_allowed || uc.uid == CTL_AID_SYSTEM) return 1;
     if (cf->allow_domain && cf->allow_domain[0] && uc.uid < CTL_USER_RANGE) {
         char ctx[256];
         socklen_t cl = sizeof(ctx) - 1;
@@ -3391,7 +3406,8 @@ static void srv_accept(struct loop *l, int fd, uint32_t ev, void *arg) {
             return;
         }
         char who[320];
-        if (!ctl_peer_ok(c, &s->cf, who, sizeof(who))) {
+        int map_allowed;
+        if (!ctl_peer_ok(c, &s->cf, who, sizeof(who), &map_allowed)) {
             srv_deny_log(s, who);
             ctl_refuse_cap(c, "denied", "этому процессу управлять ядром steer нельзя", CTL_DENIED_DRAIN);
             continue;
@@ -3400,6 +3416,7 @@ static void srv_accept(struct loop *l, int fd, uint32_t ev, void *arg) {
         if (n) {
             n->srv = s;
             n->fd = c;
+            n->map_allowed = map_allowed;
             n->job.po = n->job.pe = -1;
             n->tm = loop_timer_new(l, conn_timer, n);
         }
