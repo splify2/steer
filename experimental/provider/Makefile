@@ -442,3 +442,9 @@ recovery-test: store-fault-test store-crash-test $(BUILD)/steer-prototype-startu
 	$(PYTHON) -B prototype_test.py $(BUILD)/steer-prototype
 	$(PYTHON) -B prototype_persistence_test.py $(BUILD)/steer-prototype
 	$(PYTHON) -B prototype_startup_signal_test.py $(BUILD)/steer-prototype-startup-signal
+
+# Optional, no host network, mounts, service installation or external disk.
+POWER_TEST_KERNEL ?= /boot/vmlinuz
+.PHONY: store-power-test
+store-power-test: $(BUILD)/steer-prototype $(BUILD)/store-fault.so
+	$(PYTHON) -B store_power_test.py $^ --kernel "$(POWER_TEST_KERNEL)"

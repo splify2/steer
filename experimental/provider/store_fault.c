@@ -42,8 +42,18 @@ static int fail_target(int fd)
 static void cut(const char *phase)
 {
     const char *selected = getenv("STEER_TEST_STORE_CUT");
-    if (selected && !strcmp(phase, selected) && marker("STEER_TEST_STORE_ARMED"))
+    if (selected && !strcmp(phase, selected) && marker("STEER_TEST_STORE_ARMED")) {
+        /* Guest test: hold the writer in the syscall wrapper until QEMU exits.
+         * The marker lives in the RAM filesystem, never on the test volume. */
+        const char *stop = getenv("STEER_TEST_STORE_STOP");
+        if (stop) {
+            int fd = open(stop, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0) _exit(87);
+            close(fd);
+            for (;;) pause();
+        }
         _exit(86);
+    }
 }
 int fsync(int fd)
 {
