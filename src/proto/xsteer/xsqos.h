@@ -20,8 +20,10 @@ struct xq_fec {
 typedef void (*xq_emit)(void *,const uint8_t *,size_t);
 struct xq_table *xq_create(void);
 /* Очереди привязаны к сеансу. 0 — закрыт, 1 — поток, 2 — DATAGRAM. */
+void xq_resume(struct xq_table *,unsigned id,int mode);
 unsigned xq_lane(struct xq_table *,unsigned id,int mode);
 int xq_push(struct xq_table *,int kind,uint32_t hash,const uint8_t *,size_t,uint64_t us,int *wake);
+int xq_full(struct xq_table *,unsigned id);
 int xq_ready(struct xq_table *,unsigned id);
 int xq_fast(struct xq_table *,unsigned id,uint8_t *,size_t,uint64_t us);
 int xq_pop(struct xq_table *,unsigned id,uint8_t *,size_t,int *kind,uint64_t us);

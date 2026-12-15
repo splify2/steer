@@ -756,7 +756,13 @@ void tun_write_ip(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
     tun_writev(d, &v, 1);
 }
 
-void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+static int write_packet(const struct tun_dev *d,struct iovec *iov,int count,size_t bytes) {
+    ssize_t rc;
+    do rc=writev(d->fd,iov,count); while (rc<0 && errno==EINTR);
+    return rc==(ssize_t)bytes ? 0 : -1;
+}
+
+static int write_single(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
     struct iovec iov[2];
     int i = 0;
     struct vnet_hdr vh;
@@ -771,9 +777,11 @@ void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) 
     iov[i].iov_base = (void *)(uintptr_t)pkt;
     iov[i].iov_len = n;
     i++;
-    /* Без повторов и без проверки: потерянный SYN-ACK или ACK клиент пришлёт заново сам,
-     * а вешать на это ожидание значило бы задержать весь цикл ради пакета без данных. */
-    (void)!writev(d->fd, iov, i);
+    return write_packet(d,iov,i,n+(d->gso ? sizeof vh : 0));
+}
+
+void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+    (void)write_single(d,pkt,n);
 }
 
 /* ---- склейка соседних сегментов в одну запись -------------------------------
@@ -844,7 +852,7 @@ void tun_gro_flush(const struct tun_dev *d, struct tun_gro *g) {
     if (g->frames == 1) {
         /* Один пакет — ровно прежнее поведение: суммы в нём уже верные (он пришёл таким из
          * туннеля), поэтому ядру говорим «ничего считать не надо». */
-        tun_write_ctl(d, g->first, g->hdr_n + g->seg);
+        if (write_single(d,g->first,g->hdr_n+g->seg)) g->dropped++;
         tun_gro_reset(g);
         return;
     }
@@ -879,9 +887,7 @@ void tun_gro_flush(const struct tun_dev *d, struct tun_gro *g) {
     memcpy(g->vh, &vh, sizeof(vh));
     g->iov[0].iov_base = g->vh;
     g->iov[0].iov_len = sizeof(vh);
-    /* Записи без повторов и без проверки — как в tun_write_ctl: переполненная очередь
-     * устройства это перегрузка, а не отказ, и внутренний TCP разберётся с потерей сам. */
-    (void)!writev(d->fd, g->iov, g->nio);
+    if (write_packet(d,g->iov,g->nio,tot+sizeof vh)) g->dropped+=(unsigned)g->frames;
     tun_gro_reset(g);
 }
 
@@ -892,7 +898,7 @@ void tun_gro_push(const struct tun_dev *d, struct tun_gro *g, unsigned char *pkt
      * всем данным дороже, чем сэкономленный вызов. */
     if (!d->gro || gro_parse(pkt, n, &hdr_n, &pay_n, &seq) != 0) {
         tun_gro_flush(d, g);
-        tun_write_ctl(d, pkt, n);
+        if (write_single(d,pkt,n)) g->dropped++;
         return;
     }
     if (g->frames > 0) {

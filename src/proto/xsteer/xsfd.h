@@ -17,12 +17,25 @@ struct xs_fd_options {
     void *arg;
     void (*state)(void *arg, int mtu); /* 0 при потере основного соединения */
 };
+enum xs_down_code {
+    XS_DOWN_NONE=0, XS_DOWN_EOF=1, XS_DOWN_WRITE=2, XS_DOWN_TIMEOUT=3,
+    XS_DOWN_RECORD=4, XS_DOWN_AUTH=5, XS_DOWN_REPORT=6, XS_DOWN_EXPIRED=7,
+    XS_DOWN_TUN=8, XS_DOWN_POLL=9, XS_DOWN_REVOKED=10, XS_DOWN_QUIC=11,
+    XS_DOWN_ROUTE=12
+};
+struct xs_fd_drops {
+    uint64_t late, duplicate, expired, decrypt, queue, kernel, tun, other;
+};
 struct xs_fd_stats {
     uint64_t tx_bytes, rx_bytes, tx_packets, rx_packets, dropped, resets;
     uint64_t queue_us, recovered, catalog_serial, certificate_until;
     uint32_t normal, fast, bulk, requested, target, delivered, loss, rtt_us;
     int up, mtu, quic, datagram, classes, mode; /* mode 0 system, 1 BBR, 2 Brutal */
     char node[254], entry[254];
+    struct xs_fd_drops drops;
+    uint64_t channel_until;
+    int last_down_code, last_down_conn;
+    char last_down[160];
 };
 struct xs_fd_events {
     /* Текст с приватным ключом действителен только внутри вызова.
@@ -30,6 +43,8 @@ struct xs_fd_events {
     int (*profile)(void *arg, const char *text, size_t len);
     void (*stats)(void *arg, const struct xs_fd_stats *);
     const char *cache_dir; /* существующий закрытый каталог приложения */
+    /* Из рабочих потоков, строка UTF-8 без перевода строки и секретов. */
+    void (*log)(void *arg, const char *line);
 };
 /* Перечисление без подключения. Строки действуют только в обработчике.
  * modes — бит 1 для TCP и бит 2 для QUIC. Возврат — число нод или -1. */

@@ -3,6 +3,8 @@
  * Нет VpnService, сети и системных вызовов настройки интерфейса. */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,10 +52,38 @@ static void state(void *arg, int mtu) {
     if (mtu) up=mtu;
     else down++;
 }
+/* Две первые попытки записи в TUN прерываются. После POLLOUT
+ * должен прийти тот же целый IP и ровно один раз. */
+static atomic_int attempts;
+ssize_t __real_write(int,const void *,size_t);
+ssize_t __wrap_write(int fd,const void *p,size_t n) {
+    if (fd==tun[0] && fd>0) {
+        int i=attempts++;
+        if (i<2) { errno=i ? EAGAIN : EINTR; return -1; }
+    }
+    return __real_write(fd,p,n);
+}
+static int eof_log,eof_stats;
+static void log_line(void *arg,const char *line) {
+    CHECK(arg==tun);
+    if (strstr(line,"поток закрылся")) {
+        eof_log++;
+        CHECK(write(stop[1],"x",1)==1);
+    }
+}
+static void observe(void *arg,const struct xs_fd_stats *s) {
+    CHECK(arg==tun);
+    if (s->resets) {
+        CHECK(s->resets==1 && s->last_down_code==XS_DOWN_EOF && s->last_down_conn==0);
+        CHECK(strstr(s->last_down,"поток закрылся") && !s->up && !s->dropped);
+        eof_stats=1;
+    }
+}
 static void *client(void *unused) {
     (void)unused;
     struct xs_fd_options o={tun[0],stop[0],protect,tun,state};
-    CHECK(xs_run_fd(&o,profile,len)==0);
+    struct xs_fd_events e={.stats=observe,.log=log_line};
+    CHECK(xs_run_fd_ex(&o,profile,len,NULL,&e)==0);
     return NULL;
 }
 /* Переводим часы ровно между выводом гибридных ключей и проверкой
@@ -114,18 +144,24 @@ static void datagram(void) {
     CHECK(!xs_datagram_seal(&d,first,1));
     memcpy(copy,first,sizeof first);
     copy[0]=1;
-    CHECK(xs_datagram_open(&d,copy,sizeof copy)<0 && !d.top);
+    CHECK(xs_datagram_open(&d,copy,sizeof copy)==XS_DG_AUTH && !d.top);
     memcpy(copy,first,sizeof first);
     CHECK(!xs_datagram_open(&d,copy,sizeof copy) && copy[16]==42);
-    CHECK(xs_datagram_open(&d,first,sizeof first)<0);
+    CHECK(xs_datagram_open(&d,first,sizeof first)==XS_DG_DUPLICATE);
     CHECK(!xs_datagram_seal(&d,first,1));
-    d.seq=65;
+    d.seq=XS_DG_WINDOW;
     CHECK(!xs_datagram_seal(&d,packet,1) && !xs_datagram_open(&d,packet,sizeof packet));
-    CHECK(xs_datagram_open(&d,first,sizeof first)<0);
+    memcpy(copy,first,sizeof first);
+    CHECK(!xs_datagram_open(&d,copy,sizeof copy)); /* top-4095 */
+    CHECK(xs_datagram_open(&d,first,sizeof first)==XS_DG_DUPLICATE);
+    CHECK(!xs_datagram_seal(&d,packet,1) && !xs_datagram_open(&d,packet,sizeof packet));
+    CHECK(xs_datagram_open(&d,first,sizeof first)==XS_DG_LATE);
     d.seq=UINT64_MAX-1;
     CHECK(!xs_datagram_seal(&d,packet,1) && xs_datagram_seal(&d,packet,1)<0);
+    memcpy(copy,packet,sizeof copy);
+    CHECK(!xs_datagram_open(&d,copy,sizeof copy) && d.top==UINT64_MAX);
     d.until=0;
-    CHECK(xs_datagram_open(&d,packet,sizeof packet)<0);
+    CHECK(xs_datagram_open(&d,packet,sizeof packet)==XS_DG_EXPIRED);
     xs_datagrams_stop(&d);
 }
 static void update(char **argv) {
@@ -239,10 +275,11 @@ int main(int argc, char **argv) {
     struct pollfd ready={tun[1],POLLIN,0};
     uint8_t buf[100];
     CHECK(poll(&ready,1,2000)>0 && read(tun[1],buf,sizeof buf)==sizeof ip && !memcmp(buf,ip,sizeof ip));
-    CHECK(write(stop[1],"x",1)==1 && !pthread_join(th,NULL));
+    CHECK(!close(net[1]) && !pthread_join(th,NULL));
+    CHECK(eof_log==1 && eof_stats && attempts==3);
     CHECK(protected>=0 && up==s.mtu && down==1 && fcntl(tun[0],F_GETFD)>=0 && fcntl(stop[0],F_GETFD)>=0);
     xs_session_stop(&s);
     xs_conf_wipe(&sec);
-    puts("xs_run_fd, защита сокета, MTU, IPv4 в обе стороны и остановка прошли");
+    puts("xs_run_fd, защита сокета, MTU, IPv4 в обе стороны, EOF и журнал прошли");
     return 0;
 }

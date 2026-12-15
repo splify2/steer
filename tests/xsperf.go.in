@@ -1,0 +1,167 @@
+// Временный go test -overlay. Запускаем обычные streamConn и dispatch
+// хаба с одноразовыми ключами и профилем, без прав на системный TUN.
+package hub
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
+)
+
+var perfMemory func(*testing.T, bool, time.Duration, *tls.Certificate) (*os.File, func() (net.Conn, error))
+
+func TestSteerPerf(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode    string
+		size, carrier int
+	}{
+		{"datagram", "quic", 1024, 2}, {"stream", "quic", 1360, 2}, {"tls", "tcp", 1360, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			check := func(e error) {
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			h, d := identities(t, 0)
+			private, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			check(e)
+			now := time.Now()
+			ca := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"test.example"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign}
+			der, e := x509.CreateCertificate(rand.Reader, ca, ca, &private.PublicKey, private)
+			check(e)
+			cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private}
+			srv := transport.ManagedServer(func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil })
+			var child *os.File
+			var accept func() (net.Conn, error)
+			addr := "127.0.0.1:12346"
+			if perfMemory != nil {
+				var delay time.Duration
+				if tc.name == "stream" {
+					delay = 60 * time.Millisecond
+					t.Logf("добавленная задержка хаб → клиент %v", delay)
+				}
+				child, accept = perfMemory(t, tc.mode == "quic", delay, cert)
+				defer child.Close()
+			}
+			if tc.mode == "quic" {
+				ln, e := srv.ListenQUIC("127.0.0.1:0", 0)
+				check(e)
+				defer ln.Close()
+				addr = ln.Addr().String()
+				accept = func() (net.Conn, error) {
+					fn, e := ln.Accept(ctx)
+					if e != nil {
+						return nil, e
+					}
+					return fn(ctx)
+				}
+			} else if child == nil {
+				ln, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				check(e)
+				defer ln.Close()
+				deadline, _ := ctx.Deadline()
+				check(ln.SetDeadline(deadline))
+				addr = ln.Addr().String()
+				accept = srv.WrapTCP(ln).Accept
+			}
+			profile := fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = 10.77.0.1/24
+ProviderRoot = %s
+Certificate = %x
+SNI = test.example
+TLSName = test.example
+TLSCA = %s
+Transport = %s
+[Peer]
+PublicKey = %s
+Endpoint = %s
+AllowedIPs = 0.0.0.0/0
+`, conf.KeyEncode(d.priv), conf.KeyEncode(d.trust.Root), d.trust.Chain, base64.StdEncoding.EncodeToString(der), tc.mode, conf.KeyEncode(h.pub), addr)
+			file := t.TempDir() + "/client.conf"
+			check(os.WriteFile(file, []byte(profile), 0600))
+			const mbps = 125
+			total := mbps * 3000000 / (tc.size * 8)
+			cmd := exec.CommandContext(ctx, os.Getenv("XS_PERF"), file, fmt.Sprint(tc.size), fmt.Sprint(total), fmt.Sprint(tc.carrier))
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if child != nil {
+				cmd.ExtraFiles = []*os.File{child}
+			}
+			stop, e := cmd.StdinPipe()
+			check(e)
+			check(cmd.Start())
+			defer func() {
+				cancel()
+				if cmd.ProcessState == nil {
+					cmd.Wait()
+				}
+			}()
+			nc, e := accept()
+			check(e)
+			defer nc.Close()
+			cfg := &conf.Conf{Provider: true, Trust: h.trust, Peers: []conf.Peer{{Pub: d.pub, Allowed: []conf.Allowed{{Net: 0x0a4d0001, Mask: 0xffffffff, Plen: 32}}}}}
+			hub := &Hub{opt: Options{Conf: cfg, Sec: &conf.Secrets{Priv: h.priv, HasPriv: true}}, router: route.NewRouter(cfg.Peers)}
+			go hub.streamConn(ctx, nc)
+			slot := &hub.slots(0)[0]
+			for slot.Load() == nil {
+				select {
+				case <-ctx.Done():
+					t.Fatal("не активирован xtun")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			b := make([]byte, tc.size)
+			copy(b, []byte{0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 2, 10, 77, 0, 1, 4, 0, 4, 1})
+			binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
+			binary.BigEndian.PutUint16(b[24:], uint16(len(b)-20))
+			start := time.Now()
+			for i := 0; i < total; {
+				until := min(total, int(time.Since(start)*time.Duration(total)/(3*time.Second)))
+				if i >= until {
+					time.Sleep(200 * time.Microsecond)
+					continue
+				}
+				for ; i < until; i++ {
+					binary.BigEndian.PutUint32(b[28:], uint32(i))
+					s := slot.Load()
+					if s == nil {
+						t.Fatal("обрыв xtun")
+					}
+					hub.dispatch(s, b)
+				}
+			}
+			duration := time.Since(start)
+			time.Sleep(300 * time.Millisecond)
+			s := slot.Load()
+			if s == nil {
+				t.Fatal("обрыв при опустошении очереди")
+			}
+			sent, _ := s.packets.Bytes()
+			if (sent > 0) != (tc.name == "datagram") {
+				t.Fatal("неожиданный носитель пакетов")
+			}
+			t.Logf("offered=%d Mbit/s, duration=%v, hub_dropped=%d, datagram_bytes=%d", mbps, duration, hub.stats.dropped.Load(), sent)
+			check(stop.Close())
+			check(cmd.Wait())
+		})
+	}
+}

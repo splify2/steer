@@ -33,10 +33,11 @@ import (
 )
 
 type fdHub struct {
-	priv           [32]byte
-	trust          provider.Trust
-	update, revoke []byte
-	updates        atomic.Int32
+	priv                        [32]byte
+	trust                       provider.Trust
+	update, revoke              []byte
+	updates, tunnels, activated atomic.Int32
+	replacement                 []byte
 }
 
 func record(s *wire.Stream) []byte {
@@ -63,7 +64,11 @@ func (h *fdHub) serve(c *tls.Conn) {
 	_, err = hs.ServerConfirm(rx, record(st))
 	check(err)
 	ch := noise.Channel{Mask: provider.Tun | provider.Link}
-	tx, rx, err = hs.Upgrade(st, tx, rx, h.trust, true, &ch)
+	trust := h.trust
+	if h.replacement != nil && h.tunnels.Load() > 0 {
+		trust.Chain = h.replacement
+	}
+	tx, rx, err = hs.Upgrade(st, tx, rx, trust, true, &ch)
 	check(err)
 	s := noise.NewSession(st, tx, rx, ch)
 	defer s.Close()
@@ -84,7 +89,9 @@ func (h *fdHub) serve(c *tls.Conn) {
 	if !ch.Receive || ch.Mode != noise.PathMode {
 		panic("нет согласования")
 	}
+	h.tunnels.Add(1)
 	probes := 0
+	active := false
 	for {
 		b, hdr, off, err := st.ReadRecord()
 		if err != nil {
@@ -95,6 +102,10 @@ func (h *fdHub) serve(c *tls.Conn) {
 		if plain[0] == 1 {
 			_, body, err := wire.ParseFrame(plain, 1)
 			check(err)
+			if !active && wire.MTUValue(body) > 0 {
+				active = true
+				h.activated.Add(1)
+			}
 			if wire.ProbeSize(body) > 0 {
 				probes++
 				if probes > 1 {
@@ -109,7 +120,7 @@ func (h *fdHub) serve(c *tls.Conn) {
 			panic("формат отчёта")
 		}
 		r, ok := xlink.DecodeClasses(p[:len(p)-12])
-		if !ok || r.Classes.Bulk != 1 {
+		if !ok || (h.replacement == nil && r.Classes.Bulk != 1) {
 			panic("нет bulk")
 		}
 		want := binary.BigEndian.Uint32(p[len(p)-4:])
@@ -117,7 +128,7 @@ func (h *fdHub) serve(c *tls.Conn) {
 		if f.ID == 2 {
 			d.Delivered = 27000
 		}
-		if f.ID >= 3 {
+		if h.replacement == nil && f.ID >= 3 {
 			if want != 30000 {
 				panic("автооценка")
 			}
@@ -164,9 +175,15 @@ func fdChain() {
 		chain, e := (provider.Cert{Role: provider.Hub, Rights: 31, Name: name, Key: pub, Start: start, End: end}).Sign(sk)
 		check(e)
 		hubs[i].priv = [32]byte(k.Bytes())
+		if i == 1 {
+			hubs[i].replacement = chain
+			chain, e = (provider.Cert{Role: provider.Hub, Rights: 31, Name: name, Key: pub, Start: start, End: uint64(now.Unix() + 45)}).Sign(sk)
+			check(e)
+		}
 		hubs[i].trust = provider.Trust{Root: [32]byte(root), Chain: chain}
 		d.Nodes = append(d.Nodes, xlink.Node{Name: name, Key: pub, Addr: netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", 443+i)), Modes: 1, Country: []string{"DE", "FR"}[i]})
 	}
+	d.Nodes[1].Rate = 500000
 	d.Main = d.Nodes[0].Key
 	nodes, err := d.Sign(sk)
 	check(err)
@@ -224,6 +241,9 @@ AllowedIPs = 0.0.0.0/0
 		f.Close()
 	}
 	check(cmd.Wait())
+	if hubs[0].tunnels.Load() != 1 || hubs[1].activated.Load() != 2 {
+		panic("число подключений при обновлении")
+	}
 	cached, err := os.ReadFile(fmt.Sprintf("%s/receive-%x.json", tmp, d.Main))
 	check(err)
 	var history conf.ReceiveHistory

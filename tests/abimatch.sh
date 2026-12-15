@@ -63,7 +63,8 @@ if [ "$(uname -m)" = x86_64 ]; then
     cc $inc src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
     report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
     check "net1: проба своей версии" 0 "$rc"
-    has "net1: отпечаток из реестра" "$report" "$(awk '$1=="1.10.0" {print $3}' build/net1/abi.lst)) подходит"
+    n1cur=$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)
+    has "net1: отпечаток из реестра" "$report" "$(awk -v v="$n1cur" '$1==v {print $3}' build/net1/abi.lst)) подходит"
     # У net.o правильные версия и отпечаток, но нет новых экспортов net1.
     for entry in vless:SL_FULL warpbox:wb_json_string; do
         name=${entry%:*}

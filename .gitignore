@@ -236,3 +236,5 @@ build/xsmemory
 build/xsstream-memory
 build/awg-cross/
 build/awgconf-test.o
+
+build/xsdatabench

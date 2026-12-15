@@ -257,8 +257,10 @@ static void *tls_copy(void *arg) {
         }
         if ((f[0].revents|f[1].revents)&(POLLERR|POLLNVAL)) break;
         if (!un && (f[1].revents & (POLLIN|POLLHUP))) {
-            un=recv(t->app,up,sizeof up,0);
-            if (un<=0) break;
+            do un=recv(t->app,up,sizeof up,0); while (un<0 && errno==EINTR);
+            if (un<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) un=0;
+            else if (un<=0) break;
+            else f[0].revents|=POLLOUT; /* первая попытка на неблокирующем fd */
         }
         if (un && (f[0].revents & write_wait)) {
             int rc=wolfSSL_write(t->ssl,up,un);
@@ -270,12 +272,14 @@ static void *tls_copy(void *arg) {
         }
         if (!dn && (pending || (f[0].revents & (read_wait|POLLHUP)))) {
             int rc=wolfSSL_read(t->ssl,down,sizeof down);
-            if (rc>0) { dn=rc; off=0; read_wait=POLLIN; }
+            if (rc>0) { dn=rc; off=0; read_wait=POLLIN; f[1].revents|=POLLOUT; }
             else if (!(read_wait=tls_wait(t->ssl,rc))) break;
         }
         if (dn && (f[1].revents & POLLOUT)) {
-            int rc=send(t->app,down+off,dn,MSG_NOSIGNAL);
-            if (rc<=0) break;
+            int rc;
+            do rc=send(t->app,down+off,dn,MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
+            if (rc<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) rc=0;
+            else if (rc<=0) break;
             dn-=rc;
             off+=rc;
         }
@@ -314,7 +318,10 @@ int qcssl_tcp(int fd, const char *name, const char *alpn, const char *pem, const
     while ((rc=wolfSSL_connect(t->ssl))!=WOLFSSL_SUCCESS) {
         struct pollfd f={.fd=fd,.events=tls_wait(t->ssl,rc)};
         long long remain=end-tls_msec();
-        if (!f.events || remain<=0 || poll(&f,1,(int)remain)<=0) goto fail;
+        if (!f.events || remain<=0) goto fail;
+        int ready=poll(&f,1,(int)remain);
+        if (ready<0 && errno==EINTR) continue;
+        if (ready<=0) goto fail;
     }
     char *proto=NULL;
     unsigned short len=0;

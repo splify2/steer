@@ -32,9 +32,13 @@ int xs_session_start(struct xs_session *s, int fd, const struct xs_conf *c,
 void xs_session_stop(struct xs_session *s);
 int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n);
 int xs_session_recv(struct xs_session *s, uint8_t *op, uint32_t *id, uint8_t **p, size_t *n);
+enum { XS_DG_WINDOW=4096, XS_DG_WORDS=XS_DG_WINDOW/64+1 };
+enum xs_dg_error {
+    XS_DG_INVALID=-1, XS_DG_EXPIRED=-2, XS_DG_LATE=-3, XS_DG_DUPLICATE=-4, XS_DG_AUTH=-5
+};
 struct xs_datagrams {
     struct tls13_keys tx, rx;
-    uint64_t seq, top, seen, until;
+    uint64_t seq, top, until, seen[XS_DG_WORDS];
     uint8_t service;
 };
 int xs_tun_datagrams(struct xs_datagrams *d, const uint8_t tx[32], const uint8_t rx[32],

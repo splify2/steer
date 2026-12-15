@@ -214,7 +214,7 @@ int xq_order(struct xq_table *t,const uint8_t *p,size_t n,long long now,xq_emit 
         if (!v->next && !f) f=v;
         if (v->next && v->id==id) { f=v; break; }
     }
-    if (!f) goto done;
+    if (!f) { rc=-2; goto done; }
     if (!f->next) *f=(struct order){.id=id,.next=1};
     f->last=now;
     if (seq<f->next) goto done;
@@ -223,12 +223,12 @@ int xq_order(struct xq_table *t,const uint8_t *p,size_t n,long long now,xq_emit 
         advance_order(f);
         drain(t,f,emit,arg);
     } else {
-        if (f->count==256 || t->buffered==2048) goto done;
+        if (f->count==256 || t->buffered==2048) { rc=-2; goto done; }
         struct pending **pos=&f->head;
         while (*pos && (*pos)->seq<seq) pos=&(*pos)->next;
         if (*pos && (*pos)->seq==seq) goto done;
         struct pending *q=malloc(sizeof *q+n-9);
-        if (!q) goto done;
+        if (!q) { rc=-2; goto done; }
         *q=(struct pending){.next=*pos,.seq=seq,.at=now,.n=n-9};
         memcpy(q->data,p+9,n-9);
         *pos=q;
@@ -324,8 +324,9 @@ int xq_decode(struct xq_table *t,struct xq_fec *f,const uint8_t *p,size_t n,long
         if (g->parity) return -1;
         g->parity=1;
     } else {
+        if (g->original&(1u<<index)) return -1;
         g->original|=1u<<index;
-        if (g->mask&(1u<<index)) return -1;
+        if (g->mask&(1u<<index)) return 0; /* уже доставлен из чётности */
         g->mask|=1u<<index;
     }
     for (size_t i=9;i<n;i++) g->data[i-9]^=p[i];
@@ -337,6 +338,13 @@ int xq_decode(struct xq_table *t,struct xq_fec *f,const uint8_t *p,size_t n,long
         emit(arg,g->data,g->size);
     }
     return 0;
+}
+
+/* При продлении на том же пути в очередях ещё открытые IP-пакеты. */
+void xq_resume(struct xq_table *t,unsigned id,int mode) {
+    pthread_mutex_lock(&t->lock);
+    t->lane[id].mode=mode;
+    pthread_mutex_unlock(&t->lock);
 }
 
 /* Смена пути и выбор очереди под одной блокировкой. Пакеты старого
@@ -413,6 +421,14 @@ int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,
 done:
     pthread_mutex_unlock(&t->lock);
     return rc;
+}
+
+int xq_full(struct xq_table *t,unsigned id) {
+    pthread_mutex_lock(&t->lock);
+    struct fifo *f=t->lane[id].fifo;
+    int full=f[XQ_NORMAL].n>96 || f[XQ_BULK].n>480 || f[XQ_FAST].n>=24;
+    pthread_mutex_unlock(&t->lock);
+    return full;
 }
 
 int xq_ready(struct xq_table *t,unsigned id) {

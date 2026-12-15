@@ -24,8 +24,16 @@ struct dg_queue {
     struct queued_dg *first,*last;
     unsigned count;
 };
+/* Переживает EOF на клиентском fd, чтобы не потерять причину закрытия
+ * и последние счётчики между завершением pump и чтением в xsclient. */
+struct xs_quic_monitor {
+    unsigned refs;
+    struct xs_quic_loss loss;
+};
 struct bridge {
-    struct dg_queue out[2];
+    struct xs_quic_monitor *monitor;
+    struct xs_quic_loss loss;
+    struct dg_queue out[2],in;
     unsigned burst;
     int app_dg;
     struct qc *q;
@@ -33,13 +41,42 @@ struct bridge {
     int client;
     struct qc_stats snapshot;
     int fd, dg, server, ready, dead;
-    uint8_t rx[65536];
+    /* 64 КиБ на RTT 100 мс ограничивали поток уже около 5 Мбит/с.
+     * Память и кредит ограничены вместе, в том числе при медленном TUN. */
+    uint8_t rx[2*1024*1024];
     size_t off, n;
 };
 
 /* ngtcp2 читает только его владелец. Снаружи доступна копия. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct bridge *head;
+struct xs_quic_monitor *xs_quic_track(int fd) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=head;
+    while (b && b->client!=fd) b=b->next;
+    struct xs_quic_monitor *m=b ? b->monitor : NULL;
+    if (m) m->refs++;
+    pthread_mutex_unlock(&lock);
+    return m;
+}
+struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
+    if (!m) return (struct xs_quic_loss){0};
+    pthread_mutex_lock(&lock);
+    struct xs_quic_loss out=m->loss;
+    if (release && !--m->refs) free(m);
+    pthread_mutex_unlock(&lock);
+    return out;
+}
+static void snapshot(struct bridge *b) {
+    struct qc_stats st;
+    qc_stats_get(b->q,&st);
+    pthread_mutex_lock(&lock);
+    b->snapshot=st;
+    b->monitor->loss=b->loss;
+    b->monitor->loss.kernel=qc_rxq_drops(b->q);
+    b->monitor->loss.queue+=st.dg_dropped;
+    pthread_mutex_unlock(&lock);
+}
 int xs_quic_stats(int fd, struct qc_stats *out) {
     pthread_mutex_lock(&lock);
     struct bridge *b=head;
@@ -58,25 +95,38 @@ static uint64_t now_us(void) {
     clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000000+(uint64_t)t.tv_nsec/1000;
 }
-int xs_quic_send(int fd,int dg,const uint8_t *p,size_t n,int fast) {
+static struct queued_dg *copy_dg(const uint8_t *p,size_t n) {
     struct queued_dg *v=malloc(sizeof *v+n);
-    if (!v) return -1;
+    if (!v) return NULL;
     *v=(struct queued_dg){.at=now_us(),.n=n};
     memcpy(v->packet,p,n);
+    return v;
+}
+static void append_dg(struct dg_queue *q,struct queued_dg *v) {
+    if (q->last) q->last->next=v;
+    else q->first=v;
+    q->last=v;
+    q->count++;
+}
+static struct queued_dg *pop_dg(struct dg_queue *q) {
+    struct queued_dg *v=q->first;
+    q->first=v->next;
+    if (!--q->count) q->last=NULL;
+    return v;
+}
+int xs_quic_send(int fd,int dg,const uint8_t *p,size_t n,int fast) {
+    struct queued_dg *v=copy_dg(p,n);
+    if (!v) return -1;
     pthread_mutex_lock(&lock);
     struct bridge *b=head;
     while (b && (b->client!=fd || b->app_dg!=dg)) b=b->next;
-    if (!b || b->out[!!fast].count>=(fast ? 16u : 32u)) {
+    if (!b || b->out[!!fast].count>=(fast ? 32u : 128u)) {
         pthread_mutex_unlock(&lock);
         free(v);
         return -1;
     }
     int wake=!b->out[0].count && !b->out[1].count;
-    struct dg_queue *q=&b->out[!!fast];
-    if (q->last) q->last->next=v;
-    else q->first=v;
-    q->last=v;
-    q->count++;
+    append_dg(&b->out[!!fast],v);
     pthread_mutex_unlock(&lock);
     if (wake) (void)send(dg,"",0,MSG_DONTWAIT|MSG_NOSIGNAL);
     return 0;
@@ -85,16 +135,27 @@ static int send_queued(struct bridge *b) {
     pthread_mutex_lock(&lock);
     int fast=b->out[1].count && (b->burst<8 || !b->out[0].count);
     struct dg_queue *q=b->out+fast;
-    struct queued_dg *v=q->first;
-    if (v) {
-        b->burst=fast ? b->burst+1 : 0;
-        q->first=v->next;
-        if (!--q->count) q->last=NULL;
-    }
+    struct queued_dg *v=q->first ? pop_dg(q) : NULL;
+    if (v) b->burst=fast ? b->burst+1 : 0;
     pthread_mutex_unlock(&lock);
     if (!v) return 0;
-    if (now_us()-v->at<=(fast ? 40000u : 100000u))
-        (void)qc_datagram_send(b->q,v->packet,v->n);
+    if (now_us()-v->at>(fast ? 40000u : 100000u)) {
+        b->loss.queue++;
+        free(v);
+        return 1;
+    }
+    int rc=qc_datagram_send(b->q,v->packet,v->n);
+    /* При заполнении очереди ngtcp2 дождёмся ACK или таймера pacing.
+     * Голова сохраняет и порядок, и исходный срок. */
+    if (rc==QC_EAGAIN) {
+        pthread_mutex_lock(&lock);
+        v->next=q->first;
+        q->first=v;
+        if (!q->count++) q->last=v;
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    if (rc) b->loss.queue++;
     free(v);
     return 1;
 }
@@ -112,13 +173,47 @@ static void receive(void *arg, int64_t sid, const uint8_t *p, size_t n, int fin)
     b->n += n;
 }
 
-/* Переполненная очередь теряет датаграмму, поток продолжает работать. */
+/* Android может ограничить SO_SNDBUF пары. Только на EAGAIN
+ * откладываем шифротекст до POLLOUT. Очередью владеет один pump.
+ * Отправлять следующие пакеты в обход головы нельзя. */
+static int deliver_dg(struct bridge *b,const uint8_t *p,size_t n) {
+    ssize_t sent;
+    do sent=send(b->dg,p,n,MSG_NOSIGNAL|MSG_DONTWAIT); while (sent<0 && errno==EINTR);
+    if (sent<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    if (sent!=(ssize_t)n) b->loss.queue++;
+    return 1;
+}
 static void datagram(void *arg, const uint8_t *p, size_t n) {
-    struct bridge *b = arg;
-    if (b->dg >= 0 && n > 32 && n <= 1132) send(b->dg, p, n, MSG_NOSIGNAL);
+    struct bridge *b=arg;
+    if (b->dg<0 || n<=32 || n>1132) return;
+    if (!b->in.first && deliver_dg(b,p,n)) return;
+    struct queued_dg *v=b->in.count<512 ? copy_dg(p,n) : NULL;
+    if (v) append_dg(&b->in,v);
+    else b->loss.queue++;
+}
+static void drain_dg(struct bridge *b) {
+    uint64_t now=now_us();
+    while (b->in.first) {
+        struct queued_dg *v=b->in.first;
+        if (now-v->at>=40000) b->loss.queue++;
+        else if (!deliver_dg(b,v->packet,v->n)) break;
+        free(pop_dg(&b->in));
+    }
 }
 
-static const struct qc_ops ops = { .on_datagram = datagram, .on_handshake = ready, .on_stream_data = receive };
+static void closed(void *arg,int reason,const char *why) {
+    struct bridge *b=arg;
+    b->loss.reason=reason;
+    if (reason==QC_CLOSE_PEER && why) {
+        const char *code=strstr(why,"0x");
+        if (code) {
+            size_t n=strspn(code+2,"0123456789abcdefABCDEF");
+            if (n && n<=16) memcpy(b->loss.peer_code,code,n+2);
+        }
+    }
+    b->dead=1;
+}
+static const struct qc_ops ops = { .on_closed=closed, .on_datagram = datagram, .on_handshake = ready, .on_stream_data = receive };
 
 static void *pump(void *arg) {
     struct bridge *b = arg;
@@ -129,16 +224,16 @@ static void *pump(void *arg) {
     head=b;
     pthread_mutex_unlock(&lock);
     struct timespec prev={0};
+    uint64_t kernel=0,queue=0;
     while (!b->dead) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC,&now);
-        if (now.tv_sec!=prev.tv_sec) {
+        /* Потери попадают даже в снимок короткой сессии. */
+        if (now.tv_sec!=prev.tv_sec || kernel!=qc_rxq_drops(b->q) || queue!=b->loss.queue) {
             prev=now;
-            struct qc_stats st;
-            qc_stats_get(b->q,&st);
-            pthread_mutex_lock(&lock);
-            b->snapshot=st;
-            pthread_mutex_unlock(&lock);
+            kernel=qc_rxq_drops(b->q);
+            queue=b->loss.queue;
+            snapshot(b);
         }
         if (b->ready && !opened) {
             int64_t sid;
@@ -147,14 +242,19 @@ static void *pump(void *arg) {
         }
         size_t room = opened ? qc_stream_room(b->q, 0) : 0;
         struct pollfd f[3] = {
-            [2] = { .fd = b->dg, .events = POLLIN },
+            [2] = { .fd = b->dg, .events = (short)(POLLIN | (b->in.first ? POLLOUT : 0)) },
             [0] = { .fd = qc_fd(b->q), .events = POLLIN },
             { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
         };
-        int ms = b->dg>=0 && send_queued(b) ? 0 : qc_timeout_ms(b->q);
+        unsigned sent=0;
+        if (b->dg>=0) while (sent<16 && send_queued(b)) sent++;
+        if (b->dead) break;
+        int ms=sent==16 ? 0 : qc_timeout_ms(b->q);
+        if (b->in.first && (ms<0 || ms>10)) ms=10;
         int rc = poll(f, 3, ms < 0 || ms > 1000 ? 1000 : ms);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP))) break;
+        if (b->in.first) drain_dg(b);
         if (f[0].revents && qc_on_readable(b->q)) break;
         if (!qc_timeout_ms(b->q) && qc_on_timer(b->q)) break;
         if (f[2].revents & POLLIN) {
@@ -179,16 +279,16 @@ static void *pump(void *arg) {
             if (n <= 0 || qc_stream_send(b->q, 0, tx, (size_t)n, 0) != n) break;
         }
     }
+    snapshot(b);
     pthread_mutex_lock(&lock);
     struct bridge **ptr=&head;
     while (*ptr!=b) ptr=&(*ptr)->next;
     *ptr=b->next;
+    if (!--b->monitor->refs) free(b->monitor);
     pthread_mutex_unlock(&lock);
-    for (unsigned i=0;i<2;i++) while (b->out[i].first) {
-        struct queued_dg *v=b->out[i].first;
-        b->out[i].first=v->next;
-        free(v);
-    }
+    while (b->in.first) free(pop_dg(&b->in));
+    for (unsigned i=0;i<2;i++)
+        while (b->out[i].first) free(pop_dg(&b->out[i]));
     qc_close(b->q, 0);
     qc_free(b->q);
     close(b->fd);
@@ -198,14 +298,22 @@ static void *pump(void *arg) {
 }
 
 static int start(struct bridge *b, int *dg) {
-    int fd[2], pair[2], cap = 8192;
+    int fd[2], pair[2], cap = 1<<20;
+    b->monitor=calloc(1,sizeof *b->monitor);
+    if (!b->monitor) goto fail;
+    b->monitor->refs=1;
     b->dg = -1;
     if (dg) {
         *dg = -1;
         if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) goto fail;
         b->dg = pair[0];
         b->app_dg=*dg=pair[1];
-        for (int j = 0; j < 2; j++) setsockopt(pair[j], SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap));
+        /* Linux ограничивает AF_UNIX/DGRAM буфером отправителя.
+         * Android может зажать размеры или запретить настройку. */
+        for (int j=0;j<2;j++) {
+            (void)setsockopt(pair[j],SOL_SOCKET,SO_SNDBUF,&cap,sizeof cap);
+            (void)setsockopt(pair[j],SOL_SOCKET,SO_RCVBUF,&cap,sizeof cap);
+        }
     }
     if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd)) {
         b->fd = fd[0];
@@ -220,6 +328,7 @@ static int start(struct bridge *b, int *dg) {
     }
     if (dg) { close(*dg); *dg = -1; close(b->dg); }
 fail:
+    free(b->monitor);
     qc_free(b->q);
     free(b);
     return -1;
@@ -234,7 +343,7 @@ static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf 
     c.flow_manual = 1;
     c.max_stream_data = c.max_data = sizeof(b->rx);
     c.max_window = c.max_stream_window = sizeof(b->rx);
-    c.send_buf = 256 * 1024;
+    c.send_buf = sizeof(b->rx);
     c.early_data = 0;
     c.bbr = !c.brutal_bps;
     if (qc_open_prepared(&c, &ops, b, &b->q, cfx ? cfx->protect : NULL, cfx ? cfx->protect_arg : NULL)) { free(b); return -1; }
@@ -256,6 +365,10 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 }
 #endif
 #else
+struct xs_quic_monitor *xs_quic_track(int fd) { (void)fd; return NULL; }
+struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
+    (void)m; (void)release; return (struct xs_quic_loss){0};
+}
 int xs_quic_send(int fd,int dg,const uint8_t *p,size_t n,int fast) {
     (void)fd; (void)dg; (void)p; (void)n; (void)fast; return -1;
 }

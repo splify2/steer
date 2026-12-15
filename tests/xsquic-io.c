@@ -94,6 +94,18 @@ int __wrap_recvmmsg(int fd,struct mmsghdr *msg,unsigned count,int flags,struct t
         if (n<0) return i ? (int)i : -1;
         address(m->msg_name,&m->msg_namelen,12346);
         m->msg_flags=0;
+#ifdef SO_RXQ_OVFL
+        if (fd==udp && getenv("XS_TEST_FD")) {
+            /* Повторный снимок счётчика не должен удвоить потери. */
+            struct cmsghdr *c=CMSG_FIRSTHDR(m);
+            if (!c || m->msg_controllen<CMSG_SPACE(sizeof(uint32_t))) abort();
+            c->cmsg_level=SOL_SOCKET;
+            c->cmsg_type=SO_RXQ_OVFL;
+            c->cmsg_len=CMSG_LEN(sizeof(uint32_t));
+            memcpy(CMSG_DATA(c),&(uint32_t){7},sizeof(uint32_t));
+            m->msg_controllen=CMSG_SPACE(sizeof(uint32_t));
+        } else
+#endif
         m->msg_controllen=0;
         msg[i].msg_len=(unsigned)n;
     }

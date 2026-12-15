@@ -86,7 +86,7 @@ int xs_session_open(int conn_id, struct xs_session *s, int fd, const struct xs_c
     s->channel.mode = mode;
     if (!server && (mask == XS_TUN || mask == XS_DOWN || mode == XS_TEST_PATH)) {
         s->channel.receive = mask == XS_TUN || mask == XS_DOWN;
-        s->channel.receive_kbps = xs_rate(c,time(NULL));
+        s->channel.receive_kbps = mask==XS_TUN ? xs_tun_rate(c,time(NULL)) : xs_rate(c,time(NULL));
     }
     struct xs_hs hs = {0};
     int rc = handshake(s, &hs, c, sec, server);
@@ -183,7 +183,8 @@ int xs_datagrams_start(struct xs_datagrams *d, const struct xs_session *s) {
 
 /* Нагрузка начинается на смещении 16, за ней нужно место для тега. */
 int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n) {
-    if (!n || n > 1100 || (uint64_t)time(NULL) >= d->until || d->seq == UINT64_MAX) return -1;
+    if ((uint64_t)time(NULL)>=d->until) return XS_DG_EXPIRED;
+    if (!n || n > 1100 || d->seq == UINT64_MAX) return XS_DG_INVALID;
     d->seq++;
     for (int i = 0; i < 8; i++) packet[7-i] = (uint8_t)(d->seq >> (i*8));
     xs_frame_put(packet + 8, d->service, 1, 0);
@@ -191,17 +192,26 @@ int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n) {
 }
 
 int xs_datagram_open(struct xs_datagrams *d, uint8_t *packet, size_t n) {
-    if (n <= 32 || n > 1132 || (uint64_t)time(NULL) >= d->until) return -1;
+    if (n <= 32 || n > 1132) return XS_DG_INVALID;
+    if ((uint64_t)time(NULL)>=d->until) return XS_DG_EXPIRED;
     uint64_t seq = 0;
     for (int i = 0; i < 8; i++) seq = (seq << 8) | packet[i];
-    if (!seq || (seq <= d->top && (d->top-seq >= 64 ||
-        (d->seen & (UINT64_C(1) << (d->top-seq)))))) return -1;
-    if (tls13_aead_open(&d->rx, seq, packet, 8, packet+8, n-8) ||
-        xs_frame_read(packet+8, n-24, d->service, 1, 0)) return -1;
-    if (seq > d->top) {
-        d->seen = seq-d->top < 64 ? d->seen << (seq-d->top) : 0;
-        d->top = seq;
+    if (!seq) return XS_DG_INVALID;
+    uint64_t word=seq/64, bit=UINT64_C(1)<<(seq%64);
+    if (seq<=d->top) {
+        if (d->top-seq>=XS_DG_WINDOW) return XS_DG_LATE;
+        if (d->seen[word%XS_DG_WORDS]&bit) return XS_DG_DUPLICATE;
     }
-    d->seen |= UINT64_C(1) << (d->top-seq);
+    if (tls13_aead_open(&d->rx,seq,packet,8,packet+8,n-8)) return XS_DG_AUTH;
+    if (xs_frame_read(packet+8,n-24,d->service,1,0)) return XS_DG_INVALID;
+    /* Кольцо с дополнительным словом для двух неполных краёв.
+     * Продвигаем только после проверки тега и заголовка. */
+    if (seq>d->top) {
+        uint64_t old=d->top/64;
+        if (word-old>=XS_DG_WORDS) memset(d->seen,0,sizeof d->seen);
+        else while (old<word) d->seen[++old%XS_DG_WORDS]=0;
+        d->top=seq;
+    }
+    d->seen[word%XS_DG_WORDS]|=bit;
     return 0;
 }

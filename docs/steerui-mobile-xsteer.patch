@@ -1,0 +1,210 @@
+--- a/app/src/main/cpp/xs_run.c
++++ b/app/src/main/cpp/xs_run.c
+@@ -30,7 +30,7 @@
+ struct session {
+     JavaVM *vm;
+     jobject owner;
+-    jmethodID save, changed;
++    jmethodID save, changed, log;
+     atomic_int protect_error;
+     struct packet_router router;
+     int legacy, restart;
+@@ -89,8 +89,25 @@
+         sample_rx = values->rx_bytes;
+     }
+     snapshot = *values;
++    unsigned failed=atomic_load(&s->router.tun_failed);
++    snapshot.dropped+=failed;
++    snapshot.drops.tun+=failed;
+     pthread_mutex_unlock(&stats_lock);
+     if (notify) path_changed(s);
++}
++
++static void engine_message(void *arg,const char *line) {
++    struct session *s=arg;
++    JNIEnv *env;
++    int attach=(*s->vm)->GetEnv(s->vm,(void **)&env,JNI_VERSION_1_6)!=JNI_OK;
++    if (attach && (*s->vm)->AttachCurrentThread(s->vm,(void *)&env,NULL)!=JNI_OK) return;
++    jstring text=(*env)->NewStringUTF(env,line);
++    if (text) {
++        (*env)->CallVoidMethod(env,s->owner,s->log,text);
++        (*env)->DeleteLocalRef(env,text);
++    }
++    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++    if (attach) (*s->vm)->DetachCurrentThread(s->vm);
+ }
+
+ static int save(void *arg, const char *profile, size_t len) {
+@@ -130,14 +147,18 @@
+     pthread_mutex_unlock(&control_lock);
+     jlong values[] = {v.up,v.quic,kbps,v.rtt_us,v.certificate_until,v.mtu,v.target,v.catalog_serial,
+                       v.dropped,v.resets,v.queue_us,v.recovered,v.datagram,v.tx_bytes,v.rx_bytes,
+-                      atomic_load(&last_error),outage,fallback};
++                      atomic_load(&last_error),outage,fallback,
++                      v.drops.late,v.drops.duplicate,v.drops.expired,v.drops.decrypt,
++                      v.drops.queue,v.drops.kernel,v.drops.tun,v.drops.other,
++                      v.last_down_code,v.last_down_conn,v.channel_until};
+     jsize cap=(*env)->GetArrayLength(env,out);
+     jsize count=sizeof values/sizeof values[0];
+     (*env)->SetLongArrayRegion(env,out,0,cap<count?cap:count,values);
+-    jobjectArray names = (*env)->NewObjectArray(env,2,(*env)->FindClass(env,"java/lang/String"),NULL);
++    jobjectArray names = (*env)->NewObjectArray(env,3,(*env)->FindClass(env,"java/lang/String"),NULL);
+     if (names) {
+         (*env)->SetObjectArrayElement(env,names,0,(*env)->NewStringUTF(env,v.node));
+         (*env)->SetObjectArrayElement(env,names,1,(*env)->NewStringUTF(env,v.entry));
++        (*env)->SetObjectArrayElement(env,names,2,(*env)->NewStringUTF(env,v.last_down));
+     }
+     return names;
+ }
+@@ -247,6 +268,8 @@
+     if (!s.owner || !s.save) goto end;
+     s.changed = (*env)->GetMethodID(env,(*env)->GetObjectClass(env,owner),"pathChanged","()V");
+     if (!s.changed) goto end;
++    s.log = (*env)->GetMethodID(env,(*env)->GetObjectClass(env,owner),"record","(Ljava/lang/String;)V");
++    if (!s.log) goto end;
+     rc = 1;
+     ctl = xs_fd_new();
+     s.router.stop = eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+@@ -266,9 +289,10 @@
+     if (pthread_create(&stack,NULL,direct_stack,(void *)(intptr_t)direct[1])) goto end;
+     direct[1] = -1;
+     pthread_detach(stack); // stack_run_fd has no stop API. Dies with :vpn.
+-    struct xs_fd_events events = {.profile=save, .stats=stats};
++    struct xs_fd_events events = {.profile=save, .stats=stats, .log=engine_message};
+     for (;;) {
+         rc=1;
++        atomic_store(&s.router.tun_failed,0);
+         if (pthread_create(&packets,NULL,packet_loop,&s.router)) break;
+         struct xs_fd_options options = {.tun=proxy[1], .stop=s.router.stop, .arg=&s,
+                                         .protect=protect_socket, .state=state};
+--- a/app/src/main/cpp/xs_router.h
++++ b/app/src/main/cpp/xs_router.h
+@@ -4,6 +4,7 @@
+
+ struct packet_router {
+     int tun, direct, proxy, stop;
++    atomic_uint tun_failed;
+     atomic_int mtu, failed, allow_direct, outage;
+     uint32_t local;
+     struct xs_peer peer;
+--- a/app/src/main/cpp/xs_router.c
++++ b/app/src/main/cpp/xs_router.c
+@@ -191,7 +191,7 @@
+             struct flow_key orig={.src=m->local,.dst=r->original,.proto=k.proto,.sport=k.dport,.dport=k.sport};
+             trace_result(&orig,k.tcp_flags&TCP_RST);
+         }
+-    }
++    } else atomic_fetch_add(&m->tun_failed,1);
+ }
+
+ void *packet_loop(void *arg) {
+@@ -208,14 +208,18 @@
+         for (int i=0; i<3; ++i) {
+             if (!f[i].revents) continue;
+             if (f[i].revents & (POLLERR|POLLNVAL|POLLHUP)) goto failed;
+-            ssize_t n = read(f[i].fd,packet,sizeof packet);
+-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+-            if (n <= 0) goto failed;
+-            if (i==1) { forward(m->tun,packet,n); continue; }
+-            struct datagram d={.ip=packet,.len=n};
+-            if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
+-            if (!i) outbound(m,table,&d);
+-            else inbound(m,table,&d);
++            // Drain the nonblocking proxy pair without starving TUN, direct or stop.
++            for (int j=0; j<(i==2 ? 32 : 1); ++j) {
++                ssize_t n;
++                do n=read(f[i].fd,packet,sizeof packet); while (n<0 && errno==EINTR);
++                if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) break;
++                if (n<=0) goto failed;
++                if (i==1) { forward(m->tun,packet,n); continue; }
++                struct datagram d={.ip=packet,.len=n};
++                if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
++                if (!i) outbound(m,table,&d);
++                else inbound(m,table,&d);
++            }
+         }
+     }
+ failed:
+--- a/app/src/main/java/org/splify2/steerui/TunnelService.kt
++++ b/app/src/main/java/org/splify2/steerui/TunnelService.kt
+@@ -150,7 +150,7 @@
+             putString("terminal", terminalError)
+             putBoolean("trace", trace)
+             activeXs?.let { node ->
+-                val xs = LongArray(18)
++                val xs = LongArray(29)
+                 putStringArray("path", Core.xsStats(xs))
+                 putLongArray("xs", xs)
+                 putInt("generation", generation)
+--- a/app/src/main/java/org/splify2/steerui/XModel.kt
++++ b/app/src/main/java/org/splify2/steerui/XModel.kt
+@@ -15,7 +15,8 @@
+     val until: Long, val generation: Int, val transport: String, val choice: String,
+     val mtu: Long, val target: Long, val serial: Long, val dropped: Long, val resets: Long,
+     val queue: Long, val recovered: Long, val datagrams: Boolean, val tx: Long, val rx: Long,
+-    val error: String?, val outage: Boolean, val fallback: Boolean, val onFail: String
++    val error: String?, val outage: Boolean, val fallback: Boolean, val onFail: String,
++    val lastDown: String, val losses: String
+ ) {
+     companion object {
+         fun from(data: Bundle): XPath? {
+@@ -28,10 +29,16 @@
+                 3L -> "Не удалось записать профиль. Повторим позже"
+                 else -> null
+             }
++            val losses = listOf("Вне окна", "Повтор", "Срок ключа", "Расшифровка",
++                "Очередь", "UDP в ядре", "Запись в TUN", "Прочее").mapIndexedNotNull { i, label ->
++                v.getOrNull(18 + i)?.takeIf { it > 0 }?.let { "$label · $it" }
++            }.joinToString("   ")
++            val lastDown = if (v.size >= 28 && v[26] != 0L)
++                "Последний обрыв · #${v[27]} [${v[26]}] ${names.getOrNull(2).orEmpty()}" else ""
+             return XPath(names[0], names[1], v[1] == 1L, v[2], v[3], v[4], data.getInt("generation"),
+                 data.getString("transport").orEmpty(), data.getString("choice").orEmpty(),
+                 v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12] != 0L, v[13], v[14],
+-                error, v[16] != 0L, v[17] != 0L, data.getString("on_fail").orEmpty())
++                error, v[16] != 0L, v[17] != 0L, data.getString("on_fail").orEmpty(), lastDown, losses)
+         }
+     }
+ }
+--- a/app/src/main/java/org/splify2/steerui/XScreen.kt
++++ b/app/src/main/java/org/splify2/steerui/XScreen.kt
+@@ -138,6 +138,7 @@
+                             else "Сертификат устройства получен")
+                         if (active && m.tunnel.terminal == null) {
+                             Heading("Путь")
++                            path?.lastDown?.takeIf { it.isNotEmpty() }?.let { Hint(it) }
+                             if (path == null || !m.tunnel.ready) {
+                                 Hint(if (path?.outage == true) "Повторяем подключение" else "Подключаемся…")
+                             } else {
+@@ -148,6 +149,7 @@
+                                 Hint("↑ ${amount(path.tx)} · ↓ ${amount(path.rx)}")
+                                 if (path.target > 0) Hint("Целевая скорость · ${rate(path.target)}")
+                                 Hint("Потери · ${path.dropped}   Обрывы · ${path.resets}")
++                                if (path.losses.isNotEmpty()) Hint(path.losses)
+                                 if (version2) {
+                                     Hint("Очередь · ${latency(path.queue)}   Восстановлено · ${path.recovered}")
+                                     if (path.serial > 0) Hint("Каталог № ${path.serial}")
+--- a/tests/XSteer.java
++++ b/tests/XSteer.java
+@@ -34,6 +34,10 @@
+     static ProfileStore store;
+     static final AtomicInteger protects = new AtomicInteger(), saves = new AtomicInteger();
+     static final AtomicInteger events = new AtomicInteger();
++    static final AtomicInteger messages = new AtomicInteger();
++    private void record(String line) {
++        if (line.startsWith("xsteer ")) messages.incrementAndGet();
++    }
+     public void pathChanged() { events.incrementAndGet(); }
+     public boolean protect(int fd) { protects.incrementAndGet(); return fd==allowed; }
+     public boolean saveProfile(byte[] data) {
+@@ -254,8 +258,8 @@
+         long[] stats = new long[8];
+         waitFor(() -> Core.xsStats(stats)[0].equals("a.lab.xst"));
+         assert stats[4]==now+50000 && protects.get()>0;
+-        long[] extended=new long[18];
+-        Core.xsStats(extended);
++        long[] extended=new long[29];
++        assert Core.xsStats(extended).length==3 && messages.get()>0;
+         assert extended[15]==2 && extended[16]==1 && extended[17]==0;
+         waitFor(() -> events.get()>0);
+         Core.xsFallback(true);

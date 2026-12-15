@@ -593,5 +593,13 @@ int main(void) {
         }
     }
 
+    setup(1);
+    g_dev.fd=-1;
+    na=mk(a,1234,1000,77,501,SEG,0x10,0,0xA0,0);
+    nb=mk(b,1234,1000+SEG,77,501,SEG,0x10,0,0xB0,0);
+    tun_gro_push(&g_dev,&g_gro,a,na);
+    tun_gro_push(&g_dev,&g_gro,b,nb);
+    tun_gro_flush(&g_dev,&g_gro);
+    check("сбой записи GRO учитывает оба пакета",2,g_gro.dropped);
     return unit_done("tungromatch");
 }

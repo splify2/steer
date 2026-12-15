@@ -42,6 +42,7 @@ s2p_qc_open
 s2p_qc_open_prepared
 s2p_qc_peer_cert
 s2p_qc_run
+s2p_qc_rxq_drops
 s2p_qc_set_cc
 s2p_qc_stats_get
 s2p_qc_stream_buffered

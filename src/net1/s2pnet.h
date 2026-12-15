@@ -40,9 +40,9 @@
 
 #define S2P_NET_ABI_MAJOR 1
 /* С 1.9 отпечаток различает порядок байт и раскладку расширений QUIC и XHTTP. Новый помощник требует эту сверку и при прямом запуске. */
-#define S2P_NET_ABI_MINOR 12
+#define S2P_NET_ABI_MINOR 13
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.13.0"
+#define S2P_NET_VERSION "1.14.0"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */
@@ -112,6 +112,7 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, offsetof(struct awg_fd_options, protect));
     S2P_FP_MIX(h, offsetof(struct awg_fd_options, state));
     S2P_FP_MIX(h, offsetof(struct awg_fd_options, network));
+    S2P_FP_MIX(h, sizeof(struct tun_gro));
     return h;
 }
 

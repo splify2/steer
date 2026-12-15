@@ -128,6 +128,7 @@ struct xs_conf {
     uint32_t cached_kbps;
     int64_t measured;
     uint8_t node_modes;
+    uint32_t node_kbps; /* Rate подписанной записи выхода */
     struct xs_traffic traffic[64];
     unsigned traffic_n;
     int fixed_endpoint;

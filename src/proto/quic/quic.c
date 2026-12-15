@@ -114,7 +114,7 @@ struct qc_rx {
     struct mmsghdr mm[QC_RX_BATCH];
     struct iovec iov[QC_RX_BATCH];
     struct sockaddr_storage from[QC_RX_BATCH];
-    union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } ctl[QC_RX_BATCH];    /* UDP_GRO: размер сегмента */
+    union { char b[CMSG_SPACE(sizeof(int))+CMSG_SPACE(sizeof(uint32_t))]; struct cmsghdr a; } ctl[QC_RX_BATCH];    /* UDP_GRO: размер сегмента */
 };
 
 struct qc {
@@ -170,6 +170,8 @@ struct qc {
     uint8_t  *obuf;
     uint8_t  *fbuf;             /* выход фильтра приёма, QC_FILTER_RX_MAX (есть только при filter.rx) */
     uint64_t  tx_calls, rx_calls;
+    uint64_t  rxq_drops;
+    uint32_t  overflow, prev_overflow;
     int       gso_ok;           /* отправка пачкой через UDP_SEGMENT ещё не отказывала */
     int       gro_batch;        /* число выделенных слотов по 64 КиБ */
     int       gro_on;           /* приём склеенных датаграмм (UDP_GRO) включён на сокете */
@@ -729,7 +731,9 @@ size_t qc_io_gro_next(size_t total, size_t seg, size_t off) {
 }
 
 /* Размер сегмента из дополнительных данных приёма (UDP_GRO); 0 — приём не склеен. Ядро кладёт int. */
-static size_t gro_seg(struct msghdr *mh) {
+static size_t rx_control(struct qc *q,int fd,struct msghdr *mh) {
+    size_t seg=0;
+    (void)q; (void)fd;
     /* Обход вручную, а не CMSG_NXTHDR: у musl его проверка границы даёт -Wsign-compare. */
     size_t off = 0, end = mh->msg_controllen;
     while (off + sizeof(struct cmsghdr) <= end) {
@@ -738,12 +742,22 @@ static size_t gro_seg(struct msghdr *mh) {
         if (clen < CMSG_LEN(0) || clen > end - off) break;
         if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_GRO) {
             size_t l = clen - CMSG_LEN(0);
-            if (l >= sizeof(int)) { int v; memcpy(&v, CMSG_DATA(c), sizeof v); return v > 0 ? (size_t)v : 0; }
-            if (l == sizeof(uint16_t)) { uint16_t v; memcpy(&v, CMSG_DATA(c), sizeof v); return v; }
+            if (l >= sizeof(int)) { int v; memcpy(&v, CMSG_DATA(c), sizeof v); if (v>0) seg=(size_t)v; }
+            if (l == sizeof(uint16_t)) { uint16_t v; memcpy(&v, CMSG_DATA(c), sizeof v); seg=v; }
         }
+#ifdef SO_RXQ_OVFL
+        /* Снимок накопительный, свой на каждом сокете. При GRO он один
+         * на весь буфер. Обрабатываем обе cmsg в любом порядке. */
+        if (c->cmsg_level==SOL_SOCKET && c->cmsg_type==SO_RXQ_OVFL && clen>=CMSG_LEN(sizeof(uint32_t))) {
+            uint32_t v,*last=fd==q->fd ? &q->overflow : &q->prev_overflow;
+            memcpy(&v,CMSG_DATA(c),sizeof v);
+            q->rxq_drops+=(uint32_t)(v-*last);
+            *last=v;
+        }
+#endif
         off += CMSG_ALIGN(clen);
     }
-    return 0;
+    return seg;
 }
 
 /* Отправить n готовых датаграмм (iov). Подряд идущие одного размера (последняя может быть короче) —
@@ -1222,10 +1236,8 @@ static int rx_recv(struct qc *q, int fd) {
         r->mm[i].msg_hdr.msg_namelen = sizeof r->from[i];
         r->mm[i].msg_hdr.msg_iov = &r->iov[i];
         r->mm[i].msg_hdr.msg_iovlen = 1;
-        if (q->gro_on) {
-            r->mm[i].msg_hdr.msg_control = r->ctl[i].b;
-            r->mm[i].msg_hdr.msg_controllen = sizeof r->ctl[i].b;
-        }
+        r->mm[i].msg_hdr.msg_control = r->ctl[i].b;
+        r->mm[i].msg_hdr.msg_controllen = sizeof r->ctl[i].b;
     }
     for (;;) {
         q->rx_calls++;
@@ -1253,13 +1265,13 @@ static int read_socket(struct qc *q, int fd, int budget) {
         if (cnt < 0) break;
         for (int m = 0; m < cnt; m++) {
             struct msghdr *mh = &q->rx->mm[m].msg_hdr;
+            size_t seg=rx_control(q,fd,mh);
             if ((mh->msg_flags & MSG_TRUNC) || !q->rx->mm[m].msg_len) {
                 budget--;
                 continue;
             }
             uint8_t *base = rx_slot(q, m);
             size_t total = q->rx->mm[m].msg_len;
-            size_t seg = q->gro_on ? gro_seg(mh) : 0;
             size_t n;
             for (size_t off = 0; (n = qc_io_gro_next(total, seg, off)) != 0; off += n) {
                 budget--;
@@ -1389,7 +1401,11 @@ static int addr_parse(const char *host, uint16_t port, struct sockaddr_storage *
 static void sock_buffers(int fd) {
     /* Буферы побольше: пачка Brutal и приём на скорости в десятки мегабит. Потолок задаёт ядро
      * (rmem_max/wmem_max); отказ безвреден. */
-    int sz = 1 << 20;
+#ifdef SO_RXQ_OVFL
+    int one=1;
+    (void)setsockopt(fd,SOL_SOCKET,SO_RXQ_OVFL,&one,sizeof one);
+#endif
+    int sz = 4 << 20;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
 }
@@ -1470,6 +1486,8 @@ static void hop_rebind(struct qc *q, uint64_t now) {
         return;
     }
     if (q->prev_fd >= 0) close(q->prev_fd);
+    q->prev_overflow=q->overflow;
+    q->overflow=0;
     q->prev_fd = q->fd;
     q->fd = fd;
     q->hop_port = hop_pick(q);
@@ -1797,6 +1815,8 @@ void qc_io_force(struct qc *q, int gso, int gro) {
     int v = gro != 0;
     q->gro_on = setsockopt(q->fd, SOL_UDP, UDP_GRO, &v, sizeof v) == 0 && v;
 }
+
+uint64_t qc_rxq_drops(const struct qc *q) { return q ? q->rxq_drops : 0; }
 
 void qc_stats_get(struct qc *q, struct qc_stats *st) {
     memset(st, 0, sizeof *st);

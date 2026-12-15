@@ -139,6 +139,61 @@ with tempfile.TemporaryDirectory() as tmp:
     lfile.write_text(run)
     overlay.write_text(json.dumps({'Replace': {str(test): str(path), str(transport): str(qfile),
                                                str(tls): str(tfile), str(live): str(lfile)}}))
+    if os.environ.get('XS_PERF'):
+        perf = path.with_name('steer_perf_test.go')
+        perf.write_text(Path("tests/xsperf.go.in").read_text().replace('import (', 'import (\n "syscall"', 1) + """
+type timedPacket struct { data []byte; due time.Time }
+type delayedPacket struct { memoryPacket; delay time.Duration; tx chan timedPacket; done chan struct{} }
+func (p delayedPacket) WriteTo(b []byte,_ net.Addr)(int,error) {
+    select {
+    case p.tx<-timedPacket{append([]byte(nil),b...),time.Now().Add(p.delay)}:return len(b),nil
+    case <-p.done:return 0,net.ErrClosed
+    }
+}
+func (p delayedPacket) deliver() {
+    for {
+        select {
+        case <-p.done:return
+        case b:=<-p.tx:
+            time.Sleep(time.Until(b.due))
+            if _,err:=p.Write(b.data);err!=nil {return}
+        }
+    }
+}
+func init() {
+    perfMemory=func(t *testing.T,quic bool,delay time.Duration,cert *tls.Certificate)(*os.File,func()(net.Conn,error)){
+        kind:=syscall.SOCK_STREAM
+        if quic { kind=syscall.SOCK_DGRAM }
+        pair,e:=syscall.Socketpair(syscall.AF_UNIX,kind|syscall.SOCK_CLOEXEC,0)
+        if e!=nil { t.Fatal(e) }
+        if e=syscall.SetNonblock(pair[0],true);e!=nil { t.Fatal(e) }
+        parent:=os.NewFile(uintptr(pair[0]),"go")
+        child:=os.NewFile(uintptr(pair[1]),"c")
+        t.Cleanup(func(){parent.Close()})
+        if quic {
+            transport.TestSocket=memoryPacket{parent}
+            if delay>0 {
+                p:=delayedPacket{memoryPacket{parent},delay,make(chan timedPacket,4096),make(chan struct{})}
+                transport.TestSocket=p
+                t.Cleanup(func(){close(p.done)})
+                go p.deliver()
+            }
+            return child,nil
+        }
+        return child,func()(net.Conn,error) {
+            return tls.Server(fileConn{parent},&tls.Config{Certificates:[]tls.Certificate{*cert},
+                MinVersion:tls.VersionTLS13,NextProtos:[]string{"xsteer/2"}}),nil
+        }
+    }
+}
+""")
+        mapping = json.loads(overlay.read_text())
+        mapping['Replace'][str(root / 'hub' / perf.name)] = str(perf)
+        overlay.write_text(json.dumps(mapping))
+        subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
+                        '-run', '^TestSteerPerf$', './hub'], cwd=root, check=True)
+        raise SystemExit(0)
+
     cases = 'ok|named|wrongname|meter|link|list|pending|down|foreign|revoke|intermediate|expired'
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInterop$/tcp/./^(' + cases + ')$', './hub'], cwd=root, check=True)
@@ -151,7 +206,8 @@ with tempfile.TemporaryDirectory() as tmp:
     print("QUIC и QUIC DATAGRAM на пакетной паре",flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v', '-failfast',
                     '-run', '^TestInterop$/quic/./^(ok|named|wrongname|meter|probe|link|list|down|loss)$',
-                    '-skip', '^TestInterop$/quic/client/loss$', './hub'],cwd=root,check=True)
+                    '-skip', '^TestInterop$/quic/client/loss$', './hub'],cwd=root,
+                   env=dict(os.environ,XS_DG_STALL='1'),check=True)
 
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInteropRun$', './hub'],cwd=root,check=True)

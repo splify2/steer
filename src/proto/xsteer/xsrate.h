@@ -8,6 +8,12 @@ static inline uint32_t xs_rate(const struct xs_conf *c,int64_t now) {
     return c->measured>0 && now>=c->measured && now-c->measured<86400 &&
            c->cached_kbps<=10000000 ? c->cached_kbps : 0;
 }
+/* В XSN нет отдельного флага Override. При известной скорости ноды
+ * оставляем автоматический xtun на системном TCP/BBR (заявка 0).
+ * Rate не является пропускной способностью последней мили. */
+static inline uint32_t xs_tun_rate(const struct xs_conf *c,int64_t now) {
+    return c->node_kbps ? c->receive_kbps : xs_rate(c,now);
+}
 static inline void xs_record(struct xs_conf *c,int64_t now,uint32_t kbps) {
     if (c->receive_kbps) return;
     uint32_t old=xs_rate(c,now);

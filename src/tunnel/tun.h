@@ -293,6 +293,7 @@ struct tun_gro {
     int      frames;
     uint32_t next_seq;        /* какой номер обязан быть у следующего, хостовый порядок */
     unsigned char vh[16];     /* заголовок разгрузки: живёт до writev */
+    uint64_t dropped;         /* число исходных пакетов, не принятых TUN */
 };
 
 static inline void tun_gro_reset(struct tun_gro *g) { g->frames = 0; g->nio = 0; }

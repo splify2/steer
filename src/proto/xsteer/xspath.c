@@ -343,6 +343,7 @@ int xs_bind_node(struct xs_conf *c) {
             strcpy(pe->endpoint,ip);
             pe->endpoint_port=v->port;
             c->node_modes=v->modes;
+            c->node_kbps=v->rate;
             rc=0;
             break;
         }

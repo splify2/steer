@@ -61,7 +61,10 @@ static void rates(void) {
     xs_record(&c,100,10000);
     xs_record(&c,101,20000);
     CHECK(xs_rate(&c,101)==17500 && !xs_rate(&c,100) && !xs_rate(&c,86501));
+    c.node_kbps=500000;
+    CHECK(!xs_tun_rate(&c,101));
     c.receive_kbps=12345;
+    CHECK(xs_tun_rate(&c,101)==12345);
     xs_record(&c,102,4000);
     CHECK(xs_rate(&c,102)==12345 && c.cached_kbps==17500);
 }
@@ -83,6 +86,11 @@ int main(void) {
     xq_reset(t,&f);
     uint8_t report[44];
     CHECK(!xq_report(t,report,150) && report[19]==1 && !report[27] && report[35]==1);
+    CHECK(!xq_decode(t,&f,tx.data[2],38,160,save,&rx));
+    CHECK(!xq_decode(t,&f,tx.data[0],37,170,save,&rx));
+    CHECK(!xq_decode(t,&f,tx.data[1],38,180,save,&rx) && rx.count==4);
+    CHECK(xq_decode(t,&f,tx.data[1],38,181,save,&rx)<0);
+    xq_reset(t,&f);
     rx.count=0;
     CHECK(!xq_decode(t,&f,tx.data[0],37,200,save,&rx));
     CHECK(!xq_decode(t,&f,tx.data[2],38,241,save,&rx) && rx.count==1);

@@ -290,6 +290,8 @@ void qc_flush_credit(struct qc *q);
  * QC_EINVAL — смена не поддержана. */
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
+/* UDP, накопительно по текущему соединению. Без поддержки SO_RXQ_OVFL всегда 0. */
+uint64_t qc_rxq_drops(const struct qc *q);
 void qc_stats_get(struct qc *q, struct qc_stats *st);
 
 /* Внутреннее, для стендов (в libsteer.map нет): включить и выключить пакетные пути сокета —

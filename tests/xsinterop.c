@@ -28,8 +28,19 @@ extern int test_protect(void *,int);
 static struct xs_fd_control *ctl;
 static const char *destination;
 static int progress;
+static struct xs_fd_stats measured;
+static void capture_stats(void *arg,const struct xs_fd_stats *s) {
+    (void)arg;
+    measured=*s;
+}
 static _Atomic int saved;
 static uint64_t renewed;
+static int short_lived,extended,revoked,logged;
+static void journal(void *arg,const char *line) {
+    (void)arg;
+    if (strstr(line,"обновлён без отключения")) extended++;
+    if (strstr(line,"подписанный отзыв")) logged++;
+}
 static int persist(void *arg,const char *p,size_t n) {
     (void)arg;
     struct xs_conf c;
@@ -46,13 +57,21 @@ static int persist(void *arg,const char *p,size_t n) {
 }
 static void observe(void *arg,const struct xs_fd_stats *s) {
     (void)arg;
+    if (s->resets) {
+        if (s->resets!=1 || s->last_down_code!=XS_DOWN_REVOKED || !strstr(s->last_down,"отзыв")) abort();
+        revoked=1;
+    }
     if (!s->up || !s->mtu) return;
+    if (progress==1 && !strcmp(s->node,"paris.test.xst")) {
+        if (s->requested) abort();
+        if (s->channel_until<renewed-900) short_lived=1;
+    }
     if (!s->classes || !s->certificate_until || s->quic) abort();
     if (!progress && s->requested==30000 && s->mode==2 && s->target==20000 && s->bulk) {
         renewed=s->certificate_until+900;
         if (!xs_fd_select(ctl,"ZZ") || xs_fd_select(ctl,"FR")) abort();
         progress=1;
-    } else if (progress==1 && saved && !strcmp(s->node,"paris.test.xst") && s->certificate_until==renewed) {
+    } else if (progress==1 && saved && extended && s->channel_until==renewed-900 && !strcmp(s->node,"paris.test.xst") && s->certificate_until==renewed) {
         progress=2;
         if (xs_fd_refresh(ctl)) abort();
     }
@@ -78,9 +97,10 @@ static int chain(const char *file,const char *out) {
     struct xs_fd_options o={.tun=tun[0],.stop=stop[0],.protect=test_protect};
     unsigned seen=0;
     REQUIRE(xs_fd_nodes(raw,n,visit_node,&seen)==2 && seen==3);
-    struct xs_fd_events e={.stats=observe,.profile=persist,.cache_dir=getenv("XS_CACHE")};
+    struct xs_fd_events e={.stats=observe,.profile=persist,.log=journal,.cache_dir=getenv("XS_CACHE")};
     ctl=xs_fd_new();
     REQUIRE(ctl && xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
+    REQUIRE(short_lived && extended==1 && logged==1 && revoked);
     xs_fd_free(ctl);
     return 0;
 }
@@ -126,7 +146,14 @@ int main(int argc, char **argv) {
         REQUIRE(write(tun[1],ip,sizeof ip)==sizeof ip);
         ip[11]=0x33; ip[15]=3;
         REQUIRE(write(tun[1],ip,sizeof ip)==sizeof ip);
-        REQUIRE(!xs_run_fd(&options,raw,off+got));
+        if (!strcmp(argv[2],"quic")) {
+            struct xs_fd_events e={.stats=capture_stats};
+            REQUIRE(!xs_run_fd_ex(&options,raw,off+got,NULL,&e));
+#ifdef SO_RXQ_OVFL
+            REQUIRE(measured.drops.kernel==7 && measured.dropped==7);
+#endif
+            REQUIRE(measured.resets==0);
+        } else REQUIRE(!xs_run_fd(&options,raw,off+got));
         close(tun[0]);
         close(tun[1]);
         if (!strcmp(argv[2],"quic")) pthread_exit(NULL);
