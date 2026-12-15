@@ -1631,3 +1631,8 @@ release-baseline-test:
 	    run=$$(mktemp -d "$(BUILD)/baseline-27/check.XXXXXXXX"); \
 	    python3 tests/release-baseline.py "$$run/base"; \
 	    python3 tests/release-baseline.py "$$run/repeat" --reference "$$run/base"
+
+# §9 A3. Сравнение C/Rust и проверка менеджера из чистой сборки A2.
+.PHONY: provider-abi-test
+provider-abi-test:
+	@SDK="$(abspath $(PROVIDER_SDK))" sh tests/provider-abi.sh "$(BASELINE)"

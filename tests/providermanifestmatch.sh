@@ -34,13 +34,16 @@ del d["providers"]
 d["version"] = "0.0.1"
 (root / "base/plugin.json").write_text(json.dumps(d), encoding="utf-8")
 PY
+mkdir -p "$T/keys/plugins"
+"$S2P" keygen -o "$T/signer" >/dev/null
+cp "$T/signer.pub" "$T/keys/plugins/"
 for kind in draft legacy base; do
-    "$S2P" build "$T/$kind" --unsigned -o "$T/$kind-pkg"
+    "$S2P" build "$T/$kind" --key "$T/signer.sec" -o "$T/$kind-pkg"
 done
 draft="$T/draft-pkg/provider-a3-fixture-0.1.0-x86_64.s2p"
-"$S2P" verify "$draft" --unsigned
+"$S2P" verify "$draft" --pub "$T/signer.pub"
 
-install() { "$BIN" plugin install --file "$1" --unsigned --json; }
+install() { "$BIN" plugin install --file "$1" --json; }
 install "$T/base-pkg/provider-a3-fixture-0.0.1-x86_64.s2p" > "$T/base-result.json"
 cp -a "$T/root" "$T/root.before"
 cp "$T/etc/state.json" "$T/state.before"
