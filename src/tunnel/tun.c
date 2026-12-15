@@ -469,6 +469,12 @@ ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
  * разбора нет намеренно — чем меньше кода трогает недоверенные байты из сети, тем меньше
  * места для ошибки в нём. */
 int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off) {
+    return ip_parse_sack(p, n, k, payload_off, NULL);
+}
+
+int ip_parse_sack(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off,
+                  struct tcp_sack *sack) {
+    if (sack) sack->permitted = sack->count = 0;
     if (n < 20) return -1;
     size_t ihl;
     if ((p[0] >> 4) == 6) {
@@ -539,12 +545,13 @@ l4:
          * Считать его буквально значит держать в пути не больше 64 КБ и упереться в это
          * задолго до полосы: при подтверждениях раз в 5 мс это 13 МБ/с потолка.
          *
-         * Опции разбираются только в SYN: дальше их не бывает, а множитель постоянен на
+         * MSS и масштаб разбираются только в SYN: множитель постоянен на
          * всё соединение. */
         k->mss = 0;
         k->wscale = 0;
         k->ws_seen = 0;
-        if ((k->tcp_flags & TCP_SYN) && doff > 20) {
+        int syn = k->tcp_flags & TCP_SYN;
+        if ((syn || sack) && doff > 20) {
             size_t o = ihl + 20, end = ihl + doff;
             while (o < end && o < n) {
                 unsigned char kind = p[o];
@@ -553,10 +560,21 @@ l4:
                 if (o + 1 >= end) break;
                 unsigned char olen = p[o + 1];
                 if (olen < 2 || o + olen > end) break;
-                if (kind == 2 && olen == 4) k->mss = (uint16_t)((p[o + 2] << 8) | p[o + 3]);
-                if (kind == 3 && olen == 3 && !k->ws_seen) {
+                if (syn && kind == 2 && olen == 4) k->mss = (uint16_t)((p[o + 2] << 8) | p[o + 3]);
+                if (syn && kind == 3 && olen == 3 && !k->ws_seen) {
                     k->wscale = p[o + 2] > 14 ? 14 : p[o + 2];
                     k->ws_seen = 1;
+                }
+                if (sack && syn && kind == 4 && olen == 2) sack->permitted = 1;
+                if (sack && !syn && kind == 5 && olen >= 10 && (olen - 2) % 8 == 0) {
+                    /* В 40 байт опций влезает не больше четырёх пар. */
+                    sack->count = (olen - 2) / 8;
+                    for (unsigned i = 0; i < sack->count; i++) {
+                        uint32_t a, b;
+                        memcpy(&a, p + o + 2 + i * 8, 4);
+                        memcpy(&b, p + o + 6 + i * 8, 4);
+                        sack->block[i] = (struct tcp_block){ ntohl(a), ntohl(b) };
+                    }
                 }
                 o += olen;
             }
@@ -1004,17 +1022,22 @@ size_t icmp_unreach_build(unsigned char *out, size_t cap,
 }
 
 /* Тело tcp_build и tcp_build6: v6 — семейство, src и dst — байты адресов в сетевом порядке (4 или 16). */
-static size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
-                           const unsigned char *src, const unsigned char *dst,
-                           uint16_t sport, uint16_t dport,
-                           uint32_t seq, uint32_t ack, unsigned char flags,
-                           const unsigned char *data, size_t data_n, uint16_t window,
-                           unsigned mss, int wscale) {
+size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
+                    const unsigned char *src, const unsigned char *dst,
+                    uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, unsigned char flags,
+                    const unsigned char *data, size_t data_n, uint16_t window,
+                    unsigned mss, int wscale, const struct tcp_sack *sack) {
     /* Опции: MSS занимает 4 байта, масштаб окна 3, и вместе они дают 7 — а длина
      * заголовка TCP измеряется в 32-битных словах. Дополняем NOP до восьми. */
     size_t opt_n = 0;
     if (mss) opt_n += 4;
     if (wscale >= 0) opt_n += 4;                     /* NOP + kind + len + shift */
+    unsigned blocks = sack && !(flags & TCP_SYN) ? sack->count : 0;
+    if (blocks > TCP_SACK_MAX) return 0;
+    if (sack && (flags & TCP_SYN) && sack->permitted) opt_n += 4;
+    if (blocks) opt_n += 4 + blocks * 8;
+    if (opt_n > 40) return 0;
     size_t iph = v6 ? 40 : 20;
     /* Поле длины IPv6 не включает сам заголовок IP. */
     if (data_n > UINT16_MAX - (v6 ? 0 : iph) - 20 - opt_n) return 0;
@@ -1068,6 +1091,20 @@ static size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
         t[o++] = 3;                                  /* длина опции */
         t[o++] = (unsigned char)wscale;
     }
+    if (sack && (flags & TCP_SYN) && sack->permitted) {
+        t[o++] = 1; t[o++] = 1;
+        t[o++] = 4; t[o++] = 2;                     /* SACK-Permitted */
+    }
+    if (blocks) {
+        t[o++] = 1; t[o++] = 1;
+        t[o++] = 5; t[o++] = (unsigned char)(2 + blocks * 8);
+        for (unsigned i = 0; i < blocks; i++) {
+            uint32_t a = htonl(sack->block[i].left), b = htonl(sack->block[i].right);
+            memcpy(t + o, &a, 4);
+            memcpy(t + o + 4, &b, 4);
+            o += 8;
+        }
+    }
     if (data_n) memcpy(t + 20 + opt_n, data, data_n);
 
     uint32_t acc;
@@ -1092,7 +1129,7 @@ size_t tcp_build(unsigned char *out, size_t cap,
                  const unsigned char *data, size_t data_n, uint16_t window,
                  unsigned mss, int wscale) {
     return tcp_build_af(out, cap, 0, (const unsigned char *)&src, (const unsigned char *)&dst, sport, dport,
-                        seq, ack, flags, data, data_n, window, mss, wscale);
+                        seq, ack, flags, data, data_n, window, mss, wscale, NULL);
 }
 
 size_t tcp_build6(unsigned char *out, size_t cap,
@@ -1100,7 +1137,7 @@ size_t tcp_build6(unsigned char *out, size_t cap,
                   uint32_t seq, uint32_t ack, unsigned char flags,
                   const unsigned char *data, size_t data_n, uint16_t window,
                   unsigned mss, int wscale) {
-    return tcp_build_af(out, cap, 1, src, dst, sport, dport, seq, ack, flags, data, data_n, window, mss, wscale);
+    return tcp_build_af(out, cap, 1, src, dst, sport, dport, seq, ack, flags, data, data_n, window, mss, wscale, NULL);
 }
 
 /* ---- UDP клиенту ----------------------------------------------------------- */

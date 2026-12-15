@@ -225,6 +225,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	else echo "spscmatch-tsan: ПРОПУСК — компилятор или система не умеет -fsanitize=thread (это не падение)"; fi
 	@$(BUILD)/tunnelmatch
 	@$(BUILD)/tunnelmatch --spare-clock
+	@$(BUILD)/tunnelmatch --host-bounds
 	@$(BUILD)/hosttcpmatch
 	@$(MAKE) --no-print-directory rtx-test
 	@$(BUILD)/tunfloodmatch
@@ -920,7 +921,7 @@ $(BUILD)/rtxallocmatch: tests/rtxallocmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
 # Готовый TUN хоста: пакетная пара и эхо-узел, без прав и сети.
 $(BUILD)/hosttcpmatch: tests/hosttcpmatch.c src/tunnel/stack.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/stack.h src/tunnel/tun.h src/tunnel/dialer.h src/tunnel/rtx.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lpthread
+	$(CC) $(CFLAGS) -DSTEER_HOSTTCP_TEST -o $@ $(filter %.c,$^) -lpthread
 
 $(BUILD)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool.h src/tunnel/dialer.h $(TUNNELMATCH_SRC)
 	@mkdir -p $(BUILD)

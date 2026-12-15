@@ -521,12 +521,27 @@ static size_t g_sess_stride;
  * g_sess_stride, а значит и в бюджет памяти. Размер struct conn не меняется.
  * В хэше остаётся адрес из SYN, дайлер при fake-IP получает настоящий. */
 static int g_host_tun;
+
+/* Смещения от next на приёме, от una на передаче. Ограничиваем и число
+ * дыр: даже по одному байту через один таблица не растёт вместе с окном. */
+#define HOST_BLOCKS 64
+struct host_range { uint32_t left, right, stamp; };
+struct host_ranges {
+    unsigned n;
+    uint32_t stamp;
+    struct host_range block[HOST_BLOCKS];
+};
+
 struct host_tcp {
     struct flow_key target;
     uint64_t deadline;
     uint32_t next, una;        /* ждём от клиента, ждём подтверждения от клиента */
     uint32_t flight, window;   /* сколько послано из кольца, сколько клиент разрешил */
+    struct host_ranges *rx, *tx;
+    uint32_t head, space;      /* начало early в кольце, остаток объявленного окна */
+    uint32_t fin_seq, resent;
     uint16_t mss, advertised;
+    uint8_t sack, fin_wait, duplicates;
     uint8_t started, ack, retries, probes, fin_acked;
 };
 
@@ -1180,6 +1195,13 @@ static size_t g_mem_kib;                    /* учтено всего, КиБ; 
 /* Отказы — счётчики процесса: строки журнала идут не чаще раза в несколько секунд, а число — полное. */
 static unsigned long long g_refused_pend, g_refused_mem, g_q_expired, g_q_gone, g_mem_throttled, g_hs_deadline;
 
+#ifdef STEER_HOSTTCP_TEST
+/* Только hosttcpmatch проверяет остаток бюджета после последнего FIN/RST. */
+size_t hosttcp_test_mem_kib(void) {
+    return __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED);
+}
+#endif
+
 /* Потолок установщиков: STEER_TUN_CONNECTORS или CONNECTORS_MAX. Читается один раз. */
 static unsigned cq_max(void) {
     static unsigned v;
@@ -1374,18 +1396,27 @@ static int mem_room(const struct flow_key *k, size_t add_bytes) {
     return ok;
 }
 
-/* Сколько памяти держит соединение сейчас, КиБ (с округлением вверх). */
-static size_t conn_mem_now(const struct conn *c) {
+/* Память соединения с прибавкой add байт, в КиБ с округлением вверх. */
+static size_t conn_mem_need(const struct conn *c, size_t add) {
     size_t b = c->used ? g_sess_stride + sizeof(struct conn) : 0;
     b += c->rtx.cap;
+    if (g_host_tun && c->used && !c->is_udp) {
+        struct host_tcp *h = host_tcp(c);
+        if (h->rx) b += sizeof(*h->rx);
+        if (h->tx) b += sizeof(*h->tx);
+    }
     if (c->early) b += c->early_cap ? c->early_cap : EARLY_CAP;
-    size_t kib = (b + 1023) / 1024;
+    size_t kib = (b + add + 1023) / 1024;
     return kib > 0xFFFF ? 0xFFFF : kib;
+}
+
+static size_t conn_mem_now(const struct conn *c) {
+    return conn_mem_need(c, 0);
 }
 
 struct mem_denial { size_t process, source, needed; };
 
-/* Учесть память соединения. При открытии denial получает значения на момент отказа.
+/* Учесть память соединения. При открытии и росте denial получает значения на момент отказа.
  * Без denial память уже выделена и учитывается даже сверх бюджета. */
 static enum mem_limit conn_charge(struct conn *c, size_t kib, struct mem_denial *denial) {
     lim_ready();
@@ -1398,7 +1429,7 @@ static enum mem_limit conn_charge(struct conn *c, size_t kib, struct mem_denial 
         size_t add = kib - c->mem_kib;
         if (denial) {
             size_t used = __atomic_load_n(&g_mem_kib, __ATOMIC_RELAXED);
-            enum mem_limit limit = e ? mem_limit_locked(e, used, add, 1) : MEM_ACCOUNTING;
+            enum mem_limit limit = e ? mem_limit_locked(e, used, add, !c->mem_kib) : MEM_ACCOUNTING;
             if (limit != MEM_OK) {
                 *denial = (struct mem_denial){ used, e ? e->mem_kib : 0, add };
                 if (e) src_tidy(e);
@@ -2274,6 +2305,10 @@ static void conn_drop(struct conn *c) {
     pend_release(c);
     if (c->mem_kib) conn_charge(c, 0, NULL);
     if (c->used) {
+        if (g_host_tun && !c->is_udp) {
+            free(host_tcp(c)->rx);
+            free(host_tcp(c)->tx);
+        }
         g_dl->ops->close(SESS(c));
         conn_unlink(c);
         g_freelist[g_free_n++] = (uint32_t)(c - g_conns);
@@ -2299,7 +2334,7 @@ static void conn_drop(struct conn *c) {
  * остальное handle_packet не подтверждает, и клиенту, который уже отправил окно из десяти сегментов,
  * дыра стоит таймаута повторной передачи, а следом ещё одного и ещё: Linux без SACK после первого
  * таймаута уходит в состояние потери, где дубликаты ACK быстрый повтор не запускают, а мы сегменты
- * за дырой выбрасываем, и таймаут удваивается на каждом круге (выгрузка стоит дольше десяти секунд).
+ * за дырой при нехватке места выбрасываем, и таймаут удваивается на каждом круге.
  * Окно, которое не обещает лишнего, дыры не создаёт вовсе.
  *
  * Для готового соединения — dialer_ops.room; -1 — предела нет или он не применим (UDP). */
@@ -2385,6 +2420,12 @@ static int conn_node_lost(struct conn *c) {
     return 1;
 }
 
+/* В TUN хоста early может содержать только байты за дырой. Ждать
+ * открытия окна узла (и будить рабочего) ради них пока не нужно. */
+static inline int early_pending(const struct conn *c) {
+    return g_host_tun && !c->is_udp ? c->early_n != 0 : c->early != NULL;
+}
+
 /* Отдать серверу ранние данные. 0 — буфер пуст и освобождён; 1 — остался хвост (окно
  * h2 закрыто, дошлём позже); -1 — поток сломан, соединению конец. Пока хвост не ушёл,
  * никакие свежие данные клиента серверу не отправляются — иначе байты поменяются
@@ -2408,16 +2449,29 @@ static int early_flush(struct conn *c) {
         /* Запас под заголовок запроса и обёртку (у VLESS — кадр Vision): дайлер клеит их в один буфер
          * TUNNEL_BUF. У сокета клиента — порция под одну запись TLS (SOCK_SEND_CHUNK, см. sock_read). */
         size_t lim = sock_up_chunk(c);
+        uint32_t pos = c->early_off;
         if (g_host_tun) {
+            pos = (host_tcp(c)->head + pos) % c->early_cap;
+            if (lim > c->early_cap - pos) lim = c->early_cap - pos;
             long room = conn_room(c);
             if (!room) return 1;
             if (room > 0 && (size_t)room < lim) lim = (size_t)room;
         }
         if (chunk > lim) chunk = lim;
-        int sr = upstream_send(c, c->early + c->early_off, chunk);
+        int sr = upstream_send(c, c->early + pos, chunk);
         if (sr == SEND_AGAIN) return 1;
         if (sr != SEND_OK) return -1;
         c->early_off += (uint32_t)chunk;
+    }
+    if (g_host_tun && !c->is_udp) {
+        struct host_tcp *h = host_tcp(c);
+        if (h->rx && h->rx->n) {
+            /* За дырой ещё есть данные. Сдвигаем только начало кольца. */
+            h->head = (h->head + c->early_n) % c->early_cap;
+            c->early_off = c->early_n = 0;
+            return 0;
+        }
+        h->head = 0;
     }
     free(c->early);
     c->early = NULL;
@@ -3078,39 +3132,68 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
 
 /* ---- TCP готового устройства хоста (VpnService) -----------------------------------
  *
- * Одна сторона соединения — локальный стек телефона. Пакеты вне порядка не
- * накапливаем: повторяем ACK ближайшего нужного байта. В обратную сторону
+ * Одна сторона соединения — локальный стек телефона. В early до первой
+ * дыры лежит очередь дайлеру, дальше — блоки из rx. В обратную сторону
  * кольцо содержит и неподтверждённое (первые flight байт), и ещё не посланное.
  * Все сравнения номеров — по разности, в том числе при переходе через ноль. */
 #define HOST_WINDOW (128u * 1024)
 #define HOST_SCALE 2
 #define HOST_RTO_NS 200000000ull
 
-static void host_output(const struct tun_dev *tun, const struct flow_key *k,
+/* Сначала блок последнего принятого сегмента, дальше — самые свежие
+ * из оставшихся. Номера на проводе могут переходить через ноль. */
+static void host_sacks(const struct host_tcp *h, struct tcp_sack *sack) {
+    const struct host_ranges *r = h->rx;
+    unsigned order[TCP_SACK_MAX];
+    for (unsigned i = 0; i < r->n; i++) {
+        unsigned j = sack->count;
+        while (j && (int32_t)(r->block[i].stamp - r->block[order[j - 1]].stamp) > 0) {
+            if (j < TCP_SACK_MAX) order[j] = order[j - 1];
+            j--;
+        }
+        if (j < TCP_SACK_MAX) order[j] = i;
+        if (sack->count < TCP_SACK_MAX) sack->count++;
+    }
+    for (unsigned i = 0; i < sack->count; i++) {
+        const struct host_range *b = &r->block[order[i]];
+        sack->block[i] = (struct tcp_block){ h->next + b->left, h->next + b->right };
+    }
+}
+
+static void host_output(const struct tun_dev *tun, const struct flow_key *k, const struct host_tcp *h,
                         uint32_t seq, uint32_t ack, unsigned flags, uint16_t win,
                         const unsigned char *data, size_t n) {
     unsigned char pkt[TUN_MTU];
     unsigned mss = flags & TCP_SYN ? TUN_MSS - (k->v6 ? 20 : 0) : 0;
     int ws = mss && k->ws_seen ? HOST_SCALE : -1;
-    size_t len = k->v6
-        ? tcp_build6(pkt, sizeof pkt, k->dst6, k->src6, k->dport, k->sport,
-                     seq, ack, flags, data, n, win, mss, ws)
-        : tcp_build(pkt, sizeof pkt, k->dst, k->src, k->dport, k->sport,
-                    seq, ack, flags, data, n, win, mss, ws);
+    struct tcp_sack sack = {0};
+    if (h && h->sack && !(flags & TCP_RST)) {
+        if (flags & TCP_SYN) sack.permitted = 1;
+        else if (h->rx) host_sacks(h, &sack);
+    }
+    size_t len = tcp_build_af(pkt, sizeof pkt, k->v6, flow_dst_bytes(k), flow_src_bytes(k),
+                              k->dport, k->sport, seq, ack, flags, data, n, win, mss, ws, &sack);
     if (len) tun_write_ip(tun, pkt, len);
+}
+
+static void host_ack(struct conn *c, const struct tun_dev *tun) {
+    struct host_tcp *h = host_tcp(c);
+    host_output(tun, &c->key, h, h->una + h->flight + (c->rx_fin_sent && !h->fin_acked),
+                h->next, TCP_ACK, h->advertised, NULL, 0);
+    h->ack = 0;
 }
 
 static void host_reset(struct conn *c, const struct tun_dev *tun) {
     struct host_tcp *h = host_tcp(c);
     if (h->started && !c->client_gone)
-        host_output(tun, &c->key, h->una, h->next, TCP_RST | TCP_ACK, 0, NULL, 0);
+        host_output(tun, &c->key, h, h->una, h->next, TCP_RST | TCP_ACK, 0, NULL, 0);
 }
 
 /* В SYN окно всегда без масштаба. Пока устанавливаем связь, обещаем ровно
  * буфер ранних данных. Дальше учитываем место у дайлера и его очередь. */
 static uint16_t host_window(struct conn *c) {
     if (c->client_fin) return 0;
-    if (c->early && !c->pending) return 0;
+    if (c->early_n && !c->pending) return 0;
     long room = conn_room(c);
     uint32_t n = room < 0 || room > (long)HOST_WINDOW ? HOST_WINDOW : (uint32_t)room;
     /* При малом остатке даём хотя бы единицу окна. Лишние три байта
@@ -3124,28 +3207,148 @@ static uint16_t host_window(struct conn *c) {
 
 static void host_synack(struct conn *c, const struct tun_dev *tun) {
     struct host_tcp *h = host_tcp(c);
-    host_output(tun, &c->key, h->una - 1, h->next, TCP_SYN | TCP_ACK, EARLY_CAP, NULL, 0);
+    host_output(tun, &c->key, h, h->una - 1, h->next, TCP_SYN | TCP_ACK, EARLY_CAP, NULL, 0);
 }
 
-/* Собираем порцию пакетов в одну отправку (early_flush). Подтверждаем только
- * сохранённые байты. Если памяти нет, клиент повторит непринятый сегмент. */
-static int host_hold(struct conn *c, const unsigned char *p, size_t n) {
-    uint32_t cap = c->early_cap ? c->early_cap : EARLY_CAP;
-    if (n > (c->pending ? EARLY_CAP : HOST_WINDOW) - c->early_n) return -1;
-    if (!c->early || n > cap - c->early_n) {
-        while (cap < c->early_n + n) cap *= 2;
-        if (!mem_room(&c->key, cap - c->early_cap)) return -1;
-        unsigned char *buf = realloc(c->early, cap);
-        if (!buf) return -1;
-        c->early = buf;
-        c->early_cap = cap;
-        conn_mem_sync(c);
+/* Взять бюджет до выделения. Два рабочих не должны одновременно
+ * занять последний свободный кусок под два окна с дырами. */
+static void *host_alloc(struct conn *c, size_t n, size_t was) {
+    struct mem_denial denial;
+    if (conn_charge(c, conn_mem_need(c, n - was), &denial) != MEM_OK) {
+        __atomic_add_fetch(&g_mem_throttled, 1, __ATOMIC_RELAXED);
+        return NULL;
     }
-    return early_hold(c, p, n);
+    void *p = malloc(n);
+    if (!p) conn_mem_sync(c);
+    return p;
+}
+
+static struct host_ranges *host_ranges(struct conn *c, struct host_ranges **slot) {
+    if (!*slot) {
+        *slot = host_alloc(c, sizeof(**slot), 0);
+        if (*slot) (*slot)->n = (*slot)->stamp = 0;
+    }
+    return *slot;
+}
+
+/* Границы идут по порядку, соседние блоки всегда склеены. Двигаем
+ * только описания, сами байты лежат в кольце. */
+static void host_merge(struct host_ranges *r, uint32_t left, uint32_t right) {
+    unsigned i = 0;
+    while (i < r->n && r->block[i].right < left) i++;
+    unsigned j = i;
+    while (j < r->n && r->block[j].left <= right) {
+        if (left > r->block[j].left) left = r->block[j].left;
+        if (right < r->block[j].right) right = r->block[j].right;
+        j++;
+    }
+    if (i == j && r->n == HOST_BLOCKS) return;
+    memmove(r->block + i + 1, r->block + j, (r->n - j) * sizeof(*r->block));
+    r->n = r->n - (j - i) + 1;
+    r->block[i] = (struct host_range){ left, right, ++r->stamp };
+}
+
+/* Сдвиг левого края по общему ACK. */
+static void host_advance(struct host_ranges *r, uint32_t n) {
+    if (!r) return;
+    unsigned keep = 0;
+    for (unsigned i = 0; i < r->n; i++) {
+        struct host_range b = r->block[i];
+        if (b.right <= n) continue;
+        b.left = b.left > n ? b.left - n : 0;
+        b.right -= n;
+        r->block[keep++] = b;
+    }
+    r->n = keep;
+}
+
+/* Одно кольцо на обе части early. Растим вдвое, с распрямлением при
+ * росте. Закрытие дыры не требует памяти даже у самого предела бюджета. */
+static int host_reserve(struct conn *c, uint32_t need) {
+    if (need <= c->early_cap) return 0;
+    struct host_tcp *h = host_tcp(c);
+    uint32_t cap = c->early_cap ? c->early_cap : EARLY_CAP;
+    while (cap < need) cap *= 2;
+    unsigned char *buf = host_alloc(c, cap, c->early_cap);
+    if (!buf) return -1;
+    if (c->early) {
+        uint32_t first = c->early_cap - h->head;
+        memcpy(buf, c->early + h->head, first);
+        memcpy(buf + first, c->early, h->head);
+        free(c->early);
+    }
+    h->head = 0;
+    c->early = buf;
+    c->early_cap = cap;
+    return 0;
+}
+
+static void host_copy(struct conn *c, uint32_t off, const unsigned char *p, uint32_t n) {
+    uint32_t pos = (host_tcp(c)->head + c->early_n + off) % c->early_cap;
+    uint32_t first = c->early_cap - pos;
+    if (first > n) first = n;
+    memcpy(c->early + pos, p, first);
+    if (first < n) memcpy(c->early, p + first, n - first);
+}
+
+/* В повторе могут быть и уже принятые байты, и новые с обоих концов.
+ * Записываем только пропуски. При полном списке дыр левый край всё равно
+ * принимаем: он не занимает нового места в списке. */
+static void host_hold(struct conn *c, uint32_t left, const unsigned char *p, uint32_t n) {
+    struct host_tcp *h = host_tcp(c);
+    uint32_t right = left + n;
+    if (left && !host_ranges(c, &h->rx)) return;
+    if (host_reserve(c, c->early_n + right)) return;
+    uint32_t at = left;
+    for (unsigned i = 0; h->rx && i < h->rx->n; i++) {
+        struct host_range b = h->rx->block[i];
+        if (b.left > right) break;
+        if (b.right <= at) continue;
+        if (b.left > at) host_copy(c, at, p + (at - left), b.left - at);
+        at = b.right;
+    }
+    if (at < right) host_copy(c, at, p + (at - left), right - at);
+    if (left) {
+        host_merge(h->rx, left, right);
+        return;
+    }
+    if (right < at) right = at;
+    host_advance(h->rx, right);
+    c->early_n += right;
+    h->next += right;
+    h->space = h->space > right ? h->space - right : 0;
+}
+
+static void host_receive(struct conn *c, const struct flow_key *k, const unsigned char *p, uint32_t n) {
+    struct host_tcp *h = host_tcp(c);
+    uint32_t left = k->seq - h->next;
+    if ((int32_t)left < 0) {
+        uint32_t skip = h->next - k->seq;
+        if (skip > n) return;
+        p += skip;
+        n -= skip;
+        left = 0;
+    }
+    uint32_t space = (c->pending ? EARLY_CAP : HOST_WINDOW) - c->early_n;
+    if (space > h->space) space = h->space;
+    if (h->fin_wait && space > h->fin_seq - h->next) space = h->fin_seq - h->next;
+    if (left > space) return;
+    /* FIN тоже может прийти за дырой. Не отдаём его раньше хвоста early. */
+    if ((k->tcp_flags & TCP_FIN) && n <= space - left && !h->fin_wait &&
+        (!h->rx || !h->rx->n || h->rx->block[h->rx->n - 1].right <= left + n)) {
+        h->fin_wait = 1;
+        h->fin_seq = h->next + left + n;
+    }
+    if (n > space - left) n = space - left;
+    if (n && !(c->srv_closed && !conn_halfclose(c))) host_hold(c, left, p, n);
+    if (h->fin_wait && h->fin_seq == h->next) {
+        c->client_fin = 1;
+        h->next++;
+    }
 }
 
 static void host_input(const struct tun_dev *tun, struct conn *c, const struct flow_key *k,
-                       const unsigned char *p, size_t n) {
+                       const struct tcp_sack *sack, const unsigned char *p, size_t n) {
     unsigned f = k->tcp_flags;
     if (k->frag) return;
     if (f & TCP_RST) {
@@ -3160,6 +3363,8 @@ static void host_input(const struct tun_dev *tun, struct conn *c, const struct f
         if (c) {
             struct host_tcp *h = host_tcp(c);
             h->started = 1;
+            h->sack = sack->permitted;
+            h->space = EARLY_CAP;
             h->next = k->seq + 1;
             if (getrandom(&h->una, sizeof h->una, GRND_NONBLOCK) != sizeof h->una)
                 h->una = (uint32_t)g_now_ns ^ flow_hash(k);
@@ -3173,7 +3378,7 @@ static void host_input(const struct tun_dev *tun, struct conn *c, const struct f
     }
     if (!c || c->client_gone) {
         uint32_t ack = k->seq + (uint32_t)n + !!(f & TCP_SYN) + !!(f & TCP_FIN);
-        host_output(tun, k, f & TCP_ACK ? k->ack : 0, ack, TCP_RST | TCP_ACK, 0, NULL, 0);
+        host_output(tun, k, NULL, f & TCP_ACK ? k->ack : 0, ack, TCP_RST | TCP_ACK, 0, NULL, 0);
         return;
     }
     struct host_tcp *h = host_tcp(c);
@@ -3184,48 +3389,62 @@ static void host_input(const struct tun_dev *tun, struct conn *c, const struct f
     }
     if (!(f & TCP_ACK)) return;
     uint32_t advance = k->ack - h->una;
-    if (advance > h->flight + (c->rx_fin_sent && !h->fin_acked)) {
+    if ((int32_t)advance > (int32_t)(h->flight + (c->rx_fin_sent && !h->fin_acked))) {
         if (c->estab_ns) h->ack = 1;
         return;
     }
     if (!c->estab_ns) {
-        if (k->seq != h->next) return;
+        if (advance || k->seq != h->next) return;
         c->estab_ns = g_now_ns;
         h->retries = 0;
         h->deadline = 0;
         h->ack = 1;
     }
-    if (advance) {
-        /* FIN посылаем отдельно, когда все данные уже подтверждены. */
-        if (c->rx_fin_sent) h->fin_acked = 1;
-        else {
-            rtx_drop(&c->rtx, advance);
-            h->flight -= advance;
+    /* Переставленный пакет может нести старый ACK и новые данные. */
+    if ((int32_t)advance >= 0) {
+        uint32_t window = (uint32_t)k->window << c->key.wscale;
+        if (advance) {
+            /* FIN посылаем отдельно, когда все данные уже подтверждены. */
+            if (c->rx_fin_sent) h->fin_acked = 1;
+            else {
+                rtx_drop(&c->rtx, advance);
+                h->flight -= advance;
+            }
+            host_advance(h->tx, advance);
+            h->resent = h->resent > advance ? h->resent - advance : 0;
+            h->una = k->ack;
+            h->retries = 0;
+            h->deadline = h->flight ? g_now_ns + HOST_RTO_NS : 0;
+            if (c->srv_closed) c->closed_at = g_now_ns;
         }
-        h->una = k->ack;
-        h->retries = 0;
-        h->deadline = h->flight ? g_now_ns + HOST_RTO_NS : 0;
-        if (c->srv_closed) c->closed_at = g_now_ns;
+        if (advance || !window || window != h->window) h->duplicates = 0;
+        else if (h->flight && !n && !(f & TCP_FIN) && k->seq == h->next && h->duplicates < 3)
+            h->duplicates++;
+        h->window = window;
+        if (h->sack && h->flight) {
+            for (unsigned i = 0; i < sack->count; i++) {
+                uint32_t left = sack->block[i].left - h->una;
+                uint32_t right = sack->block[i].right - h->una;
+                /* DSACK, пустой блок и байты, ещё не ушедшие из кольца, пропускаем. */
+                if (left && left < right && right <= h->flight && host_ranges(c, &h->tx))
+                    host_merge(h->tx, left, right);
+            }
+        }
+        /* Ответ на пробу нулевого окна означает, что клиент жив. */
+        if (!h->window || (!h->flight && !c->rx_fin_sent)) h->retries = 0;
     }
-    h->window = (uint32_t)k->window << c->key.wscale;
-    /* Ответ на пробу нулевого окна означает, что клиент жив. */
-    if (!h->window || (!h->flight && !c->rx_fin_sent)) h->retries = 0;
     h->probes = 0;
     c->last = g_now_s;
     if (!n && !(f & TCP_FIN) && k->seq == h->next) return;
     h->ack = 1;
-    if (c->client_fin || (int32_t)(k->seq - h->next) > 0) return;
-    uint32_t skip = h->next - k->seq;
-    if (skip > n) return;
-    n -= skip;
-    if (n) {
-        if (c->srv_closed && !conn_halfclose(c)) return;
-        if (host_hold(c, p + skip, n)) return;
-        h->next += (uint32_t)n;
-    }
-    if (f & TCP_FIN) {
-        c->client_fin = 1;
-        h->next++;
+    if (c->client_fin) return;
+    int gap = (int32_t)(k->seq - h->next) > 0;
+    host_receive(c, k, p, (uint32_t)n);
+    /* Не склеиваем дубликаты в один ACK за виток: клиенту нужны три
+     * отдельных подтверждения для быстрого повтора даже без SACK. */
+    if (gap || (h->rx && h->rx->n)) {
+        h->advertised = h->space >> (c->key.ws_seen ? HOST_SCALE : 0);
+        host_ack(c, tun);
     }
 }
 
@@ -3233,12 +3452,42 @@ static void host_input(const struct tun_dev *tun, struct conn *c, const struct f
 static uint32_t host_data(struct conn *c, const struct tun_dev *tun, uint32_t off, uint32_t n) {
     struct host_tcp *h = host_tcp(c);
     uint32_t pos = (c->rtx.head + off) % c->rtx.cap;
-    if (n > h->mss) n = h->mss;
+    unsigned mss = h->mss;
+    if (h->sack && h->rx && h->rx->n) {
+        unsigned opt = 4 + 8 * (h->rx->n < TCP_SACK_MAX ? h->rx->n : TCP_SACK_MAX);
+        /* Место под опции берём из MSS. При крошечном MSS всё
+         * равно можно послать один байт, в MTU он влезает. */
+        mss = mss > opt ? mss - opt : 1;
+    }
+    if (n > mss) n = mss;
     if (n > c->rtx.cap - pos) n = c->rtx.cap - pos;
-    host_output(tun, &c->key, h->una + off, h->next, TCP_ACK | TCP_PSH, h->advertised,
+    host_output(tun, &c->key, h, h->una + off, h->next, TCP_ACK | TCP_PSH, h->advertised,
                 c->rtx.buf + pos, n);
     h->ack = 0;
     return n;
+}
+
+/* До последнего блока SACK повторяем только дыры. resent — до какого
+ * смещения уже прошли: повтор того же ACK не размножает повторы данных.
+ * Пока нет SACK, по трём дубликатам повторяем только первый сегмент. */
+static void host_fast(struct conn *c, const struct tun_dev *tun) {
+    struct host_tcp *h = host_tcp(c);
+    struct host_ranges *r = h->tx;
+    uint32_t end = h->flight < h->window ? h->flight : h->window;
+    if (!r || !r->n) {
+        if (h->duplicates == 3 && !h->resent) h->resent = host_data(c, tun, 0, end);
+        return;
+    }
+    unsigned sent = 0;
+    for (unsigned i = 0; i < r->n && h->resent < end; i++) {
+        struct host_range b = r->block[i];
+        uint32_t to = b.left < end ? b.left : end;
+        while (h->resent < to) {
+            if (sent++ == 192) return;
+            h->resent += host_data(c, tun, h->resent, to - h->resent);
+        }
+        if (h->resent >= b.left && h->resent < b.right) h->resent = b.right;
+    }
 }
 
 /* Один раз за виток, в том числе пока установщик владеет сессией.
@@ -3260,14 +3509,22 @@ static int host_tick(struct conn *c, const struct tun_dev *tun, uint64_t now) {
         return 0;
     }
     uint16_t win = host_window(c);
-    if (win > h->advertised) h->ack = 1;
+    if (win > h->advertised || (!win && h->advertised)) h->ack = 1;
     h->advertised = win;
+    h->space = (uint32_t)win << (c->key.ws_seen ? HOST_SCALE : 0);
     int fin = c->rx_fin_sent && !h->fin_acked;
     if (retry && h->flight && h->window) {
-        host_data(c, tun, 0, h->flight < h->window ? h->flight : h->window);
+        uint32_t n = h->flight < h->window ? h->flight : h->window;
+        if (h->tx && h->tx->n && h->tx->block[0].left && n > h->tx->block[0].left)
+            n = h->tx->block[0].left;
+        /* После таймаута клиент мог уже выбросить отложенные блоки. */
+        if (h->tx) h->tx->n = 0;
+        h->duplicates = 0;
+        h->resent = host_data(c, tun, 0, n);
     } else if (retry && !h->window) {
-        host_output(tun, &c->key, h->una - 1, h->next, TCP_ACK, win, NULL, 0);
+        host_output(tun, &c->key, h, h->una - 1, h->next, TCP_ACK, win, NULL, 0);
     }
+    if (!retry && h->window && h->flight) host_fast(c, tun);
     /* Даже при крошечном MSS один поток не занимает весь виток. Следующую
      * порцию откроет ACK, а при потере — таймер старейшего сегмента. */
     for (unsigned i = 0; i < 192 && h->flight < c->rtx.len && h->flight < h->window; i++) {
@@ -3275,20 +3532,16 @@ static int host_tick(struct conn *c, const struct tun_dev *tun, uint64_t now) {
         h->flight += host_data(c, tun, h->flight, end - h->flight);
     }
     if (c->srv_closed && !c->rtx.len && !h->fin_acked && h->window && (!fin || retry)) {
-        host_output(tun, &c->key, h->una, h->next, TCP_ACK | TCP_FIN, win, NULL, 0);
+        host_output(tun, &c->key, h, h->una, h->next, TCP_ACK | TCP_FIN, win, NULL, 0);
         h->ack = 0;
         c->rx_fin_sent = 1;
     }
-    if (h->ack) {
-        host_output(tun, &c->key, h->una + h->flight + (c->rx_fin_sent && !h->fin_acked),
-                    h->next, TCP_ACK, win, NULL, 0);
-        h->ack = 0;
-    }
+    if (h->ack) host_ack(c, tun);
     if (c->rtx.len || (c->srv_closed && !h->fin_acked)) {
         if (!h->deadline) h->deadline = now + HOST_RTO_NS;
     } else if (g_now_s - c->last >= IDLE_EVICT_S + h->probes * 30) {
         if (++h->probes > 3) { conn_reset(c, tun); return 1; }
-        host_output(tun, &c->key, h->una - 1, h->next, TCP_ACK, win, NULL, 0);
+        host_output(tun, &c->key, h, h->una - 1, h->next, TCP_ACK, win, NULL, 0);
     }
     return 0;
 }
@@ -3333,7 +3586,11 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
         }
     }
 
-    if (ip_parse(pkt, n, &k, &off) != 0) { TR("пакет не разобран (%zu байт)\n", n); return; }
+    struct tcp_sack sack;
+    if (ip_parse_sack(pkt, n, &k, &off, g_host_tun ? &sack : NULL) != 0) {
+        TR("пакет не разобран (%zu байт)\n", n);
+        return;
+    }
     if (g_trace) {
         char sa[INET6_ADDRSTRLEN], da[INET6_ADDRSTRLEN];
         inet_ntop(k.v6 ? AF_INET6 : AF_INET, flow_src_bytes(&k), sa, sizeof(sa));
@@ -3372,7 +3629,7 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
     }
 
     if (g_host_tun) {
-        host_input(tun, c, &k, pkt + off, n - off);
+        host_input(tun, c, &k, &sack, pkt + off, n - off);
         return;
     }
 
@@ -3667,7 +3924,7 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
     }
     /* Ранние данные, которые клиент успел прислать за время рукопожатия, —
      * серверу, первым делом и до любых свежих пакетов. */
-    if (c->early && early_flush(c) < 0) {
+    if (early_pending(c) && early_flush(c) < 0) {
         conn_reset(c, tun);
         return 1;
     }
@@ -3711,7 +3968,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (c->client_gone) { conn_drop(c); return 1; }
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
      * дослать. Новых данных клиента может и не быть — досылать больше некому. */
-    if (c->early && early_flush(c) < 0) {
+    if (early_pending(c) && early_flush(c) < 0) {
         conn_reset(c, tun);
         return 1;
     }
@@ -4534,7 +4791,7 @@ static void *worker_loop(void *arg) {
              * нечего ставить: события потока приходят из loop_poll (stack_sess_rx). EPOLLOUT (по уровню) — только
              * пока узел не принял данные клиента сокета: SEND_AGAIN у дайлера без своего окна (room -1, сокет
              * узла полон) ждёт записи узла событием, а не опросом (R-152). */
-            unsigned arm = ARM_IN | (((!c->is_udp && (c->early || (c->client_fin && conn_halfclose(c) && !c->tx_fin)) && conn_room(c) < 0) || outp) ? ARM_OUT : 0u);
+            unsigned arm = ARM_IN | (((!c->is_udp && (early_pending(c) || (c->client_fin && conn_halfclose(c) && !c->tx_fin)) && conn_room(c) < 0) || outp) ? ARM_OUT : 0u);
             if (!g_inloop && arm != c->armed) {
                 struct epoll_event e = { .events = EPOLLIN | EPOLLET | (arm & ARM_OUT ? EPOLLOUT : 0u),
                                          .data = { .u32 = (uint32_t)(c - g_conns) } };
@@ -4557,7 +4814,7 @@ static void *worker_loop(void *arg) {
             }
             /* Окно HTTP/2 открывается чтением узла (WINDOW_UPDATE), запасной срок — 10 мс.
              * Без своего окна (room -1) ждём записи узла событием ARM_OUT. */
-            if (c->early && !c->is_udp && conn_room(c) >= 0 && wait_ms > 10) wait_ms = 10;
+            if (early_pending(c) && !c->is_udp && conn_room(c) >= 0 && wait_ms > 10) wait_ms = 10;
             /* Данные уже у нас, и ядро о них не сообщит: разберём их без ожидания. */
             if (want && c->rx_ready) forced++;
             if (c->rx_ready) rx_any = 1;

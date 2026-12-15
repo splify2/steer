@@ -28,7 +28,7 @@ struct flow_key {
     uint32_t seq, ack;
     /* Окно в пакете, до применения масштаба. */
     uint16_t window;
-    /* Множитель окна из опций SYN. Заполняется только для SYN — дальше опций не бывает,
+    /* Множитель окна из опций SYN. Заполняется только для SYN — дальше этой опции нет,
      * а множитель на соединение постоянен. Настоящее окно = window << wscale. */
     uint8_t wscale;
     /* В SYN была опция масштаба окна (пусть и с множителем 0). Отличать её от «опции нет» нужно
@@ -192,6 +192,23 @@ int tun_adopt_fd(struct tun_dev *d, int fd);
  * маршрутизация, параметры получателя) у пользовательского трафика не встречаются, и такой пакет не
  * разбирается (-1). Продолжение фрагмента не разбирается ни у IPv4, ни у IPv6. */
 int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off);
+
+/* Только TCP готового TUN. Блоки относятся к одному ACK, хранить их
+ * в ключе каждого соединения (в том числе на роутере) незачем. */
+#define TCP_SACK_MAX 4
+struct tcp_block { uint32_t left, right; };
+struct tcp_sack {
+    unsigned permitted, count;
+    struct tcp_block block[TCP_SACK_MAX];
+};
+int ip_parse_sack(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off,
+                  struct tcp_sack *sack);
+size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
+                    const unsigned char *src, const unsigned char *dst,
+                    uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, unsigned char flags,
+                    const unsigned char *data, size_t data_n, uint16_t window,
+                    unsigned mss, int wscale, const struct tcp_sack *sack);
 
 /* Смещение заголовка фрагментации у пакета IPv6 (сразу за фиксированным заголовком): 40, если он есть
  * (следующий заголовок 44) и пакет достаточно длинный; иначе 0. */

@@ -673,6 +673,66 @@ static void t_tcp_tun_rst(void) {
     check(dev_drain(NULL) == 0 && g_tcp_tun_rst == rst0 + 2, "TCP в устройстве: RST клиента — без ответа");
 }
 
+/* TCP хоста без потоков. Оставляем в бюджете ровно занятый объём и
+ * закрываем дыру через край кольца. Обмен пакетами проверяет hosttcpmatch. */
+static int t_host_bounds(void) {
+    unsigned char data[17000];
+    up_fill(data, sizeof data, 0);
+    g_host_tun = 1;
+    g_slots_want = 1;
+    stack_setup(&g_dial);
+    if (conn_table_init() != 0) return 2;
+    struct conn *c = conn_slot();
+    if (!c) return 2;
+    c->key = cli_key();
+    c->used = 1;
+    conn_link(c);
+    if (conn_mem_open(c, 0) != 0) return 2;
+    ((struct vl_sess *)SESS(c))->header_sent = 1;
+    struct host_tcp *h = host_tcp(c);
+    *h = (struct host_tcp){ .space = 9000, .target = c->key };
+    size_t initial = g_mem_kib;
+    struct flow_key k = {.seq = 9000};
+    host_receive(c, &k, data + 9000, 1000);
+    check(!h->rx && !c->early && g_mem_kib == initial,
+          "TCP хоста: сегмент за окном не занимает память");
+    k.seq = 7000;
+    host_receive(c, &k, data + 7000, 1000);
+    check(h->rx && h->rx->n == 1 && g_mem_kib >= initial + 8,
+          "TCP хоста: первый блок за дырой занимает не меньше 8 КиБ");
+    k.seq = 0;
+    host_receive(c, &k, data, 6000);
+    g_send_again_n = 1;
+    check(early_flush(c) == 1 && early_flush(c) == 0 && h->head == 6000,
+          "TCP хоста: после SEND_AGAIN начало кольца сдвинуто на 6000 байт");
+    k.seq = 8000;
+    host_receive(c, &k, data + 8000, 1200);
+    check(h->rx && h->rx->n == 1 && h->rx->block[0].right == 3000,
+          "TCP хоста: соседние блоки склеены, хвост обрезан по окну");
+    h->space = HOST_WINDOW;
+    g_lim.mem_budget_kib = g_mem_kib;
+    k.seq = 16000;
+    host_receive(c, &k, data + 16000, 1000);
+    check(g_mem_throttled == 1 && h->rx && h->rx->n == 1 && c->early_cap == EARLY_CAP,
+          "TCP хоста: на пределе бюджета кольцо не растёт, блок цел");
+    k.seq = 6000;
+    host_receive(c, &k, data + 6000, 1000);
+    check(!early_flush(c) && !c->early && h->next == 9000 &&
+          g_sent_n == 9000 && !memcmp(g_sent, data, 9000),
+          "TCP хоста: дыра закрыта через край кольца, все 9000 байт по порядку");
+    for (unsigned i = 0; i <= HOST_BLOCKS; i++) {
+        k.seq = h->next + 2 * i + 1;
+        host_receive(c, &k, data, 1);
+    }
+    check(h->rx && h->rx->n == HOST_BLOCKS && g_mem_kib == g_lim.mem_budget_kib,
+          "TCP хоста: соблюдены пределы числа блоков и памяти");
+    conn_drop(c);
+    check(!g_mem_kib, "TCP хоста: после закрытия учтено 0 КиБ");
+    printf("TCP хоста: struct conn %zu байт\n", sizeof(struct conn));
+    conn_table_free();
+    return g_fail;
+}
+
 /* I-322: номер адреса устройства из таблицы выхода. Таблица приходит из файла реестра, и
  * отрицательное число оттуда давало адрес 198.51.100.-N. */
 static void t_bring_up_table(void) {
@@ -5683,6 +5743,7 @@ static void t_worker_start(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--host-bounds")) return t_host_bounds();
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
     if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
