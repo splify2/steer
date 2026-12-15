@@ -81,7 +81,8 @@ def recover(phase):
         status, applied = control(path, 'APPLY', NEW if revision == 1 else OLD, revision)
         assert status == 200 and applied['revision'] == revision + 1
         assert json.loads((STATE / 'config.json').read_bytes())['revision'] == revision + 1
-    print('STORE-PASS', phase, revision, flush=True)
+    print('Recovered revision', revision, flush=True)
+    print('STORE-PASS', phase, flush=True)
 
 
 if __name__ == '__main__':

@@ -448,3 +448,8 @@ POWER_TEST_KERNEL ?= /boot/vmlinuz
 .PHONY: store-power-test
 store-power-test: $(BUILD)/steer-prototype $(BUILD)/store-fault.so
 	$(PYTHON) -B store_power_test.py $^ --kernel "$(POWER_TEST_KERNEL)"
+
+.PHONY: socks-outbound-udp-guest-test
+socks-outbound-udp-guest-test: $(BUILD)/socks-udp-contract-test $(BUILD)/socks-udp-backend-test $(BUILD)/socks-udp-backend-negative-test
+	@test -n "$(XRAY)" || { echo 'set XRAY to independent Xray binary' >&2; exit 2; }
+	$(PYTHON) -B socks_udp_guest_test.py "$(POWER_TEST_KERNEL)" "$(XRAY)" $^
