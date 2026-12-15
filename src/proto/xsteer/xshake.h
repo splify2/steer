@@ -88,12 +88,19 @@ struct xs_payload {
  * разрезанных записей включён всегда. Режим потока бит не несёт: там записи не режутся между
  * датаграммами. */
 #define XS_FLAG_SPLIT 0x08
+/* Только в ответе хаба. В запросе младшие биты задают номер соединения. */
+#define XS_FLAG_RECEIVE 0x01
+#define XS_FLAG_PROVIDER 0x10
+#define XS_FLAG_DATAGRAM 0x20
+#define XS_FLAG_PATH 0x40
+#define XS_FLAG_CLASSES 0x80
 
 /* Объявил ли пир, что собирает разрезанные записи (XS_FLAG_SPLIT в его нагрузке). */
 static inline int xs_peer_splits(const struct xs_payload *p) { return (p->flags & XS_FLAG_SPLIT) != 0; }
 
 /* Состояние рукопожатия. Живёт от начала до Split и затирается сразу после. */
 struct xs_hs {
+    uint8_t provider_flag, path_flag;
     uint8_t h[32];           /* транскрипт */
     uint8_t ck[32];          /* цепочка ключей */
     uint8_t k[32];           /* текущий ключ шага */
@@ -176,6 +183,8 @@ int xs_hs_response_complete(const uint8_t *in, size_t n);
 
 /* Затереть состояние рукопожатия. Обязательно после Split: в нём лежат ck и k, из которых
  * выводятся транспортные ключи. */
+int xs_hs_hybrid(struct xs_hs *hs, const uint8_t ss[32], const uint8_t digest[32],
+                 struct tls13_keys *tx, struct tls13_keys *rx);
 void xs_hs_wipe(struct xs_hs *hs);
 
 /* Отказать неузнанному так, как это сделал бы настоящий сервер TLS: fatal

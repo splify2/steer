@@ -17,6 +17,7 @@
  * (struct plugin.why); остальные плагины работают. Виды выключенного плагина реестр помнит —
  * отказ скажет не «неизвестный kind», а «плагин X отключён: …». */
 #define _GNU_SOURCE
+#include <time.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -2307,6 +2308,42 @@ static int queue_ready(const struct spec *sp, const struct output *o, const char
     return peers[0] && peers[1] && queue_sockets_owned(pid, peers);
 }
 
+/* Сведения об устройстве из того же снимка, что в status. В отчёт идут
+ * только идентификатор ноды, метка и срок. Профиль целиком не читаем. */
+static void device_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
+    (void)sp;
+    char *state = plugin_out_state(o);
+    if (!state) return;
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(state, strlen(state), "status", &e);
+    free(state);
+    if (!d) return;
+    const struct ynode *root = ydoc_root(d);
+    const char *node = m_str(root, "node"), *label = m_str(root, "token_label");
+    const char *until = m_str(root, "device_until");
+    const char *id = m_str(root, "node_id");
+    size_t len = node ? strlen(node) : 0;
+    int named = len >= 7 && len <= 253 && !strcmp(node + len - 4, ".xst") &&
+                strspn(node, "abcdefghijklmnopqrstuvwxyz0123456789-.") == len;
+    if (!named) id = node;
+    if (id && strlen(id) == 12 && strspn(id, "0123456789abcdef") == 12 &&
+        label && strlen(label) <= 64 && until && *until && strlen(until) <= 19 &&
+        strspn(until, "0123456789") == strlen(until)) {
+        char what[512], why[128], date[40];
+        snprintf(what, sizeof what, "Выход %.40s · нода %.253s%s%.12s · метка %.64s", o->name, node,
+                 named ? " · ID " : "", named ? id : "", *label ? label : "—");
+        long long end = strtoll(until, NULL, 10);
+        time_t t = (time_t)end;
+        struct tm utc;
+        if ((long long)t == end && gmtime_r(&t, &utc) && strftime(date, sizeof date, "%d.%m.%Y %H:%M UTC", &utc))
+            snprintf(why, sizeof why, "Сертификат устройства до %s", date);
+        else
+            snprintf(why, sizeof why, "Срок сертификата устройства по Unix %s", until);
+        put("device_certificate", end <= (long long)time(NULL) ? "warn" : "note", what, why);
+    }
+    ydoc_free(d);
+}
+
 static void queue_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
     char msg[160];
     snprintf(msg, sizeof(msg), "Выход %s: готовность обработчика NFQUEUE", o->name);
@@ -2386,6 +2423,7 @@ static void plugin_kind_ops_init(struct plugin_kind *k) {
     o->keys_of = plg_keys_of;
     o->status = plg_status;
     if (k->health_events) {
+        o->diag = device_diag;
         o->health = plg_health_events;
         o->latency = plg_latency_events;
     }

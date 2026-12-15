@@ -211,9 +211,9 @@ echo "ext-test: собираю и прогоняю spokematch (ASan: ${ASAN:-н�
 # файла не компоновался — ext-test падал здесь, не дойдя ни до одной проверки. plugkit.c и pkjson.c —
 # {conf} выхода и отказ программы плагина (xsclient.c — программа плагина xsteer, src/plugkit).
 $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
-	tests/spokematch.c \
+	tests/spokematch.c src/proto/xsteer/xsqos.c \
 	src/proto/xsteer/xsconn.c src/proto/xsteer/xswire.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xsroute.c \
-	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
+	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
 	src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/tunnel/tun.c src/proto/obfs/obfs.c \
 	src/lib/jsonw.c src/lib/evline.c src/lib/ctlcall.c src/plugkit/plugkit.c src/plugkit/pkjson.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
@@ -315,7 +315,7 @@ $CC -O1 -g -w $STEER_INC -Itests -DSTEER_HAVE_X509WRITE -DSTEER_DEFAULT_PLATFORM
 echo "ext-test: собираю и прогоняю hubmatch..."
 $CC -O2 -w $STEER_INC -o "$BUILD/hubmatch" tests/hubmatch.c \
 	src/proto/xsteer/xsconn.c src/proto/xsteer/xswire.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xsroute.c \
-	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
+	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
 	src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/tunnel/tun.c src/proto/obfs/obfs.c \
 	src/lib/jsonw.c src/lib/evline.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread

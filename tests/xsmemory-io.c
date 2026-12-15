@@ -1,0 +1,11 @@
+/* Только для стендов на socketpair. В песочнице запрещён send даже для AF_UNIX.
+ * У write нет MSG_NOSIGNAL, поэтому процесс стенда отключает SIGPIPE. */
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
+    (void)flags;
+    signal(SIGPIPE, SIG_IGN);
+    return write(fd, buf, n);
+}

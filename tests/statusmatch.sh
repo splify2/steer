@@ -195,6 +195,22 @@ check "неписуемый снимок не отменяет ответ" "1" \
 check "и памятью такой ответ не помечен" "0" \
       "$(printf '%s' "$fastro" | grep -c '"cached"')"
 
+# Один снимок помощника даёт сведения и для status, и для diag.
+mkdir -p "$tmp/state/plugin/xsteer"
+cat > "$tmp/xs.json" <<EOF_SPEC
+{"schema":1,"outputs":{"xm":{"kind":"xsteer","conf":"$tmp/xm.conf","device":"xs-home","on_fail":"direct"}},"channels":[]}
+EOF_SPEC
+printf '%s\n' '{"schema":1,"protocol":2,"node":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
+xs="$($BIN status --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "status передаёт сроки сертификата устройства" "1" "$(printf '%s' "$xs" | grep -c '"device_until":1893456000')"
+report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "diag показывает ноду и метку устройства" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*0123456789ab.*Ноутбук')"
+check "diag показывает срок сертификата в UTC" "1" "$(printf '%s' "$report" | grep -c '01.01.2030 00:00 UTC')"
+
+printf '%s\n' '{"schema":1,"protocol":2,"node":"aa.example.xst","node_id":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
+report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "diag показывает имя ноды перед ID" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*aa.example.xst.*0123456789ab.*Ноутбук')"
+
 printf '\n%d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi
 printf '\nвсе проверки прошли\n'

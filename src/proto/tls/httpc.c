@@ -45,6 +45,7 @@
 #include "tlswait.h"
 #include "tls13.h"
 #include "roots.h"
+#include "certverify.h"
 #include "httpc.h"
 #include "exittrace.h"
 #include "sockmark.h"
@@ -450,6 +451,13 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     k->t = calloc(1, sizeof *k->t);
     if (!k->t) { steer_wipe(&rst, sizeof rst); WHY("нет памяти"); conn_close(k); return HTTPC_ENOMEM; }
     struct tls13_auth auth = { .host = u->host, .roots = c->q->roots ? c->q->roots : tls_cert_roots() };
+    /* Явное закрепление листа для локальных CA. Переадресации при нём запрещены. */
+    struct cert_policy policy = {0};
+    if (c->q->roots && !strncmp(c->q->roots, "sha256:", 7)) {
+        policy.pcs = c->q->roots + 7;
+        auth.policy = &policy;
+        auth.roots = NULL;
+    }
     int hrc = tls13_handshake_auth(k->t, fd, hello, hello_n, rst.priv, &auth);
     /* Эфемерный ключ нужен только до конца рукопожатия: дальше его держит лишь стек. */
     steer_wipe(&rst, sizeof rst);
@@ -821,6 +829,10 @@ int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, 
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     const char *method = q->method && *q->method ? q->method : "GET";
+    if (q->roots && !strncmp(q->roots, "sha256:", 7) &&
+        (!q->url || strncasecmp(q->url, "https://", 8) || q->max_redirects >= 0 ||
+         strlen(q->roots+7) != 64 || strspn(q->roots+7, "0123456789abcdef") != 64))
+        return HTTPC_ETLS;
     int head = !strcasecmp(method, "HEAD");
     static const char *const known[] = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" };
     int ok_method = 0;

@@ -105,6 +105,8 @@ build/xsloop
 build/spokematch
 build/hubmatch
 build/xsbench
+build/xssplitbench
+build/xsinterop
 build/steer-hub
 build/steer-ext
 build/transportcost
@@ -229,3 +231,5 @@ build/table-ack-test
 /build/warpscan
 /build/warp-recovery
 /build/warp-ping
+build/xsmemory
+build/xsstream-memory

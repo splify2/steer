@@ -48,7 +48,7 @@ struct http_req {
     /* Путь сокета (как wb_route у warpbox): метка выхода steer или устройство; оба нуля — обычный маршрут. */
     uint32_t mark;
     const char *dev;
-    const char *roots;          /* хранилище корней для https; NULL — как у остальных (tls_cert_roots) */
+    const char *roots;          /* путь к корням HTTPS либо sha256: и 64 знака hex листа при max_redirects < 0 */
 };
 
 struct http_resp {

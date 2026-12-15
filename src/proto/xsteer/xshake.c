@@ -343,6 +343,7 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     uint8_t our_pub[32];
     if (xc_x25519_public(sec->priv, our_pub) != 0) return XS_ECRYPTO;
     memcpy(hs->s_priv, sec->priv, 32);
+    hs->provider_flag = sec->provider ? XS_FLAG_PROVIDER : 0;
 
     struct carry_ctx cc;
     memset(&cc, 0, sizeof(cc));
@@ -350,7 +351,8 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     cc.our_static = our_pub;
     cc.our_priv = sec->priv;
     cc.pay.ver = XS_PROTO_VER;
-    cc.pay.flags = (uint8_t)((conn_id & 0x07) | XS_FLAG_SPLIT);
+    cc.pay.flags = (uint8_t)((conn_id & 0x07) | XS_FLAG_SPLIT | hs->provider_flag);
+    if (sec->provider) cc.pay.flags |= conn_id & (XS_FLAG_DATAGRAM|XS_FLAG_CLASSES);
     cc.pay.mtu = (uint16_t)mtu;
     cc.pay.stamp = (uint64_t)time(NULL);
 
@@ -404,6 +406,7 @@ static int xs_hs_server_read_impl(struct xs_hs *hs, const struct xs_secrets *sec
     if (xc_x25519_public(sec->priv, our_pub) != 0) return XS_ECRYPTO;
     if (hs_begin(hs, aead_from_suite(ref.suite), our_pub) != 0) return XS_ECRYPTO;
     memcpy(hs->s_priv, sec->priv, 32);
+    hs->provider_flag = sec->provider ? XS_FLAG_PROVIDER : 0;
     hs->role_init = 0;
     memcpy(hs->e_pub, rec + ref.ks_off, 32);
 
@@ -443,7 +446,7 @@ static int xs_hs_server_read_impl(struct xs_hs *hs, const struct xs_secrets *sec
     tls13_keys_free(&ak);
     if (rc != 0) return XS_EAUTH;
     payload_unpack(sid, &hs->peer);
-    if (hs->peer.ver != XS_PROTO_VER) return XS_EVERSION;
+    if (hs->peer.ver != XS_PROTO_VER || (hs->peer.flags & XS_FLAG_PROVIDER) != hs->provider_flag) return XS_EVERSION;
 
     memcpy(hs->sid, rec + ref.sid_off, 32);
     if (mix_hash(hs, rec + ref.hs_off, ref.hs_n) != 0) return XS_ECRYPTO;
@@ -542,7 +545,7 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
     if (o + XS_REC_HDR + body + XS_FIN_REC > cap) return XS_ESMALL;
     out[o++] = 0x17; out[o++] = 0x03; out[o++] = 0x03;
     out[o++] = (uint8_t)(body >> 8); out[o++] = (uint8_t)(body & 0xFF);
-    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT, (uint16_t)mtu, (uint64_t)time(NULL) };
+    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT | hs->provider_flag | hs->path_flag, (uint16_t)mtu, (uint64_t)time(NULL) };
     uint8_t plain[XS_SID_PLAIN];
     if (payload_pack(&mine, plain) != 0) return XS_ECRYPTO;
     if ((rc = encrypt_and_hash(hs, plain, XS_SID_PLAIN, out + o)) != 0) return rc;
@@ -636,7 +639,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     uint8_t plain[XS_SID_PLAIN];
     if ((rc = decrypt_and_hash(hs, cbody, XS_SID_PLAIN + XS_TAG, plain)) != 0) return rc;
     payload_unpack(plain, &hs->peer);
-    if (hs->peer.ver != XS_PROTO_VER) return XS_EVERSION;
+    if (hs->peer.ver != XS_PROTO_VER || (hs->peer.flags & XS_FLAG_PROVIDER) != hs->provider_flag) return XS_EVERSION;
     if (mix_hash(hs, cbody + XS_SID_PLAIN + XS_TAG, clen - XS_SID_PLAIN - XS_TAG) != 0) return XS_ECRYPTO;
     i += XS_REC_HDR + clen;
 
@@ -738,4 +741,21 @@ int xs_hs_server_write(struct xs_hs *hs, int mtu, uint8_t *out, size_t cap, size
 int xs_hs_client_finish(struct xs_hs *hs, const uint8_t *in, size_t n,
                         struct tls13_keys *tx, struct tls13_keys *rx, size_t *consumed) {
     return hs_cleanup(hs, xs_hs_client_finish_impl(hs, in, n, tx, rx, consumed));
+}
+
+/* После IK у каждой стороны два временных ключа. Удаляем их до
+ * повторного Split, чтобы заново получить также оба корня храповика. */
+int xs_hs_hybrid(struct xs_hs *hs, const uint8_t ss[32], const uint8_t digest[32],
+                 struct tls13_keys *tx, struct tls13_keys *rx) {
+    uint8_t input[72] = "xsteer/2", prk[32];
+    memcpy(input + 8, ss, 32);
+    memcpy(input + 40, digest, 32);
+    int rc = sc_hkdf_extract(SC_SHA256, hs->ck, 32, input, sizeof(input), prk);
+    steer_wipe(input, sizeof(input));
+    if (!rc) memcpy(hs->ck, prk, 32);
+    steer_wipe(prk, sizeof(prk));
+    if (rc) return XS_ECRYPTO;
+    tls13_keys_free(tx);
+    tls13_keys_free(rx);
+    return hs->role_init ? split_keys(hs, tx, rx) : split_keys(hs, rx, tx);
 }

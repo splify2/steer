@@ -193,10 +193,10 @@ CRYPTO_SRC := src/lib/scrypto.c
 # роутерного пакета при этом шла как обычно, и заметить это было нечем, кроме релиза.
 XS_COMMON_SRC := src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c \
                  src/proto/tls/chello.c src/proto/xsteer/xshake.c src/proto/xsteer/xsconn.c \
-                 src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c \
+                 src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c \
                  src/proto/tls/tls13.c src/proto/tls/certverify.c \
                  src/proto/tls/reality.c src/tunnel/tun.c src/proto/tls/h2.c \
-                 src/proto/xsteer/xsadmin.c src/proto/obfs/obfs.c $(CRYPTO_SRC)
+                 src/proto/xsteer/xsinvite.c src/proto/xsteer/xsadmin.c src/proto/obfs/obfs.c $(CRYPTO_SRC)
 # Туннель VLESS — стек отдельно от протокола (шаг 2 выпуска 1.10, docs/architecture.md, «Туннели:
 # стек, дайлер, транспорт»). Три списка — по тому, куда файлы уйдут на шаге 4, когда появятся
 # libsteer.so и бинарники модулей; пока все три входят в расширенный профиль целиком:
@@ -228,7 +228,7 @@ PLUGIN_PRIM_SRC := src/lib/sigverify.c src/lib/untar.c
 VLESS_MOD_SRC := src/proto/vless/vlmain.c src/proto/vless/vldial.c \
                  src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c
 EXT_ROUTER_SRC := src/proto/vless/sub.c $(SUBLINK_SRC) $(VLESS_MOD_SRC) $(STACK_SRC) $(TRANSPORT_SRC) $(PLUGIN_PRIM_SRC) \
-                  src/proto/xsteer/xsclient.c src/proto/vless/subfetch.c src/proto/tgws/tgws.c src/proto/tgws/tghook.c src/proto/tls/tlsprobe.c \
+                  src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsbootstrap.c src/proto/vless/subfetch.c src/proto/tgws/tgws.c src/proto/tgws/tghook.c src/proto/tls/tlsprobe.c \
                   src/proto/tls/urltls.c
 EXT_SERVER_SRC := src/proto/xsteer/xshub.c
 
@@ -253,7 +253,7 @@ PROFILE_server   := $(CORE_SRC) $(XS_COMMON_SRC) $(EXT_SERVER_SRC) src/profile/s
 # Телефон: тот же состав, что расширенный роутерный (Android.bp, цель steer), и манифесты вкомпилированных
 # плагинов: каталога плагинов на телефоне в 2.1 нет.
 PKEMBED_SRC := src/plugkit/pkembed.c
-PROFILE_android  := $(PROFILE_extended) $(PKEMBED_SRC)
+PROFILE_android  := $(PROFILE_extended) $(PKEMBED_SRC) src/proto/quic/qcssl.c
 
 # ---- РАЗДЕЛЯЕМАЯ СБОРКА РОУТЕРА (шаг 4 выпуска 1.10, docs/architecture.md, «Сборки») ----------
 #
@@ -336,10 +336,10 @@ PLUGMGR_SRC := src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/pluginmgr/pmstat
 STEERD_DYN_SRC := $(DAEMON_SRC) src/proto/tls/urltls.c $(PLUGMGR_SRC)
 VLESS_MODULE_SRC := $(VLESS_MOD_SRC) src/proto/vless/sub.c src/proto/vless/subfetch.c \
                     src/proto/tls/tlsprobe.c src/modules/main_vless.c
-XSTEER_MODULE_SRC := src/proto/xsteer/xsclient.c src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c \
+XSTEER_MODULE_SRC := src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c \
                      src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c src/proto/xsteer/xsconn.c \
-                     src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
-                     src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
+                     src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
+                     src/proto/xsteer/xsinvite.c src/proto/xsteer/xsbootstrap.c src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
 OBFS_MODULE_SRC := $(OBFS_MOD_SRC) src/modules/main_obfs.c
 # Мост Telegram (плагин tgws): код моста, хук check и TLS 1.3/1.2 с обликом Chrome — своя копия TLS и
 # wolfSSL внутри программы (build/build-libs.sh, plug_tls): net1 не экспортирует TLS-соединение (tls13_*),
@@ -462,4 +462,4 @@ PROFILE_DEFS_server   :=
 # Телефон — не профиль, а платформа (src/platform): код обеих платформ есть в любой сборке, а
 # ключ задаёт только умолчание выбора при запуске — прошивка ведёт себя как телефон, где бы ни
 # запустилась. --platform и STEER_PLATFORM его переопределяют.
-PROFILE_DEFS_android  := -DSTEER_DEFAULT_PLATFORM=android
+PROFILE_DEFS_android  := -DSTEER_DEFAULT_PLATFORM=android -DSTEER_XS_TCP_ONLY

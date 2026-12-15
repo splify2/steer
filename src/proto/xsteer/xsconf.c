@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -130,7 +131,7 @@ static const struct { const char *key; const char *why; } REFUSED[] = {
 /* Известные ключи — для подсказки при опечатке. Тот же приём, что у «возможно, вы имели в
  * виду» в cli.c: опечатка в имени ключа не должна требовать чтения документации. */
 static const char *KNOWN[] = {
-    "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
+    "TrafficClass", "RevokedFile", "ReceiveKbps", "TLSName", "TLSMode", "TLSCA", "TLSCAFile", "LinkKbps", "ResolverPort", "ServiceDir", "Transport", "BrutalBPS", "ProviderRoot", "Certificate", "Revoked", "PrivateKey", "Address", "MTU", "ListenPort", "SNI", "Device", "DNS",
     "Decoy", "DecoyDest", "DecoySNI",
     "PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 };
@@ -235,6 +236,56 @@ static int parse_decoy_name(const char *in, char *out, size_t outn, const char *
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); return -1; } while (0)
 
+int xs_chain_decode(struct xs_trust *t, const char *val) {
+    size_t n = strlen(val);
+    if (!n || t->chain_n || n % 2 || n > 2 * sizeof(t->chain)) return -1;
+    for (size_t j = 0; j < n; j++) {
+        const char *digits = "0123456789abcdefABCDEF";
+        const char *d = strchr(digits, val[j]);
+        if (!d) return -1;
+        int v = (int)(d - digits);
+        if (v >= 16) v -= 6;
+        if (j % 2) t->chain[j/2] |= (uint8_t)v;
+        else t->chain[j/2] = (uint8_t)(v << 4);
+    }
+    t->chain_n = n/2;
+    return xs_leaf(t,NULL) ? 0 : -1;
+}
+
+/* Автономные утилиты без криптографии отклоняют именной профиль. */
+extern int xs_bind_node(struct xs_conf *) __attribute__((weak));
+
+size_t xs_b64_encode(char *out, const uint8_t *data, size_t n) {
+    static const char a[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o=0;
+    for (size_t j=0;j<n;j+=3) {
+        unsigned v=(unsigned)data[j]<<16;
+        if (j+1<n) v|=(unsigned)data[j+1]<<8;
+        if (j+2<n) v|=data[j+2];
+        out[o++]=a[v>>18];
+        out[o++]=a[(v>>12)&63];
+        out[o++]=j+1<n ? a[(v>>6)&63] : '=';
+        out[o++]=j+2<n ? a[v&63] : '=';
+    }
+    out[o]=0;
+    return o;
+}
+
+static int decode64(uint8_t *out, size_t cap, size_t *written, const char *b, size_t n) {
+    if (!n || n%4 || *written) return -1;
+    size_t pad=(b[n-1]=='=')+(b[n-2]=='=');
+    if (n/4*3-pad>cap) return -1;
+    unsigned bits=0, acc=0;
+    for (size_t i=0; i<n-pad; i++) {
+        int v=b64v((unsigned char)b[i]);
+        if (v<0) return -1;
+        acc=(acc<<6)|(unsigned)v;
+        bits+=6;
+        if (bits>=8) out[(*written)++]=(uint8_t)(acc>>(bits-=8));
+    }
+    return (acc & ((1u<<bits)-1)) ? -1 : 0;
+}
+
 static int parse_text(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     memset(c, 0, sizeof(*c));
@@ -243,7 +294,7 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
 
     if (memchr(text, 0, n)) FAIL("нулевой байт в конфигурации");
     int in_peer = -1;                 /* -1 — секции ещё не было; -2 — [Interface] */
-    int have_addr = 0;
+    int have_addr = 0, tls_node = 0, legacy = 0, tls_mode = 0;
     int line_no = 0;
     const char *p = text;
     const char *end = text + n;
@@ -255,12 +306,27 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
          * туннель с исключениями — до шестидесяти четырёх префиксов (XS_ALLOWED_MAX) — это
          * под тысячу символов. С прежними 512 такая строка отвергалась как «слишком длинная»
          * ещё до подсчёта префиксов, то есть у самого частого сценария. */
-        char raw[2048];
+        if (len>=11 && !memcmp(p,"# XNodes64 ",11)) {
+            if (len && p[len-1]=='\r') len--;
+            if (decode64(c->nodes,sizeof c->nodes,&c->nodes_n,p+11,len-11)) FAIL("ошибка XNodes64");
+            p=nl ? nl+1 : end;
+            line_no++;
+            continue;
+        }
+        char raw[2400];
         if (len >= sizeof(raw)) FAIL("строка %d: слишком длинная", line_no + 1);
         memcpy(raw, p, len);
         raw[len] = '\0';
         p = nl ? nl + 1 : end;
         line_no++;
+        if (!strncmp(raw,"# XToken ",9) && len<=73 && len>=9 && !strpbrk(raw+9,"\r\n"))
+            memcpy(c->label,raw+9,len-9+1);
+        if (!strncmp(raw,"# XNodesHex ",12) && len>12 && len<=12+2*sizeof(c->nodes) && !(len%2) &&
+            strspn(raw+12,"0123456789abcdef")==len-12) {
+            if (c->nodes_n) FAIL("повтор каталога");
+            c->nodes_n=(len-12)/2;
+            for (size_t j=0;j<c->nodes_n;j++) sscanf(raw+12+2*j,"%2hhx",c->nodes+j);
+        }
 
         /* Комментарий в конце строки: «#» после пробела или табуляции и всё за ним. Так
          * пишет пояснения docs/xsteer.md («MTU = 1439  # необязательно…») и так же срезает
@@ -307,7 +373,82 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                      line_no, REFUSED[i].key, REFUSED[i].why);
 
         if (in_peer == -2) {                    /* [Interface] */
-            if (ieq(key, "PrivateKey")) {
+            struct xs_trust *t = &c->trust;
+            if (ieq(key, "ProviderRoot")) {
+                if (t->enabled || xs_key_decode(val, t->root) || !memcmp(t->root, (uint8_t[32]){0}, 32))
+                    FAIL("строка %d: ошибочный или повторный ProviderRoot", line_no);
+                t->enabled = s->provider = 1;
+            } else if (ieq(key, "TrafficClass")) {
+                int proto=!strncmp(val,"udp/",4) ? 17 : !strncmp(val,"tcp/",4) ? 6 : 0;
+                const char *port=proto ? val+4 : "";
+                const char *end=port+strspn(port,"0123456789");
+                unsigned long number=strtoul(port,NULL,10);
+                int kind=!strcmp(end,"/normal") ? 0 : !strcmp(end,"/xlossless") ? 1 :
+                         !strcmp(end,"/bulk") ? 2 : -1;
+                if (!proto || !number || number>65535 || kind<0 || c->traffic_n>=64 || role!=XS_ROLE_SPOKE)
+                    FAIL("строка %d: нужен TrafficClass вида udp/порт/xlossless, tcp/порт/bulk или normal",line_no);
+                c->traffic[c->traffic_n++]=(struct xs_traffic){(uint8_t)proto,(uint8_t)kind,(uint16_t)number};
+            } else if (ieq(key, "RevokedFile")) {
+                if (role!=XS_ROLE_SPOKE || *c->revoked_file || !*val || strlen(val)>=sizeof c->revoked_file)
+                    FAIL("строка %d: нужен один RevokedFile клиента",line_no);
+                strcpy(c->revoked_file,val);
+            } else if (ieq(key, "Revoked")) {
+                if (t->revoked_n >= 64 || xs_key_decode(val, t->revoked[t->revoked_n]))
+                    FAIL("строка %d: неверный Revoked или больше 64 ключей", line_no);
+                t->revoked_n++;
+            } else if (ieq(key, "Certificate")) {
+                if (xs_chain_decode(t, val)) FAIL("строка %d: неверный Certificate", line_no);
+            } else if (ieq(key, "ResolverPort")) {
+                if (role != XS_ROLE_HUB || c->resolver_port || strlen(val) > 5 ||
+                    strspn(val, "0123456789") != strlen(val) || atoi(val) < 1 || atoi(val) > 65535)
+                    FAIL("строка %d: неверный ResolverPort хаба", line_no);
+                c->resolver_port = atoi(val);
+            } else if (ieq(key, "ServiceDir")) {
+                if (role != XS_ROLE_HUB || *c->service_dir || strlen(val) >= sizeof(c->service_dir))
+                    FAIL("строка %d: ServiceDir допускается один раз у хаба", line_no);
+                strcpy(c->service_dir, val);
+            } else if (ieq(key, "TLSMode")) {
+                if (tls_mode++ || (strcmp(val,"legacy") && strcmp(val,"required"))) FAIL("недопустимый TLSMode");
+                legacy = !strcmp(val,"legacy");
+            } else if (ieq(key,"TLSName")) {
+                if (*c->tls_name || !*val || strlen(val)>=sizeof c->tls_name || strpbrk(val," \t/*"))
+                    FAIL("неверное имя TLSName");
+                tls_node = !strcmp(val,"@node");
+                strcpy(c->tls_name,val);
+            } else if (ieq(key,"TLSCAFile")) {
+                if (*c->tls_ca_file || strlen(val)>=sizeof c->tls_ca_file || val[0]!='/')
+                    FAIL("для TLSCAFile нужен абсолютный путь к PEM");
+                strcpy(c->tls_ca_file,val);
+            } else if (ieq(key,"TLSCA")) {
+                uint8_t der[1536];
+                size_t written=0;
+                if (*c->tls_ca || strlen(val)>=sizeof c->tls_ca ||
+                    decode64(der,sizeof der,&written,val,strlen(val)) || !written || der[0]!=0x30)
+                    FAIL("неверный TLSCA");
+                strcpy(c->tls_ca,val);
+                memcpy(c->ca_der,der,written);
+                c->ca_n=written;
+            } else if (ieq(key, "Transport")) {
+                if (*c->transport || (strcmp(val,"tcp") && strcmp(val,"quic") && strcmp(val,"auto")))
+                    FAIL("строка %d: Transport требует tcp, quic или auto", line_no);
+                strcpy(c->transport, val);
+            } else if (ieq(key, "ReceiveKbps")) {
+                unsigned long long rate = strtoull(val, NULL, 10);
+                if (role != XS_ROLE_SPOKE || rate > 10000000 || strspn(val, "0123456789") != strlen(val))
+                    FAIL("строка %d: неверный ReceiveKbps", line_no);
+                c->receive_kbps = (uint32_t)rate;
+            } else if (ieq(key, "LinkKbps")) {
+                unsigned long long rate = strtoull(val, NULL, 10);
+                if (!rate || rate > UINT32_MAX || c->link_kbps || strspn(val, "0123456789") != strlen(val))
+                    FAIL("строка %d: неверный LinkKbps", line_no);
+                c->link_kbps = (uint32_t)rate;
+            } else if (ieq(key, "BrutalBPS")) {
+                char *end;
+                unsigned long long rate = strtoull(val, &end, 10);
+                if (*end || rate < 1024 || rate > UINT32_MAX || strspn(val, "0123456789") != strlen(val))
+                    FAIL("строка %d: неверный BrutalBPS", line_no);
+                c->brutal_bps = (uint32_t)rate;
+            } else if (ieq(key, "PrivateKey")) {
                 if (xs_key_decode(val, s->priv) != 0)
                     FAIL("строка %d: PrivateKey должен быть 32 байта в base64 "
                          "(%d символа, как у wg genkey)", line_no, XS_KEY_B64);
@@ -505,6 +646,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 save = comma + 1;
             }
         } else if (ieq(key, "Endpoint")) {
+            if (*c->trust.expected || pe->endpoint_port) FAIL("повтор Endpoint");
+            if (xs_node_name((const uint8_t *)val,strlen(val))) {
+                strcpy(c->trust.expected,val);
+                continue;
+            }
             char *colon = strrchr(val, ':');
             if (!colon) FAIL("строка %d: Endpoint должен быть вида адрес:порт", line_no);
             *colon = '\0';
@@ -546,6 +692,11 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
      * Роль в файле не написана: её задаёт подкоманда, которая файл читает. Но разбор один
      * — иначе получились бы два представления об одной сущности, ровно то, от чего
      * предупреждает шапка spec.h, — поэтому требования проверяются здесь, по роли. */
+    if (!c->trust.enabled && (c->traffic_n || *c->revoked_file || c->resolver_port || *c->service_dir || c->receive_kbps || c->brutal_bps || c->link_kbps || *c->transport || c->trust.chain_n || c->trust.revoked_n))
+        FAIL("для параметров xsteer 2 нужен ProviderRoot");
+    if (role==XS_ROLE_HUB && *c->trust.expected) FAIL("имя входа у хаба");
+    if (role == XS_ROLE_HUB && c->trust.enabled && !c->trust.chain_n)
+        FAIL("хабу провайдера нужен Certificate");
     if (!s->has_priv) FAIL("нет PrivateKey в [Interface]");
     if (!have_addr) FAIL("нет Address в [Interface]");
     if (!c->peer_n) FAIL("нет ни одной секции [Peer]");
@@ -564,6 +715,16 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
                 FAIL("пиры %zu и %zu: один и тот же PublicKey", k + 1, i + 1);
     }
 
+    int tls = *c->tls_name || *c->tls_ca || *c->tls_ca_file;
+    if ((tls || tls_mode) && !c->trust.enabled) FAIL("внешний TLS требует ProviderRoot");
+    if (tls && (legacy || role != XS_ROLE_SPOKE || !*c->tls_name ||
+                (*c->tls_ca && *c->tls_ca_file) || (tls_node && !*c->trust.expected)))
+        FAIL("несовместимые настройки TLS");
+    if (c->trust.enabled && !legacy && (role == XS_ROLE_HUB || !*c->tls_name))
+        FAIL("нужен TLSName у клиента или явный TLSMode = legacy");
+    if (c->nodes_n >= 4 && c->nodes[3] >= '4' && (!tls_node || !c->ca_n))
+        FAIL("подписанная политика требует TLSName = @node и TLSCA");
+    if (c->trust.enabled && !*c->transport) strcpy(c->transport,"auto");
     if (role == XS_ROLE_SPOKE) {
         if (c->listen_port)
             FAIL("ListenPort — это конфигурация хаба: пир никуда не слушает");
@@ -577,6 +738,8 @@ static int parse_text(const char *text, size_t n, enum xs_role role,
         if (c->peer_n != 1)
             FAIL("у пира ровно одна секция [Peer] — хаб; сети других пиров задаются их "
                  "префиксами в AllowedIPs этого пира");
+        if ((c->nodes_n || *c->trust.expected) &&
+            (!c->trust.enabled || !xs_bind_node || xs_bind_node(c))) FAIL("неверный каталог или имя хаба");
         if (!c->peer[0].endpoint_port)
             FAIL("единственному пиру нужен Endpoint: соединение начинает пир, а не хаб");
         /* Умолчание wg — 25 секунд, и оно же здесь: пир за NAT обязан поддерживать
@@ -628,6 +791,47 @@ int xs_conf_parse(const char *text, size_t n, enum xs_role role,
     return rc;
 }
 
+/* Локальный список только растёт. Повреждённая замена файла
+ * не снимает ранее принятых запретов и не даёт частичного результата. */
+int xs_refresh_revoked(struct xs_conf *c) {
+    if (!*c->revoked_file) return 0;
+    struct stat st;
+    int fd=open(c->revoked_file,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return -1;
+    int rc=-1;
+    char *buf=malloc(XS_CONF_MAX+1);
+    if (!buf || fstat(fd,&st) || !S_ISREG(st.st_mode)) goto done;
+    size_t n=0;
+    for (;;) {
+        ssize_t got=read(fd,buf+n,XS_CONF_MAX+1-n);
+        if (got<0 && errno==EINTR) continue;
+        if (got<0 || (size_t)got>XS_CONF_MAX-n) goto done;
+        if (!got) break;
+        n+=(size_t)got;
+    }
+    if (memchr(buf,0,n)) goto done;
+    buf[n]=0;
+    struct xs_trust t=c->trust;
+    char *save=NULL;
+    const char *spaces=" \t\r\n\v\f";
+    for (char *p=strtok_r(buf,spaces,&save);p;p=strtok_r(NULL,spaces,&save)) {
+        uint8_t key[32];
+        if (xs_key_decode(p,key) || !memcmp(key,(uint8_t[32]){0},32)) goto done;
+        size_t j=0;
+        while (j<t.revoked_n && memcmp(t.revoked[j],key,32)) j++;
+        if (j<t.revoked_n) continue;
+        if (j==64) goto done;
+        memcpy(t.revoked[t.revoked_n++],key,32);
+    }
+    rc=t.revoked_n!=c->trust.revoked_n;
+    c->trust=t;
+done:
+    close(fd);
+    if (buf) steer_wipe(buf,XS_CONF_MAX+1);
+    free(buf);
+    return rc;
+}
+
 int xs_conf_load(const char *path, enum xs_role role,
                  struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn) {
     /* lstat, а не stat: символьная ссылка отвергается до открытия. Нацеленная на
@@ -657,7 +861,31 @@ int xs_conf_load(const char *path, enum xs_role role,
     }
     int rc = xs_conf_parse(buf, got, role, c, s, err, errn);
     steer_wipe(buf, got);
+    if (!rc && xs_refresh_revoked(c)<0) {
+        xs_conf_wipe(s);
+        FAIL("не удалось прочесть RevokedFile или неверный список ключей");
+    }
     return rc;
+}
+
+void xs_identity_json(FILE *out, const struct xs_conf *c) {
+    if (!c->trust.enabled || c->peer_n!=1) return;
+    fputs(",\"node\":\"",out);
+    if (*c->trust.expected) fprintf(out,"%s\",\"node_id\":\"",c->trust.expected);
+    for (size_t j=0;j<6;j++) fprintf(out,"%02x",c->peer[0].pub[j]);
+    fputs("\",\"token_label\":\"",out);
+    for (const unsigned char *p=(const unsigned char *)c->label; *p; p++) {
+        if (*p=='"' || *p=='\\') fputc('\\',out);
+        if (*p>=32) fputc(*p,out);
+    }
+    fputc('"',out);
+    const uint8_t *leaf = xs_leaf(&c->trust,NULL);
+    if (leaf) {
+        const uint8_t *b=leaf+16;
+        unsigned long long end=0;
+        for (int j=0;j<8;j++) end=(end<<8)|b[j];
+        fprintf(out,",\"device_until\":%llu",end);
+    }
 }
 
 void xs_conf_json(FILE *out, const struct xs_conf *c) {
@@ -684,5 +912,21 @@ void xs_conf_json(FILE *out, const struct xs_conf *c) {
         }
         fprintf(out, "]}");
     }
-    fprintf(out, "]}");
+    fprintf(out, "]");
+    if (c->trust.enabled) {
+        char fp[12];
+        xs_key_fp(c->trust.root, fp);
+        fprintf(out, ",\"protocol\":2,\"provider\":\"%s\",\"chain\":[", fp);
+        for (size_t j = 0; j < c->trust.chain_n; j += XS_CERT_SIZE + c->trust.chain[j+5]) {
+            const uint8_t *b = c->trust.chain + j;
+            unsigned long long end = 0;
+            for (int k = 16; k < 24; k++) end = (end << 8) | b[k];
+            xs_key_fp(b + 32, fp);
+            fprintf(out, "%s{\"key\":\"%s\",\"role\":%u,\"until\":%llu,\"services\":%u}",
+                    j ? "," : "", fp, b[4], end, (b[6] << 8) | b[7]);
+        }
+        fprintf(out, "]");
+    }
+    xs_identity_json(out,c);
+    fprintf(out, "}");
 }

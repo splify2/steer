@@ -6,6 +6,11 @@
       "minLength": 1,
       "x-path": "etc"
     },
+    "bootstrap_file": {
+      "type": "string",
+      "minLength": 1,
+      "x-path": "etc"
+    },
     "stream": {
       "type": "boolean"
     },
@@ -13,6 +18,55 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 65535
+    },
+    "provider_root": {
+      "type": "string",
+      "minLength": 44,
+      "maxLength": 44
+    },
+    "certificate": {
+      "type": "string",
+      "minLength": 256,
+      "maxLength": 2286
+    },
+    "transport": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "tcp",
+        "quic"
+      ]
+    },
+    "node": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 253
+    },
+    "fixed_endpoint": {
+      "type": "boolean"
+    },
+    "receive_kbps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000000
+    },
+    "tls_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "tls_ca_file": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 511,
+      "x-path": "etc"
+    },
+    "tls_mode": {
+      "type": "string",
+      "enum": [
+        "required",
+        "legacy"
+      ]
     }
   },
   "additionalProperties": false

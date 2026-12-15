@@ -1013,7 +1013,7 @@ clean:
 	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
-	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
+	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
 	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
@@ -1421,3 +1421,24 @@ dns-tools-test: $(BUILD)/dnsload $(BUILD)/legacy49-dnstool
 $(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+# Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
+# Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.
+.PHONY: xsteer2-build xsteer2-memory xsteer2-interop
+xsteer2-build:
+	@BUILD="$(BUILD)" CC="$(CC)" sh tests/xsbuild.sh
+
+xsteer2-memory: xsteer2-build $(BUILD)/xsconfmatch $(BUILD)/xsconnmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xswirematch
+	@set -e; for t in xsconfmatch xsconnmatch xslinkmatch xsroutematch xswirematch; do "$(BUILD)/$$t"; done
+	@$(CC) $(CFLAGS) tests/xsstreammatch.c tests/xsmemory-io.c -Wl,--wrap=send -o "$(BUILD)/xsstream-memory"
+	@"$(BUILD)/xsstream-memory"
+	@BUILD="$(BUILD)" sh tests/xsnode.sh build
+	@BUILD="$(BUILD)" sh tests/xsplateau.sh build
+	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh memory
+	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory
+	@BUILD="$(BUILD)" sh tests/xsfdmatch.sh
+
+xsteer2-interop: xsteer2-memory
+	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh
+	@BUILD="$(BUILD)" sh tests/xsnode.sh
+	@BUILD="$(BUILD)" sh tests/xsplateau.sh

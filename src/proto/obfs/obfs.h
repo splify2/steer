@@ -67,6 +67,8 @@ size_t obfs_build(uint8_t *buf, uint32_t saddr, uint32_t daddr,
 int obfs_parse(const uint8_t *pkt, size_t n, struct obfs_seg *s);
 
 /* Контрольная сумма TCP с псевдозаголовком; на готовом сегменте даёт 0. */
+uint16_t obfs_tcp_csum_parts(uint32_t saddr, uint32_t daddr, const uint8_t hdr[20],
+                             const uint8_t *data, size_t n);
 uint16_t obfs_tcp_csum(uint32_t saddr, uint32_t daddr, const void *seg, size_t len);
 
 /* Куда сдвинуть ack, приняв сегмент. Только вперёд, с учётом переполнения uint32. */

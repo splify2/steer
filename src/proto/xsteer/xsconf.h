@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include "xscert.h"
 
 /* Пиров в звезде на один хаб. Тридцать два, а не тысяча: это домашние роутеры, а поиск
  * пира по статическому ключу линейный (он зовётся раз на рукопожатие, то есть примерно
@@ -48,9 +49,8 @@
 /* Адресов DNS. Восемь — с запасом: и wg-quick, и десктопные клиенты пишут один-два. Переполнение
  * ОТКАЗ, а не отбрасывание лишних, по той же причине, что у пиров. */
 #define XS_DNS_MAX     8
-/* Предел файла. Зеркально правилу про 256 КиБ у спеки: больший файл отвергается, а не
- * читается частично. */
-#define XS_CONF_MAX    (16 * 1024)
+/* В самом большом блоке Device пять байт занимает заголовок. */
+#define XS_CONF_MAX    ((128 << 10) - 5)
 /* Имён прикрытия, которые хаб разрешает при подъёме (ключ DecoySNI). Восемь — не предел
  * возможностей, а предел осмысленного: список пишется руками и служит одному, чтобы прибор,
  * назвавший в SNI знакомое имя, получил сертификат ИМЕННО ЭТОГО имени. Каждое имя стоит одного
@@ -120,7 +120,23 @@ struct xs_peer {
 };
 
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
+struct xs_traffic { uint8_t protocol,kind; uint16_t port; };
 struct xs_conf {
+    struct xs_traffic traffic[64];
+    unsigned traffic_n;
+    int fixed_endpoint;
+    char revoked_file[512];
+    char label[65];
+    uint8_t nodes[XS_DIRECTORY_MAX];
+    size_t nodes_n;
+    uint8_t ca_der[1536];
+    size_t ca_n;
+    char tls_name[254], tls_ca_file[512];
+    char tls_ca[2049];  /* DER в base64 для TLSName = @node */
+    struct xs_trust trust;
+    char transport[5], service_dir[512];
+    uint32_t brutal_bps, link_kbps, receive_kbps;
+    int resolver_port;
     uint32_t addr;              /* адрес внутри туннеля, хостовый порядок */
     int      addr_plen;
     int      mtu;               /* 0 — вывести из MTU канала через xs_mtu() */
@@ -180,12 +196,14 @@ struct xs_conf {
     int      unknown_n;
 };
 
-struct xs_secrets { uint8_t priv[32]; int has_priv; };
+struct xs_secrets { uint8_t priv[32]; int has_priv; int provider; };
 
 /* Разобрать текст. 0 — разобрано, -1 — отказ, и тогда в err лежит объяснение с номером
  * строки. Чистая функция: ни файлов, ни времени, ни exit() — поэтому её и проверяет стенд
  * литералами (tests/xsconfmatch.c). Это единственное место, куда в движок попадает текст,
  * написанный человеком руками. */
+int xs_refresh_revoked(struct xs_conf *c);
+int xs_chain_decode(struct xs_trust *t, const char *val);
 int xs_conf_parse(const char *text, size_t n, enum xs_role role,
                   struct xs_conf *c, struct xs_secrets *s, char *err, size_t errn);
 
@@ -200,6 +218,7 @@ int xs_conf_load(const char *path, enum xs_role role,
 void xs_conf_wipe(struct xs_secrets *s);
 
 /* Ключ в base64 и обратно, СТРОГО. Возвращают 0 или -1. */
+size_t xs_b64_encode(char *out, const uint8_t *data, size_t n);
 int xs_key_decode(const char *b64, uint8_t out[32]);
 void xs_key_encode(const uint8_t key[32], char out[XS_KEY_B64 + 1]);
 
@@ -215,6 +234,7 @@ int xs_lev(const char *a, const char *b);
 
 /* Конфигурация в JSON, без секретов. Принимает struct xs_conf, а не путь: дотянуться до
  * приватного ключа отсюда нечем ПО ПОСТРОЕНИЮ, и это то самое обещание из заголовка. */
+void xs_identity_json(FILE *out, const struct xs_conf *c);
 void xs_conf_json(FILE *out, const struct xs_conf *c);
 
 #endif

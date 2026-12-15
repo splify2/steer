@@ -1,0 +1,299 @@
+/* Сверяется с internal/qos в Go. Читаем только заголовки IPv4, TCP и UDP.
+ * Память выделяем по мере появления потоков и пропусков. Очереди отправки
+ * остаются у воркеров, отдельного планировщика Go здесь нет. */
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include "xsqos.h"
+
+struct direction {
+    long long at;
+    uint64_t bytes, packets, large, small, rhythm;
+    unsigned window, growth;
+};
+struct flow {
+    struct flow *next;
+    uint8_t key[13];
+    struct direction side[2];
+    long long first,last;
+    int kind;
+};
+struct pending {
+    struct pending *next;
+    uint32_t seq;
+    long long at;
+    size_t n;
+    uint8_t data[];
+};
+struct order {
+    uint32_t id,next;
+    long long last;
+    struct pending *head;
+    unsigned count;
+};
+struct xq_table {
+    pthread_mutex_t lock,order_lock;
+    struct flow *bucket[2048];
+    long long sweep, tick;
+    unsigned count, buffered;
+    struct order order[1024];
+    uint64_t before,recovered;
+};
+
+static unsigned be16(const uint8_t *p) { return p[0]*256u+p[1]; }
+static uint32_t be32(const uint8_t *p) { return (be16(p)<<16)|be16(p+2); }
+static void put(uint8_t *p,uint64_t v,int n) {
+    while (n) { p[--n]=(uint8_t)v; v>>=8; }
+}
+struct xq_table *xq_create(void) {
+    struct xq_table *t=calloc(1,sizeof *t);
+    if (!t) return NULL;
+    if (pthread_mutex_init(&t->lock,NULL)) { free(t); return NULL; }
+    if (pthread_mutex_init(&t->order_lock,NULL)) {
+        pthread_mutex_destroy(&t->lock);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+static void sweep(struct xq_table *t,long long now,int all) {
+    for (unsigned i=0;i<2048;i++) {
+        struct flow **p=&t->bucket[i];
+        while (*p) {
+            struct flow *f=*p;
+            if (all || now-f->last>30000) { *p=f->next; free(f); t->count--; }
+            else p=&f->next;
+        }
+    }
+    t->sweep=now+5000;
+}
+void xq_destroy(struct xq_table *t) {
+    if (!t) return;
+    sweep(t,0,1);
+    for (unsigned i=0;i<1024;i++) while (t->order[i].head) {
+        struct pending *p=t->order[i].head;
+        t->order[i].head=p->next;
+        free(p);
+    }
+    pthread_mutex_destroy(&t->lock);
+    pthread_mutex_destroy(&t->order_lock);
+    free(t);
+}
+
+int xq_observe(struct xq_table *t,const struct xs_conf *c,const uint8_t *p,size_t n,long long now) {
+    if (!t || n<28 || p[0]>>4!=4 || (p[6]&63) || p[7] || (p[9]!=6 && p[9]!=17)) return XQ_NORMAL;
+    unsigned off=(p[0]&15)*4;
+    if (off<20 || off+(p[9]==6 ? 20 : 8)>n) return XQ_NORMAL;
+    unsigned x=be16(p+off),y=be16(p+off+2);
+    int reverse=be32(p+12)>be32(p+16) || (be32(p+12)==be32(p+16) && x>y);
+    uint8_t key[13]={p[9]};
+    for (int i=0;i<2;i++) {
+        memcpy(key+1+4*i,p+12+4*(i^reverse),4);
+        memcpy(key+9+2*i,p+off+2*(i^reverse),2);
+    }
+    unsigned h=0;
+    for (unsigned i=0;i<sizeof key;i++) h=h*31+key[i];
+    h%=2048;
+    pthread_mutex_lock(&t->lock);
+    if (now>=t->sweep) sweep(t,now,0);
+    struct flow *f=t->bucket[h];
+    while (f && memcmp(f->key,key,sizeof key)) f=f->next;
+    if (!f) {
+        if (t->count>=16384 || !(f=calloc(1,sizeof *f))) {
+            pthread_mutex_unlock(&t->lock);
+            return XQ_NORMAL;
+        }
+        f->next=t->bucket[h];
+        t->bucket[h]=f;
+        memcpy(f->key,key,sizeof key);
+        f->first=now;
+        t->count++;
+    }
+    if (now<f->last || now-f->last>5000 || (p[9]==6 && (p[off+13]&18)==2)) {
+        memset(f->side,0,sizeof f->side);
+        f->first=now;
+        f->kind=XQ_NORMAL;
+    }
+    f->last=now;
+    struct direction *a=&f->side[reverse], *b=&f->side[1-reverse];
+    long long gap=now-a->at;
+    a->at=now;
+    a->packets++;
+    a->bytes+=n;
+    if (n>=1100) a->large++;
+    if (n<=768) { a->small++; if (gap>=5 && gap<=50) a->rhythm++; }
+    if (p[9]==6) {
+        unsigned w=be16(p+off+14);
+        if (a->window && w>a->window) a->growth=1;
+        a->window=w;
+    }
+    uint64_t dt=(uint64_t)(now-f->first);
+    if (f->kind!=XQ_BULK) {
+        struct direction *big=a->bytes>=b->bytes ? a : b, *other=big==a ? b : a;
+        f->kind=XQ_NORMAL;
+        if (dt>=2500 && big->bytes>=dt*128 && big->bytes>other->bytes*4 &&
+            big->large*3>=big->packets*2 && (p[9]==17 || other->growth || big->bytes>=dt*512))
+            f->kind=XQ_BULK;
+        else if (dt>=100 && now-b->at<250 && a->rhythm>=6 && b->rhythm>=6 &&
+            a->rhythm*2>=a->packets && b->rhythm*2>=b->packets &&
+            a->small*5>=a->packets*4 && b->small*5>=b->packets*4 && a->bytes+b->bytes<=dt*160)
+            f->kind=XQ_FAST;
+    }
+    for (unsigned i=0;c && i<c->traffic_n;i++) {
+        const struct xs_traffic *r=&c->traffic[i];
+        if (r->protocol==p[9] && (r->port==x || r->port==y)) { f->kind=r->kind; break; }
+    }
+    int kind=f->kind;
+    pthread_mutex_unlock(&t->lock);
+    return kind;
+}
+
+unsigned xq_report(struct xq_table *t,uint8_t *out,long long now) {
+    unsigned count[3]={0};
+    pthread_mutex_lock(&t->lock);
+    for (unsigned i=0;i<2048;i++)
+        for (struct flow *f=t->bucket[i];f;f=f->next)
+            if (now-f->last<=10000) count[f->kind]++;
+    if (out) {
+        for (int i=0;i<3;i++) put(out+i*4,count[i],4);
+        put(out+12,t->before,8);
+        put(out+20,t->before-t->recovered,8);
+        put(out+28,t->recovered,8);
+        put(out+36,0,8);
+    }
+    pthread_mutex_unlock(&t->lock);
+    return count[XQ_BULK];
+}
+
+/* Номера даёт хаб. После 40 мс не держим весь поток за потерянным пакетом. */
+static void drain(struct xq_table *t,struct order *f,xq_emit emit,void *arg) {
+    while (f->head && f->head->seq==f->next) {
+        struct pending *p=f->head;
+        f->head=p->next;
+        f->count--;
+        t->buffered--;
+        f->next++;
+        emit(arg,p->data,p->n);
+        free(p);
+    }
+}
+int xq_order(struct xq_table *t,const uint8_t *p,size_t n,long long now,xq_emit emit,void *arg) {
+    if (n<29 || n>2048 || p[0]!=XQ_ORDERED || p[9]>>4!=4 || !be32(p+5)) return -1;
+    uint32_t id=be32(p+1), seq=be32(p+5);
+    int rc=-1;
+    pthread_mutex_lock(&t->order_lock);
+    struct order *f=NULL;
+    for (unsigned i=0;i<1024;i++) {
+        struct order *v=&t->order[(id+i)%1024];
+        if (!v->next && !f) f=v;
+        if (v->next && v->id==id) { f=v; break; }
+    }
+    if (!f) goto done;
+    if (!f->next) *f=(struct order){.id=id,.next=1};
+    f->last=now;
+    if (seq<f->next) goto done;
+    if (seq==f->next) {
+        emit(arg,p+9,n-9);
+        f->next++;
+        drain(t,f,emit,arg);
+    } else {
+        if (f->count==256 || t->buffered==2048) goto done;
+        struct pending **pos=&f->head;
+        while (*pos && (*pos)->seq<seq) pos=&(*pos)->next;
+        if (*pos && (*pos)->seq==seq) goto done;
+        struct pending *q=malloc(sizeof *q+n-9);
+        if (!q) goto done;
+        *q=(struct pending){.next=*pos,.seq=seq,.at=now,.n=n-9};
+        memcpy(q->data,p+9,n-9);
+        *pos=q;
+        f->count++;
+        t->buffered++;
+        t->tick=0;
+    }
+    rc=0;
+done:
+    pthread_mutex_unlock(&t->order_lock);
+    return rc;
+}
+void xq_tick(struct xq_table *t,long long now,xq_emit emit,void *arg) {
+    pthread_mutex_lock(&t->order_lock);
+    if (now>=t->tick) {
+        for (unsigned i=0;i<1024;i++) {
+            struct order *f=t->order+i;
+            if (!f->head && now-f->last>30000) f->next=0;
+            for (struct pending *p=f->head;p;p=p->next) if (now-p->at>=40) {
+                f->next=f->head->seq;
+                drain(t,f,emit,arg);
+                break;
+            }
+        }
+        t->tick=now+(t->buffered ? 5 : 1000);
+    }
+    pthread_mutex_unlock(&t->order_lock);
+}
+
+/* У срочной датаграммы до 1091 байта данных, ещё девять занимает
+ * номер группы, индекс, число оригиналов и XOR длин. */
+void xq_encode(struct xq_fec *f,const uint8_t *p,size_t n,uint32_t loss,xq_emit emit,void *arg) {
+    struct xq_group *g=&f->send;
+    if (n>1091 || (!loss && !f->index)) { emit(arg,p,n); return; }
+    if (!f->index) *g=(struct xq_group){.id=g->id+1,.count=loss>=50 ? 2 : loss>=20 ? 3 : 4};
+    uint8_t b[1100]={XQ_REPAIR};
+    put(b+1,g->id,4);
+    b[5]=(uint8_t)f->index;
+    b[6]=g->count;
+    put(b+7,n,2);
+    memcpy(b+9,p,n);
+    emit(arg,b,n+9);
+    for (size_t i=0;i<n;i++) g->data[i]^=p[i];
+    g->size^=(uint16_t)n;
+    if (n>f->longest) f->longest=(unsigned)n;
+    if (++f->index==g->count) {
+        b[5]=g->count;
+        put(b+7,g->size,2);
+        memcpy(b+9,g->data,f->longest);
+        emit(arg,b,9+f->longest);
+        f->index=f->longest=0;
+    }
+}
+static void account(struct xq_table *t,struct xq_group *g) {
+    if (!g->count) return;
+    pthread_mutex_lock(&t->lock);
+    t->before+=g->count-__builtin_popcount(g->original);
+    t->recovered+=__builtin_popcount(g->mask)-__builtin_popcount(g->original);
+    pthread_mutex_unlock(&t->lock);
+}
+void xq_reset(struct xq_table *t,struct xq_fec *f) {
+    for (int i=0;i<16;i++) account(t,&f->rx[i]);
+    memset(f,0,sizeof *f);
+}
+int xq_decode(struct xq_table *t,struct xq_fec *f,const uint8_t *p,size_t n,long long now,xq_emit emit,void *arg) {
+    if (n<10 || n>1100 || p[0]!=XQ_REPAIR) return -1;
+    uint32_t id=be32(p+1);
+    unsigned index=p[5],k=p[6],size=be16(p+7);
+    if (k<2 || k>4 || index>k || (index<k && (size!=n-9 || p[9]>>4!=4))) return -1;
+    struct xq_group *g=&f->rx[id%16];
+    if (!g->count || g->id!=id) {
+        if (g->count && (int32_t)(id-g->id)<0) return -1;
+        account(t,g);
+        *g=(struct xq_group){.id=id,.count=(uint8_t)k,.at=now};
+    }
+    if (g->count!=k) return -1;
+    if (index==k) {
+        if (g->parity) return -1;
+        g->parity=1;
+    } else {
+        g->original|=1u<<index;
+        if (g->mask&(1u<<index)) return -1;
+        g->mask|=1u<<index;
+    }
+    for (size_t i=9;i<n;i++) g->data[i-9]^=p[i];
+    g->size^=(uint16_t)size;
+    if (index!=k) emit(arg,p+9,n-9);
+    if (g->parity && (unsigned)__builtin_popcount(g->mask)==k-1 &&
+        g->size>=20 && g->size<=1091 && g->data[0]>>4==4 && be16(g->data+2)==g->size && now-g->at<=40) {
+        g->mask=(1u<<k)-1;
+        emit(arg,g->data,g->size);
+    }
+    return 0;
+}

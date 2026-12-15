@@ -166,9 +166,7 @@ cc_defaults {
         "src/proto/vless",
         "src/proto/xsteer",
         "src/proto/tgws",
-        // QUIC (step 7 of 1.10) lives in libsteer on the router only. TODO(step 6): a
-        // libsteer_ngtcp2 module from a fork external/der-ngtcp2 (upstream + build/ngtcp2/patches,
-        // build/ngtcp2/config.h) once the phone gets a QUIC consumer; nothing here uses it yet.
+        // Клиент xsteer использует внешний TLS из qcssl.c. Сборка без ngtcp2.
         "src/proto/quic",
         "src/modules",
         "src/client",
@@ -178,7 +176,7 @@ cc_defaults {
         "-DSTEER_DEFAULT_PLATFORM=android",
         // Keep in step with VERSION (build.sh and the Makefile read it from
         // there; Soong cannot read a file into a define).
-        "-DSTEER_VERSION=\"2.1.0\"",
+        "-DSTEER_VERSION=\"2.6.0\"",
     ],
     // No binary with steer's name should linger in a symbol table either.
     strip: {
@@ -243,6 +241,14 @@ cc_binary {
         "src/proto/tls/chello.c",
         "src/proto/xsteer/xshake.c",
         "src/proto/xsteer/xsconn.c",
+        "src/proto/xsteer/xscert.c",
+        "src/proto/xsteer/xsprovider.c",
+        "src/proto/xsteer/xschannel.c",
+        "src/proto/xsteer/xsmesh.c",
+        "src/proto/xsteer/xspath.c",
+        "src/proto/xsteer/xsservice.c",
+        "src/proto/xsteer/xsquic.c",
+        "src/proto/quic/qcssl.c",
         "src/proto/xsteer/xsstream.c",
         "src/proto/xsteer/xsepoch.c",
         "src/proto/tls/tls13.c",
@@ -250,6 +256,7 @@ cc_binary {
         "src/proto/tls/reality.c",
         "src/tunnel/tun.c",
         "src/proto/tls/h2.c",
+        "src/proto/xsteer/xsinvite.c",
         "src/proto/xsteer/xsadmin.c",
         // CRYPTO_SRC in build/sources.mk: the primitives layer, the only file that includes
         // wolfSSL headers (they come with libsteer_wolfssl below, with -DWOLFSSL_USER_SETTINGS).
@@ -286,6 +293,8 @@ cc_binary {
         "src/proto/transport/trvenc.c",
         "src/proto/tls/roots.c",
         "src/proto/xsteer/xsclient.c",
+        "src/proto/xsteer/xsqos.c",
+        "src/proto/xsteer/xsbootstrap.c",
         "src/proto/vless/subfetch.c",
         "src/proto/tgws/tgws.c",
         "src/proto/tgws/tghook.c",
@@ -314,6 +323,7 @@ cc_binary {
         // nothing to them. The former -Wno-comment is gone: the comment in certverify.c that
         // tripped -Wcomment ("*val/*val_n") was reworded when the file moved to the layer.
         "-DWOLFSSL_USER_SETTINGS",
+        "-DSTEER_XS_TCP_ONLY",
     ],
     static_libs: ["libsteer_wolfssl"],
 }

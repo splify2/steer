@@ -1,6 +1,9 @@
 /* xsteer: хаб полной звезды. Живёт на VPS, спека ему не нужна.
  *
- * ЧТО ОН ДЕЛАЕТ. Слушает один порт поддельного TCP, держит по сессии на пир и разводит
+ * Для провайдера есть отдельный вход v2_hub со статическими пирами
+ * и TCP в режиме legacy. Серверного QUIC, HTTPS и базы xnode здесь нет.
+ *
+ * ВЕРСИЯ 1. Слушает один порт поддельного TCP, держит по сессии на пир и разводит
  * трафик между ними по AllowedIPs. Пир видит пир ЧЕРЕЗ хаб: пакет расшифровывается,
  * проверяется на право отправлять с этого адреса, и, если адресат — другая пир,
  * зашифровывается для неё В ТОЙ ЖЕ СТРОКЕ БУФЕРА и уходит. Ни ip_forward, ни NAT, ни поиска
@@ -56,6 +59,9 @@
 #include "xsconf.h"
 #include "xslink.h"
 #include "xshake.h"
+#include "xschannel.h"
+#include "xsservice.h"
+#include "xsmesh.h"
 #include "xsroute.h"
 #include "tun.h"
 #include "reality.h"
@@ -1267,7 +1273,7 @@ static void hs_confirm(struct worker *w, struct sess *s, const struct obfs_seg *
      * что пир в неё больше не отправляет. */
     XSH_STORE(s->last_auth, xsh_ms_of(now));
     pthread_mutex_lock(&g_ctl);
-    g_last_stamp[s->peer] = peer_stamp;
+    if (peer_stamp > g_last_stamp[s->peer]) g_last_stamp[s->peer] = peer_stamp;
     g_peer_sess[s->peer][conn_id] = (int16_t)(s - g_sess);
     /* Пир поднялся заново: остальные его соединения могут вести в точку, которой больше нет, — и
      * трафик в них уезжает в никуда. Проверяем это пробой, а не догадкой. */
@@ -1911,6 +1917,248 @@ static void *worker_loop(void *arg) {
     return NULL;
 }
 
+/* Поток провайдера. Дорогой обмен ключами вынесен из цикла TUN, а
+ * установленными сессиями владеет только этот цикл. */
+#define V2_SLOTS (XS_PEERS_MAX * XS_CONNS_MAX)
+struct v2_peer {
+    struct xp_meter meter;
+    struct xp_report remote;
+    struct xs_session s;
+    long long seen;
+};
+struct v2_table {
+    struct v2_peer *slot[V2_SLOTS];
+    struct tun_dev *tun;
+    struct xs_route_cache cache;
+    struct v2_peer *from;
+};
+static int v2_ready[2];
+static _Atomic int v2_pending;
+
+static void v2_close(struct v2_peer *p) {
+    close(p->s.stream.fd);
+    xs_session_stop(&p->s);
+    free(p);
+}
+
+static void *v2_accept(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct v2_peer *p = calloc(1, sizeof(*p));
+    uint16_t mask = XS_TUN | XS_LINK;
+    if (*g_conf.service_dir) mask |= XS_DOWN;
+    if (g_conf.resolver_port || *g_conf.service_dir) mask |= XS_DNS;
+    uint64_t until=0;
+    static _Atomic int active;
+    if (!p) { close(fd); goto done; }
+    for (;;) {
+        if (xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
+            close(fd);
+            free(p);
+            break;
+        }
+        if (until && until<p->s.channel.until) p->s.channel.until=until;
+        if (p->s.channel.mask == XS_TUN) {
+            /* Не вытесняем прежний путь, пока клиент не начал передачу на новом. */
+            const uint8_t *head;
+            if ((p->s.channel.mode==XS_PATH && xs_stream_wait(&p->s.stream,5,&head)) ||
+                send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
+            break;
+        }
+        int inner=0;
+        if (++active<=8) {
+            if (p->s.channel.mode>=XS_MESH && (!until || p->s.channel.mode==XS_TEST_PATH))
+                inner=xp_serve(&p->s,&g_conf,&g_sec,until!=0);
+            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,&g_conf);
+            else if (!until) xs_service_serve(&p->s,&g_conf);
+        }
+        active--;
+        if (inner!=1 || until) { v2_close(p); break; }
+        until=p->s.channel.until;
+        xs_session_stop(&p->s);
+        mask=XS_TUN|XS_LINK;
+    }
+done:
+    v2_pending--;
+    return NULL;
+}
+
+static void v2_frame(void *ctx, const uint8_t *frame, size_t n) {
+    struct v2_table *t = ctx;
+    struct xs_session *src = t->from ? &t->from->s : NULL;
+    if (src && n && frame[0] == XS_CTL_PROBE) {
+        int size = xs_probe_size(frame, n);
+        uint8_t b[8];
+        if (size > 0) {
+            size_t k = xs_pack_build(b, sizeof(b), size);
+            if (k) xs_session_send(src, 1, 0, b, k);
+        }
+        return;
+    }
+    if (xs_frame_kind(frame, n) != XS_IPV4 || n > XS_MTU_DEF ||
+        (frame[0] & 15) < 5 || 4u * (frame[0] & 15) > n ||
+        ((size_t)frame[2] << 8 | frame[3]) != n) return;
+    uint32_t sip, dip;
+    memcpy(&sip, frame + 12, 4);
+    memcpy(&dip, frame + 16, 4);
+    if (src && !xs_src_ok(&g_conf.peer[src->peer], ntohl(sip))) return;
+    int to = xs_route(&g_router, ntohl(dip), &t->cache);
+    if (to < 0 || (src && to == src->peer)) {
+        if (src) tun_write_ctl(t->tun, frame, n);
+        return;
+    }
+    unsigned first = xs_flow_hash(frame, n) % XS_CONNS_MAX;
+    for (unsigned j = 0; j < XS_CONNS_MAX; j++) {
+        struct v2_peer *peer = t->slot[to * XS_CONNS_MAX + (first+j) % XS_CONNS_MAX];
+        if (!peer) continue;
+        uint8_t packet[XS_MTU_DEF];
+        memcpy(packet, frame, n);
+        if (src && xs_ttl_dec(packet, n)) return;
+        xs_mss_clamp(packet, n, src ? hub_min_mtu(src->mtu, peer->s.mtu) : peer->s.mtu);
+        if (!xs_stream_busy(&peer->s.stream) && xs_session_send(&peer->s, 1, 0, packet, n))
+            peer->s.stream.dead = 1;
+        return;
+    }
+}
+
+static int v2_read(struct v2_table *t, struct v2_peer *p) {
+    if (xs_stream_flush(&p->s.stream) < 0) return -1;
+    t->from = p;
+    for (int j = 0; j < 64; j++) {
+        uint8_t op, *body;
+        uint32_t id;
+        size_t n;
+        int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
+        if (rc <= 0) return rc;
+        if (op==XP_REPORT && id && p->s.channel.mode==XS_PATH) {
+            if (xp_decode(&p->remote,body,n) || p->remote.received>p->s.stream.tx_off) return -1;
+            xp_reply(&p->s,&g_conf,&p->meter,&p->remote,id);
+            p->seen=xs_now_ms();
+            continue;
+        }
+        if (op != 1 || id) return -1;
+        p->seen = xs_now_ms();
+        if (n && body[0] == XS_CTL_BATCH) {
+            if (xs_batch_iter(body, n, v2_frame, t)) return -1;
+        } else v2_frame(t, body, n);
+    }
+    return 1;
+}
+
+static void v2_status(const struct v2_table *t) {
+    char path[560],tmp[576];
+    snprintf(path,sizeof(path),"%s/xlink.json",g_conf.service_dir);
+    snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+    int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return;
+    FILE *f=fdopen(fd,"w");
+    if (!f) {close(fd); return;}
+    fputc('{',f);
+    int comma=0;
+    for (int i=0;i<V2_SLOTS;i++) {
+        struct v2_peer *p=t->slot[i];
+        if (!p || !p->meter.at) continue;
+        char key[XS_KEY_B64+1];
+        xs_key_encode(p->s.key,key);
+        fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,p->s.conn_id);
+        xp_status(f,&p->remote,p->meter.local);
+        fputc('}',f);
+        comma=1;
+    }
+    xp_links(f,comma);
+    fputs("}\n",f);
+    int ok=!ferror(f);
+    if (!fclose(f) && ok) rename(tmp,path);
+}
+
+static int v2_hub(struct tun_dev *tun) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
+    if (l < 0) return 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_conf.listen_port) };
+    if (bind(l, (void *)&a, sizeof(a)) || listen(l, 128) ||
+        socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, v2_ready)) {
+        perror("xsteer 2");
+        close(l);
+        return 1;
+    }
+    struct v2_table t = { .tun = tun };
+    long long next_status=0;
+    if (*g_conf.service_dir && xs_path_allowed(&g_conf.trust)) {
+        static struct xp_dial d={.conf=&g_conf,.sec=&g_sec};
+        pthread_t th;
+        if (!xs_thread(&th, xp_mesh_loop,&d)) pthread_detach(th);
+    }
+    struct pollfd f[3 + V2_SLOTS] = {
+        { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
+        { .fd = tun->fd, .events = POLLIN }
+    };
+    int again = 0;
+    for (;;) {
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct xs_stream *st = t.slot[i] ? &t.slot[i]->s.stream : NULL;
+            f[i+3].fd = st ? st->fd : -1;
+            f[i+3].events = (short)(POLLIN | (st && xs_stream_busy(st) ? POLLOUT : 0));
+        }
+        if (*g_conf.service_dir && xs_now_ms()>=next_status) {
+            next_status=xs_now_ms()+5000;
+            v2_status(&t);
+        }
+        int drain = again;
+        if (poll(f, 3 + V2_SLOTS, drain ? 0 : 1000) < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        again = 0;
+        if (f[0].revents & POLLIN) {
+            int fd = accept(l, NULL, NULL);
+            if (fd >= 0) {
+                pthread_t th;
+                v2_pending++;
+                if (v2_pending > 32 || xs_thread(&th, v2_accept, (void *)(intptr_t)fd)) {
+                    v2_pending--;
+                    close(fd);
+                } else pthread_detach(th);
+            }
+        }
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct v2_peer *p = t.slot[i];
+            if (!p) continue;
+            int rc = (drain || f[i+3].revents) ? v2_read(&t, p) : 0;
+            if (rc < 0 || xs_now_ms() - p->seen >= 180000 ||
+                (uint64_t)time(NULL) >= p->s.channel.until) {
+                v2_close(p);
+                t.slot[i] = NULL;
+            } else if (rc) again = 1;
+        }
+        if (f[1].revents & POLLIN) {
+            struct v2_peer *p;
+            if (recv(v2_ready[0], &p, sizeof(p), 0) == sizeof(p)) {
+                int peer = p->s.peer;
+                if (peer < 0 || p->s.conn_id >= XS_CONNS_MAX || p->s.stamp < g_last_stamp[peer]) {
+                    v2_close(p);
+                } else {
+                    int i = peer * XS_CONNS_MAX + p->s.conn_id;
+                    g_last_stamp[peer] = p->s.stamp;
+                    if (t.slot[i]) v2_close(t.slot[i]);
+                    t.slot[i] = p;
+                    p->seen = xs_now_ms();
+                    again = 1;
+                }
+            }
+        }
+        if (drain || (f[2].revents & POLLIN)) {
+            t.from = NULL;
+            for (int j = 0; j < 64; j++) {
+                uint8_t packet[XS_MTU_DEF];
+                ssize_t n = tun_read_packet(tun, packet, sizeof(packet));
+                if (n <= 0) break;
+                v2_frame(&t, packet, (size_t)n);
+                if (j == 63) again = 1;
+            }
+        }
+    }
+}
+
 int cmd_xsteer_hub(const char *conf_path) {
     char dflt[512];
     const char *path = conf_path ? conf_path : plat_etc_path(dflt, sizeof dflt, "xsteer/hub.conf");
@@ -1972,6 +2220,21 @@ int cmd_xsteer_hub(const char *conf_path) {
      * кругу, просто будут делить её с соседом. */
     struct tun_dev tq[XSH_WORKERS_MAX];
     const char *dev = g_dev;
+    if (g_conf.trust.enabled) {
+        uint8_t pub[32];
+        struct xs_cert me;
+        const struct xs_trust *t = &g_conf.trust;
+        if (xc_x25519_public(g_sec.priv, pub) ||
+            xs_cert_verify(t, t->chain, t->chain_n, pub, 1, 0, (uint64_t)time(NULL), &me)) {
+            fprintf(stderr, LOG_W "нужен действующий сертификат хаба\n");
+            return 2;
+        }
+        if (!strcmp(g_conf.transport, "quic")) {
+            fprintf(stderr, LOG_W "серверная сборка поддерживает xsteer 2 по TCP\n");
+            return 2;
+        }
+        n = 1;
+    }
     int nq = tun_open(tq, n, dev);
     if (nq < 0) {
         fprintf(stderr, LOG_W "нет /dev/net/tun (на LXC и OpenVZ его часто нет вовсе) — "
@@ -1998,6 +2261,7 @@ int cmd_xsteer_hub(const char *conf_path) {
     }
 
 
+    if (g_conf.trust.enabled) return v2_hub(tq);
     int per = hub_sess_table(n, g_conf.peer_n);
     if (per < 0) {
         fprintf(stderr, LOG_W "нет памяти под таблицу сессий (%zu пиров, %d воркеров)\n",
@@ -2068,7 +2332,7 @@ int cmd_xsteer_hub(const char *conf_path) {
      * появления потоков вовсе, и отладка одного потока остаётся возможной. */
     pthread_t th[XSH_WORKERS_MAX];
     for (int i = 1; i < n; i++)
-        if (pthread_create(&th[i], NULL, worker_loop, &g_w[i]) != 0) {
+        if (xs_thread(&th[i], worker_loop, &g_w[i]) != 0) {
             fprintf(stderr, LOG_W "поток %d не создался: работаем меньшим числом\n", i);
             g_w[i].rx = -1;
         }

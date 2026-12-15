@@ -95,6 +95,26 @@ static int keys_up(struct tls13_keys *k) {
 }
 
 int main(void) {
+    /* Обратные пакеты видны всем воркерам, а выбор выполняет читатель TUN. */
+    struct xq_table *table=xq_create();
+    if (!table) return 1;
+    uint8_t a[28] = { [0]=0x45, [9]=17, [12]=1, [16]=2, [21]=3, [23]=4 };
+    uint8_t b[28] = { [0]=0x45, [9]=17, [12]=2, [16]=1, [21]=4, [23]=3 };
+    for (int i=0; i<10; i++) {
+        xq_observe(table,NULL,a,sizeof a,1000+i*20);
+        xq_observe(table,NULL,b,sizeof b,1010+i*20);
+    }
+    check("класс срочного потока", 1, xq_observe(table,NULL,a,sizeof a,1200));
+    check("после паузы поток обычный", 0, xq_observe(table,NULL,a,sizeof a,3000));
+    xq_destroy(table);
+    struct plateau test = {0};
+    for (int ms=1000; ms<=31000; ms+=2000)
+        if (scale_sample(&test,ms,1000,0)!=1) return 1;
+    if (scale_sample(&test,33000,1001,0)!=4) return 1;
+    for (int ms=35000; ms<=39000; ms+=2000)
+        if (scale_sample(&test,ms,0,0)!=4) return 1;
+    if (scale_sample(&test,41000,0,0)!=1) return 1;
+
     /* I-278: пробой, не подтвердивший ничего выше низа. Устройство опускается на низ, и этот
      * размер обязаны назвать хабу ВСЕ соединения, а не только нулевое, — прочие называют
      * g_mtu_pub и только когда он сменился. Прежде ветка низа его не трогала, и сессии

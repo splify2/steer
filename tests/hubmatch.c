@@ -238,6 +238,7 @@ static int syn_mss(const uint8_t *ip) {
     return (tcp[22] << 8) | tcp[23];
 }
 
+#ifndef XS_INTEROP
 int main(void) {
     /* Таблица сессий выделяется под конфигурацию (hub_sess_table), как в cmd_xsteer_hub:
      * стенду хватает её отрезка для одного воркера. */
@@ -254,6 +255,30 @@ int main(void) {
         free(g_tx_lock);
     }
     if (hub_sess_table(1, 1) < 2) { printf("нет таблицы сессий\n"); return 1; }
+    /* Два подтверждения одного пира могут завершиться в обратном порядке. */
+    {
+        static struct worker w;
+        struct sess *s = &g_sess[0];
+        s->peer = 0;
+        s->hs.peer.stamp = 41;
+        g_last_stamp[0] = 42;
+        for (int j = 0; j < XS_CONNS_MAX; j++) g_peer_sess[0][j] = -1;
+        struct tls13_keys tx = { .aead = TLS13_AEAD_AES128, .key_n = 16 };
+        s->rx = tx;
+        uint8_t proof[128];
+        size_t len;
+        if (tls13_keys_setup(&tx) || tls13_keys_setup(&s->rx) ||
+            xs_hs_client_confirm(&s->hs, &tx, proof, sizeof(proof), &len)) return 2;
+        struct obfs_seg seg = { .payload = proof, .plen = len };
+        hs_confirm(&w, s, &seg, 1050);
+        check("позднее подтверждение не уменьшает порог повторов", 42, (long)g_last_stamp[0]);
+        tls13_keys_free(&tx);
+        tls13_keys_free(&s->rx);
+        memset(s, 0, sizeof(*s));
+        s->conn.fd = -1;
+        g_peer_sess[0][0] = -1;
+        g_last_stamp[0] = 0;
+    }
     printf("\n== хаб: арифметика записи ==\n");
 
     /* ПРАВИЛО НАБОРА, дословно как в worker_loop: перед чтением очередного кадра цикл требует
@@ -1356,3 +1381,27 @@ int main(void) {
     printf(fails ? "\nПРОВАЛОВ: %d\n" : "\nвсе проверки прошли\n", fails);
     return fails ? 1 : 0;
 }
+
+#else
+
+
+int xs_interop_route(struct xs_session *s, const struct xs_conf *c,
+                     const uint8_t *batch, size_t n, const uint8_t *want, size_t size) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) return -1;
+    g_conf = *c;
+    xs_router_build(&g_router, g_conf.peer, g_conf.peer_n);
+    struct tun_dev tun = { .fd = pair[0] };
+    struct v2_peer from = {0};
+    from.s.peer = s->peer;
+    struct v2_table table = { .tun = &tun, .from = &from };
+    uint8_t got[XS_MTU_DEF];
+    int ok = !xs_batch_iter(batch, n, v2_frame, &table) &&
+             recv(pair[1], got, sizeof(got), 0) == (ssize_t)size && !memcmp(got, want, size) &&
+             recv(pair[1], got, sizeof(got), 0) < 0 && errno == EAGAIN;
+    close(pair[0]);
+    close(pair[1]);
+    return ok ? 0 : -1;
+}
+
+#endif
