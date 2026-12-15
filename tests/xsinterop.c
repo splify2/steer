@@ -229,9 +229,9 @@ int main(int argc, char **argv) {
         struct xp_report report={.cap.cpu=90000,.rate=8000,.kind=XP_SHELF,.confidence=95};
         if (!hub) {
             xp_encode(bytes,&report);
-            uint8_t message[XP_SIZE+4]={0};
+            uint8_t message[XP_SIZE+8+4]={[XP_SIZE+7]=7};
             memcpy(message,bytes,XP_SIZE);
-            REQUIRE(!xs_session_send(&s,XP_REPORT,1,message,XP_SIZE+(s.channel.receive?4:0)));
+            REQUIRE(!xs_session_send(&s,XP_REPORT,1,message,XP_SIZE+8+(s.channel.receive?4:0)));
         }
         for (;;) {
             int rc=xs_session_recv(&s,&what,&channel,&body,&len);
@@ -240,7 +240,8 @@ int main(int argc, char **argv) {
             struct pollfd f={.fd=fd,.events=POLLIN};
             REQUIRE(poll(&f,1,5000)>0);
         }
-        REQUIRE(channel==1 && what==(hub ? XP_REPORT : XP_REPLY) && len>=XP_SIZE && !xp_decode(&report,body,XP_SIZE));
+        REQUIRE(channel==1 && what==(hub ? XP_REPORT : XP_REPLY) && len>=XP_SIZE);
+        REQUIRE(hub ? !xp_decode_report(&report,body,len) : !xp_decode(&report,body,XP_SIZE));
         if (hub) {
             struct xp_meter m={0};
             xp_reply(&s,&c,&m,&report,1);

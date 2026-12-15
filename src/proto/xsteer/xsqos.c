@@ -33,6 +33,7 @@ struct order {
 };
 struct packet {
     struct packet *next;
+    int reusable;
     uint64_t at;
     size_t n;
     uint8_t data[];
@@ -43,7 +44,8 @@ struct fifo {
 };
 struct lane {
     struct fifo fifo[3];
-    unsigned urgent,ordinary,total;
+    struct packet *spare;
+    unsigned urgent,ordinary,total,cached;
     int mode;
     uint64_t priority_until;
 };
@@ -185,13 +187,18 @@ unsigned xq_report(struct xq_table *t,uint8_t *out,long long now) {
 }
 
 /* Номера даёт хаб. После 40 мс не держим весь поток за потерянным пакетом. */
+static void advance_order(struct order *f) {
+    /* У старого отправителя после UINT32_MAX снова 1. Ноль обозначает
+     * свободную ячейку, по проводу в кадре 07 он не передаётся. */
+    if (!++f->next) f->next=1;
+}
 static void drain(struct xq_table *t,struct order *f,xq_emit emit,void *arg) {
     while (f->head && f->head->seq==f->next) {
         struct pending *p=f->head;
         f->head=p->next;
         f->count--;
         t->buffered--;
-        f->next++;
+        advance_order(f);
         emit(arg,p->data,p->n);
         free(p);
     }
@@ -213,7 +220,7 @@ int xq_order(struct xq_table *t,const uint8_t *p,size_t n,long long now,xq_emit 
     if (seq<f->next) goto done;
     if (seq==f->next) {
         emit(arg,p+9,n-9);
-        f->next++;
+        advance_order(f);
         drain(t,f,emit,arg);
     } else {
         if (f->count==256 || t->buffered==2048) goto done;
@@ -227,26 +234,41 @@ int xq_order(struct xq_table *t,const uint8_t *p,size_t n,long long now,xq_emit 
         *pos=q;
         f->count++;
         t->buffered++;
-        t->tick=0;
+        if (t->buffered==1 || t->tick>now+40) t->tick=now+40;
     }
     rc=0;
 done:
     pthread_mutex_unlock(&t->order_lock);
     return rc;
 }
+/* Единственный активный путь может спать до истечения окна. На нескольких
+ * путях пропуск может появиться в другом потоке во время poll. */
+int xq_wait(struct xq_table *t,long long now,int cap) {
+    pthread_mutex_lock(&t->order_lock);
+    long long left=t->buffered ? t->tick-now : cap;
+    pthread_mutex_unlock(&t->order_lock);
+    return left<=0 ? 0 : left<cap ? (int)left : cap;
+}
+
 void xq_tick(struct xq_table *t,long long now,xq_emit emit,void *arg) {
     pthread_mutex_lock(&t->order_lock);
     if (now>=t->tick) {
+        t->tick=now+1000;
         for (unsigned i=0;i<1024;i++) {
             struct order *f=t->order+i;
             if (!f->head && now-f->last>30000) f->next=0;
-            for (struct pending *p=f->head;p;p=p->next) if (now-p->at>=40) {
+            /* Список упорядочен по номеру, время прихода может отличаться.
+             * Выпускаем всё до последнего просроченного и непрерывный хвост. */
+            uint32_t last=0;
+            for (struct pending *p=f->head;p;p=p->next)
+                if (now-p->at>=40) last=p->seq;
+            while (f->head && f->head->seq<=last) {
                 f->next=f->head->seq;
                 drain(t,f,emit,arg);
-                break;
             }
+            for (struct pending *p=f->head;p;p=p->next)
+                if (t->tick>p->at+40) t->tick=p->at+40;
         }
-        t->tick=now+(t->buffered ? 5 : 1000);
     }
     pthread_mutex_unlock(&t->order_lock);
 }
@@ -331,6 +353,11 @@ unsigned xq_lane(struct xq_table *t,unsigned id,int mode) {
             p=next;
         }
     }
+    while (l->spare) {
+        struct packet *v=l->spare;
+        l->spare=v->next;
+        free(v);
+    }
     *l=(struct lane){.mode=mode};
     pthread_mutex_unlock(&t->lock);
     return dropped;
@@ -340,7 +367,7 @@ unsigned xq_lane(struct xq_table *t,unsigned id,int mode) {
  * Номера для чередования пакетов bulk выдаёт только хаб. */
 int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,uint64_t us,int *wake) {
     static const unsigned limit[]={128,32,512};
-    if (n>2039 || (unsigned)kind>2) return -1;
+    if (!n || n>2039 || (unsigned)kind>2) return -1;
     unsigned ids[XS_CONNS_MAX], count=0;
     int rc=-1;
     pthread_mutex_lock(&t->lock);
@@ -363,9 +390,18 @@ int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,
     struct lane *l=t->lane+id;
     struct fifo *f=l->fifo+kind;
     if (f->n>=limit[kind]) goto done;
-    struct packet *v=malloc(sizeof *v+n);
-    if (!v) goto done;
-    *v=(struct packet){.at=us,.n=n};
+    /* До одного чтения TUN на путь. Все повторно используемые буферы
+     * вмещают максимальный пакет, остальная очередь выделяется по размеру. */
+    struct packet *v=l->spare;
+    int reusable=v || l->total<32;
+    if (v) {
+        l->spare=v->next;
+        l->cached--;
+    } else {
+        v=malloc(sizeof *v+(l->total<32 ? 2039 : n));
+        if (!v) goto done;
+    }
+    *v=(struct packet){.at=us,.n=n,.reusable=reusable};
     memcpy(v->data,p,n);
     if (f->last) f->last->next=v;
     else f->first=v;
@@ -412,11 +448,19 @@ static int pop(struct xq_table *t,unsigned id,uint8_t *p,size_t cap,int *kind,ui
         l->urgent=0;
         l->ordinary=k==XQ_BULK ? 0 : l->ordinary+1;
     }
-    pthread_mutex_unlock(&t->lock);
     *kind=k;
     int n=drop ? -1 : (int)v->n;
-    if (!drop) memcpy(p,v->data,v->n);
-    free(v);
+    if (v->reusable && l->cached<32) {
+        if (!drop) memcpy(p,v->data,v->n);
+        v->next=l->spare;
+        l->spare=v;
+        l->cached++;
+        pthread_mutex_unlock(&t->lock);
+    } else {
+        pthread_mutex_unlock(&t->lock);
+        if (!drop) memcpy(p,v->data,v->n);
+        free(v);
+    }
     return n;
 }
 

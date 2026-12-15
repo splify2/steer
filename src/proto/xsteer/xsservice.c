@@ -851,8 +851,10 @@ static int issuer_ok(const struct xs_trust *t, const uint8_t *p, size_t n,
         memcmp(p,"XSC3",4) || p[4]!=role || (role==5 ? update_len(p+6)!=31 : !(p[7]&XS_LINK)) ||
         strlen(zone)-4!=p[5] || memcmp(zone,p+64,p[5]) ||
         update_time(p+8)>now || now>=update_time(p+16)) return 0;
-    for (size_t i=0;i<t->revoked_n;i++)
-        if (!memcmp(t->revoked[i],p+32,32) || !memcmp(t->revoked[i],t->root,32)) return 0;
+    if (!memcmp(p+32,(uint8_t[32]){0},32) || xs_revoked(t,p+32,now) || xs_revoked(t,t->root,now)) return 0;
+    /* У уже закреплённого ключа Cross служит только префиксом.
+     * При смене корня подпись прежнего ключа обязательна. */
+    if (role==5 && !memcmp(t->root,p+32,32)) return 1;
     return !sc_ed25519_verify(t->root,p,n-64,p+n-64);
 }
 
@@ -910,10 +912,9 @@ static int apply_update(struct xs_conf *c, const struct xs_secrets *sec,
     int changed=0;
     if (len[0]) {
         const uint8_t *proof=field[0];
-        if (len[0]<128 || len[0]>375) return -1;
+        if (len[0]>375 || !issuer_ok(t,proof,len[0],5,now) ||
+            update_time(proof+16)-update_time(proof+8)>604800) return -1;
         if (memcmp(proof+32,t->root,32)) {
-            if (!issuer_ok(t,proof,len[0],5,now) ||
-                update_time(proof+16)-update_time(proof+8)>604800) return -1;
             memcpy(t->previous,t->root,32);
             t->previous_until=update_time(proof+16);
             memcpy(t->root,proof+32,32);
@@ -922,8 +923,11 @@ static int apply_update(struct xs_conf *c, const struct xs_secrets *sec,
     }
     uint8_t pub[32];
     struct xs_cert me;
+    /* После перезапуска в файле останется только новый корень. */
+    struct xs_trust pinned=*t;
+    pinned.previous_until=0;
     if (len[1]>sizeof t->chain || xc_x25519_public(sec->priv,pub) ||
-        xs_cert_verify(t,field[1],len[1],pub,0,XS_TUN,now,&me) ||
+        xs_cert_verify(&pinned,field[1],len[1],pub,0,XS_TUN,now,&me) ||
         me.role!=old_role || me.rights!=rights || (!changed && me.end<old_end) ||
         len[2]>sizeof c->nodes || len[2]<58 || field[2][3]<'4' ||
         memcmp(c->nodes+20,field[2]+20,37) ||

@@ -31,7 +31,7 @@
 #define XS_SID_PLAIN    16          /* открытая часть аутентификатора */
 #define XS_FIN_PLAIN    37          /* транскрипт(32) + версия(1) + запас(4) */
 #define XS_FIN_BODY     (XS_FIN_PLAIN + XS_TAG)          /* 53 */
-#define XS_FIN_REC      (XS_REC_HDR + XS_FIN_BODY)       /* 58 — как у настоящего Finished */
+_Static_assert(XS_FIN_REC == XS_REC_HDR + XS_FIN_BODY, "Finished size");
 /* Ответ хаба целиком обязан влезть в ОДИН сегмент: транспорт датаграммный, и разрезать
  * поток рукопожатия значило бы завести пересборку там, где её больше нигде нет. Отсюда и
  * скромный размер фальшивого «сертификата». */

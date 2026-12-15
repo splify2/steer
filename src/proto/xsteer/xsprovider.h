@@ -19,6 +19,8 @@ struct xs_channel {
     uint64_t until;
     struct xs_cert peer;
 };
+/* Клиент вызывает сразу после xs_hs_client_finish, до отправки Finished.
+ * Сервер уже проверил Finished в xs_hs_server_confirm. */
 int xs_upgrade(struct xs_stream *st, struct xs_hs *hs, const struct xs_trust *t,
                struct xs_channel *ch, struct tls13_keys *tx, struct tls13_keys *rx);
 void xs_frame_put(uint8_t *p, uint8_t service, uint8_t op, uint32_t id);

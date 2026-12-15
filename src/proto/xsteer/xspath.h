@@ -52,6 +52,11 @@ uint32_t xp_cpu(enum tls13_aead cipher);
 uint32_t xp_available(struct xp_cap c);
 void xp_encode(uint8_t *b, const struct xp_report *r);
 int xp_decode(struct xp_report *r, const uint8_t *b, size_t n);
+/* Только отчёт 7 может содержать подтверждение XSN5 без Receive и классов.
+ * Статический хаб C не использует serial при выдаче каталога. */
+static inline int xp_decode_report(struct xp_report *r,const uint8_t *b,size_t n) {
+    return n==XP_SIZE || n==XP_SIZE+8 ? xp_decode(r,b,XP_SIZE) : -1;
+}
 void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote);
 void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t ack,
                 uint64_t received, struct xp_stats stats);

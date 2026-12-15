@@ -13,6 +13,7 @@
  * подключает исходник напрямую и входит в обычный make test — как xswirematch.
  */
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -159,6 +160,34 @@ int main(void) {
     check("сырая отправка прошла", 0, xs_stream_write_raw(&st, buf, 100));
     check("смещение отправки выросло на длину рукопожатия", 101,
           (long)xs_stream_tx_next(&st));
+
+    st.tx_off=UINT64_MAX-2;
+    check("исчерпан счётчик", -1, xs_stream_write_raw(&st,buf,3));
+    check("после ошибки писать нельзя", -1, xs_stream_send(&st,buf,1));
+    close(fd[0]); close(fd[1]);
+    pair_up(fd,1024);
+    xs_stream_init(&st,fd[0]);
+    memset(buf,0x71,sizeof buf);
+    pid_t pid=fork();
+    if (pid<0) return 2;
+    if (!pid) {
+        close(fd[0]);
+        usleep(30000);
+        size_t got=0;
+        while (got<sizeof buf) {
+            struct pollfd f={.fd=fd[1],.events=POLLIN};
+            if (poll(&f,1,1000)<=0) _exit(1);
+            ssize_t k=read(fd[1],buf+got,sizeof buf-got);
+            if (k<=0) _exit(1);
+            got+=(size_t)k;
+        }
+        for (size_t j=0;j<got;j++) if (buf[j]!=0x71) _exit(1);
+        _exit(0);
+    }
+    check("рукопожатие ждёт освобождения очереди",0,xs_stream_write_raw(&st,buf,sizeof buf));
+    check("после нескольких send смещение учтено один раз",1+sizeof buf,(long)st.tx_off);
+    int status;
+    ok("полный ответ после EAGAIN",waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
 
     /* ---- отправка записи: смещение и байты на проводе --------------------------- */
     close(fd[0]); close(fd[1]);

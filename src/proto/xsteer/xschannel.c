@@ -45,9 +45,7 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
             memcpy(buf + got, r, n);
             got += n;
         }
-        if (xs_hs_client_finish(hs, buf, got, &s->tx, &s->rx, &used) || used != got ||
-            xs_hs_client_confirm(hs, &s->tx, buf, sizeof(buf), &n) ||
-            xs_stream_write_raw(st, buf, n)) return -1;
+        if (xs_hs_client_finish(hs, buf, got, &s->tx, &s->rx, &used) || used != got) return -1;
     }
     if (!server && s->channel.mask==XS_TUN) {
         int agreed=s->conn_id & hs->peer.flags;
@@ -109,12 +107,15 @@ static uint8_t service_for(const struct xs_session *s, uint8_t op) {
 int xs_session_send(struct xs_session *s, uint8_t op, uint32_t id, const void *p, size_t n) {
     uint8_t r[XS_REC_HDR + XS_MAX_RECORD], *b = r + XS_REC_HDR;
     if ((uint64_t)time(NULL) >= s->channel.until || n > XS_MAX_PLAIN - XS_CHANNEL_HDR ||
-        xs_stream_busy(&s->stream)) return -1;
+        s->stream.dead || xs_stream_busy(&s->stream)) return -1;
     xs_frame_put(b, service_for(s, op), op, id);
     if (n) memcpy(b + XS_CHANNEL_HDR, p, n);
     n += XS_CHANNEL_HDR;
     if (xs_rec_build(r, n + XS_TAG) ||
-        xs_epoch_seal(&s->et, &s->tx, s->stream.tx_off, r, XS_REC_HDR, b, n, b + n)) return -1;
+        xs_epoch_seal(&s->et, &s->tx, s->stream.tx_off, r, XS_REC_HDR, b, n, b + n)) {
+        s->stream.dead=1;
+        return -1;
+    }
     return xs_stream_send(&s->stream, r, XS_REC_HDR + n + XS_TAG);
 }
 

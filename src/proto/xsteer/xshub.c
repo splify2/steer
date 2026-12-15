@@ -2030,7 +2030,7 @@ static int v2_read(struct v2_table *t, struct v2_peer *p) {
         int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
         if (rc <= 0) return rc;
         if (op==XP_REPORT && id && p->s.channel.mode==XS_PATH) {
-            if (xp_decode(&p->remote,body,n) || p->remote.received>p->s.stream.tx_off) return -1;
+            if (xp_decode_report(&p->remote,body,n) || p->remote.received>p->s.stream.tx_off) return -1;
             xp_reply(&p->s,&g_conf,&p->meter,&p->remote,id);
             p->seen=xs_now_ms();
             continue;

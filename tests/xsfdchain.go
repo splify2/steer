@@ -84,6 +84,7 @@ func (h *fdHub) serve(c *tls.Conn) {
 	if !ch.Receive || ch.Mode != noise.PathMode {
 		panic("нет согласования")
 	}
+	probes := 0
 	for {
 		b, hdr, off, err := st.ReadRecord()
 		if err != nil {
@@ -92,6 +93,14 @@ func (h *fdHub) serve(c *tls.Conn) {
 		plain, err := rx.Open(b, hdr, off)
 		check(err)
 		if plain[0] == 1 {
+			_, body, err := wire.ParseFrame(plain, 1)
+			check(err)
+			if wire.ProbeSize(body) > 0 {
+				probes++
+				if probes > 1 {
+					panic("лишняя проба на пути с подтверждёнными отчётами")
+				}
+			}
 			continue
 		}
 		f, p, err := wire.ParseFrame(plain, 2)

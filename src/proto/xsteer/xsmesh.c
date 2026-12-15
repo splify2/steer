@@ -443,7 +443,7 @@ int cmd_xsteer_probe(const char *file) {
     if (c.trust.enabled && xs_path_allowed(&c.trust) && inet_pton(AF_INET,a->endpoint,&p.addr)==1) {
         memcpy(p.key,a->pub,32);
         for (int i=1;i<=2;i++) {
-            if ((i==1 && !strcmp(c.transport,"quic")) || (i==2 && !strcmp(c.transport,"tcp"))) continue;
+            if ((c.node_modes && !(c.node_modes&i)) || (i==1 && !strcmp(c.transport,"quic")) || (i==2 && !strcmp(c.transport,"tcp"))) continue;
             p.transport=(uint8_t)i;
             struct xp_quality q;
             if (xp_probe(&d,&p,0,&r,&q)) continue;

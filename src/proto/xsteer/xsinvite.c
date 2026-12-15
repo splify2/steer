@@ -45,18 +45,18 @@ int xs_invite_open(const char *link, const char *pin, uint8_t *body, size_t *siz
     size_t n = strlen(p), used = 0;
     uint8_t raw[XS_PROFILE_PAD + 64];
     if (n != 299 && n != 598 && n != 2816 && n != 87467 && n != XS_INVITE_MAX - (sizeof(PREFIX)-1)) return -1;
+    int rc = -1;
     unsigned bits = 0, acc = 0;
     for (; *p; p++) {
         const char *v = strchr(alphabet, *p);
-        if (!v) return -1;
+        if (!v) goto done;
         acc = (acc << 6) | (unsigned)(v - alphabet);
         bits += 6;
         if (bits >= 8) raw[used++] = (uint8_t)(acc >> (bits -= 8));
     }
-    if (acc & ((1u << bits) - 1)) return -1;
+    if (acc & ((1u << bits) - 1)) goto done;
     struct sc_aead a = {0};
     n = used - 64;
-    int rc = -1;
     uint8_t *msg = raw + 48;
     if (derive(&a,raw,pin)) goto done;
     int bad = sc_aead_open(&a,raw+32,PREFIX,sizeof(PREFIX)-1,msg,n,msg+n);

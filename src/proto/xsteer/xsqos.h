@@ -30,6 +30,7 @@ void xq_destroy(struct xq_table *);
 int xq_observe(struct xq_table *,const struct xs_conf *,const uint8_t *,size_t,long long);
 unsigned xq_report(struct xq_table *,uint8_t *out,long long);
 int xq_order(struct xq_table *,const uint8_t *,size_t,long long,xq_emit,void *);
+int xq_wait(struct xq_table *,long long now,int cap);
 void xq_tick(struct xq_table *,long long,xq_emit,void *);
 void xq_encode(struct xq_fec *,const uint8_t *,size_t,uint32_t,xq_emit,void *);
 int xq_decode(struct xq_table *,struct xq_fec *,const uint8_t *,size_t,long long,xq_emit,void *);

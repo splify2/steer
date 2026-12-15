@@ -138,6 +138,7 @@ int xs_hs_client_finish(struct xs_hs *hs, const uint8_t *in, size_t n,
                         struct tls13_keys *tx, struct tls13_keys *rx, size_t *consumed);
 
 /* Собрать своё подтверждение («Finished»). Отправляется сразу за разбором ответа. */
+#define XS_FIN_REC 58
 int xs_hs_client_confirm(struct xs_hs *hs, struct tls13_keys *tx,
                          uint8_t *out, size_t cap, size_t *out_n);
 

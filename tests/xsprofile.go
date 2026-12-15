@@ -210,9 +210,29 @@ Transport = tcp
 			crl.Entries = append(crl.Entries, provider.Revocation{Key: id, Until: end})
 		}
 		crl.Entries = append(crl.Entries, provider.Revocation{Key: d.Nodes[1].Key, Until: end})
-		revoked, err := crl.Sign(isk, parent)
+		// Издатель списка отличается от издателя удостоверения. Так тест
+		// запрета проверяет именно XSR2, даже при годной цепочке клиента.
+		crlPub, crlKey, err := ed25519.GenerateKey(rand.Reader)
 		check(err)
-		update := xlink.EncodeUpdate(cross, append(parent, leaf...), directory, revoked)
+		crlCA, err := (provider.Cert{Role: provider.Intermediate, Name: "test", Key: [32]byte(crlPub), Rights: 31, Start: start, End: end + 1800}).Sign(nsk)
+		check(err)
+		revoked, err := crl.Sign(crlKey, crlCA)
+		check(err)
+		original, secret, err := conf.Parse([]byte(raw), conf.RoleSpoke)
+		check(err)
+		defer secret.Wipe()
+		u := conf.Credentials{Cross: cross, Chain: cert, Nodes: directory}
+		if _, e := original.WithCredentials(u, secret.Priv); e == nil {
+			panic("при переходе принят старый сертификат устройства")
+		}
+		check(os.WriteFile(file+".stale", xlink.EncodeUpdate(cross, cert, directory, revoked), 0600))
+		u.Chain = append(bytes.Clone(parent), leaf...)
+		rotated, err := original.WithCredentials(u, secret.Priv)
+		check(err)
+		rotated.Trust.PreviousUntil = 0
+		_, err = rotated.Trust.Local(secret.Priv, false, provider.Tun, uint64(time.Now().Unix()))
+		check(err)
+		update := xlink.EncodeUpdate(cross, u.Chain, directory, revoked)
 		check(os.WriteFile(file+".update", update, 0600))
 		var parts []byte
 		for i := 0; i*8000 < len(directory); i++ {
@@ -221,7 +241,7 @@ Transport = tcp
 			parts = append(parts, b...)
 		}
 		check(os.WriteFile(file+".parts", parts, 0600))
-		cmd := exec.Command(os.Args[2], file, file+".update", file+".parts")
+		cmd := exec.Command(os.Args[2], file, file+".update", file+".parts", file+".stale")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		check(cmd.Run())

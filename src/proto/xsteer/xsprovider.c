@@ -1,5 +1,5 @@
 /* Внутреннее рукопожатие xsteer 2. Счётчики временных ключей и ключей
- * данных разделены. На входе уже проверены оба подтверждения IK. */
+ * данных разделены. Клиент отправляет Finished IK и предложение одним вызовом. */
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,16 +41,17 @@ int xs_stream_wait(struct xs_stream *st, size_t n, const uint8_t **out) {
 #define MAX_MSG (OFFER + 4 + XS_CHAIN_MAX)
 struct exchange {
     uint8_t transcript[32 + 2 * MAX_MSG], dk[SC_MLKEM768_DK], ss[32], rnd[64];
-    uint8_t record[XS_REC_HDR + MAX_MSG + XS_TAG];
+    uint8_t record[XS_FIN_REC + XS_REC_HDR + MAX_MSG + XS_TAG];
 };
 
 static int put(struct xs_stream *st, struct tls13_keys *k, uint64_t seq,
-               uint8_t *r, const uint8_t *p, size_t n) {
+               uint8_t *buf, size_t prefix, const uint8_t *p, size_t n) {
+    uint8_t *r=buf+prefix;
     if (xs_rec_build(r, n + XS_TAG)) return -1;
     memcpy(r + XS_REC_HDR, p, n);
     if (tls13_aead_seal(k, seq, r, XS_REC_HDR, r + XS_REC_HDR, n, r + XS_REC_HDR + n))
         return -1;
-    return xs_stream_write_raw(st, r, XS_REC_HDR + n + XS_TAG);
+    return xs_stream_write_raw(st, buf, prefix + XS_REC_HDR + n + XS_TAG);
 }
 
 static int get(struct xs_stream *st, struct tls13_keys *k, uint64_t seq,
@@ -112,7 +113,9 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
             memcpy(a + an, t->chain, t->chain_n);
             an += t->chain_n;
         }
-        if (put(st, tx, 1, r, a, an)) return -1;
+        size_t fn;
+        if (xs_hs_client_confirm(hs,tx,r,XS_FIN_REC,&fn) ||
+            put(st, tx, 1, r, fn, a, an)) return -1;
     }
     uint8_t *b = a + an;
     if (server) {
@@ -124,7 +127,7 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
             return -1;
         memcpy(b + REPLY, t->chain, t->chain_n);
         bn += t->chain_n;
-        if (put(st, tx, 1, r, b, bn)) return -1;
+        if (put(st, tx, 1, r, 0, b, bn)) return -1;
     } else {
         if (get(st, rx, 1, r, b, MAX_MSG, &bn) || bn < REPLY || memcmp(a, b, 4) ||
             xs_cert_verify(t, b + REPLY, bn - REPLY, hs->rs, 1, need, now, &ch->peer) ||
@@ -134,9 +137,11 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
     if ((!server || cert) && ch->peer.end < ch->until) ch->until = ch->peer.end;
     if (sc_hash(SC_SHA256, x->transcript, 32 + an + bn, digest) ||
         xs_hs_hybrid(hs, x->ss, digest, tx, rx)) return -1;
-    if (!server && put(st, tx, 0, r, digest, 32)) return -1;
+    if (!server && put(st, tx, 0, r, 0, digest, 32)) return -1;
     if (get(st, rx, 0, r, proof, 32, &pn) || pn != 32 || memcmp(proof, digest, 32)) return -1;
-    return server ? put(st, tx, 0, r, digest, 32) : 0;
+    if ((uint64_t)time(NULL)>=ch->until) return -1;
+    if (server && put(st, tx, 0, r, 0, digest, 32)) return -1;
+    return (uint64_t)time(NULL)<ch->until ? 0 : -1;
 }
 
 int xs_upgrade(struct xs_stream *st, struct xs_hs *hs, const struct xs_trust *t,
