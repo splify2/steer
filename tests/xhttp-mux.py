@@ -34,10 +34,14 @@ def read(sock, count):
     return data
 
 
-def take(sock, kind, stream):
+def read_frame(sock):
     tag, flags, sid = struct.unpack("!IBI", read(sock, 9))
-    data = read(sock, tag >> 8)
-    assert (tag & 255, sid) == (kind, stream), (tag & 255, sid, kind, stream)
+    return tag & 255, sid, flags, read(sock, tag >> 8)
+
+
+def take(sock, kind, stream):
+    actual, sid, flags, data = read_frame(sock)
+    assert (actual, sid) == (kind, stream), (actual, sid, kind, stream)
     return flags, data
 
 
@@ -152,8 +156,10 @@ def distribution(**limits):
         request(b, 1)
         lab.cmd("w 0 7")
         lab.cmd("w 1 4")
-        assert take(a, 0, 1)[1] == b"a"*7
-        assert take(a, 0, 3)[1] == b"b"*4
+        # Команда w пишет в локальную пару сеанса. Если обе пары готовы
+        # в одном poll, xmux может отправить DATA потока 3 раньше потока 1.
+        uploads = sorted(read_frame(a) for _ in range(2))
+        assert uploads == [(0, 1, 0, b"a"*7), (0, 3, 0, b"b"*4)], uploads
         a.sendall(frame(1, 3, b"\x88", 4) + frame(1, 1, b"", 0)[:5])
         a.sendall(frame(1, 1, b"", 0)[5:] + frame(9, 1, b"\x88", 4) +
                   frame(0, 3, b"BBB") + frame(0, 1, b"AA") + frame(0, 3, b"B"))
