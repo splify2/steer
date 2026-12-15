@@ -541,6 +541,7 @@ l4:
          *
          * Опции разбираются только в SYN: дальше их не бывает, а множитель постоянен на
          * всё соединение. */
+        k->mss = 0;
         k->wscale = 0;
         k->ws_seen = 0;
         if ((k->tcp_flags & TCP_SYN) && doff > 20) {
@@ -552,10 +553,10 @@ l4:
                 if (o + 1 >= end) break;
                 unsigned char olen = p[o + 1];
                 if (olen < 2 || o + olen > end) break;
-                if (kind == 3 && olen == 3) {
+                if (kind == 2 && olen == 4) k->mss = (uint16_t)((p[o + 2] << 8) | p[o + 3]);
+                if (kind == 3 && olen == 3 && !k->ws_seen) {
                     k->wscale = p[o + 2] > 14 ? 14 : p[o + 2];
                     k->ws_seen = 1;
-                    break;
                 }
                 o += olen;
             }
@@ -730,6 +731,11 @@ static int tun_writev(const struct tun_dev *d, struct iovec *iov, int n) {
     g_wq.tail = p;
     g_wq.bytes += len;
     return 0;
+}
+
+void tun_write_ip(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+    struct iovec v = { (void *)(uintptr_t)pkt, n };
+    tun_writev(d, &v, 1);
 }
 
 void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) {

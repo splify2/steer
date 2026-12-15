@@ -86,6 +86,7 @@ build/spscmatch-tsan
 build/tunsteermatch
 build/.tsanprobe
 build/tunnelmatch
+build/hosttcpmatch
 build/tunfloodmatch
 build/hsdlmatch
 build/httpcspinmatch
