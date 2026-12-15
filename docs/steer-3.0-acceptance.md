@@ -132,6 +132,39 @@ XRAY=/путь/к/xray`. Эта цель использует статическ
 слишком большой, владение сокетом Xray, отмену при обрыве TCP и отказ без
 прямой передачи при недоступном сервере, запрете UDP и неверном адресе реле.
 
+### Известное ограничение Xray при ответе после FIN
+
+В Xray 26.11.9 в цепочке SOCKS5 → freedom целевой сервер получил
+байт и EOF, отправил ответ, а клиент прочитал `b''` вместо `b'y'`.
+Минимальное воспроизведение запускается из корня Steer, нужен только
+Python 3 и проверенный выше Xray в переменной `XRAY`. Помощники Python
+создают два сокета на loopback и временную конфигурацию Xray.
+Процесс Steer не запускается.
+
+```sh
+cd experimental/provider
+python3 -B - "$XRAY" <<'PY'
+import socket, sys
+import socks_provider_test as t
+
+with t.local_socket(socket.SOCK_STREAM, t.V4) as dst, t.xray(sys.argv[1]) as port, t.connect(port) as c:
+    dst.listen()
+    dst.settimeout(5)
+    t.login(c)
+    assert t.command(c, 1, t.address(*dst.getsockname()))[0] == 0
+    with dst.accept()[0] as s:
+        s.settimeout(5)
+        c.sendall(b'x')
+        c.shutdown(socket.SHUT_WR)
+        assert s.recv(1) == b'x' and s.recv(1) == b''
+        s.sendall(b'y')
+        print(c.recv(1))
+PY
+```
+
+Строгий сценарий `--after-fin` остаётся отдельной диагностикой.
+В Steer не добавлялись задержки или обходные пути.
+
 ## B3. Поколения, локальный API и восстановление
 
 `make -C experimental/provider recovery-test` прошёл в обычной сборке и
