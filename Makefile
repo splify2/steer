@@ -1614,3 +1614,12 @@ policy-test: $(BUILD)/policy-test
 prototype-test: $(BUILD)/steer-prototype
 	python3 experimental/provider/prototype_test.py $(BUILD)/steer-prototype
 .PHONY: prototype-test
+
+# §9 A1. Проверка двух репозиториев требует исходников SDK и jsonschema.
+PROVIDER_SDK ?= $(abspath ../plugin-sdk)
+.PHONY: sdk-spec-test
+sdk-spec-test:
+	@cd "$(PROVIDER_SDK)" && test -f cmd/s2p/spec_v3_draft_test.go && \
+	    go test -count=1 -v -run '^Test(SpecV3Draft|PluginLockDraft|Draft)' ./cmd/s2p && \
+	    sh tests/run.sh
+	PROVIDER_SDK="$(abspath $(PROVIDER_SDK))" $(MAKE) -C experimental/spec test-schema

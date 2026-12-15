@@ -2,6 +2,7 @@
 """Compare handwritten C validation with the SDK DNS and ingress schemas."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,13 +10,15 @@ import tempfile
 
 from jsonschema import Draft202012Validator
 
-schema = json.loads((Path(__file__).resolve().parents[3] / "plugin-sdk/schema/draft/spec-v3-dns-settings.schema.json").read_text())
+sdk = Path(os.environ.get("PROVIDER_SDK", Path(__file__).resolve().parents[3] / "plugin-sdk"))
+draft = sdk / "schema" / "draft"
+schema = json.loads((draft / "spec-v3-dns-settings.schema.json").read_text())
 settings_validator = Draft202012Validator(schema)
 options_validator = Draft202012Validator({"$ref": "#/$defs/resolve_rule_options", "$defs": schema["$defs"]})
 base = {"version": 3, "plugin_remotes": {}, "plugins": {}, "inbounds": {},
         "outbounds": {"direct": {"type": "direct"}}, "routing": {"default": "direct", "rules": []},
         "dns": {"servers": {"local": {"type": "local"}}, "default": "local", "rules": []}}
-minimum_schema = json.loads((Path(__file__).resolve().parents[3] / "plugin-sdk/schema/draft/spec-v3.schema.json").read_text())
+minimum_schema = json.loads((draft / "spec-v3.schema.json").read_text())
 minimum_validator = Draft202012Validator(minimum_schema)
 assert not minimum_validator.is_valid(base)  # full DNS stays outside minimum scope
 count = 0
