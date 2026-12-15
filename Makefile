@@ -1623,3 +1623,11 @@ sdk-spec-test:
 	    go test -count=1 -v -run '^Test(SpecV3Draft|PluginLockDraft|Draft)' ./cmd/s2p && \
 	    sh tests/run.sh
 	PROVIDER_SDK="$(abspath $(PROVIDER_SDK))" $(MAKE) -C experimental/spec test-schema
+
+# §9 A2. Сохраняет обе сборки и протоколы для сверки.
+.PHONY: release-baseline-test
+release-baseline-test:
+	@set -e; mkdir -p "$(BUILD)/baseline-27"; \
+	    run=$$(mktemp -d "$(BUILD)/baseline-27/check.XXXXXXXX"); \
+	    python3 tests/release-baseline.py "$$run/base"; \
+	    python3 tests/release-baseline.py "$$run/repeat" --reference "$$run/base"

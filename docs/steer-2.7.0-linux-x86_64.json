@@ -1,0 +1,397 @@
+{
+  "abi": {
+    "abi.lst": {
+      "sha256": "4b591982347dce9dc94eff9f245626093b215bf3c32b85f1fb9d0b9e2a965c93",
+      "size": 3625
+    },
+    "crypto.lst": {
+      "sha256": "9c8825c25988411b6ca22a126c136b7c765b5f9c7cf1e0165487c17617b056c6",
+      "size": 2791
+    },
+    "exports.lst": {
+      "sha256": "12ad89c4516161d557d5b6732e11f3c1cfff092e141f7bcc792d0bdce341635a",
+      "size": 3210
+    },
+    "libs2p-net.map": {
+      "sha256": "3b6a79cee97b70acb832634202762418528f8ca2b39af38974d6b971bf2e43fd",
+      "size": 4721
+    },
+    "libs2p-net.so.1.nm": {
+      "sha256": "e02ba759f747fa2659fb07718562c159eafd84e9eecd8be1f84e69b25286c363",
+      "size": 7528
+    },
+    "libsteer-ngtcp2.map": {
+      "sha256": "10f879ca73df5fa60a7d546dca46f454ca5788f2af93b82cd972be8ee298f605",
+      "size": 2357
+    },
+    "libsteer-ngtcp2.so.1.25.0-2.nm": {
+      "sha256": "76fc5f257411d7934bb695a164713e2608f843b4b0118e083dc7db3ae03fe7b2",
+      "size": 3025
+    },
+    "libsteer-wolfssl.map": {
+      "sha256": "25c9df32e3b31e2dfb889d54a1782345fc0eba2476b596687f55069f7e310325",
+      "size": 5780
+    },
+    "libsteer-wolfssl.so.5.9.4.nm": {
+      "sha256": "3578af7de2047448a24551c08555e1c72bb3d436239470839902b1f8802f5702",
+      "size": 6242
+    },
+    "libsteer.map": {
+      "sha256": "e73f05f737e0712db88e7b5cae9d10a25c037dac265ccb37cd871e6a42567ace",
+      "size": 5698
+    },
+    "libsteer.so.2.7.0.nm": {
+      "sha256": "add51145cfc9830b2bcc159f5ec5d457393cc6f990d869e9adb0611afb1c7617",
+      "size": 10154
+    }
+  },
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0\nCopyright (C) 2023 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
+  "commit": "c635ca338fc07961d298f702c57d61bad4a58e23",
+  "core": {
+    "abi": "1.0",
+    "api": "1.7",
+    "build": "базовая сборка",
+    "core": "2.7.0",
+    "crypto": "2.2",
+    "rev": "v2.7.0"
+  },
+  "cpu": "x86_64",
+  "files": {
+    "VERSION": {
+      "sha256": "362148d7721ad4a1bb64981ff8d604ef7f4d22267ea8845042f54f90940f24fd",
+      "size": 6
+    },
+    "core/steer": {
+      "sha256": "7656495c555459bd96ea0b871ece6679c194e09358aa412b62662236687b73e3",
+      "size": 40920,
+      "stripped": 35032
+    },
+    "core/steerd": {
+      "sha256": "cf545918a71e0ccf475125cae96793894fb07d8f80e12c84037184f349273e51",
+      "size": 1804296,
+      "stripped": 1690888
+    },
+    "shared/libs2p-net.so.1": {
+      "sha256": "8153741393432f2342c9e80c1252ba426154e1a36ce314bedaa92e117a8c3491",
+      "size": 472296
+    },
+    "shared/libsteer-ngtcp2.so.1.25.0-2": {
+      "sha256": "630bbd0b52f5148068acb1fa9c521f1948ddf1cbaddd2e05709cca40d42bf73f",
+      "size": 248432
+    },
+    "shared/libsteer-wolfssl.so.5.9.4": {
+      "sha256": "68b8a20212796ec540a602ed7addadf4d2bd192b4093ee2124545e613e60c9b7",
+      "size": 651032
+    },
+    "shared/libsteer.so.2.7.0": {
+      "sha256": "a6c8970a043a7b58b47d8b12cc72569094df554d511fd82aa45ea1ad06982c0f",
+      "size": 717856
+    },
+    "shared/plugins/hysteria2/bin/hysteria2": {
+      "sha256": "94d1525e8ce39807f7ff50a2a257d06d1daa0066a754dcb7ffb0671b68329201",
+      "size": 174568
+    },
+    "shared/plugins/hysteria2/i18n/en.json": {
+      "sha256": "d1586cce8fed4282440699d27856863c77e4a804903488fa060ff8a76d8f2459",
+      "size": 121
+    },
+    "shared/plugins/hysteria2/i18n/ru.json": {
+      "sha256": "0baffba7aa47df7a988409033593434282cce9f3e367d2334c89d138b78edc57",
+      "size": 145
+    },
+    "shared/plugins/hysteria2/kinds/hysteria2.schema.json": {
+      "sha256": "c487a1c25ad7b404cc7fd4aeb16722ac97d71a55322df961f5b6693a59fea705",
+      "size": 1815
+    },
+    "shared/plugins/hysteria2/plugin.json": {
+      "sha256": "19a0ad03c0bf9178ef728b4ca3be4add805b1fe3377bcd5261e931d86b769174",
+      "size": 3005
+    },
+    "shared/plugins/net1/i18n/en.json": {
+      "sha256": "f0f1e371079a3d310c1c1b6eeedfdb57c0fd341e0a541d31d5f1797d6407dcb1",
+      "size": 165
+    },
+    "shared/plugins/net1/i18n/ru.json": {
+      "sha256": "178a5e006ea52d60eb79d9a1c130b6f1bdadef5881718a788b735f124341f8db",
+      "size": 214
+    },
+    "shared/plugins/net1/plugin.json": {
+      "sha256": "8785c55220ea3704f3ca48e4971780edf8d192361458208ed619f999ae879941",
+      "size": 948
+    },
+    "shared/plugins/obfs/bin/obfs": {
+      "sha256": "6e1932a0d9e2ad069e8d9dea58ae8cc38abbc4765c02b6e1287156452dbc4a9c",
+      "size": 55616
+    },
+    "shared/plugins/obfs/i18n/en.json": {
+      "sha256": "a587140040b8ae26eb2939bc1c730e7ba308811aacab1d80638282f0c9ffe4d5",
+      "size": 117
+    },
+    "shared/plugins/obfs/i18n/ru.json": {
+      "sha256": "cb5bbbfd787cf3d0692c66deb03058b98208552733eea5649d22e11d5df91d94",
+      "size": 163
+    },
+    "shared/plugins/obfs/plugin.json": {
+      "sha256": "f29513bdd6bea309ffd8060875b019cd2a3aaf3ad8f35e410eed7497d80a988a",
+      "size": 1312
+    },
+    "shared/plugins/proxy/bin/proxy": {
+      "sha256": "5646dde66d504470eaea2a3ba0596e8d3edc16c159f81e58995fd4f2c47c4033",
+      "size": 100736
+    },
+    "shared/plugins/proxy/i18n/en.json": {
+      "sha256": "56f42bb1a3f0c75a556efd83b680a4b0da2770590c4c5504d602735fa2e8e6a8",
+      "size": 107
+    },
+    "shared/plugins/proxy/i18n/ru.json": {
+      "sha256": "c83bc1395e68bffecf3a552a5208c085995064ce860ea3bf2e351a6e09f5f4a1",
+      "size": 120
+    },
+    "shared/plugins/proxy/kinds/http.schema.json": {
+      "sha256": "7665d80f6938096a4ead8b386fab6f3bc45b2223c1d5926ee8e93b26bc4ec82e",
+      "size": 2232
+    },
+    "shared/plugins/proxy/kinds/shadowsocks.schema.json": {
+      "sha256": "af0de7de3eb057d0a3c642adf7c71e24bad673b87d0c1e06c70ad0c8a51d2426",
+      "size": 2183
+    },
+    "shared/plugins/proxy/kinds/socks.schema.json": {
+      "sha256": "af0de7de3eb057d0a3c642adf7c71e24bad673b87d0c1e06c70ad0c8a51d2426",
+      "size": 2183
+    },
+    "shared/plugins/proxy/kinds/trojan.schema.json": {
+      "sha256": "7665d80f6938096a4ead8b386fab6f3bc45b2223c1d5926ee8e93b26bc4ec82e",
+      "size": 2232
+    },
+    "shared/plugins/proxy/kinds/vmess.schema.json": {
+      "sha256": "7665d80f6938096a4ead8b386fab6f3bc45b2223c1d5926ee8e93b26bc4ec82e",
+      "size": 2232
+    },
+    "shared/plugins/proxy/plugin.json": {
+      "sha256": "ef71a449a6cad5d8ae5079d9b18f6c502e530e5a348cc76ef4a5d2f5860e0750",
+      "size": 6761
+    },
+    "shared/plugins/tgws/bin/tgws": {
+      "sha256": "e3f80cc19c6f32daecdc9a2b1d6909d0482824ef7c2748eca89f008fd6714b61",
+      "size": 149912
+    },
+    "shared/plugins/tgws/i18n/core/ru.json": {
+      "sha256": "89e112ff976dd61b5854c8726e9df2321a141b661035dabd71c992c410240885",
+      "size": 1886
+    },
+    "shared/plugins/tgws/i18n/en.json": {
+      "sha256": "700e47e27f9b04645834354227cfb75de9eca328ae4b1b1dc512868b39ba021b",
+      "size": 252
+    },
+    "shared/plugins/tgws/i18n/ru.json": {
+      "sha256": "6501e1bd6e4a7c809c7c7418e5c7c5c7e122bb1bb0eaa4496aa124d9fd672518",
+      "size": 309
+    },
+    "shared/plugins/tgws/kinds/tgws.schema.json": {
+      "sha256": "02bb7d18cbcef44a2998c6d67639972050d273ac0fc70aaedbdf54b340adc902",
+      "size": 308
+    },
+    "shared/plugins/tgws/nft/tgws.nft": {
+      "sha256": "4cc9b84560cbaab9f1e6d795259eb0d65ad26d617721d5316e747019d5b5d660",
+      "size": 1419
+    },
+    "shared/plugins/tgws/plugin.json": {
+      "sha256": "bf28dd49c9789f1ccc57f75e4a67a302c710f08f4802294e9db7f6e1bca44d0b",
+      "size": 2101
+    },
+    "shared/plugins/tgws/scripts/postinst": {
+      "sha256": "03d7218377568db2f444c6462a1d557a00b3e09d09fde6f95097a9b2c88398bf",
+      "size": 5255
+    },
+    "shared/plugins/tgws/settings.schema.json": {
+      "sha256": "f30920eda3ac000568b466b0fed42496238cbf737eb8d386761da6b9c3c7bf01",
+      "size": 3506
+    },
+    "shared/plugins/vless/bin/vless": {
+      "sha256": "6e18f467d29ac44dbfab90376450d0c65b5f2d98ad466433304ba76a427c2fc8",
+      "size": 125400
+    },
+    "shared/plugins/vless/i18n/en.json": {
+      "sha256": "244cc57466bea71980567b9e7714114bd90b0265367da88eaa8ca3fadb87f592",
+      "size": 82
+    },
+    "shared/plugins/vless/i18n/ru.json": {
+      "sha256": "84c96f084092d6c008d58195aa1be9e9826091e1a542ebfa51b9218fa0902abe",
+      "size": 88
+    },
+    "shared/plugins/vless/kinds/vless.schema.json": {
+      "sha256": "13233ad0e6657a29293371906787d562f572868b59c3d99bf02fffc5f1b43aff",
+      "size": 2541
+    },
+    "shared/plugins/vless/plugin.json": {
+      "sha256": "c7a08a3dadd56d11456c606e4dd5d91dc54dd89d5afce7bf2d1af19079a71c45",
+      "size": 3878
+    },
+    "shared/plugins/warpbox/NOTICE": {
+      "sha256": "9d26c176cf5f38e292ce9ee8587e6dcd8b5b2c6cc974f98a61a52280649b93e0",
+      "size": 425
+    },
+    "shared/plugins/warpbox/bin/warpbox": {
+      "sha256": "8cd7f47231d3f63fd98607f80a3661e3b132f1790055c0e214a4e5e32fef9537",
+      "size": 231904
+    },
+    "shared/plugins/warpbox/i18n/en.json": {
+      "sha256": "39ee46ee548de0af80816c308516e803326cb7c08a515d420c0984abc2d6fb53",
+      "size": 128
+    },
+    "shared/plugins/warpbox/i18n/ru.json": {
+      "sha256": "e9b48f2126b909550ac26a889de0df5c1cdf0404e1e4b2f0baf301843b97c9d8",
+      "size": 145
+    },
+    "shared/plugins/warpbox/kinds/warp.schema.json": {
+      "sha256": "c574687bda6697bd6f6c1686548e630c5fafc244ff51ce0ac35757ff354a5f8a",
+      "size": 4636
+    },
+    "shared/plugins/warpbox/licenses/Apache-2.0.txt": {
+      "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
+      "size": 11356
+    },
+    "shared/plugins/warpbox/plugin.json": {
+      "sha256": "9a4d9bbfe1b257d368e02abf71dd3bfb4d41c3e24db144d64296b1f84230ff19",
+      "size": 3309
+    },
+    "shared/plugins/warpbox/settings.schema.json": {
+      "sha256": "45b67e92012f7bf37e569a19dfb449eee20f5b3757f11a0ac21b5ae2e3312d04",
+      "size": 642
+    },
+    "shared/plugins/xsteer/bin/xsteer": {
+      "sha256": "0356b83043162e12748951ecc9df9e0b9e2022eb3419009e3ed71f1969d65d20",
+      "size": 248200
+    },
+    "shared/plugins/xsteer/i18n/en.json": {
+      "sha256": "9f0ee625ff190f116e87c93cdbd565f13887f8c21fea6f8a1e12264f1807a4a9",
+      "size": 81
+    },
+    "shared/plugins/xsteer/i18n/ru.json": {
+      "sha256": "ca059d7f032951d98db95edd41d7ced3fe7dfb9b1ecf7e330128a3a26804215b",
+      "size": 100
+    },
+    "shared/plugins/xsteer/kinds/xsteer.schema.json": {
+      "sha256": "70b19dc23f4c31d7b202445be8f7fc68ce7cf140a35d6949ef3269c2803aac4c",
+      "size": 1297
+    },
+    "shared/plugins/xsteer/plugin.json": {
+      "sha256": "ad1c7b1b352544d790d9cd41134768623e72a1c1d648ff801448b68c30b26f24",
+      "size": 4919
+    },
+    "shared/steer": {
+      "sha256": "7656495c555459bd96ea0b871ece6679c194e09358aa412b62662236687b73e3",
+      "size": 40920
+    },
+    "shared/steerd": {
+      "sha256": "c670952578932a698c7314eff5f68a849b9ab027343a7dbcd99a0ccaeb6f267c",
+      "size": 818488
+    }
+  },
+  "flags": {
+    "AR": "ar",
+    "CC": "cc",
+    "JOBS": "4",
+    "LC_ALL": "C",
+    "LIBS": "-lpthread -ldl -lm",
+    "SOURCE_DATE_EPOCH": "1797367092",
+    "TZ": "UTC"
+  },
+  "host_libraries": {
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": {
+      "sha256": "bc3a160bc03c5b3d03f8eefada00cc99cb9dee5b0c1057565551b667e087df64",
+      "size": 236616
+    },
+    "/usr/lib/x86_64-linux-gnu/libc.so.6": {
+      "sha256": "097407f53c91508039447fce0de01efeb60360abaa6508a47ec9023ff1d63514",
+      "size": 2125328
+    }
+  },
+  "idle_probe": {
+    "bounds": {
+      "iterations": 3,
+      "network": "127.0.0.1 only; no external destination",
+      "shutdown_timeout_seconds": 5,
+      "startup_timeout_seconds": 5
+    },
+    "legacy_v2": {
+      "idle": {
+        "median": {
+          "fd": 8,
+          "pss_kib": 1353
+        },
+        "samples": [
+          {
+            "fd": 8,
+            "pss_kib": 1397
+          },
+          {
+            "fd": 8,
+            "pss_kib": 1309
+          },
+          {
+            "fd": 8,
+            "pss_kib": 1353
+          }
+        ]
+      },
+      "steerd": {
+        "bytes": 1804296,
+        "sha256": "cf545918a71e0ccf475125cae96793894fb07d8f80e12c84037184f349273e51"
+      },
+      "version": "steer 2.7.0 (базовая сборка, ревизия v2.7.0)"
+    },
+    "managed_nano": {
+      "core": {
+        "bytes": 207128,
+        "sha256": "a6f2107bc907234f5e91c3c1445afab50d8e0ca5f3f9fbff6376f7b84f348412"
+      },
+      "idle": {
+        "median": {
+          "fd": 16,
+          "pss_kib": 846
+        },
+        "samples": [
+          {
+            "fd": 16,
+            "pss_kib": 847
+          },
+          {
+            "fd": 16,
+            "pss_kib": 843
+          },
+          {
+            "fd": 16,
+            "pss_kib": 846
+          }
+        ]
+      }
+    },
+    "method": "same-host idle Linux process; 750ms settling; proc smaps_rollup PSS and FD count",
+    "traffic": "none; no matched performance workload (different capabilities)"
+  },
+  "libc": "ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39\nCopyright (C) 2024 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\nWritten by Roland McGrath and Ulrich Drepper.",
+  "linker": "GNU ld (GNU Binutils for Ubuntu) 2.42\nCopyright (C) 2024 Free Software Foundation, Inc.\nThis program is free software; you may redistribute it under the terms of\nthe GNU General Public License version 3 or (at your option) a later version.\nThis program has absolutely no warranty.",
+  "make": "GNU Make 4.3\nBuilt for x86_64-pc-linux-gnu\nCopyright (C) 1988-2020 Free Software Foundation, Inc.\nLicense GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.",
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+  "rollback": "7d0b591e3b7e2af319ec7d8dd182fdec9660be6905c96edb1a560dc38394d5a2",
+  "shared": {
+    "abi": "1.0",
+    "api": "1.7",
+    "build": "базовая сборка",
+    "core": "2.7.0",
+    "crypto": "2.2",
+    "rev": "v2.7.0"
+  },
+  "sources": {
+    "ngtcp2": {
+      "pin": "2a34d2484ba17847a5d11965704e9dd0fac4c6d8efc75ffe1ec7de66d8c6b6fb 243ba3ee39404fd483494849a619410acd9656d6050eafddd2c3c35cc68b707c",
+      "tree": "593f792ff65e1b892ba2306a39aa97a4e1ac2508e05f4fe2fa83e37062535f1f"
+    },
+    "wolfssl": {
+      "pin": "7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57",
+      "tree": "67cbfa3e7ab15b435d471fbc3939da5f80b637b9506cd8c92b2d861cbc3fd3d7"
+    }
+  },
+  "tag": "v2.7.0"
+}

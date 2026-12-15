@@ -251,3 +251,4 @@ build/xsdatabench
 /build/socks-loopback
 /build/vless-loopback
 /build/tls13postmatch
+/build/baseline-27/
