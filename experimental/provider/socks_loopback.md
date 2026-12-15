@@ -146,8 +146,9 @@ and fd/thread baseline after repeated cycles. A small scripted fault peer is
 only used for fragmented/invalid replies and cancellation; it does not stand
 in for Xray. The Xray target never downloads anything: use the Xray archive
 pinned by `tools/bench/SHA256SUMS` and verify the checksum before extracting.
-The checked Xray 26.3.27 matrix covers TCP byte integrity/EOF and IPv4/IPv6/domain
-UDP with and without auth, in either direction. A stricter independent check
+The checked Xray 26.3.27 and 26.11.9 (release zip SHA2-256
+`b651f7e1…5f82`, binary `e87bce58…a66d`) matrices cover TCP byte integrity/EOF
+and IPv4/IPv6/domain UDP with and without auth, in either direction. A stricter independent check
 (`socks_provider_test.py <host> --xray <binary> --after-fin`) is intentionally
-separate: Xray 26.3.27 does not deliver the after-FIN response in this topology.
+separate: neither Xray 26.3.27 nor 26.11.9 delivers the after-FIN response in this topology.
 The native/Steer chain checks do not imply that property for Xray.
