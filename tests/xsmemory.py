@@ -116,6 +116,9 @@ with tempfile.TemporaryDirectory() as tmp:
     tfile = path.with_name('tls.go')
     tfile.write_text(tls.read_text().replace('return d.DialContext(ctx, "tcp", addr)',
                       'return TestStream, nil') + '\nvar TestStream net.Conn\n')
+    if os.environ.get('XS_PERF'):
+        tfile.write_text(tfile.read_text().replace('dialer := tls.Dialer{NetDialer: d, Config: c.cfg}\n\treturn dialer.DialContext(ctx, "tcp", addr)',
+            'conn:=tls.Client(TestStream,c.cfg); return conn,conn.HandshakeContext(ctx)'))
     live = root / 'hub/interop_run_test.go'
     lfile = path.with_name('interop_run_test.go')
     run = live.read_text().replace('import (', 'import (\n "syscall"\n "github.com/splify2/xsteer/transport"',1)
@@ -142,6 +145,12 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.environ.get('XS_PERF'):
         perf = path.with_name('steer_perf_test.go')
         perf.write_text(Path("tests/xsperf.go.in").read_text().replace('import (', 'import (\n "syscall"', 1) + """
+type perfPacket struct{memoryPacket}
+func (perfPacket) LocalAddr() net.Addr {return &net.UDPAddr{IP:net.IPv4(127,0,0,1),Port:12345}}
+func (p perfPacket) ReadFrom(b []byte)(int,net.Addr,error){
+    n,e:=p.Read(b)
+    return n,p.memoryPacket.LocalAddr(),e
+}
 type timedPacket struct { data []byte; due time.Time }
 type delayedPacket struct { memoryPacket; delay time.Duration; tx chan timedPacket; done chan struct{} }
 func (p delayedPacket) WriteTo(b []byte,_ net.Addr)(int,error) {
@@ -161,6 +170,12 @@ func (p delayedPacket) deliver() {
     }
 }
 func init() {
+    perfDial=func(t *testing.T,quic bool) {
+        if e:=syscall.SetNonblock(3,true);e!=nil {t.Fatal(e)}
+        f:=os.NewFile(3,"transport")
+        t.Cleanup(func(){f.Close()})
+        if quic {transport.TestSocket=perfPacket{memoryPacket{f}}} else {transport.TestStream=fileConn{f}}
+    }
     perfMemory=func(t *testing.T,quic bool,delay time.Duration,cert *tls.Certificate)(*os.File,func()(net.Conn,error)){
         kind:=syscall.SOCK_STREAM
         if quic { kind=syscall.SOCK_DGRAM }
@@ -191,7 +206,7 @@ func init() {
         mapping['Replace'][str(root / 'hub' / perf.name)] = str(perf)
         overlay.write_text(json.dumps(mapping))
         subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
-                        '-run', '^TestSteerPerf$', './hub'], cwd=root, check=True)
+                        '-run', os.environ.get('XS_PERF_RUN','^TestSteerPerf$'), './hub'], cwd=root, check=True)
         raise SystemExit(0)
 
     cases = 'ok|named|wrongname|meter|link|list|pending|down|foreign|revoke|intermediate|expired'

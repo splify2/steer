@@ -1460,6 +1460,7 @@ xsteer2-perf-memory: xsteer2-build
 	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory perf
 
 xsteer2-perf: xsteer2-build
+	@BUILD="$(BUILD)" sh tests/xsdatabench.sh
 	@BUILD="$(BUILD)" sh tests/xsfdlive.sh perf
 
 xsteer2-android:

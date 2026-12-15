@@ -32,6 +32,10 @@ int __wrap_connect(int fd, const struct sockaddr *a, socklen_t n) {
     return 0;
 }
 int __wrap_getsockopt(int fd, int level, int name, void *val, socklen_t *lenp) {
+    if (fd==tun[0] && level==SOL_SOCKET && name==SO_TYPE) {
+        *(int *)val=SOCK_DGRAM;
+        return 0;
+    }
     CHECK(fd==protected && level==SOL_SOCKET && name==SO_ERROR && *lenp==sizeof(int));
     *(int *)val=0;
     return 0;

@@ -201,6 +201,17 @@ int main(void) {
     check("та сторона получила ровно эти байты", (long)n, (long)read(fd[1], got, sizeof(got)));
     ok("байты совпали", memcmp(got, buf, n) == 0);
 
+    /* Две записи одного прохода. Вторая начинается за тремя
+     * байтами, отведёнными под заголовок пачки из нескольких IP. */
+    check("первая запись принята",0,xs_stream_stage(&st,buf,n));
+    check("смещение занято до send",1+2*(long)n,(long)st.tx_off);
+    memcpy(st.wpend+st.wn+3,buf,n);
+    check("одиночный IP за пачкой",0,xs_stream_stage(&st,st.wpend+st.wn+3,n));
+    check("две записи отправлены",1,xs_stream_flush(&st));
+    check("два смещения учтены ровно один раз",1+3*(long)n,(long)st.tx_off);
+    check("приняты две записи",2*(long)n,(long)read(fd[1],got,sizeof got));
+    ok("записи вплотную",!memcmp(got,buf,n) && !memcmp(got+n,buf,n));
+
     /* ---- ЧАСТИЧНАЯ ЗАПИСЬ: хвост копится и досылается ---------------------------
      * Самое важное здесь — что смещение двигается на ВСЮ запись сразу. Считать по фактически
      * отправленным байтам значило бы, что смещение зависит от размера очереди сокета, и
@@ -209,7 +220,10 @@ int main(void) {
     pair_up(fd, 2048);
     xs_stream_init(&st, fd[0]);
     size_t big = rec_make(buf, XS_MAX_RECORD, 0x66);
-    int filled = 0;
+    check("пачка, первая полная запись",0,xs_stream_stage(&st,buf,big));
+    check("пачка, вторая полная запись",0,xs_stream_stage(&st,buf,big));
+    ok("отправка пачки без обрыва",xs_stream_flush(&st)>=0);
+    int filled = 2;
     for (int i = 0; i < 64 && !xs_stream_busy(&st); i++) {
         if (xs_stream_send(&st, buf, big) != 0) break;
         filled++;
@@ -271,6 +285,10 @@ int main(void) {
     check("ни одна не разобрана не с той границы", 0, bad);
     ok("суммарный поток больше буфера чтения",
        want_off - 1 > (uint64_t)XS_STREAM_RBUF);
+
+    st.tx_off=UINT64_MAX-1;
+    check("переполнение смещения пачки отвергнуто",-1,xs_stream_stage(&st,buf,2));
+    ok("после переполнения поток закрыт",st.dead);
 
     /* ---- обрыв ------------------------------------------------------------------ */
     close(fd[0]); close(fd[1]);

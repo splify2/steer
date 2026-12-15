@@ -46,6 +46,20 @@ int xs_stream_flush(struct xs_stream *st) {
     return 1;
 }
 
+int xs_stream_stage(struct xs_stream *st,const uint8_t *rec,size_t n) {
+    if (st->dead || st->woff || !n || n>XS_STREAM_REC_MAX ||
+        n>sizeof st->wpend-st->wn || n>UINT64_MAX-st->tx_off) {
+        st->dead=1;
+        return -1;
+    }
+    uint8_t *dst=st->wpend+st->wn;
+    /* Одиночный IP начинается за пропущенным заголовком пачки. */
+    if (rec!=dst) memmove(dst,rec,n);
+    st->wn+=n;
+    st->tx_off+=n;
+    return 0;
+}
+
 int xs_stream_send(struct xs_stream *st, const uint8_t *rec, size_t n) {
     if (st->dead) return -1;
     if (!n || n > XS_STREAM_REC_MAX || n > UINT64_MAX - st->tx_off) {

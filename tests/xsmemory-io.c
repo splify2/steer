@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+__attribute__((constructor)) static void ignore_pipe(void) { signal(SIGPIPE, SIG_IGN); }
+
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
     /* Один отказ доставки xlossless из QUIC в локальную пару. */
     static _Thread_local int stalled;
@@ -14,6 +16,5 @@ ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
         errno=EAGAIN;
         return -1;
     }
-    signal(SIGPIPE, SIG_IGN);
     return write(fd, buf, n);
 }

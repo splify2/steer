@@ -20,7 +20,9 @@ int test_protect(void *arg,int fd) {
     prepared=fd;
     return 0;
 }
+int __real_getsockopt(int,int,int,void *,socklen_t *);
 int __wrap_getsockopt(int fd,int level,int name,void *v,socklen_t *len) {
+    if (level==SOL_SOCKET && name==SO_TYPE) return __real_getsockopt(fd,level,name,v,len);
     if ((!getenv("XS_CHAIN") && fd!=tcp) || level!=SOL_SOCKET || name!=SO_ERROR || *len!=sizeof(int)) return -1;
     *(int *)v=0;
     return 0;

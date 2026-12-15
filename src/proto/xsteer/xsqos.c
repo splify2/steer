@@ -42,6 +42,7 @@ struct fifo {
     struct packet *first,*last;
     unsigned n;
 };
+static const unsigned limit[]={128,32,512};
 struct lane {
     struct fifo fifo[3];
     struct packet *spare;
@@ -374,7 +375,6 @@ unsigned xq_lane(struct xq_table *t,unsigned id,int mode) {
 /* Как internal/qos.Paths. Первый прямой QUIC резервируем на 2 с.
  * Номера для чередования пакетов bulk выдаёт только хаб. */
 int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,uint64_t us,int *wake) {
-    static const unsigned limit[]={128,32,512};
     if (!n || n>2039 || (unsigned)kind>2) return -1;
     unsigned ids[XS_CONNS_MAX], count=0;
     int rc=-1;
@@ -421,6 +421,18 @@ int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,
 done:
     pthread_mutex_unlock(&t->lock);
     return rc;
+}
+
+/* Все прочитанные пакеты могут оказаться срочными. После recvmmsg
+ * вернуть излишек источнику уже нельзя. */
+unsigned xq_read_limit(struct xq_table *t,unsigned id) {
+    pthread_mutex_lock(&t->lock);
+    struct fifo *f=t->lane[id].fifo;
+    unsigned n=32;
+    for (unsigned i=0;i<3;i++)
+        if (n>limit[i]-f[i].n) n=limit[i]-f[i].n;
+    pthread_mutex_unlock(&t->lock);
+    return n;
 }
 
 int xq_full(struct xq_table *t,unsigned id) {

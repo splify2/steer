@@ -33,6 +33,7 @@ s2p_pool_set_status_path
 s2p_qc_close
 s2p_qc_datagram_max
 s2p_qc_datagram_send
+s2p_qc_datagram_sendv
 s2p_qc_fd
 s2p_qc_flush_credit
 s2p_qc_free
@@ -53,7 +54,9 @@ s2p_qc_stream_reset
 s2p_qc_stream_room
 s2p_qc_stream_send
 s2p_qc_stream_terminal_flags
+s2p_qc_stream_unsent
 s2p_qc_timeout_ms
+s2p_qc_timeout_ns
 s2p_qc_tls_free
 s2p_qc_tls_new
 s2p_qcssl_tcp

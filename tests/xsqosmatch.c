@@ -29,7 +29,11 @@ static void queues(struct xq_table *t) {
     const int limit[]={128,32,512};
     for (k=0;k<3;k++) {
         xq_lane(t,0,1);
-        for (int i=0;i<limit[k];i++) CHECK(!xq_push(t,k,0,p,1,120,&wake) && wake==!i);
+        for (int i=0;i<limit[k];i++) {
+            CHECK(xq_read_limit(t,0)==(unsigned)(limit[k]-i>32 ? 32 : limit[k]-i));
+            CHECK(!xq_push(t,k,0,p,1,120,&wake) && wake==!i);
+        }
+        CHECK(!xq_read_limit(t,0));
         CHECK(xq_push(t,k,0,p,1,120,&wake)<0);
         CHECK(xq_lane(t,0,0)==(unsigned)limit[k] && !xq_ready(t,0));
     }
