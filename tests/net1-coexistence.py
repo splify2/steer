@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import threading
 
+import net1_manager
+
 TESTS = Path(__file__).resolve().parent
 INSTALLER = TESTS.parent / 'experimental/offline-bundle/bundle.py'
 HELPERS = ('vless', 'hysteria2', 'proxy', 'xsteer', 'warpbox')
@@ -109,7 +111,27 @@ def exercise(root, args, spec):
     if run(*cli, 'status') != previous:
         raise RuntimeError('partial update became active')
     manifest.write_text(json.dumps(b))
-    current = run(*cli, 'install', second, '--manifest', manifest)
+    stage = root / 'manager'
+    net1_manager.select(stage, args.runtime, old, args.s2p.resolve(), HELPERS)
+    update = (*cli, 'install', second, '--manifest', manifest, '--net1-stage', stage)
+    run(*update, reject='exactly one external net1')
+    (second / 'legacy' / NET).unlink()
+    state = stage / 'etc/state.json'
+    original = state.read_bytes()
+    unsigned = json.loads(original)
+    unsigned['plugins']['net1']['unsigned'] = True
+    state.write_text(json.dumps(unsigned))
+    run(*update, reject='inconsistent signed manager selection')
+    state.write_bytes(original)
+    selected = stage / NET
+    contents = selected.read_bytes()
+    selected.write_bytes(b'broken')
+    run(*update, reject='SHA256 mismatch')
+    selected.write_bytes(contents)
+    if run(*cli, 'status') != previous:
+        raise RuntimeError('invalid manager selection became active')
+    current = run(*update)
+    shutil.rmtree(stage)
     if current == previous:
         raise RuntimeError('no generation change')
     size_b = check(active.resolve(), b, spec, old)
@@ -134,7 +156,7 @@ def exercise(root, args, spec):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('baseline', 'runtime', 'nano'):
+    for key in ('baseline', 'runtime', 'nano', 's2p'):
         parser.add_argument(key, type=Path)
     args = parser.parse_args()
     fake = runpy.run_path(str(TESTS / 'fake-socks.py'))

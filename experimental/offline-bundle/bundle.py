@@ -20,8 +20,9 @@ MAX_FILES = 1024
 # intact. The caller supplies the library directory only to a legacy process.
 NET1_HELPERS = frozenset(f'legacy/plugins/{name}/bin/{name}'
                          for name in ('hysteria2', 'proxy', 'vless', 'warpbox', 'xsteer'))
+NET1_LIBRARY = 'legacy/plugins/net1/lib/libs2p-net.so.1'
 NET1_FILES = NET1_HELPERS | {
-    'legacy/plugins/net1/lib/libs2p-net.so.1',
+    NET1_LIBRARY,
     'legacy/libsteer-ngtcp2.so.1.25.0-2',
     'legacy/libsteer-wolfssl.so.5.9.4',
 }
@@ -191,7 +192,33 @@ def copy_state(prefix, generation_name, expected, bundle):
         raise
 
 
-def install(prefix, bundle, manifest_path):
+def manager_library(stage):
+    """Snapshot an offline manager result. The manifest independently pins the DSO."""
+    private_dir(stage)
+
+    def packages():
+        data = json.loads(read_file(stage, 'etc/state.json'))
+        if not isinstance(data, dict) or data.get('schema') != 1 or not isinstance(data.get('plugins'), dict):
+            fail('invalid manager state')
+        return data['plugins']
+
+    before = packages()
+    for name in ('nano-net1', 'net1'):
+        entry = before.get(name)
+        meta = json.loads(read_file(stage, f'plugins/{name}/plugin.json'))
+        # pmstate.c writes the optional unsigned flag only when it is true.
+        if (not isinstance(entry, dict) or entry.get('state') != 'enabled'
+                or entry.get('from') != 'seed' or entry.get('unsigned', False) is not False
+                or entry.get('enabled') is not True or not isinstance(meta, dict) or meta.get('id') != name
+                or not entry.get('version') or meta.get('version') != entry['version']):
+            fail('inconsistent signed manager selection: ' + name)
+    data = read_file(stage, 'plugins/net1/lib/libs2p-net.so.1')
+    if before != packages():
+        fail('manager state changed during import')
+    return data
+
+
+def install(prefix, bundle, manifest_path, net1_stage=None):
     expected = manifest(manifest_path)
     if bundle.is_symlink() or not bundle.is_dir():
         fail('bundle must be a directory, not a symlink')
@@ -204,6 +231,12 @@ def install(prefix, bundle, manifest_path):
             found.add((Path(root) / name).relative_to(bundle).as_posix())
             if len(found) > MAX_FILES:
                 fail('too many bundle files')
+    net_data = None
+    if net1_stage is not None:
+        if NET1_LIBRARY in found or NET1_LIBRARY not in expected:
+            fail('manager requires exactly one external net1 library in the manifest')
+        net_data = manager_library(net1_stage.absolute())
+        found.add(NET1_LIBRARY)
     if found != set(expected):
         fail('bundle files differ from manifest')
     previous = active(prefix)
@@ -220,7 +253,7 @@ def install(prefix, bundle, manifest_path):
         for name, digest in sorted(expected.items()):
             if name.startswith('state/'):
                 continue
-            data = read_file(bundle, name)
+            data = net_data if net_data is not None and name == NET1_LIBRARY else read_file(bundle, name)
             if hashlib.sha256(data).hexdigest() != digest:
                 fail('SHA256 mismatch: ' + name)
             dest = stage / name
@@ -286,6 +319,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     inst = sub.add_parser('install', help='verify and select a local bundle')
     inst.add_argument('bundle', type=Path)
+    inst.add_argument('--net1-stage', type=Path, help='private SDK tree with etc/state.json and plugins/')
     inst.add_argument('--manifest', required=True, type=Path, help='operator-trusted SHA256 JSON manifest')
     sub.add_parser('status')
     sub.add_parser('rollback')
@@ -296,7 +330,7 @@ def main():
         fail('prefix must be an explicit absolute non-root path')
     with locked(prefix):
         if args.command == 'install':
-            install(prefix, args.bundle, args.manifest)
+            install(prefix, args.bundle, args.manifest, args.net1_stage)
         elif args.command == 'rollback':
             current = active(prefix)
             if not current:

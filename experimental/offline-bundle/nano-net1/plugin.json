@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "nano-net1",
+  "version": "0.1.0",
+  "type": "plugin",
+  "name": "Совместимость Nano с программами Steer 2.7",
+  "license": "GPL-3.0-only",
+  "arch": "all",
+  "compat": {"steer-api": "^1.1"},
+  "requires": {"plugins": {"net1": "^1.15.0"}}
+}

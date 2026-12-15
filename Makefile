@@ -1653,4 +1653,6 @@ net1-coexistence-test:
 	@test -f "$(BASELINE)/rollback.tar" || { echo 'Укажите BASELINE из release-baseline-test' >&2; exit 1; }
 	$(MAKE) libs-test
 	$(MAKE) NANO=1 nano
-	python3 -B tests/net1-coexistence.py "$(BASELINE)" "$(BUILD)/libs-host" "$(BUILD)/nano/steer-nano"
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	(cd "$(PROVIDER_SDK)" && go build -o "$$tmp/s2p" ./cmd/s2p); \
+	python3 -B tests/net1-coexistence.py "$(BASELINE)" "$(BUILD)/libs-host" "$(BUILD)/nano/steer-nano" "$$tmp/s2p"
