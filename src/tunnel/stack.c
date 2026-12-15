@@ -112,19 +112,8 @@ static int flow_rejected(const struct flow_key *k, int udp) {
 /* На сколько снимается слушатель, когда кончились дескрипторы (kaccept). */
 #define LST_PAUSE_MS 100
 
-/* Сколько секунд соединение должно молчать, чтобы его разрешили вытеснить.
- *
- * Сто двадцать, и это исправление моей же ошибки. Сначала здесь стояло десять — с
- * рассуждением «заметно больше круга до сервера и заметно меньше keep-alive браузера».
- * Вторая половина оказалась неверна: HTTP/2 у YouTube держит соединение живым десятками
- * секунд и потом ПЕРЕИСПОЛЬЗУЕТ его, причём в одном соединении едут все запросы страницы
- * сразу. Вытеснив такое, мы отправляли RST, и браузер получал ERR_CONNECTION_CLOSED
- * залпом — по всем мультиплексированным запросам за раз. Со стороны это выглядело как
- * «опять ничего не открывается», хотя туннель работал и отдавал видео.
- *
- * Простой длиннее двух минут означает, что соединение не переиспользуют: столько не держит
- * ни один браузер. Порог совпадает с уборкой задержавшихся ниже — одно понятие «мёртвого
- * соединения» на весь файл, а не два разных числа, спорящих друг с другом. */
+/* Простой UDP и срок уборки после FIN. У открытого TCP отсутствие прикладных данных
+ * ничего не говорит о состоянии клиента: первый ответ сервера может идти и дольше. */
 #define IDLE_EVICT_S 120
 
 /* Простой, после которого поток DNS уступает место в ПОЛНОЙ таблице (см. conn_new). Больше
@@ -364,6 +353,15 @@ static int klisten_open(void) {
         l4.sin_family = AF_INET;
         l4.sin_port = htons((uint16_t)g_kport);
         l4.sin_addr.s_addr = htonl(INADDR_ANY);
+        /* Linux передаёт эти настройки принятым сокетам. Живой клиент отвечает сам,
+         * даже пока приложение ждёт ответа. Ушедший без FIN обнаружится по пробам,
+         * а при недоставленных данных — по сроку подтверждения. */
+        int idle = IDLE_EVICT_S, interval = idle / 4, ms = idle * 1000;
+        if (setsockopt(lfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) ||
+            setsockopt(lfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle) ||
+            setsockopt(lfd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval) ||
+            setsockopt(lfd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms))
+            fprintf(stderr, LOG_W "не удалось настроить проверку TCP клиентов: %s\n", strerror(errno));
         if (setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 ||
             setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0 ||
             (v6 && setsockopt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0) ||
@@ -762,7 +760,7 @@ static struct xpkt *xmail_take(struct xmail *m) {
  *     и простаивающее соединение на проверку отвечают — живой узел подтверждает её сам, без
  *     приложения, — и не трогаются.
  * Плата — одна пустая проверка TCP на соединение за порог простоя (52 байта), и только пока соединение
- * живёт (простаивающие убирает IDLE_EVICT_S).
+ * живёт.
  *
  * Сокет не TCP — первый же setsockopt откажет, и дальше не пробуем; у дайлера в цикле (DC_INLOOP,
  * hysteria2) сокета на соединение нет вовсе, и у QUIC своё время простоя. */
@@ -2156,6 +2154,12 @@ static void conn_drop(struct conn *c);
  * заголовок и кадр Vision. */
 #define UP_MAX (TUNNEL_BUF - 2048)
 
+/* Открытый TCP не вытесняем и при заполнении таблицы. После FIN сохраняем
+ * прежний предел ожидания второй половины. */
+static int idle_expires(const struct conn *c) {
+    return c->is_udp || c->client_fin || c->srv_closed;
+}
+
 /* Слот под новое соединение: свободный, а если таблица дошла до потолка (см. CONN_CHUNK) — освободить
  * простаивающее.
  *
@@ -2197,7 +2201,7 @@ static struct conn *conn_new(const struct tun_dev *tun) {
          * простоя при этом НЕ меняется: исключение действует только здесь, когда свободных
          * мест нет и иначе пришлось бы отказать. */
         int dns_done = c->is_udp && c->key.dport == 53 && now - c->last >= DNS_IDLE_S;
-        if (!cheap && !dns_done && now - c->last < IDLE_EVICT_S) continue;
+        if (!cheap && !dns_done && (!idle_expires(c) || now - c->last < IDLE_EVICT_S)) continue;
         if (!old || cheap > (old->srv_closed && !conn_halfclose(old)) ||
             (cheap == (old->srv_closed && !conn_halfclose(old)) && c->last < old->last))
             old = c;
@@ -3457,6 +3461,7 @@ static int waits_for_server(const struct conn *c) {
 
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     conn_flow_init(c);
+    if (c->client_gone) { conn_drop(c); return 1; }
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
      * дослать. Новых данных клиента может и не быть — досылать больше некому. */
     if (c->early && early_flush(c) < 0) {
@@ -3476,8 +3481,6 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     if (c->cfd1) {
-        /* Сокет клиента умер (запись или чтение отказали) — закрыть, узлу больше некому отдавать. */
-        if (c->client_gone) { conn_drop(c); return 1; }
         /* Недочитанное у клиента (предел за вызов, место у узла вернулось, ранние данные ушли). */
         if (sock_want_read(c)) {
             sock_read(c, tun);
@@ -3559,29 +3562,9 @@ housekeeping:
         conn_mem_sync(c);
     }
 
-    /* Уборка задержавшихся: без неё таблица заполняется соединениями, которые клиент
-     * бросил без FIN, и новые перестают открываться.
-     *
-     * Порог — тот же IDLE_EVICT_S, что и у вытеснения: «мёртвое соединение» должно
-     * означать одно и то же в обоих местах. Пробовал шестьдесят, рассчитывая
-     * освобождать слоты раньше, — и получил RST по живым соединениям HTTP/2, которые
-     * браузер переиспользует после минуты простоя.
-     *
-     * RST обязателен. Прежде здесь было молчаливое conn_drop, и клиент оставался с
-     * соединением, которое считает открытым: следующий запрос по нему уходил в
-     * пустоту и ждал таймаута — то есть наша уборка выглядела как зависший сайт. */
-    if (c->is_udp && !c->udp_replied && g_now_s - c->last > UDP_UNREPLIED_S) {
-        conn_reset(c, tun);                 /* у UDP это просто закрытие */
-        return 1;
-    }
-    if (g_now_s - c->last > IDLE_EVICT_S) {
-        /* Порог тот же, что у TCP, и это не экономия на константе. Простаивающий
-         * поток UDP — это, как правило, QUIC между запросами: у него свой таймаут
-         * простоя, и он короче нашего, то есть клиент бросит соединение первым.
-         * Убрав поток раньше него, мы поменяли бы у следующей датаграммы исходный
-         * порт НА СТОРОНЕ УЗЛА — для получателя это новый путь, и QUIC пришлось бы
-         * заново подтверждать его. Столько же держит и conntrack ядра. */
-        conn_reset(c, tun);                 /* у UDP это просто закрытие, без RST */
+    int idle = c->is_udp && !c->udp_replied ? UDP_UNREPLIED_S : IDLE_EVICT_S;
+    if (idle_expires(c) && g_now_s - c->last > idle) {
+        conn_reset(c, tun);
         return 1;
     }
     return 0;
@@ -4520,9 +4503,11 @@ static void *worker_loop(void *arg) {
             }
             if (evs[i].data.u32 & SOCK_BIT) {
                 struct conn *c = &g_conns[evs[i].data.u32 & ~SOCK_BIT];
-                if (!c->used || !c->cfd1) continue;
-                /* Готовность запоминается и у ждущего установщика: прочтём, когда поток встанет. Событие
-                 * могло достаться и новому соединению в том же слоте — лишний флаг стоит одного EAGAIN. */
+                if (!c->used || !c->cfd1 || c->born_turn == g_turn) continue;
+                /* Истёк срок TCP или пришёл RST, пока узел не принимал данные.
+                 * Читать сокет сейчас нельзя, а следующего фронта уже не будет. */
+                if (evs[i].events & EPOLLERR) { c->client_gone = 1; continue; }
+                /* Готовность запоминается и у ждущего установщика: прочтём, когда поток встанет. */
                 if (evs[i].events & EPOLLOUT) c->carmed |= CWR;
                 if (evs[i].events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) c->carmed |= CRD;
                 if (c->pending) continue;
