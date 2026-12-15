@@ -12,4 +12,5 @@ cc -Wall -Wextra -Werror -Isrc/proto/xsteer tests/xsqosmatch.c src/proto/xsteer/
 "$host/xsqosmatch"
 testfile=$PWD/tests/xsprofile.go
 cd "${XSTEER_GO:-../xsteer-go}"
-go run "$testfile" "$host/plugins/xsteer/bin/xsteer" "$host/xsfdmatch" "$host/../xsmemory"
+go test -count=1 -run '^(TestReceiveProbe|TestScalePlateau|TestFlowQueues|TestShare|TestBrutalGuard|TestReadRateReport|TestDelivery|TestReportClasses|TestPathSelection|TestClassifier|TestLossModel)$' ./internal/qos ./client ./service ./xlink ./hub
+go run "$testfile" "$(dirname "$testfile")/xsfdchain.go" "$host/plugins/xsteer/bin/xsteer" "$host/xsfdmatch" "$host/../xsmemory"

@@ -92,6 +92,7 @@ static int connect_path(const struct xp_dial *d, const struct xp_path *p, int *d
     struct sockaddr_in a = { .sin_family=AF_INET, .sin_addr=p->addr, .sin_port=htons(p->port) };
     int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if (fd<0) return -1;
+    if (d->conf->protect && d->conf->protect(d->conf->protect_arg,fd)) goto fail;
     int error=0, one=1;
     socklen_t len=sizeof(error);
 #ifdef SO_MARK
@@ -118,7 +119,8 @@ int xp_dial(const struct xp_dial *d, const struct xp_path *p) {
 }
 int xp_dial_tun(const struct xp_dial *d, const struct xp_path *p, int *dg) {
     if (dg) *dg=-1;
-    int fd=connect_path(d,p,dg);
+    /* Релейное плечо передаёт поток, DATAGRAM доступен только напрямую. */
+    int fd=connect_path(d,p,memcmp(p->key,d->conf->peer->pub,32) ? NULL : dg);
     if (fd<0 || !memcmp(p->key,d->conf->peer[0].pub,32)) return fd;
     struct xs_conf *cfg=malloc(sizeof(*cfg));
     struct xs_session *s=calloc(1,sizeof(*s));
@@ -397,7 +399,7 @@ void xp_reply(struct xs_session *s,const struct xs_conf *c,struct xp_meter *m,st
     xp_measure(m,&r,now,peer->received,s->stream.rx_off,xp_stats(s->stream.fd));
     r.cap.cpu=xp_cpu(s->tx.aead);
     r.cap.limit=c->link_kbps;
-    xp_capacity(&r.cap,(unsigned)(s->peer*XS_CONNS_MAX+s->conn_id),m->outgoing,now);
+    xp_capacity(NULL,&r.cap,(unsigned)(s->peer*XS_CONNS_MAX+s->conn_id),m->outgoing,now);
     m->local=r.cap;
     /* Обе стороны видят потери. В ответе передаём только свои,
      * чтобы сведения о старом повторе не ходили по кругу. */

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "xsqos.h"
+#include "xsrate.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"xsqosmatch, отказ в строке %d\n",__LINE__); exit(1); } } while (0)
 struct capture { uint8_t data[6][1100]; size_t n[6],count; };
@@ -13,7 +14,59 @@ static void save(void *arg,const uint8_t *p,size_t n) {
     memcpy(c->data[c->count],p,n);
     c->n[c->count++]=n;
 }
+/* Те же точки, что в Go TestShare, TestPathSelection и TestReceiveProbe. */
+static void queues(struct xq_table *t) {
+    uint8_t p[1]={1}, report[44];
+    int wake,k;
+    xq_lane(t,0,1);
+    for (int i=0;i<32;i++)
+        for (k=0;k<3;k++) CHECK(!xq_push(t,k,0,p,1,100,&wake));
+    for (int i=0;i<45;i++) {
+        CHECK(xq_pop(t,0,p,1,&k,110)==1);
+        CHECK((i!=8 || k==XQ_NORMAL) && (i!=44 || k==XQ_BULK));
+        if (k==XQ_FAST) CHECK(!xq_push(t,k,0,p,1,110,&wake));
+    }
+    const int limit[]={128,32,512};
+    for (k=0;k<3;k++) {
+        xq_lane(t,0,1);
+        for (int i=0;i<limit[k];i++) CHECK(!xq_push(t,k,0,p,1,120,&wake) && wake==!i);
+        CHECK(xq_push(t,k,0,p,1,120,&wake)<0);
+        CHECK(xq_lane(t,0,0)==(unsigned)limit[k] && !xq_ready(t,0));
+    }
+    for (int i=0;i<4;i++) xq_lane(t,i,i==2 ? 2 : 1);
+    CHECK(xq_push(t,XQ_FAST,3,p,1,100,&wake)==2);
+    for (unsigned i=0;i<12;i++) {
+        CHECK(xq_push(t,XQ_NORMAL,i,p,1,110,&wake)==((int[]){1,0,3})[i%3]);
+        CHECK(xq_push(t,XQ_BULK,3,p,1,110,&wake)==1);
+    }
+    CHECK(xq_fast(t,2,p,1,40100)==1);
+    CHECK(xq_push(t,XQ_FAST,0,p,1,41000,&wake)==2);
+    CHECK(xq_fast(t,2,p,1,81001)<0);
+    xq_report(t,report,82);
+    CHECK(!memcmp(report+36,(uint8_t[]){0,0,0,0,0,0,156,65},8));
+    CHECK(xq_push(t,XQ_NORMAL,0,p,1,2041000,&wake)==2);
+    CHECK(xq_push(t,XQ_BULK,0,p,1,2041000,&wake)==1);
+}
+static void rates(void) {
+    uint32_t previous=0;
+    CHECK(!xq_rate(&previous,255,1) && !xq_rate(&previous,256,1));
+    CHECK(!xq_rate(&previous,30000,0) && !xq_rate(&previous,30000,1));
+    CHECK(xq_rate(&previous,20000,1)==30000 && xq_rate(&previous,20000000,1)==10000000);
+    struct xs_probe_rate p={.start=1000};
+    CHECK(!xs_sample_piece(&p,1000,0,250000));
+    CHECK(!xs_sample_piece(&p,2000,0,1000000));
+    CHECK(xs_sample_piece(&p,3000,1,1250000)==10000);
+    CHECK(!xs_sample_piece(&p,4000,1,1250000));
+    struct xs_conf c={0};
+    xs_record(&c,100,10000);
+    xs_record(&c,101,20000);
+    CHECK(xs_rate(&c,101)==17500 && !xs_rate(&c,100) && !xs_rate(&c,86501));
+    c.receive_kbps=12345;
+    xs_record(&c,102,4000);
+    CHECK(xs_rate(&c,102)==12345 && c.cached_kbps==17500);
+}
 int main(void) {
+    rates();
     struct xq_table *t=xq_create();
     CHECK(t);
     struct xq_fec f={0};
@@ -52,7 +105,8 @@ int main(void) {
     CHECK(xq_observe(t,&c,a,sizeof a,500)==XQ_BULK);
     CHECK(xq_observe(t,&c,b,sizeof b,501)==XQ_BULK);
     CHECK(xq_report(t,report,502)==1 && report[11]==1);
+    queues(t);
     xq_destroy(t);
-    puts("xsqosmatch, порядок, срок ожидания, повторы, XOR и классы прошли");
+    puts("xsqosmatch, порядок, срок ожидания, повторы, XOR, классы, очереди, пути и оценка скорости прошли");
     return 0;
 }

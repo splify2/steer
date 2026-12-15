@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "xsinvite.h"
+#include "xsfd.h"
 #include "xsservice.h"
 #include "xspath.h"
 #include "httpc.h"
@@ -22,6 +23,10 @@ static int receive(void *arg, const void *buf, size_t n) {
     memcpy(r->b+r->n,buf,n);
     r->n += n;
     return 0;
+}
+static int prepare(int fd, void *arg) {
+    struct xs_conf *c=arg;
+    return c->protect ? c->protect(c->protect_arg,fd) : 0;
 }
 static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_secrets *sec) {
     char ip[INET_ADDRSTRLEN], url[100], pin[72] = "sha256:";
@@ -40,14 +45,14 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
         q.roots=pin;
     }
     struct http_resp resp = {0};
-    int rc = http_get(&q,&resp,NULL,0);
+    int rc = http_get_prepared(&q,&resp,NULL,0,NULL,prepare,c);
     /* Смена резервного листа на ACME. Повторяем только неудачное
      * рукопожатие, до отправки POST, с проверкой цепочки и IP. */
     if (rc==HTTPC_ETLS && q.roots==pin && !resp.status && !reply.n) {
         http_resp_free(&resp);
         memset(&resp,0,sizeof resp);
         q.roots=getenv("XSTEER_CA_FILE");
-        rc=http_get(&q,&resp,NULL,0);
+        rc=http_get_prepared(&q,&resp,NULL,0,NULL,prepare,c);
     }
     int bad = rc || resp.status!=200;
     http_resp_free(&resp);
@@ -132,26 +137,29 @@ static int request(const uint8_t *t, size_t tn, struct xs_conf *c, struct xs_sec
     }
     return (b[36]&128) ? 1 : 0;
 }
-int xs_bootstrap(const char *link, const char *path) {
+int xs_fd_bootstrap(const struct xs_fd_options *o, const char *link, const char *pin, const char *path) {
+    if (!link || !path) return 1;
     struct stat st;
     if (lstat(path,&st)==0 || errno!=ENOENT) return 1;
-    uint8_t body[XS_PROFILE_PAD];
+    uint8_t *body=malloc(XS_PROFILE_PAD);
+    struct xs_conf *c=calloc(1,sizeof *c);
+    if (!body || !c) { free(body); free(c); return 1; }
     size_t n=0;
-    int kind=xs_invite_open(link,getenv("XSTEER_PIN"),body,&n);
-    struct xs_conf c={0};
+    int kind=xs_invite_open(link,pin,body,&n);
     struct xs_secrets sec={0};
     int rc=1;
+    if (o) { c->protect=o->protect; c->protect_arg=o->arg; }
     if (kind==1) {
-        int settings=request(body,n,&c,&sec);
-        if (!settings) rc=xs_enroll_new(&c,&sec,path);
-        if (settings==1) rc=xs_save_settings(&c,&sec,path);
+        int settings=request(body,n,c,&sec);
+        if (!settings) rc=xs_enroll_new(c,&sec,path);
+        if (settings==1) rc=xs_save_settings(c,&sec,path);
     } else if (kind==2) {
         char err[256];
         uint8_t key[32];
         struct xs_cert cert;
-        if (!xs_conf_parse((char *)body,n,XS_ROLE_SPOKE,&c,&sec,err,sizeof err) && c.trust.enabled &&
+        if (!xs_conf_parse((char *)body,n,XS_ROLE_SPOKE,c,&sec,err,sizeof err) && c->trust.enabled &&
             !xc_x25519_public(sec.priv,key) &&
-            !xs_cert_verify(&c.trust,c.trust.chain,c.trust.chain_n,key,0,XS_TUN,(uint64_t)time(NULL),&cert)) {
+            !xs_cert_verify(&c->trust,c->trust.chain,c->trust.chain_n,key,0,XS_TUN,(uint64_t)time(NULL),&cert)) {
             int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
             if (fd>=0) {
                 rc=write(fd,body,n)!=(ssize_t)n;
@@ -161,7 +169,13 @@ int xs_bootstrap(const char *link, const char *path) {
         }
     }
     xs_conf_wipe(&sec);
-    steer_wipe(body,sizeof body);
+    steer_wipe(body,XS_PROFILE_PAD);
+    free(body);
+    free(c);
     if (rc==1) fprintf(stderr,"Настройка отклонена. Проверьте приглашение, PIN и сертификат.\n");
     return rc;
+}
+
+int xs_bootstrap(const char *link, const char *path) {
+    return xs_fd_bootstrap(NULL,link,getenv("XSTEER_PIN"),path);
 }

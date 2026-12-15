@@ -273,13 +273,16 @@ snapshot-record: all $(BUILD)/steer-android $(BUILD)/pkhooks
 # и тот Android.bp рядом с ними. Так проверяется то, что потом соберёт Soong, а не заменитель.
 NDK_BPBUILD ?= /root/der-exp/android_vendor_der/tools/ndk-check/bpbuild.py
 NDK_WOLFSSL ?= $(BUILD)/ndk/wolfssl-src
+NDK_NGTCP2 ?= $(BUILD)/ndk/ngtcp2
 ndk-check:
 	@if [ ! -f "$(NDK_BPBUILD)" ]; then echo "ndk-check: нет $(NDK_BPBUILD) — пропуск"; exit 0; fi; \
 	if [ ! -f "$(NDK_WOLFSSL)/wolfssl/wolfcrypt/settings.h" ] && ! sh build/wolfssl/fetch.sh "$(NDK_WOLFSSL)"; then \
 		echo "ndk-check: нет исходников wolfSSL (не скачались, см. выше) — пропуск"; exit 0; fi; \
+	if [ ! -f "$(NDK_NGTCP2)/lib/ngtcp2_brutal.c" ]; then sh build/ngtcp2/fetch.sh "$(NDK_NGTCP2)" || exit 1; fi; \
+	cp build/ngtcp2/Android.bp "$(NDK_NGTCP2)/Android.bp" || exit 1; \
 	cp build/wolfssl/Android.bp "$(NDK_WOLFSSL)/Android.bp"; \
 	for a in aarch64 x86_64; do \
-		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_WOLFSSL)" \
+		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_WOLFSSL)" "$(NDK_NGTCP2)" \
 			-- steerd steer > $(BUILD)/ndk-$$a.log 2>&1 || \
 			{ echo "ndk-check: $$a не собирается:"; grep -m5 'error:' $(BUILD)/ndk-$$a.log; exit 1; }; \
 		echo "ndk-check: $$a — steerd и steer собираются"; \
@@ -1424,7 +1427,10 @@ $(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
 
 # Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
 # Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.
-.PHONY: xsteer2-build xsteer2-memory xsteer2-interop
+.PHONY: xsteer2-build xsteer2-memory xsteer2-interop xsteer2-android
+xsteer2-android:
+	@BUILD="$(BUILD)" sh tests/xsandroid.sh
+
 xsteer2-build:
 	@BUILD="$(BUILD)" CC="$(CC)" sh tests/xsbuild.sh
 
@@ -1437,8 +1443,10 @@ xsteer2-memory: xsteer2-build $(BUILD)/xsconfmatch $(BUILD)/xsconnmatch $(BUILD)
 	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh memory
 	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory
 	@BUILD="$(BUILD)" sh tests/xsfdmatch.sh
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh build
 
 xsteer2-interop: xsteer2-memory
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh
 	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh
 	@BUILD="$(BUILD)" sh tests/xsnode.sh
 	@BUILD="$(BUILD)" sh tests/xsplateau.sh

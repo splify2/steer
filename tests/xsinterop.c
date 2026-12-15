@@ -21,13 +21,79 @@ int xs_interop_route(struct xs_session *, const struct xs_conf *, const uint8_t 
                      const uint8_t *, size_t);
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
+#ifdef XS_MEMORY
+#include <stdatomic.h>
+#include "xslink.h"
+extern int test_protect(void *,int);
+static struct xs_fd_control *ctl;
+static const char *destination;
+static int progress;
+static _Atomic int saved;
+static uint64_t renewed;
+static int persist(void *arg,const char *p,size_t n) {
+    (void)arg;
+    struct xs_conf c;
+    struct xs_secrets k;
+    char err[256];
+    if (xs_conf_parse(p,n,XS_ROLE_SPOKE,&c,&k,err,sizeof err)) abort();
+    xs_conf_wipe(&k);
+    if (!strcmp(c.trust.expected,"paris.test.xst")) {
+        int fd=open(destination,O_CREAT|O_TRUNC|O_WRONLY,0600);
+        if (fd<0 || write(fd,p,n)!=(ssize_t)n || close(fd)) abort();
+        saved++;
+    }
+    return 0;
+}
+static void observe(void *arg,const struct xs_fd_stats *s) {
+    (void)arg;
+    if (!s->up || !s->mtu) return;
+    if (!s->classes || !s->certificate_until || s->quic) abort();
+    if (!progress && s->requested==30000 && s->mode==2 && s->target==20000 && s->bulk) {
+        renewed=s->certificate_until+900;
+        if (!xs_fd_select(ctl,"ZZ") || xs_fd_select(ctl,"FR")) abort();
+        progress=1;
+    } else if (progress==1 && saved && !strcmp(s->node,"paris.test.xst") && s->certificate_until==renewed) {
+        progress=2;
+        if (xs_fd_refresh(ctl)) abort();
+    }
+}
+static void visit_node(void *arg,const struct xs_fd_node *node) {
+    unsigned *seen=arg;
+    if (node->modes!=1) abort();
+    if (node->selected && !strcmp(node->name,"home.test.xst")) *seen|=1;
+    if (!node->selected && !strcmp(node->country,"FR")) *seen|=2;
+}
+static int chain(const char *file,const char *out) {
+    alarm(18);
+    destination=out;
+    char raw[XS_CONF_MAX+1];
+    FILE *f=fopen(file,"r");
+    REQUIRE(f);
+    size_t n=fread(raw,1,sizeof raw,f);
+    REQUIRE(feof(f) && !fclose(f));
+    int tun[2],stop[2];
+    REQUIRE(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,tun) && !pipe(stop));
+    uint8_t ip[]={0x45,0,0,28,0,0,0,0,64,17,0x66,0x35,10,77,0,1,10,77,0,2,4,0,4,1,0,8,0,0};
+    REQUIRE(write(tun[1],ip,sizeof ip)==sizeof ip);
+    struct xs_fd_options o={.tun=tun[0],.stop=stop[0],.protect=test_protect};
+    unsigned seen=0;
+    REQUIRE(xs_fd_nodes(raw,n,visit_node,&seen)==2 && seen==3);
+    struct xs_fd_events e={.stats=observe,.profile=persist,.cache_dir=getenv("XS_CACHE")};
+    ctl=xs_fd_new();
+    REQUIRE(ctl && xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
+    xs_fd_free(ctl);
+    return 0;
+}
+#endif
 int main(int argc, char **argv) {
 #ifdef XS_MEMORY
+    if (argc==4 && !strcmp(argv[1],"chain")) return chain(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"guest")) {
         char link[XS_INVITE_MAX+2];
         REQUIRE(fgets(link,sizeof link,stdin));
         link[strcspn(link,"\r\n")]=0;
-        return xs_bootstrap(link,argv[2]);
+        struct xs_fd_options o={.protect=test_protect};
+        return xs_fd_bootstrap(&o,link,NULL,argv[2]);
     }
 #endif
     REQUIRE(argc == 5 || argc == 7);
@@ -55,7 +121,7 @@ int main(int argc, char **argv) {
     if (app) {
         int tun[2];
         REQUIRE(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,tun));
-        struct xs_fd_options options={.tun=tun[0],.stop=4};
+        struct xs_fd_options options={.tun=tun[0],.stop=4,.protect=test_protect};
         uint8_t ip[]={0x45,0,0,28,0,0,0,0,64,17,0x66,0x35,10,77,0,1,10,77,0,2,4,0,4,1,0,8,0,0};
         REQUIRE(write(tun[1],ip,sizeof ip)==sizeof ip);
         ip[11]=0x33; ip[15]=3;

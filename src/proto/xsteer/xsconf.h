@@ -122,6 +122,12 @@ struct xs_peer {
 /* Всё, что можно печатать. Секретов здесь нет ни одного — см. заголовок файла. */
 struct xs_traffic { uint8_t protocol,kind; uint16_t port; };
 struct xs_conf {
+    /* Только в памяти. Не входят в профиль или приглашение. */
+    int (*protect)(void *,int);
+    void *protect_arg;
+    uint32_t cached_kbps;
+    int64_t measured;
+    uint8_t node_modes;
     struct xs_traffic traffic[64];
     unsigned traffic_n;
     int fixed_endpoint;

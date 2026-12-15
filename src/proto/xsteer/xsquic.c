@@ -11,10 +11,23 @@
 #include "xsquic.h"
 #include "xsconf.h"
 
-/* У статических профилей без net1 нет ngtcp2. */
+/* В статической сборке ngtcp2 подключается флагом STEER_XS_QUIC. */
 #if defined(STEER_NET1_PLUGIN_xsteer) || defined(QC_WITH_SERVER) || defined(STEER_LIBSTEER) || defined(STEER_XS_QUIC)
 
+struct queued_dg {
+    struct queued_dg *next;
+    uint64_t at;
+    size_t n;
+    uint8_t packet[];
+};
+struct dg_queue {
+    struct queued_dg *first,*last;
+    unsigned count;
+};
 struct bridge {
+    struct dg_queue out[2];
+    unsigned burst;
+    int app_dg;
     struct qc *q;
     struct bridge *next;
     int client;
@@ -35,6 +48,55 @@ int xs_quic_stats(int fd, struct qc_stats *out) {
     int rc=b?0:-1;
     pthread_mutex_unlock(&lock);
     return rc;
+}
+
+/* Только зашифрованные пакеты. dg служит для пробуждения цикла
+ * и приёма DATAGRAM. Для отдельной службы xlossless остаётся обычный
+ * двусторонний пакетный сокет. */
+static uint64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000+(uint64_t)t.tv_nsec/1000;
+}
+int xs_quic_send(int fd,int dg,const uint8_t *p,size_t n,int fast) {
+    struct queued_dg *v=malloc(sizeof *v+n);
+    if (!v) return -1;
+    *v=(struct queued_dg){.at=now_us(),.n=n};
+    memcpy(v->packet,p,n);
+    pthread_mutex_lock(&lock);
+    struct bridge *b=head;
+    while (b && (b->client!=fd || b->app_dg!=dg)) b=b->next;
+    if (!b || b->out[!!fast].count>=(fast ? 16u : 32u)) {
+        pthread_mutex_unlock(&lock);
+        free(v);
+        return -1;
+    }
+    int wake=!b->out[0].count && !b->out[1].count;
+    struct dg_queue *q=&b->out[!!fast];
+    if (q->last) q->last->next=v;
+    else q->first=v;
+    q->last=v;
+    q->count++;
+    pthread_mutex_unlock(&lock);
+    if (wake) (void)send(dg,"",0,MSG_DONTWAIT|MSG_NOSIGNAL);
+    return 0;
+}
+static int send_queued(struct bridge *b) {
+    pthread_mutex_lock(&lock);
+    int fast=b->out[1].count && (b->burst<8 || !b->out[0].count);
+    struct dg_queue *q=b->out+fast;
+    struct queued_dg *v=q->first;
+    if (v) {
+        b->burst=fast ? b->burst+1 : 0;
+        q->first=v->next;
+        if (!--q->count) q->last=NULL;
+    }
+    pthread_mutex_unlock(&lock);
+    if (!v) return 0;
+    if (now_us()-v->at<=(fast ? 40000u : 100000u))
+        (void)qc_datagram_send(b->q,v->packet,v->n);
+    free(v);
+    return 1;
 }
 
 static void ready(void *arg) { ((struct bridge *)arg)->ready = 1; }
@@ -89,7 +151,7 @@ static void *pump(void *arg) {
             [0] = { .fd = qc_fd(b->q), .events = POLLIN },
             { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
         };
-        int ms = qc_timeout_ms(b->q);
+        int ms = b->dg>=0 && send_queued(b) ? 0 : qc_timeout_ms(b->q);
         int rc = poll(f, 3, ms < 0 || ms > 1000 ? 1000 : ms);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP))) break;
@@ -122,6 +184,11 @@ static void *pump(void *arg) {
     while (*ptr!=b) ptr=&(*ptr)->next;
     *ptr=b->next;
     pthread_mutex_unlock(&lock);
+    for (unsigned i=0;i<2;i++) while (b->out[i].first) {
+        struct queued_dg *v=b->out[i].first;
+        b->out[i].first=v->next;
+        free(v);
+    }
     qc_close(b->q, 0);
     qc_free(b->q);
     close(b->fd);
@@ -137,7 +204,7 @@ static int start(struct bridge *b, int *dg) {
         *dg = -1;
         if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) goto fail;
         b->dg = pair[0];
-        *dg = pair[1];
+        b->app_dg=*dg=pair[1];
         for (int j = 0; j < 2; j++) setsockopt(pair[j], SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap));
     }
     if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd)) {
@@ -158,7 +225,7 @@ fail:
     return -1;
 }
 
-int xs_quic_connect(const struct qc_cfg *cfg, int *dg) {
+static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx) {
     struct bridge *b = calloc(1, sizeof(*b));
     if (!b) return -1;
     struct qc_cfg c = *cfg;
@@ -170,7 +237,7 @@ int xs_quic_connect(const struct qc_cfg *cfg, int *dg) {
     c.send_buf = 256 * 1024;
     c.early_data = 0;
     c.bbr = !c.brutal_bps;
-    if (qc_open(&c, &ops, b, &b->q)) { free(b); return -1; }
+    if (qc_open_prepared(&c, &ops, b, &b->q, cfx ? cfx->protect : NULL, cfx ? cfx->protect_arg : NULL)) { free(b); return -1; }
     return start(b, dg);
 }
 
@@ -189,10 +256,17 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 }
 #endif
 #else
+int xs_quic_send(int fd,int dg,const uint8_t *p,size_t n,int fast) {
+    (void)fd; (void)dg; (void)p; (void)n; (void)fast; return -1;
+}
 int xs_quic_stats(int fd, struct qc_stats *out) { (void)fd; (void)out; return -1; }
-int xs_quic_connect(const struct qc_cfg *cfg, int *dg) { (void)cfg; (void)dg; return -1; }
+static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx) { (void)cfx; (void)cfg; (void)dg; return -1; }
 #endif
 
+
+int xs_quic_connect(const struct qc_cfg *cfg, int *dg) {
+    return connect_quic(cfg,dg,NULL);
+}
 
 static void root_pem(const struct xs_conf *c, char *pem) {
     strcpy(pem,"-----BEGIN CERTIFICATE-----\n");
@@ -212,7 +286,7 @@ static const char *server_name(const struct xs_conf *c, const char *host) {
 }
 
 int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
-    if (!*c->tls_name) return xs_quic_connect(q,dg);
+    if (!*c->tls_name) return connect_quic(q,dg,c);
     if (!q->host || !*q->host) return -1;
     char pem[sizeof c->tls_ca + 128];
     struct qc_cfg cfg=*q;
@@ -224,7 +298,7 @@ int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
         cfg.ca_pem=(const uint8_t *)pem;
         cfg.ca_pem_n=strlen(pem);
     }
-    return xs_quic_connect(&cfg,dg);
+    return connect_quic(&cfg,dg,c);
 }
 
 #include "tlsstream.h"

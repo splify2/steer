@@ -1,10 +1,10 @@
 /* Сверяется с internal/qos в Go. Читаем только заголовки IPv4, TCP и UDP.
- * Память выделяем по мере появления потоков и пропусков. Очереди отправки
- * остаются у воркеров, отдельного планировщика Go здесь нет. */
+ * Память выделяем по мере появления потоков, пакетов и пропусков. */
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "xsqos.h"
+#include "xswire.h"
 
 struct direction {
     long long at;
@@ -31,7 +31,25 @@ struct order {
     struct pending *head;
     unsigned count;
 };
+struct packet {
+    struct packet *next;
+    uint64_t at;
+    size_t n;
+    uint8_t data[];
+};
+struct fifo {
+    struct packet *first,*last;
+    unsigned n;
+};
+struct lane {
+    struct fifo fifo[3];
+    unsigned urgent,ordinary,total;
+    int mode;
+    uint64_t priority_until;
+};
 struct xq_table {
+    struct lane lane[XS_CONNS_MAX];
+    uint64_t delay;
     pthread_mutex_t lock,order_lock;
     struct flow *bucket[2048];
     long long sweep, tick;
@@ -70,6 +88,7 @@ static void sweep(struct xq_table *t,long long now,int all) {
 void xq_destroy(struct xq_table *t) {
     if (!t) return;
     sweep(t,0,1);
+    for (unsigned i=0;i<XS_CONNS_MAX;i++) xq_lane(t,i,0);
     for (unsigned i=0;i<1024;i++) while (t->order[i].head) {
         struct pending *p=t->order[i].head;
         t->order[i].head=p->next;
@@ -159,7 +178,7 @@ unsigned xq_report(struct xq_table *t,uint8_t *out,long long now) {
         put(out+12,t->before,8);
         put(out+20,t->before-t->recovered,8);
         put(out+28,t->recovered,8);
-        put(out+36,0,8);
+        put(out+36,t->delay,8);
     }
     pthread_mutex_unlock(&t->lock);
     return count[XQ_BULK];
@@ -296,4 +315,124 @@ int xq_decode(struct xq_table *t,struct xq_fec *f,const uint8_t *p,size_t n,long
         emit(arg,g->data,g->size);
     }
     return 0;
+}
+
+/* Смена пути и выбор очереди под одной блокировкой. Пакеты старого
+ * сеанса никогда не уходят после смены выхода или профиля. */
+unsigned xq_lane(struct xq_table *t,unsigned id,int mode) {
+    pthread_mutex_lock(&t->lock);
+    struct lane *l=t->lane+id;
+    unsigned dropped=l->total;
+    for (int i=0;i<3;i++) {
+        struct packet *p=l->fifo[i].first;
+        while (p) {
+            struct packet *next=p->next;
+            free(p);
+            p=next;
+        }
+    }
+    *l=(struct lane){.mode=mode};
+    pthread_mutex_unlock(&t->lock);
+    return dropped;
+}
+
+/* Как internal/qos.Paths. Первый прямой QUIC резервируем на 2 с.
+ * Номера для чередования пакетов bulk выдаёт только хаб. */
+int xq_push(struct xq_table *t,int kind,uint32_t hash,const uint8_t *p,size_t n,uint64_t us,int *wake) {
+    static const unsigned limit[]={128,32,512};
+    if (n>2039 || (unsigned)kind>2) return -1;
+    unsigned ids[XS_CONNS_MAX], count=0;
+    int rc=-1;
+    pthread_mutex_lock(&t->lock);
+    for (unsigned i=0;i<XS_CONNS_MAX;i++) if (t->lane[i].mode) {
+        ids[count]=i;
+        if (count && t->lane[i].mode>t->lane[ids[0]].mode) {
+            ids[count]=ids[0];
+            ids[0]=i;
+        }
+        count++;
+    }
+    if (!count) goto done;
+    struct lane *first=&t->lane[ids[0]];
+    unsigned id=ids[0];
+    if (kind==XQ_FAST) first->priority_until=us+2000000;
+    else {
+        unsigned skip=count>1 && (first->priority_until>us || (kind==XQ_BULK && count>2));
+        id=ids[skip+hash%(count-skip)];
+    }
+    struct lane *l=t->lane+id;
+    struct fifo *f=l->fifo+kind;
+    if (f->n>=limit[kind]) goto done;
+    struct packet *v=malloc(sizeof *v+n);
+    if (!v) goto done;
+    *v=(struct packet){.at=us,.n=n};
+    memcpy(v->data,p,n);
+    if (f->last) f->last->next=v;
+    else f->first=v;
+    f->last=v;
+    f->n++;
+    *wake=!l->total || (kind==XQ_FAST && f->n==1);
+    l->total++;
+    rc=(int)id;
+done:
+    pthread_mutex_unlock(&t->lock);
+    return rc;
+}
+
+int xq_ready(struct xq_table *t,unsigned id) {
+    pthread_mutex_lock(&t->lock);
+    int ready=t->lane[id].total!=0;
+    pthread_mutex_unlock(&t->lock);
+    return ready;
+}
+
+/* Восемь срочных подряд, четыре обычных до очередного bulk. */
+static int pop(struct xq_table *t,unsigned id,uint8_t *p,size_t cap,int *kind,uint64_t us,int fast) {
+    pthread_mutex_lock(&t->lock);
+    struct lane *l=t->lane+id;
+    struct fifo *q=l->fifo;
+    if (!l->total) { pthread_mutex_unlock(&t->lock); return 0; }
+    int k=l->urgent<8 && q[XQ_FAST].n ? XQ_FAST :
+          l->ordinary<4 && q[XQ_NORMAL].n ? XQ_NORMAL :
+          q[XQ_BULK].n ? XQ_BULK : q[XQ_NORMAL].n ? XQ_NORMAL : XQ_FAST;
+    struct packet *v=q[k].first;
+    if (fast && (k!=XQ_FAST || v->n>1100)) {
+        pthread_mutex_unlock(&t->lock);
+        return 0;
+    }
+    q[k].first=v->next;
+    if (!--q[k].n) q[k].last=NULL;
+    l->total--;
+    int drop=v->n>cap;
+    if (k==XQ_FAST) {
+        l->urgent++;
+        t->delay=us-v->at;
+        if (t->delay>40000) drop=1;
+    } else {
+        l->urgent=0;
+        l->ordinary=k==XQ_BULK ? 0 : l->ordinary+1;
+    }
+    pthread_mutex_unlock(&t->lock);
+    *kind=k;
+    int n=drop ? -1 : (int)v->n;
+    if (!drop) memcpy(p,v->data,v->n);
+    free(v);
+    return n;
+}
+
+int xq_pop(struct xq_table *t,unsigned id,uint8_t *p,size_t cap,int *kind,uint64_t us) {
+    return pop(t,id,p,cap,kind,us,0);
+}
+
+int xq_fast(struct xq_table *t,unsigned id,uint8_t *p,size_t cap,uint64_t us) {
+    int kind;
+    return pop(t,id,p,cap,&kind,us,1);
+}
+
+uint32_t xq_rate(uint32_t *sample,uint32_t delivered,int bulk) {
+    uint32_t previous=*sample;
+    *sample=bulk && delivered>=256 ? delivered : 0;
+    if (!previous || !*sample) return 0;
+    uint32_t rate=previous>delivered ? previous : delivered;
+    return rate>10000000 ? 10000000 : rate;
 }

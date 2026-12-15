@@ -1,0 +1,37 @@
+#ifndef STEER_XSRATE_H
+#define STEER_XSRATE_H
+#include "xsconf.h"
+
+/* conf.ReceiveHistory. Сохранённое значение никогда не экспортируется в xs2. */
+static inline uint32_t xs_rate(const struct xs_conf *c,int64_t now) {
+    if (c->receive_kbps) return c->receive_kbps;
+    return c->measured>0 && now>=c->measured && now-c->measured<86400 &&
+           c->cached_kbps<=10000000 ? c->cached_kbps : 0;
+}
+static inline void xs_record(struct xs_conf *c,int64_t now,uint32_t kbps) {
+    if (c->receive_kbps) return;
+    uint32_t old=xs_rate(c,now);
+    if (kbps>10000000) kbps=10000000;
+    c->cached_kbps=old ? (old+3*kbps)/4 : kbps;
+    c->measured=now;
+}
+
+struct xs_probe_rate {
+    uint64_t start, bytes;
+    unsigned worker;
+    int multiple;
+    uint32_t rate;
+};
+static inline uint32_t xs_sample_piece(struct xs_probe_rate *p,uint64_t now,unsigned worker,size_t n) {
+    if (p->rate) return 0;
+    if (!p->bytes) p->worker=worker;
+    else if (p->worker!=worker) p->multiple=1;
+    p->bytes+=n;
+    if (!p->multiple || now<p->start+1000 || p->bytes<524288) return 0;
+    uint64_t value=p->bytes*8/(now-p->start);
+    p->rate=value>10000000 ? 10000000 : (uint32_t)value;
+    return p->rate;
+}
+void xs_history_load(struct xs_conf *,const char *dir);
+void xs_history_save(const struct xs_conf *,const char *dir);
+#endif

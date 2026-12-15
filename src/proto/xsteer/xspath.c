@@ -144,21 +144,23 @@ void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t 
     if (++m->age > 150 || r->rate > m->peak) { m->peak = r->rate; m->age = 0; }
     r->bottleneck = stats.estimate ? stats.estimate : m->peak;
 }
-void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now) {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static struct {uint32_t rate; uint64_t at;} path[XS_PEERS_MAX * XS_CONNS_MAX];
-    static uint32_t peak;
-    static uint64_t at;
-    if (slot >= XS_PEERS_MAX * XS_CONNS_MAX) return;
+void xp_capacity(struct xp_capacity *state,struct xp_cap *c,unsigned slot,uint32_t rate,uint64_t now) {
+    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+    static struct xp_capacity hub;
+    if (!state) state=&hub;
+    if (slot>=XS_PEERS_MAX*XS_CONNS_MAX) return;
     pthread_mutex_lock(&lock);
-    path[slot].rate = rate;
-    path[slot].at = now;
-    uint64_t sum = 0;
-    for (unsigned i=0; i<XS_PEERS_MAX*XS_CONNS_MAX; i++)
-        if (now < path[i].at+6000) sum += path[i].rate;
-    if (sum > peak || now > at+300000) { peak=clamp32(sum); at=now; }
-    c->uplink = peak;
-    c->busy = clamp32(sum-rate);
+    state->path[slot].rate=rate;
+    state->path[slot].at=now;
+    uint64_t sum=0;
+    for (unsigned i=0;i<XS_PEERS_MAX*XS_CONNS_MAX;i++)
+        if (now<state->path[i].at+6000) sum+=state->path[i].rate;
+    if (sum>state->peak || now>state->at+300000) {
+        state->peak=clamp32(sum);
+        state->at=now;
+    }
+    c->uplink=state->peak;
+    c->busy=clamp32(sum-rate);
     pthread_mutex_unlock(&lock);
 }
 static int valid_sni(const char *name, size_t size) {
@@ -340,6 +342,7 @@ int xs_bind_node(struct xs_conf *c) {
             if (!*v->name && (strcmp(ip,pe->endpoint) || v->port!=pe->endpoint_port)) continue;
             strcpy(pe->endpoint,ip);
             pe->endpoint_port=v->port;
+            c->node_modes=v->modes;
             rc=0;
             break;
         }

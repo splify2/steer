@@ -240,7 +240,14 @@ Transport = tcp
 	run(link, true, "xsteer-bootstrap", file+".bad")
 	fmt.Printf("XSN5, нод %d, профиль %d байт, Go → C → Go, подмена отклонена\n", count, len(raw))
 }
-func main() { profile(2); profile(20); profile(256) }
+func main() {
+	profile(2)
+	profile(20)
+	profile(256)
+	if len(os.Args) > 3 {
+		fdChain()
+	}
+}
 
 // HTTPS поверх пары без IP. В ответе XSB3 выдаём гостю подписанный каталог
 // без сертификата устройства. Выдачу после одобрения проверяет сетевой стенд.
@@ -270,6 +277,7 @@ func guest(path string, root, der, nodes []byte) {
 	check(parent.SetDeadline(time.Now().Add(10 * time.Second)))
 	child := os.NewFile(uintptr(pair[1]), "steer")
 	cmd := exec.Command(os.Args[3], "guest", path)
+	cmd.Env = append(os.Environ(), "XS_GUEST=1")
 	cmd.ExtraFiles = []*os.File{child}
 	cmd.Stdin = strings.NewReader(link)
 	cmd.Stderr = os.Stderr

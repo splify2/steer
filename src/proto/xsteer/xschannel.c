@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "xschannel.h"
+#include "xsrate.h"
 #include "xswire.h"
 #include "wipe.h"
 #include "scrypto.h"
@@ -86,8 +87,8 @@ int xs_session_open(int conn_id, struct xs_session *s, int fd, const struct xs_c
     s->channel.mask = mask;
     s->channel.mode = mode;
     if (!server && (mask == XS_TUN || mask == XS_DOWN || mode == XS_TEST_PATH)) {
-        s->channel.receive = mask == XS_TUN;
-        s->channel.receive_kbps = c->receive_kbps;
+        s->channel.receive = mask == XS_TUN || mask == XS_DOWN;
+        s->channel.receive_kbps = xs_rate(c,time(NULL));
     }
     struct xs_hs hs = {0};
     int rc = handshake(s, &hs, c, sec, server);

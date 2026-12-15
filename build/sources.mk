@@ -43,7 +43,7 @@ THIRD_DIRS := src/third_party/libyaml
 PLUGMGR_DIRS := src/pluginmgr
 INC_DIRS  := $(CORE_DIRS) $(PROFILE_DIRS) $(EXT_DIRS) $(CLIENT_DIRS) $(THIRD_DIRS) $(PLUGMGR_DIRS)
 # Каталоги, которых нет в сборке телефона (Android.bp их не подключает: hysteria2 и протоколы прокси
-# в профиль android не входят, телефон не собирает ни QUIC-клиента, ни модули steer-hysteria2 и
+# в профиль android не входят, телефон собирает QUIC для xsteer без модулей steer-hysteria2 и
 # steer-proxy). tests/buildmatch.sh сверяет
 # Android.bp с INC_DIRS за вычетом этого списка.
 PHONE_SKIP_DIRS := src/net1 src/proto/hysteria2 src/proto/proxy src/proto/warp src/pluginmgr
@@ -253,7 +253,9 @@ PROFILE_server   := $(CORE_SRC) $(XS_COMMON_SRC) $(EXT_SERVER_SRC) src/profile/s
 # Телефон: тот же состав, что расширенный роутерный (Android.bp, цель steer), и манифесты вкомпилированных
 # плагинов: каталога плагинов на телефоне в 2.1 нет.
 PKEMBED_SRC := src/plugkit/pkembed.c
-PROFILE_android  := $(PROFILE_extended) $(PKEMBED_SRC) src/proto/quic/qcssl.c
+PROFILE_extended_tls := $(PROFILE_extended) src/proto/quic/qcssl.c
+PROFILE_extended_quic := $(PROFILE_extended_tls) src/proto/quic/quic.c
+PROFILE_android  := $(PROFILE_extended_quic) $(PKEMBED_SRC)
 
 # ---- РАЗДЕЛЯЕМАЯ СБОРКА РОУТЕРА (шаг 4 выпуска 1.10, docs/architecture.md, «Сборки») ----------
 #
@@ -457,9 +459,11 @@ CLIENT_SRC := src/client/main.c src/lib/ctlcall.c $(PLATFORM_SRC)
 
 # Ключей профилей нет (шапка файла): всё, чем профили различаются, — их списки выше.
 PROFILE_DEFS_base     :=
+PROFILE_DEFS_extended_tls := -DSTEER_XS_TCP_ONLY
+PROFILE_DEFS_extended_quic := -DSTEER_XS_QUIC
 PROFILE_DEFS_extended :=
 PROFILE_DEFS_server   :=
 # Телефон — не профиль, а платформа (src/platform): код обеих платформ есть в любой сборке, а
 # ключ задаёт только умолчание выбора при запуске — прошивка ведёт себя как телефон, где бы ни
 # запустилась. --platform и STEER_PLATFORM его переопределяют.
-PROFILE_DEFS_android  := -DSTEER_DEFAULT_PLATFORM=android -DSTEER_XS_TCP_ONLY
+PROFILE_DEFS_android  := -DSTEER_DEFAULT_PLATFORM=android -DSTEER_XS_QUIC

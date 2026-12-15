@@ -2,11 +2,7 @@
  * В версии 1 доступны поддельный TCP и поток. В версии 2 один читатель
  * TUN раздаёт пакеты потокам TCP или QUIC. Обновление профиля и пробы
  * xlink живут отдельно от цикла пакетов. Смена эпох обходится без нового
- * рукопожатия. Вход по готовому дескриптору ограничен одним соединением.
- *
- * Чего здесь нет. История пропускной способности отдельных сетей
- * не сохраняется. Очереди воркеров ограничены сокетами, при переполнении
- * пакет теряется. Управление устройством приложения остаётся у хоста. */
+ * рукопожатия. Устройством приложения владеет хост. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +33,7 @@
 #include "xschannel.h"
 #include "xsfd.h"
 #include "xsqos.h"
+#include "xsrate.h"
 #include <sys/uio.h>
 #include "xsquic.h"
 #include "xsmesh.h"
@@ -123,9 +120,11 @@ struct path_job {
     unsigned round;
     long long generation;
     struct xs_session *next;
+    pthread_t thread;
     _Atomic int done;
+    _Atomic int *busy,*stop;
 };
-static _Atomic int path_busy;
+
 struct path_state {
     struct xp_assembly assembly;
     struct xp_meter meter;
@@ -133,7 +132,7 @@ struct path_state {
     struct xp_list list;
     struct xp_report report;
     struct xp_cap remote;
-    uint32_t seq, reply, shelf, round, sample, delivered, target;
+    uint32_t seq, reply, shelf, round, sample, delivered, target, loss, mode;
     long long sent, retry, log_after;
     struct path_job *job;
     struct xs_session *active;
@@ -152,7 +151,7 @@ static unsigned alternatives(struct path_job *j, struct xp_path paths[3]) {
     if (j->back) return count;
     struct xp_path alt=j->home;
     alt.transport=(uint8_t)(3-alt.transport);
-    if (!same_path(&alt,&j->current)) paths[count++]=alt;
+    if ((!j->cfg.node_modes || (j->cfg.node_modes&alt.transport)) && !same_path(&alt,&j->current)) paths[count++]=alt;
     uint64_t now=(uint64_t)time(NULL);
     if (j->list.end<=now || j->list.start>now) return count;
     for (unsigned i=0;i<j->list.count;i++) {
@@ -196,6 +195,7 @@ static void *path_search(void *arg) {
     unsigned count=alternatives(j,paths);
     uint64_t top=0;
     for (unsigned i=0;i<count;i++) {
+        if (*j->stop) goto done;
         struct xp_quality q;
         if (xp_probe(&j->dial,&paths[i],0,&j->report,&q) ||
             !xp_better(q,base,j->back,j->report.shelf)) continue;
@@ -203,7 +203,7 @@ static void *path_search(void *arg) {
         uint64_t score=(uint64_t)q.rate*100000/(100000+(uint64_t)q.rtt);
         if (score>top) { top=score; j->quality=q; j->best=paths[i]; }
     }
-    if (!top) goto done;
+    if (!top || *j->stop) goto done;
     if ((j->best.addr.s_addr!=j->home.addr.s_addr || j->best.port!=j->home.port) &&
         j->list.end<=(uint64_t)time(NULL)) goto done;
     int fd=xp_dial_tun(&j->dial,&j->best,&j->dg);
@@ -216,7 +216,7 @@ static void *path_search(void *arg) {
         j->next=NULL;
     }
 done:
-    path_busy=0;
+    *j->busy=0;
     j->done=1;
     return NULL;
 }
@@ -235,9 +235,10 @@ struct spoke {
     struct xq_fec fec;
     uint64_t dg_sent,dg_received;
     const struct xs_fd_options *app;
-    long long priority_until;
+    struct xs_runtime *run;
+    unsigned generation;
     struct xs_datagrams packets;
-    int dg;
+    int dg, fast;
     struct path_state path;
     /* Конфигурация и секреты — ОДНИ на все воркеры, по указателю. Копия у каждого означала бы
      * четыре копии приватного ключа в памяти вместо одной. */
@@ -344,19 +345,39 @@ struct spoke {
 /* Воркеры пира. Статические, а не на стеке: в каждом по 50 КБ буферов. */
 static struct spoke g_sp[XS_CONNS_MAX];
 static int g_conns = 1;
-/* Обновление идёт по отдельной сессии, цикл TUN не ждёт сеть и диск. */
-static pthread_mutex_t profile_lock=PTHREAD_MUTEX_INITIALIZER;
-static struct xs_conf published;
-static struct xs_deny network_crl={ .lock=PTHREAD_MUTEX_INITIALIZER };
-static _Atomic unsigned profile_generation;
-static _Atomic int blocked;
-static char *profile_path;
+struct spoke_stats {
+    unsigned long long up_pkts, up_bytes, down_pkts, down_bytes, dropped, resets;
+    long long handshake_at;
+    int up, monitored;
+    struct xp_report path;
+    struct xp_cap remote;
+};
 
+/* Состояние ограничено временем одного запуска. Внешний дескриптор
+ * управления можно использовать повторно после возврата xs_run_fd_ex. */
+struct xs_runtime {
+    pthread_mutex_t lock;
+    struct xs_conf published;
+    struct xp_capacity capacity;
+    const struct xs_conf *initial;
+    struct xs_deny crl;
+    struct spoke_stats stats[XS_CONNS_MAX];
+    const struct xs_fd_events *events;
+    const char *cache;
+    int wake[XS_CONNS_MAX][2];
+    _Atomic unsigned generation;
+    _Atomic int history_dirty;
+    _Atomic int target, updating, stop, blocked, busy, refresh, dirty;
+    _Atomic int live[XS_CONNS_MAX];
+};
+struct xs_fd_control {
+    pthread_mutex_t lock;
+    struct xs_runtime *run;
+};
+static char *profile_path;
+static int run_group(struct spoke *,struct xs_fd_control *,const struct xs_fd_events *);
 static void *profile_loop(void *arg);
-/* Единственный читатель TUN раздаёт целые IP-пакеты по хешу потока.
- * Вторичные очереди существуют только внутри процесса. */
-static int flow_pair[XS_CONNS_MAX][2];
-static _Atomic int flow_live[XS_CONNS_MAX], flow_target = 1, updating;
+
 struct plateau {
     long long since, last, low;
     uint64_t lo, hi;
@@ -387,37 +408,21 @@ static int scale_sample(struct plateau *p, long long now, uint64_t rate, int lim
     return p->expanded ? XS_CONNS_MAX : 1;
 }
 
-static ssize_t flow_read(struct spoke *s, uint8_t *b, size_t cap, long long now, int *priority) {
-    *priority = 0;
-    if (!s->conf->trust.enabled) return tun_read_packet(&s->tun,b,cap);
-    if (s->conn_id) {
-        struct iovec v[2]={{priority,sizeof *priority},{b,cap}};
-        ssize_t n=readv(flow_pair[s->conn_id][1],v,2);
-        return n>(ssize_t)sizeof *priority ? n-(ssize_t)sizeof *priority : -1;
-    }
-    for (unsigned i=0; i<32; i++) {
-        ssize_t n = tun_read_packet(&s->tun, b, cap);
-        if (n <= 0) return n;
-        /* Классификация выполняется один раз, до распределения потоков.
-         * Срочный пакет остаётся на основном пути и может уйти DATAGRAM. */
-        *priority=xq_observe(s->flows,s->conf,b,(size_t)n,now);
-        if (*priority==XQ_FAST) {
-            s->priority_until = now + 2000;
-            *priority = 1;
-            return n;
+/* Единственный читатель TUN. Труба будит писателя при переходе от
+ * пустой очереди к непустой, сами пакеты остаются в очередях классов. */
+static void enqueue(struct spoke *s,long long now) {
+    uint8_t pkt[2048];
+    for (unsigned i=0;i<32;i++) {
+        ssize_t n=tun_read_packet(&s->tun,pkt,(size_t)s->mtu);
+        if (n<=0) break;
+        int wake=0, kind=xq_observe(s->flows,s->conf,pkt,(size_t)n,now);
+        int id=xq_push(s->flows,kind,xs_flow_hash(pkt,(size_t)n),pkt,(size_t)n,xp_us(),&wake);
+        if (id<0) s->dropped++;
+        else if (id && wake) {
+            ssize_t rc=write(s->run->wake[id][1],"x",1);
+            (void)rc;
         }
-        if (s->app || flow_target == 1) return n;
-        unsigned ids[XS_CONNS_MAX], count = 0;
-        if (now >= s->priority_until && (*priority!=XQ_BULK || flow_target<=2)) ids[count++] = 0;
-        for (unsigned j = 1; j < XS_CONNS_MAX; j++)
-            if (flow_live[j]) ids[count++] = j;
-        if (!count) return n;
-        unsigned id = ids[xs_flow_hash(b, (size_t)n) % count];
-        if (!id) return n;
-        struct iovec v[2]={{priority,sizeof *priority},{b,(size_t)n}};
-        if (writev(flow_pair[id][0],v,2)!=n+(ssize_t)sizeof *priority) s->dropped++;
     }
-    return -1;
 }
 
 /* Конфигурация и секреты — по одному экземпляру на процесс. */
@@ -436,26 +441,62 @@ static char *g_state_key;
 /* Снимки передаются при смене состояния и по таймеру. Так даже на 32-битном
  * роутере счётчик читается целиком, без блокировки на каждом пакете. */
 static pthread_mutex_t g_stats_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct spoke_stats {
-    unsigned long long up_pkts, up_bytes, down_pkts, down_bytes, dropped, resets;
-    long long handshake_at;
-    int up, monitored;
-    struct xp_report path;
-    struct xp_cap remote;
-} g_stats[XS_CONNS_MAX];
+static struct spoke_stats g_stats[XS_CONNS_MAX];
 
 static void stats_publish(const struct spoke *s) {
     pthread_mutex_lock(&g_stats_lock);
-    g_stats[s->conn_id] = (struct spoke_stats){
+    struct spoke_stats *v=s->app ? s->run->stats : g_stats;
+    v[s->conn_id] = (struct spoke_stats){
         s->up_pkts, s->up_bytes, s->down_pkts, s->down_bytes, s->dropped, s->resets,
         s->handshake_at, s->up, s->channel.mode == XS_PATH, s->path.report, s->path.remote
     };
     pthread_mutex_unlock(&g_stats_lock);
 }
 
+static uint64_t stat_number(const uint8_t *p,unsigned n) {
+    uint64_t v=0;
+    while (n--) v=(v<<8)|*p++;
+    return v;
+}
+
+static void app_stats(struct spoke *s) {
+    const struct xs_fd_events *events=s->run->events;
+    if (s->conn_id || !events || !events->stats) return;
+    struct xs_fd_stats out={.mtu=s->up?s->mtu:0,.quic=s->quic,.datagram=!!s->packets.service,
+        .classes=s->channel.classes,.requested=s->channel.receive_kbps,.target=s->path.target,
+        .delivered=s->path.delivered,.mode=(int)s->path.mode,.loss=s->path.loss,
+        .rtt_us=s->path.report.rtt,.catalog_serial=s->path.list.serial};
+    strcpy(out.node,s->conf->trust.expected);
+    strcpy(out.entry,*s->path.current.name ? s->path.current.name : out.node);
+    const uint8_t *leaf=xs_leaf(&s->conf->trust,NULL);
+    if (leaf) out.certificate_until=stat_number(leaf+16,8);
+    if (s->flows) {
+        uint8_t b[44];
+        xq_report(s->flows,b,xs_now_ms());
+        out.normal=(uint32_t)stat_number(b,4);
+        out.fast=(uint32_t)stat_number(b+4,4);
+        out.bulk=(uint32_t)stat_number(b+8,4);
+        out.recovered=stat_number(b+28,8);
+        out.queue_us=stat_number(b+36,8);
+    }
+    pthread_mutex_lock(&g_stats_lock);
+    for (unsigned i=0;i<XS_CONNS_MAX;i++) {
+        const struct spoke_stats *v=s->run->stats+i;
+        out.up+=v->up;
+        out.tx_packets+=v->up_pkts;
+        out.rx_packets+=v->down_pkts;
+        out.tx_bytes+=v->up_bytes;
+        out.rx_bytes+=v->down_bytes;
+        out.dropped+=v->dropped;
+        out.resets+=v->resets;
+    }
+    pthread_mutex_unlock(&g_stats_lock);
+    events->stats(s->app->arg,&out);
+}
+
 static void state_write(struct spoke *s) {
-    if (s->app) return;
     stats_publish(s);
+    if (s->app) { app_stats(s); return; }
     /* Файл и ключ последнего события принадлежат только первому воркеру. */
     if (s->conn_id) return;
     const struct pk_out *po = pk_out();
@@ -523,6 +564,15 @@ static void state_write(struct spoke *s) {
     if (s->channel.receive) fprintf(f,",\"receive_kbps\":%u,\"delivered_kbps\":%u,\"target_kbps\":%u",
             s->channel.receive_kbps,s->path.delivered,s->path.target);
     if (s->conf->trust.enabled) fprintf(f, ",\"transport\":\"%s\"", s->quic ? "quic" : "tcp");
+    if (s->flows) {
+        uint8_t q[44];
+        xq_report(s->flows,q,xs_now_ms());
+        fprintf(f,",\"datagram\":%s,\"mode\":%u,\"loss_permille\":%u,"
+                "\"normal\":%u,\"fast\":%u,\"bulk\":%u,\"queue_us\":%llu,\"recovered\":%llu",
+                s->packets.service ? "true" : "false",s->path.mode,s->path.loss,
+                (unsigned)stat_number(q,4),(unsigned)stat_number(q+4,4),(unsigned)stat_number(q+8,4),
+                (unsigned long long)stat_number(q+36,8),(unsigned long long)stat_number(q+28,8));
+    }
     xs_identity_json(f,s->conf);
     if (s->channel.mode==XS_PATH) {
         struct spoke_stats snapshot[XS_CONNS_MAX];
@@ -791,7 +841,7 @@ static int do_handshake(struct spoke *s) {
     s->last_drops = s->reasm.dropped;
     s->up = 1;
     if (!s->app) xs_emit_up(s);
-    else if (s->app->state) s->app->state(s->app->arg,s->mtu_agreed);
+
     s->handshake_at = xs_now_ms();
     fprintf(stderr, LOG_I "рукопожатие с хабом прошло, порт %u, шифр %s\n", s->conn.sport,
             s->tx.aead == TLS13_AEAD_AES128 ? "AES-128-GCM" : "ChaCha20-Poly1305");
@@ -827,7 +877,11 @@ static void mtu_apply(struct spoke *s, const char *dev, int mtu, const char *why
      * из провода, и проверять его надо против своих пределов, а не только против другого числа
      * из настроек. */
     mtu = xs_mtu_clamp(mtu);
-    if (s->app) { s->mtu=mtu; return; }
+    if (s->app) {
+        s->mtu=mtu;
+        if (!s->conn_id && s->app->state) s->app->state(s->app->arg,mtu);
+        return;
+    }
     if (mtu == s->mtu) return;
     /* Устройство одно на все соединения, поэтому МЕНЯЕТ его только воркер 0 — тот же, что ведёт
      * пробой пути. Иначе несколько потоков дёргали бы `ip link` с разными числами, и на
@@ -982,7 +1036,7 @@ static void session_down_why(struct spoke *s, const char *why) {
     memset(&s->rx, 0, sizeof(s->rx));
     s->up = 0;
     s->mtu_told = 0;
-    if (s->conn_id) stats_publish(s);
+    if (s->conn_id || s->app) stats_publish(s);
     xs_conn_close(&s->conn);
 }
 
@@ -1206,6 +1260,11 @@ static void *worker_main(void *arg);
  * лишний поток сделал туннель ХУЖЕ, чем без него — работающее соединение 0 умерло бы вместе с
  * ним. Пауза та же, что у respawn у procd, чтобы ритм попыток был одинаковым. */
 static int worker_give_up(struct spoke *s) {
+    if (s->app) {
+        struct pollfd f={.fd=s->app->stop,.events=POLLIN};
+        for (int i=0;i<10 && !s->run->stop;i++) if (poll(&f,1,100)>0) break;
+        return 0;
+    }
     if (!s->conn_id) return 1;
     struct timespec ts = { 5, 0 };
     nanosleep(&ts, NULL);
@@ -1256,7 +1315,6 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
         fprintf(stderr, LOG_W "в конфигурации задан DNS (%d адр.): здесь он НЕ применяется — "
                               "именами распоряжается dnsmasq, заведите доменный канал\n",
                 s->conf->dns_n);
-    if (s->conf->trust.enabled && !(s->flows=xq_create())) return 1;
     g_conns = s->conf->trust.enabled ? XS_CONNS_MAX : spoke_conns();
     /* Очереди TUN: по одной на воркера. Ядро раскладывает пакеты по очередям симметричным
      * хэшем потока, поэтому обе половины одного соединения всегда достаются одному воркеру. */
@@ -1310,18 +1368,10 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
     if (g_conns > 1)
         fprintf(stderr, LOG_I "%s: соединений к хабу %d (по одному на ядро), очередей TUN %d\n",
                 dev, g_conns, nq);
-    published=*s->conf;
+    if (s->conf->trust.enabled) return run_group(g_sp,NULL,NULL);
     pthread_t th[XS_CONNS_MAX];
-    if (published.trust.enabled && (*published.revoked_file ||
-        (published.nodes_n>=58 && published.nodes[3]>='4'))) {
-        published.trust.network=&network_crl;
-        pthread_t updater;
-        if (!xs_thread(&updater, profile_loop,&g_sp[0])) pthread_detach(updater);
-        else fprintf(stderr,LOG_W "не запущено обновление xlink\n");
-    }
     for (int i = 1; i < g_conns; i++)
-        if ((s->conf->trust.enabled && socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,flow_pair[i])) ||
-            xs_thread(&th[i], worker_main, &g_sp[i]) != 0) {
+        if (xs_thread(&th[i], worker_main, &g_sp[i]) != 0) {
             fprintf(stderr, LOG_W "поток соединения %d не создался: работаем меньшим числом\n", i);
             g_sp[i].conn_id = -1;
         }
@@ -1397,7 +1447,7 @@ static void send_datagram(void *arg,const uint8_t *p,size_t n) {
     uint8_t pkt[1132];
     memcpy(pkt+16,p,n);
     if (xs_datagram_seal(&s->packets,pkt,n) ||
-        send(s->dg,pkt,n+32,MSG_DONTWAIT|MSG_NOSIGNAL)!=(ssize_t)n+32) s->dropped++;
+        xs_quic_send(s->st->fd,s->dg,pkt,n+32,s->fast)) s->dropped++;
     else s->dg_sent+=n;
 }
 
@@ -1422,8 +1472,11 @@ static void send_datagram(void *arg,const uint8_t *p,size_t n) {
 /* Отдать поток и ключи. Отдельно от session_down: там закрывается поддельное соединение,
  * которого здесь нет вовсе. */
 static void stream_down_why(struct spoke *s, const char *why) {
-    if (s->conn_id) flow_live[s->conn_id] = 0;
-    else if (!s->app && s->conf && s->conf->trust.enabled) flow_target = 1;
+    if (s->run) {
+        s->run->live[s->conn_id]=0;
+        if (!s->conn_id) s->run->target=1;
+        if (s->flows) s->dropped+=xq_lane(s->flows,(unsigned)s->conn_id,0);
+    }
     if (s->flows) xq_reset(s->flows,&s->fec);
     if (s->packets.service) xs_datagrams_stop(&s->packets);
     if (s->quic && s->dg>=0) close(s->dg);
@@ -1431,7 +1484,7 @@ static void stream_down_why(struct spoke *s, const char *why) {
     /* Счётчик и причина — те же, что у поддельного TCP, и по тем же основаниям: снаружи режим
      * транспорта не виден, а «сколько раз чинилось» человек спрашивает одинаково про оба.
      * Событие — тоже по факту смены состояния (s->up был установлен). */
-    if (s->up && s->app && s->app->state) s->app->state(s->app->arg,0);
+    if (s->up && !s->conn_id && s->app && s->app->state) s->app->state(s->app->arg,0);
     if (s->up && !s->app)
         evline_emit("down", "why", EVLINE_STR, why ? why : "пересборка потока",
                      (const char *)NULL);
@@ -1447,7 +1500,7 @@ static void stream_down_why(struct spoke *s, const char *why) {
     xs_epoch_stop(&s->ep_tx);
     xs_epoch_stop(&s->ep_rx);
     s->up = 0;
-    if (s->conn_id) stats_publish(s);
+    if (s->conn_id || s->app) stats_publish(s);
     if (s->path.active) {
         path_free(s->path.active);
         s->path.active=NULL;
@@ -1568,39 +1621,81 @@ done:
     return rc;
 }
 
+static int save_mobile(const struct spoke *s,const struct xs_conf *c) {
+    const struct xs_fd_events *e=s->run->events;
+    if (!e || !e->profile) return 0;
+    char *text=malloc(XS_CONF_MAX+1),err[256];
+    if (!text) return -1;
+    int rc=xs_conf_render(c,s->sec,text,XS_CONF_MAX+1,err,sizeof err);
+    if (!rc) rc=e->profile(s->app->arg,text,strlen(text));
+    steer_wipe(text,XS_CONF_MAX+1);
+    free(text);
+    return rc;
+}
+
+/* Вызов сети и запись профиля — без блокировки. Выбор из UI во время
+ * запроса имеет приоритет над ответом предыдущей ноды. */
 static void *profile_loop(void *arg) {
     struct spoke *s=arg;
-    struct xs_conf *cfg=malloc(sizeof *cfg), *next=malloc(sizeof *next);
-    if (!cfg || !next) { free(cfg); free(next); return NULL; }
-    *cfg=published;
-    struct xs_conf *saved=malloc(sizeof *saved);
-    if (!saved) { free(cfg); free(next); return NULL; }
-    *saved=*cfg;
+    struct xs_runtime *r=s->run;
+    struct xs_conf *cfg=malloc(sizeof *cfg), *next=malloc(sizeof *next), *saved=malloc(sizeof *saved);
+    if (!cfg || !next || !saved) { r->stop=1; goto done; }
+    *saved=*r->initial;
+    saved->trust.network=&r->crl;
     uint64_t revision=0;
-    unsigned round=0;
-    while (!blocked) {
-        long long start=xs_now_ms();
-        int local=xs_refresh_revoked(cfg);
-        if (local<0) fprintf(stderr,LOG_W "ошибка RevokedFile, сохраняю прежние запреты\n");
-        if (local>0) {
-            pthread_mutex_lock(&profile_lock);
-            published=*cfg;
-            profile_generation++;
-            pthread_mutex_unlock(&profile_lock);
-        }
-        if (cfg->nodes_n<58 || cfg->nodes[3]<'4' || round++%2) {
-            while (!blocked && xs_now_ms()-start<30000) usleep(200000);
+    long long local_at=0,remote_at=0,save_at=0;
+    while (!r->stop || ((r->dirty || r->history_dirty) && !r->blocked)) {
+        long long now=xs_now_ms();
+        int refresh=atomic_exchange(&r->refresh,0);
+        if (!refresh && now<local_at && now<remote_at && !r->dirty && !r->history_dirty && now<save_at) {
+            usleep(100000);
             continue;
         }
-        updating=1;
-        if (flow_live[XS_CONNS_MAX-1]) usleep(400000);
+        pthread_mutex_lock(&r->lock);
+        *cfg=r->published;
+        unsigned gen=r->generation;
+        if (r->dirty) save_at=0;
+        r->dirty=0;
+        int store=atomic_exchange(&r->history_dirty,0);
+        pthread_mutex_unlock(&r->lock);
+        if (store) xs_history_save(cfg,r->cache);
+        if (refresh || now>=local_at) {
+            local_at=now+30000;
+            int local=xs_refresh_revoked(cfg);
+            if (local<0) fprintf(stderr,LOG_W "ошибка RevokedFile, сохраняю прежние запреты\n");
+            if (local>0) {
+                pthread_mutex_lock(&r->lock);
+                if (gen==r->generation) {
+                    r->published=*cfg;
+                    gen=++r->generation;
+                }
+                pthread_mutex_unlock(&r->lock);
+            }
+        }
+        /* CRL и история скорости не входят в текст профиля. */
+        saved->cached_kbps=cfg->cached_kbps;
+        saved->measured=cfg->measured;
+        saved->trust.generation=cfg->trust.generation;
+        if (memcmp(saved,cfg,sizeof *cfg) && (save_at<=now || refresh)) {
+            int rc=s->app ? save_mobile(s,cfg) : replace_profile(saved,cfg,s->sec);
+            if (!rc) *saved=*cfg;
+            else fprintf(stderr,LOG_W "не удалось сохранить обновление профиля xlink\n");
+            save_at=rc ? now+60000 : 0;
+        }
+        if (!save_at || now>=save_at) save_at=now+60000;
+        if (r->stop || (!refresh && now<remote_at)) continue;
+        remote_at=now+60000;
+        if (cfg->nodes_n<58 || cfg->nodes[3]<'4') continue;
+        r->updating=1;
+        for (int i=0;i<10 && r->live[XS_CONNS_MAX-1] && !r->stop;i++) usleep(100000);
         struct xp_dial d={cfg,s->sec,s->sock_mark,s->mark_required};
         struct xp_path path={.port=(uint16_t)cfg->peer->endpoint_port};
         memcpy(path.key,cfg->peer->pub,32);
         if (inet_pton(AF_INET,cfg->peer->endpoint,&path.addr)!=1) break;
         int rc=-1;
-        for (int tr=2;tr>=1;tr--) {
-            if ((tr==2 && !strcmp(cfg->transport,"tcp")) ||
+        for (int tr=1;tr<=2 && !r->stop;tr++) {
+            if ((cfg->node_modes && !(cfg->node_modes&tr)) ||
+                (tr==2 && !strcmp(cfg->transport,"tcp")) ||
                 (tr==1 && !strcmp(cfg->transport,"quic"))) continue;
             *next=*cfg;
             path.transport=(uint8_t)tr;
@@ -1610,26 +1705,22 @@ static void *profile_loop(void *arg) {
             close(fd);
             if (rc!=-1) break;
         }
-        updating=0;
-        if (rc==-2) { blocked=1; break; }
-        /* Снимок публикуется целиком. Ключ, каталог и SNI одного поколения
-         * нельзя смешивать с результатом предыдущего сеанса. */
-        if (!rc && memcmp(cfg,next,sizeof *cfg)) {
-            *cfg=*next;
-            pthread_mutex_lock(&profile_lock);
-            published=*cfg;
-            profile_generation++;
-            pthread_mutex_unlock(&profile_lock);
-        }
-        if (memcmp(saved,cfg,sizeof *cfg)) {
-            if (replace_profile(saved,cfg,s->sec))
-                fprintf(stderr,LOG_W "не удалось сохранить обновление профиля xlink\n");
-            else *saved=*cfg;
-        }
-        while (!blocked && xs_now_ms()-start<30000) usleep(200000);
+        r->updating=0;
+        if (rc==-2) { r->blocked=1; r->stop=1; break; }
+        if (rc || !memcmp(cfg,next,sizeof *cfg)) continue;
+        pthread_mutex_lock(&r->lock);
+        if (gen==r->generation) {
+            r->published=*next;
+            r->generation++;
+            r->dirty=1;
+            save_at=0;
+        } else r->refresh=1;
+        pthread_mutex_unlock(&r->lock);
     }
+done:
     free(saved);
-    free(cfg); free(next);
+    free(cfg);
+    free(next);
     return NULL;
 }
 
@@ -1727,7 +1818,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     rc = xs_hs_client_confirm(&hs, &s->tx, s->txb, sizeof(s->txb), &fn);
     if (rc == 0 && xs_stream_write_raw(s->st, s->txb, fn) != 0) rc = -1;
     if (!rc && s->conf->trust.enabled) {
-        s->channel = (struct xs_channel){ .classes = s->flows && (hs.peer.flags & XS_FLAG_CLASSES), .mask = XS_TUN, .receive = 1, .receive_kbps = s->conf->receive_kbps };
+        s->channel = (struct xs_channel){ .classes = s->flows && (hs.peer.flags & XS_FLAG_CLASSES), .mask = XS_TUN, .receive = 1, .receive_kbps = xs_rate(s->conf,time(NULL)) };
         if ((hs.peer.flags & XS_FLAG_PATH) && xs_path_allowed(&s->conf->trust)) s->channel.mode=XS_PATH;
         rc = xs_upgrade(s->st, &hs, &s->conf->trust, &s->channel, &s->tx, &s->rx);
         if (rc) fprintf(stderr, LOG_W "отказ xsteer 2 при проверке цепочки, прав или ключей\n");
@@ -1763,7 +1854,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     s->mtu_confirmed = s->mtu_agreed;
     s->up = 1;
     if (!s->app) xs_emit_up(s);
-    else if (s->app->state) s->app->state(s->app->arg,s->mtu_agreed);
+
     s->handshake_at = xs_now_ms();
     s->stream_rx = s->handshake_at;
     s->batch_max = XS_BATCH_FRAMES_MAX;
@@ -1811,10 +1902,9 @@ static void path_start(struct spoke *s) {
     p->meter=(struct xp_meter){0};
     p->report=(struct xp_report){0};
     p->remote=(struct xp_cap){0};
-    p->seq=p->reply=p->sample=p->delivered=p->target=0;
+    p->seq=p->reply=p->sample=p->delivered=p->target=p->mode=p->loss=0;
     p->sent=xs_now_ms();
     p->assembly.used=p->assembly.total=0;
-    if (s->channel.mode!=XS_PATH) return;
     if (!p->active && s->conf->nodes_n &&
         xp_verify(&p->list,s->conf->nodes,s->conf->nodes_n,&s->conf->trust,(uint64_t)time(NULL)))
         p->list.count=0;
@@ -1823,8 +1913,10 @@ static void path_start(struct spoke *s) {
         p->home.port=(uint16_t)stream_port(s);
         p->home.transport=s->quic?2:1;
         memcpy(p->home.key,s->hub_pub,32);
+        strcpy(p->home.name,s->conf->trust.expected);
         p->current=p->home;
     }
+    if (s->channel.mode!=XS_PATH) return;
     struct xp_report *r=&p->report;
     r->ip=ntohl(p->current.addr.s_addr);
     r->port=p->current.port;
@@ -1855,10 +1947,22 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
         p->delivered=ntohl(fields[2]);
         if (ntohl(fields[0])>10000000 || p->target>ntohl(fields[0]) ||
             ntohl(fields[3])>1000 || (extra[16]==2)!=(p->target!=0)) return -1;
-        if (!s->channel.receive_kbps && p->delivered>=256 && xq_report(s->flows,NULL,now)) {
-            uint32_t rate=p->sample>p->delivered?p->sample:p->delivered;
-            if (p->sample) s->channel.receive_kbps=rate>10000000?10000000:rate;
-            p->sample=p->delivered;
+        p->loss=ntohl(fields[3]);
+        p->mode=extra[16];
+        if (!s->channel.receive_kbps) {
+            uint32_t rate=xq_rate(&p->sample,p->delivered,xq_report(s->flows,NULL,now)!=0);
+            s->channel.receive_kbps=rate;
+            /* У приложения нет команды xdown. Только при явном выборе
+             * каталога сохраняем замер основного пути в том же формате. */
+            struct xs_runtime *run=s->run;
+            if (rate && !s->conn_id && run->cache && *run->cache) {
+                pthread_mutex_lock(&run->lock);
+                if (s->generation==run->generation) {
+                    xs_record(&run->published,time(NULL),rate);
+                    run->history_dirty=1;
+                }
+                pthread_mutex_unlock(&run->lock);
+            }
         }
         extra+=17;
         n-=17;
@@ -1874,6 +1978,23 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
                 const struct xp_node *v=next.node+i;
                 if (!memcmp(v->key,s->hub_pub,32) && !strcmp(v->name,s->conf->trust.expected) &&
                     v->addr.s_addr==s->hub_addr && v->port==stream_port(s)) {
+                    if (next.serial && n<=sizeof s->conf->nodes) {
+                        struct xs_runtime *run=s->run;
+                        pthread_mutex_lock(&run->lock);
+                        struct xs_conf *c=&run->published;
+                        if (s->generation==run->generation) {
+                            unsigned index=0;
+                            while (index<next.sni_n && strcmp(next.sni[index],c->sni)) index++;
+                            if (index==next.sni_n || !strcmp(c->sni,p->list.first_sni))
+                                strcpy(c->sni,next.first_sni);
+                            memcpy(c->nodes,extra,n);
+                            c->nodes_n=n;
+                            c->node_modes=v->modes;
+                            run->generation++;
+                            run->dirty=1;
+                        }
+                        pthread_mutex_unlock(&run->lock);
+                    }
                     p->list=next;
                     break;
                 }
@@ -1887,7 +2008,7 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     if (!stats.rtt || memcmp(p->current.key,p->home.key,32))
         stats.rtt=now>p->sent?(uint32_t)(now-p->sent)*1000:1;
     xp_measure(&p->meter,r,(uint64_t)now,peer.received,s->st->rx_off+s->dg_received,stats);
-    xp_capacity(&r->cap,(unsigned)s->conn_id,p->meter.outgoing,(uint64_t)now);
+    xp_capacity(&s->run->capacity,&r->cap,(unsigned)s->conn_id,p->meter.outgoing,(uint64_t)now);
     if (peer.loss>r->loss) r->loss=peer.loss;
     xp_classify(&p->meter.detector,r,p->remote);
     if (!r->shelf && r->action) r->shelf=p->shelf;
@@ -1901,10 +2022,10 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     int back=!same_path(&p->current,&p->home) && r->kind!=XP_SHELF;
     if (!back && (!p->meter.detector.candidate || r->cap.cpu<(uint64_t)r->rate*2 ||
                   peer.cap.cpu<(uint64_t)r->rate*2)) return 0;
-    if (atomic_exchange(&path_busy,1)) return 0;
+    if (atomic_exchange(&s->run->busy,1)) return 0;
     p->retry=now+120000;
     struct path_job *j=calloc(1,sizeof(*j));
-    if (!j) { path_busy=0; return 0; }
+    if (!j) { s->run->busy=0; return 0; }
     j->cfg=*s->conf;
     j->dial=(struct xp_dial){&j->cfg,s->sec,s->sock_mark,s->mark_required};
     j->dg=-1;
@@ -1916,9 +2037,10 @@ static int path_answer(struct spoke *s, const uint8_t *ct, size_t n, long long n
     j->generation=s->handshake_at;
     if (!back && p->list.count) j->round=p->round++;
     j->back=back;
-    pthread_t th;
-    if (xs_thread(&th, path_search,j)) { free(j); path_busy=0; }
-    else { pthread_detach(th); p->job=j; }
+    j->busy=&s->run->busy;
+    j->stop=&s->run->stop;
+    if (xs_thread(&j->thread,path_search,j)) { free(j); s->run->busy=0; }
+    else p->job=j;
     return 0;
 }
 
@@ -1927,6 +2049,7 @@ static int path_switch(struct spoke *s) {
     struct path_job *j=p->job;
     if (!j || !j->done || xs_stream_busy(s->st)) return 0;
     p->job=NULL;
+    pthread_join(j->thread,NULL);
     if (!j->next) { if (j->dg>=0) close(j->dg); free(j); return 0; }
     if (s->up && j->generation==s->handshake_at && s->channel.mode==XS_PATH && same_path(&j->current,&p->current)) {
         /* Новая очередь принадлежит новому IK. Старый путь отдаём лишь
@@ -1967,7 +2090,8 @@ static int path_switch(struct spoke *s) {
         fprintf(stderr,LOG_I "xlink %s\n",msg);
         s->mtu_agreed=s->mtu_confirmed=j->next->mtu;
         mtu_apply(s,s->dev,s->mtu_agreed,"переход xlink");
-        if (!s->conn_id) g_mtu_pub=s->mtu_agreed;
+        s->dropped+=xq_lane(s->flows,(unsigned)s->conn_id,s->packets.service ? 2 : 1);
+        if (!s->conn_id && !s->app) g_mtu_pub=s->mtu_agreed;
         free(j);
         return 1;
     }
@@ -1998,33 +2122,39 @@ static void *stream_main(struct spoke *s) {
     struct plateau plateau = {0};
     long long sample_at = xs_now_ms();
     unsigned long long up = 0, down = 0;
-    int adaptive = !s->app && s->conf->trust.enabled;
+    struct xs_runtime *run=s->run;
+    int adaptive=s->conf->trust.enabled;
+    void *result=(void *)1;
     unsigned generation=0;
     struct xs_conf *snapshot=NULL;
-    int input = adaptive && s->conn_id ? flow_pair[s->conn_id][1] : s->tun.fd;
+    int input = adaptive && s->conn_id ? run->wake[s->conn_id][0] : s->tun.fd;
     for (;;) {
         if (s->app) {
             struct pollfd stop={.fd=s->app->stop,.events=POLLIN};
-            if (poll(&stop,1,0)>0) { stream_down(s); return NULL; }
+            if (poll(&stop,1,0)>0) { result=NULL; break; }
         }
-        if (adaptive && blocked) break;
-        if (adaptive && generation!=profile_generation) {
+        if (run && run->stop) break;
+        if (adaptive && generation!=run->generation) {
             if (s->up) stream_down(s);
             if (!snapshot && !(snapshot=malloc(sizeof *snapshot))) break;
-            pthread_mutex_lock(&profile_lock);
-            *snapshot=published;
-            generation=profile_generation;
-            pthread_mutex_unlock(&profile_lock);
+            pthread_mutex_lock(&run->lock);
+            *snapshot=run->published;
+            s->generation=generation=run->generation;
+            pthread_mutex_unlock(&run->lock);
             s->conf=snapshot;
             if (inet_pton(AF_INET,snapshot->peer->endpoint,&s->hub_addr)!=1) break;
             s->hub_port=snapshot->peer->endpoint_port;
             memcpy(s->hub_pub,snapshot->peer->pub,32);
-            s->path.list.count=0;
+            memset(&s->path.list,0,sizeof s->path.list);
+            s->path.retry=0;
+            s->path.round=0;
+            s->path.shelf=0;
+            resume_rx=0;
             s->retry_udp=0;
         }
-        if (adaptive && s->conn_id >= flow_target - (updating && flow_target == XS_CONNS_MAX) && s->conn_id) {
+        if (adaptive && s->conn_id >= run->target - (run->updating && run->target == XS_CONNS_MAX) && s->conn_id) {
             if (s->up) stream_down(s);
-            while (recv(input,s->txb,sizeof(s->txb),MSG_DONTWAIT)>0) {}
+
             usleep(100000);
             continue;
         }
@@ -2033,7 +2163,7 @@ static void *stream_main(struct spoke *s) {
                 s->st = calloc(1, sizeof(*s->st));
                 if (!s->st) {
                     fprintf(stderr, LOG_W "не хватило памяти на буфер потока\n");
-                    if (worker_give_up(s)) { free(snapshot); return (void *)1; }
+                    if (worker_give_up(s)) break;
                     continue;
                 }
                 s->st->fd = -1;
@@ -2043,7 +2173,7 @@ static void *stream_main(struct spoke *s) {
             s->quic = 0;
             s->dg=-1;
 #if defined(STEER_NET1_PLUGIN_xsteer) || defined(STEER_XS_QUIC)
-            if (s->conf->trust.enabled && strcmp(s->conf->transport, "tcp") &&
+            if (adaptive && (!s->conf->node_modes || (s->conf->node_modes&2)) && strcmp(s->conf->transport, "tcp") &&
                 (xs_now_ms() >= s->retry_udp || !strcmp(s->conf->transport, "quic"))) {
                 struct qc_cfg q = { .host = s->conf->peer[0].endpoint, .port = (uint16_t)stream_port(s),
                     .sni = s->conf->sni, .insecure = 1, .brutal_bps = s->conf->brutal_bps,
@@ -2053,23 +2183,23 @@ static void *stream_main(struct spoke *s) {
                 s->retry_udp = xs_now_ms() + (fd>=0 ? 30000 : 15000);
             }
 #endif
-            if (fd < 0 && strcmp(s->conf->transport, "quic"))
+            if (fd < 0 && (!s->conf->node_modes || (s->conf->node_modes&1)) && strcmp(s->conf->transport, "quic"))
                 fd = xs_tcp_profile(s->conf,stream_dial(s));
             if (fd < 0) {
                 stream_down(s);
                 if (!s->conn_id) state_write(s);
-                if (worker_give_up(s)) { free(snapshot); return (void *)1; }
+                if (worker_give_up(s)) break;
                 continue;
             }
             xs_stream_init(s->st, fd);
             if (stream_handshake(s, dev) != 0) {
                 stream_down(s);
-                if (s->quic && strcmp(s->conf->transport, "quic")) {
+                if (s->quic && (!s->conf->node_modes || (s->conf->node_modes&1)) && strcmp(s->conf->transport, "quic")) {
                     s->retry_udp=xs_now_ms()+15000;
                     continue;
                 }
                 if (!s->conn_id) state_write(s);
-                if (worker_give_up(s)) { free(snapshot); return (void *)1; }
+                if (worker_give_up(s)) break;
                 continue;
             }
             path_start(s);
@@ -2080,7 +2210,10 @@ static void *stream_main(struct spoke *s) {
             size_t fnn = xs_mtu_build(fin, sizeof(fin), s->mtu_agreed);
             if (fnn && stream_frame(s, fin, fnn) == 0) s->mtu_told = s->mtu_agreed;
             last_tx = xs_now_ms();
-            if (adaptive && s->conn_id) flow_live[s->conn_id] = 1;
+            if (adaptive) {
+                s->dropped+=xq_lane(s->flows,(unsigned)s->conn_id,s->packets.service ? 2 : 1);
+                run->live[s->conn_id]=1;
+            }
             if (!s->conn_id) plateau = (struct plateau){0};
             state_write(s);
         }
@@ -2095,12 +2228,13 @@ static void *stream_main(struct spoke *s) {
             if (k) stream_frame(s,fin,k);
         }
         int busy = xs_stream_busy(s->st);
-        struct pollfd fds[4] = { { input, busy ? 0 : POLLIN, 0 },
+        int pending=adaptive && !busy && xq_ready(s->flows,(unsigned)s->conn_id);
+        struct pollfd fds[4] = { { input, busy && !adaptive ? 0 : POLLIN, 0 },
                                  { s->st->fd, (short)(POLLIN | (busy ? POLLOUT : 0)), 0 },
                                  { s->packets.service ? s->dg : -1, POLLIN, 0 },
                                  { s->app ? s->app->stop : -1, POLLIN, 0 } };
-        int n = poll(fds, 4, resume_rx ? 0 : XSC_TICK_MS);
-        if (n>0 && fds[3].revents) { stream_down(s); return NULL; }
+        int n = poll(fds, 4, resume_rx || pending ? 0 : XSC_TICK_MS);
+        if (n>0 && fds[3].revents) { result=NULL; break; }
         if (n>0 && (fds[0].revents & (POLLERR|POLLNVAL|POLLHUP))) break;
         long long now = xs_now_ms();
         if (n < 0 && errno != EINTR) break;
@@ -2136,7 +2270,32 @@ static void *stream_main(struct spoke *s) {
          * собирается без единой лишней копии. Резать запись на сегменты не нужно — это работа
          * ядра, и она же снимает предел «запись не длиннее сегмента»: здесь запись живёт своей
          * длиной до восьми килобайт, ровно как у настоящего TLS. */
-        if (s->up && !xs_stream_busy(s->st) && n > 0 && (fds[0].revents & POLLIN)) {
+        int readable=n>0 && (fds[0].revents&POLLIN);
+        if (adaptive && readable) {
+            if (!s->conn_id) enqueue(s,now);
+            else {
+                uint8_t signal[128];
+                while (read(input,signal,sizeof signal)>0) {}
+            }
+        }
+        /* Срочные DATAGRAM не ждут дописывания записи потока. */
+        if (s->packets.service && xs_stream_busy(s->st)) {
+            uint8_t ip[1100];
+            for (int i=0;i<8;i++) {
+                int k=xq_fast(s->flows,(unsigned)s->conn_id,ip,sizeof ip,xp_us());
+                if (!k) break;
+                if (k<0 || xs_frame_kind(ip,(size_t)k)!=XS_IPV4) { s->dropped++; continue; }
+                s->fast=1;
+                xs_mss_clamp(ip,(size_t)k,s->mtu);
+                if (s->channel.classes)
+                    xq_encode(&s->fec,ip,(size_t)k,s->path.report.loss,send_datagram,s);
+                else send_datagram(s,ip,(size_t)k);
+                s->up_pkts++;
+                s->up_bytes+=(unsigned)k;
+                last_tx=now;
+            }
+        }
+        if (s->up && !xs_stream_busy(s->st) && (pending || readable)) {
             uint8_t *rec = s->rb + 20;
             uint8_t *pay = rec + XS_REC_HDR;
             size_t off = XS_BATCH_HDR;
@@ -2147,13 +2306,16 @@ static void *stream_main(struct spoke *s) {
             int urgent=0;
             while (frames < XS_BATCH_FRAMES_MAX && urgent<8) {
                 if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
-                int priority;
-                ssize_t r = flow_read(s, pay + off + 2, (size_t)s->mtu, now, &priority);
+                int priority=XQ_NORMAL;
+                ssize_t r=adaptive ? xq_pop(s->flows,(unsigned)s->conn_id,pay+off+2,(size_t)s->mtu,&priority,xp_us())
+                                   : tun_read_packet(&s->tun,pay+off+2,(size_t)s->mtu);
+                if (adaptive && r<0) { s->dropped++; continue; }
                 if (r <= 0) break;
                 xs_mss_clamp(pay + off + 2, (size_t)r, s->mtu);
                 if (s->packets.service && priority!=XQ_BULK && r<=1100 &&
                     xs_frame_kind(pay+off+2,(size_t)r)==XS_IPV4) {
-                    if (s->channel.classes && priority==XQ_FAST)
+                    s->fast=priority==XQ_FAST;
+                    if (s->channel.classes && s->fast)
                         xq_encode(&s->fec,pay+off+2,(size_t)r,s->path.report.loss,send_datagram,s);
                     else send_datagram(s,pay+off+2,(size_t)r);
                     s->up_pkts++;
@@ -2334,7 +2496,7 @@ static void *stream_main(struct spoke *s) {
         /* Соединения кроме нулевого: подхватываем согласованный MTU и называем его хабу — у
          * каждого соединения на хабе своя сессия, и подрезку MSS обратного трафика он делает по
          * MTU ТОЙ сессии, в которую отправляет. */
-        if (s->conn_id) {
+        if (s->conn_id && !s->app) {
             int current = g_mtu_now, confirmed = g_mtu_pub;
             if (current > 0) s->mtu = current;
             if (confirmed > 0 && s->mtu_told != confirmed) {
@@ -2349,22 +2511,35 @@ static void *stream_main(struct spoke *s) {
             if (adaptive && !s->conn_id && now > sample_at) {
                 unsigned long long a=0, b=0;
                 pthread_mutex_lock(&g_stats_lock);
-                for (int i=0; i<g_conns; i++) {
-                    a += g_stats[i].up_bytes;
-                    b += g_stats[i].down_bytes;
+                struct spoke_stats *stats=s->app ? run->stats : g_stats;
+                for (int i=0; i<XS_CONNS_MAX; i++) {
+                    a += stats[i].up_bytes;
+                    b += stats[i].down_bytes;
                 }
                 pthread_mutex_unlock(&g_stats_lock);
                 uint64_t delta = a-up > b-down ? a-up : b-down;
                 uint64_t rate = delta*8/(uint64_t)(now-sample_at);
                 int limited = s->conf->link_kbps && rate*10 >= (uint64_t)s->conf->link_kbps*9;
-                flow_target = scale_sample(&plateau,now,rate,limited);
+                if (s->path.report.kind==XP_ENDPOINT || s->path.report.kind==XP_CONGESTION) limited=1;
+                run->target = scale_sample(&plateau,now,rate,limited);
                 up=a; down=b; sample_at=now;
             }
         }
     }
+    if (run && !s->conn_id) run->stop=1;
     stream_down(s);
+    struct path_job *j=s->path.job;
+    if (j) {
+        pthread_join(j->thread,NULL);
+        if (j->dg>=0) close(j->dg);
+        if (j->next) path_free(j->next);
+        free(j);
+        s->path.job=NULL;
+    }
+    if (s->app) app_stats(s);
+    if (run) s->conf=run->initial;
     free(snapshot);
-    return (void *)1;
+    return result;
 }
 
 /* Цикл одного соединения. */
@@ -2823,51 +2998,215 @@ int cmd_xsteer_peers(const struct pk_out *po, const char *conf_path) {
 
 /* Системный TUN и пакетный выход Steer имеют одинаковую границу пакета.
  * В этот вход не попадают tun_open, ip link, nft и поддельный TCP. */
-int xs_run_fd(const struct xs_fd_options *opt, const char *profile, size_t len) {
+struct xs_fd_control *xs_fd_new(void) {
+    struct xs_fd_control *c=calloc(1,sizeof *c);
+    if (c && pthread_mutex_init(&c->lock,NULL)) { free(c); return NULL; }
+    return c;
+}
+void xs_fd_free(struct xs_fd_control *c) {
+    if (!c) return;
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+}
+
+static int command(struct xs_fd_control *ctl,const char *choice,int reconnect) {
+    if (!ctl) return -1;
+    int rc=-1;
+    pthread_mutex_lock(&ctl->lock);
+    struct xs_runtime *r=ctl->run;
+    if (r && !r->stop) {
+        pthread_mutex_lock(&r->lock);
+        struct xs_conf *selected=NULL;
+        if (choice && (selected=malloc(sizeof *selected))) *selected=r->published;
+        if (!choice || (selected && !xs_select_node(selected,choice))) {
+            if (choice) {
+                r->history_dirty=0;
+                r->published=*selected;
+                xs_history_load(&r->published,r->cache);
+                r->dirty=1;
+            }
+            if (reconnect) r->generation++;
+            r->refresh=1;
+            rc=0;
+        }
+        free(selected);
+        pthread_mutex_unlock(&r->lock);
+    }
+    pthread_mutex_unlock(&ctl->lock);
+    return rc;
+}
+int xs_fd_select(struct xs_fd_control *c,const char *choice) {
+    return choice && *choice ? command(c,choice,1) : -1;
+}
+int xs_fd_network_changed(struct xs_fd_control *c) { return command(c,NULL,1); }
+int xs_fd_refresh(struct xs_fd_control *c) { return command(c,NULL,0); }
+
+static int run_group(struct spoke *sp,struct xs_fd_control *ctl,const struct xs_fd_events *events) {
+    struct xs_runtime *r=calloc(1,sizeof *r);
+    if (!r) return 1;
+    if (pthread_mutex_init(&r->lock,NULL)) { free(r); return 1; }
+    if (pthread_mutex_init(&r->crl.lock,NULL)) { pthread_mutex_destroy(&r->lock); free(r); return 1; }
+    r->events=events;
+    r->cache=sp->app ? (events && events->cache_dir ? events->cache_dir : "") : NULL;
+    r->initial=sp->conf;
+    r->published=*sp->conf;
+    r->target=1;
+    r->generation=1;
+    int rc=1, active=0, updater=0, count=sp->conf->trust.enabled ? XS_CONNS_MAX : 1;
+    pthread_t workers[XS_CONNS_MAX],th;
+    struct xq_table *flows=count>1 ? xq_create() : NULL;
+    if (count>1 && !flows) goto done;
+    if (count>1) {
+        r->published.trust.network=&r->crl;
+        xs_history_load(&r->published,r->cache);
+    }
+    for (int i=0;i<count;i++) {
+        sp[i].flows=flows;
+        sp[i].run=r;
+        sp[i].dg=-1;
+        if (!i) continue;
+        if (pipe2(r->wake[i],O_NONBLOCK|O_CLOEXEC)) goto done;
+        if (xs_thread(workers+i,worker_main,sp+i)) {
+            close(r->wake[i][0]);
+            close(r->wake[i][1]);
+            goto done;
+        }
+        active=i;
+    }
+    if (ctl) {
+        pthread_mutex_lock(&ctl->lock);
+        if (ctl->run) rc=2;
+        else ctl->run=r;
+        pthread_mutex_unlock(&ctl->lock);
+        if (rc==2) goto done;
+    }
+    if (count>1 && (*r->initial->revoked_file || r->initial->nodes_n || (r->cache && *r->cache))) {
+        if (xs_thread(&th,profile_loop,sp)) goto done;
+        updater=1;
+    }
+    rc=stream_main(sp) ? 1 : 0;
+done:
+    r->stop=1;
+    if (ctl) {
+        pthread_mutex_lock(&ctl->lock);
+        if (ctl->run==r) ctl->run=NULL;
+        pthread_mutex_unlock(&ctl->lock);
+    }
+    if (updater) pthread_join(th,NULL);
+    for (int i=1;i<=active;i++) {
+        pthread_join(workers[i],NULL);
+        close(r->wake[i][0]);
+        close(r->wake[i][1]);
+    }
+    if (r->blocked) rc=3;
+    xq_destroy(flows);
+    free(r->crl.entries);
+    pthread_mutex_destroy(&r->crl.lock);
+    pthread_mutex_destroy(&r->lock);
+    free(r);
+    return rc;
+}
+
+int xs_run_fd_ex(const struct xs_fd_options *opt,const char *profile,size_t len,
+                 struct xs_fd_control *ctl,const struct xs_fd_events *events) {
     if (!opt || !profile || opt->tun<0 || opt->stop<0 || opt->stop==opt->tun) return 2;
     int flags=fcntl(opt->tun,F_GETFL);
     if (flags<0 || !(flags&O_NONBLOCK) || fcntl(opt->stop,F_GETFD)<0) return 2;
-    struct spoke *s=calloc(1,sizeof *s);
+    struct spoke *sp=calloc(XS_CONNS_MAX,sizeof *sp);
     struct xs_conf *c=calloc(1,sizeof *c);
     struct xs_secrets sec={0};
     struct xs_cert me;
     char err[256];
     uint8_t pub[32];
     int rc=2;
-    if (!s || !c || xs_conf_parse(profile,len,XS_ROLE_SPOKE,c,&sec,err,sizeof err)) goto done;
+    if (!sp || !c || xs_conf_parse(profile,len,XS_ROLE_SPOKE,c,&sec,err,sizeof err)) goto done;
     if (xs_refresh_revoked(c)<0) goto done;
     if (c->trust.enabled && (xc_x25519_public(sec.priv,pub) ||
         xs_cert_verify(&c->trust,c->trust.chain,c->trust.chain_n,pub,0,XS_TUN,(uint64_t)time(NULL),&me)))
         goto done;
-    /* Для статической сборки с ngtcp2 защиту UDP регистрирует владелец
-     * процесса через qc_set_socket_prepare. При локальном обработчике
-     * берём только TCP, чтобы ни один сокет не ушёл в VPN без защиты. */
-#if defined(STEER_XS_QUIC) || defined(STEER_NET1_PLUGIN_xsteer)
-    if (opt->protect)
+#if !defined(STEER_XS_QUIC) && !defined(STEER_NET1_PLUGIN_xsteer)
+    if (!strcmp(c->transport,"quic")) goto done;
 #endif
-    {
-        if (!strcmp(c->transport,"quic")) goto done;
-        strcpy(c->transport,"tcp");
+    c->protect=opt->protect;
+    c->protect_arg=opt->arg;
+    for (int i=0;i<XS_CONNS_MAX;i++) {
+        struct spoke *s=sp+i;
+        s->conn_id=i;
+        s->app=opt;
+        s->conf=c;
+        s->sec=&sec;
+        s->stream=1;
+        s->tun.fd=opt->tun;
+        s->out_name=s->dev="VpnService";
+        s->mtu_cap=c->mtu;
+        s->mtu=xs_mtu_clamp(c->mtu);
+        s->hub_port=c->peer->endpoint_port;
+        memcpy(s->hub_pub,c->peer->pub,32);
+        if (inet_pton(AF_INET,c->peer->endpoint,&s->hub_addr)!=1) goto done;
     }
-    if (c->trust.enabled && !(s->flows=xq_create())) goto done;
-    c->fixed_endpoint=1;
-    s->app=opt;
-    s->conf=c;
-    s->sec=&sec;
-    s->stream=1;
-    s->dg=-1;
-    s->tun.fd=opt->tun;
-    s->out_name=s->dev="VpnService";
-    s->mtu_cap=c->mtu;
-    s->mtu=xs_mtu_clamp(c->mtu);
-    s->hub_port=c->peer->endpoint_port;
-    memcpy(s->hub_pub,c->peer->pub,32);
-    if (inet_pton(AF_INET,c->peer->endpoint,&s->hub_addr)!=1) goto done;
-    rc=stream_main(s) ? 1 : 0;
+    rc=run_group(sp,ctl,events);
 done:
     xs_conf_wipe(&sec);
-    if (s) { xq_destroy(s->flows); steer_wipe(s,sizeof *s); }
-    free(s);
+    if (sp) steer_wipe(sp,XS_CONNS_MAX*sizeof *sp);
+    free(sp);
+    free(c);
+    return rc;
+}
+int xs_run_fd(const struct xs_fd_options *opt,const char *profile,size_t len) {
+    return xs_run_fd_ex(opt,profile,len,NULL,NULL);
+}
+
+int xs_fd_nodes(const char *profile,size_t len,void (*visit)(void *,const struct xs_fd_node *),void *arg) {
+    struct xs_conf *c=malloc(sizeof *c);
+    struct xp_list *list=malloc(sizeof *list);
+    struct xs_secrets sec={0};
+    char err[256];
+    int rc=-1;
+    if (!profile || !c || !list || xs_conf_parse(profile,len,XS_ROLE_SPOKE,c,&sec,err,sizeof err) ||
+        !c->trust.enabled || xs_refresh_revoked(c)<0 ||
+        xp_verify(list,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL))) goto done;
+    rc=(int)list->count;
+    if (visit) for (unsigned i=0;i<list->count;i++) {
+        const struct xp_node *v=list->node+i;
+        struct xs_fd_node info={v->name,v->display,v->country,v->rate,v->rtt,
+                                v->modes,v->load,!memcmp(v->key,c->peer->pub,32)};
+        visit(arg,&info);
+    }
+done:
+    xs_conf_wipe(&sec);
+    free(list);
+    free(c);
+    return rc;
+}
+
+int xs_fd_probe(const struct xs_fd_options *o,const char *profile,size_t len,
+                const char *choice,uint32_t *kbps,uint32_t *rtt_us) {
+    struct xs_conf *c=calloc(1,sizeof *c);
+    struct xs_secrets sec={0};
+    char err[256];
+    int rc=-1;
+    if (!profile || !c || !kbps || !rtt_us || xs_conf_parse(profile,len,XS_ROLE_SPOKE,c,&sec,err,sizeof err) ||
+        !c->trust.enabled || xs_refresh_revoked(c)<0 || (choice && xs_select_node(c,choice))) goto done;
+    if (o) { c->protect=o->protect; c->protect_arg=o->arg; }
+    struct xp_dial d={.conf=c,.sec=&sec};
+    struct xp_path path={.port=(uint16_t)c->peer->endpoint_port};
+    if (inet_pton(AF_INET,c->peer->endpoint,&path.addr)!=1) goto done;
+    memcpy(path.key,c->peer->pub,32);
+    for (int tr=2;tr;tr--) {
+        if ((c->node_modes && !(c->node_modes&tr)) ||
+            (tr==2 && !strcmp(c->transport,"tcp")) || (tr==1 && !strcmp(c->transport,"quic"))) continue;
+        struct xp_quality q;
+        struct xp_report report={.transport=(unsigned)tr,.ip=ntohl(path.addr.s_addr),.port=path.port};
+        path.transport=(uint8_t)tr;
+        if (!xp_probe(&d,&path,0,&report,&q)) {
+            *kbps=q.rate;
+            *rtt_us=q.rtt;
+            rc=0;
+            break;
+        }
+    }
+done:
+    xs_conf_wipe(&sec);
     free(c);
     return rc;
 }

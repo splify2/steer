@@ -18,6 +18,7 @@ LIBS2P_NET_1 {
     s2p_geo_trace;
     s2p_geo_trace_exit;
     s2p_http_get;
+    s2p_http_get_prepared;
     s2p_http_resp_free;
     s2p_jsonw_str;
     s2p_plat;
@@ -38,6 +39,7 @@ LIBS2P_NET_1 {
     s2p_qc_on_readable;
     s2p_qc_on_timer;
     s2p_qc_open;
+    s2p_qc_open_prepared;
     s2p_qc_peer_cert;
     s2p_qc_run;
     s2p_qc_set_cc;

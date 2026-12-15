@@ -29,6 +29,7 @@ lib=$w/libwolfssl-cc.a
 export XSTEER_C="$(realpath "$b/$target")"
 [ "${1:-}" != build ] || exit 0
 if [ "$target" = xsmemory ]; then
+    [ "${2:-}" != build ] || exit 0
     exec python3 tests/xsmemory.py
 fi
 cd "${XSTEER_GO:-../xsteer-go}"

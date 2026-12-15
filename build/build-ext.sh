@@ -86,8 +86,20 @@ WCFLAGS=$(cat "$WLIB.cflags")
 # сборки: Makefile, build.sh, этот скрипт и рецепты SDK читают один манифест.
 export SOURCES_MK=/src/build/sources.mk
 . /src/build/sources.sh
+NGLIB=
 case "$ROLE" in
-  router) FILES="$(profile_src extended /src/)" && ROLEDEF="$(profile_var PROFILE_DEFS_extended)" ;;
+  router)
+    profile=extended_tls
+    ng=${NGTCP2_DIR:-/opt/ngtcp2}
+    if [ -f "$ng/lib/ngtcp2_brutal.c" ]; then
+        profile=extended_quic
+        NGLIB="${WLIB%/*}/libngtcp2.a"
+        env CC="zig cc -target $TARGET ${MCPU:+-mcpu=$MCPU}" AR="zig ar" \
+            CFLAGS="$OPT -ffunction-sections -fdata-sections" \
+            sh "/src/build/ngtcp2/build.sh" "$ng" "$WOLFSSL_DIR" "$NGLIB"
+        WCFLAGS="$WCFLAGS $(cat "$NGLIB.cflags")"
+    fi
+    FILES="$(profile_src "$profile" /src/)" && ROLEDEF="$(profile_var PROFILE_DEFS_$profile)" ;;
   # Клиентской половины в серверном профиле нет нарочно: на VPS нет ни спеки, ни выходов, ни
   # каналов, и клиентские подкоманды там отказывают штатной заглушкой (слабые ссылки в
   # src/daemon/main.c), а не ссылаются на код, которого в этой сборке нет. PROFILE_DEFS_* пусты
@@ -111,7 +123,7 @@ zig cc -target "$TARGET" ${MCPU:+-mcpu=$MCPU} -static $OPT -s -Wl,--gc-sections 
     $STEER_INC $THIRD_DEFS $WCFLAGS $ROLEDEF -DSTEER_VERSION="\"$VERSION\"" \
     -DSTEER_REV="\"$REV\"" \
     -o "$OUT" \
-    $FILES \
+    $FILES $NGLIB \
     "$WLIB"
 
 if [ -n "$CLIENT_OUT" ]; then

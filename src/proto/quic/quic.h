@@ -224,6 +224,10 @@ int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, str
  * закрывает сам (крючок его не закрывает). Сокет
  * сервера (qc_listen) крючок не видит: он ничего не соединяет. */
 typedef int (*qc_socket_prepare_fn)(void *ctx, int fd);
+/* Подготовка всех сокетов этого подключения, включая смену порта.
+ * Контекст должен жить до qc_free, глобальный обработчик не меняется. */
+int qc_open_prepared(const struct qc_cfg *, const struct qc_ops *, void *, struct qc **,
+                     qc_socket_prepare_fn, void *);
 void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx);
 /* Закрыть: CONNECTION_CLOSE(app_err) серверу, затем on_closed(LOCAL). Память освобождает qc_free. */
 void qc_close(struct qc *q, uint64_t app_err);

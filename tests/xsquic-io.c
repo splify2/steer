@@ -11,14 +11,27 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <stdatomic.h>
 static int udp=-1,tcp=-1;
+static _Thread_local int prepared=-1;
+static _Atomic int next=3;
+int test_protect(void *arg,int fd) {
+    (void)arg;
+    prepared=fd;
+    return 0;
+}
 int __wrap_getsockopt(int fd,int level,int name,void *v,socklen_t *len) {
-    if (fd!=tcp || level!=SOL_SOCKET || name!=SO_ERROR || *len!=sizeof(int)) return -1;
+    if ((!getenv("XS_CHAIN") && fd!=tcp) || level!=SOL_SOCKET || name!=SO_ERROR || *len!=sizeof(int)) return -1;
     *(int *)v=0;
     return 0;
 }
 int __wrap_socket(int family, int type, int proto) {
     (void)proto;
+    if (getenv("XS_CHAIN")) {
+        int id=next++;
+        if (id>=15) abort();
+        return dup(id);
+    }
     if (family==AF_INET && (type&SOCK_STREAM) && tcp<0) return tcp=dup(3);
     if (family!=AF_INET || !(type&SOCK_DGRAM) || udp>=0) { errno=EINVAL; return -1; }
     /* Чёрная дыра UDP. Удалённый конец остаётся открытым, ответа нет. */
@@ -32,7 +45,13 @@ int __wrap_socket(int family, int type, int proto) {
     return udp;
 }
 int __wrap_connect(int fd,const struct sockaddr *addr,socklen_t n) {
-    (void)addr; (void)n;
+    (void)n;
+    if ((getenv("XS_TEST_FD") || getenv("XS_CHAIN") || getenv("XS_GUEST")) && fd!=prepared) abort();
+    prepared=-1;
+    if (getenv("XS_CHAIN")) {
+        uint16_t port=((const struct sockaddr_in *)addr)->sin_port;
+        return write(fd,&port,2)==2 ? 0 : -1;
+    }
     return fd==udp || fd==tcp ? 0 : -1;
 }
 int __wrap_bind(int fd,const struct sockaddr *addr,socklen_t n) {

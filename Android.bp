@@ -166,7 +166,7 @@ cc_defaults {
         "src/proto/vless",
         "src/proto/xsteer",
         "src/proto/tgws",
-        // Клиент xsteer использует внешний TLS из qcssl.c. Сборка без ngtcp2.
+        // Клиент xsteer использует TLS и QUIC с ngtcp2.
         "src/proto/quic",
         "src/modules",
         "src/client",
@@ -227,6 +227,18 @@ cc_library_static {
     cflags: ["-DWOLFSSL_USER_SETTINGS"],
 }
 
+// Исходники с патчами build/ngtcp2/fetch.sh и build/ngtcp2/Android.bp.
+cc_library_static {
+    name: "libsteer_ngtcp2",
+    srcs: [":libngtcp2_der_srcs"],
+    header_libs: ["libngtcp2_der_headers"],
+    export_header_lib_headers: ["libngtcp2_der_headers"],
+    local_include_dirs: ["build/ngtcp2", "build/ngtcp2/include"],
+    export_include_dirs: ["build/ngtcp2/include"],
+    static_libs: ["libsteer_wolfssl"],
+    cflags: ["-DHAVE_CONFIG_H", "-DNGTCP2_STATICLIB", "-DWOLFSSL_USER_SETTINGS"],
+}
+
 cc_binary {
     name: "steerd",
     defaults: ["steer_defaults"],
@@ -249,6 +261,7 @@ cc_binary {
         "src/proto/xsteer/xsservice.c",
         "src/proto/xsteer/xsquic.c",
         "src/proto/quic/qcssl.c",
+        "src/proto/quic/quic.c",
         "src/proto/xsteer/xsstream.c",
         "src/proto/xsteer/xsepoch.c",
         "src/proto/tls/tls13.c",
@@ -323,9 +336,10 @@ cc_binary {
         // nothing to them. The former -Wno-comment is gone: the comment in certverify.c that
         // tripped -Wcomment ("*val/*val_n") was reworded when the file moved to the layer.
         "-DWOLFSSL_USER_SETTINGS",
-        "-DSTEER_XS_TCP_ONLY",
+        "-DSTEER_XS_QUIC",
+        "-DNGTCP2_STATICLIB",
     ],
-    static_libs: ["libsteer_wolfssl"],
+    static_libs: ["libsteer_ngtcp2", "libsteer_wolfssl"],
 }
 
 // The socket client: CLIENT_SRC in build/sources.mk (checked by tests/buildmatch.sh). No spec,

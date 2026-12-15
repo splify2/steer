@@ -38,6 +38,12 @@ static int protect(void *arg, int fd) {
     protected=fd;
     return 0;
 }
+static int refused;
+static int deny(void *arg,int fd) {
+    CHECK(arg==tun && fd>=0);
+    refused++;
+    return -1;
+}
 static void state(void *arg, int mtu) {
     CHECK(arg==tun);
     if (mtu) up=mtu;
@@ -103,6 +109,9 @@ int main(int argc, char **argv) {
     char err[256];
     CHECK(!xs_conf_load(argv[2],XS_ROLE_HUB,&c,&sec,err,sizeof err));
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,net) && !socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,tun) && !pipe(stop));
+    struct xs_fd_options o={tun[0],stop[0],deny,tun,state};
+    uint32_t rate,rtt;
+    CHECK(xs_fd_probe(&o,profile,len,NULL,&rate,&rtt)<0 && refused && protected<0);
     pthread_t th;
     CHECK(!xs_thread(&th,client,NULL));
     struct xs_session s;

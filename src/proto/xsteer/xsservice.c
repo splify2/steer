@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "xsservice.h"
+#include "xsfd.h"
+#include "xsrate.h"
 #include "xspath.h"
 #include "xslink.h"
 #include "xsquic.h"
@@ -381,7 +383,7 @@ static int service_open(struct xs_session *s, const struct xs_conf *c,
     int fd = -1;
     const struct xs_peer *pe = &c->peer[0];
 #if defined(STEER_NET1_PLUGIN_xsteer) || defined(STEER_XS_QUIC)
-    if (strcmp(c->transport, "tcp")) {
+    if (strcmp(c->transport, "tcp") && (!c->node_modes || (c->node_modes&2))) {
         struct qc_cfg q = { .host = pe->endpoint, .port = (uint16_t)pe->endpoint_port,
             .sni = c->sni, .insecure = 1, .brutal_bps = c->brutal_bps };
         fd = xs_quic_profile(c, &q, NULL);
@@ -393,10 +395,11 @@ static int service_open(struct xs_session *s, const struct xs_conf *c,
     }
 #endif
     {
-        if (!strcmp(c->transport, "quic")) goto done;
+        if (!strcmp(c->transport, "quic") || (c->node_modes && !(c->node_modes&1))) goto done;
         struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)pe->endpoint_port) };
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0 || inet_pton(AF_INET, pe->endpoint, &a.sin_addr) != 1) goto done;
+        if (c->protect && c->protect(c->protect_arg,fd)) goto done;
         if (connect(fd, (void *)&a, sizeof(a))) {
             int error = 0;
             socklen_t len = sizeof(error);
@@ -418,7 +421,8 @@ struct xd_job {
     const struct xs_conf *conf;
     struct xp_list *nodes;
     pthread_mutex_t lock;
-    unsigned next, count, size, piece;
+    struct xs_probe_rate probe;
+    unsigned width, count, size, piece;
     int fd;
     uint8_t id[32], hashes[128][32], root[32], state[128];
 };
@@ -471,6 +475,7 @@ static struct xs_session *xd_open(struct xd_job *j, unsigned path, int init) {
         struct xp_node *node=&j->nodes->node[(path-1)%j->nodes->count];
         if ((uint64_t)time(NULL)>=j->nodes->end ||
             !inet_ntop(AF_INET,&node->addr,c->peer[0].endpoint,sizeof c->peer[0].endpoint)) goto fail;
+        c->node_modes=node->modes;
         c->peer[0].endpoint_port=node->port;
         memcpy(c->peer[0].pub,node->key,32);
         snprintf(c->trust.expected,sizeof c->trust.expected,"%s",node->name);
@@ -498,13 +503,16 @@ fail:
     return NULL;
 }
 
-static int xd_piece(struct xd_job *j, struct xs_session *s, unsigned i, uint8_t *buf) {
+static int xd_piece(struct xd_job *j, struct xs_session *s, unsigned i, uint8_t *buf,uint32_t rate) {
     unsigned off=i*j->piece, len=j->size-off;
     if (len>j->piece) len=j->piece;
     uint8_t hash[32];
     if (pread(j->fd,buf,len,off)==(ssize_t)len && !sc_hash(SC_SHA256,buf,len,hash) &&
         !memcmp(hash,j->hashes[i],32)) return 0;
-    if (emit(s,9,i+1,NULL,0)) return -1;
+    uint32_t request=htonl(rate);
+    int change=s->channel.receive && rate!=s->channel.receive_kbps;
+    if (emit(s,9,i+1,&request,change ? 4 : 0)) return -1;
+    s->channel.receive_kbps=rate;
     size_t pos=0;
     for (;;) {
         uint8_t op,*p;
@@ -517,15 +525,19 @@ static int xd_piece(struct xd_job *j, struct xs_session *s, unsigned i, uint8_t 
         pos+=n;
     }
     if (sc_hash(SC_SHA256,buf,len,hash) || memcmp(hash,j->hashes[i],32)) return -1;
-    return pwrite(j->fd,buf,len,off)==(ssize_t)len ? 0 : -1;
+    return pwrite(j->fd,buf,len,off)==(ssize_t)len ? (int)len : -1;
 }
 
-struct xd_worker { struct xd_job *j; struct xs_session *s; unsigned path; };
+struct xd_worker { struct xd_job *j; struct xs_session *s; unsigned path,id; };
 static void *xd_work(void *ptr) {
     struct xd_worker *w=ptr;
     struct xd_job *j=w->j;
     struct xs_session *s=w->s ? w->s : xd_open(j,w->path,0);
     if (!s) return NULL;
+    pthread_mutex_lock(&j->lock);
+    j->width++;
+    pthread_mutex_unlock(&j->lock);
+    uint32_t offer=s->channel.receive_kbps;
     uint8_t *buf=malloc(j->piece);
     int rc=0;
     while (buf) {
@@ -533,14 +545,22 @@ static void *xd_work(void *ptr) {
         unsigned i=0;
         while (i<j->count && j->state[i]) i++;
         if (i<j->count) j->state[i]=1;
+        uint32_t rate=j->probe.rate ? j->probe.rate : offer;
+        if (s->channel.mode==2) rate/=j->width;
         pthread_mutex_unlock(&j->lock);
         if (i==j->count) break;
-        rc=xd_piece(j,s,i,buf);
+        int bytes=xd_piece(j,s,i,buf,rate);
+        rc=bytes<0;
         pthread_mutex_lock(&j->lock);
+        if (bytes>0 && !j->conf->receive_kbps)
+            xs_sample_piece(&j->probe,xp_us()/1000,w->id,(size_t)bytes);
         j->state[i]=rc ? 0 : 2;
         pthread_mutex_unlock(&j->lock);
         if (rc) break;
     }
+    pthread_mutex_lock(&j->lock);
+    j->width--;
+    pthread_mutex_unlock(&j->lock);
     free(buf);
     xd_close(s,!rc);
     return NULL;
@@ -561,11 +581,12 @@ static int xd_file(struct xd_job *j, const char *output) {
         xd_close(s,0);
         goto done;
     }
-    struct xd_worker workers[4]={{j,s,home}};
+    j->probe.start=xp_us()/1000;
+    struct xd_worker workers[4]={{j,s,home,0}};
     pthread_t threads[3];
     unsigned started=0;
     for (unsigned i=1;i<4 && i<j->count;i++) {
-        workers[i]=(struct xd_worker){j,NULL,j->nodes->count ? i : 0};
+        workers[i]=(struct xd_worker){j,NULL,i,i};
         if (!xs_thread(threads+started, xd_work,workers+i)) started++;
     }
     xd_work(workers);
@@ -603,11 +624,16 @@ static int xd_nodes(struct xd_job *j) {
     return 0;
 }
 
-static int xd_fetch(const struct xs_conf *c, const char *digest, const char *out) {
+static int xd_fetch(struct xs_conf *c, const char *digest, const char *out) {
     struct xd_job j={.conf=c,.lock=PTHREAD_MUTEX_INITIALIZER};
     if (strlen(digest)!=64 || strspn(digest,"0123456789abcdefABCDEF")!=64) return -1;
     for (unsigned i=0;i<32;i++) if (sscanf(digest+2*i,"%2hhx",j.id+i)!=1) return -1;
+    xs_history_load(c,NULL);
     int rc=xd_nodes(&j) ? -1 : xd_file(&j,out);
+    if (j.probe.rate) {
+        xs_record(c,time(NULL),j.probe.rate);
+        xs_history_save(c,NULL);
+    }
     free(j.nodes);
     pthread_mutex_destroy(&j.lock);
     return rc;
@@ -644,6 +670,7 @@ static int request_cert(struct xs_conf *c, struct xs_secrets *sec, const char *p
             const struct xp_node *v=&list.node[i];
             if (memcmp(v->key,list.main_key,32)) continue;
             if (!(v->modes&1) || !inet_ntop(AF_INET,&v->addr,target.peer->endpoint,sizeof target.peer->endpoint)) return 1;
+            target.node_modes=v->modes;
             target.peer->endpoint_port=v->port;
             memcpy(target.peer->pub,v->key,32);
             strcpy(target.trust.expected,v->name);
@@ -664,6 +691,19 @@ static int request_cert(struct xs_conf *c, struct xs_secrets *sec, const char *p
     /* Сохраняем тот же ключ для продолжения заявки после одобрения. */
     if (first && rc==2 && save_profile(NULL,c,sec,path)) return 1;
     return rc<0 ? 1 : rc;
+}
+
+int xs_fd_enroll(const struct xs_fd_options *o, const char *path, const char *out) {
+    struct xs_conf c;
+    struct xs_secrets sec={0};
+    char err[256];
+    int rc=1;
+    if (path && out && !xs_conf_load(path,XS_ROLE_SPOKE,&c,&sec,err,sizeof err) && c.trust.enabled) {
+        if (o) { c.protect=o->protect; c.protect_arg=o->arg; }
+        rc=request_cert(&c,&sec,out,0);
+    }
+    xs_conf_wipe(&sec);
+    return rc;
 }
 
 int xs_enroll_new(struct xs_conf *c, struct xs_secrets *sec, const char *path) {
@@ -920,7 +960,9 @@ int xs_fetch_update(int fd,struct xs_conf *c, const struct xs_secrets *sec,uint6
     if (!s || xs_session_start(s,fd,c,sec,0,XS_LINK,1)) goto done;
     if (emit(s,14,0,NULL,0)) goto stop;
     size_t used=0, cap=0;
+    uint64_t deadline=xp_us()+12000000;
     for (;;) {
+        if (xp_us()>=deadline) goto stop;
         uint8_t op,*p;
         size_t n;
         uint32_t id;
@@ -943,4 +985,50 @@ done:
     free(raw);
     free(s);
     return rc;
+}
+
+/* Как в cmd/xsteer/receive.go, ключ кэша — открытый ключ выхода.
+ * В приложении каталог задаёт владелец, без него диск не трогаем. */
+static int history_path(const struct xs_conf *c,const char *dir,char path[PATH_MAX],int create) {
+    char cache[PATH_MAX],hex[65];
+    if (!c->trust.enabled || c->receive_kbps) return -1;
+    if (!dir) {
+        const char *base=getenv("XDG_CACHE_HOME");
+        int xdg=base && *base;
+        if (!xdg) base=getenv("HOME");
+        if (!base || *base!='/' || snprintf(cache,sizeof cache,"%s%s",base,xdg ? "" : "/.cache")>=PATH_MAX)
+            return -1;
+        if (create) mkdir(cache,0700);
+        if (strlen(cache)+9>sizeof cache) return -1;
+        strcat(cache,"/xsteer");
+        if (create) mkdir(cache,0700);
+        dir=cache;
+    }
+    if (!*dir) return -1;
+    for (unsigned i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",c->peer->pub[i]);
+    return snprintf(path,PATH_MAX,"%s/receive-%s.json",dir,hex)>=PATH_MAX ? -1 : 0;
+}
+void xs_history_load(struct xs_conf *c,const char *dir) {
+    c->cached_kbps=0;
+    c->measured=0;
+    char path[PATH_MAX];
+    if (history_path(c,dir,path,0)) return;
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return;
+    char raw[128]={0};
+    unsigned rate;
+    long long at;
+    if (read(fd,raw,sizeof raw-1)>0 && sscanf(raw,"{\"Kbps\":%u,\"Measured\":%lld}",&rate,&at)==2) {
+        c->cached_kbps=rate;
+        c->measured=at;
+    }
+    close(fd);
+}
+void xs_history_save(const struct xs_conf *c,const char *dir) {
+    char path[PATH_MAX],tmp[PATH_MAX];
+    if (history_path(c,dir,path,1) || snprintf(tmp,sizeof tmp,"%s.XXXXXX",path)>=PATH_MAX) return;
+    int fd=mkstemp(tmp);
+    if (fd<0) return;
+    int rc=dprintf(fd,"{\"Kbps\":%u,\"Measured\":%lld}\n",c->cached_kbps,(long long)c->measured);
+    if (close(fd) || rc<0 || rename(tmp,path)) unlink(tmp);
 }

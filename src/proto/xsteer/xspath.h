@@ -55,7 +55,12 @@ int xp_decode(struct xp_report *r, const uint8_t *b, size_t n);
 void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote);
 void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t ack,
                 uint64_t received, struct xp_stats stats);
-void xp_capacity(struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now);
+struct xp_capacity {
+    struct { uint32_t rate; uint64_t at; } path[XS_PEERS_MAX * XS_CONNS_MAX];
+    uint32_t peak;
+    uint64_t at;
+};
+void xp_capacity(struct xp_capacity *state, struct xp_cap *c, unsigned slot, uint32_t rate, uint64_t now);
 struct xp_assembly {
     uint8_t data[XP_MAX];
     size_t used, total;

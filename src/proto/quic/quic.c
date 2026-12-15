@@ -182,6 +182,8 @@ struct qc {
     int       hop_rebind, prev_fd;
     uint32_t  sock_mark;
     int       mark_required;
+    qc_socket_prepare_fn prepare;
+    void *prepare_ctx;
     /* pinSHA256 (quic.h): сверка листового сертификата вместо цепочки. why — причина закрытия,
      * которую колбэк ngtcp2 не может вернуть иначе, чем кодом. */
     int       pin_on;
@@ -1439,7 +1441,7 @@ void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx) {
 static int client_socket(struct qc *q) {
     int fd = socket(q->remote.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if ((g_sock_prepare && g_sock_prepare(g_sock_prepare_ctx, fd) != 0) ||
+    if ((q->prepare ? q->prepare(q->prepare_ctx,fd) : (g_sock_prepare && g_sock_prepare(g_sock_prepare_ctx,fd))) ||
         (steer_sock_mark(fd, q->sock_mark) != 0 && q->mark_required)) {
         close(fd);
         return -1;
@@ -1475,6 +1477,11 @@ static void hop_rebind(struct qc *q, uint64_t now) {
 }
 
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out) {
+    return qc_open_prepared(cfg,ops,user,out,NULL,NULL);
+}
+
+int qc_open_prepared(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out,
+                     qc_socket_prepare_fn prepare, void *ctx) {
     if (!cfg || !ops || !out || !cfg->host || !cfg->port || !cfg->alpn) return QC_EINVAL;
     *out = NULL;
     struct qc *q = qc_alloc(ops, user);
@@ -1495,6 +1502,8 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     }
     q->sock_mark = cfg->sock_mark;
     q->mark_required = cfg->mark_required;
+    q->prepare=prepare;
+    q->prepare_ctx=ctx;
     q->fd = client_socket(q);
     if (q->fd < 0) goto fail;
     if (sock_tune(q)) { rc = QC_ENOMEM; goto fail; }
