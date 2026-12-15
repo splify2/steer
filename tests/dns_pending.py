@@ -1,4 +1,5 @@
 """Очередь dnsd на петле. У каждого теста свой резолвер с чистой таблицей."""
+import errno
 import json
 import os
 import signal
@@ -36,9 +37,23 @@ class Pending(unittest.TestCase):
     def start(self, *args, legacy=False, group=False, other=False, url=None, env=None):
         self.old = self.udp()
         self.up = self.udp()
-        with self.udp() as port:
-            self.dst = port.getsockname()
         self.client = self.udp()
+        # dnsd advertises UDP readiness even if the optional TCP bind fails.
+        # Reserve a port available to both protocols, after binding all peers.
+        for _ in range(32):
+            with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                tcp.bind(("", 0))
+                number = tcp.getsockname()[1]
+                try:
+                    udp.bind(("", number))
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+                self.dst = LOCAL, number
+                break
+        else:
+            self.fail("no shared TCP/UDP port for dnsd")
         self.client.connect(self.dst)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -75,6 +90,7 @@ dns:
         while "listening on" not in self.log.read_text():
             self.assertTrue(proc.poll() is None and time.monotonic() < end, self.log.read_text())
             time.sleep(.01)
+        self.assertNotIn(f"TCP на :{number} не слушается", self.log.read_text())
 
     @staticmethod
     def stop(proc):
