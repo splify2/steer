@@ -376,6 +376,14 @@ OS state — degraded с recovery instruction, не «успешный отка�
 сверяется с исходным seed manifest. Зависимости среды (например libc) не
 включены.
 
+Для [проверки C1](steer-3.0-acceptance.md) разрешён необязательный полный
+набор `legacy/` из пяти программ net1 версии 2.7.0 и трёх библиотек.
+Список путей `NET1_FILES` задан в установщике. Только сами программы
+получают право запуска. Для старого процесса следует один раз разрешить
+`active` в конкретный каталог поколения и передать его подкаталог `legacy`
+в LD_LIBRARY_PATH только этому процессу. Путь до libs2p-net.so.1 остаётся
+в RUNPATH старой программы. Загрузчик нового ядра не зависит от net1.
+
 ```sh
 mkdir -m 700 /tmp/my-steer-test
 python3 experimental/offline-bundle/bundle.py --prefix /tmp/my-steer-test install /path/to/bundle --manifest /path/to/trusted.json

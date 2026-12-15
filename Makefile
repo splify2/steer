@@ -1646,3 +1646,11 @@ $(BUILD)/legacy-plan-test: $(LEGACY_PLAN_SRC) experimental/spec/legacy.h experim
 .PHONY: legacy-plan-test
 legacy-plan-test: all $(BUILD)/legacy-plan-test
 	python3 tests/legacy-plan.py $(BUILD)/steer $(BUILD)/legacy-plan-test
+
+# §9 C1. Офлайн-проверка с неизменёнными программами из архива A2.
+.PHONY: net1-coexistence-test
+net1-coexistence-test:
+	@test -f "$(BASELINE)/rollback.tar" || { echo 'Укажите BASELINE из release-baseline-test' >&2; exit 1; }
+	$(MAKE) libs-test
+	$(MAKE) NANO=1 nano
+	python3 -B tests/net1-coexistence.py "$(BASELINE)" "$(BUILD)/libs-host" "$(BUILD)/nano/steer-nano"

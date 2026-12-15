@@ -16,6 +16,17 @@ import tempfile
 MAX_FILE = 128 * 1024 * 1024
 MAX_FILES = 1024
 
+# Optional, complete v2.7.0 net1 runtime. Leave the released helpers' RUNPATH
+# intact. The caller supplies the library directory only to a legacy process.
+NET1_HELPERS = frozenset(f'legacy/plugins/{name}/bin/{name}'
+                         for name in ('hysteria2', 'proxy', 'vless', 'warpbox', 'xsteer'))
+NET1_FILES = NET1_HELPERS | {
+    'legacy/plugins/net1/lib/libs2p-net.so.1',
+    'legacy/libsteer-ngtcp2.so.1.25.0-2',
+    'legacy/libsteer-wolfssl.so.5.9.4',
+}
+EXECUTABLES = NET1_HELPERS | {'core', 'ui', 'legacy-gateway-v2'}
+
 
 def fail(message):
     raise ValueError(message)
@@ -80,12 +91,14 @@ def manifest(path):
         p = PurePosixPath(name)
         if (not name or p.is_absolute() or str(p) != name or
                 any(x in ('.', '..') for x in name.split('/')) or
-                not (name in ('core', 'ui', 'legacy-gateway-v2') or name.startswith('assets/') or
+                not (name in EXECUTABLES or name in NET1_FILES or name.startswith('assets/') or
                      name.startswith('state/')) or
                 not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
             fail('invalid manifest entry: ' + name)
     if 'core' not in obj:
         fail('manifest requires core')
+    if NET1_FILES.intersection(obj) and not NET1_FILES.issubset(obj):
+        fail('incomplete v2.7.0 net1 runtime')
     has_ui = 'ui' in obj or any(name.startswith('assets/') for name in obj)
     if has_ui and not {'ui', 'assets/index.html'} <= obj.keys():
         fail('UI bundles require ui and assets/index.html')
@@ -216,7 +229,7 @@ def install(prefix, bundle, manifest_path):
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            dest.chmod(0o500 if name in ('core', 'ui', 'legacy-gateway-v2') else 0o400)
+            dest.chmod(0o500 if name in EXECUTABLES else 0o400)
         meta = stage / '.previous'
         with meta.open('x') as f:
             f.write(previous or '')
