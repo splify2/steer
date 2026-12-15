@@ -174,7 +174,7 @@ def main(binary):
             assert response(sock) == 5
             assert sock.recv(1) == b""
         for wire, code in ((b"\x05\x01\x00\x03\x09localhost\x00\x50", 4),
-                           (b"\x05\x02\x00\x01", 7), (b"\x05\x03\x00\x01", 7)):
+                           (b"\x05\x02\x00\x01", 7), (b"\x05\x04\x00\x01", 7)):
             with connect(port) as sock:
                 greeting(sock)
                 sock.sendall(wire)

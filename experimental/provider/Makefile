@@ -14,6 +14,8 @@ CONFIG_SRC = prototype_config.c ../spec/spec.c ../../src/lib/ynode.c ../../src/l
     ../../src/third_party/libyaml/api.c ../../src/third_party/libyaml/reader.c \
     ../../src/third_party/libyaml/scanner.c ../../src/third_party/libyaml/parser.c
 HOST_SRC = $(ROUTE_STREAM_SRC) native_stream_backend.c vless_stream_backend.c socks_stream_backend.c $(CONFIG_SRC) loopback_host.c prototype_prepare.c prototype_store.c route_dial.c resolver.c policy.c policy_route.c $(PROTOCOLS)/src/socks5/codec.c $(PROTOCOLS)/src/socks5/outbound.c $(PROTOCOLS)/src/vless/inbound.c $(PROTOCOLS)/src/vless/outbound.c
+SOCKS_CODEC = $(PROTOCOLS)/src/socks5/codec.c
+B2_SRC = $(HOST_SRC) socks_udp.c socks_upstream.c datagram.c datagram_routes.c
 LDLIBS += -pthread
 UNIT_NAMES = buffers operations admission host lifecycle stream stream-backend stream-backend-fairness policy route-dial prototype-config resolver route-domain prototype-store inbound-tls
 UNIT_NAMES += control-get client-slots client-ready
@@ -83,8 +85,10 @@ $(BUILD)/resolver-test: resolver.c resolver_test.c ../../src/daemon/loop.c resol
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG resolver.c resolver_test.c ../../src/daemon/loop.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/route-domain-test: $(STREAM_SRC) route_dial.c resolver.c route_domain_test.c route_dial.h resolver.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(STREAM_SRC) route_dial.c resolver.c route_domain_test.c $(LDFLAGS) $(LDLIBS) -o $@
-$(BUILD)/socks-loopback: $(HOST_SRC) socks_loopback.c stream.h client_slots.h client_ready.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_SRC) socks_loopback.c $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/steer-prototype-socks: $(B2_SRC) prototype_main.c $(wildcard *.h $(SDK)/include/steer/draft/*.h) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_SOCKS_B2 $(B2_SRC) prototype_main.c $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/socks-loopback: $(B2_SRC) socks_loopback.c stream.h client_slots.h client_ready.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_SOCKS_B2 $(B2_SRC) socks_loopback.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/vless-loopback: $(HOST_SRC) vless_loopback.c stream.h client_slots.h client_ready.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_SRC) vless_loopback.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/steer-prototype: $(HOST_SRC) prototype_main.c stream.h client_slots.h client_ready.h | $(BUILD)
@@ -145,21 +149,45 @@ unit-test-tsan: $(BUILD)/runtime-instances-tsan-test
 
 # Header changes must invalidate every lab binary, including sibling SDK changes.
 $(UNITS) $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype: $(wildcard *.h $(SDK)/include/steer/draft/*.h)
-$(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal: $(PROTOCOLS)/src/socks5/codec.h $(PROTOCOLS)/src/socks5/outbound.h $(PROTOCOLS)/src/vless/inbound.h $(PROTOCOLS)/src/vless/outbound.h ../../src/daemon/loop.h
-$(BUILD)/prototype-config-test $(BUILD)/prototype-store-test $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal: ../spec/spec.h
+$(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal $(BUILD)/steer-prototype-socks $(BUILD)/steer-prototype-socks-asan $(BUILD)/socks-loopback-asan: $(PROTOCOLS)/src/socks5/codec.h $(PROTOCOLS)/src/socks5/outbound.h $(PROTOCOLS)/src/vless/inbound.h $(PROTOCOLS)/src/vless/outbound.h ../../src/daemon/loop.h
+$(BUILD)/prototype-config-test $(BUILD)/prototype-store-test $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal $(BUILD)/steer-prototype-socks: ../spec/spec.h
 $(BUILD)/stream-test: ../../src/daemon/loop.h
 
 unit-test: $(UNITS)
 	@set -e; for test in $(UNITS); do "$$test"; done
 	@set -e; for mode in deadline cancel release resolver; do "$(BUILD)/datagram-routes-test" "$$mode"; done
-integration-test: $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal
-	$(PYTHON) socks_loopback_test.py $(BUILD)/socks-loopback
-	$(PYTHON) vless_loopback_test.py $(BUILD)/vless-loopback
+integration-test: lab-loopback-test lab-socks-provider-test $(BUILD)/steer-prototype $(BUILD)/steer-prototype-startup-signal
 	$(PYTHON) prototype_test.py $(BUILD)/steer-prototype
 	$(PYTHON) prototype_vless_outbound_test.py --core $(BUILD)/steer-prototype --fixture $(BUILD)/vless-loopback
 	$(PYTHON) prototype_socks_outbound_test.py --core $(BUILD)/steer-prototype --fixture $(BUILD)/socks-loopback --wire-cases
 	$(PYTHON) prototype_persistence_test.py $(BUILD)/steer-prototype
 	$(PYTHON) prototype_startup_signal_test.py $(BUILD)/steer-prototype-startup-signal
+# Kernel loopback only; real upstream is explicit and never downloaded by tests.
+XRAY ?=
+.PHONY: lab-loopback-test lab-socks-provider-test lab-socks-xray-test lab-socks-asan-test
+lab-loopback-test: $(BUILD)/socks-loopback $(BUILD)/vless-loopback
+	$(PYTHON) socks_loopback_test.py $(BUILD)/socks-loopback
+	$(PYTHON) vless_loopback_test.py $(BUILD)/vless-loopback
+lab-socks-provider-test: $(BUILD)/socks-loopback $(BUILD)/steer-prototype-socks
+	$(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback --prototype $(BUILD)/steer-prototype-socks
+lab-socks-xray-test: $(BUILD)/socks-loopback
+	@test -n "$(XRAY)" -a -x "$(XRAY)" || { echo 'set XRAY to an explicit upstream executable' >&2; exit 2; }
+	$(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback --xray "$(XRAY)"
+SOCKS_SAN_FLAGS = -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -no-pie
+SOCKS_SAN_ENV = ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1
+$(BUILD)/socks-loopback-asan $(BUILD)/steer-prototype-socks-asan: $(B2_SRC) $(wildcard *.h $(SDK)/include/steer/draft/*.h) \
+    $(PROTOCOLS)/src/socks5/codec.h $(PROTOCOLS)/src/vless/inbound.h ../spec/spec.h ../../src/daemon/loop.h | $(BUILD)
+$(BUILD)/socks-loopback-asan: socks_loopback.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOCKS_SAN_FLAGS) -DSTEER_LAB_SOCKS_B2 $(B2_SRC) socks_loopback.c $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/steer-prototype-socks-asan: prototype_main.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOCKS_SAN_FLAGS) -DSTEER_LAB_SOCKS_B2 $(B2_SRC) prototype_main.c $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/socks-codec-asan-test: $(SOCKS_CODEC) $(PROTOCOLS)/src/socks5/codec.h $(PROTOCOLS)/tests/test_socks5_codec.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOCKS_SAN_FLAGS) -UNDEBUG $(SOCKS_CODEC) $(PROTOCOLS)/tests/test_socks5_codec.c $(LDFLAGS) -o $@
+lab-socks-asan-test: $(BUILD)/socks-loopback-asan $(BUILD)/steer-prototype-socks-asan $(BUILD)/socks-codec-asan-test
+	$(SOCKS_SAN_ENV) $(BUILD)/socks-codec-asan-test
+	$(SOCKS_SAN_ENV) $(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback-asan --prototype $(BUILD)/steer-prototype-socks-asan
+	$(if $(XRAY),$(SOCKS_SAN_ENV) $(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback-asan --xray "$(XRAY)")
+
 test: unit-test integration-test
 
 # Explicit privileged fixture; both WireGuard peers and veth live in test namespaces.

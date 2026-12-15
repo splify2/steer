@@ -90,14 +90,17 @@ Numeric outbound TCP targets may be outside loopback; use a controlled lab.
 
 Each accepted flow pins its immutable generation and listener credential scope.
 Policy sees inbound ID, verified principal ID and the original destination;
-the shared `route_dial` service performs direct dialing after evaluation.
+the stream registry and datagram router select the native binding after evaluation.
 SOCKS/VLESS responses indicate success only after an actual successful dial.
 Numeric IPv4/IPv6 and validated ASCII domain TCP targets work. Original domain
 policy is evaluated before resolution. One shared pool of two fixed NSS workers
 and 64 jobs serves all generations; up to eight resolved addresses are tried
 in order under the route deadline. There is no thread per flow and no blocking
 resolver fallback on the event loop. This does not configure DNS servers or
-provide the full DNS management subsystem. UDP and nonempty VLESS flows remain denied.
+provide the full DNS management subsystem. The B2 test build `steer-prototype-socks` enables SOCKS5 UDP ASSOCIATE with a separate
+relay endpoint and fixed-target datagram routes scoped to the TCP control in
+`steer-linux-v1`; linked v3 retains its stream-only SOCKS tuple.
+VLESS UDP remains denied. See [SOCKS lab bounds and upstream options](socks_loopback.md).
 Existing two-buffer relay, pipelining, backpressure, half-close and deadlines
 are shared with the standalone [SOCKS](socks_loopback.md) and
 [VLESS](vless_loopback.md) fixtures; their CLI remains available.

@@ -42,6 +42,11 @@
 #endif
 #include "prototype_prepare.h"
 #include "inbound_tls.h"
+#ifdef STEER_LAB_SOCKS_B2
+#include "socks_udp.h"
+#include "socks_upstream.h"
+#include "datagram.h"
+#endif
 #ifdef STEER_PROTOTYPE_HY2
 #include "hy2_inbound.h"
 #include "hy2_stream_backend.h"
@@ -150,6 +155,12 @@ struct generation {
     struct steer_socks_udp_backend *socks_udp_out[STEER_POLICY_STREAM_BINDINGS_MAX];
 #endif
     uint32_t udp_index[STEER_POLICY_STREAM_BINDINGS_MAX];
+#endif
+#ifdef STEER_LAB_SOCKS_B2
+    struct steer_lab_socks_upstream upstream;
+    int upstream_retired, upstream_finalized;
+#endif
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
     struct steer_draft_datagram_runtime *datagram_native;
     struct steer_draft_datagram_router *datagrams;
     struct steer_draft_binding_lease *datagram_binding;
@@ -230,6 +241,12 @@ struct host {
     struct steer_hy2_udp_budget named_hy2_udp;
 #endif
 #endif
+#ifdef STEER_LAB_SOCKS_B2
+    struct steer_lab_socks_upstream upstream;
+    struct steer_lab_socks_drops socks_drops;
+    unsigned socks_udp_live, socks_udp_idle_ms;
+    int standalone_socks, socks_stats;
+#endif
     int store_busy, durability_uncertain;
     int experimental_durable_split, split_fenced;
     char *selected_document;
@@ -296,6 +313,10 @@ struct client {
 #endif
     struct loop_timer *deadline;
     struct direction directions[2]; /* down->up, up->down */
+#ifdef STEER_LAB_SOCKS_B2
+    struct steer_lab_socks_udp *udp;
+    int tcp_fd;
+#endif
     struct s5_codec codec;
     struct vl_decoder vless;
     struct steer_pv1_endpoint source;
@@ -367,6 +388,9 @@ static void close_client(struct client *c)
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
     if(c->udp)steer_socks_datagram_stop(c->udp);
 #endif
+#ifdef STEER_LAB_SOCKS_B2
+    steer_lab_socks_udp_close(c->udp);
+#endif
     loop_timer_stop(c->deadline);
     if (c->route_pending) c->route.operation.api->cancel(c->route.operation.handle);
     if (c->down.handle) c->down.api->close(c->down.handle);
@@ -375,7 +399,15 @@ static void close_client(struct client *c)
 }
 static void deadline(struct loop *l, struct loop_timer *t, void *arg)
 {
-    (void)l; (void)t; close_client(arg);
+    (void)l; (void)t;
+#ifdef STEER_LAB_SOCKS_B2
+    struct client *c = arg;
+    if (c->phase == UDP_CONTROL) {
+        long remaining = steer_lab_socks_udp_remaining(c->udp);
+        if (remaining > 0) { loop_timer_set(t, remaining); return; }
+    }
+#endif
+    close_client(arg);
 }
 /* Map a named HY2 relay IO error to TCP reset, not a successful short EOF.
  * The actual guard/lease identifies the outbound even across Apply. Never
@@ -480,7 +512,8 @@ static void route_done(void *arg, struct steer_pv1_error error,
     (void)peer;
     c->route_error = error.code; c->dial_failure = diagnostic ? diagnostic->dial_failure : 0;
     c->route_completed = 1; c->up = stream;
-    if (bound) {
+    c->bound.type = 1; c->bound.length = 4; /* unspecified when origin has no numeric BND */
+    if (bound && (bound->tag == STEER_PV1_ENDPOINT_IPV4 || bound->tag == STEER_PV1_ENDPOINT_IPV6)) {
         c->bound.type = bound->tag == STEER_PV1_ENDPOINT_IPV4 ? 1 : 4;
         c->bound.length = (uint8_t)bound->address.len; c->bound.port = bound->port;
         memcpy(c->bound.bytes, bound->address.data, bound->address.len);
@@ -517,7 +550,7 @@ static void accept_flow(struct client *c, const struct steer_pv1_flow_metadata *
     if (c->route.disposition == STEER_PV1_PENDING) c->route_pending = 1;
     else dial_reply(c, route_reply_code(c->route.error.code, 0), NULL);
 }
-static void publish_flow(struct client *c, const struct s5_address *target)
+static struct steer_pv1_flow_metadata client_flow(const struct client *c)
 {
     struct steer_pv1_flow_metadata flow = {0};
     const char *inbound = c->socks ? c->socks->inbound : c->identity.id;
@@ -530,7 +563,13 @@ static void publish_flow(struct client *c, const struct s5_address *target)
         flow.principal_id.data = (const uint8_t *)principal;
         flow.principal_id.len = (uint32_t)strlen(principal);
     }
-    flow.source = c->source; flow.flow_class = STEER_PV1_FLOW_STREAM;
+    flow.source = c->source;
+    return flow;
+}
+static void publish_flow(struct client *c, const struct s5_address *target)
+{
+    struct steer_pv1_flow_metadata flow = client_flow(c);
+    flow.flow_class = STEER_PV1_FLOW_STREAM;
     flow.destination.size = sizeof(flow.destination);
     flow.destination.version = STEER_PV1_DRAFT_LAYOUT;
     flow.destination.tag = target->type == 1 ? STEER_PV1_ENDPOINT_IPV4 :
@@ -610,6 +649,26 @@ static void socks_udp_start(struct client *c) {
 fail:
     if(s5_udp_result(&c->codec,1,NULL))reply(c,CLOSING);else close_client(c);
 }
+#elif defined(STEER_LAB_SOCKS_B2)
+static void associate(struct client *c)
+{
+    struct host *h = c->host;
+    struct steer_pv1_flow_metadata flow = client_flow(c);
+    flow.flow_class = STEER_PV1_FLOW_DATAGRAM;
+    flow.destination = flow.source; /* not a destination grant */
+    struct steer_lab_socks_udp_options opts = {h->loop,h->work,h->buffers,c->generation->datagrams,
+        &h->socks_drops,&h->socks_udp_live,h->socks_udp_idle_ms};
+    struct s5_address bound;
+    uint8_t rep = steer_lab_socks_udp_create(&opts,&flow,c->tcp_fd,&c->codec.target,&bound,&c->udp);
+    if (!s5_udp_result(&c->codec,rep,rep?NULL:&bound)) { close_client(c); return; }
+    reply(c,rep?CLOSING:UDP_CONTROL);
+}
+static void monitor_control(struct client *c)
+{
+    if (c->input_length || !steer_lab_socks_udp_activate(c->udp)) { close_client(c); return; }
+    loop_timer_set(c->deadline,c->host->socks_udp_idle_ms);
+    (void)submit(&c->directions[0],c->down,0,0,c->host->chunk);
+}
 #endif
 static void handshake(struct client *c)
 {
@@ -647,6 +706,8 @@ static void handshake(struct client *c)
     } else if (event == S5_CONNECT) publish_flow(c, &c->codec.target);
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
     else if (event == S5_UDP_ASSOCIATE) socks_udp_start(c);
+#elif defined(STEER_LAB_SOCKS_B2)
+    else if (event == S5_UDP_ASSOCIATE) associate(c);
 #endif
     else {
         c->input_offset = 0;
@@ -729,13 +790,22 @@ static void advance(struct client *c)
             else {
                 c->phase = c->after_reply;
                 if (c->phase == RELAY) relay_start(c);
+#ifdef STEER_LAB_SOCKS_B2
+                else if (c->phase == UDP_CONTROL) monitor_control(c);
+#else
                 else if(c->phase == UDP_CONTROL) {
                     loop_timer_stop(c->deadline);
                     (void)submit(&c->directions[0],c->down,0,0,c->host->chunk);
-                } else handshake(c);
+                }
+#endif
+                else handshake(c);
             }
         }
     }
+#ifdef STEER_LAB_SOCKS_B2
+    steer_lab_socks_udp_advance(&c->udp);
+    if (c->udp) return;
+#endif
     if (c->phase == CLOSING && !c->release_failed && !c->route_pending &&
         !c->directions[0].pending && !c->directions[1].pending) {
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
@@ -893,6 +963,10 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             s5_init(&c->codec, socks->user ? S5_USERPASS : S5_NOAUTH, verify_socks, c);
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
             if(socks->udp_associate && !s5_enable_udp(&c->codec)){close_client(c);continue;}
+#elif defined(STEER_LAB_SOCKS_B2)
+            if ((!c->generation->config || c->generation->config->format == STEER_STORE_FORMAT_PROTOTYPE)
+                && !s5_enable_udp(&c->codec)) { close_client(c); continue; }
+            c->tcp_fd = accepted;
 #endif
         }
         else vl_decoder_init(&c->vless, verify_uuid, c);
@@ -1012,6 +1086,26 @@ static void generation_retired(void *arg)
     struct generation *g = arg;
     loop_timer_set(g->host->work, 0);
 }
+#ifdef STEER_LAB_SOCKS_B2
+static void upstream_finalized(void *arg, const struct steer_draft_binding_identity *identity)
+{
+    struct generation *g = arg;
+    (void)identity;
+    ++g->upstream_finalized;
+    generation_retired(g);
+}
+static int destroy_upstream(struct generation *g)
+{
+    if (!g->upstream.udp_lease) return 1;
+    if (!g->upstream_retired) {
+        (void)steer_draft_binding_retire(g->upstream.udp_lease);
+        g->upstream_retired = 1;
+    }
+    if (!g->upstream_finalized || steer_draft_binding_lease_destroy(g->upstream.udp_lease).code) return 0;
+    g->upstream.udp_lease = NULL;
+    return 1;
+}
+#endif
 struct outbound_credentials {
     uint8_t uuid[16];
     struct steer_pv1_span username, password;
@@ -1027,8 +1121,12 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
                                  struct outbound_credentials *credentials)
 {
     g->host = h;
+    struct steer_draft_resolver *resolver = h->resolver;
+#ifdef STEER_LAB_SOCKS_B2
+    if (h->standalone_socks) resolver = NULL; /* retain the numeric-only legacy CLI TCP profile */
+#endif
     if (steer_draft_native_stream_backend_create(h->loop, h->runtime, h->backend_runtime,
-        h->resolver, g->number, g->number, CLIENTS, 16*CLIENTS + 2*(h->client_limit-CLIENTS),
+        resolver, g->number, g->number, CLIENTS, 16*CLIENTS + 2*(h->client_limit-CLIENTS),
         generation_retired, g, &g->native).code) return 0;
 #ifdef STEER_PROTOTYPE_WG_NETNS
     if(h->wg&&steer_draft_native_stream_socket_guard(g->native,steer_prototype_wg_bind_stream,h->wg).code)
@@ -1037,6 +1135,27 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
     struct steer_draft_stream_binding bindings[1 + STEER_POLICY_STREAM_BINDINGS_MAX];
     unsigned count = 1;
     bindings[0] = *steer_draft_native_stream_binding(g->native);
+#ifdef STEER_LAB_SOCKS_B2
+    if (h->upstream.server.port) {
+        g->upstream = h->upstream;
+        g->upstream.loop = h->loop;
+        g->upstream.drops = &h->socks_drops;
+        struct steer_pv1_endpoint server = socks_endpoint(&g->upstream.server);
+        struct steer_pv1_span user = {0}, password = {0};
+        if (g->upstream.user) {
+            user.data = (const uint8_t *)g->upstream.user;
+            user.len = (uint32_t)strlen(g->upstream.user);
+            password.data = (const uint8_t *)g->upstream.password;
+            password.len = (uint32_t)strlen(g->upstream.password);
+        }
+        if (steer_draft_socks_stream_backend_create(h->loop, h->buffers, &bindings[0],
+            &server, user, password, g->number, 1, CLIENTS, 16*CLIENTS,
+            generation_retired, g, &g->socks_out[0]).code) return 0;
+        g->prepared_outbounds = 1;
+        /* The native connector is private to the upstream. */
+        bindings[0] = *steer_draft_socks_stream_binding(g->socks_out[0]);
+    }
+#endif
 #if defined(STEER_PROTOTYPE_VLESS_OUTBOUND) || defined(STEER_PROTOTYPE_SOCKS_OUTBOUND) || defined(STEER_PROTOTYPE_HY2) || defined(STEER_PROTOTYPE_WG_NETNS)
     if (g->config) for (uint32_t i = 0; i < g->config->stream_outbound_count; ++i) {
         const struct steer_prototype_stream_outbound *cfg = &g->config->stream_outbounds[i];
@@ -1110,7 +1229,8 @@ static int prepare_stream_routes(struct host *h, struct generation *g,
         bindings, count, select_stream, g->policy,
         NULL, &g->streams).code;
 }
-#ifdef STEER_PROTOTYPE_HY2
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
+#ifndef STEER_LAB_SOCKS_B2
 static struct steer_pv1_error select_datagram(void *context,const struct steer_pv1_flow_metadata *flow,uint32_t *action){
     struct generation *g=context;
     struct steer_policy_input input={flow->generation,flow->inbound_id,flow->principal_id,&flow->destination};
@@ -1123,6 +1243,13 @@ static struct steer_pv1_error select_datagram(void *context,const struct steer_p
     }
     return error;
 }
+#else
+static struct steer_pv1_error select_datagram(void *context,const struct steer_pv1_flow_metadata *flow,uint32_t *index){
+    struct steer_pv1_error e=select_stream(context,flow,index);
+    if(*index==STEER_DRAFT_STREAM_ROUTE_BLOCK)*index=STEER_DRAFT_DATAGRAM_ROUTE_BLOCK_INDEX;
+    return e;
+}
+#endif
 static void datagram_finalized(void *user,const struct steer_draft_binding_identity *identity){
     struct generation *g=user;(void)identity;g->datagram_finalized=1;loop_timer_set(g->host->work,0);
 }
@@ -1146,10 +1273,25 @@ static int prepare_datagram_routes(struct host *h,struct generation *g,struct ou
     /* Routed I/O charges pending receives as well as sends. Keep all of the
      * existing upload allowance even when both receive pools are full. */
     limits.max_queued_bytes+=(uint64_t)h->socks_hy2_rx.slots*h->socks_hy2_rx.capacity;
+#elif defined(STEER_LAB_SOCKS_B2)
+    limits.max_queued_bytes += 2ull*limits.max_targets*STEER_LAB_SOCKS_UDP_PAYLOAD;
+    (void)credentials;
+    if(!h->resolver)identity.prepared_capabilities=STEER_DRAFT_DATAGRAM_BINDING_PREPARED;
 #endif
     if(steer_draft_binding_lease_create(h->loop,&identity,4096,datagram_finalized,g,&g->datagram_binding).code||
-       steer_draft_datagram_runtime_create(h->loop,h->buffers,64,256,8*65507+262144,&g->datagram_native).code)return 0;
+       steer_draft_datagram_runtime_create(h->loop,h->buffers,limits.max_targets,limits.max_operations,limits.max_queued_bytes,&g->datagram_native).code)return 0;
     if(h->resolver&&steer_draft_datagram_use_resolver(g->datagram_native,h->resolver).code)return 0;
+#ifdef STEER_LAB_SOCKS_B2
+    struct steer_draft_datagram_binding binding={h->loop,g->datagram_binding,steer_draft_datagram_backend_api(),g->datagram_native};
+    if(g->upstream.server.port){
+        identity.provider_id=(struct steer_pv1_span){(const uint8_t *)"steer.socks5",12};
+        if(steer_draft_binding_lease_create(h->loop,&identity,4096,upstream_finalized,g,&g->upstream.udp_lease).code)return 0;
+        g->upstream.datagrams=g->datagram_native;
+        binding=(struct steer_draft_datagram_binding){h->loop,g->upstream.udp_lease,steer_lab_socks_datagram_backend(),&g->upstream};
+    }
+    if(steer_draft_datagram_router_create_registry(h->loop,h->buffers,g->datagram_binding,
+        &binding,1,&limits,select_datagram,g->policy,&g->datagrams).code)return 0;
+#else
     struct steer_draft_datagram_binding bindings[1+STEER_POLICY_STREAM_BINDINGS_MAX];
     uint32_t count=1;
     bindings[0]=(struct steer_draft_datagram_binding){h->loop,g->datagram_binding,steer_draft_datagram_backend_api(),g->datagram_native};
@@ -1180,6 +1322,7 @@ static int prepare_datagram_routes(struct host *h,struct generation *g,struct ou
     }
     if(steer_draft_datagram_router_create_registry(h->loop,h->buffers,g->datagram_binding,
         bindings,count,&limits,select_datagram,g,&g->datagrams).code)return 0;
+#endif
     return !steer_draft_datagram_router_on_drained(g->datagrams,datagram_drained,g).code;
 }
 #endif
@@ -1190,6 +1333,8 @@ static int destroy_generation(struct generation *g)
     if (g->references || g->socks_sessions) return 0;
 #ifdef STEER_PROTOTYPE_HY2
     retire_hy2_outbounds(g);
+#endif
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
     retire_datagram_generation(g);
     if(g->datagrams){
         steer_draft_datagram_router_close(g->datagrams);
@@ -1246,6 +1391,9 @@ static int destroy_generation(struct generation *g)
         if(steer_draft_tls_stream_backend_destroy(g->verified).code)return 0;
         g->verified=NULL;
     }
+#endif
+#ifdef STEER_LAB_SOCKS_B2
+    if (!destroy_upstream(g)) return 0;
 #endif
     if (g->native) {
         (void)steer_draft_native_stream_backend_retire(g->native);
@@ -1322,6 +1470,12 @@ static int initialize_host(struct host *h, struct client *clients, struct loop *
         limits.max_buffers += CLIENTS;
         limits.max_bytes += CLIENTS*(handshake_max+256ULL);
     }
+#endif
+#ifdef STEER_LAB_SOCKS_B2
+    const unsigned udp_buffers = 2*STEER_LAB_SOCKS_ASSOCIATIONS*STEER_LAB_SOCKS_TARGETS;
+    limits.max_buffers += udp_buffers;
+    limits.max_bytes += (uint64_t)udp_buffers*(STEER_LAB_SOCKS_UDP_PAYLOAD+256u);
+    if (!h->socks_udp_idle_ms) h->socks_udp_idle_ms=30000;
 #endif
     h->control_fd = -1;
     h->writer.wake = -1;
@@ -1564,6 +1718,36 @@ static void cleanup_host(struct host *h)
     if (h->client_limit > CLIENTS) free(h->clients);
     free(h->selected_document);
 }
+#ifdef STEER_LAB_SOCKS_B2
+static int initialize_resolver(struct host *);
+static int socks_options(struct host *h)
+{
+    const char *address = getenv("STEER_LAB_SOCKS_UPSTREAM");
+    const char *port = getenv("STEER_LAB_SOCKS_UPSTREAM_PORT");
+    const char *idle = getenv("STEER_LAB_SOCKS_UDP_IDLE_MS");
+    const char *stats = getenv("STEER_LAB_SOCKS_STATS");
+    h->socks_stats=stats&&!strcmp(stats,"1");
+    struct steer_lab_socks_upstream *up = &h->upstream;
+    char *end;
+    up->user=getenv("STEER_LAB_SOCKS_UPSTREAM_USER");
+    up->password=getenv("STEER_LAB_SOCKS_UPSTREAM_PASSWORD");
+    if (idle) {
+        unsigned long value=strtoul(idle,&end,10);
+        if (!*idle||*end||value<25||value>30000) return 0;
+        h->socks_udp_idle_ms=(unsigned)value;
+    }
+    if (!address&&!port&&!up->user&&!up->password) return 1;
+    if (!address||!port||(!!up->user!=!!up->password)) return 0;
+    if (up->user&&(!*up->user||!*up->password||strlen(up->user)>255||strlen(up->password)>255)) return 0;
+    if (inet_pton(AF_INET,address,up->server.bytes)==1) { up->server.type=1; up->server.length=4; }
+    else if (inet_pton(AF_INET6,address,up->server.bytes)==1) { up->server.type=4; up->server.length=16; }
+    else return 0;
+    unsigned long value=strtoul(port,&end,10);
+    if (!*port||*end||!value||value>65535) return 0;
+    up->server.port=(uint16_t)value;
+    return 1;
+}
+#endif
 int steer_lab_loopback_main(int argc, char **argv, int vless)
 {
     struct host h = {0}; struct client clients[CLIENTS] = {{0}};
@@ -1594,7 +1778,14 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
             if (!identity.user_length || identity.user_length > 255 || !identity.password_length || identity.password_length > 255) return 2;
         }
     }
+#ifdef STEER_LAB_SOCKS_B2
+    if (!vless && !socks_options(&h)) return 2;
+    h.standalone_socks=!vless;
+#endif
     if (!initialize_cli(&h, clients)) goto cleanup;
+#ifdef STEER_LAB_SOCKS_B2
+    if (!vless && !initialize_resolver(&h)) goto cleanup;
+#endif
     g->number = 1;
     rule.id.data = (const uint8_t *)"lab-entry"; rule.id.len = 9;
     rule.inbound.data = (const uint8_t *)identity.id; rule.inbound.len = (uint32_t)strlen(identity.id);
@@ -1605,7 +1796,7 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     if (steer_policy_compile(1, &rule, 1, STEER_POLICY_BLOCK, &g->policy).code) goto cleanup;
     if (steer_draft_routes_create(h.loop, h.runtime, 1, CLIENTS, steer_policy_route, g->policy, &g->routes).code) goto cleanup;
     if (!prepare_stream_routes(&h, g, NULL)) goto cleanup;
-#ifdef STEER_PROTOTYPE_HY2
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
     if (!prepare_datagram_routes(&h, g, NULL)) goto cleanup;
 #endif
     listener->identity = identity;
@@ -1621,6 +1812,12 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
 cleanup:
     cleanup_host(&h);
     loop_free(h.loop);
+#ifdef STEER_LAB_SOCKS_B2
+    if (!status && h.socks_stats) fprintf(stderr,"SOCKS UDP drops fragments=%llu invalid=%llu oversized=%llu policy=%llu busy=%llu\n",
+        (unsigned long long)h.socks_drops.fragments,(unsigned long long)h.socks_drops.invalid,
+        (unsigned long long)h.socks_drops.oversized,(unsigned long long)h.socks_drops.policy,
+        (unsigned long long)h.socks_drops.busy);
+#endif
     return status;
 }
 static int resolve_identity(const struct steer_prototype_listener *spec, struct listener_identity *identity)
@@ -1957,7 +2154,7 @@ static int prepare_configuration(struct host *h, const char *document, size_t le
         result = 503; goto cleanup;
     }
     if (!prepare_stream_routes(h, g, credentials)) { result = 503; goto cleanup; }
-#ifdef STEER_PROTOTYPE_HY2
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
     if (admission_limit(h) == CLIENTS && !prepare_datagram_routes(h, g, credentials)) { result = 503; goto cleanup; }
 #endif
     for (i = 0; i < g->config->listener_count; ++i) {

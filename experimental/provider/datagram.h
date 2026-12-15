@@ -21,4 +21,11 @@ const struct steer_pv1_datagram_backend_api *steer_draft_datagram_backend_api(vo
  * caller ownership (flags may have changed). No descriptor crosses public ABI. */
 struct steer_pv1_error steer_draft_datagram_adopt(struct steer_draft_datagram_runtime *,int,
     struct steer_pv1_datagram_ref *);
+#ifdef STEER_LAB_SOCKS_B2
+struct s5_address;
+struct steer_lab_socks_drops;
+/* Connected SOCKS relay adaptation; consumes both fds on success. */
+struct steer_pv1_error steer_draft_datagram_adopt_socks(struct steer_draft_datagram_runtime *,
+    int fd,int control,const struct s5_address *,struct steer_lab_socks_drops *,struct steer_pv1_datagram_ref *);
+#endif
 #endif

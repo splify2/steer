@@ -8,17 +8,17 @@ experimental host buffers, operations and stream service, using Steer's existing
 `src/daemon/loop.c`. It is not production Steer integration, a loaded provider,
 a stable ABI or a supported SOCKS server package.
 
-The host owns loopback accept. The shared `route_dial` service owns nonblocking
-TCP connect after `steer_policy_route` evaluates immutable policy. All application
-reads/writes, including negotiation responses, go through `stream_v1` and its
-buffer ownership rules. There is one process and one existing event loop, with
-no worker threads or additional epoll/relay engine. The codec never sees a
-socket. The host's `direct`/`block` argument compiles one lab rule with explicit
-default block; it does not import Steer's legacy routing configuration.
+The host owns loopback accept. `route_stream` and `datagram_routes` select a
+prepared backend only after evaluating immutable policy. The standalone lab's
+`direct` allows its selected backend (native by default, SOCKS when explicitly
+configured below); `block` denies it. There is no fallback to native on a SOCKS
+failure. The lab does not import Steer's legacy routing configuration. The
+codec has no sockets; the Linux adapters use the existing owner loop, with no
+per-flow thread. A two-thread bounded resolver serves native UDP domain targets.
 Generation 1 and inbound `lab-socks` are supplied by the host. Successful
 USERPASS verification maps to host-issued `lab-socks-user`; NOAUTH has an empty
 principal. Raw credentials and peer-supplied identity never enter route metadata.
-The route service sees the original destination before denying unresolved domains.
+The route services see the original destination before native resolution or remote DNS.
 
 ## Source-linked instance lifecycle
 
@@ -49,8 +49,8 @@ there are generation slots.
 From the hub root in Linux, with the sibling SDK and protocols checkouts:
 
 ```sh
-make -C steer lab-loopback
-steer/build/socks-loopback direct 127.0.0.1 0
+make -C steer/experimental/provider all
+steer/experimental/provider/build/socks-loopback direct 127.0.0.1 0
 ```
 
 Syntax: `socks-loopback direct|block [127.0.0.1|::1] [port]`. The default address
@@ -67,7 +67,20 @@ child environment to require USERPASS. Both must be 1..255 bytes; missing/empty
 partners fail startup. There is no fallback to NOAUTH. Credentials are never
 printed; these are plaintext SOCKS lab credentials, not an authentication
 database or constant-time production verifier. Environment credentials remain
-owned by the process; the codec clears its parsed credential storage.
+owned by the process; the codec/adapter clear parsed and staged credentials.
+
+To select the SOCKS outbound binding for both TCP and UDP, set
+`STEER_LAB_SOCKS_UPSTREAM` (numeric IPv4/IPv6 address) and
+`STEER_LAB_SOCKS_UPSTREAM_PORT`. Optionally set both
+`STEER_LAB_SOCKS_UPSTREAM_USER` and `STEER_LAB_SOCKS_UPSTREAM_PASSWORD`
+(1..255 bytes each); the offered method is then USERPASS only. The bootstrap
+TCP connection dials this trusted configured endpoint, never the requested
+application destination. Each routed UDP target uses a separate upstream
+UDP ASSOCIATE and monitors its TCP control. Numeric relay BND.ADDR is required;
+an unspecified address uses the upstream TCP peer. Domain *targets* are
+forwarded to upstream without local resolution. `STEER_LAB_SOCKS_UDP_IDLE_MS`
+(25..30000) can shorten the default 30 s inactivity timeout in this CLI.
+Set `STEER_LAB_SOCKS_STATS=1` to emit drop counters at normal CLI shutdown.
 
 ## Bounds and behavior
 
@@ -82,11 +95,26 @@ owned by the process; the codec clears its parsed credential storage.
 - One absolute five-second handshake deadline, a new five-second connect
   deadline and a 30-second relay idle deadline refreshed on IO completion.
   Timeouts close the session; no promise of a timeout reply is made.
-- CONNECT handles numeric IPv4 and IPv6. Domain targets fail with REP 4 without
-  invoking a resolver. Block policy fails with REP 2; connection refusal uses
-  REP 5. BIND and UDP ASSOCIATE fail with REP 7 in the codec.
-- Success is emitted only after a successful dial and stream adoption; the
-  response contains the actual numeric local bound address and port.
+- Native standalone CONNECT retains its numeric-only profile (domain: REP 4).
+  The configured prototype and SOCKS upstream binding support domain CONNECT.
+  Block policy fails with REP 2; connection refusal uses REP 5; BIND is unsupported.
+- CONNECT success follows dial (including the upstream handshake) and stream
+  adoption. The reply returns a numeric BND when available, otherwise zero.
+- UDP ASSOCIATE replies with the actual per-association relay endpoint. It
+  accepts only the control peer IP and the supplied client port, or pins the
+  port on the first well-formed packet if the client provided zero. An explicit
+  nonzero hint IP must match the peer; domain hints aren't supported. Closing
+  the TCP control (including FIN) or idle expiry closes the UDP relay, cancels
+  pending opens/IO and closes all origins. Packets rejected by policy don't
+  refresh idle. No application data is exchanged on the control connection.
+- UDP preserves IPv4, IPv6 and domain target identity at policy admission.
+  FRAG must be zero; no reassembly. Drop counters distinguish fragments,
+  invalid packets/senders, oversized data, policy denials and other bounded
+  admission/IO failures. Maximum payload is 16 KiB (including support for zero
+  bytes), admitted before per-packet buffers. At most 16 SOCKS associations per
+  host, eight simultaneously active targets per association, and one pending
+  send and receive per target. The router additionally bounds targets,
+  operation counts and queued bytes. Bursts may be dropped under backpressure.
 - Fragmented handshakes and coalesced request/payload bytes retain exact consumed
   boundaries. Partial stream writes are resumed. EOF shuts down the destination
   write direction after queued bytes drain, while the opposite direction remains
@@ -95,41 +123,31 @@ owned by the process; the codec clears its parsed credential storage.
   handles are released from that timer, after callback return, before resubmission
   or stream release. Shutdown uses the same deferred cleanup path.
 
-There is no UDP, domain resolver, TLS, full routing, or config reload in the
-standalone fixture. The managed lifecycle above does not implement a provider
-drain deadline, provider discovery/loader or production daemon integration.
-Admission is fixed and has no fairness or tenant quota model. Connect readiness
-uses the existing loop through `route_dial`; listener readiness uses that loop
-directly and payload IO uses the stream service.
-
 ## Executed checks
 
-In WSL Ubuntu Linux, strict C11 GCC compilation and the following real TCP
-fixture passed:
+This lab has no TLS, discovery/loader, release packaging, or working daemon
+connection. The B2-only configured `steer-linux-v1` host supports native SOCKS UDP;
+the linked v3 SOCKS tuple remains stream-only. The upstream
+binding is selected only by the standalone lab; it does not add a v3 managed
+outbound schema. The old top-level `make -C steer lab-loopback-test` remains
+TCP-only. Use the `experimental/provider` Makefile for B2:
 
 ```sh
-python3 steer/experimental/provider/socks_loopback_test.py steer/build/socks-loopback
+make -C steer/experimental/provider unit-test integration-test lab-loopback-test
+make -C steer/experimental/provider lab-socks-xray-test XRAY=/path/to/verified/xray
+make -C steer/experimental/provider lab-socks-asan-test XRAY=/path/to/verified/xray
+make -C steer-protocols test
 ```
 
-The suite covers a 1 MiB binary transfer, fragmentation, coalesced handshake and
-payload, 16 concurrent relays, half-close, refusal/block/domain/unsupported
-commands, USERPASS success/failure and downgrade rejection, IPv6 loopback,
-handshake timeout, the 32-client ceiling, SIGTERM with pending IO, and occupied
-listen-port startup cleanup. If available, the system `curl` independently uses
-SOCKS5 to fetch a real loopback HTTP response; that check passed in this run.
-The Python fixtures alone are not independent upstream interoperability.
-
-The same suite also passed with `-O1 -g -fsanitize=address,undefined
--fno-omit-frame-pointer` and
-`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1`.
-These results establish the bounded Linux lab path only. Deterministic connect
-timeout, idle timeout, injected allocation/epoll failures, production loading,
-performance, other platforms and external upstream compatibility matrices remain
-outside this check.
-
-The optional `lab-loopback` and `lab-loopback-test` Make targets build/check both
-entry points; neither belongs to production `all` or `test`. They require Linux
-and sibling SDK/protocols checkouts. `LAB_CFLAGS` controls their flags separately
-from production flags. The default includes strict C11/pedantic warnings as
-errors. Rebuild with `make -C steer -B lab-loopback LAB_CFLAGS='...'` when changing
-flags; Make does not track compiler flag changes automatically.
+The B2 integration test exercises data that starts only after the client FIN
+for native inbound and SOCKS outbound, then checks UDP addresses/auth/policy,
+FRAG, size and admission bounds, both directions of control teardown, idle,
+and fd/thread baseline after repeated cycles. A small scripted fault peer is
+only used for fragmented/invalid replies and cancellation; it does not stand
+in for Xray. The Xray target never downloads anything: use the Xray archive
+pinned by `tools/bench/SHA256SUMS` and verify the checksum before extracting.
+The checked Xray 26.3.27 matrix covers TCP byte integrity/EOF and IPv4/IPv6/domain
+UDP with and without auth, in either direction. A stricter independent check
+(`socks_provider_test.py <host> --xray <binary> --after-fin`) is intentionally
+separate: Xray 26.3.27 does not deliver the after-FIN response in this topology.
+The native/Steer chain checks do not imply that property for Xray.

@@ -5,6 +5,9 @@
 #include "flow_metadata.h"
 #include "resolver.h"
 #include "loop.h"
+#ifdef STEER_LAB_SOCKS_B2
+#include "socks_address.h"
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +35,11 @@ struct steer_pv1_datagram {
     struct datagram_io *send,*receive;
     uint32_t live;
     int fd,watching;
+#ifdef STEER_LAB_SOCKS_B2
+    int control; /* -1 for native UDP */
+    struct s5_address target;
+    struct steer_lab_socks_drops *drops;
+#endif
 };
 struct datagram_io {
     struct steer_pv1_datagram *datagram;
@@ -82,9 +90,66 @@ static void io_finish(struct datagram_io *io,uint32_t code,uint32_t bytes) {
     (void)steer_draft_operation_resolve(io->inner.handle,error(code));
     notify(io->datagram->runtime);
 }
+static uint32_t STEER_PV1_CALL message_limit(struct steer_pv1_datagram *d) {
+    if(!d||d->fd<0)return 0;
+#ifdef STEER_LAB_SOCKS_B2
+    if(d->control>=0)return STEER_LAB_SOCKS_UDP_PAYLOAD;
+#endif
+    return MESSAGE_LIMIT;
+}
+#ifdef STEER_LAB_SOCKS_B2
+static int socks_control_open(struct steer_pv1_datagram *d) {
+    uint8_t byte;
+    ssize_t n=recv(d->control,&byte,1,MSG_DONTWAIT|MSG_PEEK);
+    return n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR);
+}
+static void STEER_PV1_CALL close_datagram(struct steer_pv1_datagram *);
+static void control_ready(struct loop *l,int fd,uint32_t events,void *arg) {
+    (void)l;(void)fd;(void)events;
+    struct steer_pv1_datagram *d=arg;
+    if(!socks_control_open(d))close_datagram(d);
+}
+static void socks_io(struct datagram_io *io) {
+    struct steer_pv1_datagram *d=io->datagram;
+    /* Don't deliver even if UDP and the control FIN are in the same batch. */
+    if(!socks_control_open(d)){close_datagram(d);return;}
+    if(io->writing){
+        uint8_t header[STEER_LAB_SOCKS_HEADER_MAX];
+        size_t used;
+        if(s5_udp_encode(header,sizeof(header),&d->target,NULL,0,&used)!=S5_UDP_OK){io_finish(io,STEER_PV1_INVALID,0);return;}
+        struct iovec vec[]={{header,used},{io->data,io->length}};
+        struct msghdr msg={.msg_iov=vec,.msg_iovlen=2};
+        ssize_t n=sendmsg(d->fd,&msg,MSG_DONTWAIT|MSG_NOSIGNAL);
+        if(n>=0){
+            int ok=(size_t)n==used+io->length;
+            io_finish(io,ok?STEER_PV1_OK:STEER_PV1_IO,ok?io->length:0);return;
+        }
+    }else{
+        uint8_t packet[STEER_LAB_SOCKS_UDP_WIRE];
+        ssize_t n=recv(d->fd,packet,sizeof(packet),MSG_DONTWAIT|MSG_TRUNC);
+        if(n>=0){
+            if((size_t)n>sizeof(packet)){d->drops->oversized++;io_finish(io,STEER_PV1_RESOURCE_EXHAUSTED,0);return;}
+            const uint8_t *data; size_t payload;
+            struct s5_address source;
+            enum s5_udp_status result=s5_udp_parse(packet,(size_t)n,&source,&data,&payload);
+            if(result==S5_UDP_FRAGMENT){d->drops->fragments++;return;}
+            if(result!=S5_UDP_OK||source.port!=d->target.port||
+               (d->target.type!=3&&(source.type!=d->target.type||
+                memcmp(source.bytes,d->target.bytes,d->target.length)))){d->drops->invalid++;return;}
+            if(payload>io->length){d->drops->oversized++;io_finish(io,STEER_PV1_RESOURCE_EXHAUSTED,0);return;}
+            memcpy(io->data,data,payload);
+            io_finish(io,STEER_PV1_OK,(uint32_t)payload);return;
+        }
+    }
+    if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)io_finish(io,STEER_PV1_IO,0);
+}
+#endif
 static void io_attempt(struct datagram_io *io) {
     if(!io||io->detached)return;
     if(now_ns()>=io->deadline){io_finish(io,STEER_PV1_TIMEOUT,0);return;}
+#ifdef STEER_LAB_SOCKS_B2
+    if(io->datagram->control>=0){socks_io(io);return;}
+#endif
     ssize_t n;
     if(io->writing){
         n=send(io->datagram->fd,io->data,io->length,MSG_DONTWAIT|MSG_NOSIGNAL);
@@ -137,6 +202,7 @@ static struct steer_pv1_async_start io_start(struct steer_pv1_datagram *d,
     struct steer_pv1_async_start a={STEER_PV1_REJECTED,{STEER_PV1_INVALID,0},{NULL,NULL}};
     if(!d||!buffer||!done||(!writing&&!length)||length>MESSAGE_LIMIT||deadline<=now_ns())return a;
     if(d->fd<0||(writing?d->send:d->receive)){a.error=error(STEER_PV1_POLICY_DENIED);return a;}
+    if(length>message_limit(d))return a;
     struct steer_pv1_mut_span view;
     a.error=steer_draft_buffers_api()->writable(d->runtime->host,buffer,&view);
     if(a.error.code)return a;
@@ -169,11 +235,13 @@ static struct steer_pv1_async_start STEER_PV1_CALL receive_datagram(struct steer
     struct steer_pv1_buffer *b,uint32_t o,uint32_t n,uint64_t deadline,steer_pv1_datagram_done done,void *u) {
     return io_start(d,b,o,n,deadline,done,u,0);
 }
-static uint32_t STEER_PV1_CALL message_limit(struct steer_pv1_datagram *d) {return d&&d->fd>=0?MESSAGE_LIMIT:0;}
 static void STEER_PV1_CALL close_datagram(struct steer_pv1_datagram *d) {
     if(!d||d->fd<0)return;
     if(d->watching)loop_fd_del(d->runtime->loop,d->fd);
     d->watching=0;close(d->fd);d->fd=-1;
+#ifdef STEER_LAB_SOCKS_B2
+    if(d->control>=0){loop_fd_del(d->runtime->loop,d->control);close(d->control);d->control=-1;}
+#endif
     if(d->receive)io_finish(d->receive,STEER_PV1_CANCELLED,0);
     if(d->send)io_finish(d->send,STEER_PV1_CANCELLED,0);
 }
@@ -244,9 +312,28 @@ struct steer_pv1_error steer_draft_datagram_adopt(struct steer_draft_datagram_ru
     int flags=fcntl(fd,F_GETFL);
     if(flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0||(flags=fcntl(fd,F_GETFD))<0||
        fcntl(fd,F_SETFD,flags|FD_CLOEXEC)<0){free(d);return error(STEER_PV1_IO);}
+#ifdef STEER_LAB_SOCKS_B2
+    d->control=-1;
+#endif
     d->runtime=r;d->fd=fd;r->associations++;out->handle=d;out->api=&datagram_api;
     return error(STEER_PV1_OK);
 }
+#ifdef STEER_LAB_SOCKS_B2
+struct steer_pv1_error steer_draft_datagram_adopt_socks(struct steer_draft_datagram_runtime *r,
+    int fd,int control,const struct s5_address *target,struct steer_lab_socks_drops *drops,
+    struct steer_pv1_datagram_ref *out) {
+    struct steer_pv1_error e=steer_draft_datagram_adopt(r,fd,out);
+    if(e.code)return e;
+    struct steer_pv1_datagram *d=out->handle;
+    if(loop_fd_add(r->loop,control,EPOLLIN|EPOLLRDHUP,control_ready,d)){
+        /* A rejected adoption leaves both descriptors with the caller. */
+        d->fd=-1;(void)release_datagram(d);*out=(struct steer_pv1_datagram_ref){0};
+        return error(STEER_PV1_IO);
+    }
+    d->target=*target;d->drops=drops;d->control=control;
+    return e;
+}
+#endif
 struct datagram_open {
     struct steer_draft_datagram_runtime *runtime;
     struct steer_draft_flow_owned flow;
