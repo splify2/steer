@@ -18,8 +18,7 @@
  * стоил на роутере больше, чем шифр: 1 Гбит/с — около 100 тысяч вызовов в секунду.
  *
  * ТАЙМЕР. Срок — ngtcp2_conn_get_expiry: потеря, PTO, idle, пейсинг. Линия событий потребителя
- * держит его в миллисекундах (qc_timeout_ms округляет вверх); опоздание на миллисекунду пейсинг
- * ngtcp2 возмещает сам (compensation), а у Brutal пачка и есть миллисекунда данных. */
+ * может получить срок для ppoll в нс или округлённый вверх для poll в мс. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -787,12 +786,21 @@ static void send_batch(struct qc *q, struct iovec *iov, size_t n) {
                 c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
                 uint16_t sz = (uint16_t)lens[0];
                 memcpy(CMSG_DATA(c), &sz, sizeof sz);
-                q->tx_calls++;
-                if (sendmsg(q->fd, &mh, MSG_DONTWAIT) >= 0 || !qc_io_gso_fatal(errno)) { i += run; continue; }
+                ssize_t rc;
+                do {
+                    q->tx_calls++;
+                    rc=sendmsg(q->fd,&mh,MSG_DONTWAIT);
+                } while (rc<0 && errno==EINTR);
+                if (rc>=0 || !qc_io_gso_fatal(errno)) { i += run; continue; }
                 q->gso_ok = 0;      /* ядро без GSO или устройство без контрольной суммы */
             }
         }
         if (!q->gso_ok) cnt = m;
+        else {
+            /* Разные длины DATAGRAM. Сохраняем следующую серию GSO,
+             * соседние одиночные пакеты отдаём одним sendmmsg. */
+            while (cnt<m && (cnt+1==m || iov[i+cnt].iov_len<iov[i+cnt+1].iov_len)) cnt++;
+        }
         struct mmsghdr mm[QC_GSO_SEGS];
         for (size_t k = 0; k < cnt; k++) {
             memset(&mm[k], 0, sizeof mm[k]);
@@ -1137,13 +1145,18 @@ uint16_t qc_local_port(const struct qc *q) {
 
 /* ---- события --------------------------------------------------------------------------------- */
 
-int qc_timeout_ms(struct qc *q) {
-    if (!q || q->closed || !q->conn) return -1;
+uint64_t qc_timeout_ns(struct qc *q) {
+    if (!q || q->closed || !q->conn) return UINT64_MAX;
     uint64_t exp = ngtcp2_conn_get_expiry(q->conn), now = now_ns();
     if (q->hop_rebind && q->hop_due < exp) exp = q->hop_due;
-    if (exp == UINT64_MAX) return -1;
-    if (exp <= now) return 0;
-    uint64_t ms = (exp - now + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS;
+    if (exp == UINT64_MAX) return UINT64_MAX;
+    return exp<=now ? 0 : exp-now;
+}
+
+int qc_timeout_ms(struct qc *q) {
+    uint64_t ns=qc_timeout_ns(q);
+    if (ns==UINT64_MAX) return -1;
+    uint64_t ms=ns/NGTCP2_MILLISECONDS + !!(ns%NGTCP2_MILLISECONDS);
     return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
 }
 
@@ -1717,6 +1730,12 @@ size_t qc_stream_room(const struct qc *q, int64_t sid) {
     return 0;
 }
 
+size_t qc_stream_unsent(const struct qc *q,int64_t sid) {
+    for (const struct qc_stream *s=q->streams;s;s=s->next)
+        if (s->id==sid) return (size_t)(s->total-s->sent);
+    return 0;
+}
+
 size_t qc_stream_buffered(const struct qc *q, int64_t sid) {
     for (const struct qc_stream *s = q->streams; s; s = s->next)
         if (s->id == sid) return (size_t)(s->total - s->acked);
@@ -1766,6 +1785,61 @@ int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
     int rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) fail_close(q, rv);
     return q->closed ? QC_ECLOSED : 0;
+}
+
+/* write_aggregate_pkt останавливается после первого пакета короче
+ * PMTU. Для коротких DATAGRAM собираем векторы самостоятельно, без
+ * дополнения пакета до MTU. Как для STREAM, не превышаем send_quantum
+ * и отмечаем время передачи один раз на всю пачку. cwnd проверяет
+ * ngtcp2 при каждой записи. Непринятый хвост остаётся у вызывающего. */
+int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count) {
+    if (!q || q->closed) return QC_ECLOSED;
+    if (!count) return 0;
+    if (!v || q->in_cb || q->filter.tx || q->filter.tx_multi) return QC_EINVAL;
+    if (!q->hs_done || q->dg_n) return 0;
+    size_t max=qc_datagram_max(q);
+    size_t mtu=ngtcp2_conn_get_path_max_tx_udp_payload_size2(q->conn);
+    size_t budget=ngtcp2_conn_get_send_quantum2(q->conn);
+    if (budget>QC_TXBUF) budget=QC_TXBUF;
+    struct iovec packets[QC_GSO_SEGS];
+    size_t used=0,n=0;
+    int accepted=0,err=0;
+    ngtcp2_tstamp ts=now_ns();
+    while ((size_t)accepted<count && n<QC_GSO_SEGS && budget-used>=mtu) {
+        const struct iovec *d=v+accepted;
+        if (!max || d->iov_len>max) { err=QC_ETOOBIG; break; }
+        if (!d->iov_base && d->iov_len) { err=QC_EINVAL; break; }
+        ngtcp2_path_storage ps;
+        ngtcp2_path_storage_zero(&ps);
+        ngtcp2_pkt_info pi;
+        ngtcp2_vec data={.base=d->iov_base,.len=d->iov_len};
+        int took=0;
+        ngtcp2_ssize nw=ngtcp2_conn_writev_datagram(q->conn,&ps.path,&pi,q->txbuf+used,
+                                                    mtu,&took,0,0,&data,1,ts);
+        if (nw<0) {
+            if (nw==NGTCP2_ERR_INVALID_ARGUMENT || nw==NGTCP2_ERR_INVALID_STATE) {
+                err=QC_ETOOBIG;
+                break;
+            }
+            fail_close(q,(int)nw);
+            return QC_ECLOSED;
+        }
+        if (!nw) break;
+        packets[n++]=(struct iovec){q->txbuf+used,(size_t)nw};
+        used+=(size_t)nw;
+        if (took) accepted++;
+    }
+    if (n) {
+        ngtcp2_conn_update_pkt_tx_time(q->conn,ts);
+        send_batch(q,packets,n);
+    }
+    /* Если ACK первым освободит место для накопленных данных STREAM,
+     * оставляем одну DATAGRAM в штатной очереди с приоритетом перед ними. */
+    if (!accepted && !err && qc_stream_unsent(q,0)) {
+        int rc=qc_datagram_send(q,v->iov_base,v->iov_len);
+        return rc==QC_EAGAIN ? 0 : rc ? rc : 1;
+    }
+    return accepted ? accepted : err;
 }
 
 static void send_pending_close(struct qc *q) {

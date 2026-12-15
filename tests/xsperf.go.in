@@ -11,22 +11,115 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/tun"
 )
 
 var perfMemory func(*testing.T, bool, time.Duration, *tls.Certificate) (*os.File, func() (net.Conn, error))
 
+// Проверяем пакеты после расшифровки, разбора пачек и маршрутизации хаба.
+type perfSink struct {
+	devicePair
+	mu                      sync.Mutex
+	size, received, invalid int
+	tcp                     bool
+	seen                    []bool
+	last                    time.Time
+}
+
+func (d *perfSink) Flush() error { return nil }
+func (d *perfSink) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	proto, off := byte(17), 28
+	if d.tcp {
+		proto, off = 6, 40
+	}
+	if len(p) == d.size && p[9] == proto && p[15] == 1 && p[19] == 2 {
+		i := binary.BigEndian.Uint32(p[off:])
+		if uint64(i) < uint64(len(d.seen)) && !d.seen[i] {
+			d.seen[i] = true
+			d.received++
+			d.last = time.Now()
+			return len(p), nil
+		}
+	}
+	d.invalid++
+	return len(p), nil
+}
+
+// Отдельный процесс, как у C. В обоих случаях готовый пакетный fd
+// без vnet_hdr, тот же профиль, тот же генератор и остановка по stdin.
+var perfDial func(*testing.T, bool)
+
+func TestSteerPerfClient(t *testing.T) {
+	path := os.Getenv("XS_GO_PROFILE")
+	if path == "" {
+		t.Skip("запускается стендом")
+	}
+	b, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c, sec, e := conf.Parse(b, conf.RoleSpoke)
+	if e != nil {
+		t.Fatal(e)
+	}
+	fd := 3
+	if perfDial != nil {
+		perfDial(t, c.Transport == "quic")
+		fd++
+	}
+	dev, e := tun.FromFD(fd, "xsperf", 1439)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer dev.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { var b [1]byte; os.Stdin.Read(b[:]); cancel() }()
+	e = client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, AESPreferred: true,
+		Devs: []tun.Device{dev}, Conf: c, Sec: sec})
+	if e != nil && !errors.Is(e, context.Canceled) {
+		t.Fatal(e)
+	}
+}
+
+func perfValue(t *testing.T, key string, def, lo, hi int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, e := strconv.Atoi(v)
+	if e != nil || n < lo || n > hi {
+		t.Fatalf("%s вне диапазона %d..%d", key, lo, hi)
+	}
+	return n
+}
+
 func TestSteerPerf(t *testing.T) {
+	for _, direction := range []string{"download", "upload", "upload-go"} {
+		t.Run(direction, func(t *testing.T) { perfDirection(t, direction) })
+	}
+}
+func perfDirection(t *testing.T, direction string) {
+	upload := direction != "download"
 	for _, tc := range []struct {
 		name, mode    string
 		size, carrier int
@@ -34,7 +127,12 @@ func TestSteerPerf(t *testing.T) {
 		{"datagram", "quic", 1024, 2}, {"stream", "quic", 1360, 2}, {"tls", "tcp", 1360, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			seconds := 3
+			if upload {
+				seconds = perfValue(t, "XS_PERF_SECONDS", 3, 1, 15)
+			}
+			period := time.Duration(seconds) * time.Second
+			ctx, cancel := context.WithTimeout(t.Context(), period+12*time.Second)
 			defer cancel()
 			check := func(e error) {
 				if e != nil {
@@ -56,7 +154,7 @@ func TestSteerPerf(t *testing.T) {
 			if perfMemory != nil {
 				var delay time.Duration
 				if tc.name == "stream" {
-					delay = 60 * time.Millisecond
+					delay = time.Duration(perfValue(t, "XS_PERF_DELAY_MS", 60, 0, 500)) * time.Millisecond
 					t.Logf("добавленная задержка хаб → клиент %v", delay)
 				}
 				child, accept = perfMemory(t, tc.mode == "quic", delay, cert)
@@ -99,12 +197,34 @@ AllowedIPs = 0.0.0.0/0
 `, conf.KeyEncode(d.priv), conf.KeyEncode(d.trust.Root), d.trust.Chain, base64.StdEncoding.EncodeToString(der), tc.mode, conf.KeyEncode(h.pub), addr)
 			file := t.TempDir() + "/client.conf"
 			check(os.WriteFile(file, []byte(profile), 0600))
-			const mbps = 125
-			total := mbps * 3000000 / (tc.size * 8)
+			mbps := 125
+			if upload {
+				mbps = perfValue(t, "XS_PERF_UPLOAD_MBPS", 250, 1, 4000)
+			}
+			total := int(int64(mbps) * int64(seconds) * 1000000 / int64(tc.size*8))
 			cmd := exec.CommandContext(ctx, os.Getenv("XS_PERF"), file, fmt.Sprint(tc.size), fmt.Sprint(total), fmt.Sprint(tc.carrier))
+			if direction == "upload-go" {
+				cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSteerPerfClient$")
+				cmd.Env = append(os.Environ(), "XS_GO_PROFILE="+file)
+			}
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			if child != nil {
 				cmd.ExtraFiles = []*os.File{child}
+			}
+			var source int
+			sink := &perfSink{size: tc.size, seen: make([]bool, total),
+				tcp: upload && tc.name != "datagram" && os.Getenv("XS_PERF_TCP") == "1"}
+			if upload {
+				pair, e := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+				check(e)
+				source = pair[0]
+				defer unix.Close(source)
+				dev := os.NewFile(uintptr(pair[1]), "tun")
+				defer dev.Close()
+				if direction == "upload" {
+					cmd.Args = append(cmd.Args, fmt.Sprint(3+len(cmd.ExtraFiles)))
+				}
+				cmd.ExtraFiles = append(cmd.ExtraFiles, dev)
 			}
 			stop, e := cmd.StdinPipe()
 			check(e)
@@ -120,6 +240,9 @@ AllowedIPs = 0.0.0.0/0
 			defer nc.Close()
 			cfg := &conf.Conf{Provider: true, Trust: h.trust, Peers: []conf.Peer{{Pub: d.pub, Allowed: []conf.Allowed{{Net: 0x0a4d0001, Mask: 0xffffffff, Plen: 32}}}}}
 			hub := &Hub{opt: Options{Conf: cfg, Sec: &conf.Secrets{Priv: h.priv, HasPriv: true}}, router: route.NewRouter(cfg.Peers)}
+			if upload {
+				hub.dev = []tun.Device{sink}
+			}
 			go hub.streamConn(ctx, nc)
 			slot := &hub.slots(0)[0]
 			for slot.Load() == nil {
@@ -133,20 +256,45 @@ AllowedIPs = 0.0.0.0/0
 			copy(b, []byte{0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 2, 10, 77, 0, 1, 4, 0, 4, 1})
 			binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
 			binary.BigEndian.PutUint16(b[24:], uint16(len(b)-20))
+			if upload {
+				b[15], b[19] = 1, 2
+			}
+			seq := 28
+			if sink.tcp {
+				// Один синтетический поток IPv4/TCP без обратного TCP-стека.
+				b[9], b[32], b[33] = 6, 5<<4, 0x18
+				seq = 40
+			}
+			refused := 0
 			start := time.Now()
 			for i := 0; i < total; {
-				until := min(total, int(time.Since(start)*time.Duration(total)/(3*time.Second)))
+				until := min(total, int(time.Since(start)*time.Duration(total)/period))
 				if i >= until {
 					time.Sleep(200 * time.Microsecond)
 					continue
 				}
 				for ; i < until; i++ {
-					binary.BigEndian.PutUint32(b[28:], uint32(i))
+					binary.BigEndian.PutUint32(b[seq:], uint32(i))
+					if sink.tcp {
+						binary.BigEndian.PutUint32(b[24:], uint32(i*(tc.size-40)))
+					}
 					s := slot.Load()
 					if s == nil {
 						t.Fatal("обрыв xtun")
 					}
-					hub.dispatch(s, b)
+					if upload {
+						n, e := unix.Write(source, b)
+						if e == unix.EAGAIN || e == unix.ENOBUFS {
+							refused++
+							continue
+						}
+						check(e)
+						if n != len(b) {
+							t.Fatal("неполная запись в TUN")
+						}
+					} else {
+						hub.dispatch(s, b)
+					}
 				}
 			}
 			duration := time.Since(start)
@@ -155,13 +303,26 @@ AllowedIPs = 0.0.0.0/0
 			if s == nil {
 				t.Fatal("обрыв при опустошении очереди")
 			}
-			sent, _ := s.packets.Bytes()
+			sent, rx := s.packets.Bytes()
+			if upload {
+				sent = rx
+				sink.mu.Lock()
+				received, invalid, last := sink.received, sink.invalid, sink.last
+				sink.mu.Unlock()
+				if invalid != 0 || received == 0 || received > total-refused {
+					t.Fatalf("received=%d invalid=%d", received, invalid)
+				}
+				elapsed := max(duration, last.Sub(start))
+				t.Logf("hub %d/%d missing=%d source_refused=%d %.2f Mbit/s", received, total, total-refused-received, refused, float64(received)*float64(tc.size*8)/elapsed.Seconds()/1e6)
+			}
 			if (sent > 0) != (tc.name == "datagram") {
 				t.Fatal("неожиданный носитель пакетов")
 			}
-			t.Logf("offered=%d Mbit/s, duration=%v, hub_dropped=%d, datagram_bytes=%d", mbps, duration, hub.stats.dropped.Load(), sent)
+			t.Logf("offered=%d Mbit/s, IP_proto=%d, duration=%v, hub_dropped=%d, datagram_bytes=%d", mbps, b[9], duration, hub.stats.dropped.Load(), sent)
 			check(stop.Close())
 			check(cmd.Wait())
+			cpu := cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+			t.Logf("client_cpu=%v %.0f ns/input", cpu, float64(cpu)/float64(total-refused))
 		})
 	}
 }

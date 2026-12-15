@@ -237,6 +237,8 @@ void qc_free(struct qc *q);
 int  qc_fd(const struct qc *q);
 /* Мс до следующего срока: 0 — пора, -1 — сроков нет (соединение закрыто). Округляется вверх. */
 int  qc_timeout_ms(struct qc *q);
+/* Для ppoll с точным сроком pacing. UINT64_MAX, если срока нет. */
+uint64_t qc_timeout_ns(struct qc *q);
 /* Оба возвращают 0, пока соединение живо, и QC_ECLOSED после on_closed. */
 int  qc_on_readable(struct qc *q);
 int  qc_on_timer(struct qc *q);
@@ -263,6 +265,8 @@ size_t qc_stream_buffered(const struct qc *q, int64_t sid);
 /* Сколько байт ещё примет qc_stream_send в этом потоке сейчас (send_buf минус неподтверждённое): окно клиента
  * у hysteria2 — это и есть это место. */
 size_t qc_stream_room(const struct qc *q, int64_t sid);
+/* Только байты, ещё не переданные ngtcp2. Данные в полёте не входят. */
+size_t qc_stream_unsent(const struct qc *q,int64_t sid);
 /* Отменить поток (RESET_STREAM и STOP_SENDING с кодом). */
 int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
 /* Only available inside the matching on_stream_close callback. A reset can carry code 0. */
@@ -275,6 +279,11 @@ unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);
+/* Для владельца собственной очереди без фильтров. Возвращает число
+ * принятых DATAGRAM, 0 при ожидании ACK/таймера, отрицательный код при
+ * ошибке первой. Буферы нужны только на время вызова вне колбэков. */
+struct iovec;
+int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count);
 /* Наибольшая датаграмма, что влезает сейчас (0 — отправка сейчас невозможна). */
 size_t qc_datagram_max(const struct qc *q);
 

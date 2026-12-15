@@ -23,6 +23,7 @@ struct xq_table *xq_create(void);
 void xq_resume(struct xq_table *,unsigned id,int mode);
 unsigned xq_lane(struct xq_table *,unsigned id,int mode);
 int xq_push(struct xq_table *,int kind,uint32_t hash,const uint8_t *,size_t,uint64_t us,int *wake);
+unsigned xq_read_limit(struct xq_table *,unsigned id);
 int xq_full(struct xq_table *,unsigned id);
 int xq_ready(struct xq_table *,unsigned id);
 int xq_fast(struct xq_table *,unsigned id,uint8_t *,size_t,uint64_t us);

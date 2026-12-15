@@ -14,6 +14,7 @@ if [ "${1:-}" = memory ]; then
     if [ "${2:-}" = perf ]; then
         target=libs-host/xsperf-memory
         main=tests/xsperf.c
+        io="$io -Wl,--wrap=qc_stats_get,--wrap=ngtcp2_conn_get_conn_info2_versioned"
         if grep -q 'struct xs_fd_drops' src/proto/xsteer/xsfd.h; then io="$io -DXS_PERF_STATS"; fi
     fi
 fi
