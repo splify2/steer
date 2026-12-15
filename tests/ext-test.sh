@@ -113,6 +113,13 @@ $CC -O2 -g -w $STEER_INC -Itests -o "$BUILD/tarmatch-real" tests/tarmatch.c src/
 # сети на localhost: стенд собирает steerd с менеджером сам из того же wolfSSL; нет s2p — громкий пропуск внутри.
 echo "ext-test: прогоняю pluginmgrmatch..."
 BUILD="$BUILD" CC="$CC" sh tests/pluginmgrmatch.sh
+# Draft provider manifest schema 2 (plugin-sdk) отвергается старым менеджером до изменения установленного.
+if [ -x "$BUILD/steerd-pm" ] && [ -x "${S2P:-../plugin-sdk/bin/s2p}" ]; then
+	echo "ext-test: прогоняю providermanifestmatch..."
+	sh tests/providermanifestmatch.sh "$BUILD/steerd-pm"
+else
+	echo "ext-test: providermanifestmatch — нет steerd-pm или s2p, ПРОПУСК"
+fi
 echo "ext-test: собираю и прогоняю httpsmatch..."
 $CC -O2 -g -w $STEER_INC -o "$BUILD/httpsget" tests/httpsget.c src/proto/tls/httpc.c src/proto/tls/reality.c \
 	src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/proto/tls/roots.c \
