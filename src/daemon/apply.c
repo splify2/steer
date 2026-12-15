@@ -21,6 +21,7 @@
 #include "spec.h"
 #include "device_check.h"
 #include "awg.h"
+#include "wipe.h"
 #include "plugin.h"
 #include "hwid.h"
 #include "cli.h"
@@ -1033,6 +1034,7 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
     *awg = !strcmp(kn, "awg");
     if (*awg) {
         /* Ключи и адреса — в файле, не в спеке: новый файл под тем же именем — тоже смена. */
+        kind_sig_mix(&h, &o->awg.mode, sizeof o->awg.mode);
         kind_sig_mix(&h, o->awg.conf, strlen(o->awg.conf));
         FILE *f = fopen(o->awg.conf, "r");
         if (f) {
@@ -1040,6 +1042,7 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
             char buf[4096];
             size_t m;
             while ((m = fread(buf, 1, sizeof(buf), f)) > 0) fnv_write(&fh, buf, m);
+            steer_wipe(buf, sizeof buf);
             fclose(f);
             kind_sig_mix(&h, &fh, sizeof(fh));
         }

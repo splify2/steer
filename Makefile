@@ -442,15 +442,19 @@ $(BUILD)/obfsmatch: tests/obfsmatch.c src/proto/obfs/obfs.c src/proto/obfs/obfs.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
 
+$(BUILD)/awgconf-test.o: src/lib/awgconf.c tests/awgconf-test.h src/kinds/awg.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -include tests/awgconf-test.h -c $< -o $@
+
 # Выход kind=awg без ядра: разбор файла awg-quick, спека, побайтная сборка сообщений netlink.
 # Модель (MODEL_SRC) линкуется отдельным объектом, src/kinds/awg.c — по-прежнему #include
 # (вне пяти каталогов правила юнит-стендов, docs/architecture.md, раздел 4) — см. шапку
 # tests/awgmatch.c.
 # Дважды — роутерная и Android-сборка: у них разная метка сокета туннеля без via (0 против
 # STEER_SELF_MARK). С ядром — tests/awgns.sh.
-$(BUILD)/awgmatch: tests/awgmatch.c src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
+$(BUILD)/awgmatch: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/awgmatch.c $(filter-out src/kinds/awgdev.c,$(MODEL_KINDS))
+	$(CC) $(CFLAGS) -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
 
 # Модуль steer-warpbox без сети: группа kind: warp в спеке, JSON по пути, файл туннеля и маски I1
 # через разбор awg ядра (tests/warpmatch.c).
@@ -461,9 +465,9 @@ $(BUILD)/warpmatch: tests/warpmatch.c src/kinds/awg.c src/kinds/awg.h src/proto/
 	$(CC) $(CFLAGS) -o $@ tests/warpmatch.c src/kinds/awg.c src/proto/warp/wbconf.c src/proto/warp/wbjson.c \
 		src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c $(MODEL_KINDS)
 
-$(BUILD)/awgmatch-android: tests/awgmatch.c src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
+$(BUILD)/awgmatch-android: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/awgmatch.c $(filter-out src/kinds/awgdev.c,$(MODEL_KINDS))
+	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
 
 # Виды — объектами (без awg.c и без парсера: стенд подменяет load_spec своей спекой). С
 # src/lib/ir.c — тем же доводом, что у MODEL_KINDS: emit видов зовёт ir_* на
@@ -1472,3 +1476,21 @@ xsteer2-interop: xsteer2-memory
 	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh
 	@BUILD="$(BUILD)" sh tests/xsnode.sh
 	@BUILD="$(BUILD)" sh tests/xsplateau.sh
+
+# Эталон amneziawg-go в соседнем дереве или AMNEZIAWG_GO. Сокеты нужны
+# только второй цели. Можно передать готовый WOLFSSL_LIBRARY с .cflags.
+.PHONY: awg-userspace-memory awg-userspace-interop awg-wolf
+awg-wolf:
+	@if [ -z "$(WOLFSSL_LIBRARY)" ]; then \
+	    src="$${STEER_WOLFSSL:-$(BUILD)/wolfssl-host/src}"; \
+	    test -f "$$src/wolfssl/wolfcrypt/settings.h" || sh build/wolfssl/fetch.sh "$$src"; \
+	    sh build/wolfssl/build.sh "$$src" "$(BUILD)/wolfssl-host/awg.a" noasm; \
+	fi
+.PHONY: amnezia-import-test
+amnezia-import-test: all
+	@python3 tests/amnezia-import.py $(BUILD)/steer
+test: amnezia-import-test
+awg-userspace-memory: awg-wolf amnezia-import-test
+	@BUILD="$(BUILD)" AWG_SRCS="$(AWG_WIRE_SRC)" STEER_INC="$(addprefix -I,$(INC_DIRS))" sh tests/awg-cross.sh
+awg-userspace-interop: awg-userspace-memory
+	@$(BUILD)/awg-cross/cross udp

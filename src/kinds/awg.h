@@ -1,32 +1,12 @@
-/* Выход kind=awg: туннель AmneziaWG/WireGuard, которым движок управляет САМ, через модуль ядра.
+/* Выход kind=awg. Общий формат файла для двух реализаций. С модулем
+ * Linux устройство после apply живёт в ядре. Без модуля помощник
+ * держит TUN, на телефоне VpnService передаёт fd напрямую (awgfd.h).
+ * Метку, таблицу и выбор выхода по правилам ведёт Steer.
  *
- * ЗАЧЕМ ОТДЕЛЬНЫЙ ВИД. До сих пор WireGuard в движке был только «чужим» устройством: выход
- * kind=interface называет интерфейс, который завёл кто-то другой (netifd на роутере), а движок
- * лишь метит трафик и ведёт таблицу в это устройство. На телефоне завести интерфейс некому:
- * netifd нет, а клиент WireGuard для Android — это VpnService, то есть ровно то, от чего
- * владелец отказался («маршрутизация ядра, Android ничего не замечает»: VpnService виден
- * ConnectivityService, рисует ключик в строке состояния и перехватывает весь трафик
- * телефона, а не каналы). Модуль ядра AmneziaWG (или обычный WireGuard) даёт туннель, который
- * живёт целиком в ядре: ни процесса, ни TUN, ни пробуждений процессора ради пересылки пакета.
- * Это и есть ответ на требование батареи — пакет в туннель шифрует ядро в том же проходе,
- * которым его отправило приложение.
- *
- * Отличие от kind=interface — КТО ОТВЕЧАЕТ ЗА ЖИЗНЬ УСТРОЙСТВА (тот же довод, что заводил
- * vless и xsteer): устройство создаёт и настраивает движок при apply, снимает при `steer down`
- * и при удалении выхода из спеки. Отличие от vless/xsteer — процесса нет вовсе: после apply
- * движку делать нечего, туннель работает без него.
- *
- * ФАЙЛ, А НЕ ПОЛЯ СПЕКИ. Ключи живут в файле формата awg-quick/wg-quick (путь — `conf` в
- * спеке), и спека секретов не несёт: её печатают status, diag и резервная копия (тот же
- * довод, что у xs_conf). Формат — ровно тот, что выдают Amnezia и обычные серверы WireGuard,
- * чтобы человек клал в движок файл, который у него уже есть, а не переписывал его руками.
- *
- * РЕАЛИЗАЦИЯ СВОЯ. embeddable-wg-library из wireguard-tools/amneziawg-tools — LGPL-2.1+, а
- * движок вшивается статически (роутер, образ Android); такой код в нём означал бы
- * обязательства, которых у проекта нет. Своя реализация — это разбор текста и сборка
- * нескольких сообщений netlink поверх построителя, который в движке уже есть (nlbuf.h).
- * Числа констант повторены из uapi-заголовков модуля (GPL-2.0 WITH Linux-syscall-note OR MIT —
- * интерфейс ядра, повторять его законно) — см. awg.c. */
+ * Ключи остаются в файле awg-quick/wg-quick. В спеке только путь conf,
+ * чтобы status, diag и печать модели не раздавали секреты. Разбор
+ * текста в awgconf.c, netlink в awgdev.c, пакетный путь в proto/awg.
+ * Ни одна реализация не исполняет команды из файла. */
 #ifndef STEER_AWG_H
 #define STEER_AWG_H
 #include <stdint.h>
@@ -79,6 +59,7 @@ struct awg_peer {
      * 0 — выключен, и это умолчание НАРОЧНО: keepalive будит радио каждые N секунд, а
      * требование владельца — нормальный сон устройства. Включается только файлом. */
     uint32_t keepalive;
+    int has_relay, relay_len; /* RelayKey и RelayPath, только userspace */
     int adv_sec, has_adv_sec;       /* AdvancedSecurity (флаг пира у AmneziaWG) */
 };
 
@@ -93,8 +74,8 @@ enum { AWG_RANDOM_TRAILERS, AWG_DISABLE_COOKIES, AWG_U8_N };
 
 /* Всё из файла, КРОМЕ секретов. Разделение типом, а не дисциплиной (приём xsconf.h): всё,
  * что печатает, журналирует или сравнивает, принимает эту структуру и до ключа дотянуться
- * не может; ключи лежат в struct awg_secrets, попадают только в сообщение ядру и
- * затираются awg_secrets_wipe. */
+ * не может. struct awg_secrets нужна до отправки сообщения ядру
+ * либо до выхода из цикла userspace. Затем вызывается awg_secrets_wipe. */
 struct awg_conf {
     struct awg_prefix addr[AWG_MAX_ADDRS];
     size_t addr_n;
@@ -128,6 +109,7 @@ struct awg_secrets {
     uint8_t priv[AWG_KEY_LEN];
     int has_priv;
     uint8_t hpk[AWG_KEY_LEN];
+    uint8_t relay[AWG_MAX_PEERS][32], path[AWG_MAX_PEERS][64];
     uint8_t psk[AWG_MAX_PEERS][AWG_KEY_LEN];
 };
 
@@ -135,6 +117,7 @@ struct awg_secrets {
  * значений — только имя параметра: значение может быть ключом, а текст ошибки уходит в
  * журнал и на экран. conf и secrets заполняются с нуля; после любого исхода conf надо
  * освободить awg_conf_free, secrets — затереть awg_secrets_wipe. */
+int awg_key_from_b64(uint8_t out[AWG_KEY_LEN], const char *s);
 int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_secrets *s,
                    char *err, size_t errn);
 int awg_conf_load(const char *path, struct awg_conf *c, struct awg_secrets *s,
@@ -180,10 +163,11 @@ int awg_via_check(const struct awg_conf *c, const char *via, char *err, size_t n
 
 /* ---- то, что зовут apply, down, status и сторож ------------------------------------ */
 
-/* Поднять и настроить устройства всех выходов kind=awg, снять устройства выходов, которых в
+/* Поднять ядерные устройства kind=awg, снять устройства выходов, которых в
  * спеке больше нет. Возврат — сколько выходов не поднялось (о каждом — строка в журнале). */
 int awg_apply_all(const struct spec *sp);
-/* Проверить файлы выходов kind=awg без касания ядра (apply --dry-run): ошибки — строками
+int awg_run_output(const struct spec *, const char *name);
+/* Проверить файлы без изменения устройств. В auto возможен запрос семейства netlink. Ошибки — строками
  * steer[warn] в stderr. Возврат — сколько файлов негодны. */
 int awg_check_all(const struct spec *sp);
 /* Снять все устройства, которые движок заводил (по реестру в каталоге состояния). */

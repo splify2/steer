@@ -11,6 +11,7 @@ LIBSTEER_1 {
     awg_refresh;
     awg_refresh_staged;
     awg_revive;
+    awg_run_output;
     cli_core_version;
     cli_help;
     cli_lookup;
@@ -20,6 +21,7 @@ LIBSTEER_1 {
     cli_version;
     cli_version_json;
     cli_wants_help;
+    cmd_amnezia_import;
     cmd_dev_id;
     cmd_sub_hwid;
     ctlcall_forward;

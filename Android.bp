@@ -142,6 +142,10 @@ cc_defaults {
         // libsteer_yaml below (its own flags, like wolfSSL).
         "src/lib/ynode.c",
         "src/kinds/awgdev.c",
+        "src/lib/awgconf.c",
+        "src/lib/awgparams.c",
+        "src/lib/amnezia.c",
+        "src/cli/azimport.c",
     ],
     static_libs: ["libsteer_yaml"],
     // Каталоги слоёв — те же, что INC_DIRS в build/sources.mk (сверяет tests/buildmatch.sh).
@@ -156,6 +160,7 @@ cc_defaults {
         "src/dnsd",
         "src/tools",
         "src/profile",
+        "src/proto/awg",
         // The plugin side of the core API (PK_STATIC_SRC): the vless, xsteer and obfs plugin programs
         // are compiled into the phone binary together with their manifests (src/plugkit/pkembed.c).
         "src/plugkit",
@@ -305,6 +310,11 @@ cc_binary {
         "src/proto/transport/trpath.c",
         "src/proto/transport/trvenc.c",
         "src/proto/tls/roots.c",
+        "src/proto/awg/awgnoise.c",
+        "src/proto/awg/awgwire.c",
+        "src/proto/awg/awgsession.c",
+        "src/proto/awg/awgfd.c",
+        "src/proto/awg/awgworker.c",
         "src/proto/xsteer/xsclient.c",
         "src/proto/xsteer/xsqos.c",
         "src/proto/xsteer/xsbootstrap.c",

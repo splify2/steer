@@ -237,6 +237,7 @@ static struct jn *dns_entity_node(void);
 /* Значения enum ключа с поправкой на платформу (zapret — не на телефоне). */
 static struct jn *key_enum(const struct v2key *k, int as_num) {
     if (!k->en) return NULL;
+    if (!strcmp(k->key,"userspace") && !strcmp(plat()->name,"android")) return jlist("auto|required",0);
     if (!strcmp(k->key, "on_fail") && !plat()->zapret) {
         char buf[64] = "";
         for (const char *p = k->en; *p; ) {
@@ -409,7 +410,7 @@ static const struct { const char *name, *hint; } KIND_HINT[] = {
     { "direct", "Не маршрутизировать: трафик идёт обычным путём." },
     { "block", "Блок: трафик правила не пропускается." },
     { "interface", "Устройство системы: WireGuard, PPPoE и другие." },
-    { "awg", "AmneziaWG: устройство заводит ядро." },
+    { "awg", "AmneziaWG и WireGuard в ядре Linux или через TUN." },
     { "group", "Группа выходов: выбор члена по порядку, задержке, вручную или балансом." },
 };
 

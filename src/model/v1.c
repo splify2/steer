@@ -427,6 +427,10 @@ static int parse_outputs(struct js *j, struct spec *s, struct err *e) {
             }
             else if (!strcmp(key, "obfs")) { if (parse_obfs(j, o.name, &k.obfs, e) != 0) return -1; }
             else if (!strcmp(key, "sub_file")) { if (js_str(j, k.sub_file, sizeof(k.sub_file), e) != 0 && e->msg[0]) return -1; }
+            else if (!strcmp(key, "userspace")) {
+                if (js_str(j, k.userspace, sizeof k.userspace, e) || !*k.userspace)
+                    return err_set(e, "outputs.%s: userspace — auto, required или off", o.name);
+            }
             else if (!strcmp(key, "conf")) { if (js_str(j, k.conf, sizeof(k.conf), e) != 0 && e->msg[0]) return -1; }
             /* Файл настройки внешнего модуля DPI (recheck). Отдельным ключом, а не переиспользованным
              * `conf`: у xsteer там конфигурация в стиле wg с приватным ключом, и одно имя для
@@ -587,6 +591,8 @@ static int parse_outputs(struct js *j, struct spec *s, struct err *e) {
          * движку не дотянуться иначе. У vless свой транспорт внутри движка (и свои
          * средства маскировки — Reality), у xsteer он свой и поддельный TCP уже внутри
          * него, у direct транспорта нет вовсе. Режим потока — свойство транспорта xsteer. */
+        if (k.userspace[0] && !(kd->keys & KK_USERSPACE))
+            return err_set(e, "outputs.%s: userspace есть только у kind=awg", o.name);
         if (k.obfs.on && !(kd->keys & KK_OBFS))
             return err_set(e, "outputs.%s: obfs есть только у kind=interface", o.name);
         if (!legacy && (k.stream || k.stream_port) && !(kd->keys & KK_STREAM))

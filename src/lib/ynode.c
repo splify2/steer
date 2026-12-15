@@ -24,6 +24,7 @@
 
 #include "yaml.h"
 #include "ynode.h"
+#include "wipe.h"
 
 /* ---- арена ------------------------------------------------------------------------------ */
 /* Узлы, массивы детей и строки — кусками по 64 КБ; кусок под большую строку заводится своего
@@ -38,6 +39,7 @@ struct ychunk {
 };
 
 struct ydoc {
+    int secret;
     struct ychunk *arena;
     struct ynode *root;
     const char *name;
@@ -74,6 +76,7 @@ void ydoc_free(struct ydoc *d) {
     if (!d) return;
     for (struct ychunk *c = d->arena, *nx; c; c = nx) {
         nx = c->next;
+        if (d->secret) steer_wipe(c->data,c->used);
         free(c);
     }
     free(d);
@@ -408,7 +411,17 @@ static int yevent(struct ybuild *b, const yaml_event_t *ev, int *docs) {
     }
 }
 
+static struct ydoc *parse_buf(const char *buf, size_t len, const char *name, struct err *e, int secret);
 struct ydoc *ydoc_parse_buf(const char *buf, size_t len, const char *name, struct err *e) {
+    return parse_buf(buf,len,name,e,0);
+}
+struct ydoc *ydoc_parse_secret(const char *buf, size_t len) {
+    struct err e={0};
+    struct ydoc *d=parse_buf(buf,len,"Amnezia",&e,1);
+    steer_wipe(&e,sizeof e);
+    return d;
+}
+static struct ydoc *parse_buf(const char *buf, size_t len, const char *name, struct err *e, int secret) {
     if (!name) name = "<yaml>";
     if (len > YDOC_MAX_BYTES) {
         char lim[24];
@@ -418,6 +431,7 @@ struct ydoc *ydoc_parse_buf(const char *buf, size_t len, const char *name, struc
     }
     struct ydoc *d = calloc(1, sizeof(*d));
     if (!d) { yfailc("spec.no_memory", e, name, 0, 0, "не хватило памяти на разбор YAML", NULL); return NULL; }
+    d->secret=secret;
     d->name = ystrdup(d, name, strlen(name));
     if (!d->name) {
         ydoc_free(d);

@@ -135,6 +135,8 @@ for d in plugins/*/; do
     sed "s/@VERSION@/$VER/g" "$d/plugin.json" > "$L/plugins/$id/plugin.json"
 done
 P() { STEER_PLUGINS_ROOT="$L/plugins" STEER_PLUGINS_ETC="$L/plugetc" "$L/steerd" "$@"; }
+STEER_PLUGINS_ROOT="$L/plugins" STEER_PLUGINS_ETC="$L/plugetc" \
+    python3 -B tests/amnezia-import.py "$BUILD/steer" "$L/steerd" || exit 1
 empty="$L/nomods"
 mkdir -p "$empty"
 for c in "vless-nodes v" "sub-fetch http://x --out /dev/null" "tls-probe x" "xsteer-key" "hysteria2-nodes x" "obfs-server" "tgws-probe media"; do

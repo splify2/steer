@@ -305,7 +305,7 @@ src/
               виды через emit), evline.c (линия событий помощник → демон, hello), ctlcall.c (вызов
               сокета демона), module.c (версия ядра этой сборки), scrypto.c (слой криптографических
               примитивов — только в сборках с TLS), sigverify.c и untar.c (подпись и распаковка
-              архивов плагинов)
+              архивов плагинов), amnezia.c (импорт), awgconf.c и awgparams.c (профиль и CPS)
   model/      spec.h (struct spec, struct output с union видов, правила, клиенты, списки),
               parse.c (выбор формата), v2.c и v2print.c (спека v2), v2keys.c (таблицы ключей спеки v2:
               их берут разбор и схема), v2schema.c (`steer spec-schema`), v1.c (перевод спеки v1),
@@ -329,7 +329,7 @@ src/
               fpseed.c, adopt.c, dlog.c, dcache.c, dup.c, dupgrp.c, dupdial.c, doh2.c, doh3.c, doq.c,
               dprobe.c (`steer dns-probe`)
   client/     main.c — steer, клиент сокета
-  cli/        cli.c — таблица команд и разбор командной строки; modcmd.c — флаг --platform
+  cli/        azimport.c (файлы импорта Amnezia), cli.c — таблица команд и разбор командной строки; modcmd.c — флаг --platform
   pluginmgr/  менеджер плагинов (`steer plugin`, команды сокета `plugin-*`): pmmain.c (действия),
               pminst.c (установка, снятие, откат), pmindex.c (индексы репозиториев и семени),
               pmstate.c (state.json), pmkind.c (какой плагин нужен виду), pmver.c (semver), pmutil.c
@@ -350,7 +350,8 @@ src/
               установщиков, запасные сессии, доли клиента и бюджет памяти), dialer.h (struct dialer_ops),
               pool.c и pool.h (пул узлов выхода: N активных узлов, раздача соединений, слежка
               за каждым и замена мёртвого без перезапуска — обёртка дайлера), geo.c (страна выхода)
-  proto/      tls/ (tls13, certverify, reality, chello, h2, ech, roots — корни проверки сертификата,
+  proto/      awg/ (Noise, обрамление, сеансы, awg_run_fd, помощник TUN)
+              tls/ (tls13, certverify, reality, chello, h2, ech, roots — корни проверки сертификата,
               httpc и plughttp — HTTP-клиент, tlsprobe, urltls)
               transport/ (transport.h — struct transport_ops и security_ops; transport.c —
               сборка ярусов и транспорт tcp; trdial.c — сокет до узла; trsec.c — none, tls,

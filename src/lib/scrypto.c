@@ -516,6 +516,14 @@ int sc_aes_block(const unsigned char *key, size_t key_n, int decrypt,
 
 /* ---- XChaCha20-Poly1305 --------------------------------------------------------------------- */
 
+int sc_chacha_xor(const unsigned char key[32], const unsigned char nonce[12], unsigned char *buf, size_t n) {
+    ChaCha ch = {0};
+    int bad = n > UINT32_MAX || wc_Chacha_SetKey(&ch, key, 32) ||
+              wc_Chacha_SetIV(&ch, nonce, 0) || wc_Chacha_Process(&ch, buf, buf, (word32)n);
+    wc_ForceZero(&ch, sizeof ch);
+    return bad ? SC_ECRYPTO : 0;
+}
+
 int sc_xchacha_seal(const unsigned char key[32], const unsigned char nonce[24],
                     const void *aad, size_t aad_n, const unsigned char *in, size_t n,
                     unsigned char *out) {

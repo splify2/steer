@@ -1,4 +1,7 @@
-/* Выход kind=awg: туннель AmneziaWG/WireGuard в ядре, которым управляет движок.
+/* Выход kind=awg. Два пути к одному устройству маршрутизации.
+ * В userspace помощником владеет супервизор. TUN исчезает с закрытием
+ * fd, о готовности и потере связи говорят события up/down. В реестр
+ * устройств ядра TUN не входит. Ниже — жизненный цикл ядерного пути.
  *
  * Зачем этот вид и почему файл, а не поля спеки, — в шапке awg.h. Здесь — как.
  *
@@ -52,10 +55,16 @@
 
 #include "spec.h"
 #include "awg.h"
+#include "device_name.h"
 #include "awgdev.h"
 #include "nlbuf.h"
 #include "run.h"
 #include "sockmark.h"
+#include "wipe.h"
+
+/* В минимальном профиле и на стендах модели нет wolfSSL. */
+extern int awg_worker(const char *, uint32_t, int, struct awg_conf *, const struct awg_secrets *) __attribute__((weak));
+#include "awgparams.h"
 
 #define LOG_W "steer[warn] awg: "
 #define LOG_I "steer[info] awg: "
@@ -219,6 +228,60 @@ static int warp_waiting(const struct output *o) {
     return out_owned_by(o, NULL, NULL) && o->owner_out && access(o->awg.conf, F_OK) != 0;
 }
 
+static int use_tun(const struct output *o, const struct awg_conf *known) {
+    if (!strcmp(plat()->name,"android") || o->awg.mode==AWG_USER) return 1;
+    if (o->awg.mode==AWG_KERNEL || !awg_worker || out_owned_by(o,NULL,NULL)) return 0;
+    if (known) return !awg_dev_supports(known);
+    struct awg_conf c;
+    struct awg_secrets s;
+    char err[128];
+    if (awg_conf_load(o->awg.conf,&c,&s,err,sizeof err)) {
+        awg_secrets_wipe(&s); awg_conf_free(&c);
+        return 0;
+    }
+    awg_secrets_wipe(&s);
+    int tun=!awg_dev_supports(&c);
+    awg_conf_free(&c);
+    return tun;
+}
+
+/* Команда запускается тем же супервизором, что и xsteer. Ни текст
+ * файла, ни адрес пира в командную строку не попадают. */
+static int awg_helper(const struct spec *sp, const struct output *o, struct kind_helper *h) {
+    (void)sp;
+    if (!awg_worker || !use_tun(o,NULL) || warp_waiting(o)) return -1;
+    h->marks=1;
+    kind_sig_mix(&h->sig,o->device,strlen(o->device));
+    kind_sig_mix(&h->sig,o->awg.conf,strlen(o->awg.conf));
+    FILE *f=fopen(o->awg.conf,"r");
+    if (f) {
+        char b[4096];
+        size_t n;
+        while ((n=fread(b,1,sizeof b,f))) kind_sig_mix(&h->sig,b,n);
+        steer_wipe(b,sizeof b);
+        fclose(f);
+    }
+    return kind_helper_cmd(h,"awg-userspace");
+}
+
+int awg_run_output(const struct spec *sp, const char *name) {
+    const struct output *o=out_by_name(sp,name);
+    if (!o || kind_of(o)!=&kind_awg || !awg_worker || device_name_reserved(o->device)) return 2;
+    struct awg_conf c;
+    struct awg_secrets s;
+    char err[256]="";
+    uint32_t mark;
+    const char *via=awg_out_via(o);
+    int rc=2;
+    if (!awg_conf_load(o->awg.conf,&c,&s,err,sizeof err) && use_tun(o,&c) &&
+        !awg_via_check(&c,via,err,sizeof err) && !awg_sock_mark(sp,via,&mark) &&
+        !aw_validate(&c,&s,err,sizeof err))
+        rc=awg_worker(o->device,mark,via!=NULL,&c,&s);
+    if (rc) fprintf(stderr,LOG_W "%s: %s\n",o->name,*err?err:"не удалось запустить туннель userspace");
+    awg_conf_free(&c); awg_secrets_wipe(&s);
+    return rc;
+}
+
 /* awg_refresh: следующий awg_configure снимает пиры и ставит заново (новая сессия). */
 static int g_awg_fresh;
 
@@ -255,6 +318,13 @@ int awg_apply_all(const struct spec *sp) {
             fprintf(stderr, LOG_W "выход %s: устройство %s уже занято другим выходом kind=awg\n",
                     o->name, o->device);
             bad++;
+            continue;
+        }
+        if (use_tun(o,NULL)) {
+            if (!awg_worker) {
+                fprintf(stderr,LOG_W "%s: в сборке нет userspace\n",o->name);
+                bad++;
+            }
             continue;
         }
         if (warp_waiting(o))
@@ -295,6 +365,10 @@ int awg_check_all(const struct spec *sp) {
             fprintf(stderr, LOG_W "выход %s: %s\n", o->name, err);
             bad++;
             continue;
+        }
+        if (use_tun(o,&c) && (!awg_worker || aw_validate(&c,&s,err,sizeof err))) {
+            fprintf(stderr, LOG_W "%s: %s\n",o->name,awg_worker?err:"в сборке нет userspace");
+            bad++;
         }
         char verr[512];
         if (awg_via_check(&c, awg_out_via(o), verr, sizeof verr) != 0) {
@@ -364,6 +438,10 @@ static const char *live_kind_of(const char *dev, char *buf, size_t n) {
 }
 
 int awg_healthy(const struct output *o, const char *dev) {
+    if (o && use_tun(o,NULL)) {
+        char kind[32];
+        return !awg_dev_link_query(dev,kind,sizeof kind,NULL) && !strcmp(kind,"tun");
+    }
     char kb[32];
     const char *kind = live_kind_of(dev, kb, sizeof kb);
     if (!kind) return 0;                /* устройства нет или оно не наше */
@@ -416,7 +494,7 @@ int awg_revive(const struct spec *sp, const struct output *o, const char *dev,
      * после ручного `ip link del`. Предупреждение о молчащем пире в этом случае — ложная
      * тревога, которую человек видит в журнале приложения, поэтому причины разведены. */
     char kb[32];
-    if (warp_waiting(o)) return 0;
+    if (warp_waiting(o) || use_tun(o,NULL)) return 0;
     if (!live_kind_of(dev, kb, sizeof kb))
         fprintf(stderr, LOG_I "%s: устройства нет — поднимаю\n", dev);
     else
@@ -448,6 +526,7 @@ int awg_refresh(const struct spec *sp, const struct output *o) {
 size_t awg_revive_names(const struct spec *sp, const struct output *o, struct kind_name *dst,
                         size_t max) {
     (void)sp;
+    if (use_tun(o,NULL)) return 0;
     static struct awg_conf c;
     struct awg_secrets s;
     char err[256];
@@ -492,6 +571,10 @@ static void ep_str(const struct sockaddr_storage *ss, socklen_t len, char *dst, 
  * (у клиента пир один — сервер). Ключей в выводе нет никаких, и публичных тоже: интерфейсу
  * они ни к чему, а лишнее поле в выводе, который уходит в резервные копии и отчёты, — лишнее. */
 void awg_status_json(FILE *out, const struct output *o) {
+    if (use_tun(o,NULL)) {
+        fprintf(out,",\"awg\":{\"live\":%s,\"impl\":\"userspace\"}",awg_healthy(o,o->device)?"true":"false");
+        return;
+    }
     char kb[32];
     const char *kind = live_kind_of(o->device, kb, sizeof kb);
     static struct awg_live L;
@@ -522,14 +605,16 @@ void awg_status_json(FILE *out, const struct output *o) {
 
 /* ---- вид выхода ---------------------------------------------------------------------------
  *
- * awg — туннель AmneziaWG/WireGuard в ядре, который создаёт и настраивает сам движок (зачем — в
- * шапке awg.h). Для остальной части движка это выход С УСТРОЙСТВОМ, как interface: метка,
- * таблица, masquerade. Отличие — чья жизнь устройства: его заводит apply и снимает down, поэтому
- * out_engine_managed про него правда (ifdown/ifup netifd бесполезны), а out_self_natting — ложь:
- * адреса клиентов уходят в туннель как есть и переводятся в адрес туннеля, ровно как у
- * wireguard под netifd. В базовой сборке, а не в extended: ни TLS, ни криптобиблиотека ему не нужны,
- * только netlink. */
+ * Обе реализации — выход с устройством, меткой, таблицей и masquerade.
+ * В базовой сборке без wolfSSL доступны разбор файла и путь через netlink.
+ * Помощник и вход VpnService входят в полные сборки. */
 static int awg_parse(struct output *o, const struct out_keys *k, struct err *e) {
+    if (!strcmp(k->userspace,"required")) o->awg.mode=AWG_USER;
+    else if (!strcmp(k->userspace,"off")) o->awg.mode=AWG_KERNEL;
+    else if (!*k->userspace || !strcmp(k->userspace,"auto")) o->awg.mode=AWG_AUTO;
+    else return err_setc(e,"spec.awg_mode","outputs.%s: userspace — auto, required или off",o->name);
+    if (o->awg.mode==AWG_KERNEL && !strcmp(plat()->name,"android"))
+        return err_setc(e,"spec.awg_mode","outputs.%s: на Android userspace отключить нельзя",o->name);
     snprintf(o->awg.conf, sizeof(o->awg.conf), "%s", k->conf);
     /* Устройство у выхода ОДНО — его создаёт этот выход. Пул из нескольких туннелей
      * собирается выходом kind=interface, в devices которого названо и это устройство;
@@ -563,6 +648,7 @@ static int awg_parse(struct output *o, const struct out_keys *k, struct err *e) 
 /* Обратное awg_parse (`steer spec convert`): путь и имя устройства, выведенные из имени выхода,
  * не пишутся. */
 static void awg_keys_of(const struct output *o, struct out_keys *k) {
+    if (o->awg.mode!=AWG_AUTO) strcpy(k->userspace,o->awg.mode==AWG_USER?"required":"off");
     char def[256];
     snprintf(def, sizeof(def), "%s/awg/%.200s.conf", plat()->etc_dir, o->name);
     if (strcmp(def, o->awg.conf) != 0) snprintf(k->conf, sizeof(k->conf), "%s", o->awg.conf);
@@ -589,12 +675,12 @@ static void awg_status(FILE *out, const struct spec *sp, const struct output *o)
 const struct kind_ops kind_awg = {
     .name = "awg",
     .caps = KC_DEVICE | KC_MARK | KC_CTMARK | KC_ENGINE_OWNED | KC_OVER | KC_SKIP_ZAPRET | KC_IPV6,
-    .keys = KK_CONF,
+    .keys = KK_CONF | KK_USERSPACE,
+    .helper = awg_helper,
     .parse = awg_parse,
     .keys_of = awg_keys_of,
     .health = awg_health,
-    /* Чинится не ожиданием: процесса, который поднял бы туннель заново, нет — устройство живёт в
-     * ядре. Лечится то же, что у netifd лечит ifdown/ifup: см. awg_revive выше. */
+    /* Сторож чинит ядерное устройство. TUN перезапускает супервизор. */
     .revive = awg_revive,
     .revive_names = awg_revive_names,
     .status = awg_status,

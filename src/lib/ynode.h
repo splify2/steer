@@ -69,6 +69,8 @@ struct ydoc;
 /* Разбор буфера (не обязан кончаться нулём). name — для сообщений, копируется. NULL — отказ,
  * текст в e->msg (e зануляет вызывающий, как у load_spec). */
 struct ydoc *ydoc_parse_buf(const char *buf, size_t len, const char *name, struct err *e);
+/* Для импорта с ключами. Без текста ошибок, арена затирается и при отказе. */
+struct ydoc *ydoc_parse_secret(const char *buf, size_t len);
 void ydoc_free(struct ydoc *d);
 
 const struct ynode *ydoc_root(const struct ydoc *d);

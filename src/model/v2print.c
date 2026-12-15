@@ -395,6 +395,7 @@ static int output_flow(FILE *f, struct err *e, const struct output *o, const str
         if (k->keys_of) k->keys_of(o, &kk);
         fs(&w, "kind", k->name);
         if (out_has_device(o) && o->device[0] && !kk.device_derived) fs(&w, "device", o->device);
+        if (kk.userspace[0]) fs(&w, "userspace", kk.userspace);
         if (kk.conf[0]) fpath(&w, "conf", kk.conf);
         if (kk.opts_file[0]) fpath(&w, "strategy", kk.opts_file);
         if (kk.obfs.on) {

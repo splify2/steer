@@ -1132,6 +1132,11 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             return fail(x, kk, "spec.key_owner_only", "%s: ключ %s есть только у %s", where, ks, kkey->owner);
         if (!strcmp(ks, "obfs")) {
             if (p_obfs(x, v, o.name, &k.obfs)) return -1;
+        } else if (!strcmp(ks, "userspace")) {
+            if (str_of(x, v, w, &sv)) return -1;
+            if (strlen(sv) >= sizeof k.userspace || !*sv)
+                return fail(x, v, "spec.awg_mode", "%s: нужен auto, required или off", w);
+            strcpy(k.userspace, sv);
         } else if (!strcmp(ks, "conf")) {
             if (str_of(x, v, w, &sv) || path_of(x, v, w, sv, k.conf, sizeof(k.conf))) return -1;
         } else if (!strcmp(ks, "strategy")) {

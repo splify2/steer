@@ -26,6 +26,7 @@ podkop и forkop — [steer-box-connector](https://github.com/splify2/steer-box-
 - **Домены через fake-IP**: резолвер отвечает служебным адресом, ядро Linux возвращает настоящий через DNAT
 - **DNS под правило**: DoT, DoH (HTTP/1.1, HTTP/2, HTTP/3), DoQ, UDP/TCP — напрямую или через выход, с кэшем; группы серверов (все сразу или по очереди) и свой сервер для остальных сайтов
 - **Выходы и группы**: интерфейс, AmneziaWG, туннель по подписке, блок; группы `order`, `latency`, `manual`, `balance`; `on_fail` при отказе всех
+- [**AmneziaWG и WireGuard**](docs/amnezia.md) в ядре Linux или через TUN, импорт `vpn://` и `.conf` командой `steer amnezia-import`
 - **Свои клиенты протоколов** плагинами: VLESS/Reality (Vision, tcp/grpc/xhttp/ws/httpupgrade), hysteria2, trojan, shadowsocks, socks, http, vmess, xsteer, Cloudflare WARP — TCP и UDP, IPv4 и IPv6
 - **IPv6 по правилам**: `family: 4 | 6 | both` у правила, без утечек мимо выхода
 - **WireGuard поверх поддельного TCP** там, где режут UDP

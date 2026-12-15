@@ -35,7 +35,7 @@ int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 /* После первой полной секции [Peer] имитируем обрыв чтения. */
 static size_t read_left;
 static int read_fault;
-static ssize_t test_read(int fd, void *p, size_t n) {
+ssize_t test_read(int fd, void *p, size_t n) {
     if (read_fault && !read_left) {
         if (read_fault == 1) return 0;
         errno = EIO;
@@ -48,13 +48,11 @@ static ssize_t test_read(int fd, void *p, size_t n) {
 }
 
 /* На ARM32 переполнение strtoul даёт ровно верхнюю границу H1. */
-static unsigned long test_strtoul(const char *s, char **end, int base) {
+unsigned long test_strtoul(const char *s, char **end, int base) {
     unsigned long v = strtoul(s, end, base);
     if (v > 0xffffffffUL) { errno = ERANGE; return 0xffffffffUL; }
     return v;
 }
-#define read test_read
-#define strtoul test_strtoul
 static ssize_t test_recv(int fd, void *buf, size_t n, int flags);
 #define recv test_recv
 #define sendto(fd, msg, n, flags, dst, len) \
@@ -62,8 +60,6 @@ static ssize_t test_recv(int fd, void *buf, size_t n, int flags);
 #include "../src/kinds/awgdev.c"
 #undef sendto
 #undef recv
-#undef strtoul
-#undef read
 #include "../src/kinds/awg.c"
 
 static int fails, passes;
@@ -253,12 +249,12 @@ int main(void) {
 
     /* ---- 2. ключи base64 --------------------------------------------------------------- */
     uint8_t k[32];
-    check("ключ: 44 знака — годен", 0, key_from_b64(k, PRIV));
-    check("ключ: 43 знака — отказ", -1, key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk"));
-    check("ключ: без '=' в конце — отказ", -1, key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmkA"));
-    check("ключ: чужой знак — отказ", -1, key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3f-mk="));
+    check("ключ: 44 знака — годен", 0, awg_key_from_b64(k, PRIV));
+    check("ключ: 43 знака — отказ", -1, awg_key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk"));
+    check("ключ: без '=' в конце — отказ", -1, awg_key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmkA"));
+    check("ключ: чужой знак — отказ", -1, awg_key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3f-mk="));
     check("ключ: лишние биты в последнем знаке — отказ", -1,
-          key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmn="));
+          awg_key_from_b64(k, "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmn="));
 
     /* ---- 3. ошибки, и в тексте ошибки нет значений ------------------------------------ */
 #define IFACE "[Interface]\nPrivateKey = " PRIV "\n"
@@ -303,6 +299,8 @@ int main(void) {
     check("PrivateKey негодный — отказ", -1,
           parse("[Interface]\nPrivateKey = SECRETSECRETSECRET\n" PEER1));
     check("  и значения ключа в ошибке нет", 1, strstr(E, "SECRET") == NULL);
+    check("ключ без имени — отказ", -1, parse(IFACE PRIV "\n" PEER1));
+    check("  в сообщении нет начала ключа", 1, strstr(E,"YAnz5TF")==NULL);
     check("параметр вне раздела — отказ", -1, parse("PrivateKey = " PRIV "\n" PEER1));
     check("после отказа секреты затёрты", 1, !S.has_priv && S.priv[0] == 0 && S.priv[31] == 0);
 
@@ -402,7 +400,7 @@ int main(void) {
             check("пир: REPLACE_ALLOWEDIPS", AWG_PEER_F_REPLACE_ALLOWEDIPS, (long)u32of(a));
             a = find(pd, pl, AP_PRESHARED_KEY);
             uint8_t psk[32];
-            key_from_b64(psk, PSK);
+            awg_key_from_b64(psk, PSK);
             check("пир: PRESHARED_KEY", 1, a && NLA_PLEN(a) == 32 && !memcmp(NLA_DATA(a), psk, 32));
             a = find(pd, pl, AP_ENDPOINT);
             struct sockaddr_in ep;
@@ -492,6 +490,14 @@ int main(void) {
     check("  устройство заводит движок", 1, out_engine_managed(&g_spec.out[0]));
     check("  masquerade ему нужен (не self_natting)", 0, out_self_natting(&g_spec.out[0]));
     check_str("  вид печатается как awg", "awg", kind_of(&g_spec.out[0])->name);
+    check("userspace по умолчанию", AWG_AUTO, g_spec.out[0].awg.mode);
+    check("обязательный userspace", 0,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"required\"}},\"channels\":[]"));
+    check("режим userspace", AWG_USER, g_spec.out[0].awg.mode);
+    check("неизвестный режим", 2,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"test\"}},\"channels\":[]"));
+    check("только модуль допустим на роутере", !strcmp(plat()->name,"android")?2:0,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"off\"}},\"channels\":[]"));
     check("kind awg c именем wg0 — годен", 0,
           spec_str("\"outputs\":{\"wg0\":{\"kind\":\"awg\",\"conf\":\"/data/misc/steer/awg/a.conf\"}},\"channels\":[]"));
     check("  устройство не «wg0»", 1, strcmp(g_spec.out[0].device, "wg0") != 0 && !strncmp(g_spec.out[0].device, "if", 2));

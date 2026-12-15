@@ -3,6 +3,15 @@
 Раздел версии отсюда попадает в текст выпуска на GitHub и в
 [splify2/releases](https://github.com/splify2/releases) (`release.yml`, шаг «Текст выпуска»).
 
+## 2.7.0
+
+### AmneziaWG и WireGuard
+
+- Выход `kind: awg` работает через TUN, когда подходящего модуля Linux нет. В спеке доступны `userspace: auto`, `required` и `off`. Для Android добавлен пакетный вход `awg_run_fd` с защитой UDP-сокетов и уведомлением о смене сети.
+- Поддержаны обфускация AmneziaWG с диапазонами H, префиксами S1–S4 и пакетами I1–I5, защита заголовков, случайные хвосты и интервалы. Постоянный keepalive включается только профилем.
+- `steer amnezia-import` и функция для JNI читают ссылки `vpn://` и файлы wg-quick. Из клиентского экспорта получаются выходы AWG, WireGuard, VLESS с Reality и Shadowsocks. Для ключа подписки сервиса Amnezia команда предлагает экспортировать профиль в приложении. [Импорт и настройка](docs/amnezia.md).
+- net1 обновлена до 1.13.0 (ABI 1.12). Обновляйте вместе с ней плагины vless, hysteria2, proxy, xsteer и warpbox из этого выпуска.
+
 ## 2.6.0
 
 ### xsteer 2

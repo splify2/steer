@@ -29,7 +29,7 @@ CORE_DIRS := src/lib src/model src/platform src/compile src/daemon src/kinds src
 # PLATFORM_SRC); остальные — по одному на профиль, у base своего файла нет. Отдельно от ядра и
 # от расширенной части, потому что файл профиля не входит ни в одну сборку, кроме своей.
 PROFILE_DIRS := src/profile
-EXT_DIRS  := src/plugkit src/proto/obfs src/net1 src/tunnel src/proto/tls src/proto/transport src/proto/vless src/proto/xsteer src/proto/tgws src/proto/quic src/proto/hysteria2 src/proto/proxy src/proto/warp src/modules
+EXT_DIRS  := src/proto/awg src/plugkit src/proto/obfs src/net1 src/tunnel src/proto/tls src/proto/transport src/proto/vless src/proto/xsteer src/proto/tgws src/proto/quic src/proto/hysteria2 src/proto/proxy src/proto/warp src/modules
 # Клиент сокета `steer` (src/client) — отдельный бинарник, не профиль движка: CLIENT_SRC ниже.
 CLIENT_DIRS := src/client
 # Сторонний код (src/third_party) — не слой движка: файлы в нём не правятся (см. UPSTREAM в
@@ -136,7 +136,7 @@ DNSD_SRC := src/lib/sindex.c src/lib/nftnl.c src/lib/ctnl.c \
 # (plugin-sdk/docs/steer-api.md, 3.5). Мост Telegram (tgws) — тоже вид плагина (plugins/tgws).
 # Состав проверяет tests/buildmatch.sh.
 KINDS_BASE_SRC := src/kinds/kind.c src/kinds/direct.c src/kinds/block.c src/kinds/group.c src/kinds/grpurl.c src/kinds/interface.c \
-                  src/kinds/awg.c src/kinds/awgdev.c src/kinds/plugin.c src/kinds/plugalloc.c
+                  src/kinds/awg.c src/lib/awgconf.c src/lib/awgparams.c src/kinds/awgdev.c src/kinds/plugin.c src/kinds/plugalloc.c
 
 # src/daemon/steer.c нарезан на модули (docs/architecture.md, раздел 2, «Слои и каталоги»):
 # компиляция спеки в правила — в src/compile, остальное ядро — в src/daemon, порядок ниже
@@ -164,7 +164,7 @@ DAEMON_SRC := src/compile/groups.c src/compile/generate.c src/compile/balance.c 
               src/daemon/foprobe.c src/daemon/gaiw.c src/daemon/urltest.c src/daemon/fogroup.c src/daemon/exitview.c src/lib/nftvmap.c \
               src/daemon/folat.c src/daemon/plugso.c $(MODCMD_SRC)
 LIBSTEER_BASE_SRC := src/lib/run.c src/lib/jsonw.c src/lib/evline.c $(MODEL_SRC) \
-                     src/cli/cli.c src/tools/hwid.c src/lib/ctlcall.c $(KINDS_BASE_SRC)
+                     src/cli/cli.c src/cli/azimport.c src/lib/amnezia.c src/tools/hwid.c src/lib/ctlcall.c $(KINDS_BASE_SRC)
 OBFS_MOD_SRC := src/proto/obfs/obfsmain.c
 CORE_SRC := $(DAEMON_SRC) $(LIBSTEER_BASE_SRC)
 
@@ -227,7 +227,8 @@ TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c \
 PLUGIN_PRIM_SRC := src/lib/sigverify.c src/lib/untar.c
 VLESS_MOD_SRC := src/proto/vless/vlmain.c src/proto/vless/vldial.c \
                  src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c
-EXT_ROUTER_SRC := src/proto/vless/sub.c $(SUBLINK_SRC) $(VLESS_MOD_SRC) $(STACK_SRC) $(TRANSPORT_SRC) $(PLUGIN_PRIM_SRC) \
+AWG_WIRE_SRC := src/proto/awg/awgnoise.c src/proto/awg/awgwire.c src/proto/awg/awgsession.c src/proto/awg/awgfd.c
+EXT_ROUTER_SRC := $(AWG_WIRE_SRC) src/proto/awg/awgworker.c src/proto/vless/sub.c $(SUBLINK_SRC) $(VLESS_MOD_SRC) $(STACK_SRC) $(TRANSPORT_SRC) $(PLUGIN_PRIM_SRC) \
                   src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsbootstrap.c src/proto/vless/subfetch.c src/proto/tgws/tgws.c src/proto/tgws/tghook.c src/proto/tls/tlsprobe.c \
                   src/proto/tls/urltls.c
 EXT_SERVER_SRC := src/proto/xsteer/xshub.c
@@ -394,10 +395,10 @@ TLS_CORE_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certv
 NET1_QUIC_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c
 # Свой файл net1: версия ABI и отпечаток раскладки (src/net1/s2pnet.h).
 NET1_OWN_SRC := src/net1/s2pnet.c
-PROFILE_net1 := $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_QUIC_SRC) \
+PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_QUIC_SRC) \
                 $(NET1_BASE_SRC) $(NET1_OWN_SRC)
 # Ядро 2.1. Множество — прежний LIBSTEER_SRC без стека, транспортов и sublink.c (tests/buildmatch.sh).
-PROFILE_libsteer := $(LIBSTEER_BASE_SRC) \
+PROFILE_libsteer := $(AWG_WIRE_SRC) src/proto/awg/awgworker.c $(LIBSTEER_BASE_SRC) \
                     $(TLS_CORE_SRC) src/proto/tls/plughttp.c $(PLUGIN_PRIM_SRC) $(QUIC_SRC)
 # Проверка ABI net1 при запуске помощника (src/net1/s2pcheck.c) — в каждом плагине на net1.
 NET1_CHECK_SRC := src/net1/s2pcheck.c
@@ -429,7 +430,7 @@ PLUGINS_EXTENDED := tgws
 # запрос DNS: src/dnsd, индекс доменов, наборы nft). Холодный — компилятор спеки, модель, YAML и JSON, команды,
 # виды, менеджер плагинов, подписки и разбор ссылок, сторож, doctor и diag: там размер важнее тактов.
 # Рукопожатие (certverify.c, ech.c, roots.c) — холодное: оно раз на соединение, а время в нём — подписи wolfSSL.
-HOT_SRC := $(CRYPTO_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) \
+HOT_SRC := $(AWG_WIRE_SRC) $(CRYPTO_SRC) $(QUIC_SRC) $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) \
            src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/reality.c src/proto/tls/h2.c \
            src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/vldial.c \
            src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2wire.c \

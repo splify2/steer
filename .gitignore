@@ -234,3 +234,5 @@ build/table-ack-test
 /build/warp-ping
 build/xsmemory
 build/xsstream-memory
+build/awg-cross/
+build/awgconf-test.o
