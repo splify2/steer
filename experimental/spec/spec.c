@@ -168,15 +168,21 @@ static int requirement(struct steer_spec_plan *p, const char *name, const char *
     if (options && !cap->validate_options(cap->context, options)) { diagnostic(p, 0, "invalid_provider_options", path); return 0; }
     return 1;
 }
-static void edge(struct steer_spec_plan *p, uint32_t source, enum steer_spec_node_kind target,
-                 const struct ynode *reference, enum steer_spec_edge_kind kind, uint32_t required,
+static void edge_by_id(struct steer_spec_plan *p, uint32_t source, enum steer_spec_node_kind target,
+                 const char *id, enum steer_spec_edge_kind kind, uint32_t required,
                  int dependency, const char *path) {
-    struct edge *e; char id[64];
-    if (!named(p, reference, id, path)) return;
+    struct edge *e;
     if (p->summary.edges == STEER_SPEC_MAX_EDGES) { diagnostic(p, 0, "edge_limit", path); return; }
     e = &p->edges[p->summary.edges++]; memset(e, 0, sizeof(*e)); e->source = source; e->target = UINT32_MAX;
     e->target_kind = target; e->kind = kind; e->flows = required; e->dependency = dependency;
     copy(e->id, sizeof(e->id), id); copy(e->path, sizeof(e->path), path);
+}
+static void edge(struct steer_spec_plan *p, uint32_t source, enum steer_spec_node_kind target,
+                 const struct ynode *reference, enum steer_spec_edge_kind kind, uint32_t required,
+                 int dependency, const char *path) {
+    char id[64];
+    if (named(p, reference, id, path))
+        edge_by_id(p, source, target, id, kind, required, dependency, path);
 }
 static void reference(struct steer_spec_plan *p, uint32_t source, enum steer_spec_node_kind target,
                       const struct ynode *object, const char *field_name,
@@ -576,10 +582,9 @@ static void resolve(struct steer_spec_plan *p) {
     }
     for (i = 0; i < p->summary.nodes; i++) if (!marks[i]) (void)dependency_cycle(p, i, marks);
 }
-struct steer_spec_plan *steer_spec_compile(const char *source, size_t length,
+static struct steer_spec_plan *parse_document(const char *source, size_t length,
     const struct steer_spec_capability *inventory, size_t inventory_count) {
     struct steer_spec_plan *p = malloc(sizeof(*p)); struct err error = {0};
-    const struct ynode *root, *routing, *dns, *remotes, *v; long version; uint32_t i; size_t j;
     if (!p) return NULL;
     /* Initialise the header and each table entry on insertion, not the unused
      * capacity. Early diagnostic returns and destruction need this header. */
@@ -597,6 +602,100 @@ struct steer_spec_plan *steer_spec_compile(const char *source, size_t length,
     p->inventory = inventory; p->inventory_count = inventory_count;
     p->document = ydoc_parse_buf(source, length, "spec", &error);
     if (!p->document) { diagnostic(p, 0, "parse_error", "$"); return p; }
+    return p;
+}
+
+#ifdef STEER_SPEC_LEGACY
+#include "legacy.h"
+
+/* This is a read-only projection of the canonical v2 model. The entire
+ * document stays private, including per-rule selectors and DNS policy. */
+struct steer_spec_plan *steer_spec_import_v2(const char *canonical, size_t length,
+                                             const struct spec *model) {
+    struct steer_spec_plan *p = parse_document(canonical, length, NULL, 0);
+    if (!p || !p->document) return p;
+    const struct ynode *root = ydoc_root(p->document);
+    const struct ynode *outputs = ynode_get(root, "outputs");
+    const struct ynode *rules = ynode_get(root, "rules");
+    long version;
+    if (ynode_long(ynode_get(root, "version"), &version) || version != 2) {
+        diagnostic(p, 0, "unsupported_spec_version", "$.version");
+        return p;
+    }
+    /* A legacy LAN capture is a packet path. Never imply that a stream
+     * provider or an empty inventory can replace the kernel rules. */
+    requirement(p, "core.adapter.legacy_v2", "$", NULL);
+    collect(p, STEER_SPEC_OUTBOUND, outputs, "$.outputs");
+    for (uint32_t i = 0; i < p->summary.nodes; ++i) {
+        struct node *node = &p->nodes[i];
+        const struct ynode *kind = field(p, node->intent, "kind", node->path, 1);
+        const struct ynode *members = ynode_get(node->intent, "members");
+        if (!text(kind) || kind->len >= sizeof(node->type)) {
+            diagnostic(p, 0, "invalid_legacy_kind", node->path);
+            continue;
+        }
+        copy(node->type, sizeof(node->type), kind->str);
+        node->flows = STEER_SPEC_FLOW_DEVICE;
+        reference(p, i, STEER_SPEC_OUTBOUND, node->intent, "over",
+                  STEER_SPEC_DETOUR, STEER_SPEC_FLOW_DEVICE, 1);
+        if (!members || strcmp(node->type, "group")) continue;
+        if (members->kind != YN_SEQ) {
+            diagnostic(p, 0, "expected_array", node->path);
+            continue;
+        }
+        for (size_t j = 0; j < members->len; ++j) {
+            char path[192];
+            snprintf(path, sizeof(path), "$.outputs.%s.members[%zu]", node->id, j);
+            edge(p, i, STEER_SPEC_OUTBOUND, ynode_at(members, j), STEER_SPEC_MEMBER,
+                 STEER_SPEC_FLOW_DEVICE, 1, path);
+        }
+        if (ynode_get(node->intent, "members_tags")) {
+            for (size_t j = members->len; ; ++j) {
+                const char *id = steer_legacy_tag_member(model, node->id, j);
+                if (!id) break;
+                char path[192];
+                path_at(path, node->path, "members_tags");
+                edge_by_id(p, i, STEER_SPEC_OUTBOUND, id, STEER_SPEC_MEMBER,
+                           STEER_SPEC_FLOW_DEVICE, 1, path);
+            }
+        }
+    }
+    if (rules && rules->kind != YN_SEQ) diagnostic(p, 0, "expected_array", "$.rules");
+    else if (rules) for (size_t i = 0; i < rules->len; ++i) {
+        const struct ynode *item = ynode_at(rules, i);
+        const struct ynode *name = ynode_get(item, "name");
+        const struct ynode *out = ynode_get(item, "out");
+        if (p->rule_count == RULES) {
+            diagnostic(p, 0, "rule_limit", "$.rules");
+            break;
+        }
+        struct rule *rule = &p->rules[p->rule_count++];
+        memset(rule, 0, sizeof(*rule));
+        snprintf(rule->path, sizeof(rule->path), "$.rules[%zu]", i);
+        if (!scalar(name) || name->len >= sizeof(rule->id)) {
+            diagnostic(p, 0, "invalid_legacy_rule", rule->path);
+            continue;
+        }
+        /* v1 channel names are labels, possibly non-ASCII or repeated. */
+        copy(rule->id, sizeof(rule->id), name->str);
+        copy(rule->action, sizeof(rule->action), "route");
+        rule->match = item;
+        rule->enabled = boolean(p, ynode_get(item, "enabled"), 1, rule->path);
+        rule->flows = STEER_SPEC_FLOW_DEVICE;
+        if (named(p, out, rule->target, rule->path))
+            edge(p, UINT32_MAX, STEER_SPEC_OUTBOUND, out, STEER_SPEC_ROUTE_TARGET,
+                 STEER_SPEC_FLOW_DEVICE, 0, rule->path);
+    }
+    resolve(p);
+    return p;
+}
+#endif
+
+struct steer_spec_plan *steer_spec_compile(const char *source, size_t length,
+    const struct steer_spec_capability *inventory, size_t inventory_count) {
+    struct steer_spec_plan *p = parse_document(source, length, inventory, inventory_count);
+    if (!p || !p->document) return p;
+    const struct ynode *root, *routing, *dns, *remotes, *v; long version; uint32_t i; size_t j;
     root = ydoc_root(p->document);
     if (!keys(p, root, "version plugin_remotes plugins inbounds outbounds routing secrets users dns rule_sets profiles", "$")) return p;
     v = field(p, root, "version", "$", 1);

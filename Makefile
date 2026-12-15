@@ -1636,3 +1636,13 @@ release-baseline-test:
 .PHONY: provider-abi-test
 provider-abi-test:
 	@SDK="$(abspath $(PROVIDER_SDK))" sh tests/provider-abi.sh "$(BASELINE)"
+
+# §9 A4. Адаптер только для чтения. К ядру и Nano не подключается.
+LEGACY_PLAN_SRC = experimental/spec/legacy.c experimental/spec/legacy_test.c experimental/spec/spec.c \
+                  $(MODEL_KINDS) src/kinds/awg.c src/lib/jsonw.c
+$(BUILD)/legacy-plan-test: $(LEGACY_PLAN_SRC) experimental/spec/legacy.h experimental/spec/spec.h $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_SPEC_LEGACY -UNDEBUG -o $@ $(LEGACY_PLAN_SRC)
+.PHONY: legacy-plan-test
+legacy-plan-test: all $(BUILD)/legacy-plan-test
+	python3 tests/legacy-plan.py $(BUILD)/steer $(BUILD)/legacy-plan-test
