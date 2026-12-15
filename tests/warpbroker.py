@@ -181,7 +181,13 @@ def main():
                         [
                             sys.executable,
                             "-c",
-                            'import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b"warp-caps\\n");print(s.recv(4096).decode())',
+                            # ctl отказывает при приёме и закрывает сокет, не читая запрос:
+                            # отправка может получить EPIPE, а отказ уже лежит в буфере.
+                            "import socket,sys\n"
+                            "s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])\n"
+                            "try: s.sendall(b'warp-caps\\n')\n"
+                            "except (BrokenPipeError, ConnectionResetError): pass\n"
+                            "print(s.recv(4096).decode())",
                             str(sock),
                         ],
                         user=65534,
