@@ -1000,11 +1000,30 @@ static void owner_paths(void) {
     assert(out);
     struct pk_out po = {.kind = "warp", .output = out, .plugin_state = ".", .etc = dir};
     strcpy(po.tun.name, "cf");
+    struct stat st;
+    assert(!mkdir("restored", 0700));
+    int restored = open("restored", O_RDONLY | O_DIRECTORY);
+    struct wf_disk state = {.version = WF_VERSION};
+    state.slot[0].attempts = 2;
+    assert(restored >= 0 && !wf_save(restored, "cf", &state) && !fchmod(restored, 0755));
+    close(restored);
+    assert(!symlink("restored", "warp"));
+    struct wb bad = {0};
+    assert(load(&bad, &po) == 2 && !stat("restored", &st) && (st.st_mode & 0777) == 0755);
+    free(bad.m);
+    assert(!unlink("warp") && !rename("restored", "warp"));
     for (int pass = 0; pass < 3; pass++) {
         struct wb cfg = {0};
         int rc = load(&cfg, &po);
         if (!pass) {
             assert(!rc);
+            int fd = cache_dir(&cfg);
+            struct wb_slot slot;
+            assert(fd >= 0 && !fstat(fd, &st) && (st.st_mode & 0777) == 0700);
+            assert(wb_slot_read(&slot, fd, "cf-1") == 1 && !wf_load(fd, "cf", &cfg.fix));
+            assert(cfg.fix.slot[0].attempts == 2);
+            close(fd);
+            puts("PASS sysupgrade: права каталога WARP, чтение слота и состояния ремонта, отказ по ссылке");
             check_owner(cfg.policy.delay == 300, "пауза ремонта по умолчанию 5 минут");
             check_owner(strstr(cfg.m->conf_path, "/warp/cf-1.conf") && strstr(cfg.m->reg_path, "/warp/cf-1.reg") &&
                         strstr(cfg.scan.reg_path, "/warp/cf-scan.reg"), "полные пути слота и разведки");

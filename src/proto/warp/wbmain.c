@@ -110,6 +110,33 @@ static int mkdir_p(const char *d, mode_t m) {
     return mkdir(b, m) == 0 || errno == EEXIST ? 0 : -1;
 }
 
+/* sysupgrade восстанавливает файлы с их правами, но каталог может создать
+ * заново как 0755. Проверяем и меняем один и тот же открытый каталог. */
+static int warp_private_dir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) {
+        LOG("не проверить каталог WARP %s: %s\n", path, strerror(errno));
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    int rc = -1;
+    if (st.st_uid != geteuid()) {
+        LOG("каталог WARP %s принадлежит uid %lu, ожидался %lu\n", path,
+            (unsigned long)st.st_uid, (unsigned long)geteuid());
+    } else if ((st.st_mode & 07777) == 0700) {
+        rc = 0;
+    } else if (fchmod(fd, 0700)) {
+        LOG("не установить права 0700 на каталог WARP %s: %s\n", path, strerror(errno));
+    } else {
+        LOG("предупреждение: права каталога WARP %s исправлены с %04o на 0700\n",
+            path, (unsigned)(st.st_mode & 07777));
+        rc = 0;
+    }
+    close(fd);
+    return rc;
+}
+
 static struct wb_pair mask_load(const struct wb *w) {
     char p[600];
     snprintf(p, sizeof(p), "%s/mask", w->st);
@@ -1305,6 +1332,7 @@ static int load(struct wb *w, const struct pk_out *po) {
         LOG("каталоги %s и %s не создать: %s\n", w->etc, w->st, strerror(errno));
         return 2;
     }
+    if (warp_private_dir(w->etc)) return 2;
     for (size_t k = 0; k < pkj_len(mem); k++) {
         const struct pkj *mj = pkj_at(mem, k);
         const char *nm = pkj_str(pkj_get(mj, "name"));
@@ -2972,14 +3000,25 @@ int cmd_warp(const struct pk_out *po) {
         }
     pthread_attr_setstacksize(&attr, tls_room + 512 * 1024); /* transaction snapshots and nested scan/registration */
     int dir = cache_dir(&w);
+    if (dir < 0) LOG("не открыть каталог WARP %s: %s\n", w.etc, strerror(errno));
     struct wb_slot *intent = calloc(1, sizeof *intent);
+    if (!intent) LOG("нет памяти для чтения состояния слотов WARP\n");
     for (size_t i = 0; i < w.n; i++) {
         struct member *m = &w.m[i];
-        m->recovery = !intent || dir < 0 || wb_slot_read(intent, dir, m->stem) != 1 || saved_point(&w, m, dir);
+        int rc = intent && dir >= 0 ? wb_slot_read(intent, dir, m->stem) : -1;
+        m->recovery = rc != 1 || saved_point(&w, m, dir);
+        if (rc < 0 && intent && dir >= 0)
+            LOG("%s: не прочитать %s/%s.intent — проверьте владельца, права и содержимое\n",
+                m->name, w.etc, m->stem);
+        if (rc == 1 && m->recovery)
+            LOG("%s: не прочитать сохранённую точку в %s\n", m->name, w.etc);
         if (m->recovery)
             member_say(m, 0);
     }
     w.fix_bad = dir < 0 || wf_load(dir, po->tun.name, &w.fix);
+    if (dir >= 0 && w.fix_bad)
+        LOG("ремонт приостановлен: не прочитать %s/%s.wfix — проверьте владельца, права и содержимое\n",
+            w.etc, po->tun.name);
     int interrupted = 0;
     for (size_t i = 0; !w.fix_bad && i < w.n; i++) {
         struct wf_state *s = &w.fix.slot[i];
