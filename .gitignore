@@ -212,6 +212,7 @@ build/table-ack-test
 /build/client-delivery-steer
 /build/ctlcall-parse-test
 /build/ctlcall-parse-asan
+/build/asan/helpersmatch
 /build/loopfdmatch
 /build/watchconfirmmatch
 /build/hy2-audit/
