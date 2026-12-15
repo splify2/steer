@@ -74,6 +74,10 @@
  * «отвечает, но не наш хаб» — разные отказы, и человеку полезно знать, какой из них. */
 #define XSC_STREAM_DIAL_MS  10000
 #define XSC_STREAM_HS_MS    15000
+/* Ответ на рукопожатие поверх уже открытого QUIC. Хаб даёт всему рукопожатию QUIC 4 с от
+ * Initial; прежних 2 с не хватало на пути с RTT 250–300 мс, если ответ терял пакет и ждал
+ * повтора по PTO. */
+#define XSC_QUIC_HS_MS      4000
 
 #define XSC_REASM_COOL_MS   10000
 #define XSC_REASM_REPORT_MS 2000
@@ -2096,7 +2100,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * порча; копить дальше значило бы позволить чужому раздуть память. */
     uint8_t acc[2 * XS_ROW];
     size_t an = 0;
-    long long deadline = xs_now_ms() + (s->quic ? 2000 : XSC_STREAM_HS_MS);
+    long long deadline = xs_now_ms() + (s->quic ? XSC_QUIC_HS_MS : XSC_STREAM_HS_MS);
     while (!xs_hs_response_complete(acc, an)) {
         const uint8_t *h;
         int pr = stream_need(s, XS_REC_HDR, &h, deadline);
