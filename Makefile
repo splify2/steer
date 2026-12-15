@@ -1656,3 +1656,11 @@ net1-coexistence-test:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	(cd "$(PROVIDER_SDK)" && go build -o "$$tmp/s2p" ./cmd/s2p); \
 	python3 -B tests/net1-coexistence.py "$(BASELINE)" "$(BUILD)/libs-host" "$(BUILD)/nano/steer-nano" "$$tmp/s2p"
+
+# §9 C2. Чистый экспорт ядра 2.7.0 с семействами из отдельного клона Protocols.
+LEGACY_PROTOCOLS ?= $(abspath ../protocols-integration)
+LEGACY_WOLFSSL ?= $(abspath $(BUILD)/wolfssl-host/libwolfssl-cc.a)
+.PHONY: protocols-legacy-test
+protocols-legacy-test:
+	$(MAKE) -C "$(LEGACY_PROTOCOLS)" test
+	python3 -B "$(LEGACY_PROTOCOLS)/tools/legacy.py" "$(CURDIR)" --wolfssl "$(LEGACY_WOLFSSL)"

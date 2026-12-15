@@ -1,6 +1,6 @@
 # Приёмка §9 после слияния с 2.7.0
 
-Основа Steer — `903aaa57`. Для проверки достаточно снимков исходников
+Основа Steer — `903aaa57`. Для проверок до C1 включительно достаточно снимков исходников
 `plugin-sdk` (`024c3e8e648fff1d95b8a541de6453aab95f05af`) и
 `steer-protocols` (`ff827a1ce5b736a66c4027da659e7d4f91048385`)
 в соседних каталогах. Это отдельные репозитории. Изменения в них здесь
@@ -319,3 +319,41 @@ python3 -B tests/net1-platform.py aarch64-linux-gnu "$D_GNU" "$SYSROOT/lib/ld-li
 прошли androidmatch (55) и platmatch (13). NDK отсутствует, установка
 и сборка под Android не выполнялись. OpenWrt SDK и устройства не
 использовались. Проверки нативных Windows и iOS остаются за пределами C1.
+
+## C2. Перенос семейств C с историей
+
+Рабочий клон `../protocols-integration` создан локально от `ff827a1`.
+Ветка `steer-3.0-on-2.7`, вершина C2
+`fe8ba5cde1292fb29cb068c5c4cbf71c7ef1a648`. Исходный снимок
+`../steer-protocols` сохранён. Источник импорта — Steer
+`c635ca338fc07961d298f702c57d61bad4a58e23` (v2.7.0).
+В Steer все восемь каталогов протоколов и пакетов совпадают с этим
+коммитом. Общие TLS, транспорт, QUIC и net1 остаются в ядре.
+
+| Пакет | Коммит Protocols | Файлов | Проверки с исходниками Protocols |
+|---|---|---:|---|
+| vless | `471d136` | 21 | visionmatch, submatch, subfetchmatch |
+| hysteria2 | `2a3ba0b` | 14 | hy2match, hy2rasmbudget, hy2connmatch |
+| proxy | `cf51b13` | 21 | pxsubmatch, pxdialmatch |
+| obfs | `7925eac` | 6 | obfsmatch |
+| tgws | `35d1862` | 12 | tgwsfailmatch |
+| xsteer | `e506c77` | 47 | xswirematch, xsconnmatch, xsstreammatch, xsconfmatch, xslinkmatch, xsroutematch |
+| awg | `88e784c` | 10 | awgmatch, awgmatch-android, awg-unit |
+| warpbox | `fe8ba5c` | 50 | warpmatch, warp-masque-frames, warpslot |
+
+Каждое семейство прошло отдельную сборку и тесты, затем `make test`
+в Protocols. Для общей проверки из Steer используется
+`make protocols-legacy-test`. Переменные `LEGACY_PROTOCOLS` и
+`LEGACY_WOLFSSL` позволяют задать другой путь до клона и до статической
+библиотеки wolfSSL с соседним .cflags. Нужна полная история Steer.
+При экспорте ядра во временный каталог пути проверяемых семейств
+исключены из архива, компиляция использует перенесённые исходники.
+
+В `legacy/<id>/source.json` сохраняются SHA-256 и список коммитов
+`git log --follow` для каждого файла. При повторе сверяются исходные
+байты, история, полнота каталога, ID, лицензия манифеста GPL-3.0-only
+и корневой LICENSE. В warpbox сохранены NOTICE и Apache-2.0.txt.
+Исходники xsteer взяты из существующего C-кода Steer. Исходники Go
+не переносились. Код 2.7 остаётся и в Steer, действующая сборка не
+переключается на новый ABI. Проверки вариантов входящего трафика
+относятся к D1–D4.
