@@ -4,7 +4,7 @@
  * ЗАЧЕМ ОТДЕЛЬНАЯ ПРОГРАММА. Движок — это steerd: демон, компилятор, apply, помощники и
  * инструменты одним файлом. Но зовут его под именем `steer` все, кто был до демона: rpcd и
  * скрипты splify2, init-скрипт, стенды, человек в shell. Команды, на которые теперь отвечает
- * демон из своей памяти (status, diag, explain, conns, dns-log) или которые он исполняет сам
+ * демон из памяти (status, diag, explain, conns, dns-log, dns-map) или которые он исполняет сам
  * (apply — сверка с применённым, reload, subscribe), должны идти к нему: иначе status мимо демона
  * не видит хода перебора узлов, а apply мимо демона не знает, что помощников и резолвер держит
  * он. Всё остальное — и любая команда, когда демона нет, — работа самого движка, и её клиент
@@ -39,6 +39,7 @@
 
 #include "platform.h"
 #include "ctlcall.h"
+#include "dmap_query.h"
 
 /* Пределы протокола v1 и разговор с сокетом — общие со steerd (src/lib/ctlcall.h). */
 #define LINE_MAX_V1 CTLCALL_LINE_MAX
@@ -94,6 +95,7 @@ struct call {
     const char *pos;          /* explain; select — группа */
     const char *pos2;         /* select — член */
     int fast, dry_run;
+    struct dmap_query map;
 };
 
 /* Разобрать вызов так же строго, как движок, но только ради одного решения — к демону или нет.
@@ -113,7 +115,8 @@ static int parse_call(int argc, char **argv, struct call *c) {
     c->cmd = argv[i];
     int st = 0, sd = 0, fa = 0, dr = 0, pos = 0, npos = 0;
     if (!strcmp(c->cmd, "status")) { st = sd = fa = 1; c->kind = K_ROUTE; }
-    else if (!strcmp(c->cmd, "diag") || !strcmp(c->cmd, "conns") || !strcmp(c->cmd, "dns-log")) {
+    else if (!strcmp(c->cmd, "diag") || !strcmp(c->cmd, "conns") || !strcmp(c->cmd, "dns-log") ||
+             !strcmp(c->cmd, "dns-map")) {
         st = sd = 1;
         c->kind = K_ROUTE;
     } else if (!strcmp(c->cmd, "explain")) { st = sd = 1; pos = 1; c->kind = K_ROUTE; }
@@ -139,6 +142,8 @@ static int parse_call(int argc, char **argv, struct call *c) {
         }
         if (fa && !strcmp(a, "--fast")) { c->fast = 1; continue; }
         if (dr && !strcmp(a, "--dry-run")) { c->dry_run = 1; continue; }
+        if (!strcmp(c->cmd, "dns-map") && k + 1 < argc && strncmp(argv[k + 1], "--", 2) &&
+            dmap_query_add(&c->map, a, argv[k + 1]) == 0) { k++; continue; }
         if (pos && (a[0] != '-' || (!strcmp(c->cmd, "select") && npos == 1 && !strcmp(a, "--auto"))) && a[0] && npos < pos) {
             if (npos++ == 0) c->pos = a;
             else c->pos2 = a;
@@ -271,6 +276,7 @@ int main(int argc, char **argv) {
     size_t body_n = 0;
     int readonly = 1;
     if (!strcmp(c.cmd, "status")) snprintf(line, sizeof(line), "status%s\n", c.fast ? " fast" : "");
+    else if (c.map.word[0]) snprintf(line, sizeof(line), "dns-map %s\n", c.map.word);
     else if (!strcmp(c.cmd, "explain")) {
         if (strlen(c.pos) > LINE_MAX_V1 - 16) run_engine();
         snprintf(line, sizeof(line), "explain %s\n", c.pos);
@@ -342,7 +348,8 @@ int main(int argc, char **argv) {
             ctlcall_resp_free(&r);
             return EXIT_UNKNOWN;
         }
-        if (kind == K_ROUTE) run_engine();
+        if (kind == K_ROUTE && !(r.error.p && !strcmp(r.error.p, "denied") &&
+                                 !strcmp(c.cmd, "dns-map"))) run_engine();
         fprintf(stderr, "steer: %s: %s\n", c.cmd, r.message.p ? r.message.p :
                 r.error.p ? r.error.p : "демон отказал");
         ctlcall_resp_free(&r);

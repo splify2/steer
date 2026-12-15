@@ -345,6 +345,13 @@ check "a. в файле состояния — четвёртое поле" "1" 
 f4="$(python3 "$tmp/client.py" "$LPORT6" v6.io)"
 pair="$(python3 -c "import ipaddress,sys; a=int(ipaddress.IPv4Address(sys.argv[1])); print(ipaddress.IPv6Address((0xfdfedcba9876 << 80) | a))" "$f4" 2>/dev/null)"
 check "a. поддельный IPv6 — пара поддельного IPv4 той же записи" "$pair" "$f6"
+check "dns-map: обе выданные подмены имени с каналом и настоящими адресами" \
+    "4 $f4 203.0.113.61 c6 vpn 6 $f6 2001:db8:77::1 c6 vpn" \
+    "$("$BIN" dns-map --state-dir "$tmp/state6" --name v6.io | python3 -c '
+import json, sys
+print(" ".join(str(e[k]) for e in json.load(sys.stdin)["entries"]
+               if e["source"] == "fake-ip" and e["ttl"] is None
+               for k in ("family", "ip", "backend", "channel", "out")))')"
 check "b. правило в выход без IPv6 — пустой AAAA" "empty" "$(ask6 t4.io)"
 check "b. имя вне правил — настоящий AAAA" "2001:db8:77::1" "$(ask6 out.io)"
 echo 2001:db8:77::2 > "$tmp/ip6"

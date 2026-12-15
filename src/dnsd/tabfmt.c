@@ -51,17 +51,16 @@ static void chan_decode(char *dst, size_t dcap, const char *src, size_t flen) {
 
 void tabfmt_build(const struct spec *sp, FILE *out) {
     dch_build(sp);
-    /* Без апстримов и кэша таблица остаётся такой, какой была до 1.11, — байт в байт: заголовок
-     * «N», без строк апстримов. Иначе заголовок «N U кэш min max neg» и U строк после каналов. */
-    int ext = g_dup_cfg_n || g_dcache_cfg.entries;
+    /* Без апстримов, кэша и запрета выдачи dns-map оставляем короткий заголовок «N».
+     * В расширенном заголовке для запрета нужно восьмое число, см. tabfmt.h. */
+    int ext = g_dup_cfg_n || g_dcache_cfg.entries || g_dmap_disabled;
     if (!ext)
         fprintf(out, "%zu\n", g_dch_n);
     else
         fprintf(out, "%zu %zu %ld %ld %ld %ld", g_dch_n, g_dup_cfg_n, g_dcache_cfg.entries,
                 g_dcache_cfg.ttl_min, g_dcache_cfg.ttl_max, g_dcache_cfg.ttl_neg);
-    /* Сервер имён вне правил (`dns.other`) — седьмым числом, только когда он задан: без него
-     * заголовок прежний до байта. */
-    if (ext && g_dup_other) fprintf(out, " %u", g_dup_other);
+    if (g_dup_other || g_dmap_disabled) fprintf(out, " %u", g_dup_other);
+    if (g_dmap_disabled) fputs(" 0", out);
     if (ext) fputc('\n', out);
     for (size_t i = 0; i < g_dch_n; i++) {
         const struct dchan *c = &g_dch[i];
@@ -108,6 +107,7 @@ struct tabfmt_snapshot {
     size_t dup_n, dup_cap;
     unsigned other;
     struct dcache_cfg cache;
+    int map_disabled;
 };
 
 static void snapshot_free(struct tabfmt_snapshot *s) {
@@ -202,9 +202,9 @@ static int parse_chan_line(const char *buf, size_t from, size_t line_end, struct
     return field >= 5 ? 0 : -1;
 }
 
-/* Первая строка: «N» (до 1.11) или «N U кэш min max neg [other]». */
+/* Первая строка: «N» (до 1.11) или «N U кэш min max neg [other [export_map]]». */
 static int parse_header(const char *buf, size_t nl, long *want, long *upn, struct dcache_cfg *cc,
-                        long *other) {
+                        long *other, int *map_disabled) {
     char h[96];
     if (nl >= sizeof(h)) return -1;
     field_copy(h, sizeof(h), buf, nl);
@@ -213,6 +213,7 @@ static int parse_header(const char *buf, size_t nl, long *want, long *upn, struc
     long n = strtol(h, &end, 10);
     *upn = 0;
     *other = 0;
+    *map_disabled = 0;
     memset(cc, 0, sizeof(*cc));
     if (errno == ERANGE || end == h || n < 0 || n > TABFMT_FEED_MAX) return -1;
     *want = n;
@@ -222,9 +223,11 @@ static int parse_header(const char *buf, size_t nl, long *want, long *upn, struc
     int used = 0, used2 = 0;
     if (sscanf(end + 1, "%ld %ld %ld %ld %ld%n", &u, &e, &mn, &mx, &ng, &used) != 5) return -1;
     if (end[1 + used] == ' ') {
-        if (sscanf(end + 1 + used, " %ld%n", &ot, &used2) != 1 || end[1 + used + used2] != '\0' ||
-            ot < 0 || ot > u)
+        if (sscanf(end + 1 + used, " %ld%n", &ot, &used2) != 1 || ot < 0 || ot > u)
             return -1;
+        const char *tail = end + 1 + used + used2;
+        if (!strcmp(tail, " 0")) *map_disabled = 1;
+        else if (*tail) return -1;
     } else if (end[1 + used] != '\0') {
         return -1;
     }
@@ -340,7 +343,7 @@ static int tabfmt_parse_inner(const char *buf, size_t len, struct tabfmt_snapsho
     if (nl >= len) return -1; /* нет даже строки-счётчика */
     long want, upn, other;
     struct dcache_cfg cc;
-    if (parse_header(buf, nl, &want, &upn, &cc, &other) != 0) return -1;
+    if (parse_header(buf, nl, &want, &upn, &cc, &other, &s->map_disabled) != 0) return -1;
 
     s->cache = cc;
 
@@ -429,10 +432,11 @@ static int tabfmt_apply(const char *buf, size_t len, int load) {
         }
     }
     struct tabfmt_snapshot old = { g_dch, g_dch_n, g_dch_cap, g_dup_cfg,
-                                   g_dup_cfg_n, g_dup_cfg_cap, g_dup_other, g_dcache_cfg };
+                                   g_dup_cfg_n, g_dup_cfg_cap, g_dup_other, g_dcache_cfg, g_dmap_disabled };
     g_dch = fresh.dch; g_dch_n = fresh.n; g_dch_cap = fresh.cap;
     g_dup_cfg = fresh.dup; g_dup_cfg_n = fresh.dup_n; g_dup_cfg_cap = fresh.dup_cap;
     g_dup_other = fresh.other; g_dcache_cfg = fresh.cache;
+    g_dmap_disabled = fresh.map_disabled;
     snapshot_free(&old);
     return 0;
 }
@@ -468,7 +472,8 @@ int tabfmt_feed(struct tabfmt_feed *st, const char *data, size_t n) {
     if (nl >= st->len) return 0; /* строка-счётчик ещё не дописана */
     long want, upn, other;
     struct dcache_cfg cc;
-    if (parse_header(st->buf, nl, &want, &upn, &cc, &other) != 0) return -1;
+    int map_disabled;
+    if (parse_header(st->buf, nl, &want, &upn, &cc, &other, &map_disabled) != 0) return -1;
     if (want > LONG_MAX - upn) return -1;
     want += upn;                 /* строки каналов и строки апстримов идут подряд */
 

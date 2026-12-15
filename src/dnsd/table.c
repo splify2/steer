@@ -24,6 +24,7 @@ struct dup_cfg *g_dup_cfg;
 size_t g_dup_cfg_n, g_dup_cfg_cap;
 unsigned g_dup_other;
 struct dcache_cfg g_dcache_cfg;
+int g_dmap_disabled;
 
 /* ---- наборы каналов имени (chm_t, dnsd_int.h) ------------------------------------------------
  *
@@ -344,6 +345,7 @@ int dch_all_v6(chm_t mask) {
  * «46»): HUP таблицу каналов не пересобирает, и правило, у которого появилась или пропала
  * половина IPv6 (выход сменили на несущий IPv6), требует перезапуска. */
 static void dch_signature(FILE *out) {
+    if (g_dmap_disabled) fputs("export_map=0\n", out);
     for (size_t i = 0; i < g_dch_n; i++) {
         fprintf(out, "%s|%d|%s", g_dch[i].set, g_dch[i].block ? 2 : g_dch[i].realip ? 1 : 0,
                 (g_dch[i].fam & DCH_V6) ? "46" : "4");
@@ -773,6 +775,7 @@ void dup_cfg_list_reset(void) {
 }
 
 void dch_build(const struct spec *sp) {
+    g_dmap_disabled = sp->dns.map_disabled;
     for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);     /* только массив: строки взаймы */
     g_dch_n = 0;
     strs_free();

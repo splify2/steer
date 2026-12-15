@@ -3,6 +3,10 @@
 Раздел версии отсюда попадает в текст выпуска на GitHub и в
 [splify2/releases](https://github.com/splify2/releases) (`release.yml`, шаг «Текст выпуска»).
 
+## 2.7.0
+
+- [`steer dns-map`](docs/ctl.md#dns-map) отдаёт локальным мониторам связки доменов с IPv4 и IPv6 из памяти DNSD. В JSON есть канал, выход, оставшийся срок real-IP и настоящий адрес за fake-IP. Доступны фильтры по имени, адресу и каналу, а также постраничное чтение. По умолчанию читать может только root. Параметр `dns.export_map: false` отключает выдачу. [Запрос Nightfall Monitor #45](https://github.com/splify2/steer/issues/45).
+
 ## 2.6.0
 
 ### xsteer 2

@@ -329,6 +329,12 @@ if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1 &&
     check "  и отказ записан в журнал сервера" "1" "$(grep -c 'steer\[warn\] ctl: отказ: uid 65534' "$tmp/serve.err")"
     r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" version)"
     check "uid из --allow-uid — пускается" "0" "$(printf '%s' "$r" | j code)"
+    r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" dns-map)"
+    check "dns-map доступен явно разрешённому uid" "0" "$(printf '%s' "$r" | j code)"
+    if setpriv --reuid 1000 --regid 1000 --clear-groups true 2>/dev/null; then
+        r="$(setpriv --reuid 1000 --regid 1000 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" dns-map)"
+        check "dns-map закрыт для uid 1000 без --allow-uid" "denied" "$(printf '%s' "$r" | j error)"
+    fi
     # Чужой процесс стучится в цикле, и каждое соединение несёт мегабайт: демон не читает его тело
     # (раньше дочитывал до 32 МиБ на отказ), журнал получает несколько строк и счёт, а не строку на
     # каждого, и свой запрос посреди этого отвечается.

@@ -102,6 +102,9 @@ struct rr_snap *reroute_snap(const struct spec *sp);
 void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struct groups *gr);
 void reroute_snap_free(struct rr_snap *s);
 int dlog_print(FILE *out);
+int dmap_print(FILE *out, const char *query);
+int dmap_valid(const char *query);
+int dmap_refuse(void);
 
 int cmd_apply(const char *spec, int dry);
 /* Служебные подкоманды демона для apply-сверки (apply.c, recon.c): план — проверки и отпечатки

@@ -396,6 +396,7 @@ void fakeip_pool_reset(void);
 /* каналы: таблица «канал → набор» (table.c) */
 extern struct dchan *g_dch;     /* куча, растёт по числу доменных каналов */
 extern size_t g_dch_n, g_dch_cap;
+extern int g_dmap_disabled;
 /* Место под ещё один канал (обнулённый). NULL — нет памяти. Указатель на элемент живёт до
  * следующего dch_new: держат индекс. */
 struct dchan *dch_new(void);
@@ -408,8 +409,16 @@ extern struct tcpc *g_tcp_cur;
  * файлу, которому они нужны, нужен и разбор трубы (tabfmt_feed/tabfmt_parse), так что тащить
  * их сюда неполным типом смысла не было бы. */
 
-/* журнал имён (dlog.c) */
-extern int g_dlog_fd;
+/* Сокеты чтения состояния резолвера (dlog.c, dmap.c). */
+struct dnsd_local_sock {
+    int fd;
+    ino_t ino;
+    struct sockaddr_un addr;
+};
+extern struct dnsd_local_sock g_dlog_sock, g_dmap_sock;
+void dnsd_local_listen(struct dnsd_local_sock *s, const char *name, int type);
+void dnsd_local_close(struct dnsd_local_sock *s);
+int dnsd_local_accept(const struct dnsd_local_sock *s);
 
 /* цикл событий (proxy.c) */
 extern int g_epfd;
@@ -548,14 +557,29 @@ void dch_sig_write(void);
 extern unsigned g_rules_gen;    /* proxy.c: поколение правил для поля dns журнала */
 void dlog_note(const char *qname, int hit);
 size_t dlog_count(void);
-void dlog_listen(void);
-void dlog_close(void);
 void dlog_serve(void);
+
+/* dmap.c */
+#define DMAP_PAGE_MAX (16 * 1024)
+#define DMAP_SOCK "dns-map.sock"
+int dmap_render(const char *query, char page[DMAP_PAGE_MAX]);
+int dmap_event(void *tag);
+void dmap_close(void);
 
 /* realip.c — память элементов real-ip со сроком: после новой таблицы (замена набора правил)
  * они возвращаются в наборы с оставшимся сроком, а не ждут следующего ответа DNS. */
-void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl);
-void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl);
+struct realip_ent {
+    char *domain;
+    uint32_t hash;
+    unsigned rules_gen;         /* без netlink прохода reassert после смены правил нет */
+    signed int hit : 31;        /* старший канал для dns-map, обновляется при reassert */
+    unsigned int v6 : 1;
+    uint8_t addr[16];           /* IPv4 — первые 4 байта, порядок сети */
+    time_t expires;             /* CLOCK_MONOTONIC, секунды */
+};
+void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit);
+void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit);
+const struct realip_ent *realip_at(size_t i);
 size_t realip_reassert(void);
 size_t realip_count(void);
 

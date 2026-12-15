@@ -56,7 +56,7 @@ $(BUILD)/steerd: $(CORE_SRC) $(CORE_HDR) VERSION
 
 # Клиенту без steerd рядом делать нечего: зависимость порядка, чтобы `make build/steer` давал
 # рабочую пару.
-$(BUILD)/steer: $(CLIENT_SRC) src/platform/platform.h | $(BUILD)/steerd
+$(BUILD)/steer: $(CLIENT_SRC) src/lib/dmap_query.h src/platform/platform.h | $(BUILD)/steerd
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
 
@@ -73,7 +73,7 @@ ctlcall-parse-asan:
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -O1 -fsanitize=address -fno-omit-frame-pointer -Wl,--wrap=malloc,--wrap=realloc,--wrap=strndup -o $(BUILD)/ctlcall-parse-asan tests/ctlcall-parse-test.c src/lib/ctlcall.c $(PLATFORM_SRC)
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(BUILD)/ctlcall-parse-asan
-$(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctlcall.h src/platform/platform.h
+$(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctlcall.h src/lib/dmap_query.h src/platform/platform.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=connect -o $@ tests/client-connect.c $(CLIENT_SRC)
 
@@ -127,6 +127,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/climatch.sh
 	@sh tests/errcodematch.sh
 	@sh tests/dnsproxy.sh
+	@python3 -B tests/dnsmap.py "$(BUILD)/steer"
 	@sh tests/dnsgroups.sh
 	@sh tests/dnsnft.sh
 	@sh tests/dnsdead.sh
@@ -352,7 +353,7 @@ libs-exports:
 # сам — публичная функция резолвера (ruleset_match), а дотянуться до него иначе значило бы
 # добавить в движок подкоманду ради теста. Резолвер (DNSD_SRC) линкуется отдельными
 # объектами, как и модель (MODEL_SRC) — см. tests/dnsmatch.c.
-$(BUILD)/dnsmatch: tests/dnsmatch.c $(DNSD_SRC) src/lib/sindex.h src/lib/nftnl.h src/lib/ctnl.h \
+$(BUILD)/dnsmatch: tests/dnsmatch.c $(DNSD_SRC) src/lib/dmap_query.h src/lib/utf8text.h src/lib/sindex.h src/lib/nftnl.h src/lib/ctnl.h \
                    src/lib/jsonw.c src/dnsd/dnsd_int.h src/dnsd/tabfmt.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/dnsmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS)
