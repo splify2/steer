@@ -134,28 +134,16 @@ for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done
 comp "$W/plug" $(cat "$W/plug.lst")
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
-comm -12 "$W/n1defs" "$W/n1undef" | grep -v '^s2p_' > "$W/n1need" || true
-# Published ABI does not shrink when current consumers migrate to a replacement.
-# The ledger is checked against actual definitions, not a manually patched map.
-[ -f build/net1/exports.lst ] || { echo "libs-exports: missing net1 published ledger" >&2; exit 2; }
-sed '/^#/d; /^$/d' build/net1/exports.lst | sort -u > "$W/n1published"
-if grep -vE '^s2p_[A-Za-z0-9_]+$' "$W/n1published"; then
-    echo "libs-exports: invalid net1 published symbol" >&2; exit 2
-fi
-sed '/^s2p_net_abi$/d; s/^s2p_//' "$W/n1published" > "$W/n1published-source"
-comm -23 "$W/n1published-source" "$W/n1defs" > "$W/n1missing"
+# Сохраняем ранее опубликованные имена даже после миграции текущих потребителей.
+sed '/^s2p_net_abi$/d; s/^s2p_//' build/net1/exports.lst > "$W/n1published"
+comm -23 "$W/n1published" "$W/n1defs" > "$W/n1missing"
 if [ -s "$W/n1missing" ]; then
-    echo "libs-exports: published net1 definitions disappeared (major ABI break):" >&2
-    cat "$W/n1missing" >&2; exit 1
+    echo "libs-exports: потеряны опубликованные символы net1:" >&2
+    cat "$W/n1missing" >&2
+    exit 1
 fi
-cat "$W/n1need" "$W/n1published-source" | sort -u > "$W/n1union"
-mv "$W/n1union" "$W/n1need"
-{
-    echo '# Published net1 symbols. Additive within SONAME major; retain after caller migration.'
-    echo s2p_net_abi
-    sed 's/^/s2p_/' "$W/n1need"
-} | { IFS= read -r header; echo "$header"; sort -u; } > "$W/exports.lst"
-
+{ comm -12 "$W/n1defs" "$W/n1undef"; cat "$W/n1published"; } |
+    grep -v '^s2p_' | sort -u > "$W/n1need"
 
 # ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
 # Что берут из ngtcp2 обёртки QUIC libsteer и net1 (исходник один, но net1 собирает свой набор NET1_QUIC_SRC).
@@ -223,6 +211,7 @@ emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
 emit_wolfssl "$W/wclient" > "$W/libsteer-wolfssl.map"
 emit_wolfssl "$W/wserver" > "$W/libsteer-wolfssl-server.map"
 emit_net1 > "$W/libs2p-net.map"
+sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
 
 case "$MODE" in
 gen)

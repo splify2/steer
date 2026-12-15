@@ -59,5 +59,11 @@ fi
 if [ "$OWNER" != "0:0" ]; then
 	trap 'chown -R "$OWNER" "$SRC/${BUILD:-build}" 2>/dev/null || true' EXIT
 fi
+# Хостовые glibc-бинарники не запускаются в Alpine: вспомогательные программы
+# строятся тем же Zig отдельно от результатов make test на runner.
+BUILD=${BUILD:-build}
+make -j"${JOBS:-4}" BUILD="$BUILD" CC="zig cc" all "$BUILD/pkhooks" "$BUILD/abihost"
+TEST_BUILD=$(cd "$BUILD" && pwd)
+STEER="$TEST_BUILD/steer" STEERD="$TEST_BUILD/steerd" \
 STEER_WOLFSSL="$WSRC" STEER_NGTCP2="$NSRC" PLUGIN_SDK="$SDK" \
-	CC="zig cc" BUILD="${BUILD:-build}" sh tests/ext-test.sh
+CC="zig cc" BUILD="$BUILD" sh tests/ext-test.sh

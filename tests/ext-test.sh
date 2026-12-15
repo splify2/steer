@@ -48,6 +48,15 @@
 set -e
 
 CC=${CC:-cc}
+
+# Проверки отказов подменяют функции через -Wl,--wrap. zig cc (образ сборщика) такого ключа не
+# знает: там эти стенды собираются без подмен и проверяют остальное.
+WRAP_OK=0
+probe_dir=$(mktemp -d)
+printf 'int f(void);int __real_f(void);int __wrap_f(void){return __real_f();}int f(void){return 0;}int main(void){return f();}\n' > "$probe_dir/w.c"
+if $CC -Wl,--wrap=f -o "$probe_dir/w" "$probe_dir/w.c" >/dev/null 2>&1; then WRAP_OK=1; fi
+rm -rf "$probe_dir"
+[ "$WRAP_OK" = 1 ] || echo "ext-test: $CC не знает -Wl,--wrap, проверки отказов шифрования и потоков пропущены"
 # -I на все каталоги слоёв — из того же манифеста, что у сборки (build/sources.mk).
 . build/sources.sh
 STEER_INC="$(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done)"
@@ -57,7 +66,7 @@ STEER_INC="$STEER_INC $(profile_var THIRD_DEFS)"
 # Разбор спеки спрашивает вид у реестра (src/kinds/kind.c), поэтому стенды, компонующие парсер,
 # берут и виды выхода — из того же манифеста. Без awg.c: ему нужен lib/run.c, а стенды подменяют
 # run_quiet сами, и вида awg им не нужно (реестр оставит на его месте запись отказа).
-KINDS_SRC="$(for f in $(profile_var KINDS_BASE_SRC) $(profile_var KINDS_EXT_SRC); do
+KINDS_SRC="$(for f in $(profile_var KINDS_BASE_SRC); do
     [ "$f" = src/kinds/awg.c ] || printf '%s ' "$f"; done)"
 # Модель — тоже из манифеста, вместе с платформой (src/platform): её спрашивают и разбор, и пути.
 MODEL_SRC="$(profile_var MODEL_SRC)"
@@ -155,7 +164,9 @@ $CC -O2 -w $STEER_INC -o "$BUILD/xsepochmatch" tests/xsepochmatch.c src/proto/xs
 
 # xsloop — рукопожатие целиком.
 echo "ext-test: собираю и прогоняю xsloop..."
-$CC -O2 -w $STEER_INC -o "$BUILD/xsloop" tests/xsloop.c \
+XS_FAULT=
+[ "$WRAP_OK" = 1 ] && XS_FAULT="-DXS_FAULT_TEST -Wl,--wrap=xc_random,--wrap=sc_hash_init"
+$CC -O2 -w $STEER_INC $XS_FAULT -o "$BUILD/xsloop" tests/xsloop.c \
 	src/proto/xsteer/xshake.c src/proto/tls/chello.c src/proto/xsteer/xswire.c src/proto/tls/reality.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c $CRYPTO -lpthread
 "$BUILD/xsloop"
@@ -228,13 +239,32 @@ echo "ext-test: собираю и прогоняю spokematch (ASan: ${ASAN:-н�
 # файла не компоновался — ext-test падал здесь, не дойдя ни до одной проверки. plugkit.c и pkjson.c —
 # {conf} выхода и отказ программы плагина (xsclient.c — программа плагина xsteer, src/plugkit).
 $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
-	tests/spokematch.c \
+	tests/spokematch.c src/proto/xsteer/xsqos.c \
 	src/proto/xsteer/xsconn.c src/proto/xsteer/xswire.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xsroute.c \
-	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
+	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
 	src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/tunnel/tun.c src/proto/obfs/obfs.c \
 	src/lib/jsonw.c src/lib/evline.c src/lib/ctlcall.c src/plugkit/plugkit.c src/plugkit/pkjson.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
 "$BUILD/spokematch"
+
+# xsbench обязан завершаться с ошибкой, если какого-либо результата нет.
+if [ "$WRAP_OK" = 1 ]; then
+echo "ext-test: проверяю запуск потоков и ошибки замера xsbench..."
+$CC -O1 -g $STEER_INC $ASAN -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -Wl,--wrap=pthread_create,--wrap=pthread_setaffinity_np,--wrap=pthread_join,--wrap=xs_rec_build,--wrap=sc_aead_seal \
+    -o "$BUILD/xsbench-check" tests/xsbench.c tests/xsbenchfault.c src/proto/xsteer/xswire.c \
+    src/proto/tls/reality.c src/proto/tls/certverify.c $CRYPTO -lpthread
+for mode in normal early create join packet cipher; do
+    case "$mode" in create|join|packet|cipher) want=2 ;; *) want=0 ;; esac
+    rc=0
+    err=$(XS_BENCH_TEST=$mode "$BUILD/xsbench-check" 1200 0.001 2 2>&1 >/dev/null) || rc=$?
+    if [ "$rc" -ne "$want" ]; then
+        echo "xsbench: $mode, ждали код $want, получили $rc" >&2
+        echo "$err" >&2
+        exit 1
+    fi
+done
+fi
 
 # vlessmatch — ветви отказа vless_connect, под тем же AddressSanitizer.
 #
@@ -248,10 +278,12 @@ $CC -O1 -g -w $STEER_INC $ASAN -o "$BUILD/spokematch" \
 # Выпуск сертификатов для случаев security=tls (R-118) — tests/certgen.c на wolfSSL стендов, он
 # есть всегда, поэтому STEER_HAVE_X509WRITE задаётся безусловно (прежде — пробой mbedtls на
 # MBEDTLS_X509_CRT_WRITE_C, которого в урезанной конфигурации роутера не было).
+SEAL_FAULT=
+[ "$WRAP_OK" = 1 ] && SEAL_FAULT="-DVLESS_SEAL_FAULT -Wl,--wrap=sc_aead_seal"
 echo "ext-test: собираю и прогоняю vlessmatch (ASan: ${ASAN:-нет})..."
-$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -o "$BUILD/vlessmatch" tests/vlessmatch.c \
+$CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE $SEAL_FAULT -o "$BUILD/vlessmatch" tests/vlessmatch.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -265,7 +297,7 @@ $CC -O1 -g -w $STEER_INC -Itests $ASAN -DSTEER_HAVE_X509WRITE -o "$BUILD/vlessma
 echo "ext-test: собираю vencprobe и прогоняю venc.sh (сквозные проверки против Xray-core)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/vencprobe" tests/vencprobe.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -280,7 +312,7 @@ BUILD="$BUILD" sh tests/venc.sh
 echo "ext-test: собираю xudpprobe и прогоняю xudp.sh (UDP по vision против Xray-core и sing-box)..."
 $CC -O1 -g -w $STEER_INC -o "$BUILD/xudpprobe" tests/xudpprobe.c src/proto/vless/vldial.c \
 	src/proto/vless/client.c src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -312,7 +344,7 @@ $CC -O1 -g -w $STEER_INC -Itests -DSTEER_HAVE_X509WRITE -DSTEER_DEFAULT_PLATFORM
 echo "ext-test: собираю и прогоняю hubmatch..."
 $CC -O2 -w $STEER_INC -o "$BUILD/hubmatch" tests/hubmatch.c \
 	src/proto/xsteer/xsconn.c src/proto/xsteer/xswire.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xsroute.c \
-	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
+	src/proto/xsteer/xsconf.c src/proto/xsteer/xslink.c src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xshake.c src/proto/tls/chello.c \
 	src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/h2.c src/tunnel/tun.c src/proto/obfs/obfs.c \
 	src/lib/jsonw.c src/lib/evline.c \
 	$MODEL_SRC $KINDS_SRC $CRYPTO -lpthread
@@ -330,7 +362,7 @@ $CC -O2 -w $STEER_INC -o "$BUILD/devupmatch" tests/devupmatch.c \
 	src/proto/vless/client.c \
 	src/proto/vless/vless_proto.c src/proto/vless/vision.c src/proto/vless/sub.c src/proto/vless/sublink.c \
 	src/proto/transport/transport.c src/proto/transport/trdial.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/h2.c \
@@ -357,7 +389,7 @@ $CC -O1 -g -w $STEER_INC -o "$BUILD/pxprobe" tests/pxprobe.c \
 	src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
 	src/proto/vless/client.c \
 	src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/tls/ech.c \
-	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trdial.c src/proto/tls/roots.c \
+	src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/transport/trdial.c src/proto/tls/roots.c \
 	src/proto/transport/trupgrade.c src/proto/transport/trws.c src/proto/transport/trpath.c \
 	src/proto/transport/trvenc.c \
 	src/tunnel/tun.c src/tunnel/rtx.c src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
@@ -435,6 +467,10 @@ if [ -n "$NSRC" ]; then
 	# shellcheck disable=SC2086
 	$CC $QCF -o "$BUILD/qcbatch" tests/qcbatch.c $QCSRC "$NGLIB" "$WLIB" -lpthread -lm
 	"$BUILD/qcbatch"
+
+	# Настоящие Initial и CONNECTION_CLOSE, но пакеты остаются в памяти.
+	${MAKE:-make} --no-print-directory qc-close-test BUILD="$BUILD" CC="$CC" \
+		NGTCP2_LIBRARY="$NGLIB" WOLFSSL_LIBRARY="$WLIB"
 
 	# qcserver и qcbench — пара замера; сам замер (сетевые пространства имён и netem, нужен root) —
 	# tests/qcbench.sh, здесь его короткая проверка «Brutal держит заданное, CUBIC проседает».

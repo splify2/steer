@@ -11,6 +11,7 @@
  * Переезда связи (take) поэтому нет: стек его не зовёт без пула. */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dialer.h"
@@ -26,7 +27,7 @@ static const char *h2_peer(const void *ctx) {
 static void h2_describe(const void *ctx, char *out, size_t n) {
     const struct hy2_node *nd = ctx;
     snprintf(out, n, "%s (%s:%u hysteria2%s%s%s)", nd->name, nd->host, nd->port,
-             nd->up_bps ? " brutal" : " bbr", nd->obfs == 2 ? " +gecko" : nd->obfs ? " +salamander" : "",
+             nd->up_bps ? " brutal" : nd->reno ? " reno" : " bbr", nd->obfs == 2 ? " +gecko" : nd->obfs ? " +salamander" : "",
              nd->hop_n ? " +hop" : "");
 }
 
@@ -72,6 +73,12 @@ static int h2_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *d, size_t n) {
     (void)ctx; (void)k; (void)udp;
     return hy2c_send(sess, d, n);
+}
+
+/* QUIC segments TCP stream writes; datagrams never use up_max. */
+static size_t h2_up_max(const void *ctx, void *sess) {
+    (void)ctx; (void)sess;
+    return TUNNEL_GATHER_MAX;
 }
 
 static long h2_room(const void *ctx, void *sess) {
@@ -142,6 +149,7 @@ const struct dialer_ops hy2_dialer = {
     .has_data = h2_has_data,
     .flow_open = h2_flow_open,
     .send = h2_send,
+    .up_max = h2_up_max,
     .room = h2_room,
     .dgram_frame = h2_dgram_frame,
     .dgram_max = UDP_DGRAM_ABS,
@@ -163,5 +171,8 @@ int hy2_tunnel_run(const struct tun_out *o, const struct hy2_node *node,
     static struct dialer d;
     d.ops = &hy2_dialer;
     d.ctx = node;
-    return stack_run_ex(o, &d, hy2_flow_extensions(), ready, arg);
+    const char *halfclose = getenv("STEER_TUN_TCP_HALFCLOSE");
+    const struct stack_flow_extensions *extensions =
+        halfclose && !strcmp(halfclose, "1") ? hy2_flow_extensions() : NULL;
+    return stack_run_ex(o, &d, extensions, ready, arg);
 }

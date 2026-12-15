@@ -23,7 +23,8 @@ static void test_close(void *sess) { struct test_session *s=sess; if(s->socket>=
 static int test_open(const void *ctx,void *sess,const struct flow_key *key,int udp) {
     (void)ctx; if(udp)return -1;
     unsigned char expected6[16]; inet_pton(AF_INET6,"2001:db8::81",expected6);
-    if(key->v6 ? memcmp(key->dst6,expected6,16)!=0 : key->dst!=inet_addr("203.0.113.81"))return -1; ((struct test_session*)sess)->port=key->dport; return 0;
+    if(key->v6 ? memcmp(key->dst6,expected6,16)!=0 : key->dst!=inet_addr("203.0.113.81"))return -1;
+    ((struct test_session*)sess)->port=key->dport; return 0;
 }
 static int test_connect(const void *ctx,void *sess,int timeout) {
     (void)ctx;(void)timeout;

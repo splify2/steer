@@ -649,5 +649,15 @@ int main(void) {
         check("и подсказан MTU", 1, strstr(g_err, "возможно, MTU") != NULL);
     }
 
+    {
+        char t[512];
+        snprintf(t, sizeof t, SPOKE_HEAD "[Peer]\nPublicKey=%s\nAllowedIPs=10.1.2.3/\nEndpoint=1.2.3.4:443\n", KEY_A, KEY_B);
+        refuses("пустая длина сети не означает /0", t, XS_ROLE_SPOKE);
+        int n = snprintf(t, sizeof t, SPOKE_HEAD PEER_OK, KEY_A, KEY_B);
+        check("лишний нулевой байт", -1, xs_conf_parse(t, (size_t)n + 1, XS_ROLE_SPOKE, &g_c, &g_s, g_err, sizeof g_err));
+        snprintf(t, sizeof t, SPOKE_HEAD "MTU=x\n" PEER_OK, KEY_A, KEY_B);
+        parse(t, XS_ROLE_SPOKE);
+        check("после отказа нет приватного ключа", 1, !g_s.has_priv && !memcmp(g_s.priv, (uint8_t[32]){0}, 32));
+    }
     return unit_done("xsconfmatch");
 }

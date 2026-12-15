@@ -112,12 +112,14 @@ int tr_ws_parse(struct ws_rx *r, const unsigned char *in, size_t n,
             size_t need = 2 + (l7 == 126 ? 2 : l7 == 127 ? 8 : 0);
             if (r->hdr_n < need) continue;
             uint64_t len = l7;
+            /* RFC 6455, 5.2: у длины только кратчайшая запись. */
             if (l7 == 126) {
                 len = ((uint64_t)r->hdr[2] << 8) | r->hdr[3];
+                if (len < 126) return TR_EWSFRAME;
             } else if (l7 == 127) {
                 len = 0;
                 for (int k = 2; k < 10; k++) len = (len << 8) | r->hdr[k];
-                if (len >> 63) return TR_EWSFRAME;     /* старший бит длины обязан быть 0 */
+                if (len <= 65535 || len >> 63) return TR_EWSFRAME;     /* старший бит длины обязан быть 0 */
             }
             r->hdr_n = 0;
             if (b0 & 0x70) return TR_EWSFRAME;         /* RSV: расширений не согласовывали */
@@ -231,6 +233,7 @@ static int ws_frames(struct transport *t, const unsigned char *d, size_t n) {
 #define WS_QMAX (256 * 1024)
 
 static int q_push(struct h1_state *s, const unsigned char *d, size_t n) {
+    if (n > WS_QMAX - 4) return H2_EWINDOW;
     size_t need = (size_t)s->q_n + 4 + n;
     if (need > WS_QMAX) return H2_EWINDOW;
     if (need > s->q_cap) {
@@ -301,6 +304,7 @@ static int ws_write(struct transport *t, const unsigned char *d, size_t n) {
 static int ws_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
     struct h1_state *s = &t->h1;
     struct ws_rx *r = &s->rx;
+    if (r->read_err) return r->read_err;
     if (r->closed) return TR_ECLOSED;
     size_t on = 0;
     int rc;
@@ -347,7 +351,12 @@ static int ws_read(struct transport *t, unsigned char *d, size_t cap, size_t *go
     if (rc) return rc;
     rc = ws_answer(t);
     *got = on;
-    if (rc) return rc;
+    /* DATA и ping могли приехать одним чтением. Ошибку записи pong отдаём
+     * следующим чтением, иначе вызывающий потеряет уже принятые данные. */
+    if (rc) {
+        r->read_err = rc;
+        return on ? 0 : rc;
+    }
     if (r->closed && !on) return TR_ECLOSED;
     return 0;
 }
@@ -355,7 +364,7 @@ static int ws_read(struct transport *t, unsigned char *d, size_t cap, size_t *go
 /* Остаток после 101 и отложенный конец потока: и то, и другое цикл туннеля обязан забрать
  * чтением, хотя сокет может молчать. */
 static int ws_pending(const struct transport *t) {
-    return t->h1.stash != NULL || t->h1.rx.closed;
+    return t->h1.stash != NULL || t->h1.rx.closed || t->h1.rx.read_err;
 }
 
 /* Закрытие — как connection.Close у Xray: close с кодом 1000 и пустой причиной, затем сокет. Только

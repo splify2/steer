@@ -1782,5 +1782,32 @@ ordspec "$tmp/ord8.yaml" '{ name: insta, to: insta, out: A }' '{ name: youtube, 
 check "порядок: выключенное правило между — не барьер" \
     "A_dom" "$(ord_marks "$("$BIN" apply --dry-run --spec "$tmp/ord8.yaml" $ORD 2>/dev/null)")"
 
+# У доменного списка адреса появятся от резолвера; у ещё не загруженного
+# каталожного .srs адресов нет вовсе. Ни один из них не равнозначен to: all.
+cat > "$tmp/domain-only.yaml" <<EOF
+version: 2
+lan: { devices: [br-lan] }
+lists:
+  web: { domains_file: $tmp/ord-yt.dom }
+  catalog: { srs: $tmp/not-downloaded.srs }
+outputs:
+  vpn: { kind: interface, device: wg1 }
+  wan: { kind: interface, device: wg2 }
+rules:
+  - { to: web, out: vpn }
+  - { to: catalog, out: wan }
+  - { to: all, out: vpn, family: 4, quic: block, torrent: block }
+EOF
+only="$("$BIN" apply --dry-run --spec "$tmp/domain-only.yaml" --state-dir "$tmp/st-only")"
+check "доменный и пустой каталожный наборы: apply" "0" "$?"
+check "доменный канал: скачанное ищется в наборах резолвера IPv4 и IPv6" "2" \
+    "$(chain_of "$only" postrouting_down | grep -Ec 'ip6? saddr @vpn_dom6? counter comment')"
+check "пустой адресный канал: скачанное ищется в его пустом наборе" "1" \
+    "$(chain_of "$only" postrouting_down | grep -c 'ip saddr @wan_ip.* counter comment')"
+check "to: all, family: 4: вниз только IPv4" "1" \
+    "$(chain_of "$only" postrouting_down | grep -c 'oifname "br-lan" meta nfproto ipv4 counter comment')"
+check "to: all, family: 4: QUIC и торренты не перехватывают IPv6" "2" \
+    "$(chain_of "$only" prerouting_mark | grep -Ec 'comment "steer-(quic|torrent):vpn_all')"
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

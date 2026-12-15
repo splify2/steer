@@ -152,6 +152,64 @@ refused() {
     fi
 }
 
+y <<'EOF'
+version: 2
+outputs: { dir: {kind: direct} }
+rules:
+  - {name: hidden, to: all, out: dir, enabled: false, dns: {url: "udp://192.0.2.1"}}
+  - {to: all, out: dir, dns: hidden}
+EOF
+refused "встроенный DNS другого правила нельзя указать по имени" "апстрима «hidden» нет в dns.upstreams" 5
+
+printf 'version: 2\nclients: {phone: {uid: "%050dX"}}\n' 10123 > "$tmp/s.yaml"
+BIN="$ANDROID_BIN" refused "лишний знак за 50-м знаком UID" "не UID приложения" 2
+printf 'version: 2\nclients: {phone: {uid: "%050d4"}}\noutputs: {vpn: {kind: interface, device: wg0}}\nrules: [{for: phone, to: all, out: vpn}]\n' 10123 > "$tmp/s.yaml"
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+if echo "$out" | grep -q 'meta skuid 101234 '; then ok; else bad "длинный UID не обрезается" "$(echo "$out" | head -3)"; fi
+
+# Преобразование не должно терять сужение, ссылки или менять тип имён в JSON.
+y <<'EOF'
+version: 2
+lists: { site: {domains_file: TMP/d.lst, override_port: 8443} }
+outputs:
+  provider-frankfurt-very-long: {kind: interface, device: wg0}
+  inner: {kind: awg, over: provider-frankfurt-very-long}
+rules: [{name: "@rule", to: site, out: inner}]
+EOF
+"$BIN" spec convert --spec "$tmp/s.yaml" > "$tmp/conv.yaml"
+if grep -q 'override_port: 8443' "$tmp/conv.yaml"; then ok; else bad "потерян override_port"; fi
+if grep -q '^  provider-frankfurt-very-long:' "$tmp/conv.yaml"; then ok; else bad "обрезано имя выхода для over"; fi
+if "$BIN" spec convert --spec "$tmp/conv.yaml" > "$tmp/again" 2>"$tmp/why" && cmp -s "$tmp/conv.yaml" "$tmp/again"; then
+    ok
+else bad "имя с @ и over после перевода" "$(cat "$tmp/why")"; fi
+y <<'EOF'
+version: 2
+outputs: {dir: {kind: direct}}
+rules: [{name: "1.", to: all, out: dir}, {name: "+123", to: all, out: dir}]
+EOF
+"$BIN" spec convert --json --spec "$tmp/s.yaml" > "$tmp/num.json"
+if python3 -c 'import json, sys; assert [r["name"] for r in json.load(open(sys.argv[1]))["rules"]] == ["1.", "+123"]' "$tmp/num.json" 2>/dev/null; then
+    ok
+else bad "имена с цифрами в JSON" "$(cat "$tmp/num.json")"; fi
+
+printf '%s\n' '{"schema":1,"outputs":{"d":{"kind":"direct"}},"channels":[{"name":"a","from":["a:b:c:d:e:f"],"out":"d","match":{"any":true,"allow_all":true}}]}' > "$tmp/mac.json"
+if "$BIN" spec convert --spec "$tmp/mac.json" > "$tmp/mac.yaml" &&
+   "$BIN" spec convert --spec "$tmp/mac.yaml" > "$tmp/again" 2>"$tmp/why" &&
+   grep -q '0a:0b:0c:0d:0e:0f' "$tmp/again"; then ok; else bad "короткий MAC v1 стал полным в v2"; fi
+
+y <<'EOF'
+version: 2
+clients: { me: { self: true } }
+lists: { site: {domains_file: TMP/d.lst} }
+outputs: { vpn: {kind: interface, device: wg0} }
+rules: [{name: six, for: me, to: site, family: 6, out: vpn}]
+EOF
+out="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
+tab="$("$ANDROID_BIN" dnsd-table --spec "$tmp/s.yaml" 2>/dev/null)"
+if echo "$out" | grep -q 'meta skuid >= 10000 .*ip6 daddr @vpn_dom_c0w6' &&
+   ! echo "$out" | grep -q 'ip daddr @vpn_dom_c0w '; then ok; else bad "self: family 6 без отката на IPv4"; fi
+if echo "$tab" | grep -q '^vpn_dom_c0w|vpn|0|6|six|'; then ok; else bad "self: семейство DNS совпадает с nft" "$tab"; fi
+
 # Примеры из документов — с видами протоколов из манифестов плагинов (каталог выше). Пути в примерах
 # относительные — от каталога стенда.
 XK="$BIN"
@@ -295,11 +353,11 @@ if [ -x "$XK" ]; then
     # exclude и exclude_name: у туннеля любого протокола — исключение узлов по стране (флаг в имени) и
     # по куску имени. convert печатает их обратно и остаётся неподвижной точкой; отказы — с местом.
     for p in "protocol: vless" "protocol: hysteria2" "protocol: trojan"; do
-        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte] }\n' "$p" > "$tmp/ex1.yaml"
+        printf 'version: 2\noutputs:\n  t: { kind: tunnel, %s, subscription: sub/t, exclude: [RU, NO], exclude_name: ["Мобильный", lte], only_name: Быстрые, nodes: [2, "2", "@LTE", "Нет узла"] }\n' "$p" > "$tmp/ex1.yaml"
         out="$(cd "$tmp" && "$XKA" apply --dry-run --spec ex1.yaml --state-dir "$tmp/state" 2>&1)"
         if [ $? = 0 ]; then ok; else bad "exclude, exclude_name у $p — приняты" "$(echo "$out" | head -n 3)"; fi
         (cd "$tmp" && "$XKA" spec convert --spec ex1.yaml > c1.yaml 2>&1 && "$XKA" spec convert --spec c1.yaml > c2.yaml 2>&1)
-        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
+        if grep -q 'exclude: \[RU, "NO"\], exclude_name: \["Мобильный", lte\], only_name: \["Быстрые"\], nodes: \[2, "2", "@LTE", "Нет узла"\]' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
             bad "convert печатает exclude и exclude_name у $p (неподвижная точка)" "$(grep -n exclude "$tmp/c1.yaml")"; fi
     done
     printf 'version: 2\noutputs:\n  t: { kind: tunnel, protocol: vless, subscription: sub/t, exclude: DE }\n' > "$tmp/ex2.yaml"
@@ -318,6 +376,13 @@ if [ -x "$XK" ]; then
     exref "exclude: [RU, RU] — отказ" "exclude: [RU, RU]" "«RU» уже есть в списке" 3:74
     exref "exclude_name: [a, a] — отказ" "exclude_name: [a, a]" "«a» уже есть в списке" 3:78
     exref "exclude_name: \"\" — отказ" 'exclude_name: [""]' "короче 1 знаков" 3:75
+    for value in true 1.5; do
+        exref "nodes: $value — не номер и не строка" "nodes: [$value]" "нужно: целое число или строка" 3:68
+    done
+    exref "nodes: пустое имя" 'nodes: [""]' "короче 1 знаков" 3:68
+    exref "nodes: повтор имени" 'nodes: [foo, foo]' "«foo» уже есть в списке" 3:73
+    exref "only_name: дубликат" "only_name: [a, a]" "«a» уже есть в списке" 3:75
+    exref "only_name: пустое имя" 'only_name: [""]' "короче 1 знаков" 3:72
     # only — узлы только этих стран: тот же разбор, печать и неподвижная точка; спор с exclude — отказ.
     printf 'version: 2\noutputs:\n  t: { kind: tunnel, protocol: vless, subscription: sub/t, only: [NL, DE], exclude_name: lte }\n' > "$tmp/on1.yaml"
     (cd "$tmp" && "$XKA" spec convert --spec on1.yaml > c1.yaml 2>&1 && "$XKA" spec convert --spec c1.yaml > c2.yaml 2>&1)
@@ -334,6 +399,12 @@ if [ -x "$XK" ]; then
     out="$(cd "$tmp" && "$XKA" apply --dry-run --spec ex4.yaml --state-dir "$tmp/state" 2>&1)"
     if echo "$out" | grep -qF "неизвестный ключ «exclude» в outputs.wg"; then ok; else
         bad "exclude у interface — отказ «неизвестный ключ»" "$out"; fi
+    y <<'EOF'
+version: 2
+outputs:
+  wg: { kind: interface, device: wg0, only_name: LTE }
+EOF
+    refused "only_name у interface" "неизвестный ключ «only_name»"
     # only и exclude у группы (pick: latency, order): страна живого узла члена. convert печатает их
     # обратно неподвижной точкой; у manual и balance, при споре и у не-группы — отказ с местом.
     gy() {   # имя, pick, лишние ключи
@@ -1144,6 +1215,12 @@ if echo "$out" | grep -q 'meta nfproto ipv4 meta mark set .*steer:wg0_allv"' &&
    echo "$out" | grep -q 'meta nfproto ipv6 ip6 daddr != .*reject with icmpx type admin-prohibited comment "steer-v6fam:wg0_allv"'; then ok; else
     bad "to: all, family: 4 — IPv4 в выход, IPv6 отвергнут" "$(echo "$out" | grep 'allv')"; fi
 if ! echo "$out" | grep -q 'hook ingress'; then ok; else bad "отказ IPv6 по политике — без разметки на ingress"; fi
+# На телефоне выход общий: метка соединения сама не различает семейства каналов.
+sed 's/^lists:/clients: { me: { uid: [10123] } }\nlists:/; s/{ name: /{ for: me, name: /' "$tmp/s.yaml" > "$tmp/self-fam.yaml"
+self_down="$("$ANDROID_BIN" apply --dry-run --spec "$tmp/self-fam.yaml" $S 2>/dev/null | sed -n '/chain input_down {/,/^    }/p')"
+if echo "$self_down" | grep -q 'meta nfproto ipv4 counter comment "steer-down:wg0_all' &&
+   echo "$self_down" | grep -q 'ip6 saddr @wg0_ip' && ! echo "$self_down" | grep -q 'ip saddr @wg0_ip'; then ok; else
+    bad "input_down: только разрешённое семейство и у to: all, и у набора" "$self_down"; fi
 # Резолвер: семейства канала — 4 / 4 (запас) / блок (режим 2, семейство 6).
 if echo "$tab" | grep -q '^wg0_domv|wg0|0|4|r4|' && echo "$tab" | grep -q '^off_domw|off|0|4|rf|' &&
    echo "$tab" | grep -q '^off_domk|off|2|6|rb|'; then ok; else bad "таблица резолвера: family, fallback, block" "$tab"; fi
@@ -1182,7 +1259,7 @@ rules:
 EOF
 refused "family: 6 у списка srs — ещё не поддерживается" "ещё не поддерживается"
 
-# ---- dns.mesh_clients (I-273): заворот DNS клиентов mesh-VPN — только по просьбе ----------------
+# ---- SPL-00005: автоматический выбор mesh-устройств в правилах LAN ----
 printf 'a.example\n' > "$tmp/mesh.dom"
 y <<'EOF'
 version: 2
@@ -1196,20 +1273,52 @@ rules:
   - { name: m, to: [m], out: wg0 }
 EOF
 accepted "dns.mesh_clients: true — принимается"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if echo "$out" | grep -q 'iifname { "tailscale\*", "zt\*" } udp dport 53 counter redirect to :5300' &&
-   echo "$out" | grep -q 'iifname { "tailscale\*", "zt\*" } tcp dport 53 counter redirect to :5300'; then ok; else
-    bad "mesh_clients: true — заворот UDP и TCP :53 с tailscale*/zt*" "$(echo "$out" | grep -A8 'chain prerouting_dns')"; fi
+# Один и тот же селектор в обоих семействах и направлениях; один счётчик на группу,
+# даже когда имя уже введено явно. Классификация не зависит от поднятого интерфейса.
+mesh_case() {
+    out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S)" || { bad "mesh dry-run" "$out"; return; }
+    for expr in "iifname $1 ip daddr @wg0_dom " "iifname $1 ip6 daddr @wg0_dom6 " \
+                "oifname $1 ip saddr @wg0_dom " "oifname $1 ip6 saddr @wg0_dom6 " \
+                "iifname $1 udp dport 53 counter redirect" "iifname $1 tcp dport 53 counter redirect"; do
+        if [ "$(printf '%s\n' "$out" | grep -Fc "$expr")" = 1 ]; then ok; else bad "mesh selector: $expr" "$out"; fi
+    done
+}
+mesh='{ "tailscale*", "zt*", "br-lan" }'
+mesh_case "$mesh"
+sed -i '/^version:/a lan: { devices: [br-lan, tailscale0] }' "$tmp/s.yaml"
+mesh_case "$mesh"
+# FIB и tailnet раньше разметки (не уводим принтер/роутер в catch-all).
+case "$out" in *'fib daddr type { local, broadcast, multicast } return'*'100.64.0.0/10'*'ip6 daddr != fdfe:dcba:9876::/96'*'meta mark set'*) ok;; *) bad 'mesh bypass before mark' "$out";; esac
+case "$out" in *'meta mark set mark and 0xf0ffffff or 0x41000000 ct mark set ct mark and 0xb0ffffff or 0x41000000'*) ok;; *) bad 'masked skb/ct mark' "$out";; esac
+case "$out" in *'chain output_mark {'*) bad 'обычный OpenWrt не метит tailscaled' "$out";; *) ok;; esac
+sed 's/^lists:/clients: { me: { self: true } }\nlists:/;s/{ name: m,/{ for: me, name: m,/' "$tmp/s.yaml" > "$tmp/mesh-self.yaml"
+self="$(STEER_ROUTER_SELF=1 "$BIN" apply --dry-run --spec "$tmp/mesh-self.yaml" $S | sed -n '/chain output_mark {/,/^    }/p')"
+case "$self" in *'oifname { "tailscale*", "zt*" } return'*'udp sport 41641 return'*'meta mark and 0x00ff0000 != 0 return'*'meta mark set'*) ok;; *) bad 'mesh: защита выходного пакета и сокета DERP' "$self";; esac
+# Конкретный линк получает ingress для fake-IP; FIB только в запасной цепочке.
+ing="$(STEER_NFT_INGRESS=all "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S | sed -n '/chain ingress_mark {/,/^    }/p')"
+case "$ing" in *'"tailscale0"'*'ip daddr != 198.18.0.0/15 return'*'ip6 daddr != fdfe:dcba:9876::/96 return'*'meta mark set'*) ok;; *) bad 'mesh ingress' "$ing";; esac
 "$BIN" spec convert --spec "$tmp/s.yaml" > "$tmp/c1.yaml" 2>/dev/null
 "$BIN" spec convert --spec "$tmp/c1.yaml" > "$tmp/c2.yaml" 2>/dev/null
 if grep -q 'mesh_clients: true' "$tmp/c1.yaml" && cmp -s "$tmp/c1.yaml" "$tmp/c2.yaml"; then ok; else
     bad "mesh_clients — spec convert печатает поле и неподвижен" "$(grep -n mesh "$tmp/c1.yaml")"; fi
 sed -i 's/mesh_clients: true/mesh_clients: false/' "$tmp/s.yaml"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if ! echo "$out" | grep -q 'tailscale\*" } udp dport 53'; then ok; else bad "mesh_clients: false — завората нет"; fi
+mesh_case '{ "br-lan", "tailscale0" }'
+sed -i '/^lan:/d' "$tmp/s.yaml"
+mesh_case '"br-lan"'
 sed -i '/mesh_clients/d;/^dns:/d' "$tmp/s.yaml"
-out="$(STEER_NFT_INGRESS=0 "$BIN" apply --dry-run --spec "$tmp/s.yaml" $S 2>&1)"
-if ! echo "$out" | grep -q 'tailscale\*" } udp dport 53'; then ok; else bad "без mesh_clients завората нет (умолчание)"; fi
+mesh_case '"br-lan"'
+sed -i '/^version:/a dns: { mesh_clients: true }' "$tmp/s.yaml"
+sed -i 's/device: wg0/device: ztnew/' "$tmp/s.yaml"
+refused "mesh как выход — петля" "закольцуется"
+# 4 бита вне TS: 14 разных значений, не ноль и не ingress_seen.
+{ echo 'version: 2'; echo 'dns: { mesh_clients: true }'; echo 'outputs:'
+  for n in $(seq 1 14); do echo "  o$n: { kind: block }"; done; } > "$tmp/s.yaml"
+plan="$("$BIN" apply-plan --spec "$tmp/s.yaml" $S)"
+if [ "$(printf '%s\n' "$plan" | awk '$1 == "out" && $3 ~ /^[1-9a-e]000000$/ {print $3}' | sort -u | wc -l)" -eq 14 ]; then ok; else bad 'mesh: 14 разных меток вне TS' "$plan"; fi
+echo '  o15: { kind: block }' >> "$tmp/s.yaml"
+refused 'mesh: выход 15 — понятный отказ' '14 меток'
+sed -i 's/mesh_clients: true/mesh_clients: false/' "$tmp/s.yaml"
+accepted 'mesh выключен: ограничения в 14 выходов нет'
 y <<'EOF'
 version: 2
 dns:

@@ -113,11 +113,34 @@ done
 H
 chmod +x "$tmp/helper"
 
-LPORT=15311 UPORT=15375
 cat > "$tmp/upstream.py" <<'PY'
-import socket, sys
+import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", int(sys.argv[1])))
+s.bind(("127.0.0.1", 0))
+# Без netns параллельные прогоны делят петлю хоста. Апстрим уже держит
+# свой порт, для каждого dnsd ищем отдельный, свободный и по TCP, и по UDP.
+ports = []
+reserved = []
+for _ in range(64):
+    tcp = socket.socket()
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tcp.bind(("", 0))
+    port = tcp.getsockname()[1]
+    try:
+        udp.bind(("", port))
+    except OSError:
+        tcp.close()
+        udp.close()
+        continue
+    reserved.extend((tcp, udp))
+    ports.append(port)
+    if len(ports) == 4:
+        break
+if len(ports) != 4:
+    raise SystemExit("supdmatch: не удалось выбрать порты dnsd")
+for sock in reserved:
+    sock.close()
+print(s.getsockname()[1], *ports, flush=True)
 while True:
     data, addr = s.recvfrom(2048)
     qend = 12
@@ -143,7 +166,9 @@ try:
 except socket.timeout:
     print('timeout')
 PY
-python3 "$tmp/upstream.py" "$UPORT" & UP=$!
+python3 "$tmp/upstream.py" > "$tmp/ports" & UP=$!
+wait_for '[ -s "$tmp/ports" ]' 5 || { echo "supdmatch: апстрим не запустился"; exit 2; }
+read -r UPORT LPORT LPORT5 LPORT6 LPORT6O < "$tmp/ports" || exit 2
 
 printf 'swap.test\n' > "$tmp/swap.lst"
 # spec [chan] — выходы с obfs: a идёт через t (via), b сам по себе; порядок в спеке — a, t, b.
@@ -346,7 +371,6 @@ D=""
 # резолвер выходит сам через --orphan-timeout; демон, которому резолвер не нужен (спеки нет),
 # гасит оставшийся сразу. Спека без помощников: после kill -9 они остались бы сиротами.
 mkdir -p "$tmp/st5"
-LPORT5=15312
 printf 'swap.test\n' > "$tmp/l5a.lst"
 printf 'swap.test\nnew.test\n' > "$tmp/l5b.lst"
 spec5() {
@@ -354,7 +378,7 @@ spec5() {
 '"channels":[{"name":"c","match":{"domains_files":["%s"]},"out":"t"}]}\n' "$1" > "$tmp/spec5.json"
 }
 d5() {   # d5 ЖУРНАЛ [СПЕКА] — демон стенда в фоне, pid — в $!
-    "$BIN" daemon --supervise $self_uid --socket "$tmp/s5.sock" --spec "${2:-$tmp/spec5.json}" \
+    "${D5_BIN:-$BIN}" daemon --supervise $self_uid --socket "$tmp/s5.sock" --spec "${2:-$tmp/spec5.json}" \
         --state-dir "$tmp/st5" \
         --dnsd-flag --listen-port --dnsd-flag "$LPORT5" --dnsd-flag --upstream-port --dnsd-flag "$UPORT" \
         --dnsd-flag --orphan-timeout --dnsd-flag 4 2>"$tmp/$1" &
@@ -417,6 +441,38 @@ wait_for '[ "$(gone "$DN5")" = gone ]' 2
 check "  SIGTERM новому демону гасит и забранный резолвер" "gone no" \
     "$(gone "$DN5") $([ -S "$tmp/st5/dnsd-ctl.sock" ] && echo yes || echo no)"
 
+# Как у post-upgrade: прежний inode продолжает отвечать после TERM с маркером;
+# следующая сборка готовит свою таблицу, обслуживает DNS и больше от старой не зависит.
+mkdir -p "$tmp/pkg"
+cp "$(dirname "$BIN")/steerd" "$tmp/pkg/steerd"
+d5 oldpkg.err; D=$!
+wait_for '[ -n "$(dn5 oldpkg.err запущен)" ] && [ -S "$tmp/st5/dnsd-ctl.sock" ]' 5
+DN5="$(dn5 oldpkg.err запущен)"
+# Один и тот же state-dir не даёт права останавливать обслуживающий процесс другого демона.
+printf '0\n' > "$tmp/pkg/empty.table"
+timeout 5 "$tmp/pkg/steerd" dnsd --table-fd 3 --retire-orphan "${DN5:-0}" --state-dir "$tmp/st5" \
+    --listen-port "$LPORT5" 3<"$tmp/pkg/empty.table" 2>"$tmp/pkg/busy.err"
+check "замена при живом хозяине: отказ, прежний dnsd продолжает отвечать" "1 0" \
+    "$? $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+: > "$tmp/st5/restart"
+kill -TERM "$D"; wait "$D"; D=""
+check "restart пакета: старый dnsd отвечает до запуска нового демона" "0" "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+D5_BIN="$tmp/pkg/steerd"; d5 newpkg.err; D=$!; unset D5_BIN
+wait_for '[ -n "$(dn5 newpkg.err запущен)" ] && grep -q "dnsd table result seq=1 accepted" "$tmp/newpkg.err"' 8
+check "замена inode: старый не забран, новый принял таблицу и отвечает" "1 0" \
+    "$(grep -c "pid $DN5) — другой сборки" "$tmp/newpkg.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+# Снова restart без смены inode; смерть уже подхваченного процесса приходит по EOF, не SIGCHLD.
+: > "$tmp/st5/restart"
+kill -TERM "$D"; wait "$D"; D=""
+D5_BIN="$tmp/pkg/steerd"; d5 adopted.err; D=$!; unset D5_BIN
+wait_for '[ -n "$(dn5 adopted.err подхвачен)" ]' 5
+DN5="$(dn5 adopted.err подхвачен)"
+if [ -n "$DN5" ]; then kill -KILL "$DN5"; fi
+wait_for '[ -n "$(dn5 adopted.err запущен)" ] && [ "$(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)" = 0 ]' 10
+check "потеря подхваченного dnsd: причина без выдуманного кода, запущена замена" "1 0" \
+    "$(grep -c 'соединение с подхваченным процессом закрыто — перезапуск' "$tmp/adopted.err") $(python3 "$tmp/qaaaa.py" "$LPORT5" new.test)"
+kill -TERM "$D"; wait "$D"; D="" DN5=""
+
 d5 d5c.err; D=$!
 wait_for '[ -n "$(dn5 d5c.err запущен)" ]' 5
 DN5="$(dn5 d5c.err запущен)"
@@ -474,8 +530,8 @@ pid6() { grep "^obfs $1 " "$tmp/log6" | tail -1 | cut -d' ' -f3; }
 runs6() { grep -c "^obfs $1 " "$tmp/log6" 2>/dev/null; }
 spec6 "$tmp/spec6.json" v 5106
 spec6 "$tmp/spec6o.json" w 5107
-d6 d6o.err "$tmp/spec6o.json" "$tmp/st6o" 15314; DO6=$!
-d6 d6a.err "$tmp/spec6.json" "$tmp/st6" 15313; D=$!
+d6 d6o.err "$tmp/spec6o.json" "$tmp/st6o" "$LPORT6O"; DO6=$!
+d6 d6a.err "$tmp/spec6.json" "$tmp/st6" "$LPORT6"; D=$!
 wait_for '[ "$(runs6 v)" = 1 ] && [ "$(runs6 w)" = 1 ]' 5
 PV="$(pid6 v)" PW="$(pid6 w)"
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
@@ -484,7 +540,7 @@ check "kill -9 демона: помощник вышел сам за секун�
     "$(gone "$PV") $(grep -c "^stop v $PV\$" "$tmp/log6")"
 check "  помощник соседнего живого демона жив" "alive" "$(gone "$PW")"
 touch "$tmp/deaf6.v"
-d6 d6b.err "$tmp/spec6.json" "$tmp/st6" 15313; D=$!
+d6 d6b.err "$tmp/spec6.json" "$tmp/st6" "$LPORT6"; D=$!
 wait_for '[ "$(runs6 v)" = 2 ]' 5
 check "  новый демон поднял своего без отказа «занято»" "2 0" "$(runs6 v) $(grep -c '^busy' "$tmp/log6")"
 PV="$(pid6 v)"
@@ -493,7 +549,7 @@ rm -f "$tmp/deaf6.v"
 kill -KILL "$D"; wait "$D" 2>/dev/null; D=""
 sleep 1.5
 check "глухой к SIGTERM помощник пережил kill -9 демона" "alive" "$(gone "$PV")"
-d6 d6c.err "$tmp/spec6.json" "$tmp/st6" 15313; D=$!
+d6 d6c.err "$tmp/spec6.json" "$tmp/st6" "$LPORT6"; D=$!
 wait_for '[ "$(runs6 v)" = 3 ]' 8
 check "  новый демон погасил его до запуска своего: SIGTERM, по сроку SIGKILL" "gone 1 1" \
     "$(gone "$PV") $(grep -c "помощник прежнего демона (pid $PV, .*) остался без него — гашу" \

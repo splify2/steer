@@ -149,8 +149,10 @@ ping_tunnel $NONE; check "туннель без шифрования отвеч�
 # Модуль раскладки 2.0 зовётся steer-vless, помощник плагина 2.1 по манифесту — своим именем (vless).
 kids() { { pgrep -P "$D" -x "$1"; pgrep -P "$D" -x "${1#steer-}"; } | sort -n | tr '\n' ' ' | sed 's/ $//'; }
 mods="$(kids steer-vless)"
-check "демон поднял два модуля vless" "2" "$(printf '%s\n' $mods | wc -l)"
-set -- $mods; M1="$1"; M2="${2:-0}"
+set -- $mods
+check "демон поднял два модуля vless" "2" "$#"
+[ "$#" -eq 2 ] || exit 1
+M1="$1"; M2="$2"
 dnsd="$(pgrep -P "$D" -x steerd | head -n 1)"
 fds() { ls "/proc/$1/fd" 2>/dev/null | wc -l; }
 # SIGPIPE — сигнал 13, бит 12 маски SigIgn (0x1000).

@@ -8,6 +8,7 @@
 
 #include "spec.h"
 #include "fostate.h"
+#include "exitview.h"
 
 /* Порядок обхода прохода: цель `over` и члены именованной группы — раньше того, кто от них
  * зависит; внутри круга — порядок спеки. Для спеки без таких групп это ровно прежний порядок по
@@ -33,19 +34,9 @@ int fog_manual_pick(const struct spec *sp, struct fo_store *st, const struct out
 int fog_pick_known(const struct spec *sp, struct fo_store *st, const struct output *g,
                    const unsigned char *alive, int cur);
 
-/* СТРАНА ЧЛЕНА ГРУППЫ: фактическая (geo_cc) или, пока проверки выхода не было, заявленная именем узла
- * (node_cc) из файла состояния туннеля-члена, то есть страна ЖИВОГО узла — она меняется вместе с
- * узлом. 1 — известна, cc — две буквы; 0 — члена нет среди туннелей, его процесс не жив или у узла
- * страны нет. */
-int fog_member_cc(const struct output *m, char cc[3]);
 /* Берёт ли страна члена `only` и `exclude` группы go: без этих ключей — всегда; член без известной
  * страны не берётся при `only` и берётся при одном `exclude`. */
-int fog_cc_allowed(const struct output *go, const struct output *m);
-
-/* balance: привести карты всех групп pick: balance в ядре к живым членам по состоянию подхвата
- * (group_cfg.alive, outputs_adopt_active_st). Зовёт apply после загрузки набора правил: тот
- * ставит карту «все члены живы». */
-void fog_balance_adopt(const struct spec *sp);
+int fog_cc_allowed(const struct output *go, const struct exit_view *v);
 
 /* Сколько секунд без трафика через группу замер urltest не делается: idle_timeout спеки, а без
  * него — умолчание платформы (телефон — 1800, роутер — 0, то есть мерить всегда). */
@@ -60,11 +51,12 @@ int fog_idle(const struct spec *sp, const struct output *g, int limit, fo_traffi
 int fog_idle_now(const char *group);
 
 /* Группа с картой (group_carded): привести карту в ядре к живым членам alive (balance; байт на члена:
- * 1 — жив) или к текущему члену cur (закрепляющие order/latency; -1 — никого, карта пуста). По факту в
- * ядре, а не по памяти: apply ставит карту со всеми членами (у order/latency — на первого), и сверка
- * обязана это заметить. 1 — карта переписана; 0 — уже такая; -1 — карты нет или ядро отказало
- * (сказано в журнале один раз). */
-int fog_balance_sync(const struct spec *sp, const struct output *g, const unsigned char *alive, int cur);
+ * 1 — жив) или к текущему члену cur (order/latency/manual; -1 — никого, карта пуста). По факту в
+ * ядре, а не по памяти. 1 — карта переписана; 0 — уже такая или не сгенерирована; -1 — ядро отказало
+ * (сказано в журнале). При записи однослотовой карты old_member, если запрошен, — индекс
+ * прежнего адресата слота (-1 — слот пуст или его адресата в группе больше нет). */
+int fog_balance_sync(const struct spec *sp, const struct output *g, const unsigned char *alive, int cur,
+                     int *old_member);
 
 /* Запись `groups` прохода: по группе — выбранный член (или «-») и живые члены. Пишется только
  * при изменении текста (тот же довод про флеш, что у active_save). cur[i] — номер члена группы
@@ -78,8 +70,8 @@ int fog_groups_cur(struct fo_store *st, const struct spec *sp, const struct outp
 int fog_groups_alive(struct fo_store *st, const struct spec *sp, const struct output *g,
                      unsigned char *alive);
 
-/* Состояние групп для status (cur, alive, sel, lat_ms у struct group_cfg) — из записей `groups`,
- * `select` и `latency` хранилища st. */
+/* Выбор и живые члены из записей groups и select. Замеры для status добавляет
+ * outputs_adopt_active_st, когда известны устройства членов. */
 void fog_adopt(struct spec *sp, struct fo_store *st);
 
 /* Группа latency: замер дал ответ хотя бы у одного живого члена (none = 0) или не дал ни у одного

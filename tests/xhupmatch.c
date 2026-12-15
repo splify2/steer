@@ -16,6 +16,32 @@
  * нужны и подменены заглушками; заглушек заголовков не нужно вовсе: tls13.h включает только
  * src/lib/scrypto.h, а в нём нет типов криптобиблиотеки. Сетей и прав не нужно, поэтому стенд
  * живёт в `make test`. */
+#define _GNU_SOURCE
+#include <sys/random.h>
+#include <errno.h>
+#include <string.h>
+#include "transport.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include "platform.h"
+
+/* --wire: вместо сети захватываем plaintext HTTP/2 в заглушке TLS. Только в
+ * этом режиме фиксируем энтропию, чтобы тест сверял полные, а не случайные URL. */
+static int wire, random_error;
+static int test_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout) {
+    if (!wire) return tr_link_open(l, n, alpn, timeout);
+    l->fd = -1;
+    return 0;
+}
+static ssize_t test_random(void *p, size_t n, unsigned flags) {
+    if (n == 16 && random_error) { errno = random_error; random_error = 0; return -1; }
+    if (!wire) return getrandom(p, n, flags);
+    static unsigned pick;
+    memset(p, n == 1 ? 64 * (pick++ % 4) : 0, n);
+    return (ssize_t)n;
+}
+#define getrandom test_random
+#define tr_link_open test_link_open
 #include "../src/proto/transport/trxhttp.c"
 
 #include <fcntl.h>
@@ -48,7 +74,7 @@ size_t tls13_buffered(const struct tls13 *t) { (void)t; return 0; }
 size_t tls13_take_pending(struct tls13 *t, unsigned char *out, size_t cap)
     { (void)t; (void)out; (void)cap; return 0; }
 int tls13_write(struct tls13 *t, const unsigned char *d, size_t n)
-    { (void)t; (void)d; (void)n; return -1; }
+    { (void)t; return wire && fwrite(d, 1, n, stdout) == n ? 0 : -1; }
 int tls13_flush(struct tls13 *t) { return outq_flush(t->fd, &t->oq); }
 int tls13_shutdown_write(struct tls13 *t) { (void)t; return 2; }
 int tls13_read(struct tls13 *t, unsigned char *o, size_t cap, size_t *got)
@@ -86,11 +112,12 @@ static void conn_init(struct transport *c, enum xhttp_mode xh, int fd) {
     memset(c, 0, sizeof(*c));
     c->link.fd = -1;
     c->fr = &tr_xhttp;
-    c->xh.mode = xh;
+    c->xh.req.mode = xh;
+    c->xh.zombie_fd = -1;
     c->xh.up.link.fd = fd;
     c->xh.up.link.plain = 1;
-    snprintf(c->xh.authority, sizeof(c->xh.authority), "stand.example");
-    snprintf(c->xh.up_path, sizeof(c->xh.up_path), "/xh/0f1e2d3c");
+    snprintf(c->xh.req.authority, sizeof(c->xh.req.authority), "stand.example");
+    snprintf(c->xh.req.up_path, sizeof(c->xh.req.up_path), "/xh/0f1e2d3c");
 }
 
 static int new_pair(int *cli) {
@@ -129,7 +156,7 @@ static void t_stream_up(unsigned char hpack, int want_refused, const char *what)
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);                        /* как up_open: POST открыт сразу */
+    int ro = up_request(&c, -1, NULL, 0);                        /* как up_open: POST открыт сразу */
     srv_drain();
     srv_headers(1, hpack, 0);
     int rc = transport_write(&c, piece, sizeof(piece));
@@ -148,16 +175,17 @@ static void t_post_max(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_max = 4;
+    c.xh.req.post_max = 4;
+    check(!transport_write(&c, piece, 0) && !c.xh.req.seq, "пустая запись не открывает POST");
     unsigned char d[10];
     memset(d, 'p', sizeof(d));
     int rc = transport_write(&c, d, sizeof(d));
     srv_drain();
-    check(rc == 0 && c.xh.seq == 3, "packet-up: запись в 10 байт при пределе 4 — три куска (4+4+2)");
-    c.xh.post_max = 0;
+    check(rc == 0 && c.xh.req.seq == 3, "packet-up: запись в 10 байт при пределе 4 — три куска (4+4+2)");
+    c.xh.req.post_max = 0;
     rc = transport_write(&c, d, sizeof(d));
     srv_drain();
-    check(rc == 0 && c.xh.seq == 4, "packet-up: без предела запись остаётся одним куском");
+    check(rc == 0 && c.xh.req.seq == 4, "packet-up: без предела запись остаётся одним куском");
     close(fd);
 }
 
@@ -199,8 +227,8 @@ static void t_post_range(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 1000;
-    c.xh.post_max = 3000;
+    c.xh.req.post_min = 1000;
+    c.xh.req.post_max = 3000;
     int rc = transport_write(&c, d, sizeof(d));
     int cnt = srv_posts(sz, 256);
     unsigned sum = 0, big = 0, small_mid = 0, distinct = 0;
@@ -222,8 +250,8 @@ static void t_post_range(void) {
      * два, но никак не пятнадцать по 2 КБ (прежний потолок сборки). */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 20000;
-    c.xh.post_max = 40000;
+    c.xh.req.post_min = 20000;
+    c.xh.req.post_max = 40000;
     rc = transport_write(&c, d, sizeof(d));
     cnt = srv_posts(sz, 256);
     check(rc == 0 && cnt >= 1 && cnt <= 2, "packet-up: запись в 30000 при 20000-40000 — один-два POST");
@@ -233,8 +261,8 @@ static void t_post_range(void) {
      * мест, чем осталось (сверх PACKET_INFLIGHT), отказывается целиком — H2_EWINDOW и ни байта. */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
-    c.xh.post_min = 1000;
-    c.xh.post_max = 1000;
+    c.xh.req.post_min = 1000;
+    c.xh.req.post_max = 1000;
     rc = transport_write(&c, d, 100);                 /* один POST остался без ответа */
     srv_posts(sz, 256);
     int rc2 = transport_write(&c, d, 20 * 1000);      /* 20 POST: больше свободных мест */
@@ -292,7 +320,7 @@ static void t_room_drains_up_link(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     struct transport c;
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);
+    int ro = up_request(&c, -1, NULL, 0);
     srv_drain();
     srv_window_update(0);
     srv_window_update(1);
@@ -309,7 +337,7 @@ static void t_room_drains_up_link(void) {
     /* Окно потока у настоящего сервера — мегабайт (SETTINGS); без кадра SETTINGS стенд держит прежние
      * 65535, и они, а не места под куски, оказались бы потолком. */
     c.xh.up.h2.peer_init_win = 1 << 20;
-    c.xh.post_max = 8192;                                   /* место = свободные места × наименьший POST */
+    c.xh.req.post_max = 8192;                                   /* место = свободные места × наименьший POST */
     srv_window_update(0);
     room = transport_room(&c);
     check(rc == 0 && before < 10000 && room == (PACKET_INFLIGHT - 1) * 8192L,
@@ -366,6 +394,39 @@ static void t_packet_up_window_over_seq(void) {
 /* Вторая связь под наблюдение цикла: ответ на кусок не будит цикл по событию основного сокета, а клиент,
  * которому отказано в окне, молчит до своего таймера — выгрузка packet-up шла «окно, пауза» (5-7 Мбит/с
  * при 150 у stream-up). Транспорт называет дескриптор связи выгрузки (aux_fd) и сам сливает её (aux_drain). */
+static void t_aux_errors(void) {
+    int fd;
+    struct transport c;
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен первый кусок");
+    srv_drain();
+    srv_headers(1, 0x8c, 1);
+    check(transport_room(&c) > 0 && transport_write(&c, piece, sizeof piece) == H2_ESTATUS &&
+          c.xh.req.seq == 1, "packet-up: отказ при расчёте места не пропал");
+    close(fd);
+    if (new_pair(&fd)) { check(0, "сокетная пара"); return; }
+    conn_init(&c, XH_STREAM_UP, fd);
+    check(!up_request(&c, -1, NULL, 0), "открыта выгрузка");
+    srv_drain();
+    c.xh.up.h2.send_win_conn = 0;
+    srv_headers(1, 0x8c, 1);
+    check(transport_write(&c, piece, sizeof piece) == H2_ESTATUS,
+          "stream-up: закрытое окно не скрывает отказ сервера");
+    close(fd);
+
+    int saved = dup(0);
+    if (new_pair(&fd) || dup2(fd, 0) != 0) { check(0, "дескриптор 0"); return; }
+    if (fd != 0) close(fd);
+    conn_init(&c, XH_PACKET_UP, 0);
+    xhttp_live(&c);
+    check(!transport_write(&c, piece, sizeof piece) && transport_aux_fd(&c) == 0 &&
+          c.xh.up.link.live, "слежка за выгрузкой на дескрипторе 0");
+    xhttp_close(&c);
+    check(fcntl(0, F_GETFD) < 0 && errno == EBADF, "дескриптор 0 выгрузки закрыт");
+    if (saved >= 0) { check(dup2(saved, 0) == 0, "восстановлен stdin"); close(saved); }
+}
+
 static void t_aux(void) {
     int fd;
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
@@ -411,7 +472,7 @@ static void t_aux(void) {
     /* stream-up наблюдается так же, stream-one второй связи не имеет. */
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_STREAM_UP, fd);
-    int ro = up_request(&c, -1);
+    int ro = up_request(&c, -1, NULL, 0);
     srv_drain();
     check(ro == 0 && transport_aux_fd(&c) == fd, "stream-up: связь выгрузки названа для слежки");
     close(g_srv); g_srv = -1;
@@ -452,7 +513,7 @@ static void t_packet_up_goaway(void) {
     struct transport c;
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    check(node_keep(&c.xh, &n) == 0, "I-468: копия узла для переоткрытия снята");
+    check(node_keep(&c.xh.req, &n, NULL) == 0, "I-468: копия узла для переоткрытия снята");
     n.host = "стёрто";                                  /* узел вызывающего пережить открытие не обязан */
 
     int rc0 = transport_write(&c, piece, sizeof(piece));     /* кусок 0, поток 1 */
@@ -477,12 +538,12 @@ static void t_packet_up_goaway(void) {
     for (int i = 0; i < nfill; i++) close(fill[i]);
     check(transport_aux_fd(&c) == c.xh.up.link.fd, "aux_fd называет новую связь");
     transport_aux_fd(&c);                                    /* второй обход цикла: прежняя связь закрыта */
-    check(c.xh.zombie_fd == 0, "прежняя связь закрыта не позже второго обхода цикла");
+    check(fcntl(oldfd, F_GETFD) < 0 && errno == EBADF, "прежняя связь закрыта не позже второго обхода цикла");
     transport_aux_fd(&c);                                    /* второй обход цикла: старая связь закрыта */
     struct pollfd pf = { .fd = lf, .events = POLLIN };
     int accepted = poll(&pf, 1, 1000) > 0;
     int nfd = accepted ? accept(lf, NULL, NULL) : -1;
-    check(rc0 == 0 && rc1 == 0 && c.xh.seq == 2 && accepted,
+    check(rc0 == 0 && rc1 == 0 && c.xh.req.seq == 2 && accepted,
           "I-468: GOAWAY на связи выгрузки — кусок уходит по переоткрытой связи, а не H2_ERESET");
     check(c.xh.up.link.fd > 0 && !c.xh.up.h2.goaway && nfd >= 0,
           "I-468: новую связь принял слушатель, состояние HTTP/2 у неё свежее");
@@ -493,13 +554,24 @@ static void t_packet_up_goaway(void) {
     if (new_pair(&fd) != 0) { check(0, "сокетная пара"); return; }
     conn_init(&c, XH_PACKET_UP, fd);
     c.xh.open_timeout = 3;
-    node_keep(&c.xh, &n);
+    node_keep(&c.xh.req, &n, NULL);
     n.host = "127.0.0.1";
     transport_write(&c, piece, sizeof(piece));
     srv_drain();
     srv_goaway(1);                                           /* ответа на кусок 0 ещё нет */
     int rcw = transport_write(&c, piece, sizeof(piece));
     check(rcw == H2_EWINDOW, "I-468: GOAWAY при неотвеченном куске — ждём ответа, связь не рвётся");
+    xhttp_close(&c);
+
+    if (new_pair(&fd)) { check(0, "сокетная пара"); close(lf); return; }
+    conn_init(&c, XH_PACKET_UP, fd);
+    check(!transport_write(&c, piece, sizeof piece), "отправлен последний кусок");
+    srv_drain();
+    srv_headers(1, 0x88, 1);
+    check(!transport_aux_drain(&c), "ответ на последний кусок прочитан");
+    srv_goaway(1);
+    check(!transport_aux_drain(&c) && c.xh.up.h2.goaway && !unread(fd),
+          "GOAWAY отдельным чтением после последнего ответа");
     xhttp_close(&c);
     close(lf);
 }
@@ -517,6 +589,30 @@ static void t_live_before_first_request(void) {
     close(fd);
 }
 
+static void t_session(void) {
+    struct transport t = {0};
+    struct tr_node n = {.host="127.0.0.1", .sni="", .mode="packet-up", .path="/"};
+    t.link.fd = -1;
+    t.link.plain = 1;
+    random_error = EIO;
+    check(xhttp_open(&t, &n, 1) == H2_EIO && !t.xh.req.node_mem && !t.h2.sid,
+          "packet-up: отказ источника случайности до первого запроса");
+    xhttp_close(&t);
+    char id[40] = {0};
+    random_error = EINTR;
+    session_id(id, sizeof id);
+    check(strlen(id) == 36 && id[14] == '4', "UUID после прерывания чтения случайных байтов");
+}
+
+static void t_direct_node(void) {
+    struct xh_request_state x = {0};
+    struct tr_node n = {.host="::1", .type="xhttp", .security="none", .mode="stream-one"};
+    char id[40] = "";
+    int rc = xh_prepare(&x, &n, XH_STREAM_ONE, id);
+    check(!rc && x.node.sni && !*x.node.sni && !strcmp(x.authority, "[::1]"), "XHTTP без SNI берёт адрес прямого узла");
+    free(x.node_mem);
+}
+
 static void t_authority_bounds(void) {
     struct transport t;memset(&t,0,sizeof(t));
     char authority[140];memset(authority,'a',sizeof(authority)-1);authority[sizeof(authority)-1]=0;
@@ -525,8 +621,138 @@ static void t_authority_bounds(void) {
     n.http_host=NULL;n.host=authority;authority[0]=':';
     check(xhttp_open(&t,&n,1)==H2_ETOOBIG,"xhttp: oversized bracketed authority rejected before IO");
 }
-int main(void) {
+static int capture(int issue_profile) {
+    char yaml[4096] = {0};
+    struct vless_node node;
+    struct tr_node n = {0};
+    struct transport t = {0};
+    wire = 1;
+    if (!fread(yaml, 1, sizeof yaml - 1, stdin) || vless_parse_sub(yaml, &node, 1, NULL) != 1) return 1;
+    sl_tr_node(&node, &n);
+    const unsigned char body[] = {0x00, 0xfb, 0xff};
+    int rc = xhttp_open(&t, &n, 1);
+    if (!rc && issue_profile && (t.xh.req.post_min != 131072 || t.xh.req.post_max != 262144)) rc = -1;
+    if (!rc) rc = xhttp_write(&t, body, sizeof body);
+    if (!rc) rc = xhttp_write(&t, body, 1);
+    xhttp_close(&t);
+    return rc != 0;
+}
+
+/* Синхронные команды стенда. События сети, таймеры и владение сокетами
+ * проходят обычный путь транспорта. Все физические адреса — петля. */
+/* Если обе связи уже открыты, для нового сеанса не нужен ещё
+ * один буфер TLS. Имитируем нехватку крупных блоков в куче. */
+static atomic_int small_only;
+void *__real_calloc(size_t count, size_t bytes);
+void *__wrap_calloc(size_t count, size_t bytes) {
+    if (atomic_load(&small_only) && count && bytes > (sizeof(struct tr_link) - 1) / count) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_calloc(count, bytes);
+}
+
+static int mux_lab(int port) {
+    char config[8192], line[128];
+    struct vless_node node;
+    struct tr_node n, down;
+    struct xh_config cfg;
+    if (!fgets(config, sizeof config, stdin) || vless_parse_sub(config, &node, 1, NULL) != 1) return 2;
+    sl_tr_node(&node, &n);
+    n.host = "127.0.0.1";
+    n.port = (uint16_t)port;
+    if (n.xh && n.xh->download) {
+        cfg = *n.xh;
+        down = *cfg.download;
+        down.host = "127.0.0.1";
+        cfg.download = &down;
+        n.xh = &cfg;
+    }
+    static struct transport sessions[8];
+    unsigned open = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        char op;
+        unsigned i, len = 0;
+        if (sscanf(line, "%c %u %u", &op, &i, &len) < 2 || i >= 8) return 2;
+        struct transport *t = &sessions[i];
+        int rc = 0;
+        if (op == 'o' || op == 'm') {
+            if (open & (1u << i)) return 2;
+            /* На общей связи не нужны и встроенные буферы TLS транспорта.
+             * Повторное открытие может получить слот с прежними данными. */
+            if (op == 'm') memset(t, 0xa5, sizeof *t);
+            atomic_store(&small_only, op == 'm');
+            rc = transport_open(t, &n, 3);
+            atomic_store(&small_only, 0);
+            if (!rc) {
+                transport_live(t);
+                open |= 1u << i;
+                if (op == 'm' && (t->link.tls.rbuf[4096] != 0xa5 ||
+                                  t->xh.up.link.tls.rbuf[4096] != 0xa5)) return 6;
+            }
+        } else if (!(open & (1u << i))) return 2;
+        else if (op == 'c') {
+            transport_close(t);
+            open &= ~(1u << i);
+        } else if (op == 'w') {
+            static unsigned char payload[131072];
+            if (len > sizeof payload) return 2;
+            memset(payload, 'a' + i, len);
+            rc = transport_write(t, payload, len);
+        } else if (op == 'b') rc = transport_big_write(t);
+        else if (op == 'f') rc = transport_shutdown_write(t);
+        else if (op == 'r' || op == 'e') {
+            unsigned char payload[H2_MIN_READ_CAP];
+            do {
+                struct pollfd p = {.fd = transport_fd(t), .events = POLLIN};
+                if (!transport_has_data(t) && poll(&p, 1, 2000) <= 0) return 3;
+                size_t got;
+                rc = transport_read(t, payload, sizeof payload, &got);
+                if (rc) break;
+                if (got > len) return 4;
+                for (size_t j = 0; j < got; j++) if (payload[j] != 'A' + i) return 4;
+                len -= got;
+            } while (len);
+            if (op == 'e' && (rc != H2_ERESET || !strstr(transport_strerror(rc), "CANCEL"))) return 5;
+        } else return 2;
+        printf("%d\n", rc);
+        fflush(stdout);
+    }
+    for (unsigned i = 0; i < 8; i++) if (open & (1u << i)) transport_close(&sessions[i]);
+    return 0;
+}
+
+/* Первая пара установщиков скачивания и выгрузки может одновременно
+ * попасть в plat() ещё до загрузки platform.env. Чтение задерживает FIFO. */
+static void *read_mask(void *out) {
+    *(uint32_t *)out = plat()->mark_mask;
+    return NULL;
+}
+
+static int mask_lab(const char *fifo) {
+    pthread_t first, second;
+    uint32_t mask[2] = {0};
+    if (pthread_create(&first, NULL, read_mask, &mask[0])) return 2;
+    FILE *f = fopen(fifo, "w");
+    if (!f || pthread_create(&second, NULL, read_mask, &mask[1])) return 2;
+    usleep(100000);
+    fputs("STEER_MARK_FIELD=0x0000f000\n", f);
+    fclose(f);
+    pthread_join(first, NULL);
+    pthread_join(second, NULL);
+    if (mask[0] == 0xf000 && mask[1] == 0xf000) return 0;
+    fprintf(stderr, "разные маски у установщиков: %x и %x\n", mask[0], mask[1]);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--mark")) return mask_lab(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--mux")) return mux_lab(atoi(argv[2]));
+    if (argc >= 2 && !strcmp(argv[1], "--wire")) return capture(argc == 3);
+    t_aux_errors();
+    t_session();
     t_authority_bounds();
+    t_direct_node();
     t_live_before_first_request();
     t_packet_up_goaway();
     t_aux();

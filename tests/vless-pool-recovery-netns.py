@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Optional Linux interop gate. Usage: python3 tests/vless-pool-recovery-netns.py PACKAGE [baseline]."""
+"""VLESS target degradation and dead-slot recovery in a private Linux namespace.
+
+Usage: python3 tests/vless-pool-recovery-netns.py PACKAGE [baseline].
+The legacy baseline only checks dead-slot recovery, not live-slot degradation.
+"""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -30,12 +35,16 @@ def main(pkg, baseline):
 
     nodes = {"primary": "10.83.0.1", "spare": "10.83.0.2"}
     port = 11204
+    targets = ("1.1.1.1", "8.8.8.8")
     phase = "initial"
     old_started = threading.Event()
     spare_header = threading.Event()
     allow_payload = threading.Event()
     finish = threading.Event()
     started = {}
+    refused_targets = Counter()
+    refused_vless = set()
+    evidence = threading.Lock()
 
     class Peer(socketserver.BaseRequestHandler):
         def handle(self):
@@ -48,12 +57,25 @@ def main(pkg, baseline):
                     if not chunk or len(data) + len(chunk) > 4096:
                         return
                     data.extend(chunk)
-                if not any(f"Host: {ip}\r\n".encode() in data for ip in ("1.1.1.1", "8.8.8.8")):
+                target = next((ip for ip in targets if f"Host: {ip}\r\n".encode() in data), None)
+                if target is None:
                     return
                 name = self.server.node
-                if phase == "outage" or (phase == "initial" and name != "primary"):
+                current = phase
+                if current == "targets-down":
+                    sock.sendall(b"\x00\x00")  # Valid VLESS response, no bytes from the target.
+                    with evidence:
+                        refused_targets[name, target] += 1
                     return
-                if phase == "recover":
+                if current == "nodes-down":
+                    # The peer itself no longer speaks VLESS; this is not a target EOF.
+                    sock.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                    with evidence:
+                        refused_vless.add(name)
+                    return
+                if current == "initial" and name != "primary":
+                    return
+                if current == "recover":
                     if name == "primary":
                         started.setdefault(name, time.monotonic())
                         old_started.set()
@@ -110,15 +132,40 @@ def main(pkg, baseline):
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 s = state()
-                if s.get("up") is (node is not None) and (node is None or s.get("node") == node):
+                if node is None:
+                    if s.get("up") is False and s.get("active") == [] and not s.get("health_pending"):
+                        return
+                elif s.get("up") is True and s.get("node") == node:
                     return
                 time.sleep(.025)
             raise RuntimeError(f"did not reach {node!r}: {state()}")
 
         try:
             wait_state("primary", 12)
-            phase = "outage"
+            if not baseline:
+                phase = "targets-down"
+                end = time.monotonic() + 12
+                while True:
+                    s = state()
+                    if s.get("up") is not True or s.get("node") != "primary":
+                        raise RuntimeError(f"lost an active node on target-only failure: {s}")
+                    with evidence:
+                        counts = dict(refused_targets)
+                    if any(node == "spare" for node, _ in counts):
+                        raise RuntimeError(f"looked for replacement on target-only failure: {counts}")
+                    if (s.get("target_unconfirmed_slots") == 1
+                            and all(counts.get(("primary", target), 0) >= 2 for target in targets)):
+                        break
+                    if time.monotonic() >= end:
+                        raise RuntimeError(f"did not observe degradation on both targets: {counts}, {s}")
+                    time.sleep(.025)
+                print("PASS both targets unavailable: primary stays active, no standby probe", flush=True)
+            phase = "nodes-down"
             wait_state(None, 30)
+            with evidence:
+                if refused_vless != set(nodes):
+                    raise RuntimeError(f"confirmed down without exercising both node refusals: {refused_vless}")
+            print("PASS confirmed down after both VLESS node refusals", flush=True)
             phase = "recover"
             if not old_started.wait(40) or not spare_header.wait(35 if baseline else 4):
                 raise RuntimeError("standby did not start while recovering the dead slot")

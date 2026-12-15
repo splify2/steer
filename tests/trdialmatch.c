@@ -17,7 +17,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <dirent.h>
+#include <sys/wait.h>
+#include <assert.h>
 #include <time.h>
 #include <netdb.h>
 #include <net/if.h>
@@ -31,7 +34,14 @@
 /* ---- подмена резолвера и connect ------------------------------------------------------------ */
 
 struct fake_name { const char *name; const char *ips[4]; };
+/* Длина ровно по прежнему буферу ключа без нуля. */
+#define PREFIX95 "01234567890123456789012345678901234567890123456.01234567890123456789012345678901234567890123456"
+#define LONG_HOST "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa." \
+                  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.test"
 static const struct fake_name g_names[] = {
+    { PREFIX95 ".test", { "127.0.0.1", NULL } },
+    { PREFIX95,          { "::1", "127.0.0.1", NULL } },
+    { "net.invalid.test", { NULL } },
     { "v6only.test",  { "::1", NULL } },
     { "v4only.test",  { "127.0.0.1", NULL } },
     { "mixed.test",   { "::1", "127.0.0.1", NULL } },      /* v6 первым, как отдаёт RFC 6724 */
@@ -39,17 +49,16 @@ static const struct fake_name g_names[] = {
     { "cache4.test",  { "::1", "127.0.0.1", NULL } },
     { "cache6.test",  { "127.0.0.1", "::1", NULL } },
     { "udpmix.test",  { "::1", "127.0.0.1", NULL } },
+    { LONG_HOST, { "127.0.0.1", NULL } },
     { NULL, { NULL } },
 };
 static char g_marker[] = "steer-test-fake";
 
-static int g_gai_calls;
 
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
                 struct addrinfo **res) {
     static int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
     if (!real) real = dlsym(RTLD_NEXT, "getaddrinfo");
-    g_gai_calls++;
     const struct fake_name *f = NULL;
     for (const struct fake_name *p = g_names; node && p->name; p++)
         if (!strcmp(p->name, node)) f = p;
@@ -94,6 +103,7 @@ void freeaddrinfo(struct addrinfo *ai) {
 #define CONN_LOG 32
 static struct { int fam; unsigned scope; char ip[INET6_ADDRSTRLEN]; } g_conn[CONN_LOG];
 static int g_conn_n;
+static int g_connect_errno4, g_connect_errno6, g_interrupt;
 
 int connect(int fd, const struct sockaddr *sa, socklen_t len) {
     static int (*real)(int, const struct sockaddr *, socklen_t);
@@ -111,7 +121,12 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len) {
         }
         g_conn_n++;
     }
-    return real(fd, sa, len);
+    int err = sa->sa_family == AF_INET ? g_connect_errno4 :
+              sa->sa_family == AF_INET6 ? g_connect_errno6 : 0;
+    if (err) { errno = err; return -1; }
+    int rc = real(fd, sa, len);
+    if (g_interrupt && (!rc || errno == EINPROGRESS)) { errno = EINTR; return -1; }
+    return rc;
 }
 
 /* ---- помощники ------------------------------------------------------------------------------ */
@@ -165,7 +180,87 @@ static int prep_cb(void *ctx, int fd) {
 
 static void conn_reset(void) { g_conn_n = 0; memset(g_conn, 0, sizeof g_conn); }
 
-int main(void) {
+/* Вызвать оба однократных предупреждения из разных установщиков.
+ * В сборке с ThreadSanitizer видна гонка, даже если в журнал попала одна строка. */
+static _Thread_local int mark_fails;
+int __real_setsockopt(int, int, int, const void *, socklen_t);
+int __wrap_setsockopt(int fd, int level, int opt, const void *value, socklen_t len) {
+    if (mark_fails && level == SOL_SOCKET && opt == SO_MARK) { errno = EPERM; return -1; }
+    return __real_setsockopt(fd, level, opt, value, len);
+}
+static void *via_refusal(void *arg) {
+    mark_fails = 1;
+    int a = tr_dial_udp("v6only.test", 9);
+    int b = tr_dial("v4only.test", 9, 1);
+    mark_fails = 0;
+    return a == TR_ECONNECT && b == TR_ECONNECT ? NULL : arg;
+}
+static void via_race(void) {
+    pthread_t tid[4];
+    int n = 0, ok = 1;
+    for (; n < 4; n++)
+        if (pthread_create(&tid[n], NULL, via_refusal, tid) != 0) break;
+    for (int i = 0; i < n; i++) {
+        void *result;
+        if (pthread_join(tid[i], &result) || result) ok = 0;
+    }
+    check("via: одновременный запрет IPv6 и отказ SO_MARK у TCP", 1, n == 4 && ok);
+}
+
+/* Перезапуск помощника с тем же каталогом демона, включая первое удачное соединение. */
+static void deadlog_restart(void) {
+    char dir[] = "/tmp/trdial-restart-XXXXXX", tag[128];
+    assert(mkdtemp(dir));
+    snprintf(tag, sizeof tag, "123:456:%s", dir);
+    FILE *f = tmpfile();
+    assert(f);
+    uint16_t port = 0;
+    int listener = listen_on(AF_INET, &port);
+    assert(listener >= 0);
+    for (int i = 0; i < 5; i++) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            char num[16];
+            snprintf(num, sizeof num, "%u", port);
+            assert(dup2(fileno(f), 2) == 2 && !setenv("STEER_SUPD", tag, 1));
+            execl("/proc/self/exe", "trdialmatch", num, i < 2 ? "fail" : i == 2 ? "repeat" : "ok", NULL);
+            _exit(1);
+        }
+        int st;
+        assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st));
+    }
+    close(listener);
+    rewind(f);
+    char line[1024];
+    int failed = 0, back = 0, repeats = 0;
+    while (fgets(line, sizeof line, f)) {
+        failed += !!strstr(line, "ни один адрес не ответил");
+        back += !!strstr(line, "снова отвечает");
+        repeats += !!strstr(line, "с прошлой строки ещё 3 раз");
+    }
+    fclose(f);
+    check("перезапуски: первая строка и повтор", 2, failed);
+    check("счётчик сохраняется после exec", 1, repeats);
+    check("после перезапуска узел ожил один раз", 1, back);
+    snprintf(tag, sizeof tag, "%s/.trdial-deadlog", dir);
+    unlink(tag);
+    assert(!rmdir(dir));
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        extern int64_t g_trdial_deadlog_every_ms;
+        if (!strcmp(argv[2], "repeat")) g_trdial_deadlog_every_ms = 0;
+        if (strcmp(argv[2], "ok")) g_connect_errno4 = ECONNREFUSED;
+        for (int i = 0; i < (!strcmp(argv[2], "fail") ? 2 : 1); i++) {
+            int fd = tr_dial("v4only.test", atoi(argv[1]), 1);
+            if (fd >= 0) close(fd);
+            assert(g_connect_errno4 ? fd == TR_EREFUSED : fd >= 0);
+        }
+        return 0;
+    }
+    deadlog_restart();
     /* IPv6 на петле: без него ни одной проверки не выйдет. */
     uint16_t p6 = 0;
     int probe = listen_on(AF_INET6, &p6);
@@ -181,6 +276,20 @@ int main(void) {
     int fd;
 
     /* ---- TCP: литералы ---- */
+    fd = tr_dial(PREFIX95 ".test", port, 3);
+    check("кэш: длинное имя доступно по IPv4", AF_INET, fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    fd = tr_dial(PREFIX95, port, 3);
+    check("кэш: совпадение начала имени не меняет порядок адресов", AF_INET6,
+          fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+    g_interrupt = 1;
+    fd = tr_dial("::1", port, 3);
+    g_interrupt = 0;
+    check("TCP: начатое соединение после EINTR дождалось готовности", AF_INET6,
+          fd >= 0 ? peer_family(fd) : -1);
+    if (fd >= 0) close(fd);
+
     fd = tr_dial("::1", port, 3);
     check("TCP: литерал ::1 соединяется", 1, fd >= 0);
     check("TCP: ::1 — сокет IPv6", AF_INET6, fd >= 0 ? peer_family(fd) : -1);
@@ -243,10 +352,21 @@ int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     fd = tr_dial("mixed4.test", port, 3);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    check("TCP: все адреса отказали — TR_ECONNECT", TR_ECONNECT, fd);
+    check("TCP: все адреса явно отказали через SO_ERROR — TR_EREFUSED", TR_EREFUSED, fd);
     check("TCP: отказ быстрый (отказ петли, не таймаут)", 1,
           (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 1500);
     check("TCP: дескрипторы не утекли", fds0 - 2, open_fds());   /* -2: закрыты оба слушателя */
+
+    g_connect_errno4 = ECONNRESET;
+    g_connect_errno6 = ECONNREFUSED;
+    check("TCP: явные отказы в connect — TR_EREFUSED", TR_EREFUSED, tr_dial("mixed4.test", port, 3));
+    g_connect_errno6 = ENETUNREACH;
+    check("TCP: отказ одного и потеря пути к другому — TR_ECONNECT", TR_ECONNECT,
+          tr_dial("mixed4.test", port, 3));
+    g_connect_errno6 = ETIMEDOUT;
+    check("TCP: отказ одного и таймаут другого — TR_ECONNECT", TR_ECONNECT,
+          tr_dial("mixed4.test", port, 3));
+    g_connect_errno4 = g_connect_errno6 = 0;
 
     /* ---- TCP: scope id у link-local ---- */
     conn_reset();
@@ -284,6 +404,7 @@ int main(void) {
     l4 = listen_on(AF_INET, &port);
     l6 = listen_on(AF_INET6, &port);
     transport_set_sock_mark(0x1234, 1);
+    via_race();
     conn_reset();
     fd = tr_dial("::1", port, 2);
     check("via: литерал IPv6 — отказ", TR_ECONNECT, fd);
@@ -319,6 +440,50 @@ int main(void) {
     fd = tr_dial_udp("127.0.0.1", 9);
     check("подготовка: хост отказал — UDP TR_ESOCK", TR_ESOCK, fd);
     transport_set_socket_prepare(NULL, NULL);
+
+    /* ---- мёртвый узел в журнале — не каждую попытку (2.4.10) ---- */
+    for (int long_name = 0; long_name < 2; long_name++) {
+        const char *name = long_name ? PREFIX95 ".test" : "127.0.0.1";
+        uint16_t dp = 0;
+        int tmp = listen_on(AF_INET, &dp);          /* свободный порт, у которого никто не слушает */
+        close(tmp);
+        char path[] = "/tmp/trdial-log-XXXXXX";
+        int lf = mkstemp(path);
+        int saved = dup(2);
+        fflush(stderr);
+        dup2(lf, 2);
+        for (int i = 0; i < 3; i++) { fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd); }
+        if (!long_name) for (int i = 0; i < 2; i++) {
+            fd = tr_dial(LONG_HOST, dp, 1);
+            if (fd >= 0) close(fd);
+        }
+        extern int64_t g_trdial_deadlog_every_ms;
+        int64_t every = g_trdial_deadlog_every_ms;
+        g_trdial_deadlog_every_ms = 0;
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
+        g_trdial_deadlog_every_ms = every;
+        int back = listen_on(AF_INET, &dp);
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
+        fd = tr_dial(name, dp, 1); if (fd >= 0) close(fd);
+        if (back >= 0) close(back);
+        fflush(stderr);
+        dup2(saved, 2); close(saved);
+        char log[4096] = {0};
+        lseek(lf, 0, SEEK_SET);
+        ssize_t got = read(lf, log, sizeof(log) - 1);
+        close(lf); unlink(path);
+        (void)got;
+        int fails = 0, said = 0;
+        for (const char *q = log; (q = strstr(q, "ни один адрес не ответил")); q++) fails++;
+        for (const char *q = log; (q = strstr(q, "снова отвечает")); q++) said++;
+        int long_lines = 0;
+        for (const char *q = log; (q = strstr(q, LONG_HOST)); q++) long_lines++;
+        if (!long_name) check("журнал: длинное имя не теряет счётчик", 1, long_lines);
+        check("журнал: три неудачи подряд — одна строка", 2, fails - long_lines);   /* первая + после срока */
+        check("журнал: строка после срока считает промолчанные", 1,
+              strstr(log, "с прошлой строки ещё 2 раз") != NULL);
+        check("журнал: узел ожил — одна строка «снова отвечает»", 1, said);
+    }
 
     close(l4); close(l6);
     check("итог: дескрипторы не утекли", fds0 - 2, open_fds());

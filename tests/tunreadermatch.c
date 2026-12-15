@@ -88,7 +88,10 @@ static int run_case(int kernel,unsigned scenario){
     __atomic_store_n(&g_ring_stop,1,__ATOMIC_RELAXED);packet(p,ports[1],f.expected);inject(pair[1],kernel,p);assert(!pthread_join(reader,NULL));
     if(scenario!=2||barrier_failed)retained=drain_held(&f);
     printf("reader isolation kernelTUN=%d scenario=%u: healthy=%u/%u ordered=%u worst_ms=%.3f blocked_drops=%llu retained=%u recovered=%u/%u recovered_ordered=%u ring_bytes=%zu\n",kernel,scenario,f.received,f.expected,f.ordered,(double)f.worst_ns/1e6,f.owners[0].rd_full,retained,f.blocked_received,scenario==2?BLOCKED_PACKETS:0,f.blocked_ordered,2*SPSC_BYTES(RING_SLOTS,RING_SLOT_DATA));
-    int failed=barrier_failed||f.received!=f.expected||!f.ordered||f.worst_ns>300000000u||retained!=(scenario?RING_SLOTS:0)||f.owners[0].rd_full!=(scenario?BLOCKED_PACKETS:0);
+    /* 2.7 gives each packet a bounded wait to absorb uplink bursts.
+     * A completely stalled owner must time out once per excess packet. */
+    uint64_t budget = 300000000ULL + (scenario ? BLOCKED_PACKETS * READER_WAIT_NS : 0);
+    int failed=barrier_failed||f.received!=f.expected||!f.ordered||f.worst_ns>budget||f.owners[0].rd_waits!=(scenario?BLOCKED_PACKETS:0)||retained!=(scenario?RING_SLOTS:0)||f.owners[0].rd_full!=(scenario?BLOCKED_PACKETS:0);
     if(scenario==2&&(f.blocked_received!=BLOCKED_PACKETS||!f.blocked_ordered||f.owners[0].rd_pkts!=BLOCKED_PACKETS))failed=1;
     for(unsigned j=0;j<2;j++){spsc_free(&f.owners[j].ring);pthread_mutex_destroy(&f.owners[j].mail.mu);}close(pair[0]);close(pair[1]);g_rw=NULL;return failed;
 }

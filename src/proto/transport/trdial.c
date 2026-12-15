@@ -19,6 +19,10 @@
 #include <arpa/inet.h>
 #include <time.h>
 #include <pthread.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "transport.h"
 #include "sockmark.h"
@@ -163,6 +167,8 @@ static const struct tr_addr *good_get(const char *host, uint16_t port) {
 }
 
 static void good_put(const char *host, uint16_t port, const struct tr_addr *ip) {
+    /* Обрезанное имя совпадёт с другим узлом. Длинные имена не кэшируем. */
+    if (strlen(host) >= sizeof g_good[0].host) return;
     const struct tr_addr *old = good_get(host, port);
     if (old) { *(struct tr_addr *)old = *ip; return; }
     unsigned i = g_good_n < GOOD_MAX ? g_good_n++ : GOOD_MAX - 1;
@@ -182,6 +188,121 @@ static int64_t now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* МЁРТВЫЙ УЗЕЛ В ЖУРНАЛЕ — НЕ ЧАЩЕ РАЗА В 10 МИНУТ. Сторож и работники стучатся в узел, который
+ * не отвечает, каждые пару секунд, и каждая попытка писала «ни один адрес не ответил»: на роутере
+ * владельца — 570 одинаковых строк за 26 минут, и журнал (128 КБ) держал всего 25 минут, вытесняя
+ * всё, по чему потом ищут причину сбоя. Теперь первая ошибка узла (имя и порт) пишется сразу,
+ * повторы — раз в DEADLOG_EVERY с числом пропущенных, а первое удачное соединение после них —
+ * одной строкой «снова отвечает». У помощников одного демона счётчик переживает
+ * exec: одна небольшая таблица в каталоге состояния (на OpenWrt — tmpfs). Без супервизора
+ * или при ошибке разделения остаётся таблица процесса. */
+#define DEADLOG_MAX 16
+int64_t g_trdial_deadlog_every_ms = 600000;
+struct deadlog_entry {
+    char host[256];
+    uint16_t port;
+    int64_t said_ms;
+    unsigned quiet;
+};
+struct deadlog {
+    char owner[48];
+    unsigned n;
+    struct deadlog_entry row[DEADLOG_MAX];
+};
+static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
+static struct deadlog g_local;
+static struct deadlog *g_dl = &g_local;
+static int g_dl_fd = -1;
+
+static void deadlog_init(void) {
+    /* supd.c: STEER_SUPD=<pid>:<время старта>:<каталог состояния>. */
+    const char *tag = getenv("STEER_SUPD");
+    const char *sep = tag ? strchr(tag, ':') : NULL;
+    if (!sep || !(sep = strchr(sep + 1, ':')) || !sep[1]) return;
+    size_t len = (size_t)(sep - tag);
+    if (len >= sizeof g_local.owner) return;
+    int dir = open(sep + 1, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return;
+    struct stat st;
+    int fd = -1;
+    if (!fstat(dir, &st) && st.st_uid == geteuid() && !(st.st_mode & 022))
+        fd = openat(dir, ".trdial-deadlog", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    close(dir);
+    if (fd < 0) return;
+    if (flock(fd, LOCK_EX) || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & 077)) goto fail;
+    /* Сначала выделяем место записью: на заполненном tmpfs запись через mmap дала бы SIGBUS. */
+    if (!st.st_size && write(fd, &g_local, sizeof g_local) != sizeof g_local) goto fail;
+    if (st.st_size && st.st_size != sizeof g_local) goto fail;
+    struct deadlog *d = mmap(NULL, sizeof *d, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (d == MAP_FAILED) goto fail;
+    if (memcmp(d->owner, tag, len) || d->owner[len] || d->n > DEADLOG_MAX) {
+        memset(d, 0, sizeof *d);
+        memcpy(d->owner, tag, len);
+    }
+    g_dl = d;
+    g_dl_fd = fd;
+    flock(fd, LOCK_UN);
+    return;
+fail:
+    close(fd);
+}
+
+/* Потоки делят один дескриптор, поэтому поверх flock нужен мьютекс.
+ * Успех при пустой таблице обходится без системных вызовов. */
+static int deadlog_update(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
+    int say = 0;
+    if (quiet) *quiet = 0;
+    pthread_once(&g_dl_once, deadlog_init);
+    if (!quiet && !__atomic_load_n(&g_dl->n, __ATOMIC_RELAXED)) return 0;
+    pthread_mutex_lock(&g_dl_mu);
+    if (g_dl_fd >= 0 && flock(g_dl_fd, LOCK_EX)) {
+        pthread_mutex_unlock(&g_dl_mu);
+        return quiet != NULL;
+    }
+    unsigned n = __atomic_load_n(&g_dl->n, __ATOMIC_RELAXED);
+    struct deadlog_entry *row = g_dl->row;
+    unsigned i = 0;
+    while (i < n && (row[i].port != port || strncmp(row[i].host, host, sizeof row[i].host))) i++;
+    if (!quiet) {
+        if (i < n) {
+            row[i] = row[--n];
+            __atomic_store_n(&g_dl->n, n, __ATOMIC_RELAXED);
+            say = 1;
+        }
+    } else if (i == n) {
+        if (n == DEADLOG_MAX) {
+            i = 0;
+            for (unsigned k = 1; k < n; k++) if (row[k].said_ms < row[i].said_ms) i = k;
+        }
+        snprintf(row[i].host, sizeof row[i].host, "%s", host);
+        row[i].port = port;
+        row[i].said_ms = now;
+        row[i].quiet = 0;
+        if (i == n) __atomic_store_n(&g_dl->n, n + 1, __ATOMIC_RELAXED);
+        say = 1;
+    } else if (row[i].said_ms < 0 || now - row[i].said_ms >= g_trdial_deadlog_every_ms) {
+        *quiet = row[i].quiet;
+        row[i].quiet = 0;
+        row[i].said_ms = now;
+        say = 1;
+    } else if (row[i].quiet < UINT_MAX) {
+        row[i].quiet++;
+    }
+    if (g_dl_fd >= 0) flock(g_dl_fd, LOCK_UN);
+    pthread_mutex_unlock(&g_dl_mu);
+    return say;
+}
+
+static int deadlog_fail(const char *host, uint16_t port, int64_t now, unsigned *quiet) {
+    return deadlog_update(host, port, now, quiet);
+}
+
+static int deadlog_ok(const char *host, uint16_t port) {
+    return deadlog_update(host, port, 0, NULL);
 }
 
 /* Готовит установленный сокет к работе остального кода: снимает O_NONBLOCK (чтение и
@@ -245,8 +366,7 @@ static int sock_prepare(int fd) {
 static int via_forbids(const struct tr_addr *a) {
     if (!g_sock_mark_req || a->ss.ss_family != AF_INET6) return 0;
     static int told;
-    if (!told) {
-        told = 1;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
         fprintf(stderr, "steer[warn] via: адрес узла по IPv6 пропущен — через выход-цель туннель "
                         "идёт только по IPv4 (без этого он ушёл бы мимо цели); нужен адрес IPv4 "
                         "или имя с записью A\n");
@@ -254,29 +374,38 @@ static int via_forbids(const struct tr_addr *a) {
     return 1;
 }
 
+static int tcp_refused(int err) {
+    return err == ECONNREFUSED || err == ECONNRESET;
+}
+
 /* Запускает неблокирующий connect. Возвращает fd (соединение уже установлено или в
- * процессе) либо -1. */
+ * процессе) либо отрицательный код. */
 static int attempt_start(const struct tr_addr *ip, int *done) {
-    if (via_forbids(ip)) return -1;
+    if (via_forbids(ip)) return TR_ECONNECT;
     int fd = socket(ip->ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    if (sock_prepare(fd) != 0) return -1;
+    if (fd < 0) return TR_ECONNECT;
+    if (sock_prepare(fd) != 0) return TR_ECONNECT;
     /* До connect(): маршрут, а с ним устройство и адрес источника, ядро выбирает там — по
      * метке, то есть по таблице выхода-цели. */
     if (steer_sock_mark(fd, g_sock_mark) != 0 && g_sock_mark_req) {
         static int told;
-        if (!told) {
-            told = 1;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
             fprintf(stderr, "steer[warn] via: метка 0x%08x на сокет к узлу не встала (%s) — "
                             "соединение не открываю: без метки оно ушло бы мимо выхода via\n",
                     g_sock_mark, strerror(errno));
         }
         close(fd);
-        return -1;
+        return TR_ECONNECT;
     }
     *done = 0;
     if (connect(fd, (const struct sockaddr *)&ip->ss, ip->len) == 0) { *done = 1; return fd; }
-    if (errno != EINPROGRESS) { close(fd); return -1; }
+    /* После EINTR неблокирующее соединение может уже устанавливаться.
+     * Результат в обоих случаях проверяет tcp_connect через SO_ERROR. */
+    if (errno != EINPROGRESS && errno != EINTR) {
+        int rc = tcp_refused(errno) ? TR_EREFUSED : TR_ECONNECT;
+        close(fd);
+        return rc;
+    }
     return fd;
 }
 
@@ -296,6 +425,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
     unsigned nf = 0;     /* попыток в воздухе */
     unsigned next = 0;   /* следующий адрес к запуску */
     unsigned dead = 0;   /* сколько адресов отвалилось */
+    unsigned refused = 0; /* сколько из них явно отказали */
     int64_t deadline = now_ms() + (long long)timeout_s * 1000;
     int64_t stagger_at = 0;
     int win = -1;
@@ -310,7 +440,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
             int d = 0;
             struct tr_addr ip = addr[next++];
             int s = attempt_start(&ip, &d);
-            if (s < 0) { dead++; continue; }
+            if (s < 0) { dead++; refused += s == TR_EREFUSED; continue; }
             if (d) {   /* соединилось сразу: обычно это адрес в той же сети */
                 for (unsigned j = 0; j < nf; j++) close(fd[j]);
                 nf = 0;
@@ -344,8 +474,8 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
         for (unsigned i = 0; i < nf; ) {
             if (!pv[i].revents) { i++; continue; }
             int err = 0; socklen_t el = sizeof(err);
-            getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &el);
-            if (err == 0 && !(pv[i].revents & (POLLERR | POLLHUP))) {
+            int have_err = getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &el) == 0;
+            if (have_err && err == 0 && !(pv[i].revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 win = fd[i];
                 good_put(host, port, &fa[i]);
                 for (unsigned j = 0; j < nf; j++) if (j != i) close(fd[j]);
@@ -353,6 +483,7 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
                 break;
             }
             /* Этот адрес отпал — освобождаем место и сразу пробуем следующий. */
+            refused += have_err && tcp_refused(err);
             close(fd[i]); dead++;
             nf--; fd[i] = fd[nf]; fa[i] = fa[nf]; pv[i] = pv[nf];
             stagger_at = 0;
@@ -365,14 +496,28 @@ static int tcp_connect(const char *host, uint16_t port, int timeout_s) {
          * про сеть, и лечится сменой узла, а не настройкой роутера. Приставка «steer vless»
          * — прежняя: по ней журнал читают, а соединяется этим путём пока только VLESS. */
         char hb[100];
-        fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
-                host_log(host, hb, sizeof(hb)), port, an, dead);
-        return TR_ECONNECT;
+        unsigned quiet;
+        if (deadlog_fail(host, port, now_ms(), &quiet)) {
+            if (quiet)
+                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u; "
+                                "с прошлой строки ещё %u раз)\n",
+                        host_log(host, hb, sizeof(hb)), port, an, dead, quiet);
+            else
+                fprintf(stderr, "steer vless: %s:%u — ни один адрес не ответил (адресов %u, отпало %u)\n",
+                        host_log(host, hb, sizeof(hb)), port, an, dead);
+        }
+        /* Не считаем отказ доказанным, если хотя бы один адрес не проверен,
+         * молчит или недостижим по локальному пути. */
+        return refused == an ? TR_EREFUSED : TR_ECONNECT;
     }
     if (dead) {
         char hb[100];
         fprintf(stderr, "steer vless: %s:%u — соединился, пропущено мёртвых адресов: %u из %u\n",
                 host_log(host, hb, sizeof(hb)), port, dead, an);
+    }
+    if (deadlog_ok(host, port)) {
+        char hb[100];
+        fprintf(stderr, "steer vless: %s:%u — снова отвечает\n", host_log(host, hb, sizeof(hb)), port);
     }
     sock_ready(win, timeout_s);
     return win;

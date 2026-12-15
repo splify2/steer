@@ -169,6 +169,7 @@ static void emit_themes(struct jw *w, const char *dir, const struct ynode *theme
     jw_arr(w);
     for (size_t i = 0; i < ynode_len(themes); i++) {
         const struct ynode *t = ynode_at(themes, i);
+        if (!t || t->kind != YN_MAP) continue;
         const char *file = yn_str(t, "file");
         struct ydoc *td = NULL;
         if (dir && file && file[0] != '/' && !strstr(file, "..")) {
@@ -182,7 +183,7 @@ static void emit_themes(struct jw *w, const char *dir, const struct ynode *theme
         for (size_t j = 0; j < ynode_len(t); j++) jw_knode(w, ynode_key_at(t, j)->str, ynode_val_at(t, j));
         if (td) {
             const struct ynode *r = ydoc_root(td);
-            for (size_t j = 0; j < ynode_len(r); j++) {
+            for (size_t j = 0; r->kind == YN_MAP && j < ynode_len(r); j++) {
                 const char *k = ynode_key_at(r, j)->str;
                 if (ynode_get(t, k)) continue;
                 jw_knode(w, k, ynode_val_at(r, j));
@@ -399,6 +400,7 @@ static int cmd_list(struct pm_ctx *x, const char *only, int deep, FILE *out) {
 }
 
 static int cmd_search(struct pm_ctx *x, const char *q) {
+    pm_mcache_on(x);
     struct jw w;
     jw_init(&w, stdout);
     if (x->json) {
@@ -410,6 +412,7 @@ static int cmd_search(struct pm_ctx *x, const char *q) {
     char *errs = NULL;
     for (size_t i = 0; i < x->repos.n; i++) {
         struct pm_repo *r = &x->repos.v[i];
+        r->search = 1;
         struct pm_err e = {0};
         if (pm_index_get(r, 1, &e) != 0) {
             char *t = pm_fmt("%s%s%s", errs ? errs : "", errs ? "; " : "", e.msg);
@@ -730,7 +733,9 @@ static int cmd_install(struct pm_ctx *x, const char *id, const char *ver, const 
 /* Окно установки «ЧЧ:ММ-ЧЧ:ММ» местного времени. */
 static int window_parse(const char *w, int *a, int *b) {
     int h1, m1, h2, m2;
-    if (!w || sscanf(w, "%d:%d-%d:%d", &h1, &m1, &h2, &m2) != 4) return -1;
+    char extra;
+    if (!w || sscanf(w, "%2d:%2d-%2d:%2d%c", &h1, &m1, &h2, &m2, &extra) != 4 ||
+        m1 < 0 || m1 > 59 || m2 < 0 || m2 > 59) return -1;
     *a = h1 * 60 + m1;
     *b = h2 * 60 + m2;
     return *a >= 0 && *a <= 1440 && *b >= 0 && *b <= 1440 ? 0 : -1;
@@ -755,7 +760,7 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     time_t now = time(NULL);
     if (auto_ && if_stale && x->st.last_check) {
         time_t lc = pm_parse_time(x->st.last_check);
-        if (lc >= 0 && now - lc < 24 * 3600) {
+        if (lc >= 0 && lc <= now && now - lc < 24 * 3600) {
             if (x->json) puts("{\"ok\":true,\"skipped\":\"проверка была меньше суток назад\"}");
             return 0;
         }
@@ -764,6 +769,10 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     char **errs = NULL;
     size_t nerr = 0;
     struct pm_err first_err = {0};     /* первый отказ целиком — его код и подстановки уходят в ответ */
+    if (!auto_ && pm_bad_clear_group(&x->st, id)) {
+        if (pm_state_save(&x->st, &first_err) != 0) return fail_e(x, &first_err);
+        pm_progress(x, "повторная проверка версий после общего отката по тайм-ауту выхода");
+    }
     int waiting = 0, security_now = 0;
     const char *window = x->st.auto_window ? x->st.auto_window : "03:00-05:00";
     int inwin = in_window(window, now, NULL);
@@ -778,11 +787,13 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             if ((pass == 0) != lib) continue;
             if (!p->repo || p->unsigned_) continue;
             if (!id && p->pinned) continue;
-            if (auto_ && (!p->auto_update || p->pinned || (p->state && !strcmp(p->state, "failed")))) continue;
+            if (auto_ && !pm_auto_allowed(x, p)) continue;
             struct pm_repo *r = pm_repo_find(&x->repos, p->repo);
-            if (!r || (auto_ && !r->auto_update)) continue;
+            if (!r) continue;
             struct pm_err e = {0};
             if (pm_index_get(r, 1, &e) != 0) {
+                if (r->reported) continue;
+                r->reported = 1;
                 if (!nerr) first_err = e;
                 errs = pm_realloc(errs, sizeof(char *) * (nerr + 1));
                 errs[nerr++] = pm_strdup(e.msg);
@@ -801,7 +812,6 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             o.allow_seed = 1;
             struct pm_req rq = { p->id, NULL };
             struct pm_result res;
-            char *pid = pm_strdup(p->id);
             if (pm_install(x, &rq, 1, &o, &res, &e) != 0) {
                 if (!nerr || x->install_degraded) first_err = e;
                 errs = pm_realloc(errs, sizeof(char *) * (nerr + 1));
@@ -814,7 +824,6 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
             free(res.v);
             res.v = NULL; res.n = 0;
             pm_result_free(&res);
-            free(pid);
         }
     }
     if (x->install_degraded) {
@@ -843,8 +852,8 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
         for (size_t i = 0; i < x->st.n; i++) if (x->st.v[i].state && !strcmp(x->st.v[i].state, "pending")) pend = 1;
         if (pend) {
             /* Повтор плагинов pending: 10 минут с удвоением до часа (migration-2.1.md, 3.4). */
-            long rs = x->st.retry_s ? x->st.retry_s * 2 : 600;
-            if (rs > 3600) rs = 3600;
+            long prior = x->st.retry_s;
+            long rs = prior <= 0 ? 600 : prior >= 1800 ? 3600 : prior * 2;
             x->st.retry_s = rs;
             if (now + rs < next) next = now + rs;
         } else {
@@ -852,14 +861,16 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
         }
         pm_time_str(next, ts, sizeof(ts));
         pm_inst_set(&x->st.next_check, ts);
-        struct pm_err se;
-        pm_state_save(&x->st, &se);
+        struct pm_err se = {0};
+        if (pm_state_save(&x->st, &se) != 0) {
+            if (!nerr) first_err = se;
+            errs = pm_realloc(errs, sizeof(*errs) * (nerr + 1));
+            errs[nerr++] = pm_strdup(se.msg);
+        }
     }
     int rc = 0;
     if (nerr && !all.n && !auto_) {
-        char *m = pm_strdup(errs[0]);
         rc = fail_e(x, &first_err);
-        free(m);
     } else if (x->json) {
         struct jw w;
         jw_init(&w, stdout);
@@ -903,24 +914,22 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
 static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, char ***present, size_t *np,
                       struct pm_err *e) {
     struct pm_inst *p = pm_state_find(&x->st, id);
-    char *d = pm_path(pm_root(), id);
-    int here = pm_is_dir(d);
-    free(d);
-    if (p && here && (!p->state || strcmp(p->state, "failed"))) {
+    if (pm_inst_ready(p)) {
         for (size_t k = 0; k < *np; k++)
             if (!strcmp((*present)[k], id)) return 0;       /* уже учтён (сам или как зависимость) */
         /* Ссылки в системе (steer.links): убранную руками или снятую пакетом (файл прежнего пакета на том же
          * пути) возвращаем. */
         if (pm_links_repair(x, id, e) != 0) return -1;
         *present = pm_realloc(*present, sizeof(char *) * (*np + 1));
-        (*present)[(*np)++] = (char *)id;
+        /* После возврата из рекурсии манифеста с именем уже не будет. */
+        (*present)[(*np)++] = pm_strdup(id);
         /* Зависимости стоящего плагина тоже должны стоять: убранную руками библиотеку возвращаем
          * из семени, а стоящие попадают в present — повторный запуск показывает весь набор. */
         struct ydoc *m = pm_manifest(id);
         const struct ynode *deps = m ? ynode_get(ynode_get(ydoc_root(m), "requires"), "plugins") : NULL;
+        if (pm_deps_check(deps, e) != 0) { ydoc_free(m); return -1; }
         for (size_t k = 0; k < ynode_len(deps); k++) {
-            /* имя переживает manifest: present держит указатели до конца команды (команда короткая) */
-            char *dep = pm_strdup(ynode_key_at(deps, k)->str);
+            const char *dep = ynode_key_at(deps, k)->str;
             if (ensure_one(x, dep, all, present, np, e) != 0) { ydoc_free(m); return -1; }
         }
         ydoc_free(m);
@@ -931,7 +940,7 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
     o.allow_seed = 1;
     struct pm_result res;
     int rc = pm_install(x, &rq, 1, &o, &res, e);
-    if (rc != 0 && !x->install_degraded && pm_seed_repo()) {
+    if (rc != 0 && !x->install_degraded && pm_seed_available()) {
         struct pm_err se = {0};
         pm_result_free(&res);
         o.seed_only = 1;
@@ -955,6 +964,11 @@ static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, c
     return 0;
 }
 
+static void present_free(char **present, size_t n) {
+    for (size_t i = 0; i < n; i++) free(present[i]);
+    free(present);
+}
+
 static int cmd_ensure(struct pm_ctx *x, char **ids, size_t n) {
     struct pm_result all = {0};
     char **present = NULL;
@@ -962,13 +976,13 @@ static int cmd_ensure(struct pm_ctx *x, char **ids, size_t n) {
     for (size_t i = 0; i < n; i++) {
         struct pm_err e = {0};
         if (ensure_one(x, ids[i], &all, &present, &np, &e) != 0) {
-            free(present);
+            present_free(present, np);
             pm_result_free(&all);
             return fail_e(x, &e);
         }
     }
     emit_result(x, &all, "present", present, np);
-    free(present);
+    present_free(present, np);
     pm_result_free(&all);
     return 0;
 }
@@ -1003,7 +1017,7 @@ static void spec_plugins(const char *path, const struct ynode *plugins, struct i
  * pminst.c, «ABI библиотек»): они и библиотеки, к которым они не подходят, ставятся из семени заново ОТКУДА БЫ
  * ни стояли и при той же версии (лишь бы в семени не ниже стоящей): та же версия — не та же сборка, а
  * сломанный помощник хуже чужого происхождения. */
-static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idset *bad, size_t *nfail) {
+static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idset *bad, size_t *nfail, struct pm_err *fatal) {
     struct pm_repo *sr = pm_seed_repo();
     if (!sr) return;
     struct pm_err e = {0};
@@ -1036,7 +1050,16 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
             size_t n = pass ? nbroken : nlibs;
             for (size_t i = 0; i < n; i++) {
                 struct pm_inst *p = pm_state_find(&x->st, v[i]);
-                if (!p || !p->version || !pm_index_plugin(sr, v[i])) continue;
+                if (!p || !p->version) continue;
+                if (!pm_index_plugin(sr, v[i])) {
+                    if (pass) {
+                        char *m = pm_fmt("%s %s несовместим по ABI со стоящей библиотекой; файлов не меняли — поставьте совместимую сборку", p->id, p->version);
+                        idset_add(bad, m);
+                        free(m);
+                        (*nfail)++;
+                    }
+                    continue;
+                }
                 struct pm_cand c;
                 struct pm_err se = {0};
                 if (pm_select(x, sr, v[i], NULL, NULL, p->variant ? p->variant : "full", NULL, &c, &se) != 0) continue;
@@ -1051,7 +1074,7 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
             free(m);
             m = n2;
         }
-        pm_progress(x, "несовместимы со стоящими библиотеками: %s (%s) — ставятся из семени", m, why ? why : "");
+        pm_progress(x, "несовместимы со стоящими библиотеками: %s (%s)", m, why ? why : "");
         free(m);
     }
     if (ids.n) {
@@ -1066,6 +1089,7 @@ static void migrate_refresh(struct pm_ctx *x, struct pm_result *all, struct idse
         struct pm_result res;
         struct pm_err ie = {0};
         if (pm_install(x, rq, ids.n, &o, &res, &ie) != 0) {
+            if (x->install_degraded) *fatal = ie;
             char *m = pm_fmt("обновление из семени: %s", ie.msg);
             idset_add(bad, m);
             free(m);
@@ -1130,14 +1154,10 @@ static void seed_prune(struct pm_ctx *x) {
     const struct ynode *plugins = ynode_get(ydoc_root(d), "plugins");
     char *done = NULL;
     unsigned long long freed = 0;
-    for (size_t i = 0; i < ynode_len(plugins); i++) {
+    for (size_t i = 0; plugins && plugins->kind == YN_MAP && i < ynode_len(plugins); i++) {
         const char *id = ynode_key_at(plugins, i)->str;
         struct pm_inst *p = pm_state_find(&st, id);
-        if (!p || !p->version || (p->state && !strcmp(p->state, "failed"))) continue;
-        char *pd = pm_path(pm_root(), id);
-        int here = pm_is_dir(pd);
-        free(pd);
-        if (!here) continue;
+        if (!pm_inst_ready(p)) continue;
         const struct ynode *vers = ynode_get(ynode_val_at(plugins, i), "versions");
         for (size_t k = 0; k < ynode_len(vers); k++) {
             const struct ynode *v = ynode_at(vers, k);
@@ -1203,7 +1223,10 @@ static int cmd_migrate(struct pm_ctx *x) {
     struct ydoc *idx = pm_json_load(ip, &e);
     free(ip);
     const struct ynode *plugins = idx ? ynode_get(ydoc_root(idx), "plugins") : NULL;
-    if (!plugins) {
+    if (!plugins || plugins->kind != YN_MAP) {
+        if (idx) ydoc_free(idx);
+        for (size_t i = 0; i < want.n; i++) free(want.v[i]);
+        free(want.v);
         free(mj);
         return failc(x, "plugin.seed_no_index", NULL, "в семени нет индекса: нечего ставить");
     }
@@ -1225,12 +1248,28 @@ static int cmd_migrate(struct pm_ctx *x) {
     struct pm_result all = {0};
     char **present = NULL;
     size_t np = 0, nfail = 0;
-    struct idset bad = {0}, absent = {0};
+    struct idset bad = {0};
+    /* Сверяем и те плагины, которых нет в спеке. У внешнего нет кандидата в семени:
+     * источником осей служит его установленный манифест, менять установку не нужно. */
+    for (size_t i = 0; i < x->st.n; i++) {
+        const struct pm_inst *p = &x->st.v[i];
+        if (!p->version || ynode_get(plugins, p->id)) continue;
+        struct ydoc *man = pm_manifest(p->id);
+        char cb[512];
+        const char *why = man ? pm_compat_why(&x->tg, ynode_get(ydoc_root(man), "compat"), cb, sizeof(cb))
+                              : "не читается установленный plugin.json";
+        if (why) {
+            char *m = pm_fmt("%s %s: %s; файлов не меняли — поставьте совместимую сборку", p->id, p->version, why);
+            idset_add(&bad, m);
+            free(m);
+            nfail++;
+        }
+        ydoc_free(man);
+    }
     for (size_t i = 0; i < want.n; i++) {
         if (!ynode_get(plugins, want.v[i])) {
             const struct pm_inst *pi = pm_state_find(&x->st, want.v[i]);
             if (!pi || !pi->version) {
-                idset_add(&absent, want.v[i]);
                 fprintf(stderr, "плагина %s в семени нет: выход с его видом недоступен, пока плагин не поставлен — "
                         "поставьте плагин %s (steer plugin install %s, нужна сеть)\n", want.v[i], want.v[i], want.v[i]);
             }
@@ -1245,24 +1284,27 @@ static int cmd_migrate(struct pm_ctx *x) {
             if (x->install_degraded) { e = ee; break; }
         }
     }
-    if (!x->install_degraded) migrate_refresh(x, &all, &bad, &nfail);
+    if (!x->install_degraded) migrate_refresh(x, &all, &bad, &nfail, &e);
     if (x->install_degraded) {
         fail_e(x, &e);
-    } else if (!x->json) {
-        emit_result(x, &all, NULL, NULL, 0);
+    } else if (bad.n) {
+        if (!x->json) emit_result(x, &all, NULL, NULL, 0);
         for (size_t i = 0; i < bad.n; i++) fprintf(stderr, "не удалось: %s\n", bad.v[i]);
+        if (x->json) failc(x, "plugin.migrate_failed", PMA("why", bad.v[0]), bad.v[0]);
     } else {
         emit_result(x, &all, "present", present, np);
     }
-    for (size_t i = 0; i < absent.n; i++) free(absent.v[i]);
-    free(absent.v);
+    for (size_t i = 0; i < bad.n; i++) free(bad.v[i]);
+    free(bad.v);
+    for (size_t i = 0; i < want.n; i++) free(want.v[i]);
+    free(want.v);
     if (have_mj && !nfail && !x->install_degraded) {
         char *dn = pm_path(pm_etc(), "migrate.done.json");
         rename(mj, dn);
         free(dn);
     }
     free(mj);
-    free(present);
+    present_free(present, np);
     pm_result_free(&all);
     ydoc_free(idx);
     return nfail || x->install_degraded ? 1 : 0;
@@ -1401,10 +1443,8 @@ int pm_main(int argc, char **argv) {
     memset(&x, 0, sizeof(x));
     x.by = "human";
     x.no_daemon = pm_managed();
-    const char *pos[16];
+    char **pos = pm_alloc(sizeof(*pos) * (size_t)argc);
     size_t npos = 0;
-    char **ens = NULL;
-    size_t nens = 0;
     const char *keyfile = NULL;
     const char **files = NULL;
     size_t nfiles = 0;
@@ -1425,15 +1465,16 @@ int pm_main(int argc, char **argv) {
         else if (!strcmp(a, "--key-file") && i + 1 < argc) keyfile = argv[++i];
         else if (!strcmp(a, "--by") && i + 1 < argc) x.by = argv[++i];
         else if (!strcmp(a, "--pkg") && i + 1 < argc) x.pkg_tx = argv[++i];
-        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) return usage();
-        else if (a[0] == '-' && a[1]) { fprintf(stderr, "steer plugin: неизвестный флаг %s\n", a); return usage(); }
-        else {
-            if (npos < sizeof(pos) / sizeof(pos[0])) pos[npos++] = a;
-            ens = pm_realloc(ens, sizeof(char *) * (nens + 1));
-            ens[nens++] = (char *)a;
-        }
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) goto bad_args;
+        else if (a[0] == '-' && a[1]) { fprintf(stderr, "steer plugin: неизвестный флаг %s\n", a); goto bad_args; }
+        else pos[npos++] = argv[i];
     }
-    if (!npos) { free(ens); return usage(); }
+    if (!npos) {
+bad_args:
+        free(files);
+        free(pos);
+        return usage();
+    }
     const char *act = pos[0];
     if (auto_) x.by = "auto";
     int rc = 2;
@@ -1488,7 +1529,7 @@ int pm_main(int argc, char **argv) {
                 (!strcmp(act, "repo") && npos >= 2 && ((!strcmp(pos[1], "add") && npos == 4) || (!strcmp(pos[1], "del") && npos == 3))) ||
                 (!strcmp(act, "ensure") && npos >= 2) || (!strcmp(act, "migrate") && npos == 1);
     if (!known) { rc = usage(); goto out; }
-    if (!(!strcmp(act, "repo"))) {
+    if (strcmp(act, "repo")) {
         for (size_t i = 1; i < npos; i++) {
             if (!strcmp(act, "install") && i == 2) { if (!pm_ver_ok(pos[i])) { rc = failc(&x, "plugin.bad_version", NULL, "недопустимая версия"); goto out; } continue; }
             if (!strcmp(act, "autoupdate") && i == 2) continue;
@@ -1504,7 +1545,7 @@ int pm_main(int argc, char **argv) {
     }
     if (!strcmp(act, "install")) rc = cmd_install(&x, nfiles ? NULL : pos[1], npos == 3 ? pos[2] : NULL, files, nfiles, unsigned_ok);
     else if (!strcmp(act, "update")) rc = cmd_update(&x, npos == 2 ? pos[1] : NULL, auto_, if_stale);
-    else if (!strcmp(act, "ensure")) rc = cmd_ensure(&x, ens + 1, nens - 1);
+    else if (!strcmp(act, "ensure")) rc = cmd_ensure(&x, pos + 1, npos - 1);
     else if (!strcmp(act, "migrate")) rc = cmd_migrate(&x);
     else if (!strcmp(act, "remove")) {
         rc = pm_remove(&x, pos[1], force, purge, &e) == 0 ? 0 : fail_e(&x, &e);
@@ -1542,11 +1583,13 @@ out_nojob:
 out:
     if (read_gate >= 0) close(read_gate);
     fflush(stdout);
+    for (size_t i = 0; i < x.nup; i++) { free(x.up[i].name); free(x.up[i].kind); }
+    free(x.up);
     pm_mcache_free(&x);
     pm_state_free(&x.st);
     pm_repos_free(&x.repos);
     free(x.tg.core); free(x.tg.api); free(x.tg.abi); free(x.tg.crypto); free(x.tg.host); free(x.tg.splify2); free(x.tg.arch);
-    free(ens);
+    free(pos);
     free(files);
     (void)g_job_log;
     return rc;

@@ -13,9 +13,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${STEER:-$ROOT/build/steer}"
 if [ "${WANDEV_INNER:-}" != 1 ]; then
     command -v nft >/dev/null 2>&1 || { echo "wandevmatch: нет nft — пропускаю"; exit 0; }
-    if [ "$(id -u)" = 0 ]; then WANDEV_INNER=1 exec unshare -n sh "$0" "$@"; fi
-    sudo -n true 2>/dev/null || { echo "wandevmatch: нужен root или sudo -n — пропускаю"; exit 0; }
-    exec sudo -n env WANDEV_INNER=1 STEER="$BIN" unshare -n sh "$0" "$@"
+    if [ "$(id -u)" != 0 ]; then
+        sudo -n true 2>/dev/null || { echo "wandevmatch: нужен root или sudo -n — пропускаю"; exit 0; }
+        exec sudo -n env STEER="$BIN" sh "$0" "$@"
+    fi
+    unshare -n true 2>/dev/null || { echo "wandevmatch: unshare -n недоступен — пропускаю"; exit 0; }
+    WANDEV_INNER=1 exec unshare -n sh "$0" "$@"
 fi
 pass=0 fail=0
 check() {

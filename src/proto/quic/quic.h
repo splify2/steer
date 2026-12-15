@@ -9,7 +9,8 @@
  * потребителя: это байты внутри потоков и датаграмм.
  *
  * МОДЕЛЬ ВЫПОЛНЕНИЯ — ОДНОПОТОЧНАЯ, ВНЕШНЯЯ ЛИНИЯ СОБЫТИЙ. Соединение владеет одним неблокирующим
- * UDP-сокетом (qc_fd) и ничего не запускает само:
+ * UDP-сокетом, а при смене локального порта ещё и предыдущим до следующего прыжка.
+ * qc_fd возвращает постоянный дескриптор готовности. Своего потока нет.
  *
  *     qc_open ─► регистрируем qc_fd() в своём epoll (EPOLLIN)
  *     готов сокет  ─► qc_on_readable()    (читает все дейтаграммы, отвечает, зовёт колбэки)
@@ -121,7 +122,7 @@ struct qc_cfg {
      * не проверять ничего (как в hysteria2 с insecure: true). */
     int         insecure;
     /* pinSHA256: 32 байта SHA-256 листового сертификата. Задан — цепочка и имя НЕ проверяются
-     * (как у эталона), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
+     * (правило steer), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
      * соединение причиной QC_CLOSE_HANDSHAKE. Работает только с готовым cfg.tls == NULL. */
     const uint8_t *pin_sha256;
     /* Клиентский сертификат (DER) и его ключ (SEC1 ECPrivateKey, DER): сервер узнаёт клиента по ключу
@@ -182,6 +183,15 @@ struct qc_cfg {
      * — с любого порта диапазона. hop_n = 0 — прыжков нет. */
     unsigned    hop_n, hop_ms;
     uint16_t    hop[QC_HOP_RANGES * 2];
+
+    /* ABI 1.9. Начальные окна по-прежнему задают max_data и max_stream_data.
+     * Нулевые потолки отключают рост. Единица измерения — байт. */
+    uint64_t    max_window, max_stream_window;
+    unsigned    hop_max_ms;     /* выбирать заново в [hop_ms, hop_max_ms], 0 — постоянный период */
+    uint8_t     hop_rebind;     /* новый локальный сокет при каждом прыжке */
+    uint8_t     no_pmtud;       /* отключить пробы MTU пути */
+    uint8_t     reno;           /* Reno при отсутствии Brutal, вместо BBR или CUBIC */
+    uint8_t     no_gso;         /* без UDP_SEGMENT, пачки через sendmmsg */
 };
 
 struct qc_stats {
@@ -210,18 +220,25 @@ void qc_tls_early(struct qc_tls *t);
  * соединение; иначе QC_E*. ops копируется; user возвращается в колбэках. */
 int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
 /* Подготовка сокета хостом (по PR #12) — то же, что transport_set_socket_prepare (transport.h), для
- * сокета qc_open: после socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
+ * сокета qc_open и каждой его замены при прыжке. После socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
  * закрывает сам (крючок его не закрывает). Сокет
  * сервера (qc_listen) крючок не видит: он ничего не соединяет. */
 typedef int (*qc_socket_prepare_fn)(void *ctx, int fd);
+/* Подготовка всех сокетов этого подключения, включая смену порта.
+ * Контекст должен жить до qc_free, глобальный обработчик не меняется. */
+int qc_open_prepared(const struct qc_cfg *, const struct qc_ops *, void *, struct qc **,
+                     qc_socket_prepare_fn, void *);
 void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx);
 /* Закрыть: CONNECTION_CLOSE(app_err) серверу, затем on_closed(LOCAL). Память освобождает qc_free. */
 void qc_close(struct qc *q, uint64_t app_err);
 void qc_free(struct qc *q);
 
+/* Для ожидания EPOLLIN. С hop_rebind это epoll обоих сокетов, иначе сам сокет. */
 int  qc_fd(const struct qc *q);
 /* Мс до следующего срока: 0 — пора, -1 — сроков нет (соединение закрыто). Округляется вверх. */
 int  qc_timeout_ms(struct qc *q);
+/* Для ppoll с точным сроком pacing. UINT64_MAX, если срока нет. */
+uint64_t qc_timeout_ns(struct qc *q);
 /* Оба возвращают 0, пока соединение живо, и QC_ECLOSED после on_closed. */
 int  qc_on_readable(struct qc *q);
 int  qc_on_timer(struct qc *q);
@@ -248,15 +265,17 @@ size_t qc_stream_buffered(const struct qc *q, int64_t sid);
 /* Сколько байт ещё примет qc_stream_send в этом потоке сейчас (send_buf минус неподтверждённое): окно клиента
  * у hysteria2 — это и есть это место. */
 size_t qc_stream_room(const struct qc *q, int64_t sid);
+/* Только байты, ещё не переданные ngtcp2. Данные в полёте не входят. */
+size_t qc_stream_unsent(const struct qc *q,int64_t sid);
 /* Отменить поток (RESET_STREAM и STOP_SENDING с кодом). */
 int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
-/* Scoped terminal metadata, available only inside the matching stream-close
- * callback. Zero means unavailable; clean close returns AVAILABLE alone.
- * Reset bits are authoritative even with application error code zero. */
+/* Only available inside the matching on_stream_close callback. A reset can carry code 0. */
 #define QC_STREAM_TERMINAL_AVAILABLE 1u
 #define QC_STREAM_RX_RESET 2u
 #define QC_STREAM_TX_RESET 4u
-unsigned qc_stream_terminal_flags(const struct qc *,int64_t sid);
+/* STOP_SENDING with code 0; a TX reset without this evidence is not clean. */
+#define QC_STREAM_TX_STOP_OK 8u
+unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Internal/static-link observer, same callback scope. True only if a send
  * record existed and every queued byte was ACKed before it was discarded. */
 int qc_stream_terminal_tx_acked(const struct qc *,int64_t sid);
@@ -267,7 +286,12 @@ int  qc_stream_stop_receive(struct qc *q, int64_t sid, uint64_t app_err);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);
-/* Наибольшая датаграмма, что влезает сейчас (0 — сервер датаграмм не принимает). */
+/* Для владельца собственной очереди без фильтров. Возвращает число
+ * принятых DATAGRAM, 0 при ожидании ACK/таймера, отрицательный код при
+ * ошибке первой. Буферы нужны только на время вызова вне колбэков. */
+struct iovec;
+int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count);
+/* Наибольшая датаграмма, что влезает сейчас (0 — отправка сейчас невозможна). */
 size_t qc_datagram_max(const struct qc *q);
 
 /* Вернуть окна приёма (только при cfg.flow_manual): n байт потока sid отданы дальше. Ставит
@@ -285,6 +309,8 @@ void qc_flush_credit(struct qc *q);
  * QC_EINVAL — смена не поддержана. */
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
+/* UDP, накопительно по текущему соединению. Без поддержки SO_RXQ_OVFL всегда 0. */
+uint64_t qc_rxq_drops(const struct qc *q);
 void qc_stats_get(struct qc *q, struct qc_stats *st);
 
 /* Внутреннее, для стендов (в libsteer.map нет): включить и выключить пакетные пути сокета —

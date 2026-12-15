@@ -15,4 +15,7 @@
  * («steerd daemon …», «steerd diag …») искомого не содержит. */
 int proc_cmdline_find(const char *needle, int digit_end);
 
+/* Именно подкоманда движка, не упоминание в другой командной строке. */
+int proc_dnsd_find(const char *state_dir, const char *defdir);
+
 #endif

@@ -163,6 +163,9 @@ int sc_aes_block(const unsigned char *key, size_t key_n, int decrypt,
 
 /* ---- XChaCha20-Poly1305 ------------------------------------------------------------------- */
 
+/* Гамма с нулевого блока для защиты заголовка AWG 3. Сама по себе подлинность не проверяет. */
+int sc_chacha_xor(const unsigned char key[32], const unsigned char nonce[12], unsigned char *buf, size_t n);
+
 /* AEAD с 24-байтовым nonce (draft-irtf-cfrg-xchacha) — датаграммы shadowsocks
  * 2022-blake3-chacha20-poly1305: у каждой свой случайный nonce, а ключ — сам PSK. Одним вызовом:
  * ключ на каждую датаграмму свой подключом HChaCha20, разворачивать заранее нечего. Тег — 16 байт

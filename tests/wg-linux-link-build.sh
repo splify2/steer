@@ -14,7 +14,7 @@ ${CC:-cc} $F @"$OUT/includes.rsp" -I../plugin-sdk/include \
     experimental/provider/kernel_wg_linux_link_test.c experimental/provider/kernel_wg_linux_link.c \
     experimental/provider/kernel_wg_coordinator.c experimental/provider/kernel_wg_guard_record.c \
     experimental/provider/kernel_wg_ownership.c experimental/spec/execution_journal.c \
-    src/kinds/awgdev.c -Wl,--gc-sections -o "$OUT/wg-linux-link"
+    src/kinds/awgdev.c src/lib/awgconf.c -Wl,--gc-sections -o "$OUT/wg-linux-link"
 cd "$OUT"
 "$OUT/wg-linux-link" --check-boundary
 if [ "${2:-}" = --netns ]; then

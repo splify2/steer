@@ -1,4 +1,4 @@
 {
   "plugin.name": "AmneziaWG",
-  "plugin.description": "WireGuard and AmneziaWG tunnels: the awg output kind, system packages and kernel modules"
+  "plugin.description": "WireGuard and AmneziaWG tunnels in the Linux kernel or over TUN"
 }

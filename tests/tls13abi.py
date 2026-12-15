@@ -7,7 +7,7 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument("--baseline", default="05742cc0f87a00f84dd43bd441cdcaa1fd10151c", help="explicit old-header commit")
+parser.add_argument("--baseline", default="v2.1.4", help="explicit old-header commit")
 args = parser.parse_args()
 fields = "fd ready live oq v12 rbuf rbuf_n rbuf_off alpn rd wr rd_seq wr_seq tr tr384 hash_n".split()
 layouts={"tls13":fields,

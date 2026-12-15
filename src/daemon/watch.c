@@ -13,17 +13,16 @@
 /* Сокет событий ядра для сторожа: смена состояния интерфейса и его адресов. -1 — не
  * открылся, и сторож живёт одним периодом.
  *
- * ИНТЕРФЕЙСЫ И АДРЕСА, НО НЕ МАРШРУТЫ. Маршруты в таблицах выходов меняет сам сторож (и apply)
- * — подписка на них будила бы его собственными действиями по кругу. А то, ради чего события и
- * нужны, видно именно здесь: сменилась сеть (у Wi-Fi или сотовой появился или пропал адрес),
- * поднялся TUN выхода, который создал помощник, упал интерфейс туннеля. */
+ * Маршруты слушаем ради смены шлюза без смены адреса (DHCP/RA). События таблиц
+ * самого сторожа отбрасывает watchd_drain: они не вызывают следующий проход. */
 int watch_nl_open(void) {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
     if (fd < 0) return -1;
     struct sockaddr_nl a;
     memset(&a, 0, sizeof(a));
     a.nl_family = AF_NETLINK;
-    a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+    a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
+                  RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
     return fd;
 }

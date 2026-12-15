@@ -24,6 +24,7 @@
 
 #include "yaml.h"
 #include "ynode.h"
+#include "wipe.h"
 
 /* ---- арена ------------------------------------------------------------------------------ */
 /* Узлы, массивы детей и строки — кусками по 64 КБ; кусок под большую строку заводится своего
@@ -38,6 +39,7 @@ struct ychunk {
 };
 
 struct ydoc {
+    int secret;
     struct ychunk *arena;
     struct ynode *root;
     const char *name;
@@ -74,6 +76,7 @@ void ydoc_free(struct ydoc *d) {
     if (!d) return;
     for (struct ychunk *c = d->arena, *nx; c; c = nx) {
         nx = c->next;
+        if (d->secret) steer_wipe(c->data,c->used);
         free(c);
     }
     free(d);
@@ -132,19 +135,7 @@ int ynode_errc(struct err *e, const struct ydoc *d, const struct ynode *n, const
     yfail(e, name, line, col, "%s", msg);
     snprintf(e->code, sizeof(e->code), "%s", code);
     snprintf(e->args, sizeof(e->args), "%s", args);
-    if (code[0]) {
-        char at[400];
-        if (line) snprintf(at, sizeof(at), "%s:%u:%u", name, line, col);
-        else snprintf(at, sizeof(at), "%s", name);
-        err_args_add(e->args, sizeof(e->args), "at", at);
-        if (line) {
-            char nb[16];
-            snprintf(nb, sizeof(nb), "%u", line);
-            err_args_add(e->args, sizeof(e->args), "line", nb);
-            snprintf(nb, sizeof(nb), "%u", col);
-            err_args_add(e->args, sizeof(e->args), "col", nb);
-        }
-    }
+    if (code[0]) yat(e, name, line, col);
     return -1;
 }
 
@@ -185,8 +176,10 @@ static int ylib_fail(struct err *e, const char *name, const yaml_parser_t *p,
          * её начало (context_mark), а где заметили — в тексте и в problem_line. Табуляция — не
          * этот случай: она сама и есть место. */
         unsigned noticed = line;
-        int tabat = p->error == YAML_SCANNER_ERROR && p->problem_mark.index < len &&
-                    buf[p->problem_mark.index] == '\t';
+        /* Индекс отметки считает символы. Указатель сканера уже стоит на
+         * ошибочном символе в раскодированном буфере, в том числе для UTF-16. */
+        int tabat = p->error == YAML_SCANNER_ERROR && p->buffer.pointer < p->buffer.last &&
+                    *p->buffer.pointer == '\t';
         if (p->context && !tabat) {
             line = (unsigned)p->context_mark.line + 1;
             col = (unsigned)p->context_mark.column + 1;
@@ -199,13 +192,11 @@ static int ylib_fail(struct err *e, const char *name, const yaml_parser_t *p,
             snprintf(msg, sizeof(msg), "ошибка YAML: %s", p->problem ? p->problem : "?");
         /* Самая частая ошибка руками — табуляция в отступе, и текст библиотеки («found character
          * that cannot start any token») её не называет. */
-        if (p->error == YAML_SCANNER_ERROR && p->problem_mark.index < len &&
-            buf[p->problem_mark.index] == '\t') {
+        if (tabat) {
             size_t m = strlen(msg);
             snprintf(msg + m, sizeof(msg) - m, "; табуляция: отступ в YAML — только пробелы");
         }
-        int tab = strstr(msg, "табуляция") != NULL;
-        yfailc(tab ? "yaml.tab" : "yaml.syntax", e, name, line, col, "%s", msg);
+        yfailc(tabat ? "yaml.tab" : "yaml.syntax", e, name, line, col, "%s", msg);
         err_args_add(e->args, sizeof(e->args), "problem", p->problem ? p->problem : "?");
         if (p->context) {
             char nb[16];
@@ -420,7 +411,17 @@ static int yevent(struct ybuild *b, const yaml_event_t *ev, int *docs) {
     }
 }
 
+static struct ydoc *parse_buf(const char *buf, size_t len, const char *name, struct err *e, int secret);
 struct ydoc *ydoc_parse_buf(const char *buf, size_t len, const char *name, struct err *e) {
+    return parse_buf(buf,len,name,e,0);
+}
+struct ydoc *ydoc_parse_secret(const char *buf, size_t len) {
+    struct err e={0};
+    struct ydoc *d=parse_buf(buf,len,"Amnezia",&e,1);
+    steer_wipe(&e,sizeof e);
+    return d;
+}
+static struct ydoc *parse_buf(const char *buf, size_t len, const char *name, struct err *e, int secret) {
     if (!name) name = "<yaml>";
     if (len > YDOC_MAX_BYTES) {
         char lim[24];
@@ -430,6 +431,7 @@ struct ydoc *ydoc_parse_buf(const char *buf, size_t len, const char *name, struc
     }
     struct ydoc *d = calloc(1, sizeof(*d));
     if (!d) { yfailc("spec.no_memory", e, name, 0, 0, "не хватило памяти на разбор YAML", NULL); return NULL; }
+    d->secret=secret;
     d->name = ystrdup(d, name, strlen(name));
     if (!d->name) {
         ydoc_free(d);
@@ -507,6 +509,24 @@ const struct ynode *ynode_get(const struct ynode *map, const char *key) {
     for (size_t i = 0; i < map->len; i++)
         if (strcmp(map->items[2 * i]->str, key) == 0) return map->items[2 * i + 1];
     return NULL;
+}
+
+static unsigned char *track_text(struct ynode *n, unsigned char *next) {
+    if (n->kind == YN_SCALAR) {
+        n->text_use = next;
+        *next++ = 0;
+    } else {
+        size_t count = n->kind == YN_MAP ? 2 * n->len : n->len;
+        for (size_t i = 0; i < count; i++) next = track_text(n->items[i], next);
+    }
+    return next;
+}
+
+int ydoc_track_text(struct ydoc *d, struct err *e) {
+    unsigned char *marks = yalloc(d, d->nodes);
+    if (!marks) return err_setc(e, "spec.no_memory", "%s", "не хватило памяти для печати спеки");
+    track_text(d->root, marks);
+    return 0;
 }
 
 int ynode_is_null(const struct ynode *n) {

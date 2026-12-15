@@ -272,7 +272,9 @@ static void t_wake(void) {
  * порций; (3) зависший потребитель — срок соблюдается: NULL не раньше срока и без вечного сна. */
 struct pw {
     struct spsc r;
-    uint64_t total, got, bad, timeouts, waits;
+    uint64_t total, got, bad, waits;
+    unsigned timeouts;
+    int force_timeout, finished;
 };
 
 static void *pw_prod(void *a) {
@@ -282,12 +284,13 @@ static void *pw_prod(void *a) {
         if (!s) {
             w->waits++;
             /* Секунда — «никогда» для потребителя, разбирающего каждые доли миллисекунды. */
-            s = spsc_reserve_wait(&w->r, 1000000000ull);
+            s = spsc_reserve_wait(&w->r, w->force_timeout ? 0 : 1000000000ull);
         }
-        if (!s) { w->timeouts++; continue; }
+        if (!s) { __atomic_fetch_add(&w->timeouts, 1, __ATOMIC_RELAXED); continue; }
         fill(s, i);
         spsc_commit(&w->r, len_of(i));
     }
+    __atomic_store_n(&w->finished, 1, __ATOMIC_RELAXED);
     return NULL;
 }
 
@@ -295,7 +298,7 @@ static void *pw_cons(void *a) {
     struct pw *w = a;
     uint64_t want = 0;
     unsigned x = 777;
-    while (want < w->total - w->timeouts) {
+    while (want < w->total - __atomic_load_n(&w->timeouts, __ATOMIC_RELAXED)) {
         uint32_t n;
         const unsigned char *p;
         int k = 0;
@@ -337,6 +340,20 @@ static void t_prodwait(void) {
     check("ожидание места: производитель ждал (кольцо заполнялось)", 1, w.waits > 0);
     printf("     пакетов %llu, ожиданий места %llu\n", (unsigned long long)w.total,
            (unsigned long long)w.waits);
+    spsc_free(&w.r);
+
+    /* Пятая запись не влезет. Даём потребителю читать после отказа,
+     * пока потоки ещё не соединены, чтобы и эту ветвь проверил TSan. */
+    memset(&w, 0, sizeof w);
+    w.total = 5;
+    w.force_timeout = 1;
+    spsc_init(&w.r, 4, CAP);
+    if (pthread_create(&a, NULL, pw_prod, &w) == 0) {
+        while (!__atomic_load_n(&w.finished, __ATOMIC_RELAXED)) sched_yield();
+        pw_cons(&w);
+        pthread_join(a, NULL);
+        check("после отказа приняты все четыре записи по порядку", 1, w.got == 4 && !w.bad && w.timeouts == 1);
+    } else check("запуск производителя", 1, 0);
     spsc_free(&w.r);
 
     /* Потребитель завис: кольцо полно, никто не разбирает — ждём срок и получаем NULL. */

@@ -67,6 +67,7 @@ struct plugin_cmd {
     size_t ctl_args_n;
     int ctl_optional;
     long ctl_body_max;          /* 0 — тела нет */
+    int ctl_context;            /* Приватный снимок владельца на stdin (ctl 1.6). */
     int ctl_lock;               /* изменяющая: в очереди с apply */
 };
 
@@ -97,6 +98,7 @@ struct plugin_kind {
     unsigned res_ports, res_queues;     /* kinds[].resources: сколько на каждый выход */
     char *lan_only, *novia, *selfnat_why;
     char *desc;                 /* kinds[].description, иначе description плагина; NULL — нет */
+    struct { unsigned original, reply, watch; uint32_t probe, generated; } queue;
     int health_events;          /* health: events — здоровье и задержку судит помощник (up/down), а не проба */
     int paths;                  /* paths: true — помощник отставляет пути (событие health): status выхода несёт
                                  * paths_down всегда, пустым массивом — когда отставленных нет (steer-api 1.5) */
@@ -140,6 +142,8 @@ struct plugin {
                                    сборки другое число (plugin_build_sig) */
 };
 
+int plugin_queue_used(const struct spec *sp);
+
 /* ---- реестр ---- */
 
 /* Каталог плагинов: STEER_PLUGINS_ROOT (стенды), иначе /usr/lib/steer/plugins. */
@@ -158,6 +162,9 @@ const struct plugin *plugin_find(const char *id);
  * помощников и служб, ключи кэша подготовки спеки и хуков. Переставили net1 или сам плагин той же версии, но
  * другой сборки — помощник перезапускается, а хуки исполняются заново, а не отвечают из кэша. */
 void plugin_build_sig(const struct plugin *pl, unsigned long long *sig);
+
+/* Настройки с режимом restart влияют и на помощника, и на проверку выхода хуком. */
+void plugin_settings_sig(const struct plugin *pl, unsigned long long *sig);
 
 /* Вид плагина по имени манифеста («tunnel:vless»); NULL — нет такого у включённого плагина. */
 const struct plugin_kind *plugin_kind_find(const char *name);

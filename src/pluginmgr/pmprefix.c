@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "pm.h"
+#include "err.h"
 #include "pmstatx.h"
 #include "platform.h"
 
@@ -195,11 +196,10 @@ static int bind_paths(const char *base) {
 static int refuse(int json, const char *code, const char *why) {
     fprintf(stderr, "steerd: %s\n", why);
     if (json) {
-        struct pm_err e = {0};
+        struct err e = {0};
         char buf[8192];
-        pm_errc(&e, code, NULL, "%s", why);
-        pm_err_json(&e, buf, sizeof(buf));
-        puts(buf);
+        err_setc(&e, code, "%s", why);
+        if (err_json(&e, buf, sizeof(buf)) >= 0) puts(buf);
     }
     return 1;
 }

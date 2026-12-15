@@ -95,6 +95,7 @@ cc_defaults {
         "src/dnsd/tabfmt.c",
         "src/dnsd/table_ack.c",
         "src/dnsd/dlog.c",
+        "src/dnsd/dmap.c",
         "src/dnsd/realip.c",
         "src/dnsd/adopt.c",
         "src/dnsd/fpseed.c",
@@ -104,12 +105,14 @@ cc_defaults {
         "src/dnsd/dupdial.c",
         "src/dnsd/doq.c",
         "src/dnsd/dprobe.c",
+        "src/dnsd/resolve.c",
         "src/dnsd/doh2.c",
         "src/dnsd/doh3.c",
         "src/dnsd/proxy.c",
         "src/dnsd/main.c",
         "src/daemon/failover.c",
         "src/tools/aggregate.c",
+        "src/tools/output_file.c",
         "src/cli/cli.c",
         "src/tools/srsread.c",
         "src/tools/hwid.c",
@@ -118,6 +121,8 @@ cc_defaults {
         "src/daemon/loop.c",
         "src/daemon/state.c",
         "src/daemon/watchd.c",
+        "src/daemon/exitwatch.c",
+        "src/daemon/exitview.c",
         "src/daemon/recon.c",
         "src/daemon/rulewd.c",
         "src/daemon/foprobe.c",
@@ -140,6 +145,10 @@ cc_defaults {
         // libsteer_yaml below (its own flags, like wolfSSL).
         "src/lib/ynode.c",
         "src/kinds/awgdev.c",
+        "src/lib/awgconf.c",
+        "src/lib/awgparams.c",
+        "src/lib/amnezia.c",
+        "src/cli/azimport.c",
     ],
     static_libs: ["libsteer_yaml"],
     // Каталоги слоёв — те же, что INC_DIRS в build/sources.mk (сверяет tests/buildmatch.sh).
@@ -154,6 +163,7 @@ cc_defaults {
         "src/dnsd",
         "src/tools",
         "src/profile",
+        "src/proto/awg",
         // The plugin side of the core API (PK_STATIC_SRC): the vless, xsteer and obfs plugin programs
         // are compiled into the phone binary together with their manifests (src/plugkit/pkembed.c).
         "src/plugkit",
@@ -164,9 +174,7 @@ cc_defaults {
         "src/proto/vless",
         "src/proto/xsteer",
         "src/proto/tgws",
-        // QUIC (step 7 of 1.10) lives in libsteer on the router only. TODO(step 6): a
-        // libsteer_ngtcp2 module from a fork external/der-ngtcp2 (upstream + build/ngtcp2/patches,
-        // build/ngtcp2/config.h) once the phone gets a QUIC consumer; nothing here uses it yet.
+        // Клиент xsteer использует TLS и QUIC с ngtcp2.
         "src/proto/quic",
         "src/modules",
         "src/client",
@@ -176,7 +184,7 @@ cc_defaults {
         "-DSTEER_DEFAULT_PLATFORM=android",
         // Keep in step with VERSION (build.sh and the Makefile read it from
         // there; Soong cannot read a file into a define).
-        "-DSTEER_VERSION=\"2.1.0\"",
+        "-DSTEER_VERSION=\"2.6.0\"",
     ],
     // No binary with steer's name should linger in a symbol table either.
     strip: {
@@ -227,6 +235,18 @@ cc_library_static {
     cflags: ["-DWOLFSSL_USER_SETTINGS"],
 }
 
+// Исходники с патчами build/ngtcp2/fetch.sh и build/ngtcp2/Android.bp.
+cc_library_static {
+    name: "libsteer_ngtcp2",
+    srcs: [":libngtcp2_der_srcs"],
+    header_libs: ["libngtcp2_der_headers"],
+    export_header_lib_headers: ["libngtcp2_der_headers"],
+    local_include_dirs: ["build/ngtcp2", "build/ngtcp2/include"],
+    export_include_dirs: ["build/ngtcp2/include"],
+    static_libs: ["libsteer_wolfssl"],
+    cflags: ["-DHAVE_CONFIG_H", "-DNGTCP2_STATICLIB", "-DWOLFSSL_USER_SETTINGS"],
+}
+
 cc_binary {
     name: "steerd",
     defaults: ["steer_defaults"],
@@ -241,6 +261,15 @@ cc_binary {
         "src/proto/tls/chello.c",
         "src/proto/xsteer/xshake.c",
         "src/proto/xsteer/xsconn.c",
+        "src/proto/xsteer/xscert.c",
+        "src/proto/xsteer/xsprovider.c",
+        "src/proto/xsteer/xschannel.c",
+        "src/proto/xsteer/xsmesh.c",
+        "src/proto/xsteer/xspath.c",
+        "src/proto/xsteer/xsservice.c",
+        "src/proto/xsteer/xsquic.c",
+        "src/proto/quic/qcssl.c",
+        "src/proto/quic/quic.c",
         "src/proto/xsteer/xsstream.c",
         "src/proto/xsteer/xsepoch.c",
         "src/proto/tls/tls13.c",
@@ -248,6 +277,7 @@ cc_binary {
         "src/proto/tls/reality.c",
         "src/tunnel/tun.c",
         "src/proto/tls/h2.c",
+        "src/proto/xsteer/xsinvite.c",
         "src/proto/xsteer/xsadmin.c",
         // CRYPTO_SRC in build/sources.mk: the primitives layer, the only file that includes
         // wolfSSL headers (they come with libsteer_wolfssl below, with -DWOLFSSL_USER_SETTINGS).
@@ -278,12 +308,20 @@ cc_binary {
         "src/proto/tls/ech.c",
         "src/proto/transport/trgrpc.c",
         "src/proto/transport/trxhttp.c",
+        "src/proto/transport/trxmux.c",
         "src/proto/transport/trupgrade.c",
         "src/proto/transport/trws.c",
         "src/proto/transport/trpath.c",
         "src/proto/transport/trvenc.c",
         "src/proto/tls/roots.c",
+        "src/proto/awg/awgnoise.c",
+        "src/proto/awg/awgwire.c",
+        "src/proto/awg/awgsession.c",
+        "src/proto/awg/awgfd.c",
+        "src/proto/awg/awgworker.c",
         "src/proto/xsteer/xsclient.c",
+        "src/proto/xsteer/xsqos.c",
+        "src/proto/xsteer/xsbootstrap.c",
         "src/proto/vless/subfetch.c",
         "src/proto/tgws/tgws.c",
         "src/proto/tgws/tghook.c",
@@ -312,8 +350,10 @@ cc_binary {
         // nothing to them. The former -Wno-comment is gone: the comment in certverify.c that
         // tripped -Wcomment ("*val/*val_n") was reworded when the file moved to the layer.
         "-DWOLFSSL_USER_SETTINGS",
+        "-DSTEER_XS_QUIC",
+        "-DNGTCP2_STATICLIB",
     ],
-    static_libs: ["libsteer_wolfssl"],
+    static_libs: ["libsteer_ngtcp2", "libsteer_wolfssl"],
 }
 
 // The socket client: CLIENT_SRC in build/sources.mk (checked by tests/buildmatch.sh). No spec,

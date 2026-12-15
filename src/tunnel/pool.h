@@ -60,12 +60,35 @@ struct pool_cfg {
     const char *diag;
 };
 
+/* Отдельный ABI сторожа. Legacy pool_cfg/pool_proto и точки входа не меняются.
+ * В версии 1 отсутствующие целые поля хвоста означают ноль, незнакомый хвост
+ * игнорируется. size — доступное число байтов, включая заголовок; минимум —
+ * до конца version. NULL — прежний сторож. Описание копируется при запуске. */
+#define POOL_WATCH_EXT_VERSION 1u
+#define POOL_HEALTH_REFUSED (-1000)
+struct pool_watch_extensions {
+    size_t size;
+    unsigned version;
+    /* 0 — данные цели, 1 — транспорт отвечает, цель не подтверждена,
+     * POOL_HEALTH_REFUSED — явный отказ; прочие отрицательные коды требуют
+     * подтверждения. probe в pool_proto остаётся сквозной. */
+    int (*health)(const void *node, int timeout_s, char *why, size_t why_n,
+                  int (*cancel)(void *), void *cancel_arg);
+    unsigned (*peer_port)(const void *node);
+    unsigned peer_mark;
+    int watch_peer_path;
+};
+
 /* Поднять туннель выхода o на пуле узлов: стек с дайлером пула (stack_run), слежка за узлами, когда
  * устройство поднято, и ready модуля после неё (может быть NULL). Код выхода процесса — как у
  * stack_run. */
 int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg);
 int pool_run_ex(const struct tun_out *, const struct pool_cfg *,
                 const struct stack_flow_extensions *, stack_ready_fn, void *);
+/* Новая точка входа; потоковые возможности независимы от слежки. */
+int pool_run_with_extensions(const struct tun_out *, const struct pool_cfg *,
+                             const struct stack_flow_extensions *, const struct pool_watch_extensions *,
+                             stack_ready_fn, void *);
 /* Файл состояния пула для status. Помощник плагина пишет <state>/plugin/<id>/<выход>.status.json и
  * говорит ядру событием state (steer-api.md, 2.2); не задан — <каталог состояния>/<tag>-<выход>, как в 2.0. */
 void pool_set_status_path(const char *path);

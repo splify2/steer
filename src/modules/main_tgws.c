@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -25,15 +26,26 @@
 #include "tghook.h"
 #include "tgws.h"
 #include "thrstack.h"
+#include "monotime.h"
 
 extern char **environ;
+
+/* Объединение четырёх декодированных списков (происхождение каждой зоны: docs/tgws-upstream.md).
+ * Включается явно; ни установка, ни запуск не загружают адреса из сети. */
+static const char *const public_domains[] = {
+    "pclead.co.uk", "offshor.co.uk", "cakeisalie.co.uk", "noskomnadzor.co.uk",
+    "lovetrue.co.uk", "sorokdva.co.uk", "pyatdesyatdva.co.uk", "kartoshka.co.uk",
+    "sorokodin.co.uk", "pyatdesyatodin.co.uk", "notelega.co.uk", "ebally.co.uk",
+    "nebally.co.uk", "havegreatday.co.uk", "pomogite.co.uk", "fixtelega.co.uk",
+    "sadnews.co.uk", "onedaychamp.co.uk", "stopblocking.co.uk", "nothingthere.co.uk",
+};
 
 /* Настройки плагина: документ живёт, пока жив процесс, списки — указатели на его строки. */
 struct tg_settings {
     struct pkj *doc;
     const char **alt, **route, **dc, **warp;
     size_t alt_n, route_n, dc_n, warp_n;
-    int verbose;
+    int verbose, cf_balance, cf_priority, upstream_ipv6;
     int pick;               /* pick: подбирать пути ДЦ замером (умолчание схемы — да) */
 };
 
@@ -85,6 +97,18 @@ static void settings_load(const char *dir, struct tg_settings *s, char *path, si
     int b;
     if (pkj_bool(pkj_get(s->doc, "verbose"), &b) == 0) s->verbose = b;
     if (pkj_bool(pkj_get(s->doc, "pick"), &b) == 0) s->pick = b;
+    if (pkj_bool(pkj_get(s->doc, "cf_balance"), &b) == 0) s->cf_balance = b;
+    if (pkj_bool(pkj_get(s->doc, "cf_priority"), &b) == 0) s->cf_priority = b;
+    if (pkj_bool(pkj_get(s->doc, "upstream_ipv6"), &b) == 0) s->upstream_ipv6 = b;
+    if (pkj_bool(pkj_get(s->doc, "default_domains"), &b) == 0 && b) {
+        size_t count = sizeof public_domains / sizeof public_domains[0];
+        const char **v = realloc(s->alt, (s->alt_n + count) * sizeof(*v));
+        if (v) {
+            s->alt = v;
+            memcpy(v + s->alt_n, public_domains, sizeof public_domains);
+            s->alt_n += count;
+        } else fprintf(stderr, "steer[warn] tgws: нет памяти для встроенного пула\n");
+    }
 }
 
 static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
@@ -93,6 +117,9 @@ static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
     o->dc = s->dc;       o->dc_n = s->dc_n;
     o->warp = s->warp;   o->warp_n = s->warp_n;
     o->verbose = s->verbose;
+    o->upstream_ipv6 = s->upstream_ipv6;
+    o->cf_balance = s->cf_balance;
+    o->cf_priority = s->cf_priority;
 }
 
 /* ---- подбор путей ДЦ (настройка pick) -----------------------------------------------------------
@@ -116,18 +143,12 @@ static void settings_opts(const struct tg_settings *s, struct tgws_opts *o) {
 #define PICK_EVERY_S (6 * 3600)
 #define PICK_FIRST_S 5
 
-struct pick_job { int dc, media, direct; const char *dom; pid_t pid; long t0, ms; int ok; };
+struct pick_job { int dc, media, direct; const char *dom; pid_t pid; int64_t t0, ms; int ok; };
 
 struct pick_ctx {
     const char *conf;               /* каталог настроек: пробе — STEER_PLUGIN_CONF (адреса ДЦ) */
     const char **dom;  size_t dom_n;
 };
-
-static long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* Окружение пробы: своё, без STEER_EVENT_FD (иначе проба сказала бы ядру hello от имени моста) и с
  * каталогом настроек. */
@@ -140,7 +161,10 @@ static char **pick_env(const char *conf) {
     for (size_t i = 0; i < n; i++)
         if (strncmp(environ[i], "STEER_EVENT_FD=", 15) && strncmp(environ[i], "STEER_PLUGIN_CONF=", 18))
             e[k++] = environ[i];
-    if (conf && *conf && asprintf(&e[k], "STEER_PLUGIN_CONF=%s", conf) > 0) k++;
+    if (conf && *conf) {
+        if (asprintf(&e[k], "STEER_PLUGIN_CONF=%s", conf) < 0) { free(e); return NULL; }
+        k++;
+    }
     e[k] = NULL;
     return e;
 }
@@ -160,7 +184,7 @@ static int pick_spawn(struct pick_job *j, char **envp, posix_spawn_file_actions_
     argv[a++] = "--timeout";
     argv[a++] = PICK_TIMEOUT;
     argv[a] = NULL;
-    j->t0 = mono_ms();
+    j->t0 = steer_mono_ms();
     int rc = posix_spawn(&j->pid, "/proc/self/exe", fa, NULL, (char *const *)argv, envp);
     if (rc != 0) { j->pid = 0; errno = rc; return -1; }
     return 0;
@@ -171,41 +195,41 @@ static int pick_run(struct pick_job *jobs, size_t n, const char *conf) {
     char **envp = pick_env(conf);
     if (!envp) return -1;
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    for (int fd = 0; fd <= 2; fd++)
-        posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-    size_t next = 0, live = 0, done = 0;
-    int bad = 0;
-    while (done < n) {
+    int init = posix_spawn_file_actions_init(&fa);
+    int bad = init;
+    for (int fd = 0; !bad && fd <= 2; fd++)
+        bad = posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+    if (bad) fprintf(stderr, "steer[warn] tgws: подбор: не подготовить пробу (%s)\n", strerror(bad));
+    size_t next = 0, live = 0;
+    while (!bad && (next < n || live)) {
         while (live < PICK_PAR && next < n) {
             if (pick_spawn(&jobs[next], envp, &fa) != 0) {
                 fprintf(stderr, "steer[warn] tgws: подбор: проба не запускается (%s)\n", strerror(errno));
                 bad = 1;
-                jobs[next].ok = 0;
-                done++;
-            } else live++;
+                break;
+            }
+            live++;
             next++;
         }
         if (bad) break;
         int st;
         pid_t p = waitpid(-1, &st, 0);
-        if (p < 0) { if (errno == EINTR) continue; break; }
+        if (p < 0) { if (errno == EINTR) continue; bad = 1; break; }
         for (size_t i = 0; i < next; i++)
             if (jobs[i].pid == p) {
-                jobs[i].ms = mono_ms() - jobs[i].t0;
+                jobs[i].ms = steer_mono_ms() - jobs[i].t0;
                 jobs[i].ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
                 jobs[i].pid = 0;
                 live--;
-                done++;
                 break;
             }
     }
-    while (live) {          /* отказ запуска посреди круга: дождаться начатых */
-        int st;
-        if (waitpid(-1, &st, 0) < 0 && errno != EINTR) break;
-        live--;
+    /* При отказе посреди круга дожидаемся только своих незавершённых проб. */
+    for (size_t i = 0; live && i < next; i++) {
+        if (jobs[i].pid <= 0) continue;
+        while (waitpid(jobs[i].pid, NULL, 0) < 0 && errno == EINTR) {}
     }
-    posix_spawn_file_actions_destroy(&fa);
+    if (!init) posix_spawn_file_actions_destroy(&fa);
     for (size_t i = 0; envp[i]; i++)
         if (!strncmp(envp[i], "STEER_PLUGIN_CONF=", 18)) free(envp[i]);
     free(envp);
@@ -237,7 +261,8 @@ static void pick_once(const struct pick_ctx *c) {
             direct_n++;
             snprintf(lines[ln], sizeof lines[0], "%d direct", dc); lv[ln] = lines[ln]; ln++;
             snprintf(lines[ln], sizeof lines[0], "%dm direct", dc); lv[ln] = lines[ln]; ln++;
-            sl += (size_t)snprintf(said + sl, sl < sizeof said ? sizeof said - sl : 0, "%sДЦ%d напрямую", sl ? ", " : "", dc);
+            if (sl < sizeof said)
+                sl += (size_t)snprintf(said + sl, sizeof said - sl, "%sДЦ%d напрямую", sl ? ", " : "", dc);
             continue;
         }
         for (int media = 0; media <= (dc == 2); media++) {
@@ -250,7 +275,7 @@ static void pick_once(const struct pick_ctx *c) {
             lv[ln] = lines[ln];
             ln++;
             if (sl < sizeof said)
-                sl += (size_t)snprintf(said + sl, sizeof said - sl, "%sДЦ%d%s %s (%ld мс)", sl ? ", " : "", dc,
+                sl += (size_t)snprintf(said + sl, sizeof said - sl, "%sДЦ%d%s %s (%" PRId64 " мс)", sl ? ", " : "", dc,
                                        media ? "m" : "", best->dom, best->ms);
         }
     }
@@ -282,9 +307,9 @@ static void pick_start(const struct tgws_opts *o, const char *conf) {
     const char *all[1] = { o->domain };
     for (size_t i = 0; i < o->alt_n + 1; i++) {
         const char *d = i ? o->alt[i - 1] : all[0];
-        if (!d || !*d || !strcmp(d, "web.telegram.org")) continue;
+        if (!d || !*d || !strcasecmp(d, "web.telegram.org")) continue;
         int dup = 0;
-        for (size_t k = 0; k < c.dom_n; k++) dup |= !strcmp(c.dom[k], d);
+        for (size_t k = 0; k < c.dom_n; k++) dup |= !strcasecmp(c.dom[k], d);
         if (!dup) c.dom[c.dom_n++] = d;
     }
     pthread_t t;
@@ -292,9 +317,12 @@ static void pick_start(const struct tgws_opts *o, const char *conf) {
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&at, thread_stack(128 * 1024));
-    if (pthread_create(&t, &at, pick_thread, &c) != 0)
-        fprintf(stderr, "steer[warn] tgws: подбор путей не завёлся (%s) — пути из настроек\n", strerror(errno));
-    else
+    int rc = pthread_create(&t, &at, pick_thread, &c);
+    if (rc) {
+        fprintf(stderr, "steer[warn] tgws: подбор путей не завёлся (%s) — пути из настроек\n", strerror(rc));
+        free(c.dom);
+        c = (struct pick_ctx){0};
+    } else
         fprintf(stderr, "steer[info] tgws: подбор путей включён: доменов %zu, круг раз в %d ч\n", c.dom_n, PICK_EVERY_S / 3600);
     pthread_attr_destroy(&at);
 }

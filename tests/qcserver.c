@@ -38,7 +38,9 @@ static void on_stream(void *u, int64_t sid, const uint8_t *d, size_t n, int fin)
     if (n) g_last_ms = ms_now();
     if (fin) {
         uint8_t k = 'K';
-        qc_stream_send(g_q, sid, &k, 1, 1);
+        ssize_t rc = qc_stream_send(g_q, sid, &k, 1, 1);
+        fprintf(stderr, "qcserver: FIN sid=%lld bytes=%llu reply_rc=%zd\n",
+                (long long)sid, (unsigned long long)g_bytes, rc);
     }
 }
 static void on_dg(void *u, const uint8_t *d, size_t n) {
@@ -67,7 +69,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--idle")) idle = (unsigned)atoi(argv[i + 1]);
         else { fprintf(stderr, "qcserver: неизвестный ключ %s\n", argv[i]); return 2; }
     }
-    struct qc_ops ops = { NULL, on_stream, NULL, on_dg, on_closed };
+    struct qc_ops ops = { .on_stream_data = on_stream, .on_datagram = on_dg, .on_closed = on_closed };
     if (qc_listen(&sc, &ops, NULL, &g_q) != 0) { fprintf(stderr, "qcserver: не поднялся\n"); return 1; }
     printf("listening %u\n", qc_local_port(g_q));
     fflush(stdout);

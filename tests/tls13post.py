@@ -11,13 +11,13 @@ root = pathlib.Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
 p.add_argument("--wolfssl-library", required=True)
 p.add_argument("--sanitize", action="store_true")
-p.add_argument("--baseline", default="05742cc0f87a00f84dd43bd441cdcaa1fd10151c")
+p.add_argument("--baseline", default="v2.1.4")
 a = p.parse_args()
 lib = pathlib.Path(a.wolfssl_library).resolve()
 flags = shlex.split(pathlib.Path(str(lib) + ".cflags").read_text())
 cc = shlex.split(os.environ.get("CC", "cc"))
 includes = ["-Isrc/lib", "-Isrc/proto/tls", "-Isrc/proto/vless"]
-base = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-ffunction-sections", "-fdata-sections"]
+base = ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-ffunction-sections", "-fdata-sections"]
 san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if a.sanitize else []
 def run(args, **kw):
     subprocess.run(args, cwd=root, check=True, timeout=90, **kw)
@@ -35,6 +35,6 @@ with tempfile.TemporaryDirectory(prefix="steer-tls-post-") as path:
     (work / "tls13.h").write_bytes(old)
     # Existing lab wolfSSL archive is non-PIC; the consumer exports the real
     # crypto backend, while the new TLS DSO resolves those symbols at load time.
-    run(cc + base + san + includes + ["-fPIC", "-shared", "-DSTEER_TLS13_TEST", "src/proto/tls/tls13.c", "-o", str(work / "libtlsnew.so")])
-    run(cc + base + san + ["-I" + path, "-Isrc/lib", "tests/tls13oldconsumer.c", crypto, str(lib), "-rdynamic", "-L" + path, "-ltlsnew", "-Wl,-rpath," + path, "-Wl,--unresolved-symbols=ignore-in-shared-libs", "-pthread", "-lm", "-o", str(work / "old")])
+    run(cc + base + san + includes + ["-fPIC", "-shared", "-DSTEER_TLS13_TEST", "src/proto/tls/tls13.c", "src/proto/tls/certverify.c", "src/proto/tls/reality.c", "-pthread", "-o", str(work / "libtlsnew.so")])
+    run(cc + base + san + ["-I" + path, "-Isrc/lib", "tests/tls13oldconsumer.c", crypto, str(lib), "-rdynamic", "-L" + path, "-ltlsnew", "-Wl,-rpath," + path, "-pthread", "-lm", "-o", str(work / "old")])
     run([str(work / "old")], env=env)

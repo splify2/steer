@@ -136,6 +136,9 @@ inS ip addr add 10.0.1.2/24 dev wan1; inS ip addr add 10.0.2.2/24 dev tun1
 inS ip link set wan1 up; inS ip link set tun1 up
 inS ip addr add 192.0.2.53/32 dev lo; inS ip addr add 192.0.2.54/32 dev lo
 ip route add default via 10.0.1.2 dev wan0
+# Как в dnsup.sh: шлюз выхода есть, немеченый трафик к серверу остаётся на WAN.
+tungw() { ip route replace 198.51.100.254/32 via 10.0.2.2 dev tun0; }
+tungw
 sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null
 inS sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null
 nft add table inet steer_probe 2>/dev/null || skip "nf_tables недоступен"
@@ -380,6 +383,7 @@ sleep 0.3
 check "выход лёг: клиенту не адрес" "1" "$([ "$r" = timeout ] || [ "$r" = rcode2 ] && echo 1 || echo 0)"
 check "  в WAN за это время — ни пакета" "0" "$(($(rxs wan1) - w0))"
 ip link set tun0 up; ip addr add 10.0.2.1/24 dev tun0 2>/dev/null
+tungw
 "$BIN" apply --spec "$tmp/spec.yaml" $S >/dev/null 2>&1
 sleep 5
 check "выход вернулся: DoQ работает" fake "$(fake "$(ask d.doq.svc.test)")"

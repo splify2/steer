@@ -10,6 +10,7 @@
 #define STEER_PKTUN_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include "nodesel.h"
 #include "plugkit.h"
@@ -20,10 +21,17 @@ struct pk_pool {
     int active, by, interval_s, silence_s, pick, tolerance_ms, tol_set, by_set;
 };
 
+struct pk_node_choice {
+    const char *name;   /* NULL — номер, иначе точная строка из {conf} */
+    int index, missing;
+};
+
 struct pk_tun {
     const char *sub_file;       /* subscription — путь (x-path), строка {conf} */
-    int *nodes;                 /* выбранные номера узлов по порядку предпочтения; куча */
-    size_t nodes_n;
+    struct pk_node_choice *nodes;
+    size_t nodes_n, names_n;
+    int *chosen;        /* после чтения подписки: номера в порядке выбора, до фильтров */
+    size_t chosen_n, missing_n;
     unsigned transports;        /* биты TT_* (только у vless) */
     int insecure;
     struct node_exclude excl;   /* массивы в куче */
@@ -39,6 +47,11 @@ unsigned pk_transport_bit(const char *name);
 int pk_tun_load(const struct pk_out *o, struct pk_tun *t, char *err, size_t errn);
 /* Сочетания ключей (см. шапку). 0 — годится; -1 — причина в err. */
 int pk_tun_check(const struct pk_tun *t, char *err, size_t errn);
+
+/* Развернуть имена в номера пригодных узлов, один раз после чтения подписки. */
+void pk_nodes_resolve(struct pk_tun *t, size_t usable, const char *(*name_at)(size_t));
+/* Имена, которых нет в подписке: необязательное поле JSON или строка журнала. */
+void pk_missing_names(const struct pk_tun *t, FILE *f, int json);
 
 /* Порядок перебора узлов подписки: выбранные номера (в пределах usable) или все по порядку. */
 size_t pk_node_list(const struct pk_tun *t, size_t usable, int *dst, size_t max);

@@ -14,6 +14,13 @@ static int64_t injected;
 static int fired,arms;
 static int check_storage=1;
 static int64_t expected_due;
+static int starts;
+static int start_helper(struct helper *h, void *arg) {
+    assert(arg == &starts);
+    starts++;
+    h->pid = 42;
+    return 0;
+}
 int __real_timerfd_settime(int,int,const struct itimerspec *,struct itimerspec *);
 int __wrap_clock_gettime(clockid_t clock,struct timespec *t) {
     assert(clock==CLOCK_MONOTONIC);
@@ -38,6 +45,15 @@ static void boundary(int64_t start,long delay) {
     assert(loop_now_ms()==start&&helpers_now_ms()==start);
     struct helper h={0};h.started_ms=start;h.next_ms=start+delay;
     if(check_storage)assert(h.started_ms==start&&h.next_ms==expected_due);
+    struct helper fresh = {0};
+    struct helper_set set = { .h = &fresh, .n = 1, .cap = 1 };
+    int before = starts;
+    assert(helpers_due(&set, start_helper, &starts) == -1);
+    assert(starts == before + 1 && fresh.pid == 42);
+    fresh.pid = 0;
+    fresh.next_ms = expected_due;
+    assert(helpers_due(&set, start_helper, &starts) == delay);
+    assert(starts == before + 1);
     struct loop *l=loop_new();assert(l);
     struct loop_timer *t=loop_timer_new(l,done,NULL);assert(t);
     loop_timer_set(t,delay);assert(!loop_run(l));loop_timer_free(t);loop_free(l);

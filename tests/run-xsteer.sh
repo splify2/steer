@@ -18,10 +18,11 @@ umask 077
 SECS="${1:-6}"
 HUB=${STEER_HUB_BIN:-./build/steer-hub}
 EXT=${STEER_EXT_BIN:-./build/steer-ext}
-NSH=xs-hub
-NSA=xs-a
-NSB=xs-b
+NSH=xs-hub-$$
+NSA=xs-a-$$
+NSB=xs-b-$$
 WORK=
+CREATED=
 
 fail=0
 ok()   { printf '%-58s ok\n' "$1"; }
@@ -29,16 +30,15 @@ bad()  { printf '%-58s ПРОВАЛ\n' "$1"; fail=$((fail + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1"; printf '     хочу: %s\n     есть: %s\n' "$2" "$3"; fi; }
 
 cleanup() {
-    for ns in $NSH $NSA $NSB; do
-        pkill -f "netns $ns" 2>/dev/null || true
+    for ns in $CREATED; do
         ip netns pids $ns 2>/dev/null | xargs -r kill 2>/dev/null || true
         ip netns del $ns 2>/dev/null || true
     done
     if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
     return 0
 }
-trap cleanup EXIT INT TERM
-cleanup
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 [ "$(id -u)" = 0 ] || { echo "нужен root: стенд делает пространства имён и сырые сокеты"; exit 2; }
 [ -c /dev/net/tun ] || { echo "нет /dev/net/tun — туннель не поднять"; exit 2; }
@@ -50,7 +50,11 @@ WORK="$(mktemp -d)"
 chmod 700 "$WORK"
 
 # ---- сеть: хаб в центре, по veth к каждой пиру ------------------------------
-for ns in $NSH $NSA $NSB; do ip netns add $ns; ip -n $ns link set lo up; done
+for ns in $NSH $NSA $NSB; do
+    ip netns add "$ns" || exit 2
+    CREATED="$CREATED $ns"
+    ip -n "$ns" link set lo up || exit 2
+done
 # Пересылку в ядре ВЫКЛЮЧАЕМ явно, а не надеемся на умолчание: значение наследуется от
 # хозяйской системы при создании пространства, и на машине с включённой пересылкой стенд
 # проверял бы не то, что обещает. Связь пир↔пир обязана работать без неё — трафик разворачивает

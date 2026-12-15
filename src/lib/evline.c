@@ -144,7 +144,10 @@ void evline_emit(const char *ev, ...) {
         fprintf(stderr, "steer[warn] событие %s не влезло в трубу: %zu байт при пределе %d — потеряно\n",
                 ev, n, EVLINE_WRITE_MAX);
     if (mem && n > 0 && n <= EVLINE_WRITE_MAX) {
-        ssize_t w = write(g_fd, mem, n);
+        ssize_t w;
+        do {
+            w = write(g_fd, mem, n);
+        } while (w < 0 && errno == EINTR);
         if (w < 0 && errno == EPIPE && getenv("STEER_SUPD")) raise(SIGTERM);
     }
     free(mem);
@@ -168,6 +171,7 @@ static const char *parse_jstr(const char *p, char *out, size_t outsz) {
     size_t o = 0;
     while (*p && *p != '"') {
         unsigned char c = (unsigned char)*p;
+        if (c < 0x20) return NULL;
         if (c == '\\') {
             p++;
             if (!*p) return NULL;
@@ -190,6 +194,7 @@ static const char *parse_jstr(const char *p, char *out, size_t outsz) {
                 /* Свой писатель кодирует только исходный байт (0..0xff) в нижних двух шестнадцатеричных
                  * цифрах — старшая половина всегда 00. Значение вне этого — не наша строка, но не
                  * повод отказывать разбору целиком: кладём как есть, обрезав до байта. */
+                if (!(code & 0xff)) return NULL;   /* NUL скрыл бы хвост поля */
                 if (o + 1 < outsz) out[o++] = (char)(code & 0xff);
                 p += 5;
                 continue;
@@ -252,7 +257,6 @@ int evline_parse(const char *line, struct evline *out) {
     int have_ev = 0;
     for (;;) {
         p = skip_ws(p);
-        if (*p == '}') { p++; break; }
         const char *q = parse_jstr(p, tmp, cap);
         if (!q) goto bad;
         char *key = strdup(tmp);
@@ -276,10 +280,13 @@ int evline_parse(const char *line, struct evline *out) {
             p = r;
             if (add_field(out, key, EVLINE_STR, val, 0) != 0) goto bad;
         } else {
+            const char *digits = *p == '-' ? p + 1 : p;
+            if (!isdigit((unsigned char)*digits) ||
+                (*digits == '0' && isdigit((unsigned char)digits[1]))) { free(key); goto bad; }
             char *end = NULL;
             errno = 0;
             long iv = strtol(p, &end, 10);
-            if (end == p) { free(key); goto bad; }
+            if (errno == ERANGE || end == p) { free(key); goto bad; }
             if (add_field(out, key, EVLINE_INT, NULL, iv) != 0) goto bad;
             p = end;
         }
@@ -289,7 +296,7 @@ int evline_parse(const char *line, struct evline *out) {
         goto bad;
     }
     free(tmp);
-    if (have_ev) return 0;
+    if (have_ev && !p[strspn(p, " \t\r\n")]) return 0;
     evline_free(out);
     return -1;
 bad:

@@ -59,7 +59,7 @@ out="$($BIN status --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)
 # смешанный пул нужнее всего, и именно там старый движок молча уводит канал в blackhole.
 check "перечень умений напечатан" "1" \
       "$(printf '%s' "$out" | grep -c '"features":\[')"
-for f in lan_devices nodes pool active_device groups balance_by node_only group_only node_geo lat_score active_nodes block spec_json pool_latency dns_groups dns_other dns_fragment dns_h3; do
+for f in lan_devices nodes pool active_device groups balance_by node_only node_only_name node_names group_only node_geo lat_score active_nodes block spec_json pool_latency dns_groups dns_other dns_fragment dns_h3; do
     check "умение $f названо" "1" "$(printf '%s' "$out" | grep -c "\"$f\"")"
 done
 # schema остаётся единицей: перечень умений — не новая версия контракта, а рассказ о том, что
@@ -88,6 +88,32 @@ check "  состояние помощника — полем plugin.state" "1" 
       "$(printf '%s' "$outp" | grep -c '"state":{"pid":[0-9]*,"active":\[{"n":2,"name":"nl-2"}\],"want":1}}')"
 check "  и прежним полем протокола (vless)" "1" \
       "$(printf '%s' "$outp" | grep -c '}},"vless":{"pid":[0-9]*,"active":\[{"n":2,"name":"nl-2"}\],"want":1}')"
+printf '{"pid":%d,"exits":[{"node":"первый","ip":"203.0.113.1","cc":"DE","at":77},{"node":"другой","ip":"2001:db8::8","cc":"NL","at":78}]}\n' "$$" > "$tmp/state/plugin/vless/loc.status.json"
+outp="$("$BIN" status --spec "$tmp/spec.json" --state-dir "$tmp/state")"
+check "общий status: оба узла, адрес не из endpoint, время из наблюдения" '203.0.113.1 DE 77 2 2001:db8::8' \
+    "$(printf '%s' "$outp" | python3 -c 'import json,sys; o=json.load(sys.stdin)["outputs"]["loc"]; print(o["exit_ip"],o["exit_cc"],o["exit_at"],len(o["exits"]),o["exits"][1]["ip"])')"
+# У вложенной группы адрес берётся у выбранного листа; у warp — у члена, не из endpoint.
+cat > "$tmp/nested.yaml" <<EOF
+version: 2
+outputs:
+  loc: {kind: tunnel, protocol: vless, subscription: ./sub.txt, device: lo}
+  g: {kind: group, members: [loc]}
+  outer: {kind: group, members: [g], only: DE}
+  cf: {kind: warp, count: 2}
+EOF
+mkdir -p "$tmp/state/plugin/warpbox"
+printf '{"pid":%d,"members":[{"out":"cf.1","ip":"192.0.2.1","geo":{"ip":"198.51.100.1","seen_country":"FR","observed_at":80}}]}\n' "$$" > "$tmp/state/plugin/warpbox/cf.status.json"
+"${STEER:-./build/steer}" apply --dry-run --spec "$tmp/nested.yaml" --state-dir "$tmp/state" >/dev/null
+check "подготовлена спека с вложенной группой и WARP" 0 "$?"
+"$BIN" status --spec "$tmp/nested.yaml" --state-dir "$tmp/state" | python3 -c '
+import sys,json
+o=json.load(sys.stdin)["outputs"]
+assert o["outer"]["exit_ip"] == o["loc"]["exit_ip"] == "203.0.113.1"
+assert [(r["member"],r["node"]) for r in o["outer"]["exits"]] == [("g","первый"),("g","другой")]
+assert o["cf.1"]["exits"] == [{"node":"cf.1","ip":"198.51.100.1","cc":"FR","at":80}]
+assert o["outer"]["group"]["countries"]["sources"] == {"g":"exit"}
+assert o["cf.2"]["exits"] == [] and "exit_ip" not in o["cf.2"]'
+check "условия выбора IP группы и членов WARP" 0 "$?"
 printf '{"pid":999999999,"active":[]}\n' > "$tmp/state/plugin/vless/loc.status.json"
 outp="$($BIN status --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "  файл мёртвого процесса не печатается" "0" "$(printf '%s' "$outp" | grep -c '"vless":{')"
@@ -168,6 +194,22 @@ check "неписуемый снимок не отменяет ответ" "1" \
       "$(printf '%s' "$fastro" | grep -c '"outputs":{"loc"')"
 check "и памятью такой ответ не помечен" "0" \
       "$(printf '%s' "$fastro" | grep -c '"cached"')"
+
+# Один снимок помощника даёт сведения и для status, и для diag.
+mkdir -p "$tmp/state/plugin/xsteer"
+cat > "$tmp/xs.json" <<EOF_SPEC
+{"schema":1,"outputs":{"xm":{"kind":"xsteer","conf":"$tmp/xm.conf","device":"xs-home","on_fail":"direct"}},"channels":[]}
+EOF_SPEC
+printf '%s\n' '{"schema":1,"protocol":2,"node":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
+xs="$($BIN status --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "status передаёт сроки сертификата устройства" "1" "$(printf '%s' "$xs" | grep -c '"device_until":1893456000')"
+report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "diag показывает ноду и метку устройства" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*0123456789ab.*Ноутбук')"
+check "diag показывает срок сертификата в UTC" "1" "$(printf '%s' "$report" | grep -c '01.01.2030 00:00 UTC')"
+
+printf '%s\n' '{"schema":1,"protocol":2,"node":"aa.example.xst","node_id":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
+report="$($BIN diag --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"
+check "diag показывает имя ноды перед ID" "1" "$(printf '%s' "$report" | grep -c 'device_certificate.*aa.example.xst.*0123456789ab.*Ноутбук')"
 
 printf '\n%d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi

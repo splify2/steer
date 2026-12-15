@@ -19,14 +19,21 @@
 int vless_connect(const struct vless_node *node, struct transport *conn, int timeout_s);
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n);
+/* Short dial budget on recovery; no reduction of the HTTP response budget. */
+int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n);
+
+/* Для слежки: 0 — данные цели, 1 — транспорт ответил, цель не подтверждена,
+ * VLESS_PROBE_REFUSED — явный отказ узла; прочие отрицательные требуют подтверждения. */
+#define VLESS_PROBE_REFUSED (-1001)
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                       int (*cancel)(void *), void *cancel_arg);
 
 /* То же, но с замерами. Оба в миллисекундах, -1 если до этого шага не дошло:
  *
  *   handshake_ms — от начала TCP до готового транспорта (TCP + TLS + HTTP/2, если он есть).
  *                  Это цена ПОДКЛЮЧЕНИЯ к узлу, платится один раз;
  *   ttfb_ms      — от отправки запроса до первого байта ответа VLESS. Дочитывание
- *                  заголовка и ожидание полезных данных цели расходуют тот же срок
- *                  ожидания, но в TTFB не входят. Один заголовок — не успех пробы.
+ *                  заголовка расходует тот же срок ожидания, но в TTFB не входит.
  *
  * Именно ttfb, а не ICMP: пинг через наш TUN не ходит вовсе (ICMP мы не пересылаем), и
  * «пинг» через туннель был бы не тем, что измеряют. Здесь измеряется ровно тот путь, по

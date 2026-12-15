@@ -132,7 +132,9 @@ vmess_url() { # порт net path scy
 
 FAILS=0; SKIPS=0
 run() { # название ссылка tcp|udp порт
-	if out=$(timeout 30 "$PROBE" "$2" "$3" 127.0.0.1 "$4" 3 2>&1); then
+	expect=OK-PXY
+	[ "$3" != udp ] || expect=echo:
+	if out=$(PX_EXPECT="$expect" timeout 30 "$PROBE" "$2" "$3" 127.0.0.1 "$4" 3 2>&1); then
 		echo "  ok   $1"
 	else
 		echo "  FAIL $1"; echo "$out" | sed 's/^/       /'; FAILS=$((FAILS + 1))
@@ -145,10 +147,12 @@ run "ss aes-256-gcm tcp"    "ss://aes-256-gcm:sspass@localhost:$SS" tcp $HP
 run "ss aes-256-gcm udp"    "ss://aes-256-gcm:sspass@localhost:$SS" udp $UP
 run "ss 2022-aes-128 tcp"   "ss://2022-blake3-aes-128-gcm:$PSK16@localhost:$SS22" tcp $HP
 # 2022 UDP не поддержан (сессии/AES-ECB, docs/proxy.md) — узел обязан ОТКЛОНИТЬ датаграммы.
-if timeout 30 "$PROBE" "ss://2022-blake3-aes-128-gcm:$PSK16@localhost:$SS22" udp 127.0.0.1 $UP 2 >/dev/null 2>&1; then
-	echo "  FAIL ss 2022 udp должен отклоняться, а прошёл"; FAILS=$((FAILS + 1))
-else
+rc=0
+out=$(timeout 30 "$PROBE" "ss://2022-blake3-aes-128-gcm:$PSK16@localhost:$SS22" udp 127.0.0.1 "$UP" 2 2>&1) || rc=$?
+if [ "$rc" = 3 ] && printf '%s\n' "$out" | grep -q '^flow_open: отказ'; then
 	echo "  ok   ss 2022 udp отклонён (как задумано)"
+else
+	echo "  FAIL ss 2022 udp: ожидался отказ при открытии, код $rc"; FAILS=$((FAILS + 1))
 fi
 run "ss 2022-chacha tcp"    "ss://2022-blake3-chacha20-poly1305:$PSK32@localhost:$SS22C" tcp $HP
 run "ss 2022 multiuser tcp" "ss://2022-blake3-aes-128-gcm:$IPSK:$UPSK@localhost:$SSMU" tcp $HP
@@ -168,10 +172,29 @@ run "vmess aes-128-gcm udp" "$(vmess_url $VM tcp '' aes-128-gcm)" udp $UP
 run "vmess chacha tcp"      "$(vmess_url $VMC tcp '' chacha20-poly1305)" tcp $HP
 run "vmess over ws tcp"     "$(vmess_url $VMWS ws /vm aes-128-gcm)" tcp $HP
 
+# В одной записи три датаграммы, затем отдельная большая. Порядок прихода свободный.
+BURST=1 run "trojan udp: пачка и 1400 байт" "trojan://tp@localhost:$TR?security=tls&sni=test.example&pcs=$PCS" udp $UP
+BURST=1 run "ss udp: пачка и 1400 байт" "ss://aes-256-gcm:sspass@localhost:$SS" udp $UP
+BURST=1 run "socks5 udp: пачка и 1400 байт" "socks5://su:sp@localhost:$SK" udp $UP
+BURST=1 run "vmess udp: пачка и 1400 байт" "$(vmess_url $VM tcp '' aes-128-gcm)" udp $UP
+
+# Исправная связь и неверное содержимое не должны давать зелёный результат.
+for proto in tcp udp; do
+	port=$HP
+	[ "$proto" != udp ] || port=$UP
+	rc=0
+	out=$(PX_EXPECT=wrong timeout 15 "$PROBE" "socks5://su:sp@localhost:$SK" "$proto" 127.0.0.1 "$port" 1 2>&1) || rc=$?
+	if [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -q 'ответ не совпал'; then
+		echo "  ok   $proto: неверный ответ отвергнут"
+	else
+		echo "  FAIL $proto: не распознали неверный ответ"; FAILS=$((FAILS + 1))
+	fi
+done
+
 # Отправка под давлением: 4 МБ в медленный приёмник. Полный буфер сокета — не отказ: кусок либо
 # уходит целиком, либо SEND_AGAIN и повтор, но не SEND_FATAL посреди потока.
 run_up() { # название ссылка
-	if out=$(UPLOAD=4000000 timeout 60 "$PROBE" "$2" tcp 127.0.0.1 "$SINK" 2>&1); then
+	if out=$(PX_EXPECT="GOT 4000000" UPLOAD=4000000 timeout 60 "$PROBE" "$2" tcp 127.0.0.1 "$SINK" 2>&1); then
 		echo "  ok   $1"
 	else
 		echo "  FAIL $1"; echo "$out" | tail -3 | sed 's/^/       /'; FAILS=$((FAILS + 1))

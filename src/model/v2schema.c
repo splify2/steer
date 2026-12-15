@@ -212,16 +212,17 @@ static void put_needs(struct jn *n, const char *needs) {
     snprintf(val, sizeof(val), "%.*s", (int)(colon - needs), needs);
     struct jn *o = jobj();
     jset(o, val, jlist(colon + 1, 0));
-    jset(n, "x-needs", o);
     /* jlist делит по «|», соседи в таблице — через «,»: переведём. */
     struct jn *l = jget(o, val);
     if (l && l->n == 1 && strchr(l->c[0]->s, ',')) {
         char *src = strdup(l->c[0]->s), *sp = NULL, *tok;
+        if (!src) { g_oom = 1; jfree(o); return; }
         struct jn *a = jarr();
         for (tok = strtok_r(src, ",", &sp); tok; tok = strtok_r(NULL, ",", &sp)) jpush_str(a, tok);
         free(src);
         jset(o, val, a);
     }
+    jset(n, "x-needs", o);
 }
 
 static void put_path(struct jn *n, const struct v2key *k) {
@@ -236,6 +237,7 @@ static struct jn *dns_entity_node(void);
 /* Значения enum ключа с поправкой на платформу (zapret — не на телефоне). */
 static struct jn *key_enum(const struct v2key *k, int as_num) {
     if (!k->en) return NULL;
+    if (!strcmp(k->key,"userspace") && !strcmp(plat()->name,"android")) return jlist("auto|required",0);
     if (!strcmp(k->key, "on_fail") && !plat()->zapret) {
         char buf[64] = "";
         for (const char *p = k->en; *p; ) {
@@ -295,9 +297,14 @@ static struct jn *key_node(const struct v2key *k) {
         put_path(it, k);
         put_ref(it, k);
         jset(n, "items", it);
+        /* jset забирает узел и при отказе освобождает его. */
+        it = jget(n, "items");
         if (k->min_items) jset_int(n, "minItems", k->min_items);
         if (k->max_items) jset_int(n, "maxItems", k->max_items);
-        jset_true(n, "x-one-or-list");
+        if (k->scope == V2S_OUT && (!strcmp(k->key,"tags") || !strcmp(k->key,"members_tags"))) {
+            jset_int(it,"minLength",1); jset_int(it,"maxLength",32);
+            jset_str(it,"pattern","^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+        } else jset_true(n, "x-one-or-list");
         break;
     }
     case VT_INTS: {
@@ -403,7 +410,7 @@ static const struct { const char *name, *hint; } KIND_HINT[] = {
     { "direct", "Не маршрутизировать: трафик идёт обычным путём." },
     { "block", "Блок: трафик правила не пропускается." },
     { "interface", "Устройство системы: WireGuard, PPPoE и другие." },
-    { "awg", "AmneziaWG: устройство заводит ядро." },
+    { "awg", "AmneziaWG и WireGuard в ядре Linux или через TUN." },
     { "group", "Группа выходов: выбор члена по порядку, задержке, вручную или балансом." },
 };
 
@@ -449,7 +456,7 @@ static struct jn *entity_example(const struct jn *props, const struct jn *req) {
         else jprint(m, ex, 0);
     }
     fputc('}', m);
-    fclose(m);
+    if (fclose(m) || !buf) { free(buf); g_oom = 1; return NULL; }
     struct jn *r = jraw(buf);
     free(buf);
     return r;
@@ -483,7 +490,7 @@ static struct jn *variant_node(const struct kind_ops *kd, int group, const char 
         for (size_t r = 0; r < sizeof(KIND_RULE) / sizeof(KIND_RULE[0]); r++)
             if (!strcmp(KIND_RULE[r].variant, variant) && !strcmp(KIND_RULE[r].key, k->key) && KIND_RULE[r].en)
                 jset(n, "enum", jlist(KIND_RULE[r].en, 0));
-        if (k->who == W_ALL) {
+        if (!strcmp(k->key,"kind")) {
             jset_str(n, "const", kind);
             jset_str(n, "description", "Вид выхода.");
         } else if (k->who == W_PROTOCOL) {
@@ -504,7 +511,13 @@ static struct jn *variant_node(const struct kind_ops *kd, int group, const char 
         if (need) jpush_str(req, k->key);
     }
     jset(o, "properties", props);
-    jset(o, "x-example", entity_example(props, req));
+    props = jget(o, "properties");
+    if (group) {
+        jset_raw(o,"anyOf","[{\"required\":[\"members\"]},{\"required\":[\"members_tags\"]}]");
+        struct jn *keys=jlist("kind|members",0);
+        jset(o,"x-example",entity_example(props,keys));
+        jfree(keys);
+    } else jset(o,"x-example",entity_example(props,req));
     if (req && req->n) jset(o, "required", req);
     else jfree(req);
     jset_raw(o, "additionalProperties", "false");
@@ -656,7 +669,7 @@ static struct jn *outputs_entity(void) {
         struct jn *sp = jget(vars->c[i], "x-spec");
         struct jn *k = jget(sp, "kind"), *p = jget(sp, "protocol");
         int seen = 0;
-        for (size_t j = 0; k && j < kinds->n; j++) if (!strcmp(kinds->c[j]->s, k->s)) seen = 1;
+        for (size_t j = 0; k && kinds && j < kinds->n; j++) if (!strcmp(kinds->c[j]->s, k->s)) seen = 1;
         if (k && !seen) jpush_str(kinds, k->s);
         if (p) jpush_str(protos, p->s);
     }

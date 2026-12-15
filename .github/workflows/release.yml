@@ -43,6 +43,11 @@ concurrency:
 
 jobs:
   build:
+    env:
+      GIT_AUTHOR_NAME: xyzmean
+      GIT_AUTHOR_EMAIL: 163691714+xyzmean@users.noreply.github.com
+      GIT_COMMITTER_NAME: xyzmean
+      GIT_COMMITTER_EMAIL: 163691714+xyzmean@users.noreply.github.com
     runs-on: ubuntu-latest
     # Десять архитектур, и под каждую wolfSSL компилируется заново (один раз на архитектуру:
     # архив ложится в build/wolfssl-obj и переживает четыре роли сборки).
@@ -117,7 +122,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: splify2/plugin-sdk
-          ref: ${{ vars.PLUGIN_SDK_REF || 'main' }}
+          ref: 644867b57644dd9129dfc67d3e5fa66c5dfa2e47
           path: .plugin-sdk
       - uses: actions/setup-go@v5
         with:
@@ -161,6 +166,8 @@ jobs:
           ref: ${{ inputs.nano_protocols_ref }}
           path: .nano-protocols
           persist-credentials: false
+      - name: Инструменты сетевых стендов
+        run: sudo apt-get update -qq && sudo apt-get install -y nftables iproute2 iputils-ping conntrack ethtool
 
       - name: Стенды
         run: |
@@ -257,6 +264,7 @@ jobs:
           ls -la out/
 
       - name: Стенды расширенной части на настоящей wolfSSL (внутри образа сборки)
+        # Отказ криптографических стендов блокирует публикацию.
         run: |
           set -eu
           set -o pipefail
@@ -288,6 +296,19 @@ jobs:
           grep -q 'ext-test: все стенды прошли' /tmp/ext-test.log || {
             echo "::error::стенды расширенной части в этом релизе не прогнаны до конца — смотрите лог шага"
             exit 1; }
+
+      - name: Проверить слияние с опубликованным индексом плагинов
+        if: ${{ !inputs.prerelease }}
+        run: |
+          set -eu
+          site="$RUNNER_TEMP/protocol-index-preflight"
+          mkdir -p "$site"
+          index_rev=$(git ls-remote --exit-code --heads https://github.com/splify2/plugins refs/heads/gh-pages | cut -f1)
+          test -n "$index_rev"
+          curl -fsSL --retry 3 -o "$site/index.json" "https://raw.githubusercontent.com/splify2/plugins/$index_rev/index.json"
+          INDEX_SLUG=splify2/plugins INDEX_ID=splify2 INDEX_NAME=splify2 \
+            INDEX_KEY="$S2P_KEY_INDEX" PUBS="$S2P_KEYS/sec/protocols.pub" \
+            ARCHIVES=out META=out/s2p-meta.json DRY_RUN="$site" sh .plugin-sdk/tools/publish-index.sh
 
       - name: Текст выпуска
         # Один текст на два выпуска: этот файл идёт и в выпуск здесь, и в splify2/releases

@@ -53,7 +53,7 @@ struct wr {
     int over;
 };
 static void w_bytes(struct wr *w, const void *d, size_t n) {
-    if (w->over || w->n + n > w->cap) { w->over = 1; return; }
+    if (w->over || n > w->cap - w->n) { w->over = 1; return; }
     if (n) memcpy(w->p + w->n, d, n);
     w->n += n;
 }
@@ -67,14 +67,12 @@ static void w_vi(struct wr *w, uint64_t v) {
 static void w_pad(struct wr *w, size_t n) {
     /* Набивка — печатные знаки: сервер её не читает, а в отладочном журнале эталона видно, что это. */
     static const char al[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    uint8_t r[64];
-    while (n) {
-        size_t k = n < sizeof r ? n : sizeof r;
-        if (getrandom(r, k, 0) != (ssize_t)k) memset(r, 0x55, k);
-        for (size_t i = 0; i < k; i++) r[i] = (uint8_t)al[r[i] % (sizeof al - 1)];
-        w_bytes(w, r, k);
-        n -= k;
-    }
+    if (!n) return;
+    if (w->over || n > w->cap - w->n) { w->over = 1; return; }
+    uint8_t *r = w->p + w->n;
+    if (getrandom(r, n, 0) != (ssize_t)n) memset(r, 0x55, n);
+    for (size_t i = 0; i < n; i++) r[i] = (uint8_t)al[r[i] % (sizeof al - 1)];
+    w->n += n;
 }
 
 /* ---- управляющий поток HTTP/3 --------------------------------------------------------------- */
@@ -137,20 +135,18 @@ size_t hy2_auth_request(uint8_t *out, size_t cap, const char *auth, uint64_t rx_
     char rx[24];
     snprintf(rx, sizeof rx, "%llu", (unsigned long long)rx_bps);
     w_field(&s, "hysteria-cc-rx", rx);
-    /* Набивка: значение из pad знаков. Собирается отдельно — w_field берёт строку. */
-    {
-        char padv[256];
-        size_t k = pad < sizeof padv - 1 ? pad : sizeof padv - 1;
-        struct wr p = { (uint8_t *)padv, sizeof padv - 1, 0, 0 };
-        w_pad(&p, k);
-        padv[p.n] = '\0';
-        w_field(&s, "hysteria-padding", padv);
-    }
-    if (s.over) return 0;
+    /* Длина секции включает набивку. Её саму сразу пишем в выходной
+     * буфер, без временной строки и без обрезания на 255-м знаке. */
+    static const char name[] = "hysteria-padding";
+    w_qint(&s, 0x20, 3, sizeof name - 1);
+    w_bytes(&s, name, sizeof name - 1);
+    w_qint(&s, 0, 7, pad);
+    if (s.over || pad > cap || s.n > cap - pad) return 0;
     struct wr w = { out, cap, 0, 0 };
     w_u8(&w, 0x01);                         /* HEADERS */
-    w_vi(&w, s.n);
+    w_vi(&w, s.n + pad);
     w_bytes(&w, sec, s.n);
+    w_pad(&w, pad);
     return w.over ? 0 : w.n;
 }
 
@@ -273,10 +269,11 @@ static int note_header(struct hy2_auth_resp *r, const char *name, const char *va
             r->status = (val[0] - '0') * 100 + (val[1] - '0') * 10 + val[2] - '0';
         } else r->status = atoi(val);
     }
-    else if (!strcasecmp(name, "hysteria-udp")) r->udp = !strcasecmp(val, "true");
+    else if (!strcasecmp(name, "hysteria-udp"))
+        r->udp = !strcmp(val, "1") || !strcasecmp(val, "t") || !strcasecmp(val, "true");
     else if (!strcasecmp(name, "hysteria-cc-rx")) {
         if (!strcasecmp(val, "auto")) r->rx_auto = 1;
-        else r->rx = strtoull(val, NULL, 10);
+        else r->rx = strspn(val, "0123456789") == strlen(val) ? strtoull(val, NULL, 10) : 0;
     }
     return 0;
 }
@@ -345,7 +342,9 @@ static int auth_response(const uint8_t *d, size_t n, struct hy2_auth_resp *r, co
         if (type == 0x01) {
             if (qpack_section(d + off + hdr, (size_t)len, r, why, strict) != 0) return -1;
             if (!r->status) { if (why) *why = "в ответе нет :status"; return -1; }
-            return 1;
+            if (!strict || r->status >= 200) return 1;
+            /* За промежуточными HEADERS придёт окончательный ответ со своими полями. */
+            memset(r, 0, sizeof *r);
         }
         if (type == 0x00) { if (why) *why = "данные раньше заголовков ответа"; return -1; }
         off += hdr + (size_t)len;                       /* незнакомый кадр, GREASE — пропустить */
@@ -641,19 +640,22 @@ size_t hy2_gecko_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
     size_t clen = m - GK_HDR - pad;
     if (clen > GK_CHUNK) return 0;
     uint64_t now = gk_now_ms();
-    struct hy2_gecko_slot *s = NULL, *free_s = NULL, *old = &g->slot[0];
+    struct hy2_gecko_slot *s = NULL, *use = &g->slot[0];
     for (int i = 0; i < HY2_GECKO_SLOTS; i++) {
         struct hy2_gecko_slot *c = &g->slot[i];
         if (c->used && now - c->at_ms > GK_TTL_MS) c->used = 0;     /* протухшая сборка */
         if (c->used && c->msgid == msgid) s = c;
-        if (!c->used && !free_s) free_s = c;
-        if (c->at_ms < old->at_ms) old = c;
+        if (!c->used) use = c;
     }
     if (s && s->total != total) return 0;                   /* несогласованное число кусков */
     if (!s) {
-        s = free_s ? free_s : old;                          /* нет места — вытесняем самую старую */
-        if (!s->buf) s->buf = malloc((size_t)8 * GK_CHUNK);
-        if (!s->buf) return 0;
+        /* Новая сборка в хвосте. При равном времени приёма порядок
+         * сохраняется. Сдвигаем только описания, сами куски остаются на месте. */
+        uint8_t *buf = use->buf ? use->buf : malloc((size_t)8 * GK_CHUNK);
+        if (!buf) return 0;
+        s = &g->slot[HY2_GECKO_SLOTS - 1];
+        if (use != s) memmove(use, use + 1, (size_t)(s - use) * sizeof *s);
+        s->buf = buf;
         s->used = 1; s->msgid = msgid; s->total = total; s->got = 0; s->at_ms = now;
         memset(s->len, 0, sizeof s->len);
     }
@@ -764,7 +766,7 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
     *total = 0;
     if (!m->nfrag || m->frag >= m->nfrag || m->n > 65507 || (!m->data && m->n)) return NULL;
     if(!memchr(m->addr,0,sizeof m->addr))return NULL;
-    struct hy2_rasm *r = NULL, **pp = head;
+    struct hy2_rasm *r = NULL, **pp = head, **oldest = head;
     unsigned count = 0;
     while (*pp) {
         struct hy2_rasm *c = *pp;
@@ -776,14 +778,12 @@ uint8_t *hy2_rasm_feed(struct hy2_rasm **head, const struct hy2_udp_msg *m, uint
             *pp = c->next; rasm_free_one(c); continue;
         }
         if (c->pkt == m->pkt) r = c;
+        oldest = pp;  /* новые сборки идут в голову, в том числе в одну миллисекунду */
         count++;
         pp = &c->next;
     }
     if (!r) {
         if (count >= HY2_RASM_MAX) {
-            struct hy2_rasm **oldest = head;
-            for (pp = head; *pp; pp = &(*pp)->next)
-                if ((*pp)->t < (*oldest)->t) oldest = pp;
             struct hy2_rasm *old = *oldest;
             *oldest = old->next; rasm_free_one(old);
         }

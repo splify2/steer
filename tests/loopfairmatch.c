@@ -5,10 +5,31 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
+static int interrupt_wait, fail_epoll;
+pid_t __real_waitpid(pid_t, int *, int);
+pid_t __wrap_waitpid(pid_t pid, int *st, int flags) {
+    if (interrupt_wait && flags == WNOHANG) {
+        interrupt_wait = 0;
+        errno = EINTR;
+        return -1;
+    }
+    return __real_waitpid(pid, st, flags);
+}
+int __real_epoll_create1(int);
+int __wrap_epoll_create1(int flags) {
+    if (fail_epoll) { errno = EMFILE; return -1; }
+    return __real_epoll_create1(flags);
+}
+static void reaped(struct loop *l, pid_t pid, int status, void *arg) {
+    (void)pid; (void)arg;
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 23);
+    loop_stop(l, 0);
+}
 struct state {int fd, calls, completed, bad;struct loop_timer *neighbor,*rescheduled;};
 static void spinning(struct loop *l,struct loop_timer *timer,void *arg) {
     (void)l;struct state *s=arg;s->calls++;
@@ -78,6 +99,18 @@ static void check_order(struct loop *l) {
 
 static void run_case(int which) {
     alarm(2);
+    if (which == 9) {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGHUP);
+        assert(!sigprocmask(SIG_SETMASK, &mask, NULL));
+        fail_epoll = 1;
+        assert(!loop_new());
+        assert(!sigprocmask(SIG_SETMASK, NULL, &mask));
+        assert(sigismember(&mask, SIGHUP) && !sigismember(&mask, SIGTERM) &&
+               !sigismember(&mask, SIGINT) && !sigismember(&mask, SIGCHLD));
+        return;
+    }
     struct loop *loop=loop_new();assert(loop);
     struct state s={.fd=-1};
     if(which==0){
@@ -105,6 +138,13 @@ static void run_case(int which) {
         loop_fd_del(loop,s.fd);close(s.fd);
     }else if(which==4){
         check_order(loop);
+    }else if(which==8){
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) _exit(23);
+        interrupt_wait = 1;
+        assert(!loop_child(loop, pid, reaped, NULL));
+        assert(!loop_run(loop) && !interrupt_wait);
     }else{
         struct loop_timer *first=loop_timer_new(loop,forbidden,&s);
         struct loop_timer *next=loop_timer_new(loop,stopping,&s);
@@ -119,7 +159,8 @@ static void run_case(int which) {
 }
 int main(void) {
     const char *names[]={"ready fd survives zero-delay timer chain","stop is honored inside rearming timer","timer callbacks safely delete/rearm/create neighbors","large due batch yields and remaining timers complete",
-        "overdue timers follow deadline then reverse registration order","postpone earliest","stop earliest","free earliest"};
+        "overdue timers follow deadline then reverse registration order","postpone earliest","stop earliest","free earliest",
+        "один SIGCHLD при прерванном waitpid", "маска сигналов после отказа loop_new"};
     int failures=0;
     for(size_t i=0;i<sizeof(names)/sizeof(names[0]);i++){
         fflush(NULL);

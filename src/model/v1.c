@@ -30,6 +30,7 @@
 #include "check.h"
 #include "v1.h"
 #include "plugin.h"
+#include "offkinds.h"
 #include "plugutil.h"
 #include "ynode.h"
 
@@ -281,6 +282,8 @@ static int v1_plugin_kind(struct spec *s, struct output *o, const char *kind, co
     const char *v2 = NULL;
     for (size_t i = 0; i < sizeof(V1_PLUGIN_KIND) / sizeof(V1_PLUGIN_KIND[0]); i++)
         if (!strcmp(V1_PLUGIN_KIND[i].v1, kind)) v2 = V1_PLUGIN_KIND[i].v2;
+    if (!v2 && k->opts_file[0] && (official_kind_plugin(kind) || plugin_kind_find(kind)))
+        return err_set(e, "outputs.%s: вид плагина требует version: 2; перенесите параметры opts_file в ключи выхода", o->name);
     if (!v2) return 1;
     struct sbuf b = { 0 };
     sb_str(&b, "{");
@@ -424,6 +427,10 @@ static int parse_outputs(struct js *j, struct spec *s, struct err *e) {
             }
             else if (!strcmp(key, "obfs")) { if (parse_obfs(j, o.name, &k.obfs, e) != 0) return -1; }
             else if (!strcmp(key, "sub_file")) { if (js_str(j, k.sub_file, sizeof(k.sub_file), e) != 0 && e->msg[0]) return -1; }
+            else if (!strcmp(key, "userspace")) {
+                if (js_str(j, k.userspace, sizeof k.userspace, e) || !*k.userspace)
+                    return err_set(e, "outputs.%s: userspace — auto, required или off", o.name);
+            }
             else if (!strcmp(key, "conf")) { if (js_str(j, k.conf, sizeof(k.conf), e) != 0 && e->msg[0]) return -1; }
             /* Файл настройки внешнего модуля DPI (recheck). Отдельным ключом, а не переиспользованным
              * `conf`: у xsteer там конфигурация в стиле wg с приватным ключом, и одно имя для
@@ -563,7 +570,7 @@ static int parse_outputs(struct js *j, struct spec *s, struct err *e) {
             legacy = 1;
         }
         if (kd->absent) {
-            static char msg[256];
+            char msg[256];
             snprintf(msg, sizeof(msg), "outputs.%s: %s", o.name, kd->absent);
             return err_set(e, "%s", msg);
         }
@@ -584,6 +591,8 @@ static int parse_outputs(struct js *j, struct spec *s, struct err *e) {
          * движку не дотянуться иначе. У vless свой транспорт внутри движка (и свои
          * средства маскировки — Reality), у xsteer он свой и поддельный TCP уже внутри
          * него, у direct транспорта нет вовсе. Режим потока — свойство транспорта xsteer. */
+        if (k.userspace[0] && !(kd->keys & KK_USERSPACE))
+            return err_set(e, "outputs.%s: userspace есть только у kind=awg", o.name);
         if (k.obfs.on && !(kd->keys & KK_OBFS))
             return err_set(e, "outputs.%s: obfs есть только у kind=interface", o.name);
         if (!legacy && (k.stream || k.stream_port) && !(kd->keys & KK_STREAM))
@@ -686,7 +695,7 @@ static int chan_store(struct spec *s, struct v1_ctx *x, const struct v1_chan *c,
         for (int k = 0; k < 3; k++)
             for (size_t f = 0; f < fn[k]; f++)
                 if (!spec_path_ok(fs[k][f])) {
-                    static char msg[400];
+                    char msg[400];
                     snprintf(msg, sizeof(msg), "channels.%.40s: путь списка «%.200s» — в нём «|», управляющий "
                              "символ или начало «dns:»; переименуйте файл", c->name, fs[k][f]);
                     return err_set(e, "%s", msg);
@@ -706,6 +715,17 @@ static int chan_store(struct spec *s, struct v1_ctx *x, const struct v1_chan *c,
     snprintf(x->out[i], sizeof(x->out[i]), "%s", c->out);
     x->allow_all[i] = (unsigned char)c->allow_all;
     x->l4_written[i] = (unsigned char)c->l4_written;
+    return 0;
+}
+
+/* «Да» от jshn — ровно true или 1. js_skip пропускает и пробелы до запятой. */
+static int match_flag(struct js *j, int *value, struct err *e) {
+    js_ws(j);
+    const char *v = j->p;
+    if (js_skip(j, e) != 0) return -1;
+    size_t n = (size_t)(j->p - v);
+    while (n && strchr(" \t\n\r", v[n - 1])) n--;
+    *value = (n == 4 && !memcmp(v, "true", 4)) || (n == 1 && *v == '1');
     return 0;
 }
 
@@ -879,8 +899,8 @@ static int parse_channels(struct js *j, struct spec *s, struct v1_ctx *x, struct
                      * канал, чьё `any` не понято, объявляется «не подходящим ни к чему» и
                      * роняет всю спеку. Ошибка при этом выглядит как «сплошной канал не
                      * работает», хотя написан он верно. */
-                    else if (!strcmp(mk, "any")) { js_ws(j); c.any = (*j->p == 't' || *j->p == '1'); if (js_skip(j, e) != 0) return -1; }
-                    else if (!strcmp(mk, "allow_all")) { js_ws(j); c.allow_all = (*j->p == 't' || *j->p == '1'); if (js_skip(j, e) != 0) return -1; }
+                    else if (!strcmp(mk, "any")) { if (match_flag(j, &c.any, e) != 0) return -1; }
+                    else if (!strcmp(mk, "allow_all")) { if (match_flag(j, &c.allow_all, e) != 0) return -1; }
                     else { if (js_skip(j, e) != 0) return -1; }
                     js_ws(j);
                     if (*j->p == ',') { j->p++; js_ws(j); }
@@ -924,22 +944,19 @@ static int parse_channels(struct js *j, struct spec *s, struct v1_ctx *x, struct
 
 /* Проверка `via` (over модели) — spec_check_outputs в check.c, общая с v2: смысл и отказы там. */
 
-/* Что из каналов понадобится проверкам после разбора всего документа (см. struct v1_ctx). Растёт
- * с числом каналов и отдаётся после разбора (spec_parse_v1); файловый static, а не локальный —
- * чтобы обёртка освободила его на любом из десятков выходов с отказом. */
-static struct v1_ctx x;
-static int v1_parse(const char *text, struct spec *s, struct err *e);
+/* Контекст принадлежит одному разбору. Обёртка освобождает его при любом выходе. */
+static int v1_parse(const char *text, struct spec *s, struct v1_ctx *x, struct err *e);
 
 int spec_parse_v1(const char *text, struct spec *s, struct err *e) {
-    ctx_free(&x);
-    int rc = v1_parse(text, s, e);
+    struct v1_ctx x = {0};
+    int rc = v1_parse(text, s, &x, e);
     ctx_free(&x);
     if (rc == 0) rc = check_mark_slots(s, e);
     if (rc != 0) err_fallback(e, "spec.v1_error");      /* текст v1 — в подстановке 1 как есть */
     return rc;
 }
 
-static int v1_parse(const char *text, struct spec *s, struct err *e) {
+static int v1_parse(const char *text, struct spec *s, struct v1_ctx *x, struct err *e) {
     struct js j = { text };
     long schema = -1;
     /* Какой из двух форм записано локальное устройство. Нужно, чтобы отличить «поля нет» от
@@ -961,7 +978,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
             schema = v;
         }
         else if (!strcmp(key, "outputs")) { if (parse_outputs(&j, s, e) != 0) return -1; }
-        else if (!strcmp(key, "channels")) { if (parse_channels(&j, s, &x, e) != 0) return -1; }
+        else if (!strcmp(key, "channels")) { if (parse_channels(&j, s, x, e) != 0) return -1; }
         /* Клиенты по умолчанию — адресами (`lan` модели). */
         else if (!strcmp(key, "from_default")) {
             if (v1_strs64(s, &j, &s->lan.from, &s->lan.from_n, e) != 0 && e->msg[0]) return -1;
@@ -1064,7 +1081,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
      * выключенный канал этому ничуть не мешает. */
     if (schema == 1)
         for (size_t i = 0; i < s->rule_n; i++)
-            if (x.l4_written[i]) {
+            if (x->l4_written[i]) {
                 /* Буфер с запасом: строка русская, в UTF-8 это два байта на букву, и
                  * обрезка по границе буфера разрубила бы букву посередине. */
                 char msg[400];
@@ -1098,7 +1115,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
      * человеку нужны, хуже, чем не направлять ничего. */
     for (size_t i = 0; i < s->rule_n; i++) {
         size_t k = 0;
-        for (; k < s->out_n; k++) if (!strcmp(x.out[i], s->out[k].name)) break;
+        for (; k < s->out_n; k++) if (!strcmp(x->out[i], s->out[k].name)) break;
         if (k == s->out_n) return err_set(e, "channel %s points at an output that does not exist", s->rule[i].name);
         s->rule[i].out = (int)k;
     }
@@ -1128,7 +1145,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
      * «записи нет» (выбрасывается ниже). */
     for (size_t k = 0; k < s->lan.from_n; k++)
         if (s->lan.from[k][0] && !spec_line_family(s->lan.from[k])) {
-            static char msg[300];
+            char msg[300];
             snprintf(msg, sizeof(msg), "from_default: «%.60s» — не адрес IPv4 или IPv6, не подсеть и не диапазон",
                      s->lan.from[k]);
             return err_set(e, "%s", msg);
@@ -1138,7 +1155,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
         for (size_t k = 0; k < cl->from_n; k++) {
             const char *v = cl->from[k];
             if (!v[0] || from_is_local(v) || spec_is_mac(v) || spec_line_family(v)) continue;
-            static char msg[300];
+            char msg[300];
             snprintf(msg, sizeof(msg), "from: «%.60s» — не адрес IPv4 или IPv6, не подсеть, не диапазон и не MAC", v);
             return err_set(e, "%s", msg);
         }
@@ -1148,7 +1165,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
         /* Свой клиент правила (его `from` у канала v1) — изменяемый: пустые строки из него
          * выбрасываются ниже. Нет своего — «кто» по умолчанию; тогда и пустого `from` нет. */
         struct spec_client *cl = c->clients_n ? &s->client[c->clients[0]] : NULL;
-        static struct spec_client none;
+        struct spec_client none = {0};
         struct spec_client *cf = cl ? cl : &none;
         const struct spec_list *l = rule_list(s, c);
         /* Выключенное правило не проверяем: оно не действует, а отказ применить спеку из-за
@@ -1216,7 +1233,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
                             "«кому» остальное", c->name);
                     continue;
                 }
-                static char msg[300];
+                char msg[300];
                 if (from_uid_range(cf->from[k], &lo, &hi) != 0) {
                     snprintf(msg, sizeof(msg), "канал %.40s: «%.40s» — не UID приложения "
                              "(want uid:N or uid:N-M)", c->name, cf->from[k]);
@@ -1241,7 +1258,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
                     "хозяина: добавьте адрес или MAC в \"from\"", c->name);
             for (size_t k = 0; k < cf->from_n; k++)
                 if (!spec_one_host(cf->from[k])) {
-                    static char msg[400];
+                    char msg[400];
                     snprintf(msg, sizeof(msg),
                              "канал %.24s: правило на устройство принимает только одиночных "
                              "хозяев, а «%.40s» — подсеть. Приоритет достался бы не одному "
@@ -1274,7 +1291,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
          * починка с провода», а у правила на одно устройство цена ошибки — один хозяин, и он
          * же её заметит. Ровно эта пара («весь трафик телефона в туннель» и «этот ноутбук не
          * маршрутизируем») и просилась. */
-        if (l->all && !x.allow_all[i] && !c->dev_scope)
+        if (l->all && !x->allow_all[i] && !c->dev_scope)
             return err_set(e, "канал %s забирает ВЕСЬ трафик в туннель. Если это правда нужно, "
                 "добавьте \"allow_all\": true — иначе выберите список", c->name);
 
@@ -1283,7 +1300,7 @@ static int v1_parse(const char *text, struct spec *s, struct err *e) {
          * соединения только в prerouting): канал «приложение → такой выход» стоял бы
          * применённым, не делая ничего. Почему — говорит вид (kind_ops.lan_only). */
         if (local && o && kind_of(o)->lan_only) {
-            static char msg[300];
+            char msg[300];
             snprintf(msg, sizeof(msg), "канал %s: выход kind=%s работает только для клиентов раздачи — %s",
                      c->name, out_kind_name(o), kind_of(o)->lan_only);
             return err_set(e, "%s", msg);

@@ -14,7 +14,7 @@ ${CC:-cc} -O1 -g -std=c11 -Wall -Wextra -Werror -ffunction-sections -fdata-secti
     experimental/provider/prototype_store.c \
     experimental/provider/kernel_wg_coordinator.c experimental/provider/kernel_wg_guard_record.c \
     experimental/provider/kernel_wg_ownership.c experimental/provider/kernel_wg_guard.c experimental/provider/policy.c \
-    experimental/spec/execution_journal.c src/kinds/awgdev.c src/lib/ir.c src/lib/run.c src/lib/nftdump.c \
+    experimental/spec/execution_journal.c src/kinds/awgdev.c src/lib/awgconf.c src/lib/ir.c src/lib/run.c src/lib/nftdump.c \
     src/lib/ynode.c src/lib/err.c src/compile/print.c src/third_party/libyaml/api.c \
     src/third_party/libyaml/reader.c src/third_party/libyaml/scanner.c src/third_party/libyaml/parser.c \
     -Wl,--gc-sections,--wrap=fsync -o "$OUT/participant"

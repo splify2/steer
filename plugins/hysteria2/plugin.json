@@ -4,7 +4,7 @@
   "version": "@VERSION@",
   "type": "plugin",
   "name": "hysteria2",
-  "description": "Туннели hysteria2 (QUIC, Brutal)",
+  "description": "Туннели hysteria2 (QUIC, Brutal, BBR, Reno)",
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {
@@ -15,6 +15,7 @@
     "aarch64_cortex-a72",
     "aarch64_cortex-a73",
     "aarch64_generic",
+    "arm_cortex-a7",
     "arm_cortex-a7_neon-vfpv4",
     "arm_cortex-a9",
     "arm_cortex-a9_neon",
@@ -31,7 +32,7 @@
       "/dev/net/tun"
     ],
     "plugins": {
-      "net1": "^1.6.0"
+      "net1": "^1.15.0"
     }
   },
   "permissions": [

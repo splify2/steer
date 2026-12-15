@@ -6,6 +6,17 @@
 #include <string.h>
 #include "proxy.h"
 #include "unit.h"
+#include "memcap.h"
+
+/* Файл стал короче между измерением и чтением. У fread с защитой
+ * границ другое имя в libc, поэтому подменяем только измерение. */
+static int short_read;
+long __real_ftell(FILE *);
+long __wrap_ftell(FILE *file) {
+    long len = __real_ftell(file);
+    return short_read && len > 0 ? len + 1 : len;
+}
+
 
 static void test_parse(void) {
     struct px_node n;
@@ -44,6 +55,20 @@ static void test_parse(void) {
     check("socks4a", 0, px_parse_url("socks4a://h.example:1080", &n, 0));
     check("socks4 с паролем — негоден", 1, px_parse_url("socks4://u:p@h.example:1080", &n, 0));
 
+    check("https: параметры после /", 0, px_parse_url("https://h.example:443/?sni=alias.example", &n, 0));
+    check_str("https: SNI сохранён", "alias.example", n.vn.sni);
+    px_parse_url("https://h.example:443?type=ws&path=/a", &n, 0);
+    check_str("https: транспорт сохранён", "ws", n.vn.type);
+    check("ss: разделитель пути SIP002", 0, px_parse_url("ss://aes-128-gcm:p@h.example:1/?x=1", &n, 0));
+    check("ss: noplugin не означает plugin", 0, px_parse_url("ss://aes-128-gcm:p@h.example:1?noplugin=x", &n, 0));
+    check("ss: plugin после /", 1, px_parse_url("ss://aes-128-gcm:p@h.example:1/?plugin=obfs", &n, 0));
+    check("socks: ноль внутри пароля", 1, px_parse_url("socks5://u:p%00tail@h.example:1", &n, 0) != 0);
+    check("ss: ноль в пароле base64", 1, px_parse_url("ss://YWVzLTEyOC1nY206cAB0YWls@h.example:1", &n, 0) != 0);
+    char longhost[256];
+    snprintf(longhost, sizeof longhost, "http://%0130d:80", 1);
+    check("http: хост длиннее поля", 1, px_parse_url(longhost, &n, 0) != 0);
+    check("vmess: перенос перед портом", 0, px_parse_url("vmess://eyJpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImFkZCI6ImV4YW1wbGUub3JnIiwicG9ydCI6CjQ0M30=", &n, 0));
+    check_str("vmess: по умолчанию tcp", "tcp", n.vn.type);
     check("http basic", 0, px_parse_url("http://u:p@h.example:3128", &n, 0));
     check_str("http proto", "http", px_proto_name(n.proto));
     check_str("http security none", "none", n.vn.security);
@@ -219,7 +244,47 @@ static void test_insecure(void) {
     vless_set_insecure(0);
 }
 
+static int load_mixed(void *path) {
+    size_t n = 0;
+    struct px_sub_stats st;
+    struct px_node *nodes = px_load_sub(path, PX_SS, &n, &st);
+    int ok = nodes && n == 9 && st.foreign == 20000 && !strcmp(nodes[8].name, "ss8");
+    free(nodes);
+    return !ok;
+}
+
+static void test_file(void) {
+    char path[] = "/tmp/pxsubmatch.XXXXXX";
+    int fd = mkstemp(path);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) exit(2);
+    for (int i = 0; i < 9; i++) fprintf(f, "ss://aes-128-gcm:q@h.example:1234#ss%d\n", i);
+    for (int i = 0; i < 20000; i++) fputs("other://h.example:1234\n", f);
+    if (fclose(f)) exit(2);
+    check("подписка: память только под пригодные узлы", 1,
+          memcap_run(load_mixed, path, 12, 10) >= 0);
+    short_read = 1;
+    size_t n;
+    struct px_node *nodes = px_load_sub(path, PX_SS, &n, NULL);
+    check("подписка: ошибка чтения не даёт частичный список", 1, !nodes && !n);
+    free(nodes);
+    short_read = 0;
+    f = fopen(path, "w");
+    if (!f) exit(2);
+    fputs("c3M6Ly9hZXMtMTI4LWdjbTpxQGguZXhhbXBsZToxMjM0I2Jhc2U2NA==", f);
+    if (fclose(f)) exit(2);
+    nodes = px_load_sub(path, 0, &n, NULL);
+    check("подписка: base64 развёрнута на месте", 1,
+          nodes && n == 1 && !strcmp(nodes[0].name, "base64"));
+    free(nodes);
+    nodes = px_load_sub(path, PX_TROJAN, &n, NULL);
+    check("подписка: пустой результат отличим от ошибки", 1, nodes && n == 0);
+    free(nodes);
+    unlink(path);
+}
+
 int main(void) {
+    test_file();
     test_parse();
     test_sub();
     test_insecure();

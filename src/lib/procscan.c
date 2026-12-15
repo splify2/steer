@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <dirent.h>
 #include <ctype.h>
 
@@ -19,7 +20,30 @@
  *
  * digit_end — требовать, чтобы сразу за NEEDLE не стояла цифра: так «--qnum=830» перестаёт
  * находиться в «--qnum=8300». */
-int proc_cmdline_find(const char *needle, int digit_end) {
+/* cmdline остаётся в формате argv до проверки: слова в аргументе оболочки
+ * не являются командой. Глобальный --platform может предшествовать dnsd. */
+static int engine_dnsd(const char *buf, size_t n, const char *state_dir, const char *defdir) {
+    const char *end = buf + n, *sl = strrchr(buf, '/');
+    const char *name = sl ? sl + 1 : buf;
+    if (strcmp(name, "steer") && strcmp(name, "steerd")) return 0;
+    const char *arg = buf + strlen(buf) + 1;
+    while (arg < end && !strcmp(arg, "--platform")) {
+        arg += sizeof("--platform");
+        if (arg >= end) return 0;
+        arg += strlen(arg) + 1;
+    }
+    if (arg >= end || strcmp(arg, "dnsd")) return 0;
+    for (arg += sizeof("dnsd"); arg < end; arg += strlen(arg) + 1) {
+        if (!strcmp(arg, "--match") || !strcmp(arg, "--fakeip") || !strcmp(arg, "--selftest")) return 0;
+        if (strcmp(arg, "--state-dir")) continue;
+        arg += sizeof("--state-dir");
+        if (arg >= end) return 0;
+        defdir = arg;
+    }
+    return !strcmp(defdir, state_dir);
+}
+
+static int scan(const char *needle, int digit_end, const char *state_dir, const char *defdir) {
     DIR *d = opendir("/proc");
     if (!d) return 0;
     struct dirent *dir;
@@ -45,11 +69,17 @@ int proc_cmdline_find(const char *needle, int digit_end) {
                     cap = nc;
                 }
                 ssize_t r = read(fd, buf + n, cap - (size_t)n - 1);
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) { if (r < 0) n = -1; break; }
                 n += r;
             }
             if (n > 0) {
                 buf[n] = '\0';
+                if (!needle) {
+                    found = engine_dnsd(buf, (size_t)n, state_dir, defdir);
+                    close(fd);
+                    continue;
+                }
                 for (ssize_t i = 0; i < n; i++) {
                     if (buf[i] == '\0') buf[i] = ' ';
                 }
@@ -68,3 +98,5 @@ int proc_cmdline_find(const char *needle, int digit_end) {
     return found;
 }
 
+int proc_cmdline_find(const char *needle, int digit_end) { return scan(needle, digit_end, NULL, NULL); }
+int proc_dnsd_find(const char *state_dir, const char *defdir) { return scan(NULL, 0, state_dir, defdir); }

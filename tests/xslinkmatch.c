@@ -319,7 +319,42 @@ static void t_fuzz_truncations(void) {
     OK("обрезки, порча байтов и незакрытая запись не роняют разбор", 1);
 }
 
+static void t_limits(void) {
+    char link[2048], out[2048], err[256];
+    struct xs_conf c, back;
+    struct xs_secrets s, other;
+    const char *bad[] = { "/", "/24&sni=a%00b", "/24&sni=a%0AMTU%3D1400", "/24&allowed=10.1.1.1/" };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        snprintf(link, sizeof link, "xs://%s@192.0.2.1:443?pk=%s&ip=10.0.0.2%s", PRIV_URL, PUB_URL, bad[i]);
+        int rc = xs_link_parse(link, XS_ROLE_SPOKE, &c, &s, NULL, 0, err, sizeof err);
+        OK("неполный префикс или служебный байт в параметре", rc != 0);
+    }
+    snprintf(link, sizeof link, "xs://%s@192.0.2.1:443?pk=%s&ip=10.0.0.2/24&sni=example.com&mtu=1400",
+             PRIV_URL, PUB_URL);
+    if (xs_link_parse(link, XS_ROLE_SPOKE, &c, &s, NULL, 0, err, sizeof err)) { fails++; return; }
+    for (int file = 0; file < 2; file++) {
+        int ok = 1;
+        for (size_t cap = 1; cap <= 300; cap++) {
+            memset(out, 0x55, sizeof out);
+            int rc = file ? xs_conf_render(&c, &s, out, cap, err, sizeof err) :
+                            xs_link_render(&c, &s, NULL, out, cap, err, sizeof err);
+            if (!memchr(out, 0, cap) || (rc == 0 && strlen(out) >= cap)) ok = 0;
+            for (size_t j = cap; j < sizeof out; j++) if (out[j] != 0x55) ok = 0;
+        }
+        OK(file ? "печать файла соблюдает границу" : "печать ссылки соблюдает границу", ok);
+    }
+    c.peer[0].allowed_n = XS_ALLOWED_MAX;
+    for (size_t i = 0; i < XS_ALLOWED_MAX; i++)
+        c.peer[0].allowed[i] = (struct xs_allowed){0xc0a8c800u + (uint32_t)i + 100, UINT32_MAX, 32};
+    int rc = xs_link_render(&c, &s, NULL, out, sizeof out, err, sizeof err);
+    if (!rc) rc = xs_link_parse(out, XS_ROLE_SPOKE, &back, &other, NULL, 0, err, sizeof err);
+    OK("обратный разбор всех 64 префиксов", !rc && back.peer[0].allowed_n == XS_ALLOWED_MAX);
+    xs_conf_wipe(&s);
+    xs_conf_wipe(&other);
+}
+
 int main(void) {
+    t_limits();
     t_key_alphabets();
     t_link_equals_file();
     t_round_trip();

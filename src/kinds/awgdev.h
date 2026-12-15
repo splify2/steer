@@ -11,6 +11,8 @@
 
 #define AWG_LINK_MARKER_MAX 64u
 struct kind_name;
+int awg_dev_supports(const struct awg_conf *);
+int awg_dev_tun_up(const char *dev, const struct awg_conf *);
 
 struct awg_live_peer {
     uint8_t pub[AWG_KEY_LEN];

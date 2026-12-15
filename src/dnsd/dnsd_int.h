@@ -208,11 +208,10 @@ struct ruleset {
  * sockaddr_storage: слотов MAX_PENDING, и 128 байт на слот ради 28 нужных незачем. */
 union dnsd_sa { struct sockaddr sa; struct sockaddr_in v4; struct sockaddr_in6 v6; };
 
-/* Адрес, на который пришёл запрос (режим origdst): по нему ищется запись conntrack, и с него
- * же уходит ответ клиенту (см. reply_client). af — AF_INET, AF_INET6 или 0 («не узнали»).
- * IPv4 у двойного стека приходит v4-mapped и хранится здесь как v4: и в conntrack, и в
- * ответе это IPv4-соединение, а не IPv6. */
-struct dnsd_local { int af; struct in_addr v4; struct in6_addr v6; };
+/* Адрес, на который пришёл запрос: с него уходит ответ клиенту, а в режиме origdst по нему
+ * ищется запись conntrack. af — AF_INET, AF_INET6 или 0 («не узнали»). IPv4 у двойного стека
+ * хранится как v4; ifindex нужен для зоны локального IPv6 link-local адреса при ответе по UDP. */
+struct dnsd_local { int af; struct in_addr v4; struct in6_addr v6; unsigned int ifindex; };
 
 struct fakeip_entry {
     char *domain; /* lowercased, matches the ruleset's own lowercasing */
@@ -397,6 +396,7 @@ void fakeip_pool_reset(void);
 /* каналы: таблица «канал → набор» (table.c) */
 extern struct dchan *g_dch;     /* куча, растёт по числу доменных каналов */
 extern size_t g_dch_n, g_dch_cap;
+extern int g_dmap_disabled;
 /* Место под ещё один канал (обнулённый). NULL — нет памяти. Указатель на элемент живёт до
  * следующего dch_new: держат индекс. */
 struct dchan *dch_new(void);
@@ -409,8 +409,16 @@ extern struct tcpc *g_tcp_cur;
  * файлу, которому они нужны, нужен и разбор трубы (tabfmt_feed/tabfmt_parse), так что тащить
  * их сюда неполным типом смысла не было бы. */
 
-/* журнал имён (dlog.c) */
-extern int g_dlog_fd;
+/* Сокеты чтения состояния резолвера (dlog.c, dmap.c). */
+struct dnsd_local_sock {
+    int fd;
+    ino_t ino;
+    struct sockaddr_un addr;
+};
+extern struct dnsd_local_sock g_dlog_sock, g_dmap_sock;
+void dnsd_local_listen(struct dnsd_local_sock *s, const char *name, int type);
+void dnsd_local_close(struct dnsd_local_sock *s);
+int dnsd_local_accept(const struct dnsd_local_sock *s);
 
 /* цикл событий (proxy.c) */
 extern int g_epfd;
@@ -451,10 +459,13 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]);
 #define DNSD_OPT_NOFORWARD 65001
 
 /* wire.c */
+size_t dns_question_end(const uint8_t *pkt, size_t len);
+int dns_answer_matches(const uint8_t *q, size_t qlen, uint8_t flags, const uint8_t *ans, size_t n);
 /* Имя-строка из тех, что может дать разбор вопроса (метки без байтов 0x00-0x20, '.' и 0x7F, без
  * пустых меток, не длиннее MAX_HOSTNAME - 1): 1 — да. Им проверяются имена, пришедшие не из провода
  * (файл состояния fake-IP, команда --fakeip). Корень (пустое имя) — нет: fake-IP его не получает. */
 int dns_name_ok(const char *s);
+const uint8_t *dns_query_opt(const uint8_t *pkt, size_t len, size_t qend);
 int query_noforward(const uint8_t *pkt, size_t len, size_t qend);
 int parse_query(const uint8_t *pkt, size_t len, char *out_qname,
                  size_t qname_len, uint16_t *out_qtype, size_t *out_qend);
@@ -463,6 +474,7 @@ int parse_response(const uint8_t *pkt, size_t len, char *out_qname,
                     size_t qname_len, uint16_t *out_qtype,
                     size_t *out_qend, struct answer_ip *ips,
                     int max_ips, struct answer_ip6 *ips6, int max_ips6, int *n6);
+size_t dns_build_query(const char *name, uint16_t type, uint8_t *q, size_t cap);
 void make_response_flags(uint8_t *pkt);
 int answer_drop_empty4(struct answer_ip *ips, int n);
 int answer_drop_empty6(struct answer_ip6 *ips, int n);
@@ -493,6 +505,7 @@ void fakeip_state_flush(void);
 /* То же, но запись на носитель идёт в фоне (поток; цикл резолвера не ждёт fsync) — для срока перезаписи в цикле.
  * fakeip_state_wait дожидается фона: перед чтением файла и при выходе. */
 void fakeip_state_flush_async(void);
+int fakeip_state_pending(void);
 void fakeip_state_wait(void);
 /* Сколько подмен последний fakeip_rehydrate нашёл в ядре с другим значением и заменил. */
 extern size_t g_fakeip_fixed;
@@ -541,16 +554,32 @@ void dch_build(const struct spec *sp);
 void dch_sig_write(void);
 
 /* dlog.c */
+extern unsigned g_rules_gen;    /* proxy.c: поколение правил для поля dns журнала */
 void dlog_note(const char *qname, int hit);
 size_t dlog_count(void);
-void dlog_listen(void);
-void dlog_close(void);
 void dlog_serve(void);
+
+/* dmap.c */
+#define DMAP_PAGE_MAX (16 * 1024)
+#define DMAP_SOCK "dns-map.sock"
+int dmap_render(const char *query, char page[DMAP_PAGE_MAX]);
+int dmap_event(void *tag);
+void dmap_close(void);
 
 /* realip.c — память элементов real-ip со сроком: после новой таблицы (замена набора правил)
  * они возвращаются в наборы с оставшимся сроком, а не ждут следующего ответа DNS. */
-void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl);
-void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl);
+struct realip_ent {
+    char *domain;
+    uint32_t hash;
+    unsigned rules_gen;         /* без netlink прохода reassert после смены правил нет */
+    signed int hit : 31;        /* старший канал для dns-map, обновляется при reassert */
+    unsigned int v6 : 1;
+    uint8_t addr[16];           /* IPv4 — первые 4 байта, порядок сети */
+    time_t expires;             /* CLOCK_MONOTONIC, секунды */
+};
+void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit);
+void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit);
+const struct realip_ent *realip_at(size_t i);
 size_t realip_reassert(void);
 size_t realip_count(void);
 
@@ -588,7 +617,7 @@ struct dnsd_ucred { pid_t pid; uid_t uid; gid_t gid; };
 /* proxy.c */
 int run_proxy(int listen_port, int upstream_port);
 
-/* proxy.c — таблица ожиданий: номер транзакции (слот+поколение) и отпечаток вопроса, чем
+/* proxy.c — таблица ожиданий: номер транзакции (слот+поколение) и секция вопроса, чем
  * ответ апстрима сверяется со своим запросом. "static" снят только с этого подмножества —
  * tests/dnsmatch.c проверяет круг «собрать — разобрать» номера транзакции по ВСЕМ слотам и
  * ВСЕМ поколениям (правило юнит-стендов, docs/architecture.md, раздел 4): обе стороны ломаются
@@ -609,11 +638,16 @@ int run_proxy(int listen_port, int upstream_port);
  * MAX_PENDING выдач, а поколение — байт, то есть при 256 слотах оно возвращалось к тому же
  * значению РОВНО тогда, когда слот шёл по второму кругу. Теперь поколения мало (6 бит), и
  * оно больше не единственная защита — главная проверка в том, что ответ обязан отвечать на
- * наш вопрос (см. question_fp). */
+ * наш вопрос (см. dns_answer_matches). */
 /* ПРЕДЕЛ ЗДЕСЬ НАСТОЯЩИЙ: номер транзакции DNS — 16 бит, из них PENDING_IDX_BITS идут на слот.
  * Каждый лишний бит слота — бит поколения меньше (и вдвое ёмче таблица), а ответ на общий сокет
  * опознаётся именно по номеру. Переполнение не молчит: строка журнала называет число мест. */
 #define MAX_PENDING 1024
+/* Буфер приёма сокетов резолвера (proxy.c, dnsd_rcvbuf). */
+#define DNSD_RCVBUF (1 << 20)
+void dnsd_rcvbuf(int fd);
+/* Место под секцию вопроса в ожидании: имя до 255 байт и тип с классом. */
+#define DNSD_QKEEP 260
 #define PENDING_IDX_BITS 10
 #define PENDING_IDX_MASK ((1u << PENDING_IDX_BITS) - 1u)
 #define PENDING_GEN_MASK (0xFFFFu >> PENDING_IDX_BITS)
@@ -632,15 +666,10 @@ struct pending {
     /* Номер транзакции, с которым запрос пришёл ОТ КЛИЕНТА. Наверх уходит другой, наш, и в
      * ответе его надо вернуть на место: клиент сопоставляет ответ с запросом именно по нему. */
     uint16_t cli_id;
-    /* Поколение слота: младший байт нашего номера транзакции — это индекс слота, а старший —
+    /* Поколение слота: младшие биты номера транзакции — индекс слота, а старшие —
      * поколение. Без него запоздавший ответ на давно закрытое ожидание попал бы в чужой
      * слот, переиспользовавший тот же индекс. */
     uint8_t gen;
-    /* Отпечаток вопроса и его длина — чем ответ сверяется с ожиданием (см. question_fp).
-     * qfp == 0 значит «вопрос не разобрался», и тогда проверки нет: такой запрос пересылается
-     * как есть и разбирается по полному пути. */
-    uint16_t qfp;
-    uint16_t qsec_end;
     int in_use;
     /* Клиенту уже ответили из быстрого пути: ответ upstream нужен только чтобы обновить
      * DNAT-карту и реальный адрес, отправлять его клиенту нельзя — второй ответ на тот же id
@@ -677,7 +706,8 @@ struct pending {
     /* Клиент для доли таблицы (pending_alloc, fakeip_client_key; 0 — петля, доли нет). Ставит
      * pending_alloc при выдаче места: вопрос этого места — его. */
     uint64_t ckey;
-    time_t expire;
+    time_t expire; /* CLOCK_MONOTONIC */
+    uint32_t order; /* порядок выдачи внутри одной секунды */
     /* Запрос ушёл на апстрим со своим транспортом (dup.h): его порядковый номер (0 — нет), чтобы
      * запоздалый ответ на прежнее содержимое слота не принять за ответ на нынешнее; соединение
      * клиента TCP (номер и поколение), которому ответ уйдёт; и признак «ответ положить в кэш» с
@@ -691,6 +721,14 @@ struct pending {
     /* Имя вне правил ушло на сервер `dns.other`: не ответит — вопрос уходит прежним путём
      * (proxy.c, sec_done), а не SERVFAIL клиенту. */
     uint8_t oth;
+    int64_t other_sent_ms;      /* старый ответ не снимает новую паузу dns.other */
+    /* Вопрос клиента (секция вопроса без заголовка) и флаги opcode/RD/CD, EDNS и DO — чтобы ответить SERVFAIL, если
+     * ответ сверху так и не пришёл (pending_fail в proxy.c): протухшее или вытесненное ожидание
+     * прежде снималось молча, и клиент ждал свой таймаут (1-5 с), не зная, что спрашивать снова.
+     * qlen 0 — вопрос не сохранён (не разобрался или длиннее места): тогда, как раньше, молча. */
+    uint16_t qlen, udp_max;
+    uint8_t qrd, cd, edns, dnssec_ok;
+    uint8_t q[DNSD_QKEEP];
 };
 
 /* Сервер имён вне правил (`dns.other`, proxy.c): пауза после отказа и сколько вопросов ушло прежним
@@ -701,8 +739,7 @@ extern unsigned long g_other_fallback;
 int name_local(const char *q);
 
 extern struct pending g_pending[MAX_PENDING];
-extern uint8_t g_gen_next;
-uint8_t pending_next_gen(void);
+uint8_t pending_next_gen(const struct pending *p);
 /* Место таблицы для вопроса клиента from (доля на клиента — proxy.c, PENDING_PER_CLIENT); NULL —
  * мест нет. pending_client_count — сколько мест клиента занято. */
 struct pending *pending_alloc(const struct sockaddr_storage *from);
@@ -711,7 +748,7 @@ unsigned pending_client_count(uint64_t key);
 void pending_take(struct pending *p);
 void pending_drop(struct pending *p);
 uint16_t pending_tag(const struct pending *p);
-uint16_t question_fp(const uint8_t *pkt, size_t qend);
+
 
 /* origdst.c */
 int ct_origdst(const struct sockaddr_storage *cli, const struct dnsd_local *local,

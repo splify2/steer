@@ -27,6 +27,7 @@
 #define STEER_RTNL_H
 
 #include <stddef.h>
+#include <net/if.h>
 #include <netinet/in.h>
 
 /* Дамп правил IPv4 (v6 == 0) или IPv6 строками `ip -4 rule show`, текстом в куче, любой длины:
@@ -63,9 +64,18 @@ int rtnl_rule_mark(int add, int fam, uint32_t mark, uint32_t mask, int table, in
  * или RTN_PROHIBIT (устройства нет); metric 0 — не передавать (умолчание ядра). 0 или errno. */
 int rtnl_route_default(int fam, int table, int type, int ifindex, int metric);
 
-/* `ip -4 route replace default dev <ifindex> table TABLE` (scope link, как у iproute2 без
- * шлюза). 0 или errno. */
+/* Явный маршрут IPv4 без шлюза, scope link (ABI libsteer). */
 int rtnl_route_default_dev(int table, int ifindex);
+
+/* Путь в устройство для основной таблицы выхода и временной таблицы пробы.
+ * len=0 — маршрут без шлюза (point-to-point/NOARP); иначе via в сетевом порядке.
+ * ENODATA — у устройства с ARP в main нет шлюза данного семейства; прочие errno —
+ * ошибку чтения не путать с отсутствием шлюза. */
+struct rtnl_path { int ifindex, len; unsigned char via[16]; };
+int rtnl_device_path(int fam, const char *dev, struct rtnl_path *path);
+int rtnl_put_path(int fam, int table, const struct rtnl_path *path);
+struct nlmsghdr;
+int rtnl_main_path_event(const struct nlmsghdr *h);
 
 /* `ip -6 route replace prohibit default metric METRIC table TABLE` — запасной запрет таблицы IPv6
  * выхода (STEER_BACKSTOP_METRIC в spec.h). Устройство ядро назначает само: в IPv6 запрет всегда
@@ -88,6 +98,8 @@ int rtnl_default6(void);
  * Набор @wan_dev плагинов (steer-api 1.2, 5.3). 0 — спросили; -1 — спросить не вышло. */
 /* Есть ли в таблице маршрут по умолчанию IPv4 любого вида: 1 — есть, 0 — нет, -1 — netlink отказал. */
 int rtnl_table_has_default(int table);
+/* Полный список по семейству, включая default from P и multipath; free вызывающему. */
+int rtnl_default_names(int af, char (**names)[IF_NAMESIZE]);
 int rtnl_default_devs(void (*cb)(const char *dev, void *ctx), void *ctx);
 
 /* Через какое устройство ядро отправит пакет к dst — `ip route get dst`, поле dev (с учётом

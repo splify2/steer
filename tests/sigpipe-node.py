@@ -15,7 +15,8 @@
 
     7    эхо строки: ответ VLESS, затем читает строку до \\n, отвечает «PONG <строка>» и закрывает штатно —
          проверка, что туннель жив;
-    80   приёмник, который закрывается рано: ответ VLESS, дочитывает случайное число байт из диапазона
+    80   HTTP-цель пробы: отдаёт ответ после запроса, не только заголовок VLESS;
+    83   приёмник, который закрывается рано: ответ VLESS, дочитывает случайное число байт из диапазона
          --early-min..--early-max и закрывается так, как описано выше (shutdown(WR), затем close с
          непрочитанным входом — FIN и сразу RST);
     81   источник: ответ VLESS и поток данных, пока клиент не уйдёт;
@@ -133,6 +134,15 @@ class Node:
                 bump("эхо")
                 time.sleep(0.2)
             elif port == 80:
+                request = bytearray()
+                while b"\r\n\r\n" not in request and len(request) < 4096:
+                    chunk = sock.recv(4096 - len(request))
+                    if not chunk:
+                        return
+                    request.extend(chunk)
+                if request.startswith(b"GET / ") and b"\r\n\r\n" in request:
+                    sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            elif port == 83:
                 span = self.early_max - self.early_min
                 want = self.early_min + int.from_bytes(self.rand(4), "big") % max(span, 1)
                 got = 0

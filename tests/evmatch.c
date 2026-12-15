@@ -97,6 +97,13 @@ static void child_bad_closed(int wfd) {
 
 /* ---- сценарий 3: труба открыта по-настоящему — запись и разбор дают то же событие */
 
+static int interrupt_fd = -1;
+ssize_t __real_write(int fd, const void *buf, size_t n);
+ssize_t __wrap_write(int fd, const void *buf, size_t n) {
+    if (fd == interrupt_fd) { interrupt_fd = -1; errno = EINTR; return -1; }
+    return __real_write(fd, buf, n);
+}
+
 static const char why_text[] = "сервер \"замолчал\" — é🚀";
 /* Невалидный старт, продолжение, overlong, UTF-8 суррогата, > U+10FFFF,
  * разрыв перед валидной буквой и оборванный в конце четырёхбайтовый знак. */
@@ -129,7 +136,22 @@ static void child_full_pipe(int wfd) {
     evline_emit("up", (const char *)NULL);
 }
 
+static void child_interrupted(int wfd) {
+    interrupt_fd = wfd;
+    child_full_pipe(wfd);
+}
+
 int main(void) {
+    {
+        int p[2];
+        if (pipe(p)) return 1;
+        run_child(child_interrupted, p[1]);
+        close(p[1]);
+        char line[64];
+        drain(p[0], line, sizeof line);
+        check_str("запись после сигнала ровно один раз", "{\"ev\":\"up\"}\n", line);
+        close(p[0]);
+    }
     /* Сценарий 1. */
     {
         int p[2];
@@ -303,5 +325,18 @@ int main(void) {
         evline_free(&e);
     }
 
+    const char *bad[] = {
+        "{\"ev\":\"up\",\"n\":9999999999999999999999}",
+        "{\"ev\":\"up\",\"n\":+1}", "{\"ev\":\"up\",\"n\":01}",
+        "{\"ev\":\"up\",}", "{\"ev\":\"up\"}{}", "{\"ev\":\"u\tp\"}",
+        "{\"ev\":\"up\\u0000x\"}"
+    };
+    struct evline parsed;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        check(bad[i], -1, evline_parse(bad[i], &parsed));
+        evline_free(&parsed);
+    }
+    check("перевод строки после события", 0, evline_parse("{\"ev\":\"up\",\"n\":-10}\r\n", &parsed));
+    evline_free(&parsed);
     return unit_done("evmatch");
 }

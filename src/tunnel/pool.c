@@ -82,8 +82,8 @@
  *
  * СТРАНА УЗЛА. В файл состояния — заявленная страна первого активного узла (флаг в имени, поле
  * node_cc) и, после проверки выхода (geo.c), фактическая (geo_cc). Проверка — один запрос через
- * устройство туннеля на подъём и на смену узла, поток pl_geo_thread; у пула с несколькими
- * активными узлами её нет: запрос ушёл бы на любой из них. Эти поля читает сторож групп
+ * устройство туннеля на подъём и на смену узла, поток pl_geo_thread; в пуле проверочный сокет
+ * закрепляется за конкретным живым слотом. Эти поля читает сторож групп
  * (daemon/fogroup.c) для only и exclude группы.
  */
 #define _GNU_SOURCE
@@ -104,6 +104,8 @@
 #include "nodesel.h"
 #include "geo.h"
 #include "latscore.h"
+#include "peerpath.h"
+#include "watchretry.h"
 
 /* Имя раздачи `by` для status и описания. Своя копия трёх строк kinds/group.c (group_by_name), а не
  * вызов: стек живёт и в библиотеке-плагине net1, которая с реестром видов ядра не связана
@@ -123,7 +125,7 @@ static const char *pl_by_name(int b) {
 
 /* geo.c — только там, где есть TLS (libsteer, телефон): стенды пула без него собираются, и проверки
  * страны у них нет. */
-int geo_trace(const char *dev, char cc[3], char *why, size_t wn) __attribute__((weak));
+extern __typeof__(geo_trace_exit) geo_trace_exit __attribute__((weak));
 
 #define PL_LOG_W "steer[warn]: "
 #define PL_LOG_I "steer[info]: "
@@ -146,6 +148,7 @@ int geo_trace(const char *dev, char cc[3], char *why, size_t wn) __attribute__((
 /* Повтор проверки страны после неудачи, с (переменная — стенд ставит ноль). */
 #define PL_GEO_RETRY_S 20
 static int g_geo_retry_s = PL_GEO_RETRY_S;
+static struct peer_watch g_peerwatch = { .fd = -1, .wake = -1 };
 
 /* Шапка сессии пула; за ней, с отступом PL_HDR, — сессия протокола. 128: ключ потока несёт адреса IPv6. */
 struct pl_sess {
@@ -154,7 +157,8 @@ struct pl_sess {
     unsigned ep;                /* счёт смертей узлов на момент выбора (pl_stale) */
     int slot;                   /* -1 — нет */
     int nidx;                   /* индекс узла node; -1 — нет */
-    uint8_t udp, opened;        /* flow_open был, k — его ключ */
+    uint8_t retry_spare;              /* запасная закрыта или не открылась */
+    uint8_t udp, opened, trace;        /* flow_open был, k — его ключ */
     struct flow_key k;
 };
 #define PL_HDR 128
@@ -163,16 +167,28 @@ _Static_assert(sizeof(struct pl_sess) <= PL_HDR, "шапка сессии пул
 #define CINNER(s) ((const void *)((const unsigned char *)(s) + PL_HDR))
 
 struct pl_slot {
+    struct exit_sample geo;
+    unsigned geo_gen;
+    int geo_index, geo_attempts;
     int node;                   /* индекс узла; -1 — пусто */
     int up;                     /* жив: новые соединения идут сюда */
     unsigned gen;
     int fails;                  /* неудачных проверок подряд */
     int streak;                 /* отказов установления подряд */
     int unproven;               /* проверок, прошедших после серии отказов, без удачного соединения между */
+    unsigned rx_at;             /* время последней доставки, мс (mod 2^32); под mu */
+    int rx_check;               /* 0 — нет health-пробы, 1 — идёт, 2 — за это время доставлены данные */
+    struct peer_path path;
+    int replace_now;            /* потеря маршрута: первый круг без прежнего узла */
+    int degraded;               /* транспорт отвечает, цели не подтверждены */
     int kick;                   /* проверить сейчас */
     int lost;                   /* позвал обрыв связи по порогу молчания: одной неудачи хватит */
     uint64_t due;               /* срок следующей проверки, мс CLOCK_MONOTONIC */
     uint64_t retry;             /* пауза круга мёртвого или пустого слота, с */
+    uint64_t quick_retry_ms;    /* текущая пауза после отказа узла VLESS */
+    uint64_t event_after;       /* предел пробуждений от восстановления маршрута */
+    unsigned recovery_attempts;
+    unsigned route_epoch;       /* изменение пути во время круга восстановления */
     uint64_t checked_at;        /* когда проверялся в последний раз */
 };
 
@@ -180,8 +196,10 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int *heap;                  /* [n] slot IDs, then [n] inverse positions; optional, under mu */
+    uint64_t recover_after;     /* общий минимальный интервал запуска кругов */
     uint64_t wait_due;          /* absolute monotonic deadline while the single watcher sleeps */
     struct pool_cfg cf;
+    struct pool_watch_extensions watch;
     const struct dialer_ops *in;
     struct pl_slot *slot;
     int *live;                  /* индексы живых слотов по возрастанию; всё под mu */
@@ -205,12 +223,12 @@ static struct {
     unsigned *dead_at;          /* по индексу узла (lat_n): счёт deaths, когда узел признан мёртвым */
     unsigned deaths;            /* смертей узлов всего */
     unsigned lat_round;         /* кругов замера: файл состояния переписывается и по ним */
+    unsigned health_ver, sig_health; /* состояние целей, под mu / g_pub_mu соответственно */
     unsigned sig_round;         /* круг замера, уже записанный в файл */
     /* Проверка страны выхода (geo.c): для какого узла сделана и что вышло. */
     int geo_busy;               /* поток проверки жив */
-    int geo_node;               /* узел, для которого результат; -1 — нет */
-    int geo_state;              /* 0 — нет, 1 — страна получена, 2 — не вышло */
-    char geo_cc[3];
+    int geo_slot, geo_seen;
+    unsigned short geo_port; /* локальный порт зарезервирован сокетом HTTPS до connect */
     unsigned geo_ver, sig_geo;  /* результат менялся / уже записан в файл */
 } g_pl = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -308,6 +326,7 @@ static int pl_pick(const struct flow_key *k) {
 }
 
 static void pl_bind(struct pl_sess *s, int slot) {
+    s->retry_spare = 0;
     s->slot = slot;
     s->node = slot >= 0 ? pl_node(g_pl.slot[slot].node) : NULL;
     s->gen = slot >= 0 ? g_pl.slot[slot].gen : 0;
@@ -410,14 +429,24 @@ static void pl_active_event(const int *idx, int ni) {
     evline_emit("active", "nodes", EVLINE_STR, nodes, (const char *)NULL);
 }
 
+/* Под mu, только для слота нынешнего поколения. */
+static void pl_degraded(struct pl_slot *sl, int val) {
+    if (sl->degraded == val) return;
+    sl->degraded = val;
+    g_pl.health_ver++;
+}
+
 static void pl_publish_locked(void) {
     char why[sizeof g_pl.why];
     pthread_mutex_lock(&g_pl.mu);
     if (!g_pl.live_valid) pl_index_live();
     /* Setup-time watch index, not a health verdict. Omit for small pools. */
     const char *watch_index = g_pl.n < PL_HEAP_MIN ? NULL : (g_pl.heap ? "heap" : "scan");
+    unsigned health = g_pl.health_ver;
     int pending = g_pl.initial_pending;
-    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n;
+    int ni = pending ? 0 : g_pl.live_n, moved = ni != g_pl.pub_n, target_miss = 0;
+    if (g_pl.watch.health) for (int i = 0; i < g_pl.live_n; i++)
+        target_miss += g_pl.slot[g_pl.live[i]].degraded;
     int *idx = g_pl.pub_large ? g_pl.pub_large : g_pl.pub_small;
     if (!g_pl.pub_large && (size_t)ni > sizeof g_pl.pub_small / sizeof *idx)
         idx = g_pl.pub_large = malloc((size_t)g_pl.n * sizeof *idx);
@@ -452,12 +481,12 @@ static void pl_publish_locked(void) {
     g_pl.oom_count = 0;
     g_pl.pub_n = ni;
     unsigned round = __atomic_load_n(&g_pl.lat_round, __ATOMIC_RELAXED);
-    /* Страна выхода проверяется на перемене состава, и только когда активный узел один: запрос
-     * ушёл бы на любой из нескольких. */
-    if (moved && ni == 1) pl_geo_kick();
+    /* Изменился состав — измерить только новые поколения живых слотов. */
+    if (moved && ni) pl_geo_kick();
     unsigned gver = __atomic_load_n(&g_pl.geo_ver, __ATOMIC_ACQUIRE);
-    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo) return;
+    if (!moved && !first_down && !g_pl.state_pending && round == g_pl.sig_round && gver == g_pl.sig_geo && health == g_pl.sig_health) return;
     g_pl.sig_round = round;
+    g_pl.sig_health = health;
     g_pl.sig_geo = gver;
     if (moved) pl_active_event(idx, ni);
 
@@ -477,6 +506,7 @@ static void pl_publish_locked(void) {
     fprintf(f, "{\"pid\":%ld,\"up\":%s,\"node\":", (long)getpid(), ni ? "true" : "false");
     jsonw_str(f, ni ? g_pl.cf.proto->name(pl_node(idx[0])) : "");
     if (pending) fputs(",\"health_pending\":true", f);
+    if (target_miss) fprintf(f, ",\"target_unconfirmed_slots\":%d", target_miss);
     /* Страна первого активного узла: node_cc — по флагу в имени (обещание продавца), geo_cc — какую
      * видят сайты через выход (проверка geo.c; для этого узла, а не для прежнего), geo_failed —
      * проверка не вышла, geo_mismatch — они разошлись. Поля аддитивны: прежний читатель их пропускает. */
@@ -484,16 +514,34 @@ static void pl_publish_locked(void) {
         char ncc[3];
         int has = pl_node_cc(idx[0], ncc);
         if (has) fprintf(f, ",\"node_cc\":\"%s\"", ncc);
+    }
+    fputs(",\"exits\":[",f);
+    int emitted = 0;
+    for (int i = 0; i < ni; i++) {
         pthread_mutex_lock(&g_pl.mu);
-        int gs = g_pl.geo_node == idx[0] ? g_pl.geo_state : 0;
-        char gcc[3] = { g_pl.geo_cc[0], g_pl.geo_cc[1], 0 };
+        if (!g_pl.live_valid) pl_index_live();
+        struct pl_slot *sl = i < g_pl.live_n ? &g_pl.slot[g_pl.live[i]] : NULL;
+        int valid = sl && sl->node == idx[i] && sl->geo_index == sl->node && sl->gen == sl->geo_gen;
+        struct exit_sample obs = valid ? sl->geo : (struct exit_sample){0};
         pthread_mutex_unlock(&g_pl.mu);
-        if (gs == 1) {
-            fprintf(f, ",\"geo_cc\":\"%s\"", gcc);
-            if (has && strcmp(ncc, gcc) != 0) fputs(",\"geo_mismatch\":true", f);
-        } else if (gs == 2) {
-            fputs(",\"geo_failed\":true", f);
-        }
+        if (!obs.at) continue;
+        fprintf(f,"%s{\"node\":",emitted++ ? "," : ""); jsonw_str(f,g_pl.cf.proto->name(pl_node(idx[i])));
+        fprintf(f,",\"ip\":\"%s\",\"cc\":\"%s\",\"at\":%lld}",obs.ip,obs.cc,obs.at);
+    }
+    fputc(']',f);
+    if (ni) {
+        pthread_mutex_lock(&g_pl.mu);
+        if (!g_pl.live_valid) pl_index_live();
+        struct pl_slot *sl = g_pl.live_n ? &g_pl.slot[g_pl.live[0]] : NULL;
+        int valid = sl && sl->node == idx[0] && sl->geo_index == sl->node && sl->geo_gen == sl->gen;
+        struct exit_sample obs = valid ? sl->geo : (struct exit_sample){0};
+        int failed = valid && sl->geo_attempts >= 2 && !obs.at;
+        pthread_mutex_unlock(&g_pl.mu);
+        if (obs.at) {
+            char ncc[3];
+            fprintf(f,",\"geo_cc\":\"%s\",\"geo_ip\":\"%s\",\"geo_at\":%lld",obs.cc,obs.ip,obs.at);
+            if (pl_node_cc(idx[0],ncc) && strcmp(ncc,obs.cc)) fputs(",\"geo_mismatch\":true",f);
+        } else if (failed) fputs(",\"geo_failed\":true",f);
     }
     if (watch_index) fprintf(f, ",\"watch_index\":\"%s\"", watch_index);
     if (g_pl.cf.proto->extra) fprintf(f, ",%s", g_pl.cf.proto->extra);
@@ -807,8 +855,8 @@ static int pl_order_cmp(const void *a, const void *b) {
 /* Проверка кандидата в потоке гонки (pool_race_first). Отказы в журнал не пишутся: круг повторяется каждые
  * 15-30 с, и подписка на сотню узлов залила бы его. */
 static int pl_race_probe(void *arg, int c, char *why, size_t n) {
-    (void)arg;
-    return pl_probe(c, why, n);
+    /* arg is a scalar sentinel, not storage owned by the returning watcher. */
+    return arg ? g_pl.cf.proto->probe(pl_node(c), 1, why, n) : pl_probe(c, why, n);
 }
 
 /* Узел признан мёртвым: соединения, выбравшие его раньше, — в сброс (pl_stale). Под замком. */
@@ -824,7 +872,7 @@ static int pl_taken(int c, int except) {
     return 0;
 }
 
-struct pl_recovery { int i, prev; unsigned gen; int installed; };
+struct pl_recovery { int i, prev; unsigned gen, route_epoch; int installed; };
 
 /* Снимок ещё наш? Замер мог занять слот, пока шли пробы. Под замком. */
 static int pl_still_dead(const struct pl_slot *sl, const struct pl_recovery *r) {
@@ -840,6 +888,11 @@ static int pl_claim(void *arg, int c) {
     if (!pl_still_dead(sl, r)) { pthread_mutex_unlock(&g_pl.mu); return 1; } /* уже не наш круг */
     if (pl_taken(c, r->i)) { pthread_mutex_unlock(&g_pl.mu); return 0; }
     pl_slot_set(sl, c, 1);
+    if (c != r->prev) sl->path = (struct peer_path){0};
+    sl->replace_now = 0;
+    sl->quick_retry_ms = sl->recovery_attempts = 0;
+    pl_degraded(sl, 0);
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
     if (c != r->prev) {
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
         sl->unproven = 0;
@@ -850,6 +903,7 @@ static int pl_claim(void *arg, int c) {
     sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
     pl_rescheduled(r->i);
     r->installed = 1;
+    peer_watch_kick(&g_peerwatch);
     pthread_mutex_unlock(&g_pl.mu);
     return 1;
 }
@@ -872,7 +926,20 @@ static int pl_refill(int i, int own) {
         free(kv); free(used); free(cand);
         return 1;
     }
-    struct pl_recovery r = { .i = i, .prev = sl->node, .gen = sl->gen };
+    uint64_t start = pl_now_ms();
+    int quick = sl->node >= 0 && g_pl.watch.health;
+    if (quick && start < g_pl.recover_after) {
+        if (!own) sl->replace_now = 1;
+        sl->due = g_pl.recover_after;
+        pl_rescheduled(i);
+        pthread_mutex_unlock(&g_pl.mu);
+        free(kv); free(used); free(cand);
+        return 0;
+    }
+    if (quick) g_pl.recover_after = start + WATCH_RETRY_GAP_MS;
+    static int quick_probe;
+    void *probe_arg = quick && ++sl->recovery_attempts % 8 != 0 ? &quick_probe : NULL;
+    struct pl_recovery r = { .i = i, .prev = sl->node, .gen = sl->gen, .route_epoch = sl->route_epoch };
     size_t first = own && r.prev >= 0, cn = first;
     /* Snapshot occupied/duplicate IDs and the latest scores together. Without
      * keys retain config preference; without membership still try prev alone. */
@@ -901,9 +968,9 @@ static int pl_refill(int i, int own) {
 
     int c = -1;
     if (first && cn == 1) {
-        if (pl_probe(r.prev, why, sizeof why) == 0 && pl_claim(&r, r.prev)) c = r.prev;
+        if (pl_race_probe(probe_arg, r.prev, why, sizeof why) == 0 && pl_claim(&r, r.prev)) c = r.prev;
     } else if (cn) {
-        struct pool_race pr = { .n = cn, .ids = cand, .probe = pl_race_probe };
+        struct pool_race pr = { .n = cn, .ids = cand, .probe = pl_race_probe, .arg = probe_arg };
         c = race_first(&pr, why, sizeof why, pl_claim, &r);
     }
     free(cand);
@@ -926,9 +993,19 @@ static int pl_refill(int i, int own) {
     int missed = pl_still_dead(sl, &r);
     if (missed) {
         if (*why && (first || !g_pl.why[0])) snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
-        sl->due = pl_now_ms() + sl->retry * 1000ull;
+        uint64_t end = pl_now_ms();
+        if (quick) {
+            uint64_t delay = sl->quick_retry_ms ? sl->quick_retry_ms : WATCH_RETRY_FIRST_MS;
+            if (r.route_epoch != sl->route_epoch) {
+                delay = WATCH_RETRY_FIRST_MS;
+                sl->due = end + WATCH_RETRY_GAP_MS;
+            } else sl->due = watch_retry_due(start, end, delay);
+            sl->quick_retry_ms = watch_retry_next(delay, g_pl.cf.sel_n);
+        } else {
+            sl->due = end + sl->retry * 1000ull;
+            sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
+        }
         pl_rescheduled(i);
-        sl->retry = sl->retry * 2 > PL_RETRY_MAX_S ? PL_RETRY_MAX_S : sl->retry * 2;
     }
     pthread_mutex_unlock(&g_pl.mu);
     if (missed) pl_publish_locked();
@@ -936,20 +1013,49 @@ static int pl_refill(int i, int own) {
     return !missed;
 }
 
+/* Под mu. Поколение защищает от результата пробы, начатой до потери маршрута. */
+static void pl_dead(struct pl_slot *sl, int i, int node, int unproven, const char *why) {
+    /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
+    g_pl.initial_pending = 0;
+    pl_slot_set(sl, node, 0);
+    pl_degraded(sl, 0);
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
+    pl_rescheduled(i);
+    sl->fails = 0;
+    __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
+    pl_mark_dead(node);
+    /* Узел, который оживал и снова не нёс соединения, ищется всё реже, а не заново с 15 с. */
+    if (!unproven) sl->retry = PL_RETRY_S;
+    snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
+}
+
+struct pl_check_gen { struct pl_slot *sl; unsigned gen; };
+static int pl_check_cancel(void *arg) {
+    const struct pl_check_gen *g = arg;
+    return __atomic_load_n(&g->sl->gen, __ATOMIC_ACQUIRE) != g->gen;
+}
+
 /* Одна проверка слота i: живой — обычная проверка, мёртвый или пустой — круг поиска. */
 static void pl_check(int i) {
     pthread_mutex_lock(&g_pl.mu);
     struct pl_slot *sl = &g_pl.slot[i];
-    int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick;
+    int node = sl->node, up = sl->up, lost = sl->lost, kicked = sl->kick, replace = sl->replace_now;
     unsigned gen = sl->gen;
-    sl->kick = sl->lost = 0;
+    int health = g_pl.watch.health != NULL;
+    if (health && up && node >= 0) __atomic_store_n(&sl->rx_check, 1, __ATOMIC_RELAXED);
+    sl->kick = sl->lost = sl->replace_now = 0;
     if (kicked) pl_rescheduled(i);
     pthread_mutex_unlock(&g_pl.mu);
-    if (node < 0 || !up) { pl_refill(i, 1); return; }
+    if (node < 0 || !up) { pl_refill(i, !replace); return; }
 
     char why[256];
-    int rc = pl_probe(node, why, sizeof why);
+    struct pl_check_gen guard = { sl, gen };
+    int rc = health ? g_pl.watch.health(pl_node(node), PL_TIMEOUT_S, why, sizeof why, pl_check_cancel, &guard)
+                    : pl_probe(node, why, sizeof why);
     pthread_mutex_lock(&g_pl.mu);
+    /* Один поток проверок; доставку за время пробы отличаем даже в той же мс,
+     * не отключая обычное ограничение частоты записи rx_at на каждом сегменте. */
+    int rx_during_check = health && __atomic_exchange_n(&sl->rx_check, 0, __ATOMIC_RELAXED) == 2;
     /* Пока шла проба, слот мог пересесть и вернуться на тот же узел. */
     if (sl->node != node || sl->gen != gen) { pthread_mutex_unlock(&g_pl.mu); return; }
     sl->checked_at = pl_now_ms();
@@ -958,14 +1064,23 @@ static void pl_check(int i) {
      * параллельные ClientHello). Прежде удачная проверка обнуляла счёт, и такой узел оставался
      * «жив» навсегда: выход числился up, а группа не уходила на запасного члена. Первый такой
      * случай — только счёт, второй подряд, без удачного соединения между, — приговор. */
-    int unproven = rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
-    if (rc == 0 && !unproven) {
-        g_pl.initial_pending = 0;
+    int unproven = !health && rc == 0 && kicked && !lost && ++sl->unproven >= PL_UNPROVEN;
+    int refused = health && rc == POOL_HEALTH_REFUSED;
+    unsigned rx_at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
+    /* Трафик ДО пробы не опровергает явный отказ: узел мог только что упасть. */
+    int fresh = health && (refused ? rx_during_check : rx_at && (unsigned)sl->checked_at - rx_at <= 2000u);
+    if ((rc == 0 && !unproven) || (health && (rc > 0 || fresh))) {
+        /* Получение полезных байтов важнее отрицательной синтетической пробы.
+         * Только транспорт не подтверждает начальное подключение с явным UUID. */
+        int changed = sl->degraded != (rc != 0);
+        pl_degraded(sl, rc != 0);
+        if (rc == 0 || fresh) g_pl.initial_pending = 0;
         sl->fails = sl->streak = 0;
         sl->due = sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000ull;
         pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
-        pl_publish_if_down();
+        if (changed) pl_publish();
+        else pl_publish_if_down();
         return;
     }
     if (unproven)
@@ -973,28 +1088,84 @@ static void pl_check(int i) {
                  PL_STREAK * sl->unproven);
     /* Две неудачи подряд — против одной потери на радиоканале. Проверку, которую позвал обрыв связи
      * ядром, первая неудача уже подтверждает: узел и так молчал дольше порога silence. */
-    if (!unproven && ++sl->fails < 2 && !lost) {
+    if (!refused && !unproven && ++sl->fails < 2 && !lost) {
         sl->due = sl->checked_at + PL_CONFIRM_S * 1000ull;
         pl_rescheduled(i);
         pthread_mutex_unlock(&g_pl.mu);
         return;
     }
-    /* Мёртв: соединения этого узла — в сброс сейчас же (поколение), не дожидаясь замены. */
-    g_pl.initial_pending = 0;
-    pl_slot_set(sl, node, 0);
-    pl_rescheduled(i);
-    sl->fails = 0;
-    __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
-    pl_mark_dead(node);
-    /* Узел, который оживал и снова не нёс соединения, ищется всё реже, а не заново с 15 с. */
-    if (!unproven) sl->retry = PL_RETRY_S;
-    snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
+    pl_dead(sl, i, node, unproven, why);
     pthread_mutex_unlock(&g_pl.mu);
     fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
             g_pl.cf.proto->name(pl_node(node)), why);
     stack_nodes_changed();
-    /* Сразу — замена среди свободных; свой только что дважды не ответил, его — в следующем круге. */
+    /* Сразу — замена среди свободных; отказавший узел — в следующем круге. */
     pl_refill(i, 0);
+}
+
+static void pl_path_commit(int i, int node, unsigned gen, struct peer_path cur, int verdict, int restored) {
+    static const char why[] = "потерян локальный путь к узлу";
+    struct pl_slot *sl = &g_pl.slot[i];
+    pthread_mutex_lock(&g_pl.mu);
+    int dead = sl->gen == gen && sl->up && verdict == PEER_DOWN;
+    if (sl->gen == gen) {
+        sl->path = cur;
+        if (restored && !sl->up) {
+            uint64_t now = pl_now_ms();
+            uint64_t when = now >= sl->event_after ? now : sl->event_after;
+            sl->route_epoch++;
+            if (when < sl->due) {
+                sl->event_after = when + WATCH_RETRY_EVENT_MS;
+                sl->due = when;
+                sl->quick_retry_ms = WATCH_RETRY_FIRST_MS;
+                pl_rescheduled(i);
+            }
+        }
+    }
+    if (dead) {
+        pl_dead(sl, i, node, 0, why);
+        sl->replace_now = 1;
+        sl->due = pl_now_ms();
+        pl_rescheduled(i);
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+    if (dead) {
+        fprintf(stderr, PL_LOG_W "узел %s не отвечает: %s — ищу замену\n",
+                g_pl.cf.proto->name(pl_node(node)), why);
+        stack_nodes_changed();
+        pl_publish();
+    }
+}
+
+/* Отдельно от последовательных HTTP-проб. Не ждать их таймаутов, чтобы
+ * исключить слот из выдачи и опубликовать отказ локального пути. */
+static void pl_network(int event) {
+    const struct pool_proto *proto = g_pl.cf.proto;
+    for (int i = 0; i < g_pl.n; i++) {
+        struct pl_slot *sl = &g_pl.slot[i];
+        pthread_mutex_lock(&g_pl.mu);
+        int node = sl->node;
+        unsigned gen = sl->gen;
+        struct peer_path old = sl->path;
+        pthread_mutex_unlock(&g_pl.mu);
+        if (node < 0) continue;
+        const void *p = pl_node(node);
+        const char *host = proto->ops->peer(p);
+        if (!host) continue;
+        struct peer_path cur = peer_route(host, g_pl.watch.peer_mark);
+        if (cur.state == PEER_UNKNOWN) continue;
+        int moved = old.state == PEER_UP && cur.state == PEER_UP && old.ifindex != cur.ifindex;
+        int verdict = event ? peer_transition(old, cur, moved ? peer_if_state(old.ifindex) : PEER_UNKNOWN)
+                            : PEER_UNKNOWN;
+        if (verdict == PEER_MOVED &&
+            peer_tcp(host, g_pl.watch.peer_port(p), g_pl.watch.peer_mark) == PEER_DOWN &&
+            peer_tcp(host, g_pl.watch.peer_port(p), g_pl.watch.peer_mark) == PEER_DOWN &&
+            peer_if_state(old.ifindex) == PEER_DOWN) verdict = PEER_DOWN;
+        int restored = event && peer_restored(old, cur);
+        if (verdict == PEER_DOWN) cur = (struct peer_path){old.ifindex, PEER_DOWN};
+        else if (old.state == PEER_DOWN && !restored) cur = old;
+        pl_path_commit(i, node, gen, cur, verdict, restored);
+    }
 }
 
 /* Слот, который пора проверять: с просьбой проверить сейчас — первым, иначе с ближайшим сроком.
@@ -1046,69 +1217,60 @@ static void pl_kick(int i) {
 
 /* ---- страна выхода ---------------------------------------------------------------------------- */
 
-/* Единственный активный узел и устройство туннеля; -1 — узла нет или их несколько. Под замком. */
-static int pl_geo_target(char *dev, size_t n) {
-    int node = -1, cnt = 0;
-    for (int i = 0; i < g_pl.n; i++)
-        if (g_pl.slot[i].node >= 0 && g_pl.slot[i].up) { node = g_pl.slot[i].node; cnt++; }
-    snprintf(dev, n, "%s", g_pl.dev);
-    return cnt == 1 && dev[0] ? node : -1;
+/* Один проверочный сокет за раз. bind(0) резервирует порт до connect;
+ * только поток к адресу trace с этим портом принудительно идёт в нужный слот.
+ * Без подтверждения от flow_open (например, маршрут ещё не установлен) ответа не публикуем. */
+static int pl_geo_bind(int fd, void *arg) {
+    (void)arg;
+    struct sockaddr_in a = {.sin_family=AF_INET};
+    socklen_t len = sizeof a;
+    if (bind(fd,(void *)&a,len) || getsockname(fd,(void *)&a,&len)) return -1;
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.geo_port = ntohs(a.sin_port);
+    pthread_mutex_unlock(&g_pl.mu);
+    return 0;
 }
-
-/* Проверка страны выхода: один запрос через устройство на узел. Узел сменился, пока шёл запрос, —
- * результат ему не приписывается, и проверка идёт заново для нового. Не вышло — одна повторная
- * попытка через PL_GEO_RETRY_S, дальше поле geo_failed до следующей смены узла. */
 static void *pl_geo_thread(void *arg) {
     (void)arg;
-    int retried = 0, rnode = -1;
     for (;;) {
-        char dev[16], cc[3] = "", why[200];
+        int slot = -1;
         pthread_mutex_lock(&g_pl.mu);
-        int node = pl_geo_target(dev, sizeof dev);
-        if (node != rnode) { rnode = node; retried = 0; }
-        /* Конец — только здесь и под замком: перемена узла после публикации результата либо уже видна
-         * этой проверке, либо позовёт новый поток (busy снят вместе с проверкой). */
-        if (node < 0 || (g_pl.geo_node == node && (g_pl.geo_state == 1 || (g_pl.geo_state == 2 && retried)))) {
-            g_pl.geo_busy = 0;
-            pthread_mutex_unlock(&g_pl.mu);
-            return NULL;
+        for (int i=0;g_pl.dev[0] && i<g_pl.n;i++) {
+            struct pl_slot *sl=&g_pl.slot[i];
+            if (!sl->up || sl->node<0) continue;
+            if (sl->geo_gen!=sl->gen || sl->geo_index!=sl->node) {
+                sl->geo_gen=sl->gen; sl->geo_index=sl->node;
+                sl->geo_attempts=0; sl->geo.at=0;
+            }
+            if (!sl->geo.at && sl->geo_attempts<2) { slot=i; break; }
+        }
+        if (slot<0) { g_pl.geo_busy=0; pthread_mutex_unlock(&g_pl.mu); return NULL; }
+        struct pl_slot *sl=&g_pl.slot[slot];
+        int node=sl->node; unsigned gen=sl->gen;
+        char dev[sizeof g_pl.dev],why[200]="";
+        memcpy(dev,g_pl.dev,sizeof dev);
+        g_pl.geo_slot=slot; g_pl.geo_seen=0;
+        pthread_mutex_unlock(&g_pl.mu);
+        struct exit_sample obs={0};
+        int rc=geo_trace_exit(dev,&obs,why,sizeof why,pl_geo_bind,NULL);
+        pthread_mutex_lock(&g_pl.mu);
+        int retry=0;
+        g_pl.geo_port=0;
+        if (sl->node==node && sl->gen==gen && sl->up) {
+            sl->geo_attempts++;
+            if (!rc && g_pl.geo_seen) sl->geo=obs;
+            else retry=sl->geo_attempts<2;
         }
         pthread_mutex_unlock(&g_pl.mu);
-        int rc = geo_trace(dev, cc, why, sizeof why);
-        char nd[16];
-        pthread_mutex_lock(&g_pl.mu);
-        if (pl_geo_target(nd, sizeof nd) != node) {         /* узел сменился во время запроса */
-            pthread_mutex_unlock(&g_pl.mu);
-            continue;
-        }
-        g_pl.geo_node = node;
-        g_pl.geo_state = rc == 0 ? 1 : 2;
-        if (rc == 0) memcpy(g_pl.geo_cc, cc, 3);
-        pthread_mutex_unlock(&g_pl.mu);
-        __atomic_add_fetch(&g_pl.geo_ver, 1, __ATOMIC_RELEASE);
-        if (rc == 0) {
-            char ncc[3];
-            if (pl_node_cc(node, ncc) && strcmp(ncc, cc) != 0)
-                fprintf(stderr, PL_LOG_W "узел %s назван страной %s, а выход виден из %s\n",
-                        g_pl.cf.proto->name(pl_node(node)), ncc, cc);
-        } else {
-            fprintf(stderr, PL_LOG_I "страна выхода не определилась: %s\n", why);
-        }
+        __atomic_add_fetch(&g_pl.geo_ver,1,__ATOMIC_RELEASE);
         pl_publish();
-        if (rc != 0 && !retried) {
-            retried = 1;
-            struct timespec ts = { g_geo_retry_s, 0 };
-            while (nanosleep(&ts, &ts) != 0) {}
-            pthread_mutex_lock(&g_pl.mu);
-            g_pl.geo_state = 0;                 /* повтор: «не вышло» до результата не показывается */
-            pthread_mutex_unlock(&g_pl.mu);
-        }
+        if (retry) sleep(g_geo_retry_s);
     }
 }
 
 /* Позвать проверку страны на перемене узла. Поток один: идущий сам перепроверит, если узел сменился. */
 static void pl_geo_kick(void) {
-    if (!geo_trace) return;                         /* сборка без TLS */
+    if (!geo_trace_exit || getenv("STEER_NO_EXIT_TRACE")) return;                         /* сборка без TLS */
     pthread_mutex_lock(&g_pl.mu);
     int run = !g_pl.geo_busy;
     g_pl.geo_busy = 1;
@@ -1265,7 +1427,7 @@ static void pl_lat_moved(struct pl_lat_index *x, int ws, int old, int best) {
  * но прежний узел не помечается мёртвым — его открытые соединения доживают на нём. */
 static void pl_lat_rebalance(void) {
     int tol = g_pl.cf.tolerance_ms >= 0 ? g_pl.cf.tolerance_ms : POOL_LAT_TOLERANCE_MS;
-    char msg[4][320];
+    char msg[4][480];
     int nmsg = 0, changed = 0;
     struct pl_lat_index x = pl_lat_alloc();
     pthread_mutex_lock(&g_pl.mu);
@@ -1294,18 +1456,23 @@ static void pl_lat_rebalance(void) {
         int old = sl->node;
         if (nmsg < 4) {
             if (old >= 0 && wms != INT32_MAX)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s: %d мс → %.60s: %d мс (новые соединения)",
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %s: %d мс → %s: %d мс (новые соединения)",
                          g_pl.cf.proto->name(pl_node(old)), wms, g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else if (old >= 0)
-                snprintf(msg[nmsg++], sizeof msg[0], "узел %.60s не ответил на замер — новые соединения на "
-                         "%.60s: %d мс", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
+                snprintf(msg[nmsg++], sizeof msg[0], "узел %s не ответил на замер — новые соединения на "
+                         "%s: %d мс", g_pl.cf.proto->name(pl_node(old)), g_pl.cf.proto->name(pl_node(best)),
                          pl_lat_of(best));
             else
-                snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %.60s, %d мс", ws + 1, g_pl.n,
+                snprintf(msg[nmsg++], sizeof msg[0], "активный узел %d из %d: %s, %d мс", ws + 1, g_pl.n,
                          g_pl.cf.proto->name(pl_node(best)), pl_lat_of(best));
         }
         pl_slot_set(sl, best, 1);
+        sl->path = (struct peer_path){0};
+        sl->replace_now = 0;
+        sl->quick_retry_ms = sl->recovery_attempts = 0;
+        pl_degraded(sl, 0);
+        __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
         /* Поколение — новое: запасные связи, серии отказов и обрывы прежнего узла этому слоту больше
          * не счёт (match, seen, lost). Соединения прежнего живого узла не рвутся — pl_stale. */
         __atomic_add_fetch(&sl->gen, 1, __ATOMIC_RELEASE);
@@ -1321,6 +1488,7 @@ static void pl_lat_rebalance(void) {
     free(x.worst);
     for (int i = 0; i < nmsg; i++) fprintf(stderr, PL_LOG_I "%s\n", msg[i]);
     if (changed) {
+        peer_watch_kick(&g_peerwatch);
         stack_nodes_changed();      /* запасные связи к прежнему узлу — выбросить */
         pl_publish();
     }
@@ -1428,8 +1596,9 @@ static int pl_spare_tail(unsigned d, unsigned i) {
 static int pl_connect(const void *ctx, void *sess, int timeout_s) {
     (void)ctx;
     struct pl_sess *s = sess;
-    if (!s->node) {
-        /* Запасная: к живым слотам по кругу. */
+    if (!s->node || s->retry_spare) {
+        /* Привязка потока задаётся в pl_flow_open. У запасной после истечения
+         * срока или отказа остаётся старый node, выбираем живой слот заново. */
         pthread_mutex_lock(&g_pl.mu);
         int pick = -1;
         for (int d = 0; d < g_pl.n && pick < 0; d++) {
@@ -1448,6 +1617,7 @@ static int pl_connect(const void *ctx, void *sess, int timeout_s) {
         if (pick < 0) return TR_ECONNECT;
     }
     int rc = g_pl.in->connect(s->node, INNER(s), timeout_s);
+    if (rc && !s->opened) s->retry_spare = 1;
     pl_seen(s, rc);
     return rc;
 }
@@ -1471,7 +1641,11 @@ static void pl_take(void *dst, void *src) {
     s->nidx = -1;
 }
 
-static void pl_close(void *sess) { g_pl.in->close(INNER(sess)); }
+static void pl_close(void *sess) {
+    struct pl_sess *s = sess;
+    g_pl.in->close(INNER(sess));
+    if (!s->opened) s->retry_spare = 1;
+}
 
 static void pl_clear(void *sess) {
     struct pl_sess *s = sess;
@@ -1479,6 +1653,7 @@ static void pl_clear(void *sess) {
     s->slot = -1;
     s->nidx = -1;
     s->opened = 0;
+    s->retry_spare = 0;
     g_pl.in->clear(INNER(s));
 }
 
@@ -1492,7 +1667,11 @@ static int pl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     (void)ctx;
     struct pl_sess *s = sess;
     pthread_mutex_lock(&g_pl.mu);
-    pl_bind(s, pl_pick(k));
+    s->trace = !udp && !k->v6 && g_pl.geo_port && k->sport == g_pl.geo_port &&
+               k->dport == 443 && k->dst == htonl(0x01010101);
+    if (s->trace) g_pl.geo_seen = 1;
+    int slot = s->trace ? g_pl.geo_slot : pl_pick(k);
+    pl_bind(s, slot >= 0 && g_pl.slot[slot].node >= 0 ? slot : -1);
     pthread_mutex_unlock(&g_pl.mu);
     if (!s->node) return -1;
     s->k = *k;
@@ -1547,11 +1726,42 @@ static int pl_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
     return g_pl.in->read(INNER(sess), buf, cap, data, got);
 }
 
+struct pl_delivery {
+    dialer_emit_fn emit;
+    void *arg;
+    int useful;
+};
+
+static int pl_emit(void *arg, const unsigned char *p, size_t n) {
+    struct pl_delivery *d = arg;
+    if (n) d->useful = 1;
+    return d->emit(d->arg, p, n);
+}
+
 static int pl_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
                       dialer_emit_fn emit, void *arg) {
     (void)ctx;
     struct pl_sess *s = sess;
-    return g_pl.in->deliver(s->node, INNER(s), udp, d, n, emit, arg);
+    if (!g_pl.watch.health || s->slot < 0)
+        return g_pl.in->deliver(s->node, INNER(s), udp, d, n, emit, arg);
+    struct pl_delivery delivery = { .emit = emit, .arg = arg };
+    int rc = g_pl.in->deliver(s->node, INNER(s), udp, d, n, pl_emit, &delivery);
+    if (delivery.useful) {
+        unsigned now = (unsigned)pl_now_ms();
+        /* Один общий timestamp на слот; не брать мьютекс на каждый сегмент. */
+        struct pl_slot *sl = &g_pl.slot[s->slot];
+        unsigned at = __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED);
+        if (!at || now - at >= 250u || __atomic_load_n(&sl->rx_check, __ATOMIC_RELAXED) == 1) {
+            pthread_mutex_lock(&g_pl.mu);
+            if (sl->gen == s->gen) {
+                __atomic_store_n(&sl->rx_at, now, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&sl->rx_check, __ATOMIC_RELAXED) == 1)
+                    __atomic_store_n(&sl->rx_check, 2, __ATOMIC_RELAXED);
+            }
+            pthread_mutex_unlock(&g_pl.mu);
+        }
+    }
+    return rc;
 }
 
 static int pl_match(const void *ctx, const void *dst, const void *src) {
@@ -1563,7 +1773,7 @@ static int pl_match(const void *ctx, const void *dst, const void *src) {
     int live = sl->gen == s->gen && sl->up;
     pthread_mutex_unlock(&g_pl.mu);
     if (!live) return -1;
-    if (g_pl.cf.by == POOL_BY_CONNECTION) return 1;
+    if (!d->trace && g_pl.cf.by == POOL_BY_CONNECTION) return 1;
     return d->slot == s->slot;
 }
 
@@ -1609,6 +1819,8 @@ static void pl_ready_cb(void *arg, const char *dev) {
     pthread_attr_setstacksize(&a, thread_stack(512 * 1024));
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t t;
+    if (g_pl.watch.watch_peer_path && g_pl.watch.peer_port && g_pl.cf.proto->ops->peer)
+        peer_watch_start(&g_peerwatch, pl_network);
     int err = pthread_create(&t, &a, pl_thread, NULL);
     pthread_attr_destroy(&a);
     if (err) {
@@ -1625,7 +1837,24 @@ static void pl_ready_cb(void *arg, const char *dev) {
 
 /* Слоты и таблица пула по настройке pc; дайлер для стека или NULL — нет памяти. Отдельно от pool_run
  * ради стенда (tests/poolmatch.c): он заводит пул без устройства. */
-static const struct dialer *pool_setup(const struct pool_cfg *pc) {
+/* Размер каждого поля проверяется отдельно: в старом/неполном хвосте
+ * нельзя читать даже часть указателя. Не копировать пользовательский хвост. */
+#define PL_EXT_HAS(n, field) ((n) >= offsetof(struct pool_watch_extensions, field) + sizeof(out->field))
+static int pl_watch_copy(struct pool_watch_extensions *out, const struct pool_watch_extensions *ext) {
+    *out = (struct pool_watch_extensions){0};
+    if (!ext) return 0;
+    size_t n = ext->size;
+    if (!PL_EXT_HAS(n, version) || ext->version != POOL_WATCH_EXT_VERSION) return -1;
+    if (PL_EXT_HAS(n, health)) out->health = ext->health;
+    if (PL_EXT_HAS(n, peer_port)) out->peer_port = ext->peer_port;
+    if (PL_EXT_HAS(n, peer_mark)) out->peer_mark = ext->peer_mark;
+    if (PL_EXT_HAS(n, watch_peer_path)) out->watch_peer_path = ext->watch_peer_path;
+    return 0;
+}
+#undef PL_EXT_HAS
+
+static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
+                                            const struct pool_watch_extensions *watch) {
     /* Сроки слежки — по CLOCK_MONOTONIC: во сне телефона эти часы стоят, и слежка его не будит. */
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
@@ -1633,6 +1862,8 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    g_pl.watch = watch ? *watch : (struct pool_watch_extensions){0};
+    g_pl.recover_after = 0;
     g_pl.initial_pending = !pc->checked && pc->sel_n == 1;
     g_pl.said_up = g_pl.initial_pending ? -1 : 0;
     g_pl.watch_failed = 0;
@@ -1663,7 +1894,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     }
     for (size_t k = 0; k < g_pl.lat_n; k++) g_pl.lat[k] = -2;
     for (size_t k = 0; k < g_pl.lat_n * PL_LAT_SAMPLES; k++) g_pl.smp[k] = -1;
-    g_pl.geo_node = -1;
+    g_pl.geo_port = 0;
     g_pl.deaths = 0;
     if (g_pl.cf.active < 1) g_pl.cf.active = 1;
     /* Слотов — не больше кандидатов: держать активными больше узлов, чем их есть, нечем. */
@@ -1728,6 +1959,10 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     return &d;
 }
 
+static const struct dialer *pool_setup(const struct pool_cfg *pc) {
+    return pool_setup_watch(pc, NULL);
+}
+
 int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
     const struct dialer *d = pool_setup(pc);
     if (!d) return 1;
@@ -1757,14 +1992,26 @@ static int pl_can_halfclose(void *context, const void *ctx, const void *sess) {
  ext->can_halfclose(ext->context, s->node, CINNER(s)) : 0;
 }
 int pool_run_ex(const struct tun_out *o, const struct pool_cfg *pc,
- const struct stack_flow_extensions *ext, stack_ready_fn ready, void *arg) {
- if (!ext) return pool_run(o, pc, ready, arg);
- if (ext->size < sizeof(*ext) || ext->version != STACK_FLOW_EXT_VERSION) return 1;
- const struct dialer *d = pool_setup(pc);
- if (!d) return 1;
- struct pl_ready r = { .ready = ready, .arg = arg };
- const struct stack_flow_extensions adapter = {
- sizeof(adapter), STACK_FLOW_EXT_VERSION, (void *)ext, pl_shutdown_write, pl_read_end, pl_can_halfclose
- };
- return stack_run_ex(o, d, &adapter, pl_ready_cb, &r);
+                const struct stack_flow_extensions *ext, stack_ready_fn ready, void *arg) {
+    return pool_run_with_extensions(o, pc, ext, NULL, ready, arg);
+}
+
+int pool_run_with_extensions(const struct tun_out *o, const struct pool_cfg *pc,
+                             const struct stack_flow_extensions *ext, const struct pool_watch_extensions *watch,
+                             stack_ready_fn ready, void *arg) {
+    struct pool_watch_extensions cfg;
+    if (pl_watch_copy(&cfg, watch) != 0) {
+        fprintf(stderr, PL_LOG_W "неподдерживаемая версия или размер расширения сторожа пула\n");
+        return 1;
+    }
+    if (!ext && !watch) return pool_run(o, pc, ready, arg);
+    if (ext && (ext->size < sizeof(*ext) || ext->version != STACK_FLOW_EXT_VERSION)) return 1;
+    const struct dialer *d = pool_setup_watch(pc, &cfg);
+    if (!d) return 1;
+    struct pl_ready r = { .ready = ready, .arg = arg };
+    if (!ext) return stack_run(o, d, pl_ready_cb, &r);
+    const struct stack_flow_extensions adapter = {
+        sizeof(adapter), STACK_FLOW_EXT_VERSION, (void *)ext, pl_shutdown_write, pl_read_end, pl_can_halfclose
+    };
+    return stack_run_ex(o, d, &adapter, pl_ready_cb, &r);
 }

@@ -7,6 +7,7 @@
 #define STEER_OFFKINDS_H
 
 static const struct { const char *kind, *plugin; } OFFICIAL_KINDS[] = {
+    { "recheck", "recheck" },
     { "tgws", "tgws" },
     { "tunnel:http", "proxy" },
     { "tunnel:hysteria2", "hysteria2" },

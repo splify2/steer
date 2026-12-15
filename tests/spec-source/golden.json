@@ -1,0 +1,12 @@
+{
+  "dns": {"mode": "realip"}, "version": 2,
+  "outputs": {
+    "spare": {"kind": "warp", "x-editor": {"nested": [42, "42", true, "true", null, "NO"], "empty": {}}},
+    "drop": {"kind": "block"}
+  },
+  "lists": {"local": {"domains_file": "./lists/local.dom"}},
+  "rules": [
+    {"name": "002", "enabled": true, "to": "local", "out": "drop"},
+    {"out": "drop", "to": ["local"], "enabled": false}
+  ]
+}

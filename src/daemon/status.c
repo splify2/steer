@@ -34,6 +34,8 @@
 #include "jsonw.h"
 #include "plugso.h"
 #include "torrent.h"
+#include "ynode.h"
+#include "exitview.h"
 
 
 /* ---- status --------------------------------------------------------------- */
@@ -128,20 +130,36 @@ int status_fast(FILE *out) {
  *   latency4, latency6 — у группы, меренной по обоим семействам: замеры по IPv4 и IPv6 порознь
  *              (latency тогда — худший из двух у каждого члена); у остальных полей нет;
  *   weights  — balance: веса членов по порядку. */
-static void group_emit(FILE *out, const struct spec *sp, const struct output *o) {
+static void group_emit(FILE *out, const struct exit_view *v, const struct spec *sp, const struct output *o) {
     const struct group_cfg *g = out_group(o);
     if (!g || g->shown) return;
     fprintf(out, ",\"group\":{\"pick\":\"%s\",\"members\":[", group_pick_name(g->pick));
     for (size_t k = 0; k < g->members_n; k++)
-        fprintf(out, "%s\"%s\"", k ? "," : "", spec_out(sp, g->members[k])->name);
+        fprintf(out, "%s\"%s\"", k ? "," : "", out_member_name(spec_out(sp, g->members[k])));
     if (g->cur >= 0 && (size_t)g->cur < g->members_n)
-        fprintf(out, "],\"selected\":\"%s\",\"alive\":[", spec_out(sp, g->members[g->cur])->name);
+        fprintf(out, "],\"selected\":\"%s\",\"alive\":[", out_member_name(spec_out(sp, g->members[g->cur])));
     else
         fprintf(out, "],\"selected\":null,\"alive\":[");
     int n = 0;
     for (size_t k = 0; k < g->members_n; k++)
-        if (g->alive[k]) fprintf(out, "%s\"%s\"", n++ ? "," : "", spec_out(sp, g->members[k])->name);
+        if (g->alive[k]) fprintf(out, "%s\"%s\"", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])));
     fprintf(out, "]");
+    size_t count=0;
+    for (size_t k=0; k<g->members_n; k++) {
+        const struct output *m=spec_out(sp,g->members[k]);
+        if (out_derived_from(m)) {
+            const char *node=exit_node(exit_leaf(sp,v,m,NULL));
+            fprintf(out,"%s\"%s\":{\"output\":\"%s\",\"node\":",count++ ? "," : ",\"instances\":{",out_member_name(m),m->name);
+            if (node) jsonw_str(out,node); else fputs("null",out);
+            fputc('}',out);
+        }
+    }
+    if (count) fputc('}',out);
+    if (g->pick == PICK_ORDER || g->pick == PICK_LATENCY) {
+        fputs(",\"pinned\":",out);
+        if (g->sel >= 0) jsonw_str(out,out_member_name(spec_out(sp,g->members[g->sel]))); else fputs("null",out);
+        fprintf(out,",\"by\":\"%s\"",g->sel >= 0 && g->sel == g->cur ? "select" : group_pick_name(g->pick));
+    }
     if (g->ccsel.only_n || g->ccsel.cc_n) {
         /* Выбор по стране (only, exclude): заданные списки, страна каждого члена с известной страной
          * (фактическая, иначе по имени узла) и члены, которых выбор не берёт. */
@@ -150,27 +168,32 @@ static void group_emit(FILE *out, const struct spec *sp, const struct output *o)
         fprintf(out, "],\"exclude\":[");
         for (size_t i = 0; i < g->ccsel.cc_n; i++) fprintf(out, "%s\"%s\"", i ? "," : "", g->ccsel.cc[i]);
         fprintf(out, "],\"members\":{");
-        n = 0;
-        for (size_t k = 0; k < g->members_n; k++) {
-            char cc[3];
-            if (fog_member_cc(spec_out(sp, g->members[k]), cc))
-                fprintf(out, "%s\"%s\":\"%s\"", n++ ? "," : "", spec_out(sp, g->members[k])->name, cc);
+        for (int sources = 0; sources <= 1; sources++) {
+            if (sources) fputs("},\"sources\":{", out);
+            n = 0;
+            for (size_t k = 0; k < g->members_n; k++) {
+                const struct output *m = spec_out(sp,g->members[k]);
+                const char *source, *cc = exit_country(exit_leaf(sp,v,m,NULL), &source);
+                if (cc) fprintf(out, "%s\"%s\":\"%s\"", n++ ? "," : "", out_member_name(m), sources ? source : cc);
+            }
         }
         fprintf(out, "},\"skipped\":[");
         n = 0;
-        for (size_t k = 0; k < g->members_n; k++)
-            if (!fog_cc_allowed(o, spec_out(sp, g->members[k])))
-                fprintf(out, "%s\"%s\"", n++ ? "," : "", spec_out(sp, g->members[k])->name);
+        for (size_t k = 0; k < g->members_n; k++) {
+            const struct output *m = spec_out(sp,g->members[k]);
+            if (!fog_cc_allowed(o, exit_leaf(sp,v,m,NULL)))
+                fprintf(out, "%s\"%s\"", n++ ? "," : "", out_member_name(m));
+        }
         fprintf(out, "]}");
     }
     if (g->pick == PICK_MANUAL && g->sel >= 0 && (size_t)g->sel < g->members_n)
-        fprintf(out, ",\"select\":\"%s\"", spec_out(sp, g->members[g->sel])->name);
+        fprintf(out, ",\"select\":\"%s\"", out_member_name(spec_out(sp, g->members[g->sel])));
     if (g->pick == PICK_LATENCY) {
         fprintf(out, ",\"url\":\"%s\",\"latency\":{", g->url[0] ? g->url : GROUP_URL_DEFAULT);
         n = 0;
         for (size_t k = 0; k < g->members_n; k++)
             if (g->lat_ms[k] >= 0)
-                fprintf(out, "%s\"%s\":%d", n++ ? "," : "", spec_out(sp, g->members[k])->name, g->lat_ms[k]);
+                fprintf(out, "%s\"%s\":%d", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])), g->lat_ms[k]);
         fprintf(out, "}");
         /* Живые члены без замера и причина выбора. Сторож выбирает по тем же числам тем же
          * правилом (group_latency_pick), а why называет, что из этого вышло: «первый живой», о
@@ -186,7 +209,7 @@ static void group_emit(FILE *out, const struct spec *sp, const struct output *o)
         for (size_t k = 0; multi && !idle && k < g->members_n; k++)
             if (g->alive[k] && g->lat_ms[k] < 0)
                 fprintf(out, "%s\"%s\"", n++ ? "," : ",\"latency_failed\":[",
-                        spec_out(sp, g->members[k])->name);
+                        out_member_name(spec_out(sp, g->members[k])));
         if (n) fputc(']', out);
         int tol = group_tolerance_ms(g), fastest = -1;
         fprintf(out, ",\"tolerance\":%d,\"interval\":%d,\"idle_timeout\":%d", tol, group_interval_s(g),
@@ -195,7 +218,7 @@ static void group_emit(FILE *out, const struct spec *sp, const struct output *o)
                         : GW_NONE;
         if (why == GW_NOMEASURE && idle) why = GW_IDLE;
         if (fastest >= 0)
-            fprintf(out, ",\"fastest\":\"%s\"", spec_out(sp, g->members[fastest])->name);
+            fprintf(out, ",\"fastest\":\"%s\"", out_member_name(spec_out(sp, g->members[fastest])));
         if (group_why_name(why)) fprintf(out, ",\"why\":\"%s\"", group_why_name(why));
         /* Группа, меренная по обоим семействам (все живые члены несут IPv6, src/daemon/folat.c):
          * замеры по IPv4 и IPv6 порознь; latency тогда — худший из двух, по нему и выбор. */
@@ -207,7 +230,7 @@ static void group_emit(FILE *out, const struct spec *sp, const struct output *o)
             fprintf(out, ",\"latency%d\":{", v ? 6 : 4);
             n = 0;
             for (size_t k = 0; k < g->members_n; k++)
-                if (a[k] >= 0) fprintf(out, "%s\"%s\":%d", n++ ? "," : "", spec_out(sp, g->members[k])->name, a[k]);
+                if (a[k] >= 0) fprintf(out, "%s\"%s\":%d", n++ ? "," : "", out_member_name(spec_out(sp, g->members[k])), a[k]);
             fprintf(out, "}");
         }
     }
@@ -225,6 +248,36 @@ static void (*g_status_extra)(FILE *out, const char *out_name);
 
 void status_extra_source(void (*fn)(FILE *out, const char *out_name)) {
     g_status_extra = fn;
+}
+
+static void live_exits(FILE *out,const struct spec *sp,const struct exit_view *v,size_t i,
+                       const char *member,unsigned char *seen,int *written) {
+    if (seen[i]) return;
+    seen[i]=1;
+    const struct group_cfg *g=out_group(&sp->out[i]);
+    if (g && !g->shown) {
+        for (size_t j=0;j<g->members_n;j++) if (g->alive[j] && spec_is_named(g->members[j])) {
+            const struct output *m=spec_out(sp,g->members[j]);
+            live_exits(out,sp,v,m-sp->out,member ? member : out_member_name(m),seen,written);
+        }
+    } else for (size_t j=0;j<v[i].n;j++) {
+        const struct exit_row *r=&v[i].rows[j];
+        fputs((*written)++ ? ",{\"node\":" : "{\"node\":",out); jsonw_str(out,r->node);
+        if (member) { fputs(",\"member\":",out); jsonw_str(out,member); }
+        fprintf(out,",\"ip\":\"%s\",\"cc\":\"%s\",\"at\":%lld}",r->value.ip,r->value.cc,r->value.at);
+    }
+}
+static void emit_exits(FILE *out,const struct spec *sp,const struct exit_view *v,size_t i) {
+    if (!v) return;
+    const struct exit_view *leaf=exit_leaf(sp,v,&sp->out[i],NULL);
+    if (leaf && leaf->n) {
+        const struct exit_sample *s=&leaf->rows[0].value;
+        fprintf(out,",\"exit_ip\":\"%s\",\"exit_cc\":\"%s\",\"exit_at\":%lld",s->ip,s->cc,s->at);
+    }
+    unsigned char *seen=calloc(sp->out_n,1); int written=0;
+    fputs(",\"exits\":[",out);
+    if (seen) live_exits(out,sp,v,i,NULL,seen,&written);
+    fputc(']',out); free(seen);
 }
 
 /* Сам ответ. Поток параметром, потому что печатается он ДВАЖДЫ в разные места: в снимок на
@@ -260,8 +313,8 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
     fprintf(out, "{\"schema\":1,\"at\":%ld,"
                  "\"features\":[\"lan_devices\",\"nodes\",\"pool\",\"active_device\","
                  "\"status_cache\",\"xslink\",\"xsteer_state\",\"spec_schema2\",\"awg\","
-                 "\"via\",\"failed\",\"groups\",\"balance_by\",\"exclude\",\"node_only\",\"group_only\",\"node_geo\",\"lat_score\",\"active_nodes\",\"block\",\"spec_json\",\"pool_latency\","
-                 "\"dns_groups\",\"dns_other\",\"dns_fragment\",\"dns_h3\",\"torrent\"]",
+                 "\"via\",\"failed\",\"groups\",\"balance_by\",\"exclude\",\"node_only\",\"node_only_name\",\"node_names\",\"group_only\",\"node_geo\",\"lat_score\",\"active_nodes\",\"block\",\"spec_json\",\"pool_latency\","
+                 "\"exit_ip\",\"output_tags\",\"group_pin\",\"dns_groups\",\"dns_other\",\"dns_fragment\",\"dns_h3\",\"torrent\"]",
             (long)time(NULL));
     /* Локальные устройства — следом: интерфейс показывает, с чего забирается трафик, и
      * без этого поля ему пришлось бы читать спеку вторым источником, то есть однажды
@@ -270,6 +323,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
     for (size_t i = 0; i < sp->lan_dev_n; i++)
         fprintf(out, "%s\"%s\"", i ? "," : "", sp->lan_dev[i]);
     fprintf(out, "],\"outputs\":{");
+    struct exit_view *views=exit_views(sp);
     for (size_t i = 0; i < sp->out_n; i++) {
         char devpath[128];
         int up = 0;
@@ -288,7 +342,8 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
          * мимо (direct). Теперь `up: false` и рядом `failed: true` — чем этот случай отличается
          * от упавшего устройства (docs/contract-v1.md, §2). */
         const int failed = out_has_device(&sp->out[i]) && sp->out[i].failed;
-        if (failed) up = 0;
+        int waiting_gateway = iface_missing_gateway(&sp->out[i], 4);
+        if (failed || waiting_gateway) up = 0;
         /* Вид — каким выход виден снаружи: группа из пула `devices` спеки v1 — interface, как
          * была (контракт со splify2 меняется в паре, шаг 3 из 1.9). */
         fprintf(out, "%s\"%s\":{\"kind\":\"%s\"", i ? "," : "", sp->out[i].name,
@@ -297,6 +352,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
          * spec.h). Поля нет, когда туннель идёт напрямую, — как в спеке. Живость цели здесь не
          * повторяется: она видна у самой цели в этом же ответе, а второй источник того же
          * ответа однажды разошёлся бы с первым. */
+        if (out_derived_from(&sp->out[i])) fprintf(out,",\"derived_from\":\"%s\"",out_member_name(&sp->out[i]));
         if (sp->out[i].over[0]) fprintf(out, ",\"via\":\"%s\"", sp->out[i].over);
         /* Кто завёл выход (хук плагина) и недоступен ли его вид (spec-fields.md, раздел 8). Полей нет у
          * выхода человека с доступным видом — status прежний до байта. */
@@ -320,32 +376,18 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
         }
         if (out_has_device(&sp->out[i])) {
             struct fwcheck c = fw_check(sp->out[i].device);
-            /* `nat` — подмена IPv4 есть, кем бы ни была: masq зоны fw4 или своя postrouting_nat4
-             * (out_nat4_by_steer); кем — `nat_by`, как `nat6_by` у IPv6. */
-            int nat4_ours = out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device));
+            int nat4_ours = c.steer4;
             fprintf(out, ",\"device\":\"%s\",\"up\":%s%s,\"mark\":\"0x%08x\",\"table\":%d"
                    ",\"in_firewall\":%s,\"nat\":%s",
-                   sp->out[i].device, up ? "true" : "false", failed ? ",\"failed\":true" : "",
+                   sp->out[i].device, up ? "true" : "false",
+                   waiting_gateway ? ",\"why\":\"у устройства нет шлюза IPv4 в main\"" : failed ? ",\"failed\":true" : "",
                    sp->out[i].mark, sp->out[i].table,
                    c.in_firewall ? "true" : "false", c.masqueraded || nat4_ours ? "true" : "false");
             if (nat4_ours || c.masqueraded) fprintf(out, ",\"nat_by\":\"%s\"", nat4_ours ? "steer" : "fw4");
-            /* С 1.10 `nat` — подмена IPv4 (masq зоны), а `nat6` — IPv6 (masq6), отдельно
-             * (fw_check по семействам, fwcheck.c): прежде одно поле засчитывало любое правило
-             * masquerade за оба. `nat6` — только у выхода, который несёт IPv6 (out_route6): у
-             * остальных IPv6 его правил отвергается, и вопрос о подмене не стоит.
-             *
-             * `nat6` — «IPv6 на устройстве подменяется», кем бы ни было: masq6 зоны fw4 или наш
-             * postrouting_nat6 (ключ `ipv6: nat` у выхода или у владельца устройства —
-             * out_ipv6_mode_dev). Прежде поле смотрело только на fw4, и у wg1 с `ipv6: nat`
-             * было `nat6: false` при работающей подмене (проверка на QEMU-роутере 4192267) —
-             * интерфейсу это читалось как поломка. Кем — отдельным полем `nat6_by` («steer» —
-             * своя цепочка, она ставится всегда, когда ключ есть; иначе «fw4»), только при
-             * `nat6: true`. */
-            /* У выхода, что завершает соединения сам (vless, hysteria2, прокси: KC_SELF_NAT), подмены нет ни по
-             * IPv4, ни по IPv6 — адреса клиентов наружу не уходят, и вопрос не стоит. */
+            /* Для группы это подмена на текущем устройстве, а не ключ группы. */
             if (out_route6(&sp->out[i]) &&
                 !out_self_natting(out_for_device(sp, &sp->out[i], sp->out[i].device))) {
-                int ours = out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device) == OUT_V6_NAT;
+                int ours = c.steer6;
                 fprintf(out, ",\"nat6\":%s", ours || c.masq6 ? "true" : "false");
                 if (ours || c.masq6) fprintf(out, ",\"nat6_by\":\"%s\"", ours ? "steer" : "fw4");
             }
@@ -417,7 +459,7 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
             fprintf(out, "],\"on_fail\":\"%s\"",
                    sp->out[i].on_fail == FAIL_DROP ? "drop" :
                    sp->out[i].on_fail == FAIL_ZAPRET ? "zapret" : "direct");
-            group_emit(out, sp, &sp->out[i]);
+            group_emit(out, views, sp, &sp->out[i]);
         }
         /* Свои поля вида (kind_ops.status): у вида плагина — plugin с файлом состояния, у interface —
          * обфускация, у awg — рукопожатие и счётчики из ядра (все три — после on_fail, в объекте
@@ -432,10 +474,12 @@ static void status_emit(const struct spec *sp, const struct groups *gr, FILE *ou
         /* То, что о помощнике выхода знает демон по его событиям (у моста tgws — отставленные
          * пути, paths_down): только в ответе демона-супервизора, подкоманда о них не знает. */
         if (g_status_extra) g_status_extra(out, sp->out[i].name);
+        emit_exits(out,sp,views,i);
         plugso_status_out(out, sp->out[i].name);
         fprintf(out, "}");
     }
     fprintf(out, "}");
+    exit_views_free(views,sp->out_n);
     /* Плагины ядра: id, версия, состояние и причина (spec-fields.md, раздел 8). Поля нет, пока ни
      * одного плагина на машине нет — status прежний до байта. */
     if (plugin_n()) {

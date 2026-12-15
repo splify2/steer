@@ -44,6 +44,9 @@ REV="$(git describe --tags --exact-match 2>/dev/null ||
       { _h="$(git rev-parse --short HEAD 2>/dev/null)" && echo "$VERSION-g$_h"; } || true)"
 [ -n "$REV" ] || REV="неизвестна"
 OUT=out
+if [ -n "${RECHECK_SRC:-}" ] && [ "${STEER_RELEASE:-0}" = 1 ] && [ -z "${S2P_KEY:-}" ]; then
+    echo 'для выпуска нужен S2P_KEY' >&2; exit 1
+fi
 # Сколько частей сборки не собралось (FAILED в выводе) — код возврата в конце.
 fails=0
 # Предупреждения компилятора (-Wall -Wextra) удачных сборок — для итоговой строки.
@@ -287,7 +290,9 @@ mk_ipk() {
     chmod 0755 "$ipk_root/CONTROL/postinst" "$ipk_root/CONTROL/prerm" "$ipk_root/CONTROL/postrm"
     # Без -o/-g: нынешний ipkg-build их не понимает (они были в старых версиях), а
     # молчаливый отказ здесь означал бы релиз без половины пакетов.
-    if "$PWD/$IPKG" "$ipk_root" "$PWD/$OUT" >/dev/null 2>&1; then
+    # Владелец в архиве — root (0:0), а не тот, кто собирает: иначе на роутере файлы ядра
+    # достаются uid сборщика (1001 в CI) и их может подменить непривилегированный процесс.
+    if TAR="$(command -v tar) --owner=0 --group=0" "$PWD/$IPKG" "$ipk_root" "$PWD/$OUT" >/dev/null 2>&1; then
         # ipkg-build называет файл через подчёркивания; приводим к тому же виду, что у
         # apk, чтобы в релизе оба формата одного пакета лежали рядом и читались одинаково.
         mv "$OUT/${ipk_name}_${VERSION}-1_${ipk_arch}.ipk" \
@@ -446,6 +451,9 @@ for spec in $ISAS; do
     # Ключи официального репозитория (/usr/share/steer/keys/<роль>/) и семя (/usr/share/steer/seed)
     # кладёт конвейер выпуска, когда они есть; без ключа индекс официального репозитория не принимается.
     mkdir -p "$root/usr/lib/steer/plugins" "$root/etc/steer/plugins/repos.d"
+    _fw4_torrent=files/usr/lib/steer/fw4-torrent
+    cp "$_fw4_torrent" "$root/usr/lib/steer/fw4-torrent"
+    chmod 0755 "$root/usr/lib/steer/fw4-torrent"
     cp files/lib/upgrade/keep.d/steer-plugins "$root/lib/upgrade/keep.d/steer-plugins"
     cp files/etc/steer/plugins/repos.d/splify2.json "$root/etc/steer/plugins/repos.d/splify2.json"
     chmod 0644 "$root/lib/upgrade/keep.d/steer-plugins" "$root/etc/steer/plugins/repos.d/splify2.json"
@@ -488,6 +496,12 @@ for spec in $ISAS; do
             3) echo "    семя пропущено: $(tail -1 "build/$arch-s2p.log")" ;;
             *) echo "    FAILED — .s2p: $(grep -m1 -i 'error\|ошиб\|отказ' "build/$arch-s2p.log" || tail -1 "build/$arch-s2p.log")"
                fails=$((fails + 1)) ;;
+        esac
+    fi
+    # Private artifacts never enter the seed or a public release index.
+    if [ -n "${RECHECK_SRC:-}" ]; then
+        case "$arch" in x86_64|aarch64_cortex-a53)
+            sh build/recheck-s2p.sh "$arch" "$target" "$mcpu" ;;
         esac
     fi
     chmod 0755 "$root/usr/sbin/steerd" "$root/usr/sbin/steer" \
@@ -572,7 +586,8 @@ EOF
         # «prerm upgrade»), не должен снимать правила — службу перезапустит postinst нового пакета, без
         # окна с трафиком мимо правил (свой restart init-скрипта службы).
         printf '[ "${1:-}" = upgrade ] && exit 0\n'
-        printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\nexit 0\n'
+        printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\n'
+        printf '[ ! -x /usr/lib/steer/fw4-torrent ] || /usr/lib/steer/fw4-torrent disable || echo "steer: не удалось снять включение torrent в fw4" >&2\nexit 0\n'
     } > build/scripts/steer.prerm
     # Модуль: при коннекторе — перезапуск запущенного sing-box; иначе — службы steer, только если
     # она включена (restart поднимает и выключенную).
@@ -592,27 +607,42 @@ EOF
     cp build/scripts/noop.postinst build/scripts/noop.prerm
     cp build/scripts/noop.postinst build/scripts/noop.postrm
     # Включение входа fw4 (usr/share/nftables.d) уходит с пакетом — fw4 перечитывает набор без него.
-    # Удаление ядра (не обновление: при обновлении steerd на месте) уносит и плагины, распакованные
-    # менеджером в /usr/lib/steer/plugins, — пакету они не принадлежат, и без ядра это около мегабайта
-    # мёртвого кода на флеше; пустые каталоги семени и ключей — следом. /etc/steer (спека, подписки,
-    # настройки плагинов) остаётся: это настройки человека.
-    cat > build/scripts/steer.postrm <<'EOF'
+    # opkg --force-reinstall исполняет postrm remove СТАРОГО пакета ещё до preinst нового.
+    # Только после транзакции отсутствие steerd отличает удаление ядра от его замены.
+    {
+        cat <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+# Резервный откат, если prerm не отработал. Файл помощника уже удалён.
+if [ "${1:-}" != upgrade ] && [ ! -e /usr/sbin/steerd ]; then
+    sh -s disable <<'STEER_FW4_CLEANUP' || echo "steer: не удалось снять включение torrent в fw4" >&2
+EOF
+        cat "$_fw4_torrent"
+        cat <<'EOF'
+STEER_FW4_CLEANUP
+fi
 [ -x /sbin/fw4 ] && fw4 -q reload 2>/dev/null
 [ "${1:-}" = upgrade ] && exit 0
 [ -e /usr/sbin/steerd ] && exit 0
-rm -rf /usr/lib/steer/plugins /etc/steer/plugins/cache
-# Реестр поставленных плагинов уходит вместе с ними: иначе после новой установки ядро считало бы их стоящими,
-# а файлов нет. Настройки плагинов (conf) и репозитории (repos.d) остаются.
-rm -f /etc/steer/plugins/state.json
-# rmdir снимает только пустое (find -empty в busybox нет): каталоги семени по плагинам, затем сами каталоги
-for _d in /usr/share/steer/seed/*/* /usr/share/steer/seed/* /usr/share/steer/seed /usr/share/steer/keys/* \
-	/usr/share/steer/keys /usr/share/steer /usr/lib/steer; do
-	[ -d "$_d" ] && rmdir "$_d" 2>/dev/null
-done
+# Хук уже может исчезнуть с диска; отдаём задачу отдельной оболочке, не оставляя ей потоков opkg/apk.
+_detach=
+command -v setsid >/dev/null 2>&1 && _detach=setsid
+$_detach sh -s -- "${STEER_PLUGIN_CLEANUP_DELAY:-60}" <<'STEER_PLUGIN_CLEANUP' >/dev/null 2>&1 &
+sleep "$1" || exit 0
+[ -e /usr/sbin/steerd ] && exit 0
+{
+	rm -rf /usr/lib/steer/plugins /etc/steer/plugins/cache
+	rm -f /etc/steer/plugins/state.json
+	# Только пустые каталоги семени и ключей; conf, repos.d и остальное в /etc/steer остаются.
+	for _d in /usr/share/steer/seed/*/* /usr/share/steer/seed/* /usr/share/steer/seed /usr/share/steer/keys/* \
+		/usr/share/steer/keys /usr/share/steer /usr/lib/steer; do
+		[ -d "$_d" ] && rmdir "$_d" 2>/dev/null
+	done
+} 2>&1 | logger -t steer-plugins
+STEER_PLUGIN_CLEANUP
 exit 0
 EOF
+    } > build/scripts/steer.postrm
     chmod +x build/scripts/*
 
     # pack ИМЯ КОРЕНЬ ЗАВИСИМОСТИ ОПИСАНИЕ ВИД-СКРИПТОВ [КОНФЛИКТЫ] [ЗАМЕНЯЕТ] — оба формата из одного
@@ -651,8 +681,11 @@ EOF
         # модулями перезапускает службу по разу на пакет (ядро, затем каждый модуль); перезапуск
         # идемпотентен, а модули ставятся после ядра (зависимость), так что последний из них
         # застаёт демон с уже полным составом.
+        # Дерево копируется в контейнер и отдаётся root: файлы на томе принадлежат uid сборщика,
+        # которого в контейнере нет, и упаковщик apk записал бы владельцем nobody (2.3.0, 2.4.0).
+        # После сборки проверяется, что в архиве нет других владельцев.
         docker run --rm -v "$PWD":/w -w /w alpine:latest sh -c \
-            "apk add --no-cache apk-tools >/dev/null 2>&1; apk mkpkg \
+            "apk add --no-cache apk-tools >/dev/null 2>&1; rm -rf /tmp/pkgroot && cp -a $_r /tmp/pkgroot && chown -R 0:0 /tmp/pkgroot && apk mkpkg \
                --info name:$_n --info version:$VERSION-r1 \
                --info description:'$_ds' \
                --info arch:$arch $_dinfo \
@@ -661,7 +694,8 @@ EOF
                --script post-upgrade:build/scripts/$_sk.postinst \
                --script pre-deinstall:build/scripts/$_sk.prerm \
                --script post-deinstall:build/scripts/$_sk.postrm \
-               -F $_r -o $OUT/$_n-$VERSION-1_$arch.apk" >/dev/null 2>&1 \
+               -F /tmp/pkgroot -o $OUT/$_n-$VERSION-1_$arch.apk \
+             && ! apk adbdump $OUT/$_n-$VERSION-1_$arch.apk | grep -E '^ +(user|group): ' | grep -vq ': root\$'" >/dev/null 2>&1 \
             || echo "    (apk packaging failed for $_n $arch)"
         mk_ipk "$_r" "$_n" "$arch" "$(dep_ipk "$_dp")" "$_ds" "$_ipkx" "$_sk"
     }
@@ -859,8 +893,8 @@ done
 # Actions, сборка руками под своим пользователем) следующая сборка в том же дереве не могла бы их
 # снять или переписать снаружи контейнера, — отдаём пользователю хоста одним проходом в конце.
 if [ "$(id -u)" != 0 ]; then
-    docker run --rm -v "$PWD:/src" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" \
-        /src/build /src/"$OUT" >/dev/null 2>&1 ||
+    docker run --rm -v "$PWD:/src" --entrypoint find "$IMAGE" /src/build /src/"$OUT" \
+        -path /src/build/s2p-testkey -prune -o -exec chown "$(id -u):$(id -g)" {} + >/dev/null 2>&1 ||
         echo "    (не удалось вернуть владельца build/ и $OUT/ — часть файлов принадлежит root)"
 fi
 

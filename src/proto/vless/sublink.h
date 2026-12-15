@@ -16,11 +16,15 @@
 #ifndef STEER_SUBLINK_H
 #define STEER_SUBLINK_H
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "vless.h"
+#include "reality.h"
 #include "transport.h"
+#include "utf8text.h"
 
 /* ---- строки ссылки -------------------------------------------------------------------------- */
 
@@ -44,22 +48,74 @@ static inline void sl_set_nf(struct vless_node *n, const char *what, char *dst, 
     sl_set_field(dst, cap, src, len);
 }
 #define SL_SET(n, f, v, l) sl_set_nf((n), #f, (n)->f, sizeof((n)->f), (v), (l))
-/* Процентная форма: раскодируется ВЕСЬ текст (промежуточный буфер — по длине, а не 512 байт), и уже
- * результат сверяется с полем. */
+static inline int sl_pct_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 32;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Читаем ровно один параметр, в том числе без завершающего нуля.
+ * Память нужна только под результат. Возвращаем cap при переполнении,
+ * SIZE_MAX при нулевом байте внутри строки. */
+static inline size_t sl_pct_copy(char *dst, size_t cap, const char *src, size_t len) {
+    if (!cap) return 0;
+    size_t off = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = src[i];
+        if (c == '%' && len - i >= 3) {
+            int hi = sl_pct_hex(src[i+1]), lo = sl_pct_hex(src[i+2]);
+            if (hi >= 0 && lo >= 0) {
+                c = (unsigned char)((hi << 4) | lo);
+                i += 2;
+            }
+        }
+        if (!c || off + 1 == cap) {
+            dst[off] = 0;
+            return c ? cap : SIZE_MAX;
+        }
+        dst[off++] = (char)c;
+    }
+    dst[off] = 0;
+    return off;
+}
 static inline void sl_set_pct_nf(struct vless_node *n, const char *what, char *dst, size_t cap,
                                  const char *src, size_t len) {
-    char sb[512];
-    char *t = len < sizeof sb ? sb : (char *)malloc(len + 1);
-    if (!t) { sl_mark_cut(n, what, cap); dst[0] = '\0'; return; }
-    memcpy(t, src, len);
-    t[len] = '\0';
-    sl_pct_decode(t);
-    sl_set_nf(n, what, dst, cap, t, strlen(t));
-    if (t != sb) free(t);
+    size_t used = sl_pct_copy(dst, cap, src, len);
+    if (used == SIZE_MAX) sl_mark_cut(n, "нулевой байт в параметре", 1);
+    else if (used >= cap) sl_mark_cut(n, what, cap);
 }
 #define SL_SET_PCT(n, f, v, l) sl_set_pct_nf((n), #f, (n)->f, sizeof((n)->f), (v), (l))
+static inline void sl_lower(char *s) {
+    for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s += 'a' - 'A';
+}
+
+/* Имена транспортов ссылок и streamSettings разбираются одинаково. */
+static inline void sl_normalize_type(struct vless_node *n) {
+    sl_lower(n->type);
+    if (!strcmp(n->type, "raw")) strcpy(n->type, "tcp");
+    if (!strcmp(n->type, "splithttp")) strcpy(n->type, "xhttp");
+    if (!strcmp(n->type, "websocket")) strcpy(n->type, "ws");
+}
+
+/* Полные имена uTLS длиннее поля fp. Храним короткое имя того же профиля. */
+static inline void sl_set_fp(struct vless_node *n, const char *fp) {
+    fp = reality_fp_name(fp);
+    sl_set_field(n->fp, sizeof n->fp, fp, strlen(fp));
+}
+
 /* Снять с конца строки неполную последовательность UTF-8. */
 void sl_utf8_trim_tail(char *s);
+/* Значения из ссылки могут содержать произвольные байты. В журнале
+ * и JSON показываем одну строку UTF-8, не меняя длины буфера. */
+static inline void sl_one_line(char *s) {
+    unsigned char *p = (unsigned char *)s;
+    while (*p) {
+        size_t n = *p < 0x80 ? 1 : utf8_multibyte(p);
+        if (!n || *p < 0x20 || *p == 0x7f) { *p++ = '?'; continue; }
+        p += n;
+    }
+}
 /* Имя узла: процентная форма, обрезка по буферу без оборванных знаков. */
 void sl_set_name(char *dst, size_t n, const char *src);
 /* Escape-последовательность строки JSON или YAML в двойных кавычках: p указывает на знак ПОСЛЕ
@@ -82,7 +138,12 @@ char *sl_param_dup(const char *v, size_t vlen);
 /* ---- длинные значения и проверка сертификата ------------------------------------------------ */
 
 /* Метки непригодных значений: указатель сравнивается с адресом, поэтому они — одни на libsteer. */
-extern const char SL_BAD_PQV[], SL_FULL[], SL_BAD_PIN[], SL_BAD_ECH[], SL_ECH_DNS[];
+extern const char SL_BAD_PQV[], SL_BAD_PIN[], SL_BAD_ECH[], SL_ECH_DNS[];
+#ifdef STEER_NET1_PLUGIN_vless
+/* Без копии в программе: net1 сравнивает эту метку по адресу. Наличие проверяет s2pcheck.c. */
+__attribute__((weak))
+#endif
+extern const char SL_FULL[];
 /* Общая таблица длинных строк (pqv, encryption, отпечатки): одинаковые значения — один экземпляр. */
 const char *sl_intern(const char *v, size_t n);
 void sl_set_pqv(struct vless_node *n, const char *v);
@@ -91,11 +152,103 @@ void sl_set_pqv(struct vless_node *n, const char *v);
 void sl_add_pins(struct vless_node *n, const char *v, int spki);
 void sl_set_vcn(struct vless_node *n, const char *v);
 void sl_set_ech(struct vless_node *n, const char *v);
+/* SplitHTTPConfig.Build и GetNormalizedScMinPostsIntervalMs в Xray.
+ * Для обычного узла не нужны разбор пустого JSON и запись в таблице строк. */
+static inline const struct xh_config *sl_xh_defaults(void) {
+    static const struct xh_config cfg = {
+        .connections = {3, 3}, .requests = {600, 900}, .seconds = {1800, 3000},
+        .interval = {30, 30}
+    };
+    return &cfg;
+}
+
 /* xhttp: длина набивки «512» или «50-150» и поле extra ссылки (JSON). */
 void sl_pad_range(struct vless_node *n, const char *v);
 void sl_post_range(struct vless_node *n, const char *v);
 /* 1: значение этой настройки xhttp требует запросов, которых клиент не делает (см. sublink.c). */
 int sl_xh_setting_bad(const char *key, const char *val);
+/* Для xhttp поле headers несёт проверенные настройки пакетной выгрузки. Строковая форма
+ * сохраняет размер vless_node и ABI tr_node. Для ws/httpupgrade headers по-прежнему HTTP. */
+/* Как и у двух профилей packet-up, признак хранится в поле headers.
+ * Структуры на границе с net1 остаются прежними. */
+#define SL_XH_NO_GRPC "#xhttp-no-grpc1\n"
+#define SL_XH_PAD_PREFIX "#xhttp-pad1 "
+#define SL_XH_QUERY_PREFIX "#xhttp-query1 "
+#define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
+enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };
+static inline enum sl_xh_layout sl_xh_layout_of(const char *stored) {
+    if (stored && !strncmp(stored, SL_XH_QUERY_PREFIX, sizeof(SL_XH_QUERY_PREFIX) - 1)) return SL_XH_QUERY;
+    if (stored && !strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1)) return SL_XH_HEADER;
+    return SL_XH_DEFAULT;
+}
+static inline int xh_header_forbidden(const char *name) {
+    const char *const forbidden[] = { "connection", "content-length", "host", "keep-alive",
+                                      "proxy-connection", "te", "transfer-encoding", "upgrade" };
+    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; i++)
+        if (!strcmp(name, forbidden[i])) return 1;
+    return 0;
+}
+
+/* У обычного XHTTP после необязательного признака noGRPCHeader хранятся
+ * пары «имя:значение». Имена на проводе HTTP/2 только в нижнем регистре. */
+static inline int sl_xh_add_header(struct vless_node *n, const char *name, const char *value) {
+    char key[sizeof n->headers];
+    int special = sl_xh_layout_of(n->headers) != SL_XH_DEFAULT;
+    char extra[sizeof n->headers];
+    char *dst = n->headers;
+    if (special) {
+        strcpy(extra, n->packet_headers ? n->packet_headers : "");
+        dst = extra;
+    }
+    size_t len = strlen(name), used = strlen(dst);
+    if (!len || used + len + strlen(value) + 2 >= sizeof n->headers) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = name[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+            !strchr("!#$%&'*+-.^_`|~", c)) return -1;
+        key[i] = (char)c;
+    }
+    key[len] = 0;
+    if (xh_header_forbidden(key)) return -1;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return -1;
+    for (const char *p = dst; *p; ) {
+        if (!strncmp(p, key, len) && p[len] == ':') return -1;
+        p = strchr(p, '\n');
+        if (!p) return -1;
+        p++;
+    }
+    memcpy(dst + used, key, len);
+    dst[used + len] = ':';
+    strcpy(dst + used + len + 1, value);
+    strcat(dst, "\n");
+    if (special) {
+        const char *saved = sl_intern(dst, strlen(dst));
+        if (saved == SL_FULL) return -1;
+        n->packet_headers = saved;
+    }
+    return 0;
+}
+
+struct sl_xh_headers {
+    char session[32], seq[32], uplink[32], padding[32], padding_header[32];
+    char method, pad_method;  /* g/p — GET/POST, t/x — tokenish/repeat-x */
+};
+static inline int sl_xh_headers_decode(const char *stored, struct sl_xh_headers *out) {
+    char tail;
+    enum sl_xh_layout layout = sl_xh_layout_of(stored);
+    if (layout == SL_XH_DEFAULT) return layout;
+    if (layout == SL_XH_QUERY)
+        return sscanf(stored + sizeof(SL_XH_QUERY_PREFIX) - 1, "%c %31s %31s %c",
+                      &out->pad_method, out->seq, out->padding, &tail) == 3 &&
+               (out->pad_method == 't' || out->pad_method == 'x') ? SL_XH_QUERY : -1;
+    return sscanf(stored + sizeof(SL_XH_HEADERS_PREFIX) - 1, "%c%c %31s %31s %31s %31s %31s %c",
+                  &out->method, &out->pad_method, out->session, out->seq, out->uplink,
+                  out->padding, out->padding_header, &tail) == 7 &&
+           (out->method == 'g' || out->method == 'p') &&
+           (out->pad_method == 't' || out->pad_method == 'x') ? SL_XH_HEADER : -1;
+}
 void sl_parse_extra(struct vless_node *n, const char *extra);
 
 /* ---- ссылка целиком ------------------------------------------------------------------------- */
@@ -152,7 +305,8 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->security = n->security;
     t->sni = n->sni;
     t->fp = n->fp;
-    t->pbk = n->pbk;
+    if (!strcmp(n->security, "tls")) t->alpn = n->alpn;
+    else t->pbk = n->pbk;
     t->sid = n->sid;
     t->path = n->path;
     t->service = n->service;
@@ -172,6 +326,8 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->ech = tls ? n->ech : NULL;
     t->insecure = tls && n->insecure;
     t->encryption = n->encryption;
+    t->xh = n->xh;
+    t->packet_headers = n->packet_headers;
 }
 
 #endif

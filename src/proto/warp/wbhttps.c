@@ -15,6 +15,9 @@
 
 #include "httpc.h"
 #include "wbhttps.h"
+#include "wbjson.h"
+#include <arpa/inet.h>
+#include "wbdns.h"
 
 struct acc {
     char *b;
@@ -37,11 +40,23 @@ static int collect(void *arg, const void *d, size_t n) {
     return 0;
 }
 
-int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn) {
+int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn, struct wb_delivery *d) {
+    if(d) memset(d,0,sizeof *d);
     out->status = 0;
     out->body = NULL;
     out->body_n = 0;
     if (why && wn) why[0] = '\0';
+    int total = q->timeout_ms > 0 ? q->timeout_ms : 20000;
+    int64_t start = wb_https_now();
+    if (start < 0) return -1;
+    char literal[INET_ADDRSTRLEN];
+    const char *addr = q->addr;
+    if (rt && (rt->mark || (rt->dev && *rt->dev)) && (!addr || !*addr)) {
+        if (wb_https_dns(q, rt, literal, total, why, wn)) return -1;
+        addr = literal;
+    }
+    total = wb_https_left(start, total);
+    if (total <= 0) return -1;
     char url[1100];
     unsigned port = q->port ? q->port : 443u;
     int ul = port == 443 ? snprintf(url, sizeof url, "https://%s%s", q->host, q->path)
@@ -54,16 +69,28 @@ int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *
 
     struct acc a = {0};
     struct http_req hq = {
-        .url = url, .method = q->method, .headers = hdrs, .body = q->body, .body_n = q->body_n,
-        .addr = q->addr && q->addr[0] ? q->addr : NULL, .any_status = 1,
-        .body_cb = collect, .cb_arg = &a,
+        .url = url,
+        .method = q->method,
+        .headers = hdrs,
+        .body = q->body,
+        .body_n = q->body_n,
+        .addr = addr && *addr ? addr : NULL,
+        .any_status = 1,
+        .body_cb = collect,
+        .cb_arg = &a,
         .max_redirects = -1,
-        .total_ms = q->timeout_ms > 0 ? q->timeout_ms : 20000,
-        .mark = rt ? rt->mark : 0, .dev = rt ? rt->dev : NULL,
+        .total_ms = total,
+        .mark = rt ? rt->mark : 0,
+        .dev = rt ? rt->dev : NULL,
     };
     struct http_resp r;
     char w2[300];
-    int rc = http_get(&hq, &r, w2, sizeof w2);
+    int rc = http_get_tracked(&hq, &r, w2, sizeof w2, d ? &d->sent : NULL);
+    if(d) {
+        size_t n; const char *v=http_resp_header(&r,"Retry-After",&n);
+        if(v && n<sizeof d->retry_after) memcpy(d->retry_after,v,n);
+        d->status=r.status; /* survives a truncated/oversized 429 body */
+    }
     free(hdrs);
     if (rc != 0) {
         if (why && wn) {
@@ -88,4 +115,8 @@ void wb_resp_free(struct wb_resp *r) {
     free(r->body);
     r->body = NULL;
     r->body_n = 0;
+}
+
+int wb_https(const struct wb_req *q,const struct wb_route *rt,struct wb_resp *out,char *why,size_t wn) {
+    return wb_https_tracked(q,rt,out,why,wn,NULL);
 }

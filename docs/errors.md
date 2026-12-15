@@ -47,6 +47,16 @@
 
 ## Список кодов
 
+### Зарезервированные имена устройств (`spec.device_reserved`)
+
+Если действующее имя устройства выхода — `all` или `default`, спека принимается.
+`steer apply` и проверка спеки пишут предупреждение в stderr; `steer diag` выдаёт
+проверку `spec.device_reserved` с вердиктом `fail`. Linux не даёт создать устройство с таким
+именем: переименуйте выход или задайте другое `device` (для пула `devices` исправьте имя кандидата).
+Подъём этого устройства пропускается, остальные выходы и правила продолжают работать, а для
+недоступного выхода действует его `on_fail`. Команды, которым устройство не нужно (например,
+`vless-nodes` и `vless-probe`), по-прежнему читают этот выход.
+
 ### Спека: разбор и проверка (`spec.*`)
 
 | Код | Подстановки | Текст (русский, как в журнале) |
@@ -145,7 +155,7 @@
 | `spec.no_url` | `1` | {1}: нет url |
 | `spec.no_version` | — | нет version: 2 |
 | `spec.no_version_yaml` | — | нет version: 2 — спека YAML — это спека v2 (docs/spec-v2.md); спека v1 — JSON-объект со schema |
-| `spec.not_prepared` | `1` | {1}: спека не подготовлена — нужен reload |
+| `spec.not_prepared` | `1` | {1}: плагин ещё не подготовил выход. Примените конфигурацию заново (steer apply) |
 | `spec.obfs_listen_form` | `1` | outputs.{1}: obfs.listen должен быть вида адрес:порт |
 | `spec.obfs_listen_name` | `1` | outputs.{1}: obfs.listen должен быть адресом, а не именем |
 | `spec.obfs_mode` | `1` | outputs.{1}: неизвестный obfs.mode (сейчас есть только wg-over-tcp) |
@@ -180,7 +190,7 @@
 | `spec.quic_no_443` | `1` | правило {1}: quic: block, а порты списка не содержат 443 |
 | `spec.quic_phone` | `1` | правило {1}: quic: block действует на трафик клиентов раздачи, а не самого телефона (uid, self) |
 | `spec.quic_tcp_list` | `1` | правило {1}: quic: block, а список только tcp — QUIC это UDP |
-| `spec.resources_not_allocated` | `1` | {1}: ресурсы выхода не выданы (alloc.json) — нужен reload |
+| `spec.resources_not_allocated` | `1` | {1}: ядро не выделило порты или очереди выхода. Примените конфигурацию заново (steer apply) |
 | `spec.rule_all_alone` | `1` | правило {1}: all — весь трафик; другие списки рядом с ним ничего не значат |
 | `spec.rule_client_missing` | `1`, `2` | правило {1}: клиента «{2}» нет в clients |
 | `spec.rule_client_twice` | `1`, `2` | правило {1}: клиент {2} указан дважды |
@@ -228,6 +238,7 @@
 | `spec.url_and_servers` | `1` | {1}: url и servers вместе — это либо сервер (url), либо группа серверов (servers) |
 | `spec.url_rejected` | `1`, `2`, `3` | {1}: «{2}» — {3} |
 | `spec.v1_error` | `1` | {1} (спека формата v1: текст отказа целиком) |
+| `spec.source_needs_v2` | — | `spec source` принимает только v2; для перевода v1 используйте `spec convert` |
 | `spec.v1_in_yaml` | — | спека v1 пишется JSON-объектом ({"schema": 1, …}); спека YAML — это v2, и начинается она с version: 2 |
 | `spec.version_unsupported` | `1` | version {1} не поддерживается (эта сборка понимает 2) |
 | `spec.want_bool` | `1` | {1} — true или false |
@@ -323,6 +334,7 @@
 | `plugin.dependency_cycle` | `chain` | цикл зависимостей: {chain} |
 | `plugin.dependency_failed` | `id`, `version`, `why` | {id} {version}: {why} |
 | `plugin.dir_mode` | `path`, `mode` | каталог {path}: режим {mode}, а нужен 0755 |
+| `plugin.duplicate_in_group` | `id` | плагин {id} повторён в группе установки |
 | `plugin.entry_mode_file` | `path`, `mode` | запись {path}: режим {mode}, а нужен 0644 |
 | `plugin.entry_not_file` | `path` | запись {path}: не файл и не каталог |
 | `plugin.entry_order` | `id`, `index`, `want`, `path` | архив {id}: запись {index} должна быть {want}, а это {path} |
@@ -336,7 +348,7 @@
 | `plugin.file_unreadable` | `path`, `why` | {path} не читается: {why} |
 | `plugin.files_missing` | `id` | файлов плагина {id} нет — поставьте его заново |
 | `plugin.group_health_failed` | `why` | группа плагинов не прошла проверку здоровья: {why} — возвращены прежние версии |
-| `plugin.group_reload_unconfirmed` | — | не подтверждён `plugin-reload` файловой группы или остановка службы при отсутствующем ctl |
+| `plugin.group_rollback_failed` | `path` | откат группы не завершён — проверьте состояние плагинов и .prev в {path} |
 | `plugin.health_failed` | `id`, `version`, `why` | {id} {version} не прошёл проверку здоровья: {why} |
 | `plugin.health_failed_restored` | `id`, `version`, `why` | {id} {version} не прошёл проверку здоровья: {why} — возвращена прежняя версия |
 | `plugin.incompatible` | `id`, `version` | {id} {version} несовместим |
@@ -390,6 +402,7 @@
 | `plugin.manifest_line` | `id`, `line` | MANIFEST {id}: строка не разбирается: {line} |
 | `plugin.manifest_new_schema` | `id` | манифест {id} нового формата (schema) — обновите ядро |
 | `plugin.manifest_unreadable` | `id` | MANIFEST {id} не читается |
+| `plugin.migrate_failed` | `why` | {why} |
 | `plugin.name_taken_command` | `name`, `owner`, `repo` | подкоманда {name} уже есть у {owner} из {repo} |
 | `plugin.name_taken_command_file` | `name`, `owner` | подкоманда {name} уже есть у {owner} из файла |
 | `plugin.name_taken_kind` | `name`, `owner`, `repo` | вид {name} уже есть у {owner} из {repo} |
@@ -572,6 +585,16 @@
 | `dnslog.path_long` | — | dns-log: путь сокета журнала слишком длинный |
 | `dnslog.socket` | `1`, `2` | dns-log: {1}: {2} |
 | `dnslog.no_reply` | — | dns-log: резолвер не отдал журнал |
+
+### `steer dns-map` (`dnsmap.*`)
+
+| Код | Подстановки | Текст (русский, как в журнале) |
+|---|---|---|
+| `dnsmap.disabled` | — | dns-map: выдача отключена в спеке (dns.export_map) |
+| `dnsmap.query` | — | dns-map: неверный фильтр, курсор или предел (1–128) |
+| `dnsmap.path_long` | — | dns-map: путь сокета слишком длинный |
+| `dnsmap.socket` | `1`, `2` | dns-map: {1}: {2} |
+| `dnsmap.no_reply` | — | dns-map: резолвер не отдал страницу целиком |
 
 ### `steer xsteer-link` (`xslink.*`)
 

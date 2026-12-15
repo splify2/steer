@@ -16,7 +16,7 @@ ${CC:-cc} $F @"$OUT/includes.rsp" -I"$SDK/include" -DHAVE_CONFIG_H -D_POSIX_C_SO
     experimental/provider/prototype_store.c experimental/provider/kernel_wg_linux_guard.c experimental/provider/kernel_wg_linux_link.c \
     experimental/provider/kernel_wg_coordinator.c experimental/provider/kernel_wg_ownership.c experimental/provider/kernel_wg_guard.c \
     experimental/provider/kernel_wg_guard_record.c experimental/provider/policy.c experimental/spec/execution_journal.c \
-    src/kinds/awgdev.c src/lib/ir.c src/lib/run.c src/lib/nftdump.c src/lib/ynode.c src/lib/err.c src/compile/print.c \
+    src/kinds/awgdev.c src/lib/awgconf.c src/lib/ir.c src/lib/run.c src/lib/nftdump.c src/lib/ynode.c src/lib/err.c src/compile/print.c \
     src/third_party/libyaml/api.c src/third_party/libyaml/reader.c src/third_party/libyaml/scanner.c \
     src/third_party/libyaml/parser.c -Wl,--gc-sections,--wrap=renameat,--wrap=fsync -o "$OUT/two-phase"
 make -s NANO=1 NANO_BUILD="$OUT/socks" NANO_SDK="$SDK" NANO_PROTOCOLS="$PROTOCOLS"

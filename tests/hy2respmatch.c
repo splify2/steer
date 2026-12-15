@@ -7,7 +7,6 @@
 #include "hy2wire.h"
 #include "quic.h"
 int hy2c_test_response(const uint8_t *,size_t,size_t,uint8_t *,size_t,size_t *);
-int hy2c_test_terminal(int,uint64_t);
 int hy2c_test_terminal_ex(int,unsigned,uint64_t,uint64_t,uint64_t,int);
 void stack_sess_ready(void *session,int result) { (void)session;(void)result; }
 void stack_sess_rx(void *session) { (void)session; }
@@ -15,21 +14,17 @@ void stack_sess_room(void *session) { (void)session; }
 uint64_t stack_now_ns(void) { return 0; }
 void hy2_watch_seen(int result) { (void)result; }
 int main(void) {
-    assert(hy2c_test_terminal(0,0)); /* RESET code0 must not synthesize EOF. */
-    assert(hy2c_test_terminal(0,7));
-    assert(hy2c_test_terminal(1,7));
-    assert(!hy2c_test_terminal(1,0));
-    assert(hy2c_test_terminal_ex(1,QC_STREAM_RX_RESET|QC_STREAM_TX_RESET,0,7,7,0)==1);
+    assert(hy2c_test_terminal_ex(1,QC_STREAM_RX_RESET|QC_STREAM_TX_RESET,0,7,0,0)==1);
     assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,0,0,0)==0); /* drain complete reply */
     assert(hy2c_test_terminal_ex(0,QC_STREAM_TX_RESET,0,0,0,0)==1); /* no receive FIN */
-    assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,7,7,0)==1);
+    assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,7,0,0)==1);
     for(int upload=1;upload<=3;upload++)
         assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,0,0,upload)==1);
     for(int empty_fin=4;empty_fin<=5;empty_fin++) {
         assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,0,0,empty_fin)==0);
         assert(hy2c_test_terminal_ex(0,QC_STREAM_TX_RESET,0,0,0,empty_fin)==1);
         assert(hy2c_test_terminal_ex(1,QC_STREAM_RX_RESET|QC_STREAM_TX_RESET,0,0,0,empty_fin)==1);
-        assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,7,7,empty_fin)==1);
+        assert(hy2c_test_terminal_ex(1,QC_STREAM_TX_RESET,0,7,0,empty_fin)==1);
     }
     assert(hy2c_test_terminal_ex(1,0,0,0,0,4)==1); /* refused FIN without confirmed STOP */
     assert(hy2c_test_terminal_ex(1,QC_STREAM_RX_RESET,0,0,0,0)==1);
@@ -61,5 +56,7 @@ int main(void) {
         assert(!hy2c_test_response(healthy,sizeof healthy,2,out,65536,&got));
         assert(got==2&&!memcmp(out,"ok",2));
     }
+    assert(hy2c_test_terminal_ex(0,0,0,0,0,0)==1);
+    assert(hy2c_test_terminal_ex(1,QC_STREAM_RX_RESET,7,0,7,0)==1);
     free(wire);free(out);puts("hy2respmatch: coalesced/fragmented response + payload PASS");return 0;
 }

@@ -25,6 +25,27 @@ set -u
 BIN="${STEER:-./build/steer}"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 [ -x "$BIN" ] || { echo "not built: $BIN (make)"; exit 2; }
+# Без прав на netns тоже проверяем, что при переполнении временного файла
+# обрезанная транзакция не доходит до nft. Только direct, без маршрутов.
+if [ "${APPLYNFT_INNER:-}" != 1 ]; then
+    (
+        tmp="$(mktemp -d)" || exit 2
+        trap 'rm -rf "$tmp"' EXIT
+        mkdir "$tmp/st" || exit 2
+        printf '#!/bin/sh\n[ "$1" = -f ] && : > "%s/load"\nexit 1\n' "$tmp" >"$tmp/nft"
+        chmod +x "$tmp/nft" || exit 2
+        cat >"$tmp/spec.json" <<'EOF'
+{"version":2,"outputs":{"d":{"kind":"direct"}},"rules":[]}
+EOF
+        result="$(trap '' XFSZ; ulimit -f 0 || exit 2
+            PATH="$tmp:$PATH" "$BIN" apply-commit --ruleset --spec "$tmp/spec.json" --state-dir "$tmp/st" 2>&1)"
+        if [ "$?" = 0 ] || [ -e "$tmp/load" ] || ! echo "$result" | grep -q 'не записать.*набор правил'; then
+            echo "FAIL applynft: обрыв записи не обработан: $result"
+            exit 1
+        fi
+        echo "applynft: обрезанный набор не передан nft"
+    ) || exit 1
+fi
 command -v nft >/dev/null 2>&1 || { echo "applynft: nft нет — пропускаю"; exit 0; }
 command -v ip >/dev/null 2>&1 || { echo "applynft: ip нет — пропускаю"; exit 0; }
 if [ "${APPLYNFT_INNER:-}" != 1 ]; then

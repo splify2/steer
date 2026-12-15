@@ -297,6 +297,7 @@ contains "  с причиной (HTTP-ответ маскировки)" "$out" '
 echo "2. TCP и UDP"
 write_sub "$URI#ok"
 if [ "${1:-}" = smoke ]; then
+    unset STEER_TUN_TCP_HALFCLOSE
     start_client || { echo "run-hy2 smoke: клиент не поднялся"; cat "$WORK/client.log"; exit 1; }
     got="$(nsc curl -fsS -m 15 "http://$TARGET/big.bin" | sha256sum | cut -d' ' -f1)"
     check "TCP: файл 1 МиБ целиком через пакетный helper" "$WANT_SHA" "$got"
@@ -310,6 +311,17 @@ except OSError: print("missing")
 PY
 )"
     check "UDP: ответ эха через пакетный helper" "same" "$got"
+    got="$(nsc python3 - "$TARGET" <<'PYFIX'
+import socket
+import sys
+payload = b"steer-hy2-delayed"
+with socket.create_connection((sys.argv[1], 7601), 5) as stream:
+    stream.sendall(payload)
+    stream.shutdown(socket.SHUT_WR)
+    print("same" if stream.makefile("rb").read(len(payload)) == payload else "missing")
+PYFIX
+)"
+    check "TCP: ответ после локального FIN при настройках по умолчанию" "same" "$got"
     if [ "$fail" != 0 ]; then
         echo "run-hy2 smoke: журнал клиента:"
         tail -n 40 "$WORK/client.log"
@@ -680,7 +692,7 @@ stop_client
 # клиента: каждый байт делал круг стек → пара → поток → пара → стек (замер 2026-10-11: скачивание одним
 # потоком 5,58 с процессора на ГиБ против 3,27 у sing-box). Теперь сокет QUIC стоит в epoll рабочего, а
 # потоки клиента ложатся прямо в сессию стека. Проверяется устройство, а не скорость: задач у процесса —
-# главная, NW рабочих, состояние и снимок Fake-IP (включён TCP-порт). Разовый geo-запрос может ещё идти.
+# главная, NW рабочих, поток состояния. Разовый geo-запрос может ещё идти.
 # Соединения клиента не заводят новых задач; пар сокетов unix у процесса нет вовсе; у соединения — только его
 # сокет (R-152), и после закрытия соединений дескрипторов снова столько же, сколько в покое.
 echo "10. устройство: QUIC в цикле рабочего"
@@ -699,7 +711,7 @@ unix_socks() {
     nsc cat /proc/net/unix | awk -v list="$_ino" 'BEGIN { n = split(list, a, "\n"); for (i = 1; i <= n; i++) w[a[i]] = 1 } NR > 1 && ($7 in w) { c++ } END { print c + 0 }'
 }
 tasks > "$WORK/tids.idle" || exit 1
-base_tasks=$((NW + 3)); idle_tasks="$(wc -l < "$WORK/tids.idle")"; idle_fds="$(fds)"
+base_tasks=$((NW + 2)); idle_tasks="$(wc -l < "$WORK/tids.idle")"; idle_fds="$(fds)"
 [ "$idle_tasks" -ge "$base_tasks" ] && [ "$idle_tasks" -le $((base_tasks + 1)) ] && r=ok || r="задач $idle_tasks"
 check "в покое: $base_tasks постоянных задач и не более одного geo-запроса (всего $idle_tasks)" "ok" "$r"
 check "  пар сокетов unix нет" "0" "$(unix_socks)"

@@ -1,0 +1,133 @@
+#!/bin/sh
+# fw4 sources this file in a fresh shell AFTER nft -f, under fw4.lock (no arguments).
+# The explicit lifecycle commands take the same lock themselves; the hook must not take it twice.
+fw4=/sbin/fw4
+lock=/var/run/fw4.lock
+active=/var/run/steer-fw4-torrent
+helper=/usr/lib/steer/fw4-torrent
+section=firewall.steer_torrent_offload
+
+# status: 0 guarded, 10 no fw4, 11 no offload, 12 unguarded/unknown rule, 1 read/write error.
+rule() {
+    # -n avoids aliases for marks from rt_marks; it also prints l4proto as 6, 17.
+    # Unlike -j it works with both OpenWrt nftables variants.
+    if ! chain=$(nft -a -n list chain inet fw4 forward 2>/dev/null); then
+        tables=$(nft list tables inet 2>/dev/null) || return 1
+        ! printf '%s\n' "$tables" | grep -Fxq 'table inet fw4' || return 1
+        [ "$1" != status ] || return 10
+        return 0
+    fi
+    # Accept only the complete stock rule, with an optional equivalent guard. Never execute
+    # text extracted from a rule/comment: the only captured token used in a command is a handle.
+    replacement=$(printf '%s\n' "$chain" | LC_ALL=C awk -v mode="$1" '
+        BEGIN {
+            stock = "meta l4proto { tcp, udp } flow offload @ft"
+            mark = "ct mark & 0x80000000 == 0 "
+            tag = " comment \"steer:fw4-torrent-offload\""
+            proto = "meta l4proto [{] tcp, udp [}] "
+            zero = "(0+|0[xX]0+)"
+            mask = "(0[xX]0*80000000|2147483648)"
+            # nft 1.0.x can turn the AND of a leading-bit mask into a 32-bit
+            # mark prefix (zero/1). Since nft 1.1.1, marks keep the AND.
+            condition = "ct mark ((== )?" zero "/1|& " mask " (== )?" zero ") "
+        }
+        /(^|[[:space:]])flow (add|offload)[[:space:]]/ { flow = 1 }
+        / # handle [0-9]+[[:space:]]*$/ {
+            sub(/^[[:space:]]+/, "")
+            if ($0 ~ /^(table |chain )/) next
+            handle = $(NF)
+            sub(/ # handle [0-9]+[[:space:]]*$/, "")
+            sub(/meta l4proto [{] 6, 17 [}]/, "meta l4proto { tcp, udp }")
+            g = sub("^" condition, "")
+            if (!g && sub("^" proto condition, "")) {
+                $0 = "meta l4proto { tcp, udp } " $0
+                g = 1
+            }
+            sub(/ flow add @ft/, " flow offload @ft")
+            if (g && $0 == stock tag) {
+                owned++
+                own_handle = handle
+            }
+            if ($0 == stock || (g && $0 == stock tag)) {
+                matches++
+                guarded = g
+                stock_handle = handle
+            }
+        }
+        END {
+            if (mode == "disable") {
+                if (owned > 1) exit 12
+                if (owned == 1) printf "replace rule inet fw4 forward handle %s %s\n", own_handle, stock
+            } else if (matches == 1) {
+                if (mode == "status") exit guarded ? 0 : 12
+                if (!guarded) printf "replace rule inet fw4 forward handle %s %s%s%s\n", stock_handle, mark, stock, tag
+            } else if (flow) exit 12
+            else if (mode == "status") exit 11
+        }
+    ') || return "$?"
+    [ -z "$replacement" ] || printf '%s\n' "$replacement" | nft -f -
+}
+
+owned_section() {
+    [ "$(uci -q get "$section")" = include ] && [ "$(uci -q get "$section.path")" = "$helper" ]
+}
+
+# UCI commit commits the entire package, not just our section. Refuse to commit existing
+# staged firewall edits; put our own changes in a private delta so failures do not leave
+# half an include in the normal staging area. Do not overwrite another owner of this name.
+change_include() (
+    pending=$(uci changes firewall) && [ -z "$pending" ] || exit 1
+    delta=$(mktemp -d) || exit 1
+    trap 'rm -rf "$delta"' EXIT
+    if [ "$1" = enable ]; then
+        uci -t "$delta" set "$section=include" &&
+        uci -t "$delta" set "$section.path=$helper" &&
+        uci -t "$delta" set "$section.type=script" &&
+        uci -t "$delta" set "$section.fw4_compatible=1" &&
+        uci -t "$delta" set "$section.enabled=1" || exit 1
+    else
+        uci -t "$delta" delete "$section" || exit 1
+    fi
+    pending=$(uci changes firewall) && [ -z "$pending" ] || exit 1
+    uci -t "$delta" commit firewall
+)
+
+update() {
+    rc=0
+    case "$1" in
+        enable)
+            [ -f "$active" ] || : > "$active" || return 1
+            if owned_section; then
+                if [ "$(uci -q get "$section.type")" != script ] ||
+                   [ "$(uci -q get "$section.enabled")" != 1 ] ||
+                   [ "$(uci -q get "$section.fw4_compatible")" != 1 ]; then
+                    change_include enable || rc=1
+                fi
+            elif uci -q get "$section" >/dev/null; then
+                rc=1
+            else
+                change_include enable || rc=1
+            fi
+            ;;
+        disable)
+            # Even if UCI cannot be committed, a stale include now does nothing.
+            rm -f "$active" || rc=1
+            if owned_section; then change_include disable || rc=1; fi
+            ;;
+    esac
+    rule "$1" || rc=$?
+    return "$rc"
+}
+
+case "${1:-hook}" in
+    status) [ -x "$fw4" ] || exit 10; rule status ;;
+    hook) [ -x "$fw4" ] && [ -f "$active" ] || exit 0; rule enable ;;
+    enable|disable)
+        [ -x "$fw4" ] || exit 0
+        (
+            flock -x 9 || exit 1
+            update "$1"
+        ) 9>"$lock"
+        ;;
+    *) exit 2 ;;
+esac

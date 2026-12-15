@@ -52,7 +52,10 @@ cat > "$ROOT/fakeplug/plugin.json" <<'EOF'
       "helper": { "prog": "bin/helper", "cmd": "fakehelper", "argv": ["fake", "{out}", "--conf", "{conf}"] },
       "nft": ["nft/out.nft"]
     }],
-    "commands": [{ "name": "fake-hello", "prog": "bin/hello", "argv": ["hello"], "help": "приветствие плагина" }],
+    "commands": [
+      { "name": "fake-hello", "prog": "bin/hello", "argv": ["hello"], "help": "приветствие плагина" },
+      { "name": "fake-inspect", "prog": "bin/inspect", "conf": true }
+    ],
     "nft": ["nft/plugin.nft"]
   }
 }
@@ -87,8 +90,9 @@ chain output-raw {
 }
 EOF
 printf '#!/bin/sh\necho "hello from plugin: $*"\n' > "$ROOT/fakeplug/bin/hello"
-printf '#!/bin/sh\nexit 0\n' > "$ROOT/fakeplug/bin/helper"
-chmod +x "$ROOT/fakeplug/bin/hello" "$ROOT/fakeplug/bin/helper"
+printf '#!/bin/sh\ncat "$4"\n' > "$ROOT/fakeplug/bin/inspect"
+printf '#!/bin/sh\n[ -z "${FAKE_HELPER_LOG:-}" ] || echo "$2" >> "$FAKE_HELPER_LOG"\n' > "$ROOT/fakeplug/bin/helper"
+chmod +x "$ROOT/fakeplug/bin/hello" "$ROOT/fakeplug/bin/inspect" "$ROOT/fakeplug/bin/helper"
 
 # ---- xpplug: check, expand, pre_apply, ресурсы -----------------------------------------------------
 cat > "$ROOT/xpplug/plugin.json" <<'EOF'
@@ -97,7 +101,7 @@ cat > "$ROOT/xpplug/plugin.json" <<'EOF'
   "compat": { "steer-api": "^1.0" }, "arch": "all",
   "steer": {
     "kinds": [{
-      "name": "xp", "keys": "kinds/xp.schema.json", "caps": ["mark"],
+      "name": "xp", "keys": "kinds/xp.schema.json", "caps": ["device", "mark"],
       "check":  { "prog": "bin/check",  "argv": ["{out}"] },
       "expand": { "prog": "bin/expand", "argv": ["{out}"] },
       "resources": { "ports": 2, "queues": 1 }
@@ -122,6 +126,10 @@ cat > "$ROOT/xpplug/bin/expand" <<EOF
 echo expand >> "$tmp/hooklog"
 cat >/dev/null
 n="\$1"
+if [ "\$n" = baddev ]; then
+    echo '{"self":{"kind":"group","members":["good","default"]},"outputs":{"good":{"kind":"interface","device":"dev1"},"default":{"kind":"plugin-device"}}}'
+    exit 0
+fi
 printf '{"self":{"kind":"group","pick":"order","members":["%s.1","%s.2"],"on_fail":"drop"},"outputs":{"%s.1":{"kind":"interface","device":"dev1"},"%s.2":{"kind":"interface","device":"dev2"}},"helper":false}\n' "\$n" "\$n" "\$n" "\$n"
 EOF
 cat > "$ROOT/xpplug/bin/pre" <<EOF
@@ -184,6 +192,11 @@ has "  скобки множества nft не приняты за подста
 has "файл плагина: набор переименован" "$rs" "set p_fakeplug_private4 {"
 has "  ссылка @набор переименована" "$rs" "ip daddr @p_fakeplug_private4 return"
 has "  набор ядра lan_dev заведён" "$rs" "set lan_dev {"
+sed '/^version:/a dns: { mesh_clients: true }\nlan: { devices: [br-lan, tailscale0] }' "$tmp/ok.yaml" > "$tmp/mesh.yaml"
+lan_set="$(dry mesh | sed -n '/set lan_dev {/,/^    }/p')"
+has "mesh: набор @lan_dev допускает шаблоны" "$lan_set" 'flags interval'
+for dev in 'tailscale*' 'zt*' 'br-lan'; do has "mesh: @lan_dev содержит $dev" "$lan_set" "\"$dev\""; done
+hasnt "mesh: @lan_dev без пересечения имени с интервалом" "$lan_set" '"tailscale0"'
 has "  слот postrouting-post — после NAT" "$rs" "chain plugin_postrouting-post {"
 has "  с приоритетом srcnat + 20" "$rs" "priority srcnat + 20"
 has "  набор ядра wan_dev заведён" "$rs" "set wan_dev {"
@@ -230,7 +243,7 @@ while read -r n p; do
 done < "$tmp/real.txt"
 check "nft-map: приоритеты цепочек ядра совпадают с набором правил" "" "$miss"
 
-has "version --json: версия steer-api, по которой плагины сверяют compat" "$("$BIN" version --json 2>&1)" '"api":"1.5","abi":"1.0"'
+has "version --json: версия steer-api, по которой плагины сверяют compat" "$("$BIN" version --json 2>&1)" '"api":"1.7","abi":"1.0"'
 
 # ================= 5. подкоманда из манифеста ===========================================================
 check "подкоманда плагина исполняется" "hello from plugin: hello a b" "$("$BIN" fake-hello a b 2>&1)"
@@ -289,7 +302,7 @@ check "tgws без плагина: оба выхода разобраны" "tg d
 st="$(tgenv "$BIN" status --spec "$tmp/tgu.yaml" --state-dir "$ST" 2>&1)"
 has "  status: unavail, плагин назван" "$st" '"tg":{"kind":"tgws","unavail":{"why":"нужен плагин tgws — поставить","plugin":"tgws"}'
 has "  status: выход failed, on_fail drop" "$st" '"failed":true,"mark"'
-has "  status: direct рядом работает" "$st" '"d":{"kind":"direct"}'
+check "  status: direct рядом работает" direct "$(printf '%s' "$st" | python3 -c 'import json,sys; o=json.load(sys.stdin)["outputs"]["d"]; print(o["kind"] if "unavail" not in o else "unavail")')"
 out="$(tgenv "$BIN" apply --dry-run --spec "$tmp/tgu.yaml" 2>&1)"
 has "  apply --dry-run (как apply из интерфейса): отказ называет плагин" "$out" "outputs.tg: нужен плагин tgws — поставить"
 hasnt "  а не «неизвестный kind»" "$out" "неизвестный kind"
@@ -323,7 +336,7 @@ cat > "$ROOT/clash/plugin.json" <<'EOF'
   "steer": { "commands": [{ "name": "apply", "prog": "bin/x" }, { "name": "fake-hello", "prog": "bin/x" }] } }
 EOF
 st="$(stat ok)"
-has "несовместимый steer-api: плагин выключен с числами" "$st" 'oldapi 1.0.0 требует steer-api ^2.0, у ядра 1.5'
+has "несовместимый steer-api: плагин выключен с числами" "$st" 'oldapi 1.0.0 требует steer-api ^2.0, у ядра 1.7'
 has "имя команды ядра плагину не даётся" "$st" 'подкоманда apply — команда ядра'
 check "  команда ядра осталась ядру" "table" "$("$BIN" apply --dry-run --spec "$tmp/ok.yaml" 2>&1 | head -1 | cut -d' ' -f1)"
 rm -rf "$ROOT/oldapi" "$ROOT/clash"
@@ -379,15 +392,75 @@ spec xp2 '  x1: { kind: xp, count: 2 }
   d:  { kind: direct }'
 dry xp2 > /dev/null
 check "новый выход меняет вход хуков (перечень выходов) — запущены все три" "check expand pre" "$(tr '\n' ' ' < "$tmp/hooklog" | sed 's/ $//')"
+# Подготовка развернула warp, но строгий разбор должен отказать на следующем выходе.
+spec warp-tg '  warp: { kind: xp }
+  telegram: { kind: tgws }'
+out="$(STEER_ERR_JSON=1 dry warp-tg)"; rc=$?
+check "подготовленная спека: строгий отказ" 2 "$rc"
+has "  причина и строка относятся к telegram" "$out" 'warp-tg.yaml:4:21: outputs.telegram: нужен плагин tgws — поставить'
+has "  машинный ответ сохраняет причину" "$out" '"code":"spec.key_rejected"'
+hasnt "  развёрнутый warp не назван неподготовленным" "$out" 'spec.not_prepared'
+# Если хуки поменяли сам вид, код отказа на том же выходе может совпасть, а причина — нет.
+# Проверяем на снимке той же подготовки, не запуская хуки повторно.
+prepared=$(grep -l '"warp.1"' "$ETC/cache/prepared/"*.json | grep -v '\.report\.json$')
+sed -i 's/"kind":"tgws"/"kind":"tunnel","protocol":"vless"/' "$prepared"
+has "другой отказ исходной спеки не подменяет подготовленный" "$(dry warp-tg)" 'outputs.telegram: нужен плагин vless — поставить'
 # отказ check
 spec xp9 '  x1: { kind: xp, count: 9 }'
 out="$(dry xp9)"
 has "check: отказ плагина — отказ спеки с выходом и причиной" "$out" "outputs.x1: count 9 нельзя"
 has "  и местом в спеке" "$out" "xp9.yaml:3:"
+# SPL-00006: вид с устройством и обычным помощником получает имя из выхода; вид с expand —
+# из результата разворота (как у WARP), а не из имени будущей группы.
+printf '192.0.2.0/24\n' > "$tmp/reserved.lst"
+cat > "$tmp/reserved.yaml" <<EOF
+version: 2
+outputs:
+  all: { kind: fakekind, token: abc }
+  good: { kind: fakekind, token: xyz }
+lists:
+  one: { prefixes_file: "$tmp/reserved.lst" }
+rules:
+  - { for: lan, to: one, out: all }
+  - { for: lan, to: all, out: good }
+EOF
+out="$(dry reserved)"; rc=$?
+check "имя устройства обычного плагина: apply принимает спеку" 0 "$rc"
+msg='выход «all»: Linux не даёт создать устройство с именем «all»'
+advice='переименуйте выход или задайте device'
+has "  предупреждение с причиной и советом" "$out" "steer[warn] apply: $msg — $advice"
+has "  правило для исправного выхода компилируется" "$out" 'comment "steer:good_all"'
+has "  правило для проблемного выхода остаётся в наборе" "$out" 'comment "steer:all_ip"'
+has "  команда без TUN получает conf проблемного выхода" \
+    "$("$BIN" fake-inspect all --spec "$tmp/reserved.yaml" --state-dir "$ST" 2>&1)" '"device":"all"'
+out="$("$BIN" diag --spec "$tmp/reserved.yaml" --state-dir "$ST" 2>&1)"
+has "  diag: конкретный fail с советом" "$out" \
+    "\"id\":\"spec.device_reserved\",\"verdict\":\"fail\",\"what\":\"$msg\",\"why\":\"$advice\""
+FAKE_HELPER_LOG="$tmp/helper.log" "$BIN" supervise --spec "$tmp/reserved.yaml" --state-dir "$ST" \
+    > "$tmp/supervise.log" 2>&1 &
+sup=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ ! -s "$tmp/helper.log" ] || break
+    sleep 0.1
+done
+kill "$sup" 2>/dev/null
+wait "$sup"
+check "  запустился только исправный помощник" "good" "$(cat "$tmp/helper.log" 2>/dev/null)"
+has "  супервизор отказал до запуска" "$(cat "$tmp/supervise.log")" "$msg — $advice"
+spec expand-all '  all: { kind: xp }'
+out="$(dry expand-all)"; rc=$?
+check "имя разворачиваемого выхода не становится устройством" 0 "$rc"
+hasnt "  ложного предупреждения нет" "$out" 'Linux не даёт создать устройство'
+spec expand-bad '  baddev: { kind: xp }'
+out="$(dry expand-bad)"; rc=$?
+check "имя устройства из expand: apply принимает подготовленную спеку" 0 "$rc"
+has "  назван созданный выход" "$out" 'steer[warn] apply: выход «default»: Linux не даёт создать устройство с именем «default»'
+has "  предупреждение и при повторном применении из кэша" "$(dry expand-bad)" \
+    'steer[warn] apply: выход «default»: Linux не даёт создать устройство'
 # не подготовлена: кэша нет — при чтении (status) выход недоступен, а не отказ спеки
 rm -rf "$ETC/cache"
 st="$(stat xp)"
-has "спека не подготовлена: выход недоступен" "$st" '"unavail":{"why":"спека не подготовлена — нужен reload","plugin":"xpplug"}'
+has "спека не подготовлена: выход недоступен" "$st" '"unavail":{"why":"плагин ещё не подготовил выход. Примените конфигурацию заново","plugin":"xpplug"}'
 has "  вид — прежним именем" "$st" '"x1":{"kind":"xp"'
 # сам человек owner написать не вправе
 spec own '  x1: { kind: direct, owner: { plugin: xpplug } }'

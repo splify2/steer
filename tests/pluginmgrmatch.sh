@@ -19,6 +19,7 @@
 set -u
 BUILD=${BUILD:-build}
 CC=${CC:-cc}
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PM_EXPECT_CRYPTO=${PM_EXPECT_CRYPTO:-$(tr -d '\r' < src/cli/cli.h | sed -n 's/^#define CLI_STEER_CRYPTO "\(.*\)"$/\1/p')}
 [ -n "$PM_EXPECT_CRYPTO" ] || { echo "pluginmgrmatch: current crypto axis unavailable"; exit 2; }
 skip() {
@@ -96,6 +97,7 @@ has() {   # описание, подстрока, текст
 }
 jq_() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
 
+UPDATE_TEST="$PWD/tests/pluginmgr-update.py"
 cd "$T" || exit 1
 "$S2P" keygen -o idx >/dev/null && "$S2P" keygen -o proto >/dev/null && "$S2P" keygen -o plg >/dev/null &&
     "$S2P" keygen -o evil >/dev/null && "$S2P" keygen -o third >/dev/null || { echo "s2p keygen не работает"; exit 1; }
@@ -123,7 +125,7 @@ build() {   # КАТАЛОГ КЛЮЧ
 }
 index() {   # индекс репозитория splify2 из dist, подпись ключом index
     "$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key "${1:-idx.sec}" \
-        --mirror https://mirror.invalid/ --meta meta.json ${2:-} >/dev/null 2>idx.err || { cat idx.err; exit 1; }
+        --mirror https://127.0.0.1:1/ --meta meta.json ${2:-} >/dev/null 2>idx.err || { cat idx.err; exit 1; }
 }
 cat > meta.json <<'E'
 {"plugins":{"net1":{"key_role":"protocols","default":true},"foo":{"key_role":"protocols","default":true},
@@ -158,7 +160,7 @@ build src/pk-1.0.0 plg.sec
 build src/kern-1.0.0 plg.sec
 # evil: архив протокола подписан ключом plugins (а индекс говорит key_role protocols).
 build src/evil-1.0.0 plg.sec
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json >/dev/null 2>idx.err || { cat idx.err; exit 1; }
 
 python3 - "$T/repo" > port.txt 2>http.log <<'PY' &
@@ -166,6 +168,20 @@ import http.server, socketserver, sys, os, functools
 # Каталог — путём, а не chdir: стенд подменяет repo целиком (rm -rf, mv), и cwd сервера осиротел бы.
 class H(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **k): super().__init__(*a, directory=sys.argv[1], **k)
+    def do_GET(self):
+        if self.path in ("/offline/index.json", "/wrong304/index.json"):
+            name = self.path.split("/")[1]
+            with open(name + ".requests", "ab") as log:
+                log.write(b"x")
+                code = 304 if name == "wrong304" and log.tell() <= 3 else 503
+            self.send_response(code)
+            self.end_headers()
+            return
+        if self.path.startswith("/removed/"):
+            if self.path.endswith("/index.json"):
+                os.unlink("removed/ETC/repos.d/splify2.json")
+            self.path = self.path.replace("/removed/", "/core/")
+        super().do_GET()
     def log_message(self, *a): pass
 class S(socketserver.ThreadingTCPServer):
     daemon_threads = True
@@ -249,8 +265,10 @@ if [ "${PM_FLOOR_ONLY:-0}" = 1 ]; then
     [ "$fail" = 0 ]; exit $?
 fi
 
+python3 "$UPDATE_TEST" "$BIN" "$S2P" "$PORT" || fail=$((fail + 1))
+
 # ---- версия ядра для оси compat ----
-check "steer version --json: core, api, abi, crypto" "${PM_EXPECT_CORE:-2.1.0} 1.5 1.0 $PM_EXPECT_CRYPTO" \
+check "steer version --json: core, api, abi, crypto" "${PM_EXPECT_CORE:-2.1.0} 1.7 1.0 $PM_EXPECT_CRYPTO" \
     "$("$BIN" version --json | jq_ 'd["core"]+" "+d["api"]+" "+d["abi"]+" "+d["crypto"]')"
 
 # ---- каталог ----
@@ -287,12 +305,12 @@ o="$(P install neu --json 2>/dev/null)"
 check "install neu: взята совместимая 1.0.0 (2.0.0 требует steer-api ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install neu 2.0.0 --json 2>/dev/null)"; rc=$?
 check "install neu 2.0.0: отказ" "1" "$rc"
-has "  причина с числами" "требует steer-api ^9.0, у ядра 1.5" "$o"
+has "  причина с числами" "требует steer-api ^9.0, у ядра 1.7" "$o"
 o="$(P install cry --json 2>/dev/null)"
 check "install cry: взята 1.0.0 (2.0.0 требует библиотеки ядра steer-crypto ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install cry 2.0.0 --json 2>/dev/null)"; rc=$?
 check "install cry 2.0.0: отказ" "1" "$rc"
-has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра $PM_EXPECT_CRYPTO" "$o"
+has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра 2.2" "$o"
 o="$(STEER_PLUGIN_CRYPTO= P install cry 2.0.0 --json 2>/dev/null)"
 has "  ядро без библиотек (статическая сборка): «нет»" "требует steer-crypto ^9.0, у ядра нет" "$o"
 
@@ -341,7 +359,7 @@ check "архив протокола подписан ключом plugins: от
 has "  называет номер ключа" "подписан ключом $(sed -n 2p plg.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')" "$o"
 # Индекс, подписанный чужим ключом (зеркало подменило и индекс, и подпись).
 cp -r repo repo.good
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key evil.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key evil.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json --replace >/dev/null 2>&1
 rm -rf run/splify2
 o="$(P search --json 2>/dev/null)"
@@ -353,14 +371,14 @@ rm -rf repo && mv repo.good repo
 cp repo/index.json index.good
 cp repo/index.json.sig index.good.sig
 "$S2P" index dist -o foreign-index --repo other --pub proto.pub --pub plg.pub --key idx.sec \
-    --mirror https://mirror.invalid/ --meta meta.json >/dev/null 2>&1 || exit 1
+    --mirror https://127.0.0.1:1/ --meta meta.json >/dev/null 2>&1 || exit 1
 cp foreign-index/index.json repo/index.json
 cp foreign-index/index.json.sig repo/index.json.sig
 rm -rf run/splify2
 o="$(P search --json 2>/dev/null)"
 has "чужой подписанный индекс называет его id" "назван «other»" "$o"
 "$S2P" index dist -o expired-index --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec \
-    --mirror https://mirror.invalid/ --meta meta.json --now 2001-01-01T00:00:00Z >/dev/null 2>&1 || exit 1
+    --mirror https://127.0.0.1:1/ --meta meta.json --now 2001-01-01T00:00:00Z >/dev/null 2>&1 || exit 1
 cp expired-index/index.json repo/index.json
 cp expired-index/index.json.sig repo/index.json.sig
 rm -rf run/splify2
@@ -402,8 +420,17 @@ mk foo 1.2.0 ',"requires":{"plugins":{"net1":"^1.2"}},"steer":{"commands":[{"nam
 build src/foo-1.2.0 proto.sec
 index
 : > postinst.log
+# Подписанный локальный плагин не попадает в dist, откуда строится индекс: как внешний tgws.
+mk tgws 1.0.0 ''
+"$S2P" build src/tgws-1.0.0 --key plg.sec -o local-dist >/dev/null || exit 1
+P install --file local-dist/tgws-1.0.0-all.s2p --json >/dev/null || exit 1
+find root/tgws -type f | sort | xargs sha256sum > tgws.sums
+local_state=$(jq_ 'd["plugins"]["tgws"]' < etc/state.json)
 o="$(P update --json 2>/dev/null)"; rc=$?
 check "update (все): foo 1.0.0 → 1.2.0" "0 foo 1.2.0 1.0.0" "$rc $(printf '%s\n' "$o" | jq_ '" ".join(x["id"]+" "+x["version"]+" "+x["old"] for x in d["updated"])')"
+check "  update сохранил файлы внешнего tgws" "0" "$(sha256sum -c tgws.sums >/dev/null; echo $?)"
+check "  update сохранил запись tgws из --file" "$local_state" "$(jq_ 'd["plugins"]["tgws"]' < etc/state.json)"
+P remove tgws --json >/dev/null || exit 1
 check "  postinst получил прежнюю версию" "postinst foo 1.0.0" "$(cat postinst.log)"
 check "  на месте 1.2.0" "foo 1.2.0" "$(root/foo/bin/foo)"
 o="$(P install foo 1.1.0 --json 2>/dev/null)"; rc=$?
@@ -429,7 +456,7 @@ PY
 check "  last_check записан" "yes" "$(jq_ '"yes" if d["auto"]["last_check"] else "no"' < etc/state.json)"
 o="$(P update --auto --if-stale --json 2>/dev/null)"
 has "--if-stale: проверка была только что — пропуск" "skipped" "$o"
-"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://mirror.invalid/ \
+"$S2P" index dist -o repo --repo splify2 --pub proto.pub --pub plg.pub --key idx.sec --mirror https://127.0.0.1:1/ \
     --meta meta.json --yank foo@1.2.0 --why "уязвимость" --security >/dev/null 2>&1
 P search --json >/dev/null 2>&1
 check "list: стоящая отозвана по безопасности" "уязвимость True" \
@@ -446,6 +473,58 @@ P disable foo --json >/dev/null
 check "disable" "disabled" "$(jq_ 'd["plugins"]["foo"]["state"]' < etc/state.json)"
 P enable foo --json >/dev/null
 check "enable" "enabled" "$(jq_ 'd["plugins"]["foo"]["state"]' < etc/state.json)"
+
+# У стоящего foo диапазон ^1.2 разрешает обновление net1. Решает проба настоящего
+# конструктора s2pcheck.c с отпечатком 1.9.10 из abi.lst и с текущим заголовком.
+if [ "$(uname -m)" = x86_64 ]; then
+    mkdir -p candidate/lib
+    cp -R "$ROOT/plugins/net1/." candidate/
+    n1ver="$(jq_ 'd["version"]' < candidate/plugin.json)"
+    n1old="$(awk '$1 == "1.9.10" {print $3}' "$ROOT/build/net1/abi.lst")"
+    cat > old.h <<E
+#include "s2pnet.h"
+#undef S2P_NET_ABI_MINOR
+#define S2P_NET_ABI_MINOR 8
+#define s2p_net_fingerprint_calc() UINT64_C(0x$n1old)
+E
+    # Сборка до расширения qc_cfg уже называла свой ABI 1.9.
+    echo '#include "s2pnet.h"
+#define s2p_net_fingerprint_calc() UINT64_C(0xe4b4d7d54aab128e)' > draft.h
+    sed 's/e4b4d7d54aab128e/e4983fb090285882/' draft.h > before-xhttp.h
+    echo 'int main(void) { return 3; }' > main.c
+    (
+        cd "$ROOT" || exit 1
+        . build/sources.sh
+        set --
+        for dir in $(profile_var INC_DIRS); do set -- "$@" "-I$dir"; done
+        lib="$T/candidate/lib/libs2p-net.so.1"
+        $CC "$@" -shared -fPIC src/net1/s2pnet.c -Wl,-soname,libs2p-net.so.1 -o "$lib" || exit 1
+        $CC "$@" -include "$T/old.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/old" || exit 1
+        $CC "$@" -include "$T/draft.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/draft" || exit 1
+        $CC "$@" -include "$T/before-xhttp.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/before-xhttp" || exit 1
+        $CC "$@" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/new"
+    ) || exit 1
+    "$S2P" build candidate --arch x86_64 --key proto.sec -o . >/dev/null || exit 1
+    cp root/foo/bin/foo original
+    cp old root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: отказ до подмены со старым плагином" "1 plugin.lib_abi_breaks foo 1.2.0" \
+        "$rc $(printf '%s' "$o" | jq_ 'd.get("code","")+" "+d.get("args",{}).get("deps","")') $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина и способ обновления" "у плагина $n1old" "$o"
+    has "  обновление вместе" "steer plugin migrate" "$o"
+    cp draft root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: несовместимый qc_cfg при том же minor" "1 1.2.0" "$rc $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина — прежний отпечаток ABI 1.9" "у плагина e4b4d7d54aab128e" "$o"
+    cp before-xhttp root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: несовместимый XHTTP при том же minor" "1 1.2.0" "$rc $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина — прежний отпечаток XHTTP" "у плагина e4983fb090285882" "$o"
+    cp new root/foo/bin/foo
+    P install --file "net1-$n1ver-x86_64.s2p" --json >out.txt 2>err.txt
+    check "net1: с новым плагином обновление проходит" "0 $n1ver" "$? $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    cp original root/foo/bin/foo
+fi
 
 # ---- удаление ----
 o="$(P remove net1 --json 2>/dev/null)"; rc=$?
@@ -785,7 +864,7 @@ check "  bar не поставлен" "no" "$([ -d root/bar ] && echo yes || ech
 mkdir -p repo3 dist3
 mk qux 1.0.0 ''
 "$S2P" build src/qux-1.0.0 --key third.sec -o dist3 >/dev/null
-"$S2P" index dist3 -o repo3 --repo third --pub third.pub --key third.sec --mirror https://x.invalid/ >/dev/null 2>&1
+"$S2P" index dist3 -o repo3 --repo third --pub third.pub --key third.sec --mirror https://127.0.0.1:1/ >/dev/null 2>&1
 cp -r repo3 repo/third
 KID="$(sed -n 2p third.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')"
 EID="$(sed -n 2p evil.pub | python3 -c 'import sys,base64;print(base64.b64decode(sys.stdin.read())[2:10].hex())')"
@@ -824,7 +903,8 @@ check "  стоит версия семени" "foo 1.3.0" "$(root/foo/bin/foo)"
 check "семя после установки: архивы вставших плагинов сняты, индекс остался (2.1.4)" "no no yes yes" \
     "$([ -e seed/net1-1.2.0-all.s2p ] && echo yes || echo no) $([ -e seed/foo-1.3.0-all.s2p ] && echo yes || echo no) $([ -f seed/index.json ] && echo yes || echo no) $([ -f seed/index.json.sig ] && echo yes || echo no)"
 has "  и говорит, сколько освободил" "семя: убраны архивы стоящих плагинов (foo 1.3.0, net1 1.2.0)" "$(cat err.txt)"
-o="$(P ensure foo net1 --json 2>/dev/null)"
+o="$(P ensure foo net1 --json 2>/dev/null)"; rc=$?
+check "ensure: повтор с зависимостью завершается без ошибок" "0" "$rc"
 check "ensure уже стоящих — ничего не ставит" "[] ['foo', 'net1']" "$(printf '%s\n' "$o" | jq_ 'str(d["installed"])+" "+str(d["present"])')"
 P remove foo --force --json >/dev/null 2>&1
 o="$(P ensure foo --json 2>/dev/null)"; rc=$?
@@ -957,6 +1037,14 @@ o="$(P install --file adB/abu-1.0.0-all.s2p --file adB/abv-1.0.0-all.s2p --file 
 check "abi: abl1, abu, abv сборки B одной командой — встали, библиотека первой" "0 abl1,abu,abv" \
     "$rc $(printf '%s\n' "$o" | jq_ '",".join(x["id"] for x in d["installed"])')"
 check "  все — сборки B" "B abu 1.0.0 B abv 1.0.0 B" "$(cat root/abl1/lib/libs2p-abl.so.1) $(root/abu/bin/abu) $(root/abv/bin/abv)"
+# Библиотека сломана, а внешних плагинов в семени ещё нет. Нельзя сообщать об
+# удачной переустановке: подписанные сборки остаются на месте до явной замены.
+printf 'A\n' > root/abl1/lib/libs2p-abl.so.1
+sha256sum root/abu/bin/abu root/abu/MANIFEST.sig etc/state.json > external.sums
+o="$(STEER_SPEC="$T/mspec0.yaml" P migrate --json 2>err.txt)"; rc=$?
+check "migrate: внешний плагин с неподходящим ABI — отказ" "1 False" "$rc $(printf '%s' "$o" | jq_ 'd["ok"]')"
+has "  причина для внешнего плагина" "abu 1.0.0 несовместим по ABI" "$(cat err.txt)"
+check "  файлы, подпись и реестр не менялись" 0 "$(sha256sum -c external.sums >/dev/null; echo $?)"
 # Сломанное состояние, как у 2.1.0-g3d6c8f1 (библиотека встала без зависимых): migrate ставит из семени заново
 # и библиотеку, и зависимых — при той же версии.
 for p in abl1 abu abv; do cp "adB/$p-1.0.0-all.s2p" dist/; done
@@ -983,6 +1071,19 @@ mkabl 1.1.0 C; mkabu abu 1.1.0 C; mkabu abv 1.1.0 C
 for p in abl1-1.1.0-C abu-1.1.0-C abv-1.1.0-C; do abuild "src/$p" dist; done
 index
 rm -rf run/splify2
+# Первый зависимый расширяет план, второй недоступен. При realloc прежний адрес
+# элемента библиотеки больше нельзя читать даже при формировании списка отказов.
+cp etc/state.json abi-state.json
+python3 - <<'PYABI'
+import json
+s = json.load(open("abi-state.json"))
+s["plugins"]["abv"]["repo"] = "missing"
+json.dump(s, open("etc/state.json", "w"))
+PYABI
+o="$(P update abl1 --json 2>abi-err.txt)"; rc=$?
+check "abi: отказ второго зависимого после расширения плана" "1 plugin.lib_abi_no_update B" \
+    "$rc $(printf '%s\n' "$o" | jq_ 'd["code"]') $(cat root/abl1/lib/libs2p-abl.so.1)"
+mv abi-state.json etc/state.json
 o="$(P update abl1 --json 2>err.txt)"; rc=$?
 check "update abl1: несовместимые зависимые обновлены вместе с ней" "0 abl1 1.1.0,abu 1.1.0,abv 1.1.0" \
     "$rc $(printf '%s\n' "$o" | jq_ '",".join(sorted(x["id"]+" "+x["version"] for x in d["updated"]))')"
@@ -1104,7 +1205,7 @@ PY
     has "  проверка здоровья одна, на группу" "проверка здоровья группы" "$(cat err.txt)"
     printf 'version: 2\noutputs:\n  d: { kind: direct }\n' > dspec.yaml
     "$BIN" ctl --socket "$T/s.sock" plugin-reload >/dev/null 2>&1
-    # Версии, не прошедшие проверку, помечены (bad_versions) и не берутся снова: здоровая группа — новыми версиями.
+    # Следующий пакет ядра приносит исправленную группу.
     mk net1 1.4.1 ''
     build src/net1-1.4.1 proto.sec
     mk foo 1.7.0 "$FOOK"
@@ -1117,9 +1218,9 @@ PY
         "$rc $(jq_ 'd["plugins"]["net1"]["version"]+" "+d["plugins"]["foo"]["version"]' < etc/state.json)"
     check "  проверка здоровья одна на группу, не по плагину" "1 0" \
         "$(grep -c 'проверка здоровья группы' err.txt) $(grep -c 'проверка здоровья foo\|проверка здоровья net1' err.txt)"
-    # ABI: несовместимый expand соседнего плагина не роняет весь reload: демон
-    # сообщает об отказе в журнале и оставляет этот выход недоступным с on_fail=drop.
-    # Совместимый с библиотекой abu при этом устанавливается, но не исцеляет abx.
+    # ABI: отказ expand делает соответствующий выход unavail (steer-api 3.5),
+    # а reload остальных выходов продолжает работать. Совместимый сосед ставится
+    # независимо от неисправного abx; причина отказа остаётся в журнале.
     P install --file adB/abl1-1.0.0-all.s2p --file adB/abu-1.0.0-all.s2p --json >/dev/null 2>&1
     mk abx 1.0.0 ',"permissions":["spec.transform"],"requires":{"plugins":{"abl1":"^1.0"}},"steer":{"kinds":[{"name":"abx","caps":["mark"],"resources":{"ports":1},"expand":{"prog":"bin/expand","argv":["{out}"]}}]}'
     cat > src/abx-1.0.0/bin/expand <<'E'
@@ -1144,17 +1245,17 @@ E
     echo >> root/abl1/MANIFEST
     : > d.err
     o="$("$BIN" ctl --socket "$T/s.sock" plugin-reload 2>&1)"
-    check "  reload остаётся доступным" "0" "$(printf '%s\n' "$o" | jq_ 'd["code"]')"
-    has "  демон сообщает отказ expand по ABI" "другой раскладкой структур" "$(cat d.err)"
+    check "  reload продолжает работать при недоступном выходе" "0" "$(printf '%s\n' "$o" | jq_ 'd["code"]')"
+    has "  журнал называет ABI-отказ хука abx" "другой раскладкой структур" "$(cat d.err)"
     o="$("$BIN" ctl --socket "$T/s.sock" status)"
-    check "  выход abx недоступен и настроен на on_fail=drop" "True drop" \
-        "$(printf '%s\n' "$o" | jq_ 'str(json.loads(d["stdout"])["outputs"]["a1"]["failed"])+" "+json.loads(d["stdout"])["outputs"]["a1"]["on_fail"]')"
+    check "  неисправный выход отмечен unavail с владельцем abx" "abx" \
+        "$(printf '%s\n' "$o" | jq_ 'json.loads(d["stdout"])["outputs"]["a1"]["unavail"]["plugin"]')"
     o="$(P install --file adA/abu-1.0.0-all.s2p --json 2>err.txt)"; rc=$?
     check "abi с демоном: совместимый abu ставится при отказе expand соседа" "0 A" \
         "$rc $(root/abu/bin/abu | cut -d' ' -f3)"
     o="$("$BIN" ctl --socket "$T/s.sock" status)"
-    check "  после установки abu выход abx остаётся недоступен" "True drop" \
-        "$(printf '%s\n' "$o" | jq_ 'str(json.loads(d["stdout"])["outputs"]["a1"]["failed"])+" "+json.loads(d["stdout"])["outputs"]["a1"]["on_fail"]')"
+    check "  установка abu не скрыла недоступность abx" "abx" \
+        "$(printf '%s\n' "$o" | jq_ 'json.loads(d["stdout"])["outputs"]["a1"]["unavail"]["plugin"]')"
     printf 'version: 2\noutputs:\n  d: { kind: direct }\n' > dspec.yaml
     for p in abx abu abl1; do P remove $p --force --json >/dev/null 2>&1; done
     "$BIN" ctl --socket "$T/s.sock" plugin-reload >/dev/null 2>&1

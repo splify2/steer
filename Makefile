@@ -43,7 +43,6 @@ MODEL_KINDS := $(MODEL_SRC) $(filter-out src/kinds/awg.c,$(KINDS_BASE_SRC))
 override CFLAGS += $(addprefix -I,$(INC_DIRS)) $(THIRD_DEFS)
 
 .PHONY: all test clean ext-syntax ext-test libs-test libs-exports snapshot-record print-inc ndk-check
-
 # The v3 nano profile uses the same source-linked core and revisioned control
 # socket; it is not the legacy OpenWrt package or a second daemon implementation.
 NANO ?= 0
@@ -74,98 +73,6 @@ else
 $(error NANO must be 0 or 1)
 endif
 
-# Explicit privileged, loopback-only integration gate; not part of the suite.
-.PHONY: dns-late-upstream-test dns-reused-upstream-cache-test
-dns-late-upstream-test: $(BUILD)/steer
-	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_late_upstream_test.py --binary "$(abspath $(BUILD)/steer)"'
-dns-reused-upstream-cache-test: $(BUILD)/steer
-	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_reused_upstream_cache_test.py --binary "$(abspath $(BUILD)/steer)"'
-
-# A separate binary pair; linker hooks are absent from ordinary steerd.
-.PHONY: dns-prepare-fault-test
-$(BUILD)/table-ack-test: tests/table_ack_test.c src/dnsd/table_ack.c src/dnsd/table_ack.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/dnsd -o $@ tests/table_ack_test.c src/dnsd/table_ack.c
-dns-table-ack-test: $(BUILD)/table-ack-test
-	$(BUILD)/table-ack-test
-	$(MAKE) $(BUILD)/steerd
-	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/table_ack_integration.py --steerd "$(abspath $(BUILD)/steerd)"'
-.PHONY: dns-table-ack-test
-$(BUILD)/dns-prepare-fault/steerd: $(CORE_SRC) $(CORE_HDR) tests/dns_prepare_fault_wrap.c VERSION
-	@mkdir -p $(BUILD)/dns-prepare-fault
-	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=tabfmt_feed,--wrap=dch_rules_load,--wrap=strdup -o $@ $(CORE_SRC) tests/dns_prepare_fault_wrap.c
-$(BUILD)/dns-prepare-fault/steer: $(CLIENT_SRC) src/platform/platform.h | $(BUILD)/dns-prepare-fault/steerd
-	@mkdir -p $(BUILD)/dns-prepare-fault
-	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
-dns-prepare-fault-test: $(BUILD)/dns-prepare-fault/steer
-	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_prepare_fault_test.py --binary "$(abspath $(BUILD)/dns-prepare-fault/steer)"'
-
-# Standalone inventory foundation: no net1 linkage or runtime platform selection.
-.PHONY: capabilities-test
-capabilities-test: $(BUILD)/capabilitiesmatch
-	@$(BUILD)/capabilitiesmatch
-$(BUILD)/capabilitiesmatch: tests/capabilitiesmatch.c src/platform/capabilities.c src/platform/capabilities.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/platform -o $@ tests/capabilitiesmatch.c src/platform/capabilities.c
-
-.PHONY: spare-clock-test
-test: spare-clock-test
-spare-clock-test: $(BUILD)/tunnelmatch
-	@$(BUILD)/tunnelmatch --spare-clock
-
-.PHONY: watch-confirm-test
-test: watch-confirm-test
-watch-confirm-test: $(BUILD)/watchconfirmmatch
-	@$(BUILD)/watchconfirmmatch
-$(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
-		-Wl,--gc-sections,--wrap=loop_timer_set -o $@ tests/watchconfirmmatch.c \
-		$(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
-
-.PHONY: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test named-hy2-rx-ring-test
-test: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test named-hy2-rx-ring-test
-named-hy2-rx-ring-test:
-	@CC="$(CC)" sh experimental/provider/named_hy2_rx_window_test.sh
-hy2-initial-ready-test:
-	@CC="$(CC)" sh tests/hy2initialreadymatch.sh
-hy2-watch-recovery-test:
-	@CC="$(CC)" sh tests/hy2watchrecovery.sh
-hy2-supervised-reselect-test:
-	@CC="$(CC)" sh tests/supd-hy2-reselect.sh
-
-.PHONY: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test
-test: pool-active-consumer-test pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test
-pool-active-consumer-test: $(BUILD)/steer $(BUILD)/pkhooks
-	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
-pool-watch-scheduler-test:
-	@CC="$(CC)" sh tests/poolschedmatch.sh
-.PHONY: pool-spare-rr-test
-test: pool-spare-rr-test
-pool-spare-rr-test:
-	@CC="$(CC)" sh tests/poolspare.sh
-pool-watch-fault-test:
-	@CC="$(CC)" sh tests/poolwatchfaultmatch.sh
-pool-latency-rebalance-test:
-	@CC="$(CC)" sh tests/poollatrankmatch.sh
-pool-latency-publication-test:
-	@CC="$(CC)" sh tests/poollatpublishmatch.sh
-.PHONY: pool-refill-sort-test pool-race-launch-test
-test: pool-refill-sort-test pool-race-launch-test
-pool-refill-sort-test:
-	@CC="$(CC)" sh tests/poolrefillsortmatch.sh
-pool-race-launch-test:
-	@CC="$(CC)" sh tests/poolracelaunch.sh
-	@CC="$(CC)" sh tests/poolstartreason.sh
-
-.PHONY: vless-probe-stream-test
-test: vless-probe-stream-test
-vless-probe-stream-test: $(BUILD)/vlessprobematch
-	@$(BUILD)/vlessprobematch
-$(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
-                          $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk -o $@ $(filter %.c,$^)
 
 # Два бинарника, как в пакете (docs/architecture.md, раздел 4а, «Бинарники»): build/steerd — весь
 # движок, build/steer — клиент сокета. Стенды зовут ./build/steer, как звали всегда: команды,
@@ -176,20 +83,9 @@ $(BUILD)/steerd: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -o $@ $(CORE_SRC)
 
-# Отдельный тестовый бинарник; в обычный steerd шов отказа не включается.
-$(BUILD)/steerd-rule-fault: $(CORE_SRC) $(CORE_HDR) tests/apply-rule-fault.c VERSION
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=sendto,--wrap=socket -o $@ $(CORE_SRC) tests/apply-rule-fault.c
-
-# Отдельная проверка маршрутов IPv4: dummy и ctl в приватном namespace, без проб трафиком.
-.PHONY: apply-blackhole4-test
-apply-blackhole4-test: $(BUILD)/steerd-rule-fault $(BUILD)/failovermatch
-	RULE_TEST_MODE=blackhole4 STEERD_FAULT="$(abspath $(BUILD)/steerd-rule-fault)" sh tests/apply-rule-fault.sh
-	unshare -nm sh -ec 'mount --make-rprivate /; mount -t sysfs sysfs /sys; ip link set lo up; exec "$$1" blackhole4' sh "$(abspath $(BUILD)/failovermatch)"
-
 # Клиенту без steerd рядом делать нечего: зависимость порядка, чтобы `make build/steer` давал
 # рабочую пару.
-$(BUILD)/steer: $(CLIENT_SRC) src/lib/ctlcall.h src/lib/ctlcall_io.h src/platform/platform.h | $(BUILD)/steerd
+$(BUILD)/steer: $(CLIENT_SRC) src/lib/dmap_query.h src/platform/platform.h | $(BUILD)/steerd
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
 
@@ -199,26 +95,16 @@ client-delivery-test: $(BUILD)/client-delivery-steer ctlcall-parse-test
 	python3 tests/client-delivery.py $(BUILD)/client-delivery-steer
 ctlcall-parse-test: $(BUILD)/ctlcall-parse-test
 	$(BUILD)/ctlcall-parse-test
-$(BUILD)/ctlcall-parse-test: tests/ctlcall-parse-test.c src/lib/ctlcall.c src/lib/ctlcall.h src/lib/ctlcall_io.h $(PLATFORM_SRC)
+$(BUILD)/ctlcall-parse-test: tests/ctlcall-parse-test.c src/lib/ctlcall.c src/lib/ctlcall.h $(PLATFORM_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=malloc,--wrap=realloc,--wrap=strndup -o $@ tests/ctlcall-parse-test.c src/lib/ctlcall.c $(PLATFORM_SRC)
 ctlcall-parse-asan:
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -O1 -fsanitize=address -fno-omit-frame-pointer -Wl,--wrap=malloc,--wrap=realloc,--wrap=strndup -o $(BUILD)/ctlcall-parse-asan tests/ctlcall-parse-test.c src/lib/ctlcall.c $(PLATFORM_SRC)
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(BUILD)/ctlcall-parse-asan
-$(BUILD)/client-delivery-steer: $(CLIENT_SRC) src/lib/ctlcall.h src/lib/ctlcall_io.h src/platform/platform.h
+$(BUILD)/client-delivery-steer: tests/client-connect.c $(CLIENT_SRC) src/lib/ctlcall.h src/lib/dmap_query.h src/platform/platform.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
-
-# Настоящие check/plan/commit с подставным nft, без доступа к сетевым сокетам ядра.
-.PHONY: registry-test
-registry-test: $(BUILD)/steerd-registry-test
-	@python3 tests/registrymatch.py $<
-
-$(BUILD)/steerd-registry-test: tests/registry-backend.c $(CORE_SRC) $(CORE_HDR) VERSION
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(DEFS) -o $@ $(CORE_SRC) $< \
-	    -Wl,--wrap=socket,--wrap=steer_rt_tables_dir,--wrap=steer_tmp_template
+	$(CC) $(CFLAGS) -Wl,--wrap=connect -o $@ tests/client-connect.c $(CLIENT_SRC)
 
 # Серверная половина обфускации (VPS, server/install.sh и архив steer-obfs-<версия>-<арх>.tar.gz в build.sh):
 # программа плагина obfs из тех же исходников (PROFILE_plug_obfs) — её команда obfs-server. Ядро (steerd)
@@ -242,25 +128,35 @@ $(BUILD)/steer-android: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -DSTEER_DEFAULT_PLATFORM=android -o $@ $(CORE_SRC)
 
-test: registry-test $(BUILD)/loopfairmatch $(BUILD)/fakeipadmissionmatch $(BUILD)/clock64match $(BUILD)/tunreadermatch
-test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
-	@$(BUILD)/loopfairmatch
+.PHONY: spec-source-test spec-source-netns-test dns-resolve-test
+test: spec-source-test dns-resolve-test
+dns-resolve-test: $(BUILD)/steer
+	python3 -B tests/dns-resolve.py "$(abspath $(BUILD)/steer)"
+spec-source-test: all
+	python3 -B tests/spec-source.py "$(abspath $(BUILD)/steer)"
+spec-source-netns-test: all
+	unshare -n sh tests/spec-source/netns.sh "$(abspath $(BUILD)/steer)"
+
+test: $(BUILD)/tgpickmatch $(BUILD)/clock64match $(BUILD)/loopfairmatch $(BUILD)/hy2rasmbudget hwid-order-test
+test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch $(BUILD)/dupconnmatch $(BUILD)/dupfragmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/tungromatch $(BUILD)/tunsteermatch $(BUILD)/spscmatch $(BUILD)/tunnelmatch $(BUILD)/hosttcpmatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/irmatch $(BUILD)/irmatch-android $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/visionmatch $(BUILD)/outqmatch $(BUILD)/tlsprobematch $(BUILD)/diagsim $(BUILD)/hwidsum $(BUILD)/awgmatch $(BUILD)/awgmatch-android $(BUILD)/warpmatch $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/modelmatch $(BUILD)/yamlmatch $(BUILD)/urltestmatch $(BUILD)/urltlsmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool $(BUILD)/nldonematch $(BUILD)/b3match $(BUILD)/subpq $(BUILD)/abihost $(BUILD)/abihost-static $(BUILD)/steerd-static $(BUILD)/pluginmodel $(BUILD)/pkhooks $(BUILD)/pkmatch $(BUILD)/pmkindmatch $(BUILD)/foprobematch $(BUILD)/tunfloodmatch $(BUILD)/hsdlmatch $(BUILD)/httpcspinmatch
+	@$(BUILD)/hy2rasmbudget
 	@$(BUILD)/clock64match
-	@$(BUILD)/fakeipadmissionmatch
+	@$(BUILD)/loopfairmatch
 	@sh tests/run.sh
 	@sh tests/gen.sh
-	@sh tests/fit-output.sh
-	@STEER=$(BUILD)/steer python3 tests/fit-waste.py
 	@sh tests/snapshot.sh
 	@sh tests/v2match.sh
+	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
 	@sh tests/tgwsmatch.sh
+	@sh tests/proto-netns-cleanup.sh
 	@BUILD=$(BUILD) sh tests/obfsserver.sh
 	@BUILD=$(BUILD) sh tests/noforward.sh
 	@BUILD=$(BUILD) sh tests/boxenv.sh
 	@sh tests/climatch.sh
 	@sh tests/errcodematch.sh
 	@sh tests/dnsproxy.sh
+	@python3 -B tests/dnsmap.py "$(BUILD)/steer"
 	@sh tests/dnsgroups.sh
 	@sh tests/dnsnft.sh
 	@sh tests/dnsdead.sh
@@ -269,6 +165,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/v6host.sh
 	@sh tests/ingressns.sh
 	@sh tests/torrentmatch.sh
+	@sh tests/fw4torrentmatch.sh
 	@sh tests/androidmatch.sh
 	@sh tests/platmatch.sh
 	@sh tests/supervisematch.sh
@@ -276,6 +173,8 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(MAKE) client-delivery-test
 	@sh tests/pluginlimits.sh
 	@sh tests/pluginkindmatch.sh
+	@python3 tests/recheckmatch.py
+	@if command -v go >/dev/null; then GOCACHE="$${GOCACHE:-$(abspath $(BUILD))/recheck-gocache}" go test tools/recheck-helper/*.go; else echo 'ReCheck: Go не установлен — тесты адаптера пропущены'; fi
 	@sh tests/reroutematch.sh
 	@sh tests/supdmatch.sh
 	@sh tests/modhello.sh
@@ -283,6 +182,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/reconmatch.sh
 	@sh tests/swapmatch.sh
 	@sh tests/netrestart.sh
+	@$(BUILD)/foprobematch no-child
 	@sh tests/foprobe.sh
 	@sh tests/watchevents.sh
 	@sh tests/daemonmatch.sh
@@ -291,6 +191,9 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/buildmatch.sh
 	@sh tests/abimatch.sh
 	@sh tests/srsmatch.sh
+	@sh tests/fit-output.sh
+	@STEERD=$(BUILD)/steerd sh tests/output-sync.sh
+	@python3 tests/fit-waste.py
 	@$(BUILD)/srsunit
 	@$(BUILD)/procscanmatch
 	@$(BUILD)/modelmatch
@@ -307,7 +210,6 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(BUILD)/specmatch
 	@$(BUILD)/specmatch-ext
 	@$(BUILD)/failovermatch
-	@$(BUILD)/failovermatch rule-fault
 	@$(BUILD)/helpersmatch
 	@$(BUILD)/rrkeepmatch
 	@$(BUILD)/runmatch
@@ -316,6 +218,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@$(BUILD)/warmmatch
 	@$(BUILD)/upmatch
 	@$(BUILD)/tgwsfailmatch
+	@$(BUILD)/tgpickmatch
 	@$(BUILD)/h2match
 	@$(BUILD)/grpcmatch
 	@$(BUILD)/xhupmatch
@@ -351,7 +254,12 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 		$(MAKE) -s $(BUILD)/spscmatch-tsan && $$R $(BUILD)/spscmatch-tsan; \
 	else echo "spscmatch-tsan: ПРОПУСК — компилятор или система не умеет -fsanitize=thread (это не падение)"; fi
 	@$(BUILD)/tunnelmatch
+	@$(BUILD)/fakeipadmissionmatch
 	@$(BUILD)/tunreadermatch
+	@$(BUILD)/tunnelmatch --spare-clock
+	@$(BUILD)/tunnelmatch --host-bounds
+	@$(BUILD)/hosttcpmatch
+	@$(MAKE) --no-print-directory rtx-test
 	@$(BUILD)/tunfloodmatch
 	@$(BUILD)/tunnamematch
 	@$(BUILD)/xsconfmatch
@@ -397,13 +305,16 @@ snapshot-record: all $(BUILD)/steer-android $(BUILD)/pkhooks
 # и тот Android.bp рядом с ними. Так проверяется то, что потом соберёт Soong, а не заменитель.
 NDK_BPBUILD ?= /root/der-exp/android_vendor_der/tools/ndk-check/bpbuild.py
 NDK_WOLFSSL ?= $(BUILD)/ndk/wolfssl-src
+NDK_NGTCP2 ?= $(BUILD)/ndk/ngtcp2
 ndk-check:
 	@if [ ! -f "$(NDK_BPBUILD)" ]; then echo "ndk-check: нет $(NDK_BPBUILD) — пропуск"; exit 0; fi; \
 	if [ ! -f "$(NDK_WOLFSSL)/wolfssl/wolfcrypt/settings.h" ] && ! sh build/wolfssl/fetch.sh "$(NDK_WOLFSSL)"; then \
 		echo "ndk-check: нет исходников wolfSSL (не скачались, см. выше) — пропуск"; exit 0; fi; \
+	if [ ! -f "$(NDK_NGTCP2)/lib/ngtcp2_brutal.c" ]; then sh build/ngtcp2/fetch.sh "$(NDK_NGTCP2)" || exit 1; fi; \
+	cp build/ngtcp2/Android.bp "$(NDK_NGTCP2)/Android.bp" || exit 1; \
 	cp build/wolfssl/Android.bp "$(NDK_WOLFSSL)/Android.bp"; \
 	for a in aarch64 x86_64; do \
-		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_WOLFSSL)" \
+		python3 "$(NDK_BPBUILD)" --static --arch $$a --out $(BUILD)/ndk/$$a . "$(NDK_WOLFSSL)" "$(NDK_NGTCP2)" \
 			-- steerd steer > $(BUILD)/ndk-$$a.log 2>&1 || \
 			{ echo "ndk-check: $$a не собирается:"; grep -m5 'error:' $(BUILD)/ndk-$$a.log; exit 1; }; \
 		echo "ndk-check: $$a — steerd и steer собираются"; \
@@ -460,7 +371,7 @@ ext-test: all $(BUILD)/pkhooks
 # модули) на хосте — тем же build/build-libs.sh, что кладёт файлы в пакеты, и с теми же исходниками
 # wolfSSL, что ext-test. В `make test` не входит по той же причине, что ext-test (нужна
 # библиотека); ext-test зовёт этот стенд последним шагом. Вся логика — в tests/libs-test.sh.
-libs-test: all $(BUILD)/steer-android $(BUILD)/abihost
+libs-test: all $(BUILD)/steer-android $(BUILD)/abihost $(BUILD)/pkhooks
 	@BUILD=$(BUILD) CC="$(CC)" sh tests/libs-test.sh
 
 # Переписать списки экспорта libsteer.so и libsteer-wolfssl.so по коду (build/libs-exports.sh).
@@ -473,10 +384,10 @@ libs-exports:
 # сам — публичная функция резолвера (ruleset_match), а дотянуться до него иначе значило бы
 # добавить в движок подкоманду ради теста. Резолвер (DNSD_SRC) линкуется отдельными
 # объектами, как и модель (MODEL_SRC) — см. tests/dnsmatch.c.
-$(BUILD)/dnsmatch: tests/dnsmatch.c $(DNSD_SRC) src/lib/sindex.h src/lib/nftnl.h src/lib/ctnl.h \
+$(BUILD)/dnsmatch: tests/dnsmatch.c $(DNSD_SRC) src/lib/dmap_query.h src/lib/utf8text.h src/lib/sindex.h src/lib/nftnl.h src/lib/ctnl.h \
                    src/lib/jsonw.c src/dnsd/dnsd_int.h src/dnsd/tabfmt.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dnsmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/dnsmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS)
 
 # Апстримы резолвера без сети (разбор адреса, спека, таблица, кэш): tests/dupmatch.c.
 $(BUILD)/dupmatch: tests/dupmatch.c $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dnsd_int.h src/dnsd/tabfmt.h \
@@ -489,7 +400,7 @@ $(BUILD)/dupmatch: tests/dupmatch.c $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dnsd_int
 $(BUILD)/dupconnmatch: tests/dupconnmatch.c tests/unit.h $(DNSD_SRC) src/dnsd/dup.h src/dnsd/dupint.h src/dnsd/dnsd_int.h \
                        src/dnsd/doh2.h src/lib/jsonw.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/dupconnmatch.c $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread -Wl,--wrap=calloc
 
 # ClientHello DoT/DoH двумя записями TLS (`fragment: true`): разрез, заголовки, пауза, ключ спеки и
 # седьмое поле таблицы без сети — tests/dupfragmatch.c.
@@ -524,7 +435,7 @@ $(BUILD)/warmmatch: tests/warmmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/
 # срока, а на то, чем он кончается.
 $(BUILD)/tlsprobematch: tests/tlsprobematch.c src/proto/tls/tlsprobe.c src/proto/tls/reality.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
+	$(CC) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
 
 # Освобождение соединения наверх: чем обозначено «дескриптора нет» (I-204). Там же и по той
 # же причине: up_drop статическая.
@@ -563,28 +474,32 @@ $(BUILD)/obfsmatch: tests/obfsmatch.c src/proto/obfs/obfs.c src/proto/obfs/obfs.
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
 
+$(BUILD)/awgconf-test.o: src/lib/awgconf.c tests/awgconf-test.h src/kinds/awg.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -include tests/awgconf-test.h -c $< -o $@
+
 # Выход kind=awg без ядра: разбор файла awg-quick, спека, побайтная сборка сообщений netlink.
 # Модель (MODEL_SRC) линкуется отдельным объектом, src/kinds/awg.c — по-прежнему #include
 # (вне пяти каталогов правила юнит-стендов, docs/architecture.md, раздел 4) — см. шапку
 # tests/awgmatch.c.
 # Дважды — роутерная и Android-сборка: у них разная метка сокета туннеля без via (0 против
 # STEER_SELF_MARK). С ядром — tests/awgns.sh.
-$(BUILD)/awgmatch: tests/awgmatch.c src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/kinds/awgdev.h src/lib/nlbuf.h src/lib/nltransport.h $(MODEL_KINDS) src/model/spec.h
+$(BUILD)/awgmatch: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/awgmatch.c $(filter-out src/kinds/awgdev.c,$(MODEL_KINDS))
+	$(CC) $(CFLAGS) -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
 
 # Модуль steer-warpbox без сети: группа kind: warp в спеке, JSON по пути, файл туннеля и маски I1
 # через разбор awg ядра (tests/warpmatch.c).
 $(BUILD)/warpmatch: tests/warpmatch.c src/kinds/awg.c src/kinds/awg.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h \
-                    src/proto/warp/wbjson.c src/proto/warp/wbmask.h src/proto/warp/wbexpand.c src/plugkit/pkjson.c \
+                    src/proto/warp/wbjson.c src/proto/warp/wbmask.h src/proto/warp/wbpolicy.h src/proto/warp/wbexpand.c src/plugkit/pkjson.c \
                     $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/warpmatch.c src/kinds/awg.c src/proto/warp/wbconf.c src/proto/warp/wbjson.c \
 		src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c $(MODEL_KINDS)
 
-$(BUILD)/awgmatch-android: tests/awgmatch.c src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/kinds/awgdev.h src/lib/nlbuf.h src/lib/nltransport.h $(MODEL_KINDS) src/model/spec.h
+$(BUILD)/awgmatch-android: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/awg.c src/kinds/awgdev.c src/kinds/awg.h src/lib/nlbuf.h $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/awgmatch.c $(filter-out src/kinds/awgdev.c,$(MODEL_KINDS))
+	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/awgmatch.c $(BUILD)/awgconf-test.o $(filter-out src/kinds/awgdev.c src/lib/awgconf.c,$(MODEL_KINDS))
 
 # Виды — объектами (без awg.c и без парсера: стенд подменяет load_spec своей спекой). С
 # src/lib/ir.c — тем же доводом, что у MODEL_KINDS: emit видов зовёт ir_* на
@@ -596,9 +511,9 @@ FAILOVERMATCH_KINDS := $(filter-out src/kinds/awg.c src/kinds/awgdev.c,$(KINDS_B
 # Модель v2 и перевод спеки v1 (src/model/v1.c, src/kinds/group.c): каналы → правила, списки,
 # клиенты; пул devices → группа — модулями модели, без движка: см. шапку tests/modelmatch.c. С
 # awg.c — как у specmatch: перевод отвечает и за отказ пула у kind=awg.
-$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
+$(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=spec_check_outputs -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Хуки официальных плагинов без сети (tests/pkhooks.c): программа bin/<id> каталога плагинов стендов ядра
 # (tests/plugroot.sh) — check и expand те же, что у настоящих программ протоколов.
@@ -608,10 +523,15 @@ $(BUILD)/pkhooks: tests/pkhooks.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/pkhooks.c $(PKHOOKS_SRC)
 
-# Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
-$(BUILD)/pkmatch: tests/pkmatch.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
+$(BUILD)/tgpickmatch: tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) src/lib/monotime.h tests/unit.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/pkmatch.c $(PKHOOKS_SRC)
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=posix_spawn,--wrap=posix_spawn_file_actions_addopen,--wrap=pthread_create,--wrap=sleep,--wrap=clock_gettime -o $@ tests/tgpickmatch.c src/modules/main_tgws.c $(PKHOOKS_SRC) -lpthread
+
+# Сторона плагина в API ядра (src/plugkit): JSON, {conf}, ключи туннеля, точка входа (tests/pkmatch.c).
+$(BUILD)/pkmatch: tests/pkmatch.c src/proto/vless/vlmain.c $(PKHOOKS_SRC) $(wildcard src/plugkit/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=fputs,--wrap=calloc,--wrap=free \
+		-o $@ $(filter %.c,$^)
 
 # Хост стенда tests/abimatch.sh: настоящий загрузчик .so-плагинов (src/daemon/plugso.c) с циклом, подписчиками
 # и моделью спеки, без демона (шапка tests/abihost.c). Плагины стенда собирает сам стенд из tests/abi/plugin.c.
@@ -625,71 +545,82 @@ $(BUILD)/steerd-static: $(CORE_SRC) $(CORE_HDR) VERSION
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -static -o $@ $(CORE_SRC) 2>/dev/null
 
+# Сторожевые проверки abimatch подменяют clock_gettime и pthread_create через --wrap. zig cc (стенды
+# расширенной части) такого ключа не знает: там abihost собирается без них, abimatch эти стенды не запускают.
+ABIHOST_TEST = $(if $(findstring zig,$(CC)),,-DSTEER_ABI_TEST -Wl,--wrap=clock_gettime,--wrap=pthread_create)
 $(BUILD)/abihost: tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
+	$(CC) $(CFLAGS) $(ABIHOST_TEST) -o $@ tests/abihost.c src/daemon/plugso.c src/daemon/loop.c src/daemon/gaiw.c src/daemon/state.c $(MODEL_KINDS) src/kinds/awg.c -rdynamic
 
 # Плагинная модель ядра (реестр манифестов, совместимость, помощник вида, {conf}) — тем же набором
 # объектов, что у modelmatch; манифесты фальшивых плагинов стенд пишет сам во временный каталог.
-$(BUILD)/pluginmodel: tests/pluginmodel.c tests/unit.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
+$(BUILD)/pluginmodel: tests/pluginmodel.c src/tools/hwid.c src/lib/jsonw.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=realloc -o $@ tests/pluginmodel.c $(MODEL_KINDS) src/kinds/awg.c
+	$(CC) $(CFLAGS) -Wl,--wrap=realloc,--wrap=calloc,--wrap=pipe,--wrap=fork,--wrap=ydoc_free,--wrap=plugin_node_json,--wrap=rename,--wrap=strdup,--wrap=strndup -o $@ tests/pluginmodel.c src/tools/hwid.c src/lib/jsonw.c $(MODEL_KINDS) src/kinds/awg.c
 
 # Обход /proc (src/lib/procscan.c): хвост длинной командной строки.
 $(BUILD)/procscanmatch: tests/procscanmatch.c tests/unit.h src/lib/procscan.c src/lib/procscan.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/procscanmatch.c src/lib/procscan.c
+	$(CC) $(CFLAGS) -Wl,--wrap=read -o $@ tests/procscanmatch.c src/lib/procscan.c
 
 # Читатель наборов sing-box (src/model/srs.c) и раскладка канала с ними (srsplan.c) — модулями
 # модели, без движка: см. шапку tests/srsunit.c.
 $(BUILD)/srsunit: tests/srsunit.c tests/unit.h tests/memcap.h $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/srsunit.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -Wl,--wrap=strdup,--wrap=fopen,--wrap=fstat -o $@ tests/srsunit.c $(MODEL_KINDS)
 
 # Дерево набора правил (src/lib/ir.h): генератор проверяется запросами к дереву, а не текстом —
 # см. шапку tests/irmatch.c. Модули компилятора линкуются с моделью отдельными объектами (само
 # дерево приходит с моделью, MODEL_SRC). Дважды — роутер и телефон (цепочки на output).
+IR_WRAP := -Wl,--wrap=fork,--wrap=waitpid,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=nfd_chain_rules
 COMPILE_SRC := $(filter-out $(MODEL_SRC),$(filter src/compile/%,$(CORE_SRC)))
-$(BUILD)/irmatch: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
-$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
+$(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h tests/memcap.h $(COMPILE_SRC) $(MODEL_KINDS) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
+	$(CC) $(CFLAGS) $(IR_WRAP) -DSTEER_DEFAULT_PLATFORM=android -o $@ tests/irmatch.c $(COMPILE_SRC) $(MODEL_KINDS)
 
 # Проход сторожа — автомат на цикле событий: с ним компонуются цикл (loop.c), ожидания
 # (foprobe.c), рабочий поток имён (gaiw.c) и rtnetlink (rtnl.c). Всё, что из них полезло бы в
 # ядро или в сеть, стенд подменяет швами failover_int.h.
-FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
-                     src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/urltest.c src/lib/nftvmap.c \
+FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/wandev.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
+                     src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/exitview.c src/daemon/urltest.c src/lib/nftvmap.c \
                      src/daemon/folat.c
-$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h \
+$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h src/daemon/folat.h \
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set,--wrap=fospawn_start -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
-# Пауза перезапуска помощника (helpers_exited) — без процессов и ожидания, tests/helpersmatch.c.
-$(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h $(MODEL_KINDS) src/model/spec.h
+# Пауза перезапуска, планы и остановка помощников. С утечками стенда и
+# полученного по трубе плана разбирается отдельный прогон LeakSanitizer.
+.PHONY: helpersmatch-asan
+helpersmatch-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" $(BUILD)/asan/helpersmatch
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/asan/helpersmatch
+
+$(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/helpers.h src/daemon/supervise.c $(MODEL_KINDS) src/model/spec.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/helpersmatch.c src/daemon/helpers.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -DSTEER_HELPERS_FIXTURE -Wl,--wrap=strdup,--wrap=waitpid,--wrap=helpers_launch_free \
+	    -Wl,--wrap=load_spec,--wrap=registry_assign -o $@ tests/helpersmatch.c src/daemon/helpers.c src/daemon/supervise.c $(MODEL_KINDS)
 
 # Выбор записей conntrack по интервалам наборов (src/daemon/conns.c, rr_keep) — conns.c целиком.
-$(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c
+$(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups.h src/model/spec.h src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=ctnl_evict_mark_keep,--wrap=nfd_set_elems,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
-$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h
+$(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/runmatch.c src/lib/run.c -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=poll -o $@ tests/runmatch.c src/lib/run.c -lpthread
 
 # Проба ICMP сторожа (src/daemon/foprobe.c) одним вызовом — для tests/foprobe.sh (потери и задержки
 # эхо-ответов в пространствах имён).
 $(BUILD)/loopfairmatch: tests/loopfairmatch.c src/daemon/loop.c src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/loopfairmatch.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=waitpid,--wrap=epoll_create1 -o $@ tests/loopfairmatch.c src/daemon/loop.c
 
 .PHONY: loopfd-test
 test: loopfd-test
@@ -708,7 +639,7 @@ $(BUILD)/clock64match: tests/clock64match.c src/daemon/loop.c src/daemon/loop.h 
 $(BUILD)/foprobematch: tests/foprobematch.c src/daemon/foprobe.c src/daemon/foprobe.h src/daemon/loop.c \
                        src/daemon/loop.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
+	$(CC) $(CFLAGS) -Wl,--wrap=loop_child,--wrap=waitpid -o $@ tests/foprobematch.c src/daemon/foprobe.c src/daemon/loop.c
 
 # Замер urltest (src/daemon/urltest.c): свой цикл и ответчики на 127.0.0.1 — см. шапку стенда.
 $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urltest.h src/kinds/grpurl.c \
@@ -719,7 +650,7 @@ $(BUILD)/urltestmatch: tests/urltestmatch.c src/daemon/urltest.c src/daemon/urlt
 
 # Hello замера по https:// (src/proto/tls/urltls.c): ALPN только http/1.1 через носитель alpn_http11.
 # Модуль линкуется со стендом (без #include .c): замер заводится публичным urltls_start.
-$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h
+$(BUILD)/urltlsmatch: tests/urltlsmatch.c src/proto/tls/urltls.c src/proto/tls/urltls.h src/proto/tls/reality.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/urltlsmatch.c src/proto/tls/urltls.c -lpthread
 
@@ -728,34 +659,43 @@ $(BUILD)/nftvmap-tool: tests/nftvmap-tool.c src/lib/nftvmap.c src/lib/nftvmap.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/nftvmap-tool.c src/lib/nftvmap.c
 
+# Выбор шлюза по сообщениям ядра, без сокетов и сетевого пространства.
+.PHONY: iface-gateway-test
+iface-gateway-test: $(BUILD)/gatewaymatch
+	$(BUILD)/gatewaymatch
+test: iface-gateway-test
+$(BUILD)/gatewaymatch: tests/gatewaymatch.c src/lib/rtnl.c src/lib/rtnl.h src/lib/rtnl_internal.h src/lib/nlbuf.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/gatewaymatch.c src/lib/rtnl.c
+
 # Дампы ядра по netlink (src/lib/rtnl.c) — инструмент стенда tests/rtnlmatch.sh.
 $(BUILD)/rtnl-tool: tests/rtnl-tool.c src/lib/rtnl.c src/lib/rtnl.h src/lib/nlbuf.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/rtnl-tool.c src/lib/rtnl.c
 
 # Дампы nftables по netlink (src/lib/nftdump.c) — инструмент стенда tests/nftdumpmatch.sh.
-$(BUILD)/nftdump-tool: tests/nftdump-tool.c src/lib/nftdump.c src/lib/nftdump.h src/lib/nltransport.h
+$(BUILD)/nftdump-tool: tests/nftdump-tool.c src/lib/nftdump.c src/lib/nftdump.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/nftdump-tool.c src/lib/nftdump.c
 
 # Конец дампа netlink у читателей ядра steer (nftdump, nftvmap, rtnl, ctnl) — на подставном ядре:
 # sendto и recv подменяются ключами компоновщика, исходники собираются как есть (шапка стенда).
-$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nlbuf.h src/lib/nltransport.h
+$(BUILD)/nldonematch: tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c src/lib/nlbuf.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=sendto,--wrap=recv,--wrap=recvmsg,--wrap=poll,--wrap=__poll_chk -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c
+	$(CC) $(CFLAGS) -Wl,--wrap=sendto,--wrap=sendmsg,--wrap=recv,--wrap=__recv_chk -o $@ tests/nldonematch.c src/lib/nftdump.c src/lib/nftvmap.c src/lib/rtnl.c src/lib/ctnl.c src/lib/nftnl.c
 
 # Зависимость выхода от чужого firewall: fw_check судит о конфигурации по тексту дампа
 # nft, и проверить эвристику можно только примерами. Стенд включает исходник движка и
 # подменяет popen на чтение из памяти — см. tests/fwmatch.c.
 $(BUILD)/fwmatch: tests/fwmatch.c $(CORE_SRC) $(CORE_HDR)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/fwmatch.c \
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_addrs6 -o $@ tests/fwmatch.c \
 		$(filter-out src/daemon/main.c,$(CORE_SRC))
 
 # Управление потоком HTTP/2 проверяется в памяти: h2.c общается с сетью только через
 # struct h2_io, поэтому стенд подменяет его целиком. tls13.h, который h2.c тянет ради одной
 # константы, криптобиблиотеки не требует: её типов в нём нет (src/lib/scrypto.h).
-$(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/proto/tls/h2status.h src/proto/tls/tls13.h
+$(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/h2match.c
 
@@ -763,24 +703,57 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 # транспорт xhttp (trxhttp.c) включается целиком (up_drain статическая), остальные ярусы
 # транспорта и h2.c настоящие и компонуются отдельно, TLS и Reality подменены — связь
 # выгрузки голая, на сокетной паре. Подробности — в шапке стенда.
-XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
+XHUPMATCH_SRC = src/proto/transport/trxmux.c src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
+$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
+    src/proto/vless/subjson.h src/proto/vless/sublink.h src/lib/utf8text.h
+XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
+$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch: src/proto/transport/trxmux.h \
+    src/proto/transport/trxhttp.c tests/trvenc-stub.c $(PLATFORM_SRC) src/platform/platform.h
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
-                    src/proto/tls/h2.h src/proto/tls/h2status.h $(XHUPMATCH_SRC)
+                    src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
-		$(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=calloc -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
+		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
+
+.PHONY: xhttp-wire-test
+test: xhttp-wire-test
+xhttp-wire-test: $(BUILD)/xhupmatch
+	python3 -B tests/xhttp-wire.py $<
+	python3 -B tests/xhttp-mux.py $<
 
 # Конец потока grpc от сервера (issue 39): данные, отданные вместе с концевыми HEADERS и RST_STREAM одной
 # записью, не теряются, а конец виден через transport_has_data. Тот же приём, что у xhupmatch: транспорт
 # и h2.c настоящие и компонуются объектами (а не include .c: храповик tests/buildmatch.sh), связь голая на сокетной
 # паре, TLS и Reality заглушены.
-$(BUILD)/grpcmatch: tests/grpcmatch.c src/proto/transport/trgrpc.c src/proto/transport/transport.h \
-                    src/proto/tls/h2.h src/proto/tls/h2status.h $(XHUPMATCH_SRC)
+$(BUILD)/grpcmatch: tests/grpcmatch.c tests/plain-tls-stub.c src/proto/transport/trgrpc.c src/proto/transport/transport.h \
+                    src/proto/tls/h2.h $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/grpcmatch.c tests/trvenc-stub.c \
+	$(CC) $(CFLAGS) -o $@ tests/grpcmatch.c tests/plain-tls-stub.c tests/trvenc-stub.c \
 		$(XHUPMATCH_SRC) src/proto/transport/trxhttp.c $(PLATFORM_SRC) -lpthread
+
+# Готовый TUN → VLESS → HTTP/2 или TCP. Вариант -tcp требует только петли Linux.
+IDLE_SRC = tests/vless-idle.c tests/plain-tls-stub.c tests/trvenc-stub.c \
+           src/tunnel/stack.c src/tunnel/fakeip.c src/tunnel/tun.c src/tunnel/rtx.c src/proto/vless/vldial.c \
+           src/proto/vless/client.c src/proto/vless/vision.c src/proto/transport/trxhttp.c \
+           $(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC)
+$(BUILD)/vless-idle: $(IDLE_SRC) $(wildcard src/tunnel/*.h src/proto/transport/*.h src/proto/vless/*.h src/lib/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_HSDL_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Wl,--wrap=clock_gettime,--wrap=getsockopt,--wrap=send -o $@ $(IDLE_SRC) -lpthread
+
+.PHONY: vless-idle-test vless-idle-tcp
+test: vless-idle-test
+$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch $(BUILD)/hosttcpmatch \
+$(BUILD)/tunnelmatch $(BUILD)/tunfloodmatch: src/lib/tcpidle.h src/lib/monotime.h
+
+vless-idle-test: $(BUILD)/vless-idle $(BUILD)/dupconnmatch
+	$(BUILD)/vless-idle
+	$(BUILD)/dupconnmatch --idle
+
+vless-idle-tcp: $(BUILD)/vless-idle
+	$< --tcp
 
 # Транспорты ws и httpupgrade (trws.c, trupgrade.c, trpath.c; шаг 5 выпуска 1.10): кадры WebSocket
 # в памяти, запрос Upgrade байт в байт против перехвата Xray, путь против net/url Go, ответ 101 и
@@ -790,7 +763,7 @@ $(BUILD)/grpcmatch: tests/grpcmatch.c src/proto/transport/trgrpc.c src/proto/tra
 # vlessmatch в ext-test.
 WSMATCH_SRC = src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c \
               src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/transport/trdial.c \
-              src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/tls/h2.c \
+              src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/transport/trxmux.c src/proto/tls/h2.c \
               src/proto/tls/roots.c
 # BLAKE3 против Go (lukechampine.com/blake3, как у Xray): src/lib/blake3.h самодостаточен, библиотеки нет.
 $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h
@@ -800,7 +773,7 @@ $(BUILD)/b3match: tests/b3match.c src/lib/blake3.h
 $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transport.h src/proto/transport/trpath.h \
                   src/proto/tls/h2.h $(WSMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WSMATCH_SRC) $(PLATFORM_SRC) -Wl,--wrap=recv -lpthread
 
 # Чтение потока TLS не ждёт и не спрашивает poll (tls13.c, rbuf_fill). Стенд линкует настоящий tls13.c,
 # а не заглушку, как прочие транспортные стенды; криптографию он не зовёт — служебные записи пропускаются без
@@ -808,11 +781,11 @@ $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transp
 # Хранилище корней по пути (I-217): библиотека корней подменена самим стендом, certverify.c — отдельным объектом.
 $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certverify.c src/proto/tls/certverify.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -lpthread
+	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -Wl,--wrap=fread -lpthread
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -o $@ tests/outqmatch.c
+	$(CC) $(CFLAGS) -Isrc/lib -fno-builtin-memcpy -Wl,--wrap=memcpy,--wrap=time,--wrap=clock_gettime -o $@ tests/outqmatch.c
 
 $(BUILD)/tls13readmatch: tests/tls13readmatch.c tests/unit.h src/proto/tls/tls13.c src/proto/tls/tls13.h
 	@mkdir -p $(BUILD)
@@ -886,15 +859,15 @@ $(BUILD)/subfetchmatch: tests/subfetchmatch.c src/proto/vless/subfetch.c src/pro
 # Ожидание данных HTTPS в httpc.c — poll до срока, а не холостая петля (аудит 2.1.0, F2): настоящий http_get
 # по https:// к серверу на петле, чтение TLS — настоящий tls13.c (записи ChangeCipherSpec — без криптографии);
 # рукопожатие, запись и освобождение TLS подменены обёрткой компоновщика, вызовы чтения считаются.
-$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c
+$(BUILD)/httpcspinmatch: tests/httpcspinmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tls13.c src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ tests/httpcspinmatch.c src/proto/tls/httpc.c src/proto/tls/tls13.c \
 	      -Wl,--wrap=tls13_read_ref -Wl,--wrap=tls13_handshake_auth -Wl,--wrap=tls13_write -Wl,--wrap=tls13_free \
 	      -Wl,--unresolved-symbols=ignore-all -lpthread -ldl
 
-$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h
+$(BUILD)/httpmatch: tests/httpmatch.c tests/unit.h src/proto/tls/httpc.c src/proto/tls/httpc.h src/proto/tls/tlswait.h src/lib/monotime.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -lpthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/httpmatch.c src/proto/tls/httpc.c -Wl,--wrap=strdup,--wrap=strndup -lpthread
 
 # Распаковка ustar+gzip (src/lib/untar.c, gz.c) на настоящих архивах tests/tarvec. SHA-256 файлов в
 # распаковщике — sc_hash_* слоя scrypto; здесь (без криптобиблиотеки) стенд подставляет свои
@@ -909,31 +882,31 @@ $(BUILD)/tarmatch: tests/tarmatch.c tests/unit.h src/lib/untar.c src/lib/untar.h
 # авторизации QPACK и разбор ответа, TCPRequest/Response, UDPMessage, Salamander и BLAKE2b на
 # векторах — ни сети, ни QUIC, ни криптобиблиотеки, поэтому входит в обычный make test.
 $(BUILD)/hy2match: tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h \
-                   src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2.h tests/memcap.h
+                   src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2.h tests/memcap.h $(LIBYAML_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=ftell -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c $(LIBYAML_SRC)
 
 # Разбор ссылок и подписки прокси (src/proto/proxy/pxsub.c) — без сети и криптографии, как submatch.
 # sublink.c, sub.c, vless_proto.c и trpath.c — те же общие части, что у разбора vless.
-$(BUILD)/pxsubmatch: tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
+$(BUILD)/pxsubmatch: tests/pxsubmatch.c tests/memcap.h src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
                    src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=ftell -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
 		src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 
 # Дайлеры прокси (src/proto/proxy: trojan, http) через таблицы dialer_ops — транспорт и хеш подменены
 # заглушками в стенде, поэтому без сети и криптобиблиотеки.
-$(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
+$(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
                     src/proto/proxy/proxy.h src/proto/proxy/pxdial.h src/proto/proxy/pxwire.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c
+	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c -pthread
 
 # Установление сокета до узла (trdial.c) по IPv4 и IPv6: литералы, имя только с AAAA, смешанный набор,
 # кэш победителя с семейством, scope id, UDP (issue #7). Резолвер и connect подменены в самом стенде,
 # сети наружу нет; без IPv6 на петле стенд пропускается вслух.
 $(BUILD)/trdialmatch: tests/trdialmatch.c src/proto/transport/trdial.c src/proto/transport/transport.h tests/unit.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c -ldl
+	$(CC) $(CFLAGS) -Isrc/proto/transport -Itests -o $@ tests/trdialmatch.c src/proto/transport/trdial.c -Wl,--wrap=setsockopt -pthread -ldl
 
 # Арифметика провода xsteer: заголовок записи, вывод nonce, окно приёма, пределы
 # соединения. Всё, что она считает, ломается МОЛЧА — пакет отбрасывается стеком той
@@ -942,7 +915,7 @@ $(BUILD)/trdialmatch: tests/trdialmatch.c src/proto/transport/trdial.c src/proto
 # поэтому он входит в обычный make test, как submatch и visionmatch.
 $(BUILD)/xswirematch: tests/xswirematch.c src/proto/xsteer/xswire.c src/proto/xsteer/xswire.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/xswirematch.c
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 # Стенд поддельного соединения: порог мёртвого пути и учёт своей незанятости. Входит в обычный
 # make test по той же причине, что xswirematch: ни сети, ни криптобиблиотеки — время приходит аргументом,
@@ -990,31 +963,31 @@ $(BUILD)/spscmatch-tsan: tests/spscmatch.c src/tunnel/spsc.h tests/unit.h
 # Второй половиной стенд включает пул узлов выхода (src/tunnel/pool.c) с поддельным протоколом под
 # ним: обрыв связи с узлом — RST клиенту, порог молчания на сокете, замена мёртвого узла без
 # перезапуска, раздача by. Молчание узла в сети — tests/run-silence.sh (root).
-TUNNELMATCH_SRC = src/tunnel/fakeip.c src/tunnel/tun.c src/tunnel/rtx.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
+TUNNELMATCH_SRC = src/tunnel/tun.c src/tunnel/fakeip.c src/tunnel/rtx.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
                   src/proto/vless/vldial.c \
                   src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
+.PHONY: rtx-test
+rtx-test: $(BUILD)/rtxmatch $(BUILD)/rtxallocmatch
+	$(BUILD)/rtxmatch
+	$(BUILD)/rtxallocmatch
+
+$(BUILD)/rtxmatch: tests/rtx.c src/tunnel/rtx.c src/tunnel/rtx.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/rtx.c src/tunnel/rtx.c
+
+$(BUILD)/rtxallocmatch: tests/rtxallocmatch.c src/tunnel/rtx.c src/tunnel/rtx.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=malloc,--wrap=free,--wrap=mmap,--wrap=munmap -o $@ tests/rtxallocmatch.c src/tunnel/rtx.c
+
+# Готовый TUN хоста: пакетная пара и эхо-узел, без прав и сети.
+$(BUILD)/hosttcpmatch: tests/hosttcpmatch.c src/tunnel/stack.c src/tunnel/fakeip.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/stack.h src/tunnel/tun.h src/tunnel/dialer.h src/tunnel/rtx.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_HOSTTCP_TEST -o $@ $(filter %.c,$^) -lpthread
+
 $(BUILD)/tunnelmatch: tests/tunnelmatch.c src/tunnel/stack.c src/tunnel/pool.c src/tunnel/pool.h src/tunnel/dialer.h $(TUNNELMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/tunnelmatch.c \
 		$(TUNNELMATCH_SRC) -lpthread -ldl
-
-# Actual shared-reader/SPSC overload gate; default fd mode needs no privileges.
-# Kernel driver mode: isolated root netns + STEER_TEST_READER_NETNS=1 reader --tun.
-$(BUILD)/tunreadermatch: tests/tunreadermatch.c src/tunnel/stack.c src/tunnel/tun.c $(CORE_HDR)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/tunreadermatch.c src/tunnel/tun.c -pthread -Wl,--gc-sections
-
-$(BUILD)/fakeipadmissionmatch: tests/fakeipadmissionmatch.c src/tunnel/fakeip.c src/tunnel/fakeip.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/fakeipadmissionmatch.c src/tunnel/fakeip.c -lpthread
-
-# Source-only _ex lifecycle gate. Requires task-owned netns (root):
-# STEER_FLOW_HOST=./build/tunnel-flow-host sh tests/run-tunnel-halfclose.sh
-TUNNEL_FLOW_SRC = src/tunnel/stack.c src/tunnel/fakeip.c src/tunnel/tun.c src/tunnel/rtx.c src/lib/run.c \
-                  src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
-$(BUILD)/tunnel-flow-host: tests/tunnel-flow-host.c src/tunnel/stack.c src/tunnel/stack.h src/tunnel/dialer.h $(TUNNEL_FLOW_SRC)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/tunnel-flow-host.c $(TUNNEL_FLOW_SRC) -lpthread
 
 # Один клиент LAN не кладёт туннель всем (аудит 2.1.0, T1 и T2): спрей датаграмм на 20 000 адресов, очередь
 # установщиков, срок заявки, бюджет памяти при сотнях медленных читателей. Стенд — tunnelmatch.c с его
@@ -1074,7 +1047,7 @@ $(BUILD)/chellomatch: tests/chellomatch.c tests/chello-frozen.h src/proto/tls/ch
 # отдельный дочерний процесс (см. шапку tests/evmatch.c): fork()/waitpid() из libc, без -lpthread.
 $(BUILD)/evmatch: tests/evmatch.c src/lib/evline.c src/lib/evline.h src/lib/utf8text.h src/lib/jsonw.c src/lib/jsonw.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
+	$(CC) $(CFLAGS) -Wl,--wrap=write -o $@ tests/evmatch.c src/lib/evline.c src/lib/jsonw.c
 
 # Виды ядра под impl: core и плагины выходов спеки для `steer plugin migrate` (src/pluginmgr/pmkind.c):
 # модуль менеджера без менеджера вокруг — только ynode; стенд читает манифесты plugins/<id>/plugin.json.
@@ -1096,15 +1069,509 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 # .gitignore об этом прямо предупреждает, а clean их сносил (I-023). Удаляются
 # только артефакты: то, что здесь же и собирается, плюс упаковка из build.sh.
 clean:
+	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch tgpickmatch)
+	@rm -rf $(BUILD)/hy2-audit
+	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
-	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
+	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
-	       $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
-	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/vlessprobematch $(BUILD)/watchconfirmmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
+	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
+	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
 	       $(BUILD)/devupmatch $(BUILD)/ndk \
 	       $(BUILD)/urltestmatch $(BUILD)/nftvmap-tool $(BUILD)/rtnl-tool $(BUILD)/nftdump-tool \
-	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/socks-loopback $(BUILD)/vless-loopback out
+	       $(BUILD)/*.err $(BUILD)/pkg $(BUILD)/scripts $(BUILD)/dns-prepare-fault $(BUILD)/dns-pending $(BUILD)/table-ack-test $(BUILD)/steerd-registry-test $(BUILD)/steerd-rule-fault $(BUILD)/vlessprobematch $(BUILD)/hy2watchmatch $(BUILD)/watchreadymatch out
+
+$(BUILD)/hy2rasmbudget: tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/hy2rasmbudget.c src/proto/hysteria2/hy2wire.c -pthread -Wl,--wrap=malloc,--wrap=calloc
+
+.PHONY: protocol-test
+protocol-test:
+	python3 tests/tls13abi.py --baseline v2.1.4
+	python3 tests/tls13post.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --sanitize
+	python3 tests/hy2response_build.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --ngtcp2-library "$(NGTCP2_LIBRARY)" --sanitize
+
+.PHONY: vless-probe-stream-test
+test: vless-probe-stream-test
+vless-probe-stream-test: $(BUILD)/vlessprobematch
+	@$(BUILD)/vlessprobematch
+$(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk,--wrap=vless_uuid_parse -o $@ $(filter %.c,$^)
+
+.PHONY: dns-cache-generation-test
+dns-cache-generation-test: all
+	unshare -n sh -c 'ip link set lo up && python3 tests/dns_reused_upstream_cache_test.py --binary $(BUILD)/steer'
+
+.PHONY: registry-test
+test: registry-test
+registry-test: $(BUILD)/steerd-registry-test
+	@python3 tests/registrymatch.py $<
+$(BUILD)/steerd-registry-test: tests/registry-backend.c $(CORE_SRC) $(CORE_HDR) VERSION
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DEFS) -o $@ $(CORE_SRC) $< -Wl,--wrap=socket,--wrap=steer_rt_tables_dir,--wrap=steer_tmp_template
+
+.PHONY: apply-rule-fault-test
+apply-rule-fault-test: $(BUILD)/steerd-rule-fault
+	sh tests/apply-rule-fault.sh
+	RULE_TEST_MODE=blackhole4 sh tests/apply-rule-fault.sh
+$(BUILD)/steerd-rule-fault: $(CORE_SRC) $(CORE_HDR) tests/apply-rule-fault.c VERSION
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=sendto,--wrap=socket -o $@ $(CORE_SRC) tests/apply-rule-fault.c
+
+.PHONY: dns-table-ack-test dns-prepare-fault-test plugin-reopen-test
+dns-table-ack-test: $(BUILD)/table-ack-test $(BUILD)/steerd
+	$(BUILD)/table-ack-test
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/table_ack_integration.py --steerd "$(abspath $(BUILD)/steerd)"'
+$(BUILD)/table-ack-test: tests/table_ack_test.c src/dnsd/table_ack.c src/dnsd/table_ack.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/dnsd -o $@ tests/table_ack_test.c src/dnsd/table_ack.c
+$(BUILD)/dns-prepare-fault/steerd: $(CORE_SRC) $(CORE_HDR) tests/dns_prepare_fault_wrap.c VERSION
+	@mkdir -p $(BUILD)/dns-prepare-fault
+	$(CC) $(CFLAGS) $(DEFS) -Wl,--wrap=tabfmt_feed,--wrap=dch_rules_load,--wrap=strdup -o $@ $(CORE_SRC) tests/dns_prepare_fault_wrap.c
+$(BUILD)/dns-prepare-fault/steer: $(CLIENT_SRC) src/platform/platform.h | $(BUILD)/dns-prepare-fault/steerd
+	@mkdir -p $(BUILD)/dns-prepare-fault
+	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
+dns-prepare-fault-test: $(BUILD)/dns-prepare-fault/steer
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_prepare_fault_test.py --binary "$(abspath $(BUILD)/dns-prepare-fault/steer)"'
+plugin-reopen-test:
+	sh tests/pluginmgr-reopen.sh
+
+.PHONY: switch-ready-test
+switch-ready-test: $(BUILD)/watchreadymatch $(BUILD)/hy2watchmatch
+	@$(BUILD)/watchreadymatch && $(BUILD)/hy2watchmatch
+test: switch-ready-test
+$(BUILD)/watchreadymatch: tests/watchreadymatch.c src/daemon/watchd.c $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^)
+$(BUILD)/hy2watchmatch: tests/hy2watchmatch.c src/proto/hysteria2/hy2main.c $(wildcard src/proto/hysteria2/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_WATCH_FIXTURE -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=exit,--wrap=clock_gettime,--wrap=pthread_cond_timedwait -o $@ $(filter %.c,$^) -lpthread
+
+.PHONY: apply-fallback-test
+apply-fallback-test: all
+	sh tests/apply-fallback.sh
+
+.PHONY: dns-late-upstream-test dns-tcpc-cost-test
+dns-late-upstream-test: all
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_late_upstream_test.py --binary "$(abspath $(BUILD)/steer)"'
+dns-tcpc-cost-test: all
+	sh tests/dns-tcpc-cost.sh "$(abspath $(BUILD)/steerd)"
+
+.PHONY: watch-confirm-test supervisor-events-test
+test: watch-confirm-test
+watch-confirm-test: $(BUILD)/watchconfirmmatch
+	@$(BUILD)/watchconfirmmatch
+$(BUILD)/watchconfirmmatch: tests/watchconfirmmatch.c tests/unit.h $(CORE_SRC) $(CORE_HDR)
+	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_WATCH_FIXTURE -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections,--wrap=loop_timer_set,--wrap=status_answer,--wrap=realloc,--wrap=loop_child,--wrap=loop_fd_add -o $@ $< $(filter-out src/daemon/main.c,$(CORE_SRC)) -pthread -ldl
+supervisor-events-test: all $(BUILD)/pkhooks
+	STEER=$(BUILD)/steer sh tests/supdmatch.sh
+
+.PHONY: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
+test: hy2-initial-ready-test hy2-watch-recovery-test hy2-supervised-reselect-test
+hy2-initial-ready-test:
+	@CC="$(CC)" sh tests/hy2initialreadymatch.sh
+hy2-watch-recovery-test:
+	@CC="$(CC)" sh tests/hy2watchrecovery.sh
+hy2-supervised-reselect-test:
+	@CC="$(CC)" sh tests/supd-hy2-reselect.sh
+
+# PKG — раскладка build/build-libs.sh; HY2_SERVER — независимый сервер hysteria.
+PKG ?= $(BUILD)/libs-host
+.PHONY: hy2-ready-netns-test hy2-recovery-netns-test
+hy2-ready-netns-test:
+	sh tests/hy2-initial-ready-netns.sh "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-initial-ready-netns.sh --worker-ready candidate "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+hy2-recovery-netns-test:
+	sh tests/hy2-initial-ready-netns.sh --recover candidate "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-initial-ready-netns.sh --recover deny "$(PKG)/plugins/hysteria2/bin/hysteria2" "$(HY2_SERVER)" "$(PKG)/plugins/net1/lib" "$(PKG)"
+	sh tests/hy2-supervised-recovery-netns.sh positive "$(PKG)" "$(HY2_SERVER)"
+	sh tests/hy2-supervised-recovery-netns.sh negative "$(PKG)" "$(HY2_SERVER)"
+
+.PHONY: pool-active-consumer-test pool-pick-bench vless-recovery-netns-test vless-active-netns-test vless-bulk-netns-test vless-bulk-netem-test
+test: pool-active-consumer-test
+pool-active-consumer-test: all $(BUILD)/pkhooks
+	python3 -B tests/pool-active-consumer.py "$(abspath $(BUILD)/steer)"
+pool-pick-bench:
+	CC="$(CC)" sh tests/poolpickbench.sh
+vless-recovery-netns-test:
+	python3 -B tests/vless-pool-recovery-netns.py "$(PKG)"
+vless-active-netns-test:
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)"
+vless-bulk-netns-test:
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --get-mode strict --mib 16
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --negative --mib 4
+vless-bulk-netem-test:
+	sh tests/fixture-cpus.sh python3 -B tests/vless-bulk-bench-netns.py "$(PKG)" --xray "$(XRAY)" --netem --mib 16
+
+.PHONY: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test pool-initial-netns-test vless-heap-netns-test pool-scheduler-bench pool-latency-bench pool-refill-bench
+test: pool-watch-scheduler-test pool-watch-fault-test pool-latency-rebalance-test pool-latency-publication-test pool-refill-sort-test
+pool-watch-scheduler-test:
+	@CC="$(CC)" sh tests/poolschedmatch.sh
+pool-watch-fault-test:
+	@CC="$(CC)" sh tests/poolwatchfaultmatch.sh
+pool-latency-rebalance-test:
+	@CC="$(CC)" sh tests/poollatrankmatch.sh
+pool-latency-publication-test:
+	@CC="$(CC)" sh tests/poollatpublishmatch.sh
+pool-refill-sort-test:
+	@CC="$(CC)" sh tests/poolrefillsortmatch.sh
+pool-scheduler-bench:
+	@CC="$(CC)" sh tests/poolschedbench.sh
+pool-latency-bench:
+	@CC="$(CC)" sh tests/poollatrankbench.sh
+pool-refill-bench:
+	@CC="$(CC)" sh tests/poolrefillsortbench.sh
+pool-initial-netns-test:
+	@set -e; for protocol in vless socks; do \
+	    for mode in '' --auto --initial-down '--down-data drop' '--down-data direct --second-retry'; do \
+	        sh tests/fixture-cpus.sh python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" $$mode; \
+	    done; \
+	done
+vless-heap-netns-test:
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1024
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --heap-slots 1056
+	python3 -B tests/vless-active-netns.py "$(PKG)" "$(XRAY)" --latency
+
+.PHONY: pool-race-launch-test pool-spare-rr-test pool-race-netns-test
+test: pool-race-launch-test pool-spare-rr-test
+pool-race-launch-test:
+	@CC="$(CC)" sh tests/poolracelaunch.sh
+	@CC="$(CC)" sh tests/poolstartreason.sh
+pool-spare-rr-test:
+	@CC="$(CC)" sh tests/poolspare.sh
+pool-race-netns-test:
+	@set -e; for protocol in vless socks; do \
+	    for mode in allow deny ordinary limit term; do \
+	        sh tests/fixture-cpus.sh python3 -B tests/pool-initial-watch-netns.py "$(PKG)" "$(XRAY)" "$$protocol" --race-launch "$$mode"; \
+	    done; \
+	done
+
+.PHONY: hy2-audit-test tls-cert-test qcbench-audit-test qcbench-drain-test qcbench-netns-test hy2-interop-netns-test qc-close-test
+test: qcbench-audit-test
+# С теми же локальными архивами, что у hy2-audit-test. Базовый make test не скачивает библиотеки.
+ifneq ($(and $(NGTCP2_LIBRARY),$(WOLFSSL_LIBRARY)),)
+test: qc-close-test
+endif
+qc-close-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
+	@test -n "$(NGTCP2_LIBRARY)" && test -n "$(WOLFSSL_LIBRARY)" || \
+	    { echo "qc-close-test: задайте NGTCP2_LIBRARY и WOLFSSL_LIBRARY"; exit 1; }
+	@mkdir -p "$(BUILD)/ngtcp2-host"
+	$(CC) $(CFLAGS) -UNDEBUG -Itests -DSTEER_QUIC_CLOSE_TEST \
+	    $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o "$(BUILD)/ngtcp2-host/qcclosematch" \
+	    tests/qcclosematch.c src/proto/quic/quic.c src/proto/quic/qcssl.c \
+	    "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
+	"$(BUILD)/ngtcp2-host/qcclosematch"
+hy2-audit-test:
+	CC="$(CC)" SANITIZE=1 sh tests/hy2-audit-build.sh "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" "$(BUILD)/hy2-audit"
+tls-cert-test:
+	CC="$(CC)" python3 -B tests/certprepared.py --wolfssl-library "$(WOLFSSL_LIBRARY)"
+	CC="$(CC)" python3 -B tests/certreality.py --wolfssl-library "$(WOLFSSL_LIBRARY)"
+	CC="$(CC)" python3 -B tests/tls13post.py --wolfssl-library "$(WOLFSSL_LIBRARY)" --sanitize
+qcbench-audit-test:
+	python3 -B tests/qcbench-process-test.py sh tests/qcbench-verdict-test.sh
+qcbench-drain-test: $(BUILD)/qcserver $(BUILD)/qcbench
+	python3 -B tests/qcbench-drain-test.py "$(BUILD)/qcbench" "$(BUILD)/qcserver"
+qcbench-netns-test: $(BUILD)/qcserver $(BUILD)/qcbench
+	PM_STRICT=1 BUILD="$(BUILD)" python3 -B tests/qcbench-process-test.py sh tests/qcbench.sh check
+# Standalone test peers, not compiled into libsteer or net1.
+$(BUILD)/qcserver $(BUILD)/qcbench: $(BUILD)/%: tests/%.c src/proto/quic/quic.c src/proto/quic/qcssl.c src/proto/quic/quic.h $(WOLFSSL_LIBRARY) $(NGTCP2_LIBRARY)
+	$(CC) $(CFLAGS) -Itests -DQC_WITH_SERVER $$(cat "$(WOLFSSL_LIBRARY).cflags" "$(NGTCP2_LIBRARY).cflags") -o $@ $(filter %.c,$^) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -pthread -lm
+hy2-interop-netns-test:
+	STEER_TUN_TCP_HALFCLOSE=1 HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh bulk
+	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh
+	HY2_SERVER="$(HY2_SERVER)" LIBS="$(abspath $(PKG))" sh tests/run-hy2.sh netem
+
+# Измерительные стенды релиза: не входят в test и не пересобирают переданный пакет.
+STEER_BIN ?= $(PKG)/steerd
+XRAY ?= /root/.cache/xray/26.11.9/xray
+HY2 ?= /root/.cache/upstream/hysteria-linux-amd64
+PERF230_ARGS ?=
+# $(value ...) сохраняет $ в командной строке make, экспорт не подставляет regex в shell-код.
+PERF230_ONLY ?=
+.PHONY: perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all
+perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all: export PERF230_ONLY_LITERAL := $(value PERF230_ONLY)
+perf230-direct perf230-p2p perf230-failover perf230-resources perf230-all:
+	@python3 -B tests/perf230/run.py $(@:perf230-%=%) --steer-bin "$(STEER_BIN)" --pkg "$(PKG)" --xray "$(XRAY)" --hy2 "$(HY2)" --only "$${PERF230_ONLY_LITERAL:-.}" $(PERF230_ARGS)
+
+.PHONY: warp-control-test warp-owner-netns-test
+$(BUILD)/warpcontrol: tests/warpcontrol.c src/proto/warp/wbclient.c src/proto/warp/wbclient.h src/proto/warp/wbregpolicy.c src/proto/warp/wbcontrol.c src/proto/warp/wbipc.c src/proto/warp/wbexpand.c src/plugkit/pkjson.c src/lib/jsonw.c src/lib/ownerlease.h src/proto/warp/wbcontrol.h src/proto/warp/wbpolicy.h src/proto/warp/wbtask.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+$(BUILD)/warpstate: tests/warpstate.c src/proto/warp/wbowner.h src/proto/warp/wbpolicy.h src/proto/warp/wbmain.c src/proto/warp/wbconf.c src/proto/warp/wbfix.c src/proto/warp/wbbudget.c src/lib/jsonw.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
+warp-control-test: $(BUILD)/warpcontrol $(BUILD)/warpstate $(BUILD)/warpmatch $(BUILD)/steerd $(BUILD)/pkhooks
+	$(BUILD)/warpmatch
+	python3 tests/warpcontrol.py $(BUILD)/warpcontrol $(BUILD)/warpstate
+	python3 -B tests/warpbroker.py $(BUILD)
+test: warp-control-test
+
+# Explicit, privileged gate; never a prerequisite of ordinary tests.
+warp-owner-netns-test:
+	@set -e; for t in awg masque; do for f in drop direct; do for a in plain offload; do \
+	    sh tests/warp-owner-netns.sh $$t $$f "$(PKG)" $$a; done; done; done
+$(BUILD)/warp-masque-frames: tests/warp-masque-frames.c tests/unit.h src/proto/warp/wbmq.c src/proto/warp/wbmq.h src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DSTEER_WBMQ_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -pthread
+.PHONY: warp-masque-frames-test
+warp-masque-frames-test: $(BUILD)/warp-masque-frames
+	$<
+test: warp-masque-frames-test
+
+.PHONY: warp-masque-peer-test
+warp-masque-peer-test:
+	python3 -B tests/warp-masque-probe.py "$(PKG)"
+
+.PHONY: warp-registration-test
+$(BUILD)/warpregistration: tests/warpregistration.c src/proto/warp/wbregpolicy.c src/plugkit/pkjson.c src/proto/warp/wbreg.c src/proto/warp/wbbudget.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbbudget.h src/proto/warp/wbreg.h src/proto/warp/wbhttps.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=wb_clock_read,--wrap=clock_gettime -o $@ $(filter %.c,$^)
+warp-registration-test: $(BUILD)/warpregistration
+	python3 -B tests/warpregistration.py $<
+	python3 -B tests/warp-registration-paths.py $<
+test: warp-registration-test
+.PHONY: warp-registration-conf-test
+warp-registration-conf-test: $(BUILD)/steerd $(BUILD)/pkhooks $(BUILD)/warpcontrol
+	python3 -B tests/warp-registration-conf.py $(BUILD)
+test: warp-registration-conf-test
+$(BUILD)/warpcandidates: tests/warpcandidates.c src/proto/warp/wbcandidate.c src/proto/warp/wbcandidate.h src/lib/jsonw.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-candidate-test
+warp-candidate-test: $(BUILD)/warpcandidates
+	$<
+test: warp-candidate-test
+
+$(BUILD)/warpscan: tests/warp-scan.c src/proto/warp/wbscan.c src/proto/warp/wbscan.h src/proto/warp/wbpolicy.h src/proto/warp/wbconf.c src/proto/warp/wbconf.h src/proto/warp/wbmask.h src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=clock_gettime,--wrap=nanosleep,--wrap=getrandom -o $@ $(filter %.c,$^)
+$(BUILD)/warp-ping: tests/warp-ping.c src/proto/warp/wbping.c src/proto/warp/wbping.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ftrapv -Wl,--wrap=clock_gettime,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recv,--wrap=__recv_chk -o $@ $(filter %.c,$^)
+.PHONY: warp-scan-test
+warp-scan-test: $(BUILD)/warpscan $(BUILD)/warp-ping
+	$<
+	$(BUILD)/warp-ping
+test: warp-scan-test
+
+.PHONY: warp-scan-owner-test
+warp-scan-owner-test:
+	python3 -B tests/warp-scan-owner.py "$(PKG)"
+$(BUILD)/warpslot: tests/warpslot.c src/proto/warp/wbslot.c src/proto/warp/wbconf.c src/proto/warp/wbslot.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-slot-test
+warp-slot-test: $(BUILD)/warpslot
+	$<
+test: warp-slot-test
+$(BUILD)/warpgate: tests/warpgate.c src/proto/warp/wbipc.c src/lib/ownergate.h src/lib/ownerlease.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-gate-test
+warp-gate-test: $(BUILD)/warpgate
+	$<
+test: warp-gate-test
+$(BUILD)/warp-route: tests/warp-route.c src/proto/warp/wbhttps.c src/proto/warp/wbregnet.c src/proto/warp/wbjson.c src/lib/jsonr.c src/lib/err.c src/proto/warp/wbdns.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=socket,--wrap=close,--wrap=poll,--wrap=__poll_chk,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk,--wrap=fopen -o $@ $(filter %.c,$^)
+.PHONY: warp-route-test
+warp-route-test: $(BUILD)/warp-route
+	$<
+test: warp-route-test
+$(BUILD)/warpfix: tests/warpfix.c src/proto/warp/wbfix.c src/proto/warp/wbfix.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+.PHONY: warp-fix-test
+warp-fix-test: $(BUILD)/warpfix
+	$<
+test: warp-fix-test
+.PHONY: warp-transaction-test
+warp-transaction-test:
+	sh tests/warp-transaction.sh "$(PKG)"
+
+WARP_TXN_SRC := $(addprefix src/proto/warp/,wbslot.c wbconf.c wbscan.c wbfix.c wbbudget.c wbreg.c wbregpolicy.c wbcandidate.c wbreport.c)
+WARP_TXN_WRAP := pk_status_write clock_gettime wb_gate wb_gate_info wb_ping_dev awg_scan_stat awg_scan_down wb_trace_dev wb_trace_live if_nametoindex wb_provision_until wb_clock_read wb_mq_reconfigure wb_mq_stats plat wb_https
+$(BUILD)/warp-recovery: tests/warp-transaction.c src/plugkit/plugkit.c src/proto/warp/wbmain.c src/proto/warp/wbipc.c $(WARP_TXN_SRC) src/proto/warp/wbpolicy.h src/proto/warp/wbowner.h src/proto/warp/wbfix.h src/proto/warp/wbreg.h src/proto/warp/wbtask.h src/plugkit/pkjson.c src/lib/jsonw.c src/lib/evline.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DWB_TEST_OFFLINE -ffunction-sections -fdata-sections -Wl,--gc-sections $(foreach sym,$(WARP_TXN_WRAP),-Wl,--wrap=$(sym)) \
+		-o $@ $(filter-out src/proto/warp/wbmain.c,$(filter %.c,$^)) -pthread
+.PHONY: warp-recovery-test
+warp-recovery-test: $(BUILD)/warp-recovery $(BUILD)/warpcontrol
+	@t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; cd "$$t" && "$(abspath $<)"
+	python3 -B tests/warp-owner-priority.py $(BUILD)/warp-recovery $(BUILD)/warpcontrol
+test: warp-recovery-test
+
+.PHONY: tags-test
+tags-test: all
+	STEER=$(BUILD)/steer python3 tests/tagmatch.py
+test: tags-test
+
+$(BUILD)/exittracematch: tests/exittracematch.c src/lib/exittrace.h
+	$(CC) $(CFLAGS) -Isrc/lib $< -o $@
+.PHONY: exit-trace-test
+exit-trace-test: $(BUILD)/exittracematch
+	$(BUILD)/exittracematch
+test: exit-trace-test
+$(BUILD)/exitwatchmatch: tests/exitwatchmatch.c src/daemon/exitwatch.c src/daemon/exitwatch.h src/lib/exittrace.h
+	$(CC) $(CFLAGS) $(filter %.c,$^) -pthread -Wl,--wrap=clock_gettime -o $@
+.PHONY: exit-watch-test
+exit-watch-test: $(BUILD)/exitwatchmatch
+	$(BUILD)/exitwatchmatch
+test: exit-watch-test
+
+.PHONY: country-instances-test
+country-instances-test: all $(BUILD)/pkhooks
+	python3 -B tests/country-instances.py
+test: country-instances-test
+
+.PHONY: dnsd-recovery-test
+test: dnsd-recovery-test
+dnsd-recovery-test: $(BUILD)/dnsd-recovery
+	@set -e; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; cp $< "$$d/steerd"; "$$d/steerd" "$$d"
+$(BUILD)/dnsd-recovery: tests/dnsd-recovery.c $(CORE_SRC) $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -o $@ tests/dnsd-recovery.c $(filter-out src/daemon/main.c,$(CORE_SRC)) \
+	    -Wl,--wrap=loop_child,--wrap=open_memstream,--wrap=fcntl -ffunction-sections -fdata-sections -Wl,--gc-sections
+
+# Пачка вопросов не теряется в очереди сокета резолвера, а вопрос к молчащему серверу кончается
+# SERVFAIL с записью в журнале (2.4.10). Своё сетевое пространство: unshare -n.
+.PHONY: dns-burst-servfail-test
+test: dns-burst-servfail-test
+dns-burst-servfail-test: all
+	@if unshare -n true 2>/dev/null; then \
+	    unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'; \
+	else echo "dns-burst-servfail-test: нет прав на unshare -n — стенд пропущен"; fi
+
+test: hy2-conn-test
+.PHONY: hy2-conn-test
+hy2-conn-test: $(BUILD)/hy2connmatch
+	@$(BUILD)/hy2connmatch
+$(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2conn.c \
+                       src/proto/hysteria2/hy2wire.c $(wildcard src/proto/hysteria2/*.h) src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
+	    -DSTEER_HY2_CONN_TEST tests/hy2connmatch.c src/proto/hysteria2/hy2conn.c \
+	    src/proto/hysteria2/hy2wire.c -pthread
+
+# Обе реализации сервера на loopback, без TUN и загрузки зависимостей.
+.PHONY: hy2-interop-local-test
+hy2-interop-local-test: $(NGTCP2_LIBRARY) $(WOLFSSL_LIBRARY)
+	@test -x "$(HY2_SERVER)" && test -x "$(SING_BOX)" && test -r "$(NGTCP2_LIBRARY).cflags" && test -r "$(WOLFSSL_LIBRARY).cflags"
+	@mkdir -p "$(BUILD)/hy2-audit"
+	$(CC) $(CFLAGS) $$(cat "$(NGTCP2_LIBRARY).cflags" "$(WOLFSSL_LIBRARY).cflags") \
+	    -ffunction-sections -fdata-sections -Wl,--gc-sections -o "$(BUILD)/hy2-audit/hy2local" \
+	    tests/hy2local.c $(filter-out %/hy2main.c,$(HY2_MOD_SRC)) src/proto/quic/quic.c src/proto/quic/qcssl.c \
+	    src/lib/scrypto.c $(LIBYAML_SRC) "$(NGTCP2_LIBRARY)" "$(WOLFSSL_LIBRARY)" -lpthread -lm
+	python3 -B tests/hy2local.py "$(BUILD)/hy2-audit/hy2local" "$(HY2_SERVER)" "$(SING_BOX)"
+
+.PHONY: dns-pending-test
+test: dns-pending-test
+dns-pending-test: $(BUILD)/dns-pending
+	python3 -B tests/dns_pending.py "$(abspath $(BUILD)/dns-pending)"
+$(BUILD)/dns-pending: tests/dns_pending.c $(DNSD_SRC) $(wildcard src/dnsd/*.h) src/lib/jsonw.c $(MODEL_KINDS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Wl,--wrap=getrandom,--wrap=send,--wrap=sendmsg,--wrap=epoll_ctl,--wrap=dup_ask,--wrap=connect,--wrap=accept,--wrap=getsockopt,--wrap=setsockopt,--wrap=clock_gettime,--wrap=epoll_wait -o $@ $< $(DNSD_SRC) src/lib/jsonw.c $(MODEL_KINDS) -lpthread
+
+.PHONY: dns-tools-test
+test: dns-tools-test
+dns-tools-test: $(BUILD)/dnsload $(BUILD)/legacy49-dnstool
+	python3 -B tests/dns_tools.py $^
+$(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+
+# Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
+# Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.
+.PHONY: xsteer2-build xsteer2-memory xsteer2-interop xsteer2-android xsteer2-perf xsteer2-perf-memory
+xsteer2-perf-memory: xsteer2-build
+	@BUILD="$(BUILD)" sh tests/xsdatabench.sh
+	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory perf
+
+xsteer2-perf: xsteer2-build
+	@BUILD="$(BUILD)" sh tests/xsdatabench.sh
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh perf
+
+xsteer2-android:
+	@BUILD="$(BUILD)" sh tests/xsandroid.sh
+
+xsteer2-build:
+	@BUILD="$(BUILD)" CC="$(CC)" sh tests/xsbuild.sh
+
+xsteer2-memory: xsteer2-build $(BUILD)/xsconfmatch $(BUILD)/xsconnmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xswirematch
+	@set -e; for t in xsconfmatch xsconnmatch xslinkmatch xsroutematch xswirematch; do "$(BUILD)/$$t"; done
+	@$(CC) $(CFLAGS) tests/xsstreammatch.c tests/xsmemory-io.c -Wl,--wrap=send -o "$(BUILD)/xsstream-memory"
+	@"$(BUILD)/xsstream-memory"
+	@BUILD="$(BUILD)" sh tests/xsnode.sh build
+	@BUILD="$(BUILD)" sh tests/xsplateau.sh build
+	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh memory
+	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory
+	@BUILD="$(BUILD)" sh tests/xsdatabench.sh
+	@BUILD="$(BUILD)" sh tests/xsfdmatch.sh
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh build
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh perf-build
+
+xsteer2-interop: xsteer2-memory
+	@BUILD="$(BUILD)" sh tests/xsfdlive.sh
+	@BUILD="$(BUILD)" sh tests/xsprovider-suite.sh
+	@BUILD="$(BUILD)" sh tests/xsnode.sh
+	@BUILD="$(BUILD)" sh tests/xsplateau.sh
+
+# Эталон amneziawg-go в соседнем дереве или AMNEZIAWG_GO. Сокеты нужны
+# только второй цели. Можно передать готовый WOLFSSL_LIBRARY с .cflags.
+.PHONY: awg-userspace-memory awg-userspace-interop awg-wolf
+awg-wolf:
+	@if [ -z "$(WOLFSSL_LIBRARY)" ]; then \
+	    src="$${STEER_WOLFSSL:-$(BUILD)/wolfssl-host/src}"; \
+	    test -f "$$src/wolfssl/wolfcrypt/settings.h" || sh build/wolfssl/fetch.sh "$$src"; \
+	    sh build/wolfssl/build.sh "$$src" "$(BUILD)/wolfssl-host/awg.a" noasm; \
+	fi
+.PHONY: amnezia-import-test
+amnezia-import-test: all
+	@python3 tests/amnezia-import.py $(BUILD)/steer
+test: amnezia-import-test
+awg-userspace-memory: awg-wolf amnezia-import-test
+	@BUILD="$(BUILD)" AWG_SRCS="$(AWG_WIRE_SRC)" STEER_INC="$(addprefix -I,$(INC_DIRS))" sh tests/awg-cross.sh
+awg-userspace-interop: awg-userspace-memory
+	@$(BUILD)/awg-cross/cross udp
+
+# Дополнительные проверки ветки 3.0
+.PHONY: named-hy2-rx-ring-test spare-clock-test dns-reused-upstream-cache-test
+test: capabilities-test named-hy2-rx-ring-test $(BUILD)/fakeipadmissionmatch $(BUILD)/tunreadermatch
+named-hy2-rx-ring-test:
+	@CC="$(CC)" sh experimental/provider/named_hy2_rx_window_test.sh
+spare-clock-test: $(BUILD)/tunnelmatch
+	@$(BUILD)/tunnelmatch --spare-clock
+dns-reused-upstream-cache-test: $(BUILD)/steer
+	unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_reused_upstream_cache_test.py --binary "$(abspath $(BUILD)/steer)"'
+
+# Standalone inventory foundation: no net1 linkage or runtime platform selection.
+.PHONY: capabilities-test
+capabilities-test: $(BUILD)/capabilitiesmatch
+	@$(BUILD)/capabilitiesmatch
+$(BUILD)/capabilitiesmatch: tests/capabilitiesmatch.c src/platform/capabilities.c src/platform/capabilities.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/platform -o $@ tests/capabilitiesmatch.c src/platform/capabilities.c
+
+# Actual shared-reader/SPSC overload gate; default fd mode needs no privileges.
+# Kernel driver mode: isolated root netns + STEER_TEST_READER_NETNS=1 reader --tun.
+$(BUILD)/tunreadermatch: tests/tunreadermatch.c src/tunnel/stack.c src/tunnel/tun.c $(CORE_HDR)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ tests/tunreadermatch.c src/tunnel/tun.c -pthread -Wl,--gc-sections
+
+$(BUILD)/fakeipadmissionmatch: tests/fakeipadmissionmatch.c src/tunnel/fakeip.c src/tunnel/fakeip.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/fakeipadmissionmatch.c src/tunnel/fakeip.c -lpthread
+
+# Source-only _ex lifecycle gate. Requires task-owned netns (root):
+# STEER_FLOW_HOST=./build/tunnel-flow-host sh tests/run-tunnel-halfclose.sh
+TUNNEL_FLOW_SRC = src/tunnel/stack.c src/tunnel/fakeip.c src/tunnel/tun.c src/tunnel/rtx.c src/lib/run.c \
+                  src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
+$(BUILD)/tunnel-flow-host: tests/tunnel-flow-host.c src/tunnel/stack.c src/tunnel/stack.h src/tunnel/dialer.h $(TUNNEL_FLOW_SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/tunnel-flow-host.c $(TUNNEL_FLOW_SRC) -lpthread
 
 # Explicit disposable Linux lab targets; absent from production/all/test lists.
 LAB_LOOPBACK_SRC := experimental/provider/loopback_host.c experimental/provider/stream.c \

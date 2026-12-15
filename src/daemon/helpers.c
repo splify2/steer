@@ -18,6 +18,7 @@
 #include <poll.h>
 
 #include "spec.h"
+#include "device_name.h"
 #include "platform.h"
 #include "helpers.h"
 #include "../lib/monotime.h"
@@ -62,6 +63,15 @@ static unsigned long long helper_sig(const struct spec *sp, const struct output 
     return h;
 }
 
+/* Recheck the live launch against the applied config, without writing {conf}. */
+int helper_matches(const struct spec *sp, const struct output *o, const struct helper *h) {
+    struct kind_helper hp = {.sig = KIND_SIG_INIT};
+    const struct kind_ops *k = kind_of(o);
+    int ok = k->helper && !k->helper(sp, o, &hp) && h->sig == helper_sig(sp, o, &hp);
+    kind_helper_free(&hp);
+    return ok;
+}
+
 size_t helpers_max(const struct spec *sp) {
     return sp->out_n + plugin_svc_n() + 1;
 }
@@ -83,6 +93,12 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
             const struct kind_ops *kd = kind_of(o);
             struct kind_helper hp = { .sig = KIND_SIG_INIT };
             if (!kd->helper) continue;
+            /* Постоянный отказ: помощник не попадёт в цикл перезапусков. У группы
+             * device — выбор маршрута, а не имя устройства её помощника. */
+            if (out_has_device(o) && !out_group(o) && device_name_reserved(o->device)) {
+                fprintf(stderr, "steer[warn] supervise: " DEVICE_RESERVED_MSG "\n", o->name, o->device);
+                continue;
+            }
             if (kd->helper(sp, o, &hp) != 0) { kind_helper_free(&hp); continue; }
             /* Помощник плагина читает {conf} (steer-api.md, 1.4): файл кладётся здесь, до запуска, при
              * каждом сборе помощников — его содержимое входит и в подпись перезапуска (plugin.c). */
@@ -93,10 +109,11 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
             if (k >= max) { kind_helper_free(&hp); continue; }
             struct helper *h = &out[k];
             memset(h, 0, sizeof(*h));
-            if (!hp.cmd || helper_launch_set(h, &hp) != 0) {
-                helper_launch_free(h);
+            if (!hp.cmd) { kind_helper_free(&hp); continue; }
+            if (helper_launch_set(h, &hp) != 0) {
                 kind_helper_free(&hp);
-                continue;
+                helpers_launch_free(out, k);
+                return SIZE_MAX;
             }
             k++;
             snprintf(h->name, sizeof(h->name), "%s", o->name);
@@ -117,10 +134,11 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
         if (k >= max) { kind_helper_free(&hp); continue; }
         struct helper *h = &out[k];
         memset(h, 0, sizeof(*h));
-        if (!hp.cmd || helper_launch_set(h, &hp) != 0) {
-            helper_launch_free(h);
+        if (!hp.cmd) { kind_helper_free(&hp); continue; }
+        if (helper_launch_set(h, &hp) != 0) {
             kind_helper_free(&hp);
-            continue;
+            helpers_launch_free(out, k);
+            return SIZE_MAX;
         }
         k++;
         snprintf(h->name, sizeof(h->name), "%.31s", sv->name);
@@ -236,7 +254,11 @@ int helper_write(FILE *w, const struct helper *h) {
 }
 
 int helper_read(FILE *r, struct helper *h) {
-    if (fread(h, sizeof(*h), 1, r) != 1) return -1;
+    if (fread(h, sizeof(*h), 1, r) != 1) {
+        /* Даже часть заголовка может содержать указатели процесса-писателя. */
+        memset(h, 0, sizeof(*h));
+        return -1;
+    }
     size_t an = h->arg_n, en = h->env_n;
     h->cmd = h->prog = NULL;
     h->arg = h->env = NULL;
@@ -264,13 +286,6 @@ static int same_helper(const struct helper *a, const struct helper *b) {
            !strcmp(a->name, b->name);
 }
 
-/* Параметры запуска — из нового состава: у помощника-программы они в аргументах (очередь,
- * файл ключей zapret), и перезапуск ради новой подписи обязан взять новые. */
-static void take_params(struct helper *h, const struct helper *f) {
-    /* Нет памяти — параметры остаются прежними: следующая сверка возьмёт новые. */
-    launch_copy(h, f->cmd, f->prog, f->arg, f->arg_n, f->env, f->env_n);
-}
-
 int helpers_reserve(struct helper_set *s, size_t n) {
     if (n <= s->cap) return 0;
     size_t nc = s->cap ? s->cap : 8;
@@ -293,39 +308,36 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
             if (same_helper(&h[i], &fresh[k])) keep = 1;
         if (!keep && !h[i].gone) {
             h[i].gone = 1;
+            h[i].hy2_reselect = 0;
             h[i].reselect_until_ms = -1;  /* even if re-added before this PID exits */
             if (h[i].pid) kill(h[i].pid, SIGTERM);
         }
     }
-    /* Оставленные выходы с новыми параметрами: запомнить подпись и перезапустить живого
-     * помощника. Не запущенный (ждёт паузы после падения) поднимется уже с новыми — его
-     * достаточно запомнить. */
-    for (size_t i = 0; i < s->n; i++) {
-        if (h[i].gone) continue;
-        for (size_t k = 0; k < fn; k++) {
-            if (!same_helper(&h[i], &fresh[k])) continue;
-            take_params(&h[i], &fresh[k]);
-            if (h[i].sig == fresh[k].sig) continue;
-            h[i].sig = fresh[k].sig;
-            h[i].revive = 0;      /* причина перезапуска теперь — параметры */
-            if (h[i].pid && !h[i].restart) {
-                h[i].restart = 1;
-                kill(h[i].pid, SIGTERM);
-            }
-        }
-    }
     for (size_t k = 0; k < fn; k++) {
-        int have = 0;
-        for (size_t i = 0; i < s->n; i++) {
-            if (!same_helper(&h[i], &fresh[k])) continue;
-            /* Выход вернули в спеку, пока его прежний помощник ещё гаснет: не второй экземпляр
-             * рядом, а тот же слот — перезапустится, когда прежний выйдет. */
-            h[i].gone = 0;
-            h[i].sig = fresh[k].sig;
-            take_params(&h[i], &fresh[k]);
-            have = 1;
+        const struct helper *f = &fresh[k];
+        size_t i = 0;
+        while (i < s->n && !same_helper(&h[i], f)) i++;
+        if (i == s->n) {
+            if (helper_clone(&h[i], f) == 0) s->n++;
+            continue;
         }
-        if (!have && helper_clone(&h[s->n], &fresh[k]) == 0) s->n++;
+        /* При отказе памяти не менять подпись и не гасить процесс: следующая сверка
+         * должна снова увидеть разницу. Параметры копируем один раз. */
+        if (launch_copy(&h[i], f->cmd, f->prog, f->arg, f->arg_n, f->env, f->env_n)) continue;
+        int changed = h[i].sig != f->sig || strcmp(h[i].plugin, f->plugin);
+        h[i].sig = f->sig;
+        h[i].paths = f->paths;
+        snprintf(h[i].plugin, sizeof(h[i].plugin), "%s", f->plugin);
+        /* Если выход уже вернули, старый процесс и так гаснет. */
+        int gone = h[i].gone;
+        h[i].gone = 0;
+        if (!changed || gone) continue;
+        h[i].hy2_reselect = 0;
+        h[i].revive = 0;
+        if (h[i].pid && !h[i].restart) {
+            h[i].restart = 1;
+            kill(h[i].pid, SIGTERM);
+        }
     }
     /* Спеку исправили — упавшему незачем досиживать растущую паузу до пяти минут. */
     for (size_t i = 0; i < s->n; i++)
@@ -363,9 +375,9 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         /* First generation or one which itself lived a full stable interval.
          * A succession of short-lived replacements cannot bypass crash backoff,
          * even with valid hints every time. Never transfer readiness to the child. */
-        if (reselect_until > 0 && now <= reselect_until && !h->gone && !h->rejected &&
-            WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
-            (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
+        h->hy2_reselect = reselect_until > 0 && now <= reselect_until && !h->gone && !h->rejected &&
+                          WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (h->hy2_reselect && (!h->st.restarts || lived >= HELPERS_STABLE_MS)) {
             h->next_ms = 0;
             fprintf(stderr, "steer[info] supervise: %s — подтверждён запасной узел, запускаю перевыбор\n",
                     hname(h, nb, sizeof(nb)));
@@ -373,7 +385,10 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         }
         if (h->delay_ms > cap) h->delay_ms = cap;
         h->next_ms = now + h->delay_ms;
-        if (!h->gone)
+        if (!h->gone && st == -1)
+            fprintf(stderr, "steer[warn] supervise: %s: соединение с подхваченным процессом закрыто — перезапуск через %ld с\n",
+                    hname(h, nb, sizeof(nb)), h->delay_ms / 1000);
+        else if (!h->gone)
             fprintf(stderr, "steer[warn] supervise: %s вышел (%s %d) — перезапуск "
                             "через %ld с\n", hname(h, nb, sizeof(nb)),
                     WIFEXITED(st) ? "код" : "сигнал",
@@ -413,6 +428,7 @@ long helpers_due(struct helper_set *s, helper_start_fn start, void *arg) {
 
 void helper_started(struct helper *h, pid_t pid) {
     h->reselect_until_ms = 0;
+    h->hy2_reselect = 0;
     h->pid = pid;
     h->started_ms = helpers_now_ms();
     char nb[48];
@@ -465,6 +481,7 @@ const char **helper_argv(const struct helper *h, const char *exe, const char *se
 
 void helper_putenv(const struct helper *h) {
     for (size_t i = 0; i < h->env_n; i++) putenv(h->env[i]);
+    if (h->hy2_reselect) putenv("STEER_HY2_RESELECT=1");
 }
 
 const char *helper_argv0(const char *exe, char *buf, size_t n) {

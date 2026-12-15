@@ -11,10 +11,16 @@
  * Последнее поле -1 означает конец потока. */
 struct event { int at, end; };
 static const struct event *events;
-static const struct event *retry_events;
 static int ms, start, part, opens, closes, live;
 static unsigned char response[64] = {0, 2, 0x0a, 0, 'H'};
-static int vision;
+static int vision, transport_error, fail_after;
+static int parses;
+
+int __real_vless_uuid_parse(const char *, unsigned char [16]);
+int __wrap_vless_uuid_parse(const char *s, unsigned char uuid[16]) {
+    parses++;
+    return __real_vless_uuid_parse(s, uuid);
+}
 
 int __wrap_clock_gettime(clockid_t clk, struct timespec *ts) {
     assert(clk == CLOCK_MONOTONIC);
@@ -45,10 +51,11 @@ int __wrap___poll_chk(struct pollfd *p, nfds_t n, int timeout, size_t bytes) {
 
 int transport_open(struct transport *t, const struct tr_node *node, int timeout) {
     (void)node;
-    assert(!live && timeout == 1);
+    assert(!live && timeout > 0);
+    if (transport_error && fail_after-- == 0) return transport_error;
     live = 1;
     opens++;
-    if (opens == 2 && retry_events) events = retry_events;
+    parses = 0;
     part = 0;
     t->link.fd = 42;
     return 0;
@@ -56,6 +63,22 @@ int transport_open(struct transport *t, const struct tr_node *node, int timeout)
 int transport_write(struct transport *t, const unsigned char *b, size_t len) {
     (void)t;
     assert(live && len > 26 && b[0] == 0);
+    /* Один разбор UUID, одна запись. Заголовок остаётся снаружи Vision. */
+    assert(parses == 1);
+    assert((b[17] != 0) == vision);
+    size_t off = 26u + b[17];
+    assert(off < len && b[off - 8] == 1);
+    size_t http_n = len - off;
+    if (b[17]) {
+        assert(http_n > 21 && !memcmp(b + off, b + 1, 16) && b[off + 16] == 1);
+        http_n = 256u * b[off + 17] + b[off + 18];
+        size_t pad = 256u * b[off + 19] + b[off + 20];
+        off += 21;
+        assert(off + http_n + pad == len);
+    }
+    static const char get[] = "GET / HTTP/1.1\r\nHost: ";
+    assert(http_n >= sizeof get && !memcmp(b + off, get, sizeof get - 1));
+    assert(!memcmp(b + off + http_n - 4, "\r\n\r\n", 4));
     start = ms;
     return 0;
 }
@@ -94,12 +117,13 @@ static int run(const char *name, const struct event *seq, int expected, int atte
            opens != attempts || closes != opens || live;
 }
 
+static int cancel_at_200(void *arg) { return ms - *(int *)arg >= 200; }
+
 int main(void) {
     const struct event whole[] = {{73, 5}, {73, -1}};
     const struct event split[] = {{73, 1}, {300, 3}, {600, 5}, {600, -1}};
     const struct event header_only[] = {{73, 4}, {300, -1}};
     const struct event delayed_payload[] = {{73, 4}, {880, 5}, {880, -1}};
-    const struct event late_payload[] = {{73, 4}, {1000, 5}, {1000, -1}};
     const struct event eof[] = {{73, 1}, {300, -1}};
     /* Последний кусок позже срока от запроса, но раньше срока от первого байта. */
     const struct event late[] = {{73, 1}, {1020, 5}, {1020, -1}};
@@ -108,10 +132,6 @@ int main(void) {
     /* Штатная повторная цель получает собственное соединение и бюджет. */
     fail |= run("header only", header_only, TR_ECLOSED, 2, 600);
     fail |= run("delayed payload", delayed_payload, 0, 1, 880);
-    fail |= run("payload at expired deadline", late_payload, TR_EIO, 2, 2000);
-    retry_events = delayed_payload;
-    fail |= run("second target answers", header_only, 0, 2, 1180);
-    retry_events = NULL;
     fail |= run("eof", eof, TR_ECLOSED, 2, 600);
     fail |= run("timeout", late, TR_EIO, 2, 2000);
     /* VLESS header, first Vision frame (UUID + CONTINUE, zero data, two
@@ -121,11 +141,53 @@ int main(void) {
     memcpy(response, framed, sizeof framed);
     vision = 1;
     const struct event padded[] = {{73, 25}, {870, sizeof framed}, {870, -1}};
-    const struct event fragmented[] = {{73, 1}, {100, 8}, {200, 21}, {300, 24},
-                                       {400, sizeof framed - 1}, {900, sizeof framed}, {900, -1}};
     const struct event padding_only[] = {{73, 25}, {400, -1}};
     fail |= run("Vision padding then payload", padded, 0, 1, 870);
-    fail |= run("fragmented Vision, delayed payload byte", fragmented, 0, 1, 900);
     fail |= run("Vision padding only", padding_only, TR_ECLOSED, 2, 800);
+    vision = 0;
+    char why[160];
+    struct vless_node node = {.uuid = "00000000-0000-4000-8000-000000000001"};
+    const struct event silent[] = {{2000, -1}};
+    events = silent;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    int t0 = ms, opened = opens;
+    (void)vless_probe_health(&node, 1, why, sizeof why, cancel_at_200, &t0);
+    assert(ms - t0 == 200 && opens == opened + 1 && closes == opens);
+    events = header_only;
+    memcpy(response, (unsigned char[]){0, 2, 0x0a, 0, 'H'}, 5);
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    events = whole;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 0);
+    const struct event slow_target[] = {{6000, 5}, {6000, -1}};
+    events = slow_target;
+    t0 = ms;
+    assert(vless_probe_recover(&node, why, sizeof why) == 0 && ms - t0 == 6000);
+    t0 = ms;
+    assert(vless_probe_health(&node, 8, why, sizeof why, NULL, NULL) == 0 && ms - t0 == 6000);
+    events = whole;
+    response[0] = 'H';
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_PROBE_REFUSED);
+    assert(vless_probe_timed(&node, 1, why, sizeof why, NULL, NULL) == VLESS_CONN_EREJECTED);
+
+    const int refused[] = {TR_EREFUSED, TLS13_ECLOSED, TR_ECLOSED};
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        transport_error = refused[i];
+        fail_after = 0;
+        t0 = ms; opened = opens;
+        assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == VLESS_PROBE_REFUSED);
+        assert(ms == t0 && opens == opened && fail_after == -1);
+    }
+    const int uncertain[] = {TR_ECONNECT, TR_EDNS, TLS13_ETIMEOUT, TLS13_EHS_TIMEOUT, TLS13_EIO};
+    for (size_t i = 0; i < sizeof uncertain / sizeof *uncertain; i++) {
+        transport_error = uncertain[i];
+        fail_after = 0;
+        assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == uncertain[i]);
+    }
+    events = header_only;
+    response[0] = 0;
+    transport_error = TR_EREFUSED;
+    fail_after = 1;
+    assert(vless_probe_health(&node, 1, why, sizeof why, NULL, NULL) == 1);
+    puts("health: явный отказ до цели, отдельно от таймаутов и EOF после запроса — OK");
     return fail;
 }

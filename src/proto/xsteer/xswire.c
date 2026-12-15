@@ -29,7 +29,7 @@ int xs_rec_parse(const uint8_t *seg, size_t n, const uint8_t **body, size_t *bod
      * заявившая меньше, чем лежит в сегменте, означала бы поток: там, где потока нет, это
      * либо чужой пакет, либо попытка спрятать за концом записи что-то ещё. */
     if (len != n - XS_REC_HDR) return -1;
-    if (len < XS_TAG) return -1;
+    if (len < XS_TAG || len > XS_MAX_RECORD) return -1;
     *body = seg + XS_REC_HDR;
     *body_n = len;
     return 0;
@@ -150,9 +150,12 @@ const char *xs_held_str(unsigned long long held, char *buf, size_t cap) {
  * Зачем это всё нужно и чем оплачено — в xswire.h. */
 
 size_t xs_batch_build(uint8_t *dst, size_t cap, const struct xs_frame *fr, size_t n) {
-    if (n < 2) return 0;                       /* одиночный кадр едет без контейнера */
+    if (n < 2 || n > XS_BATCH_FRAMES_MAX) return 0;                       /* одиночный кадр едет без контейнера */
     size_t need = XS_BATCH_HDR;
-    for (size_t i = 0; i < n; i++) need += 2 + fr[i].n;
+    for (size_t i = 0; i < n; i++) {
+        if (!fr[i].n || fr[i].n > XS_MAX_PLAIN) return 0;
+        need += 2 + fr[i].n;
+    }
     /* Предел ОТКРЫТОГО текста, а не ёмкости буфера: буфер держит XS_MAX_RECORD+XS_TAG и
      * пропустил бы пачку, которую приёмник отвергнет по длине тела. */
     if (need > cap || need > XS_MAX_PLAIN) return 0;
@@ -169,7 +172,7 @@ size_t xs_batch_build(uint8_t *dst, size_t cap, const struct xs_frame *fr, size_
 
 int xs_batch_iter(const uint8_t *pt, size_t n,
                   void (*fn)(void *ctx, const uint8_t *frame, size_t flen), void *ctx) {
-    if (n < XS_BATCH_HDR || pt[0] != XS_CTL_BATCH) return -1;
+    if (n <= XS_BATCH_HDR || n > XS_MAX_PLAIN || pt[0] != XS_CTL_BATCH) return -1;
     /* ПЕРВЫЙ проход — только проверка: пройти цепочку длин до конца и не вызвать ничего. Иначе
      * «отвергается целиком» из заголовка не выполняется: кадры до места порчи уже доставлены к
      * моменту, когда возвращается -1, а отменить доставленное вызывающему нечем — все четыре
@@ -222,6 +225,26 @@ int xs_reasm_feed(struct xs_reasm *r, uint32_t seq, uint32_t isn_rx,
                   size_t *used) {
     if (used) *used = n;                        /* по умолчанию нагрузка съедена целиком */
     if (r->active && seq == r->next_seq) {
+        size_t prefix = 0;
+        if (r->len < XS_REC_HDR) {
+            /* Начало заголовка могло остаться в хвосте предыдущей склейки. */
+            prefix = XS_REC_HDR - r->len;
+            if (prefix > n) prefix = n;
+            memcpy(r->buf + r->len, pl, prefix);
+            r->len += prefix;
+            r->next_seq += (uint32_t)prefix;
+            if (r->len < XS_REC_HDR) return 0;
+            r->need = ((size_t)r->buf[3] << 8) | r->buf[4];
+            if (r->buf[1] != XS_REC_V0 || r->buf[2] != XS_REC_V1 ||
+                r->need < XS_TAG || r->need > XS_MAX_RECORD) {
+                r->active = 0;
+                r->dropped++;
+                return 0;
+            }
+            pl += prefix;
+            n -= prefix;
+            seq += (uint32_t)prefix;
+        }
         /* Берём РОВНО недостающий хвост записи, а не всю нагрузку: за концом записи в той же
          * нагрузке может лежать следующая (склейка GRO) — её разберёт следующий круг цикла. */
         size_t want = XS_REC_HDR + r->need - r->len;
@@ -244,7 +267,7 @@ int xs_reasm_feed(struct xs_reasm *r, uint32_t seq, uint32_t isn_rx,
         memcpy(r->buf + r->len, pl, want);
         r->len += want;
         r->active = 0;
-        if (used) *used = want;
+        if (used) *used = prefix + want;
         *body = r->buf + XS_REC_HDR;
         *body_n = r->need;
         *hdr = r->buf;
@@ -258,10 +281,13 @@ int xs_reasm_feed(struct xs_reasm *r, uint32_t seq, uint32_t isn_rx,
         r->active = 0;
         r->dropped++;
     }
-    if (n < XS_REC_MIN) return 0;
-    if (pl[0] != XS_REC_TYPE || pl[1] != XS_REC_V0 || pl[2] != XS_REC_V1) return 0;
-    size_t want = ((size_t)pl[3] << 8) | pl[4];
-    if (want < XS_TAG || want > XS_MAX_RECORD) return 0;
+    if (!n || pl[0] != XS_REC_TYPE || (n > 1 && pl[1] != XS_REC_V0) ||
+        (n > 2 && pl[2] != XS_REC_V1)) return 0;
+    size_t want = 0;
+    if (n >= XS_REC_HDR) {
+        want = ((size_t)pl[3] << 8) | pl[4];
+        if (want < XS_TAG || want > XS_MAX_RECORD) return 0;
+    }
     if (XS_REC_HDR + want <= n) {              /* целая запись; за ней в склейке может быть ещё */
         if (used) *used = XS_REC_HDR + want;
         *body = pl + XS_REC_HDR;

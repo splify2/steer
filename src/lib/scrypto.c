@@ -23,7 +23,9 @@
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/version.h>
 #include <wolfssl/ssl.h>
+#ifdef STEER_WOLFSSL_SERVER
 #include "steer_init.h"
+#endif
 #include <wolfssl/wolfcrypt/sha256.h>
 #include <wolfssl/wolfcrypt/sha512.h>
 #include <wolfssl/wolfcrypt/sha.h>
@@ -520,6 +522,14 @@ int sc_aes_block(const unsigned char *key, size_t key_n, int decrypt,
 
 /* ---- XChaCha20-Poly1305 --------------------------------------------------------------------- */
 
+int sc_chacha_xor(const unsigned char key[32], const unsigned char nonce[12], unsigned char *buf, size_t n) {
+    ChaCha ch = {0};
+    int bad = n > UINT32_MAX || wc_Chacha_SetKey(&ch, key, 32) ||
+              wc_Chacha_SetIV(&ch, nonce, 0) || wc_Chacha_Process(&ch, buf, buf, (word32)n);
+    wc_ForceZero(&ch, sizeof ch);
+    return bad ? SC_ECRYPTO : 0;
+}
+
 int sc_xchacha_seal(const unsigned char key[32], const unsigned char nonce[24],
                     const void *aad, size_t aad_n, const unsigned char *in, size_t n,
                     unsigned char *out) {
@@ -719,6 +729,7 @@ int sc_mlkem768_decaps(unsigned char ss[SC_MLKEM768_SS], const unsigned char dk[
 int sc_mldsa65_verify(const unsigned char pk[SC_MLDSA65_PK], const unsigned char *msg, size_t msg_n,
                       const unsigned char *sig, size_t sig_n) {
     if (sig_n != SC_MLDSA65_SIG) return SC_ESIG;
+    if (msg_n > UINT32_MAX) return SC_EINVAL;
     wc_MlDsaKey *k = wc_MlDsaKey_New(NULL, INVALID_DEVID);
     if (!k) return SC_ENOMEM;
     int rc = SC_EPARSE, res = 0;
@@ -737,6 +748,7 @@ static int mgf_of(enum sc_hash h) {
         case SC_SHA256: return WC_MGF1SHA256;
         case SC_SHA384: return WC_MGF1SHA384;
         case SC_SHA512: return WC_MGF1SHA512;
+        case SC_SHA1: case SC_SHA224: case SC_MD5: break;
     }
     return WC_MGF1NONE;
 }
@@ -965,12 +977,24 @@ __attribute__((constructor)) static void sc_abi_check(void) {
 }
 
 
+/* Keep the shipped client ABI. The server archive shares one init across DSOs. */
+#ifdef STEER_WOLFSSL_SERVER
+#define sc_init wolfSSL_steer_init
+#else
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static int g_init_rc = -1;
+static void lib_init(void) { g_init_rc = wolfSSL_Init() == WOLFSSL_SUCCESS ? 0 : -1; }
+static int sc_init(void) {
+    return pthread_once(&g_init_once, lib_init) == 0 ? g_init_rc : -1;
+}
+#endif
+
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
 /* Loading a provisioned trust anchor is NOT evidence that its certificate
  * permits acting as a CA. Check its role before the named profile publishes it. */
 int sc_check_signing_ca_pem(const unsigned char *pem, size_t n) {
     if (!pem || !n || n > INT32_MAX) return SC_EINVAL;
-    if (wolfSSL_steer_init() != 0) return SC_ECRYPTO;
+    if (sc_init() != 0) return SC_ECRYPTO;
     WOLFSSL_X509 *x = wolfSSL_X509_load_certificate_buffer(pem, (int)n, WOLFSSL_FILETYPE_PEM);
     if (!x) return SC_EPARSE;
     /* get_key_usage returns all bits when the optional extension is absent. */
@@ -983,7 +1007,7 @@ int sc_check_signing_ca_pem(const unsigned char *pem, size_t n) {
 int sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n) {
     *out = NULL;
     if (!pem || !n || n > INT32_MAX) return SC_EINVAL;
-    if (wolfSSL_steer_init() != 0) return SC_ECRYPTO;
+    if (sc_init() != 0) return SC_ECRYPTO;
     struct sc_roots *r = calloc(1, sizeof(*r));
     if (!r) return SC_ENOMEM;
     r->store = wolfSSL_X509_STORE_new();
@@ -1006,7 +1030,7 @@ int sc_roots_load(struct sc_roots **out, const unsigned char *pem, size_t n) {
 int sc_roots_load_der(struct sc_roots **out, const unsigned char *der, size_t n) {
     *out = NULL;
     if (!der || !n || n > INT32_MAX) return SC_EINVAL;
-    if (wolfSSL_steer_init() != 0) return SC_ECRYPTO;
+    if (sc_init() != 0) return SC_ECRYPTO;
     struct sc_roots *r = calloc(1, sizeof(*r));
     if (!r) return SC_ENOMEM;
     r->store = wolfSSL_X509_STORE_new();

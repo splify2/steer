@@ -445,31 +445,25 @@ struct list_broken { size_t n, line; char sample[104]; };
 
 static int count_list(const char *path, size_t *total, size_t *bad, size_t *v6,
                       char *first_bad, size_t first_bad_n, size_t *first_bad_line,
-                      struct list_broken *br, struct err *e) {
+                      struct list_broken *br) {
     FILE *in = fopen(path, "r");
-    /* Отказ здесь — почти всегда гонка: readability уже проверена вызывающим мгновением
-     * раньше (см. check_address_lists), и попасть сюда можно только если список исчез
-     * между той проверкой и этим чтением. Редкость причины не повод оставить die() — правило
-     * 5 касается любого пути, даже маловероятного. */
-    if (!in) return err_setf(e, "compile.list_unreadable", "%s: cannot read a channel's list", path);
+    if (!in) return -1;
     char line[512];
     size_t lineno = 0;
     *total = *bad = *v6 = 0;
     memset(br, 0, sizeof(*br));
     if (first_bad_n) first_bad[0] = '\0';
-    while (fgets(line, sizeof(line), in)) {
+    int rc;
+    while ((rc = spec_text_line(in, line, sizeof(line)))) {
         lineno++;
-        char *nl = strpbrk(line, "\r\n");
-        if (nl) *nl = '\0';
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
+        const char *p = line;
         if (!*p || *p == '#' || *p == ';') continue;
         (*total)++;
         /* Строка IPv6 — адрес, но другого набора (парного «<имя>6»): считается отдельно. */
-        int fam = spec_line_family(p);
+        int fam = rc < 0 ? 0 : spec_line_family(p);
         if (fam == 6) (*v6)++;
         if (fam) continue;
-        if (spec_line_is_addr(p)) {
+        if (rc < 0 || spec_line_is_addr(p)) {
             if (!br->n++) {
                 snprintf(br->sample, sizeof(br->sample), "%.100s", p);
                 br->line = lineno;
@@ -477,14 +471,16 @@ static int count_list(const char *path, size_t *total, size_t *bad, size_t *v6,
             (*bad)++;
             continue;
         }
-        if (!(*bad)++ && first_bad_n) {
+        if ((*bad)++ == br->n && first_bad_n) {
             /* Точность в формате, а не только размер буфера: строка из файла бывает
              * длиннее образца, и обрезать её надо явно, а не «как получится». */
             snprintf(first_bad, first_bad_n, "%.100s", p);
             if (first_bad_line) *first_bad_line = lineno;
         }
     }
+    int saved = ferror(in) ? (errno ? errno : EIO) : 0;
     fclose(in);
+    if (saved) { errno = saved; return -1; }
     return 0;
 }
 
@@ -502,6 +498,7 @@ static int count_list(const char *path, size_t *total, size_t *bad, size_t *v6,
  *   несколько строк плохие — это мусор в файле, предупреждаем и пропускаем их, потому что
  *                            ронять канал из 19 тысяч префиксов из-за одной строки хуже. */
 int check_address_lists(struct groups *gr, struct err *e) {
+    (void)e;
     /* Наборы sing-box: что снято при чтении и раскладке — по строке на причину (печатается
      * здесь, в apply, а не в build_groups: status и explain строят группы на каждый опрос). */
     for (size_t i = 0; i < gr->plans_n; i++) {
@@ -535,31 +532,21 @@ int check_address_lists(struct groups *gr, struct err *e) {
          * важна — про пропажу надо сказать. Причина почти всегда одна: обновление образа
          * сохранило спеку (она в keep.d) и не сохранило каталог списков — он там не
          * объявлен намеренно, это решение владельца (splicicd#6). */
-        for (size_t k = 0; k < g->files_n; ) {
-            FILE *probe = fopen(g->files[k], "r");
-            if (probe) { fclose(probe); k++; continue; }
-            fprintf(stderr, LOG_W "%s: список канала не читается (%s) — его адреса в набор "
-                            "не попадут\n", g->files[k], strerror(errno));
-            for (size_t m = k + 1; m < g->files_n; m++) g->files[m - 1] = g->files[m];
-            g->files_n--;
-        }
-        if (!g->files_n && !g->srs_n && !g->domains && !g->all) {
-            /* Ни одного читаемого адресного списка, доменов нет. Канал остаётся пустым —
-             * почему именно так, сказано у поля `emptied`. */
-            g->emptied = 1;
-            fprintf(stderr, LOG_W "канал «%s»: ни один из его списков не читается — правило "
-                            "остаётся, но не совпадает ни с чем\n",
-                    g->members_n ? g->members[0] : g->name);
-        }
-        /* Раньше здесь стоял пропуск доменных групп целиком. Теперь у группы могут быть и
-         * адресные файлы: пропускать её значило бы не заметить пустой или сломанный список. */
+        size_t kept = 0;
         for (size_t k = 0; k < g->files_n; k++) {
             size_t total = 0, bad = 0, v6 = 0, bad_line = 0;
             char sample[128];
             struct list_broken br;
             if (count_list(g->files[k], &total, &bad, &v6, sample, sizeof(sample), &bad_line,
-                           &br, e) != 0)
-                return -1;
+                           &br) != 0) {
+                fprintf(stderr, LOG_W "%s: список канала не читается (%s) — его адреса в набор "
+                                "не попадут\n", g->files[k], strerror(errno));
+                continue;
+            }
+            /* Сужение принадлежит файлу и перемещается вместе с ним. */
+            g->files[kept] = g->files[k];
+            if (g->composite) g->files_l4[kept] = g->files_l4[k];
+            kept++;
             g->addrs += total - bad - v6;
             g->addrs6 += v6;
             /* Испорченные адреса — одной строкой на список, и набор собирается без них: раньше
@@ -624,6 +611,15 @@ int check_address_lists(struct groups *gr, struct err *e) {
                 fprintf(stderr, LOG_W "%s: строк не-адресов %zu из %zu, пропускаю их "
                                 "(первая — %zu: «%s»)\n",
                         g->files[k], bad, total, bad_line, sample);
+        }
+        g->files_n = kept;
+        if (!g->files_n && !g->srs_n && !g->domains && !g->all) {
+            /* Ни одного читаемого адресного списка, доменов нет. Канал остаётся пустым —
+             * почему именно так, сказано у поля `emptied`. */
+            g->emptied = 1;
+            fprintf(stderr, LOG_W "канал «%s»: ни один из его списков не читается — правило "
+                            "остаётся, но не совпадает ни с чем\n",
+                    g->members_n ? g->members[0] : g->name);
         }
     }
     return 0;

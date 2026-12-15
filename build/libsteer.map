@@ -9,7 +9,9 @@ LIBSTEER_1 {
     awg_down_all;
     awg_hs_memory;
     awg_refresh;
+    awg_refresh_staged;
     awg_revive;
+    awg_run_output;
     cli_core_version;
     cli_help;
     cli_lookup;
@@ -19,6 +21,7 @@ LIBSTEER_1 {
     cli_version;
     cli_version_json;
     cli_wants_help;
+    cmd_amnezia_import;
     cmd_dev_id;
     cmd_sub_hwid;
     ctlcall_forward;
@@ -79,9 +82,12 @@ LIBSTEER_1 {
     group_set_name_mixed;
     group_tolerance_ms;
     group_why_name;
+    http_exit_trace;
     http_get;
     http_resp_free;
+    iface_missing_gateway;
     iface_obfs;
+    iface_via_gateway;
     ir_base_chain_add;
     ir_chain_add;
     ir_chain_devices;
@@ -99,7 +105,6 @@ LIBSTEER_1 {
     ir_prio_str;
     ir_rule;
     ir_rule_fam;
-    ir_rule_has;
     ir_set_add;
     ir_set_fakeip_state;
     ir_set_file;
@@ -127,8 +132,10 @@ LIBSTEER_1 {
     l4_to_text;
     l4_union_alloc;
     l4match_same;
+    label_ok;
     load_spec;
     load_spec_mode;
+    name_ok;
     nfd_chain_exists;
     nfd_chain_rules;
     nfd_ruleset_text;
@@ -156,15 +163,18 @@ LIBSTEER_1 {
     plugin_at;
     plugin_cmd_exec;
     plugin_cmd_find;
+    plugin_conf_json;
     plugin_conf_write;
     plugin_env_set;
     plugin_find;
+    plugin_kind_find;
     plugin_kind_ops_at;
     plugin_kinds_n;
     plugin_n;
     plugin_nft_map;
     plugin_out_state;
     plugin_owner_status;
+    plugin_queue_used;
     plugin_refresh;
     plugin_reload;
     plugin_svc_at;
@@ -175,6 +185,7 @@ LIBSTEER_1 {
     probe_read;
     probe_source;
     proc_cmdline_find;
+    proc_dnsd_find;
     qc_close;
     qc_free;
     qc_open;
@@ -190,10 +201,13 @@ LIBSTEER_1 {
     rtnl_addrs6;
     rtnl_default6;
     rtnl_default_devs;
+    rtnl_default_names;
+    rtnl_device_path;
     rtnl_main6_routes;
+    rtnl_main_path_event;
+    rtnl_put_path;
     rtnl_route6_backstop;
     rtnl_route_default;
-    rtnl_route_default_dev;
     rtnl_route_dev;
     rtnl_routes_dup;
     rtnl_rule_from;
@@ -224,6 +238,8 @@ LIBSTEER_1 {
     spec_prepare_report;
     spec_print_v2;
     spec_print_v2_json;
+    spec_source_json;
+    spec_text_line;
     srs_clause;
     srs_clause_n;
     srs_open;
@@ -243,6 +259,7 @@ LIBSTEER_1 {
     tls13_handshake_auth;
     tls13_has_record;
     tls13_read;
+    tls13_read_ref;
     tls13_verify_reason;
     tls13_write;
     tls_cert_roots;

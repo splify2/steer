@@ -4,6 +4,7 @@
 #endif
 #include <assert.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -39,7 +40,7 @@ ssize_t __wrap_write(int fd,const void *p,size_t n) {
     return __real_write(fd,p,n);
 }
 ssize_t __wrap_send(int fd,const void *p,size_t n,int flags) {
-    if(fd==fault_fd && fault_kind>=2) {
+    if(fd==fault_fd && fault_kind>=1) {
         if(!fault_calls++){if(n>3)n=3;return __real_send(fd,p,n,flags);}
         if(fault_kind==3){fault_alloc=1;errno=EAGAIN;}else errno=EIO;
         return -1;
@@ -79,7 +80,7 @@ static void init(struct tls13 *t, int fd, int suite) {
     t->ready=1;
 }
 static void record(int fd, struct tls13 *peer, unsigned char type, const void *p, size_t n) {
-    unsigned char rec[512]; assert(n+22<=sizeof(rec));
+    unsigned char rec[TLS13_MAX_REC + 5]; assert(n+22<=sizeof(rec));
     rec[0]=23; rec[1]=rec[2]=3; rec[3]=(unsigned char)((n+17)>>8);rec[4]=(unsigned char)(n+17);
     memcpy(rec+5,p,n);rec[5+n]=type;
     assert(!tls13_aead_seal(&peer->rd,peer->rd_seq++,rec,5,rec+5,n+1,rec+6+n));
@@ -222,6 +223,32 @@ static void blocked_close(void) {
     assert(seq==65);assert(read(sv[1],readback,1)==0);
     free(wire);tls13_free(&t);tls13_free(&peer);close(sv[0]);close(sv[1]);
 }
+static void oversized_records(void) {
+    int sv[2];
+    struct tls13 t, peer;
+    const unsigned char *data;
+    size_t n;
+    static const unsigned char large[TLS13_MAX_PLAIN + 1] = {0};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    init(&t, sv[0], 0);
+    init(&peer, sv[1], 0);
+    record(sv[1], &peer, 23, large, sizeof large - 1);
+    assert(!tls13_read_ref(&t, &data, &n) && n == sizeof large - 1);
+    record(sv[1], &peer, 23, large, sizeof large);
+    assert(tls13_read_ref(&t, &data, &n) == TLS13_ETOOBIG && !n);
+    failed_closed(&t, TLS13_ETOOBIG);
+    tls13_free(&t);
+    tls13_free(&peer);
+    init(&t, sv[0], 0);
+    const unsigned char header[] = {23,3,3,255,255};
+    assert(write(sv[1], header, sizeof header) == (ssize_t)sizeof header);
+    assert(tls13_read_ref(&t, &data, &n) == TLS13_EBADREC);
+    failed_closed(&t, TLS13_EBADREC);
+    tls13_free(&t);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void terminal_record_errors(void) {
     for(int kind=1;kind<=3;kind++) {
         int sv[2];struct tls13 t;unsigned char prefix[3];
@@ -287,7 +314,29 @@ static void engine_finish_control_order(int suite) {
     assert(tls13_engine_peer_finished(e)&&!tls13_engine_eof(e));
     tls13_engine_destroy(e);free(storage);tls13_free(&peer);close(sv[0]);close(sv[1]);
 }
+static volatile sig_atomic_t got_pipe;
+static void count_pipe(int signo) { (void)signo; got_pipe = 1; }
+
+static void closed_socket(void) {
+    void (*old)(int) = signal(SIGPIPE, count_pipe);
+    for (int v12 = 0; v12 <= 1; v12++) {
+        struct tls13 t;
+        int sv[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+        init(&t, sv[0], 0);
+        t.v12 = v12;
+        close(sv[1]);
+        assert(tls13_write(&t, (const unsigned char *)"abc", 3) == TLS13_EIO);
+        assert(!got_pipe);
+        tls13_free(&t);
+        close(sv[0]);
+    }
+    signal(SIGPIPE, old);
+}
+
 int main(void) {
+    closed_socket();
+    oversized_records();
     server_hello_bounds();
     terminal_record_errors();
     for(int i=0;i<3;i++){keyupdates(i);tls_halfclose(i);engine_finish_control_order(i);}

@@ -14,6 +14,7 @@
 #define STEER_CLI_H
 
 #include <stdio.h>
+#include "dmap_query.h"
 
 /* Позиционных аргументов ни у одной команды больше одного, но запас в структуре
  * дешевле, чем разбор «сколько их пришло» вокруг единственного указателя. */
@@ -76,10 +77,7 @@ struct cli_args {
     const char *meta_out;
     const char *info_file;
     const char *device;      /* готовое устройство TUN (режим netifd) */
-    /* --name: имя доступа для ссылки xs://. Попадает во фрагмент после решётки и больше никуда:
-     * поля «имя» в конфигурации нет, оно существует для человека, который держит несколько
-     * доступов и различает их не по ключу. */
-    const char *name;
+    struct dmap_query map;
     /* Транспорт xsteer. Трёхзначно нарочно: 1 — «--stream», -1 — «--no-stream», 0 — не
      * назван. Различие нужно потому, что режим можно задать и в спеке, а ключ обязан её
      * перебивать в обе стороны — иначе выключить руками заданный в спеке поток было бы
@@ -109,13 +107,13 @@ void cli_usage_short(FILE *out);
 void cli_version(FILE *out);
 /* Версии осей совместимости плагинов, которые даёт это ядро (manifest.md, «compat»). steer-api — одно
  * число на всё ядро: реестр плагинов (STEER_API_VERSION, kinds/plugin.h), менеджер и version --json. */
-#define CLI_STEER_API "1.5"
+#define CLI_STEER_API "1.7"
 #define CLI_STEER_ABI "1.0"
 /* steer-crypto (2.1.4): общие библиотеки криптографии и QUIC ядра — libsteer-wolfssl.so.<версия wolfSSL> и
  * libsteer-ngtcp2.so.<версия ngtcp2>-<серия патчей>, — с которыми связаны net1 и мост tgws. Мажор — смена SONAME
  * любой из них или раскладки структур (build/wolfssl/abi.c), минор — новое имя в экспорте. Записанные значения и
  * правило подъёма — build/wolfssl/crypto.lst, сверяет tests/buildmatch.sh. */
-#define CLI_STEER_CRYPTO "2.0"
+#define CLI_STEER_CRYPTO "2.2"
 void cli_version_json(FILE *out);
 const char *cli_core_version(void);
 

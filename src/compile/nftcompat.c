@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,10 +32,11 @@ static int nft_check_text(const char *text) {
         execlp("nft", "nft", "-c", "-f", tmp, (char *)NULL);
         _exit(127);
     }
-    int st = 0;
-    waitpid(p, &st, 0);
+    int st;
+    pid_t got;
+    do { got = waitpid(p, &st, 0); } while (got < 0 && errno == EINTR);
     unlink(tmp);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) == 127) return -1;
+    if (got != p || !WIFEXITED(st) || WEXITSTATUS(st) == 127) return -1;
     return WEXITSTATUS(st) == 0;
 }
 

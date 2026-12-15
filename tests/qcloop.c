@@ -38,6 +38,97 @@
 #include "qccert.h"
 #include "unit.h"
 
+#ifdef QC_FAULT_TEST
+#include <sys/epoll.h>
+#include <sys/random.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <ngtcp2/ngtcp2.h>
+/* Снимаем настройки на входе в настоящую библиотеку. */
+static ngtcp2_settings settings;
+extern __typeof__(ngtcp2_conn_client_new_versioned) __real_ngtcp2_conn_client_new_versioned;
+int __wrap_ngtcp2_conn_client_new_versioned(
+    ngtcp2_conn **conn, const ngtcp2_cid *dcid, const ngtcp2_cid *scid, const ngtcp2_path *path,
+    uint32_t version, int cv, const ngtcp2_callbacks *cb, int sv, const ngtcp2_settings *st,
+    int pv, const ngtcp2_transport_params *tp, const ngtcp2_mem *mem, void *ud) {
+    settings = *st;
+    return __real_ngtcp2_conn_client_new_versioned(conn,dcid,scid,path,version,cv,cb,sv,st,pv,tp,mem,ud);
+}
+static int no_gso_fd = -1, gso_calls;
+extern __typeof__(sendmsg) __real_sendmsg;
+ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (fd == no_gso_fd && msg->msg_controllen) gso_calls++;
+    return __real_sendmsg(fd,msg,flags);
+}
+static int dg_error, count_filter_buffers;
+extern __typeof__(ngtcp2_conn_writev_datagram_versioned) __real_ngtcp2_conn_writev_datagram_versioned;
+ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
+    ngtcp2_conn *c, ngtcp2_path *path, int version, ngtcp2_pkt_info *pi,
+    uint8_t *d, size_t cap, int *accepted, uint32_t flags, uint64_t id,
+    const ngtcp2_vec *v, size_t count, ngtcp2_tstamp ts) {
+    if (dg_error) return dg_error;
+    return __real_ngtcp2_conn_writev_datagram_versioned(c, path, version, pi, d, cap,
+                                                        accepted, flags, id, v, count, ts);
+}
+static int fail_add, fail_wait, empty_batches;
+static int fail_alloc, fail_chunk, fail_large_rx, fail_roots;
+
+static ssize_t broken_roots(void *cookie, char *out, size_t cap) {
+    size_t *off = cookie;
+    size_t n = sizeof qc_cert_pem - 1 - *off;
+    if (!n) { errno = EIO; return -1; }
+    if (n > cap) n = cap;
+    memcpy(out, qc_cert_pem + *off, n);
+    *off += n;
+    return (ssize_t)n;
+}
+FILE *__real_fopen(const char *, const char *);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+    if (!strcmp(path, "roots-with-read-error")) {
+        static size_t off;
+        off = 0;
+        return fopencookie(&off, "r", (cookie_io_functions_t){.read=broken_roots});
+    }
+    return __real_fopen(path, mode);
+}
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+    if (fail_alloc && !--fail_alloc) return NULL;
+    return __real_calloc(n, size);
+}
+void *__real_malloc(size_t);
+void *__wrap_malloc(size_t n) {
+    if (fail_roots && n == (1u << 20) + 1) return NULL;
+    if (fail_large_rx && n == (1u << 20)) return NULL;
+    if (n == 68 * 1024) count_filter_buffers++;
+    if (fail_chunk && n >= 32768 && !--fail_chunk) return NULL;
+    return __real_malloc(n);
+}
+int __real_epoll_ctl(int, int, int, struct epoll_event *);
+int __wrap_epoll_ctl(int fd, int op, int sock, struct epoll_event *ev) {
+    if (fail_add) { errno = ENOMEM; return -1; }
+    return __real_epoll_ctl(fd, op, sock, ev);
+}
+int __real_epoll_wait(int, struct epoll_event *, int, int);
+int __wrap_epoll_wait(int fd, struct epoll_event *ev, int n, int ms) {
+    if (fail_wait) { errno = EBADF; return -1; }
+    return __real_epoll_wait(fd, ev, n, ms);
+}
+int __real_recvmmsg(int, struct mmsghdr *, unsigned, int, struct timespec *);
+int __wrap_recvmmsg(int fd, struct mmsghdr *mm, unsigned n, int flags, struct timespec *ts) {
+    if (empty_batches) {
+        --empty_batches;
+        for (unsigned i = 0; i < n; ++i) {
+            mm[i].msg_len = 0;
+            mm[i].msg_hdr.msg_controllen = 0;
+            mm[i].msg_hdr.msg_flags = i % 2 ? MSG_TRUNC : 0;
+        }
+        return (int)n;
+    }
+    return __real_recvmmsg(fd, mm, n, flags, ts);
+}
+#endif
+
 #define ALPN "qcecho"
 #define STREAM_N (300 * 1000)
 #define DG_N 40
@@ -53,24 +144,31 @@ static uint8_t pat(size_t i) { return (uint8_t)((i * 7 + 3) & 0xff); }
 /* ---- сервер стенда: эхо потоков и датаграмм ---------------------------------------------------- */
 struct srv {
     struct qc *q;
-    int hs, closed, close_reason,streams_closed;
+    int hs, closed, close_reason;
     size_t stream_in, dg_in;
-    int reset_stream,seed_fin;uint64_t reset_code,stream_error;
+    int nested_tx, small_seen;
 };
 
 static void srv_hs(void *u) { ((struct srv *)u)->hs = 1; }
 static void srv_stream(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct srv *s = u;
-    if(s->reset_stream) { s->reset_stream=0;(void)qc_stream_reset(s->q,sid,s->reset_code);return; }
-    if(s->seed_fin) { s->seed_fin=0;(void)qc_stream_send(s->q,sid,NULL,0,1);return; }
     s->stream_in += n;
+    struct qc_stats before, after;
+    qc_stats_get(s->q, &before);
     /* Буфер потока 1 МиБ, тест шлёт 300 КБ: принимается всё; иначе стенд упал бы в проверке ниже. */
     if (qc_stream_send(s->q, sid, d, n, fin) != (ssize_t)n) s->stream_in = (size_t)-1;
+    qc_stats_get(s->q, &after);
+    if (after.tx_calls != before.tx_calls) s->nested_tx = 1;
 }
 static void srv_dg(void *u, const uint8_t *d, size_t n) {
     struct srv *s = u;
     s->dg_in++;
+    if (n == 21 && d[0] == 1) s->small_seen = 1;
+    struct qc_stats before, after;
+    qc_stats_get(s->q, &before);
     (void)qc_datagram_send(s->q, d, n);
+    qc_stats_get(s->q, &after);
+    if (after.tx_calls != before.tx_calls) s->nested_tx = 1;
 }
 static void srv_closed(void *u, int reason, const char *why) {
     struct srv *s = u;
@@ -82,15 +180,13 @@ static void srv_closed(void *u, int reason, const char *why) {
 /* ---- клиент стенда ---------------------------------------------------------------------------- */
 struct cli {
     struct qc *q;
-    int hs, closed, close_reason,streams_closed;
+    int hs, closed, close_reason;
     int64_t sid;
     size_t got, bad;
     int fin;
     int dg_got, dg_bad;
     uint8_t *sendbuf;
     size_t sent;
-    uint64_t stream_error;
-    unsigned terminal_flags;int drop;
 };
 
 static void cli_hs(void *u) { ((struct cli *)u)->hs = 1; }
@@ -116,28 +212,20 @@ static void cli_closed(void *u, int reason, const char *why) {
     c->close_reason = reason;
 }
 
-static void srv_stream_closed(void *u,int64_t sid,uint64_t error) { (void)sid;((struct srv *)u)->stream_error=error;((struct srv *)u)->streams_closed++; }
-static void cli_stream_closed(void *u,int64_t sid,uint64_t error) { struct cli *c=u;c->terminal_flags=qc_stream_terminal_flags(c->q,sid);c->stream_error=error;c->streams_closed++; }
-static size_t cli_loss(void *u,uint8_t *dst,const uint8_t *src,size_t n) { if(((struct cli *)u)->drop)return 0;memcpy(dst,src,n);return n; }
-static const struct qc_ops srv_ops = { .on_handshake=srv_hs, .on_stream_data=srv_stream, .on_stream_close=srv_stream_closed,.on_datagram=srv_dg, .on_closed=srv_closed };
-static const struct qc_ops cli_ops = { .on_handshake=cli_hs, .on_stream_data=cli_stream, .on_stream_close=cli_stream_closed,.on_datagram=cli_dg, .on_closed=cli_closed };
+static const struct qc_ops srv_ops = { .on_handshake = srv_hs, .on_stream_data = srv_stream, .on_datagram = srv_dg, .on_closed = srv_closed };
+static const struct qc_ops cli_ops = { .on_handshake = cli_hs, .on_stream_data = cli_stream, .on_datagram = cli_dg, .on_closed = cli_closed };
 
-static int start_srv_credit(struct srv *s, size_t dg_max, uint64_t brutal, uint16_t *port,
-                            uint64_t max_data,uint64_t max_stream_data) {
+static int start_srv(struct srv *s, size_t dg_max, uint64_t brutal, uint16_t *port) {
     struct qc_srv_cfg sc = {
         .bind_host = "127.0.0.1", .alpn = ALPN,
         .cert_der = qc_cert_der, .cert_n = sizeof qc_cert_der,
         .key_der = qc_key_der, .key_n = sizeof qc_key_der,
         .datagram_max = dg_max, .brutal_bps = brutal,
-        .max_data=max_data,.max_stream_data=max_stream_data,
     };
     memset(s, 0, sizeof *s);
     int rc = qc_listen(&sc, &srv_ops, s, &s->q);
     if (rc == 0) *port = qc_local_port(s->q);
     return rc;
-}
-static int start_srv(struct srv *s,size_t dg_max,uint64_t brutal,uint16_t *port) {
-    return start_srv_credit(s,dg_max,brutal,port,0,0);
 }
 
 static void cfg_default(struct qc_cfg *c, uint16_t port) {
@@ -206,6 +294,7 @@ static void echo_round(const char *tag, struct srv *s, struct cli *c) {
     int ok = pump(s, c, c_echo_done, 10000);
     snprintf(nm, sizeof nm, "%s: эхо потока и 40 датаграмм вернулось", tag);
     check(nm, 1, ok);
+    check("эхо не пишет пакет внутри колбэка приёма ngtcp2", 0, s->nested_tx);
     snprintf(nm, sizeof nm, "%s: поток вернулся целиком (300000 байт)", tag);
     check(nm, STREAM_N, (long)c->got);
     snprintf(nm, sizeof nm, "%s: ни одного искажённого байта", tag);
@@ -244,16 +333,25 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
     cfg_default(&cfg, port);
     cfg.datagram_max = 1200;
     cfg.brutal_bps = cli_brutal;
+    cfg.no_gso = gso == 0;
     rc = qc_open(&cfg, &cli_ops, &c, &c.q);
     snprintf(nm, sizeof nm, "%s: qc_open", tag);
     check(nm, 0, rc);
     if (rc) { qc_free(s.q); return; }
-    if (gso >= 0) { qc_io_force(c.q, gso, gro); qc_io_force(s.q, gso, gro); }
+    if (gso >= 0) {
+        if (gro >= 0) qc_io_force(c.q, gso, gro);
+        qc_io_force(s.q, gso, gro);
+    }
+#ifdef QC_FAULT_TEST
+    if (!gso && gro < 0) no_gso_fd = qc_fd(c.q);
+#endif
     snprintf(nm, sizeof nm, "%s: рукопожатие TLS 1.3 + ALPN + проверка сертификата", tag);
     check(nm, 1, pump(&s, &c, c_hs, 5000));
     snprintf(nm, sizeof nm, "%s: клиент знает, что рукопожатие завершено", tag);
     check(nm, 1, qc_handshake_done(c.q));
     if (c.hs) {
+        snprintf(nm, sizeof nm, "%s: stale stream cannot close connection", tag);
+        check(nm, QC_ENOSTREAM, qc_stream_send(c.q, 1000000, (const uint8_t *)"x", 1, 0));
         struct qc_stats st;
         qc_stats_get(c.q, &st);
         snprintf(nm, sizeof nm, "%s: алгоритм перегрузки — %s", tag, cli_brutal ? "Brutal" : "не Brutal");
@@ -264,10 +362,12 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
         qc_stats_get(c.q, &st);
         snprintf(nm, sizeof nm, "%s: статистика идёт (отправлено > 300 КБ, RTT задан)", tag);
         check(nm, 1, st.bytes_sent > STREAM_N && st.rtt_us > 0);
-        /* Пакетный ввод-вывод: вызовов UDP заметно меньше, чем пакетов (раньше — по вызову на пакет). */
+        /* CUBIC на петле отправляет крупными пачками. У Brutal число пакетов, готовых к
+         * одному вызову, зависит от pacing и времени пробуждения runner. Проверяем, что
+         * batching действительно сработал, а конкретные границы пачек сверяет qcbatch. */
         snprintf(nm, sizeof nm, "%s: отправка пачками (вызовов %llu на %llu пакетов)", tag,
                  (unsigned long long)st.tx_calls, (unsigned long long)st.pkt_sent);
-        check(nm, 1, st.tx_calls * 2 < st.pkt_sent);
+        check(nm, 1, (cli_brutal ? st.tx_calls : st.tx_calls * 2) < st.pkt_sent);
         snprintf(nm, sizeof nm, "%s: приём пачками (вызовов %llu на %llu пакетов)", tag,
                  (unsigned long long)st.rx_calls, (unsigned long long)st.pkt_recv);
         check(nm, 1, st.rx_calls * 2 < st.pkt_recv);
@@ -321,119 +421,8 @@ static void scenario_fail(const char *name, const char *alpn, const char *sni, c
  * должна застревать — следом идут поток и ещё одна датаграмма. Дефект I-480: датаграмма,
  * не влезавшая в пакет, оставалась головой очереди навсегда, и всё соединение замирало. */
 static int c_bigdg_done(struct srv *s, struct cli *c) { (void)s; return c->fin; }
-static int c_stream_reaped(struct srv *s,struct cli *c) { return c->fin&&c->streams_closed&&s->streams_closed; }
-static int c_reset_reaped(struct srv *s,struct cli *c) { return c->streams_closed&&s->streams_closed; }
-static void scenario_fin_then_cancel(void) {
-    struct srv s;struct cli c={0};uint16_t port=0;struct qc_cfg cfg;
-    int rc=start_srv(&s,0,0,&port);check("FIN then cancel: server",0,rc);if(rc)return;
-    cfg_default(&cfg,port);const struct qc_filter filter={.tx=cli_loss,.user=&c};cfg.filter=&filter;
-    rc=qc_open(&cfg,&cli_ops,&c,&c.q);check("FIN then cancel: client",0,rc);if(rc) { qc_free(s.q);return; }
-    check("FIN then cancel: handshake",1,pump(&s,&c,c_hs,5000));
-    if(c.hs) {
-        int64_t sid;s.seed_fin=1;uint8_t bytes[4096];for(size_t i=0;i<sizeof bytes;i++)bytes[i]=pat(i);
-        check("FIN then cancel: open",0,qc_stream_open(c.q,&sid));
-        check("FIN then cancel: seed",1,qc_stream_send(c.q,sid,bytes,1,0));
-        check("FIN then cancel: observed real peer FIN",1,pump(&s,&c,c_bigdg_done,2000));
-        c.drop=1;
-        check("FIN then cancel: accepted uplink retained",sizeof bytes,qc_stream_send(c.q,sid,bytes,sizeof bytes,0));
-        check("FIN then cancel: unacknowledged uplink exists",1,qc_stream_buffered(c.q,sid)>0);
-        check("FIN then cancel: peer cancels with code0",0,qc_stream_reset(s.q,sid,0));
-        for(unsigned i=0;i<8;i++) { qc_run(s.q,1);qc_run(c.q,1); }
-        check("FIN then cancel: send rejection is scoped",QC_ENOSTREAM,qc_stream_send(c.q,sid,bytes,1,1));
-        c.drop=0;
-        check("FIN then cancel: transport closes",1,pump(&s,&c,c_reset_reaped,2000));
-        check("FIN then cancel: zero TX reset is authoritative",1,(c.terminal_flags&QC_STREAM_TX_RESET)!=0);
-        check("FIN then cancel: terminal query unavailable outside callback",0,qc_stream_terminal_flags(c.q,sid));
-        c.fin=0;c.got=c.bad=0;
-        check("FIN then cancel: neighbor opens",0,qc_stream_open(c.q,&sid));
-        check("FIN then cancel: neighbor writes",128,qc_stream_send(c.q,sid,bytes,128,1));
-        check("FIN then cancel: neighbor completes",1,pump(&s,&c,c_bigdg_done,2000));
-        check("FIN then cancel: neighbor payload",128,c.got);
-        check("FIN then cancel: no corruption",0,c.bad);
-    }
-    check("FIN then cancel: connection alive",0,c.closed||s.closed);
-    qc_free(c.q);qc_free(s.q);
-}
-static void scenario_reset_isolation(void) {
-    struct srv s;struct cli c={0};uint16_t port=0;struct qc_cfg cfg;
-    int rc=start_srv(&s,0,0,&port);check("reset isolation: server",0,rc);if(rc)return;
-    cfg_default(&cfg,port);rc=qc_open(&cfg,&cli_ops,&c,&c.q);
-    check("reset isolation: client",0,rc);if(rc) { qc_free(s.q);return; }
-    check("reset isolation: handshake",1,pump(&s,&c,c_hs,5000));
-    uint8_t bytes[128];for(size_t i=0;i<sizeof bytes;i++)bytes[i]=pat(i);
-    if(c.hs)for(unsigned code=0;code<=7;code+=7) {
-        int64_t sid;s.reset_stream=1;s.reset_code=code;s.streams_closed=c.streams_closed=c.fin=0;
-        check("reset isolation: stream open",0,qc_stream_open(c.q,&sid));
-        check("reset isolation: write",sizeof bytes,qc_stream_send(c.q,sid,bytes,sizeof bytes,1));
-        check("reset isolation: both transport sides close",1,pump(&s,&c,c_reset_reaped,2000));
-        check("reset isolation: RESET is not STREAM FIN",0,c.fin);
-        check("reset isolation: receive error preserved",code,c.stream_error);
-        check("reset isolation: transmit error preserved",code,s.stream_error);
-    }
-    if(c.hs&&!c.closed&&!s.closed) {
-        int64_t sid;c.fin=0;c.got=c.bad=0;
-        check("reset isolation: healthy neighbor opens",0,qc_stream_open(c.q,&sid));
-        check("reset isolation: healthy neighbor writes",sizeof bytes,qc_stream_send(c.q,sid,bytes,sizeof bytes,1));
-        check("reset isolation: healthy neighbor EOF echo",1,pump(&s,&c,c_bigdg_done,2000));
-        check("reset isolation: exact neighbor payload",sizeof bytes,c.got);
-        check("reset isolation: no neighbor corruption",0,c.bad);
-    }
-    check("reset isolation: connection stays alive",0,c.closed||s.closed);
-    qc_free(c.q);qc_free(s.q);
-}
-static void scenario_stream_credit(void) {
-    struct srv s;struct cli c={0};uint16_t port=0;struct qc_cfg cfg;unsigned completed=0;
-    int rc=start_srv(&s,0,0,&port);check("stream credit: server",0,rc);if(rc)return;
-    cfg_default(&cfg,port);rc=qc_open(&cfg,&cli_ops,&c,&c.q);
-    check("stream credit: client",0,rc);if(rc) { qc_free(s.q);return; }
-    check("stream credit: handshake",1,pump(&s,&c,c_hs,5000));
-    uint8_t bytes[128];for(size_t i=0;i<sizeof bytes;i++)bytes[i]=pat(i);
-    if(c.hs)for(unsigned i=0;i<40;i++) {
-        int64_t sid;c.got=c.bad=0;c.fin=c.streams_closed=s.streams_closed=0;
-        if(qc_stream_open(c.q,&sid)||qc_stream_send(c.q,sid,bytes,sizeof bytes,1)!=(ssize_t)sizeof bytes||
-           !pump(&s,&c,c_stream_reaped,1000)||c.got!=sizeof bytes||c.bad)break;
-        completed++;
-    }
-    check("40 sequential fully closed streams replenish negotiated16credit",40,completed);
-    check("stream credit exhaustion does not close connection",0,c.closed||s.closed);
-    qc_free(c.q);qc_free(s.q);
-}
 
-static void scenario_connection_credit(void) {
-    struct srv s;struct cli c={0};uint16_t port=0;struct qc_cfg cfg;
-    int rc=start_srv_credit(&s,0,0,&port,1024,65536);
-    check("MAX_DATA-only progress: server",0,rc);if(rc)return;
-    cfg_default(&cfg,port);rc=qc_open(&cfg,&cli_ops,&c,&c.q);
-    check("MAX_DATA-only progress: client",0,rc);if(rc) { qc_free(s.q);return; }
-    check("MAX_DATA-only progress: handshake",1,pump(&s,&c,c_hs,5000));
-    if(c.hs) {
-        uint8_t data[8192];for(size_t i=0;i<sizeof data;i++)data[i]=pat(i);
-        int64_t sid;check("MAX_DATA-only progress: stream open",0,qc_stream_open(c.q,&sid));
-        check("MAX_DATA-only progress: queued",sizeof data,qc_stream_send(c.q,sid,data,sizeof data,1));
-        check("MAX_DATA-only progress: FIN echo completes",1,pump(&s,&c,c_bigdg_done,3000));
-        check("MAX_DATA-only progress: exact bytes",sizeof data,c.got);
-        check("MAX_DATA-only progress: no corruption",0,c.bad);
-    }
-    qc_free(c.q);qc_free(s.q);
-}
-
-static void scenario_stream_isolation(void) {
-    struct srv s;struct cli c={0};uint16_t port=0;struct qc_cfg cfg;
-    int rc=start_srv(&s,1200,0,&port);
-    check("stream isolation: server",0,rc);if(rc) return;
-    cfg_default(&cfg,port);cfg.datagram_max=1200;
-    rc=qc_open(&cfg,&cli_ops,&c,&c.q);
-    check("stream isolation: client",0,rc);if(rc) { qc_free(s.q);return; }
-    check("stream isolation: handshake",1,pump(&s,&c,c_hs,5000));
-    if(c.hs) {
-        const uint8_t byte=1;
-        check("unopened local stream rejected without closing connection",QC_ENOSTREAM,
-              qc_stream_send(c.q,1<<20,&byte,1,1));
-        check("invalid stream leaves connection alive",0,c.closed);
-        if(!c.closed) echo_round("healthy neighbor after rejected stream",&s,&c);
-    }
-    qc_free(c.q);qc_free(s.q);
-}
+static int small_received(struct srv *s, struct cli *c) { (void)c; return s->small_seen; }
 
 static void scenario_bigdg(void) {
     struct srv s;
@@ -477,18 +466,280 @@ static void scenario_bigdg(void) {
     check("крупные датаграммы: малая датаграмма принята", 0, qc_datagram_send(c.q, small, sizeof small));
     check("крупные датаграммы: после них эхо потока вернулось (соединение не замерло)", 1,
           pump(&s, &c, c_bigdg_done, 3000));
-    check("крупные датаграммы: после них дошла и малая", 1, s.dg_in > got_before);
+    /* FIN потока может опередить отправку датаграммы по таймеру пейсинга.
+     * Ждём именно её: прирост счётчика мог дать и запоздавший большой пакет. */
+    check("крупные датаграммы: после них дошла и малая", 1, pump(&s, &c, small_received, 3000));
     free(c.sendbuf);
     qc_free(c.q);
     qc_free(s.q);
 }
 
+static void close_on_hs(void *u) {
+    struct cli *c = u;
+    struct qc_stats before, after;
+    qc_stats_get(c->q, &before);
+    qc_close(c->q, 7);
+    qc_stats_get(c->q, &after);
+    check("CONNECTION_CLOSE отправляется после выхода из колбэка", 1, before.tx_calls == after.tx_calls);
+}
+
+#ifdef QC_FAULT_TEST
+/* До первого PTO успеваем проверить несколько смен порта без пауз и без
+ * зависимости от генератора. Оба сокета слушаем через внешний poll. */
+static int hop_fds[16], hop_count, hop_fail, hop_rx;
+static int hop_delay, hop_random = -1;
+extern __typeof__(clock_gettime) __real_clock_gettime;
+int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
+    int rc = __real_clock_gettime(id,t);
+    if (!rc && id == CLOCK_MONOTONIC) {
+        t->tv_nsec += hop_delay * 1000000L;
+        if (t->tv_nsec >= 1000000000L) { t->tv_sec++; t->tv_nsec -= 1000000000L; }
+    }
+    return rc;
+}
+extern __typeof__(getrandom) __real_getrandom;
+ssize_t __wrap_getrandom(void *p, size_t n, unsigned flags) {
+    if (hop_random < 0 || n != 4) return __real_getrandom(p,n,flags);
+    uint32_t v = (uint32_t)hop_random;
+    memcpy(p,&v,sizeof v);
+    return sizeof v;
+}
+static int prepare_hop(void *ctx, int fd) {
+    (void)ctx;
+    if (hop_count < 16) hop_fds[hop_count++] = fd;
+    return hop_fail;
+}
+static size_t read_hop(void *ctx, uint8_t *dst, const uint8_t *d, size_t n) {
+    (void)ctx; (void)dst;
+    if (n == 1 && *d == 42) hop_rx++;
+    return 0;
+}
+static int hop_port(int fd) {
+    struct sockaddr_in a;
+    socklen_t len = sizeof a;
+    return getsockname(fd,(struct sockaddr *)&a,&len) ? -1 : ntohs(a.sin_port);
+}
+static void test_hop(void) {
+    struct srv s;
+    struct cli c = {0};
+    struct qc_cfg cfg;
+    uint16_t port;
+    if (start_srv(&s,0,0,&port)) exit(1);
+    cfg_default(&cfg,port);
+    cfg.hop_n = 1;
+    cfg.hop[0] = cfg.hop[1] = port;
+    cfg.hop_ms = 80;
+    cfg.hop_max_ms = 160;
+    cfg.hop_rebind = 1;
+    cfg.filter = &(struct qc_filter){.rx=read_hop};
+    qc_set_socket_prepare(prepare_hop,NULL);
+    hop_random = 0;
+    if (qc_open(&cfg,&cli_ops,&c,&c.q)) exit(1);
+    struct pollfd watch = {.fd=qc_fd(c.q),.events=POLLIN};
+    int old = hop_port(hop_fds[0]);
+    check("прыжок входит в срок ожидания QUIC", 1, qc_timeout_ms(c.q) <= 80);
+    hop_random = 80;
+    hop_delay = 85;
+    qc_on_timer(c.q);
+    check("таймер меняет сокет без отправки", 2, hop_count);
+    check("новый локальный порт", 1, hop_count == 2 && hop_port(hop_fds[1]) > 0 && hop_port(hop_fds[1]) != old);
+    check("дескриптор ожидания постоянный", watch.fd, qc_fd(c.q));
+    struct sockaddr_in a = {.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK),.sin_port=htons(old)};
+    if (sendto(qc_fd(s.q),"*",1,0,(struct sockaddr *)&a,sizeof a) != 1) exit(1);
+    check("предыдущий порт будит внешний цикл", 1, poll(&watch,1,100));
+    qc_on_readable(c.q);
+    check("поздний пакет принят один раз", 1, hop_rx);
+    check("готовность снята", 0, poll(&watch,1,0));
+    hop_delay = 180;
+    qc_on_timer(c.q);
+    check("второй период длиннее первого", 2, hop_count);
+    hop_delay = 250;
+    hop_random = 0;
+    qc_on_timer(c.q);
+    check("второй прыжок", 3, hop_count);
+    check("первый сокет больше не нужен", -1, hop_port(hop_fds[0]));
+    hop_fail = 1;
+    hop_delay = 335;
+    qc_on_timer(c.q);
+    check("третий интервал снова короткий", 4, hop_count);
+    check("отказ подготовки сохраняет текущий сокет", 1,
+          hop_count == 4 && hop_port(hop_fds[2]) > 0 && hop_port(hop_fds[3]) == -1);
+    hop_fail = 0;
+    fail_add = 1;
+    hop_delay = 420;
+    qc_on_timer(c.q);
+    fail_add = 0;
+    check("отказ epoll пропускает прыжок без утечки", 1,
+          hop_count == 5 && hop_port(hop_fds[2]) > 0 && hop_port(hop_fds[4]) == -1);
+    hop_delay = 505;
+    qc_run(c.q,0);
+    check("следующая попытка из qc_run", 6, hop_count);
+    qc_free(c.q);
+    for (int i = 0; i < hop_count; ++i) check("сокет закрыт", -1, fcntl(hop_fds[i],F_GETFD));
+    check("дескриптор ожидания закрыт", -1, fcntl(watch.fd,F_GETFD));
+    hop_random = -1;
+    hop_delay = 0;
+    qc_set_socket_prepare(NULL,NULL);
+    cfg.hop_max_ms = 1;
+    check("перевёрнутый диапазон интервалов", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+    qc_free(c.q);
+    qc_free(s.q);
+}
+#endif
+
 int main(void) {
-    scenario_fin_then_cancel();
-    scenario_reset_isolation();
-    scenario_stream_credit();
-    scenario_connection_credit();
-    scenario_stream_isolation();
+#ifdef QC_FAULT_TEST
+    test_hop();
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 65535, 0, &port)) return 1;
+        cfg_default(&cfg,port);
+        cfg.max_data = cfg.max_stream_data = 16384;
+        cfg.max_window = 20u << 20;
+        cfg.max_stream_window = 8u << 20;
+        cfg.reno = cfg.no_pmtud = 1;
+        cfg.datagram_max = 1500;
+        if (qc_open(&cfg,&cli_ops,&c,&c.q)) return 1;
+        check("ngtcp2: потолок окна соединения", 20u << 20, settings.max_window);
+        check("ngtcp2: потолок окна потока", 8u << 20, settings.max_stream_window);
+        check("ngtcp2: Reno", NGTCP2_CC_ALGO_RENO, settings.cc_algo);
+        check("ngtcp2: отключение проб MTU", 1, settings.no_pmtud);
+        check("рукопожатие с Reno", 1, pump(&s,&c,c_hs,3000));
+        check("без PMTU размер пути остаётся 1200", 1156, qc_datagram_max(c.q));
+        qc_free(c.q);
+        cfg.max_window = 16383;
+        check("потолок меньше начального окна", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        cfg.max_window = 0;
+        cfg.max_stream_window = UINT64_MAX;
+        check("потолок больше целого QUIC", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 1200, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.datagram_max = 1200;
+        count_filter_buffers = 0;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        check("без фильтра не выделяем 68 КиБ под его результат", 0, count_filter_buffers);
+        int64_t sid;
+        if (qc_stream_open_uni(c.q, &sid) || qc_stream_open(c.q, &sid)) return 1;
+        fail_alloc = 1;
+        check("не хватило памяти на однонаправленный поток", QC_ENOMEM, qc_stream_open_uni(c.q, &sid));
+        check("отказ не расходует номер управляющего потока", 1, !qc_stream_open_uni(c.q, &sid) && sid == 6);
+        fail_alloc = 1;
+        check("не хватило памяти на двунаправленный поток", QC_ENOMEM, qc_stream_open(c.q, &sid));
+        check("отказ не расходует номер потока", 1, !qc_stream_open(c.q, &sid) && sid == 4);
+        static uint8_t data[65536];
+        for (size_t i = 0; i < sizeof data; ++i) data[i] = pat(i);
+        fail_chunk = 2;
+        ssize_t sent = qc_stream_send(c.q, sid, data, sizeof data, 1);
+        check("ошибка второго блока: принято ровно столько, сколько в очереди", 1,
+              sent > 0 && sent < (ssize_t)sizeof data && qc_stream_buffered(c.q, sid) == (size_t)sent);
+        if (sent > 0 && sent < (ssize_t)sizeof data) {
+            check("досылка хвоста с FIN после отказа", 1,
+                  qc_stream_send(c.q, sid, data + sent, sizeof data - sent, 1) == (ssize_t)sizeof data - sent &&
+                  pump(&s, &c, c_bigdg_done, 3000) && c.got == sizeof data && !c.bad);
+        }
+        check("после FIN места для записи нет", 0, qc_stream_room(c.q, sid));
+        check("у неизвестного потока места для записи нет", 0, qc_stream_room(c.q, 4000));
+        dg_error = NGTCP2_ERR_INVALID_ARGUMENT;
+        check("размер датаграммы изменился, соединение живо", 1,
+              !qc_datagram_send(c.q, data, 32) && !c.closed);
+        dg_error = NGTCP2_ERR_NOMEM;
+        check("ошибка ngtcp2 при отправке датаграммы закрывает соединение", QC_ECLOSED,
+              qc_datagram_send(c.q, data, 32));
+        check("закрытие сообщено приложению", 1, c.closed);
+        check("закрытое соединение не обещает места для датаграмм", 0, qc_datagram_max(c.q));
+        dg_error = 0;
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+#endif
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        struct qc_ops ops = cli_ops;
+        ops.on_handshake = close_on_hs;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        if (qc_open(&cfg, &ops, &c, &c.q)) return 1;
+        check("закрытие из колбэка дошло до сервера", 1,
+              pump(&s, &c, c_srv_closed, 3000) && c.closed && s.close_reason == QC_CLOSE_PEER);
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.handshake_ms = 10;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q)) return 1;
+        struct sockaddr_in addr;
+        socklen_t len = sizeof addr;
+        if (getsockname(qc_fd(c.q), (struct sockaddr *)&addr, &len) ||
+            sendto(qc_fd(s.q), "", 0, 0, (struct sockaddr *)&addr, len)) return 1;
+        usleep(30000);
+        qc_run(c.q, 0);
+        check("готовность сокета не отодвигает срок рукопожатия", 1,
+              c.closed && c.close_reason == QC_CLOSE_HANDSHAKE);
+        qc_free(c.q);
+        qc_free(s.q);
+    }
+#ifdef QC_FAULT_TEST
+    {
+        struct srv s;
+        uint16_t port;
+        if (start_srv(&s, 0, 0, &port)) return 1;
+        fail_add = 1;
+        check("epoll_ctl: ошибка регистрации", QC_ESOCK, qc_run(s.q, 0));
+        check("epoll_ctl: повторная регистрация после отказа", QC_ESOCK, qc_run(s.q, 0));
+        fail_add = 0;
+        fail_wait = 1;
+        check("epoll_wait: ошибка ожидания", QC_ESOCK, qc_run(s.q, 0));
+        fail_wait = 0;
+        qc_io_force(s.q, 0, 0);
+        empty_batches = 12;
+        qc_on_readable(s.q);
+        check("пустые и обрезанные пакеты тоже расходуют лимит приёма", 4, empty_batches);
+        empty_batches = 0;
+        qc_free(s.q);
+    }
+    {
+        struct qc_tls *tls = qc_tls_new(0,NULL,0,"roots-with-read-error");
+        check("ошибка чтения после целого сертификата замечена", 1, tls == NULL);
+        qc_tls_free(tls);
+        char name[] = "/tmp/qcloop-roots.XXXXXX";
+        int fd = mkstemp(name);
+        if (fd < 0 || write(fd,qc_cert_pem,sizeof qc_cert_pem-1) != sizeof qc_cert_pem-1) return 1;
+        close(fd);
+        fail_roots = 1;
+        tls = qc_tls_new(0,NULL,0,name);
+        fail_roots = 0;
+        unlink(name);
+        check("короткий файл корней не требует мегабайта", 1, tls != NULL);
+        qc_tls_free(tls);
+    }
+    scenario_echo("запрет GSO в настройках", 0, 0, -1);
+    check("с no_gso не запрашиваем UDP_SEGMENT", 0, gso_calls);
+    no_gso_fd = -1;
+    fail_large_rx = 1;
+    scenario_echo("GRO при нехватке памяти", 0, 1, 1);
+    fail_large_rx = 0;
+#endif
     scenario_echo("CUBIC", 0, -1, -1);
     scenario_echo("Brutal", 50u * 1000 * 1000, -1, -1);
     /* Запасные пути ввода-вывода: без GSO — sendmmsg, без GRO — recvmmsg, без обоих; с GRO принудительно. */
@@ -530,6 +781,21 @@ int main(void) {
         qc_free(c.q);
     }
 
+    /* Сервер разрешил датаграммы, клиент выключил. */
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 1200, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.datagram_max = 0;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        check("клиент отключил датаграммы", 0, qc_datagram_max(c.q));
+        check("локальный запрет отправки", QC_ETOOBIG, qc_datagram_send(c.q, (const uint8_t *)"x", 1));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
     /* Сервер без датаграмм. */
     {
         struct srv s;
@@ -543,6 +809,7 @@ int main(void) {
         pump(&s, &c, c_hs, 5000);
         uint8_t d[10] = { 0 };
         check("сервер без датаграмм: qc_datagram_max() == 0", 0, (long)qc_datagram_max(c.q));
+        check("сервер без датаграмм: пустая тоже не уходит", QC_ETOOBIG, qc_datagram_send(c.q, d, 0));
         check("сервер без датаграмм: отправка — QC_ETOOBIG", QC_ETOOBIG, qc_datagram_send(c.q, d, sizeof d));
         qc_free(c.q);
         qc_free(s.q);

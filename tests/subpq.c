@@ -146,8 +146,8 @@ int main(void) {
     check_s("причина xhttp", "xhttp: обфускация не поддержана", n.skip_reason);
     check("xhttp с xPaddingBytes в extra — пригоден",
           url("type=xhttp&security=none&path=/x&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D#x", &n) == 0 && n.pad_from == 100);
-    check("xhttp с xPaddingObfsMode=true — пропущен",
-          url("type=xhttp&security=none&path=/x&extra=%7B%22xPaddingObfsMode%22%3Atrue%7D#x", &n) == 1);
+    check("xhttp с xPaddingObfsMode=true — пригоден",
+          url("type=xhttp&security=none&path=/x&extra=%7B%22xPaddingObfsMode%22%3Atrue%7D#x", &n) == 0);
 
     /* --- sing-box: outbounds --- */
     {

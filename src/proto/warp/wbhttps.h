@@ -33,6 +33,8 @@ struct wb_resp {
 
 /* 0 — ответ получен (любой статус, out заполнен); -1 — нет, почему — в why. */
 int wb_https(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn);
+struct wb_delivery { int sent, status; char retry_after[80]; };
+int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct wb_resp *out, char *why, size_t wn, struct wb_delivery *d);
 void wb_resp_free(struct wb_resp *r);
 
 #endif

@@ -73,7 +73,7 @@ trojan://пароль@хост:порт?security=tls&sni=&type=&path=&host=&…#
 
 Та же форма и те же параметры транспорта, что у `vless://` ([docs/vless.md](vless.md)): `type` (tcp,
 grpc, xhttp, ws, httpupgrade), `security` (tls, reality: `pbk`, `sid`), `sni`, `fp`, `path`, `host`,
-`serviceName`, `pcs`/`vcn` (проверка сертификата), `allowInsecure`. Пароль — весь userinfo до `@`, с
+`serviceName`, `authority`, `mode`, `extra`, `alpn`, `pcs`/`vcn` (проверка сертификата), `allowInsecure`. Пароль — весь userinfo до `@`, с
 процентным кодированием. trojan без TLS не бывает. Узел с `allowInsecure` пригоден, только если у выхода
 стоит `insecure: true`, иначе пропускается с причиной «allowInsecure: включите insecure у выхода явно» —
 как у VLESS.

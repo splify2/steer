@@ -7,12 +7,14 @@
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 #include <arpa/inet.h>
 
 #include "err.h"
 #include "xsconf.h"
 #include "xslink.h"
+#include "xsinvite.h"
 #include "xswire.h"
 #include "reality.h"
 #include "wipe.h"
@@ -66,6 +68,31 @@ static void check_report(const char *path, const char *role, const struct xs_con
 /* Проверка конфигурации без подъёма. Роль выводится из самого файла: требовать её флагом
  * значило бы дать человеку возможность ошибиться там, где ошибиться нельзя, — а признак
  * однозначен (ListenPort бывает только у хаба). */
+static int provider_check(const struct xs_conf *c, struct xs_secrets *sec, int hub) {
+    if (!c->trust.enabled) return 0;
+    char fp[12];
+    xs_key_fp(c->trust.root, fp);
+    printf("xsteer 2, корень %s, отзывов %zu\n", fp, c->trust.revoked_n);
+    if (!c->trust.chain_n && !hub) {
+        printf("без сертификата доступны заявка xlink и публичный xdown\n");
+        return 0;
+    }
+    uint8_t key[32];
+    struct xs_cert cert;
+    if (xc_x25519_public(sec->priv, key) ||
+        xs_cert_verify(&c->trust, c->trust.chain, c->trust.chain_n, key, hub, 0,
+                       (uint64_t)time(NULL), &cert)) {
+        fprintf(stderr, "отказ XSC2/XSC3, проверьте подпись, ключ, роль, срок и отзыв\n");
+        xs_conf_wipe(sec);
+        return -1;
+    }
+    size_t depth=0;
+    for (size_t j=0; j<c->trust.chain_n; j+=XS_CERT_SIZE+c->trust.chain[j+5]) depth++;
+    printf("цепочка %zu, роль %u, службы 0x%04x, действует до %llu Unix\n",
+           depth, cert.role, cert.rights, (unsigned long long)cert.end);
+    return 0;
+}
+
 int cmd_xsteer_check(const char *conf_path) {
     if (!conf_path) {
         fprintf(stderr, "steer: нужен --config ФАЙЛ\n");
@@ -85,11 +112,13 @@ int cmd_xsteer_check(const char *conf_path) {
         /* Секреты затираются ДО печати, а не после: так «в выводе нет приватного ключа»
          * становится свойством порядка операций, а не обещанием. Тот же приём, что в
          * cmd_xsteer_peers. */
+        if (provider_check(&c, &sec, 0)) return 2;
         xs_conf_wipe(&sec);
-        check_report(conf_path, "пир", &c);
+        check_report(xs_is_link(conf_path) ? "xs://" : conf_path, "пир", &c);
         return 0;
     }
     if (xs_conf_load_any(conf_path, XS_ROLE_HUB, &c, &sec, NULL, 0, NULL, err2, sizeof(err2)) == 0) {
+        if (provider_check(&c, &sec, 1)) return 2;
         xs_conf_wipe(&sec);
         check_report(conf_path, "хаб", &c);
         return 0;
@@ -111,6 +140,7 @@ int cmd_xsteer_check(const char *conf_path) {
 int cmd_xsteer_link(const char *what, const char *name) {
     struct xs_conf c;
     struct xs_secrets sec;
+
     char err[384], from_link[XS_LINK_NAME_MAX] = "";
     if (!what) {
         struct err t;
@@ -135,7 +165,7 @@ int cmd_xsteer_link(const char *what, const char *name) {
         err_print(&t);
         return 2;
     }
-    char out[XS_URI_MAX];
+    char out[XS_INVITE_MAX+1];
     int rc;
     if (was_link) {
         /* Пришла ссылка — печатаем файл. Имя из фрагмента при этом ТЕРЯЕТСЯ, и это не потеря:
@@ -144,8 +174,12 @@ int cmd_xsteer_link(const char *what, const char *name) {
          * как имя интерфейса. */
         rc = xs_conf_render(&c, &sec, out, sizeof(out), err, sizeof(err));
     } else {
-        rc = xs_link_render(&c, &sec, name && *name ? name : NULL, out, sizeof(out),
-                            err, sizeof(err));
+        if (c.trust.enabled) {
+            rc = xs_invite_export(&c,&sec,out);
+            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 131067 байт и поддержка выбранного PIN");
+        } else {
+            rc = xs_link_render(&c,&sec,name,out,sizeof(out),err,sizeof(err));
+        }
     }
     /* Секреты живут ровно до печати и ни мгновением дольше — но затереть их можно только ПОСЛЕ
      * печати: приватный ключ и есть то, что печатается. Отсюда порядок: напечатали, затёрли. */
