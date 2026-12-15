@@ -556,10 +556,10 @@ static struct conn *open_conn(void) {
  * получал SYN-ACK, а заявка висела pending навсегда — ни RST, ни повторной попытки. Теперь соединение
  * принято сокетом: без установщиков оно сбрасывается сразу, RST — клиенту. */
 static void t_no_connectors(void) {
-    g_refuse_threads = 1;
     struct flow_key k = cli_key();
     int sv[2];
     if (cli_pair_tcp(sv) != 0) { check(0, "I-322: стенд — пара сокетов"); return; }
+    g_refuse_threads = 1;
     struct conn *c = conn_accept(sv[0], &k, &g_tun);
     int end = cli_end(sv[1]);
     close(sv[1]);
