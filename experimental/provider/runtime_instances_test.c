@@ -308,12 +308,27 @@ int main(void)
     wait_quiet(&b);
     int64_t deadline = request_stop(&b);
     finish_stop(&b, flow_b, deadline);
+    /* Both owners can be cancelling at once, with the original listener IDs
+     * reused for the opposite policies. Resume the second owner first. */
+    uint16_t new_a = start(&a, target_b);
+    uint16_t new_b = start(&b, target_a);
+    eof(socks(new_a, target_a, 2), loop_now_ms() + IO_MS);
+    eof(socks(new_b, target_b, 2), loop_now_ms() + IO_MS);
+    struct flow swapped_a = open_flow(new_a, target_b, listener_b);
+    struct flow swapped_b = open_flow(new_b, target_a, listener_a);
+    concurrent(swapped_a, swapped_b);
+    wait_quiet(&a);
+    wait_quiet(&b);
+    int64_t deadline_a = request_stop(&a);
+    int64_t deadline_b = request_stop(&b);
+    finish_stop(&b, swapped_b, deadline_b);
+    finish_stop(&a, swapped_a, deadline_a);
     assert(!close(listener_a) && !close(listener_b));
     check_resources(initial);
 #ifdef STEER_RUNTIME_ASAN
     assert(!__lsan_do_recoverable_leak_check());
 #endif
-    printf("runtime instances: PASS (%u cycles, stop < %u ms, baseline fd/thread %u/%u"
+    printf("runtime instances: PASS (%u cycles + overlapping teardown, stop < %u ms, baseline fd/thread %u/%u"
 #ifdef STEER_RUNTIME_ASAN
            ", heap %zu bytes; LSan clean"
 #endif
