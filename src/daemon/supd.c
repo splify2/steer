@@ -127,6 +127,7 @@
 #include "awg.h"
 #include "table_ack.h"
 #include "ownergate.h"
+#include "xsipc.h"
 
 #define LOG_SW "steer[warn] supervise: "
 /* Таблицы, не забранные резолвером: резолвер, у которого в очереди лежит больше восьми таблиц
@@ -597,7 +598,10 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
      * Узлы, устройства, приговоры выходам и health у неё не бывают: чужое по смыслу пропускается. */
     if (h->service && strcmp(e.ev, "up") && strcmp(e.ev, "down") && strcmp(e.ev, "state") && strcmp(e.ev, "ready"))
         return;
-    if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
+    if (!strcmp(e.ev, XSIPC_READY)) {
+        if (h->hello && !strcmp(h->plugin, "xsteer") && evline_int(&e, "v", &v) && v == 1)
+            h->xs_path_ready = 1;
+    } else if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
         if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         st->up = 1;
         st->known = 1;
@@ -1744,14 +1748,15 @@ static int start_one(struct helper *h, void *arg) {
             return -1;
         }
         if (h->plugin[0]) h->nomod_logged = 0;
-        h->hello = h->rejected = 0;
+        h->hello = h->rejected = h->xs_path_ready = 0;
         h->mver[0] = '\0';
         int p[2];
         const struct plugin *pl = h->plugin[0] ? plugin_find(h->plugin) : NULL;
-        int duplex = 0;
+        int duplex = !h->service && !strcmp(h->plugin, "xsteer");
         for (size_t i = 0; pl && i < pl->cmd_n; i++)
             duplex |= pl->cmd[i].ctl_context;
         static unsigned long long seq;
+        h->owner_run[0] = 0;
         if (duplex)
             snprintf(h->owner_run, sizeof h->owner_run, "%ld:%llu:%llu", (long)getpid(), proc_start(getpid()), ++seq);
         if (duplex ? socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, p) : pipe2(p, O_CLOEXEC)) return -1;

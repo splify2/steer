@@ -170,6 +170,7 @@
 #include "jsonw.h"
 #include "ownerlease.h"
 #include "ownergate.h"
+#include "xsipc.h"
 #include "plugso.h"
 #include "wandev.h"
 #include "nftdump.h"
@@ -568,6 +569,7 @@ enum ctl_argkind {
     CA_NONE = 0,
     CA_MEMBER, /* имя или --auto */
     CA_NAME,      /* имя выхода: [A-Za-z0-9_.-], до 31 знака, не с «-» и не с «.» */
+    CA_XNODE,     /* имя из каталога xsteer, страна или auto */
     CA_TARGET,    /* адрес или имя для explain: ещё «:» и «/», до 253 знаков */
     CA_DMAP,      /* параметры одной страницы dns-map */
     CA_INT,       /* целое в [lo, hi] */
@@ -671,6 +673,8 @@ struct conn {
     size_t off;
     size_t drained;
     struct job job;
+    int path_fd;              /* xsteer-path: одноразовый сокет ответа */
+    char path_run[80];        /* поколение помощника, которому ушёл запрос */
     /* Между шагами apply/check/reload. */
     char tmp[PATH_MAX];
     struct cbuf old;
@@ -761,6 +765,7 @@ static void ctl_do_list_files(struct conn *c, struct cbuf *r);
 static void ctl_do_rm_file(struct conn *c, struct cbuf *r);
 static void mem_select(struct conn *c, struct cbuf *r);
 static void mem_helper(struct conn *c, struct cbuf *r);
+static void st_xsteer_path(struct conn *c);
 static void st_apply(struct conn *c);
 static void st_check(struct conn *c);
 static void st_reload(struct conn *c);
@@ -802,6 +807,8 @@ static const struct ctl_cmd CTL_CMDS[] = {
     {"reload",      NULL, NULL, st_reload, 0, 0, 0, {{0}}, 0, 1, 1},
     {"conns",       NULL, mem_conns, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"helper",      NULL, mem_helper, NULL, 0, 1, 1, {{CA_NAME, NULL, NULL, 0, 0}}, 0, 0, 0},
+    {"xsteer-path", NULL, NULL, st_xsteer_path, 0, 1, 2,
+        {{CA_NAME, NULL, NULL, 0, 0}, {CA_XNODE, NULL, NULL, 0, 0}}, 15, 0, 1},
     {"dns-log",     NULL, mem_dns, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"dns-map",     NULL, mem_dns, NULL, 0, 0, 1, {{CA_DMAP, NULL, NULL, 0, 0}}, 0, 0, 0},
     {"put-file",    NULL, ctl_do_put_file, NULL, CTL_FILE_MAX, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 0},
@@ -874,8 +881,9 @@ static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
         if (!strcmp(w,"--auto")) return NULL;
         /* fall through */
     case CA_NAME:
+    case CA_XNODE:
     case CA_TARGET: {
-        size_t lim = a->kind == CA_TARGET ? 253 : 31;
+        size_t lim = a->kind == CA_TARGET || a->kind == CA_XNODE ? 253 : 31;
         if (!n || n > lim) return "слишком длинное или пустое";
         if (w[0] == '-' || w[0] == '.') return "не может начинаться с «-» или «.»";
         for (size_t i = 0; i < n; i++) {
@@ -1702,6 +1710,106 @@ static void mem_helper(struct conn *c, struct cbuf *r) {
         code = 1;
     }
     mem_end(&m, r, code);
+}
+
+/* Не ждать рукопожатия в цикле демона. Ответ и таймер завершают тот же
+ * запрос очереди записи. Поздний ответ остаётся на закрытой паре. */
+static void path_finish(struct conn *c, const char *why, const struct xsipc_reply *a) {
+    if (c->path_fd >= 0) {
+        loop_fd_del(c->srv->l, c->path_fd);
+        close(c->path_fd);
+        c->path_fd = -1;
+    }
+    struct cbuf out = {0}, err = {0};
+    if (why) cb_fmt(&err, "xsteer-path %s: %s\n", c->q.argv[0], why);
+    else {
+        cb_str(&out, "{\"out\":");
+        cb_jstr(&out, c->q.argv[0]);
+        cb_str(&out, ",\"accepted\":true,\"node\":");
+        cb_jstr(&out, a->node);
+        cb_str(&out, ",\"country\":");
+        cb_jstr(&out, a->country);
+        cb_fmt(&out, ",\"transport\":\"%s\",\"rtt_us\":%u}\n", a->quic ? "quic" : "tcp", a->rtt_us);
+    }
+    resp_run(&c->resp, why ? 1 : 0, &out, &err);
+    free(out.p);
+    free(err.p);
+    conn_reply(c);
+}
+
+static void path_reply(struct loop *l, int fd, uint32_t events, void *arg) {
+    (void)l; (void)events;
+    struct conn *c = arg;
+    struct xsipc_reply a;
+    ssize_t n = recv(fd, &a, sizeof a, MSG_DONTWAIT | MSG_TRUNC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    const struct helper *h = supd_owner(&c->srv->d, "xsteer", c->q.argv[0]);
+    const char *why = NULL;
+    if (!n || !h || strcmp(c->path_run, h->owner_run))
+        why = "клиент остановлен или сменился";
+    else if (n != sizeof a || a.magic != XSIPC_MAGIC || a.result > XSIPC_STOP || a.quic > 1 ||
+             (a.result == XSIPC_OK && !*a.node) || a.node[sizeof a.node - 1] || a.country[2] ||
+             strspn(a.node, "abcdefghijklmnopqrstuvwxyz0123456789.-") != strlen(a.node) ||
+             (*a.country && strspn(a.country, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 2))
+        why = "неверный ответ клиента";
+    else if (a.result == XSIPC_CHOICE)
+        why = "нет подходящей ноды в действующем подписанном каталоге. Проверьте имя, код страны и транспорт";
+    else if (a.result == XSIPC_CONNECT)
+        why = "не удалось подключиться к ноде, клиент повторит попытку";
+    else if (a.result == XSIPC_STOP)
+        why = "клиент останавливается";
+    path_finish(c, why, &a);
+}
+
+static const char *path_send(struct conn *c) {
+    struct ctl_srv *s = c->srv;
+    struct steerd *d = &s->d;
+    const char *name = c->q.argv[0];
+    c->path_fd = -1;
+    if (!d->have || d->err[0] || !s->on || !ctl_enabled())
+        return "нет действующей спеки или движок выключен";
+    const struct output *o = out_by_name(d->sp, name);
+    if (!o) return "выхода нет в спеке";
+    const struct plugin_kind *k = out_plugin_kind(o);
+    if (!k || strcmp(k->name, "xsteer") || strcmp(k->owner->id, "xsteer"))
+        return "нужен выход kind=xsteer";
+    const struct helper *h = supd_owner(d, "xsteer", name);
+    if (!h || !h->st.running || !h->cmd || strcmp(h->cmd, "xsteer"))
+        return "нет работающего клиента под управлением этого демона (--supervise)";
+    /* Без --apply супервизор поднимает помощников прямо по загруженной спеке. */
+    char saved[17];
+    steerd_spec_fp(plat_spec_resolve(d->spec_path), saved);
+    if (!*saved || strcmp(saved, d->fp) || !helper_matches(d->sp, o, h) ||
+        ((s->cf.apply || s->rec.valid) && (!s->rec.valid || strcmp(s->applied_source, d->fp))))
+        return "спека или параметры клиента изменились, сначала примените спеку";
+    if (!h->xs_path_ready || !*h->owner_run)
+        return "нужен запущенный клиент xsteer 2 с поддержкой xsteer-path";
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+        return "не открыть канал ответа";
+    c->path_fd = pair[0];
+    strcpy(c->path_run, h->owner_run);
+    struct xsipc_request q = {.magic = XSIPC_MAGIC};
+    if (c->q.argc == 2) strcpy(q.choice, c->q.argv[1]);
+    struct iovec iov = {&q, sizeof q};
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } buf = {0};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = buf.data, .msg_controllen = sizeof buf.data};
+    struct cmsghdr *ch = CMSG_FIRSTHDR(&m);
+    ch->cmsg_level = SOL_SOCKET;
+    ch->cmsg_type = SCM_RIGHTS;
+    ch->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(ch), &pair[1], sizeof(int));
+    int failed = loop_fd_add(s->l, pair[0], EPOLLIN, path_reply, c) ||
+                 sendmsg(h->evfd, &m, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof q;
+    close(pair[1]);
+    return failed ? "не удалось передать запрос клиенту" : NULL;
+}
+
+static void st_xsteer_path(struct conn *c) {
+    const char *why = path_send(c);
+    if (why) path_finish(c, why, NULL);
+    else loop_timer_set(c->tm, c->q.cmd->timeout_s * 1000L);
 }
 
 /* Резолвер отвечает из памяти. Демон ждёт до трёх секунд у журнала, до одной у dns-map. */
@@ -3208,6 +3316,10 @@ static void conn_read_req(struct conn *c) {
         if (!nl) continue;
         if (c->line_n && c->line[c->line_n - 1] == '\r') c->line_n--;
         c->line[c->line_n] = '\0';
+        if (memchr(c->line, 0, c->line_n)) {
+            conn_refuse(c, NULL, "bad-request", "нулевой байт в строке запроса");
+            return;
+        }
         c->have_line = 1;
         if (conn_parse(c) != 0) return;
         if (!c->q.cmd->body) { conn_dispatch(c); return; }
@@ -3222,6 +3334,10 @@ static void conn_timer(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct conn *c = arg;
     switch (c->st) {
+    case C_RUN:
+        if (c->q.cmd->start == st_xsteer_path)
+            path_finish(c, "истёк срок ожидания ответа клиента, проверьте состояние через helper", NULL);
+        break;
     case C_REQ:
         if (c->have_line)
             conn_refuse(c, c->q.cmd->name, "bad-request", "тело не пришло целиком за 5 секунд");

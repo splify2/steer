@@ -33,6 +33,7 @@ import (
 )
 
 type fdHub struct {
+	router                      bool
 	priv                        [32]byte
 	trust                       provider.Trust
 	update, revoke              []byte
@@ -105,6 +106,10 @@ func (h *fdHub) serve(c *tls.Conn) {
 			if !active && wire.MTUValue(body) > 0 {
 				active = true
 				h.activated.Add(1)
+				if h.router {
+					io.Copy(io.Discard, c)
+					return
+				}
 			}
 			if wire.ProbeSize(body) > 0 {
 				probes++
@@ -183,6 +188,7 @@ func fdChain() {
 		hubs[i].trust = provider.Trust{Root: [32]byte(root), Chain: chain}
 		d.Nodes = append(d.Nodes, xlink.Node{Name: name, Key: pub, Addr: netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", 443+i)), Modes: 1, Country: []string{"DE", "FR"}[i]})
 	}
+	d.Nodes[0].Load = 80 // auto должен предпочесть вторую ноду начальной
 	d.Nodes[1].Rate = 500000
 	d.Main = d.Nodes[0].Key
 	nodes, err := d.Sign(sk)
@@ -258,4 +264,5 @@ AllowedIPs = 0.0.0.0/0
 		panic("сохранён неверный профиль")
 	}
 	fmt.Println("xs_run_fd: TLS, Delivery, выбор FR, продление и подписанный отзыв устройства прошли")
+	routerChain(cfg, &hubs, raw)
 }

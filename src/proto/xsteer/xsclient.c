@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <arpa/inet.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 
 #include <netinet/in.h>
@@ -32,6 +33,7 @@
 #include "xsservice.h"
 #include "xschannel.h"
 #include "xsfd.h"
+#include "xsipc.h"
 #include "xsqos.h"
 #include "xsrate.h"
 #include <sys/uio.h>
@@ -266,6 +268,7 @@ struct spoke {
     uint32_t hub_addr;
     int hub_port;
     long long handshake_at;
+    uint32_t hello_rtt_us;
     /* Сколько раз это соединение поднималось ЗАНОВО за жизнь процесса, и почему в последний раз.
      *
      * ЗАЧЕМ СЧИТАТЬ. Восстановление туннеля после обрыва теперь происходит само и быстро — и
@@ -385,6 +388,7 @@ struct xs_runtime {
     int wake[XS_CONNS_MAX][2];
     _Atomic unsigned generation;
     unsigned network;
+    int rebuilding, reply_fd; /* под lock, только основной путь клиента роутера */
     _Atomic int history_dirty;
     _Atomic int target, updating, stop, blocked, busy, refresh, dirty;
     _Atomic int live[XS_CONNS_MAX];
@@ -407,6 +411,7 @@ static void wake_main(struct xs_runtime *r) {
 struct xs_fd_control {
     pthread_mutex_t lock;
     struct xs_runtime *run;
+    int ipc, incoming, stop_fd; /* канал роутера, сокет ответа и остановка обработчика */
 };
 static char *profile_path;
 static int run_group(struct spoke *,struct xs_fd_control *,const struct xs_fd_events *);
@@ -499,7 +504,10 @@ static void record_down(struct spoke *s,int code,const char *why) {
         s->last_down_code=code;
         s->resets++;
     }
-    if (!s->app) evline_emit("down","why",EVLINE_STR,why,"code",EVLINE_INT,(long)code,(const char *)NULL);
+    /* В xsteer 2 дополнительные соединения при смене пути засыпают.
+     * Их поздний down не должен отменять up основного соединения. */
+    if (!s->app && (!s->run || !s->conn_id))
+        evline_emit("down","why",EVLINE_STR,why,"code",EVLINE_INT,(long)code,(const char *)NULL);
     engine_log(s,!!code,code,why);
 }
 
@@ -1352,22 +1360,65 @@ static int spoke_conns(void) {
 
 static void *worker_main(void *arg);
 
-/* Что делать соединению, которое не поднялось.
- *
- * Воркер 0 УХОДИТ, и процесс с ним: подъём заново — дело procd, и его пауза respawn заодно не
- * даёт молотить сеть, которой ещё нет. Это поведение было единственным, пока соединение было
- * одно, и менять его нельзя — на нём стоит и сторож, и respawn.
- *
- * Остальные ЖДУТ и пробуют снова: уронить процесс из-за второго соединения значило бы, что
- * лишний поток сделал туннель ХУЖЕ, чем без него — работающее соединение 0 умерло бы вместе с
- * ним. Пауза та же, что у respawn у procd, чтобы ритм попыток был одинаковым. */
+/* RTT берём у нового транспорта после рукопожатия. В каталоге хранится
+ * оценка провайдера, она нужна для выбора, а не для отчёта о связи. */
+static void router_reply(int fd, unsigned result, const struct spoke *s) {
+    struct xsipc_reply a = {.magic=XSIPC_MAGIC, .result=result};
+    if (s) {
+        const struct xp_list *list=&s->path.list;
+        for (unsigned i=0;i<list->count;i++)
+            if (!memcmp(list->node[i].key,s->hub_pub,32)) {
+                strcpy(a.country,list->node[i].country);
+                break;
+            }
+        if (*s->conf->trust.expected) strcpy(a.node,s->conf->trust.expected);
+        else for (int i=0;i<6;i++) snprintf(a.node+2*i,3,"%02x",s->hub_pub[i]);
+        a.quic=s->quic;
+        a.rtt_us=xp_stats(s->st->fd).rtt;
+        /* TLS отдаёт локальную пару, на ней нет TCP_INFO. */
+        if (!a.rtt_us) a.rtt_us=s->hello_rtt_us;
+    }
+    send(fd,&a,sizeof a,MSG_NOSIGNAL|MSG_DONTWAIT);
+    close(fd);
+}
+
+/* Выбор мог поступить во время предыдущего рукопожатия. Ответить можно
+ * только за поколение, которое уже принял основной воркер. */
+static int path_attempt(struct spoke *s) {
+    struct xs_runtime *r=s->run;
+    if (!r || s->app || s->conn_id) return 0;
+    int fd=-1;
+    pthread_mutex_lock(&r->lock);
+    int retry=r->rebuilding;
+    if (retry && s->generation==r->generation && !r->stop) {
+        fd=r->reply_fd;
+        r->reply_fd=-1;
+        if (s->up) r->rebuilding=0;
+    }
+    pthread_mutex_unlock(&r->lock);
+    if (fd>=0) router_reply(fd,s->up ? XSIPC_OK : XSIPC_CONNECT,s->up ? s : NULL);
+    return retry;
+}
+
+/* При обычном отказе основного соединения процесс перезапускает
+ * супервизор. Дополнительные воркеры всегда повторяют попытку сами. */
 static int worker_give_up(struct spoke *s) {
     if (s->app) {
         struct pollfd f={.fd=s->app->stop,.events=POLLIN};
         for (int i=0;i<10 && !s->run->stop;i++) if (poll(&f,1,100)>0) break;
         return 0;
     }
-    if (!s->conn_id) return 1;
+    if (!s->conn_id) {
+        /* Не терять TUN и управление, если выбранная нода не ответила.
+         * Следующий выбор прерывает паузу, даже пока нет связи. */
+        if (!path_attempt(s)) return 1;
+        struct pollfd wake={s->run->wake[0][0],POLLIN,0};
+        if (poll(&wake,1,5000)>0) {
+            char buf[128];
+            while (read(wake.fd,buf,sizeof buf)>0) {}
+        }
+        return 0;
+    }
     struct timespec ts = { 5, 0 };
     nanosleep(&ts, NULL);
     return 0;
@@ -1470,7 +1521,22 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
     if (g_conns > 1)
         fprintf(stderr, LOG_I "%s: соединений к хабу %d (по одному на ядро), очередей TUN %d\n",
                 dev, g_conns, nq);
-    if (s->conf->trust.enabled) return run_group(g_sp,NULL,NULL);
+    if (s->conf->trust.enabled) {
+        struct xs_fd_control *ctl=NULL;
+        const char *event=getenv("STEER_EVENT_FD");
+        if (!managed && event && evline_enabled()) {
+            int fd=atoi(event), type;
+            socklen_t len=sizeof type;
+            if (!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_SEQPACKET) {
+                ctl=xs_fd_new();
+                if (ctl) ctl->ipc=fd;
+                else fprintf(stderr,LOG_W "нет памяти для управления путём\n");
+            }
+        }
+        int rc=run_group(g_sp,ctl,NULL);
+        xs_fd_free(ctl);
+        return rc;
+    }
     pthread_t th[XS_CONNS_MAX];
     for (int i = 1; i < g_conns; i++)
         if (xs_thread(&th[i], worker_main, &g_sp[i]) != 0) {
@@ -1787,6 +1853,11 @@ static int stream_dial(struct spoke *s) {
 /* Перед заменой сверяем ключ и подписанные поля с предыдущей версией. */
 static int replace_profile(const struct xs_conf *before,struct xs_conf *after,struct xs_secrets *sec) {
     if (!profile_path || !strcmp(profile_path,"-")) return 0;
+    /* Один файл может питать несколько выходов. Выбор в запущенном
+     * клиенте локален, на диск по-прежнему идут обновления xlink. */
+    if (!memcmp(before->trust.root,after->trust.root,32) && !strcmp(before->sni,after->sni) &&
+        before->trust.chain_n==after->trust.chain_n && !memcmp(before->trust.chain,after->trust.chain,after->trust.chain_n) &&
+        before->nodes_n==after->nodes_n && !memcmp(before->nodes,after->nodes,after->nodes_n)) return 0;
     struct stat st;
     if (lstat(profile_path,&st) || !S_ISREG(st.st_mode)) return -1;
     struct xs_conf *disk=calloc(1,sizeof *disk);
@@ -1971,6 +2042,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
         fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc);
         return rc;
     }
+    uint64_t hello_at=xp_us();
     if (xs_stream_write_raw(s->st, s->txb, hn) != 0) {
         fprintf(stderr, LOG_W "Hello не ушёл: %s\n", strerror(errno));
         xs_hs_wipe(&hs);
@@ -2017,6 +2089,8 @@ static int stream_handshake(struct spoke *s, const char *dev) {
         an += XS_REC_HDR + rn;
         xs_stream_drop(s->st, XS_REC_HDR + rn);
     }
+    uint64_t elapsed=xp_us()-hello_at;
+    s->hello_rtt_us=elapsed>UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
     size_t used = 0;
     rc = xs_hs_client_finish(&hs, acc, an, &s->tx, &s->rx, &used);
     if (rc != 0) {
@@ -2069,7 +2143,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     if (!nmtu || stream_record(s,rec,nmtu)) return -1;
     s->mtu_told=s->mtu_agreed;
     s->up = 1;
-    if (!s->app) xs_emit_up(s);
+    if (!s->app && (!s->run || !s->conn_id)) xs_emit_up(s);
 
     s->handshake_at = xs_now_ms();
     s->stream_rx = s->handshake_at;
@@ -2452,9 +2526,10 @@ static void *stream_main(struct spoke *s) {
                     s->path.list.count=0;
                 if (snapshot->node_kbps && !snapshot->receive_kbps) s->channel.receive_kbps=0;
                 state_write(s);
+                path_attempt(s);
                 continue;
             }
-            if (s->up) stream_down_why(s,XS_DOWN_NONE,moved ? "смена сети" : "смена выхода или политики доверия");
+            if (s->up) stream_down_why(s,XS_DOWN_NONE,moved ? "перестроение пути" : "смена выхода или политики доверия");
             if (inet_pton(AF_INET,snapshot->peer->endpoint,&s->hub_addr)!=1) break;
             s->hub_port=snapshot->peer->endpoint_port;
             memcpy(s->hub_pub,snapshot->peer->pub,32);
@@ -2531,6 +2606,7 @@ static void *stream_main(struct spoke *s) {
             }
             if (!s->conn_id) plateau = (struct plateau){0};
             state_write(s);
+            path_attempt(s);
             last_state=xs_now_ms();
             if (adaptive && generation!=run->generation) continue;
         }
@@ -3360,10 +3436,12 @@ int cmd_xsteer_peers(const struct pk_out *po, const char *conf_path) {
 struct xs_fd_control *xs_fd_new(void) {
     struct xs_fd_control *c=calloc(1,sizeof *c);
     if (c && pthread_mutex_init(&c->lock,NULL)) { free(c); return NULL; }
+    if (c) c->ipc=c->incoming=c->stop_fd=-1;
     return c;
 }
 void xs_fd_free(struct xs_fd_control *c) {
     if (!c) return;
+    if (c->stop_fd>=0) close(c->stop_fd);
     pthread_mutex_destroy(&c->lock);
     free(c);
 }
@@ -3377,15 +3455,24 @@ static int command(struct xs_fd_control *ctl,const char *choice,int reconnect) {
         pthread_mutex_lock(&r->lock);
         struct xs_conf *selected=NULL;
         if (choice && (selected=malloc(sizeof *selected))) *selected=r->published;
-        if (!choice || (selected && !xs_select_node(selected,choice))) {
+        if (!r->stop && (!choice || (selected && !xs_select_node(selected,choice)))) {
             if (choice) {
+                if (!strcmp(choice,"auto")) selected->fixed_endpoint=0;
                 r->history_dirty=0;
                 r->published=*selected;
                 xs_history_load(&r->published,r->cache);
                 r->dirty=1;
             }
             if (reconnect) {
-                if (!choice) r->network++;
+                /* Повторный выбор той же ноды на роутере тоже требует
+                 * нового рукопожатия, даже если compatible_path вернул бы 1. */
+                if (!choice || ctl->incoming>=0) r->network++;
+                if (ctl->incoming>=0) {
+                    if (r->reply_fd>=0) close(r->reply_fd);
+                    r->reply_fd=ctl->incoming;
+                    ctl->incoming=-1;
+                    r->rebuilding=1;
+                }
                 r->generation++;
                 wake_main(r);
             }
@@ -3405,6 +3492,54 @@ int xs_fd_select(struct xs_fd_control *c,const char *choice) {
 int xs_fd_network_changed(struct xs_fd_control *c) { return command(c,NULL,1); }
 int xs_fd_refresh(struct xs_fd_control *c) { return command(c,NULL,0); }
 
+/* Только этот поток читает обратное направление STEER_EVENT_FD.
+ * После принятия команды сокетом ответа владеет run под его lock. */
+static void *router_commands(void *arg) {
+    struct xs_fd_control *ctl=arg;
+    struct pollfd fds[]={{ctl->ipc,POLLIN,0},{ctl->stop_fd,POLLIN,0}};
+    for (;;) {
+        if (poll(fds,2,-1)<0) {
+            if (errno==EINTR) continue;
+            break;
+        }
+        if (fds[1].revents) break;
+        struct xsipc_request q;
+        struct iovec iov={&q,sizeof q};
+        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } buf;
+        struct msghdr m={.msg_iov=&iov,.msg_iovlen=1,.msg_control=buf.data,.msg_controllen=sizeof buf.data};
+        ssize_t n=recvmsg(ctl->ipc,&m,MSG_CMSG_CLOEXEC);
+        if (n<0) {
+            if (errno==EINTR || errno==EAGAIN) continue;
+            break;
+        }
+        int fd=-1,extra=0;
+        for (struct cmsghdr *ch=CMSG_FIRSTHDR(&m); ch; ch=CMSG_NXTHDR(&m,ch)) {
+            if (ch->cmsg_level!=SOL_SOCKET || ch->cmsg_type!=SCM_RIGHTS) continue;
+            for (size_t i=0;i+sizeof(int)<=ch->cmsg_len-CMSG_LEN(0);i+=sizeof(int)) {
+                int right;
+                memcpy(&right,CMSG_DATA(ch)+i,sizeof right);
+                if (fd<0) fd=right;
+                else { close(right); extra=1; }
+            }
+        }
+        if (n<=0) { if (fd>=0) close(fd); break; }
+        if (fd<0) continue;
+        struct pollfd peer={fd,0,0};
+        if (extra || n!=sizeof q || (m.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) ||
+            q.magic!=XSIPC_MAGIC || q.choice[sizeof q.choice-1] || poll(&peer,1,0)!=0) {
+            close(fd);
+            continue;
+        }
+        ctl->incoming=fd;
+        int rc=*q.choice ? xs_fd_select(ctl,q.choice) : xs_fd_network_changed(ctl);
+        if (rc) {
+            ctl->incoming=-1;
+            router_reply(fd,*q.choice ? XSIPC_CHOICE : XSIPC_STOP,NULL);
+        }
+    }
+    return NULL;
+}
+
 static int run_group(struct spoke *sp,struct xs_fd_control *ctl,const struct xs_fd_events *events) {
     struct xs_runtime *r=calloc(1,sizeof *r);
     if (!r) return 1;
@@ -3423,8 +3558,10 @@ static int run_group(struct spoke *sp,struct xs_fd_control *ctl,const struct xs_
     r->published=*sp->conf;
     r->target=1;
     r->generation=1;
+    r->reply_fd=-1;
     int active=0, updater=0, count=sp->conf->trust.enabled ? XS_CONNS_MAX : 1;
-    pthread_t workers[XS_CONNS_MAX],th;
+    int listening=0;
+    pthread_t workers[XS_CONNS_MAX],th,listener;
     struct xq_table *flows=count>1 ? xq_create() : NULL;
     r->wake[0][0]=-1;
     if (count>1 && (!flows || pipe2(r->wake[0],O_NONBLOCK|O_CLOEXEC))) goto done;
@@ -3456,12 +3593,24 @@ static int run_group(struct spoke *sp,struct xs_fd_control *ctl,const struct xs_
         if (xs_thread(&th,profile_loop,sp)) goto done;
         updater=1;
     }
+    if (ctl && ctl->ipc>=0) {
+        ctl->stop_fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+        listening=ctl->stop_fd>=0 && !xs_thread(&listener,router_commands,ctl);
+        if (listening) evline_emit(XSIPC_READY,"v",EVLINE_INT,1L,(const char *)NULL);
+        else fprintf(stderr,LOG_W "не удалось запустить обработчик xsteer-path\n");
+    }
     rc=stream_main(sp) ? 1 : 0;
 done:
     pthread_mutex_lock(&r->lock);
     r->stop=1;
     pthread_cond_broadcast(&r->changed);
     pthread_mutex_unlock(&r->lock);
+    if (listening) {
+        uint64_t one=1;
+        while (write(ctl->stop_fd,&one,sizeof one)<0 && errno==EINTR) {}
+        pthread_join(listener,NULL);
+    }
+    if (r->reply_fd>=0) router_reply(r->reply_fd,XSIPC_STOP,NULL);
     if (ctl) {
         pthread_mutex_lock(&ctl->lock);
         if (ctl->run==r) ctl->run=NULL;

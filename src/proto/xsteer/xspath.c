@@ -448,7 +448,7 @@ bad:
 }
 
 /* По коду страны выбираем наименее загруженную ноду, при равенстве — меньший RTT.
- * Произвольные адреса в выбор не попадают. */
+ * auto снимает фильтр страны. Произвольные адреса в выбор не попадают. */
 int xs_select_node(struct xs_conf *c, const char *choice) {
     struct xp_list *l=malloc(sizeof *l);
     const struct xp_node *best=NULL;
@@ -460,7 +460,7 @@ int xs_select_node(struct xs_conf *c, const char *choice) {
         if (!strcmp(c->transport,"tcp") && !(v->modes&1)) continue;
         if (!strcmp(c->transport,"quic") && !(v->modes&2)) continue;
         if (!strcmp(v->name,choice)) { best=v; break; }
-        if (!*v->country || strcmp(v->country,choice)) continue;
+        if (strcmp(choice,"auto") && (!*v->country || strcmp(v->country,choice))) continue;
         if (!best || v->load<best->load || (v->load==best->load && v->rtt<best->rtt)) best=v;
     }
     if (!best) goto done;

@@ -58,7 +58,7 @@ int xs_fd_nodes(const char *profile, size_t len,
 struct xs_fd_control;
 struct xs_fd_control *xs_fd_new(void);
 void xs_fd_free(struct xs_fd_control *); /* после завершения всех вызовов */
-/* Из любого потока. Имя ноды или код страны проверяется по каталогу.
+/* Из любого потока. Имя ноды, код страны или auto — выбор по каталогу.
  * 0 — принято, -1 — нет запущенного клиента или неверный выбор. */
 int xs_fd_select(struct xs_fd_control *, const char *choice);
 int xs_fd_network_changed(struct xs_fd_control *);

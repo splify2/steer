@@ -135,6 +135,7 @@ struct helper {
 
     /* Демон: труба событий (конец чтения; -1 — нет) и недочитанная строка. */
     char owner_run[80];
+    int xs_path_ready;            /* этот процесс объявил приём XSP1 */
     int evfd;
     int ev_discard;              /* слишком длинная строка: пропускать до её LF */
     size_t evlen;
