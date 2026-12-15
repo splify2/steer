@@ -457,3 +457,24 @@ socks-outbound-udp-guest-test: $(BUILD)/socks-udp-contract-test $(BUILD)/socks-u
 .PHONY: wg-recovery-guest-test
 wg-recovery-guest-test: $(BUILD)/steer-prototype-wg-netns $(BUILD)/steer-prototype $(BUILD)/wg-commit-fault.so
 	$(PYTHON) -B wg_recovery_guest_test.py "$(POWER_TEST_KERNEL)" $^
+
+# D1. Isolated host-side TLS 1.3, explicit server-enabled wolfSSL only.
+D1_SRC = $(HOST_SRC) $(PROTOCOLS)/src/vless/datagram.c vless_loopback.c
+D1_HEADERS = $(wildcard *.h $(PROTOCOLS)/src/vless/*.h $(PROTOCOLS)/src/socks5/*.h)
+D1_LEGACY = $(PROTOCOLS)/legacy/vless/src/proto/vless
+$(BUILD)/vless-legacy-client: vless_legacy_client_test.c $(D1_LEGACY)/vless_proto.c $(D1_LEGACY)/vless_proto.h | $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -I$(D1_LEGACY) $< $(D1_LEGACY)/vless_proto.c $(LDFLAGS) -o $@
+$(BUILD)/vless-loopback-plain: $(D1_SRC) $(D1_HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 $(D1_SRC) $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/vless-loopback-tls: $(D1_SRC) lab_tls.c inbound_tls.c $(D1_HEADERS) $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	@test -s "$(WOLFSSL_SERVER_LIB).cflags"
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 -DSTEER_LAB_VLESS_TLS $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
+	    $(D1_SRC) lab_tls.c inbound_tls.c $(LDFLAGS) "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
+.PHONY: lab-vless-inbound-xray-test
+lab-vless-inbound-xray-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-legacy-client
+	$(PYTHON) -B vless_inbound_xray_test.py --plain $(BUILD)/vless-loopback-plain \
+	    --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-legacy-client --xray "$(XRAY)"
+.PHONY: lab-vless-udp-guest-test
+lab-vless-udp-guest-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls
+	$(PYTHON) -B vless_udp_guest_test.py --kernel "$(POWER_TEST_KERNEL)" --xray "$(XRAY)" \
+	    --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls

@@ -7,6 +7,12 @@
 #include "loop.h"
 #include "codec.h"
 #include "vless/inbound.h"
+#ifdef STEER_LAB_VLESS_D1
+#include "vless/datagram.h"
+#endif
+#ifdef STEER_LAB_VLESS_TLS
+#include "lab_tls.h"
+#endif
 #include "loopback_host.h"
 #include "route_dial.h"
 #include "route_stream.h"
@@ -197,7 +203,7 @@ struct listener {
     int retiring;
 #endif
 };
-enum phase { HANDSHAKE, REPLY, DIALING, RELAY, CLOSING, UDP_CONTROL };
+enum phase { HANDSHAKE, REPLY, DIALING, RELAY, CLOSING, UDP_CONTROL, VL_PACKETS };
 struct client;
 struct direction {
     struct client *client;
@@ -207,6 +213,9 @@ struct direction {
     int pending, completed, writing, eof, finishing, finished;
 };
 struct host {
+#ifdef STEER_LAB_VLESS_TLS
+    struct steer_lab_tls_server *tls_server;
+#endif
     struct loop *loop;
     struct steer_pv1_host *buffers;
     const struct steer_pv1_buffer_api *buffer_api;
@@ -319,6 +328,10 @@ struct client {
 #endif
     struct s5_codec codec;
     struct vl_decoder vless;
+#ifdef STEER_LAB_VLESS_D1
+    struct vl_datagrams packets;
+    int packet_fd, packet_armed;
+#endif
     struct steer_pv1_endpoint source;
     uint8_t source_bytes[16];
     struct steer_pv1_async_start route;
@@ -385,6 +398,11 @@ static void close_client(struct client *c)
 {
     if (!c->live || c->phase == CLOSING) return;
     c->phase = CLOSING;
+#ifdef STEER_LAB_VLESS_D1
+    if (c->packet_armed) loop_fd_del(c->host->loop, c->packet_fd);
+    if (c->packet_fd >= 0) close(c->packet_fd);
+    c->packet_fd = -1;
+#endif
 #ifdef STEER_PROTOTYPE_SOCKS_UDP
     if(c->udp)steer_socks_datagram_stop(c->udp);
 #endif
@@ -670,6 +688,85 @@ static void monitor_control(struct client *c)
     (void)submit(&c->directions[0],c->down,0,0,c->host->chunk);
 }
 #endif
+#ifdef STEER_LAB_VLESS_D1
+/* One connected, loopback-only UDP socket per admitted lab stream. Only
+ * the host sees the fd. No datagram or session is shared across clients. */
+static int vl_endpoint(struct client *c)
+{
+    const struct vl_request *r = &c->packets.target;
+    struct steer_pv1_flow_metadata flow = client_flow(c);
+    struct steer_pv1_endpoint dest = {.size = sizeof dest, .version = STEER_PV1_DRAFT_LAYOUT,
+        .tag = r->address_type == 1 ? STEER_PV1_ENDPOINT_IPV4 : STEER_PV1_ENDPOINT_IPV6,
+        .address = {r->address, (uint32_t)r->address_length}, .port = r->port};
+    struct steer_policy_input in = {flow.generation, flow.inbound_id, flow.principal_id, &dest};
+    struct steer_policy_decision decision;
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons(r->port),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons(r->port),
+                              .sin6_addr = in6addr_loopback};
+    const struct sockaddr *peer;
+    socklen_t len;
+    if (r->address_type == 1 && r->address_length == 4 && !memcmp(r->address, &v4.sin_addr, 4)) {
+        peer = (const struct sockaddr *)&v4; len = sizeof(v4);
+    } else if (r->address_type == 3 && r->address_length == 16 && !memcmp(r->address, &v6.sin6_addr, 16)) {
+        peer = (const struct sockaddr *)&v6; len = sizeof(v6);
+    } else return 0;
+    if (steer_policy_evaluate(c->generation->policy, &in, &decision).code ||
+        decision.action != STEER_POLICY_DIRECT) return 0;
+    c->packet_fd = socket(peer->sa_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    return c->packet_fd >= 0 && !connect(c->packet_fd, peer, len);
+}
+static void vl_received(struct loop *l, int fd, uint32_t events, void *arg)
+{
+    struct client *c = arg;
+    size_t off = c->vless.request.command == 3 ? 8 : 2;
+    uint8_t *p = view(c, 1);
+    ssize_t n;
+    (void)events;
+    if (!p) return;
+    do { n = recv(fd, p + off, VL_PACKET_LIMIT, MSG_TRUNC); } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n <= 0 || n > VL_PACKET_LIMIT ||
+        vl_datagram_header(c->vless.request.command, (size_t)n, p, off) != off) {
+        close_client(c); return;
+    }
+    loop_fd_del(l, fd);
+    c->packet_armed = 0;
+    (void)submit(&c->directions[1], c->down, 1, 0, (uint32_t)(n + off));
+}
+static void vl_watch(struct client *c)
+{
+    if (loop_fd_add(c->host->loop, c->packet_fd, EPOLLIN, vl_received, c)) close_client(c);
+    else c->packet_armed = 1;
+}
+static void vl_input(struct client *c)
+{
+    uint8_t *p = view(c, 0);
+    if (!p) return;
+    while (c->input_length) {
+        struct vl_payload data;
+        enum vl_result rc = vl_datagram_parse(&c->packets, &c->vless.request,
+            p + c->input_offset, c->input_length, &data);
+        if (rc == VL_MORE) break;
+        if (rc != VL_DONE || (c->packet_fd < 0 && !vl_endpoint(c))) {
+            close_client(c); return;
+        }
+        ssize_t n;
+        do { n = send(c->packet_fd, data.data, data.size, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)data.size) { close_client(c); return; }
+        c->input_offset += (uint32_t)data.consumed;
+        c->input_length -= (uint32_t)data.consumed;
+        if (c->phase == HANDSHAKE) {
+            c->codec.reply_length = vl_response_encode(c->codec.reply, sizeof(c->codec.reply));
+            reply(c, VL_PACKETS); return;
+        }
+    }
+    if (c->input_length >= c->host->chunk) { close_client(c); return; }
+    if (c->input_offset && c->input_length) memmove(p, p + c->input_offset, c->input_length);
+    c->input_offset = 0;
+    (void)submit(&c->directions[0], c->down, 0, c->input_length, c->host->chunk - c->input_length);
+}
+#endif
 static void handshake(struct client *c)
 {
     uint8_t *p = view(c, 0);
@@ -681,11 +778,20 @@ static void handshake(struct client *c)
                                                 c->input_length, &consumed);
         c->input_offset += (uint32_t)consumed;
         c->input_length -= (uint32_t)consumed;
+#ifdef STEER_LAB_VLESS_D1
+        if (result == VL_DONE && c->vless.request.command != 1) { vl_input(c); return; }
+#endif
         if (result < 0 || (result == VL_DONE && c->vless.request.command != 1)) {
             close_client(c); return;
         }
         if (result == VL_DONE) {
             const struct vl_request *r = &c->vless.request;
+#ifdef STEER_LAB_VLESS_D1
+            if ((r->address_type == 1 && memcmp(r->address, "\x7f\0\0\1", 4)) ||
+                (r->address_type == 3 && memcmp(r->address, &in6addr_loopback, 16))) {
+                close_client(c); return;
+            }
+#endif
             struct s5_address target;
             target.type = r->address_type == 1 ? 1 : r->address_type == 3 ? 4 : 3;
             target.length = (uint8_t)r->address_length; target.port = r->port;
@@ -775,13 +881,24 @@ static void advance(struct client *c)
             relay_error(c, d->error, i == 0 ? to_target : !to_target);
             continue;
         }
+#ifdef STEER_LAB_VLESS_D1
+        if (c->phase == VL_PACKETS) {
+            loop_timer_set(c->deadline, 30000);
+            if (!d->bytes) close_client(c);
+            else if (!i) { c->input_length = d->offset + d->bytes; vl_input(c); }
+            else if (d->bytes < d->length)
+                (void)submit(d, c->down, 1, d->offset + d->bytes, d->length - d->bytes);
+            else vl_watch(c);
+            continue;
+        }
+#endif
         if (c->phase == UDP_CONTROL) {
             close_client(c); /* EOF or unexpected control payload */
         } else if (c->phase == RELAY) {
             loop_timer_set(c->deadline, 30000); relay_done(c, i);
         } else if (c->phase == HANDSHAKE) {
             if (!d->bytes) close_client(c);
-            else { c->input_offset = 0; c->input_length = d->bytes; handshake(c); }
+            else { c->input_offset = 0; c->input_length = d->offset + d->bytes; handshake(c); }
         } else if (c->phase == REPLY) {
             if (!d->bytes) { close_client(c); continue; }
             if (d->bytes < d->length) {
@@ -790,6 +907,13 @@ static void advance(struct client *c)
             else {
                 c->phase = c->after_reply;
                 if (c->phase == RELAY) relay_start(c);
+#ifdef STEER_LAB_VLESS_D1
+                else if (c->phase == VL_PACKETS) {
+                    loop_timer_set(c->deadline, 30000);
+                    vl_watch(c);
+                    if (c->phase != CLOSING) vl_input(c);
+                }
+#endif
 #ifdef STEER_LAB_SOCKS_B2
                 else if (c->phase == UDP_CONTROL) monitor_control(c);
 #else
@@ -924,6 +1048,9 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
         if (slot < 0) { close(accepted); continue; }
         c = &h->clients[slot]; memset(c, 0, sizeof(*c));
         c->host = h; c->live = 1; h->live++;
+#ifdef STEER_LAB_VLESS_D1
+        c->packet_fd = -1;
+#endif
         c->generation = g; c->socks = socks;
 #ifdef STEER_PROTOTYPE_WG_NETNS
         if(h->wg)c->wg_revision=steer_prototype_wg_revision(h->wg);
@@ -947,7 +1074,11 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
         if (!c->deadline || steer_draft_stream_adopt(h->runtime, accepted, &native).code) {
             close(accepted); close_client(c); continue;
         }
-        if (steer_draft_backend_wrap_native(h->backend_runtime, native, NULL, &c->down).code) {
+        if (
+#ifdef STEER_LAB_VLESS_TLS
+            (!socks && !steer_lab_stream_tls(native, h->tls_server)) ||
+#endif
+            steer_draft_backend_wrap_native(h->backend_runtime, native, NULL, &c->down).code) {
             steer_draft_stream_api()->close(native);
             (void)steer_draft_stream_api()->release(native);
             close_client(c); continue;
@@ -969,6 +1100,10 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             c->tcp_fd = accepted;
 #endif
         }
+#ifdef STEER_LAB_VLESS_D1
+        else if (getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"), "1"))
+            vl_decoder_init_mux(&c->vless, verify_uuid, c);
+#endif
         else vl_decoder_init(&c->vless, verify_uuid, c);
         loop_timer_set(c->deadline, 5000);
         (void)submit(&c->directions[0], c->down, 0, 0, h->chunk);
@@ -1748,6 +1883,19 @@ static int socks_options(struct host *h)
     return 1;
 }
 #endif
+#ifdef STEER_LAB_VLESS_D1
+/* Explicit local fixture. No DNS traffic and no ambient NSS dependency. */
+static void lab_resolve(void *arg, const char *name, uint16_t port, struct steer_draft_resolve_result *out)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    (void)arg;
+    memset(out, 0, sizeof(*out));
+    if (strcmp(name, "destination.test")) { out->code = STEER_PV1_POLICY_DENIED; return; }
+    memcpy(out->addresses, &addr, sizeof(addr));
+    out->count = 1;
+}
+#endif
 int steer_lab_loopback_main(int argc, char **argv, int vless)
 {
     struct host h = {0}; struct client clients[CLIENTS] = {{0}};
@@ -1782,7 +1930,14 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     if (!vless && !socks_options(&h)) return 2;
     h.standalone_socks=!vless;
 #endif
+#ifdef STEER_LAB_VLESS_TLS
+    h.tls_server = steer_lab_tls_server_create(getenv("STEER_LAB_CERT"), getenv("STEER_LAB_KEY"));
+    if (!h.tls_server) return 2;
+#endif
     if (!initialize_cli(&h, clients)) goto cleanup;
+#ifdef STEER_LAB_VLESS_D1
+    if (steer_draft_resolver_create(h.loop, 2, 64, lab_resolve, NULL, &h.resolver).code) goto cleanup;
+#endif
 #ifdef STEER_LAB_SOCKS_B2
     if (!vless && !initialize_resolver(&h)) goto cleanup;
 #endif
@@ -1811,6 +1966,9 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     status = loop_run(h.loop);
 cleanup:
     cleanup_host(&h);
+#ifdef STEER_LAB_VLESS_TLS
+    steer_lab_tls_server_free(h.tls_server);
+#endif
     loop_free(h.loop);
 #ifdef STEER_LAB_SOCKS_B2
     if (!status && h.socks_stats) fprintf(stderr,"SOCKS UDP drops fragments=%llu invalid=%llu oversized=%llu policy=%llu busy=%llu\n",

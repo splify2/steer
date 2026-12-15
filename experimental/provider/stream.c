@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "stream.h"
+#ifdef STEER_LAB_VLESS_TLS
+#include "lab_tls.h"
+#endif
 #include "buffers.h"
 #include "operations.h"
 #include "loop.h"
@@ -27,6 +30,9 @@ struct steer_pv1_stream {
     struct io *read, *write;
     uint32_t live, armed_events; /* last successful socket interest; zero if unregistered */
     int fd, write_closed;
+#ifdef STEER_LAB_VLESS_TLS
+    struct steer_lab_tls *tls;
+#endif
 };
 struct io {
     struct steer_pv1_stream *stream;
@@ -37,6 +43,9 @@ struct io {
     steer_pv1_stream_done done;
     void *userdata;
     int writing, detached, completed;
+#ifdef STEER_LAB_VLESS_TLS
+    uint32_t interest;
+#endif
 };
 static struct steer_pv1_error err(uint32_t c) {
     struct steer_pv1_error e = {c, 0}; return e;
@@ -52,10 +61,22 @@ static void disarm(struct steer_pv1_stream *s) {
     if (s->armed_events) loop_fd_del(s->runtime->loop, s->fd);
     s->armed_events = 0;
 }
+#ifdef STEER_LAB_VLESS_TLS
+int steer_lab_stream_tls(struct steer_pv1_stream *s, struct steer_lab_tls_server *ctx) {
+    if (!s || !ctx || s->tls || s->fd < 0 || s->live) return 0;
+    s->tls = steer_lab_tls_open(ctx, s->fd);
+    return s->tls != NULL;
+}
+#endif
+static uint32_t interest(const struct io *io, uint32_t normal) {
+    if (!io || io->detached) return 0;
+#ifdef STEER_LAB_VLESS_TLS
+    if (io->stream->tls) return io->interest;
+#endif
+    return normal;
+}
 static int arm(struct steer_pv1_stream *s) {
-    uint32_t events = 0;
-    if (s->read && !s->read->detached) events |= EPOLLIN | EPOLLRDHUP;
-    if (s->write && !s->write->detached) events |= EPOLLOUT;
+    uint32_t events = interest(s->read, EPOLLIN | EPOLLRDHUP) | interest(s->write, EPOLLOUT);
     if (!events || s->fd < 0) {
         disarm(s);
         return 0;
@@ -79,6 +100,14 @@ static void finish(struct io *io, uint32_t code, uint32_t bytes) {
 static void attempt(struct io *io) {
     ssize_t n;
     if (!io || io->detached) return;
+#ifdef STEER_LAB_VLESS_TLS
+    if (io->stream->tls) {
+        n = steer_lab_tls_io(io->stream->tls, io->writing, io->data, io->length, &io->interest);
+        if (io->interest && !arm(io->stream)) return;
+        finish(io, n < 0 ? STEER_PV1_IO : STEER_PV1_OK, n < 0 ? 0 : (uint32_t)n);
+        return;
+    }
+#endif
     do {
         n = io->writing ? send(io->stream->fd, io->data, io->length, MSG_NOSIGNAL) :
                          recv(io->stream->fd, io->data, io->length, 0);
@@ -89,8 +118,8 @@ static void attempt(struct io *io) {
 static void ready(struct loop *l, int fd, uint32_t events, void *arg) {
     struct steer_pv1_stream *s = arg;
     (void)l; (void)fd;
-    if (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) attempt(s->read);
-    if (events & (EPOLLOUT | EPOLLHUP | EPOLLERR)) attempt(s->write);
+    if (events & (interest(s->read, EPOLLIN | EPOLLRDHUP) | EPOLLHUP | EPOLLERR)) attempt(s->read);
+    if (events & (interest(s->write, EPOLLOUT) | EPOLLHUP | EPOLLERR)) attempt(s->write);
 }
 static void deliver(void *arg, struct steer_pv1_error e) {
     struct io *io = arg;
@@ -171,12 +200,18 @@ static struct steer_pv1_error STEER_PV1_CALL shutdown_stream(struct steer_pv1_st
     if (!s) return err(STEER_PV1_INVALID);
     if (s->fd < 0 || s->write) return err(STEER_PV1_POLICY_DENIED);
     if (s->write_closed) return err(STEER_PV1_OK);
+#ifdef STEER_LAB_VLESS_TLS
+    if (s->tls && !steer_lab_tls_shutdown(s->tls)) return err(STEER_PV1_IO);
+#endif
     if (shutdown(s->fd, SHUT_WR)) return err(STEER_PV1_IO);
     s->write_closed = 1; return err(STEER_PV1_OK);
 }
 static void STEER_PV1_CALL close_stream(struct steer_pv1_stream *s) {
     if (!s || s->fd < 0) return;
     disarm(s);
+#ifdef STEER_LAB_VLESS_TLS
+    steer_lab_tls_close(s->tls); s->tls = NULL;
+#endif
     close(s->fd); s->fd = -1;
     if (s->read) finish(s->read, STEER_PV1_CANCELLED, 0);
     if (s->write) finish(s->write, STEER_PV1_CANCELLED, 0);
