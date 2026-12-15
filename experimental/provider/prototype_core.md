@@ -124,6 +124,42 @@ backend returns. The host drains route-generation references and continues the
 loop until those jobs finish before joining workers. An arbitrarily stuck NSS
 backend cannot be forcibly cancelled safely, so shutdown may wait for it.
 
+## In-process runtime isolation
+
+The lab API in `loopback_host.h` creates a configured data-plane runtime on a
+fresh, dedicated loop. The caller owns the loop and all calls are serialized
+on its owner thread. `steer_lab_runtime_stop` closes admission and requests
+cancellation; keep dispatching until the loop exits, then destroy the instance
+and free the loop. A foreign thread requests stop via a caller-owned wakeup fd,
+not by calling loop/runtime functions directly. A failed create can dispatch
+rollback on the dedicated loop, so discard that loop after failure.
+
+State inventory for this path:
+
+| Classification | State |
+|---|---|
+| Per instance | Host config/generations, listener/client slots, policy, control/writer/preparer, resolver workers/jobs, buffer and operation budgets. Stream backends, route/lease state, datagram registries, host worker queues and DNS runtime/cache own their mutable state via their local handles. The lifecycle mock's work slot, queue, fault settings and counters are per fixture host. |
+| Immutable | ABI function tables, descriptors, provider IDs and parser tables. The old mutable `ba` pointer was removed; the buffer service table itself is read-only. The legacy loop's `LOOP_SIG_TAG` and `LOOP_TIMER_TAG` are address tokens, never written. |
+| Process resources | Environment/credential references and libc NSS are external, read-only inputs from the host's perspective; callers must not mutate the environment concurrently and must use distinct listener endpoints and optional control/state paths. SIGTERM/SIGINT are registered only by the standalone CLI, never used to address an embedded instance. The supplied legacy loop still constructs a signalfd and blocks its signal set on the owning thread: the embedding application owns process signal policy and must not expect those loops to independently receive process-directed signals. Optional QUIC TLS initializes the shared wolfSSL library once; TLS contexts belong to listeners/generations. The legacy QUIC socket-prepare hook is on the client path, not the inbound endpoint path. |
+
+Fault injection globals in standalone test programs/shims (for example
+`hy2_adapter_lab.c`, `prepare_read_fault.c` and `tls_stream_faults.c`) are not
+linked into this runtime path. The default B1 scenario covers numeric TCP on
+loopback, not dynamic providers or optional Hysteria2/QUIC, and its teardown
+deadline does not extend to an arbitrarily blocked NSS or persistence call.
+
+`make unit-test` includes `runtime_instances_test.c`. It checks distinct
+destination-port rules, binary frames in both directions, I/O on B after A has
+requested cancellation but before its completions are dispatched, and a 2 s
+monotonic shutdown bound. It compares `/proc/self/fd` and `/proc/self/task`
+against the pre-A baseline for 50 cycles while keeping B's original connection.
+`make unit-test-asan` adds exact live byte comparisons for allocations made by
+the linked host code (excluding shared-library caches) and a process-wide LSan check;
+`make unit-test-tsan` runs the same scenario with TSan. The test requires local
+TCP sockets. On hosts where TSan cannot map shadow memory with the default
+ASLR, an optional runner (e.g. `TSAN_RUNNER="setarch $(uname -m) -R"`) can be
+supplied without changing system settings.
+
 ## Managed spec v3: `linked-socks-v1`
 
 ### Experimental inbound DEVICE validation only

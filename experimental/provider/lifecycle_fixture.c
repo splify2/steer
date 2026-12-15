@@ -9,6 +9,7 @@
 #define S(s) {(const uint8_t *)(s), sizeof(s)-1}
 struct steer_pv1_instance {
     struct steer_pv1_host *host;
+    struct fixture *fixture;
     const struct steer_pv1_buffer_api *buffers;
     struct steer_pv1_buffer *buffer;
     int active, quiet, drained;
@@ -24,17 +25,19 @@ struct work {
     void *userdata;
     int busy, cancellation, resolved, kind;
 };
-static struct work work;
-static struct steer_draft_operations *queue;
-static int fail_activate, reject_drain;
-static unsigned instances;
+struct fixture {
+    struct work work;
+    struct steer_draft_operations *queue;
+    int fail_activate, reject_drain;
+    unsigned instances;
+};
 static struct steer_pv1_error err(uint32_t code) {
     struct steer_pv1_error e = {code,0}; return e;
 }
 static void cleanup(struct steer_pv1_instance *i) {
     if (!i) return;
     if (i->buffer) i->buffers->release(i->host,i->buffer);
-    instances--; free(i);
+    i->fixture->instances--; free(i);
 }
 static void STEER_PV1_CALL cancel(struct steer_pv1_operation *handle) {
     struct work *w = (struct work *)handle;
@@ -60,13 +63,14 @@ static void completion(void *userdata, struct steer_pv1_error e) {
 static struct steer_pv1_async_start rejected(uint32_t code) {
     struct steer_pv1_async_start s = {STEER_PV1_REJECTED,{code,0},{NULL,NULL}}; return s;
 }
-static struct steer_pv1_async_start begin(int kind, void *userdata) {
+static struct steer_pv1_async_start begin(struct fixture *f, int kind, void *userdata) {
     struct steer_pv1_async_start s;
-    if (work.busy) return rejected(STEER_PV1_RESOURCE_EXHAUSTED);
-    s = steer_draft_operation_start(queue,completion,&work);
+    struct work *w = &f->work;
+    if (w->busy) return rejected(STEER_PV1_RESOURCE_EXHAUSTED);
+    s = steer_draft_operation_start(f->queue,completion,w);
     if (s.disposition != STEER_PV1_PENDING) return s;
-    work.inner = s.operation; work.busy = 1; work.kind = kind; work.userdata = userdata;
-    s.operation.handle = (struct steer_pv1_operation *)&work;
+    w->inner = s.operation; w->busy = 1; w->kind = kind; w->userdata = userdata;
+    s.operation.handle = (struct steer_pv1_operation *)w;
     s.operation.api = &operation_api;
     return s;
 }
@@ -80,35 +84,38 @@ static struct steer_pv1_async_start STEER_PV1_CALL prepare(struct steer_pv1_host
     const struct steer_pv1_host_api *api, const struct steer_pv1_config *c,
     steer_pv1_prepare_done cb, void *userdata) {
     struct steer_pv1_async_start s;
-    if (!cb || validate(h,c).code != STEER_PV1_OK) return rejected(STEER_PV1_INVALID);
-    s = begin(1,userdata);
+    struct fixture *f = steer_draft_host_context(h);
+    if (!cb || !f || validate(h,c).code != STEER_PV1_OK) return rejected(STEER_PV1_INVALID);
+    s = begin(f,1,userdata);
     if (s.disposition == STEER_PV1_PENDING) {
-        work.host = h; work.host_api = api; work.prepared = cb;
+        f->work.host = h; f->work.host_api = api; f->work.prepared = cb;
     }
     return s;
 }
 /* Explicit fake scheduler step: reserve before deciding terminal outcome. */
-static struct steer_pv1_error reserve_prepare(void) {
+static struct steer_pv1_error reserve_prepare(struct fixture *f) {
     const void *table = NULL;
     struct steer_pv1_error e;
-    CHECK(work.busy && work.kind == 1 && !work.resolved && !work.instance);
-    work.instance = calloc(1,sizeof(*work.instance));
-    if (!work.instance) return err(STEER_PV1_RESOURCE_EXHAUSTED);
-    instances++;
-    work.instance->host = work.host;
-    e = work.host_api->get_table(work.host,STEER_PV1_TABLE_BUFFERS,STEER_PV1_DRAFT_LAYOUT,&table);
+    struct work *w = &f->work;
+    CHECK(w->busy && w->kind == 1 && !w->resolved && !w->instance);
+    w->instance = calloc(1,sizeof(*w->instance));
+    if (!w->instance) return err(STEER_PV1_RESOURCE_EXHAUSTED);
+    f->instances++;
+    w->instance->host = w->host; w->instance->fixture = f;
+    e = w->host_api->get_table(w->host,STEER_PV1_TABLE_BUFFERS,STEER_PV1_DRAFT_LAYOUT,&table);
     if (e.code != STEER_PV1_OK) return e;
-    work.instance->buffers = table;
-    return work.instance->buffers->allocate(work.host,16,&work.instance->buffer);
+    w->instance->buffers = table;
+    return w->instance->buffers->allocate(w->host,16,&w->instance->buffer);
 }
-static void finish_prepare(struct steer_pv1_error reservation) {
-    struct steer_pv1_error outcome = work.cancellation ? err(STEER_PV1_CANCELLED) : reservation;
-    if (outcome.code != STEER_PV1_OK) { cleanup(work.instance); work.instance = NULL; }
-    CODE(steer_draft_operation_resolve(work.inner.handle,outcome),STEER_PV1_OK);
-    work.resolved = 1;
+static void finish_prepare(struct fixture *f, struct steer_pv1_error reservation) {
+    struct work *w = &f->work;
+    struct steer_pv1_error outcome = w->cancellation ? err(STEER_PV1_CANCELLED) : reservation;
+    if (outcome.code != STEER_PV1_OK) { cleanup(w->instance); w->instance = NULL; }
+    CODE(steer_draft_operation_resolve(w->inner.handle,outcome),STEER_PV1_OK);
+    w->resolved = 1;
 }
 static struct steer_pv1_error STEER_PV1_CALL activate(struct steer_pv1_instance *i) {
-    if (fail_activate) return err(STEER_PV1_IO);
+    if (i->fixture->fail_activate) return err(STEER_PV1_IO);
     i->active = 1; return err(STEER_PV1_OK);
 }
 static void STEER_PV1_CALL quiesce(struct steer_pv1_instance *i) { i->quiet = 1; }
@@ -117,21 +124,23 @@ static struct steer_pv1_async_start STEER_PV1_CALL drain(struct steer_pv1_instan
     struct steer_pv1_async_start s;
     (void)deadline; /* No IO: manual pump, no timer implementation. */
     if (!i->quiet || !cb) return rejected(STEER_PV1_INVALID);
-    if (reject_drain) return rejected(STEER_PV1_RESOURCE_EXHAUSTED);
-    s = begin(2,userdata);
-    if (s.disposition == STEER_PV1_PENDING) { work.instance = i; work.drained = cb; }
+    struct fixture *f = i->fixture;
+    if (f->reject_drain) return rejected(STEER_PV1_RESOURCE_EXHAUSTED);
+    s = begin(f,2,userdata);
+    if (s.disposition == STEER_PV1_PENDING) { f->work.instance = i; f->work.drained = cb; }
     return s;
 }
-static void finish_drain(void) {
-    CODE(steer_draft_operation_resolve(work.inner.handle,
-        err(work.cancellation ? STEER_PV1_CANCELLED : STEER_PV1_OK)),STEER_PV1_OK);
-    work.resolved = 1;
+static void finish_drain(struct fixture *f) {
+    struct work *w = &f->work;
+    CODE(steer_draft_operation_resolve(w->inner.handle,
+        err(w->cancellation ? STEER_PV1_CANCELLED : STEER_PV1_OK)),STEER_PV1_OK);
+    w->resolved = 1;
 }
 static void STEER_PV1_CALL destroy(struct steer_pv1_instance *i) {
-    CHECK(i->quiet && i->drained && !work.busy); cleanup(i);
+    CHECK(i->quiet && i->drained && !i->fixture->work.busy); cleanup(i);
 }
 static int safe_destroy(const struct steer_pv1_provider_api *p, struct steer_pv1_instance *i) {
-    if (!i->quiet || !i->drained || work.busy) return 0;
+    if (!i->quiet || !i->drained || i->fixture->work.busy) return 0;
     p->destroy(i); return 1;
 }
 static const struct steer_pv1_target target = {
@@ -170,9 +179,10 @@ static void STEER_PV1_CALL drained(void *userdata, struct steer_pv1_error e) {
 }
 static uint64_t clock_ns(void *c) { (void)c; return 1; }
 static void log_sink(void *c, uint32_t s, struct steer_pv1_span m) { (void)c; (void)s; (void)m; }
-static void dispatch(void) { uint32_t n; CODE(steer_draft_operations_dispatch(queue,1,&n),STEER_PV1_OK); CHECK(n==1); }
+static void dispatch(struct fixture *f) { uint32_t n; CODE(steer_draft_operations_dispatch(f->queue,1,&n),STEER_PV1_OK); CHECK(n==1); }
 int main(void) {
-    struct steer_draft_host_services services = {NULL,clock_ns,log_sink};
+    struct fixture a = {0}, b = {0};
+    struct steer_draft_host_services services = {&a,clock_ns,log_sink}, small_services = {&b,clock_ns,log_sink};
     struct steer_draft_buffer_limits limits = {1024,1,4};
     struct steer_pv1_host *h, *small;
     const struct steer_pv1_host_api *ha, *sa;
@@ -182,11 +192,11 @@ int main(void) {
         S("fixture"),S("0.0.0"),S("mock"),S("fixture-api"),&target,{0},NULL,0
     };
     struct steer_pv1_config config = {0};
-    struct steer_pv1_async_start op;
-    struct observed o = {0};
+    struct steer_pv1_async_start op, small_op;
+    struct observed o = {0}, small_observed = {0};
     uint64_t bytes; uint32_t count, live, queued;
     struct steer_pv1_error reservation;
-    CODE(steer_draft_operations_create(1,NULL,&queue),STEER_PV1_OK);
+    CODE(steer_draft_operations_create(1,NULL,&a.queue),STEER_PV1_OK);
     CODE(steer_draft_host_create(&limits,NULL,&services,&h),STEER_PV1_OK);
     CODE(steer_draft_host_get_api(h,&ha),STEER_PV1_OK);
     bad = *ha; bad.size = offsetof(struct steer_pv1_host_api,log);
@@ -207,45 +217,53 @@ int main(void) {
         duplicate=p->prepare(h,ha,&config,prepared,&o);
         CHECK(duplicate.disposition==STEER_PV1_REJECTED && !duplicate.operation.handle && !duplicate.operation.api && !o.calls);
         CODE(duplicate.error,STEER_PV1_RESOURCE_EXHAUSTED);
-        op.operation.api->release(op.operation.handle); CHECK(work.busy); /* early no-op */
-        CHECK(!o.calls); reservation=reserve_prepare(); finish_prepare(reservation);
+        op.operation.api->release(op.operation.handle); CHECK(a.work.busy); /* early no-op */
+        CHECK(!o.calls); reservation=reserve_prepare(&a); finish_prepare(&a,reservation);
         op.operation.api->cancel(op.operation.handle); /* already resolved success wins */
-        dispatch(); CHECK(o.calls==1 && o.code==STEER_PV1_OK && o.instance);
+        dispatch(&a); CHECK(o.calls==1 && o.code==STEER_PV1_OK && o.instance);
         duplicate=p->prepare(h,ha,&config,prepared,&o);
-        CHECK(duplicate.disposition==STEER_PV1_REJECTED && o.calls==1 && work.busy);
+        CHECK(duplicate.disposition==STEER_PV1_REJECTED && o.calls==1 && a.work.busy);
         CHECK(!safe_destroy(p,o.instance));
-        op.operation.api->release(op.operation.handle); CHECK(!work.busy);
-        fail_activate=failure;
+        op.operation.api->release(op.operation.handle); CHECK(!a.work.busy);
+        a.fail_activate=failure;
         CODE(p->activate(o.instance),failure ? STEER_PV1_IO : STEER_PV1_OK);
-        p->quiesce(o.instance); reject_drain=1;
+        p->quiesce(o.instance); a.reject_drain=1;
         op=p->drain(o.instance,1,drained,&o); CHECK(op.disposition==STEER_PV1_REJECTED);
-        CHECK(!safe_destroy(p,o.instance)); reject_drain=0;
+        CHECK(!safe_destroy(p,o.instance)); a.reject_drain=0;
         op=p->drain(o.instance,1,drained,&o); CHECK(op.disposition==STEER_PV1_PENDING);
-        finish_drain(); dispatch(); CHECK(o.calls==2 && o.code==STEER_PV1_OK);
+        finish_drain(&a); dispatch(&a); CHECK(o.calls==2 && o.code==STEER_PV1_OK);
         CHECK(!safe_destroy(p,o.instance)); /* callback done, op not released */
         op.operation.api->release(op.operation.handle); CHECK(safe_destroy(p,o.instance));
     }
-    /* Cancellation after resources reserved: cleanup precedes terminal select. */
+    /* Two overlapping prepares: A cancels after reservation while the other
+     * host fails buffer allocation. Neither resolves/dispatches the other. */
     o.calls=0; o.instance=NULL;
-    op=p->prepare(h,ha,&config,prepared,&o); reservation=reserve_prepare();
-    CHECK(instances==1); op.operation.api->cancel(op.operation.handle);
-    finish_prepare(reservation); CHECK(!instances);
-    dispatch(); CHECK(o.calls==1 && o.code==STEER_PV1_CANCELLED && !o.instance);
-    op.operation.api->release(op.operation.handle);
-    /* Buffer allocation failure unwinds the already-allocated mock instance. */
+    op=p->prepare(h,ha,&config,prepared,&o);
+    CHECK(op.disposition==STEER_PV1_PENDING);
+    reservation=reserve_prepare(&a); CODE(reservation,STEER_PV1_OK);
     limits.max_buffers=0;
-    CODE(steer_draft_host_create(&limits,NULL,&services,&small),STEER_PV1_OK);
+    CODE(steer_draft_operations_create(1,NULL,&b.queue),STEER_PV1_OK);
+    CODE(steer_draft_host_create(&limits,NULL,&small_services,&small),STEER_PV1_OK);
     CODE(steer_draft_host_get_api(small,&sa),STEER_PV1_OK);
-    o.calls=0;
-    op=p->prepare(small,sa,&config,prepared,&o); reservation=reserve_prepare();
-    CODE(reservation,STEER_PV1_RESOURCE_EXHAUSTED); finish_prepare(reservation); CHECK(!instances);
-    dispatch(); CHECK(o.calls==1 && o.code==STEER_PV1_RESOURCE_EXHAUSTED && !o.instance);
+    small_op=p->prepare(small,sa,&config,prepared,&small_observed);
+    CHECK(small_op.disposition==STEER_PV1_PENDING);
+    struct steer_pv1_error small_reservation=reserve_prepare(&b);
+    CODE(small_reservation,STEER_PV1_RESOURCE_EXHAUSTED);
+    CHECK(a.instances==1 && b.instances==1);
+    op.operation.api->cancel(op.operation.handle);
+    finish_prepare(&a,reservation); CHECK(!a.instances && b.instances==1);
+    dispatch(&a); CHECK(o.calls==1 && o.code==STEER_PV1_CANCELLED && !o.instance && !small_observed.calls);
     op.operation.api->release(op.operation.handle);
+    finish_prepare(&b,small_reservation); CHECK(!b.instances);
+    dispatch(&b); CHECK(small_observed.calls==1 && small_observed.code==STEER_PV1_RESOURCE_EXHAUSTED && !small_observed.instance);
+    small_op.operation.api->release(small_op.operation.handle);
     steer_draft_buffers_usage(h,&bytes,&count); CHECK(!bytes && !count);
     steer_draft_buffers_usage(small,&bytes,&count); CHECK(!bytes && !count);
-    steer_draft_operations_usage(queue,&live,&queued); CHECK(!live && !queued && !instances && !work.busy);
+    steer_draft_operations_usage(a.queue,&live,&queued); CHECK(!live && !queued && !a.instances && !a.work.busy);
+    steer_draft_operations_usage(b.queue,&live,&queued); CHECK(!live && !queued && !b.instances && !b.work.busy);
     CODE(steer_draft_buffers_destroy(small),STEER_PV1_OK);
     CODE(steer_draft_buffers_destroy(h),STEER_PV1_OK);
-    CODE(steer_draft_operations_destroy(queue),STEER_PV1_OK);
+    CODE(steer_draft_operations_destroy(b.queue),STEER_PV1_OK);
+    CODE(steer_draft_operations_destroy(a.queue),STEER_PV1_OK);
     return 0;
 }

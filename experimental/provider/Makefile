@@ -18,10 +18,10 @@ LDLIBS += -pthread
 UNIT_NAMES = buffers operations admission host lifecycle stream stream-backend stream-backend-fairness policy route-dial prototype-config resolver route-domain prototype-store inbound-tls
 UNIT_NAMES += control-get client-slots client-ready
 UNIT_NAMES += route-stream route-stream-release datagram-routes datagram-registry datagram flow-metadata binding-lease vless-stream vless-stream-deadline
-UNIT_NAMES += route-stream-drain host-worker host-worker-namespace host-worker-registration
+UNIT_NAMES += route-stream-drain host-worker host-worker-namespace host-worker-registration runtime-instances
 UNITS = $(addprefix $(BUILD)/,$(addsuffix -test,$(UNIT_NAMES)))
 
-.PHONY: all test unit-test integration-test socks-vpn-netns-test
+.PHONY: all test unit-test integration-test socks-vpn-netns-test unit-test-asan unit-test-tsan
 all: $(UNITS) $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype
 
 $(BUILD):
@@ -121,6 +121,27 @@ $(BUILD)/wg-commit-fault.so: prototype_wg_commit_fault.c | $(BUILD)
 	$(CC) $(CFLAGS) -fPIC -shared $< -o $@
 $(BUILD)/steer-prototype-startup-signal: $(HOST_SRC) prototype_main.c prototype_startup_signal_wrap.c $(wildcard *.h) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HOST_SRC) prototype_main.c prototype_startup_signal_wrap.c -Wl,--wrap=loop_run $(LDFLAGS) $(LDLIBS) -o $@
+
+RUNTIME_TEST_SRC = $(HOST_SRC) runtime_instances_test.c
+RUNTIME_TEST_DEPS = $(RUNTIME_TEST_SRC) $(wildcard *.h $(SDK)/include/steer/draft/*.h) \
+    ../spec/spec.h ../../src/daemon/loop.h $(PROTOCOLS)/src/socks5/codec.h $(PROTOCOLS)/src/vless/inbound.h \
+    $(PROTOCOLS)/src/socks5/outbound.h $(PROTOCOLS)/src/vless/outbound.h
+$(BUILD)/runtime-instances-test: $(RUNTIME_TEST_DEPS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(RUNTIME_TEST_SRC) $(LDFLAGS) $(LDLIBS) -o $@
+RUNTIME_TEST_ALLOC = runtime_instances_alloc_wrap.c
+$(BUILD)/runtime-instances-asan-test: $(RUNTIME_TEST_DEPS) $(RUNTIME_TEST_ALLOC) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -UNDEBUG -fno-omit-frame-pointer -fsanitize=address \
+	    -DSTEER_RUNTIME_ASAN $(RUNTIME_TEST_SRC) $(RUNTIME_TEST_ALLOC) \
+	    -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=free $(LDFLAGS) $(LDLIBS) -o $@
+$(BUILD)/runtime-instances-tsan-test: $(RUNTIME_TEST_DEPS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -UNDEBUG -fno-omit-frame-pointer -fsanitize=thread \
+	    $(RUNTIME_TEST_SRC) $(LDFLAGS) $(LDLIBS) -o $@
+unit-test-asan: $(BUILD)/runtime-instances-asan-test
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 $(BUILD)/runtime-instances-asan-test
+# Optional execution prefix for TSan runtimes that cannot reserve shadow under high ASLR.
+TSAN_RUNNER ?=
+unit-test-tsan: $(BUILD)/runtime-instances-tsan-test
+	TSAN_OPTIONS=halt_on_error=1:force_background_thread=1 $(TSAN_RUNNER) $(BUILD)/runtime-instances-tsan-test
 
 # Header changes must invalidate every lab binary, including sibling SDK changes.
 $(UNITS) $(BUILD)/socks-loopback $(BUILD)/vless-loopback $(BUILD)/steer-prototype: $(wildcard *.h $(SDK)/include/steer/draft/*.h)

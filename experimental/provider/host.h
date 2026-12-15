@@ -24,4 +24,6 @@ struct steer_pv1_error steer_draft_host_create(
  * Invalid/stale/forged host pointers are caller contract violations. */
 struct steer_pv1_error steer_draft_host_get_api(struct steer_pv1_host *,
     const struct steer_pv1_host_api **out);
+/* Host-side only; not a provider ABI entry. Returns the configured context. */
+void *steer_draft_host_context(const struct steer_pv1_host *);
 #endif

@@ -310,6 +310,10 @@ struct client {
     struct steer_socks_datagram *udp;
 #endif
 };
+struct steer_lab_runtime {
+    struct host host;
+    struct client clients[CLIENTS];
+};
 static void advance(struct client *);
 static void reap_generations(struct host *);
 static void close_control(struct control *);
@@ -910,10 +914,9 @@ static void retire_hy2_outbounds(struct generation *g) {
 #ifdef STEER_PROTOTYPE_WG_NETNS
 static uint64_t inbound_deadline(void);
 #endif
-static void stop(struct loop *l, int signo, void *arg)
+static void stop_host(struct host *h)
 {
-    struct host *h = arg; unsigned i;
-    (void)l; (void)signo;
+    unsigned i;
     h->stopping = 1;
 #ifdef STEER_PROTOTYPE_WG_NETNS
     /* The loop serializes this decision with writer_ready. A staged slot
@@ -939,6 +942,11 @@ static void stop(struct loop *l, int signo, void *arg)
     for (i = 0; i < LISTENERS; ++i) close_listener(h,&h->listeners[i]);
     for (i = 0; i < h->client_limit; ++i) if (h->clients[i].live) close_client(&h->clients[i]);
     loop_timer_set(h->work, 0);
+}
+static void stop_signal(struct loop *l, int signo, void *arg)
+{
+    (void)l; (void)signo;
+    stop_host(arg);
 }
 static int hex_digit(unsigned char value)
 {
@@ -1282,11 +1290,12 @@ static void reap_generations(struct host *h)
             destroy_generation(g);
     }
 }
-static int initialize_host(struct host *h, struct client *clients)
+static int initialize_host(struct host *h, struct client *clients, struct loop *loop)
 {
     unsigned i;
     unsigned n = h->client_limit ? h->client_limit : CLIENTS;
     unsigned slots = n;
+    h->loop = loop;
     h->client_limit = n;
     h->chunk = n == CLIENTS || expanded_vless(h) ? CAPACITY : DIRECT_CHUNK;
     struct steer_draft_buffer_limits limits = steer_draft_prototype_buffer_limits(n,h->chunk,0);
@@ -1332,7 +1341,6 @@ static int initialize_host(struct host *h, struct client *clients)
     h->clients = n == CLIENTS ? clients : calloc(n, sizeof(*clients));
     if (!h->clients) return 0;
     h->buffer_api = steer_draft_buffers_api();
-    h->loop = loop_new();
     if (!h->loop || steer_draft_buffers_create(&limits, NULL, &h->buffers).code) return 0;
     if (steer_draft_stream_runtime_create(h->loop, h->buffers, 2*n, 2*n,
                                         2*n*h->chunk, &h->runtime).code) return 0;
@@ -1348,7 +1356,13 @@ static int initialize_host(struct host *h, struct client *clients)
         if(steer_draft_host_worker_on_drained(h->tls_worker,tls_worker_drained,h).code)abort();
     }
 #endif
-    (void)loop_signal(h->loop, SIGTERM, stop, h); (void)loop_signal(h->loop, SIGINT, stop, h);
+    return 1;
+}
+static int initialize_cli(struct host *h, struct client *clients)
+{
+    if (!initialize_host(h, clients, loop_new())) return 0;
+    (void)loop_signal(h->loop, SIGTERM, stop_signal, h);
+    (void)loop_signal(h->loop, SIGINT, stop_signal, h);
     return 1;
 }
 static void close_listener(struct host *h, struct listener *listener)
@@ -1547,7 +1561,6 @@ static void cleanup_host(struct host *h)
     if (h->backend_runtime && steer_draft_backend_runtime_destroy(h->backend_runtime).code) abort();
     if (h->runtime && steer_draft_stream_runtime_destroy(h->runtime).code) abort();
     if (h->buffers && steer_draft_buffers_destroy(h->buffers).code) abort();
-    if (h->loop) loop_free(h->loop);
     if (h->client_limit > CLIENTS) free(h->clients);
     free(h->selected_document);
 }
@@ -1581,7 +1594,7 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
             if (!identity.user_length || identity.user_length > 255 || !identity.password_length || identity.password_length > 255) return 2;
         }
     }
-    if (!initialize_host(&h, clients)) goto cleanup;
+    if (!initialize_cli(&h, clients)) goto cleanup;
     g->number = 1;
     rule.id.data = (const uint8_t *)"lab-entry"; rule.id.len = 9;
     rule.inbound.data = (const uint8_t *)identity.id; rule.inbound.len = (uint32_t)strlen(identity.id);
@@ -1607,6 +1620,7 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     status = loop_run(h.loop);
 cleanup:
     cleanup_host(&h);
+    loop_free(h.loop);
     return status;
 }
 static int resolve_identity(const struct steer_prototype_listener *spec, struct listener_identity *identity)
@@ -2067,6 +2081,55 @@ static int configure_initial(struct host *h,const char *document,size_t length,
     int result = prepare_configuration(h,document,length,0,0,revision,format,&prepared,NULL);
     if (result == 200) publish_prepared(h, &prepared);
     return result;
+}
+static int initialize_resolver(struct host *h)
+{
+    return !steer_draft_resolver_create(h->loop, 2, 64, NULL, NULL, &h->resolver).code;
+}
+struct steer_lab_runtime *steer_lab_runtime_create(struct loop *loop, const char *document, size_t length)
+{
+    if (!loop || !document || !length) return NULL;
+    struct steer_lab_runtime *runtime = calloc(1, sizeof(*runtime));
+    if (!runtime) return NULL;
+    struct host *h = &runtime->host;
+    if (!initialize_host(h, runtime->clients, loop) || !initialize_resolver(h) ||
+        configure_initial(h, document, length, 1, 0) != 200) {
+        cleanup_host(h);
+        free(runtime);
+        return NULL;
+    }
+    return runtime;
+}
+static unsigned pending_io(const struct host *h, int relay_reads_only)
+{
+    unsigned pending = 0;
+    for (unsigned i = 0; i < h->client_limit; ++i) if (h->clients[i].live) {
+        const struct direction *d = h->clients[i].directions;
+        if (relay_reads_only && h->clients[i].phase != RELAY) continue;
+        for (unsigned j = 0; j < 2; ++j)
+            pending += d[j].pending && !d[j].completed &&
+                (!relay_reads_only || (!d[j].writing && !d[j].finishing));
+    }
+    return pending;
+}
+unsigned steer_lab_runtime_pending_reads(const struct steer_lab_runtime *runtime)
+{
+    return pending_io(&runtime->host, 1);
+}
+unsigned steer_lab_runtime_stop(struct steer_lab_runtime *runtime)
+{
+    struct host *h = &runtime->host;
+    if (h->stopping) return 0;
+    unsigned pending = pending_io(h, 0);
+    stop_host(h);
+    return pending;
+}
+void steer_lab_runtime_destroy(struct steer_lab_runtime *runtime)
+{
+    if (!runtime) return;
+    if (runtime->host.live || runtime->host.current) abort(); /* stop and drain first */
+    cleanup_host(&runtime->host);
+    free(runtime);
 }
 static size_t status_json(struct host *h, char *out, size_t capacity)
 {
@@ -2629,7 +2692,7 @@ int steer_prototype_main(int argc, char **argv)
             if(strcmp(argv[6],"--socks-port")||!decimal(&p,&socks)||*p||!socks||socks>UINT16_MAX)return 2;
         }
         if(argc==9&&strcmp(argv[8],"--scoped-route"))return 2;
-        if(!initialize_host(&h,clients))goto cleanup;
+        if(!initialize_cli(&h,clients))goto cleanup;
         if(steer_prototype_wg_open(argv[5],3,(uint16_t)socks,argc==9,&h.wg))goto cleanup;
         if(socks){
             /* Frontend lifetime is independent of WG revisions; each accepted
@@ -2768,12 +2831,12 @@ int steer_prototype_main(int argc, char **argv)
         return 2;
 #endif
     }
-    if (!initialize_host(&h, clients)) goto cleanup;
+    if (!initialize_cli(&h, clients)) goto cleanup;
 #ifdef STEER_PROTOTYPE_NAMED_VLESS_TLS
     /* VLESS carries the target address. Its own numeric peer needs no DNS. */
     if(!h.socks_vpn.named_vless_tls)
 #endif
-    if (steer_draft_resolver_create(h.loop, 2, 64, NULL, NULL, &h.resolver).code) goto cleanup;
+    if (!initialize_resolver(&h)) goto cleanup;
     if (state_dir) {
         if (steer_prototype_store_open(state_dir, &h.store).code) goto cleanup;
         if(!linked_wg){
@@ -2895,6 +2958,7 @@ int steer_prototype_main(int argc, char **argv)
 #endif
 cleanup:
     cleanup_host(&h);
+    loop_free(h.loop);
 #ifdef STEER_PROTOTYPE_WG_NETNS
     steer_prototype_wg_close(h.wg);
     steer_linked_wg_close(h.linked_wg);

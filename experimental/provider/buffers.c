@@ -167,3 +167,6 @@ struct steer_pv1_error steer_draft_host_get_api(struct steer_pv1_host *h,
     *out = &host_api;
     return result(STEER_PV1_OK);
 }
+void *steer_draft_host_context(const struct steer_pv1_host *h) {
+    return h && h->services ? h->services->context : NULL;
+}

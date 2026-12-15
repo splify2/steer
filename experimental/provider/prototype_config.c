@@ -550,7 +550,7 @@ static int v3_named_action(const struct steer_prototype_config *c,
 }
 static int v3_rule(const struct steer_spec_rule_view *r,const struct ynode *source,
     const struct steer_prototype_config *c,const struct ynode *outbounds,struct steer_policy_rule *out){
-    static const char *fields[]={"inbound","domain","domain_suffix"};
+    static const char *const fields[]={"inbound","domain","domain_suffix"};
     if(r->dns_rule||!keys(source,"name enabled match action outbound")||
         !keys(r->match,"inbound domain domain_suffix"))return 0;
     if(!strcmp(r->action,"route")){
