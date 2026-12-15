@@ -164,6 +164,11 @@ integration-test: lab-loopback-test lab-socks-provider-test $(BUILD)/steer-proto
 	$(PYTHON) prototype_startup_signal_test.py $(BUILD)/steer-prototype-startup-signal
 # Kernel loopback only; real upstream is explicit and never downloaded by tests.
 XRAY ?=
+SING_BOX ?=
+.PHONY: lab-socks-interop-test
+lab-socks-interop-test: $(BUILD)/socks-loopback
+	@test -x "$(XRAY)" -a -x "$(SING_BOX)" || { echo "set XRAY and SING_BOX" >&2; exit 2; }
+	$(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback --xray "$(XRAY)" --sing-box "$(SING_BOX)"
 .PHONY: lab-loopback-test lab-socks-provider-test lab-socks-xray-test lab-socks-asan-test
 lab-loopback-test: $(BUILD)/socks-loopback $(BUILD)/vless-loopback
 	$(PYTHON) socks_loopback_test.py $(BUILD)/socks-loopback
@@ -187,6 +192,7 @@ lab-socks-asan-test: $(BUILD)/socks-loopback-asan $(BUILD)/steer-prototype-socks
 	$(SOCKS_SAN_ENV) $(BUILD)/socks-codec-asan-test
 	$(SOCKS_SAN_ENV) $(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback-asan --prototype $(BUILD)/steer-prototype-socks-asan
 	$(if $(XRAY),$(SOCKS_SAN_ENV) $(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback-asan --xray "$(XRAY)")
+	$(if $(SING_BOX),$(SOCKS_SAN_ENV) $(PYTHON) socks_provider_test.py $(BUILD)/socks-loopback-asan --sing-box "$(SING_BOX)")
 
 test: unit-test integration-test
 

@@ -1,4 +1,4 @@
-"""Linux B2 gate: route-registry TCP/UDP, optional explicit real Xray peer."""
+"""Linux B2 gate: route-registry TCP/UDP, explicit Xray and sing-box peers."""
 import argparse
 import contextlib
 import hashlib
@@ -419,21 +419,49 @@ def xray(binary, *, upstream=None, auth=False):
         outbound = {"protocol": "socks", "settings": {"servers": [server]}}
     config = {"log": {"loglevel": "none"}, "inbounds": [{"listen": V4, "port": port,
               "protocol": "socks", "settings": inbound}], "outbounds": [outbound]}
-    with tempfile.TemporaryDirectory(prefix="steer-b2-xray-") as temp:
-        path = Path(temp) / "xray.json"
+    with peer_process(binary, "-config", config, port) as proxy:
+        yield proxy
+
+
+@contextlib.contextmanager
+def sing_box(binary, *, upstream=None, auth=False):
+    with local_socket(socket.SOCK_STREAM, V4) as reserve:
+        port = reserve.getsockname()[1]
+    inbound = {"type": "socks", "listen": V4, "listen_port": port}
+    outbound = {"type": "direct"}
+    credentials = {"username": USER, "password": PASS}
+    if upstream is not None:
+        outbound = {"type": "socks", "server": V4, "server_port": upstream, "version": "5"}
+        if auth:
+            outbound.update(credentials)
+    elif auth:
+        inbound["users"] = [credentials]
+    # Keep the domain arm independent of the host resolver and external DNS.
+    config = {"log": {"disabled": True}, "inbounds": [inbound], "outbounds": [outbound],
+              "dns": {"servers": [{"type": "hosts", "tag": "local",
+                                    "predefined": {"localhost": [V4]}}]},
+              "route": {"default_domain_resolver": "local"}}
+    with peer_process(binary, "-c", config, port) as proxy:
+        yield proxy
+
+
+@contextlib.contextmanager
+def peer_process(binary, option, config, port):
+    with tempfile.TemporaryDirectory(prefix="steer-b2-peer-") as temp:
+        path = Path(temp) / "peer.json"
         path.write_text(json.dumps(config))
-        with subprocess.Popen([binary, "run", "-config", path], stdout=subprocess.DEVNULL,
+        with subprocess.Popen([binary, "run", option, path], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as proc:
             try:
                 for _ in range(150):
-                    assert proc.poll() is None, "Xray exited before readiness"
+                    assert proc.poll() is None, f"{binary} exited before readiness"
                     try:
                         with connect(port):
                             break
                     except OSError:
                         time.sleep(0.02)
                 else:
-                    raise AssertionError("Xray readiness deadline")
+                    raise AssertionError(f"{binary} readiness deadline")
                 yield port
             finally:
                 proc.terminate()
@@ -444,30 +472,30 @@ def xray(binary, *, upstream=None, auth=False):
                     proc.wait(timeout=4)
 
 
-def interop(binary, xray_bin):
-    version = subprocess.check_output([xray_bin, "version"], text=True, timeout=5).splitlines()[0]
-    print(version, "sha256=", hashlib.sha256(Path(xray_bin).read_bytes()).hexdigest(), flush=True)
+def interop(binary, peer_bin, peer, name):
+    version = subprocess.check_output([peer_bin, "version"], text=True, timeout=5).splitlines()[0]
+    print(version, "sha256=", hashlib.sha256(Path(peer_bin).read_bytes()).hexdigest(), flush=True)
     for auth in (False, True):
         with echo(socket.SOCK_STREAM) as (target, seen), echo(socket.SOCK_DGRAM) as (port, datagrams), \
              echo(socket.SOCK_DGRAM, V6) as (port6, datagrams6):
-            with steer(binary, auth=auth) as (up, _, _), xray(xray_bin, upstream=up, auth=auth) as proxy:
+            with steer(binary, auth=auth) as (up, _, _), peer(peer_bin, upstream=up, auth=auth) as proxy:
                 tcp(proxy, target, strict=False)
                 with associate(proxy) as (_, udp, relay):
-                    exchange(udp, relay, V4, port, b"xray-to-steer\x00\xff")
-                    exchange(udp, relay, V6, port6, b"xray-to-steer-v6")
-                    exchange(udp, relay, "localhost", port, b"xray-to-steer-domain")
-            with xray(xray_bin, auth=auth) as up, steer(binary, upstream=up,
+                    exchange(udp, relay, V4, port, b"peer-to-steer\x00\xff")
+                    exchange(udp, relay, V6, port6, b"peer-to-steer-v6")
+                    exchange(udp, relay, "localhost", port, b"peer-to-steer-domain")
+            with peer(peer_bin, auth=auth) as up, steer(binary, upstream=up,
                     upstream_password=PASS if auth else None) as (proxy, _, _):
                 tcp(proxy, target, strict=False)
                 with associate(proxy) as (_, udp, relay):
-                    exchange(udp, relay, V4, port, b"steer-to-xray\x00\xff")
-                    exchange(udp, relay, V6, port6, b"steer-to-xray-v6")
-                    exchange(udp, relay, "localhost", port, b"steer-to-xray-domain")
+                    exchange(udp, relay, V4, port, b"steer-to-peer\x00\xff")
+                    exchange(udp, relay, V6, port6, b"steer-to-peer-v6")
+                    exchange(udp, relay, "localhost", port, b"steer-to-peer-domain")
             assert seen == [PAYLOAD, PAYLOAD]
-            assert datagrams == [b"xray-to-steer\x00\xff", b"xray-to-steer-domain",
-                                 b"steer-to-xray\x00\xff", b"steer-to-xray-domain"]
-            assert datagrams6 == [b"xray-to-steer-v6", b"steer-to-xray-v6"]
-        print(f"PASS Xray ⇄ Steer: TCP byte integrity/EOF + UDP IPv4/IPv6/domain, auth={auth}", flush=True)
+            assert datagrams == [b"peer-to-steer\x00\xff", b"peer-to-steer-domain",
+                                 b"steer-to-peer\x00\xff", b"steer-to-peer-domain"]
+            assert datagrams6 == [b"peer-to-steer-v6", b"steer-to-peer-v6"]
+        print(f"PASS {name} ⇄ Steer: TCP byte integrity/EOF + UDP IPv4/IPv6/domain, auth={auth}", flush=True)
 
 
 def configured(binary):
@@ -503,32 +531,27 @@ routing:
     print("PASS configured SOCKS: per-target policy before DNS; linked v3 remains stream-only", flush=True)
 
 
-def diagnostic_after_fin(binary, xray_bin):
-    # Separate diagnostic: do not treat application data echoed before FIN as
-    # evidence that this upstream preserves responses generated after FIN.
+def diagnostic_after_fin(binary, peer_bin, peer, name):
+    # A reply generated only after EOF distinguishes half-close from an
+    # ordinary request/reply. The peer-only case controls for upstream behavior.
     failures = []
-    for direction in ("Xray -> Steer", "Steer -> Xray", "Xray -> freedom (no Steer)"):
+    cases = (f"{name} -> Steer", f"Steer -> {name}", f"{name} -> direct (no Steer)")
+    for i, direction in enumerate(cases):
         try:
             with contextlib.ExitStack() as stack:
                 target, _ = stack.enter_context(echo(socket.SOCK_STREAM, after_fin=True))
-                if direction == "Xray -> Steer":
+                if i == 0:
                     up, _, _ = stack.enter_context(steer(binary))
-                    proxy = stack.enter_context(xray(xray_bin, upstream=up))
+                    proxy = stack.enter_context(peer(peer_bin, upstream=up))
                 else:
-                    proxy = stack.enter_context(xray(xray_bin))
-                    if direction == "Steer -> Xray":
+                    proxy = stack.enter_context(peer(peer_bin))
+                    if i == 1:
                         proxy, _, _ = stack.enter_context(steer(binary, upstream=proxy))
-                try:
-                    tcp(proxy, target)
-                except (AssertionError, OSError) as exc:
-                    print(f"FAIL {direction}: response after FIN: {exc}", flush=True)
-                    failures.append(direction)
-                    continue
+                tcp(proxy, target)
             print(f"PASS {direction}: response after FIN", flush=True)
         except (AssertionError, OSError) as exc:
-            print(f"FAIL {direction}: endpoint did not finish cleanly: {exc}", flush=True)
-            if direction not in failures:
-                failures.append(direction)
+            print(f"FAIL {direction}: response after FIN: {exc}", flush=True)
+            failures.append(direction)
     if failures:
         raise SystemExit(1)
 
@@ -537,15 +560,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
     p.add_argument("--xray")
+    p.add_argument("--sing-box")
     p.add_argument("--prototype", help="also test configured route policy and flow admission")
     p.add_argument("--after-fin", action="store_true", help="strict Xray half-close diagnostic")
     args = p.parse_args()
     if args.after_fin:
         if not args.xray:
             p.error("--after-fin requires --xray")
-        diagnostic_after_fin(args.host, args.xray)
-    elif args.xray:
-        interop(args.host, args.xray)
+        diagnostic_after_fin(args.host, args.xray, xray, "Xray")
+    elif args.xray or args.sing_box:
+        if args.xray:
+            interop(args.host, args.xray, xray, "Xray")
+        if args.sing_box:
+            interop(args.host, args.sing_box, sing_box, "sing-box")
+            diagnostic_after_fin(args.host, args.sing_box, sing_box, "sing-box")
     else:
         standalone(args.host)
         chained(args.host)

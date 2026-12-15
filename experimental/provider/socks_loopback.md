@@ -152,3 +152,14 @@ and IPv4/IPv6/domain UDP with and without auth, in either direction. A stricter 
 (`socks_provider_test.py <host> --xray <binary> --after-fin`) is intentionally
 separate: neither Xray 26.3.27 nor 26.11.9 delivers the after-FIN response in this topology.
 The native/Steer chain checks do not imply that property for Xray.
+
+### Дополнительная проверка B2 на базе 2.7
+
+`make lab-socks-interop-test XRAY=/path/to/xray SING_BOX=/path/to/sing-box`
+проверяет обе пары на loopback. У sing-box DNS для localhost привязан к
+127.0.0.1 в тестовом профиле. У обеих реализаций проверяются NOAUTH,
+USERPASS, точные байты TCP, EOF, UDP через IPv4, IPv6 и имя. Отдельная
+проверка sing-box требует ответ после закрытия отправки клиентом. Один
+и тот же сервер отвечает только после FIN в обоих направлениях цепочки
+и в контрольном запуске без Steer. Эти три случая входят и в
+`lab-socks-asan-test` при заданном `SING_BOX`.
