@@ -140,6 +140,7 @@ build/steer-hub-native
 build/asan-probe*
 build/devupmatch
 build/vlessmatch
+build/vless-idle
 build/androidroots
 build/stgws-*
 build/msgsplitmatch

@@ -301,9 +301,78 @@ static struct dreq *nth_req(struct dup *up, int n) {
     return NULL;
 }
 
-int main(void) {
+/* Сокет до локального redirect принимает запись, но с узла не приходит
+ * ни байта. На втором пути сразу доступен ответ. Ни bind, ни connect. */
+static void idle_dns(size_t qn) {
+    for (int mode = 0; mode < 3; mode++) {
+        struct dup *up = mk_up(mode ? "https://127.0.0.1/dns-query" : "tls://127.0.0.1");
+        strcpy(up->cfg.via, "tunnel");
+        struct dconn *old = add_conn(up, CS_READY, mode == 2);
+        old->last_ms = old->qrx_ms = now_ms() - 60000;
+        int64_t start = now_ms();
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        if (mode == 1) {
+            struct dconn *other = add_conn(up, CS_READY, 0);
+            other->last_ms = other->qrx_ms = start - 26000;
+        }
+        struct dconn *fresh = add_conn(up, CS_READY, mode == 2);
+        struct dreq *r = nth_req(up, 0);
+        check("первый вопрос принят локальным TCP", 1, r && r->ci == old->idx);
+        int wait = dup_wait_ms();
+        check("повтор намечен раньше общего срока", 1, wait >= 0 && wait <= 1000);
+        if (wait < 0 || wait > 4000) continue;
+        usleep((wait + 5) * 1000u);
+        dup_tick();
+        check("молчание после простоя, один повтор и тот же срок", 1,
+              r && r->used && r->ci == fresh->idx && r->tries == 1 && r->deadline == r->t0 + 4000);
+        if (!mode && r && r->used && r->ci == fresh->idx) {
+            push_dot_answer(r);
+            dup_event(&fresh->tag, EPOLLIN);
+        }
+        if (!mode) {
+            printf("DoT via idle 60s: %s %lld ms\n", g_ans ? "answer" : "timeout",
+                   (long long)(now_ms() - start));
+            check("клиент получил один ответ без отказа", 1, g_ans == 1 && !g_fail);
+        } else if (r && r->used) {
+            g_rerr = 1;
+            dup_event(&fresh->tag, EPOLLIN);
+            check("DoH не уходит на третий круг", 1, g_fail == 1 && !dup_busy());
+        }
+    }
+    for (int via = 0; via <= 1; via++) {
+        struct dup *up = mk_up("tls://127.0.0.1");
+        if (via) strcpy(up->cfg.via, "tunnel");
+        struct dconn *c = add_conn(up, CS_READY, 0);
+        if (!via) c->last_ms = c->qrx_ms = now_ms() - 60000;
+        dup_ask(0, g_qbuf, qn, on_done, NULL);
+        check("прямой или недавно активный канал сохраняет срок", 1, dup_wait_ms() > 3000);
+    }
+    struct dup *up = mk_up("tls://127.0.0.1");
+    strcpy(up->cfg.via, "tunnel");
+    struct dconn *c = add_conn(up, CS_READY, 0);
+    c->last_ms = c->qrx_ms = now_ms() - 60000;
+    dup_ask(0, g_qbuf, qn, on_done, NULL);
+    dup_ask(0, g_qbuf, qn, on_done, NULL);
+    struct dreq *a = nth_req(up, 0), *b = nth_req(up, 1);
+    check("два вопроса на одном канале", 1, a && b && a->ci == b->ci && c->busy == 2);
+    push_dot_answer(b);
+    dup_event(&c->tag, EPOLLIN);
+    usleep(820000);
+    dup_tick();
+    check("данные соседа отменили ранний повтор", 1,
+          a && a->used && a->ci == c->idx && !a->tries && g_ans == 1 && dup_wait_ms() > 2000);
+    push_dot_answer(a);
+    dup_event(&c->tag, EPOLLIN);
+    check("два ответа без повтора", 1, !dup_busy() && g_ans == 2 && !g_fail);
+}
+
+int main(int argc, char **argv) {
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     size_t qn = mk_query("a.test");
+    if (argc == 2 && !strcmp(argv[1], "--idle")) {
+        idle_dns(qn);
+        goto done;
+    }
 
     /* В пуле origdst epoll передаёт int *, у нечётных мест на LP64 нет
      * выравнивания struct dtag. Старое чтение метки ловит -fsanitize=alignment. */
@@ -814,6 +883,7 @@ int main(void) {
         close(ls);
     }
 
+done:
     dup_apply(NULL, 0);
     for (int i = 0; i < g_peer_n; i++) close(g_peer[i]);
     close(g_epfd);

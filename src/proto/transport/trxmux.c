@@ -18,9 +18,12 @@
 #include "trxmux.h"
 #include "sublink.h"
 #include "thrstack.h"
+#include "monotime.h"
+#include "tcpidle.h"
 
 enum { DATA = 0, HEADERS = 1, RESET = 3, SETTINGS = 4, PING = 6, GOAWAY = 7,
-       WINDOW = 8, CONTINUATION = 9, FRAME_MAX = 16384, IDLE_MAX = 8, DIAL_MAX = 4 };
+       WINDOW = 8, CONTINUATION = 9, FRAME_MAX = 16384, IDLE_MAX = 8, DIAL_MAX = 4,
+       REUSE_PING_MS = 600, PING_TIMEOUT_MS = 15000 };
 
 struct xm_result {
     atomic_int refs, error;
@@ -50,7 +53,8 @@ struct conn {
     struct request *requests;
     uint32_t last, continuation, credit, streams, peer_max, reserved;
     uint32_t concurrency, connections, users, uses_left, requests_left;
-    int64_t expiry, idle, last_read, ping_deadline;
+    int64_t expiry, idle, last_read, ping_deadline, check_until;
+    int64_t last_upload, resume_at;
     uint32_t ping;
     size_t have;
     unsigned char frame[9 + FRAME_MAX];
@@ -60,6 +64,7 @@ struct session {
     struct session *next;
     struct xm_result *result;
     int fd, idx, error, opened, eof, ended, timeout, fin_pending;
+    int retried;
     int64_t deadline, next_post;
     struct xh_request_state x, *download;
     struct xh_config cfg, down_cfg;
@@ -79,9 +84,7 @@ static struct conn *conns;
 static int dialing;
 
 static int64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return steer_boot_ms();
 }
 
 static void wake(void) {
@@ -131,7 +134,12 @@ static uint32_t limit(struct session *s, struct xh_range r) {
 
 static int reusable(const struct conn *c, int64_t now) {
     return !c->failure && !c->ctl.goaway && c->requests_left &&
+           (!c->idle || now < c->idle) && (!c->check_until || now < c->check_until) &&
            c->last < INT32_MAX && now < c->expiry;
+}
+
+static int needs_check(const struct conn *c, int64_t now) {
+    return c->state == LIVE && c->last && (c->ping_deadline || now - c->last_read >= PATH_IDLE_MS);
 }
 
 /* Квота сеансов и квота HTTP-запросов различны. Один packet-up имеет
@@ -151,6 +159,9 @@ static struct conn *acquire(struct session *s, int download, int64_t now) {
             !xh_same_node(&c->node, &x->node)) continue;
         pool = c;
         if (!reusable(c, now)) continue;
+        /* Повтор не должен перебирать все старые связи. При отключённых
+         * PING и ротации POST выбираем свежую связь сразу. */
+        if ((s->retried || s->opened || cfg->keepalive < 0) && needs_check(c, now)) continue;
         /* После смены лимита сервера POST может снова поместиться на
          * связи GET. Сеанс уже учтён на ней до release(). */
         if (c == s->down && c->streams + c->reserved < c->peer_max) return c;
@@ -315,7 +326,7 @@ static int frame(struct conn *c) {
         int rc = h2_mux_feed(&c->ctl, c->frame, c->have, out, &got);
         if (rc) return rc;
         if (type == PING && (flags & 1) && n == 8 && u32(p) == c->ping && !u32(p + 4))
-            c->ping_deadline = 0;
+            c->ping_deadline = c->check_until = 0;
         if (type == SETTINGS) {
             for (size_t i = 0; i + 6 <= n; i += 6)
                 if (p[i] == 0 && p[i + 1] == 3) c->peer_max = u32(p + i + 2);
@@ -366,6 +377,7 @@ static int receive(struct conn *c) {
         if (rc) return rc == TR_ECLOSED ? TR_EIO : rc;
         if (!n) break;
         c->last_read = now_ms();
+        c->resume_at = 0;
         size_t i = 0;
         while (i < n) {
             size_t need = 9;
@@ -408,21 +420,68 @@ static int activate(struct conn *c, int64_t now) {
 }
 
 static int heartbeat(struct conn *c, int64_t now, int64_t *until) {
+    /* Стек видит только AF_UNIX. На уже открытом потоке проверяем
+     * подтверждение данных именно на внешнем TCP, в том числе без PING. */
+    if (c->resume_at) {
+        int64_t elapsed = steer_mono_ms() - c->resume_at;
+        if (elapsed < RESUME_ACK_MS) earlier(until, now + RESUME_ACK_MS - elapsed);
+        else {
+            c->resume_at = 0;
+            if (tcp_resume_lost(c->link.fd, (uint32_t)elapsed)) return H2_EIO;
+        }
+    }
     int period = c->cfg.keepalive;
     if (period < 0 || c->ctl.goaway) return 0;
     if (c->ping_deadline) {
         if (now >= c->ping_deadline) return H2_EIO;
         earlier(until, c->ping_deadline);
-    } else {
+    } else if (period || c->users || c->requests) {
         int64_t next = c->last_read + (period ? period : 45) * 1000LL;
         if (now < next) earlier(until, next);
         else {
             if (h2_mux_control(&c->ctl, PING, 0, ++c->ping)) return H2_EIO;
-            c->ping_deadline = now + 15000;
+            c->ping_deadline = now + PING_TIMEOUT_MS;
             earlier(until, c->ping_deadline);
         }
     }
     return 0;
+}
+
+/* Не отдаём потоку протухшую связь по одному успеху записи HEADERS:
+ * после удаления NAT send всё ещё успешен. Проверка общая для всей пачки
+ * сеансов и не блокирует owner. Срок действующих потоков остаётся прежним. */
+static int check_path(struct conn *c, int64_t now, int64_t *until) {
+    if (!needs_check(c, now)) return 0;
+    if (c->cfg.keepalive < 0) return H2_EIO;
+    if (!c->check_until) {
+        if (!c->ping_deadline) {
+            if (h2_mux_control(&c->ctl, PING, 0, ++c->ping)) {
+                c->failure = H2_EIO;
+                *until = now;
+                return H2_EIO;
+            }
+            c->ping_deadline = now + PING_TIMEOUT_MS;
+        }
+        c->check_until = now + REUSE_PING_MS;
+    }
+    if (now >= c->check_until) return H2_EIO;
+    earlier(until, c->check_until);
+    return 1;
+}
+
+/* Повтор возможен только до первого HEADERS. Возвращаем обе брони
+ * (включая отдельную downloadSettings), не трогая чужие запросы. */
+static int reserve_again(struct session *s, int64_t now) {
+    struct conn *down = s->down, *up = s->up;
+    down->users--;
+    down->uses_left++;
+    down->reserved--;
+    down->requests_left++;
+    if (up != down) { up->users--; up->uses_left++; }
+    if (s->x.mode == XH_STREAM_UP) { up->reserved--; up->requests_left++; }
+    s->down = s->up = NULL;
+    s->retried = 1;
+    return reserve(s, now);
 }
 
 static void unref(struct xm_result *result) {
@@ -479,6 +538,23 @@ static int start(struct session *s) {
     /* Единственный служебный байт пары потребляет xm_open. */
     if (!rc && send(s->fd, "", 1, MSG_NOSIGNAL | MSG_DONTWAIT) != 1) rc = TR_EIO;
     return rc;
+}
+
+static int open_session(struct session *s, int64_t now, int64_t *until) {
+    if (now >= s->deadline) return TR_ECONNECT;
+    struct conn *paths[] = {s->down, s->up};
+    int waiting = 0;
+    for (int i = 0; i < (s->down == s->up ? 1 : 2); i++) {
+        struct conn *c = paths[i];
+        int rc = c->failure ? c->failure : c->ctl.goaway ? H2_ERESET : check_path(c, now, until);
+        if (rc < 0) {
+            if (s->retried || !c->last) return rc;
+            *until = now;
+            return reserve_again(s, now);
+        }
+        if (rc) waiting = 1;
+    }
+    return waiting ? 0 : start(s);
 }
 
 static int rotate(struct session *s, int64_t now) {
@@ -552,6 +628,9 @@ static int upload(struct session *s, int64_t now) {
     if (rc == TR_ECLOSED) return finish_upload(s);
     if (rc || !n) return rc;
     s->fin_pending = 0;
+    if (!c->resume_at && now - c->last_read >= PATH_IDLE_MS && now - c->last_upload >= PATH_IDLE_MS)
+        c->resume_at = steer_mono_ms();
+    c->last_upload = now;
     if (!packet) {
         rc = h2_write(&s->writer->h, buf, n);
         c->ctl.send_win_conn = s->writer->h.send_win_conn;
@@ -600,10 +679,7 @@ static void *owner(void *arg) {
             struct session *s = *sp;
             if (!s->down && !s->error) s->error = reserve(s, now);
             if (!s->opened && !s->error) {
-                if (now >= s->deadline) s->error = TR_ECONNECT;
-                else if (s->down->failure) s->error = s->down->failure;
-                else if (s->up->failure) s->error = s->up->failure;
-                else s->error = start(s);
+                s->error = open_session(s, now, &until);
                 if (!s->opened) earlier(&until, s->deadline);
             }
             if (s->opened && !s->error && !s->ended && s->up->failure && !s->up->ctl.started)
@@ -636,7 +712,7 @@ static void *owner(void *arg) {
             if (!c->users && !c->requests && c->state != DIAL) {
                 if (!c->idle) c->idle = now + 300000;
                 if (c->state != LIVE || !reusable(c, now) || !c->uses_left ||
-                    now >= c->idle || idle++ >= IDLE_MAX) {
+                    idle++ >= IDLE_MAX) {
                     *cp = c->next;
                     if (c->link.fd >= 0) tr_link_close(&c->link);
                     free(c->mem);

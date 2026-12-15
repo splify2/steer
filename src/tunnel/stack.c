@@ -56,6 +56,8 @@
 #include "platform.h"
 #include "marks.h"
 #include "outq.h"
+#include "monotime.h"
+#include "tcpidle.h"
 
 /* ---- журнал с уровнем --------------------------------------------------------
  *
@@ -213,6 +215,7 @@ struct conn {
      * Нужен, чтобы epoll_ctl вызывался только на ИЗМЕНЕНИЕ состояния, а не на каждом витке. У дайлера с
      * DC_INLOOP дескриптора на соединение нет вовсе, и поле остаётся нулём. */
     uint8_t armed;
+    uint8_t resume_check;
     /* Вторая связь дайлера (dialer_ops.aux_fd), стоящая в epoll: её дескриптор; -1 — нет; -2 —
      * слушать больше нечего (aux_drain отказал), заново не ставить. */
     int aux;
@@ -253,6 +256,7 @@ struct conn {
     int fd;                   /* копия сокета сессии: нужна при снятии с epoll */
     int done;                 /* установщик закончил: читать только с ACQUIRE */
     int rc;                   /* его результат: 0 или код ошибки дайлера */
+    uint32_t path_ms;         /* обмен с узлом, включая время сна телефона */
     /* EOF узла или последнее продвижение хвоста клиенту. CLOSE_DRAIN_MS мерит
      * отсутствие прогресса; недописанный хвост по сроку требует RST, не FIN. */
     uint64_t closed_at;
@@ -266,6 +270,7 @@ struct conn {
     uint32_t early_n;
     uint32_t early_off;
     uint32_t early_cap;        /* размер early; 0 — EARLY_CAP (крупную датаграмму UDP см. early_reserve) */
+    uint32_t resume_ms;        /* начало ожидания ACK, без времени сна */
     /* Когда соединение принято (0 — ещё нет) и уходило ли что-нибудь узлу: клиент, молчащий
      * SERVER_FIRST_MS после этого, ждёт, что первым заговорит сервер, и узлу надо сообщить, куда
      * подключаться, без данных (conn_deadlines). */
@@ -873,6 +878,7 @@ static __thread int g_worker;
  * миллисекунды. Счётчики диагностики по-прежнему берут время сами: они мерят как раз то,
  * что внутри витка, и усреднённая метка сделала бы их бессмысленными. */
 static __thread uint64_t g_now_ns;
+static __thread uint32_t g_path_ms;
 static __thread time_t g_now_s;
 
 /* ---- счётчики цикла ---------------------------------------------------------
@@ -1478,7 +1484,12 @@ static int conn_mem_open(struct conn *c, int udp) {
     return -1;
 }
 
-static uint64_t spare_now(void) { return g_spare_clock_ns ? g_spare_clock_ns : now_ns(); }
+static uint64_t spare_now(void) {
+    if (g_spare_clock_ns) return g_spare_clock_ns;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts)) return now_ns();
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
 
 /* Исход установления соединения к узлу: отказ удлиняет паузу пополнения, успех её снимает. */
 static void spare_note(int ok) {
@@ -2394,7 +2405,18 @@ static size_t sock_up_chunk(const struct conn *c) {
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     const struct flow_key *key = g_host_tun && !c->is_udp ? &host_tcp(c)->target : &c->key;
     int sr = g_dl->ops->send(g_dl->ctx, SESS(c), key, c->is_udp, data, n);
-    if (sr == SEND_OK) c->sent_any = 1;
+    if (sr == SEND_OK) {
+        /* Последний клиентский ACK (c->last) ничего не говорит о пути до
+         * узла. Проверяем только возобновление обмена, один раз на паузу.
+         * Разности uint32_t верны и через переполнение счётчика мс. */
+        if (c->sent_any && !g_inloop && g_dl->silence_s > 0 && !c->resume_check &&
+            g_path_ms - c->path_ms >= PATH_IDLE_MS) {
+            c->resume_check = 1;
+            c->resume_ms = (uint32_t)(g_now_ns / 1000000);
+        }
+        c->path_ms = g_path_ms;
+        c->sent_any = 1;
+    }
     return sr;
 }
 
@@ -2676,10 +2698,16 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
     if (g_stats) g_st.recv_ns += now_ns() - r0;
     g_rx_total += got;
     if (g_stats && got) { g_st.recs++; g_st.rec_bytes += got; }
-    if (rc) { TR("чтение от сервера: rc=%d\n", rc); return rc; }
+    if (rc) {
+        if (rc == DIAL_READ_ABORTED && !c->is_udp) c->aborted = 1;
+        TR("чтение от сервера: rc=%d\n", rc);
+        return rc;
+    }
     /* Ноль байт — законно: приехал служебный кадр HTTP/2, данных пока нет. Принять это за
      * конец потока значило бы разрывать соединение на первом же SETTINGS. */
     if (!got) { TR("служебный кадр, данных нет\n"); return 0; }
+    c->path_ms = g_path_ms;
+    c->resume_check = 0;
     TR("от сервера %zu байт\n", got);
 
     /* Разбор — заголовок ответа, обёртки, сборка датаграмм — у дайлера. Нагрузку он отдаёт
@@ -3025,6 +3053,14 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         return;
     }
 
+    /* Один и тот же порт DNS может пережить сон и запись NAT. Открываем
+     * путь до отправки нового вопроса. У QUIC и игр смена сокета сама
+     * нарушает сеанс, у них остаются прежние сроки. */
+    if (c && !c->pending && k->dport == 53 && c->sent_any && !c->early &&
+        !g_inloop && !(g_dl->ops->caps & DC_UDP_OWN) && g_path_ms - c->path_ms >= PATH_IDLE_MS) {
+        conn_drop(c);
+        c = NULL;
+    }
     if (c && c->srv_closed) {
         /* Terminal UDP sessions cannot carry the next packet, even if the
          * deadline sweep has not run yet. Never free a connector-owned slot. */
@@ -3966,6 +4002,17 @@ static int waits_for_server(const struct conn *c) {
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     conn_flow_init(c);
     if (c->client_gone) { conn_drop(c); return 1; }
+    if (c->resume_check && !c->srv_closed) {
+        uint32_t elapsed = (uint32_t)(now / 1000000) - c->resume_ms;
+        if (elapsed >= RESUME_ACK_MS) {
+            c->resume_check = 0;
+            if (tcp_resume_lost(c->fd, elapsed)) {
+                TR("conn#%ld: нет ACK после простоя\n", (long)(c - g_conns));
+                conn_reset(c, tun);
+                return 1;
+            }
+        }
+    }
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
      * дослать. Новых данных клиента может и не быть — досылать больше некому. */
     if (early_pending(c) && early_flush(c) < 0) {
@@ -4884,6 +4931,7 @@ static void *worker_loop(void *arg) {
         g_turn++;
         uint64_t after_poll = now_ns();
         g_now_ns = after_poll;
+        g_path_ms = (uint32_t)steer_boot_ms();
         g_now_s = (time_t)(after_poll / 1000000000ull);
         if (g_stats) {
             g_st.poll_ns += after_poll - now;

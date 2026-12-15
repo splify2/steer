@@ -155,6 +155,10 @@ static int dup_conn_limit(void) {
 #define DUP_TCP_DEAD_MS DUP_QUIC_DEAD_MS
 #define DUP_TCP_KEEPIDLE_S (DUP_QUIC_KEEPALIVE_MS / 1000)
 #define DUP_TCP_KEEPINTVL_S 5
+/* За redirect локальное ядро подтверждает байты и при обрыве внешнего
+ * пути. Оставляем время на новое рукопожатие в том же бюджете вопроса. */
+#define DUP_VIA_IDLE_MS 25000
+#define DUP_VIA_RETRY_MS 800
 #define DUP_QUIC_QUIET_MS (DUP_QUIC_KEEPALIVE_MS + 2000)
 #define DUP_QUIC_DEAD_QUIET_MS 400
 #define DUP_QUIC_LOST_MS (DUP_QUIC_KEEPALIVE_MS + 5000)
@@ -1177,7 +1181,15 @@ static void up_kick(struct dup *up) {
         if (!r->used || r->up != up || r->ci != -1) continue;
         struct dconn *c = pick_conn(up);
         if (!c) break;
+        int64_t idle_since = c->last_ms;
+        int check = up->cfg.via[0] && !c->qc && !c->busy && !r->tries &&
+                    r->qn >= 12 && !(r->q[2] & 0xf8);
         int sr = conn_send(up, c, r);
+        if (!sr && check && c->last_ms - idle_since >= DUP_VIA_IDLE_MS &&
+            c->last_ms - c->qrx_ms >= DUP_VIA_IDLE_MS) {
+            r->resume_ms = c->last_ms;
+            req_rekey(r);
+        }
         if (sr == 1 && c->h2 && c->h2_go) {
             /* HTTP/2: на соединении кончились номера потоков. pick_conn его больше не выберет — вопрос
              * пробует следующее, а пустое закрывается сразу (с вопросами — когда ответит последний). */
@@ -2076,11 +2088,29 @@ static long quic_dead_ms(const struct dreq *r, const struct dconn *c) {
     return quic_quiet(c, r->t0) ? DUP_QUIC_DEAD_QUIET_MS : DUP_QUIC_DEAD_MS;
 }
 
+static int via_quiet(const struct dreq *r) {
+    return r->resume_ms && !r->tries && r->ci >= 0 &&
+           CN(r->up, r->ci)->qrx_ms < r->resume_ms;
+}
+
+/* На общем канале могли появиться другие вопросы. Нельзя из-за
+ * раннего срока повторить UPDATE или оборвать последний шанс соседа. */
+static int via_can_repeat(const struct dreq *first) {
+    for (int k = 0; k < g_req_hi; k++) {
+        const struct dreq *r = &RQ(k);
+        if (r->used && r->up == first->up && r->ci == first->ci &&
+            (r->tries || r->qn < 12 || (r->q[2] & 0xf8))) return 0;
+    }
+    return 1;
+}
+
 /* Ближайший срок вопроса: общий срок ответа, а раньше него — повтор по UDP или проверка мёртвого
  * соединения QUIC, пока они ещё возможны (условия те же, что в tick_req). */
 static int64_t req_due(const struct dreq *r) {
     const struct dup *up = r->up;
     int64_t t = r->deadline;
+    if (via_quiet(r) && r->resume_ms + DUP_VIA_RETRY_MS < t)
+        t = r->resume_ms + DUP_VIA_RETRY_MS;
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && r->t0 + DUP_UDP_RETRY_MS < t)
         t = r->t0 + DUP_UDP_RETRY_MS;
     if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 &&
@@ -2094,6 +2124,22 @@ static int64_t req_due(const struct dreq *r) {
  * отказ по сроку ответа. Тело прежнего прохода dup_tick. */
 static void tick_req(struct dreq *r, int64_t now) {
     struct dup *up = r->up;
+    if (via_quiet(r) && now < r->deadline && now - r->resume_ms >= DUP_VIA_RETRY_MS) {
+        if (!via_can_repeat(r)) { r->resume_ms = 0; return; }
+        /* Не тратим единственный повтор на соседнюю связь того же
+         * возраста (например, в пуле DoH по HTTP/1.1). */
+        for (int i = 0; i < up->c_n; i++) {
+            struct dconn *c = CN(up, i);
+            if (c->st == CS_READY && !c->busy && !c->qc &&
+                now - c->last_ms >= DUP_VIA_IDLE_MS && now - c->qrx_ms >= DUP_VIA_IDLE_MS)
+                conn_close(c, NULL);
+        }
+        /* Повтор только до первых данных с удалённой стороны. conn_close
+         * сохраняет исходный срок и ограничивает число повторов единицей. */
+        conn_close(CN(up, r->ci), NULL);
+        up_kick(up);
+        return;
+    }
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && now - r->t0 >= DUP_UDP_RETRY_MS &&
         now < r->deadline) {
         r->tries = 1;

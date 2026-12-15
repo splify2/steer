@@ -579,7 +579,7 @@ static int vl_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
     int partial_vision=s->vis.rx_data_left||s->vis.rx_pad_left||s->vis.rx_hdr_n||
         (!s->vis.recv_uuid_seen && !s->vis.recv_done && s->vis.rx_pre_n);
     s->established |= transport_read_end(&s->t,rc)==1 && (s->established & 1u) && !partial_vision?2u:4u;
-    return rc;
+    return rc == H2_EIO && s->t.xh.mux ? DIAL_READ_ABORTED : rc;
 }
 
 /* Разобрать поток датаграмм от узла и отдать их клиенту.

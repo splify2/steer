@@ -691,11 +691,33 @@ xhttp-wire-test: $(BUILD)/xhupmatch
 # записью, не теряются, а конец виден через transport_has_data. Тот же приём, что у xhupmatch: транспорт
 # и h2.c настоящие и компонуются объектами (а не include .c: храповик tests/buildmatch.sh), связь голая на сокетной
 # паре, TLS и Reality заглушены.
-$(BUILD)/grpcmatch: tests/grpcmatch.c src/proto/transport/trgrpc.c src/proto/transport/transport.h \
+$(BUILD)/grpcmatch: tests/grpcmatch.c tests/plain-tls-stub.c src/proto/transport/trgrpc.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/grpcmatch.c tests/trvenc-stub.c \
+	$(CC) $(CFLAGS) -o $@ tests/grpcmatch.c tests/plain-tls-stub.c tests/trvenc-stub.c \
 		$(XHUPMATCH_SRC) src/proto/transport/trxhttp.c $(PLATFORM_SRC) -lpthread
+
+# Готовый TUN → VLESS → HTTP/2 или TCP. Вариант -tcp требует только петли Linux.
+IDLE_SRC = tests/vless-idle.c tests/plain-tls-stub.c tests/trvenc-stub.c \
+           src/tunnel/stack.c src/tunnel/tun.c src/tunnel/rtx.c src/proto/vless/vldial.c \
+           src/proto/vless/client.c src/proto/vless/vision.c src/proto/transport/trxhttp.c \
+           $(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC)
+$(BUILD)/vless-idle: $(IDLE_SRC) $(wildcard src/tunnel/*.h src/proto/transport/*.h src/proto/vless/*.h src/lib/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -DSTEER_HSDL_TEST -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Wl,--wrap=clock_gettime,--wrap=getsockopt,--wrap=send -o $@ $(IDLE_SRC) -lpthread
+
+.PHONY: vless-idle-test vless-idle-tcp
+test: vless-idle-test
+$(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/grpcmatch $(BUILD)/hosttcpmatch \
+$(BUILD)/tunnelmatch $(BUILD)/tunfloodmatch: src/lib/tcpidle.h src/lib/monotime.h
+
+vless-idle-test: $(BUILD)/vless-idle $(BUILD)/dupconnmatch
+	$(BUILD)/vless-idle
+	$(BUILD)/dupconnmatch --idle
+
+vless-idle-tcp: $(BUILD)/vless-idle
+	$< --tcp
 
 # Транспорты ws и httpupgrade (trws.c, trupgrade.c, trpath.c; шаг 5 выпуска 1.10): кадры WebSocket
 # в памяти, запрос Upgrade байт в байт против перехвата Xray, путь против net/url Go, ответ 101 и

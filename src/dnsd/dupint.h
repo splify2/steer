@@ -176,6 +176,7 @@ struct dreq {
     uint8_t tries;
     uint16_t wid, oid;
     int64_t t0, deadline;
+    int64_t resume_ms;          /* отправка через простаивающий TCP с via */
     uint32_t hseq;              /* номер вопроса за всё время: записи кучи сроков чужого вопроса на этом месте не годятся */
     int64_t hkey;                  /* срок его действующей записи в куче сроков; 0 — записи нет */
     dup_done_fn cb;

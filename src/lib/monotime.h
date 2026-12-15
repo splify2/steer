@@ -16,6 +16,15 @@ static inline int64_t steer_mono_ms(void) {
     if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;
     return steer_mono_ms_from_timespec(&t);
 }
+/* Возраст сетевого пути включает suspend. Сравнивать только с такими же
+ * отметками, а не со сроками таймеров CLOCK_MONOTONIC. */
+static inline int64_t steer_boot_ms(void) {
+#ifdef CLOCK_BOOTTIME
+    struct timespec t;
+    if (!clock_gettime(CLOCK_BOOTTIME, &t)) return steer_mono_ms_from_timespec(&t);
+#endif
+    return steer_mono_ms();
+}
 static inline int64_t steer_mono_after(int64_t now,long delay) {
     if(delay<=0)return now;
     return now>INT64_MAX-delay?INT64_MAX:now+delay;
