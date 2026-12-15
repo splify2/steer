@@ -109,3 +109,19 @@ The ASan fault target wraps both `read` and fortified `__read_chk`, delegating
 to their original implementations after the test barrier; production builds
 do not include the shim. These checks cover host-side worker ownership, not
 race freedom of uninstrumented QUIC/TLS dependency archives or every dataplane.
+
+## Cold recovery at the commit boundary
+
+`make recovery-test` includes the foreground host, its local control API, and a
+test-only fsync interposer. The interposer exits the process after the write,
+after file sync, after rename, or immediately after directory sync. It is
+armed after startup and only for the selected test store. The controller must
+receive no premature acknowledgement. Each reboot gets a fresh private
+control directory, as on a new volatile filesystem. The persistent directory
+is reused. Orphaned temporary files are deliberately left in place.
+
+Before directory sync, process exit leaves the new name visible. The test
+also replays the prior directory image from saved bytes. Each boot checks
+port conflict without fallback, stale revision refusal, policy via a SOCKS
+connection and a subsequent durable apply. The test models the two directory
+images and does not exercise hardware caches or actual power interruption.

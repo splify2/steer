@@ -434,3 +434,11 @@ $(BUILD)/host-worker-registration-test: host_worker.c host_worker_registration_t
 	$(CC) $(CPPFLAGS) $(CFLAGS) host_worker.c host_worker_registration_test.c ../../src/daemon/loop.c $(LDFLAGS) $(LDLIBS) -o $@
 $(BUILD)/host-worker-namespace-actual-test: host_worker.c host_worker_namespace_actual_test.c host_worker.h cancel.h ../../src/daemon/loop.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) host_worker.c host_worker_namespace_actual_test.c ../../src/daemon/loop.c $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: store-crash-test recovery-test
+store-crash-test: $(BUILD)/steer-prototype $(BUILD)/store-fault.so
+	$(PYTHON) -B prototype_store_crash_test.py $(BUILD)/steer-prototype $(BUILD)/store-fault.so
+recovery-test: store-fault-test store-crash-test $(BUILD)/steer-prototype-startup-signal
+	$(PYTHON) -B prototype_test.py $(BUILD)/steer-prototype
+	$(PYTHON) -B prototype_persistence_test.py $(BUILD)/steer-prototype
+	$(PYTHON) -B prototype_startup_signal_test.py $(BUILD)/steer-prototype-startup-signal

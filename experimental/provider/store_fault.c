@@ -37,10 +37,26 @@ static int fail_target(int fd)
     size_t size=strlen(dir);
     return !strcmp(name,dir)||(!strncmp(name,dir,size)&&!strncmp(name+size,"/.config.tmp.",13));
 }
+/* Stop the entire process at a named durability boundary, without any
+ * destructor or response from the event loop. Arm only after startup. */
+static void cut(const char *phase)
+{
+    const char *selected = getenv("STEER_TEST_STORE_CUT");
+    if (selected && !strcmp(phase, selected) && marker("STEER_TEST_STORE_ARMED"))
+        _exit(86);
+}
 int fsync(int fd)
 {
     struct stat state;
     if (!fstat(fd, &state)) {
+        if (getenv("STEER_TEST_STORE_CUT") && getenv("STEER_TEST_FAIL_STORE_PATH") &&
+            fail_target(fd) && (S_ISREG(state.st_mode) || S_ISDIR(state.st_mode))) {
+            int directory = S_ISDIR(state.st_mode);
+            cut(directory ? "renamed" : "written");
+            int rc = (int)syscall(SYS_fsync, fd);
+            if (!rc) cut(directory ? "synced" : "prepared");
+            return rc;
+        }
         if (S_ISREG(state.st_mode) && marker("STEER_TEST_PAUSE_FILE_SYNC") && pause_target(fd)) {
             const char *entered = getenv("STEER_TEST_SYNC_ENTERED");
             if (entered) {

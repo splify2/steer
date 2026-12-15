@@ -56,7 +56,8 @@ def listener(identity, port, protocol="socks"):
 
 
 @contextlib.contextmanager
-def core(binary, directory, document, state_directory=None, expected_revision=1, extra_env=None, extra_args=()):
+def core(binary, directory, document, state_directory=None, expected_revision=1, extra_env=None, extra_args=(),
+         expected_exit=0):
     path = Path(directory) / "core.sock"
     config = Path(directory) / "config.json"
     config.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
@@ -86,14 +87,16 @@ def core(binary, directory, document, state_directory=None, expected_revision=1,
         assert path.stat().st_mode & 0o777 == 0o600
         yield path
     finally:
-        process.terminate()
+        if not expected_exit:
+            process.terminate()
         try:
             output, errors = process.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill(); process.communicate(timeout=5)
             raise AssertionError("core shutdown deadline") from None
-        assert process.returncode == 0 and not output and not errors, (process.returncode, errors)
-        assert not path.exists()
+        assert process.returncode == expected_exit and not output and not errors, (process.returncode, errors)
+        if not expected_exit:
+            assert not path.exists()
 
 
 def socks_flow(port, target):
