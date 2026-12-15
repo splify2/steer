@@ -9,8 +9,8 @@ mkdir -p "$b/wolfssl-host" "$b/ngtcp2-host"
 if [ ! -f "$w/wolfssl/wolfcrypt/settings.h" ]; then
     [ -z "${STEER_WOLFSSL:-}" ] && sh build/wolfssl/fetch.sh "$w" || exit 1
 fi
-if [ ! -f "$ng/lib/ngtcp2_brutal.c" ]; then
-    [ -z "${STEER_NGTCP2:-}" ] && sh build/ngtcp2/fetch.sh "$ng" || exit 1
+if [ -z "${STEER_NGTCP2:-}" ]; then
+    sh build/ngtcp2/fetch.sh "$ng"
 fi
 export CC=${CC:-cc} AR=${AR:-ar}
 lib=$b/wolfssl-host/libwolfssl-cc.a

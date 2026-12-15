@@ -14,8 +14,8 @@ mkdir -p "$out"
 if [ ! -f "$w/wolfssl/ssl.h" ]; then
     [ -z "${STEER_WOLFSSL:-}" ] && sh build/wolfssl/fetch.sh "$w" || exit 1
 fi
-if [ ! -f "$ng/lib/ngtcp2_brutal.c" ]; then
-    [ -z "${STEER_NGTCP2:-}" ] && sh build/ngtcp2/fetch.sh "$ng" || exit 1
+if [ -z "${STEER_NGTCP2:-}" ]; then
+    sh build/ngtcp2/fetch.sh "$ng"
 fi
 sh build/ngtcp2/build.sh list "$ng" | LC_ALL=C sort > "$out/ngtcp2.list"
 sed -n 's/^ *"\(.*\.c\)",$/\1/p' build/ngtcp2/Android.bp | LC_ALL=C sort > "$out/android.list"

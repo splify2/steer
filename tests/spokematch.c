@@ -53,9 +53,11 @@ static int model_recv(int fd, struct mmsghdr *mm, unsigned count, int flags, str
     for (unsigned i = 0; i < count; i++) mm[i].msg_len = 0;
     return (int)count;
 }
+#define xs_quic_send model_quic_send
 #define recvmmsg model_recv
 #define poll model_poll
 #include "../src/proto/xsteer/xsclient.c"
+#undef xs_quic_send
 #undef poll
 #undef recvmmsg
 #undef xs_hs_wipe
@@ -94,7 +96,57 @@ static int keys_up(struct tls13_keys *k) {
     return tls13_keys_setup(k);
 }
 
+static void save_stats(void *arg,const struct xs_fd_stats *v) {
+    *(struct xs_fd_stats *)arg=*v;
+}
+
+static struct xs_datagrams receiver;
+static unsigned urgent_packets, ordinary_acks;
+unsigned model_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,uint64_t *bytes) {
+    (void)fd; (void)dg;
+    for (unsigned i=0;i<count;i++) {
+        uint8_t pkt[1132];
+        if (v[i].n>sizeof pkt) abort();
+        memcpy(pkt,v[i].data,v[i].n);
+        if (xs_datagram_open(&receiver,pkt,v[i].n)) abort();
+        if (v[i].fast && pkt[16]==XQ_REPAIR) urgent_packets++;
+        if (!v[i].fast && pkt[16]==0x45 && pkt[25]==6) ordinary_acks++;
+        *bytes+=v[i].n-32;
+    }
+    return 0;
+}
+
+static void busy_stream(void) {
+    static struct spoke s;
+    static struct xs_stream stream;
+    uint8_t key[32]={1},game[80]={0x45,[3]=80,[9]=17,[22]=12,[23]=2};
+    uint8_t ack[40]={0x45,[3]=40,[9]=6,[32]=0x50,[33]=0x10};
+    s.st=&stream;
+    s.st->wn=1;
+    s.mtu=1400;
+    s.conf=&g_cf;
+    s.flows=xq_create();
+    if (!s.flows || xs_tun_datagrams(&s.packets,key,key,TLS13_AEAD_AES128,UINT64_MAX) ||
+        xs_tun_datagrams(&receiver,key,key,TLS13_AEAD_AES128,UINT64_MAX)) abort();
+    xq_lane(s.flows,0,2);
+    s.channel.classes=1;
+    s.path.report.loss=50;
+    uint64_t us=xp_us();
+    long long now=(long long)(us/1000), last=0;
+    for (int i=0;i<6;i++) enqueue_packet(&s,ack,sizeof ack,us);
+    for (int i=0;i<2;i++) enqueue_packet(&s,game,sizeof game,us);
+    send_direct(&s,now,&last);
+    check("DATAGRAM при занятом потоке, два IP и XOR",3,urgent_packets);
+    check("ACK без XOR в обычной очереди",4,ordinary_acks);
+    check("ожидающая запись не затронута",1,s.st->wn);
+    check("два ACK переданы писателю",2,xq_lane(s.flows,0,0));
+    xs_datagrams_stop(&receiver);
+    xs_datagrams_stop(&s.packets);
+    xq_destroy(s.flows);
+}
+
 int main(void) {
+    busy_stream();
     /* Обратные пакеты видны всем воркерам, а выбор выполняет читатель TUN. */
     struct xq_table *table=xq_create();
     if (!table) return 1;
@@ -105,7 +157,10 @@ int main(void) {
         xq_observe(table,NULL,b,sizeof b,1010+i*20);
     }
     check("класс срочного потока", 1, xq_observe(table,NULL,a,sizeof a,1200));
-    check("после паузы поток обычный", 0, xq_observe(table,NULL,a,sizeof a,3000));
+    check("короткий пакет срочный и после паузы", 1, xq_observe(table,NULL,a,sizeof a,3200));
+    uint8_t report[44];
+    xq_report(table,report,3200);
+    check("после паузы поток обычный", 1, report[3]);
     xq_destroy(table);
     struct plateau test = {0};
     for (int ms=1000; ms<=31000; ms+=2000)
@@ -237,12 +292,34 @@ int main(void) {
         state_write(&g_sp[1]);
         check("общий файл пишет только первый воркер", -1, access(g_sp[0].state_path, F_OK));
         g_sp[1].up_bytes++;
+        g_sp[0].flows=xq_create();
+        if (!g_sp[0].flows) return 2;
+        uint8_t echo[28]={0x45,[9]=1,[20]=8};
+        long long now=xs_now_ms();
+        xq_observe(g_sp[0].flows,NULL,echo,sizeof echo,now);
+        xq_observe(g_sp[0].flows,NULL,a,sizeof a,now);
         state_write(&g_sp[0]);
         FILE *f = fopen(g_sp[0].state_path, "r");
         if (!f || !fgets(line, sizeof(line), f)) return 2;
         fclose(f);
         check("состояние взято из последнего снимка", 1,
               strstr(line, "\"tx_bytes\":4294967297,") && strstr(line, "\"up\":true,"));
+        check("счётчики потоков в состоянии выхода",1,
+              strstr(line,"\"normal\":1,\"fast\":1,\"bulk\":0,")!=NULL);
+        struct xs_fd_stats stats={0};
+        const struct xs_fd_options app={.arg=&stats};
+        const struct xs_fd_events events={.stats=save_stats};
+        static struct xs_runtime run;
+        run.events=&events;
+        g_sp[0].run=&run;
+        g_sp[0].app=&app;
+        state_write(&g_sp[0]);
+        check("мобильный API, ICMP в Играх и звонках",1,stats.fast);
+        check("мобильный API, первый короткий UDP остаётся Normal",1,stats.normal);
+        g_sp[0].run=NULL;
+        g_sp[0].app=NULL;
+        xq_destroy(g_sp[0].flows);
+        g_sp[0].flows=NULL;
         unlink(g_sp[0].state_path);
         rmdir(dir);
     }

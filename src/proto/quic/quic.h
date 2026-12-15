@@ -299,6 +299,9 @@ void qc_flush_credit(struct qc *q);
  * QC_EINVAL — смена не поддержана. */
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
+/* Только из цикла владельца открытого соединения. По одному событию
+ * на подтверждаемый пакет. Наблюдатель не вызывает функции QUIC. */
+void qc_set_packet_observer(struct qc *q,void (*observer)(void *,uint64_t ns,int lost),void *arg);
 /* UDP, накопительно по текущему соединению. Без поддержки SO_RXQ_OVFL всегда 0. */
 uint64_t qc_rxq_drops(const struct qc *q);
 void qc_stats_get(struct qc *q, struct qc_stats *st);

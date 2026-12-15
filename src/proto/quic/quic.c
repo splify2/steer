@@ -1890,6 +1890,10 @@ void qc_io_force(struct qc *q, int gso, int gro) {
     q->gro_on = setsockopt(q->fd, SOL_UDP, UDP_GRO, &v, sizeof v) == 0 && v;
 }
 
+void qc_set_packet_observer(struct qc *q,void (*observer)(void *,uint64_t,int),void *arg) {
+    if (q && q->conn) ngtcp2_conn_set_packet_observer(q->conn,observer,arg);
+}
+
 uint64_t qc_rxq_drops(const struct qc *q) { return q ? q->rxq_drops : 0; }
 
 void qc_stats_get(struct qc *q, struct qc_stats *st) {

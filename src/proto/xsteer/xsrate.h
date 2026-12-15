@@ -22,6 +22,26 @@ static inline void xs_record(struct xs_conf *c,int64_t now,uint32_t kbps) {
     c->measured=now;
 }
 
+/* События ACK и потери из QUIC. Нулевое время допустимо и в первом
+ * интервале. Между интервалами сохраняем последнюю законченную оценку. */
+struct xs_loss_window {
+    uint64_t start, total, lost;
+    uint32_t permille;
+    int started;
+};
+static inline void xs_loss_event(struct xs_loss_window *w,uint64_t ms,int lost) {
+    if (!w->started || ms-w->start>3000)
+        *w=(struct xs_loss_window){.start=ms,.started=1};
+    w->total++;
+    w->lost+=!!lost;
+    if (ms-w->start>=1000 && w->total>=32) {
+        w->permille=(uint32_t)(1000*w->lost/w->total);
+        if (!w->permille && w->lost) w->permille=1;
+        w->start=ms;
+        w->total=w->lost=0;
+    }
+}
+
 struct xs_probe_rate {
     uint64_t start, bytes;
     unsigned worker;

@@ -4,7 +4,7 @@
 
 /* Классы потоков и восстановление порядка общие для всех соединений
  * выхода. У каждой пары ключей DATAGRAM своя нумерация групп FEC. */
-enum { XQ_NORMAL, XQ_FAST, XQ_BULK, XQ_ORDERED=7, XQ_REPAIR=8 };
+enum { XQ_NORMAL, XQ_FAST, XQ_BULK, XQ_ACK, XQ_ORDERED=7, XQ_REPAIR=8 };
 struct xq_table;
 struct xq_group {
     uint32_t id;
@@ -19,6 +19,8 @@ struct xq_fec {
 };
 typedef void (*xq_emit)(void *,const uint8_t *,size_t);
 struct xq_table *xq_create(void);
+enum xq_metric { XQ_WAIT, XQ_WRITE, XQ_STREAM, XQ_DATAGRAM, XQ_DEVICE, XQ_METRICS };
+void xq_measure(struct xq_table *,enum xq_metric,uint64_t start,uint64_t end);
 /* Очереди привязаны к сеансу. 0 — закрыт, 1 — поток, 2 — DATAGRAM. */
 void xq_resume(struct xq_table *,unsigned id,int mode);
 unsigned xq_lane(struct xq_table *,unsigned id,int mode);
@@ -26,7 +28,10 @@ int xq_push(struct xq_table *,int kind,uint32_t hash,const uint8_t *,size_t,uint
 unsigned xq_read_limit(struct xq_table *,unsigned id);
 int xq_full(struct xq_table *,unsigned id);
 int xq_ready(struct xq_table *,unsigned id);
-int xq_fast(struct xq_table *,unsigned id,uint8_t *,size_t,uint64_t us);
+int xq_direct(struct xq_table *,unsigned id);
+int xq_fast(struct xq_table *,unsigned id,uint8_t *,size_t,uint64_t us,unsigned normal,int *ack);
+/* batch = -1 для первого пакета, далее тип очереди первого пакета. */
+int xq_next(struct xq_table *,unsigned id,uint8_t *,size_t,int *kind,uint64_t us,int batch,uint64_t *at);
 int xq_pop(struct xq_table *,unsigned id,uint8_t *,size_t,int *kind,uint64_t us);
 uint32_t xq_rate(uint32_t *sample,uint32_t delivered,int bulk);
 void xq_destroy(struct xq_table *);

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "xsquic.h"
 #include "xsconf.h"
+#include "xsrate.h"
 
 /* В статической сборке ngtcp2 подключается флагом STEER_XS_QUIC. */
 #if defined(STEER_NET1_PLUGIN_xsteer) || defined(QC_WITH_SERVER) || defined(STEER_LIBSTEER) || defined(STEER_XS_QUIC)
@@ -29,6 +30,8 @@ struct dg_queue {
  * и последние счётчики между завершением pump и чтением в xsclient. */
 struct xs_quic_monitor {
     unsigned refs;
+    xs_quic_delay delay;
+    void *arg;
     struct xs_quic_loss loss;
 };
 /* Один производитель, один потребитель. Писатель не трогает
@@ -46,7 +49,14 @@ struct bridge {
     struct xs_quic_monitor *monitor;
     struct xs_quic_loss loss;
     struct dg_queue in;
-    struct tx_dg normal[128],fast[32];
+    struct xs_loss_window sample;
+    uint32_t permille;
+    uint64_t valid_until;
+    size_t max_datagram;
+    /* Обычную очередь держит срок 100 мс, а не число: 32 пакета на 250 Мбит/с — это
+     * около 1,3 мс данных, и любой пропуск писателя ронял объёмный UDP. Пол 512 пакетов
+     * (~0,6 МиБ на соединение) — как в будущей спецификации xloss. */
+    struct tx_dg normal[512],fast[16];
     struct tx_ring out[2];
     unsigned burst;
     int app_dg;
@@ -64,12 +74,12 @@ struct bridge {
 /* ngtcp2 читает только его владелец. Снаружи доступна копия. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct bridge *head;
-struct xs_quic_monitor *xs_quic_track(int fd) {
+struct xs_quic_monitor *xs_quic_track(int fd,xs_quic_delay delay,void *arg) {
     pthread_mutex_lock(&lock);
     struct bridge *b=head;
     while (b && b->client!=fd) b=b->next;
     struct xs_quic_monitor *m=b ? b->monitor : NULL;
-    if (m) m->refs++;
+    if (m) { m->refs++; m->delay=delay; m->arg=arg; }
     pthread_mutex_unlock(&lock);
     return m;
 }
@@ -77,7 +87,12 @@ struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
     if (!m) return (struct xs_quic_loss){0};
     pthread_mutex_lock(&lock);
     struct xs_quic_loss out=m->loss;
-    if (release && !--m->refs) free(m);
+    if (release) {
+        /* После возврата клиент вправе удалить общую таблицу потоков. */
+        m->delay=NULL;
+        m->arg=NULL;
+        if (!--m->refs) free(m);
+    }
     pthread_mutex_unlock(&lock);
     return out;
 }
@@ -109,6 +124,36 @@ static uint64_t now_us(void) {
     clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000000+(uint64_t)t.tv_nsec/1000;
 }
+static void outcome(void *arg,uint64_t ns,int lost) {
+    struct bridge *b=arg;
+    uint64_t ms=ns/1000000, start=b->sample.start;
+    xs_loss_event(&b->sample,ms,lost);
+    if (start==b->sample.start) return;
+    pthread_mutex_lock(&lock);
+    b->permille=b->sample.permille;
+    b->valid_until=ms+3000;
+    pthread_mutex_unlock(&lock);
+}
+
+int xs_quic_datagrams(int fd) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=head;
+    while (b && b->client!=fd) b=b->next;
+    int supported=b && b->max_datagram>=1132;
+    pthread_mutex_unlock(&lock);
+    return supported;
+}
+
+unsigned xs_quic_pending(int fd,uint32_t *loss) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=head;
+    while (b && b->client!=fd) b=b->next;
+    unsigned n=b ? b->out[0].n : 0;
+    if (b && b->permille>*loss && now_us()/1000<=b->valid_until) *loss=b->permille;
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+
 static struct queued_dg *copy_dg(const uint8_t *p,size_t n) {
     struct queued_dg *v=malloc(sizeof *v+n);
     if (!v) return NULL;
@@ -129,7 +174,6 @@ static struct queued_dg *pop_dg(struct dg_queue *q) {
     return v;
 }
 unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,uint64_t *bytes) {
-    uint64_t now=now_us();
     unsigned dropped=0;
     pthread_mutex_lock(&lock);
     struct bridge *b=head;
@@ -138,9 +182,14 @@ unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,ui
     int wake=!b->out[0].n && !b->out[1].n;
     for (unsigned i=0;i<count;i++) {
         struct tx_ring *q=b->out+!!v[i].fast;
-        if (q->n==q->cap || v[i].n<=32 || v[i].n>1132) { dropped++; continue; }
+        if (q->n==q->cap || v[i].n<=32 || v[i].n>1132) {
+            if (b->monitor->delay) b->monitor->delay(b->monitor->arg,v[i].at,now_us());
+            dropped++;
+            continue;
+        }
+        if (v[i].fast && !q->n) wake=1;
         struct tx_dg *d=&q->slots[(q->head+q->n++)%q->cap];
-        d->at=now;
+        d->at=v[i].at;
         d->n=v[i].n;
         memcpy(d->data,v[i].data,d->n);
         *bytes+=d->n-32;
@@ -153,25 +202,38 @@ unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,ui
     return dropped;
 }
 
-static void retire(struct tx_ring *q) {
+static void retire(struct tx_ring *q,uint64_t *first) {
+    if (*first>q->slots[q->head].at) *first=q->slots[q->head].at;
     q->head=(q->head+1)%q->cap;
     q->n--;
 }
 
+/* Вся пачка завершена в один момент. Для максимума достаточно самого
+ * раннего начала, блокировку общей таблицы берём один раз на пачку. */
+static void dg_delay(struct bridge *b,uint64_t first,uint64_t now) {
+    if (first!=UINT64_MAX && b->monitor->delay)
+        b->monitor->delay(b->monitor->arg,first,now);
+}
+
 /* При исчерпании cwnd или бюджета pacing сохраняем хвост в исходных
  * слотах. Выбор срочной очереди пересчитывается после каждой пачки. */
-static int send_queued(struct bridge *b) {
+static int send_queued(struct bridge *b,uint64_t *expiry) {
     struct iovec vec[16];
     unsigned fast[16],used[2]={0},burst=b->burst,n=0;
-    uint64_t now=now_us();
+    uint64_t now=now_us(),first=UINT64_MAX;
     pthread_mutex_lock(&lock);
     for (int i=0;i<2;i++) {
         struct tx_ring *q=b->out+i;
         while (q->n && now>q->slots[q->head].at+(i ? 40000u : 100000u)) {
-            retire(q);
+            retire(q,&first);
             b->loss.queue++;
         }
+        if (q->n) {
+            uint64_t due=q->slots[q->head].at+(i ? 40001u : 100001u);
+            if (*expiry>due) *expiry=due;
+        }
     }
+    dg_delay(b,first,now);
     while (n<16) {
         int normal=b->out[0].n>used[0];
         int urgent=b->out[1].n>used[1];
@@ -188,17 +250,27 @@ static int send_queued(struct bridge *b) {
     int sent=qc_datagram_sendv(b->q,vec,n);
     if (sent<0) { b->loss.queue++; sent=1; }
     if (!sent) return 0;
+    now=now_us();
+    first=UINT64_MAX;
     pthread_mutex_lock(&lock);
     for (int i=0;i<sent;i++) {
-        retire(b->out+fast[i]);
+        retire(b->out+fast[i],&first);
         b->burst=fast[i] ? b->burst+1 : 0;
     }
+    dg_delay(b,first,now);
     int more=b->out[0].n || b->out[1].n;
     pthread_mutex_unlock(&lock);
     return more;
 }
 
-static void ready(void *arg) { ((struct bridge *)arg)->ready = 1; }
+static void ready(void *arg) {
+    struct bridge *b=arg;
+    b->ready=1;
+    size_t max=qc_datagram_max(b->q);
+    pthread_mutex_lock(&lock);
+    b->max_datagram=max;
+    pthread_mutex_unlock(&lock);
+}
 
 static void receive(void *arg, int64_t sid, const uint8_t *p, size_t n, int fin) {
     struct bridge *b = arg;
@@ -255,8 +327,9 @@ static const struct qc_ops ops = { .on_closed=closed, .on_datagram = datagram, .
 
 static void *pump(void *arg) {
     struct bridge *b = arg;
-    b->out[0]=(struct tx_ring){.slots=b->normal,.cap=128};
-    b->out[1]=(struct tx_ring){.slots=b->fast,.cap=32};
+    b->out[0]=(struct tx_ring){.slots=b->normal,.cap=sizeof b->normal/sizeof *b->normal};
+    b->out[1]=(struct tx_ring){.slots=b->fast,.cap=sizeof b->fast/sizeof *b->fast};
+    if (!b->server && b->dg>=0) qc_set_packet_observer(b->q,outcome,b);
     int opened = b->server;
     pthread_mutex_lock(&lock);
     b->next=head;
@@ -292,9 +365,14 @@ static void *pump(void *arg) {
             [0] = { .fd = qc_fd(b->q), .events = POLLIN },
             { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
         };
-        int more=b->dg>=0 && send_queued(b);
+        uint64_t expiry=UINT64_MAX;
+        int more=b->dg>=0 && send_queued(b,&expiry);
         if (b->dead) break;
         uint64_t ns=more ? 0 : qc_timeout_ns(b->q);
+        if (expiry!=UINT64_MAX) {
+            uint64_t us=now_us(), left=expiry>us ? (expiry-us)*1000 : 0;
+            if (ns>left) ns=left;
+        }
         if (b->in.first && ns>10000000) ns=10000000;
         if (ns>1000000000) ns=1000000000;
         struct timespec wait={.tv_sec=ns/1000000000,.tv_nsec=ns%1000000000};
@@ -307,6 +385,9 @@ static void *pump(void *arg) {
         if (f[2].revents & POLLIN) {
             ssize_t n = recv(b->dg, b->tx, 1132, 0);
             if (n > 0) (void)qc_datagram_send(b->q, b->tx, (size_t)n);
+            /* Пустая датаграмма будит pump. Даём срочной очереди доступ
+             * к окну до очередной записи в STREAM. */
+            if (!n) (void)send_queued(b,&expiry);
         }
         if (b->n) {
             ssize_t n = send(b->fd, b->rx + b->off, b->n, MSG_NOSIGNAL);
@@ -412,7 +493,11 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 }
 #endif
 #else
-struct xs_quic_monitor *xs_quic_track(int fd) { (void)fd; return NULL; }
+struct xs_quic_monitor *xs_quic_track(int fd,xs_quic_delay delay,void *arg) {
+    (void)fd; (void)delay; (void)arg; return NULL;
+}
+int xs_quic_datagrams(int fd) { (void)fd; return 0; }
+unsigned xs_quic_pending(int fd,uint32_t *loss) { (void)fd; (void)loss; return 0; }
 struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
     (void)m; (void)release; return (struct xs_quic_loss){0};
 }
