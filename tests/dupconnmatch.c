@@ -200,10 +200,18 @@ static void cancel_dial(struct dup *up) {
         if (CN(up, i)->dial) d = CN(up, i)->dial;
     int fd = d ? d->rfd : -1;
     dup_apply(NULL, 0);
-    struct epoll_event ev;
-    int ok = d && epoll_wait(g_epfd, &ev, 1, DUP_DIAL_MS + 1000) == 1 &&
-             ev.data.ptr == &d->tag && dup_event(ev.data.ptr, ev.events) &&
-             fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    /* Отменённых установок с прошлых проверок может быть несколько, и закончиться
+     * они могут в любом порядке: разбираем все, как настоящий цикл, пока не дойдёт
+     * очередь до своей. */
+    int ok = 0;
+    long long until = now_ms() + DUP_DIAL_MS + 1000;
+    while (d && !ok && now_ms() < until) {
+        struct epoll_event ev;
+        if (epoll_wait(g_epfd, &ev, 1, (int)(until - now_ms())) != 1) break;
+        int handled = dup_event(ev.data.ptr, ev.events);
+        if (ev.data.ptr == &d->tag)
+            ok = handled && fcntl(fd, F_GETFD) < 0 && errno == EBADF;
+    }
     check("отменённая установка: результат разобран и сокет закрыт", 1, ok);
 }
 
