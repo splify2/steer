@@ -91,7 +91,7 @@ def main(binary, default, shim):
         public = run("wg", "pubkey", input=key).strip()
         env = {**os.environ, "STEER_WG_TEST_KEY": key.strip()}
         # When Core is ASan-linked, the runtime must precede a preloaded shim.
-        libraries = run("ldd", binary).splitlines()
+        libraries = run("ldd", binary).splitlines() if shutil.which("ldd") else []
         preload = ":".join([row.split("=>", 1)[1].split()[0] for row in libraries
                             if "libasan.so" in row and "=>" in row] + [shim])
         listen = port()

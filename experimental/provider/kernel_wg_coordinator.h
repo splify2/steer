@@ -93,6 +93,12 @@ typedef int (*steer_draft_wg_verify_ready)(void *,const struct steer_draft_wg_gu
 int steer_draft_wg_selection_startup(struct steer_draft_wg_selection *,const struct steer_draft_wg_backend *,
     void *,const struct steer_draft_wg_revision *,steer_draft_wg_verify_ready,
     uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected);
+/* Explicit isolated cold restart. On *rebuild=1 there is NO ready resource.
+ * Restage the identical validated document in a fresh generation before API
+ * publication. Ordinary startup keeps refusing a different boot. */
+int steer_draft_wg_selection_restart(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
+    void *ctx,const struct steer_draft_wg_revision *revision,steer_draft_wg_verify_ready verify,
+    uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected,int *rebuild);
 /* Staging only. Returns exact durable candidate identity, allowing allocation
  * and validation of its runtime binding before commit. On NOT_RENAMED
  * use startup with the old revision; on RENAMED do not clean either side

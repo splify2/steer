@@ -11,6 +11,10 @@ struct steer_spec_startup_revision {
 /* Compile/validate the exact stored v3 document and derive the plan identity
  * with the same host catalogue/lock policy as apply. No effects or reentry. */
 typedef struct steer_pv1_error (*steer_spec_startup_verify)(void *,const struct steer_store_document *,unsigned char digest[32]);
+/* Common config preflight for the ledger and role-specific journals. A
+ * successful read still requires the journal's complete inventory check. */
+struct steer_pv1_error steer_spec_startup_load(struct steer_prototype_store *,
+ steer_spec_startup_verify,void *,struct steer_spec_startup_revision *);
 /* With both stores exclusively owned and no live execution, sync and inspect
  * the config and journal together. Failure returns no config or usable rows;
  * insufficient capacity reports the required count. On success release the

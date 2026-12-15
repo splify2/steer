@@ -237,7 +237,10 @@ int steer_draft_wg_coordinator_apply(struct steer_spec_journal *j,const struct s
  * Reserve one extra slot for an interrupted pre-rename write. Repeated orphan
  * accumulation fences admission; never repurpose an active cleanup reserve. */
 #define SELECTION_MAX 128u
-struct steer_draft_wg_selection { struct steer_spec_journal *j; uint32_t max; const char *owner; };
+struct steer_draft_wg_selection { struct steer_spec_journal *j; uint32_t max; const char *owner;
+    uint64_t rebuild_generation;
+    uint8_t boot[16];
+    int cold_start; };
 struct entry {
     struct steer_draft_wg_tx tx;
     struct steer_spec_journal_record r[REUSE+1];
@@ -365,6 +368,12 @@ static int synced(struct steer_spec_journal_result result){
     return !result.error.code&&!result.error.transient&&result.durability==STEER_SPEC_JOURNAL_SYNCED;
 }
 
+/* Only the dedicated isolated boot profile may retire records from a
+ * different kernel. Never look up or delete a namesake in the new kernel. */
+static int expired_boot(const struct steer_draft_wg_selection *s,const struct entry *e){
+    return s->cold_start && memcmp(s->boot,e->link.boot_id,sizeof(s->boot));
+}
+
 static int clean_entry(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
     void *ctx,const struct entry *e,uint64_t deadline){
     if(e->r[CLEANED].length||e->r[REUSE].length)return 0;
@@ -375,7 +384,7 @@ static int clean_entry(struct steer_draft_wg_selection *s,const struct steer_dra
         memcpy(r.data,e->r[LINK].data,r.length);
         if(!synced(steer_spec_journal_append(s->j,&r)))return EIO;
     }
-    rc=retire_records(b,ctx,e->r,&e->tx,deadline);
+    if(!expired_boot(s,e))rc=retire_records(b,ctx,e->r,&e->tx,deadline);
     if(rc)return rc;
     struct steer_spec_journal_record r=selection_record(&e->tx,CLEANED,s->owner);
     memcpy(r.data,e->r[LINK].data,r.length);
@@ -408,9 +417,9 @@ void steer_draft_wg_selection_close(struct steer_draft_wg_selection *s){
     if(s){steer_spec_journal_close(s->j);free(s);}
 }
 
-int steer_draft_wg_selection_startup(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
+static int startup(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
     void *ctx,const struct steer_draft_wg_revision *revision,steer_draft_wg_verify_ready verify,
-    uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected){
+    uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected,int *rebuild){
     if(!s||!cleanup_backend(b)||!revision_valid(revision)||!verify||!next_revision)return EINVAL;
     *next_revision=0;
     if(selected)*selected=(struct steer_draft_wg_guard_record){0};
@@ -418,7 +427,10 @@ int steer_draft_wg_selection_startup(struct steer_draft_wg_selection *s,const st
     if(rc)return rc;
     struct inventory i;
     rc=inventory_read(s,&i,revision);
-    if(!rc&&i.active!=SELECTION_MAX)rc=verify(ctx,&i.e[i.active].guard,deadline);
+    s->rebuild_generation=0;
+    int expired=!rc&&i.active!=SELECTION_MAX&&expired_boot(s,&i.e[i.active]);
+    if(expired&&!rebuild)rc=ESTALE;
+    if(!rc&&!expired&&i.active!=SELECTION_MAX)rc=verify(ctx,&i.e[i.active].guard,deadline);
     if(!rc&&i.used+i.reserved>s->max)rc=ENOSPC;
     if(!rc){
         uint64_t highest=revision->generation;
@@ -432,9 +444,29 @@ int steer_draft_wg_selection_startup(struct steer_draft_wg_selection *s,const st
         }
         if(!rc)*next_revision=highest+1;
     }
-    if(!rc&&selected&&i.active!=SELECTION_MAX)*selected=i.e[i.active].guard;
+    if(!rc&&expired){
+        s->rebuild_generation=revision->generation;
+        *rebuild=1;
+    }else if(!rc&&selected&&i.active!=SELECTION_MAX)*selected=i.e[i.active].guard;
     free(i.e);
     return rc;
+}
+
+int steer_draft_wg_selection_startup(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
+    void *ctx,const struct steer_draft_wg_revision *revision,steer_draft_wg_verify_ready verify,
+    uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected){
+    return startup(s,b,ctx,revision,verify,deadline,next_revision,selected,NULL);
+}
+
+int steer_draft_wg_selection_restart(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
+    void *ctx,const struct steer_draft_wg_revision *revision,steer_draft_wg_verify_ready verify,
+    uint64_t deadline,uint64_t *next_revision,struct steer_draft_wg_guard_record *selected,int *rebuild){
+    if(!s||!rebuild||s->owner!=durable_provider||!revision||revision->without_wg)return EINVAL;
+    *rebuild=0;
+    int rc=steer_draft_wg_boot_id(s->boot);
+    if(rc)return rc;
+    s->cold_start=1;
+    return startup(s,b,ctx,revision,verify,deadline,next_revision,selected,rebuild);
 }
 
 static int selection_stage(struct steer_draft_wg_selection *s,const struct steer_draft_wg_backend *b,
@@ -453,7 +485,13 @@ static int selection_stage(struct steer_draft_wg_selection *s,const struct steer
     struct steer_draft_wg_ready previous={0};
     if(!rc&&i.active!=SELECTION_MAX){
         const struct entry *e=&i.e[i.active];
-        previous=(struct steer_draft_wg_ready){e->guard,previous_port};
+        if(expired_boot(s,e)){
+            /* A fresh transaction for exactly the selected document. A
+             * changed boot never authorizes reuse of an old link identity. */
+            if(s->rebuild_generation!=revision->generation||
+               memcmp(t->plan_digest,revision->digest,sizeof(revision->digest))||
+               memcmp(c->link.boot_id,s->boot,sizeof(s->boot)))rc=ESTALE;
+        }else previous=(struct steer_draft_wg_ready){e->guard,previous_port};
     }
     /* Link records must never be replayed, even after their cleanup completed. */
     if(!rc)for(unsigned n=0;n<i.n;n++){

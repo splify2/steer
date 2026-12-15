@@ -96,7 +96,7 @@ $(BUILD)/steer-prototype: $(HOST_SRC) prototype_main.c stream.h client_slots.h c
 $(BUILD)/steer-prototype-split-fault: $(HOST_SRC) prototype_main.c $(wildcard *.h) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_PROTOTYPE_SPLIT_FAULT $(HOST_SRC) prototype_main.c $(LDFLAGS) $(LDLIBS) -o $@
 WG_NETNS_SRC = prototype_wg.c prototype_linked_wg.c linked_inbound_participant.c linked_inbound_recovery.c inbound_guard_capture.c inbound_guard_verify.c kernel_wg_stream.c kernel_wg_linux_guard.c kernel_wg_linux_link.c kernel_wg_coordinator.c \
-    kernel_wg_guard.c kernel_wg_guard_record.c kernel_wg_ownership.c kernel_wg_v3.c ../spec/execution_journal.c \
+    kernel_wg_guard.c kernel_wg_guard_record.c kernel_wg_ownership.c kernel_wg_v3.c ../spec/execution_journal.c ../spec/execution_startup.c ../spec/execution_reservations.c \
     ../../src/kinds/awgdev.c ../../src/lib/awgconf.c ../../src/lib/ir.c ../../src/lib/nftdump.c ../../src/lib/run.c ../../src/compile/print.c
 # Explicit, excluded from all/default/production. See docs/experimental-wg-coordinator.md.
 $(BUILD)/steer-prototype-wg-netns: $(HOST_SRC) $(WG_NETNS_SRC) prototype_main.c $(wildcard *.h) | $(BUILD)
@@ -453,3 +453,7 @@ store-power-test: $(BUILD)/steer-prototype $(BUILD)/store-fault.so
 socks-outbound-udp-guest-test: $(BUILD)/socks-udp-contract-test $(BUILD)/socks-udp-backend-test $(BUILD)/socks-udp-backend-negative-test
 	@test -n "$(XRAY)" || { echo 'set XRAY to independent Xray binary' >&2; exit 2; }
 	$(PYTHON) -B socks_udp_guest_test.py "$(POWER_TEST_KERNEL)" "$(XRAY)" $^
+
+.PHONY: wg-recovery-guest-test
+wg-recovery-guest-test: $(BUILD)/steer-prototype-wg-netns $(BUILD)/steer-prototype $(BUILD)/wg-commit-fault.so
+	$(PYTHON) -B wg_recovery_guest_test.py "$(POWER_TEST_KERNEL)" $^

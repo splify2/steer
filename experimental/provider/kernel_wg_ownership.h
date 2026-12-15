@@ -22,6 +22,7 @@ struct awg_secrets;
  * worker. Every call verifies current thread namespace, pinned fd and boot.
  * Record is nonsecret provider version1, no descriptors/pointers/key material.
  * Coordinator copies/persists exact record before any create. */
+int steer_draft_wg_boot_id(uint8_t out[16]);
 int steer_draft_wg_identity_prepare(int namespace_fd,uint64_t generation,uint64_t instance_token,
     const char *kind,uint64_t deadline_ns,const atomic_uint *cancel,struct steer_draft_wg_identity *);
 int steer_draft_wg_identity_encode(const struct steer_draft_wg_identity *,uint8_t out[STEER_DRAFT_WG_RECORD_BYTES]);

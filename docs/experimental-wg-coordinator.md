@@ -79,7 +79,12 @@ candidate can be cleaned; at RENAMED with uncertain durability, fence further
 Apply and leave both generations for the next validated startup. After
 SYNCED, retire the superseded generation using its reserved cleanup records.
 The retained selected link and firewall remain in the disposable netns across
-Core exit; neither production shutdown nor machine reboot is modeled.
+Core exit. For the inbound-only profile, the explicit `--restore-on-boot`
+option permits a fresh transaction after a kernel reboot. The saved document
+and journal must match before staging. Recovery uses a new generation above
+all recorded attempts. The old kernel's identities can only be retired in
+the journal. Same-boot namespace mismatches still block startup. See the
+[B3 guest tests](steer-3.0-acceptance.md) for the tested scope.
 
 Build directly from a clean source archive, with sibling source archives of
 `plugin-sdk` at `fa2b823d928f6bdd3f1b4a533a0b2cb874b4f4dd` and

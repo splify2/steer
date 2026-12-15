@@ -6,6 +6,7 @@
 #include "prototype_store.h"
 #include "flow_metadata.h"
 #include "../spec/spec.h"
+#include "../spec/execution_startup.h"
 #include "awgdev.h"
 #include "blake3.h"
 #include "jsonw.h"
@@ -276,7 +277,22 @@ void steer_prototype_wg_close(struct steer_prototype_wg *w){
     steer_draft_wg_linux_link_close(w->guard.link);
     free(w);
 }
-int steer_prototype_wg_open(const char *state,int outer,uint16_t socks,int scoped,struct steer_prototype_wg **out){
+static struct steer_pv1_error verify_saved(void *ctx,const struct steer_store_document *doc,
+    unsigned char digest[32]){
+    struct steer_prototype_wg *w=ctx;
+    struct parsed p={0};
+    int rc=lower(doc->document,doc->length,doc->generation,w->socks_port,&p);
+    if(!rc&&(doc->length!=p.doc->length||memcmp(doc->document,p.doc->document,doc->length)))rc=EPROTO;
+    if(!rc){
+        choose(w,&p);
+        memcpy(digest,w->revision.digest,32);
+    }
+    parsed_free(&p);
+    return (struct steer_pv1_error){rc?STEER_PV1_INVALID:0,0};
+}
+
+static int apply(struct steer_prototype_wg *,struct parsed *,int);
+int steer_prototype_wg_open(const char *state,int outer,uint16_t socks,int scoped,int restore,struct steer_prototype_wg **out){
     *out=NULL;
     struct __user_cap_header_struct header={_LINUX_CAPABILITY_VERSION_3,0};
     struct __user_cap_data_struct caps[2]={0};
@@ -291,33 +307,36 @@ int steer_prototype_wg_open(const char *state,int outer,uint16_t socks,int scope
     w->guard.scoped_route=scoped;
     int rc=EIO;
     struct stat st;
-    struct steer_store_document *on_disk=NULL;
+    struct steer_spec_startup_revision saved={0};
     if(steer_draft_wg_linux_link_open(outer,&w->guard.link)||!forwarding_disabled()||
        (socks&&!bind_index_available())||
        steer_prototype_store_open(state,&w->store).code||
        !lstat(other,&st)||errno!=ENOENT||
        steer_draft_wg_selection_open(journal,32,&w->journal))goto fail;
-    struct steer_pv1_error loaded=steer_prototype_store_recover_document(w->store,&on_disk);
-    if(loaded.code!=STEER_PV1_UNSUPPORTED){
-        if(loaded.code||on_disk->format!=STEER_STORE_FORMAT_SPEC_V3)goto fail;
-        struct parsed p={0};
-        rc=lower(on_disk->document,on_disk->length,on_disk->generation,w->socks_port,&p);
-        if(!rc&&(on_disk->length!=p.doc->length||memcmp(on_disk->document,p.doc->document,p.doc->length)))rc=EPROTO;
-        if(!rc)choose(w,&p);
-        parsed_free(&p);
-        if(rc)goto fail;
-    }
-    rc=recovery(w);
+    struct steer_pv1_error loaded=steer_spec_startup_load(w->store,verify_saved,w,&saved);
+    if(loaded.code||loaded.transient)goto fail;
+    if(restore){
+        if(socks||scoped||w->egress){rc=EINVAL;goto fail;}
+        int rebuild=0;
+        rc=steer_draft_wg_selection_restart(w->journal,&steer_draft_wg_linux_guard_backend,
+            &w->guard,&w->revision,verify,deadline(),&w->next,&w->selected,&rebuild);
+        if(!rc&&rebuild){
+            struct parsed p={0};
+            rc=lower(w->current->document,w->current->length,w->next,0,&p);
+            if(!rc&&(apply(w,&p,1)!=200||w->fenced))rc=EIO;
+            parsed_free(&p);
+        }
+    }else rc=recovery(w);
     if(rc)goto fail;
     if(w->egress){
         rc=steer_draft_wg_stream_create(w->guard.link,&w->selected,&w->address,&w->route,scoped,deadline(),&w->stream);
         if(rc)goto fail;
     }
-    steer_store_document_destroy(on_disk);
+    steer_store_document_destroy(saved.document);
     *out=w;
     return 0;
 fail:
-    steer_store_document_destroy(on_disk);
+    steer_store_document_destroy(saved.document);
     steer_prototype_wg_close(w);
     return rc;
 }
@@ -325,10 +344,10 @@ fail:
 static uint64_t stream_deadline(void);
 static int egress_live(struct steer_prototype_wg *w,uint64_t d);
 
-static int apply(struct steer_prototype_wg *w,struct parsed *p){
+static int apply(struct steer_prototype_wg *w,struct parsed *p,int rebuild){
     struct awg_secrets keys={0};
     if(w->egress&&!egress_live(w,stream_deadline()))return 503;
-    if(w->port){
+    if(w->port&&!rebuild){
         if(p->cfg.kernel.listen_port==w->port||p->egress!=w->egress)return 409;
         if(!p->egress&&!memcmp(p->cfg.kernel.addr[0].addr,w->address.addr,3))return 409;
         if(p->egress){
@@ -384,7 +403,15 @@ done:
     awg_secrets_wipe(&keys);
     if(txn)steer_prototype_store_abort(txn);
     if(policy)steer_policy_destroy(policy);
-    if(attempted&&!w->uncertain&&recovery(w))w->fenced=1;
+    if(attempted&&!w->uncertain){
+        if(rebuild&&status!=200){
+            /* The previous boot's selection is still durable. Retire only
+             * the failed fresh transaction. No recursive staging on failure. */
+            int unused=0;
+            if(steer_draft_wg_selection_restart(w->journal,&steer_draft_wg_linux_guard_backend,
+                &w->guard,&w->revision,verify,deadline(),&w->next,NULL,&unused))w->fenced=1;
+        }else if(recovery(w))w->fenced=1;
+    }
     /* A selected kernel guard is intentionally retained, but this worker no
      * longer needs the policy IR. Drop only memory, never kernel ownership. */
     if(w->guard.prepared){
@@ -421,7 +448,7 @@ int steer_prototype_wg_request(struct steer_prototype_wg *w,int op,uint64_t expe
         if(lower(data,size,w->next,w->socks_port,&p))status=422;
         else if(op==3)n=snprintf(out,cap,"{\"valid\":true,\"persistence\":true}");
         else{
-            status=apply(w,&p);
+            status=apply(w,&p,0);
             if(status==200)n=snprintf(out,cap,"{\"applied\":true,\"revision\":%llu,\"persistence\":true}",
                 (unsigned long long)w->revision.generation);
         }

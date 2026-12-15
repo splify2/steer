@@ -17,7 +17,7 @@ static int interrupted(uint64_t deadline,const atomic_uint *cancel){
     uint64_t now=now_ns();return !now?EIO:now>=deadline?ETIMEDOUT:0;
 }
 static int hex(unsigned char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;}
-static int boot_id(uint8_t out[16]){
+int steer_draft_wg_boot_id(uint8_t out[16]){
     unsigned char text[38];int fd=open("/proc/sys/kernel/random/boot_id",O_RDONLY|O_CLOEXEC|O_NONBLOCK);if(fd<0)return errno;
     ssize_t n=read(fd,text,sizeof text);int saved=errno;close(fd);if(n!=37||text[36]!='\n')return n<0?saved:EPROTO;
     unsigned i=0;for(unsigned j=0;j<36;){if(j==8||j==13||j==18||j==23){if(text[j++]!='-')return EPROTO;continue;}
@@ -36,7 +36,7 @@ static int environment(const struct steer_draft_wg_identity *i,int fd){
     struct stat pinned,current;uint8_t boot[16];if(!valid(i)||fd<0)return EINVAL;
     if(fstat(fd,&pinned)||stat("/proc/thread-self/ns/net",&current))return errno;
     if(pinned.st_dev!=current.st_dev||pinned.st_ino!=current.st_ino||(uint64_t)pinned.st_dev!=i->namespace_device||(uint64_t)pinned.st_ino!=i->namespace_inode)return EXDEV;
-    int rc=boot_id(boot);return rc?rc:memcmp(boot,i->boot_id,16)?ESTALE:0;
+    int rc=steer_draft_wg_boot_id(boot);return rc?rc:memcmp(boot,i->boot_id,16)?ESTALE:0;
 }
 static uint32_t crc(const uint8_t *p,size_t n){uint32_t c=UINT32_MAX;for(size_t j=0;j<n;j++){c^=p[j];for(unsigned k=0;k<8;k++)c=(c>>1)^(0xedb88320u&(0u-(c&1u)));}return ~c;}
 static void put(uint8_t *p,uint64_t v,unsigned n){for(unsigned j=0;j<n;j++)p[j]=(uint8_t)(v>>(j*8));}
@@ -49,7 +49,7 @@ int steer_draft_wg_identity_prepare(int fd,uint64_t generation,uint64_t token,co
     if(fstat(fd,&pinned)||stat("/proc/thread-self/ns/net",&current))return errno;
     if(pinned.st_dev!=current.st_dev||pinned.st_ino!=current.st_ino)return EXDEV;
     out->namespace_device=(uint64_t)pinned.st_dev;out->namespace_inode=(uint64_t)pinned.st_ino;
-    int rc=boot_id(out->boot_id);if(rc)return rc;
+    int rc=steer_draft_wg_boot_id(out->boot_id);if(rc)return rc;
     ssize_t n=getrandom(random,sizeof random,GRND_NONBLOCK);if(n!=(ssize_t)sizeof random)return n<0?errno:EAGAIN;
     memcpy(out->physical_name,"sw",2);for(unsigned j=0;j<13;j++)out->physical_name[j+2]=alphabet[random[j]&31];
     out->group=(uint32_t)get(random+13,4);memcpy(out->intent_id,random+17,16);
