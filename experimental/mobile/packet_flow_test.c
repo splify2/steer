@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "packet_flow.h"
+#ifdef NDEBUG
+#error These tests require assertions
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,7 +46,58 @@ static void sleep_wake(struct steer_packet_flow *f, struct steer_mobile_packet s
     assert(steer_packet_pop(f,bytes,sizeof bytes,&length,&family)==STEER_PACKET_BUSY);
 }
 
-int main(void) {
+/* Fill both directions at maximum MTU. Late failures from the previous
+ * session must not clear the new vectors, even with both queues occupied. */
+static void full_duplex(void) {
+    struct steer_packet_flow *f=steer_packet_flow_create(STEER_MOBILE_MTU);
+    struct steer_mobile_packet batch[STEER_MOBILE_BATCH];
+    struct steer_packet_bytes vectors[STEER_MOBILE_BATCH];
+    static uint8_t frames[STEER_MOBILE_BATCH][STEER_MOBILE_MTU];
+    uint8_t received[STEER_MOBILE_MTU];
+    int families[STEER_MOBILE_BATCH],family;
+    size_t n,len;
+    assert(f && !steer_packet_flow_start(f));
+    for (unsigned i=0;i<STEER_MOBILE_BATCH;i++) {
+        uint8_t *p=frames[i];
+        if (i%2) {
+            p[0]=0x60; p[4]=7; p[5]=216;
+            families[i]=AF_INET6;
+        } else {
+            p[0]=0x45; p[2]=8; p[3]=0;
+            families[i]=AF_INET;
+        }
+        p[100]=(uint8_t)i;
+        vectors[i]=(struct steer_packet_bytes){p,sizeof frames[i]};
+    }
+    uint64_t old=0;
+    for (unsigned cycle=0;cycle<64;cycle++) {
+        uint64_t read=steer_packet_read_begin(f);
+        assert(read);
+        for (unsigned i=0;i<STEER_MOBILE_BATCH;i++) {
+            struct steer_mobile_packet p={frames[i],sizeof frames[i],families[i]};
+            assert(!steer_packet_push(f,p));
+        }
+        uint64_t write=steer_packet_write_begin(f,batch,&n);
+        assert(write && n==STEER_MOBILE_BATCH);
+        if (old) assert(steer_packet_write_complete(f,old,0)==STEER_PACKET_STALE);
+        assert(!steer_packet_read_vectors(f,read,vectors,n,families,n));
+        for (unsigned i=0;i<STEER_MOBILE_BATCH;i++) frames[i][100]=255;
+        for (unsigned i=0;i<STEER_MOBILE_BATCH;i++) {
+            assert(!steer_packet_pop(f,received,sizeof received,&len,&family));
+            assert(family==families[i] && len==sizeof received && received[100]==i);
+            assert(batch[i].family==family && batch[i].length==len && !memcmp(batch[i].bytes,received,len));
+            frames[i][100]=(uint8_t)i;
+        }
+        old=write;
+        uint64_t wake=steer_packet_flow_suspend(f);
+        assert(wake && !steer_packet_flow_resume(f,wake,STEER_MOBILE_MTU));
+    }
+    steer_packet_flow_destroy(f);
+    puts("PASS packet flow: 64 full-duplex batches of 32 x 2048 bytes with delayed write failure");
+}
+
+int steer_packet_flow_selftest(void) {
+    full_duplex();
     uint8_t v4[20]={0x45,0,0,20},v6[41]={0x60,0,0,0,0,1},out[2048];
     struct steer_mobile_packet a={v4,sizeof v4,AF_INET}, b={v6,sizeof v6,AF_INET6};
     struct steer_mobile_packet batch[STEER_MOBILE_BATCH]={a,b};
@@ -105,4 +159,11 @@ int main(void) {
     steer_packet_flow_destroy(f);
     printf("PASS packet flow: 256 sleep/wake cycles, MTU changes, restarts, stale callbacks, failed writes, %zu bytes\n",
            steer_packet_flow_bytes());
+    return fflush(stdout) == 0 ? 0 : 1;
 }
+
+#ifndef STEER_PACKET_FLOW_EMBEDDED
+int main(void) {
+    return steer_packet_flow_selftest();
+}
+#endif

@@ -46,10 +46,12 @@ static DWORD report(void *ctx,const SERVICE_STATUS *status) {
     DWORD state=status->dwCurrentState;
     assert(f->count<4 && status->dwServiceType==SERVICE_WIN32_OWN_PROCESS);
     f->states[f->count++]=state;
+    if (state==SERVICE_START_PENDING && f->mode==8) return ERROR_INVALID_HANDLE;
+    if (state==SERVICE_START_PENDING && f->mode==9) assert(SetEvent(f->stop));
     assert(status->dwControlsAccepted==(state==SERVICE_RUNNING?
            (SERVICE_ACCEPT_STOP|SERVICE_ACCEPT_SHUTDOWN):0));
     if (state==SERVICE_STOPPED) {
-        assert(!f->port && f->drains==1);
+        assert(!f->port && f->drains==(f->mode>=8?0u:1u));
         f->error=status->dwWin32ExitCode;
     } else assert(!status->dwWin32ExitCode);
     if (state==SERVICE_RUNNING && f->mode==4) return ERROR_INVALID_HANDLE;
@@ -87,5 +89,18 @@ void service_test(struct steer_pv1_host *buffers) {
         assert(f.states[2]==SERVICE_STOP_PENDING && f.states[3]==SERVICE_STOPPED);
         assert(CloseHandle(f.stop));
     }
-    puts("PASS service: 8 shutdown paths and 8 worker restarts on the same port");
+    for (unsigned mode=8;mode<=10;++mode) {
+        struct fixture f={.buffers=buffers,.listener=INVALID_SOCKET,.mode=mode};
+        struct steer_windows_worker worker={&f,start,step,drain};
+        f.stop=CreateEventW(NULL,TRUE,mode==10,NULL);
+        assert(f.stop);
+        DWORD rc=steer_windows_service_run(&worker,f.stop,report,&f);
+        assert(rc==(mode==8?ERROR_INVALID_HANDLE:NO_ERROR));
+        assert(!f.port && !f.steps && !f.drains && !f.number && f.listener==INVALID_SOCKET);
+        assert(f.states[0]==SERVICE_START_PENDING);
+        if (mode==8) assert(f.count==1);
+        else assert(f.count==3 && f.states[1]==SERVICE_STOP_PENDING && f.states[2]==SERVICE_STOPPED);
+        assert(CloseHandle(f.stop));
+    }
+    puts("PASS service: 3 pre-start exits without binding, 8 shutdown paths and 8 worker restarts on the same port");
 }

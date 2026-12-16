@@ -1,9 +1,28 @@
 # Приёмка §9 на целевой платформе
 
-Здесь описаны будущие испытания в изолированной лаборатории. Результаты,
-полученные на Linux, перечислены в [протоколе](steer-3.0-acceptance.md).
-Эти шаги не выполнялись на устройствах. До появления указанных артефактов
-ставить отметку о прохождении соответствующего пункта нельзя.
+## Одна команда на подготовленную платформу
+
+Запускать из корня `integration` с отдельным лабораторным профилем.
+Выберите строку своей платформы. Результат с кодом 0 относится к проверке
+в правом столбце. При ненулевом коде сохранить название этапа и остановить
+прогон. Не публиковать журналы, профили подписи и исходные настройки.
+
+| Где запускать | Команда владельца | Что подтверждает |
+|---|---|---|
+| F1, компьютер с SSH | `ssh -T "$router" sh -s < tests/native/openwrt.sh` | SHA-256 преобразованной spec, имена 98 методов rpcd, PID и память Core и UI |
+| G1, PowerShell на Windows x64 | `py -3 tests/native/run.py windows "$exe" "$sha256"` | SHA-256, 100 циклов Winsock, IOCP и переходов состояния службы |
+| G2, компьютер с adb | `python3 tests/native/run.py android "$serial" "$sha256"` | ABI, API, SHA-256 и тест отзыва каналов на телефоне |
+| G3, Mac с Xcode | `python3 tests/native/run.py ios "$udid" "$app"` | Локальная подпись, профиль расширения и тест очереди в запущенном приложении |
+
+Подготовка выполняется один раз. Для G1–G3 нужен Python 3.9 или новее
+без внешних модулей. Для G1 и G2 `sha256` берётся из описи сборки.
+Передайте путь и идентификатор только своего тестового устройства.
+Команды не устанавливают приложения, не перепрошивают устройства и
+не регистрируют службы. Для G2 и G3 тест уже должен быть на устройстве.
+Для G3 понадобится отдельная сборка владельца с подписанным расширением.
+В этом дереве нет подписанных пакетов для оборудования или готового проекта
+iOS. До выполнения нативных проверок ниже соответствующий пункт остаётся
+открытым. Результаты Linux и гостей приведены в [протоколе](steer-3.0-acceptance.md).
 
 ## Общая запись прогона
 
@@ -32,27 +51,20 @@
 
 ## F1. OpenWrt
 
-Для воспроизведения на x86-64 нужны QEMU, debugfs, glibc x86-64, Python 3,
-репозиторий splify2 с коммитом b5e967c и [образ OpenWrt 24.10.5](https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/).
-Сначала сверить SHA-256 по подписанному списку дистрибутива.
-Из корня Steer выполнить с абсолютными путями
+В `router` укажите SSH-имя выделенной платы OpenWrt с BusyBox ash,
+opkg и правом читать /proc обоих процессов. Нужен именно профиль
+совместимости splify2 b5e967c со службой `steer` и экземплярами `core`
+и `ui`. Скрипт читает ровно один обычный файл spec.json или spec.yaml
+в /etc/steer, принадлежащий root:root с режимом 0600. Печатается только
+хеш результата конвертера. Сравните его между прогонами на одних данных.
+Набор имён проверяется по отсортированной первой колонке splify2.tsv.
+Типы аргументов проверяются отдельно в госте. При ошибке `system`, `spec`,
+`rpcd` или `procd` скрипт выводит название этапа.
 
-```sh
-make openwrt-guest-test BASELINE=build/baseline-271/base \
-  SPLIFY2_SOURCE="$repo" OPENWRT_IMAGE="$images/openwrt-24.10.5-x86-64-generic-ext4-combined.img.gz"
-```
-
-Команда работает с одноразовой копией диска без NIC. Файл
-`tests/openwrt-guest.sh` предназначен исключительно для автоматической
-загрузки этой виртуальной машины. Не запускать его вручную.
-В IPK кандидата `tests/openwrt-pair.init` устанавливается в
-`/etc/init.d/steer`. Он требует метку одноразовой ВМ, не включается
-при загрузке и передаёт procd два экземпляра. Гостевой тест проверяет
-независимое восстановление каждого экземпляра и удаление скрипта с IPK.
-Для нативного прогона ARM и MIPS нужны отдельные подписанные пакеты под
-конкретный target, libc и ABI, полный локальный набор зависимостей старой
-версии, штатная служба procd, connector и аварийное восстановление.
-Лабораторный steer-core с загрузчиком glibc x86-64 для этой проверки непригоден.
+Для полного прогона ARM и MIPS нужны подписанные пакеты под конкретные
+target, libc и ABI, локальные зависимости 2.7, штатная служба procd,
+connector и доступ к консоли восстановления. Следующие действия меняют
+состояние отдельной лабораторной цели и в команду таблицы не входят.
 
 1. Зафиксировать `ubus call system board`, `opkg print-architecture`,
    `opkg list-installed`, `df -k /overlay`, `cat /proc/meminfo`.
@@ -90,73 +102,41 @@ make openwrt-guest-test BASELINE=build/baseline-271/base \
 
 ## G1. Windows x64
 
-Предварительно на Linux можно проверить консольный тест в Wine 9.
-Нужны MinGW x86-64, QEMU, статический BusyBox, cpio и ядро Linux
-с поддержкой virtio-blk и ext4. В `WINE_TEST_DISK` указать путь к
-локальному образу ext4 без таблицы разделов. В его корне должны быть
-`lib`, `lib64`, `usr` с зависимостями, `usr/lib/wine/wine64` и
-`usr/lib/x86_64-linux-gnu/wine/x86_64-windows` с модулями Wine.
-Три запуска выполняются без NIC в одном госте с отдельным временным
-профилем и диском инструментов только для чтения.
+В PowerShell задайте `$exe` равным пути к собранному
+`steer-windows-iocp-test.exe`. Команда сверяет хеш до первого запуска.
+Каждый из 100 циклов ограничен 90 секундами. В каждом проверяются
+отдельные ответы IPv4, IPv6, 16 потоков и переходы службы, включая
+остановку до открытия порта. При ошибке будет виден номер цикла.
 
-```sh
-make windows-iocp-guest-test WINCC=x86_64-w64-mingw32-gcc-posix \
-    WINE_TEST_DISK="$wine_disk" POWER_TEST_KERNEL=/boot/vmlinuz
-```
-
-Для проверки SCM и системных сокетов продолжить на Windows.
-
-1. На Linux подготовить тест и записать контрольную сумму.
-
-```sh
-make windows-iocp-build WINCC=x86_64-w64-mingw32-gcc-posix
-sha256sum build/steer-windows-iocp-test.exe
-wine64 build/steer-windows-iocp-test.exe
-```
-
-2. На чистой Windows x64 в PowerShell сверить хеш и выполнить 100 запусков.
-   Здесь проверяются Winsock, IOCP на loopback и переходы состояния службы через тестовый приёмник статуса.
-
-```powershell
-$exe = (Resolve-Path .\steer-windows-iocp-test.exe).Path
-Get-FileHash -Algorithm SHA256 $exe
-1..100 | ForEach-Object {
-    $out = & $exe
-    if ($LASTEXITCODE -ne 0 -or @($out -match '^PASS IOCP').Count -ne 3 -or @($out -match '^PASS service').Count -ne 1) {
-        throw "IOCP failed on cycle $_"
-    }
-}
-```
-
-3. Потребуется полноценный хост со службой SCM. Консольный тест регистрировать
-   как службу нельзя. После появления штатного установщика использовать
-   зарегистрированное им имя в переменной $serviceName. Проверить
-   `Get-Service -Name $serviceName`, `sc.exe qfailure $serviceName`,
-   затем `Start-Service -Name $serviceName`. Проверить PID и состояние
-   через `sc.exe queryex $serviceName`, повторить общий тест. Завершить
-   строго тестовый процесс из отладчика при незавершённых read и write.
-   Проверить смену PID по политике восстановления, одну привязку порта,
-   сохранение ревизии и ответа после FIN. После `Stop-Service -Name $serviceName`
-   автоматического перезапуска быть не должно. Повторить после перезагрузки
-   ОС и штатного удаления. Драйвер в эту проверку не входит.
+Потребуется полноценный хост со службой SCM. Консольный тест регистрировать
+как службу нельзя. После появления штатного установщика использовать
+зарегистрированное им имя в переменной `$serviceName`. Проверить
+`Get-Service -Name $serviceName`, `sc.exe qfailure $serviceName`,
+затем `Start-Service -Name $serviceName`. Проверить PID и состояние
+через `sc.exe queryex $serviceName`, повторить общий тест. Завершить
+строго тестовый процесс из отладчика при незавершённых read и write.
+Проверить смену PID по политике восстановления, одну привязку порта,
+сохранение ревизии и ответа после FIN. После `Stop-Service -Name $serviceName`
+автоматического перезапуска быть не должно. Повторить после перезагрузки
+ОС и штатного удаления. Драйвер в эту проверку не входит.
 
 ## G2. Android
 
-Для компиляции адаптера в Linux с [Android NDK](https://developer.android.com/ndk/guides/other_build_systems)
-из корня Steer выполнить
+В `serial` укажите идентификатор разрешённого устройства из
+`adb devices`. На нём заранее подготовлен исполняемый тест для
+своей ABI и API от 26 в `/data/local/tmp/steer-android-channel-test`.
+Проверяются 64 гонки protect с отзывом и 32 пары каналов, в каждой
+из которых восемь потоков одновременно ждут protect, а второй канал
+остаётся доступен. Тест использует подмену protect в C.
 
-```sh
-cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
-for target in aarch64-linux-android26 armv7a-linux-androideabi26 x86_64-linux-android26
-do
-  "$cc" --target="$target" -std=c11 -Wall -Wextra -Werror -fPIC -shared \
-    -Isrc/proto/awg -Isrc/proto/xsteer experimental/mobile/android_channel.c \
-    experimental/mobile/android_jni.c -o "build/libsteer-channel-$target.so" || exit 1
-done
-```
+Если уже есть набор инструментальных тестов VpnService, добавьте к
+той же команде `--instrument "$component"`. Значение имеет вид
+`org.example.tests/androidx.test.runner.AndroidJUnitRunner`. Команда выполнит `am instrument -w`
+и потребует положительное число успешных тестов за 600 секунд.
+При отсутствии такого набора остаётся проверить следующие сценарии.
 
 Для проверки приложения нужен подписанный тестовый APK с VpnService,
-обвязкой JNI и провайдером. Библиотека выше сама не создаёт VPN.
+обвязкой JNI и провайдером. Тест канала сам не создаёт VPN.
 
 1. Проверить разрешение через [VpnService.prepare](https://developer.android.com/develop/connectivity/vpn).
    Сначала отказать, убедиться в отсутствии интерфейса и сокетов.
@@ -170,45 +150,115 @@ done
    steer_android_revoke, дождаться возврата провайдера и join, вызвать
    steer_android_joined и steer_android_unbind, закрыть исходный дескриптор.
    Повторить 64 раза с новым разрешением и каналом. Проверить отсутствие
-   старых callback через CheckJNI. Снять `adb shell dumpsys connectivity`
-   и `adb shell dumpsys meminfo "$package"` перед запуском и после остановки.
+   старых callback через CheckJNI. Снять `adb -s "$serial" shell dumpsys connectivity`
+   и `adb -s "$serial" shell dumpsys meminfo "$package"` перед запуском и после остановки.
    Повторить с блокировкой экрана и перезапуском процесса приложения.
 
 ## G3. iOS
 
-1. На macOS с Xcode собрать переносимую часть и запустить проверку очереди.
+В `udid` укажите UDID разблокированного iPhone из профиля разработки,
+в `app` укажите локальный путь к той же тестовой сборке .app, которая уже
+на телефоне. Нужен Xcode с `devicectl`. В приложении должно быть одно
+расширение [NEPacketTunnelProvider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider)
+в PlugIns с отдельным явным App ID. Проверяются подпись локального пакета,
+команда разработчика, App ID расширения, срок профиля, UDID и
+`packet-tunnel-provider` в полномочиях расширения и профиле. Убедитесь,
+что на устройстве та же сборка. Команда запускает приложение по bundle ID.
 
-```sh
-make mobile-packet-flow-test
-xcrun --sdk iphoneos clang -arch arm64 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
-  -std=c11 -Wall -Wextra -Werror -c experimental/mobile/packet_flow.c -o build/packet-flow-ios.o
-```
+Для тестовой цели включить `experimental/mobile/packet_flow.c` и
+`packet_flow_test.c` с `STEER_PACKET_FLOW_EMBEDDED`, без NDEBUG.
+В тестовом main до UIApplicationMain при аргументе
+`--steer-packet-flow-test` вернуть результат
+`int steer_packet_flow_selftest(void)`. При обычном запуске продолжить
+инициализацию приложения. Команда ждёт обе строки PASS и выход процесса
+за 90 секунд. Это проверяет очередь C в приложении. Запуск самого
+расширения и расход его памяти проверяются отдельно.
 
-2. Нужен подписанный проект с расширением
-   [NEPacketTunnelProvider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider).
-   В Xcode выбрать реальный iPhone, профиль команды и Network Extensions
-   с Packet Tunnel. У исполняемого расширения проверить
-   `codesign -d --entitlements :- "$appex"` и значение packet-tunnel-provider
-   в com.apple.developer.networking.networkextension. Сверить с профилем
-   подписи. Симулятор не подтверждает право запуска расширения.
-3. После успешного setTunnelNetworkSettings вызвать steer_packet_flow_start.
+1. После успешного setTunnelNetworkSettings вызвать steer_packet_flow_start.
    На одной serial queue получить токен steer_packet_read_begin, передать
    массивы из readPackets через steer_packet_read_vectors. Сохранять
    порядок пакетов и номера AF_INET, AF_INET6 устройства. После pop
    разрешить следующий запрос. Выход передавать через write_begin,
    writePackets и write_complete с фактическим результатом.
-4. При переходе в сон приостановить пакетный движок на той же очереди,
+2. При переходе в сон приостановить пакетный движок на той же очереди,
    сохранить ненулевой токен `steer_packet_flow_suspend` и освободить
    заимствованные представления. После принятия новых настроек передать
    токен и действующий MTU в `steer_packet_flow_resume`. Проверить отказ
    при позднем пробуждении после остановки или перехода к другой сессии.
-5. Повторить общий тест, смену Wi-Fi, переход в фон, остановку при
+3. Повторить общий тест, смену Wi-Fi, переход в фон, остановку при
    ожидающем чтении и запуск с новым токеном. При старом callback ожидать
    STALE, при ошибке записи остановку, при несовпадении массивов отказ
    всей партии. Выполнить 256 циклов. Измерить именно процесс расширения
    в Instruments Allocations и VM Tracker, зафиксировать physical footprint,
    пик и остаток после остановки. Любое завершение ОС по памяти требует
    повторного разбора бюджета. До возврата всех callback объект не освобождать.
+
+## Подготовка на компьютере
+
+Эти команды нужны для сборки и повтора лабораторных тестов.
+На оборудовании запускается только выбранная строка из первой таблицы.
+
+### F1 в QEMU
+
+Нужны QEMU, debugfs, glibc x86-64, Python 3, репозиторий splify2 с коммитом
+b5e967c и [OpenWrt 24.10.5](https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/).
+Сверить SHA-256 по подписанному списку дистрибутива. Переменные repo и
+images содержат абсолютные пути. Для второй базы заменить 271 на 27,
+для YAML указать OPENWRT_SPEC=yaml.
+
+```sh
+make openwrt-guest-test BASELINE=build/baseline-271/base OPENWRT_SPEC=json \
+  SPLIFY2_SOURCE="$repo" OPENWRT_IMAGE="$images/openwrt-24.10.5-x86-64-generic-ext4-combined.img.gz"
+```
+
+Команда работает с одноразовой копией диска без NIC. Файл
+`tests/openwrt-guest.sh` выполняет sysupgrade в этой ВМ. Никогда не
+передавать его на плату. Для платы предназначен `tests/native/openwrt.sh`.
+Пакет гостя с частной glibc x86-64 и `tests/openwrt-pair.init` требует
+метку одноразовой ВМ.
+
+### G1 в Linux
+
+```sh
+make windows-iocp-build WINCC=x86_64-w64-mingw32-gcc-posix
+sha256sum build/steer-windows-iocp-test.exe
+```
+
+Для трёх запусков в госте без NIC вместо цели сборки использовать
+`make windows-iocp-guest-test WINCC=x86_64-w64-mingw32-gcc-posix WINE_TEST_DISK="$wine_disk" POWER_TEST_KERNEL=/boot/vmlinuz`.
+Нужны QEMU, статический BusyBox, cpio и ядро Linux с virtio-blk и ext4.
+Диск инструментов доступен только для чтения. Это ext4 без таблицы разделов
+с lib, lib64, usr, зависимостями Wine 9, usr/lib/wine/wine64 и
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows.
+
+### G2 в Linux с [Android NDK](https://developer.android.com/ndk/guides/other_build_systems)
+
+Для arm64-v8a указать aarch64-linux-android26, для armeabi-v7a
+armv7a-linux-androideabi26, для x86_64 x86_64-linux-android26.
+
+```sh
+set -eu
+target=aarch64-linux-android26
+cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+mkdir -p "build/$target"
+"$cc" --target="$target" -std=c11 -Wall -Wextra -Werror -UNDEBUG \
+  -Isrc/proto/awg -Isrc/proto/xsteer experimental/mobile/android_channel.c \
+  experimental/mobile/android_channel_test.c -o "build/$target/steer-android-channel-test"
+sha256sum "build/$target/steer-android-channel-test"
+"$cc" --target="$target" -std=c11 -Wall -Wextra -Werror -fPIC -shared \
+  -Isrc/proto/awg -Isrc/proto/xsteer experimental/mobile/android_channel.c \
+  experimental/mobile/android_jni.c -o "build/$target/libsteer-channel.so"
+```
+
+### G3 на Mac
+
+Проверка компиляции файлов тестовой цели для arm64 без установки на телефон.
+
+```sh
+xcrun --sdk iphoneos clang -arch arm64 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -std=c11 -Wall -Wextra -Werror -UNDEBUG -DSTEER_PACKET_FLOW_EMBEDDED -fsyntax-only \
+  experimental/mobile/packet_flow.c experimental/mobile/packet_flow_test.c
+```
 
 ## Открытые функциональные проверки E3
 

@@ -21,6 +21,16 @@ DWORD steer_windows_service_run(const struct steer_windows_worker *worker,HANDLE
         return ERROR_INVALID_PARAMETER;
     DWORD rc=publish(report,user,SERVICE_START_PENDING,0);
     if (rc) return rc;
+    /* A stop may already have arrived while START_PENDING was being
+     * reported. Do not bind a listener or drain a worker that never ran. */
+    DWORD initial=WaitForSingleObject(stop,0);
+    if (initial!=WAIT_TIMEOUT) {
+        rc=initial==WAIT_OBJECT_0?NO_ERROR:GetLastError();
+        DWORD pending=publish(report,user,SERVICE_STOP_PENDING,0);
+        if (!rc) rc=pending;
+        DWORD stopped=publish(report,user,SERVICE_STOPPED,rc);
+        return rc?rc:stopped;
+    }
     rc=worker->start(worker->user);
     if (!rc) {
         DWORD wait=WaitForSingleObject(stop,0);

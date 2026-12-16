@@ -1791,12 +1791,13 @@ openwrt-retention-test:
 	python3 -B tests/openwrt-retention.py "$(BASELINE)"
 
 .PHONY: openwrt-guest-test
+OPENWRT_SPEC ?= json
 openwrt-guest-test: openwrt-retention-test
 	@test -f "$(OPENWRT_IMAGE)" && test -d "$(SPLIFY2_SOURCE)" || { echo 'Укажите OPENWRT_IMAGE и SPLIFY2_SOURCE' >&2; exit 1; }
 	$(MAKE) -C experimental/provider build/steer-prototype-managed SDK="$(abspath $(PROVIDER_SDK))" \
 	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
 	$(MAKE) -C "$(MANAGED_UI)" managed CORE="$(CURDIR)"
-	python3 -B tests/openwrt-guest.py "$(OPENWRT_IMAGE)" "$(BASELINE)" "$(SPLIFY2_SOURCE)" "$(MANAGED_UI)"
+	python3 -B tests/openwrt-guest.py --spec-format "$(OPENWRT_SPEC)" "$(OPENWRT_IMAGE)" "$(BASELINE)" "$(SPLIFY2_SOURCE)" "$(MANAGED_UI)"
 
 WINCC ?= x86_64-w64-mingw32-gcc
 .PHONY: windows-iocp-build
@@ -1850,3 +1851,9 @@ mobile-jni-test:
 	    -I"$(JAVA_HOME)/include/linux" -I"$(BUILD)/jni" experimental/mobile/android_channel.c \
 	    experimental/mobile/android_jni.c experimental/mobile/android_jni_test.c -o "$(BUILD)/jni/libsteer-channel-test.so"
 	"$(JAVA_HOME)/bin/java" -Xcheck:jni -Djava.library.path="$(abspath $(BUILD))/jni" -cp "$(BUILD)/jni" ChannelTest
+
+.PHONY: native-runner-test
+test: native-runner-test
+native-runner-test:
+	sh -n tests/native/openwrt.sh
+	python3 -B tests/native/test_run.py

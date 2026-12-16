@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -53,12 +54,35 @@ Priority: optional
                     "debian-binary":(b"2.0\n",0o644),"data.tar.gz":(archive(files),0o644)})
 
 
+def migrated_settings(ui):
+    # Real migration tool and a synthetic archive. Never stage host configuration.
+    values = {"lists-catalog":{"list_shrink_factor":6}, "autoapply":{"enabled":False},
+              "updater":{"check":False,"channel":"stable"}, "subscriptions":{"quota_interval":0},
+              "node-check":{"parallel":2},"group-check":{"enabled":False},"backup":{"max_archive_kb":512}}
+    with tempfile.TemporaryDirectory() as td:
+        folder=Path(td)
+        source=folder/"backup"
+        source.write_text("splify2-backup 5\n"+"".join(
+            f"[plugin {name} settings]\n {json.dumps(value)}\n" for name,value in values.items()))
+        source.chmod(0o600)
+        stage=folder/"stage"
+        subprocess.run([sys.executable,"-B",ui/"tools/splify_backup.py",source,"--out",stage,
+                        "--expected",hashlib.sha256(source.read_bytes()).hexdigest()],check=True)
+        for name,value in values.items():
+            path=f"plugins/conf/{name}/settings.json"
+            data=(stage/path).read_bytes()
+            assert json.loads(data)==value
+            yield "etc/steer/"+path,(data,0o600)
+
+
 def payload(args):
     with (args.ui/"docs/splify2.tsv").open() as f:
         rows=list(csv.DictReader(f,delimiter="\t"))
     names=[r["method"] for r in rows]
     assert len(names)==len(set(names))==98
     files={"gate/names":("\n".join(names).encode()+b"\n",0o644)}
+    files["gate/format"]=(args.spec_format.encode(),0o600)
+    files["gate/native.sh"]=((ROOT/"tests/native/openwrt.sh").read_bytes(),0o600)
     granted=[r["method"] for r in rows if r["profile"]=="adapter"]
     assert len(granted)==55 and all(re.fullmatch(r"[a-z0-9_]+",m) for m in granted)
     files["gate/grants"]=("\n".join(granted).encode()+b"\n",0o600)
@@ -100,6 +124,7 @@ def payload(args):
             current["opt/gate/"+str(path.relative_to(args.ui))]=(path.read_bytes(),0o644)
     files["gate/new.ipk"]=(package("3.0.0-1",current),0o600)
     print("ipk bytes",len(files["gate/old.ipk"][0]),len(files["gate/new.ipk"][0]),flush=True)
+    files.update(migrated_settings(args.ui))
     return archive(files)
 
 
@@ -153,7 +178,13 @@ def run(args):
         assert "GATE-PASS" in text and "GATE-ADAPTER-PASS" in text
         assert "GATE-PLUGINS-PASS" in text and "GATE-PROCD-PASS" in text
         assert "GATE-CORE-RESTART" in text and "GATE-INIT-REMOVED" in text
+        assert "GATE-SESSION-REVOKED" in text and "GATE-SETTINGS" in text
+        assert "PASS OpenWrt spec, 98 rpcd names, procd core and ui" in text
         after=boot("GATE-FIRMWARE-PASS")
+        for log in (text, after):
+            assert f"GATE-SPEC /etc/steer/spec.{args.spec_format}" in log
+        assert "GATE-AMBIGUOUS-REJECTED" in text
+        assert "GATE-SETTINGS-RESTORED" in after
         assert text.split("GATE-BOOT ")[1][:36]!=after.split("GATE-BOOT ")[1][:36]
         schema=json.loads(text.split("SCHEMA-BEGIN\n")[1].split("\nSCHEMA-END")[0])
         with (args.ui/"docs/splify2.tsv").open() as f:
@@ -173,4 +204,5 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ("image","baseline","splify","ui"):
         parser.add_argument(name,type=Path)
+    parser.add_argument("--spec-format", choices=("json","yaml"), default="json")
     run(parser.parse_args())

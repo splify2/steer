@@ -11,27 +11,49 @@ umask 077
 echo "GUEST $DISTRIB_DESCRIPTION $DISTRIB_TARGET"
 test "$DISTRIB_RELEASE" = 24.10.5
 echo "GATE-BOOT $(cat /proc/sys/kernel/random/boot_id)"
+if [ ! -f /gate/reboot ]; then tar xzf /gate.tgz; fi
+case "$(cat /gate/format)" in
+    yaml) spec=/etc/steer/spec.yaml; other=/etc/steer/spec.json;;
+    json) spec=/etc/steer/spec.json; other=/etc/steer/spec.yaml;;
+    *) exit 1;;
+esac
+test ! -e "$other"
+echo "GATE-SPEC $spec"
 if [ -f /gate/reboot ]; then
     test ! -f /gate.tgz
     test ! -e /opt/gate/core
     test ! -e /etc/steer/lists/catalog/drop.lst
     test ! -e /tmp/admin
     sha256sum -c /gate/sums
-    test "$(ls -ln /etc/steer/spec.json | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
+    test "$(ls -ln "$spec" | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
     test "$(ls -ln /usr/lib/steer/plugins/proxy/bin/proxy | awk '{print $1,$3,$4}')" = "-r-x------ 0 0"
     opkg install /gate/old.ipk
-    steer spec convert --json --spec /etc/steer/spec.json >/gate/after
+    steer spec convert --json --spec "$spec" >/gate/after
     test "$(sha256sum /gate/before | cut -d" " -f1)" = "$(sha256sum /gate/after | cut -d" " -f1)"
+    sha256sum -c /gate/settings-sums
+    for path in /etc/steer/plugins/conf/*/settings.json; do
+        test "$(ls -ln "$path" | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
+    done
+    echo GATE-SETTINGS-RESTORED
     echo GATE-FIRMWARE-PASS
     trap - EXIT
     sync
     poweroff -f
     exit 0
 fi
-tar xzf /gate.tgz
 opkg install /gate/old.ipk
 mkdir -p /etc/steer/lists/custom /etc/steer/plugins /etc/steer/lists/catalog
-echo '{"version":2,"outputs":{"deny":{"kind":"block"}},"rules":[{"name":"stop","to":"all","out":"deny"}]}' >/etc/steer/spec.json
+if [ "$spec" = /etc/steer/spec.yaml ]; then
+    cat >"$spec" <<'YAML'
+version: 2
+outputs:
+  deny: {kind: block}
+rules:
+  - {name: stop, to: all, out: deny}
+YAML
+else
+    echo '{"version":2,"outputs":{"deny":{"kind":"block"}},"rules":[{"name":"stop","to":"all","out":"deny"}]}' >"$spec"
+fi
 echo 'example.test' >/etc/steer/lists/custom/keep.lst
 echo '{"schema":1,"plugins":{}}' >/etc/steer/plugins/state.json
 echo cache >/etc/steer/lists/catalog/drop.lst
@@ -39,9 +61,11 @@ mkdir -p /etc/steer/subs/edge /etc/steer/awg /etc/steer/xsteer /etc/steer/warp
 for item in select sub.txt sub.userinfo subs/edge/sub.txt awg/profile.conf xsteer/peer warp/state.json; do
     echo "fixture" >"/etc/steer/$item"
 done
-find /etc/steer /usr/lib/steer/plugins -type f | grep -v '/catalog/' | sort | xargs sha256sum >/gate/sums
+sha256sum /etc/steer/plugins/conf/*/settings.json >/gate/settings-sums
+test "$(wc -l </gate/settings-sums)" = 7
+find /etc/steer /usr/lib/steer/plugins -type f | grep -v '/catalog/' | grep -v '/settings.json$' | sort | xargs sha256sum >/gate/sums
 test "$(wc -l </gate/sums)" = 13
-steer spec convert --json --spec /etc/steer/spec.json >/gate/before
+steer spec convert --json --spec "$spec" >/gate/before
 echo SCHEMA-BEGIN
 SPLIFY2_NO_EXT=1 /usr/libexec/rpcd/splify2 list
 echo SCHEMA-END
@@ -103,6 +127,12 @@ read_service() {
 sleep 3
 read_service
 echo GATE-PROCD-START
+sh /gate/native.sh
+cp "$spec" "$other"
+if sh /gate/native.sh >/tmp/ambiguous 2>&1; then exit 1; fi
+grep -q '^FAIL OpenWrt spec$' /tmp/ambiguous
+rm "$other"
+echo GATE-AMBIGUOUS-REJECTED
 ubus -t 25 call splify2 engine_state '{}' >/tmp/engine
 test "$(jsonfilter -i /tmp/engine -e '@.instances.core.pid')" = "$core"
 test "$(jsonfilter -i /tmp/engine -e '@.instances.ui.pid')" = "$ui"
@@ -210,6 +240,11 @@ plugin_ui() {
     esac
     grep -q "$3" /tmp/rpc-body || { head -c 260 /tmp/rpc-body; exit 1; }
 }
+post_ui splify2/plugin_settings_get '{"args":{"id":"lists-catalog"}}'
+test "$(jsonfilter -i /tmp/rpc-body -e '@.values.list_shrink_factor')" = 6
+post_ui splify2/plugin_settings_get '{"args":{"id":"subscriptions"}}'
+test "$(jsonfilter -i /tmp/rpc-body -e '@.values.quota_interval')" = 0
+cp /etc/steer/plugins/conf/lists-catalog/settings.json /tmp/old-settings
 plugin_ui plugin_settings_set '{"args":{"id":"lists-catalog","values":{"list_shrink_factor":7}},"confirm":"plugin_settings_set"}' lists-catalog
 plugin_ui plugin_settings_get '{"args":{"id":"lists-catalog"}}' list_shrink_factor
 test "$(jsonfilter -i /tmp/rpc-body -e '@.values.list_shrink_factor')" = 7
@@ -242,10 +277,26 @@ plugin_ui sub_rename '{"args":{"name":"temp","title":"renamed"},"confirm":"sub_r
 plugin_ui sub_auto '{"args":{"name":"temp","minutes":0},"confirm":"sub_auto"}' '"auto"'
 test "$(jsonfilter -i /tmp/rpc-body -e '@.auto')" = 0
 plugin_ui sub_del '{"args":{"name":"temp"},"confirm":"sub_del"}' ok
+cp /tmp/old-settings /etc/steer/plugins/conf/lists-catalog/settings.json
+sha256sum -c /gate/settings-sums
+echo GATE-SETTINGS
 mv /usr/lib/steer/plugins/lists-catalog /usr/lib/steer/plugins/subscriptions /gate/plugins/
 mv /tmp/empty-state /etc/steer/plugins/state.json
 sha256sum -c /gate/sums
 echo GATE-PLUGINS-PASS
+# A replacement UI must not accept the previous process's session.
+original_ui=$ui
+original_core=$core
+kill -KILL "$ui"
+sleep 5
+read_service
+test "$core" = "$original_core"
+test "$ui" != "$original_ui"
+printf 'GET /api/v1/config HTTP/1.1\r\nHost: 127.0.0.1:19881\r\nCookie: %s\r\nConnection: close\r\n\r\n' "$cookie" |
+    nc 127.0.0.1 19881 >/tmp/expired
+grep -q '^HTTP/1.1 401 ' /tmp/expired
+post_ui login '{}'
+echo GATE-SESSION-REVOKED
 for pid in "$core" "$ui"; do grep -E '^Vm(RSS|HWM)' "/proc/$pid/status"; done
 /etc/init.d/steer stop
 sleep 3
@@ -255,11 +306,11 @@ echo GATE-UI
 sysupgrade -b /tmp/keep.tgz
 tar tzf /tmp/keep.tgz >/tmp/contents
 if grep -E 'drop.lst|tmp/admin|opt/gate/' /tmp/contents; then exit 1; fi
-echo 'changed' >/etc/steer/spec.json
+echo 'changed' >"$spec"
 rm /etc/steer/lists/custom/keep.lst /etc/steer/plugins/state.json
 sysupgrade -r /tmp/keep.tgz
 sha256sum -c /gate/sums
-test "$(ls -ln /etc/steer/spec.json | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
+test "$(ls -ln "$spec" | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
 echo GATE-RESTORE
 opkg remove steer-core
 test ! -e /opt/gate/core
@@ -267,7 +318,7 @@ test ! -e /etc/init.d/steer
 echo GATE-INIT-REMOVED
 sha256sum -c /gate/sums
 opkg install /gate/old.ipk
-steer spec convert --json --spec /etc/steer/spec.json >/gate/after
+steer spec convert --json --spec "$spec" >/gate/after
 test "$(sha256sum /gate/before | cut -d" " -f1)" = "$(sha256sum /gate/after | cut -d" " -f1)"
 opkg remove steer-core
 test ! -e /usr/sbin/steer
@@ -276,7 +327,7 @@ echo GATE-PASS
 opkg install /gate/new.ipk
 # Keep only test instruments explicitly. Steer configuration comes from keep.d.
 touch /gate/reboot
-printf '%s\n' /etc/rc.local /gate/reboot /gate/before /gate/old.ipk /gate/sums >>/etc/sysupgrade.conf
+printf '%s\n' /etc/rc.local /gate/reboot /gate/format /gate/before /gate/old.ipk /gate/sums /gate/settings-sums >>/etc/sysupgrade.conf
 cp /gate.img.gz /tmp/firmware.img.gz
 sysupgrade -T /tmp/firmware.img.gz
 echo GATE-FLASH
