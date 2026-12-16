@@ -89,7 +89,8 @@ struct xs_payload {
  * датаграммами. */
 #define XS_FLAG_SPLIT 0x08
 #define XS_FLAG_PROVIDER 0x10
-#define XS_FLAG_PATH 0x20
+#define XS_FLAG_DATAGRAM 0x20
+#define XS_FLAG_PATH 0x40
 
 /* Объявил ли пир, что собирает разрезанные записи (XS_FLAG_SPLIT в его нагрузке). */
 static inline int xs_peer_splits(const struct xs_payload *p) { return (p->flags & XS_FLAG_SPLIT) != 0; }
