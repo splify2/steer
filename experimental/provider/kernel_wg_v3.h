@@ -11,6 +11,8 @@ struct steer_draft_wg_v3_config {
     char private_key[64], preshared_keys[STEER_DRAFT_WG_PEERS][64];
 };
 
+/* Only the isolated device profile accepts the optional AWG headers. */
+int steer_draft_wg_v3_device_options(void *,const struct ynode *);
 int steer_draft_wg_v3_options(void *, const struct ynode *);
 /* No IO: lower one enabled default WireGuard device inbound. The coordinator
  * supplies guard generation and physical name from the owned link identity. */

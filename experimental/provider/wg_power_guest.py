@@ -9,7 +9,7 @@ import time
 
 from kernel_wg_owned_stage_test import child, intent, line, run
 from prototype_test import control
-from prototype_wg_apply_test import owned, guards, peer_config, traffic
+from prototype_wg_apply_test import AWG, DEVICE, HEADERS, owned, guards, peer_config, traffic
 
 STATE = Path('/disk/state')
 JOURNAL = STATE / 'wg-journal'
@@ -25,6 +25,8 @@ def config(index):
     prefix = f'10.20{index}.0'
     doc = intent(run('wg', 'pubkey', input=key(32)).strip(), 30000 + index, prefix)
     options = doc['inbounds']['vpn']['options']
+    if AWG:
+        options['awg_headers'] = HEADERS
     options['addresses'] = [prefix + '.1/24']
     options['peers'][0]['allowed_ips'] = [prefix + '.2/32']
     doc['routing']['default'] = 'local-output'
@@ -119,14 +121,14 @@ def recover(phase):
         run('ip', 'link', 'set', 'outer', 'up')
         run(*ns, 'ip', 'addr', 'add', '192.0.2.2/24', 'dev', 'inner')
         run(*ns, 'ip', 'link', 'set', 'inner', 'up')
-        run(*ns, 'ip', 'link', 'add', 'wg-peer', 'type', 'wireguard')
+        run(*ns, 'ip', 'link', 'add', 'wg-peer', 'type', DEVICE)
         private, psk = Path('/run/private'), Path('/run/psk')
         private.write_text(key(32))
         psk.write_text(key(64))
         other = (ns, psk, '192.0.2.1')
         prefix = f'10.20{index}.0'
         peer_config(other, 2, run('wg', 'pubkey', input=key(1)).strip(), 30000 + index, prefix, private)
-        traffic([other], prefix)
+        traffic([other], prefix, foreign=(prior,))
         proc.terminate()
         assert proc.wait(timeout=5) == 0
     print('WG-PASS', phase, flush=True)

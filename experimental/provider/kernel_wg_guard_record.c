@@ -21,7 +21,7 @@ static int prefixed_hex(const char *s,size_t n,const char *prefix){
 }
 
 static int valid_fields(const struct steer_draft_wg_guard_record *r){
-    return r->ifindex&&r->ifindex<=INT_MAX&&!memcmp(r->link.kind,"wireguard",10)&&
+    return r->ifindex&&r->ifindex<=INT_MAX&&
         prefixed_hex(r->table,sizeof(r->table),"steer_wg_")&&
         prefixed_hex(r->marker,sizeof(r->marker),"steer-wg:");
 }

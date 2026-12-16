@@ -15,6 +15,12 @@ from kernel_wg_owned_stage_test import child, line, run, intent
 from prototype_test import control
 
 
+AWG = os.getenv("STEER_TEST_AWG") == "1"
+DEVICE = "amneziawg" if AWG else "wireguard"
+TOOL = "awg" if AWG else "wg"
+HEADERS = [101, 202, 303, 404]
+
+
 def port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("0.0.0.0", 0))
@@ -57,9 +63,16 @@ def roundtrip(namespaces, addresses):
             run(*namespaces[a],sys.executable,"-c",SEND,addresses[a],addresses[b],line(echo))
             assert echo.wait(timeout=5)==0
 
-def traffic(peers, network):
+def traffic(peers, network, foreign=()):
+    devices = owned().difference(foreign)
+    assert len(devices) == 1
+    device = devices.pop()
+    info = json.loads(run("ip","-d","-j","link","show",device))[0]
+    assert info["linkinfo"]["info_kind"] == DEVICE
     for slot, (ns, _, _) in enumerate(peers,2):
         local,remote=f"{network}.1",f"{network}.{slot}"
+        route = json.loads(run("ip","-j","route","get",remote))[0]
+        assert route["dev"] == device and route["prefsrc"] == local
         run(*ns,"ping","-n","-q","-c","1","-W","2",local)
         run("ping","-n","-q","-c","1","-W","2",remote)
         roundtrip(((),ns),(local,remote))
@@ -67,7 +80,9 @@ def traffic(peers, network):
 def peer_config(peer, slot, public, listen, network, private=None):
     ns, psk_path, outer = peer
     args = ("private-key", str(private)) if private else ()
-    run(*ns,"wg","set","wg-peer",*args,"peer",public,"preshared-key",str(psk_path),
+    if AWG:
+        args += tuple(arg for i,h in enumerate(HEADERS,1) for arg in (f"h{i}",str(h)))
+    run(*ns,TOOL,"set","wg-peer",*args,"peer",public,"preshared-key",str(psk_path),
         "endpoint",f"{outer}:{listen}","allowed-ips",f"{network}.1/32")
     run(*ns,"ip","addr","add",f"{network}.{slot}/24","dev","wg-peer")
     run(*ns,"ip","link","set","wg-peer","up")
@@ -116,13 +131,15 @@ def main(binary, default, shim):
             run("ip","link","set",outer,"up")
             run(*ns,"ip","addr","add",f"192.0.{slot}.2/24","dev","inner")
             run(*ns,"ip","link","set","inner","up")
-            run(*ns,"ip","link","add","wg-peer","type","wireguard")
+            run(*ns,"ip","link","add","wg-peer","type",DEVICE)
             peers.append((ns,peer_psk,local))
             peer_config(peers[-1],slot,public,listen,"10.203.0",client_key)
         doc = intent(specs[0]["public_key"], listen)
         opts = doc["inbounds"]["vpn"]["options"]
         opts["addresses"] = ["10.203.0.1/24"]
         opts["peers"] = specs
+        if AWG:
+            opts["awg_headers"] = HEADERS
         del doc["secrets"]["psk"]
         for slot in (2,3):
             doc["secrets"][f"psk{slot}"] = {"source":"env","name":f"STEER_WG_TEST_PSK{slot}",
@@ -141,6 +158,13 @@ def main(binary, default, shim):
             assert json.loads(hello.removeprefix("READY "))["revision"] == 0
             assert not control(path, "STATUS")[1]["runtimeReady"]
             assert control(path, "VALIDATE", doc)[0] == 200
+            for invalid in ([5,6,7], [5,6,7,5], [1,2,3,4], [5,6,7,2147483648]):
+                invalid_doc = copy.deepcopy(doc)
+                invalid_doc["inbounds"]["vpn"]["options"]["awg_headers"] = invalid
+                assert control(path, "VALIDATE", invalid_doc)[0] == 422
+            conflict = copy.deepcopy(doc)
+            conflict["inbounds"]["vpn"]["options"]["peers"][1]["allowed_ips"] = ["10.203.0.0/24"]
+            assert control(path, "VALIDATE", conflict)[0] == 422
             unsupported = copy.deepcopy(doc)
             unsupported["outbounds"]["local-output"]["type"] = "interface"
             assert control(path, "VALIDATE", unsupported)[0] == 422
@@ -182,6 +206,10 @@ def main(binary, default, shim):
         assert candidate_port != listen
         candidate = copy.deepcopy(doc)
         opts = candidate["inbounds"]["vpn"]["options"]
+        rotated = base / "rotated.key"
+        rotated.write_text(run("wg","genkey"))
+        opts["peers"][0]["public_key"] = run("wg","pubkey",input=rotated.read_text()).strip()
+        assert opts["peers"][0]["public_key"] != specs[0]["public_key"]
         opts["listen_port"] = candidate_port
         opts["addresses"] = ["10.204.0.1/24"]
         for slot,spec in enumerate(opts["peers"],2):
@@ -209,10 +237,16 @@ def main(binary, default, shim):
                 else:
                     assert status["revision"] > 1 and not (owned() & baseline[0] or guards() & baseline[1])
                     assert control(path, "GET")[1]["document"] == candidate
+                    actual = set(run(TOOL,"show",next(iter(owned())),"peers").split())
+                    assert actual == {spec["public_key"] for spec in opts["peers"]}
+                    assert specs[0]["public_key"] not in actual
                     for slot,peer in enumerate(peers,2):
-                        run(*peer[0],"wg","set","wg-peer","peer",public,"remove")
-                        peer_config(peer,slot,public,candidate_port,"10.204.0")
+                        run(*peer[0],TOOL,"set","wg-peer","peer",public,"remove")
+                        peer_config(peer,slot,public,candidate_port,"10.204.0",rotated if slot==2 else None)
                     traffic(peers,"10.204.0")
+                    assert not any(row.get("dst") == "10.203.0.0/24"
+                                   for row in json.loads(run("ip","-j","route","show")))
+                    print("PASS",DEVICE,"owned route retired, new route verified",flush=True)
                 p.terminate()
                 assert p.wait(timeout=5) == 0
             print(f"PASS SIGKILL {boundary} config commit: Core restores selected revision over real peer", flush=True)

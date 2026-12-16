@@ -50,11 +50,13 @@ int steer_draft_wg_linux_link_prepare(struct steer_draft_wg_linux_link *link,
         "wireguard",deadline,cancel,id);
 }
 
+/* The identity routines validate the entire record, including the closed
+ * wireguard/amneziawg kind set, before looking up or modifying a link. */
 static int create_down(void *ctx,const struct steer_draft_wg_identity *id,int mtu,
     uint64_t deadline,int *index){
     const struct steer_draft_wg_linux_link *link=ctx;
     struct steer_draft_wg_observation o;
-    if(!link||!id||!index||memcmp(id->kind,"wireguard",10))return EINVAL;
+    if(!link||!id||!index)return EINVAL;
     *index=0;
     int rc=steer_draft_wg_identity_create(id,link->ns,mtu,deadline,NULL,&o);
     if(rc)return rc; /* Coordinator must reconcile a possibly committed create. */
@@ -67,14 +69,14 @@ static int stage_down(void *ctx,const struct steer_draft_wg_identity *id,int ind
     const struct awg_conf *cfg,const struct awg_secrets *keys,uint32_t mark,uint64_t deadline){
     const struct steer_draft_wg_linux_link *link=ctx;
     struct steer_draft_wg_observation o;
-    if(!link||!id||memcmp(id->kind,"wireguard",10))return EINVAL;
+    if(!link||!id)return EINVAL;
     return steer_draft_wg_identity_stage(id,link->ns,index,cfg,keys,mark,deadline,NULL,&o);
 }
 
 static int retire_link(void *ctx,const struct steer_draft_wg_identity *id,uint64_t deadline){
     const struct steer_draft_wg_linux_link *link=ctx;
     struct steer_draft_wg_observation o;
-    if(!link||!id||memcmp(id->kind,"wireguard",10))return EINVAL;
+    if(!link||!id)return EINVAL;
     int rc=steer_draft_wg_identity_retire(id,link->ns,deadline,NULL,&o);
     return rc?rc:o.state==STEER_DRAFT_WG_ABSENT?0:EPROTO;
 }

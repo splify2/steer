@@ -120,7 +120,7 @@ static int reconcile_records(const struct steer_spec_journal_record r[STEPS],
     struct steer_draft_wg_guard_record *guard){
     if(!r[LINK].length)return ENOENT;
     if(steer_draft_wg_identity_decode(r[LINK].data,r[LINK].length,link)||
-       strcmp(link->kind,"wireguard")||link->generation!=t->generation||link->instance_token!=t->instance||
+       link->generation!=t->generation||link->instance_token!=t->instance||
        recovery_guard(r,link,guard))return EPROTO;
     return 0;
 }

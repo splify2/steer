@@ -65,18 +65,29 @@ static int secret(const struct ynode *node,char out[64]){
 }
 
 static int parse(const struct ynode *options,struct steer_draft_wg_v3_config *out,struct awg_prefix *route){
-    static const char *const fields[]={"private_key","listen_port","mtu","addresses","peers","route_prefix"};
+    const char *const fields[]={"private_key","listen_port","mtu","addresses","peers",route?"route_prefix":"awg_headers"};
     static const char *const peer_fields[]={"public_key","preshared_key","principal_id","allowed_ips"};
     struct awg_conf *kernel=&out->kernel;
     const struct ynode *addresses=ynode_get(options,"addresses"),*peers=ynode_get(options,"peers");
     const struct ynode *mtu=ynode_get(options,"mtu");
     long port,mtu_value=1420;
     memset(out,0,sizeof(*out));
-    if(!map(options,fields,sizeof(fields)/sizeof(fields[0])-(route?0:1))||
+    if(!map(options,fields,sizeof(fields)/sizeof(fields[0]))||
        !secret(ynode_get(options,"private_key"),out->private_key)||
        !integer(ynode_get(options,"listen_port"),1,65535,&port)||
        (mtu&&!integer(mtu,1280,9000,&mtu_value))||
        !bounded_list(addresses,STEER_DRAFT_WG_PREFIXES)||!bounded_list(peers,STEER_DRAFT_WG_PEERS))return 0;
+    const struct ynode *headers=ynode_get(options,"awg_headers");
+    if(headers){
+        if(route||!bounded_list(headers,4)||headers->len!=4)return 0;
+        for(size_t i=0;i<4;i++){
+            long value;
+            if(!integer(ynode_at(headers,i),5,INT32_MAX,&value))return 0;
+            kernel->h[i]=(uint64_t)value*UINT64_C(0x100000001);
+            for(size_t j=0;j<i;j++)if(kernel->h[j]==kernel->h[i])return 0;
+        }
+        kernel->h_has=15;
+    }
     kernel->listen_port=(uint16_t)port;
     kernel->has_listen_port=1;
     kernel->mtu=(int)mtu_value;
@@ -128,6 +139,10 @@ static int parse(const struct ynode *options,struct steer_draft_wg_v3_config *ou
 }
 
 int steer_draft_wg_v3_options(void *unused,const struct ynode *options){
+    return !ynode_get(options,"awg_headers")&&steer_draft_wg_v3_device_options(unused,options);
+}
+
+int steer_draft_wg_v3_device_options(void *unused,const struct ynode *options){
     (void)unused;
     struct steer_draft_wg_v3_config config;
     return parse(options,&config,NULL);

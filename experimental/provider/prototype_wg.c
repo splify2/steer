@@ -39,7 +39,7 @@ struct steer_prototype_wg {
     uint16_t socks_port;
     uint16_t port;
     uint64_t next;
-    int fenced,uncertain,egress;
+    int fenced,uncertain,egress,amnezia;
 };
 
 struct parsed {
@@ -87,11 +87,12 @@ static struct steer_pv1_error secret(void *ctx,struct steer_pv1_span id,uint8_t 
     return (struct steer_pv1_error){0,0};
 }
 
-/* Profile validation leaves only three numeric positions, no boolean/nullable
+/* Profile validation defines numeric positions and excludes boolean/nullable
  * values. Emit canonical refs-only JSON accepted by the normal durable store. */
 static void write_intent(FILE *out,const struct ynode *n,const char *key){
     if(n->kind==YN_SCALAR){
-        if(!strcmp(key,"version")||!strcmp(key,"listen_port")||!strcmp(key,"mtu")||!strcmp(key,"port")){
+        if(!strcmp(key,"version")||!strcmp(key,"listen_port")||!strcmp(key,"mtu")||!strcmp(key,"port")||
+           !strcmp(key,"awg_headers")){
             long value;
             if(!ynode_long(n,&value)){fprintf(out,"%ld",value);return;}
         }
@@ -105,7 +106,7 @@ static void write_intent(FILE *out,const struct ynode *n,const char *key){
             const char *name=ynode_key_at(n,i)->str;
             jsonw_str(out,name);fputc(':',out);
             write_intent(out,ynode_val_at(n,i),name);
-        }else write_intent(out,ynode_at(n,i),"");
+        }else write_intent(out,ynode_at(n,i),key);
     }
     fputc(n->kind==YN_MAP?'}':']',out);
 }
@@ -119,7 +120,7 @@ static int lower(const char *data,size_t size,uint64_t generation,uint16_t socks
         {"core.transport.udp",STEER_SPEC_READY,NULL,NULL},
         {"provider.socks:main/inbound/stream/tcp/none/default",STEER_SPEC_READY,socks_opts,NULL},
         {"provider.wireguard:main/outbound/stream/udp/none/kernel",STEER_SPEC_READY,steer_draft_wg_v3_egress_options,NULL},
-        {"provider.wireguard:main/inbound/device/device/none/default",STEER_SPEC_READY,steer_draft_wg_v3_options,NULL}
+        {"provider.wireguard:main/inbound/device/device/none/default",STEER_SPEC_READY,steer_draft_wg_v3_device_options,NULL}
     };
     p->plan=steer_spec_compile(data,size,caps,sizeof(caps)/sizeof(*caps));
     struct steer_spec_summary s=steer_spec_summary(p->plan);
@@ -221,6 +222,7 @@ static int recovery(struct steer_prototype_wg *w){
     int rc=steer_draft_wg_selection_startup(w->journal,&steer_draft_wg_linux_guard_backend,&w->guard,
         &w->revision,verify,deadline(),&w->next,&w->selected);
     w->guard.route=NULL;
+    if(!rc&&w->current&&strcmp(w->selected.link.kind,w->amnezia?"amneziawg":"wireguard"))return ESTALE;
     return rc;
 }
 static void document_digest(uint8_t out[32],const struct steer_store_document *doc){
@@ -233,6 +235,7 @@ static void choose(struct steer_prototype_wg *w,struct parsed *p){
     steer_store_document_destroy(w->current);
     w->current=p->doc;p->doc=NULL;
     w->port=p->cfg.kernel.listen_port;
+    w->amnezia=p->cfg.kernel.h_has!=0;
     w->address=p->cfg.kernel.addr[0];
     w->egress=p->egress;
     w->route=p->route;
@@ -374,7 +377,8 @@ static int apply(struct steer_prototype_wg *w,struct parsed *p,int rebuild){
     uint64_t d=deadline();
     int status=503,attempted=0;
     if(steer_prototype_store_prepare_document(w->store,p->doc,&txn).code||
-       steer_draft_wg_linux_link_prepare(w->guard.link,&tx,d,NULL,&c.link))goto done;
+       steer_draft_wg_identity_prepare(steer_draft_wg_linux_link_namespace(w->guard.link),
+           tx.generation,tx.instance,p->cfg.kernel.h_has?"amneziawg":"wireguard",d,NULL,&c.link))goto done;
     struct steer_draft_kernel_wg_guard_config *cfg=&p->cfg.guard;
     cfg->generation=tx.generation;
     cfg->return_only=p->egress;

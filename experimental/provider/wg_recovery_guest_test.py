@@ -28,11 +28,16 @@ def guest_modules(root, kernel):
     return files
 
 
-def main(kernel, core, default, fault):
+def main(kernel, core, default, fault, *awg):
     with tempfile.TemporaryDirectory(prefix='steer-wg-guest-') as td:
         root = Path(td)
         files = guest_modules(root, kernel)
+        if awg:
+            module, tool = awg
+            files['amneziawg.ko'] = module
         script = ''.join(f'insmod /{name} || echo GUEST-FAIL\n' for name in files)
+        if awg:
+            script += 'export STEER_TEST_AWG=1\n'
         script += """export PATH=/usr/bin:/bin
 if test -b /dev/vda; then
     touch /.power-test
@@ -45,6 +50,8 @@ else
 fi
 """
         tools = {'usr/bin/' + name: shutil.which(name) for name in ('wg', 'nft', 'ip', 'ping', 'nsenter', 'unshare')}
+        if awg:
+            tools['usr/bin/awg'] = tool
         archive = linux_test_guest.initramfs(root, script,
             ('wg_power_guest', 'prototype_wg_apply_test', 'kernel_wg_owned_stage_test', 'prototype_test',
              'socks_loopback_test', 'vless_loopback_test'),

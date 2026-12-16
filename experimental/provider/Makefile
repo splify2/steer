@@ -489,3 +489,9 @@ $(BUILD)/vless-reality-client: $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(WOLFSS
 lab-vless-variants-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-reality-client
 	$(PYTHON) -B vless_variants_test.py --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
 	    --xray "$(XRAY)" --sing "$(SING_BOX)"
+
+# External GPL test inputs are loaded inside the disposable guest only.
+.PHONY: awg-recovery-guest-test
+awg-recovery-guest-test: $(BUILD)/steer-prototype-wg-netns $(BUILD)/steer-prototype $(BUILD)/wg-commit-fault.so
+	@test -f "$(AWG_MODULE)" && test -x "$(AWG_TOOL)" || { echo "Set AWG_MODULE and AWG_TOOL"; exit 2; }
+	$(PYTHON) -B wg_recovery_guest_test.py "$(POWER_TEST_KERNEL)" $^ "$(AWG_MODULE)" "$(AWG_TOOL)"
