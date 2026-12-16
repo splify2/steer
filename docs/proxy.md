@@ -1,21 +1,8 @@
-# Клиенты прокси (плагин proxy)
+# Trojan, Shadowsocks, SOCKS, HTTP и VMess
 
-Этот документ описывает плагин `proxy` — клиенты протоколов trojan, shadowsocks, socks, http и vmess.
-Его архив лежит в пакете `steer-core` (семя) и ставится без сети: `steer plugin install proxy`
-([guide.md](guide.md#плагины)); общая библиотека `net1` ставится вместе с ним.
+Проверьте `steer plugin status proxy`. Если плагина нет, выполните `steer plugin install proxy`. [Менеджер](guide.md#плагины) установит и библиотеку `net1`.
 
-Зачем он нужен: коннектор sing-box (steer-box-connector) даёт немодифицированным роутерам podkop и
-forkop работать поверх steer. Он переводит конфиг sing-box в спеку steer v2, а каждый прокси-outbound
-становится выходом `kind: tunnel` с одним из этих протоколов; узел берётся из файла подписки (одна
-share-ссылка на файл), который пишет коннектор.
-
-Клиент поднимает TUN-устройство; TCP клиентов, как у VLESS, перенаправляет к слушателю плагина ядро
-Linux, а UDP (где протокол его умеет) идёт через TUN. Дальше
-устройство ничем не отличается от `wg0` для остальной части ядра: метки, таблицы, каналы и failover
-работают с ним так же. Строение общее с клиентами VLESS и hysteria2 — [docs/vless.md](vless.md),
-[docs/hysteria2.md](hysteria2.md) и раздел «Туннели» в [docs/architecture.md](architecture.md): тот же
-стек туннеля (`src/tunnel`) и, у протоколов поверх потока, тот же транспорт с TLS/Reality
-(`src/proto/transport`).
+В [конфигурации](spec-v2.md) для выхода `kind: tunnel` выберите один из протоколов `trojan`, `shadowsocks`, `socks`, `http`, `vmess` в поле `protocol`. Клиент использует TUN, для него нужен `kmod-tun` из зависимостей `steer-core`.
 
 ## Что поддерживается
 

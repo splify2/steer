@@ -1,28 +1,21 @@
 # AmneziaVPN, AmneziaWG и WireGuard
 
-Steer читает клиентский экспорт AmneziaVPN и обычный файл wg-quick.
-На роутере выходом управляет демон. Приложение Android может передать
-в библиотеку свой TUN от VpnService без root.
+Для импорта на роутер экспортируйте из AmneziaVPN клиентскую конфигурацию. Steer принимает ссылку `vpn://` или один файл wg-quick для WireGuard или AmneziaWG. Для ключа подписки сервиса Amnezia нужен экспорт готового профиля из приложения.
 
-## Импорт в LuCI или из консоли
+## Импорт на роутере
 
-В Amnezia экспортируйте конфигурацию подключения. Передайте одну ссылку
-`vpn://` или содержимое одного `.conf` через стандартный ввод. Так секрет
-не попадёт в список процессов или историю команд.
+Скопируйте профиль в `/tmp/connection.txt` с правами `0600`. Передавайте содержимое через stdin, чтобы ключи не попали в список процессов или историю команд.
 
 ```sh
 steer amnezia-import < /tmp/connection.txt
-mkdir -m 700 /etc/steer/imported
-steer amnezia-import /etc/steer/imported < /tmp/connection.txt
+mkdir -p -m 700 /etc/steer/awg/imported
+steer amnezia-import /etc/steer/awg/imported < /tmp/connection.txt
 ```
 
-Первая команда возвращает только виды выходов. Последняя проверяет все
-контейнеры, пишет файлы в существующий каталог и печатает фрагмент спеки
-v2 в JSON. Импорт не применяет спеку. Добавьте поля из `outputs` в свою
-модель. Для одного AWG результат будет таким.
+Первая команда показывает типы выходов. Последняя проверяет все контейнеры, сохраняет файлы и печатает фрагмент [конфигурации v2](spec-v2.md) в JSON. Скопируйте нужные выходы в `outputs`. Импорт сам не применяет настройки. Пример для одного профиля AmneziaWG.
 
 ```json
-{"outputs":{"amnezia-1":{"kind":"awg","conf":"/etc/steer/imported/amnezia-1.conf"}}}
+{"outputs":{"amnezia-1":{"kind":"awg","conf":"/etc/steer/awg/imported/amnezia-1.conf"}}}
 ```
 
 В каталоге должны быть свободны имена `amnezia-1.conf`, `amnezia-2.sub`
@@ -37,7 +30,7 @@ v2 в JSON. Импорт не применяет спеку. Добавьте п
 | Xray с VLESS | `kind: tunnel`, `protocol: vless`, поле `subscription` | Один исходящий узел Xray JSON, включая параметры Reality и транспорта |
 | Shadowsocks, в том числе SSXray | `kind: tunnel`, `protocol: shadowsocks`, поле `subscription` | Одна строка `ss://` |
 
-Для VLESS нужен плагин `vless`, для Shadowsocks — `proxy`. Ограничения
+Проверьте плагины командой `steer plugin list`. Для WireGuard и AmneziaWG нужен `awg`, для VLESS — `vless`, для Shadowsocks — `proxy`. Ограничения
 транспортов и шифров задают те же плагины, которые читают другие подписки.
 Правила Xray, локальные слушатели и настройки администрирования сервера
 не переносятся. Контейнеры OpenVPN, Cloak, IKEv2 и других неподдерживаемых
@@ -56,24 +49,28 @@ v2 в JSON. Импорт не применяет спеку. Добавьте п
 
 ## Выход Steer
 
+Для примера создайте `/etc/steer/lists/custom/selected.dom` с доменами по одному на строку. Укажите своё LAN-устройство и путь к профилю. Если конфигурация уже есть, добавьте только нужные элементы в `lists`, `outputs` и `rules`.
+
 ```yaml
 version: 2
 lan: { devices: [br-lan] }
 lists:
-  selected: { domains_file: lists/selected.dom }
+  selected: { domains_file: lists/custom/selected.dom }
 outputs:
   home:
     kind: awg
-    conf: /etc/steer/imported/amnezia-1.conf
+    conf: /etc/steer/awg/imported/amnezia-1.conf
     userspace: auto
     on_fail: drop
 rules:
   - { name: selected, to: [selected], out: home }
 ```
 
+Сохраните конфигурацию и выполните `steer apply --dry-run`. Если проверка прошла, выполните `steer apply` и `steer status`. Каталоги `awg/` и `lists/custom/` входят в [список для sysupgrade](../files/lib/upgrade/keep.d/steer).
+
 | `userspace` | Поведение |
 |---|---|
-| `auto` (умолчание) | На Linux Steer ищет подходящее семейство netlink. Для обычного профиля подходит и WireGuard. При отсутствии модуля или слишком старой версии AmneziaWG включается TUN. На Android всегда TUN. |
+| `auto` (по умолчанию) | На Linux Steer ищет подходящее семейство netlink. Для обычного профиля подходит и WireGuard. При отсутствии модуля или слишком старой версии AmneziaWG включается TUN. На Android всегда TUN. |
 | `required` | Всегда использовать пакетный туннель. |
 | `off` | Требовать модуль Linux. На Android это значение отвергается при разборе. |
 

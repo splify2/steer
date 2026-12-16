@@ -1,81 +1,82 @@
-<div align="center">
+# Steer
 
-<img src="https://splify2.github.io/assets/img/logo.svg" width="104" alt="">
+Steer — ядро маршрутизации для роутеров с OpenWrt. Вы задаёте правила для всей сети или отдельных устройств и выбираете, какие сервисы открывать напрямую, а какие через туннель.
 
-# steer
-
-**Ядро маршрутизации по правилам для OpenWrt: какой трафик — в туннель, какой — напрямую**
-
-[![Выпуск](https://img.shields.io/github/v/release/splify2/steer?label=выпуск&color=6d5ce7)](https://github.com/splify2/steer/releases)
-[![Лицензия](https://img.shields.io/github/license/splify2/steer?label=лицензия&color=6d5ce7)](LICENSE)
-[![Документация](https://img.shields.io/badge/документация-splify2.github.io-a897ff)](https://splify2.github.io/docs/steer/)
-[![Telegram](https://img.shields.io/badge/Telegram-чат-2CA5E0?logo=telegram&logoColor=white)](https://t.me/ssplify)
-[![Поддержать проект](https://img.shields.io/badge/❤️_Поддержать-Cloudtips-FF3355)](https://pay.cloudtips.ru/p/fb925110)
-
-</div>
-
-Правила описываются одной спекой (YAML или JSON), ядро steer превращает её в правила `nftables`,
-таблицы маршрутизации и наборы адресов одной атомарной транзакцией. Написано на C; протоколы —
-плагины, которые приходят в самом пакете ядра и ставятся без сети. Панель с
-каталогом сервисов поверх ядра — [splify2](https://github.com/splify2/splify2), замена sing-box для
-podkop и forkop — [steer-box-connector](https://github.com/splify2/steer-box-connector).
-
-## Возможности
-
-- **Правила сверху вниз**: какой трафик каких клиентов в какой выход; побеждает первое совпадение
-- **Домены через fake-IP**: резолвер отвечает служебным адресом, ядро Linux возвращает настоящий через DNAT
-- **DNS под правило**: DoT, DoH (HTTP/1.1, HTTP/2, HTTP/3), DoQ, UDP/TCP — напрямую или через выход, с кэшем; группы серверов (все сразу или по очереди) и свой сервер для остальных сайтов
-- **Выходы и группы**: интерфейс, AmneziaWG, туннель по подписке, блок; группы `order`, `latency`, `manual`, `balance`; `on_fail` при отказе всех
-- [**AmneziaWG и WireGuard**](docs/amnezia.md) в ядре Linux или через TUN, импорт `vpn://` и `.conf` командой `steer amnezia-import`
-- **Свои клиенты протоколов** плагинами: VLESS/Reality (Vision, tcp/grpc/xhttp/ws/httpupgrade), hysteria2, trojan, shadowsocks, socks, http, vmess, xsteer, Cloudflare WARP — TCP и UDP, IPv4 и IPv6
-- **IPv6 по правилам**: `family: 4 | 6 | both` у правила, без утечек мимо выхода
-- **WireGuard поверх поддельного TCP** там, где режут UDP
-- **`steer fit`** ужимает блок-лист в сотни тысяч префиксов до размера, который влезает в роутер
-- **CLI и управляющий сокет**: `apply`, `status`, `diag`, `explain`, `plugin`, события для панелей
+[Чат в Telegram](https://t.me/ssplify) · [GitHub Issues](https://github.com/splify2/steer/issues) · [CloudTips](https://pay.cloudtips.ru/p/fb925110) · [Криптовалюта](#поддержать-проект)
 
 ## Установка
 
-Пакет своей архитектуры (`DISTRIB_ARCH` в `/etc/openwrt_release`) — со страницы
-[выпусков](https://github.com/splify2/steer/releases) или из ветки
-[dist](https://gitlab.com/xyzmean/steer/-/tree/dist) зеркала. Пакет на архитектуру один — `steer-core`;
-плагины протоколов (`vless`, `hysteria2`, `proxy`, `xsteer`, `obfs`, `warpbox`, `awg`) лежат в нём же и
-ставятся без сети:
+Для установки через SSH нужны права root и доступ к репозиториям OpenWrt для загрузки зависимостей. Если у вас установлен `steer-box-connector`, [сначала проверьте совместимость](docs/guide.md#обновление).
+
+1. Выполните `grep '^DISTRIB_ARCH=' /etc/openwrt_release`. Скачайте из [релиза Steer 2.7.2](https://github.com/splify2/steer/releases/tag/v2.7.2) пакет `steer-core` с этой архитектурой и скопируйте его в `/tmp` на роутере.
+2. Выберите команды для своего менеджера пакетов. Замените `x86_64` на свою архитектуру.
 
 ```sh
-apk add --allow-untrusted ./steer-core-<версия>-1_<арх>.apk   # OpenWrt на apk
-opkg install ./steer-core-<версия>-1_<арх>.ipk               # OpenWrt на opkg
-steer plugin list                                            # что поставлено
-steer plugin install vless                                   # недостающий протокол
+# OpenWrt 25.12
+apk update
+apk add --allow-untrusted /tmp/steer-core-2.7.2-1_x86_64.apk
 ```
 
-Обновление с 2.0.x снимает прежние пакеты модулей (`steer-vless` и другие, `steer-extended`) и ставит
-нужные плагины по выходам спеки. Мост Telegram — плагин `tgws` из репозитория
-`splify2-extended-plugins`. Подробно — [docs/guide.md](docs/guide.md#установка).
+```sh
+# OpenWrt 24.10 или 23.05
+opkg update
+opkg install /tmp/steer-core-2.7.2-1_x86_64.ipk
+```
 
-При обновлении и переустановке ядра установленные плагины и их реестр сохраняются. После установки
-ядро в фоне проверяет обновления плагинов из репозиториев; плагин из `--file`, которого нет в индексах,
-остаётся на месте. При удалении ядра пакеты opkg и apk откладывают очистку примерно на минуту: если
-`/usr/sbin/steerd` не появился снова, удаляются файлы плагинов, их кэш и `state.json`. Настройки
-в `/etc/steer`, включая `plugins/conf` и `plugins/repos.d`, остаются.
+Проверьте `steer version` и `steer plugin list`. Для управления через LuCI [установите SteerUI](docs/guide.md#steerui).
 
-При первом переходе со сборки со старым хуком удаления используйте обычное обновление на более новую версию.
-Если нужен именно `opkg --force-reinstall` той же версии, сначала сохраните `/usr/lib/steer/plugins/`
-и `/etc/steer/plugins/`: opkg исполняет старый хук удаления **до** установки исправления.
+## Поддержка
 
-## Быстрый старт
+Вопросы задавайте в [Telegram](https://t.me/ssplify). В [issue](https://github.com/splify2/steer/issues) укажите модель роутера, версию OpenWrt, вывод `steer version` и `steer diag`. Уберите ключи, адреса серверов и ссылки подписок.
 
-`/etc/steer/spec.yaml` — домены из списка через WireGuard, остальное напрямую:
+## Поддержать проект
+
+[CloudTips](https://pay.cloudtips.ru/p/fb925110)
+
+<details>
+<summary>Донаты в криптовалюте</summary>
+
+**Bitcoin (BTC)**
+
+`bc1q0d2j8zgrfnr33j83y9hza3mk0py8xtpzg5wxxv`
+
+<img src="docs/img/donate-btc.png" width="144" alt="QR для Bitcoin (BTC)">
+
+**TON и USDT в сети TON**
+
+`UQA_zsyjS1uVC4r0aGfCiY6skZvMsqeeUb7K425eq42KYVai`
+
+<img src="docs/img/donate-ton.png" width="144" alt="QR для TON и USDT в сети TON">
+
+В кошельке выберите Toncoin (TON) или USDT. Отправляйте USDT только в сети TON. Ethereum и Tron для этого адреса не подходят.
+
+**Только ETH в сети Ethereum**
+
+`0xD6dc71Eba770A4527a94FBa9D369cf6f2B2CFB15`
+
+<img src="docs/img/donate-eth.png" width="144" alt="QR для ETH в сети Ethereum">
+
+</details>
+
+## Первое правило без панели
+
+Понадобятся LAN `br-lan` и настроенный интерфейс WireGuard `wg0`. Подставьте имена своих устройств. Если вы уже управляете правилами через SteerUI, меняйте их в панели.
+
+1. Выполните `mkdir -p /etc/steer/lists/custom`. В файл `/etc/steer/lists/custom/vpn.dom` запишите `example.org`. Дополнительные домены указывайте по одному на строку.
+2. Сохраните пример в `/etc/steer/spec.yaml`. Если уже есть `spec.yaml` или `spec.json`, сделайте резервную копию и добавьте правило в существующую конфигурацию. При наличии обоих файлов ядро вернёт ошибку.
 
 ```yaml
 version: 2
 lan: { devices: [br-lan] }
 lists:
-  blocked: { domains_file: lists/blocked.dom }
+  selected: { domains_file: lists/custom/vpn.dom }
 outputs:
   vpn: { kind: interface, device: wg0, on_fail: drop }
 rules:
-  - { name: блоклист, to: [blocked], out: vpn }
+  - { name: sites, to: [selected], out: vpn }
 ```
+
+Проверьте конфигурацию и примените её. Последняя команда покажет, какое правило и выход выбраны для домена.
 
 ```sh
 steer apply --dry-run && steer apply
@@ -83,21 +84,24 @@ steer status
 steer explain example.org
 ```
 
+Steer проверяет правила сверху вниз до первого совпадения. В примере `example.org` и его поддомены идут через `wg0`, остальной трафик напрямую. При отказе `wg0` параметр `on_fail: drop` блокирует трафик правила. Для правил по доменам устройства должны использовать DNS роутера.
+
 ## Документация
 
-[splify2.github.io/docs/steer](https://splify2.github.io/docs/steer/): [подробное описание](docs/guide.md),
-[спека v2](docs/spec-v2.md), [управление и события](docs/ctl.md), [устройство ядра](docs/architecture.md),
-протоколы [VLESS](docs/vless.md), [hysteria2](docs/hysteria2.md), [trojan и другие](docs/proxy.md),
-[xsteer](docs/xsteer.md), [WARP](docs/warp.md), [сервер и хаб](server/README.md).
+- [Установка, обновление и диагностика](docs/guide.md) · [Формат v2](docs/spec-v2.md) · [CLI и события](docs/ctl.md) · [Коды ошибок](docs/errors.md)
+- [WireGuard и AmneziaWG](docs/amnezia.md) · [VLESS](docs/vless.md) · [Hysteria 2](docs/hysteria2.md) · [Прокси](docs/proxy.md) · [WARP](docs/warp.md)
+- [Протокол и сеть нод xsteer](docs/xsteer.md) · [Плагины](https://github.com/splify2/plugins) · [Сервер obfs](server/README.md) · [Изменения](CHANGELOG.md)
 
-## Сборка
+## Для разработчиков
+
+[Архитектура](docs/architecture.md) · [Схема конфигурации](docs/spec-schema.md) · [SDK плагинов](https://github.com/splify2/plugin-sdk)
+
+Для сборки пакетов нужен Docker. Чтобы включить архивы плагинов, добавьте `s2p` из SDK в `PATH`. Без `STEER_ARCH` скрипт собирает все цели из [build/arches.sh](build/arches.sh).
 
 ```sh
-./build.sh                          # пакеты под все 11 архитектур (STEER_ARCH=<арх> — одну), нужен docker
-make && make test                   # сборка и стенды на машине разработки
+STEER_ARCH=x86_64 ./build.sh
 ```
 
 ## Лицензия
 
-[GPL-3.0](LICENSE). Сторонний код: libyaml (MIT), wolfSSL (GPL-3.0) и ngtcp2 (MIT, с патчем Brutal) —
-версии и суммы в `build/wolfssl/fetch.sh` и `build/ngtcp2/fetch.sh`.
+[GPL-3.0](LICENSE). У libyaml, wolfSSL и ngtcp2 свои лицензии.

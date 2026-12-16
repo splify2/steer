@@ -1,65 +1,36 @@
-# steer-obfs — серверная половина «WireGuard поверх TCP»
+# steer-obfs для VPS
 
-Ставится на тот же VPS, где живёт WireGuard. Принимает поддельный TCP от роутеров и отдаёт
-разобранные датаграммы локальному WireGuard; обратно — так же. Ключей, конфигурации туннеля и
-доступа к нему не требует: для него это просто UDP-порт на localhost.
+Сервер принимает трафик плагина `obfs` по TCP и передаёт UDP локальному WireGuard. Установите его на том же Linux-сервере с systemd, где уже работает WireGuard.
 
-```
-роутер                                         VPS
-wg0 ──udp──► плагин obfs ──поддельный TCP──► steer obfs-server ──udp──► wg (51820)
-```
-
-Каталог самодостаточен: в нём нет ничего, кроме установщика, юнита и этой страницы, и он
-переносится в отдельный репозиторий целиком, если серверную часть захочется выпускать
-отдельно от ядра. Единственная связь с ядром — исходники, из которых собирается тот же
-бинарник.
-
-Настройка на стороне роутера — плагин `obfs` (`steer plugin install obfs`, архив лежит в пакете
-`steer-core`) и блок `obfs` у выхода `kind: interface`: [../docs/guide.md](../docs/guide.md#обфускация-wireguard-поверх-tcp),
-поля и требования к MTU — [../docs/contract-v1.md](../docs/contract-v1.md) §1.
+[Чат в Telegram](https://t.me/ssplify) · [GitHub Issues](https://github.com/splify2/steer/issues) · [Поддержать проект](https://pay.cloudtips.ru/p/fb925110)
 
 ## Установка
 
-Готовым архивом — так проще и компилятор на сервере не нужен:
+Выберите архив `steer-obfs` для `x86_64` или `aarch64` в [релизе 2.7.2](https://github.com/splify2/steer/releases/tag/v2.7.2) или [ветке dist-vps](https://github.com/splify2/steer/tree/dist-vps). В примере входящий TCP-порт 4567, локальный UDP-порт WireGuard 51820.
 
 ```sh
-# со страницы релизов: steer-obfs-<версия>-<x86_64|aarch64>.tar.gz
-tar xzf steer-obfs-<версия>-x86_64.tar.gz
+tar -xzf steer-obfs-2.7.2-x86_64.tar.gz
 cd obfs-x86_64
 sudo sh install.sh --port 4567 --forward 127.0.0.1:51820
-```
-
-Если страница релизов не открывается или архив не скачивается — скорее всего, у провайдера этого
-сервера закрыт `githubusercontent.com`: прямая ссылка релиза перенаправляет именно туда. Те же
-архивы лежат в ветке
-[dist-vps](https://gitlab.com/xyzmean/steer/-/tree/dist-vps), которую отдают хосты, не затронутые
-такой блокировкой. Установщик хаба (`xs_install.sh`) ходит по обоим адресам сам и называет каждый,
-который не ответил.
-
-Бинарник в архиве статический (musl), собран из тех же исходников обфускации (`obfs.c`,
-`obfsmain.c`), что программа плагина `obfs` на роутере: отдельного серверного кода нет и быть
-не должно — две реализации означали бы две обфускации, расходящиеся в мелочах на проводе.
-Статика означает, что дистрибутив и версия libc на VPS не имеют значения.
-
-Из исходников — если своей архитектуры в релизе нет:
-
-```sh
-git clone https://github.com/splify2/steer && cd steer
-sudo sh server/install.sh --port 4567 --forward 127.0.0.1:51820
-```
-
-Установщик один на оба пути: лежит рядом готовый бинарник — берёт его, нет — собирает `make obfs-server` (у программы обфускатора внешних зависимостей нет). Кладёт его в `/usr/local/sbin/steer`, пишет
-`/etc/default/steer-obfs` и поднимает systemd-юнит `steer-obfs`. Повторный запуск — обновление на
-месте.
-
-Настройки живут в `/etc/default/steer-obfs`, а не в юните: `systemctl edit` не понадобится, а
-обновление установщиком юнит перезапишет.
-
-Проверить:
-
-```sh
 systemctl status steer-obfs
-journalctl -u steer-obfs -f
+```
+
+## Поддержка
+
+Вопросы задавайте в [Telegram](https://t.me/ssplify). В [issue](https://github.com/splify2/steer/issues) укажите архитектуру VPS, версию Steer и фрагмент `journalctl -u steer-obfs` без адресов и ключей.
+
+[CloudTips](https://pay.cloudtips.ru/p/fb925110) · [Донаты в криптовалюте](https://github.com/splify2/steer#поддержать-проект)
+
+## Настройка
+
+На роутере установите `steer plugin install obfs` и задайте блок `obfs` у выхода `kind: interface` по [инструкции](https://github.com/splify2/steer/blob/main/docs/guide.md#обфускация-wireguard-поверх-tcp).
+
+На сервере установщик размещает бинарник в `/usr/local/sbin/steer`, настройки в `/etc/default/steer-obfs` и запускает службу `steer-obfs`. Повторный запуск обновляет бинарник и настройки. Для сборки из исходников нужны Git, Make и компилятор C.
+
+```sh
+git clone https://github.com/splify2/steer
+cd steer
+sudo sh server/install.sh --port 4567 --forward 127.0.0.1:51820
 ```
 
 ## Что нужно открыть
@@ -105,3 +76,7 @@ DNAT на адрес tun-пира и правило NAT. Здесь ничего
 ретрансмиссий и без обновлений окна отличим от настоящего TCP при целенаправленном анализе.
 Задача — пройти там, где UDP режут или пропускают по белому списку протоколов, а не спрятаться
 от исследователя.
+
+## Лицензия
+
+[GPL-3.0](https://github.com/splify2/steer/blob/main/LICENSE).

@@ -1,13 +1,8 @@
-# Клиент hysteria2
+# Hysteria 2 поверх QUIC
 
-Этот документ описывает клиент hysteria2 — плагин `hysteria2`. Его архив лежит в пакете `steer-core`
-(семя) и ставится без сети: `steer plugin install hysteria2` ([guide.md](guide.md#плагины)); общая
-библиотека `net1` ставится вместе с ним. Выход — `kind: tunnel, protocol: hysteria2`.
+Проверьте `steer plugin status hysteria2`. Если плагина нет, выполните `steer plugin install hysteria2`. [Менеджер](guide.md#плагины) установит и библиотеку `net1`.
 
-Клиент поднимает TUN-устройство и несёт трафик клиентов по протоколу hysteria2 (QUIC): TCP, как у
-VLESS, перенаправляет к слушателю плагина ядро Linux, UDP идёт через TUN. Дальше устройство ничем не
-отличается от `wg0` для остальной части ядра: метки, таблицы, каналы и failover работают с ним так же. Строение, общее с клиентом VLESS, — [docs/vless.md](vless.md) и раздел
-«Туннели» в [docs/architecture.md](architecture.md).
+В [конфигурации](spec-v2.md) для выхода `kind: tunnel` задайте `protocol: hysteria2`. Клиент использует TUN, для него нужен `kmod-tun` из зависимостей `steer-core`.
 
 ## Что поддерживается
 
