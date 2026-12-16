@@ -28,7 +28,7 @@ struct lab_venc_config {
     struct ticket tickets[TICKETS];
     unsigned nkeys, next;
     size_t hello;
-    int mask, resume;
+    int mask, resume, require_chacha;
 };
 struct cipher {
     struct sc_aead key;
@@ -95,6 +95,9 @@ struct lab_venc_config *lab_venc_configure(const char *keys, const char *mode, i
     struct lab_venc_config *c = calloc(1,sizeof *c);
     if (!c) return NULL;
     c->resume = tickets;
+    /* The interop test disables AES in the peer. Assert the actually
+     * authenticated suite instead of inferring it from a CPU flag. */
+    c->require_chacha = getenv("STEER_LAB_VENC_REQUIRE_CHACHA") != NULL;
     if (!strcmp(mode,"xorpub")) c->mask = 1;
     else if (!strcmp(mode,"random")) c->mask = 2;
     else if (strcmp(mode,"native")) goto fail;
@@ -186,6 +189,7 @@ static int relays(struct lab_venc *v)
         memcpy(length,p,18);
         if (derive(&v->first,v->alg,v->iv,16,nfs,32)) goto done;
         if (!record(&v->first,0,length,2,NULL)) {
+            if (v->cfg->require_chacha && v->alg != SC_CHACHA20_POLY1305) goto done;
             v->need = length[0]*256u+length[1];
             if (v->need == 1232 || (v->cfg->resume && v->need == 32)) rc = 0;
             break;

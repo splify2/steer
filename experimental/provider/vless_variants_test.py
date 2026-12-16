@@ -33,7 +33,7 @@ def public(key):
 
 
 @contextlib.contextmanager
-def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None, mux=False, encryption="none"):
+def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None, mux=False, encryption="none", no_aes=False):
     with local_socket(socket.SOCK_STREAM, V4) as reserve:
         port = reserve.getsockname()[1]
     if sing:
@@ -64,7 +64,8 @@ def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identit
                       outbounds=[dict(protocol="vless", settings=dict(vnext=[node]), streamSettings=stream)])
         if mux:
             config["outbounds"][0]["mux"] = dict(enabled=True, concurrency=8, xudpConcurrency=8)
-    with peer_process(binary, "-c" if sing else "-config", config, port) as proxy:
+    env=dict(os.environ,GODEBUG="cpu.aes=off") if no_aes else None
+    with peer_process(binary, "-c" if sing else "-config", config, port, env=env) as proxy:
         yield proxy
 
 
@@ -290,6 +291,13 @@ def encrypted(args, directory, reality, pbk):
                     denied(args.xray, listener, encryption=enc.replace(pub,public(os.urandom(32))))
                     denied(args.xray, listener)
                 print("Xray encryption", transport, mode, rtt, "passed", flush=True)
+            with host(args.tls, extra_env=dict(env, STEER_LAB_VENC_REQUIRE_CHACHA="1")) as listener:
+                with client(args.xray, listener, encryption=enc, no_aes=True, **extra) as proxy, server() as dst:
+                    for _ in range(2):
+                        tcp(proxy, dst, strict=False)
+                    if transport == "TCP":
+                        datagrams(proxy)
+                print("Xray ChaCha20-Poly1305", transport, mode, rtt, "passed", flush=True)
 
 
 def rotate(binary, xray, env, **settings):

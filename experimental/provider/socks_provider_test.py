@@ -446,11 +446,11 @@ def sing_box(binary, *, upstream=None, auth=False):
 
 
 @contextlib.contextmanager
-def peer_process(binary, option, config, port):
+def peer_process(binary, option, config, port, *, env=None):
     with tempfile.TemporaryDirectory(prefix="steer-b2-peer-") as temp:
         path = Path(temp) / "peer.json"
         path.write_text(json.dumps(config))
-        with subprocess.Popen([binary, "run", option, path], stdout=subprocess.DEVNULL,
+        with subprocess.Popen([binary, "run", option, path], env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as proc:
             try:
                 for _ in range(150):
