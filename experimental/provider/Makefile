@@ -487,7 +487,9 @@ $(BUILD)/vless-reality-client: $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(WOLFSS
 
 .PHONY: lab-vless-variants-test
 lab-vless-variants-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-reality-client
-	$(PYTHON) -B vless_variants_test.py --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
+	$(MAKE) -C ../.. BUILD="$(abspath $(BUILD))" LEGACY_WOLFSSL="$(abspath $(WOLFSSL_SERVER_LIB))" \
+	    CFLAGS="$(filter-out -std=c11 -pedantic,$(CFLAGS))" "$(abspath $(BUILD))/vless-dialer-test"
+	$(PYTHON) -B vless_variants_test.py --dialer $(BUILD)/vless-dialer-test --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
 	    --xray "$(XRAY)" --sing "$(SING_BOX)"
 
 # External GPL test inputs are loaded inside the disposable guest only.

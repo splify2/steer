@@ -261,6 +261,7 @@ def encrypted(args, directory, reality, pbk):
     seed = base64.urlsafe_b64decode(keys["Seed"] + "==")
     assert len(seed) == 64
     tls = dict(ENV, STEER_LAB_CERT=str(directory/"leaf.pem"), STEER_LAB_KEY=str(directory/"leaf.key"))
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert((directory/"leaf.pem").read_text())).hexdigest()
     for mode in ("native", "xorpub", "random"):
         for transport, base, extra, secrets, public_keys, rtt in (
             ("TCP", ENV, {}, private.hex(), pub, "0rtt"),
@@ -291,6 +292,19 @@ def encrypted(args, directory, reality, pbk):
                     denied(args.xray, listener, encryption=enc.replace(pub,public(os.urandom(32))))
                     denied(args.xray, listener)
                 print("Xray encryption", transport, mode, rtt, "passed", flush=True)
+            with host(args.tls, extra_env=dict(env, STEER_LAB_VISION="1")) as listener:
+                security, auth = {"TCP": ("none", ""), "TLS": ("tls", pin), "REALITY": ("reality", pbk)}[transport]
+                with server() as dst, echo(socket.SOCK_DGRAM) as (port, traffic):
+                    subprocess.run([args.dialer, str(listener), str(dst), str(port), UUID, enc, security, auth],
+                                   check=True, timeout=14)
+                    assert len(traffic) == 4
+                print("Steer Vision + encryption", transport, mode, rtt, "passed", flush=True)
+                with client(args.xray, listener, encryption=enc, vision=True, **extra) as proxy:
+                    with server() as dst:
+                        tcp(proxy, dst, strict=False)
+                    inner_tls(proxy, directory)
+                    datagrams(proxy)
+                print("Xray Vision + encryption", transport, mode, rtt, "passed", flush=True)
             with host(args.tls, extra_env=dict(env, STEER_LAB_VENC_REQUIRE_CHACHA="1")) as listener:
                 with client(args.xray, listener, encryption=enc, no_aes=True, **extra) as proxy, server() as dst:
                     for _ in range(2):
@@ -331,7 +345,7 @@ def rotations(args, env, key):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("plain", "tls", "xray", "sing", "legacy"):
+    for name in ("plain", "tls", "xray", "sing", "legacy", "dialer"):
         parser.add_argument("--"+name, type=Path, required=True)
     args = parser.parse_args()
     for path, digest in [(args.xray, XRAY_SHA256), (args.sing, SING_SHA256)]:

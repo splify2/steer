@@ -45,7 +45,7 @@ struct lab_venc {
     uint8_t iv[16], united[96], ticket[16];
     uint8_t in[5+VL_CIPHER_MAX], out[5+VL_WRITE_MAX+16];
     size_t have, need, pos, end, pending, sent, body;
-    int resumed;
+    int resumed, read_direct;
 };
 static int random_fill(uint8_t *p, size_t n)
 {
@@ -323,11 +323,23 @@ static int read_step(struct lab_venc *v, uint32_t *interest)
         if (!v->need) return -1;
         v->need += 5; v->have = 5; v->phase = BODY; break;
     case BODY:
-        if (record(&v->rx,0,v->in+5,v->need-21,v->in)) return -1;
-        v->pos = 5; v->end = v->need-16;
+        /* After an authenticated Vision DIRECT the peer sends inner TLS
+         * records. The outer transport and random header mask stay active. */
+        if (v->read_direct) {
+            v->pos = 0; v->end = v->need;
+        } else {
+            if (record(&v->rx,0,v->in+5,v->need-21,v->in)) return -1;
+            v->pos = 5; v->end = v->need-16;
+        }
         v->phase = HEADER; v->need = 5; break;
     case REPLY: return -1;
     }
+    return 1;
+}
+int lab_venc_switch_read(struct lab_venc *v)
+{
+    if (v->phase != HEADER || v->have || v->pos != v->end || v->read_direct) return 0;
+    v->read_direct = 1;
     return 1;
 }
 int lab_venc_io(struct lab_venc *v, int writing, uint8_t *buf, uint32_t size, uint32_t *interest)

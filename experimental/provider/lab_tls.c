@@ -98,7 +98,7 @@ struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const
     const char *keys = getenv("STEER_LAB_VENC_KEYS"), *mode = getenv("STEER_LAB_VENC_MODE");
     const char *tickets = getenv("STEER_LAB_VENC_TICKETS");
     if (s && (keys || mode || tickets)) {
-        if (getenv("STEER_LAB_VISION") || (tickets && strcmp(tickets,"1")) ||
+        if ((tickets && strcmp(tickets,"1")) ||
             !(s->venc = lab_venc_configure(keys,mode,tickets != NULL))) {
             steer_lab_tls_server_free(s);
             return NULL;
@@ -176,8 +176,9 @@ status:
 /* Each TLS read yields at most a single record. The caller owns the tail of
  * the VLESS header read. A direct switch occurs only at the end of padding.
  * A mismatched first UUID is a protocol error for this mandatory flow. */
-static int unwrap(struct vision_flow *f, uint8_t *buf, uint32_t *size)
+static int unwrap(struct steer_lab_tls *tls, uint8_t *buf, uint32_t *size)
 {
+    struct vision_flow *f = tls->flow;
     size_t i = 0, used = 0;
     while (i < *size) {
         const uint8_t *data;
@@ -192,6 +193,7 @@ static int unwrap(struct vision_flow *f, uint8_t *buf, uint32_t *size)
     if (take > used) take = used;
     if (take) memcpy(f->prefix+f->prefix_n,buf,take);
     f->prefix_n += take;
+    if (f->frames.recv_direct && tls->venc && !lab_venc_switch_read(tls->venc)) return 0;
     *size = (uint32_t)used;
     return 1;
 }
@@ -199,7 +201,7 @@ int steer_lab_tls_vision(struct steer_lab_tls *tls, const uint8_t uuid[16], uint
 {
     if (tls->flow || !(tls->flow = calloc(1,sizeof *tls->flow))) return 0;
     vision_init(&tls->flow->frames,uuid);
-    return unwrap(tls->flow,buf,n);
+    return unwrap(tls,buf,n);
 }
 static unsigned be16(const uint8_t *b) { return b[0]*256u+b[1]; }
 
@@ -232,43 +234,52 @@ static int raw_io(struct steer_lab_tls *tls, int writing, uint8_t *buf, uint32_t
         *interest = writing ? EPOLLOUT : EPOLLIN | EPOLLRDHUP;
     return (int)n;
 }
+static int payload_io(struct steer_lab_tls *tls, int writing, uint8_t *buf, uint32_t size,
+                      uint32_t *interest)
+{
+    if (tls->venc) return lab_venc_io(tls->venc,writing,buf,size,interest);
+    return protected_io(tls,writing,buf,size,interest);
+}
 int steer_lab_tls_io(struct steer_lab_tls *tls, int writing, uint8_t *buf, uint32_t size,
                      uint32_t *interest)
 {
     struct vision_flow *f = tls->flow;
     *interest = 0;
-    if (tls->venc) return lab_venc_io(tls->venc,writing,buf,size,interest);
-    if (!f) return protected_io(tls,writing,buf,size,interest);
+    if (!f) return payload_io(tls,writing,buf,size,interest);
     if (!writing) {
         for (;;) {
-            if (f->frames.recv_direct) return raw_io(tls,0,buf,size,interest);
-            int rc = protected_io(tls,0,buf,size,interest);
+            if (f->frames.recv_direct) {
+                if (tls->venc) return lab_venc_io(tls->venc,0,buf,size,interest);
+                return raw_io(tls,0,buf,size,interest);
+            }
+            int rc = payload_io(tls,0,buf,size,interest);
             if (rc < 0) return rc;
             if (!rc) return f->frames.recv_done ? 0 : -1;
             uint32_t n = (uint32_t)rc;
-            if (!unwrap(f,buf,&n)) return -1;
+            if (!unwrap(tls,buf,&n)) return -1;
             if (n) return (int)n;
         }
     }
     if (!f->header_sent) {
-        int rc = protected_io(tls,1,buf,size,interest);
+        int rc = payload_io(tls,1,buf,size,interest);
         if (rc == (int)size) f->header_sent = 1;
         return rc;
     }
     if (f->direct) return raw_io(tls,1,buf,size,interest);
     if (!f->wire) {
-        if (f->frames.sent_end) return protected_io(tls,1,buf,size,interest);
+        if (f->frames.sent_end) return payload_io(tls,1,buf,size,interest);
         f->body = size < 14000 ? size : 14000;
         f->wire = (uint32_t)vision_wrap(&f->frames,buf,f->body,f->out,sizeof f->out);
         if (!f->wire) return -1;
-        if (f->prefix_n == 6 && f->prefix[0] == 22 && f->prefix[1] == 3 &&
+        /* The released encrypted client expects END and encrypted replies. */
+        if (!tls->venc && f->prefix_n == 6 && f->prefix[0] == 22 && f->prefix[1] == 3 &&
             f->prefix[5] == 1 && server_tls13(buf,f->body)) {
             f->out[16] = VISION_CMD_DIRECT;
             f->switch_after_write = 1;
         }
     }
     while (f->sent < f->wire) {
-        int rc = protected_io(tls,1,f->out+f->sent,f->wire-f->sent,interest);
+        int rc = payload_io(tls,1,f->out+f->sent,f->wire-f->sent,interest);
         if (rc <= 0) return -1;
         f->sent += (uint32_t)rc;
     }

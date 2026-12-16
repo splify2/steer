@@ -1672,6 +1672,15 @@ vless-inbound-xray-test vless-udp-guest-test vless-variants-test:
 	    SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
 	    WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" XRAY="$(XRAY)" SING_BOX="$(SING_BOX)"
 
+# Собираем штатный дайлер отдельно от стенда, со своими заголовками транспорта.
+D1_DIALER_SRC = experimental/provider/vless_dialer_test.c \
+    $(filter-out src/proto/vless/vlmain.c,$(VLESS_MOD_SRC)) $(TRANSPORT_SRC) \
+    $(addprefix src/proto/tls/,chello.c tls13.c certverify.c reality.c h2.c) \
+    src/proto/vless/sublink.c src/tunnel/tun.c src/tunnel/rtx.c src/tunnel/stack.c $(PLATFORM_SRC)
+$(BUILD)/vless-dialer-test: $(D1_DIALER_SRC) $(BUILD)/named-tls-crypto.o $(LEGACY_WOLFSSL) $(CORE_HDR) $(wildcard $(addsuffix /*.h,$(EXT_DIRS)))
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -o "$@" $(filter-out %.h,$^) \
+	    -Wl,--gc-sections -lpthread -lm
+
 # §9 D2. Исходники Hysteria нужны только для независимого тестового клиента.
 INBOUND_NGTCP2 ?= $(if $(NGTCP2_LIBRARY),$(NGTCP2_LIBRARY),$(BUILD)/ngtcp2-host/libngtcp2-cc.a)
 .PHONY: hy2-inbound-test

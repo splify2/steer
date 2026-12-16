@@ -10,5 +10,6 @@ struct lab_venc_config *lab_venc_configure(const char *keys, const char *mode, i
 void lab_venc_clear(struct lab_venc_config *);
 struct lab_venc *lab_venc_open(struct lab_venc_config *, struct steer_lab_tls *, lab_transport_io);
 void lab_venc_close(struct lab_venc *);
+int lab_venc_switch_read(struct lab_venc *);
 int lab_venc_io(struct lab_venc *, int, uint8_t *, uint32_t, uint32_t *);
 #endif
