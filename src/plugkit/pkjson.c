@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,15 +39,21 @@ static struct pkj *node(enum pkj_type t) {
 }
 
 static int push(struct pkj *j, struct pkj *v, char *k) {
-    struct pkj **nv = realloc(j->v, (j->n + 1) * sizeof(*nv));
-    if (!nv) return -1;
-    j->v = nv;
-    if (j->t == PKJ_OBJ) {
-        char **nk = realloc(j->k, (j->n + 1) * sizeof(*nk));
-        if (!nk) return -1;
-        j->k = nk;
-        j->k[j->n] = k;
+    /* Удваиваем ёмкость на степенях двойки. После разбора дерево
+     * неизменно, поэтому отдельное поле ёмкости в узле не нужно. */
+    if (!j->n || !(j->n & (j->n - 1))) {
+        if (j->n > SIZE_MAX / 2 / sizeof(*j->v)) return -1;
+        size_t cap = j->n ? j->n * 2 : 1;
+        struct pkj **nv = realloc(j->v, cap * sizeof(*nv));
+        if (!nv) return -1;
+        j->v = nv;
+        if (j->t == PKJ_OBJ) {
+            char **nk = realloc(j->k, cap * sizeof(*nk));
+            if (!nk) return -1;
+            j->k = nk;
+        }
     }
+    if (j->k) j->k[j->n] = k;
     j->v[j->n++] = v;
     return 0;
 }
@@ -192,6 +199,9 @@ static struct pkj *value(struct pr *r) {
         if (*r->p=='0' && r->e-r->p>1 && r->p[1]>='0' && r->p[1]<='9') return pfail(r,"начальный ноль");
         while (r->p < r->e && ((*r->p >= '0' && *r->p <= '9') || *r->p == '.' || *r->p == 'e' ||
                                *r->p == 'E' || *r->p == '+' || *r->p == '-')) {
+            /* strtod принимает «1.» и «1.e2», JSON требует цифру после точки. */
+            if (*r->p == '.' && (r->e - r->p < 2 || r->p[1] < '0' || r->p[1] > '9'))
+                return pfail(r, "после точки нужна цифра");
             if (*r->p == '.' || *r->p == 'e' || *r->p == 'E') frac = 1;
             r->p++;
         }
@@ -222,12 +232,29 @@ struct pkj *pkj_load(const char *path, char *err, size_t errn) {
     if (!f) { snprintf(err, errn, "%s: %s", path, strerror(errno)); return NULL; }
     size_t cap = 4096, n = 0;
     char *b = malloc(cap);
-    for (size_t rd; b && (rd = fread(b + n, 1, cap - n, f)) > 0;) {
+    int error = b ? 0 : ENOMEM;
+    while (!error) {
+        size_t rd = fread(b + n, 1, cap - n, f);
         n += rd;
-        if (n == cap) { char *nb = realloc(b, cap *= 2); if (!nb) { free(b); b = NULL; } else b = nb; }
+        if (ferror(f)) {
+            if (errno == EINTR) { clearerr(f); continue; }
+            error = errno ? errno : EIO;
+            break;
+        }
+        if (!rd) break;
+        if (n == cap) {
+            char *nb = cap <= SIZE_MAX / 2 ? realloc(b, cap * 2) : NULL;
+            if (!nb) { error = ENOMEM; break; }
+            b = nb;
+            cap *= 2;
+        }
     }
-    if (f != stdin) fclose(f);
-    if (!b) { snprintf(err, errn, "%s: нет памяти", path); return NULL; }
+    if (f != stdin && fclose(f) && !error) error = errno;
+    if (error) {
+        free(b);
+        snprintf(err, errn, "%s: %s", path, error == ENOMEM ? "нет памяти" : strerror(error));
+        return NULL;
+    }
     struct pkj *j = pkj_parse(b, n, err, errn);
     if (!j && err && errn) {
         char m[256];

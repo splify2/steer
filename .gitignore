@@ -42,6 +42,7 @@ build/msgsplitmatch
 build/warmmatch
 build/upmatch
 build/tgwsfailmatch
+build/tgpickmatch
 build/bench
 build/dnsmatch
 build/dnsd-recovery

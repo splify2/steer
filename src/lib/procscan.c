@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <dirent.h>
 #include <ctype.h>
 
@@ -68,6 +69,7 @@ static int scan(const char *needle, int digit_end, const char *state_dir, const 
                     cap = nc;
                 }
                 ssize_t r = read(fd, buf + n, cap - (size_t)n - 1);
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) { if (r < 0) n = -1; break; }
                 n += r;
             }

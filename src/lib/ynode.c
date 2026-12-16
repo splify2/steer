@@ -132,19 +132,7 @@ int ynode_errc(struct err *e, const struct ydoc *d, const struct ynode *n, const
     yfail(e, name, line, col, "%s", msg);
     snprintf(e->code, sizeof(e->code), "%s", code);
     snprintf(e->args, sizeof(e->args), "%s", args);
-    if (code[0]) {
-        char at[400];
-        if (line) snprintf(at, sizeof(at), "%s:%u:%u", name, line, col);
-        else snprintf(at, sizeof(at), "%s", name);
-        err_args_add(e->args, sizeof(e->args), "at", at);
-        if (line) {
-            char nb[16];
-            snprintf(nb, sizeof(nb), "%u", line);
-            err_args_add(e->args, sizeof(e->args), "line", nb);
-            snprintf(nb, sizeof(nb), "%u", col);
-            err_args_add(e->args, sizeof(e->args), "col", nb);
-        }
-    }
+    if (code[0]) yat(e, name, line, col);
     return -1;
 }
 
@@ -185,8 +173,10 @@ static int ylib_fail(struct err *e, const char *name, const yaml_parser_t *p,
          * её начало (context_mark), а где заметили — в тексте и в problem_line. Табуляция — не
          * этот случай: она сама и есть место. */
         unsigned noticed = line;
-        int tabat = p->error == YAML_SCANNER_ERROR && p->problem_mark.index < len &&
-                    buf[p->problem_mark.index] == '\t';
+        /* Индекс отметки считает символы. Указатель сканера уже стоит на
+         * ошибочном символе в раскодированном буфере, в том числе для UTF-16. */
+        int tabat = p->error == YAML_SCANNER_ERROR && p->buffer.pointer < p->buffer.last &&
+                    *p->buffer.pointer == '\t';
         if (p->context && !tabat) {
             line = (unsigned)p->context_mark.line + 1;
             col = (unsigned)p->context_mark.column + 1;
@@ -199,13 +189,11 @@ static int ylib_fail(struct err *e, const char *name, const yaml_parser_t *p,
             snprintf(msg, sizeof(msg), "ошибка YAML: %s", p->problem ? p->problem : "?");
         /* Самая частая ошибка руками — табуляция в отступе, и текст библиотеки («found character
          * that cannot start any token») её не называет. */
-        if (p->error == YAML_SCANNER_ERROR && p->problem_mark.index < len &&
-            buf[p->problem_mark.index] == '\t') {
+        if (tabat) {
             size_t m = strlen(msg);
             snprintf(msg + m, sizeof(msg) - m, "; табуляция: отступ в YAML — только пробелы");
         }
-        int tab = strstr(msg, "табуляция") != NULL;
-        yfailc(tab ? "yaml.tab" : "yaml.syntax", e, name, line, col, "%s", msg);
+        yfailc(tabat ? "yaml.tab" : "yaml.syntax", e, name, line, col, "%s", msg);
         err_args_add(e->args, sizeof(e->args), "problem", p->problem ? p->problem : "?");
         if (p->context) {
             char nb[16];

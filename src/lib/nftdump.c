@@ -77,10 +77,7 @@ static int nfd_talk(int fd, uint16_t msg, int dump, uint8_t family,
     if (b.overflow) return EMSGSIZE;
     nh->nlmsg_len = (uint32_t)(b.p - b.base);
 
-    struct sockaddr_nl to;
-    memset(&to, 0, sizeof(to));
-    to.nl_family = AF_NETLINK;
-    if (sendto(fd, req, nh->nlmsg_len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) return errno;
+    if (nl_send_kernel(fd, req, nh->nlmsg_len) < 0) return errno;
 
     /* Буфер на вызов, а не статический: вызовы не вкладываются, но на куче он не держит 64 КБ
      * памяти процесса между опросами. */
@@ -89,16 +86,16 @@ static int nfd_talk(int fd, uint16_t msg, int dump, uint8_t family,
     if (!rbuf) return ENOMEM;
     int rc = EIO, intr = 0;
     for (int done = 0; !done; ) {
-        ssize_t n = recv(fd, rbuf, cap, 0);
-        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        ssize_t n = nl_recv_packet(fd, rbuf, cap);
+        if (n < 0) { rc = errno; break; }
         if (n == 0) break;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != nh->nlmsg_seq) continue;
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) intr = 1;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 const struct nlmsgerr *e = NLMSG_DATA(h);
-                rc = e->error ? -e->error : 0;
+                rc = h->nlmsg_len < NLMSG_LENGTH(sizeof(*e)) ? EPROTO : -e->error;
                 done = 1;
                 break;
             }

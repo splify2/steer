@@ -160,7 +160,7 @@ static int parse_call(int argc, char **argv, struct call *c) {
 
 static int write_all(int fd, const char *p, size_t n) {
     while (n) {
-        ssize_t w = write(fd, p, n);
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         p += w;
@@ -210,21 +210,34 @@ static int do_subscribe(void) {
     if (s < 0) return -1;
     if (write_all(s, "subscribe\n", 10) != 0) { close(s); return -1; }
     char buf[16384];
-    ssize_t m;
-    int first = 1, ok = 0;
-    while ((m = read(s, buf, sizeof(buf))) > 0 || (m < 0 && errno == EINTR)) {
-        if (m <= 0) continue;
-        if (first) {
-            /* Код выхода — по первой строке, ответу на сам subscribe. */
-            ok = memmem(buf, (size_t)m, "\"code\":0", 8) != NULL &&
-                 memmem(buf, (size_t)m, "\"error\":", 8) == NULL;
-            first = 0;
+    size_t used = 0;
+    int first = 1, rc = 2;
+    for (;;) {
+        ssize_t m = read(s, buf + used, sizeof(buf) - used);
+        if (m < 0 && errno == EINTR) continue;
+        if (m <= 0) break;
+        if (fwrite(buf + used, 1, (size_t)m, stdout) != (size_t)m || fflush(stdout)) {
+            rc = 1;
+            break;
         }
-        fwrite(buf, 1, (size_t)m, stdout);
-        fflush(stdout);
+        if (!first) continue;
+        /* Ответ и первое событие могут прийти вместе, сам ответ — по частям.
+         * Запоминаем только первую строку, выводим поток без задержки. */
+        char *nl = memchr(buf + used, '\n', (size_t)m);
+        used += (size_t)m;
+        rc = 1;    /* Пока нет конца строки, ответ оборван. Код 2 — только без ответа. */
+        if (!nl && used < sizeof(buf)) continue;
+        if (nl) {
+            *nl = 0;
+            struct ctlcall_resp r;
+            if (ctlcall_parse(buf, &r) == 0 && r.has_code && !r.code && !r.error.p) rc = 0;
+            ctlcall_resp_free(&r);
+        }
+        first = 0;
+        used = 0;
     }
     close(s);
-    return first ? 2 : ok ? 0 : 1;
+    return rc;
 }
 
 int main(int argc, char **argv) {

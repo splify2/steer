@@ -1,9 +1,25 @@
 /* Регрессия многократного чтения снимка platform.env в одном процессе. */
+#define _GNU_SOURCE
 #include "platform.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Часть снимка прочиталась, затем EAGAIN вместо EOF. */
+static int partial;
+FILE *__real_fopen(const char *, const char *);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+    if (!partial) return __real_fopen(path, mode);
+    int fds[2];
+    assert(pipe2(fds, O_NONBLOCK) == 0);
+    static const char data[] = "STEER_RULE_PREF=1";
+    assert(write(fds[1], data, sizeof(data)-1) == sizeof(data)-1);
+    partial = fds[1];
+    return fdopen(fds[0], "r");
+}
 
 static void expect(const char *name, const char *value) {
     const char *s = plat_setting(name);
@@ -16,6 +32,13 @@ int main(int argc, char **argv) {
                            "STEER_MARK_RESTORE", "PLAT_EMPTY", "PLAT_DUP", "PLAT_LAST"};
     const char *values[] = {"0x000000ff", "100", "1", "1", "", "first", "tail"};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) assert(!unsetenv(names[i]));
+    if (!strcmp(argv[2], "partial")) {
+        partial = -1;
+        const char *value = plat_setting("STEER_RULE_PREF");
+        assert(partial >= 0);
+        close(partial);
+        return value != NULL;
+    }
     const char *saved = plat_setting(argv[2][0] == 'r' ? "PLAT_LAST" : "STEER_MARK_FIELD");
     assert(saved);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {

@@ -321,7 +321,11 @@ static int nftlk_txn(uint8_t *const msgs[], const size_t lens[], int n,
     iov[k++] = (struct iovec){ ebuf, elen };
     struct msghdr msg = { .msg_name = &dst, .msg_namelen = sizeof(dst),
                           .msg_iov = iov, .msg_iovlen = (size_t)k };
-    if (sendmsg(g_nlk_fd, &msg, 0) < 0) {
+    ssize_t sent;
+    do {
+        sent = sendmsg(g_nlk_fd, &msg, 0);
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0) {
         if (dbg()) fprintf(stderr, "nftlk: sendmsg fail errno=%d\n", errno);
         return -1;
     }
@@ -335,15 +339,16 @@ static int nftlk_txn(uint8_t *const msgs[], const size_t lens[], int n,
     int got = 0, seen[4] = {0};
     _Alignas(8) uint8_t rbuf[1024];
     while (got < n) {
-        ssize_t r = recv(g_nlk_fd, rbuf, sizeof(rbuf), 0);
+        ssize_t r = nl_recv_packet(g_nlk_fd, rbuf, sizeof(rbuf));
         if (r < (ssize_t)NLMSG_HDRLEN) {
             if (dbg()) fprintf(stderr, "nftlk: ack recv short/timeout r=%zd errno=%d\n", r, errno);
             return -1; /* timeout / truncated */
         }
-        size_t left = (size_t)r;
-        for (struct nlmsghdr *rh = (struct nlmsghdr *)rbuf; NLMSG_OK(rh, left);
+        ssize_t left = r;
+        for (struct nlmsghdr *rh = (struct nlmsghdr *)rbuf; left > 0 && NLMSG_OK(rh, (size_t)left);
              rh = NLMSG_NEXT(rh, left)) {
             if (rh->nlmsg_type != NLMSG_ERROR) continue; /* multipart / unrelated */
+            if (rh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) return -1;
             struct nlmsgerr *e = NLMSG_DATA(rh);
             if (rh->nlmsg_seq == first_seq - 1 && e->error != 0) {
                 if (dbg()) fprintf(stderr, "nftlk: batch refused error=%d\n", e->error);
@@ -720,21 +725,21 @@ static int nftlk_get_elem(const char *table, const char *set, const uint8_t *key
     nfg->nfgen_family = nftlk_family(fam_str);
     nfg->version = NFNETLINK_V0;
     nfg->res_id = 0;
-    struct sockaddr_nl dst = { .nl_family = AF_NETLINK };
-    if (sendto(g_nlk_fd, buf, nh->nlmsg_len, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0)
+    if (nl_send_kernel(g_nlk_fd, buf, nh->nlmsg_len) < 0)
         return -ETIMEDOUT;
     /* Ответ — сообщение NEWSETELEM с найденным элементом и за ним подтверждение (NLM_F_ACK); на
      * отказ — одно подтверждение с кодом. Чужие номера — хвосты прежних запросов, мимо. */
     int found = 0;
     _Alignas(8) uint8_t rbuf[2048];
     for (;;) {
-        ssize_t r = recv(g_nlk_fd, rbuf, sizeof(rbuf), 0);
+        ssize_t r = nl_recv_packet(g_nlk_fd, rbuf, sizeof(rbuf));
         if (r < (ssize_t)NLMSG_HDRLEN) return found ? 0 : -ETIMEDOUT;
-        size_t left = (size_t)r;
-        for (struct nlmsghdr *rh = (struct nlmsghdr *)rbuf; NLMSG_OK(rh, left);
+        ssize_t left = r;
+        for (struct nlmsghdr *rh = (struct nlmsghdr *)rbuf; left > 0 && NLMSG_OK(rh, (size_t)left);
              rh = NLMSG_NEXT(rh, left)) {
             if (rh->nlmsg_seq != seq) continue;
             if (rh->nlmsg_type == NLMSG_ERROR) {
+                if (rh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) return -EPROTO;
                 int err = ((struct nlmsgerr *)NLMSG_DATA(rh))->error;
                 if (err) return err;
                 return found ? 0 : -ENOENT;
