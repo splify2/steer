@@ -508,6 +508,10 @@ static void lossy(void) {
     assert(!get(&k) && k.tcp_flags == TCP_ACK && k.ack == client.seq);
 }
 
+#ifdef STEER_MOBILE_LWIP
+void mobile_lwip_peer(int, int, const uint8_t *, size_t);
+#endif
+
 int main(void) {
     char path[] = "/tmp/hosttcp.XXXXXX";
     FILE *f = fdopen(mkstemp(path), "w");
@@ -526,6 +530,19 @@ int main(void) {
         close(sv[1]);
         dev = sv[0];
         struct flow_key k;
+#ifdef STEER_MOBILE_LWIP
+        if (inloop < 2) {
+            pid_t peer = fork();
+            assert(peer >= 0);
+            if (!peer) {
+                alarm(25);
+                mobile_lwip_peer(dev, inloop, expected, TOTAL);
+                _exit(0);
+            }
+            int rc;
+            assert(waitpid(peer, &rc, 0) == peer && WIFEXITED(rc) && !WEXITSTATUS(rc));
+        } else
+#endif
         if (inloop == 2) {
             /* Клиент первым закрыл запись. FIN к узлу обязан дождаться SEND_AGAIN. */
             start(CLIENT + 4, 0);
@@ -561,6 +578,9 @@ int main(void) {
         int status;
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
         close(dev);
+#ifdef STEER_MOBILE_LWIP
+        if (inloop < 2) continue;
+#endif
         if (inloop == 2) puts("hosttcpmatch: DC_INLOOP, FIN клиента до ответа узла, 0 КиБ — ok");
         else printf("hosttcpmatch: %s, 2 × 1 МиБ в обе стороны, потери, SACK, быстрый повтор, FIN/RST, UDP/ICMP, фильтр, смена узла, 0 КиБ — ok\n",
                inloop ? "IPv6, DC_INLOOP" : "IPv4, установщик");

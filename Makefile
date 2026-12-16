@@ -1758,3 +1758,14 @@ mobile-packet-flow-test:
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic experimental/mobile/packet_flow.c \
 	    experimental/mobile/packet_flow_test.c -o "$(BUILD)/steer-packet-flow-test"
 	"$(BUILD)/steer-packet-flow-test"
+
+# Optional independent peer. No link to lwIP from any shipped binary.
+.PHONY: mobile-lwip-test
+LWIP_CFLAGS ?= -I/usr/include/lwip
+LWIP_LIBS ?= -llwip
+mobile-lwip-test:
+	mkdir -p "$(BUILD)"
+	$(CC) $(CFLAGS) $(LWIP_CFLAGS) -Werror -DSTEER_HOSTTCP_TEST -DSTEER_MOBILE_LWIP \
+	    tests/hosttcpmatch.c tests/mobile-lwip.c src/tunnel/stack.c src/tunnel/fakeip.c \
+	    src/tunnel/tun.c src/tunnel/rtx.c -pthread $(LWIP_LIBS) -o "$(BUILD)/steer-mobile-lwip-test"
+	"$(BUILD)/steer-mobile-lwip-test"
