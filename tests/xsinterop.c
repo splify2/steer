@@ -29,8 +29,31 @@ static struct xs_fd_control *ctl;
 static const char *destination;
 static int progress;
 static struct xs_fd_stats measured;
+static int agreed(const char *feature) {
+    const char *off=getenv("XS_TEST_WITHOUT");
+    return !off || strcmp(off,feature)!=0;
+}
+int __real_xs_datagram_seal(struct xs_datagrams *,uint8_t *,size_t);
+int __wrap_xs_datagram_seal(struct xs_datagrams *d,uint8_t *p,size_t n) {
+    const char *mtu=getenv("XS_TEST_MTU");
+    if (mtu && d->service==1 && atoi(mtu)>1200) {
+        if (!agreed("DATAGRAM") || d->wide || !n || n>1100 ||
+            (p[16]>>4!=4 && (!agreed("classes") || p[16]!=8))) {
+            fprintf(stderr,"несогласованный DATAGRAM, длина %zu, тип %02x\n",n,n?p[16]:0);
+            abort();
+        }
+    }
+    return __real_xs_datagram_seal(d,p,n);
+}
 static void capture_stats(void *arg,const struct xs_fd_stats *s) {
     (void)arg;
+    const char *mtu=getenv("XS_TEST_MTU");
+    if (mtu && s->up && s->quic && (s->datagram!=agreed("DATAGRAM") ||
+        s->classes!=agreed("classes") || s->mtu!=atoi(mtu))) {
+        fprintf(stderr,"QUIC, MTU %d (ожидался %s), DATAGRAM %d, классы %d\n",
+                s->mtu,mtu,s->datagram,s->classes);
+        abort();
+    }
     measured=*s;
 }
 static _Atomic int saved;

@@ -90,9 +90,9 @@ static void queues(struct xq_table *t) {
         CHECK(xq_push(t,XQ_NORMAL,i,p,1,110,&wake)==((int[]){1,0,3})[i%3]);
         CHECK(xq_push(t,XQ_BULK,3,p,1,110,&wake)==1);
     }
-    CHECK(xq_fast(t,2,p,1,40100,0,&ack)==1);
+    CHECK(xq_fast(t,2,p,1,40100,0,&ack,NULL)==1);
     CHECK(xq_push(t,XQ_FAST,0,p,1,41000,&wake)==2);
-    CHECK(xq_fast(t,2,p,1,81001,0,&ack)<0);
+    CHECK(xq_fast(t,2,p,1,81001,0,&ack,NULL)<0);
     xq_report(t,report,82);
     CHECK(!memcmp(report+36,(uint8_t[]){0,0,0,0,0,0,156,65},8));
     CHECK(xq_push(t,XQ_NORMAL,0,p,1,2041000,&wake)==2);
@@ -108,20 +108,20 @@ static void direct(void) {
     CHECK(!xq_push(t,XQ_FAST,0,big,sizeof big,0,&wake));
     CHECK(!xq_push(t,XQ_FAST,0,ack,sizeof ack,1,&wake));
     CHECK(!xq_push(t,XQ_FAST,0,game,sizeof game,2,&wake));
-    CHECK(xq_direct(t,0) && xq_fast(t,0,out,sizeof out,3,3,&isa)==1100 && !isa);
-    CHECK(xq_fast(t,0,out,sizeof out,4,3,&isa)==52 && isa);
+    CHECK(xq_direct(t,0) && xq_fast(t,0,out,sizeof out,3,3,&isa,NULL)==1100 && !isa);
+    CHECK(xq_fast(t,0,out,sizeof out,4,3,&isa,NULL)==52 && isa);
     CHECK(!xq_push(t,XQ_FAST,0,ack,sizeof ack,5,&wake));
-    CHECK(!xq_fast(t,0,out,sizeof out,5,4,&isa) && !xq_direct(t,0));
+    CHECK(!xq_fast(t,0,out,sizeof out,5,4,&isa,NULL) && !xq_direct(t,0));
     CHECK(xq_next(t,0,out,sizeof out,&k,6,-1,NULL)==1101 && k==XQ_FAST);
     CHECK(xq_next(t,0,out,sizeof out,&k,7,-1,NULL)==52 && k==XQ_ACK);
     CHECK(!xq_push(t,XQ_FAST,0,ack,sizeof ack,50004,&wake));
     CHECK(!xq_direct(t,0));
     CHECK(!xq_push(t,XQ_FAST,0,ack,sizeof ack,50005,&wake));
-    CHECK(xq_fast(t,0,out,sizeof out,50005,0,&isa)==52 && isa);
+    CHECK(xq_fast(t,0,out,sizeof out,50005,0,&isa,NULL)==52 && isa);
     CHECK(xq_next(t,0,out,sizeof out,&k,90005,-1,NULL)<0); /* первый ACK старше 40 мс */
     ack[33]=0x12;
     CHECK(!xq_push(t,XQ_FAST,0,ack,sizeof ack,100000,&wake));
-    CHECK(xq_fast(t,0,out,sizeof out,100001,4,&isa)==52 && !isa);
+    CHECK(xq_fast(t,0,out,sizeof out,100001,4,&isa,NULL)==52 && !isa);
     CHECK(!xq_push(t,XQ_FAST,0,game,sizeof game,110000,&wake));
     xq_resume(t,0,1);
     CHECK(!xq_direct(t,0) && xq_pop(t,0,out,sizeof out,&k,260000)==1100);
@@ -302,7 +302,233 @@ static void rates(void) {
     xs_record(&c,102,4000);
     CHECK(xs_rate(&c,102)==12345 && c.cached_kbps==17500);
 }
+struct rows {
+    uint8_t b[18][1218];
+    size_t n[18];
+    unsigned count, next;
+};
+static int capture_row(void *arg,const uint8_t *p,size_t n) {
+    struct rows *r=arg;
+    CHECK(r->count<18 && n<=1218);
+    memcpy(r->b[r->count],p,n);
+    r->n[r->count++]=n;
+    return 1;
+}
+static int refuse_row(void *arg,const uint8_t *p,size_t n) {
+    (void)arg; (void)p; (void)n;
+    return 0;
+}
+static void check_row(void *arg,const uint8_t *p,size_t n) {
+    struct rows *r=arg;
+    CHECK(r->next<r->count && r->n[r->next]==n+9 && !memcmp(p,r->b[r->next]+9,n));
+    r->next++;
+}
+static void bulk_codec(void) {
+    struct xq_table *t=xq_create();
+    CHECK(t);
+    struct xq_fec f={0};
+    uint8_t ip[1209]={0x45,0,0,20};
+    struct rows r={0};
+    for (unsigned i=0;i<8;i++) {
+        ip[4]=i;
+        CHECK(xq_bulk_send(&f.bulk,ip,20,i ? 0 : 20,capture_row,&r));
+    }
+    const uint8_t expected[4][29]={
+        {11,0,0,0,1,0,8,0,20,0x45,0,0,20},
+        {11,0,0,0,1,8,8},
+        {11,0,0,0,1,9,8,0,0xa0,0x12,0,0,0xa0,0x28},
+        {11,0,0,0,1,10,8,0,0x69,0x90,0,0,0x69,0x9d}
+    };
+    CHECK(r.count==11 && !f.bulk.index);
+    for (unsigned i=0;i<4;i++) {
+        unsigned idx=expected[i][5];
+        CHECK(r.n[idx]==29 && !memcmp(r.b[idx],expected[i],29));
+    }
+    CHECK(!xq_bulk_send(&f.bulk,ip,20,3,refuse_row,NULL));
+    CHECK(!f.bulk.index && xq_bulk_send(&f.bulk,ip,20,3,capture_row,&r));
+    CHECK(r.b[11][4]==3 && !r.b[11][5] && r.b[11][6]==15);
+    xq_reset(t,&f);
+    unsigned total=0;
+    for (unsigned k=8;k<=15;k+=7) {
+        r.count=0;
+        for (unsigned i=0;i<k;i++) {
+            size_t n=1200-i*51,off=i%2 ? 0 : 9;
+            memset(ip,i,sizeof ip);
+            if (off) { ip[0]=7; ip[8]=i+1; }
+            ip[off]=0x45;
+            ip[off+2]=n>>8;
+            ip[off+3]=n;
+            CHECK(xq_bulk_send(&f.bulk,ip,n+off,k==8 ? 20 : 19,capture_row,&r));
+        }
+        CHECK(r.count==k+3 && r.n[0]==1218 && r.b[0][6]==k);
+        for (unsigned lost=0;lost<(1u<<r.count);lost++) {
+            if (__builtin_popcount(lost)>3) continue;
+            r.next=0;
+            for (unsigned i=0;i<r.count;i++) if (!(lost&(1u<<i)))
+                CHECK(!xq_bulk_receive(t,&f,r.b[i],r.n[i],100,check_row,&r));
+            CHECK(r.next==k);
+            total+=__builtin_popcount(lost&((1u<<k)-1));
+            xq_reset(t,&f);
+        }
+    }
+    uint8_t report[44];
+    xq_report(t,report,100);
+    CHECK(report[18]*256u+report[19]==total && !report[27] && report[34]*256u+report[35]==total);
+    r.next=0;
+    CHECK(!xq_bulk_receive(t,&f,r.b[0],r.n[0],100,check_row,&r));
+    CHECK(!xq_bulk_receive(t,&f,r.b[2],r.n[2],100,check_row,&r));
+    CHECK(xq_bulk_wait(&f,100,200)==35 && r.next==1);
+    r.next=2;
+    xq_bulk_tick(t,&f,135,check_row,&r);
+    CHECK(r.next==3);
+    r.b[0][4]=3;
+    CHECK(!xq_bulk_receive(t,&f,r.b[0],r.n[0],150,check_row,&r));
+    CHECK(xq_bulk_wait(&f,150,200)==50 && r.next==3);
+    r.next=0;
+    xq_bulk_tick(t,&f,200,check_row,&r);
+    CHECK(r.next==1 && xq_bulk_wait(&f,200,200)==200);
+    xq_reset(t,&f);
+    r.b[0][4]=1;
+    r.next=0;
+    for (unsigned i=1;i<r.count;i++)
+        CHECK(!xq_bulk_receive(t,&f,r.b[i],r.n[i],300,check_row,&r));
+    CHECK(!xq_bulk_receive(t,&f,r.b[0],r.n[0],301,check_row,&r) && r.next==15);
+    CHECK(xq_bulk_receive(t,&f,r.b[0],r.n[0],302,check_row,&r)<0);
+    xq_reset(t,&f);
+    xq_report(t,report,310);
+    CHECK(report[18]*256u+report[19]==total+1 && report[34]*256u+report[35]==total);
+    for (unsigned i=0;i<4;i++) {
+        unsigned j=((unsigned[]){5,6,7,9})[i];
+        r.b[1][j]^=0xff;
+        CHECK(xq_bulk_receive(t,&f,r.b[1],r.n[1],303,check_row,&r)<0);
+        r.b[1][j]^=0xff;
+    }
+    xq_destroy(t);
+}
+
+static void adaptive(void) {
+    struct xq_table *t=xq_create();
+    struct xq_decision d={.flow=1};
+    uint8_t ip[1200]={0x45,[9]=6},out[1200];
+    int wake,k;
+    xq_lane(t,0,XQ_XLD1);
+    for (int kind=0;kind<=2;kind+=2) {
+        d.kind=kind;
+        for (int i=0;i<3;i++) {
+            ip[4]=i;
+            xq_update(t,0,0,i==1,0,1250);
+            CHECK(!xq_admit(t,d,0,ip,sizeof ip,0,0,NULL,&wake));
+        }
+        CHECK(xq_used(t,0,kind)==1200);
+        for (int i=0;i<3;i++) {
+            CHECK(xq_pop(t,0,out,sizeof out,&k,200000)==1200 && k==kind && out[4]==i);
+        }
+        CHECK(!xq_used(t,0,kind));
+    }
+    xq_lane(t,0,XQ_LEGACY);
+    CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,0,&wake) && xq_used(t,0,XQ_NORMAL)==1200);
+    xq_lane(t,0,XQ_XLD1);
+    CHECK(!xq_push(t,XQ_FAST,1,ip,sizeof ip,0,&wake) && xq_direct(t,0));
+    xq_resume(t,0,XQ_LEGACY);
+    CHECK(!xq_direct(t,0) && xq_pop(t,0,out,sizeof out,&k,0)==1200 && k==XQ_FAST);
+    xq_lane(t,0,XQ_XLD1);
+    CHECK(!xq_push(t,XQ_FAST,1,ip,sizeof ip,0,&wake) && xq_direct(t,0));
+    xq_update(t,0,0,1,0,1231);
+    CHECK(!xq_direct(t,0) && xq_pop(t,0,out,sizeof out,&k,0)==1200 && k==XQ_FAST);
+    xq_update(t,0,0,1,0,1250);
+    for (int i=0;i<515;i++) CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,100,&wake));
+    uint64_t deadline=0;
+    d.kind=XQ_NORMAL;
+    CHECK(xq_admit(t,d,0,ip,sizeof ip,100,100,&deadline,&wake)==-2 && deadline==40100);
+    CHECK(xq_admit(t,d,0,ip,sizeof ip,100,40100,&deadline,&wake)==-1);
+    CHECK(xq_pop(t,0,out,sizeof out,&k,40100)==1200);
+    CHECK(!xq_admit(t,d,0,ip,sizeof ip,100,40100,&deadline,&wake));
+    xq_lane(t,0,XQ_XLD1);
+    ip[9]=17;
+    CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,0,&wake));
+    CHECK(xq_pop(t,0,out,sizeof out,&k,100001)<0);
+    CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,0,&wake));
+    CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,0,&wake));
+    CHECK(xq_next(t,0,out,sizeof out,&k,100000,-1,NULL)==1200);
+    CHECK(xq_next(t,0,out,sizeof out,&k,100001,k,NULL)==1200);
+    ip[9]=6;
+    for (int i=0;i<12;i++) CHECK(!xq_push(t,XQ_NORMAL,1,ip,sizeof ip,0,&wake));
+    d.kind=XQ_BULK;
+    d.transition=1;
+    CHECK(!xq_admit(t,d,0,ip,sizeof ip,0,0,NULL,&wake));
+    for (int i=0;i<13;i++)
+        CHECK(xq_pop(t,0,out,sizeof out,&k,1)==1200 && k==(i==12 ? XQ_BULK : XQ_NORMAL));
+    uint8_t ack[85]={5,0,40,0x45,[3+9]=6,[3+32]=0x50,[3+33]=0x10,[44]=40};
+    memcpy(ack+45,ack+3,40);
+    CHECK(xq_ack_batch(ack,sizeof ack));
+    ack[45+33]=0x12;
+    CHECK(!xq_ack_batch(ack,sizeof ack));
+    CHECK(!xq_push(t,XQ_FAST,1,ack+3,40,1,&wake));
+    CHECK(!xq_direct(t,0) && xq_next(t,0,out,sizeof out,&k,1,-1,NULL)==40 && k==XQ_ACK);
+    /* Как Manual bulk. После ручной замены чистый ACK уже не Fast. */
+    static struct xs_conf conf;
+    conf.traffic_n=1;
+    conf.traffic[0]=(struct xs_traffic){6,XQ_BULK,443};
+    ack[3+22]=1; ack[3+23]=187;
+    d=xq_decide(t,&conf,ack+3,40,1,0);
+    CHECK(d.kind==XQ_BULK && !d.seq && xq_pure_ack(ack+3,40));
+    xq_update(t,0,0,1,0,1250);
+    CHECK(!xq_admit(t,d,0,ack+3,40,1,1,NULL,&wake));
+    CHECK(xq_used(t,0,XQ_BULK)==40 && xq_next(t,0,out,sizeof out,&k,1,-1,NULL)==40 && k==XQ_BULK);
+    xq_destroy(t);
+}
+
+static void signals(void) {
+    struct xs_delivery m={0};
+    const uint64_t ms=1000000,base=40000000;
+    xs_feedback(&m,1,0,100,30,0,base);
+    xs_feedback(&m,1,ms/10,5,1,100,base);
+    xs_feedback(&m,1,ms/5,5,1,100,base);
+    xs_feedback(&m,1,1000*ms,100,0,100,base);
+    CHECK(!m.bulk_until && m.sample.permille>=3);
+    for (unsigned i=1;i<=3;i++) {
+        uint64_t now=(1000+100*i)*ms;
+        xs_feedback(&m,1,now,99,1,100,base);
+        CHECK(m.bulk_until==(i==3 ? now+3000*ms : 0));
+    }
+    for (unsigned early=0;early<2;early++) {
+        m=(struct xs_delivery){0};
+        for (unsigned i=0;i<17;i++) xs_rtt_sample(&m,i*ms,base+i*100);
+        CHECK(m.base==base+800);
+        if (early) xs_rtt_sample(&m,18*ms,base/2);
+        for (unsigned i=0;i<2;i++) xs_feedback(&m,1,(20+i)*ms,48,2,100,base);
+        CHECK(!!m.bulk_until==early);
+    }
+    /* Два события перестановки ровно на границе секунды. highLoss
+     * у Go видит уже обнулённую выборку, protect использует старую. */
+    m=(struct xs_delivery){.base=base};
+    xs_rtt_sample(&m,ms,base/2);
+    xs_feedback(&m,1,ms,30,2,100,base);
+    xs_feedback(&m,1,1001*ms,30,2,100,base);
+    CHECK(!m.bulk_until && m.sample.permille==62 && !m.sample.events);
+    for (int wide=0;wide<2;wide++) {
+        m=(struct xs_delivery){0};
+        xs_feedback(&m,wide,ms,10,1,0,base);
+        xs_feedback(&m,wide,2*ms,10,1,0,base);
+        xs_feedback(&m,wide,1001*ms,977,1,0,base);
+        CHECK(m.bulk_until==(wide ? 4001*ms : 0) && m.sample.permille==3);
+        xs_feedback(&m,wide,4001*ms,500,0,0,base);
+        CHECK(m.bulk_until==(wide ? 4001*ms : 0));
+    }
+    m=(struct xs_delivery){0};
+    xs_delivered(&m,ms,0,base);
+    xs_delivered(&m,ms+base,1250000,base);
+    CHECK(m.bdp==1250000);
+    xs_delivered(&m,ms+base*2,250000,base);
+    CHECK(m.bdp==1000000);
+    xs_delivered(&m,2000*ms,1,base);
+    CHECK(!m.bdp);
+}
+
 int main(void) {
+    bulk_codec();
+    adaptive();
+    signals();
     boundaries();
     rates();
     direct();
@@ -327,7 +553,7 @@ int main(void) {
     CHECK(!xq_report(t,report,150) && report[19]==1 && !report[27] && report[35]==1);
     CHECK(!xq_decode(t,&f,tx.data[2],38,160,save,&rx));
     CHECK(!xq_decode(t,&f,tx.data[0],37,170,save,&rx));
-    CHECK(!xq_decode(t,&f,tx.data[1],38,180,save,&rx) && rx.count==4);
+    CHECK(xq_decode(t,&f,tx.data[1],38,180,save,&rx)<0 && rx.count==4);
     CHECK(xq_decode(t,&f,tx.data[1],38,181,save,&rx)<0);
     xq_reset(t,&f);
     rx.count=0;

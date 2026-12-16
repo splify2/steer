@@ -530,5 +530,96 @@
         "flow": "normal"
       }
     ]
+  },
+  {
+    "name": "Normal, пачка 512 полных пакетов",
+    "steps": [],
+    "queue": {
+      "class": "normal",
+      "bdp": 0,
+      "limit": 619008,
+      "size": 1200,
+      "ordered": false,
+      "accepted": 515,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "drop"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"},
+        {"ms": 600, "wait": 50, "left": 70, "tcpFlow": 1, "action": "send"},
+        {"ms": 601, "wait": 25, "left": 70, "tcpFlow": 2, "action": "send"},
+        {"ms": 602, "wait": 26, "left": 63, "tcpFlow": 1, "action": "send"},
+        {"ms": 603, "wait": 26, "left": 64, "tcpFlow": 2, "action": "drop"},
+        {"ms": 702, "wait": 45, "left": 90, "tcpFlow": 1, "action": "send"},
+        {"ms": 703, "wait": 45, "left": 90, "tcpFlow": 2, "action": "drop"},
+        {"ms": 803, "wait": 45, "left": 90, "tcpFlow": 2, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Bulk с 07, минимальный бюджет",
+    "steps": [],
+    "queue": {
+      "class": "bulk",
+      "bdp": 18000,
+      "limit": 619008,
+      "size": 1200,
+      "ordered": true,
+      "accepted": 512,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Normal, BDP при 250 Мбит/с и RTT 40 мс",
+    "steps": [],
+    "queue": {
+      "class": "normal",
+      "bdp": 1250000,
+      "limit": 2500000,
+      "size": 1200,
+      "ordered": false,
+      "accepted": 2083,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "drop"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Bulk, ограничение памяти",
+    "steps": [],
+    "queue": {
+      "class": "bulk",
+      "bdp": 8000000,
+      "limit": 4194304,
+      "size": 1200,
+      "ordered": true,
+      "accepted": 3469,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
   }
 ]

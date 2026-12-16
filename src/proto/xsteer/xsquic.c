@@ -2,6 +2,7 @@
  * очередь, закрытие его клиентской стороны останавливает владельца QUIC. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -39,26 +40,42 @@ struct xs_quic_monitor {
 struct tx_dg {
     uint64_t at;
     size_t n;
-    uint8_t data[1132];
+    uint8_t data[1250];
+    size_t original;
+    uint8_t ip[1209];
 };
 struct tx_ring {
     struct tx_dg *slots;
     unsigned cap,head,n;
 };
+/* Дополнительный предел данных поверх окна ngtcp2. Метки и RTT в нс.
+ * Окно для перестановок ведём отдельно от оценок BDP и потерь. */
+struct flight_guard {
+    uint64_t start,last,pause,lowest,delivered,peak,limit;
+    int tight;
+};
+struct reorder_window {
+    uint64_t size,round,low;
+    int congested;
+};
 struct bridge {
     struct xs_quic_monitor *monitor;
     struct xs_quic_loss loss;
     struct dg_queue in;
-    struct xs_loss_window sample;
-    uint32_t permille;
-    uint64_t valid_until;
+    struct xs_delivery model;
+    unsigned acked,lost;
+    _Atomic int tun,wide;
+    _Atomic unsigned ack_run, measured;
+    int brutal;
+    struct flight_guard guard;
+    struct reorder_window window;
+    struct xs_quic_state state;
     size_t max_datagram;
-    /* Обычную очередь держит срок 100 мс, а не число: 32 пакета на 250 Мбит/с — это
-     * около 1,3 мс данных, и любой пропуск писателя ронял объёмный UDP. Пол 512 пакетов
-     * (~0,6 МиБ на соединение) — как в будущей спецификации xloss. */
-    struct tx_dg normal[512],fast[16];
-    struct tx_ring out[2];
-    unsigned burst;
+    /* Обратное давление оставляет очередь в xsqos. Владелец QUIC
+     * принимает только короткую пачку. У Fast отдельные 16 мест. */
+    struct tx_dg normal[8],fast[16],acks[4];
+    struct tx_ring out[3];
+    unsigned burst,waiting;
     int app_dg;
     struct qc *q;
     struct bridge *next;
@@ -74,6 +91,12 @@ struct bridge {
 /* ngtcp2 читает только его владелец. Снаружи доступна копия. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct bridge *head;
+static pthread_cond_t handshake=PTHREAD_COND_INITIALIZER;
+static struct bridge *lookup(int fd) {
+    struct bridge *b=head;
+    while (b && b->client!=fd) b=b->next;
+    return b;
+}
 struct xs_quic_monitor *xs_quic_track(int fd,xs_quic_delay delay,void *arg) {
     pthread_mutex_lock(&lock);
     struct bridge *b=head;
@@ -126,30 +149,180 @@ static uint64_t now_us(void) {
 }
 static void outcome(void *arg,uint64_t ns,int lost) {
     struct bridge *b=arg;
-    uint64_t ms=ns/1000000, start=b->sample.start;
-    xs_loss_event(&b->sample,ms,lost);
-    if (start==b->sample.start) return;
+    (void)ns;
+    if (lost) b->lost++;
+    else b->acked++;
+}
+static uint64_t larger(uint64_t a,uint64_t b) { return a>b ? a : b; }
+static uint64_t smaller(uint64_t a,uint64_t b) { return a<b ? a : b; }
+
+/* transport/latency.go. Две длинные паузы рядом означают группировку
+ * ACK. В таком интервале минимум RTT не даёт оценить очередь. */
+static void guard_ack(struct flight_guard *g,uint64_t at,uint64_t base,uint64_t rtt,
+                      uint64_t bytes,uint64_t prior) {
+    if (base<5000000 || base>1000000000 || rtt<base) { g->limit=0; return; }
+    if (g->last && at-g->last>=larger(10000000,base/2)) {
+        if (g->pause && at-g->pause<=2*base) {
+            *g=(struct flight_guard){.tight=g->tight,.start=at,.last=at,.pause=at,.lowest=rtt};
+            return;
+        }
+        g->pause=at;
+    }
+    g->last=at;
+    uint64_t dt=at-g->start;
+    if (!g->start || dt>larger(4*base,500000000)) {
+        *g=(struct flight_guard){.tight=g->tight,.start=at,.last=at,.lowest=rtt};
+        return;
+    }
+    g->lowest=g->limit && !g->delivered ? rtt : smaller(rtt,g->lowest);
+    g->peak=larger(g->peak,prior);
+    g->delivered+=bytes;
+    if (dt<larger(10000000,g->limit ? base : base/2)) return;
+    if (g->peak>=24000 && g->delivered>=6000) {
+        uint64_t extra=g->lowest-base;
+        uint64_t target=g->peak*((base+(g->tight ? 500000 : 2000000))/1000)/(g->lowest/1000);
+        if (extra>(g->tight ? 1500000u : 3000000u) && g->peak>=g->limit*9/10) {
+            if (!g->limit) g->limit=g->peak;
+            uint64_t floor=g->tight ? g->limit*3/4 : g->limit*7/8;
+            g->limit=larger(24000,larger(floor,smaller(g->limit,target)));
+        } else if (g->limit && extra<(g->tight ? 1000000u : 2500000u) && g->peak>=g->limit*9/10) {
+            g->limit+=g->tight ? larger(4000,g->limit/48) : larger(6000,g->limit/24);
+        }
+    }
+    g->start=at;
+    g->lowest=rtt;
+    g->delivered=g->peak=0;
+}
+
+static void adjust_window(struct bridge *b,struct qc_pacing *p,uint64_t at,uint64_t rtt,uint64_t prior) {
+    const struct xs_delivery *m=&b->model;
+    struct reorder_window *w=&b->window;
+    uint64_t base=m->base;
+    if (base<5000000 || base>1000000000) return;
+    int early=at<m->early_until, high=m->sample.permille>=40 || xs_high_loss(&m->sample);
+    unsigned measured=b->measured;
+    if (!w->size) {
+        if (!early || !high || measured>100) return;
+        *w=(struct reorder_window){.size=larger(96000,prior),.round=at};
+        p->sent=0;
+        return;
+    }
+    if (rtt>=base && (!w->low || rtt<w->low)) w->low=rtt;
+    uint64_t dt=at-w->round;
+    if (dt<base) return;
+    if ((!early && !high) || dt>larger(5*base,1000000000) || measured>180) {
+        w->size=0;
+        return;
+    }
+    if (measured>100 || w->low>base+5000000) {
+        w->congested=1;
+        w->size=larger(24000,w->size*7/8);
+    } else if (p->sent>=w->size*3/4 && w->low && w->low<base+2000000) {
+        uint64_t step=w->size/(w->congested ? 24 : 6);
+        w->size=smaller(8u<<20,w->size+larger(4000,step));
+    }
+    w->round=at;
+    w->low=p->sent=0;
+}
+
+static void tune(struct bridge *b,struct qc_pacing *p,uint64_t at,uint64_t bytes,uint64_t minimum,
+                 uint64_t rtt,uint64_t smooth,uint64_t prior) {
+    struct xs_delivery *m=&b->model;
+    struct flight_guard *g=&b->guard;
+    int protected=b->wide && at<m->bulk_until;
+    uint64_t base=protected && m->base ? m->base : minimum;
+    if (protected && !b->brutal) adjust_window(b,p,at,rtt,prior);
+    else b->window.size=0;
+    if (g->tight!=protected) *g=(struct flight_guard){.tight=protected};
+    unsigned run=b->ack_run;
+    if (protected && (run>=16 || !p->large || at-p->large>larger(4*base,250000000))) {
+        *g=(struct flight_guard){.tight=1};
+        if (!b->brutal && m->base>=5000000 && m->base<=1000000000 && m->sample.permille>=3 && run>=16) {
+            b->window.size=larger(b->window.size,144000);
+            b->window.round=at;
+        }
+    } else {
+        if (protected && smooth>rtt && smooth<2*base) rtt=(smooth+rtt)/2;
+        if (!protected || rtt>=base) guard_ack(g,at,base,rtt,bytes,prior);
+    }
+    uint64_t w=b->window.size;
+    p->limit=w ? w+w/3 : g->limit;
+    p->rate=w ? w : g->limit;
+    p->period=base;
+    p->credit=w ? 1500000 : protected ? 1000000 : 2500000;
+}
+
+static void feedback(void *arg,uint64_t ns,uint64_t bytes,uint64_t minimum,
+                     uint64_t latest,uint64_t smooth,uint64_t prior,struct qc_pacing *p) {
+    struct bridge *b=arg;
+    unsigned acked=b->acked,lost=b->lost;
+    b->acked=b->lost=0;
+    if ((!acked && !lost) || !b->tun) return;
+    struct xs_delivery *m=&b->model;
+    uint64_t old=m->bdp,until=m->bulk_until;
+    uint32_t rate=m->sample.permille;
+    /* В quic-go OnPacketAcked предшествует OnCongestionEventEx. */
+    if (acked) {
+        if (b->wide) xs_rtt_sample(m,ns,latest);
+        tune(b,p,ns,bytes,minimum,latest,smooth,prior);
+    }
+    xs_feedback(m,b->wide,ns,acked,lost,bytes,minimum);
+    if (old==m->bdp && until==m->bulk_until && rate==m->sample.permille) return;
     pthread_mutex_lock(&lock);
-    b->permille=b->sample.permille;
-    b->valid_until=ms+3000;
+    b->state.bdp=m->bdp;
+    b->state.bulk_until=m->bulk_until;
+    b->state.permille=m->sample.permille;
+    pthread_mutex_unlock(&lock);
+}
+void xs_quic_tun(int fd,int wide) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=lookup(fd);
+    if (b) { b->wide=wide; b->tun=1; }
     pthread_mutex_unlock(&lock);
 }
 
+/* Вызов сразу после connect: IK до завершения QUIC не знает возможностей
+ * пира. На медленном пути оставляем прежний тайм-аут соединения. */
+int xs_quic_offer(int fd) {
+    struct timespec end;
+    clock_gettime(CLOCK_REALTIME,&end);
+    end.tv_sec+=4;
+    pthread_mutex_lock(&lock);
+    struct bridge *b;
+    while ((b=lookup(fd)) && !b->ready) {
+        if (pthread_cond_timedwait(&handshake,&lock,&end)) { b=NULL; break; }
+    }
+    int ok=b ? b->max_datagram>=1132 : -1;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
 int xs_quic_datagrams(int fd) {
     pthread_mutex_lock(&lock);
-    struct bridge *b=head;
-    while (b && b->client!=fd) b=b->next;
+    struct bridge *b=lookup(fd);
     int supported=b && b->max_datagram>=1132;
     pthread_mutex_unlock(&lock);
     return supported;
 }
-
+struct xs_quic_state xs_quic_state(int fd,unsigned ack_run,unsigned measured) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=lookup(fd);
+    struct xs_quic_state st={0};
+    if (b) {
+        b->ack_run=ack_run;
+        b->measured=measured;
+        st=b->state;
+        st.max=b->max_datagram;
+        st.room=b->out[0].cap-b->out[0].n;
+        if (st.room<4) b->waiting=1;
+    }
+    pthread_mutex_unlock(&lock);
+    return st;
+}
 unsigned xs_quic_pending(int fd,uint32_t *loss) {
     pthread_mutex_lock(&lock);
-    struct bridge *b=head;
-    while (b && b->client!=fd) b=b->next;
-    unsigned n=b ? b->out[0].n : 0;
-    if (b && b->permille>*loss && now_us()/1000<=b->valid_until) *loss=b->permille;
+    struct bridge *b=lookup(fd);
+    unsigned n=b ? b->out[2].n : 0;
+    if (b && b->state.permille>*loss) *loss=b->state.permille;
     pthread_mutex_unlock(&lock);
     return n;
 }
@@ -179,16 +352,18 @@ unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,ui
     struct bridge *b=head;
     while (b && (b->client!=fd || b->app_dg!=dg)) b=b->next;
     if (!b) { pthread_mutex_unlock(&lock); return count; }
-    int wake=!b->out[0].n && !b->out[1].n;
+    int wake=!b->out[0].n && !b->out[1].n && !b->out[2].n;
     for (unsigned i=0;i<count;i++) {
-        struct tx_ring *q=b->out+!!v[i].fast;
-        if (q->n==q->cap || v[i].n<=32 || v[i].n>1132) {
+        if ((unsigned)v[i].fast>=3) { dropped++; continue; }
+        struct tx_ring *q=b->out+v[i].fast;
+        if (q->n==q->cap || v[i].n<=32 || v[i].n>(b->wide ? 1250u : 1132u) || v[i].n>b->max_datagram) {
             if (b->monitor->delay) b->monitor->delay(b->monitor->arg,v[i].at,now_us());
             dropped++;
             continue;
         }
         if (v[i].fast && !q->n) wake=1;
         struct tx_dg *d=&q->slots[(q->head+q->n++)%q->cap];
+        d->original=0;
         d->at=v[i].at;
         d->n=v[i].n;
         memcpy(d->data,v[i].data,d->n);
@@ -202,10 +377,58 @@ unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,ui
     return dropped;
 }
 
+int xs_quic_write(int fd,int dg,const uint8_t *sealed,size_t n,uint64_t at,
+                  const uint8_t *original,size_t len) {
+    pthread_mutex_lock(&lock);
+    struct bridge *b=lookup(fd);
+    if (!b || b->app_dg!=dg || b->state.failed || n>b->max_datagram ||
+        n<=32 || n>(b->wide ? sizeof b->normal[0].data : 1132u) ||
+        len>sizeof b->normal[0].ip || b->out[0].n==b->out[0].cap) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    struct tx_ring *q=b->out;
+    int wake=!q->n;
+    struct tx_dg *d=&q->slots[(q->head+q->n++)%q->cap];
+    d->at=at;
+    d->n=n;
+    d->original=len;
+    if (len) memcpy(d->ip,original,len);
+    memcpy(d->data,sealed,n);
+    pthread_mutex_unlock(&lock);
+    if (wake) {
+        ssize_t rc;
+        do rc=send(dg,"",0,MSG_DONTWAIT|MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
+    }
+    return 1;
+}
+
 static void retire(struct tx_ring *q,uint64_t *first) {
     if (*first>q->slots[q->head].at) *first=q->slots[q->head].at;
     q->head=(q->head+1)%q->cap;
     q->n--;
+}
+
+/* Если PMTU изменился между проверкой и отправкой, возвращаем писателю
+ * ровно непринятый хвост. Пока он не забран, pump к нему не обращается. */
+int xs_quic_fallback(int fd,uint8_t *p,uint64_t *at,uint64_t *bytes) {
+    int n=0;
+    pthread_mutex_lock(&lock);
+    struct bridge *b=lookup(fd);
+    if (b && b->state.failed) {
+        struct tx_ring *q=b->out;
+        while (q->n && !n) {
+            struct tx_dg *d=&q->slots[q->head];
+            *bytes-=d->n-32;
+            *at=d->at;
+            n=(int)d->original;
+            if (n) memcpy(p,d->ip,n);
+            retire(q,at);
+        }
+        if (!q->n) b->state.failed=0;
+    }
+    pthread_mutex_unlock(&lock);
+    return n;
 }
 
 /* Вся пачка завершена в один момент. Для максимума достаточно самого
@@ -219,56 +442,74 @@ static void dg_delay(struct bridge *b,uint64_t first,uint64_t now) {
  * слотах. Выбор срочной очереди пересчитывается после каждой пачки. */
 static int send_queued(struct bridge *b,uint64_t *expiry) {
     struct iovec vec[16];
-    unsigned fast[16],used[2]={0},burst=b->burst,n=0;
+    unsigned fast[16],used[3]={0},burst=b->burst,n=0;
     uint64_t now=now_us(),first=UINT64_MAX;
     pthread_mutex_lock(&lock);
-    for (int i=0;i<2;i++) {
+    for (int i=0;i<3;i++) {
+        if (!i && (b->state.failed || b->tun)) continue;
         struct tx_ring *q=b->out+i;
-        while (q->n && now>q->slots[q->head].at+(i ? 40000u : 100000u)) {
+        while (q->n && now>q->slots[q->head].at+(i==1 ? 40000u : 100000u)) {
             retire(q,&first);
             b->loss.queue++;
         }
         if (q->n) {
-            uint64_t due=q->slots[q->head].at+(i ? 40001u : 100001u);
+            uint64_t due=q->slots[q->head].at+(i==1 ? 40001u : 100001u);
             if (*expiry>due) *expiry=due;
         }
     }
     dg_delay(b,first,now);
     while (n<16) {
-        int normal=b->out[0].n>used[0];
-        int urgent=b->out[1].n>used[1];
-        if (!normal && !urgent) break;
-        unsigned k=urgent && (burst<8 || !normal);
+        int normal=!b->state.failed && b->out[0].n>used[0];
+        int urgent=b->out[1].n>used[1], ack=b->out[2].n>used[2];
+        if (!normal && !urgent && !ack) break;
+        unsigned k=urgent && (burst<8 || (!normal && !ack)) ? 1 : ack ? 2 : 0;
         struct tx_ring *q=b->out+k;
         struct tx_dg *d=&q->slots[(q->head+used[k]++)%q->cap];
         vec[n]=(struct iovec){d->data,d->n};
         fast[n++]=k;
-        burst=k ? burst+1 : 0;
+        burst=k==1 ? burst+1 : 0;
     }
     pthread_mutex_unlock(&lock);
     if (!n) return 0;
     int sent=qc_datagram_sendv(b->q,vec,n);
-    if (sent<0) { b->loss.queue++; sent=1; }
+    if (sent<0) {
+        if (!fast[0] && b->out[0].slots[b->out[0].head].original) {
+            pthread_mutex_lock(&lock);
+            b->state.failed=1;
+            pthread_mutex_unlock(&lock);
+            (void)send(b->dg,"",0,MSG_DONTWAIT|MSG_NOSIGNAL);
+            return 1;
+        }
+        b->loss.queue++;
+        sent=1;
+    }
     if (!sent) return 0;
     now=now_us();
     first=UINT64_MAX;
     pthread_mutex_lock(&lock);
     for (int i=0;i<sent;i++) {
         retire(b->out+fast[i],&first);
-        b->burst=fast[i] ? b->burst+1 : 0;
+        b->burst=fast[i]==1 ? b->burst+1 : 0;
     }
     dg_delay(b,first,now);
-    int more=b->out[0].n || b->out[1].n;
+    int more=(!b->state.failed && b->out[0].n) || b->out[1].n || b->out[2].n;
+    int notify=b->waiting && b->out[0].cap-b->out[0].n>=4;
+    if (notify) b->waiting=0;
     pthread_mutex_unlock(&lock);
+    if (notify) {
+        ssize_t rc;
+        do rc=send(b->dg,"",0,MSG_DONTWAIT|MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
+    }
     return more;
 }
 
 static void ready(void *arg) {
     struct bridge *b=arg;
-    b->ready=1;
     size_t max=qc_datagram_max(b->q);
     pthread_mutex_lock(&lock);
     b->max_datagram=max;
+    b->ready=1;
+    pthread_cond_broadcast(&handshake);
     pthread_mutex_unlock(&lock);
 }
 
@@ -295,9 +536,9 @@ static int deliver_dg(struct bridge *b,const uint8_t *p,size_t n) {
 }
 static void datagram(void *arg, const uint8_t *p, size_t n) {
     struct bridge *b=arg;
-    if (b->dg<0 || n<=32 || n>1132) return;
+    if (b->dg<0 || n<=32 || n>1250) return;
     if (!b->in.first && deliver_dg(b,p,n)) return;
-    struct queued_dg *v=b->in.count<512 ? copy_dg(p,n) : NULL;
+    struct queued_dg *v=b->in.count<(b->wide ? 1024u : 512u) ? copy_dg(p,n) : NULL;
     if (v) append_dg(&b->in,v);
     else b->loss.queue++;
 }
@@ -329,12 +570,12 @@ static void *pump(void *arg) {
     struct bridge *b = arg;
     b->out[0]=(struct tx_ring){.slots=b->normal,.cap=sizeof b->normal/sizeof *b->normal};
     b->out[1]=(struct tx_ring){.slots=b->fast,.cap=sizeof b->fast/sizeof *b->fast};
-    if (!b->server && b->dg>=0) qc_set_packet_observer(b->q,outcome,b);
+    b->out[2]=(struct tx_ring){.slots=b->acks,.cap=4};
+    if (!b->server && b->dg>=0) {
+        qc_set_packet_observer(b->q,outcome,b);
+        qc_set_delivery_observer(b->q,feedback,b);
+    }
     int opened = b->server;
-    pthread_mutex_lock(&lock);
-    b->next=head;
-    head=b;
-    pthread_mutex_unlock(&lock);
     struct timespec prev={0};
     uint64_t kernel=0,queue=0;
     while (!b->dead) {
@@ -382,6 +623,14 @@ static void *pump(void *arg) {
         if (b->in.first) drain_dg(b);
         if (f[0].revents && qc_on_readable(b->q)) break;
         if (!qc_timeout_ns(b->q) && qc_on_timer(b->q)) break;
+        if (b->ready && b->dg>=0) {
+            size_t max=qc_datagram_max(b->q);
+            if (max!=b->max_datagram) {
+                pthread_mutex_lock(&lock);
+                b->max_datagram=max;
+                pthread_mutex_unlock(&lock);
+            }
+        }
         if (f[2].revents & POLLIN) {
             ssize_t n = recv(b->dg, b->tx, 1132, 0);
             if (n > 0) (void)qc_datagram_send(b->q, b->tx, (size_t)n);
@@ -412,6 +661,7 @@ static void *pump(void *arg) {
     struct bridge **ptr=&head;
     while (*ptr!=b) ptr=&(*ptr)->next;
     *ptr=b->next;
+    pthread_cond_broadcast(&handshake);
     if (!--b->monitor->refs) free(b->monitor);
     pthread_mutex_unlock(&lock);
     while (b->in.first) free(pop_dg(&b->in));
@@ -445,10 +695,15 @@ static int start(struct bridge *b, int *dg) {
         b->fd = fd[0];
         b->client = fd[1];
         pthread_t th;
+        pthread_mutex_lock(&lock);
         if (!pthread_create(&th, NULL, pump, b)) {
+            b->next=head;
+            head=b;
+            pthread_mutex_unlock(&lock);
             pthread_detach(th);
             return fd[1];
         }
+        pthread_mutex_unlock(&lock);
         close(fd[0]);
         close(fd[1]);
     }
@@ -465,7 +720,7 @@ static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf 
     if (!b) return -1;
     struct qc_cfg c = *cfg;
     c.alpn = "xsteer/2";
-    c.datagram_max = dg ? 1200 : 0;
+    c.datagram_max = dg ? (cfg->datagram_max ? cfg->datagram_max : 1200) : 0;
     c.flow_manual = 1;
     c.max_stream_data = c.max_data = sizeof(b->rx);
     c.max_window = c.max_stream_window = sizeof(b->rx);
@@ -474,6 +729,7 @@ static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf 
     c.send_buf = 8u<<20;
     c.early_data = 0;
     c.bbr = !c.brutal_bps;
+    b->brutal=!!c.brutal_bps;
     if (qc_open_prepared(&c, &ops, b, &b->q, cfx ? cfx->protect : NULL, cfx ? cfx->protect_arg : NULL)) { free(b); return -1; }
     return start(b, dg);
 }
@@ -495,6 +751,18 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 #else
 struct xs_quic_monitor *xs_quic_track(int fd,xs_quic_delay delay,void *arg) {
     (void)fd; (void)delay; (void)arg; return NULL;
+}
+int xs_quic_offer(int fd) { (void)fd; return 0; }
+void xs_quic_tun(int fd,int wide) { (void)fd; (void)wide; }
+struct xs_quic_state xs_quic_state(int fd,unsigned ack_run,unsigned measured) {
+    (void)fd; (void)ack_run; (void)measured;
+    return (struct xs_quic_state){0};
+}
+int xs_quic_fallback(int fd,uint8_t *p,uint64_t *at,uint64_t *bytes) {
+    (void)fd; (void)p; (void)at; (void)bytes; return 0;
+}
+int xs_quic_write(int fd,int dg,const uint8_t *sealed,size_t n,uint64_t at,const uint8_t *ip,size_t len) {
+    (void)fd; (void)dg; (void)sealed; (void)n; (void)at; (void)ip; (void)len; return 0;
 }
 int xs_quic_datagrams(int fd) { (void)fd; return 0; }
 unsigned xs_quic_pending(int fd,uint32_t *loss) { (void)fd; (void)loss; return 0; }
