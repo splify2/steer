@@ -10,6 +10,8 @@ import sys
 import tarfile
 import tempfile
 
+from baseline_pins import verified_tag
+
 KEEP = Path(__file__).resolve().parents[1]/'files/lib/upgrade/keep.d'
 
 
@@ -72,10 +74,8 @@ def exercise(work, engine, source, kind):
 if __name__=='__main__':
     os.umask(0o077)
     baseline = Path(sys.argv[1]).resolve()
-    meta = json.loads((baseline/'baseline.json').read_bytes())
+    verified_tag(baseline)
     archive = baseline/'rollback.tar'
-    assert meta['commit']=='c635ca338fc07961d298f702c57d61bad4a58e23'
-    assert hashlib.sha256(archive.read_bytes()).hexdigest()==meta['rollback']
     with tempfile.TemporaryDirectory() as td, tarfile.open(archive) as tf:
         engine = Path(td)/'steerd'
         engine.write_bytes(tf.extractfile('core/steerd').read())

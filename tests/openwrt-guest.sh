@@ -89,13 +89,30 @@ cat >/tmp/config <<'DOC'
 DOC
 head -c 32 /dev/urandom | hexdump -v -e '1/1 "%02x"' >/tmp/admin
 chmod 700 /gate
-/opt/gate/ld --library-path /opt/gate /opt/gate/core --config /tmp/config --control /gate/core.sock &
-core=$!
-/opt/gate/ld --library-path /opt/gate /opt/gate/ui --port 19881 --assets /opt/gate/assets --admin-file /tmp/admin --core-control /gate/core.sock &
-ui=$!
+ubus call service set "$(cat /gate/services)"
+read_service() {
+    ubus call service list '{"name":"steer"}' >/tmp/service
+    core=$(jsonfilter -i /tmp/service -e '@.steer.instances.core.pid')
+    ui=$(jsonfilter -i /tmp/service -e '@.steer.instances.ui.pid')
+    test "$core" -gt 1 && test "$ui" -gt 1 && test "$core" != "$ui" || exit 1
+    kill -0 "$core"
+    kill -0 "$ui"
+    test -S /gate/core.sock
+}
 sleep 3
-kill -0 "$core"
-test -S /gate/core.sock
+read_service
+echo GATE-PROCD-START
+ubus -t 25 call splify2 engine_state '{}' >/tmp/engine
+test "$(jsonfilter -i /tmp/engine -e '@.instances.core.pid')" = "$core"
+test "$(jsonfilter -i /tmp/engine -e '@.instances.ui.pid')" = "$ui"
+original_core=$core
+original_ui=$ui
+kill -TERM "$ui"
+sleep 4
+read_service
+test "$core" = "$original_core"
+test "$ui" != "$original_ui"
+echo GATE-PROCD-RESTART
 for item in index.html app.js app.css config-model.js; do
     url="$item"
     [ "$item" != index.html ] || url=""
@@ -103,10 +120,110 @@ for item in index.html app.js app.css config-model.js; do
     test "$(sha256sum /tmp/item | cut -d" " -f1)" = "$(sha256sum "/opt/gate/assets/$item" | cut -d" " -f1)"
     echo "GATE-ASSET $item"
 done
+# All state changes below are in the private guest, with no NIC or device access.
+post_ui() {
+    body="$2"
+    {
+        printf 'POST /api/v1/%s HTTP/1.1\r\nHost: 127.0.0.1:19881\r\nOrigin: http://127.0.0.1:19881\r\n' "$1"
+        if [ "$1" = login ]; then
+            printf 'Authorization: Bearer %s\r\n' "$(cat /tmp/admin)"
+        else
+            printf 'Cookie: %s\r\nX-Steer-CSRF: %s\r\n' "$cookie" "$csrf"
+        fi
+        printf 'Content-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
+    } | nc 127.0.0.1 19881 > /tmp/response
+    grep -q '^HTTP/1.1 200 ' /tmp/response || { echo "GATE-ERROR $1"; head -n 1 /tmp/response; exit 1; }
+    tr -d '\r' </tmp/response | sed '1,/^$/d' >/tmp/rpc-body
+}
+post_ui login '{}'
+cookie=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' /tmp/response)
+csrf=$(sed -n 's/^X-Steer-CSRF: \([0-9a-f]*\).*/\1/p' /tmp/response)
+test -n "$cookie" && test "${#csrf}" = 64
+for method in paths xsteer_state awg_list steer_modules recheck_info engine spec_schema; do
+    echo "GATE-ADAPTER $method"
+    post_ui "splify2/$method" '{"args":{}}'
+    case "$method" in
+        paths) grep -q '"spec_dir"' /tmp/rpc-body;;
+        xsteer_state|awg_list) grep -q '"tunnels"' /tmp/rpc-body;;
+        steer_modules) grep -q '"proxy"' /tmp/rpc-body;;
+        recheck_info) grep -q '"resources"' /tmp/rpc-body;;
+        engine) grep -q '"present"' /tmp/rpc-body;;
+        spec_schema) grep -q '"schema"' /tmp/rpc-body;;
+    esac
+done
+echo GATE-ADAPTER sub_set
+post_ui splify2/sub_set '{"args":{"name":"temp","title":"fixture","links":"socks://127.0.0.1:1080"},"confirm":"sub_set"}'
+grep -q '127.0.0.1:1080' /etc/steer/subs/temp.txt
+echo GATE-ADAPTER sub_del
+post_ui splify2/sub_del '{"args":{"name":"temp"},"confirm":"sub_del"}'
+test ! -f /etc/steer/subs/temp.txt
+# No optional plugins are installed. Check the old host's refusals, too.
+# Invalid names and plan-only purge keep jobs, keys and packages untouched.
+while read -r method; do
+    args='{}'
+    case "$method" in
+        paths|xsteer_state|awg_list|steer_modules|recheck_info|engine|spec_schema|sub_set|sub_del) continue;;
+        plugin_call) args='{"id":"lists-catalog","method":"local_lists","params":{}}';;
+        plugin_*) args='{"id":"bad id"}';;
+        purge) args='{"plan":true}';;
+        recheck_set) args='{"interface":"invalid name"}';;
+        steer_install|splify2_install) args='{"version":"invalid"}';;
+        steer_module_add|steer_module_del) args='{"module":"invalid"}';;
+    esac
+    case "$method" in
+        lists|allow_domains|sub_quota|xsteer_link|lists_source|fetch_mode|hysteria2_nodes|proxy_nodes|plugin_job|plugin_settings_get)
+            payload="{\"args\":$args}";;
+        *) payload="{\"args\":$args,\"confirm\":\"$method\"}";;
+    esac
+    echo "GATE-ADAPTER $method"
+    post_ui "splify2/$method" "$payload"
+    case "$method" in
+        spec_heal) grep -q '"healed"' /tmp/rpc-body;;
+        *) grep -Eq '"ok":[[:space:]]*false' /tmp/rpc-body || { echo "unexpected result for $method"; exit 1; };;
+    esac
+done </gate/grants
+sha256sum -c /gate/sums
+echo GATE-ADAPTER-PASS
+# Replay local methods with real plugin code from the same commit, in the
+# disposable guest only. Simulate the installed state without running an updater.
+cp /etc/steer/plugins/state.json /tmp/empty-state
+mv /gate/plugins/lists-catalog /gate/plugins/subscriptions /usr/lib/steer/plugins/
+echo '{"schema":1,"plugins":{"lists-catalog":{"state":"enabled","repo":"splify2"},"subscriptions":{"state":"enabled","repo":"splify2"}}}' >/etc/steer/plugins/state.json
+rm -f /var/run/splify2/ext.reg
+# As during rpcd registration, build the alias registry before the first call.
+/usr/libexec/rpcd/splify2 list >/tmp/registered
+test -s /var/run/splify2/ext.reg
+plugin_ui() {
+    echo "GATE-PLUGIN $1"
+    post_ui "splify2/$1" "$2"
+    case "$1" in
+        plugin_call|fetch_mode) ! grep -q '"error"' /tmp/rpc-body || exit 1;;
+        *) grep -Eq '"ok":[[:space:]]*true' /tmp/rpc-body || { head -c 260 /tmp/rpc-body; exit 1; };;
+    esac
+    grep -q "$3" /tmp/rpc-body || { head -c 260 /tmp/rpc-body; exit 1; }
+}
+plugin_ui plugin_settings_set '{"args":{"id":"lists-catalog","values":{"list_shrink_factor":7}},"confirm":"plugin_settings_set"}' lists-catalog
+plugin_ui plugin_settings_get '{"args":{"id":"lists-catalog"}}' list_shrink_factor
+test "$(jsonfilter -i /tmp/rpc-body -e '@.values.list_shrink_factor')" = 7
+plugin_ui plugin_call '{"args":{"id":"lists-catalog","method":"local_lists","params":{}},"confirm":"plugin_call"}' keep.lst
+plugin_ui lists_source_set '{"args":{"url":"https://catalog.test/lists.json"},"confirm":"lists_source_set"}' catalog.test
+plugin_ui lists_source '{"args":{}}' catalog.test
+plugin_ui fetch_mode_set '{"args":{"mode":"off"},"confirm":"fetch_mode_set"}' off
+plugin_ui fetch_mode '{"args":{}}' off
+plugin_ui sub_set '{"args":{"name":"temp","title":"fixture","links":"socks://127.0.0.1:1080"},"confirm":"sub_set"}' temp
+plugin_ui sub_rename '{"args":{"name":"temp","title":"renamed"},"confirm":"sub_rename"}' renamed
+plugin_ui sub_auto '{"args":{"name":"temp","minutes":0},"confirm":"sub_auto"}' '"auto"'
+test "$(jsonfilter -i /tmp/rpc-body -e '@.auto')" = 0
+plugin_ui sub_del '{"args":{"name":"temp"},"confirm":"sub_del"}' ok
+mv /usr/lib/steer/plugins/lists-catalog /usr/lib/steer/plugins/subscriptions /gate/plugins/
+mv /tmp/empty-state /etc/steer/plugins/state.json
+sha256sum -c /gate/sums
+echo GATE-PLUGINS-PASS
 for pid in "$core" "$ui"; do grep -E '^Vm(RSS|HWM)' "/proc/$pid/status"; done
-kill "$core" "$ui"
-wait "$core"
-wait "$ui"
+ubus call service delete '{"name":"steer"}'
+sleep 3
+test ! -e "/proc/$core" && test ! -e "/proc/$ui" || exit 1
+echo GATE-PROCD-PASS
 echo GATE-UI
 sysupgrade -b /tmp/keep.tgz
 tar tzf /tmp/keep.tgz >/tmp/contents
@@ -117,13 +234,13 @@ sysupgrade -r /tmp/keep.tgz
 sha256sum -c /gate/sums
 test "$(ls -ln /etc/steer/spec.json | awk '{print $1,$3,$4}')" = "-rw------- 0 0"
 echo GATE-RESTORE
-opkg remove steer-gate
+opkg remove steer-core
 test ! -e /opt/gate/core
 sha256sum -c /gate/sums
 opkg install /gate/old.ipk
 steer spec convert --json --spec /etc/steer/spec.json >/gate/after
 test "$(sha256sum /gate/before | cut -d" " -f1)" = "$(sha256sum /gate/after | cut -d" " -f1)"
-opkg remove steer-gate
+opkg remove steer-core
 test ! -e /usr/sbin/steer
 sha256sum -c /gate/sums
 echo GATE-PASS
