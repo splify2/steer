@@ -138,6 +138,10 @@ void steer_lab_tls_close(struct steer_lab_tls *tls)
     if (tls->ssl) wolfSSL_free(tls->ssl);
     free(tls);
 }
+int steer_lab_tls_pending(const struct steer_lab_tls *tls)
+{
+    return tls && tls->ssl && wolfSSL_pending(tls->ssl)>0;
+}
 int steer_lab_tls_shutdown(struct steer_lab_tls *tls)
 {
     if (tls->flow && tls->flow->direct) return 1;

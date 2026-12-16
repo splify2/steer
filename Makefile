@@ -1682,3 +1682,14 @@ hy2-inbound-test:
 	SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
 	    sh tests/hy2_inbound_test.sh "$(HYSTERIA_SOURCE)" "$(abspath $(INBOUND_NGTCP2))" \
 	    "$(abspath $(LEGACY_WOLFSSL))" experimental/provider/build/steer-prototype-hy2 experimental/provider/build/steer-prototype
+
+# §9 D4. Все внешние клиенты и исходники подаются явно.
+.PHONY: proxy-inbound-test protocol-families-test
+proxy-inbound-test:
+	$(MAKE) -C experimental/provider proxy-inbound-test SDK="$(abspath $(PROVIDER_SDK))" \
+	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" \
+	    XRAY="$(XRAY)" SING_BOX="$(SING_BOX)"
+protocol-families-test: proxy-inbound-test
+	@test -n "$(XSTEER_GO)" || { echo "Set XSTEER_GO"; exit 2; }
+	PYTHONPATH="$(abspath $(LEGACY_PROTOCOLS))/tools" python3 -B tests/d4-families.py \
+	    "$(CURDIR)" "$(XSTEER_GO)" "$(LEGACY_WOLFSSL)" "$(INBOUND_NGTCP2)" "$(XRAY)" "$(SING_BOX)"

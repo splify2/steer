@@ -16,6 +16,7 @@ int steer_lab_stream_vision(struct steer_pv1_stream *, const uint8_t uuid[16], u
 int steer_lab_tls_vision(struct steer_lab_tls *, const uint8_t uuid[16], uint8_t *, uint32_t *);
 struct steer_lab_tls *steer_lab_tls_open(struct steer_lab_tls_server *, int fd);
 void steer_lab_tls_close(struct steer_lab_tls *);
+int steer_lab_tls_pending(const struct steer_lab_tls *);
 int steer_lab_tls_shutdown(struct steer_lab_tls *);
 /* Non-negative byte count, -1 with new readiness interest, or -1 with
  * zero interest for a fatal error. Unauthenticated TCP EOF is an error. */

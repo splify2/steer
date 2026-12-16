@@ -495,3 +495,13 @@ lab-vless-variants-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-t
 awg-recovery-guest-test: $(BUILD)/steer-prototype-wg-netns $(BUILD)/steer-prototype $(BUILD)/wg-commit-fault.so
 	@test -f "$(AWG_MODULE)" && test -x "$(AWG_TOOL)" || { echo "Set AWG_MODULE and AWG_TOOL"; exit 2; }
 	$(PYTHON) -B wg_recovery_guest_test.py "$(POWER_TEST_KERNEL)" $^ "$(AWG_MODULE)" "$(AWG_TOOL)"
+
+D4_LEGACY = $(PROTOCOLS)/legacy/proxy/src/proto/proxy
+D4_SRC = proxy_loopback.c proxy_records.c $(PROTOCOLS)/src/proxy/inbound.c $(D4_LEGACY)/pxwire.c
+$(BUILD)/proxy-loopback: $(D4_SRC) $(D1_TLS) $(D1_HEADERS) $(PROTOCOLS)/src/proxy/inbound.h $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	$(CC) -I../../src/proto/tls $(CPPFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -I$(D4_LEGACY) -I$(D1_LEGACY) \
+	    -I../../src/proto/transport $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
+	    $(D4_SRC) $(D1_TLS) $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
+.PHONY: proxy-inbound-test
+proxy-inbound-test: $(BUILD)/proxy-loopback
+	$(PYTHON) -B proxy_inbound_test.py $< "$(XRAY)" "$(SING_BOX)"
