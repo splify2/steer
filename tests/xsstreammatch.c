@@ -118,6 +118,7 @@ int main(void) {
           xs_stream_recv(&st, &hdr, &body, &bn, &rel));
 
     /* Длина меньше тега: нагрузки нет даже под пустую запись. */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     n = rec_make(buf, XS_TAG - 1, 0x22);
@@ -125,14 +126,23 @@ int main(void) {
     check("длина меньше тега — отказ", -2, xs_stream_recv(&st, &hdr, &body, &bn, &rel));
 
     /* Длина больше предела: столько не пишет в одну запись ни настоящий xhttp, ни мы сами. */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     buf[0] = XS_REC_TYPE; buf[1] = XS_REC_V0; buf[2] = XS_REC_V1;
+    rec_make(buf, XS_MAX_RECORD + 1, 0x22);
+    (void)!write(fd[1], buf, XS_REC_HDR);
+    check("тег входит в предел, тело на байт больше", -2, xs_stream_recv(&st, &hdr, &body, &bn, &rel));
+
+    close(fd[0]); close(fd[1]);
+    pair_up(fd, 0);
+    xs_stream_init(&st, fd[0]);
     buf[3] = 0xFF; buf[4] = 0xFF;        /* 65535 — заведомо больше XS_MAX_RECORD + XS_TAG */
     (void)!write(fd[1], buf, XS_REC_HDR);
     check("длина больше предела — отказ", -2, xs_stream_recv(&st, &hdr, &body, &bn, &rel));
 
     /* ---- пустая запись: это keepalive ------------------------------------------- */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     n = rec_make(buf, XS_TAG, 0x33);
@@ -142,6 +152,7 @@ int main(void) {
     check("её длина — ровно тег", XS_TAG, (long)bn);
 
     /* ---- сырые байты рукопожатия двигают смещение ------------------------------- */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     memset(buf, 0x44, 100);
@@ -150,6 +161,7 @@ int main(void) {
           (long)xs_stream_tx_next(&st));
 
     /* ---- отправка записи: смещение и байты на проводе --------------------------- */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     n = rec_make(buf, 64, 0x55);
@@ -164,6 +176,7 @@ int main(void) {
      * Самое важное здесь — что смещение двигается на ВСЮ запись сразу. Считать по фактически
      * отправленным байтам значило бы, что смещение зависит от размера очереди сокета, и
      * стороны разъехались бы на первом же переполнении под нагрузкой. */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 2048);
     xs_stream_init(&st, fd[0]);
     size_t big = rec_make(buf, XS_MAX_RECORD, 0x66);
@@ -196,6 +209,7 @@ int main(void) {
      * Сдвиг остатка к началу буфера случается раз на 64 КБ потока, и ошибка в нём проявилась
      * бы не сразу, а «иногда под нагрузкой» — то есть худшим образом. Поэтому через стенд
      * прогоняется больше буфера, и каждая запись сверяется по смещению и по нагрузке. */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     uint64_t want_off = 1;
@@ -230,6 +244,7 @@ int main(void) {
        want_off - 1 > (uint64_t)XS_STREAM_RBUF);
 
     /* ---- обрыв ------------------------------------------------------------------ */
+    close(fd[0]); close(fd[1]);
     pair_up(fd, 0);
     xs_stream_init(&st, fd[0]);
     close(fd[1]);
@@ -237,5 +252,6 @@ int main(void) {
           xs_stream_recv(&st, &hdr, &body, &bn, &rel));
     check("после обрыва отправка тоже отказывает", -1, xs_stream_send(&st, buf, 21));
 
+    close(fd[0]);
     return unit_done("xsstreammatch");
 }

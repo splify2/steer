@@ -27,6 +27,15 @@
 #include "hy2.h"
 #include "memcap.h"
 
+/* Файл стал короче между измерением и чтением. У fread с защитой
+ * границ другое имя в libc, поэтому подменяем только измерение. */
+static int short_read;
+long __real_ftell(FILE *);
+long __wrap_ftell(FILE *file) {
+    long len = __real_ftell(file);
+    return short_read && len > 0 ? len + 1 : len;
+}
+
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "hy2match: %s:%d: не выполнено: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
 
@@ -187,6 +196,13 @@ static void test_gecko(void) {
 }
 
 static void test_auth_response(void) {
+    /* 103 не завершает авторизацию. Поля промежуточного ответа не наследуются. */
+    const uint8_t interim[] = {1,22,0,0,0xd8,0x27,5,'h','y','s','t','e','r','i','a','-','u','d','p',
+                                4,'t','r','u','e', 1,8,0,0,0x5f,9,3,'2','3','3'};
+    struct hy2_auth_resp reply;
+    CHECK(hy2_auth_response_strict(interim, 24, &reply, NULL) == 0);
+    CHECK(hy2_auth_response_strict(interim, sizeof interim, &reply, NULL) == 1 &&
+          reply.status == 233 && !reply.udp);
     static const char *R233 = "01406800005f0983132cff2f029fd2125b0c35ad92bf834d96972f039fd2125b0c358845acf3831da93f2f059fd2125b0c35ab1c921aa9bfb21c6490b2cd39ba75a29a8f5f6b109b7bf8f3ebdc376f5fc187163c997367d1a756bd9b776fe1c797e73fd0044cb4db8ebcff";
     static const char *R404 = "01040000dbf5";
     static const char *R233B = "012b00005f0983132cff2f029fd2125b0c35ad92bf84947420bf2f039fd2125b0c358845acf386089b0000007f";
@@ -320,6 +336,9 @@ static void test_urls(void) {
     CHECK(hy2_parse_url("vless://x@h:1", &n) == -1);
     CHECK(hy2_parse_url("hysteria2://pw@h:1/?obfs=gecko&obfs-password=abcd", &n) == 0 && n.obfs == 2 &&
           !strcmp(n.obfs_pass, "abcd") && !n.gecko_min);
+    CHECK(hy2_parse_url("hy2://p%00w@h:443", &n) == 1);
+    CHECK(hy2_parse_url("hy2://p@h:443?sni=front%00.example", &n) == 1);
+    CHECK(hy2_parse_url("hy2://p@[::1]wrong:8443", &n) == 1);
     CHECK(hy2_parse_bandwidth("100") == 12500000 && hy2_parse_bandwidth("1 gbps") == 125000000);
     CHECK(hy2_parse_bandwidth("8mbps") == 1000000 && hy2_parse_bandwidth("abc") == 0);
     /* I-543: «nan» и «inf» разбираются strtod; NaN не меньше нуля, и приведение его к целому не определено. */
@@ -330,6 +349,19 @@ static void test_urls(void) {
 static void test_sub(void) {
     struct hy2_node nodes[8];
     struct hy2_sub_stats st;
+    const char *ports[] = {"65537", "-2", "443.5", "\"443oops\"", "18446744073709551618"};
+    for (size_t i = 0; i < sizeof ports / sizeof *ports; i++) {
+        char json[256];
+        snprintf(json, sizeof json, "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"h\",\"port\":%s}}", ports[i]);
+        CHECK(!hy2_parse_sub(json, nodes, 8, &st) && st.skipped == 1);
+    }
+    const char *nul = "{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":443,"
+                      "\"password\":\"pass\\u0000word\",\"tls\":{\"enabled\":true}}";
+    CHECK(!hy2_parse_sub(nul, nodes, 8, &st) && st.skipped == 1);
+    const char *version = "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"h\",\"port\":443,\"version\":\"2x\"}}";
+    CHECK(!hy2_parse_sub(version, nodes, 8, &st) && st.skipped == 1);
+    const char *strport = "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"h\",\"port\":\"65535\"}}";
+    CHECK(hy2_parse_sub(strport, nodes, 8, &st) == 1 && nodes[0].port == 65535);
     const char *txt =
         "vless://11111111-1111-1111-1111-111111111111@a.example:443?security=tls#v\n"
         "hysteria2://p1@a.example:443/?sni=a.example#one\n"
@@ -482,6 +514,11 @@ static void test_limits(void) {
     if (f) fclose(f);
     struct hy2_sub_stats st;
     size_t n = 0;
+    short_read = 1;
+    struct hy2_node *partial = hy2_load_sub(path, &n, &st);
+    CHECK(!partial && !n);
+    free(partial);
+    short_read = 0;
     struct hy2_node *nodes = hy2_load_sub(path, &n, &st);
     unlink(path);
     CHECK(nodes && n == 500 && st.skipped == 0);

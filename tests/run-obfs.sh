@@ -41,19 +41,23 @@ S=obfs-s$$
 C=obfs-c$$
 WORK="$(mktemp -d)"
 PIDS=""
+CREATED=
 
 cleanup() {
     for p in $PIDS; do kill "$p" 2>/dev/null; done
     wait 2>/dev/null
-    for n in "$S" "$C"; do
+    for n in $CREATED; do
         ip netns exec "$n" nft delete table inet steer_obfs 2>/dev/null
         ip netns delete "$n" 2>/dev/null
     done
     rm -rf "$WORK"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 ip netns add "$S" 2>/dev/null || skip "ip netns недоступен"
+CREATED=$S
 ip netns add "$C" || exit 2
+CREATED="$S $C"
 
 fails=0
 verdict() {   # $1 — что проверяли, $2 — 0/1

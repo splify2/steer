@@ -150,6 +150,8 @@ struct qc {
     uint64_t  dg_dropped;       /* датаграммы, выброшенные из очереди, не дойдя до пакета */
 
     int       hs_done;
+    int       close_pending;
+    uint64_t  close_code;
     int       closed;           /* on_closed уже вызвано */
     int       stateless_reset;  /* draining без CONNECTION_CLOSE */
     int       in_cb;            /* внутри колбэка потребителя: qc_free запрещён */
@@ -309,14 +311,18 @@ static struct qc_stream *stream_find(struct qc *q, int64_t id) {
     return NULL;
 }
 
+static void stream_link(struct qc *q, struct qc_stream *s, int64_t id) {
+    s->id = id;
+    s->next = q->streams;
+    q->streams = s;
+}
+
 static struct qc_stream *stream_get(struct qc *q, int64_t id) {
     struct qc_stream *s = stream_find(q, id);
     if (s) return s;
     s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->id = id;
-    s->next = q->streams;
-    q->streams = s;
+    stream_link(q, s, id);
     return s;
 }
 
@@ -344,12 +350,13 @@ static void stream_trim(struct qc_stream *s) {
 }
 
 /* Дописать в буфер потока (место проверил вызывающий). Блоки не двигаются: см. QC_CHUNK. */
-static int stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
+static size_t stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
+    size_t requested = n;
     while (n > 0) {
         struct qc_chunk *c = s->tail;
         if (!c || c->len == QC_CHUNK) {
             c = malloc(sizeof *c);
-            if (!c) return -1;
+            if (!c) break;
             c->next = NULL;
             c->off = s->total;
             c->len = 0;
@@ -364,7 +371,7 @@ static int stream_append(struct qc_stream *s, const uint8_t *d, size_t n) {
         d += k;
         n -= k;
     }
-    return 0;
+    return requested - n;
 }
 
 /* ---- колбэки ngtcp2 -------------------------------------------------------------------------- */
@@ -437,7 +444,7 @@ static int handshake_completed_cb(ngtcp2_conn *conn, void *ud) {
     }
     q->hs_done = 1;
     keepalive_tune(q);
-    if (q->ops.on_handshake) {
+    if (!q->closed && q->ops.on_handshake) {
         q->in_cb++;
         q->ops.on_handshake(q->user);
         q->in_cb--;
@@ -450,7 +457,7 @@ static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, u
     struct qc *q = ud;
     (void)offset; (void)sud;
     if (!stream_get(q, sid)) return NGTCP2_ERR_CALLBACK_FAILURE;
-    if (q->ops.on_stream_data) {
+    if (!q->closed && q->ops.on_stream_data) {
         q->in_cb++;
         q->ops.on_stream_data(q->user, sid, data, datalen, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
         q->in_cb--;
@@ -506,7 +513,7 @@ static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint6
     uint64_t err = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) ? rx_err : 0;
     struct qc_stream *s = stream_find(q, sid);
     if (s) stream_drop(q, s);
-    if (q->ops.on_stream_close) {
+    if (!q->closed && q->ops.on_stream_close) {
         int64_t previous_stream=q->terminal_stream;unsigned previous_flags=q->terminal_flags;
         q->terminal_stream=sid;q->terminal_flags=QC_STREAM_TERMINAL_AVAILABLE;
         if(flags&NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET)q->terminal_flags|=QC_STREAM_RX_RESET;
@@ -561,7 +568,7 @@ static int extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t sid, uint64_t ma
 static int recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data, size_t datalen, void *ud) {
     struct qc *q = ud;
     (void)conn; (void)flags;
-    if (q->ops.on_datagram) {
+    if (!q->closed && q->ops.on_datagram) {
         q->in_cb++;
         q->ops.on_datagram(q->user, data, datalen);
         q->in_cb--;
@@ -814,6 +821,10 @@ static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pk
         ngtcp2_vec v = { .base = g->d, .len = g->n };
         int accepted = 0;
         nw = ngtcp2_conn_writev_datagram(conn, path, pi, dest, destlen, &accepted, 0, 0, &v, 1, ts);
+        /* Размер или запрет DATAGRAM касаются одной посылки. При прочих
+         * ошибках ngtcp2 продолжать писать в соединение нельзя. */
+        if (nw < 0 && nw != NGTCP2_ERR_INVALID_ARGUMENT && nw != NGTCP2_ERR_INVALID_STATE)
+            return nw;
         if (accepted || nw < 0) {
             /* Принята — уходит в пакете. Отвергнута с ошибкой — не влезет и потом (размер пакета
              * упал): выбрасываем, датаграммы ненадёжны, а зацикливаться на ней нельзя. Отказ
@@ -827,11 +838,13 @@ static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pk
     }
 
     /* Потоки по кругу: первый, у кого есть что отдать и кого не держит окно потока. */
-    size_t cnt = 0;
-    for (struct qc_stream *t = q->streams; t; t = t->next) cnt++;
-    struct qc_stream *s = q->rr ? q->rr : q->streams;
+    struct qc_stream *first = q->rr ? q->rr : q->streams;
+    struct qc_stream *next = first;
     /* До рукопожатия потоки отдаются только при 0-RTT: ngtcp2 положит их в пакеты 0-RTT. */
-    for (size_t i = 0; i < cnt && s && (q->hs_done || q->early_ok); i++, s = s->next ? s->next : q->streams) {
+    while (next && (q->hs_done || q->early_ok)) {
+        struct qc_stream *s = next;
+        next = s->next ? s->next : q->streams;
+        if (next == first) next = NULL;
         uint64_t avail = s->total - s->sent;
         int want_fin = s->fin_req && !s->fin_sent;
         if ((avail == 0 && !want_fin) || s->blocked) continue;
@@ -891,8 +904,14 @@ static void peer_closed(struct qc *q) {
     closed(q, QC_CLOSE_PEER, why);
 }
 
+static void send_pending_close(struct qc *q);
+
 /* Отправить всё, что можно сейчас. Возврат — 0 или причина закрытия (<0 из ngtcp2). */
 static int flush(struct qc *q) {
+    /* ngtcp2 запрещает писать пакеты из колбэков. Очереди заберёт внешний
+     * вызов после приёма пачки или обработки таймера. */
+    if (q->in_cb) return 0;
+    if (q->close_pending) send_pending_close(q);
     if (q->closed || !q->conn) return QC_ECLOSED;
     q->credit_dirty = 0;
     if (ngtcp2_conn_in_closing_period(q->conn) || ngtcp2_conn_in_draining_period(q->conn)) return 0;
@@ -1100,6 +1119,7 @@ int qc_on_timer(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
     if (!q->conn) return 0;         /* сервер стенда до первого пакета */
     int rv = ngtcp2_conn_handle_expiry(q->conn, now_ns());
+    if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) { fail_close(q, rv); return QC_ECLOSED; }
     rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) { fail_close(q, rv); return QC_ECLOSED; }
@@ -1140,6 +1160,7 @@ static int rx_dgram(struct qc *q, uint8_t *buf, size_t n, const struct sockaddr_
     };
     ngtcp2_pkt_info pi = { 0 };
     int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, buf, n, now_ns());
+    if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) {
         if (rv == NGTCP2_ERR_DROP_CONN) { closed(q, QC_CLOSE_ERROR, "dropped"); return QC_ECLOSED; }
         fail_close(q, rv);
@@ -1198,8 +1219,8 @@ static int rx_recv(struct qc *q) {
 
 int qc_on_readable(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
-    /* Не больше 256 датаграмм за проход (как было): линия событий потребителя не должна стоять в
-     * одном соединении, остальное её ждёт по уровню (EPOLLIN не гасится). */
+    /* После 256 датаграмм дочитываем только уже принятую пачку. Пустые и обрезанные
+     * тоже считаем, иначе непрерывный приём задержит таймеры и соседние сокеты. */
     for (int budget = 256; budget > 0;) {
         int cnt = rx_recv(q);
         if (cnt == 0) break;
@@ -1213,7 +1234,10 @@ int qc_on_readable(struct qc *q) {
         if (cnt < 0) break;
         for (int m = 0; m < cnt; m++) {
             struct msghdr *mh = &q->rx->mm[m].msg_hdr;
-            if (mh->msg_flags & MSG_TRUNC) continue;    /* не влезла в слот: ngtcp2 такую всё равно не примет */
+            if ((mh->msg_flags & MSG_TRUNC) || !q->rx->mm[m].msg_len) {
+                budget--;
+                continue;
+            }
             uint8_t *base = rx_slot(q, m);
             size_t total = q->rx->mm[m].msg_len;
             size_t seg = q->gro_on ? gro_seg(mh) : 0;
@@ -1238,13 +1262,21 @@ int qc_run(struct qc *q, int timeout_ms) {
         q->epfd = epoll_create1(EPOLL_CLOEXEC);
         if (q->epfd < 0) return QC_ESOCK;
         struct epoll_event ev = { .events = EPOLLIN, .data.fd = q->fd };
-        if (epoll_ctl(q->epfd, EPOLL_CTL_ADD, q->fd, &ev) != 0) return QC_ESOCK;
+        if (epoll_ctl(q->epfd, EPOLL_CTL_ADD, q->fd, &ev) != 0) {
+            close(q->epfd);
+            q->epfd = -1;
+            return QC_ESOCK;
+        }
     }
     int t = qc_timeout_ms(q);
     if (t >= 0 && (timeout_ms < 0 || t < timeout_ms)) timeout_ms = t;
     struct epoll_event ev;
     int r = epoll_wait(q->epfd, &ev, 1, timeout_ms);
-    if (r > 0) return qc_on_readable(q);
+    if (r < 0 && errno != EINTR) return QC_ESOCK;
+    if (r > 0) {
+        int rc = qc_on_readable(q);
+        if (rc || qc_timeout_ms(q) != 0) return rc;
+    }
     /* Срок мог наступить и без пакета; вызов безвреден, если наступил не он: handle_expiry
      * проверяет время сам. */
     return qc_on_timer(q);
@@ -1337,11 +1369,10 @@ static struct qc *qc_alloc(const struct qc_ops *ops, void *user) {
     q->user = user;
     q->txbuf = malloc(QC_TXBUF);
     q->rxbuf = malloc(QC_RXBUF_GRO);
-    q->obuf = malloc(QC_OBUF);
     q->rx = calloc(1, sizeof *q->rx);
     q->gso_ok = 1;
-    if (!q->txbuf || !q->rxbuf || !q->obuf || !q->rx) {
-        free(q->txbuf); free(q->rxbuf); free(q->obuf); free(q->rx); free(q);
+    if (!q->txbuf || !q->rxbuf || !q->rx) {
+        free(q->txbuf); free(q->rxbuf); free(q->rx); free(q);
         return NULL;
     }
     fill_random(q->secret, sizeof q->secret);
@@ -1370,8 +1401,7 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
      * IPv6, и сокет ушёл бы мимо цели напрямую (то же правило у tr_dial, trdial.c, и awg_via_check). */
     if (cfg->mark_required && cfg->sock_mark && q->remote.ss_family == AF_INET6) {
         static int told;
-        if (!told) {
-            told = 1;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
             fprintf(stderr, "steer[warn] via: адрес узла по IPv6 — через выход-цель туннель идёт только по IPv4, "
                             "соединение не открываю: нужен адрес IPv4 или имя с записью A\n");
         }
@@ -1387,6 +1417,7 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
         goto fail;
     }
     if (cfg->filter) q->filter = *cfg->filter;
+    if (q->filter.tx && !(q->obuf = malloc(QC_OBUF))) { rc = QC_ENOMEM; goto fail; }
     if (q->filter.rx && !(q->fbuf = malloc(QC_FILTER_RX_MAX))) { rc = QC_ENOMEM; goto fail; }
     q->flow_manual = cfg->flow_manual;
     if (cfg->pin_sha256) { memcpy(q->pin, cfg->pin_sha256, 32); q->pin_on = 1; }
@@ -1503,25 +1534,24 @@ int qc_handshake_done(const struct qc *q) { return q && q->hs_done; }
 int qc_early_ready(const struct qc *q) { return q && q->early_ok && !q->hs_done && !q->closed; }
 int qc_fd(const struct qc *q) { return q->fd; }
 
-int qc_stream_open(struct qc *q, int64_t *sid) {
+static int stream_open(struct qc *q, int64_t *sid, int uni) {
     if (!q || q->closed) return QC_ECLOSED;
-    if (!q->hs_done && !q->early_ok) return QC_EAGAIN;
-    int rv = ngtcp2_conn_open_bidi_stream(q->conn, sid, NULL);
-    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) return QC_EAGAIN;
-    if (rv != 0) return QC_EQUIC;
-    if (!stream_get(q, *sid)) return QC_ENOMEM;
+    if (!q->hs_done && (uni || !q->early_ok)) return QC_EAGAIN;
+    /* Номер и квоту у пира можно занять только после выделения своей записи. */
+    struct qc_stream *s = calloc(1, sizeof *s);
+    if (!s) return QC_ENOMEM;
+    int rv = uni ? ngtcp2_conn_open_uni_stream(q->conn, sid, NULL)
+                 : ngtcp2_conn_open_bidi_stream(q->conn, sid, NULL);
+    if (rv != 0) {
+        free(s);
+        return rv == NGTCP2_ERR_STREAM_ID_BLOCKED ? QC_EAGAIN : QC_EQUIC;
+    }
+    stream_link(q, s, *sid);
     return 0;
 }
 
-int qc_stream_open_uni(struct qc *q, int64_t *sid) {
-    if (!q || q->closed) return QC_ECLOSED;
-    if (!q->hs_done) return QC_EAGAIN;
-    int rv = ngtcp2_conn_open_uni_stream(q->conn, sid, NULL);
-    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) return QC_EAGAIN;
-    if (rv != 0) return QC_EQUIC;
-    if (!stream_get(q, *sid)) return QC_ENOMEM;
-    return 0;
-}
+int qc_stream_open(struct qc *q, int64_t *sid) { return stream_open(q, sid, 0); }
+int qc_stream_open_uni(struct qc *q, int64_t *sid) { return stream_open(q, sid, 1); }
 
 ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin) {
     if (!q || q->closed) return QC_ECLOSED;
@@ -1538,21 +1568,27 @@ ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, in
     size_t used = (size_t)(s->total - s->acked);
     size_t room = used < q->send_buf ? q->send_buf - used : 0;
     size_t take = n < room ? n : room;
-    if (take > 0 && stream_append(s, d, take) != 0) return QC_ENOMEM;
+    if (take) {
+        take = stream_append(s, d, take);
+        if (!take) return QC_ENOMEM;
+    }
     if (fin && take == n) s->fin_req = 1;
     int rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) fail_close(q, rv);
-    if(s->write_failed)return QC_ENOSTREAM;
+    if (q->closed) return QC_ECLOSED;
+    if (s->write_failed) return QC_ENOSTREAM;
     return (ssize_t)take;
 }
 
 size_t qc_stream_room(const struct qc *q, int64_t sid) {
+    if (!q || q->closed || sid < 0 || ((sid & 2) && (sid & 1) != q->server)) return 0;
     for (const struct qc_stream *s = q->streams; s; s = s->next)
         if (s->id == sid) {
+            if (s->write_failed || s->fin_req) return 0;
             size_t used = (size_t)(s->total - s->acked);
             return used < q->send_buf ? q->send_buf - used : 0;
         }
-    return q->send_buf;
+    return 0;
 }
 
 size_t qc_stream_buffered(const struct qc *q, int64_t sid) {
@@ -1590,30 +1626,39 @@ size_t qc_datagram_max(const struct qc *q) {
 int qc_datagram_send(struct qc *q, const uint8_t *d, size_t n) {
     if (!q || q->closed) return QC_ECLOSED;
     if (!q->hs_done) return QC_EAGAIN;
-    if (n > qc_datagram_max(q)) return QC_ETOOBIG;
+    if (n && !d) return QC_EINVAL;
+    size_t max = qc_datagram_max(q);
+    if (!max || n > max) return QC_ETOOBIG;
     if (q->dg_n >= QC_DG_QUEUE) return QC_EAGAIN;
     uint8_t *c = malloc(n ? n : 1);
     if (!c) return QC_ENOMEM;
-    memcpy(c, d, n);
+    if (n) memcpy(c, d, n);
     struct qc_dg *g = &q->dgq[(q->dg_head + q->dg_n) % QC_DG_QUEUE];
     g->d = c;
     g->n = n;
     q->dg_n++;
     int rv = flush(q);
     if (rv != 0 && rv != QC_ECLOSED) fail_close(q, rv);
-    return 0;
+    return q->closed ? QC_ECLOSED : 0;
 }
 
-void qc_close(struct qc *q, uint64_t app_err) {
-    if (!q || q->closed || !q->conn) return;
+static void send_pending_close(struct qc *q) {
+    q->close_pending = 0;
     ngtcp2_ccerr ce;
     ngtcp2_path_storage ps;
     ngtcp2_pkt_info pi;
     ngtcp2_ccerr_default(&ce);
-    ngtcp2_ccerr_set_application_error(&ce, app_err, NULL, 0);
+    ngtcp2_ccerr_set_application_error(&ce, q->close_code, NULL, 0);
     ngtcp2_path_storage_zero(&ps);
     ngtcp2_ssize n = ngtcp2_conn_write_connection_close(q->conn, &ps.path, &pi, q->txbuf, QC_TXBUF, &ce, now_ns());
     if (n > 0) send_udp(q, q->txbuf, (size_t)n);
+}
+
+void qc_close(struct qc *q, uint64_t app_err) {
+    if (!q || q->closed || !q->conn) return;
+    q->close_pending = 1;
+    q->close_code = app_err;
+    if (!q->in_cb) send_pending_close(q);
     closed(q, QC_CLOSE_LOCAL, "closed by us");
 }
 

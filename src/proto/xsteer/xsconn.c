@@ -270,7 +270,13 @@ uint8_t *xs_conn_ahead(struct xs_conn *c, uint8_t *row, size_t plen, size_t *seg
 }
 
 int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
-    /* ВРЕМЯ ПРИЁМА ОБНОВЛЯЕТ ЧТО УГОДНО, КРОМЕ RST, и это не мелочь оформления.
+    /* Рукопожатие подтверждает именно отправленный SYN. Запоздалый ответ
+     * на старое соединение с тем же портом не продлевает срок нового. */
+    if (!(s->flags & TH_RST) && (c->state == XSC_SYN_SENT || c->state == XSC_SYN_RCVD)) {
+        if (!(s->flags & TH_ACK) || s->ack != c->isn_tx + 1) return 0;
+        if (c->state == XSC_SYN_SENT && !(s->flags & TH_SYN)) return 0;
+    }
+    /* Время приёма обновляет каждый принятый сегмент, кроме RST.
      *
      * RST здесь означает ровно одно: у той стороны нашей сессии НЕТ. Хаб, у которого сессия
      * ушла по простою или который перезапустился, отвечает им на каждый наш сегмент. Номер в
@@ -314,7 +320,6 @@ int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
         return -1;
     }
     if (c->state == XSC_SYN_SENT) {
-        if ((s->flags & (TH_SYN | TH_ACK)) != (TH_SYN | TH_ACK)) return 0;
         c->isn_rx = s->seq;
         c->ack = s->seq + 1;
         c->state = XSC_EST;

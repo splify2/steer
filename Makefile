@@ -120,6 +120,7 @@ test: all ext-syntax $(BUILD)/steer-android $(BUILD)/dnsmatch $(BUILD)/dupmatch 
 	@sh tests/mesh-client-diag.sh "$(BUILD)/steer"
 	@sh tests/specschemamatch.sh
 	@sh tests/tgwsmatch.sh
+	@sh tests/proto-netns-cleanup.sh
 	@BUILD=$(BUILD) sh tests/obfsserver.sh
 	@BUILD=$(BUILD) sh tests/noforward.sh
 	@BUILD=$(BUILD) sh tests/boxenv.sh
@@ -796,22 +797,22 @@ $(BUILD)/tarmatch: tests/tarmatch.c tests/unit.h src/lib/untar.c src/lib/untar.h
 $(BUILD)/hy2match: tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h \
                    src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2.h tests/memcap.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=ftell -o $@ tests/hy2match.c src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2sub.c
 
 # Разбор ссылок и подписки прокси (src/proto/proxy/pxsub.c) — без сети и криптографии, как submatch.
 # sublink.c, sub.c, vless_proto.c и trpath.c — те же общие части, что у разбора vless.
-$(BUILD)/pxsubmatch: tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
+$(BUILD)/pxsubmatch: tests/pxsubmatch.c tests/memcap.h src/proto/proxy/pxsub.c src/proto/proxy/proxy.h src/proto/proxy/pxwire.h \
                    src/proto/vless/sublink.c src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
+	$(CC) $(CFLAGS) -Itests -Wl,--wrap=ftell -o $@ tests/pxsubmatch.c src/proto/proxy/pxsub.c src/proto/vless/sublink.c \
 		src/proto/vless/sub.c src/proto/vless/vless_proto.c src/proto/transport/trpath.c
 
 # Дайлеры прокси (src/proto/proxy: trojan, http) через таблицы dialer_ops — транспорт и хеш подменены
 # заглушками в стенде, поэтому без сети и криптобиблиотеки.
-$(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
+$(BUILD)/pxdialmatch: tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c \
                     src/proto/proxy/proxy.h src/proto/proxy/pxdial.h src/proto/proxy/pxwire.h src/lib/outq.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c
+	$(CC) $(CFLAGS) -Itests -o $@ tests/pxdialmatch.c src/proto/proxy/pxdial.c src/proto/proxy/pxwire.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxhttp.c src/proto/proxy/pxvmess.c src/proto/proxy/pxss.c src/proto/proxy/pxsocks.c -pthread
 
 # Установление сокета до узла (trdial.c) по IPv4 и IPv6: литералы, имя только с AAAA, смешанный набор,
 # кэш победителя с семейством, scope id, UDP (issue #7). Резолвер и connect подменены в самом стенде,
@@ -978,9 +979,10 @@ $(BUILD)/yamlmatch: tests/yamlmatch.c tests/unit.h $(YAML_SRC) src/lib/ynode.h s
 clean:
 	@rm -f $(addprefix $(BUILD)/,client-delivery-steer ctlcall-parse-test ctlcall-parse-asan loopfdmatch watchconfirmmatch)
 	@rm -rf $(BUILD)/hy2-audit
+	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
-	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench \
+	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
 	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
@@ -1338,3 +1340,14 @@ dns-burst-servfail-test: all
 	@if unshare -n true 2>/dev/null; then \
 	    unshare -n sh -ec 'ip link set lo up; exec python3 -B tests/dns_burst_servfail_test.py --binary "$(abspath $(BUILD)/steer)"'; \
 	else echo "dns-burst-servfail-test: нет прав на unshare -n — стенд пропущен"; fi
+
+test: hy2-conn-test
+.PHONY: hy2-conn-test
+hy2-conn-test: $(BUILD)/hy2connmatch
+	@$(BUILD)/hy2connmatch
+$(BUILD)/hy2connmatch: tests/hy2connmatch.c tests/unit.h src/proto/hysteria2/hy2conn.c \
+                       src/proto/hysteria2/hy2wire.c $(wildcard src/proto/hysteria2/*.h) src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Itests -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
+	    -DSTEER_HY2_CONN_TEST tests/hy2connmatch.c src/proto/hysteria2/hy2conn.c \
+	    src/proto/hysteria2/hy2wire.c -pthread

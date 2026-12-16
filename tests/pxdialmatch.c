@@ -8,6 +8,7 @@
 #include <time.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -16,6 +17,7 @@
 
 #include "proxy.h"
 #include "pxdial.h"
+#include "pool.h"
 #include "pxwire.h"
 #include "scrypto.h"
 #include "unit.h"
@@ -34,8 +36,13 @@ static const unsigned char *g_rx;    /* ответ сервера: отдаёт�
 static size_t g_rx_n, g_rx_off, g_rx_chunk = 4096;
 
 time_t stack_now_s(void) { return time(NULL); }
-const char *px_strerror(int rc) { (void)rc; return "?"; }
-int px_stream_open(const struct px_node *n, struct transport *t, int timeout_s) {
+static int probe_window;
+const char *transport_strerror(int rc) { (void)rc; return "?"; }
+int pool_run(const struct tun_out *o, const struct pool_cfg *pc, stack_ready_fn ready, void *arg) {
+    (void)o; (void)pc; (void)ready; (void)arg;
+    abort();
+}
+int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
     (void)n; (void)timeout_s; t->link.fd = 99; return 0;
 }
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {
@@ -56,6 +63,14 @@ size_t transport_out_pending(const struct transport *t) { (void)t; return 0; }
 int transport_out_flush(struct transport *t) { (void)t; return 0; }
 int transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
     (void)t;
+    if (probe_window) {
+        if (g_win == 0) { /* WINDOW_UPDATE без данных приложения */
+            *got = 0;
+            g_win = -1;
+            return 0;
+        }
+        if (!g_tx_n) return TR_ECLOSED;
+    }
     size_t k = g_rx_n - g_rx_off;
     if (!k) return TR_ECLOSED;
     if (k > g_rx_chunk) k = g_rx_chunk;
@@ -71,20 +86,18 @@ int transport_read_zc(struct transport *t, unsigned char *buf, size_t cap,
 int transport_has_data(const struct transport *t) { (void)t; return 0; }
 void transport_moved(struct transport *t) { (void)t; }
 void transport_close(struct transport *t) { t->link.fd = -1; }
+static int g_hash_fail;
 int sc_hash(enum sc_hash h, const void *d, size_t n, unsigned char *out) {
-    (void)h; (void)d; (void)n; memset(out, 0xab, 28); return 0;
+    if (g_hash_fail) return SC_ECRYPTO;
+    (void)h; (void)d; (void)n; memset(out, 0xab, h == SC_MD5 ? 16 : h == SC_SHA224 ? 28 : 32); return 0;
 }
-size_t px_socks_addr(unsigned char *out, int v6, const unsigned char *dst_net, uint16_t dport_host) {
-    size_t al = v6 ? 16 : 4;
-    out[0] = v6 ? 4 : 1; memcpy(out + 1, dst_net, al);
-    out[1 + al] = (unsigned char)(dport_host >> 8); out[2 + al] = (unsigned char)dport_host;
-    return 3 + al;
-}
-
-/* vmess: слой scrypto и вывод ключей (pxwire.c) — заглушки; g_shake_fail — отказ SHAKE128. */
+/* vmess: вызовы scrypto — заглушки; g_shake_fail — отказ SHAKE128. */
 static int g_shake_fail;
+enum { F_OKAY, F_SEAL, F_SHAKE, F_KEY, F_MD5, F_KDF, F_AES };
+static int g_fault;
 size_t sc_aead_key_len(enum sc_aead_alg a) { return a == SC_AES128_GCM ? 16 : 32; }
 int sc_aead_setkey(struct sc_aead *k, enum sc_aead_alg a, const unsigned char *key) {
+    if (g_fault == F_KEY) return SC_ECRYPTO;
     (void)key; k->alg = (int)a; return 0;
 }
 void sc_aead_free(struct sc_aead *k) { k->alg = 0; }
@@ -92,6 +105,7 @@ int sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *a
                  unsigned char *buf, size_t n, unsigned char tag[16]) {
     (void)k; (void)aad_n; (void)buf; (void)n;
     if (!aad) {
+        if (g_fault == F_SEAL) return SC_ECRYPTO;
         if (g_first_cnt < 0) g_first_cnt = (nonce[0] << 8) | nonce[1];
         g_body_seals++;
     }
@@ -105,31 +119,36 @@ int sc_shake128_init(struct sc_shake *s, const void *in, size_t n) {
     (void)in; (void)n; s->ready = !g_shake_fail; return g_shake_fail ? SC_ECRYPTO : 0;
 }
 int sc_shake128_read(struct sc_shake *s, unsigned char *out, size_t n) {
-    if (!s->ready) return SC_EINVAL;
-    memset(out, 0, n); return 0;
+    memset(out, 0, n);
+    return !s->ready || g_fault == F_SHAKE ? SC_EINVAL : 0;
 }
 void sc_shake128_free(struct sc_shake *s) { s->ready = 0; }
-void px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]) { memcpy(cmdkey, uuid, 16); }
-void px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
-                  unsigned char *out, size_t out_n) {
-    (void)paths; (void)npaths; memset(out, key[0], out_n);
+int sc_hash_init(struct sc_hash_ctx *c, enum sc_hash h) {
+    (void)c; (void)h; return g_fault == F_MD5 ? SC_ECRYPTO : 0;
 }
-void px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
-                     unsigned char out[16]) {
-    (void)ts; (void)rand4; memcpy(out, cmdkey, 16);
+int sc_hash_update(struct sc_hash_ctx *c, const void *d, size_t n) {
+    (void)c; (void)d; (void)n; return 0;
 }
-uint32_t px_fnv1a(const unsigned char *p, size_t n) { (void)p; (void)n; return 0; }
-/* shadowsocks: вывод ключей и UDP — заглушки (AEAD-заглушка выше не шифрует: открытый текст на месте). */
-int px_ss_evp_key(const char *pass, unsigned char *key, size_t key_n) { (void)pass; memset(key, 1, key_n); return 0; }
-int px_ss_subkey(const unsigned char *key, size_t key_n, const unsigned char *salt, unsigned char *subkey) {
-    (void)key; (void)salt; memset(subkey, 2, key_n); return 0;
+int sc_hash_final(struct sc_hash_ctx *c, unsigned char *out) {
+    (void)c; memset(out, 1, 16); return 0;
 }
-void px_ss2022_subkey(const unsigned char *psk, size_t key_n, const unsigned char *salt, unsigned char *subkey) {
-    (void)psk; (void)salt; memset(subkey, 3, key_n);
+void sc_hash_free(struct sc_hash_ctx *c) { (void)c; }
+int sc_hmac(enum sc_hash h, const void *key, size_t kn, const void *msg, size_t n, unsigned char *out) {
+    (void)h; (void)key; (void)kn; (void)msg; (void)n;
+    memset(out, 1, 32); return g_fault == F_KDF ? SC_ECRYPTO : 0;
 }
-int px_ss2022_eih(const unsigned char *ipsk, size_t key_n, const unsigned char *upsk,
-                  const unsigned char *salt, unsigned char out[16]) {
-    (void)ipsk; (void)key_n; (void)upsk; (void)salt; memset(out, 4, 16); return 0;
+int sc_aes_block(const unsigned char *key, size_t kn, int dec, const unsigned char in[16], unsigned char out[16]) {
+    (void)key; (void)kn; (void)dec; memcpy(out, in, 16); return g_fault == F_AES ? SC_ECRYPTO : 0;
+}
+int sc_hkdf(enum sc_hash h, const void *salt, size_t sn, const void *ikm, size_t kn,
+            const void *info, size_t in, unsigned char *out, size_t n) {
+    (void)h; (void)salt; (void)sn; (void)ikm; (void)kn; (void)info; (void)in; memset(out, 2, n); return 0;
+}
+void sc_blake3_hash(unsigned char out[32], const void *in, size_t n) {
+    (void)in; (void)n; memset(out, 3, 32);
+}
+void sc_blake3_derive_key(unsigned char *out, size_t n, const void *ctx, size_t cn, const void *m, size_t mn) {
+    (void)ctx; (void)cn; (void)m; (void)mn; memset(out, 4, n);
 }
 /* UDP-сокет узла: g_udp_fd < 0 — не открывается; иначе подменный дескриптор, на который send() ниже
  * не пишет, а считает вызовы и в g_udp_eagain-й по счёту отвечает EAGAIN (0 — никогда). */
@@ -175,10 +194,48 @@ static void trojan_deliver_bytes(const unsigned char *pkt, size_t n, size_t step
     feed_reset(NULL, 0);
     for (size_t o = 0; o < n; o += step)
         ops->deliver(&node, sess, 1, pkt + o, n - o < step ? n - o : step, emit, NULL);
+    ops->close(sess);
     free(sess);
 }
 
 static void test_trojan_udp(void) {
+    {
+        const struct dialer_ops *ops = &proxy_trojan_dialer;
+        struct px_node node = {0};
+        struct flow_key k = { .v6 = 1 };
+        void *s = calloc(1, ops->sess_size);
+        ops->clear(s);
+        g_hash_fail = 1;
+        check("trojan: отказ SHA224", 1, ops->flow_open(&node, s, &k, 1) != 0);
+        g_hash_fail = 0;
+        ops->flow_open(&node, s, &k, 1);
+        static unsigned char big[TUNNEL_BUF + 1];
+        feed_reset(NULL, 0);
+        g_win = 0; g_win_base = 0;
+        check("trojan: окно меньше заголовка", SEND_AGAIN, ops->send(&node, s, &k, 0, big, sizeof big));
+        g_win = 80;
+        check("trojan: окно только на заголовок", SEND_AGAIN, ops->send(&node, s, &k, 0, big, sizeof big));
+        g_win = -1;
+        check("trojan: повтор без второго заголовка", 1,
+              ops->send(&node, s, &k, 0, big, sizeof big) == SEND_OK && g_tx_n == 80 + sizeof big);
+        ops->close(s);
+        ops->clear(s);
+        ops->flow_open(&node, s, &k, 1);
+        static unsigned char batch[20 * 1002];
+        for (size_t i = 0; i < sizeof batch; i += 1002) { batch[i] = 3; batch[i+1] = 232; }
+        feed_reset(NULL, 0);
+        g_win = -1;
+        check("trojan: обрамление всех датаграмм пачки", 1,
+              ops->send(&node, s, &k, 1, batch, sizeof batch) == SEND_OK && g_tx_n == 80 + 20 * 1023);
+        unsigned char pkt[12] = {1,0,0,0,0,0,0,0,0,'\r','\n','x'};
+        ops->deliver(&node, s, 1, pkt, 11, emit, NULL);
+        check("trojan: пустая датаграмма без ожидания следующей", 1, (long)g_em_calls);
+        pkt[8] = 1;
+        pkt[10] = 'x';
+        ops->deliver(&node, s, 1, pkt, 10, emit, NULL);
+        check("trojan: ошибка CRLF на границе чтений", -1, ops->deliver(&node, s, 1, pkt + 10, 2, emit, NULL));
+        ops->close(s); free(s);
+    }
     /* Ответ с адресом-именем (ATYP 3): [3][len][имя][порт][длина(2)][CRLF][данные]. */
     static const unsigned char dom[] = {
         3, 11, 'e','x','a','m','p','l','e','.','c','o','m', 0x00, 0x35,
@@ -251,7 +308,14 @@ static void test_http_early_bytes(void) {
      * Они — начало потока цели и обязаны дойти до клиента. */
     struct px_node n;
     http_node(&n, "", "");
-    static const char resp[] = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0-x\r\n";
+    const char *bad[] = {
+        "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.x 200 OK\r\n\r\n", "HTTP/1.1\r\nX: 200 OK\r\n\r\n"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        check("http: неверная строка статуса", PX_EPROTO, http_connect_with(&n, bad[i], strlen(bad[i]), NULL));
+    const char *ok = "HTTP/1.0 204 No Content\r\n\r\n";
+    check("http: CONNECT принимает 2xx", 0, http_connect_with(&n, ok, strlen(ok), NULL));
+    static const char resp[] = "HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\nHTTP/1.1 200 OK\r\n\r\nSSH-2.0-x\r\n";
     void *sess = NULL;
     check("http: ответ 200 с данными цели — CONNECT прошёл", 0, http_connect_with(&n, resp, sizeof resp - 1, &sess));
     const struct dialer_ops *ops = &proxy_http_dialer;
@@ -307,6 +371,49 @@ static void *vm_open(const struct dialer_ops *ops, struct px_node *n, struct flo
     feed_reset(NULL, 0);
     g_first_cnt = -1; g_body_seals = 0; g_win = -1; g_win_base = 0;
     return sess;
+}
+
+static void test_vmess_faults(void) {
+    const struct dialer_ops *ops = &proxy_vmess_dialer;
+    struct px_node n = { .proto = PX_VMESS, .vmess_sec = VMESS_AES128_GCM };
+    struct flow_key k = {0};
+    const unsigned char msg[] = "abc";
+    int failures[] = {F_SEAL, F_SHAKE, F_MD5, F_KDF, F_AES, F_OKAY};
+    for (size_t i = 0; i < sizeof failures / sizeof *failures; i++) {
+        void *s = vm_open(ops, &n, &k);
+        g_fault = failures[i];
+        g_hash_fail = g_fault == F_OKAY;
+        check("vmess: отказ криптографии, в транспорт ничего не попало", 1,
+              ops->send(&n, s, &k, 0, msg, 3) == SEND_FATAL && !g_tx_n);
+        g_fault = g_hash_fail = 0;
+        ops->close(s); free(s);
+    }
+    for (int i = 0; i < 6; i++) {
+        void *s = vm_open(ops, &n, &k);
+        ops->send(&n, s, &k, 0, msg, 3);
+        unsigned char rx[40] = {0, 4};
+        rx[18] = g_tx[16 + 18 + 8 + 33];
+        rx[39] = 16;
+        if (i == 0) rx[1] = 1;
+        if (i == 1) rx[21] = 1;
+        if (i == 2) rx[0] = 0xff;
+        if (i == 3 || i == 4) g_fault = F_KEY;
+        if (i == 5) g_fault = F_SHAKE;
+        if (i == 4) {
+            g_fault = 0;
+            ops->deliver(&n, s, 0, rx, 18, emit, NULL);
+            g_fault = F_KEY;
+        }
+        check("vmess: ошибка ответа до выдачи данных", -1,
+              ops->deliver(&n, s, 0, rx + (i == 4 ? 18 : 0), i == 4 ? 20 : i == 2 ? 18 : i == 0 ? 35 : i == 5 ? 40 : 38, emit, NULL));
+        g_fault = 0;
+        ops->close(s); free(s);
+    }
+    void *s = vm_open(ops, &n, &k);
+    g_win = 107 + 18 + 3;
+    check("vmess: окно ровно на IPv4 и один кусок", SEND_OK, ops->send(&n, s, &k, 0, msg, 3));
+    g_win = -1;
+    ops->close(s); free(s);
 }
 
 static void test_vmess_window(void) {
@@ -608,6 +715,21 @@ static void test_ss_first_tail(void) {
 /* Отказ окна без единой записи не двигает счётчик nonce: повтор тех же байтов запечатывается теми же
  * номерами, иначе сервер не открыл бы ни одного куска. */
 static void test_ss_again_nonce(void) {
+    {
+        const struct dialer_ops *ops = &proxy_ss_dialer;
+        struct px_node n; struct flow_key k;
+        void *ss = ss_tcp_open(&n, SS_NONE, 0, &k);
+        for (int i = 0; i < 2; i++) {
+            g_win = 0; g_win_base = g_tx_n;
+            check("ss none: повтор при закрытом окне", SEND_AGAIN,
+                  ops->send(&n, ss, &k, 0, (const unsigned char *)"abc", 3));
+            g_win = -1;
+            check("ss none: после открытия окна", SEND_OK,
+                  ops->send(&n, ss, &k, 0, (const unsigned char *)"abc", 3));
+        }
+        check("ss none: адрес ушёл один раз", 1, g_tx_n == 13 && g_tx[0] == 1 && !memcmp(g_tx + 7, "abcabc", 6));
+        ops->close(ss); free(ss);
+    }
     const struct dialer_ops *ops = &proxy_ss_dialer;
     struct px_node n; struct flow_key k;
     void *sess = ss_tcp_open(&n, SS_AES128_GCM, 16, &k);
@@ -636,7 +758,7 @@ static void test_udp_partial(const char *who, const struct dialer_ops *ops, stru
     g_udp_fd = FAKE_UDP_FD;
     int sp[2] = { -1, -1 };
     if (n->proto == PX_SOCKS) {          /* управляющее TCP: выбор метода и ответ ASSOCIATE (0.0.0.0:0) */
-        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
         g_tcp_fd = sp[0];
     }
@@ -664,14 +786,14 @@ static void test_udp_partial(const char *who, const struct dialer_ops *ops, stru
 
 /* socks5: ответ авторизации — версия 1 (RFC 1929), а не 5; пароль принят только при 01 00. */
 static int g_sock_wrote;
-static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user) {
+static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user, int ver) {
     const struct dialer_ops *ops = &proxy_socks_dialer;
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return -999;
     if (write(sp[1], rep, rep_n) != (ssize_t)rep_n) return -999;
     g_tcp_fd = sp[0];
     struct px_node n; memset(&n, 0, sizeof n);
-    n.proto = PX_SOCKS; n.socks_ver = 5;
+    n.proto = PX_SOCKS; n.socks_ver = ver;
     if (with_user) { snprintf(n.user, sizeof n.user, "u"); snprintf(n.pass, sizeof n.pass, "p"); }
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
@@ -691,7 +813,7 @@ static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user) 
 /* Выбор метода, авторизация, ответ CONNECT. */
 static int socks_auth_try_n(unsigned char method, unsigned char ver, unsigned char status, int with_user) {
     unsigned char rep[] = { 5, method, ver, status, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-    return socks_try_rep(rep, sizeof rep, with_user);
+    return socks_try_rep(rep, sizeof rep, with_user, 5);
 }
 
 static int socks_auth_try(unsigned char ver, unsigned char status) {
@@ -729,7 +851,53 @@ static void test_socks_udp_short(void) {
     munmap(m, (size_t)pg * 2);
 }
 
+static void test_udp_read(int socks, int port) {
+    const struct dialer_ops *ops = socks ? &proxy_socks_dialer : &proxy_ss_dialer;
+    struct px_node n = { .proto = socks ? PX_SOCKS : PX_SS, .socks_ver = 5, .ss_method = SS_NONE };
+    struct flow_key k = {0};
+    int dg[2], sp[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dg) || socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) abort();
+    unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, (unsigned char)port };
+    if (write(sp[1], rep, sizeof rep) != sizeof rep) abort();
+    g_tcp_fd = sp[0]; g_udp_fd = dg[0];
+    void *s = calloc(1, ops->sess_size);
+    ops->clear(s);
+    ops->flow_open(&n, s, &k, 1);
+    int rc = ops->connect(&n, s, 2);
+    check("UDP: нужен порт ретранслятора", port ? 0 : PX_EPROTO, rc);
+    if (!rc) {
+        unsigned char buf[64];
+        static unsigned char big[UDP_DGRAM_ABS + 2];
+        const unsigned char *data;
+        size_t got;
+        if (send(dg[1], "", 0, 0) || send(dg[1], big, sizeof big, 0) != sizeof big ||
+            send(dg[1], "x", 1, 0) != 1) abort();
+        check("UDP: пустой пакет не закрывает связь", 0, ops->read(s, buf, sizeof buf, &data, &got));
+        check("UDP: усечённый пакет отброшен", 1, !ops->read(s, buf, sizeof buf, &data, &got) && !got);
+        check("UDP: следующий пакет цел", 1, !ops->read(s, buf, sizeof buf, &data, &got) && got == 1 && *data == 'x');
+    } else close(dg[0]);
+    ops->close(s); free(s);
+    close(dg[1]); close(sp[1]);
+    if (!socks) close(sp[0]);
+    g_tcp_fd = g_udp_fd = -1;
+}
+
 static void test_socks(void) {
+    unsigned char v4[8] = {4, 0x5a};
+    check("socks4: первый байт ответа не ноль", PX_EPROTO, socks_try_rep(v4, sizeof v4, 0, 4));
+    unsigned char empty[] = {5, 0, 5, 0, 0, 3, 0, 0, 1};
+    check("socks5: пустое имя в ответе", PX_EPROTO, socks_try_rep(empty, sizeof empty, 0, 5));
+    test_udp_read(1, 0);
+    test_udp_read(1, 1);
+    test_udp_read(0, 1);
+    unsigned char rsv[] = {5, 0, 5, 0, 1, 1, 0, 0, 0, 0, 0, 1};
+    check("socks5: неверный RSV ответа", PX_EPROTO, socks_try_rep(rsv, sizeof rsv, 0, 5));
+    unsigned char bad[][11] = {{1, 0, 0, 1}, {0, 0, 0, 3, 0}};
+    for (size_t i = 0; i < 2; i++) {
+        g_em_calls = 0;
+        proxy_socks_dialer.deliver(NULL, NULL, 1, bad[i], 11, emit, NULL);
+        check("socks5: неверный RSV или пустое имя в UDP", 0, (long)g_em_calls);
+    }
     test_socks_udp_short();
     check("socks5: авторизация 01 00 принята", 0, socks_auth_try(1, 0));
     check("socks5: ответ авторизации с чужой версией (00 00) — PX_EPROTO", PX_EPROTO, socks_auth_try(0, 0));
@@ -741,7 +909,7 @@ static void test_socks(void) {
     check("socks5: ответ FF (ничего не подошло) — PX_EAUTH", PX_EAUTH, socks_auth_try_n(0xFF, 1, 0, 1));
     {
         unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };    /* метод 00 и сразу ответ CONNECT */
-        check("socks5: имя задано, сервер выбрал 00 — принято", 0, socks_try_rep(rep, sizeof rep, 1));
+        check("socks5: имя задано, сервер выбрал 00 — принято", 0, socks_try_rep(rep, sizeof rep, 1, 5));
     }
     struct px_node n; memset(&n, 0, sizeof n);
     n.proto = PX_SOCKS; n.socks_ver = 5;
@@ -818,7 +986,7 @@ static void test_big_dgram(void) {
         g_udp_fd = FAKE_UDP_FD;
         int sp[2] = { -1, -1 };
         if (!who) {
-            unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+            unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
             g_tcp_fd = sp[0];
         }
@@ -1081,7 +1249,7 @@ static void test_v6_edge(void) {
         n.proto = PX_SOCKS; n.socks_ver = 5;
         void *sess = calloc(1, ops->sess_size);
         int sp[2];
-        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 1 };
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0 || write(sp[1], rep, sizeof rep) != (ssize_t)sizeof rep) return;
         g_tcp_fd = sp[0];
         g_udp_fd = FAKE_UDP_FD;
@@ -1098,7 +1266,40 @@ static void test_v6_edge(void) {
     }
 }
 
+static void test_probe(void) {
+    struct px_node node = { .proto = PX_SS, .ss_method = SS_NONE };
+    char why[128];
+    probe_window = 1;
+    g_win = 0;
+    g_tx_n = g_win_base = g_rx_off = 0;
+    g_rx = (const unsigned char *)"HTTP";
+    g_rx_n = 4;
+    check("проба: после открытия окна запрос повторён", 0,
+          px_probe(&node, 1, why, sizeof why, NULL));
+    check("проба: запрос ушёл один раз с адресом", 1,
+          g_tx_n == 7 + strlen("GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n") &&
+          !memcmp(g_tx + 7, "GET /", 5));
+    probe_window = 0;
+    g_rx_n = g_rx_off = g_tx_n = 0;
+}
+
+/* Освобождение после pthread_join проверяет также LeakSanitizer. */
+static void *scratch_worker(void *arg) {
+    unsigned char *a = px_scratch(0, 65536), *b = px_scratch(1, 200);
+    if (!a || !b || a == b) return NULL;
+    a[65535] = 17;
+    b[0] = 11;
+    b = px_scratch(1, 8192);
+    return b && b[0] == 11 && px_scratch(0, 64) == a && a[65535] == 17 ? arg : NULL;
+}
+
 int main(void) {
+    pthread_t tid;
+    int sentinel;
+    void *result = NULL;
+    if (pthread_create(&tid, NULL, scratch_worker, &sentinel) || pthread_join(tid, &result)) return 2;
+    check("UDP: буферы рабочего независимы и переиспользуются", 1, result == &sentinel);
+    test_probe();
     test_ss_first_tail();
     test_ss_again_nonce();
     test_socks();
@@ -1107,6 +1308,7 @@ int main(void) {
     test_ss_down_room();
     test_vmess_down_room();
     test_vmess_key_fail();
+    test_vmess_faults();
     test_vmess_window();
     test_http_early_bytes();
     test_trojan_udp();

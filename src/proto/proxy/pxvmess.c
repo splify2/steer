@@ -52,15 +52,11 @@ static enum sc_aead_alg vm_alg(uint8_t sec) {
 }
 
 /* Ключ тела: aes — 16 байт как есть; chacha — MD5(k) ‖ MD5(MD5(k)) = 32. */
-static void vm_bodykey(uint8_t sec, const unsigned char k16[16], unsigned char out[32], size_t *n) {
-    if (sec == 4) {
-        sc_hash(SC_MD5, k16, 16, out);
-        sc_hash(SC_MD5, out, 16, out + 16);
-        *n = 32;
-    } else {
-        memcpy(out, k16, 16);
-        *n = 16;
-    }
+static int vm_bodykey(uint8_t sec, const unsigned char k16[16], unsigned char out[32]) {
+    if (sec == 4)
+        return sc_hash(SC_MD5, k16, 16, out) || sc_hash(SC_MD5, out, 16, out + 16);
+    memcpy(out, k16, 16);
+    return 0;
 }
 
 static void vm_clear(void *sess) {
@@ -118,7 +114,7 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
     if (getrandom(bodykey, 16, 0) != 16 || getrandom(bodyiv, 16, 0) != 16) return 0;
     const unsigned char *rand4 = rnd, *connnonce = rnd + 4;
     s->respv = rnd[12];
-    px_vmess_cmdkey(n->vmess_id, cmdkey);
+    if (px_vmess_cmdkey(n->vmess_id, cmdkey)) return 0;
 
     /* Заголовок: 41 байт до адреса, адрес (4 или 16), четыре байта FNV-1a. */
     size_t al = s->v6 ? 16 : 4, hl = 41 + al + 4;
@@ -139,18 +135,18 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
     H[hl - 2] = (unsigned char)(f >> 8); H[hl - 1] = (unsigned char)f;
 
     unsigned char authid[16];
-    px_vmess_authid(cmdkey, (uint64_t)time(NULL), rand4, authid);
+    if (px_vmess_authid(cmdkey, (uint64_t)time(NULL), rand4, authid)) return 0;
 
     struct px_kdf_path pl[3] = { { NULL, 0 }, { authid, 16 }, { connnonce, 8 } };
     unsigned char lenkey[16], lennonce[12], hdrkey[16], hdrnonce[12];
     pl[0].p = (const unsigned char *)"VMess Header AEAD Key_Length"; pl[0].n = 28;
-    px_vmess_kdf(cmdkey, pl, 3, lenkey, 16);
+    if (px_vmess_kdf(cmdkey, pl, 3, lenkey, 16)) return 0;
     pl[0].p = (const unsigned char *)"VMess Header AEAD Nonce_Length"; pl[0].n = 30;
-    px_vmess_kdf(cmdkey, pl, 3, lennonce, 12);
+    if (px_vmess_kdf(cmdkey, pl, 3, lennonce, 12)) return 0;
     pl[0].p = (const unsigned char *)"VMess Header AEAD Key"; pl[0].n = 21;
-    px_vmess_kdf(cmdkey, pl, 3, hdrkey, 16);
+    if (px_vmess_kdf(cmdkey, pl, 3, hdrkey, 16)) return 0;
     pl[0].p = (const unsigned char *)"VMess Header AEAD Nonce"; pl[0].n = 23;
-    px_vmess_kdf(cmdkey, pl, 3, hdrnonce, 12);
+    if (px_vmess_kdf(cmdkey, pl, 3, hdrnonce, 12)) return 0;
 
     if (cap < 16u + 18u + 8u + hl + 16u) return 0;
     size_t o = 0;
@@ -175,18 +171,20 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
     o += hl + 16;
 
     /* Ключи тела (send) и ответа (recv). */
-    unsigned char bk[32]; size_t bkn;
-    vm_bodykey(s->sec, bodykey, bk, &bkn);
+    unsigned char bk[32];
+    if (vm_bodykey(s->sec, bodykey, bk)) return 0;
     if (sc_aead_setkey(&s->benc, vm_alg(s->sec), bk) != 0) return 0;
     s->has_benc = 1;
     memcpy(s->biv, bodyiv, 16);
     if (sc_shake128_init(&s->smask, bodyiv, 16) != 0) return 0;
     s->has_smask = 1;
 
-    unsigned char rbk[16], rbiv[16], rbk32[32], full[32]; size_t rbkn;
-    sc_hash(SC_SHA256, bodykey, 16, full); memcpy(rbk, full, 16);   /* respBodyKey = SHA256(bodyKey)[:16] */
-    sc_hash(SC_SHA256, bodyiv, 16, full); memcpy(rbiv, full, 16);   /* respBodyIV  = SHA256(bodyIV)[:16] */
-    vm_bodykey(s->sec, rbk, rbk32, &rbkn);
+    unsigned char rbk[16], rbiv[16], rbk32[32], full[32];
+    if (sc_hash(SC_SHA256, bodykey, 16, full)) return 0;
+    memcpy(rbk, full, 16);   /* respBodyKey = SHA256(bodyKey)[:16] */
+    if (sc_hash(SC_SHA256, bodyiv, 16, full)) return 0;
+    memcpy(rbiv, full, 16);   /* respBodyIV  = SHA256(bodyIV)[:16] */
+    if (vm_bodykey(s->sec, rbk, rbk32)) return 0;
     if (sc_aead_setkey(&s->bdec, vm_alg(s->sec), rbk32) != 0) return 0;
     s->has_bdec = 1;
     memcpy(s->riv, rbiv, 16);
@@ -195,14 +193,13 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
 
     struct px_kdf_path rp[1];
     rp[0].p = (const unsigned char *)"AEAD Resp Header Len Key"; rp[0].n = 24;
-    px_vmess_kdf(rbk, rp, 1, s->rkey_len, 16);
+    if (px_vmess_kdf(rbk, rp, 1, s->rkey_len, 16)) return 0;
     rp[0].p = (const unsigned char *)"AEAD Resp Header Len IV"; rp[0].n = 23;
-    px_vmess_kdf(rbiv, rp, 1, s->riv_len, 12);
+    if (px_vmess_kdf(rbiv, rp, 1, s->riv_len, 12)) return 0;
     rp[0].p = (const unsigned char *)"AEAD Resp Header Key"; rp[0].n = 20;
-    px_vmess_kdf(rbk, rp, 1, s->rkey, 16);
+    if (px_vmess_kdf(rbk, rp, 1, s->rkey, 16)) return 0;
     rp[0].p = (const unsigned char *)"AEAD Resp Header IV"; rp[0].n = 19;
-    px_vmess_kdf(rbiv, rp, 1, s->riv_k, 12);
-    (void)rbkn;
+    if (px_vmess_kdf(rbiv, rp, 1, s->riv_k, 12)) return 0;
     return o;
 }
 
@@ -214,11 +211,11 @@ static size_t vm_seal_chunk(struct vmess_sess *s, const unsigned char *p, size_t
     memcpy(nonce + 2, s->biv + 2, 10);
     size_t L = n + 16;
     unsigned char mask[2];
-    sc_shake128_read(&s->smask, mask, 2);
+    if (sc_shake128_read(&s->smask, mask, 2)) return 0;
     out[0] = (unsigned char)((L >> 8) ^ mask[0]);
     out[1] = (unsigned char)(L ^ mask[1]);
     memcpy(out + 2, p, n);
-    sc_aead_seal(&s->benc, nonce, NULL, 0, out + 2, n, out + 2 + n);
+    if (sc_aead_seal(&s->benc, nonce, NULL, 0, out + 2, n, out + 2 + n)) return 0;
     s->send_count++;
     return 2 + L;
 }
@@ -233,7 +230,7 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
      * Считаем до любой правки состояния: счётчик кусков и маска SHAKE двигаются при запечатывании
      * и назад не откатываются, а повтор после SEND_AGAIN обязан дать те же байты. Окно не вместило
      * всё — отказ до запечатывания, на провод ничего не ушло. */
-    size_t total = s->header_sent ? 0 : VM_REQ_LEN;
+    size_t total = s->header_sent ? 0 : VM_REQ_LEN - (s->v6 ? 0u : 12u);
     if (udp) {
         const unsigned char *p = data; size_t left = n;
         while (left >= 2) {
@@ -266,7 +263,9 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                 if (transport_write(&s->t, out, o)) return SEND_FATAL;
                 o = 0;
             }
-            o += vm_seal_chunk(s, p, dl, out + o);
+            size_t sealed = vm_seal_chunk(s, p, dl, out + o);
+            if (!sealed) return SEND_FATAL;
+            o += sealed;
             p += dl; left -= dl;
         }
     } else {
@@ -276,7 +275,9 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                 if (transport_write(&s->t, out, o)) return SEND_FATAL;
                 o = 0;
             }
-            o += vm_seal_chunk(s, data, t, out + o);
+            size_t sealed = vm_seal_chunk(s, data, t, out + o);
+            if (!sealed) return SEND_FATAL;
+            o += sealed;
             data += t; n -= t;
         }
     }
@@ -320,26 +321,28 @@ static int vm_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         if (s->acc_n < s->want) return 0;
         if (s->rx == RH_LEN) {
             struct sc_aead a;
-            sc_aead_setkey(&a, SC_AES128_GCM, s->rkey_len);
+            if (sc_aead_setkey(&a, SC_AES128_GCM, s->rkey_len)) return -1;
             int rc = sc_aead_open(&a, s->riv_len, NULL, 0, s->acc, 2, s->acc + 2);
             sc_aead_free(&a);
             if (rc) return -1;
             s->want = (((size_t)s->acc[0] << 8) | s->acc[1]) + 16;
             s->acc_n = 0;
+            /* Четыре байта заголовка и команда с однобайтной длиной. */
+            if (s->want < 4 + 16 || s->want > 4 + 255 + 16) return -1;
             s->rx = RH_HDR;
         } else if (s->rx == RH_HDR) {
             struct sc_aead a;
             size_t hl = s->want - 16;
-            sc_aead_setkey(&a, SC_AES128_GCM, s->rkey);
+            if (sc_aead_setkey(&a, SC_AES128_GCM, s->rkey)) return -1;
             int rc = sc_aead_open(&a, s->riv_k, NULL, 0, s->acc, hl, s->acc + hl);
             sc_aead_free(&a);
-            if (rc || hl < 1 || s->acc[0] != s->respv) return -1;
+            if (rc || hl != 4u + s->acc[3] || s->acc[0] != s->respv) return -1;
             s->acc_n = 0;
             s->rx = RH_BODY;
             s->want = 2;                 /* длина первого куска */
         } else if (s->want == 2) {       /* RH_BODY: длина куска */
             unsigned char mask[2];
-            sc_shake128_read(&s->rmask, mask, 2);
+            if (sc_shake128_read(&s->rmask, mask, 2)) return -1;
             size_t L = (((size_t)(s->acc[0] ^ mask[0])) << 8) | (s->acc[1] ^ mask[1]);
             if (L < 16 || L > sizeof s->acc) return -1;
             s->acc_n = 0;

@@ -55,6 +55,7 @@ build/dupfragmatch
 build/h2match
 build/submatch
 build/hy2match
+build/hy2connmatch
 build/subfetchmatch
 build/fwmatch
 build/obfsmatch

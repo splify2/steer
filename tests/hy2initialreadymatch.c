@@ -13,7 +13,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "plugkit.h"
 void hy2_test_watch_start(const struct hy2_node *, const int *, size_t, int, int, const char *);
+void hy2_test_ready(const struct hy2_node *, const int *, const char *);
+
+void hy2c_refresh_addr(void) { abort(); }
+void hy2c_status(struct hy2c_status *s) { (void)s; abort(); }
+const struct pk_out *pk_out(void) { abort(); }
+int pk_status_write(const struct pk_out *o, const char *json) { (void)o; (void)json; abort(); }
+static int detached;
+int __wrap_pthread_detach(pthread_t t) { (void)t; detached++; return 0; }
 
 static int step[2], reply[2], events[2];
 static int fail_create;
@@ -95,12 +104,14 @@ static void run(enum scenario scenario) {
     snprintf(fd, sizeof(fd), "%d", events[1]);
     assert(setenv("STEER_EVENT_FD", fd, 1) == 0);
     fail_create = scenario == NO_WATCHER;
-    hy2_test_watch_start(&node, &id, 1, 0, scenario == CHECKED, "hy");
     if (fail_create) {
+        hy2_test_ready(&node, &id, "hy");
+        assert(!detached);
         expect_events("{\"ev\":\"up\",\"dev\":\"hy\"}\n"); /* Device only; no watch verdict. */
         hy2_watch_seen(0); kick(); expect_events("");
         return;
     }
+    hy2_test_watch_start(&node, &id, 1, 0, scenario == CHECKED, "hy");
     if (scenario == CHECKED) {
         at('I'); /* No extra probe on startup. */
     } else {

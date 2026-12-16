@@ -64,7 +64,7 @@
 #include "xswire.h"
 
 /* Одна запись целиком: заголовок, полная нагрузка и тег. */
-#define XS_STREAM_REC_MAX (XS_REC_HDR + XS_MAX_RECORD + XS_TAG)
+#define XS_STREAM_REC_MAX (XS_REC_HDR + XS_MAX_RECORD)
 
 /* Буфер чтения — шестьдесят четыре килобайта.
  *

@@ -374,5 +374,24 @@ int main(void) {
         check("законный RST на сдвинутом номере сессию снимает", -1, xs_conn_on_seg(&c, &r, t0));
     }
 
+    {
+        struct xs_conn c;
+        conn_ready(&c, t0);
+        c.state = XSC_SYN_SENT;
+        c.isn_tx = 7; c.seq = 8;
+        struct obfs_seg s = { .flags = TH_SYN | TH_ACK, .seq = 17, .ack = 6 };
+        xs_conn_on_seg(&c, &s, t0 + 1);
+        check("чужой SYN-ACK не меняет состояние", 1, c.state == XSC_SYN_SENT && c.last_rx == t0);
+        s.ack = 8;
+        xs_conn_on_seg(&c, &s, t0 + 2);
+        check("свой SYN-ACK принят", 1, c.state == XSC_EST && c.ack == 18);
+        c.state = XSC_SYN_RCVD;
+        s.flags = TH_ACK; s.ack = 6;
+        xs_conn_on_seg(&c, &s, t0 + 3);
+        check("чужой ACK не подтверждает SYN", XSC_SYN_RCVD, c.state);
+        s.ack = 8;
+        xs_conn_on_seg(&c, &s, t0 + 4);
+        check("свой ACK подтверждает SYN", XSC_EST, c.state);
+    }
     return unit_done("xsconnmatch");
 }

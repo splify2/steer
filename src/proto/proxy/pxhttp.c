@@ -95,7 +95,7 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
     if (transport_write(&s->t, (const unsigned char *)req, (size_t)rl)) return TR_EIO;
 
     char resp[HT_RESP_MAX];
-    size_t rn = 0;
+    size_t rn = 0, hl = 0;
     int64_t deadline_ms;
     { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
       deadline_ms = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000; }
@@ -106,7 +106,25 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
         if (got) {
             rn += got;
             resp[rn] = '\0';
-            if (strstr(resp, "\r\n\r\n")) break;
+            /* У CONNECT любой 2xx открывает туннель. Промежуточные ответы
+             * вместе с конечным должны поместиться в тот же буфер. */
+            char *end;
+            while ((end = strstr(resp + hl, "\r\n\r\n")) != NULL) {
+                const char *line = resp + hl;
+                if (end - line < 12 || memcmp(line, "HTTP/1.", 7) ||
+                    (line[7] != '0' && line[7] != '1') || line[8] != ' ' ||
+                    line[9] < '1' || line[9] > '5' || line[10] < '0' || line[10] > '9' ||
+                    line[11] < '0' || line[11] > '9' ||
+                    (line[12] != ' ' && !(line[12] == '\r' && line[13] == '\n'))) return PX_EPROTO;
+                hl = (size_t)(end - resp) + 4;
+                if (line[9] == '1' && memcmp(line + 9, "101", 3)) continue;
+                if (line[9] != '2') return PX_EADDR;
+                /* Цель могла заговорить первой, например SSH или SMTP. */
+                s->pend_off = 0;
+                s->pend_n = (uint16_t)(rn - hl);
+                memcpy(s->pend, resp + hl, rn - hl);
+                return 0;
+            }
             if (rn >= sizeof resp - 1) return PX_EPROTO;
             continue;
         }
@@ -115,17 +133,7 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
         struct pollfd pw = { .fd = transport_fd(&s->t), .events = POLLIN };
         poll(&pw, 1, 200);
     }
-    /* «HTTP/1.1 200 …» */
-    if (strncmp(resp, "HTTP/1.", 7) != 0) return PX_EPROTO;
-    const char *sp = strchr(resp, ' ');
-    if (!sp || sp[1] != '2' || sp[2] != '0' || sp[3] != '0') return PX_EADDR;
-    /* Что пришло за пустой строкой — уже поток цели (сервер, который говорит первым: SSH, SMTP);
-     * его отдаёт первое чтение (ht_read), а не выбрасывает рукопожатие. */
-    size_t hl = (size_t)(strstr(resp, "\r\n\r\n") - resp) + 4;
-    s->pend_off = 0;
-    s->pend_n = (uint16_t)(rn - hl);
-    memcpy(s->pend, resp + hl, rn - hl);
-    return 0;
+
 }
 
 static int ht_connect(const void *ctx, void *sess, int timeout_s) {

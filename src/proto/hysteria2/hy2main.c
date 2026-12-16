@@ -706,9 +706,11 @@ struct ready_arg {
  * (docs/ctl.md); без демона его не ставит никто — об этом одна строка в журнал. */
 static void h2_ready(void *arg, const char *dev) {
     const struct ready_arg *ra = arg;
-    static pthread_t st;
-    pthread_create(&st, NULL, state_thread, NULL);
-    pthread_detach(st);
+    pthread_t st;
+    int err = pthread_create(&st, NULL, state_thread, NULL);
+    if (!err) pthread_detach(st);
+    else fprintf(stderr, LOG_W2 "поток состояния не создался (%s) — состояние и адрес узла "
+                                "не будут обновляться\n", strerror(err));
     watch_start(ra->nodes, ra->sel, ra->sel_n, ra->cur, ra->checked, dev);
     if (geo_trace_exit && !getenv("STEER_NO_EXIT_TRACE") && dev && dev[0]) {
         static char gdev[16];
@@ -720,6 +722,13 @@ static void h2_ready(void *arg, const char *dev) {
         fprintf(stderr, LOG_I2 "%s поднят; маршрут выхода к нему ставит демон — без демона "
                         "таблица выхода не тронута\n", dev);
 }
+
+#ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_ready(const struct hy2_node *node, const int *id, const char *dev) {
+    struct ready_arg args = { node, id, 1, 0, 0 };
+    h2_ready(&args, dev);
+}
+#endif
 
 static const char *g_race_out;
 static void hy_race_start(void *arg, int id, size_t k, size_t n) {

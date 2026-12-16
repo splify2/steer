@@ -150,7 +150,7 @@ int xs_stream_recv(struct xs_stream *st, const uint8_t **hdr, const uint8_t **bo
     /* Пустая запись (keepalive) это тег без нагрузки, то есть ровно XS_TAG. Меньше — не наша
      * запись; больше предела — тоже: восемь килобайт пишет в одну запись настоящий xhttp, и
      * принимать больше значило бы принимать то, чего сами не отправляем. */
-    if (n < XS_TAG || n > XS_MAX_RECORD + XS_TAG) return -2;
+    if (n < XS_TAG || n > XS_MAX_RECORD) return -2;
     rc = xs_stream_peek(st, XS_REC_HDR + n, &h);
     if (rc <= 0) return rc;
     *rel = st->rx_off;
