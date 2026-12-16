@@ -32,7 +32,7 @@ def public(key):
 
 
 @contextlib.contextmanager
-def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None, mux=False):
+def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None, mux=False, encryption="none"):
     with local_socket(socket.SOCK_STREAM, V4) as reserve:
         port = reserve.getsockname()[1]
     if sing:
@@ -54,7 +54,7 @@ def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identit
         if ca:
             stream.update(security="tls", tlsSettings=dict(serverName=name, minVersion="1.3",
                           disableSystemRoot=True, certificates=[dict(usage="verify", certificateFile=str(ca))]))
-        user = dict(id=identity, encryption="none")
+        user = dict(id=identity, encryption=encryption)
         if vision:
             user["flow"] = "xtls-rprx-vision"
         node = dict(address=V4, port=listener, users=[user])
@@ -146,9 +146,9 @@ def visions(args, reality, pbk, directory):
 
 
 @contextlib.contextmanager
-def single_pipe(listener):
-    # The independent client can use only one transport connection. A
-    # second connect would remain queued, and is also checked explicitly.
+def transport_gate(listener, sizes=None):
+    # Accept a fixed number of connections and check the queue for extras.
+    # For 0-RTT compare bytes upstream before the first server byte.
     with local_socket(socket.SOCK_STREAM, V4) as gate:
         gate.listen()
         gate.settimeout(4)
@@ -157,15 +157,25 @@ def single_pipe(listener):
 
         def forward():
             try:
-                with gate.accept()[0] as peer, connect(listener) as upstream:
-                    peer.settimeout(4)
-                    sockets = (peer, upstream)
-                    while not stop.is_set():
-                        for s in select.select(sockets, [], [], 0.1)[0]:
-                            data = s.recv(16384)
-                            if not data:
-                                return
-                            (upstream if s is peer else peer).sendall(data)
+                for _ in range(1 if sizes is None else 2):
+                    with gate.accept()[0] as peer, connect(listener) as upstream:
+                        peer.settimeout(4)
+                        sockets = (peer, upstream)
+                        done = False
+                        first = True
+                        count = 0
+                        while not done and not stop.is_set():
+                            for s in select.select(sockets, [], [], 0.1)[0]:
+                                data = s.recv(16384)
+                                if not data:
+                                    done = True
+                                    break
+                                if s is peer:
+                                    count += len(data)
+                                elif sizes is not None and first:
+                                    sizes.append(count)
+                                    first = False
+                                (upstream if s is peer else peer).sendall(data)
             except OSError as exc:
                 if not stop.is_set():
                     errors.append(exc)
@@ -174,7 +184,7 @@ def single_pipe(listener):
         worker.start()
         try:
             yield gate.getsockname()[1]
-            assert not select.select([gate], [], [], 0)[0], "extra TCP connection bypassed mux"
+            assert not select.select([gate], [], [], 0)[0], "unexpected extra TCP connection"
         finally:
             stop.set()
             worker.join(6)
@@ -182,7 +192,7 @@ def single_pipe(listener):
 
 
 def multiplex(binary, xray, env, **settings):
-    with host(binary, extra_env=dict(env, STEER_LAB_MUX="1")) as listener, single_pipe(listener) as gate:
+    with host(binary, extra_env=dict(env, STEER_LAB_MUX="1")) as listener, transport_gate(listener) as gate:
         with client(xray, gate, mux=True, **settings) as proxy, server() as port, contextlib.ExitStack() as stack:
             peers = []
             for i in range(4):
@@ -241,6 +251,46 @@ def mux_edges(binary):
         assert not select.select([sink],[],[],0.1)[0]
 
 
+def encrypted(args, directory, reality, pbk):
+    private = os.urandom(32)
+    pub = public(private)
+    pair = subprocess.check_output([args.xray, "mlkem768"], text=True, timeout=5)
+    keys = dict(line.split(": ", 1) for line in pair.splitlines() if ": " in line)
+    seed = base64.urlsafe_b64decode(keys["Seed"] + "==")
+    assert len(seed) == 64
+    tls = dict(ENV, STEER_LAB_CERT=str(directory/"leaf.pem"), STEER_LAB_KEY=str(directory/"leaf.key"))
+    for mode in ("native", "xorpub", "random"):
+        for transport, base, extra, secrets, public_keys, rtt in (
+            ("TCP", ENV, {}, private.hex(), pub, "0rtt"),
+            ("TLS", tls, dict(ca=directory/"good.pem"), seed.hex(), keys["Client"], "1rtt"),
+            ("REALITY", reality, dict(pbk=pbk), ",".join((private.hex(), seed.hex(), private.hex())),
+             ".".join((pub, keys["Client"], pub)), "0rtt"),
+        ):
+            env = dict(base, STEER_LAB_XUDP="1", STEER_LAB_VENC_MODE=mode, STEER_LAB_VENC_KEYS=secrets)
+            if rtt == "0rtt":
+                env["STEER_LAB_VENC_TICKETS"] = "1"
+            enc = f"mlkem768x25519plus.{mode}.{rtt}.{public_keys}"
+            with host(args.tls, extra_env=env) as listener:
+                with client(args.xray, listener, encryption=enc, **extra) as proxy, server() as dst:
+                    for _ in range(2):
+                        tcp(proxy, dst, strict=False)
+                    if transport == "TCP":
+                        datagrams(proxy)
+                if transport == "TCP":
+                    sizes = []
+                    with transport_gate(listener, sizes) as gate, server() as dst, client(args.xray, gate, encryption=enc) as proxy:
+                        for _ in range(2):
+                            with connect(proxy) as s:
+                                login(s)
+                                assert command(s, 1, address(V4, dst))[0] == 0
+                                s.sendall(b"short")
+                                assert exact(s, 5) == b"short"
+                    assert len(sizes) == 2 and sizes[0] >= 1298 and 98 < sizes[1] < 256, sizes
+                    denied(args.xray, listener, encryption=enc.replace(pub,public(os.urandom(32))))
+                    denied(args.xray, listener)
+                print("Xray encryption", transport, mode, rtt, "passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("plain", "tls", "xray", "sing", "legacy"):
@@ -254,6 +304,7 @@ def main():
                STEER_LAB_REALITY_ID=SID)
     with tempfile.TemporaryDirectory() as td:
         certs(Path(td))
+        encrypted(args, Path(td), env, public(key))
         mux_edges(args.plain)
         multiplex(args.plain, args.xray, ENV)
         multiplex(args.tls, args.xray, env, pbk=public(key))

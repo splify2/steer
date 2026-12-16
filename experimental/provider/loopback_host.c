@@ -1979,7 +1979,9 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     if (!h.tls_server) return 2;
 #elif defined(STEER_LAB_VLESS_D1)
     if (getenv("STEER_LAB_VISION") || getenv("STEER_LAB_REALITY_KEY") ||
-        getenv("STEER_LAB_REALITY_ID") || getenv("STEER_LAB_REALITY_SNI")) return 2;
+        getenv("STEER_LAB_REALITY_ID") || getenv("STEER_LAB_REALITY_SNI") ||
+        getenv("STEER_LAB_VENC_KEYS") || getenv("STEER_LAB_VENC_MODE") ||
+        getenv("STEER_LAB_VENC_TICKETS")) return 2;
 #endif
     if (!initialize_cli(&h, clients)) goto cleanup;
 #ifdef STEER_LAB_VLESS_D1

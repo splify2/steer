@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "lab_tls.h"
 #include "lab_reality.h"
+#include "lab_venc.h"
 #include "vision.h"
 #include "wipe.h"
 #include <string.h>
@@ -12,7 +13,11 @@
 #include <sys/socket.h>
 #include <wolfssl/ssl.h>
 
-struct steer_lab_tls_server { WOLFSSL_CTX *ctx; struct lab_reality_config *reality; };
+struct steer_lab_tls_server {
+    WOLFSSL_CTX *ctx;
+    struct lab_reality_config *reality;
+    struct lab_venc_config *venc;
+};
 struct vision_flow {
     struct vision frames;
     uint8_t out[16384];
@@ -25,6 +30,7 @@ struct steer_lab_tls {
     WOLFSSL *ssl;
     struct lab_reality *reality;
     struct vision_flow *flow;
+    struct lab_venc *venc;
     int fd, accepted;
 };
 
@@ -50,9 +56,13 @@ static int transmit(WOLFSSL *ssl, char *buf, int size, void *arg)
 }
 void steer_lab_tls_server_free(struct steer_lab_tls_server *s)
 {
-    if (s) { lab_reality_clear(s->reality); if (s->ctx) wolfSSL_CTX_free(s->ctx); free(s); }
+    if (!s) return;
+    lab_venc_clear(s->venc);
+    lab_reality_clear(s->reality);
+    if (s->ctx) wolfSSL_CTX_free(s->ctx);
+    free(s);
 }
-struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const char *key)
+static struct steer_lab_tls_server *transport_create(const char *cert, const char *key)
 {
     struct steer_draft_tls_material m = {0};
     struct steer_lab_tls_server *s = NULL;
@@ -64,6 +74,7 @@ struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const
         if (!s->reality) { free(s); return NULL; }
         return s;
     }
+    if (!cert && !key && getenv("STEER_LAB_VENC_KEYS")) return calloc(1,sizeof *s);
     if (!cert || !key || steer_draft_tls_material_load(cert, key, &m)) return NULL;
     s = calloc(1, sizeof(*s));
     if (s) s->ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
@@ -81,18 +92,39 @@ struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const
     steer_draft_tls_material_clear(&m);
     return s;
 }
+struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const char *key)
+{
+    struct steer_lab_tls_server *s = transport_create(cert,key);
+    const char *keys = getenv("STEER_LAB_VENC_KEYS"), *mode = getenv("STEER_LAB_VENC_MODE");
+    const char *tickets = getenv("STEER_LAB_VENC_TICKETS");
+    if (s && (keys || mode || tickets)) {
+        if (getenv("STEER_LAB_VISION") || (tickets && strcmp(tickets,"1")) ||
+            !(s->venc = lab_venc_configure(keys,mode,tickets != NULL))) {
+            steer_lab_tls_server_free(s);
+            return NULL;
+        }
+    }
+    return s;
+}
+static int protected_io(struct steer_lab_tls *, int, uint8_t *, uint32_t, uint32_t *);
+static int raw_io(struct steer_lab_tls *, int, uint8_t *, uint32_t, uint32_t *);
 struct steer_lab_tls *steer_lab_tls_open(struct steer_lab_tls_server *s, int fd)
 {
     struct steer_lab_tls *tls = calloc(1, sizeof(*tls));
     if (!tls) return NULL;
     tls->fd = fd;
+    if (s->venc && !(tls->venc = lab_venc_open(s->venc,tls,
+                      s->reality || s->ctx ? protected_io : raw_io))) {
+        free(tls); return NULL;
+    }
     if (s->reality) {
         tls->reality = lab_reality_open(s->reality,fd);
-        if (!tls->reality) { free(tls); return NULL; }
+        if (!tls->reality) { steer_lab_tls_close(tls); return NULL; }
         return tls;
     }
+    if (!s->ctx) return tls;
     tls->ssl = wolfSSL_new(s->ctx);
-    if (!tls->ssl) { free(tls); return NULL; }
+    if (!tls->ssl) { steer_lab_tls_close(tls); return NULL; }
     wolfSSL_SetIOReadCtx(tls->ssl, tls);
     wolfSSL_SetIOWriteCtx(tls->ssl, tls);
     return tls;
@@ -101,6 +133,7 @@ void steer_lab_tls_close(struct steer_lab_tls *tls)
 {
     if (!tls) return;
     if (tls->flow) { steer_wipe(tls->flow,sizeof *tls->flow); free(tls->flow); }
+    lab_venc_close(tls->venc);
     lab_reality_close(tls->reality);
     if (tls->ssl) wolfSSL_free(tls->ssl);
     free(tls);
@@ -109,6 +142,7 @@ int steer_lab_tls_shutdown(struct steer_lab_tls *tls)
 {
     if (tls->flow && tls->flow->direct) return 1;
     if (tls->reality) return lab_reality_shutdown(tls->reality);
+    if (!tls->ssl) return 1;
     int rc = wolfSSL_shutdown(tls->ssl);
     return rc == WOLFSSL_SUCCESS || rc == WOLFSSL_SHUTDOWN_NOT_DONE;
 }
@@ -199,6 +233,7 @@ int steer_lab_tls_io(struct steer_lab_tls *tls, int writing, uint8_t *buf, uint3
 {
     struct vision_flow *f = tls->flow;
     *interest = 0;
+    if (tls->venc) return lab_venc_io(tls->venc,writing,buf,size,interest);
     if (!f) return protected_io(tls,writing,buf,size,interest);
     if (!writing) {
         for (;;) {
