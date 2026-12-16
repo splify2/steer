@@ -81,7 +81,7 @@ static int roots_read(const char *path, struct sc_roots **out) {
      * /dev/zero не должно означать «съесть всю память роутера». Нынешний ca-bundle весит
      * 182 КБ, восьми мегабайт хватит любому разумному хранилищу. */
     if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); return -1; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
 
     /* +1 байт под ноль: разбору PEM он не нужен, но текст, который где-то дальше прочтут как
      * строку, без терминатора — ловушка, и байт за неё — не цена. */
@@ -89,6 +89,8 @@ static int roots_read(const char *path, struct sc_roots **out) {
     if (!buf) { fclose(f); return -1; }
     size_t got = fread(buf, 1, (size_t)sz, f);
     fclose(f);
+    /* Частичный набор после ошибки чтения остался бы в кэше до перезапуска. */
+    if (got != (size_t)sz) { free(buf); return -1; }
     buf[got] = '\0';
 
     /* Записи, которые не разобрались, слой пропускает: в хранилище встречаются корни с

@@ -196,7 +196,7 @@ static int64_t now_ms(void) {
 #define DEADLOG_MAX 16
 int64_t g_trdial_deadlog_every_ms = 600000;
 static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { char host[96]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
+static struct { char host[256]; uint16_t port; int64_t said_ms; unsigned quiet; } g_dl[DEADLOG_MAX];
 static unsigned g_dl_n;
 
 /* Писать ли эту неудачу: 1 — да, *quiet — сколько повторов промолчали с прошлой строки. */

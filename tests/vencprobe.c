@@ -72,7 +72,11 @@ static int bulk_once(const struct vless_node *np, int port, int mb) {
             if (!transport_has_data(&t) && poll(&p, 1, sent < total ? 0 : 5000) <= 0) break;
             size_t got = 0;
             rc = transport_read(&t, buf, 1 << 15, &got);
-            if (rc) { printf("чтение после %zu байт: %s\n", recvd, transport_strerror(rc)); goto done; }
+            if (rc) {
+                printf("чтение после %zu байт: %s\n", recvd, transport_strerror(rc));
+                if (rc == TR_EVENC0RTT) puts(tr_venc_reason());
+                goto done;
+            }
             if (!got) { if (sent >= total) continue; break; }
             const unsigned char *d = buf;
             size_t dn = got;

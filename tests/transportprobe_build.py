@@ -37,6 +37,8 @@ if args.vless_fixture:
     sources += ["tests/vlessmatch.c", *["src/proto/vless/" + name + ".c" for name in ("client", "vless_proto", "vision")]]
     sources = list(dict.fromkeys(sources))
     base += ["-DSTEER_HAVE_X509WRITE", "-DHAVE_CONFIG_H"]
+else:
+    sources += ["src/proto/vless/" + name + ".c" for name in ("sub", "sublink", "vless_proto")]
 with tempfile.TemporaryDirectory(prefix="steer-transport-build-") as directory:
     crypto = str(Path(directory) / "crypto.o")
     subprocess.run(cc + base + san + includes + flags + ["-Wno-switch", "-c", "src/lib/scrypto.c", "-o", crypto],

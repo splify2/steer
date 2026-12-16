@@ -56,12 +56,12 @@
 
 static const unsigned char MAX_NONCE[12] = { 255,255,255,255,255,255,255,255,255,255,255,255 };
 
-/* Причина последнего отказа — строкой (поток), как tls13_verify_reason: код один на класс, а слова
- * нужны человеку («сервер ответил шумом» и «ключ реле не тот» — разные разговоры). */
-static __thread char g_reason[96];
-const char *tr_venc_reason(void) { return g_reason; }
+/* Все причины, включая результат vencp_parse, — строковые литералы.
+ * На поток достаточно указателя. Копия в 96 байт обрезала причину отказа 0-RTT. */
+static __thread const char *g_reason;
+const char *tr_venc_reason(void) { return g_reason ? g_reason : ""; }
 static int fail(int rc, const char *why) {
-    snprintf(g_reason, sizeof g_reason, "%s", why);
+    g_reason = why;
     return rc;
 }
 

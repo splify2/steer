@@ -394,7 +394,7 @@ $(BUILD)/warmmatch: tests/warmmatch.c src/proto/tgws/tgws.c src/lib/jsonw.c src/
 # срока, а на то, чем он кончается.
 $(BUILD)/tlsprobematch: tests/tlsprobematch.c src/proto/tls/tlsprobe.c src/proto/tls/reality.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
+	$(CC) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -DPROBE_TIMEOUT_S=1 -o $@ tests/tlsprobematch.c
 
 # Освобождение соединения наверх: чем обозначено «дескриптора нет» (I-204). Там же и по той
 # же причине: up_drop статическая.
@@ -645,6 +645,7 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
+$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): src/proto/vless/subjson.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
@@ -693,7 +694,7 @@ $(BUILD)/wsmatch: tests/wsmatch.c tests/trvenc-stub.c src/proto/transport/transp
 # Хранилище корней по пути (I-217): библиотека корней подменена самим стендом, certverify.c — отдельным объектом.
 $(BUILD)/certrootsmatch: tests/certrootsmatch.c tests/unit.h src/proto/tls/certverify.c src/proto/tls/certverify.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -lpthread
+	$(CC) $(CFLAGS) -Isrc/lib -Isrc/proto/tls -o $@ tests/certrootsmatch.c src/proto/tls/certverify.c -Wl,--unresolved-symbols=ignore-all -Wl,--wrap=fread -lpthread
 
 $(BUILD)/outqmatch: tests/outqmatch.c tests/unit.h src/lib/outq.h
 	@mkdir -p $(BUILD)

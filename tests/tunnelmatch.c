@@ -5389,6 +5389,24 @@ static void t_vless_resp_split(void) {
         rc = vless_dialer.deliver(&g_node, vs, 1, wire + i, 1, vr_emit, NULL);
     check(!rc && g_vr.cnt == 2 && g_vr.n == 5 && !memcmp(g_vr.buf, "abcde", 5),
           "VLESS дайлер: ответ и датаграммы по одному байту — обе датаграммы клиенту, соединение живо");
+    struct vless_node xu = g_node;
+    xu.xudp = 1;
+    key.dport = 1234;
+    vless_dialer.clear(vs);
+    vless_dialer.flow_open(&xu, vs, &key, 1);
+    g_sent_n = g_send_calls = g_send_again_n = g_send_rc = 0;
+    const unsigned char req[] = {0, 1, 'X'};
+    rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+    check(rc == SEND_OK && g_sent_n == 44 && !g_sent[17] && g_sent[18] == VLESS_CMD_MUX &&
+          g_sent[20] == 20 && g_sent[23] == 1 && g_sent[25] == 2 && g_sent[43] == 'X',
+          "явный XUDP без Vision: команда Mux, без дополнений, затем New и данные");
+    const unsigned char resp[] = {0, 0, 0, 4, 0, 0, 2, 1, 0, 3, 'a', 'b', 'c'};
+    memset(&g_vr, 0, sizeof g_vr);
+    rc = 0;
+    for (size_t i = 0; i < sizeof resp && !rc; i++)
+        rc = vless_dialer.deliver(&xu, vs, 1, resp + i, 1, vr_emit, NULL);
+    check(!rc && g_vr.cnt == 1 && g_vr.n == 3 && !memcmp(g_vr.buf, "abc", 3),
+          "явный XUDP без Vision: снята рамка Keep, ответ по одному байту");
     /* Закрытие и новый поток в той же сессии: состояние разбора сброшено, чужая версия — отказ. */
     vless_dialer.clear(vs);
     vless_dialer.flow_open(&g_node, vs, &key, 1);

@@ -173,7 +173,7 @@ static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
  * пустой, и vision. Собственный клиент Xray ходит иначе (proxy/vless/outbound/outbound.go: при
  * vision команда UDP заменяется на Mux со службой v1.mux.cool:666): поток Mux.Cool с рамками XUDP
  * (common/xudp), а весь поток обёрнут Vision, как у TCP. Так и здесь, для узлов с flow.
- * Узлы без flow остаются на команде 2: она проще, короче на проводе и принимается всеми серверами.
+ * Без flow берём команду 2, кроме явного packetEncoding=xudp. Тогда рамки те же, без обёртки Vision.
  *
  * Рамка (общий вид у Mux.Cool, common/mux/frame.go):
  *   [длина метаданных u16][идентификатор сессии u16 = 0][статус u8][опции u8][...]  [длина данных u16][данные]
@@ -439,7 +439,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     const unsigned char *body = data;
     size_t len = 0;
 
-    /* UDP к узлу с flow: рамки XUDP вместо датаграмм с длиной, см. блок XUDP выше. Данные, которые
+    /* UDP с Vision или явным packetEncoding=xudp: рамки XUDP вместо датаграмм с длиной, см. блок XUDP выше. Данные, которые
      * пришли обрамлёнными dgram_frame, переупаковываются в xb; дальше путь общий с TCP — Vision, запись. */
     if (udp && s->utail) {
         /* Хвост прошлой датаграммы обязан уйти первым: новая внутри него разрезала бы кадр. */
@@ -447,7 +447,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         if (tr == H2_EWINDOW) return SEND_AGAIN;
         if (tr) return SEND_FATAL;
     }
-    const int xudp = udp && node->flow[0];
+    const int xudp = udp && (node->flow[0] || node->xudp);
     if (xudp) {
         static __thread unsigned char xb[VL_WBUF];
         size_t xn = xudp_frames(k, !s->header_sent, data, n, xb, sizeof xb);
@@ -465,15 +465,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     } else if (!s->header_sent) {
         /* Адрес назначения берём из пакета: имени у нас нет, клиент уже разрешил его сам
          * (или через наш резолвер, который вернул fake-IP и подменит адрес в DNAT). */
-        /* Поток UDP объявляется командой 2 и БЕЗ flow.
-         *
-         * Vision (xtls-rprx-vision) — это про TCP: он подменяет копирование потока после
-         * рукопожатия, а у датаграмм такого потока нет. Xray это и требует: аккаунту с
-         * flow=xtls-rprx-vision он запрещает vision на TCP-запросе без flow, но UDP-запрос
-         * с пустым flow принимает — именно так ходит UDP у самого Xray. Прислать здесь flow
-         * значило бы получить закрытый поток без внятной причины.
-         *
-         * dport уже в хостовом порядке — см. комментарий в tun.h. */
+        /* Для обычного UDP — команда 2 без flow. Порт в порядке хоста (tun.h). */
         len = vless_build_request_a(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
                                     NULL, flow_dst_bytes(k), flow_alen(k), k->dport,
                                     udp ? NULL : node->flow, out, sizeof(out));
@@ -707,10 +699,11 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
         }
         return 0;
     }
-    /* Дальше пути расходятся: у TCP это поток в кадрах Vision, у UDP без flow — датаграммы с
-     * двухбайтовой длиной и без всякого Vision (его в запросе UDP мы не объявляли). */
-    if (udp)
-        return left ? udp_downstream(s, cur, left, emit, arg) : 0;
+    if (udp) {
+        if (!left) return 0;
+        if (node->xudp) return xudp_downstream(s, cur, left, emit, arg);
+        return udp_downstream(s, cur, left, emit, arg);
+    }
 
     while (left) {
         const unsigned char *p = cur;

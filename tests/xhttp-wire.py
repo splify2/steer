@@ -42,7 +42,7 @@ def headers(payload):
     return fields
 
 
-def requests(opts):
+def requests(opts, host='node.example', stream=0, source=None):
     config = '''proxies:
   - name: issue43
     server: node.example
@@ -53,6 +53,8 @@ def requests(opts):
     tls: true
     xhttp-opts:
 ''' + ''.join('      ' + line + '\n' for line in opts.strip().splitlines())
+    if source is not None:
+        config = source
     cmd = [sys.argv[1], '--wire']
     if 'sc-max-each-post-bytes' in opts:
         cmd.append('check-post-range')
@@ -75,8 +77,11 @@ def requests(opts):
             assert sid == r[0] and not r[3]
             r[2] += payload
             r[3] = flags & 1
+    if stream:
+        assert len(result) == stream and result[-1][2] == b'\0\xfb\xff\0'
+        return result
     assert [r[0] for r in result] == [1, 1, 3]
-    assert all(r[3] and r[1][':scheme'] == 'https' and r[1][':authority'] == 'node.example' for r in result)
+    assert all(r[3] and r[1][':scheme'] == 'https' and r[1][':authority'] == host for r in result)
     return result
 
 
@@ -129,3 +134,64 @@ for i, (_, h, body, _) in enumerate(requests(opts)):
     assert h.get('x-data-0') == [None, 'APv_', 'AA'][i] and not body
     assert not {'referer', 'content-length', 'content-type'} & h.keys()
 print('xhttp-wire: GET и два пакета для каждого профиля совпали')
+
+# У Xray параметры запроса следуют за идентификатором сессии и номером POST.
+for i, (_, h, _, _) in enumerate(requests('path: "/a b?key=1"\nhost: front.example\nx-padding-bytes: 4', 'front.example')):
+    assert h[':path'] == '/a%20b/' + session + ['', '/0', '/1'][i] + '?key=1', h
+    assert h['referer'] == 'https://front.example/a%20b/?x_padding=XXXX'
+for count, mode in enumerate(('stream-one', 'stream-up'), 1):
+    for flag in ('true', 'false'):
+        fields = f'mode: {mode}\npath: "/lab?k=1"\nno-grpc-header: {flag}\nx-padding-bytes: 4'
+        for _, h, _, _ in requests(fields, stream=count):
+            assert h[':path'] == '/lab/' + (session if count == 2 else '') + '?k=1', h
+            assert h['referer'] == 'https://node.example/lab/?x_padding=XXXX', h
+            assert ('content-type' in h) == (flag == 'false' and h[':method'] == 'POST'), h
+link = 'vless://u@h:443?type=xhttp&mode=stream-one&extra=%7B%22noGRPCHeader%22%3A+true%7D'
+assert 'content-type' not in requests('', stream=1, source=link)[0][1]
+print('xhttp-wire: параметры пути и noGRPCHeader совпали')
+
+body_profile('path: /exchange/\nx-padding-bytes: 0',
+             ['/exchange/' + session + suffix for suffix in ('', '/0', '/1')],
+             ['https://node.example/exchange/?x_padding=' + 'X'*n for n in (100, 325, 550)])
+
+# Одни и те же заголовки нужны на GET, на первом и на последующих POST.
+custom = '''path: /lab
+headers:
+  X-Lab: ready
+  Accept: text/plain'''
+for _, h, _, _ in requests(custom):
+    assert h.get('x-lab') == 'ready' and h['accept'] == 'text/plain', h
+    assert 'Chrome/' in h['user-agent']
+for count, mode in enumerate(('stream-one', 'stream-up'), 1):
+    for _, h, _, _ in requests(custom + f'\nmode: {mode}\nno-grpc-header: true', stream=count):
+        assert h.get('x-lab') == 'ready' and 'content-type' not in h, h
+link = ('vless://u@h:443?extra=%7B%22headers%22%3A%7B%22User-Agent%22%3A%22lab%2F1%22%2C'
+        '%22X-Id%22%3A%22a%3Ab%22%7D%7D&type=xhttp&mode=stream-one')
+h = requests('', stream=1, source=link)[0][1]
+assert h.get('user-agent') == 'lab/1' and h.get('x-id') == 'a:b', h
+assert 'sec-ch-ua' not in h and h.get('content-type') == 'application/grpc'
+print('xhttp-wire: дополнительные заголовки переданы без дублей')
+
+# Обычное размещение сессии и номера в пути не зависит от места набивки.
+padded = 'path: /pad\nx-padding-obfs-mode: true\nx-padding-bytes: 4'
+for place, key, value in [('', 'x-padding', 'https://node.example/pad/?x_padding=XXXX'),
+                          ('header', 'x-cdn', 'XXXX'), ('cookie', 'cookie', 'pad=XXXX'),
+                          ('queryInHeader', 'x-cdn', 'https://node.example/pad/?pad=XXXX'),
+                          ('query', '', '?pad=XXXX')]:
+    profile = padded
+    if place:
+        profile += f'\nx-padding-placement: {place}\nx-padding-key: pad\nx-padding-header: X-CDN'
+    for mode, count in [('packet-up', 0), ('stream-one', 1), ('stream-up', 2)]:
+        for i, (_, h, _, _) in enumerate(requests(profile + f'\nmode: {mode}', stream=count)):
+            expected = '/pad/' + ('' if count == 1 else session)
+            if not count and i:
+                expected += '/' + str(i - 1)
+            assert 'referer' not in h and h[':path'] == expected + ('' if key else value), h
+            if key:
+                assert h.get(key) == value, h
+h = requests(padded + '\nx-padding-method: tokenish\nmode: stream-one\nno-grpc-header: true',
+             stream=1)[0][1]
+assert h['x-padding'].endswith('?x_padding=00000') and 'content-type' not in h, h
+print('xhttp-wire: все размещения набивки с сессией в пути совпали')
+for _, h, _, _ in requests(padded + '\nx-padding-placement: cookie\nheaders: {Cookie: "a=1"}'):
+    assert h.get('cookie') == 'x_padding=XXXX; a=1', h
