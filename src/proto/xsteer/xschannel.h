@@ -23,6 +23,7 @@ struct xs_session {
     struct xs_channel channel;
     int peer, conn_id, mtu;
     uint8_t key[32], service, datagram;
+    uint8_t quic; /* service_open владеет локальным концом потока QUIC */
     uint64_t stamp;
 };
 int xs_session_open(int conn_id, struct xs_session *s, int fd, const struct xs_conf *c,

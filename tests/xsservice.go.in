@@ -1,0 +1,148 @@
+// Входит в пакет hub эталона через go test -overlay.
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/wire"
+)
+
+// Один QUIC на пару, оба раза с одним хабом и одним ключом устройства.
+func servicePair(t *testing.T, ctx context.Context, h *Hub) (*os.File, <-chan error) {
+	t.Helper()
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range pair {
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent, child := os.NewFile(uintptr(pair[0]), "hub"), os.NewFile(uintptr(pair[1]), "client")
+	t.Cleanup(func() { parent.Close(); child.Close() })
+	transport.TestSocket = memoryPacket{parent}
+	l, err := transport.Listen("127.0.0.1:12346", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	done := make(chan error, 1)
+	go func() {
+		accept, err := l.Accept(ctx)
+		if err == nil {
+			nc, e := accept(ctx)
+			err = e
+			if err == nil {
+				h.streamConn(ctx, nc)
+			}
+		}
+		done <- err
+	}()
+	return child, done
+}
+
+func TestLosslessAfterDenial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	hub, dev := identities(t, 0)
+	root, signer, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := uint64(time.Now().Unix())
+	sign := func(peer *identity, role byte, rights uint16) {
+		c := provider.Cert{Role: role, Key: peer.pub, Rights: rights, Start: now - 5, End: now + 600}
+		raw, err := c.Sign(signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer.trust = provider.Trust{Root: [32]byte(root), Chain: raw}
+	}
+	sign(&hub, provider.Hub, 31)
+	sign(&dev, provider.Device, provider.Tun|provider.DNS|provider.Lossless)
+	h := &Hub{opt: Options{Conf: &conf.Conf{Provider: true, LosslessPort: 5355, Trust: hub.trust,
+		Peers: []conf.Peer{{Pub: dev.pub}}}, Sec: &conf.Secrets{Priv: hub.priv, HasPriv: true}}}
+	// В xsprovider-cli.py три моста после SIGTERM могут ещё занимать
+	// слоты хаба до тайм-аута QUIC. Для запроса и следующего моста остаётся один.
+	for range wire.ConnsMax - 1 {
+		if !h.reserve(0) {
+			t.Fatal("не удалось занять слот")
+		}
+	}
+	path := t.TempDir() + "/signed"
+	cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.254/24\nProviderRoot = %s\nCertificate = %x\nTLSMode = legacy\nTransport = quic\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.77.0.0/24\nEndpoint = 127.0.0.1:12346\n",
+		conf.KeyEncode(dev.priv), conf.KeyEncode(dev.trust.Root), dev.trust.Chain, conf.KeyEncode(hub.pub))
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	child, done := servicePair(t, ctx, h)
+	cmd := exec.CommandContext(ctx, os.Getenv("XSTEER_C"), "revocations", path, path+".denied")
+	cmd.Env = append(os.Environ(), "XS_DELAY_CLOSE=1")
+	cmd.ExtraFiles = []*os.File{child}
+	if out, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("ожидался отказ xlink, получено %s %v", out, err)
+	}
+	child.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Errorf("после отказа xlink хаб ждёт Finished, занято %d/%d слотов", h.connections[0].Load(), wire.ConnsMax)
+	}
+
+	// Как в Go CLI, подключаемся с тем же ключом и передаём 1100 байт.
+	client, stopped := servicePair(t, ctx, h)
+	transport.TestSocket = memoryPacket{client}
+	nc, err := transport.Dial(ctx, "127.0.0.1:12345", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	s, err := noise.Connect(nc, dev.priv, hub.pub, "localhost", dev.trust, noise.Channel{Mask: provider.Lossless})
+	if err != nil {
+		t.Fatal("lossless:", err)
+	}
+	defer s.Close()
+	keys, err := s.Datagrams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.Close()
+	want := bytes.Repeat([]byte{0x71}, 1100)
+	b, err := keys.Seal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dg := nc.(noise.DatagramConn)
+	if err := dg.SendDatagram(b); err != nil {
+		t.Fatal(err)
+	}
+	b, err = dg.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := keys.Open(b)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("эхо xlossless", err)
+	}
+	nc.Close()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+}

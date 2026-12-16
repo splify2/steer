@@ -3,6 +3,9 @@
  * С ядром — только через API (src/plugkit). Без {conf} `xsteer --config --device` поднимает клиент
  * на готовом устройстве (режим netifd), спеки не касаясь. */
 #include <stdio.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include "platform.h"
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,8 +65,41 @@ static int r_enroll(const struct pk_args *a) {
 static int r_down(const struct pk_args *a) { return cmd_xsteer_down(a->pos[0],a->pos[1],a->pos[2]); }
 static int r_probe(const struct pk_args *a) { return cmd_xsteer_probe(a->pos[0]); }
 
-/* Для статуса сети нет. Выводим только публичные поля прочитанного профиля.
- * Звёздочка означает выбор в файле, текущий канал показывает xsteer-peers. */
+/* Один профиль может использоваться несколькими выходами. Связываем
+ * снимки по отпечатку устройства, даже если изменился ключ выхода. */
+static void status_dir(const char *dir,const char *device,int *comma) {
+    DIR *d=opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e=readdir(d))) {
+        const char *name=e->d_name;
+        size_t n=strlen(name);
+        if (n<6 || strcmp(name+n-5,".json") ||
+            (strncmp(name,"xsteer-",7) && (n<13 || strcmp(name+n-12,".status.json")))) continue;
+        char path[4352],err[128];
+        if (snprintf(path,sizeof path,"%s/%s",dir,name)>=(int)sizeof path) continue;
+        struct stat st;
+        if (lstat(path,&st) || !S_ISREG(st.st_mode) || st.st_size>65536) continue;
+        struct pkj *j=pkj_load(path,err,sizeof err);
+        if (!j) continue;
+        const char *id=pkj_str(pkj_get(j,"device_id"));
+        const char *out=pkj_str(pkj_get(j,"out"));
+        const char *why=pkj_str(pkj_get(j,"last_switch_reason"));
+        int pinned=0,up=0;
+        const char *end=out;
+        if (end) while ((unsigned char)*end>=32 && *end!='"' && *end!='\\') end++;
+        if (id && !strcmp(id,device) && out && *out && !*end && why &&
+            strspn(why,"abcdefghijklmnopqrstuvwxyz")==strlen(why) &&
+            !pkj_bool(pkj_get(j,"pinned"),&pinned) && !pkj_bool(pkj_get(j,"up"),&up)) {
+            printf("%s{\"out\":\"%s\",\"up\":%s,\"pinned\":%s,\"last_switch_reason\":\"%s\"}",
+                   *comma ? "," : "",out,up ? "true" : "false",pinned ? "true" : "false",why);
+            *comma=1;
+        }
+        pkj_free(j);
+    }
+    closedir(d);
+}
+
 static int show_profile(const struct pk_args *a, int nodes) {
     struct xs_conf c;
     struct xs_secrets sec={0};
@@ -90,6 +126,17 @@ static int show_profile(const struct pk_args *a, int nodes) {
     } else {
         printf("{\"protocol\":%d,\"transport\":\"%s\"",c.trust.enabled?2:1,c.transport);
         xs_identity_json(stdout,&c);
+        const uint8_t *leaf=xs_leaf(&c.trust,NULL);
+        if (leaf) {
+            char device[12],dir[4096];
+            int comma=0;
+            xs_key_fp(leaf+32,device);
+            fputs(",\"outputs\":[",stdout);
+            status_dir(steer_state_dir(),device,&comma);
+            snprintf(dir,sizeof dir,"%s/plugin/xsteer",steer_state_dir());
+            status_dir(dir,device,&comma);
+            fputc(']',stdout);
+        }
         puts("}");
         rc=0;
     }

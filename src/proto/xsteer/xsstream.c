@@ -11,6 +11,17 @@
 
 #include "xsstream.h"
 
+_Thread_local uint64_t xs_probe_deadline;
+int xs_stream_timeout(int ms) {
+    if (!xs_probe_deadline || ms<=0) return ms;
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    uint64_t now=(uint64_t)t.tv_sec*1000000+(uint64_t)t.tv_nsec/1000;
+    if (now>=xs_probe_deadline) return 0;
+    uint64_t left=(xs_probe_deadline-now)/1000;
+    return left<(unsigned)ms ? (int)left : ms;
+}
+
 void xs_stream_init(struct xs_stream *st, int fd) {
     memset(st, 0, sizeof(*st));
     st->fd = fd;
@@ -101,7 +112,7 @@ int xs_stream_write_raw(struct xs_stream *st, const uint8_t *b, size_t n) {
         if (ms <= 0) goto fail;
         if (!r) {
             struct pollfd fd = { .fd=st->fd, .events=POLLOUT };
-            int rc = poll(&fd,1,(int)ms);
+            int rc = poll(&fd,1,xs_stream_timeout((int)ms));
             if (rc<0 && errno==EINTR) continue;
             if (rc<=0 || !(fd.revents & POLLOUT)) goto fail;
         }

@@ -42,6 +42,11 @@
       "minLength": 2,
       "maxLength": 253
     },
+    "probe_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
     "fixed_endpoint": {
       "type": "boolean"
     },

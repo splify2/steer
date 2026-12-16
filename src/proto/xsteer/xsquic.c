@@ -54,6 +54,8 @@ struct bridge {
     struct bridge *next;
     int client;
     struct qc_stats snapshot;
+    _Atomic int probe;
+    uint64_t dial_until;
     int fd, dg, server, ready, dead;
     /* 64 КиБ на RTT 100 мс ограничивали поток уже около 5 Мбит/с.
      * Память и кредит ограничены вместе, в том числе при медленном TUN. */
@@ -89,6 +91,13 @@ static void snapshot(struct bridge *b) {
     b->monitor->loss=b->loss;
     b->monitor->loss.kernel=qc_rxq_drops(b->q);
     b->monitor->loss.queue+=st.dg_dropped;
+    pthread_mutex_unlock(&lock);
+}
+/* Короткая проба часто укладывается между секундными снимками.
+ * Только её владелец обновляет счётчики на каждой итерации. */
+void xs_quic_probe_stats(int fd) {
+    pthread_mutex_lock(&lock);
+    for (struct bridge *b=head;b;b=b->next) if (b->client==fd) { b->probe=1; break; }
     pthread_mutex_unlock(&lock);
 }
 int xs_quic_stats(int fd, struct qc_stats *out) {
@@ -268,7 +277,7 @@ static void *pump(void *arg) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC,&now);
         /* Потери попадают даже в снимок короткой сессии. */
-        if (now.tv_sec!=prev.tv_sec || kernel!=qc_rxq_drops(b->q) || queue!=b->loss.queue) {
+        if (b->probe || now.tv_sec!=prev.tv_sec || kernel!=qc_rxq_drops(b->q) || queue!=b->loss.queue) {
             prev=now;
             kernel=qc_rxq_drops(b->q);
             queue=b->loss.queue;
@@ -290,17 +299,23 @@ static void *pump(void *arg) {
         struct pollfd f[3] = {
             [2] = { .fd = b->dg, .events = (short)(POLLIN | (b->in.first ? POLLOUT : 0)) },
             [0] = { .fd = qc_fd(b->q), .events = POLLIN },
-            { .fd = b->fd, .events = (short)((room ? POLLIN : 0) | (b->n ? POLLOUT : 0)) }
+            { .fd = b->fd, .events = (short)((room ? POLLIN : POLLRDHUP) | (b->n ? POLLOUT : 0)) }
         };
         int more=b->dg>=0 && send_queued(b);
         if (b->dead) break;
         uint64_t ns=more ? 0 : qc_timeout_ns(b->q);
+        if (!b->ready && b->dial_until) {
+            uint64_t us=(uint64_t)now.tv_sec*1000000+now.tv_nsec/1000;
+            if (us>=b->dial_until) break;
+            uint64_t left=(b->dial_until-us)*1000;
+            if (ns>left) ns=left;
+        }
         if (b->in.first && ns>10000000) ns=10000000;
         if (ns>1000000000) ns=1000000000;
         struct timespec wait={.tv_sec=ns/1000000000,.tv_nsec=ns%1000000000};
         int rc=ppoll(f,3,&wait,NULL);
         if (rc < 0 && errno == EINTR) continue;
-        if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP))) break;
+        if (rc < 0 || (f[1].revents & (POLLERR|POLLHUP|POLLRDHUP))) break;
         if (b->in.first) drain_dg(b);
         if (f[0].revents && qc_on_readable(b->q)) break;
         if (!qc_timeout_ns(b->q) && qc_on_timer(b->q)) break;
@@ -342,6 +357,20 @@ static void *pump(void *arg) {
     return NULL;
 }
 
+/* close(fd) только будит отделённый поток. Если CLI сразу выйдет,
+ * хаб останется ждать Finished до тайм-аута. После SHUT_WR ждём
+ * закрытия второго конца пары в pump, уже после qc_close. Данные
+ * в очереди чтения не означают, что CONNECTION_CLOSE отправлен. */
+void xs_quic_close(int fd) {
+    if (!shutdown(fd, SHUT_WR)) {
+        struct pollfd p = { .fd = fd, .events = POLLRDHUP };
+        uint64_t now = now_us(), until = now + 1000000;
+        while (now < until && poll(&p, 1, (int)((until - now + 999)/1000)) < 0 && errno == EINTR)
+            now = now_us();
+    }
+    close(fd);
+}
+
 static int start(struct bridge *b, int *dg) {
     int fd[2], pair[2], cap = 1<<20;
     b->monitor=calloc(1,sizeof *b->monitor);
@@ -379,9 +408,10 @@ fail:
     return -1;
 }
 
-static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx) {
+static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx,unsigned timeout_ms) {
     struct bridge *b = calloc(1, sizeof(*b));
     if (!b) return -1;
+    if (timeout_ms) b->dial_until=now_us()+(uint64_t)timeout_ms*1000;
     struct qc_cfg c = *cfg;
     c.alpn = "xsteer/2";
     c.datagram_max = dg ? 1200 : 0;
@@ -412,6 +442,7 @@ int xs_quic_serve(const struct qc_srv_cfg *cfg, uint16_t *port, int *dg) {
 }
 #endif
 #else
+void xs_quic_close(int fd) { close(fd); }
 struct xs_quic_monitor *xs_quic_track(int fd) { (void)fd; return NULL; }
 struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
     (void)m; (void)release; return (struct xs_quic_loss){0};
@@ -419,13 +450,14 @@ struct xs_quic_loss xs_quic_loss(struct xs_quic_monitor *m,int release) {
 unsigned xs_quic_send(int fd,int dg,const struct xs_quic_dg *v,unsigned count,uint64_t *bytes) {
     (void)fd; (void)dg; (void)v; (void)bytes; return count;
 }
+void xs_quic_probe_stats(int fd) { (void)fd; }
 int xs_quic_stats(int fd, struct qc_stats *out) { (void)fd; (void)out; return -1; }
-static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx) { (void)cfx; (void)cfg; (void)dg; return -1; }
+static int connect_quic(const struct qc_cfg *cfg, int *dg, const struct xs_conf *cfx,unsigned ms) { (void)ms; (void)cfx; (void)cfg; (void)dg; return -1; }
 #endif
 
 
 int xs_quic_connect(const struct qc_cfg *cfg, int *dg) {
-    return connect_quic(cfg,dg,NULL);
+    return connect_quic(cfg,dg,NULL,0);
 }
 
 static void root_pem(const struct xs_conf *c, char *pem) {
@@ -446,7 +478,10 @@ static const char *server_name(const struct xs_conf *c, const char *host) {
 }
 
 int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
-    if (!*c->tls_name) return connect_quic(q,dg,c);
+    return xs_quic_dial(c,q,dg,0);
+}
+int xs_quic_dial(const struct xs_conf *c,struct qc_cfg *q,int *dg,unsigned timeout_ms) {
+    if (!*c->tls_name) return connect_quic(q,dg,c,timeout_ms);
     if (!q->host || !*q->host) return -1;
     char pem[sizeof c->tls_ca + 128];
     struct qc_cfg cfg=*q;
@@ -458,7 +493,7 @@ int xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
         cfg.ca_pem=(const uint8_t *)pem;
         cfg.ca_pem_n=strlen(pem);
     }
-    return connect_quic(&cfg,dg,c);
+    return connect_quic(&cfg,dg,c,timeout_ms);
 }
 
 #include "tlsstream.h"

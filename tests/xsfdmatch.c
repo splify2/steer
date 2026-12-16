@@ -25,6 +25,7 @@ static size_t len;
 
 int __wrap_socket(int family, int type, int proto) {
     CHECK(family==AF_INET && (type&SOCK_STREAM) && !proto);
+    if (type&SOCK_NONBLOCK) CHECK(!fcntl(net[0],F_SETFL,O_NONBLOCK));
     return dup(net[0]);
 }
 int __wrap_connect(int fd, const struct sockaddr *a, socklen_t n) {

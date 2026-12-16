@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-func routerChain(cfg *tls.Config, src *[2]fdHub, profile string) {
+func routerChain(cfg *tls.Config, src *[2]fdHub, profile string, updates [][]byte) {
 	dir := os.Getenv("XS_ROUTER")
 	check(os.Mkdir(dir+"/state", 0700))
 	spec := fmt.Sprintf(`version: 2
@@ -54,7 +54,7 @@ rules: []
 	type dial struct{ PID, Port uint32 }
 	calls := make(chan dial, 12)
 	hold := make(chan struct{})
-	for i := 1; i <= 11; i++ {
+	for i := 1; i <= 16; i++ {
 		local, remote := pair(syscall.SOCK_STREAM)
 		cmd.ExtraFiles = append(cmd.ExtraFiles, remote)
 		go func(number int) {
@@ -67,7 +67,11 @@ rules: []
 			if number == 8 {
 				<-hold
 			}
-			hubs[d.Port-443].serve(tls.Server(localConn{local}, cfg))
+			var directory [][]byte
+			if number >= 10 && number <= 12 {
+				directory = updates[number-10 : number-9]
+			}
+			hubs[d.Port-443].serve(tls.Server(localConn{local}, cfg), directory...)
 		}(i)
 	}
 	check(cmd.Start())
@@ -173,14 +177,31 @@ rules: []
 		}
 		if (pid != a.PID && pid != b.PID) || d.PID != pid || d.Port != port || r["out"] != "main" ||
 			r["accepted"] != true || r["node"] != node+".test.xst" || r["country"] != country ||
-			r["transport"] != "tcp" || r["rtt_us"].(float64) <= 0 {
+			r["transport"] != "tcp" || r["rtt_us"].(float64) <= 0 ||
+			r["pinned"] != strings.HasSuffix(choice, ".xst") ||
+			(strings.HasSuffix(choice, ".xst") && r["last_switch_reason"] != "manual") {
 			panic(fmt.Sprint(r, d))
 		}
 	}
 	path("", "home", "DE", 443)
 	path(" DE", "home", "DE", 443)
-	path(" auto", "paris", "FR", 444)
+	path(" auto", "home", "DE", 443)
 	path(" paris.test.xst", "paris", "FR", 444)
+	var state struct {
+		Switches []struct{ Reason string }
+		Pinned   bool
+	}
+	data, err := os.ReadFile(dir + "/state/plugin/xsteer/main.status.json")
+	check(err)
+	check(json.Unmarshal(data, &state))
+	if !state.Pinned || len(state.Switches) != 1 || state.Switches[0].Reason != "manual" {
+		panic("история выхода")
+	}
+	status, err := exec.Command(dir+"/plugins/xsteer/bin/xsteer", "xsteer-status", dir+"/home", "--state-dir", dir+"/state").Output()
+	check(err)
+	if !strings.Contains(string(status), `"last_switch_reason":"manual"`) {
+		panic(string(status))
+	}
 	read(send("xsteer-path main DE"), "не удалось подключиться") // шестое подключение отклонено
 	path(" FR", "paris", "FR", 444)
 	// Восьмое рукопожатие задержано до тайм-аута. Чтение helper доступно,
@@ -207,5 +228,39 @@ rules: []
 			panic("изменён " + name)
 		}
 	}
+	waitState := func(up, pinned bool, reason string) {
+		for range 250 {
+			var snapshot struct {
+				Up, Pinned bool
+				Reason     string `json:"last_switch_reason"`
+			}
+			data, err := os.ReadFile(dir + "/state/plugin/xsteer/main.status.json")
+			check(err)
+			check(json.Unmarshal(data, &snapshot))
+			if snapshot.Up == up && snapshot.Pinned == pinned && snapshot.Reason == reason {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		panic("не дождались состояния " + reason)
+	}
+	// В XSN5 остался только Париж. Закреплённый home должен отключиться.
+	waitState(false, true, "manual")
+	select {
+	case d := <-calls:
+		panic(fmt.Sprint("подмена закреплённого узла ", d))
+	default:
+	}
+	path(" auto", "paris", "FR", 444)
+	// Следующий подписанный каталог исключает Париж. В последнем
+	// оба узла разрешены, но home перестаёт принимать соединения.
+	for i, why := range []string{"removed", "unavailable"} {
+		if d := next(); d.PID != pid || d.Port != 443+uint32(i) {
+			panic(fmt.Sprint(why, d))
+		}
+		waitState(true, false, why)
+	}
+	ready("backup")
+	fmt.Println("XSN5: отключение закреплённого узла, removed и unavailable прошли")
 	fmt.Println("xsteer-path: два выхода, тот же процесс, имя, страна, auto, отказ и тайм-аут прошли")
 }

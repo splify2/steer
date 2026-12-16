@@ -10,6 +10,14 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include "quic.h"
+
+/* Воспроизводим вытеснение насоса между EOF локальной пары и CONNECTION_CLOSE. */
+void __real_qc_close(struct qc *, uint64_t);
+void __wrap_qc_close(struct qc *q, uint64_t code) {
+    if (getenv("XS_DELAY_CLOSE")) usleep(50000);
+    __real_qc_close(q, code);
+}
 
 #include <stdatomic.h>
 static int udp=-1,tcp=-1;

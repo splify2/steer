@@ -1,0 +1,13 @@
+[
+  {"name":"quiet","segments":[{"until":1800,"shuffle":true}]},
+  {"name":"burst","segments":[{"until":120},{"until":144,"a":{"RTT":210000,"Rate":12000}},{"until":1800}]},
+  {"name":"sustained","probes":[150],"want":["150 0>1 delay"],"segments":[{"until":120},{"until":240,"a":{"RTT":220000,"Rate":12000}},{"until":1800}]},
+  {"name":"return","probes":[150,210],"want":["150 0>1 delay", "210 1>0 delay"],"segments":[{"until":120},{"until":170,"a":{"RTT":220000,"Rate":12000}},{"until":260,"b":{"RTT":240000,"Rate":16000}},{"until":1800}]},
+  {"name":"loss","probes":[150],"want":["150 0>1 loss"],"segments":[{"until":120},{"until":300,"a":{"RTT":30000,"Loss":50,"Rate":2048},"fast":true},{"until":1800}]},
+  {"name":"manual","want":["60 0>2 manual"],"segments":[{"until":60},{"until":120,"pin":2},{"until":240,"pin":2,"c":{"RTT":310000,"Loss":50,"Rate":8192}},{"until":1800,"pin":2}]},
+  {"name":"other","segments":[{"until":120},{"until":1140,"foreign":true},{"until":1800}]},
+  {"name":"own","segments":[{"until":120},{"until":360,"a":{"RTT":205000,"Rate":39000}},{"until":1800}]},
+  {"name":"healthy_fast","segments":[{"until":1800,"fast":true,"a":{"RTT":30000,"Rate":2048}}]},
+  {"name":"flat_fast","segments":[{"until":1800,"fast":true,"a":{"Rate":30000},"b":{"Rate":30000},"c":{"Rate":30000}}]},
+  {"name":"marginal","probes":[150,270],"segments":[{"until":120},{"until":310,"a":{"RTT":84000}},{"until":1800}]}
+]

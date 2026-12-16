@@ -100,7 +100,7 @@ $(BUILD)/steer-android: $(CORE_SRC) $(CORE_HDR) VERSION
 	$(CC) $(CFLAGS) $(DEFS) -DSTEER_DEFAULT_PLATFORM=android -o $@ $(CORE_SRC)
 
 .PHONY: spec-source-test spec-source-netns-test dns-resolve-test
-test: spec-source-test dns-resolve-test
+test: spec-source-test dns-resolve-test xsteer2-routing
 dns-resolve-test: $(BUILD)/steer
 	python3 -B tests/dns-resolve.py "$(abspath $(BUILD)/steer)"
 spec-source-test: all
@@ -1043,7 +1043,7 @@ clean:
 	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
-	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
+	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xsrouting $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
 	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
@@ -1454,7 +1454,15 @@ $(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
 
 # Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
 # Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.
-.PHONY: xsteer2-build xsteer2-memory xsteer2-interop xsteer2-android xsteer2-perf xsteer2-perf-memory
+.PHONY: xsteer2-build xsteer2-memory xsteer2-interop xsteer2-android xsteer2-perf xsteer2-perf-memory xsteer2-routing
+xsteer2-routing: $(BUILD)/xsrouting
+	@$< tests/xlink/routing.json
+$(BUILD)/xsrouting: tests/xsrouting.c src/proto/xsteer/xspath.c src/proto/xsteer/xsmesh.c \
+                    src/proto/xsteer/xscert.c src/plugkit/pkjson.c src/lib/xsipc.h \
+                    $(wildcard src/proto/xsteer/*.h) src/plugkit/pkjson.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections $(filter %.c,$^) -lpthread -o $@
+
 xsteer2-perf-memory: xsteer2-build
 	@BUILD="$(BUILD)" sh tests/xsdatabench.sh
 	@BUILD="$(BUILD)" sh tests/xsinterop.sh memory perf
@@ -1469,7 +1477,7 @@ xsteer2-android:
 xsteer2-build:
 	@BUILD="$(BUILD)" CC="$(CC)" sh tests/xsbuild.sh
 
-xsteer2-memory: xsteer2-build $(BUILD)/xsconfmatch $(BUILD)/xsconnmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xswirematch
+xsteer2-memory: xsteer2-routing xsteer2-build $(BUILD)/xsconfmatch $(BUILD)/xsconnmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xswirematch
 	@set -e; for t in xsconfmatch xsconnmatch xslinkmatch xsroutematch xswirematch; do "$(BUILD)/$$t"; done
 	@$(CC) $(CFLAGS) tests/xsstreammatch.c tests/xsmemory-io.c -Wl,--wrap=send -o "$(BUILD)/xsstream-memory"
 	@"$(BUILD)/xsstream-memory"
