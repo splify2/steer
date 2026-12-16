@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Xray TLS/REALITY interoperability on disposable loopback endpoints."""
+"""Xray/sing-box TLS/REALITY interoperability on disposable loopback endpoints."""
 import argparse, json, os, pathlib, selectors, socket, socketserver, ssl, subprocess, tempfile, threading, time
 p=argparse.ArgumentParser()
 p.add_argument("--xray")
+p.add_argument("--sing-box")
 p.add_argument("--oracle")
 p.add_argument("--reality-mask", help="Go TLS oracle used as the REALITY handshake target")
 p.add_argument("--probe",required=True)
@@ -10,8 +11,10 @@ p.add_argument("--halfclose",action="store_true")
 p.add_argument("--reality",action="store_true",help="Xray REALITY handshake with a local TLS mask")
 p.add_argument("--network",choices=("xhttp","tcp","grpc"),default="xhttp")
 a=p.parse_args()
-if bool(a.xray)==bool(a.oracle):p.error("choose --xray or --oracle")
-if a.reality and (not a.xray or a.network!="tcp"):p.error("REALITY requires --xray and --network tcp")
+if sum(map(bool,(a.xray,a.sing_box,a.oracle)))!=1:p.error("choose --xray, --sing-box or --oracle")
+if a.sing_box and a.network=="xhttp":p.error("sing-box requires --network tcp or grpc")
+peer="Xray" if a.xray else "sing-box" if a.sing_box else "Go oracle"
+if a.reality and (a.oracle or a.network!="tcp"):p.error("REALITY requires --xray or --sing-box and --network tcp")
 if a.reality_mask and not a.reality:p.error("--reality-mask requires --reality")
 def read_port(process):
     os.set_blocking(process.stdout.fileno(),False)
@@ -75,11 +78,12 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
             mask = Server(("127.0.0.1",0), Mask)
             threading.Thread(target=mask.serve_forever, daemon=True).start()
             mask_port = mask.server_address[1]
-        raw_keys = subprocess.check_output([a.xray,"x25519"], text=True)
+        keygen = [a.xray,"x25519"] if a.xray else [a.sing_box,"generate","reality-keypair"]
+        raw_keys = subprocess.check_output(keygen, text=True)
         keys = dict(line.split(":",1) for line in raw_keys.splitlines() if ":" in line)
         public_key = (keys.get("Password (PublicKey)") or keys.get("Password") or keys.get("PublicKey") or "").strip()
         private_key = keys["PrivateKey"].strip()
-        if not public_key:raise RuntimeError("Xray did not return a public key")
+        if not public_key:raise RuntimeError("server did not return a public key")
         stream.pop("tlsSettings")
         stream["security"] = "reality"
         stream["realitySettings"] = {"target":"127.0.0.1:"+str(mask_port),
@@ -87,18 +91,28 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
     settings={"clients":[{"id":"00000000-0000-0000-0000-000000000001"}],"decryption":"none"}
     outbound={"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":str(echo.server_address[1])}]}}
     config={"log":{"loglevel":"debug" if os.environ.get("STEER_TEST_DEBUG") else "warning"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless","settings":settings,"streamSettings":stream}],"outbounds":[outbound]}
+    if a.sing_box:
+        tls = {"enabled":True, "certificate_path":str(work/"cert.pem"), "key_path":str(work/"key.pem")}
+        if a.reality:
+            tls = {"enabled":True,"server_name":"localhost","reality":{"enabled":True,
+                   "handshake":{"server":"127.0.0.1","server_port":mask_port},
+                   "private_key":private_key,"short_id":["abcd"]}}
+        inbound = {"type":"vless","listen":"127.0.0.1","listen_port":port,"tls":tls,
+                   "users":[{"uuid":settings["clients"][0]["id"]}]}
+        if a.network=="grpc":inbound["transport"]={"type":"grpc","service_name":"lab"}
+        config={"inbounds":[inbound],"outbounds":[{"type":"direct"}]}
     (work/"config.json").write_text(json.dumps(config))
     with (work/"server.log").open("wb") as log:
-        command=[a.xray,"run","-c",str(work/"config.json")] if a.xray else [a.oracle,"raw" if a.network=="tcp" else "http",str(work/"cert.pem"),str(work/"key.pem")]
-        server=subprocess.Popen(command,stdout=log if a.xray else subprocess.PIPE,stderr=log)
+        command=[a.xray or a.sing_box,"run","-c",str(work/"config.json")] if not a.oracle else [a.oracle,"raw" if a.network=="tcp" else "http",str(work/"cert.pem"),str(work/"key.pem")]
+        server=subprocess.Popen(command,stdout=log if not a.oracle else subprocess.PIPE,stderr=log)
         try:
             if a.oracle:port=read_port(server)
             for attempt in range(100):
-                if server.poll() is not None:raise RuntimeError("Xray startup failed")
+                if server.poll() is not None:raise RuntimeError(peer+" startup failed")
                 try:
                     with socket.create_connection(("127.0.0.1",port),timeout=.1):break
                 except OSError:time.sleep(.02)
-            else:raise RuntimeError("Xray startup timeout")
+            else:raise RuntimeError(peer+" startup timeout")
             modes=("stream-one","stream-up") if a.halfclose else ("stream-one","stream-up","packet-up")
             if a.network!="xhttp":modes=(a.network,)
             for mode in modes:
@@ -107,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
                 env=dict(os.environ)
                 if public_key:env["STEER_TEST_REALITY_KEY"]=public_key
                 subprocess.run(command,check=True,timeout=15,env=env)
-                print(mode,"REALITY" if a.reality else "real TLS", "Xray" if a.xray else "Go oracle", "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
+                print(mode,"REALITY" if a.reality else "real TLS", peer, "echo-after-EOF" if a.halfclose else "echo", "PASS",flush=True)
         except Exception:
             print((work/"server.log").read_text(errors="replace"),flush=True)
             raise

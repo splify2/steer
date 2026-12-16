@@ -121,7 +121,7 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
  * подглядывала заголовок и ждала дособирания записи на каждой итерации — это давало
  * 16 000 чтений в секунду по 600 байт и 80% времени цикла внутри чтения.
  *
- * may_wait разделяет два режима: рукопожатие ЖДЁТ (оно синхронное, продолжить с середины
+ * Рукопожатие читает отдельно и ждёт (оно синхронное, продолжить с середины
  * некому), поток данных не ждёт — недособранную запись оставляем в буфере и уходим к
  * другим соединениям. */
 /* Сдвигать остаток к началу буфера стоит только когда хвост кончился: при
@@ -131,7 +131,7 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
  * взять осмысленный кусок, а не дочитывать буфер по сотне байт. */
 #define RBUF_MIN_FILL 4096
 
-static int rbuf_fill(struct tls13 *t, int may_wait) {
+static int rbuf_fill(struct tls13 *t) {
     /* Компактим, когда непрерывного места под чтение осталось мало. Порядок
      * важен: сначала сдвиг, потом проверка переполнения — полный буфер со
      * сдвинутым началом это не переполнение, а повод освободить место. */
@@ -146,13 +146,12 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     /* Поток данных не ждёт — и спрашивает не poll перед чтением, а само чтение: recv с MSG_DONTWAIT
      * на пустом сокете сразу даёт EAGAIN. Прежде здесь стоял poll(…, 0) перед каждым read — второй
      * системный вызов на каждое чтение: 66–115 вызовов poll на МБ у gRPC и Vision (замер R-148),
-     * а сокет узла блокирующий и со сроком, так что read без проверки ждал бы до его конца. Рукопожатие
-     * (may_wait) читает как раньше — ждёт. */
-    ssize_t r = may_wait ? read(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n)
-                         : recv(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n, MSG_DONTWAIT);
+     * а сокет узла блокирующий и со сроком, так что read без проверки ждал бы до его конца. */
+    ssize_t r;
+    do r = recv(t->fd, t->rbuf + t->rbuf_n, sizeof(t->rbuf) - t->rbuf_n, MSG_DONTWAIT);
+    while (r < 0 && errno == EINTR);
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
-        if (errno == EINTR) return 0;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_EAGAIN;
         return TLS13_EIO;
     }
@@ -176,8 +175,10 @@ static int read_record_fd(int fd, unsigned char *type, unsigned char *body, size
 }
 
 static int read_record(struct tls13 *t, unsigned char *type, unsigned char **body,
-                       size_t *body_n, int may_wait) {
-    for (int guard = 0; guard < 64; guard++) {
+                       size_t *body_n) {
+    /* Каждый успех rbuf_fill добавляет хотя бы байт. Ограничение уже задаёт
+     * длина записи. После короткого recv нового фронта EPOLLET может не быть. */
+    for (;;) {
         size_t have = t->rbuf_n - t->rbuf_off;
         if (have >= 5) {
             const unsigned char *h = t->rbuf + t->rbuf_off;
@@ -191,10 +192,9 @@ static int read_record(struct tls13 *t, unsigned char *type, unsigned char **bod
                 return 0;
             }
         }
-        int rc = rbuf_fill(t, may_wait);
+        int rc = rbuf_fill(t);
         if (rc) return rc;
     }
-    return TLS13_EAGAIN;
 }
 
 /* ---- AEAD ------------------------------------------------------------------ */
@@ -808,11 +808,23 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
     unsigned char type;
     size_t n;
 
-    /* ServerHello. */
-    int rc = read_record_fd(fd, &type, rec, sizeof(rec), &n);
-    if (rc) return rc;
-    if (type == 0x15) return TLS13_ECLOSED; /* явный alert до ServerHello */
-    if (type != 0x16 || n < 44 || rec[0] != 0x02) return TLS13_EBADREC;
+    /* ServerHello может быть разбит даже посреди четырёхбайтного заголовка.
+     * После первого фрагмента таймаут уже относится к начатому рукопожатию. */
+    int rc;
+    n = 0;
+    for (unsigned i = 0; ; i++) {
+        if (i == 64) return TLS13_ETOOBIG;
+        size_t part;
+        rc = read_record_fd(fd, &type, rec + n, sizeof(rec) - n, &part);
+        if (rc) return n && rc == TLS13_ETIMEOUT ? TLS13_EHS_TIMEOUT : rc;
+        if (type == 0x15 && !n) return TLS13_ECLOSED;
+        if (type != 0x16 || !part || rec[0] != 2) return TLS13_EBADREC;
+        n += part;
+        if (n < 4) continue;
+        size_t body = ((size_t)rec[1] << 16) | offer_u16(rec + 2);
+        if (body > sizeof(rec) - 4) return TLS13_ETOOBIG;
+        if (n >= body + 4) break;  /* точную длину сверит validate_server_hello */
+    }
     if (tr_add(t, rec, n)) return TLS13_ECRYPTO;
 
     struct hs_negotiated negotiated = {0};
@@ -878,6 +890,7 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
         if (pt == 0) return TLS13_EBADREC;
         unsigned char inner = rec[--pt];
         if (inner != 0x16) return TLS13_EBADREC;
+        if (pt > TLS13_MAX_PLAIN) return TLS13_ETOOBIG;
 
         rc = consume_handshake_messages(sec, t, &messages, auth, rec, pt);
         if (rc) return rc;
@@ -990,7 +1003,8 @@ int tls13_has_record(const struct tls13 *t) {
     if (have < 5) return 0;
     const unsigned char *h = t->rbuf + t->rbuf_off;
     size_t len = ((size_t)h[3] << 8) | h[4];
-    return have >= 5 + len;
+    /* Заведомо неверный заголовок можно разобрать без следующего события сокета. */
+    return len > TLS13_MAX_REC || have >= 5 + len;
 }
 
 size_t tls13_buffered(const struct tls13 *t) {
@@ -1296,7 +1310,7 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
     while (n) {
         size_t chunk = n > TLS13_MAX_PLAIN ? TLS13_MAX_PLAIN : n;
         unsigned char out[TLS13_MAX_REC + 5];
-        size_t want = 0, sent = 0;
+        size_t want = 0;
         int rc = encode_cipher_record(t, 23, data, chunk, out, sizeof(out), &want);
         if (rc) return rc;
         if (t->live) {
@@ -1306,14 +1320,8 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
             n -= chunk;
             continue;
         }
-        while (sent < want) {
-            ssize_t w = write(t->fd, out + sent, want - sent);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                return post_failure(t, TLS13_EIO);
-            }
-            sent += (size_t)w;
-        }
+        rc = write_all_fd(t->fd, out, want);
+        if (rc) return post_failure(t, rc);
         data += chunk;
         n -= chunk;
     }
@@ -1366,6 +1374,7 @@ static int decode_cipher_record(struct tls13 *t, unsigned char type,
     if (pt == 0) return post_failure(t, TLS13_EBADREC);
     unsigned char inner = rec[--pt];
 
+    if (pt > TLS13_MAX_PLAIN) return post_failure(t, TLS13_ETOOBIG);
     if (inner == 0x16) return legacy_io ? post_handshake(t, rec, pt) : parse_post_handshake(t, rec, pt);
     if (post_active(t) && (t->post.header_n || t->post.left)) return post_failure(t, TLS13_EBADREC);
     if (inner == 0x15) {
@@ -1474,7 +1483,6 @@ int tls13_engine_feed(struct tls13_engine *e, const unsigned char *data, size_t 
         if (e->header[0] != 23) return engine_failure(e, TLS13_EBADREC);
         rc = decode_cipher_record(e->tls, 23, e->tls->rbuf, e->record_length, &body, &body_length, 0);
         if (rc == TLS13_ECLOSED) rc = 0;
-        if (!rc && body_length > TLS13_MAX_PLAIN) rc = TLS13_ETOOBIG;
         if (!rc && body_length) { e->plaintext_offset = 0; e->plaintext_length = body_length; }
     }
     if (rc) return engine_failure(e, rc);
@@ -1606,12 +1614,12 @@ static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n)
     unsigned char *rec = NULL;
     unsigned char type;
     size_t n = 0;
-    int rc = read_record(t, &type, &rec, &n, 0);
+    int rc = read_record(t, &type, &rec, &n);
     /* Записи целиком нет — это «пока нечего», а не сбой: вызывающий просто придёт снова. */
     if (rc == TLS13_EAGAIN) return 0;
     if (rc) {
         if (rc == TLS13_ECLOSED && post_active(t) && (t->post.header_n || t->post.left)) return post_failure(t, TLS13_EBADREC);
-        if (rc == TLS13_ECLOSED && post_active(t)) return post_failure(t, TLS13_EIO); /* TLS truncation */
+        if (post_active(t)) return post_failure(t, rc == TLS13_ECLOSED ? TLS13_EIO : rc); /* TLS truncation */
         return rc;
     }
     if (t->v12) return tls12_read_rec(t, type, rec, n, body, body_n);
@@ -1690,7 +1698,7 @@ static void tls12_aad(unsigned char aad[13], uint64_t seq, unsigned char type, s
 static int write_all_fd(int fd, const unsigned char *p, size_t n) {
     size_t sent = 0;
     while (sent < n) {
-        ssize_t w = write(fd, p + sent, n - sent);
+        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
         if (w <= 0) { if (w < 0 && errno == EINTR) continue; return TLS13_EIO; }
         sent += (size_t)w;
     }

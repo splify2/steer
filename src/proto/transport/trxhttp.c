@@ -65,21 +65,18 @@ static enum xhttp_mode xhttp_mode_of(const struct tr_node *n) {
  * поэтому он обязан быть непредсказуемым: угадав его, посторонний влил бы свои байты в чужую
  * сессию. Форма — как у Xray по умолчанию, строка UUID: она же встречается в путях обычных
  * приложений и ничем не выделяется. */
-static void session_id(char *out, size_t cap) {
+static int session_id(char *out, size_t cap) {
     unsigned char r[16];
-    if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
-        /* Источник случайности отказал. Нули здесь были бы ХУЖЕ отказа: сессия стала бы
-         * предсказуемой, оставаясь на вид рабочей. Пусть будет заведомо негодная строка —
-         * сервер её примет, но такой узел не поднимется, и это заметят. */
-        snprintf(out, cap, "00000000-0000-0000-0000-000000000000");
-        return;
-    }
+    ssize_t n;
+    do n = getrandom(r, sizeof r, 0); while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof r) return H2_EIO;
     r[6] = (unsigned char)((r[6] & 0x0F) | 0x40);   /* версия 4 */
     r[8] = (unsigned char)((r[8] & 0x3F) | 0x80);   /* вариант   */
     snprintf(out, cap,
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
              r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+    return 0;
 }
 
 /* Referer с набивкой для одного запроса.
@@ -303,16 +300,20 @@ static int up_drain(struct xh_state *x) {
          * и ответ на самый старый кусок никогда не прочитался бы: его окно оставалось полным, и
          * выгрузка вставала навсегда (нового куска нет, значит нет и h2_next, который сбросил бы
          * done). */
-        if (u->h2.done && !u->h2.pend_err && h2_open_streams(&u->h2) > 0) u->h2.done = 0;
-        int more = !u->link.plain && tls13_has_record(&u->link.tls);
+        int more = u->h2.pend_err || (!u->link.plain && tls13_has_record(&u->link.tls));
         if (!more) {
             struct pollfd p = { .fd = u->link.fd, .events = POLLIN };
             more = poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
         }
         if (!more) return 0;
+        /* Даже после последнего ответа на прежней связи может прийти GOAWAY.
+         * Иначе h2_read возвращал конец потока, оставляя сокет читаемым навсегда. */
+        if (x->mode == XH_PACKET_UP && u->h2.done && !u->h2.pend_err) u->h2.done = 0;
         size_t got = 0;
         int rc = h2_read(&u->h2, sink, sizeof(sink), &got);
         if (rc) {
+            if (x->mode == XH_PACKET_UP && u->h2.goaway && !h2_open_streams(&u->h2) &&
+                (rc == TR_ECLOSED || rc == TLS13_ECLOSED || rc == TLS13_EIO)) return 0;
             if(rc==H2_ERESET && u->h2.done && !u->h2.why[0] && !u->h2.pend_err &&
                ((u->link.live & TR_LINK_WRITE_END) ||
                 (x->mode==XH_PACKET_UP && h2_open_streams(&u->h2)==0)))return 0;
@@ -431,6 +432,7 @@ static int up_open(struct transport *t, const struct tr_node *n, int timeout_s) 
 
 static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_s) {
     struct xh_state *x = &t->xh;
+    x->up.link.fd = x->zombie_fd = -1;
     struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
     /* :authority так, как клиент Xray собирает URL: настройка host узла, иначе SNI (маскировочный
      * домен, которым прикрывается сервер), иначе адрес. Сервер с заданным host сравнивает его с
@@ -492,7 +494,8 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
                            H2_POST, 0, 1);
     }
 
-    if (with_headers) session_id(profile.session, sizeof(profile.session));
+    /* Без случайного UUID разные сессии получили бы один и тот же путь. */
+    if (session_id(profile.session, sizeof(profile.session))) return H2_EIO;
     if (node_keep(x, n, layout ? &profile : NULL)) return TR_ESOCK;
 
     if (with_headers) {
@@ -505,9 +508,7 @@ static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_
     /* Два оставшихся режима начинаются одинаково: сессия получает имя, и по этому имени
      * сервер потом свяжет с ней запросы выгрузки. Имя дописывается к пути — так у Xray
      * задано по умолчанию (session placement = path), и так его читает hub.go. */
-    char sid[40];
-    session_id(sid, sizeof(sid));
-    if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, sid) >= (int)sizeof(x->up_path))
+    if (snprintf(x->up_path, sizeof(x->up_path), "%s%s", path, profile.session) >= (int)sizeof(x->up_path))
         return H2_ETOOBIG;
 
     /* ЭТА связь — за загрузкой, и запрос у неё GET без тела. Метод здесь не украшение:
@@ -604,8 +605,8 @@ static int up_reopen(struct transport *t) {
     if (!x->node_mem) return H2_ERESET;             /* узла нет — переоткрывать нечем */
     struct xh_up *u = &x->up;
     /* Прежний дескриптор остаётся открытым, пока не поднята новая связь, и закрывается позже (zombie_fd). */
-    if (x->zombie_fd > 0) close(x->zombie_fd);
-    x->zombie_fd = u->link.fd > 0 ? u->link.fd : 0;
+    if (x->zombie_fd >= 0) close(x->zombie_fd);
+    x->zombie_fd = u->link.fd;
     x->zombie_seen = 0;
     u->link.fd = -1;
     outq_free(&u->link.oq);
@@ -628,7 +629,11 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
              * сервер успел ответить. Закрытое окно может значить лишь непрочитанный
              * WINDOW_UPDATE: слить и попробовать ещё раз, прежде чем отказывать. */
             int rc = h2_write(&x->up.h2, d, n);
-            if (rc == H2_EWINDOW && up_drain(x) == 0) rc = h2_write(&x->up.h2, d, n);
+            if (rc == H2_EWINDOW) {
+                int err = up_drain(x);
+                if (err) return err;
+                rc = h2_write(&x->up.h2, d, n);
+            }
             int dr = up_drain(x);
             return rc ? rc : dr;
         }
@@ -656,6 +661,7 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             /* Слив до проверки: GOAWAY, лежащий в сокете непрочитанным, иначе не виден, и кусок
              * ушёл бы на поток сверх last_stream_id — сервер его молча отбросит. Запрос на кусок
              * дороже одного poll, так что цена здесь пренебрежима. */
+            if (!n) return 0;
             if (x->up.started) {
                 int pre = up_drain(x);
                 if (pre) return pre;        /* отказ на прошлый кусок (I-219): поток уже не цел */
@@ -674,13 +680,16 @@ static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
             size_t piece = floor_sz && floor_sz < n ? floor_sz : n;
             /* Куски этой записи обязаны уместиться среди неотвеченных; запись, которой одной нужно
              * больше PACKET_INFLIGHT (крошечный scMaxEachPostBytes), никого не ждёт. */
-            int pieces = (int)((n + piece - 1) / piece);
+            size_t pieces = 1 + (n - 1) / piece;
             int in_headers = header_state(x) != NULL;
 #define PACKET_FITS() ((in_headers || ((long)piece <= packet_room(&x->up) && \
                                       (long)n <= packet_conn_room(&x->up))) && \
-                       (packet_slots(&x->up) >= pieces || \
+                       ((size_t)packet_slots(&x->up) >= pieces || \
                         (pieces > PACKET_INFLIGHT && !h2_open_streams(&x->up.h2))))
-            if (!PACKET_FITS()) up_drain(x);
+            if (!PACKET_FITS()) {
+                int err = up_drain(x);
+                if (err) return err;
+            }
             if (!PACKET_FITS()) return H2_EWINDOW;
 #undef PACKET_FITS
             int rc = 0;
@@ -718,13 +727,12 @@ static void xhttp_moved(struct transport *t) {
     t->xh.up.h2.io.ctx = &t->xh.up;
 }
 
-/* Вторая связь. Существует она только у stream-up и packet-up; у stream-one её fd равен
- * нулю после memset, поэтому проверка на «больше нуля», а не «не -1». */
+/* Вторая связь и прежний сокет после GOAWAY. Свободный дескриптор равен -1. */
 static void xhttp_close(struct transport *t) {
     struct xh_up *u = &t->xh.up;
-    if (t->xh.zombie_fd > 0) close(t->xh.zombie_fd);
-    t->xh.zombie_fd = 0;
-    if (u->link.fd > 0) close(u->link.fd);
+    if (t->xh.zombie_fd >= 0) close(t->xh.zombie_fd);
+    t->xh.zombie_fd = -1;
+    if (u->link.fd >= 0) close(u->link.fd);
     u->link.fd = -1;
     outq_free(&u->link.oq);
     if (!u->link.plain) tls13_free(&u->link.tls);
@@ -750,6 +758,8 @@ static int xhttp_pending(const struct transport *t) { return t->h2.done || t->h2
 static long xhttp_room_win(struct transport *t);
 static long xhttp_room(struct transport *t) {
     long r = xhttp_room_win(t);
+    /* При закрытом окне тоже даём отправителю забрать ошибку. */
+    if (t->xh.drain_err) return 65535;
     /* Обратное давление второй связи (живая запись): очередь выгрузки не растёт выше TR_OUT_HIWAT. */
     size_t p = t->xh.up.started ? tr_link_pending(&t->xh.up.link) : 0;
     if (p) {
@@ -759,12 +769,17 @@ static long xhttp_room(struct transport *t) {
     return r;
 }
 
+/* Пересчёт окна тоже читает ответы. Отказ должна увидеть ближайшая запись. */
+static void room_drain(struct xh_state *x) {
+    if (!x->drain_err) x->drain_err = up_drain(x);
+}
+
 static long xhttp_room_win(struct transport *t) {
     struct xh_state *x = &t->xh;
     switch (x->mode) {
         case XH_STREAM_ONE: return h2_room(&t->h2);
         case XH_STREAM_UP:
-            if (h2_room(&x->up.h2) < UP_ROOM_LOW) up_drain(x);
+            if (h2_room(&x->up.h2) < UP_ROOM_LOW) room_drain(x);
             return h2_room(&x->up.h2);
         case XH_PACKET_UP: {
             /* В БАЙТАХ, которые несут свободные места под куски, а не окно HTTP/2: окно бывает в
@@ -774,7 +789,7 @@ static long xhttp_room_win(struct transport *t) {
              * (post_floor): запись не больше места занимает не больше свободных мест, как бы ни
              * выпали случайные размеры; без предела у узла — по 64 КБ, окну по умолчанию. */
             if (packet_room(&x->up) < UP_ROOM_LOW || packet_slots(&x->up) <= PACKET_INFLIGHT / 2)
-                up_drain(x);
+                room_drain(x);
             long slots = packet_slots(&x->up);
             if (header_state(x)) return slots > 0 ? slots * (long)post_floor(x) : 0;
             long r = packet_room(&x->up);
@@ -798,11 +813,11 @@ static long xhttp_room_win(struct transport *t) {
  * Теперь ответ будит цикл сам: он сливает связь и, если место выросло, шлёт клиенту окно. */
 static int xhttp_aux_fd(const struct transport *t) {
     struct xh_state *x = &((struct transport *)t)->xh;
-    if (x->zombie_fd > 0) {
-        if (x->zombie_seen) { close(x->zombie_fd); x->zombie_fd = 0; }
+    if (x->zombie_fd >= 0) {
+        if (x->zombie_seen) { close(x->zombie_fd); x->zombie_fd = -1; }
         else x->zombie_seen = 1;
     }
-    if (x->mode == XH_STREAM_ONE || !x->up.started || x->up.link.fd <= 0) return -1;
+    if (x->mode == XH_STREAM_ONE || !x->up.started || x->up.link.fd < 0) return -1;
     return x->up.link.fd;
 }
 
@@ -835,7 +850,7 @@ static int xhttp_aux_drain(struct transport *t) {
  * ответа сервера, а сервер ждёт этот остаток. */
 static size_t xhttp_aux_pending(const struct transport *t) {
     const struct xh_state *x = &t->xh;
-    if (x->mode == XH_STREAM_ONE || !x->up.started || x->up.link.fd <= 0) return 0;
+    if (x->mode == XH_STREAM_ONE || !x->up.started || x->up.link.fd < 0) return 0;
     return tr_link_pending(&x->up.link);
 }
 
@@ -848,7 +863,7 @@ static void xhttp_live(struct transport *t) {
     t->xh.live = 1;
     /* По открытой связи, а не по started: packet-up открывает связь заранее, а первый запрос — с первым куском,
      * и связь без запроса оставалась бы с блокирующей записью. */
-    if (t->xh.mode != XH_STREAM_ONE && t->xh.up.link.fd > 0)
+    if (t->xh.mode != XH_STREAM_ONE && t->xh.up.link.fd >= 0)
         tr_link_live(&t->xh.up.link);
 }
 

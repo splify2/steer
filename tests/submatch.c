@@ -20,7 +20,21 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <stdlib.h>
+
+static int fail_json_buf, short_read;
+static void *test_malloc(size_t n) {
+    if (fail_json_buf && n == 4096) return NULL;
+    return malloc(n);
+}
+static size_t test_fread(void *p, size_t size, size_t count, FILE *f) {
+    return short_read ? 0 : fread(p, size, count, f);
+}
+#define malloc test_malloc
+#define fread test_fread
 #include "../src/proto/vless/sub.c"
+#undef fread
+#undef malloc
 #include "nodesel.h"
 #include "memcap.h"
 /* Вывод UUID живёт в vless_proto.c, а проверка пригодности — в sub.c, и стенду нужны
@@ -145,7 +159,67 @@ static int pins_link(void *arg) {
     return rc == 0 && n.pcs && !strcmp(n.pcs, last) ? 0 : 1;
 }
 
+static void sub_input_errors(void) {
+    struct vless_node nodes[3] = {0};
+    struct vless_sub_stats st;
+    const char *invalid[] = {
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443.5}}]}",
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"users\":[{\"id\":\"u\"}],\"port\":65536}]}}]}",
+        "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":\"443x\"}]}",
+        "proxies:\n - {name: x, type: vless, server: h, uuid: u, port: 0}\n"
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++)
+        check_n("порт узла не задан целым числом от 1 до 65535", 0,
+                vless_parse_sub(invalid[i], nodes, 3, &st));
+
+    const char *yaml = "proxies:\n"
+        " - {type: vless, server: h, uuid: u, port: 1, name: 'Bob''s {1'}\n"
+        " - {type: vless, server: h, uuid: u, port: 2, name: 'two'}\n";
+    check_n("скобка в имени Clash не поглощает следующий узел", 2,
+            vless_parse_sub(yaml, nodes, 3, &st));
+    check("апостроф в имени Clash", "Bob's {1", nodes[0].name);
+
+    char buf[32] = "старое значение";
+    struct sj j = { .p = "\"нет конца" };
+    sj_str(&j, buf, sizeof buf);
+    check("незакрытая строка не оставляет хвост старого значения", "", buf);
+    const char *enc = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443,\"encryption\":\"unknown\"}}]}";
+    const char *pqv = "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{"
+        "\"address\":\"h\",\"id\":\"u\",\"port\":443},\"streamSettings\":{"
+        "\"security\":\"reality\",\"realitySettings\":{\"publicKey\":\"x\",\"pqv\":\"abc\"}}}]}";
+    fail_json_buf = 1;
+    check_n("не хватает памяти на encryption — узел пропущен", 0, vless_parse_sub(enc, nodes, 3, &st));
+    check_n("не хватает памяти на pqv — узел пропущен", 0, vless_parse_sub(pqv, nodes, 3, &st));
+    fail_json_buf = 0;
+    short_read = 1;
+    size_t cnt;
+    struct vless_node *v = vless_load_sub(__FILE__, &cnt, &st);
+    short_read = 0;
+    check_n("недочитанная подписка — ошибка загрузки", 1, v == NULL);
+    free(v);
+}
+
 int main(void) {
+    sub_input_errors();
+    {
+        unsigned char uuid[16] = {0}, ip[4] = {127,0,0,1}, buf[64];
+        const char *flow = "xtls-rprx-vision";
+        int bad = 0;
+        for (int cmd = VLESS_CMD_TCP; cmd <= VLESS_CMD_MUX; cmd++) {
+            for (int vision = 0; vision <= 1; vision++) {
+                size_t want = (cmd == VLESS_CMD_MUX ? 19 : 26) + (vision ? 2 + strlen(flow) : 0);
+                for (size_t cap = 0; cap <= want; cap++) {
+                    memset(buf, 0xa5, sizeof buf);
+                    size_t got = vless_build_request(uuid, cmd, NULL, ip, 443,
+                                                     vision ? flow : NULL, buf, cap);
+                    if (got != (cap == want ? want : 0)) bad++;
+                    for (size_t i = cap; i < sizeof buf; i++) if (buf[i] != 0xa5) bad++;
+                }
+            }
+        }
+        check_n("заголовок VLESS: точный размер и границы буфера с flow и без", 0, bad);
+    }
     /* ---- таблица длинных значений без предела (I-526) ------------------------------------------ */
     {
         enum { N = 1500 };
@@ -1421,11 +1495,6 @@ int main(void) {
         check_n("pcs испорчен, затем годен: узел непригоден", 1, vless_parse_url(u, &n));
     }
 
-    printf("\n%d проверок пройдено", g_pass);
-    if (g_fail) {
-        printf(", %d ПРОВАЛЕНО\n", g_fail);
-        return 1;
-    }
     /* ---- кривой JSON: разбор возвращается ------------------------------------- */
     {
         static const char *const bad[] = {
@@ -1809,6 +1878,20 @@ int main(void) {
         check_n("  UTF-8 цел", 1, utf8_ok(n.name));
     }
 
+    /* Восемь цифр YAML помещаются в uint32_t, но не всегда в long на роутере. */
+    {
+        char out[4];
+        size_t len;
+        size_t used = sl_unescape("UFFFFFFFF", 1, out, &len);
+        check_n("Clash: код за пределом Unicode не превращается в символ", 1,
+                used == 1 && len == 1 && out[0] == 'U');
+    }
+
+    printf("\n%d проверок пройдено", g_pass);
+    if (g_fail) {
+        printf(", %d ПРОВАЛЕНО\n", g_fail);
+        return 1;
+    }
     printf("\nвсе проверки прошли\n");
     return 0;
 }

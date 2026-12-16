@@ -159,7 +159,10 @@ size_t vless_build_request_a(const unsigned char uuid[16], enum vless_cmd cmd,
                              uint16_t port, const char *flow,
                              unsigned char *out, size_t cap) {
     size_t i = 0;
-    if (cap < 24) return 0;
+    /* Версия, UUID, длина дополнений и команда. У TCP и UDP ещё два байта порта.
+     * Адрес проверяется отдельно, а для Mux это весь заголовок без дополнений. */
+    size_t fixed = cmd == VLESS_CMD_MUX ? 19 : 21;
+    if (cap < fixed) return 0;
     out[i++] = 0;                       /* версия протокола */
     memcpy(out + i, uuid, 16); i += 16;
 
@@ -176,7 +179,7 @@ size_t vless_build_request_a(const unsigned char uuid[16], enum vless_cmd cmd,
      * получает обычный VLESS. Именно так и выглядела ошибка — «ответ 0 байт». */
     if (flow && flow[0]) {
         size_t fl = strlen(flow);
-        if (fl > 120 || i + 3 + fl > cap) return 0;
+        if (fl > 120 || fixed + 2 + fl > cap) return 0;
         out[i++] = (unsigned char)(2 + fl);   /* длина protobuf-сообщения */
         out[i++] = 0x0A;                      /* поле 1, wire type 2 (строка) */
         out[i++] = (unsigned char)fl;

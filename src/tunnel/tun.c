@@ -479,7 +479,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
          * раздачи по рабочим (tun_flow_owner смотрит только на следующий заголовок). */
         if (n < 40) return -1;
         size_t plen = ((size_t)p[4] << 8) | p[5];
-        if (plen + 40 > n) return -1;
+        if (plen + 40 != n) return -1;
         k->v6 = 1;
         memcpy(k->src6, p + 8, 16);
         memcpy(k->dst6, p + 24, 16);
@@ -499,6 +499,8 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
     if ((p[0] >> 4) != 4) return -1;
     ihl = (size_t)(p[0] & 0x0F) * 4;
     if (ihl < 20 || n < ihl) return -1;
+    /* Из TUN приходит ровно один IP-пакет, без добивки канального уровня. */
+    if (((size_t)p[2] << 8 | p[3]) != n) return -1;
 
     k->v6 = 0;
     k->proto = p[9];
@@ -568,6 +570,8 @@ l4:
     if (k->proto == 17) {                            /* UDP */
         if (n < ihl + 8) return -1;
         const unsigned char *u = p + ihl;
+        size_t len = (size_t)u[4] << 8 | u[5];
+        if (len < 8 || (!k->frag && len > n - ihl)) return -1;
         k->sport = (uint16_t)((u[0] << 8) | u[1]);
         k->dport = (uint16_t)((u[2] << 8) | u[3]);
         if (payload_off) *payload_off = ihl + 8;
@@ -1006,6 +1010,8 @@ static size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
     if (mss) opt_n += 4;
     if (wscale >= 0) opt_n += 4;                     /* NOP + kind + len + shift */
     size_t iph = v6 ? 40 : 20;
+    /* Поле длины IPv6 не включает сам заголовок IP. */
+    if (data_n > UINT16_MAX - (v6 ? 0 : iph) - 20 - opt_n) return 0;
     size_t total = iph + 20 + opt_n + data_n;
     if (total > cap) return 0;
     memset(out, 0, iph + 20 + opt_n);

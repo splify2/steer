@@ -74,6 +74,8 @@ size_t vision_wrap(struct vision *v, const unsigned char *data, size_t n,
         memcpy(out, data, n);
         return n;
     }
+    /* В заголовке длина двухбайтовая. Проверяем до сложения и смены состояния. */
+    if (n > UINT16_MAX) return 0;
     /* Длинная набивка — пока прячем заголовок VLESS, то есть на первых кадрах и на
      * коротких данных. Дальше короткая: длинная на каждом кадре съедала бы полосу. */
     unsigned pad;
@@ -96,7 +98,6 @@ size_t vision_wrap(struct vision *v, const unsigned char *data, size_t n,
     if (v->need_uuid) {
         memcpy(out, v->uuid, 16);
         i = 16;
-        v->need_uuid = 0;
     }
     /* Команда end сразу: набивка скрыла заголовок, дальше она не нужна. */
     out[i++] = VISION_CMD_END;
@@ -109,6 +110,7 @@ size_t vision_wrap(struct vision *v, const unsigned char *data, size_t n,
         if (rnd_bytes(out + i, pad) != 0) return 0;
         i += pad;
     }
+    v->need_uuid = 0;
     v->sent_frames++;
     v->sent_end = 1;
     return i;

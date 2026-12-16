@@ -263,6 +263,17 @@ int main(int argc, char **argv) {
     printf("Firefox ClientHello и гибридный key_share: %s\n", firefox_ok ? "ok" : "FAIL");
     printf("Safari ClientHello и гибридный key_share: %s\n", safari_ok ? "ok" : "FAIL");
     printf("Незнакомый fp сохраняет Chrome: %s\n", fallback_ok ? "ok" : "FAIL");
+    char long_sni[297];
+    memset(long_sni, 'a', sizeof long_sni - 1);
+    long_sni[sizeof long_sni - 1] = 0;
+    cfg.sni = long_sni;
+    if (build_cfg(&cfg, "aes", c, sizeof c)) { puts("ПРОВАЛ: собран Hello с неполным SNI"); fails++; }
+    cfg = CFG;
+    const char *bad_sid[] = { "12f", "0@", "0123456789abcdef01" };
+    for (size_t i = 0; i < sizeof bad_sid / sizeof *bad_sid; i++) {
+        cfg.sid = bad_sid[i];
+        if (build_cfg(&cfg, "aes", c, sizeof c)) { printf("ПРОВАЛ: принят sid %s\n", cfg.sid); fails++; }
+    }
     fails += !firefox_ok + !safari_ok + !fallback_ok;
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;

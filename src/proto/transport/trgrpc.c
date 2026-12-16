@@ -48,6 +48,7 @@ static void grpc_path(const struct tr_node *n, char *out, size_t cap) {
 
 /* Обернуть данные в сообщение gRPC. */
 static size_t grpc_wrap(const unsigned char *d, size_t n, unsigned char *out, size_t cap) {
+    if (n > cap || n > UINT32_MAX - 6) return 0;
     unsigned char pb[8];
     size_t pb_n = 0;
     pb[pb_n++] = 0x0A;                    /* поле 1, wire type 2 (bytes) */
@@ -56,7 +57,7 @@ static size_t grpc_wrap(const unsigned char *d, size_t n, unsigned char *out, si
     pb[pb_n++] = (unsigned char)v;
 
     size_t msg = pb_n + n;
-    if (5 + msg > cap) return 0;
+    if (cap < 5 || msg > cap - 5) return 0;
     out[0] = 0;                            /* не сжато */
     out[1] = (unsigned char)(msg >> 24); out[2] = (unsigned char)(msg >> 16);
     out[3] = (unsigned char)(msg >> 8);    out[4] = (unsigned char)msg;
@@ -102,13 +103,18 @@ static int grpc_unwrap(struct grpc_de *de, const unsigned char *in, size_t n,
                 de->pb[de->pb_n++] = b;
                 if (de->pb_n > 1 && !(b & 0x80)) { complete = 1; break; }
             }
-            if (!complete) break;                  /* дочитаем в следующий раз */
+            if (!complete) {
+                /* Дочитать длину можно только в этом же сообщении. */
+                if (!de->msg_left || de->pb_n == 6) return TR_EGRPC;
+                break;
+            }
             uint32_t v = 0;
             unsigned shift = 0;
             for (unsigned k = 1; k < de->pb_n; k++) {
                 v |= (uint32_t)(de->pb[k] & 0x7F) << shift;
                 shift += 7;
             }
+            if (v > de->msg_left) return TR_EGRPC;
             de->field_left = v;
             de->pb_n = 0;
             /* Пустое поле — законно, просто нечего отдавать. */
@@ -116,7 +122,6 @@ static int grpc_unwrap(struct grpc_de *de, const unsigned char *in, size_t n,
         }
         size_t take = de->field_left;
         if (take > n - i) take = n - i;
-        if (take > de->msg_left) take = de->msg_left;
         if (*out_n + take > cap) return H2_ETOOBIG;
         memcpy(out + *out_n, in + i, take);
         *out_n += take;

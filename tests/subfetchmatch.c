@@ -77,7 +77,7 @@ static void wr(const char *path, const char *text) {
 }
 
 static char *rd(const char *path) {
-    static char buf[8192];
+    static char buf[32768];
     buf[0] = 0;
     FILE *f = fopen(path, "r");
     if (!f) return buf;
@@ -182,6 +182,7 @@ static void t_ui_field(void) {
      * нет. */
     ck_true("не-число не считается числом", !ui_field("total=unlimited", "total", &n));
     /* Переполнение — это «числу верить нельзя», а не «число большое». */
+    ck_true("хвост числа отвергается", !ui_field("total=42M", "total", &n));
     ck_true("переполнение отвергается",
             !ui_field("total=99999999999999999999999", "total", &n));
     /* Имя поля целиком, а не по началу: `total` и `totals` — разные поля. */
@@ -244,6 +245,10 @@ static void t_quota(void) {
     ck_num("расход на момент первого наблюдения", 30, (long long)q.used0);
     long long at0 = q.at0;
     ck_true("точка отсчёта поставлена", q.has_at0 && at0 > 0);
+
+    ck_true("сумма счётчиков не помещается — прежний расход сохранён",
+            !quota_save(info, "subscription-userinfo: upload=18446744073709551615; download=2; total=1000\n", 0, &q)
+            && q.used0 == 30);
 
     /* Тот же период: расход вырос, срок и объём те же. Точка отсчёта ОБЯЗАНА уцелеть —
      * иначе измеренный темп расхода, который набирается сутками, обнулялся бы при каждом
@@ -312,7 +317,8 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     char p[512];
-    const char *key = strlen(q->url) >= 5 && !strcmp(q->url + strlen(q->url) - 5, "/json") ? "json" : "main";
+    size_t path_len = strcspn(q->url, "?#");
+    const char *key = path_len >= 5 && !memcmp(q->url + path_len - 5, "/json", 5) ? "json" : "main";
     snprintf(p, sizeof p, "%s/seen.method", T);
     wr(p, q->method ? q->method : "GET");
     snprintf(p, sizeof p, "%s/seen.headers", T);
@@ -460,6 +466,20 @@ static void t_fetch(void) {
     ck_true("и заголовки взяты от НЕГО", has(out, "\"title\":\"JSON\""));
     ck_true("файл — тот, что приехал вторым", strstr(rd(g_out), "outbounds") != NULL);
 
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub/?token=one#name");
+    out = cap(call_fetch);
+    ck_true("суффикс добавлен к пути до запроса и фрагмента",
+            has(out, "/sub/json?token=one#name") && has(out, "\"usable\":1"));
+    static char large[18000];
+    memset(large, 'x', 17000);
+    strcpy(large + 17000, "\nprofile-title: After16K\n");
+    fixture("json", "hdr", large);
+    out = cap(call_fetch);
+    ck_true("поле за первыми 16 КиБ заголовков", has(out, "After16K"));
+    fixture("json", "hdr", NULL);
+    out = cap(call_fetch);
+    ck_true("ответ без заголовков не наследует заголовки заглушки", has(out, "\"title\":\"\""));
+
     /* Повтор не делается, если уже просили JSON: второй такой же запрос ничего не добавит, а
      * адрес вида «…/json/json» панель не знает вовсе. */
     snprintf(g_url, sizeof g_url, "https://panel.example/sub/json");
@@ -477,6 +497,14 @@ static void t_fetch(void) {
     out = cap(call_fetch);
     ck_true("отказ назван отказом", has(out, "\"ok\":false"));
     ck_true("прежняя подписка не тронута", strstr(rd(g_out), "прежнее") != NULL);
+    size_t dir = strlen(T);
+    memcpy(g_out, T, dir);
+    memset(g_out + dir, '/', sizeof g_out - dir - 8);
+    memcpy(g_out + sizeof g_out - 8, "sub.txt", 8);
+    cap(call_fetch);
+    ck_true("путь в 511 байт: отказ не удаляет прежний файл", strstr(rd(g_out), "прежнее") != NULL);
+    snprintf(g_out, sizeof g_out, "%s/sub.txt", T);
+
     fixture("main", "rc", NULL);
     fixture("json", "rc", NULL);
 
@@ -560,6 +588,9 @@ static void t_gzip(void) {
     if (system(cmd) != 0) { printf("  ПРОПУСК gzip: нет gzip на машине стенда\n"); return; }
     char *out = cap(call_fetch);
     ck_true("сжатое тело распаковано", has(out, "\"ok\":true") && has(out, "\"usable\":1"));
+    struct stat unpacked;
+    ck_true("распакованная подписка доступна только владельцу",
+            !stat(g_out, &unpacked) && !(unpacked.st_mode & 077));
     ck("в файле узлов — ссылки, а не gzip", LINKS, rd(g_out));
 
     snprintf(cmd, sizeof cmd, "gzip -c < '%s' > '%s/body.main'", src, T);
@@ -832,7 +863,9 @@ int main(void) {
     t_quota();
     t_fetch();
     t_reject();
+    mode_t mask = umask(0022);
     t_gzip();
+    umask(mask);
     t_empty();
     t_oversize();
     t_quota_cmd();

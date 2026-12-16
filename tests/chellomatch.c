@@ -184,6 +184,14 @@ int main(void) {
         i += 2 + (((size_t)buf[i] << 8) | buf[i + 1]);
         i += 1 + buf[i];
         size_t ext_end = i + 2 + (((size_t)buf[i] << 8) | buf[i + 1]);
+        uint8_t extra[FROZEN_N + 1];
+        memcpy(extra, aes, FROZEN_N);
+        extra[FROZEN_N] = 0;
+        extra[3] = (FROZEN_N - 4) >> 8;
+        extra[4] = (uint8_t)(FROZEN_N - 4);
+        extra[7] = (FROZEN_N - 8) >> 8;
+        extra[8] = (uint8_t)(FROZEN_N - 8);
+        check("лишний байт после списка расширений", -1, chello_parse(extra, sizeof extra, &r));
         size_t sni_body = 0, ks_body = 0;
         for (i += 2; i + 4 <= ext_end; ) {
             unsigned type = ((unsigned)buf[i] << 8) | buf[i + 1];
@@ -195,6 +203,9 @@ int main(void) {
         check("вложенные длины: server_name найден", 1, sni_body != 0);
         check("вложенные длины: key_share найден", 1, ks_body != 0);
         if (sni_body) {
+            memcpy(buf, aes, FROZEN_N);
+            buf[sni_body + 6] = 0;
+            check("нуль внутри имени", -1, chello_parse(buf, FROZEN_N, &r));
             memcpy(buf, aes, FROZEN_N);
             buf[sni_body + 1] += 1;                 /* длина списка имён на байт больше */
             check("брак: длина списка server_name не сходится с именем", -1,

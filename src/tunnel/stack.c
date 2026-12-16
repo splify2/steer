@@ -2654,8 +2654,8 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
  *
  * Пределы и их причины:
  *  - DEFRAG_SLOTS = 16 одновременных сборок на поток обработки. Каждая держит до
- *    8 + UDP_DGRAM_ABS (65515) байт плюс три битовые карты по 1 КиБ, то есть 16 сборок —
- *    ~1 МиБ в худшем случае, и куча освобождается по готовности сборки. Больше одновременно незавершённых
+ *    8 + UDP_DGRAM_ABS (65515) байт плюс карту блоков на 8 КиБ, то есть 16 сборок —
+ *    около 1,13 МиБ в худшем случае, и куча освобождается по готовности сборки. Больше одновременно незавершённых
  *    датаграмм у LAN роутера не бывает: сборка живёт доли секунды, а потерянный хвост
  *    держится до срока. Когда все слоты заняты, вытесняется САМАЯ СТАРАЯ — новая
  *    датаграмма живее брошенной, — и это считается и попадает в журнал.
@@ -2666,7 +2666,7 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
  *  - Датаграмма не больше 8 + UDP_DGRAM_ABS = 65515: больше по IPv4 не бывает. Что из собранного
  *    возьмёт дайлер, решает он сам (dgram_max), а сборка от этого не зависит.
  *
- * Наложение и повтор. Точный повтор уже принятого фрагмента (те же смещение и длина)
+ * Наложение и повтор. Точный повтор уже принятого фрагмента (те же границы, флаг и данные)
  * молча пропускается: сеть иногда дублирует пакеты, и датаграмма от этого не портится.
  * Любое другое наложение — признак порчи или атаки (классический приём обхода фильтров и
  * основа ряда CVE в стеках IP), и вся датаграмма отбрасывается, как велит RFC 5722 для
@@ -2692,9 +2692,8 @@ struct frag_slot {
     uint64_t at;                                     /* когда пришёл первый кусок */
     uint32_t total;                                  /* длина целиком; 0 — последний ещё не пришёл */
     uint32_t got;                                    /* сколько байт уже лежит */
-    /* Карты по восьмибайтовым блокам: занят блок, с него начинается кусок, на нём кончается.
-     * Две последние нужны, чтобы отличить точный повтор от накрывшего два прежних. */
-    uint8_t have[DEFRAG_BLOCKS], start[DEFRAG_BLOCKS], end[DEFRAG_BLOCKS];
+    uint32_t more_end;                               /* правый край кусков с продолжением */
+    uint8_t blocks[DEFRAG_BLOCKS];                   /* занятость и границы кусков */
     unsigned char buf[DEFRAG_MAXLEN];
 };
 
@@ -2716,6 +2715,16 @@ static void defrag_say(const char *why) {
 }
 
 static void frag_free(int i) { free(g_frag[i]); g_frag[i] = NULL; }
+
+/* Даже если новых фрагментов нет, отдаём память незаконченных сборок по таймеру. */
+static void frag_expire(void) {
+    for (int i = 0; i < DEFRAG_SLOTS; i++)
+        if (g_frag[i] && g_now_ns - g_frag[i]->at > DEFRAG_TTL_NS) {
+            frag_free(i);
+            g_dfs.expired++;
+            defrag_say("срок сборки 30 с вышел");
+        }
+}
 
 /* Собрать датаграмму из фрагментов. Возвращает длину готового пакета в out (то есть
  * собранная датаграмма выглядит как обычный нефрагментированный пакет и разбирается тем же
@@ -2756,13 +2765,7 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
         memcpy(dst, pkt + 16, 4);
     }
 
-    /* Просроченные сборки — прочь. Каждый приём: слотов шестнадцать, обход дешёвый. */
-    for (int i = 0; i < DEFRAG_SLOTS; i++)
-        if (g_frag[i] && g_now_ns - g_frag[i]->at > DEFRAG_TTL_NS) {
-            frag_free(i);
-            g_dfs.expired++;
-            defrag_say("срок сборки 30 с вышел");
-        }
+    frag_expire();
 
     int si = -1;
     for (int i = 0; i < DEFRAG_SLOTS; i++)
@@ -2805,31 +2808,30 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
     struct frag_slot *s = g_frag[si];
 
     size_t b0 = off / 8, b1 = (off + len - 1) / 8;   /* блоки [b0, b1] */
-    /* Конец последнего куска задаёт длину всей датаграммы; два последних разной длины —
-     * наложение. Уже известная длина меньше конца этого куска — тоже брак. */
-    if (!more) {
+    /* Даже если хвост пришёл позже, все куски с продолжением должны кончаться
+     * строго раньше него. Иначе байты за концом компенсируют дыру в середине в got. */
+    if (more) {
+        if (s->total && off + len >= s->total) goto overlap;
+        if (off + len > s->more_end) s->more_end = (uint32_t)(off + len);
+    } else {
+        if (off + len <= s->more_end) goto overlap;
         if (s->total && s->total != off + len) goto overlap;
         s->total = (uint32_t)(off + len);
     }
-    if (s->total && off + len > s->total) goto overlap;
-
-    unsigned have = 0, starts = 0, ends = 0;
+    enum { OCCUPIED = 1, FIRST = 2, LAST = 4 };
+    int repeat = s->blocks[b0] != 0;
     for (size_t b = b0; b <= b1; b++) {
-        have += s->have[b];
-        if (b > b0) starts += s->start[b];
-        if (b < b1) ends += s->end[b];
+        unsigned expected = repeat ? OCCUPIED | (b == b0 ? FIRST : 0) | (b == b1 ? LAST : 0) : 0;
+        if (s->blocks[b] != expected) goto overlap;
     }
-    if (have) {
-        /* Точный повтор: ровно такой же кусок уже принят — занят весь диапазон, на краях
-         * стоят начало и конец, а внутри ни одного чужого. */
-        if (have == b1 - b0 + 1 && s->start[b0] && s->end[b1] && !starts && !ends)
-            return 0;
-        goto overlap;
+    if (repeat) {
+        if (memcmp(s->buf + off, pkt + ihl, len)) goto overlap;
+        return 0;
     }
     memcpy(s->buf + off, pkt + ihl, len);
-    for (size_t b = b0; b <= b1; b++) s->have[b] = 1;
-    s->start[b0] = 1;
-    s->end[b1] = 1;
+    memset(s->blocks + b0, OCCUPIED, b1 - b0 + 1);
+    s->blocks[b0] |= FIRST;
+    s->blocks[b1] |= LAST;
     s->got += (uint32_t)len;
     if (!s->total || s->got < s->total) return 0;    /* ждём остальное */
 
@@ -3114,7 +3116,12 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
 
     struct conn *c = conn_find(&k);
 
-    if (k.proto == 17) { udp_packet(tun, c, &k, pkt, n, off); return; }
+    if (k.proto == 17) {
+        /* Длина UDP проверена в ip_parse. Лишние байты IP не принадлежат датаграмме. */
+        size_t udp_len = (size_t)pkt[off - 4] << 8 | pkt[off - 3];
+        udp_packet(tun, c, &k, pkt, off - 8 + udp_len, off);
+        return;
+    }
 
     /* TCP через TUN не несём (R-152): соединения клиентов перенаправляет к слушателю модуля правило nat
      * steer, и в устройство TCP попадает, только когда перенаправления нет — карта не успела получить
@@ -3444,6 +3451,10 @@ static void nodes_sweep(unsigned *seen, uint64_t now) {
 static void sock_read(struct conn *c, const struct tun_dev *tun);
 static inline int sock_want_read(const struct conn *c);
 
+static int waits_for_server(const struct conn *c) {
+    return !c->is_udp && !c->sent_any && !c->early && !c->srv_closed && c->estab_ns;
+}
+
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     conn_flow_init(c);
     /* Хвост ранних данных, не поместившийся в окно h2 на готовности потока:
@@ -3456,8 +3467,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     /* Клиент молчит с самого рукопожатия: открыть поток без его данных, чтобы мог заговорить
      * сервер, говорящий первым (dialer.h, send с n == 0). Клиента, который говорил, обслуживает
      * путь ранних данных выше. */
-    if (!c->is_udp && !c->sent_any && !c->early && !c->srv_closed && c->estab_ns &&
-        now - c->estab_ns >= SERVER_FIRST_MS * 1000000ull) {
+    if (waits_for_server(c) && now - c->estab_ns >= SERVER_FIRST_MS * 1000000ull) {
         int sr = upstream_send(c, NULL, 0);
         if (sr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -3498,7 +3508,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (c->client_fin && !c->early && conn_halfclose(c) && !c->tx_fin) {
         if (!c->sent_any) {
             int sr = upstream_send(c, NULL, 0);
-            if (sr == SEND_AGAIN) return 0;
+            if (sr == SEND_AGAIN) goto housekeeping;
             if (sr != SEND_OK) { conn_reset(c, tun); return 1; }
         }
         int rc = g_flow_ext->shutdown_write(g_flow_ext->context, g_dl->ctx, SESS(c));
@@ -3615,7 +3625,7 @@ struct fake_pair {
 };
 static __thread struct fake_pair *g_fp;
 static __thread size_t g_fp_n;
-static __thread time_t g_fp_mtime;
+static __thread struct stat g_fp_stat;
 
 static int fp_cmp(const void *a, const void *b) {
     uint32_t x = ((const struct fake_pair *)a)->fake, y = ((const struct fake_pair *)b)->fake;
@@ -3634,10 +3644,15 @@ static void fake_load(void) {
     if (g_fakeip_path) snprintf(path, sizeof(path), "%s", g_fakeip_path);
     else if (snprintf(path, sizeof(path), "%s/fakeip.state", steer_state_dir()) >= (int)sizeof(path)) return;
     struct stat st;
-    if (stat(path, &st) != 0 || st.st_mtime == g_fp_mtime) return;
+    /* Резолвер заменяет файл целиком. Даже за одну секунду по прежнему ключу
+     * может смениться адрес. Время само по себе не отличает две такие версии. */
+    if (stat(path, &st) != 0) return;
+    if (g_fp && st.st_dev == g_fp_stat.st_dev && st.st_ino == g_fp_stat.st_ino &&
+        st.st_size == g_fp_stat.st_size && st.st_mtim.tv_sec == g_fp_stat.st_mtim.tv_sec &&
+        st.st_mtim.tv_nsec == g_fp_stat.st_mtim.tv_nsec) return;
     FILE *f = fopen(path, "r");
     if (!f) return;
-    g_fp_mtime = st.st_mtime;
+    if (fstat(fileno(f), &st) != 0) { fclose(f); return; }
     size_t cap = 256, n = 0;
     struct fake_pair *a = malloc(cap * sizeof(*a));
     char line[512];
@@ -3668,19 +3683,21 @@ static void fake_load(void) {
         if (!x.real && !x.has6) continue;
         if (n == cap) {
             struct fake_pair *b2 = realloc(a, cap * 2 * sizeof(*a));
-            if (!b2) break;
+            if (!b2) { free(a); a = NULL; break; }
             a = b2;
             cap *= 2;
         }
         x.fake = ntohl(fk.s_addr);
         a[n++] = x;
     }
+    if (ferror(f)) { free(a); a = NULL; }
     fclose(f);
     if (!a) return;
     qsort(a, n, sizeof(*a), fp_cmp);
     free(g_fp);
     g_fp = a;
     g_fp_n = n;
+    g_fp_stat = st;
 }
 
 /* Атрибут netlink в buf[*n]: заголовок и значение, с выравниванием. Возврат — смещение атрибута (для
@@ -3776,18 +3793,19 @@ static int fake_kernel_lookup(const char *set, const void *key_p, size_t klen, v
 }
 
 /* Настоящий адрес для поддельного (сетевой порядок) или 0 — не знаем: карта ядра, затем файл. */
-static uint32_t fake_real(uint32_t fake_be) {
-    uint32_t k = 0;
-    if (fake_kernel_lookup("fakeip", &fake_be, 4, &k, 4) && k) return k;
+static const struct fake_pair *fake_file_lookup(uint32_t fake_be) {
+    fake_load();
     struct fake_pair key;
     memset(&key, 0, sizeof(key));
     key.fake = ntohl(fake_be);
-    for (int pass = 0; pass < 2; pass++) {
-        struct fake_pair *hit = g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
-        if (hit && hit->real) return hit->real;
-        if (pass == 0) fake_load();
-    }
-    return 0;
+    return g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
+}
+
+static uint32_t fake_real(uint32_t fake_be) {
+    uint32_t k = 0;
+    if (fake_kernel_lookup("fakeip", &fake_be, 4, &k, 4) && k) return k;
+    const struct fake_pair *hit = fake_file_lookup(fake_be);
+    return hit ? hit->real : 0;
 }
 
 /* Поддельный IPv6 из пула? Тогда в младших четырёх байтах — поддельный IPv4 той же записи. */
@@ -3797,16 +3815,10 @@ static int fake6_is(const uint8_t a[16]) { return !memcmp(a, FAKE6_PREFIX, 12); 
  * ставит до ответа клиенту, как fakeip), затем файл: запись IPv4 с тем же младшим словом и её IPv6. */
 static int fake_real6(const uint8_t fake[16], uint8_t real[16]) {
     if (fake_kernel_lookup("fakeip6", fake, 16, real, 16)) return 1;
-    struct fake_pair key;
-    memset(&key, 0, sizeof(key));
     uint32_t lo;
     memcpy(&lo, fake + 12, 4);
-    key.fake = ntohl(lo);
-    for (int pass = 0; pass < 2; pass++) {
-        struct fake_pair *hit = g_fp_n ? bsearch(&key, g_fp, g_fp_n, sizeof(*g_fp), fp_cmp) : NULL;
-        if (hit && hit->has6) { memcpy(real, hit->real6, 16); return 1; }
-        if (pass == 0) fake_load();
-    }
+    const struct fake_pair *hit = fake_file_lookup(lo);
+    if (hit && hit->has6) { memcpy(real, hit->real6, 16); return 1; }
     return 0;
 }
 
@@ -4026,7 +4038,13 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
             conn_reset(c, tun);
             return;
         }
-        if (n == 0) { c->client_fin = 1; c->carmed &= (uint8_t)~CRD; return; }
+        if (n == 0) {
+            /* Срок ожидания ответа начинается с FIN, даже если перед ним была пауза. */
+            c->last = g_now_s;
+            c->client_fin = 1;
+            c->carmed &= (uint8_t)~CRD;
+            return;
+        }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) { c->carmed &= (uint8_t)~CRD; return; }
         c->client_gone = 1;
@@ -4105,14 +4123,12 @@ static void *worker_loop(void *arg) {
      * close() эту очередь отсоединяет (tun_detach в ядре уменьшает numqueues), и потоки
      * расходятся по живым. Проверено опытом, а не по памяти — build/qdetach.c: после
      * закрытия второй из двух очередей все 40 потоков пришли в первую. */
+    int efd = -1;
     int ep = epoll_create1(0);
     if (ep < 0) {
         fprintf(stderr, LOG_W "epoll недоступен (%s) — поток не запущен, "
                         "очередь отдана остальным\n", strerror(errno));
-        conn_table_free();
-        if (own_tun) close(tun_fd);
-        __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
-        return NULL;
+        goto start_failed;
     }
     /* Метки TUN, eventfd и слушателя не совпадают с номером соединения: слотов меньше SLOTS_IDX_MAX,
      * метки выше (TOK_*). */
@@ -4124,21 +4140,17 @@ static void *worker_loop(void *arg) {
         if (epoll_ctl(ep, EPOLL_CTL_ADD, tun_fd, &e) != 0) {
             fprintf(stderr, LOG_W "TUN не встал в epoll (%s) — поток не запущен, "
                             "очередь отдана остальным\n", strerror(errno));
-            close(ep);
-            conn_table_free();
-            close(tun_fd);
-            return NULL;
+            goto start_failed;
         }
     }
     /* Побудка от установщиков: без неё готовое рукопожатие ждало опроса раз в 20 мс —
      * то есть до 20 мс сверху на КАЖДОЕ новое соединение. Отказ ядра не страшен: опрос
      * остаётся как запасной путь, просто с прежней ценой. */
-    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd >= 0) {
         struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = EFD_TOKEN } };
         if (epoll_ctl(ep, EPOLL_CTL_ADD, efd, &e) != 0) { close(efd); efd = -1; }
     }
-    g_conn_efd = efd;
     /* Слушатель TCP (R-152): у рабочего 0 — открытый в stack_run, у остальных свой (klisten_open).
      * Не встал у рабочего 1+ — соединения разберут остальные рабочие: группа SO_REUSEPORT раздаёт
      * только тем, кто в ней. */
@@ -4156,9 +4168,21 @@ static void *worker_loop(void *arg) {
                     g_kport, strerror(errno));
         } else {
             struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
-            epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &e);
+            if (epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &e) != 0) {
+                /* Пока сокет в группе SO_REUSEPORT, ему достаются соединения,
+                 * которых без события мы никогда не примем. */
+                fprintf(stderr, LOG_W "рабочий %d: слушатель TCP на порту %d не встал в epoll (%s)\n",
+                        w->id, g_kport, strerror(errno));
+                close(lfd);
+                lfd = -1;
+            }
+        }
+        /* Первый слушатель обязателен, как при открытии в stack_run. */
+        if (lfd < 0 && w->id == 0) {
+            goto start_failed;
         }
     }
+    g_conn_efd = efd;
     /* Читатель будит этот же eventfd: побудка от установщика и от читателя — одно и то же «проснись и
      * посмотри», а разбор всего сразу — в витке. Ставится ДО state: читатель не начнёт, пока не доложат
      * все, и увидит дескриптор. */
@@ -4172,6 +4196,14 @@ static void *worker_loop(void *arg) {
     if (g_inloop) g_dl->ops->loop_start(w->id, g_workers_plan);
     w->served = 1;      /* очередь встала в epoll — дальше она несёт трафик */
     __atomic_store_n(&w->state, 1, __ATOMIC_RELEASE);
+    /* Слушатель TCP и отдельные очереди TUN уже получают события. Ждём
+     * окончательной нумерации и почты всех рабочих. При отказе следующего
+     * рабочего публикации не будет, но будет останов. */
+    while (rw && !__atomic_load_n(&g_rw, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_ring_stop, __ATOMIC_RELAXED)) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
 
     for (;;) {
         /* Читатель ушёл (ошибка устройства) или другой рабочий упал: выходим и мы, чтобы процесс
@@ -4189,19 +4221,23 @@ static void *worker_loop(void *arg) {
          * Здесь считается сразу всё, что нужно перед ожиданием: состав набора epoll, число
          * заявок в работе, соединения с уже прочитанными данными и ближайший срок повтора. */
         int pend = 0, forced = 0, rx_any = 0, rx_dirty = 0;
-        /* Таймаут — до ближайшего срока повтора, а не всегда секунда: иначе повтор ждал бы,
-         * пока цикл проснётся сам. При живом трафике это происходит сразу, а при потере
-         * последнего сегмента просыпаться уже нечему — ровно тот случай, для которого
-         * таймер и нужен. */
+        /* Без трафика раз в секунду убираем просроченные соединения и сборки. */
         int wait_ms = 1000;
         for (int li = 0; li < g_live_n; li++) {
             struct conn *c = &g_conns[g_live[li]];
             if (c->pending) {
                 pend++;
-                /* Дайлер с DC_INLOOP ответил, не дожидаясь витка (отказ на месте): будить некому, разбор
-                 * заявки — в этом же ожидании без сна. */
-                if (g_inloop && __atomic_load_n(&c->done, __ATOMIC_RELAXED)) forced++;
+                /* Установщик мог ответить между прошлым обходом заявок и чтением
+                 * eventfd. Его сигнал уже снят, повторного не будет. */
+                if (__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) forced++;
                 continue;
+            }
+
+            if (waits_for_server(c)) {
+                /* После SEND_AGAIN не крутимся впустую, даём окну открыться. */
+                uint64_t elapsed = (now - c->estab_ns) / 1000000ull;
+                int left = elapsed >= SERVER_FIRST_MS ? 10 : SERVER_FIRST_MS - (int)elapsed;
+                if (wait_ms > left) wait_ms = left;
             }
 
             /* Спрашивать сервер о новых данных, пока клиент не разгрёб прежние, нельзя.
@@ -4570,6 +4606,7 @@ static void *worker_loop(void *arg) {
         if (maintenance) {
             spare_at = now;
             spare_sweep();
+            frag_expire();
         }
         nodes_sweep(&nodes_seen, now);
         for (int li = 0; li < g_live_n; ) {
@@ -4589,6 +4626,7 @@ static void *worker_loop(void *arg) {
         if (g_inloop) g_dl->ops->loop_stop();
         conn_table_free();
     }
+    for (int i = 0; i < DEFRAG_SLOTS; i++) frag_free(i);
     tun_wq_free();
     if (efd >= 0) close(efd);
     g_conn_efd = -1;
@@ -4597,6 +4635,14 @@ static void *worker_loop(void *arg) {
     if (lfd >= 0) close(lfd);
     /* Рабочий вышел — читателю больше некому отдавать, и процесс должен завершиться. */
     if (rw) __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
+    return NULL;
+
+start_failed:
+    if (efd >= 0) close(efd);
+    if (ep >= 0) close(ep);
+    conn_table_free();
+    if (own_tun) close(tun_fd);
+    __atomic_store_n(&w->state, 2, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -4993,6 +5039,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
                 return 1;
             }
             if (failed) {
+                pthread_mutex_destroy(&rw->mail.mu);
                 spsc_free(&rw->ring);       /* номер не занят — следующий рабочий встанет на него */
                 continue;
             }
@@ -5008,7 +5055,7 @@ static int stack_run_impl(const struct tun_out *o, const struct dialer *d, stack
         /* Остался один рабочий (на остальных не хватило памяти или потока) — читатель всё равно
          * нужен: рабочий уже запущен без устройства в epoll. Хэш при одном рабочем даёт 0. */
         g_nwork = (unsigned)made;
-        g_rw = rws;
+        __atomic_store_n(&g_rw, rws, __ATOMIC_RELEASE);
     }
 
     /* Печатается всегда: без второй очереди скорость падает в разы, и знать, что досталось, надо до

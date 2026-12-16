@@ -30,6 +30,7 @@ sources = ["tests/transportprobe.c", *map(str, (root / "src/proto/transport").gl
 output = Path(args.output).resolve()
 output.parent.mkdir(parents=True, exist_ok=True)
 if args.vless_fixture:
+    extra_link.append("-Wl,--wrap=sc_aead_seal")
     if "-DWOLFSSL_CERT_GEN" not in flags:
         parser.error("vless fixture requires an archive built with WOLFSSL_CERT_GEN")
     sources = [source for source in sources if Path(source).name not in ("transportprobe.c", "trdial.c", "roots.c")]
