@@ -49,6 +49,7 @@
 #endif
 #ifdef STEER_MANAGEMENT
 #include "management_job.h"
+#include "jsonw.h"
 #endif
 #include "prototype_prepare.h"
 #include "inbound_tls.h"
@@ -220,6 +221,10 @@ struct direction {
     int pending, completed, writing, eof, finishing, finished;
 };
 struct host {
+#ifdef STEER_MANAGEMENT
+    struct { unsigned ttl,rcode,ipv6; uint64_t revision; } dns_history[16];
+    unsigned dns_next,dns_count;
+#endif
 #ifdef STEER_LAB_VLESS_D1
     uint8_t next_uuid[16];
 #endif
@@ -2691,7 +2696,7 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
 #endif
     n=snprintf(out+used,capacity-used,",\"capabilities\":{\"spec_v3_profile\":\"linked-socks-v1\",\"spec_v3_vless_tcp\":true,"
 #ifdef STEER_MANAGEMENT
-        "\"management_jobs\":true,\"management_explain\":true,"
+        "\"management_observe\":true,\"management_jobs\":true,\"management_explain\":true,"
 #endif
         "%s%s\"spec_v3_socks_tcp_userpass\":true,\"spec_v3_socks_vpn_bind\":{\"auth\":\"userpass\",\"addresses\":[",wg_cap,inbound_cap);
     if(n<0||(size_t)n>=capacity-used)return 0;
@@ -2919,6 +2924,53 @@ static int queue_durable(struct control *c,struct prepared *prepared)
     pthread_cond_signal(&h->writer.changed); pthread_mutex_unlock(&h->writer.lock);
     return 0; /* response deferred until the writer's eventfd completion */
 }
+#ifdef STEER_MANAGEMENT
+/* The worker never sees live relay slots. Keep only the result metadata
+ * of completed diagnostic lookups, with no names, credentials or addresses. */
+static int management_snapshot(struct host *h,struct steer_prototype_prepared_input *input)
+{
+    const struct steer_job_route *q=&input->route;
+    if(q->port)return steer_management_explain(h->current->config,h->current->policy,
+            q,input->expected,input->report,sizeof input->report);
+    if(q->operation==JOB_DNS_RESULT){
+        unsigned i=h->dns_next;
+        h->dns_history[i].ttl=q->ttl;
+        h->dns_history[i].rcode=q->rcode;
+        h->dns_history[i].ipv6=q->ipv6;
+        h->dns_history[i].revision=input->expected;
+        h->dns_next=(i+1)%16;
+        if(h->dns_count<16)h->dns_count++;
+        return 0;
+    }
+    if(q->operation==JOB_READ)return 0;
+    FILE *f=fmemopen(input->report,sizeof input->report,"w");
+    if(!f)return 503;
+    fprintf(f,"{\"revision\":\"%llu\",\"items\":[",(unsigned long long)input->expected);
+    if(q->operation==JOB_CONNECTIONS){
+        const char *const phases[]={"handshake","reply","dialing","relay","closing","udp","packets","mux"};
+        unsigned count=0;
+        for(unsigned i=0;i<h->client_limit;i++){
+            const struct client *c=&h->clients[i];
+            if(!c->live)continue;
+            fprintf(f,"%s{\"generation\":\"%llu\",\"state\":\"%s\",\"inbound\":",
+                    count++?",":"",(unsigned long long)c->generation->number,phases[c->phase]);
+            jsonw_str(f,c->socks?c->socks->inbound:c->identity.id);
+            fputc('}',f);
+        }
+    }else{
+        for(unsigned n=0;n<h->dns_count;n++){
+            unsigned i=(h->dns_next+15-n)%16;
+            fprintf(f,"%s{\"generation\":\"%llu\",\"type\":\"%s\",\"rcode\":%u,\"ttl\":%u}",
+                    n?",":"",(unsigned long long)h->dns_history[i].revision,
+                    h->dns_history[i].ipv6?"AAAA":"A",h->dns_history[i].rcode,h->dns_history[i].ttl);
+        }
+    }
+    fputs("]}",f);
+    int ok=!fflush(f)&&!ferror(f)&&ftell(f)>0&&(size_t)ftell(f)<sizeof input->report;
+    fclose(f);
+    return ok?0:503;
+}
+#endif
 static void prepared_ready(void *user,struct steer_prototype_prepared_input *input) {
     struct host *h=user;struct control *c;struct prepared *prepared;int code,n;char body[128];
     loop_timer_set(h->work,0);
@@ -2934,8 +2986,7 @@ static void prepared_ready(void *user,struct steer_prototype_prepared_input *inp
         if(h->split_fenced||h->durability_uncertain)control_error(c,503);
         else if(input->expected!=h->current->number)control_error(c,409);
         else {
-            int rc=input->route.port?steer_management_explain(h->current->config,h->current->policy,
-                &input->route,input->expected,input->report,sizeof input->report):0;
+            int rc=management_snapshot(h,input);
             if(rc)control_error(c,rc);
             else control_response(c,200,input->report,strlen(input->report));
         }

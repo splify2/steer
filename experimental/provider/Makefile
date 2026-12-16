@@ -509,7 +509,7 @@ proxy-inbound-test: $(BUILD)/proxy-loopback
 	$(PYTHON) -B proxy_inbound_test.py $< "$(XRAY)" "$(SING_BOX)"
 
 # E2. Linux worker, local subscription file and offline package inventory.
-MANAGED_SRC = $(HOST_SRC) prototype_main.c management_job.c dns_wire.c \
+MANAGED_SRC = $(HOST_SRC) prototype_main.c management_job.c management_network.c dns_wire.c \
     $(D1_LEGACY)/sub.c $(D1_LEGACY)/sublink.c $(D1_LEGACY)/vless_proto.c ../../src/proto/transport/trpath.c
 $(BUILD)/steer-prototype-managed: $(MANAGED_SRC) $(wildcard *.h) | $(BUILD)
 	$(CC) -I../../src/proto/tls $(CPPFLAGS) -I$(D1_LEGACY) -I../../src/proto/transport $(CFLAGS) \

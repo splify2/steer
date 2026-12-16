@@ -27,7 +27,7 @@
 static const char *text(const struct ynode *n){
     return n&&n->kind==YN_SCALAR&&!n->tag&&n->len&&n->len==strlen(n->str)?n->str:NULL;
 }
-static int dns(FILE *f,const char *name,int v6){
+static int dns(FILE *f,const char *name,int v6,struct steer_job_route *q){
     uint8_t packet[STEER_DNS_PACKET_MAX];
     size_t n;
     uint16_t id;
@@ -53,6 +53,8 @@ static int dns(FILE *f,const char *name,int v6){
     if(got<0)return 408;
     if((size_t)got>sizeof packet||steer_dns_answer_read(packet,(size_t)got,&question,0,&answer))return 502;
     fprintf(f,"\"rcode\":%u,\"ttl\":%u,\"addresses\":[",answer.rcode,answer.ttl);
+    q->operation=JOB_DNS_RESULT;
+    q->rcode=answer.rcode;q->ttl=answer.ttl;q->ipv6=(unsigned)v6;
     for(unsigned i=0;i<answer.count;i++){
         char addr[INET6_ADDRSTRLEN];
         if(!inet_ntop(answer.addresses[i].family==4?AF_INET:AF_INET6,
@@ -262,7 +264,7 @@ int steer_management_explain(const struct steer_prototype_config *cfg,const stru
     return n<0||(size_t)n>=cap?503:0;
 }
 int steer_management_job(const char *data,size_t len,uint64_t revision,char *out,size_t cap,struct steer_job_route *q){
-    q->port=0;
+    memset(q,0,sizeof *q);
     if(len>512)return 422;
     struct err err={0};
     struct ydoc *doc=ydoc_parse_buf(data,len,"job",&err);
@@ -280,9 +282,14 @@ int steer_management_job(const char *data,size_t len,uint64_t revision,char *out
     fprintf(f,"{\"revision\":\"%llu\",",(unsigned long long)revision);
     if(kind&&root->kind==YN_MAP&&!root->tag){
         if(root->len==1&&!strcmp(kind,"plugins"))rc=inventory(f);
+        else if(root->len==1&&!strcmp(kind,"network"))rc=steer_management_network(f);
+        else if(root->len==1&&(!strcmp(kind,"conns")||!strcmp(kind,"dns_log"))){
+            q->operation=!strcmp(kind,"conns")?JOB_CONNECTIONS:JOB_DNS_LOG;
+            rc=0; /* The owner generates the entire snapshot after CAS. */
+        }
         else if(root->len==1&&!strcmp(kind,"subscriptions"))rc=subscription(f);
         else if(root->len==2&&(!strcmp(kind,"A")||!strcmp(kind,"AAAA")))
-            rc=dns(f,text(ynode_get(root,"name")),!strcmp(kind,"AAAA"));
+            rc=dns(f,text(ynode_get(root,"name")),!strcmp(kind,"AAAA"),q);
     }
     fputc('}',f);
     if(fflush(f)||ferror(f)||ftell(f)<0||(size_t)ftell(f)>=cap)rc=503;
