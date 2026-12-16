@@ -207,7 +207,7 @@ before=""; [ ! -f root/cry/plugin.json ] || before="$(jq_ 'd["version"]' < root/
 mk cry 3.0.0 ''
 mk cry 3.1.0 ''
 mk cry 4.0.0 ''
-for pair in "3.0.0:1.0" "3.1.0:2.2" "4.0.0:$PM_EXPECT_CRYPTO"; do
+for pair in "3.0.0:1.0" "3.1.0:3.0" "4.0.0:$PM_EXPECT_CRYPTO"; do
     pkg=${pair%:*}
     axis=${pair#*:}
     sed -i 's/"steer-api":"\^1.0"/"steer-api":"^1.0","steer-crypto":"^'"$axis"'"/' "src/cry-$pkg/plugin.json"
@@ -219,8 +219,8 @@ o="$(P install cry 3.0.0 --json 2>/dev/null)"; rc=$?
 check "crypto boundary: old ^1.x package rejected before install" "1" "$rc"
 has "crypto boundary: error identifies old protocol and current axis" "требует steer-crypto ^1.0, у ядра $PM_EXPECT_CRYPTO" "$o"
 o="$(P install cry 3.1.0 --json 2>/dev/null)"; rc=$?
-check "crypto boundary: ngtcp2 series 2 rejected before install" "1" "$rc"
-has "crypto boundary: previous release axis" "требует steer-crypto ^2.2, у ядра $PM_EXPECT_CRYPTO" "$o"
+check "crypto boundary: ^3.0 package of 2.7.1 rejected before install" "1" "$rc"
+has "crypto boundary: mistaken 2.7.1 axis" "требует steer-crypto ^3.0, у ядра $PM_EXPECT_CRYPTO" "$o"
 o="$(P install cry 4.0.0 --json 2>/dev/null)"; rc=$?
 check "crypto boundary: current ^$PM_EXPECT_CRYPTO package accepted" "0 4.0.0" "$rc $(printf '%s\n' "$o" | jq_ 'd["version"]')"
 P remove cry --json >/dev/null 2>&1
