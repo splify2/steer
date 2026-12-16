@@ -89,7 +89,8 @@ cat >/tmp/config <<'DOC'
 DOC
 head -c 32 /dev/urandom | hexdump -v -e '1/1 "%02x"' >/tmp/admin
 chmod 700 /gate
-ubus call service set "$(cat /gate/services)"
+test -x /etc/init.d/steer
+/etc/init.d/steer start
 read_service() {
     ubus call service list '{"name":"steer"}' >/tmp/service
     core=$(jsonfilter -i /tmp/service -e '@.steer.instances.core.pid')
@@ -113,6 +114,13 @@ read_service
 test "$core" = "$original_core"
 test "$ui" != "$original_ui"
 echo GATE-PROCD-RESTART
+original_ui=$ui
+kill -TERM "$core"
+sleep 4
+read_service
+test "$core" != "$original_core"
+test "$ui" = "$original_ui"
+echo GATE-CORE-RESTART
 for item in index.html app.js app.css config-model.js; do
     url="$item"
     [ "$item" != index.html ] || url=""
@@ -206,6 +214,25 @@ plugin_ui plugin_settings_set '{"args":{"id":"lists-catalog","values":{"list_shr
 plugin_ui plugin_settings_get '{"args":{"id":"lists-catalog"}}' list_shrink_factor
 test "$(jsonfilter -i /tmp/rpc-body -e '@.values.list_shrink_factor')" = 7
 plugin_ui plugin_call '{"args":{"id":"lists-catalog","method":"local_lists","params":{}},"confirm":"plugin_call"}' keep.lst
+catalog=/etc/steer/plugins/conf/lists-catalog/manifest.json
+echo '{"ok":true,"lists":[{"id":"fixture-catalog"}]}' >"$catalog"
+plugin_ui lists '{"args":{}}' fixture-catalog
+test "$(jsonfilter -i /tmp/rpc-body -e '@.lists[0].id')" = fixture-catalog
+plugin_ui allow_domains '{"args":{}}' tag_default
+test -n "$(jsonfilter -i /tmp/rpc-body -e '@.services[0].id')"
+# A partial upload must not publish the list. Compare both completed files.
+first=$(cut -c1-128 /gate/sample.b64)
+last=$(cut -c129- /gate/sample.b64)
+post_ui splify2/list_srs_put "{\"args\":{\"name\":\"sample\",\"data\":\"$first\",\"final\":false},\"confirm\":\"list_srs_put\"}"
+test "$(jsonfilter -i /tmp/rpc-body -e '@.ok')" = true
+test ! -e /etc/steer/lists/custom/sample.lst
+test ! -e /etc/steer/lists/custom/domains/sample.lst
+plugin_ui list_srs_put "{\"args\":{\"name\":\"sample\",\"data\":\"$last\",\"append\":true,\"final\":true,\"filename\":\"sample.srs\"},\"confirm\":\"list_srs_put\"}" prefixes
+for kind in pfx dom; do
+    file=/etc/steer/lists/custom/sample.lst
+    [ "$kind" = pfx ] || file=/etc/steer/lists/custom/domains/sample.lst
+    test "$(sha256sum "$file" | cut -d' ' -f1)" = "$(sha256sum /gate/sample.$kind | cut -d' ' -f1)"
+done
 plugin_ui lists_source_set '{"args":{"url":"https://catalog.test/lists.json"},"confirm":"lists_source_set"}' catalog.test
 plugin_ui lists_source '{"args":{}}' catalog.test
 plugin_ui fetch_mode_set '{"args":{"mode":"off"},"confirm":"fetch_mode_set"}' off
@@ -220,7 +247,7 @@ mv /tmp/empty-state /etc/steer/plugins/state.json
 sha256sum -c /gate/sums
 echo GATE-PLUGINS-PASS
 for pid in "$core" "$ui"; do grep -E '^Vm(RSS|HWM)' "/proc/$pid/status"; done
-ubus call service delete '{"name":"steer"}'
+/etc/init.d/steer stop
 sleep 3
 test ! -e "/proc/$core" && test ! -e "/proc/$ui" || exit 1
 echo GATE-PROCD-PASS
@@ -236,6 +263,8 @@ test "$(ls -ln /etc/steer/spec.json | awk '{print $1,$3,$4}')" = "-rw------- 0 0
 echo GATE-RESTORE
 opkg remove steer-core
 test ! -e /opt/gate/core
+test ! -e /etc/init.d/steer
+echo GATE-INIT-REMOVED
 sha256sum -c /gate/sums
 opkg install /gate/old.ipk
 steer spec convert --json --spec /etc/steer/spec.json >/gate/after

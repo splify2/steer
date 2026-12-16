@@ -1,5 +1,6 @@
 """OpenWrt x86/64 lab. Never boots the original disk or enables a NIC."""
 import argparse
+import base64
 import csv
 import hashlib
 import io
@@ -61,18 +62,10 @@ def payload(args):
     granted=[r["method"] for r in rows if r["profile"]=="adapter"]
     assert len(granted)==55 and all(re.fullmatch(r"[a-z0-9_]+",m) for m in granted)
     files["gate/grants"]=("\n".join(granted).encode()+b"\n",0o600)
-    # Private test service. procd owns the two instances and restarts the UI.
-    loader=["/opt/gate/ld","--library-path","/opt/gate"]
-    core=loader+["/opt/gate/core","--config","/tmp/config","--control","/gate/core.sock"]
-    ui=loader+["/opt/gate/ui","--port","19881","--assets","/opt/gate/assets",
-               "--admin-file","/tmp/admin","--core-control","/gate/core.sock",
-               "--splify2-rpc","/usr/libexec/rpcd/splify2"]
-    for method in granted:
-        grant="plugin_call:lists-catalog:local_lists" if method=="plugin_call" else method
-        ui.extend(["--allow-splify2",grant])
-    service={"name":"steer","instances":{"core":{"command":core},
-                                         "ui":{"command":ui,"respawn":[30,1,3]}}}
-    files["gate/services"]=(json.dumps(service,separators=(",",":")).encode(),0o600)
+    sample=ROOT/"tests/srs"
+    files["gate/sample.b64"]=(base64.b64encode((sample/"telegram.srs").read_bytes()),0o600)
+    for kind in ("dom","pfx"):
+        files["gate/sample."+kind]=((sample/("telegram.read."+kind)).read_bytes(),0o600)
     # Read the pinned tree directly. Do not copy untracked scripts or active configuration.
     source=subprocess.check_output(["git","-C",args.splify,"archive",PIN,"files/usr/lib/splify2",
                                     "files/usr/libexec/rpcd/splify2","files/usr/sbin/splify2-host",
@@ -99,6 +92,7 @@ def payload(args):
         common["lib/upgrade/keep.d/"+path.name]=(path.read_bytes(),0o644)
     files["gate/old.ipk"]=(package(tag[1:]+"-1",common),0o600)
     current=common.copy()
+    current["etc/init.d/steer"]=((ROOT/"tests/openwrt-pair.init").read_bytes(),0o755)
     current["opt/gate/core"]=((ROOT/"experimental/provider/build/steer-prototype-managed").read_bytes(),0o755)
     current["opt/gate/ui"]=((args.ui/"build/steer-ui-managed").read_bytes(),0o755)
     for path in (args.ui/"assets").rglob("*"):
@@ -115,13 +109,13 @@ def verify_adapter(rows,text):
     assert len(calls)==55 and set(calls)=={r["method"] for r in rows if r["profile"]=="adapter"}
     replies={"paths","xsteer_state","awg_list","steer_modules","recheck_info","engine",
              "spec_schema","sub_set","sub_del","spec_heal"}
-    assert len(plugins)==11 and len(set(plugins)-replies)==9
+    assert len(plugins)==14 and len(set(plugins)-replies)==12
     for row in rows:
         name=row["method"]
         result=("reply" if name in replies else "plugin" if name in plugins else
                 "refusal" if name in calls else "-")
         assert result==row["adapter_guest"],name
-    print("PASS 55 UI to rpcd exchanges, 19 positive methods including 9 with plugins, 36 refusal only")
+    print("PASS 55 UI to rpcd exchanges, 22 positive methods including 12 with plugins, 33 refusal only")
 
 
 def run(args):
@@ -158,6 +152,7 @@ def run(args):
         text=boot("GATE-FLASH")
         assert "GATE-PASS" in text and "GATE-ADAPTER-PASS" in text
         assert "GATE-PLUGINS-PASS" in text and "GATE-PROCD-PASS" in text
+        assert "GATE-CORE-RESTART" in text and "GATE-INIT-REMOVED" in text
         after=boot("GATE-FIRMWARE-PASS")
         assert text.split("GATE-BOOT ")[1][:36]!=after.split("GATE-BOOT ")[1][:36]
         schema=json.loads(text.split("SCHEMA-BEGIN\n")[1].split("\nSCHEMA-END")[0])
