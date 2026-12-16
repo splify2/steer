@@ -45,7 +45,7 @@ struct lab_venc {
     uint8_t iv[16], united[96], ticket[16];
     uint8_t in[5+VL_CIPHER_MAX], out[5+VL_WRITE_MAX+16];
     size_t have, need, pos, end, pending, sent, body;
-    int resumed, read_direct;
+    int resumed, read_direct, failed;
 };
 static int random_fill(uint8_t *p, size_t n)
 {
@@ -338,11 +338,11 @@ static int read_step(struct lab_venc *v, uint32_t *interest)
 }
 int lab_venc_switch_read(struct lab_venc *v)
 {
-    if (v->phase != HEADER || v->have || v->pos != v->end || v->read_direct) return 0;
+    if (v->failed || v->phase != HEADER || v->have || v->pos != v->end || v->read_direct) return 0;
     v->read_direct = 1;
     return 1;
 }
-int lab_venc_io(struct lab_venc *v, int writing, uint8_t *buf, uint32_t size, uint32_t *interest)
+static int transfer_payload(struct lab_venc *v, int writing, uint8_t *buf, uint32_t size, uint32_t *interest)
 {
     *interest = 0;
     if (writing) {
@@ -365,4 +365,13 @@ int lab_venc_io(struct lab_venc *v, int writing, uint8_t *buf, uint32_t size, ui
     if (n > size) n = size;
     memcpy(buf,v->in+v->pos,n); v->pos += n;
     return (int)n;
+}
+
+int lab_venc_io(struct lab_venc *v, int writing, uint8_t *buf, uint32_t size, uint32_t *interest)
+{
+    *interest = 0;
+    if (v->failed) return -1;
+    int n = transfer_payload(v,writing,buf,size,interest);
+    if (n < 0 && !*interest) v->failed = 1;
+    return n;
 }

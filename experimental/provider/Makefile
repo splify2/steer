@@ -515,3 +515,19 @@ $(BUILD)/steer-prototype-managed: $(MANAGED_SRC) $(wildcard *.h) | $(BUILD)
 	$(CC) -I../../src/proto/tls $(CPPFLAGS) -I$(D1_LEGACY) -I../../src/proto/transport $(CFLAGS) \
 	    -DSTEER_MANAGEMENT -ffunction-sections -fdata-sections $(MANAGED_SRC) \
 	    $(LDFLAGS) -Wl,--gc-sections $(LDLIBS) -o $@
+
+.PHONY: lab-reality-record-test
+lab-reality-record-test: $(BUILD)/reality-record-test
+	$<
+$(BUILD)/reality-record-test: reality_record_test.c lab_reality.c $(PROTOCOLS)/src/vless/reality.c $(D1_HEADERS) $(BUILD)/named-tls-crypto.o $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
+	    reality_record_test.c $(PROTOCOLS)/src/vless/reality.c $(BUILD)/named-tls-crypto.o \
+	    $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
+
+.PHONY: lab-venc-record-test
+lab-venc-record-test: $(BUILD)/venc-record-test
+	$<
+$(BUILD)/venc-record-test: venc_record_test.c lab_venc.c $(PROTOCOLS)/src/vless/encryption.c $(D1_HEADERS) $(BUILD)/named-tls-crypto.o $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
+	    venc_record_test.c $(PROTOCOLS)/src/vless/encryption.c $(BUILD)/named-tls-crypto.o \
+	    $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@

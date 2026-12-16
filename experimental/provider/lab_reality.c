@@ -35,7 +35,7 @@ struct lab_reality {
     uint8_t in[5+16640], out[5+16384+17];
     size_t have, pos, end, sent, queued;
     uint32_t writing;
-    int eof;
+    int eof, failed;
 };
 static unsigned u16(const uint8_t *b) { return b[0]*256u + b[1]; }
 static void put16(uint8_t *b, size_t x) { b[0] = (uint8_t)(x >> 8); b[1] = (uint8_t)x; }
@@ -262,7 +262,8 @@ static int read_record(struct lab_reality *r, uint32_t *interest)
     uint8_t *b = r->in;
     if (transfer(r,0,5,interest)) return -1;
     size_t n = u16(b+3);
-    if (!n || n > sizeof r->in-5 || b[1] != 3 ||
+    if (!n || n > sizeof r->in-5 ||
+        (b[0] == 23 && n > VL_REALITY_INNER_MAX + 16) || b[1] != 3 ||
         (b[2] != 3 && !(r->phase == HELLO && b[2] == 1)) ||
         transfer(r,0,n+5,interest)) return -1;
     r->have = 0;
@@ -277,9 +278,8 @@ static int read_record(struct lab_reality *r, uint32_t *interest)
     if (r->phase == FINISHED && b[0] == 20 && n == 1 && b[5] == 1 && !r->ccs++) return 0;
     if (b[0] != 23 || n < 17 ||
         crypt_record(r->phase == FINISHED ? &r->client_hs : &r->rx,b,n-16,0)) return -1;
-    n -= 16;
-    while (n && !b[4+n]) --n;
-    if (!n || n > 16385) return -1;
+    n = vl_reality_inner(b+5,n-16);
+    if (!n) return -1;
     uint8_t type = b[4+n--];
     if (r->phase == FINISHED) {
         if (type != 22 || !n || n > sizeof r->expected-r->finished_n) return -1;
@@ -301,6 +301,7 @@ int lab_reality_io(struct lab_reality *r, int writing, uint8_t *buf, uint32_t si
                    uint32_t *interest)
 {
     *interest = 0;
+    if (r->failed) return -1;
     if (writing) {
         if (r->phase != READY || size > 16384) return -1;
         if (!r->queued) {
@@ -317,7 +318,11 @@ int lab_reality_io(struct lab_reality *r, int writing, uint8_t *buf, uint32_t si
             if (transfer(r,1,r->queued,interest)) return -1;
             r->sent = r->queued = 0; r->phase = FINISHED;
         }
-        if (read_record(r,interest)) return -1;
+        if (read_record(r,interest)) {
+            /* Only pending IO is retryable. Never use a failed traffic key again. */
+            if (!*interest) r->failed=1;
+            return -1;
+        }
     }
     size_t n = r->end-r->pos;
     if (n > size) n = size;
@@ -327,7 +332,7 @@ int lab_reality_io(struct lab_reality *r, int writing, uint8_t *buf, uint32_t si
 int lab_reality_shutdown(struct lab_reality *r)
 {
     uint32_t interest;
-    if (r->phase != READY || r->queued) return 0;
+    if (r->failed || r->phase != READY || r->queued) return 0;
     memcpy(r->out+5,"\1\0\025",3);
     return !crypt_record(&r->tx,r->out,3,1) && !transfer(r,1,24,&interest);
 }
