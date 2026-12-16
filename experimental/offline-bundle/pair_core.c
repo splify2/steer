@@ -16,6 +16,8 @@
 #include "daemon.h"
 #include "err.h"
 #include "platform.h"
+#include "registry.h"
+#include "spec.h"
 
 int dnsd_main(int, char **, int (*)(pid_t));
 int dnsd_retire_orphan(pid_t);
@@ -41,7 +43,8 @@ static int inspect(const char *path, int emit) {
         ok = steer_spec_node(plan, i, &n) && n.kind == STEER_SPEC_OUTBOUND &&
              n.flows == STEER_SPEC_FLOW_DEVICE &&
              (!strcmp(n.type, "direct") || !strcmp(n.type, "block") ||
-              !strcmp(n.type, "interface") || !strcmp(n.type, "group"));
+              !strcmp(n.type, "interface") || !strcmp(n.type, "group") ||
+              !strcmp(n.type, "tunnel"));
     }
     if (ok && emit) {
         size_t length;
@@ -56,6 +59,20 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     const char *cmd = argv[1];
     if (!strcmp(cmd, "--lan-plan") && argc == 3) return inspect(argv[2], 1);
+    if (!strcmp(cmd, "--lan-registry") && argc == 4) {
+        /* Reserve the same marks before apply can change kernel state. A
+         * simultaneous crash may precede the daemon's registry_publish. */
+        static struct spec model;
+        struct err error = {0};
+        steer_set_state_dir(argv[3]);
+        steer_set_keep_dir_of(argv[2]);
+        if (load_spec(argv[2], &model, &error) || registry_plan(&model, &error)) return 65;
+        char *registry = registry_render(&model, &error);
+        int ok = registry && fputs(registry, stdout) >= 0 && !fflush(stdout);
+        free(registry);
+        spec_release(&model);
+        return ok ? 0 : 65;
+    }
     if (!strcmp(cmd, "--lan-check") && argc == 4) {
         steer_set_state_dir(argv[3]);
         steer_set_keep_dir_of(argv[2]);

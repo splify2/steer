@@ -1758,16 +1758,18 @@ managed-recovery-test: managed-jobs-test
 
 .PHONY: linux-pair-core linux-pair-test
 PAIR_LINUX_SRC = experimental/offline-bundle/pair_core.c experimental/spec/legacy.c \
-    $(filter-out src/daemon/main.c,$(CORE_SRC))
+    $(filter-out src/daemon/main.c,$(CORE_SRC)) $(TLS_CORE_SRC) $(QUIC_SRC)
+PAIR_LIBS = $(INBOUND_NGTCP2) $(LEGACY_WOLFSSL)
 linux-pair-core:
 	$(MAKE) -C experimental/provider build/pair-managed.o SDK="$(abspath $(PROVIDER_SDK))" \
 	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
 	$(MAKE) $(BUILD)/steer-pair-core
 
-$(BUILD)/steer-pair-core: experimental/provider/build/pair-managed.o $(PAIR_LINUX_SRC) $(CORE_HDR) VERSION
+$(BUILD)/steer-pair-core: experimental/provider/build/pair-managed.o $(PAIR_LINUX_SRC) $(CORE_HDR) VERSION Makefile $(PAIR_LIBS) $(addsuffix .cflags,$(PAIR_LIBS))
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(DEFS) -DSTEER_PAIR_LINUX -ffunction-sections -fdata-sections \
-	    $(PAIR_LINUX_SRC) $< -Wl,--gc-sections -pthread -o $@
+	    -I$(BUILD)/wolfssl-host/src $$(cat $(addsuffix .cflags,$(PAIR_LIBS))) \
+	    $(PAIR_LINUX_SRC) $< $(PAIR_LIBS) -Wl,--gc-sections -pthread -lm -o $@
 
 linux-pair-test: linux-pair-core
 	@test -f "$(BASELINE)/rollback.tar" || { echo 'Укажите BASELINE из release-baseline-test' >&2; exit 1; }

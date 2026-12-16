@@ -122,6 +122,7 @@ def snapshot(prefix, current, manifest_path):
     runtime_files = bundle.NET1_PATHS.intersection(expected)
     require(not runtime_files or runtime_files == bundle.NET1_BY_RELEASE[release],
             'ngtcp2 series does not match the legacy gateway')
+    runtime_files = runtime_files | bundle.PROVIDER_METADATA.intersection(expected)
     name = sources.pop()
     allowed = {'core', 'state/FORMAT', 'state/' + name}
     require(allowed <= expected.keys() and all(path in allowed or path in runtime_files or
@@ -169,11 +170,22 @@ def plan(prefix, current, manifest_path, port, profile='mirror'):
     return derive(prefix, current, manifest_path, port, profile)
 
 
-def canonical(gateway, state, name, release):
+def lan_env(empty, code, inventory):
+    env = engine_env(empty)
+    runtime = inventory.get('runtime', {})
+    if bundle.PROVIDER_METADATA <= runtime.keys():
+        # This tree is read-only. Never import manager state, extra hooks or
+        # shared objects from the writable backup into the active registry.
+        env.update(STEER_PLUGINS_ROOT=str(code/'legacy/plugins'),
+                   LD_LIBRARY_PATH=str(code/'legacy'))
+    return env
+
+
+def canonical(gateway, state, name, release, inventory):
     # v1 relative files use cwd. For v2 they are relative to the spec.
     # Here both are explicitly the root of the stopped private state.
     with tempfile.TemporaryDirectory() as td:
-        env = engine_env(td)
+        env = lan_env(td, gateway.parent, inventory)
         env['PATH'] = ''
         def run(*cmd):
             result = subprocess.run([gateway, *cmd], timeout=10, cwd=state, env=env,
@@ -218,24 +230,25 @@ def portable_policy(effective, state, inventory):
     doc = copy.deepcopy(effective)
     require(doc.get('lan', {}).get('devices') == ['br-lan'] and doc.get('rules'),
             'migration requires explicit br-lan and rules')
-    for output in doc['outputs'].values():
-        require(output['kind'] in ('direct', 'block', 'interface', 'group')
-                and 'over' not in output and output.get('on_fail') != 'zapret',
-                'output needs an external provider')
-    # This build links the base Linux resolver, without a TLS/QUIC transport.
-    def supported_dns(item):
-        if isinstance(item, dict):
-            require('url' not in item or item['url'].startswith(('udp://', 'tcp://')),
-                    'unsupported DNS transport')
-            for value in item.values():
-                supported_dns(value)
-        elif isinstance(item, list):
-            for value in item:
-                supported_dns(value)
-    supported_dns(doc.get('dns'))
-    for rule in doc['rules']:
-        supported_dns(rule.get('dns'))
     paths = set()
+    for output in doc['outputs'].values():
+        require(output.get('on_fail') != 'zapret' and 'obfs' not in output,
+                'unsupported external action')
+        if output['kind'] != 'tunnel':
+            require(output['kind'] in ('direct', 'block', 'interface', 'group')
+                    and 'over' not in output, 'unsupported LAN kind')
+            continue
+        require(bundle.PROVIDER_METADATA <= inventory.get('runtime', {}).keys() and
+                any(output.get('protocol') in kinds for kinds in bundle.TUNNELS.values()),
+                'external provider set required')
+        path = Path(output.get('subscription', ''))
+        require(path.is_relative_to(state/'subs') and '..' not in path.parts,
+                'tunnel requires a private subscription')
+        name = path.relative_to(state).as_posix()
+        output['subscription'] = name
+        paths.add(name)
+    # The linked Linux resolver uses the same DNS parser and transport set
+    # as the daemon, including DoT, DoH, DoQ and HTTP/3.
     for item in doc.get('lists', {}).values():
         for field in ('prefixes_file', 'domains_file', 'srs'):
             if field not in item:
@@ -254,9 +267,9 @@ def portable_policy(effective, state, inventory):
     return (json.dumps(doc, separators=(',', ':')) + '\n').encode()
 
 
-def core_plan(core, root, name):
+def core_plan(core, root, name, inventory):
     with tempfile.TemporaryDirectory() as empty:
-        env = engine_env(empty)
+        env = lan_env(empty, core.parent, inventory)
         env['PATH'] = ''
         result = subprocess.run([core, '--lan-plan', root/name], cwd=root, env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
@@ -279,13 +292,18 @@ def stage_lan(core, state, inventory, root):
         dest = root/name
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         dest.write_bytes(data)
-    doc = core_plan(core, root, 'spec.json')
+    doc = core_plan(core, root, 'spec.json', inventory)
     require(sha(portable_policy(doc, root, inventory)) == inventory['lan'],
             'signed Core changed LAN semantics or ordering')
+    with tempfile.TemporaryDirectory() as empty:
+        dry_run(core, root, root/'spec.json', lan_env(empty, core.parent, inventory))
+
+
+def dry_run(core, root, spec, env):
     with tempfile.TemporaryDirectory() as runtime:
-        env = engine_env(runtime)
+        env = dict(env, STEER_PLUGINS_ETC=runtime)
         env['PATH'] = ''
-        result = subprocess.run([core, '--lan-check', root/'spec.json', runtime], cwd=root,
+        result = subprocess.run([core, '--lan-check', spec, runtime], cwd=root,
                                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=15)
         require(result.returncode == 0, 'Linux Core failed LAN dry run')
@@ -300,7 +318,7 @@ def check_retained(code, state, inventory):
         return
     root = state / 'legacy'
     candidate = canonical(code/'legacy-gateway-v2', root, inventory.get('source','spec.json'),
-                          inventory.get('release','2.7.0'))
+                          inventory.get('release','2.7.0'), inventory)
     require(all(inventory.get(k) == v for k,v in retained_policy(candidate, root, inventory).items()),
             'candidate changed the legacy policy or file bindings')
 
@@ -313,8 +331,8 @@ def derive(prefix, current, manifest_path, port, profile='mirror', *, core=None)
     if profile == 'mirror':
         project(source, port)
     state = bundle.state_path(prefix, current)
-    effective = (core_plan(core, state, name) if core else
-                 canonical(gateway, state, name, inventory.get('release','2.7.0')))
+    effective = (core_plan(core, state, name, inventory) if core else
+                 canonical(gateway, state, name, inventory.get('release','2.7.0'), inventory))
     require(bundle.read_file(state, name) == raw, 'gateway changed during conversion')
     if profile in ('retain', 'migrate'):
         inventory.update(retained_policy(effective, state, inventory))
@@ -339,11 +357,25 @@ def derive(prefix, current, manifest_path, port, profile='mirror', *, core=None)
     return inventory, files
 
 
+def check_package(inventory, signed):
+    runtime = inventory.get('runtime', {})
+    providers = (inventory.get('profile') == 'migrate' and
+                 bundle.PROVIDER_METADATA <= runtime.keys())
+    allowed = {'core', 'ui'}
+    if providers:
+        # The operator's old manifest pins the input. Require independent
+        # authorization of exactly those bytes by the candidate signer.
+        require(all(signed.get(path) == digest for path, digest in runtime.items()),
+                'external provider set is not signed for this pair')
+        allowed.update(runtime)
+    require(all(p in allowed or p.startswith('assets/') for p in signed)
+            and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'unexpected package contents')
+
+
 def prepare(prefix, generation, manifest_path, port, package, signed, out, expected, profile='mirror'):
     inventory, files = plan(prefix, generation, manifest_path, port, profile)
     require(sha(encode(inventory)) == expected, 'gateway changed after planning')
-    require(all(p in ('core', 'ui') or p.startswith('assets/') for p in signed)
-            and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'requires Core and UI only')
+    check_package(inventory, signed)
     for name, digest in signed.items():
         data = bundle.read_file(package, name)
         require(hashlib.sha256(data).hexdigest() == digest, 'package differs from external manifest')
@@ -376,8 +408,7 @@ def prepare(prefix, generation, manifest_path, port, package, signed, out, expec
 
 def candidate_manifest(inventory, files, signed, prepared, expected):
     require(sha(encode(inventory)) == expected, 'gateway changed since validation')
-    require(all(p in ('core', 'ui') or p.startswith('assets/') for p in signed)
-            and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'requires Core and UI only')
+    check_package(inventory, signed)
     digests = {name: sha(data) for name, data in files.items()}
     digests.update(signed)
     manifest = prepared / 'manifest.json'

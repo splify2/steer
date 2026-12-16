@@ -1,6 +1,8 @@
 """End-to-end migration on the private ext4 guest. No NIC or external DNS."""
 from contextlib import contextmanager
 import json
+import ssl
+import http.client
 import os
 from pathlib import Path
 import select
@@ -54,10 +56,24 @@ def sink():
             listeners.append(s)
     dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dns.bind(('198.51.100.2', 15353))
+    dot = socket.socket()
+    dot.bind(('198.51.100.2', 1853))
+    dot.listen()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain('/dot.crt','/dot.key')
     print('ready', flush=True)
     while True:
-        for s in select.select([dns, *listeners], [], [])[0]:
-            if s is dns:
+        for s in select.select([dns, dot, *listeners], [], [])[0]:
+            if s is dot:
+                raw,_ = dot.accept()
+                raw.settimeout(4)
+                with raw, context.wrap_socket(raw, server_side=True) as conn, conn.makefile('rb') as stream:
+                    q = stream.read(int.from_bytes(stream.read(2), 'big'))
+                    end = q.index(b'\0', 12) + 5
+                    answer = (q[:2] + bytes.fromhex('81800001000100000000') + q[12:end] +
+                              bytes.fromhex('c00c000100010000003c0004') + socket.inet_aton('198.51.100.4'))
+                    conn.sendall(len(answer).to_bytes(2,'big') + answer)
+            elif s is dns:
                 q, client = s.recvfrom(2048)
                 end = q.index(b'\0', 12) + 5
                 answer = (q[:2] + bytes.fromhex('81800001000100000000') + q[12:end] +
@@ -80,7 +96,7 @@ def probe(active):
     a, b = '192.0.2.2', '192.0.2.3'
     x, y = '198.51.100.2', '198.51.100.3'
     results = [exchange(a, x), exchange(b, x), exchange(a, y), exchange(a, x, 17889)]
-    assert results == [not active, True, True, True], results
+    assert results == [not active or active == 'edited', True, True, True], results
     a6, b6, x6 = '2001:db8:1::2', '2001:db8:1::3', '2001:db8:2::2'
     results = [exchange(a6, x6), exchange(b6, x6), exchange(b6, x6, 17889)]
     assert results == [True, not active, True], results
@@ -95,13 +111,15 @@ def probe(active):
             assert reply[:2] == q[:2] and reply[3] & 15 == 0 and reply[6:8] == b'\0\1', reply
             return socket.inet_ntoa(reply[-4:])
         assert resolve(b'real') == y
+        if active == 'edited':
+            assert resolve(b'dott') == '198.51.100.4'
         fake = resolve(b'fake')
         assert fake.startswith(('198.18.', '198.19.')) and resolve(b'fake') == fake, fake
         assert exchange(a, fake, 17889), fake
 
 
 def traffic(active):
-    run('ip', 'netns', 'exec', 'client', sys.executable, '-BS', __file__, 'on' if active else 'off')
+    run('ip', 'netns', 'exec', 'client', sys.executable, '-BS', __file__, 'edited' if active == 'edited' else 'on' if active else 'off')
 
 
 def rules():
@@ -155,12 +173,55 @@ def baseline(before, name):
     print('PASS 2.7 LAN', name, flush=True)
 
 
+def edit(url, admin, change):
+    host = url.split('/')[2]
+    headers = {'Origin': 'http://'+host, 'Content-Type':'application/json',
+               'Authorization':'Bearer '+admin.read_text()}
+
+    def call(path, body=None, code=200):
+        con = http.client.HTTPConnection(host, timeout=30)
+        con.request('GET' if body is None else 'POST','/api/v1/'+path,
+                    None if body is None else encode(body).strip(), headers)
+        res = con.getresponse()
+        data = json.loads(res.read())
+        assert res.status == code, (path,res.status,data)
+        if path == 'login':
+            del headers['Authorization']
+            headers.update({'Cookie':res.getheader('Set-Cookie').split(';')[0],
+                            'X-Steer-CSRF':res.getheader('X-Steer-CSRF')})
+        con.close()
+        return data
+
+    call('login', {})
+    assert call('capabilities')['lan_routing']
+    current = call('lan')
+    assert current['revision'] == (1 if change else 2)
+    assert 'dns.test' not in str(current)
+    if change:
+        rules = current['document']['routing']['rules']
+        payload = dict(document=current['document'], base_revision=1)
+        rules[1]['enabled'] = False
+        rules[1]['outbound'] = 'missing'
+        call('lan/apply', payload, 422)
+        rules[1]['outbound'] = 'stop'
+        assert call('lan/validate',payload)['valid']
+        assert call('lan')['revision'] == 1
+        assert call('lan/apply',payload)['revision'] == 2
+        call('lan/apply',payload,409)
+    assert call('config')['revision'] == 1
+    print('PASS LAN v3 revision, private selectors, independent SOCKS',flush=True)
+
+
 def migrate():
+    SPEC['lists']['secure'] = {'domains_file': 'lists/custom/dot.dom'}
+    SPEC['dns']['upstreams']['secure'] = {'url':'tls://dns.test:1853', 'ips':['198.51.100.2']}
+    SPEC['rules'].insert(-1, dict(name='dot', to='secure', out='allow', resolve='realip', dns='secure'))
     PREFIX.mkdir(mode=0o700, parents=True)
     source = WORK/'old'
     data = {'core': Path('/gateway').read_bytes(),
             'state/FORMAT': ('steer-legacy-' + Path('/tag').read_text() + '\n').encode(),
             'state/spec.json': encode(SPEC), 'state/select': b'pair wan\n',
+            'state/lists/custom/dot.dom': b'dott.test\n',
             'state/lists/custom/work.lst': b'198.51.100.2/32\n2001:db8:2::2/128\n',
             'state/lists/custom/real.dom': b'real.test\n', 'state/lists/custom/fake.dom': b'fake.test\n'}
     for path, content in data.items():
@@ -179,7 +240,7 @@ def migrate():
               '--port', str(PORT)]
     pair = [sys.executable, '-BS', '/pair_v27.py', *common]
     receipt = json.loads(subprocess.check_output([*pair, 'plan'], timeout=10))
-    assert receipt['capture'] == 'linux-core' and len(receipt['dependencies']) == 3
+    assert receipt['capture'] == 'linux-core' and len(receipt['dependencies']) == 4
     inputs = ['--package-manifest', RELEASE, '--expected', receipt['expected']]
     trust = ['--public-key', '/public', '--signature', '/signature']
     run(*pair, 'prepare', '--package', PACKAGE, *inputs, '--out', READY)
@@ -190,7 +251,8 @@ def migrate():
     put(admin, os.urandom(32).hex().encode())
     command = [sys.executable, '-BS', '/pair_service.py', *common, *inputs, *trust, '--candidate', selected,
                '--prepared', READY, '--admin-file', admin]
-    for stop in ('supervisor', 'ui', 'core', 'gateway', 'normal'):
+    command.append('--edit-lan')
+    for stop in ('supervisor', 'ui', 'core', 'gateway', 'all', 'normal'):
         with process(command) as proc:
             assert select.select([proc.stdout], [], [], 30)[0]
             info = json.loads(proc.stdout.readline())
@@ -198,7 +260,10 @@ def migrate():
             assert info['core'] != info['gateway']
             for name in ('core','gateway'):
                 assert Path(f"/proc/{info[name]}/exe").samefile(PREFIX/selected/'core')
-            traffic(True)
+            traffic('edited' if stop == 'normal' else True)
+            if stop in ('all','normal'):
+                edit(info['url'], admin, stop == 'all')
+                traffic('edited')
             with connect(PORT) as sock:
                 greeting(sock)
                 sock.sendall(request(17888))
@@ -206,6 +271,15 @@ def migrate():
             if stop in ('ui', 'core', 'gateway'):
                 os.kill(info[stop], signal.SIGKILL)
                 assert proc.wait(timeout=20) == 1
+            elif stop == 'all':
+                os.kill(proc.pid, signal.SIGSTOP)
+                for name in ('gateway', 'ui', 'core'):
+                    os.kill(info[name], signal.SIGKILL)
+                proc.kill()
+                assert proc.wait(timeout=5) == -signal.SIGKILL
+                assert (bundle.state_path(PREFIX, selected)/'lan-owner.json').exists()
+                assert b'table inet steer' in subprocess.check_output(['nft','list','tables'])
+                continue
             elif stop == 'supervisor':
                 proc.kill()
                 assert proc.wait(timeout=5) == -signal.SIGKILL
@@ -256,4 +330,4 @@ if __name__ == '__main__':
     if sys.argv[1] == 'sink':
         sink()
     else:
-        probe(sys.argv[1] == 'on')
+        probe('edited' if sys.argv[1] == 'edited' else sys.argv[1] == 'on')

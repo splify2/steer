@@ -29,6 +29,14 @@ NET1_FILES = NET1_HELPERS | {
 NET1_271 = frozenset(name.replace('1.25.0-2', '1.25.0-3') for name in NET1_FILES)
 NET1_BY_RELEASE = {'2.7.0': NET1_FILES, '2.7.1': NET1_271}
 NET1_PATHS = NET1_FILES | NET1_271
+# Only these declarative kinds may be enabled in the paired LAN profile.
+TUNNELS = {'proxy': ('socks', 'http', 'shadowsocks', 'trojan', 'vmess'),
+           'vless': ('vless',), 'hysteria2': ('hysteria2',)}
+PROVIDER_METADATA = {'legacy/plugins/net1/plugin.json'}
+for provider, kinds in TUNNELS.items():
+    PROVIDER_METADATA.add(f'legacy/plugins/{provider}/plugin.json')
+    PROVIDER_METADATA.update(f'legacy/plugins/{provider}/kinds/{kind}.schema.json' for kind in kinds)
+
 EXECUTABLES = NET1_HELPERS | {'core', 'ui', 'legacy-gateway-v2'}
 
 
@@ -95,7 +103,7 @@ def manifest(path):
         p = PurePosixPath(name)
         if (not name or p.is_absolute() or str(p) != name or
                 any(x in ('.', '..') for x in name.split('/')) or
-                not (name in EXECUTABLES or name in NET1_PATHS or name.startswith('assets/') or
+                not (name in EXECUTABLES or name in NET1_PATHS or name in PROVIDER_METADATA or name.startswith('assets/') or
                      name.startswith('state/')) or
                 not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
             fail('invalid manifest entry: ' + name)
@@ -104,6 +112,9 @@ def manifest(path):
     runtime = NET1_PATHS.intersection(obj)
     if runtime and runtime not in NET1_BY_RELEASE.values():
         fail('incomplete or mixed v2.7 net1 runtime')
+    metadata = PROVIDER_METADATA.intersection(obj)
+    if metadata and (not runtime or metadata != PROVIDER_METADATA):
+        fail('incomplete external providers')
     has_ui = 'ui' in obj or any(name.startswith('assets/') for name in obj)
     if has_ui and not {'ui', 'assets/index.html'} <= obj.keys():
         fail('UI bundles require ui and assets/index.html')
@@ -128,7 +139,14 @@ def active(prefix):
     return target
 
 
+def require_released(prefix):
+    current = active(prefix)
+    if current and os.path.lexists(prefix/'states'/Path(current).name/'lan-owner.json'):
+        fail('recover and stop the LAN owner before changing generations')
+
+
 def switch(prefix, target):
+    require_released(prefix)
     # A unique temporary link cannot overwrite unrelated files.
     temp = prefix / ('.switch-' + os.urandom(12).hex())
     os.symlink(target, temp)
@@ -269,6 +287,7 @@ def remove(prefix, generation, manifest_path):
     if active(prefix) != generation:
         fail('stale selection')
     verify_offline(prefix, generation, manifest_path)
+    require_released(prefix)
     (prefix / 'active').unlink()
     syncdir(prefix)
 

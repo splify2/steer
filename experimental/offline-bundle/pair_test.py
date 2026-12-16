@@ -334,6 +334,59 @@ rules:
     print('PASS YAML, complete net1, retained state, signed block policy, stale inputs, resume, rollback')
 
 
+def providers(root, baseline):
+    release = json.loads((baseline/'baseline.json').read_text())['tag'][1:]
+    runtime = bundle.NET1_BY_RELEASE[release] | bundle.PROVIDER_METADATA
+    work = root/'external'
+    old, prefix, package = work/'old', work/'prefix', work/'package'
+    prefix.mkdir(mode=0o700,parents=True)
+    shutil.copytree(root/'package-offline',package)
+    with tarfile.open(baseline/'rollback.tar') as tf:
+        for name in sorted(runtime | {'core'}):
+            src = {'core':'core/steerd',bundle.NET1_LIBRARY:'shared/libs2p-net.so.1'}.get(
+                name, name.replace('legacy/', 'shared/'))
+            path = old/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(tf.extractfile(src).read())
+    shutil.copytree(old/'legacy',package/'legacy')
+    spec = dict(version=2, lan=dict(devices=['br-lan']),
+                outputs=dict(wan=dict(kind='interface',device='wan0'),
+                             relay=dict(kind='tunnel',protocol='socks',subscription='subs/node.txt',over='wan')),
+                rules=[dict(name='forward',to='all',out='relay')])
+    (old/'state/subs').mkdir(parents=True)
+    (old/'state/subs/node.txt').write_text('socks://192.0.2.1:8080\n')
+    (old/'state/FORMAT').write_text(f'steer-legacy-v{release}\n')
+    (old/'state/spec.json').write_text(json.dumps(spec))
+    original, manifest = work/'original', work/'manifest'
+    index(old,original)
+    index(package,manifest)
+    cli = (CLI,'--prefix',prefix)
+    before = run(*cli,'install',old,'--manifest',original)
+    pair = (PAIR,'--prefix',prefix,'--generation',before,'--manifest',original,'--port',
+            str(free_port()),'--migrate-policy')
+    plan = json.loads(run(*pair,'plan'))
+    assert plan['dependencies'] == ['subs/node.txt']
+    args = ('--out', work/'stage','--expected',plan['expected'])
+    run(*pair,'prepare','--package',package,*args,'--package-manifest',root/'package.json',reject=True)
+    args += ('--package-manifest',manifest)
+    run(*pair,'prepare','--package',package,*args)
+    subprocess.run(['openssl','pkeyutl','-sign','-rawin','-inkey',root/'signing','-in',manifest,
+                    '-out',work/'signature'],check=True)
+    checked = (*pair,'activate-checked',*args,'--public-key',root/'public','--signature',work/'signature')
+    helper = work/'stage/files/legacy/plugins/proxy/bin/proxy'
+    raw = helper.read_bytes()
+    helper.write_bytes(b'changed')
+    run(*checked,reject=True)
+    helper.write_bytes(raw)
+    run(*checked)
+    after = run(*cli,'status')
+    state = bundle.state_path(prefix,after)
+    assert json.loads((state/'lan.json').read_bytes())['outputs']['relay'] == spec['outputs']['relay']
+    run(*pair,'rollback','--candidate',after,'--candidate-manifest',work/'stage/manifest.json')
+    assert run(*cli,'status') == before
+    print('PASS',release,'signed net1, proxy SOCKS over interface, private subscription, dry run and rollback')
+
+
 def retained(root, baseline):
     release = json.loads((baseline/'baseline.json').read_text())['tag'][1:]
     with tarfile.open(baseline/'rollback.tar') as tf:
@@ -408,14 +461,12 @@ def retained(root, baseline):
         print('PASS retained', release, syntax, 'canonical policy, paths, private UI state, signed smoke and rollback')
         migrate = (*pair[:-1], '--migrate-policy')
         if syntax == 'v2':
-            # Keep unsupported providers and encrypted resolvers external.
+            # Keep unsupported providers external. Retain both encrypted resolvers.
             run(*migrate, 'plan', reject=True)
             compatible = copy.deepcopy(spec)
             del compatible['outputs']['hop']
             (source/'spec.json').write_text(json.dumps(compatible))
-            run(*migrate, 'plan', reject=True)
-            compatible['dns'] = {'mode':'realip'}
-            (source/'spec.json').write_text(json.dumps(compatible))
+            assert json.loads(run(*migrate, 'plan'))['upstreams'] == 2
         plan = json.loads(run(*migrate, 'plan'))
         assert plan['capture'] == 'linux-core' and plan['dependencies'] == [item]
         stage = work/'migration'
@@ -471,6 +522,7 @@ if __name__ == '__main__':
         try:
             exercise(Path(work), *(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
             extended(Path(work), Path(sys.argv[1]).resolve(strict=True))
+            providers(Path(work), Path(sys.argv[1]).resolve(strict=True))
             retained(Path(work), Path(sys.argv[1]).resolve(strict=True))
         finally:
             for base, _, _ in os.walk(work):

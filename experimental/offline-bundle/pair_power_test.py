@@ -1,5 +1,6 @@
 """Cut a NIC-less QEMU guest during and after stopped Linux bundle transitions."""
 import hashlib
+import ssl  # include the local DoT fixture in the initramfs
 import json
 from pathlib import Path
 import shutil
@@ -72,7 +73,16 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
             subprocess.run(['openssl',*args],cwd=root,check=True)
         for name in ('public','signature'):
             files[name] = root/name
-        for name in ('pair_guest','pair_policy_guest','pair_v27','bundle','lan_profile','pair_gateway','pair_checked','pair_service'):
+        subprocess.run(['openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+                        '-nodes','-days','2','-subj','/CN=guest CA','-keyout','ca.key','-out','ca.crt'],
+                       cwd=root,check=True)
+        subprocess.run(['openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1',
+                        '-nodes','-subj','/CN=dns.test','-keyout','dot.key','-out','dot.csr'],cwd=root,check=True)
+        (root/'ext').write_text('subjectAltName=DNS:dns.test\nextendedKeyUsage=serverAuth\n')
+        subprocess.run(['openssl','x509','-req','-in','dot.csr','-CA','ca.crt','-CAkey','ca.key',
+                        '-CAcreateserial','-days','1','-extfile','ext','-out','dot.crt'],cwd=root,check=True)
+        files.update({'etc/ssl/certs/ca-certificates.crt':root/'ca.crt','dot.crt':root/'dot.crt','dot.key':root/'dot.key'})
+        for name in ('pair_rules','pair_guest','pair_policy_guest','pair_v27','bundle','lan_profile','pair_gateway','pair_checked','pair_service'):
             files[name+'.py'] = HERE/(name+'.py')
         initrd = linux_test_guest.initramfs(root,init,('prototype_test','vless_loopback_test',
             'socks_loopback_test'),tools,files)

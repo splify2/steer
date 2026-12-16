@@ -29,6 +29,14 @@ def check(args, root):
     if args.profile == 'migrate':
         # No predecessor process is needed on service startup, even for v1.
         require(sha(bundle.read_file(code, 'core')) == signed['core'], 'unexpected LAN executable')
+        # Verify the full tree before parsing with its plugin registry.
+        installed = bundle.manifest(args.prepared/'manifest.json')
+        pinned = root/'candidate'
+        pinned.write_bytes(encode(installed))
+        bundle.verify_offline(args.prefix, selected, pinned)
+        if bundle.PROVIDER_METADATA.intersection(installed):
+            for path in (bundle.PROVIDER_METADATA | bundle.NET1_PATHS).intersection(installed):
+                require(signed.get(path) == installed[path], 'unsigned LAN dependency')
         inspector = code/'core'
     inventory, files = pair_v27.derive(args.prefix, args.generation, args.manifest, args.port,
                                        args.profile, core=inspector)
@@ -70,7 +78,7 @@ def notify(message):
 
 
 @contextmanager
-def children(code, state, root, journal, secret, port, gateway, lock):
+def children(code, state, root, journal, secret, port, gateway, lock, editor):
     auth = root / 'admin'
     auth.write_bytes(secret.rstrip())
     config, control = state / 'local.json', root / 'core.sock'
@@ -79,6 +87,13 @@ def children(code, state, root, journal, secret, port, gateway, lock):
     ui_args = [code / 'ui', '--port', str(port), '--assets', code / 'assets',
                '--admin-file', auth, '--core-control', control]
     with ExitStack() as stack:
+        if editor:
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            path = str(root/'rules.sock')
+            listener.bind(path)
+            listener.listen(4)
+            listener.setblocking(False)
+            ui_args.extend(['--lan-control', path])
         core, ready = stack.enter_context(pair_checked.process(root, core_args, guard))
         require(ready.startswith(b'READY '), 'no Core readiness')
         info = decode(ready[6:])
@@ -91,9 +106,13 @@ def children(code, state, root, journal, secret, port, gateway, lock):
                               decode(config.read_bytes()), info['revision'])
         processes = {'core': core, 'ui': ui}
         if gateway:
-            processes['gateway'] = stack.enter_context(pair_gateway.running(code, state, root, guard, gateway, lock))
+            processes['gateway'], routing = stack.enter_context(pair_gateway.running(code, state, root, guard, gateway, lock))
         require(all(p.poll() is None for p in processes.values()), 'startup interrupted')
-        yield processes, info['revision'], address.strip().decode()
+        def poll():
+            if editor:
+                rules, exe, env = routing
+                rules.poll(listener, exe, env)
+        yield processes, info['revision'], address.strip().decode(), poll
 
 
 def serve(args, root, stop, lock):
@@ -108,7 +127,7 @@ def serve(args, root, stop, lock):
     bundle.private_dir(journal)
     bundle.syncdir(state)
     with children(code, state, root, journal, secret, args.http_port,
-                  inventory if manage_lan else None, lock) as (procs, rev, url):
+                  inventory if manage_lan else None, lock, args.edit_lan) as (procs, rev, url, poll):
         require(not stop.is_set(), 'startup interrupted')
         notify(b'READY=1')
         try:
@@ -116,6 +135,7 @@ def serve(args, root, stop, lock):
                                   **{name: p.pid for name,p in procs.items()})), flush=True)
             while not stop.wait(0.1):
                 require(all(p.poll() is None for p in procs.values()), 'a managed process exited')
+                poll()
         finally:
             notify(b'STOPPING=1')
 
@@ -132,7 +152,9 @@ def main():
     pair_v27.policy_options(modes)
     modes.add_argument('--gateway', action='store_true')
     parser.add_argument('--http-port', type=int, default=0)
+    parser.add_argument('--edit-lan', action='store_true')
     args = parser.parse_args()
+    require(not args.edit_lan or args.profile == 'migrate', 'LAN editing requires migration')
     require(args.http_port == 0 or 1024 <= args.http_port <= 65535, 'invalid management port')
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -144,6 +166,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, UnicodeError, KeyError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
         print('pair-service:', exc, file=sys.stderr)
         sys.exit(1)
