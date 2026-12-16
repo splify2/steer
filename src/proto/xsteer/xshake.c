@@ -545,7 +545,8 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
     if (o + XS_REC_HDR + body + XS_FIN_REC > cap) return XS_ESMALL;
     out[o++] = 0x17; out[o++] = 0x03; out[o++] = 0x03;
     out[o++] = (uint8_t)(body >> 8); out[o++] = (uint8_t)(body & 0xFF);
-    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT | hs->provider_flag | hs->path_flag, (uint16_t)mtu, (uint64_t)time(NULL) };
+    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT | hs->provider_flag | hs->path_flag |
+        ((hs->path_flag & XS_FLAG_PATH) ? XS_FLAG_SWITCH : 0), (uint16_t)mtu, (uint64_t)time(NULL) };
     uint8_t plain[XS_SID_PLAIN];
     if (payload_pack(&mine, plain) != 0) return XS_ECRYPTO;
     if ((rc = encrypt_and_hash(hs, plain, XS_SID_PLAIN, out + o)) != 0) return rc;

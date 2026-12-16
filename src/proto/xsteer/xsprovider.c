@@ -32,7 +32,7 @@ int xs_stream_wait(struct xs_stream *st, size_t n, const uint8_t **out) {
         long ms = 5000 - (long)(now.tv_sec - begin.tv_sec)*1000 -
                   (now.tv_nsec - begin.tv_nsec)/1000000;
         struct pollfd fd = { .fd = st->fd, .events = POLLIN };
-        if (ms <= 0 || poll(&fd, 1, (int)ms) <= 0) return -1;
+        if (ms <= 0 || poll(&fd, 1, xs_stream_timeout((int)ms)) <= 0) return -1;
     }
 }
 
@@ -93,6 +93,8 @@ static int exchange(struct exchange *x, struct xs_stream *st, struct xs_hs *hs,
         ch->mode > XS_TEST_PATH || (ch->mode >= XS_MESH && ch->mask != XS_LINK) ||
         (ch->mode == XS_PATH && ch->mask != XS_TUN) || (ch->mode == 1 && ch->mask != XS_LINK) ||
         (ch->mode == 2 && ch->mask != XS_DOWN)) return -1;
+    ch->switches = ch->mode==XS_PATH && (server ? (hs->path_flag & XS_FLAG_PATH) != 0 :
+        (hs->peer.flags & (XS_FLAG_PATH|XS_FLAG_SWITCH)) == (XS_FLAG_PATH|XS_FLAG_SWITCH));
     ch->until = UINT64_MAX;
     int cert = !ch->mode || ch->mode >= XS_PATH;
     uint16_t need = ch->mode == XS_PATH ? XS_TUN | XS_LINK : ch->mask;

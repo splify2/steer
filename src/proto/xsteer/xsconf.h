@@ -132,6 +132,9 @@ struct xs_conf {
     struct xs_traffic traffic[64];
     unsigned traffic_n;
     int fixed_endpoint;
+    uint32_t probe_ms;
+    int pinned; /* ручной выбор закрепляет peer[0].pub */
+    char country[3]; /* фильтр выхода и входа */
     char revoked_file[512];
     char label[65];
     uint8_t nodes[XS_DIRECTORY_MAX];

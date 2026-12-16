@@ -36,6 +36,11 @@ struct xs_fd_stats {
     uint64_t channel_until;
     int last_down_code, last_down_conn;
     char last_down[160];
+    /* Последняя активированная смена среди всех соединений. До неё
+     * причина пуста. Время Unix в мс. */
+    char last_switch_reason[12];
+    int last_switch_conn, pinned;
+    uint64_t last_switch_ms;
 };
 struct xs_fd_events {
     /* Текст с приватным ключом действителен только внутри вызова.
@@ -58,7 +63,11 @@ int xs_fd_nodes(const char *profile, size_t len,
 struct xs_fd_control;
 struct xs_fd_control *xs_fd_new(void);
 void xs_fd_free(struct xs_fd_control *); /* после завершения всех вызовов */
-/* Из любого потока. Имя ноды, код страны или auto — выбор по каталогу.
+/* До запуска xs_run_fd_ex. Имя, страна или auto проверяются при разборе
+ * профиля. Выбор действует на один запуск. */
+int xs_fd_initial(struct xs_fd_control *, const char *choice);
+/* Из любого потока. Имя закрепляет ключ, страна ограничивает выбор,
+ * auto снимает закрепление и ограничение страны.
  * 0 — принято, -1 — нет запущенного клиента или неверный выбор. */
 int xs_fd_select(struct xs_fd_control *, const char *choice);
 int xs_fd_network_changed(struct xs_fd_control *);

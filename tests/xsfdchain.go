@@ -39,6 +39,7 @@ type fdHub struct {
 	update, revoke              []byte
 	updates, tunnels, activated atomic.Int32
 	replacement                 []byte
+	observed                    [2]chan struct{}
 }
 
 func record(s *wire.Stream) []byte {
@@ -49,7 +50,7 @@ func record(s *wire.Stream) []byte {
 	return append(h, b...)
 }
 
-func (h *fdHub) serve(c *tls.Conn) {
+func (h *fdHub) serve(c *tls.Conn, directory ...[]byte) {
 	st := wire.NewStream(c)
 	hs := noise.HS{Provider: true}
 	defer hs.Wipe()
@@ -57,6 +58,9 @@ func (h *fdHub) serve(c *tls.Conn) {
 	hs.ClassFlag = noise.FlagClasses
 	hs.ReceiveFlag = noise.FlagReceive
 	hs.PathFlag = noise.FlagPath
+	if h.replacement != nil && h.tunnels.Load() == 0 {
+		hs.PathFlag |= xlink.FlagSwitch // Первый IK в Париже разрешает XSW1, продление — старый формат.
+	}
 	answer, tx, rx, err := hs.ServerWrite(1439)
 	check(err)
 	defer tx.Close()
@@ -80,8 +84,17 @@ func (h *fdHub) serve(c *tls.Conn) {
 			panic("запрос XSU2")
 		}
 		data := h.update
-		if h.updates.Add(1) > 1 && h.revoke != nil {
-			data = h.revoke
+		if seq := h.updates.Add(1); h.revoke != nil {
+			// Прежде чем отвечать на XSU2, проверяем настоящий отчёт
+			// с XSW1, а перед отзывом — отчёт после продления без флага.
+			select {
+			case <-h.observed[seq-1]:
+			case <-time.After(4 * time.Second):
+				panic(fmt.Sprint("нет отчёта после активации ", seq))
+			}
+			if seq > 1 {
+				data = h.revoke
+			}
 		}
 		check(s.Write(34, 0, data))
 		s.Read()
@@ -106,7 +119,7 @@ func (h *fdHub) serve(c *tls.Conn) {
 			if !active && wire.MTUValue(body) > 0 {
 				active = true
 				h.activated.Add(1)
-				if h.router {
+				if h.router && len(directory) == 0 {
 					io.Copy(io.Discard, c)
 					return
 				}
@@ -121,8 +134,44 @@ func (h *fdHub) serve(c *tls.Conn) {
 		}
 		f, p, err := wire.ParseFrame(plain, 2)
 		check(err)
+		if h.router {
+			// После восстановления двух узлов ждём подтверждения Serial,
+			// затем обрываем сокет, чтобы проверить аварийный выбор.
+			if f.ID == 2 && binary.BigEndian.Uint64(p[len(p)-12:]) == 10 {
+				return
+			}
+			d := xlink.Delivery{Mode: "bbr"}
+			reply := d.Append(xlink.Report{}.Encode())
+			// Закреплённому клиенту даём подтвердить исходное состояние.
+			if f.ID == 2 && binary.BigEndian.Uint64(p[len(p)-12:]) == 7 ||
+				f.ID == 1 && binary.BigEndian.Uint64(p[len(p)-12:]) > 7 {
+				reply = append(reply, directory[0]...)
+			}
+			s.Service = 2
+			check(s.Write(8, f.ID, reply))
+			continue
+		}
+		if hs.PathFlag&xlink.FlagSwitch != 0 {
+			if len(p) != xlink.ReportSize+44+12+64 {
+				panic("нет расширения XSW1")
+			}
+			e := p[len(p)-68 : len(p)-4]
+			if string(e[:4]) != "XSW1" || binary.BigEndian.Uint64(e[4:]) == 0 ||
+				e[12] != 0 || e[13] != 5 || binary.BigEndian.Uint16(e[18:]) != 443 ||
+				binary.BigEndian.Uint16(e[43:]) != 444 || e[26] != 1 || e[51] != 1 {
+				panic("неверное событие ручной смены")
+			}
+			p = append(p[:len(p)-68], p[len(p)-4:]...)
+		}
 		if f.Op != 7 || len(p) != xlink.ReportSize+44+12 {
 			panic("формат отчёта")
+		}
+		if h.replacement != nil && f.ID == 1 {
+			if hs.PathFlag&xlink.FlagSwitch != 0 {
+				close(h.observed[0])
+			} else {
+				close(h.observed[1])
+			}
 		}
 		r, ok := xlink.DecodeClasses(p[:len(p)-12])
 		if !ok || (h.replacement == nil && r.Classes.Bulk != 1) {
@@ -181,6 +230,7 @@ func fdChain() {
 		check(e)
 		hubs[i].priv = [32]byte(k.Bytes())
 		if i == 1 {
+			hubs[i].observed = [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 			hubs[i].replacement = chain
 			chain, e = (provider.Cert{Role: provider.Hub, Rights: 31, Name: name, Key: pub, Start: start, End: uint64(now.Unix() + 45)}).Sign(sk)
 			check(e)
@@ -188,7 +238,7 @@ func fdChain() {
 		hubs[i].trust = provider.Trust{Root: [32]byte(root), Chain: chain}
 		d.Nodes = append(d.Nodes, xlink.Node{Name: name, Key: pub, Addr: netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", 443+i)), Modes: 1, Country: []string{"DE", "FR"}[i]})
 	}
-	d.Nodes[0].Load = 80 // auto должен предпочесть вторую ноду начальной
+	d.Nodes[0].Load = 80 // нагрузка сама по себе не меняет путь в auto
 	d.Nodes[1].Rate = 500000
 	d.Main = d.Nodes[0].Key
 	nodes, err := d.Sign(sk)
@@ -264,5 +314,14 @@ AllowedIPs = 0.0.0.0/0
 		panic("сохранён неверный профиль")
 	}
 	fmt.Println("xs_run_fd: TLS, Delivery, выбор FR, продление и подписанный отзыв устройства прошли")
-	routerChain(cfg, &hubs, raw)
+	var updates [][]byte
+	for _, nodes := range [][]xlink.Node{d.Nodes[1:], d.Nodes[:1], d.Nodes} {
+		d.Serial++
+		next := d
+		next.Nodes, next.Main = nodes, nodes[0].Key
+		update, err := next.Sign(sk)
+		check(err)
+		updates = append(updates, update)
+	}
+	routerChain(cfg, &hubs, raw, updates)
 }

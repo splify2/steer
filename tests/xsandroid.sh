@@ -20,7 +20,7 @@ fi
 sh build/ngtcp2/build.sh list "$ng" | LC_ALL=C sort > "$out/ngtcp2.list"
 sed -n 's/^ *"\(.*\.c\)",$/\1/p' build/ngtcp2/Android.bp | LC_ALL=C sort > "$out/android.list"
 diff -u "$out/ngtcp2.list" "$out/android.list"
-api="awg_run_fd amnezia_import amnezia_free xs_run_fd xs_run_fd_ex xs_fd_bootstrap xs_fd_enroll xs_fd_nodes xs_fd_probe xs_fd_select xs_fd_refresh xs_fd_network_changed xs_fd_new xs_fd_free qc_open_prepared"
+api="awg_run_fd amnezia_import amnezia_free xs_run_fd xs_run_fd_ex xs_fd_bootstrap xs_fd_enroll xs_fd_nodes xs_fd_probe xs_fd_initial xs_fd_select xs_fd_refresh xs_fd_network_changed xs_fd_new xs_fd_free qc_open_prepared"
 keep=
 for sym in $api; do keep="$keep -Wl,-u,$sym"; done
 sh build/wolfssl/build.sh "$w" "$out/libwolfssl.a"

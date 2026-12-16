@@ -81,6 +81,10 @@ src = src[:begin] + """
 src = src.replace('var runErr error', 'child.Close()\n var runErr error')
 src = src.replace("127.0.0.1:12345", "127.0.0.1:12346")
 src = src.replace('net.Dial("tcp", addr)', 'accept()')
+# Локальное эхо lossless заменено парой в service/lossless.go.
+begin = src.index('if side == "client" {', src.index('lossPort := 0'))
+end = src.index('resolverPort := 0', begin)
+src = src[:begin] + 'lossPort = 5355\n}\n' + src[end:]
 # Остановить цикл TUN после доставки пакета и первого отчёта xlink.
 src = src.replace('d.packets = append(d.packets, bytes.Clone(b))',
     """d.packets = append(d.packets, bytes.Clone(b))
@@ -209,6 +213,41 @@ func init() {
                         '-run', os.environ.get('XS_PERF_RUN','^TestSteerPerf$'), './hub'], cwd=root, check=True)
         raise SystemExit(0)
 
+    # Через QUIC идут настоящие DATAGRAM. Только локальный UDP-сервер
+    # заменён эхом в памяти. Не меняем ни согласование, ни проверку кадров.
+    loss = root / 'service/lossless.go'
+    code = loss.read_text()
+    begin = code.index('a := &net.UDPAddr')
+    end = code.index('keys, e := s.Datagrams()', begin)
+    lsrc = path.with_name('lossless.go')
+    lsrc.write_text(code[:begin] + """
+    a,b := net.Pipe()
+    sock := echoSocket{a}
+    defer sock.Close()
+    go func() {
+        defer b.Close()
+        var buf [noise.DatagramMax]byte
+        for {
+            n,e:=b.Read(buf[:])
+            if e!=nil {return}
+            if _,e=b.Write(buf[:n]); e!=nil {return}
+        }
+    }()
+    """ + code[end:] + """
+type echoSocket struct { net.Conn }
+func (s echoSocket) WriteToUDP(p []byte, _ *net.UDPAddr) (int,error) { return s.Write(p) }
+func (s echoSocket) ReadFromUDP(p []byte) (int,*net.UDPAddr,error) {
+    n,e:=s.Read(p)
+    return n,nil,e
+}
+""")
+    mapping = json.loads(overlay.read_text())
+    mapping['Replace'][str(loss)] = str(lsrc)
+    mapping['Replace'][str(root / 'hub/steer_service_test.go')] = str(Path('tests/xsservice.go.in').resolve())
+    overlay.write_text(json.dumps(mapping))
+    subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
+                    '-run', '^TestLosslessAfterDenial$', './hub'], cwd=root, check=True)
+
     cases = 'ok|named|wrongname|meter|link|list|pending|down|foreign|revoke|intermediate|expired'
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInterop$/tcp/./^(' + cases + ')$', './hub'], cwd=root, check=True)
@@ -221,7 +260,7 @@ func init() {
     print("QUIC и QUIC DATAGRAM на пакетной паре",flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v', '-failfast',
                     '-run', '^TestInterop$/quic/./^(ok|named|wrongname|meter|probe|link|list|down|loss)$',
-                    '-skip', '^TestInterop$/quic/client/loss$', './hub'],cwd=root,
+                    './hub'],cwd=root,
                    env=dict(os.environ,XS_DG_STALL='1'),check=True)
 
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',

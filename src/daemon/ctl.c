@@ -1729,7 +1729,8 @@ static void path_finish(struct conn *c, const char *why, const struct xsipc_repl
         cb_jstr(&out, a->node);
         cb_str(&out, ",\"country\":");
         cb_jstr(&out, a->country);
-        cb_fmt(&out, ",\"transport\":\"%s\",\"rtt_us\":%u}\n", a->quic ? "quic" : "tcp", a->rtt_us);
+        cb_fmt(&out, ",\"transport\":\"%s\",\"rtt_us\":%u,\"pinned\":%s,\"last_switch_reason\":\"%s\"}\n",
+               a->quic ? "quic" : "tcp", a->rtt_us, a->pinned==1 ? "true" : "false", xsipc_reason(a->reason));
     }
     resp_run(&c->resp, why ? 1 : 0, &out, &err);
     free(out.p);

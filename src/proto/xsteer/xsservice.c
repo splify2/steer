@@ -388,8 +388,11 @@ static int service_open(struct xs_session *s, const struct xs_conf *c,
             .sni = c->sni, .insecure = 1, .brutal_bps = c->brutal_bps };
         fd = xs_quic_profile(c, &q, NULL);
         if (fd>=0) {
-            if (!xs_session_start(s,fd,c,sec,0,mask,mode)) return fd;
-            close(fd);
+            if (!xs_session_start(s,fd,c,sec,0,mask,mode)) {
+                s->quic = 1;
+                return fd;
+            }
+            xs_quic_close(fd);
             fd=-1;
         }
     }
@@ -413,6 +416,12 @@ static int service_open(struct xs_session *s, const struct xs_conf *c,
 done:
     if (fd >= 0) close(fd);
     return -1;
+}
+
+static void service_close(struct xs_session *s) {
+    if (s->quic) xs_quic_close(s->stream.fd);
+    else close(s->stream.fd);
+    xs_session_stop(s);
 }
 
 /* Каждый поток имеет собственные IK, буфер и состояние эпох. Между
@@ -459,8 +468,7 @@ static int xd_manifest(struct xd_job *j, const uint8_t *p, size_t n, int init) {
 
 static void xd_close(struct xs_session *s, int ack) {
     if (ack && !emit(s,4,0,NULL,0)) wait_io(s,POLLIN);
-    close(s->stream.fd);
-    xs_session_stop(s);
+    service_close(s);
     free(s);
 }
 
@@ -683,10 +691,9 @@ static int request_cert(struct xs_conf *c, struct xs_secrets *sec, const char *p
     struct xs_session *s = calloc(1,sizeof *s);
     int fd = s ? service_open(s,&target,sec,XS_LINK,1) : -1;
     if (fd>=0) {
-        rc=enroll(s,c,sec,path);
-        xs_session_stop(s);
+        rc=xs_service_client(s,c,sec,NULL,path);
+        service_close(s);
     }
-    if (fd>=0) close(fd);
     free(s);
     /* Сохраняем тот же ключ для продолжения заявки после одобрения. */
     if (first && rc==2 && save_profile(NULL,c,sec,path)) return 1;
@@ -739,13 +746,12 @@ int cmd_xsteer_dns(const char *path, int port) {
                 sendto(local, r, rn, 0, (void *)&from, len);
                 break;
             }
-            xs_session_stop(s);
-            close(fd);
+            service_close(s);
             fd = -1;
         }
     }
 done:
-    if (fd >= 0) { xs_session_stop(s); close(fd); }
+    if (fd >= 0) service_close(s);
     if (local >= 0) close(local);
     xs_conf_wipe(&sec);
     free(s);
@@ -760,22 +766,20 @@ int cmd_xsteer_service(const char *path, const char *digest, const char *output,
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    int fd = -1, rc = -1;
+    int rc = -1;
     if (!c.trust.enabled || (sync_list && !c.trust.chain_n) || (digest && xc_random(sec.priv, 32))) goto done;
     if (!sync_list && !digest) {
         rc=request_cert(&c,&sec,output,0);
         goto done;
     }
     struct xs_session *s = calloc(1, sizeof(*s));
-    if (s) fd = service_open(s,&c,&sec,digest ? XS_DOWN : XS_LINK,digest ? 2 : 0);
-    if (fd>=0) {
+    if (s && service_open(s,&c,&sec,digest ? XS_DOWN : XS_LINK,digest ? 2 : 0) >= 0) {
         rc = xs_service_client(s, &c, &sec, digest, output);
-        xs_session_stop(s);
+        service_close(s);
     }
     free(s);
 done:
     xs_conf_wipe(&sec);
-    if (fd >= 0) close(fd);
     if (rc < 0) fprintf(stderr, "отказ службы xsteer 2, проверьте профиль, права и файл назначения\n");
     return rc < 0 ? 1 : rc;
 }
@@ -828,7 +832,7 @@ int cmd_xsteer_lossless(const char *path, int port) {
 done:
     if (s) { xs_session_stop(s); free(s); }
     if (local >= 0) close(local);
-    if (fd >= 0) close(fd);
+    if (fd >= 0) xs_quic_close(fd);
     if (dg >= 0) close(dg);
     xs_conf_wipe(&sec);
     if (rc) fprintf(stderr, "отказ xlossless, требуется QUIC и право службы 5\n");
@@ -858,8 +862,8 @@ static int issuer_ok(const struct xs_trust *t, const uint8_t *p, size_t n,
     return !sc_ed25519_verify(t->root,p,n-64,p+n-64);
 }
 
-/* У клиента единственный закреплённый хаб. Сверяем весь XSR2, включая
- * ключи обоих издателей. Локальный Revoked при этом остаётся в силе. */
+/* Отзыв устройства или издателя останавливает клиент. Отзыв ключа
+ * отдельной ноды учитывается при следующей проверке маршрута. */
 static int check_crl(struct xs_conf *c, const uint8_t *p,size_t n,
                      const uint8_t pub[32],const uint8_t hub_ca[32],
                      uint64_t now,uint64_t *revision) {
@@ -875,7 +879,7 @@ static int check_crl(struct xs_conf *c, const uint8_t *p,size_t n,
         uint64_t end=update_time(p+i+32);
         if (end<=stamp || !memcmp(p+i,(uint8_t[32]){0},32)) return -1;
         if (end<=now) continue;
-        if (!memcmp(p+i,pub,32) || !memcmp(p+i,c->peer->pub,32) ||
+        if (!memcmp(p+i,pub,32) ||
             !memcmp(p+i,c->trust.root,32) || !memcmp(p+i,hub_ca,32) ||
             !memcmp(p+i,p+54,32)) return -2;
         for (size_t j=0;j<c->trust.chain_n;j+=XS_CERT_SIZE+c->trust.chain[j+5])
@@ -933,14 +937,22 @@ static int apply_update(struct xs_conf *c, const struct xs_secrets *sec,
         memcmp(c->nodes+20,field[2]+20,37) ||
         update_time(field[2]+4)<update_time(c->nodes+4)) return -1;
     if (xp_verify(&next,field[2],len[2],t,now) || !next.sni_n || !prior.sni_n ||
-        prior.serial>next.serial || (prior.serial && prior.serial==next.serial &&
+        !xp_successor(&prior,&next) || (prior.serial && prior.serial==next.serial &&
         (len[2]!=c->nodes_n || memcmp(c->nodes,field[2],len[2])))) return -1;
     unsigned i=0;
     while (i<next.sni_n && strcmp(c->sni,next.sni[i])) i++;
     if (i==next.sni_n || !strcmp(c->sni,prior.first_sni)) strcpy(c->sni,next.first_sni);
     memcpy(t->chain,field[1],len[1]); t->chain_n=len[1];
     memcpy(c->nodes,field[2],len[2]); c->nodes_n=len[2];
-    if (xs_bind_node(c)) return -1;
+    /* XSN5 может снять текущий выход. Проверка отзыва устройства
+     * обязательна и в этом случае. Новый выход выбирает только слот 0. */
+    for (i=0;i<next.count;i++)
+        if (!memcmp(next.node[i].key,c->peer->pub,32) && !strcmp(next.node[i].name,t->expected)) break;
+    if (i==next.count) {
+        if (!next.serial) return -1;
+        c->node_modes=0;
+        c->node_kbps=0;
+    } else if (xs_bind_node(c)) return -1;
     return check_crl(c,p,n,pub,hub_ca,now,revision);
 }
 

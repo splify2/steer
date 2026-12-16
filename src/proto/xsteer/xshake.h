@@ -90,6 +90,7 @@ struct xs_payload {
 #define XS_FLAG_SPLIT 0x08
 /* Только в ответе хаба. В запросе младшие биты задают номер соединения. */
 #define XS_FLAG_RECEIVE 0x01
+#define XS_FLAG_SWITCH 0x04
 #define XS_FLAG_PROVIDER 0x10
 #define XS_FLAG_DATAGRAM 0x20
 #define XS_FLAG_PATH 0x40

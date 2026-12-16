@@ -15,5 +15,10 @@ struct xsipc_reply {
     uint32_t magic, result, rtt_us;
     char node[254], country[3];
     uint8_t quic;
+    uint8_t reason, pinned; /* прежние два байта выравнивания XSP1 */
 };
+static inline const char *xsipc_reason(unsigned reason) {
+    static const char *names[]={"","loss","delay","unavailable","removed","manual"};
+    return reason<sizeof names/sizeof *names ? names[reason] : "";
+}
 #endif

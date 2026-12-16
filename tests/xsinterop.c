@@ -23,6 +23,7 @@ int xs_interop_route(struct xs_session *, const struct xs_conf *, const uint8_t 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
 #ifdef XS_MEMORY
 #include <stdatomic.h>
+#include "xscmd.h"
 #include "xslink.h"
 extern int test_protect(void *,int);
 static struct xs_fd_control *ctl;
@@ -63,11 +64,13 @@ static void observe(void *arg,const struct xs_fd_stats *s) {
     }
     if (!s->up || !s->mtu) return;
     if (progress==1 && !strcmp(s->node,"paris.test.xst")) {
-        if (s->requested) abort();
+        if (s->requested || strcmp(s->last_switch_reason,"manual") ||
+            !s->last_switch_ms || s->last_switch_conn || s->pinned) abort();
         if (s->channel_until<renewed-900) short_lived=1;
     }
     if (!s->classes || !s->certificate_until || s->quic) abort();
     if (!progress && s->requested==30000 && s->mode==2 && s->target==20000 && s->bulk) {
+        if (!s->pinned || s->last_switch_ms || *s->last_switch_reason) abort();
         renewed=s->certificate_until+900;
         if (!xs_fd_select(ctl,"ZZ") || xs_fd_select(ctl,"FR")) abort();
         progress=1;
@@ -99,7 +102,8 @@ static int chain(const char *file,const char *out) {
     REQUIRE(xs_fd_nodes(raw,n,visit_node,&seen)==2 && seen==3);
     struct xs_fd_events e={.stats=observe,.profile=persist,.log=journal,.cache_dir=getenv("XS_CACHE")};
     ctl=xs_fd_new();
-    REQUIRE(ctl && xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
+    REQUIRE(ctl && !xs_fd_initial(ctl,"home.test.xst"));
+    REQUIRE(xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
     REQUIRE(short_lived && extended==1 && logged==1 && revoked);
     xs_fd_free(ctl);
     return 0;
@@ -107,6 +111,8 @@ static int chain(const char *file,const char *out) {
 #endif
 int main(int argc, char **argv) {
 #ifdef XS_MEMORY
+    if (argc==4 && !strcmp(argv[1],"revocations"))
+        return cmd_xsteer_service(argv[2],NULL,argv[3],1);
     if (argc==4 && !strcmp(argv[1],"chain")) return chain(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"guest")) {
         char link[XS_INVITE_MAX+2];
