@@ -52,11 +52,54 @@ func openBounded(c hy.Client,address string,deadline time.Time) (net.Conn,error)
         time.Sleep(pause);if pause<80*time.Millisecond { pause*=2 }
     }
 }
+// A fresh HTTP/3 connection per case keeps admission independent.
+func checkHTTP3(address, method, path, token string, want int) {
+	tr := &http3.Transport{TLSClientConfig: labTLS()}
+	defer tr.Close()
+	client := http.Client{Transport: tr, Timeout: 4 * time.Second}
+	req, err := http.NewRequest(method, "https://"+address+path, nil)
+	if err != nil {
+		panic(err)
+	}
+	req.Host = protocol.URLHost
+	if method == http.MethodPost {
+		protocol.AuthRequestToHeader(req.Header, protocol.AuthRequest{Auth: token})
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		panic("HTTP/3 request failed: " + err.Error())
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || len(body) != 0 || resp.ProtoMajor != 3 || resp.StatusCode != want {
+		panic(fmt.Sprintf("unexpected HTTP/3 response: %d, %d bytes", resp.StatusCode, len(body)))
+	}
+	if want == protocol.StatusAuthOK {
+		if !protocol.AuthResponseFromHeader(resp.Header).UDPEnabled {
+			panic("missing UDP capability")
+		}
+	} else if resp.Header.Get(protocol.ResponseHeaderUDPEnabled) != "" ||
+		resp.Header.Get(protocol.CommonHeaderCCRX) != "" {
+		panic("ordinary response exposed HY2 headers")
+	}
+}
+
 func main() {
 	if (len(os.Args) != 2 && len(os.Args) != 3) || !local(os.Args[1]) {
 		panic("loopback server argument required")
 	}
 	if len(os.Args) == 3 {
+		if os.Args[2] == "managed-web" {
+			token := os.Getenv("STEER_LAB_HY2_TOKEN")
+			if token == "" || os.Getenv("STEER_LAB_CA_FILE") == "" {
+				panic("managed server requires credentials and a CA")
+			}
+			checkHTTP3(os.Args[1], http.MethodGet, "/ordinary-web", "", 404)
+			checkHTTP3(os.Args[1], http.MethodPost, protocol.URLPath, token+"-wrong", 404)
+			checkHTTP3(os.Args[1], http.MethodPost, protocol.URLPath, token, protocol.StatusAuthOK)
+			fmt.Println("PASS H3 web, denied auth and authenticated UDP")
+			return
+		}
 		if os.Args[2] != "web" {
 			panic("unknown mode")
 		}

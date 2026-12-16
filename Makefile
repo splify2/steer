@@ -1671,3 +1671,14 @@ vless-inbound-xray-test vless-udp-guest-test vless-variants-test:
 	$(MAKE) -C experimental/provider lab-$@ \
 	    SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
 	    WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" XRAY="$(XRAY)" SING_BOX="$(SING_BOX)"
+
+# §9 D2. Исходники Hysteria нужны только для независимого тестового клиента.
+INBOUND_NGTCP2 ?= $(if $(NGTCP2_LIBRARY),$(NGTCP2_LIBRARY),$(BUILD)/ngtcp2-host/libngtcp2-cc.a)
+.PHONY: hy2-inbound-test
+hy2-inbound-test:
+	$(MAKE) -C experimental/provider build/steer-prototype-hy2 build/steer-prototype \
+	    SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
+	    WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" NGTCP2_LIB="$(abspath $(INBOUND_NGTCP2))"
+	SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
+	    sh tests/hy2_inbound_test.sh "$(HYSTERIA_SOURCE)" "$(abspath $(INBOUND_NGTCP2))" \
+	    "$(abspath $(LEGACY_WOLFSSL))" experimental/provider/build/steer-prototype-hy2 experimental/provider/build/steer-prototype
