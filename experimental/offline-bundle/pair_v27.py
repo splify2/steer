@@ -1,7 +1,7 @@
 """Plan a stopped v2.7.0 gateway and an opt-in local v3 management profile.
 
 Keep the gateway, LAN capture and source document together. Only mirror complete
-direct/block policies to the separate explicit SOCKS entry. Never start daemons.
+direct/block policies to the separate explicit SOCKS entry. Checked activation runs a temporary loopback smoke test.
 """
 import argparse
 import hashlib
@@ -24,7 +24,7 @@ PAIR = b'steer-linux-paired-v27-v3\n'
 def project(policy, port):
     require(type(port) is int and 1024 <= port <= 65535, 'explicit local port required')
     require(type(policy) is dict and policy.keys() == {'version', 'lan', 'outputs', 'rules'}
-            and policy['version'] == 2 and policy['lan'] == {'devices': ['br-lan']},
+            and type(policy['version']) is int and policy['version'] == 2 and policy['lan'] == {'devices': ['br-lan']},
             'unsupported gateway profile')
     outputs = policy['outputs']
     require(type(outputs) is dict and 1 <= len(outputs) <= 16, 'unsupported outputs')
@@ -58,23 +58,96 @@ def project(policy, port):
             'outbounds': out, 'routing': {'default': default, 'rules': rules}}
 
 
+def parse_spec(raw, name):
+    if name == 'spec.json':
+        return decode(raw)
+    try:
+        import yaml
+    except ImportError:
+        raise ValueError('PyYAML required for spec.yaml') from None
+
+    class Reader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            pairs = self.construct_pairs(node, deep=deep)
+            require(all(type(k) is str for k, _ in pairs) and len(dict(pairs)) == len(pairs),
+                    'invalid YAML mapping')
+            return dict(pairs)
+
+    try:
+        depth = 0
+        for event in yaml.parse(raw, Loader=Reader):
+            require(not getattr(event, 'anchor', None) and not getattr(event, 'tag', None),
+                    'unsupported YAML reference or tag')
+            if isinstance(event, yaml.events.CollectionStartEvent):
+                depth += 1
+                require(depth <= 12, 'YAML nesting limit')
+            if isinstance(event, yaml.events.CollectionEndEvent):
+                depth -= 1
+        return yaml.load(raw, Loader=Reader)
+    except (yaml.YAMLError, ValueError, OverflowError):
+        raise ValueError('invalid or unsupported YAML document') from None
+
+
+def retained(name):
+    return name in {'select', 'sub.txt', 'sub.userinfo'} or re.fullmatch(
+        r'(?:subs|lists/custom|awg|xsteer|warp|plugins)(?:/[a-zA-Z0-9_][a-zA-Z0-9._-]{0,95}){1,5}', name)
+
+
+def private_copy(state, name, limit):
+    meta = (state / name).lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid() and meta.st_nlink == 1
+            and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size <= limit,
+            'expected a bounded private single-link file')
+    data = bundle.read_file(state, name)
+    require(len(data) == meta.st_size, 'state changed while reading')
+    return data, meta
+
+
 def snapshot(prefix, current, manifest_path):
     bundle.verify_offline(prefix, current, manifest_path)
     expected = bundle.manifest(manifest_path)
-    require(set(expected) == {'core', 'state/FORMAT', 'state/spec.json'}, 'requires standalone v2.7')
     state = bundle.state_path(prefix, current)
-    require({p.name for p in state.iterdir()} == {'FORMAT', 'spec.json'} and
-            bundle.read_file(state, 'FORMAT') == OLD, 'unsupported gateway state')
     generation = prefix / current
-    gateway = generation / 'core'
-    raw = bundle.read_file(state, 'spec.json')
-    spec = (state / 'spec.json').lstat()
-    require(stat.S_ISREG(spec.st_mode) and spec.st_uid == os.geteuid() and
-            spec.st_nlink == 1 and stat.S_IMODE(spec.st_mode) == 0o600 and len(raw) <= 65536,
-            'expected a small private single-link spec')
+    sources = {'spec.json', 'spec.yaml'} & {p.name for p in state.iterdir()}
+    require(len(sources) == 1 and bundle.read_file(state, 'FORMAT') == OLD, 'expected one v2.7 spec')
+    name = sources.pop()
+    allowed = {'core', 'state/FORMAT', 'state/' + name}
+    require(allowed <= expected.keys() and all(path in allowed or path in bundle.NET1_FILES or
+            (path.startswith('state/') and retained(path[6:])) for path in expected), 'unsupported gateway')
+    raw, spec = private_copy(state, name, 65536)
     inventory = {'generation': current, 'gateway': expected['core'], 'spec': sha(raw),
                  'uid': spec.st_uid, 'gid': spec.st_gid, 'mode': stat.S_IMODE(spec.st_mode)}
-    return gateway, raw, inventory
+    if name != 'spec.json':
+        inventory['source'] = name
+    files = {'state/legacy/' + name: raw}
+    runtime = {}
+    for path in bundle.NET1_FILES & expected.keys():
+        data = bundle.read_file(generation, path)
+        require(sha(data) == expected[path], 'changed runtime')
+        files[path] = data
+        runtime[path] = expected[path]
+    if runtime:
+        inventory['runtime'] = runtime
+    # Ancillary data remains opaque. Never pass it to the converter or to v3.
+    extra = {}
+    remaining = 32 * 1024 * 1024
+    for p in state.rglob('*'):
+        path = p.relative_to(state).as_posix()
+        if path in {'FORMAT', name}:
+            continue
+        if stat.S_ISDIR(p.lstat().st_mode):
+            require(path in {'lists', 'lists/custom', 'plugins', 'subs', 'awg', 'warp', 'xsteer'}
+                    or retained(path), 'unexpected state directory')
+            bundle.private_dir(p)
+            continue
+        require(retained(path) and len(extra) < 512, 'unsupported gateway state')
+        data, meta = private_copy(state, path, min(remaining, 8 * 1024 * 1024))
+        remaining -= len(data)
+        extra[path] = [sha(data), meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode)]
+        files['state/legacy/' + path] = data
+    if extra:
+        inventory['retained'] = extra
+    return generation / 'core', raw, inventory, files
 
 
 def plan(prefix, current, manifest_path, port):
@@ -83,8 +156,8 @@ def plan(prefix, current, manifest_path, port):
 
 
 def derive(prefix, current, manifest_path, port):
-    gateway, raw, inventory = snapshot(prefix, current, manifest_path)
-    source = decode(raw)
+    gateway, raw, inventory, files = snapshot(prefix, current, manifest_path)
+    source = parse_spec(raw, inventory.get('source', 'spec.json'))
     project(source, port)  # Reject any external paths or extra policy before invoking the gateway.
     with tempfile.TemporaryDirectory() as td:
         def run(*cmd):
@@ -98,9 +171,9 @@ def derive(prefix, current, manifest_path, port):
     local = encode(project(effective, port))
     inventory.update({'local': sha(local), 'listen': '127.0.0.1', 'port': port,
                       'rules': len(effective['rules']), 'capture': 'retain-v2.7'})
-    return inventory, {'legacy-gateway-v2': gateway.read_bytes(), 'state/FORMAT': PAIR,
-                       'state/legacy/spec.json': raw, 'state/local.json': local,
-                       'state/inventory.json': encode(inventory)}
+    files.update({'legacy-gateway-v2': gateway.read_bytes(), 'state/FORMAT': PAIR,
+                  'state/local.json': local, 'state/inventory.json': encode(inventory)})
+    return inventory, files
 
 
 def prepare(prefix, generation, manifest_path, port, package, signed, out, expected):
@@ -169,9 +242,11 @@ def resume_activate(prefix, generation, manifest_path, port, signed, prepared, e
             'candidate has a different predecessor')
     state = bundle.state_path(prefix, current)
     paths = {name[6:] for name in files if name.startswith('state/')}
-    require({p.relative_to(state).as_posix() for p in state.rglob('*')} == paths | {'legacy'},
+    dirs = {str(parent) for path in paths for parent in Path(path).parents if str(parent) != '.'}
+    require({p.relative_to(state).as_posix() for p in state.rglob('*')} == paths | dirs,
             'unexpected files in stopped candidate')
-    bundle.private_dir(state / 'legacy')
+    for folder in dirs:
+        bundle.private_dir(state / folder)
     for name in paths:
         meta = (state / name).lstat()
         mode = 0o400 if name == 'FORMAT' else 0o600
@@ -190,13 +265,15 @@ def rollback(prefix, generation, manifest_path, candidate, candidate_manifest):
             'unexpected previous generation')
     state = bundle.state_path(prefix, candidate)
     require(bundle.read_file(state, 'FORMAT') == PAIR, 'wrong candidate format')
-    _, raw, inventory = snapshot(prefix, generation, manifest_path)
+    _, _, inventory, backups = snapshot(prefix, generation, manifest_path)
     saved = bundle.read_file(state, 'inventory.json')
     require(sha(saved) == bundle.manifest(candidate_manifest)['state/inventory.json'],
             'changed backup inventory')
     stored = decode(saved)
     require(all(stored.get(k) == v for k, v in inventory.items()) and
-            bundle.read_file(state, 'legacy/spec.json') == raw, 'legacy recovery pair changed')
+            all(stored.get(k) == inventory.get(k) for k in ('runtime', 'source', 'retained')) and
+            all(private_copy(state, path[6:], len(data))[0] == data
+                for path, data in backups.items() if path.startswith('state/')), 'legacy recovery pair changed')
     bundle.switch(prefix, generation)
 
 
@@ -214,11 +291,14 @@ def main():
     stage.add_argument('--package-manifest', required=True, type=Path)
     stage.add_argument('--out', required=True, type=Path)
     stage.add_argument('--expected', required=True)
-    for action in ('activate', 'resume-activate'):
+    for action in ('activate', 'resume-activate', 'activate-checked'):
         switch = commands.add_parser(action)
         switch.add_argument('--package-manifest', required=True, type=Path)
         switch.add_argument('--out', required=True, type=Path)
         switch.add_argument('--expected', required=True)
+        if action == 'activate-checked':
+            switch.add_argument('--public-key', type=Path, required=True)
+            switch.add_argument('--signature', type=Path, required=True)
     revert = commands.add_parser('rollback')
     revert.add_argument('--candidate', required=True)
     revert.add_argument('--candidate-manifest', required=True, type=Path)
@@ -228,6 +308,9 @@ def main():
         if args.operation == 'plan':
             inventory, _ = plan(*common)
             print(json.dumps(dict(inventory, expected=sha(encode(inventory)))))
+        elif args.operation == 'activate-checked':
+            import pair_checked
+            pair_checked.activate(args)
         elif args.operation == 'rollback':
             rollback(*common[:3], args.candidate, args.candidate_manifest)
         elif args.operation in ('activate', 'resume-activate'):

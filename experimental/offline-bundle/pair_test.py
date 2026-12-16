@@ -7,11 +7,13 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 
+import bundle
 import managed_test as ui
 from prototype_test import core, free_port, roundtrip, server, socks_flow
 from socks_loopback_test import connect, greeting, request, response
@@ -121,7 +123,27 @@ def exercise(root, baseline, binary, host, assets):
     run(*pair,'activate',*params,reject=True)
     assert run(*cli,'status') == before
     (staged/'ui').write_bytes(ui_bytes)
-    run(*pair,'activate',*params)
+    signing,public,signature=(root/name for name in ('signing','public','signature'))
+    def openssl(*argv):
+        subprocess.run(['openssl',*argv],check=True,capture_output=True,timeout=5)
+    openssl('genpkey','-algorithm','ED25519','-out',signing)
+    openssl('pkey','-in',signing,'-pubout','-outform','DER','-out',public)
+    openssl('pkeyutl','-sign','-inkey',signing,'-rawin','-in',release,'-out',signature)
+    checked=(*pair,'activate-checked',*params,'--public-key',public,'--signature',signature)
+    original_sig=signature.read_bytes()
+    signature.write_bytes(bytes(64))
+    run(*checked,reject=True)
+    signature.write_bytes(original_sig)
+    before_files=set((prefix/'states').iterdir())
+    before_code=set((prefix/'generations').iterdir())
+    with socket.socket() as busy:
+        busy.bind(('127.0.0.1',port))
+        busy.listen(1)
+        run(*checked,reject=True)
+    assert run(*cli,'status')==before
+    assert set((prefix/'states').iterdir())==before_files
+    assert set((prefix/'generations').iterdir())==before_code
+    run(*checked)
     after = run(*cli,'status')
     assert after != before
     state = Path(run(*cli,'state-dir'))
@@ -171,11 +193,83 @@ def exercise(root, baseline, binary, host, assets):
     print('PASS 2.7 inventory, plan, retained gateway, failed/stale switch, activation replay, real Core/UI, remove, restore, revision 2 and offline rollback')
 
 
+def extended(root, baseline):
+    old = root / 'extended'
+    prefix = root / 'prefix-extra'
+    prefix.mkdir(mode=0o700)
+    with tarfile.open(baseline / 'rollback.tar') as tf:
+        for name in sorted(bundle.NET1_FILES | {'core'}):
+            src = {'core': 'core/steerd', bundle.NET1_LIBRARY: 'shared/libs2p-net.so.1'}.get(
+                name, name.replace('legacy/', 'shared/'))
+            path = old / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(tf.extractfile(src).read())
+    raw = b"""version: 2
+lan:
+  devices:
+    - br-lan
+outputs:
+  stop:
+    kind: block
+rules:
+  - name: deny
+    to: all
+    out: stop
+"""
+    data = {'FORMAT': b'steer-legacy-v2.7.0\n', 'spec.yaml': raw, 'subs/default.txt': b'opaque',
+            'lists/custom/demo.lst': b'example.test\n', 'plugins/state.json': b'{}', 'awg/wg0.conf': b'private'}
+    for name, value in data.items():
+        dest = old / 'state' / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(value)
+    original, out = root / 'extended.json', root / 'extended-stage'
+    index(old, original)
+    cli = (CLI, '--prefix', prefix)
+    before = run(*cli, 'install', old, '--manifest', original)
+    source = Path(run(*cli, 'state-dir'))
+    pair = (PAIR, '--prefix', prefix, '--generation', before, '--manifest', original, '--port', str(free_port()))
+    for invalid in (raw + b'version: 2\n', raw.replace(b'block', b'&ref block'), raw.replace(b'all', b'unknown')):
+        (source / 'spec.yaml').write_bytes(invalid)
+        run(*pair, 'plan', reject=True)
+    (source / 'spec.yaml').write_bytes(raw)
+    (source / 'spec.json').write_bytes(raw)
+    run(*pair, 'plan', reject=True)
+    (source / 'spec.json').unlink()
+    plan = json.loads(run(*pair, 'plan'))
+    assert set(plan['runtime']) == bundle.NET1_FILES and set(plan['retained']) == data.keys() - {'FORMAT','spec.yaml'}
+    args = ('--package-manifest', root/'package.json', '--out', out, '--expected', plan['expected'])
+    run(*pair, 'prepare', '--package', root/'package-offline', *args)
+    checked = (*pair, 'activate-checked', *args, '--public-key', root/'public', '--signature', root/'signature')
+    kept = source / 'subs/default.txt'
+    kept.write_bytes(b'changed')
+    run(*checked, reject=True)
+    assert run(*cli, 'status') == before
+    kept.write_bytes(data['subs/default.txt'])
+    run(*checked)
+    after = run(*cli, 'status')
+    assert after != before and run(*pair, 'resume-activate', *args) == after
+    backup = Path(run(*cli, 'state-dir')) / 'legacy'
+    for name, value in data.items():
+        if name != 'FORMAT':
+            assert (backup/name).read_bytes() == value
+    for name in bundle.NET1_FILES:
+        assert digest(prefix/after/name) == digest(old/name)
+    rollback = (*pair, 'rollback', '--candidate', after, '--candidate-manifest', out/'manifest.json')
+    (backup/'awg/wg0.conf').write_bytes(b'changed')
+    run(*rollback, reject=True)
+    (backup/'awg/wg0.conf').write_bytes(data['awg/wg0.conf'])
+    run(*rollback)
+    assert run(*cli, 'status') == before
+    assert all((source/name).read_bytes() == value for name, value in data.items())
+    print('PASS YAML, complete net1, retained state, signed block policy, stale inputs, resume, rollback')
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as work:
         try:
             exercise(Path(work), *(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
+            extended(Path(work), Path(sys.argv[1]).resolve(strict=True))
         finally:
             for base, _, _ in os.walk(work):
                 os.chmod(base, 0o700)

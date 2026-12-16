@@ -276,7 +276,7 @@ def restore(prefix, generation, manifest_path):
     switch(prefix, generation)
 
 
-def install(prefix, bundle, manifest_path, net1_stage=None):
+def install(prefix, bundle, manifest_path, net1_stage=None, *, before_switch=None):
     expected = manifest(manifest_path)
     if bundle.is_symlink() or not bundle.is_dir():
         fail('bundle must be a directory, not a symlink')
@@ -343,6 +343,8 @@ def install(prefix, bundle, manifest_path, net1_stage=None):
             os.chmod(root, 0o500)
             syncdir(root)
         syncdir(gens)
+        if before_switch is not None:
+            before_switch(stage, prefix / 'states' / stage.name)
         switch(prefix, 'generations/' + stage.name)
     except BaseException:
         # Never remove a generation after it has become active.
