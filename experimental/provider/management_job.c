@@ -127,6 +127,8 @@ static int subscription(FILE *f){
     int rc=422;
     if(ok&&n==st.st_size&&!memchr(data,0,(size_t)n)){
         data[n]=0;
+        fprintf(f,"\"info\":{\"name\":\"main\",\"present\":true,\"bytes\":%zu,\"mtime\":%lld},",
+                (size_t)n,(long long)st.st_mtime);
         rc=subscription_input(f,data);
     }
     steer_wipe(data,sizeof data);
