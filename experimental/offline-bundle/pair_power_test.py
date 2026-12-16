@@ -19,7 +19,7 @@ HERE = Path(__file__).parent.resolve()
 def modules(root, kernel):
     release = kernel.resolve().name.removeprefix('vmlinuz-')
     paths = {}
-    for driver in ('veth','nft_ct','nft_chain_nat','nft_nat','nft_masq','nft_redir',
+    for driver in ('veth','nf_conntrack_netlink','nft_ct','nft_chain_nat','nft_nat','nft_masq','nft_redir','nft_numgen',
                    'nft_reject_inet','nft_fib_inet','nft_limit','nft_socket','nft_tproxy'):
         lines = subprocess.check_output(['modprobe','--show-depends','-S',release,driver],text=True)
         for line in lines.splitlines():
@@ -72,7 +72,7 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
             subprocess.run(['openssl',*args],cwd=root,check=True)
         for name in ('public','signature'):
             files[name] = root/name
-        for name in ('pair_guest','pair_v27','bundle','lan_profile','pair_gateway','pair_checked','pair_service'):
+        for name in ('pair_guest','pair_policy_guest','pair_v27','bundle','lan_profile','pair_gateway','pair_checked','pair_service'):
             files[name+'.py'] = HERE/(name+'.py')
         initrd = linux_test_guest.initramfs(root,init,('prototype_test','vless_loopback_test',
             'socks_loopback_test'),tools,files)
@@ -81,11 +81,11 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
             out.truncate(128*1024*1024)
         subprocess.run(['mkfs.ext4','-q','-F',disk],check=True)
         boots = set()
-        phases = ('install','upgrade-state','upgrade-ready','upgrade-link','upgrade',
+        phases = ('policy','install','upgrade-state','upgrade-ready','upgrade-link','upgrade',
                   'remove-link','remove','restore-link','restore','rollback-link','rollback','finish')
         for phase in phases:
             boot = linux_test_guest.boot(kernel,initrd,'PAIR-CUT '+phase,
-                                         options='phase='+phase,disk=True)
+                                         options='phase='+phase,disk=True,timeout=360 if phase=='policy' else 90)
             assert boot not in boots
             boots.add(boot)
         print(f'PASS {len(boots)} cold boots, six mid-operation cuts on private ext4, real v2.7 forwarding policy before/after and offline rollback')

@@ -511,6 +511,13 @@ proxy-inbound-test: $(BUILD)/proxy-loopback
 # E2. Linux worker, local subscription file and offline package inventory.
 MANAGED_SRC = $(HOST_SRC) prototype_main.c management_job.c management_network.c dns_wire.c \
     $(D1_LEGACY)/sub.c $(D1_LEGACY)/sublink.c $(D1_LEGACY)/vless_proto.c ../../src/proto/transport/trpath.c
+# E4 links the Linux backend with the same loop, YAML and error implementation.
+PAIR_SRC = $(filter-out prototype_main.c ../../src/daemon/loop.c ../../src/lib/% ../../src/third_party/%,$(MANAGED_SRC))
+$(BUILD)/pair-managed.o: $(PAIR_SRC) $(wildcard *.h ../spec/*.h) | $(BUILD)
+	$(CC) -I../../src/proto/tls $(CPPFLAGS) -I$(D1_LEGACY) -I../../src/proto/transport $(CFLAGS) \
+	    -DSTEER_MANAGEMENT -DSTEER_SPEC_LEGACY -ffunction-sections -fdata-sections \
+	    -r -nostdlib $(PAIR_SRC) -o $@
+
 $(BUILD)/steer-prototype-managed: $(MANAGED_SRC) $(wildcard *.h) | $(BUILD)
 	$(CC) -I../../src/proto/tls $(CPPFLAGS) -I$(D1_LEGACY) -I../../src/proto/transport $(CFLAGS) \
 	    -DSTEER_MANAGEMENT -ffunction-sections -fdata-sections $(MANAGED_SRC) \

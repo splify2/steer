@@ -1756,22 +1756,32 @@ managed-recovery-test: managed-jobs-test
 	$(MAKE) -C "$(MANAGED_UI)" recovery-test CORE="$(CURDIR)"
 	$(MAKE) -C "$(MANAGED_UI)" observe-test lists-test splify2-test CORE="$(CURDIR)"
 
-.PHONY: linux-pair-test
-linux-pair-test:
-	@test -f "$(BASELINE)/rollback.tar" || { echo 'Укажите BASELINE из release-baseline-test' >&2; exit 1; }
-	$(MAKE) -C experimental/provider build/steer-prototype-managed SDK="$(abspath $(PROVIDER_SDK))" \
+.PHONY: linux-pair-core linux-pair-test
+PAIR_LINUX_SRC = experimental/offline-bundle/pair_core.c experimental/spec/legacy.c \
+    $(filter-out src/daemon/main.c,$(CORE_SRC))
+linux-pair-core:
+	$(MAKE) -C experimental/provider build/pair-managed.o SDK="$(abspath $(PROVIDER_SDK))" \
 	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
+	$(MAKE) $(BUILD)/steer-pair-core
+
+$(BUILD)/steer-pair-core: experimental/provider/build/pair-managed.o $(PAIR_LINUX_SRC) $(CORE_HDR) VERSION
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(DEFS) -DSTEER_PAIR_LINUX -ffunction-sections -fdata-sections \
+	    $(PAIR_LINUX_SRC) $< -Wl,--gc-sections -pthread -o $@
+
+linux-pair-test: linux-pair-core
+	@test -f "$(BASELINE)/rollback.tar" || { echo 'Укажите BASELINE из release-baseline-test' >&2; exit 1; }
 	$(MAKE) -C "$(MANAGED_UI)" managed CORE="$(CURDIR)"
 	python3 -B -m unittest discover -s experimental/offline-bundle -p test_bundle.py
 	PYTHONPATH="$(CURDIR)/experimental/provider:$(abspath $(MANAGED_UI))/tests" \
 	    python3 -B experimental/offline-bundle/pair_test.py "$(BASELINE)" \
-	    experimental/provider/build/steer-prototype-managed "$(MANAGED_UI)/build/steer-ui-managed" "$(MANAGED_UI)/assets"
+	    $(BUILD)/steer-pair-core "$(MANAGED_UI)/build/steer-ui-managed" "$(MANAGED_UI)/assets"
 
 .PHONY: linux-pair-power-test
 POWER_TEST_KERNEL ?= /boot/vmlinuz
 linux-pair-power-test: linux-pair-test
 	PYTHONPATH="$(CURDIR)/experimental/provider:$(CURDIR)/tests" python3 -B experimental/offline-bundle/pair_power_test.py \
-	    "$(POWER_TEST_KERNEL)" "$(BASELINE)" experimental/provider/build/steer-prototype-managed \
+	    "$(POWER_TEST_KERNEL)" "$(BASELINE)" $(BUILD)/steer-pair-core \
 	    "$(MANAGED_UI)/build/steer-ui-managed" "$(MANAGED_UI)/assets"
 
 .PHONY: openwrt-retention-test

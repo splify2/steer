@@ -1,9 +1,10 @@
 """Plan a stopped v2.7.x gateway and an opt-in local v3 management profile.
 
-Keep the gateway, LAN capture and source document together. Only mirror complete
-direct/block policies to the separate explicit SOCKS entry. Checked activation runs a temporary loopback smoke test.
+The optional migration profile moves LAN execution into the signed Linux Core.
+Only mirror complete direct/block policies to the separate SOCKS entry.
 """
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -19,6 +20,13 @@ from lan_profile import decode, encode, require, sha, engine_env
 
 FORMATS = {('steer-legacy-v' + version + '\n').encode(): version for version in bundle.NET1_BY_RELEASE}
 PAIR = b'steer-linux-paired-v27-v3\n'
+
+
+def policy_options(group):
+    group.add_argument('--retain-policy', dest='profile', action='store_const', const='retain',
+                       default='mirror', help='leave LAN under external management')
+    group.add_argument('--migrate-policy', dest='profile', action='store_const', const='migrate',
+                       help='transfer LAN to the signed Linux Core in a dedicated namespace')
 
 
 def project(policy, port):
@@ -134,7 +142,7 @@ def snapshot(prefix, current, manifest_path):
         runtime[path] = expected[path]
     if runtime:
         inventory['runtime'] = runtime
-    # Ancillary data remains opaque. Never pass it to the converter or to v3.
+    # Only a reviewed subset of this backup may enter the LAN workspace.
     extra = {}
     remaining = 32 * 1024 * 1024
     for p in state.rglob('*'):
@@ -156,9 +164,9 @@ def snapshot(prefix, current, manifest_path):
     return generation / 'core', raw, inventory, files
 
 
-def plan(prefix, current, manifest_path, port, retain=False):
+def plan(prefix, current, manifest_path, port, profile='mirror'):
     require(bundle.active(prefix) == current, 'stale gateway generation')
-    return derive(prefix, current, manifest_path, port, retain)
+    return derive(prefix, current, manifest_path, port, profile)
 
 
 def canonical(gateway, state, name, release):
@@ -205,7 +213,89 @@ def retained_policy(effective, state, inventory):
             'upstreams': len(doc.get('dns', {}).get('upstreams', {}))}
 
 
+def portable_policy(effective, state, inventory):
+    """Relocate only declared list inputs. Keep mapping order for tag expansion."""
+    doc = copy.deepcopy(effective)
+    require(doc.get('lan', {}).get('devices') == ['br-lan'] and doc.get('rules'),
+            'migration requires explicit br-lan and rules')
+    for output in doc['outputs'].values():
+        require(output['kind'] in ('direct', 'block', 'interface', 'group')
+                and 'over' not in output and output.get('on_fail') != 'zapret',
+                'output needs an external provider')
+    # This build links the base Linux resolver, without a TLS/QUIC transport.
+    def supported_dns(item):
+        if isinstance(item, dict):
+            require('url' not in item or item['url'].startswith(('udp://', 'tcp://')),
+                    'unsupported DNS transport')
+            for value in item.values():
+                supported_dns(value)
+        elif isinstance(item, list):
+            for value in item:
+                supported_dns(value)
+    supported_dns(doc.get('dns'))
+    for rule in doc['rules']:
+        supported_dns(rule.get('dns'))
+    paths = set()
+    for item in doc.get('lists', {}).values():
+        for field in ('prefixes_file', 'domains_file', 'srs'):
+            if field not in item:
+                continue
+            require(isinstance(item[field], list), 'unexpected list format')
+            relative = []
+            for value in item[field]:
+                path = Path(value)
+                require(path.is_relative_to(state/'lists') and '..' not in path.parts,
+                        'list outside the private lists directory')
+                name = path.relative_to(state).as_posix()
+                relative.append(name)
+                paths.add(name)
+            item[field] = relative
+    require(sorted(paths) == inventory['dependencies'], 'unsupported LAN dependency')
+    return (json.dumps(doc, separators=(',', ':')) + '\n').encode()
+
+
+def core_plan(core, root, name):
+    with tempfile.TemporaryDirectory() as empty:
+        env = engine_env(empty)
+        env['PATH'] = ''
+        result = subprocess.run([core, '--lan-plan', root/name], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        require(result.returncode == 0, 'signed Core rejected LAN plan')
+        return decode(result.stdout)
+
+
+def stage_lan(core, state, inventory, root):
+    # Run only on a fresh copy. A daemon write must not change rollback data.
+    root.mkdir(mode=0o700)
+    data = bundle.read_file(state, 'lan.json')
+    require(sha(data) == inventory['lan'], 'LAN plan changed')
+    (root/'spec.json').write_bytes(data)
+    files = list(inventory['dependencies'])
+    if 'select' in inventory.get('retained', {}):
+        files.append('select')
+    for name in files:
+        data, _ = private_copy(state/'legacy', name, 8 * 1024 * 1024)
+        require(sha(data) == inventory['retained'][name][0], 'LAN input changed')
+        dest = root/name
+        dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dest.write_bytes(data)
+    doc = core_plan(core, root, 'spec.json')
+    require(sha(portable_policy(doc, root, inventory)) == inventory['lan'],
+            'signed Core changed LAN semantics or ordering')
+    with tempfile.TemporaryDirectory() as runtime:
+        env = engine_env(runtime)
+        env['PATH'] = ''
+        result = subprocess.run([core, '--lan-check', root/'spec.json', runtime], cwd=root,
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=15)
+        require(result.returncode == 0, 'Linux Core failed LAN dry run')
+
+
 def check_retained(code, state, inventory):
+    if inventory.get('profile') == 'migrate':
+        with tempfile.TemporaryDirectory() as td:
+            stage_lan(code/'core', state, inventory, Path(td)/'policy')
+        return
     if inventory.get('profile') != 'retain':
         return
     root = state / 'legacy'
@@ -215,21 +305,22 @@ def check_retained(code, state, inventory):
             'candidate changed the legacy policy or file bindings')
 
 
-def derive(prefix, current, manifest_path, port, retain=False):
+def derive(prefix, current, manifest_path, port, profile='mirror', *, core=None):
+    require(profile in ('mirror', 'retain', 'migrate'), 'unknown migration profile')
     gateway, raw, inventory, files = snapshot(prefix, current, manifest_path)
     name = inventory.get('source', 'spec.json')
     source = parse_spec(raw, name)
-    if not retain:
+    if profile == 'mirror':
         project(source, port)
     state = bundle.state_path(prefix, current)
-    effective = canonical(gateway, state, name, inventory.get('release','2.7.0'))
+    effective = (core_plan(core, state, name) if core else
+                 canonical(gateway, state, name, inventory.get('release','2.7.0')))
     require(bundle.read_file(state, name) == raw, 'gateway changed during conversion')
-    if retain:
+    if profile in ('retain', 'migrate'):
         inventory.update(retained_policy(effective, state, inventory))
-        inventory.update(profile='retain', syntax='v2' if 'version' in source else 'v1',
+        inventory.update(profile=profile, syntax='v2' if 'version' in source else 'v1',
                          local_policy='block', path_base='state')
-        # LAN is executed by its pinned gateway. Never reinterpret LAN clients,
-        # DNS or groups as a permissive SOCKS policy.
+        # LAN clients have no authenticated identity at the SOCKS entry.
         policy = dict(version=2, lan={'devices':['br-lan']}, outputs={'deny':{'kind':'block'}},
                       rules=[dict(name='isolate', to='all', out='deny')])
     else:
@@ -238,13 +329,18 @@ def derive(prefix, current, manifest_path, port, retain=False):
     local = encode(project(policy, port))
     inventory.update({'local': sha(local), 'listen': '127.0.0.1', 'port': port,
                       'rules': len(effective.get('rules', [])), 'capture': 'retain-v2.7'})
-    files.update({'legacy-gateway-v2': gateway.read_bytes(), 'state/FORMAT': PAIR,
+    if profile == 'migrate':
+        files['state/lan.json'] = portable_policy(effective, state, inventory)
+        inventory.update(capture='linux-core', lan=sha(files['state/lan.json']))
+    else:
+        files['legacy-gateway-v2'] = gateway.read_bytes()
+    files.update({'state/FORMAT': PAIR,
                   'state/local.json': local, 'state/inventory.json': encode(inventory)})
     return inventory, files
 
 
-def prepare(prefix, generation, manifest_path, port, package, signed, out, expected, retain=False):
-    inventory, files = plan(prefix, generation, manifest_path, port, retain)
+def prepare(prefix, generation, manifest_path, port, package, signed, out, expected, profile='mirror'):
+    inventory, files = plan(prefix, generation, manifest_path, port, profile)
     require(sha(encode(inventory)) == expected, 'gateway changed after planning')
     require(all(p in ('core', 'ui') or p.startswith('assets/') for p in signed)
             and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'requires Core and UI only')
@@ -273,7 +369,7 @@ def prepare(prefix, generation, manifest_path, port, package, signed, out, expec
             os.fsync(f.fileno())
         for base, _, _ in os.walk(stage, topdown=False):
             bundle.syncdir(base)
-        require(plan(prefix, generation, manifest_path, port, retain)[0] == inventory, 'gateway changed during conversion')
+        require(plan(prefix, generation, manifest_path, port, profile)[0] == inventory, 'gateway changed during conversion')
         stage.rename(out)
         bundle.syncdir(out.parent)
 
@@ -289,18 +385,20 @@ def candidate_manifest(inventory, files, signed, prepared, expected):
     return manifest
 
 
-def activate(prefix, generation, manifest_path, port, signed, prepared, expected, retain=False):
-    inventory, files = plan(prefix, generation, manifest_path, port, retain)
+def activate(prefix, generation, manifest_path, port, signed, prepared, expected, profile='mirror'):
+    require(profile != 'migrate', 'LAN migration requires activate-checked')
+    inventory, files = plan(prefix, generation, manifest_path, port, profile)
     manifest = candidate_manifest(inventory, files, signed, prepared, expected)
     bundle.install(prefix, prepared / 'files', manifest,
                    before_switch=lambda code,state: check_retained(code,state,inventory))
 
 
-def resume_activate(prefix, generation, manifest_path, port, signed, prepared, expected, retain=False):
+def resume_activate(prefix, generation, manifest_path, port, signed, prepared, expected, profile='mirror'):
+    require(profile != 'migrate', 'LAN migration requires activate-checked')
     # Explicit retry while stopped. Never treat a changed runtime state as a seed.
     current = bundle.active(prefix)
     require(current is not None, 'no selection to resume')
-    inventory, files = derive(prefix, generation, manifest_path, port, retain)
+    inventory, files = derive(prefix, generation, manifest_path, port, profile)
     manifest = candidate_manifest(inventory, files, signed, prepared, expected)
     if current == generation:
         bundle.install(prefix, prepared / 'files', manifest,
@@ -354,7 +452,7 @@ def main():
     parser.add_argument('--generation', required=True)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--retain-policy', action='store_true')
+    policy_options(parser.add_mutually_exclusive_group())
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('plan')
     stage = commands.add_parser('prepare')
@@ -377,7 +475,7 @@ def main():
     with bundle.locked(args.prefix):
         common = (args.prefix, args.generation, args.manifest, args.port)
         if args.operation == 'plan':
-            inventory, _ = plan(*common, retain=args.retain_policy)
+            inventory, _ = plan(*common, args.profile)
             print(json.dumps(dict(inventory, expected=sha(encode(inventory)))))
         elif args.operation == 'activate-checked':
             import pair_checked
@@ -386,11 +484,11 @@ def main():
             rollback(*common[:3], args.candidate, args.candidate_manifest)
         elif args.operation in ('activate', 'resume-activate'):
             operation = activate if args.operation == 'activate' else resume_activate
-            selected = operation(*common, bundle.manifest(args.package_manifest), args.out, args.expected, args.retain_policy)
+            selected = operation(*common, bundle.manifest(args.package_manifest), args.out, args.expected, args.profile)
             if selected:
                 print(selected)
         else:
-            prepare(*common, args.package, bundle.manifest(args.package_manifest), args.out, args.expected, args.retain_policy)
+            prepare(*common, args.package, bundle.manifest(args.package_manifest), args.out, args.expected, args.profile)
 
 
 if __name__ == '__main__':

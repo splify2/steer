@@ -68,7 +68,7 @@ def initramfs(root, script, modules, binaries, static=None):
     return archive
 
 
-def boot(kernel, archive, marker, *, options="", disk=False):
+def boot(kernel, archive, marker, *, options="", disk=False, timeout=90):
     command = ['qemu-system-x86_64', '-machine', 'pc,accel=tcg', '-cpu', 'max', '-m', '512',
                '-nodefaults', '-display', 'none', '-monitor', 'none', '-serial', 'stdio',
                '-no-reboot', '-nic', 'none', '-kernel', str(kernel.resolve()), '-initrd', archive.name,
@@ -81,7 +81,7 @@ def boot(kernel, archive, marker, *, options="", disk=False):
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + 90
+                deadline = time.monotonic() + timeout
                 pending = b''
                 while time.monotonic() < deadline and selector.select(max(0, deadline - time.monotonic())):
                     chunk = os.read(proc.stdout.fileno(), 4096)

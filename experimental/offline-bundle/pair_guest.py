@@ -61,9 +61,9 @@ def run(*args):
     subprocess.run(args, check=True, timeout=12)
 
 
-def lan(binary, spec):
+def router(isolate):
     # All interfaces and processes belong to the throw-away guest.
-    if binary.name == 'legacy-gateway-v2':
+    if isolate:
         assert Path('/.pair-vm').exists() and ROOT.is_mount()
         # Model NetworkNamespacePath and the private iproute2 mount in the unit.
         assert ctypes.CDLL(None).unshare(0x40000000 | 0x00020000) == 0
@@ -79,6 +79,10 @@ def lan(binary, spec):
         run('ip','-n',name,'link','set','eth0','up')
         run('ip','-n',name,'route','add','default','via',segment+'.1')
     Path('/proc/sys/net/ipv4/ip_forward').write_text('1')
+
+
+def lan(binary, spec):
+    router(binary.name == 'legacy-gateway-v2')
     listener = """import socket
 s=socket.socket()
 s.bind(('198.51.100.2',17888))
@@ -265,7 +269,10 @@ def transition(phase):
 def main(phase):
     assert Path('/.pair-vm').exists() and ROOT.is_mount() and Path('/dev/vda').is_block_device()
     os.umask(0o077)
-    if phase == 'install':
+    if phase == 'policy':
+        import pair_policy_guest
+        pair_policy_guest.exercise()
+    elif phase == 'install':
         setup()
         verify(False)
     else:

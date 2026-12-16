@@ -14,9 +14,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 
 import bundle
 import managed_test as ui
+import pair_service
 from prototype_test import core, free_port, roundtrip, server, socks_flow
 from socks_loopback_test import connect, greeting, request, response
 
@@ -404,6 +406,63 @@ def retained(root, baseline):
             if path.is_file():
                 assert path.read_bytes()==(source/path.relative_to(state)).read_bytes()
         print('PASS retained', release, syntax, 'canonical policy, paths, private UI state, signed smoke and rollback')
+        migrate = (*pair[:-1], '--migrate-policy')
+        if syntax == 'v2':
+            # Keep unsupported providers and encrypted resolvers external.
+            run(*migrate, 'plan', reject=True)
+            compatible = copy.deepcopy(spec)
+            del compatible['outputs']['hop']
+            (source/'spec.json').write_text(json.dumps(compatible))
+            run(*migrate, 'plan', reject=True)
+            compatible['dns'] = {'mode':'realip'}
+            (source/'spec.json').write_text(json.dumps(compatible))
+        plan = json.loads(run(*migrate, 'plan'))
+        assert plan['capture'] == 'linux-core' and plan['dependencies'] == [item]
+        stage = work/'migration'
+        params = ('--package-manifest',root/'package.json','--out',stage,'--expected',plan['expected'])
+        run(*migrate, 'prepare', '--package',root/'package-offline', *params)
+        assert not (stage/'files/legacy-gateway-v2').exists()
+        assert digest(stage/'files/state/lan.json') == plan['lan']
+        assert str(prefix).encode() not in (stage/'files/state/lan.json').read_bytes()
+        for action in ('activate', 'resume-activate'):
+            run(*migrate, action, *params, reject=True)
+        checked = (*migrate, 'activate-checked', *params, '--public-key',root/'public','--signature',root/'signature')
+        (source/item).write_bytes(b'changed')
+        run(*checked, reject=True)
+        assert run(*cli, 'status') == before
+        (source/item).write_bytes(data)
+        run(*checked)
+        current = run(*cli,'status')
+        assert current != before and not (prefix/current/'legacy-gateway-v2').exists()
+        assert digest(prefix/current/'core') == digest(root/'package-offline/core')
+        # Exercise the supervisor's startup verification, including the v1
+        # working directory. Opening the real router is reserved for QEMU.
+        check = work/'verify'
+        check.mkdir()
+        args = SimpleNamespace(prefix=prefix, generation=before, manifest=original, port=plan['port'],
+                               profile='migrate', candidate=current, expected=plan['expected'],
+                               package_manifest=root/'package.json', public_key=root/'public',
+                               signature=root/'signature', prepared=stage)
+        code, installed, inventory = pair_service.check(args, check)
+        assert code == prefix/current and inventory['lan'] == plan['lan']
+        lan = installed/'lan.json'
+        intact = lan.read_bytes()
+        lan.write_bytes(intact+b' ')
+        try:
+            pair_service.check(args, check)
+        except ValueError as exc:
+            assert str(exc) == 'changed migration seed'
+        else:
+            raise AssertionError('changed LAN snapshot accepted on restart')
+        lan.write_bytes(intact)
+        backup = installed/'legacy'/item
+        backup.write_bytes(b'changed')
+        revert = (*migrate,'rollback','--candidate',current,'--candidate-manifest',stage/'manifest.json')
+        run(*revert, reject=True)
+        backup.write_bytes(data)
+        run(*revert)
+        assert run(*cli,'status') == before and (source/item).read_bytes() == data
+        print('PASS', release, syntax, 'signed Linux Core policy, closed SOCKS, immutable inputs, offline rollback')
 
 
 if __name__ == '__main__':

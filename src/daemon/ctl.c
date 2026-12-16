@@ -1564,6 +1564,13 @@ static void mem_version(struct conn *c, struct cbuf *r) {
     cb_jstr(r, realpath(sp, rp) ? rp : sp);
     cb_str(r, ",\"state_dir\":");
     cb_jstr(r, realpath(steer_state_dir(), rp) ? rp : steer_state_dir());
+#ifdef STEER_PAIR_LINUX
+    /* Таблица nft может появиться раньше конца apply и запуска резолвера. */
+    const struct ctl_srv *s = c->srv;
+    resp_bool(r, "lan_ready", s->on && s->d.have && !s->d.err[0] && s->rec.valid &&
+              s->applied_source[0] && !strcmp(s->applied_source, s->d.fp) &&
+              s->watch && s->d.sup && supd_dnsd_state(s->d.sup) == DNSD_RUNNING);
+#endif
 }
 
 /* status из памяти: спека и группы — демона, а то, что меняется без спеки (устройство,

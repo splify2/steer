@@ -24,21 +24,28 @@ def check(args, root):
     selected = bundle.active(args.prefix)
     require(selected == args.candidate, 'unexpected active generation')
     signed = pair_checked.verify_release(root, args.package_manifest, args.public_key, args.signature)
-    inventory, files = pair_v27.derive(args.prefix, args.generation, args.manifest, args.port, args.retain_policy)
+    code = args.prefix / selected
+    inspector = None
+    if args.profile == 'migrate':
+        # No predecessor process is needed on service startup, even for v1.
+        require(sha(bundle.read_file(code, 'core')) == signed['core'], 'unexpected LAN executable')
+        inspector = code/'core'
+    inventory, files = pair_v27.derive(args.prefix, args.generation, args.manifest, args.port,
+                                       args.profile, core=inspector)
     pair_v27.candidate_manifest(inventory, files, signed, args.prepared, args.expected)
     expected = {name: sha(data) for name, data in files.items()}
     expected.update(signed)
     manifest = root / 'pinned'
     manifest.write_bytes(encode(expected))
     bundle.verify_offline(args.prefix, selected, manifest)
-    code = args.prefix / selected
     require(bundle.read_file(code, '.previous') == args.generation.encode(), 'unexpected predecessor')
     state = bundle.state_path(args.prefix, selected)
     for name, data in files.items():
         if name.startswith('state/'):
             require(bundle.read_file(state, name[6:]) == data, 'changed migration seed')
-    pair_v27.check_retained(code, state, inventory)
-    return code, state
+    if not inspector:
+        pair_v27.check_retained(code, state, inventory)
+    return code, state, inventory
 
 
 def child_guard():
@@ -63,7 +70,7 @@ def notify(message):
 
 
 @contextmanager
-def children(code, state, root, journal, secret, port, gateway):
+def children(code, state, root, journal, secret, port, gateway, lock):
     auth = root / 'admin'
     auth.write_bytes(secret.rstrip())
     config, control = state / 'local.json', root / 'core.sock'
@@ -84,22 +91,24 @@ def children(code, state, root, journal, secret, port, gateway):
                               decode(config.read_bytes()), info['revision'])
         processes = {'core': core, 'ui': ui}
         if gateway:
-            processes['gateway'] = stack.enter_context(pair_gateway.running(code, state, root, guard))
+            processes['gateway'] = stack.enter_context(pair_gateway.running(code, state, root, guard, gateway, lock))
         require(all(p.poll() is None for p in processes.values()), 'startup interrupted')
         yield processes, info['revision'], address.strip().decode()
 
 
-def serve(args, root, stop):
-    if args.gateway:
+def serve(args, root, stop, lock):
+    manage_lan = args.gateway or args.profile == 'migrate'
+    if manage_lan:
         pair_gateway.private_router()
-    code, state = check(args, root)
+    code, state, inventory = check(args, root)
     secret, _ = pair_v27.private_copy(args.admin_file.parent, args.admin_file.name, 65)
     require(re.fullmatch(rb'[a-f0-9]{64}\n?', secret), 'expected a private admin key')
     journal = state / 'journal'
     journal.mkdir(mode=0o700, exist_ok=True)
     bundle.private_dir(journal)
     bundle.syncdir(state)
-    with children(code, state, root, journal, secret, args.http_port, args.gateway) as (procs, rev, url):
+    with children(code, state, root, journal, secret, args.http_port,
+                  inventory if manage_lan else None, lock) as (procs, rev, url):
         require(not stop.is_set(), 'startup interrupted')
         notify(b'READY=1')
         try:
@@ -120,7 +129,7 @@ def main():
         parser.add_argument('--' + flag, required=True)
     parser.add_argument('--port', type=int, required=True)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--retain-policy', action='store_true')
+    pair_v27.policy_options(modes)
     modes.add_argument('--gateway', action='store_true')
     parser.add_argument('--http-port', type=int, default=0)
     args = parser.parse_args()
@@ -128,8 +137,8 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    with bundle.locked(args.prefix), tempfile.TemporaryDirectory(prefix='steer-run-') as name:
-        serve(args, Path(name), stop)
+    with bundle.locked(args.prefix) as lock, tempfile.TemporaryDirectory(prefix='steer-run-') as name:
+        serve(args, Path(name), stop, lock)
 
 
 if __name__ == '__main__':

@@ -372,7 +372,7 @@ def locked(prefix):
         if not stat.S_ISREG(os.fstat(lock).st_mode):
             fail('invalid lock file')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield lock
     finally:
         os.close(lock)
 

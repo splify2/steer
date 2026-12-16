@@ -135,7 +135,7 @@ def activate(args):
     with tempfile.TemporaryDirectory(prefix="pair-check-") as directory:
         root=Path(directory)
         signed=verify_release(root,args.package_manifest,args.public_key,args.signature)
-        inventory,files=pair.plan(*common,retain=args.retain_policy)
+        inventory,files=pair.plan(*common,args.profile)
         path=pair.candidate_manifest(inventory,files,signed,args.out,args.expected)
         # Rebuild from the verified release and migration plan, pin both through install.
         expected={name:sha(data) for name,data in files.items()}
@@ -146,7 +146,7 @@ def activate(args):
         def verify(code,state):
             pair.check_retained(code,state,inventory)
             smoke(root,code,state)
-            require(pair.plan(*common,retain=args.retain_policy)[0]==inventory,"legacy input changed during candidate smoke")
+            require(pair.plan(*common,args.profile)[0]==inventory,"legacy input changed during candidate smoke")
             bundle.verify_offline(args.prefix,"generations/"+code.name,pinned)
             for name,data in files.items():
                 if name.startswith("state/"):
