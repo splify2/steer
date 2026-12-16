@@ -45,8 +45,17 @@ size_t wb_p256_spki(const unsigned char a[65], unsigned char b[91]) {
 }
 static int up, openings;
 static _Atomic int cancel;
-static int boot_next(void *arg, int64_t deadline, struct wb_route *rt) {
+static int boot_next(void *arg, const struct wb_reg *boot, int64_t deadline, struct wb_route *rt) {
     assert(arg && deadline > 0 && !up);
+    unsigned char key[32], peer[32];
+    assert(wb_b64_decode(boot->priv, key, sizeof key) == 32);
+    assert(wb_b64_decode(boot->peer_pub, peer, sizeof peer) == 32);
+    if (atoi(env("OWN"))) {
+        assert(!strcmp(boot->v4, "192.0.2.9"));
+        for (size_t i = 0; i < 32; i++) assert(key[i] == 7 && peer[i] == 8);
+    } else {
+        assert(!strcmp(boot->v4, "172.16.0.3") && !strcmp(boot->peer_pub, "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="));
+    }
     if (++openings > 2) return -1;
     up = 1;
     *rt = (struct wb_route){.dev = "boot0"};
@@ -148,7 +157,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
 }
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
 static int unique(const void *id, const char *path, const struct wb_reg *r) {
-    (void)path;
+    if (*env("BUSY_BOOT") && strstr(path, "/bootstrap.reg")) return 0;
     if (proved && *env("ACTIVE_DURING_PROOF")) return 0;
     return !*(const char *)id || strcmp(id, r->id) != 0;
 }
@@ -164,7 +173,10 @@ int main(int argc, char **argv) {
     if (!strcmp(env("PLAN"), "preferred")) { routes[0] = finka; routes[1] = direct; }
     struct wb_reg_plan plan = {.paths = routes, .n = sizeof routes / sizeof *routes, .verify = verify, .arg = argv[2],
                                .verify_cached = !!*env("RECHECK_CACHE")};
+    char boot_path[1024];
     if (*env("TUNNEL")) {
+        snprintf(boot_path, sizeof boot_path, "%s/bootstrap.reg", argv[1]);
+        plan.boot_path = boot_path;
         plan.owner_stop = &cancel;
         plan.boot_next = boot_next;
         plan.boot_close = boot_close;

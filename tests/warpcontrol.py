@@ -199,6 +199,13 @@ with tempfile.TemporaryDirectory() as tmp:
     conf = root / "conf" / "warpbox"
     os.environ.update(STEER_PLUGIN_CONF=str(conf), STEER_CTL_CONTEXT="1")
     caps = call("warp-caps")
+    assert caps["registration_policy"]["builtin_bootstrap"] is True
+    with tempfile.TemporaryDirectory() as etc:
+        settings = Path(etc) / "plugins/conf/warpbox/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"registration_policy":{"builtin_bootstrap":false}}')
+        disabled = call("warp-caps", context=dict(ctx, router_etc=etc), env={"STEER_PLUGINS_ETC": ""})
+        assert disabled["registration_policy"]["builtin_bootstrap"] is False
     assert caps["actions"] == [
         "repair_reset",
         "scan",
