@@ -254,3 +254,5 @@ build/xsdatabench
 /build/tls13postmatch
 /build/baseline-27/
 /build/legacy-plan-test
+
+/build/jni/

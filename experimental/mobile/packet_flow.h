@@ -33,6 +33,11 @@ void steer_packet_flow_destroy(struct steer_packet_flow *);
 uint64_t steer_packet_read_begin(struct steer_packet_flow *);
 int steer_packet_read_complete(struct steer_packet_flow *,uint64_t token,
                                const struct steer_mobile_packet *,size_t count);
+/* Parallel arrays from NEPacketTunnelFlow. A mismatched batch consumes
+ * the read token just like any other invalid framework completion. */
+struct steer_packet_bytes { const uint8_t *data; size_t length; };
+int steer_packet_read_vectors(struct steer_packet_flow *,uint64_t token,
+    const struct steer_packet_bytes *,size_t packet_count,const int *families,size_t family_count);
 /* Synchronous packet engine access. Pop copies into the caller's storage. */
 int steer_packet_pop(struct steer_packet_flow *,uint8_t *,size_t capacity,
                      size_t *length,int *family);

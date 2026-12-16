@@ -17,6 +17,39 @@
 #include <lwip/tcpip.h>
 #include <lwip/sockets.h>
 
+#ifdef STEER_MOBILE_FLOW
+#include "../experimental/mobile/packet_flow.h"
+/* The independent peer uses separate send and receive threads. Serialize
+ * the same flow object, never holding the lock during socket or lwIP IO. */
+static pthread_mutex_t flow_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct steer_packet_flow *flow;
+static unsigned from_peer,to_peer;
+static void bridge(unsigned char *packet,size_t len,int incoming) {
+    int family=packet[0]>>4==4 ? AF_INET : AF_INET6;
+    assert(!pthread_mutex_lock(&flow_lock));
+    if (incoming) {
+        uint64_t read=steer_packet_read_begin(flow);
+        struct steer_packet_bytes input={packet,len};
+        assert(read && !steer_packet_read_vectors(flow,read,&input,1,&family,1));
+        memset(packet,0,len);
+        size_t used=0;
+        int af=0;
+        assert(!steer_packet_pop(flow,packet,len,&used,&af) && used==len && af==family);
+        ++from_peer;
+    } else {
+        struct steer_mobile_packet batch[STEER_MOBILE_BATCH];
+        assert(!steer_packet_push(flow,(struct steer_mobile_packet){packet,len,family}));
+        size_t n=0;
+        uint64_t write=steer_packet_write_begin(flow,batch,&n);
+        assert(write && n==1 && batch[0].family==family && batch[0].length==len);
+        memcpy(packet,batch[0].bytes,len);
+        assert(!steer_packet_write_complete(flow,write,1));
+        ++to_peer;
+    }
+    assert(!pthread_mutex_unlock(&flow_lock));
+}
+#endif
+
 struct payload { int fd; const uint8_t *data; size_t len; };
 static int wire;
 static sem_t initialized;
@@ -26,6 +59,9 @@ static err_t transfer_packet(struct pbuf *p) {
     unsigned char packet[2048];
     assert(p->tot_len<=sizeof packet);
     assert(pbuf_copy_partial(p,packet,p->tot_len,0)==p->tot_len);
+#ifdef STEER_MOBILE_FLOW
+    bridge(packet,p->tot_len,1);
+#endif
     ssize_t n=send(wire,packet,p->tot_len,MSG_NOSIGNAL);
     return n==p->tot_len ? ERR_OK : ERR_IF;
 }
@@ -65,6 +101,9 @@ static void *receive(void *arg) {
         ssize_t n=recv(wire,packet,sizeof packet,MSG_TRUNC);
         if (n<0 && errno==EINTR) continue;
         assert(n>0 && (size_t)n<=sizeof packet);
+#ifdef STEER_MOBILE_FLOW
+        bridge(packet,(size_t)n,0);
+#endif
         struct pbuf *p=pbuf_alloc(PBUF_RAW,(u16_t)n,PBUF_RAM);
         assert(p && !pbuf_take(p,packet,(u16_t)n));
         assert(tcpip_input(p,&link_interface)==ERR_OK);
@@ -82,6 +121,10 @@ static void *upload(void *arg) {
 }
 void mobile_lwip_peer(int fd,int v6,const uint8_t *data,size_t len) {
     wire=fd;
+#ifdef STEER_MOBILE_FLOW
+    flow=steer_packet_flow_create(1500);
+    assert(flow && !steer_packet_flow_start(flow));
+#endif
     assert(!sem_init(&initialized,0,0));
     tcpip_init(setup,NULL);
     assert(!sem_wait(&initialized));
@@ -115,5 +158,11 @@ void mobile_lwip_peer(int fd,int v6,const uint8_t *data,size_t len) {
     /* lwIP tcpip_thread has process lifetime. The parent joins this disposable
      * peer process and verifies that the Steer worker released its session. */
     printf("PASS lwIP IPv%d, %zu bytes each way and clean EOF\n",v6?6:4,len);
+#ifdef STEER_MOBILE_FLOW
+    pthread_mutex_lock(&flow_lock);
+    assert(from_peer>0 && to_peer>0);
+    printf("PASS packetFlow: %u incoming, %u outgoing IPv%d packets\n",from_peer,to_peer,v6?6:4);
+    pthread_mutex_unlock(&flow_lock);
+#endif
     fflush(stdout);
 }

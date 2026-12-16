@@ -29,7 +29,15 @@ int main(void) {
         assert(steer_packet_read_complete(f,read,batch,2)==STEER_PACKET_INVALID);
         v6[5]=1;
         read=steer_packet_read_begin(f);
-        assert(!steer_packet_read_complete(f,read,batch,2));
+        struct steer_packet_bytes vectors[]={{v4,sizeof v4},{v6,sizeof v6}};
+        int families[]={AF_INET,AF_INET6};
+        assert(steer_packet_read_vectors(f,read,vectors,2,families,1)==STEER_PACKET_INVALID);
+        assert(steer_packet_read_vectors(f,read,vectors,2,families,2)==STEER_PACKET_STALE);
+        assert(steer_packet_pop(f,out,sizeof out,&len,&family)==STEER_PACKET_BUSY);
+        read=steer_packet_read_begin(f);
+        assert(steer_packet_read_vectors(f,read,NULL,1,families,1)==STEER_PACKET_INVALID);
+        read=steer_packet_read_begin(f);
+        assert(!steer_packet_read_vectors(f,read,vectors,2,families,2));
         assert(steer_packet_read_complete(f,read,batch,2)==STEER_PACKET_STALE);
         assert(!steer_packet_read_begin(f));
         v4[0]=0;

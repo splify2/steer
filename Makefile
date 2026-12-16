@@ -1779,9 +1779,21 @@ mobile-packet-flow-test:
 .PHONY: mobile-lwip-test
 LWIP_CFLAGS ?= -I/usr/include/lwip
 LWIP_LIBS ?= -llwip
-mobile-lwip-test:
+.PHONY: mobile-flow-lwip-test
+mobile-flow-lwip-test: FLOW_TEST_FLAGS=-DSTEER_MOBILE_FLOW experimental/mobile/packet_flow.c
+mobile-flow-lwip-test mobile-lwip-test:
 	mkdir -p "$(BUILD)"
 	$(CC) $(CFLAGS) $(LWIP_CFLAGS) -Werror -DSTEER_HOSTTCP_TEST -DSTEER_MOBILE_LWIP \
-	    tests/hosttcpmatch.c tests/mobile-lwip.c src/tunnel/stack.c src/tunnel/fakeip.c \
-	    src/tunnel/tun.c src/tunnel/rtx.c -pthread $(LWIP_LIBS) -o "$(BUILD)/steer-mobile-lwip-test"
-	"$(BUILD)/steer-mobile-lwip-test"
+	    tests/hosttcpmatch.c tests/mobile-lwip.c $(FLOW_TEST_FLAGS) src/tunnel/stack.c src/tunnel/fakeip.c \
+	    src/tunnel/tun.c src/tunnel/rtx.c -pthread $(LWIP_LIBS) -o "$(BUILD)/steer-$@"
+	"$(BUILD)/steer-$@"
+
+.PHONY: mobile-jni-test
+JAVA_HOME ?= $(shell dirname "$$(dirname "$$(readlink -f "$$(command -v javac)")")")
+mobile-jni-test:
+	mkdir -p "$(BUILD)/jni"
+	"$(JAVA_HOME)/bin/javac" -h "$(BUILD)/jni" -d "$(BUILD)/jni" experimental/mobile/ChannelTest.java
+	$(CC) $(CFLAGS) -std=c11 -Werror -fPIC -shared -pthread -I"$(JAVA_HOME)/include" \
+	    -I"$(JAVA_HOME)/include/linux" -I"$(BUILD)/jni" experimental/mobile/android_channel.c \
+	    experimental/mobile/android_jni.c experimental/mobile/android_jni_test.c -o "$(BUILD)/jni/libsteer-channel-test.so"
+	"$(JAVA_HOME)/bin/java" -Xcheck:jni -Djava.library.path="$(abspath $(BUILD))/jni" -cp "$(BUILD)/jni" ChannelTest

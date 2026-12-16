@@ -75,6 +75,18 @@ int steer_packet_read_complete(struct steer_packet_flow *f,uint64_t token,
     f->first=0;
     return STEER_PACKET_OK;
 }
+int steer_packet_read_vectors(struct steer_packet_flow *f,uint64_t token,
+    const struct steer_packet_bytes *data,size_t count,const int *families,size_t family_count) {
+    if (!f || !token || f->read!=token) return STEER_PACKET_STALE;
+    if (count!=family_count || count>STEER_MOBILE_BATCH || (count && (!data || !families))) {
+        f->read=0;
+        return STEER_PACKET_INVALID;
+    }
+    struct steer_mobile_packet batch[STEER_MOBILE_BATCH];
+    for (size_t i=0;i<count;++i)
+        batch[i]=(struct steer_mobile_packet){data[i].data,data[i].length,families[i]};
+    return steer_packet_read_complete(f,token,count ? batch : NULL,count);
+}
 int steer_packet_pop(struct steer_packet_flow *f,uint8_t *out,size_t cap,size_t *len,int *family) {
     if (!f || !f->running) return STEER_PACKET_STALE;
     if (!f->received) return STEER_PACKET_BUSY;
