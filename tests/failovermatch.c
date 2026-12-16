@@ -36,6 +36,7 @@
 #include "rtnl.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <linux/rtnetlink.h>
 
 /* Имитируем только однослотовую карту all; никакого сетевого сокета хоста. */
 static char all_slot[NFV_CHAIN_MAX];
@@ -58,12 +59,28 @@ int __wrap_nfv_map_write(uint8_t fam, const char *table, const char *map,
     return 0;
 }
 
-/* Единственный адрес, нужный пробе в этом стенде, — lo. libc получает
- * список адресов через rtnetlink, которого в изолированной сборке нет. */
+/* Адреса для пробы и вывода префикса донора. */
+static int donor_routes;
+int __wrap_rtnl_main6_routes(struct rtnl_route6 **v) {
+    *v = NULL;
+    if (!donor_routes) return 0;
+    *v = calloc(6, sizeof(**v));
+    if (!*v) abort();
+    for (int i = 0; i < 6; i++) {
+        (*v)[i].type = RTN_UNREACHABLE;
+        (*v)[i].dst_len = 48 + (donor_routes == 1 ? 0 : i);
+        inet_pton(AF_INET6, "2001:db8::", (*v)[i].dst);
+    }
+    return 6;
+}
 int __wrap_getifaddrs(struct ifaddrs **v) {
+    static struct sockaddr_in6 addr = { .sin6_family = AF_INET6 };
+    static struct ifaddrs lan = { .ifa_name = "lan", .ifa_addr = (struct sockaddr *)&addr };
+    inet_pton(AF_INET6, "2001:db8::1", &addr.sin6_addr);
     static struct sockaddr_in local = { .sin_family = AF_INET };
     static struct ifaddrs lo = { .ifa_name = "lo", .ifa_addr = (struct sockaddr *)&local };
     local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lo.ifa_next = donor_routes ? &lan : NULL;
     *v = &lo;
     return 0;
 }
@@ -80,9 +97,23 @@ int __wrap_rtnl_device_path(int fam, const char *dev, struct rtnl_path *p) {
     if (fam == 4 && gw4) { p->len = 4; inet_pton(AF_INET, gw4, p->via); }
     return gw_error;
 }
+static int wan_fail, wan_writes, wan_error;
 int __wrap_rtnl_default_devs(void (*cb)(const char *, void *), void *ctx) {
     if (test_default) cb(test_default, ctx);
+    if (wan_fail) cb("wan6", ctx);
     return defaults_error;
+}
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *s) {
+    if (wan_fail && !strcmp(s, "wan6")) return NULL;
+    return __real_strdup(s);
+}
+int __wrap_nfv_ifnames_write(uint8_t family, const char *table, const char *set,
+                             const char *const *names, size_t n) {
+    (void)family; (void)table; (void)set; (void)names; (void)n;
+    wan_writes++;
+    errno = wan_error;
+    return wan_error ? -1 : 0;
 }
 
 int rule_added = 0;
@@ -193,7 +224,12 @@ static int fake_ip_show(int table, char *out, size_t n) {
  * ли существующее устройство, g_icmp_after_ifup — отвечает ли оно после перезапуска. */
 static int cmd_seen(const char *needle);
 static int g_icmp_ok = 1, g_icmp_after_ifup;
+static int slow_probe;
+static int64_t probe_elapsed;
+int64_t __real_loop_now_ms(void);
+int64_t __wrap_loop_now_ms(void) { return __real_loop_now_ms() + probe_elapsed; }
 static int fake_icmp_probe(const char *dev) {
+    if (slow_probe && cmd_seen("ifup")) probe_elapsed += 6000;
     if (g_cmd_n + 2 <= (int)(sizeof(g_cmd) / sizeof(*g_cmd))) {
         snprintf(g_cmd[g_cmd_n++], sizeof(g_cmd[0]), "probe-rule from %s table 299", dev);
         snprintf(g_cmd[g_cmd_n++], sizeof(g_cmd[0]), "icmp-probe -I %s 1.1.1.1", dev);
@@ -220,7 +256,9 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "daemon.h"
 #include "failover_int.h"
 #include "fogroup.h"
+#include "folat.h"
 #include "loop.h"
+#include "wandev.h"
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
  * сторожу важны только их свойства, и стенд держит записи с теми же свойствами, что у манифестов
@@ -246,6 +284,19 @@ static const struct kind_ops kind_t_vless = {
 };
 #define OUT_XSTEER (&kind_t_xsteer)
 #define OUT_VLESS (&kind_t_vless)
+
+static int helper_allocs;
+static int test_helper(const struct spec *sp, const struct output *o, struct kind_helper *h) {
+    (void)sp; (void)o;
+    if (kind_helper_cmd(h, "obfs") || kind_helper_arg(h, "lo")) abort();
+    helper_allocs++;
+    return 0;
+}
+void __real_kind_helper_free(struct kind_helper *);
+void __wrap_kind_helper_free(struct kind_helper *h) {
+    if (h->cmd && !strcmp(h->cmd, "obfs")) helper_allocs--;
+    __real_kind_helper_free(h);
+}
 
 /* Спека — значение, а не глобалы (правило 6, docs/architecture.md, раздел 2): один экземпляр
  * на весь стенд, ровно как в других стендах модели. load_spec/registry_assign здесь мокнуты —
@@ -677,6 +728,69 @@ static void pin_pass(struct route_events *e) {
     failover_pass(&g_spec, &fo_store_files, 0, pin_event, e);
 }
 
+static struct loop *lat_loop;
+static struct loop_timer *lat_timer;
+static long lat_delay;
+static int lat_change, lat_calls;
+void __real_loop_timer_set(struct loop_timer *, long);
+void __wrap_loop_timer_set(struct loop_timer *t, long ms) {
+    if (lat_loop) { lat_timer = t; lat_delay = ms; }
+    __real_loop_timer_set(t, ms);
+}
+static const struct spec *lat_spec(void *arg) { (void)arg; return &g_spec; }
+static int lat_changed(const struct spec *sp, const struct output *o, const char *dev) {
+    (void)sp; (void)o; (void)dev;
+    if (++lat_calls == 1) {
+        if (lat_change == 1) strcpy(g_spec.out[1].grp.url, "http://localhost/new");
+        if (lat_change == 2) g_spec.out[0].mark++;
+        if (lat_change == 3) state_write("active", "wg lo2 0\nbackup lo 0\n");
+        loop_stop(lat_loop, 0);
+    }
+    return lat_calls == 1 ? 250 : 5;
+}
+static void lat_expire(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)t; (void)arg;
+    loop_stop(l, 1);
+}
+
+/* Между ответами двух членов пришёл apply, имена остались прежними. */
+static void lat_during_apply(void) {
+    static const char *const checks[] = {
+        "обычный замер записан", "замер с двумя URL отброшен",
+        "замер со старой меткой отброшен", "замер с прежним активным устройством отброшен"
+    };
+    struct group_cfg *g = &g_spec.out[1].grp;
+    g_latency_probe = lat_changed;
+    state_write("groups", "all wg wg,backup\n");
+    for (lat_change = 0; lat_change <= 3; lat_change++) {
+        state_write("latency", "all wg 1 11\nall backup 200 11\n");
+        state_write("active", "wg lo 0\nbackup lo 0\n");
+        lat_loop = loop_new();
+        struct folat_conf cf = {.l = lat_loop, .st = &fo_store_files, .spec = lat_spec};
+        struct folat *f = folat_new(&cf);
+        g->lat_interval_s = 180;
+        folat_sync(f);
+        g->lat_interval_s = 5;
+        folat_sync(f);
+        if (!lat_change) check("при сокращении интервала не ждём прежние 180 секунд", lat_delay, 5000);
+        lat_calls = 0;
+        __real_loop_timer_set(loop_timer_new(lat_loop, lat_expire, NULL), 500);
+        __real_loop_timer_set(lat_timer, 0);
+        int rc = loop_run(lat_loop);
+        struct folat_rec rec;
+        check(checks[lat_change], !rc && lat_calls && folat_rec_get(&fo_store_files, "all", "wg", &rec)
+              && rec.ms == (lat_change ? 1 : 250), 1);
+        folat_stop(f);
+        free(f);
+        loop_free(lat_loop);
+        lat_loop = NULL;
+        g->url[0] = 0;
+        g->lat_interval_s = 0;
+        g_spec.out[0].mark = 0x100000;
+    }
+    g_latency_probe = NULL;
+}
+
 static void pin_events(void) {
     out_set_wg_group();
     struct output *group = &g_spec.out[1], *backup = &g_spec.out[2];
@@ -750,6 +864,8 @@ static void pin_events(void) {
           !strcmp(ev.from, "lo") && !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") &&
           !strcmp(ev.why, "down") && !ev.by[0] && !strcmp(all_slot, "mark_302") &&
           !cmd_seen("ctnl evict 2097152/") && !cmd_seen("ctnl evict 3145728/"), 1);
+    g_spec.out[0].unavail = NULL;
+    lat_during_apply();
     state_rm("groups"); state_rm("select"); state_rm("latency"); state_rm("active");
     steer_set_keep_dir_of(NULL);
 }
@@ -764,7 +880,7 @@ static int geo_fixture_state(struct fo_hsrc *src, const char *name, struct fo_hs
 }
 static void geo_fixture_done(void *l, int res) { loop_stop(l, res); }
 static void strict_gate_pass(enum fo_hs health) {
-    static const struct fo_hsrc_ops ops = {.state = geo_fixture_state};
+    static const struct fo_hsrc_ops ops = {.state = geo_fixture_state, .respawn = "поднимет демон"};
     struct fo_hsrc src = {.ops = &ops};
     struct loop *l = loop_new();
     geo_fixture_health = health;
@@ -965,6 +1081,35 @@ int main(int argc, char **argv) {
     g_revive_step = fake_step;
     g_upstream_probe = fake_upstream;
     g_dev_rx = fake_rx;
+
+    test_default = "wan4";
+    wan_fail = 1;
+    wandev_sync(1);
+    check("не заменять wan_dev частичным списком при нехватке памяти", wan_writes, 0);
+    wan_fail = 0;
+    for (int i = 0; i < 3; i++) {
+        wandev_sync(1);
+        defaults_error = i == 0 ? -1 : 0;
+        wan_error = i == 1 ? ENOENT : i == 2 ? EIO : 0;
+        wandev_sync(1);
+        defaults_error = wan_error = wan_writes = 0;
+        wandev_sync(0);
+        wandev_sync(0);
+        check("после неудачной сверки apply повторить запись wan_dev ровно раз", wan_writes, 1);
+    }
+    test_default = NULL;
+
+    {
+        char lan[][64] = { "lan" };
+        struct spec sp = { .lan_dev = lan, .lan_dev_n = 1 };
+        struct output d = {0};
+        struct v6pfx p;
+        donor_routes = 1;
+        check("повторы одного префикса донора", v6donor_derive(&sp, &d, &p), 1);
+        donor_routes = 6;
+        check("шесть разных префиксов донора", v6donor_derive(&sp, &d, &p), -1);
+        donor_routes = 0;
+    }
 
     if (argc > 1 && !strcmp(argv[1], "blackhole4")) {
         blackhole_events();
@@ -2113,6 +2258,31 @@ int main(int argc, char **argv) {
         check("серия: не ожил — выход записан в отказе", !strcmp(dev, "-"), 1);
         state_read("doubt-wg", rec, sizeof(rec));
         check("серия: приговор стирает запись сомнения", rec[0] == '\0', 1);
+        /* Проба по двум молчащим адресам занимает шесть секунд. */
+        out_set_wg("lo");
+        WG_RESET("wg -\n");
+        slow_probe = 1;
+        tick(RULES_WITH, "blackhole default\n");
+        check("оживление: время проб входит в десять секунд", g_slept, 2);
+        slow_probe = 0;
+        probe_elapsed = 0;
+
+        out_set_wg("lo");
+        g_spec.out[0].kind = OUT_XSTEER;
+        WG_RESET("wg -\n");
+        strict_gate_pass(FO_HS_STOPPED);
+        check("оживление: завершившегося помощника поднимет супервизор", g_slept, 0);
+        state_read("restart-lo", rec, sizeof(rec));
+        check("оживление: не ставим отметку перезапуска за супервизор", rec[0], 0);
+
+        struct kind_ops iface = *OUT_INTERFACE;
+        iface.helper = test_helper;
+        out_set_wg("lo");
+        g_spec.out[0].kind = &iface;
+        WG_RESET("wg -\n");
+        tick(RULES_WITH, "blackhole default\n");
+        check("оживление: обфускатор перезапущен", cmd_seen("ubus call service"), 1);
+        check("оживление: параметры обфускатора освобождены", helper_allocs, 0);
         /* То же, но после перезапуска туннель отвечает: выход остаётся на устройстве, запрета
          * нет, а маршрут в таблице цел — соединения не снимаются. */
         out_set_wg("lo");

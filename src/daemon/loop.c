@@ -87,9 +87,9 @@ struct loop *loop_new(void) {
     l->sigs[0].signo = SIGHUP;
     l->sigs[1].signo = SIGTERM;
     l->sigs[2].signo = SIGINT;
-    sigset_t s;
+    sigset_t s, old;
     loop_sigset(&s);
-    if (sigprocmask(SIG_BLOCK, &s, NULL) != 0) goto fail;
+    if (sigprocmask(SIG_BLOCK, &s, &old) != 0) { free(l); return NULL; }
     l->ep = epoll_create1(EPOLL_CLOEXEC);
     l->sfd = signalfd(-1, &s, SFD_CLOEXEC | SFD_NONBLOCK);
     l->tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
@@ -103,7 +103,12 @@ struct loop *loop_new(void) {
     if (epoll_ctl(l->ep, EPOLL_CTL_ADD, l->tfd, &ev) != 0) goto fail;
     return l;
 fail:
-    loop_free(l);
+    {
+        int saved = errno;
+        loop_free(l);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        errno = saved;
+    }
     return NULL;
 }
 
@@ -362,7 +367,8 @@ static void kids_reap(struct loop *l) {
     while (*pp) {
         struct loop_kid *k = *pp;
         int st = 0;
-        pid_t w = waitpid(k->pid, &st, WNOHANG);
+        pid_t w;
+        do w = waitpid(k->pid, &st, WNOHANG); while (w < 0 && errno == EINTR);
         if (w == k->pid || (w < 0 && errno == ECHILD)) {
             k->status = w < 0 ? (127 << 8) : st;
             *pp = k->next;

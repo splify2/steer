@@ -272,6 +272,7 @@ struct rr_rule {
     char out[32];
     unsigned *marks;
     size_t marks_n;
+    int matched;
 };
 
 struct rr_snap {
@@ -336,11 +337,10 @@ struct rr_snap *reroute_snap(const struct spec *sp) {
         if (ru->disabled || ru->out < 0) continue;
         const struct output *o = spec_out(sp, (size_t)ru->out);
         if (!o) continue;
-        struct rr_rule *r = &s->r[s->n];
+        struct rr_rule *r = &s->r[s->n++];
         rr_key(sp, i, r->key, sizeof(r->key));
         snprintf(r->out, sizeof(r->out), "%s", o->name);
         if (rr_marks_of(sp, o, &r->marks, &r->marks_n, 0) < 0) { reroute_snap_free(s); return NULL; }
-        s->n++;
     }
     return s;
 }
@@ -507,10 +507,28 @@ static int rr_evict_filtered(const struct spec *sp, const struct groups *gr, uns
     return rc;
 }
 
+/* Имя правила может повторяться. Сначала сохраняем все пары имя–выход,
+ * лишь затем ищем смены выхода среди оставшихся одноимённых правил.
+ * Одно новое правило сопоставляем только с одним старым. */
+static struct rr_rule *rr_match(struct rr_snap *now, const struct rr_rule *r, size_t i, int exact) {
+    for (size_t j = 0; j < now->n; j++) {
+        /* При повторном apply совпадение обычно на том же месте. */
+        struct rr_rule *nr = &now->r[(i + j) % now->n];
+        if (nr->matched || strcmp(nr->key, r->key) || (exact && strcmp(nr->out, r->out))) continue;
+        nr->matched = 1;
+        return nr;
+    }
+    return NULL;
+}
+
 void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struct groups *gr) {
-    if (!old || !sp || !gr) return;
+    if (!old || !old->n || !sp || !gr) return;
     struct rr_snap *now = reroute_snap(sp);
     if (!now) return;
+    struct rr_rule **pairs = calloc(old->n, sizeof(*pairs));
+    if (!pairs) { reroute_snap_free(now); return; }
+    for (size_t i = 0; i < old->n; i++)
+        pairs[i] = rr_match(now, &old->r[i], i, 1);
     unsigned *cand = NULL, *pin = NULL;
     size_t cand_n = 0, pin_n = 0;
     char names[512] = "";
@@ -518,10 +536,8 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
     int oom = 0;
     for (size_t i = 0; i < old->n && !oom; i++) {
         const struct rr_rule *r = &old->r[i];
-        const struct rr_rule *nr = NULL;
-        for (size_t k = 0; k < now->n; k++)
-            if (!strcmp(now->r[k].key, r->key)) { nr = &now->r[k]; break; }
-        if (nr && !strcmp(nr->out, r->out)) {
+        const struct rr_rule *nr = pairs[i];
+        if (nr) {
             /* Правило то же — его выход держит свои метки (в новой спеке). */
             for (size_t k = 0; k < nr->marks_n && !oom; k++)
                 oom = rr_mark_add(&pin, &pin_n, nr->marks[k]) < 0;
@@ -539,6 +555,7 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
             }
             continue;
         }
+        nr = rr_match(now, r, i, 0);
         for (size_t k = 0; k < r->marks_n && !oom; k++)
             oom = rr_mark_add(&cand, &cand_n, r->marks[k]) < 0;
         if (nl < sizeof(names) - 1)
@@ -570,5 +587,6 @@ void reroute_evict(const struct rr_snap *old, const struct spec *sp, const struc
     }
     free(cand);
     free(pin);
+    free(pairs);
     reroute_snap_free(now);
 }

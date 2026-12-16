@@ -112,7 +112,7 @@ int plugso_call_ctl(struct plugso *p, const char *cmd, const char *const *argv, 
                     const char *body, size_t body_len, char **resp_json);
 
 /* Любая другая функция плагина — под сторожем вручную: fn — статическая строка для журнала. */
-struct plugso_guard { struct plugso *p; const char *fn; long t; };
+struct plugso_guard { struct plugso *p; const char *fn; unsigned long t; };
 void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn);
 void plugso_leave(const struct plugso_guard *saved);
 

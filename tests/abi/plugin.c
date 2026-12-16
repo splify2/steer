@@ -189,6 +189,7 @@ static int p_ctl(struct steer_host *h, const char *cmd, const char *const *argv,
         int r1 = api->emit(self, "abievent", "{\"a\":1,\"b\":\"x\"}");
         int r2 = api->emit(self, "Bad Name", "{}");
         int r3 = api->emit(self, "abiempty", "{}");
+        api->emit(self, "abispace", "{ \t }");
         int r4 = api->emit(self, "abinull", NULL);
         int r5 = api->emit(self, "abibad", "{\"a\":\n1}");
         api->log(self, STEER_LOG_INFO, "EMIT-EV %d %d %d %d %d", r1, r2, r3, r4, r5);

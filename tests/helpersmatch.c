@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -56,6 +57,7 @@ static long stop_ms(int ordered) {
     long dt = helpers_now_ms() - t0;
     int alive = 0;
     for (int i = 0; i < 8; i++) if (st.h[i].pid) alive++;
+    free(st.h);
     return alive ? -2 : dt;
 }
 
@@ -141,12 +143,117 @@ static void launch_limits(void) {
     check(set.n == M && !strcmp(set.h[0].prog, "steer-plug"),
           "  и держит свои строки после освобождения плана сверки");
     helpers_launch_free(set.h, set.n);
+    free(set.h);
+    /* putenv хранит указатели на строки помощника. */
+    for (int i = 0; i < NE; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "STEERPL_%d", i);
+        unsetenv(name);
+    }
     helper_launch_free(&h);
     helper_launch_free(&c);
     helper_launch_free(&r);
 }
 
+static int fail_copy;
+char *__real_strdup(const char *);
+char *__wrap_strdup(const char *v) {
+    if (fail_copy && !strcmp(v, "new")) return NULL;
+    return __real_strdup(v);
+}
+
+static int plan_helper(const struct spec *sp, const struct output *o, struct kind_helper *hp) {
+    (void)sp;
+    hp->cmd = __real_strdup(o->name);
+    hp->marks = 1;
+    return hp->cmd ? 0 : -1;
+}
+
+/* Реальная труба supervise. Ребёнок строит план дважды (до и после меток),
+ * родитель может получить все записи, но не подтверждение успешного выхода. */
+int helpers_fixture_list(struct helper **out, size_t *n);
+static int list_fault, released;
+int __wrap_load_spec(const char *path, struct spec *sp, struct err *e) {
+    (void)path; (void)e;
+    static const struct kind_ops kind = {.helper = plan_helper};
+    static struct output o = {.name = "test", .kind = &kind};
+    sp->out = &o;
+    sp->out_n = 1;
+    return 0;
+}
+int __wrap_registry_assign(struct spec *sp, struct err *e) {
+    (void)sp; (void)e;
+    if (!list_fault && released != 1) _exit(1);
+    return 0;
+}
+void __real_helpers_launch_free(struct helper *, size_t);
+void __wrap_helpers_launch_free(struct helper *h, size_t n) {
+    if (n && h[0].cmd) released++;
+    __real_helpers_launch_free(h, n);
+}
+pid_t __real_waitpid(pid_t, int *, int);
+pid_t __wrap_waitpid(pid_t pid, int *st, int flags) {
+    pid_t got = __real_waitpid(pid, st, flags);
+    if (got > 0 && list_fault == 1) { errno = ECHILD; return -1; }
+    if (got > 0 && list_fault == 2) *st = 1 << 8;
+    return got;
+}
+static void list_result(void) {
+    for (list_fault = 0; list_fault <= 2; list_fault++) {
+        struct helper *h = NULL;
+        size_t n = 0;
+        released = 0;
+        int rc = helpers_fixture_list(&h, &n);
+        if (!list_fault)
+            check(!rc && n == 1, "до смены меток первый план освобождён");
+        else
+            check(rc < 0 && released == 1, list_fault == 1 ?
+                  "ошибка waitpid отменяет план" : "ошибка ребёнка освобождает принятые строки");
+        if (h) { helpers_launch_free(h, n); free(h); }
+    }
+    list_fault = 0;
+}
+
+static void failed_plan(void) {
+    struct helper h = { .cmd = "plug", .prog = "old", .name = "a", .sig = 1 };
+    struct helper r = {0};
+    FILE *f = tmpfile();
+    if (!f || fwrite(&h, 1, sizeof h - 1, f) != sizeof h - 1) abort();
+    rewind(f);
+    check(helper_read(f, &r) == -1 && !r.cmd && !r.prog && !r.arg && !r.env,
+          "обрыв заголовка плана не оставляет указателей дочернего процесса");
+    fclose(f);
+
+    struct helper_set s = {0};
+    helpers_merge(&s, &h, 1);
+    h.prog = "new";
+    h.sig = 2;
+    h.paths = 1;
+    fail_copy = 1;
+    helpers_merge(&s, &h, 1);
+    fail_copy = 0;
+    check(s.n == 1 && s.h->sig == 1 && !strcmp(s.h->prog, "old"),
+          "при нехватке памяти подпись остаётся от прежних параметров");
+    helpers_merge(&s, &h, 1);
+    check(s.n == 1 && s.h->sig == 2 && !strcmp(s.h->prog, "new") && s.h->paths,
+          "следующая сверка переносит и параметры, и режим путей");
+    helpers_launch_free(s.h, s.n);
+    free(s.h);
+
+    static const struct kind_ops kind = {.helper = plan_helper};
+    struct output out[] = {{.name = "old", .kind = &kind}, {.name = "new", .kind = &kind}};
+    struct spec sp = {.out = out, .out_n = 2};
+    struct helper plan[2] = {0};
+    fail_copy = 1;
+    size_t n = helpers_plan(&sp, plan, 2, NULL);
+    fail_copy = 0;
+    check(n == SIZE_MAX && !plan[0].cmd, "нехватка памяти при копировании не даёт частичного плана");
+    if (n != SIZE_MAX) helpers_launch_free(plan, n);
+}
+
 int main(void) {
+    list_result();
+    failed_plan();
     struct helper_set s;
     memset(&s, 0, sizeof s);
     if (helpers_reserve(&s, 1) != 0) return 2;
@@ -177,6 +284,8 @@ int main(void) {
     check(u >= 0 && u < 90, "остановка без порядка: восемь помощников, вышедших на SIGTERM, убраны быстрее шага опроса (90 мс)");
     check(o >= 0 && o < 150, "остановка по порядку: восемь помощников убраны быстрее 150 мс (прежде шаг опроса на каждого)");
     if (u >= 90 || o >= 150) printf("  без порядка %ld мс, по порядку %ld мс\n", u, o);
+    helpers_launch_free(s.h, s.n);
+    free(s.h);
 
     printf(g_fail ? "\nhelpersmatch: ПРОВАЛ\n" : "\nвсе проверки прошли\n");
     return g_fail;

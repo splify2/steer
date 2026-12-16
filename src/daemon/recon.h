@@ -104,8 +104,8 @@ int recon_plan_parse(const char *text, size_t n, struct recon_plan *p);
  * стоят ли правила и маршруты выходов (rtnetlink).
  * sp — спека в памяти демона (последняя применённая; NULL — нет, и маршруты по ядру не
  * сверяются), outs — память сторожа (выбор устройств и отказы; NULL — файлы каталога состояния).
- * Найденное расхождение — строкой в stderr. */
-void recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
+ * Найденное расхождение — строкой в stderr. При нехватке памяти — -1, решение пусто. */
+int recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
                   struct fo_store *outs, struct recon_diff *d);
 /* Есть ли что применять в ядро (набор правил или маршрутизация). */
 int recon_diff_any(const struct recon_diff *d);
