@@ -144,6 +144,7 @@ struct vless_sub_stats {
     size_t reasons_dropped;                      /* узлов, чья причина не влезла */
     struct vless_skip reasons[VLESS_SKIP_REASONS];
     size_t overflow;                             /* узлов, не поместившихся в `max` разбора */
+    size_t hy2;                                  /* из foreign: при повторе за /json не теряем Hysteria2 */
 };
 
 /* Причина отказа узлу, которому не хватило места в массиве вызывающего. sl_skip_note по ней

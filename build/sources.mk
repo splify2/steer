@@ -400,7 +400,7 @@ PROFILE_libsteer := $(LIBSTEER_BASE_SRC) \
 # Проверка ABI net1 при запуске помощника (src/net1/s2pcheck.c) — в каждом плагине на net1.
 NET1_CHECK_SRC := src/net1/s2pcheck.c
 PROFILE_plug_vless     := $(VLESS_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/tools/hwid.c src/lib/gz.c src/lib/puff.c $(NET1_CHECK_SRC)
-PROFILE_plug_hysteria2 := $(HY2_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
+PROFILE_plug_hysteria2 := $(HY2_MODULE_SRC) $(LIBYAML_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
 PROFILE_plug_proxy     := $(PROXY_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) $(NET1_CHECK_SRC)
 PROFILE_plug_xsteer    := $(XSTEER_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/proto/obfs/obfs.c src/lib/ctlcall.c $(NET1_CHECK_SRC)
 # warpbox: устройства подбора — слой устройства AmneziaWG без модели спеки (src/kinds/awgdev.c, общий с видом

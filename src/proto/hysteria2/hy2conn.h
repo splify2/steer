@@ -13,6 +13,7 @@
 #define HY2E_DENIED  (-3)       /* сервер отказал в этом потоке (адрес недоступен для него) */
 #define HY2E_NOUDP   (-4)       /* сервер не принимает UDP */
 #define HY2E_BUSY    (-5)       /* нет свободных потоков или слотов */
+#define HY2E_NETWORK (-7)       /* этот транспорт выключен в подписке */
 #define HY2E_SYS     (-6)       /* память, соединения нет вовсе */
 
 struct hq;                      /* соединение рабочего потока (hy2conn.c) */
@@ -29,6 +30,7 @@ struct hy2_flow {
     struct hq *q;
     uint8_t state;              /* FL_* (hy2conn.c) */
     uint8_t udp;
+    uint8_t fast_open;          /* готовность уже передана стеку до ответа узла */
     uint8_t opening;            /* открытие не закончено: считается в hq.nopen и ждёт срока */
     uint8_t rx_fin;             /* сервер закончил передачу: после очереди — конец потока */
     uint8_t tx_fin_requested;   /* no further application bytes accepted */
@@ -67,7 +69,7 @@ struct hy2_flow {
 
 /* Метка сокета к узлу: до hy2c_init. mark == 0 — без метки. */
 void hy2c_set_mark(uint32_t mark, int required);
-/* Срок простоя QUIC — ключ `silence` выхода, секунды; 0 — прежний (30 с). До hy2c_init. */
+/* Срок простоя QUIC — ключ `silence` выхода, секунды; 0 — из узла, -1 — 30 с. До hy2c_init. */
 void hy2c_set_idle(int silence_s);
 
 /* Запомнить узел (указатель живёт до конца процесса) и разрешить его адрес. Само соединение с узлом

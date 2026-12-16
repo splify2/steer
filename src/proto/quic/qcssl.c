@@ -1,5 +1,9 @@
 /* TLS 1.3 для QUIC поверх wolfSSL — см. qcssl.h (зачем отдельный файл и почему void *). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -22,11 +26,23 @@
 static unsigned char *read_file(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    unsigned char *buf = malloc(QCSSL_ROOTS_MAX + 1);
+    /* У обычного файла известен размер. Лишний байт обнаружит рост
+     * между fstat и чтением. Для потока действует прежний потолок. */
+    struct stat st;
+    size_t size = QCSSL_ROOTS_MAX;
+    int known = !fstat(fileno(f), &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+    if (known) {
+        if (st.st_size > QCSSL_ROOTS_MAX) { fclose(f); return NULL; }
+        size = (size_t)st.st_size;
+    }
+    unsigned char *buf = malloc(size + 1);
     if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, QCSSL_ROOTS_MAX + 1, f);
-    fclose(f);
-    if (got == 0 || got > QCSSL_ROOTS_MAX) { free(buf); return NULL; }
+    size_t got = fread(buf, 1, size + 1, f);
+    int failed = ferror(f);
+    if (fclose(f) || failed || !got || got > size || (known && got != size)) {
+        free(buf);
+        return NULL;
+    }
     *n = got;
     return buf;
 }

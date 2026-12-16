@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "vless.h"
 #include "sublink.h"
 /* Ради vless_uuid_form: пригодность идентификатора — такая же часть пригодности узла, как
@@ -774,14 +775,14 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n, char *proto, si
     }
 }
 
-/* Один outbound. 1 — это узел vless и он записан в n, 0 — не наш. */
+/* Один outbound. 1 — VLESS в n, -1 — адрес Hysteria2 для sub-fetch, 0 — прочие. */
 static int xray_outbound_run(struct sj *j, struct vless_node *n);
 static int xray_outbound(struct sj *j, struct vless_node *n) {
     j->cut = 0;
     int ours = xray_outbound_run(j, n);
     /* Строка не влезла в поле узла: узел помечается, и node_usable отвергнет его с шириной поля
      * (sl_link_usable_pre). Для чужого протокола пометка ни к чему. */
-    if (ours && j->cut) sl_mark_cut(n, "значение", j->cut);
+    if (ours > 0 && j->cut) sl_mark_cut(n, "значение", j->cut);
     j->cut = 0;
     return ours;
 }
@@ -791,39 +792,53 @@ static int xray_outbound_run(struct sj *j, struct vless_node *n) {
     /* Умолчание транспорта — tcp, как у ссылки: конфиг без streamSettings или без network
      * законен (так и подразумевает Xray), а пустое слово давало «транспорт  не поддержан». */
     snprintf(n->type, sizeof(n->type), "tcp");
-    int first = 1, is_vless = 0;
-    char k[64], proto[32] = "";
-    /* Какой это формат — Xray (protocol) или sing-box (type)? Предпросмотр ключей верхнего уровня, как
-     * у remarks: порядок ключей не задан, а разбор идёт единым проходом. */
-    {
-        const char *save = j->p;
-        int f0 = 1, has_protocol = 0, has_type = 0;
-        char k0[64];
-        while (sj_obj_key(j, &f0, k0, sizeof k0) == 0) {
-            if (!strcmp(k0, "protocol")) has_protocol = 1;
-            else if (!strcmp(k0, "type")) has_type = 1;
-            sj_skip(j);
+    int first = 1;
+    char k[64], proto[32] = "", type[32] = "";
+    /* Предпросмотр определяет и формат, и протокол. У Hysteria2 читаем лишь адрес
+     * для sub-fetch. В частности, массив отпечатков нельзя отдавать строковому
+     * разбору TLS для VLESS, иначе потеряется и следующий исходящий. */
+    const char *save = j->p;
+    int has_protocol = 0, has_ports = 0;
+    while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+        if (!strcmp(k, "protocol")) {
+            has_protocol = 1;
+            if (!sj_str_soft(j, proto, sizeof proto)) continue;
+        } else if (!strcmp(k, "type")) {
+            if (!sj_str_soft(j, type, sizeof type)) continue;
+        } else if (!strcmp(k, "server_ports")) {
+            struct sj ports = *j;
+            sj_ws(&ports);
+            if (*ports.p == '[') { ports.p++; sj_ws(&ports); }
+            has_ports = *ports.p == '"' && ports.p[1] && ports.p[1] != '"';
         }
-        j->p = save;
-        if (has_type && !has_protocol) {
+        sj_skip(j);
+    }
+    j->p = save;
+    first = 1;
+    if (!has_protocol && type[0]) {
+        if (strcmp(type, "hysteria2")) {
             sb_outbound_body(j, n, proto, sizeof proto);
             return !strcmp(proto, "vless");
         }
+        while (sj_obj_key(j, &first, k, sizeof k) == 0) {
+            if (!strcmp(k, "server") && !sj_str(j, n->host, sizeof n->host)) continue;
+            if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
+            else sj_skip(j);
+        }
+        return n->host[0] && (n->port || has_ports) ? -1 : 0;
     }
-    /* Порядок ключей в JSON не задан, поэтому protocol может оказаться ПОСЛЕ settings.
-     * Значит читаем всё, а решаем в конце: разбор чужого исходящего в свободные поля никому
-     * не вредит, потому что узел всё равно не будет взят. */
+    int hy2 = !strcasecmp(proto, "hysteria");
     while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
-        if (!strcmp(k, "protocol")) sj_str(j, proto, sizeof(proto));
+        if (hy2 && strcmp(k, "settings")) { sj_skip(j); continue; }
         /* tag из конфигурации Xray обрезается тем же байтовым пределом, что и имя из
          * фрагмента ссылки, — и рвётся так же. */
-        else if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
+        if (!strcmp(k, "tag")) { sj_str_soft(j, n->name, sizeof(n->name)); sl_utf8_trim_tail(n->name); }
         else if (!strcmp(k, "settings")) xray_settings(j, n);
         else if (!strcmp(k, "streamSettings")) xray_stream(j, n);
         else sj_skip(j);
     }
-    is_vless = !strcmp(proto, "vless");
-    return is_vless;
+    if (hy2 && n->host[0] && n->port) return -1;
+    return !strcmp(proto, "vless");
 }
 
 /* Имя, которое панель показала человеку, лежит в remarks КОНФИГА, а не в tag исходящего.
@@ -868,8 +883,12 @@ static void xray_remarks(struct sj *j, char *out, size_t n) {
  * Обрезка возможна только у remarks длиной почти в весь буфер имени; тогда номер до имени
  * не доедет и два узла снова совпадут. Это лучше, чем ради номера отрезать человеку имя. */
 static void xray_name(struct vless_node *nd, const char *remarks, size_t ord) {
-    if (ord == 0) snprintf(nd->name, sizeof(nd->name), "%s", remarks);
-    else snprintf(nd->name, sizeof(nd->name), "%s (%zu)", remarks, ord + 1);
+    if (ord == 0) sl_set_field(nd->name, sizeof nd->name, remarks, strlen(remarks));
+    else {
+        char label[sizeof nd->name + 32];
+        snprintf(label, sizeof label, "%s (%zu)", remarks, ord + 1);
+        sl_set_field(nd->name, sizeof nd->name, label, strlen(label));
+    }
     sl_utf8_trim_tail(nd->name);
 }
 
@@ -880,13 +899,14 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
     size_t n = 0;
     sj_ws(&j);
     /* Один конфиг заворачивается в массив из одного: дальше путь общий. */
+    size_t hy2 = 0;
     int wrapped = (*j.p == '{');
-    int fa = 1;
+    int fa = 1, complete = 1;
     if (wrapped) fa = 0;                    /* массива нет — сразу разбираем объект */
     for (;;) {
         if (!wrapped) {
             int r = sj_arr_next(&j, &fa);
-            if (r != 0) break;
+            if (r != 0) { if (r < 0) complete = 0; break; }
         }
         const char *cfg_before = j.p;
         /* Тело одного конфига: узлы — из outbounds, имя им — из remarks (xray_remarks). */
@@ -895,16 +915,17 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
         size_t ord = 0;
         int fc = 1;
         char k[64];
-        int seen_ob = 0;
-        while (sj_obj_key(&j, &fc, k, sizeof(k)) == 0) {
+        int seen_ob = 0, rc;
+        while ((rc = sj_obj_key(&j, &fc, k, sizeof(k))) == 0) {
             if (strcmp(k, "outbounds") != 0) { sj_skip(&j); continue; }
             seen_ob = 1;
-            int fo = 1;
-            while (sj_arr_next(&j, &fo) == 0) {
+            int fo = 1, ar;
+            while ((ar = sj_arr_next(&j, &fo)) == 0) {
                 struct vless_node node;
                 const char *before = j.p;
                 int ours = xray_outbound(&j, &node);
                 if (j.p == before) break;               /* разбор не двинулся — уходим */
+                if (ours < 0) { hy2++; continue; }
                 if (!ours) continue;
                 /* До проверки пригодности: имя уходит и в список узлов, и в объяснение
                  * пропуска (sl_skip_note берёт его как пример), а человеку в обоих местах
@@ -920,10 +941,22 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                 if (node_usable(&node) == 0) out[n++] = node;
                 else sl_skip_note(st, &node, node.skip_reason);
             }
+            if (ar != 1) complete = 0;
         }
-        (void)seen_ob;
+        if (rc != 1) complete = 0;
+        if (!seen_ob && j.p != cfg_before) {
+            /* Панель может отдать один исходящий или массив без обёртки. */
+            struct sj single = { .p = cfg_before };
+            struct vless_node node;
+            if (xray_outbound(&single, &node) < 0) hy2++;
+        }
         if (wrapped) break;
         if (j.p == cfg_before) break;                   /* конфиг не разобрался — не крутимся */
+    }
+    sj_ws(&j);
+    if (st && hy2 && complete && !*j.p) {
+        st->foreign += hy2;
+        st->hy2 += hy2;
     }
     return n;
 }
@@ -1102,11 +1135,9 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             s += 1; ind += 1;                                   /* тире */
             while (s < e && *s == ' ') { s++; ind++; }
             if (s < e && *s == '{') {
-                char none[1] = "";
-                y_flow(f, s, end, none, 0, 0);
-                int d = 0;
-                const char *q = s;
-                for (; q < end; q++) { if (*q == '{') d++; else if (*q == '}' && --d == 0) break; }
+                /* y_flow уже пропустил кавычки. Повторный счёт скобок принимал
+                 * «{» в имени за начало ещё одного словаря. */
+                const char *q = y_flow(f, s, end, "", 0, 0);
                 while (q < end && *q != '\n') q++;
                 return q < end ? q + 1 : q;
             }
@@ -1260,46 +1291,67 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
 static size_t parse_clash(const char *text, struct vless_node *out, size_t max, struct vless_sub_stats *st) {
     const char *end = text + strlen(text), *p = text;
     size_t n = 0, dash = 0;
-    int in_list = 0;
+    int in_list = 0, flow = 0;
     struct yflat *f = calloc(1, sizeof *f);
     if (!f) return 0;
-    while (p < end) {
-        size_t ind;
-        const char *e;
-        const char *s = y_line(p, end, &ind, &e);
-        const char *next = e < end ? e + 1 : e;
-        if (!in_list) {
-            if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
-                const char *c = s + (s[0] == 'p' ? 8 : 6);
-                while (c < e && *c == ' ') c++;
-                if (c < e && *c != '#') break;                 /* «proxies: []» и т.п.: узлов нет */
-                in_list = 1;
-                dash = (size_t)-1;
+    while (p < end || flow) {
+        yf_reset(f);
+        g_ycut = 0;
+        if (flow) {
+            /* proxies: [{…}, {…}] — читаем по одному узлу, как в блочной записи. */
+            p += strspn(p, " \t\r\n");
+            if (*p == ']') break;
+            if (*p != '{') goto incomplete;
+            p = y_flow(f, p, end, "", 0, 0);
+            if (p == end || p[-1] != '}') goto incomplete;
+            p += strspn(p, " \t\r\n");
+            if (*p == ',') p++;
+            else if (*p != ']') goto incomplete;
+        } else {
+            size_t ind;
+            const char *e;
+            const char *s = y_line(p, end, &ind, &e);
+            const char *next = e < end ? e + 1 : e;
+            if (!in_list) {
+                if (ind == 0 && (!strncmp(s, "proxies:", 8) || !strncmp(s, "Proxy:", 6))) {
+                    const char *c = s + (s[0] == 'p' ? 8 : 6);
+                    while (c < e && (*c == ' ' || *c == '\t')) c++;
+                    if (c < e && *c == '[') { flow = 1; p = c + 1; continue; }
+                    if (c < e && *c != '#' && *c != '\r') break;
+                    in_list = 1;
+                    dash = (size_t)-1;
+                }
+                p = next;
+                continue;
             }
-            p = next;
-            continue;
-        }
-        if (s >= e || *s == '#') { p = next; continue; }
-        if (ind == 0 && *s != '-') break;                     /* следующий ключ верхнего уровня */
-        if (*s == '-' && (s + 1 == e || s[1] == ' ')) {
+            if (s >= e || *s == '#' || *s == '\r') { p = next; continue; }
+            if (ind == 0 && *s != '-') break;                 /* следующий ключ верхнего уровня */
+            if (*s != '-' || (s + 1 != e && s[1] != ' ')) { p = next; continue; }
             if (dash == (size_t)-1) dash = ind;
             if (ind != dash) { p = next; continue; }
-            yf_reset(f);
-            g_ycut = 0;
             p = y_item(f, p, end, dash);
-            struct vless_node node;
-            if (!clash_node(f, &node)) { if (st) st->foreign++; continue; }
-            if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
-            else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
-            if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
-            if (node_usable(&node) == 0) out[n++] = node;
-            else sl_skip_note(st, &node, node.skip_reason);
+        }
+        struct vless_node node;
+        if (!clash_node(f, &node)) {
+            if (st) {
+                const char *type = yf_get(f, "type");
+                if (type && (!strcmp(type, "hysteria2") || !strcmp(type, "hy2"))) st->hy2++;
+                st->foreign++;
+            }
             continue;
         }
-        p = next;
+        if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
+        else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
+        if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
+        if (node_usable(&node) == 0) out[n++] = node;
+        else sl_skip_note(st, &node, node.skip_reason);
     }
     yf_free(f);
     return n;
+incomplete:
+    if (st) memset(st, 0, sizeof *st);
+    yf_free(f);
+    return 0;
 }
 
 /* Это Clash YAML? В любой строке верхнего уровня стоит «proxies:» (или «Proxy:» — прежнее имя). Список
@@ -1547,6 +1599,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                 /* hy2, ss, trojan и прочее. Считаем, но не трогаем: подписка общая, а
                  * «26 узлов в подписке, 17 у steer» должно объясняться числом. */
                 st->foreign++;
+                if (!strncasecmp(line, "hy2://", 6) || !strncasecmp(line, "hysteria2://", 12)) st->hy2++;
             }
             if (line != sbuf) free(line);
         }

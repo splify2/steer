@@ -90,6 +90,8 @@ static void underlay_setup(const struct pk_out *o) {
     nw_peer_mark = pk_sock_mark(o);
     nw_watch_path = o && !o->sock_mark_required;
     hy2c_set_mark(nw_peer_mark, o && o->sock_mark_required);
+    /* Срок простоя выхода нужен уже первой пробе, до выбора узла. */
+    hy2c_set_idle(o ? g_t.pool.silence_s : 0);
 }
 
 /* x — исключение выхода; NULL — перечень по файлу. cc и excluded — как у vless (vlmain.c). */
@@ -297,9 +299,12 @@ static void state_write(void) {
             (unsigned long long)(s.rtt_us / 1000), s.flows);
     jsonw_str(f, s.up ? "" : s.err);
     fputc('}', f);
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) || failed || !buf) { free(buf); return; }
     if (!g_state_last || strcmp(g_state_last, buf) != 0) {
-        pk_status_write(pk_out(), buf);
+        /* После отказа записи повторяем попытку на следующем опросе,
+         * даже если за эти три секунды ничего не изменилось. */
+        if (pk_status_write(pk_out(), buf)) { free(buf); return; }
         free(g_state_last);
         g_state_last = buf;
     } else free(buf);
@@ -724,6 +729,15 @@ static void h2_ready(void *arg, const char *dev) {
 }
 
 #ifdef STEER_HY2_INITIAL_READY_TEST
+void hy2_test_state(const struct hy2_node *node) {
+    g_cur = node;
+    state_write();
+}
+void hy2_test_underlay(int silence) {
+    struct pk_out o = {0};
+    g_t.pool.silence_s = silence;
+    underlay_setup(&o);
+}
 void hy2_test_ready(const struct hy2_node *node, const int *id, const char *dev) {
     struct ready_arg args = { node, id, 1, 0, 0 };
     h2_ready(&args, dev);
@@ -815,6 +829,5 @@ int cmd_hysteria2(const struct pk_out *po) {
     /* Ключи пула, которые у hysteria2 есть: период проверки узла и срок простоя QUIC. Метка, таблица и
      * порт слушателя — из {conf}. */
     if (o->pool.interval_s) g_nw_period_s = o->pool.interval_s;
-    hy2c_set_idle(o->pool.silence_s);
     return hy2_tunnel_run(&po->tun, &nodes[chosen], h2_ready, &ra);
 }

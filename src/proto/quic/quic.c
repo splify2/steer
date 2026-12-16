@@ -171,6 +171,7 @@ struct qc {
     uint8_t  *fbuf;             /* выход фильтра приёма, QC_FILTER_RX_MAX (есть только при filter.rx) */
     uint64_t  tx_calls, rx_calls;
     int       gso_ok;           /* отправка пачкой через UDP_SEGMENT ещё не отказывала */
+    int       gro_batch;        /* число выделенных слотов по 64 КиБ */
     int       gro_on;           /* приём склеенных датаграмм (UDP_GRO) включён на сокете */
     /* Прыжки по портам сервера (quic.h): диапазоны, интервал, текущий порт и момент последней
      * смены. Сокет тогда не connect()-нут: адрес назначения выбирает каждая отправка. */
@@ -1004,7 +1005,7 @@ static void settings_fill(ngtcp2_settings *st, ngtcp2_transport_params *tp, uint
                           size_t datagram_max, unsigned idle_ms, unsigned hs_ms, uint64_t max_data,
                           uint64_t max_stream_data, uint64_t max_streams);
 static int addr_parse(const char *host, uint16_t port, struct sockaddr_storage *ss, socklen_t *len);
-static int sock_tune(int fd);
+static int sock_tune(struct qc *q);
 static struct qc *qc_alloc(const struct qc_ops *ops, void *user);
 
 #ifdef QC_WITH_SERVER
@@ -1075,7 +1076,7 @@ int qc_listen(const struct qc_srv_cfg *cfg, const struct qc_ops *ops, void *user
     if (addr_parse(cfg->bind_host, cfg->port, &q->local, &q->local_len) != 0) { rc = QC_EINVAL; goto fail; }
     q->fd = socket(q->local.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (q->fd < 0) goto fail;
-    q->gro_on = sock_tune(q->fd);
+    if (sock_tune(q)) { rc = QC_ENOMEM; goto fail; }
     if (bind(q->fd, (struct sockaddr *)&q->local, q->local_len) != 0) goto fail;
     q->local_len = sizeof q->local;
     if (getsockname(q->fd, (struct sockaddr *)&q->local, &q->local_len) != 0) goto fail;
@@ -1186,7 +1187,7 @@ int qc_test_rx_close(ngtcp2_conn *conn, const ngtcp2_path *path, uint8_t *pkt, s
  * данных (gro_seg). Без него — по QC_RX_BATCH датаграмм в слоты по QC_RX_SLOT байт. Возврат — число сообщений
  * (в q->rx->mm[i].msg_len длина, в from[i] отправитель), 0 — сокет пуст, -1 — порт закрыт (ICMP),
  * -2 — иная ошибка. */
-static int rx_batch(const struct qc *q) { return q->gro_on ? QC_RX_GRO_BATCH : QC_RX_BATCH; }
+static int rx_batch(const struct qc *q) { return q->gro_on ? q->gro_batch : QC_RX_BATCH; }
 static uint8_t *rx_slot(const struct qc *q, int i) {
     return q->rxbuf + (size_t)i * (q->gro_on ? 65536 : QC_RX_SLOT);
 }
@@ -1349,16 +1350,24 @@ static int addr_parse(const char *host, uint16_t port, struct sockaddr_storage *
     return -1;
 }
 
-/* Возврат — 1, если включён UDP_GRO (приём склеенных датаграмм; ядро Linux с 5.0, на роутерах 6.6 и
- * новее есть); отказ setsockopt — 0 и приём пачками recvmmsg. */
-static int sock_tune(int fd) {
+/* Без UDP_GRO хватает 64 КиБ на всю пачку. С GRO можно пережить
+ * отказ в выделении 1 МиБ, принимая по одной склейке за вызов. */
+static int sock_tune(struct qc *q) {
+    int fd = q->fd;
     /* Буферы побольше: пачка Brutal и приём на скорости в десятки мегабит. Потолок задаёт ядро
      * (rmem_max/wmem_max); отказ безвреден. */
     int sz = 1 << 20;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
     int one = 1;
-    return setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one) == 0;
+    q->gro_on = setsockopt(fd, SOL_UDP, UDP_GRO, &one, sizeof one) == 0;
+    if (q->gro_on && (q->rxbuf = malloc(QC_RXBUF_GRO))) {
+        q->gro_batch = QC_RX_GRO_BATCH;
+    } else {
+        q->rxbuf = malloc(QC_RXBUF);
+        q->gro_batch = 1;   /* достаточно и для позднего включения через qc_io_force */
+    }
+    return q->rxbuf ? 0 : -1;
 }
 
 static struct qc *qc_alloc(const struct qc_ops *ops, void *user) {
@@ -1368,11 +1377,10 @@ static struct qc *qc_alloc(const struct qc_ops *ops, void *user) {
     q->ops = *ops;
     q->user = user;
     q->txbuf = malloc(QC_TXBUF);
-    q->rxbuf = malloc(QC_RXBUF_GRO);
     q->rx = calloc(1, sizeof *q->rx);
     q->gso_ok = 1;
-    if (!q->txbuf || !q->rxbuf || !q->rx) {
-        free(q->txbuf); free(q->rxbuf); free(q->rx); free(q);
+    if (!q->txbuf || !q->rx) {
+        free(q->txbuf); free(q->rx); free(q);
         return NULL;
     }
     fill_random(q->secret, sizeof q->secret);
@@ -1411,7 +1419,7 @@ int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, stru
     q->fd = socket(q->remote.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (q->fd < 0) goto fail;
     if (g_sock_prepare && g_sock_prepare(g_sock_prepare_ctx, q->fd) != 0) goto fail;   /* rc = QC_ESOCK */
-    q->gro_on = sock_tune(q->fd);
+    if (sock_tune(q)) { rc = QC_ENOMEM; goto fail; }
     if (steer_sock_mark(q->fd, cfg->sock_mark) != 0 && cfg->mark_required) {
         rc = QC_ESOCK;
         goto fail;

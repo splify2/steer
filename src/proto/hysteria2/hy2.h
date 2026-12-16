@@ -11,6 +11,7 @@
 
 #include "hy2wire.h"
 
+#define HY2_PINS_MAX 4
 #define HY2_HOP_RANGES 8        /* равно QC_HOP_RANGES (проверяет hy2conn.c) */
 
 struct hy2_node {
@@ -22,6 +23,7 @@ struct hy2_node {
     uint8_t insecure;           /* insecure=1: сертификат не проверяется */
     uint8_t has_pin;            /* pinSHA256 задан: проверяется отпечаток листа, а не цепочка */
     uint8_t pin[32];
+    uint8_t extra_pins[HY2_PINS_MAX - 1][32], extra_n;   /* ротация сертификатов */
     uint8_t obfs;               /* 1 — Salamander, 2 — Gecko (Salamander и нарезка пакетов рукопожатия) */
     char obfs_pass[HY2_OBFS_PASS_MAX + 1];
     uint16_t gecko_min, gecko_max;      /* размер датаграммы Gecko; 0 — умолчания эталона (512, 1200) */
@@ -29,6 +31,11 @@ struct hy2_node {
     uint16_t hop[HY2_HOP_RANGES * 2];   /* диапазоны портов сервера для прыжков, включительно */
     unsigned hop_n;
     unsigned hop_s;             /* период смены порта, с (по умолчанию 30, не меньше 5) */
+    unsigned hop_max_s;         /* верхняя граница случайного интервала, 0 — постоянный */
+    unsigned idle_ms, keepalive_ms;
+    unsigned init_stream, max_stream, init_conn, max_conn; /* байт на узел */
+    uint8_t fast_open;
+    uint8_t no_tcp, no_udp;    /* явное ограничение транспорта в подписке */
     /* Первое поле, не влезшее в свой буфер: узел с урезанным паролем или SNI выглядит исправным и не
      * авторизуется без единого слова причины. node_check отвергает такой узел с названием и шириной.
      * NULL — всё влезло; имя узла в счёт не идёт. */
@@ -54,7 +61,7 @@ struct hy2_sub_stats {
  * skip_reason); -1 — это не ссылка hysteria2. */
 int hy2_parse_url(const char *url, struct hy2_node *n);
 
-/* Подписка целиком: список ссылок по строкам либо конфиг Xray-core (объект с outbounds, массив
+/* Подписка целиком: список ссылок, Mihomo, sing-box или Xray-core (объект с outbounds, массив
  * конфигов или массив outbound). Возвращает число пригодных узлов, записанных в out. */
 size_t hy2_parse_sub(const char *text, struct hy2_node *out, size_t max, struct hy2_sub_stats *st);
 /* Тело подписки → текст: base64 разворачивается, если это он (как у vless_sub_text); иначе то же. */

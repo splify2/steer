@@ -3,9 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "hy2conn.h"
 #include "stack.h"
 #include "quic.h"
+#include "scrypto.h"
 
 unsigned hy2c_test_busy(void);
 uint64_t hy2c_test_sent(void);
@@ -13,30 +15,39 @@ uint64_t hy2c_test_seen(void);
 #include "unit.h"
 
 static struct qc_ops cb;
+static struct qc_cfg opened;
 static void *user;
 static uint64_t clock_ms, drops, received;
-static unsigned closures;
+static unsigned closures, ready;
+static int ready_rc;
 static int probe_fin, advance;
 static unsigned sends, accepted, runs;
 static int64_t next_sid;
+static size_t auth_len, tcp_len;
 static struct hy2_udp_msg last;
 static struct hy2_node node = { .host = "127.0.0.1", .port = 443 };
 
 /* Ноль у стека означает переход на системные часы, даже в первую миллисекунду. */
 uint64_t stack_now_ns(void) { return clock_ms * 1000000 + 1; }
 int stack_loop_watch(int fd) { (void)fd; return 0; }
-void stack_sess_ready(void *s, int r) { (void)s; (void)r; }
+void stack_sess_ready(void *s, int r) { (void)s; ready_rc = r; ready++; }
 void stack_sess_rx(void *s) { (void)s; }
 void stack_sess_room(void *s) { (void)s; }
 void hy2_watch_seen(int rc) { (void)rc; }
 const char *tls_cert_roots(void) { return NULL; }
 int qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *u, struct qc **q) {
-    (void)cfg;
+    opened = *cfg;
     cb = *ops;
     user = u;
     *q = u;
     next_sid = 0;
     return 0;
+}
+int qc_peer_cert(struct qc *q, uint8_t *out, size_t cap) {
+    (void)q; (void)cap; *out = 5; return 1;
+}
+int sc_hash(enum sc_hash h, const void *d, size_t n, unsigned char *out) {
+    (void)h; (void)n; memset(out, *(const uint8_t *)d, 32); return 0;
 }
 int qc_fd(const struct qc *q) { (void)q; return 1; }
 void qc_free(struct qc *q) { (void)q; }
@@ -69,7 +80,10 @@ int qc_stream_reset(struct qc *q, int64_t sid, uint64_t e) { (void)q; (void)sid;
 unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid) { (void)q; (void)sid; return 0; }
 size_t qc_stream_buffered(const struct qc *q, int64_t sid) { (void)q; (void)sid; return 0; }
 ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin) {
-    (void)q; (void)sid; (void)d; (void)fin; return (ssize_t)n;
+    (void)q; (void)d; (void)fin;
+    if (!sid) auth_len = n;
+    else if (sid == 4 && n > 10) tcp_len = n;
+    return (ssize_t)n;
 }
 void qc_stream_consumed(struct qc *q, int64_t sid, size_t n) { (void)q; (void)sid; (void)n; }
 size_t qc_datagram_max(const struct qc *q) { (void)q; return 1200; }
@@ -94,6 +108,18 @@ static void test_auth(void) {
     probe_fin = 1;
     hy2_probe(&node, 3, why, sizeof why, NULL);
     check("обрыв HEADERS сразу завершает пробу", 1, runs);
+
+    node.has_pin = node.extra_n = 1;
+    node.insecure = 1;
+    worker_start();
+    check("без совпадения пароль не отправлен", 0, next_sid);
+    check("несовпадение всех отпечатков закрывает QUIC", 1, closures);
+    hy2c_loop_stop();
+    memset(node.extra_pins[0], 5, 32);
+    worker_start();
+    check("совпал второй отпечаток, начата авторизация", 4, next_sid);
+    hy2c_loop_stop();
+    node.has_pin = node.extra_n = node.insecure = 0;
 
     clock_ms = 100;
     worker_start();
@@ -122,6 +148,113 @@ static void test_auth(void) {
     check("настоящий таймаут авторизации срабатывает", 1, closures);
     hy2c_loop_stop();
     advance = 0;
+}
+
+static void test_options(void) {
+    node.init_stream = 65536;
+    node.max_conn = 524288;
+    node.idle_ms = 18000;
+    node.keepalive_ms = 2500;
+    node.hop_s = 5;
+    node.hop_max_s = 8;
+    node.hop_n = 1;
+    node.hop[0] = 8443;
+    node.hop[1] = 8450;
+    worker_start();
+    check("окно соединения разделено между рабочими", 262144, opened.max_data);
+    check("начальное окно потока", 32768, opened.max_stream_data);
+    check("простой узла", 18000, opened.idle_ms);
+    check("период PING", 2500, opened.keepalive_ms);
+    check("диапазон портов", 8450, opened.hop[1]);
+    check("интервал в пределах диапазона", 1, opened.hop_ms >= 5000 && opened.hop_ms <= 8000);
+    hy2c_loop_stop();
+    hy2c_set_idle(6);
+    char why[160];
+    hy2_probe(&node, 3, why, sizeof why, NULL);
+    check("у silence приоритет", 6000, opened.idle_ms);
+    check("PING не реже трети срока", 2000, opened.keepalive_ms);
+    check("окно пробы", 65536, opened.max_stream_data);
+    hy2c_set_idle(0);
+    node = (struct hy2_node){ .host = "127.0.0.1", .port = 443 };
+    worker_start();
+    check("умолчание простоя восстановлено", 30000, opened.idle_ms);
+    check("окно двух рабочих по умолчанию", 8<<20, opened.max_data);
+    hy2c_loop_stop();
+}
+
+static void test_fast_open(void) {
+    const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
+    worker_start();
+    cb.on_stream_data(user, 0, ok, sizeof ok, 1);
+    for (int i = 0; i < 4; i++) {
+        struct hy2_flow f = { .dst = {127,0,0,1}, .dport = 80 };
+        ready = 0;
+        node.fast_open = i != 0;
+        hy2c_connect(&f, 3);
+        if (!i) {
+            check("набивка авторизации от 256 байт", 1, auth_len >= 256+75);
+            check("набивка TCP от 64 байт", 1, tcp_len >= 64+16);
+        }
+        check("готовность до ответа только с fastOpen", i != 0, ready);
+        check("отправка до ответа", i ? SEND_OK : SEND_FATAL, hy2c_send(&f, ok, 1));
+        if (i == 1) check("FIN до ответа", SEND_OK, hy2c_shutdown_write(&f));
+        if (i == 2) cb.on_stream_data(user, f.sid, (const uint8_t *)"\1\0\0", 3, 1);
+        if (i == 3) { clock_ms += 3100; hy2c_loop_poll(0); }
+        cb.on_stream_data(user, f.sid, (const uint8_t *)"\0", 1, 0);
+        cb.on_stream_data(user, f.sid, (const uint8_t *)"\0\0abc", 5, 1);
+        check("один исход открытия", 1, ready);
+        check("отказ или таймаут после ранней отправки обрывает поток", i >= 2, hy2c_aborted(&f));
+        check("в очередь идёт только принятая нагрузка", i < 2 ? 3 : 0, f.pend_n);
+        hy2c_close(&f);
+    }
+    node.fast_open = 0;
+    hy2c_loop_stop();
+}
+
+static void test_network(void) {
+    for (int udp = 0; udp <= 1; udp++) {
+        struct hy2_flow f = {.dst={127,0,0,1}, .dport=80, .udp=udp};
+        node.no_tcp = !udp;
+        node.no_udp = udp;
+        worker_start();
+        ready = 0;
+        hy2c_connect(&f,3);
+        check("запрещённый подпиской транспорт сразу отклонён", 1, ready == 1 && ready_rc == HY2E_NETWORK);
+        check("нет ожидающего потока", 1, !f.q);
+        hy2c_loop_stop();
+    }
+    node.no_tcp = node.no_udp = 0;
+}
+
+static void test_down_log(void) {
+    const uint8_t ok[] = {1,8,0,0,0x5f,9,3,'2','3','3'};
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    if (!log || saved < 0 || dup2(fileno(log),STDERR_FILENO) < 0) exit(1);
+    node.down_bps = 100000;
+    int count = 0, first = 0;
+    for (int i = 0; i < 3; i++) {
+        node.up_bps = i ? 100000 : 0;
+        worker_start();
+        cb.on_stream_data(user,0,ok,sizeof ok,1);
+        hy2c_loop_stop();
+        fflush(stderr);
+        if (!i) first = (int)ftell(log);
+    }
+    if (dup2(saved,STDERR_FILENO) < 0) exit(1);
+    close(saved);
+    rewind(log);
+    char line[1024];
+    int early = 0;
+    while (fgets(line,sizeof line,log)) {
+        if (!strstr(line,"down")) continue;
+        count++;
+        if (ftell(log) <= first) early++;
+    }
+    fclose(log);
+    check("о down предупреждаем и без up", 1, early);
+    check("повторный подъём не повторяет предупреждение о down", 1, count);
+    node.up_bps = node.down_bps = 0;
 }
 
 static void test_brutal(void) {
@@ -196,6 +329,10 @@ static void test_brutal(void) {
 int main(void) {
     hy2c_init(&node);
     test_auth();
+    test_options();
+    test_fast_open();
+    test_network();
+    test_down_log();
     test_brutal();
     return unit_done("hy2connmatch");
 }
