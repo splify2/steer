@@ -45,7 +45,7 @@ def select(work, runtime, old, s2p, helpers, tag):
     dependency = json.loads((package_dir / 'plugin.json').read_bytes())['requires']['plugins']['net1']
     if dependency != '^1.17.0':
         raise RuntimeError(f'unexpected candidate dependency: {dependency}')
-    released = {'v2.7.0': '^1.15.0', 'v2.7.1': '^1.17.0'}[tag]
+    released = {'v2.7.0': '^1.15.0', 'v2.7.1': '^1.17.0', 'v2.7.2': '^1.18.0'}[tag]
     for helper in helpers:
         release = json.loads((old / 'plugins' / helper / 'plugin.json').read_bytes())
         if release['requires']['plugins']['net1'] != released:

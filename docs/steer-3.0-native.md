@@ -203,11 +203,12 @@ connector и доступ к консоли восстановления. Сле
 Нужны QEMU, debugfs, glibc x86-64, Python 3, репозиторий splify2 с коммитом
 b5e967c и [OpenWrt 24.10.5](https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/).
 Сверить SHA-256 по подписанному списку дистрибутива. Переменные repo и
-images содержат абсолютные пути. Для второй базы заменить 271 на 27,
-для YAML указать OPENWRT_SPEC=yaml.
+images содержат абсолютные пути. База по умолчанию — 2.7.2 (`python3 tests/release-baseline.py
+build/baseline-272/base`); для 2.7.0 и 2.7.1 указать `--tag` и каталог 27 или 271.
+Для YAML указать OPENWRT_SPEC=yaml.
 
 ```sh
-make openwrt-guest-test BASELINE=build/baseline-271/base OPENWRT_SPEC=json \
+make openwrt-guest-test BASELINE=build/baseline-272/base OPENWRT_SPEC=json \
   SPLIFY2_SOURCE="$repo" OPENWRT_IMAGE="$images/openwrt-24.10.5-x86-64-generic-ext4-combined.img.gz"
 ```
 

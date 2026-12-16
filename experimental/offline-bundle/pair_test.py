@@ -123,7 +123,8 @@ def exercise(root, baseline, binary, host, assets):
     meta = json.loads((baseline/'baseline.json').read_text())
     archive = baseline/'rollback.tar'
     release = {'c635ca338fc07961d298f702c57d61bad4a58e23':'2.7.0',
-               '1510164aa0fcd1c9319c8d98608c44f8f37fbce7':'2.7.1'}[meta['commit']]
+               '1510164aa0fcd1c9319c8d98608c44f8f37fbce7':'2.7.1',
+               'fc4a70fd3df6b5ec03916c0b3f0b078fab38ae40':'2.7.2'}[meta['commit']]
     assert meta['tag'] == 'v'+release and meta['rollback'] == digest(archive)
     prefix, old, package, output = (root/name for name in ('prefix','gateway','package','staged'))
     prefix.mkdir(mode=0o700)

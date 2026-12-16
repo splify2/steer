@@ -27,7 +27,8 @@ NET1_FILES = NET1_HELPERS | {
     'legacy/libsteer-wolfssl.so.5.9.4',
 }
 NET1_271 = frozenset(name.replace('1.25.0-2', '1.25.0-3') for name in NET1_FILES)
-NET1_BY_RELEASE = {'2.7.0': NET1_FILES, '2.7.1': NET1_271}
+# 2.7.2 вернула серию ngtcp2 1.25.0-2: набор файлов тот же, что у 2.7.0, ось steer-crypto 2.3.
+NET1_BY_RELEASE = {'2.7.0': NET1_FILES, '2.7.1': NET1_271, '2.7.2': NET1_FILES}
 NET1_PATHS = NET1_FILES | NET1_271
 # Only these declarative kinds may be enabled in the paired LAN profile.
 TUNNELS = {'proxy': ('socks', 'http', 'shadowsocks', 'trojan', 'vmess'),

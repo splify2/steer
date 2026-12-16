@@ -23,7 +23,7 @@ NET = Path('plugins/net1/lib/libs2p-net.so.1')
 
 
 def libraries(tag):
-    series = {'v2.7.0': 2, 'v2.7.1': 3}[tag]
+    series = {'v2.7.0': 2, 'v2.7.1': 3, 'v2.7.2': 2}[tag]
     return (NET, Path('libsteer-wolfssl.so.5.9.4'), Path(f'libsteer-ngtcp2.so.1.25.0-{series}'))
 
 
@@ -91,7 +91,7 @@ def check(generation, expected, spec, old, libraries):
 def exercise(root, args, spec):
     archive = args.baseline / 'rollback.tar'
     tag = verified_tag(args.baseline)
-    released, current_libs = libraries(tag), libraries('v2.7.1')
+    released, current_libs = libraries(tag), libraries('v2.7.2')
     with tarfile.open(archive) as tf:
         tf.extractall(root / 'v27', filter='data')
     prefix = root / 'prefix'

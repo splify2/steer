@@ -193,7 +193,7 @@ def canonical(gateway, state, name, release, inventory):
             require(result.returncode == 0, 'gateway rejected the document')
             return decode(result.stdout)
         version = run('version', '--json')
-        require(version['core'] == release and version['crypto'] == {'2.7.0':'2.2','2.7.1':'3.0'}[release],
+        require(version['core'] == release and version['crypto'] == {'2.7.0':'2.2','2.7.1':'3.0','2.7.2':'2.3'}[release],
                 'gateway version mismatch')
         effective = run('spec', 'convert', '--json', '--spec', state / name)
         require(effective.get('version') == 2, 'expected a canonical v2 document')

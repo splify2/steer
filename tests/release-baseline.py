@@ -178,7 +178,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for evidence and local rollback")
     parser.add_argument("--reference", type=Path, help="directory of a previous build to compare")
-    parser.add_argument("--tag", choices=RELEASES, default="v2.7.0")
+    parser.add_argument("--tag", choices=RELEASES, default="v2.7.2")
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
