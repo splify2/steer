@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Проверка команд плагина и Go на локальном хабе без TUN."""
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -56,6 +57,19 @@ def bridge(tool, name, profile, upstream):
                 upstream.sendto(a, sender)
                 requester.settimeout(3)
                 assert requester.recv(4096) == a
+                if name == 'dns':
+                    for first,kind,rr,rcode in [(b'aa',1,2,0),(b'aa',28,1,0),(b'zz',1,0,3)]:
+                        query = q[:12]+b'\x02'+first+b'\x03lab\x03xst\0\0'+bytes([kind])+b'\0\1'
+                        requester.sendto(query,('127.0.0.1',port))
+                        ready = select.select([requester,upstream],[],[],3)[0]
+                        assert ready == [requester], 'внутреннее имя попало к резолверу или нет ответа'
+                        reply = requester.recv(4096)
+                        assert reply[:2]==query[:2] and reply[3]==rcode and reply[7]==rr
+                        assert reply[12:len(query)]==query[12:]
+                        if rr==2:
+                            assert reply.endswith(socket.inet_aton('10.77.0.1'))
+                        if kind==28:
+                            assert reply.endswith(socket.inet_pton(socket.AF_INET6,'fd00::1'))
                 return
             raise RuntimeError(f'{name} не передал запрос')
     finally:
@@ -64,7 +78,7 @@ def bridge(tool, name, profile, upstream):
 
 
 def check():
-    root = run(go, 'ca', 'init', 'root')
+    root = run(go, 'ca', 'init', 'root', 'lab')
     issuer = run(go, 'ca', 'init', 'issuer')
     parent = run(go, 'ca', 'intermediate', 'root', issuer, '31', '720h')
     assert Path('root').stat().st_mode & 0o777 == 0o600
@@ -73,13 +87,22 @@ def check():
     live, livepub = pair()
     active = run(go, "ca", "device", "issuer", livepub, "25", "24h", parent)
     known, remote = pair()[1], pair()[1]
-    cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', parent)
+    cert = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.lab.xst', parent)
     path = Path('objects').resolve()
     path.mkdir(mode=0o700)
     with socket.socket() as test:
         test.bind(('127.0.0.1', 0))
         port = test.getsockname()[1]
+    # Существующий транспорт плагина проверяем только на петле.
+    row = f'aa.lab.xst,{hpub},127.0.0.1:{port},auto,0,0,0,10.10.0.1,fd00::1,10.77.0.1'
+    rest = [f'n{i}.lab.xst,'+base64.b64encode(i.to_bytes(32,'big')).decode()+
+            f',192.0.2.1:{i},tcp,0,0,0' for i in range(1,256)]
+    run(go, 'ca','nodes','root',path/'nodes.xsn','24h',row,*rest)
+    run(go, 'ca','nodes','root','wrong.xsn','24h',row.replace('aa.', 'bb.'))
+    nodes = base64.b64encode((path/'nodes.xsn').read_bytes()).decode()
+    wrong = base64.b64encode(Path('wrong.xsn').read_bytes()).decode()
     Path('hub.conf').write_text(f"""[Interface]
+TLSMode = legacy
 PrivateKey = {host}
 Address = 10.77.0.1/24
 ListenPort = {port}
@@ -94,6 +117,15 @@ LosslessPort = {lossless.getsockname()[1]}
 PublicKey = {livepub}
 AllowedIPs = 10.77.0.254/32
 """)
+    # Обе подписи по отдельности действительны, но имя вне разрешённого поддерева.
+    run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.evillab.xst', parent, fail=True)
+    leaf = run(go, 'ca', 'hub', 'issuer', hpub, '31', '168h', 'aa.evillab.xst')
+    common = Path('hub.conf').read_text().replace(f'LosslessPort = {lossless.getsockname()[1]}\n','')
+    Path('common.conf').write_text(common)
+    Path('outside.conf').write_text(common.replace(cert,parent+leaf))
+    run(c, 'xsteer-check','--config','common.conf')
+    run(c, 'xsteer-check','--config','outside.conf',fail=True)
+    run(go,'check','outside.conf',fail=True)
     blob = os.urandom(196613)
     Path('blob').write_bytes(blob)
     digest = run(go, 'publish', path, 'blob')
@@ -119,6 +151,8 @@ AllowedIPs = 10.77.0.254/32
                 priv, key = pair()
                 profile = Path(label+'.conf')
                 profile.write_text(f"""[Interface]
+TLSMode = legacy
+# XNodes64 {nodes}
 PrivateKey = {priv}
 Address = 10.77.0.2/24
 ProviderRoot = {root}
@@ -127,7 +161,7 @@ Revoked = {known}
 [Peer]
 PublicKey = {hpub}
 AllowedIPs = 10.77.0.0/24
-Endpoint = 127.0.0.1:{port}
+Endpoint = aa.lab.xst
 """)
                 dest = Path(label+'.issued')
                 prefix = 'xsteer-' if tool == c else ''
@@ -140,7 +174,25 @@ Endpoint = 127.0.0.1:{port}
                 assert not dest.exists()
                 chain = run(go, 'ca', 'device', 'issuer', key, '27', '24h', parent)
                 run(go, 'approve', path, key, chain, '10.77.0.7/24')
+                # Валидная подпись каталога и тот же ключ. У сервера другое имя.
+                renamed = Path(label+'.renamed')
+                renamed.write_text(profile.read_text().replace(nodes,wrong).replace('aa.lab.xst','bb.lab.xst'))
+                run(tool, prefix+'enroll',renamed,dest,fail=True)
+                assert not dest.exists()
                 run(*enroll)
+                assert 'TLSMode = legacy' in dest.read_text()
+                assert 'Endpoint = aa.lab.xst' in dest.read_text()
+                if proto=='tcp':
+                    exported=run(go,'link',dest)
+                    assert len(exported)==87478
+                    copy=Path(label+'.import')
+                    run(c,'xsteer-bootstrap',copy,data=exported+'\n')
+                    assert 'Endpoint = aa.lab.xst' in copy.read_text()
+                    back = run(c,'xsteer-link',copy)
+                    assert len(back)==87478
+                    returned=Path(label+'.returned')
+                    run(go,'bootstrap',returned,data=back+'\n')
+                    assert 'Endpoint = aa.lab.xst' in returned.read_text()
                 assert '10.77.0.7/24' in dest.read_text()
                 for checker in ((go, 'check'), (c, 'xsteer-check', '--config')):
                     assert priv not in run(*checker, dest)

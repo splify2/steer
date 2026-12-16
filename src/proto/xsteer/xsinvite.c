@@ -44,7 +44,7 @@ int xs_invite_open(const char *link, const char *pin, uint8_t *body, size_t *siz
     const char *p = link + sizeof(PREFIX)-1;
     size_t n = strlen(p), used = 0;
     uint8_t raw[XS_PROFILE_PAD + 64];
-    if (n != 299 && n != XS_INVITE_MAX - (sizeof(PREFIX)-1)) return -1;
+    if (n!=299 && n!=640 && n!=2816 && n != XS_INVITE_MAX - (sizeof(PREFIX)-1)) return -1;
     unsigned bits = 0, acc = 0;
     for (; *p; p++) {
         const char *v = strchr(alphabet, *p);
@@ -63,7 +63,7 @@ int xs_invite_open(const char *link, const char *pin, uint8_t *body, size_t *siz
     sc_aead_free(&a);
     if (bad) goto done;
     size_t len = ((size_t)msg[1] << 8) | msg[2];
-    if (!len || len > n-3 || (n == 160 ? (msg[0] != 1 || len != 102) : msg[0] != 2)) goto done;
+    if (!len || len > n-3 || ((n==160 || n==416) ? (msg[0]!=1 || len<102 || len>355) : msg[0] != 2)) goto done;
     for (size_t j = len+3; j < n; j++) if (msg[j]) goto done;
     memcpy(body,msg+3,len);
     *size = len;
@@ -81,17 +81,18 @@ int xs_invite_export(const struct xs_conf *c, const struct xs_secrets *sec, char
     if (!c->trust.chain_n || xc_random(raw,48) ||
         xs_conf_render(c,sec,(char *)raw+51,XS_PROFILE_PAD-2,err,sizeof err)) goto done;
     size_t n = strlen((char *)raw+51);
+    size_t pad=n<=2045?2048:XS_PROFILE_PAD;
     raw[48] = 2;
     raw[49] = (uint8_t)(n >> 8);
     raw[50] = (uint8_t)n;
     if (derive(&a,raw,getenv("XSTEER_PIN"))) goto done;
-    rc = sc_aead_seal(&a,raw+32,PREFIX,sizeof(PREFIX)-1,raw+48,XS_PROFILE_PAD,raw+48+XS_PROFILE_PAD);
+    rc = sc_aead_seal(&a,raw+32,PREFIX,sizeof(PREFIX)-1,raw+48,pad,raw+48+pad);
     sc_aead_free(&a);
     if (rc) goto done;
     memcpy(out,PREFIX,sizeof(PREFIX)-1);
     out += sizeof(PREFIX)-1;
     unsigned acc = 0, bits = 0;
-    for (size_t i = 0; i < sizeof raw; i++) {
+    for (size_t i = 0; i < pad+64; i++) {
         acc = (acc << 8) | raw[i];
         bits += 8;
         while (bits >= 6) *out++ = alphabet[(acc >> (bits -= 6)) & 63];
