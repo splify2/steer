@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "xsservice.h"
+#include "xspath.h"
 #include "xslink.h"
 #include "xsquic.h"
 #include "xscmd.h"
@@ -283,24 +284,74 @@ static int loop_socket(int port, int server) {
     return fd;
 }
 
-int xs_dns_serve(struct xs_session *s, int port) {
+/* Вся зона xst локальна, включая отрицательные ответы. */
+static size_t local_dns(const struct xs_conf *c,const uint8_t *q,size_t end,uint8_t *r) {
+    char name[256]={0};
+    size_t off=0;
+    int bad=0;
+    for (size_t i=12;q[i];) {
+        size_t len=q[i++];
+        if (off) name[off++]='.';
+        for (size_t j=0;j<len;j++) {
+            unsigned char ch=q[i++];
+            if (!ch || ch=='.') bad=1;
+            name[off++]=(char)((ch>='A' && ch<='Z') ? ch+32 : ch);
+        }
+    }
+    if (strcmp(name,"xst") && (off<4 || strcmp(name+off-4,".xst"))) return 0;
+    memcpy(r,q,end);
+    r[10]=r[11]=0; /* В ответе нет дополнительной записи OPT запроса. */
+    r[2]=0x84|(q[2]&1);
+    r[3]=3;
+    unsigned type=((unsigned)q[end-4]<<8)|q[end-3];
+    struct xp_list *list=malloc(sizeof(*list));
+    uint8_t *raw=malloc(XP_MAX);
+    if (!bad && c && list && raw && xp_load(list,raw,c)) {
+        for (unsigned i=0;i<list->count;i++) {
+            struct xp_node *v=&list->node[i];
+            if (strcmp(name,v->name)) continue;
+            r[3]=0;
+            for (unsigned j=0;j<3;j++) {
+                if (!(v->flags&(1u<<j)) || type!=(j==1?28u:1u)) continue;
+                size_t size=j==1?16:4;
+                uint8_t hdr[12]={192,12,0,(uint8_t)type,0,1,0,0,0,0,0,(uint8_t)size};
+                memcpy(r+end,hdr,12);
+                memcpy(r+end+12,v->ip[j],size);
+                end+=12+size;
+                r[7]++;
+            }
+            break;
+        }
+    }
+    free(raw);
+    free(list);
+    return end;
+}
+
+int xs_dns_serve(struct xs_session *s, const struct xs_conf *c) {
+    int port=c->resolver_port;
     if (s->channel.mask != XS_DNS || s->channel.mode) return -1;
-    int fd = loop_socket(port, 0);
-    if (fd < 0) return -1;
+    int fd=port ? loop_socket(port,0) : -1;
     int count = 0;
     while (count < 256) {
         uint8_t op, *q, buf[4097];
         size_t n;
         uint32_t id;
-        if (read_frame(s, &op, &id, &q, &n) || op != 1 || !dns_question(q, n) ||
-            send(fd, q, n, 0) != (ssize_t)n) break;
+        if (read_frame(s,&op,&id,&q,&n) || op!=1 || !dns_question(q,n)) break;
+        size_t local=local_dns(c,q,dns_question(q,n),buf);
+        if (local) {
+            if (emit(s,2,id,buf,local)) break;
+            count++;
+            continue;
+        }
+        if (fd<0 || send(fd,q,n,0)!=(ssize_t)n) break;
         struct pollfd f = { .fd = fd, .events = POLLIN };
         if (poll(&f, 1, 2000) <= 0) break;
         ssize_t k = recv(fd, buf, sizeof(buf), 0);
         if (k <= 0 || !dns_answer(q, n, buf, (size_t)k) || emit(s, 2, id, buf, (size_t)k)) break;
         count++;
     }
-    close(fd);
+    if (fd>=0) close(fd);
     return count ? 0 : -1;
 }
 

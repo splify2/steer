@@ -1943,7 +1943,7 @@ static void *v2_accept(void *arg) {
     struct v2_peer *p = calloc(1, sizeof(*p));
     uint16_t mask = XS_TUN | XS_LINK;
     if (*g_conf.service_dir) mask |= XS_DOWN;
-    if (g_conf.resolver_port) mask |= XS_DNS;
+    if (g_conf.resolver_port || *g_conf.service_dir || g_conf.nodes_n) mask |= XS_DNS;
     uint64_t until=0;
     static _Atomic int active;
     if (!p) { close(fd); goto done; }
@@ -1965,7 +1965,7 @@ static void *v2_accept(void *arg) {
         if (++active<=8) {
             if (p->s.channel.mode>=XS_MESH && (!until || p->s.channel.mode==XS_TEST_PATH))
                 inner=xp_serve(&p->s,&g_conf,&g_sec,until!=0);
-            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,g_conf.resolver_port);
+            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,&g_conf);
             else if (!until) xs_service_serve(&p->s,&g_conf);
         }
         active--;
@@ -2057,11 +2057,11 @@ static void v2_status(const struct v2_table *t) {
         char key[XS_KEY_B64+1];
         xs_key_encode(p->s.key,key);
         fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,p->s.conn_id);
-        struct xp_cap cap={.cpu=xp_cpu(p->s.tx.aead),.limit=g_conf.link_kbps};
-        xp_status(f,&p->remote,cap);
+        xp_status(f,&p->remote,p->meter.local);
         fputc('}',f);
         comma=1;
     }
+    xp_links(f,comma);
     fputs("}\n",f);
     int ok=!ferror(f);
     if (!fclose(f) && ok) rename(tmp,path);
@@ -2080,6 +2080,11 @@ static int v2_hub(struct tun_dev *tun) {
     }
     struct v2_table t = { .tun = tun };
     long long next_status=0;
+    if (*g_conf.service_dir && xs_path_allowed(&g_conf.trust)) {
+        static struct xp_dial d={.conf=&g_conf,.sec=&g_sec};
+        pthread_t th;
+        if (!pthread_create(&th,NULL,xp_mesh_loop,&d)) pthread_detach(th);
+    }
     struct pollfd f[3 + V2_SLOTS] = {
         { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
         { .fd = tun->fd, .events = POLLIN }

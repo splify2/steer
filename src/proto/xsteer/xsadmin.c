@@ -87,7 +87,7 @@ static int provider_check(const struct xs_conf *c, struct xs_secrets *sec, int h
         return -1;
     }
     printf("цепочка %zu, роль %u, службы 0x%04x, действует до %llu Unix\n",
-           c->trust.chain_n / XS_CERT_SIZE, cert.role, cert.rights, (unsigned long long)cert.end);
+           cert.count, cert.role, cert.rights, (unsigned long long)cert.end);
     return 0;
 }
 
@@ -174,7 +174,7 @@ int cmd_xsteer_link(const char *what, const char *name) {
     } else {
         if (c.trust.enabled) {
             rc = xs_invite_export(&c,&sec,out);
-            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 2045 байт и поддержка выбранного PIN");
+            if (rc) snprintf(err,sizeof err,"Нужен сертификат, профиль до 65535 байт и поддержка выбранного PIN");
         } else {
             rc = -1;
             snprintf(err,sizeof err,"Новые ссылки требуют сертификат xsteer 2");
