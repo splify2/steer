@@ -271,7 +271,7 @@ const char *group_by_name(int b) {
  * сдвигала бы границы, и сайты живых членов переезжали бы на соседа от чужого отказа. Вернулся член
  * — карта снова основная, и его сайты — снова на нём. Чистая функция: её зовут компилятор (карта
  * при apply — все члены живы) и сторож (карта по живым), а сверяет стенд. */
-static void bal_split(const unsigned *w, size_t n, unsigned *cnt, unsigned *rem) {
+static void bal_split(const uint8_t *w, size_t n, uint8_t *cnt, uint16_t *rem) {
     unsigned total = 0, used = 0;
     for (size_t k = 0; k < n; k++) total += w[k];
     memset(cnt, 0, n * sizeof(*cnt));
@@ -296,18 +296,19 @@ void group_balance_slots(const struct group_cfg *g, const unsigned char *alive,
                          unsigned char owner[GROUP_BAL_SLOTS]) {
     size_t n = g->members_n;
     memset(owner, 0xff, GROUP_BAL_SLOTS);
-    /* Рабочие массивы — по числу членов, одним куском (w, cnt, rem, keep). Членов больше слотов у
-     * balance не бывает (group_seal), но функция чистая и от этого не зависит. */
-    unsigned *buf = n ? (unsigned *)calloc(4 * n, sizeof(unsigned)) : NULL;
-    if (!buf) return;
-    unsigned *w = buf, *cnt = buf + n, *rem = buf + 2 * n, *keep = buf + 3 * n;
+    /* group_seal ограничивает число членов. Все четыре массива занимают
+     * 600 байт, отказ calloc больше не выглядит как уход всех членов.
+     * Остаток меньше суммы весов (не более 120 × 100). */
+    if (!n || n > GROUP_BAL_SLOTS) return;
+    uint8_t w[GROUP_BAL_SLOTS], cnt[GROUP_BAL_SLOTS], keep[GROUP_BAL_SLOTS] = {0};
+    uint16_t rem[GROUP_BAL_SLOTS];
     /* Основная раскладка: все живы. */
     for (size_t k = 0; k < n; k++) w[k] = g->weight[k] ? g->weight[k] : 1u;
     bal_split(w, n, cnt, rem);
     size_t s = 0;
     for (size_t k = 0; k < n; k++)
         for (unsigned c = 0; c < cnt[k] && s < GROUP_BAL_SLOTS; c++) owner[s++] = (unsigned char)k;
-    if (!alive) { free(buf); return; }
+    if (!alive) return;
     /* Доли живых; слоты основной раскладки остаются у хозяина, пока его доля не набрана. */
     for (size_t k = 0; k < n; k++)
         if (!alive[k]) w[k] = 0;
@@ -326,7 +327,6 @@ void group_balance_slots(const struct group_cfg *g, const unsigned char *alive,
         owner[s] = (unsigned char)k;
         keep[k]++;
     }
-    free(buf);
 }
 
 /* Имена объектов balance в таблице движка — по номеру таблицы выхода из реестра, а не по имени:

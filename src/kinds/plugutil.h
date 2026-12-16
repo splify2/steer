@@ -4,7 +4,9 @@
 #ifndef STEER_PLUGUTIL_H
 #define STEER_PLUGUTIL_H
 
+#include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +18,14 @@ struct sbuf { char *p; size_t n, cap; int oom; };
 
 static inline void sb_put(struct sbuf *b, const char *s, size_t n) {
     if (b->oom) return;
-    if (b->n + n + 1 > b->cap) {
+    if (n >= PTRDIFF_MAX || b->n >= PTRDIFF_MAX - n) { b->oom = 1; return; }
+    size_t need = b->n + n + 1;
+    if (need > b->cap) {
         size_t nc = b->cap ? b->cap : 256;
-        while (nc < b->n + n + 1) nc *= 2;
+        while (nc < need) {
+            if (nc > PTRDIFF_MAX / 2) { nc = need; break; }
+            nc *= 2;
+        }
         char *np = realloc(b->p, nc);
         if (!np) { b->oom = 1; return; }
         b->p = np;
@@ -74,11 +81,13 @@ static inline char *slurp(const char *path, size_t *len) {
             cap *= 2;
         }
         size_t got = fread(buf + n, 1, cap - 1 - n, f);
+        if (ferror(f)) { free(buf); buf = NULL; errno = EIO; break; }
         if (!got) break;
         n += got;
     }
+    int saved = errno;
     fclose(f);
-    if (!buf) return NULL;
+    if (!buf) { errno = saved; return NULL; }
     buf[n] = '\0';
     if (len) *len = n;
     return buf;
@@ -101,7 +110,6 @@ static inline int vec_add(char ***v, size_t *n, const char *s) {
 
 
 /* ---- файлы ---- */
-#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>

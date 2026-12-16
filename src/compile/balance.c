@@ -92,22 +92,21 @@ static void mark_chain(struct nft_table *t, const struct spec *sp, const struct 
 /* Правила восстановления: соединение уже на листе x — сразу в его цепочку метки. Листья вложенных
  * balance — тоже (соединение, раз попавшее на член внутренней группы, остаётся там). */
 static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct spec *sp,
-                          const struct output *g, int depth) {
+                          const struct output *g, unsigned char *seen) {
     const struct group_cfg *gc = out_group(g);
-    for (size_t k = 0; gc && k < gc->members_n && (size_t)depth <= sp->out_n; k++) {
-        const struct output *m = spec_out(sp, gc->members[k]);
+    for (size_t k = 0; !t->rs->oom && gc && k < gc->members_n; k++) {
+        unsigned idx = gc->members[k];
+        if (spec_is_named(idx)) {
+            if (seen[idx]) continue;
+            seen[idx] = 1;
+        }
+        const struct output *m = spec_out(sp, idx);
         if (is_balance(m)) {
-            restore_rules(t, c, sp, m, depth + 1);
+            restore_rules(t, c, sp, m, seen);
             continue;
         }
-        char name[32], cond[64];
+        char name[32];
         group_mark_chain(m, name, sizeof(name));
-        /* Лист, достижимый двумя путями (напрямую и через вложенную), — одно правило. */
-        snprintf(cond, sizeof(cond), "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), m->mark);
-        int dup = 0;
-        for (const struct nft_rule *q = c->rules; q && !dup; q = q->next)
-            if (ir_rule_has(q, cond)) dup = 1;
-        if (dup) continue;
         struct nft_rule *r = ir_rule(c);
         ir_x(r, "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), m->mark);
         ir_x(r, "goto %s", name);
@@ -118,7 +117,7 @@ static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct
 static void build_one(struct nft_table *t, const struct spec *sp, const struct output *g, int depth, int live) {
     char chain[32], map[32], fall[32];
     group_bal_chain(g, chain, sizeof(chain));
-    if (ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
+    if (t->rs->oom || ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
     group_bal_map(g, map, sizeof(map));
     group_mark_chain(g, fall, sizeof(fall));
     const struct group_cfg *gc = out_group(g);
@@ -146,6 +145,7 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     }
 
     struct nft_chain *c = ir_chain_add(t, ir_strdup(t->rs, chain));
+    if (!c) return;
     /* IPv6. Группа несёт IPv6, только если его несут все члены (свойства группы — пересечение,
      * KC_IPV6): тогда IPv6 раздаётся той же картой и держится той же меткой соединения, а метка
      * члена ведёт в его таблицу IPv6 (ip -6 rule члена). Иначе IPv6 группы — в метку самой группы
@@ -158,7 +158,12 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
         ir_x(r6, "goto %s", fall);
         ir_comment(r6, "steer-balance-v6:%s", g->name);
     }
-    restore_rules(t, c, sp, g, 0);
+    /* Одна метка на именованный выход. Повторно достижимый лист и вся
+     * повторная ветвь уже учтены в этой цепочке. */
+    unsigned char *seen = calloc(sp->out_n, 1);
+    if (!seen) { t->rs->oom = 1; return; }
+    restore_rules(t, c, sp, g, seen);
+    free(seen);
     struct nft_rule *r;
     if (gc->pick != PICK_BALANCE) {
         /* Закрепляющая группа: один слот — текущий член. */

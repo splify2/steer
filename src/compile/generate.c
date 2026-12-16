@@ -39,7 +39,7 @@ static void sb_add(struct sbuf *b, const char *fmt, ...) {
     va_copy(cp, ap);
     int k = vsnprintf(probe, sizeof(probe), fmt, cp);
     va_end(cp);
-    if (k < 0) { va_end(ap); return; }
+    if (k < 0) { b->oom = 1; va_end(ap); return; }
     if (b->n + (size_t)k + 1 > b->cap) {
         size_t nc = b->cap ? b->cap : 256;
         while (nc < b->n + (size_t)k + 1) nc *= 2;
@@ -404,11 +404,13 @@ static int ctr_grow(struct ctrtab *t) {
     struct ctr *nv = realloc(t->v, nc * sizeof(*nv));
     if (!nv) return -1;
     t->v = nv;
-    t->cap = nc;
     size_t ns = 4;
     while (ns < 2 * nc) ns *= 2;
     uint32_t *sl = calloc(ns, sizeof(*sl));
     if (!sl) return -1;
+    /* Пока индекс прежний, оставляем прежний предел вставки: в нём
+     * всегда нужно свободное место для завершения поиска. */
+    t->cap = nc;
     free(t->slot);
     t->slot = sl;
     t->slots = ns;
@@ -487,8 +489,12 @@ void counters_load(void) {
     static const char *const chains[] = {
         "ingress_mark", "prerouting_mark", "postrouting_down", "output_mark", "input_down",
     };
-    nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
-                    ctr_take, NULL);
+    if (nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
+                        ctr_take, NULL) != 0) {
+        /* В оборванном дампе у канала может не хватать части правил. */
+        ctr_reset(&g_ctr[0]);
+        ctr_reset(&g_ctr[1]);
+    }
 }
 
 /* Найти прежнее значение. -1 — канала в ядре не было (первый apply или новый канал). */
@@ -1108,7 +1114,7 @@ static void ingress_trust(struct nft_table *t, struct nft_chain *pm, const struc
            STEER_INGRESS_SEEN);
     /* Различных меток — не больше, чем выходов в спеке (плюс донор IPv6, который тоже выход). */
     uint32_t *keys = malloc((sp->out_n + 1) * sizeof(*keys));
-    if (!keys) { sb_free(&b); return; }
+    if (!keys) { t->rs->oom = 1; sb_free(&b); return; }
     size_t nk = 0;
     int ct = 0;
     /* Последним — донор IPv6: его метку ставит и правило «всё несовпавшее из префикса»
@@ -1225,7 +1231,8 @@ static int build_mark(struct nft_table *t, const struct spec *sp, const struct g
                                                  "filter", 10);
         struct sbuf d = { .n = 0 };
         devs_text(&d, devs, nd);
-        ir_chain_devices(ic, sb_str(&d));
+        if (d.oom) t->rs->oom = 1;
+        else ir_chain_devices(ic, sb_str(&d));
         sb_free(&d);
         if (sp->dns.mesh_clients) {
             const char *mesh = "iifname { " MESH_NFT_NAMES " }";
@@ -1442,7 +1449,7 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
     uint32_t *marks = malloc((sp->out_n ? sp->out_n : 1) * sizeof(*marks));
     const char **names = malloc((sp->out_n ? sp->out_n : 1) * sizeof(*names));
     size_t n = 0;
-    if (!marks || !names) { free(marks); free(names); return; }
+    if (!marks || !names) { t->rs->oom = 1; free(marks); free(names); return; }
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         if (group_is_local(g)) continue;
@@ -1537,11 +1544,14 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
 struct guard_list { const char **v; size_t n, cap; int oom; };
 
 static void guard_devs(const struct spec *sp, const struct output *o, struct guard_list *d,
-                       size_t depth) {
-    if (depth > sp->out_n) return;      /* группы без кругов вкладываются не глубже, чем их всего */
+                       unsigned char *seen) {
+    if (d->oom) return;
     if (out_group(o)) {
+        size_t i = spec_out_idx(sp, o);
+        if (i >= sp->out_n || seen[i]) return;
+        seen[i] = 1;
         size_t mn = out_members_n(sp, o);
-        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, depth + 1);
+        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, seen);
         return;
     }
     if (!o->device[0]) return;
@@ -1576,8 +1586,9 @@ static void guard_use(const struct spec *sp, const struct output *o, unsigned ch
 static int has_tcp_redir(const struct spec *sp);
 
 static void build_guard(struct nft_table *t, const struct spec *sp, const struct groups *gr) {
-    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 1);
-    if (!used) return;
+    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 2);
+    if (!used) { t->rs->oom = 1; return; }
+    unsigned char *seen = used + sp->out_n;
     struct guard_list dl = {0};
     for (size_t i = 0; i < gr->n; i++) guard_use(sp, out_by_name(sp, gr->g[i].out), used, 0);
     for (size_t i = 0; i < sp->out_n; i++)
@@ -1598,7 +1609,9 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
         const struct output *o = &sp->out[i];
         if (!used[i] || !out_has_device(o) || !o->mark || !o->table) continue;
         dl.n = 0;
-        guard_devs(sp, o, &dl, 0);
+        if (out_group(o)) memset(seen, 0, sp->out_n);
+        guard_devs(sp, o, &dl, seen);
+        if (dl.oom) { t->rs->oom = 1; break; }
         const char *const *devs = dl.v;
         size_t nd = dl.n;
         if (!nd) continue;
@@ -2045,8 +2058,10 @@ static int local_who(struct nft_rule *r, const struct group *g, struct err *e) {
     sb_add(&b, "%s", one ? "meta skuid " : "meta skuid { ");
     for (size_t i = 0; i < g->from_n; i++) {
         unsigned lo, hi;
-        if (from_uid_range(g->from[i], &lo, &hi) != 0)
+        if (from_uid_range(g->from[i], &lo, &hi) != 0) {
+            sb_free(&b);
             return err_setf(e, "compile.group_bad_uid", "группа %s: негодный UID", g->name);   /* спека это уже отвергла */
+        }
         if (lo == hi) sb_add(&b, "%s%u", i ? ", " : "", lo);
         else sb_add(&b, "%s%u-%u", i ? ", " : "", lo, hi);
     }
@@ -2174,7 +2189,7 @@ static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
             ir_comment(r, "steer-v6:%s", g->name);
             continue;
         }
-        local_verdict(r, sp, o, 0, g->name);
+        local_verdict(r, sp, o, !(g->fam & 1), g->name);
         ir_comment(r, "steer:%s", g->name);
     }
 
@@ -2432,13 +2447,14 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
             return err_setf(e, "compile.override_port_realip", "группа %s: override_port у списка — только с dns.mode fakeip, а у "
                            "канала realip", gr->g[i].name);
     struct nft_table *t = ir_table_add(rs, NFT_FAM_INET, nft_table());
+    if (!t) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     build_group_sets(t, gr);
     build_v6donor_set(t, sp);
-    torrent_emit(t, gr);
+    torrent_emit(t, gr, spec_mark_write_mask(sp));
     if (build_mark(t, sp, gr, e) != 0) return -1;
     /* Группы balance: цепочки, карты и цепочки меток (compile/balance.c). Без таких групп — ничего,
      * и текст прежний до байта. */
-    if (nft_emit_balance(t, sp, gr, live_groups) != 0) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
+    if (rs->oom || nft_emit_balance(t, sp, gr, live_groups) != 0) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     if (plat()->local_channels && has_local(gr) && nft_emit_output_mark(rs, sp, gr, e) != 0)
         return -1;
     build_failopen(t, sp);
@@ -2450,6 +2466,7 @@ int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
     /* Построители видов (kind_ops.emit): по видам, в порядке реестра, поэтому все цепочки
      * видов в тексте стоят раньше цепочки моста, в каком бы порядке выходы ни шли в спеке
      * (kind.c: kind_emit_all). */
+    if (rs->oom) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     if (kind_emit_all(rs, sp, e) != 0) return -1;
     build_dns_redirect(t, sp);
     build_tcp_redir(t, sp);

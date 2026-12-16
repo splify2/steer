@@ -89,6 +89,14 @@ if [ "${TORRENT_RECORD:-0}" = 1 ]; then
 fi
 check "снимок nft: окно, сигнатуры, память, вердикт и сохранение метки" \
     "$(cat "$HERE/golden/torrent-rules.nft")" "$rules"
+# При mesh в ct mark остаются биты соседей. По ним нельзя ни пропускать
+# выход block, ни считать прямое соединение уже открытым через туннель.
+sed -i '/^version:/a dns: { mesh_clients: true }' "$tmp/s.yaml"
+mesh="$(dry)"
+check "mesh: block сверяет только поле выхода на forward и output" 4 \
+    "$(printf '%s\n' "$mesh" | grep 'steer:block:blk' | grep -c 'ct mark and 0x0f000000 == ')"
+check "mesh: torrent direct не считает чужие биты меткой выхода" 2 \
+    "$(printf '%s\n' "$mesh" | sed -n '/chain torrent_direct_hit {/,/^    }$/p' | grep -c 'ct mark and 0x0f000000 != 0x00000000')"
 # Правило без ключа своей группы не теряет: его трафик в распознавание не идёт.
 spec '  - { name: a, to: [a], out: wg1 }
   - { name: rest, to: all, out: wg0, torrent: block }'

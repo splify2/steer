@@ -26,6 +26,7 @@
 #include "spec.h"
 #include "device_check.h"
 #include "unit.h"
+#include "memcap.h"
 
 static char g_tmp[256];
 static struct spec g_spec;
@@ -55,6 +56,38 @@ static int load(const char *tmpl) {
         return -1;
     }
     return 0;
+}
+
+/* Второй разбор начинается, когда первый уже прочитал каналы, но ещё
+ * не проверил их allow_all. Контексты не должны освобождать друг друга. */
+static int nested;
+int __real_spec_check_outputs(const struct spec *, const char *, int *, struct err *);
+int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad, struct err *e) {
+    if (nested) {
+        int v = nested;
+        nested = 0;
+        struct spec inner = {0};
+        char path[512];
+        snprintf(path, sizeof(path), "%s/spec.json", g_tmp);
+        if (v == 2) {
+            FILE *f = fopen(path, "w");
+            if (!f) exit(2);
+            fputs("version: 2\n", f);
+            fclose(f);
+        }
+        int rc = load_spec(path, &inner, e);
+        spec_release(&inner);
+        if (rc) return -1;
+    }
+    return __real_spec_check_outputs(sp, word, bad, e);
+}
+
+static int nested_v1(void *arg) {
+    (void)arg;
+    nested = 1;
+    int rc = load("{\"schema\":1,\"outputs\":{\"d\":{\"kind\":\"direct\"}},"
+                  "\"channels\":[{\"name\":\"a\",\"out\":\"d\",\"match\":{\"any\":true,\"allow_all\":true}}]}");
+    return rc || nested ? -1 : 0;
 }
 
 static int has(const char *needle) { return strstr(g_msg, needle) != NULL; }
@@ -295,6 +328,10 @@ static void t_groups(void) {
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg0\"]}},"
         "\"channels\":[]}"));
     check("… прежним текстом", 1, has("указано дважды"));
+    check("запасное устройство пула ведёт в LAN — отказ", -1, load(
+        "{\"schema\":2,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"br-lan\"]}}}"));
+    check("… названы выход и запасное устройство", 1,
+          !strcmp(g_code, "spec.device_is_lan") && has("p ведёт в br-lan"));
 
     check("пул с obfs — отказ", -1, load(
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"],"
@@ -702,6 +739,46 @@ static void t_set_name_twin(void) {
 /* Строка списка: годный адрес, имя или испорченный адрес (parse.c, «что такое строка списка»).
  * Компилятор берёт только годные (spec_line_family), резолвер не берёт ничего адресного по форме
  * (spec_line_is_addr) — испорченную строку не берёт никто, и в текст nft она не попадает. */
+static void t_overlap(void) {
+    /* A, B, A: последнее правило нельзя поднимать над B у общего клиента. */
+    char from[2][1][64] = { { "uid:10000-10010" }, { "uid:10010" } };
+    struct output out[] = { { .name = "A" }, { .name = "B" } };
+    struct spec_client clients[] = { { .from = from[0], .from_n = 1 }, { .from = from[1], .from_n = 1 } };
+    unsigned idx[] = {0, 1};
+    struct spec_rule rules[] = { { .clients = &idx[0], .clients_n = 1 },
+                                 { .clients = &idx[1], .clients_n = 1, .out = 1 },
+                                 { .clients = &idx[0], .clients_n = 1 } };
+    struct spec s = { .rule = rules, .rule_n = 3, .client = clients, .out = out };
+    int *seg = rule_segs(&s);
+    check("UID на границе диапазона — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[1][0], "uid:10011-10020");
+    seg = rule_segs(&s);
+    check("соседние диапазоны UID — одна группа A", 0, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[0][0], "a:b:c:d:e:f");
+    strcpy(from[1][0], "0A:0B:0C:0D:0E:0F");
+    seg = rule_segs(&s);
+    check("короткая и полная запись одного MAC v1 — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+}
+
+static void t_dns_url(void) {
+    static const char *const bad[] = {
+        "tls://[dns.example]", "udp://[192.0.2.1]", "tcp://192.0.2.1:+53",
+        "https://example.org: 443/dns-query", "tls://dns.example?test",
+        "https://dns.example/dns query", "https://dns.example/a\r\nb",
+        "https://dns.example/dns-query#tail", "h3://user@dns.example/x"
+    };
+    struct spec_dns_up u = {0};
+    char why[160];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        check("испорченный адрес DNS — отказ", -1, dnsurl_parse(bad[i], &u, why, sizeof(why)));
+    check("IPv6 в скобках и запрос в пути DoH", 0,
+          dnsurl_parse("https://[2001:db8::1]:8443/dns-query?x=3", &u, why, sizeof(why)));
+    check_str("запрос сохранён", "/dns-query?x=3", u.path);
+}
+
 static void t_line_class(void) {
     static const struct { const char *s; int fam, shaped; } T[] = {
         { "1.1.1.1", 4, 1 }, { "8.8.8.0/24", 4, 1 }, { "0.0.0.0/0", 4, 1 }, { "10.0.0.5/32", 4, 1 },
@@ -783,19 +860,83 @@ static void t_names(void) {
           load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  -vpn: { kind: interface, device: wg0 }\n"));
 }
 
+static void t_registry_bad(void) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    FILE *f = fopen(p, "w");
+    if (!f) exit(2);
+    fputs("a 100000 305\nb 100000 306\nc 200000 305\nd 300000 -1\n"
+          "e 400000 300лишнее\nоборвано\nf 500000 308\n", f);
+    fclose(f);
+    check("повреждённые записи не мешают загрузке", 0,
+          load("version: 2\noutputs:\n"
+               "  a: {kind: interface, device: wg0}\n  b: {kind: interface, device: wg1}\n"
+               "  c: {kind: interface, device: wg2}\n  d: {kind: interface, device: wg3}\n"
+               "  e: {kind: interface, device: wg4}\n  f: {kind: interface, device: wg5}\n"));
+    if (g_spec.out_n != 6) return;
+    const struct output *o = g_spec.out;
+    check("первая пара сохранена", 1, o[0].mark == 0x100000 && o[0].table == 305);
+    check("двум выходам не выдана одна метка", 1, o[0].mark != o[1].mark);
+    check("двум выходам не выдана одна таблица", 1, o[0].table != o[2].table);
+    check("отрицательная таблица отброшена", 1, o[3].table >= 300);
+    check("часть числа не становится таблицей", 1, o[4].table != 300);
+    check("после обрыва читается следующая пара", 1, o[5].mark == 0x500000 && o[5].table == 308);
+}
+
+static void t_registry_readers(void) {
+    char p[320], q[320], line[128];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    snprintf(q, sizeof(q), "%s/steer.conf", g_tmp);
+    check("реестр первого выхода", 0, load("version: 2\noutputs: {old: {kind: interface, device: wg1}}\n"));
+    FILE *reg = fopen(p, "r"), *rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("смена выхода в реестре", 0, load("version: 2\noutputs: {fresh: {kind: interface, device: wg2}}\n"));
+    check("открытый реестр не меняется под читателем", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "old ", 4));
+    check("открытые имена таблиц не меняются под читателем", 1,
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_old\n"));
+    fclose(reg);
+    fclose(rt);
+    reg = fopen(p, "r");
+    rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("новый читатель видит новую пару", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "fresh ", 6) &&
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_fresh\n"));
+    fclose(reg);
+    fclose(rt);
+}
+
 int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
+    steer_set_rt_tables_dir(g_tmp);
+    check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
+    nested = 2;
+    check("второй разбор v2 сохраняет отложенный отказ первого", 1,
+          load("version: 2\nlists: {a: {domains: [a.example]}}\n") == -1 &&
+          !strcmp(g_code, "spec.unsup_inline_list") && !nested);
     t_reserved_device();
     t_rules();
     t_groups();
     t_set_name_twin();
+    t_overlap();
     t_v2();
     t_groups_v2();
     t_pick();
+    t_dns_url();
     t_line_class();
     t_names();
+    t_registry_bad();
+    t_registry_readers();
+    char long_dir[512];
+    memset(long_dir, 'x', sizeof(long_dir)-1);
+    long_dir[sizeof(long_dir)-1] = 0;
+    steer_set_state_dir(long_dir);
+    struct err e = {0};
+    check("путь реестра не усекается", -1, registry_assign(&g_spec, &e));
+    steer_set_state_dir(g_tmp);
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_tmp);
     if (system(cmd) != 0) fprintf(stderr, "modelmatch: не убран %s\n", g_tmp);

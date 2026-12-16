@@ -496,8 +496,8 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
             const struct ynode *it = item(ud, i);
             char one[64];
             unsigned lo, hi;
-            snprintf(one, sizeof(one), "uid:%.50s", it->str);
-            if (from_uid_range(one, &lo, &hi) != 0)
+            int len = snprintf(one, sizeof(one), "uid:%s", it->str);
+            if (len < 0 || (size_t)len >= sizeof(one) || from_uid_range(one, &lo, &hi) != 0)
                 return fail(x, it, "spec.bad_uid", "%s: «%s» — не UID приложения (нужно N или N-M)", w, it->str);
             if (lo == 0)
                 return fail(x, it, "spec.uid_root", "%s: uid 0 — это root, то есть само ядро steer и системные демоны; их "
@@ -1498,17 +1498,6 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
     return 0;
 }
 
-/* Есть ли среди выбора группы (сама она или вложенные по цепочке) pick: balance. */
-static int reaches_balance(const struct spec *s, const struct output *o, int depth) {
-    const struct group_cfg *g = out_group(o);
-    if (!g || (size_t)depth > s->out_n) return 0;      /* группы без кругов вкладываются не глубже, чем их всего */
-    if (g->pick == PICK_BALANCE) return 1;
-    for (size_t k = 0; k < g->members_n; k++)
-        if (spec_is_named(g->members[k]) && reaches_balance(s, &s->out[g->members[k]], depth + 1))
-            return 1;
-    return 0;
-}
-
 /* ---- dns ---------------------------------------------------------------------------------- */
 
 /* Список адресов IP (`ips`, `bootstrap`): не больше MAX_DNS_IPS, каждый — адрес IPv4 или IPv6. */
@@ -1975,9 +1964,8 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
             r->dns = (unsigned)(++s->dns.up_n);
         } else {
             if (str_of(x, v, w, &sv)) return -1;
-            size_t u = 0;
-            while (u < s->dns.up_n && strcmp(s->dns.up[u].name, sv)) u++;
-            if (u == s->dns.up_n) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
+            int u = up_named(s, sv);
+            if (u < 0) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
             r->dns = (unsigned)(u + 1);
         }
     }
@@ -2123,9 +2111,11 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
                             rn, out_kind_name(o), kind_of(o)->lan_only);
         /* balance у правил на сам телефон: разметка там — на хуке output в цепочке type route, и
          * перемаршрутизация после метки члена из перехода по карте на телефоне не проверена. Пока —
-         * честный отказ. */
-        for (size_t i = 0; i < refs_n; i++)
-            if (x->cl[refs[i]].local && reaches_balance(s, o, 0)) {
+         * честный отказ. group_seal запрещает balance внутри группы с другим
+         * pick, поэтому достаточно проверить сам выход. */
+        const struct group_cfg *g = out_group(o);
+        for (size_t i = 0; g && g->pick == PICK_BALANCE && i < refs_n; i++)
+            if (x->cl[refs[i]].local) {
                 unsup(x, outn, "spec.unsup_balance_phone", "правило %s: pick: balance для трафика самого телефона (uid, self)", rn);
                 break;
             }
@@ -2162,73 +2152,74 @@ static int plugin_refs_pass(struct v2 *xx) {
     return 0;
 }
 
-static struct v2 x;
-static int v2_parse_doc(const struct ydoc *d, struct spec *s, struct err *e);
+static int v2_parse_doc(struct v2 *x);
 
 int spec_parse_v2(const struct ydoc *d, struct spec *s, struct err *e) {
-    int rc = v2_parse_doc(d, s, e);
-    /* Рабочие массивы разбора (узлы выходов, признаки клиентов) — по числу записей спеки; отдаются
-     * здесь, на любом из выходов с отказом. */
-    free(x.out_key); free(x.out_over); free(x.out_members); free(x.out_default);
-    free(x.out_weights); free(x.out_ipv6); free(x.out_prefix); free(x.out_pm); free(x.cl);
-    memset(&x, 0, sizeof(x));
+    /* У каждого разбора свои узлы и отложенные ошибки. Буфер пути и
+     * диагностику держим вне стека, как и растущие массивы. */
+    struct v2 *x = calloc(1, sizeof(*x));
+    if (!x) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для разбора спеки");
+    x->d = d;
+    x->s = s;
+    x->e = e;
+    int rc = v2_parse_doc(x);
+    free(x->out_key); free(x->out_over); free(x->out_members); free(x->out_default);
+    free(x->out_weights); free(x->out_ipv6); free(x->out_prefix); free(x->out_pm); free(x->cl);
+    free(x);
     if (rc == 0) rc = check_mark_slots(s, e);
     return rc;
 }
 
-static int v2_parse_doc(const struct ydoc *d, struct spec *s, struct err *e) {
-    /* x — файловый static (объявлен выше): struct v2 маленький, но его массивы растут, и
-     * обёртка отдаёт их на любом из выходов с отказом. */
-    memset(&x, 0, sizeof(x));
-    x.d = d;
-    x.s = s;
-    x.e = e;
-    base_of(&x, ydoc_name(d));
+static int v2_parse_doc(struct v2 *x) {
+    const struct ydoc *d = x->d;
+    struct spec *s = x->s;
+    struct err *e = x->e;
+    base_of(x, ydoc_name(d));
     const struct ynode *root = ydoc_root(d), *v;
-    if (want_map(&x, root, "спека v2") || keys_known(&x, root, "спеке", V2S_TOP)) return -1;
+    if (want_map(x, root, "спека v2") || keys_known(x, root, "спеке", V2S_TOP)) return -1;
     long ver = 0;
     v = ynode_get(root, "version");
-    if (!v) return fail(&x, root, "spec.no_version", "нет version: 2");
+    if (!v) return fail(x, root, "spec.no_version", "нет version: 2");
     if (ynode_long(v, &ver) != 0 || ver != 2)
-        return fail(&x, v, "spec.version_unsupported", "version %s не поддерживается (эта сборка понимает 2)", v->str ? v->str : "?");
+        return fail(x, v, "spec.version_unsupported", "version %s не поддерживается (эта сборка понимает 2)", v->str ? v->str : "?");
 
-    if ((v = ynode_get(root, "lan")) && p_lan(&x, v)) return -1;
+    if ((v = ynode_get(root, "lan")) && p_lan(x, v)) return -1;
     if ((v = ynode_get(root, "clients"))) {
-        if (want_map(&x, v, "clients")) return -1;
+        if (want_map(x, v, "clients")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_client(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+            if (p_client(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
     }
-    x.clients_named = s->client_n;
+    x->clients_named = s->client_n;
     if ((v = ynode_get(root, "lists"))) {
-        if (want_map(&x, v, "lists")) return -1;
+        if (want_map(x, v, "lists")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_list(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+            if (p_list(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
     }
-    x.lists_named = s->list_n;
+    x->lists_named = s->list_n;
     if ((v = ynode_get(root, "outputs"))) {
-        if (want_map(&x, v, "outputs")) return -1;
+        if (want_map(x, v, "outputs")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_output(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
-        if (p_outputs_links(&x)) return -1;
+            if (p_output(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+        if (p_outputs_links(x)) return -1;
     }
-    if ((v = ynode_get(root, "dns")) && p_dns(&x, v)) return -1;
+    if ((v = ynode_get(root, "dns")) && p_dns(x, v)) return -1;
     if ((v = ynode_get(root, "rules"))) {
         if (!ynode_is_null(v) && v->kind != YN_SEQ)
-            return fail(&x, v, "spec.rules_shape", "rules — список правил «- { to: …, out: … }», а не %s", shape(v));
+            return fail(x, v, "spec.rules_shape", "rules — список правил «- { to: …, out: … }», а не %s", shape(v));
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_rule(&x, ynode_at(v, i), i)) return -1;
+            if (p_rule(x, ynode_at(v, i), i)) return -1;
     }
-    if (plugin_refs_pass(&x)) return -1;
+    if (plugin_refs_pass(x)) return -1;
     /* Петля в локальную сеть, устройство дважды в группе, подложка — общие с v1 (check.c). */
     int bad = -1;
     if (spec_check_outputs(s, "over", &bad, e) != 0)
-        return bad >= 0 && (size_t)bad < s->out_n && x.out_key[bad] ? wrap(&x, x.out_key[bad]) : -1;
-    if (x.un_node)
+        return bad >= 0 && (size_t)bad < s->out_n && x->out_key[bad] ? wrap(x, x->out_key[bad]) : -1;
+    if (x->un_node)
     {
         /* Код и подстановки — у самого места, а текст — с общей приставкой. */
-        struct err t = x.un;
-        snprintf(t.msg, sizeof(t.msg), "ещё не поддерживается в этой версии ядра steer: %.900s", x.un.msg);
-        return ynode_errc(e, x.d, x.un_node, &t);
+        struct err t = x->un;
+        snprintf(t.msg, sizeof(t.msg), "ещё не поддерживается в этой версии ядра steer: %.900s", x->un.msg);
+        return ynode_errc(e, x->d, x->un_node, &t);
     }
     return 0;
 }
