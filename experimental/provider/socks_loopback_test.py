@@ -85,7 +85,7 @@ def server(cls=Server, handler=Echo, address="127.0.0.1"):
 
 
 @contextlib.contextmanager
-def host(binary, policy="direct", auth=False, address="127.0.0.1", extra_env=None):
+def host(binary, policy="direct", auth=False, address="127.0.0.1", extra_env=None, with_pid=False):
     env = dict(os.environ)
     env.pop("STEER_LAB_USER", None)
     env.pop("STEER_LAB_PASSWORD", None)
@@ -110,7 +110,8 @@ def host(binary, policy="direct", auth=False, address="127.0.0.1", extra_env=Non
                 line.extend(chunk)
                 assert len(line) < 64, "host startup line exceeds bound"
         assert line.startswith(b"PORT ") and line.endswith(b"\n") and len(line.split()) == 2, "invalid host startup line"
-        yield int(line.split()[1])
+        port = int(line.split()[1])
+        yield (port, process.pid) if with_pid else port
     finally:
         process.terminate()
         try:

@@ -31,6 +31,7 @@ static void mux_destroy(struct client *c)
 }
 static int mux_connect(struct client *c, struct mux_peer *s, const struct vl_frame *f)
 {
+    if (c->generation != c->host->current) return 0;
     const struct vl_request *r = &f->target;
     struct steer_pv1_flow_metadata flow = client_flow(c);
     struct steer_pv1_endpoint dest = {.size = sizeof dest, .version = STEER_PV1_DRAFT_LAYOUT,

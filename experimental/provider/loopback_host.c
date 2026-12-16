@@ -137,6 +137,9 @@ struct socks_instance {
     int udp_associate;
 };
 struct generation {
+#ifdef STEER_LAB_VLESS_TLS
+    struct steer_lab_tls_server *tls_server;
+#endif
     struct steer_draft_routes *routes;
     struct steer_draft_stream_routes *streams;
     struct steer_draft_native_stream_backend *native;
@@ -214,8 +217,8 @@ struct direction {
     int pending, completed, writing, eof, finishing, finished;
 };
 struct host {
-#ifdef STEER_LAB_VLESS_TLS
-    struct steer_lab_tls_server *tls_server;
+#ifdef STEER_LAB_VLESS_D1
+    uint8_t next_uuid[16];
 #endif
     struct loop *loop;
     struct steer_pv1_host *buffers;
@@ -1110,7 +1113,7 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
         }
         if (
 #ifdef STEER_LAB_VLESS_TLS
-            (!socks && !steer_lab_stream_tls(native, h->tls_server)) ||
+            (!socks && !steer_lab_stream_tls(native, g->tls_server)) ||
 #endif
             steer_draft_backend_wrap_native(h->backend_runtime, native, NULL, &c->down).code) {
             steer_draft_stream_api()->close(native);
@@ -1166,6 +1169,9 @@ static void stop_host(struct host *h)
 {
     unsigned i;
     h->stopping = 1;
+#ifdef STEER_LAB_VLESS_D1
+    h->generations[1].preparing = 0;
+#endif
 #ifdef STEER_PROTOTYPE_WG_NETNS
     /* The loop serializes this decision with writer_ready. A staged slot
      * takes the shutdown finish path after its actual writer receipt. */
@@ -1597,6 +1603,9 @@ static int destroy_generation(struct generation *g)
         if (steer_draft_routes_destroy(g->routes).code) return 0;
         g->routes = NULL;
     }
+#ifdef STEER_LAB_VLESS_TLS
+    steer_lab_tls_server_free(g->tls_server);
+#endif
     if (g->config) steer_prototype_config_destroy(g->config);
     else steer_policy_destroy(g->policy);
     free(g->document);
@@ -1923,6 +1932,23 @@ static int socks_options(struct host *h)
 }
 #endif
 #ifdef STEER_LAB_VLESS_D1
+/* A single prevalidated replacement. No file IO, allocation or parser on
+ * the loop during publication. The listener and its fd survive the switch. */
+static void lab_rotate(struct loop *l, int signo, void *arg)
+{
+    struct host *h = arg;
+    struct generation *next = h->generations+1;
+    (void)l; (void)signo;
+    if (h->stopping || !next->preparing) return;
+    memcpy(h->listeners[0].identity.uuid,h->next_uuid,16);
+    h->current = next;
+    next->preparing = 0;
+    for (unsigned i = 0; i < h->client_limit; ++i) {
+        struct client *c = h->clients+i;
+        if (c->live && c->generation != next && c->phase == HANDSHAKE) close_client(c);
+    }
+    reap_generations(h);
+}
 /* Explicit local fixture. No DNS traffic and no ambient NSS dependency. */
 static void lab_resolve(void *arg, const char *name, uint16_t port, struct steer_draft_resolve_result *out)
 {
@@ -1970,13 +1996,14 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     h.standalone_socks=!vless;
 #endif
 #ifdef STEER_LAB_VLESS_D1
+    if (getenv("STEER_LAB_NEXT_UUID") && !parse_uuid(getenv("STEER_LAB_NEXT_UUID"),h.next_uuid)) return 2;
     if (getenv("STEER_LAB_MUX") && (strcmp(getenv("STEER_LAB_MUX"),"1") ||
         getenv("STEER_LAB_VISION"))) return 2;
 #endif
 #ifdef STEER_LAB_VLESS_TLS
     if (getenv("STEER_LAB_VISION") && strcmp(getenv("STEER_LAB_VISION"),"1")) return 2;
-    h.tls_server = steer_lab_tls_server_create(getenv("STEER_LAB_CERT"), getenv("STEER_LAB_KEY"));
-    if (!h.tls_server) return 2;
+    g->tls_server = steer_lab_tls_server_create(getenv("STEER_LAB_CERT"), getenv("STEER_LAB_KEY"));
+    if (!g->tls_server) return 2;
 #elif defined(STEER_LAB_VLESS_D1)
     if (getenv("STEER_LAB_VISION") || getenv("STEER_LAB_REALITY_KEY") ||
         getenv("STEER_LAB_REALITY_ID") || getenv("STEER_LAB_REALITY_SNI") ||
@@ -2000,6 +2027,21 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     if (steer_policy_compile(1, &rule, 1, STEER_POLICY_BLOCK, &g->policy).code) goto cleanup;
     if (steer_draft_routes_create(h.loop, h.runtime, 1, CLIENTS, steer_policy_route, g->policy, &g->routes).code) goto cleanup;
     if (!prepare_stream_routes(&h, g, NULL)) goto cleanup;
+#ifdef STEER_LAB_VLESS_D1
+    if (getenv("STEER_LAB_NEXT_UUID")) {
+        struct generation *next = h.generations+1;
+        next->preparing = 1; next->number = 2;
+#ifdef STEER_LAB_VLESS_TLS
+        next->tls_server = steer_lab_tls_server_create(getenv("STEER_LAB_CERT"),getenv("STEER_LAB_KEY"));
+        if (!next->tls_server) goto cleanup;
+#endif
+        if (steer_policy_compile(2,&rule,1,STEER_POLICY_BLOCK,&next->policy).code ||
+            steer_draft_routes_create(h.loop,h.runtime,2,CLIENTS,steer_policy_route,
+                                      next->policy,&next->routes).code ||
+            !prepare_stream_routes(&h,next,NULL) ||
+            loop_signal(h.loop,SIGHUP,lab_rotate,&h)) goto cleanup;
+    }
+#endif
 #if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_SOCKS_B2)
     if (!prepare_datagram_routes(&h, g, NULL)) goto cleanup;
 #endif
@@ -2015,9 +2057,6 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     status = loop_run(h.loop);
 cleanup:
     cleanup_host(&h);
-#ifdef STEER_LAB_VLESS_TLS
-    steer_lab_tls_server_free(h.tls_server);
-#endif
     loop_free(h.loop);
 #ifdef STEER_LAB_SOCKS_B2
     if (!status && h.socks_stats) fprintf(stderr,"SOCKS UDP drops fragments=%llu invalid=%llu oversized=%llu policy=%llu busy=%llu\n",

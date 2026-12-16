@@ -10,6 +10,7 @@ import ssl
 import uuid
 import tempfile
 import threading
+import signal
 from named_tls_xray_test import certs
 import select
 import os
@@ -291,6 +292,35 @@ def encrypted(args, directory, reality, pbk):
                 print("Xray encryption", transport, mode, rtt, "passed", flush=True)
 
 
+def rotate(binary, xray, env, **settings):
+    replacement = str(uuid.uuid4())
+    env = dict(env, STEER_LAB_NEXT_UUID=replacement)
+    with host(binary, extra_env=env, with_pid=True) as (listener, pid), server() as dst:
+        with connect(listener) as partial, client(xray, listener, **settings) as proxy, connect(proxy) as held:
+            partial.sendall(b"\x16" if settings.get("pbk") else b"\0")
+            login(held)
+            assert command(held, 1, address(V4, dst))[0] == 0
+            held.sendall(b"before")
+            assert exact(held, 6) == b"before"
+            os.kill(pid, signal.SIGHUP)
+            partial.settimeout(2)
+            eof(partial)
+            denied(xray, listener, **settings)
+            with client(xray, listener, identity=replacement, **settings) as fresh:
+                tcp(fresh, dst, strict=False)
+            held.sendall(b"after")
+            assert exact(held, 5) == b"after"
+    print("VLESS generation switch", list(settings), flush=True)
+
+
+def rotations(args, env, key):
+    rotate(args.tls, args.xray, dict(env,STEER_LAB_VISION="1"), pbk=public(key), vision=True)
+    rotate(args.plain, args.xray, dict(ENV,STEER_LAB_MUX="1"), mux=True)
+    k = os.urandom(32)
+    rotate(args.tls, args.xray, dict(ENV,STEER_LAB_VENC_MODE="native",STEER_LAB_VENC_KEYS=k.hex()),
+           encryption="mlkem768x25519plus.native.1rtt."+public(k))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("plain", "tls", "xray", "sing", "legacy"):
@@ -302,6 +332,7 @@ def main():
     key = os.urandom(32)
     env = dict(ENV, STEER_LAB_XUDP="1", STEER_LAB_REALITY_KEY=key.hex(), STEER_LAB_REALITY_SNI=SNI,
                STEER_LAB_REALITY_ID=SID)
+    rotations(args, env, key)
     with tempfile.TemporaryDirectory() as td:
         certs(Path(td))
         encrypted(args, Path(td), env, public(key))
