@@ -27,6 +27,7 @@
 
 #define _GNU_SOURCE
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include <poll.h>
 #include <netinet/tcp.h>
@@ -62,11 +63,7 @@ int dup_have_tls(void) {
 
 const char *g_dup_ca_file;
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t mono_ms(void) { return steer_mono_ms(); }
 
 static int sa_len(const struct sockaddr_storage *a) {
     return a->ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -113,7 +110,7 @@ static size_t put_qname(uint8_t *b, size_t cap, const char *host) {
 /* Один вопрос одному серверу bootstrap. Возвращает число найденных адресов A (или AAAA при
  * qtype 28), -1 — сервер не ответил или ответил не то. */
 static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const char *host, int qtype,
-                    long deadline, struct sockaddr_storage *out, size_t max, long *ttl) {
+                    int64_t deadline, struct sockaddr_storage *out, size_t max, long *ttl) {
     uint8_t q[300], r[1500];
     uint16_t id = 0;
     if (getrandom(&id, sizeof(id), 0) != (ssize_t)sizeof(id)) id = (uint16_t)(rand() ^ time(NULL));
@@ -133,14 +130,20 @@ static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const cha
     if (connect(fd, (const struct sockaddr *)srv, (socklen_t)sa_len(srv)) == 0 &&
         send(fd, q, qn, MSG_NOSIGNAL) == (ssize_t)qn) {
         for (;;) {
-            long left = deadline - mono_ms();
+            int64_t left = deadline - mono_ms();
             if (left <= 0) break;
             struct pollfd p = { fd, POLLIN, 0 };
             int pr = poll(&p, 1, (int)left);
             if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0) break;
-            ssize_t n = recv(fd, r, sizeof(r), 0);
-            if (n < 12 || r[0] != q[0] || r[1] != q[1] || !(r[2] & 0x80)) continue;
+            ssize_t n = recv(fd, r, sizeof(r), MSG_TRUNC);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) break;
+            if (n < 12 || r[0] != q[0] || r[1] != q[1]) continue;
+            /* Не запоминать вместо сервера адрес другого имени либо
+             * неполный набор адресов из обрезанной датаграммы. */
+            if ((size_t)n > sizeof(r) || (r[2] & 2)) break;
+            if (!dns_answer_matches(q + 12, qn - 12, q[2], r, (size_t)n)) continue;
             if ((r[3] & 0x0F) != 0) break;
             char qn_[MAX_HOSTNAME];
             uint16_t qt = 0;
@@ -180,7 +183,7 @@ static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const cha
 
 int dup_bootstrap(const char *host, const char (*boot)[46], size_t boot_n, unsigned mark,
                   int timeout_ms, struct sockaddr_storage *out, size_t max, long *ttl) {
-    long end = mono_ms() + timeout_ms;
+    int64_t end = mono_ms() + timeout_ms;
     *ttl = 0;
     for (size_t i = 0; i < boot_n; i++) {
         struct sockaddr_storage srv;
@@ -200,7 +203,7 @@ int dup_bootstrap(const char *host, const char (*boot)[46], size_t boot_n, unsig
 
 /* ---- соединение и рукопожатие ---------------------------------------------------------------- */
 
-static int connect_to(const struct sockaddr_storage *a, unsigned mark, long deadline) {
+static int connect_to(const struct sockaddr_storage *a, unsigned mark, int64_t deadline) {
     int fd = socket(a->ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     if (steer_sock_mark(fd, mark) != 0) goto fail;
@@ -210,7 +213,7 @@ static int connect_to(const struct sockaddr_storage *a, unsigned mark, long dead
         if (errno != EINPROGRESS) goto fail;
         struct pollfd p = { fd, POLLOUT, 0 };
         for (;;) {
-            long left = deadline - mono_ms();
+            int64_t left = deadline - mono_ms();
             if (left <= 0) goto fail;
             int pr = poll(&p, 1, (int)left);
             if (pr < 0 && errno == EINTR) continue;
@@ -227,8 +230,8 @@ fail:
     return -1;
 }
 
-static void set_timeo(int fd, long deadline) {
-    long left = deadline - mono_ms();
+static void set_timeo(int fd, int64_t deadline) {
+    int64_t left = deadline - mono_ms();
     if (left < 1) left = 1;
     struct timeval tv = { left / 1000, (left % 1000) * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -309,7 +312,7 @@ int dup_hello_send(int fd, const unsigned char *h, size_t n, int frag) {
 }
 
 static void dial_run(struct dial *d) {
-    long deadline = mono_ms() + d->timeout_ms;
+    int64_t deadline = mono_ms() + d->timeout_ms;
     d->rc = -1;
     d->fd = -1;
     d->tls = NULL;
@@ -368,7 +371,7 @@ static void dial_run(struct dial *d) {
     /* 2. connect. */
     int fd = -1;
     for (int i = 0; i < ln && fd < 0; i++) {
-        long left = deadline - mono_ms();
+        int64_t left = deadline - mono_ms();
         if (left <= 0) break;
         /* Каждому адресу — доля срока: первый молчащий не должен съедать рукопожатие остальных. */
         long slice = left / (ln - i);

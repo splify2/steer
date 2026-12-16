@@ -92,6 +92,10 @@ void dup_apply(const struct dup_cfg *c, size_t n);
  * (dupgrp.c). */
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx);
 
+/* Вызывающий сам завершил вопрос при вытеснении или истечении срока.
+ * Отменить ожидание и повторы без обратного вызова. Только вне dup_event/dup_tick. */
+void dup_cancel(dup_done_fn cb, void *ctx);
+
 /* Событие epoll с data.ptr == ptr. 1 — ptr наш и событие обработано; 0 — чужой. */
 int dup_event(void *ptr, uint32_t evs);
 
@@ -123,22 +127,23 @@ int dup_ans_good(const uint8_t *ans, size_t n);
  * первым годным ответом; по её истечении сервер снова спрашивается первым — так он и проверяется,
  * настоящим вопросом. STEER_DNSD_PAUSE_MS (не меньше 100) — первая пауза, только для стендов. */
 struct dpause {
-    long until_ms, step_ms;     /* до какого момента пауза; её нынешняя длина (0 — отказов не было) */
-    long fail_ms;               /* когда был последний отказ (0 — не было) */
+    int64_t until_ms;           /* до какого момента пауза */
+    long step_ms;               /* нынешняя длина паузы (0 — отказов не было) */
+    int64_t fail_ms;               /* когда был последний отказ (0 — не было) */
     unsigned long ok, fail;     /* годных ответов и отказов с запуска */
 };
-long dup_now_ms(void);
+int64_t dup_now_ms(void);
 void dpause_ok(struct dpause *p);
 /* Годный ответ на вопрос, отправленный в sent_ms: паузу снимает, только если вопрос ушёл ПОСЛЕ
  * последнего отказа. Победа не должна пережить более поздний отказ (иначе сервер, который только что
  * отказал, вернулся бы первым из-за запоздавшего ответа на старый вопрос и дёргался туда-сюда). */
-void dpause_ok_at(struct dpause *p, long sent_ms);
-void dpause_fail(struct dpause *p, long now);
+void dpause_ok_at(struct dpause *p, int64_t sent_ms);
+void dpause_fail(struct dpause *p, int64_t now);
 /* Отказ на вопрос, отправленный в sent_ms: паузу удлиняет, только если вопрос ушёл ПОСЛЕ последнего
  * отказа. Пачка вопросов, бывших в пути, когда сервер отказал (страница — это двадцать вопросов
  * разом), — один сбой, а не двадцать: иначе пауза за один миг удваивалась до предела в 300 с. */
-void dpause_fail_at(struct dpause *p, long sent_ms, long now);
-int dpause_on(const struct dpause *p, long now);
+void dpause_fail_at(struct dpause *p, int64_t sent_ms, int64_t now);
+int dpause_on(const struct dpause *p, int64_t now);
 
 /* Есть ли в сборке TLS (DoT/DoH пригодны). */
 int dup_have_tls(void);
@@ -153,6 +158,7 @@ extern const char *g_dup_ca_file;
 void dcache_config(const struct dcache_cfg *c);        /* задать и сбросить */
 void dcache_flush(void);
 int dcache_on(void);
+int dcache_query(const uint8_t *q, size_t n, size_t end);
 /* Положить ответ апстрима up (номер настройки плюс один; 0 — прежний путь наверх). 1 — положен. */
 int dcache_put(unsigned up, const uint8_t *ans, size_t n, long now_s);
 /* Ответ на вопрос q из кэша: в out (cap), с номером вопроса и вопросом как у q, со сроками,

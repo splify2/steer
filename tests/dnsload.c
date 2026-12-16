@@ -38,7 +38,7 @@
 #include <netinet/in.h>
 
 #define MAX_NAMES 20000
-#define NAME_MAX_LEN 256
+#define NAME_MAX_LEN 255
 
 static char *g_names[MAX_NAMES];
 static int g_name_n;
@@ -71,8 +71,9 @@ static size_t qname(const char *host, unsigned char *out, size_t cap) {
 static int load_names(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { perror(path); return -1; }
-    char line[NAME_MAX_LEN];
-    while (g_name_n < MAX_NAMES && fgets(line, sizeof(line), f)) {
+    char *line = NULL;
+    size_t cap = 0;
+    while (g_name_n < MAX_NAMES && getline(&line, &cap, f) >= 0) {
         char *s = line;
         while (*s == ' ' || *s == '\t') s++;
         if (*s == '#' || *s == '\n' || !*s) continue;
@@ -82,11 +83,15 @@ static int load_names(const char *path) {
         if (e == s) continue;
         /* Ведущая точка в списках означает «и поддомены» — для запроса она лишняя. */
         if (*s == '.') s++;
-        if (!*s) continue;
+        /* Отбрасываем негодные строки до замера, иначе число отправленных
+         * вопросов и длина окна зависят от мусора в списке. */
+        unsigned char wire[NAME_MAX_LEN];
+        if (!*s || !qname(s, wire, sizeof(wire))) continue;
         g_names[g_name_n] = strdup(s);
         if (!g_names[g_name_n]) break;
         g_name_n++;
     }
+    free(line);
     fclose(f);
     return g_name_n ? 0 : -1;
 }
@@ -163,16 +168,20 @@ int main(int argc, char **argv) {
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
 
     unsigned char q[512], r[1500];
+    /* Один ответ на занятый номер. Повтор на петле не покрывает потерю
+     * соседнего ответа и не освобождает второе место в окне. */
+    static unsigned char busy[65536 / 8];
+    uint16_t tid = 0x1000;
+    if (window > 65536) window = 65536;
     int sent = 0, got = 0, inflight = 0;
     uint64_t t0 = now_ms();
 
     while (got < total) {
         while (inflight < window && sent < total) {
             const char *name = g_names[sent % g_name_n];
-            unsigned char qn[NAME_MAX_LEN + 2];
+            unsigned char qn[NAME_MAX_LEN];
             size_t ql = qname(name, qn, sizeof(qn));
-            if (!ql) { sent++; total--; continue; }
-            uint16_t tid = (uint16_t)(0x1000 + (sent & 0x7fff));
+            while (busy[tid >> 3] & (1u << (tid & 7))) tid++;
             size_t o = 0;
             q[o++] = (unsigned char)(tid >> 8); q[o++] = (unsigned char)tid;
             q[o++] = 0x01; q[o++] = 0x00;          /* стандартный запрос, рекурсия */
@@ -187,6 +196,8 @@ int main(int argc, char **argv) {
                 if (errno == EAGAIN || errno == ENOBUFS) break;
                 perror("sendto"); return 1;
             }
+            busy[tid >> 3] |= (1u << (tid & 7));
+            tid++;
             sent++; inflight++;
         }
         if (!inflight) break;
@@ -194,9 +205,16 @@ int main(int argc, char **argv) {
         int pr = poll(&p, 1, wait_ms);
         if (pr <= 0) break;                        /* больше не отвечают — считаем остаток потерей */
         while (1) {
-            ssize_t n = recv(fd, r, sizeof(r), MSG_DONTWAIT);
+            struct sockaddr_in peer;
+            socklen_t len = sizeof(peer);
+            ssize_t n = recvfrom(fd, r, sizeof(r), MSG_DONTWAIT, (struct sockaddr *)&peer, &len);
             if (n < 0) break;
-            if (n >= 12) { got++; inflight--; }
+            if (n < 12 || !(r[2] & 0x80) || peer.sin_port != sa.sin_port ||
+                peer.sin_addr.s_addr != sa.sin_addr.s_addr) continue;
+            unsigned id = (r[0] << 8) | r[1];
+            if (!(busy[id >> 3] & (1u << (id & 7)))) continue;
+            busy[id >> 3] &= ~(1u << (id & 7));
+            got++; inflight--;
             if (inflight <= 0) break;
         }
     }

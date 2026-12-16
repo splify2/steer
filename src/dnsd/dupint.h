@@ -94,7 +94,7 @@ struct dconn {
      * qc_on_readable / qc_on_timer. */
     struct dupq *qc;
     int qfd;
-    long qrx_ms;                /* когда от сервера в последний раз пришёл хоть один пакет */
+    int64_t qrx_ms;                /* когда от сервера в последний раз пришёл хоть один пакет */
     int qhs;                    /* on_handshake сработал */
     int qerej;                  /* on_early_rejected сработал: вопросы, ушедшие до рукопожатия, потеряны */
     int qclosed;                /* on_closed сработал: qc больше не пригоден, только qc_free */
@@ -121,7 +121,7 @@ struct dconn {
     size_t hbn;
     uint32_t hb_sid;
     int hb_fin;                 /* у HEADERS был END_STREAM */
-    long last_ms;
+    int64_t last_ms;
     int idx;                    /* номер в up->c: адрес соединения не переезжает (метка epoll) */
     int busy;                   /* DoH: номер вопроса плюс один; DoT/TCP: число вопросов на нём */
     int close_after;
@@ -147,13 +147,13 @@ struct dup {
     char (*boot_own)[46];
     struct sockaddr_storage ad[DIAL_MAXADDR];
     int ad_n;
-    long ad_exp_ms;
+    int64_t ad_exp_ms;
     unsigned qpos;              /* DoQ: с какого адреса из ad начинать; неудача рукопожатия сдвигает */
     int dialing;
-    long retry_at_ms;
+    int64_t retry_at_ms;
     long backoff_ms;
     char err[192];
-    long err_ms, ok_ms;
+    int64_t err_ms, ok_ms;
     unsigned long q_sent, q_ok, q_fail;
     unsigned long q_early, q_early_rej;   /* DoQ: вопросов ушло в 0-RTT; соединений, где сервер его отверг */
     uint16_t next_id;
@@ -175,9 +175,9 @@ struct dreq {
     int tcp;                    /* усечённый ответ по UDP: идти по TCP */
     uint8_t tries;
     uint16_t wid, oid;
-    long t0, deadline;
+    int64_t t0, deadline;
     uint32_t hseq;              /* номер вопроса за всё время: записи кучи сроков чужого вопроса на этом месте не годятся */
-    long hkey;                  /* срок его действующей записи в куче сроков; 0 — записи нет */
+    int64_t hkey;                  /* срок его действующей записи в куче сроков; 0 — записи нет */
     dup_done_fn cb;
     void *ctx;
     /* DoQ: поток вопроса (-1 — ещё не открыт) и накопленный ответ (rxn байт из rxcap, куча). rxfin —
@@ -194,8 +194,10 @@ struct dreq {
 
 /* ---- группы серверов (dupgrp.c) ------------------------------------------------------------- */
 int grp_ask(struct dup *g, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx);
-void grp_tick(long now);
-long grp_deadline(void);                /* ближайший срок группы (мс монотонных часов) или -1 */
+int dup_cancel_one(dup_done_fn cb, void *ctx);
+void grp_cancel(dup_done_fn cb, void *ctx);
+void grp_tick(int64_t now);
+int64_t grp_deadline(void);                /* ближайший срок группы (мс монотонных часов) или -1 */
 int grp_busy(void);
 void grp_render(FILE *f, const struct dup *g);
 const char *dup_state(const struct dup *up);     /* состояние апстрима для dns-log (dup.c) */

@@ -32,6 +32,7 @@
 #include <sys/epoll.h>
 
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dup.h"
 #include "err.h"
 #include "jsonw.h"
@@ -49,7 +50,7 @@ struct dp {
     int idx;                    /* номер апстрима в настройке; -1 — не спрашивается */
     int stage;                  /* 0 — ждём первый ответ, 1 — второй, 2 — готово */
     int ok;
-    long t0, t1;                /* отправка первого и второго вопроса */
+    int64_t t0, t1;                /* отправка первого и второго вопроса */
     long first_ms, ms;
     char err[200];
 };
@@ -59,11 +60,7 @@ static size_t g_dp_n, g_dp_left;
 static uint8_t g_q[300];
 static size_t g_qn;
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t mono_ms(void) { return steer_mono_ms(); }
 
 static void finish(struct dp *d, int ok, long ms) {
     if (d->stage == 2) return;
@@ -76,7 +73,7 @@ static void finish(struct dp *d, int ok, long ms) {
 static void on_answer(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, size_t qn) {
     (void)q; (void)qn;
     struct dp *d = ctx;
-    long now = mono_ms();
+    int64_t now = mono_ms();
     int good = ans && dup_ans_good(ans, n);
     if (d->stage == 0) {
         d->first_ms = now - d->t0;
@@ -235,7 +232,7 @@ int dns_probe_main(int argc, char **argv) {
     g_dup_cfg = cfg;
     g_dup_cfg_n = g_dup_cfg_cap = cn;
     dup_apply(cfg, cn);
-    long start = mono_ms(), deadline = start + timeout;
+    int64_t start = mono_ms(), deadline = start + timeout;
     for (size_t i = 0; i < g_dp_n; i++) {
         struct dp *d = &g_dp[i];
         if (d->idx < 0) continue;
@@ -249,7 +246,7 @@ int dns_probe_main(int argc, char **argv) {
     }
     struct epoll_event ev[64];
     while (g_dp_left) {
-        long now = mono_ms();
+        int64_t now = mono_ms();
         if (now >= deadline) break;
         int wait = (int)(deadline - now);
         int dw = dup_wait_ms();
@@ -258,7 +255,7 @@ int dns_probe_main(int argc, char **argv) {
         for (int j = 0; j < k; j++) dup_event(ev[j].data.ptr, ev[j].events);
         dup_tick();
     }
-    long now = mono_ms();
+    int64_t now = mono_ms();
     for (size_t i = 0; i < g_dp_n; i++) {
         struct dp *d = &g_dp[i];
         if (d->stage == 1) finish(d, 1, d->first_ms);         /* второй не успел — первое время */

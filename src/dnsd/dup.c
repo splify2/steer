@@ -60,6 +60,8 @@
 #include <stddef.h>
 #include <netinet/tcp.h>
 #include "dnsd_int.h"
+#include "monotime.h"
+#include "jsonw.h"
 #include "dupint.h"
 #include "tls13.h"
 #include "doq.h"
@@ -187,7 +189,6 @@ static struct dup **g_store;
 static size_t g_store_n, g_store_cap;
 struct dup **g_dups;                /* dupint.h: видны стенду */
 size_t g_dups_n;
-static size_t g_dups_cap;
 /* Вопросы в полёте — блоками по DUP_REQ_BLOCK: адрес вопроса стабилен (его держат вызовы
  * обратной связи), рост — новый блок. */
 static struct dreq **g_reqb;
@@ -218,11 +219,7 @@ static int req_grow(void) {
 }
 #define CN(up, i) ((up)->c[i])
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t now_ms(void) { return steer_mono_ms(); }
 
 static int sa_len(const struct sockaddr_storage *a) {
     return a->ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -258,31 +255,9 @@ static void up_err(struct dup *up, const char *fmt, ...) {
     up->err_ms = now_ms();
 }
 
-/* Конец секции вопроса пакета (после имени, типа и класса); 0 — не разобралось. */
-static size_t qsec_end(const uint8_t *p, size_t n) {
-    if (n < 17 || ((p[4] << 8) | p[5]) != 1) return 0;
-    size_t off = 12;
-    for (;;) {
-        if (off >= n) return 0;
-        uint8_t l = p[off];
-        if (!l) { off++; break; }
-        if (l & 0xC0) return 0;
-        off += 1u + l;
-    }
-    return off + 4 <= n ? off + 4 : 0;
-}
-
-/* Вопрос ответа совпадает с вопросом запроса (без учёта регистра имени). */
 static int same_question(const struct dreq *r, const uint8_t *a, size_t an) {
-    size_t qe = qsec_end(r->q, r->qn);
-    if (!qe || an < qe) return 0;
-    for (size_t i = 12; i < qe; i++) {
-        uint8_t x = r->q[i], y = a[i];
-        if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32);
-        if (x != y) return 0;
-    }
-    return 1;
+    size_t qe = dns_question_end(r->q, r->qn);
+    return qe && dns_answer_matches(r->q + 12, qe - 12, r->q[2], a, an);
 }
 
 /* ---- запросы --------------------------------------------------------------------------------- */
@@ -293,6 +268,8 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     uint8_t q[DUP_QMAX];
     uint16_t qn = r->qn;
     memcpy(q, r->q, qn);
+    q[0] = (uint8_t)(r->oid >> 8);
+    q[1] = (uint8_t)r->oid;
     dup_done_fn cb = r->cb;
     void *ctx = r->ctx;
     struct dup *up = r->up;
@@ -319,6 +296,7 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     uint8_t *rx = r->rx;            /* ans при DoQ и DoH/h2 лежит внутри него: освободить после обратного вызова */
     r->rx = NULL;
     req_release(r);
+    if (!cb) { free(rx); return; }   /* клиент снял вопрос, серверу отказ не считаем */
     if (ans) {
         ans[0] = (uint8_t)(r->oid >> 8);
         ans[1] = (uint8_t)r->oid;
@@ -356,12 +334,12 @@ static void up_kick(struct dup *up);
  * тогда при срабатывании срок пересчитывается и вопрос ложится в кучу заново; позже нужного она быть
  * не должна, поэтому req_rekey зовётся там, где срок приближается: при постановке вопроса, при
  * открытии потока QUIC (срок «сервер молчит») и после каждого срабатывания. */
-struct hent { long due; int slot; uint32_t seq; };
+struct hent { int64_t due; int slot; uint32_t seq; };
 static struct hent *g_heap;
 static size_t g_heap_n, g_heap_cap;
 static uint32_t g_req_seq;
 
-static int heap_push(long due, int slot, uint32_t seq) {
+static int heap_push(int64_t due, int slot, uint32_t seq) {
     if (g_heap_n == g_heap_cap) {
         size_t nc = g_heap_cap ? g_heap_cap * 2 : 256;
         struct hent *nh = realloc(g_heap, nc * sizeof(*nh));
@@ -394,7 +372,7 @@ static void heap_pop(void) {
     if (g_heap_n) g_heap[i] = last;
 }
 
-static long req_due(const struct dreq *r);
+static int64_t req_due(const struct dreq *r);
 
 /* Запись в кучу не удалась (нет памяти): вопросы без записи подбирает следующий тик проходом по
  * таблице (dup_tick), пока память не появится, а цикл просыпается раз в 100 мс (dup_wait_ms). */
@@ -402,7 +380,7 @@ static int g_heap_lost;
 
 void req_rekey(struct dreq *r) {
     if (!r->used) return;
-    long due = req_due(r);
+    int64_t due = req_due(r);
     if (r->hkey && r->hkey <= due) return;             /* уже стоит раньше или тогда же */
     if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
     else g_heap_lost = 1;
@@ -535,6 +513,14 @@ static int conn_write(struct dconn *c, const uint8_t *b, size_t n) {
     return 0;
 }
 
+/* Одна и та же запись адреса в Host и :authority всех версий HTTP. */
+static void doh_authority(const struct dup *up, char *auth, size_t cap) {
+    const char *host = up->cfg.u.host;
+    int n = snprintf(auth, cap, strchr(host, ':') ? "[%s]" : "%s", host);
+    if (up->cfg.u.port != 443 && n > 0 && (size_t)n < cap)
+        snprintf(auth + n, cap - (size_t)n, ":%u", up->cfg.u.port);
+}
+
 /* Поставить вопрос r на готовое соединение c. */
 static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (quic_proto(up)) {
@@ -547,10 +533,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (h3_proto(up)) {
             if (c->st != CS_READY) return 1;           /* поток управления уходит с рукопожатием (quic_after) */
             char auth[160];
-            if (strchr(up->cfg.u.host, ':')) snprintf(auth, sizeof(auth), "[%s]", up->cfg.u.host);  /* IPv6 — в скобках */
-            else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
-            size_t al = strlen(auth);
-            if (up->cfg.u.port != 443) snprintf(auth + al, sizeof(auth) - al, ":%u", up->cfg.u.port);
+            doh_authority(up, auth, sizeof(auth));
             fn = h3d_request(buf, sizeof(buf), auth, up->cfg.u.path, r->q, r->qn);
         } else {
             fn = doq_frame_query(buf, sizeof(buf), r->q, r->qn);
@@ -586,8 +569,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (c->busy >= 0 && (uint32_t)c->busy >= c->h2_maxs) return 1;
         if (c->h2_win < r->qn || c->h2_iwin < r->qn) return 1;
         char auth[160];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         uint8_t buf[1200 + DUP_QMAX];
         size_t bn = h2d_request(buf, sizeof(buf), c->h2_next, auth, up->cfg.u.path, r->q, r->qn);
         if (!bn) return -1;
@@ -606,8 +588,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (up->cfg.u.proto == DNSP_DOH) {
         /* Порт в Host — только нестандартный (RFC 9110, 7.2), как у остальных HTTPS движка. */
         char auth[160], hdr[512];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         int hn = snprintf(hdr, sizeof(hdr),
                           "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/dns-message\r\n"
                           "Accept: application/dns-message\r\nContent-Length: %u\r\n\r\n",
@@ -796,7 +777,7 @@ static void up_dial(struct dup *up) {
     d->quic = quic_proto(up);
     d->timeout_ms = DUP_DIAL_MS;
     if (g_dup_ca_file) snprintf(d->ca, sizeof(d->ca), "%s", g_dup_ca_file);
-    long now = now_ms();
+    int64_t now = now_ms();
     d->cached_n = up->ad_n;
     d->cached_fresh = up->ad_n && now < up->ad_exp_ms;
     for (int i = 0; i < up->ad_n; i++) d->cached[i] = up->ad[i];
@@ -1281,8 +1262,19 @@ static int doh_parse(struct dconn *c) {
         c->close_after = 0;
         for (char *ln = strstr(h, "\r\n"); ln; ln = strstr(ln + 2, "\r\n")) {
             char *v = ln + 2;
-            if (ci_lower(v, "content-length:")) c->clen = strtol(v + 15, NULL, 10);
-            else if (ci_lower(v, "transfer-encoding:")) {
+            if (ci_lower(v, "content-length:")) {
+                char *start = v + 15;
+                start += strspn(start, " \t");
+                char *end;
+                long len = strtol(start, &end, 10);
+                end += strspn(end, " \t");
+                if (!isdigit((unsigned char)*start) || (*end && *end != '\r') ||
+                    len > DOQ_MSG_MAX || (c->clen >= 0 && c->clen != len)) {
+                    free(h);
+                    return -1;
+                }
+                c->clen = len;
+            } else if (ci_lower(v, "transfer-encoding:")) {
                 char *t = v + 18;
                 size_t l = strcspn(t, "\r\n");
                 for (size_t i = 0; i + 7 <= l; i++) if (strncasecmp(t + i, "chunked", 7) == 0) c->chunked = 1;
@@ -1321,12 +1313,25 @@ static int doh_parse(struct dconn *c) {
             if (o + l + 2 > have) { if (l == sizeof(sz) - 1) return -1; break; }
             if (body[o + l] != '\r' || body[o + l + 1] != '\n') return -1;
             sz[l] = '\0';
+            size_t digits = strspn(sz, "0123456789abcdefABCDEF");
+            if (!digits || (digits < l && sz[digits] != ';')) return -1;
             long cl = strtol(sz, NULL, 16);
-            if (cl < 0 || (size_t)cl > sizeof(dec)) return -1;
+            if (cl < 0 || (size_t)cl > sizeof(dec) - out) return -1;
             o += l + 2;
-            if (cl == 0) { done = o + 2 <= have; break; }
+            if (!cl) {
+                /* После последнего куска возможны завершающие поля. Их конец —
+                 * пустая строка, которая может прийти уже следующей записью TLS. */
+                while (o + 2 <= have) {
+                    const uint8_t *nl = memchr(body + o, '\r', have - o);
+                    if (!nl || nl + 1 == body + have) break;
+                    if (nl[1] != '\n') return -1;
+                    if (nl == body + o) { done = 1; break; }
+                    o = (size_t)(nl - body) + 2;
+                }
+                break;
+            }
             if (o + (size_t)cl + 2 > have) break;
-            if (out + (size_t)cl > sizeof(dec)) return -1;
+            if (memcmp(body + o + cl, "\r\n", 2)) return -1;
             memcpy(dec + out, body + o, (size_t)cl);
             out += (size_t)cl;
             o += (size_t)cl + 2;
@@ -1335,7 +1340,7 @@ static int doh_parse(struct dconn *c) {
         msg = dec;
         mlen = out;
     } else {
-        if ((long)have < c->clen) return c->clen > DUP_RBUF_MAX ? -1 : 0;
+        if ((long)have < c->clen) return 0;
         msg = c->rb + c->body_off;
         mlen = (size_t)c->clen;
     }
@@ -1733,7 +1738,7 @@ static int udp_send(struct dup *up, struct dreq *r) {
 static void udp_readable(struct dup *up) {
     for (int guard = 0; guard < 64; guard++) {
         uint8_t buf[4096];
-        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT);
+        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -1746,7 +1751,7 @@ static void udp_readable(struct dup *up) {
         /* UDP-вопросы живут с ci == -2: не «ждёт соединения» (-1), а «в полёте по UDP». */
         if (!r) r = find_by_wid(up, -2, (uint16_t)((buf[0] << 8) | buf[1]));
         if (!r || r->tcp || !same_question(r, buf, (size_t)n)) continue;
-        if (buf[2] & 0x02) {                                      /* TC: то же самое по TCP */
+        if ((size_t)n > sizeof(buf) || (buf[2] & 0x02)) {                                      /* TC: то же самое по TCP */
             r->tcp = 1;
             r->ci = -1;
             up_kick(up);
@@ -1804,19 +1809,32 @@ static int cfg_same(const struct dup_cfg *a, const struct dup_cfg *b) {
     return 1;
 }
 
+/* Сами номера членов могли сохраниться при полной замене серверов.
+ * С такой группой нельзя продолжать ни старый обход, ни старые паузы. */
+static int group_same(const struct dup_cfg *group, const struct dup_cfg *cfg, size_t n) {
+    for (size_t i = 0; i < group->gm_n; i++) {
+        unsigned idx = group->gm[i];
+        if (idx >= n || idx >= g_dups_n || !cfg_same(&g_dups[idx]->cfg, &cfg[idx])) return 0;
+    }
+    return 1;
+}
+
 void dup_apply(const struct dup_cfg *c, size_t n) {
     /* Число апстримов не ограничено: таблицы прежних и новых — по n. */
     size_t oldn = g_dups_n;
-    struct dup **old = oldn ? malloc(oldn * sizeof(*old)) : NULL;
     struct dup **nw = n ? calloc(n, sizeof(*nw)) : NULL;
-    int *taken = oldn ? calloc(oldn, sizeof(int)) : NULL;
-    if ((oldn && (!old || !taken)) || (n && !nw)) { free(old); free(nw); free(taken); return; }
-    if (oldn) memcpy(old, g_dups, oldn * sizeof(*old));
+    uint8_t *taken = n && oldn ? calloc(oldn, 1) : NULL;
+    if (n && (!nw || (oldn && !taken))) goto failed;
     for (size_t i = 0; i < n; i++) {
+        if (c[i].grp && !group_same(&c[i], c, n)) continue;
         for (size_t j = 0; j < oldn; j++)
-            if (!taken[j] && cfg_same(&old[j]->cfg, &c[i])) { taken[j] = 1; nw[i] = old[j]; break; }
+            if (!taken[j] && cfg_same(&g_dups[j]->cfg, &c[i])) {
+                taken[j] = 1;
+                nw[i] = g_dups[j];
+                break;
+            }
     }
-    for (size_t j = 0; j < oldn; j++) if (!taken[j]) up_retire(old[j]);
+    for (size_t j = 0; j < oldn; j++) if (!taken || !taken[j]) up_retire(g_dups[j]);
     for (size_t i = 0; i < n; i++) {
         if (nw[i]) continue;
         struct dup *up = NULL;
@@ -1826,12 +1844,12 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
             if (g_store_n == g_store_cap) {
                 size_t nc = g_store_cap ? g_store_cap * 2 : 8;
                 struct dup **ns = realloc(g_store, nc * sizeof(*ns));
-                if (!ns) continue;
+                if (!ns) goto failed;
                 g_store = ns;
                 g_store_cap = nc;
             }
             up = calloc(1, sizeof(*up));
-            if (!up) continue;
+            if (!up) goto failed;
             g_store[g_store_n++] = up;
         }
         unsigned gen = up->gen;
@@ -1857,23 +1875,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         if (up->cfg.u.ips_n) {
             up->ips_own = memdup(up->cfg.u.ips, up->cfg.u.ips_n * sizeof(*up->cfg.u.ips));
             up->cfg.u.ips = up->ips_own;
-            if (!up->ips_own) up->cfg.u.ips_n = 0;
+            if (!up->ips_own) goto failed;
         }
         if (up->cfg.u.boot_n) {
             up->boot_own = memdup(up->cfg.u.boot, up->cfg.u.boot_n * sizeof(*up->cfg.u.boot));
             up->cfg.u.boot = up->boot_own;
-            if (!up->boot_own) up->cfg.u.boot_n = 0;
+            if (!up->boot_own) goto failed;
         }
         up->cfg.gm = NULL;
         if (up->cfg.grp && c[i].gm_n) {
             /* Группа: свои копии номеров членов и место паузы на каждого (dupgrp.c). */
             up->gm_own = memdup(c[i].gm, c[i].gm_n * sizeof(*c[i].gm));
             up->gp = calloc(c[i].gm_n, sizeof(*up->gp));
-            if (!up->gm_own || !up->gp) {
-                free(up->gm_own); free(up->gp);
-                up->gm_own = NULL; up->gp = NULL;
-                up->cfg.gm_n = 0;
-            }
+            if (!up->gm_own || !up->gp) goto failed;
             up->cfg.gm = up->gm_own;
         } else {
             up->cfg.gm_n = 0;
@@ -1903,16 +1917,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         }
         nw[i] = up;
     }
-    if (n > g_dups_cap) {
-        struct dup **nd = realloc(g_dups, n * sizeof(*nd));
-        if (nd) { g_dups = nd; g_dups_cap = n; }
-    }
+    free(g_dups);
+    g_dups = nw;
+    g_dups_n = n;
+    free(taken);
+    return;
+failed:
+    /* Новые номера уже используются правилами. До следующей таблицы
+     * безопаснее отказать, чем отправить вопрос серверу под прежним номером. */
+    for (size_t k = 0; k < g_store_n; k++) up_retire(g_store[k]);
     g_dups_n = 0;
-    if (n <= g_dups_cap)
-        for (size_t i = 0; i < n; i++) g_dups[g_dups_n++] = nw[i];
-    free(old);
     free(nw);
     free(taken);
+    fprintf(stderr, "steer dnsd: не хватило памяти на таблицу апстримов, апстримы отключены\n");
 }
 
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
@@ -1932,6 +1949,14 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
         up_err(up, "в этой сборке нет QUIC: %s недоступен", qname(up));
         return -1;
     }
+    /* Сначала найти свободный номер и только потом занимать место вопроса.
+     * Памяти на карту нет или все номера заняты — отказ без коллизии. */
+    if (!up->wid_used) up->wid_used = calloc(8192, 1);
+    if (!up->wid_used) return -1;
+    uint16_t wid = up->next_id;
+    while (up->wid_used[wid >> 3] & (1u << (wid & 7)))
+        if (++wid == up->next_id) return -1;
+    up->next_id = (uint16_t)(wid + 1);
     struct dreq *r = NULL;
     for (int k = g_req_free; k < g_req_cap; k++) if (!RQ(k).used) { r = &RQ(k); break; }
     if (!r) {
@@ -1953,15 +1978,8 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     r->up = up;
     r->up_gen = up->gen;
     r->oid = (uint16_t)((q[0] << 8) | q[1]);
-    /* Номер, не занятый другим вопросом апстрима: занятые помнит битовая карта на 65536 номеров —
-     * 8 КиБ на апстрим вместо прохода по всем вопросам на каждый новый. */
-    if (!up->wid_used) up->wid_used = calloc(8192, 1);
-    for (int tries = 0;; tries++) {
-        r->wid = up->next_id++;
-        if (!up->wid_used || !(up->wid_used[r->wid >> 3] & (1u << (r->wid & 7)))) break;
-        if (tries >= 65536) break;                      /* заняты все 65536 — невозможно: вопросов меньше */
-    }
-    if (up->wid_used) up->wid_used[r->wid >> 3] |= (uint8_t)(1u << (r->wid & 7));
+    r->wid = wid;
+    up->wid_used[wid >> 3] |= (uint8_t)(1u << (wid & 7));
     r->q[0] = (uint8_t)(r->wid >> 8);
     r->q[1] = (uint8_t)r->wid;
     r->cb = cb;
@@ -1990,9 +2008,39 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     return 0;
 }
 
+/* Место pending уже снято. Оставлять его копию до таймаута нельзя:
+ * очередная пачка клиента порождала ещё столько же вопросов и повторов. */
+int dup_cancel_one(dup_done_fn cb, void *ctx) {
+    for (int k = 0; k < g_req_hi; k++) {
+        struct dreq *r = &RQ(k);
+        if (!r->used || r->cb != cb || r->ctx != ctx) continue;
+        struct dup *up = r->up;
+        struct dconn *c = r->ci >= 0 ? CN(up, r->ci) : NULL;
+        r->cb = NULL;
+        req_finish(r, NULL, 0);          /* освобождает также поток HTTP/2 или QUIC */
+        if (c) {
+            /* В HTTP/1.1 старый ответ неотличим от ответа на следующий вопрос. */
+            if (up->cfg.u.proto == DNSP_DOH && !c->h2) conn_close(c, NULL);
+            else if (!quic_proto(up) && !c->h2 && c->busy > 0) c->busy--;
+            up_kick(up);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void dup_cancel(dup_done_fn cb, void *ctx) {
+    if (!dup_cancel_one(cb, ctx)) grp_cancel(cb, ctx);
+}
+
 int dup_event(void *ptr, uint32_t evs) {
+    /* Сокеты origdst передают указатель на int из массива. Пока метка
+     * не проверена, у указателя нет ни типа, ни выравнивания struct dtag. */
+    if (!ptr) return 0;
+    uint32_t magic;
+    memcpy(&magic, ptr, sizeof(magic));
+    if (magic != DTAG_MAGIC) return 0;
     struct dtag *t = ptr;
-    if (!t || t->magic != DTAG_MAGIC) return 0;
     switch (t->kind) {
     case DT_UDP: {
         struct dup *up = t->obj;
@@ -2019,7 +2067,7 @@ int dup_event(void *ptr, uint32_t evs) {
 }
 
 /* Соединение QUIC к моменту at молчит дольше, чем молчит живой путь с PING (DUP_QUIC_QUIET_MS). */
-static int quic_quiet(const struct dconn *c, long at) { return at - c->qrx_ms > DUP_QUIC_QUIET_MS; }
+static int quic_quiet(const struct dconn *c, int64_t at) { return at - c->qrx_ms > DUP_QUIC_QUIET_MS; }
 
 /* Сколько вопрос r ждёт первого пакета от сервера, прежде чем соединение c считается мёртвым.
  * Зовётся, пока после вопроса пакетов не было (qrx_ms <= t0), поэтому qrx_ms здесь — последний
@@ -2030,9 +2078,9 @@ static long quic_dead_ms(const struct dreq *r, const struct dconn *c) {
 
 /* Ближайший срок вопроса: общий срок ответа, а раньше него — повтор по UDP или проверка мёртвого
  * соединения QUIC, пока они ещё возможны (условия те же, что в tick_req). */
-static long req_due(const struct dreq *r) {
+static int64_t req_due(const struct dreq *r) {
     const struct dup *up = r->up;
-    long t = r->deadline;
+    int64_t t = r->deadline;
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && r->t0 + DUP_UDP_RETRY_MS < t)
         t = r->t0 + DUP_UDP_RETRY_MS;
     if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 &&
@@ -2044,7 +2092,7 @@ static long req_due(const struct dreq *r) {
 
 /* Что делает срок с вопросом r в момент now: повтор по UDP, закрытие мёртвого соединения QUIC или
  * отказ по сроку ответа. Тело прежнего прохода dup_tick. */
-static void tick_req(struct dreq *r, long now) {
+static void tick_req(struct dreq *r, int64_t now) {
     struct dup *up = r->up;
     if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && now - r->t0 >= DUP_UDP_RETRY_MS &&
         now < r->deadline) {
@@ -2059,7 +2107,7 @@ static void tick_req(struct dreq *r, long now) {
          * молчавшее и до вопроса — DUP_QUIC_DEAD_QUIET_MS). conn_close переставит этот вопрос и
          * остальные в ожидание, up_kick заведёт соединение. */
         struct dconn *dc = CN(up, r->ci);
-        up_err(up, "%s: сервер молчит %ld мс — соединение пересоздаётся", qname(up), now - dc->qrx_ms);
+        up_err(up, "%s: сервер молчит %ld мс — соединение пересоздаётся", qname(up), (long)(now - dc->qrx_ms));
         conn_close(dc, NULL);
         up_kick(up);
         return;
@@ -2085,7 +2133,9 @@ static void tick_req(struct dreq *r, long now) {
         } else closed = 0;
         /* Вопросы закрытого соединения conn_close переставил в ожидание — отправить их сейчас (по
          * другому соединению или новому), а не в следующий раз, когда кто-нибудь спросит апстрим. */
-        if (closed) up_kick(up);
+        /* На живом HTTP/2 освобождение последнего разрешённого потока
+         * тоже будит очередь. Нового события чтения может уже не быть. */
+        if (closed || CN(up, ci)->h2 || quic_proto(up)) up_kick(up);
     }
 }
 
@@ -2101,7 +2151,7 @@ static void heap_clean(void) {
 }
 
 void dup_tick(void) {
-    long now = now_ms();
+    int64_t now = now_ms();
     if (g_heap_lost) {
         g_heap_lost = 0;
         for (int k = 0; k < g_req_hi; k++)
@@ -2118,7 +2168,7 @@ void dup_tick(void) {
         if (r->used && r->hseq == e.seq) {
             /* Срок не наступил или действие его не сняло — не раньше следующей миллисекунды: иначе
              * вопрос, чей срок «уже» и который ничего не сдвинул, крутил бы этот цикл вечно. */
-            long due = req_due(r);
+            int64_t due = req_due(r);
             if (due <= now) due = now + 1;
             if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
             else g_heap_lost = 1;
@@ -2156,7 +2206,7 @@ void dup_tick(void) {
 }
 
 int dup_wait_ms(void) {
-    long now = now_ms(), best = grp_deadline();
+    int64_t now = now_ms(), best = grp_deadline();
     heap_clean();
     if (g_heap_n && (best < 0 || g_heap[0].due < best)) best = g_heap[0].due;
     if (g_heap_lost && (best < 0 || now + 100 < best)) best = now + 100;
@@ -2167,17 +2217,21 @@ int dup_wait_ms(void) {
         for (int k = 0; k < up->c_n; k++) {
             struct dconn *c = CN(up, k);
             if (c->st == CS_TCPCONN) {
-                long t = c->last_ms + DUP_DIAL_MS + 1;
+                int64_t t = c->last_ms + DUP_DIAL_MS + 1;
                 if (best < 0 || t < best) best = t;
                 continue;
+            }
+            /* Лишние соединения TCP, DoT и DoH закрываются и в тишине.
+             * В dup_tick сравнение строгое, поэтому будим через ещё 1 мс. */
+            if (c->st == CS_READY && !c->busy) {
+                int64_t t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L) + 1;
+                if (best < 0 || t < best) best = t;
             }
             if (!c->qc || (c->st != CS_READY && c->st != CS_QHS)) continue;
             int qt = dupq_timeout_ms ? dupq_timeout_ms(c->qc) : -1;
             if (qt >= 0 && (best < 0 || now + qt < best)) best = now + qt;
             if (c->st == CS_READY && !c->busy) {
-                long t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L);
-                if (best < 0 || t < best) best = t;
-                t = c->qrx_ms + DUP_QUIC_LOST_MS + 1;       /* PING без ответа: закрыть (dup_tick) */
+                int64_t t = c->qrx_ms + DUP_QUIC_LOST_MS + 1;       /* PING без ответа: закрыть (dup_tick) */
                 if (t < best) best = t;
             }
         }
@@ -2200,7 +2254,7 @@ void dup_close_all(void) {
  * страхуется следующим сервером раньше (dupgrp.c, GRP_STEP_COLD_MS). */
 int dup_warm(const struct dup *up) {
     if (!stream_proto(up)) return 1;
-    long now = now_ms();
+    int64_t now = now_ms();
     for (int i = 0; i < up->c_n; i++) {
         const struct dconn *c = CN(up, i);
         if (c->st != CS_READY || (c->h2 && c->h2_go)) continue;
@@ -2243,25 +2297,28 @@ const char *dup_error(size_t idx) {
 }
 
 void dup_render(FILE *f) {
-    long now = now_ms();
+    int64_t now = now_ms();
     for (size_t i = 0; i < g_dups_n; i++) {
         const struct dup *up = g_dups[i];
         int conns = 0, queued = 0;
         for (int k = 0; k < up->c_n; k++) conns += CN(up, k)->st == CS_READY;
         for (int k = 0; k < g_req_hi; k++) queued += RQ(k).used && RQ(k).up == up;
+        if (i) fputc(',', f);
+        fputs("{\"name\":", f);
+        jsonw_str(f, up->cfg.u.name);
+        fputs(",\"url\":", f);
+        jsonw_str(f, up->cfg.grp ? "" : up->cfg.u.url);
         if (up->cfg.grp) {
-            /* Группа серверов: свои поля (dupgrp.c), имя и пустой url — как у сервера. */
-            fprintf(f, "%s{\"name\":\"%s\",\"url\":\"\",", i ? "," : "", up->cfg.u.name);
+            fputc(',', f);
             grp_render(f, up);
             fputs(",\"error\":null,\"error_ago\":null}", f);
             continue;
         }
-        fprintf(f, "%s{\"name\":\"%s\",\"url\":\"%s\",\"proto\":\"%s\",\"via\":", i ? "," : "",
-                up->cfg.u.name, up->cfg.u.url, proto_name(up->cfg.u.proto));
-        if (up->cfg.via[0]) fprintf(f, "\"%s\"", up->cfg.via); else fputs("null", f);
+        fprintf(f, ",\"proto\":\"%s\",\"via\":", proto_name(up->cfg.u.proto));
+        if (up->cfg.via[0]) jsonw_str(f, up->cfg.via); else fputs("null", f);
         fprintf(f, ",\"state\":\"%s\",\"conns\":%d,\"inflight\":%d,\"sent\":%lu,\"ok\":%lu,\"failed\":%lu,"
                    "\"last_ok_ago\":", dup_state(up), conns, queued, up->q_sent, up->q_ok, up->q_fail);
-        if (up->ok_ms) fprintf(f, "%ld", (now - up->ok_ms) / 1000); else fputs("null", f);
+        if (up->ok_ms) fprintf(f, "%ld", (long)((now - up->ok_ms) / 1000)); else fputs("null", f);
         /* DoQ: сколько вопросов ушло в 0-RTT и сколько раз сервер его отверг. Только когда 0-RTT был. */
         if (up->q_early || up->q_early_rej)
             fprintf(f, ",\"early\":%lu,\"early_rejected\":%lu", up->q_early, up->q_early_rej);
@@ -2272,7 +2329,7 @@ void dup_render(FILE *f) {
                 if (*p == '"' || *p == '\\') fputc('\\', f);
                 if ((unsigned char)*p >= 0x20) fputc(*p, f);
             }
-            fprintf(f, "\",\"error_ago\":%ld", (now - up->err_ms) / 1000);
+            fprintf(f, "\",\"error_ago\":%ld", (long)((now - up->err_ms) / 1000));
         } else {
             fputs("null,\"error_ago\":null", f);
         }
