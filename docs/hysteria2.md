@@ -1,8 +1,23 @@
 # Hysteria 2 поверх QUIC
 
-Проверьте `steer plugin status hysteria2`. Если плагина нет, выполните `steer plugin install hysteria2`. [Менеджер](guide.md#плагины) установит и библиотеку `net1`.
+Выход `kind: tunnel` с `protocol: hysteria2`. Нужен плагин `hysteria2`: проверьте `steer plugin status hysteria2`, установите при необходимости `steer plugin install hysteria2` (вместе с ним ставится `net1`). Клиент работает через TUN, нужен `kmod-tun`. В сборке для Android плагина нет.
 
-В [конфигурации](spec-v2.md) для выхода `kind: tunnel` задайте `protocol: hysteria2`. Клиент использует TUN, для него нужен `kmod-tun` из зависимостей `steer-core`.
+## Через SteerUI
+
+1. «Правила и VPN» → «Добавить подключение» → «VLESS, Hysteria2, прокси», протокол Hysteria2.
+2. Вставьте ссылку подписки или ссылки `hysteria2://` / `hy2://` по одной на строку.
+3. Нажмите «Добавить подключение», выберите его в правиле и нажмите «Сохранить и применить».
+
+## В спеке
+
+```yaml
+outputs:
+  hy: { kind: tunnel, protocol: hysteria2, subscription: sub/hy }
+```
+
+Узлы показывает `steer hysteria2-nodes <выход>`, проверяет `steer hysteria2-probe <выход>`. Параметры ссылок — в [справочнике параметров](hysteria2-options.md).
+
+Дальше — справочник: что поддерживает клиент, форматы подписок, congestion control и поведение соединения.
 
 ## Что поддерживается
 
