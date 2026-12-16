@@ -116,23 +116,23 @@ static int wait_endpoint(struct steer_iocp *r,SOCKET *fd,int listener,struct ste
     }
     return 0;
 }
-static void endpoints(struct steer_pv1_host *h) {
+static void endpoints(struct steer_pv1_host *h,int family) {
     struct steer_iocp *r=steer_iocp_create(h,2,2,16);
     struct steer_pv1_stream_ref in={0},out={0};
     uint16_t port=0;
-    SOCKET listener=steer_win_listen(&port);
+    SOCKET listener=steer_win_listen(family,&port);
     assert(r && listener!=INVALID_SOCKET && port);
-    assert(steer_win_listen(&port)==INVALID_SOCKET);
+    assert(steer_win_listen(family,&port)==INVALID_SOCKET);
     assert(!steer_win_ready(r,&listener,1,&in));
     assert(!closesocket(listener));
-    SOCKET failed=steer_win_dial(port);
+    SOCKET failed=steer_win_dial(family,port);
     if (failed!=INVALID_SOCKET) {
         assert(wait_endpoint(r,&failed,0,&out)<0 && failed==INVALID_SOCKET);
     }
-    listener=steer_win_listen(&port);
+    listener=steer_win_listen(family,&port);
     assert(listener!=INVALID_SOCKET);
     for (int i=0;i<8;i++) {
-        SOCKET dial=steer_win_dial(port);
+        SOCKET dial=steer_win_dial(family,port);
         assert(dial!=INVALID_SOCKET);
         assert(wait_endpoint(r,&dial,0,&out)==1 && dial==INVALID_SOCKET);
         assert(wait_endpoint(r,&listener,1,&in)==1);
@@ -146,6 +146,12 @@ static void endpoints(struct steer_pv1_host *h) {
         ev.count=0;
         reap(r,in.api->read(in.handle,b,4,4,handled,&ev),&ev,0,4);
         assert(!pool->writable(h,b,&view).code && !memcmp(view.data+4,"ping",4));
+        ev.count=0;
+        reap(r,in.api->write(in.handle,b,4,4,handled,&ev),&ev,0,4);
+        ev.count=0;
+        memset(view.data,0,4);
+        reap(r,out.api->read(out.handle,b,0,4,handled,&ev),&ev,0,4);
+        assert(!pool->writable(h,b,&view).code && !memcmp(view.data,"ping",4));
         pool->release(h,b);
         in.api->close(in.handle);
         out.api->close(out.handle);
@@ -153,8 +159,10 @@ static void endpoints(struct steer_pv1_host *h) {
     }
     assert(!closesocket(listener));
     assert(!steer_iocp_destroy(r).code);
-    puts("PASS IOCP endpoints: port conflict, refusal, rebind, 8 accepted and dialled pairs");
+    printf("PASS IOCP IPv%d endpoints: conflict, refusal, rebind, 8 accepted and dialled pairs\n",
+           family==AF_INET6?6:4);
 }
+void service_test(struct steer_pv1_host *);
 int main(void) {
     WSADATA data;
     assert(!WSAStartup(MAKEWORD(2,2),&data));
@@ -167,7 +175,12 @@ int main(void) {
         for (int mode=0;mode<4;mode++) exercise(runtime,host,mode);
         assert(!steer_iocp_destroy(runtime).code);
     }
-    endpoints(host);
+    uint16_t port=0;
+    assert(steer_win_listen(AF_UNSPEC,&port)==INVALID_SOCKET && !port);
+    assert(steer_win_dial(AF_UNSPEC,1234)==INVALID_SOCKET);
+    endpoints(host,AF_INET);
+    endpoints(host,AF_INET6);
+    service_test(host);
     assert(!steer_draft_buffers_destroy(host).code && !WSACleanup());
     puts("PASS IOCP: 16 TCP streams, half-close, deferred callbacks, cancel, close, budgets and teardown");
     return 0;

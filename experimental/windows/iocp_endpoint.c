@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * Local Windows host, IPv4 loopback only. The owner polls socket readiness
+ * Local Windows host, IPv4/IPv6 loopback only. The owner polls socket readiness
  * without blocking IOCP dispatch. No overlapped operation is pending at adopt. */
 #include "iocp_stream.h"
+#include <ws2tcpip.h>
 
-static SOCKET endpoint(void) {
-    SOCKET s=WSASocketW(AF_INET,SOCK_STREAM,IPPROTO_TCP,NULL,0,WSA_FLAG_OVERLAPPED);
+static SOCKET endpoint(int family) {
+    if (family!=AF_INET && family!=AF_INET6) return INVALID_SOCKET;
+    SOCKET s=WSASocketW(family,SOCK_STREAM,IPPROTO_TCP,NULL,0,WSA_FLAG_OVERLAPPED);
     u_long nonblocking=1;
     if (s!=INVALID_SOCKET && ioctlsocket(s,FIONBIO,&nonblocking)) {
         closesocket(s);
@@ -12,40 +14,54 @@ static SOCKET endpoint(void) {
     }
     return s;
 }
-static struct sockaddr_in local_address(uint16_t port) {
-    struct sockaddr_in addr={0};
-    addr.sin_family=AF_INET;
-    addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    addr.sin_port=htons(port);
-    return addr;
+union local_address {
+    SOCKADDR addr;
+    struct sockaddr_in v4;
+    struct sockaddr_in6 v6;
+};
+
+static int loopback(union local_address *address,int family,uint16_t port) {
+    if (family==AF_INET6) {
+        address->v6.sin6_family=AF_INET6;
+        address->v6.sin6_addr.s6_addr[15]=1;
+        address->v6.sin6_port=htons(port);
+        return sizeof address->v6;
+    }
+    address->v4.sin_family=AF_INET;
+    address->v4.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    address->v4.sin_port=htons(port);
+    return sizeof address->v4;
 }
-SOCKET steer_win_listen(uint16_t *port) {
+
+SOCKET steer_win_listen(int family,uint16_t *port) {
     if (!port) return INVALID_SOCKET;
-    struct sockaddr_in addr=local_address(*port);
-    int size=sizeof addr;
-    SOCKET s=endpoint();
+    SOCKET s=endpoint(family);
     if (s==INVALID_SOCKET) return s;
+    union local_address address={0};
+    int size=loopback(&address,family,*port);
     BOOL exclusive=TRUE;
     if (setsockopt(s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(const char *)&exclusive,sizeof exclusive) ||
-        bind(s,(const SOCKADDR *)&addr,size) || listen(s,16) ||
-        getsockname(s,(SOCKADDR *)&addr,&size)) {
+        bind(s,&address.addr,size) || listen(s,16) || getsockname(s,&address.addr,&size)) {
         closesocket(s);
         return INVALID_SOCKET;
     }
-    *port=ntohs(addr.sin_port);
+    *port=ntohs(family==AF_INET6 ? address.v6.sin6_port : address.v4.sin_port);
     return s;
 }
-SOCKET steer_win_dial(uint16_t port) {
+
+SOCKET steer_win_dial(int family,uint16_t port) {
     if (!port) return INVALID_SOCKET;
-    struct sockaddr_in addr=local_address(port);
-    SOCKET s=endpoint();
-    if (s!=INVALID_SOCKET && connect(s,(SOCKADDR *)&addr,sizeof addr) &&
-        WSAGetLastError()!=WSAEWOULDBLOCK) {
+    SOCKET s=endpoint(family);
+    if (s==INVALID_SOCKET) return s;
+    union local_address address={0};
+    int size=loopback(&address,family,port);
+    if (connect(s,&address.addr,size) && WSAGetLastError()!=WSAEWOULDBLOCK) {
         closesocket(s);
         return INVALID_SOCKET;
     }
     return s;
 }
+
 int steer_win_ready(struct steer_iocp *runtime,SOCKET *endpoint_fd,int listener,
                     struct steer_pv1_stream_ref *out) {
     if (!runtime || !out || !endpoint_fd || *endpoint_fd==INVALID_SOCKET) return -1;

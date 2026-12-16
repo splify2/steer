@@ -20,8 +20,8 @@ int steer_iocp_dispatch(struct steer_iocp *, DWORD timeout_ms);
 /* Serialized loopback endpoints. A pending socket can be cancelled by
  * closesocket. ready returns 0 pending, 1 adopted, -1 failed. A listener
  * stays open. A dial socket is consumed on both terminal results. */
-SOCKET steer_win_listen(uint16_t *port);
-SOCKET steer_win_dial(uint16_t port);
+SOCKET steer_win_listen(int family,uint16_t *port);
+SOCKET steer_win_dial(int family,uint16_t port);
 int steer_win_ready(struct steer_iocp *,SOCKET *,int listener,
                     struct steer_pv1_stream_ref *);
 #endif

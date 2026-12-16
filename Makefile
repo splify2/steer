@@ -1768,7 +1768,8 @@ windows-iocp-build:
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I"$(PROVIDER_SDK)/include" \
 	    -Iexperimental/provider experimental/windows/iocp_stream.c experimental/provider/buffers.c \
-	    experimental/windows/iocp_endpoint.c experimental/windows/iocp_test.c -lws2_32 -o "$(BUILD)/steer-windows-iocp-test.exe"
+	    experimental/windows/iocp_endpoint.c experimental/windows/service.c experimental/windows/service_test.c \
+	    experimental/windows/iocp_test.c -lws2_32 -ladvapi32 -o "$(BUILD)/steer-windows-iocp-test.exe"
 
 .PHONY: mobile-channel-test
 mobile-channel-test: $(BUILD)/hosttcpmatch $(BUILD)/trdialmatch $(BUILD)/steer-android
