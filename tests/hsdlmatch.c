@@ -76,6 +76,23 @@ static void *hs(void *a) {
     return NULL;
 }
 
+static int response_timeout(size_t sent) {
+    const unsigned char response[] = { 0x16, 3, 3, 0, 44, 2 };
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    struct timeval timeout = { .tv_usec = 100000 };
+    int rc = -1;
+    if (setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0 &&
+        (!sent || write(sv[1], response, sent) == (ssize_t)sent)) {
+        g_fd = sv[0];
+        hs(NULL);
+        rc = g_rc;
+    }
+    close(sv[0]);
+    close(sv[1]);
+    return rc;
+}
+
 static int listener(uint16_t *port) {
     int l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa = { .sin_family = AF_INET };
@@ -126,6 +143,10 @@ static int run(int scope_ms, int wait_ms) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    check("пустой ответ: таймаут ClientHello", TLS13_ETIMEOUT, response_timeout(0));
+    check("часть заголовка: таймаут начавшегося рукопожатия", TLS13_EHS_TIMEOUT, response_timeout(1));
+    check("ответ остановился после заголовка", TLS13_EHS_TIMEOUT, response_timeout(5));
+    check("ответ остановился внутри записи", TLS13_EHS_TIMEOUT, response_timeout(6));
     /* Без общего срока — прежнее поведение: каждый байт продлевает срок чтения, и за 3 с рукопожатие не
      * кончается (дальше стенд обрывает его сам). */
     run(0, 3000);

@@ -104,10 +104,8 @@ static int read_full(int fd, unsigned char *buf, size_t n) {
         if (r == 0) return TLS13_ECLOSED;
         if (r < 0) {
             if (errno == EINTR) continue;
-            /* Сокет рукопожатия блокирующий и со сроком (SO_RCVTIMEO), поэтому EAGAIN здесь
-             * значит ровно одно: срок вышел, а узел не ответил. Это не ошибка ввода-вывода,
-             * и называть её так — уводить в сторону: искать надо снаружи. */
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_ETIMEOUT;
+            /* SO_RCVTIMEO истёк. У уже начавшегося ответа другая причина отказа. */
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return got ? TLS13_EHS_TIMEOUT : TLS13_ETIMEOUT;
             return TLS13_EIO;
         }
         got += (size_t)r;
@@ -170,7 +168,7 @@ static int read_record_fd(int fd, unsigned char *type, unsigned char *body, size
     size_t len = ((size_t)h[3] << 8) | h[4];
     if (len > cap) return TLS13_ETOOBIG;
     rc = read_full(fd, body, len);
-    if (rc) return rc;
+    if (rc) return rc == TLS13_ETIMEOUT ? TLS13_EHS_TIMEOUT : rc;
     *type = h[0];
     *body_n = len;
     return 0;
@@ -861,7 +859,7 @@ static int handshake_run(struct hs_secrets *sec, struct tls13 *t, int fd,
      * сертификатов приезжает несколькими записями. */
     for (int guard = 0; guard < 64 && !messages.finished; guard++) {
         rc = read_record_fd(fd, &type, rec, sizeof(rec), &n);
-        if (rc) return rc;
+        if (rc) return rc == TLS13_ETIMEOUT ? TLS13_EHS_TIMEOUT : rc;
         if (type == 0x14) {
             if (messages.have || n != 1 || rec[0] != 1) return TLS13_EBADREC;
             continue;
