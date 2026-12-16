@@ -45,6 +45,10 @@ AR="${AR:-ar}"
 CFLAGS="${CFLAGS:--O2}"
 [ -f "$SRC/lib/includes/ngtcp2/ngtcp2.h" ] || { echo "ngtcp2: в $SRC нет исходников" >&2; exit 2; }
 [ -f "$SRC/lib/ngtcp2_brutal.c" ] || { echo "ngtcp2: в $SRC нет патча Brutal (fetch.sh накладывает его)" >&2; exit 2; }
+grep -q ngtcp2_conn_set_packet_observer "$SRC/lib/includes/ngtcp2/ngtcp2.h" || {
+    echo "ngtcp2: в $SRC нет патча 0004-packet-observer, обновите дерево через build/ngtcp2/fetch.sh" >&2
+    exit 2
+}
 [ -f "$WSRC/wolfssl/wolfcrypt/settings.h" ] || { echo "ngtcp2: в $WSRC нет исходников wolfSSL" >&2; exit 2; }
 SRC=$(cd "$SRC" && pwd)
 WSRC=$(cd "$WSRC" && pwd)

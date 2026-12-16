@@ -99,10 +99,10 @@ for action in upgrade reinstall; do
     echo "$fmt $action: tgws сохранён"
 done
 # Те же байты, но другая ось ядра. Неудача должна быть видна и вызывающему с --json.
-if STEER_PLUGIN_CRYPTO=3.0 steer plugin migrate --json > result; then exit 1; fi
+if STEER_PLUGIN_CRYPTO=4.0 steer plugin migrate --json > result; then exit 1; fi
 grep -q '"ok":false' result
 grep -Fq 'tgws' result
-grep -Fq 'требует steer-crypto ^2.0, у ядра 3.0' result
+grep -Fq 'требует steer-crypto ^3.0, у ядра 4.0' result
 sha256sum -c sums >/dev/null
 echo "$fmt: несовместимость названа, плагин сохранён"
 # Ничьи пустые каталоги остаются после снятия файлов пакета. Непустую ветку ключей надо сохранить.

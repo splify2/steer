@@ -299,6 +299,22 @@ void qc_flush_credit(struct qc *q);
  * QC_EINVAL — смена не поддержана. */
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
+/* Только из цикла владельца открытого соединения. По одному событию
+ * на подтверждаемый пакет. Наблюдатель не вызывает функции QUIC. */
+void qc_set_packet_observer(struct qc *q,void (*observer)(void *,uint64_t ns,int lost),void *arg);
+/* Один вызов после обработки входного пакета или истечения таймера.
+ * bytes — снятые с учёта байты за вычетом потерь. RTT в наносекундах.
+ * Владелец соединения может задать дополнительный предел данных
+ * в полёте и темп (rate байт за period нс, запас credit нс).
+ * Нулевой limit оставляет штатные окно и темп ngtcp2. Поля sent
+ * и large заполняет транспорт, наблюдатель может обнулить sent. */
+struct qc_pacing {
+    uint64_t limit, rate, period, credit;
+    uint64_t sent, large;
+};
+typedef void (*qc_delivery_fn)(void *arg,uint64_t ns,uint64_t bytes,uint64_t minimum,
+                               uint64_t latest,uint64_t smooth,uint64_t prior,struct qc_pacing *);
+void qc_set_delivery_observer(struct qc *q,qc_delivery_fn fn,void *arg);
 /* UDP, накопительно по текущему соединению. Без поддержки SO_RXQ_OVFL всегда 0. */
 uint64_t qc_rxq_drops(const struct qc *q);
 void qc_stats_get(struct qc *q, struct qc_stats *st);

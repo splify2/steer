@@ -28,10 +28,10 @@ fi
 # ngtcp2 с патчем — тем же деревом, что у ext-test (STEER_NGTCP2 или $BUILD/ngtcp2-host/src); не
 # нашлось — пробуем скачать, как ext-test, и без него libsteer не собрать: тот же громкий пропуск.
 NSRC="${STEER_NGTCP2:-$BUILD/ngtcp2-host/src}"
-if [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ] && [ -z "${STEER_NGTCP2:-}" ]; then
-    sh build/ngtcp2/fetch.sh "$NSRC" >/dev/null 2>&1
+if [ -z "${STEER_NGTCP2:-}" ]; then
+    sh build/ngtcp2/fetch.sh "$NSRC" >/dev/null 2>&1 || NSRC=""
 fi
-if [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ]; then
+if [ -z "$NSRC" ] || [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ]; then
     echo "libs-test: исходников ngtcp2 нет ($NSRC) — ПРОПУСК (это не падение)."
     exit 0
 fi

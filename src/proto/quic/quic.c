@@ -118,6 +118,10 @@ struct qc_rx {
 
 struct qc {
     struct qc_ops ops;
+    qc_delivery_fn delivery;
+    void *delivery_arg;
+    struct qc_pacing pacing;
+    uint64_t paced, pace_due;
     void     *user;
     int       fd;
     int       epfd;
@@ -838,6 +842,29 @@ static size_t stream_vecs(struct qc_stream *s, ngtcp2_vec v[2], uint64_t *covere
     return nv;
 }
 
+/* Ограничение для новых данных потребителя. ACK, повторы и пробы
+ * PMTU должны проходить даже при полном окне. Таймер ведёт тот же
+ * цикл, что и ngtcp2, без сна внутри записи и без отдельной очереди. */
+static int data_blocked(struct qc *q,uint64_t ts) {
+    if (!q->pacing.limit) return 0;
+    if (q->paced>ts) {
+        q->pace_due=q->paced;
+        return 1;
+    }
+    ngtcp2_conn_info ci;
+    ngtcp2_conn_get_conn_info2(q->conn,&ci);
+    return ci.bytes_in_flight>=q->pacing.limit;
+}
+static void data_sent(struct qc *q,uint64_t ts,ngtcp2_ssize n) {
+    if (!q->delivery || n<=0) return;
+    struct qc_pacing *p=&q->pacing;
+    if (n>1100) p->large=ts;
+    if (!p->limit || !p->rate) return;
+    p->sent+=(uint64_t)n;
+    if (ts>p->credit && q->paced<ts-p->credit) q->paced=ts-p->credit;
+    q->paced+=(uint64_t)n*p->period/p->rate;
+}
+
 /* Записать один пакет: датаграмма RFC 9221, если есть очередь, иначе поток по кругу, иначе только
  * служебное (ACK, рукопожатие). Возврат — как у ngtcp2_write_pkt: длина, 0 или отрицательная. */
 static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pkt_info *pi,
@@ -845,6 +872,8 @@ static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pk
     struct qc *q = ud;
     ngtcp2_ssize nw;
     ngtcp2_ssize dl = -1;
+    if (data_blocked(q,ts))
+        return ngtcp2_conn_writev_stream(conn,path,pi,dest,destlen,&dl,0,-1,NULL,0,ts);
 
     /* Голова очереди, что уже не влезает в пакет (путь уже, чем было при постановке), не должна
      * стоять вечно: ngtcp2 на такую отвечает «0, не принята», как на окно перегрузки, и очередь
@@ -864,6 +893,7 @@ static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pk
          * ошибках ngtcp2 продолжать писать в соединение нельзя. */
         if (nw < 0 && nw != NGTCP2_ERR_INVALID_ARGUMENT && nw != NGTCP2_ERR_INVALID_STATE)
             return nw;
+        if (accepted) data_sent(q,ts,nw);
         if (accepted || nw < 0) {
             /* Принята — уходит в пакете. Отвергнута с ошибкой — не влезет и потом (размер пакета
              * упал): выбрасываем, датаграммы ненадёжны, а зацикливаться на ней нельзя. Отказ
@@ -900,6 +930,7 @@ static ngtcp2_ssize write_pkt_cb(ngtcp2_conn *conn, ngtcp2_path *path, ngtcp2_pk
             return nw;
         }
         if (dl >= 0) {
+            data_sent(q,ts,nw);
             s->sent += (uint64_t)dl;
             if (flags && s->sent == s->total) s->fin_sent = 1;
         }
@@ -1149,6 +1180,7 @@ uint64_t qc_timeout_ns(struct qc *q) {
     if (!q || q->closed || !q->conn) return UINT64_MAX;
     uint64_t exp = ngtcp2_conn_get_expiry(q->conn), now = now_ns();
     if (q->hop_rebind && q->hop_due < exp) exp = q->hop_due;
+    if (q->pace_due && q->pace_due<exp) exp=q->pace_due;
     if (exp == UINT64_MAX) return UINT64_MAX;
     return exp<=now ? 0 : exp-now;
 }
@@ -1160,12 +1192,38 @@ int qc_timeout_ms(struct qc *q) {
     return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
 }
 
+void qc_set_delivery_observer(struct qc *q,qc_delivery_fn fn,void *arg) {
+    q->delivery=fn;
+    q->delivery_arg=arg;
+    q->pacing=(struct qc_pacing){0};
+    q->paced=q->pace_due=0;
+}
+
+/* Чтение одного пакета и обработка таймера не отправляют данных:
+ * flush вызывается позже. Поэтому можно точно отделить байты ACK от
+ * потерь без изменения ngtcp2 и без учёта служебных отправок ACK. */
+static void delivered(struct qc *q,uint64_t now,const ngtcp2_conn_info *before) {
+    ngtcp2_conn_info after;
+    ngtcp2_conn_get_conn_info2(q->conn,&after);
+    uint64_t prior=before->bytes_in_flight;
+    uint64_t lost=after.bytes_lost-before->bytes_lost;
+    uint64_t removed=prior>after.bytes_in_flight ? prior-after.bytes_in_flight : 0;
+    q->delivery(q->delivery_arg,now,removed>lost ? removed-lost : 0,
+                after.min_rtt==UINT64_MAX ? 0 : after.min_rtt,
+                after.latest_rtt,after.smoothed_rtt,prior,&q->pacing);
+    if (!q->pacing.limit) q->paced=q->pace_due=0;
+}
+
 int qc_on_timer(struct qc *q) {
     if (q->closed) return QC_ECLOSED;
     if (!q->conn) return 0;         /* сервер стенда до первого пакета */
     uint64_t now = now_ns();
+    if (q->pace_due<=now) q->pace_due=0;
     if (q->hop_rebind && now >= q->hop_due) hop_rebind(q, now);
+    ngtcp2_conn_info before;
+    if (q->delivery) ngtcp2_conn_get_conn_info2(q->conn,&before);
     int rv = ngtcp2_conn_handle_expiry(q->conn, now);
+    if (q->delivery && !rv) delivered(q,now,&before);
     if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) { fail_close(q, rv); return QC_ECLOSED; }
     rv = flush(q);
@@ -1206,7 +1264,11 @@ static int rx_dgram(struct qc *q, uint8_t *buf, size_t n, const struct sockaddr_
         .remote = { .addr = (ngtcp2_sockaddr *)&from, .addrlen = fl },
     };
     ngtcp2_pkt_info pi = { 0 };
-    int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, buf, n, now_ns());
+    ngtcp2_conn_info before;
+    if (q->delivery) ngtcp2_conn_get_conn_info2(q->conn,&before);
+    uint64_t now=now_ns();
+    int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, buf, n, now);
+    if (q->delivery && !rv) delivered(q,now,&before);
     if (q->close_pending) { send_pending_close(q); return QC_ECLOSED; }
     if (rv != 0) {
         if (rv == NGTCP2_ERR_DROP_CONN) { closed(q, QC_CLOSE_ERROR, "dropped"); return QC_ECLOSED; }
@@ -1806,6 +1868,7 @@ int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count) {
     int accepted=0,err=0;
     ngtcp2_tstamp ts=now_ns();
     while ((size_t)accepted<count && n<QC_GSO_SEGS && budget-used>=mtu) {
+        if (data_blocked(q,ts)) break;
         const struct iovec *d=v+accepted;
         if (!max || d->iov_len>max) { err=QC_ETOOBIG; break; }
         if (!d->iov_base && d->iov_len) { err=QC_EINVAL; break; }
@@ -1827,7 +1890,10 @@ int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count) {
         if (!nw) break;
         packets[n++]=(struct iovec){q->txbuf+used,(size_t)nw};
         used+=(size_t)nw;
-        if (took) accepted++;
+        if (took) {
+            data_sent(q,ts,nw);
+            accepted++;
+        }
     }
     if (n) {
         ngtcp2_conn_update_pkt_tx_time(q->conn,ts);
@@ -1888,6 +1954,10 @@ void qc_io_force(struct qc *q, int gso, int gro) {
     q->gso_ok = gso != 0;
     int v = gro != 0;
     q->gro_on = setsockopt(q->fd, SOL_UDP, UDP_GRO, &v, sizeof v) == 0 && v;
+}
+
+void qc_set_packet_observer(struct qc *q,void (*observer)(void *,uint64_t,int),void *arg) {
+    if (q && q->conn) ngtcp2_conn_set_packet_observer(q->conn,observer,arg);
 }
 
 uint64_t qc_rxq_drops(const struct qc *q) { return q ? q->rxq_drops : 0; }

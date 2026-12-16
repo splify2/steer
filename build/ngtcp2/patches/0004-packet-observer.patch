@@ -1,0 +1,60 @@
+--- a/lib/includes/ngtcp2/ngtcp2.h
++++ b/lib/includes/ngtcp2/ngtcp2.h
+@@ -4688,4 +4688,10 @@
+ NGTCP2_EXTERN int ngtcp2_conn_set_cc_brutal(ngtcp2_conn *conn, uint64_t bps,
+                                             ngtcp2_tstamp ts);
++
++/* Steer: one outcome per ACK-eliciting packet, in the connection's clock.
++   The observer must not re-enter ngtcp2. */
++typedef void (*ngtcp2_packet_observer)(void *arg, uint64_t ts, int lost);
++NGTCP2_EXTERN void ngtcp2_conn_set_packet_observer(
++  ngtcp2_conn *conn, ngtcp2_packet_observer observer, void *arg);
+
+ /**
+--- a/lib/ngtcp2_conn.h
++++ b/lib/ngtcp2_conn.h
+@@ -654,4 +654,6 @@
+   ngtcp2_frame_counts frame_counts;
+   void *user_data;
++  ngtcp2_packet_observer packet_observer;
++  void *packet_observer_arg;
+   uint32_t client_chosen_version;
+   uint32_t negotiated_version;
+--- a/lib/ngtcp2_conn.c
++++ b/lib/ngtcp2_conn.c
+@@ -14536,4 +14536,11 @@
+ }
+
++void ngtcp2_conn_set_packet_observer(ngtcp2_conn *conn,
++                                     ngtcp2_packet_observer observer,
++                                     void *arg) {
++  conn->packet_observer = observer;
++  conn->packet_observer_arg = arg;
++}
++
+ /* Steer patch: switch the congestion controller of an established
+    connection.  hysteria2 learns the server's receive limit only from the
+--- a/lib/ngtcp2_rtb.c
++++ b/lib/ngtcp2_rtb.c
+@@ -465,4 +465,8 @@
+     ++rtb->num_lost_ignore_pkts;
+   } else {
++    if (conn && conn->packet_observer &&
++        (ent->flags & NGTCP2_RTB_ENTRY_FLAG_ACK_ELICITING)) {
++      conn->packet_observer(conn->packet_observer_arg, ts, 1);
++    }
+     ++cstat->pkt_lost;
+     cstat->bytes_lost += ent->pktlen;
+@@ -914,4 +918,12 @@
+           (ent->flags & NGTCP2_RTB_ENTRY_FLAG_ECN)) {
+         ++ecn_acked;
++      }
++
++      /* A late ACK must not count a previously declared loss twice. */
++      if (conn->packet_observer &&
++          (ent->flags & NGTCP2_RTB_ENTRY_FLAG_ACK_ELICITING) &&
++          !(ent->flags & (NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED |
++                          NGTCP2_RTB_ENTRY_FLAG_PMTUD_PROBE))) {
++        conn->packet_observer(conn->packet_observer_arg, ts, 0);
+       }
+

@@ -179,7 +179,7 @@ P() { "$BIN" plugin "$@"; }
 python3 "$UPDATE_TEST" "$BIN" "$S2P" "$PORT" || fail=$((fail + 1))
 
 # ---- версия ядра для оси compat ----
-check "steer version --json: core, api, abi, crypto" "2.1.0 1.7 1.0 2.2" \
+check "steer version --json: core, api, abi, crypto" "2.1.0 1.7 1.0 3.0" \
     "$("$BIN" version --json | jq_ 'd["core"]+" "+d["api"]+" "+d["abi"]+" "+d["crypto"]')"
 
 # ---- каталог ----
@@ -221,7 +221,7 @@ o="$(P install cry --json 2>/dev/null)"
 check "install cry: взята 1.0.0 (2.0.0 требует библиотеки ядра steer-crypto ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install cry 2.0.0 --json 2>/dev/null)"; rc=$?
 check "install cry 2.0.0: отказ" "1" "$rc"
-has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра 2.2" "$o"
+has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра 3.0" "$o"
 o="$(STEER_PLUGIN_CRYPTO= P install cry 2.0.0 --json 2>/dev/null)"
 has "  ядро без библиотек (статическая сборка): «нет»" "требует steer-crypto ^9.0, у ядра нет" "$o"
 

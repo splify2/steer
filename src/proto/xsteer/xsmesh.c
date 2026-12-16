@@ -88,7 +88,8 @@ static int connect_path(const struct xp_dial *d, const struct xp_path *p, int *d
     if (!inet_ntop(AF_INET,&p->addr,host,sizeof(host))) return -1;
     if (p->transport==2) {
         struct qc_cfg q = { .host=host, .sni=d->conf->sni, .insecure=1, .port=p->port,
-            .brutal_bps=d->conf->brutal_bps, .sock_mark=d->mark, .mark_required=d->required };
+            .brutal_bps=d->conf->brutal_bps, .datagram_max=XS_TUN_DG_FRAME,
+            .sock_mark=d->mark, .mark_required=d->required };
         return xs_quic_dial(d->conf,&q,dg,dg ? 1500 : 4000);
     }
     struct sockaddr_in a = { .sin_family=AF_INET, .sin_addr=p->addr, .sin_port=htons(p->port) };

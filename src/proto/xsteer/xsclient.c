@@ -160,8 +160,9 @@ static void *prepare_path(void *arg) {
     struct path_job *j=arg;
     int fd=*j->stop || j->cancelled ? -1 : xp_dial_tun(&j->dial,&j->best,&j->dg,&j->tcp);
     if (fd>=0) {
-        j->next=calloc(1,sizeof(*j->next));
-        int flags=j->conn_id | XS_FLAG_CLASSES | (j->dg>=0 ? XS_FLAG_DATAGRAM : 0);
+        int offer=j->dg>=0 ? xs_quic_offer(fd) : 0;
+        if (offer>=0) j->next=calloc(1,sizeof(*j->next));
+        int flags=j->conn_id | XS_FLAG_CLASSES | (offer>0 ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0);
         if (!j->next || xs_session_open(flags,j->next,fd,j->dial.conf,j->dial.sec,0,XS_TUN,j->mode)) {
             close(fd);
             free(j->next);
@@ -194,8 +195,25 @@ struct spoke {
     unsigned generation;
     struct xs_datagrams packets;
     int dg, fast, packet_input;
+    struct xs_quic_state feedback;
+    uint64_t dg_at;
+    unsigned ack_run;
+    /* Остаток одного чтения TUN при обратном давлении на TCP. */
+    struct {
+        unsigned head, count;
+        uint64_t at, deadline;
+        struct xq_decision decision;
+        struct { size_t n; uint8_t ip[XS_MTU_DEF]; } row[XSC_BATCH];
+    } deferred;
     struct xs_quic_dg outgoing[XSC_BATCH];
     unsigned outgoing_n;
+    /* За один проход ставим на запись до восьми записей STREAM.
+     * При частичной записи сохраняем границы до следующего POLLOUT. */
+    struct {
+        uint64_t queued,start;
+        size_t end;
+    } writes[8];
+    unsigned writes_n,writes_done;
     struct path_state path;
     /* Конфигурация и секреты — ОДНИ на все воркеры, по указателю. Копия у каждого означала бы
      * четыре копии приватного ключа в памяти вместо одной. */
@@ -341,6 +359,8 @@ struct xs_runtime {
     _Atomic int history_dirty;
     _Atomic int target, updating, stop, blocked, busy, refresh, dirty;
     _Atomic int live[XS_CONNS_MAX];
+    /* Опубликованный адрес прямого пути с подтверждёнными потерями. */
+    _Atomic uint32_t seed_ip[XS_CONNS_MAX];
 };
 /* Все переходы, разрешающие работу спящему потоку, публикуются
  * под тем же замком, что и проверка условия перед ожиданием. */
@@ -399,29 +419,48 @@ static int scale_sample(struct plateau *p, long long now, uint64_t rate, int lim
 
 /* Единственный читатель TUN. Труба будит писателя при переходе от
  * пустой очереди к непустой, сами пакеты остаются в очередях классов. */
-static int enqueue_packet(struct spoke *s,const uint8_t *pkt,size_t n,long long now,uint64_t us) {
-    int wake=0,kind=xq_observe(s->flows,s->conf,pkt,n,now);
-    int id=xq_push(s->flows,kind,xs_flow_hash(pkt,n),pkt,n,us,&wake);
+static int enqueue_packet(struct spoke *s,const uint8_t *pkt,size_t n,uint64_t us) {
+    int wake=0;
+    struct xq_decision d=s->deferred.deadline ? s->deferred.decision :
+        xq_decide(s->flows,s->conf,pkt,n,(long long)(us/1000),0);
+    uint64_t now=s->deferred.deadline ? xp_us() : us;
+    int id=xq_admit(s->flows,d,xs_flow_hash(pkt,n),pkt,n,us,now,&s->deferred.deadline,&wake);
+    if (id==-2) {
+        s->deferred.decision=d;
+        return -1;
+    }
+    s->deferred.deadline=0;
     if (id<0) s->drops.queue++;
     else if (id && wake) {
         ssize_t rc;
         do rc=write(s->run->wake[id][1],"x",1); while (rc<0 && errno==EINTR);
     }
-    return kind==XQ_FAST && id>=0 && xq_full(s->flows,(unsigned)id);
+    return d.kind==XQ_FAST && id>=0 && xq_full(s->flows,(unsigned)id);
 }
 
 /* SteerUI передаёт конец SOCK_DGRAM своего маршрутизатора. Обычный
  * IFF_NO_PI отдаёт один IP за read. Оба fd неблокирующие. Чтение,
  * приём DATAGRAM и отправка используют строки rx_buf по очереди. */
-static void enqueue(struct spoke *s,long long now) {
+static void enqueue(struct spoke *s) {
     unsigned left=32;
+    while (s->deferred.count) {
+        unsigned i=s->deferred.head;
+        if (!s->deferred.deadline) s->deferred.at=xp_us();
+        int full=enqueue_packet(s,s->deferred.row[i].ip,s->deferred.row[i].n,s->deferred.at);
+        if (full<0) return;
+        s->deferred.head++;
+        s->deferred.count--;
+        if (full || !--left) return;
+    }
     while (s->packet_input && left) {
-        unsigned count=xq_read_limit(s->flows,0);
+        /* На DATAGRAM заполненная очередь одного класса не должна
+         * останавливать Fast и другие пути. Ждёт только конкретный TCP. */
+        unsigned count=s->packets.service ? XSC_BATCH : xq_read_limit(s->flows,0);
         if (!count) return;
         if (count>XSC_BATCH) count=XSC_BATCH;
         if (count>left) count=left;
         for (unsigned i=0;i<count;i++) {
-            s->iov[i]=(struct iovec){s->rx_buf[i],(size_t)s->mtu};
+            s->iov[i]=(struct iovec){s->rx_buf[i],XS_MTU_DEF};
             s->mm[i]=(struct mmsghdr){.msg_hdr={.msg_iov=s->iov+i,.msg_iovlen=1}};
         }
         int got;
@@ -435,7 +474,19 @@ static void enqueue(struct spoke *s,long long now) {
         int full=0;
         for (int i=0;i<got;i++) {
             if (s->mm[i].msg_hdr.msg_flags&MSG_TRUNC || !s->mm[i].msg_len) { s->dropped++; continue; }
-            full|=enqueue_packet(s,s->rx_buf[i],s->mm[i].msg_len,now,us);
+            int rc=enqueue_packet(s,s->rx_buf[i],s->mm[i].msg_len,us);
+            if (rc<0) {
+                s->deferred.head=0;
+                s->deferred.at=us;
+                for (;i<got;i++) {
+                    if (s->mm[i].msg_hdr.msg_flags&MSG_TRUNC || !s->mm[i].msg_len) { s->dropped++; continue; }
+                    unsigned j=s->deferred.count++;
+                    s->deferred.row[j].n=s->mm[i].msg_len;
+                    memcpy(s->deferred.row[j].ip,s->rx_buf[i],s->mm[i].msg_len);
+                }
+                return;
+            }
+            full|=rc;
         }
         if (full || (unsigned)got<count) return;
         left-=(unsigned)got;
@@ -443,9 +494,18 @@ static void enqueue(struct spoke *s,long long now) {
     uint8_t pkt[2048];
     while (left--) {
         ssize_t n;
-        do n=tun_read_packet(&s->tun,pkt,(size_t)s->mtu); while (n<0 && errno==EINTR);
+        do n=tun_read_packet(&s->tun,pkt,XS_MTU_DEF); while (n<0 && errno==EINTR);
         if (n<=0) break;
-        if (enqueue_packet(s,pkt,(size_t)n,now,xp_us())) break;
+        uint64_t us=xp_us();
+        int rc=enqueue_packet(s,pkt,(size_t)n,us);
+        if (rc<0) {
+            s->deferred.head=0;
+            s->deferred.count=1;
+            s->deferred.at=us;
+            s->deferred.row[0].n=(size_t)n;
+            memcpy(s->deferred.row[0].ip,pkt,(size_t)n);
+        }
+        if (rc) break;
     }
 }
 
@@ -1562,8 +1622,11 @@ static int spoke_run(struct spoke *s, const char *dev, const char *chain_label, 
  * только целые пакеты, без ожидания под блокировкой очереди xq. */
 static int tun_try(struct spoke *s,const uint8_t *p,size_t n) {
     ssize_t k;
+    uint64_t start=xp_us();
     do k=write(s->tun.fd,p,n); while (k<0 && errno==EINTR);
-    if (k<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    int blocked=k<0 && (errno==EAGAIN || errno==EWOULDBLOCK);
+    xq_measure(s->flows,XQ_DEVICE,start,xp_us());
+    if (blocked) return 0;
     if (k!=(ssize_t)n) s->drops.tun++;
     else { s->down_pkts++; s->down_bytes+=n; }
     return 1;
@@ -1591,11 +1654,14 @@ static void tun_drain(struct spoke *s,long long now,int discard) {
     }
 }
 
-/* ---- один кадр открытого текста -------------------------------------------
- *
- * Вынесено в функцию, потому что кадр теперь приходит двумя путями: одиночной записью и внутри
- * пачки, которую разбор отдаёт по одному через обратный вызов. Две копии этой обработки означали бы
- * два места, где можно по-разному ошибиться в том, что делать с внутренним пакетом. */
+static void device_flush(struct spoke *s) {
+    if (!s->gro.frames) return;
+    uint64_t start=s->flows ? xp_us() : 0;
+    tun_gro_flush(&s->tun,&s->gro);
+    if (s->flows) xq_measure(s->flows,XQ_DEVICE,start,xp_us());
+}
+
+/* Одиночная запись и кадр внутри пачки проходят одну обработку. */
 static void spoke_frame(struct spoke *s, const uint8_t *pt, size_t pn, const char *dev,
                         long long now) {
     enum xs_kind kind = xs_frame_kind(pt, pn);
@@ -1610,14 +1676,16 @@ static void spoke_frame(struct spoke *s, const uint8_t *pt, size_t pn, const cha
          * ядро проходит стек один раз вместо восьми. Условия склейки строгие, всё
          * несклеиваемое (ICMP, UDP, голые подтверждения, чужой поток) уходит отдельной
          * записью ровно как раньше — см. tun.h. */
+        uint64_t start=s->flows ? xp_us() : 0;
         tun_gro_push(&s->tun, &s->gro, (uint8_t *)(uintptr_t)pt, pn);
+        if (s->flows) xq_measure(s->flows,XQ_DEVICE,start,xp_us());
         s->down_pkts++;
         s->down_bytes += pn;
         return;
     }
     /* Служебный кадр закрывает набор: за ним в устройство ничего не поедет, а держать
      * накопленное дольше записи нельзя. */
-    tun_gro_flush(&s->tun, &s->gro);
+    device_flush(s);
     if (kind != XS_CTL) return;
     int acked = xs_pack_size(pt, pn);
     if (acked > 0) {
@@ -1657,8 +1725,109 @@ static void deliver_packet(void *arg,const uint8_t *p,size_t n) {
     struct spoke_fctx *c=arg;
     if (xs_frame_kind(p,n)!=XS_IPV4) { c->s->dropped++; return; }
     spoke_frame_cb(arg,p,n);
-    tun_gro_flush(&c->s->tun,&c->s->gro);
+    device_flush(c->s);
 }
+static void deliver_bulk(void *arg,const uint8_t *p,size_t n) {
+    struct spoke_fctx *ctx=arg;
+    struct spoke *s=ctx->s;
+    if (p[0]!=XQ_ORDERED) { deliver_packet(arg,p,n); return; }
+    int rc=xq_order(s->flows,p,n,ctx->now,deliver_packet,arg);
+    if (rc==-2) s->drops.queue++;
+    else if (rc) s->dropped++;
+}
+
+/* Пробы и эхо не проходят через пользовательские счётчики xlink.
+ * Буфер отдельный, т.к. вызывается также внутри разбора recvmmsg. */
+static int send_control(struct spoke *s,const uint8_t *p,size_t n) {
+    uint8_t pkt[1241];
+    memcpy(pkt+16,p,n);
+    if (xs_datagram_seal(&s->packets,pkt,n)) return 0;
+    uint64_t ignored=0;
+    struct xs_quic_dg dg={pkt,n+32,1,xp_us()};
+    return !xs_quic_send(s->st->fd,s->dg,&dg,1,&ignored);
+}
+
+static void update_feedback(struct spoke *s) {
+    struct xs_datagrams *d=&s->packets;
+    s->feedback=xs_quic_state(s->st->fd,s->ack_run,d->path.measured);
+    if (d->wide && s->feedback.failed) {
+        d->path.blocked=1;
+        s->fec.bulk=(struct xq_bulk_tx){.id=s->fec.bulk.id};
+    }
+}
+
+static void refresh_datagrams(struct spoke *s,long long now) {
+    struct xs_datagrams *d=&s->packets;
+    struct xs_xloss *p=&d->path;
+    update_feedback(s);
+    if (d->wide && now>=p->due) {
+        uint8_t probe[1209];
+        xs_probe_make(d,probe,now);
+        if (!send_control(s,probe,sizeof probe)) p->blocked=1;
+    }
+    int protect=d->wide && xp_us()*1000<s->feedback.bulk_until;
+    xq_update(s->flows,s->conn_id,s->feedback.bdp,protect,p->blocked,s->feedback.max);
+    if (d->wide) {
+        int seed=!p->blocked && (protect || (p->measured>=4 && s->path.report.loss>=3));
+        s->run->seed_ip[s->conn_id]=seed ? s->path.current.addr.s_addr : 0;
+    }
+}
+
+static uint32_t bulk_loss(struct spoke *s,uint64_t us) {
+    struct xs_xloss *p=&s->packets.path;
+    if (!p->seeded) {
+        p->seeded=1;
+        uint32_t addr=s->path.current.addr.s_addr;
+        for (int i=0;addr && i<XS_CONNS_MAX;i++)
+            if (i!=s->conn_id && s->run->seed_ip[i]==addr && !p->measured)
+                p->initial_until=(long long)(us/1000)+3000;
+    }
+    int local=us*1000<s->feedback.bulk_until;
+    if (!local && (long long)(us/1000)>=p->initial_until) return 0;
+    if (p->measured>=4) return p->measured-1;
+    return local && s->feedback.permille>=3 ? s->feedback.permille : 3;
+}
+
+/* Копия для отката нужна только до приёма транспортом. Проверочные
+ * строки не дублируют оригинал и никогда не попадают в поток. */
+static int write_datagram(void *arg,const uint8_t *p,size_t n) {
+    struct spoke *s=arg;
+    uint8_t sealed[1250];
+    int row=p[0]==XQ_BULK_REPAIR;
+    int parity=row && p[5]>=p[6];
+    size_t off=row ? 9 : 0;
+    memcpy(sealed+16,p,n);
+    if (xs_datagram_seal(&s->packets,sealed,n) ||
+        !xs_quic_write(s->st->fd,s->dg,sealed,n+32,s->dg_at,p+off,parity ? 0 : n-off)) {
+        if (parity) s->drops.queue++;
+        return 0;
+    }
+    s->feedback.room--;
+    s->dg_sent+=n;
+    return 1;
+}
+
+static int send_data(struct spoke *s,int kind,const uint8_t *p,size_t n,uint64_t at,uint64_t now) {
+    struct xs_datagrams *d=&s->packets;
+    if (!d->service || kind==XQ_FAST) return 0;
+    uint32_t loss=d->wide && kind!=XQ_ACK ? bulk_loss(s,now) : 0;
+    if (d->path.blocked ||
+        (kind==XQ_ACK && !d->wide) || n>(d->wide ? 1200u : 1100u)) return 0;
+    int tcp=n>=20 && p[0]>>4==4 && p[9]==6;
+    if (!d->wide && (kind!=XQ_NORMAL || tcp)) return 0;
+    if (!(kind==XQ_ACK && p[0]==XS_CTL_BATCH) && xs_frame_kind(p,n)!=XS_IPV4) return 0;
+    if (d->wide) s->ack_run=kind==XQ_ACK ? s->ack_run+1 : 0;
+    int bulk=kind==XQ_BULK || (kind==XQ_NORMAL && tcp);
+    if (bulk && !loss && !s->fec.bulk.index) return 0;
+    s->dg_at=at;
+    int ok=bulk ? xq_bulk_send(&s->fec.bulk,p,n,loss,write_datagram,s) : write_datagram(s,p,n);
+    if (!ok && d->wide) {
+        d->path.blocked=1;
+        xq_update(s->flows,s->conn_id,s->feedback.bdp,0,1,s->feedback.max);
+    }
+    return ok;
+}
+
 static void flush_datagrams(struct spoke *s) {
     if (!s->outgoing_n) return;
     s->drops.queue+=xs_quic_send(s->st->fd,s->dg,s->outgoing,s->outgoing_n,&s->dg_sent);
@@ -1668,13 +1837,44 @@ static void send_datagram(void *arg,const uint8_t *p,size_t n) {
     struct spoke *s=arg;
     uint8_t *pkt=s->rx_buf[s->outgoing_n];
     memcpy(pkt+16,p,n);
+    uint64_t at=s->dg_at;
     int rc=xs_datagram_seal(&s->packets,pkt,n);
+    if (rc) xq_measure(s->flows,XQ_DATAGRAM,at,xp_us());
     if (rc==XS_DG_EXPIRED) s->drops.expired++;
     else if (rc) s->dropped++;
     else {
-        s->outgoing[s->outgoing_n++]=(struct xs_quic_dg){pkt,n+32,s->fast};
+        s->outgoing[s->outgoing_n++]=(struct xs_quic_dg){pkt,n+32,s->fast,at};
         if (s->outgoing_n==XSC_BATCH) flush_datagrams(s);
     }
+}
+
+static void datagram_delay(void *t,uint64_t start,uint64_t end) {
+    xq_measure(t,XQ_DATAGRAM,start,end);
+}
+
+/* Владельцу ключей не нужен свободный STREAM. Единственный писатель
+ * DATAGRAM знает и длину обычной очереди, и ещё не переданные ей ACK. */
+static void send_direct(struct spoke *s,long long now,long long *last_tx) {
+    uint8_t ip[1200];
+    uint32_t loss=s->path.report.loss;
+    unsigned normal=xs_quic_pending(s->st->fd,&loss);
+    for (unsigned i=0;i<32;i++) {
+        int ack;
+        int n=xq_fast(s->flows,(unsigned)s->conn_id,ip,sizeof ip,xp_us(),normal,&ack,&s->dg_at);
+        if (!n) break;
+        if (n<0) { s->drops.queue++; continue; }
+        if (xs_frame_kind(ip,(size_t)n)!=XS_IPV4) { s->dropped++; continue; }
+        xs_mss_clamp(ip,(size_t)n,s->mtu);
+        s->fast=ack ? 2 : 1;
+        if (s->channel.classes && !ack)
+            xq_encode(&s->fec,ip,(size_t)n,loss,send_datagram,s);
+        else send_datagram(s,ip,(size_t)n);
+        if (ack) normal++;
+        s->up_pkts++;
+        s->up_bytes+=(unsigned)n;
+        *last_tx=now;
+    }
+    flush_datagrams(s);
 }
 
 /* На внутреннем SOCK_DGRAM нет сегментации UDP. Внешний UDP_GRO
@@ -1683,7 +1883,7 @@ static void send_datagram(void *arg,const uint8_t *p,size_t n) {
 static void receive_datagrams(struct spoke *s,long long now) {
     struct spoke_fctx ctx={s,s->dev,now};
     for (unsigned i=0;i<XSC_BATCH;i++) {
-        s->iov[i]=(struct iovec){s->rx_buf[i],1133};
+        s->iov[i]=(struct iovec){s->rx_buf[i],1251};
         s->mm[i]=(struct mmsghdr){.msg_hdr={.msg_iov=s->iov+i,.msg_iovlen=1}};
     }
     for (int batch=0;batch<8;batch++) {
@@ -1693,6 +1893,7 @@ static void receive_datagrams(struct spoke *s,long long now) {
         for (int i=0;i<got;i++) {
             uint8_t *pkt=s->rx_buf[i];
             size_t k=s->mm[i].msg_len;
+            if (!k) continue; /* pump освободил место */
             int rc=xs_datagram_open(&s->packets,pkt,k);
             if (rc) {
                 switch (rc) {
@@ -1705,17 +1906,39 @@ static void receive_datagrams(struct spoke *s,long long now) {
                 continue;
             }
             size_t size=k-32;
-            if (s->channel.classes && pkt[16]==XQ_REPAIR) {
+            int wide=s->packets.wide;
+            uint8_t *body=pkt+16;
+            if (wide) {
+                uint8_t reply[11];
+                int control=xs_probe_control(&s->packets,body,size,now,reply);
+                if (control==2 && !send_control(s,reply,sizeof reply)) s->drops.queue++;
+                if (control) continue;
+            }
+            if (wide && body[0]==XS_CTL_BATCH) {
+                /* Сначала проверяем ВСЕ вложения. */
+                if (!xq_ack_batch(body,size) || xs_batch_iter(body,size,spoke_frame_cb,&ctx)) {
+                    s->dropped++;
+                    continue;
+                }
+            } else if (wide && body[0]==XQ_BULK_REPAIR) {
+                if (xq_bulk_receive(s->flows,&s->fec,body,size,now,deliver_bulk,&ctx)) {
+                    s->dropped++;
+                    continue;
+                }
+            } else if (wide && body[0]==XQ_ORDERED && size>=29 && size<=1209 && body[9]>>4==4) {
+                deliver_bulk(&ctx,body,size);
+            } else if (s->channel.classes && pkt[16]==XQ_REPAIR) {
                 if (xq_decode(s->flows,&s->fec,pkt+16,size,now,deliver_packet,&ctx)) {
                     s->dropped++;
                     continue;
                 }
-            } else if (xs_frame_kind(pkt+16,size)==XS_IPV4) spoke_frame_cb(&ctx,pkt+16,size);
+            } else if (size<=(wide ? 1200u : 1100u) && xs_frame_kind(body,size)==XS_IPV4)
+                spoke_frame_cb(&ctx,body,size);
             else { s->dropped++; continue; }
             s->dg_received+=size;
             s->stream_rx=now;
         }
-        tun_gro_flush(&s->tun,&s->gro);
+        device_flush(s);
         if (got<XSC_BATCH) break;
     }
 }
@@ -1756,8 +1979,12 @@ static void stream_down_why(struct spoke *s,int code,const char *why) {
         }
     }
     untrack(s);
+    s->drops.queue+=s->deferred.count;
+    s->deferred.count=s->deferred.head=0;
+    s->deferred.deadline=0;
     tun_drain(s,0,1);
     if (s->run) {
+        s->run->seed_ip[s->conn_id]=0;
         s->run->live[s->conn_id]=0;
         /* При обрыве основного пути остальные входы ещё могут работать.
          * Сохраняем их для path_restore, включая повторные попытки IK. */
@@ -2065,8 +2292,11 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * и в тех же числах называет реализация на Go. */
     int say = XS_MTU_DEF;
     if (s->mtu_cap > 0 && s->mtu_cap < say) say = s->mtu_cap;
+    int offer=s->flows && s->quic && s->dg>=0 ? xs_quic_offer(s->st->fd) : 0;
+    if (offer<0) return -1;
     int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni, say,
-                                s->conn_id | (s->flows ? XS_FLAG_CLASSES : 0) | (s->quic && s->dg>=0 ? XS_FLAG_DATAGRAM : 0),
+                                s->conn_id | (s->flows ? XS_FLAG_CLASSES : 0) |
+                                (offer ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0),
                                 s->txb, sizeof(s->txb), &hn);
     if (rc != 0) {
         fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc);
@@ -2144,8 +2374,10 @@ static int stream_handshake(struct spoke *s, const char *dev) {
      * сторон одинаково, то есть отказ не проявился бы вовсе, а прямая секретность исчезла. */
     uint8_t troot[32], rroot[32];
     xs_hs_roots(&hs, troot, rroot);
-    if (!rc && s->quic && s->dg>=0 && (hs.peer.flags & XS_FLAG_DATAGRAM))
+    if (!rc && offer && (hs.peer.flags & XS_FLAG_DATAGRAM)) {
         rc=xs_tun_datagrams(&s->packets,troot,rroot,s->tx.aead,s->channel.until);
+        if (!rc) s->packets.wide=hs.xloss;
+    }
     xs_hs_wipe(&hs);
     if (rc != 0) {
         volatile uint8_t *a = troot, *b = rroot;
@@ -2222,11 +2454,20 @@ static int stream_record(struct spoke *s, uint8_t *rec, size_t pn) {
     return stream_write_op(s,rec,pn,1,0,0);
 }
 
+static int lane_mode(const struct spoke *s) {
+    return s->packets.wide ? XQ_XLD1 : s->packets.service ? XQ_LEGACY : XQ_STREAM_ONLY;
+}
+
 /* Событие фиксируется только после успешной записи MTU. Адрес выхода
  * для другого порта того же ключа совпадает с адресом прямого входа. */
 static void path_start(struct spoke *s,struct xp_path entry,struct xp_quality q,enum xp_reason reason) {
     struct path_state *p=&s->path;
-    if (s->quic) s->monitor=xs_quic_track(s->st->fd);
+    if (s->quic) s->monitor=xs_quic_track(s->st->fd,datagram_delay,s->flows);
+    if (s->packets.service) xs_quic_tun(s->st->fd,s->packets.wide);
+    if (s->run) s->run->seed_ip[s->conn_id]=0;
+    s->feedback=(struct xs_quic_state){0};
+    s->ack_run=0;
+    s->writes_n=s->writes_done=s->outgoing_n=0;
     if (!s->conf->trust.enabled) return;
     s->dg_sent=s->dg_received=0;
     p->meter=(struct xp_meter){0};
@@ -2330,7 +2571,11 @@ static void path_launch(struct spoke *s,long long now,int renew) {
         j->reason=d->reason;
         j->series=xp_series_start(d);
         j->demand=path_demand(s);
-        j->count=xp_alternatives(s->conf,&p->list,&p->home,&p->current,p->round++,j->demand,j->paths);
+        /* При рабочем DATAGRAM в auto сравниваем только входы QUIC.
+         * Ограничение относится к поиску по качеству, при обрыве остаётся TCP. */
+        if (p->current.transport==2 && s->packets.service && !s->packets.path.blocked &&
+            !strcmp(j->cfg.transport,"auto")) strcpy(j->cfg.transport,"quic");
+        j->count=xp_alternatives(&j->cfg,&p->list,&p->home,&p->current,p->round++,j->demand,j->paths);
     }
     if ((!renew && !j->count) || xs_thread(&j->thread,renew ? prepare_path : path_search,j)) {
         free(j);
@@ -2526,8 +2771,10 @@ static int path_switch(struct spoke *s) {
          * после того, как готовы оба направления DATAGRAM. */
         struct xs_datagrams packets={0};
         struct xs_session *next=j->next;
-        if (next->datagram && xs_tun_datagrams(&packets,next->et.root,next->er.root,
-                                                next->tx.aead,next->channel.until)) goto discard;
+        if (next->datagram && j->dg>=0 &&
+            xs_tun_datagrams(&packets,next->et.root,next->er.root,
+                             next->tx.aead,next->channel.until)) goto discard;
+        packets.wide=packets.service && next->xloss;
         /* Go активирует слот пути по первому кадру. Подготовим и
          * отправим MTU под новыми ключами до закрытия прежнего fd. */
         uint8_t fin[8];
@@ -2565,8 +2812,13 @@ static int path_switch(struct spoke *s) {
                                  "сертификат канала обновлён без отключения");
         s->mtu_agreed=s->mtu_confirmed=j->next->mtu;
         if (s->mtu!=s->mtu_agreed) mtu_apply(s,s->dev,s->mtu_agreed,"переход xlink");
-        if (j->renew) xq_resume(s->flows,(unsigned)s->conn_id,s->packets.service ? 2 : 1);
-        else s->drops.queue+=xq_lane(s->flows,(unsigned)s->conn_id,s->packets.service ? 2 : 1);
+        if (!j->renew) {
+            s->drops.queue+=s->deferred.count;
+            s->deferred.count=s->deferred.head=0;
+            s->deferred.deadline=0;
+        }
+        if (j->renew) xq_resume(s->flows,(unsigned)s->conn_id,lane_mode(s));
+        else s->drops.queue+=xq_lane(s->flows,(unsigned)s->conn_id,lane_mode(s));
         if (!s->conn_id && !s->app) g_mtu_pub=s->mtu_agreed;
         free(j);
         return 1;
@@ -2722,6 +2974,24 @@ static int path_restore(struct spoke *s) {
     return rc;
 }
 
+/* stage лишь положил шифротекст в буфер. Измерение записи кончается,
+ * когда последний её байт принят сокетом, в том числе после EAGAIN. */
+static int flush_stream(struct spoke *s) {
+    int rc=xs_stream_flush(s->st);
+    if (s->writes_done<s->writes_n) {
+        uint64_t end=xp_us();
+        while (s->writes_done<s->writes_n) {
+            unsigned i=s->writes_done;
+            if (!rc && s->writes[i].end>s->st->woff) break;
+            xq_measure(s->flows,XQ_WRITE,s->writes[i].start,end);
+            xq_measure(s->flows,XQ_STREAM,s->writes[i].queued,end);
+            s->writes_done++;
+        }
+    }
+    if (rc) s->writes_done=s->writes_n=0;
+    return rc;
+}
+
 /* Цикл одного соединения в режиме потока. */
 static void *stream_main(struct spoke *s) {
     const char *dev = s->dev;
@@ -2818,7 +3088,7 @@ static void *stream_main(struct spoke *s) {
             last_tx = xs_now_ms();
             if (s->channel.mode==XS_PATH) last_probe=last_tx;
             if (adaptive) {
-                s->drops.queue+=xq_lane(s->flows,(unsigned)s->conn_id,s->packets.service ? 2 : 1);
+                s->drops.queue+=xq_lane(s->flows,(unsigned)s->conn_id,lane_mode(s));
                 run->live[s->conn_id]=1;
             }
             if (!s->conn_id) plateau = (struct plateau){0};
@@ -2845,8 +3115,14 @@ static void *stream_main(struct spoke *s) {
             path_renew(s,xs_now_ms(),wall);
         }
         int busy = xs_stream_busy(s->st);
-        int pending=adaptive && !busy && xq_ready(s->flows,(unsigned)s->conn_id);
-        int throttle=adaptive && !s->conn_id && xq_full(s->flows,0);
+        if (s->packets.service) refresh_datagrams(s,xs_now_ms());
+        int waiting=s->packets.service && !s->feedback.failed && !s->packets.path.blocked &&
+                    s->feedback.room<4;
+        int pending=adaptive && ((busy || waiting) ?
+                     s->packets.service && xq_direct(s->flows,(unsigned)s->conn_id) :
+                     s->feedback.failed || xq_ready(s->flows,(unsigned)s->conn_id));
+        int throttle=adaptive && !s->conn_id && (s->deferred.count ||
+                     (!s->packets.service && xq_full(s->flows,0)));
         struct pollfd fds[6] = { { input, (busy && !adaptive) || throttle ? 0 : POLLIN, 0 },
                                  { s->st->fd, (short)(POLLIN | (busy ? POLLOUT : 0)), 0 },
                                  { s->packets.service ? s->dg : -1, POLLIN, 0 },
@@ -2859,6 +3135,12 @@ static void *stream_main(struct spoke *s) {
         if (wait && adaptive && !s->conn_id) {
             if (run->target==1 && !s->path.job) wait=200;
             wait=xq_wait(s->flows,xs_now_ms(),wait);
+        }
+        if (s->deferred.count && wait>1) wait=1;
+        if (s->packets.wide) {
+            long long clock=xs_now_ms(), left=s->packets.path.due-clock;
+            if (left<wait) wait=left<=0 ? 0 : (int)left;
+            wait=xq_bulk_wait(&s->fec,clock,wait);
         }
         if (s->pending_n && wait>10) wait=10;
         int n = poll(fds, 6, wait);
@@ -2881,55 +3163,38 @@ static void *stream_main(struct spoke *s) {
         last_tick=now;
         if (n < 0 && errno != EINTR) break;
         if (s->pending_n) tun_drain(s,now,0);
+        if (s->packets.wide) {
+            struct spoke_fctx ctx={s,dev,now};
+            xq_bulk_tick(s->flows,&s->fec,now,deliver_bulk,&ctx);
+        }
         if (n>0 && (fds[2].revents&POLLIN)) receive_datagrams(s,now);
-        if (busy && xs_stream_flush(s->st) < 0) {
+        if (s->packets.service && (wait || fds[2].revents)) refresh_datagrams(s,now);
+        int readable=(n>0 && (fds[0].revents&POLLIN)) || s->deferred.count;
+        if (adaptive && readable) {
+            if (!s->conn_id) enqueue(s);
+            else {
+                uint8_t signal[128];
+                while (read(input,signal,sizeof signal)>0) {}
+            }
+        }
+        if (s->packets.service && xq_direct(s->flows,(unsigned)s->conn_id))
+            send_direct(s,now,&last_tx);
+        if (busy && flush_stream(s)<0) {
             stream_down_why(s,XS_DOWN_WRITE,"не удалось дослать запись");
             continue;
         }
         /* Не занимаем поток следующей пачкой перед готовой заменой. */
         if (busy && !xs_stream_busy(s->st) && s->path.job && s->path.job->done) continue;
 
-        /* ---- наружу: TUN → поток ------------------------------------------------
-         *
-         * Кадры читаются ПРЯМО в буфер записи, на свои места в контейнере пачки: пачка
-         * собирается без единой лишней копии. Резать запись на сегменты не нужно — это работа
-         * ядра, и она же снимает предел «запись не длиннее сегмента»: здесь запись живёт своей
-         * длиной до восьми килобайт, ровно как у настоящего TLS. */
-        int readable=n>0 && (fds[0].revents&POLLIN);
-        if (adaptive && readable) {
-            if (!s->conn_id) enqueue(s,now);
-            else {
-                uint8_t signal[128];
-                while (read(input,signal,sizeof signal)>0) {}
-            }
-        }
-        /* Срочные DATAGRAM не ждут дописывания записи потока. */
-        if (s->packets.service && xs_stream_busy(s->st)) {
-            uint8_t ip[1100];
-            for (int i=0;i<8;i++) {
-                int k=xq_fast(s->flows,(unsigned)s->conn_id,ip,sizeof ip,xp_us());
-                if (!k) break;
-                if (k<0) { s->drops.queue++; continue; }
-                if (xs_frame_kind(ip,(size_t)k)!=XS_IPV4) { s->dropped++; continue; }
-                s->fast=1;
-                xs_mss_clamp(ip,(size_t)k,s->mtu);
-                if (s->channel.classes)
-                    xq_encode(&s->fec,ip,(size_t)k,s->path.report.loss,send_datagram,s);
-                else send_datagram(s,ip,(size_t)k);
-                s->up_pkts++;
-                s->up_bytes+=(unsigned)k;
-                last_tx=now;
-            }
-        }
-        flush_datagrams(s);
         /* За одно чтение TUN поступает до 32 пакетов. Одна запись
          * вмещает лишь пять больших IP. Дадим выходу сопоставимый бюджет. */
         /* Записи xtun собираем сразу в буфере отправки. Не ждём
          * заполнения пары, если очередь IP уже опустела. */
-        int writing=!xs_stream_busy(s->st) && (pending || readable);
+        int writing=!xs_stream_busy(s->st) && (pending || readable || (busy && adaptive) ||
+                    (adaptive && (s->feedback.failed || xq_ready(s->flows,s->conn_id))));
         for (int batch=0;writing && s->up && batch<(adaptive ? 8 : 1);batch++) {
             if (adaptive && sizeof s->st->wpend-s->st->wn<XS_STREAM_REC_MAX) {
-                int rc=xs_stream_flush(s->st);
+                int rc=flush_stream(s);
                 if (rc<0) stream_down_why(s,XS_DOWN_WRITE,"ошибка отправки данных");
                 if (rc<=0) { writing=0; break; }
             }
@@ -2940,37 +3205,57 @@ static void *stream_main(struct spoke *s) {
             unsigned long long payload = 0;
             /* Пачка всегда полного размера: разрезанных записей в потоке не бывает, поэтому
              * обратной связи по сборке (и схлопывания пачки) здесь нет вовсе. */
-            int urgent=0;
-            while (frames < XS_BATCH_FRAMES_MAX && urgent<8) {
-                if (frames > 0 && off + 2 + (size_t)s->mtu + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
+            int datagrams=0, first=-1, fallback=0;
+            uint64_t queued=0, start=0;
+            if (s->feedback.failed) {
+                int len=xs_quic_fallback(s->st->fd,pay+off+2,&queued,&s->dg_sent);
+                if (len>0) {
+                    start=xp_us();
+                    frames=fallback=1;
+                    off+=2+(unsigned)len;
+                } else s->feedback.failed=0;
+            }
+            while (!fallback && frames < s->batch_max && datagrams<8) {
+                if (!frames && s->packets.service && !s->packets.path.blocked && s->feedback.room<4) {
+                    update_feedback(s);
+                    if (s->feedback.failed || s->feedback.room<4) break;
+                }
+                size_t room=adaptive ? XS_MTU_DEF : (size_t)s->mtu;
+                size_t reserve=adaptive ? 2048 : room;
+                if (frames > 0 && off + 2 + reserve + XS_TAG + XS_CHANNEL_HDR > XS_MAX_RECORD) break;
                 int priority=XQ_NORMAL;
-                ssize_t r=adaptive ? xq_pop(s->flows,(unsigned)s->conn_id,pay+off+2,(size_t)s->mtu,&priority,xp_us())
+                uint64_t at=0, selected=adaptive ? xp_us() : 0;
+                ssize_t r=adaptive ? xq_next(s->flows,(unsigned)s->conn_id,pay+off+2,room,
+                                              &priority,selected,first,&at)
                                    : tun_read_packet(&s->tun,pay+off+2,(size_t)s->mtu);
                 if (adaptive && r<0) { s->drops.queue++; continue; }
                 if (r <= 0) break;
                 xs_mss_clamp(pay + off + 2, (size_t)r, s->mtu);
-                /* Как в Go, обычные TCP, включая короткие ACK,
-                 * сохраняют порядок с крупными сегментами в STREAM. */
-                if (s->packets.service && priority!=XQ_BULK && r<=1100 &&
-                    xs_frame_kind(pay+off+2,(size_t)r)==XS_IPV4 &&
-                    (priority==XQ_FAST || pay[off+2+9]!=IPPROTO_TCP)) {
-                    s->fast=priority==XQ_FAST;
-                    if (s->channel.classes && s->fast)
-                        xq_encode(&s->fec,pay+off+2,(size_t)r,s->path.report.loss,send_datagram,s);
-                    else send_datagram(s,pay+off+2,(size_t)r);
+                /* 05 из ACK собирается до выбора DATAGRAM. Для остальных
+                 * решение о носителе принимает первый пакет записи. */
+                if (!frames && priority!=XQ_ACK && send_data(s,priority,pay+off+2,(size_t)r,at,selected)) {
                     s->up_pkts++;
                     s->up_bytes+=(unsigned long long)r;
                     last_tx=now;
-                    urgent++;
+                    datagrams++;
                     continue;
+                }
+                if (!frames && adaptive) {
+                    first=priority;
+                    queued=at;
+                    start=selected;
                 }
                 pay[off] = (uint8_t)((size_t)r >> 8);
                 pay[off + 1] = (uint8_t)((size_t)r & 0xFF);
                 off += 2 + (size_t)r;
                 payload += (unsigned long long)r;
                 frames++;
+                if (priority==XQ_FAST || (adaptive && !s->channel.classes)) break;
+                /* Не увлекать готовые UDP в STREAM за слишком большим IP. */
+                if (first==XQ_NORMAL && s->packets.service && !s->packets.path.blocked &&
+                    !(r>=20 && pay[off-r+9]==6)) break;
             }
-            if (!frames && !urgent) break;
+            if (!frames && !datagrams) break;
             if (frames > 0) {
                 flush_datagrams(s);
                 size_t pn;
@@ -2982,10 +3267,24 @@ static void *stream_main(struct spoke *s) {
                     pay[0] = XS_CTL_BATCH;
                     pn = off;
                 }
+                if (first==XQ_ACK && send_data(s,first,rec+XS_REC_HDR,pn,queued,start)) {
+                    s->up_pkts+=(unsigned)frames;
+                    s->up_bytes+=payload;
+                    last_tx=now;
+                    continue;
+                }
                 int rc=stream_write_op(s,rec,pn,1,0,adaptive);
                 if (rc == 0) {
-                    s->up_pkts += (unsigned long long)frames;
-                    s->up_bytes += payload;
+                    if (adaptive) {
+                        unsigned i=s->writes_n++;
+                        s->writes[i].queued=queued;
+                        s->writes[i].start=start;
+                        s->writes[i].end=s->st->wn;
+                    }
+                    if (!fallback) {
+                        s->up_pkts += (unsigned long long)frames;
+                        s->up_bytes += payload;
+                    }
                     last_tx = now;
                 } else if (rc == -2) {
                     /* Очередь сокета переполнена посреди прошлой записи. Кадры отбрасываются, а
@@ -3001,7 +3300,7 @@ static void *stream_main(struct spoke *s) {
         }
 
         if (s->up) flush_datagrams(s);
-        if (s->up && adaptive && writing && xs_stream_busy(s->st) && xs_stream_flush(s->st)<0)
+        if (s->up && adaptive && writing && xs_stream_busy(s->st) && flush_stream(s)<0)
             stream_down_why(s,XS_DOWN_WRITE,"ошибка отправки данных");
 
         /* ---- обратно: поток → TUN ----------------------------------------------- */
@@ -3081,7 +3380,7 @@ static void *stream_main(struct spoke *s) {
                  * переиспользован, а склейка ссылается на кадры в нём. Заодно это и есть
                  * обещание «ни миллисекунды задержки» — накопленное не переживает обработку
                  * одной записи. */
-                tun_gro_flush(&s->tun, &s->gro);
+                device_flush(s);
             }
             /* recv мог уже вычитать сокет целиком. После исчерпания бюджета
              * дадим ход TUN и продолжим без ожидания нового POLLIN. */
@@ -3093,6 +3392,7 @@ static void *stream_main(struct spoke *s) {
         /* Отчёт или проба проверяют обратное направление даже на простое.
          * Сам TCP может узнавать об обрыве несколько минут. */
         if (s->flows && !s->conn_id) {
+            now=xs_now_ms();
             struct spoke_fctx ctx={s,dev,now};
             xq_tick(s->flows,now,deliver_packet,&ctx);
         }
@@ -3153,6 +3453,10 @@ static void *stream_main(struct spoke *s) {
          * MTU ТОЙ сессии, в которую отправляет. */
         if (s->conn_id && !s->app) {
             int current = g_mtu_now, confirmed = g_mtu_pub;
+            if (s->packets.wide) {
+                if (current>s->mtu_agreed) current=s->mtu_agreed;
+                if (confirmed>s->mtu_agreed) confirmed=s->mtu_agreed;
+            }
             if (current > 0) s->mtu = current;
             if (confirmed > 0 && s->mtu_told != confirmed) {
                 uint8_t fin[8];

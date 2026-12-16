@@ -62,6 +62,7 @@ static void stats(void *arg,const struct xs_fd_stats *s) {
 }
 static void *sink(void *arg) {
     uint8_t pkt[2048],*seen=arg;
+    int tcp=size==1200 && getenv("XS_PERF_XLOSS");
     for (;;) {
         ssize_t n=read(tun[1],pkt,sizeof pkt);
         if (n<0) {
@@ -70,9 +71,9 @@ static void *sink(void *arg) {
             poll(&f,1,20);
             continue;
         }
-        if (n!=size || pkt[9]!=17) abort();
+        if (n!=size || pkt[9]!=(tcp ? 6 : 17)) abort();
         uint32_t seq;
-        memcpy(&seq,pkt+28,4);
+        memcpy(&seq,pkt+(tcp ? 40 : 28),4);
         seq=ntohl(seq);
         if (seq>=total || seen[seq]) abort();
         seen[seq]=1;
@@ -120,6 +121,7 @@ int main(int argc,char **argv) {
     printf(", dropped=%llu resets=%llu",(unsigned long long)last.dropped,(unsigned long long)last.resets);
 #ifdef XS_PERF_STATS
     if (last.resets) rc=1;
+    printf(" recovered=%llu",(unsigned long long)last.recovered);
     printf(" queue=%llu kernel=%llu tun=%llu late=%llu duplicate=%llu auth=%llu expired=%llu other=%llu",
            (unsigned long long)last.drops.queue,(unsigned long long)last.drops.kernel,
            (unsigned long long)last.drops.tun,(unsigned long long)last.drops.late,

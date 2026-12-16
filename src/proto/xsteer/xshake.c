@@ -353,6 +353,9 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     cc.pay.ver = XS_PROTO_VER;
     cc.pay.flags = (uint8_t)((conn_id & 0x07) | XS_FLAG_SPLIT | hs->provider_flag);
     if (sec->provider) cc.pay.flags |= conn_id & (XS_FLAG_DATAGRAM|XS_FLAG_CLASSES);
+    const int offer=XS_FLAG_DATAGRAM|XS_FLAG_CLASSES|XS_FLAG_XLOSS;
+    hs->xloss=sec->provider && (conn_id&offer)==offer;
+    if (hs->xloss) cc.pay.flags|=XS_FLAG_XLOSS;
     cc.pay.mtu = (uint16_t)mtu;
     cc.pay.stamp = (uint64_t)time(NULL);
 
@@ -656,6 +659,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     memcpy(fin, in + i + XS_REC_HDR, flen);
     if (tls13_aead_open(rx, 0, hs->h, 32, fin, flen) != 0) return XS_EAUTH;
     if (memcmp(fin, hs->h, 32) != 0) return XS_EAUTH;
+    hs->xloss=xs_xloss_agreed(hs->xloss,&hs->peer,plain+12);
     i += XS_REC_HDR + flen;
 
     *consumed = i;

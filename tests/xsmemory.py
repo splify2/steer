@@ -155,6 +155,23 @@ func (p perfPacket) ReadFrom(b []byte)(int,net.Addr,error){
     n,e:=p.Read(b)
     return n,p.memoryPacket.LocalAddr(),e
 }
+// Вносим потери только во внешний QUIC, без подмены оценок или решений клиента.
+type lossyPacket struct { memoryPacket; in, out int }
+func (p *lossyPacket) ReadFrom(b []byte)(int,net.Addr,error){
+    for {
+        n,a,e:=p.memoryPacket.ReadFrom(b)
+        if e!=nil || n<1000 {return n,a,e}
+        p.in++
+        if p.in%67!=0 {return n,a,e}
+    }
+}
+func (p *lossyPacket) WriteTo(b []byte, a net.Addr)(int,error){
+    if len(b)>=1000 {
+        p.out++
+        if p.out%67==0 {return len(b),nil}
+    }
+    return p.memoryPacket.WriteTo(b,a)
+}
 type timedPacket struct { data []byte; due time.Time }
 type delayedPacket struct { memoryPacket; delay time.Duration; tx chan timedPacket; done chan struct{} }
 func (p delayedPacket) WriteTo(b []byte,_ net.Addr)(int,error) {
@@ -191,7 +208,9 @@ func init() {
         t.Cleanup(func(){parent.Close()})
         if quic {
             transport.TestSocket=memoryPacket{parent}
-            if delay>0 {
+            if os.Getenv("XS_PERF_XLOSS")=="loss" {
+                transport.TestSocket=&lossyPacket{memoryPacket:memoryPacket{parent}}
+            } else if delay>0 {
                 p:=delayedPacket{memoryPacket{parent},delay,make(chan timedPacket,4096),make(chan struct{})}
                 transport.TestSocket=p
                 t.Cleanup(func(){close(p.done)})
@@ -266,10 +285,33 @@ func (s echoSocket) ReadFromUDP(p []byte) (int,*net.UDPAddr,error) {
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInteropRun$', './hub'],cwd=root,check=True)
 
+    stream = root / 'hub/stream.go'
+    wide = 'XLoss: true' in stream.read_text()
     print("xs_run_fd с хабом Go, TLS и QUIC DATAGRAM",flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInterop$/^(tcp|quic)$/client/^ok$', './hub'],
-                   cwd=root,env=dict(os.environ,XS_TEST_FD='1',XS_TEST_TLS='1'),check=True)
+                   cwd=root,env=dict(os.environ,XS_TEST_FD='1',XS_TEST_TLS='1',
+                                     XS_TEST_MTU='1200' if wide else '1439'),check=True)
+
+    # Отдельно исключаем каждую возможность ответа IK. Бит Path остаётся.
+    if wide:
+        for option, before, after in [
+            ('XLD1', 'XLoss: true', 'XLoss: false'),
+            ('classes', 'hs.ClassFlag = noise.FlagClasses', 'hs.ClassFlag = 0'),
+            ('DATAGRAM', 'TunDatagrams: outerUntil == 0', 'TunDatagrams: false && outerUntil == 0'),
+        ]:
+            print("xs_run_fd с хабом QUIC без", option, flush=True)
+            legacy = path.with_name('legacy.go')
+            assert before in stream.read_text()
+            legacy.write_text(stream.read_text().replace(before, after))
+            settings = json.loads(overlay.read_text())
+            settings['Replace'][str(stream)] = str(legacy)
+            old = path.with_name('legacy.json')
+            old.write_text(json.dumps(settings))
+            subprocess.run(['go', 'test', '-overlay', str(old), '-count=1', '-v',
+                            '-run', '^TestInterop$/quic/client/^ok$', './hub'], cwd=root,
+                           env=dict(os.environ,XS_TEST_FD='1',XS_TEST_MTU='1439',
+                                    XS_TEST_WITHOUT=option),check=True)
 
     print("xs_run_fd в auto при отсутствии ответов UDP", flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',

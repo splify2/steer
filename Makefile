@@ -1043,7 +1043,7 @@ clean:
 	@rm -f $(BUILD)/hy2connmatch
 	rm -rf $(BUILD)/steer $(BUILD)/steerd $(BUILD)/steer-* $(BUILD)/dnsmatch $(BUILD)/specmatch $(BUILD)/specmatch-ext \
 	       $(BUILD)/failovermatch $(BUILD)/helpersmatch $(BUILD)/rrkeepmatch $(BUILD)/runmatch $(BUILD)/dcmatch $(BUILD)/msgsplitmatch $(BUILD)/warmmatch $(BUILD)/upmatch $(BUILD)/tgwsfailmatch $(BUILD)/h2match $(BUILD)/grpcmatch $(BUILD)/xhupmatch $(BUILD)/wsmatch $(BUILD)/tls13readmatch $(BUILD)/certrootsmatch $(BUILD)/pqfallbackmatch $(BUILD)/submatch $(BUILD)/subfetchmatch $(BUILD)/httpmatch $(BUILD)/tarmatch $(BUILD)/hy2match $(BUILD)/pxsubmatch $(BUILD)/pxdialmatch $(BUILD)/trdialmatch $(BUILD)/fwmatch $(BUILD)/obfsmatch $(BUILD)/b3match $(BUILD)/subpq \
-	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xsrouting $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
+	       $(BUILD)/visionmatch $(BUILD)/xswirematch $(BUILD)/xsconnmatch $(BUILD)/xsstreammatch $(BUILD)/xsstream-memory $(BUILD)/xsinterop $(BUILD)/xsmemory $(BUILD)/xsdatabench $(BUILD)/xsepochmatch $(BUILD)/tungromatch $(BUILD)/tunnamematch $(BUILD)/xsconfmatch $(BUILD)/xlossless $(BUILD)/xsqosmatch $(BUILD)/xsquicmatch $(BUILD)/xslinkmatch $(BUILD)/xsroutematch $(BUILD)/xsrouting $(BUILD)/chellomatch $(BUILD)/hellofreeze $(BUILD)/xsloop $(BUILD)/xsbench $(BUILD)/xsbench-check \
 	       $(BUILD)/steer-hub $(BUILD)/steer-ext $(BUILD)/obfs-server \
 	       $(BUILD)/gatewaymatch $(BUILD)/diagsim $(BUILD)/evmatch $(BUILD)/srsunit $(BUILD)/procscanmatch $(BUILD)/yamlmatch $(BUILD)/pmkindmatch $(BUILD)/wolfssl-host \
 	       $(BUILD)/scryptomatch $(BUILD)/sigmatch $(BUILD)/vlessmatch $(BUILD)/androidroots $(BUILD)/hubmatch $(BUILD)/spokematch \
@@ -1451,6 +1451,22 @@ dns-tools-test: $(BUILD)/dnsload $(BUILD)/legacy49-dnstool
 $(BUILD)/dnsload $(BUILD)/legacy49-dnstool: $(BUILD)/%: tests/%.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+.PHONY: xlossless-test
+test: xlossless-test
+xlossless-test: $(BUILD)/xlossless $(BUILD)/xsqosmatch $(BUILD)/xsquicmatch
+	@$(BUILD)/xlossless tests/xlossless.json
+	@$(BUILD)/xsqosmatch
+	@$(BUILD)/xsquicmatch
+
+$(BUILD)/xsquicmatch: tests/xsquicmatch.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsquic.h src/proto/xsteer/xsrate.h src/proto/quic/quic.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=send,--wrap=clock_gettime -o $@ $< -lpthread
+
+$(BUILD)/xsqosmatch $(BUILD)/xlossless: $(BUILD)/%: tests/%.c src/proto/xsteer/xsqos.c src/proto/xsteer/xsqos.h src/proto/xsteer/xsconf.h src/proto/xsteer/xsrate.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lpthread
+$(BUILD)/xlossless: $(YAML_SRC) src/lib/err.c src/lib/ynode.h
 
 # Стенды xsteer 2. Эталон Go лежит рядом или в XSTEER_GO.
 # Первый запуск без локальных исходников скачивает wolfSSL и ngtcp2.

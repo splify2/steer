@@ -11,6 +11,7 @@ if [ "${1:-}" = memory ]; then
     io="$io src/proto/obfs/obfs.c src/lib/evline.c src/lib/jsonw.c src/plugkit/plugkit.c src/plugkit/pkjson.c"
     io="$io src/proto/xsteer/xsbootstrap.c src/proto/xsteer/xsinvite.c src/proto/tls/httpc.c src/proto/tls/roots.c"
     target=xsmemory
+    if [ "${2:-}" != perf ]; then io="$io -Wl,--wrap=xs_datagram_seal"; fi
     if [ "${2:-}" = perf ]; then
         target=libs-host/xsperf-memory
         main=tests/xsperf.c
