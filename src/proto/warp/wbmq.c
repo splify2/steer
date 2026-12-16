@@ -155,6 +155,7 @@ static int status_static(uint64_t idx) {
 /* Цифры кодом Хаффмана HPACK (RFC 7541, приложение B): 0-2 — пять бит 00000..00010, 3-9 — шесть бит
  * 011001..011111. Только цифры: :status — три цифры, остальное не нужно. */
 static int huff_digits(const uint8_t *p, size_t n, char *out, size_t cap) {
+    if (n > 3) return -1; /* три цифры занимают не больше 18 бит */
     size_t o = 0, bits = 0;
     uint32_t acc = 0;
     for (size_t i = 0; i < n; i++) {
@@ -170,6 +171,7 @@ static int huff_digits(const uint8_t *p, size_t n, char *out, size_t cap) {
             return -1;
         }
     }
+    if (bits > 7 || ((acc + 1) & ((1u << bits) - 1))) return -1;
     out[o] = '\0';
     return (int)o;
 }
@@ -203,6 +205,7 @@ static int resp_status(const uint8_t *p, size_t n) {
                 char d[8];
                 if (huff) { if (huff_digits(p + k, (size_t)l, d, sizeof(d)) != 3) return -1; }
                 else { if (l != 3) return -1; memcpy(d, p + k, 3); d[3] = '\0'; }
+                if (strspn(d, "0123456789") != 3) return -1;
                 return atoi(d);
             }
             p += k + l; n -= k + l;
@@ -280,42 +283,51 @@ fail:
 static void mq_on_stream_data(void *user, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct mq *m = user;
     if (sid != m->req || m->state < 1) return;      /* управляющий поток сервера и QPACK — мимо */
-    if (m->state == 1) {
-        if (m->hn + n > sizeof(m->hb)) n = sizeof(m->hb) - m->hn;
-        memcpy(m->hb + m->hn, d, n);
-        m->hn += n;
-        /* Кадры до HEADERS: зарезервированные типы (GREASE, RFC 9114, 7.2.8 — Cloudflare их шлёт)
-         * пропускаются, DATA до заголовков — нарушение. */
-        uint64_t type, len;
-        size_t a, b;
-        for (;;) {
-            a = vget(m->hb, m->hn, &type);
-            if (!a || !(b = vget(m->hb + a, m->hn - a, &len)) || m->hn - a - b < len) {
-                if (fin) { snprintf(m->why, sizeof(m->why), "поток запроса закрыт без ответа"); m->state = -1; }
-                return;
-            }
-            if (type == 0x01) break;
-            if (type == 0x00) {
-                snprintf(m->why, sizeof(m->why), "DATA раньше заголовков ответа");
-                m->state = -1;
-                qc_close(m->q, 0x0105);            /* H3_FRAME_UNEXPECTED */
-                return;
-            }
-            size_t used = a + b + (size_t)len;
-            memmove(m->hb, m->hb + used, m->hn - used);
-            m->hn -= used;
+    while (m->state == 1) {
+        size_t take = sizeof m->hb - m->hn;
+        if (take > n) take = n;
+        if (take) {
+            memcpy(m->hb + m->hn, d, take);
+            m->hn += take;
+            d += take;
+            n -= take;
         }
-        int st = resp_status(m->hb + a + b, (size_t)len);
-        if (st / 100 != 2) {
-            if (st > 0) snprintf(m->why, sizeof(m->why), "CONNECT: ответ %d", st);
-            else snprintf(m->why, sizeof(m->why), "CONNECT: код ответа не разобран");
-            m->state = -1;
-            qc_close(m->q, 0x0100);                /* H3_NO_ERROR */
+        uint64_t type, len;
+        size_t a = vget(m->hb, m->hn, &type), b;
+        if (!a || !(b = vget(m->hb + a, m->hn - a, &len)) || m->hn - a - b < len) {
+            if (m->hn == sizeof m->hb || fin) {
+                snprintf(m->why, sizeof m->why, "%s", fin ? "поток запроса закрыт без ответа"
+                                                           : "слишком большой кадр ответа CONNECT");
+                m->state = -1;
+                qc_close(m->q, 0x0107); /* H3_EXCESSIVE_LOAD */
+            }
             return;
         }
-        m->state = 2;
-        m->why[0] = '\0';
-        return;                                     /* дальше в потоке — капсулы: не нужны */
+        if (type == 0) {
+            snprintf(m->why, sizeof m->why, "DATA раньше заголовков ответа");
+            m->state = -1;
+            qc_close(m->q, 0x0105);
+            return;
+        }
+        if (type == 1) {
+            int st = resp_status(m->hb + a + b, (size_t)len);
+            if (st / 100 == 2) {
+                m->state = 2;
+                m->why[0] = 0;
+                break;
+            }
+            if (st / 100 != 1 || st == 101) {
+                if (st > 0) snprintf(m->why, sizeof m->why, "CONNECT: ответ %d", st);
+                else snprintf(m->why, sizeof m->why, "CONNECT: код ответа не разобран");
+                m->state = -1;
+                qc_close(m->q, 0x0100);
+                return;
+            }
+        }
+        /* После GREASE или промежуточного ответа ждём окончательный HEADERS. */
+        size_t used = a + b + (size_t)len;
+        m->hn -= used;
+        memmove(m->hb, m->hb + used, m->hn);
     }
     if (fin) { snprintf(m->why, sizeof(m->why), "сервер закрыл поток туннеля"); m->state = -1; }
 }
@@ -399,7 +411,8 @@ static void probe_ip(void *u, const uint8_t *p, size_t n) {
     struct probe *pr = u;
     if (n < 28 || (p[0] >> 4) != 4) return;
     size_t hl = (size_t)(p[0] & 0x0f) * 4;
-    if (n < hl + 8 || p[9] != 1 || p[hl] != 0) return;         /* ICMP echo reply */
+    if (hl < 20 || n < hl + 8 || p[9] != 1 || p[hl] || p[hl + 1]) return;
+    if (memcmp(p + 12, "\1\1\1\1", 4) || p[hl + 6] || p[hl + 7] != 1 || !pr->sent_at) return;
     if (((uint16_t)p[hl + 4] << 8 | p[hl + 5]) != pr->id) return;
     if (!pr->got) pr->got = (int)(mono_ms() - pr->sent_at) + 1;
 }
@@ -439,6 +452,7 @@ int wb_mq_probe(const struct wb_mq_cfg *c, int timeout_ms, int *rtt_ms, char *wh
             ic[2] = (uint8_t)(s >> 8); ic[3] = (uint8_t)s;
             pr.sent_at = mono_ms();
             if (qc_datagram_send(m.q, dg, sizeof(dg)) == 0) sent = 1;
+            else pr.sent_at = 0;
         }
         long left = end - mono_ms();
         int t = qc_timeout_ms(m.q);
@@ -446,7 +460,7 @@ int wb_mq_probe(const struct wb_mq_cfg *c, int timeout_ms, int *rtt_ms, char *wh
         if (t > 200) t = 200;
         qc_run(m.q, t < 0 ? 0 : t);
     }
-    if (pr.got) { *rtt_ms = pr.got - 1; rc = 0; }
+    if (pr.got && m.state == 2) { *rtt_ms = pr.got - 1; rc = 0; }
     else if (m.state == 2) { snprintf(why, wn, "CONNECT принят, но эхо через туннель не вернулось"); rc = 1; }
     else if (m.why[0]) snprintf(why, wn, "%s", m.why);
     else if (!why[0]) snprintf(why, wn, "срок вышел");
@@ -587,18 +601,23 @@ static void *mq_thread(void *arg) {
             pthread_mutex_unlock(&t->mu);
         } else {
             int ep = epoll_create1(EPOLL_CLOEXEC);
-            struct epoll_event e = { .events = EPOLLIN };
-            e.data.u32 = 1; epoll_ctl(ep, EPOLL_CTL_ADD, qc_fd(t->m.q), &e);
-            e.data.u32 = 2; epoll_ctl(ep, EPOLL_CTL_ADD, t->tun, &e);
-            e.data.u32 = 3; epoll_ctl(ep, EPOLL_CTL_ADD, t->ev, &e);
+            int fds[] = {qc_fd(t->m.q), t->tun, t->ev};
+            int ready = ep >= 0;
+            for (unsigned i = 0; ready && i < sizeof fds / sizeof fds[0]; i++) {
+                struct epoll_event e = {.events = EPOLLIN, .data.u32 = i + 1};
+                ready = !epoll_ctl(ep, EPOLL_CTL_ADD, fds[i], &e);
+            }
+            if (!ready) snprintf(t->m.why, sizeof t->m.why, "настройка epoll: %s", strerror(errno));
             int64_t up_at = 0;
-            while (!t->stop && !t->retarget && t->m.state >= 0) {
+            while (ready && !t->stop && !t->retarget && t->m.state >= 0) {
                 int was = t->m.state;
                 struct epoll_event ev[8];
                 int to = qc_timeout_ms(t->m.q);
                 int n = epoll_wait(ep, ev, 8, to < 0 ? 1000 : to);
-                if (n < 0 && errno != EINTR) break;
-                if (n == 0) qc_on_timer(t->m.q);
+                if (n < 0 && errno != EINTR) {
+                    snprintf(t->m.why, sizeof t->m.why, "ожидание epoll: %s", strerror(errno));
+                    break;
+                }
                 for (int i = 0; i < n; i++) {
                     if (ev[i].data.u32 == 1) qc_on_readable(t->m.q);
                     else if (ev[i].data.u32 == 3) { uint64_t x; if (read(t->ev, &x, sizeof(x)) < 0) {} }
@@ -618,6 +637,9 @@ static void *mq_thread(void *arg) {
                         }
                     }
                 }
+                /* Непрерывный поток через TUN может не оставить epoll_wait ни одного таймаута.
+                 * Обработка пакетов меняет срок, поэтому сверяем его заново. */
+                if (t->m.state >= 0 && qc_timeout_ms(t->m.q) == 0) qc_on_timer(t->m.q);
                 if (t->m.state == 2 && was != 2) {
                     up_at = mono_ms();
                     pthread_mutex_lock(&t->mu);
@@ -640,7 +662,7 @@ static void *mq_thread(void *arg) {
             t->stats.connected_ms = 0;
             if (t->m.why[0]) snprintf(t->why, sizeof(t->why), "%s", t->m.why);
             pthread_mutex_unlock(&t->mu);
-            close(ep);
+            if (ep >= 0) close(ep);
             if (t->m.state >= 0) qc_close(t->m.q, 0x0100);
             qc_free(t->m.q);
             t->m.q = NULL;
@@ -783,3 +805,30 @@ void wb_mq_stop(struct wb_mq *t) {
     memset(t->cfg.priv, 0, sizeof(t->cfg.priv));
     free(t);
 }
+
+#ifdef STEER_WBMQ_TEST
+/* Точки входа автономного стенда с подменённым QUIC и eventfd вместо TUN. */
+int wb_mq_test_frames(const uint8_t *d, size_t n, size_t step, int fin) {
+    struct mq m = {.state = 1};
+    while (n && m.state == 1) {
+        size_t k = n > step ? step : n;
+        mq_on_stream_data(&m, 0, d, k, fin && k == n);
+        d += k;
+        n -= k;
+    }
+    return m.state;
+}
+int wb_mq_test_reply(const uint8_t *ip, size_t n, uint16_t id) {
+    struct probe pr = {.sent_at = mono_ms(), .id = id};
+    probe_ip(&pr, ip, n);
+    return pr.got;
+}
+void wb_mq_test_loop(int tun, int ev, atomic_int **stop, char *why, size_t n) {
+    struct wb_mq t = {.ticket = 1, .ev = ev, .tun = tun, .mu = PTHREAD_MUTEX_INITIALIZER};
+    *stop = &t.stop;
+    mq_thread(&t);
+    *stop = NULL;
+    snprintf(why, n, "%s", t.why);
+    pthread_mutex_destroy(&t.mu);
+}
+#endif

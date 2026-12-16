@@ -353,4 +353,11 @@ with tempfile.TemporaryDirectory() as tmp:
     data[2] = "1"
     receipt.write_text(" ".join(data) + "\n")
     call("warp-job", "cf", rid, code=1, error="job_expired")
+    # После гибели владельца могли остаться незавершённые записи отчёта.
+    sides = [directory / (prefix + receipt.name + suffix)
+             for prefix in (":phase-", ":rows-", ":result-") for suffix in ("", ".tmp")]
+    for path in sides:
+        path.touch(mode=0o600)
+    action(body)
+    assert not receipt.exists() and not any(path.exists() for path in sides), list(filter(Path.exists, sides))
 print("warpcontrol: offline acceptance, revocation, recovery, idempotency, privacy and budgets OK")

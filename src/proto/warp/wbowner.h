@@ -42,7 +42,7 @@ struct member {
     int fails;                  /* проходов подряд без жизни */
     /* Здоровый член точку не перебирает (wbmain.c, opt_needed): полный замер — по ухудшению
      * относительно лучшей замеченной задержки opt_base_rtt или раз в WB_OPT_FULL_S (opt_full_at). */
-    time_t opt_full_at;
+    int64_t opt_at, opt_full_at; /* BOOTTIME, сроки дешёвой и полной проверки */
     int opt_base_rtt;
     struct wb_candidate key_point; /* reuse a proved endpoint during this owner run, without another scan */
     struct wb_shape key_shape;
@@ -87,7 +87,6 @@ struct wb {
     struct member *m;
     size_t n;
     struct member scan;         /* своя регистрация замера awg: точки мерятся не ключом живого туннеля */
-    time_t opt_at;              /* следующий замер «самой быстрой точки» */
     int ns;
     int obfs;
     FILE *snapshot;

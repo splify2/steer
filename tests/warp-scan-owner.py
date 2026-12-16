@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
     key = lambda: base64.b64encode(secrets.token_bytes(32)).decode()
     scan = reg / "cf-scan.reg"
     scan.write_text(
-        f"priv={key()}\npeer_pub={key()}\nv4=172.16.0.99\nmq_priv={key()}\nmq_peer={pin}\nmq_ep4=127.66.0.10\n"
+        f"priv={key()}\npeer_pub={key()}\nv4=172.16.0.99\nmq_priv={key()}\nmq_peer={pin}\nmq_ep4=127.66.0.10\nverified=1\n"
     )
     scan.chmod(0o600)
     member = {"name": "cf.1", "device": "never-created"}

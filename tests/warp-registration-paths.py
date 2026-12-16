@@ -106,4 +106,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines[-1].startswith('key_not_accepted:'), lines
     assert not (d/'one').exists() and not (d/'one.pending').exists()
 
+
+# Доказательство относится к ключу конкретного транспорта.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d)[0][-1] == 'ok'
+    for up, mq in [(121, '1'), (241, '0')]:
+        lines, _ = run(d, up, MQ=mq)
+        assert not posts(lines) and ' enroll ' in lines[0], lines
+        assert lines[1:] == [f'proof direct {api} keygen=0', 'ok'], lines
+        assert run(d, up + 1, MQ=mq)[0] == ['ok']
+# Флаг verified нельзя получать усечением строки. Не трогаем повреждённый профиль.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    accepted = []
+    for tail in ('verified=10', 'verified=1\x00x', 'peer_pub=' + 'x' * 48, 'verified=0\nverified=1'):
+        data = 'priv=legacy\npeer_pub=peer\nv4=10.0.0.4\n' + tail + '\n'
+        (d/'one').write_text(data)
+        if run(d)[0] != ['io_error']:
+            accepted.append(tail)
+        assert (d/'one').read_text() == data
+    assert not accepted, accepted
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, LATE_PROOF='1')
+    assert lines[-1].split(':')[0] == 'job_deadline', lines
+    assert (d/'one.pending').exists() and not (d/'one').exists()
+    assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

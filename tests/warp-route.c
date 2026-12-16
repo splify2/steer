@@ -84,6 +84,15 @@ const char *http_resp_header(const struct http_resp *r, const char *name, size_t
     return NULL;
 }
 void http_resp_free(struct http_resp *r) { (void)r; }
+/* В сборке с санитайзерами glibc может вызвать проверяемый вариант напрямую. */
+int __wrap___poll_chk(struct pollfd *p, nfds_t n, int ms, size_t bytes) {
+    assert(n <= bytes / sizeof *p);
+    return __wrap_poll(p, n, ms);
+}
+ssize_t __wrap___recvfrom_chk(int fd, void *b, size_t n, size_t cap, int flags, struct sockaddr *sa, socklen_t *sl) {
+    assert(n <= cap);
+    return __wrap_recvfrom(fd, b, n, flags, sa, sl);
+}
 int main(void) {
     struct wb_route rt = {.mark = 123, .dev = "slot0"};
     struct wb_req q = {.host = "api.example", .method = "POST", .path = "/test", .body = "{}", .body_n = 2, .timeout_ms = 123};

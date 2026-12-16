@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "ownergate.h"
+#include "wbtask.h"
+#include "wbcontrol.h"
 #include <assert.h>
 #include <stdio.h>
 #include <sys/socket.h>
@@ -51,6 +53,36 @@ int main(void) {
         close(f[1]);
         close(sv[0]);
     }
+    int accepted = 0;
+    for (int work = 0; work <= 1; work++) {
+        int sv[2];
+        assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv));
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            close(sv[0]);
+            unsigned char changed[256];
+            struct wb_work job = {.dir = sv[1], .active = sv[1]};
+            int rc = work ? wb_dispatch(sv[1], sv[1], &job) : wb_owner_request(sv[1], sv[1], 1, changed);
+            _exit(rc != -1);
+        }
+        close(sv[1]);
+        int lease, slot, peer = wb_owner_receive(sv[0], &lease);
+        struct wb_work job;
+        assert(peer >= 0 && wb_take(peer, &job, &slot) == work);
+        if (work) { close(job.dir); close(job.active); }
+        char reply[257] = {'A'};
+        int len = work ? 2 : 257;
+        assert(send(peer, reply, len, 0) == len);
+        close(peer);
+        close(lease);
+        close(sv[0]);
+        int st;
+        assert(waitpid(child, &st, 0) == child && WIFEXITED(st));
+        accepted += WEXITSTATUS(st);
+    }
+    fprintf(stderr, "Лишние байты в ответе владельца приняты %d раз\n", accepted);
+    assert(!accepted);
     puts("PASS owner gate: lease owner/death, stale revision, wrong generation, "
          "lost ACK");
 }
