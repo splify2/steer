@@ -33,6 +33,7 @@ def initramfs(root, script, modules, binaries, static=None):
     for name in modules:
         shutil.copy(here / (name + '.py'), fs)
     for name, source in (static or {}).items():
+        (fs / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, fs / name)
     elf = {Path('/usr/bin/python3'): sys.executable}
     for name, source in binaries.items():

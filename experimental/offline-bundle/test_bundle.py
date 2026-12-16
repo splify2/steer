@@ -73,6 +73,26 @@ class OfflineTest(unittest.TestCase):
         os.symlink('generations/' + name, self.prefix / 'active')
         return 'generations/' + name
 
+    def test_offline_remove_restore(self):
+        tree, manifest = self.fixture('new', 'steer-v3')
+        gen = self.cli('install', tree, '--manifest', manifest)
+        state = Path(self.cli('state-dir')) / 'config.json'
+        state.write_bytes(b'changed after install')
+        args = ('--generation', gen, '--manifest', manifest)
+        self.cli('remove', '--generation', 'generations/stale', '--manifest', manifest, ok=False)
+        self.cli('restore', *args, ok=False)
+        self.assertEqual(self.cli('status'), gen)
+        self.assertEqual(self.cli('remove', *args), 'none')
+        self.assertEqual(state.read_bytes(), b'changed after install')
+        self.assertEqual(self.cli('restore', *args), gen)
+        binary = self.prefix / gen / 'ui'
+        binary.chmod(0o700)
+        self.cli('remove', *args, ok=False)
+        binary.write_bytes(b'foreign')
+        binary.chmod(0o500)
+        self.cli('remove', *args, ok=False)
+        self.assertEqual(self.cli('status'), gen)
+
     def test_rollback_accepts_independent_old_software_only_generation(self):
         old = self.old_installer_generation()
         b, mb = self.fixture('b', 'steer-v3-linked-wg-v1')

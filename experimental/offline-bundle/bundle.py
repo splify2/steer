@@ -218,6 +218,64 @@ def manager_library(stage):
     return data
 
 
+def verify_offline(prefix, generation, manifest_path):
+    """Match a stopped generation against the operator's external manifest."""
+    if not re.fullmatch(r'generations/[a-z0-9_-]+', generation):
+        fail('invalid generation')
+    private_dir(prefix / 'generations')
+    root = prefix / generation
+    private_dir(root)
+    expected = manifest(manifest_path)
+    code = {name for name in expected if not name.startswith('state/')}
+    code.update(('.manifest', '.previous', '.state-format'))
+    for base, dirs, names in os.walk(root):
+        if any((Path(base) / child).is_symlink() for child in dirs):
+            fail('unexpected generation link')
+        for child in names:
+            rel = (Path(base) / child).relative_to(root).as_posix()
+            if rel not in code:
+                fail('unexpected generation file')
+            code.remove(rel)
+    if code:
+        fail('missing generation file')
+    if read_file(root, '.manifest') != json.dumps(expected, sort_keys=True).encode():
+        fail('generation differs from supplied manifest')
+    if any(n.startswith('state/') for n in expected):
+        # State is writable after install. Only the format marker is immutable.
+        state = state_path(prefix, generation)
+        if hashlib.sha256(read_file(state, 'FORMAT')).hexdigest() != expected['state/FORMAT']:
+            fail('wrong state format')
+    elif read_file(root, '.state-format'):
+        fail('unexpected state')
+    for name, digest in expected.items():
+        if name.startswith('state/'):
+            continue
+        path = root / name
+        data = read_file(root, name)
+        meta = path.lstat()
+        mode = 0o500 if name in EXECUTABLES else 0o400
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or
+                meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != mode or
+                hashlib.sha256(data).hexdigest() != digest):
+            fail('artifact changed: ' + name)
+
+
+def remove(prefix, generation, manifest_path):
+    """Remove only the verified selection. Retain the generation and paired data."""
+    if active(prefix) != generation:
+        fail('stale selection')
+    verify_offline(prefix, generation, manifest_path)
+    (prefix / 'active').unlink()
+    syncdir(prefix)
+
+
+def restore(prefix, generation, manifest_path):
+    if active(prefix):
+        fail('an active generation already exists')
+    verify_offline(prefix, generation, manifest_path)
+    switch(prefix, generation)
+
+
 def install(prefix, bundle, manifest_path, net1_stage=None):
     expected = manifest(manifest_path)
     if bundle.is_symlink() or not bundle.is_dir():
@@ -321,6 +379,10 @@ def main():
     inst.add_argument('bundle', type=Path)
     inst.add_argument('--net1-stage', type=Path, help='private SDK tree with etc/state.json and plugins/')
     inst.add_argument('--manifest', required=True, type=Path, help='operator-trusted SHA256 JSON manifest')
+    for action in ('remove', 'restore'):
+        exact = sub.add_parser(action, help='change a stopped selection, preserving software and data')
+        exact.add_argument('--generation', required=True)
+        exact.add_argument('--manifest', required=True, type=Path)
     sub.add_parser('status')
     sub.add_parser('rollback')
     sub.add_parser('state-dir')
@@ -331,6 +393,10 @@ def main():
     with locked(prefix):
         if args.command == 'install':
             install(prefix, args.bundle, args.manifest, args.net1_stage)
+        elif args.command == 'remove':
+            remove(prefix, args.generation, args.manifest)
+        elif args.command == 'restore':
+            restore(prefix, args.generation, args.manifest)
         elif args.command == 'rollback':
             current = active(prefix)
             if not current:

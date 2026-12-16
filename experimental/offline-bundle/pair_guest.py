@@ -1,0 +1,164 @@
+"""Private initramfs fixture. Only the scratch ext4 survives cold guest stops."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import bundle
+import pair_v27
+from lan_profile import engine_env, encode, sha
+from prototype_test import core
+from socks_loopback_test import connect, greeting, request, response
+
+ROOT = Path('/disk')
+PREFIX = ROOT/'prefix'
+FIRST = ROOT/'first'
+ORIGINAL = ROOT/'original'
+READY = ROOT/'candidate'
+PACKAGE = Path('/package')
+RELEASE = Path('/package.json')
+PORT = 17080
+SPEC = {'version': 2, 'lan': {'devices': ['br-lan']},
+        'outputs': {'allow': {'kind': 'direct'}, 'stop': {'kind': 'block'}},
+        'rules': [{'name': 'deny', 'to': 'all', 'out': 'stop'},
+                  {'name': 'bypass', 'to': 'all', 'out': 'allow', 'enabled': False}]}
+
+
+def put(path, data):
+    with path.open('xb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    bundle.syncdir(path.parent)
+
+
+def setup():
+    PREFIX.mkdir(mode=0o700)
+    FIRST.mkdir()
+    (FIRST/'state').mkdir()
+    files = {'core': Path('/gateway').read_bytes(), 'state/FORMAT': pair_v27.OLD,
+             'state/spec.json': encode(SPEC)}
+    for name, data in files.items():
+        put(FIRST/name, data)
+    put(ORIGINAL, encode({name:sha(data) for name,data in files.items()}))
+    with bundle.locked(PREFIX):
+        bundle.install(PREFIX, FIRST, ORIGINAL)
+        before = bundle.active(PREFIX)
+        put(ROOT/'before', before.encode())
+        params = (PREFIX, before, ORIGINAL, PORT)
+        digest = sha(encode(pair_v27.plan(*params)[0]))
+        put(ROOT/'receipt', digest.encode())
+        pair_v27.prepare(*params, PACKAGE, bundle.manifest(RELEASE), READY, digest)
+
+
+def run(*args):
+    subprocess.run(args, check=True, timeout=12)
+
+
+def lan(binary, spec):
+    # All interfaces and processes belong to the throw-away guest.
+    for name, device, segment in [('client','br-lan','192.0.2'), ('sink','wan0','198.51.100')]:
+        run('ip','netns','add',name)
+        run('ip','link','add',device,'type','veth','peer','name','eth0','netns',name)
+        run('ip','addr','add',segment+'.1/24','dev',device)
+        run('ip','link','set',device,'up')
+        run('ip','-n',name,'addr','add',segment+'.2/24','dev','eth0')
+        run('ip','-n',name,'link','set','eth0','up')
+        run('ip','-n',name,'route','add','default','via',segment+'.1')
+    Path('/proc/sys/net/ipv4/ip_forward').write_text('1')
+    listener = """import socket
+s=socket.socket()
+s.bind(('198.51.100.2',17888))
+s.listen()
+print('ready',flush=True)
+while True:
+    c,_=s.accept()
+    c.sendall(b'alive')
+    c.close()
+"""
+    probe = """import socket
+try:
+    with socket.create_connection(('198.51.100.2',17888),timeout=2) as c:
+        assert c.recv(5)==b'alive'
+except OSError:
+    raise SystemExit(42)
+"""
+    def exchange(allowed):
+        code = subprocess.run(['ip','netns','exec','client',sys.executable,'-BS','-c',probe],timeout=9).returncode
+        assert code == (0 if allowed else 42), (code,allowed)
+    with subprocess.Popen(['ip','netns','exec','sink',sys.executable,'-BS','-c',listener],
+                          stdout=subprocess.PIPE) as sink:
+        try:
+            assert sink.stdout.readline() == b'ready\n'
+            exchange(True)
+            state = Path('/run/engine')
+            state.mkdir()
+            env = engine_env('/tmp')
+            subprocess.run([binary,'apply','--state-dir',state,'--spec',spec],env=env,check=True,timeout=12)
+            exchange(False)
+            subprocess.run([binary,'down','--state-dir',state],env=env,check=True,timeout=12)
+            exchange(True)
+        finally:
+            sink.terminate()
+            sink.wait(timeout=5)
+
+
+def verify(paired):
+    current = bundle.active(PREFIX)
+    folder = PREFIX/current
+    state = bundle.state_path(PREFIX,current)
+    bundle.verify_offline(PREFIX,current,READY/'manifest.json' if paired else ORIGINAL)
+    if paired:
+        assert json.loads((state/'legacy/spec.json').read_bytes()) == SPEC
+        doc = json.loads((state/'local.json').read_bytes())
+        with core(str(folder/'core'),'/run',doc):
+            with connect(PORT) as sock:
+                greeting(sock)
+                sock.sendall(request(17888))
+                assert response(sock) == 2
+        lan(folder/'legacy-gateway-v2', state/'legacy/spec.json')
+    else:
+        assert json.loads((state/'spec.json').read_bytes()) == SPEC
+        lan(folder/'core', state/'spec.json')
+
+
+def main(phase):
+    assert Path('/.pair-vm').exists() and ROOT.is_mount() and Path('/dev/vda').is_block_device()
+    os.umask(0o077)
+    if phase == 'install':
+        setup()
+        verify(False)
+    else:
+        first = (ROOT/'before').read_text()
+        expected = (ROOT/'receipt').read_text()
+        manifest = READY/'manifest.json'
+        if phase == 'upgrade':
+            with bundle.locked(PREFIX):
+                pair_v27.activate(PREFIX,first,ORIGINAL,PORT,bundle.manifest(RELEASE),READY,expected)
+        elif phase == 'remove':
+            verify(True)
+            after = bundle.active(PREFIX)
+            put(ROOT/'after',after.encode())
+            with bundle.locked(PREFIX):
+                bundle.remove(PREFIX,after,manifest)
+        elif phase == 'restore':
+            assert not bundle.active(PREFIX)
+            with bundle.locked(PREFIX):
+                bundle.restore(PREFIX,(ROOT/'after').read_text(),manifest)
+        elif phase == 'rollback':
+            verify(True)
+            with bundle.locked(PREFIX):
+                pair_v27.rollback(PREFIX,first,ORIGINAL,(ROOT/'after').read_text(),manifest)
+        elif phase == 'finish':
+            assert bundle.active(PREFIX) == first
+            verify(False)
+        else:
+            raise ValueError(phase)
+    print('PAIR-CUT',phase,flush=True)
+    time.sleep(120)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])
