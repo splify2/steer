@@ -2,7 +2,6 @@
 #include "fakeip.h"
 #include <arpa/inet.h>
 #include <assert.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -28,7 +27,17 @@ static struct flow_key key4(const char *ip) {
     struct flow_key key={.proto=6,.sport=1234,.dport=443};
     assert(inet_pton(AF_INET,ip,&key.dst)==1);return key;
 }
-static int owned_fd(void) {int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);assert(fd>=0);return fd;}
+/* The snapshot thread can open the map on a just-closed fd. Observe the
+ * lifetime of each submitted writer independently of its numeric value. */
+static int owned_fd(int *reader) {
+    int pair[2];assert(!pipe2(pair,O_NONBLOCK|O_CLOEXEC));
+    *reader=pair[0];return pair[1];
+}
+static void expect_closed(int reader) {
+    char byte;
+    assert(read(reader,&byte,1)==0);
+    assert(!close(reader));
+}
 static size_t attr(unsigned char *p,size_t *length,unsigned type,const void *value,size_t n) {
     size_t start=*length;
     struct nlattr *a=(void *)(p+start);a->nla_type=(uint16_t)type;a->nla_len=(uint16_t)(NLA_HDRLEN+n);
@@ -63,7 +72,7 @@ int main(void) {
     struct fakeip_worker *worker=fakeip_worker_create(service,"steer_admission_test_absent",complete,&calls);assert(worker);
     _Alignas(8) unsigned char packet[512];
     struct flow_key key=key4("198.18.0.99");
-    uint64_t now=clock_ns();int fd=owned_fd();
+    uint64_t now=clock_ns();int reader,fd=owned_fd(&reader);
     assert(!fakeip_worker_submit(worker,fd,&key,now));
     size_t n=reply(packet,1,&key,"203.0.113.99");
     fakeip_worker_receive(worker,packet,n,123,0,now);assert(!calls);
@@ -74,22 +83,23 @@ int main(void) {
     ((struct nlmsghdr *)(void *)packet)->nlmsg_seq=1;
     fakeip_worker_receive(worker,packet,n,0,0,now);
     assert(calls==1&&found&&result.dst==key4("203.0.113.99").dst);
-    assert(fcntl(fd,F_GETFD)<0&&errno==EBADF);
+    expect_closed(reader);
     fakeip_worker_receive(worker,packet,n,0,0,now);assert(calls==1);
     puts("PASS kernel reply sender/truncation/sequence validation and exactly-once fd transfer");
 
-    calls=0;fd=owned_fd();assert(!fakeip_worker_submit(worker,fd,&key,now));
+    calls=0;fd=owned_fd(&reader);assert(!fakeip_worker_submit(worker,fd,&key,now));
     fakeip_worker_pump(worker,now+199000000ull);assert(!calls);
     /* Deadline starts at acceptance; retransmission and refresh never extend it. */
     fakeip_worker_pump(worker,now+200000000ull);
-    assert(calls==1&&!found&&fcntl(fd,F_GETFD)<0);
+    assert(calls==1&&!found);expect_closed(reader);
     fakeip_worker_pump(worker,now+500000000ull);assert(calls==1);
     puts("PASS missing mapping has bounded original deadline and no duplicate completion");
 
-    calls=0;key=key4("198.18.0.1");now=clock_ns();fd=owned_fd();
+    calls=0;key=key4("198.18.0.1");now=clock_ns();fd=owned_fd(&reader);
     assert(!fakeip_worker_submit(worker,fd,&key,now));
     fakeip_worker_pump(worker,now+200000000ull);
     assert(calls==1&&found&&result.dst==key4("203.0.113.1").dst);
+    expect_closed(reader);
     puts("PASS immutable file fallback after unavailable kernel lookup");
 
     /* Demand refresh can publish a newly written mapping within this same
@@ -97,20 +107,21 @@ int main(void) {
     file=open(path,O_WRONLY|O_TRUNC);assert(file>=0);
     const char changed[]="new.invalid\t198.18.0.2\t203.0.113.2\n";
     assert(write(file,changed,sizeof(changed)-1)==sizeof(changed)-1);close(file);
-    calls=0;key=key4("198.18.0.2");now=clock_ns();fd=owned_fd();
+    calls=0;key=key4("198.18.0.2");now=clock_ns();fd=owned_fd(&reader);
     assert(!fakeip_worker_submit(worker,fd,&key,now));
     while(!calls&&clock_ns()-now<210000000ull){fakeip_worker_pump(worker,clock_ns());usleep(1000);}
     assert(calls==1&&found&&result.dst==key4("203.0.113.2").dst);
+    expect_closed(reader);
     puts("PASS demand refresh resolves new file mapping within unchanged admission deadline");
 
     int retained[FAKEIP_PENDING_MAX];key=key4("198.18.0.99");now=clock_ns();calls=0;
     for(unsigned i=0;i<FAKEIP_PENDING_MAX;i++){
-        retained[i]=owned_fd();assert(!fakeip_worker_submit(worker,retained[i],&key,now));
+        fd=owned_fd(&retained[i]);assert(!fakeip_worker_submit(worker,fd,&key,now));
     }
-    fd=owned_fd();assert(fakeip_worker_submit(worker,fd,&key,now)<0);
-    assert(fcntl(fd,F_GETFD)>=0);close(fd);
+    fd=owned_fd(&reader);assert(fakeip_worker_submit(worker,fd,&key,now)<0);
+    assert(fcntl(fd,F_GETFD)>=0);close(fd);expect_closed(reader);
     fakeip_worker_destroy(worker);assert(!calls);
-    for(unsigned i=0;i<FAKEIP_PENDING_MAX;i++)assert(fcntl(retained[i],F_GETFD)<0);
+    for(unsigned i=0;i<FAKEIP_PENDING_MAX;i++)expect_closed(retained[i]);
     fakeip_service_destroy(service);unlink(path);
     puts("PASS fixed admission bound, rejected ownership and cancellation before service join");
     return 0;
