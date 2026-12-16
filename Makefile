@@ -1693,3 +1693,11 @@ protocol-families-test: proxy-inbound-test
 	@test -n "$(XSTEER_GO)" || { echo "Set XSTEER_GO"; exit 2; }
 	PYTHONPATH="$(abspath $(LEGACY_PROTOCOLS))/tools" python3 -B tests/d4-families.py \
 	    "$(CURDIR)" "$(XSTEER_GO)" "$(LEGACY_WOLFSSL)" "$(INBOUND_NGTCP2)" "$(XRAY)" "$(SING_BOX)"
+
+# §9 E1. Отдельный локальный UI с обязательным входом администратора.
+MANAGED_UI ?= ../ui-integration
+.PHONY: managed-ui-test
+managed-ui-test:
+	$(MAKE) -C experimental/provider build/steer-prototype SDK="$(abspath $(PROVIDER_SDK))" \
+	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
+	$(MAKE) -C "$(MANAGED_UI)" managed-test CORE="$(CURDIR)"
