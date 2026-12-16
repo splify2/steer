@@ -1751,3 +1751,10 @@ mobile-channel-test: $(BUILD)/hosttcpmatch $(BUILD)/trdialmatch $(BUILD)/steer-a
 	"$(BUILD)/hosttcpmatch"
 	"$(BUILD)/trdialmatch"
 	BUILD="$(BUILD)" sh tests/androidmatch.sh
+
+.PHONY: mobile-packet-flow-test
+mobile-packet-flow-test:
+	mkdir -p "$(BUILD)"
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic experimental/mobile/packet_flow.c \
+	    experimental/mobile/packet_flow_test.c -o "$(BUILD)/steer-packet-flow-test"
+	"$(BUILD)/steer-packet-flow-test"
