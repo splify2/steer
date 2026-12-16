@@ -29,6 +29,8 @@ int run_quiet(const char *const argv[]) { (void)argv; abort(); }
 #define MSS 1000
 #define CLIENT 31000
 #define LOSS (CLIENT + 6)
+#define DATAGRAM (CLIENT + 7)
+static int udp_revoked;
 static int inloop;
 static unsigned char expected[TOTAL];
 struct echo {
@@ -63,31 +65,40 @@ static int connect_node(const void *ctx, void *s, int timeout) {
 }
 static void check_target(const struct flow_key *k) {
     unsigned char ip[16];
-    assert(k->proto == 6 && k->dport == 443);
+    assert((k->proto == 6 || k->proto == 17) && k->dport == 443);
     assert(inet_pton(k->v6 ? AF_INET6 : AF_INET, k->v6 ? "2001:db8::2" : "192.0.2.2", ip) == 1);
     assert(!memcmp(flow_dst_bytes(k), ip, flow_alen(k)));
 }
 static int filter(void *ctx, const struct flow_key *k, int udp) {
     (void)ctx;
-    assert(!udp);
+    assert(!!udp == (k->proto == 17));
     check_target(k);
+    if (udp && k->sport == CLIENT + 1) {
+        __atomic_store_n(&udp_revoked, 1, __ATOMIC_RELEASE);
+        stack_nodes_changed();
+    }
     return k->sport == CLIENT + 1;
 }
 static int flow(const void *ctx, void *s, const struct flow_key *k, int udp) {
     (void)ctx;
-    assert(!udp && k->sport != CLIENT + 1);
+    assert(!!udp == (k->proto == 17) && k->sport != CLIENT + 1);
     check_target(k);
     *(struct echo *)s = (struct echo){.fd = -1, .port = k->sport};
     return 0;
+}
+static size_t dgram_frame(const unsigned char *p, size_t n, unsigned char *out, size_t cap) {
+    assert(n <= cap);
+    memcpy(out, p, n);
+    return n;
 }
 static int send_node(const void *ctx, void *s, const struct flow_key *k, int udp,
                      const unsigned char *p, size_t n) {
     (void)ctx;
     struct echo *e = s;
-    assert(!udp && e->port == k->sport);
+    assert(!!udp == (k->proto == 17) && e->port == k->sport);
     check_target(k);
     if (!n) return SEND_OK;
-    if (!e->blocked++ || (e->port == LOSS && e->blocked % 5 == 0)) return SEND_AGAIN;
+    if (!udp && (!e->blocked++ || (e->port == LOSS && e->blocked % 5 == 0))) return SEND_AGAIN;
     assert(n <= sizeof e->data - e->len && n <= TOTAL - e->received);
     assert(!memcmp(p, expected + e->received, n));
     memcpy(e->data + e->len, p, n);
@@ -100,7 +111,11 @@ static int send_node(const void *ctx, void *s, const struct flow_key *k, int udp
     else assert(!eventfd_write(e->fd, 1));
     return SEND_OK;
 }
-static int stale(const void *ctx, const void *s) { (void)ctx; return ((const struct echo *)s)->stale; }
+static int stale(const void *ctx, const void *s) {
+    (void)ctx;
+    const struct echo *e = s;
+    return e->stale || (e->port == DATAGRAM && __atomic_load_n(&udp_revoked, __ATOMIC_ACQUIRE));
+}
 static long room(const void *ctx, void *s) {
     (void)ctx;
     struct echo *e = s;
@@ -123,8 +138,8 @@ static int read_node(void *s, unsigned char *b, size_t cap, const unsigned char 
 }
 static int deliver(const void *ctx, void *s, int udp, const unsigned char *p, size_t n,
                    dialer_emit_fn emit, void *arg) {
-    (void)ctx; (void)s;
-    assert(!udp);
+    (void)ctx;
+    assert(!!udp == (((const struct echo *)s)->port == DATAGRAM));
     return emit(arg, p, n);
 }
 static void loop_start(int w, int n) { assert(w >= 0 && n == 2); }
@@ -175,7 +190,7 @@ static void run_stack(int fd, const char *path) {
     struct dialer_ops ops = {
         .name = "echo", .caps = inloop ? DC_INLOOP : DC_PRECONNECT, .sess_size = sizeof(struct echo),
         .describe = describe, .clear = clear, .close = node_close, .fd = node_fd,
-        .connect = connect_node, .take = take, .flow_open = flow, .send = send_node, .room = room,
+        .dgram_frame = dgram_frame, .connect = connect_node, .take = take, .flow_open = flow, .send = send_node, .room = room,
         .stale = stale, .has_data = has_data, .read = read_node, .deliver = deliver,
         .loop_start = loop_start, .loop_poll = loop_poll, .loop_wait = loop_wait,
         .loop_stop = loop_stop, .aborted = aborted
@@ -223,6 +238,36 @@ static size_t get(struct flow_key *k) {
     memmove(pkt, pkt + off, n - off);
     return n - off;
 }
+/* На том же входе и с тем же фильтром, что и у TCP. Сначала два
+ * отдельных сообщения в одной сессии, затем отказ до открытия новой.
+ * Отзыв первой сессии проверяет общий счётчик памяти в check_close. */
+static void datagrams(void) {
+    const struct tun_dev tun = {.fd = dev};
+    struct flow_key k;
+    client.sport = DATAGRAM;
+    size_t off = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        const size_t len = i == 0 ? 37 : 723;
+        if (i == 2) client.sport = CLIENT + 1;
+        if (client.v6)
+            assert(!udp_write_to_client6(&tun, client.src6, client.dst6, client.sport, 443,
+                                         expected + off, len, 1));
+        else
+            assert(!udp_write_to_client(&tun, client.src, client.dst, client.sport, 443,
+                                        expected + off, len, 1));
+        if (i == 2) {
+            struct pollfd pf = {.fd = dev, .events = POLLIN};
+            assert(poll(&pf, 1, 3000) == 1);
+            ssize_t n = read(dev, pkt, sizeof pkt);
+            if (client.v6) assert(n >= 48 && pkt[6] == 58 && pkt[40] == 1 && pkt[41] == 4);
+            else assert(n >= 28 && pkt[9] == 1 && pkt[20] == 3 && pkt[21] == 3);
+            return;
+        }
+        assert(get(&k) == len && k.proto == 17 && !memcmp(pkt, expected + off, len));
+        off += len;
+    }
+}
+
 static void start(unsigned port, int fake) {
     client = (struct flow_key){.sport = port, .dport = 443, .v6 = !!inloop, .seq = UINT32_MAX - 10000};
     if (inloop) {
@@ -510,13 +555,14 @@ int main(void) {
             start(CLIENT + 3, 0);
             put(TCP_ACK, expected, 10);
             do { assert(!get(&k)); } while (!(k.tcp_flags & TCP_RST));
+            datagrams();
         }
         assert(!kill(pid, SIGTERM));
         int status;
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
         close(dev);
         if (inloop == 2) puts("hosttcpmatch: DC_INLOOP, FIN клиента до ответа узла, 0 КиБ — ok");
-        else printf("hosttcpmatch: %s, 2 × 1 МиБ в обе стороны, потери, SACK, быстрый повтор, FIN/RST, фильтр, смена узла, 0 КиБ — ok\n",
+        else printf("hosttcpmatch: %s, 2 × 1 МиБ в обе стороны, потери, SACK, быстрый повтор, FIN/RST, UDP/ICMP, фильтр, смена узла, 0 КиБ — ok\n",
                inloop ? "IPv6, DC_INLOOP" : "IPv4, установщик");
     }
     unlink(path);

@@ -1742,3 +1742,12 @@ windows-iocp-build:
 	$(WINCC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I"$(PROVIDER_SDK)/include" \
 	    -Iexperimental/provider experimental/windows/iocp_stream.c experimental/provider/buffers.c \
 	    experimental/windows/iocp_test.c -lws2_32 -o "$(BUILD)/steer-windows-iocp-test.exe"
+
+.PHONY: mobile-channel-test
+mobile-channel-test: $(BUILD)/hosttcpmatch $(BUILD)/trdialmatch $(BUILD)/steer-android
+	$(CC) $(CFLAGS) -std=c11 -Werror experimental/mobile/android_channel.c \
+	    experimental/mobile/android_channel_test.c -pthread -o "$(BUILD)/steer-android-channel-test"
+	"$(BUILD)/steer-android-channel-test"
+	"$(BUILD)/hosttcpmatch"
+	"$(BUILD)/trdialmatch"
+	BUILD="$(BUILD)" sh tests/androidmatch.sh

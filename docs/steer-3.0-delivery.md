@@ -179,12 +179,14 @@ intent, не от cwd сервиса; stdin требует явно опреде
 процесс» в stack/pool. До прохождения multi-instance stress старые реализации
 остаются legacy helpers. Перенос файла в core не делает его reentrant.
 
-**Полный сетевой стек — отдельная работа.** В текущем `stack_run_fd` host-TUN
-переносит UDP, TCP сбрасывается: OpenWrt TCP опирается на Linux NAT tcp-redir.
-Поэтому Android VpnService сейчас нельзя назвать полноценным TCP VPN. Portable
-packet mode требует core-owned TCP/IP packet engine: IPv4/IPv6, TCP state/window/
-retransmit/half-close, UDP, ICMP errors/PMTU и bounded fragments. Сохраняем Linux
-kernel TCP fast path; userspace TCP не включаем на сервере без необходимости.
+**Пакетный вход после слияния 2.7.0.** В `stack_run_fd` и
+`stack_run_fd_ex` хост передаёт готовый дескриптор. Для TCP из этого TUN
+`src/tunnel/stack.c` вызывает `host_input`. Обрабатываются TCP и UDP по
+IPv4 и IPv6. На роутере сохраняется отдельный путь Linux NAT tcp-redir.
+Проверки на пакетной паре включают потери, SACK, FIN/RST, порядок
+ответов, UDP и отказ ICMP. Для G2 нужны нативная проверка VpnService,
+PMTU, фрагменты, границы памяти и завершение при отзыве разрешения.
+Сравнение с другой реализацией должно учитывать этот действующий путь.
 До выбора реализации проводится сравнительный prototype существующего
 лицензионно совместимого lightweight C/Rust stack и текущего пути. Новый TCP
 stack с нуля не пишется по умолчанию. Выбор dependency принимается по conformance,
