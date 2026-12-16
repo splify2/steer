@@ -82,6 +82,8 @@ def main():
             dict(preset, count=2, member_order=[2, 1]),
             preset,
             dict(preset, pick="latency"),
+            dict(preset, repair={"mode": "legacy", "delay_s": 900}),
+            dict(preset, repair={"mode": "scheduled", "delay_s": 300}),
             dict(preset, repair={"mode": "scheduled", "delay_s": 1800, "rotate_from": None}),
         ):
             plan(options, True)
@@ -90,6 +92,8 @@ def main():
             {"count": 256},
             {"count": 255},
             {"repair": {"mode": "scheduled"}},
+            {"repair": {"mode": "legacy", "delay_s": 0}},
+            {"repair": {"mode": "off", "delay_s": 300}},
             {"repair": {"mode": "off", "max_attempts": 3}},
             dict(preset, member_order=[1, 1, 2]),
             dict(preset, countries="RU"),

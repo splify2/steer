@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "wbclient.h"
 #include "wbtask.h"
+#include "wbpolicy.h"
 #include "ctlcall.h"
 #include "jsonw.h"
 #include <stdlib.h>
@@ -105,6 +106,8 @@ int wb_cli_scan(const struct pk_out *po) {
                     printf(",\"%s\":", dst[k]);
                     wb_print_json(stdout, pkj_get(p, src[k]));
                 }
+                if (!strcmp(pkj_str(pkj_get(p, "fallback")) ?: "", WB_COUNTRY_RESERVE))
+                    fputs(",\"fallback\":\"" WB_COUNTRY_RESERVE "\"", stdout);
                 if (mq && !eligible) {
                     fputs(",\"error\":", stdout);
                     wb_print_json(stdout, pkj_get(p, "verdict"));

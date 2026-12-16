@@ -46,18 +46,20 @@ int wf_observe(struct wf_state *s, const struct wf_policy *p, const struct wb_cl
     if (healthy) {
         if (*streak < 2)
             (*streak)++;
-        return *streak >= 2 ? wf_reset(s, p, c, wall, 0) : 0;
+        /* До первой попытки нужна непрерывная пауза отказа. */
+        return !s->attempts || *streak >= 2 ? wf_reset(s, p, c, wall, 0) : 0;
     }
     *streak = 0;
     return s->dead ? 0 : wf_reset(s, p, c, wall, 1);
 }
 int wf_start(struct wf_state *s, const struct wf_policy *p, const struct wb_clock *c) {
-    if (!s->dead || s->running || s->attempts >= p->max || wf_wait(s, c))
+    if (!s->dead || s->running || !p->max || wf_wait(s, c))
         return 0;
     s->anchor = *c;
-    s->wait = p->delay;
+    if (s->attempts < p->max) s->attempts++;
+    s->wait = s->attempts >= p->max ? WB_DAY : p->delay;
     s->running = 1;
-    return ++s->attempts;
+    return s->attempts;
 }
 void wf_event(struct wf_disk *d, int slot, int64_t wall, const char *code) {
     if (d->events < WF_LOG)
@@ -107,7 +109,7 @@ int wf_load(int dir, const char *out, struct wf_disk *d) {
             (k->attempts && (!k->rejected || !k->anchor.boot[0])) || k->anchor.up < 0)
             return -1;
         if (!code(s->result) || s->running < 0 || s->running > 1 || s->attempts < 0 || s->attempts > 4 || s->wait < 0 ||
-            s->wait > 10800 || s->dead < 0 || s->anchor.up < 0)
+            (s->wait > 10800 && s->wait != WB_DAY) || s->dead < 0 || s->anchor.up < 0)
             return -1;
     }
     d->version = WF_VERSION;

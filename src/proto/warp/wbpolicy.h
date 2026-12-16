@@ -22,6 +22,13 @@ static inline int wb_cc_has(const char (*list)[3], size_t n, const char *cc) {
         if (!strcasecmp(list[i], cc)) return 1;
     return 0;
 }
+/* Если запрошена только RU, это штатная цель. Исключение из запрета
+ * действует только для candidate_only без списка разрешённых стран. */
+static inline int wb_ru_reserve(const char (*only)[3], size_t no, const char (*exclude)[3], size_t nx, int soft) {
+    if (no && (no == 1 || !wb_cc_has(only, no, "RU"))) return 0;
+    return !wb_cc_has(exclude, nx, "RU") || (soft && !no);
+}
+
 /* Known colo IDs from ZM; HEL is the confirmed Finnish colo. Other
  * countries need meta evidence from the same colo, never trace loc. */
 static inline const char *wb_colo_country(const struct wb_pt *p) {
@@ -49,5 +56,5 @@ static inline int wb_seen_rank(const struct wb_pt *p, const char (*exclude)[3], 
 #define WB_COUNTRY_MISS "no_candidate_country"
 #define WB_COUNTRY_MISS_MSG "точки отвечают, но ни одна не проходит фильтр стран колоний"
 #define WB_COUNTRY_RESERVE "ru_colo_fallback"
-#define WB_COUNTRY_RESERVE_MSG "только российские колонии — блокировки через них не снимаются"
+#define WB_COUNTRY_RESERVE_MSG "зарубежная точка не найдена, оставляем российские колонии в резерве — блокировки через них не снимаются"
 #endif

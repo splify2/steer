@@ -54,6 +54,7 @@ struct wb_scan {
     size_t busy_ip_n;
     unsigned rot;                   /* сдвиг портов: у каждого туннеля свой первый порт */
     int allow_ru_fallback;          /* только candidate_only, без списка разрешённых */
+    int match_country;              /* живой резерв меняем только на подтверждённую подходящую страну */
     int quick;                      /* короткий проход (смена маски) */
     size_t want;                    /* сколько хороших точек искать, прежде чем остановиться */
     const char *also_ip;            /* точка, стоящая в туннеле: мерить и её (NULL — нет) */
@@ -70,6 +71,9 @@ struct wb_scan {
     int also_ok;
     char why[256];
 };
+
+/* После успеха устройство остаётся в s->ns до явного awg_scan_down. */
+int wb_scan_boot(struct wb_scan *s, char dev[16], unsigned *next);
 
 /* Подбор. 0 — найдена хотя бы одна точка (s->out[0] — лучшая); -1 — нет, причина в s->why.
  * Ход — строками в stderr (журнал демона). */
