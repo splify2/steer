@@ -41,36 +41,23 @@ int  px_ss2022_eih(const unsigned char *ipsk, size_t key_n, const unsigned char 
 /* ---- vmess (AEAD, alterId 0) --------------------------------------------------------------- */
 
 /* cmdKey: MD5(UUID ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21"). */
-void px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]);
+int px_vmess_cmdkey(const unsigned char uuid[16], unsigned char cmdkey[16]);
 /* KDF vmess: HMAC-SHA256 цепочкой с меткой «VMess AEAD KDF» и путями (RFC нет, это код v2ray).
  * Пути бинарные (AuthID, nonce — не строки), поэтому с длиной. out_n — до 32, npaths — до 4. */
 struct px_kdf_path { const unsigned char *p; size_t n; };
-void px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
+int px_vmess_kdf(const unsigned char key[16], const struct px_kdf_path *paths, size_t npaths,
                   unsigned char *out, size_t out_n);
 /* AuthID (16): [timestamp u64 BE][rand(4)][CRC32(первые 12)], шифруется AES-128-ECB одним блоком
  * ключом KDF(cmdKey, "AES Auth ID Encryption")[:16]. ts — unix-время, rand — 4 байта вызывающего. */
-void px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
+int px_vmess_authid(const unsigned char cmdkey[16], uint64_t ts, const unsigned char rand4[4],
                      unsigned char out[16]);
 /* FNV1a-32 (контрольная сумма заголовка запроса vmess до AEAD-обёртки — у старого формата, здесь
  * ради совместимости структуры; AEAD-заголовок её не проверяет, но v2ray кладёт). */
 uint32_t px_fnv1a(const unsigned char *p, size_t n);
 uint32_t px_crc32(const unsigned char *p, size_t n);
 
-/* Буфер потока цикла под крупную датаграмму UDP (до UDP_DGRAM_ABS): на стеке 64 КБ не держат, а malloc
- * на каждую датаграмму в цикле лишний. Растёт по требованию и живёт, пока жив поток. Слотов два: 0 — приём,
- * 1 — сборка или разбор, чтобы одно не затирало другое. Буферы свои у каждого файла протокола (static
- * inline): общему файлу они не нужны, а стенды дайлеров линкуются без pxwire.c. NULL — памяти нет. */
-static inline unsigned char *px_scratch(int slot, size_t n) {
-    static __thread struct { unsigned char *p; size_t cap; } sc[2];
-    if (slot < 0 || slot > 1) return NULL;
-    if (sc[slot].cap < n) {
-        size_t nc = n < 2048 ? 2048 : n;
-        unsigned char *np = realloc(sc[slot].p, nc);
-        if (!np) return NULL;
-        sc[slot].p = np;
-        sc[slot].cap = nc;
-    }
-    return sc[slot].p;
-}
+/* Два буфера на рабочего для крупных датаграмм UDP. Слот 0 — приём, 1 — сборка
+ * или разбор. При нехватке памяти возвращает NULL. */
+unsigned char *px_scratch(int slot, size_t n);
 
 #endif

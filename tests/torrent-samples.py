@@ -19,6 +19,7 @@ import select
 import socket
 import struct
 import sys
+import time
 
 
 def utp(ptype, ext, tsdiff, *payload):
@@ -103,6 +104,16 @@ SAMPLES = [
     ("stun-response", "udp", STUN_RESP, None),
     ("wireguard-init", "udp", WG_INIT, None),
     ("udp-plain", "udp", b"hello, this is not a torrent at all", None),
+]
+
+# Не менять входной корпус perf230: он сам добавляет split на 9-м байте.
+# Здесь — отдельные проверки сегментов, не моделируем сборку TCP-потока.
+TCP_STREAMS = [
+    ("bt-split16", (BT_HS[:16], BT_HS[16:]), True),
+    ("bt-split19", (BT_HS[:19], BT_HS[19:]), True),
+    ("bt-split9", (BT_HS[:9], BT_HS[9:]), False),
+    ("bt-split-wrong17", (BT_HS[:16] + b"X", BT_HS[17:]), False),
+    ("bt-prefix-wrong20", (BT_HS[:19] + b"X" + bytes(48),), False),
 ]
 
 
@@ -225,7 +236,8 @@ def steer_udp(b, dport):
 
 
 def steer_tcp(b):
-    return b[:20] == b"\x13BitTorrent protocol" or b[:13] == b"GET /announce" or b[:11] == b"GET /scrape"
+    return (len(b) >= 16 and BT_HS[:20].startswith(b[:20])) or \
+        b.startswith((b"GET /announce", b"GET /scrape"))
 
 
 def verdicts(name, proto, pl, dport):
@@ -253,6 +265,17 @@ def ref():
             print("NARROWER %s: Xray %s, sing-box %s, steer нет" % (name, x, s)); bad = 1
         print("%-24s %-4s xray=%-3s sing-box=%-3s steer=%s" % (name, proto, "bt" if x else "-", "bt" if s else "-",
                                                                "bt" if st else "-"))
+    for name, parts, expected in TCP_STREAMS:
+        if steer_tcp(parts[0]) != expected or any(steer_tcp(p) for p in parts[1:]):
+            print("REF-FAIL steer %s" % name)
+            bad = 1
+    for name in ("tcp-bt-incomplete", "tcp-bt-wrong", "tcp-http-get", "tcp-tls-hello",
+                 "dns-txid-4100", "dns-plain", "quic-initial", "stun-binding", "stun-response",
+                 "udp-plain", "utp-wrong-version", "utp-type5", "utp-short", "sb-not-utp"):
+        row = next(s for s in SAMPLES if s[0] == name)
+        if verdicts(*row)[2]:
+            print("REF-FAIL steer negative %s" % name)
+            bad = 1
     return bad
 
 
@@ -264,10 +287,15 @@ def main():
         for name, proto, pl, dport in SAMPLES:
             print(name, proto, "bt" if verdicts(name, proto, pl, dport)[2] else "ok", dport or 0)
         return
+    if cmd == "stream-list":
+        for name, _, expected in TCP_STREAMS:
+            print(name, "bt" if expected else "ok")
+        return
     if cmd == "send":
         name, addr, dport, sport = sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-        s = next(x for x in SAMPLES if x[0] == name)
-        if s[1] == "udp":
+        parts = next((p for n, p, _ in TCP_STREAMS if n == name), None)
+        s = next((x for x in SAMPLES if x[0] == name), None)
+        if s and s[1] == "udp":
             u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             u.bind(("0.0.0.0", sport))
             u.sendto(s[2], (addr, dport))
@@ -275,11 +303,15 @@ def main():
             return
         t = socket.socket()
         t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         t.bind(("0.0.0.0", sport))
         t.settimeout(3)
         try:
             t.connect((addr, dport))
-            t.sendall(s[2])
+            for i, part in enumerate(parts or (s[2],)):
+                if i:
+                    time.sleep(.15)
+                t.sendall(part)
             t.settimeout(1)
             try:
                 d = t.recv(100)

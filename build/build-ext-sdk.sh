@@ -75,8 +75,20 @@ WCFLAGS=$(cat "$WLIB.cflags")
 # рецепт не линковался вовсе, а заметить это было нечем.
 export SOURCES_MK="$SRC/build/sources.mk"
 . "$SRC/build/sources.sh"
+NGLIB=
 case "$ROLE" in
-  router) FILES="$(profile_src extended "$SRC/")" && ROLEDEF="$(profile_var PROFILE_DEFS_extended)" ;;
+  router)
+    profile=extended_tls
+    ng=${NGTCP2_DIR:-/opt/ngtcp2}
+    if [ -f "$ng/lib/ngtcp2_brutal.c" ]; then
+        profile=extended_quic
+        NGLIB="${WLIB%/*}/libngtcp2.a"
+        CC="$CC" AR="$(ls "$TC"/bin/*-openwrt-linux-gcc-ar | head -1)" \
+            CFLAGS="$OPT -ffunction-sections -fdata-sections" \
+            sh "$SRC/build/ngtcp2/build.sh" "$ng" "$WSRC" "$NGLIB"
+        WCFLAGS="$WCFLAGS $(cat "$NGLIB.cflags")"
+    fi
+    FILES="$(profile_src "$profile" "$SRC/")" && ROLEDEF="$(profile_var PROFILE_DEFS_$profile)" ;;
   server) FILES="$(profile_src server "$SRC/")" && ROLEDEF="$(profile_var PROFILE_DEFS_server)" ;;
   *) echo "неизвестная роль: $ROLE (router|server)" >&2; exit 2 ;;
 esac
@@ -100,6 +112,6 @@ THIRD_DEFS="$(profile_var THIRD_DEFS)"
     $STEER_INC $THIRD_DEFS $WCFLAGS $ROLEDEF \
     -DSTEER_VERSION="\"$VERSION\"" -DSTEER_REV="\"$REV\"" \
     -o "$OUT" \
-    $FILES "$WLIB" -lpthread
+    $FILES $NGLIB "$WLIB" -lpthread
 
 printf '%s: %s байт\n' "$OUT" "$(stat -c %s "$OUT")"

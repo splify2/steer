@@ -27,6 +27,8 @@ build/gcm-size
 # бинарный дифф на ровном месте и лишний повод для конфликта (I-237).
 build/httpmatch
 build/hy2rasmbudget
+build/exittracematch
+build/exitwatchmatch
 build/clock64match
 build/loopfairmatch
 build/httpsget
@@ -34,12 +36,19 @@ build/sigmatch
 build/tarmatch
 build/tarmatch-real
 build/dcmatch
+build/rtxmatch
+build/rtxallocmatch
 build/msgsplitmatch
 build/warmmatch
 build/upmatch
 build/tgwsfailmatch
+build/tgpickmatch
 build/bench
 build/dnsmatch
+build/dns-pending
+build/dnsload
+build/legacy49-dnstool
+build/dnsd-recovery
 build/specmatch
 build/failovermatch
 build/rrkeepmatch
@@ -50,6 +59,7 @@ build/dupfragmatch
 build/h2match
 build/submatch
 build/hy2match
+build/hy2connmatch
 build/subfetchmatch
 build/fwmatch
 build/obfsmatch
@@ -76,6 +86,7 @@ build/spscmatch-tsan
 build/tunsteermatch
 build/.tsanprobe
 build/tunnelmatch
+build/hosttcpmatch
 build/tunfloodmatch
 build/hsdlmatch
 build/httpcspinmatch
@@ -87,13 +98,19 @@ build/outqmatch
 build/certrootsmatch
 build/tunnamematch
 build/xsconfmatch
+build/xlossless
+build/xsqosmatch
+build/xsquicmatch
 build/xsroutematch
+build/xsrouting
 build/chellomatch
 build/hellofreeze
 build/xsloop
 build/spokematch
 build/hubmatch
 build/xsbench
+build/xssplitbench
+build/xsinterop
 build/steer-hub
 build/steer-ext
 build/transportcost
@@ -127,6 +144,7 @@ build/steer-hub-native
 build/asan-probe*
 build/devupmatch
 build/vlessmatch
+build/vless-idle
 build/androidroots
 build/stgws-*
 build/msgsplitmatch
@@ -141,6 +159,7 @@ build/ndk-*.log
 build/nftvmap-tool
 build/nftdump-tool
 build/rtnl-tool
+build/gatewaymatch
 build/procscanmatch
 build/urltestmatch
 build/nftvmapmatch
@@ -166,12 +185,15 @@ build/vencprobe
 build/xudpprobe
 build/trdialmatch
 build/warpmatch
+build/warpcontrol
+build/warpstate
 build/urltlsmatch
 build/abihost
 build/abihost-static
 # Раскладка 2.1: стадии архивов .s2p, тестовый ключ подписи (build/pack-s2p.sh) и журналы.
 build/s2p-stage/
 build/s2p-testkey/
+build/recheck-gocache/
 build/*-s2p.log
 build/libs-host20/
 build/libs-host20.log
@@ -186,10 +208,37 @@ build/pmkindmatch
 build/foprobematch
 build/nldonematch
 
-build/vlessprobematch
-build/watchreadymatch
-build/hy2watchmatch
-build/ext-ci/
 # Release backport verification binaries
 build/dns-prepare-fault/
 build/table-ack-test
+
+# Хостовые стенды переноса 2.3.
+/build/client-delivery-steer
+/build/ctlcall-parse-test
+/build/ctlcall-parse-asan
+/build/loopfdmatch
+/build/watchconfirmmatch
+/build/hy2-audit/
+/build/pool-race-launch-fault.so
+
+/build/warpregistration
+/build/warpcandidates
+
+/build/warpslot
+/build/warpgate
+/build/warpfix
+
+/build/warp-route
+
+# Private packages must remain outside the recursive public index input (out/).
+/out-private/
+/build/warp-masque-frames
+/build/warpscan
+/build/warp-recovery
+/build/warp-ping
+build/xsmemory
+build/xsstream-memory
+build/awg-cross/
+build/awgconf-test.o
+
+build/xsdatabench

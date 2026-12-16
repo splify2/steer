@@ -1,0 +1,10 @@
+{
+  "Use the built-in Cloudflare domain list": "Использовать встроенный список доменов Cloudflare",
+  "Append public relay domains to your list. No list is downloaded. Leave off to use only your own domains.": "Добавить публичные домены-посредники после своих. Список не скачивается. Выключите, чтобы использовать только свои домены.",
+  "Rotate Cloudflare domains": "Чередовать домены Cloudflare",
+  "Start each new WebSocket dial, including pool refills, at the next domain. Skip domains in cooldown. Explicit data center routes take precedence.": "Начинать каждый новый дозвон WebSocket, в том числе для запаса, со следующего домена. Домены в отставке пропускаются. Явные маршруты дата-центров важнее.",
+  "Try Cloudflare before direct WebSocket": "Пробовать Cloudflare до прямого WebSocket",
+  "Try relay domains before the direct Telegram WebSocket. Direct TCP routes and WARP keep their order.": "Пробовать домены-посредники перед прямой WebSocket-точкой Telegram. Порядок прямого TCP и WARP не меняется.",
+  "Allow IPv6 connections to WebSocket endpoints": "Разрешить IPv6 для подключения к WebSocket",
+  "Try IPv4 and IPv6 addresses in resolver order. Only the outgoing connection changes; Telegram clients are still intercepted over IPv4.": "Пробовать адреса IPv4 и IPv6 в порядке системного резолвера. Это касается только исходящего соединения; перехват клиентов Telegram остаётся IPv4."
+}

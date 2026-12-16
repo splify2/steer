@@ -26,9 +26,9 @@
 #include "helpers.h"
 #include "kind.h"
 #include "loop.h"
+#include "monotime.h"
 #include "marks.h"
 #include "platform.h"
-#include "plugmanifest.h"
 #include "sockmark.h"
 #include "spec.h"
 #include "state.h"
@@ -138,19 +138,13 @@ static void say(char *why, size_t n, const struct plugso *p) {
 
 /* ---- сторож вызовов и журнал виновного ---------------------------------------------------- */
 
-static struct plugso *volatile g_cur_p;
-static const char *volatile g_cur_fn;
-static volatile long g_cur_t;
+static _Atomic(struct plugso *) g_cur_p;
+static _Atomic(const char *) g_cur_fn;
+static _Atomic unsigned long g_cur_t;
 static volatile unsigned g_seq;
-static volatile int g_wd_fired;
+static _Atomic int g_wd_fired;
 static int g_crash_fd = -1;
 static int g_armed;
-
-static long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn) {
     saved->p = g_cur_p;
@@ -159,7 +153,9 @@ void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn) 
     __atomic_add_fetch(&g_seq, 1, __ATOMIC_SEQ_CST);
     g_cur_p = p;
     g_cur_fn = fn;
-    g_cur_t = mono_ms();
+    /* Для разности в несколько секунд достаточно машинного слова. На 32 битах
+     * переход через ноль определён у беззнакового счётчика, libatomic не нужна. */
+    g_cur_t = (unsigned long)steer_mono_ms();
     __atomic_add_fetch(&g_seq, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -280,9 +276,13 @@ static void *watchdog(void *arg) {
         if (s1 & 1) continue;
         struct plugso *p = g_cur_p;
         const char *fn = g_cur_fn;
-        long t = g_cur_t;
-        if (__atomic_load_n(&g_seq, __ATOMIC_SEQ_CST) != s1 || !p) continue;
-        if (mono_ms() - t <= PLUGSO_CALL_LIMIT_MS) continue;
+        unsigned long t = g_cur_t;
+        if (!p) continue;
+        int64_t now = steer_mono_ms();
+        /* Пока поток не получал процессор, вызов мог уже вернуться. Проверять
+         * поколение нужно после чтения часов, когда известен срок снимка. */
+        if (!now || (unsigned long)now - t <= PLUGSO_CALL_LIMIT_MS ||
+            __atomic_load_n(&g_seq, __ATOMIC_SEQ_CST) != s1) continue;
         g_wd_fired = 1;
         crash_record(p, fn, "WATCHDOG", "so");
         abort();
@@ -311,9 +311,10 @@ static void arm_crash_machinery(const char *rootdir) {
     pthread_attr_t at;
     int ok = pthread_attr_init(&at) == 0;
     if (ok) pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, ok ? &at : NULL, watchdog, NULL) != 0)
+    int rc = pthread_create(&th, ok ? &at : NULL, watchdog, NULL);
+    if (rc != 0)
         fprintf(stderr, "steer[warn] plugin: сторожевой поток не создан: %s — зависание плагина не будет замечено\n",
-                strerror(errno));
+                strerror(rc));
     if (ok) pthread_attr_destroy(&at);
     g_armed = 1;
 }
@@ -332,30 +333,23 @@ static void mkdirs(const char *path) {
     mkdir(t, 0755);
 }
 
-static char *slurp_limit(const char *path, size_t *n, size_t limit) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+static char *slurp(const char *path, size_t *n) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uintmax_t)st.st_size > limit) { close(fd); return NULL; }
+    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
     char *b = malloc((size_t)st.st_size + 1);
     if (!b) { close(fd); return NULL; }
     size_t got = 0;
     while (got < (size_t)st.st_size) {
         ssize_t r = read(fd, b + got, (size_t)st.st_size - got);
-        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         got += (size_t)r;
     }
     close(fd);
-    if (got != (size_t)st.st_size) { free(b); return NULL; }
     b[got] = 0;
     if (n) *n = got;
     return b;
-}
-
-static char *slurp(const char *path, size_t *n) {
-    return slurp_limit(path, n, SIZE_MAX - 1);
 }
 
 struct crash_info { int n; char fn[64], sig[16]; };
@@ -858,7 +852,7 @@ static int h_emit(struct steer_host *h, const char *ev, const char *fields_json)
         for (const char *s = a; s < e; s++)
             if (*s == '\n' || *s == '\r') return -1;
         size_t n = (size_t)(e - a) - 2;
-        if (n) {
+        if (n && strspn(a + 1, " \t") != n) {
             fields = malloc(n + 2);
             if (!fields) return -1;
             fields[0] = ',';
@@ -1051,47 +1045,6 @@ static void adopt_events(struct plugso *p) {
     g_sub_on = 1;
 }
 
-/* Legacy callers may load a bare .so (including ABI fixtures). Preserve that
- * contract for now, but never ignore an existing package's new manifest.
- * Future provider loading MUST require a verified schema2 manifest; it must not
- * use this absent-manifest exception or fall back to this loader. */
-static int manifest_contract_check(struct plugso *p, char *why, size_t wn) {
-    char path[PATH_MAX];
-    int len = snprintf(path, sizeof path, "%s/plugin.json", p->dir);
-    if (len < 0 || (size_t)len >= sizeof path) {
-        snprintf(why, wn, "plugin.json: путь слишком длинный");
-        return -1;
-    }
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        if (errno == ENOENT) return 0; /* existing bare-library API */
-        snprintf(why, wn, "plugin.json: не удалось проверить манифест");
-        return -1;
-    }
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || (uintmax_t)st.st_size > YDOC_MAX_BYTES) {
-        snprintf(why, wn, "plugin.json: нужен обычный файл в пределах лимита");
-        return -1;
-    }
-    size_t n = 0;
-    char *txt = slurp_limit(path, &n, YDOC_MAX_BYTES);
-    if (!txt) {
-        snprintf(why, wn, "plugin.json: не удалось прочитать манифест");
-        return -1;
-    }
-    struct err e = {0};
-    struct ydoc *d = ydoc_parse_buf(txt, n, path, &e);
-    free(txt);
-    if (!d) {
-        snprintf(why, wn, "plugin.json: не удалось разобрать манифест");
-        return -1;
-    }
-    const char *reason = plugin_legacy_contract_why(ydoc_root(d));
-    if (reason) snprintf(why, wn, "%s", reason);
-    ydoc_free(d);
-    return reason ? -1 : 0;
-}
-
 static void load_one(struct plugso *p) {
     char root[PATH_MAX], why[512];
     free(p->why);
@@ -1100,10 +1053,6 @@ static void load_one(struct plugso *p) {
     root_dir(root, sizeof root);
 
     if (plugso_supported(why, sizeof why) != 0) { fail(p, PLUGSO_FAILED, "%s", why); return; }
-    if (manifest_contract_check(p, why, sizeof why) != 0) {
-        fail(p, PLUGSO_FAILED, "%s", why);
-        return;
-    }
 
     /* Отключение по падениям: отметка человека/ядра или три записи в окне. */
     char off[PATH_MAX + 80];

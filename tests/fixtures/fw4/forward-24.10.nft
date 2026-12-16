@@ -1,0 +1,9 @@
+table inet fw4 { # handle 71
+	chain forward { # handle 3
+		type filter hook forward priority filter; policy drop;
+		meta l4proto { tcp, udp } flow add @ft # handle 120
+		ct state vmap { established : accept, related : accept } comment "!fw4: Handle forwarded flows" # handle 121
+		iifname "br-lan" jump forward_lan comment "!fw4: Handle lan IPv4/IPv6 forward traffic" # handle 122
+		jump handle_reject # handle 123
+	}
+}

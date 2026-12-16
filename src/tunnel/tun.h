@@ -24,12 +24,11 @@ struct flow_key {
     uint16_t sport, dport;
     uint8_t proto;
     uint8_t tcp_flags;
+    uint16_t mss;             /* из SYN, 0 — опции не было */
     uint32_t seq, ack;
-    /* Окно, объявленное отправителем пакета. Нужно потому, что повторной передачи у нас
-     * нет: обогнать клиента — значит потерять сегмент навсегда и подвесить соединение.
-     * Без этого поля обгонять его было нечем и незачем. */
+    /* Окно в пакете, до применения масштаба. */
     uint16_t window;
-    /* Множитель окна из опций SYN. Заполняется только для SYN — дальше опций не бывает,
+    /* Множитель окна из опций SYN. Заполняется только для SYN — дальше этой опции нет,
      * а множитель на соединение постоянен. Настоящее окно = window << wscale. */
     uint8_t wscale;
     /* В SYN была опция масштаба окна (пусть и с множителем 0). Отличать её от «опции нет» нужно
@@ -194,6 +193,23 @@ int tun_adopt_fd(struct tun_dev *d, int fd);
  * разбирается (-1). Продолжение фрагмента не разбирается ни у IPv4, ни у IPv6. */
 int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off);
 
+/* Только TCP готового TUN. Блоки относятся к одному ACK, хранить их
+ * в ключе каждого соединения (в том числе на роутере) незачем. */
+#define TCP_SACK_MAX 4
+struct tcp_block { uint32_t left, right; };
+struct tcp_sack {
+    unsigned permitted, count;
+    struct tcp_block block[TCP_SACK_MAX];
+};
+int ip_parse_sack(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off,
+                  struct tcp_sack *sack);
+size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
+                    const unsigned char *src, const unsigned char *dst,
+                    uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, unsigned char flags,
+                    const unsigned char *data, size_t data_n, uint16_t window,
+                    unsigned mss, int wscale, const struct tcp_sack *sack);
+
 /* Смещение заголовка фрагментации у пакета IPv6 (сразу за фиксированным заголовком): 40, если он есть
  * (следующий заголовок 44) и пакет достаточно длинный; иначе 0. */
 static inline size_t ip6_frag_off(const unsigned char *p, size_t n) {
@@ -224,6 +240,8 @@ unsigned long long tun_wq_dropped(void);
 /* Служебный пакет, собранный tcp_build: суммы в нём уже посчитаны. Без повторов —
  * потерянный SYN-ACK или ACK клиент пришлёт заново сам. */
 void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n);
+/* Пакет IP в готовый TUN хоста, с очередью на случай EAGAIN. */
+void tun_write_ip(const struct tun_dev *d, const unsigned char *pkt, size_t n);
 
 /* ---- СКЛЕЙКА СОСЕДНИХ СЕГМЕНТОВ В ОДНУ ЗАПИСЬ (GRO наоборот) ----------------
  *
@@ -275,6 +293,7 @@ struct tun_gro {
     int      frames;
     uint32_t next_seq;        /* какой номер обязан быть у следующего, хостовый порядок */
     unsigned char vh[16];     /* заголовок разгрузки: живёт до writev */
+    uint64_t dropped;         /* число исходных пакетов, не принятых TUN */
 };
 
 static inline void tun_gro_reset(struct tun_gro *g) { g->frames = 0; g->nio = 0; }

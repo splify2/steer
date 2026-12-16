@@ -29,6 +29,7 @@
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -41,9 +42,12 @@
 
 #include "reality.h"
 #include "wipe.h"
+#include "tlswait.h"
 #include "tls13.h"
 #include "roots.h"
+#include "certverify.h"
 #include "httpc.h"
+#include "exittrace.h"
 #include "sockmark.h"
 
 #ifndef STEER_VERSION
@@ -51,14 +55,6 @@
 #endif
 
 #define WHY(...) do { if (why && wn) snprintf(why, wn, __VA_ARGS__); } while (0)
-
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* ---- ссылка ------------------------------------------------------------------------------------ */
 
 struct url {
     int tls;
@@ -83,10 +79,12 @@ static int url_parse(const char *s, struct url *u) {
     if (ci_prefix(s, "https://")) { u->tls = 1; s += 8; }
     else if (ci_prefix(s, "http://")) { s += 7; }
     else return HTTPC_EURL;
+    for (size_t i = 0; s[i] && s[i] != '#'; i++)
+        if ((unsigned char)s[i] <= ' ' || s[i] == 127) return HTTPC_EURL;
     size_t al = strcspn(s, "/?#");
     const char *a = s, *rest = s + al;
     for (size_t i = 0; i < al; i++)
-        if (a[i] == '@' || (unsigned char)a[i] <= ' ') return HTTPC_EURL;
+        if (a[i] == '@') return HTTPC_EURL;
     const char *hs, *he;
     if (al && a[0] == '[') {
         const char *rb = memchr(a, ']', al);
@@ -138,6 +136,27 @@ static char *host_header(const struct url *u) {
     return h;
 }
 
+/* RFC 3986 §5.2.4. После разбора Location путь начинается с '/', фрагмента уже
+ * нет. Пустые сегменты, процентные коды и строку запроса оставляем как есть. */
+static void redirect_path(char *path) {
+    char *dst = path, *p = path;
+    while (*p == '/') {
+        char *end = p + 1 + strcspn(p + 1, "/?");
+        size_t n = (size_t)(end - p);
+        int parent = n == 3 && !memcmp(p, "/..", 3);
+        if (parent || (n == 2 && p[1] == '.')) {
+            if (parent)
+                while (dst > path && *--dst != '/') {}
+            if (*end != '/') *dst++ = '/';
+        } else {
+            memmove(dst, p, n);
+            dst += n;
+        }
+        p = end;
+    }
+    if (dst != p) memmove(dst, p, strlen(p) + 1);
+}
+
 /* Адрес переадресации Location относительно base. malloc, NULL — нет памяти. */
 static char *resolve_loc(const struct url *base, const char *loc, size_t ll) {
     char *l = strndup(loc, ll);
@@ -157,6 +176,7 @@ static char *resolve_loc(const struct url *base, const char *loc, size_t ll) {
             size_t pl = strcspn(base->target, "?");
             while (pl > 1 && base->target[pl - 1] != '/') pl--;
             if (l[0] == '?') pl = strcspn(base->target, "?");
+            if (l[0] == '#') pl = strlen(base->target);
             snprintf(out, cap, "%s://%s%.*s%s", scheme, hh, (int)pl, base->target, l);
         }
     }
@@ -178,12 +198,12 @@ static void jar_free(struct jar *j) {
 
 /* Set-Cookie: имя=значение; атрибуты. Max-Age<=0 удаляет. Domain и Path не читаются: cookie ходит
  * только на тот же хост. */
-static void jar_set(struct jar *j, const char *host, const char *sc, size_t len) {
+static int jar_set(struct jar *j, const char *host, const char *sc, size_t len) {
     char *c = strndup(sc, len);
-    if (!c) return;
+    if (!c) return HTTPC_ENOMEM;
     char *semi = strchr(c, ';');
     char *eq = strchr(c, '=');
-    if (!eq || (semi && eq > semi)) { free(c); return; }
+    if (!eq || (semi && eq > semi)) { free(c); return 0; }
     int del = 0;
     if (semi) {
         for (char *a = semi; a; a = strchr(a + 1, ';')) {
@@ -197,25 +217,32 @@ static void jar_set(struct jar *j, const char *host, const char *sc, size_t len)
     char *name = c, *val = eq + 1;
     for (size_t i = 0; i < j->n; i++)
         if (!strcmp(j->v[i].host, host) && !strcmp(j->v[i].name, name)) {
+            char *copy = del ? NULL : strdup(val);
+            if (!del && !copy) { free(c); return HTTPC_ENOMEM; }
             free(j->v[i].val);
             if (del) {
                 free(j->v[i].host); free(j->v[i].name);
                 j->v[i] = j->v[--j->n];
-            } else j->v[i].val = strdup(val);
+            } else j->v[i].val = copy;
             free(c);
-            return;
+            return 0;
         }
     if (!del) {
         struct cookie *nv = realloc(j->v, (j->n + 1) * sizeof *nv);
-        if (nv) {
-            j->v = nv;
-            j->v[j->n].host = strdup(host);
-            j->v[j->n].name = strdup(name);
-            j->v[j->n].val = strdup(val);
-            if (j->v[j->n].host && j->v[j->n].name && j->v[j->n].val) j->n++;
+        if (!nv) { free(c); return HTTPC_ENOMEM; }
+        j->v = nv;
+        struct cookie *entry = &j->v[j->n];
+        entry->host = strdup(host);
+        entry->name = strdup(name);
+        entry->val = strdup(val);
+        if (!entry->host || !entry->name || !entry->val) {
+            free(entry->host); free(entry->name); free(entry->val); free(c);
+            return HTTPC_ENOMEM;
         }
+        j->n++;
     }
     free(c);
+    return 0;
 }
 
 /* ---- строка запроса --------------------------------------------------------------------------- */
@@ -297,11 +324,13 @@ struct conn {
 };
 
 struct ctx {
+    int (*prepare)(int,void *);
+    void *prepare_arg;
     const struct http_req *q;
     struct http_resp *r;
     char *why;
     size_t wn;
-    long end_ms;                    /* общий срок (mono_ms), 0 — нет */
+    int64_t end_ms;                    /* общий срок (mono_ms), 0 — нет */
     int sink_fd;
     struct jar jar;
     const char *addr_host;          /* (копия) хост первой ссылки — только для него действует q->addr */
@@ -309,12 +338,12 @@ struct ctx {
     unsigned orig_port;             /* которому одному уходят q->origin_headers */
 };
 
-/* Сколько ждать: want мс, но не дольше общего срока. 0 — срок вышел. */
-static long budget(const struct ctx *c, long want) {
-    if (!c->end_ms) return want;
-    long left = c->end_ms - mono_ms();
+/* 0 — срок вышел. Причину выбираем до ожидания: поток может проснуться уже после обоих сроков. */
+static long budget(const struct ctx *c, long want, int *by_total) {
+    int64_t left = c->end_ms ? c->end_ms - steer_mono_ms() : want;
+    if (by_total) *by_total = c->end_ms && left <= want;
     if (left <= 0) return 0;
-    return left < want ? left : want;
+    return left < want ? (long)left : want;
 }
 
 static void set_timeo(int fd, long ms) {
@@ -353,13 +382,14 @@ static int connect_one(struct ctx *c, const struct sockaddr *sa, socklen_t sl, l
         close(fd);
         return -1;
     }
+    if (c->prepare && c->prepare(fd,c->prepare_arg)) { WHY("не удалось привязать сокет пробы"); close(fd); return -1; }
     if (connect(fd, sa, sl) != 0) {
         if (errno != EINPROGRESS) { WHY("соединение: %s", strerror(errno)); close(fd); return -1; }
         struct pollfd p = { fd, POLLOUT, 0 };
         int pr;
-        long t0 = mono_ms();
+        int64_t t0 = steer_mono_ms();
         do {
-            long left = wait - (mono_ms() - t0);
+            int64_t left = wait - (steer_mono_ms() - t0);
             pr = left > 0 ? poll(&p, 1, (int)left) : 0;
         } while (pr < 0 && errno == EINTR);
         int err = 0;
@@ -392,7 +422,7 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     for (int fam = 0; fam < 2 && fd < 0; fam++)
         for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next)
             if ((fam == 0) == (a->ai_family == AF_INET)) {
-                long b = budget(c, cms);
+                long b = budget(c, cms, NULL);
                 if (!b) { WHY("общий срок вышел до соединения"); freeaddrinfo(res); return HTTPC_ETIMEOUT; }
                 fd = connect_one(c, a->ai_addr, a->ai_addrlen, b);
                 if (fd == -2) { timed = 1; fd = -1; }
@@ -402,7 +432,7 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     k->fd = fd;
     if (!u->tls) return 0;
 
-    long b = budget(c, cms);
+    long b = budget(c, cms, NULL);
     if (!b) { WHY("общий срок вышел до рукопожатия"); conn_close(k); return HTTPC_ETIMEOUT; }
     set_timeo(fd, b);
     /* Только http/1.1 в ALPN (alpn_http11): с парой «h2, http/1.1», как у браузера, Cloudflare и Google
@@ -421,15 +451,23 @@ static int conn_open(struct ctx *c, const struct url *u, struct conn *k) {
     k->t = calloc(1, sizeof *k->t);
     if (!k->t) { steer_wipe(&rst, sizeof rst); WHY("нет памяти"); conn_close(k); return HTTPC_ENOMEM; }
     struct tls13_auth auth = { .host = u->host, .roots = c->q->roots ? c->q->roots : tls_cert_roots() };
+    /* Явное закрепление листа для локальных CA. Переадресации при нём запрещены. */
+    struct cert_policy policy = {0};
+    if (c->q->roots && !strncmp(c->q->roots, "sha256:", 7)) {
+        policy.pcs = c->q->roots + 7;
+        auth.policy = &policy;
+        auth.roots = NULL;
+    }
     int hrc = tls13_handshake_auth(k->t, fd, hello, hello_n, rst.priv, &auth);
     /* Эфемерный ключ нужен только до конца рукопожатия: дальше его держит лишь стек. */
     steer_wipe(&rst, sizeof rst);
     if (hrc != 0) {
+        int timeout = hrc == TLS13_ETIMEOUT || hrc == TLS13_EHS_TIMEOUT;
         const char *vr = hrc == TLS13_ECERT ? tls13_verify_reason() : NULL;
         if (vr && vr[0]) WHY("сертификат %s не принят: %s", u->host, vr);
-        else if (hrc == TLS13_ETIMEOUT) WHY("рукопожатие TLS с %s не уложилось в срок", u->host);
+        else if (timeout) WHY("рукопожатие TLS с %s не уложилось в срок", u->host);
         else WHY("рукопожатие TLS с %s не удалось (код %d)", u->host, hrc);
-        int rc = hrc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_ETLS;
+        int rc = timeout ? HTTPC_ETIMEOUT : HTTPC_ETLS;
         conn_close(k);
         return rc;
     }
@@ -452,20 +490,10 @@ static int conn_recv(struct conn *k, long wait, const unsigned char **p, size_t 
          * 1,4 млн вызовов за 3 с), а срок молчания idle_ms не наступал никогда. Теперь ждём сами: poll до
          * конца срока, и «0 байт» после служебной записи (билет сессии) — повод читать дальше, а не порция.
          * Срок общий на вызов: сервер, капающий служебными записями или кусками записи, его не продлевает. */
-        long end = mono_ms() + wait;
-        for (;;) {
-            int rc = tls13_read_ref(k->t, p, n);
-            if (rc == TLS13_ECLOSED) return 1;
-            if (rc) return rc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_EIO;
-            if (*n) return 0;
-            if (tls13_has_record(k->t)) continue;          /* целая запись уже у нас — сокет не спрашиваем */
-            long left = end - mono_ms();
-            if (left <= 0) return HTTPC_ETIMEOUT;
-            struct pollfd pf = { k->fd, POLLIN, 0 };
-            int pr = poll(&pf, 1, (int)left);
-            if (pr < 0 && errno != EINTR) return HTTPC_EIO;
-            if (pr == 0) return HTTPC_ETIMEOUT;
-        }
+        int rc = tls_wait_data(k->t, k->fd, steer_mono_after(steer_mono_ms(), wait), p, n);
+        if (rc == TLS13_ECLOSED) return 1;
+        if (rc) return rc == TLS13_ETIMEOUT ? HTTPC_ETIMEOUT : HTTPC_EIO;
+        return 0;
     }
     ssize_t r = recv(k->fd, k->buf, sizeof k->buf, 0);
     if (r == 0) return 1;
@@ -544,14 +572,11 @@ static int body_push(struct ctx *c, struct body *b, const unsigned char *p, size
             if (v >= 0) {
                 if (b->size >> 60) { if (c->why && c->wn) snprintf(c->why, c->wn, "размер куска не влезает в 64 бита"); return HTTPC_EPROTO; }
                 b->size = b->size << 4 | (unsigned)v;
-                b->digits++;
+                b->digits = 1;
                 i++;
-            } else if (ch == ';' || ch == ' ' || ch == '\t' || ch == '\r') {
+            } else if (ch == ';' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
                 if (!b->digits) return HTTPC_EPROTO;
                 b->ck = CK_EXT;
-            } else if (ch == '\n') {
-                if (!b->digits) return HTTPC_EPROTO;
-                b->ck = CK_LF;
             } else return HTTPC_EPROTO;
             break;
         }
@@ -644,13 +669,19 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
     for (;;) {
         /* 1xx — промежуточный ответ: отбрасываем и ждём настоящий. */
         size_t e = hdr_end(y->raw, y->raw_n, scan);
+        if ((e ? e : y->raw_n) > HTTPC_HDR_MAX) {
+            WHY("заголовки ответа длиннее %u байт", HTTPC_HDR_MAX);
+            return HTTPC_EHDR;
+        }
         if (e) {
-            int st = 0;
-            if (e < 12 || strncmp(y->raw, "HTTP/1.", 7) != 0 || y->raw[8] != ' ' ||
-                sscanf(y->raw + 9, "%3d", &st) != 1 || st < 100 || st > 599) {
+            const char *line = y->raw;
+            if (e < 14 || memcmp(line, "HTTP/1.", 7) || line[7] < '0' || line[7] > '9' || line[8] != ' ' ||
+                line[9] < '1' || line[9] > '5' || line[10] < '0' || line[10] > '9' ||
+                line[11] < '0' || line[11] > '9' || !memchr(" \r\n", line[12], 3) || memchr(line, 0, e)) {
                 WHY("ответ не похож на HTTP");
                 return HTTPC_EPROTO;
             }
+            int st = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
             if (st >= 100 && st < 200 && st != 101) {
                 memmove(y->raw, y->raw + e, y->raw_n - e);
                 y->raw_n -= e;
@@ -669,14 +700,17 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
             return 0;
         }
         scan = y->raw_n > 3 ? y->raw_n - 3 : 0;
-        if (y->raw_n > HTTPC_HDR_MAX) { WHY("заголовки ответа длиннее %u байт", HTTPC_HDR_MAX); return HTTPC_EHDR; }
-        long b = budget(c, ims);
-        if (!b) { WHY("общий срок вышел: ответа нет"); return HTTPC_ETIMEOUT; }
+        int by_total;
+        long b = budget(c, ims, &by_total);
         const unsigned char *p;
         size_t n;
-        int rc = conn_recv(k, b, &p, &n);
+        int rc = b ? conn_recv(k, b, &p, &n) : HTTPC_ETIMEOUT;
         if (rc == 1) { WHY(y->raw_n ? "соединение закрыто посреди заголовков ответа" : "соединение закрыто до ответа"); return y->raw_n ? HTTPC_ETRUNC : HTTPC_EIO; }
-        if (rc == HTTPC_ETIMEOUT) { WHY("срок вышел: сервер молчит (%d мс)", ims); return rc; }
+        if (rc == HTTPC_ETIMEOUT) {
+            if (by_total) WHY("общий срок вышел: ответа нет");
+            else WHY("срок вышел: сервер молчит (%d мс)", ims);
+            return rc;
+        }
         if (rc) { WHY("обрыв чтения ответа"); return rc; }
         if (y->raw_n + n + 1 > cap) {
             size_t nc = (y->raw_n + n + 1) * 2;
@@ -691,6 +725,43 @@ static int read_head(struct ctx *c, struct conn *k, struct reply *y) {
 }
 
 /* ---- запрос --------------------------------------------------------------------------------------- */
+
+/* Сервер может принять соединение и вовсе не читать POST. Пересчитываем
+ * остаток общего срока и при частичной записи, и между записями TLS. */
+static int request_write(struct ctx *c, struct conn *k, const unsigned char *p, size_t n) {
+    int idle = c->q->idle_ms > 0 ? c->q->idle_ms : 30000;
+    int64_t until = steer_mono_after(steer_mono_ms(), idle);
+    if (c->end_ms && c->end_ms < until) until = c->end_ms;
+    while (n) {
+        int64_t left = until - steer_mono_ms();
+        if (left <= 0) return HTTPC_ETIMEOUT;
+        size_t used;
+        if (k->t) {
+            used = n > TLS13_MAX_PLAIN ? TLS13_MAX_PLAIN : n;
+            set_timeo(k->fd, (long)left);
+            errno = 0;
+            if (tls13_write(k->t, p, used))
+                return errno == EAGAIN || errno == EWOULDBLOCK ? HTTPC_ETIMEOUT : HTTPC_EIO;
+        } else {
+            ssize_t w = send(k->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd fd = { k->fd, POLLOUT, 0 };
+                int rc = poll(&fd, 1, (int)left);
+                if (!rc) return HTTPC_ETIMEOUT;
+                if (rc < 0 && errno != EINTR) return HTTPC_EIO;
+                continue;
+            }
+            if (w <= 0) return HTTPC_EIO;
+            used = (size_t)w;
+        }
+        n -= used;
+        p += used;
+        until = steer_mono_after(steer_mono_ms(), idle);
+        if (c->end_ms && c->end_ms < until) until = c->end_ms;
+    }
+    return 0;
+}
 
 static int send_request(struct ctx *c, struct conn *k, const struct url *u, const char *method, const void *body, size_t body_n) {
     char *hh = host_header(u);
@@ -742,23 +813,26 @@ static int send_request(struct ctx *c, struct conn *k, const struct url *u, cons
     }
     sb_str(&b, "\r\n");
     if (b.oom) { free(b.p); return HTTPC_ENOMEM; }
-    int rc = 0;
-    if (k->t) {
-        if (tls13_write(k->t, (const unsigned char *)b.p, b.n) != 0) rc = HTTPC_EIO;
-        else if (body && body_n && tls13_write(k->t, body, body_n) != 0) rc = HTTPC_EIO;
-    } else if (write_all(k->fd, (const unsigned char *)b.p, b.n) != 0) rc = HTTPC_EIO;
-    else if (body && body_n && write_all(k->fd, body, body_n) != 0) rc = HTTPC_EIO;
+    int rc = request_write(c, k, (const unsigned char *)b.p, b.n);
+    if (!rc && body && body_n) rc = request_write(c, k, body, body_n);
     free(b.p);
-    if (rc && c->why && c->wn) snprintf(c->why, c->wn, "запрос не отправился");
+    if (rc && c->why && c->wn) snprintf(c->why, c->wn, "%s",
+        rc == HTTPC_ETIMEOUT ? "срок вышел при отправке запроса" : "запрос не отправился");
     return rc;
 }
 
 static int is_redirect(int st) { return st == 301 || st == 302 || st == 303 || st == 307 || st == 308; }
 
-int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn) {
+int http_get_prepared(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent,
+                      int (*prepare)(int,void *), void *arg) {
+    if (sent) *sent = 0;
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     const char *method = q->method && *q->method ? q->method : "GET";
+    if (q->roots && !strncmp(q->roots, "sha256:", 7) &&
+        (!q->url || strncasecmp(q->url, "https://", 8) || q->max_redirects >= 0 ||
+         strlen(q->roots+7) != 64 || strspn(q->roots+7, "0123456789abcdef") != 64))
+        return HTTPC_ETLS;
     int head = !strcasecmp(method, "HEAD");
     static const char *const known[] = { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" };
     int ok_method = 0;
@@ -766,17 +840,18 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
     if (!ok_method) { WHY("метод %s не поддержан", method); return HTTPC_EURL; }
     const void *body = q->body;
     size_t body_n = q->body ? q->body_n : 0;
-    struct ctx c = { .q = q, .r = r, .why = why, .wn = wn, .sink_fd = -1 };
+    struct ctx c = { .prepare = prepare, .prepare_arg = arg, .q = q, .r = r, .why = why, .wn = wn, .sink_fd = -1 };
     /* Общий срок есть всегда, если его не сняли явно (total_ms < 0): без него сервер, отдающий тело по байту
      * чаще idle_ms, держал вызов бесконечно (аудит 2.1.0, F2). См. HTTPC_TOTAL_DEFAULT_MS. */
     long total = q->total_ms > 0 ? q->total_ms : q->total_ms < 0 ? 0 : HTTPC_TOTAL_DEFAULT_MS;
-    if (total) c.end_ms = mono_ms() + total;
+    if (total) c.end_ms = steer_mono_after(steer_mono_ms(), total);
     int max_redir = q->max_redirects == 0 ? 10 : q->max_redirects;
     struct url u;
     int rc = url_parse(q->url ? q->url : "", &u);
     if (rc) { WHY(rc == HTTPC_ENOMEM ? "нет памяти" : "ссылка не http:// и не https:// или разобрана не до конца: %.200s", q->url ? q->url : ""); return rc; }
     int ims = q->idle_ms > 0 ? q->idle_ms : 30000;
-    c.addr_host = strdup(u.host);                     /* u.host меняется на переадресациях */
+    c.addr_host = strdup(u.host);  /* u.host меняется на переадресациях */
+    if (!c.addr_host) { url_free(&u); WHY("нет памяти"); return HTTPC_ENOMEM; }
     c.orig_tls = u.tls;
     c.orig_port = u.port;
 
@@ -786,6 +861,7 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
         struct body b = {0};
         rc = conn_open(&c, &u, &k);
         if (rc) goto out;
+        if (sent) *sent = 1; /* conservative from first possible write */
         rc = send_request(&c, &k, &u, method, body, body_n);
         if (!rc) rc = read_head(&c, &k, &y);
         if (rc) { conn_close(&k); reply_free(&y); goto out; }
@@ -795,7 +871,10 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
             const char *next = NULL;
             size_t vn;
             const char *v;
-            while ((v = field_find(y.text, y.text_n, "Set-Cookie", &vn, &next)) != NULL) jar_set(&c.jar, u.host, v, vn);
+            while ((v = field_find(y.text, y.text_n, "Set-Cookie", &vn, &next)) != NULL) {
+                rc = jar_set(&c.jar, u.host, v, vn);
+                if (rc) { WHY("нет памяти"); conn_close(&k); reply_free(&y); goto out; }
+            }
         }
 
         if (is_redirect(y.status) && max_redir >= 0) {
@@ -818,6 +897,7 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
                     conn_close(&k); reply_free(&y);
                     goto out;
                 }
+                redirect_path(nx.target);
                 if (u.tls && !nx.tls) {
                     WHY("переадресация с https на http отвергнута: %.200s", nu);
                     free(nu); url_free(&nx);
@@ -854,7 +934,14 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
             char *hh = host_header(&u);
             size_t ul = strlen(u.target) + (hh ? strlen(hh) : 0) + 16;
             r->url = malloc(ul);
-            if (r->url && hh) snprintf(r->url, ul, "%s://%s%s", u.tls ? "https" : "http", hh, u.target);
+            if (!r->url || !hh || (v && vn && !r->etag)) {
+                free(hh);
+                free(r->url);
+                r->url = NULL;
+                WHY("нет памяти");
+                rc = HTTPC_ENOMEM; conn_close(&k); reply_free(&y); goto out;
+            }
+            snprintf(r->url, ul, "%s://%s%s", u.tls ? "https" : "http", hh, u.target);
             free(hh);
         }
         int want_body = !head && (y.status / 100 == 2 || (q->any_status && y.status >= 200)) && y.status != 204 &&
@@ -864,13 +951,22 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
         /* Как кончается тело. */
         size_t ten = 0, cln = 0;
         const char *te = field_find(r->headers, r->headers_n, "Transfer-Encoding", &ten, NULL);
-        const char *cl = field_find(r->headers, r->headers_n, "Content-Length", &cln, NULL);
+        const char *next = NULL;
+        const char *cl = field_find(r->headers, r->headers_n, "Content-Length", &cln, &next);
         if (te && has_token(te, ten, "chunked")) b.mode = B_CHUNKED;
         else if (cl) {
+            size_t other_n;
+            const char *other;
+            while ((other = field_find(r->headers, r->headers_n, "Content-Length", &other_n, &next))) {
+                if (cln != other_n || memcmp(cl, other, cln)) {
+                    WHY("разные значения Content-Length");
+                    rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out;
+                }
+            }
             unsigned long long len = 0;
             if (!cln) { WHY("пустой Content-Length"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
             for (size_t i = 0; i < cln; i++) {
-                if (cl[i] < '0' || cl[i] > '9' || (len >> 60)) { WHY("Content-Length не число"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
+                if (cl[i] < '0' || cl[i] > '9' || len > (ULLONG_MAX - (unsigned)(cl[i] - '0')) / 10) { WHY("Content-Length не число"); rc = HTTPC_EPROTO; conn_close(&k); reply_free(&y); goto out; }
                 len = len * 10 + (unsigned)(cl[i] - '0');
             }
             /* Объявленная длина сверх предела — отказ до первого байта тела и до файла. */
@@ -896,11 +992,11 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
         rc = body_push(&c, &b, (const unsigned char *)y.raw + y.hdr_len, y.raw_n - y.hdr_len);
         reply_free(&y);
         while (!rc && !b.done) {
-            long w = budget(&c, ims);
-            if (!w) { WHY("общий срок вышел при скачивании"); rc = HTTPC_ETIMEOUT; break; }
+            int by_total;
+            long w = budget(&c, ims, &by_total);
             const unsigned char *p;
             size_t n;
-            int rr = conn_recv(&k, w, &p, &n);
+            int rr = w ? conn_recv(&k, w, &p, &n) : HTTPC_ETIMEOUT;
             if (rr == 1) {
                 if (b.mode == B_CLOSE) { b.done = 1; break; }
                 WHY(b.mode == B_LEN ? "тело оборвано: пришло %llu байт, не хватает %llu" : "тело оборвано: нет завершающего куска (пришло %llu байт, %llu не учтено)",
@@ -908,7 +1004,12 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
                 rc = HTTPC_ETRUNC;
                 break;
             }
-            if (rr == HTTPC_ETIMEOUT) { WHY("срок вышел: сервер молчит (%d мс), получено %llu байт", ims, r->body_n); rc = rr; break; }
+            if (rr == HTTPC_ETIMEOUT) {
+                if (by_total) WHY("общий срок вышел при скачивании");
+                else WHY("срок вышел: сервер молчит (%d мс), получено %llu байт", ims, r->body_n);
+                rc = rr;
+                break;
+            }
             if (rr) { WHY("обрыв чтения тела, получено %llu байт", r->body_n); rc = HTTPC_EIO; break; }
             rc = body_push(&c, &b, p, n);
         }
@@ -924,5 +1025,35 @@ out:
     jar_free(&c.jar);
     url_free(&u);
     free((char *)c.addr_host);
+    return rc;
+}
+
+int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent) {
+    return http_get_prepared(q,r,why,wn,sent,NULL,NULL);
+}
+
+int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn) {
+    return http_get_tracked(q,r,why,wn,NULL);
+}
+
+struct trace_body { char data[4096]; size_t n; };
+static int trace_collect(void *arg, const void *buf, size_t n) {
+    struct trace_body *b = arg;
+    if (n >= sizeof(b->data) - b->n || memchr(buf,0,n)) return -1;
+    memcpy(b->data+b->n,buf,n); b->n += n; b->data[b->n] = 0;
+    return 0;
+}
+int http_exit_trace(const char *dev, uint32_t mark, int v6, struct exit_sample *s, char *why,
+                    size_t wn, int (*prepare)(int, void *), void *arg) {
+    struct trace_body b = {0};
+    struct http_req q = {.url="https://one.one.one.one/cdn-cgi/trace",
+        .addr=v6 ? "2606:4700:4700::1111" : "1.1.1.1", .mark=mark, .dev=dev,
+        .body_cb=trace_collect, .cb_arg=&b, .max_body=sizeof(b.data)-1, .max_redirects=-1, .total_ms=8000};
+    struct http_resp r;
+    int rc = http_get_prepared(&q,&r,why,wn,NULL,prepare,arg);
+    if (!rc && (r.status != 200 || exit_parse(b.data,s))) {
+        snprintf(why,wn,"ответ %d без IP/страны",r.status); rc = -1;
+    }
+    http_resp_free(&r);
     return rc;
 }

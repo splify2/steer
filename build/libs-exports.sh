@@ -12,7 +12,7 @@
 # приходится помнить. С -fvisibility=hidden и списком наружу торчит ровно то, что кто-то снаружи
 # (steerd, модуль) действительно зовёт. Список — не ручной: он вычисляется как пересечение
 # неопределённых символов потребителей (steerd и всех модулей) с определёнными в libsteer, так что
-# новые нужды не забываются; net1 также сохраняет опубликованный ledger после миграции потребителей.
+# ни забыть нужный, ни оставить лишний нельзя — `check` падает, если файл разошёлся с кодом.
 # Забытый символ ловит и сама сборка (-Wl,-z,defs у библиотеки; у потребителя — неопределённая
 # ссылка), но `check` показывает разницу словами, а не строкой линковщика.
 #
@@ -93,19 +93,10 @@ comm -12 "$W/defs" "$W/undef" > "$W/need"
 # (wc_ChaCha20Poly1305_*_ex): символы «не зависят от архитектуры» только если взять оба набора.
 # shellcheck disable=SC2086
 $CC $F -DSTEER_CP_OWN -c $CRYPTO -o "$W/scrypto-own.o"
-# The client archive has no TLS server method. Keep the optional server
-# requirements in a separate map instead of advertising them on routers.
-$CC $F $NGCFLAGS -DQC_WITH_SERVER -DSTEER_WOLFSSL_SERVER -DWOLFSSL_VALIDATE_ECC_IMPORT \
-    -DSTEER_WOLFSSL_POSIX_TIME_SAFE=1 -c "$(profile_var QUIC_SSL_SRC)" -o "$W/qcssl-server.o"
 {
     nm -u "$W/lib/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/lib/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
     nm -u "$W/libngtcp2.a"
-    # Published compatibility symbol: current callers use the backend-owned
-    # init seam, but migrating a caller must not silently remove the old export.
-    printf '%s\n' '                 U wolfSSL_Init'
 } | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
-{ cat "$W/wneed"; nm -u "$W/qcssl-server.o" | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}'; } \
-    | sort -u > "$W/wneed-server"
 
 # ---- net1: libs2p-net.so.1 -------------------------------------------------------------------
 # Экспорт net1 — то, что плагины протоколов на ней (PLUGINS_NET1) берут из её исходников; имена — с
@@ -125,28 +116,16 @@ for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done
 comp "$W/plug" $(cat "$W/plug.lst")
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
-comm -12 "$W/n1defs" "$W/n1undef" | grep -v '^s2p_' > "$W/n1need" || true
-# Published ABI does not shrink when current consumers migrate to a replacement.
-# The ledger is checked against actual definitions, not a manually patched map.
-[ -f build/net1/exports.lst ] || { echo "libs-exports: missing net1 published ledger" >&2; exit 2; }
-sed '/^#/d; /^$/d' build/net1/exports.lst | sort -u > "$W/n1published"
-if grep -vE '^s2p_[A-Za-z0-9_]+$' "$W/n1published"; then
-    echo "libs-exports: invalid net1 published symbol" >&2; exit 2
-fi
-sed '/^s2p_net_abi$/d; s/^s2p_//' "$W/n1published" > "$W/n1published-source"
-comm -23 "$W/n1published-source" "$W/n1defs" > "$W/n1missing"
+# Сохраняем ранее опубликованные имена даже после миграции текущих потребителей.
+sed '/^s2p_net_abi$/d; s/^s2p_//' build/net1/exports.lst > "$W/n1published"
+comm -23 "$W/n1published" "$W/n1defs" > "$W/n1missing"
 if [ -s "$W/n1missing" ]; then
-    echo "libs-exports: published net1 definitions disappeared (major ABI break):" >&2
-    cat "$W/n1missing" >&2; exit 1
+    echo "libs-exports: потеряны опубликованные символы net1:" >&2
+    cat "$W/n1missing" >&2
+    exit 1
 fi
-cat "$W/n1need" "$W/n1published-source" | sort -u > "$W/n1union"
-mv "$W/n1union" "$W/n1need"
-{
-    echo '# Published net1 symbols. Additive within SONAME major; retain after caller migration.'
-    echo s2p_net_abi
-    sed 's/^/s2p_/' "$W/n1need"
-} | { IFS= read -r header; echo "$header"; sort -u; } > "$W/exports.lst"
-
+{ comm -12 "$W/n1defs" "$W/n1undef"; cat "$W/n1published"; } |
+    grep -v '^s2p_' | sort -u > "$W/n1need"
 
 # ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
 # Что берут из ngtcp2 обёртки QUIC libsteer и net1 (исходник один, но net1 собирает свой набор NET1_QUIC_SRC).
@@ -193,7 +172,7 @@ emit_wolfssl() {
     echo "{"
     echo "  global:"
     echo "    steer_wolfssl_abi;"
-    sed 's/$/;/; s/^/    /' "$1"
+    sed 's/$/;/; s/^/    /' "$W/wneed"
     echo "  local:"
     echo "    *;"
     echo "};"
@@ -211,15 +190,14 @@ emit_ngtcp2() {
 }
 emit_libsteer > "$W/libsteer.map"
 emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
-emit_wolfssl "$W/wneed" > "$W/libsteer-wolfssl.map"
-emit_wolfssl "$W/wneed-server" > "$W/libsteer-wolfssl-server.map"
+emit_wolfssl > "$W/libsteer-wolfssl.map"
 emit_net1 > "$W/libs2p-net.map"
+sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
 
 case "$MODE" in
 gen)
     cp "$W/libsteer.map" build/libsteer.map
     cp "$W/libsteer-wolfssl.map" build/wolfssl/libsteer-wolfssl.map
-    cp "$W/libsteer-wolfssl-server.map" build/wolfssl/libsteer-wolfssl-server.map
     cp "$W/libsteer-ngtcp2.map" build/ngtcp2/libsteer-ngtcp2.map
     mkdir -p build/net1
     cp "$W/libs2p-net.map" build/net1/libs2p-net.map
@@ -229,8 +207,8 @@ gen)
 check)
     bad=0
     for pair in libsteer.map:build/libsteer.map libsteer-wolfssl.map:build/wolfssl/libsteer-wolfssl.map \
-                libsteer-wolfssl-server.map:build/wolfssl/libsteer-wolfssl-server.map \
-                libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map exports.lst:build/net1/exports.lst; do
+                libsteer-ngtcp2.map:build/ngtcp2/libsteer-ngtcp2.map libs2p-net.map:build/net1/libs2p-net.map \
+                exports.lst:build/net1/exports.lst; do
         gen="$W/${pair%%:*}"; have="${pair#*:}"
         if ! diff -u "$have" "$gen" > "$W/diff" 2>&1; then
             echo "libs-exports: $have разошёлся с кодом (sh build/libs-exports.sh gen):"

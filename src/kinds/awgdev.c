@@ -1,4 +1,4 @@
-/* Устройство AmneziaWG/WireGuard по файлу awg-quick (awgdev.h): разбор файла, сообщения ядру
+/* Устройство AmneziaWG/WireGuard по файлу awg-quick (awgdev.h): сообщения ядру
  * (genetlink amneziawg/wireguard, rtnetlink), подъём, адреса, разрешение Endpoint, состояние
  * устройства из ядра и устройства подбора в своём пространстве сети.
  *
@@ -11,8 +11,6 @@
 #include <sched.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
-#include <poll.h>
-#include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <stdint.h>
@@ -34,7 +32,7 @@
 
 #include "awg.h"
 #include "awgdev.h"
-#include "nltransport.h"
+#include "device_name.h"
 #include "kind.h"
 #include "platform.h"
 #include "nlbuf.h"
@@ -74,449 +72,13 @@ enum { AA_UNSPEC, AA_FAMILY, AA_IPADDR, AA_CIDR_MASK };
 
 /* Атрибуты AmneziaWG в порядке перечислений awg.h — чтобы сборка шла циклом. */
 static const uint16_t U16_ATTR[AWG_U16_N] = { AD_JC, AD_JMIN, AD_JMAX, AD_S1, AD_S2, AD_S3, AD_S4 };
-static const char *const U16_NAME[AWG_U16_N] = { "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4" };
 static const uint16_t R16_ATTR[AWG_R16_N] = {
     AD_CONTENT_PADDING_ADDITION, AD_REKEY_AFTER_TIME, AD_REKEY_TIMEOUT, AD_REJECT_AFTER_TIME,
     AD_KEEPALIVE_TIMEOUT, AD_MAX_HANDSHAKE_ATTEMPTS,
 };
-static const char *const R16_NAME[AWG_R16_N] = {
-    "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
-    "KeepaliveTimeout", "MaxHandshakeAttempts",
-};
 static const uint16_t U8_ATTR[AWG_U8_N] = { AD_RANDOM_TRAILERS, AD_DISABLE_COOKIES };
-static const char *const U8_NAME[AWG_U8_N] = { "RandomTrailers", "DisableCookies" };
 
-/* Затирание, которое компилятор не выбросит: memset по памяти, которую дальше не читают,
- * оптимизатор вправе убрать, а здесь это ключи. */
-static void wipe(void *p, size_t n) {
-    volatile uint8_t *v = p;
-    while (n--) *v++ = 0;
-}
-
-void awg_secrets_wipe(struct awg_secrets *s) {
-    if (s) wipe(s, sizeof(*s));
-}
-
-void awg_conf_free(struct awg_conf *c) {
-    if (!c) return;
-    for (int i = 0; i < 5; i++) { free(c->istr[i]); c->istr[i] = NULL; }
-}
-
-/* ---- разбор файла ------------------------------------------------------------------- */
-
-/* base64 ключа: ровно 44 знака, последний '=', 32 байта. Своя функция, а не общая из
- * расширенной сборки (xsconf.c): awg живёт в БАЗОВОМ движке, где ext нет. Строгость как у
- * wg: лишние биты в последнем знаке — отказ, иначе два разных текста давали бы один ключ,
- * и сверка «тот ли ключ» глазами обманывала бы. */
-static int b64v(int ch) {
-    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-    if (ch == '+') return 62;
-    if (ch == '/') return 63;
-    return -1;
-}
-
-int awg_key_from_b64(uint8_t out[AWG_KEY_LEN], const char *s) {
-    if (strlen(s) != 44 || s[43] != '=') return -1;
-    uint32_t acc = 0;
-    size_t o = 0;
-    for (int i = 0; i < 43; i++) {
-        int v = b64v((unsigned char)s[i]);
-        if (v < 0) return -1;
-        acc = (acc << 6) | (uint32_t)v;
-        if (i % 4 == 3) {
-            out[o++] = (uint8_t)(acc >> 16);
-            out[o++] = (uint8_t)(acc >> 8);
-            out[o++] = (uint8_t)acc;
-            acc = 0;
-        }
-    }
-    /* Хвост: 3 знака = 18 бит, из них 16 — два последних байта, 2 младших обязаны быть 0. */
-    if (acc & 3u) return -1;
-    out[o++] = (uint8_t)(acc >> 10);
-    out[o++] = (uint8_t)(acc >> 2);
-    return o == AWG_KEY_LEN ? 0 : -1;
-}
-
-char *awg_dev_trim(char *s) {
-    while (*s == ' ' || *s == '\t' || *s == '\r') s++;
-    size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
-        s[--n] = '\0';
-    return s;
-}
-
-/* Десятичное число в [lo, hi], вся строка. */
-static int parse_num(const char *s, unsigned long lo, unsigned long hi, unsigned long *out) {
-    if (!*s) return -1;
-    for (const char *p = s; *p; p++) if (*p < '0' || *p > '9') return -1;
-    if (strlen(s) > 10) return -1;
-    unsigned long v = strtoul(s, NULL, 10);
-    if (v < lo || v > hi) return -1;
-    *out = v;
-    return 0;
-}
-
-/* «N» или «N-M» с N ≤ M ≤ max. Так модуль записывает H1..H4 и параметры AmneziaWG 3. */
-static int parse_range(const char *s, unsigned long max, unsigned long *lo, unsigned long *hi) {
-    char buf[32];
-    if (strlen(s) >= sizeof buf) return -1;
-    snprintf(buf, sizeof buf, "%s", s);
-    char *dash = strchr(buf, '-');
-    if (dash) *dash = '\0';
-    if (parse_num(awg_dev_trim(buf), 0, max, lo) != 0) return -1;
-    if (!dash) { *hi = *lo; return 0; }
-    if (parse_num(awg_dev_trim(dash + 1), 0, max, hi) != 0 || *hi < *lo) return -1;
-    return 0;
-}
-
-static int parse_bool(const char *s, int *out) {
-    if (!strcasecmp(s, "true") || !strcasecmp(s, "on") || !strcasecmp(s, "yes") || !strcmp(s, "1"))
-        { *out = 1; return 0; }
-    if (!strcasecmp(s, "false") || !strcasecmp(s, "off") || !strcasecmp(s, "no") || !strcmp(s, "0"))
-        { *out = 0; return 0; }
-    return -1;
-}
-
-/* «адрес[/префикс]». Без префикса — один хозяин (/32 или /128), как у wg-quick. */
-int awg_prefix_parse(const char *s, struct awg_prefix *p) {
-    char buf[64];
-    if (strlen(s) >= sizeof buf) return -1;
-    snprintf(buf, sizeof buf, "%s", s);
-    char *sl = strchr(buf, '/');
-    if (sl) *sl = '\0';
-    memset(p, 0, sizeof(*p));
-    if (inet_pton(AF_INET, buf, p->addr) == 1) { p->family = AF_INET; p->cidr = 32; }
-    else if (inet_pton(AF_INET6, buf, p->addr) == 1) { p->family = AF_INET6; p->cidr = 128; }
-    else return -1;
-    if (sl) {
-        unsigned long v;
-        if (parse_num(sl + 1, 0, p->cidr, &v) != 0) return -1;
-        p->cidr = (uint8_t)v;
-    }
-    return 0;
-}
-
-/* Endpoint: «хост:порт», «[v6]:порт». Литерал IPv6 без скобок — отказ: где кончается адрес и
- * начинается порт, в «fd00::1:51820» не решить, и любое угадывание однажды угадает не так. */
-static int parse_endpoint(const char *s, struct awg_peer *pe) {
-    char host[256];
-    const char *port;
-    if (*s == '[') {
-        const char *rb = strchr(s, ']');
-        if (!rb || rb[1] != ':' || (size_t)(rb - s - 1) >= sizeof host) return -1;
-        memcpy(host, s + 1, (size_t)(rb - s - 1));
-        host[rb - s - 1] = '\0';
-        struct in6_addr a6;
-        if (inet_pton(AF_INET6, host, &a6) != 1) return -1;
-        port = rb + 2;
-    } else {
-        const char *c = strrchr(s, ':');
-        if (!c || c == s || (size_t)(c - s) >= sizeof host) return -1;
-        memcpy(host, s, (size_t)(c - s));
-        host[c - s] = '\0';
-        if (strchr(host, ':')) return -1;
-        port = c + 1;
-    }
-    unsigned long v;
-    if (parse_num(port, 1, 65535, &v) != 0) return -1;
-    snprintf(pe->ep_host, sizeof pe->ep_host, "%s", host);
-    pe->ep_port = (uint16_t)v;
-    pe->has_ep = 1;
-    return 0;
-}
-
-#define PERR(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
-
-int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_secrets *s,
-                   char *err, size_t errn) {
-    memset(c, 0, sizeof(*c));
-    memset(s, 0, sizeof(*s));
-    if (errn) err[0] = '\0';
-    enum { SEC_NONE, SEC_IF, SEC_PEER } sec = SEC_NONE;
-    int line_no = 0, seen_if = 0;
-    struct awg_peer *pe = NULL;
-    size_t pos = 0;
-    /* Строка разбора — своя копия: файл читается целиком в буфер вызывающего, и резать его
-     * нулями на месте значило бы портить чужой буфер. Размер строки ограничен — I1..I5 самые
-     * длинные, и предел у них свой. */
-    char *line = malloc(AWG_MAX_ISTR + 256);
-    if (!line) { snprintf(err, errn, "нет памяти"); return -1; }
-
-    while (pos < n) {
-        size_t e = pos;
-        while (e < n && text[e] != '\n') e++;
-        line_no++;
-        size_t len = e - pos;
-        if (len >= AWG_MAX_ISTR + 256) PERR("строка %d длиннее допустимого", line_no);
-        memcpy(line, text + pos, len);
-        line[len] = '\0';
-        pos = e + 1;
-        /* Комментарий — от '#' до конца строки, как у wg. Внутри I1..I5 решётки не бывает
-         * (там теги <b 0x…>, <r N>, <t>, <c>). */
-        char *hash = strchr(line, '#');
-        if (hash) *hash = '\0';
-        char *l = awg_dev_trim(line);
-        if (!*l) continue;
-        if (*l == '[') {
-            if (!strcasecmp(l, "[Interface]")) {
-                if (seen_if) PERR("строка %d: второй раздел [Interface]", line_no);
-                sec = SEC_IF; seen_if = 1;
-            } else if (!strcasecmp(l, "[Peer]")) {
-                if (c->peer_n >= AWG_MAX_PEERS) PERR("строка %d: пиров больше %d", line_no, AWG_MAX_PEERS);
-                pe = &c->peer[c->peer_n++];
-                pe->aip_first = c->aips_n;
-                sec = SEC_PEER;
-            } else PERR("строка %d: неизвестный раздел", line_no);
-            continue;
-        }
-        char *eq = strchr(l, '=');
-        if (!eq) PERR("строка %d: нет знака «=»", line_no);
-        *eq = '\0';
-        char *key = awg_dev_trim(l), *val = awg_dev_trim(eq + 1);
-        if (!*key) PERR("строка %d: пустое имя параметра", line_no);
-        /* Имя ключа попадает в сообщение об ошибке — и только оно. Длинное имя режем, чтобы
-         * мусорная строка не превращала сообщение в простыню. */
-        char kn[40];
-        snprintf(kn, sizeof kn, "%.32s", key);
-        if (sec == SEC_NONE) PERR("строка %d: параметр %s вне раздела", line_no, kn);
-        unsigned long v, lo, hi;
-
-        if (sec == SEC_IF) {
-            if (!strcasecmp(key, "PrivateKey")) {
-                if (awg_key_from_b64(s->priv, val) != 0)
-                    PERR("строка %d: PrivateKey — не ключ WireGuard (44 знака base64)", line_no);
-                s->has_priv = 1;
-            } else if (!strcasecmp(key, "Address")) {
-                /* Через запятую и повторными строками — оба способа wg-quick. */
-                for (char *t = strtok(val, ","); t; t = strtok(NULL, ",")) {
-                    t = awg_dev_trim(t);
-                    if (!*t) continue;
-                    if (c->addr_n >= AWG_MAX_ADDRS) PERR("строка %d: адресов больше %d", line_no, AWG_MAX_ADDRS);
-                    if (awg_prefix_parse(t, &c->addr[c->addr_n]) != 0)
-                        PERR("строка %d: Address — не адрес или адрес/префикс", line_no);
-                    c->addr_n++;
-                }
-            } else if (!strcasecmp(key, "MTU")) {
-                /* 1280 — меньше IPv6 не живёт, а адрес v6 внутри туннеля обычен. */
-                if (parse_num(val, 1280, 65535, &v) != 0) PERR("строка %d: MTU — число от 1280 до 65535", line_no);
-                c->mtu = (int)v;
-            } else if (!strcasecmp(key, "ListenPort")) {
-                if (parse_num(val, 0, 65535, &v) != 0) PERR("строка %d: ListenPort — число от 0 до 65535", line_no);
-                c->listen_port = (uint16_t)v;
-                c->has_listen_port = 1;
-            } else if (!strcasecmp(key, "DNS")) {
-                /* Не применяется: DNS телефона и клиентов раздачи — дело резолвера движка и
-                 * каналов, а не туннеля, и wg-quick, переписывающий resolv.conf, здесь был бы
-                 * вторым хозяином одного и того же. Считаем, чтобы предупредить. */
-                c->dns_n++;
-            } else if (!strcasecmp(key, "Table")) {
-                c->ignored |= AWG_IGN_TABLE;
-            } else if (!strcasecmp(key, "FwMark")) {
-                c->ignored |= AWG_IGN_FWMARK;
-            } else if (!strcasecmp(key, "PreUp") || !strcasecmp(key, "PostUp") ||
-                       !strcasecmp(key, "PreDown") || !strcasecmp(key, "PostDown")) {
-                c->ignored |= AWG_IGN_SCRIPTS;
-            } else if (!strcasecmp(key, "SaveConfig")) {
-                c->ignored |= AWG_IGN_SAVE;
-            } else if (!strcasecmp(key, "H1") || !strcasecmp(key, "H2") ||
-                       !strcasecmp(key, "H3") || !strcasecmp(key, "H4")) {
-                int k = key[1] - '1';
-                if (parse_range(val, 0xffffffffUL, &lo, &hi) != 0)
-                    PERR("строка %d: %s — число или диапазон N-M до 4294967295", line_no, kn);
-                c->h[k] = (uint64_t)lo | ((uint64_t)hi << 32);
-                c->h_has |= 1u << k;
-            } else if ((key[0] == 'I' || key[0] == 'i') && key[1] >= '1' && key[1] <= '5' && !key[2]) {
-                int k = key[1] - '1';
-                if (!*val) continue;    /* пустое значение — как отсутствие */
-                if (strlen(val) >= AWG_MAX_ISTR) PERR("строка %d: %s длиннее допустимого", line_no, kn);
-                free(c->istr[k]);
-                c->istr[k] = strdup(val);
-                if (!c->istr[k]) PERR("нет памяти");
-            } else if (!strcasecmp(key, "HeaderProtectionKey")) {
-                if (awg_key_from_b64(s->hpk, val) != 0)
-                    PERR("строка %d: HeaderProtectionKey — не ключ (44 знака base64)", line_no);
-                c->has_hpk = 1;
-            } else {
-                int hit = 0;
-                for (int k = 0; k < AWG_U16_N && !hit; k++)
-                    if (!strcasecmp(key, U16_NAME[k])) {
-                        if (parse_num(val, 0, 65535, &v) != 0)
-                            PERR("строка %d: %s — число от 0 до 65535", line_no, kn);
-                        c->u16[k] = (uint16_t)v; c->u16_has |= 1u << k; hit = 1;
-                    }
-                for (int k = 0; k < AWG_R16_N && !hit; k++)
-                    if (!strcasecmp(key, R16_NAME[k])) {
-                        if (parse_range(val, 65535, &lo, &hi) != 0)
-                            PERR("строка %d: %s — число или диапазон N-M до 65535", line_no, kn);
-                        c->r16[k] = (uint32_t)lo | ((uint32_t)hi << 16); c->r16_has |= 1u << k; hit = 1;
-                    }
-                for (int k = 0; k < AWG_U8_N && !hit; k++)
-                    if (!strcasecmp(key, U8_NAME[k])) {
-                        int b;
-                        if (parse_bool(val, &b) != 0) PERR("строка %d: %s — true или false", line_no, kn);
-                        c->u8v[k] = (uint8_t)b; c->u8_has |= 1u << k; hit = 1;
-                    }
-                if (!hit) PERR("строка %d: неизвестный параметр %s в [Interface]", line_no, kn);
-            }
-        } else {
-            size_t pi = (size_t)(pe - c->peer);
-            if (!strcasecmp(key, "PublicKey")) {
-                if (awg_key_from_b64(pe->pub, val) != 0)
-                    PERR("строка %d: PublicKey — не ключ WireGuard (44 знака base64)", line_no);
-                /* Ключ пира — не секрет и лежит в conf. Отдельного признака «задан» нет:
-                 * нулевой ключ WireGuard недопустим, по нему и проверяется в конце разбора. */
-            } else if (!strcasecmp(key, "PresharedKey")) {
-                if (awg_key_from_b64(s->psk[pi], val) != 0)
-                    PERR("строка %d: PresharedKey — не ключ (44 знака base64)", line_no);
-                pe->has_psk = 1;
-            } else if (!strcasecmp(key, "Endpoint")) {
-                if (parse_endpoint(val, pe) != 0)
-                    PERR("строка %d: Endpoint — хост:порт или [IPv6]:порт", line_no);
-            } else if (!strcasecmp(key, "AllowedIPs")) {
-                /* Пир обязан владеть непрерывным срезом общего массива: AllowedIPs после
-                 * следующего [Peer] сюда не попадает по построению (pe — последний пир). */
-                for (char *t = strtok(val, ","); t; t = strtok(NULL, ",")) {
-                    t = awg_dev_trim(t);
-                    if (!*t) continue;
-                    if (c->aips_n >= AWG_MAX_AIPS)
-                        PERR("строка %d: AllowedIPs больше %d на файл", line_no, AWG_MAX_AIPS);
-                    if (awg_prefix_parse(t, &c->aips[c->aips_n]) != 0)
-                        PERR("строка %d: AllowedIPs — адрес или адрес/префикс", line_no);
-                    c->aips_n++;
-                    pe->aip_n++;
-                }
-            } else if (!strcasecmp(key, "PersistentKeepalive")) {
-                if (!strcasecmp(val, "off")) { lo = hi = 0; }
-                else if (parse_range(val, 65535, &lo, &hi) != 0)
-                    PERR("строка %d: PersistentKeepalive — секунды, диапазон N-M или off", line_no);
-                pe->keepalive = (uint32_t)lo | ((uint32_t)hi << 16);
-            } else if (!strcasecmp(key, "AdvancedSecurity")) {
-                int b;
-                if (parse_bool(val, &b) != 0) PERR("строка %d: AdvancedSecurity — true или false", line_no);
-                pe->adv_sec = b; pe->has_adv_sec = 1;
-            } else PERR("строка %d: неизвестный параметр %s в [Peer]", line_no, kn);
-        }
-    }
-
-    if (!seen_if) PERR("нет раздела [Interface]");
-    if (!s->has_priv) PERR("в [Interface] нет PrivateKey");
-    if (!c->peer_n) PERR("нет ни одного [Peer]");
-    static const uint8_t zero[AWG_KEY_LEN];
-    for (size_t i = 0; i < c->peer_n; i++) {
-        if (!memcmp(c->peer[i].pub, zero, AWG_KEY_LEN))
-            PERR("у [Peer] №%zu нет PublicKey", i + 1);
-        for (size_t k = 0; k < i; k++)
-            if (!memcmp(c->peer[i].pub, c->peer[k].pub, AWG_KEY_LEN))
-                PERR("PublicKey [Peer] №%zu повторяет №%zu", i + 1, k + 1);
-    }
-    /* Проверки, которые ядро делает само, но отвечает на них одним EINVAL без объяснения (а
-     * причину пишет только в отладочный журнал ядра). Здесь их называют словами. */
-    if ((c->u16_has & (1u << AWG_JMIN)) && (c->u16_has & (1u << AWG_JMAX)) &&
-        c->u16[AWG_JMIN] > c->u16[AWG_JMAX])
-        PERR("Jmin больше Jmax");
-    for (int a = 0; a < 4; a++)
-        for (int b = a + 1; b < 4; b++) {
-            if (!((c->h_has >> a) & 1) || !((c->h_has >> b) & 1)) continue;
-            uint32_t alo = (uint32_t)c->h[a], ahi = (uint32_t)(c->h[a] >> 32);
-            uint32_t blo = (uint32_t)c->h[b], bhi = (uint32_t)(c->h[b] >> 32);
-            if (alo <= bhi && blo <= ahi) PERR("H%d и H%d пересекаются — модуль их не примет", a + 1, b + 1);
-        }
-    free(line);
-    return 0;
-fail:
-    free(line);
-    awg_conf_free(c);
-    awg_secrets_wipe(s);
-    return -1;
-}
-
-int awg_conf_load(const char *path, struct awg_conf *c, struct awg_secrets *s,
-                  char *err, size_t errn) {
-    memset(c, 0, sizeof(*c));
-    memset(s, 0, sizeof(*s));
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { snprintf(err, errn, "%s: %s", path, strerror(errno)); return -1; }
-    struct stat st;
-    /* Предел размера — от худшего законного файла: пять I по 16 КБ и тысяча AllowedIPs. */
-    if (fstat(fd, &st) != 0 || st.st_size > 256 * 1024) {
-        close(fd);
-        snprintf(err, errn, "%s: файл слишком большой для конфигурации туннеля", path);
-        return -1;
-    }
-    size_t cap = (size_t)st.st_size + 1, got = 0;
-    char *buf = malloc(cap);
-    if (!buf) { close(fd); snprintf(err, errn, "нет памяти"); return -1; }
-    for (;;) {
-        ssize_t r = read(fd, buf + got, cap - 1 - got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
-        if (got >= cap - 1) break;
-    }
-    close(fd);
-    buf[got] = '\0';
-    int rc = awg_conf_parse(buf, got, c, s, err, errn);
-    wipe(buf, cap);   /* в буфере был текст с приватным ключом */
-    free(buf);
-    return rc;
-}
-
-/* Задан ли H со значением, отличным от поведения WireGuard. Типы сообщений WireGuard — 1..4,
- * и H1=1, H2=2, H3=3, H4=4 одним числом — это обычный WireGuard, записанный явно (так
- * выглядят файлы Amnezia с выключенной обфускацией). */
-static int h_nondefault(const struct awg_conf *c, int k) {
-    if (!((c->h_has >> k) & 1)) return 0;
-    return c->h[k] != (uint64_t)(k + 1) * 0x100000001ull;
-}
-
-int awg_conf_needs_awg(const struct awg_conf *c) {
-    for (int k = 0; k < AWG_U16_N; k++)
-        if (((c->u16_has >> k) & 1) && c->u16[k]) return 1;
-    for (int k = 0; k < 4; k++)
-        if (h_nondefault(c, k)) return 1;
-    for (int k = 0; k < 5; k++)
-        if (c->istr[k]) return 1;
-    for (int k = 0; k < AWG_R16_N; k++)
-        if (((c->r16_has >> k) & 1) && c->r16[k]) return 1;
-    for (int k = 0; k < AWG_U8_N; k++)
-        if (((c->u8_has >> k) & 1) && c->u8v[k]) return 1;
-    if (c->has_hpk) return 1;
-    for (size_t i = 0; i < c->peer_n; i++) {
-        if (c->peer[i].has_adv_sec && c->peer[i].adv_sec) return 1;
-        /* Диапазон keepalive — только у AmneziaWG 3; одно число понимает и WireGuard. */
-        if ((c->peer[i].keepalive & 0xffff) != (c->peer[i].keepalive >> 16)) return 1;
-    }
-    return 0;
-}
-
-/* Версии семейства: см. объявление. Сверено с историей uapi модуля: версия 1 — J*, S1, S2,
- * H1..H4 одним u32 (2024); версия 2 — S3, S4, I1..I5 и H строкой «lo-hi» (2025, e939553);
- * версия 3 — параметры AmneziaWG 3, H как u64, keepalive диапазоном (2026, b6ca11f). */
-int awg_conf_min_version(const struct awg_conf *c, const char **why) {
-    const char *w = NULL;
-    int v = 1;
-    for (int k = 0; k < AWG_R16_N; k++)
-        if ((c->r16_has >> k) & 1) { v = 3; w = R16_NAME[k]; }
-    for (int k = 0; k < AWG_U8_N; k++)
-        if ((c->u8_has >> k) & 1) { v = 3; w = U8_NAME[k]; }
-    if (c->has_hpk) { v = 3; w = "HeaderProtectionKey"; }
-    for (size_t i = 0; i < c->peer_n; i++)
-        if ((c->peer[i].keepalive & 0xffff) != (c->peer[i].keepalive >> 16)) {
-            v = 3; w = "диапазон PersistentKeepalive";
-        }
-    if (v < 2) {
-        if (c->u16_has & ((1u << AWG_S3) | (1u << AWG_S4))) { v = 2; w = "S3/S4"; }
-        for (int k = 0; k < 5; k++) if (c->istr[k]) { v = 2; w = "I1..I5"; }
-        for (int k = 0; k < 4; k++)
-            if (((c->h_has >> k) & 1) && (uint32_t)c->h[k] != (uint32_t)(c->h[k] >> 32)) {
-                v = 2; w = "диапазон H1..H4";
-            }
-    }
-    if (why) *why = w;
-    return v;
-}
+#include "wipe.h"
 
 /* Подпись параметров устройства, которые нельзя снять поверх (см. шапку): маска заданных и
  * значения. Ключа защиты заголовка здесь нет, есть только признак — сравнению нужен факт
@@ -560,8 +122,8 @@ size_t awg_build_getfamily(uint8_t *buf, size_t cap, const char *name, uint32_t 
     return msg_end(&b, nh);
 }
 
-static size_t build_newlink(uint8_t *buf, size_t cap, const char *ifname, const char *kind,
-                         int mtu, const char *marker, uint32_t group, uint32_t seq) {
+size_t awg_build_newlink(uint8_t *buf, size_t cap, const char *ifname, const char *kind,
+                         int mtu, uint32_t seq) {
     struct nlbuf b;
     struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC };
     struct nlmsghdr *nh = msg_begin(&b, buf, cap, RTM_NEWLINK,
@@ -569,25 +131,10 @@ static size_t build_newlink(uint8_t *buf, size_t cap, const char *ifname, const 
                                     seq, &ifi, sizeof ifi);
     nlbuf_put_str(&b, IFLA_IFNAME, ifname);
     if (mtu > 0) nlbuf_put_u32(&b, IFLA_MTU, (uint32_t)mtu);
-    if (marker) nlbuf_put_str(&b, IFLA_IFALIAS, marker);
-    if (group) nlbuf_put_u32(&b, IFLA_GROUP, group);
     struct nlattr *li = nlbuf_begin_nested(&b, IFLA_LINKINFO);
     nlbuf_put_str(&b, IFLA_INFO_KIND, kind);
     nlbuf_end_nested(&b, li);
     return msg_end(&b, nh);
-}
-
-size_t awg_build_newlink(uint8_t *buf,size_t cap,const char *ifname,const char *kind,int mtu,uint32_t seq){
-    return build_newlink(buf,cap,ifname,kind,mtu,NULL,0,seq);
-}
-size_t awg_build_newlink_marked(uint8_t *buf,size_t cap,const char *ifname,const char *kind,int mtu,const char *marker,uint32_t seq){
-    if(!marker||!marker[0]||strnlen(marker,AWG_LINK_MARKER_MAX)>=AWG_LINK_MARKER_MAX)return 0;
-    return build_newlink(buf,cap,ifname,kind,mtu,marker,0,seq);
-}
-
-size_t awg_build_newlink_owned(uint8_t *buf,size_t cap,const char *name,const char *kind,int mtu,uint32_t group,uint32_t seq){
-    if(!group)return 0;
-    return build_newlink(buf,cap,name,kind,mtu,NULL,group,seq);
 }
 
 /* H в той форме, которую ждёт версия семейства (так же поступает awg из amneziawg-tools):
@@ -604,16 +151,15 @@ static void put_h(struct nlbuf *b, int famver, uint16_t attr, uint64_t h) {
     } else nlbuf_put_u64(b, attr, h);
 }
 
-static size_t build_set(uint8_t *buf, size_t cap, uint16_t famid, int famver, int is_awg,
-                     const char *ifname, int index, const struct awg_conf *c,
+size_t awg_build_set(uint8_t *buf, size_t cap, uint16_t famid, int famver, int is_awg,
+                     const char *ifname, const struct awg_conf *c,
                      const struct awg_secrets *s, uint32_t fwmark, int replace_peers,
                      uint32_t seq) {
     struct nlbuf b;
     struct genlmsghdr g = { .cmd = AWG_CMD_SET_DEVICE, .version = (uint8_t)famver };
     struct nlmsghdr *nh = msg_begin(&b, buf, cap, famid, NLM_F_REQUEST | NLM_F_ACK, seq,
                                     &g, sizeof g);
-    if(index>0)nlbuf_put_u32(&b,AD_IFINDEX,(uint32_t)index);
-    else nlbuf_put_str(&b, AD_IFNAME, ifname);
+    nlbuf_put_str(&b, AD_IFNAME, ifname);
     nlbuf_put_data(&b, AD_PRIVATE_KEY, s->priv, AWG_KEY_LEN);
     if (c->has_listen_port) nlbuf_put_u16(&b, AD_LISTEN_PORT, c->listen_port);
     /* Метка сокета — всегда, в том числе нулевая: иначе метка прежнего via осталась бы на
@@ -672,46 +218,69 @@ static size_t build_set(uint8_t *buf, size_t cap, uint16_t famid, int famver, in
     return msg_end(&b, nh);
 }
 
-size_t awg_build_set(uint8_t *b,size_t n,uint16_t family,int version,int awg,const char *name,const struct awg_conf *c,const struct awg_secrets *keys,uint32_t mark,int replace,uint32_t seq){
-    return build_set(b,n,family,version,awg,name,0,c,keys,mark,replace,seq);
-}
-size_t awg_build_set_index(uint8_t *b,size_t n,uint16_t family,int version,int awg,int index,const struct awg_conf *c,const struct awg_secrets *keys,uint32_t mark,int replace,uint32_t seq){
-    if(index<=0)return 0;
-    return build_set(b,n,family,version,awg,NULL,index,c,keys,mark,replace,seq);
-}
-
 /* ---- разговор с ядром -------------------------------------------------------------- */
 
-static uint32_t g_seq;
-static uint32_t next_seq(void){
-    uint32_t value=__atomic_add_fetch(&g_seq,1,__ATOMIC_RELAXED);
-    if(!value)value=__atomic_add_fetch(&g_seq,1,__ATOMIC_RELAXED);
-    return value;
-}
-static uint64_t nl_now_ns(void){return steer_nl_now_ns();}
+static _Thread_local uint32_t g_seq;
 
 static int nl_open(int proto) {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
     if (fd < 0) return -1;
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return -1; }
+    /* Страховка от вечного recv при невозможном «ядро не ответило»; ядро отвечает внутри
+     * того же системного вызова, и в работе таймаут не срабатывает. */
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return fd;
 }
 
 /* Отправить одно сообщение и прочитать ответ до подтверждения (или до NLMSG_DONE у дампа).
  * Каждое сообщение ответа, кроме служебных, отдаётся cb. Возврат — 0 или errno ядра. Буфер
  * приёма затирается перед возвратом: в ответе GET_DEVICE лежит приватный ключ. */
-typedef steer_nl_reply_fn nl_cb;
-static int nl_talk_until(int fd,void *msg,size_t n,nl_cb cb,void *context,uint64_t deadline){return steer_nl_exchange_until(fd,msg,n,cb,context,deadline);}
-static int nl_talk(int fd,void *msg,size_t len,nl_cb cb,void *ctx){
-    uint64_t now=nl_now_ns();return now?nl_talk_until(fd,msg,len,cb,ctx,now+2000000000ULL):EIO;
-}
+typedef void (*nl_cb)(const struct nlmsghdr *h, void *ctx);
 
-#ifdef STEER_AWG_NETLINK_TEST
-int steer_awg_netlink_test_exchange(int fd,void *msg,size_t len,nl_cb cb,void *ctx,uint64_t deadline){
-    return nl_talk_until(fd,msg,len,cb,ctx,deadline);
+static int nl_talk(int fd, void *msg, size_t len, nl_cb cb, void *ctx) {
+    struct nlmsghdr *req = msg;
+    int dump = (req->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK };
+    /* Статус и подбор могут читать ответ одновременно. Буфер живёт
+     * только до конца запроса и не занимает стек потока. */
+    const size_t cap = 65536;
+    uint8_t *rbuf = malloc(cap);
+    if (!rbuf) return ENOMEM;
+    if (sendto(fd, msg, len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) {
+        int e = errno;
+        free(rbuf);
+        return e;
+    }
+    size_t used = 0;
+    int rc = EIO, done = 0;
+    while (!done) {
+        ssize_t n = recv(fd, rbuf, cap, MSG_TRUNC);
+        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        if (!n) break;
+        if ((size_t)n > cap) { used = cap; rc = EMSGSIZE; break; }
+        if ((size_t)n > used) used = (size_t)n;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
+             h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_seq != req->nlmsg_seq) continue;
+            if (dump && (h->nlmsg_flags & NLM_F_DUMP_INTR)) { rc = EINTR; done = 1; break; }
+            if (h->nlmsg_type == NLMSG_ERROR) {
+                if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) { done = 1; break; }
+                const struct nlmsgerr *e = NLMSG_DATA(h);
+                rc = e->error ? -e->error : 0;
+                done = 1;
+                break;
+            }
+            if (h->nlmsg_type == NLMSG_DONE) { rc = nl_done_errno(h); done = 1; break; }
+            if (cb) cb(h, ctx);
+            if (!dump && !(req->nlmsg_flags & NLM_F_ACK)) { rc = 0; done = 1; break; }
+        }
+    }
+    steer_wipe(rbuf, used);
+    free(rbuf);
+    return rc;
 }
-#endif
 
 /* Разбор атрибутов в [p, p+len): table[type] = атрибут. Тип без флагов: NLA_F_NESTED ставят не
  * все отвечающие. */
@@ -745,13 +314,13 @@ static void fam_cb(const struct nlmsghdr *h, void *ctx) {
 
 /* Номер и версия семейства generic netlink. 0 — нашлось. Спрашивание само подгружает модуль,
  * если ядро умеет (MODULE_ALIAS_GENL_FAMILY у wireguard и amneziawg). */
-static int genl_family_until(const char *name, uint16_t *id, int *ver,uint64_t deadline) {
+static int genl_family(const char *name, uint16_t *id, int *ver) {
     int fd = nl_open(NETLINK_GENERIC);
     if (fd < 0) return errno;
     uint8_t buf[128];
-    size_t n = awg_build_getfamily(buf, sizeof buf, name, next_seq());
+    size_t n = awg_build_getfamily(buf, sizeof buf, name, ++g_seq);
     struct fam_ctx f = { 0, 0 };
-    int rc = deadline?nl_talk_until(fd,buf,n,fam_cb,&f,deadline):nl_talk(fd,buf,n,fam_cb,&f);
+    int rc = nl_talk(fd, buf, n, fam_cb, &f);
     close(fd);
     if (rc == 0 && !f.id) rc = ENOENT;
     if (rc) return rc;
@@ -760,9 +329,7 @@ static int genl_family_until(const char *name, uint16_t *id, int *ver,uint64_t d
     return 0;
 }
 
-static int genl_family(const char *name,uint16_t *id,int *ver){return genl_family_until(name,id,ver,0);}
-
-struct link_ctx { char kind[32]; int index; char marker[256]; int malformed_marker; uint32_t group; int have_group; unsigned flags; };
+struct link_ctx { char kind[32]; int index; };
 
 static void link_cb(const struct nlmsghdr *h, void *ctx) {
     struct link_ctx *l = ctx;
@@ -771,19 +338,8 @@ static void link_cb(const struct nlmsghdr *h, void *ctx) {
     size_t hl = NLMSG_ALIGN(sizeof(*ifi));
     if (h->nlmsg_len < NLMSG_HDRLEN + hl) return;
     l->index = ifi->ifi_index;
-    l->flags = ifi->ifi_flags;
     const struct nlattr *tb[IFLA_MAX + 1];
     attrs_parse((const uint8_t *)ifi + hl, h->nlmsg_len - NLMSG_HDRLEN - hl, tb, IFLA_MAX);
-    if(tb[IFLA_GROUP] && NLA_PLEN(tb[IFLA_GROUP])==sizeof(uint32_t)){
-        memcpy(&l->group,NLA_DATA(tb[IFLA_GROUP]),sizeof l->group);
-        l->have_group=1;
-    }
-    if(tb[IFLA_IFALIAS]){
-        size_t n=NLA_PLEN(tb[IFLA_IFALIAS]);const char *alias=NLA_DATA(tb[IFLA_IFALIAS]);
-        const char *end=memchr(alias,0,n);
-        if(!end||(size_t)(end-alias)>=sizeof l->marker)l->malformed_marker=1;
-        else memcpy(l->marker,alias,(size_t)(end-alias)+1);
-    }
     if (!tb[IFLA_LINKINFO]) return;
     const struct nlattr *li[IFLA_INFO_MAX + 1];
     attrs_parse(NLA_DATA(tb[IFLA_LINKINFO]), NLA_PLEN(tb[IFLA_LINKINFO]), li, IFLA_INFO_MAX);
@@ -797,199 +353,38 @@ static void link_cb(const struct nlmsghdr *h, void *ctx) {
 
 /* Есть ли устройство и какого вида. 0 — есть (kind может быть пустым у устройств без вида,
  * например eth0), ENODEV — нет. */
-static int link_query_until(const char *ifname,char *kind,size_t kn,int *index,char *marker,size_t mn,uint32_t *group,unsigned *flags,uint64_t deadline) {
+int awg_dev_link_query(const char *ifname, char *kind, size_t kn, int *index) {
     int fd = nl_open(NETLINK_ROUTE);
     if (fd < 0) return errno;
     uint8_t buf[256];
     struct nlbuf b;
     struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                    next_seq(), &ifi, sizeof ifi);
+                                    ++g_seq, &ifi, sizeof ifi);
     nlbuf_put_str(&b, IFLA_IFNAME, ifname);
     size_t n = msg_end(&b, nh);
-    struct link_ctx l = {0};
-    int rc = deadline?nl_talk_until(fd,buf,n,link_cb,&l,deadline):nl_talk(fd,buf,n,link_cb,&l);
+    struct link_ctx l = { "", 0 };
+    int rc = nl_talk(fd, buf, n, link_cb, &l);
     close(fd);
     if (rc == 0 && !l.index) rc = ENODEV;
     if (rc) return rc;
-    if(group){if(!l.have_group)return EPROTO;*group=l.group;}
     if (kind) snprintf(kind, kn, "%s", l.kind);
     if (index) *index = l.index;
-    if (flags) *flags = l.flags;
-    if(marker){
-        if(l.malformed_marker||strlen(l.marker)+1>mn)return EMSGSIZE;
-        memcpy(marker,l.marker,strlen(l.marker)+1);
-    }
     return 0;
 }
-int awg_dev_link_query(const char *ifname,char *kind,size_t kn,int *index){return link_query_until(ifname,kind,kn,index,NULL,0,NULL,NULL,0);}
-int awg_dev_link_query_marked(const char *ifname,char *kind,size_t kn,int *index,char *marker,size_t mn){
-    if(!marker||!mn||!ifname||!*ifname||strlen(ifname)>=IFNAMSIZ)return EINVAL;
-    marker[0]=0;return link_query_until(ifname,kind,kn,index,marker,mn,NULL,NULL,0);
-}
 
-int awg_dev_link_query_marked_until(const char *ifname,char *kind,size_t kn,int *index,char *marker,size_t mn,uint64_t deadline){
- if(!deadline||!marker||!mn||!ifname||!*ifname||strlen(ifname)>=IFNAMSIZ)return EINVAL;
- marker[0]=0;return link_query_until(ifname,kind,kn,index,marker,mn,NULL,NULL,deadline);
-}
-static int rtnl_simple_until(void *buf,size_t n,uint64_t deadline) {
+static int rtnl_simple(void *buf, size_t n) {
     int fd = nl_open(NETLINK_ROUTE);
     if (fd < 0) return errno;
-    int rc = deadline?nl_talk_until(fd,buf,n,NULL,NULL,deadline):nl_talk(fd,buf,n,NULL,NULL);
+    int rc = nl_talk(fd, buf, n, NULL, NULL);
     close(fd);
     return rc;
 }
 
-static int rtnl_simple(void *buf,size_t n){return rtnl_simple_until(buf,n,0);}
-static int marker_valid(const char *marker){
-    size_t n=marker?strnlen(marker,AWG_LINK_MARKER_MAX):0;
-    if(!n||n>=AWG_LINK_MARKER_MAX)return 0;
-    for(size_t i=0;i<n;i++){
-        unsigned c=(unsigned char)marker[i];
-        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==':'||c=='_'||c=='-'||c=='.'))return 0;
-    }
-    return 1;
-}
-int awg_dev_link_create_marked_until(const char *ifname,const char *kind,int mtu,const char *marker,int *out_index,uint64_t deadline){
-    uint8_t buffer[512];struct link_ctx created={0};int fd,rc;size_t n;
-    if(out_index)*out_index=0;
-    if(!ifname||!*ifname||strlen(ifname)>=IFNAMSIZ||!kind||!awg_dev_ours(kind)||
-       !marker_valid(marker)||!out_index||!deadline||mtu<576||mtu>65535)return EINVAL;
-    fd=nl_open(NETLINK_ROUTE);if(fd<0)return errno;
-    n=awg_build_newlink_marked(buffer,sizeof buffer,ifname,kind,mtu,marker,next_seq());
-    if(!n){close(fd);return EINVAL;}
-    ((struct nlmsghdr *)buffer)->nlmsg_flags|=NLM_F_ECHO;
-    rc=nl_talk_until(fd,buffer,n,link_cb,&created,deadline);close(fd);
-    *out_index=created.index; /* Capture even if a later ACK/result was lost. */
-    if(rc)return rc;
-    return created.index&&!strcmp(created.kind,kind)&&!created.malformed_marker&&!strcmp(created.marker,marker)?0:ESTALE;
-}
-static int marked_identity_until(const char *ifname,const char *kind,int index,const char *marker,uint64_t deadline){
-    char actual_kind[32],actual_marker[256];int actual_index=0;
-    if(!ifname||!*ifname||strlen(ifname)>=IFNAMSIZ||!kind||!awg_dev_ours(kind)||index<=0||!marker_valid(marker))return EINVAL;
-    int rc=awg_dev_link_query_marked_until(ifname,actual_kind,sizeof actual_kind,&actual_index,actual_marker,sizeof actual_marker,deadline);
-    if(rc)return rc;
-    return actual_index==index&&!strcmp(actual_kind,kind)&&!strcmp(actual_marker,marker)?0:ESTALE;
-}
-int awg_dev_link_delete_marked_until(const char *ifname,const char *kind,int index,const char *marker,uint64_t deadline){
-    int rc=marked_identity_until(ifname,kind,index,marker,deadline);if(rc)return rc;
-    uint8_t buffer[128];struct nlbuf b;struct ifinfomsg ifi={.ifi_family=AF_UNSPEC,.ifi_index=index};
-    struct nlmsghdr *header=msg_begin(&b,buffer,sizeof buffer,RTM_DELLINK,NLM_F_REQUEST|NLM_F_ACK,next_seq(),&ifi,sizeof ifi);
-    return rtnl_simple_until(buffer,msg_end(&b,header),deadline);
-}
-int awg_dev_link_down_marked_until(const char *ifname,const char *kind,int index,const char *marker,uint64_t deadline){
-    int rc=marked_identity_until(ifname,kind,index,marker,deadline);if(rc)return rc;
-    uint8_t buffer[128];struct nlbuf b;struct ifinfomsg ifi={.ifi_family=AF_UNSPEC,.ifi_index=index,.ifi_flags=0,.ifi_change=IFF_UP};
-    struct nlmsghdr *header=msg_begin(&b,buffer,sizeof buffer,RTM_NEWLINK,NLM_F_REQUEST|NLM_F_ACK,next_seq(),&ifi,sizeof ifi);
-    return rtnl_simple_until(buffer,msg_end(&b,header),deadline);
-}
-
-int awg_dev_link_create_marked(const char *name,const char *kind,int mtu,const char *marker,int *index){
- uint64_t now=nl_now_ns();return now?awg_dev_link_create_marked_until(name,kind,mtu,marker,index,now+2000000000ULL):EIO;
-}
-int awg_dev_link_delete_marked(const char *name,const char *kind,int index,const char *marker){
- uint64_t now=nl_now_ns();return now?awg_dev_link_delete_marked_until(name,kind,index,marker,now+2000000000ULL):EIO;
-}
-int awg_dev_link_down_marked(const char *name,const char *kind,int index,const char *marker){
- uint64_t now=nl_now_ns();return now?awg_dev_link_down_marked_until(name,kind,index,marker,now+2000000000ULL):EIO;
-}
-
-int awg_dev_link_query_owned_until(const char *name,char *kind,size_t kn,int *index,uint32_t *group,uint64_t deadline){
-    if(!deadline||!group||!name||!*name||strlen(name)>=IFNAMSIZ)return EINVAL;
-    *group=0;
-    return link_query_until(name,kind,kn,index,NULL,0,group,NULL,deadline);
-}
-static int owned_identity_state_until(const char *name,const char *kind,int index,uint32_t group,unsigned *flags,uint64_t deadline){
-    char found_kind[32];int found_index=0;uint32_t found_group=0;
-    if(!name||!*name||strlen(name)>=IFNAMSIZ||!kind||!awg_dev_ours(kind)||index<=0||!group||!deadline)return EINVAL;
-    int rc=link_query_until(name,found_kind,sizeof found_kind,&found_index,NULL,0,&found_group,flags,deadline);
-    if(rc)return rc;
-    return found_index==index&&found_group==group&&!strcmp(found_kind,kind)?0:ESTALE;
-}
-static int owned_identity_until(const char *name,const char *kind,int index,uint32_t group,uint64_t deadline){
-    return owned_identity_state_until(name,kind,index,group,NULL,deadline);
-}
-int awg_dev_link_require_down_owned_until(const char *name,const char *kind,int index,uint32_t group,uint64_t deadline){
-    unsigned flags=0;
-    int rc=owned_identity_state_until(name,kind,index,group,&flags,deadline);
-    return rc?rc:(flags&IFF_UP)?EBUSY:0;
-}
-int awg_dev_link_create_owned_until(const char *name,const char *kind,int mtu,uint32_t group,int *out_index,uint64_t deadline){
-    uint8_t buffer[512];struct link_ctx created={0};
-    if(out_index)*out_index=0;
-    if(!name||!*name||strlen(name)>=IFNAMSIZ||!kind||!awg_dev_ours(kind)||!group||!out_index||!deadline||mtu<576||mtu>65535)return EINVAL;
-    int fd=nl_open(NETLINK_ROUTE);if(fd<0)return errno;
-    size_t n=awg_build_newlink_owned(buffer,sizeof buffer,name,kind,mtu,group,next_seq());
-    if(!n){close(fd);return EINVAL;}
-    ((struct nlmsghdr *)buffer)->nlmsg_flags|=NLM_F_ECHO;
-    int rc=nl_talk_until(fd,buffer,n,link_cb,&created,deadline);close(fd);
-    *out_index=created.index; /* Even an ACK loss may follow a committed create. */
-    if(rc)return rc;
-    char actual_kind[32];int actual_index=0;uint32_t actual_group=0;
-    rc=awg_dev_link_query_owned_until(name,actual_kind,sizeof actual_kind,&actual_index,&actual_group,deadline);
-    if(rc)return rc;
-    if((created.index&&actual_index!=created.index)||actual_group!=group||strcmp(actual_kind,kind))return ESTALE;
-    *out_index=actual_index;
-    return 0;
-}
-static int owned_mutate_until(const char *name,const char *kind,int index,uint32_t group,uint64_t deadline,int remove,int up){
-    int rc=up?awg_dev_link_require_down_owned_until(name,kind,index,group,deadline):
-        owned_identity_until(name,kind,index,group,deadline);
-    if(rc)return rc;
-    uint8_t buffer[128];struct nlbuf b;
-    struct ifinfomsg ifi={.ifi_family=AF_UNSPEC,.ifi_index=index,.ifi_flags=up?IFF_UP:0,.ifi_change=remove?0:IFF_UP};
-    struct nlmsghdr *h=msg_begin(&b,buffer,sizeof buffer,remove?RTM_DELLINK:RTM_NEWLINK,NLM_F_REQUEST|NLM_F_ACK,next_seq(),&ifi,sizeof ifi);
-    /* Intentionally no IFLA_GROUP: never invoke rtnl_dellink's group fallback. */
-    return rtnl_simple_until(buffer,msg_end(&b,h),deadline);
-}
-int awg_dev_link_down_owned_until(const char *n,const char *k,int i,uint32_t g,uint64_t d){return owned_mutate_until(n,k,i,g,d,0,0);}
-int awg_dev_link_delete_owned_until(const char *n,const char *k,int i,uint32_t g,uint64_t d){return owned_mutate_until(n,k,i,g,d,1,0);}
-int awg_dev_link_up_owned_until(const char *n,const char *k,int i,uint32_t g,uint64_t d){return owned_mutate_until(n,k,i,g,d,0,1);}
-
-
 static int link_create(const char *ifname, const char *kind, int mtu) {
     uint8_t buf[256];
-    size_t n = awg_build_newlink(buf, sizeof buf, ifname, kind, mtu, next_seq());
+    size_t n = awg_build_newlink(buf, sizeof buf, ifname, kind, mtu, ++g_seq);
     return rtnl_simple(buf, n);
-}
-
-int awg_dev_link_create_exclusive(const char *ifname, const char *kind, int mtu,
-                                  int *out_index) {
-    uint8_t buf[256];
-    struct link_ctx created = {0};
-    size_t n;
-    int fd, rc;
-    if (out_index) *out_index = 0;
-    if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ || !kind ||
-        !awg_dev_ours(kind) || !out_index || mtu < 576 || mtu > 65535) return EINVAL;
-    fd = nl_open(NETLINK_ROUTE);
-    if (fd < 0) return errno;
-    n = awg_build_newlink(buf, sizeof buf, ifname, kind, mtu, next_seq());
-    ((struct nlmsghdr *)buf)->nlmsg_flags |= NLM_F_ECHO;
-    rc = nl_talk(fd, buf, n, link_cb, &created);
-    close(fd);
-    /* Echo supplies the created identity without allocating another socket
-     * after mutation. Publish it even on a later ACK failure for rollback. */
-    *out_index = created.index;
-    if (rc) return rc;
-    if (!created.index || strcmp(kind, created.kind)) return ESTALE;
-    return 0;
-}
-
-int awg_dev_link_delete_owned(const char *ifname, const char *kind, int index) {
-    char actual_kind[32];
-    int actual_index = 0, rc;
-    uint8_t buf[128];
-    struct nlbuf b;
-    struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC, .ifi_index = index };
-    struct nlmsghdr *nh;
-    if (!ifname || !kind || !awg_dev_ours(kind) || index <= 0) return EINVAL;
-    rc = awg_dev_link_query(ifname, actual_kind, sizeof(actual_kind), &actual_index);
-    if (rc) return rc;
-    if (actual_index != index || strcmp(actual_kind, kind)) return ESTALE;
-    nh = msg_begin(&b, buf, sizeof buf, RTM_DELLINK, NLM_F_REQUEST | NLM_F_ACK,
-                   next_seq(), &ifi, sizeof ifi);
-    return rtnl_simple(buf, msg_end(&b, nh));
 }
 
 int awg_dev_link_delete(const char *ifname) {
@@ -997,25 +392,8 @@ int awg_dev_link_delete(const char *ifname) {
     struct nlbuf b;
     struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, RTM_DELLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                    next_seq(), &ifi, sizeof ifi);
+                                    ++g_seq, &ifi, sizeof ifi);
     nlbuf_put_str(&b, IFLA_IFNAME, ifname);
-    return rtnl_simple(buf, msg_end(&b, nh));
-}
-
-int awg_dev_link_down_owned(const char *ifname, const char *kind, int index) {
-    char actual_kind[32];
-    int actual_index = 0, rc;
-    uint8_t buf[128];
-    struct nlbuf b;
-    struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC, .ifi_index = index,
-                            .ifi_flags = 0, .ifi_change = IFF_UP };
-    struct nlmsghdr *nh;
-    if (!ifname || !kind || !awg_dev_ours(kind) || index <= 0) return EINVAL;
-    rc = awg_dev_link_query(ifname, actual_kind, sizeof(actual_kind), &actual_index);
-    if (rc) return rc;
-    if (actual_index != index || strcmp(actual_kind, kind)) return ESTALE;
-    nh = msg_begin(&b, buf, sizeof buf, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
-                   next_seq(), &ifi, sizeof ifi);
     return rtnl_simple(buf, msg_end(&b, nh));
 }
 
@@ -1026,7 +404,7 @@ static int link_set_up(int index, int mtu) {
     struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC, .ifi_index = index,
                              .ifi_flags = IFF_UP, .ifi_change = IFF_UP };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                    next_seq(), &ifi, sizeof ifi);
+                                    ++g_seq, &ifi, sizeof ifi);
     if (mtu > 0) nlbuf_put_u32(&b, IFLA_MTU, (uint32_t)mtu);
     return rtnl_simple(buf, msg_end(&b, nh));
 }
@@ -1096,62 +474,10 @@ int awg_dev_live_read(const char *ifname, const char *kind, struct awg_live *L) 
     struct nlbuf b;
     struct genlmsghdr g = { .cmd = AWG_CMD_GET_DEVICE, .version = (uint8_t)ver };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, id, NLM_F_REQUEST | NLM_F_DUMP,
-                                    next_seq(), &g, sizeof g);
+                                    ++g_seq, &g, sizeof g);
     nlbuf_put_str(&b, AD_IFNAME, ifname);
     rc = nl_talk(fd, buf, msg_end(&b, nh), live_cb, L);
     close(fd);
-    return rc;
-}
-
-static int managed_config_valid(const struct awg_conf *c,const struct awg_secrets *keys){
-    if(!c||!keys||!keys->has_priv||c->peer_n>AWG_MAX_PEERS||c->aips_n>AWG_MAX_AIPS)return EINVAL;
-    unsigned key=0;for(unsigned j=0;j<AWG_KEY_LEN;j++)key|=keys->priv[j];if(!key)return EINVAL;
-    for(size_t j=0;j<c->aips_n;j++)if((c->aips[j].family!=AF_INET&&c->aips[j].family!=AF_INET6)||c->aips[j].cidr>(c->aips[j].family==AF_INET?32:128))return EINVAL;
-    for(size_t j=0;j<c->peer_n;j++){
-        const struct awg_peer *p=&c->peer[j];
-        if(p->aip_first>c->aips_n||p->aip_n>c->aips_n-p->aip_first)return EINVAL;
-        unsigned pub=0;for(unsigned k=0;k<AWG_KEY_LEN;k++)pub|=p->pub[k];if(!pub)return EINVAL;
-        if(p->has_ep){
-            if(!p->ep_len)return EDESTADDRREQ;
-            if((p->ep.ss_family==AF_INET&&p->ep_len!=sizeof(struct sockaddr_in))||(p->ep.ss_family==AF_INET6&&p->ep_len!=sizeof(struct sockaddr_in6))||(p->ep.ss_family!=AF_INET&&p->ep.ss_family!=AF_INET6))return EINVAL;
-            uint16_t port=p->ep.ss_family==AF_INET?((const struct sockaddr_in *)&p->ep)->sin_port:((const struct sockaddr_in6 *)&p->ep)->sin6_port;
-            if(!p->ep_port||ntohs(port)!=p->ep_port)return EINVAL;
-        }else if(p->ep_len)return EINVAL;
-    }
-    for(unsigned j=0;j<5;j++)if(c->istr[j]&&strnlen(c->istr[j],AWG_MAX_ISTR+1)>AWG_MAX_ISTR)return EINVAL;
-    return 0;
-}
-int awg_dev_configure_owned_until(const char *name,const char *kind,int index,uint32_t group,const struct awg_conf *c,const struct awg_secrets *keys,uint32_t mark,uint64_t deadline){
-    if(!deadline)return EINVAL;
-    int rc=managed_config_valid(c,keys);if(rc)return rc;
-    if(!kind||!awg_dev_ours(kind))return EINVAL;
-    int is_awg=!strcmp(kind,AWG_GENL_NAME);
-    if(!is_awg&&awg_conf_needs_awg(c))return EOPNOTSUPP;
-    rc=owned_identity_until(name,kind,index,group,deadline);if(rc)return rc;
-    uint16_t family=0;int version=0;rc=genl_family_until(kind,&family,&version,deadline);if(rc)return rc;
-    if(is_awg&&awg_conf_min_version(c,NULL)>version)return EOPNOTSUPP;
-    size_t cap=65536u;
-    for(unsigned j=0;j<5;j++)if(c->istr[j])cap+=NLA_ALIGN(NLA_HDRLEN+strlen(c->istr[j])+1);
-    uint8_t *message=malloc(cap);if(!message)return ENOMEM;
-    size_t n=awg_build_set_index(message,cap,family,version,is_awg,index,c,keys,mark,1,next_seq());
-    if(!n){wipe(message,cap);free(message);return EMSGSIZE;}
-    rc=owned_identity_until(name,kind,index,group,deadline);
-    if(!rc){int fd=nl_open(NETLINK_GENERIC);if(fd<0)rc=errno;else{rc=nl_talk_until(fd,message,n,NULL,NULL,deadline);close(fd);}}
-    wipe(message,cap);free(message);
-    if(!rc)rc=owned_identity_until(name,kind,index,group,deadline);
-    return rc;
-}
-int awg_dev_live_read_owned_until(const char *name,const char *kind,int index,uint32_t group,struct awg_live *out,uint64_t deadline){
-    if(!out||!deadline)return EINVAL;
-    memset(out,0,sizeof *out);int rc=owned_identity_until(name,kind,index,group,deadline);if(rc)return rc;
-    uint16_t family=0;int version=0;rc=genl_family_until(kind,&family,&version,deadline);if(rc)return rc;
-    int fd=nl_open(NETLINK_GENERIC);if(fd<0)return errno;
-    uint8_t buffer[128];struct nlbuf b;struct genlmsghdr g={.cmd=AWG_CMD_GET_DEVICE,.version=(uint8_t)version};
-    struct nlmsghdr *h=msg_begin(&b,buffer,sizeof buffer,family,NLM_F_REQUEST|NLM_F_DUMP,next_seq(),&g,sizeof g);
-    nlbuf_put_u32(&b,AD_IFINDEX,(uint32_t)index);
-    rc=nl_talk_until(fd,buffer,msg_end(&b,h),live_cb,out,deadline);close(fd);
-    if(!rc)rc=owned_identity_until(name,kind,index,group,deadline);
-    if(rc)memset(out,0,sizeof *out);
     return rc;
 }
 
@@ -1212,7 +538,7 @@ static void prefix_str(const struct awg_prefix *p, char *dst, size_t n) {
  * dev X` (IFA_LOCAL и IFA_ADDRESS — один и тот же адрес, как у iproute2 без peer). 0 или errno.
  * IPv6 — с IFA_F_NODAD: адрес на точке-точке без соседей, и проверка дубликата только задержала
  * бы его на секунду в состоянии tentative. */
-static int addr_msg_until(int add, const struct awg_prefix *p, int index,uint64_t deadline) {
+static int addr_msg(int add, const struct awg_prefix *p, int index) {
     uint8_t buf[128];
     struct nlbuf b;
     struct ifaddrmsg ifa = { .ifa_family = p->family, .ifa_prefixlen = p->cidr,
@@ -1220,22 +546,12 @@ static int addr_msg_until(int add, const struct awg_prefix *p, int index,uint64_
                              .ifa_scope = RT_SCOPE_UNIVERSE, .ifa_index = (unsigned)index };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, add ? RTM_NEWADDR : RTM_DELADDR,
                                     NLM_F_REQUEST | NLM_F_ACK | (add ? NLM_F_CREATE | NLM_F_EXCL : 0),
-                                    next_seq(), &ifa, sizeof ifa);
+                                    ++g_seq, &ifa, sizeof ifa);
     size_t al = p->family == AF_INET ? 4 : 16;
     nlbuf_put_data(&b, IFA_LOCAL, p->addr, al);
     nlbuf_put_data(&b, IFA_ADDRESS, p->addr, al);
     size_t n = msg_end(&b, nh);
-    return n ? rtnl_simple_until(buf,n,deadline) : EMSGSIZE;
-}
-static int addr_msg(int add,const struct awg_prefix *p,int index){
-    return addr_msg_until(add,p,index,0);
-}
-int awg_dev_address_add_owned_until(const char *name,const char *kind,int index,uint32_t group,
-    const struct awg_prefix *prefix,uint64_t deadline){
-    if(!prefix||(prefix->family!=AF_INET&&prefix->family!=AF_INET6)||
-        prefix->cidr>(prefix->family==AF_INET?32:128))return EINVAL;
-    int rc=awg_dev_link_require_down_owned_until(name,kind,index,group,deadline);
-    return rc?rc:addr_msg_until(1,prefix,index,deadline);
+    return n ? rtnl_simple(buf, n) : EMSGSIZE;
 }
 
 /* Привести адреса устройства к файлу: недостающие добавить, лишние снять. Не «снять всё и
@@ -1243,10 +559,11 @@ int awg_dev_address_add_owned_until(const char *name,const char *kind,int index,
  * без адреса. Сообщениями rtnetlink, а не запуском `ip`: настройку туннеля делает и починка
  * сторожа, а сторож в демоне работает без процессов на проход (docs/architecture.md, «4а») —
  * и сама настройка ядру уже идёт по netlink, так что адрес здесь ничем не особенный. */
-static void addrs_sync(const char *dev, const struct awg_conf *c) {
+static int addrs_sync(const char *dev, const struct awg_conf *c) {
     struct awg_prefix have[32];
     size_t have_n = 0;
     struct ifaddrs *ifa0 = NULL;
+    int bad = 0;
     if (getifaddrs(&ifa0) == 0) {
         for (struct ifaddrs *i = ifa0; i && have_n < 32; i = i->ifa_next) {
             if (!i->ifa_addr || strcmp(i->ifa_name, dev)) continue;
@@ -1263,9 +580,9 @@ static void addrs_sync(const char *dev, const struct awg_conf *c) {
             have[have_n++] = p;
         }
         freeifaddrs(ifa0);
-    }
+    } else bad=1;
     int index = 0;
-    if (awg_dev_link_query(dev, NULL, 0, &index) != 0) return;
+    if (awg_dev_link_query(dev, NULL, 0, &index) != 0) return -1;
     int kept[32] = {0};
     for (size_t k = 0; k < c->addr_n; k++) {
         const struct awg_prefix *w = &c->addr[k];
@@ -1276,13 +593,15 @@ static void addrs_sync(const char *dev, const struct awg_conf *c) {
         if (found) continue;
         int e = addr_msg(1, w, index);
         if (e && e != EEXIST) {
+            bad=1;
             char want[64];
             prefix_str(w, want, sizeof want);
             fprintf(stderr, LOG_W "%s: адрес %s не встал: %s\n", dev, want, strerror(e));
         }
     }
     for (size_t h = 0; h < have_n; h++)
-        if (!kept[h]) addr_msg(0, &have[h], index);
+        if (!kept[h] && addr_msg(0, &have[h], index)) bad=1;
+    return bad?-1:0;
 }
 
 /* ---- разрешение Endpoint --------------------------------------------------------------- */
@@ -1412,8 +731,12 @@ void awg_dev_state_drop(const char *dev) {
 /* ---- настройка устройства ------------------------------------------------------------ */
 
 /* Поднять и настроить устройство dev по файлу conf_path (awg.h, awg_dev_configure). */
-int awg_dev_configure(const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
+static int dev_configure(int *probe_created,const char *who, const char *dev, const char *conf_path, uint32_t fwmark,
                       const char *via, int loud, int fresh, const struct kind_name *names, size_t nn) {
+    if (device_name_reserved(dev)) {
+        if (loud) fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", who, dev);
+        return -1;
+    }
     static struct awg_conf c;         /* ~20 КБ — не на стек телефона */
     struct awg_secrets s;
     char err[256];
@@ -1455,6 +778,10 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
      * Уже стоящее устройство решает первым: устройство wireguard с файлом без обфускации так и
      * остаётся wireguard (пересоздавать его ради смены модуля значило бы рвать работающий
      * туннель без всякой пользы), а с файлом, которому нужен AmneziaWG, — пересоздаётся. */
+    for (size_t i=0; i<c.peer_n; i++) if (c.peer[i].has_relay || c.peer[i].relay_len) {
+        fprintf(stderr, LOG_W "выход %s: для RelayKey/RelayPath нужен userspace\n", who);
+        goto out;
+    }
     int needs = awg_conf_needs_awg(&c);
     uint16_t famid = 0;
     int famver = 0, is_awg = 0;
@@ -1462,6 +789,7 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
     char live_kind[32] = "";
     int index = 0;
     int lq = awg_dev_link_query(dev, live_kind, sizeof live_kind, &index);
+    if (probe_created && lq == 0) goto out; /* Never adopt an existing device for a probe. */
     if (lq == 0 && !awg_dev_ours(live_kind)) {
         fprintf(stderr, LOG_W "выход %s: устройство %s уже есть, и это не туннель ядра steer "
                         "(вид «%s») — не трогаю\n", who, dev, live_kind[0] ? live_kind : "?");
@@ -1521,6 +849,7 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
             goto out;
         }
         created = 1;
+        if(probe_created)*probe_created=1;
         if (awg_dev_link_query(dev, NULL, 0, &index) != 0) goto out;
     }
 
@@ -1546,7 +875,7 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
     cap = 65536 + 5 * AWG_MAX_ISTR;
     msg = malloc(cap);
     if (!msg) goto out;
-    size_t n = awg_build_set(msg, cap, famid, famver, is_awg, dev, &c, &s, fwmark, replace, next_seq());
+    size_t n = awg_build_set(msg, cap, famid, famver, is_awg, dev, &c, &s, fwmark, replace, ++g_seq);
     if (!n) {
         fprintf(stderr, LOG_W "выход %s: настройка не влезает в одно сообщение ядру\n", who);
         goto out;
@@ -1561,7 +890,8 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
     }
     e = link_set_up(index, mtu);
     if (e) fprintf(stderr, LOG_W "выход %s: %s не поднялось: %s\n", who, dev, strerror(e));
-    addrs_sync(dev, &c);
+    int addr_error=addrs_sync(dev, &c);
+    if (fresh && (e || addr_error)) goto out;
     sig_write(dev, &now);
     if (loud)
         fprintf(stderr, LOG_I "выход %s: %s %s (%s%s)\n", who, dev,
@@ -1569,10 +899,14 @@ int awg_dev_configure(const char *who, const char *dev, const char *conf_path, u
                 is_awg && needs ? ", с обфускацией" : "");
     rc = 0;
 out:
-    if (msg) { wipe(msg, cap); free(msg); }
+    if (msg) { steer_wipe(msg, cap); free(msg); }
     awg_secrets_wipe(&s);
     awg_conf_free(&c);
     return rc;
+}
+
+int awg_dev_configure(const char *who,const char *dev,const char *conf,uint32_t mark,const char *via,int loud,int fresh,const struct kind_name *names,size_t nn){
+    return dev_configure(NULL,who,dev,conf,mark,via,loud,fresh,names,nn);
 }
 
 /* ---- устройства подбора (steer-warpbox) -----------------------------------------------------
@@ -1610,7 +944,7 @@ static int link_to_ns(int index, int ns) {
     struct nlbuf b;
     struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC, .ifi_index = index };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                    next_seq(), &ifi, sizeof ifi);
+                                    ++g_seq, &ifi, sizeof ifi);
     nlbuf_put_u32(&b, IFLA_NET_NS_FD, (uint32_t)ns);
     return rtnl_simple(buf, msg_end(&b, nh));
 }
@@ -1622,17 +956,17 @@ static int route_default(int index) {
     struct rtmsg rt = { .rtm_family = AF_INET, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_STATIC,
                         .rtm_scope = RT_SCOPE_LINK, .rtm_type = RTN_UNICAST };
     struct nlmsghdr *nh = msg_begin(&b, buf, sizeof buf, RTM_NEWROUTE,
-                                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, next_seq(), &rt, sizeof rt);
+                                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, ++g_seq, &rt, sizeof rt);
     nlbuf_put_u32(&b, RTA_OIF, (uint32_t)index);
     return rtnl_simple(buf, msg_end(&b, nh));
 }
 
 int awg_scan_up(const char *dev, const char *conf, uint32_t fwmark, const char *over, int ns,
                 char *err, size_t en) {
-    if (awg_dev_configure(dev, dev, conf, fwmark, over, 0, 0, NULL, 0) != 0) {
+    int made=0;
+    if (dev_configure(&made, dev, dev, conf, fwmark, over, 0, 0, NULL, 0) != 0) {
         snprintf(err, en, "устройство подбора %s не поднялось (журнал выше)", dev);
-        awg_dev_link_delete(dev);
-        awg_dev_state_drop(dev);
+        if(made){awg_dev_link_delete(dev);awg_dev_state_drop(dev);}
         return -1;
     }
     if (ns < 0) return 0;
@@ -1672,6 +1006,44 @@ gone:
     return -1;
 }
 
+int awg_scan_retarget(const char *dev, const char *conf, uint32_t mark, int ns, char *err, size_t en) {
+    static struct awg_conf c;
+    struct awg_secrets s;
+    if (awg_conf_load(conf, &c, &s, err, en))
+        return -1;
+    int old = -1, fd = -1;
+    int e = ns < 0 ? EINVAL : ns_enter(ns, &old);
+    uint8_t *msg = NULL;
+    const size_t cap = 65536 + 5 * AWG_MAX_ISTR;
+    if (!e) {
+        char kind[32];
+        uint16_t fam;
+        int ver;
+        e = awg_dev_link_query(dev, kind, sizeof kind, NULL);
+        if (!e && (!awg_dev_ours(kind) || genl_family(kind, &fam, &ver)))
+            e = ENODEV;
+        int is_awg = !e && !strcmp(kind, AWG_GENL_NAME);
+        if (!e && ((is_awg && awg_conf_min_version(&c, NULL) > ver) || (!is_awg && awg_conf_needs_awg(&c)) ||
+                   resolve_peers(&c, dev, 0, 1)))
+            e = EINVAL;
+        if (!e && !(msg = malloc(cap)))
+            e = ENOMEM;
+        if (!e) {
+            /* REPLACE_PEERS removes the old peer/session before installing the new one;
+             * the interface, its addresses/routes and the UDP socket's birth namespace stay. */
+            size_t n = awg_build_set(msg, cap, fam, ver, is_awg, dev, &c, &s, mark, 1, ++g_seq);
+            e = !n ? EMSGSIZE : (fd = nl_open(NETLINK_GENERIC)) < 0 ? errno : nl_talk(fd, msg, n, NULL, NULL);
+        }
+    }
+    if (fd >= 0) close(fd);
+    ns_leave(old);
+    if (msg) { steer_wipe(msg, cap); free(msg); }
+    awg_secrets_wipe(&s);
+    awg_conf_free(&c);
+    if (e) snprintf(err, en, "%s: не сменить пира подбора: %s", dev, strerror(e));
+    return e ? -1 : 0;
+}
+
 void awg_scan_down(const char *dev, int ns) {
     int old = -1;
     if (ns >= 0 && ns_enter(ns, &old) != 0) return;
@@ -1685,7 +1057,7 @@ int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *
     int old = -1;
     if (ns >= 0 && ns_enter(ns, &old) != 0) return -1;
     char kind[32] = "";
-    static struct awg_live L;
+    static _Thread_local struct awg_live L;
     int rc = awg_dev_link_query(dev, kind, sizeof kind, NULL) == 0 && awg_dev_ours(kind) && awg_dev_live_read(dev, kind, &L) == 0
              ? 0 : -1;
     if (ns >= 0) ns_leave(old);
@@ -1703,4 +1075,20 @@ int awg_kernel_has_awg(void) {
     uint16_t id;
     int ver;
     return genl_family(AWG_GENL_NAME, &id, &ver) == 0;
+}
+
+/* Выбор до apply и при построении плана помощников. Слишком старый
+ * модуль не должен молча отбрасывать параметры нового файла. */
+int awg_dev_supports(const struct awg_conf *c) {
+    uint16_t id;
+    int ver;
+    for (size_t i=0; i<c->peer_n; i++)
+        if (c->peer[i].has_relay || c->peer[i].relay_len) return 0;
+    if (!genl_family(AWG_GENL_NAME,&id,&ver)) return ver>=awg_conf_min_version(c,NULL);
+    return !awg_conf_needs_awg(c) && !genl_family(WG_GENL_NAME_,&id,&ver);
+}
+
+int awg_dev_tun_up(const char *dev, const struct awg_conf *c) {
+    int index;
+    return awg_dev_link_query(dev,NULL,0,&index) || link_set_up(index,c->mtu) || addrs_sync(dev,c);
 }

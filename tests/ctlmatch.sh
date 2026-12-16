@@ -210,6 +210,65 @@ check "explain: тот же ответ, что у подкоманды" \
     "$("$BIN" explain 10.1.2.3 --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)" \
     "$(printf '%s' "$r" | j stdout)"
 
+# Пока nft держит explain или diag читает список, цикл должен принять следующий запрос.
+quick_version() {
+    python3 - "$tmp/s.sock" <<'PY'
+import socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(1)
+    s.connect(sys.argv[1])
+    s.sendall(b'version\n')
+    try:
+        print(int(b'"code":0' in s.recv(4096)))
+    except socket.timeout:
+        print(0)
+PY
+}
+mv "$tmp/bin/nft" "$tmp/bin/nft.orig"
+cat > "$tmp/bin/nft" <<EOF
+#!/bin/sh
+touch "$tmp/nft-started"
+read release < "$tmp/gate"
+exit 1
+EOF
+chmod +x "$tmp/bin/nft"
+mkfifo "$tmp/gate"
+ctl explain 10.1.2.3 > "$tmp/slow" &
+qpid=$!
+wait_for 'test -e "$tmp/nft-started"' 3
+check "explain ждёт nft, демон отвечает" 1 "$(quick_version)"
+timeout 3 sh -c 'echo ok > "$1"' sh "$tmp/gate"
+wait "$qpid"
+mv "$tmp/bin/nft.orig" "$tmp/bin/nft"
+
+sed 's/"kind":"interface","device":"lo"/"kind":"vless","sub_file":"\/tmp\/fixture.json"/' "$tmp/A.json" > "$tmp/spec.json"
+serve 0
+mv "$tmp/p1.lst" "$tmp/p1.save"
+mkfifo "$tmp/p1.lst"
+ctl diag > "$tmp/slow" &
+qpid=$!
+(
+    exec 3>"$tmp/p1.lst"
+    touch "$tmp/reading"
+    read release < "$tmp/gate"
+    printf '1.1.1.1 # "dns"\n' >&3
+) &
+wpid=$!
+if wait_for 'test -e "$tmp/reading"' 3; then
+    check "diag ждёт список, демон отвечает" 1 "$(quick_version)"
+    echo ok > "$tmp/gate"
+else
+    kill "$wpid" 2>/dev/null
+    check "diag начал читать список" 1 0
+fi
+wait "$wpid"
+wait "$qpid"
+check "кавычки в строке списка не ломают JSON diag" 1 \
+    "$(j stdout < "$tmp/slow" | python3 -c 'import json,sys; print(int(any(c["id"]=="resolver" for c in json.load(sys.stdin)["checks"])))' 2>/dev/null)"
+mv "$tmp/p1.save" "$tmp/p1.lst"
+cp "$tmp/A.json" "$tmp/spec.json"
+serve 0
+
 r="$(ctl vless-nodes vpn)"
 check "vless-nodes (команда плагина vless): выход vpn не вида vless — отказ подкоманды (код 2), не сервера" "2 -" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j error)"
@@ -260,12 +319,22 @@ check "после ухода четырёх сервер снова отвеча
 # сам setpriv запускает первую программу ещё с правами root. На роутере оба бинарника в /usr/sbin.
 ENGINE="$(dirname "$BIN")/steerd"
 [ -x "$ENGINE" ] || ENGINE="$BIN"
-if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1; then
+# В user namespace uid 0 может быть единственным отображённым uid: наличие
+# setpriv там не означает, что он сможет запустить клиента от имени обоих uid.
+if [ $ROOT = 1 ] && command -v setpriv >/dev/null 2>&1 &&
+   setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null &&
+   setpriv --reuid 65533 --regid 65533 --clear-groups true 2>/dev/null; then
     r="$(setpriv --reuid 65534 --regid 65534 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" status)"
     check "uid 65534 — denied" "denied" "$(printf '%s' "$r" | j error)"
     check "  и отказ записан в журнал сервера" "1" "$(grep -c 'steer\[warn\] ctl: отказ: uid 65534' "$tmp/serve.err")"
     r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" version)"
     check "uid из --allow-uid — пускается" "0" "$(printf '%s' "$r" | j code)"
+    r="$(setpriv --reuid 65533 --regid 65533 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" dns-map)"
+    check "dns-map доступен явно разрешённому uid" "0" "$(printf '%s' "$r" | j code)"
+    if setpriv --reuid 1000 --regid 1000 --clear-groups true 2>/dev/null; then
+        r="$(setpriv --reuid 1000 --regid 1000 --clear-groups "$ENGINE" ctl --socket "$tmp/s.sock" dns-map)"
+        check "dns-map закрыт для uid 1000 без --allow-uid" "denied" "$(printf '%s' "$r" | j error)"
+    fi
     # Чужой процесс стучится в цикле, и каждое соединение несёт мегабайт: демон не читает его тело
     # (раньше дочитывал до 32 МиБ на отказ), журнал получает несколько строк и счёт, а не строку на
     # каждого, и свой запрос посреди этого отвечается.
@@ -304,7 +373,7 @@ PY
         "$([ "$(cat "$tmp/flood.out" 2>/dev/null || echo 0)" -gt 0 ] && echo yes || echo no)"
     check "  после потока сервер отвечает" "0" "$(ctl version | j code)"
 else
-    echo "ctlmatch: не root или нет setpriv — проверки uid пропущены"
+    echo "ctlmatch: нет возможности запустить клиента с uid 65533 и 65534 — проверки uid пропущены"
 fi
 
 # ---- 5. apply и check -------------------------------------------------------------------
@@ -325,6 +394,13 @@ r="$(ctl apply < "$tmp/bad.json")"
 check "apply негодной спеки: отказ, saved=false" "2 false false" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j saved) $(printf '%s' "$r" | j applied)"
 check "apply негодной спеки: spec.json не тронут" "$before" "$(sum)"
+cp "$tmp/spec.json" "$tmp/saved"
+head -c 4194305 /dev/zero >>"$tmp/spec.json"
+large="$(sum)"
+check "apply без читаемой копии для отката: отказ" "ctl.saved_spec_unreadable" \
+    "$(ctl apply < "$tmp/B.json" | j code)"
+check "apply без копии для отката: прежняя спека на месте" "$large" "$(sum)"
+mv "$tmp/saved" "$tmp/spec.json"
 check "  и временных файлов не осталось" "0" "$(ls "$tmp" | grep -c 'ctl-')"
 r="$(ctl apply < "$tmp/B.json")"
 check "apply при выключенном движке: сохранена, не применена" "0 true false false" \
@@ -374,6 +450,9 @@ r="$(ctl put-file yt.lst "$tmp/f1")"
 check "put-file: код 0, имя, размер и путь" "0 yt.lst 4 $L/yt.lst" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j name) $(printf '%s' "$r" | j size) $(printf '%s' "$r" | j path)"
 check "  файл на месте с присланным содержимым" "one" "$(cat "$L/yt.lst")"
+ctl put-file yt.lst "$tmp" >/dev/null 2>&1
+check "ошибка чтения вместо EOF: клиент не отправляет пустой put-file" "one" "$(cat "$L/yt.lst")"
+cp "$tmp/f1" "$L/yt.lst"
 check "  каталог создан с правами 0700" "700" "$(stat -c %a "$L")"
 # Атомарность: замена идёт переименованием нового файла, а не записью в прежний. Жёсткая
 # ссылка на прежний файл держит его inode: запись на месте переписала бы и её.
@@ -737,6 +816,12 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link set sw1 addrgenmode none 2>/dev/null; ip link set sw2 addrgenmode none 2>/dev/null
     ip link set sw1 up; ip link set sw2 up
     ip addr add 10.9.1.1/24 dev sw1; ip addr add 10.9.2.1/24 dev sw2
+    # Выход interface на Ethernet идёт через шлюз устройства в main, а падение линка снимает
+    # статические маршруты (на роутере их возвращает netifd) — swgw возвращает их после подъёма.
+    # Посторонние префиксы дают шлюз и не меняют путь к адресам проб.
+    swgw() { ip route replace 198.51.100.0/24 via 10.9.1.2 dev sw1 2>/dev/null
+             ip route replace 198.51.101.0/24 via 10.9.2.2 dev sw2 2>/dev/null; }
+    swgw
     mkdir -p "$tmp/wstate"
     printf '{"schema":1,"outputs":{"vpn":{"kind":"interface","devices":["sw1","sw2"],"on_fail":"drop"}},'\
 '"channels":[{"name":"p","match":{"prefixes_files":["%s"]},"out":"vpn"}]}\n' "$tmp/p1.lst" > "$tmp/w.json"
@@ -775,7 +860,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     wserve 60
     wait_for 'grep -q "^vpn sw1 0$" "$tmp/wstate/active" 2>/dev/null' 5
     check "сторож: первый проход при старте — выход на первом устройстве пула" "sw1" "$(wdev)"
-    check "  таблица выхода привязана к нему" "default dev sw1 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода привязана к нему" "default via 10.9.1.2 dev sw1 onlink" "$(wtbl | sed 's/ *$//')"
     check "  проба — эхо ICMP через устройство, ответчик его получил" "1" \
         "$([ "$(echos)" -ge 1 ] && echo 1 || echo 0)"
     check "  правило пробы после пробы снято" "0" "$(ip -4 rule show | grep -c 'lookup 299')"
@@ -790,7 +875,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
         '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down"}' \
         "$(grep '"ev":"switched"' "$tmp/wsub.out")"
     check "  status из памяти демона — новое устройство" "sw2" "$(wdev)"
-    check "  таблица выхода — на новом устройстве" "default dev sw2 scope link" "$(wtbl | sed 's/ *$//')"
+    check "  таблица выхода — на новом устройстве" "default via 10.9.2.2 dev sw2 onlink" "$(wtbl | sed 's/ *$//')"
     check "  выбор отражён в файл active (его читают подкоманды) — прежним форматом" "vpn sw2 0" \
         "$(cat "$tmp/wstate/active")"
     check "  замеры и отметки оживлений на диск не пишутся" "" \
@@ -812,27 +897,28 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link del sw3
     sleep 0.5
 
-    # Упало и второе: первое в пуле оживает, пока сторож его ждёт, — revived и возврат на него.
-    before=$(wc -l < "$tmp/w.err")
+    # Упало и второе. У упавшего sw1 линк снял маршрут через шлюз: Ethernet-выход без шлюза ждёт
+    # маршрут в main и устройство не оживляет — сразу failed. Линк и шлюз вернулись — recovered.
     ip link set sw2 down
-    wait_for '[ "$(tail -n +$((before + 1)) "$tmp/w.err" | grep -c "sw1: не отвечает")" -gt 0 ]' 12
+    wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 12
+    check "сторож: у запасного нет шлюза — failed без оживления" \
+        '{"v":1,"ev":"failed","out":"vpn","from":"sw2","on_fail":"drop","why":"down"}' \
+        "$(grep '"ev":"failed"' "$tmp/wsub.out")"
+    check "  оживления не было" "" "$(grep '"ev":"revived"' "$tmp/wsub.out")"
     ip link set sw1 up
-    wait_for 'grep -q "\"ev\":\"revived\"" "$tmp/wsub.out"' 12
-    wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 5
-    check "сторож: ожившее при оживлении устройство — revived" \
-        '{"v":1,"ev":"revived","out":"vpn","dev":"sw1"}' "$(grep '"ev":"revived"' "$tmp/wsub.out")"
-    check "  и switched назад на него" \
-        '{"v":1,"ev":"switched","out":"vpn","from":"sw2","to":"sw1","why":"down"}' \
+    swgw
+    wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 12
+    check "  шлюз вернулся — switched на него" \
+        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"sw1","why":"recovered"}' \
         "$(grep '"ev":"switched"' "$tmp/wsub.out" | tail -n 1)"
     check "  status — снова первое" "sw1" "$(wdev)"
 
-    # Живых нет: sw1 недавно оживляли (отметка в памяти — не чаще раза в пять минут), sw2 ждём
-    # десять секунд — и отказ с on_fail=drop.
+    # Живых нет: sw1 упал, у sw2 нет шлюза — отказ с on_fail=drop.
     ip link set sw1 down
-    wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 25
+    wait_for '[ "$(grep -c "\"ev\":\"failed\"" "$tmp/wsub.out")" -ge 2 ]' 25
     check "сторож: живых устройств нет — failed с применённым on_fail" \
         '{"v":1,"ev":"failed","out":"vpn","from":"sw1","on_fail":"drop","why":"down"}' \
-        "$(grep '"ev":"failed"' "$tmp/wsub.out")"
+        "$(grep '"ev":"failed"' "$tmp/wsub.out" | tail -n 1)"
     check "  в таблице запрет" "blackhole default" "$(wtbl | sed 's/ *$//')"
     check "  status: устройства нет" "vpn - 0" "$(cat "$tmp/wstate/active")"
 
@@ -850,6 +936,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     # своём пространстве PID: за несколько проходов по исправной спеке он не запускает ни одного
     # процесса (номер следующего процесса там растёт только на наши собственные вызовы nspid).
     ip link set sw1 up; ip link set sw2 up
+    swgw
     # Смена operstate приходит от linkwatch с задержкой до секунды — пусть придёт прежнему демону,
     # а не новому: иначе его первый период съело бы внеочередное успокоение.
     sleep 2

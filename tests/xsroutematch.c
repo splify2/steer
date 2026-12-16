@@ -307,6 +307,9 @@ int main(void) {
             0x01, 0x03, 0x03, 0x07           /* NOP, window scale */
         };
         memcpy(syn, tmpl, sizeof(tmpl));
+        syn[6] = 0x20;
+        check("MSS: первый фрагмент без хвоста не пересчитывается", 0, xs_mss_clamp(syn, sizeof tmpl, 1387));
+        memcpy(syn, tmpl, sizeof(tmpl));
         check("MSS: 1460 при туннеле 1387 подрезан", 1, xs_mss_clamp(syn, sizeof(tmpl), 1387));
         check("MSS: поставлено ровно mtu-40", 1347, (syn[42] << 8) | syn[43]);
         check("MSS: сумма TCP сошлась", 0, tcpsum_ref(syn, sizeof(tmpl)));
@@ -401,6 +404,9 @@ int main(void) {
         memcpy(pkt, tmpl, sizeof(tmpl));
         pkt[6] = 0x00; pkt[7] = 0x10;
         uint32_t hf = xs_flow_hash(pkt, sizeof(tmpl));
+        pkt[6] = 0x20; pkt[7] = 0;
+        check("первый и последующие фрагменты идут одним путём", 1, hf == xs_flow_hash(pkt, sizeof pkt));
+        pkt[6] = 0; pkt[7] = 0x10;
         pkt[20] = 0xAA; pkt[21] = 0xBB;
         check("хеш потока: у фрагмента порты не учитываются", 1, hf == xs_flow_hash(pkt, sizeof(tmpl)));
         /* Мусор и обрезки не должны читать за буфером и обязаны давать хоть что-то. */
@@ -425,5 +431,9 @@ int main(void) {
         }
     }
 
+    struct xs_sidx full = {0};
+    for (int i = 0; i < XS_SIDX_SLOTS - 1; i++) xs_sidx_insert(&full, (uint32_t)i, 123, i);
+    check("занятый индекс допускает замену записи", 0, xs_sidx_insert(&full, 7, 123, 8));
+    check("новый индекс сессии", 8, xs_sidx_find(&full, 7, 123));
     return unit_done("xsroutematch");
 }

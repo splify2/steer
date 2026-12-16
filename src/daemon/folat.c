@@ -59,26 +59,41 @@ static long mono_s(void) {
 
 /* ---- запись latency ---------------------------------------------------------------------- */
 
-/* Разобрать строку записи. 1 — строка годна. */
-static int rec_line(const char *ln, char *o, char *k, struct folat_rec *r) {
-    int ms4 = -2, ms6 = -2;
-    int got = sscanf(ln, "%31s %31s %d %ld %d %d", o, k, &r->ms, &r->at, &ms4, &ms6);
-    if (got < 4) return 0;
-    r->ms4 = got >= 6 ? ms4 : -2;
-    r->ms6 = got >= 6 ? ms6 : -2;
-    return 1;
+static const char *probe_url(const struct output *go) {
+    const struct group_cfg *g = out_group(go);
+    return g && g->url[0] ? g->url : GROUP_URL_DEFAULT;
 }
 
-int folat_rec_get(struct fo_store *st, const char *out, const char *key, struct folat_rec *r) {
+/* Адрес проверки целиком в запись не кладём. Для вложенной группы важен
+ * именно лист, через который шла проба, а не первый член в спеке. */
+unsigned long long folat_target(const struct output *go, const char *dev) {
+    const char *url = probe_url(go);
+    unsigned long long sig = KIND_SIG_INIT;
+    kind_sig_mix(&sig, url, strlen(url));
+    kind_sig_mix(&sig, dev, strlen(dev));
+    return sig;
+}
+
+static int rec_line(const char *ln, char *o, char *k, struct folat_rec *r) {
+    return sscanf(ln, "%31s %31s %d %ld %d %d @%16llx", o, k, &r->ms, &r->at,
+                  &r->ms4, &r->ms6, &r->target) == 7;
+}
+
+int folat_rec_get(struct fo_store *st, const struct output *go, const struct output *m,
+                  const char *dev, struct folat_rec *r) {
     FILE *f = st->ops->open_r(st, "latency");
     if (!f) return 0;
+    char active[32] = "";
+    if (!dev && out_group(m)) active_get_st(st, m->name, active, sizeof(active));
+    if (!dev) dev = active[0] ? active : m->device;
+    const char *key = fog_lat_key(m);
     char ln[160], o[32], k[32];
     struct folat_rec x;
     int found = 0;
     while (fgets(ln, sizeof(ln), f))
-        if (rec_line(ln, o, k, &x) && !strcmp(o, out) && !strcmp(k, key)) { *r = x; found = 1; }
+        if (rec_line(ln, o, k, &x) && !strcmp(o, go->name) && !strcmp(k, key)) { *r = x; found = 1; }
     fclose(f);
-    return found;
+    return found && r->target == folat_target(go, dev);
 }
 
 void folat_rec_put(struct fo_store *st, const char *out, const struct output *const *m,
@@ -102,9 +117,8 @@ void folat_rec_put(struct fo_store *st, const char *out, const struct output *co
      * группы v2: у вложенной группы устройство листа меняется, а член — нет (fog_lat_key). */
     for (size_t k = 0; k < n; k++) {
         if (r[k].ms == -2 || (r[k].ms < 0 && !keep_failed)) continue;
-        fprintf(f, "%s %s %d %ld", out, fog_lat_key(m[k]), r[k].ms < 0 ? -1 : r[k].ms, r[k].at);
-        if (r[k].ms4 != -2 || r[k].ms6 != -2) fprintf(f, " %d %d", r[k].ms4, r[k].ms6);
-        fputc('\n', f);
+        fprintf(f, "%s %s %d %ld %d %d @%016llx\n", out, fog_lat_key(m[k]),
+                r[k].ms < 0 ? -1 : r[k].ms, r[k].at, r[k].ms4, r[k].ms6, r[k].target);
     }
     if (fclose(f) == 0) st->ops->put(st, "latency", buf, bn);
     free(buf);
@@ -226,7 +240,6 @@ struct folat_m *folat_member(struct loop *l, const struct spec *sp, const struct
     *ms6 = v6 ? -1 : -2;
     if (g_latency_probe) { *ms4 = g_latency_probe(sp, go, dev); *ms6 = -2; return NULL; }
     if (!device_present(dev)) return NULL;
-    const struct group_cfg *g = out_group(go);
     uint32_t mark = m && spec_out_idx(sp, m) != (size_t)-1 ? m->mark : 0;
     const struct output *o = out_for_device(sp, m && mark ? m : go, dev);
     const struct kind_ops *k = kind_of(o);
@@ -239,7 +252,7 @@ struct folat_m *folat_member(struct loop *l, const struct spec *sp, const struct
         v6 = 0;
         *ms6 = -2;
     }
-    const char *url = g && g->url[0] ? g->url : GROUP_URL_DEFAULT;
+    const char *url = probe_url(go);
     struct folat_m *fm = calloc(1, sizeof(*fm));
     if (!fm) return NULL;
     fm->cb = cb;
@@ -283,6 +296,11 @@ void folat_member_cancel(struct folat_m *fm) {
 
 /* ---- расписание ------------------------------------------------------------------------------ */
 
+struct fl_target {
+    char key[32], dev[32];
+    uint32_t mark;
+};
+
 struct fl_grp {
     int used;
     char name[32];
@@ -297,7 +315,8 @@ struct fl_grp {
     int running;
     size_t n, k;
     /* По числу членов на момент начала замера (fl_alloc): раньше — массивы на 16. */
-    char (*key)[32];
+    char url[sizeof(((struct group_cfg *)0)->url)];
+    struct fl_target *target;
     unsigned char *todo;              /* по байту на члена: мерить ли */
     int v6;
     int *ms4, *ms6;
@@ -314,14 +333,14 @@ struct folat {
 
 /* Массивы замера на n членов. 0 — есть; -1 — нет памяти. */
 static int fl_alloc(struct fl_grp *g, size_t n) {
-    free(g->key); free(g->todo); free(g->ms4); free(g->ms6);
-    g->key = NULL; g->todo = NULL; g->ms4 = g->ms6 = NULL;
+    free(g->target); free(g->todo); free(g->ms4); free(g->ms6);
+    g->target = NULL; g->todo = NULL; g->ms4 = g->ms6 = NULL;
     if (!n) return 0;
-    g->key = calloc(n, sizeof(*g->key));
+    g->target = calloc(n, sizeof(*g->target));
     g->todo = calloc(n, 1);
     g->ms4 = calloc(n, sizeof(int));
     g->ms6 = calloc(n, sizeof(int));
-    return g->key && g->todo && g->ms4 && g->ms6 ? 0 : -1;
+    return g->target && g->todo && g->ms4 && g->ms6 ? 0 : -1;
 }
 
 /* Кандидаты группы go — массив в куче (free вызывающему); *n — сколько. NULL при n == 0 и без
@@ -379,12 +398,25 @@ static void fl_abort(struct fl_grp *g) {
     g->running = 0;
 }
 
-/* Члены группы go сейчас те же, что в начале замера? */
-static int fl_same(const struct fl_grp *g, const struct output *const *cand, size_t n) {
-    if (n != g->n) return 0;
-    for (size_t k = 0; k < n; k++)
-        if (strcmp(fog_lat_key(cand[k]), g->key[k])) return 0;
-    return 1;
+/* Для вложенной группы берём устройство выбранного листа. При apply имена
+ * могут сохраниться, а URL, метки и сами пути — смениться посреди замера. */
+static void fl_device(const struct fl_grp *g, const struct output *go, const struct output *m,
+                      char *dev, size_t n) {
+    dev[0] = 0;
+    if (group_named(out_group(go))) active_get_st(g->f->c.st, m->name, dev, n);
+    if (!dev[0]) snprintf(dev, n, "%s", m->device);
+}
+
+static int fl_same(const struct fl_grp *g, const struct output *go, const struct output *m, size_t k) {
+    const struct fl_target *t = &g->target[k];
+    if (strcmp(fog_lat_key(m), t->key) || m->mark != t->mark) return 0;
+    if (!g->todo[k]) return 1;
+    /* После apply active ещё может указывать на прежнее устройство листа.
+     * У вложенной группы, напротив, устройство выбирает сам сторож. */
+    if (!out_group(m) && strcmp(m->device, t->dev)) return 0;
+    char dev[32];
+    fl_device(g, go, m, dev, sizeof(dev));
+    return !strcmp(dev, t->dev);
 }
 
 static void fl_finish(struct fl_grp *g) {
@@ -394,8 +426,15 @@ static void fl_finish(struct fl_grp *g) {
     const struct output *go = fl_group(sp, g->name);
     size_t cn = 0;
     const struct output **cand = go ? fl_cands(sp, go, &cn) : NULL;
-    if (!go || !cand || !fl_same(g, cand, cn)) { free(cand); fl_rearm(g, go); return; }
+    if (!go || !cand) { free(cand); fl_rearm(g, go); return; }
     const struct group_cfg *gc = out_group(go);
+    int same = cn == g->n && !strcmp(g->url, gc->url);
+    for (size_t k = 0; same && k < cn; k++) same = fl_same(g, go, cand[k], k);
+    if (!same || g->v6 != folat_want_v6(sp, go, g->todo)) {
+        free(cand);
+        fl_rearm(g, go);
+        return;
+    }
     int *score = malloc(g->n * sizeof(int));
     struct folat_rec *rec = malloc(g->n * sizeof(*rec));
     if (!score || !rec) { free(score); free(rec); free(cand); fl_rearm(g, go); return; }
@@ -414,6 +453,7 @@ static void fl_finish(struct fl_grp *g) {
         rec[k].ms4 = mine && g->v6 ? g->ms4[k] : -2;
         rec[k].ms6 = mine && g->v6 ? g->ms6[k] : -2;
         rec[k].at = now;
+        rec[k].target = folat_target(go, g->target[k].dev);
         if (!mine) score[k] = -1;
     }
     folat_rec_put(f->c.st, g->name, cand, rec, g->n, 1);
@@ -466,27 +506,22 @@ static void fl_next(struct fl_grp *g) {
         }
         const struct spec *sp = f->c.spec(f->c.arg);
         const struct output *go = fl_group(sp, g->name);
-        size_t cn = 0;
-        const struct output **cand = go ? fl_cands(sp, go, &cn) : NULL;
-        if (!go || !cand || !fl_same(g, cand, cn)) {
-            free(cand);
+        /* Перед очередной пробой сверяем только её цель. Перед записью
+         * fl_finish проверит весь круг, включая уже измеренных членов. */
+        if (!go || out_members_n(sp, go) != g->n || strcmp(g->url, out_group(go)->url) ||
+            !fl_same(g, go, out_member(sp, go, k), k)) {
             g->running = 0;
             fl_rearm(g, go);
             return;
         }
-        const struct output *m = cand[k];
-        free(cand);                       /* m — указатель в спеку, не в этот массив */
-        /* Устройство именованного члена — то, что выбрал его проход (запись active; у вложенной
-         * группы — её лист); безымянного — его собственное. */
-        char dev[32] = "";
-        if (group_named(out_group(go))) active_get_st(f->c.st, m->name, dev, sizeof(dev));
+        const struct output *m = out_member(sp, go, k);
+        const char *dev = g->target[k].dev;
         if (!strcmp(dev, "-")) {
             g->ms4[k] = -1;
             g->ms6[k] = g->v6 ? -1 : -2;
             g->k++;
             continue;
         }
-        if (!dev[0]) snprintf(dev, sizeof(dev), "%s", m->device);
         int a4, a6;
         g->fm = folat_member(f->c.l, sp, go, m, dev, f->c.hs ? f->c.hs(f->c.arg) : NULL, g->v6,
                              fl_member_cb, g, &a4, &a6);
@@ -521,7 +556,13 @@ static void fl_timer(struct loop *l, struct loop_timer *t, void *arg) {
     } else {
         memset(g->todo, 1, cn);
     }
-    for (size_t k = 0; k < g->n; k++) snprintf(g->key[k], sizeof(g->key[k]), "%s", fog_lat_key(cand[k]));
+    snprintf(g->url, sizeof(g->url), "%s", out_group(go)->url);
+    for (size_t k = 0; k < g->n; k++) {
+        struct fl_target *target = &g->target[k];
+        snprintf(target->key, sizeof(target->key), "%s", fog_lat_key(cand[k]));
+        target->mark = cand[k]->mark;
+        if (g->todo[k]) fl_device(g, go, cand[k], target->dev, sizeof(target->dev));
+    }
     g->v6 = folat_want_v6(sp, go, g->todo);
     g->k = 0;
     g->running = 1;
@@ -539,7 +580,7 @@ struct folat *folat_new(const struct folat_conf *c) {
 static void fl_free(struct fl_grp *g) {
     fl_abort(g);
     loop_timer_free(g->tm);
-    free(g->key); free(g->todo); free(g->ms4); free(g->ms6);
+    free(g->target); free(g->todo); free(g->ms4); free(g->ms6);
     memset(g, 0, sizeof(*g));
 }
 
@@ -574,7 +615,7 @@ static int fl_unmeasured(struct folat *f, const struct spec *sp, const struct ou
     if (fog_groups_alive(f->c.st, sp, go, al))
         for (size_t k = 0; k < n && !bad; k++) {
             struct folat_rec rc;
-            if (al[k] && (!folat_rec_get(f->c.st, go->name, fog_lat_key(out_member(sp, go, k)), &rc) ||
+            if (al[k] && (!folat_rec_get(f->c.st, go, out_member(sp, go, k), NULL, &rc) ||
                           rc.ms < 0))
                 bad = 1;
         }
@@ -607,7 +648,8 @@ void folat_sync(struct folat *f) {
             fl_rearm(slot, go);
             g = slot;
             for (size_t s = 0; s < f->g_n; s++) if (f->g[s] == slot) gi = s;
-        } else if (!g->running && !loop_timer_armed(g->tm)) {
+        } else if (!g->running && (!loop_timer_armed(g->tm) ||
+                                   g->due > loop_now_ms() + fl_interval_ms(go))) {
             fl_rearm(g, go);
         }
         /* Замер проходом (первый после старта, член ожил) мог не удаться у живого члена — и тогда

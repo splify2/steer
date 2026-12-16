@@ -83,13 +83,18 @@ int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, in
     if (hs_ms) *hs_ms = (int)(now_ms() - t0);
 
     static const char req[] = "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n";
-    int sr = ops->send(n, sess, &k, 0, (const unsigned char *)req, sizeof(req) - 1);
-    if (sr == SEND_FATAL) { snprintf(why, why_n, "запрос не ушёл"); rc = TR_EIO; goto out; }
+    int sr = SEND_AGAIN;
 
     static __thread unsigned char buf[TUNNEL_BUF];
     int64_t deadline = now_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
     int ok = 0;
     for (;;) {
+        /* Чтение может открыть окно HTTP/2 без единого байта ответа.
+         * SEND_AGAIN оставляет весь запрос у нас, повторить его обязаны мы. */
+        if (sr == SEND_AGAIN) {
+            sr = ops->send(n, sess, &k, 0, (const unsigned char *)req, sizeof(req) - 1);
+            if (sr == SEND_FATAL) { snprintf(why, why_n, "запрос не ушёл"); rc = TR_EIO; goto out; }
+        }
         const unsigned char *data = NULL;
         size_t got = 0;
         int rr = ops->read(sess, buf, sizeof buf, &data, &got);
@@ -98,9 +103,11 @@ int px_probe(const struct px_node *n, int timeout_s, char *why, size_t why_n, in
             snprintf(why, why_n, "ответ не по протоколу"); rc = PX_EPROTO; goto out;
         }
         if (ok) break;
-        if (now_ms() >= deadline) break;
+        int64_t left = deadline - now_ms();
+        if (left <= 0) break;
+        if (got || ops->has_data(sess)) continue;
         struct pollfd pw = { .fd = ops->fd(sess), .events = POLLIN, .revents = 0 };
-        poll(&pw, 1, 200);
+        poll(&pw, 1, left < 200 ? (int)left : 200);
     }
     if (!ok) { snprintf(why, why_n, "сервер не прислал данных"); rc = TR_EIO; goto out; }
     snprintf(why, why_n, "ok");

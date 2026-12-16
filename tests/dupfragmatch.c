@@ -3,6 +3,7 @@
  * SOCK_SEQPACKET, она хранит границы отправок, так что видно, сколько раз и по сколько байт писали.
  * Рукопожатие с настоящим сервером — tests/dnsfrag.sh. Устройство проверяемого — src/dnsd/dupdial.c. */
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include "tabfmt.h"
 #include "unit.h"
@@ -36,11 +37,7 @@ static size_t mk_hello(unsigned char *b, const char *sni) {
     return o;
 }
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
+static int64_t mono_ms(void) { return steer_mono_ms(); }
 
 /* Отправить и собрать, что вышло, по отправкам. */
 static int sent(const unsigned char *h, size_t n, int frag, unsigned char msg[2][4096], ssize_t len[2],
@@ -110,7 +107,7 @@ int main(void) {
     {
         int sv[2];
         socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
-        long t0 = mono_ms();
+        int64_t t0 = mono_ms();
         dup_hello_send(sv[0], h, n, 1);
         long took = mono_ms() - t0;
         check("  между отправками пауза не меньше 1 мс (ушло за >= 1 мс, не за 100)", 1, took >= 1 && took < 100);
@@ -169,7 +166,7 @@ int main(void) {
           strstr(txt, "|1.1.1.1|-|frag\n") != NULL && strstr(txt, "|8.8.8.8|-|frag\n") != NULL);
     check("  у p и o поля нет (прежний формат до байта)", 1, strstr(txt, "|192.0.2.1|-\n") != NULL);
     for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);
-    memset(g_dch, 0, g_dch_cap * sizeof(*g_dch));
+    if (g_dch) memset(g_dch, 0, g_dch_cap * sizeof(*g_dch));
     g_dch_n = 0;
     check("  таблица разбирается", 0, tabfmt_parse(txt, tn));
     int fr[4] = {0}, nfr = 0;

@@ -17,11 +17,13 @@
  * (struct plugin.why); остальные плагины работают. Виды выключенного плагина реестр помнит —
  * отказ скажет не «неизвестный kind», а «плагин X отключён: …». */
 #define _GNU_SOURCE
+#include <time.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/netlink.h>
 #include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -39,10 +41,11 @@
 #include "plugutil.h"
 #include "module.h"
 #include "ynode.h"
-#include "plugmanifest.h"
+#include "utf8text.h"
 #include "offkinds.h"
 #include "ir.h"
 #include "marks.h"
+#include "torrent.h"
 #include "jsonw.h"
 #include "rtnl.h"
 
@@ -111,10 +114,12 @@ static int ver_parse(const char *s, long v[3], const char **end) {
     char *e;
     v[0] = v[1] = v[2] = 0;
     if (!isdigit((unsigned char)*s)) return -1;
-    v[0] = strtol(s, &e, 10);
-    if (*e == '.' && isdigit((unsigned char)e[1])) {
-        v[1] = strtol(e + 1, &e, 10);
-        if (*e == '.' && isdigit((unsigned char)e[1])) v[2] = strtol(e + 1, &e, 10);
+    for (int i = 0; i < 3; i++) {
+        errno = 0;
+        v[i] = strtol(s, &e, 10);
+        if (errno == ERANGE) return -1;
+        if (*e != '.' || !isdigit((unsigned char)e[1])) break;
+        s = e + 1;
     }
     if (end) *end = e;
     return 0;
@@ -144,15 +149,11 @@ static int cmp_one(const char *c, size_t n, const long have[3]) {
     if (!strcmp(op, ">")) return ver_cmp(have, want) > 0;
     if (!strcmp(op, "<=")) return ver_cmp(have, want) <= 0;
     if (!strcmp(op, "<")) return ver_cmp(have, want) < 0;
-    long hi[3] = { want[0], want[1], want[2] };
-    if (op[0] == '~' || want[0] == 0) {
-        if (op[0] == '^' && want[0] == 0 && want[1] == 0) hi[2]++;
-        else if (op[0] == '^' && want[0] == 0) hi[1]++, hi[2] = 0;
-        else hi[1]++, hi[2] = 0;
-    } else {
-        hi[0]++, hi[1] = hi[2] = 0;
-    }
-    return ver_cmp(have, want) >= 0 && ver_cmp(have, hi) < 0;
+    /* Сравниваем неизменную часть версии: верхняя граница +1 не всегда помещается в long. */
+    if (ver_cmp(have, want) < 0 || have[0] != want[0]) return 0;
+    if (op[0] == '^' && want[0]) return 1;
+    if (have[1] != want[1]) return 0;
+    return op[0] == '~' || want[1] || have[2] == want[2];
 }
 
 /* Диапазон «^1.0», «>=1.2 <2», «^1.0 || ^2.0» против версии. -1 — диапазон не разобран. */
@@ -333,6 +334,46 @@ static const struct { const char *name; unsigned bit; } CAPS[] = {
 
 static void plugin_kind_ops_init(struct plugin_kind *k);
 
+/* Decimal packet bounds and hexadecimal masks; uint32_t also on 32-bit musl. */
+static int queue_value(const struct ynode *q, const char *key, uint32_t max, uint32_t *out) {
+    const char *s = m_str(q, key);
+    if (!s || !isdigit((unsigned char)*s)) return -1;
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 0);
+    if (errno || *end || !v || v > max) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* Список строк: x-when-set, значения x-when и x-needs, also у x-ref. */
+static int str_list_ok(const struct ynode *n, int nonempty) {
+    if (!n || n->kind != YN_SEQ || (nonempty && !ynode_len(n))) return 0;
+    for (size_t i = 0; i < ynode_len(n); i++)
+        if (ynode_at(n, i)->kind != YN_SCALAR) return 0;
+    return 1;
+}
+
+/* Схемой пользуются и подсказки, ещё до проверки ключей конкретного выхода. */
+static int schema_shape(const struct ynode *s) {
+    if (!s || s->kind != YN_MAP) return 0;
+    const struct ynode *ty = ynode_get(s, "type"), *props = ynode_get(s, "properties");
+    if (ty && ty->kind != YN_SCALAR && !str_list_ok(ty, 1)) return 0;
+    if (ynode_get(s, "x-path") && !m_str(s, "x-path")) return 0;
+    const char *const scalar[] = { "minimum", "maximum", "const", NULL };
+    for (size_t i = 0; scalar[i]; i++) {
+        const struct ynode *n = ynode_get(s, scalar[i]);
+        if (n && n->kind != YN_SCALAR) return 0;
+    }
+    const struct ynode *req = ynode_get(s, "required"), *en = ynode_get(s, "enum");
+    if ((req && !str_list_ok(req, 0)) || (en && !str_list_ok(en, 0))) return 0;
+    if (props && props->kind != YN_MAP) return 0;
+    for (size_t i = 0; props && i < ynode_len(props); i++)
+        if (!schema_shape(ynode_val_at(props, i))) return 0;
+    const struct ynode *items = ynode_get(s, "items");
+    return !items || schema_shape(items);
+}
+
 static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode *kn, char *why, size_t wn) {
     const char *name = m_str(kn, "name");
     if (!name || !*name) { snprintf(why, wn, "вид без имени"); return NULL; }
@@ -407,11 +448,18 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
         k->schema_doc = ydoc_parse_buf(txt, n, path, &e);
         free(txt);
         if (!k->schema_doc) {
-            snprintf(why, wn, "вид %s: %s", name, e.msg);
+            int off = snprintf(why, wn, "вид %s: ", name);
+            if (off >= 0 && (size_t)off < wn)
+                utf8_text_copy(why + off, wn - (size_t)off, e.msg);
             kind_free(k);
             return NULL;
         }
         k->schema = ydoc_root(k->schema_doc);
+        if (!schema_shape(k->schema)) {
+            snprintf(why, wn, "вид %.128s: неверная структура схемы %.300s", name, path);
+            kind_free(k);
+            return NULL;
+        }
         k->schema_path = strdup(path);
         /* x-watch (manifest.md, «Слова схемы»): ключ-путь (x-path), содержимое файла которого помощник
          * читает при старте — подпись перезапуска берёт и его (подписка обновилась — клиент
@@ -476,6 +524,21 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
         if ((r = ynode_get(res, "ports")) && ynode_long(r, &rv) == 0 && rv >= 0) k->res_ports = (unsigned)rv;
         if ((r = ynode_get(res, "queues")) && ynode_long(r, &rv) == 0 && rv >= 0) k->res_queues = (unsigned)rv;
     }
+    const struct ynode *q = ynode_get(kn, "queue_handler");
+    if (q && (q->kind != YN_MAP || ynode_len(q) != 5 || k->impl_core || !k->helper.prog ||
+              !(k->caps & KC_MARK) || !(k->caps & KC_CTMARK) || (k->caps & KC_DEVICE) || k->res_queues != 2 ||
+              queue_value(q, "original_packets", 65535, &k->queue.original) ||
+              queue_value(q, "reply_packets", 65535, &k->queue.reply) ||
+              queue_value(q, "watch_packets", 65535, &k->queue.watch) ||
+              queue_value(q, "probe_bit", UINT32_MAX, &k->queue.probe) ||
+              queue_value(q, "generated_mask", UINT32_MAX, &k->queue.generated) ||
+              k->queue.original >= k->queue.watch || k->queue.reply >= k->queue.watch ||
+              (k->queue.probe & (k->queue.probe - 1)) || (k->queue.probe & k->queue.generated) ||
+              ((k->queue.probe | k->queue.generated) & STEER_MARK_MASK))) {
+        snprintf(why, wn, "вид %s: неверный queue_handler (метки, окна пакетов, свойства или очереди)", name);
+        kind_free(k);
+        return NULL;
+    }
     k->desc = xdup(m_str(kn, "description"));
     if (!k->desc) k->desc = xdup(pl->desc);
     /* health (manifest.md, kinds[]): events — здоровье и задержку выхода судит помощник своими up и
@@ -532,7 +595,7 @@ static int plugin_load(const char *root, const char *dirname, struct plugin *p, 
     struct err e;
     memset(&e, 0, sizeof(e));
     struct ydoc *d = ydoc_parse_buf(txt, n, path, &e);
-    if (!d) { snprintf(why, sizeof(why), "plugin.json не читается: %s", e.msg); goto bad; }
+    if (!d) { snprintf(why, sizeof(why), "plugin.json не читается: %.460s", e.msg); goto bad; }
     const struct ynode *root_n = ydoc_root(d);
     const char *id = m_str(root_n, "id"), *ver = m_str(root_n, "version");
     if (!id || !ver) { snprintf(why, sizeof(why), "plugin.json: нужны id и version"); ydoc_free(d); goto bad; }
@@ -553,17 +616,7 @@ static int plugin_load(const char *root, const char *dirname, struct plugin *p, 
             if (nm0 && vec_add(&p->kind_names, &p->kind_names_n, nm0) != 0) { ydoc_free(d); return -1; }
         }
     }
-    /* Installation is not the only entry path: embedded manifests and manually
-     * placed directories reach this loader too. Reject new contracts before
-     * registering kinds, commands, services or hooks; never fall back to legacy. */
-    const char *contract_why = plugin_legacy_contract_why(root_n);
-    if (contract_why) {
-        snprintf(why, sizeof(why), "%s", contract_why);
-        ydoc_free(d);
-        goto bad;
-    }
-    const struct ynode *compat_map = ynode_get(root_n, "compat");
-    const struct ynode *compat = ynode_get(compat_map, "steer-api");
+    const struct ynode *compat = ynode_get(ynode_get(root_n, "compat"), "steer-api");
     if (st && st->kind == YN_MAP && ynode_len(st)) {
         if (!compat || compat->kind != YN_SCALAR) {
             snprintf(why, sizeof(why), "нет compat.steer-api — несовместим с ядром (steer-api %s)", STEER_API_VERSION);
@@ -647,6 +700,11 @@ static int plugin_load(const char *root, const char *dirname, struct plugin *p, 
             if (ynode_get(ctl, "optional") && ynode_long(ynode_get(ctl, "optional"), &tv) == 0) c->ctl_optional = (int)tv;
             int lk = 0;
             if (ynode_get(ctl, "lock") && ynode_bool(ynode_get(ctl, "lock"), &lk) == 0) c->ctl_lock = lk;
+            const char *ctx = m_str(ctl,"context");
+            if (ynode_get(ctl,"context") && (!ctx || strcmp(ctx,"owner") || cf)) {
+                snprintf(why,sizeof why,"%s: ctl.context требует owner без conf",nm); ydoc_free(d); goto bad;
+            }
+            c->ctl_context = ctx != NULL;
             const char *body = m_str(ctl, "body");
             if (body && !strcmp(body, "file")) {
                 c->ctl_body_max = 16L * 1024 * 1024;
@@ -1181,7 +1239,7 @@ static int is_plain_num(const struct ynode *v, int integer) {
     long l;
     if (v->kind != YN_SCALAR || v->style != YS_PLAIN) return 0;
     if (ynode_long(v, &l) == 0) return 1;
-    if (integer || !*v->str) return 0;
+    if (integer || !*v->str || v->str[strspn(v->str, "+-0123456789.eE")]) return 0;
     char *end;
     strtod(v->str, &end);
     return !*end;
@@ -1192,7 +1250,19 @@ static void sch_scalar_json(struct sbuf *b, const struct ynode *v, const char *t
     if (!strcmp(t, "string")) { sb_json(b, v->str); return; }
     if (!strcmp(t, "boolean")) { int x = 0; ynode_bool(v, &x); sb_str(b, x ? "true" : "false"); return; }
     if (!strcmp(t, "null")) { sb_str(b, "null"); return; }
-    sb_str(b, v->str);              /* integer, number */
+    /* Без округления дроби: +002, .75 и 1.e2 в JSON пишутся 2, 0.75 и 1.0e2. */
+    const char *s = v->str;
+    if (*s == '-') sb_str(b, "-");
+    if (*s == '-' || *s == '+') s++;
+    while (*s == '0' && isdigit((unsigned char)s[1])) s++;
+    if (*s == '.') sb_str(b, "0");
+    const char *dot = strchr(s, '.');
+    if (dot && !isdigit((unsigned char)dot[1])) {
+        sb_put(b, s, (size_t)(dot + 1 - s));
+        sb_str(b, "0");
+        s = dot + 1;
+    }
+    sb_str(b, s);
 }
 
 /* Какой тип у скаляра без type в схеме: по записи (как строки JSON без кавычек читает YAML). */
@@ -1213,12 +1283,18 @@ static int scalar_eq(const struct ynode *a, const struct ynode *b) {
     return a->kind == YN_SCALAR && b->kind == YN_SCALAR && !strcmp(a->str, b->str);
 }
 
-/* Список строк: x-when-set, значения x-when и x-needs, also у x-ref. */
-static int str_list_ok(const struct ynode *n, int nonempty) {
-    if (!n || n->kind != YN_SEQ || (nonempty && !ynode_len(n))) return 0;
-    for (size_t i = 0; i < ynode_len(n); i++)
-        if (ynode_at(n, i)->kind != YN_SCALAR) return 0;
-    return 1;
+/* Для объединения типов различаем индекс 2 и имя "2"; сравниваем числа по значению. */
+static int integer_or_string(const struct ynode *ty) {
+    return type_has(ty, "integer") && type_has(ty, "string");
+}
+
+static int item_eq(const struct ynode *a, const struct ynode *b, int mixed) {
+    if (mixed) {
+        long x, y;
+        int ax = ynode_long(a, &x) == 0, by = ynode_long(b, &y) == 0;
+        if (ax || by) return ax && by && x == y;
+    }
+    return scalar_eq(a, b);
 }
 
 /* Отображение «значение → [соседи]»: x-when и x-needs. */
@@ -1275,18 +1351,18 @@ static int sch_path(struct sch *c, const struct ynode *sch, const struct ynode *
     const char *xp = m_str(sch, "x-path");
     char abs[PATH_MAX];
     const char *s = v->str;
-    if (!strcmp(xp, "abs")) {
+    const char *base = NULL;
+    if (xp && !strcmp(xp, "etc")) base = c->etc;
+    else if (xp && !strcmp(xp, "conf")) base = c->conf;
+    else if (xp && !strcmp(xp, "abs")) {
         if (s[0] != '/') return sch_fail(c, v, path, "schema.abs_path", "«%s» — нужен абсолютный путь файла", s);
-        snprintf(abs, sizeof(abs), "%s", s);
-    } else if (s[0] == '/') {
-        snprintf(abs, sizeof(abs), "%s", s);
-    } else if (!strcmp(xp, "etc")) {
-        snprintf(abs, sizeof(abs), "%s/%s", c->etc, s);
-    } else if (!strcmp(xp, "conf")) {
-        snprintf(abs, sizeof(abs), "%s/%s", c->conf, s);
     } else {
-        return sch_fail(c, sch, path, "schema.xpath_word", "x-path — etc, conf или abs, а не «%s»", xp);
+        return sch_fail(c, sch, path, "schema.xpath_word", "x-path — etc, conf или abs, а не «%s»", xp ? xp : "");
     }
+    int n = s[0] == '/' || !base ? snprintf(abs, sizeof(abs), "%s", s) :
+                                    snprintf(abs, sizeof(abs), "%s/%s", base, s);
+    if (n < 0 || (size_t)n >= sizeof(abs))
+        return sch_fail(c, v, path, "schema.path_long", "слишком длинный путь файла");
     sb_json(dst, abs);
     return 0;
 }
@@ -1359,13 +1435,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             if (put++) sb_str(c->out, ",");
             sb_json(c->out, pk->str);
             sb_str(c->out, ":");
-            if (df->kind == YN_SCALAR) {
-                const struct ynode *pt = ynode_get(ps, "type");
-                const char *t = pt && pt->kind == YN_SCALAR ? pt->str : scalar_infer(df);
-                if (ynode_get(ps, "x-path")) {
-                    if (sch_path(c, ps, df, np, c->out)) return -1;
-                } else sch_scalar_json(c->out, df, t);
-            } else sb_str(c->out, df->kind == YN_SEQ ? "[]" : "{}");
+            snprintf(np, sizeof(np), "%s%s%s", path, *path ? "." : "", pk->str);
+            if (sch_node(c, ps, df, np)) return -1;
         }
         sb_str(c->out, "}");
         return 0;
@@ -1380,6 +1451,7 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             return sch_fail(c, v, path, "schema.list_max", "в списке %zu элементов, а можно не больше %ld", v->len, l);
         const struct ynode *items = ynode_get(sch, "items");
         const struct ynode *uq = ynode_get(sch, "uniqueItems");
+        int mixed = integer_or_string(ynode_get(items, "type"));
         int uniq = 0;
         if (uq) ynode_bool(uq, &uniq);
         sb_str(c->out, "[");
@@ -1388,7 +1460,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             snprintf(np, sizeof(np), "%s[%zu]", path, i);
             if (uniq)
                 for (size_t j = 0; j < i; j++)
-                    if (scalar_eq(it, ynode_at(v, j))) return sch_fail(c, it, np, "schema.list_dup", "«%s» уже есть в списке", it->str);
+                    if (item_eq(it, ynode_at(v, j), mixed))
+                        return sch_fail(c, it, np, "schema.list_dup", "«%s» уже есть в списке", it->str);
             if (i) sb_str(c->out, ",");
             if (items) { if (sch_node(c, items, it, np)) return -1; }
             else if (it->kind == YN_SCALAR) sch_scalar_json(c->out, it, scalar_infer(it));
@@ -1421,7 +1494,14 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
         static const char *const ORD[] = { "boolean", "integer", "number", "null", "string", NULL };
         for (size_t i = 0; ORD[i] && !want; i++) {
             if (!type_has(ty, ORD[i])) continue;
-            if (!strcmp(ORD[i], "string")) { if (!(v->style == YS_PLAIN && ynode_is_null(v))) want = "string"; }
+            if (!strcmp(ORD[i], "string")) {
+                if (v->style == YS_PLAIN && ynode_is_null(v)) continue;
+                if (integer_or_string(ty) && v->style == YS_PLAIN) {
+                    int b;
+                    if (ynode_bool(v, &b) == 0 || (strchr("0123456789.+-", v->str[0]) && is_plain_num(v, 0))) continue;
+                }
+                want = "string";
+            }
             else if (!strcmp(ORD[i], "boolean")) { int x; if (v->style == YS_PLAIN && ynode_bool(v, &x) == 0) want = "boolean"; }
             else if (!strcmp(ORD[i], "integer")) { if (is_plain_num(v, 1)) want = "integer"; }
             else if (!strcmp(ORD[i], "number")) { if (is_plain_num(v, 0)) want = "number"; }
@@ -1432,6 +1512,7 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
             const char *what = !strcmp(t, "integer") ? "целое число" : !strcmp(t, "number") ? "число" :
                                !strcmp(t, "boolean") ? "true или false" : !strcmp(t, "string") ? "строка" :
                                !strcmp(t, "null") ? "пусто" : "значение";
+            if (integer_or_string(ty)) what = "целое число или строка";
             return sch_fail(c, v, path, "schema.need_what", "«%s» — нужно: %s", v->str, what);
         }
     } else want = scalar_infer(v);
@@ -1452,7 +1533,8 @@ static int sch_node(struct sch *c, const struct ynode *sch, const struct ynode *
     if (cs && !scalar_eq(v, cs)) return sch_fail(c, v, path, "schema.need_const", "«%s» — нужно «%s»", v->str, cs->str);
     long lim;
     const struct ynode *l;
-    if ((!strcmp(want, "string")) ) {
+    if (!strcmp(want, "string")) {
+        ynode_note_text(v);
         size_t len = 0;
         for (const char *q = v->str; *q; q++) if (((unsigned char)*q & 0xC0) != 0x80) len++;
         if ((l = ynode_get(sch, "minLength")) && ynode_long(l, &lim) == 0 && (long)len < lim)
@@ -1668,6 +1750,13 @@ static void plugin_env(const struct plugin *pl, const struct plugin_prog *p) {
 
 /* ---- подстановки (steer-api.md, 1.3) ------------------------------------------------------- */
 
+static size_t resource_index(const char *s) {
+    char *end;
+    errno = 0;
+    unsigned long i = strtoul(s, &end, 10);
+    return end != s && !*end && !errno && i < 65536 ? (size_t)i : SIZE_MAX;
+}
+
 /* Подстановки в строке s: {out}, {conf}, {plugin_dir}, {plugin_conf}, {plugin_state}, {out_mark},
  * {out_table}, {steer_mask}, {tcp_port}, {mark}/{mark<N>}/{port<N>}/{queue<N>} (ресурсы плагина),
  * {out_port<N>} и {out_queue<N>} (ресурсы выхода); {{ и }} — буквальные скобки. o может быть NULL (подстановки выхода тогда — отказ).
@@ -1703,7 +1792,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
         else if (o && !strcmp(name, "out_table")) sb_printf(&b, "%d", o->table);
         else if (o && !strcmp(name, "tcp_port")) sb_printf(&b, "%d", out_tcp_port(o));
         else if (o && !strncmp(name, "out_port", 8) && isdigit((unsigned char)name[8])) {
-            size_t i = (size_t)atoi(name + 8);
+            size_t i = resource_index(name + 8);
             if (!kind_of(o)->plugin || i >= o->plg.ports_n) {
                 snprintf(why, wn, "{%s}: у выхода %s нет порта с номером %zu", name, o->name, i);
                 free(b.p);
@@ -1711,7 +1800,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
             }
             sb_printf(&b, "%u", o->plg.ports[i]);
         } else if (o && !strncmp(name, "out_queue", 9) && isdigit((unsigned char)name[9])) {
-            size_t i = (size_t)atoi(name + 9);
+            size_t i = resource_index(name + 9);
             if (!kind_of(o)->plugin || i >= o->plg.queues_n) {
                 snprintf(why, wn, "{%s}: у выхода %s нет очереди с номером %zu", name, o->name, i);
                 free(b.p);
@@ -1735,7 +1824,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
                 else sb_printf(&b, "0x%08x", m);
             } else {
                 int dl = !strncmp(name, "mark", 4) ? 4 : !strncmp(name, "queue", 5) ? 5 : 4;
-                size_t i = (size_t)atoi(name + dl);
+                size_t i = resource_index(name + dl);
                 if (!strncmp(name, "mark", 4)) { if (i >= r.bits_n) bad = 1; else sb_printf(&b, "0x%08x", 1u << r.bits[i]); }
                 else if (!strncmp(name, "queue", 5)) { if (i >= r.queues_n) bad = 1; else sb_printf(&b, "%u", r.queues[i]); }
                 else { if (i >= r.ports_n) bad = 1; else sb_printf(&b, "%u", r.ports[i]); }
@@ -1792,6 +1881,50 @@ const struct plugin_kind *plugin_helper_kind(const struct output *o) {
     return NULL;
 }
 
+/* Регистрация не должна зависеть от самого WARP. Проверяем общие
+ * подгруппы один раз. Возврат в незавершённую ветвь означает петлю. */
+static int warp_registration_safe(const struct spec *sp, size_t idx, unsigned char *state) {
+    const struct output *o = spec_out(sp, idx);
+    unsigned char *slot = spec_is_named(idx) ? &state[idx] : NULL;
+    if (slot && *slot) return *slot == 2;
+    if (slot) *slot = 1;
+    const struct plugin_kind *k = out_plugin_kind(o);
+    if (out_owned_by(o, "warpbox", NULL) || (k && !strcmp(k->owner->id, "warpbox"))) return 0;
+    if (o->over[0]) {
+        const struct output *under = out_over(sp, o);
+        if (!under || !warp_registration_safe(sp, (size_t)(under - sp->out), state)) return 0;
+    }
+    const struct group_cfg *g = out_group(o);
+    for (size_t i = 0; g && i < g->members_n; i++)
+        if (!warp_registration_safe(sp, g->members[i], state)) return 0;
+    if (slot) *slot = 2;
+    return 1;
+}
+
+static void warp_registration_paths(struct sbuf *b, const struct spec *sp, const struct output *self) {
+    sb_printf(b, ",\"registration_direct_mark\":%u,\"registration_paths\":[", STEER_SELF_MARK);
+    unsigned char *state = calloc(sp && sp->out_n ? sp->out_n : 1, 1);
+    if (!state) { b->oom = 1; return; }
+    size_t n = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (size_t i = 0; sp && i < sp->out_n; i++) {
+            const struct output *o = &sp->out[i];
+            if (o == self || !o->mark || o->unavail || !warp_registration_safe(sp, i, state)) continue;
+            const struct plugin_kind *k = out_plugin_kind(o);
+            unsigned probe = k && k->queue.original && o->plg.queues_n && !strcmp(k->owner->id, "recheck")
+                                 ? k->queue.probe : 0;
+            if (pass ? !probe : !out_has_device(o) || !o->table) continue;
+            if (n++) sb_str(b, ",");
+            sb_str(b, "{\"name\":");
+            sb_json(b, o->name);
+            sb_printf(b, ",\"mark\":%u,\"table\":%d,\"queue\":%u}",
+                      probe ? o->mark | probe : o->mark | STEER_TUNNEL_BIT,
+                      probe ? 0 : o->table, probe ? o->plg.queues[0] + 1u : 0);
+        }
+    free(state);
+    sb_str(b, "]");
+}
+
 char *plugin_conf_json(const struct spec *sp, const struct output *o, const struct plugin_kind *pk) {
     const struct plugin *pl = pk->owner;
     struct sbuf b = { 0 };
@@ -1822,7 +1955,19 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
     sb_str(&b, kj && *kj ? kj : "{}");
     free(ck);
     sb_str(&b, ",\"device\":");
-    sb_json(&b, out_has_device(o) ? o->device : "");
+    const char *device = out_has_device(o) ? o->device : "";
+    if (self_owned && o->canonical_members) {
+        /* The group device is a routing choice, not a transport identity. */
+        for (size_t i = 0; sp && i < sp->out_n; i++) {
+            const struct output *m = &sp->out[i];
+            if (m != o && out_owned_by(m, pl->id, o->name)) { device = m->device; break; }
+        }
+    }
+    sb_json(&b, device);
+    int trace_used = output_trace_used(sp,o);
+    if (pk->proto || !strcmp(pl->id,"vless") || !strcmp(pl->id,"hysteria2") ||
+        !strcmp(pl->id,"proxy") || !strcmp(pl->id,"warpbox"))
+        sb_printf(&b, ",\"trace_used\":%s",trace_used ? "true" : "false");
     sb_printf(&b, ",\"mark\":\"0x%08x\",\"mark_mask\":\"0x%08x\",\"table\":%d,\"ipv6\":%s", o->mark,
               plat()->mark_mask, o->table, out_route6(o) ? "true" : "false");
     sb_printf(&b, ",\"on_fail\":\"%s\"", o->on_fail == FAIL_DROP ? "drop" : o->on_fail == FAIL_ZAPRET ? "zapret" : "direct");
@@ -1861,11 +2006,16 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
             sb_str(&b, ",\"over\":");
             if (m->over[0]) sb_json(&b, m->over);
             else sb_str(&b, "null");
+            /* Прямая ссылка правила на cf.1 тоже использует член, даже без ссылки на cf. */
+            sb_printf(&b, ",\"trace_used\":%s", trace_used || output_trace_ref(sp,m,o) ? "true" : "false");
+            const struct output *underlay=out_over(sp,m);
+            if(m->over[0]) sb_printf(&b,",\"probe_underlay_safe\":%s",underlay && underlay->mark && underlay->on_fail==FAIL_DROP ? "true":"false");
             sb_printf(&b, ",\"sock_mark\":\"0x%08x\",\"sock_mark_required\":%s}", out_underlay_mark(sp, m),
                       m->over[0] ? "true" : "false");
         }
         sb_str(&b, "]");
     }
+    if (!strcmp(pl->id, "warpbox")) warp_registration_paths(&b, sp, o);
     sb_str(&b, "},\"paths\":{\"etc\":");
     sb_json(&b, plat()->etc_dir);
     /* Таблица fake-IP резолвера (только чтение): по ней туннель плагина узнаёт имя за поддельным адресом
@@ -1893,7 +2043,7 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
  * <etc>/conf/<id>/settings.json; файла нет — свой знак, чтобы появление и удаление файла тоже меняли
  * подпись. Хост пишет файл атомарно (переименованием) и зовёт reload — помощник поднимается сразу,
  * без паузы перезапуска и без слежки за файлом в самом плагине. */
-static void settings_sig(const struct plugin *pl, unsigned long long *sig) {
+void plugin_settings_sig(const struct plugin *pl, unsigned long long *sig) {
     if (!pl->settings_restart) return;
     char etc[PATH_MAX], path[2 * PATH_MAX];
     plugin_etc(etc, sizeof(etc));
@@ -1961,7 +2111,7 @@ int plugin_kind_helper(const struct plugin_kind *pk, const struct spec *sp, cons
     if (!cj) return -1;
     kind_sig_mix(&h->sig, cj, strlen(cj));
     free(cj);
-    settings_sig(pl, &h->sig);
+    plugin_settings_sig(pl, &h->sig);
     const char *kj = out_plugin_keys(o);
     if (pk->watch_n && kj) {
         struct err e;
@@ -2004,7 +2154,7 @@ int plugin_svc_helper(const struct plugin_svc *sv, const struct spec *sp, struct
     }
     kind_sig_mix(&h->sig, pl->version, strlen(pl->version));
     plugin_build_sig(pl, &h->sig);
-    settings_sig(pl, &h->sig);
+    plugin_settings_sig(pl, &h->sig);
     for (size_t i = 0; i < sv->run.argc; i++) {
         char *a = subst(pl, sp, NULL, NULL, sv->run.argv[i], why, sizeof(why));
         if (!a) {
@@ -2098,10 +2248,124 @@ static void state_emit(FILE *out, const struct plugin *pl, const struct output *
     free(txt);
 }
 
+/* A live helper has acknowledged its engine's ready event; stale snapshots alone
+ * (or two unrelated listeners) are not evidence of readiness. */
+static int queue_sockets_owned(long pid, const unsigned peers[2]) {
+    unsigned long inode[2] = {0, 0};
+    FILE *f = fopen("/proc/net/netlink", "r");
+    if (!f) return 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned proto, port; unsigned long ino;
+        if (sscanf(line, "%*s %u %u %*s %*s %*s %*s %*s %*s %lu", &proto, &port, &ino) != 3 || proto != NETLINK_NETFILTER) continue;
+        for (int i = 0; i < 2; i++) if (port == peers[i]) inode[i] = ino;
+    }
+    fclose(f);
+    if (!inode[0] || !inode[1]) return 0;
+    char path[80]; snprintf(path, sizeof(path), "/proc/%ld/fd", pid);
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *entry;
+    while (found != 3 && (entry = readdir(d))) {
+        char link[80]; unsigned long ino;
+        ssize_t n = readlinkat(dirfd(d), entry->d_name, link, sizeof(link)-1);
+        if (n <= 0) continue;
+        link[n] = 0;
+        if (sscanf(link, "socket:[%lu]", &ino) == 1)
+            for (int i = 0; i < 2; i++) if (ino == inode[i]) found |= 1 << i;
+    }
+    closedir(d);
+    return found == 3;
+}
+
+static int queue_ready(const struct spec *sp, const struct output *o, const char *dev) {
+    (void)sp; (void)dev;
+    if (o->plg.queues_n < 2) return 0;
+    char *state = plugin_out_state(o);
+    if (!state) return 0;
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(state, strlen(state), "queue state", &e);
+    int ready = 0;
+    long pid = 0;
+    if (d) {
+        ynode_bool(ynode_get(ydoc_root(d), "ready"), &ready);
+        ynode_long(ynode_get(ydoc_root(d), "pid"), &pid);
+        ydoc_free(d);
+    }
+    free(state);
+    if (!ready || pid <= 0) return 0;
+    FILE *f = fopen("/proc/net/netfilter/nfnetlink_queue", "r");
+    if (!f) return 0;
+    unsigned q, peer;
+    char line[256];
+    unsigned peers[2] = {0, 0};
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%u %u", &q, &peer) != 2) continue;
+        for (int i = 0; i < 2; i++) if (q == o->plg.queues[i]) peers[i] = peer;
+    }
+    fclose(f);
+    return peers[0] && peers[1] && queue_sockets_owned(pid, peers);
+}
+
+/* Сведения об устройстве из того же снимка, что в status. В отчёт идут
+ * только идентификатор ноды, метка и срок. Профиль целиком не читаем. */
+static void device_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
+    (void)sp;
+    char *state = plugin_out_state(o);
+    if (!state) return;
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(state, strlen(state), "status", &e);
+    free(state);
+    if (!d) return;
+    const struct ynode *root = ydoc_root(d);
+    const char *node = m_str(root, "node"), *label = m_str(root, "token_label");
+    const char *until = m_str(root, "device_until");
+    const char *id = m_str(root, "node_id");
+    size_t len = node ? strlen(node) : 0;
+    int named = len >= 7 && len <= 253 && !strcmp(node + len - 4, ".xst") &&
+                strspn(node, "abcdefghijklmnopqrstuvwxyz0123456789-.") == len;
+    if (!named) id = node;
+    if (id && strlen(id) == 12 && strspn(id, "0123456789abcdef") == 12 &&
+        label && strlen(label) <= 64 && until && *until && strlen(until) <= 19 &&
+        strspn(until, "0123456789") == strlen(until)) {
+        char what[512], why[128], date[40];
+        snprintf(what, sizeof what, "Выход %.40s · нода %.253s%s%.12s · метка %.64s", o->name, node,
+                 named ? " · ID " : "", named ? id : "", *label ? label : "—");
+        long long end = strtoll(until, NULL, 10);
+        time_t t = (time_t)end;
+        struct tm utc;
+        if ((long long)t == end && gmtime_r(&t, &utc) && strftime(date, sizeof date, "%d.%m.%Y %H:%M UTC", &utc))
+            snprintf(why, sizeof why, "Сертификат устройства до %s", date);
+        else
+            snprintf(why, sizeof why, "Срок сертификата устройства по Unix %s", until);
+        put("device_certificate", end <= (long long)time(NULL) ? "warn" : "note", what, why);
+    }
+    ydoc_free(d);
+}
+
+static void queue_diag(kind_diag_fn *put, const struct spec *sp, const struct output *o) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "Выход %s: готовность обработчика NFQUEUE", o->name);
+    int ready = queue_ready(sp, o, NULL);
+    put("queue_handler", ready ? "ok" : "fail", msg,
+        ready ? "" : "проверьте журнал помощника, обе очереди и модули netfilter");
+}
+
+static int queue_check(const struct spec *sp, const struct output *o, struct err *e) {
+    (void)sp;
+    if (o->on_fail == FAIL_ZAPRET)
+        return err_set(e, "outputs.%s: обработчик очередей допускает только on_fail: direct или drop", o->name);
+    return 0;
+}
+
 static void plg_status(FILE *out, const struct spec *sp, const struct output *o) {
     (void)sp;
     const struct plugin_kind *pk = out_plugin_kind(o);
     if (pk) state_emit(out, pk->owner, o, pk->proto);
+    if (pk && pk->queue.original && o->plg.queues_n >= 2)
+        fprintf(out, ",\"queue\":%u,\"watch_queue\":%u,\"up\":%s", o->plg.queues[0],
+                o->plg.queues[1], queue_ready(sp, o, NULL) ? "true" : "false");
 }
 
 void plugin_owner_status(FILE *out, const struct output *o) {
@@ -2159,11 +2423,17 @@ static void plugin_kind_ops_init(struct plugin_kind *k) {
     o->keys_of = plg_keys_of;
     o->status = plg_status;
     if (k->health_events) {
+        o->diag = device_diag;
         o->health = plg_health_events;
         o->latency = plg_latency_events;
     }
     /* Шаблоны nft вида ядро раскладывает само (plugin_emit_all): порядок правил по плагинам задаёт
      * реестр, а не порядок видов, и общий отказ с именем файла не помещается в void emit. */
+    if (k->queue.original) {
+        o->health = queue_ready;
+        o->diag = queue_diag;
+        o->check = queue_check;
+    }
     if (k->helper.prog) o->helper = plg_helper;
 }
 
@@ -2246,6 +2516,16 @@ static void pn_fail(char *why, size_t wn, const char *path, unsigned line, const
     snprintf(why, wn, "%s:%u: %s", path, line, tail);
 }
 
+/* До байта за закрывающей кавычкой. Содержимое строк не участвует
+ * в поиске скобок, разделителей, комментариев и ссылок на наборы. */
+static const char *pn_quoted(const char *p) {
+    for (p++; *p; p++) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\' && p[1]) p++;
+    }
+    return p;
+}
+
 /* Тело блока [b, e) → логические строки/операторы. semis — разделитель операторов не только \n, но
  * и ';'. Скобки группируют: разделитель внутри { } не режет, перенос внутри скобок — пробел.
  * Комментарий # — до конца строки. line0 — строка файла, с которой начинается тело. */
@@ -2257,6 +2537,13 @@ static int pn_split(const char *b, const char *e, unsigned line0, int semis,
     int depth = 0, rc = 0;
     for (const char *p = b; p <= e && !rc; p++) {
         int c = p < e ? (unsigned char)*p : '\n';
+        if (c == '"') {
+            const char *next = pn_quoted(p);
+            if (!cur.n) start = line;
+            sb_put(&cur, p, (size_t)(next - p));
+            p = next - 1;
+            continue;
+        }
         if (c == '#') { while (p < e && *p != '\n') p++; c = '\n'; }
         if ((c == '\n' || (semis && c == ';')) && depth == 0) {
             if (cur.n) {
@@ -2279,8 +2566,8 @@ static int pn_split(const char *b, const char *e, unsigned line0, int semis,
         if (!cur.n) start = line;
         if (c == '{') depth++;
         else if (c == '}' && --depth < 0) { pn_fail(why, wn, path, line, "лишняя «}»"); rc = -2; break; }
-        int ch = c == '\n' ? ' ' : c;
-        sb_put(&cur, (const char *)&ch, 1);
+        char ch = c == '\n' ? ' ' : (char)c;
+        sb_put(&cur, &ch, 1);
         if (c == '\n') line++;
     }
     if (!rc && depth) { pn_fail(why, wn, path, line, "не закрыта «{»"); rc = -2; }
@@ -2313,18 +2600,23 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
         const char *v = p + 4;
         while (isspace((unsigned char)*v)) v++;
         if (!*v) { pn_fail(why, wn, path, line, "после type нужен тип ключа"); return -1; }
+        free(it->type);
+        free(it->data);
+        it->type = it->data = NULL;
         if (it->kind == PN_MAP) {
             const char *colon = strchr(v, ':');
             if (!colon) { pn_fail(why, wn, path, line, "у map нужно «type ключ : значение»"); return -1; }
-            char *k = strndup(v, (size_t)(colon - v)), *d = strdup(colon + 1);
-            if (!k || !d) return -1;
-            size_t kl = strlen(k);
-            while (kl && isspace((unsigned char)k[kl - 1])) k[--kl] = '\0';
-            char *dd = d;
-            while (isspace((unsigned char)*dd)) dd++;
-            it->type = k;
-            it->data = strdup(dd);
+            const char *end = colon, *data = colon + 1;
+            while (end > v && isspace((unsigned char)end[-1])) end--;
+            while (isspace((unsigned char)*data)) data++;
+            if (end == v || !*data) { pn_fail(why, wn, path, line, "у map нужно «type ключ : значение»"); return -1; }
+            it->type = strndup(v, (size_t)(end - v));
+            it->data = strdup(data);
         } else it->type = strdup(v);
+        if (!it->type || (it->kind == PN_MAP && !it->data)) {
+            snprintf(why, wn, "нет памяти");
+            return -1;
+        }
         return 0;
     }
     if (l == 5 && !strncmp(p, "flags", 5)) {
@@ -2348,7 +2640,12 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
         while (q < e) {
             const char *s = q;
             int d = 0;
-            while (q < e && !(d == 0 && *q == ',')) { if (*q == '{') d++; if (*q == '}') d--; q++; }
+            while (q < e && !(d == 0 && *q == ',')) {
+                if (*q == '"') { q = pn_quoted(q); continue; }
+                if (*q == '{') d++;
+                if (*q == '}') d--;
+                q++;
+            }
             char *el = strndup(s, (size_t)(q - s));
             if (!el) return -1;
             char *t = el;
@@ -2367,11 +2664,13 @@ static int pn_set_stmt(struct pn_item *it, const char *txt, unsigned line, const
 
 static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t wn) {
     size_t n;
-    char *txt = slurp(path, &n);
+    char *txt = pl_read(path, &n);
     if (!txt) { snprintf(why, wn, "файл nft %s не читается", path); return NULL; }
     struct pnft *f = calloc(1, sizeof(*f));
     if (!f) { free(txt); snprintf(why, wn, "нет памяти"); return NULL; }
+    if (memchr(txt, 0, n)) { pn_fail(why, wn, path, 1, "нулевой байт в файле nft"); goto bad; }
     f->path = strdup(path);
+    if (!f->path) { snprintf(why, wn, "нет памяти"); goto bad; }
     f->per_out = per_out;
     const char *p = txt, *end = txt + n;
     unsigned line = 1;
@@ -2401,12 +2700,14 @@ static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t w
         while (p < end && nm_ch((unsigned char)*p)) p++;
         if (p == nm) { pn_fail(why, wn, path, bl, "нужно имя"); goto bad; }
         char *name = strndup(nm, (size_t)(p - nm));
+        if (!name) { snprintf(why, wn, "нет памяти"); goto bad; }
         while (p < end && isspace((unsigned char)*p)) { if (*p == '\n') line++; p++; }
         if (p >= end || *p != '{') { free(name); pn_fail(why, wn, path, bl, "после имени нужна «{»"); goto bad; }
         const char *bs = ++p;
         int depth = 1;
         unsigned body_line = line;
         while (p < end && depth) {
+            if (*p == '"') { p = pn_quoted(p); continue; }
             if (*p == '#') { while (p < end && *p != '\n') p++; continue; }
             if (*p == '{') depth++;
             else if (*p == '}') { depth--; if (!depth) break; }
@@ -2433,11 +2734,14 @@ static struct pnft *pnft_load(const char *path, int per_out, char *why, size_t w
         it->line = bl;
         char **st; unsigned *sl; size_t sn;
         if (pn_split(bs, be, body_line, kind != PN_CHAIN, &st, &sl, &sn, why, wn, path) != 0) goto bad;
+        if (kind == PN_CHAIN && sn && !(it->rule = calloc(sn, sizeof(*it->rule)))) {
+            vec_free(st, sn);
+            free(sl);
+            snprintf(why, wn, "нет памяти");
+            goto bad;
+        }
         for (size_t i = 0; i < sn; i++) {
             if (kind == PN_CHAIN) {
-                struct pn_rule *nr = realloc(it->rule, (it->rule_n + 1) * sizeof(*nr));
-                if (!nr) { snprintf(why, wn, "нет памяти"); goto bad; }
-                it->rule = nr;
                 it->rule[it->rule_n].text = st[i];
                 it->rule[it->rule_n].line = sl[i];
                 it->rule_n++;
@@ -2476,6 +2780,12 @@ static char *pn_rule_text(const struct plugin *pl, const struct spec *sp, const 
     if (!sub) return NULL;
     struct sbuf b = { 0 };
     for (const char *p = sub; *p; p++) {
+        if (*p == '"') {
+            const char *next = pn_quoted(p);
+            sb_put(&b, p, (size_t)(next - p));
+            p = next - 1;
+            continue;
+        }
         if (*p != '@') { sb_put(&b, p, 1); continue; }
         const char *s = ++p;
         while (nm_ch((unsigned char)*p)) p++;
@@ -2549,13 +2859,21 @@ static void wan_dev_add(const char *dev, void *arg) {
 /* Наборы ядра, которые читает плагин: @lan_dev — устройства раздачи спеки; @wan_dev — устройства
  * маршрутов по умолчанию таблицы main, v4 и v6 (open.md О-9; steer-api 1.2). */
 static void pn_kernel_sets(struct pn_emit *pe, const char *text) {
-    for (const char *p = text; (p = strchr(p, '@')); p++) {
+    for (const char *p = text; *p; p++) {
+        if (*p == '"') { p = pn_quoted(p) - 1; continue; }
+        if (*p != '@') continue;
         if (!strncmp(p + 1, "lan_dev", 7) && !nm_ch((unsigned char)p[8]) && !pe->lan_set) {
             pe->lan_set = 1;
             struct nft_set *s = ir_set_add(pe->t, "lan_dev", "ifname");
             if (s) {
                 ir_gap(s);
+                if (pe->sp->dns.mesh_clients) {
+                    s->flags |= NFT_SET_INTERVAL;
+                    ir_set_value(s, "\"" MESH_TS "*\"");
+                    ir_set_value(s, "\"" MESH_ZT "*\"");
+                }
                 for (size_t i = 0; i < pe->sp->lan_dev_n; i++) {
+                    if (pe->sp->dns.mesh_clients && mesh_device(pe->sp->lan_dev[i])) continue;
                     char q[96];
                     snprintf(q, sizeof(q), "\"%s\"", pe->sp->lan_dev[i]);
                     ir_set_value(s, q);
@@ -2616,6 +2934,59 @@ static int pn_emit_file(struct pn_emit *pe, const struct plugin *pl, const struc
     return 0;
 }
 
+int plugin_queue_used(const struct spec *sp) {
+    for (size_t i = 0; i < sp->out_n; i++) {
+        const struct plugin_kind *k = out_plugin_kind(&sp->out[i]);
+        if (k && k->queue.original) return 1;
+    }
+    return 0;
+}
+
+static struct nft_chain *queue_chain(struct nft_table *t, const char *name, const char *hook, int prio) {
+    struct nft_chain *c = ir_chain_find(t, name);
+    return c ? c : ir_base_chain_add(t, name, "filter", hook, NULL, prio);
+}
+
+static int emit_queue_handler(struct nft_table *t, const struct spec *sp, const struct plugin_kind *k, const struct output *o, int first, struct err *e) {
+    if (o->plg.queues_n < 2 || !o->mark) return err_set(e, "outputs.%s: не выданы очереди или метка", o->name);
+    unsigned mask = spec_mark_write_mask(sp);
+    unsigned probe = k->queue.probe, gen = k->queue.generated;
+    struct nft_rule *r;
+    if (first) {
+        r = ir_rule(queue_chain(t, "queue_generated", "output", -401));
+        ir_x(r, "meta mark and 0x%08x == 0x%08x", gen, gen);
+        ir_notrack(r);
+    }
+    r = ir_rule(queue_chain(t, "queue_probe", "output", -150));
+    ir_x(r, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK | probe, o->mark | probe);
+    ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~mask, o->mark | probe);
+    /* After torrent's short observation window has been released, but before fw4/forward. */
+    struct nft_chain *guard = ir_chain_find(t, "forward_torrent");
+    if (!guard) guard = queue_chain(t, "queue_slow_path", "forward", -1);
+    r = ir_rule(guard);
+    ir_x(r, "ct mark and 0x%08x == 0x%08x ct mark set ct mark or 0x%08x", mask, o->mark, TORRENT_OFFLOAD_BIT);
+    for (int reply = 0; reply <= 1; reply++) {
+        struct nft_chain *c = reply ? queue_chain(t, "queue_in", "prerouting", -147)
+                                    : queue_chain(t, "queue_out", "postrouting", 104);
+        const char *dir = reply ? "reply" : "original";
+        unsigned n = reply ? k->queue.reply : k->queue.original;
+        r = ir_rule(c);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto { tcp, udp } ct direction %s ct %s packets 1-%u",
+             mask, o->mark, dir, dir, n);
+        if (!reply) ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
+        ir_x(r, "queue num %u%s", o->plg.queues[0], o->on_fail == FAIL_DIRECT ? " bypass" : "");
+        ir_comment(r, "steer:queue:%s", o->name);
+        for (int late = 0; late <= 1; late++) {
+            r = ir_rule(c);
+            ir_x(r, "ct mark and 0x%08x == 0x%08x meta l4proto tcp ct direction %s", mask | probe, o->mark, dir);
+            if (late) ir_x(r, "ct %s packets > %u tcp flags and (fin | rst) != 0", dir, k->queue.watch);
+            else ir_x(r, "ct %s packets %u-%u", dir, n + 1, k->queue.watch);
+            ir_x(r, "queue num %u bypass", o->plg.queues[1]);
+        }
+    }
+    return 0;
+}
+
 int plugin_emit_all(struct nft_rs *rs, const struct spec *sp, struct err *e) {
     ensure();
     struct pn_emit pe = { .rs = rs, .sp = sp };
@@ -2628,10 +2999,13 @@ int plugin_emit_all(struct nft_rs *rs, const struct spec *sp, struct err *e) {
             if (pn_emit_file(&pe, pl, pl->nftp[f], NULL, e) != 0) return -1;
         for (size_t k = 0; k < pl->kind_n; k++) {
             const struct plugin_kind *pk = pl->kind[k];
-            if (!pk->nft_n || pk->impl_core) continue;
+            if ((!pk->nft_n && !pk->queue.original) || pk->impl_core) continue;
+            int first = 1;
             for (size_t oi = 0; oi < sp->out_n; oi++) {
                 const struct output *o = &sp->out[oi];
                 if (out_plugin_kind(o) != pk) continue;
+                if (pk->queue.original && emit_queue_handler(pe.t, sp, pk, o, first, e)) return -1;
+                first = 0;
                 for (size_t f = 0; f < pk->nft_n; f++)
                     if (pn_emit_file(&pe, pl, pk->nftp[f], o, e) != 0) return -1;
             }
@@ -2716,9 +3090,12 @@ static void unavail_keys_of(const struct output *o, struct out_keys *k) {
     (void)o; (void)k;
 }
 
+static unsigned unavail_caps(const struct output *o) { return o->plg.unavailable_caps; }
+
 const struct kind_ops kind_unavail = {
     .name = "unavail",
     .caps = KC_DEVICE | KC_MARK,
+    .caps_of = unavail_caps,
     .parse = unavail_parse,
     .keys_of = unavail_keys_of,
 };

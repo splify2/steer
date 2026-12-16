@@ -21,13 +21,14 @@
                                 * каждые пять секунд, значит запись старше двух минут означает,
                                 * что никто больше не пробует. */
 
-static void probe_path(char *buf, size_t n, const char *out_name) {
-    snprintf(buf, n, "%s/probe-%.32s", steer_state_dir(), out_name);
+static int probe_path(char *buf, size_t n, const char *out_name) {
+    int len = snprintf(buf, n, "%s/probe-%.32s", steer_state_dir(), out_name);
+    return len >= 0 && (size_t)len < n;
 }
 
 void probe_report(const char *out_name, enum probe_state st, int node, int total) {
-    char path[256];
-    probe_path(path, sizeof(path), out_name);
+    char path[512];
+    if (!probe_path(path, sizeof(path), out_name)) return;
     mkdir(steer_state_dir(), 0755);
     FILE *f = fopen(path, "w");
     if (!f) return;
@@ -39,8 +40,8 @@ void probe_report(const char *out_name, enum probe_state st, int node, int total
 }
 
 void probe_clear(const char *out_name) {
-    char path[256];
-    probe_path(path, sizeof(path), out_name);
+    char path[512];
+    if (!probe_path(path, sizeof(path), out_name)) return;
     unlink(path);
 }
 
@@ -165,8 +166,8 @@ struct probe_status probe_read(const char *out_name) {
     if (g_probe_mem && g_probe_mem(out_name, &out) == 0) return out;
     if (probe_env(out_name, &out)) return out;
     out = (struct probe_status){ PROBE_NONE, 0, 0, 0, "" };
-    char path[256];
-    probe_path(path, sizeof(path), out_name);
+    char path[512];
+    if (!probe_path(path, sizeof(path), out_name)) return out;
     FILE *f = fopen(path, "r");
     if (!f) return out;
     char word[16] = "";

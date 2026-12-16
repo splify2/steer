@@ -38,6 +38,7 @@
 #include <poll.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -146,11 +147,46 @@ int run_quiet(const char *const argv[]) {
  * компонуется сам. Вернись вызов в stack.c — стенд не соберётся, и это нарочно. */
 
 #include "jsonw.h"
+static int clock_test_lock(pthread_mutex_t *);
+#define pthread_mutex_lock clock_test_lock
+#include <sys/wait.h>
+#include <sys/epoll.h>
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms);
+#define epoll_wait worker_test_wait
 #include "../src/tunnel/stack.c"
+#undef epoll_wait
+#undef pthread_mutex_lock
 #include "vldial.h"
 #include "vless_proto.h"
 #include "client.h"
+/* Fault injection only in the calling thread, only for pool.c. */
+static _Thread_local int pool_fail_at;
+static int pool_oom(void) { return pool_fail_at > 0 && --pool_fail_at == 0; }
+static void *pool_test_malloc(size_t n) { return pool_oom() ? NULL : malloc(n); }
+static void *pool_test_calloc(size_t n, size_t s) { return pool_oom() ? NULL : calloc(n, s); }
+static int pool_test_unlock(pthread_mutex_t *mu);
+#define malloc pool_test_malloc
+#define calloc pool_test_calloc
+#define pthread_mutex_unlock pool_test_unlock
 #include "../src/tunnel/pool.c"
+#undef malloc
+#undef calloc
+#undef pthread_mutex_unlock
+
+/* Let a real competing publisher run at the first unlock that exposes the
+ * death of the last slot. Only the watcher in this one fixture arms the hook. */
+static _Thread_local int publish_on_slot_death;
+static void *publish_snapshot(void *unused) { (void)unused; pl_publish(); return NULL; }
+static int pool_test_unlock(pthread_mutex_t *mu) {
+    int publish = publish_on_slot_death && mu == &g_pl.mu && !g_pl.slot[0].up;
+    int rc = pthread_mutex_unlock(mu);
+    if (publish) {
+        pthread_t th;
+        publish_on_slot_death = 0;
+        if (pthread_create(&th, NULL, publish_snapshot, NULL) || pthread_join(th, NULL)) abort();
+    }
+    return rc;
+}
 
 /* ---- подменённое соединение с узлом -------------------------------------------- */
 
@@ -201,7 +237,11 @@ int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
     (void)c; (void)buf; (void)cap;
     g_recv_calls++;
-    if (g_room_on_read != -2) { g_room = g_room_on_read; g_room_on_read = -2; }
+    if (g_room_on_read != -2) {
+        g_room = g_room_on_read;
+        g_room_on_read = -2;
+        if (g_room > 0) g_send_again_n = 0;
+    }
     *got = 0;
     if (g_recv_rc) return g_recv_rc;
     if (g_recv_empty > 0) { g_recv_empty--; *data = g_recv_buf; return 0; }
@@ -516,10 +556,10 @@ static struct conn *open_conn(void) {
  * получал SYN-ACK, а заявка висела pending навсегда — ни RST, ни повторной попытки. Теперь соединение
  * принято сокетом: без установщиков оно сбрасывается сразу, RST — клиенту. */
 static void t_no_connectors(void) {
-    g_refuse_threads = 1;
     struct flow_key k = cli_key();
     int sv[2];
     if (cli_pair_tcp(sv) != 0) { check(0, "I-322: стенд — пара сокетов"); return; }
+    g_refuse_threads = 1;
     struct conn *c = conn_accept(sv[0], &k, &g_tun);
     int end = cli_end(sv[1]);
     close(sv[1]);
@@ -631,6 +671,66 @@ static void t_tcp_tun_rst(void) {
     l = tcp_build(p, sizeof(p), CLI_IP, SRV_IP, CLI_PORT, SRV_PORT, 1001, 0, TCP_RST, NULL, 0, 0, 0, -1);
     handle_packet(&g_tun, p, l);
     check(dev_drain(NULL) == 0 && g_tcp_tun_rst == rst0 + 2, "TCP в устройстве: RST клиента — без ответа");
+}
+
+/* TCP хоста без потоков. Оставляем в бюджете ровно занятый объём и
+ * закрываем дыру через край кольца. Обмен пакетами проверяет hosttcpmatch. */
+static int t_host_bounds(void) {
+    unsigned char data[17000];
+    up_fill(data, sizeof data, 0);
+    g_host_tun = 1;
+    g_slots_want = 1;
+    stack_setup(&g_dial);
+    if (conn_table_init() != 0) return 2;
+    struct conn *c = conn_slot();
+    if (!c) return 2;
+    c->key = cli_key();
+    c->used = 1;
+    conn_link(c);
+    if (conn_mem_open(c, 0) != 0) return 2;
+    ((struct vl_sess *)SESS(c))->header_sent = 1;
+    struct host_tcp *h = host_tcp(c);
+    *h = (struct host_tcp){ .space = 9000, .target = c->key };
+    size_t initial = g_mem_kib;
+    struct flow_key k = {.seq = 9000};
+    host_receive(c, &k, data + 9000, 1000);
+    check(!h->rx && !c->early && g_mem_kib == initial,
+          "TCP хоста: сегмент за окном не занимает память");
+    k.seq = 7000;
+    host_receive(c, &k, data + 7000, 1000);
+    check(h->rx && h->rx->n == 1 && g_mem_kib >= initial + 8,
+          "TCP хоста: первый блок за дырой занимает не меньше 8 КиБ");
+    k.seq = 0;
+    host_receive(c, &k, data, 6000);
+    g_send_again_n = 1;
+    check(early_flush(c) == 1 && early_flush(c) == 0 && h->head == 6000,
+          "TCP хоста: после SEND_AGAIN начало кольца сдвинуто на 6000 байт");
+    k.seq = 8000;
+    host_receive(c, &k, data + 8000, 1200);
+    check(h->rx && h->rx->n == 1 && h->rx->block[0].right == 3000,
+          "TCP хоста: соседние блоки склеены, хвост обрезан по окну");
+    h->space = HOST_WINDOW;
+    g_lim.mem_budget_kib = g_mem_kib;
+    k.seq = 16000;
+    host_receive(c, &k, data + 16000, 1000);
+    check(g_mem_throttled == 1 && h->rx && h->rx->n == 1 && c->early_cap == EARLY_CAP,
+          "TCP хоста: на пределе бюджета кольцо не растёт, блок цел");
+    k.seq = 6000;
+    host_receive(c, &k, data + 6000, 1000);
+    check(!early_flush(c) && !c->early && h->next == 9000 &&
+          g_sent_n == 9000 && !memcmp(g_sent, data, 9000),
+          "TCP хоста: дыра закрыта через край кольца, все 9000 байт по порядку");
+    for (unsigned i = 0; i <= HOST_BLOCKS; i++) {
+        k.seq = h->next + 2 * i + 1;
+        host_receive(c, &k, data, 1);
+    }
+    check(h->rx && h->rx->n == HOST_BLOCKS && g_mem_kib == g_lim.mem_budget_kib,
+          "TCP хоста: соблюдены пределы числа блоков и памяти");
+    conn_drop(c);
+    check(!g_mem_kib, "TCP хоста: после закрытия учтено 0 КиБ");
+    printf("TCP хоста: struct conn %zu байт\n", sizeof(struct conn));
+    conn_table_free();
+    return g_fail;
 }
 
 /* I-322: номер адреса устройства из таблицы выхода. Таблица приходит из файла реестра, и
@@ -889,6 +989,24 @@ static int test_can_halfclose(void *ctx, const void *node, const void *session) 
 static const struct stack_flow_extensions test_flow_ext = {
     sizeof(test_flow_ext), STACK_FLOW_EXT_VERSION, NULL, test_shutdown_write, test_read_end, test_can_halfclose
 };
+
+static void t_idle_tcp(void) {
+    struct conn *c = ready_conn(sock_conn(45681, SRV_IP));
+    if (!c) { check(0, "долгий запрос: нет соединения"); return; }
+    cli_put(c, "GET", 3);
+    cli_pump(c);
+    c->last = g_now_s - 130;
+    check(!conn_deadlines(c, &g_tun, g_now_ns) && c->used,
+          "открытый TCP после 130 с тишины пережил уборку");
+    if (c->used) {
+        g_recv_buf[0] = 'R'; g_recv_n = 1;
+        drain_conn(c, &g_tun);
+        unsigned char b;
+        check(cli_get(cli_fd(c), &b, 1) == 1 && b == 'R', "после 130 с тишины ответ дошёл");
+        conn_drop(c);
+    }
+}
+
 static void t_halfclose_contract(void) {
     struct conn *c = ready_conn(sock_conn_tcp(45675, SRV_IP));
     int peer;
@@ -955,6 +1073,35 @@ static void t_halfclose_contract(void) {
     g_recv_rc = -1; drain_conn(c, &g_tun); g_recv_rc = 0;
     conn_deadlines(c, &g_tun, g_now_ns);
     check(!c->used && cli_end(peer) == 2, "halfclose: unknown terminal is reset, never clean EOF");
+    g_flow_ext = NULL;
+    if (c->used) conn_drop(c);
+
+    c = ready_conn(sock_conn(45679, SRV_IP));
+    if (!c) { check(0, "FIN после паузы: не открылась пара"); return; }
+    c->sent_any = 1;
+    c->last = g_now_s - 10;
+    shutdown(cli_fd(c), SHUT_WR);
+    cli_pump(c);
+    check(!conn_deadlines(c, &g_tun, g_now_ns) && c->client_fin,
+          "FIN после паузы дольше пяти секунд оставляет время на ответ");
+    if (c->used) {
+        g_recv_buf[0] = 'Z'; g_recv_n = 1;
+        drain_conn(c, &g_tun);
+        unsigned char b;
+        check(cli_get(cli_fd(c), &b, 1) == 1 && b == 'Z', "после FIN ответ дошёл");
+        conn_drop(c);
+    }
+
+    c = ready_conn(sock_conn(45680, SRV_IP));
+    if (!c) { check(0, "FIN при закрытом окне: не открылась пара"); return; }
+    c->flow_checked = c->tx_fin = 0;
+    g_flow_ext = &test_flow_ext;
+    c->client_fin = 1;
+    c->last = g_now_s - IDLE_EVICT_S - 1;
+    g_send_rc = H2_EWINDOW;
+    check(conn_deadlines(c, &g_tun, g_now_ns) && !c->used,
+          "после FIN закрытое окно первого запроса не отменяет срок простоя");
+    g_send_rc = 0;
     g_flow_ext = NULL;
     if (c->used) conn_drop(c);
 }
@@ -1054,7 +1201,7 @@ static void run_bad(void *arg) {
     pc.nodes = arg;
     pc.stride = sizeof(struct vless_node);
     pc.first = 0;
-    g_run_rc = vless_tunnel_run(&o, &pc, NULL, NULL);
+    g_run_rc = vless_tunnel_run(&o, &pc, NULL, NULL, NULL);
 }
 
 /* I-097: UUID узла не разбирается. Прежде соединение закрывалось молча — ни строки, ни
@@ -1267,6 +1414,21 @@ static void t_udp_defrag(void) {
     size_t e = fr_feed(FR_SRC, 14, 2960, 48, 0);
     check(!a && !b && !c && !d && fr_same(e),
           "UDP: точные повторы фрагментов не мешают — датаграмма собрана один раз");
+
+    fr_make(16, 5);
+    fr_feed(FR_SRC, 15, 0, 8, 1);
+    fr_feed(FR_SRC, 15, 24, 8, 1);
+    check(!fr_feed(FR_SRC, 15, 16, 8, 0),
+          "UDP: кусок за хвостом не заменяет пропущенные байты в середине");
+    fr_feed(FR_SRC, 16, 0, 16, 1);
+    g_fr_dgram[10] ^= 1;
+    fr_feed(FR_SRC, 16, 0, 16, 1);
+    check(!fr_feed(FR_SRC, 16, 16, 8, 0),
+          "UDP: те же границы, но другие данные — наложение");
+    fr_feed(FR_SRC, 17, 16, 8, 0);
+    fr_feed(FR_SRC, 17, 16, 8, 1);
+    check(!fr_feed(FR_SRC, 17, 0, 16, 1),
+          "UDP: повтор последнего куска с флагом продолжения — наложение");
 
     /* Две датаграммы вперемешку: два клиента за раз, или один шлёт без пауз. */
     static unsigned char first[70000];
@@ -1505,9 +1667,9 @@ static int conn_slot_avail(void) {
     return g_free_n || g_nslots < g_slots_cap;
 }
 
-/* Заполнить таблицу целиком свежими TCP, кроме одного потока UDP с заданными портом и
- * возрастом, и спросить conn_new о новом месте. Возвращает, отдали ли место этого потока. */
-static int full_table_gives_udp(uint16_t dport, int idle_s) {
+/* Все соединения свежие, кроме одного с заданным возрастом. Проверяем,
+ * отдаст ли conn_new его место новому соединению. */
+static int full_table_evicts(int udp, uint16_t dport, int idle_s) {
     struct conn *u = NULL;
     int n = 0;
     while (conn_slot_avail()) {
@@ -1520,8 +1682,8 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
         c->last = g_now_s;
         if (!u) {
             u = c;
-            c->is_udp = 1;
-            c->key.proto = 17;
+            c->is_udp = udp;
+            c->key.proto = udp ? 17 : 6;
             c->key.dport = dport;
             c->last = g_now_s - idle_s;
         }
@@ -1552,11 +1714,11 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
  * соединениям, включая обычный TCP. Живой поток QUIC с тем же простоем не трогается, и DNS,
  * ответ на который ещё может прийти, тоже. */
 static void t_dns_evict(void) {
-    /* Сам стенд: поток, молчащий дольше IDLE_EVICT_S, вытеснялся и прежде. */
-    check(full_table_gives_udp(443, IDLE_EVICT_S + 10), "I-055: стенд — молчащий дольше 120 с вытесняется");
-    check(full_table_gives_udp(53, 15), "I-055: таблица полна — молчащий 15 с поток DNS уступает место");
-    check(!full_table_gives_udp(443, 15), "I-055: поток UDP не на порт 53 с тем же простоем не вытесняется");
-    check(!full_table_gives_udp(53, 3), "I-055: поток DNS, молчащий 3 с, не вытесняется");
+    check(!full_table_evicts(0, 443, 130), "таблица полна — открытый TCP после 130 с тишины не вытесняется");
+    check(full_table_evicts(1, 443, IDLE_EVICT_S + 10), "I-055: стенд — молчащий дольше 120 с вытесняется");
+    check(full_table_evicts(1, 53, 15), "I-055: таблица полна — молчащий 15 с поток DNS уступает место");
+    check(!full_table_evicts(1, 443, 15), "I-055: поток UDP не на порт 53 с тем же простоем не вытесняется");
+    check(!full_table_evicts(1, 53, 3), "I-055: поток DNS, молчащий 3 с, не вытесняется");
 }
 
 /* Поток UDP с заданным простоем и признаком ответа узла — через проход сроков. Возвращает, закрыл ли его
@@ -1612,7 +1774,16 @@ static void t_nofile_raise(void) {
     unsigned long nr = 0;
     FILE *f = fopen("/proc/sys/fs/nr_open", "r");
     if (f) { if (fscanf(f, "%lu", &nr) != 1) nr = 0; fclose(f); }
-    if (geteuid() == 0 && nr) {
+    /* UID 0 in a build sandbox need not have CAP_SYS_RESOURCE (bit 24). */
+    unsigned long long caps = 0;
+    f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "CapEff: %llx", &caps) == 1) break;
+        fclose(f);
+    }
+    if ((caps & (1ULL << 24)) && nr) {
         /* Под root: жёсткий предел ниже nr_open (как у procd) поднимается до nr_open. */
         struct rlimit cap = { 4096, 4096 };
         setrlimit(RLIMIT_NOFILE, &cap);
@@ -1621,7 +1792,7 @@ static void t_nofile_raise(void) {
         check(got == nr && now.rlim_cur == nr && now.rlim_max == nr,
               "NOFILE: под root жёсткий 4096 (procd) поднят до fs.nr_open");
     } else {
-        printf("  (NOFILE: не root — подъём жёсткого предела не проверяется)\n");
+        printf("  (NOFILE: без CAP_SYS_RESOURCE или nr_open — привилегированная проверка пропущена)\n");
     }
 }
 
@@ -1839,7 +2010,7 @@ static void t_tx_batch(void) {
     check(c->rtx.len == 0, "склейка: клиент принял всё — кольцо пусто");
     pos += got;
 
-    /* Следующие порции — пока одна не ляжет через конец кольца (кольцо выросло до RTX_CAP). */
+    /* Следующие порции — пока одна не ляжет через конец кольца; 40 КБ не требуют максимума. */
     uint32_t head = 0;
     int all_ok = 1, wrapped = 0;
     for (int k = 0; k < 64 && !wrapped; k++) {
@@ -1853,7 +2024,7 @@ static void t_tx_batch(void) {
         pos += got;
     }
     check(all_ok, "склейка: порция через конец кольца уходит одной записью и без порчи");
-    check(wrapped && c->rtx.head < head && c->rtx.cap == RTX_CAP,
+    check(wrapped && c->rtx.head < head && c->rtx.cap == 2 * RTX_START,
           "склейка: проверка идёт через край кольца");
 
     /* Договор дайлера: за проход не больше запаса кольца (CLIENT_ROOM_RESERVE). Верная раздача — тишина,
@@ -2138,6 +2309,7 @@ static int f_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
     *got = 0;
     ssize_t r = recv(s->fd, buf, cap, MSG_DONTWAIT);
     if (r > 0) { *data = buf; *got = (size_t)r; return 0; }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;
 }
 static int f_deliver(const void *ctx, void *sess, int udp, const unsigned char *d, size_t n,
@@ -2187,7 +2359,6 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     if (geo_busy) { check(0, "pool fixture: geo worker quiesced"); abort(); }
     free(g_pl.slot);
     memset(&g_pl.cf, 0, sizeof g_pl.cf);
-    g_pl.sig[0] = '\0';
     g_pl.said_up = 0;
     g_pl.why[0] = '\0';
     struct pool_cfg pc = {
@@ -2200,6 +2371,474 @@ static void pool_new(int active, int by, int ncand, const char *out) {
     stack_setup(d);
 }
 
+/* Deliver the protocol verdict only after two real latency rebalances. This
+ * fixes the interleaving at the unlocked probe, without timers or a second watcher. */
+static struct pl_slot watch_returned;
+static int watch_return_probe(const void *p, int t, char *why, size_t n) {
+    int rc = f_probe(p, t, why, n);
+    struct pl_slot *sl = &g_pl.slot[0];
+    unsigned gen = sl->gen;
+    check(p == &g_fn[0] && sl->node == 0, "watch: проверка началась на A");
+    for (int target = 1; target >= 0; --target) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.lat[target] = 1;
+        g_pl.lat[1-target] = 200;
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_lat_rebalance();
+        check(sl->up && sl->node == target && sl->gen == ++gen,
+              target ? "watch: слот пересел A → B" : "watch: слот вернулся B → A в новом поколении");
+    }
+    watch_returned = *sl;
+    return rc;
+}
+
+static void t_pool_watch_generation(void) {
+    static const struct pool_proto proto = { .ops = &f_ops, .probe = watch_return_probe, .name = f_name };
+    int saved_pick = g_pick;
+    g_pick = POOL_PICK_LATENCY;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pick = saved_pick;
+    struct pl_slot *sl = &g_pl.slot[0];
+    g_pl.cf.proto = &proto;
+    for (int ok = 0; ok <= 1; ++ok) {
+        g_fn[0].alive = ok;
+        pthread_mutex_lock(&g_pl.mu);
+        pl_kick(0); /* A successful kicked check would increment unproven, even in the same ms. */
+        int i = pl_next();
+        pthread_mutex_unlock(&g_pl.mu);
+        pl_check(i);
+        check(sl->node == 0 && sl->up && sl->gen == watch_returned.gen &&
+              !sl->fails && !sl->unproven && sl->due == watch_returned.due &&
+              sl->checked_at == watch_returned.checked_at,
+              ok ? "watch: поздний успех не приписан вернувшемуся A" :
+                   "watch: поздний отказ не приписан вернувшемуся A");
+    }
+    /* No rebind: on the very same returned generation a failure schedules
+     * confirmation, then a success clears it and restores the normal interval. */
+    g_pl.cf.proto = &f_proto;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && sl->fails == 1 &&
+          sl->due == sl->checked_at + PL_CONFIRM_S * 1000ull, "watch: текущий отказ требует подтверждения");
+    g_fn[0].alive = 1;
+    pl_check(0);
+    check(sl->up && sl->gen == watch_returned.gen && !sl->fails &&
+          sl->due == sl->checked_at + g_pl.cf.interval_s * 1000ull, "watch: текущий успех снимает отказ");
+}
+
+static int health_result;
+static struct pl_sess *health_rx;
+static int health_emit(void *arg, const unsigned char *p, size_t n) {
+    (void)arg; (void)p; (void)n;
+    return 0;
+}
+static int f_health(const void *p, int t, char *why, size_t n, int (*cancel)(void *), void *arg) {
+    (void)p; (void)t; (void)cancel; (void)arg;
+    snprintf(why, n, "синтетическая проба");
+    if (health_rx) pl_deliver(NULL, health_rx, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+    return health_result;
+}
+static unsigned f_ext_port(const void *p) { (void)p; return 443; }
+static void t_pool_watch_extension(void) {
+    struct pool_watch_extensions ext = {
+        .size = sizeof(ext), .version = POOL_WATCH_EXT_VERSION, .health = f_health,
+        .peer_port = f_ext_port, .peer_mark = 7, .watch_peer_path = 1,
+    }, copy;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.health == f_health &&
+          copy.peer_port == f_ext_port && copy.peer_mark == 7 && copy.watch_peer_path == 1,
+          "ABI: расширение сторожа полностью считывается");
+    ext.size = offsetof(struct pool_watch_extensions, peer_port) + 1;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.health == f_health && !copy.peer_port &&
+          !copy.peer_mark && !copy.watch_peer_path, "ABI: неполный указатель и хвост не читаются");
+    ext.size = sizeof(ext) + 32;
+    check(pl_watch_copy(&copy, &ext) == 0 && copy.watch_peer_path == 1,
+          "ABI: неизвестный хвост расширения не копируется");
+    ext.version++;
+    check(pool_run_with_extensions(NULL, NULL, NULL, &ext, NULL, NULL) == 1,
+          "ABI: незнакомая версия отклоняется до запуска");
+    check(pl_watch_copy(&copy, NULL) == 0 && !copy.health && !copy.watch_peer_path,
+          "ABI: старый вход не включает расширение");
+    /* The header alone may end at an unmapped page. At the second offset,
+     * even version is inaccessible and must not be evaluated. */
+    long sys_page = sysconf(_SC_PAGESIZE);
+    check(sys_page > 0, "ABI: размер страницы доступен");
+    if (sys_page <= 0) return;
+    size_t page = (size_t)sys_page;
+    unsigned char *mem = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(mem != MAP_FAILED, "ABI: память с защитной страницей");
+    if (mem == MAP_FAILED) return;
+    if (mprotect(mem + page, page, PROT_NONE) != 0) { munmap(mem, 2 * page); check(0, "ABI: mprotect"); return; }
+    ext.version = POOL_WATCH_EXT_VERSION;
+    size_t n = offsetof(struct pool_watch_extensions, health);
+    ext.size = n;
+    memcpy(mem + page - n, &ext, n);
+    check(pl_watch_copy(&copy, (const void *)(mem + page - n)) == 0 && !copy.health,
+          "ABI: заголовок перед защитной страницей принимается");
+    n = sizeof(ext.size);
+    memcpy(mem + page - n, &n, n);
+    check(pool_run_with_extensions(NULL, NULL, NULL, (const void *)(mem + page - n), NULL, NULL) == 1,
+          "ABI: размер без version отклоняется без чтения защитной страницы");
+    munmap(mem, 2 * page);
+}
+
+static void t_pool_target_health(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    health_result = 1;
+    for (int i = 0; i < 3; i++) { sl->kick = 1; pl_check(0); }
+    check(sl->up && sl->node == 0 && sl->gen == gen && sl->degraded && !sl->fails,
+          "health: недоступность целей не сбрасывает узел и не ищет замену");
+    health_result = -1;
+    struct pl_sess *s = calloc(1, PL_HDR + sizeof(struct fsess));
+    check(s != NULL, "health: память под сессию");
+    if (!s) return;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(s, 0);
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_deliver(NULL, s, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+    free(s);
+    sl->lost = 1;
+    pl_check(0);
+    check(sl->up && sl->gen == gen && !sl->fails, "health: полезные байты важнее пробы");
+    health_result = 0;
+    pl_check(0);
+    check(sl->up && !sl->degraded, "health: успешная цель снимает деградацию");
+    __atomic_store_n(&sl->rx_at, 0, __ATOMIC_RELAXED);
+    health_result = -1;
+    pl_check(0);
+    check(sl->up && sl->fails == 1, "health: одиночный отказ не равен down");
+    health_result = 0;
+    pl_check(0);
+    check(sl->up && sl->gen == gen && !sl->fails, "health: успех после одиночной потери снимает отказ");
+    health_result = -1;
+    pl_check(0);
+    pl_check(0);
+    check(sl->gen != gen, "health: подтверждённый отказ узла меняет поколение");
+}
+
+static void t_pool_explicit_refusal(void) {
+    g_fn[0].alive = g_fn[1].alive = 1;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    struct pl_sess *s = calloc(1, PL_HDR + sizeof(struct fsess));
+    check(s != NULL, "health: сессия для пробы с явным отказом");
+    if (!s) return;
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(s, 0);
+    pthread_mutex_unlock(&g_pl.mu);
+    pl_deliver(NULL, s, 0, (const unsigned char *)"x", 1, health_emit, NULL);
+
+    health_result = POOL_HEALTH_REFUSED;
+    health_rx = s;
+    pl_check(0);
+    health_rx = NULL;
+    check(sl->up && sl->node == 0 && sl->gen == gen && !sl->fails,
+          "health: полезные байты во время пробы опровергают даже явный отказ");
+    check((unsigned)pl_now_ms() - __atomic_load_n(&sl->rx_at, __ATOMIC_RELAXED) <= 2000u,
+          "health: к началу следующей пробы предыдущие данные ещё свежи");
+    g_fn[0].alive = 0;
+    pl_check(0);
+    check(sl->node == 1 && sl->up && sl->gen != gen,
+          "health: один явный отказ без новых данных — сразу замена, без ожидания второго");
+    free(s);
+}
+
+static void t_pool_peer_path(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    struct pl_slot *sl = g_pl.slot;
+    unsigned gen = sl->gen;
+    struct peer_path old = {7, PEER_UP}, cut = {7, PEER_DOWN}, alternate = {9, PEER_UP};
+    check(peer_transition(old, old, PEER_UP) == PEER_UNKNOWN &&
+          peer_transition(old, alternate, PEER_UP) == PEER_UNKNOWN,
+          "peer: посторонние сетевые события не дают down");
+    check(peer_transition(old, cut, PEER_DOWN) == PEER_DOWN &&
+          peer_transition(old, alternate, PEER_DOWN) == PEER_MOVED &&
+          peer_transition(old, (struct peer_path){0}, PEER_DOWN) == PEER_UNKNOWN,
+          "peer: потеря пути, смена интерфейса и неизвестность различимы");
+    pl_path_commit(0, 0, gen - 1, cut, PEER_DOWN, 0);
+    check(sl->up && sl->gen == gen, "peer: опоздавшее событие не сбрасывает новый слот");
+    pl_path_commit(0, 0, gen, cut, PEER_DOWN, 0);
+    check(!sl->up && sl->gen != gen && sl->replace_now && sl->due <= pl_now_ms(),
+          "peer: подтверждённая потеря пути исключает слот до синтетической пробы");
+}
+
+static void t_pool_fast_recovery(void) {
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    g_pl.watch.health = f_health;
+    g_fn[0].alive = g_fn[1].alive = 0;
+    struct pl_slot *sl = g_pl.slot;
+    struct peer_path cut = {7, PEER_DOWN}, restored = {7, PEER_UP};
+    pl_path_commit(0, 0, sl->gen, cut, PEER_DOWN, 0);
+    pl_check(0);
+    check(!sl->up && sl->quick_retry_ms == 2000 && sl->due - pl_now_ms() <= 1000,
+          "retry: первый круг без резерва — повтор примерно через секунду");
+    uint64_t before = sl->due;
+    pl_path_commit(0, 0, sl->gen, restored, PEER_UNKNOWN, 1);
+    check(sl->due < before && sl->route_epoch == 1, "retry: восстановление пути будит сторож");
+    sl->due = pl_now_ms() + 2000;
+    pl_path_commit(0, 0, sl->gen, restored, PEER_UNKNOWN, 1);
+    check(sl->due > pl_now_ms() && sl->due <= sl->event_after,
+          "retry: повторное событие ограничено интервалом");
+    check(watch_retry_next(1000, 2) == 2000 && watch_retry_next(2000, 2) == 2000 &&
+          watch_retry_next(2000, 20) == 4000 && watch_retry_next(16000, 20) == 30000 &&
+          watch_retry_due(0, 2500, 1000) == 2750,
+          "retry: экспонента, два потолка и минимальная пауза после долгой пробы");
+    g_pl.recover_after = 0;
+    g_fn[1].alive = 1;
+    pl_check(0);
+    check(sl->up && sl->node == 1 && !sl->quick_retry_ms, "retry: живой резерв возвращает выдачу");
+}
+
+static int down_snapshot_child(void) {
+    alarm(5);
+    int p[2];
+    if (pipe2(p, O_NONBLOCK)) return 1;
+    char fd[32];
+    snprintf(fd, sizeof fd, "%d", p[1]);
+    if (setenv("STEER_EVENT_FD", fd, 1)) return 1;
+    pool_new(1, BY_CONNECTION, 1, NULL);
+    g_pl.said_up = 1;
+    g_pl.slot[0].fails = 1;
+    snprintf(g_pl.why, sizeof g_pl.why, "предыдущий отказ");
+    g_fn[0].alive = 0;
+    publish_on_slot_death = 1;
+    pl_check(0);
+    close(p[1]);  /* All publishers have returned; the full batch fits in the pipe. */
+    char wire[2048];
+    ssize_t n = read(p[0], wire, sizeof wire - 1);
+    close(p[0]);
+    if (n <= 0 || publish_on_slot_death) return 1;
+    wire[n] = 0;
+    const char *want = "{\"ev\":\"down\",\"why\":\"узел стенда молчит\"}\n";
+    if (!strncmp(wire, want, strlen(want)) && !strstr(wire + strlen(want), "\"ev\":\"down\"")) return 0;
+    fprintf(stderr, "down snapshot: %s", wire);
+    return 1;
+}
+
+/* Run before evline_open, with a private event FD and an untouched parent pool. */
+static void t_down_snapshot(void) {
+    int status;
+    pid_t pid = fork();
+    if (!pid) _exit(down_snapshot_child());
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "состав слотов и причина down публикуются одним снимком");
+}
+
+/* Имя в сообщении о сроке должно быть именем сессии, а не первого слота.
+ * Вызов нижнего протокола не должен удерживать замок пула даже при отсутствии привязки. */
+static const void *deadline_named;
+static const char *deadline_peer_name(const void *node) {
+    if (!pthread_mutex_trylock(&g_pl.mu)) {
+        pthread_mutex_unlock(&g_pl.mu);
+        deadline_named = node;
+    } else deadline_named = NULL;
+    return f_peer(node);
+}
+static void *peer_reassign(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2048; ++i) {
+        pthread_mutex_lock(&g_pl.mu);
+        pl_slot_set(&g_pl.slot[0], i % 2, 1);
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    return NULL;
+}
+static int deadline_peer_child(void) {
+    struct dialer_ops ops = f_ops;
+    ops.peer = deadline_peer_name;
+    pool_new(2, BY_SITE, 2, NULL);
+    g_pl.in = &ops;
+    _Alignas(max_align_t) unsigned char storage[PL_HDR + sizeof(struct fsess)];
+    struct pl_sess *s = (void *)storage;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[1], 1, 1);
+    pl_bind(s, 1);
+    strcpy(g_fn[0].host, "first.test");
+    strcpy(g_fn[1].host, "bound.test");
+    g_fn[1].alive = 0; /* f_connect вернёт отказ без сокета */
+    g_watch_fire = 1;
+    int rc = connect_timed(s);
+    if (rc != STACK_RC_HSDEADLINE || deadline_named != &g_fn[1]) return 1;
+    pl_clear(s);
+    pl_slot_set(&g_pl.slot[0], -1, 0);
+    pl_slot_set(&g_pl.slot[1], 1, 0); /* для диагностики пригоден и назначенный мёртвый узел */
+    deadline_named = NULL;
+    if (strcmp(pl_peer_of(NULL, s), "bound.test") || deadline_named != &g_fn[1]) return 1;
+    pl_slot_set(&g_pl.slot[1], -1, 0);
+    if (strcmp(pl_peer_of(NULL, s), "?")) return 1;
+    /* Установщик без привязки одновременно с переносом слота (в том числе под TSan). */
+    g_pl.in = &f_ops;
+    pl_slot_set(&g_pl.slot[0], 0, 1);
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, peer_reassign, NULL)) return 1;
+    int bad = 0;
+    for (int i = 0; i < 2048; ++i) {
+        const char *name = pl_peer_of(NULL, s);
+        if (strcmp(name, "first.test") && strcmp(name, "bound.test")) bad = 1;
+    }
+    return pthread_join(writer, NULL) != 0 || bad;
+}
+static void t_pool_deadline_peer(void) {
+    int status;
+    pid_t pid = fork();
+    if (!pid) _exit(deadline_peer_child());
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "pool: handshake deadline names the bound peer, not the first slot");
+}
+
+/* Exact wire (including framing) and on-disk oracle; no probes, threads or device.
+ * Put the live nodes in the LAST slots: live[] contains slot numbers, not node IDs. */
+struct active_shape { int n, base, tail; }; /* nonzero tail replaces only the last ID */
+static int active_id(struct active_shape s, int i) {
+    return s.tail && i == s.n - 1 ? s.tail : s.base + i;
+}
+
+static void active_set(struct active_shape s) {
+    pthread_mutex_lock(&g_pl.mu);
+    for (int i = 0; i < g_pl.n; i++) {
+        int j = i - (g_pl.n - s.n);
+        pl_slot_set(&g_pl.slot[i], j >= 0 ? active_id(s, j) : -1, j >= 0);
+    }
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
+static int active_wire(int fd, struct active_shape s, const char *health, int incomplete, int state) {
+    char *want = NULL, got[2 * EVLINE_LINE_MAX];
+    size_t len = 0;
+    FILE *f = open_memstream(&want, &len);
+    if (!f) abort();
+    fputs(health, f);
+    if (incomplete) fprintf(f, "{\"ev\":\"active\",\"incomplete\":1,\"count\":%d}\n", s.n);
+    else {
+        fputs("{\"ev\":\"active\",\"nodes\":\"", f);
+        for (int i = 0; i < s.n; i++) fprintf(f, "%s%d", i ? "," : "", active_id(s, i));
+        fputs("\"}\n", f);
+    }
+    if (state) fputs("{\"ev\":\"state\"}\n", f);
+    if (fclose(f)) abort();
+    ssize_t n = read(fd, got, sizeof got);
+    int ok = n >= 0 && (size_t)n == len && !memcmp(got, want, len);
+    free(want);
+    return ok;
+}
+
+static int active_file(const char *path, struct active_shape s) {
+    char *line = NULL;
+    size_t cap = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = getline(&line, &cap, f) > 0 && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    char *p = ok ? strstr(line, "\"active\":[") : NULL;
+    ok = p && strstr(line, s.n ? "\"up\":true," : "\"up\":false,");
+    if (ok) p += strlen("\"active\":[");
+    for (int i = 0; ok && i < s.n; i++) {
+        char entry[96];
+        int id = active_id(s, i);
+        int n = snprintf(entry, sizeof entry, "%s{\"index\":%d,\"name\":\"n%d\"}", i ? "," : "", id, id);
+        ok = !strncmp(p, entry, (size_t)n);
+        if (ok) p += n;
+    }
+    char diag[256];
+    snprintf(diag, sizeof diag, "],\"diag\":[{\"id\":\"nodes\",\"verdict\":\"%s\",\"what\":"
+             "\"выход test: активных узлов %d из %d\"", s.n == g_pl.n ? "ok" : "warn", s.n, g_pl.n);
+    ok = ok && !strncmp(p, diag, strlen(diag));
+    free(line);
+    return ok;
+}
+
+static int active_child(void) {
+    int p[2];
+    char dir[] = "/tmp/pool-active.XXXXXX", path[128], fd[32];
+    if (pipe2(p, O_NONBLOCK) || !mkdtemp(dir)) return 1;
+    snprintf(fd, sizeof fd, "%d", p[1]);
+    if (setenv("STEER_EVENT_FD", fd, 1)) return 1;
+    snprintf(path, sizeof path, "%s/out.status.json", dir);
+    pool_set_status_path(path);
+    int n = 65536, ncand = 100070;
+    int *sel = malloc((size_t)ncand * sizeof *sel);
+    struct fnode *nodes = calloc((size_t)ncand, sizeof *nodes);
+    if (!sel || !nodes) abort();
+    for (int i = 0; i < ncand; i++) {
+        sel[i] = i;
+        snprintf(nodes[i].name, sizeof nodes[i].name, "n%d", i);
+    }
+    struct pool_cfg pc = { .proto = &f_proto, .nodes = nodes, .stride = sizeof *nodes, .sel = sel,
+                           .sel_n = (size_t)ncand, .active = n, .out = "test" };
+    if (!pool_setup(&pc)) abort();
+    struct active_shape small = {2, 0, 0}, wide = {70, 100000, 0};
+    active_set(small);
+    pool_fail_at = 1;
+    pl_publish();
+    int wire_ok = active_wire(p[0], small, "{\"ev\":\"up\",\"watch\":1}\n", 0, 1);
+    check(pool_fail_at == 1 && wire_ok && active_file(path, small), "small snapshot needs no pool allocation");
+    active_set(wide);
+    pl_publish();  /* Inject the first allocation for the large snapshot. */
+    wire_ok = active_wire(p[0], wide, "", 1, 0);
+    check(!pool_fail_at && wire_ok && active_file(path, small),
+          "snapshot OOM: exact count, no partial file, no false down");
+    pool_fail_at = 0;
+    nodes[wide.base].alive = 1;
+    pl_check(n - wide.n); /* Successful routine probe; no further slot change to trigger publication. */
+    check(active_wire(p[0], wide, "", 0, 1) && active_file(path, wide),
+          "snapshot OOM recovery: all 70 six-digit IDs and names");
+
+    static const struct { struct active_shape s; int incomplete; const char *title; } cases[] = {
+        {{70, 0, 0}, 0, "70 IDs in original slot order"},
+        {{70, 0, 43210}, 0, "only node 70 replaced: exact event, file and diag"},
+        {{1000, 0, 0}, 0, "1000 IDs fit including JSON and newline"},
+        {{1036, 0, 0}, 0, "exactly PIPE_BUF: complete event"},
+        {{1036, 0, 10000}, 1, "PIPE_BUF + 1: count only, all 1036 IDs in file"},
+        {{65536, 0, 0}, 1, "65536 live nodes: full state and ok diag"},
+        {{65536, 0, 100069}, 1, "overflow tail-only change with same count still publishes"},
+        {{1036, 0, 0}, 0, "overflow recovery: complete event at the boundary again"},
+        {{0, 0, 0}, 0, "actual last loss: down, empty CSV and empty state"},
+        {{2, 0, 0}, 0, "actual recovery: up and complete CSV"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        struct active_shape s = cases[i].s;
+        active_set(s);
+        pl_publish();
+        const char *health = !s.n ? "{\"ev\":\"down\",\"why\":\"узел не отвечает\"}\n" :
+                             i && !cases[i-1].s.n ? "{\"ev\":\"up\",\"watch\":1}\n" : "";
+        wire_ok = active_wire(p[0], s, health, cases[i].incomplete, 1);
+        int file_ok = active_file(path, s);
+        check(wire_ok && file_ok, cases[i].title);
+        pl_publish();
+        char c;
+        check(read(p[0], &c, 1) == -1 && errno == EAGAIN, "unchanged: no active or state event");
+    }
+    /* No space to create the temporary file. The event and file have independent commit points. */
+    char tmp[140], wire[64];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (mkdir(tmp, 0700)) abort();
+    active_set(wide);
+    pl_publish();
+    check(active_wire(p[0], wide, "", 0, 0) && active_file(path, small),
+          "failed file replacement preserves last whole file and sends no state");
+    if (rmdir(tmp)) abort();
+    pl_check(n - wide.n);
+    const char state[] = "{\"ev\":\"state\"}\n";
+    check(read(p[0], wire, sizeof wire) == sizeof state - 1 && !memcmp(wire, state, sizeof state - 1) &&
+          active_file(path, wide), "file retry on healthy probe: state only, all 70 IDs");
+    free(sel);
+    free(nodes);
+    close(p[0]); close(p[1]); unlink(path); rmdir(dir);
+    return g_fail;
+}
+
+static void t_active_publish(void) {
+    int status;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) { int rc = active_child(); fflush(stdout); _exit(rc); }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          "pool active publication");
+}
 
 /* TCP, пришедший в устройство, — только для проверки сброса (R-152): соединения клиентов приходят сокетом. */
 static void pm_send(uint16_t sport, uint32_t dst, uint32_t seq, uint32_t ack, unsigned char flags,
@@ -2435,7 +3074,7 @@ static void t_pool_pick(void) {
     }
     check(same, "by: site — сайт на одном узле при любом порте и соединении");
     check(per[0] > 30 && per[1] > 30 && per[2] > 30, "by: site — сайты разошлись по всем трём узлам");
-    g_pl.slot[1].up = 0;
+    pl_slot_set(&g_pl.slot[1], g_pl.slot[1].node, 0);
     int kept = 1, moved = 1;
     for (int i = 0; i < 200; i++) {
         k.dst = htonl(0x5db80000u + (uint32_t)i * 7919u);
@@ -2445,7 +3084,7 @@ static void t_pool_pick(void) {
     }
     check(kept, "узел лёг — сайты живых узлов остаются на своих местах");
     check(moved, "узел лёг — его сайты ушли на живые");
-    g_pl.slot[1].up = 1;
+    pl_slot_set(&g_pl.slot[1], g_pl.slot[1].node, 1);
 
     pool_new(3, BY_SITE_CLIENT, 5, NULL);
     pl_check(1);
@@ -2464,6 +3103,62 @@ static void t_pool_pick(void) {
     int cnt[3] = { 0, 0, 0 };
     for (int i = 0; i < 3000; i++) cnt[pl_pick(&k)]++;
     check(cnt[0] > 800 && cnt[1] > 800 && cnt[2] > 800, "by: connection — новые соединения поровну");
+}
+
+static void t_pool_pick_changes(void) {
+    for (int i = 0; i < 3; i++) g_fn[i].alive = 1;
+    pool_new(3, BY_CONNECTION, 3, NULL);
+    check(pl_pick(NULL) == 0, "индекс выбора: сразу доступен только первый слот");
+    pl_check(1);
+    pl_check(2);
+    g_fn[1].alive = 0;
+    pl_check(1); pl_check(1);
+    int seen = 0;
+    for (int i = 0; i < 512; i++) {
+        int s = pl_pick(NULL);
+        seen |= (s >= 0 && s < 3) ? 1 << s : 8;
+    }
+    check(seen == 5, "индекс выбора: после заполнения и отказа середины доступны 0 и 2");
+    g_fn[0].alive = g_fn[2].alive = 0;
+    pl_check(0); pl_check(0); pl_check(2); pl_check(2);
+    check(pl_pick(NULL) == 0, "индекс выбора: при полной потере прежний fallback — первый назначенный");
+    g_fn[2].alive = 1;
+    pl_check(2);
+    check(pl_pick(NULL) == 2, "индекс выбора: после возврата доступен только подтверждённый слот");
+
+    pool_new(2, BY_CONNECTION, 2, NULL);
+    check(pl_pick(NULL) == 0, "индекс выбора: до замера второй слот ещё пуст");
+    g_pl.lat[1] = 5;
+    pl_lat_rebalance();
+    seen = 0;
+    for (int i = 0; i < 256; i++) {
+        int s = pl_pick(NULL);
+        seen |= (s == 0 || s == 1) ? 1 << s : 4;
+    }
+    check(seen == 3, "индекс выбора: слот, заполненный замером, сразу участвует в раздаче");
+
+    for (int i = 0; i < 8; i++) g_sel[i] = i;
+    pool_new(8, BY_SITE, 8, NULL);
+    for (int i = 0; i < 8; i++) pl_slot_set(&g_pl.slot[i], i, i == 2 || i == 5);
+    int ok = 1;
+    for (int family = 0; family < 2; family++) for (int by = BY_SITE; by <= BY_SITE_CLIENT; by++) {
+        g_pl.cf.by = by;
+        for (uint32_t i = 1; i < 128; i++) {
+            uint32_t v[8];
+            for (unsigned j = 0; j < 8; j++) v[j] = pl_mix(i * 8 + j);
+            struct flow_key k = {.v6 = family, .src = v[0], .dst = v[4]};
+            memcpy(k.src6, v, 16); memcpy(k.dst6, v + 4, 16);
+            uint32_t src = family ? v[0] ^ v[1] ^ v[2] ^ v[3] : k.src;
+            uint32_t dst = family ? v[4] ^ v[5] ^ v[6] ^ v[7] : k.dst;
+            unsigned at = pl_mix(by == BY_SITE ? dst : pl_mix(src * 0x9e3779b1u) ^ dst) % 8;
+            if (pl_pick(&k) != (at <= 2 || at > 5 ? 2 : 5)) ok = 0;
+        }
+    }
+    check(ok, "индекс выбора: IPv4/IPv6 site и site_client находят следующий живой с переходом через конец");
+    for (int i = 0; i < 8; i++) pl_slot_set(&g_pl.slot[i], -1, 0);
+    check(pl_pick(NULL) == -1, "индекс выбора: пустому пулу не присваивается слот");
+    pl_slot_set(&g_pl.slot[6], 1, 0);
+    check(pl_pick(NULL) == 6, "индекс выбора: назначенный, но мёртвый слот после пустых");
 }
 
 /* active до 65536 допустимо спекой: новые соединения by: connection идут на все живые слоты, а не на
@@ -2509,6 +3204,166 @@ static void t_pool_refill(void) {
         for (int j = i + 1; j < 3; j++)
             if (g_pl.slot[i].up && g_pl.slot[j].up && g_pl.slot[i].node == g_pl.slot[j].node) ids = 1;
     check(!ids, "два живых слота на одном узле не бывают");
+}
+
+/* A dead slot, not the health-check or startup race. The old probe fails at its
+ * real timeout on baseline; if refill returns first we release it with a LATE
+ * success. No sleep/poll to guess whether a detached probe has finished. */
+static pthread_mutex_t refill_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t refill_cv = PTHREAD_COND_INITIALIZER;
+static struct {
+    int calls[3], ok[3], slow, release, done, move, take;
+    uint64_t start[3];
+} trace;
+
+static int refill_probe(const void *p, int timeout, char *why, size_t n) {
+    int id = (int)((const struct fnode *)p - g_fn);
+    pthread_mutex_lock(&refill_mu);
+    trace.calls[id]++;
+    trace.start[id] = pl_now_ms();
+    int ok = g_fn[id].alive;
+    if (trace.slow && id == 1) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += timeout;
+        while (!trace.release && !pthread_cond_timedwait(&refill_cv, &refill_mu, &until)) {}
+        ok = trace.release;
+        trace.done = 1;
+        pthread_cond_broadcast(&refill_cv);
+    }
+    if (trace.move && id == 0) pl_lat_rebalance(); /* changed slot before probe result */
+    if (trace.take && id == 1) {
+        pthread_mutex_lock(&g_pl.mu);
+        g_pl.slot[1].node = 1;                   /* another slot took the winner */
+        g_pl.slot[1].up = 1;
+        pthread_mutex_unlock(&g_pl.mu);
+    }
+    trace.ok[id] += ok;
+    pthread_mutex_unlock(&refill_mu);
+    if (!ok) snprintf(why, n, "no reply from %d", id);
+    return ok ? 0 : -1;
+}
+
+static const struct pool_proto refill_proto = { .ops = &f_ops, .probe = refill_probe, .name = f_name };
+
+static void t_pool_dead_recovery(void) {
+    for (int i = 0; i < 3; i++) g_fn[i].alive = 0;
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    struct pl_slot *sl = g_pl.slot;
+    struct pl_sess tail, old, fresh;
+    pl_bind(&tail, 0);                          /* healthy connection on 0, before a latency move */
+    g_pl.lat[0] = 100; g_pl.lat[1] = 1;
+    pl_lat_rebalance();
+    pl_bind(&old, 0);
+    pl_check(0);
+    pl_check(0);                                /* death + no spare in the immediate (own=0) round */
+    unsigned gen = sl->gen, deaths = g_pl.deaths;
+    check(!sl->up && sl->node == 1 && old.gen + 1 == gen && pl_stale(NULL, &old),
+          "refill: прежний узел уже мёртв, его поколение уже сброшено");
+
+    memset(&trace, 0, sizeof trace);
+    g_pl.cf.proto = &refill_proto;
+    g_pl.cf.sel_n = 1;                          /* [0]: prev=1 needs an EXTRA place */
+    trace.slow = 1;
+    g_fn[0].alive = 1;
+    sl->unproven = PL_UNPROVEN;
+    uint64_t begin = pl_now_ms();
+    int rc = pl_refill(0, 1);
+    uint64_t elapsed = pl_now_ms() - begin;
+    pthread_mutex_lock(&refill_mu);
+    printf("dead-refill: return_ms=%llu prev_start_ms=%lld spare_start_ms=%lld "
+           "spare_ok=%d prev_done_at_return=%d node=%d\n", (unsigned long long)elapsed,
+           (long long)(trace.start[1] - begin), (long long)(trace.start[0] - begin),
+           trace.ok[0], trace.done, sl->node);
+    check(rc && sl->up && sl->node == 0 && trace.calls[0] == 1 && trace.ok[0] == 1,
+          "refill: запасной проверен успешно, слот на нём");
+    check(trace.calls[1] == 1 && !trace.done && trace.start[0] >= trace.start[1] &&
+          trace.start[0] >= begin + POOL_RACE_STAGGER_MS,
+          "refill: запасной стартовал со stagger и выбран до конца медленной проверки прежнего");
+    trace.release = 1;
+    pthread_cond_broadcast(&refill_cv);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += PL_TIMEOUT_S;
+    while (!trace.done && !pthread_cond_timedwait(&refill_cv, &refill_mu, &until)) {}
+    if (!trace.done) { check(0, "refill fixture: прежняя проба не завершилась"); abort(); }
+    pthread_mutex_unlock(&refill_mu);
+    pl_bind(&fresh, 0);
+    check(sl->gen == gen + 1 && !sl->unproven && sl->retry == PL_RETRY_S && g_pl.deaths == deaths &&
+          pl_stale(NULL, &old) && !pl_stale(NULL, &tail) && !pl_stale(NULL, &fresh) &&
+          pl_match(NULL, &fresh, &tail) == -1 && pl_match(NULL, &fresh, &fresh) == 1,
+          "refill: новое поколение, запасные не перепутаны, хвост живого узла не в сброс");
+
+    static const int dup[] = { 1, 0, 0, 1 };
+    pool_new(1, BY_CONNECTION, 2, NULL);
+    sl = g_pl.slot;
+    sl->up = 0;
+    g_pl.cf.sel = dup; g_pl.cf.sel_n = 4;
+    g_pl.cf.proto = &refill_proto;
+    memset(&trace, 0, sizeof trace);
+    g_fn[0].alive = 0;
+    begin = pl_now_ms();
+    check(!pl_refill(0, 1) && !sl->up && !sl->gen && sl->retry == PL_RETRY_S * 2 &&
+          sl->due >= begin + PL_RETRY_S * 1000 && !g_pl.said_up,
+          "refill: никто не ответил — без up и смены поколения, с backoff");
+    check(trace.calls[0] == 1 && trace.calls[1] == 1, "refill: каждый id проверен один раз");
+    sl->unproven = PL_UNPROVEN;
+    g_fn[0].alive = g_fn[1].alive = 1;
+    memset(&trace, 0, sizeof trace);
+    check(pl_refill(0, 1) && sl->up && sl->node == 0 && trace.ok[0] == 1 && !trace.calls[1] &&
+          !sl->gen && sl->unproven == PL_UNPROVEN && sl->retry == PL_RETRY_S * 2,
+          "refill: прежний ожил быстро — без старта запасного, сброса unproven, retry или gen");
+    sl->up = 0;
+    g_pl.cf.sel_n = 0;                         /* named first need not occur in sel */
+    memset(&trace, 0, sizeof trace);
+    rc = pl_refill(0, 1);
+    check(rc && sl->up && trace.ok[0] == 1 && !sl->gen && sl->retry == PL_RETRY_S * 2,
+          "refill: единственный прежний (даже вне sel) — только по успешной пробе");
+
+    /* Fail successive allocations: candidate list, membership map, race context,
+     * race's private ids. On list OOM the caller can still try prev in place;
+     * a race that could not start is not a successful health check. */
+    g_pl.cf.sel = g_sel; g_pl.cf.sel_n = 2;
+    for (int fault = 1; fault <= 4; fault++) {
+        sl->up = 0;
+        g_fn[0].alive = fault <= 2;
+        memset(&trace, 0, sizeof trace);
+        pool_fail_at = fault;
+        rc = pl_refill(0, 1);
+        int injected = !pool_fail_at;
+        pool_fail_at = 0;
+        printf("refill-oom: fault=%d injected=%d prev_ok=%d spare_ok=%d up=%d\n",
+               fault, injected, trace.ok[0], trace.ok[1], sl->up);
+        check(!sl->gen && sl->unproven == PL_UNPROVEN && sl->node == 0 &&
+              (fault <= 2 ? rc && sl->up && trace.ok[0] == 1 :
+                            injected && !rc && !sl->up && !trace.ok[0] && !trace.calls[1]),
+              "refill OOM: только подтверждённый прежний или слот остаётся мёртвым");
+    }
+
+    pool_new(2, BY_CONNECTION, 3, NULL);
+    g_pl.cf.proto = &refill_proto;
+    sl = g_pl.slot;
+    sl->up = 0;
+    g_fn[0].alive = 0; g_fn[1].alive = g_fn[2].alive = 1;
+    memset(&trace, 0, sizeof trace);
+    trace.take = 1;
+    check(pl_refill(0, 1) && sl->node == 2 && sl[1].node == 1 && trace.ok[1] && trace.ok[2] &&
+          trace.calls[0] == 1, "refill: победителя заняли — другой проверенный узел, без повторных проб");
+
+    for (int ok = 0; ok <= 1; ok++) {
+        pool_new(1, BY_CONNECTION, 2, NULL);
+        sl = g_pl.slot;
+        sl->up = 0;
+        g_pl.lat[1] = 1;
+        g_pl.cf.proto = &refill_proto;
+        memset(&trace, 0, sizeof trace);
+        trace.move = 1;
+        g_fn[0].alive = ok; g_fn[1].alive = 0;
+        pl_refill(0, 1);
+        check(sl->up && sl->node == 1 && sl->gen == 1 && sl->retry == PL_RETRY_S &&
+              sl->due == sl->checked_at + (uint64_t)g_pl.cf.interval_s * 1000,
+              "refill: поздний результат не заменяет слот замера и не ставит ему backoff");
+    }
 }
 
 static void t_pool_spares(void) {
@@ -2577,6 +3432,82 @@ static void t_pool_spares(void) {
     check(g_pl.slot[0].up && g_pl.slot[0].node == 2,
           "обрыв по порогу молчания и одна неудачная проверка — узел заменён без повтора через 3 с");
     g_fn[0].alive = 1;
+}
+
+/* Между выбором слота в pl_flow_open и выдачей запасной тот же узел умер и вернулся.
+ * Подменён только протокол: проверку, соединение к узлу и выдачу выполняет сам пул. */
+static _Alignas(max_align_t) unsigned char epoch_spare[PL_HDR + sizeof(struct fsess)];
+static int epoch_rotate;
+static int epoch_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
+    int rc = f_flow_open(ctx, sess, k, udp);
+    if (rc || !epoch_rotate) return rc;
+    epoch_rotate = 0;
+    g_fn[0].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    g_fn[0].alive = 1;
+    pl_check(0);
+    if (!g_pl.slot[0].up || pl_connect(NULL, epoch_spare, 1)) return -1;
+    g_spares[0] = (struct spare){ .sess = epoch_spare, .born_ns = spare_now(), .state = SPARE_READY };
+    g_spare_want = 1;
+    g_spare_syn_ns = 0; /* выдать подготовленную связь без фонового пополнения */
+    return 0;
+}
+
+static void t_pool_spare_epoch(void) {
+    pool_new(1, BY_SITE, 1, NULL);
+    struct conn *old = pm_open(50321, htonl(0x5db80101u));
+    if (!old) { check(0, "spare epoch: original TCP connect"); return; }
+    int old_client = cli_fd(old), old_origin = pm_srv_of(old);
+    unsigned seen = __atomic_load_n(&g_nodes_epoch, __ATOMIC_ACQUIRE);
+    struct spare saved = g_spares[0];
+    int want = g_spare_want;
+    uint64_t syn = g_spare_syn_ns;
+    struct dialer_ops test_ops = f_ops;
+    test_ops.flow_open = epoch_open;
+    epoch_rotate = 1;
+    pl_clear(epoch_spare);
+    g_pl.in = &test_ops;
+    struct conn *fresh = sock_conn_tcp(50322, htonl(0x5db80102u));
+    g_pl.in = &f_ops;
+    int taken = !epoch_rotate && g_spares[0].state == SPARE_EMPTY && pl_fd(epoch_spare) == -1;
+    g_spares[0] = saved;
+    g_spare_want = want;
+    g_spare_syn_ns = syn;
+    pl_close(epoch_spare);
+    int server = fresh && !fresh->pending ? pm_srv_of(fresh) : -1;
+    check(taken && old_origin >= 0 && server >= 0 && old_origin != server,
+          "spare epoch: new TCP client takes a distinct connected spare to the same node");
+    if (server >= 0) {
+        const struct fsess *inner = INNER(SESS(fresh));
+        check(inner->flow_opens == 1, "spare epoch: protocol flow opened only once");
+        nodes_sweep(&seen, now_ns());
+        check(old->aborted && !fresh->aborted, "spare epoch: reset old transport only");
+        conn_deadlines(old, &g_tun, now_ns());
+        check(cli_end(old_client) == 2, "spare epoch: old client sees RST");
+        if (!fresh->aborted) {
+            unsigned char buf[5];
+            cli_put(fresh, "hello", 5);
+            cli_pump(fresh);
+            net_wait_pending(server, 5);
+            check(recv(server, buf, sizeof buf, MSG_DONTWAIT) == 5 && !memcmp(buf, "hello", 5),
+                  "spare epoch: new upstream receives checked bytes");
+            int sent = send(server, "fresh", 5, MSG_NOSIGNAL) == 5;
+            net_wait_pending(fresh->fd, 5);
+            drain_conn(fresh, &g_tun);
+            check(sent && cli_get(cli_fd(fresh), buf, sizeof buf) == 5 && !memcmp(buf, "fresh", 5),
+                  "spare epoch: new client receives checked bytes");
+            check(!fresh->srv_closed && !fresh->aborted && !conn_deadlines(fresh, &g_tun, now_ns()),
+                  "spare epoch: live TCP survives an idle read and deadline pass");
+            g_pl.slot[0].checked_at = 0;
+            pl_lost(NULL, SESS(fresh));
+            check(g_pl.slot[0].lost && g_pl.slot[0].kick, "spare epoch: loss reaches current generation");
+        }
+    }
+    if (old->used) conn_drop(old);
+    if (fresh && fresh->used) conn_drop(fresh);
+    if (old_origin >= 0) close(old_origin);
+    if (server >= 0 && server != old_origin) close(server);
 }
 
 /* Серия отказов установления зовёт проверку узла один раз, а не на каждый следующий отказ: пока
@@ -2831,11 +3762,19 @@ static void t_pool_score(void) {
 /* Проверка страны выхода: заявленная по флагу в имени и фактическая из geo_trace; расхождение — флаг. */
 static char g_geo_cc[3] = "DE";
 static int g_geo_rc, g_geo_calls;
-int geo_trace(const char *dev, char cc[3], char *why, size_t wn) {
-    (void)dev;
+int geo_trace_exit(const char *dev, struct exit_sample *obs, char *why, size_t wn, int (*prepare)(int,void *), void *arg) {
+    if (strcmp(dev,"tun9")) return -1; /* Только geo-фикстура реализует flow_open. */
     __atomic_add_fetch(&g_geo_calls, 1, __ATOMIC_RELAXED);
     if (g_geo_rc) { snprintf(why, wn, "стенд: нет ответа"); return -1; }
-    memcpy(cc, g_geo_cc, 3);
+    int fd = socket(AF_INET,SOCK_STREAM,0);
+    if (fd < 0) return -1;
+    if (prepare(fd,arg)) { close(fd); return -1; }
+    struct flow_key key = {.dst=htonl(0x01010101),.sport=g_pl.geo_port,.dport=443};
+    void *s = calloc(1,g_pl_ops.sess_size);
+    pl_clear(s); pl_flow_open(NULL,s,&key,0);
+    snprintf(obs->ip,sizeof obs->ip,"192.0.2.%d",((struct pl_sess *)s)->nidx+1);
+    obs->at = 100; memcpy(obs->cc,g_geo_cc,3);
+    free(s); close(fd);
     return 0;
 }
 
@@ -2921,7 +3860,7 @@ static void t_pool_geo(void) {
     check(g_geo_calls == 2 && strstr(b, "\"geo_failed\":true") && !strstr(b, "geo_cc"),
           "страна: не вышло — одна повторная попытка и geo_failed");
 
-    /* Несколько активных узлов — проверки нет: запрос ушёл бы на любой. */
+    /* Разным активным узлам соответствуют разные проверочные соединения. */
     g_geo_rc = 0; g_geo_calls = 0;
     pool_new(2, BY_CONNECTION, 3, "geo");
     snprintf(g_pl.dev, sizeof g_pl.dev, "tun9");
@@ -2929,8 +3868,8 @@ static void t_pool_geo(void) {
     g_pl.slot[1].up = 1;
     pl_publish();
     geo_wait();
-    check(g_geo_calls == 0, "страна: активных узлов два — проверки нет");
-    geo_state_file(dir, "geo");
+    b = geo_state_file(dir,"geo");
+    check(g_geo_calls == 2 && strstr(b,"192.0.2.1") && strstr(b,"192.0.2.2"), "у двух активных узлов свои IP выхода");
     g_geo_retry_s = PL_GEO_RETRY_S;
     snprintf(g_fn[0].name, sizeof g_fn[0].name, "n0");
     rmdir(dir);
@@ -3162,9 +4101,18 @@ static int pool_part(void) {
     t_pool_stale();
     t_pool_reup();
     t_pool_pick();
+    t_pool_pick_changes();
     t_pool_many();
     t_pool_refill();
+    t_pool_dead_recovery();
+    t_pool_watch_generation();
+    t_pool_watch_extension();
+    t_pool_target_health();
+    t_pool_explicit_refusal();
+    t_pool_peer_path();
+    t_pool_fast_recovery();
     t_pool_spares();
+    t_pool_spare_epoch();
     t_pool_kick_once();
     t_pool_unproven();
     t_pool_retry_cap();
@@ -3302,6 +4250,7 @@ static size_t own_pkt(unsigned char *p, uint32_t src, uint32_t dst, unsigned pro
     p[20] = (unsigned char)(sport >> 8); p[21] = (unsigned char)sport;
     p[22] = (unsigned char)(dport >> 8); p[23] = (unsigned char)dport;
     if (proto == 6) { p[32] = 0x50; p[33] = (unsigned char)flags; p[24] = (unsigned char)flags; p[28] = (unsigned char)(pay); }
+    if (proto == 17) { p[24] = (unsigned char)((8 + pay) >> 8); p[25] = (unsigned char)(8 + pay); }
     return hl + pay;
 }
 
@@ -3317,6 +4266,17 @@ static int ff_filter(void *ctx, const struct flow_key *k, int udp) {
 
 static void t_flow_filter(void) {
     static unsigned char p[2048];
+    struct flow_key key;
+    size_t off, len = own_pkt(p, CLI_IP, SRV_IP, 17, 41000, 5300, 20, 0);
+    check(ip_parse(p, len - 1, &key, &off) < 0 && ip_parse(p, len + 1, &key, &off) < 0,
+          "IPv4: длина IP расходится с размером пакета из TUN");
+    p[25] = 7;
+    int tiny = ip_parse(p, len, &key, &off);
+    p[25] = 29;
+    check(tiny < 0 && ip_parse(p, len, &key, &off) < 0, "UDP: длина меньше заголовка или за пакетом");
+    static unsigned char large[66000];
+    check(!tcp_build(large, sizeof large, CLI_IP, SRV_IP, 1, 2, 0, 0, TCP_ACK,
+                     g_fr_dgram, 65536 - 40, 0, 0, -1), "IPv4: пакет TCP длиной 65536 не собирается");
     dev_drain(NULL);
     stack_set_flow_filter(ff_filter, NULL);
     g_ff_reject_port = 5300;
@@ -3335,6 +4295,8 @@ static void t_flow_filter(void) {
     /* Пропущенный поток заводится, и на следующих пакетах политику не спрашивают. */
     g_ff_calls = 0;
     l = own_pkt(p, CLI_IP, SRV_IP, 17, 41001, 5301, 20, 0);
+    p[25] = 18;
+    g_sent_n = 0;
     handle_packet(&g_tun, p, l);
     handle_packet(&g_tun, p, l);
     struct flow_key uk;
@@ -3344,6 +4306,10 @@ static void t_flow_filter(void) {
     check(uc && g_ff_calls == 1, "политика хоста: пропущенный UDP заведён, спрошена один раз на поток");
     if (uc) {
         if (uc->pending) wait_ready(uc, 2000);
+        /* UDP/5301: заголовок Mux, New и Keep. Проверяем длину обеих датаграмм. */
+        check(g_sent_n == 19 + 22 + 12 + 6 + 12 && g_sent[18] == VLESS_CMD_MUX &&
+              g_sent[41] == 0 && g_sent[42] == 10 && g_sent[59] == 0 && g_sent[60] == 10,
+              "UDP: дважды переданы только 10 байт данных без хвоста IP");
         conn_drop(uc);
     }
 
@@ -3555,36 +4521,6 @@ static size_t pkt6(unsigned char *p, const uint8_t *src, const uint8_t *dst, uns
     if (nh == 17) { p[44] = (unsigned char)((8 + pay) >> 8); p[45] = (unsigned char)(8 + pay); }
     if (nh == 6) p[52] = 0x50;
     return 40 + l4 + pay;
-}
-
-/* File-format compatibility through the new bounded admission service. */
-static struct flow_key g_fake_test_result;
-static int g_fake_test_found;
-static void fake_test_complete(void *context, int fd, const struct flow_key *key, int found) {
-    (void)context; g_fake_test_result = *key; g_fake_test_found = found; close(fd);
-}
-static int test_cached_fake(struct flow_key *key) {
-    char path[4096];
-    snprintf(path, sizeof(path), "%s/fakeip.state", steer_state_dir());
-    struct fakeip_service *service = fakeip_service_create(path);
-    if (!service) return 0;
-    struct fakeip_worker *worker = fakeip_worker_create(service, "steer_test_absent", fake_test_complete, NULL);
-    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    uint64_t now = now_ns(); g_fake_test_found = 0;
-    if (!worker || fakeip_worker_submit(worker, fd, key, now)) { if (fd >= 0) close(fd); }
-    else fakeip_worker_pump(worker, now + FAKEIP_LOOKUP_MS * 1000000ull);
-    fakeip_worker_destroy(worker); fakeip_service_destroy(service);
-    if (g_fake_test_found) *key = g_fake_test_result;
-    return g_fake_test_found;
-}
-static uint32_t test_cached_fake4(uint32_t address) {
-    struct flow_key key = { .dst = address };
-    return test_cached_fake(&key) ? key.dst : 0;
-}
-static int test_cached_fake6(const uint8_t address[16], uint8_t real[16]) {
-    struct flow_key key = { .v6 = 1 }; memcpy(key.dst6, address, 16);
-    if (!test_cached_fake(&key)) return 0;
-    memcpy(real, key.dst6, 16); return 1;
 }
 
 static void t_v6(void) {
@@ -3813,16 +4749,16 @@ static void t_v6(void) {
             check(!fake6_is(V6_SRV), "IPv6: обычный адрес не из пула fake-IP");
             inet_pton(AF_INET6, "fdfe:dcba:9876::c612:5", f6);
             inet_pton(AF_INET6, "2606:4700::1111", want);
-            check(fake6_is(f6) && test_cached_fake6(f6, r6) && !memcmp(r6, want, 16),
+            check(fake6_is(f6) && fake_real6(f6, r6) && !memcmp(r6, want, 16),
                   "fake-IP IPv6: поддельный fdfe:dcba:9876::c612:5 → настоящий IPv6 из четвёртого поля fakeip.state");
             inet_pton(AF_INET6, "fdfe:dcba:9876::c612:6", f6);
             inet_pton(AF_INET6, "2606:4700::2222", want);
-            check(test_cached_fake6(f6, r6) && !memcmp(r6, want, 16),
+            check(fake_real6(f6, r6) && !memcmp(r6, want, 16),
                   "fake-IP IPv6: запись без настоящего IPv4 («-») тоже даёт настоящий IPv6");
             inet_pton(AF_INET6, "fdfe:dcba:9876::c612:7", f6);
-            check(!test_cached_fake6(f6, r6), "fake-IP IPv6: у записи без IPv6 (три поля) настоящего IPv6 нет");
+            check(!fake_real6(f6, r6), "fake-IP IPv6: у записи без IPv6 (три поля) настоящего IPv6 нет");
             inet_pton(AF_INET6, "fdfe:dcba:9876::c612:99", f6);
-            check(!test_cached_fake6(f6, r6), "fake-IP IPv6: неизвестный поддельный адрес — не найден");
+            check(!fake_real6(f6, r6), "fake-IP IPv6: неизвестный поддельный адрес — не найден");
             uint32_t fk5, fk6, fk7;
             inet_pton(AF_INET, "198.18.0.5", &fk5);
             inet_pton(AF_INET, "198.18.0.6", &fk6);
@@ -3830,8 +4766,31 @@ static void t_v6(void) {
             uint32_t rl5, rl7;
             inet_pton(AF_INET, "104.20.1.1", &rl5);
             inet_pton(AF_INET, "1.2.3.4", &rl7);
-            check(test_cached_fake4(fk5) == rl5 && test_cached_fake4(fk7) == rl7 && test_cached_fake4(fk6) == 0,
+            check(fake_real(fk5) == rl5 && fake_real(fk7) == rl7 && fake_real(fk6) == 0,
                   "fake-IP IPv4 с четырёхпольным файлом: настоящие адреса прежние, у записи «-» его нет");
+            struct stat st;
+            char tmp[144];
+            snprintf(tmp, sizeof tmp, "%s.new", path);
+            f = fopen(tmp, "w");
+            if (f && !stat(path, &st)) {
+                struct timespec times[2] = { st.st_atim, st.st_mtim };
+                fputs("a.test\t198.18.0.5\t104.20.1.2\t2606:4700::1112\n"
+                      "b.test\t198.18.0.6\t-\t2606:4700::2223\n"
+                      "c.test\t198.18.0.8\t1.2.3.4\n", f);
+                fclose(f);
+                check(!utimensat(AT_FDCWD, tmp, times, 0) && !rename(tmp, path),
+                      "fake-IP: замена файла с сохранением времени и размера");
+                inet_pton(AF_INET, "104.20.1.2", &rl5);
+                inet_pton(AF_INET6, "fdfe:dcba:9876::c612:5", f6);
+                inet_pton(AF_INET6, "2606:4700::1112", want);
+                check(fake_real(fk5) == rl5 && fake_real(fk7) == 0,
+                      "fake-IP: обновлённый IPv4 и удалённая запись при попадании в кэш");
+                check(fake_real6(f6, r6) && !memcmp(r6, want, 16), "fake-IP: обновлённый IPv6");
+            } else {
+                if (f) fclose(f);
+                check(0, "fake-IP: подготовка новой версии");
+            }
+            unlink(tmp);
             unlink(path);
             rmdir(dir);
         }
@@ -3915,6 +4874,76 @@ static void t_table_grow(void) {
     check(res[2] == GROW_N, "I-529: все 3000 находятся по хэшу (корзины выросли вместе с таблицей)");
     check(res[3], "I-529: слот 0 не сдвинулся и сохранил содержимое при росте (указатели установщиков живы)");
     check(res[5] == GROW_N, "I-529: после закрытия все слоты вернулись в свободные");
+}
+
+static int sess_page_resident(const struct conn *c) {
+    uintptr_t addr = ((uintptr_t)SESS(c) + g_sess_stride / 2) & ~(uintptr_t)(g_tab_page - 1);
+    unsigned char v;
+    return mincore((void *)addr, g_tab_page, &v) == 0 ? (v & 1) : -1;
+}
+
+static void t_sess_reap(void) {
+    struct conn *cs[CONN_CHUNK + 1];
+    struct flow_key key = cli_key();
+    int n = 0;
+    for (; n <= CONN_CHUNK; n++) {
+        struct conn *c = ready_conn(sock_conn(key.sport, key.dst));
+        if (!c) break;
+        cs[n] = c;
+        ((unsigned char *)SESS(c))[g_sess_stride / 2] = 0x5a;
+        key.sport++;
+    }
+    if (n <= CONN_CHUNK) {
+        check(0, "освобождение страниц: не открылись две группы слотов");
+        while (n) conn_drop(cs[--n]);
+        return;
+    }
+    struct conn *live = cs[CONN_CHUNK];
+    check(sess_page_resident(cs[0]) == 1, "страница сессии занята до закрытия");
+    for (int i = 0; i < CONN_CHUNK; i++) {
+        int idx = (int)(cs[i] - g_conns);
+        conn_drop(cs[i]);
+        close(g_cfd[idx]);
+        g_cfd[idx] = -1;
+        if (i == 0) {
+            conn_sess_reap();
+            if (g_sess_stride >= 2 * g_tab_page)
+                check(sess_page_resident(cs[0]) == 0, "страница закрытого слота возвращена в непустой группе");
+            check(((unsigned char *)SESS(cs[1]))[g_sess_stride / 2] == 0x5a,
+                  "соседний слот той же группы не сброшен");
+        }
+    }
+    conn_sess_reap();
+    check(sess_page_resident(cs[0]) == 0, "пустая группа отдаёт страницу ядру при живом соседе");
+    check(live->used && ((unsigned char *)SESS(live))[g_sess_stride / 2] == 0x5a,
+          "страницы живого слота не сброшены");
+    conn_drop(live);
+    conn_sess_reap();
+    check(sess_page_resident(live) == 0, "последняя сессия тоже отдаёт страницы ядру");
+    struct conn *again = open_conn();
+    check(again == live && again->used && again->fd >= 0, "слот после сброса страниц переиспользуется");
+    if (again) conn_drop(again);
+}
+
+static void t_ring_idle(void) {
+    static unsigned char payload[2 * RTX_START + 1];
+    struct conn *c = open_conn();
+    if (!c) { check(0, "простое кольцо: тестовое соединение не открылось"); return; }
+    check(c->rtx.cap == RTX_START, "короткий ответ держит только стартовое кольцо");
+    check(emit_to_client(c, payload, sizeof(payload)) == 0 && c->rtx.cap == 4 * RTX_START,
+          "кольцо растёт до ближайшей ступени, а не до потолка");
+    time_t saved = g_now_s;
+    g_now_s += 6;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && c->rtx.len == sizeof(payload),
+          "простой не выбрасывает недописанные байты");
+    check(sock_flush(c) == 0 && !c->rtx.len, "буфер дописан в сокет");
+    g_now_s += 6;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && c->used && !c->rtx.buf && !c->rtx.cap &&
+          c->mem_kib == conn_mem_now(c), "простой возвращает пустое кольцо и бюджет, поток жив");
+    check(emit_to_client(c, payload, 1) == 0 && c->rtx.cap == RTX_START,
+          "после простоя ответ снова начинает с малого кольца");
+    conn_drop(c);
+    g_now_s = saved;
 }
 
 /* I-529: очередь установки без предела. Сто заявок разом при медленном узле: ни одна не отклонена, установщиков
@@ -4071,6 +5100,12 @@ static void t_listen_dual(void) {
         struct pollfd pf = { .fd = l, .events = POLLIN };
         int a = poll(&pf, 1, 500) > 0 ? accept(l, NULL, NULL) : -1;   /* очередь ядра пополняется не мгновенно */
         if (a < 0) break;
+        int ka = 0, idle = 0, ms = 0;
+        socklen_t len = sizeof ka;
+        check(!getsockopt(a, SOL_SOCKET, SO_KEEPALIVE, &ka, &len) && ka &&
+              !getsockopt(a, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) && idle == IDLE_EVICT_S &&
+              !getsockopt(a, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, &len) && ms == idle * 1000,
+              "принятый сокет унаследовал проверку клиента и срок подтверждения");
         struct sockaddr_storage ps;
         socklen_t psl = sizeof ps;
         getpeername(a, (struct sockaddr *)&ps, &psl);
@@ -4200,6 +5235,45 @@ static void test_vless_big_up(void) {
     int r6 = vless_dialer.send(&node, vs, &key, 1, d2, sizeof d2);
     check(r5 == SEND_OK && vs->utail && r6 == SEND_AGAIN,
           "VLESS вверх: пока хвост не ушёл, новая датаграмма — SEND_AGAIN");
+    /* 5. Сервер открыл окно одним служебным кадром и ждёт остаток.
+     * Ни следующей датаграммы, ни новых событий чтения не будет. */
+    g_send_again_n = 1;
+    g_room_on_read = 65535;
+    g_recv_rc = 0;
+    g_recv_empty = 1;
+    const unsigned char *data;
+    size_t got;
+    unsigned char buf[64];
+    int rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && !got && !vs->utail && g_sent_n - base == sizeof d1 &&
+          !memcmp(g_sent + base, d1, sizeof d1),
+          "VLESS вверх: один WINDOW_UPDATE досылает остаток без следующей датаграммы");
+    g_room = -1;
+    free(vs->utail);
+    vs->utail = NULL;
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail && !vless_dialer.aux_drain(vs) && !vs->utail &&
+          g_sent_n == sizeof d1 && !memcmp(g_sent, d1, sizeof d1),
+          "VLESS вверх: окно открылось на второй связи XHTTP");
+    /* Вместе с окном пришёл ответ. Ошибка досылки не должна его затереть. */
+    g_sent_n = 0;
+    g_send_pass = g_send_again_n = 1;
+    rc = vless_dialer.send(&node, vs, &key, 1, d1, sizeof d1);
+    check(rc == SEND_OK && vs->utail, "VLESS вверх: приготовили остаток к досылке");
+    const unsigned char answer[] = {0, 0, 0, 1, 'a'};
+    memcpy(g_recv_buf, answer, sizeof answer);
+    g_recv_n = sizeof answer;
+    g_send_rc = TR_EIO;
+    rc = vless_dialer.read(vs, buf, sizeof buf, &data, &got);
+    check(!rc && got == sizeof answer && !memcmp(data, answer, got),
+          "VLESS вверх: отказ досылки не теряет уже пришедший ответ");
+    g_send_rc = 0;
+    int calls = g_send_calls;
+    check(vless_dialer.has_data(vs) &&
+          vless_dialer.read(vs, buf, sizeof buf, &data, &got) == TR_EIO && !got &&
+          g_send_calls == calls, "VLESS вверх: ошибка досылки видна без нового события и повтора записи");
     g_send_again_n = 0;
     free(vs->utail);
     free(vs);
@@ -4233,6 +5307,10 @@ static void t_v6_malformed(void) {
     gl[0] = tcp_build6(good[0], sizeof good[0], V6_CLI, V6_SRV, 40000, 443, 1, 0, TCP_SYN, NULL, 0, 65535, 1460, 7);
     gl[1] = pkt6(good[1], V6_CLI, V6_SRV, 17, 5353, 53, 30);
     gl[2] = pkt6(good[2], V6_CLI, V6_SRV, 6, 40001, 443, 16);
+    check(ip_parse(good[1], gl[1] + 1, &k, &off) < 0, "IPv6: лишний байт за концом пакета");
+    static unsigned char large[66000];
+    check(!tcp_build6(large, sizeof large, V6_CLI, V6_SRV, 1, 2, 0, 0, TCP_ACK,
+                      g_fr_dgram, 65536 - 20, 0, 0, -1), "IPv6: полезная нагрузка 65536 не кодируется");
     /* Первый фрагмент UDP: заголовок фрагментации (следующий — UDP, смещение 0, M=1), за ним UDP. */
     {
         unsigned char *p = good[3];
@@ -4389,6 +5467,7 @@ static void t_vless_resp_split(void) {
     struct flow_key key;
     memset(&key, 0, sizeof key);
     key.proto = 17;
+    key.dport = 53;
     g_node.flow[0] = 0;
     vless_dialer.flow_open(&g_node, vs, &key, 1);
     const unsigned char wire[] = { 0, 2, 0x11, 0x22, 0, 3, 'a', 'b', 'c', 0, 2, 'd', 'e' };
@@ -4398,6 +5477,52 @@ static void t_vless_resp_split(void) {
         rc = vless_dialer.deliver(&g_node, vs, 1, wire + i, 1, vr_emit, NULL);
     check(!rc && g_vr.cnt == 2 && g_vr.n == 5 && !memcmp(g_vr.buf, "abcde", 5),
           "VLESS дайлер: ответ и датаграммы по одному байту — обе датаграммы клиенту, соединение живо");
+    struct vless_node xu = g_node;
+    xu.xudp = 1;
+    key.dport = 1234;
+    vless_dialer.clear(vs);
+    vless_dialer.flow_open(&xu, vs, &key, 1);
+    g_sent_n = g_send_calls = g_send_again_n = g_send_rc = 0;
+    const unsigned char req[] = {0, 1, 'X'};
+    rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+    check(rc == SEND_OK && g_sent_n == 44 && !g_sent[17] && g_sent[18] == VLESS_CMD_MUX &&
+          g_sent[20] == 20 && g_sent[23] == 1 && g_sent[25] == 2 && g_sent[43] == 'X',
+          "явный XUDP без Vision: команда Mux, без дополнений, затем New и данные");
+    const unsigned char resp[] = {0, 0, 0, 4, 0, 0, 2, 1, 0, 3, 'a', 'b', 'c'};
+    memset(&g_vr, 0, sizeof g_vr);
+    rc = 0;
+    for (size_t i = 0; i < sizeof resp && !rc; i++)
+        rc = vless_dialer.deliver(&xu, vs, 1, resp + i, 1, vr_emit, NULL);
+    check(!rc && g_vr.cnt == 1 && g_vr.n == 3 && !memcmp(g_vr.buf, "abc", 3),
+          "явный XUDP без Vision: снята рамка Keep, ответ по одному байту");
+    /* Один узел, разные назначения и повторное использование слота. Проверяем
+     * обе стороны: в deliver порта уже нет, ответ должен читаться в том же режиме. */
+    const struct { uint16_t port; int mode, vision, mux; } cases[] = {
+        {1234, 0, 0, 1}, {53, 0, 0, 0}, {443, 0, 0, 0}, {853, 0, 0, 1},
+        {53, 1, 0, 1}, {443, 1, 0, 1}, {1234, 2, 0, 0},
+        {53, 0, 1, 1}, {443, 0, 1, 1}, {1234, 2, 1, 0}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        key.dport = cases[i].port;
+        xu.xudp = cases[i].mode;
+        strcpy(xu.flow, cases[i].vision ? "xtls-rprx-vision" : "");
+        vless_dialer.clear(vs);
+        rc = vless_dialer.flow_open(&xu, vs, &key, 1);
+        g_sent_n = 0;
+        if (!rc) rc = vless_dialer.send(&xu, vs, &key, 1, req, sizeof req);
+        int mux = cases[i].mux;
+        size_t cmd = 18 + (mux && cases[i].vision ? 18 : 0);
+        char title[128];
+        snprintf(title, sizeof title, "UDP/%u, режим %d, Vision %d: команда %d и ответ",
+                 key.dport, xu.xudp, cases[i].vision, mux ? 3 : 2);
+        int sent = rc == SEND_OK && g_sent_n > cmd && g_sent[17] == cmd - 18 &&
+                   g_sent[cmd] == (mux ? VLESS_CMD_MUX : VLESS_CMD_UDP);
+        memset(&g_vr, 0, sizeof g_vr);
+        rc = mux ? vless_dialer.deliver(&xu, vs, 1, resp, sizeof resp, vr_emit, NULL)
+                 : vless_dialer.deliver(&xu, vs, 1, wire, sizeof wire, vr_emit, NULL);
+        check(sent && !rc && g_vr.cnt == (mux ? 1 : 2) && g_vr.n == (mux ? 3u : 5u) &&
+              !memcmp(g_vr.buf, "abcde", g_vr.n), title);
+    }
     /* Закрытие и новый поток в той же сессии: состояние разбора сброшено, чужая версия — отказ. */
     vless_dialer.clear(vs);
     vless_dialer.flow_open(&g_node, vs, &key, 1);
@@ -4408,7 +5533,229 @@ static void t_vless_resp_split(void) {
     free(vs);
 }
 
-int main(void) {
+/* Publish a spare, or cross its expiry, while a reader is waiting for the
+ * spare lock. Use the real lock, sockets and stack, without timing sleeps. */
+static pthread_barrier_t clock_arrived, clock_updated;
+static _Thread_local int clock_reader;
+
+static int clock_test_lock(pthread_mutex_t *mu) {
+    if (clock_reader && mu == &g_spare_mu) {
+        pthread_barrier_wait(&clock_arrived);
+        pthread_barrier_wait(&clock_updated);
+    }
+    return pthread_mutex_lock(mu);
+}
+
+struct clock_schedule { uint64_t advance; int publish; };
+static void *clock_publish(void *arg) {
+    const struct clock_schedule *s = arg;
+    pthread_mutex_lock(&g_spare_mu);
+    pthread_barrier_wait(&clock_arrived);
+    g_spare_clock_ns += s->advance;
+    if (s->publish) {
+        g_spares[0].born_ns = spare_now();
+        g_spares[0].state = SPARE_READY;
+    }
+    pthread_mutex_unlock(&g_spare_mu);
+    pthread_barrier_wait(&clock_updated);
+    return NULL;
+}
+
+static int clock_fd(const void *p) { return *(const int *)p; }
+static void clock_take(void *d, void *s) { *(int *)d = *(int *)s; *(int *)s = -1; }
+static void clock_close(void *s) { if (close(*(int *)s)) abort(); *(int *)s = -1; }
+
+static int clock_case(int checkout, int new_spare, uint64_t delta, int keep) {
+    static const struct dialer_ops ops = { .fd = clock_fd, .take = clock_take, .close = clock_close };
+    static const struct dialer dialer = { .ops = &ops };
+    struct clock_schedule s = { delta, new_spare };
+    pthread_t writer;
+    int pair[2], taken = -1, got;
+    char c = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
+    g_dl = &dialer;
+    g_spare_want = 1;
+    g_spare_clock_ns = UINT64_C(9000000000);
+    g_spares[0] = (struct spare){ .sess = &pair[0], .born_ns = g_spare_clock_ns,
+                                  .state = new_spare ? SPARE_FILLING : SPARE_READY };
+    if (pthread_create(&writer, NULL, clock_publish, &s)) abort();
+    clock_reader = 1;
+    if (checkout) got = spare_checkout(&taken) == 0;
+    else {
+        spare_sweep();
+        got = g_spares[0].state == SPARE_READY;
+    }
+    clock_reader = 0;
+    if (pthread_join(writer, NULL)) abort();
+
+    int ok = got == keep && g_spares[0].state == (!checkout && keep ? SPARE_READY : SPARE_EMPTY);
+    if (ok && keep) {
+        int fd = checkout ? taken : pair[0];
+        ok = send(pair[1], "x", 1, MSG_NOSIGNAL) == 1 && recv(fd, &c, 1, MSG_DONTWAIT) == 1 && c == 'x';
+    } else if (ok) {
+        ok = recv(pair[1], &c, 1, MSG_DONTWAIT) == 0;
+    }
+    if (taken >= 0) close(taken);
+    if (pair[0] >= 0) close(pair[0]);
+    close(pair[1]);
+    printf("%s newly_ready=%d advance_ns=%llu expected_keep=%d got=%d: %s\n", checkout ? "checkout" : "sweep",
+           new_spare, (unsigned long long)delta, keep, got, ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static int t_spare_clock(void) {
+    const uint64_t ttl = (uint64_t)SPARE_TTL_MS * 1000000;
+    int failures = 0;
+    alarm(15); /* A regression must not hang the suite at a barrier. */
+    if (pthread_barrier_init(&clock_arrived, NULL, 2)) abort();
+    if (pthread_barrier_init(&clock_updated, NULL, 2)) abort();
+    for (int checkout = 0; checkout <= 1; checkout++) {
+        failures += clock_case(checkout, 1, 1, 1);       /* newer than reader arrival */
+        failures += clock_case(checkout, 0, ttl-1, 1);   /* one ns to spare */
+        failures += clock_case(checkout, 0, ttl, 0);     /* expired while waiting */
+    }
+    pthread_barrier_destroy(&clock_arrived);
+    pthread_barrier_destroy(&clock_updated);
+    return failures != 0;
+}
+
+/* Подменяем только ожидание. EINTR даёт перейти к новому расчёту таймаута, не
+ * отдавая искусственный слот на обработку настоящей сессии. */
+static int wait_step, expired_without_input, first_wait_ms, completed_wait_ms;
+static int worker_test_wait(int ep, struct epoll_event *ev, int n, int ms) {
+    if (!wait_step) return epoll_wait(ep, ev, n, ms);
+    if (wait_step < 0) { errno = EIO; return -1; }
+    struct conn *c = &g_conns[0];
+    switch (wait_step++) {
+    case 1:
+        g_frag[0] = calloc(1, sizeof *g_frag[0]);
+        if (!g_frag[0]) { errno = ENOMEM; return -1; }
+        g_frag[0]->at = g_now_ns - DEFRAG_TTL_NS - 1;
+        return 0;
+    case 2:
+        expired_without_input = g_frag[0] == NULL;
+        if (conn_slot() != c) { errno = ENOMEM; return -1; }
+        frag_free(0);
+        g_live_n = 1;
+        g_live[0] = 0;
+        c->armed = ARM_IN;
+        c->fd = -1;
+        c->aux = -2;
+        c->estab_ns = now_ns();
+        errno = EINTR;
+        return -1;
+    case 3:
+        first_wait_ms = ms;
+        c->pending = 1;
+        __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+        errno = EINTR;
+        return -1;
+    default:
+        completed_wait_ms = ms;
+        c->pending = 0;
+        g_live_n = 0;
+        errno = EIO;
+        return -1;
+    }
+}
+
+static void t_worker_wait(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки ожидания"); return;
+    }
+    pthread_t tid;
+    struct worker w = { .tun.fd = pair[0] };
+    wait_step = 1;
+    if (pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего для проверки ожидания"); close(pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(wait_step == 5 && first_wait_ms <= SERVER_FIRST_MS,
+              "если первым говорит сервер, epoll не спит дольше срока заголовка");
+        check(wait_step == 5 && completed_wait_ms == 0,
+              "готовая заявка после чтения eventfd не ждёт следующего события");
+        check(expired_without_input, "память просроченной сборки отдана и без следующих фрагментов");
+    }
+    wait_step = 0;
+    close(pair[1]);
+}
+
+static void t_worker_start(void) {
+    /* /dev/null нельзя поставить в epoll. На этой ветви родитель ждал вечно. */
+    struct worker w = { .tun.fd = open("/dev/null", O_RDONLY | O_CLOEXEC) };
+    pthread_t tid;
+    if (w.tun.fd < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим дескриптором");
+        return;
+    }
+    pthread_join(tid, NULL);
+    check(w.state == 2 && !w.served, "рабочий сообщает об отказе epoll_ctl при запуске");
+
+    int tun_pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, tun_pair)) {
+        check(0, "пара для проверки слушателя"); return;
+    }
+    w = (struct worker){ .tun.fd = tun_pair[0] };
+    g_kport = 12345;
+    int listener = g_lfd0 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    wait_step = -1;
+    if (listener < 0 || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с неподходящим слушателем");
+        close(tun_pair[0]);
+    } else {
+        pthread_join(tid, NULL);
+        check(w.state == 2 && !w.served && fcntl(listener, F_GETFD) < 0 && errno == EBADF,
+              "первый слушатель не встал в epoll — закрыт, рабочий не объявил готовность");
+    }
+    if (g_lfd0 >= 0) close(g_lfd0);
+    g_lfd0 = -1;
+    g_kport = 0;
+    wait_step = 0;
+    close(tun_pair[1]);
+
+    /* В режиме нескольких очередей ядро может дать пакет до запуска соседей. */
+    struct ring_work rw = { .mail.mu = PTHREAD_MUTEX_INITIALIZER };
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) {
+        check(0, "пара для проверки запуска"); return;
+    }
+    g_steered = 1;
+    w = (struct worker){ .tun.fd = pair[0], .rw = &rw };
+    unsigned char pkt[64];
+    size_t n = own_pkt(pkt, CLI_IP, SRV_IP, 6, CLI_PORT, SRV_PORT, 0, TCP_SYN);
+    if (write(pair[1], pkt, n) != (ssize_t)n || pthread_create(&tid, NULL, worker_loop, &w)) {
+        check(0, "запуск рабочего с очередью"); close(pair[0]);
+    } else {
+        for (int i = 0; i < 2000 && !__atomic_load_n(&w.state, __ATOMIC_ACQUIRE); i++) usleep(1000);
+        check(__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == 1 && !net_wait(pair[1], POLLIN, 100),
+              "очередь ждёт публикации списка рабочих до обработки пакетов");
+        __atomic_store_n(&g_rw, &rw, __ATOMIC_RELEASE);
+        check(net_wait(pair[1], POLLIN, 2000), "после публикации рабочий разобрал пакет");
+        __atomic_store_n(&g_ring_stop, 1, __ATOMIC_RELAXED);
+        pthread_join(tid, NULL);
+        g_rw = NULL;
+        g_ring_stop = 0;
+    }
+    g_steered = 0;
+    close(pair[1]);
+    pthread_mutex_destroy(&rw.mail.mu);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--host-bounds")) return t_host_bounds();
+    if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
+    if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
+    if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
+    if (argc == 2 && !strcmp(argv[1], "--pool-deadline-peer")) return deadline_peer_child();
+    if (argc == 1) { t_pool_deadline_peer(); t_active_publish(); }
+    t_down_snapshot();
+    if (argc == 2 && !strcmp(argv[1], "--pool-pick")) { t_pool_pick_changes(); return g_fail; }
+    if (argc == 2 && !strcmp(argv[1], "--pool-down-snapshot")) return g_fail;
+    if (argc == 2 && !strcmp(argv[1], "--pool-recovery")) {
+        t_pool_dead_recovery();
+        return g_fail;
+    }
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0 || pipe(g_sess_pipe) != 0) return 2;
     if (write(g_sess_pipe[1], "x", 1) != 1) return 2;
@@ -4423,11 +5770,20 @@ int main(void) {
     g_spare_want = 0;
     stack_setup(&g_dial);
     g_slots_want = TEST_SLOTS;
+    t_worker_wait();
+    t_worker_start();
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
 
+    if (argc == 2 && !strcmp(argv[1], "--idle")) {
+        t_idle_tcp();
+        t_dns_evict();
+        t_udp_unreplied();
+        return g_fail;
+    }
     t_no_connectors();
+    t_sess_reap();
     t_hs_deadline();
     t_node_backlog();
     t_flow_filter();
@@ -4447,6 +5803,7 @@ int main(void) {
     t_close_drain_progress();
     t_close_drain_stall_reset();
     t_close_drain_real_reader();
+    t_idle_tcp();
     t_halfclose_contract();
     t_udp_closed_reopen();
     t_sock_path();
@@ -4464,6 +5821,7 @@ int main(void) {
     t_aux_wake();
     t_aux_out();
     t_tx_batch();
+    t_ring_idle();
     t_empty_read();
     t_sock_chunks();
     t_udp_early_bounds();

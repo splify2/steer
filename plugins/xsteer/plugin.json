@@ -32,7 +32,7 @@
       "/dev/net/tun"
     ],
     "plugins": {
-      "net1": "^1.7.0"
+      "net1": "^1.17.0"
     }
   },
   "permissions": [
@@ -100,6 +100,72 @@
         "prog": "bin/xsteer",
         "help": "ссылка на настройку",
         "usage": "[<файл|ссылка|->] [--config ФАЙЛ] [--name ИМЯ]"
+      },
+      {
+        "name": "xsteer-bootstrap",
+        "prog": "bin/xsteer",
+        "help": "получить профиль по ссылке xsteer 2 со стандартного ввода",
+        "usage": "НОВЫЙ_ФАЙЛ"
+      },
+      {
+        "name": "xsteer-enroll",
+        "prog": "bin/xsteer",
+        "help": "заявка и получение сертификата через xlink",
+        "usage": "ПРОФИЛЬ НОВЫЙ [--wait СЕКУНДЫ]"
+      },
+      {
+        "name": "xsteer-revocations",
+        "prog": "bin/xsteer",
+        "help": "получить список отзыва через xlink",
+        "usage": "ПРОФИЛЬ НОВЫЙ"
+      },
+      {
+        "name": "xsteer-down",
+        "prog": "bin/xsteer",
+        "help": "скачать объект частями через xdown",
+        "usage": "ПРОФИЛЬ SHA256 НОВЫЙ"
+      },
+      {
+        "name": "xsteer-fetch",
+        "prog": "bin/xsteer",
+        "help": "скачать опубликованный объект через xdown",
+        "usage": "ПРОФИЛЬ SHA256 НОВЫЙ"
+      },
+      {
+        "name": "xsteer-dns",
+        "prog": "bin/xsteer",
+        "help": "локальный UDP для xdns",
+        "usage": "ПРОФИЛЬ [--port ПОРТ]"
+      },
+      {
+        "name": "xsteer-lossless",
+        "prog": "bin/xsteer",
+        "help": "локальный UDP для xlossless",
+        "usage": "ПРОФИЛЬ [--port ПОРТ]"
+      },
+      {
+        "name": "xsteer-status",
+        "prog": "bin/xsteer",
+        "help": "нода, метка и срок сертификата в JSON",
+        "usage": "ПРОФИЛЬ"
+      },
+      {
+        "name": "xsteer-nodes",
+        "prog": "bin/xsteer",
+        "help": "проверить и показать каталог нод",
+        "usage": "ПРОФИЛЬ"
+      },
+      {
+        "name": "xsteer-select",
+        "prog": "bin/xsteer",
+        "help": "выбрать ноду из подписанного каталога",
+        "usage": "ПРОФИЛЬ ИМЯ_ИЛИ_СТРАНА НОВЫЙ"
+      },
+      {
+        "name": "xsteer-probe",
+        "prog": "bin/xsteer",
+        "help": "измерить путь через xlink",
+        "usage": "ПРОФИЛЬ"
       }
     ]
   },

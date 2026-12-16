@@ -1,6 +1,9 @@
 /* xsteer: хаб полной звезды. Живёт на VPS, спека ему не нужна.
  *
- * ЧТО ОН ДЕЛАЕТ. Слушает один порт поддельного TCP, держит по сессии на пир и разводит
+ * Для провайдера есть отдельный вход v2_hub со статическими пирами
+ * и TCP в режиме legacy. Серверного QUIC, HTTPS и базы xnode здесь нет.
+ *
+ * ВЕРСИЯ 1. Слушает один порт поддельного TCP, держит по сессии на пир и разводит
  * трафик между ними по AllowedIPs. Пир видит пир ЧЕРЕЗ хаб: пакет расшифровывается,
  * проверяется на право отправлять с этого адреса, и, если адресат — другая пир,
  * зашифровывается для неё В ТОЙ ЖЕ СТРОКЕ БУФЕРА и уходит. Ни ip_forward, ни NAT, ни поиска
@@ -56,6 +59,9 @@
 #include "xsconf.h"
 #include "xslink.h"
 #include "xshake.h"
+#include "xschannel.h"
+#include "xsservice.h"
+#include "xsmesh.h"
 #include "xsroute.h"
 #include "tun.h"
 #include "reality.h"
@@ -234,7 +240,6 @@ struct sess {
     struct xs_hs hs;
     struct tls13_keys tx, rx;
     struct xs_win win;
-    int      phase;
     /* Накопленные байты ClientHello: он приходит НЕСКОЛЬКИМИ сегментами, потому что браузерный
      * Hello больше сегмента (около 1760 байт из-за постквантового ключа), и наш такой же. Предел
      * обязателен: сюда пишет кто угодно из интернета, и «копим, пока не разберётся» без предела —
@@ -244,30 +249,10 @@ struct sess {
     /* Сборка разрезанных записей и обратная связь по ней (см. xswire.h). */
     struct xs_reasm reasm;
     unsigned long long last_drops;
-    /* ТРИ ПОЛЯ НИЖЕ ЧИТАЕТ ЧУЖОЙ ПОТОК, и это свойство пути данных, а не оплошность.
-     *
-     * batch_max, cool_until и mtu пишет ВЛАДЕЛЕЦ сессии (тот воркер, чей осколок сырого сокета
-     * ловит её пира), а читает цикл TUN ЛЮБОГО воркера: получатель пакета из ядра определяется
-     * маршрутом, а не тем, кто читает устройство. Замок сессии здесь взять нельзя дёшево —
-     * цикл TUN читает предел пачки и MTU получателя ДО того, как узнал получателя записи, то
-     * есть держал бы чужой замок отправки поперёк чтения устройства, — а перенастройка MTU
-     * (hub_retune_mtu) обходит ВСЕ сессии под общим замком, и замок каждой под ним завёл бы
-     * второй порядок замков там, где хватает одного слова.
-     *
-     * Поэтому обращения к ним идут через XSH_LOAD/XSH_STORE. На arm64 и amd64 слово машинного
-     * размера не порвётся и без этого, но модель памяти такого не обещает, а «новый MTU
-     * применился к половине пакетов пачки» здесь возможно. Порт правки из реализации на Go
-     * (I-093), где то же место помечал детектор гонок. */
-    int      batch_max;
     int      peer_split;           /* пир объявил сборку разрезанных записей (XS_FLAG_SPLIT) */
-    xsh_ms   cool_until;
     long long last_report, last_grow, keep_next;
     int16_t  peer;                 /* индекс пира или -1, пока не опознан */
     int8_t   conn_id;              /* номер соединения этой пира (0..XS_CONNS_MAX-1) */
-    /* MTU, о котором договорились с этой пиром. Ноль — ещё не договорились. Хранится на
-     * СЕССИЮ, а не на хаб: у разных пиров разные пути, и общее значение означало бы, что
-     * худший путь ограничивает всех. */
-    int      mtu;
     long long handshake_at;
     /* last_auth — когда по сессии последний раз пришёл ПОДТВЕРЖДЁННЫЙ кадр: запись, у которой
      * сошёлся тег AEAD.
@@ -310,6 +295,29 @@ struct sess {
     size_t   up_sent;
     long long up_at;
     uint32_t up_addr;
+    /* Общие поля в конце: при освобождении слота их нельзя обнулять через
+     * memset, пока другой воркер ещё держит прежний индекс. */
+    _Atomic int phase;
+    /* ТРИ ПОЛЯ НИЖЕ ЧИТАЕТ ЧУЖОЙ ПОТОК, и это свойство пути данных, а не оплошность.
+     *
+     * batch_max, cool_until и mtu пишет ВЛАДЕЛЕЦ сессии (тот воркер, чей осколок сырого сокета
+     * ловит её пира), а читает цикл TUN ЛЮБОГО воркера: получатель пакета из ядра определяется
+     * маршрутом, а не тем, кто читает устройство. Замок сессии здесь взять нельзя дёшево —
+     * цикл TUN читает предел пачки и MTU получателя ДО того, как узнал получателя записи, то
+     * есть держал бы чужой замок отправки поперёк чтения устройства, — а перенастройка MTU
+     * (hub_retune_mtu) обходит ВСЕ сессии под общим замком, и замок каждой под ним завёл бы
+     * второй порядок замков там, где хватает одного слова.
+     *
+     * Поэтому обращения к ним идут через XSH_LOAD/XSH_STORE. На arm64 и amd64 слово машинного
+     * размера не порвётся и без этого, но модель памяти такого не обещает, а «новый MTU
+     * применился к половине пакетов пачки» здесь возможно. Порт правки из реализации на Go
+     * (I-093), где то же место помечал детектор гонок. */
+    int      batch_max;
+    xsh_ms   cool_until;
+    /* MTU, о котором договорились с этой пиром. Ноль — ещё не договорились. Хранится на
+     * СЕССИЮ, а не на хаб: у разных пиров разные пути, и общее значение означало бы, что
+     * худший путь ограничивает всех. */
+    int      mtu;
 };
 
 /* Расслабленные обращения к полям, которые читает чужой поток: см. шапку struct sess. Порядок
@@ -333,7 +341,7 @@ static uint64_t g_last_stamp[XS_PEERS_MAX];
  * Номер соединения пир называет в аутентификаторе рукопожатия, поэтому место в наборе
  * определено ею, а не порядком прихода — переподключение одного соединения не задевает
  * остальные. -1 означает «этого соединения нет». */
-static int16_t g_peer_sess[XS_PEERS_MAX][XS_CONNS_MAX];
+static _Atomic int g_peer_sess[XS_PEERS_MAX][XS_CONNS_MAX];
 
 /* Сколько неопознанных проксируется прямо сейчас. На ВЕСЬ хаб, а не на воркера: предел
  * защищает сайт-прикрытие и наши дескрипторы, а они общие для всех воркеров. Живёт под g_ctl —
@@ -469,7 +477,11 @@ static void sess_free(struct worker *w, struct sess *s) {
         pthread_mutex_unlock(&g_ctl);
     }
     xs_conn_close(&s->conn);
-    memset(s, 0, sizeof(*s));
+    s->phase = PH_FREE;
+    XSH_STORE(s->batch_max, 0);
+    XSH_STORE(s->cool_until, 0);
+    XSH_STORE(s->mtu, 0);
+    memset(s, 0, offsetof(struct sess, phase));
     s->peer = -1;
     s->conn_id = -1;
     s->conn.fd = -1;
@@ -611,7 +623,7 @@ static struct sess *sess_alloc(struct worker *w, const struct obfs_seg *seg, int
         free_slot = victim;
     }
     struct sess *s = free_slot;
-    memset(s, 0, sizeof(*s));
+    /* Свободную ячейку уже очистил sess_free либо начальный calloc. */
     s->peer = -1;
     s->conn_id = -1;
     s->up_fd = -1;                  /* ноль — это stdin: дескриптор обязан быть назван явно */
@@ -719,11 +731,12 @@ static void hub_dev_up(const char *dev) {
  * сессии, причём молча. Поэтому номер, шифрование и сама отправка — одна неделимая операция.
  *
  * Проверка phase == PH_EST стоит ПОСЛЕ взятия замка: пока мы ждали, владелец мог освободить
- * сессию (sess_free берёт тот же замок), и тогда отправлять уже некуда. */
-static int send_to(struct worker *w, struct sess *d, uint8_t *row, size_t plen, long long now) {
+ * сессию и отдать тот же индекс другому пиру. Поэтому сверяем и получателя. */
+static int send_to(struct worker *w, struct sess *d, int peer, uint8_t *row, size_t plen,
+                   long long now) {
     pthread_mutex_t *lk = &g_tx_lock[d - g_sess];
     pthread_mutex_lock(lk);
-    if (d->phase != PH_EST) { pthread_mutex_unlock(lk); return -1; }
+    if (d->phase != PH_EST || d->peer != peer) { pthread_mutex_unlock(lk); return -1; }
     uint32_t rel = xs_conn_rel_next(&d->conn);
     if (xs_retire_due(rel, now - d->conn.born)) { pthread_mutex_unlock(lk); return -1; }
     uint8_t *rec = row + XS_HDR_ROOM - XS_REC_HDR;
@@ -761,11 +774,14 @@ static int send_to(struct worker *w, struct sess *d, uint8_t *row, size_t plen, 
 
 /* Обслуживание сессии (подтверждения, keepalive) — тоже под замком отправки: xs_conn_tick сам
  * отправляет голые подтверждения, а они двигают тот же номер последовательности. */
-static void sess_tick_locked(struct sess *s, long long now) {
+static int sess_tick_locked(struct sess *s, long long now) {
     pthread_mutex_t *lk = &g_tx_lock[s - g_sess];
     pthread_mutex_lock(lk);
+    int keep = s->phase == PH_EST && s->conn.last_rx > s->conn.last_data_tx &&
+               xs_conn_need_keepalive(&s->conn, s->keep_next, now);
     xs_conn_tick(&s->conn, now, 0);
     pthread_mutex_unlock(lk);
+    return keep;
 }
 
 /* ---- дорожка неопознанного --------------------------------------------------
@@ -1257,7 +1273,7 @@ static void hs_confirm(struct worker *w, struct sess *s, const struct obfs_seg *
      * что пир в неё больше не отправляет. */
     XSH_STORE(s->last_auth, xsh_ms_of(now));
     pthread_mutex_lock(&g_ctl);
-    g_last_stamp[s->peer] = peer_stamp;
+    if (peer_stamp > g_last_stamp[s->peer]) g_last_stamp[s->peer] = peer_stamp;
     g_peer_sess[s->peer][conn_id] = (int16_t)(s - g_sess);
     /* Пир поднялся заново: остальные его соединения могут вести в точку, которой больше нет, — и
      * трафик в них уезжает в никуда. Проверяем это пробой, а не догадкой. */
@@ -1339,7 +1355,7 @@ static void route_packet(struct worker *w, struct sess *from, uint8_t *pt, size_
          * согласование опускает обе сессии до его размера, и минимум даёт то же число. */
         int clamp = hub_min_mtu(XSH_LOAD(from->mtu), XSH_LOAD(d->mtu));
         if (clamp > 0) xs_mss_clamp(pt, pn, clamp);
-        send_to(w, d, w->row, pn, now);
+        send_to(w, d, to, w->row, pn, now);
         return;
     }
     /* Свой адрес или выход наружу — отдаём ядру, в СВОЮ очередь устройства: писать можно в
@@ -1352,8 +1368,8 @@ static void route_packet(struct worker *w, struct sess *from, uint8_t *pt, size_
  * pay указывает на нагрузку записи, off — сколько в ней занято вместе с местом под тип
  * контейнера. Одиночный кадр едет БЕЗ контейнера: он дешевле на три байта, и таких записей
  * большинство. */
-static void hub_send_frames(struct worker *w, struct sess *d, uint8_t *pay, size_t off,
-                            int frames) {
+static void hub_send_frames(struct worker *w, struct sess *d, int to, uint8_t *pay,
+                            size_t off, int frames) {
     size_t pn;
     if (frames == 1) {
         pn = off - XS_BATCH_HDR - 2;
@@ -1362,7 +1378,7 @@ static void hub_send_frames(struct worker *w, struct sess *d, uint8_t *pay, size
         pay[0] = XS_CTL_BATCH;
         pn = off;
     }
-    send_to(w, d, w->row, pn, xs_now_ms());
+    send_to(w, d, to, w->row, pn, xs_now_ms());
 }
 
 /* ---- один кадр открытого текста от пира ------------------------------------
@@ -1384,7 +1400,7 @@ static void hub_frame(struct worker *w, struct sess *s, const uint8_t *pt, size_
             size_t an2 = xs_pack_build(ack, sizeof(ack), psz);
             if (an2) {
                 memcpy(w->row + XS_HDR_ROOM, ack, an2);
-                send_to(w, s, w->row, an2, now);
+                send_to(w, s, s->peer, w->row, an2, now);
             }
             return;
         }
@@ -1600,7 +1616,8 @@ static void *worker_loop(void *arg) {
 
         /* ---- со пиров -------------------------------------------------------- */
         if (n > 0 && (fds[0].revents & POLLIN)) {
-          for (;;) {
+          /* Даже при заполненном сокете даём ход TUN и таймерам после 128 пакетов. */
+          for (int batch = 0; batch < XS_BATCH_FRAMES_MAX; batch++) {
             for (int i = 0; i < XSH_BATCH; i++) {
                 w->iov[i].iov_base = w->rx_buf[i];
                 w->iov[i].iov_len = XS_ROW_RX;
@@ -1722,6 +1739,7 @@ static void *worker_loop(void *arg) {
          * последовательности, и «одна запись двум пирам» бессмысленна. */
         if (n > 0 && (fds[1].revents & POLLIN)) {
             struct sess *dst = NULL;
+            int dst_peer = -1;
             uint8_t *pay = w->row + XS_HDR_ROOM;
             size_t off = XS_BATCH_HDR;
             int frames = 0;
@@ -1744,7 +1762,7 @@ static void *worker_loop(void *arg) {
                  * единственный тоннель — тоннель получателя. Второго тоннеля в этом пути нет. */
                 int dmtu = XSH_LOAD(d->mtu);
                 if (dmtu > 0) xs_mss_clamp(pay + off + 2, (size_t)r, dmtu);
-                if (dst && d != dst) {
+                if (dst && (d != dst || to != dst_peer)) {
                     /* Пакет другому пиру закрывает набор. Его самого переносим в начало и делаем
                      * первым кадром следующей записи: откладывать его до следующего круга значило
                      * бы менять порядок пакетов в потоке. Убираем его в сторону ДО отправки:
@@ -1752,18 +1770,19 @@ static void *worker_loop(void *arg) {
                      * длину и начало этого пакета (I-516). */
                     uint8_t hold[XS_MTU_DEF];
                     memcpy(hold, pay + off + 2, (size_t)r);
-                    hub_send_frames(w, dst, pay, off, frames);
+                    hub_send_frames(w, dst, dst_peer, pay, off, frames);
                     memcpy(pay + XS_BATCH_HDR + 2, hold, (size_t)r);
                     off = XS_BATCH_HDR;
                     frames = 0;
                 }
                 dst = d;
+                dst_peer = to;
                 pay[off] = (uint8_t)((size_t)r >> 8);
                 pay[off + 1] = (uint8_t)((size_t)r & 0xFF);
                 off += 2 + (size_t)r;
                 frames++;
             }
-            if (frames > 0 && dst) hub_send_frames(w, dst, pay, off, frames);
+            if (frames > 0 && dst) hub_send_frames(w, dst, dst_peer, pay, off, frames);
         }
 
         if (w->debug && now - d_last >= 1000) {
@@ -1841,7 +1860,7 @@ static void *worker_loop(void *arg) {
                     continue;
                 } else if (now >= s->roam_next) {
                     if (s->roam_sent == 0) s->roam_first = now;
-                    send_to(w, s, w->row, 0, now);
+                    send_to(w, s, s->peer, w->row, 0, now);
                     s->roam_sent++;
                     s->roam_next = now + XSH_ROAM_PROBE_MS;
                 }
@@ -1860,14 +1879,16 @@ static void *worker_loop(void *arg) {
                 now - s->last_report >= XSH_REASM_REPORT_MS) {
                 size_t ln = xs_loss_build(w->row + XS_HDR_ROOM, 8,
                                           (int)(s->reasm.dropped - s->last_drops));
-                if (ln && send_to(w, s, w->row, ln, now) == 0) {
+                if (ln && send_to(w, s, s->peer, w->row, ln, now) == 0) {
                     s->last_drops = s->reasm.dropped;
                     s->last_report = now;
                 }
             }
             /* Рост пачки на чистом пути: медленно вверх, мгновенно вниз (см. hub_frame). */
             int bm = XSH_LOAD(s->batch_max);
-            if (!g_compat && s->peer_split && s->phase == PH_EST && now >= XSH_LOAD(s->cool_until) &&
+            xsh_ms until = XSH_LOAD(s->cool_until);
+            if (!g_compat && s->peer_split && s->phase == PH_EST &&
+                (!until || xsh_ms_since(now, until) >= 0) &&
                 now - s->last_grow >= XSH_REASM_GROW_MS && bm < XS_BATCH_FRAMES_MAX) {
                 bm *= 2;
                 if (bm > XS_BATCH_FRAMES_MAX) bm = XS_BATCH_FRAMES_MAX;
@@ -1884,18 +1905,284 @@ static void *worker_loop(void *arg) {
             /* Срок считается от последней ЗАПИСИ, а не от последнего сегмента: голые
              * подтверждения хаба сбрасывали его так же, как у пира (см.
              * xs_conn_need_keepalive), и пустая запись не уходила, пока хаб что-то принимал. */
-            if (s->phase == PH_EST && s->conn.last_rx > s->conn.last_data_tx &&
-                xs_conn_need_keepalive(&s->conn, s->keep_next, now)) {
-                send_to(w, s, w->row, 0, now);
+            if (sess_tick_locked(s, now)) {
+                send_to(w, s, s->peer, w->row, 0, now);
                 uint32_t j = 0;
                 xc_random((unsigned char *)&j, sizeof(j));
                 s->keep_next = XSH_KEEPALIVE_MS * 8 / 10 +
                                (long long)(j % (uint32_t)(XSH_KEEPALIVE_MS * 4 / 10 + 1));
             }
-            sess_tick_locked(s, now);
         }
     }
     return NULL;
+}
+
+/* Поток провайдера. Дорогой обмен ключами вынесен из цикла TUN, а
+ * установленными сессиями владеет только этот цикл. */
+#define V2_SLOTS (XS_PEERS_MAX * XS_CONNS_MAX)
+struct v2_peer {
+    struct xp_meter meter;
+    uint32_t report_id;
+    struct xp_report remote;
+    struct xs_session s;
+    long long seen;
+};
+struct v2_table {
+    struct v2_peer *slot[V2_SLOTS];
+    struct tun_dev *tun;
+    struct xs_route_cache cache;
+    struct v2_peer *from;
+};
+/* Переподключение одного слота не стирает историю. Идентификатор
+ * слота составлен из номера проверенного ключа в g_conf и conn_id. */
+static struct {
+    struct xp_history history;
+    uint64_t at;
+} v2_paths[V2_SLOTS];
+static int v2_ready[2];
+static _Atomic int v2_pending;
+
+static void v2_close(struct v2_peer *p) {
+    close(p->s.stream.fd);
+    xs_session_stop(&p->s);
+    free(p);
+}
+
+static void *v2_accept(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct v2_peer *p = calloc(1, sizeof(*p));
+    uint16_t mask = XS_TUN | XS_LINK;
+    if (*g_conf.service_dir) mask |= XS_DOWN;
+    if (g_conf.resolver_port || *g_conf.service_dir) mask |= XS_DNS;
+    uint64_t until=0;
+    static _Atomic int active;
+    if (!p) { close(fd); goto done; }
+    for (;;) {
+        if (xs_session_start(&p->s, fd, &g_conf, &g_sec, 1, mask, 0)) {
+            close(fd);
+            free(p);
+            break;
+        }
+        if (until && until<p->s.channel.until) p->s.channel.until=until;
+        if (p->s.channel.mask == XS_TUN) {
+            /* Не вытесняем прежний путь, пока клиент не начал передачу на новом. */
+            const uint8_t *head;
+            if ((p->s.channel.mode==XS_PATH &&
+                 (xs_stream_wait(&p->s.stream,XS_REC_HDR,&head) ||
+                  xs_stream_wait(&p->s.stream,XS_REC_HDR+((size_t)head[3]<<8)+head[4],&head))) ||
+                send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
+            break;
+        }
+        int inner=0;
+        if (++active<=8) {
+            if (p->s.channel.mode>=XS_MESH && (!until || p->s.channel.mode==XS_TEST_PATH))
+                inner=xp_serve(&p->s,&g_conf,&g_sec,until!=0);
+            else if (!until && p->s.channel.mask==XS_DNS) xs_dns_serve(&p->s,&g_conf);
+            else if (!until) xs_service_serve(&p->s,&g_conf);
+        }
+        active--;
+        if (inner!=1 || until) { v2_close(p); break; }
+        until=p->s.channel.until;
+        xs_session_stop(&p->s);
+        mask=XS_TUN|XS_LINK;
+    }
+done:
+    v2_pending--;
+    return NULL;
+}
+
+static void v2_frame(void *ctx, const uint8_t *frame, size_t n) {
+    struct v2_table *t = ctx;
+    struct xs_session *src = t->from ? &t->from->s : NULL;
+    if (src && n && frame[0] == XS_CTL_PROBE) {
+        int size = xs_probe_size(frame, n);
+        uint8_t b[8];
+        if (size > 0) {
+            size_t k = xs_pack_build(b, sizeof(b), size);
+            if (k) xs_session_send(src, 1, 0, b, k);
+        }
+        return;
+    }
+    if (xs_frame_kind(frame, n) != XS_IPV4 || n > XS_MTU_DEF ||
+        (frame[0] & 15) < 5 || 4u * (frame[0] & 15) > n ||
+        ((size_t)frame[2] << 8 | frame[3]) != n) return;
+    uint32_t sip, dip;
+    memcpy(&sip, frame + 12, 4);
+    memcpy(&dip, frame + 16, 4);
+    if (src && !xs_src_ok(&g_conf.peer[src->peer], ntohl(sip))) return;
+    int to = xs_route(&g_router, ntohl(dip), &t->cache);
+    if (to < 0 || (src && to == src->peer)) {
+        if (src) tun_write_ctl(t->tun, frame, n);
+        return;
+    }
+    unsigned first = xs_flow_hash(frame, n) % XS_CONNS_MAX;
+    for (unsigned j = 0; j < XS_CONNS_MAX; j++) {
+        struct v2_peer *peer = t->slot[to * XS_CONNS_MAX + (first+j) % XS_CONNS_MAX];
+        if (!peer) continue;
+        uint8_t packet[XS_MTU_DEF];
+        memcpy(packet, frame, n);
+        if (src && xs_ttl_dec(packet, n)) return;
+        xs_mss_clamp(packet, n, src ? hub_min_mtu(src->mtu, peer->s.mtu) : peer->s.mtu);
+        if (!xs_stream_busy(&peer->s.stream) && xs_session_send(&peer->s, 1, 0, packet, n))
+            peer->s.stream.dead = 1;
+        return;
+    }
+}
+
+static int v2_read(struct v2_table *t, struct v2_peer *p) {
+    if (xs_stream_flush(&p->s.stream) < 0) return -1;
+    t->from = p;
+    for (int j = 0; j < 64; j++) {
+        uint8_t op, *body;
+        uint32_t id;
+        size_t n;
+        int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
+        if (rc <= 0) return rc;
+        if (op==XP_REPORT && id && p->s.channel.mode==XS_PATH) {
+            if (id<=p->report_id || xp_read_report(&p->remote,body,n,&p->s.channel,(unsigned)p->s.conn_id) ||
+                p->remote.received>p->s.stream.tx_off) return -1;
+            p->report_id=id;
+            int slot=p->s.peer*XS_CONNS_MAX+p->s.conn_id;
+            uint64_t now=xp_us()/1000;
+            if (now-v2_paths[slot].at>=300000) v2_paths[slot].history=(struct xp_history){0};
+            v2_paths[slot].at=now;
+            xp_remember(&v2_paths[slot].history,&p->remote.last);
+            xp_reply(&p->s,&g_conf,&p->meter,&p->remote,id);
+            p->seen=xs_now_ms();
+            continue;
+        }
+        if (op != 1 || id) return -1;
+        p->seen = xs_now_ms();
+        if (n && body[0] == XS_CTL_BATCH) {
+            if (xs_batch_iter(body, n, v2_frame, t)) return -1;
+        } else v2_frame(t, body, n);
+    }
+    return 1;
+}
+
+static void v2_status(const struct v2_table *t) {
+    char path[560],tmp[576];
+    snprintf(path,sizeof(path),"%s/xlink.json",g_conf.service_dir);
+    snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+    int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return;
+    FILE *f=fdopen(fd,"w");
+    if (!f) {close(fd); return;}
+    fputc('{',f);
+    int comma=0;
+    for (int i=0;i<V2_SLOTS;i++) {
+        struct v2_peer *p=t->slot[i];
+        uint64_t age=xp_us()/1000-v2_paths[i].at;
+        int fresh=p && p->meter.started && age<12000;
+        const struct xp_history *history=&v2_paths[i].history;
+        if (!fresh && (!history->count || age>=300000)) continue;
+        char key[XS_KEY_B64+1];
+        xs_key_encode(g_conf.peer[i/XS_CONNS_MAX].pub,key);
+        fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,i%XS_CONNS_MAX);
+        if (fresh) {
+            xp_status(f,&p->remote,p->meter.local);
+            fputc(',',f);
+        }
+        xp_history_json(f,history,12);
+        fputc('}',f);
+        comma=1;
+    }
+    xp_links(f,comma);
+    fputs("}\n",f);
+    int ok=!ferror(f);
+    if (!fclose(f) && ok) rename(tmp,path);
+}
+
+static int v2_hub(struct tun_dev *tun) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
+    if (l < 0) return 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_conf.listen_port) };
+    if (bind(l, (void *)&a, sizeof(a)) || listen(l, 128) ||
+        socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, v2_ready)) {
+        perror("xsteer 2");
+        close(l);
+        return 1;
+    }
+    struct v2_table t = { .tun = tun };
+    long long next_status=0;
+    if (*g_conf.service_dir && xs_path_allowed(&g_conf.trust)) {
+        static struct xp_dial d={.conf=&g_conf,.sec=&g_sec};
+        pthread_t th;
+        if (!xs_thread(&th, xp_mesh_loop,&d)) pthread_detach(th);
+    }
+    struct pollfd f[3 + V2_SLOTS] = {
+        { .fd = l, .events = POLLIN }, { .fd = v2_ready[0], .events = POLLIN },
+        { .fd = tun->fd, .events = POLLIN }
+    };
+    int again = 0;
+    for (;;) {
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct xs_stream *st = t.slot[i] ? &t.slot[i]->s.stream : NULL;
+            f[i+3].fd = st ? st->fd : -1;
+            f[i+3].events = (short)(POLLIN | (st && xs_stream_busy(st) ? POLLOUT : 0));
+        }
+        if (*g_conf.service_dir && xs_now_ms()>=next_status) {
+            next_status=xs_now_ms()+5000;
+            v2_status(&t);
+        }
+        int drain = again;
+        if (poll(f, 3 + V2_SLOTS, drain ? 0 : 1000) < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        again = 0;
+        if (f[0].revents & POLLIN) {
+            int fd = accept(l, NULL, NULL);
+            if (fd >= 0) {
+                pthread_t th;
+                v2_pending++;
+                if (v2_pending > 32 || xs_thread(&th, v2_accept, (void *)(intptr_t)fd)) {
+                    v2_pending--;
+                    close(fd);
+                } else pthread_detach(th);
+            }
+        }
+        for (int i = 0; i < V2_SLOTS; i++) {
+            struct v2_peer *p = t.slot[i];
+            if (!p) continue;
+            int rc = (drain || f[i+3].revents) ? v2_read(&t, p) : 0;
+            if (rc < 0 || xs_now_ms() - p->seen >= 180000 ||
+                (uint64_t)time(NULL) >= p->s.channel.until) {
+                v2_close(p);
+                t.slot[i] = NULL;
+            } else if (rc) again = 1;
+        }
+        if (f[1].revents & POLLIN) {
+            struct v2_peer *p;
+            if (recv(v2_ready[0], &p, sizeof(p), 0) == sizeof(p)) {
+                int peer = p->s.peer;
+                /* Первая полная запись уже в буфере. Проверяем её под
+                 * новыми ключами до вытеснения действующего слота. */
+                if (peer < 0 || p->s.conn_id >= XS_CONNS_MAX || p->s.stamp < g_last_stamp[peer] ||
+                    (p->s.channel.mode==XS_PATH && v2_read(&t,p)<0)) {
+                    v2_close(p);
+                } else {
+                    int i = peer * XS_CONNS_MAX + p->s.conn_id;
+                    g_last_stamp[peer] = p->s.stamp;
+                    if (t.slot[i]) v2_close(t.slot[i]);
+                    t.slot[i] = p;
+                    p->seen = xs_now_ms();
+                    again = 1;
+                }
+            }
+        }
+        if (drain || (f[2].revents & POLLIN)) {
+            t.from = NULL;
+            for (int j = 0; j < 64; j++) {
+                uint8_t packet[XS_MTU_DEF];
+                ssize_t n = tun_read_packet(tun, packet, sizeof(packet));
+                if (n <= 0) break;
+                v2_frame(&t, packet, (size_t)n);
+                if (j == 63) again = 1;
+            }
+        }
+    }
 }
 
 int cmd_xsteer_hub(const char *conf_path) {
@@ -1959,6 +2246,21 @@ int cmd_xsteer_hub(const char *conf_path) {
      * кругу, просто будут делить её с соседом. */
     struct tun_dev tq[XSH_WORKERS_MAX];
     const char *dev = g_dev;
+    if (g_conf.trust.enabled) {
+        uint8_t pub[32];
+        struct xs_cert me;
+        const struct xs_trust *t = &g_conf.trust;
+        if (xc_x25519_public(g_sec.priv, pub) ||
+            xs_cert_verify(t, t->chain, t->chain_n, pub, 1, 0, (uint64_t)time(NULL), &me)) {
+            fprintf(stderr, LOG_W "нужен действующий сертификат хаба\n");
+            return 2;
+        }
+        if (!strcmp(g_conf.transport, "quic")) {
+            fprintf(stderr, LOG_W "серверная сборка поддерживает xsteer 2 по TCP\n");
+            return 2;
+        }
+        n = 1;
+    }
     int nq = tun_open(tq, n, dev);
     if (nq < 0) {
         fprintf(stderr, LOG_W "нет /dev/net/tun (на LXC и OpenVZ его часто нет вовсе) — "
@@ -1985,6 +2287,7 @@ int cmd_xsteer_hub(const char *conf_path) {
     }
 
 
+    if (g_conf.trust.enabled) return v2_hub(tq);
     int per = hub_sess_table(n, g_conf.peer_n);
     if (per < 0) {
         fprintf(stderr, LOG_W "нет памяти под таблицу сессий (%zu пиров, %d воркеров)\n",
@@ -2055,7 +2358,7 @@ int cmd_xsteer_hub(const char *conf_path) {
      * появления потоков вовсе, и отладка одного потока остаётся возможной. */
     pthread_t th[XSH_WORKERS_MAX];
     for (int i = 1; i < n; i++)
-        if (pthread_create(&th[i], NULL, worker_loop, &g_w[i]) != 0) {
+        if (xs_thread(&th[i], worker_loop, &g_w[i]) != 0) {
             fprintf(stderr, LOG_W "поток %d не создался: работаем меньшим числом\n", i);
             g_w[i].rx = -1;
         }

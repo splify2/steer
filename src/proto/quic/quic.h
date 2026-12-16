@@ -9,7 +9,8 @@
  * потребителя: это байты внутри потоков и датаграмм.
  *
  * МОДЕЛЬ ВЫПОЛНЕНИЯ — ОДНОПОТОЧНАЯ, ВНЕШНЯЯ ЛИНИЯ СОБЫТИЙ. Соединение владеет одним неблокирующим
- * UDP-сокетом (qc_fd) и ничего не запускает само:
+ * UDP-сокетом, а при смене локального порта ещё и предыдущим до следующего прыжка.
+ * qc_fd возвращает постоянный дескриптор готовности. Своего потока нет.
  *
  *     qc_open ─► регистрируем qc_fd() в своём epoll (EPOLLIN)
  *     готов сокет  ─► qc_on_readable()    (читает все дейтаграммы, отвечает, зовёт колбэки)
@@ -121,7 +122,7 @@ struct qc_cfg {
      * не проверять ничего (как в hysteria2 с insecure: true). */
     int         insecure;
     /* pinSHA256: 32 байта SHA-256 листового сертификата. Задан — цепочка и имя НЕ проверяются
-     * (как у эталона), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
+     * (правило steer), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
      * соединение причиной QC_CLOSE_HANDSHAKE. Работает только с готовым cfg.tls == NULL. */
     const uint8_t *pin_sha256;
     /* Клиентский сертификат (DER) и его ключ (SEC1 ECPrivateKey, DER): сервер узнаёт клиента по ключу
@@ -182,6 +183,15 @@ struct qc_cfg {
      * — с любого порта диапазона. hop_n = 0 — прыжков нет. */
     unsigned    hop_n, hop_ms;
     uint16_t    hop[QC_HOP_RANGES * 2];
+
+    /* ABI 1.9. Начальные окна по-прежнему задают max_data и max_stream_data.
+     * Нулевые потолки отключают рост. Единица измерения — байт. */
+    uint64_t    max_window, max_stream_window;
+    unsigned    hop_max_ms;     /* выбирать заново в [hop_ms, hop_max_ms], 0 — постоянный период */
+    uint8_t     hop_rebind;     /* новый локальный сокет при каждом прыжке */
+    uint8_t     no_pmtud;       /* отключить пробы MTU пути */
+    uint8_t     reno;           /* Reno при отсутствии Brutal, вместо BBR или CUBIC */
+    uint8_t     no_gso;         /* без UDP_SEGMENT, пачки через sendmmsg */
 };
 
 struct qc_stats {
@@ -210,18 +220,25 @@ void qc_tls_early(struct qc_tls *t);
  * соединение; иначе QC_E*. ops копируется; user возвращается в колбэках. */
 int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
 /* Подготовка сокета хостом (по PR #12) — то же, что transport_set_socket_prepare (transport.h), для
- * сокета qc_open: после socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
+ * сокета qc_open и каждой его замены при прыжке. После socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
  * закрывает сам (крючок его не закрывает). Сокет
  * сервера (qc_listen) крючок не видит: он ничего не соединяет. */
 typedef int (*qc_socket_prepare_fn)(void *ctx, int fd);
+/* Подготовка всех сокетов этого подключения, включая смену порта.
+ * Контекст должен жить до qc_free, глобальный обработчик не меняется. */
+int qc_open_prepared(const struct qc_cfg *, const struct qc_ops *, void *, struct qc **,
+                     qc_socket_prepare_fn, void *);
 void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx);
 /* Закрыть: CONNECTION_CLOSE(app_err) серверу, затем on_closed(LOCAL). Память освобождает qc_free. */
 void qc_close(struct qc *q, uint64_t app_err);
 void qc_free(struct qc *q);
 
+/* Для ожидания EPOLLIN. С hop_rebind это epoll обоих сокетов, иначе сам сокет. */
 int  qc_fd(const struct qc *q);
 /* Мс до следующего срока: 0 — пора, -1 — сроков нет (соединение закрыто). Округляется вверх. */
 int  qc_timeout_ms(struct qc *q);
+/* Для ppoll с точным сроком pacing. UINT64_MAX, если срока нет. */
+uint64_t qc_timeout_ns(struct qc *q);
 /* Оба возвращают 0, пока соединение живо, и QC_ECLOSED после on_closed. */
 int  qc_on_readable(struct qc *q);
 int  qc_on_timer(struct qc *q);
@@ -248,23 +265,26 @@ size_t qc_stream_buffered(const struct qc *q, int64_t sid);
 /* Сколько байт ещё примет qc_stream_send в этом потоке сейчас (send_buf минус неподтверждённое): окно клиента
  * у hysteria2 — это и есть это место. */
 size_t qc_stream_room(const struct qc *q, int64_t sid);
+/* Только байты, ещё не переданные ngtcp2. Данные в полёте не входят. */
+size_t qc_stream_unsent(const struct qc *q,int64_t sid);
 /* Отменить поток (RESET_STREAM и STOP_SENDING с кодом). */
 int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
-/* Scoped terminal metadata, available only inside the matching stream-close
- * callback. Zero means unavailable; clean close returns AVAILABLE alone.
- * Reset bits are authoritative even with application error code zero. */
+/* Only available inside the matching on_stream_close callback. A reset can carry code 0. */
 #define QC_STREAM_TERMINAL_AVAILABLE 1u
 #define QC_STREAM_RX_RESET 2u
 #define QC_STREAM_TX_RESET 4u
-unsigned qc_stream_terminal_flags(const struct qc *,int64_t sid);
-/* Stop only peer->local input while allowing a final protocol response/FIN. */
-#ifdef QC_WITH_ENDPOINT
-int  qc_stream_stop_receive(struct qc *q, int64_t sid, uint64_t app_err);
-#endif
+/* STOP_SENDING with code 0; a TX reset without this evidence is not clean. */
+#define QC_STREAM_TX_STOP_OK 8u
+unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);
-/* Наибольшая датаграмма, что влезает сейчас (0 — сервер датаграмм не принимает). */
+/* Для владельца собственной очереди без фильтров. Возвращает число
+ * принятых DATAGRAM, 0 при ожидании ACK/таймера, отрицательный код при
+ * ошибке первой. Буферы нужны только на время вызова вне колбэков. */
+struct iovec;
+int qc_datagram_sendv(struct qc *q,const struct iovec *v,size_t count);
+/* Наибольшая датаграмма, что влезает сейчас (0 — отправка сейчас невозможна). */
 size_t qc_datagram_max(const struct qc *q);
 
 /* Вернуть окна приёма (только при cfg.flow_manual): n байт потока sid отданы дальше. Ставит
@@ -279,6 +299,24 @@ void qc_flush_credit(struct qc *q);
  * QC_EINVAL — смена не поддержана. */
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
+/* Только из цикла владельца открытого соединения. По одному событию
+ * на подтверждаемый пакет. Наблюдатель не вызывает функции QUIC. */
+void qc_set_packet_observer(struct qc *q,void (*observer)(void *,uint64_t ns,int lost),void *arg);
+/* Один вызов после обработки входного пакета или истечения таймера.
+ * bytes — снятые с учёта байты за вычетом потерь. RTT в наносекундах.
+ * Владелец соединения может задать дополнительный предел данных
+ * в полёте и темп (rate байт за period нс, запас credit нс).
+ * Нулевой limit оставляет штатные окно и темп ngtcp2. Поля sent
+ * и large заполняет транспорт, наблюдатель может обнулить sent. */
+struct qc_pacing {
+    uint64_t limit, rate, period, credit;
+    uint64_t sent, large;
+};
+typedef void (*qc_delivery_fn)(void *arg,uint64_t ns,uint64_t bytes,uint64_t minimum,
+                               uint64_t latest,uint64_t smooth,uint64_t prior,struct qc_pacing *);
+void qc_set_delivery_observer(struct qc *q,qc_delivery_fn fn,void *arg);
+/* UDP, накопительно по текущему соединению. Без поддержки SO_RXQ_OVFL всегда 0. */
+uint64_t qc_rxq_drops(const struct qc *q);
 void qc_stats_get(struct qc *q, struct qc_stats *st);
 
 /* Внутреннее, для стендов (в libsteer.map нет): включить и выключить пакетные пути сокета —
@@ -295,7 +333,7 @@ int qc_io_gso_fatal(int err);
  * (0 — не склеен) начиная со смещения off; 0 — конец. */
 size_t qc_io_gro_next(size_t total, size_t seg, size_t off);
 
-#if defined(QC_WITH_SERVER) || defined(QC_WITH_ENDPOINT)
+#ifdef QC_WITH_SERVER
 /* Сервер ДЛЯ СТЕНДОВ (ключ QC_WITH_SERVER задают tests/qcloop.c и tests/qcserver.c, в libsteer его
  * нет): одно соединение на сокет, сертификат и ключ — DER. Те же колбэки, те же qc_on_readable,
  * qc_on_timer, qc_run, qc_stream_send, qc_datagram_send, что у клиента — это и делает эхо-сервер
@@ -314,50 +352,6 @@ struct qc_srv_cfg {
 };
 int qc_listen(const struct qc_srv_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
 uint16_t qc_local_port(const struct qc *q);
-#endif
-
-#ifdef QC_WITH_ENDPOINT
-/* Bounded Linux server endpoint: one UDP descriptor, independently owned
- * connections/CIDs/timers. No migration, Retry service or 0-RTT admission.
- * Serialized owning event loop only. cfg.bind_host must be a numeric address.
- * The endpoint owns every child and shared TLS context. Child qc_free requests
- * closure, then defers destruction to endpoint processing. Never retain a child
- * after on_closed; qc_endpoint_free closes/notifies all remaining children.
- * qc_endpoint_free must never be called from any endpoint/child callback or
- * while an endpoint processing function is active; free it after return.
- * Stream/datagram APIs are usable on accepted children; qc_run/on_readable are
- * endpoint operations instead. QUIC authentication is not application auth. */
-struct qc_endpoint;
-struct qc_server_tls;
-/* Bounded server TLS preparation can run on a fixed prepare worker. On
- * success the fully configured context is immutable: hand it to the owner
- * loop through a synchronized queue. Endpoint open retains one reference;
- * callers release theirs after success/failure. No concurrent ctx mutation. */
-int qc_server_tls_create(const uint8_t *,size_t,const uint8_t *,size_t,struct qc_server_tls **);
-int qc_server_tls_retain(struct qc_server_tls *);
-void qc_server_tls_release(struct qc_server_tls *);
-struct qc_endpoint_ops {
-    /* Invoked before the first packet is passed to ngtcp2. Fill callbacks and
-     * user; return 0 to admit, nonzero to reject without consuming a slot. */
-    int (*on_connection)(void *user, struct qc *child, struct qc_ops *ops, void **child_user);
-};
-struct qc_endpoint_cfg {
-    struct qc_srv_cfg server;
-    unsigned max_connections; /* 1..64 */
-    int flow_manual; /* caller returns stream credit after bounded downstream IO */
-    struct qc_server_tls *prepared_tls; /* optional validated immutable context */
-};
-int qc_endpoint_open(const struct qc_endpoint_cfg *, const struct qc_endpoint_ops *,
-                     void *user, struct qc_endpoint **out);
-int qc_endpoint_fd(const struct qc_endpoint *);
-uint16_t qc_endpoint_port(const struct qc_endpoint *);
-size_t qc_endpoint_count(const struct qc_endpoint *);
-int qc_endpoint_timeout_ms(const struct qc_endpoint *);
-int qc_endpoint_on_readable(struct qc_endpoint *);
-int qc_endpoint_on_timer(struct qc_endpoint *);
-void qc_endpoint_free(struct qc_endpoint *);
-/* Genuine numeric peer from transport, never a proxy request's claimed source. */
-int qc_endpoint_peer(const struct qc *,char *address,size_t capacity,uint16_t *port);
 #endif
 
 #endif

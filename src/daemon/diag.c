@@ -21,17 +21,21 @@
 #include <net/if.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "awg.h"
 #include "hwid.h"
 #include "cli.h"
 #include "srs.h"
 #include "ctl.h"
 #include "daemon.h"
+#include "state.h"
 #include "groups.h"
 #include "generate.h"
 #include "nftquery.h"
 #include "procscan.h"
 #include "rtnl.h"
+#include "torrent.h"
+#include "plugin.h"
 
 /* ---- explain -------------------------------------------------------------- */
 /* An address from the command line ends up in an nft invocation, so it is checked
@@ -104,11 +108,21 @@ static void diag(const char *id, const char *verdict, const char *what, const ch
     /* note намеренно не считается: см. пояснение выше. */
     if (!strcmp(verdict, "warn")) g_diag_warn++;
     if (!strcmp(verdict, "fail")) g_diag_fail++;
-    fprintf(g_diag_out, "%s{\"id\":\"%s\",\"verdict\":\"%s\",\"what\":\"%s\",\"why\":\"%s\"}",
-            g_diag_first ? "" : ",", id, verdict, what, why);
+    /* Текст проверки может прийти из списка, UCI или от помощника. */
+    char text[4096];
+    steerd_json_str(text, sizeof(text), what);
+    fprintf(g_diag_out, "%s{\"id\":\"%s\",\"verdict\":\"%s\",\"what\":%s,\"why\":",
+            g_diag_first ? "" : ",", id, verdict, text);
+    steerd_json_str(text, sizeof(text), why);
+    fprintf(g_diag_out, "%s}", text);
     g_diag_first = 0;
 }
 
+static void diag_reserved_device(const char *out, const char *dev) {
+    char what[256];
+    snprintf(what, sizeof(what), DEVICE_RESERVED_WHAT, out, dev);
+    diag("spec.device_reserved", "fail", what, DEVICE_RESERVED_WHY);
+}
 
 
 /* ---- публичные резолверы внутри адресного списка ----------------------------
@@ -280,7 +294,7 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
     snprintf(path, sizeof(path), "%s/%s", uci_dir(), cfg);
     FILE *f = fopen(path, "r");
     if (!f) return -1;
-    char line[512], cur_type[64] = "", cur_name[64] = "", cur_want[128] = "";
+    char line[512], cur_type[64] = "", cur_name[64] = "";
     int match = 0, found = 0;
     out[0] = '\0';
     if (sec && sn) sec[0] = '\0';
@@ -294,7 +308,6 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
         }
         if (eof || !strcmp(w, "config")) {
             if (match && !strcmp(cur_type, type)) {
-                snprintf(out, on, "%s", cur_want);
                 if (sec && sn) snprintf(sec, sn, "%s", cur_name);
                 found = 1;
                 break;
@@ -302,17 +315,22 @@ static int uci_find(const char *cfg, const char *type, const char *key, const ch
             if (eof) break;
             uci_word(&p, cur_type, sizeof(cur_type));
             uci_word(&p, cur_name, sizeof(cur_name));
-            cur_want[0] = '\0';
+            out[0] = '\0';
             match = 0;
             continue;
         }
         if (strcmp(w, "option") && strcmp(w, "list")) continue;
-        char k[64], v[128];
+        char k[64];
         uci_word(&p, k, sizeof(k));
-        uci_word(&p, v, sizeof(v));
-        if (!strcmp(k, key) && !strcmp(v, val)) match = 1;
-        if (!strcmp(k, want)) snprintf(cur_want, sizeof(cur_want), "%s", v);
+        if (!strcmp(k, key)) {
+            const char *q = p;
+            char v[128];
+            uci_word(&q, v, sizeof(v));
+            if (!strcmp(v, val)) match = 1;
+        }
+        if (!strcmp(k, want)) uci_word(&p, out, on);
     }
+    if (!found) out[0] = '\0';
     fclose(f);
     return found;
 }
@@ -333,7 +351,7 @@ struct lan6 { int gua, ula; int in_p; uint8_t a_in_p[16]; };
 static void lan6_note(struct lan6 *r, const struct v6pfx *p, const uint8_t *x) {
     if ((x[0] == 0xfe && (x[1] & 0xc0) == 0x80) || x[0] == 0xff) return;
     if ((x[0] & 0xfe) == 0xfc) r->ula++;
-    else r->gua++;
+    else if ((x[0] & 0xe0) == 0x20) r->gua++;
     if (p && p->len && !r->in_p && v6pfx_has(p, x)) {
         r->in_p = 1;
         memcpy(r->a_in_p, x, 16);
@@ -353,7 +371,7 @@ static struct lan6 lan6_scan(const struct spec *sp, const struct v6pfx *p) {
         for (int k = 0; k < an; k++) {
             int ours = 0;
             for (size_t i = 0; i < ni && !ours; i++) ours = av[k].ifindex == idx[i];
-            if (ours && !(av[k].flags & IFA_F_DEPRECATED)) lan6_note(&r, p, av[k].a);
+            if (ours && !(av[k].flags & (IFA_F_DEPRECATED | IFA_F_TENTATIVE | IFA_F_DADFAILED))) lan6_note(&r, p, av[k].a);
         }
         free(idx);
         free(av);
@@ -371,6 +389,10 @@ static struct lan6 lan6_scan(const struct spec *sp, const struct v6pfx *p) {
     }
     freeifaddrs(ifa);
     return r;
+}
+
+int lan_has_global_v6(const struct spec *sp) {
+    return lan6_scan(sp, NULL).gua != 0;
 }
 
 /* Глобальный адрес IPv6 на самом устройстве выхода (не fe80::). */
@@ -666,7 +688,7 @@ int cmd_diag(const char *spec) {
     /* Приговор выносится тому устройству, которое несёт трафик, — тому же, о котором
      * рассказывает status и к которому привязал таблицу apply (outputs_adopt_active). */
     outputs_adopt_active(&cfg);
-    return diag_emit(&cfg, &gr, stdout);
+    return diag_emit(&cfg, &gr, stdout, supd_dnsd_state(NULL));
 }
 
 /* Сам отчёт — в поток out, по спеке и группам вызывающего: подкоманда читает спеку сама, демон
@@ -687,6 +709,49 @@ static int diag_is_member(const struct spec *sp, size_t i) {
             if (gc->members[k] == i) return 1;
     }
     return 0;
+}
+
+/* МЁРТВЫЙ ЧЛЕН ЖИВОЙ ГРУППЫ — НЕ ОТКАЗ. Выход, который не отвечает, но на который не ссылается
+ * напрямую ни включённое правило, ни апстрим DNS, а только группы, и в каждой из них есть другой
+ * живой член, ничьего трафика не останавливает: группа уже ведёт его через соседа. Прежде отчёт
+ * писал о таком «трафик канала остановлен» с приговором fail, и панель держала красную строку,
+ * хотя всё работало (warp.2 с отвергнутым ключом при живом warp.1, мёртвый узел подписки в группе
+ * из пяти). Теперь это warn с тем, через кого идёт группа. Если хоть одна группа осталась без
+ * живых членов или выход используется и напрямую — прежний fail.
+ * Возвращает 1 и пишет в buf «группа G работает через Y[, …]», если выход прикрыт группами. */
+static int diag_direct_ref(const struct spec *sp, size_t i) {
+    for (size_t r = 0; r < sp->rule_n; r++)
+        if (!sp->rule[r].disabled && sp->rule[r].out == (int)i) return 1;
+    for (size_t u = 0; u < sp->dns.up_n; u++)
+        if (sp->dns.up[u].out == (int)i && spec_dns_up_used(sp, u)) return 1;
+    return 0;
+}
+static int diag_member_covered(const struct spec *sp, size_t i, char *buf, size_t n) {
+    size_t used = 0;
+    int groups = 0;
+    buf[0] = 0;
+    if (diag_direct_ref(sp, i)) return 0;
+    for (size_t g = 0; g < sp->out_n; g++) {
+        const struct group_cfg *gc = out_group(&sp->out[g]);
+        if (!gc) continue;
+        int mine = 0;
+        for (size_t k = 0; k < gc->members_n; k++)
+            if (gc->members[k] == i) mine = 1;
+        if (!mine) continue;
+        if (!gc->alive) return 0;                       /* решения сторожа нет — не знаем */
+        const char *via = NULL;
+        if (gc->cur >= 0 && (size_t)gc->cur < gc->members_n && gc->members[gc->cur] != i &&
+            gc->alive[gc->cur])
+            via = spec_out(sp, gc->members[gc->cur])->name;
+        for (size_t k = 0; !via && k < gc->members_n; k++)
+            if (gc->members[k] != i && gc->alive[k]) via = spec_out(sp, gc->members[k])->name;
+        if (!via) return 0;                             /* в этой группе живых нет — отказ */
+        int w = snprintf(buf + used, n - used, "%sгруппа %.32s работает через %.32s",
+                         groups ? ", " : "", sp->out[g].name, via);
+        if (w > 0 && (size_t)w < n - used) used += (size_t)w;
+        groups++;
+    }
+    return groups > 0;
 }
 
 /* Устройство этого выхода уже проверяется строкой ДРУГОГО выхода — своей строки ему не нужно.
@@ -721,34 +786,24 @@ static int diag_dup_device(const struct spec *sp, size_t i) {
     return 0;
 }
 
-/* DNS interception and channel selection use different ingress rules. Reports
- * are limited to existing mesh devices and domains that select LAN by device. */
-static void diag_mesh_clients(const struct spec *sp, const struct groups *gr) {
-    if (!sp->dns.mesh_clients) return;
-    size_t i = 0;
-    while (i < gr->n && (!gr->g[i].domains || gr->g[i].from_n)) i++;
-    if (i == gr->n) return;
-
+/* По строке на существующий линк: список не обрезается по размеру буфера. */
+static void diag_mesh_clients(const struct spec *sp) {
     struct ifaddrs *ifs;
     if (getifaddrs(&ifs) != 0) return;
     for (const struct ifaddrs *iface = ifs; iface; iface = iface->ifa_next) {
         if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_PACKET) continue;
         const char *name = iface->ifa_name;
-        if (strncmp(name, "tailscale", 9) != 0 && strncmp(name, "zt", 2) != 0) continue;
-        if (name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")]) continue;
-        size_t j = 0;
-        while (j < sp->lan_dev_n && strcmp(sp->lan_dev[j], name) != 0) j++;
-        if (j < sp->lan_dev_n) continue;
-
-        char what[128];
-        snprintf(what, sizeof(what), "%s: DNS перехватывается, интерфейс не выбран для доменных правил LAN", name);
-        diag("mesh_client_ingress", "warn", what,
-             "Добавьте интерфейс в «Устройства клиентов» (lan.devices) и примените настройки");
+        if (!mesh_device(name) || !name_ok(name)) continue;
+        char what[160];
+        snprintf(what, sizeof(what), "%s: автоматический выбор mesh-клиентов %s", name,
+                 sp->dns.mesh_clients ? "включён" : "выключен");
+        diag("mesh_client_ingress", sp->dns.mesh_clients ? "ok" : "note", what,
+             sp->dns.mesh_clients ? "" : "Для правил LAN на всех mesh-интерфейсах включите «Клиенты mesh-узлов»");
     }
     freeifaddrs(ifs);
 }
 
-int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
+int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dnsd_state dnsd) {
     g_diag_out = out;
     g_diag_first = 1;
     g_diag_warn = g_diag_fail = 0;
@@ -823,7 +878,31 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
         }
     }
 
-    if (table) diag_mesh_clients(sp, gr);
+    diag_mesh_clients(sp);
+    if (torrent_used(gr, 0) || plugin_queue_used(sp)) {
+        const char *id = torrent_used(gr, 0) ? "torrent_fw4_offload" : "queue_fw4_offload";
+        switch (fw4_offload_status()) {
+        case FW4_OFFLOAD_GUARDED:
+            diag(id, "ok", "условие медленного пути в правиле offload fw4 на месте", "");
+            break;
+        case FW4_OFFLOAD_ABSENT:
+            diag(id, "note", "fw4 не найден", "");
+            break;
+        case FW4_OFFLOAD_DISABLED:
+            diag(id, "ok", "в inet fw4 forward нет правила flow offload", "");
+            break;
+        case FW4_OFFLOAD_UNGUARDED:
+            diag(id, "warn", "условие медленного пути в правиле offload fw4 не найдено",
+                 "примените спеку повторно; Steer меняет только штатное правило fw4");
+            break;
+        case FW4_OFFLOAD_ERROR:
+            diag(id, "warn", "не удалось проверить правило offload fw4", "");
+            break;
+        }
+        if (torrent_used(gr, 0) && table && firewall_flow_offload_unguarded())
+            diag("torrent_flow_offload", "warn", "политика torrent может не сработать",
+                 TORRENT_OFFLOAD_DETAIL);
+    }
 
     /* 3b. br_netfilter: кадры, ходящие ВНУТРИ моста, проходят через ip-хуки netfilter.
      *
@@ -880,12 +959,18 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
              redir ? "запросы DNS заворачиваются на ядро steer"
                    : "запросы DNS на ядро steer не заворачиваются",
              redir ? "" : "доменные каналы без этого не работают вовсе — примените настройку");
-        /* Обходом /proc, а не pgrep: у демона резолвер — его ребёнок с argv[0] «…/steer»
-         * (docs/architecture.md, «4а»), без демона — экземпляр procd с той же строкой. */
-        int alive = proc_cmdline_find("steer dnsd", 0);
-        diag("dnsd", alive ? "ok" : "fail",
-             alive ? "резолвер доменных каналов работает" : "резолвер доменных каналов не запущен",
-             alive ? "" : "запустите: /etc/init.d/steer restart");
+        if (dnsd == DNSD_UNSUPERVISED)
+            dnsd = proc_dnsd_find(steer_state_dir(), plat()->state_dir) ? DNSD_RUNNING : DNSD_ABSENT;
+        if (dnsd == DNSD_STARTING)
+            diag("dnsd", "note", "резолвер запускается или переходит к новому демону", "повторите диагностику после запуска");
+        else if (dnsd == DNSD_PREVIOUS)
+            diag("dnsd", "warn", "прежний резолвер ещё работает — демон повторит запуск нового", "см. журнал steer");
+        else if (dnsd == DNSD_RETRY)
+            diag("dnsd", "fail", "резолвер не запущен — демон повторит запуск", "см. причину выхода в журнале steer");
+        else
+            diag("dnsd", dnsd == DNSD_RUNNING ? "ok" : "fail",
+                 dnsd == DNSD_RUNNING ? "резолвер доменных каналов работает" : "резолвер доменных каналов не запущен",
+                 dnsd == DNSD_RUNNING ? "" : "запустите: /etc/init.d/steer restart");
 
         /* DoH — ловушка, которую движок не решает, но обязан назвать. Клиент с DoH
          * резолвит сам, fake-IP не появляется, и выглядит это как «список не работает»
@@ -962,14 +1047,24 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
 
     /* 7. Выходы: устройство, зона фаервола, NAT. То же, что в status, но с приговором —
      *    в status это поля, и какие из них важны, человек угадывал сам. */
+    struct nat6_net net6 = nat6_net_read(sp);
     for (size_t i = 0; i < sp->out_n; i++) {
         /* Вид выхода недоступен (плагин не стоит или отключён, спека не подготовлена): устройство
          * у такого выхода — лишь имя для правил on_fail, и ветки ниже сказали бы «устройства нет,
          * туннель не поднят» — чинить туннель незачем, нужен плагин. Приговор — причина ядра и
          * действие; «поставьте» — только тому, чей плагин не стоит (у отключённого — «включите»). */
+        if (out_derived_from(&sp->out[i])) {
+            char label[180];
+            snprintf(label,sizeof label,"%s — экземпляр подписки %s для группы со странами",sp->out[i].name,out_member_name(&sp->out[i]));
+            diag("country_instance","note",label,"Состояние и устройство экземпляра проверяются отдельно от исходного выхода");
+        }
         const char *uw = out_unavail(&sp->out[i]);
         if (uw) {
             const struct output *o = &sp->out[i];
+            if (out_derived_from(o)) {
+                diag("country_instance","note",uw,"Группа пропускает этот экземпляр; исходная подписка не изменена");
+                continue;
+            }
             const char *pid = o->unavail_plugin;
             const char *traffic = o->on_fail == FAIL_DROP ? "остановлен" :
                                   o->on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую";
@@ -988,11 +1083,14 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             continue;
         }
         if (!out_has_device(&sp->out[i])) continue;
+        int reserved = out_report_reserved_devices(sp, &sp->out[i], diag_reserved_device);
+        /* Не заменять диагноз рабочего члена старого пула диагнозом другого кандидата. */
+        if (reserved && device_name_reserved(sp->out[i].device)) continue;
         if (diag_dup_device(sp, i)) continue;
         char path[128];
         snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", sp->out[i].device);
         int present = access(path, R_OK) == 0;
-        char what[160], why[240];
+        char what[256], why[240];
         if (!present) {
             /* Устройства нет — но это ТРИ разных случая, а не один, и раньше все три
              * назывались одинаково: «устройства нет, туннель не поднят» (I-100).
@@ -1029,6 +1127,11 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
              * узлов» — на подписке из двадцати девяти живых узлов. Человек по такому
              * приговору идёт перекачивать подписку и менять поставщика, а поправить надо
              * одно число. */
+            if (pr.state == PROBE_NO_SUCH_NODE && pr.node < 0) {
+                snprintf(what, sizeof(what), "выход %.40s: выбранных имён нет в подписке", sp->out[i].name);
+                diag("output", "fail", what, "сверьте nodes с именами пригодных узлов подписки");
+                continue;
+            }
             if (pr.state == PROBE_NO_SUCH_NODE) {
                 snprintf(what, sizeof(what),
                          "выход %.40s: выбран узел %d, а пригодных в подписке %d",
@@ -1046,7 +1149,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
                 snprintf(what, sizeof(what),
                          "выход %.40s: все узлы-кандидаты (%d) исключены", sp->out[i].name, pr.total);
                 snprintf(why, sizeof(why),
-                         "exclude, exclude_name и only не оставили ни одного узла — уберите часть "
+                         "exclude, exclude_name, only и only_name не оставили ни одного узла — уберите часть "
                          "исключений или возьмите другой узел");
                 diag("output", "fail", what, why);
                 continue;
@@ -1090,7 +1193,12 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             struct probe_status pr = { PROBE_NONE, 0, 0, 0, "" };
             if (out_engine_managed(po)) pr = probe_read(po->name);
             if (pr.state == PROBE_LOST) {
-                if (sp->out[i].failed)
+                char cover[112];
+                int covered = diag_member_covered(sp, i, cover, sizeof(cover));
+                if (covered)
+                    snprintf(what, sizeof(what), "выход %.40s: узел перестал отвечать — %s",
+                             sp->out[i].name, cover);
+                else if (sp->out[i].failed)
                     snprintf(what, sizeof(what), "выход %.40s: узел перестал отвечать, трафик "
                              "канала %s", sp->out[i].name,
                              sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
@@ -1105,22 +1213,37 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
                     if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = ' ';
                 snprintf(why, sizeof(why), "%s; выход вернётся сам, когда узел ответит",
                          pr.why[0] ? pr.why : "узел не отвечает");
-                diag("output", "fail", what, why);
+                diag("output", covered ? "warn" : "fail", what, why);
                 continue;
             }
+        }
+        if (iface_missing_gateway(&sp->out[i], 4)) {
+            snprintf(what, sizeof(what), "выход %.40s: у устройства %.24s нет шлюза IPv4", sp->out[i].name, sp->out[i].device);
+            diag("output", "warn", what, "проверьте маршрут через шлюз в таблице main или настройки DHCP; перезапуск не нужен");
+            continue;
+        }
+        if (out_route6(&sp->out[i]) && iface_missing_gateway(&sp->out[i], 6)) {
+            snprintf(what, sizeof(what), "выход %.40s: у устройства %.24s нет шлюза IPv6", sp->out[i].name, sp->out[i].device);
+            diag("output", "warn", what, "проверьте маршрут IPv6 через это устройство в main, если выход должен нести IPv6");
         }
         /* Устройство есть, но сторож признал выход неработающим (ни одно устройство не
          * ответило на пробу) и поставил on_fail. Зона и NAT здесь ничего не объясняют: трафик
          * через устройство не идёт вовсе. До этой ветки отчёт говорил «устройство в зоне, NAT
          * есть» — ok на выходе, чей трафик стоит. */
         if (sp->out[i].failed) {
-            snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает, трафик канала %s",
-                     sp->out[i].name, sp->out[i].device,
-                     sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
-                     sp->out[i].on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую");
+            char cover[112];
+            int covered = diag_member_covered(sp, i, cover, sizeof(cover));
+            if (covered)
+                snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает — %s",
+                         sp->out[i].name, sp->out[i].device, cover);
+            else
+                snprintf(what, sizeof(what), "выход %.40s: %.24s не отвечает, трафик канала %s",
+                         sp->out[i].name, sp->out[i].device,
+                         sp->out[i].on_fail == FAIL_DROP ? "остановлен" :
+                         sp->out[i].on_fail == FAIL_ZAPRET ? "идёт через обход" : "идёт напрямую");
             snprintf(why, sizeof(why), "выход вернётся сам, как только устройство ответит; "
                      "проверьте туннель и его сервер");
-            diag("output", "fail", what, why);
+            diag("output", covered ? "warn" : "fail", what, why);
             continue;
         }
         /* Устройство есть, но выключено (operstate down). status отдаёт такому выходу
@@ -1149,8 +1272,7 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             }
         }
         struct fwcheck c = fw_check(sp->out[i].device);
-        /* Подмену IPv4 ставит само ядро (out_nat4_by_steer) — fw_check свою таблицу не читает. */
-        if (out_nat4_by_steer(out_for_device(sp, &sp->out[i], sp->out[i].device))) c.masqueraded = 1;
+        if (c.steer4) c.masqueraded = 1;
         /* Нужен ли masquerade — свойство УСТРОЙСТВА, а не выхода, который его назвал: в пуле
          * kind=interface активным бывает устройство VLESS-туннеля или хаба xsteer, и вопрос
          * решает его владелец. Без этого исправно собранный пул получал бы вечное «нет
@@ -1190,27 +1312,13 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             diag("output", "ok", what,
                  kind_of(nat_o)->selfnat_why ? kind_of(nat_o)->selfnat_why : "");
         }
-        /* ПОДМЕНА IPv6 — ОТДЕЛЬНЫМ ВОПРОСОМ (с 1.10, шаг 8). Выход, несущий IPv6 (out_route6),
-         * отправляет в туннель IPv6 клиентов с их адресами — провайдерскими или ULA, — и ответ
-         * вернётся, только если адреса подменены (masq6 зоны) или хост их маршрутизует. Прежде
-         * строкой выше засчитывалось любое правило masquerade, в том числе одно IPv4, и о
-         * половине IPv6 diag молчал. Говорим, только когда у клиентов вообще есть IPv6 наружу
-         * (глобальный адрес на устройстве раздачи): без него вопроса нет, и строка была бы
-         * постоянной ложной тревогой. */
-        /* С ключом ipv6 (шаг 8) вопрос другой: у nat подмену ставит сам движок (своя таблица, её
-         * fw_check не читает), у routed её не нужно вовсе — хост маршрутизует префикс, а masq6
-         * зоны подменил бы адреса префикса адресом туннеля. */
-        /* Ключ — устройства, а не выхода (out_ipv6_mode_dev, fwcheck.c): у группы, чей нынешний
-         * член `ipv6: nat`, подмену на его устройство ставит движок, и «нет masquerade IPv6» там
-         * было ложной тревогой. */
         int m6 = out_ipv6_mode_dev(sp, &sp->out[i], sp->out[i].device);
-        if (c.in_firewall && out_route6(&sp->out[i]) && !out_self_natting(nat_o) && !c.masq6 &&
-            m6 == OUT_V6_KIND && lan_has_global_v6(sp)) {
+        if (output_nat6_missing(sp, &sp->out[i], c, &net6)) {
             snprintf(what, sizeof(what), "выход %.40s: у %.24s нет masquerade IPv6",
                      sp->out[i].name, sp->out[i].device);
-            diag("output_nat6", "warn", what,
-                 "IPv6 клиентов уйдёт в туннель с их адресами, и ответ не вернётся — включите "
-                 "masq6 у зоны выхода");
+            diag("output_nat6", "warn", what, net6.n < 0
+                 ? "не удалось определить аплинк IPv6 по маршрутам main"
+                 : "у клиентов глобальный IPv6, но на устройстве нет действующей подмены; проверьте результат apply");
         }
         /* Называется зона fw4, в которой masq6 (fwcheck.zone6), а не устройство: wg0 бывает в зоне
          * wan, и «у зоны wg0» посылало бы искать зону, которой нет. Зону не назвать (подмена
@@ -1240,6 +1348,8 @@ int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out) {
             diag("ipv6_host", "warn", what, why6);
         }
     }
+
+    free(net6.uplinks);
 
     /* 7a. IPv6 от хоста (ipv6: routed и nat, шаг 8 выпуска 1.10): чего не хватает в настройке
      *     роутера и хоста — раздачу IPv6 ведёт человек (netifd, odhcpd), и diag называет, что именно

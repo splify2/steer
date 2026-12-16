@@ -10,11 +10,14 @@
     "nodes": {
       "type": [
         "integer",
+        "string",
         "array"
       ],
       "minimum": 0,
+      "minLength": 1,
       "items": {
-        "type": "integer",
+        "type": ["integer", "string"],
+        "minLength": 1,
         "minimum": 0
       },
       "minItems": 1,
@@ -57,6 +60,20 @@
       "x-one-or-list": true
     },
     "exclude_name": {
+      "type": [
+        "string",
+        "array"
+      ],
+      "minLength": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "x-one-or-list": true
+    },
+    "only_name": {
       "type": [
         "string",
         "array"

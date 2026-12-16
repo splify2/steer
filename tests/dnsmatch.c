@@ -37,8 +37,15 @@ static void fakeip_test_clear(void) {
 /* Подмена strdup: ruleset_add обязан пережить отказ выделения (раньше str_lower(NULL) валил резолвер).
  * Тест линкуется с кодом резолвера одним объектом, так что наш strdup перекрывает libc. */
 static int g_strdup_fail;
+static const char *g_strdup_fail_for;
+static int g_strdup_fail_hits;
 char *strdup(const char *s) {
     if (g_strdup_fail) return NULL;
+    if (g_strdup_fail_for && !strcmp(s, g_strdup_fail_for)) {
+        g_strdup_fail_hits++;
+        errno = ENOMEM;
+        return NULL;
+    }
     size_t n = strlen(s) + 1;
     char *p = malloc(n);
     if (p) memcpy(p, s, n);
@@ -69,6 +76,50 @@ static void check_str(const char *what, const char *want, const char *got) {
     int ok = strcmp(want, got) == 0;
     printf("%-58s %s\n", what, ok ? "ok" : "ПРОВАЛ");
     if (!ok) { fails++; printf("     хочу: %s\n     есть: %s\n", want, got); }
+}
+
+/* На первой сборке с .srs нечем расширить массив раскладок. Соседнее
+ * правило из обычного списка не зависит от него. */
+static int fail_plans;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t n) {
+    if (fail_plans && !ptr &&
+        (n == 2 * sizeof(struct srs_plan) || n == 2 * sizeof(int) ||
+         n == 2 * sizeof(struct srs_plan *))) {
+        fail_plans++;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_realloc(ptr, n);
+}
+
+static void check_plan_oom(void) {
+    char path[] = "/tmp/dnsmatch-plan.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) exit(2);
+    FILE *f = fdopen(fd, "w");
+    if (!f) exit(2);
+    fputs("{\"schema\":1,\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
+          "\"channels\":[{\"name\":\"n\",\"match\":{\"srs_file\":\"tests/srs/dnsmixed.srs\"},\"out\":\"vl\"},"
+          "{\"name\":\"m\",\"match\":{\"domains_file\":\"tests/srs/dnsmixed.json\"},\"out\":\"vl\"}]}\n", f);
+    fclose(f);
+    static struct spec cfg;
+    struct err e = {0};
+    int rc = load_spec(path, &cfg, &e);
+    unlink(path);
+    if (rc < 0) err_die(&e);
+    srs_concat_override = 1;
+    fail_plans = 1;
+    dch_build(&cfg);
+    int hit = fail_plans > 1;
+    fail_plans = 0;
+    check("srs: при отказе памяти обычный список сохранён", 1,
+          hit && g_dch_n == 1 && !strcmp(g_dch[0].chan, "m"));
+    dch_build(&cfg);
+    check("srs: повтор после отказа собирает оба канала", 2, (int)g_dch_n);
+    srs_concat_override = -1;
+    static const struct spec empty;
+    dch_build(&empty);
 }
 
 /* EOF посреди таблицы, затем adoption. Только анонимные трубы и epoll, без запуска DNS. */
@@ -156,10 +207,59 @@ static void check_table_rules_transaction(void) {
     close(fd);
     check("snapshot: пустой файл списка допустим", 1, tabfmt_feed(&feed, table, strlen(table)));
     check("snapshot: пустой список заменил правила", 0, dch_matches(&g_dch[0], "new.example"));
+    FILE *longfile = fopen(path, "w");
+    if (!longfile) exit(2);
+    fprintf(longfile, "#%510sphantom.test\nactual.test\n", "");
+    fclose(longfile);
+    check("snapshot: длинный комментарий допустим", 1, tabfmt_feed(&feed, table, strlen(table)));
+    check("snapshot: хвост комментария не стал правилом", 1,
+          !dch_matches(&g_dch[0], "phantom.test") && dch_matches(&g_dch[0], "actual.test"));
     check("snapshot: пустая таблица принята", 1, tabfmt_feed(&feed, "0\n", 2));
     check("snapshot: пустая таблица заменила прежнюю", 0, (int)g_dch_n);
     free(feed.buf);
     unlink(path);
+}
+
+/* Полные кадры --table-fd: отказ strdup только на правиле кандидата B,
+ * уже после разбора его каналов и апстримов. Это не SIGHUP и не системный OOM. */
+static void check_table_oom_upstream_transaction(void) {
+    char a[] = "/tmp/dnsmatch-oom-a-XXXXXX", b[] = "/tmp/dnsmatch-oom-b-XXXXXX";
+    int fa = mkstemp(a), fb = mkstemp(b);
+    if (fa < 0 || fb < 0 || write(fa, "old.example\n", 12) != 12 ||
+        write(fb, "new.example\n", 12) != 12) { perror("fixture"); exit(2); }
+    close(fa); close(fb);
+    char frame_a[1024], frame_b[1024];
+    const char *ups = "alpha|udp://192.0.2.1:5301|-|0|-|-\n"
+                      "beta|udp://192.0.2.2:5302|-|0|-|-\n";
+    snprintf(frame_a, sizeof(frame_a), "1 2 11 1 50 5 1\noldset|out|0|4|old|%s|dns:1\n%s", a, ups);
+    snprintf(frame_b, sizeof(frame_b), "1 2 22 2 60 6 2\nnewset|out|0|4|new|%s|dns:2\n%s", b, ups);
+    struct tabfmt_feed feed = { .load_rules = 1 };
+    check("OOM full-table: A принят целиком", 1, tabfmt_feed(&feed, frame_a, strlen(frame_a)));
+    check("  A: правило выбирает alpha, dns.other и кэш A", 1,
+          g_dch_n == 1 && g_dup_cfg_n == 2 &&
+          dch_first(dch_match_mask("x.old.example")) == 0 && !dch_match_mask("new.example") &&
+          g_dch[0].up == 1 && !strcmp(g_dup_cfg[0].u.host, "192.0.2.1") &&
+          g_dup_cfg[0].u.port == 5301 && g_dup_other == 1 && g_dcache_cfg.entries == 11);
+    g_strdup_fail_hits = 0;
+    g_strdup_fail_for = "new.example";
+    int rc = tabfmt_feed(&feed, frame_b, strlen(frame_b));
+    g_strdup_fail_for = NULL;
+    check("  B: отказ выделения правила действительно произошёл один раз", 1, g_strdup_fail_hits);
+    check("  B с ENOMEM отклонён как полный кадр", 2, rc);
+    check("  после ENOMEM остаются правило и привязки A, не B", 1,
+          g_dch_n == 1 && g_dup_cfg_n == 2 && !strcmp(g_dch[0].set, "oldset") &&
+          dch_first(dch_match_mask("x.old.example")) == 0 && !dch_match_mask("new.example") &&
+          g_dch[0].up == 1 && !strcmp(g_dup_cfg[0].u.host, "192.0.2.1") &&
+          g_dup_cfg[0].u.port == 5301 && g_dup_other == 1 && g_dcache_cfg.entries == 11);
+    check("  следующий полный B принят", 1, tabfmt_feed(&feed, frame_b, strlen(frame_b)));
+    check("  B: новое правило выбирает beta, dns.other и кэш B", 1,
+          g_dch_n == 1 && g_dup_cfg_n == 2 && !strcmp(g_dch[0].set, "newset") &&
+          dch_first(dch_match_mask("x.new.example")) == 0 && !dch_match_mask("old.example") &&
+          g_dch[0].up == 2 && !strcmp(g_dup_cfg[1].u.host, "192.0.2.2") &&
+          g_dup_cfg[1].u.port == 5302 && g_dup_other == 2 && g_dcache_cfg.entries == 22);
+    check("  очистка таблицы после опыта", 1, tabfmt_feed(&feed, "0\n", 2));
+    free(feed.buf);
+    unlink(a); unlink(b);
 }
 
 /* Набор из строк списка — в том же виде, в каком их читает load_rules_into. */
@@ -184,9 +284,74 @@ static int pool_live_stub(uint8_t *bits) {
     return 0;
 }
 
+/* После проверки 5000 адресов. Читаем с конца той же таблицы без её очистки. */
+static void check_dns_map(void) {
+    char page[DMAP_PAGE_MAX], query[96];
+    check("dns-map: редкий фильтр ограничен и на пустой странице", 1,
+          dmap_render("name=absent.test", page) > 0 &&
+          strstr(page, "\"entries\":[],\"next\":\"r512\""));
+    int n = dmap_render("limit=128", page);
+    check("dns-map: предел байт останавливает страницу до 128 записей", 1,
+          n > 0 && n < DMAP_PAGE_MAX && n == (int)strlen(page) &&
+          page[n - 1] == '\n' && strstr(page, "\"next\":\"r") && !strstr(page, "ri127.example.com"));
+
+    dch_zero(2);
+    g_dch_n = 2;
+    strcpy(g_dch[0].chan, "Мои сайты");
+    strcpy(g_dch[0].out, "vpn");
+    strcpy(g_dch[1].chan, "other");
+    strcpy(g_dch[1].out, "wan");
+    size_t start = realip_count();
+    snprintf(query, sizeof(query), "cursor=r%zu", start);
+    realip_note("gone.test", 0xc0000201, 0, 0);
+    realip_note("one.test", 0xc0000201, 300, 0);
+    realip_note("two.test", 0xc0000201, 300, 1);
+    realip_note("one.test", 0xc0000202, 300, 0);
+    realip_note("x\"\\.test", 0xc0000203, 300, 0);
+    realip_note("x\xff.test", 0xc0000204, 300, 0);
+    fakeip_test_clear();
+    fakeip_pool_reset();
+    g_fakeip_state_path = NULL;
+    g_fakeip_next = 1;
+    uint32_t addr;
+    if (fakeip_lookup_or_alloc("pair.test", &addr)) { check("dns-map: пул", 0, 1); return; }
+    struct fakeip_entry *e = &g_fakeip.entries[0];
+    e->real_host = 0xc0000201;
+    e->sets = chm2(0, 1);
+    e->has_real6_saved = 1;
+    inet_pton(AF_INET6, "2001:db8::1", e->real6);
+    e->sets6 = chm_one(1);
+    struct fakeip_entry before;
+    memcpy(&before, e, sizeof(before));
+    g_fakeip_dirty = 0;
+    check("dns-map: истёкшее пропущено, кавычка, косая и байт вне UTF-8 экранированы", 1,
+          dmap_render(query, page) > 0 && !strstr(page, "gone.test") &&
+          strstr(page, "x\\\"\\\\.test") && strstr(page, "x\\u00ff.test"));
+    check("dns-map: обе подмены, постоянный адрес, канал по порядку", 1,
+          strstr(page, "\"ip\":\"198.18.0.1\"") &&
+          strstr(page, "\"ttl\":null,\"backend\":\"192.0.2.1\",\"channel\":\"Мои сайты\"") &&
+          strstr(page, "\"ip\":\"fdfe:dcba:9876::c612:1\"") &&
+          strstr(page, "\"backend\":\"2001:db8::1\",\"channel\":\"other\""));
+    snprintf(query, sizeof(query), "cursor=r%zu&ip=192.0.2.1", start);
+    check("dns-map: один адрес, разные имена и подмена", 1,
+          dmap_render(query, page) > 0 && strstr(page, "one.test") && strstr(page, "two.test") &&
+          strstr(page, "pair.test") && !strstr(page, "192.0.2.2"));
+    check("dns-map: без очистки, продления и записи состояния", 1,
+          realip_count() == start + 6 && !g_fakeip_dirty && !memcmp(&before, e, sizeof(before)));
+    g_rules_gen++;
+    check("dns-map: номер канала прежней таблицы не указывает в новую", 1,
+          dmap_render(query, page) > 0 && strstr(page, "\"channel\":null,\"out\":null"));
+    g_dmap_disabled = 1;
+    check("dns-map: запрет проверяется в самом резолвере", -1, dmap_render("", page));
+    g_dmap_disabled = 0;
+    fakeip_test_clear();
+}
+
 int main(void) {
+    check_plan_oom();
     check_table_adoption();
     check_table_rules_transaction();
+    check_table_oom_upstream_transaction();
     {
         struct ruleset rs;
         memset(&rs, 0, sizeof(rs));
@@ -577,6 +742,12 @@ int main(void) {
         int na = parse_response(r, qn + sizeof(rr), name, sizeof(name), &qtype, &qend, ips, 4, NULL, 0, &n6);
         check("имя записи ответа с байтом 0: адрес собран", 1,
               na == 1 && ips[0].addr == htonl(0x01020304u) && !strcmp(name, "www.test"));
+        r[7] = 2;
+        check("вторая запись оборвана: не брать даже первый адрес", -1,
+              parse_response(r, qn + sizeof(rr), name, sizeof(name), &qtype, &qend, ips, 4, NULL, 0, &n6));
+        q[12] = 0xc0; q[13] = 4;
+        check("указатель вместо первого имени не переносится в ответ", -1,
+              parse_query(q, qn, name, sizeof(name), &qtype, &qend));
         #undef MKQ
 
         /* Кэш: ключ — метки с длинами. NXDOMAIN на однометочное «youtube.com» не отдаётся тому,
@@ -626,8 +797,7 @@ int main(void) {
         fputs("z.test\t198.18.0.8\t6.6.6.6\n", f);
         fputs("ok.test\t198.18.0.10\t93.184.216.34\n", f);
         fclose(f);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         g_fakeip_state_path = NULL;
         g_fakeip_dirty = 0;
@@ -642,8 +812,7 @@ int main(void) {
         check("D3: строка после длинной цела", 1, fakeip_entry_known_real("ok.test") == 0x5DB8D822u);
         check("D3: отвергнутое помечает файл к перезаписи", 1, g_fakeip_dirty);
         g_fakeip_dirty = 0;
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         unlink(path);
         rmdir(dir);
@@ -758,8 +927,7 @@ int main(void) {
          * правилом, прежде занимал весь пул, и новые имена ВСЕХ клиентов получали настоящий адрес.
          * Теперь за клиентом не больше fakeip_per_client() адресов; сверх — -2 (резолвер отвечает
          * SERVFAIL ему одному), а другой клиент получает адрес как обычно. */
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         g_fakeip_state_path = NULL;
         struct sockaddr_storage ca, cb, c6a, c6b;
@@ -823,11 +991,7 @@ int main(void) {
         check("D5: другой клиент и тогда получает адрес", 0,
               fakeip_lookup_or_alloc_for("victim2.flood.test", kb, &addr));
         g_fakeip_live = live_was;
-        for (size_t i = 0; i < g_fakeip.n; i++) free(g_fakeip.entries[i].domain);
-        free(g_fakeip.entries);
-        sindex_free(&g_fakeip_idx);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         fakeip_pool_reset();
         g_fakeip_next = 1;
     }
@@ -880,6 +1044,20 @@ int main(void) {
               p3 != NULL && p3->ckey == fakeip_client_key(&cl[3]));
         for (int i = 0; i < MAX_PENDING; i++) pending_drop(&g_pending[i]);
         check("D6: после снятия счёт клиента — ноль", 0, (int)pending_client_count(k0));
+
+        /* Вся пачка пришла за одну секунду. Новый вопрос тоже получает тот же срок. */
+        for (int i = 0; i < MAX_PENDING / 8 + 2; i++) {
+            struct pending *p = pending_alloc(&cl[0]);
+            p->expire = base;
+            p->cli_id = (uint16_t)i;
+            pending_take(p);
+        }
+        int oldest = 0;
+        for (int i = 0; i < MAX_PENDING; i++) {
+            if (g_pending[i].in_use && g_pending[i].cli_id < 2) oldest++;
+            pending_drop(&g_pending[i]);
+        }
+        check("D6: из одновременной пачки вытеснены два первых вопроса", 0, oldest);
     }
 
     {
@@ -908,7 +1086,7 @@ int main(void) {
         char path[768];
         snprintf(path, sizeof(path), "%s/fakeip.state", dir);
 
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         uint32_t addr = 0;
         g_fakeip_state_path = NULL;             /* без append: пишет только rewrite */
@@ -926,7 +1104,7 @@ int main(void) {
             fclose(rf);
         }
         g_fakeip_state_path = NULL;
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
+        fakeip_test_clear();
         g_fakeip_next = 0;
     }
 
@@ -939,14 +1117,15 @@ int main(void) {
     {
         size_t cap = FAKEIP_POOL_SIZE - 2;      /* без адреса сети и последнего */
         fakeip_pool_reset();
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         g_fakeip_state_path = NULL;
         char nm[64];
         uint32_t addr = 0;
         int all_ok = 1;
         for (size_t i = 0; i < cap; i++) {
+            /* Возврат по квоте клиента случается и ДО линейной выдачи последнего адреса. */
+            if (i == 100) fakeip_reclaim(time(NULL));
             snprintf(nm, sizeof(nm), "h%zu.pool.test", i);
             if (fakeip_lookup_or_alloc(nm, &addr) != 0) all_ok = 0;
         }
@@ -995,8 +1174,7 @@ int main(void) {
         check("пул: без conntrack возвращается по сроку простоя", 7, (int)fakeip_reclaim(now));
         check("пул: и выдаётся из возвращённых", 0, fakeip_lookup_or_alloc("nolive.pool.test", &addr));
         fakeip_pool_reset();
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         g_fakeip_live = NULL;
     }
@@ -1008,11 +1186,44 @@ int main(void) {
         char path[128];
         if (!mkdtemp(dirt)) { perror("mkdtemp"); return 1; }
         snprintf(path, sizeof(path), "%s/fakeip.state", dirt);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         g_fakeip_state_path = NULL;
         uint32_t aa = 0;
+        char bad[160];
+        snprintf(bad, sizeof(bad), "%s/no-dir/state", dirt);
+        g_fakeip_state_path = bad;
+        g_fakeip_dirty = 0;
         fakeip_lookup_or_alloc("bg-one.test", &aa);
+        check("запись: отказ дописывания не теряет имя", 1, g_fakeip_dirty);
+        g_fakeip_dirty = 1;
+        fakeip_state_flush();
+        check("запись: отказ перезаписи не снимает флаг", 1, g_fakeip_dirty);
+        g_fakeip_dirty = 1;
+        fakeip_state_flush_async();
+        fakeip_state_wait();
+        check("запись: отказ в потоке возвращает флаг", 1, g_fakeip_dirty);
+        g_fakeip_last_rewrite = 0;
+        g_fakeip_dirty = 1;
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return 1;
+        if (write(pair[0], "flush\n", 6) != 6) return 1;
+        adopt_conn_event(&pair[1]);
+        char answer[16] = {0};
+        check("запись: загрузчик не получает ok при ошибке", 1,
+              read(pair[0], answer, sizeof(answer)) == 5 && !strcmp(answer, "busy\n"));
+        close(pair[0]);
+        g_fakeip_dirty = 1;
+        g_fakeip_last_rewrite = 0;
+        g_strdup_fail_for = bad;
+        fakeip_state_flush_async();
+        g_strdup_fail_for = NULL;
+        check("запись: при нехватке памяти повтор по таймеру", 1,
+              g_fakeip_dirty && g_fakeip_last_rewrite > 0);
+        g_fakeip_state_path = path;
+        fakeip_state_flush();
+        check("запись: повтор успешен", 1, !g_fakeip_dirty && access(path, F_OK) == 0);
+        g_fakeip_state_path = NULL;
         fakeip_lookup_or_alloc("bg-two.test", &aa);
         g_fakeip_state_path = path;
         g_fakeip_dirty = 1;
@@ -1034,7 +1245,7 @@ int main(void) {
         unlink(path);
         rmdir(dirt);
         g_fakeip_state_path = NULL;
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
+        fakeip_test_clear();
         g_fakeip_next = 0;
     }
 
@@ -1050,8 +1261,7 @@ int main(void) {
         int lost_flush = 0, lost_append = 0;
         for (int round = 0; round < 40; round++) {
             fakeip_pool_reset();
-            memset(&g_fakeip, 0, sizeof(g_fakeip));
-            memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+            fakeip_test_clear();
             g_fakeip_next = 1;
             g_fakeip_state_path = NULL;
             uint32_t aa = 0;
@@ -1088,7 +1298,7 @@ int main(void) {
         unlink(tmp);
         rmdir(dirt);
         g_fakeip_state_path = NULL;
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
+        fakeip_test_clear();
         g_fakeip_next = 0;
     }
 
@@ -1160,6 +1370,7 @@ int main(void) {
             check("классификатор: подсеть IPv6 — не хозяин", 0, spec_one_host("fd00::/64"));
             check("гибрид: IPv6 не стал доменным правилом", 0,
                   ruleset_match(&rs, "2606:4700::/32"));
+            ruleset_free(&rs);
             unlink(path);
         }
     }
@@ -1317,6 +1528,8 @@ int main(void) {
                     dch_parts_free(g_dch[i].parts, g_dch[i].parts_n);
                     g_dch[i].parts = NULL;
                     g_dch[i].parts_n = 0;
+                    free(g_dch[i].rules_path); /* строки принадлежат cfg */
+                    g_dch[i].rules_path = NULL;
                 }
                 g_dch_n = 0;
             }
@@ -1567,8 +1780,7 @@ int main(void) {
         FILE *f = fopen(path, "w");
         fputs("bad.test\t203.0.113.5\n", f);
         fclose(f);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         g_fakeip_state_path = NULL;
         fakeip_state_load(path);
@@ -1587,8 +1799,7 @@ int main(void) {
         f = fopen(path, "w");
         fputs("known.test\t198.18.0.7\t93.184.216.34\n", f);
         fclose(f);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         fakeip_state_load(path);
         check("трёхполевая строка загружена", 1, (int)g_fakeip.n);
@@ -1597,8 +1808,7 @@ int main(void) {
         check("без netlink ничего не восстановлено", 0, (int)restored);
         check("и real_host сброшен — быстрый путь закрыт", 0, g_fakeip.n ? (int)(g_fakeip.entries[0].real_host != 0) : -1);
         check("маршруты без ядра не утверждались", 0, (int)routed);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 0;
         unlink(path);
         rmdir(dir);
@@ -1635,8 +1845,7 @@ int main(void) {
         inet_pton(AF_INET6, "2001:db8::c612:5", other);
         check("fake6: чужой префикс — не поддельный", 0, (int)fakeip6_to4(other));
 
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         g_fakeip_state_path = NULL;
         uint32_t a = 0;
@@ -1666,16 +1875,19 @@ int main(void) {
         check_str("состояние: строка с IPv6 и без IPv4 — «-» на месте IPv4", want, line);
 
         f = fopen(path, "w");
-        fputs("old.test\t198.18.0.9\t93.184.216.34\n"
+        fputs("Old.TEST\t198.18.0.9\t93.184.216.34\n"
+              "loop.test\t198.18.0.13\t-\tfdfe:dcba:9876::c612:1\n"
+              "zero.test\t198.18.0.14\t-\t::\n"
               "both.test\t198.18.0.10\t93.184.216.35\t2001:db8::a\n"
               "only6.test\t198.18.0.11\t-\t2001:db8::b\n"
               "bad6.test\t198.18.0.12\t93.184.216.36\tне-адрес\n", f);
         fclose(f);
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         fakeip_state_load(path);
-        check("состояние: все четыре строки загружены", 4, (int)g_fakeip.n);
+        check("состояние: все шесть строк загружены", 6, (int)g_fakeip.n);
+        check("состояние: fake-IP не служит настоящим IPv6", 1, !fakeip_entry_get_real6("loop.test"));
+        check("состояние: :: не служит настоящим IPv6", 1, !fakeip_entry_get_real6("zero.test"));
         check("состояние: прежняя трёхполевая — IPv4 есть, IPv6 нет", 1,
               fakeip_entry_get_real("old.test") == 0x5DB8D822u && !fakeip_entry_get_real6("old.test"));
         uint8_t w6[16];
@@ -1691,8 +1903,7 @@ int main(void) {
         fakeip_rehydrate(-1, &routed);
         check("восстановление без ядра: настоящий IPv6 сброшен — быстрый путь AAAA закрыт", 1,
               !fakeip_entry_get_real6("both.test") && !fakeip_entry_get_real6("only6.test"));
-        memset(&g_fakeip, 0, sizeof(g_fakeip));
-        memset(&g_fakeip_idx, 0, sizeof(g_fakeip_idx));
+        fakeip_test_clear();
         g_fakeip_next = 1;
         g_fakeip_state_path = NULL;
         unlink(path);
@@ -1754,7 +1965,7 @@ int main(void) {
      * 1. Номер транзакции составной: младшие биты — слот, старшие — поколение. Раскладка
      *    менялась (было 8+8, стало 10+6), и круг «собрать — разобрать» обязан сходиться
      *    для КАЖДОГО слота, иначе ответ уедет в чужое ожидание.
-     * 2. Отпечаток вопроса: поколение шестибитное и когда-нибудь повторится, поэтому
+     * 2. Секция вопроса: поколение шестибитное и когда-нибудь повторится, поэтому
      *    настоящая защита — в том, что ответ несёт тот же вопрос, что мы задали. */
     {
         int bad_round = 0;
@@ -1784,37 +1995,31 @@ int main(void) {
          * дословно: слева — присваивание из handle_client_query, справа — сравнение из
          * handle_upstream_response. */
         int bad_gen = 0;
-        g_gen_next = 0;
         for (int round = 0; round < 256; round++) {
-            struct pending *p = &g_pending[round % MAX_PENDING];
-            p->gen = pending_next_gen();
+            struct pending *p = &g_pending[0];
+            p->gen = pending_next_gen(p);
             uint16_t tag = pending_tag(p);
             if (p->gen != (uint8_t)((tag >> PENDING_IDX_BITS) & PENDING_GEN_MASK))
                 bad_gen++;
         }
         check("поколение слота переживает весь круг счётчика (0..255)", 0, bad_gen);
-        g_gen_next = 0;
         memset(g_pending, 0, sizeof(g_pending));
 
         /* Два РАЗНЫХ вопроса в одном слоте с одним поколением — ровно тот случай, ради
-         * которого отпечаток и заведён: по номеру транзакции они неразличимы. */
+         * которого вопрос сохраняется: по номеру транзакции они неразличимы. */
         uint8_t q1[64] = { 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
                            3, 'w', 'w', 'w', 2, 'y', 'a', 0, 0, 1, 0, 1 };
         uint8_t q2[64] = { 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
                            3, 'w', 'w', 'w', 2, 'v', 'k', 0, 0, 1, 0, 1 };
         size_t qe = 12 + 8 + 4;
-        uint16_t f1 = question_fp(q1, qe), f2 = question_fp(q2, qe);
-        check("отпечаток вопроса: разные имена — разные отпечатки", 1, f1 != f2);
-        check("отпечаток вопроса: одинаковые байты — один отпечаток", 1,
-              f1 == question_fp(q1, qe));
-        check("отпечаток вопроса: ненулевой (ноль значит «вопроса нет»)", 1, f1 != 0);
-
-        /* Тип записи — часть вопроса: A и AAAA к одному имени это разные вопросы, и
-         * перепутать их ответы значит отдать клиенту адрес не того семейства. */
-        uint8_t q3[64];
-        memcpy(q3, q1, sizeof(q3));
-        q3[qe - 3] = 28;                        /* QTYPE A -> AAAA */
-        check("отпечаток вопроса: тип записи учитывается", 1, question_fp(q3, qe) != f1);
+        q2[2] |= 0x80;
+        check("ответ с другим именем", 0, dns_answer_matches(q1 + 12, qe - 12, q1[2], q2, qe));
+        q1[2] |= 0x80;
+        check("ответ с тем же вопросом", 1, dns_answer_matches(q1 + 12, qe - 12, q1[2], q1, qe));
+        check("ответ с неполным вопросом", 0, dns_answer_matches(q1 + 12, qe - 12, q1[2], q1, qe - 1));
+        memcpy(q2, q1, sizeof(q2));
+        q2[qe - 3] = 28;
+        check("ответ с другим типом", 0, dns_answer_matches(q1 + 12, qe - 12, q1[2], q2, qe));
     }
 
     /* ---- НАБОРЫ sing-box (.srs) У РЕЗОЛВЕРА ------------------------------------------------
@@ -1895,6 +2100,7 @@ int main(void) {
             check_str("… первый — с сужением набора",
                       "srs:0:tests/srs/dnsmixed.srs", g_dch_n ? g_dch[0].rules_path[0] : "");
             srs_concat_override = -1;
+            for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);
             g_dch_n = 0;
             unlink(sp);
         }
@@ -1950,6 +2156,7 @@ int main(void) {
             if (o) fclose(o);
             check("adguard: эталон прочитан", 1, n_all >= 40);
             check("adguard: вердикты совпадают с sing-box", n_all, n_ok);
+            for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);
             g_dch_n = 0;
             unlink(sp);
         }
@@ -1971,12 +2178,12 @@ int main(void) {
         for (int i = 0; i < 5000; i++) {
             char nm[64];
             snprintf(nm, sizeof(nm), "ri%d.example.com", i);
-            realip_note(nm, 0x0a000000u + (uint32_t)i, 300);
+            realip_note(nm, 0x0a000000u + (uint32_t)i, 300, -1);
         }
-        realip_note("ri7.example.com", 0x0a000000u + 7u, 600);
+        realip_note("ri7.example.com", 0x0a000000u + 7u, 600, -1);
         check("real-ip: 5000 элементов помнятся все (прежний предел 2048)", 5000, (int)realip_count());
         uint8_t a6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-        realip_note6("ri7.example.com", a6, 300);
+        realip_note6("ri7.example.com", a6, 300, -1);
         check("real-ip: адрес другого семейства — своя запись", 5001, (int)realip_count());
 
         /* Разбор ответа: 100 записей A и 100 AAAA — прежде собирались 32 и 16. */
@@ -2084,6 +2291,10 @@ int main(void) {
         check("общий индекс: набор освобождён — имя не находится", 0, (int)dch_match_mask("late.added.test"));
 
         /* Много каналов и много правил: счёт тот же, что у прохода (число каналов не ограничено). */
+        for (size_t i = 0; i < g_dch_n; i++) {
+            ruleset_free(&g_dch[i].rules);
+            dch_parts_free(g_dch[i].parts, g_dch[i].parts_n);
+        }
         dch_zero(300);
         g_dch_n = 300;
         int ok300 = 1;
@@ -2104,8 +2315,10 @@ int main(void) {
         chm_t allm = dch_match_mask("x.common.big.test");
         for (size_t i = 0; i < 300; i++) if (!chm_has(allm, i)) ok300 = 0;
         check("общий индекс: 300 каналов, имя в каждом — набор из 300", 1, ok300);
+        for (size_t i = 0; i < g_dch_n; i++) ruleset_free(&g_dch[i].rules);
     }
 
+    check_dns_map();
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;
 }

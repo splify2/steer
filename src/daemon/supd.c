@@ -107,6 +107,7 @@
 #include <sys/wait.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <net/if.h>
 #include <sys/un.h>
 #include <sys/prctl.h>
 #include <poll.h>
@@ -115,6 +116,7 @@
 #include "platform.h"
 #include "spec.h"
 #include "evline.h"
+#include "utf8text.h"
 #include "plugin.h"
 #include "tabfmt.h"
 #include "daemon.h"
@@ -124,6 +126,8 @@
 #include "helpers.h"
 #include "awg.h"
 #include "table_ack.h"
+#include "ownergate.h"
+#include "xsipc.h"
 
 #define LOG_SW "steer[warn] supervise: "
 /* Таблицы, не забранные резолвером: резолвер, у которого в очереди лежит больше восьми таблиц
@@ -172,8 +176,8 @@ struct supd {
     int ad_ph, ad_p1, ad_legacy;
     char ad_ans[16];
     size_t ad_an;
-    pid_t ad_pid;
-    struct loop_timer *ad_tm;
+    pid_t ad_pid, replace_pid;
+    struct loop_timer *ad_tm, *verdict_tm;
     /* Метка помощников «чей я» (шапка, «Помощники демона не переживают»): «STEER_SUPD=…» для
      * putenv в ребёнке, и pid демона — для проверки getppid() там же. */
     char tag[PATH_MAX + 64];
@@ -182,7 +186,7 @@ struct supd {
      * по проверке модуля раньше, чем это увидит сторож по рукопожатию. Держится, пока жив процесс
      * помощника: вышел он — его приговоры снимаются (child_cb), иначе член остался бы «мёртвым»
      * навсегда. */
-    struct mverdict { char out[32], grp[32]; signed char v; } *mv;
+    struct mverdict { char out[32], grp[32], job[33]; uint64_t generation; signed char v; unsigned ifindex; int64_t expires; } *mv;
     size_t mv_n, mv_cap;
 };
 
@@ -203,10 +207,13 @@ static struct helper *by_fd(struct supd *s, int fd) {
 static void why_set(struct helper_state *st, const char *code, const char *args, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
 static void why_set(struct helper_state *st, const char *code, const char *args, const char *fmt, ...) {
+    /* Look ahead by one complete UTF-8 scalar beyond the destination. */
+    char text[sizeof st->why + 4];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(st->why, sizeof(st->why), fmt, ap);
+    int n = vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    utf8_text_copy(st->why, sizeof st->why, n < 0 ? "" : text);
     snprintf(st->why_code, sizeof(st->why_code), "%s", code ? code : "");
     snprintf(st->why_args, sizeof(st->why_args), "%s", args ? args : "");
 }
@@ -355,19 +362,19 @@ static void plug_hello(struct supd *s, struct helper *h, const struct evline *e)
     }
     unsigned pa = 0, pi = 0, ka = 0, ki = 0;
     if (sscanf(api, "%u.%u", &pa, &pi) != 2 || sscanf(STEER_API_VERSION, "%u.%u", &ka, &ki) != 2 || pa != ka || pi > ki) {
-        char a[160], aj[96];
+        char a[41], aj[96];
         snprintf(why, sizeof(why), "говорит steer-api %.16s, ядро — %s", api, STEER_API_VERSION);
         steerd_json_str(a, sizeof(a), api);
-        snprintf(aj, sizeof(aj), "{\"1\":%.40s,\"2\":\"%s\"}", a, STEER_API_VERSION);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":\"%s\"}", a, STEER_API_VERSION);
         mod_reject(s, h, why, "supd.hello_api_mismatch", aj);
         return;
     }
     if (mod && strcmp(mod, h->plugin) != 0) {
-        char a[160], b[160], aj[400];
+        char a[71], b[71], aj[160];
         snprintf(why, sizeof(why), "представился плагином %.32s, а запущен как %.32s", mod, h->plugin);
         steerd_json_str(a, sizeof(a), mod);
         steerd_json_str(b, sizeof(b), h->plugin);
-        snprintf(aj, sizeof(aj), "{\"1\":%.70s,\"2\":%.70s}", a, b);
+        snprintf(aj, sizeof(aj), "{\"1\":%s,\"2\":%s}", a, b);
         mod_reject(s, h, why, "supd.hello_wrong_mod", aj);
         return;
     }
@@ -380,21 +387,44 @@ static void plug_hello(struct supd *s, struct helper *h, const struct evline *e)
  * помощника (out_owned_by): чужим выходом помощник распоряжаться не вправе. */
 static void ev_awg(struct supd *s, struct helper *h, const struct evline *e) {
     const char *name = evline_str(e, "out");
-    if (!name || !s->d->have) return;
+    if (!h->hello || h->gone || h->restart || h->rejected || !name || !s->d->have) return;
     const struct output *o = out_by_name(s->d->sp, name);
     if (!o || !out_owned_by(o, NULL, h->name)) {
         fprintf(stderr, LOG_SW "%s %s просит перенастроить %s — это не член его группы\n", h->cmd, h->name, name);
         return;
     }
+    for (size_t i=0;i<s->mv_n;i++) if(s->mv[i].job[0] && !strcmp(s->mv[i].out,name)) return;
     long fresh = 0;
     if (evline_int(e, "fresh", &fresh) && fresh == 1) awg_refresh(s->d->sp, o);
     else awg_revive(s->d->sp, o, o->device, NULL, 0);
     if (s->d->watch) watchd_helper_changed(s->d->watch);
 }
 
+/* Отозвать допуск и разбудить сторожа, даже если его обычный интервал больше TTL. */
+static void verdict_timer(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)l;
+    struct supd *s = arg;
+    int changed = 0;
+    int64_t now = loop_now_ms(), next = 0;
+    for (size_t i = 0; i < s->mv_n; ++i) {
+        struct mverdict *m = &s->mv[i];
+        if (m->v != 1 || !m->expires) continue;
+        if (m->expires <= now) {
+            m->v = 0;
+            changed = 1;
+        } else if (!next || next > m->expires)
+            next = m->expires;
+    }
+    if (t && next)
+        loop_timer_set(t, next - now);
+    else if (t)
+        loop_timer_stop(t);
+    if (changed && s->d->watch) watchd_helper_changed(s->d->watch);
+}
+
 /* Записать приговор v члену name группы grp; who — кто его вынес (для журнала). Общее у события member
  * помощника и у .so-плагина (host->member_verdict, plugso.c). */
-static void mverdict_set(struct supd *s, const char *grp, const char *who, const char *name, int v) {
+static void mverdict_set(struct supd *s, const char *grp, const char *who, const char *name, int v, unsigned ifindex) {
     struct mverdict *m = NULL;
     for (size_t i = 0; i < s->mv_n; i++)
         if (!strcmp(s->mv[i].out, name)) m = &s->mv[i];
@@ -410,10 +440,16 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
         m = &s->mv[s->mv_n++];
         snprintf(m->out, sizeof(m->out), "%s", name);
         snprintf(m->grp, sizeof(m->grp), "%s", grp);
-        m->v = -1;
+        m->v = -1; m->job[0]=0; m->generation=0;
     }
-    if (m->v == (signed char)v) return;
+    if(m->job[0])return; /* ignore delayed health from before switch */
+    const struct output *o = out_by_name(s->d->sp, name);
+    m->ifindex = ifindex;
+    m->expires = o && o->verdict_ttl && v == 1 ? loop_now_ms() + 1000LL * o->verdict_ttl : 0;
+    int changed = m->v != (signed char)v;
     m->v = (signed char)v;
+    if (m->expires && s->verdict_tm) verdict_timer(s->l, s->verdict_tm, s);
+    if (!changed) return;
     if (v == 0) fprintf(stderr, "steer[info] supervise: %s: член %s не отвечает — увожу группу с него\n",
                         who, name);
     if (s->d->watch) watchd_helper_changed(s->d->watch);
@@ -426,12 +462,16 @@ static void mverdict_set(struct supd *s, const char *grp, const char *who, const
 static void ev_member(struct supd *s, struct helper *h, const struct evline *e) {
     const char *name = evline_str(e, "out");
     long v;
-    if (!name || !evline_int(e, "ok", &v) || v < -1 || v > 1 || !s->d->have) return;
+    if (!h->hello || h->gone || h->restart || h->rejected || !name || !evline_int(e, "ok", &v) || v < -1 || v > 1 || !s->d->have) return;
     const struct output *o = out_by_name(s->d->sp, name);
     if (!o || !out_owned_by(o, NULL, h->name)) return;
     char who[96];
     snprintf(who, sizeof who, "%s %s", h->cmd, h->name);
-    mverdict_set(s, h->name, who, name, (int)v);
+    long idx = 0;
+    if (o->verdict_ttl && v == 1 &&
+        (!evline_int(e, "ifindex", &idx) || idx <= 0 || (unsigned long)idx != if_nametoindex(o->device)))
+        v = 0;
+    mverdict_set(s, h->name, who, name, (int)v, (unsigned)idx);
 }
 
 static void mv_drop_group(struct supd *s, const char *grp) {
@@ -443,12 +483,104 @@ static void mv_drop_group(struct supd *s, const char *grp) {
 
 int supd_member_verdict(const struct steerd *d, const char *out) {
     const struct supd *s = d ? d->sup : NULL;
+    const struct output *o = d && d->have && out ? out_by_name(d->sp, out) : NULL;
+    unsigned ttl = o ? o->verdict_ttl : 0;
     for (size_t i = 0; s && out && i < s->mv_n; i++)
-        if (!strcmp(s->mv[i].out, out)) return s->mv[i].v;
-    return -1;
+        if (!strcmp(s->mv[i].out, out)) {
+            if (!ttl) return s->mv[i].v;
+            return s->mv[i].v == 1 && loop_now_ms() < s->mv[i].expires && s->mv[i].ifindex &&
+                   s->mv[i].ifindex == if_nametoindex(o->device) && o->owner_plugin &&
+                   supd_owner(d, o->owner_plugin, s->mv[i].grp);
+        }
+    return ttl ? 0 : -1;
+}
+
+static int active_digit(char c) { return c >= '0' && c <= '9'; }
+
+/* Вызывается ПОСЛЕ evline_parse: структура плоского объекта и границы строк уже проверены.
+ * Для active не теряем различия, которые общий разбор разрешает/стирает: +1/01, повтор ev,
+ * висящая запятая, хвост после объекта, NUL или не-побайтовый \uXXXX, подменяющий имя/значение. */
+static int active_wire_ok(const char *p, size_t len, int fields) {
+    if (len >= EVLINE_LINE_MAX) return 0;  /* len не включает LF */
+    const char *end = p + len;
+    int members = 0;
+    for (; *p; ++p) {
+        if (*p == '"') {
+            for (++p; *p != '"'; ++p) {
+                if ((unsigned char)*p < 0x20) return 0;
+                if (*p == '\\') {
+                    if (*++p == 'u') {
+                        if (strncmp(p + 1, "00", 2) || !strncmp(p + 3, "00", 2)) return 0;
+                        p += 4;
+                    }
+                } else if ((unsigned char)*p >= 0x80) {
+                    size_t n = utf8_multibyte((const unsigned char *)p);
+                    if (!n) return 0;
+                    p += n - 1;
+                }
+            }
+        } else if (*p == ':') {
+            ++members;
+            const char *v = p + 1 + strspn(p + 1, " \t");
+            if (*v == '"') continue;
+            if (*v == '-') ++v;
+            if (!active_digit(*v) || (*v == '0' && active_digit(v[1]))) return 0;
+        } else if (*p == ',' && p[1 + strspn(p + 1, " \t")] == '}') {
+            return 0;
+        } else if (*p == '}') {
+            return members == fields + 1 && p + 1 + strspn(p + 1, " \t") == end;
+        }
+    }
+    return 0;
+}
+
+/* helper вставляет CSV в JSON-массив без кавычек. Только полные неотрицательные индексы int,
+ * без пустых токенов, ведущих нулей и знаков. Пустая строка — известный пустой массив. */
+static int active_csv_ok(const char *p) {
+    if (!*p) return 1;
+    for (;;) {
+        if (!active_digit(*p) || (*p == '0' && active_digit(p[1]))) return 0;
+        char *end;
+        errno = 0;
+        long id = strtol(p, &end, 10);
+        if (errno == ERANGE || id > INT_MAX) return 0;
+        if (!*end) return 1;
+        if (*end != ',') return 0;
+        p = end + 1;
+    }
+}
+
+static void ev_active(struct helper_state *st, const struct evline *e) {
+    const struct evline_field *nodes = NULL, *incomplete = NULL, *count = NULL;
+    for (int i = 0; i < e->n; ++i) {
+        const struct evline_field *f = &e->f[i], **field;
+        if (!strcmp(f->key, "nodes")) field = &nodes;
+        else if (!strcmp(f->key, "incomplete")) field = &incomplete;
+        else if (!strcmp(f->key, "count")) field = &count;
+        else continue;                /* будущие независимые поля */
+        if (*field) return;           /* дубликат, в том числе другого типа */
+        *field = f;
+    }
+    if (nodes) {
+        if (incomplete || count || nodes->type != EVLINE_STR ||
+            strlen(nodes->v.s) >= sizeof st->active || !active_csv_ok(nodes->v.s)) return;
+        strcpy(st->active, nodes->v.s);
+        st->active_known = 1;
+        st->active_incomplete_count = 0;
+    } else {
+        /* 1..65536 — диапазон active в схемах packaged VLESS/proxy; 0 передаётся nodes:"". */
+        if (!incomplete || incomplete->type != EVLINE_INT || incomplete->v.i != 1 ||
+            !count || count->type != EVLINE_INT || count->v.i < 1 || count->v.i > 65536) return;
+        st->active[0] = '\0';
+        st->active_known = 0;
+        st->active_incomplete_count = (int)count->v.i;
+    }
 }
 
 static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *ep) {
+    /* В трубе остались сообщения старого процесса. Даже если выход уже вернули под
+     * тем же именем, его маршрут и готовность прежний процесс менять не должен. */
+    if (h->gone || h->restart || h->reselect_until_ms < 0) return;
     const struct evline e = *ep;
     struct helper_state *st = &h->st;
     long v, t;
@@ -466,7 +598,11 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
      * Узлы, устройства, приговоры выходам и health у неё не бывают: чужое по смыслу пропускается. */
     if (h->service && strcmp(e.ev, "up") && strcmp(e.ev, "down") && strcmp(e.ev, "state") && strcmp(e.ev, "ready"))
         return;
-    if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
+    if (!strcmp(e.ev, XSIPC_READY)) {
+        if (h->hello && !strcmp(h->plugin, "xsteer") && evline_int(&e, "v", &v) && v == 1)
+            h->xs_path_ready = 1;
+    } else if (!strcmp(e.ev, "up") || (h->service && !strcmp(e.ev, "ready"))) {
+        if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         st->up = 1;
         st->known = 1;
         st->said_down = 0;
@@ -483,7 +619,17 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
         if (dev && !h->service) route_up(s, h, dev);
         emit_state(s, h, "helper-up", NULL);
         wake_watch(s, h);
+    } else if (!strcmp(e.ev, EVLINE_POOL_DEVICE)) {
+        /* До первой пробы: путь к TUN нужен уже сейчас, но не будить сторожа с UP
+         * и не переводить st в known/up/watch. Обычный up позже привяжет идемпотентно. */
+        const char *dev = evline_str(&e, "dev");
+        if (dev && *dev && !h->gone && !h->restart && !st->known && h->hello &&
+            (!strcmp(h->plugin, "vless") || !strcmp(h->plugin, "proxy"))) {
+            h->picks = 1;    /* первый подтверждённый down — PROBE_FAILED, не PROBE_LOST */
+            route_up(s, h, dev);
+        }
     } else if (!strcmp(e.ev, "down")) {
+        if (h->reselect_until_ms > 0) h->reselect_until_ms = 0;
         const char *why = evline_str(&e, "why");
         st->up = 0;
         st->known = 1;
@@ -524,51 +670,176 @@ static void ev_dispatch(struct supd *s, struct helper *h, const struct evline *e
     } else if (!strcmp(e.ev, "member")) {
         ev_member(s, h, &e);
     } else if (!strcmp(e.ev, "active")) {
-        /* Активные узлы пула: только цифры и запятые — строка ложится в JSON массивом как есть
-         * (helper ниже), поэтому чужое в ней отвергается целиком. */
-        const char *nodes = evline_str(&e, "nodes");
-        if (!nodes || strspn(nodes, "0123456789,") != strlen(nodes) ||
-            strlen(nodes) >= sizeof(st->active)) return;
-        snprintf(st->active, sizeof(st->active), "%s", nodes);
-        st->active_known = 1;
+        ev_active(st, &e);
     }
 }
 
-static void ev_line(struct supd *s, struct helper *h, const char *line) {
+static void ev_line(struct supd *s, struct helper *h, const char *line, size_t len) {
+    /* Only the exact complete private frame, on this child's own pipe, after an
+     * accepted hello, watched up and its own down. Unlike restart this hint never
+     * signals a child, starts a timer, or changes health/routing. child_cb drains
+     * this same pipe before helpers_exited, even if SIGCHLD was delivered first. */
+    static const char hint[] = "{\"ev\":\"" EVLINE_HY2_RESELECT "\"}";
+    if (len == sizeof(hint) - 1 && !memcmp(line, hint, len) && h->hello) {
+        if (!s->stopping && !s->seam && !h->table && !h->service &&
+            !h->rejected && !h->gone && !h->restart && !strcmp(h->plugin, "hysteria2") &&
+            h->cmd && !strcmp(h->cmd, "hysteria2") && h->pid > 0 && h->st.running &&
+            h->st.watch && !h->st.up && h->st.said_down && !h->reselect_until_ms)
+            h->reselect_until_ms = helpers_now_ms() + HELPERS_DELAY_MS;
+        return;
+    }
     struct evline e;
     if (evline_parse(line, &e) != 0) return;
-    ev_dispatch(s, h, &e);
+    if (strcmp(e.ev, "active") || active_wire_ok(line, len, e.n)) ev_dispatch(s, h, &e);
     evline_free(&e);
 }
 
+#ifdef STEER_WATCH_FIXTURE
+void supd_fixture_event(struct steerd *d, struct helper *h, const char *line) {
+    struct supd s = { .d = d };
+    ev_line(&s, h, line, strlen(line));
+}
+#endif
+
+/* Binary phase messages are accepted only from a duplex owner. A dedicated
+ * reply FD prevents a late netlink ACK from reaching another job or generation. */
+static unsigned gate_op(struct supd *s, struct helper *h, const struct og_request *q, int lease, struct og_ack *info) {
+    struct steerd *d = s->d;
+    if (strcmp(h->plugin, "warpbox") || !og_valid(q) || !d->owner_gate || s->stopping || !d->have ||
+        !og_held(lease, h->pid) || supd_owner(d, h->plugin, h->name) != h)
+        return OG_DENIED;
+    const struct output *grp = out_by_name(d->sp, h->name), *o = out_by_name(d->sp, q->member);
+    if (!grp || !grp->owner_kind || strcmp(grp->owner_kind, "warp") || !o || o == grp ||
+        !out_owned_by(o, h->plugin, h->name) || !helper_matches(d->sp, grp, h))
+        return OG_STALE;
+    struct mverdict *m = NULL;
+    for (size_t i = 0; i < s->mv_n; i++)
+        if (!strcmp(s->mv[i].out, q->member))
+            m = &s->mv[i];
+    if (q->op != OG_INFO && q->op != OG_CHECK && q->op != OG_HOLD &&
+        (!m || strcmp(m->job, q->job) || m->generation != q->generation))
+        return OG_DENIED;
+    if (q->op == OG_HOLD && m && *m->job)
+        return OG_BUSY;
+    /* Unfreeze never admits the member. It is safe across a pure reorder: the
+     * helper identity, private channel and outstanding job still must match. */
+    if (q->op == OG_RELEASE) {
+        m->job[0] = 0;
+        return OG_OK;
+    }
+    int rc = d->owner_gate(d->owner_gate_arg, grp, q->op == OG_INFO ? NULL : q->rev, lease,
+                           q->op == OG_INFO ? info->rev : NULL, &info->in_use);
+    if (rc != OG_OK)
+        return rc;
+    if (q->op == OG_HOLD) {
+        mverdict_set(s, h->name, "owner", q->member, 0, 0);
+        for (size_t i = 0; i < s->mv_n; i++)
+            if (!strcmp(s->mv[i].out, q->member)) {
+                strcpy(s->mv[i].job, q->job);
+                s->mv[i].generation = q->generation;
+                return OG_OK;
+            }
+        return OG_IO;
+    }
+    if (q->op == OG_REFRESH || q->op == OG_REFRESH_NEXT) {
+        if (strcmp(out_kind_name(o), "awg"))
+            return OG_DENIED;
+        return (q->op == OG_REFRESH ? awg_refresh(d->sp, o) : awg_refresh_staged(d->sp, o)) ? OG_IO : OG_OK;
+    }
+    return OG_OK;
+}
+static ssize_t owner_packet(struct supd *s, struct helper *h, char *buf,
+                            size_t cap, int *handled) {
+  struct iovec iov = {buf, cap};
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(2 * sizeof(int))];
+  } c;
+  struct msghdr m = {.msg_iov = &iov,
+                     .msg_iovlen = 1,
+                     .msg_control = c.buf,
+                     .msg_controllen = sizeof c.buf};
+  ssize_t n = recvmsg(h->evfd, &m, MSG_CMSG_CLOEXEC);
+  if (n <= 0)
+    return n;
+  int rights[2], nr = 0;
+  for (struct cmsghdr *p = CMSG_FIRSTHDR(&m); p; p = CMSG_NXTHDR(&m, p)) {
+    if (p->cmsg_level != SOL_SOCKET || p->cmsg_type != SCM_RIGHTS)
+      continue;
+    size_t k = (p->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < k; i++) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(p) + i * sizeof fd, sizeof fd);
+      if (nr < 2)
+        rights[nr++] = fd;
+      else
+        close(fd);
+    }
+  }
+  if (nr || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    *handled = 1;
+    if (nr == 2 && n == sizeof(struct og_request) &&
+        !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      struct og_request q;
+      memcpy(&q, buf, sizeof q);
+      int type = 0;
+      socklen_t len = sizeof type;
+      if (!getsockopt(rights[0], SOL_SOCKET, SO_TYPE, &type, &len) &&
+          type == SOCK_SEQPACKET) {
+          struct og_ack a = {.magic = OG_MAGIC, .generation = q.generation};
+          a.result = gate_op(s, h, &q, rights[1], &a);
+          memcpy(a.job, q.job, sizeof a.job);
+          send(rights[0], &a, sizeof a, MSG_DONTWAIT | MSG_NOSIGNAL);
+      }
+    }
+    while (nr)
+      close(rights[--nr]);
+  }
+  return n;
+}
 /* Дочитать трубу помощника. 1 — открыта, 0 — конец (закрыта здесь же). */
 static int ev_drain(struct supd *s, struct helper *h) {
-    for (;;) {
-        size_t room = sizeof(h->evbuf) - 1 - h->evlen;
-        ssize_t m = read(h->evfd, h->evbuf + h->evlen, room);
-        if (m < 0 && errno == EINTR) continue;
-        if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
-        if (m <= 0) {
-            loop_fd_del(s->l, h->evfd);
-            close(h->evfd);
-            h->evfd = -1;
-            h->evlen = 0;
-            return 0;
-        }
-        h->evlen += (size_t)m;
-        h->evbuf[h->evlen] = '\0';
-        char *p = h->evbuf, *nl;
-        while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
-            *nl = '\0';
-            ev_line(s, h, p);
-            p = nl + 1;
-        }
-        size_t rest = h->evlen - (size_t)(p - h->evbuf);
-        /* Строка длиннее буфера — не наша (evline пишет короткие): выбросить. */
-        if (rest == sizeof(h->evbuf) - 1) rest = 0;
-        memmove(h->evbuf, p, rest);
-        h->evlen = rest;
+  for (;;) {
+    size_t room = sizeof(h->evbuf) - 1 - h->evlen;
+    int handled = 0;
+    ssize_t m = h->owner_run[0]
+                    ? owner_packet(s, h, h->evbuf + h->evlen, room, &handled)
+                    : read(h->evfd, h->evbuf + h->evlen, room);
+    if (handled)
+      continue;
+    if (m < 0 && errno == EINTR)
+      continue;
+    if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+      return 1;
+    if (m <= 0) {
+      loop_fd_del(s->l, h->evfd);
+      close(h->evfd);
+      h->evfd = -1;
+      h->evlen = 0;
+      return 0;
     }
+    h->evlen += (size_t)m;
+    h->evbuf[h->evlen] = '\0';
+    char *p = h->evbuf, *nl;
+    while ((nl = memchr(p, '\n', h->evlen - (size_t)(p - h->evbuf)))) {
+      size_t len = (size_t)(nl - p);
+      *nl = '\0';
+      /* PIPE_BUF включает LF. Не разбирать префикс перед сырым NUL или
+       * хвост слишком длинной строки как самостоятельное событие. */
+      if (!h->ev_discard && len < EVLINE_LINE_MAX && !memchr(p, '\0', len))
+        ev_line(s, h, p, len);
+      h->ev_discard = 0;
+      p = nl + 1;
+    }
+    size_t rest = h->evlen - (size_t)(p - h->evbuf);
+    if (rest >= EVLINE_LINE_MAX)
+      h->ev_discard = 1;
+    if (h->ev_discard)
+      rest = 0;
+    else
+      memmove(h->evbuf, p, rest);
+    h->evlen = rest;
+  }
 }
 
 static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {
@@ -580,6 +851,12 @@ static void ev_cb(struct loop *l, int fd, uint32_t events, void *arg) {
 }
 
 /* ---- резолвер: таблица в трубу ------------------------------------------------------------ */
+
+/* Конец демона не должен ждать, пока помощник разберёт предыдущую порцию. */
+static int supd_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
 
 static void tab_close(struct supd *s) {
     if (s->dn_fd >= 0) {
@@ -999,14 +1276,14 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg);
 
 /* Подключиться к живому резолверу этого каталога состояния: дескриптор соединения, *pid — его
  * pid (SO_PEERCRED); -1 — живого нет (сокета нет, никто не слушает) или собеседник не root. */
-static int dnsd_connect(pid_t *pid) {
+static int dnsd_connect_mode(pid_t *pid, int flags) {
     struct sockaddr_un a;
     memset(&a, 0, sizeof(a));
     a.sun_family = AF_UNIX;
     if ((size_t)snprintf(a.sun_path, sizeof(a.sun_path), "%s/" DNSD_CTL_SOCK, steer_state_dir()) >=
             sizeof(a.sun_path))
         return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | flags, 0);
     if (fd < 0) return -1;
     struct ucred uc;
     socklen_t l = sizeof(uc);
@@ -1018,6 +1295,17 @@ static int dnsd_connect(pid_t *pid) {
     }
     *pid = uc.pid;
     return fd;
+}
+
+static int dnsd_connect(pid_t *pid) { return dnsd_connect_mode(pid, 0); }
+
+/* Сокет появляется после bind порта DNS. Не ждать места в очереди из цикла diag. */
+static int dnsd_listening(void) {
+    pid_t pid;
+    int fd = dnsd_connect_mode(&pid, SOCK_NONBLOCK);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
 }
 
 /* Ждать закрытия соединения резолвером (его выхода) до ms. 1 — закрыл. */
@@ -1078,6 +1366,25 @@ static int dnsd_down(pid_t *pid) {
     }
     dnsd_kill(fd, *pid);
     return 1;
+}
+
+/* Вызывается НОВЫМ dnsd после exec и загрузки первой таблицы. Старый отвечает до
+ * этого момента. Просьба down гасит только сироту; busy, таймаут и смена PID —
+ * не разрешение убить процесс или занять его порт. Повтором заведует супервизор. */
+int dnsd_retire_orphan(pid_t expected) {
+    pid_t pid;
+    int fd = dnsd_connect(&pid);
+    /* Срок сироты мог истечь, пока новый процесс читал списки. Только если
+     * прежнего процесса точно уже нет, можно не ждать очередного запуска. */
+    if (fd < 0) return kill(expected, 0) < 0 && errno == ESRCH ? 0 : -1;
+    char reply[3];
+    struct timeval tv = { .tv_sec = 2 };
+    int ok = pid == expected && setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+             send(fd, "down\n", 5, MSG_NOSIGNAL) == 5 &&
+             recv(fd, reply, sizeof(reply), MSG_WAITALL) == sizeof(reply) &&
+             !memcmp(reply, "ok\n", 3) && dnsd_gone(fd, 3000);
+    close(fd);
+    return ok ? 0 : -1;
 }
 
 /* Резолвер не нужен (спеки нет, движок выключен), а прежний демон оставил живой — погасить, а не
@@ -1169,7 +1476,10 @@ static void ad_spawn_own(struct supd *s) {
         struct helper *h = &s->set.h[i];
         if (!h->table || h->pid != old) continue;
         h->pid = 0;
-        if (dnsd_spawn(s, h) == 0) loop_child(s->l, h->pid, child_cb, s);
+        /* Пока ждали прежнего резолвера, движок могли выключить. Слот
+         * удалённого процесса освобождаем так же, как при обычном выходе. */
+        if (h->gone) helpers_compact(&s->set);
+        else if (!s->enabled || s->enabled()) (void)dnsd_spawn(s, h);
         break;
     }
     supd_kick(s);
@@ -1209,7 +1519,8 @@ static void ad_conn_cb(struct supd *s) {
             if(s->ad_p1>=0) { close(s->ad_p1);s->ad_p1=-1; }
             for(size_t i=0;i<s->set.n;i++) {
                 struct helper *h=&s->set.h[i];
-                if(h->table&&h->pid==old && adopt_dnsd_mode(s,h,1))return;
+                if (h->table && h->pid == old && !h->gone && (!s->enabled || s->enabled()) &&
+                    adopt_dnsd_mode(s, h, 1)) return;
             }
             ad_spawn_own(s);return;
         }
@@ -1224,18 +1535,27 @@ static void ad_conn_cb(struct supd *s) {
     s->ad_ans[s->ad_an] = '\0';
     if (!memchr(s->ad_ans, '\n', s->ad_an) && s->ad_an < sizeof(s->ad_ans) - 1) return;
     if (!strcmp(s->ad_ans, "ok\n")) {
-        fcntl(s->ad_p1, F_SETFL, fcntl(s->ad_p1, F_GETFL) | O_NONBLOCK);
         tab_close(s);
-        if(s->ad_legacy) s->dn_fd=s->ad_p1;
-        else if(tab_socket_attach(s,s->ad_p1)!=0) {
-            close(s->ad_p1);s->ad_p1=-1;ad_spawn_own(s);return;
-        }
+        int fd = s->ad_p1;
         s->ad_p1 = -1;
         s->ad_ph = 0;
         loop_timer_stop(s->ad_tm);
+        if (supd_nonblock(fd) < 0 || (!s->ad_legacy && tab_socket_attach(s, fd) != 0)) {
+            /* Ответ «ok» уже пришёл. Резолвер жив, поэтому повторяем забор
+             * по паузе, как при ошибке передачи таблицы. */
+            close(fd);
+            child_cb(s->l, s->ad_pid, -1, s);
+            return;
+        }
+        if (s->ad_legacy) s->dn_fd = fd;
         fprintf(stderr, "steer[info] supervise: dnsd подхвачен (pid %d) — резолвер пережил прежний "
                         "демон\n", (int)s->ad_pid);
-        tab_send(s, 1, NULL);
+        if (!tab_send(s, 1, NULL)) {
+            /* При заборе резолвер не ждёт в read: он обслуживает старую таблицу.
+             * Отдать его обратно и повторить забор, а не оставить на старых правилах. */
+            fprintf(stderr, LOG_SW "не удалось передать таблицу подхваченному dnsd — повторю забор\n");
+            child_cb(s->l, s->ad_pid, -1, s);
+        }
         return;
     }
     if (!strcmp(s->ad_ans, "busy\n")) {
@@ -1260,7 +1580,7 @@ static void dn_conn_cb(struct loop *l, int fd, uint32_t events, void *arg) {
     dn_conn_close(s);
     for (size_t i = 0; i < s->set.n; i++)
         if (s->set.h[i].table && s->set.h[i].pid) {
-            child_cb(s->l, s->set.h[i].pid, 0, s);
+            child_cb(s->l, s->set.h[i].pid, -1, s);
             break;
         }
 }
@@ -1275,23 +1595,17 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
     if (s->ad_ph) return 1;               /* забор уже идёт */
     int c = dnsd_connect(&pid);
     if (c < 0) return 0;
-    /* Резолвер другой сборки не забирается. После обновления пакета перезапуск службы оставляет
-     * резолвер прежнего демона жить (supd_stop_keep_dnsd) — но это процесс прежнего бинарника: формат
-     * таблицы и просьб у него свой, и новый код резолвера без этого не заработал бы до следующей
-     * остановки. Такой гасится, и сразу поднимается свой: перерыв DNS — запуск резолвера, а не весь
-     * перезапуск демона. Сверка — файл программы (устройство и inode): заменённый пакетом файл у
-     * живого процесса остаётся прежним inode. Не узнать (нет /proc) — забирать, как раньше. */
-    {
-        char pe[64];
-        struct stat me, it;
-        snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)pid);
-        if (stat("/proc/self/exe", &me) == 0 &&
-            (stat(pe, &it) != 0 || it.st_dev != me.st_dev || it.st_ino != me.st_ino)) {
-            fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) — другой сборки: гашу и поднимаю свой\n",
-                    (int)pid);
-            dnsd_kill(c, pid);
-            return 0;
-        }
+    /* Не отдаём новую таблицу другому бинарнику. Старый освободит порт по
+     * просьбе подготовленного преемника, а не до fork и чтения списков. */
+    char pe[64];
+    struct stat me, it;
+    snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)pid);
+    if (stat("/proc/self/exe", &me) == 0 &&
+        (stat(pe, &it) != 0 || it.st_dev != me.st_dev || it.st_ino != me.st_ino)) {
+        fprintf(stderr, LOG_SW "резолвер прежнего демона (pid %d) — другой сборки: готовлю замену\n", (int)pid);
+        s->replace_pid = pid;
+        close(c);
+        return 0;
     }
     int p[2];
     if ((legacy ? pipe2(p,O_CLOEXEC) : socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,p)) != 0) {
@@ -1347,9 +1661,12 @@ static int adopt_dnsd_mode(struct supd *s, struct helper *h, int legacy) {
 
 /* 0 — запущен свой ребёнок, 1 — забран живой (loop_child ему не нужен), -1 — не вышло. */
 static int dnsd_spawn(struct supd *s, struct helper *h) {
+    pid_t replace = s->replace_pid;
+    s->replace_pid = 0;
     int p[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, p) != 0) return -1;
-    const char **av = malloc((8 + s->dnsd_flag_n) * sizeof(*av));
+    if (supd_nonblock(p[1]) < 0) { close(p[0]); close(p[1]); return -1; }
+    const char **av = malloc((10 + s->dnsd_flag_n) * sizeof(*av));
     if (!av) { close(p[0]); close(p[1]); return -1; }
     size_t n = 0;
     av[n++] = s->self;
@@ -1360,6 +1677,12 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
         av[n++] = "--state-dir";
         av[n++] = steer_state_dir();
     }
+    char oldpid[32];
+    if (replace) {
+        snprintf(oldpid, sizeof(oldpid), "%d", (int)replace);
+        av[n++] = "--retire-orphan";
+        av[n++] = oldpid;
+    }
     for (size_t i = 0; s->dnsd_flags[i]; i++) av[n++] = s->dnsd_flags[i];
     av[n] = NULL;
     char a0[PATH_MAX + 8];
@@ -1369,16 +1692,29 @@ static int dnsd_spawn(struct supd *s, struct helper *h) {
     if (pid == 0) {
         loop_child_reset();
         child_fd3(p[0]);
-        execv(s->self, (char *const *)av);
+        /* apk может заменить путь раньше, чем перезапустит этот демон. */
+        execv("/proc/self/exe", (char *const *)av);
         _exit(127);
     }
     free(av);
     close(p[0]);
-    fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
     tab_close(s);
+    if (loop_child(s->l, pid, child_cb, s) != 0) {
+        /* Без регистрации SIGCHLD не снимет pid из слота и не назначит повтор. */
+        close(p[1]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        fprintf(stderr, LOG_SW "не удалось поставить dnsd под надзор — повторю запуск\n");
+        return -1;
+    }
     helper_started(h, pid);
     if(tab_socket_attach(s,p[1])!=0) { close(p[1]);kill(pid,SIGTERM);return 0; }
-    tab_send(s, 1, NULL);
+    if (!tab_send(s, 1, NULL)) {
+        /* Без первой таблицы ребёнок блокируется в read, не открыв DNS-порт.
+         * EOF даёт ему выйти и запускает штатный повтор через SIGCHLD. */
+        fprintf(stderr, LOG_SW "не удалось передать первую таблицу dnsd — повторю запуск\n");
+        tab_close(s);
+    }
     return 0;
 }
 
@@ -1393,9 +1729,7 @@ static int start_one(struct helper *h, void *arg) {
     struct supd *s = arg;
     if (s->enabled && !s->enabled()) return -1;
     if (h->table) {
-        int rc = start_dnsd(s, h);
-        if (rc < 0) return -1;
-        if (rc == 1) return 0;          /* забран живой: о его выходе скажет dn_conn */
+        return start_dnsd(s, h) < 0 ? -1 : 0;
     } else {
         /* Программы плагина нет (каталог плагина повреждён или снят вручную): так же — одна строка в
          * журнал, причина в status, повтор по паузе; переставят плагин — следующая попытка запустит. */
@@ -1414,10 +1748,18 @@ static int start_one(struct helper *h, void *arg) {
             return -1;
         }
         if (h->plugin[0]) h->nomod_logged = 0;
-        h->hello = h->rejected = 0;
+        h->hello = h->rejected = h->xs_path_ready = 0;
         h->mver[0] = '\0';
         int p[2];
-        if (pipe2(p, O_CLOEXEC) != 0) return -1;
+        const struct plugin *pl = h->plugin[0] ? plugin_find(h->plugin) : NULL;
+        int duplex = !h->service && !strcmp(h->plugin, "xsteer");
+        for (size_t i = 0; pl && i < pl->cmd_n; i++)
+            duplex |= pl->cmd[i].ctl_context;
+        static unsigned long long seq;
+        h->owner_run[0] = 0;
+        if (duplex)
+            snprintf(h->owner_run, sizeof h->owner_run, "%ld:%llu:%llu", (long)getpid(), proc_start(getpid()), ++seq);
+        if (duplex ? socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, p) : pipe2(p, O_CLOEXEC)) return -1;
         char prog[PATH_MAX + 32];
         const char **av = helper_argv(h, s->exe, s->self, s->seam, s->d->spec_path, prog, sizeof(prog));
         if (!av) { close(p[0]); close(p[1]); return -1; }
@@ -1433,16 +1775,30 @@ static int start_one(struct helper *h, void *arg) {
             putenv("STEER_EVENT_FD=3");
             /* Программа плагина — своё окружение (steer-api.md, 1.2): версии, id, каталоги; env манифеста после. */
             if (h->plugin[0] && plugin_find(h->plugin)) plugin_env_set(plugin_find(h->plugin), NULL);
+            if (h->plugin[0]) setenv("STEER_HELPER_SPEC", plat_spec_resolve(s->d->spec_path), 1);
             helper_putenv(h);
+            if (duplex) setenv("STEER_OWNER_RUN",h->owner_run,1);
             execv(path, (char *const *)av);
             _exit(127);
         }
         free(av);
         close(p[1]);
-        fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+        /* Не публиковать pid, за которым цикл не сможет следить. Иначе после выхода
+         * процесса слот останется занят, а блокирующее чтение остановит весь демон. */
+        if (supd_nonblock(p[0]) < 0 ||
+            loop_fd_add(s->l, p[0], EPOLLIN, ev_cb, s) != 0 ||
+            loop_child(s->l, pid, child_cb, s) != 0) {
+            loop_fd_del(s->l, p[0]);
+            close(p[0]);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            fprintf(stderr, LOG_SW "%s %s: не удалось поставить процесс под надзор — повторю запуск\n",
+                    h->cmd, h->name);
+            return -1;
+        }
         h->evfd = p[0];
         h->evlen = 0;
-        if (loop_fd_add(s->l, h->evfd, EPOLLIN, ev_cb, s) != 0) { close(h->evfd); h->evfd = -1; }
+        h->ev_discard = 0;
         if (h->st.started) h->st.restarts++;
         h->st.running = 1;
         h->st.up = h->st.known = h->st.said_down = h->st.watch = 0;
@@ -1451,10 +1807,10 @@ static int start_one(struct helper *h, void *arg) {
         h->st.health_n = 0;
         h->st.active[0] = '\0';
         h->st.active_known = 0;
+        h->st.active_incomplete_count = 0;
         h->st.started = (long)time(NULL);
         helper_started(h, pid);
     }
-    loop_child(s->l, h->pid, child_cb, s);
     return 0;
 }
 
@@ -1526,12 +1882,59 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg) {
     supd_kick(s);
 }
 
+#ifdef STEER_HY2_RESELECT_FIXTURE
+/* Таймер истёк после того, как из состава убрали подхватываемый dnsd. */
+void supd_fixture_ad_timeout(struct supd *s, pid_t pid) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 3;
+    ad_timer(s->l, s->ad_tm, s);
+}
+
+void supd_fixture_ad_reply(struct supd *s, pid_t pid, int conn, int table) {
+    static const char *flags[] = { NULL };
+    s->dnsd_flags = flags;
+    s->ad_pid = pid;
+    s->ad_ph = 1;
+    s->dn_conn = conn;
+    s->ad_p1 = table;
+    ad_conn_cb(s);
+}
+
+/* One isolated supervisor, no orphan scan or DNS adoption. The test drives the
+ * actual event-loop callbacks and frees its helper set and loop between cases. */
+struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f) {
+    static struct supd s;
+    s = (struct supd){.d = d, .l = d->loop, .seam = seam, .dn_fd = -1, .dn_conn = -1, .ad_p1 = -1};
+    s.tm = loop_timer_new(s.l, supd_timer, &s);
+    *f = (struct supd_hy2_fixture){.set = &s.set, .timer = s.tm, .tick = supd_timer,
+                                   .read_pipe = ev_cb, .exited = child_cb};
+    return &s;
+}
+#endif
+
 /* Поднимать ли резолвер — ответ needs-dnsd (там же доводы, почему «всегда»); по нему же решает
  * супервизор демона. Здесь, а не в main.c: стенды компонуют модули демона без main.c. Сборки без
  * резолвера (мини-сборка моста tgws) больше нет — поднимать всегда, как генератор всегда ставит
  * перенаправление DNS. */
 int dnsd_wanted(void) {
     return 1;
+}
+
+enum dnsd_state supd_dnsd_state(const struct supd *s) {
+    if (!s) return dnsd_listening() ? DNSD_RUNNING : DNSD_UNSUPERVISED;
+    for (size_t i = 0; i < s->set.n; i++) {
+        const struct helper *h = &s->set.h[i];
+        if (!h->table || h->gone) continue;
+        if (!h->pid) return dnsd_listening() ? DNSD_PREVIOUS : DNSD_RETRY;
+        if (s->ad_ph || s->dn_fd < 0 || (s->dn_ack && !s->tab_result_seq)) return DNSD_STARTING;
+        /* Свой ребёнок после отказа от первой таблицы выходит до bind. Отказ от
+         * последующей (в том числе после adopt) не отменяет прежней рабочей таблицы. */
+        if (s->dn_conn < 0 && s->tab_result_seq == 1 && s->tab_result == 2) return DNSD_RETRY;
+        return DNSD_RUNNING;
+    }
+    return DNSD_ABSENT;
 }
 
 /* ---- состав -------------------------------------------------------------------------------- */
@@ -1546,15 +1949,19 @@ static size_t supd_plan(struct supd *s) {
     size_t need = helpers_max(s->d->sp);
     if (need > s->fresh_cap) {
         struct helper *nf = realloc(s->fresh, need * sizeof(*nf));
-        if (!nf) return 0;
+        if (!nf) return SIZE_MAX;
         s->fresh = nf;
         s->fresh_cap = need;
     }
     n = helpers_plan(s->d->sp, s->fresh, s->fresh_cap - 1, NULL);
+    if (n == SIZE_MAX) return SIZE_MAX;
     if (dnsd_wanted()) {
         struct helper *h = &s->fresh[n++];
         memset(h, 0, sizeof(*h));
-        if (helper_set_cmd(h, "dnsd") != 0) { n--; return s->fresh_n = n; }
+        if (helper_set_cmd(h, "dnsd") != 0) {
+            helpers_launch_free(s->fresh, n - 1);
+            return SIZE_MAX;
+        }
         h->table = 1;
         h->sig = KIND_SIG_INIT;
         h->delay_ms = HELPERS_DELAY_MS;
@@ -1579,7 +1986,7 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     for (size_t i = 0; i < nfl; i++) s->dnsd_flags[i] = c->dnsd_flags[i];
     s->dnsd_flag_n = nfl;
     ssize_t el = readlink("/proc/self/exe", s->self, sizeof(s->self) - 1);
-    if (el <= 0) { free(s); return NULL; }
+    if (el <= 0) goto fail;
     s->self[el] = '\0';
     /* Шов стенда — тот же, что у `steer supervise`: помощником становится программа стенда. */
     const char *seam = getenv("STEER_SUPERVISE_EXE");
@@ -1587,7 +1994,17 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     snprintf(s->exe, sizeof(s->exe), "%s", s->seam ? seam : s->self);
     s->tm = loop_timer_new(s->l, supd_timer, s);
     s->ad_tm = loop_timer_new(s->l, ad_timer, s);
-    if (!s->tm || !s->ad_tm) { free(s); return NULL; }
+    s->verdict_tm = loop_timer_new(s->l, verdict_timer, s);
+    if (!s->tm || !s->ad_tm || !s->verdict_tm) goto fail;
+    /* Сначала собрать весь план. До этого нельзя ни трогать прежние процессы,
+     * ни публиковать супервизор для status. Первый план сразу становится набором. */
+    size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) goto fail;
+    s->set.h = s->fresh;
+    s->set.cap = s->fresh_cap;
+    s->set.n = fn;
+    s->fresh = NULL;
+    s->fresh_cap = s->fresh_n = 0;
     s->me = getpid();
     snprintf(s->tag, sizeof(s->tag), "STEER_SUPD=%d:%llu:%s", (int)s->me,
              proc_start(s->me), steer_state_dir());
@@ -1599,11 +2016,6 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     g_probe_sup = s;
     probe_source(probe_mem);
     status_extra_source(status_fields);
-    size_t fn = supd_plan(s);
-    if (fn && helpers_reserve(&s->set, fn) != 0) { free(s->fresh); free(s); return NULL; }
-    for (size_t i = 0; i < fn; i++)
-        if (helper_clone(&s->set.h[s->set.n], &s->fresh[i]) == 0) s->set.n++;
-    fn = s->set.n;
     if (d->have && fn == (size_t)(dnsd_wanted() && (!s->enabled || s->enabled())))
         fprintf(stderr, "steer[info] supervise: выходов со своим процессом в спеке нет\n");
     int dn = 0;
@@ -1611,6 +2023,14 @@ struct supd *supd_start(struct steerd *d, const struct supd_conf *c) {
     if (!dn) orphan_stop();
     supd_kick(s);
     return s;
+fail:
+    loop_timer_free(s->verdict_tm);
+    loop_timer_free(s->ad_tm);
+    loop_timer_free(s->tm);
+    free(s->dnsd_flags);
+    free(s->fresh);
+    free(s);
+    return NULL;
 }
 
 /* Кого тронет сверка: помощник новый (или возвращён, пока прежний гас), с новой подписью,
@@ -1659,6 +2079,10 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
     if (ch) memset(ch, 0, sizeof(*ch));
     if (!s || s->stopping) return;
     size_t fn = supd_plan(s);
+    if (fn == SIZE_MAX) {
+        fprintf(stderr, "steer[warn] supervise: нет памяти для плана — состав прежний\n");
+        return;
+    }
     if (ch) changes_of(s, fn, ch);
     helpers_merge(&s->set, s->fresh, fn);
     helpers_compact(&s->set);
@@ -1674,6 +2098,7 @@ void supd_spec_changed(struct supd *s, struct supd_changes *ch, int replaced) {
 static void supd_stop_impl(struct supd *s, int keep_dnsd) {
     if (!s || s->stopping) return;
     s->stopping = 1;
+    loop_timer_stop(s->verdict_tm);
     loop_timer_stop(s->tm);
     loop_timer_stop(s->ad_tm);
     s->ad_ph = 0;
@@ -1718,6 +2143,17 @@ static void supd_stop_impl(struct supd *s, int keep_dnsd) {
 
 void supd_stop(struct supd *s) { supd_stop_impl(s, 0); }
 void supd_stop_keep_dnsd(struct supd *s) { supd_stop_impl(s, 1); }
+
+const struct helper *supd_owner(const struct steerd *d, const char *id, const char *out) {
+    const struct supd *s = d->sup;
+    for (size_t i = 0; s && i < s->set.n; ++i) {
+        const struct helper *h = &s->set.h[i];
+        if (h->hello && !h->rejected && !h->gone && !h->restart && h->pid > 0 && h->evfd >= 0 && !h->table &&
+            !h->service && !strcmp(h->plugin, id) && !strcmp(h->name, out))
+            return h;
+    }
+    return NULL;
+}
 
 const struct helper_state *helper_state_of(const struct steerd *d, const char *out) {
     const struct supd *s = d ? d->sup : NULL;
@@ -1786,7 +2222,7 @@ static int probe_mem(const char *out, struct probe_status *ps) {
         ps->why[0] = '\0';
         if (ps->state == PROBE_LOST) {
             ps->since = h->st.since;
-            snprintf(ps->why, sizeof(ps->why), "%.*s", (int)sizeof(ps->why) - 1, h->st.why);
+            utf8_text_copy(ps->why, sizeof ps->why, h->st.why);
         }
         return 0;
     }
@@ -1861,6 +2297,8 @@ int supd_helper_json(const struct supd *s, const char *name, FILE *out) {
                     st->total);
         /* Активные узлы пула (номера среди пригодных, как у vless-nodes) — когда клиент сказал. */
         if (st->active_known) fprintf(out, ",\"active\":[%s]", st->active);
+        else if (st->active_incomplete_count)
+            fprintf(out, ",\"active_incomplete\":true,\"active_count\":%d", st->active_incomplete_count);
         if (h->paths || st->health_n) {
             fputs(",\"paths_down\":", out);
             health_json(out, st, now);
@@ -1906,5 +2344,5 @@ void supd_member_set(struct supd *s, const char *grp, const char *out, int v) {
     if (!s || !s->d->have || !out_by_name(s->d->sp, out)) return;
     char who[96];
     snprintf(who, sizeof who, "plugin %s", grp);
-    mverdict_set(s, grp, who, out, v);
+    mverdict_set(s, grp, who, out, v, 0);
 }

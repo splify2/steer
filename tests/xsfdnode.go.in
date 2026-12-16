@@ -1,0 +1,95 @@
+// Временный go test -overlay добавляет тест к пакету node. Сервер не меняется.
+package node
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/xlink"
+)
+
+func TestSteerFD(t *testing.T) {
+	a, e := Open(config(t), "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start(t, a)
+	g := grant()
+	g.Role, g.Country = "join", "FR"
+	join, e := a.issue(g, "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := Open(config(t), join, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start(t, b)
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.stats[b.id].Seen != 0 })
+	link, e := a.issue(grant(), "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	file := t.TempDir() + "/fd"
+	run := func(args ...string) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Getenv("STEER_XNODE_PACKET"), args...)
+		cmd.Stdin = bytes.NewBufferString(link + "\n")
+		if msg, e := cmd.CombinedOutput(); e != nil {
+			t.Fatalf("%v %v %s", args, e, msg)
+		}
+	}
+	run("import", file)
+	c, k, e := conf.Load(file, conf.RoleSpoke)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer k.Wipe()
+	if e = b.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	dir, e := xlink.Verify(c.SignedNodes, c.Trust, uint64(now()))
+	if e != nil || len(dir.Nodes) != 2 {
+		t.Fatal("каталог двух нод", e)
+	}
+	var target xlink.Node
+	for _, v := range dir.Nodes {
+		if v.Key != c.Peers[0].Pub {
+			target = v
+		}
+	}
+	c.Transport = "auto"
+	text, e := conf.Render(c, k)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(file, []byte(text), 0600); e != nil {
+		t.Fatal(e)
+	}
+	run(file, file+".next", target.Name, target.Country)
+	after, key, e := conf.Load(file+".next", conf.RoleSpoke)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer key.Wipe()
+	if after.Peers[0].Pub != target.Key || key.Priv != k.Priv {
+		t.Fatal("не сохранился выбор")
+	}
+	dev := pub(k.Priv)
+	if e = a.change("тест", "отзыв", "", func(s *Network) error {
+		s.device(dev).Revoked = true
+		return a.refreshTLS(s, s.SNI)
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	run("revoked", file+".next")
+}

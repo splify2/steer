@@ -61,6 +61,16 @@
 #define TR_EVENC      (-46)  /* VLESS encryption: рукопожатие или формат (причина — tr_venc_reason) */
 #define TR_EVENCAUTH  (-47)  /* VLESS encryption: AEAD не сошёлся — ключи разошлись с сервером */
 #define TR_EVENC0RTT  (-48)  /* VLESS encryption: сервер отклонил билет 0-RTT, следующее соединение — полное */
+#define TR_EREFUSED   (-49)  /* Все TCP-адреса узла явно отказали, не таймаут и не ошибка маршрута. */
+
+/* Настройки XHTTP хранятся вместе с подпиской. Один неизменяемый
+ * экземпляр на набор значений. download не может содержать следующий download. */
+struct xh_range { uint32_t from, to; };
+struct xh_config {
+    struct xh_range concurrency, connections, reuse, requests, seconds, interval;
+    int32_t keepalive;
+    const struct tr_node *download;
+};
 
 /* Узел глазами транспорта: только то, что касается связи. Указатели — в узел подписки
  * (struct vless_node), без копий: узел живёт дольше любого соединения к нему. */
@@ -71,7 +81,10 @@ struct tr_node {
     const char *security;      /* none | tls | reality */
     const char *sni;           /* маскировочный домен — он же SNI в ClientHello */
     const char *fp;            /* отпечаток браузера */
-    const char *pbk;           /* публичный ключ Reality, base64url */
+    union {
+        const char *pbk;       /* публичный ключ Reality, base64url */
+        const char *alpn;      /* список ALPN у security=tls */
+    };
     const char *sid;           /* short id Reality, hex */
     const char *path;          /* xhttp, ws, httpupgrade; у ws/httpupgrade — с `?ed=` (trpath.h) */
     /* ws и httpupgrade: заголовок Host (пусто — sni, затем адрес узла, как у Xray) и свои
@@ -84,7 +97,7 @@ struct tr_node {
     /* Длина набивки xhttp, объявленная узлом (см. vless_node.pad_from в vless.h). Без pad_set —
      * не объявлено, тогда умолчание Xray. */
     uint16_t pad_from, pad_to;
-    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
     /* Предел тела POST packet-up у узла (см. vless_node.post_from). 0 в post_to — не объявлено. */
     uint32_t post_from, post_to;
     /* Reality: открытый ключ ML-DSA-65 для проверки подписи сертификата, base64url (1952 байта в
@@ -100,6 +113,8 @@ struct tr_node {
     /* VLESS encryption: строка `encryption` узла без изменений (mlkem768x25519plus.…) или NULL —
      * шифрования нет. Разбирает и исполняет vlenc.c поверх готовой связи. */
     const char *encryption;
+    const struct xh_config *xh;
+    const char *packet_headers;  /* дополнительные заголовки особых профилей packet-up */
 };
 
 /* Связь: сокет и безопасность над ним — один защищённый поток байт.
@@ -161,28 +176,18 @@ struct grpc_de {
  */
 enum xhttp_mode { XH_STREAM_ONE = 0, XH_STREAM_UP, XH_PACKET_UP };
 
-/* Вторая связь — под выгрузку xhttp.
- *
- * ПОЧЕМУ ОТДЕЛЬНОЕ СОЕДИНЕНИЕ, А НЕ ВТОРОЙ ПОТОК В ТОМ ЖЕ. stream-up и packet-up требуют,
- * чтобы загрузка и выгрузка шли РАЗНЫМИ запросами и одновременно. В HTTP/2 это два потока
- * в одном соединении, и Xray делает именно так — но у нашего клиента h2 мультиплексора нет
- * по построению (см. заголовок h2.c), и заводить планировщик окон между потоками ради двух
- * ролей, одна из которых только читает, а другая только пишет, дороже, чем второе TCP.
- *
- * Протоколу это ничем не мешает: сервер связывает запросы по идентификатору сессии в ПУТИ,
- * а не по соединению (hub.go в Xray), и по HTTP/1.1 выгрузка вообще всегда идёт отдельным
- * соединением. Цена — второе рукопожатие TLS на соединение, и платят её только эти два
- * режима. */
+/* Второе соединение требуется выделенному транспорту XHTTP для
+ * stream-up и packet-up. У xmux связями владеет общий цикл. */
 struct xh_up {
     struct tr_link link;
     struct h2 h2;
     int started;               /* HEADERS первого запроса уже отправлены */
 };
 
-/* Состояние xhttp. У stream-one всё, кроме mode, здесь не используется. */
-struct xh_state {
+/* Только данные запроса. Для downloadSettings нужны два экземпляра,
+ * даже когда оба соединения уже открыты и обслуживают другие сеансы. */
+struct xh_request_state {
     enum xhttp_mode mode;
-    struct xh_up up;           /* выгрузка stream-up и packet-up */
     uint64_t seq;              /* номер куска packet-up, с нуля */
     char authority[128];       /* повторяется в каждом запросе череды */
     char up_path[288];         /* путь с идентификатором сессии, без номера куска */
@@ -190,12 +195,21 @@ struct xh_state {
      * (packet-up) собираются уже без узла на руках, а набивка нужна каждому: сервер
      * проверяет её у КАЖДОГО запроса, а не только у первого. */
     uint16_t pad_from, pad_to;
-    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
     /* packet-up: размер КАЖДОГО POST — случайный в [post_min, post_max] (scMaxEachPostBytes узла,
      * равномерно, как у клиента Xray); запись больше уходит несколькими кусками. post_max == 0 —
      * предела нет; post_min == 0 — как post_max. post_rng — состояние выбора размера. */
     uint32_t post_max, post_min;
     uint64_t post_rng;
+    /* Копия узла и его строк на время обмена, в том числе для
+     * повторного подключения после GOAWAY. */
+    struct tr_node node;
+    char *node_mem;
+};
+
+struct xh_state {
+    struct xh_request_state req;
+    struct xm_result *mux;      /* ответ владельца общих сеансов HTTP/2 */
     /* Отказ сервера на кусок выгрузки, прочитанный не записью, а слежкой за второй связью
      * (xhttp_aux_drain): отправка вернёт его первой, как вернула бы, прочитав сама. */
     int drain_err;
@@ -203,19 +217,13 @@ struct xh_state {
      * связь в epoll по номеру дескриптора, и новая связь с номером только что закрытой выглядела бы той же —
      * без записи в epoll (закрытие её снимает), то есть не слушаемой, а EPOLLOUT очереди ей не ставился бы.
      * Пока прежняя открыта, у новой номер другой; закрывается на втором обходе цикла (xhttp_aux_fd) — первый
-     * успевает снять прежнюю из epoll, пока её номер ещё наш. 0 — нет. */
+     * успевает снять прежнюю из epoll, пока её номер ещё наш. -1 — нет. */
     int zombie_fd;
     uint8_t zombie_seen;
-    /* Копия узла для переоткрытия второй связи: сервер закрывает связь выгрузки после предела
-     * запросов на соединение (GOAWAY; nginx — keepalive_requests, ~1000), и packet-up, где каждый
-     * кусок — запрос, упирается в него на долгой выгрузке. Узел вызывающего (стек, подписка) к
-     * этому времени уже не жив, поэтому строки копируются в node_mem одним куском. NULL — копии
-     * нет (stream-one вторую связь не поднимает). Освобождает xhttp_close. */
-    struct tr_node node;
-    char *node_mem;
     int open_timeout;
     /* Живая запись включена (xhttp_live): вторая связь, поднятая позже (up_reopen), пишет так же. */
     int live;
+    struct xh_up up;           /* только при выделенной связи выгрузки */
 };
 
 /* Разбор кадров WebSocket от сервера (RFC 6455, раздел 5) — потоком, по кускам любой длины.
@@ -230,6 +238,7 @@ struct ws_rx {
     uint8_t in_payload;        /* заголовок разобран, идёт тело кадра */
     uint8_t op;                /* опкод текущего кадра */
     uint8_t in_msg;            /* внутри сообщения, разрезанного на кадры (ждём продолжения) */
+    int16_t read_err;          /* отложенный отказ записи pong */
     uint64_t left;             /* сколько байт тела текущего кадра ещё не пришло */
     unsigned char ctl[125];    /* тело служебного кадра */
     uint8_t ctl_n;

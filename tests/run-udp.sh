@@ -45,7 +45,8 @@ trap cleanup EXIT INT TERM
 # Узел — на dummy внутри пространства, а не на петле: узел в 127.0.0.0/8 движок отвергает как «отвечать
 # некому» (sub.c), и на петле стенд не поднимался вовсе.
 NODE=10.66.3.1
-printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp#local" > "$WORK/sub.txt"
+# Эхо fake-vless.py разбирает только команду 2.
+printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp&packetEncoding=none#local" > "$WORK/sub.txt"
 cat > "$WORK/spec.json" <<SPEC
 {"schema":1,
  "outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$WORK/sub.txt","node":0}},

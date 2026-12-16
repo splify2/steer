@@ -41,15 +41,14 @@
  * переписывает их одной транзакцией по netlink (src/lib/nftvmap.c, src/daemon/fogroup.c), без
  * процесса nft и без перезагрузки набора правил. `mod N` сидит в самом правиле, и уход члена
  * менял бы правило. Раздачу слотов по весам считает group_balance_slots (одна функция на
- * компилятор и сторожа); здесь карта — все члены живы: apply ставит набор целиком, а первый же
- * проход сторожа сверяет карту с живыми членами по факту в ядре.
+ * компилятор и сторожа); отпечаток и dry-run описывают спеку, а применяемая карта
+ * сразу содержит подхваченный выбор.
  *
- * ВЛОЖЕННЫЕ. Член — группа order/latency/manual: одна метка, её таблица ведёт в её текущий лист.
- * Член — группа balance: слот ведёт в её цепочку `bal_…`, а соединения, уже живущие на её
+ * ВЛОЖЕННЫЕ. Член — именованная группа (в том числе manual): слот ведёт в её цепочку `bal_…`, а соединения, уже живущие на её
  * членах, узнаются по их меткам ещё в цепочке внешней (правила восстановления — по всем листам
  * вниз по вложенности).
  *
- * ЗАКРЕПЛЕНИЕ (order и latency с именованными членами, group_carded). Та же цепочка, а в карте один
+ * ЗАКРЕПЛЕНИЕ (order, manual и latency с именованными членами, group_carded). Та же цепочка, а в карте один
  * слот (`numgen inc mod 1`) — текущий выбор сторожа. Новое соединение получает его метку, а
  * метка соединения держит его там и дальше: когда сторож меняет член (по задержке, возврат на
  * предпочтительный), он переписывает только карту, и установленные соединения доживают на прежнем
@@ -68,60 +67,61 @@
 #include "groups.h"
 #include "ir.h"
 #include "balance.h"
+#include "generate.h"
+#include "torrent.h"
 
-/* Группа с картой: balance и закрепляющие order/latency (group_carded, kinds/group.c). */
+/* Группа с картой: balance и закрепляющие order/latency/manual (group_carded, kinds/group.c). */
 static int is_balance(const struct output *o) {
     return group_carded(o);
 }
 
 /* Цепочка метки выхода o — один раз на дерево. */
-static void mark_chain(struct nft_table *t, const struct output *o) {
+static void mark_chain(struct nft_table *t, const struct spec *sp, const struct output *o) {
     char name[32];
     group_mark_chain(o, name, sizeof(name));
     if (ir_chain_find(t, name)) return;
     struct nft_rule *r = ir_rule(ir_chain_add(t, ir_strdup(t->rs, name)));
     unsigned mark = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
-    ir_x(r, "ct mark set mark");
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
+    if (!(sp->dns.mesh_clients && plat()->lan_devs_persist) && ir_chain_find(t, TORRENT_CHAIN_CTMARK))
+        ir_x(r, "goto %s", TORRENT_CHAIN_CTMARK);
+    else nft_save_output_mark(r, sp, mark);
     ir_comment(r, "steer-mark:%s", o->name);
 }
 
 /* Правила восстановления: соединение уже на листе x — сразу в его цепочку метки. Листья вложенных
  * balance — тоже (соединение, раз попавшее на член внутренней группы, остаётся там). */
 static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct spec *sp,
-                          const struct output *g, int depth) {
+                          const struct output *g, unsigned char *seen) {
     const struct group_cfg *gc = out_group(g);
-    for (size_t k = 0; gc && k < gc->members_n && (size_t)depth <= sp->out_n; k++) {
-        const struct output *m = spec_out(sp, gc->members[k]);
+    for (size_t k = 0; !t->rs->oom && gc && k < gc->members_n; k++) {
+        unsigned idx = gc->members[k];
+        if (spec_is_named(idx)) {
+            if (seen[idx]) continue;
+            seen[idx] = 1;
+        }
+        const struct output *m = spec_out(sp, idx);
         if (is_balance(m)) {
-            restore_rules(t, c, sp, m, depth + 1);
+            restore_rules(t, c, sp, m, seen);
             continue;
         }
-        char name[32], cond[64];
+        char name[32];
         group_mark_chain(m, name, sizeof(name));
-        /* Лист, достижимый двумя путями (напрямую и через вложенную), — одно правило. */
-        snprintf(cond, sizeof(cond), "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, m->mark);
-        int dup = 0;
-        for (const struct nft_rule *q = c->rules; q && !dup; q = q->next)
-            if (ir_rule_has(q, cond)) dup = 1;
-        if (dup) continue;
         struct nft_rule *r = ir_rule(c);
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, m->mark);
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), m->mark);
         ir_x(r, "goto %s", name);
-        mark_chain(t, m);
+        mark_chain(t, sp, m);
     }
 }
 
-static void build_one(struct nft_table *t, const struct spec *sp, const struct output *g, int depth) {
+static void build_one(struct nft_table *t, const struct spec *sp, const struct output *g, int depth, int live) {
     char chain[32], map[32], fall[32];
     group_bal_chain(g, chain, sizeof(chain));
-    if (ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
+    if (t->rs->oom || ir_chain_find(t, chain) || (size_t)depth > sp->out_n) return;
     group_bal_map(g, map, sizeof(map));
     group_mark_chain(g, fall, sizeof(fall));
     const struct group_cfg *gc = out_group(g);
 
-    /* Карта: все члены живы. У закрепляющей order/latency — все слоты первому члену (его выбрал бы
-     * проход, когда живы все); текущий по факту ставит сверка после загрузки (fog_balance_adopt). */
     /* Ключ карты — ТИП ВЫРАЖЕНИЯ, которое по ней ищет (numgen и jhash дают целое), а не `mark`: nftables 1.0.8
      * (OpenWrt 23.05) сверяет типы строго и отвергал `numgen … vmap @карта` с ключом mark («datatype mismatch,
      * map expects packet mark, mapping expression has type integer») — у каждой группы order и latency, то есть
@@ -131,16 +131,21 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     ir_gap(m);
     unsigned char owner[GROUP_BAL_SLOTS];
     unsigned slots = gc->pick == PICK_BALANCE ? GROUP_BAL_SLOTS : 1;
-    if (gc->pick == PICK_BALANCE) group_balance_slots(gc, NULL, owner);   /* NULL — все члены живы */
-    else owner[0] = 0;
+    if (gc->pick == PICK_BALANCE) group_balance_slots(gc, live ? gc->alive : NULL, owner);
+    /* При загрузке — подхваченный выбор, включая отказ; для отпечатка — только спека. */
+    int pick = live ? gc->cur : (gc->pick == PICK_MANUAL && gc->def >= 0 ? gc->def : 0);
     for (unsigned s = 0; s < slots; s++) {
-        if (owner[s] == 0xff) continue;
+        int k = gc->pick != PICK_BALANCE ? pick : owner[s] == 0xff ? -1 : owner[s];
+        if (k < 0 || (size_t)k >= gc->members_n) continue;
+        const struct output *member = spec_out(sp, gc->members[k]);
+        if (member->verdict_ttl) continue;
         char tgt[32];
-        group_bal_target(spec_out(sp, gc->members[owner[s]]), tgt, sizeof(tgt));
+        group_bal_target(member, tgt, sizeof(tgt));
         ir_set_value(m, ir_printf(t->rs, "%u : goto %s", s, tgt));
     }
 
     struct nft_chain *c = ir_chain_add(t, ir_strdup(t->rs, chain));
+    if (!c) return;
     /* IPv6. Группа несёт IPv6, только если его несут все члены (свойства группы — пересечение,
      * KC_IPV6): тогда IPv6 раздаётся той же картой и держится той же меткой соединения, а метка
      * члена ведёт в его таблицу IPv6 (ip -6 rule члена). Иначе IPv6 группы — в метку самой группы
@@ -153,10 +158,15 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
         ir_x(r6, "goto %s", fall);
         ir_comment(r6, "steer-balance-v6:%s", g->name);
     }
-    restore_rules(t, c, sp, g, 0);
+    /* Одна метка на именованный выход. Повторно достижимый лист и вся
+     * повторная ветвь уже учтены в этой цепочке. */
+    unsigned char *seen = calloc(sp->out_n, 1);
+    if (!seen) { t->rs->oom = 1; return; }
+    restore_rules(t, c, sp, g, seen);
+    free(seen);
     struct nft_rule *r;
     if (gc->pick != PICK_BALANCE) {
-        /* Закрепляющая order/latency: один слот — текущий член. */
+        /* Закрепляющая группа: один слот — текущий член. */
         r = ir_rule(c);
         ir_x(r, "numgen inc mod 1 vmap @%s", map);
         ir_comment(r, "steer-pin:%s", g->name);
@@ -184,18 +194,40 @@ static void build_one(struct nft_table *t, const struct spec *sp, const struct o
     }
     r = ir_rule(c);
     ir_x(r, "goto %s", fall);
-    mark_chain(t, g);
+    mark_chain(t, sp, g);
     /* Вложенные balance — свои цепочки и карты. */
     for (size_t k = 0; k < gc->members_n; k++) {
         const struct output *mm = spec_out(sp, gc->members[k]);
-        if (is_balance(mm)) build_one(t, sp, mm, depth + 1);
+        if (is_balance(mm)) build_one(t, sp, mm, depth + 1, live);
     }
 }
 
-int nft_emit_balance(struct nft_table *t, const struct spec *sp, const struct groups *gr) {
+int nft_emit_balance(struct nft_table *t, const struct spec *sp, const struct groups *gr, int live) {
     for (size_t i = 0; i < gr->n; i++) {
         const struct output *o = out_by_name(sp, gr->g[i].out);
-        if (o && is_balance(o)) build_one(t, sp, o, 0);
+        if (o && is_balance(o)) build_one(t, sp, o, 0, live);
+    }
+    /* Сокеты over/via и DNS несут SO_MARK группы ещё до output. Начальный поиск
+     * использует её таблицу; route/output меняет метку до tcp_redir и повторного
+     * поиска маршрута. Ответы (в том числе локального слушателя) не перемечаем.
+     * Android с netd оставляем на прежнем пути. */
+    struct nft_chain *out = NULL;
+    for (size_t i = 0; plat()->netifd && i < sp->out_n; i++) {
+        const struct output *g = &sp->out[i];
+        if (!group_carded(g)) continue;
+        int socket_target = 0;
+        for (size_t j = 0; !socket_target && j < sp->out_n; j++)
+            socket_target = !strcmp(sp->out[j].over, g->name);
+        for (size_t j = 0; !socket_target && j < sp->dns.up_n; j++)
+            socket_target = sp->dns.up[j].out == (int)i && spec_dns_up_used(sp, j);
+        if (!socket_target) continue;
+        build_one(t, sp, g, 0, live);
+        if (!out) out = ir_base_chain_add(t, "output_group", "route", "output", "mangle", 0);
+        struct nft_rule *r = ir_rule(out);
+        char chain[32];
+        group_bal_chain(g, chain, sizeof(chain));
+        ir_x(r, "ct direction original meta mark and 0x%08x == 0x%08x goto %s",
+             spec_mark_write_mask(sp), g->mark, chain);
     }
     return t->rs->oom ? -1 : 0;
 }

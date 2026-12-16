@@ -115,6 +115,7 @@ for k in 1 2; do
     R ip link set sw${k}p up; R ip addr add 10.9.$k.2/24 dev sw${k}p
     ip link set sw$k addrgenmode none 2>/dev/null
     ip link set sw$k up; ip addr add 10.9.$k.1/24 dev sw$k
+    ip route add 192.0.2.$k/32 via 10.9.$k.2 dev sw$k
 done
 # Маршрут по умолчанию в WAN, как у роутера: ответ через члена приходит без метки, и проверка обратного
 # пути ищет маршрут к ответчику в main.

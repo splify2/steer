@@ -39,7 +39,14 @@
  * чистку значений заголовков надо там, где она живёт, а не через второй экземпляр. */
 #include "jsonw.h"
 #include "../src/tools/hwid.c"
+static int fail_json_move;
+static int fetch_rename(const char *from, const char *to) {
+    if (fail_json_move && strstr(to, "/sub.txt")) return -1;
+    return rename(from,to);
+}
+#define rename fetch_rename
 #include "../src/proto/vless/subfetch.c"
+#undef rename
 /* base64 названия подписки и разбор узлов — из sub.c, той же функцией, которой их читает
  * подъём туннеля. Исходник включается тем же приёмом; криптобиблиотеки он не требует. */
 #include "../src/proto/vless/sub.c"
@@ -77,7 +84,7 @@ static void wr(const char *path, const char *text) {
 }
 
 static char *rd(const char *path) {
-    static char buf[8192];
+    static char buf[32768];
     buf[0] = 0;
     FILE *f = fopen(path, "r");
     if (!f) return buf;
@@ -182,6 +189,7 @@ static void t_ui_field(void) {
      * нет. */
     ck_true("не-число не считается числом", !ui_field("total=unlimited", "total", &n));
     /* Переполнение — это «числу верить нельзя», а не «число большое». */
+    ck_true("хвост числа отвергается", !ui_field("total=42M", "total", &n));
     ck_true("переполнение отвергается",
             !ui_field("total=99999999999999999999999", "total", &n));
     /* Имя поля целиком, а не по началу: `total` и `totals` — разные поля. */
@@ -244,6 +252,10 @@ static void t_quota(void) {
     ck_num("расход на момент первого наблюдения", 30, (long long)q.used0);
     long long at0 = q.at0;
     ck_true("точка отсчёта поставлена", q.has_at0 && at0 > 0);
+
+    ck_true("сумма счётчиков не помещается — прежний расход сохранён",
+            !quota_save(info, "subscription-userinfo: upload=18446744073709551615; download=2; total=1000\n", 0, &q)
+            && q.used0 == 30);
 
     /* Тот же период: расход вырос, срок и объём те же. Точка отсчёта ОБЯЗАНА уцелеть —
      * иначе измеренный темп расхода, который набирается сутками, обнулялся бы при каждом
@@ -312,7 +324,8 @@ int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn
     memset(r, 0, sizeof *r);
     if (why && wn) why[0] = 0;
     char p[512];
-    const char *key = strlen(q->url) >= 5 && !strcmp(q->url + strlen(q->url) - 5, "/json") ? "json" : "main";
+    size_t path_len = strcspn(q->url, "?#");
+    const char *key = path_len >= 5 && !memcmp(q->url + path_len - 5, "/json", 5) ? "json" : "main";
     snprintf(p, sizeof p, "%s/seen.method", T);
     wr(p, q->method ? q->method : "GET");
     snprintf(p, sizeof p, "%s/seen.headers", T);
@@ -460,6 +473,20 @@ static void t_fetch(void) {
     ck_true("и заголовки взяты от НЕГО", has(out, "\"title\":\"JSON\""));
     ck_true("файл — тот, что приехал вторым", strstr(rd(g_out), "outbounds") != NULL);
 
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub/?token=one#name");
+    out = cap(call_fetch);
+    ck_true("суффикс добавлен к пути до запроса и фрагмента",
+            has(out, "/sub/json?token=one#name") && has(out, "\"usable\":1"));
+    static char large[18000];
+    memset(large, 'x', 17000);
+    strcpy(large + 17000, "\nprofile-title: After16K\n");
+    fixture("json", "hdr", large);
+    out = cap(call_fetch);
+    ck_true("поле за первыми 16 КиБ заголовков", has(out, "After16K"));
+    fixture("json", "hdr", NULL);
+    out = cap(call_fetch);
+    ck_true("ответ без заголовков не наследует заголовки заглушки", has(out, "\"title\":\"\""));
+
     /* Повтор не делается, если уже просили JSON: второй такой же запрос ничего не добавит, а
      * адрес вида «…/json/json» панель не знает вовсе. */
     snprintf(g_url, sizeof g_url, "https://panel.example/sub/json");
@@ -477,6 +504,14 @@ static void t_fetch(void) {
     out = cap(call_fetch);
     ck_true("отказ назван отказом", has(out, "\"ok\":false"));
     ck_true("прежняя подписка не тронута", strstr(rd(g_out), "прежнее") != NULL);
+    size_t dir = strlen(T);
+    memcpy(g_out, T, dir);
+    memset(g_out + dir, '/', sizeof g_out - dir - 8);
+    memcpy(g_out + sizeof g_out - 8, "sub.txt", 8);
+    cap(call_fetch);
+    ck_true("путь в 511 байт: отказ не удаляет прежний файл", strstr(rd(g_out), "прежнее") != NULL);
+    snprintf(g_out, sizeof g_out, "%s/sub.txt", T);
+
     fixture("main", "rc", NULL);
     fixture("json", "rc", NULL);
 
@@ -560,6 +595,9 @@ static void t_gzip(void) {
     if (system(cmd) != 0) { printf("  ПРОПУСК gzip: нет gzip на машине стенда\n"); return; }
     char *out = cap(call_fetch);
     ck_true("сжатое тело распаковано", has(out, "\"ok\":true") && has(out, "\"usable\":1"));
+    struct stat unpacked;
+    ck_true("распакованная подписка доступна только владельцу",
+            !stat(g_out, &unpacked) && !(unpacked.st_mode & 077));
     ck("в файле узлов — ссылки, а не gzip", LINKS, rd(g_out));
 
     snprintf(cmd, sizeof cmd, "gzip -c < '%s' > '%s/body.main'", src, T);
@@ -619,6 +657,97 @@ static void t_empty(void) {
     out = cap(call_fetch);
     ck_true("только непригодные узлы — отказ с их числом", has(out, "\"ok\":false") && has(out, "непригодных: 1"));
     ck_true("  прежняя подписка не тронута", strstr(rd(g_out), "прежнее") != NULL);
+    fixture("main", "body", "vless://u@h:443?flow=old-flow#узел\n");
+    out = cap(call_fetch);
+    ck_true("при отказе всей подписке видны имя и flow, сохранён прежний файл",
+            g_rc == 1 && has(out, "узел") && has(out, "flow=old-flow") && has(rd(g_out), "прежнее"));
+    const char *sb = "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"host\","
+        "\"server_ports\":[\"8000:8100\"],\"password\":\"pass\",\"tls\":{\"enabled\":true}}]}";
+    const char *xr = "[{\"outbounds\":[{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"host\","
+        "\"port\":443,\"version\":2}}]}]";
+    fixture("main", "body", sb);
+    out = cap(call_fetch);
+    ck_true("sing-box только с Hysteria2 сохранён", !g_rc && has(out, "\"foreign\":1") && !strcmp(rd(g_out),sb));
+    fixture("main", "body", "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"host\",\"server_ports\":[ ]}]}");
+    cap(call_fetch);
+    ck_true("без порта пустой список не даёт узел", g_rc && !strcmp(rd(g_out),sb));
+    const char *pins = "{\"outbounds\":[{\"streamSettings\":{\"tlsSettings\":{\"pinnedPeerCertSha256\":["
+        "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]},\"hysteriaSettings\":{\"auth\":\"p\"}},"
+        "\"settings\":{\"address\":\"host\",\"port\":443},\"protocol\":\"hysteria\"},"
+        "{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\",\"port\":443,"
+        "\"id\":\"11111111-2222-3333-4444-555555555555\"}}]}";
+    fixture("main", "body", pins);
+    out = cap(call_fetch);
+    ck_true("массив pin у Hysteria не скрывает следующий VLESS", !g_rc && has(out,"\"foreign\":1") &&
+            has(out,"\"usable\":1") && !strcmp(rd(g_out),pins));
+    const char *alias = "proxies:\n  - {type: hy2, name: n, server: host, port: 443, password: p}\n";
+    fixture("main", "body", alias);
+    fixture("json", "body", xr);
+    cap(call_fetch);
+    ck_true("повтор не заменяет Clash с type hy2", !g_rc && !strcmp(rd(g_out),alias));
+    const char *inline_list = "proxies: [{type: hysteria2, name: 'a,}', server: host, port: 443, password: p},\n"
+        "  {type: hy2, name: b, server: host, port: 444, password: q}]\nproxy-groups: []\n";
+    fixture("main", "body", inline_list);
+    out = cap(call_fetch);
+    ck_true("список proxies в квадратных скобках", !g_rc && has(out,"\"foreign\":2") && !strcmp(rd(g_out),inline_list));
+    const char *brace = "proxies:\n  - {type: ss, name: '{'}\n  - {type: hy2, name: n, server: h, port: 443, password: p}\n";
+    fixture("main", "body", brace);
+    out = cap(call_fetch);
+    ck_true("скобка в имени не прячет следующий hy2", !g_rc && has(out,"\"foreign\":2") && !strcmp(rd(g_out),brace));
+    const char *dos = "proxies:\r\n\r\n  - {type: hy2, server: h, port: 443, password: p}\r\n";
+    fixture("main", "body", dos);
+    cap(call_fetch);
+    ck_true("Clash с CRLF", !g_rc && !strcmp(rd(g_out),dos));
+    fixture("main", "body", "proxies: [{type: hy2, server: h, port: 443}\n");
+    fixture("json", "body", "{}");
+    cap(call_fetch);
+    ck_true("оборванный список proxies не заменил прежнюю подписку", g_rc && !strcmp(rd(g_out),dos));
+    wr(g_out, sb);
+    fixture("main", "body", "{}");
+    fixture("json", "body", xr);
+    fail_json_move = 1;
+    out = cap(call_fetch);
+    ck_true("не вышло заменить файл из /json — нет ложного успеха", g_rc && has(out,"\"ok\":false"));
+    ck_true("при отказе rename не записали заглушку", !strcmp(rd(g_out),sb));
+    fail_json_move = 0;
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub/?format=all#feed");
+    out = cap(call_fetch);
+    ck_true("/json ставится перед параметрами", !g_rc && has(out,"/sub/json?format=all#feed") && !strcmp(rd(g_out),xr));
+    snprintf(g_url, sizeof g_url, "https://panel.example/sub");
+    fixture("main","hdr","HTTP/1.1 200 OK\r\nprofile-title: Old\r\n");
+    fixture("json","hdr",NULL);
+    out = cap(call_fetch);
+    ck_true("без заголовков /json не берём старое название", !g_rc && !has(out,"Old"));
+    ck_true("Hysteria из /json сохранён", !g_rc && has(out, "/sub/json") && !strcmp(rd(g_out),xr));
+    fixture("main", "body", "hy2://x@h:443\n");
+    fixture("json", "body", "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\","
+        "\"port\":443,\"id\":\"11111111-2222-3333-4444-555555555555\"}}]}");
+    cap(call_fetch);
+    ck_true("повтор не теряет исходную ссылку Hysteria2", !g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    fixture("main", "body", "{\"inbounds\":[{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":1}]}");
+    fixture("json", "body", "{\"outbounds\":[{\"protocol\":\"hysteria\"}]}");
+    cap(call_fetch);
+    ck_true("одного имени протокола и inbound недостаточно", g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    fixture("main", "body", "{\"outbounds\":[{\"type\":\"hysteria2\",\"server\":\"h\",\"server_port\":1}]\n");
+    cap(call_fetch);
+    ck_true("оборванный JSON с узлом не заменяет файл", g_rc && !strcmp(rd(g_out),"hy2://x@h:443\n"));
+    /* Слишком длинные имена .tmp и .hdr совпадали с самим файлом. */
+    size_t off = (size_t)snprintf(g_out,sizeof g_out,"%s/",T);
+    while (off + 8 < sizeof g_out) { g_out[off++] = '.'; g_out[off++] = '/'; }
+    memset(g_out + off,'x',sizeof g_out - 1 - off);
+    g_out[sizeof g_out - 1] = 0;
+    wr(g_out,"hy2://old@one\n");
+    cap(call_fetch);
+    ck_true("длинный путь не затирает прежнюю подписку", g_rc && !strcmp(rd(g_out),"hy2://old@one\n"));
+    strcpy(g_info,g_out);
+    wr(g_info,"total=123\n");
+    fixture("main","rc","1");
+    cap(call_quota);
+    ck_true("длинный путь .head не стирает квоту", !strcmp(rd(g_info),"total=123\n"));
+    fixture("main","rc",NULL);
+    snprintf(g_info,sizeof g_info,"%s/sub.userinfo",T);
+    unlink(g_out);
+    snprintf(g_out,sizeof g_out,"%s/sub.txt",T);
     fixture("main", "body", NULL);
     fixture("json", "body", NULL);
 }
@@ -798,6 +927,11 @@ static void t_multi(void) {
     ck_true("подписка легла по названному пути", strstr(rd(out2), "vless://") != NULL);
     ck_true("остаток лёг по НАЗВАННОМУ пути", strstr(rd(info2), "total=9") != NULL);
     ck_true("а по выведенному не появился", access(derived, F_OK) != 0);
+    snprintf(g_info, sizeof g_info, "%s/./subs-green.txt", T);
+    wr(out2, "прежняя подписка");
+    cap(call_fetch);
+    ck_true("путь квоты через точку не затирает подписку", g_rc && !strcmp(rd(out2), "прежняя подписка"));
+    snprintf(g_info, sizeof g_info, "%s", info2);
 
     /* Первая подписка при этом не тронута: у неё свои файлы, и работа со второй в них не
      * заглядывает. */
@@ -832,7 +966,9 @@ int main(void) {
     t_quota();
     t_fetch();
     t_reject();
+    mode_t mask = umask(0022);
     t_gzip();
+    umask(mask);
     t_empty();
     t_oversize();
     t_quota_cmd();

@@ -48,7 +48,7 @@ struct http_req {
     /* Путь сокета (как wb_route у warpbox): метка выхода steer или устройство; оба нуля — обычный маршрут. */
     uint32_t mark;
     const char *dev;
-    const char *roots;          /* хранилище корней для https; NULL — как у остальных (tls_cert_roots) */
+    const char *roots;          /* путь к корням HTTPS либо sha256: и 64 знака hex листа при max_redirects < 0 */
 };
 
 struct http_resp {
@@ -88,6 +88,8 @@ struct http_resp {
 /* 0 — ответ получен (любой статус, в том числе 404 и 304; смотри r->status); отрицательное — код
  * выше, why (если не NULL) — одной строкой. r заполняется и при отказе (то, что успело). */
 int http_get(const struct http_req *q, struct http_resp *r, char *why, size_t wn);
+int http_get_prepared(const struct http_req *, struct http_resp *, char *, size_t, int *, int (*)(int,void *), void *);
+int http_get_tracked(const struct http_req *q, struct http_resp *r, char *why, size_t wn, int *sent);
 void http_resp_free(struct http_resp *r);
 
 /* Значение поля в r->headers (без регистра имени, пробелы по краям срезаны): указатель внутрь

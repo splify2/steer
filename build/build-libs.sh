@@ -116,9 +116,6 @@ $CC -O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections $NOUNW -Wa
 # libsteer.so не слинкуется (-z defs). Список — файлом, а не вычисляется здесь, потому что nm в
 # образе сборщика нет (там только zig), а состав символов от архитектуры не зависит.
 WMAP="build/wolfssl/libsteer-wolfssl.map"
-case " $WCFLAGS " in
-    *" -DSTEER_WOLFSSL_SERVER "*) WMAP="build/wolfssl/libsteer-wolfssl-server.map" ;;
-esac
 
 # ---- ngtcp2: статический архив с -fPIC (шаг 7) и общая библиотека (2.1.4) ------------------------
 # Исходники — с нашим патчем Brutal (build/ngtcp2/fetch.sh; в образе сборщика — /opt/ngtcp2), рецепт —
@@ -391,7 +388,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
         _n="$1"; _net="$2"
         _od="$OBJ/plug-$_n"; _pd="$OUT/plugins/$_n/bin"
         mkdir -p "$_od" "$_pd"
-        if [ "$_net" = 1 ]; then _pf="$APPF -Wno-address -include $N1H"; else _pf="$APPF"; fi
+        if [ "$_net" = 1 ]; then _pf="$APPF -Wno-address -DSTEER_NET1_PLUGIN_$_n -include $N1H"; else _pf="$APPF"; fi
         _ps=""
         for f in $(profile_var "PROFILE_plug_$_n"); do
             [ "$_net" = tls ] && [ "$f" = "$CRYPTO" ] && continue

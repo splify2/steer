@@ -1,0 +1,625 @@
+[
+  {
+    "name": "ICMP echo",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500005400000000400100000a4f00020a4f0001080000004d",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 40,
+        "ipv4": "4500005400000000400100000a4f00010a4f0002000000004d",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "UDP DNS",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc90035006c",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 20,
+        "ipv4": "450003d400000000401100000a4f00010a4f00020035afc903c0",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "TCP DNS",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500036600000000400600000a4f00020a4f0001afc9003500000000000000005010",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "TCP ACK",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500002800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 5,
+        "ipv4": "4500002800000000400600000a4f00010a4f000201bbafc900000000000000005050",
+        "packet": "xlossless",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "TCP dialogue",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500012800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 20,
+        "ipv4": "4500006000000000400600000a4f00010a4f000201bbafc900000000000000005010",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 2019,
+        "ipv4": "4500019000000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 2020,
+        "ipv4": "4500019000000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "TCP bulk + ACK",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500057800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "normal",
+        "flow": "normal",
+        "count": 2500,
+        "interval": 1
+      },
+      {
+        "ms": 2500,
+        "ipv4": "4500057800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "bulk",
+        "flow": "bulk",
+        "seq": 1
+      },
+      {
+        "ms": 2501,
+        "ipv4": "4500002800000000400600000a4f00010a4f000201bbafc900000000000000005010",
+        "packet": "xlossless",
+        "flow": "bulk"
+      },
+      {
+        "ms": 2502,
+        "ipv4": "4500057800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "bulk",
+        "flow": "bulk",
+        "seq": 2
+      }
+    ]
+  },
+  {
+    "name": "Game, 64/s",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 3,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 15,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 18,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 31,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 34,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 46,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 49,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 62,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 65,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 78,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 81,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 93,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9a877006c",
+        "packet": "xlossless",
+        "flow": "normal"
+      },
+      {
+        "ms": 96,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002a877afc9006c",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 150,
+        "ipv4": "450003e800000000401100000a4f00020a4f0001afc9a87703d4",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 1300,
+        "ipv4": "4500032000000000401100000a4f00020a4f0001afc9a877030c",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 2150,
+        "ipv4": "4500032000000000401100000a4f00020a4f0001afc9a877030c",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "UDP unidirectional",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500012c00000000401100000a4f00020a4f0001afc9a8770118",
+        "packet": "xlossless",
+        "flow": "normal",
+        "count": 40,
+        "interval": 16
+      },
+      {
+        "ms": 640,
+        "ipv4": "4500012d00000000401100000a4f00020a4f0001afc9a8770119",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "UDP rate guard",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc96987006c",
+        "packet": "xlossless",
+        "flow": "xlossless",
+        "count": 256,
+        "interval": 0
+      },
+      {
+        "ms": 1,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc96987006c",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 1000,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc96987006c",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 1001,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc96987006c",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "RTP sequence wrap",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "450002d000000000401100000a4f00020a4f0001afc9a87702bc00008060ffff0000000001234567",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 35,
+        "ipv4": "450002d000000000401100000a4f00020a4f0001afc9a87702bc0000806000000000010001234567",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "different SSRC",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "450002d000000000401100000a4f00020a4f0001afc9a87702bc0000806000010000000001234567",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 35,
+        "ipv4": "450002d000000000401100000a4f00020a4f0001afc9a87702bc0000806000020000010001234568",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "RTCP",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500019000000000401100000a4f00020a4f0001afc9a877017c000080c8000601234567",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "STUN cookie",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500019000000000401100000a4f00020a4f0001afc9a877017c0000000101602112a442",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "STUN wrong length",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500019000000000401100000a4f00020a4f0001afc9a877017c0000000101642112a442",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "TURN ChannelData RTCP",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500019000000000401100000a4f00020a4f0001afc9a877017c00004001017080c9000101234567",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "WebRTC",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500025800000000401100000a4f00020a4f0001afc90d960244",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "QUIC media",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 7,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 32,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 39,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 64,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 71,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 96,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 103,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 128,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 135,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 160,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 167,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 192,
+        "ipv4": "4500038400000000401100000a4f00020a4f0001afc901bb0370000042",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 199,
+        "ipv4": "4500026c00000000401100000a4f00010a4f000201bbafc90258000041",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      }
+    ]
+  },
+  {
+    "name": "QUIC download",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500051400000000401100000a4f00010a4f000201bbafc90500000040",
+        "packet": "normal",
+        "flow": "normal",
+        "count": 2500,
+        "interval": 1
+      },
+      {
+        "ms": 2500,
+        "ipv4": "4500051400000000401100000a4f00010a4f000201bbafc90500000040",
+        "packet": "bulk",
+        "flow": "bulk",
+        "seq": 1
+      }
+    ]
+  },
+  {
+    "name": "Manual override",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500008000000000401100000a4f00020a4f0001afc9699b006c",
+        "packet": "normal",
+        "flow": "normal"
+      },
+      {
+        "ms": 16,
+        "ipv4": "4500008000000000401100000a4f00010a4f0002699bafc9006c",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ],
+    "rules": [
+      "udp/27035/normal",
+      "udp/45001/xlossless"
+    ]
+  },
+  {
+    "name": "Manual bulk",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500002800000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "bulk",
+        "flow": "bulk",
+        "seq": 1
+      }
+    ],
+    "rules": [
+      "tcp/443/bulk"
+    ]
+  },
+  {
+    "name": "Idle reset",
+    "steps": [
+      {
+        "ms": 0,
+        "ipv4": "4500002a00000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "xlossless",
+        "flow": "xlossless"
+      },
+      {
+        "ms": 5001,
+        "ipv4": "450001f400000000400600000a4f00020a4f0001afc901bb00000000000000005010",
+        "packet": "normal",
+        "flow": "normal"
+      }
+    ]
+  },
+  {
+    "name": "Normal, пачка 512 полных пакетов",
+    "steps": [],
+    "queue": {
+      "class": "normal",
+      "bdp": 0,
+      "limit": 619008,
+      "size": 1200,
+      "ordered": false,
+      "accepted": 515,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "drop"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"},
+        {"ms": 600, "wait": 50, "left": 70, "tcpFlow": 1, "action": "send"},
+        {"ms": 601, "wait": 25, "left": 70, "tcpFlow": 2, "action": "send"},
+        {"ms": 602, "wait": 26, "left": 63, "tcpFlow": 1, "action": "send"},
+        {"ms": 603, "wait": 26, "left": 64, "tcpFlow": 2, "action": "drop"},
+        {"ms": 702, "wait": 45, "left": 90, "tcpFlow": 1, "action": "send"},
+        {"ms": 703, "wait": 45, "left": 90, "tcpFlow": 2, "action": "drop"},
+        {"ms": 803, "wait": 45, "left": 90, "tcpFlow": 2, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Bulk с 07, минимальный бюджет",
+    "steps": [],
+    "queue": {
+      "class": "bulk",
+      "bdp": 18000,
+      "limit": 619008,
+      "size": 1200,
+      "ordered": true,
+      "accepted": 512,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Normal, BDP при 250 Мбит/с и RTT 40 мс",
+    "steps": [],
+    "queue": {
+      "class": "normal",
+      "bdp": 1250000,
+      "limit": 2500000,
+      "size": 1200,
+      "ordered": false,
+      "accepted": 2083,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "drop"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
+  },
+  {
+    "name": "Bulk, ограничение памяти",
+    "steps": [],
+    "queue": {
+      "class": "bulk",
+      "bdp": 8000000,
+      "limit": 4194304,
+      "size": 1200,
+      "ordered": true,
+      "accepted": 3469,
+      "aqm": [
+        {"ms": 0, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 99, "wait": 15, "left": 4, "action": "send"},
+        {"ms": 100, "wait": 8, "left": 4, "action": "send"},
+        {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
+        {"ms": 271, "wait": 7, "left": 7, "action": "send"},
+        {"ms": 400, "wait": 10, "left": 4, "action": "send"},
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+      ]
+    }
+  }
+]

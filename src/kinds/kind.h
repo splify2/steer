@@ -82,6 +82,7 @@ enum kind_key {
      * по ним отказывает разбор v2, где неизвестный или чужой ключ — всегда отказ. */
     KK_CONF   = 1 << 6,
     KK_SUB    = 1 << 7,
+    KK_USERSPACE = 1 << 8,
 };
 
 /* Помощник выхода — процесс, который поднимает супервизор (daemon/helpers.c: `steer supervise` и
@@ -347,10 +348,9 @@ void group_mark_chain(const struct output *o, char *dst, size_t n);
  * метки члена. */
 void group_bal_target(const struct output *m, char *dst, size_t n);
 /* Группа с картой соединений в ядре (compile/balance.c): balance — новые соединения по живым членам;
- * order и latency с именованными членами — ЗАКРЕПЛЕНИЕ: новое соединение — на текущий член, а
+ * order, latency и manual с именованными членами — ЗАКРЕПЛЕНИЕ: новое соединение — на текущий член, а
  * установленное остаётся на том, где началось, пока тот жив (смена члена по задержке или возврат на
- * предпочтительный не рвут соединений). manual — нет: человек, выбравший член, ждёт, что туда уйдёт
- * всё. Пул v1 (безымянные члены без своих меток) — нет: закреплять не за что. */
+ * предпочтительный не рвут соединений). Пул v1 (безымянные члены без своих меток) — нет: закреплять не за что. */
 int group_carded(const struct output *o);
 /* Вес члена balance — 1..GROUP_WEIGHT_MAX (`weights` спеки v2). */
 #define GROUP_WEIGHT_MAX 100
@@ -420,6 +420,11 @@ int group_latency_why(const int *ms, const unsigned char *alive, size_t n, int c
 /* Имя причины, как оно печатается в status: no_measure, unmeasured, fastest, in_tolerance, pending,
  * idle; NULL у GW_NONE — группа никого не выбрала, и поля `why` нет. */
 const char *group_why_name(int why);
+
+/* У interface нет шлюза данного семейства в main (не ошибка чтения и не P2P). */
+int iface_missing_gateway(const struct output *o, int fam);
+/* Выход interface на устройстве с ARP — трафик через шлюз из main, есть он сейчас или нет. */
+int iface_via_gateway(const struct output *o);
 
 /* interface: обфускация транспорта или NULL, если её нет (или выход не interface). */
 const struct out_obfs *iface_obfs(const struct output *o);

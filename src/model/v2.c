@@ -38,6 +38,7 @@
 #include <arpa/inet.h>
 
 #include "spec.h"
+#include "utf8text.h"
 #include "ynode.h"
 #include "check.h"
 #include "grpurl.h"
@@ -172,6 +173,7 @@ static int str_of(struct v2 *x, const struct ynode *n, const char *where, const 
     if (!n || n->kind != YN_SCALAR || ynode_is_null(n))
         return fail(x, n, "spec.want_string", "%s — строка, а не %s", where, shape(n));
     if (!n->str[0]) return fail(x, n, "spec.empty_string", "%s: пустая строка", where);
+    ynode_note_text(n);
     *out = n->str;
     return 0;
 }
@@ -220,7 +222,7 @@ static const struct ynode *item(const struct ynode *n, size_t i) {
 
 /* Число элементов перечня константой не ограничено: массивы под них берутся из арены спеки
  * ровно по n_items. */
-static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
+static int check_items(struct v2 *x, const struct ynode *n, const char *where, int text) {
     if (n && n->kind == YN_MAP)
         return fail(x, n, "spec.want_list", "%s — список [a, b] или одно значение, а не отображение", where);
     size_t k = n_items(n);
@@ -229,8 +231,13 @@ static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
         if (it->kind != YN_SCALAR || ynode_is_null(it) || !it->str[0])
             return fail(x, it, "spec.list_item", "%s: элемент — непустая строка, а не %s", where,
                         it->kind == YN_SCALAR && !ynode_is_null(it) ? "пустая строка" : shape(it));
+        if (text) ynode_note_text(it);
     }
     return 0;
+}
+
+static int items_ok(struct v2 *x, const struct ynode *n, const char *where) {
+    return check_items(x, n, where, 1);
 }
 
 /* Ключи отображения — только из перечня. Перечень раздела — в таблице ключей (v2keys.c), общей с
@@ -484,13 +491,13 @@ static int p_client(struct v2 *x, const struct ynode *key, const struct ynode *v
         snprintf(w, sizeof(w), "%s.uid", where);
         if (!plat()->local_channels)
             return fail(x, ud, "spec.phone_only_uid", "%s: приложения (uid) — только на телефоне", w);
-        if (items_ok(x, ud, w)) return -1;
+        if (check_items(x, ud, w, 0)) return -1;
         for (size_t i = 0; i < n_items(ud); i++) {
             const struct ynode *it = item(ud, i);
             char one[64];
             unsigned lo, hi;
-            snprintf(one, sizeof(one), "uid:%.50s", it->str);
-            if (from_uid_range(one, &lo, &hi) != 0)
+            int len = snprintf(one, sizeof(one), "uid:%s", it->str);
+            if (len < 0 || (size_t)len >= sizeof(one) || from_uid_range(one, &lo, &hi) != 0)
                 return fail(x, it, "spec.bad_uid", "%s: «%s» — не UID приложения (нужно N или N-M)", w, it->str);
             if (lo == 0)
                 return fail(x, it, "spec.uid_root", "%s: uid 0 — это root, то есть само ядро steer и системные демоны; их "
@@ -624,7 +631,7 @@ static int p_list(struct v2 *x, const struct ynode *key, const struct ynode *val
     }
     if ((n = ynode_get(val, "ports"))) {
         snprintf(w, sizeof(w), "%s.ports", where);
-        if (items_ok(x, n, w)) return -1;
+        if (check_items(x, n, w, 0)) return -1;
         /* Один из оставленных пределов (L4_PORTS_MAX, spec.h): порты размножают адреса списка в
          * составном наборе ядра, поэтому число диапазонов ограничено, и отказ называет причину. */
         if (n_items(n) > L4_PORTS_MAX)
@@ -689,6 +696,40 @@ static int cc_list(struct v2 *x, struct spec *s, const struct ynode *v, const ch
             if (!strcmp((*cc)[b], c)) return fail(x, it, "spec.country_twice", "%s: %s указан дважды", w, c);
         memcpy((*cc)[(*ccn)++], c, 3);
     }
+    return 0;
+}
+
+static int parse_tags(struct v2 *x, const struct ynode *v, const char *w, struct tag_list *tags) {
+    if (!v || v->kind != YN_SEQ) return fail(x, v, "spec.want_list", "%s — список строк", w);
+    if (items_ok(x, v, w)) return -1;
+    tags->n = v->len;
+    if (tags->n && !(tags->v = spec_alloc(x->s, tags->n * sizeof(*tags->v))))
+        return fail(x,v,"spec.no_memory","%s: недостаточно памяти",w);
+    for (size_t i = 0; i < tags->n; i++) {
+        const struct ynode *it = item(v,i);
+        if (it->style == YS_PLAIN) {
+            int boolean;
+            const char *s = it->str;
+            char *end = NULL;
+            if (strchr("+-0123456789.", *s)) (void)strtod(s, &end);
+            if (!ynode_bool(it, &boolean) || (end && end != s && !*end))
+                return fail(x,it,"spec.list_item","%s: нужен строковый тег; число или true/false возьмите в кавычки",w);
+        }
+        size_t count = 0;
+        for (const unsigned char *p = (const unsigned char *)it->str; *p;) {
+            size_t len = *p < 128 ? 1 : utf8_multibyte(p);
+            if (!len || ++count > 32 || *p < 32 || *p == 127 || (*p == 0xc2 && p[1] < 0xa0))
+                return fail(x,it,"spec.key_rejected","%s: тег — от 1 до 32 знаков без управляющих",w);
+            p += len;
+        }
+        if (!(tags->v[i] = spec_strdup(x->s, it->str))) return fail(x,it,"spec.no_memory","%s: недостаточно памяти",w);
+    }
+    return 0;
+}
+
+static int tags_match(struct tag_list a, struct tag_list b) {
+    for (size_t i = 0; i < a.n; i++)
+        for (size_t j = 0; j < b.n; j++) if (!strcmp(a.v[i], b.v[j])) return 1;
     return 0;
 }
 
@@ -866,6 +907,10 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         const char *ks = kk->str, *sv;
         snprintf(w, sizeof(w), "%s.%s", where, ks);
         if (!strcmp(ks, "kind")) continue;
+        if (!strcmp(ks, "tags")) {
+            if (parse_tags(x, v, w, &o.tags)) return -1;
+            continue;
+        }
         if (!strcmp(ks, "protocol")) {
             if (!tunnel) return fail(x, kk, "spec.protocol_tunnel_only", "%s: protocol есть только у kind: tunnel", where);
             continue;
@@ -874,8 +919,14 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             /* Кто завёл выход: пишет только подготовленная спека (spec_prepare), человек — нет. */
             if (!s->prepared) return fail(x, kk, "spec.owner_plugin_only", "%s: owner пишет только плагин — в спеке человека его нет", where);
             if (want_map(x, v, w)) return -1;
-            static const char *const OK[] = { "plugin", "out", "kind", "keys", NULL };
+            static const char *const OK[] = { "plugin", "out", "kind", "keys", "verdict_ttl", "canonical_members", NULL };
             if (keys_in(x, v, w, OK)) return -1;
+            ynode_bool(ynode_get(v,"canonical_members"), &o.canonical_members);
+            long ttl = 0;
+            const struct ynode *tn = ynode_get(v,"verdict_ttl");
+            if (tn && (ynode_long(tn,&ttl) || ttl < 1 || ttl > 3600))
+                return fail(x,tn,"spec.owner_plugin_only","%s: неверный verdict_ttl",w);
+            o.verdict_ttl = (unsigned)ttl;
             const char *op, *oo = NULL;
             char w2[160];
             snprintf(w2, sizeof(w2), "%s.plugin", w);
@@ -1016,9 +1067,10 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
                 else if (!strcmp(sv, "manual")) o.grp.pick = PICK_MANUAL;
                 else if (!strcmp(sv, "balance")) o.grp.pick = PICK_BALANCE;
                 else return fail(x, v, "spec.pick_bad", "%s: «%s» — нужен order, latency, manual или balance", w, sv);
+            } else if (!strcmp(ks, "members_tags")) {
+                if (parse_tags(x, v, w, &o.grp.members_tags)) return -1;
             } else if (!strcmp(ks, "members")) {
                 if (items_ok(x, v, w)) return -1;
-                if (!n_items(v)) return fail(x, v, "spec.group_no_members", "%s: у группы нет членов", w);
                 x->out_members[idx] = v;
             } else if (!strcmp(ks, "default")) {
                 if (str_of(x, v, w, &sv)) return -1;
@@ -1062,7 +1114,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             } else {
                 /* weights — число на каждого члена, по порядку members; сколько членов, станет
                  * известно во втором проходе — там и сверяется длина. */
-                if (items_ok(x, v, w)) return -1;
+                if (check_items(x, v, w, 0)) return -1;
                 for (size_t i2 = 0; i2 < n_items(v); i2++)
                     if (long_k(x, item(v, i2), w, v2key_out_find("weights", W_GROUP), &lv)) return -1;
                 x->out_weights[idx] = v;         /* веса ложатся в группу во втором проходе */
@@ -1080,6 +1132,11 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             return fail(x, kk, "spec.key_owner_only", "%s: ключ %s есть только у %s", where, ks, kkey->owner);
         if (!strcmp(ks, "obfs")) {
             if (p_obfs(x, v, o.name, &k.obfs)) return -1;
+        } else if (!strcmp(ks, "userspace")) {
+            if (str_of(x, v, w, &sv)) return -1;
+            if (strlen(sv) >= sizeof k.userspace || !*sv)
+                return fail(x, v, "spec.awg_mode", "%s: нужен auto, required или off", w);
+            strcpy(k.userspace, sv);
         } else if (!strcmp(ks, "conf")) {
             if (str_of(x, v, w, &sv) || path_of(x, v, w, sv, k.conf, sizeof(k.conf))) return -1;
         } else if (!strcmp(ks, "strategy")) {
@@ -1099,7 +1156,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         return fail(x, x->out_prefix[idx], "spec.prefix_routed_only", "%s: prefix — префикс хоста, он есть только у ipv6: routed",
                     where);
     if (group) {
-        if (!x->out_members[idx]) return fail(x, val, "spec.group_needs_members", "%s: у группы нужен members", where);
+        if (!x->out_members[idx] && !o.grp.members_tags.n) return fail(x, val, "spec.group_needs_members", "%s: у группы нужен members или members_tags", where);
         if (lat_key && o.grp.pick != PICK_LATENCY)
             return fail(x, lat_key, "spec.latency_only", "%s: %s — замер задержки, он есть только у pick: latency", where,
                         lat_key->str);
@@ -1176,6 +1233,132 @@ static int group_cycle(const struct spec *s, int at, int *state, int *path, int 
     return 0;
 }
 
+/* Ключ экземпляра — выход подписки и множество допустимых стран группы, не порядок
+ * кодов в YAML. Последняя позиция — отсутствие флага (допустимо при одном exclude).
+ * Короткое имя годится и для IFNAMSIZ; равенство подтверждаем полным ключом. */
+enum { CC_CODES = 26 * 26, CC_COUNT = CC_CODES + 1, CC_INSTANCES = 32 };
+static int cc_slot(const char *cc) {
+    return (cc[0] - 'A') * 26 + cc[1] - 'A';
+}
+
+/* Копируем уже проверенные ключи, заменяя только фильтр стран. Пересечение
+ * без флага выражается одним only, с флагом «страна неизвестна допустима» — exclude.
+ * Пустое пересечение НЕ пишется как only: [] (это значило бы «все»). */
+static int instance_keys(struct v2 *x, struct output *o, const struct ynode *keys,
+                         const unsigned char group[CC_COUNT]) {
+    const struct plugin_kind *pk = out_plugin_kind(o);
+    const struct ynode *only = ynode_get(keys,"only"), *exclude = ynode_get(keys,"exclude");
+    unsigned char allow[CC_COUNT];
+    memset(allow, !n_items(only), sizeof allow);
+    for (int pass = 0; pass < 2; pass++) {
+        const struct ynode *list = pass ? exclude : only;
+        for (size_t j = 0; j < n_items(list); j++) {
+            const char *cc = item(list,j)->str;
+            if (!cc || strlen(cc) != 2 || strspn(cc,"ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 2)
+                return fail(x,item(list,j),"spec.bad_country","%s: нужен двухбуквенный код страны",o->name);
+            allow[cc_slot(cc)] = !pass;
+        }
+    }
+    for (size_t j = 0; j < CC_COUNT; j++) allow[j] &= group[j];
+    if (!memchr(allow,1,sizeof allow)) {
+        /* Тип туннеля известен: недоступный член не должен ломать over или отнимать
+         * IPv6 у всей группы. Помощник при этом не запускается. */
+        unsigned caps = out_caps(o);
+        if (out_make_unavail(x->s,o,"фильтры стран группы и подписки не пересекаются",NULL,pk->name)) return -1;
+        o->plg.unavailable_caps = caps;
+        return 0;
+    }
+
+    struct ynode *map = yn_new(x,keys,YN_MAP,keys->len+1);
+    if (!map) return -1;
+    map->len = 0;
+    for (size_t i = 0; i < keys->len; i++) {
+        const char *k = ynode_key_at(keys,i)->str;
+        if (!strcmp(k,"only") || !strcmp(k,"exclude")) continue;
+        memcpy(map->items + 2*map->len++, keys->items + 2*i, 2*sizeof(*map->items));
+    }
+    size_t n = 0;
+    for (int j = 0; j < CC_CODES; j++) n += allow[j] != allow[CC_CODES];
+    if (n) {
+        struct ynode *key = yn_new(x,keys,YN_SCALAR,0), *seq = yn_new(x,keys,YN_SEQ,n);
+        if (!seq || !key) return -1;
+        key->str = allow[CC_CODES] ? "exclude" : "only"; key->len = strlen(key->str);
+        map->items[2*map->len] = key; map->items[2*map->len++ + 1] = seq;
+        seq->len = 0;
+        for (int j = 0; j < CC_CODES; j++) if (allow[j] != allow[CC_CODES]) {
+            char cc[3] = { 'A'+j/26, 'A'+j%26, 0 };
+            struct ynode *v = yn_new(x,keys,YN_SCALAR,2);
+            if (!v || !(v->str = spec_strdup(x->s,cc))) return -1;
+            v->style = YS_DOUBLE;
+            seq->items[seq->len++] = v;
+        }
+    }
+    char etc[256], conf[512], *json;
+    plugin_etc(etc,sizeof etc);
+    snprintf(conf,sizeof conf,"%s/conf/%s",etc,pk->owner->id);
+    const struct ynode *at = NULL;
+    if (plugin_keys_check(pk,map,x->base,conf,&json,&at,x->e)) return wrap_in(x,at ? at : keys,o->name);
+    o->plg.keys_json = spec_strdup(x->s,json);
+    free(json);
+    return o->plg.keys_json ? 0 : -1;
+}
+
+static int country_instances(struct v2 *x) {
+    struct spec *s = x->s;
+    size_t original = s->out_n;
+    const unsigned char *masks[CC_INSTANCES];
+    for (size_t i = 0; i < original; i++) {
+        const struct group_cfg *g = out_group(&s->out[i]);
+        if (!g || (!g->ccsel.only_n && !g->ccsel.cc_n)) continue;
+        unsigned char mask[CC_COUNT];
+        memset(mask, !g->ccsel.only_n, sizeof mask);
+        for (size_t j = 0; j < g->ccsel.only_n; j++) mask[cc_slot(g->ccsel.only[j])] = 1;
+        for (size_t j = 0; j < g->ccsel.cc_n; j++) mask[cc_slot(g->ccsel.cc[j])] = 0;
+        /* members лежит в арене, а сам sp->out может переехать при добавлении. */
+        unsigned *members = g->members;
+        size_t mn = g->members_n;
+        for (size_t k = 0; k < mn; k++) {
+            size_t base = members[k];
+            const struct plugin_kind *pk = out_plugin_kind(&s->out[base]);
+            if (!pk || !pk->proto || !ynode_get(x->out_pm[base],"subscription")) continue;
+            const struct ynode *props = ynode_get(pk->schema,"properties");
+            if (!ynode_get(props,"only") || !ynode_get(props,"exclude") || pk->res_ports || pk->res_queues || pk->expand.prog)
+                return fail(x,x->out_key[i],"spec.country_instance_kind","%s: вид %s не поддерживает отдельный экземпляр подписки с фильтром стран",s->out[i].name,pk->name);
+            struct output o = s->out[base];
+            uint32_t h = 2166136261u;
+            for (const char *p=o.name; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+            for (size_t j=0; j<sizeof mask; j++) h = (h ^ mask[j]) * 16777619u;
+            char name[16]; snprintf(name,sizeof name,"sc%08x",h);
+            int idx = out_idx(s,name);
+            if (idx >= 0 && (size_t)idx >= original && !strcmp(out_member_name(&s->out[idx]),o.name) &&
+                !memcmp(mask,masks[idx-original],sizeof mask)) { members[k]=(unsigned)idx; continue; }
+            for (size_t j=0; idx<0 && j<s->out_n; j++) if (!strcmp(name,s->out[j].device)) idx=(int)j;
+            if (idx >= 0) return fail(x,x->out_key[i],"spec.country_instance_collision","%s: служебное имя или устройство %s уже занято",s->out[i].name,name);
+            if (s->out_n-original >= CC_INSTANCES)
+                return fail(x,x->out_key[i],"spec.country_instance_limit","%s: нужно более %d экземпляров подписок по странам; сократите число разных фильтров",s->out[i].name,CC_INSTANCES);
+            unsigned char *saved = spec_alloc(s,sizeof mask);
+            const char *origin = spec_strdup(s,o.name);
+            if (!saved || !origin || v2_room(x,s->out_n+1) || spec_reserve_out(s,s->out_n+1)) goto oom;
+            memcpy(saved,mask,sizeof mask); masks[s->out_n-original]=saved;
+            snprintf(o.name,sizeof o.name,"%s",name); snprintf(o.device,sizeof o.device,"%s",name);
+            o.tags = (struct tag_list){0}; o.on_fail = FAIL_DROP;
+            /* Префикс LAN принадлежит исходному донору, а не второй сессии подписки. */
+            if (o.ipv6 == OUT_V6_ROUTED) { o.ipv6 = OUT_V6_NAT; o.v6pfx_given = 0; o.v6pfx=(struct v6pfx){0}; }
+            if (instance_keys(x,&o,x->out_pm[base],mask)) {
+                if (x->e->msg[0]) return -1;
+                goto oom;
+            }
+            o.plg.derived_from = origin;
+            x->out_key[s->out_n] = x->out_key[base];
+            members[k] = (unsigned)s->out_n;
+            s->out[s->out_n++] = o;
+        }
+    }
+    return 0;
+oom:
+    return fail(x,NULL,"spec.no_memory","недостаточно памяти для экземпляров подписок");
+}
+
 static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned char *sealed);
 
 /* Второй проход: ссылки выходов друг на друга. */
@@ -1189,7 +1372,11 @@ static int p_outputs_links(struct v2 *x) {
         if (!out_group(o)) continue;
         const struct ynode *mn = x->out_members[i];
         /* Массивы группы (члены, веса, «жив», замеры) — из арены ровно на число членов. */
-        if (group_members_alloc(s, &o->grp, n_items(mn)) != 0)
+        size_t cap = n_items(mn);
+        for (size_t j = 0; o->grp.members_tags.n && j < s->out_n; j++)
+            cap += i != j && tags_match(o->grp.members_tags, s->out[j].tags);
+        if (!cap) return fail(x, x->out_key[i], "spec.group_no_members", "outputs.%s: у группы нет членов после отбора", o->name);
+        if (group_members_alloc(s, &o->grp, cap) != 0)
             return fail(x, mn, "spec.no_memory", "outputs.%s.members: недостаточно памяти для спеки (%zu членов)",
                         o->name, n_items(mn));
         for (size_t k = 0; k < n_items(mn); k++) {
@@ -1203,6 +1390,13 @@ static int p_outputs_links(struct v2 *x) {
                     return fail(x, it, "spec.member_twice", "outputs.%s.members: %s указан дважды", o->name, it->str);
             o->grp.members[o->grp.members_n++] = (unsigned)m;
         }
+        o->grp.explicit_n = o->grp.members_n;
+        for (size_t j = 0; o->grp.members_tags.n && j < s->out_n; j++) {
+            if (i == j || !tags_match(o->grp.members_tags, s->out[j].tags)) continue;
+            size_t k = 0;
+            while (k < o->grp.explicit_n && o->grp.members[k] != j) k++;
+            if (k == o->grp.explicit_n) o->grp.members[o->grp.members_n++] = (unsigned)j;
+        }
         const struct ynode *dn = x->out_default[i];
         if (dn) {
             for (size_t b = 0; b < o->grp.members_n; b++)
@@ -1213,15 +1407,16 @@ static int p_outputs_links(struct v2 *x) {
                 return fail(x, dn, "spec.default_manual_only", "outputs.%s.default: default есть только у pick: manual", o->name);
         }
         const struct ynode *wn = x->out_weights[i];
-        if (wn && n_items(wn) != o->grp.members_n)
+        if (wn && n_items(wn) != o->grp.explicit_n)
             return fail(x, wn, "spec.weights_count", "outputs.%s.weights: весов %zu, а членов %zu — по весу на каждого члена, "
-                        "по порядку members", o->name, n_items(wn), o->grp.members_n);
+                        "по порядку members", o->name, n_items(wn), o->grp.explicit_n);
         for (size_t k = 0; wn && k < n_items(wn); k++) {
             long lv = 0;
             ynode_long(item(wn, k), &lv);        /* значение уже проверено в первом проходе */
             o->grp.weight[k] = (unsigned char)lv;
         }
     }
+    if (!(s->load_flags & LOAD_HUMAN) && country_instances(x)) return -1;
     int *state = calloc(s->out_n ? s->out_n : 1, sizeof(int));
     int *path = malloc((s->out_n + 1) * sizeof(int));
     unsigned char *sealed = calloc(s->out_n ? s->out_n : 1, 1);
@@ -1263,7 +1458,7 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
         for (size_t k = 0; k < o->grp.members_n; k++) {
             const struct output *m = spec_out(s, o->grp.members[k]);
             if (!out_group(m) && !out_has_device(m))
-                return fail(x, item(mn, k), "spec.member_no_device", "outputs.%s.members: %s — kind: %s, у него нет устройства, "
+                return fail(x, k < n_items(mn) ? item(mn, k) : x->out_key[i], "spec.member_no_device", "outputs.%s.members: %s — kind: %s, у него нет устройства, "
                             "выбирать группе нечего", o->name, m->name, out_kind_name(m));
         }
     }
@@ -1305,17 +1500,6 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
             progress = 1;
         }
     }
-    return 0;
-}
-
-/* Есть ли среди выбора группы (сама она или вложенные по цепочке) pick: balance. */
-static int reaches_balance(const struct spec *s, const struct output *o, int depth) {
-    const struct group_cfg *g = out_group(o);
-    if (!g || (size_t)depth > s->out_n) return 0;      /* группы без кругов вкладываются не глубже, чем их всего */
-    if (g->pick == PICK_BALANCE) return 1;
-    for (size_t k = 0; k < g->members_n; k++)
-        if (spec_is_named(g->members[k]) && reaches_balance(s, &s->out[g->members[k]], depth + 1))
-            return 1;
     return 0;
 }
 
@@ -1477,6 +1661,11 @@ static int p_dns(struct v2 *x, const struct ynode *n) {
     }
     if ((v = ynode_get(n, "mesh_clients")) && bool_of(x, v, "dns.mesh_clients", &s->dns.mesh_clients))
         return -1;
+    if ((v = ynode_get(n, "export_map"))) {
+        int enabled;
+        if (bool_of(x, v, "dns.export_map", &enabled)) return -1;
+        s->dns.map_disabled = !enabled;
+    }
     if ((v = ynode_get(n, "traceroute_hops")) && bool_of(x, v, "dns.traceroute_hops", &s->traceroute_hops))
         return -1;
     if ((v = ynode_get(n, "cache")) && long_sk(x, v, "dns.cache", V2S_DNS, "cache", &s->dns.cache)) return -1;
@@ -1785,9 +1974,8 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
             r->dns = (unsigned)(++s->dns.up_n);
         } else {
             if (str_of(x, v, w, &sv)) return -1;
-            size_t u = 0;
-            while (u < s->dns.up_n && strcmp(s->dns.up[u].name, sv)) u++;
-            if (u == s->dns.up_n) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
+            int u = up_named(s, sv);
+            if (u < 0) return fail(x, v, "spec.rule_upstream_missing", "правило %s: апстрима «%s» нет в dns.upstreams", rn, sv);
             r->dns = (unsigned)(u + 1);
         }
     }
@@ -1933,9 +2121,11 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
                             rn, out_kind_name(o), kind_of(o)->lan_only);
         /* balance у правил на сам телефон: разметка там — на хуке output в цепочке type route, и
          * перемаршрутизация после метки члена из перехода по карте на телефоне не проверена. Пока —
-         * честный отказ. */
-        for (size_t i = 0; i < refs_n; i++)
-            if (x->cl[refs[i]].local && reaches_balance(s, o, 0)) {
+         * честный отказ. group_seal запрещает balance внутри группы с другим
+         * pick, поэтому достаточно проверить сам выход. */
+        const struct group_cfg *g = out_group(o);
+        for (size_t i = 0; g && g->pick == PICK_BALANCE && i < refs_n; i++)
+            if (x->cl[refs[i]].local) {
                 unsup(x, outn, "spec.unsup_balance_phone", "правило %s: pick: balance для трафика самого телефона (uid, self)", rn);
                 break;
             }
@@ -1972,73 +2162,74 @@ static int plugin_refs_pass(struct v2 *xx) {
     return 0;
 }
 
-static struct v2 x;
-static int v2_parse_doc(const struct ydoc *d, struct spec *s, struct err *e);
+static int v2_parse_doc(struct v2 *x);
 
 int spec_parse_v2(const struct ydoc *d, struct spec *s, struct err *e) {
-    int rc = v2_parse_doc(d, s, e);
-    /* Рабочие массивы разбора (узлы выходов, признаки клиентов) — по числу записей спеки; отдаются
-     * здесь, на любом из выходов с отказом. */
-    free(x.out_key); free(x.out_over); free(x.out_members); free(x.out_default);
-    free(x.out_weights); free(x.out_ipv6); free(x.out_prefix); free(x.out_pm); free(x.cl);
-    memset(&x, 0, sizeof(x));
+    /* У каждого разбора свои узлы и отложенные ошибки. Буфер пути и
+     * диагностику держим вне стека, как и растущие массивы. */
+    struct v2 *x = calloc(1, sizeof(*x));
+    if (!x) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для разбора спеки");
+    x->d = d;
+    x->s = s;
+    x->e = e;
+    int rc = v2_parse_doc(x);
+    free(x->out_key); free(x->out_over); free(x->out_members); free(x->out_default);
+    free(x->out_weights); free(x->out_ipv6); free(x->out_prefix); free(x->out_pm); free(x->cl);
+    free(x);
     if (rc == 0) rc = check_mark_slots(s, e);
     return rc;
 }
 
-static int v2_parse_doc(const struct ydoc *d, struct spec *s, struct err *e) {
-    /* x — файловый static (объявлен выше): struct v2 маленький, но его массивы растут, и
-     * обёртка отдаёт их на любом из выходов с отказом. */
-    memset(&x, 0, sizeof(x));
-    x.d = d;
-    x.s = s;
-    x.e = e;
-    base_of(&x, ydoc_name(d));
+static int v2_parse_doc(struct v2 *x) {
+    const struct ydoc *d = x->d;
+    struct spec *s = x->s;
+    struct err *e = x->e;
+    base_of(x, ydoc_name(d));
     const struct ynode *root = ydoc_root(d), *v;
-    if (want_map(&x, root, "спека v2") || keys_known(&x, root, "спеке", V2S_TOP)) return -1;
+    if (want_map(x, root, "спека v2") || keys_known(x, root, "спеке", V2S_TOP)) return -1;
     long ver = 0;
     v = ynode_get(root, "version");
-    if (!v) return fail(&x, root, "spec.no_version", "нет version: 2");
+    if (!v) return fail(x, root, "spec.no_version", "нет version: 2");
     if (ynode_long(v, &ver) != 0 || ver != 2)
-        return fail(&x, v, "spec.version_unsupported", "version %s не поддерживается (эта сборка понимает 2)", v->str ? v->str : "?");
+        return fail(x, v, "spec.version_unsupported", "version %s не поддерживается (эта сборка понимает 2)", v->str ? v->str : "?");
 
-    if ((v = ynode_get(root, "lan")) && p_lan(&x, v)) return -1;
+    if ((v = ynode_get(root, "lan")) && p_lan(x, v)) return -1;
     if ((v = ynode_get(root, "clients"))) {
-        if (want_map(&x, v, "clients")) return -1;
+        if (want_map(x, v, "clients")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_client(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+            if (p_client(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
     }
-    x.clients_named = s->client_n;
+    x->clients_named = s->client_n;
     if ((v = ynode_get(root, "lists"))) {
-        if (want_map(&x, v, "lists")) return -1;
+        if (want_map(x, v, "lists")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_list(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+            if (p_list(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
     }
-    x.lists_named = s->list_n;
+    x->lists_named = s->list_n;
     if ((v = ynode_get(root, "outputs"))) {
-        if (want_map(&x, v, "outputs")) return -1;
+        if (want_map(x, v, "outputs")) return -1;
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_output(&x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
-        if (p_outputs_links(&x)) return -1;
+            if (p_output(x, ynode_key_at(v, i), ynode_val_at(v, i))) return -1;
+        if (p_outputs_links(x)) return -1;
     }
-    if ((v = ynode_get(root, "dns")) && p_dns(&x, v)) return -1;
+    if ((v = ynode_get(root, "dns")) && p_dns(x, v)) return -1;
     if ((v = ynode_get(root, "rules"))) {
         if (!ynode_is_null(v) && v->kind != YN_SEQ)
-            return fail(&x, v, "spec.rules_shape", "rules — список правил «- { to: …, out: … }», а не %s", shape(v));
+            return fail(x, v, "spec.rules_shape", "rules — список правил «- { to: …, out: … }», а не %s", shape(v));
         for (size_t i = 0; i < ynode_len(v); i++)
-            if (p_rule(&x, ynode_at(v, i), i)) return -1;
+            if (p_rule(x, ynode_at(v, i), i)) return -1;
     }
-    if (plugin_refs_pass(&x)) return -1;
+    if (plugin_refs_pass(x)) return -1;
     /* Петля в локальную сеть, устройство дважды в группе, подложка — общие с v1 (check.c). */
     int bad = -1;
     if (spec_check_outputs(s, "over", &bad, e) != 0)
-        return bad >= 0 && (size_t)bad < s->out_n && x.out_key[bad] ? wrap(&x, x.out_key[bad]) : -1;
-    if (x.un_node)
+        return bad >= 0 && (size_t)bad < s->out_n && x->out_key[bad] ? wrap(x, x->out_key[bad]) : -1;
+    if (x->un_node)
     {
         /* Код и подстановки — у самого места, а текст — с общей приставкой. */
-        struct err t = x.un;
-        snprintf(t.msg, sizeof(t.msg), "ещё не поддерживается в этой версии ядра steer: %.900s", x.un.msg);
-        return ynode_errc(e, x.d, x.un_node, &t);
+        struct err t = x->un;
+        snprintf(t.msg, sizeof(t.msg), "ещё не поддерживается в этой версии ядра steer: %.900s", x->un.msg);
+        return ynode_errc(e, x->d, x->un_node, &t);
     }
     return 0;
 }

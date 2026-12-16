@@ -1,0 +1,8 @@
+Zapret-Manager — Copyright 2026 StressOzz, Apache-2.0 (licenses/Apache-2.0.txt).
+https://github.com/StressOzz/Zapret-Manager
+
+This product includes software developed by StressOzz
+(https://github.com/StressOzz/Zapret-Manager).
+
+Встроенный загрузочный профиль WARP взят из ZapretManager_LuCI.sh
+(AWG_BOOT_PRIV, AWG_WARP_PEER, AWG_BOOT_IP). Значения перенесены в wbreg.c.

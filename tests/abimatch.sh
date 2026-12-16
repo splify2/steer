@@ -46,10 +46,40 @@ mk() {   # mk ВЫХОД ОПЦИИ… — собрать вариант пла�
 }
 st() { rm -rf "$tmp/st"; mkdir -p "$tmp/st"; STEER_STATE_DIR="$tmp/st"; export STEER_STATE_DIR; }
 
+# Прямая сверка net1 до main, в том числе с тем же minor и коротким qc_cfg.
+if [ "$(uname -m)" = x86_64 ]; then
+    echo 'int main(void) { return 42; }' > "$tmp/main.c"
+    inc="$(make -s --no-print-directory print-inc)"
+    cc $inc -Wall -Wextra -Werror tests/abi/netfirst.c -pthread -o "$tmp/netfirst" || exit 2
+    check "net1: однократная инициализация при одновременном вызове" 1 "$("$tmp/netfirst")"
+    cc $inc -c src/net1/s2pnet.c -o "$tmp/net.o" || exit 2
+    for fp in "$(awk '$1 == "1.9.10" {print $3}' build/net1/abi.lst)" e4b4d7d54aab128e e4983fb090285882; do
+        printf '#include "s2pnet.h"\n#define s2p_net_fingerprint_calc() UINT64_C(0x%s)\n' "$fp" > "$tmp/config.h"
+        cc $inc -include "$tmp/config.h" src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+        report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+        check "net1: отказ до входа в main" 2 "$rc"
+        has "net1: отпечаток несовместимого плагина" "$report" "у плагина $fp"
+    done
+    cc $inc src/net1/s2pcheck.c "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+    report="$(STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+    check "net1: проба своей версии" 0 "$rc"
+    n1cur=$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)
+    has "net1: отпечаток из реестра" "$report" "$(awk -v v="$n1cur" '$1==v {print $3}' build/net1/abi.lst)) подходит"
+    # У net.o правильные версия и отпечаток, но нет новых экспортов net1.
+    for entry in vless:SL_FULL warpbox:wb_json_string; do
+        name=${entry%:*}
+        sym=${entry#*:}
+        cc $inc -DSTEER_NET1_PLUGIN_"$name" -D"$sym=s2p_$sym" src/net1/s2pcheck.c \
+            "$tmp/main.c" "$tmp/net.o" -pthread -o "$tmp/probe" || exit 2
+        report="$(LD_BIND_NOW=1 STEER_LIB_PROBE=1 "$tmp/probe" 2>&1)"; rc=$?
+        check "net1: $name отвергает неполную библиотеку" 2 "$rc"
+        has "net1: назван недостающий экспорт для $name" "$report" "нет s2p_$sym"
+    done
+fi
+
 # Моды plugin.c: 0 ok, 1 крах в init, 2 отказ init, 3 крах таймера, 4 зависание таймера, 5 крах health,
 # 6 зависание health, 7 крах on_event, 8 abort в health.
 mk "$tmp/ok.so"
-mk "$tmp/manifest-probe.so" -DMANIFEST_CONSTRUCTOR_PROBE
 mk "$tmp/major2.so" -DABI_MAJOR=2
 mk "$tmp/minor5.so" -DABI_MINOR=5
 mk "$tmp/fp.so" -DFP_XOR=0x100
@@ -70,30 +100,6 @@ needed="$(readelf -d "$tmp/ok.so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr 
 case "$needed" in *libsteer*) check "плагин без DT_NEEDED на libsteer*" "" "$needed" ;; *) check "плагин без DT_NEEDED на libsteer*" 1 1 ;; esac
 exports="$(nm -D --defined-only "$tmp/ok.so" | awk '$2 ~ /^[TDBR]$/ {print $3}' | tr '\n' ' ')"
 check "плагин экспортирует один символ" "steer_plugin_v1_entry " "$exports"
-
-# Existing manifests must be admitted before native entry/init. Bare .so loading
-# remains a legacy API; the future provider loader must not inherit that exception.
-for manifest in \
-    '{"schema":2}' \
-    '{"schema":"1"}' \
-    '{}' \
-    '{"schema":1,"compat":{"steer-provider-api":"^1.0"}}' \
-    '{broken'; do
-    printf '%s\n' "$manifest" > "$tmp/plugin.json"
-    st
-    out="$("$HOST" "$tmp/manifest-probe.so" abitest load 2>&1)"
-    has "unsupported manifest fails before native entry: $manifest" "$out" "LOAD rc=-1 state=2"
-    case "$out" in *"INIT abi="*) check "manifest rejection does not call init" 0 1 ;;
-        *) check "manifest rejection does not call init" 1 1 ;; esac
-    case "$out" in *"MANIFEST_CONSTRUCTOR_RAN"*) check "manifest rejection precedes dlopen" 0 1 ;;
-        *) check "manifest rejection precedes dlopen" 1 1 ;; esac
-done
-printf '{"schema":1}\n' > "$tmp/plugin.json"
-st
-out="$("$HOST" "$tmp/manifest-probe.so" abitest load 2>&1)"
-has "legacy schema still loads" "$out" "LOAD rc=0 state=1"
-has "constructor probe is observable for accepted manifest" "$out" "MANIFEST_CONSTRUCTOR_RAN"
-rm "$tmp/plugin.json"
 
 # ---- 2-3. загрузка и вызовы хоста --------------------------------------------------------------
 st
@@ -122,6 +128,7 @@ has "ctl: неизвестная команда" "$out" "CTL-UNKNOWN -1"
 has "nft_rule вне emit — отказ" "$out" "NFT-OUTSIDE rc=-1"
 has "emit: событие дошло подписчику с полями" "$out" 'SUB {"v":1,"ev":"abievent","a":1,"b":"x"}'
 has "emit: пустые поля" "$out" 'SUB {"v":1,"ev":"abiempty"}'
+has "emit: пробелы в пустом объекте" "$out" 'SUB {"v":1,"ev":"abispace"}'
 has "emit: NULL вместо полей" "$out" 'SUB {"v":1,"ev":"abinull"}'
 has "emit: плохое имя и перевод строки — отказ" "$out" "EMIT-EV 0 -1 0 0 -1"
 has "on_event получил событие подписки" "$out" 'EVENT {"v":1,"ev":"abievent","a":1,"b":"x"}'
@@ -166,6 +173,12 @@ r="$(load "$tmp/нет.so" abitest)"
 has "нет файла" "$r" "нет файла"
 r="$(load "$tmp/ok.so" abitest 1.0.0)"
 has "годный: loaded в status" "$r" '"plugins_so":[{"id":"abitest","state":"loaded","crashes":0,"version":"1.0.0"}]'
+
+out="$("$HOST" "$tmp/ok.so" abitest watchdog 2>&1)"
+has "сторож: срок принадлежит текущему вызову" "$out" 'WATCH done'
+has "сторож: время без знакового переполнения" "$out" 'CLOCK ok'
+out="$(LC_ALL=C ABI_NO_THREAD=1 "$HOST" "$tmp/ok.so" abitest load 2>&1)"
+has "сторож: причина отказа pthread_create" "$out" 'сторожевой поток не создан: Resource temporarily unavailable'
 
 # ---- 6. падения, журнал, отключение ------------------------------------------------------------------
 crash_of() {   # crash_of ФАЙЛ СЦЕНАРИЙ — одна жизнь процесса; код выхода в $rc, вывод в $out

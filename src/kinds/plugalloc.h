@@ -16,7 +16,7 @@ struct pal { struct pal_ent *e; size_t n; };
 
 
 void pal_free(struct pal *a);
-/* Прочитать alloc.json (нет файла — пусто). 0 / -1 (нет памяти). */
+/* Прочитать alloc.json (нет файла — пусто). 0 / -1 (ошибка чтения, формата или памяти). */
 int pal_load(struct pal *a);
 /* Записать alloc.json атомарно. 0 / -1. */
 int pal_save(const struct pal *a);

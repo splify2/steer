@@ -148,7 +148,8 @@ int h3d_status(const uint8_t *blk, size_t n) {
             int64_t idx = qp_dint(blk, n, &i, 6);
             if (idx < 0 || !(b & 0x40) || idx > 98) return -1;   /* T = 0 — динамическая таблица */
             int s = static_status(idx);
-            if (s && !status) status = s;
+            if (s && status) return -1;
+            if (s) status = s;
             continue;
         }
         int is_status = 0;
@@ -159,7 +160,7 @@ int h3d_status(const uint8_t *blk, size_t n) {
         } else if ((b & 0xE0) == 0x20) {             /* литерал с именем строкой: 001 N H длина(3) */
             int nh = (b & 0x08) != 0;
             int64_t nl = qp_dint(blk, n, &i, 3);
-            if (nl < 0 || (size_t)nl > n - i) return -1;
+            if (nl < 0 || (uint64_t)nl > n - i) return -1;
             is_status = !nh && nl == 7 && memcmp(blk + i, ":status", 7) == 0;
             i += (size_t)nl;
         } else {
@@ -168,8 +169,9 @@ int h3d_status(const uint8_t *blk, size_t n) {
         if (i >= n) return -1;
         int vh = (blk[i] & 0x80) != 0;
         int64_t vl = qp_dint(blk, n, &i, 7);
-        if (vl < 0 || (size_t)vl > n - i) return -1;
-        if (is_status && !status) {
+        if (vl < 0 || (uint64_t)vl > n - i) return -1;
+        if (is_status) {
+            if (status) return -1;
             int v = h2d_status_value(blk + i, (size_t)vl, vh);   /* Хаффман тот же, что у HPACK */
             if (v < 100 || v > 599) return -1;
             status = v;
@@ -191,7 +193,7 @@ static int bad(const char **why, uint64_t *err, const char *w, uint64_t e) {
 
 int h3d_response(uint8_t *rx, size_t n, int fin, int *status, size_t *blen, const char **why, uint64_t *err) {
     size_t i = 0, total = 0;
-    int have = 0, st = 0;
+    int have = 0, st = 0, trailers = 0;
     while (i < n) {
         uint64_t t = 0, l = 0;
         size_t k = h3d_varint_get(rx + i, n - i, &t);
@@ -208,9 +210,14 @@ int h3d_response(uint8_t *rx, size_t n, int fin, int *status, size_t *blen, cons
                 if (s < 0) return bad(why, err, "заголовки ответа нарушают QPACK", H3D_E_QPACK_DECOMPRESSION);
                 if (s == 0) return bad(why, err, "в ответе нет :status", H3D_E_MESSAGE_ERROR);
                 if (s >= 200) { have = 1; st = s; }  /* 1xx — промежуточный, окончательный впереди */
+            } else {
+                if (trailers || h3d_status(p, (size_t)l) != 0)
+                    return bad(why, err, "неверные завершающие поля ответа", H3D_E_MESSAGE_ERROR);
+                trailers = 1;
             }
-            break;                                   /* трейлеры — не читаем */
+            break;
         case H3D_DATA:
+            if (trailers) return bad(why, err, "тело после завершающих полей", H3D_E_FRAME_UNEXPECTED);
             if (!have) return bad(why, err, "тело ответа раньше заголовков", H3D_E_FRAME_UNEXPECTED);
             total += (size_t)l;
             if (total > H3D_MSG_MAX) return bad(why, err, "тело ответа длиннее сообщения DNS", H3D_E_MESSAGE_ERROR);

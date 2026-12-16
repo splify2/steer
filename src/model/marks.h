@@ -108,6 +108,16 @@
  *     (registry_assign). */
 #define STEER_MARK_FIELD_MAX ((1u << STEER_MARK_BITS) - 1u)
 #define STEER_MARK_NEIGHBOURS 0x00ff0000u
+/* При автоматическом приёме mesh на роутере нельзя даже временно занимать биты TS:
+ * ts-forward очистит их до postrouting_guard и до маскарадинга. Маску сравнения RPDB,
+ * номера таблиц и стандартный режим не меняем; выдаём значения из непересекающейся части. */
+static inline unsigned spec_mark_write_mask(const struct spec *sp) {
+    return sp->dns.mesh_clients && plat()->lan_devs_persist ? STEER_MARK_MASK & ~STEER_MARK_NEIGHBOURS : STEER_MARK_MASK;
+}
+static inline unsigned mesh_mark_slots(unsigned mask) {
+    unsigned n = 1u << __builtin_popcount(mask);
+    return n > 1 ? n - 2 : 0; /* ноль и служебное значение ingress */
+}
 /* Младшие биты поля, которые сосед может обнулить: как значение поля (на роутере 0x0f). */
 static inline unsigned steer_mark_clobber(void) {
     return (unsigned)((STEER_MARK_MASK & STEER_MARK_NEIGHBOURS) / STEER_MARK_BASE);

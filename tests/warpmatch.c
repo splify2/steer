@@ -26,6 +26,7 @@ int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 #include "wbconf.h"
 #include "wbjson.h"
 #include "wbexpand.h"
+#include "wbpolicy.h"
 #include "pkjson.h"
 
 static int fails, passes;
@@ -37,7 +38,7 @@ static void check(const char *what, long want, long got) {
 }
 
 static void check_s(const char *what, const char *want, const char *got) {
-    if (!strcmp(want, got)) { passes++; printf("ok   %s\n", what); return; }
+    if (got && !strcmp(want, got)) { passes++; printf("ok   %s\n", what); return; }
     fails++;
     printf("FAIL %s\n  expected: %s\n  actual:   %s\n", what, want, got);
 }
@@ -111,6 +112,66 @@ static void t_expand(void) {
     check("warp: device — отказ (имена туннелей выбирает ядро)", 2, rc);
 }
 
+static void t_order_geo(void) {
+    int rc;
+    for (int latency = 0; latency < 2; ++latency) {
+        char keys[160];
+        snprintf(keys, sizeof keys,
+                 "{\"count\":3,\"pick\":\"%s\",\"member_order\":[2,1,3],"
+                 "\"geo_policy\":\"enforce\",\"exclude_countries\":\"ru\"}",
+                 latency ? "latency" : "order");
+        struct pkj *o = expand(keys, "{}", &rc);
+        check("перестановка принимается", 0, rc);
+        check_s("порядок выбора", latency ? "cf.1" : "cf.2", pkj_str(pkj_at(pkj_path(o, "self.members"), 0)));
+        check_s("путь слота не следует за порядком", "/etc/steer/warp/cf-1.conf",
+                pkj_str(pkj_get(pkj_get(pkj_get(o, "outputs"), "cf.1"), "conf")));
+        check("порядок отсутствует в ключах подписи", 1, !pkj_path(o, "helper_keys.member_order"));
+        check_s("значимые ключи остались", "enforce", pkj_str(pkj_path(o, "helper_keys.geo_policy")));
+        long ttl = 0;
+        pkj_long(pkj_get(o, "verdict_ttl"), &ttl);
+        check("strict TTL", 180, ttl);
+        pkj_free(o);
+    }
+    const char *invalid[] = {"[1,1]", "[1]", "[1,2,3]", "[1,0]", "[true,2]", "[1,2.0]", "[1,256]", "[1,\"2\"]", "2"};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        char k[90];
+        snprintf(k, sizeof k, "{\"count\":2,\"member_order\":%s}", invalid[i]);
+        pkj_free(expand(k, "{}", &rc));
+        check("не перестановка", 2, rc);
+    }
+    pkj_free(expand("{\"count\":256}", "{}", &rc));
+    check("больше 255", 2, rc);
+    pkj_free(expand("{\"countries\":\"RU\",\"exclude_countries\":[\"ru\"]}", "{}", &rc));
+    check("пересечение страны со списком", 2, rc);
+    const char yes[][3] = {"FI"}, no[][3] = {"RU"};
+    struct wb_pt pt = {.warp = 1, .seen = "ru", .colo = "HEL"};
+    check("HEL допустим, даже если сайты видят RU и meta не пришла", 1, wb_geo_verdict(&pt, yes, 1, no, 1, 179));
+    check("TTL истёк", -1, wb_geo_verdict(&pt, yes, 1, no, 1, 180));
+    check("seen=RU ниже при равных условиях", 1, wb_seen_rank(&pt, no, 1));
+    strcpy(pt.seen, "FI");
+    check("seen=FI выше при равных условиях", 0, wb_seen_rank(&pt, no, 1));
+    strcpy(pt.colo, "DME");
+    strcpy(pt.cc, "FI");
+    check("DME запрещён независимо от seen и meta", 0, wb_geo_verdict(&pt, NULL, 0, no, 1, 0));
+    strcpy(pt.colo, "FRA");
+    strcpy(pt.cc, "de");
+    check("countries проверяет именно страну колонии", 0, wb_geo_verdict(&pt, yes, 1, NULL, 0, 0));
+    check("meta подходит для колонии вне таблицы", 1, wb_geo_verdict(&pt, NULL, 0, no, 1, 0));
+    pt.cc[0] = 0;
+    check("без meta нельзя выводить страну колонии из seen для exclude", -1, wb_geo_verdict(&pt, NULL, 0, no, 1, 0));
+    check("без meta нельзя выводить страну колонии из seen для countries", -1, wb_geo_verdict(&pt, yes, 1, NULL, 0, 0));
+    check("без фильтра неизвестная страна допустима", 1, wb_geo_verdict(&pt, NULL, 0, NULL, 0, 0));
+    pt.warp = 0;
+    strcpy(pt.colo, "HEL");
+    check("не подтверждён WARP", -1, wb_geo_verdict(&pt, yes, 1, NULL, 0, 0));
+    char cc[3] = "rU";
+    wb_cc_normalize(cc);
+    check_s("нормализация ISO", "RU", cc);
+    cc[1] = '?';
+    wb_cc_normalize(cc);
+    check_s("не ISO", "", cc);
+}
+
 static void t_json(void) {
     const char *d = "{\"result\":{\"id\":\"abc\",\"x\":[1,{\"q\":\"z\"}],\"config\":{\"peers\":[{\"public_key\":"
                     "\"K\\u002b=\",\"endpoint\":{\"v4\":\"1.2.3.4:0\"}}],\"interface\":{\"addresses\":"
@@ -146,6 +207,15 @@ static void t_json(void) {
         check("  и лежит с off", 0, memcmp(r4 + off, "abcdefgh", 8));
         char r5[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nпросто до закрытия";
         check("http: без длины тело — всё до конца", 0, wb_http_split(r5, strlen(r5), &st, &off, &bl));
+        char cut[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        check("http: нет конца трейлеров", -2, wb_http_split(cut, strlen(cut), &st, &off, &bl));
+        char bad[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx!!0\r\n\r\n";
+        check("http: нет CRLF за данными", -1, wb_http_split(bad, strlen(bad), &st, &off, &bl));
+        char mixed[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;ext\r\nx\r\n0\r\nFoo: bar\r\n\r\n";
+        check("http: регистр chunked", 0, wb_http_split(mixed, strlen(mixed), &st, &off, &bl));
+        check("http: без расширения и трейлеров", 1, bl);
+        char badlen[] = "HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nab";
+        check("http: мусор в длине", -1, wb_http_split(badlen, strlen(badlen), &st, &off, &bl));
         char r6[] = "garbage";
         check("http: не HTTP", -1, wb_http_split(r6, strlen(r6), &st, &off, &bl));
     }
@@ -158,7 +228,10 @@ static void t_json(void) {
     check("json: нет пути", -1, wb_json_get(d, "result.nope", o, sizeof o));
     check("json: за концом массива", -1, wb_json_get(d, "result.x.5", o, sizeof o));
     check("json: объект — не значение", -1, wb_json_get(d, "result.config", o, sizeof o));
+    check("json: встроенный нуль", -1, wb_json_get("{\"k\":\"DE\\u0000x\"}", "k", o, sizeof o));
+    check("json: сырой перевод строки", -1, wb_json_get("{\"k\":\"DE\nx\"}", "k", o, sizeof o));
     check("json: не уместилось", -1, wb_json_get(d, "result.config.interface.addresses.v4", o, 4));
+    check("json: нет обрывка значения", 0, o[0]);
     /* Строка длиннее 512 байт перед искомым полем: обход её пропускает, не копируя (ответ API на
      * включение MASQUE несёт длинные поля до config). */
     static char big[2048];
@@ -187,13 +260,15 @@ static void t_conf(void) {
     int fd = mkstemp(path);
     if (fd < 0) { check("mkstemp", 0, -1); return; }
     close(fd);
-    for (int k = 0; k < WB_MASKS; k++) {
-        char i1[8192], what[96];
+    static const int junk[][3] = {{4, 40, 70}, {8, 50, 1000}, {16, 8, 80}};
+    for (int k = 0; k < WB_MASKS; k++) for (int j = 0; j < WB_JUNKS; j++) {
+        struct wb_shape shape = {.pair = {k, j}};
+        char what[96];
         const char *name;
-        const char *m = wb_mask(k, i1, sizeof i1, &name);
-        snprintf(what, sizeof what, "маска %d (%s) собрана", k, name);
+        const char *m = wb_mask(k, shape.i1, sizeof shape.i1, &name);
+        snprintf(what, sizeof what, "маска %d (%s) с набором %s собрана", k, name, wb_junk_name(j));
         check(what, 1, m != NULL);
-        struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .i1 = m, .obfs = 1, .addr = 1, .keepalive = 25 };
+        struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .shape = &shape, .addr = 1, .keepalive = 25 };
         check("  файл записан", 0, wb_conf_write(path, &c));
         static struct awg_conf ac;
         struct awg_secrets s;
@@ -207,12 +282,22 @@ static void t_conf(void) {
             check("  адреса v4 и v6", 2, (long)ac.addr_n);
             check("  MTU 1280", 1280, ac.mtu);
             check("  I1 дошёл до разбора целиком", (long)strlen(m), ac.istr[0] ? (long)strlen(ac.istr[0]) : -1);
+            for (int x = 0; x < 3; x++) check("  параметр J", junk[j][x], ac.u16[x]);
+            check("  S1 = 0", 0, ac.u16[3]);
+            check("  S2 = 0", 0, ac.u16[4]);
+            for (int x = 0; x < 4; x++) {
+                check("  заголовок стандартный", x + 1, (uint32_t)ac.h[x]);
+                check("  без диапазона заголовка", x + 1, ac.h[x] >> 32);
+            }
         }
+        struct wb_pair disk;
+        check("  набор прочитан из файла", 0, wb_conf_pair(path, &disk));
+        check("  маска и набор совпадают", 1, disk.mask == k && disk.junk == j);
         awg_secrets_wipe(&s);
         awg_conf_free(&ac);
     }
     /* Без AmneziaWG — обычный WireGuard: разбор не требует модуля AmneziaWG. */
-    struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .obfs = 0, .addr = 0, .keepalive = 5 };
+    struct wb_conf c = { .reg = &r, .endpoint = "162.159.192.1:2408", .addr = 0, .keepalive = 5 };
     check("без обфускации: файл записан", 0, wb_conf_write(path, &c));
     static struct awg_conf ac;
     struct awg_secrets s;
@@ -227,11 +312,20 @@ static void t_conf(void) {
     check_s("  значение", "162.159.192.1:2408", ep);
     struct stat st;
     check("файл — 0600", 0600, stat(path, &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+    char tmp[sizeof path + 4];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!link(path, tmp)) {
+        check("права старого временного файла", 0, chmod(tmp, 0644));
+        check("повторная запись", 0, wb_conf_write(path, &c));
+        check("новый ключ сохраняется с 0600", 0600, stat(path, &st) ? -1 : (long)(st.st_mode & 0777));
+        unlink(tmp);
+    } else check("создание временного файла", 0, -1);
     unlink(path);
 }
 
 int main(void) {
     t_expand();
+    t_order_geo();
     t_json();
     t_conf();
     printf("warpmatch: %d passed, %d failed\n", passes, fails);

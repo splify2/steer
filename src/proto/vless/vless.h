@@ -28,6 +28,9 @@ static inline struct vless_hostfmt vless_host_fmt(const char *host) {
     return o;
 }
 
+/* Только отсутствие packetEncoding оставляет выбор за портом назначения и Vision. */
+enum { VLESS_UDP_AUTO, VLESS_UDP_XUDP, VLESS_UDP_PLAIN };
+
 /* Узел подписки. Строки, а не разобранные структуры: всё это едет в конфиг как есть, и
  * лишнее преобразование туда-обратно только добавило бы место для расхождения. */
 struct vless_node {
@@ -39,7 +42,11 @@ struct vless_node {
     char security[16];     /* none | tls | reality */
     char sni[128];         /* маскировочный домен — он же SNI в ClientHello */
     char fp[16];           /* отпечаток браузера: chrome, firefox, qq… */
-    char pbk[64];          /* публичный ключ сервера, base64url */
+    /* Настройки взаимоисключающих видов защиты занимают одно место. */
+    union {
+        char pbk[64];      /* REALITY: публичный ключ сервера, base64url */
+        char alpn[64];     /* TLS: протоколы через запятую */
+    };
     char sid[32];          /* short id, hex */
     char flow[32];         /* xtls-rprx-vision или пусто */
     /* xhttp, ws, httpupgrade. У ws и httpupgrade — как в ссылке, вместе с `?ed=N`: ранние данные
@@ -47,12 +54,12 @@ struct vless_node {
     char path[128];
     char service[64];      /* grpc serviceName */
     char mode[16];         /* grpc: multi/gun; xhttp: auto/packet-up… */
-    /* ws и httpupgrade: заголовок Host — параметр `host` ссылки, `host` в wsSettings или
+    /* У grpc — authority, у xhttp — host. У ws и httpupgrade заголовок Host — параметр `host` ссылки, `host` в wsSettings или
      * httpupgradeSettings конфига Xray. Пусто — sni, затем адрес узла (правило Xray). */
     char http_host[128];
-    /* ws и httpupgrade: свои заголовки запроса — `headers` конфига Xray, строками «Имя: значение\n».
-     * У ссылки vless:// такого поля нет вовсе (формат Xray его не знает), поэтому заголовки бывают
-     * только у подписки в виде конфига. Проверены при разборе: имя — знаки токена HTTP, в значении
+    /* У grpc здесь только user_agent. У xhttp заголовки или настройки packet-up (sublink.h).
+     * У ws и httpupgrade свои заголовки запроса строками «Имя: значение\n».
+     * Проверены при разборе: имя — знаки токена HTTP, в значении
      * нет перевода строки (иначе один заголовок узла становился бы двумя строками запроса). */
     char headers[192];
     /* Заголовок из конфига не влез в headers или негоден — узел непригоден (skip_reason), а не
@@ -69,7 +76,8 @@ struct vless_node {
      * Без pad_set — «не объявлено», тогда берётся умолчание Xray, 100…1000
      * (GetNormalizedXPaddingBytes). */
     uint16_t pad_from, pad_to;
-    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — отключена) */
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
+    uint8_t xudp;              /* VLESS_UDP_* */
     /* xhttp packet-up: сколько самое большее несёт тело POST (scMaxEachPostBytes у Xray: число или
      * диапазон, клиент выбирает одно значение на соединение). Больше сервер отвечает 413.
      * post_to == 0 — не объявлено: умолчание Xray 1000000, больше любого нашего куска. */
@@ -83,8 +91,10 @@ struct vless_node {
     /* Настройки, которых клиент не умеет и которые сервер ТРЕБУЕТ (иначе соединение не откроется): узел
      * объявляется непригодным сразу, с названной причиной, а не тратит попытки сторожа. tcp_http —
      * заголовок HTTP-маскировки tcp (headerType=http); xh_extra — обфускация запросов xhttp
-     * (xPaddingObfsMode, размещения sessionID/seq/данных, downloadSettings). */
+     * (xPaddingObfsMode, размещения sessionID/seq/данных). */
     uint8_t tcp_http, xh_extra;
+    const struct xh_config *xh;
+    const char *packet_headers;
     /* Клиентская проверка сертификата узла security=tls (Xray-core: pinnedPeerCertSha256 / `pcs`,
      * verifyPeerCertByName / `vcn`; sing-box: certificate_public_key_sha256). Строки из общей таблицы
      * sub_intern, NULL — поля нет. pcs и pks — SHA-256 в hex строчными, через запятую: pcs от всего
@@ -144,6 +154,7 @@ struct vless_sub_stats {
     size_t reasons_dropped;                      /* узлов, чья причина не влезла */
     struct vless_skip reasons[VLESS_SKIP_REASONS];
     size_t overflow;                             /* узлов, не поместившихся в `max` разбора */
+    size_t hy2;                                  /* из foreign: при повторе за /json не теряем Hysteria2 */
 };
 
 /* Причина отказа узлу, которому не хватило места в массиве вызывающего. sl_skip_note по ней

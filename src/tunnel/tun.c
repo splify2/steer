@@ -77,6 +77,7 @@ typedef char vnet_hdr_size_check[sizeof(struct vnet_hdr) == VNET_HDR_LEN ? 1 : -
  * а причина нужна именно от ПЕРВОЙ — она отвечает на вопрос «почему устройства нет вовсе»,
  * тогда как последняя расскажет лишь про отказ от последнего украшения. */
 static int g_open_errno;
+static unsigned short g_open_flags;
 static int g_open_stage;      /* 1 — не открылся узел TUN, 2 — отказал TUNSETIFF,
                                  3 — ядро создало устройство с другим именем */
 static char g_open_got[IFNAMSIZ];   /* имя, которое вернуло ядро при stage 3 */
@@ -92,7 +93,11 @@ static int queue_open(const char *name, short flags) {
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
     ifr.ifr_flags = flags;
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        if (!g_open_errno) { g_open_errno = errno; g_open_stage = 2; }
+        if (!g_open_errno) {
+            g_open_errno = errno;
+            g_open_stage = 2;
+            g_open_flags = (unsigned short)flags;
+        }
         close(fd);
         return -1;
     }
@@ -292,10 +297,13 @@ int tun_open(struct tun_dev *d, int max_queues, const char *name) {
                     ? " — имя длиннее предела ядра (IFNAMSIZ, 15 значащих символов)" : "");
         return TUN_ESETUP;
     }
-    fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (%s%s)\n", name,
-            strerror(g_open_errno ? g_open_errno : EINVAL),
-            g_open_stage == 1 ? "не открылся " : "отказал TUNSETIFF",
-            g_open_stage == 1 ? plat()->tun_dev : "");
+    if (g_open_stage == 2) {
+        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (отказал TUNSETIFF, флаги 0x%04x)\n",
+                name, strerror(g_open_errno), (unsigned)g_open_flags);
+    } else {
+        fprintf(stderr, "steer[warn] tunnel: устройство %s не создалось: %s (не открылся %s)\n",
+                name, strerror(g_open_errno ? g_open_errno : EINVAL), plat()->tun_dev);
+    }
     return TUN_ESETUP;
 }
 
@@ -461,6 +469,12 @@ ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
  * разбора нет намеренно — чем меньше кода трогает недоверенные байты из сети, тем меньше
  * места для ошибки в нём. */
 int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off) {
+    return ip_parse_sack(p, n, k, payload_off, NULL);
+}
+
+int ip_parse_sack(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off,
+                  struct tcp_sack *sack) {
+    if (sack) sack->permitted = sack->count = 0;
     if (n < 20) return -1;
     size_t ihl;
     if ((p[0] >> 4) == 6) {
@@ -471,7 +485,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
          * раздачи по рабочим (tun_flow_owner смотрит только на следующий заголовок). */
         if (n < 40) return -1;
         size_t plen = ((size_t)p[4] << 8) | p[5];
-        if (plen + 40 > n) return -1;
+        if (plen + 40 != n) return -1;
         k->v6 = 1;
         memcpy(k->src6, p + 8, 16);
         memcpy(k->dst6, p + 24, 16);
@@ -491,6 +505,8 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
     if ((p[0] >> 4) != 4) return -1;
     ihl = (size_t)(p[0] & 0x0F) * 4;
     if (ihl < 20 || n < ihl) return -1;
+    /* Из TUN приходит ровно один IP-пакет, без добивки канального уровня. */
+    if (((size_t)p[2] << 8 | p[3]) != n) return -1;
 
     k->v6 = 0;
     k->proto = p[9];
@@ -529,11 +545,13 @@ l4:
          * Считать его буквально значит держать в пути не больше 64 КБ и упереться в это
          * задолго до полосы: при подтверждениях раз в 5 мс это 13 МБ/с потолка.
          *
-         * Опции разбираются только в SYN: дальше их не бывает, а множитель постоянен на
+         * MSS и масштаб разбираются только в SYN: множитель постоянен на
          * всё соединение. */
+        k->mss = 0;
         k->wscale = 0;
         k->ws_seen = 0;
-        if ((k->tcp_flags & TCP_SYN) && doff > 20) {
+        int syn = k->tcp_flags & TCP_SYN;
+        if ((syn || sack) && doff > 20) {
             size_t o = ihl + 20, end = ihl + doff;
             while (o < end && o < n) {
                 unsigned char kind = p[o];
@@ -542,10 +560,21 @@ l4:
                 if (o + 1 >= end) break;
                 unsigned char olen = p[o + 1];
                 if (olen < 2 || o + olen > end) break;
-                if (kind == 3 && olen == 3) {
+                if (syn && kind == 2 && olen == 4) k->mss = (uint16_t)((p[o + 2] << 8) | p[o + 3]);
+                if (syn && kind == 3 && olen == 3 && !k->ws_seen) {
                     k->wscale = p[o + 2] > 14 ? 14 : p[o + 2];
                     k->ws_seen = 1;
-                    break;
+                }
+                if (sack && syn && kind == 4 && olen == 2) sack->permitted = 1;
+                if (sack && !syn && kind == 5 && olen >= 10 && (olen - 2) % 8 == 0) {
+                    /* В 40 байт опций влезает не больше четырёх пар. */
+                    sack->count = (olen - 2) / 8;
+                    for (unsigned i = 0; i < sack->count; i++) {
+                        uint32_t a, b;
+                        memcpy(&a, p + o + 2 + i * 8, 4);
+                        memcpy(&b, p + o + 6 + i * 8, 4);
+                        sack->block[i] = (struct tcp_block){ ntohl(a), ntohl(b) };
+                    }
                 }
                 o += olen;
             }
@@ -560,6 +589,8 @@ l4:
     if (k->proto == 17) {                            /* UDP */
         if (n < ihl + 8) return -1;
         const unsigned char *u = p + ihl;
+        size_t len = (size_t)u[4] << 8 | u[5];
+        if (len < 8 || (!k->frag && len > n - ihl)) return -1;
         k->sport = (uint16_t)((u[0] << 8) | u[1]);
         k->dport = (uint16_t)((u[2] << 8) | u[3]);
         if (payload_off) *payload_off = ihl + 8;
@@ -720,7 +751,18 @@ static int tun_writev(const struct tun_dev *d, struct iovec *iov, int n) {
     return 0;
 }
 
-void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+void tun_write_ip(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+    struct iovec v = { (void *)(uintptr_t)pkt, n };
+    tun_writev(d, &v, 1);
+}
+
+static int write_packet(const struct tun_dev *d,struct iovec *iov,int count,size_t bytes) {
+    ssize_t rc;
+    do rc=writev(d->fd,iov,count); while (rc<0 && errno==EINTR);
+    return rc==(ssize_t)bytes ? 0 : -1;
+}
+
+static int write_single(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
     struct iovec iov[2];
     int i = 0;
     struct vnet_hdr vh;
@@ -735,9 +777,11 @@ void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) 
     iov[i].iov_base = (void *)(uintptr_t)pkt;
     iov[i].iov_len = n;
     i++;
-    /* Без повторов и без проверки: потерянный SYN-ACK или ACK клиент пришлёт заново сам,
-     * а вешать на это ожидание значило бы задержать весь цикл ради пакета без данных. */
-    (void)!writev(d->fd, iov, i);
+    return write_packet(d,iov,i,n+(d->gso ? sizeof vh : 0));
+}
+
+void tun_write_ctl(const struct tun_dev *d, const unsigned char *pkt, size_t n) {
+    (void)write_single(d,pkt,n);
 }
 
 /* ---- склейка соседних сегментов в одну запись -------------------------------
@@ -808,7 +852,7 @@ void tun_gro_flush(const struct tun_dev *d, struct tun_gro *g) {
     if (g->frames == 1) {
         /* Один пакет — ровно прежнее поведение: суммы в нём уже верные (он пришёл таким из
          * туннеля), поэтому ядру говорим «ничего считать не надо». */
-        tun_write_ctl(d, g->first, g->hdr_n + g->seg);
+        if (write_single(d,g->first,g->hdr_n+g->seg)) g->dropped++;
         tun_gro_reset(g);
         return;
     }
@@ -843,9 +887,7 @@ void tun_gro_flush(const struct tun_dev *d, struct tun_gro *g) {
     memcpy(g->vh, &vh, sizeof(vh));
     g->iov[0].iov_base = g->vh;
     g->iov[0].iov_len = sizeof(vh);
-    /* Записи без повторов и без проверки — как в tun_write_ctl: переполненная очередь
-     * устройства это перегрузка, а не отказ, и внутренний TCP разберётся с потерей сам. */
-    (void)!writev(d->fd, g->iov, g->nio);
+    if (write_packet(d,g->iov,g->nio,tot+sizeof vh)) g->dropped+=(unsigned)g->frames;
     tun_gro_reset(g);
 }
 
@@ -856,7 +898,7 @@ void tun_gro_push(const struct tun_dev *d, struct tun_gro *g, unsigned char *pkt
      * всем данным дороже, чем сэкономленный вызов. */
     if (!d->gro || gro_parse(pkt, n, &hdr_n, &pay_n, &seq) != 0) {
         tun_gro_flush(d, g);
-        tun_write_ctl(d, pkt, n);
+        if (write_single(d,pkt,n)) g->dropped++;
         return;
     }
     if (g->frames > 0) {
@@ -986,18 +1028,25 @@ size_t icmp_unreach_build(unsigned char *out, size_t cap,
 }
 
 /* Тело tcp_build и tcp_build6: v6 — семейство, src и dst — байты адресов в сетевом порядке (4 или 16). */
-static size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
-                           const unsigned char *src, const unsigned char *dst,
-                           uint16_t sport, uint16_t dport,
-                           uint32_t seq, uint32_t ack, unsigned char flags,
-                           const unsigned char *data, size_t data_n, uint16_t window,
-                           unsigned mss, int wscale) {
+size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
+                    const unsigned char *src, const unsigned char *dst,
+                    uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, unsigned char flags,
+                    const unsigned char *data, size_t data_n, uint16_t window,
+                    unsigned mss, int wscale, const struct tcp_sack *sack) {
     /* Опции: MSS занимает 4 байта, масштаб окна 3, и вместе они дают 7 — а длина
      * заголовка TCP измеряется в 32-битных словах. Дополняем NOP до восьми. */
     size_t opt_n = 0;
     if (mss) opt_n += 4;
     if (wscale >= 0) opt_n += 4;                     /* NOP + kind + len + shift */
+    unsigned blocks = sack && !(flags & TCP_SYN) ? sack->count : 0;
+    if (blocks > TCP_SACK_MAX) return 0;
+    if (sack && (flags & TCP_SYN) && sack->permitted) opt_n += 4;
+    if (blocks) opt_n += 4 + blocks * 8;
+    if (opt_n > 40) return 0;
     size_t iph = v6 ? 40 : 20;
+    /* Поле длины IPv6 не включает сам заголовок IP. */
+    if (data_n > UINT16_MAX - (v6 ? 0 : iph) - 20 - opt_n) return 0;
     size_t total = iph + 20 + opt_n + data_n;
     if (total > cap) return 0;
     memset(out, 0, iph + 20 + opt_n);
@@ -1048,6 +1097,20 @@ static size_t tcp_build_af(unsigned char *out, size_t cap, int v6,
         t[o++] = 3;                                  /* длина опции */
         t[o++] = (unsigned char)wscale;
     }
+    if (sack && (flags & TCP_SYN) && sack->permitted) {
+        t[o++] = 1; t[o++] = 1;
+        t[o++] = 4; t[o++] = 2;                     /* SACK-Permitted */
+    }
+    if (blocks) {
+        t[o++] = 1; t[o++] = 1;
+        t[o++] = 5; t[o++] = (unsigned char)(2 + blocks * 8);
+        for (unsigned i = 0; i < blocks; i++) {
+            uint32_t a = htonl(sack->block[i].left), b = htonl(sack->block[i].right);
+            memcpy(t + o, &a, 4);
+            memcpy(t + o + 4, &b, 4);
+            o += 8;
+        }
+    }
     if (data_n) memcpy(t + 20 + opt_n, data, data_n);
 
     uint32_t acc;
@@ -1072,7 +1135,7 @@ size_t tcp_build(unsigned char *out, size_t cap,
                  const unsigned char *data, size_t data_n, uint16_t window,
                  unsigned mss, int wscale) {
     return tcp_build_af(out, cap, 0, (const unsigned char *)&src, (const unsigned char *)&dst, sport, dport,
-                        seq, ack, flags, data, data_n, window, mss, wscale);
+                        seq, ack, flags, data, data_n, window, mss, wscale, NULL);
 }
 
 size_t tcp_build6(unsigned char *out, size_t cap,
@@ -1080,7 +1143,7 @@ size_t tcp_build6(unsigned char *out, size_t cap,
                   uint32_t seq, uint32_t ack, unsigned char flags,
                   const unsigned char *data, size_t data_n, uint16_t window,
                   unsigned mss, int wscale) {
-    return tcp_build_af(out, cap, 1, src, dst, sport, dport, seq, ack, flags, data, data_n, window, mss, wscale);
+    return tcp_build_af(out, cap, 1, src, dst, sport, dport, seq, ack, flags, data, data_n, window, mss, wscale, NULL);
 }
 
 /* ---- UDP клиенту ----------------------------------------------------------- */

@@ -19,7 +19,9 @@
 #include <time.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "awg.h"
+#include "wipe.h"
 #include "plugin.h"
 #include "hwid.h"
 #include "cli.h"
@@ -36,6 +38,7 @@
 #include "recon.h"
 #include "nftdump.h"
 #include "rtnl.h"
+#include "torrent.h"
 
 static void iptables_masq_drop_all(void);   /* ниже, у apply_routing */
 static int table_has_default(int table);    /* ниже, у apply-commit */
@@ -57,7 +60,7 @@ static int table_has_default(int table);    /* ниже, у apply-commit */
  * нарочно, у vless его создаёт сам процесс туннеля, и снять правило выхода за то,
  * что его устройство ещё не поднялось, значило бы обрубить туннель на ровном
  * месте. */
-struct oldreg { unsigned mark; int table; };
+struct oldreg { unsigned mark; int table; char name[32]; };
 
 /* Половина IPv6 выхода, которого больше нет (или всего движка при down): правило и таблица IPv6.
  * Снимается всегда, а не только у выходов с KC_IPV6: вид удалённого выхода по реестру не узнать, а
@@ -102,40 +105,50 @@ static void registry_snapshot(void) {
         }
         g_oldreg[g_oldreg_n].mark = mark;
         g_oldreg[g_oldreg_n].table = table;
+        snprintf(g_oldreg[g_oldreg_n].name, sizeof(g_oldreg[g_oldreg_n].name), "%s", name);
         g_oldreg_n++;
     }
     fclose(f);
 }
 
-static void cleanup_stale_routing(const struct spec *sp) {
+/* В новой раскладке общие с TS биты больше не различают выходы. */
+static const struct output *mark_owner(const struct spec *sp, unsigned old) {
+    unsigned mark = old & spec_mark_write_mask(sp);
+    for (size_t k = 0; k < sp->out_n; k++)
+        if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == mark) return &sp->out[k];
+    return NULL;
+}
+
+/* После установки нового набора отличить записи прежнего владельца от новых
+ * будет нельзя. Ищем старое значение точно, не сужая маску до новой mesh-маски. */
+static void evict_reassigned_marks(const struct spec *sp) {
     for (size_t i = 0; i < g_oldreg_n; i++) {
-        int live = 0;
-        /* Живое — та же ПАРА «метка, таблица» у выхода с устройством. Одной метки мало: освободившуюся
-         * метку реестр отдаёт другому выходу, и правило прежнего владельца (`fwmark M lookup
-         * <его таблица>`) пережило бы его, уводя трафик нового в мёртвую таблицу. Так было на
-         * стенде QEMU 2026-10-13: WARP с двух туннелей сократили до одного, метку cf.2 получил
-         * kind: block, и его трафик пропадал в таблице steer_cf.2, не доходя до отказа. rule_drop
-         * снимает именно эту пару — правило нового владельца с другой таблицей не задевается. */
-        for (size_t k = 0; k < sp->out_n; k++)
-            if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == g_oldreg[i].mark &&
-                (!out_has_device(&sp->out[k]) ? 0 : sp->out[k].table == g_oldreg[i].table)) {
-                live = 1;
-                break;
-            }
-        if (live) continue;
-        char table[16];
-        snprintf(table, sizeof(table), "%d", g_oldreg[i].table);
-        rule_drop(g_oldreg[i].mark, g_oldreg[i].table);
-        rule_drop6(g_oldreg[i].mark, g_oldreg[i].table);
-        /* Таблицу — только ничью: её номер реестр тоже мог отдать другому выходу. */
-        int tlive = 0;
-        for (size_t k = 0; k < sp->out_n && !tlive; k++)
-            tlive = out_has_device(&sp->out[k]) && sp->out[k].table == g_oldreg[i].table;
-        if (tlive) continue;
-        const char *flush[] = { "ip", "route", "flush", "table", table, NULL };
-        run(flush);
-        route6_flush(g_oldreg[i].table);
+        const struct oldreg *old = &g_oldreg[i];
+        const struct output *o = mark_owner(sp, old->mark);
+        if (o && (o->mark != old->mark || strcmp(o->name, old->name)))
+            conntrack_evict(old->mark, STEER_MARK_MASK);
     }
+}
+
+/* Правило принадлежит паре (метка, таблица), маршруты — только таблице. При
+ * смене раскладки метки mesh номер таблицы остаётся прежним. */
+static void cleanup_old_pair(const struct spec *sp, unsigned mark, int table) {
+    if (!mark_owner(sp, mark)) conntrack_evict(mark, STEER_MARK_MASK);
+    for (size_t k = 0; k < sp->out_n; k++) {
+        const struct output *o = &sp->out[k];
+        if (!out_has_device(o) || o->table != table) continue;
+        if (o->mark != mark) {
+            rule_drop(mark, table);
+            rule_drop6(mark, table);
+        }
+        return;
+    }
+    routing_drop(mark, table);
+}
+
+static void cleanup_stale_routing(const struct spec *sp) {
+    for (size_t i = 0; i < g_oldreg_n; i++)
+        cleanup_old_pair(sp, g_oldreg[i].mark, g_oldreg[i].table);
 }
 
 /* ---- down: снять всё, что поставил движок ------------------------------------
@@ -191,6 +204,7 @@ int cmd_down(void) {
                               tabs[i][1] ? tabs[i][1] : nft_table(), NULL };
         run(del);
     }
+    fw4_offload_update(0);
     registry_snapshot();
     for (size_t i = 0; i < g_oldreg_n; i++) {
         routing_drop(g_oldreg[i].mark, g_oldreg[i].table);
@@ -392,21 +406,27 @@ static void iptables_masq_sync(const struct spec *sp) {
 /* Привязка одного выхода — тело прежнего цикла apply_routing. Одна функция на два пути: apply
  * подкомандой проходит все выходы, apply-commit демона — только те, чья часть маршрутизации
  * изменилась (apply-сверка, src/daemon/recon.c). */
-static int apply_routing_one(const struct output *o) {
+static int apply_routing_one(const struct output *o, int watch_start) {
     if (!out_has_device(o)) return 0;
     /* IPv6 выхода снят спекой (ipv6: off или выход рядом с донором — spec_v6_resolve): правило и
      * таблица IPv6, поставленные прежней спекой, снимаются. Вреда от них не было бы — IPv6 такого
      * выхода отвергает forward_v6 по метке, — но `ip -6 rule` с правилом выхода, который IPv6 не
      * несёт, путал бы того, кто по нему выясняет, куда уходит IPv6. */
     if (o->v6_denied) routing6_drop(o->mark, o->table);
+    /* Старт со сторожем: наличие шлюза в main не отменяет сохранённый отказ Ethernet-выхода.
+     * Даже при упавшем peer ядро может принять default via ... onlink. Возврат трафика решит
+     * первая проба (она пользуется своей таблицей, а не таблицей выхода). Устройствам без ARP
+     * оставляем прежнюю привязку прямо в устройство. */
+    if (watch_start && o->failed && iface_via_gateway(o)) return fo_fail_apply(o);
     /* Группа спеки v2, у которой по известным приговорам членов взять некого (у manual — не
      * работает выбранный член): подхват outputs_adopt_active_st принял то же решение, что примет
      * проход, и это решение — on_fail. Ставится сразу и тем же кодом, что у прохода, а не
      * устройство, которое проход через секунды сменит на запрет: иначе после старта (или
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
-     * выбирал. У выхода с одним устройством и у пула v1 `failed` — прошлый приговор пробы, и
-     * apply по-прежнему привязывает устройство: судить его может только новая проба. */
-    if (o->failed && group_named(out_group(o))) {
+     * выбирал. В остальных случаях у одиночки и пула v1 apply по-прежнему привязывает
+     * устройство: `failed` у них — прошлый приговор пробы. */
+    int waiting_instance = out_derived_from(o) && (o->unavail || !device_present(o->device));
+    if (waiting_instance || o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
         return fo_fail_apply(o);
     }
     char table[16];
@@ -462,7 +482,7 @@ static int apply_routing_one(const struct output *o) {
 
 static int apply_routing(const struct spec *sp) {
     for (size_t i = 0; i < sp->out_n; i++)
-        if (apply_routing_one(&sp->out[i])) return 1;
+        if (apply_routing_one(&sp->out[i], 0)) return 1;
     return 0;
 }
 
@@ -473,6 +493,10 @@ static int apply_routing(const struct spec *sp) {
  * оставляет только чужую теперь таблицу, о которой скажет diag. */
 static int nft_table_exists(const char *fam) {
     return nfd_table_exists(!strcmp(fam, "ip6") ? NFD_IP6 : NFD_IP, nft_table());
+}
+
+static void report_reserved_device(const char *out, const char *dev) {
+    fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", out, dev);
 }
 
 /* IPv6 ОТ ХОСТА — что не так, вслух при apply (подробно и с приговором — diag, `ipv6_host`).
@@ -549,6 +573,9 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
         steer_ingress_seen_ok() && nft_ingress_ok())
         g_nftc |= NFTC_INGRESS;
     if (build_groups(cfg, gr, &e) < 0) err_die(&e);
+    if (report)
+        for (size_t i = 0; i < cfg->out_n; i++)
+            out_report_reserved_devices(cfg, &cfg->out[i], report_reserved_device);
     /* Устройство выхода — то, что несёт трафик сейчас, а не первое в списке кандидатов.
      * Иначе применение настройки уводило бы таблицу с работающего запасного устройства на
      * неработающее основное, а при on_fail=drop ещё и ставило запрет — то есть каждое
@@ -636,6 +663,33 @@ static void failopen_seed_end(void) {
     failopen_seed_buf = NULL;
 }
 
+struct nat_probe_ctx { const struct spec *sp; struct nat6_net net; };
+
+static struct nat_facts nat_probe(const char *dev, void *arg) {
+    const struct nat_probe_ctx *ctx = arg;
+    struct fwcheck fw = fw_check(dev);
+    const struct output *owner = device_owner(ctx->sp, dev);
+    return (struct nat_facts){ .masq4 = fw.masqueraded, .masq6 = fw.masq6,
+        .self_nat = owner && out_self_natting(owner),
+        .auto6 = (!owner || out_route6(owner)) && ctx->net.global && ctx->net.n >= 0 &&
+                 !nat6_uplink(&ctx->net, dev) };
+}
+
+/* Текст набора правил этого запуска: дерево и печать. На отказе в f
+ * не пишется ничего — дерево строится целиком до печати. */
+static int generate(const struct spec *sp, const struct groups *gr, FILE *f, int live_groups, struct err *e) {
+    struct nft_rs rs;
+    nft_rs_init(&rs);
+    struct nat_probe_ctx ctx = { .sp = sp };
+    if (plat()->fw4) ctx.net = nat6_net_read(sp);
+    int rc = nft_build(&rs, sp, gr, nat_probe, &ctx, live_groups, e);
+    free(ctx.net.uplinks);
+    if (rc != 0) err_fallback(e, "compile.error");     /* отказ без своего слова — текст в подстановке 1 */
+    if (rc == 0) nft_print(&rs, f);
+    nft_rs_free(&rs);
+    return rc;
+}
+
 /* Одна транзакция: файл «добавить — удалить — новая таблица», nft -f.
  * 0 — ядро приняло; 1 — отвергло (прежняя таблица стоит, причина в журнале). */
 static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
@@ -645,6 +699,11 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     int fd = mkstemp(tmp);
     if (fd < 0) die("не создать временный файл набора правил", NULL);
     FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        die("не открыть поток для набора правил", NULL);
+    }
     /* Крупный буфер на чисто дозаписывающий поток: musl по умолчанию даёт
      * BUFSIZ в 1 КБ, и набор на сотни тысяч элементов дробился на тысячи
      * мелких write. Статический — чтобы не зависеть от кучи в момент,
@@ -693,11 +752,18 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     }
     seed_begin(cfg, gr, 1);
     failopen_seed_begin(cfg);
-    int grc = generate(cfg, gr, f, &e);
+    int grc = generate(cfg, gr, f, 1, &e);
     failopen_seed_end();
-    if (grc < 0) err_die(&e);
     seed_end();
-    fclose(f);
+    /* Ошибка может проявиться и при заполнении буфера, и на последнем
+     * сбросе. Начало файла само по себе уже удаляет прежнюю таблицу. */
+    int bad = ferror(f);
+    if (fclose(f) != 0 || bad || grc != 0) {
+        unlink(tmp);
+        if (grc != 0) err_die(&e);
+        fprintf(stderr, LOG_W "не записать набор правил во временный файл, прежний остаётся\n");
+        return 1;
+    }
 
     const char *load[] = { "nft", "-f", tmp, NULL };
     int rc = run(load);
@@ -720,6 +786,7 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
         run(check);
         return 1;
     }
+    fwcheck_reset_cache();  /* Отчёты читают применённый ruleset, не снимок генератора. */
     unlink(tmp);
     /* ЭЛЕМЕНТЫ real-ip — СРАЗУ, а не с таблицей от демона.
      *
@@ -763,8 +830,16 @@ static void failopen_after_load(const struct spec *cfg) {
     }
 }
 
+static void apply_offload(const struct spec *cfg, const struct groups *gr) {
+    int torrent = torrent_used(gr, 0);
+    fw4_offload_update(torrent || plugin_queue_used(cfg));
+    if (torrent && firewall_flow_offload_unguarded())
+        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
+}
+
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
-static void apply_done_reports(const struct spec *cfg) {
+static void apply_done_reports(const struct spec *cfg, const struct groups *gr) {
+    apply_offload(cfg, gr);
     /* Снимок состояния СНИМАЕТСЯ: он описывает то, что было применено до этой транзакции, и
      * `status --fast` отдавал бы его как нынешнее — то есть прежние выходы и прежние каналы
      * ровно в тот момент, когда человек нажал «Применить» и смотрит, подействовало ли.
@@ -808,7 +883,7 @@ int cmd_apply(const char *spec, int dry) {
         awg_check_all(&cfg);
         /* Засев — и в --dry-run: интерфейс и стенды сверяют именно то, что встанет в ядро. */
         seed_begin(&cfg, &gr, 0);
-        if (generate(&cfg, &gr, stdout, &e) < 0) err_die(&e);
+        if (generate(&cfg, &gr, stdout, 0, &e) < 0) err_die(&e);
         seed_end();
         return 0;
     }
@@ -841,6 +916,7 @@ int cmd_apply(const char *spec, int dry) {
      * устройство, и устройства к этому мгновению обязаны быть (см. src/kinds/awg.c). Отказ одного
      * туннеля не отменяет применённых правил: его таблица получит то же, что у любого выхода
      * без устройства (blackhole при on_fail=drop), а причина уже названа в журнале. */
+    evict_reassigned_marks(&cfg);
     awg_apply_all(&cfg);
     if (apply_routing(&cfg)) { free(reg); return 1; }
     if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }
@@ -848,12 +924,9 @@ int cmd_apply(const char *spec, int dry) {
     free(reg);
     failopen_after_load(&cfg);
     tcp_redir_after_load(&cfg);
-    /* Карта balance из набора правил — «все члены живы»; сразу к живым по подхвату, как её
-     * поставил бы проход (fog_balance_adopt в fogroup.c). */
-    fog_balance_adopt(&cfg);
     if (plat()->iptables_masq) iptables_masq_sync(&cfg);
     cleanup_stale_routing(&cfg);
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }
 
@@ -872,7 +945,7 @@ int cmd_apply(const char *spec, int dry) {
 struct recon_args {
     const char *spec, *state_dir;
     int nftc;                  /* -1 — спросить ядро */
-    int ruleset, awg, masq, masq_ensure;
+    int ruleset, awg, masq, masq_ensure, fw4_only;
     int kelems;                /* apply-plan: сводка элементов статических наборов ядра */
     int start;                 /* apply-plan: запуск и reload — недоступный вид не отказ (LOAD_STRICT) */
     const char *route, *drop;  /* через запятую; NULL — нет */
@@ -895,6 +968,7 @@ static void recon_args_parse(int argc, char **argv, struct recon_args *a, const 
         else {
             val = 0;
             if (!strcmp(k, "--ruleset")) a->ruleset = 1;
+            else if (!strcmp(k, "--fw4-offload-only")) a->fw4_only = 1;
             else if (!strcmp(k, "--awg")) a->awg = 1;
             else if (!strcmp(k, "--masq")) a->masq = 1;
             else if (!strcmp(k, "--masq-ensure")) a->masq_ensure = 1;
@@ -941,6 +1015,11 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
     kind_sig_mix(&h, kn, strlen(kn));
     kind_sig_mix(&h, &o->mark, sizeof(o->mark));
     kind_sig_mix(&h, &o->table, sizeof(o->table));
+    if (o->verdict_ttl) {
+        kind_sig_mix(&h,&o->verdict_ttl,sizeof(o->verdict_ttl));
+        const struct output *owner = o->owner_out ? out_by_name(sp,o->owner_out) : NULL;
+        if(owner && owner->owner_keys) kind_sig_mix(&h,owner->owner_keys,strlen(owner->owner_keys));
+    }
     int of = (int)o->on_fail;
     kind_sig_mix(&h, &of, sizeof(of));
     size_t mn = out_members_n(sp, o);
@@ -955,6 +1034,7 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
     *awg = !strcmp(kn, "awg");
     if (*awg) {
         /* Ключи и адреса — в файле, не в спеке: новый файл под тем же именем — тоже смена. */
+        kind_sig_mix(&h, &o->awg.mode, sizeof o->awg.mode);
         kind_sig_mix(&h, o->awg.conf, strlen(o->awg.conf));
         FILE *f = fopen(o->awg.conf, "r");
         if (f) {
@@ -962,6 +1042,7 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
             char buf[4096];
             size_t m;
             while ((m = fread(buf, 1, sizeof(buf), f)) > 0) fnv_write(&fh, buf, m);
+            steer_wipe(buf, sizeof buf);
             fclose(f);
             kind_sig_mix(&h, &fh, sizeof(fh));
         }
@@ -1026,7 +1107,7 @@ int cmd_apply_plan(int argc, char **argv) {
      * Загрузка (apply-commit --ruleset, ruleset_load) печатает засев как прежде — план в ядро
      * не идёт и текста не хранит, так что другого читателя у этого флага здесь нет. */
     g_print_state_seed = 0;
-    if (generate(&cfg, &gr, f, &e) < 0) err_die(&e);
+    if (generate(&cfg, &gr, f, 0, &e) < 0) err_die(&e);
     fclose(f);
     printf("nftc %d\nruleset %016llx\ncounts %zu %zu\n", g_nftc, h, cfg.rule_n, cfg.out_n);
     for (size_t i = 0; i < cfg.out_n; i++) {
@@ -1039,7 +1120,8 @@ int cmd_apply_plan(int argc, char **argv) {
     for (size_t i = 0; i < g_oldreg_n; i++) {
         int live = 0;
         for (size_t k = 0; k < cfg.out_n; k++)
-            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark) live = 1;
+            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark &&
+                cfg.out[k].table == g_oldreg[i].table) live = 1;
         if (!live) printf("stale %x %d\n", g_oldreg[i].mark, g_oldreg[i].table);
     }
     if (a.kelems) {
@@ -1083,8 +1165,8 @@ static int name_in_list(const char *list, const char *name) {
  *              принят — строка `recon-kernel НОМЕР ОТПЕЧАТОК` в stdout (ожидаемое сверки демона
  *              с ядром, снятое сразу после nft -f, — recon_kernel_print);
  *   --route    привязать таблицы и правила этих выходов (apply_routing_one);
- *   --drop     снять правило и таблицу меток, которых больше не несёт ни один выход (как
- *              cleanup_stale_routing);
+ *   --start    при старте со сторожем сохранить отказ Ethernet-выхода до первой пробы;
+ *   --drop     снять устаревшие пары метка/таблица; таблицу очищать только без владельца;
  *   --awg      настроить устройства kind=awg (awg_apply_all — поверх, живые сессии не рвутся) и
  *              снять устройства убранных выходов;
  *   --masq     masquerade выходов на телефоне (iptables_masq_sync);
@@ -1103,15 +1185,21 @@ int cmd_apply_commit(int argc, char **argv) {
     static struct spec cfg;
     static struct groups gr;
     apply_prepare(a.spec, &cfg, &gr, a.ruleset, a.nftc, a.ruleset, 0);
+    if (a.fw4_only) {
+        apply_offload(&cfg, &gr);
+        printf("steer: applied %zu channel(s), %zu output(s)\n", cfg.rule_n, cfg.out_n);
+        return 0;
+    }
     struct err e = {0};
     char *reg = registry_render(&cfg, &e);
     if (!reg) err_die(&e);
     /* Порядок — как у подкоманды (cmd_apply, «ПОРЯДОК»): устройства kind=awg, привязка выходов,
      * и только потом набор правил — чтобы новая метка не существовала без своего правила. Этим
      * путём идёт и старт демона (--apply: первый apply применяет всё). */
+    if (a.ruleset) evict_reassigned_marks(&cfg);
     if (a.awg) awg_apply_all(&cfg);
     for (size_t i = 0; i < cfg.out_n; i++)
-        if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i])) {
+        if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i], a.start)) {
             free(reg); return 1;
         }
     if (a.ruleset) {
@@ -1122,28 +1210,21 @@ int cmd_apply_commit(int argc, char **argv) {
          * ЯДРОМ»). Строка — в stdout; демон вырезает её из ответа. Вместе с отпечатком — сводка
          * элементов статических наборов, и это дамп всех элементов (на 200 тысячах подсетей —
          * около 0,5 с машины разработки); привязка выходов теперь идёт ДО загрузки, так что он её
-         * не задерживает, а откладывает только отметки «пущен напрямую» и карту balance ниже.
+         * не задерживает, а откладывает только сверку отметок «пущен напрямую» ниже.
          * Засеянные в набор правил поддельные адреса (fpseed.c) и элементы real-ip, которые
          * резолвер вернул по просьбе загрузчика внутри ruleset_load, в сводку не входят: у
          * доменного набора она берёт только элементы без срока вне пула fake-IP (recon.c). */
         recon_kernel_print(stdout);
-        /* Новый набор правил принёс пустой набор «пущен напрямую» и карты balance со всеми
-         * членами: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
-         * прежняя таблица), карты — к живым, как у подкоманды. */
+        /* Новый набор правил принёс пустой набор «пущен напрямую»: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
+         * прежняя таблица). Карты групп засеяны самой транзакцией. */
         failopen_after_load(&cfg);
         tcp_redir_after_load(&cfg);
-        fog_balance_adopt(&cfg);
     }
     for (const char *p = a.drop; p && *p; ) {
         unsigned mark = 0;
         int table = 0;
         if (sscanf(p, "%x:%d", &mark, &table) == 2 && mark && !(mark & ~STEER_MARK_MASK)) {
-            int live = 0;
-            for (size_t k = 0; k < cfg.out_n; k++)
-                if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == mark) live = 1;
-            if (!live) {
-                routing_drop(mark, table);
-            }
+            cleanup_old_pair(&cfg, mark, table);
         }
         const char *e = strchr(p, ',');
         if (!e) break;
@@ -1164,6 +1245,6 @@ int cmd_apply_commit(int argc, char **argv) {
      * и до неё, а отчёты apply о зависимостях и итоговая строка в журнале демона были бы
      * повтором последнего apply. */
     if (!a.ruleset && !a.route && !a.drop && !a.awg && !a.masq) return 0;
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }

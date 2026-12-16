@@ -15,7 +15,13 @@ int xs_check_hook(void) {
     long sp = 0;
     pkj_bool(pkj_get(k, "stream"), &st);
     pkj_long(pkj_get(k, "stream_port"), &sp);
+    int root=!!pkj_get(k,"provider_root"), cert=!!pkj_get(k,"certificate");
+    int tls=pkj_get(k,"tls_name") || pkj_get(k,"tls_mode") || pkj_get(k,"tls_ca_file");
     pkj_free(d);
+    if (root!=cert || root!=tls) {
+        fprintf(stderr,"provider_root и certificate задаются вместе с tls_name или tls_mode legacy\n");
+        return 2;
+    }
     /* Порт без режима потока — настройка, которая ничего не делает: сказать «настроено», не настроив,
      * хуже, чем отказать. */
     if (sp && !st) {

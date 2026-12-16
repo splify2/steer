@@ -531,6 +531,38 @@ S="--spec $tmp/g.yaml --state-dir $tmp/st"
 check "группа из членов с ipv6: nat — apply проходит" "0" "$?"
 check "  status группы: nat6 — подменяет движок" "1" \
     "$("$BIN" status $S 2>/dev/null | grep -o '"man":{[^}]*' | grep -c '"nat6":true,"nat6_by":"steer"')"
+# Тот же LAN и два устройства без ключа. Источник маршрута default не должен
+# скрыть аплинк, а смена masq/masq6 зоны — оставить дубли в таблице steer.
+mkspec "$tmp/auto.yaml" '' ''
+S="--spec $tmp/auto.yaml --state-dir $tmp/st"
+auto_apply() { "$BIN" apply $S >"$tmp/apply-auto.out" 2>&1; check "авто-NAT: apply" 0 "$?"; }
+nats() { nft list table inet steer | grep -c "comment \"steer-nat$1:$2\""; }
+auto_apply
+check "только ULA: нет автоматического NAT66" 0 "$(nats 6 '.*')"
+ip addr add 2001:db8:1:10::1/64 dev r0 nodad
+ip -6 route add default from fec0::/64 dev wg1
+auto_apply
+check "default from в main: wg1 — аплинк без NAT66" 0 "$(nats 6 host)"
+check "GUA и туннель wg2: своё правило NAT66" 1 "$(nats 6 other)"
+check "авто-NAT: status видит правило ядра" 1 "$("$BIN" status $S | grep -o '"other":{[^}]*' | grep -c '"nat6_by":"steer"')"
+nft -f - <<'EOF'
+table inet fw4 {
+    chain srcnat {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wg2" jump srcnat_vpn
+    }
+    chain srcnat_vpn {
+        meta nfproto ipv4 masquerade
+        meta nfproto ipv6 masquerade
+    }
+}
+EOF
+auto_apply
+check "masq и masq6: нет ни одного дубля на wg2" '0 0' "$(nats 4 other) $(nats 6 other)"
+check "внешняя подмена: оба владельца fw4" 1 "$("$BIN" status $S | grep -o '"other":{[^}]*' | grep -c '"nat_by":"fw4".*"nat6_by":"fw4"')"
+check "аплинк и туннель: ложного output_nat6 нет" 0 "$("$BIN" diag $S | grep -c '"output_nat6"')"
+nft delete table inet fw4
+ip -6 route del default from fec0::/64 dev wg1
 "$BIN" down --state-dir "$tmp/st" >/dev/null 2>&1
 check "steer down: набор правил снят" "1" "$(nft list table inet steer >/dev/null 2>&1; echo $?)"
 check "  правил IPv6 выходов нет" "0" "$(ip -6 rule show | grep -c 'fwmark 0x')"

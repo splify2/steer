@@ -126,13 +126,17 @@ link r0 c0 "$C" "" 10.77.1.2/24
 # у порта без моста нет зоны, и пересылку с него отвергает политика forward по умолчанию.
 sysctl -qw net.ipv4.conf.r0.forwarding=0 2>/dev/null
 link t0 t1 "$T" 10.9.0.1/30 10.9.0.2/30
+"$real_ip" route add 192.0.2.1/32 via 10.9.0.2 dev t0
 link t2 t3 "$T" 10.9.1.1/30 10.9.1.2/30
+"$real_ip" route add 192.0.2.2/32 via 10.9.1.2 dev t2
 link w0 w1 "$W" 10.77.0.1/30 10.77.0.2/30
 # IPv6 (A7) — на тех же звеньях, без DAD: адрес готов сразу.
 sysctl -qw net.ipv6.conf.all.forwarding=1 2>/dev/null
 v6up() {   # адреса IPv6 устройств выхода (A7 снимает их, выключая IPv6 на устройстве)
     "$real_ip" -6 addr add fd09::1/64 dev t0 nodad 2>/dev/null
     "$real_ip" -6 addr add fd09:1::1/64 dev t2 nodad 2>/dev/null
+    "$real_ip" -6 route replace 2001:db8:ffff::1/128 via fd09::2 dev t0
+    "$real_ip" -6 route replace 2001:db8:ffff::2/128 via fd09:1::2 dev t2
 }
 v6up
 $IT "$real_ip" -6 addr add fd09::2/64 dev t1 nodad
@@ -158,8 +162,7 @@ for ns in "$IT" "$IW"; do
     $ns "$real_ip" link set dum0 up
     $ns "$real_ip" addr add 203.0.113.10/32 dev dum0
 done
-# Настоящий IPv6 за туннелем — на самих t1 и t3: маршрут выхода `default dev t0` без шлюза, и сосед
-# ищется по ND, а ND отвечает только за адрес своего устройства (у ARP IPv4 — за любой свой).
+# Настоящий IPv6 за каждым из двух шлюзов.
 $IT "$real_ip" -6 addr add 2001:db8:77::10/128 dev t1 nodad
 $IT "$real_ip" -6 addr add 2001:db8:77::10/128 dev t3 nodad
 $IW "$real_ip" -6 addr add 2001:db8:77::10/128 dev dum0 nodad
@@ -365,7 +368,8 @@ check "  его канал — к провайдеру, steer-guard не меш�
     "$([ $(($(cnt "$IW" fo) - F0)) -ge 18 ] && echo yes || echo "no:$(($(cnt "$IW" fo) - F0))")"
 
 # ---- A5. группа переключилась ----------------------------------------------------------------
-"$real_ip" link set t0 down
+$IT sysctl -qw net.ipv6.conf.t1.keep_addr_on_down=1
+$IT "$real_ip" link set t1 down
 wait_for 'grep -q "^wg t2 " "$tmp/st/active" 2>/dev/null' 20
 check "A5: t0 упал — сторож увёл выход wg на t2" "yes" \
     "$(grep -q '^wg t2 ' "$tmp/st/active" && echo yes || echo no)"
@@ -375,7 +379,7 @@ burst 198.18.0.1 20
 check "  трафик идёт в t2, не отбрасывается" "yes 0" \
     "$([ $(($(cnt "$IT" real3) - T3)) -ge 18 ] && echo yes || echo "no:$(($(cnt "$IT" real3) - T3))") $(($(guard wg) - G0))"
 check "  у провайдера ни одного" "0" "$(($(cnt "$IW" real) - W0))"
-"$real_ip" link set t0 up
+$IT "$real_ip" link set t1 up
 
 # ---- A6. шторм: правило снимают снова и снова ------------------------------------------------
 del_ours() { "$real_ip" rule del fwmark "$("$real_ip" rule show | grep -o "fwmark 0x$MW/[^ ]*" | head -n 1 | cut -d' ' -f2)"; }
@@ -402,7 +406,7 @@ sleep 4
 TW="$(awk '$1 == "wg" { print $3 }' "$tmp/st/registry")"
 ours6() { "$real_ip" -6 rule show | grep -c "fwmark 0x$MW/"; }
 bs6() { "$real_ip" -6 route show table "$TW" | grep -c '^prohibit default.*metric 65535'; }
-dev6() { "$real_ip" -6 route show table "$TW" | grep -c '^default dev t[02]'; }
+dev6() { "$real_ip" -6 route show table "$TW" | grep -c '^default via .* dev t[02]'; }
 v6off() { for d in t0 t2; do sysctl -qw "net.ipv6.conf.$d.disable_ipv6=$1"; done; }
 check "A7: до опыта у выхода wg правило IPv6, запрет и маршрут IPv6 в устройство" "1 1 1" \
     "$(ours6) $(bs6) $(dev6)"

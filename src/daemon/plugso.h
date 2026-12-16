@@ -54,10 +54,7 @@ enum plugso_state {
 int plugso_supported(char *why, size_t n);
 
 /* Загрузить .so плагина id: dir — каталог плагина, so — путь файла внутри него (как `so.path`
- * манифеста: относительный, без «..»), version — как в манифесте (NULL — не сверять).
- * Если dir/plugin.json существует, его legacy schema/provider axis проверяются
- * до dlopen. Bare .so без манифеста пока допустим для совместимости; эта функция
- * не является загрузчиком нового provider API или проверкой подписей. Запись остаётся
+ * манифеста: относительный, без «..»), version — как в манифесте (NULL — не сверять). Запись остаётся
  * в реестре и при отказе (plugso_find, status). Повторный вызов для записи не LOADED повторяет
  * попытку (после plugso_enable); для LOADED возвращает её же. 0 — загружен, *out — запись (если не
  * NULL); -1 — отказ, причина в why (и в записи); *out при отказе тоже заполнен, если запись есть. */
@@ -115,7 +112,7 @@ int plugso_call_ctl(struct plugso *p, const char *cmd, const char *const *argv, 
                     const char *body, size_t body_len, char **resp_json);
 
 /* Любая другая функция плагина — под сторожем вручную: fn — статическая строка для журнала. */
-struct plugso_guard { struct plugso *p; const char *fn; long t; };
+struct plugso_guard { struct plugso *p; const char *fn; unsigned long t; };
 void plugso_enter(struct plugso_guard *saved, struct plugso *p, const char *fn);
 void plugso_leave(const struct plugso_guard *saved);
 

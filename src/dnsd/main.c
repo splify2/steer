@@ -213,7 +213,8 @@ static void dnsd_usage(void) {
     fputs("подробности: steer help dnsd\n", stderr);
 }
 
-int dnsd_main(int argc, char **argv) {
+int dnsd_main(int argc, char **argv, int (*retire)(pid_t)) {
+    pid_t replace = 0;
     int listen_port = 5300;
     int upstream_port = 53;
     const char *spec = plat()->spec_path;
@@ -238,6 +239,11 @@ int dnsd_main(int argc, char **argv) {
             g_origdst = 1;
         } else if (strcmp(argv[i], "--table-fd") == 0 && i + 1 < argc) {
             g_table_fd = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--retire-orphan") == 0 && i + 1 < argc) {
+            char *end;
+            long n = strtol(argv[++i], &end, 10);
+            if (*end || n <= 0 || n >= INT_MAX) return 2;
+            replace = (pid_t)n;
         } else if (strcmp(argv[i], "--orphan-timeout") == 0 && i + 1 < argc) {
             g_orphan_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fakeip-idle") == 0 && i + 1 < argc) {
@@ -336,6 +342,10 @@ int dnsd_main(int argc, char **argv) {
             return 1;
         }
         g_fakeip_state_path = st;
+    }
+    if (replace && (g_table_fd < 0 || retire(replace) != 0)) {
+        fprintf(stderr, "steer[warn] dnsd: прежний резолвер не подтвердил освобождение порта — запуск отложен\n");
+        return 1;
     }
     return run_proxy(listen_port, upstream_port);
 }

@@ -81,7 +81,7 @@ static int roots_read(const char *path, struct sc_roots **out) {
      * /dev/zero не должно означать «съесть всю память роутера». Нынешний ca-bundle весит
      * 182 КБ, восьми мегабайт хватит любому разумному хранилищу. */
     if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); return -1; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
 
     /* +1 байт под ноль: разбору PEM он не нужен, но текст, который где-то дальше прочтут как
      * строку, без терминатора — ловушка, и байт за неё — не цена. */
@@ -89,6 +89,8 @@ static int roots_read(const char *path, struct sc_roots **out) {
     if (!buf) { fclose(f); return -1; }
     size_t got = fread(buf, 1, (size_t)sz, f);
     fclose(f);
+    /* Частичный набор после ошибки чтения остался бы в кэше до перезапуска. */
+    if (got != (size_t)sz) { free(buf); return -1; }
     buf[got] = '\0';
 
     /* Записи, которые не разобрались, слой пропускает: в хранилище встречаются корни с
@@ -148,7 +150,7 @@ static int parse_chain(const unsigned char *b, size_t n, const unsigned char **d
     if (p + 3 > n) return CERTV_EPARSE;
     size_t list = ((size_t)b[p] << 16) | ((size_t)b[p + 1] << 8) | b[p + 2];
     p += 3;
-    if (p + list > n) return CERTV_EPARSE;
+    if (p + list != n) return CERTV_EPARSE;
 
     size_t end = p + list;
     while (p + 3 <= end) {
@@ -161,13 +163,13 @@ static int parse_chain(const unsigned char *b, size_t n, const unsigned char **d
             (*count)++;
         }
         p += clen;
-        if (p + 2 > end) break;
+        if (p + 2 > end) return CERTV_EPARSE;
         size_t elen = ((size_t)b[p] << 8) | b[p + 1];
         p += 2;
         if (p + elen > end) return CERTV_EPARSE;
         p += elen;
     }
-    return *count ? 0 : CERTV_EPARSE;
+    return p == end && *count ? 0 : CERTV_EPARSE;
 }
 
 /* ---- подпись CertificateVerify (RFC 8446 §4.4.3) ------------------------------------
@@ -318,7 +320,7 @@ static int verify_server(const unsigned char *cert_body, size_t cert_n,
                           const unsigned char *transcript, size_t thash_n,
                           const char *host, const char *roots, const struct cert_policy *pol,
                           struct sc_roots *prepared, int prepared_only) {
-    if (!cert_body || !cv_body || !host || !host[0]) return CERTV_EPARSE;
+    if (!cert_body || !cv_body || !transcript || !host || !host[0]) return CERTV_EPARSE;
 
     const unsigned char *der[CHAIN_MAX];
     size_t der_n[CHAIN_MAX], count = 0;
@@ -470,15 +472,11 @@ int cert_reality_check(const unsigned char *cert_body, size_t cert_n,
     /* Первый сертификат списка — тот самый. Разбор общий с проверкой цепочки, но здесь
      * нужен не разобранный объект, а СЫРЫЕ БАЙТЫ: и ключ, и подпись читаются из DER. */
     if (cert_n < 1) return CERTV_EPARSE;
-    size_t p = 1 + cert_body[0];
-    if (p + 3 > cert_n) return CERTV_EPARSE;
-    size_t list = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (p + 3 > cert_n || list < 3) return CERTV_EPARSE;
-    size_t clen = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (clen == 0 || p + clen > cert_n) return CERTV_EPARSE;
-    const unsigned char *der = cert_body + p;
+    const unsigned char *chain[CHAIN_MAX];
+    size_t lengths[CHAIN_MAX], count;
+    if (parse_chain(cert_body, cert_n, chain, lengths, &count)) return CERTV_EPARSE;
+    const unsigned char *der = chain[0];
+    size_t clen = lengths[0];
 
     const unsigned char *pub = find_ed25519_pub(der, clen);
     if (!pub) return CERTV_ENOTREALITY;      /* не Ed25519 — значит маскировочный сайт */
@@ -555,13 +553,11 @@ int cert_reality_check_pq(const unsigned char *cert_body, size_t cert_n,
                           const unsigned char *ch, size_t ch_n,
                           const unsigned char *sh, size_t sh_n) {
     if (!cert_body || !authkey || !pk || !ch || !sh || cert_n < 1) return CERTV_EPARSE;
-    size_t p = 1 + cert_body[0];
-    if (p + 6 > cert_n) return CERTV_EPARSE;
-    p += 3;
-    size_t clen = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (clen == 0 || p + clen > cert_n) return CERTV_EPARSE;
-    const unsigned char *der = cert_body + p;
+    const unsigned char *chain[CHAIN_MAX];
+    size_t lengths[CHAIN_MAX], count;
+    if (parse_chain(cert_body, cert_n, chain, lengths, &count)) return CERTV_EPARSE;
+    const unsigned char *der = chain[0];
+    size_t clen = lengths[0];
     const unsigned char *epub = find_ed25519_pub(der, clen);
     if (!epub) return CERTV_EPARSE;
 
@@ -571,6 +567,7 @@ int cert_reality_check_pq(const unsigned char *cert_body, size_t cert_n,
 
     /* HMAC над pub ‖ ClientHello ‖ ServerHello — тремя кусками сразу нельзя (sc_hmac2 принимает два),
      * поэтому склейка в куче: 32 + около 1,7 КБ + около 1,2 КБ. */
+    if (ch_n > SIZE_MAX - 32 || sh_n > SIZE_MAX - 32 - ch_n) return CERTV_EPARSE;
     size_t tot = 32 + ch_n + sh_n;
     unsigned char *msg = malloc(tot);
     if (!msg) return CERTV_EPQ;

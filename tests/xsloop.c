@@ -29,6 +29,22 @@
 #include "../src/proto/tls/reality.h"
 #include "unit.h"
 
+#ifdef XS_FAULT_TEST
+#include "scrypto.h"
+static int fail_hash;
+static size_t fail_random;
+int __real_xc_random(unsigned char *, size_t);
+int __wrap_xc_random(unsigned char *p, size_t n) {
+    if (fail_random && n == fail_random) { fail_random = 0; return -1; }
+    return __real_xc_random(p, n);
+}
+int __real_sc_hash_init(struct sc_hash_ctx *, enum sc_hash);
+int __wrap_sc_hash_init(struct sc_hash_ctx *c, enum sc_hash h) {
+    if (fail_hash) { fail_hash = 0; return -1; }
+    return __real_sc_hash_init(c, h);
+}
+#endif
+
 static uint32_t rnd_state = 0x5EED1234u;
 static uint32_t rnd(void) {
     rnd_state ^= rnd_state << 13;
@@ -48,7 +64,7 @@ struct pair {
     size_t hello_n, resp_n, fin_n;
 };
 
-static int handshake(struct pair *p, int spoke_mtu, int hub_mtu) {
+static int server_flight(struct pair *p, int spoke_mtu, int hub_mtu) {
     memset(&p->cs, 0, sizeof(p->cs));
     memset(&p->ss, 0, sizeof(p->ss));
     int rc = xs_hs_client_hello(&p->cs, &p->spoke, p->hub_pub, "www.example.com",
@@ -58,8 +74,12 @@ static int handshake(struct pair *p, int spoke_mtu, int hub_mtu) {
     rc = xs_hs_server_read(&p->ss, &p->hub, p->hello, p->hello_n, peer);
     if (rc != 0) return rc;
     if (memcmp(peer, p->spoke_pub, 32) != 0) return -999;
-    rc = xs_hs_server_write(&p->ss, hub_mtu, p->resp, sizeof(p->resp), &p->resp_n,
-                            &p->s_tx, &p->s_rx);
+    return xs_hs_server_write(&p->ss, hub_mtu, p->resp, sizeof(p->resp), &p->resp_n,
+                              &p->s_tx, &p->s_rx);
+}
+
+static int handshake(struct pair *p, int spoke_mtu, int hub_mtu) {
+    int rc = server_flight(p, spoke_mtu, hub_mtu);
     if (rc != 0) return rc;
     size_t used = 0;
     rc = xs_hs_client_finish(&p->cs, p->resp, p->resp_n, &p->c_tx, &p->c_rx, &used);
@@ -289,6 +309,11 @@ int main(void) {
         static struct pair q;
         keys_for(&q);
         check("порча подтверждения: рукопожатие прошло", 0, handshake(&q, 1439, 1400));
+        q.fin[1] ^= 1;
+        size_t used_bad = 0;
+        check("версия записи подтверждения пира", XS_EFORMAT,
+              xs_hs_server_confirm(&q.ss, &q.s_rx, q.fin, q.fin_n, &used_bad));
+        q.fin[1] ^= 1;
         q.fin[10] ^= 0x01;
         /* Ключ берётся ПО УКАЗАТЕЛЮ, а не копией: struct tls13_keys владеет контекстом в
          * куче, и копия с последующим освобождением обеих — двойное освобождение (см.
@@ -317,8 +342,42 @@ int main(void) {
         const uint8_t *raw = (const uint8_t *)&q.cs;
         for (size_t i = 0; i < sizeof(q.cs); i++) if (raw[i]) nz++;
         check("затирание: состояние рукопожатия обнулено", 0, nz);
+        pair_free(&q);
+    }
+
+    /* Заголовки записей и CCS не входят в хеш обмена. Проверяем каждую
+     * границу, оставляя зашифрованные тела и их теги нетронутыми. */
+    for (int i = 0; i < 5; i++) {
+        static struct pair q;
+        keys_for(&q);
+        if (server_flight(&q, 1439, 1400)) return 2;
+        size_t ccs = 5 + ((size_t)q.resp[3] << 8) + q.resp[4];
+        size_t offsets[] = {1, ccs + 4, ccs + 5, ccs + 6 + 2, q.resp_n - p.fin_n + 2};
+        q.resp[offsets[i]] ^= 1;
+        size_t consumed = 0;
+        check("отказ при порче рамки ответа хаба", XS_EFORMAT,
+              xs_hs_client_finish(&q.cs, q.resp, q.resp_n, &q.c_tx, &q.c_rx, &consumed));
+        pair_free(&q);
     }
 
     pair_free(&p);
+#ifdef XS_FAULT_TEST
+    static const struct xs_hs wiped;
+    for (int i = 0; i < 4; i++) {
+        static struct pair q;
+        keys_for(&q);
+        uint8_t peer[32];
+        if (xs_hs_client_hello(&q.cs, &q.spoke, q.hub_pub, "www.example.com", 1400, 0,
+                               q.hello, sizeof q.hello, &q.hello_n) ||
+            xs_hs_server_read(&q.ss, &q.hub, q.hello, q.hello_n, peer)) return 2;
+        const size_t sizes[] = {32, 2, 4, 0};
+        fail_random = sizes[i];
+        fail_hash = i == 3;
+        int rc = xs_hs_server_write(&q.ss, 1400, q.resp, sizeof q.resp, &q.resp_n, &q.s_tx, &q.s_rx);
+        check("ошибка генератора или хеша останавливает ответ хаба", XS_ECRYPTO, rc);
+        check("при отказе хаб затёр состояние", 0, memcmp(&q.ss, &wiped, sizeof q.ss));
+        pair_free(&q);
+    }
+#endif
     return unit_done("xsloop");
 }

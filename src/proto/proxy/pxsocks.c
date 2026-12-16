@@ -126,7 +126,7 @@ static int socks5_skip_reply_addr(int fd, char *bnd, size_t bnd_n, uint16_t *bnd
     size_t al;
     int atyp = a[0];
     if (atyp == 1) al = 4; else if (atyp == 4) al = 16;
-    else if (atyp == 3) { if (rd_full(fd, a + 1, 1)) return -1; al = a[1]; }
+    else if (atyp == 3) { if (rd_full(fd, a + 1, 1) || !a[1]) return -1; al = a[1]; }
     else return -1;
     if (rd_full(fd, a + 2, al)) return -1;
     unsigned char port[2];
@@ -149,7 +149,7 @@ static int socks5_request(int fd, uint8_t cmd, int v6, const unsigned char *dst,
     size_t rl = 3 + px_socks_addr(req + 3, v6, dst, dport);
     if (wr_full(fd, req, rl)) return TR_EIO;
     if (rd_full(fd, rep, 3)) return TR_EIO;
-    if (rep[0] != 5) return PX_EPROTO;
+    if (rep[0] != 5 || rep[2] != 0) return PX_EPROTO;
     if (rep[1] != 0) return PX_EADDR;
     if (socks5_skip_reply_addr(fd, bnd, bnd_n, bnd_port) != 0) return PX_EPROTO;
     return 0;
@@ -167,6 +167,7 @@ static int socks4_request(int fd, int v6, const unsigned char *dst, uint16_t dpo
     req[o++] = 0;
     if (wr_full(fd, req, o)) return TR_EIO;
     if (rd_full(fd, rep, 8)) return TR_EIO;
+    if (rep[0] != 0) return PX_EPROTO;
     if (rep[1] != 0x5a) return PX_EADDR;
     return 0;
 }
@@ -187,6 +188,7 @@ static int sk_connect(const void *ctx, void *sess, int timeout_s) {
                 uint16_t bport = 0;
                 /* UDP ASSOCIATE: адрес/порт отправителя неизвестны — 0.0.0.0:0. */
                 rc = socks5_request(fd, 3, 0, (const unsigned char[4]){ 0 }, 0, bnd, sizeof bnd, &bport);
+                if (!rc && !bport) rc = PX_EPROTO;
                 if (rc == 0) {
                     /* Ретранслятор: его порт, адрес — названный (IPv4 или IPv6), если не
                      * неуказанный 0.0.0.0/::, иначе адрес узла. */
@@ -297,7 +299,9 @@ static int sk_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
         unsigned char *rb = px_scratch(0, UDP_DGRAM_ABS + 1);
         if (rb) { buf = rb; cap = UDP_DGRAM_ABS + 1; *data = rb; }
     }
-    ssize_t r = recv(fd, buf, cap, MSG_DONTWAIT);
+    ssize_t r = recv(fd, buf, cap, MSG_DONTWAIT | (s->udpfd >= 0 ? MSG_TRUNC : 0));
+    /* У UDP нулевая длина не означает EOF. Усечённый пакет тоже пропускаем. */
+    if (s->udpfd >= 0 && (r == 0 || r > (ssize_t)cap || r > UDP_DGRAM_ABS)) return 0;
     if (r > 0) { *got = (size_t)r; return 0; }
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;
@@ -311,10 +315,10 @@ static int sk_deliver(const void *ctx, void *sess, int udp, const unsigned char 
      * rx[3] за концом принятого. */
     if (got < 4) return 0;
     /* [RSV(2) FRAG(1) адрес SOCKS5 данные]; фрагментированные (FRAG != 0) не поддерживаем. */
-    if (rx[2] != 0) return 0;
+    if (rx[0] || rx[1] || rx[2]) return 0;
     size_t o = 3, al;
     if (rx[o] == 1) al = 7; else if (rx[o] == 4) al = 19;
-    else if (rx[o] == 3) { if (got < o + 2) return 0; al = 2 + rx[o + 1] + 2; }
+    else if (rx[o] == 3) { if (got < o + 2 || !rx[o + 1]) return 0; al = 2 + rx[o + 1] + 2; }
     else return 0;
     if (got < o + al) return 0;
     return emit(arg, rx + o + al, got - o - al);

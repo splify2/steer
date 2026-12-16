@@ -178,7 +178,9 @@ struct iface_cfg {
     struct out_obfs obfs;
 };
 
+enum awg_mode { AWG_AUTO, AWG_USER, AWG_KERNEL };
 struct awg_cfg {
+    enum awg_mode mode;
     /* Путь к файлу awg-quick/wg-quick. Ключ спеки тот же, что у xsteer, — `conf`, и довод тот же:
      * ключи в спеке не живут. По умолчанию выводится из имени выхода (src/kinds/awg.c). */
     char conf[256];
@@ -212,7 +214,11 @@ enum group_pick { PICK_ORDER = 0, PICK_LATENCY, PICK_MANUAL, PICK_BALANCE };
  * одного устройства — на одном члене (sticky-sessions). Порядок — как в спеке (group_by_name). */
 enum group_by { BY_CONNECTION = 0, BY_SITE, BY_SITE_CLIENT };
 
+struct tag_list { const char **v; size_t n; };
+
 struct group_cfg {
+    struct tag_list members_tags;
+    size_t explicit_n;
     enum group_pick pick;
     /* Арена спеки (group_members_alloc): members, weight, alive, lat_ms, lat4_ms, lat6_ms — все
      * на members_n записей. Номер члена < SPEC_ANON_BASE — именованный выход, иначе безымянный
@@ -273,6 +279,7 @@ struct out_keys {
     struct out_obfs obfs;       /* obfs.on — ключ задан и разобран */
     char sub_file[256];
     char conf[256];
+    char userspace[16];
     char opts_file[256];
     char domain[128];
     int stream, stream_port;
@@ -313,10 +320,10 @@ static inline const char *out_key(const struct out_keys *k, const char *v1, cons
  *            префикса не уходит ни в другой выход, ни в WAN никогда (fail-closed в forward_v6).
  *            Донор в спеке один.
  *   nat    — у пира один адрес, клиенты на ULA: steer сам ставит masquerade IPv6 на устройство
- *            выхода в своей таблице (исключение из «steer не трогает файрвол» — только по этому
- *            ключу), и IPv6 идёт по правилам, как IPv4.
+ *            выхода в своей таблице, если подмены у зоны ещё нет, и IPv6 идёт по правилам, как IPv4.
  *   off    — выход IPv6 не несёт, хотя вид умеет: IPv6 его правил отвергается, AAAA пустой.
- * Ключа нет — поведение 1.9, до байта (снимок генератора). Спека v1 ключа не знает.
+ * Ключа нет — на роутере подмена туннеля автоматическая при глобальном IPv6 LAN;
+ * аплинк IPv6 main и устройства с self-nat в ней не нуждаются.
  *
  * ТЕЛЕФОН. Раздачей IPv6 там владеет модуль Tethering Android, и префикса хоста в раздачу steer
  * не отдаст. По правилу «выразить всё, неприменимое — предупредить» routed и nat на телефоне
@@ -341,9 +348,12 @@ struct plugin_out {
     uint32_t *queues; size_t queues_n;
     /* Выход вида unavail: прежнее имя вида — ради status и отказов; у остальных NULL. */
     const char *shown;
+    const char *derived_from;       /* Имя исходного выхода у экземпляра подписки для группы. */
+    unsigned unavailable_caps;      /* Известные свойства туннеля при пустом отборе стран. */
 };
 
 struct output {
+    struct tag_list tags;
     /* Пусто — безымянный выход, член группы, рождённый переводом v1 из `devices` (лежит в
      * sp->out за именованными, см. struct spec). */
     char name[32];
@@ -384,6 +394,9 @@ struct output {
      * ключи по схеме (JSON) — для {conf} помощника (steer-api.md, 1.4). NULL у остальных. */
     const char *owner_kind;
     const char *owner_keys;
+    uint64_t owner_signature, owner_revision; /* daemon-local; never part of {conf} */
+    int canonical_members;
+    unsigned verdict_ttl; /* Только подготовленный член: без свежего member ok:1 непригоден. */
     /* НЕДОСТУПНОСТЬ: вид выхода не работает здесь и сейчас — нужен плагин, плагин отключён, спека не
      * подготовлена. Причина для человека; NULL — доступен. У такого выхода вид unavail (kind.h),
      * он `failed` и живёт по своему on_fail, остальные выходы работают. unavail_plugin — id плагина,
@@ -399,9 +412,10 @@ struct output {
         struct plugin_out plg;
     };
     uint32_t mark;      /* 0 for direct: claiming a packet needs no mark */
+    uint32_t ct_mask;   /* поле выхода в ct mark действующей раскладки (registry_plan) */
     int table;
     /* IPv6 ОТ ХОСТА (ключ `ipv6` спеки v2, шаг 8 выпуска 1.10; устройство — у struct v6pfx ниже):
-     * как написано в спеке. OUT_V6_KIND — ключа нет, поведение 1.9. Спросить, что действует на
+     * как написано в спеке. OUT_V6_KIND — ключа нет, выбор автоматический. Спросить, что действует на
      * этой платформе, — out_ipv6_mode. */
     enum out_ipv6 ipv6;
     /* routed: префикс хоста. v6pfx_given — записан в спеке (`prefix:`); иначе это СОСТОЯНИЕ, как
@@ -598,9 +612,9 @@ struct spec_dns_up {
 };
 enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
 struct spec_dns {
-    /* `dns.mesh_clients` (I-273): заворачивать на резолвер и запросы DNS клиентов mesh-VPN
-     * (устройства tailscale*, zt*) к порту 53. По умолчанию 0: чужую сеть без просьбы не трогаем. */
+    /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
     int mesh_clients;
+    int map_disabled;               /* dns.export_map: false — запретить чтение связок через dns-map */
     long cache;                     /* записей кэша; 0 — кэша нет */
     /* Пределы срока жизни записи кэша, секунд: ответ живёт не меньше ttl_min и не дольше
      * ttl_max, отрицательный (NXDOMAIN, пустой ответ) — ttl_neg. Умолчания ставит разбор. */
@@ -713,6 +727,14 @@ struct spec {
      * свойство sha256 (64 знака и нуль), а не выбранный предел. */
     char prepared_key[65];
 };
+
+/* Общие имена для матчера nft, модели и diag. В lan.devices сохраняются только имена пользователя. */
+#define MESH_TS "tailscale"
+#define MESH_ZT "zt"
+#define MESH_NFT_NAMES "\"" MESH_TS "*\", \"" MESH_ZT "*\""
+static inline int mesh_device(const char *name) {
+    return !strncmp(name, MESH_TS, sizeof(MESH_TS)-1) || !strncmp(name, MESH_ZT, sizeof(MESH_ZT)-1);
+}
 
 /* ---- память спеки --------------------------------------------------------------------------
  *
@@ -969,6 +991,22 @@ static inline const struct output *rule_out(const struct spec *sp, const struct 
     return &sp->out[r->out];
 }
 
+/* Используется включённым правилом или как член группы. */
+static inline int output_trace_ref(const struct spec *s, const struct output *o, const struct output *skip_group) {
+    if (!s) return 0;
+    for (size_t i=0;i<s->rule_n;i++) if (!s->rule[i].disabled && rule_out(s,&s->rule[i])==o) return 1;
+    for (size_t i=0;i<s->out_n;i++) {
+        if (&s->out[i]==skip_group) continue;
+        const struct group_cfg *g = out_group(&s->out[i]);
+        for (size_t j=0;g && j<g->members_n;j++) if (spec_out(s,g->members[j])==o) return 1;
+    }
+    return 0;
+}
+
+static inline int output_trace_used(const struct spec *s, const struct output *o) {
+    return output_trace_ref(s, o, NULL);
+}
+
 /* The port `steer dnsd` listens on and the redirect points at. One constant, so
  * the two halves cannot disagree about where DNS is being steered. */
 #define DNS_PORT 5300
@@ -1014,6 +1052,14 @@ static inline const struct plugin_kind *out_plugin_kind(const struct output *o) 
 /* Ключи вида плагина после проверки по схеме (JSON-объект); NULL — не плагинный выход. */
 static inline const char *out_plugin_keys(const struct output *o) {
     return kind_of(o)->plugin ? o->plg.keys_json : NULL;
+}
+
+static inline const char *out_derived_from(const struct output *o) {
+    return out_plugin_kind(o) || o->unavail ? o->plg.derived_from : NULL;
+}
+static inline const char *out_member_name(const struct output *o) {
+    const char *origin = out_derived_from(o);
+    return origin ? origin : o->name;
 }
 
 /* Выход, у которого есть устройство и своя таблица маршрутизации. vless сюда входит:
@@ -1078,10 +1124,8 @@ static inline int out_engine_managed(const struct output *o) { return out_has_ca
  * Отсюда одна функция для решения и разные тексты в сообщениях. */
 static inline int out_self_natting(const struct output *o) { return out_has_cap(o, KC_SELF_NAT); }
 
-/* Подмену IPv4 на устройстве выхода ставит само ядро (compile/generate.c, build_nat4; решение
- * владельца 2026-10-12 — одна зона steer_zone без masq): у туннеля с устройством, который адреса
- * клиентов сам не завершает. Проверки фаервола (fwcheck, diag, status) свою таблицу не читают и
- * спрашивают это условие. */
+/* Устройству нужна подмена IPv4 от steer, если её не обеспечивает внешний firewall.
+ * Генератор проверяет действующие правила зоны отдельно для каждого семейства. */
 static inline int out_nat4_by_steer(const struct output *o) {
     /* lo — не туннель: подмена адреса на петле роняет локальные пакеты (EPERM у sendto), а выход на lo
      * бывает у стендов и у схем, где «туннель» — локальный прокси (стенд tests/dnsgroups.sh). */
@@ -1185,6 +1229,10 @@ int spec_line_is_addr(const char *s);
  * 4 в набор ipv4_addr, строки 6 — в парный набор ipv6_addr (docs/architecture.md, «4б»), а строку
  * с 0 в набор не кладёт вовсе: nft на одной негодной строке отверг бы весь набор правил. */
 int spec_line_family(const char *s);
+
+/* Одна физическая строка без крайних пробелов. 0 — конец файла (ошибка — ferror),
+ * 1 — строка целиком, -1 — не поместилась или содержит нулевой байт, пропущена. */
+int spec_text_line(FILE *in, char *line, size_t cap);
 /* MAC-адрес (шесть групп по 1-2 шестнадцатеричные цифры). В «кому» он отличается от адреса
  * IPv6 именно этим, а не двоеточием. */
 int spec_is_mac(const char *s);
@@ -1439,7 +1487,7 @@ void rule_add(unsigned mark, int table);
 /* Снять установленные соединения выхода: следующий их пакет пройдёт обычным путём и получит
  * решение о маршруте заново. Нужна потому, что при включённой выгрузке потоков пакеты
  * установленного соединения до нашей цепочки не доходят — подробности у определения. */
-void conntrack_evict(unsigned mark);
+void conntrack_evict(unsigned mark, unsigned mask);
 /* Снять записи conntrack, у которых (метка & mask) == val, — самим движком, через ctnetlink
  * (lib/ctnl.c). Сколько снято, или -1, если разговора с ядром не вышло (нет сокета
  * NETLINK_NETFILTER или подсистемы conntrack в нём) — тогда conntrack_evict пробует внешний

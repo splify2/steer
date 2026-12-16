@@ -160,6 +160,9 @@ int main(void) {
     fclose(f);
     static struct spec cfg2;
     check("спека без dns читается", 0, load_spec(sp, &cfg2, &e) < 0);
+    /* Предыдущая таблица разобрана резолвером и владеет строками путей.
+     * Построитель, напротив, считает строки заимствованными из spec. */
+    if (tabfmt_parse("0\n", 2) != 0) return 2;
     txt = NULL; m = open_memstream(&txt, &tn);
     tabfmt_build(&cfg2, m); fclose(m);
     check("таблица без dns: заголовок «1»", 0, strncmp(txt, "1\n", 2));
@@ -195,6 +198,22 @@ int main(void) {
     check("  сервер вне групп и назначений не используется", 0, spec_dns_up_used(&cfgg, 4));
     check("  член группы dns.other используется", 1, spec_dns_up_used(&cfgg, 3));
     cfgg.out[0].mark = 0x00100000;
+    check("resolve: dns.upstream включает только группу и её членов", 3, dup_cfg_select(&cfgg, cfgg.dns.general));
+    check("  всего три записи, с меткой выхода у b", 1, g_dup_cfg_n == 3 && g_dup_cfg[0].need_mark &&
+          g_dup_cfg[0].mark == (cfgg.out[0].mark | STEER_TUNNEL_BIT));
+    check("resolve: общий bootstrap наследуется от спеки", 1, dup_cfg_select(&cfg, cfg.dns.general) == 1 &&
+          g_dup_cfg_n == 1 && g_dup_cfg[0].u.boot_n == 2 && !strcmp(g_dup_cfg[0].u.boot[0], "1.1.1.1"));
+    {
+        uint8_t q[271];
+        char name[MAX_HOSTNAME];
+        uint16_t type;
+        size_t end, n = dns_build_query("Name.test.", DNS_TYPE_AAAA, q, sizeof(q));
+        check("resolve: запрос AAAA с RD и одним вопросом", 1, n > 12 && q[2] == 1 && q[5] == 1 &&
+              parse_query(q, n, name, sizeof(name), &type, &end) == 0 &&
+              !strcmp(name, "Name.test") && type == DNS_TYPE_AAAA && end == n);
+        check("resolve: пустая метка не кодируется", 0, (int)dns_build_query("bad..test", DNS_TYPE_A, q, sizeof(q)));
+    }
+    if (tabfmt_parse("0\n", 2) != 0) return 2;
     txt = NULL; m = open_memstream(&txt, &tn);
     tabfmt_build(&cfgg, m); fclose(m);
     check("таблица: седьмое число заголовка — dns.other", 1, !strncmp(txt, "2 6 0 10 3600 30 ", 17));
@@ -329,6 +348,33 @@ int main(void) {
     dcache_put(1, a, an, 4000);
     qn = mk_query(q, "z.TEST");
     check("имя без учёта регистра", 1, dcache_get(1, q, qn, out, sizeof(out), 4001) > 0);
+    q[3] = 0x10;
+    check("CD: без общего кэша", 0, dcache_get(1, q, qn, out, sizeof(out), 4001));
+    q[3] = 0;
+    q[2] = 0;
+    check("RD=0: без рекурсивного ответа из кэша", 0, dcache_get(1, q, qn, out, sizeof(out), 4001));
+    q[2] = 1;
+    q[11] = 1;
+    static const uint8_t opt[] = {0,0,41,4,208,0,0,128,0,0,0};
+    memcpy(q + qn, opt, sizeof(opt));
+    check("DO: обычный ответ из кэша не годится", 0,
+          dcache_get(1, q, qn + sizeof(opt), out, sizeof(out), 4001));
+    a[11] = 1;
+    memcpy(a + an, opt, sizeof(opt));
+    a[an + 5] = 1;
+    check("расширенный код ошибки EDNS не кэшируется", 0, dcache_put(1, a, an + sizeof(opt), 4001));
+    a[an + 5] = 0; a[an + 7] = 0; a[an + 10] = 4;
+    memcpy(a + an + 11, "\0\014\0\0", 4);
+    check("чужие опции EDNS в кэш не попадают", 0, dcache_put(1, a, an + 15, 4001));
+    struct dcache_cfg one = { 1, 0, 60, 30 };
+    dcache_config(&one);
+    an = mk_answer(a, "one.test", 60, 0, 1);
+    dcache_put(1, a, an, 4001);
+    an = mk_answer(a, "two.test", 60, 0, 1);
+    dcache_put(1, a, an, 4001);
+    qn = mk_query(q, "one.test");
+    check("cache: 1 — вторая запись вытесняет первую", 0, dcache_get(1, q, qn, out, sizeof(out), 4002));
+    dcache_config(&cc);
     for (int i = 0; i < 40; i++) {
         char nm[32]; snprintf(nm, sizeof(nm), "e%d.test", i);
         an = mk_answer(a, nm, 60, 0, 1);
@@ -438,6 +484,10 @@ int main(void) {
         /* «1=0» кодом Хаффмана: '1' 00001, '=' 100000, '0' 00000 — ровно 16 бит. Шестибитный код '='
          * (0x20) лежит выше цифр (0x19…0x1F) и прежде читался как «цифра 10»: 1·100 + 10·10 + 0 = 200. */
         static const uint8_t s1eq0[] = { 0x08, 0x82, 0x0c, 0x00 };
+        static const uint8_t s_alt[] = { 0x0d, 3, '2', '0', '0' };
+        static const uint8_t s_twice[] = { 0x88, 0x8d };
+        check("h2: имя :status по индексу 13", 200, h2d_status(s_alt, sizeof(s_alt)));
+        check("h2: два статуса в одном блоке", -1, h2d_status(s_twice, sizeof(s_twice)));
         check("h2: статус 200 (индекс 8)", 200, h2d_status(s200, sizeof(s200)));
         check("  404 (индекс 13)", 404, h2d_status(s404, sizeof(s404)));
         check("  500 (индекс 14)", 500, h2d_status(s500, sizeof(s500)));
@@ -514,6 +564,8 @@ int main(void) {
         static const uint8_t tnone[] = { 0, 0, 0xec };
         static const uint8_t tdyn[] = { 0, 0, 0x80 }, tpb[] = { 0, 0, 0x10 }, tric[] = { 1, 0, 0xd9 }, tcut[] = { 0, 0, 0x5f, 0x09, 3, '4' };
         static const uint8_t tjunk[] = { 0, 0, 0x5f, 0x09, 0x03, 'x', '0', '5' };
+        static const uint8_t t_twice[] = { 0, 0, 0xd9, 0xdb };
+        check("h3: два статуса в одном блоке", -1, h3d_status(t_twice, sizeof(t_twice)));
         check("h3: :status 200 по статической таблице (24..28)", 200, h3d_status(t200, sizeof(t200)));
         check("  404", 404, h3d_status(t404, sizeof(t404)));
         check("  103", 103, h3d_status(t103, sizeof(t103)));
@@ -575,6 +627,9 @@ int main(void) {
         check("  код 404", 404, st);
         static const uint8_t rdata[] = { 0x00, 0x01, 'x', 0x01, 0x03, 0x00, 0x00, 0xd9 };
         memcpy(w, rdata, sizeof(rdata));
+        uint8_t after[] = {1,3,0,0,0xd9, 1,2,0,0, 0,1,1};
+        check("h3: DATA после завершающих полей", -1,
+              h3d_response(after, sizeof(after), 1, &st, &bl, &why, &he));
         check("h3: DATA раньше HEADERS — нарушение", -1, h3d_response(w, sizeof(rdata), 1, &st, &bl, &why, &he));
         check("  код H3_FRAME_UNEXPECTED", H3D_E_FRAME_UNEXPECTED, (int)he);
         static const uint8_t rset[] = { 0x01, 0x03, 0x00, 0x00, 0xd9, 0x04, 0x00 };

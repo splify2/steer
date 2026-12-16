@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 
 #include "transport.h"
+#include "trxmux.h"
 #include "reality.h"
 #include "ech.h"
 
@@ -20,7 +21,7 @@
 int transport_can_halfclose(const struct transport *t) {
     if(t->enc)return 0;
     if(t->fr==&tr_grpc)return 1;
-    if(t->fr==&tr_xhttp)return t->xh.mode!=XH_PACKET_UP;
+    if(t->fr==&tr_xhttp || t->fr==&tr_xmux)return t->xh.req.mode!=XH_PACKET_UP;
     return t->fr==&tr_tcp && (t->link.plain || (!t->link.tls.v12 && t->link.tls.post.phase==TLS13_POST_PHASE));
 }
 int transport_shutdown_write(struct transport *t) {
@@ -29,7 +30,7 @@ int transport_shutdown_write(struct transport *t) {
     struct h2 *h=NULL;
     if(t->fr==&tr_grpc || t->fr==&tr_xhttp) {
         h=&t->h2;
-        if(t->fr==&tr_xhttp && t->xh.mode==XH_STREAM_UP){link=&t->xh.up.link;h=&t->xh.up.h2;}
+        if(t->fr==&tr_xhttp && t->xh.req.mode==XH_STREAM_UP){link=&t->xh.up.link;h=&t->xh.up.h2;}
         if(!(link->live & TR_LINK_WRITE_END)) {
             if(h2_end_stream(h))return -1;
             link->live|=TR_LINK_WRITE_END;t->link.live|=TR_LINK_WRITE_END;
@@ -51,6 +52,7 @@ int transport_shutdown_write(struct transport *t) {
 int transport_read_end(const struct transport *t,int result) {
     if(!result)return 0;
     if(t->enc)return 2;
+    if(t->fr==&tr_xmux) return result == TR_ECLOSED ? 1 : 2;
     if(t->fr==&tr_tcp) {
         if(t->link.plain || t->link.rx_direct)return result==TR_ECLOSED?1:2;
         return result==TLS13_ECLOSED && t->link.tls.post.phase==TLS13_POST_PHASE && t->link.tls.post.read_closed?1:2;
@@ -73,10 +75,7 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
         if (l->live) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
         size_t sent = 0;
         while (sent < n) {
-            /* send с MSG_NOSIGNAL, а не write: закрытый узлом сокет — отказ записи (EPIPE), а не
-             * SIGPIPE, даже у процесса, который его не выключал (проба узла, стенды). Поверх TLS
-             * ту же роль для tls13_write играет выключенный SIGPIPE модульных команд
-             * (cli/modcmd.c): tls13.c защищён от правок, и флага там не поставить. */
+            /* При обрыве возвращаем ошибку даже в процессе с обычной обработкой SIGPIPE. */
             ssize_t w = send(l->fd, d + sent, n - sent, MSG_NOSIGNAL);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
@@ -95,10 +94,12 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
  * теперь чтение само не ждёт, и спрашивать незачем: один вызов вместо двух на каждое чтение у узла. */
 int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
     *got = 0;
-    ssize_t r = recv(fd, d, cap, MSG_DONTWAIT);
+    /* С EPOLLET нового события после прерванного чтения может уже не быть. */
+    ssize_t r;
+    do r = recv(fd, d, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
     if (r > 0) { *got = (size_t)r; return 0; }
     if (r == 0) return TR_ECLOSED;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
     return TR_EIO;
 }
 
@@ -171,7 +172,7 @@ const struct transport_ops tr_tcp = {
  * доходят только эти пять; всё прочее — tcp, как было всегда. */
 static const struct transport_ops *transport_of(const char *type) {
     if (!strcmp(type, "grpc")) return &tr_grpc;
-    if (!strcmp(type, "xhttp")) return &tr_xhttp;
+    if (!strcmp(type, "xhttp")) return &tr_xmux;
     if (!strcmp(type, "ws")) return &tr_ws;
     if (!strcmp(type, "httpupgrade")) return &tr_httpupgrade;
     return &tr_tcp;
@@ -198,10 +199,27 @@ static int tr_venc_after(struct transport *t, const struct tr_node *n, int timeo
 /* ---- сборка ярусов -------------------------------------------------------------------- */
 
 int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    memset(t, 0, sizeof(*t));
     /* Транспорт определяется ЗДЕСЬ, один раз: дальше он читается и при открытии, и при каждой
      * отправке, и независимые разборы строки разошлись бы. */
-    t->fr = transport_of(n->type);
+    const struct transport_ops *fr = transport_of(n->type);
+    if (fr == &tr_xmux || (fr == &tr_tcp && !strcmp(n->security, "none") &&
+                           (!n->encryption || !n->encryption[0]))) {
+        /* У xmux здесь только локальная пара. Оба буфера TLS, как и у голого TCP,
+         * не нужны. plain нужен и на отказе открытия, чтобы close не трогал TLS. */
+        memset(&t->link, 0, offsetof(struct tr_link, tls));
+        t->link.plain = 1;
+        t->enc = NULL;
+    } else {
+        memset(t, 0, sizeof(*t));
+    }
+    t->fr = fr;
+    if (fr == &tr_xmux) {
+        t->link.fd = -1;
+        t->xh.mux = NULL;
+        t->h2.status = 0;
+        int rc = fr->open(t, n, timeout_s);
+        return rc ? rc : tr_venc_after(t, n, timeout_s);
+    }
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);
     if (rc) return rc;
     if (!t->fr->open) return tr_venc_after(t, n, timeout_s);
@@ -363,6 +381,7 @@ const char *transport_strerror(int rc) {
         case TR_EDNS: return "имя не разрешилось";
         case TR_ESOCK: return "нет сокета";
         case TR_ECONNECT: return "TCP не соединился";
+        case TR_EREFUSED: return "TCP: все адреса узла отклонили соединение";
         case TR_EIO: return "обрыв ввода-вывода";
         case TR_ECLOSED: return "сервер закрыл соединение";
         case TR_ENOH2: return "сервер не согласился на HTTP/2 (нужен для grpc и xhttp)";

@@ -101,21 +101,26 @@ PY
 cat > "$tmp/client.py" <<'PY'
 import socket, struct, sys
 port, n = int(sys.argv[1]), int(sys.argv[2])
-ok = bad_id = lost = bad_addr = 0
+ok = bad_id = lost = bad_addr = bad_source = 0
 for i in range(1, n + 1):
     tid = 0x1000 + i
     q = (struct.pack('>HHHHHH', tid, 0x0100, 1, 0, 0, 0)
          + b'\x07example\x03com\x00' + struct.pack('>HH', 1, 1))
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
-    s.sendto(q, ('127.0.0.1', port))
+    # Клиент всегда на .1, запросы попеременно на .1 и .2. Без PKTINFO
+    # wildcard-сокет отвечает с .1 и на запрос к .2.
+    s.bind(('127.0.0.1', 0))
+    dst = ('127.0.0.2' if i % 2 == 0 else '127.0.0.1', port)
+    s.sendto(q, dst)
     try:
-        d, _ = s.recvfrom(2048)
+        d, source = s.recvfrom(2048)
     except socket.timeout:
         lost += 1; continue
+    if source != dst: bad_source += 1
     if struct.unpack('>H', d[:2])[0] != tid: bad_id += 1
     elif d[-4:] != bytes([93, 184, 216, 34]): bad_addr += 1
     else: ok += 1
-print("%d %d %d %d" % (ok, bad_id, lost, bad_addr))
+print("%d %d %d %d %d" % (ok, bad_id, lost, bad_addr, bad_source))
 PY
 
 cat > "$tmp/tcpclient.py" <<'PY'
@@ -231,7 +236,7 @@ fi
 
 python3 "$tmp/tcpclient.py" "$LPORT" idle > "$tmp/idle.txt" 2>&1 & IDLE=$!
 set -- $(python3 "$tmp/client.py" "$LPORT" 20)
-ok=$1 bad_id=$2 lost=$3 bad_addr=$4
+ok=$1 bad_id=$2 lost=$3 bad_addr=$4 bad_source=$5
 tcp_pipe="$(python3 "$tmp/tcpclient.py" "$LPORT" pipeline 2>&1)"
 tcp_big="$(python3 "$tmp/tcpclient.py" "$LPORT" big 2>&1)"
 tcp_slow="$(python3 "$tmp/tcpclient.py" "$LPORT" slow 2>&1)"
@@ -265,6 +270,7 @@ check "все 20 запросов получили ответ" "20" "$ok"
 check "ни одного ответа с чужим номером транзакции" "0" "$bad_id"
 check "ни одного потерянного" "0" "$lost"
 check "адрес в ответе не искажён" "0" "$bad_addr"
+check "UDP IPv4: источник ответа совпал с адресом и портом назначения запроса" "0" "$bad_source"
 
 # Наверх по UDP ушло столько же запросов, сколько пришло снизу по UDP (20 и один из стенда
 # медленного клиента), и номера у них РАЗНЫЕ: слот

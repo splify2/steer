@@ -21,9 +21,11 @@
 #include "vldial.h"
 #include "vlcmd.h"
 #include "pool.h"
+#include "poolstart.h"
 #include "evline.h"
 #include "jsonw.h"
 #include "pktun.h"
+#include "device_name.h"
 
 /* Без слова tunnel: подъём выхода и разбор подписки — это ещё не туннель. */
 #define LOG_W2 "steer[warn]: "
@@ -57,6 +59,7 @@ static int load_nodes_file(const char *path, size_t *cnt, struct vless_sub_stats
 /* Выход — из {conf} (src/plugkit): ключи вида уже проверены схемой манифеста, сочетания — здесь же
  * (pk_tun_check), как у хука check. */
 static struct pk_tun g_t;
+static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stats *st) {
     char err[400];
@@ -73,7 +76,9 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct vless_sub_stat
     if (g_t.insecure)
         fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n",
                 o->tun.name);
-    return load_nodes_file(g_t.sub_file, cnt, st);
+    int rc = load_nodes_file(g_t.sub_file, cnt, st);
+    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return rc;
 }
 
 /* Метка сокетов к узлам — до первого соединения, то есть и до перебора узлов: проверка узла
@@ -207,9 +212,9 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
     /* `node` — прежнее поле: один выбранный номер либо -1. Выбор из нескольких узлов оно
      * выразить не может, поэтому при нём печатается -1, а сам выбор лежит в `chosen`. Старый
      * потребитель этого поля читает то же, что читал: «узел не назначен, ищем рабочий». */
-    size_t chosen_n = o ? o->nodes_n : 0;
-    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->nodes[0] : -1);
-    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->nodes[i]);
+    size_t chosen_n = o ? o->chosen_n : 0;
+    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->chosen[0] : -1);
+    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->chosen[i]);
     printf("],\"usable\":%zu,\"skipped\":%zu,\"foreign\":%zu,\"nodes\":[",
            cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) {
@@ -217,6 +222,7 @@ int cmd_vless_nodes(const struct pk_out *po, const char *out_name, int insecure)
         node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL);
     }
     printf("]");
+    pk_missing_names(o, stdout, 1);
     skipped_json(&st);
     printf("}\n");
     return 0;
@@ -251,6 +257,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
     if (!cnt) {
         printf("{\"ok\":false,\"error\":\"в подписке нет пригодных узлов\","
                "\"skipped\":%zu,\"foreign\":%zu", st.skipped, st.foreign);
+        pk_missing_names(o, stdout, 1);
         skipped_json(&st);
         printf("}\n");
         return 1;
@@ -273,19 +280,25 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
         sel_n = pk_node_list(o, cnt, sel, cnt + 1);
         if (!sel_n) {
             printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, "
-                   "пригодных всего %zu\"}\n", cnt);
+                   "пригодных всего %zu\"", cnt);
+            pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
         sel_n = transport_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
             printf("{\"ok\":false,\"error\":\"среди выбранных узлов нет узлов с транспортом "
-                   "из transport\"}\n");
+                   "из transport\"");
+            pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name или "
-                   "only\"}\n");
+            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или "
+                   "only_name\"");
+            pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
     }
@@ -312,6 +325,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
         if (pr == 0) { found = (int)i; if (node < 0) break; }
     }
     printf("],\"working\":%d}\n", found);
+    free(sel);
     return found >= 0 ? 0 : 1;
 }
 
@@ -350,19 +364,29 @@ static void vl_ready(void *arg, const char *dev) {
 }
 
 /* Узел глазами пула: проверка — та же vless_probe, что при подъёме и у `vless-probe`. */
+static unsigned vl_peer_port(const void *node) { return ((const struct vless_node *)node)->port; }
+
+static int vl_pool_health(const void *node, int timeout_s, char *why, size_t why_n,
+                          int (*cancel)(void *), void *arg) {
+    int rc = vless_probe_health(node, timeout_s, why, why_n, cancel, arg);
+    return rc == VLESS_PROBE_REFUSED ? POOL_HEALTH_REFUSED : rc;
+}
+
 static int vl_pool_probe(const void *node, int timeout_s, char *why, size_t why_n) {
-    return vless_probe(node, timeout_s, why, why_n);
+    return timeout_s == 1 ? vless_probe_recover(node, why, why_n) : vless_probe(node, timeout_s, why, why_n);
 }
 static const char *vl_pool_name(const void *node) {
     return ((const struct vless_node *)node)->name;
 }
 
 /* Проверка узла наперегонки (pool_race_first): имя выхода — для строки состояния, номер проверки — «k из n». */
-static const char *out_name_race;
+static struct pool_start_checks startup;
 static int vl_race_probe(void *arg, int id, char *why, size_t n) {
+    pool_start_check(&startup);
     return vless_probe(&((const struct vless_node *)arg)[id], 8, why, n);
 }
 static void vl_race_start(void *arg, int id, size_t k, size_t n) {
+    startup.phase = POOL_START_LAUNCH;
     (void)arg; (void)id;
     vl_probe_report("running", (int)k, (int)n);
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
@@ -384,6 +408,8 @@ static void vl_diag_insecure(const struct pk_out *po) {
 }
 
 int cmd_vless(const struct pk_out *po) {
+    if (device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     const char *out_name = po->tun.name;
     size_t cnt = 0;
@@ -394,6 +420,7 @@ int cmd_vless(const struct pk_out *po) {
     underlay_setup(po);
     vl_diag_insecure(po);
     struct vless_node *nodes = g_nodes;
+    pk_missing_names(o, stderr, 0);
     if (!cnt) {
         /* Приговор — не только в журнал. Диагностика без него говорила «устройства нет,
          * смотрите журнал движка», то есть отправляла человека искать то, что уже известно
@@ -431,17 +458,17 @@ int cmd_vless(const struct pk_out *po) {
          * на подписке из двадцати девяти живых узлов, где человек написал `node: 31`. Снято
          * с роутера; в запись теперь едет и номер, который он написал, и настоящее число
          * пригодных — по ним приговор читается без journal. */
-        vl_probe_report("no_such_node", o->nodes_n ? o->nodes[0] : -1, (int)cnt);
+        vl_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
         evline_emit("nonode",
-                     "node", EVLINE_INT, (long)(o->nodes_n ? o->nodes[0] : -1),
+                     "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                      "total", EVLINE_INT, (long)cnt, (const char *)NULL);
         fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — "
                         "проверьте nodes\n", cnt);
         return 1;
     }
-    if (sel_n < o->nodes_n)
+    if (sel_n < o->chosen_n)
         fprintf(stderr, LOG_W2 "узлов выбрано %zu, в подписке есть %zu — остальные номера "
-                        "вне подписки\n", o->nodes_n, sel_n);
+                        "вне подписки\n", o->chosen_n, sel_n);
     /* transport: — фильтр по транспорту узла. Не осталось никого — отказ со своей причиной, а
      * не перебор чего попало: человек написал `transport: ws`, и увести туннель на tcp-узел
      * значило бы молча сменить путь трафика (например, мимо CDN). */
@@ -462,9 +489,9 @@ int cmd_vless(const struct pk_out *po) {
     if (!sel_n) {
         vl_probe_report("all_excluded", 0, (int)before);
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
-        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude",
+        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name",
                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name или only — "
+        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — "
                         "проверьте исключение и подписку\n", before);
         return 1;
     }
@@ -493,7 +520,6 @@ int cmd_vless(const struct pk_out *po) {
         /* Кандидаты — наперегонки (pool_race_first, I-535): первый ответивший побеждает, а мёртвые первые
          * узлы не держат подъём по 8 с на каждый. Порядок предпочтения — порядок запуска. */
         char why[256];
-        out_name_race = out_name;
         struct pool_race pr = { .n = sel_n, .ids = sel, .probe = vl_race_probe, .arg = g_nodes,
                                 .on_start = vl_race_start, .on_fail = vl_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
@@ -501,9 +527,10 @@ int cmd_vless(const struct pk_out *po) {
     }
     if (chosen < 0) {
         vl_probe_report("failed", 0, (int)sel_n);
-        evline_emit("down", "why", EVLINE_STR, "ни один узел подписки не отвечает",
-                     (const char *)NULL);
-        fprintf(stderr, LOG_W2 "ни один узел подписки не отвечает\n");
+        char msg[POOL_START_REASON_CAP];
+        const char *reason = pool_start_down(&startup, sel_n, msg);
+        evline_emit("down", "why", EVLINE_STR, reason, (const char *)NULL);
+        fprintf(stderr, LOG_W2 "не удалось выбрать узел: %s\n", reason);
         return 1;
     }
     /* Узел выбран — устройство сейчас появится, и дальше о состоянии выхода говорит само
@@ -538,5 +565,9 @@ int cmd_vless(const struct pk_out *po) {
 
     /* Метка, таблица и порт слушателя — из {conf}: их назначило ядро по всей спеке. */
     pc.diag = g_diag;
-    return vless_tunnel_run(&po->tun, &pc, vl_ready, NULL);
+    const struct pool_watch_extensions watch = {
+        .size = sizeof(watch), .version = POOL_WATCH_EXT_VERSION, .health = vl_pool_health,
+        .peer_port = vl_peer_port, .peer_mark = pk_sock_mark(po), .watch_peer_path = !po->sock_mark_required,
+    };
+    return vless_tunnel_run(&po->tun, &pc, &watch, vl_ready, NULL);
 }

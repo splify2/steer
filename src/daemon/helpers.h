@@ -77,10 +77,12 @@ struct helper_state {
     struct helper_health health[HELPER_HEALTH_MAX];
     size_t health_n;
     /* Клиент туннеля по подписке: номера активных живых узлов пула через запятую (событие active,
-     * evline.h; src/tunnel/pool.c), «» — живых нет; active_known — событие было. Сбрасывается с
-     * новым процессом. */
+     * evline.h; src/tunnel/pool.c). active_known — список полный (в том числе пустой).
+     * Вместо него incomplete сообщает только положительное количество. Оба признака 0 — сведений
+     * нет (в том числе при запуске нового процесса). */
     char active[EVLINE_LINE_MAX]; /* событие не длиннее трубы, строка узлов — тем более */
     int active_known;
+    int active_incomplete_count;
 };
 
 struct helper {
@@ -126,9 +128,16 @@ struct helper {
     int gone;             /* выход убран из спеки: не перезапускать */
     int restart;          /* погашен ради новых параметров: поднять сразу, без паузы */
     int revive;           /* ...и не ради параметров, а по просьбе сторожа (supd_restart) */
+    /* This PID only: expiry of the optional HY2 reselect hint. 0 = absent;
+     * -1 = retired generation; never authorize its exit. */
+    int64_t reselect_until_ms;
+    int hy2_reselect;             /* следующему процессу нужна полная гонка, включая lazy */
 
     /* Демон: труба событий (конец чтения; -1 — нет) и недочитанная строка. */
+    char owner_run[80];
+    int xs_path_ready;            /* этот процесс объявил приём XSP1 */
     int evfd;
+    int ev_discard;              /* слишком длинная строка: пропускать до её LF */
     size_t evlen;
     char evbuf[EVLINE_LINE_MAX + 2];   /* строка события и \n: длиннее трубы не бывает */
     struct helper_state st;
@@ -160,11 +169,13 @@ int helper_write(FILE *w, const struct helper *h);
 int helper_read(FILE *r, struct helper *h);
 
 /* Сколько помощников нужно самое большее по спеке: выходы, службы плагинов и резолвер. */
+int helper_matches(const struct spec *sp, const struct output *o, const struct helper *h);
 size_t helpers_max(const struct spec *sp);
 
 /* Состав помощников по разобранной спеке — в порядке зависимостей via: цель раньше того, чей
  * туннель через неё идёт. Метки выходов с via (и модуль DPI) уже должны быть назначены реестром;
- * *need_marks (может быть NULL) — 1, если кому-то из помощников нужны метки. */
+ * *need_marks (может быть NULL) — 1, если кому-то из помощников нужны метки.
+ * При отказе копирования параметров освобождает собранные строки и возвращает SIZE_MAX. */
 size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *need_marks);
 
 /* Сверить набор с новым составом (SIGHUP у supervise, смена спеки у демона): ушедшим — SIGTERM
@@ -172,7 +183,8 @@ size_t helpers_plan(const struct spec *sp, struct helper *out, size_t max, int *
  * сразу, как выйдут. Упавшим, ждущим паузы, пауза сбрасывается. */
 void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn);
 
-/* Помощник pid вышел (status — как из waitpid). Возвращает его слот (NULL — не наш): pid снят,
+/* Помощник pid вышел (status — как из waitpid; -1 — потеря связи с забранным процессом).
+ * Возвращает его слот (NULL — не наш): pid снят,
  * назначен срок следующего запуска, в журнал сказано, почему. */
 struct helper *helpers_exited(struct helper_set *s, pid_t pid, int status);
 
@@ -222,6 +234,18 @@ int64_t helpers_now_ms(void);
 struct steerd;
 struct supd;
 
+#ifdef STEER_HY2_RESELECT_FIXTURE
+#include "loop.h"
+struct supd_hy2_fixture {
+    struct helper_set *set;
+    struct loop_timer *timer;
+    loop_timer_cb tick;
+    loop_fd_cb read_pipe;
+    loop_child_cb exited;
+};
+struct supd *supd_hy2_fixture_init(struct steerd *d, int seam, struct supd_hy2_fixture *f);
+#endif
+
 struct supd_conf {
     /* Включён ли движок (выключатель телефона). NULL — всегда. Выключен — помощников и резолвера
      * нет: состав считается пустым. */
@@ -270,6 +294,7 @@ int supd_dnsd_flush(void);
 
 /* Состояние помощника выхода out из памяти демона. NULL — демон не супервизор (--supervise нет)
  * или у выхода нет помощника. */
+const struct helper *supd_owner(const struct steerd *d,const char *id,const char *out);
 const struct helper_state *helper_state_of(const struct steerd *d, const char *out);
 /* Приговор члену группы от помощника группы (событие member, supd.c): 0 — мёртв, 1 — жив, -1 — не
  * сказано (или помощник с тех пор вышел). */

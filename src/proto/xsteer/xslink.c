@@ -39,7 +39,7 @@ static int pct_decode(const char *s, size_t n, int plus_space, char *out, size_t
         } else if (c == '+' && plus_space) {
             c = ' ';
         }
-        if (o + 1 >= outn) return -1;
+        if (!c || c == '\r' || c == '\n' || o + 1 >= outn) return -1;
         out[o++] = (char)c;
     }
     out[o] = '\0';
@@ -237,7 +237,7 @@ int xs_link_parse(const char *s, enum xs_role role, struct xs_conf *c, struct xs
         LFAIL("порт «%s» — нужно число от 1 до 65535", colon + 1);
 
     /* ---- параметры ---- */
-    char v_pk[128] = "", v_ip[64] = "", v_allowed[1024] = "", v_sni[256] = "";
+    char v_pk[128] = "", v_ip[64] = "", v_allowed[XS_ALLOWED_MAX * 20] = "", v_sni[256] = "";
     char v_mtu[32] = "", v_ka[32] = "", v_dns[512] = "";
     unsigned seen = 0;
     if (qs) {
@@ -257,7 +257,7 @@ int xs_link_parse(const char *s, enum xs_role role, struct xs_conf *c, struct xs
             snprintf(key, sizeof(key), "%.*s", (int)(eq - q), q);
             for (char *k = key; *k; k++) *k = (char)(*k >= 'A' && *k <= 'Z' ? *k + 32 : *k);
 
-            char val[1200];
+            char val[sizeof v_allowed];
             if (pct_decode(eq + 1, (size_t)(item_end - eq - 1), 1, val, sizeof(val)) != 0)
                 LFAIL("значение параметра %s: негодная процентная запись", key);
             /* Пробелы по краям значения — след копирования, а не смысл. */
@@ -333,7 +333,7 @@ int xs_link_parse(const char *s, enum xs_role role, struct xs_conf *c, struct xs
         char *pe2 = NULL;
         long plen = strtol(sl + 1, &pe2, 10);
         struct in_addr a;
-        if (!pe2 || *pe2 || plen < 0 || plen > 32 || ipv4_lit(ipbuf, &a) != 0)
+        if (pe2 == sl + 1 || *pe2 || plen < 0 || plen > 32 || ipv4_lit(ipbuf, &a) != 0)
             LFAIL("ip=«%s» — нужен адрес IPv4 с длиной префикса, например 10.77.0.2/24", v_ip);
         uint32_t host = ntohl(a.s_addr);
         uint32_t mask = plen == 0 ? 0 : 0xFFFFFFFFu << (32 - plen);
@@ -399,6 +399,10 @@ int xs_conf_load_any(const char *what, enum xs_role role, struct xs_conf *c,
             n += got;
         }
         if (n >= sizeof(buf)) LFAIL("со стандартного ввода пришло больше %d КиБ", XS_URI_MAX / 1024);
+        if (ferror(stdin) || memchr(buf, 0, n)) {
+            steer_wipe(buf, n);
+            LFAIL("ошибка чтения или нулевой байт на стандартном вводе");
+        }
         buf[n] = '\0';
         char *b = buf;
         while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
@@ -408,8 +412,12 @@ int xs_conf_load_any(const char *what, enum xs_role role, struct xs_conf *c,
             steer_wipe(buf, sizeof(buf));
             return rc;
         }
-        int rc = xs_conf_parse(buf, strlen(buf), role, c, sec, err, errn);
+        int rc = xs_conf_parse(buf, n, role, c, sec, err, errn);
         steer_wipe(buf, sizeof(buf));
+        if (!rc && xs_refresh_revoked(c)<0) {
+            xs_conf_wipe(sec);
+            LFAIL("не удалось прочесть RevokedFile или неверный список ключей");
+        }
         return rc;
     }
     if (xs_is_link(what)) {
@@ -442,6 +450,7 @@ static int pfx_str(uint32_t net, int plen, char *out, size_t outn) {
 int xs_link_render(const struct xs_conf *c, const struct xs_secrets *sec, const char *name,
                    char *out, size_t outn, char *err, size_t errn) {
     if (render_common(c, sec, err, errn) != 0) return -1;
+    if (c->trust.enabled) LFAIL("ссылка xs:// не переносит цепочку провайдера");
     const struct xs_peer *pe = &c->peer[0];
     char privu[XS_KEY_B64], pubu[XS_KEY_B64];
     key_encode_url(sec->priv, privu);
@@ -472,8 +481,10 @@ int xs_link_render(const struct xs_conf *c, const struct xs_secrets *sec, const 
     if (c->sni[0]) {
         if (q_esc(c->sni, esc, sizeof(esc)) != 0) LFAIL("SNI не влезает в ссылку");
         o += snprintf(out + o, outn - (size_t)o, "&sni=%s", esc);
+        if (o < 0 || (size_t)o >= outn) LFAIL("ссылка не влезает в буфер");
     }
     if (c->mtu) o += snprintf(out + o, outn - (size_t)o, "&mtu=%d", c->mtu);
+    if (o < 0 || (size_t)o >= outn) LFAIL("ссылка не влезает в буфер");
     if (pe->keepalive_set || pe->keepalive) o += snprintf(out + o, outn - (size_t)o, "&ka=%d",
                                                          pe->keepalive);
     if (o < 0 || (size_t)o >= outn) LFAIL("ссылка не влезает в буфер");
@@ -508,20 +519,77 @@ int xs_conf_render(const struct xs_conf *c, const struct xs_secrets *sec,
     pfx_str(c->addr, c->addr_plen, ip, sizeof(ip));
     int o = snprintf(out, outn, "[Interface]\nPrivateKey = %s\nAddress = %s\n", privb, ip);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+    if (c->trust.enabled) {
+        if (c->label[0]) {
+            o += snprintf(out+o,outn-(size_t)o,"# XToken %s\n",c->label);
+            if (o<0 || (size_t)o>=outn) LFAIL("не влезла метка");
+        }
+        if (c->nodes_n) {
+            if (c->nodes_n>sizeof(c->nodes) || outn-(size_t)o<13+4*((c->nodes_n+2)/3)) LFAIL("не влез список нод");
+            memcpy(out+o,"# XNodes64 ",11);
+            o+=11;
+            o+=(int)xs_b64_encode(out+o,c->nodes,c->nodes_n);
+            out[o++]='\n';
+        }
+        char key[XS_KEY_B64 + 1], hex[2 * sizeof(c->trust.chain) + 1];
+        xs_key_encode(c->trust.root, key);
+        if (*c->tls_name)
+            o += snprintf(out+o,outn-(size_t)o,"ProviderRoot = %s\nTLSName = %s\n%s%s%s",key,c->tls_name,
+                          *c->tls_ca ? "TLSCA = " : *c->tls_ca_file ? "TLSCAFile = " : "",
+                          *c->tls_ca ? c->tls_ca : c->tls_ca_file,
+                          *c->tls_ca || *c->tls_ca_file ? "\n" : "");
+        else
+            o += snprintf(out+o,outn-(size_t)o,"ProviderRoot = %s\nTLSMode = legacy\n",key);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез корень");
+        for (unsigned j=0;j<c->traffic_n;j++) {
+            const struct xs_traffic *v=c->traffic+j;
+            o+=snprintf(out+o,outn-(size_t)o,"TrafficClass = %s/%u/%s\n",
+                        v->protocol==6 ? "tcp" : "udp",v->port,v->kind==2 ? "bulk" : v->kind ? "xlossless" : "normal");
+            if (o<0 || (size_t)o>=outn) LFAIL("не влез TrafficClass");
+        }
+        if (*c->revoked_file) o += snprintf(out+o,outn-(size_t)o,"RevokedFile = %s\n",c->revoked_file);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез RevokedFile");
+        if (*c->transport) o += snprintf(out + o, outn - (size_t)o, "Transport = %s\n", c->transport);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез транспорт");
+        if (c->receive_kbps) o += snprintf(out + o, outn - (size_t)o, "ReceiveKbps = %u\n", c->receive_kbps);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез ReceiveKbps");
+        if (c->link_kbps) o += snprintf(out + o, outn - (size_t)o, "LinkKbps = %u\n", c->link_kbps);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез LinkKbps");
+        if (c->brutal_bps) o += snprintf(out + o, outn - (size_t)o, "BrutalBPS = %u\n", c->brutal_bps);
+        if (o < 0 || (size_t)o >= outn) LFAIL("не влез BrutalBPS");
+        if (c->trust.chain_n) {
+            for (size_t j = 0; j < c->trust.chain_n; j++)
+                snprintf(hex + 2*j, 3, "%02x", c->trust.chain[j]);
+            o += snprintf(out + o, outn - (size_t)o, "Certificate = %s\n", hex);
+            if (o < 0 || (size_t)o >= outn) LFAIL("не влез сертификат");
+        }
+        for (size_t j = 0; j < c->trust.revoked_n; j++) {
+            xs_key_encode(c->trust.revoked[j], key);
+            o += snprintf(out + o, outn - (size_t)o, "Revoked = %s\n", key);
+            if (o < 0 || (size_t)o >= outn) LFAIL("не влез отзыв");
+        }
+    }
     if (c->sni[0]) o += snprintf(out + o, outn - (size_t)o, "SNI = %s\n", c->sni);
+    if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (c->mtu)    o += snprintf(out + o, outn - (size_t)o, "MTU = %d\n", c->mtu);
-    for (int i = 0; i < c->dns_n; i++)
+    if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+    for (int i = 0; i < c->dns_n; i++) {
         o += snprintf(out + o, outn - (size_t)o, "%s%s%s", i ? ", " : "DNS = ", c->dns[i],
                       i + 1 == c->dns_n ? "\n" : "");
-    if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+        if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+    }
     o += snprintf(out + o, outn - (size_t)o, "\n[Peer]\nPublicKey = %s\nAllowedIPs = ", pubb);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     for (size_t i = 0; i < pe->allowed_n; i++) {
-        if (i) o += snprintf(out + o, outn - (size_t)o, ", ");
+        if (i) {
+            o += snprintf(out + o, outn - (size_t)o, ", ");
+            if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
+        }
         o += pfx_str(pe->allowed[i].net, pe->allowed[i].plen, out + o, outn - (size_t)o);
         if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     }
-    o += snprintf(out + o, outn - (size_t)o, "\nEndpoint = %s:%d\n",
+    if (*c->trust.expected) o += snprintf(out+o,outn-(size_t)o,"\nEndpoint = %s\n",c->trust.expected);
+    else o += snprintf(out + o, outn - (size_t)o, "\nEndpoint = %s:%d\n",
                   pe->endpoint, pe->endpoint_port);
     if (o < 0 || (size_t)o >= outn) LFAIL("конфигурация не влезает в буфер");
     if (pe->keepalive_set)

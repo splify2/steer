@@ -1,4 +1,4 @@
-/* Минимальный клиент HTTP/2: один запрос, один поток, тело в обе стороны.
+/* Клиент HTTP/2. У каждого запроса своё состояние потока.
  *
  * Зачем он здесь. Транспорты grpc и xhttp — это не «другой способ упаковать байты», а
  * HTTP/2: сервер ждёт преамбулу, кадры и управление потоком, и без них соединение просто
@@ -7,10 +7,9 @@
  *
  * Чего здесь сознательно НЕТ, и почему это можно:
  *
- *   - мультиплексирования. Поток всегда один, номер 1. Xray на каждое соединение VLESS
- *     открывает своё TCP+TLS, и мы делаем так же: мультиплексирование экономило бы
- *     рукопожатия, но потребовало бы планировщика окон между потоками — то есть кода,
- *     который на роутере с одним ядром отлаживать дороже, чем он стоит;
+ *   - распределения запросов по соединениям. Этим занимается trxmux.c,
+ *     он же передаёт сюда кадры по номерам потоков и ведёт общее окно.
+ *     Отдельные соединения gRPC и XHTTP по-прежнему читаются через h2_read;
  *   - динамической таблицы HPACK на приём. Ограниченный scanner проверяет :status и grpc-status,
  *     статические индексы и длины остальных литералов; известные имена/цифры допускают Huffman.
  *     (Go-сервер пишет так 502, 401, 301 — см. status_huff). Полный HPACK
@@ -207,6 +206,12 @@ uint32_t h2_oldest_open(const struct h2 *h) {
 
 #define H2_PACKET_HEADERS_MAX 9216
 
+static const char *header_value(const struct h2_header *fields, const char *name) {
+    for (const struct h2_header *f = fields; f && f->name; f++)
+        if (!strcmp(f->name, name)) return f->value;
+    return NULL;
+}
+
 /* HEADERS одного запроса. Псевдозаголовки обязаны идти первыми и в этом порядке.
  *
  * Вынесено из h2_start потому, что запросов на соединении стало больше одного: packet-up
@@ -228,32 +233,50 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
     hp_field(&hp, HP_AUTHORITY, authority);
     if (content_type) hp_field(&hp, HP_CONTENT_TYPE, content_type);
     if (browser) {
-        /* Порядок — как у Chrome: приметы клиента, потом кто он, потом чего хочет и откуда
-         * пришёл. Referer здесь же, среди прочих, а не отдельно: в нём едет набивка xhttp, и
-         * стоять он должен там, где браузер его и ставит. */
-        hp_new(&hp, "sec-ch-ua", UA_CH_CHROME);
-        hp_new(&hp, "sec-ch-ua-mobile", "?0");
-        hp_new(&hp, "sec-ch-ua-platform", "\"Windows\"");
-        hp_new(&hp, "dnt", "1");
-        hp_field(&hp, HP_USER_AGENT, UA_CHROME);
-        hp_field(&hp, HP_ACCEPT, "*/*");
-        hp_new(&hp, "sec-fetch-site", "same-origin");
-        hp_new(&hp, "sec-fetch-mode", "cors");
-        hp_new(&hp, "sec-fetch-dest", "empty");
+        /* TryDefaultHeadersWith(..., "fetch"). Если User-Agent задан
+         * буквально, Xray оставляет только заголовки из конфига и набивку. */
+        const char *ua = header_value(headers, "user-agent");
+        int chrome = !ua || !strcmp(ua, "chrome");
+        int edge = ua && !strcmp(ua, "edge");
+        int firefox = ua && !strcmp(ua, "firefox");
+        int safari = ua && !strcmp(ua, "safari");
+        int defaults = chrome || edge || firefox || safari;
+        if (chrome || edge) {
+            if (!header_value(headers, "sec-ch-ua")) hp_new(&hp, "sec-ch-ua", edge ? UA_CH_EDGE : UA_CH_CHROME);
+            if (!header_value(headers, "sec-ch-ua-mobile")) hp_new(&hp, "sec-ch-ua-mobile", "?0");
+            if (!header_value(headers, "sec-ch-ua-platform")) hp_new(&hp, "sec-ch-ua-platform", "\"Windows\"");
+        }
+        if (defaults && !safari && !header_value(headers, "dnt")) hp_new(&hp, "dnt", "1");
+        if (chrome) ua = UA_CHROME;
+        else if (edge) ua = UA_EDGE;
+        else if (firefox) ua = UA_FIREFOX;
+        else if (safari) ua = UA_SAFARI;
+        else if (!strcmp(ua, "curl")) ua = UA_CURL;
+        else if (!strcmp(ua, "golang")) ua = "Go-http-client/2.0";
+        hp_field(&hp, HP_USER_AGENT, ua);
+        if (defaults) {
+            if (!header_value(headers, "accept")) hp_field(&hp, HP_ACCEPT, "*/*");
+            if (!header_value(headers, "sec-fetch-site")) hp_new(&hp, "sec-fetch-site", "same-origin");
+            if (!header_value(headers, "sec-fetch-mode")) hp_new(&hp, "sec-fetch-mode", "cors");
+            if (!header_value(headers, "sec-fetch-dest")) hp_new(&hp, "sec-fetch-dest", "empty");
+        }
         if (referer) hp_field(&hp, HP_REFERER, referer);
-        hp_field(&hp, HP_ACCEPT_LANG, "en-US,en;q=0.9");
-        hp_new(&hp, "priority", "u=1, i");
-        hp_field(&hp, HP_CACHE_CTRL, "no-cache");
-        hp_new(&hp, "pragma", "no-cache");
+        if (defaults) {
+            if (!header_value(headers, "accept-language"))
+                hp_field(&hp, HP_ACCEPT_LANG, firefox ? "en-US,en;q=0.5" : "en-US,en;q=0.9");
+            if (!header_value(headers, "priority")) hp_new(&hp, "priority", firefox ? "u=4" : safari ? "u=3, i" : "u=1, i");
+            if (!header_value(headers, "cache-control")) hp_field(&hp, HP_CACHE_CTRL, "no-cache");
+            if (!header_value(headers, "pragma")) hp_new(&hp, "pragma", "no-cache");
+        }
     } else {
         if (referer) hp_field(&hp, HP_REFERER, referer);
         /* te: trailers — единственный заголовок из «запрещённых для HTTP/2», который
          * разрешён явно, и gRPC его требует. */
         hp_new(&hp, "te", "trailers");
-        hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
+        if (!headers) hp_field(&hp, HP_USER_AGENT, "grpc-go/1.60.0");
     }
     for (const struct h2_header *f = headers; f && f->name; f++)
-        hp_new(&hp, f->name, f->value);
+        if (!browser || strcmp(f->name, "user-agent")) hp_new(&hp, f->name, f->value);
     if (hp.n > hp.cap) return -1;
 
     /* END_STREAM по требованию вызывающего. У постоянного потока его нет: тело запроса —
@@ -269,6 +292,51 @@ static int put_headers(struct h2 *h, struct wbuf *b, const char *authority,
     wb(b, hdr, 9);
     wb(b, hb, hp.n);
     return 0;
+}
+
+static void h2_preface(struct wbuf *b, uint32_t stream_window) {
+    /* Преамбула. Байт в байт из RFC 7540 §3.5 — сервер сверяет её дословно. */
+    wb(b, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+
+    /* SETTINGS: запретить push (нам он не нужен и только усложнил бы разбор) и объявить
+     * своё окно потока. */
+    {
+        unsigned char s[18];
+        s[0] = 0; s[1] = 0x02; put32(s + 2, 0);              /* ENABLE_PUSH = 0 */
+        s[6] = 0; s[7] = 0x04; put32(s + 8, stream_window);     /* INITIAL_WINDOW_SIZE */
+        s[12] = 0; s[13] = 0x01; put32(s + 14, 0);         /* HEADER_TABLE_SIZE = 0 */
+        unsigned char hdr[9] = { 0, 0, 18, FR_SETTINGS, 0, 0, 0, 0, 0 };
+        wb(b, hdr, 9);
+        wb(b, s, sizeof(s));
+    }
+
+    /* Окно СОЕДИНЕНИЯ настройками не задаётся — только этим кадром. Без него сервер
+     * пришлёт 65535 байт и остановится, а выглядеть это будет как «скачивание зависает
+     * на 64 килобайтах». */
+    {
+        unsigned char wu[4];
+        put32(wu, OUR_WINDOW - 65535);
+        unsigned char hdr[9] = { 0, 0, 4, FR_WINDOW_UPDATE, 0, 0, 0, 0, 0 };
+        wb(b, hdr, 9);
+        wb(b, wu, 4);
+    }
+}
+
+/* Владелец нескольких запросов отправляет преамбулу только один раз.
+ * Окно отдельного потока ограничивает память медленного читателя. */
+int h2_mux_begin(struct h2 *h, const struct h2_io *io) {
+    unsigned char buf[64];
+    struct wbuf b = {buf, 0, sizeof buf};
+    h2_preface(&b, H2_MUX_WINDOW);
+    *h = (struct h2){.io = *io, .started = 1, .sid = UINT32_MAX,
+                     .send_win = 65535, .send_win_conn = 65535, .peer_init_win = 65535};
+    return b.n > b.cap ? H2_ETOOBIG : io->write(io->ctx, buf, b.n);
+}
+
+int h2_mux_control(struct h2 *h, unsigned type, uint32_t sid, uint32_t value) {
+    unsigned char body[8] = {0};
+    put32(body, value);
+    return frame_out(h, (unsigned char)type, 0, sid, body, type == FR_PING ? 8 : 4);
 }
 
 static int start_headers(struct h2 *h, const struct h2_io *io, const char *authority,
@@ -287,32 +355,7 @@ static int start_headers(struct h2 *h, const struct h2_io *io, const char *autho
     static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
     struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
 
-    /* Преамбула. Байт в байт из RFC 7540 §3.5 — сервер сверяет её дословно. */
-    wb(&b, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
-
-    /* SETTINGS: запретить push (нам он не нужен и только усложнил бы разбор) и объявить
-     * своё окно потока. */
-    {
-        unsigned char s[18];
-        s[0] = 0; s[1] = 0x02; put32(s + 2, 0);              /* ENABLE_PUSH = 0 */
-        s[6] = 0; s[7] = 0x04; put32(s + 8, OUR_WINDOW);     /* INITIAL_WINDOW_SIZE */
-        s[12] = 0; s[13] = 0x01; put32(s + 14, 0);         /* HEADER_TABLE_SIZE = 0 */
-        unsigned char hdr[9] = { 0, 0, 18, FR_SETTINGS, 0, 0, 0, 0, 0 };
-        wb(&b, hdr, 9);
-        wb(&b, s, sizeof(s));
-    }
-
-    /* Окно СОЕДИНЕНИЯ настройками не задаётся — только этим кадром. Без него сервер
-     * пришлёт 65535 байт и остановится, а выглядеть это будет как «скачивание зависает
-     * на 64 килобайтах». */
-    {
-        unsigned char wu[4];
-        put32(wu, OUR_WINDOW - 65535);
-        unsigned char hdr[9] = { 0, 0, 4, FR_WINDOW_UPDATE, 0, 0, 0, 0, 0 };
-        wb(&b, hdr, 9);
-        wb(&b, wu, 4);
-    }
-
+    h2_preface(&b, OUR_WINDOW);
     if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream, headers) != 0)
         return H2_ETOOBIG;
 
@@ -327,15 +370,16 @@ static int start_headers(struct h2 *h, const struct h2_io *io, const char *autho
     return h->io.write(h->io.ctx, buf, b.n);
 }
 
+int h2_grpc(struct h2 *h, const struct h2_io *io, const char *authority,
+            const char *path, const char *user_agent) {
+    const struct h2_header fields[] = {{"user-agent", user_agent}, {NULL, NULL}};
+    return start_headers(h, io, authority, path, "application/grpc", NULL, H2_POST, 0, 0, fields);
+}
+
 int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
                 const char *path, const char *content_type, const char *referer,
                 int method, int end_stream, int browser) {
     return start_headers(h, io, authority, path, content_type, referer, method, end_stream, browser, NULL);
-}
-
-int h2_start_header_only(struct h2 *h, const struct h2_io *io, const char *authority,
-                         const char *path, int method, const struct h2_header *headers) {
-    return start_headers(h, io, authority, path, NULL, NULL, method, 1, 1, headers);
 }
 
 int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
@@ -347,7 +391,7 @@ int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
 
 static int next_headers(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method,
-                        const struct h2_header *headers) {
+                        int end_stream, const struct h2_header *headers) {
     if (!h->started) return H2_EPROTO;
     /* После GOAWAY сервер новых потоков не принимает (RFC 9113 §6.8): запрос ушёл бы в пустоту, а
      * ответ на него никогда не пришёл. Отказ сейчас — это переподключение сразу, а не по таймауту. */
@@ -356,7 +400,7 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
         snprintf(g_reset_why, sizeof(g_reset_why), "%s", h->why);
         return H2_ERESET;
     }
-    h->pend_err = 0;                 /* конец прежнего куска к новому не переходит */
+    if (h->pend_err) return h->pend_err;
 
     /* Номер растёт на два: у клиента потоки нечётные (RFC 7540 §5.1.1), а переиспользовать
      * номер закрытого потока нельзя — сервер ответит на такое ошибкой соединения, а не
@@ -383,7 +427,7 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
      * первый с теми же заголовками уходил. */
     static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
     struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
-    if (put_headers(h, &b, authority, path, content_type, referer, method, headers != NULL, headers) != 0)
+    if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream, headers) != 0)
         return H2_ETOOBIG;
     if (b.n > b.cap) return H2_ETOOBIG;
     return h->io.write(h->io.ctx, buf, b.n);
@@ -391,12 +435,13 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
 
 int h2_next(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method) {
-    return next_headers(h, authority, path, content_type, referer, method, NULL);
+    return next_headers(h, authority, path, content_type, referer, method, 0, NULL);
 }
 
-int h2_next_header_only(struct h2 *h, const char *authority, const char *path,
-                        int method, const struct h2_header *headers) {
-    return next_headers(h, authority, path, NULL, NULL, method, headers);
+int h2_packet(struct h2 *h, const struct h2_io *io, const char *authority, const char *path,
+              const char *referer, int method, int end_stream, const struct h2_header *headers) {
+    if (io) return start_headers(h, io, authority, path, NULL, referer, method, end_stream, 1, headers);
+    return next_headers(h, authority, path, NULL, referer, method, end_stream, headers);
 }
 
 int h2_end_stream(struct h2 *h) {
@@ -478,6 +523,8 @@ static int ctl_handle(struct h2 *h) {
                     h->peer_init_win = (int32_t)v;
                 }
             }
+            h->ctl_n = 0;
+            if (h->frame_left) return 0;  /* ответ один на все части SETTINGS */
             return frame_out(h, FR_SETTINGS, FLAG_ACK, 0, NULL, 0);
 
         case FR_PING:
@@ -487,7 +534,6 @@ static int ctl_handle(struct h2 *h) {
             return frame_out(h, FR_PING, FLAG_ACK, 0, h->ctl, h->ctl_n);
 
         case FR_WINDOW_UPDATE: {
-            if (h->ctl_n < 4) return 0;
             int32_t inc = (int32_t)(get32(h->ctl) & 0x7FFFFFFF);
             /* Предел 2^31-1 обязателен (RFC 7540 §6.9.1), и это не педантизм: прибавление
              * без проверки — знаковое переполнение, то есть неопределённое поведение, а на
@@ -504,6 +550,7 @@ static int ctl_handle(struct h2 *h) {
              * FLOW_CONTROL_ERROR и рвал соединение целиком. Закрытому потоку окно уже не нужно
              * (RFC 9113 §6.9: кадр на закрытый поток игнорируется). */
             if (h->frame_sid != 0 && !h->frame_ours) return 0;
+            if (!inc) return H2_EPROTO;
             int64_t w = (int64_t)(h->frame_ours ? h->send_win : h->send_win_conn) + inc;
             if (w > 0x7FFFFFFF) return h2_reset(h, "окно за пределом,", 3);
             if (h->frame_ours) h->send_win = (int32_t)w;
@@ -511,13 +558,16 @@ static int ctl_handle(struct h2 *h) {
             return 0;
         }
 
-        case FR_RST_STREAM:
+        case FR_RST_STREAM: {
+            unsigned before = h->open_n;
             open_end(h, h->frame_sid);
             /* Сброс ЗАКРЫТОГО потока — не наш конец. Go-сервер шлёт RST_STREAM(NO_ERROR) на
              * поток, обработчик которого уже отработал, и у packet-up он приходит по прежнему
              * куску, когда открыт следующий. Раньше такой кадр рвал всё соединение. */
-            if (!h->frame_ours) return 0;
-            return h2_reset(h, "RST_STREAM", h->ctl_n >= 4 ? get32(h->ctl) : 0);
+            uint32_t code = get32(h->ctl);
+            if (!h->frame_ours && (!code || before == h->open_n)) return 0;
+            return h2_reset(h, "RST_STREAM", code);
+        }
 
         case FR_GOAWAY: {
             /* Номер потока у GOAWAY всегда нулевой: это конец СОЕДИНЕНИЯ, чужим он не бывает.
@@ -529,8 +579,8 @@ static int ctl_handle(struct h2 *h) {
              * бросить закачку, которую сервер собирался доотдать. Рвём, когда потоку конец
              * объявлен всерьёз: код не NO_ERROR (ENHANCE_YOUR_CALM, PROTOCOL_ERROR… — сервер
              * закроет соединение сразу) или наш номер больше last_stream_id (до него не дошли). */
-            uint32_t last = h->ctl_n >= 4 ? get32(h->ctl) & 0x7FFFFFFFu : 0;
-            uint32_t code = h->ctl_n >= 8 ? get32(h->ctl + 4) : 0;
+            uint32_t last = get32(h->ctl) & 0x7FFFFFFFu;
+            uint32_t code = get32(h->ctl + 4);
             h->goaway = 1;
             if (code != 0) return h2_reset(h, "GOAWAY", code);
             if (h->sid > last) {
@@ -570,7 +620,7 @@ static int digits_huff(const unsigned char *p, size_t n,int digits) {
         else {
             if (bits < 6) return -1;
             unsigned c6 = (acc >> (bits - 6)) & 0x3F;
-            if (c6 < 0x19) return -1;
+            if (c6 < 0x19 || c6 > 0x1f) return -1;
             v = v * 10 + (int)(c6 - 0x19 + 3);
             bits -= 6;
         }
@@ -598,7 +648,8 @@ static int header_finish(struct h2 *h) {
  * записью, потому что вызывающие смотрят на код раньше, чем на got. */
 #define H2_STOP(code) do { int e_ = (code); if (*got) { h->pend_err = e_; goto deliver; } return e_; } while (0)
 
-static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got) {
+static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got,
+                      const unsigned char *frame, size_t avail) {
     *got = 0;
     if (!h->started) return H2_EPROTO;
     if (h->pend_err) {
@@ -615,18 +666,19 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
 
     /* Общий буфер на всех: разбор идёт в один поток, и держать по 16 КБ на соединение
      * значило бы мегабайт там, где хватает одного буфера. */
-    static __thread unsigned char rec[TLS13_MAX_PLAIN + sizeof(h->pend)];
-    size_t avail = 0;
-    if (h->pend_n) {
-        memcpy(rec, h->pend, h->pend_n);
+    int rc;
+    const unsigned char *rec = frame;
+    if (!frame) {
+        static __thread unsigned char buf[TLS13_MAX_PLAIN + sizeof(h->pend)];
+        rec = buf;
         avail = h->pend_n;
+        if (avail) memcpy(buf, h->pend, avail);
         h->pend_n = 0;
+        size_t r = 0;
+        rc = h->io.read(h->io.ctx, buf + avail, sizeof buf - avail, &r);
+        if (rc) return rc;
+        avail += r;
     }
-
-    size_t r = 0;
-    int rc = h->io.read(h->io.ctx, rec + avail, sizeof(rec) - avail, &r);
-    if (rc) return rc;
-    avail += r;
 
     size_t p = 0;
     while (p < avail) {
@@ -680,6 +732,11 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
             } else {
                 /* Служебный кадр: собираем тело, пока влезает. Не влезло — значит это
                  * SETTINGS с десятком настроек, из которых нас интересуют первые. */
+                /* SETTINGS может быть длиннее ctl. Разбираем полными шестёрками. */
+                if (h->frame_type == FR_SETTINGS) {
+                    size_t batch = sizeof(h->ctl) / 6 * 6;
+                    if (take > batch - h->ctl_n) take = batch - h->ctl_n;
+                }
                 size_t room = sizeof(h->ctl) - h->ctl_n;
                 size_t cp = take < room ? take : room;
                 if (cp) memcpy(h->ctl + h->ctl_n, rec + p, cp);
@@ -687,6 +744,10 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
             }
             p += take;
             h->frame_left -= (uint32_t)take;
+            if (h->frame_left && h->frame_type == FR_SETTINGS && h->ctl_n == sizeof(h->ctl) / 6 * 6) {
+                rc = ctl_handle(h);
+                if (rc) H2_STOP(rc);
+            }
             if (h->frame_left == 0) {
                 if(h->frame_type==FR_HEADERS||h->frame_type==FR_CONTINUATION) {
                     rc=header_finish(h);if(rc)H2_STOP(rc);
@@ -720,7 +781,15 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
         if(!continuing && next_type==FR_CONTINUATION)H2_STOP(H2_EPROTO);
         h->frame_type = next_type;
         h->frame_flags = rec[p + 4];
-        uint32_t sid = get32(rec + p + 5) & 0x7FFFFFFF;
+        uint32_t sid = next_sid;
+        /* Проверяем заголовок до ожидания тела и изменения окон. */
+        if (len > DEFAULT_MAX_FRAME ||
+            (next_type == FR_DATA && !sid) ||
+            (next_type == FR_SETTINGS && (sid || len % 6 || ((h->frame_flags & FLAG_ACK) && len))) ||
+            (next_type == FR_WINDOW_UPDATE && len != 4) ||
+            (next_type == FR_RST_STREAM && (!sid || len != 4)) ||
+            (next_type == FR_PING && (sid || len != 8)) ||
+            (next_type == FR_GOAWAY && (sid || len < 8))) H2_STOP(H2_EPROTO);
         /* «Наш» — только ТЕКУЩИЙ поток. У packet-up позади остаются закрытые потоки
          * прежних кусков, и сервер вправе досылать по ним HEADERS и END_STREAM уже после
          * того, как мы открыли следующий. Такие кадры считаются в окно соединения (это
@@ -728,7 +797,12 @@ static int h2_read_in(struct h2 *h, unsigned char *out, size_t cap, size_t *got)
          * выгрузку, читать в нём нечего. */
         h->frame_ours = (sid == h->sid);
         if(h->frame_ours && h->done && (h->frame_type==FR_DATA || h->frame_type==FR_HEADERS))H2_STOP(H2_EPROTO);
-        if(h->frame_type==FR_DATA && h->frame_ours && h->status!=200)H2_STOP(H2_EPROTO);
+        if (h->frame_type == FR_DATA && h->frame_ours && h->status != 200) {
+            /* HEADERS и тело ошибки могут прийти в одной записи TLS.
+             * Сохраняем код ответа, как при раздельном чтении. */
+            if (h->status >= 200) goto deliver;
+            H2_STOP(H2_EPROTO);
+        }
         h->frame_sid = sid;
         if(!continuing) {
             h->frame_peeked &= H2_GRPC_STATUS_OK|H2_GRPC_STATUS_ERROR;h->ctl_n=0;
@@ -771,9 +845,13 @@ deliver:
     if (h->status >= 200 && h->status != 200) { g_last_status = h->status; return H2_ESTATUS; }
     if (h->old_status) { g_last_status = h->old_status; return H2_ESTATUS; }
     /* Поток закончен отказом, который ждёт следующего вызова: растить его окно незачем. */
-    if (h->pend_err) return 0;
+    /* При разделении потоков кредит возвращает владелец, когда потребитель
+     * забрал данные. Чужой поток не может распоряжаться общим окном. */
+    if (h->pend_err || frame) return 0;
     rc = window_refill(h);
-    if (rc) return rc;
+    /* Сокет мог закрыться сразу после ответа. Уже принятые DATA отдаём
+     * на тех же условиях, что и при RST_STREAM в конце записи. */
+    if (rc) H2_STOP(rc);
     /* Ноль байт — это законный результат: в записи мог приехать только PING или SETTINGS.
      * Возвращать при этом ошибку значило бы рвать рабочее соединение из-за служебного
      * кадра, а закрытие — потерять его. Вызывающий обязан отличать «нечего отдать» от
@@ -781,8 +859,18 @@ deliver:
     return 0;
 }
 
+int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
+                unsigned char *out, size_t *got) {
+    return h2_read_in(h, out, H2_MIN_READ_CAP, got, frame, len);
+}
+
+void h2_restore_error(int status, const char *why) {
+    g_last_status = status;
+    snprintf(g_reset_why, sizeof g_reset_why, "%s", why);
+}
+
 int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got) {
-    int rc = h2_read_in(h, out, cap, got);
+    int rc = h2_read_in(h, out, cap, got, NULL, 0);
     if (rc == H2_ERESET) snprintf(g_reset_why, sizeof(g_reset_why), "%s", h->why[0] ? h->why : "конец потока");
     return rc;
 }

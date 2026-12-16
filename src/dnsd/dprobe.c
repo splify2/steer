@@ -30,9 +30,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/epoll.h>
-#include <sys/random.h>
 
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dup.h"
 #include "err.h"
 #include "jsonw.h"
@@ -50,7 +50,7 @@ struct dp {
     int idx;                    /* номер апстрима в настройке; -1 — не спрашивается */
     int stage;                  /* 0 — ждём первый ответ, 1 — второй, 2 — готово */
     int ok;
-    long t0, t1;                /* отправка первого и второго вопроса */
+    int64_t t0, t1;                /* отправка первого и второго вопроса */
     long first_ms, ms;
     char err[200];
 };
@@ -60,38 +60,7 @@ static size_t g_dp_n, g_dp_left;
 static uint8_t g_q[300];
 static size_t g_qn;
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* Вопрос A name, RD, со случайным номером (номер у каждого вопроса свой — dup ставит свой поверх
- * при передаче, но годность ответа и разбор от него не зависят). */
-static size_t build_query(const char *name, uint8_t *q, size_t cap) {
-    uint16_t id;
-    if (getrandom(&id, sizeof id, GRND_NONBLOCK) != (ssize_t)sizeof id) id = (uint16_t)mono_ms();
-    size_t n = 0;
-    q[n++] = (uint8_t)(id >> 8); q[n++] = (uint8_t)id;
-    q[n++] = 0x01; q[n++] = 0x00;                       /* RD */
-    q[n++] = 0; q[n++] = 1;                             /* QDCOUNT 1 */
-    memset(q + n, 0, 6); n += 6;
-    const char *p = name;
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        size_t l = dot ? (size_t)(dot - p) : strlen(p);
-        if (l == 0 || l > 63 || n + l + 6 > cap) return 0;
-        q[n++] = (uint8_t)l;
-        memcpy(q + n, p, l);
-        n += l;
-        p += l;
-        if (*p == '.') p++;
-    }
-    q[n++] = 0;
-    q[n++] = 0; q[n++] = 1;                             /* A */
-    q[n++] = 0; q[n++] = 1;                             /* IN */
-    return n;
-}
+static int64_t mono_ms(void) { return steer_mono_ms(); }
 
 static void finish(struct dp *d, int ok, long ms) {
     if (d->stage == 2) return;
@@ -104,7 +73,7 @@ static void finish(struct dp *d, int ok, long ms) {
 static void on_answer(void *ctx, const uint8_t *ans, size_t n, const uint8_t *q, size_t qn) {
     (void)q; (void)qn;
     struct dp *d = ctx;
-    long now = mono_ms();
+    int64_t now = mono_ms();
     int good = ans && dup_ans_good(ans, n);
     if (d->stage == 0) {
         d->first_ms = now - d->t0;
@@ -238,7 +207,7 @@ int dns_probe_main(int argc, char **argv) {
         else g_dp[g_dp_n++].arg = a;
     }
     if (!g_dp_n) { usage(stderr); return 2; }
-    g_qn = build_query(name, g_q, sizeof g_q);
+    g_qn = dns_build_query(name, DNS_TYPE_A, g_q, sizeof g_q);
     if (!g_qn) { fprintf(stderr, "steer: --name «%s» — не имя\n", name); return 2; }
 
     /* Спека — ради bootstrap и меток выходов. Нет её — проверка всё равно идёт (напрямую). */
@@ -263,7 +232,7 @@ int dns_probe_main(int argc, char **argv) {
     g_dup_cfg = cfg;
     g_dup_cfg_n = g_dup_cfg_cap = cn;
     dup_apply(cfg, cn);
-    long start = mono_ms(), deadline = start + timeout;
+    int64_t start = mono_ms(), deadline = start + timeout;
     for (size_t i = 0; i < g_dp_n; i++) {
         struct dp *d = &g_dp[i];
         if (d->idx < 0) continue;
@@ -277,7 +246,7 @@ int dns_probe_main(int argc, char **argv) {
     }
     struct epoll_event ev[64];
     while (g_dp_left) {
-        long now = mono_ms();
+        int64_t now = mono_ms();
         if (now >= deadline) break;
         int wait = (int)(deadline - now);
         int dw = dup_wait_ms();
@@ -286,7 +255,7 @@ int dns_probe_main(int argc, char **argv) {
         for (int j = 0; j < k; j++) dup_event(ev[j].data.ptr, ev[j].events);
         dup_tick();
     }
-    long now = mono_ms();
+    int64_t now = mono_ms();
     for (size_t i = 0; i < g_dp_n; i++) {
         struct dp *d = &g_dp[i];
         if (d->stage == 1) finish(d, 1, d->first_ms);         /* второй не успел — первое время */

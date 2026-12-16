@@ -11,6 +11,7 @@
  * компоновщику. */
 
 #include <stdint.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include "spec.h"
 
@@ -40,6 +41,7 @@ struct route_facts {
     int rule;             /* правило `fwmark <метка> table <таблица>` в ядре есть */
     enum tbl_state table;
     char dev[32];          /* устройство из default, когда table == TBL_DEV */
+    char via[INET6_ADDRSTRLEN]; /* пусто — default dev без шлюза */
     int backstop;          /* запасной запрет (STEER_BACKSTOP_METRIC) на месте */
 };
 
@@ -114,8 +116,7 @@ extern int (*g_ip6_show)(int table, char *out, size_t n);
 int routing6_live_ok(const struct route_facts *f, const char *dev, int dev_v6);
 extern int (*g_icmp_probe)(const char *dev);
 extern int (*g_cmd_hook)(const char *const argv[]);
-/* Шов стенда для маршрутов таблицы выхода (route_put в failover.c): задан — маршрут не ставится
- * сообщением rtnetlink, а команда `ip route replace …` словами уходит сюда. */
+/* Шов стенда для правил меток и запретов: вместо rtnetlink команда уходит сюда словами. */
 extern int (*g_route_hook)(const char *const argv[]);
 extern long (*g_revive_step)(void);
 /* Сомнение прохода (failover.c, «СОМНЕНИЕ») — стенду: есть ли у роутера путь наружу (вместо

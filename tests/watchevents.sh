@@ -61,6 +61,8 @@ unshare -n sleep 600 & RPID=$!
 sleep 0.3
 R() { nsenter -t "$RPID" -n "$@"; }
 R ip link set lo up
+# Без proxy/weak-host ARP: сосед отвечает за шлюз на veth, но не за цели пробы на lo.
+R sysctl -qw net.ipv4.conf.all.arp_ignore=1
 R ip addr add 1.1.1.1/32 dev lo; R ip addr add 8.8.8.8/32 dev lo
 # pair N ИМЯ — пара veth к ответчику: ИМЯ у нас (10.9.N.1), ИМЯp у ответчика (10.9.N.2).
 pair() {
@@ -69,6 +71,7 @@ pair() {
     R ip link set "$2p" up; R ip addr add "10.9.$1.2/24" dev "$2p"
     ip link set "$2" addrgenmode none 2>/dev/null
     ip link set "$2" up; ip addr add "10.9.$1.1/24" dev "$2"
+    ip route add "192.0.2.$1/32" via "10.9.$1.2" dev "$2"
 }
 pair 1 va
 ip link add lanx type dummy; ip link set lanx up; ip addr add 192.168.7.1/24 dev lanx
@@ -115,7 +118,7 @@ unshare -m sh -c "mount -t sysfs sysfs /sys && exec \"$BIN\" daemon --watch --wa
     --apply --socket \"$tmp/steer.sock\" $S" >>"$tmp/d.out" 2>>"$tmp/d.err" &
 D=$!
 reg() { awk -v o="$1" '$1 == o { print $'"$2"' }' "$tmp/st/registry"; }
-tdev() { ip route show table "$(reg "$1" 3)" 2>/dev/null | awk '$1 == "default" && $2 == "dev" { print $3 }' | head -n 1; }
+tdev() { ip route show table "$(reg "$1" 3)" 2>/dev/null | awk '$1 == "default" { for (i=2; i<NF; i++) if ($i=="dev") print $(i+1) }' | head -n 1; }
 tbh() { ip route show table "$(reg "$1" 3)" 2>/dev/null | grep -c '^blackhole default *$'; }
 ifups() { grep -c "^ifup .*$1" "$tmp/if.log"; }
 
@@ -137,6 +140,22 @@ wait_for '[ "$(tdev b)" = vb ]' 45
 t1=$(date +%s)
 check "vb появилось во время прохода — b вернулся, не дожидаясь периода (120 с)" "vb" "$(tdev b)"
 check "  b вернулся быстрее 40 с после появления vb" "1" "$([ $((t1 - t0)) -lt 40 ] && echo 1 || echo 0)"
+
+# DHCP установил default с новым шлюзом: ни события линка/адреса на роутере,
+# ни смены устройства. Он предпочтительнее прежнего частного маршрута через .2.
+R ip addr add 10.9.2.3/24 dev vbp
+ip route replace default via 10.9.2.3 dev vb
+via_b() { ip -4 route show table "$(reg b 3)" | awk '$1 == "default" && $2 == "via" {print $3}'; }
+wait_for '[ "$(via_b)" = 10.9.2.3 ]' 35
+check "новый шлюз main попал в таблицу b до периода 120 с" 10.9.2.3 "$(via_b)"
+before=$(ifups vb)
+ip route replace default via 203.0.113.254 dev wan0
+ip route del 192.0.2.2/32
+wait_for '[ "$(tbh b)" = 1 ]' 35
+check "шлюз снят — сработал on_fail, а не default dev" 1 "$(tbh b)"
+check "diag отличает отсутствие шлюза от потери эха" 1 "$("$BIN" diag $S | grep -c 'у устройства vb нет шлюза IPv4')"
+check "status объясняет отказ b" 1 "$("$BIN" status $S | grep -c '"why":"у устройства нет шлюза IPv4 в main"')"
+check "без шлюза попыток перезапуска vb не прибавилось" "$before" "$(ifups vb)"
 
 kill "$D" 2>/dev/null; wait "$D" 2>/dev/null; D=""
 echo "watchevents: $pass passed, $fail failed"

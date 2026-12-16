@@ -243,15 +243,15 @@ done
 # заканчиваются кодом 2 и до журнала не доходят, о чём сказано в контракте §5. Больше ни в
 # одном файле голых быть не должно.
 #
-# srsread.c: десять строк, и все десять — отказы команды `srs-read`: набор не разобран (текст
+# srsread.c: девять строк — отказы команды `srs-read`: набор не разобран (текст
 # отказа — от читателя, src/model/srs.c), не выразим тремя файлами, сужение есть, а печатать
-# его некуда, файл вывода не создался или не записался до конца. Команда в этих случаях
-# заканчивается кодом 1 или 2, а напечатанный список объявлен негодным к применению (см. шапку
+# его некуда, файл не создался, не записался до конца или не удалось сохранить каталог.
+# Команда завершается с кодом 1 или 2, а список объявлен негодным к применению (см. шапку
 # srsread.h), то есть до журнала эти строки не доходят так же, как die(). Сам читатель
 # (src/model/srs.c, srsplan.c) в stderr не пишет вовсе — он возвращает отказ и текст снятого.
 # Две строки srsread.c печатаются при УДАВШЕМСЯ разборе — снятые правила и пропущенные подсети
 # IPv6, — и у них уровень есть; проверка ниже сторожит именно это различие.
-check "голых «steer: » ровно столько, сколько отказов вызывающему" "src/daemon/main.c:4 src/cli/modcmd.c:2 src/tools/srsread.c:8 " "$bare"
+check "голых «steer: » ровно столько, сколько отказов вызывающему" "src/daemon/main.c:4 src/cli/modcmd.c:2 src/tools/srsread.c:9 " "$bare"
 # Строки, которые печатаются при успехе, обязаны иметь уровень: разбор удался, значит это
 # журнал во время работы, а не отказ вызывающему.
 check "предупреждения srs-read при удавшемся разборе идут с уровнем" "2" \
@@ -765,6 +765,10 @@ if command -v python3 >/dev/null 2>&1; then
     for mf in plugins/*/plugin.json; do
         a="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])).get("arch"); print("all" if a == "all" else " ".join(sorted(a)) + " ")' "$mf")"
         [ "$a" = all ] && continue
+        if [ "$mf" = plugins/recheck/plugin.json ]; then
+            check "$mf: частный пакет для двух целевых sysroot" 'aarch64_cortex-a53 x86_64 ' "$a"
+            continue
+        fi
         check "$mf: arch — ровно архитектуры build/arches.sh" "$arch_want" "$a"
     done
 fi
@@ -778,7 +782,7 @@ if [ -x ./build/steer ] && [ -x ./build/pkhooks ]; then
     sh tests/plugroot.sh "$pr/plugins" build >/dev/null
     for c in apply status diag explain outputs needs-dnsd dnsd failover fit \
              vless-nodes vless-probe sub-fetch sub-quota hysteria2-nodes proxy-nodes warp-scan warp-reg obfs-server; do
-        cat README.md docs/guide.md | grep -q "\`$c" || continue
+        grep -q "\`$c" README.md docs/guide.md || continue
         STEER_PLUGINS_ROOT="$pr/plugins" ./build/steer help "$c" >/dev/null 2>&1 || bad_cmd="$bad_cmd$c "
     done
     rm -rf "$pr"
@@ -879,6 +883,25 @@ check "$W: отказ файла назван словом барьера рел
     "$([ "$(grep -c 'сборка файла \$f не удалась' "$W"; true)" -ge 1 ] && echo 1 || echo 0)"
 check "$W: провал любого файла роняет сборку" "1" \
     "$(grep -c 'сборка не удалась у файлов:\$failed" >&2; exit 1' "$W")"
+# У компилятора вывод -dM длиннее буфера канала. При унаследованном
+# игнорировании SIGPIPE ранний выход читателя даёт ошибку записи у printf.
+wd="$(mktemp -d)"
+mkdir -p "$wd/wolfssl/wolfcrypt"
+: > "$wd/wolfssl/wolfcrypt/settings.h"
+cat > "$wd/cc" <<'EOF'
+case " $* " in
+    *" -dM "*) cat >/dev/null
+        echo '#define __linux__ 1'
+        echo '#define HAVE_GMTIME_R'
+        echo '#define XGMTIME gmtime_r'
+        awk 'BEGIN { for (i=0;i<10000;i++) print "#define UNUSED_" i " 1" }' ;;
+esac
+EOF
+check "$W: длинный вывод препроцессора без ошибки записи" "" \
+    "$(trap '' PIPE; CC="sh $wd/cc" AR=true sh "$W" "$wd" "$wd/lib.a" 2>&1 || echo отказ)"
+check "$W: профиль с gmtime_r сохранился" 1 \
+    "$(grep -c 'STEER_WOLFSSL_POSIX_TIME_SAFE=1' "$wd/lib.a.cflags")"
+rm -rf "$wd"
 for f in build/build-ext.sh build/build-ext-sdk.sh build/bench.sh tests/ext-test.sh; do
     check "$f: wolfSSL собирает общим рецептом build/wolfssl/build.sh" "1" \
         "$([ "$(grep -v '^[[:space:]]*#' "$f" | grep -c 'build/wolfssl/build\.sh')" -ge 1 ] && echo 1 || echo 0)"
@@ -987,7 +1010,7 @@ check "раскладка 2.1 покрывает расширенный проф
 # Сверх статического профиля — точки входа программ (main_* плагинов, которых в нём нет, pkmain.c, мост),
 # обёртка QUIC (в статическом профиле её нет: потребителя нет, телефону — шаг 6), менеджер плагинов
 # (steerd), протоколы hysteria2, proxy и warpbox (только плагинами) и файлы net1.
-EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/modules/main_warpbox.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c src/proto/warp/wbconf.c src/proto/warp/wbexpand.c src/proto/warp/wbmain.c src/proto/warp/wbmq.c src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbreg.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c"
+EXTRA_21="src/modules/main_hysteria2.c src/modules/main_proxy.c src/modules/main_warpbox.c src/pluginmgr/pmindex.c src/pluginmgr/pminst.c src/pluginmgr/pmkind.c src/pluginmgr/pmmain.c src/pluginmgr/pmstate.c src/pluginmgr/pmutil.c src/pluginmgr/pmver.c src/plugkit/pkmain.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2main.c src/proto/hysteria2/hy2sub.c src/proto/hysteria2/hy2wire.c src/proto/proxy/pxdial.c src/proto/proxy/pxhttp.c src/proto/proxy/pxmain.c src/proto/proxy/pxsocks.c src/proto/proxy/pxss.c src/proto/proxy/pxsub.c src/proto/proxy/pxtrojan.c src/proto/proxy/pxvmess.c src/proto/proxy/pxwire.c src/proto/quic/qcdoq.c src/proto/quic/qcssl.c src/proto/quic/quic.c src/proto/warp/wbbudget.c src/proto/warp/wbcandidate.c src/proto/warp/wbclient.c src/proto/warp/wbcontrol.c src/proto/warp/wbfix.c src/proto/warp/wbipc.c src/proto/warp/wbregpolicy.c src/proto/warp/wbreport.c src/proto/warp/wbslot.c src/proto/warp/wbconf.c src/proto/warp/wbexpand.c src/proto/warp/wbmain.c src/proto/warp/wbmq.c src/proto/warp/wbns.c src/proto/warp/wbping.c src/proto/warp/wbreg.c src/proto/warp/wbregnet.c src/proto/warp/wbscan.c src/proto/warp/wbx509.c"
 check "  и добавляет только точки входа программ, обёртку QUIC, менеджер плагинов, протоколы-плагины и файлы net1" \
     "$(printf '%s\n' $EXTRA_21 $(profile_var NET1_CHECK_SRC) $(profile_var NET1_OWN_SRC) | LC_ALL=C sort | tr '\n' ' ')" \
     "$(comm -13 "$sd/extended" "$sd/all21" | LC_ALL=C sort | tr '\n' ' ')"
@@ -1011,7 +1034,6 @@ check "  родная s2p_net_abi экспортируется" "1" "$(grep -c '
 n1maj="$(sed -n 's/^#define S2P_NET_ABI_MAJOR \([0-9]*\)$/\1/p' src/net1/s2pnet.h)"
 n1min="$(sed -n 's/^#define S2P_NET_ABI_MINOR \([0-9]*\)$/\1/p' src/net1/s2pnet.h)"
 n1ver="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)"
-n1floor="$(sed -n 's/^#define S2P_NET_ABI_PACKAGE_FLOOR "\(.*\)"$/\1/p' src/net1/s2pnet.h)"
 jget() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$@" 2>/dev/null; }
 if command -v python3 >/dev/null 2>&1; then
     check "plugins/net1/plugin.json: версия = S2P_NET_VERSION, major версии = номер в id" "$n1ver net1" \
@@ -1026,8 +1048,6 @@ if command -v python3 >/dev/null 2>&1; then
     n1row="$(grep -v '^#' "$N1LST" | awk -v v="$n1ver" '$1 == v')"
     check "abi.lst: строка версии net1 $n1ver есть, одна, abi $n1maj.$n1min" "1 $n1maj.$n1min" \
         "$(printf '%s\n' "$n1row" | grep -c .) $(printf '%s' "$n1row" | awk '{print $2}')"
-    check "net1 dependency floor is the first PACKAGE release providing current ABI" "$n1floor" \
-        "$(grep -v '^#' "$N1LST" | awk -v abi="$n1maj.$n1min" '$2 == abi {print $1; exit}')"
     check "abi.lst: версии не повторяются и растут" "" \
         "$(grep -v '^#' "$N1LST" | awk 'NF { print $1 }' | python3 -c '
 import sys
@@ -1045,6 +1065,14 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
         "${CC:-cc}" -w $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/fp" "$n1fp/fp.c" 2>"$n1fp/log"
         check "abi.lst: отпечаток раскладки net1 на x86_64 = записанному для $n1ver (изменился — новая версия net1 и строка)" \
             "$(printf '%s' "$n1row" | awk '{print $3}')" "$("$n1fp/fp" 2>/dev/null || cat "$n1fp/log")"
+        # Те же размеры типов, меняется только порядок байт. Ни одна метка не должна совпадать с прежней.
+        n1old="$(awk '$1 == "1.9.10" {print $3}' "$N1LST")"
+        # shellcheck disable=SC2046
+        "${CC:-cc}" -U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ \
+            $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/be" "$n1fp/fp.c"
+        n1le="$("$n1fp/fp")"; n1be="$("$n1fp/be")"
+        check "net1: порядок байт, ABI 1.8, прежние QUIC и XHTTP различаются" "5" \
+            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" e4b4d7d54aab128e e4983fb090285882 | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
         rm -rf "$n1fp"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
@@ -1074,15 +1102,17 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
     done
     check "  build-libs.sh: SONAME библиотек ядра — по версии wolfSSL и серии ngtcp2" "1 1" \
         "$(grep -c 'soname,"libsteer-wolfssl.so.$WVER"' build/build-libs.sh) $(grep -c 'soname,"libsteer-ngtcp2.so.$NGTAG"' build/build-libs.sh)"
-    # Манифест протокола: requires.plugins.net1 по первой версии ПАКЕТА с этим ABI; подкоманды, помощник и хуки манифеста — ровно
+    # Манифест протокола: requires.plugins.net1 по ABI; подкоманды, помощник и хуки манифеста — ровно
     # команды программы плагина (таблица CMDS у PK_PROGRAM в src/modules/main_<id>.c), а не список ядра.
     for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS); do
         mf="plugins/$q/plugin.json"
         want="$(sed -n '/static const struct pk_cmd CMDS/,/^};/p' "src/modules/main_$q.c" | grep -oE '^ *\{ "[a-z0-9-]+"' | grep -oE '"[^"]+"' | tr -d '"' | sort | tr '\n' ' ')"
         have="$(jget "$mf" '" ".join(sorted({(c.get("argv") or [c["name"]])[0] for c in d["steer"].get("commands",[])} | {k["helper"].get("cmd", k["name"]) for k in d["steer"].get("kinds",[]) if k.get("helper")} | {k[h]["argv"][0] for k in d["steer"].get("kinds",[]) for h in ("check","expand") if k.get(h)}))') "
+        # Дочерняя программа диагностики warpbox вызывается самим помощником, не через ctl.
+        if [ "$q" = warpbox ]; then have="$(printf '%s\n' $have warp-diagnostic | sort | tr '\n' ' ')"; fi
         check "plugins/$q: подкоманды, помощник и хуки — команды программы плагина (PK_PROGRAM)" "$want" "$have"
         case " $(profile_var PLUGINS_NET1) " in
-            *" $q "*) check "plugins/$q: requires.plugins.net1 = ^$n1floor" "^$n1floor" "$(jget "$mf" 'd["requires"]["plugins"]["net1"]')" ;;
+            *" $q "*) check "plugins/$q: requires.plugins.net1 = ^$n1ver" "^$n1ver" "$(jget "$mf" 'd["requires"]["plugins"]["net1"]')" ;;
             *) check "plugins/$q: без net1 (стек ему не нужен)" "None" "$(jget "$mf" 'd.get("requires",{}).get("plugins",{}).get("net1")')" ;;
         esac
         check "plugins/$q: помощник запускается с --conf {conf}" "" \
@@ -1098,12 +1128,22 @@ fi
 # Экспорт libsteer — version-script (не «всё видимое»): список порождён из кода, сверяет его
 # build/libs-exports.sh check (в tests/libs-test.sh), а здесь сторожится форма и то, что сборка его
 # читает. То же для libsteer-wolfssl.
+# В статических стендах эти ссылки разрешаются без карты. С разделяемыми
+# библиотеками их требуют steerd и программы плагинов.
+check "libsteer: ожидание данных TLS в steerd" "1" \
+    "$(grep -c '^    tls13_read_ref;$' build/libsteer.map)"
+check "net1: общий признак нехватки памяти при разборе подписки" "1" \
+    "$(grep -c '^    s2p_SL_FULL;$' build/net1/libs2p-net.map)"
+check "libsteer: чтение строк списков в компиляторе steerd" "1" \
+    "$(grep -c '^    spec_text_line;$' build/libsteer.map)"
+check "net1: чтение строковых полей регистрации warpbox" "1" \
+    "$(grep -c '^    s2p_wb_json_string;$' "$N1MAP")"
+check "net1: список опубликованных имён совпадает с картой" "1" \
+    "$(sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | cmp -s - build/net1/exports.lst && echo 1)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/wolfssl/libsteer-wolfssl.map)"
-check "метод TLS-сервера есть только в карте серверного профиля" "0 1" \
-    "$(grep -c '^    wolfTLSv1_3_server_method;$' build/wolfssl/libsteer-wolfssl.map) $(grep -c '^    wolfTLSv1_3_server_method;$' build/wolfssl/libsteer-wolfssl-server.map)"
 check "build-libs.sh линкует libsteer с version-script и SONAME по версии движка" "1 1" \
     "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c 'LIB_MAP=build/libsteer.map ;;') \
 $(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c -- '-soname,"libsteer.so.$VERSION"')"
@@ -1243,7 +1283,7 @@ check "ngtcp2: образ сборщика берёт исходники чер�
     "$(grep -c 'COPY ngtcp2/patches' build/Dockerfile) $(grep -c 'ngtcp2/fetch.sh /opt/ngtcp2' build/Dockerfile)"
 check "ngtcp2: build-libs.sh и libs-exports.sh собирают её рецептом build/ngtcp2/build.sh" "2" \
     "$(grep -l 'build/ngtcp2/build.sh' build/build-libs.sh build/libs-exports.sh | wc -l | tr -d ' ')"
-check "ngtcp2: патчи (Brutal и смена перегрузки на ходу) — в build/ngtcp2/patches" "2" \
+check "ngtcp2: патчи (Brutal, смена перегрузки, version_information, исходы пакетов) — в build/ngtcp2/patches" "4" \
     "$(ls build/ngtcp2/patches/*.patch | wc -l | tr -d ' ')"
 
 # ---- слабые символы разбора спеки ------------------------------------------------------------------
@@ -1271,6 +1311,10 @@ check "build.sh кладёт usr/share/steer/steer-abi в steer-core" "1" \
 check "plugabi.h: охранный макрос не совпадает с kinds/plugin.h" "" \
     "$(grep -h '^#ifndef ' src/daemon/plugabi.h src/kinds/plugin.h 2>/dev/null | sort | uniq -d)"
 check "tests/abimatch.sh в списке make test" "1" "$(grep -c 'sh tests/abimatch.sh' Makefile)"
+# В обычном дереве pkhooks уже собран целью test. Проверяем план отдельного
+# прогона libs-test с нуля, иначе tgwsmatch и снимок генератора останутся без каталога плагинов.
+check "make libs-test собирает pkhooks до проверки библиотек" "1" \
+    "$(MAKEFLAGS= make -Bn libs-test | awk '/tests\/pkhooks\.c/ { built=1 } /sh tests\/libs-test\.sh/ {print built+0}')"
 
 # ---- список изменений выпуска ---------------------------------------------------------------
 # release.yml берёт текст «что нового» из раздела «## <VERSION>» файла CHANGELOG.md, и стабильный

@@ -4,7 +4,7 @@
  * ЗАЧЕМ ОТДЕЛЬНЫЙ ШАГ. Спеку читает десяток мест — status, diag, explain, сторож, супервизор, — и
  * fork/exec плагина в каждом из них был бы и медленным, и разным по времени. Поэтому load_spec хуков
  * не исполняет: их исполняет spec_prepare, а результат — ПОДГОТОВЛЕННАЯ СПЕКА, JSON той же формы v2 —
- * ложится в кэш рядом с ключом (sha256 байт спеки человека, версий и манифестов плагинов с хуками).
+ * ложится в кэш рядом с ключом (sha256 входов подготовки, см. prepare_key).
  * load_spec берёт её, если ключ совпал (spec_prepared_text, parse.c); не совпал — читает спеку
  * человека, а выходы видов с разворотом считает неготовыми («спека не подготовлена — нужен reload»).
  *
@@ -123,12 +123,19 @@ static int needs_prepare(void) {
     return 0;
 }
 
-/* Ключ подготовки: байты спеки человека, затем у каждого включённого плагина с хуками — id, версия,
+/* Ключ подготовки: текст и каталог спеки (от него зависят x-path), версия API и платформа
+ * из входа check и expand, затем у каждого включённого плагина с хуками — id, версия,
  * plugin.json, MANIFEST (если есть) и сборки библиотек, которые он требует (plugin_build_sig): переставленная
  * net1 той же версии — повод исполнить хуки заново. */
-static int prepare_key(const char *human, size_t hn, char key[65]) {
+static int prepare_key(const char *path, const char *human, size_t hn, char key[65]) {
+    char base[4096];
+    if (v2_base_dir(path && !strcmp(path, "-") ? "stdin" : path, base, sizeof(base))) return -1;
     struct sbuf b = { 0 };
     sb_put(&b, human, hn);
+    sb_put(&b, "\0" STEER_API_VERSION, sizeof(STEER_API_VERSION) + 1);
+    sb_put(&b, plat()->name, strlen(plat()->name) + 1);
+    sb_put(&b, plat()->etc_dir, strlen(plat()->etc_dir) + 1);
+    sb_str(&b, base);
     for (size_t i = 0; i < plugin_n(); i++) {
         const struct plugin *p = plugin_at(i);
         if (!p->enabled || !p->has_hooks) continue;
@@ -145,6 +152,7 @@ static int prepare_key(const char *human, size_t hn, char key[65]) {
         if (mt) { sb_put(&b, "\0", 1); sb_put(&b, mt, mn); free(mt); }
         unsigned long long bs = 0;
         plugin_build_sig(p, &bs);
+        plugin_settings_sig(p, &bs);
         sb_put(&b, (const char *)&bs, sizeof(bs));
     }
     int rc = b.oom || !b.p ? -1 : sha_hex(b.p, b.n, key);
@@ -160,10 +168,9 @@ static void prepared_path(char *buf, size_t n, const char *key, const char *ext)
 
 int spec_prepared_text(const char *path, const char *human, size_t human_n, char **text, size_t *n,
                        char key[65]) {
-    (void)path;
     cache_perms_fix();
     if (!needs_prepare()) return 0;
-    if (prepare_key(human, human_n, key) != 0) return 0;
+    if (prepare_key(path, human, human_n, key) != 0) return 0;
     char pp[PATH_MAX + 80];
     prepared_path(pp, sizeof(pp), key, ".json");
     char *t = slurp(pp, n);
@@ -179,7 +186,7 @@ int spec_prepare_report(const char *path, char **json) {
     size_t hn;
     if (spec_read_text(path, &human, &hn, &e) != 0) return -1;
     char key[65];
-    int rc = prepare_key(human, hn, key);
+    int rc = prepare_key(path, human, hn, key);
     free(human);
     if (rc != 0) return -1;
     char pp[PATH_MAX + 80];
@@ -294,6 +301,7 @@ int plugin_cmd_exec(const struct plugin_cmd *c, int argc, char **argv) {
     }
     av[k] = NULL;
     plugin_env_set(c->owner, &c->run);
+    if (confp[0]) setenv("STEER_COMMAND_SPEC", plat_spec_resolve(spec_path), 1);
     execv(c->run.prog, av);
     fprintf(stderr, "steer: не удалось запустить %s (плагин %s): %s\n", c->run.prog, c->owner->id,
             strerror(errno));
@@ -333,16 +341,19 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
         k++;
     }
     av[k] = NULL;
-    int pin[2], pout[2], perr[2];
-    if (pipe(pin) != 0 || pipe(pout) != 0 || pipe(perr) != 0) {
-        for (size_t j = 1; j < k; j++) free(av[j]);
-        free(av);
-        return err_setc(e, "plugprep.hook_pipe", "%s", "не создать трубы для хука");
-    }
-    pid_t pid = fork();
+    int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1};
+    int ready = pipe(pin) == 0 && pipe(pout) == 0 && pipe(perr) == 0 &&
+                fcntl(pin[1], F_SETFL, O_NONBLOCK) == 0;
+    pid_t pid = ready ? fork() : -1;
     if (pid < 0) {
+        for (int i = 0; i < 2; i++) {
+            if (pin[i] >= 0) close(pin[i]);
+            if (pout[i] >= 0) close(pout[i]);
+            if (perr[i] >= 0) close(perr[i]);
+        }
         for (size_t j = 1; j < k; j++) free(av[j]);
         free(av);
+        if (!ready) return err_setc(e, "plugprep.hook_pipe", "%s", "не создать трубы для хука");
         return err_setc(e, "plugprep.hook_fork", "%s", "не запустить хук: fork отказал");
     }
     if (pid == 0) {
@@ -369,7 +380,6 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     close(pin[0]); close(pout[1]); close(perr[1]);
     for (size_t j = 1; j < k; j++) free(av[j]);
     free(av);
-    fcntl(pin[1], F_SETFL, O_NONBLOCK);
     struct sigaction ign = { .sa_handler = SIG_IGN }, old;
     sigaction(SIGPIPE, &ign, &old);
     size_t inl = strlen(in), off = 0;
@@ -377,7 +387,19 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     if (!inl) { close(win); win = -1; }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    while (win >= 0 || rout >= 0 || rerr >= 0) {
+    int st = 0, failed = 0;
+    for (;;) {
+        /* Хук может закрыть все три трубы и продолжать работать. Срок
+         * действует до завершения процесса, в том числе после EOF. */
+        if (win < 0 && rout < 0 && rerr < 0) {
+            pid_t got = waitpid(pid, &st, WNOHANG);
+            if (got == pid) break;
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                break;
+            }
+        }
         struct pollfd pf[3];
         int np = 0, wi = -1, oi = -1, ei = -1;
         if (win >= 0) { wi = np; pf[np++] = (struct pollfd){ win, POLLOUT, 0 }; }
@@ -385,11 +407,13 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
         if (rerr >= 0) { ei = np; pf[np++] = (struct pollfd){ rerr, POLLIN, 0 }; }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        long left = (long)timeout_s * 1000 - ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        int64_t left = (int64_t)timeout_s * 1000 - ((int64_t)(t1.tv_sec - t0.tv_sec) * 1000 +
+                                                     (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if (!np && left > 10) left = 10;
         if (left <= 0) { r->timeout = 1; kill(pid, SIGKILL); break; }
         int pr = poll(pf, (nfds_t)np, (int)(left > 1000000 ? 1000000 : left));
         if (pr < 0 && errno == EINTR) continue;
-        if (pr < 0) break;
+        if (pr < 0) { failed = 1; kill(pid, SIGKILL); break; }
         if (wi >= 0 && (pf[wi].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t w = write(win, in + off, inl - off);
             if (w > 0) off += (size_t)w;
@@ -411,9 +435,9 @@ static int hook_exec(const struct plugin *pl, const struct plugin_prog *p, const
     if (rout >= 0) close(rout);
     if (rerr >= 0) close(rerr);
     sigaction(SIGPIPE, &old, NULL);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    r->code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
+    if (failed || r->timeout)
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    r->code = failed ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
     if (r->out.oom || r->err.oom) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
     return 0;
 }
@@ -435,6 +459,7 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     {
         unsigned long long bs = 0;
         plugin_build_sig(pl, &bs);
+        plugin_settings_sig(pl, &bs);
         sb_put(&kb, (const char *)&bs, sizeof(bs));
     }
     sb_put(&kb, "\0", 1);
@@ -447,14 +472,16 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     free(kb.p);
     char cdir[PATH_MAX], cfile[PATH_MAX + 120];
     cache_dir(cdir, sizeof(cdir));
-    snprintf(cfile, sizeof(cfile), "%s/%s/%s.json", cdir, pl->id, ck);
     if (have_key) {
+        snprintf(cfile, sizeof(cfile), "%s/%s/%s.json", cdir, pl->id, ck);
         char *hit = slurp(cfile, NULL);
         if (hit) { *stdout_txt = hit; return 0; }
     }
     struct hrun r;
-    if (hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e) != 0) return -1;
-    char m[600];
+    if (hook_exec(pl, p, out_name, in, p->timeout_s ? p->timeout_s : dflt_timeout, &r, e) != 0) {
+        hrun_free(&r);
+        return -1;
+    }
     if (r.timeout) {
         int tmo = p->timeout_s ? p->timeout_s : dflt_timeout;
         hrun_free(&r);
@@ -463,12 +490,13 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
     if (r.code == 0) {
         *stdout_txt = r.out.p ? r.out.p : strdup("");
         r.out.p = NULL;
+        hrun_free(&r);
+        if (!*stdout_txt) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
         if (have_key) {
             char sub[PATH_MAX + 16];
             snprintf(sub, sizeof(sub), "%s/%s", cdir, pl->id);
             if (cache_mkdir(sub) == 0) pu_write_atomic(cfile, *stdout_txt, strlen(*stdout_txt), 0600);
         }
-        hrun_free(&r);
         return 0;
     }
     if (r.code == 2) {
@@ -476,9 +504,9 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
         *why = l && *l ? l : strdup("отказ без причины");
         if (l && !*l) free(l);
         hrun_free(&r);
+        if (!*why) return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для ответа хука");
         return 2;
     }
-    (void)m;
     int rcode = r.code;
     if (rcode == 3) {
         hrun_free(&r);
@@ -497,7 +525,7 @@ static int hook_run(const struct plugin *pl, const struct plugin_prog *p, const 
 /* ---- подготовка ---------------------------------------------------------------------------- */
 
 static int is_common_key(const char *k) {
-    static const char *const C[] = { "kind", "protocol", "on_fail", "ipv6", "prefix", "over", "device", "owner", NULL };
+    static const char *const C[] = { "kind", "protocol", "on_fail", "ipv6", "prefix", "over", "device", "owner", "tags", NULL };
     for (size_t i = 0; C[i]; i++) if (!strcmp(C[i], k)) return 1;
     return 0;
 }
@@ -540,19 +568,24 @@ static void record_json(struct sbuf *b, const struct ynode *rec, const char *own
     sb_str(b, "}");
 }
 
-static char *owner_json_of(const char *plugin, const char *out) {
+static char *owner_json_of(const char *plugin, const char *out, long ttl) {
     struct sbuf b = { 0 };
     sb_str(&b, "{\"plugin\":");
     sb_json(&b, plugin);
+    if (ttl) sb_printf(&b, ",\"verdict_ttl\":%ld", ttl);
     if (out) { sb_str(&b, ",\"out\":"); sb_json(&b, out); }
     sb_str(&b, "}");
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Владелец развёрнутого выхода с помощником: {plugin, out, kind, keys}. */
-static char *owner_self_json(const char *plugin, const char *out, const char *kind, const char *keys_json) {
+static char *owner_self_json(const char *plugin, const char *out, const char *kind, const char *keys_json, int canonical, long ttl) {
     struct sbuf b = { 0 };
-    sb_str(&b, "{\"plugin\":");
+    sb_str(&b,"{");
+    if (canonical) sb_str(&b,"\"canonical_members\":true,");
+    if (ttl) sb_printf(&b,"\"verdict_ttl\":%ld,", ttl);
+    sb_str(&b, "\"plugin\":");
     sb_json(&b, plugin);
     sb_str(&b, ",\"out\":");
     sb_json(&b, out);
@@ -561,7 +594,8 @@ static char *owner_self_json(const char *plugin, const char *out, const char *ki
     sb_str(&b, ",\"keys\":");
     sb_str(&b, keys_json && *keys_json ? keys_json : "{}");
     sb_str(&b, "}");
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Имя выхода из фрагмента expand: [A-Za-z0-9_.-], не длиннее 31 знака (предел имени выхода в сокете,
@@ -608,11 +642,11 @@ static int prep_made(struct prep *p, const char *name, const char *plugin, const
     void *nm = realloc(p->made, (p->made_n + 1) * sizeof(*p->made));
     if (!nm) return -1;
     p->made = nm;
-    p->made[p->made_n].name = strdup(name);
-    p->made[p->made_n].plugin = strdup(plugin);
-    p->made[p->made_n].from = strdup(from);
-    p->made_n++;
-    return 0;
+    size_t i = p->made_n++;
+    p->made[i].name = strdup(name);
+    p->made[i].plugin = strdup(plugin);
+    p->made[i].from = strdup(from);
+    return p->made[i].name && p->made[i].plugin && p->made[i].from ? 0 : -1;
 }
 
 static void warn_collect(struct prep *p, const struct plugin *pl, const char *out_name, const char *stdout_txt) {
@@ -669,11 +703,14 @@ static char *hook_input(struct prep *p, const char *name, const char *kind, cons
 }
 
 static int member_put(struct prep *p, const char *name, const struct ynode *rec, const char *owner_json,
-                      const char *raw_json) {
+                      const struct ynode *tags) {
     if (p->out_put++) sb_str(&p->members, ",\n  ");
     json_member_key(&p->members, name);
-    if (raw_json) sb_str(&p->members, raw_json);
-    else record_json(&p->members, rec, owner_json);
+    record_json(&p->members, rec, owner_json);
+    if (tags && !ynode_get(rec,"tags") && !p->members.oom) {
+        p->members.n--; /* перед закрывающей скобкой self */
+        sb_str(&p->members, ",\"tags\":"); plugin_node_json(&p->members,tags); sb_str(&p->members,"}");
+    }
     return p->members.oom ? -1 : 0;
 }
 
@@ -733,6 +770,16 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
         free(out_txt);
         out_txt = NULL;
     }
+    if (pk->queue.original) {
+        uint32_t mask = pk->queue.probe | pk->queue.generated;
+        for (size_t i = 0; i < p->al.n; i++) {
+            const struct pal_ent *en = &p->al.e[i];
+            for (size_t j = 0; j < en->bn; j++) if (en->bits[j] < 32 && (mask & (1u << en->bits[j]))) {
+                free(kjson);
+                return err_setf(e, "spec.queue_mark_conflict", "outputs.%s: бит %u обработчика очередей уже выдан %s", name, en->bits[j], en->owner);
+            }
+        }
+    }
     if (pk->res_ports || pk->res_queues) {
         char owner[200];
         snprintf(owner, sizeof(owner), "%s/%s", pl->id, name);
@@ -786,26 +833,39 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
         const char *nn = ynode_key_at(outs, i)->str;
         char w2[300];
         if (!fragment_name_ok(nn, w2, sizeof(w2))) {
+            err_setf(e, "plugprep.expand_bad_name", "плагин %s: разворот %s — outputs.%s: %s", pl->id, name, nn, w2);
             ydoc_free(fd); free(kjson);
-            return err_setf(e, "plugprep.expand_bad_name", "плагин %s: разворот %s — outputs.%s: %s", pl->id, name, nn, w2);
+            return -1;
         }
         for (size_t k = 0; k < p->names_n; k++)
             if (!strcmp(p->names[k], nn)) {
+                err_setf(e, "plugprep.expand_name_taken", "плагин %s: разворот %s — outputs.%s: такой выход уже есть в спеке", pl->id, name, nn);
                 ydoc_free(fd); free(kjson);
-                return err_setf(e, "plugprep.expand_name_taken", "плагин %s: разворот %s — outputs.%s: такой выход уже есть в спеке", pl->id, name, nn);
+                return -1;
             }
         for (size_t k = 0; k < p->made_n; k++)
             if (!strcmp(p->made[k].name, nn)) {
+                err_setf(e, "plugprep.expand_name_made", "плагин %s: разворот %s — outputs.%s: уже заведён плагином %s", pl->id, name, nn, p->made[k].plugin);
                 ydoc_free(fd); free(kjson);
-                return err_setf(e, "plugprep.expand_name_made", "плагин %s: разворот %s — outputs.%s: уже заведён плагином %s", pl->id, name, nn, p->made[k].plugin);
+                return -1;
             }
     }
     /* self — выход под прежним именем; с помощником — помечен владельцем (помощник вида ведёт
      * членов, а ядру нужно знать, чей он). */
     /* Владелец self с помощником несёт и вид с ключами, как их получил разворот: {conf} помощника
      * развёрнутого выхода говорит ему вид плагина и его ключи (steer-api.md, 1.4), а не «group». */
-    char *oj_self = helper ? owner_self_json(pl->id, name, pk->name, kjson) : NULL;
-    if (member_put(p, name, self, oj_self, NULL) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
+    const struct ynode *hk = ynode_get(fr,"helper_keys"), *tn = ynode_get(fr,"verdict_ttl");
+    long ttl = 0;
+    if ((tn && (!helper || ynode_long(tn,&ttl) || ttl < 1 || ttl > 3600)) ||
+        (hk && (!helper || hk->kind != YN_MAP))) {
+        ydoc_free(fd); free(kjson); return err_set(e,"%s", "expand: неверные helper_keys/verdict_ttl");
+    }
+    if (hk) {
+        free(kjson); kjson = NULL;
+        if (plugin_keys_raw(hk,&kjson)) { ydoc_free(fd); return err_set(e,"%s", "нет памяти"); }
+    }
+    char *oj_self = helper ? owner_self_json(pl->id, name, pk->name, kjson, hk != NULL, ttl) : NULL;
+    if ((helper && !oj_self) || member_put(p, name, self, oj_self, ynode_get(rec,"tags")) != 0) { free(oj_self); ydoc_free(fd); free(kjson); return err_setc(e, "spec.no_memory", "%s", "недостаточно памяти"); }
     free(oj_self);
     if (p->rep_expand.n) sb_str(&p->rep_expand, ",");
     sb_printf(&p->rep_expand, "{\"id\":");
@@ -815,7 +875,7 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
     sb_str(&p->rep_expand, ",\"outputs\":[");
     for (size_t i = 0; outs && outs->kind == YN_MAP && i < ynode_len(outs); i++) {
         const char *nn = ynode_key_at(outs, i)->str;
-        char *oj = owner_json_of(pl->id, name);
+        char *oj = owner_json_of(pl->id, name, ttl);
         if (!oj || member_put(p, nn, ynode_val_at(outs, i), oj, NULL) != 0 || prep_made(p, nn, pl->id, name) != 0) {
             free(oj);
             ydoc_free(fd); free(kjson);
@@ -835,35 +895,31 @@ static int prep_output(struct prep *p, const struct ynode *kn, const struct ynod
 static char *node_text(const struct ynode *n) {
     struct sbuf b = { 0 };
     plugin_node_json(&b, n);
-    return b.oom ? NULL : b.p;
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
 }
 
 /* Порядок pre_apply: плагины с хуком, затем по id, но requires.plugins — раньше зависимого. */
 static size_t pre_order(const struct plugin **order, size_t max) {
     size_t n = 0, total = 0;
-    const struct plugin **all = calloc(plugin_n() ? plugin_n() : 1, sizeof(*all));
-    if (!all) return 0;
-    for (size_t i = 0; i < plugin_n(); i++)
-        if (plugin_at(i)->enabled && plugin_at(i)->pre_apply.prog) all[total++] = plugin_at(i);
-    char *used = calloc(total ? total : 1, 1);
-    if (!used) { free(all); return 0; }
-    while (n < total && n < max) {
-        size_t pick = total;
-        for (size_t i = 0; i < total && pick == total; i++) {
-            if (used[i]) continue;
+    /* Уже выбранные — в начале order. В хвосте сохраняем порядок реестра.
+     * Дополнительный массив не нужен: отказ его выделения пропускал все хуки. */
+    for (size_t i = 0; i < max; i++)
+        if (plugin_at(i)->enabled && plugin_at(i)->pre_apply.prog) order[total++] = plugin_at(i);
+    while (n < total) {
+        size_t pick = n;
+        for (; pick < total; pick++) {
             int ready = 1;
-            for (size_t r = 0; r < all[i]->requires_n; r++)
-                for (size_t j = 0; j < total; j++)
-                    if (!used[j] && j != i && !strcmp(all[j]->id, all[i]->requires[r])) ready = 0;
-            if (ready) pick = i;
+            for (size_t r = 0; r < order[pick]->requires_n; r++)
+                for (size_t j = n; j < total; j++)
+                    if (j != pick && !strcmp(order[j]->id, order[pick]->requires[r])) ready = 0;
+            if (ready) break;
         }
-        if (pick == total)                          /* круг зависимостей — по id */
-            for (size_t i = 0; i < total; i++) if (!used[i]) { pick = i; break; }
-        used[pick] = 1;
-        order[n++] = all[pick];
+        if (pick == total) pick = n;   /* круг зависимостей — по id */
+        const struct plugin *pl = order[pick];
+        memmove(order + n + 1, order + n, (pick - n) * sizeof(*order));
+        order[n++] = pl;
     }
-    free(used);
-    free(all);
     return n;
 }
 
@@ -872,12 +928,16 @@ static void list_add(struct sbuf *b, size_t *cnt, const char *s) {
     sb_json(b, s);
 }
 
+static int rule_text_cmp(const void *pa, const void *pb) {
+    return strcmp(*(char *const *)pa, *(char *const *)pb);
+}
+
 /* Новая спека после pre_apply (nw) против прежней (old) → текст JSON с owner на добавленном и отчёт
  * (added, changed). Выходы, правила, списки и клиенты, которых не было, получают owner = {плагин}. */
 static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, const char *plugin,
                             struct sbuf *added, size_t *na, struct sbuf *changed, size_t *nc) {
     struct sbuf b = { 0 };
-    char *oj = owner_json_of(plugin, NULL);
+    char *oj = owner_json_of(plugin, NULL, 0);
     if (!oj) return NULL;
     sb_str(&b, "{\n");
     for (size_t i = 0; i < ynode_len(nw); i++) {
@@ -902,12 +962,14 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
                     record_json(&b, rec, oj);
                 } else {
                     char *a = node_text(rec), *o = node_text(orec);
-                    if (a && o && strcmp(a, o) != 0) {
+                    if (!a || !o) b.oom = 1;
+                    else if (strcmp(a, o) != 0) {
                         /* что именно изменилось — по ключам записи */
                         for (size_t f = 0; rec->kind == YN_MAP && f < ynode_len(rec); f++) {
                             const char *fk = ynode_key_at(rec, f)->str;
                             char *fa = node_text(ynode_val_at(rec, f)), *fo = node_text(ynode_get(orec, fk) ? ynode_get(orec, fk) : rec);
-                            if (!ynode_get(orec, fk) || (fa && fo && strcmp(fa, fo) != 0)) {
+                            if (!fa || !fo) b.oom = 1;
+                            else if (!ynode_get(orec, fk) || strcmp(fa, fo) != 0) {
                                 char fp[300];
                                 snprintf(fp, sizeof(fp), "%s.%s", path, fk);
                                 list_add(changed, nc, fp);
@@ -926,6 +988,7 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
                     const struct ynode *oo = ynode_get(orec, "owner");
                     if (oo && !ynode_get(rec, "owner")) {
                         char *oy = node_text(oo);
+                        if (!oy) b.oom = 1;
                         record_json(&b, rec, oy);
                         free(oy);
                     } else record_json(&b, rec, NULL);
@@ -933,38 +996,46 @@ static char *spec_diff_mark(const struct ynode *nw, const struct ynode *old, con
             }
             sb_str(&b, "\n  }");
         } else if (!strcmp(k, "rules") && v->kind == YN_SEQ) {
+            /* До и после хука сравниваются полные записи, независимо от порядка.
+             * Сериализуем каждую ровно раз, одинаковые строки достаточно найти один раз. */
+            size_t count = ov && ov->kind == YN_SEQ && v->len ? ov->len : 0;
+            char **rules = count ? calloc(count, sizeof(*rules)) : NULL;
+            if (count && !rules) { b.oom = 1; break; }
+            for (size_t q = 0; q < count; q++) {
+                rules[q] = node_text(ynode_at(ov, q));
+                if (!rules[q]) { b.oom = 1; break; }
+            }
+            if (!b.oom && count > 1) qsort(rules, count, sizeof(*rules), rule_text_cmp);
             sb_str(&b, "[");
-            for (size_t j = 0; j < v->len; j++) {
+            for (size_t j = 0; !b.oom && j < v->len; j++) {
                 const struct ynode *rec = ynode_at(v, j);
                 char *a = node_text(rec);
-                int had = 0;
-                for (size_t q = 0; ov && ov->kind == YN_SEQ && q < ov->len && !had; q++) {
-                    char *o = node_text(ynode_at(ov, q));
-                    if (a && o && !strcmp(a, o)) had = 1;
-                    free(o);
-                }
-                free(a);
+                if (!a) { b.oom = 1; break; }
+                int had = count && bsearch(&a, rules, count, sizeof(*rules), rule_text_cmp);
                 if (j) sb_str(&b, ",");
                 sb_str(&b, "\n    ");
-                if (had) record_json(&b, rec, NULL);
+                if (had) sb_str(&b, a);
                 else {
                     char path[64];
                     snprintf(path, sizeof(path), "rules[%zu]", j);
                     list_add(added, na, path);
                     record_json(&b, rec, oj);
                 }
+                free(a);
             }
+            vec_free(rules, count);
             sb_str(&b, "\n  ]");
         } else {
             char *a = node_text(v), *o = ov ? node_text(ov) : NULL;
-            if (!ov || (a && o && strcmp(a, o) != 0)) list_add(changed, nc, k);
+            if (!a || (ov && !o)) b.oom = 1;
+            else if (!ov || strcmp(a, o) != 0) list_add(changed, nc, k);
             if (a) sb_str(&b, a);
             free(a); free(o);
         }
     }
     sb_str(&b, "\n}\n");
     free(oj);
-    if (b.oom) { free(b.p); return NULL; }
+    if (b.oom || added->oom || changed->oom) { free(b.p); return NULL; }
     return b.p;
 }
 
@@ -1032,7 +1103,7 @@ static int spec_prepare_inner(const char *path, struct err *e) {
     size_t hn = 0;
     if (spec_read_text(path, &human, &hn, e) != 0) return -1;
     char key[65];
-    if (prepare_key(human, hn, key) != 0) { free(human); return 0; }
+    if (prepare_key(path, human, hn, key) != 0) { free(human); return 0; }
     char pp[PATH_MAX + 80];
     prepared_path(pp, sizeof(pp), key, ".json");
     if (access(pp, F_OK) == 0) { free(human); return 0; }       /* уже подготовлена */
@@ -1095,7 +1166,7 @@ static int spec_prepare_inner(const char *path, struct err *e) {
             }
         }
     }
-    if (pal_load(&p.al) != 0) { err_setc(e, "spec.no_memory", "%s", "недостаточно памяти для подготовки"); goto done; }
+    if (pal_load(&p.al) != 0) { err_set(e, "%s", "не прочитать выдачу ресурсов (alloc.json)"); goto done; }
     for (size_t i = 0; i < plugin_n(); i++) {
         const struct plugin *pl = plugin_at(i);
         if (pl->enabled && (pl->res_ports || pl->res_queues || pl->res_marks) &&
@@ -1174,15 +1245,16 @@ static int spec_prepare_inner(const char *path, struct err *e) {
         char cdir[PATH_MAX], pdir[PATH_MAX + 16];
         cache_dir(cdir, sizeof(cdir));
         snprintf(pdir, sizeof(pdir), "%s/prepared", cdir);
+        /* Разбор подготовленной спеки берёт номера из alloc.json. Публикуем
+         * кэш лишь после записи выдачи: иначе повторная попытка пропустит её. */
+        if (p.al_changed && pal_save(&p.al) != 0) {
+            err_set(e, "%s", "не записать выдачу ресурсов (alloc.json)");
+            goto done;
+        }
         if (cache_mkdir(pdir) != 0 || pu_write_atomic(pp, text, strlen(text), 0600) != 0) {
             err_setf(e, "plugprep.write_failed", "не записать подготовленную спеку в %s: %s", pdir, strerror(errno));
             goto done;
         }
-        /* Выдача ресурсов — на диск ДО пробной загрузки: подготовленную спеку читает разбор ядра, и порты и
-         * очереди выхода вида плагина он берёт из alloc.json (plugin_alloc_lookup). Сохранённая после, она
-         * не находилась при первой подготовке — «ресурсы выхода не выданы — нужен reload», и reload падал
-         * тем же. Номера выданы насовсем (steer-api.md, 6), так что отказ пробы их не отнимает. */
-        if (p.al_changed) { pal_save(&p.al); p.al_changed = 0; }
         struct spec *trial = calloc(1, sizeof(*trial));
         struct err te;
         memset(&te, 0, sizeof(te));
@@ -1205,7 +1277,6 @@ static int spec_prepare_inner(const char *path, struct err *e) {
         if (!rep.oom && rep.p) pu_write_atomic(rp, rep.p, rep.n, 0600);
         free(rep.p);
         prune_old(pdir, key);
-        if (p.al_changed) pal_save(&p.al);
     }
     rc = 0;
 done:

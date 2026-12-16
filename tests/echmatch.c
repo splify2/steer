@@ -137,6 +137,12 @@ int main(void) {
     size_t hn = 0, on = 0;
     static struct ech_state es;
     check("Hello собран сборщиком", reality_build_hello(&rcfg, &rst, hello, sizeof hello, &hn) == 0);
+    const uint8_t *sni;
+    size_t sni_n;
+    if (!find_ext(hello + 9, hn - 9, 0, &sni, &sni_n) || sni_n < 5) return 2;
+    hello[sni - hello + 4]++;
+    check("неполное имя во внутреннем Hello", ech_wrap(&c, hello, hn, outer, sizeof outer, &on, &es) == ECH_EPARSE);
+    hello[sni - hello + 4]--;
     check("ech_wrap: внешний Hello собран", ech_wrap(&c, hello, hn, outer, sizeof outer, &on, &es) == 0);
     check("  запись TLS: длина заголовка сходится", on > 5 && (size_t)(outer[3] << 8 | outer[4]) + 5 == on);
     check("  настоящего имени во внешнем Hello нет", memmem(outer, on, "secret.example", 14) == NULL);

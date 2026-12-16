@@ -13,6 +13,7 @@
 #define HY2E_DENIED  (-3)       /* сервер отказал в этом потоке (адрес недоступен для него) */
 #define HY2E_NOUDP   (-4)       /* сервер не принимает UDP */
 #define HY2E_BUSY    (-5)       /* нет свободных потоков или слотов */
+#define HY2E_NETWORK (-7)       /* этот транспорт выключен в подписке */
 #define HY2E_SYS     (-6)       /* память, соединения нет вовсе */
 
 struct hq;                      /* соединение рабочего потока (hy2conn.c) */
@@ -29,11 +30,15 @@ struct hy2_flow {
     struct hq *q;
     uint8_t state;              /* FL_* (hy2conn.c) */
     uint8_t udp;
+    uint8_t fast_open;          /* готовность уже передана стеку до ответа узла */
     uint8_t opening;            /* открытие не закончено: считается в hq.nopen и ждёт срока */
     uint8_t rx_fin;             /* сервер закончил передачу: после очереди — конец потока */
     uint8_t tx_fin_requested;   /* no further application bytes accepted */
     uint8_t tx_fin_queued;      /* FIN and bytes now owned by QUIC until ACK/close */
+    uint8_t tx_payload;         /* application data, not the HY2 request, used this half */
+    uint8_t tx_fin_wait;        /* empty FIN refused; wait for authoritative terminal flags */
     uint8_t sclosed;            /* поток QUIC закрыт целиком: ему не слать и не сбрасывать */
+    uint8_t tx_stopped;         /* peer stopped an idle send half after a complete response */
     uint8_t gone;               /* соединение QUIC кончилось: связь оборвана, потока больше нет */
     uint8_t aborted;            /* конец — обрыв, а не закрытие (клиенту RST, а не FIN) */
     uint8_t act;                /* в списке «отправка идёт» (hq.act): ждёт подтверждений узла */
@@ -64,11 +69,11 @@ struct hy2_flow {
 
 /* Метка сокета к узлу: до hy2c_init. mark == 0 — без метки. */
 void hy2c_set_mark(uint32_t mark, int required);
-/* Срок простоя QUIC — ключ `silence` выхода, секунды; 0 — прежний (30 с). До hy2c_init. */
+/* Срок простоя QUIC — ключ `silence` выхода, секунды; 0 — из узла, -1 — 30 с. До hy2c_init. */
 void hy2c_set_idle(int silence_s);
 
 /* Запомнить узел (указатель живёт до конца процесса) и разрешить его адрес. Само соединение с узлом
- * поднимает каждый рабочий поток стека, когда встаёт (hy2c_loop_start), и держит, с потоками и без. 0 или -1. */
+ * поднимает каждый рабочий при старте (hy2c_loop_start), с lazy — по первому потоку. 0 или -1. */
 int hy2c_init(const struct hy2_node *node);
 /* Обновить адрес узла-имени, если разрешённый устарел. Зовёт поток состояния модуля: getaddrinfo блокирует, а
  * в цикле рабочего блокировать нечем. Адрес-литерал не трогает. */
@@ -101,7 +106,7 @@ const char *hy2c_strerror(int rc);
 struct hy2c_status {
     int up;                     /* QUIC поднят и авторизован */
     int udp_ok;                 /* сервер принимает UDP */
-    int brutal;                 /* работает Brutal (иначе BBR) */
+    int brutal;                 /* работает Brutal (иначе BBR или Reno) */
     uint64_t brutal_bps;
     uint32_t hs_ms;             /* рукопожатие + авторизация последнего подъёма, мс */
     uint64_t rtt_us;
@@ -118,6 +123,10 @@ int hy2c_alive(void);
 /* Разовая проверка узла: рукопожатие QUIC и авторизация, без потоков. 0 — узел принял; иначе
  * причина в why (для журнала и статуса). *hs_ms — сколько ушло на рукопожатие и авторизацию. */
 int hy2_probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_n, int *hs_ms);
+/* Только первый приговор сторожа: авторизованный рабочий этого же узла
+ * может заменить ещё не завершившуюся пробу. Не измеряет время handshake. */
+int hy2_probe_watch(const struct hy2_node *n, int timeout_s, char *why, size_t why_n,
+                    int initial, int (*cancel)(void));
 
 /* Сообщение слежке за узлом об исходе открытия потока (hy2main.c). */
 void hy2_watch_seen(int rc);

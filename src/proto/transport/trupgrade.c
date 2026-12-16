@@ -254,17 +254,6 @@ static void hm_set_empty(struct hmap *m, const char *k, const char *v) {
  * значением формулы на сентябрь 2026 при срединном сдвиге. Edge у Xray — ChromeUA и сразу, без
  * пробела, «Edg/…»: так в browser.go, так и здесь. sec-ch-ua у Edge собран правилом
  * getGreasedChUa для версии 149 (перестановка {2,1,0}, та же поддельная марка, что у Chrome). */
-#define UA_FIREFOX \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
-#define UA_SAFARI \
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " \
-    "Version/26.6 Safari/605.1.15"
-#define UA_EDGE UA_CHROME "Edg/" UA_CHROME_MAJOR ".0.0.0"
-#define UA_CH_EDGE \
-    "\"Microsoft Edge\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Not)A;Brand\";v=\"24\""
-#define UA_CURL "curl/8.20.0"
-
 enum browser { BR_CHROME, BR_EDGE, BR_FIREFOX, BR_SAFARI, BR_CURL, BR_GOLANG };
 
 /* applyMasqueradedHeaders(header, browser, "ws") — построчно. */
@@ -464,22 +453,6 @@ static int eqfold(const char *a, size_t an, const char *b) {
     return 1;
 }
 
-/* Есть ли слово в списке через запятую (tokenListContainsValue у gorilla). */
-static int token_in(const char *v, size_t vn, const char *want) {
-    size_t i = 0;
-    while (i <= vn) {
-        const char *s = v + i;
-        const char *c = memchr(s, ',', vn - i);
-        size_t sl = c ? (size_t)(c - s) : vn - i;
-        const char *t = s;
-        size_t tn = sl;
-        trim(&t, &tn);
-        if (eqfold(t, tn, want)) return 1;
-        i += sl + 1;
-    }
-    return 0;
-}
-
 /* Строка статуса по правилам http.ReadResponse: «HTTP/x.y КОД причина», код — ровно три цифры. */
 static int status_of(const char *l, size_t n) {
     if (n < 12 || strncmp(l, "HTTP/", 5) != 0) return -1;
@@ -489,38 +462,40 @@ static int status_of(const char *l, size_t n) {
     return (l[9] - '0') * 100 + (l[10] - '0') * 10 + (l[11] - '0');
 }
 
-static void resp_line(struct h1_resp *r, int ws, const char *accept) {
+/* У WebSocket заголовки Upgrade и Connection могут быть списками. На запятой
+ * разбираем одно слово и оставляем в буфере только имя с двоеточием. Для
+ * httpupgrade важно первое значение целиком, как у Xray и sing-box. */
+static size_t resp_field(struct h1_resp *r, int ws, const char *accept, int comma) {
     const char *l = r->line;
     size_t n = r->line_n;
-    if (n && l[n - 1] == '\r') n--;
+    if (!comma && n && l[n - 1] == '\r') n--;
     if (!r->status) {
         int st = status_of(l, n);
-        if (st < 0) { r->bad = 1; return; }
-        r->status = st;
-        return;
+        if (st < 100) r->bad = 1;
+        else r->status = st;
+        return 0;
     }
-    if (!n) { r->done = 1; return; }
-    if (l[0] == ' ' || l[0] == '\t') return;      /* продолжение прежней строки — не наше */
+    if (!n) { if (!comma) r->done = 1; return 0; }
     const char *colon = memchr(l, ':', n);
-    if (!colon) return;
+    if (!colon) return 0;
     size_t kn = (size_t)(colon - l);
     const char *v = colon + 1;
     size_t vn = n - kn - 1;
     trim(&v, &vn);
     if (eqfold(l, kn, "Upgrade")) {
-        /* gorilla (ws) ищет слово во ВСЕХ строках Upgrade; Xray и sing-box (httpupgrade)
-         * сравнивают первое значение целиком. */
-        if (ws) { if (token_in(v, vn, "websocket")) r->up_ok = 1; }
-        else if (!(r->seen & SEEN_UP)) r->up_ok = (uint8_t)eqfold(v, vn, "websocket");
+        if ((ws || !(r->seen & SEEN_UP)) && eqfold(v, vn, "websocket")) r->up_ok = 1;
         r->seen |= SEEN_UP;
     } else if (eqfold(l, kn, "Connection")) {
-        if (ws) { if (token_in(v, vn, "upgrade")) r->conn_ok = 1; }
-        else if (!(r->seen & SEEN_CONN)) r->conn_ok = (uint8_t)eqfold(v, vn, "upgrade");
+        if ((ws || !(r->seen & SEEN_CONN)) && eqfold(v, vn, "upgrade")) r->conn_ok = 1;
         r->seen |= SEEN_CONN;
-    } else if (ws && eqfold(l, kn, "Sec-WebSocket-Accept") && !(r->seen & SEEN_ACC)) {
-        r->acc_ok = (uint8_t)(accept && vn == strlen(accept) && !memcmp(v, accept, vn));
-        r->seen |= SEEN_ACC;
+    } else {
+        if (!comma && ws && eqfold(l, kn, "Sec-WebSocket-Accept") && !(r->seen & SEEN_ACC)) {
+            r->acc_ok = (uint8_t)(accept && vn == strlen(accept) && !memcmp(v, accept, vn));
+            r->seen |= SEEN_ACC;
+        }
+        return 0;
     }
+    return kn + 1;
 }
 
 void tr_h1_resp_feed(struct h1_resp *r, int ws, const char *accept,
@@ -530,13 +505,21 @@ void tr_h1_resp_feed(struct h1_resp *r, int ws, const char *accept,
         unsigned char c = in[i++];
         if (++r->total > H1_RESP_MAX) { r->bad = 1; break; }
         if (c == '\n') {
-            resp_line(r, ws, accept);
+            resp_field(r, ws, accept, 0);
             r->line_n = 0;
             continue;
         }
-        /* Строка длиннее буфера обрезается, а не отвергается: нужные нам заголовки короткие,
-         * а длинная строка посредника (Set-Cookie, CSP) законна и нам не нужна. Обрезанная
-         * строка с нужным именем даст несовпадение значения — то есть честный отказ. */
+        if (r->status && ws && c == ',') {
+            size_t keep = resp_field(r, ws, accept, 1);
+            if (keep) { r->line_n = (uint16_t)keep; continue; }
+        }
+        /* В проверяемых словах и Accept пробелов нет. Сжимаем их серии,
+         * чтобы за длинным отступом не потерять слово или неверный хвост.
+         * Если даже одно слово длиннее буфера, совпадения уже не будет. */
+        if (r->status && r->line_n && (c == ' ' || c == '\t')) {
+            char prev = r->line[r->line_n - 1];
+            if (prev == ' ' || prev == '\t') continue;
+        }
         if (r->line_n < sizeof(r->line)) r->line[r->line_n++] = (char)c;
     }
     *used = i;

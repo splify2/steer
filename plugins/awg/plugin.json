@@ -4,7 +4,7 @@
   "version": "@VERSION@",
   "type": "plugin",
   "name": "AmneziaWG",
-  "description": "Туннели WireGuard и AmneziaWG: допуск вида awg, системные пакеты и ядерные модули (код вида — в ядре)",
+  "description": "Туннели WireGuard и AmneziaWG в ядре Linux или через TUN",
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {
@@ -13,10 +13,7 @@
   "arch": "all",
   "requires": {
     "system": [
-      "kmod-amneziawg|kmod-wireguard"
-    ],
-    "kernel": [
-      "/sys/module/wireguard|/sys/module/amneziawg"
+      "kmod-tun|kmod-amneziawg|kmod-wireguard"
     ]
   },
   "permissions": [

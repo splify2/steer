@@ -1,0 +1,5 @@
+ReCheck: private engine, separately executed. Its inclusion requires permission
+from its owner. The steer adapter is GPL-3.0-only. No ReCheck engine object is
+linked into the controller or into the adapter. See licenses/ for the adapter
+license and notices accompanying the selected engine sources. Uses the system
+OpenSSL (libssl.so.3 and libcrypto.so.3); OpenSSL is not distributed here.

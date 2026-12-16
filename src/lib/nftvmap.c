@@ -62,16 +62,6 @@ static void nfv_msg_end(struct nlbuf *b, struct nlmsghdr *nh) {
     if (nh) nh->nlmsg_len = (uint32_t)(b->p - (uint8_t *)nh);
 }
 
-static int nfv_send(int fd, const void *p, size_t n) {
-    struct sockaddr_nl to;
-    memset(&to, 0, sizeof(to));
-    to.nl_family = AF_NETLINK;
-    ssize_t w = sendto(fd, p, n, 0, (struct sockaddr *)&to, sizeof(to));
-    if (w < 0) return -1;
-    if ((size_t)w != n) { errno = EMSGSIZE; return -1; }
-    return 0;
-}
-
 /* ---- атрибуты ответа ---------------------------------------------------------------------- */
 
 static void nfv_parse(const void *p, size_t len, const struct nlattr **tb, int max) {
@@ -166,23 +156,23 @@ int nfv_map_read(uint8_t family, const char *table, const char *map, char (*chai
     nlbuf_put_str(&b, NFTA_SET_ELEM_LIST_SET, map);
     if (!nh || b.overflow) { close(fd); errno = EMSGSIZE; return -1; }
     nfv_msg_end(&b, nh);
-    if (nfv_send(fd, req, nh->nlmsg_len) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if (nl_send_kernel(fd, req, nh->nlmsg_len) != 0) { int e = errno; close(fd); errno = e; return -1; }
 
     uint8_t *rbuf = malloc(NFV_BUF);
     if (!rbuf) { close(fd); errno = ENOMEM; return -1; }
     struct nfv_rd rd = { chain, slots, 0 };
     int rc = EIO, intr = 0;
     for (int done = 0; !done; ) {
-        ssize_t n = recv(fd, rbuf, NFV_BUF, 0);
-        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        ssize_t n = nl_recv_packet(fd, rbuf, NFV_BUF);
+        if (n < 0) { rc = errno; break; }
         if (n == 0) break;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != nh->nlmsg_seq) continue;
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) intr = 1;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 const struct nlmsgerr *e = NLMSG_DATA(h);
-                rc = e->error ? -e->error : 0;
+                rc = h->nlmsg_len < NLMSG_LENGTH(sizeof(*e)) ? EPROTO : -e->error;
                 done = 1;
                 break;
             }
@@ -275,7 +265,7 @@ int nfv_map_write(uint8_t family, const char *table, const char *map,
 
     int fd = nfv_open();
     if (fd < 0) { int e = errno; free(buf); errno = e; return -1; }
-    if (nfv_send(fd, buf, (size_t)(b.p - b.base)) != 0) {
+    if (nl_send_kernel(fd, buf, (size_t)(b.p - b.base)) != 0) {
         int e = errno; close(fd); free(buf); errno = e; return -1;
     }
     /* Подтверждение ждём на каждое сообщение с элементами. При отказе ядро откатывает батч
@@ -284,12 +274,13 @@ int nfv_map_write(uint8_t family, const char *table, const char *map,
     uint32_t seq_del = del ? del->nlmsg_seq : 0, seq_add = add ? add->nlmsg_seq : 0;
     int need = (del != NULL) + (add != NULL), got = 0, err = 0;
     while (got < need && !err) {
-        ssize_t n = recv(fd, buf, NFV_BUF, 0);
-        if (n < 0) { if (errno == EINTR) continue; err = errno; break; }
+        ssize_t n = nl_recv_packet(fd, buf, NFV_BUF);
+        if (n < 0) { err = errno; break; }
         if (n == 0) { err = EIO; break; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_type != NLMSG_ERROR) continue;
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) { err = EPROTO; break; }
             if (h->nlmsg_seq != seq_del && h->nlmsg_seq != seq_add) {
                 /* Ошибка на сам батч (BEGIN/END, например нет подсистемы) — тоже отказ. */
                 const struct nlmsgerr *e = NLMSG_DATA(h);
@@ -349,23 +340,23 @@ int nfv_ranges6_read(uint8_t family, const char *table, const char *set, struct 
     nlbuf_put_str(&b, NFTA_SET_ELEM_LIST_SET, set);
     if (!nh || b.overflow) { close(fd); errno = EMSGSIZE; return -1; }
     nfv_msg_end(&b, nh);
-    if (nfv_send(fd, req, nh->nlmsg_len) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if (nl_send_kernel(fd, req, nh->nlmsg_len) != 0) { int e = errno; close(fd); errno = e; return -1; }
     uint8_t *rbuf = malloc(NFV_BUF);
     static struct nfv_r6 rd;
     memset(&rd, 0, sizeof(rd));
     if (!rbuf) { close(fd); errno = ENOMEM; return -1; }
     int rc = EIO, intr = 0;
     for (int done = 0; !done; ) {
-        ssize_t n = recv(fd, rbuf, NFV_BUF, 0);
-        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        ssize_t n = nl_recv_packet(fd, rbuf, NFV_BUF);
+        if (n < 0) { rc = errno; break; }
         if (n == 0) break;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != nh->nlmsg_seq) continue;
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) intr = 1;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 const struct nlmsgerr *e = NLMSG_DATA(h);
-                rc = e->error ? -e->error : 0;
+                rc = h->nlmsg_len < NLMSG_LENGTH(sizeof(*e)) ? EPROTO : -e->error;
                 done = 1;
                 break;
             }
@@ -460,18 +451,19 @@ static int nfv_set_replace(uint8_t family, const char *table, const char *set,
     if (b.overflow || !del) { free(buf); errno = EMSGSIZE; return -1; }
     int fd = nfv_open();
     if (fd < 0) { int e = errno; free(buf); errno = e; return -1; }
-    if (nfv_send(fd, buf, (size_t)(b.p - b.base)) != 0) {
+    if (nl_send_kernel(fd, buf, (size_t)(b.p - b.base)) != 0) {
         int e = errno; close(fd); free(buf); errno = e; return -1;
     }
     uint32_t seq_del = del->nlmsg_seq, seq_add = add ? add->nlmsg_seq : 0;
     int need = 1 + (add != NULL), got = 0, err = 0;
     while (got < need && !err) {
-        ssize_t r = recv(fd, buf, cap, 0);
-        if (r < 0) { if (errno == EINTR) continue; err = errno; break; }
+        ssize_t r = nl_recv_packet(fd, buf, cap);
+        if (r < 0) { err = errno; break; }
         if (r == 0) { err = EIO; break; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)r);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; r > 0 && NLMSG_OK(h, (size_t)r);
              h = NLMSG_NEXT(h, r)) {
             if (h->nlmsg_type != NLMSG_ERROR) continue;
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) { err = EPROTO; break; }
             const struct nlmsgerr *e = NLMSG_DATA(h);
             if (e->error) { err = -e->error; break; }
             if (h->nlmsg_seq == seq_del || h->nlmsg_seq == seq_add) got++;
@@ -535,18 +527,19 @@ int nfv_ranges6_write(uint8_t family, const char *table, const char *set,
     if (b.overflow || !del) { free(buf); errno = EMSGSIZE; return -1; }
     int fd = nfv_open();
     if (fd < 0) { int e = errno; free(buf); errno = e; return -1; }
-    if (nfv_send(fd, buf, (size_t)(b.p - b.base)) != 0) {
+    if (nl_send_kernel(fd, buf, (size_t)(b.p - b.base)) != 0) {
         int e = errno; close(fd); free(buf); errno = e; return -1;
     }
     uint32_t seq_del = del->nlmsg_seq, seq_add = add ? add->nlmsg_seq : 0;
     int need = 1 + (add != NULL), got = 0, err = 0;
     while (got < need && !err) {
-        ssize_t r = recv(fd, buf, NFV_BUF, 0);
-        if (r < 0) { if (errno == EINTR) continue; err = errno; break; }
+        ssize_t r = nl_recv_packet(fd, buf, NFV_BUF);
+        if (r < 0) { err = errno; break; }
         if (r == 0) { err = EIO; break; }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)r);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; r > 0 && NLMSG_OK(h, (size_t)r);
              h = NLMSG_NEXT(h, r)) {
             if (h->nlmsg_type != NLMSG_ERROR) continue;
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) { err = EPROTO; break; }
             const struct nlmsgerr *e = NLMSG_DATA(h);
             if (e->error) { err = -e->error; break; }
             if (h->nlmsg_seq == seq_del || h->nlmsg_seq == seq_add) got++;

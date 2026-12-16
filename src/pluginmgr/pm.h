@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <time.h>
+#include <sys/types.h>
 #include "ynode.h"
 #include "sigverify.h"
 
@@ -48,8 +49,6 @@ void pm_err_arg(struct pm_err *e, const char *name, const char *val);
 /* Число и восьмеричный режим строкой для подстановок (буферы по кругу, живут до восьми вызовов). */
 const char *pm_itoa(long long v);
 const char *pm_oct(unsigned v);
-/* Отказ как объект JSON одной строкой с ok:false, error, code, args. */
-void pm_err_json(const struct pm_err *e, char *buf, size_t cap);
 
 /* ---- пути (pmutil.c). Подмены — переменные окружения STEER_PLUGIN_* (стенды). ---- */
 const char *pm_root(void);      /* /usr/lib/steer/plugins            STEER_PLUGIN_DIR */
@@ -156,6 +155,7 @@ struct pm_inst *pm_state_add(struct pm_state *s, const char *id);
 void pm_state_del(struct pm_state *s, const char *id);
 const char *pm_bad_why(const struct pm_inst *p, const char *ver);
 void pm_bad_set(struct pm_inst *p, const char *ver, const char *why);
+size_t pm_bad_clear_group(struct pm_state *s, const char *id);
 size_t pm_bad_clear_reload(struct pm_state *s);
 void pm_sys_ours_add(struct pm_state *s, const char *pkg);
 void pm_inst_set(char **field, const char *v);
@@ -172,13 +172,18 @@ struct pm_repo {
     const struct ynode *iroot;
     char *idx_err;
     int idx_fresh;               /* загружен из сети в этом запуске */
-    struct pm_err *idx_miss;     /* без сети индекс уже не нашёлся в этом запуске — причина */
+    struct pm_err *idx_miss;     /* индекс уже не нашёлся в этом запуске — причина */
+    int refresh_tried, reported;
+    int search;                  /* поиск идёт без блокировки менеджера */
+    ino_t ino;
+    struct timespec changed;
 };
 struct pm_repos { struct pm_repo *v; size_t n; };
 int pm_repos_load(struct pm_repos *r, struct pm_err *e);
 void pm_repos_free(struct pm_repos *r);
 struct pm_repo *pm_repo_find(struct pm_repos *r, const char *name);
 int pm_repo_save(const struct pm_repo *p, struct pm_err *e);
+int pm_seed_available(void);
 /* Семя как репозиторий (официальный, база — каталог семени). NULL — семени нет. */
 struct pm_repo *pm_seed_repo(void);
 
@@ -225,6 +230,7 @@ const char *pm_compat_why(const struct pm_target *t, const struct ynode *compat,
                           size_t n);
 
 /* ---- общий контекст команды ---- */
+struct pm_output { char *name, *kind; };
 struct pm_ctx {
     struct pm_state st;
     struct pm_repos repos;
@@ -239,7 +245,9 @@ struct pm_ctx {
     size_t nundo;
     struct pm_err before_err;    /* ошибка plugin-reload до установки (before_bad) */
     int before_bad;
-    int install_degraded;       /* журнал оставлен: эту команду нельзя продолжать */
+    int status_taken, spec_ok;
+    struct pm_output *up; size_t nup; /* работали до первого plugin-reload команды */
+    int install_degraded;       /* незавершённая установка: команду нельзя продолжать */
     const char *pkg_tx;          /* --pkg ИМЯ: менеджер зовёт скрипт этого системного пакета изнутри
                                     транзакции apk/opkg — пакет считается стоящим, база заперта */
     struct pm_mslot *mc;         /* кэш манифестов команд только чтения (pm_mcache_on): хеш по id */
@@ -255,6 +263,9 @@ struct pm_ctx {
 void pm_progress(struct pm_ctx *x, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* ---- установка (pminst.c) ---- */
+int pm_deps_check(const struct ynode *deps, struct pm_err *e);
+int pm_inst_ready(const struct pm_inst *p);
+int pm_auto_allowed(struct pm_ctx *x, const struct pm_inst *inst);
 struct pm_req { const char *id, *version; };
 struct pm_opts {
     int seed_only;               /* только из семени */

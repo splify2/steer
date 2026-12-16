@@ -112,7 +112,7 @@ C() { nsenter -t "$CPID" -n "$@"; }
 R ip link set lo up
 R ip addr add 1.1.1.1/32 dev lo; R ip addr add 8.8.8.8/32 dev lo; R ip addr add 10.2.0.1/32 dev lo
 # Адреса правил закрепляющих групп (5): 10.6.0.1 — order, 10.7.0.1 — latency.
-R ip addr add 10.6.0.1/32 dev lo; R ip addr add 10.7.0.1/32 dev lo
+R ip addr add 10.8.0.1/32 dev lo; R ip addr add 10.6.0.1/32 dev lo; R ip addr add 10.7.0.1/32 dev lo
 # «Сайты» групп by (3а): 10.4.0.1-24 — by: site, 10.5.0.1-24 — by: site_client.
 for i in $(seq 1 24); do R ip addr add 10.4.0.$i/32 dev lo; R ip addr add 10.5.0.$i/32 dev lo; done
 for k in 1 2 3; do
@@ -121,17 +121,19 @@ for k in 1 2 3; do
     R ip link set sw${k}p up; R ip addr add 10.9.$k.2/24 dev sw${k}p
     ip link set sw$k addrgenmode none 2>/dev/null
     ip link set sw$k up; ip addr add 10.9.$k.1/24 dev sw$k
+    ip route add 192.0.2.$k/32 via 10.9.$k.2 dev sw$k
 done
 # IPv6 членов (2б): свой адрес у каждой пары и адрес ответчика fd02::1 на обоих его концах — маршрут
-# члена IPv6 — «default dev swN», и соседа fd02::1 ответчик находит на том конце, куда пришёл запрос.
+# члена IPv6 — через шлюз соответствующей пары.
 # Не встало (IPv6 в пространстве выключен) — часть 2б пропускается.
 # keep_addr_on_down: стенд роняет устройства членов (ip link set down), а IPv6 без этого снимает
 # адреса с упавшего устройства насовсем.
 V6=1
 for k in 1 2; do
-    sysctl -qw "net.ipv6.conf.sw$k.keep_addr_on_down=1" 2>/dev/null
+    R sysctl -qw "net.ipv6.conf.sw${k}p.keep_addr_on_down=1" 2>/dev/null
     ip -6 addr add fd09:$k::1/64 dev sw$k nodad 2>/dev/null || V6=0
     R ip -6 addr add fd09:$k::2/64 dev sw${k}p nodad 2>/dev/null || V6=0
+    ip -6 route add 2001:db8::$k/128 via fd09:$k::2 dev sw$k || V6=0
     R ip -6 addr add fd02::1/128 dev sw${k}p nodad 2>/dev/null || V6=0
 done
 # Имя адреса проверки с A и AAAA — файлом hosts в пространстве имён монтирования демона.
@@ -272,6 +274,7 @@ printf '10.4.0.0/24\n' > "$tmp/sit.lst"
 printf '10.5.0.0/24\n' > "$tmp/sic.lst"
 printf '10.6.0.0/24\n' > "$tmp/po.lst"
 printf '10.7.0.0/24\n' > "$tmp/pl.lst"
+printf '10.8.0.0/24\n' > "$tmp/man.lst"
 V6G=""
 [ "$V6" = 1 ] && V6G='  v6g: { kind: group, pick: latency, members: [b, a], url: "http://probe.test:8080/v6_204", tolerance: 60, idle_timeout: 0 }'
 cat > "$tmp/spec.yaml" <<EOF
@@ -284,6 +287,7 @@ lists:
   lc: { prefixes_file: $tmp/sic.lst }
   lpo: { prefixes_file: $tmp/po.lst }
   lpl: { prefixes_file: $tmp/pl.lst }
+  lman: { prefixes_file: $tmp/man.lst }
 outputs:
   a:   { kind: interface, device: sw1 }
   b:   { kind: interface, device: sw2 }
@@ -307,6 +311,7 @@ $V6G
 rules:
   - { name: po, to: [lpo], out: po }
   - { name: pl, to: [lpl], out: pl }
+  - { name: man, to: [lman], out: man }
   - { name: bal, to: [lb], out: bal }
   - { name: idl, to: [li], out: idl }
   - { name: sit, to: [ls], out: sit }
@@ -351,7 +356,7 @@ reboot_state() {
     for t in $ts; do ip route flush table "$t"; done
 }
 reg() { awk -v o="$1" '$1 == o { print $'"$2"' }' "$tmp/st/registry"; }
-tdev() { ip route show table "$(reg "$1" 3)" | awk '$1 == "default" && $2 == "dev" { print $3 }' | head -n 1; }
+tdev() { ip route show table "$(reg "$1" 3)" | awk '$1 == "default" { for (i=2; i<NF; i++) if ($i=="dev") print $(i+1) }' | head -n 1; }
 tbh() { ip route show table "$(reg "$1" 3)" | grep -c '^blackhole default *$'; }
 troutes() { ip route show table "$(reg "$1" 3)" | tr '\n' ';'; }
 # status — только от демона (движок подменён отказом): память сторожа — у него.
@@ -366,11 +371,19 @@ check "  status: pick, select, selected" "manual a a" \
 
 # ---- 1. manual ----
 h0="$(nft -a list chain inet steer prerouting_mark | grep -o 'handle [0-9]*' | tr '\n' ' ')"
+nsenter -t "$CPID" -n python3 "$tmp/long.py" "$tmp/man.log" "$tmp/man.go" 10.8.0.1 & LP=$!
+touch "$tmp/man.go.0"
+wait_for 'grep -q "^0 10\.9\.1\.1$" "$tmp/man.log"' 8
 out="$(c select man b 2>&1)"; rc=$?
 check "select man b: код 0 и ответ" "0 1" "$rc $(echo "$out" | grep -c 'выбран b (sw2)')"
 check "  таблица группы — на устройство b сразу" "sw2" "$(tdev man)"
 check "  без apply: правила в ядре те же (номера правил не сменились)" "$h0" \
     "$(nft -a list chain inet steer prerouting_mark | grep -o 'handle [0-9]*' | tr '\n' ' ')"
+check "  select обновил слот man" 1 "$(nft list map inet steer "balmap_$(reg man 3)" | grep -c "0 : goto mark_$(reg b 3)")"
+touch "$tmp/man.go.1"
+wait_for 'grep -q "^1 10\.9\.1\.1$" "$tmp/man.log"' 8
+check "  открытый TCP пережил select на прежнем a" 1 "$(grep -c '^1 10\.9\.1\.1$' "$tmp/man.log")"
+kill "$LP"; wait "$LP" 2>/dev/null; LP=""
 wait_for 'grep -q "\"by\":\"select\"" "$tmp/sub.out"' 3
 check "  подписчику — switched by: select с членом" \
     '{"v":1,"ev":"switched","out":"man","from":"sw1","to":"sw2","why":"select","member":"b","by":"select"}' \
@@ -383,7 +396,9 @@ check "  проход сторожа выбор не отменяет" "sw2" "$(
 out="$(c select man nope 2>&1)"; rc=$?
 check "select не члена — отказ 2" "2 1" "$rc $(echo "$out" | grep -c 'не член группы man')"
 out="$(c select lat a 2>&1)"; rc=$?
-check "select у группы не manual — отказ 2" "2 1" "$rc $(echo "$out" | grep -c 'pick: latency')"
+check "select у latency закрепляет члена" "0 a" "$rc $(st outputs.lat.group.pinned)"
+c select lat --auto >/dev/null
+check "--auto снимает закрепление latency" "0 -" "$? $(st outputs.lat.group.pinned)"
 
 stop_daemon
 check "перезапуск: таблица осталась на b" "sw2" "$(tdev man)"
@@ -426,7 +441,7 @@ check "  select b обратно" "sw2" "$(tdev man)"
 # Выбранный член лежит при старте — сразу on_fail группы (drop: blackhole), а не первый живой; карта
 # balance — сразу без него.
 stop_daemon
-ip link set sw2 down
+R ip link set sw2p down
 reboot_state man
 start_bare
 check "выбранный b лежит при старте: сразу on_fail (blackhole), не a" "1 " \
@@ -436,12 +451,12 @@ check "  status до прохода: selected null, select b, в отказе" "
 check "  balance до прохода: в карте только живой a" "goto mark_$(reg a 3) " "$(bal_targets)"
 check "  latency до прохода: первый живой по порядку (b лежит — a)" "sw1" "$(tdev lat)"
 stop_daemon
-ip link set sw2 up
+R ip link set sw2p up
 start_daemon
 wait_for '[ "$(tdev man)" = sw2 ]' 20
 check "  член поднялся — проход возвращает группу на него" "sw2" "$(tdev man)"
 
-ip link set sw2 down
+R ip link set sw2p down
 wait_for '[ "$(tbh man)" = 1 ]' 40
 check "выбранный член упал — группа по on_fail (drop: blackhole), не на a" "1 " \
     "$(tbh man) $(tdev man)$([ "$(tbh man)" = 1 ] || troutes man)"
@@ -449,7 +464,7 @@ wait_for 'grep "\"ev\":\"failed\"" "$tmp/sub.out" | grep -q "\"out\":\"man\""' 1
 check "  подписчику — failed группы" "1" "$(grep '"ev":"failed"' "$tmp/sub.out" | grep -c '"out":"man"')"
 check "  status: selected null, select по-прежнему b" "- b" \
     "$(st outputs.man.group.selected) $(st outputs.man.group.select)"
-ip link set sw2 up
+R ip link set sw2p up
 wait_for '[ "$(tdev man)" = sw2 ]' 30
 check "член поднялся — группа снова на нём" "sw2" "$(tdev man)"
 
@@ -587,7 +602,7 @@ start_daemon
 wait_for '[ "$(st outputs.dead3.group.latency | tr "," "\n" | grep -c "^[abc]=")" = 3 ] && [ "$(tdev dead3) $(st outputs.dead3.group.selected)" = "sw1 a" ]' 30
 check "три члена: выбран самый быстрый (a — последний по порядку)" "sw1 a fastest" \
     "$(tdev dead3) $(st outputs.dead3.group.selected) $(st outputs.dead3.group.why)"
-ip link set sw1 down
+R ip link set sw1p down
 wait_for '[ -n "$(tdev dead3)" ] && [ "$(tdev dead3)" != sw1 ]' 30
 sleep 7
 check "a упал: группа на c (самый быстрый из живых), а не на первом живом b" "sw3 c c" \
@@ -599,7 +614,7 @@ sw_why() {   # ВЫХОД УСТРОЙСТВО — «причина член» �
         sed -n 's/.*"why":"\([a-z]*\)".*"member":"\([a-z]*\)".*/\1 \2/p'
 }
 check "  подписчику — switched на c с причиной down (не latency)" "down c" "$(sw_why dead3 sw3)"
-ip link set sw1 up
+R ip link set sw1p up
 # Ждать и таблицу, и status: таблицу группы проход переписывает посреди обхода, а память, по которой
 # отвечает status (active, groups), кладёт в конце прохода — между ними до секунды status ещё
 # называет прежний член (сторож на этой спеке проходит дольше: группы po и pl части 5).
@@ -688,7 +703,7 @@ wait_for '[ -s "$tmp/long.log" ]' 5
 first="$(awk '$1 == 0 { print $2 }' "$tmp/long.log")"
 case "$first" in 10.9.1.1) keep=sw1 other=sw2 om=b km=a ;; *) keep=sw2 other=sw1 om=a km=b ;; esac
 map_targets() { nft list map inet steer "balmap_$(reg bal 3)" | grep -o 'goto mark_[0-9]*' | sort -u | tr '\n' ' '; }
-ip link set "$other" down
+R ip link set "${other}p" down
 wait_for '[ "$(map_targets)" = "goto mark_$(reg "$km" 3) " ]' 30
 check "упал член $om — карта только с живым" "goto mark_$(reg "$km" 3) " "$(map_targets)"
 # Событие — после прохода по всем группам balance (у sit и sic — свои): ждём строку группы bal.
@@ -701,7 +716,7 @@ check "  установленное соединение на своём чле�
 m=0
 for i in $(seq 1 10); do [ "$(who)" = "$first" ] && m=$((m + 1)); done
 check "  новые соединения — все на живого" "10" "$m"
-ip link set "$other" up
+R ip link set "${other}p" up
 wait_for '[ "$(map_targets | wc -w)" = 4 ]' 30
 check "член вернулся — карта снова на обоих" "4" "$(map_targets | wc -w)"
 touch "$tmp/go.2"
@@ -728,7 +743,7 @@ check "  сайты — по всем трём членам" "3" "$(echo "$s0" |
 check "  в цепочке группы — jhash адреса назначения, numgen нет" "1 0" \
     "$(nft list chain inet steer "bal_$(reg sit 3)" | grep -c 'jhash ip daddr mod 120 seed') $(nft list chain inet steer "bal_$(reg sit 3)" | grep -c numgen)"
 sit_targets() { nft list map inet steer "balmap_$(reg sit 3)" | grep -o 'goto mark_[0-9]*' | sort -u | tr '\n' ' '; }
-ip link set sw1 down
+R ip link set sw1p down
 wait_for '[ "$(sit_targets | wc -w)" = 4 ]' 30
 check "a лёг — в карте by: site только b и c" "$(printf 'goto mark_%s\ngoto mark_%s\n' "$(reg b 3)" "$(reg c 3)" | sort | tr '\n' ' ')" "$(sit_targets)"
 s1="$(sites 10.4.0)"
@@ -742,7 +757,7 @@ for e in $s0; do
 done
 check "  сайты b и c остались на своих членах" "" "$moved"
 check "  сайты a — на живых членах" "" "$lost"
-ip link set sw1 up
+R ip link set sw1p up
 wait_for '[ "$(sit_targets | wc -w)" = 6 ]' 30
 check "a вернулся — каждый сайт снова на прежнем члене" "$s0" "$(sites 10.4.0)"
 
@@ -789,16 +804,16 @@ sel() { st "outputs.$1.group.selected"; }
 on() { [ "$(nft list map inet steer "balmap_$(reg "$1" 3)" 2>/dev/null | grep -o 'goto mark_[0-9]*' | sort -u | tr '\n' ' ')" = "goto mark_$(reg "$2" 3) " ]; }
 LPS=""
 R tc qdisc del dev sw1p root 2>/dev/null; R tc qdisc del dev sw2p root 2>/dev/null
-ip link set sw1 up; ip link set sw2 up; ip link set sw3 up
+R ip link set sw1p up; R ip link set sw2p up; R ip link set sw3p up
 stop_daemon
 start_daemon
 wait_for 'on po a' 40
 check "order: оба члена живы — группа на первом" "a" "$(sel po)"
-ip link set sw1 down
+R ip link set sw1p down
 wait_for 'on po b' 20
 long_open o1 10.6.0.1
 check "order: a лёг — соединение идёт через b" "10.9.2.1" "$(long_say o1 0)"
-ip link set sw1 up
+R ip link set sw1p up
 wait_for 'on po a' 60
 check "order: предпочтительный вернулся — группа снова на нём" "a" "$(sel po)"
 check "  установленное соединение дожило на прежнем члене" "10.9.2.1" "$(long_say o1 1)"

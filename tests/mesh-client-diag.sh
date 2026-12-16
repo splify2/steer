@@ -1,5 +1,5 @@
 #!/bin/sh
-# The resolver can intercept mesh DNS even when LAN channels do not select that interface.
+# Mesh presence and configuration are reported independently of domain rules.
 set -eu
 BIN=$(realpath "$1")
 for tool in ip nft python3 unshare; do
@@ -15,6 +15,7 @@ trap 'rm -rf "$work"' EXIT
 ip link set lo up
 ip link add tailscale0 type dummy
 ip link set tailscale0 up
+ip link add ztpeer type dummy
 ip link add br-lan type dummy
 ip link set br-lan up
 ip link add vpn0 type dummy
@@ -43,14 +44,14 @@ import json
 import sys
 with open(sys.argv[1]) as f:
     checks = json.load(f)["checks"]
-warning = [check for check in checks if check["id"] == "mesh_client_ingress"]
-assert len(warning) == int(sys.argv[2]), warning
-if warning:
-    assert "tailscale0" in str(warning[0]), warning
+mesh = [c for c in checks if c['id'] == 'mesh_client_ingress']
+assert len(mesh) == 2 and all(c['verdict'] == sys.argv[2] for c in mesh), mesh
+assert all(any(n in c['what'] for c in mesh) for n in ('tailscale0', 'ztpeer')), mesh
+if sys.argv[2] == 'note': assert all('Клиенты mesh-узлов' in c['why'] for c in mesh), mesh
 PY
 }
 
-check '[br-lan]' true 1
-check '[br-lan, tailscale0]' true 0
-check '[br-lan]' false 0
-echo 'mesh-client-diag: missing, selected, and DNS disabled passed'
+check '[br-lan]' true ok
+check '[br-lan, tailscale0]' true ok
+check '[br-lan]' false note
+echo 'mesh-client-diag: enabled, explicitly selected, and disabled passed'

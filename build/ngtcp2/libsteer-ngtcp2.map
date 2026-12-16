@@ -13,12 +13,12 @@ LIBSTEER_NGTCP2 {
     ngtcp2_conn_encode_0rtt_transport_params2;
     ngtcp2_conn_extend_max_offset;
     ngtcp2_conn_extend_max_stream_offset;
-    ngtcp2_conn_extend_max_streams_bidi;
-    ngtcp2_conn_extend_max_streams_uni;
+    ngtcp2_conn_get_ccerr2;
     ngtcp2_conn_get_conn_info2_versioned;
     ngtcp2_conn_get_expiry;
     ngtcp2_conn_get_path_max_tx_udp_payload_size2;
     ngtcp2_conn_get_remote_transport_params2;
+    ngtcp2_conn_get_send_quantum2;
     ngtcp2_conn_get_tls_alert;
     ngtcp2_conn_handle_expiry;
     ngtcp2_conn_in_closing_period;
@@ -28,9 +28,11 @@ LIBSTEER_NGTCP2 {
     ngtcp2_conn_read_pkt_versioned;
     ngtcp2_conn_set_cc_brutal;
     ngtcp2_conn_set_keep_alive_timeout;
+    ngtcp2_conn_set_packet_observer;
     ngtcp2_conn_set_tls_native_handle;
     ngtcp2_conn_shutdown_stream;
     ngtcp2_conn_tls_early_data_rejected;
+    ngtcp2_conn_update_pkt_tx_time;
     ngtcp2_conn_write_aggregate_pkt_versioned;
     ngtcp2_conn_write_connection_close_versioned;
     ngtcp2_conn_writev_datagram_versioned;

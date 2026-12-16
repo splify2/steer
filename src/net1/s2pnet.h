@@ -22,6 +22,7 @@
 #ifndef STEER_S2PNET_H
 #define STEER_S2PNET_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -31,15 +32,17 @@
 #include "pool.h"
 #include "dialer.h"
 #include "transport.h"
+#include "vless.h"
 #include "tun.h"
 #include "quic.h"
+#include "awg.h"
+#include "awgfd.h"
 
 #define S2P_NET_ABI_MAJOR 1
-#define S2P_NET_ABI_MINOR 6
+/* С 1.9 отпечаток различает порядок байт и раскладку расширений QUIC и XHTTP. Новый помощник требует эту сверку и при прямом запуске. */
+#define S2P_NET_ABI_MINOR 16
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
-#define S2P_NET_VERSION "1.7.0"
-/* First PACKAGE version providing this ABI: dependency ranges use package semver. */
-#define S2P_NET_ABI_PACKAGE_FLOOR "1.7.0"
+#define S2P_NET_VERSION "1.17.0"
 
 struct s2p_net_abi {
     uint32_t size;           /* sizeof(struct s2p_net_abi) — новые поля только в конец */
@@ -56,7 +59,9 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, sizeof(void *));
     S2P_FP_MIX(h, sizeof(long));
     S2P_FP_MIX(h, sizeof(time_t));
-    S2P_FP_MIX(h, (uint16_t)0x0102 == *(const uint8_t *)&(const uint16_t){0x0102} ? 1 : 2);
+    /* Байты числа 0x0102 в порядке хранения. Обе метки отличны от прежней константы 2,
+     * чтобы проба отвергала старые программы и на mips, и на mipsel. */
+    S2P_FP_MIX(h, __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ ? 0x0201u : 0x0102u);
     S2P_FP_MIX(h, sizeof(struct tun_out));
     S2P_FP_MIX(h, sizeof(struct platform_ops));
     S2P_FP_MIX(h, sizeof(struct profile));
@@ -69,6 +74,45 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, sizeof(struct tun_dev));
     S2P_FP_MIX(h, sizeof(struct qc_cfg));
     S2P_FP_MIX(h, sizeof(struct qc_ops));
+    /* Перестановка флагов не меняет sizeof, но меняет смысл настроек плагина. */
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, max_window));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, max_stream_window));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, hop_max_ms));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, hop_rebind));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, no_pmtud));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, reno));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, no_gso));
+    /* Узлы разбирает net1, память для них выделяет плагин. */
+    S2P_FP_MIX(h, sizeof(struct vless_node));
+    S2P_FP_MIX(h, sizeof(struct vless_sub_stats));
+    S2P_FP_MIX(h, offsetof(struct vless_node, xh));
+    S2P_FP_MIX(h, offsetof(struct vless_node, packet_headers));
+    S2P_FP_MIX(h, offsetof(struct tr_node, xh));
+    S2P_FP_MIX(h, offsetof(struct tr_node, packet_headers));
+    S2P_FP_MIX(h, sizeof(struct xh_request_state));
+    S2P_FP_MIX(h, offsetof(struct xh_state, mux));
+    S2P_FP_MIX(h, offsetof(struct xh_state, up));
+    S2P_FP_MIX(h, sizeof(struct xh_config));
+    S2P_FP_MIX(h, offsetof(struct xh_config, concurrency));
+    S2P_FP_MIX(h, offsetof(struct xh_config, connections));
+    S2P_FP_MIX(h, offsetof(struct xh_config, reuse));
+    S2P_FP_MIX(h, offsetof(struct xh_config, requests));
+    S2P_FP_MIX(h, offsetof(struct xh_config, seconds));
+    S2P_FP_MIX(h, offsetof(struct xh_config, interval));
+    S2P_FP_MIX(h, offsetof(struct xh_config, keepalive));
+    S2P_FP_MIX(h, offsetof(struct xh_config, download));
+    /* С 1.12 warpbox передаёт в net1 память под файл и блок ключей.
+     * Пакетный вход получает дескрипторы и функции хоста. */
+    S2P_FP_MIX(h, sizeof(struct awg_conf));
+    S2P_FP_MIX(h, sizeof(struct awg_secrets));
+    S2P_FP_MIX(h, sizeof(struct awg_peer));
+    S2P_FP_MIX(h, offsetof(struct awg_conf, peer));
+    S2P_FP_MIX(h, offsetof(struct awg_secrets, psk));
+    S2P_FP_MIX(h, sizeof(struct awg_fd_options));
+    S2P_FP_MIX(h, offsetof(struct awg_fd_options, protect));
+    S2P_FP_MIX(h, offsetof(struct awg_fd_options, state));
+    S2P_FP_MIX(h, offsetof(struct awg_fd_options, network));
+    S2P_FP_MIX(h, sizeof(struct tun_gro));
     return h;
 }
 

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "pm.h"
 
@@ -58,11 +59,16 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
         free(p);
         return -1;
     }
-    free(p);
     const struct ynode *r = ydoc_root(d);
     const struct ynode *pl = ynode_get(r, "plugins");
+    /* Не переписывать неизвестный или испорченный реестр пустым списком
+     * при очередном update --auto. У старых реестров schema может не быть. */
+    if (r->kind != YN_MAP || (ynode_get(r, "schema") && yn_long(r, "schema", -1) != 1) ||
+        (pl && pl->kind != YN_MAP)) goto invalid;
     for (size_t i = 0; i < ynode_len(pl); i++) {
         const struct ynode *k = ynode_key_at(pl, i), *v = ynode_val_at(pl, i);
+        const struct ynode *bad = ynode_get(v, "bad_versions");
+        if (!pm_id_ok(k->str) || v->kind != YN_MAP || (bad && bad->kind != YN_MAP)) goto invalid;
         struct pm_inst *x = pm_state_add(s, k->str);
         pm_inst_set(&x->repo, yn_str(v, "repo"));
         pm_inst_set(&x->version, yn_str(v, "version"));
@@ -72,7 +78,6 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
         pm_inst_set(&x->why, yn_str(v, "why"));
         x->auto_update = yn_bool(v, "auto_update", 1);
         pm_inst_set(&x->pinned, yn_str(v, "pinned"));
-        const struct ynode *bad = ynode_get(v, "bad_versions");
         for (size_t j = 0; j < ynode_len(bad); j++)
             pm_bad_set(x, ynode_key_at(bad, j)->str, yn_is_str(ynode_val_at(bad, j)) ? ynode_val_at(bad, j)->str : "");
         free_list(x->system, x->nsystem);
@@ -88,8 +93,16 @@ int pm_state_load(struct pm_state *s, struct pm_err *e) {
     s->last_check = pm_strdup(yn_str(au, "last_check"));
     s->next_check = pm_strdup(yn_str(au, "next"));
     s->retry_s = yn_long(au, "retry_s", 0);
+    free(p);
     ydoc_free(d);
     return 0;
+invalid:
+    pm_errc(e, "plugin.file_unreadable", PMA("path", p, "why", "неверный формат реестра"),
+            "%s не читается: неверный формат реестра", p);
+    free(p);
+    ydoc_free(d);
+    pm_state_free(s);
+    return -1;
 }
 
 int pm_state_save(const struct pm_state *s, struct pm_err *e) {
@@ -245,6 +258,61 @@ void pm_bad_set(struct pm_inst *p, const char *ver, const char *why) {
     p->nbad++;
 }
 
+/* Старая групповая установка записывала один тайм-аут всем участникам.
+ * Сравниваем только точную форму wait_outs + undo_apply, без номера
+ * возвращённой версии (например, у net1 и vless они разные). */
+static size_t rollback_timeout(const struct pm_inst *p, const struct pm_bad *b) {
+    const char prefix[] = "выход ", wait[] = " не поднялся за ", tail[] = " с — возвращена ";
+    const char *why = b->why;
+    if (!why || !p->repo || p->unsigned_ || !p->version || pm_ver_cmp(b->ver, p->version) <= 0 ||
+        strncmp(why, prefix, sizeof(prefix) - 1)) return 0;
+    const char *name = why + sizeof(prefix) - 1;
+    const char *end = strchr(name, ' ');
+    if (!end || end == name || strncmp(end, wait, sizeof(wait) - 1)) return 0;
+    const char *sec = end + sizeof(wait) - 1;
+    end = sec + strspn(sec, "0123456789");
+    if (end == sec || strncmp(end, tail, sizeof(tail) - 1) || !pm_ver_ok(end + sizeof(tail) - 1)) return 0;
+    return (size_t)(end - why);
+}
+
+/* Только ручной update. Одиночный отказ оставляем, в том числе при повторной
+ * неудаче: новая проверка уже не ставит такую же пометку соседям. */
+size_t pm_bad_clear_group(struct pm_state *s, const char *id) {
+    size_t gone = 0;
+    for (size_t i = 0; i < s->n; i++) {
+        struct pm_inst *p = &s->v[i];
+        if (id && strcmp(id, p->id)) continue;
+        for (size_t j = 0; j < p->nbad; j++) {
+            struct pm_bad *b = &p->bad[j];
+            size_t len = rollback_timeout(p, b);
+            if (!len) continue;
+            int shared = 0;
+            for (size_t k = 0; k < s->n; k++) {
+                struct pm_inst *q = &s->v[k];
+                if (q == p || !q->repo || strcmp(q->repo, p->repo)) continue;
+                for (size_t t = 0; t < q->nbad; t++) {
+                    struct pm_bad *other = &q->bad[t];
+                    if (rollback_timeout(q, other) != len || memcmp(b->why, other->why, len)) continue;
+                    free(other->why);
+                    other->why = NULL;
+                    shared = 1;
+                }
+            }
+            if (shared) { free(b->why); b->why = NULL; }
+        }
+    }
+    for (size_t i = 0; i < s->n; i++) {
+        struct pm_inst *p = &s->v[i];
+        size_t k = 0;
+        for (size_t j = 0; j < p->nbad; j++) {
+            if (!p->bad[j].why) { free(p->bad[j].ver); gone++; }
+            else p->bad[k++] = p->bad[j];
+        }
+        p->nbad = k;
+    }
+    return gone;
+}
+
 /* Пометки «не прошла проверку здоровья» с ошибкой перечитывания плагинов ядром снимаются: прежнее
  * поведение метило версию и тогда, когда ошибка была и до установки (спека сломана чем-то другим), и
  * версия застревала. Зовётся при переходе на новое ядро (migrate). Возвращает, сколько снято. */
@@ -299,6 +367,8 @@ int pm_repos_load(struct pm_repos *rs, struct pm_err *e) {
         if (de->d_name[0] == '.' || l < 6 || strcmp(de->d_name + l - 5, ".json")) continue;
         char *p = pm_path(dir, de->d_name);
         struct pm_err le = {0};
+        struct stat st = {0};
+        int known = stat(p, &st) == 0;
         struct ydoc *doc = pm_json_load(p, &le);
         if (!doc) {
             closedir(d);
@@ -314,6 +384,7 @@ int pm_repos_load(struct pm_repos *rs, struct pm_err *e) {
         x->name = id ? pm_strdup(id) : pm_fmt("%.*s", (int)(l - 5), de->d_name);
         x->url = pm_strdup(yn_str(r, "url"));
         x->file = p;
+        if (known) { x->ino = st.st_ino; x->changed = st.st_ctim; }
         x->mirrors = str_list(ynode_get(r, "mirrors"), &x->nmirrors);
         x->keys = str_list(ynode_get(r, "keys"), &x->nkeys);
         x->official = yn_bool(r, "official", 0);
@@ -373,11 +444,15 @@ int pm_repo_save(const struct pm_repo *x, struct pm_err *e) {
     return 0;
 }
 
-struct pm_repo *pm_seed_repo(void) {
+int pm_seed_available(void) {
     char *ip = pm_path(pm_seed(), "index.json");
     int have = pm_exists(ip);
     free(ip);
-    if (!have) return NULL;
+    return have;
+}
+
+struct pm_repo *pm_seed_repo(void) {
+    if (!pm_seed_available()) return NULL;
     struct pm_repo *r = pm_alloc(sizeof(*r));
     r->seed = 1;
     r->official = 1;

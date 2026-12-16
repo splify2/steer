@@ -1,32 +1,12 @@
-/* Выход kind=awg: туннель AmneziaWG/WireGuard, которым движок управляет САМ, через модуль ядра.
+/* Выход kind=awg. Общий формат файла для двух реализаций. С модулем
+ * Linux устройство после apply живёт в ядре. Без модуля помощник
+ * держит TUN, на телефоне VpnService передаёт fd напрямую (awgfd.h).
+ * Метку, таблицу и выбор выхода по правилам ведёт Steer.
  *
- * ЗАЧЕМ ОТДЕЛЬНЫЙ ВИД. До сих пор WireGuard в движке был только «чужим» устройством: выход
- * kind=interface называет интерфейс, который завёл кто-то другой (netifd на роутере), а движок
- * лишь метит трафик и ведёт таблицу в это устройство. На телефоне завести интерфейс некому:
- * netifd нет, а клиент WireGuard для Android — это VpnService, то есть ровно то, от чего
- * владелец отказался («маршрутизация ядра, Android ничего не замечает»: VpnService виден
- * ConnectivityService, рисует ключик в строке состояния и перехватывает весь трафик
- * телефона, а не каналы). Модуль ядра AmneziaWG (или обычный WireGuard) даёт туннель, который
- * живёт целиком в ядре: ни процесса, ни TUN, ни пробуждений процессора ради пересылки пакета.
- * Это и есть ответ на требование батареи — пакет в туннель шифрует ядро в том же проходе,
- * которым его отправило приложение.
- *
- * Отличие от kind=interface — КТО ОТВЕЧАЕТ ЗА ЖИЗНЬ УСТРОЙСТВА (тот же довод, что заводил
- * vless и xsteer): устройство создаёт и настраивает движок при apply, снимает при `steer down`
- * и при удалении выхода из спеки. Отличие от vless/xsteer — процесса нет вовсе: после apply
- * движку делать нечего, туннель работает без него.
- *
- * ФАЙЛ, А НЕ ПОЛЯ СПЕКИ. Ключи живут в файле формата awg-quick/wg-quick (путь — `conf` в
- * спеке), и спека секретов не несёт: её печатают status, diag и резервная копия (тот же
- * довод, что у xs_conf). Формат — ровно тот, что выдают Amnezia и обычные серверы WireGuard,
- * чтобы человек клал в движок файл, который у него уже есть, а не переписывал его руками.
- *
- * РЕАЛИЗАЦИЯ СВОЯ. embeddable-wg-library из wireguard-tools/amneziawg-tools — LGPL-2.1+, а
- * движок вшивается статически (роутер, образ Android); такой код в нём означал бы
- * обязательства, которых у проекта нет. Своя реализация — это разбор текста и сборка
- * нескольких сообщений netlink поверх построителя, который в движке уже есть (nlbuf.h).
- * Числа констант повторены из uapi-заголовков модуля (GPL-2.0 WITH Linux-syscall-note OR MIT —
- * интерфейс ядра, повторять его законно) — см. awg.c. */
+ * Ключи остаются в файле awg-quick/wg-quick. В спеке только путь conf,
+ * чтобы status, diag и печать модели не раздавали секреты. Разбор
+ * текста в awgconf.c, netlink в awgdev.c, пакетный путь в proto/awg.
+ * Ни одна реализация не исполняет команды из файла. */
 #ifndef STEER_AWG_H
 #define STEER_AWG_H
 #include <stdint.h>
@@ -79,6 +59,7 @@ struct awg_peer {
      * 0 — выключен, и это умолчание НАРОЧНО: keepalive будит радио каждые N секунд, а
      * требование владельца — нормальный сон устройства. Включается только файлом. */
     uint32_t keepalive;
+    int has_relay, relay_len; /* RelayKey и RelayPath, только userspace */
     int adv_sec, has_adv_sec;       /* AdvancedSecurity (флаг пира у AmneziaWG) */
 };
 
@@ -93,8 +74,8 @@ enum { AWG_RANDOM_TRAILERS, AWG_DISABLE_COOKIES, AWG_U8_N };
 
 /* Всё из файла, КРОМЕ секретов. Разделение типом, а не дисциплиной (приём xsconf.h): всё,
  * что печатает, журналирует или сравнивает, принимает эту структуру и до ключа дотянуться
- * не может; ключи лежат в struct awg_secrets, попадают только в сообщение ядру и
- * затираются awg_secrets_wipe. */
+ * не может. struct awg_secrets нужна до отправки сообщения ядру
+ * либо до выхода из цикла userspace. Затем вызывается awg_secrets_wipe. */
 struct awg_conf {
     struct awg_prefix addr[AWG_MAX_ADDRS];
     size_t addr_n;
@@ -128,16 +109,15 @@ struct awg_secrets {
     uint8_t priv[AWG_KEY_LEN];
     int has_priv;
     uint8_t hpk[AWG_KEY_LEN];
+    uint8_t relay[AWG_MAX_PEERS][32], path[AWG_MAX_PEERS][64];
     uint8_t psk[AWG_MAX_PEERS][AWG_KEY_LEN];
 };
-
-int awg_key_from_b64(uint8_t out[AWG_KEY_LEN], const char *s);
-int awg_prefix_parse(const char *s, struct awg_prefix *p);
 
 /* Разобрать текст файла. 0 — годен; -1 — нет, в err причина с номером строки. В причине НЕТ
  * значений — только имя параметра: значение может быть ключом, а текст ошибки уходит в
  * журнал и на экран. conf и secrets заполняются с нуля; после любого исхода conf надо
  * освободить awg_conf_free, secrets — затереть awg_secrets_wipe. */
+int awg_key_from_b64(uint8_t out[AWG_KEY_LEN], const char *s);
 int awg_conf_parse(const char *text, size_t n, struct awg_conf *c, struct awg_secrets *s,
                    char *err, size_t errn);
 int awg_conf_load(const char *path, struct awg_conf *c, struct awg_secrets *s,
@@ -165,16 +145,9 @@ size_t awg_build_set(uint8_t *buf, size_t cap, uint16_t famid, int famver, int i
                      const char *ifname, const struct awg_conf *c,
                      const struct awg_secrets *s, uint32_t fwmark, int replace_peers,
                      uint32_t seq);
-/* Managed companion selects the precise kernel index, never a name fallback. */
-size_t awg_build_set_index(uint8_t *,size_t,uint16_t,int,int,int,const struct awg_conf *,const struct awg_secrets *,uint32_t,int,uint32_t);
 /* RTM_NEWLINK с IFLA_INFO_KIND: создать устройство. */
 size_t awg_build_newlink(uint8_t *buf, size_t cap, const char *ifname, const char *kind,
                          int mtu, uint32_t seq);
-/* Atomically includes the nonsecret ownership marker in exclusive creation. */
-size_t awg_build_newlink_marked(uint8_t *,size_t,const char *,const char *,int,const char *,uint32_t);
-/* Composite ownership: physical random name + nonzero random group in one
- * exclusive RTM_NEWLINK. No later retag is needed to establish ownership. */
-size_t awg_build_newlink_owned(uint8_t *,size_t,const char *,const char *,int,uint32_t,uint32_t);
 /* CTRL_CMD_GETFAMILY по имени семейства. */
 size_t awg_build_getfamily(uint8_t *buf, size_t cap, const char *name, uint32_t seq);
 
@@ -190,10 +163,11 @@ int awg_via_check(const struct awg_conf *c, const char *via, char *err, size_t n
 
 /* ---- то, что зовут apply, down, status и сторож ------------------------------------ */
 
-/* Поднять и настроить устройства всех выходов kind=awg, снять устройства выходов, которых в
+/* Поднять ядерные устройства kind=awg, снять устройства выходов, которых в
  * спеке больше нет. Возврат — сколько выходов не поднялось (о каждом — строка в журнале). */
 int awg_apply_all(const struct spec *sp);
-/* Проверить файлы выходов kind=awg без касания ядра (apply --dry-run): ошибки — строками
+int awg_run_output(const struct spec *, const char *name);
+/* Проверить файлы без изменения устройств. В auto возможен запрос семейства netlink. Ошибки — строками
  * steer[warn] в stderr. Возврат — сколько файлов негодны. */
 int awg_check_all(const struct spec *sp);
 /* Снять все устройства, которые движок заводил (по реестру в каталоге состояния). */
@@ -212,6 +186,7 @@ size_t awg_revive_names(const struct spec *sp, const struct output *o, struct ki
  * сбрасываются, и первый же пакет начинает рукопожатие. Для смены точки на ходу (модуль
  * steer-warpbox): прежняя сессия у новой точки (другая колония Cloudflare) неизвестна, и с ней
  * туннель молчал бы до повторного рукопожатия по сроку WireGuard (около 15 с). 0 — перенастроено. */
+int awg_refresh_staged(const struct spec *sp,const struct output *o);
 int awg_refresh(const struct spec *sp, const struct output *o);
 /* ПАМЯТЬ СТОРОЖА: замеры счётчиков между проходами (см. «здоровье» в awg.c) — в памяти, а не в
  * файле <state>/awg-<устройство>.hs. Зовут долгоживущие сторожа — `failover --loop` (watch.c) и
@@ -226,6 +201,8 @@ void awg_hs_memory(int on);
  * последнее рукопожатие (секунды эпохи, 0 — не было) и счётчики. */
 int awg_scan_up(const char *dev, const char *conf, uint32_t fwmark, const char *over, int ns,
                 char *err, size_t en);
+/* Только на уже созданном устройстве в пространстве подбора. Снимает старого пира. */
+int awg_scan_retarget(const char *dev, const char *conf, uint32_t fwmark, int ns, char *err, size_t en);
 void awg_scan_down(const char *dev, int ns);
 int awg_scan_stat(const char *dev, int ns, int64_t *hs, uint64_t *rx, uint64_t *tx);
 /* Есть ли в ядре AmneziaWG (иначе — только обычный WireGuard, без обфускации). */

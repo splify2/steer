@@ -89,8 +89,10 @@ static const struct v2key T[] = {
     { V2S_OUT, "pick", VT_STR, 0, "Как выбирается член: order — первый живой, latency — самый быстрый с допуском, "
       "manual — выбор человека, balance — соединения раздаются по живым.", "\"order\"", "\"order\"",
       "order|latency|manual|balance", .who = W_GROUP, .owner = "kind: group" },
-    { V2S_OUT, "members", VT_STRS, VF_REQUIRED, "Члены группы по предпочтению: выходы с устройством, в том числе "
-      "другие группы.", NULL, "[\"wg0\", \"wg1\"]", .min_items = 1, .ref = "outputs", .who = W_GROUP,
+    { V2S_OUT, "tags", VT_STRS, 0, "Теги выхода: 1..32 знака без управляющих.", NULL, "[\"LTE\"]", .who = W_ALL },
+    { V2S_OUT, "members_tags", VT_STRS, 0, "Добавить выходы с любым из тегов.", NULL, "[\"LTE\"]", .who = W_GROUP, .owner = "kind: group" },
+    { V2S_OUT, "members", VT_STRS, 0, "Члены группы по предпочтению: выходы с устройством, в том числе "
+      "другие группы.", NULL, "[\"wg0\", \"wg1\"]", .ref = "outputs", .who = W_GROUP,
       .owner = "kind: group" },
     { V2S_OUT, "default", VT_STR, 0, "Член до первой команды select.", NULL, "\"wg0\"", .ref = "outputs",
       .when = "pick=manual", .who = W_GROUP, .owner = "kind: group" },
@@ -121,6 +123,8 @@ static const struct v2key T[] = {
     /* ---- outputs: ключи видов (KK_*) ---------------------------------------------------- */
     { V2S_OUT, "obfs", VT_OBJ, 0, "WireGuard поверх поддельного TCP.", NULL, "{\"server\": \"192.0.2.1:443\", \"listen\": \"127.0.0.1:51821\"}",
       .sub = V2S_OBFS, .who = W_KK, .kk = KK_OBFS, .owner = "kind: interface" },
+    { V2S_OUT, "userspace", VT_STR, 0, "Исполнение туннеля. auto выбирает доступный модуль, на Android всегда userspace.",
+      "\"auto\"", "\"required\"", "auto|required|off", .who = W_KK, .kk = KK_USERSPACE, .owner = "kind: awg" },
     { V2S_OUT, "conf", VT_STR, VF_PATH, "Файл настройки в стиле wg; без ключа {etc}/<вид>/<имя>.conf.", NULL,
       "\"awg/x.conf\"", .who = W_KK, .kk = KK_CONF, .owner = "kind: awg" },
     { V2S_OUT, "strategy", VT_STR, VF_PATH, "Файл стратегии обхода DPI.", NULL, "\"recheck/strategy.json\"",
@@ -135,6 +139,7 @@ static const struct v2key T[] = {
     /* ---- dns ---------------------------------------------------------------------------- */
     { V2S_DNS, "mode", VT_STR, 0, "Режим доменных правил без своего resolve: поддельные адреса или настоящие.",
       "\"fakeip\"", "\"realip\"", "fakeip|realip" },
+    { V2S_DNS, "export_map", VT_BOOL, 0, "Разрешить локальное чтение связок имён и адресов через dns-map.", "true", "false" },
     { V2S_DNS, "cache", VT_INT, 0, "Записей в кэше ответов; 0 — кэша нет.", "0", "1000", .range = 1, .lo = 0, .hi = 100000 },
     { V2S_DNS, "cache_ttl", VT_OBJ, 0, "Пределы жизни записи кэша, секунды.", NULL, "{}", .sub = V2S_CACHE_TTL },
     { V2S_DNS, "upstream", VT_STR, 0, "Общий сервер для имён под правилами, у которых своего нет.", NULL, "\"dns1\"",
@@ -145,8 +150,8 @@ static const struct v2key T[] = {
     { V2S_DNS, "bootstrap", VT_STRS, 0, "Адреса серверов обычного DNS, которыми разрешается имя сервера DoT, DoH, DoQ.",
       NULL, "[\"1.1.1.1\"]" },
     { V2S_DNS, "traceroute_hops", VT_BOOL, 0, "Трассировка через поддельные адреса видит настоящие узлы.", "false", "true" },
-    { V2S_DNS, "mesh_clients", VT_BOOL, 0, "Запросы DNS клиентов mesh-VPN (tailscale, zerotier) заворачиваются "
-      "на резолвер ядра.", "false", "true" },
+    { V2S_DNS, "mesh_clients", VT_BOOL, 0, "Устройства за Tailscale/ZeroTier, в том числе через exit-node, идут по правилам LAN; "
+      "их DNS (TCP/UDP :53) перенаправляется на резолвер steer.", "false", "true" },
 
     { V2S_CACHE_TTL, "min", VT_INT, 0, "Ответ живёт не меньше, секунд.", "10", "10", .range = 1, .lo = 0, .hi = 86400 },
     { V2S_CACHE_TTL, "max", VT_INT, 0, "Ответ живёт не дольше, секунд.", "3600", "3600", .range = 1, .lo = 1, .hi = 604800 },

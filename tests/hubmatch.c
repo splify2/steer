@@ -97,7 +97,33 @@ static int log_lines_with(const char *log, const char *level) {
     return n;
 }
 
+#include <sys/socket.h>
+#include <errno.h>
+#include "xsconn.h"
+
+/* Один оборот настоящего цикла при непрерывном приёме и заданных часах. */
+static long long model_now;
+static int model_turns, batches;
+static long long model_clock(void) { return model_now ? model_now : xs_now_ms(); }
+static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
+    if (!model_now) return poll(fds, n, ms);
+    if (++model_turns == 1) { fds[0].revents = POLLIN; return 1; }
+    errno = EIO;
+    return -1;
+}
+static int model_recv(int fd, struct mmsghdr *mm, unsigned count, int flags, struct timespec *tm) {
+    (void)fd; (void)flags; (void)tm;
+    if (++batches > 9) return 0;
+    for (unsigned i = 0; i < count; i++) mm[i].msg_len = 0;
+    return (int)count;
+}
+#define recvmmsg model_recv
+#define xs_now_ms model_clock
+#define poll model_poll
 #include "../src/proto/xsteer/xshub.c"
+#undef poll
+#undef xs_now_ms
+#undef recvmmsg
 #include "chello-frozen.h"
 
 static int fails;
@@ -212,6 +238,7 @@ static int syn_mss(const uint8_t *ip) {
     return (tcp[22] << 8) | tcp[23];
 }
 
+#ifndef XS_INTEROP
 int main(void) {
     /* Таблица сессий выделяется под конфигурацию (hub_sess_table), как в cmd_xsteer_hub:
      * стенду хватает её отрезка для одного воркера. */
@@ -228,6 +255,30 @@ int main(void) {
         free(g_tx_lock);
     }
     if (hub_sess_table(1, 1) < 2) { printf("нет таблицы сессий\n"); return 1; }
+    /* Два подтверждения одного пира могут завершиться в обратном порядке. */
+    {
+        static struct worker w;
+        struct sess *s = &g_sess[0];
+        s->peer = 0;
+        s->hs.peer.stamp = 41;
+        g_last_stamp[0] = 42;
+        for (int j = 0; j < XS_CONNS_MAX; j++) g_peer_sess[0][j] = -1;
+        struct tls13_keys tx = { .aead = TLS13_AEAD_AES128, .key_n = 16 };
+        s->rx = tx;
+        uint8_t proof[128];
+        size_t len;
+        if (tls13_keys_setup(&tx) || tls13_keys_setup(&s->rx) ||
+            xs_hs_client_confirm(&s->hs, &tx, proof, sizeof(proof), &len)) return 2;
+        struct obfs_seg seg = { .payload = proof, .plen = len };
+        hs_confirm(&w, s, &seg, 1050);
+        check("позднее подтверждение не уменьшает порог повторов", 42, (long)g_last_stamp[0]);
+        tls13_keys_free(&tx);
+        tls13_keys_free(&s->rx);
+        memset(s, 0, sizeof(*s));
+        s->conn.fd = -1;
+        g_peer_sess[0][0] = -1;
+        g_last_stamp[0] = 0;
+    }
     printf("\n== хаб: арифметика записи ==\n");
 
     /* ПРАВИЛО НАБОРА, дословно как в worker_loop: перед чтением очередного кадра цикл требует
@@ -400,6 +451,18 @@ int main(void) {
         check("подавленное не сосчитано ограничителем метки времени", 0,
               (long)w.rl_stamp.held);
         check("оно сосчитано своим ограничителем", 1, (long)w.rl_reasm.held);
+        model_now = 4294967296LL - 2000;
+        s->peer_split = 1;
+        s->conn.last_rx = s->conn.last_data_tx = model_now;
+        hub_frame(&w, s, loss, ln, model_now);
+        worker_loop(&w);
+        check("очередь хаба уступила место таймерам", 1, batches > 0 && batches <= XS_BATCH_FRAMES_MAX);
+        check("на переходе через ноль пачка не растёт", 1, (long)s->batch_max);
+        model_now += XSH_REASM_COOL_MS + 2;
+        model_turns = 0;
+        worker_loop(&w);
+        check("после паузы рост возобновился", 2, (long)s->batch_max);
+        model_now = 0;
     }
 
     /* ---- кадр IPv6 и нижняя граница MTU (I-073, I-075) -----------------------
@@ -811,6 +874,21 @@ int main(void) {
             route_packet(&w, from, pt, pn, 1000);
             printf("  размера не назвал никто:\n");
             check("  MSS не тронут", 1460, (long)syn_mss(pt));
+
+            /* Имитируем смену владельца между выбором индекса и отправкой. */
+            d->phase = PH_EST;
+            d->peer = 0;
+            d->tx.aead = TLS13_AEAD_AES128;
+            d->tx.key_n = 16;
+            if (tls13_keys_setup(&d->tx) != 0) return 2;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("чужая сессия не шифрует пакет по старому индексу", 0, d->conn.seq);
+            d->peer = 1;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("свой пакет зашифрован ровно один раз", XS_REC_HDR + pn + XS_TAG, d->conn.seq);
+            tls13_keys_free(&d->tx);
         }
     }
 
@@ -1303,3 +1381,27 @@ int main(void) {
     printf(fails ? "\nПРОВАЛОВ: %d\n" : "\nвсе проверки прошли\n", fails);
     return fails ? 1 : 0;
 }
+
+#else
+
+
+int xs_interop_route(struct xs_session *s, const struct xs_conf *c,
+                     const uint8_t *batch, size_t n, const uint8_t *want, size_t size) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair)) return -1;
+    g_conf = *c;
+    xs_router_build(&g_router, g_conf.peer, g_conf.peer_n);
+    struct tun_dev tun = { .fd = pair[0] };
+    struct v2_peer from = {0};
+    from.s.peer = s->peer;
+    struct v2_table table = { .tun = &tun, .from = &from };
+    uint8_t got[XS_MTU_DEF];
+    int ok = !xs_batch_iter(batch, n, v2_frame, &table) &&
+             recv(pair[1], got, sizeof(got), 0) == (ssize_t)size && !memcmp(got, want, size) &&
+             recv(pair[1], got, sizeof(got), 0) < 0 && errno == EAGAIN;
+    close(pair[0]);
+    close(pair[1]);
+    return ok ? 0 : -1;
+}
+
+#endif

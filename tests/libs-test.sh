@@ -28,10 +28,10 @@ fi
 # ngtcp2 с патчем — тем же деревом, что у ext-test (STEER_NGTCP2 или $BUILD/ngtcp2-host/src); не
 # нашлось — пробуем скачать, как ext-test, и без него libsteer не собрать: тот же громкий пропуск.
 NSRC="${STEER_NGTCP2:-$BUILD/ngtcp2-host/src}"
-if [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ] && [ -z "${STEER_NGTCP2:-}" ]; then
-    sh build/ngtcp2/fetch.sh "$NSRC" >/dev/null 2>&1
+if [ -z "${STEER_NGTCP2:-}" ]; then
+    sh build/ngtcp2/fetch.sh "$NSRC" >/dev/null 2>&1 || NSRC=""
 fi
-if [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ]; then
+if [ -z "$NSRC" ] || [ ! -f "$NSRC/lib/ngtcp2_brutal.c" ]; then
     echo "libs-test: исходников ngtcp2 нет ($NSRC) — ПРОПУСК (это не падение)."
     exit 0
 fi
@@ -59,6 +59,7 @@ fi
 # Каталог net1 — для копий плагинов вне раскладки (заглушки STEER_MODULE_DIR ниже): у самих плагинов
 # в раскладке библиотека находится по RUNPATH $ORIGIN/../../net1/lib.
 LD_LIBRARY_PATH="$L:$L/plugins/net1/lib"; export LD_LIBRARY_PATH
+python3 -B tests/tunnel-node-names.py "$L" || exit 1
 N1SO="$L/plugins/net1/lib/libs2p-net.so.1"
 SO="$L/libsteer.so.$VER"; WSO="$L/libsteer-wolfssl.so.$WVER"; NGSO="$L/libsteer-ngtcp2.so.$(sh build/ngtcp2/fetch.sh soname)"
 
@@ -72,12 +73,7 @@ if command -v nm >/dev/null 2>&1; then
     check "в .dynsym libsteer — ровно список build/libsteer.map" "$want" "$have"
     check "  и в нём нет ни libyaml, ни wolfSSL" "0" \
         "$(printf '%s\n' "$have" | grep -c '^yaml_\|^wc_\|^wolfSSL_')"
-    wmap=build/wolfssl/libsteer-wolfssl.map
-    wtag="$(echo "$CC" | tr -c 'a-zA-Z0-9' '_')"
-    if grep -Eq '(^| )-DSTEER_WOLFSSL_SERVER( |$)' "$L/wolfssl-pic/$wtag/libwolfssl.a.cflags"; then
-        wmap=build/wolfssl/libsteer-wolfssl-server.map
-    fi
-    wwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' "$wmap" | sort)"
+    wwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' build/wolfssl/libsteer-wolfssl.map | sort)"
     whave="$(nm -D --defined-only "$WSO" | awk '$2 ~ /^[TDBRVW]$/ {sub(/@.*/, "", $3); print $3}' | sort)"
     check "в .dynsym libsteer-wolfssl — ровно список её карты" "$wwant" "$whave"
     ngwant="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' build/ngtcp2/libsteer-ngtcp2.map | sort)"
@@ -139,6 +135,8 @@ for d in plugins/*/; do
     sed "s/@VERSION@/$VER/g" "$d/plugin.json" > "$L/plugins/$id/plugin.json"
 done
 P() { STEER_PLUGINS_ROOT="$L/plugins" STEER_PLUGINS_ETC="$L/plugetc" "$L/steerd" "$@"; }
+STEER_PLUGINS_ROOT="$L/plugins" STEER_PLUGINS_ETC="$L/plugetc" \
+    python3 -B tests/amnezia-import.py "$BUILD/steer" "$L/steerd" || exit 1
 empty="$L/nomods"
 mkdir -p "$empty"
 for c in "vless-nodes v" "sub-fetch http://x --out /dev/null" "tls-probe x" "xsteer-key" "hysteria2-nodes x" "obfs-server" "tgws-probe media"; do
@@ -321,6 +319,7 @@ outputs:
   all: { kind: tunnel, protocol: vless, subscription: vl.txt, exclude: [RU, NL, DE] }
   pin: { kind: tunnel, protocol: vless, subscription: vl.txt, nodes: [0, 2], exclude: RU }
   nl:  { kind: tunnel, protocol: vless, subscription: vl.txt, only: [NL, DE] }
+  tag: { kind: tunnel, protocol: vless, subscription: vl.txt, only_name: мобил }
   nlx: { kind: tunnel, protocol: vless, subscription: vl.txt, only: [NL, DE], exclude_name: мобил }
   hy:  { kind: tunnel, protocol: hysteria2, subscription: hy.txt, exclude: RU }
   hyo: { kind: tunnel, protocol: hysteria2, subscription: hy.txt, only: RU }
@@ -344,6 +343,9 @@ check "vless-probe выход с only: [NL, DE]: перебор по узлам 
     "$(printf '%s' "$p" | grep -o '"index":[0-9]*' | sed 's/.*://' | tr '\n' ' ' | sed 's/ $//')"
 o="$(P vless-nodes nl $SE 2>/dev/null)"
 check "  vless-nodes: RU помечен исключённым, NL и DE нет" '"cc":"RU","excluded":true}|"cc":"NL"}|"cc":"DE"}' \
+    "$(printf '%s' "$o" | node_of "$RU Москва" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$NL Мобильный" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$DE Франкфурт" | grep -o '"cc".*')"
+o="$(P vless-nodes tag $SE 2>/dev/null)"
+check "only_name: отмечены узлы вне списка, номера сохранены" '"cc":"RU","excluded":true}|"cc":"NL"}|"cc":"DE","excluded":true}' \
     "$(printf '%s' "$o" | node_of "$RU Москва" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$NL Мобильный" | grep -o '"cc".*')|$(printf '%s' "$o" | node_of "$DE Франкфурт" | grep -o '"cc".*')"
 p="$(P vless-probe nlx --timeout 1 $SE 2>/dev/null)"
 check "  only вместе с exclude_name — пересечение: «Мобильный» уходит, остаётся 2" "2" \
@@ -488,8 +490,30 @@ fi
 SDK="${PLUGIN_SDK:-../plugin-sdk}"
 [ -f "$SDK/tests/compat/steer-2.1/host.py" ] || SDK=/home/yo1nk/splicicd/plugin-sdk
 if [ -f "$SDK/tests/compat/steer-2.1/host.py" ] && command -v python3 >/dev/null 2>&1; then
+    # Версия API заглушки и нижняя граница compat.steer-api плагина: плагин, которому нужен более новый
+    # API (warpbox — команды WARP steer-api 1.6), со старым ядром не ставится вовсе — гонять его на
+    # заглушке незачем; пропуск называется вслух.
+    hostapi="$(sed -n 's/^API = (\([0-9]*\), *\([0-9]*\)).*/\1.\2/p' "$SDK/tests/compat/steer-2.1/host.py")"
     for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS); do
+        need="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compat",{}).get("steer-api","").lstrip("^~>="))' \
+            "$L/plugins/$q/plugin.json" 2>/dev/null)"
+        if [ -n "$need" ] && [ -n "$hostapi" ] && python3 -c 'import sys
+v = lambda s: tuple(int(x) for x in s.split(".")[:2])
+sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)' "$need" "$hostapi"; then
+            echo "libs-test: плагин $q требует steer-api $need, заглушка steer-2.1 — $hostapi: тест совместимости пропущен"
+            continue
+        fi
         o="$(sh "$SDK/tests/compat/run.sh" --steer "$L/plugins/$q" 2>&1)"; r=$?
+        # tgws: домен выхода может прийти из настроек плагина (domains, default_domains), поэтому в
+        # схеме вида он необязателен; заглушка берёт только обязательные ключи и settings.json не пишет —
+        # хук обязан отказать (без домена и настроек моста нет). Этот отказ — ожидаемый; прочие — нет.
+        if [ "$q" = tgws ] && [ "$r" != 0 ] &&
+           [ "$(printf '%s\n' "$o" | grep -c '^FAIL')" = 1 ] &&
+           printf '%s\n' "$o" | grep -q '^FAIL вид tgws: хук check принимает годные ключи {}$' &&
+           printf '%s\n' "$o" | grep -q 'нужен domain, непустой domains или default_domains'; then
+            echo "libs-test: tgws на заглушке без настроек плагина: check({}) отказывает по задумке (нужен домен)"
+            r=0
+        fi
         check "SDK steer-2.1: плагин $q совместим с ядром (tests/compat/run.sh --steer)" "0" "$r"
         [ "$r" = 0 ] || printf '%s\n' "$o" | grep -A1 '^FAIL' | sed 's/^/    /'
     done

@@ -1,4 +1,4 @@
-/* Минимальный клиент HTTP/2 на один поток. Зачем и с какими границами — в h2.c. */
+/* Состояние потока HTTP/2. Зачем и с какими границами — в h2.c. */
 #ifndef STEER_H2_H
 #define STEER_H2_H
 #include <stdint.h>
@@ -102,10 +102,8 @@ struct h2 {
      * было правдой ровно до packet-up: там выгрузка идёт чередой коротких запросов, а номер
      * потока HTTP/2 переиспользовать нельзя — он растёт на два (RFC 7540 §5.1.1).
      *
-     * Одновременно открытым поток по-прежнему ОДИН. Мультиплексора здесь нет и не
-     * появилось: запросы идут друг за другом, каждый закрывается прежде, чем откроется
-     * следующий, и планировать окна между потоками не нужно. Кадры, опоздавшие от уже
-     * закрытого потока, узнаются по номеру и отбрасываются — см. разбор заголовка кадра. */
+     * В прямом режиме packet-up здесь состояние последнего запроса.
+     * При xmux у каждого открытого запроса отдельная struct h2. */
     uint32_t sid;
     /* Потоки, которые мы открыли и ответ на которые не закончился (END_STREAM или RST_STREAM от
      * сервера), по номерам, до H2_OPEN_MAX. packet-up оставляет запрос каждого куска открытым до
@@ -133,9 +131,20 @@ struct h2 {
 #define UA_CHROME \
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
     "Chrome/" UA_CHROME_MAJOR ".0.0.0 Safari/537.36"
+#define UA_FIREFOX \
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+#define UA_EDGE UA_CHROME "Edg/" UA_CHROME_MAJOR ".0.0.0"
 #define UA_CH_CHROME \
     "\"Google Chrome\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
     "\", \"Not)A;Brand\";v=\"24\""
+
+#define UA_SAFARI \
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " \
+    "Version/26.6 Safari/605.1.15"
+#define UA_CH_EDGE \
+    "\"Microsoft Edge\";v=\"" UA_CHROME_MAJOR "\", \"Chromium\";v=\"" UA_CHROME_MAJOR \
+    "\", \"Not)A;Brand\";v=\"24\""
+#define UA_CURL "curl/8.20.0"
 
 /* Сколько места обязан дать вызывающий h2_read. В одной записи TLS приезжает до 16384
  * байт, и все они могут оказаться телом DATA — плюс перенесённый обрывок заголовка.
@@ -152,6 +161,10 @@ struct h2 {
 int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
              const char *path, const char *content_type, const char *referer);
 
+/* Постоянный POST gRPC с выбранным User-Agent. */
+int h2_grpc(struct h2 *h, const struct h2_io *io, const char *authority,
+            const char *path, const char *user_agent);
+
 /* То же, но с выбором метода и с возможностью сразу закрыть свою половину потока.
  * end_stream нужен GET: у него нет тела, и сервер ждёт END_STREAM прямо на HEADERS. */
 int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
@@ -165,13 +178,11 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
 int h2_next(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method);
 
-/* Короткий запрос с метаданными и данными в заголовках. Список заканчивается именем NULL.
- * В обоих случаях HEADERS закрывает запрос сразу, без DATA. */
+/* Браузерный запрос xhttp: io для первого запроса, NULL для следующего. Список
+ * дополнительных полей заканчивается именем NULL. end_stream означает отсутствие DATA. */
 struct h2_header { const char *name, *value; };
-int h2_start_header_only(struct h2 *h, const struct h2_io *io, const char *authority,
-                         const char *path, int method, const struct h2_header *headers);
-int h2_next_header_only(struct h2 *h, const char *authority, const char *path,
-                        int method, const struct h2_header *headers);
+int h2_packet(struct h2 *h, const struct h2_io *io, const char *authority, const char *path,
+              const char *referer, int method, int end_stream, const struct h2_header *headers);
 
 /* Закрыть свою половину текущего потока: пустой DATA с END_STREAM. */
 int h2_end_stream(struct h2 *h);
@@ -190,6 +201,14 @@ long h2_room(const struct h2 *h);
  * влезает в запись, и тогда за один вызов отдаётся всё, что пришло. */
 int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got);
 
+/* Внутренний интерфейс владельца XHTTP. В feed передаётся ровно
+ * один кадр с заголовком, out вмещает H2_MIN_READ_CAP. */
+#define H2_MUX_WINDOW 65535
+int h2_mux_begin(struct h2 *h, const struct h2_io *io);
+int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
+                unsigned char *out, size_t *got);
+int h2_mux_control(struct h2 *h, unsigned type, uint32_t sid, uint32_t value);
+void h2_restore_error(int status, const char *why);
 const char *h2_strerror(int rc);
 
 #endif

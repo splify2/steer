@@ -263,7 +263,8 @@ static int file_open(const char *path, struct srs_file *f, struct stat *st, stru
     const unsigned char *z = f->map + 4;
     size_t zn = f->size - 4;
     unsigned cmf = z[0], flg = z[1];
-    if (zn < 6 || (cmf & 0x0F) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
+    if (zn < 6 || (cmf & 0x0F) != 8 || (cmf >> 4) > 7 ||
+        ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
         file_close(f);
         return errf(e, path, "тело сжато не zlib-ом (CMF %02x FLG %02x)", cmf, flg);
     }
@@ -339,10 +340,11 @@ static uint64_t rd_uvarint(struct rd *r) {
     for (;;) {
         const unsigned char *q = rd_take(r, 1);
         if (!q) return 0;
+        /* В десятом байте помещается только старший бит числа. */
+        if (shift == 63 && *q > 1) { r->err = 1; return 0; }
         v |= (uint64_t)(*q & 0x7F) << shift;
         if (!(*q & 0x80)) return v;
         shift += 7;
-        if (shift > 63) { r->err = 1; return 0; }  /* больше 64 бит — не наш файл */
     }
 }
 
@@ -365,6 +367,7 @@ static int rd_finish(struct rd *r, const char *path, struct err *e) {
         return errf(e, path, k > 0 ? "после разбора остались байты" : "тело не распаковалось");
     unsigned long at = r->ps.incnt;
     if (at + 4 > r->zlen) return errf(e, path, "нет контрольной суммы zlib");
+    if (at + 4 < r->zlen) return errf(e, path, "лишние байты после контрольной суммы zlib");
     const unsigned char *t = r->zbody + at;
     unsigned long want = ((unsigned long)t[0] << 24) | ((unsigned long)t[1] << 16) |
                          ((unsigned long)t[2] << 8) | t[3];
@@ -758,13 +761,14 @@ static int scan_default(struct rd *r, struct drule *d) {
         }
         case IT_PACKAGE_NAME: {
             uint64_t n = rd_uvarint(r);
-            if (r->err || n > 100000u) { r->err = 1; return -1; }
+            /* Пустой фильтр приложения не должен стать правилом «весь трафик». */
+            if (r->err || !n || n > 100000u) { r->err = 1; return -1; }
             d->items |= G_PKG;
             for (uint64_t i = 0; i < n; i++) {
                 uint64_t l = rd_uvarint(r);
                 if (r->err || l > MAX_STR) { r->err = 1; return -1; }
                 const unsigned char *q = rd_take(r, (size_t)l);
-                if (!q) return -1;
+                if (!q || !l || memchr(q, 0, (size_t)l)) { r->err = 1; return -1; }
                 if (d->pkg_n == d->pkg_cap) {
                     size_t cap = d->pkg_cap ? d->pkg_cap * 2 : 16;
                     char **v = realloc(d->pkg, cap * sizeof(*v));
@@ -870,7 +874,8 @@ static struct lnode *scan_rule(struct rd *r, int depth, uint32_t *occ, size_t *l
     }
     if (kind == 1) {
         n->logical = 1;
-        n->mode = rd_u8(r) ? 1 : 0;
+        n->mode = rd_u8(r);
+        if (n->mode > 1) { r->err = 1; lnode_free(n); return NULL; }
         uint64_t cnt = rd_uvarint(r);
         if (r->err || cnt > 100000u) { r->err = 1; lnode_free(n); return NULL; }
         /* Каждый ребёнок — узел бюджета: объявленное число сверх остатка отвергается до calloc,
@@ -1073,6 +1078,9 @@ static void conj_init(struct conj *c) {
 
 static int conj_pos(struct conj *c, const struct drule *d) {
     if (d->drop) { c->why |= d->drop; return -1; }
+    /* Если из группы назначений сняты все элементы, правило невыполнимо.
+     * Без этой проверки один оставшийся package_name стал бы SRS_C_ALL. */
+    if (d->skip && !d->has) { c->why |= d->skip; return -1; }
     if (!c->npos++) c->first = d;
     c->pm &= pm_of(d);
     if (d->items & G_PORT) {
@@ -1209,7 +1217,9 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
         s->cl = n;
         s->cl_cap = cap;
     }
-    struct srs_clause *d = &s->cl[s->cl_n];
+    /* С этого места set_free отвечает и за частично заполненную клаузу. */
+    uint32_t idx = (uint32_t)s->cl_n++;
+    struct srs_clause *d = &s->cl[idx];
     *d = *c;
     d->src = NULL;
     d->pkg = NULL;
@@ -1222,10 +1232,10 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
     if (c->pkg_n) {
         char **p = calloc(c->pkg_n, sizeof(*p));
         if (!p) return OCC_NONE;
-        for (size_t i = 0; i < c->pkg_n; i++) p[i] = strdup(c->pkg[i]);
         d->pkg = (const char *const *)p;
+        for (size_t i = 0; i < c->pkg_n; i++)
+            if (!(p[i] = strdup(c->pkg[i]))) return OCC_NONE;
     }
-    uint32_t idx = (uint32_t)s->cl_n++;
     if (mergeable) {
         if ((s->cl_n) * 2 > s->hash_cap && hash_grow(s) != 0) return OCC_NONE;
         size_t k = clause_hash(d) & (s->hash_cap - 1);
@@ -1448,7 +1458,7 @@ static struct srs_set *prescan(const char *path, struct err *e) {
 /* ---- кэш разборов ------------------------------------------------------------------------
  * Один файл спрашивают несколько мест одного процесса — группы компилятора, имена наборов
  * (group_set_name), резолвер, проверка размеров. Разбор делается один раз, пока файл не
- * изменился: смену выдают размер, время изменения и inode (обновление списков пишет файл
+ * изменился: смену выдают устройство, inode, размер и время (обновление списков пишет файл
  * заново и переименовывает). */
 #define SRS_CACHE 128
 static struct srs_set *g_cache[SRS_CACHE];
@@ -1467,14 +1477,18 @@ void srs_cache_drop(void) {
     g_cache_n = 0;
 }
 
+static int same_file(const struct srs_set *s, const struct stat *st) {
+    return s->dev == st->st_dev && s->ino == st->st_ino && s->size == st->st_size &&
+           s->mtime.tv_sec == st->st_mtim.tv_sec && s->mtime.tv_nsec == st->st_mtim.tv_nsec;
+}
+
 int srs_open(const char *path, const struct srs_set **out, struct err *e) {
     struct stat st;
     if (stat(path, &st) != 0) return errf(e, path, "не открылся (%s)", strerror(errno));
     for (size_t i = 0; i < g_cache_n; i++) {
         struct srs_set *c = g_cache[i];
         if (strcmp(c->path, path) != 0) continue;
-        if (c->dev == st.st_dev && c->ino == st.st_ino && c->size == st.st_size &&
-            c->mtime.tv_sec == st.st_mtim.tv_sec && c->mtime.tv_nsec == st.st_mtim.tv_nsec) {
+        if (same_file(c, &st)) {
             c->refs++;
             *out = c;
             return 0;
@@ -1914,8 +1928,7 @@ int srs_walk(const struct srs_set *s, unsigned want, const uint8_t *sel,
     /* Файл сменился между проходами (обновление списков переименовало новый поверх) — номера
      * клауз первого прохода к нему не относятся, и отдать элементы по ним значило бы разложить
      * их не туда. Отказ; следующий вызов srs_open разберёт новый файл. */
-    if (st.st_ino != s->ino || st.st_size != s->size || st.st_mtim.tv_sec != s->mtime.tv_sec ||
-        st.st_mtim.tv_nsec != s->mtime.tv_nsec) {
+    if (!same_file(s, &st)) {
         file_close(&f);
         return errf(e, s->path, "файл изменился во время чтения — повторите");
     }
@@ -2096,19 +2109,19 @@ int l4_from_text(const char *s, size_t len, struct l4match *m) {
     else return -1;
     i = 3;
     while (i < len) {
-        if (s[i] != '/' && s[i] != '+') return -1;
+        if (s[i] != (m->ports_n ? '+' : '/')) return -1;
         i++;
-        unsigned long lo = 0, hi;
         size_t st = i;
-        while (i < len && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (unsigned long)(s[i++] - '0');
-        if (i == st || lo > 65535) return -1;
-        hi = lo;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        long lo = port_text((const unsigned char *)s + st, i - st);
+        if (lo < 0) return -1;
+        long hi = lo;
         if (i < len && s[i] == '-') {
             i++;
             st = i;
-            hi = 0;
-            while (i < len && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (unsigned long)(s[i++] - '0');
-            if (i == st || hi > 65535 || hi < lo) return -1;
+            while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+            hi = port_text((const unsigned char *)s + st, i - st);
+            if (hi < lo) return -1;
         }
         if (m->ports_n >= L4_PORTS_MAX) return -1;
         m->ports[m->ports_n].lo = (unsigned short)lo;

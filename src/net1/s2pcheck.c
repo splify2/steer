@@ -17,6 +17,11 @@
 #include <unistd.h>
 
 #include "s2pnet.h"
+#if defined(STEER_NET1_PLUGIN_vless)
+#include "sublink.h"
+#elif defined(STEER_NET1_PLUGIN_warpbox)
+#include "wbjson.h"
+#endif
 
 __attribute__((constructor)) static void s2p_net_check(void) {
     const struct s2p_net_abi *a = s2p_net_abi();
@@ -30,6 +35,19 @@ __attribute__((constructor)) static void s2p_net_check(void) {
                 "(отпечаток %016llx, у плагина %016llx) — нужны net1 и плагин одной ветки ABI\n",
                 a->version, (unsigned long long)a->fingerprint,
                 (unsigned long long)s2p_net_fingerprint_calc());
+        exit(2);
+    }
+    /* Новые ссылки ABI 1.9 слабые только у потребителя. Так даже при немедленном
+     * связывании со старой net1 успевает сработать отказ по minor выше. При
+     * подходящем minor отсутствие нужного символа тоже отсекаем до пробы и main. */
+    const char *missing = NULL;
+#if defined(STEER_NET1_PLUGIN_vless)
+    if (!SL_FULL) missing = "s2p_SL_FULL";
+#elif defined(STEER_NET1_PLUGIN_warpbox)
+    if (!wb_json_string) missing = "s2p_wb_json_string";
+#endif
+    if (missing) {
+        fprintf(stderr, "steer: библиотека net1 %s неполна (нет %s) — обновите net1\n", a->version, missing);
         exit(2);
     }
     const char *probe = getenv("STEER_LIB_PROBE");

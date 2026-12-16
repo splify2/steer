@@ -3,11 +3,24 @@
  * стенд собирается без библиотек и без сети), а здесь сокет и есть предмет. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
 #include "xsstream.h"
+
+_Thread_local uint64_t xs_probe_deadline;
+int xs_stream_timeout(int ms) {
+    if (!xs_probe_deadline || ms<=0) return ms;
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    uint64_t now=(uint64_t)t.tv_sec*1000000+(uint64_t)t.tv_nsec/1000;
+    if (now>=xs_probe_deadline) return 0;
+    uint64_t left=(xs_probe_deadline-now)/1000;
+    return left<(unsigned)ms ? (int)left : ms;
+}
 
 void xs_stream_init(struct xs_stream *st, int fd) {
     memset(st, 0, sizeof(*st));
@@ -44,9 +57,26 @@ int xs_stream_flush(struct xs_stream *st) {
     return 1;
 }
 
+int xs_stream_stage(struct xs_stream *st,const uint8_t *rec,size_t n) {
+    if (st->dead || st->woff || !n || n>XS_STREAM_REC_MAX ||
+        n>sizeof st->wpend-st->wn || n>UINT64_MAX-st->tx_off) {
+        st->dead=1;
+        return -1;
+    }
+    uint8_t *dst=st->wpend+st->wn;
+    /* Одиночный IP начинается за пропущенным заголовком пачки. */
+    if (rec!=dst) memmove(dst,rec,n);
+    st->wn+=n;
+    st->tx_off+=n;
+    return 0;
+}
+
 int xs_stream_send(struct xs_stream *st, const uint8_t *rec, size_t n) {
     if (st->dead) return -1;
-    if (!n || n > XS_STREAM_REC_MAX) return -1;
+    if (!n || n > XS_STREAM_REC_MAX || n > UINT64_MAX - st->tx_off) {
+        st->dead = 1;
+        return -1;
+    }
     int f = xs_stream_flush(st);
     if (f < 0) return -1;
     if (f == 0) return -2;                       /* прошлая запись ещё в дороге */
@@ -67,24 +97,31 @@ int xs_stream_send(struct xs_stream *st, const uint8_t *rec, size_t n) {
 
 int xs_stream_write_raw(struct xs_stream *st, const uint8_t *b, size_t n) {
     if (st->dead) return -1;
+    if (xs_stream_busy(st) || n > UINT64_MAX - st->tx_off) goto fail;
     size_t off = 0;
-    int spins = 0;
+    struct timespec begin, now;
+    if (clock_gettime(CLOCK_MONOTONIC,&begin)) goto fail;
     while (off < n) {
         ssize_t r = st_write(st, b + off, n - off);
         if (r < 0) return -1;
-        if (r == 0) {
-            /* Очередь сокета переполнена на РУКОПОЖАТИИ. Это почти невозможно (записи
-             * рукопожатия — два килобайта на пустом соединении), поэтому здесь не цикл с
-             * poll, а предел попыток: висеть в надежде на место в очереди хуже, чем
-             * признать соединение негодным и поднять его заново. */
-            if (++spins > 64) { st->dead = 1; return -1; }
-            continue;
-        }
-        spins = 0;
         off += (size_t)r;
+        if (off == n) break;
+        if (clock_gettime(CLOCK_MONOTONIC,&now)) goto fail;
+        long ms = 5000 - (long)(now.tv_sec-begin.tv_sec)*1000 -
+                  (now.tv_nsec-begin.tv_nsec)/1000000;
+        if (ms <= 0) goto fail;
+        if (!r) {
+            struct pollfd fd = { .fd=st->fd, .events=POLLOUT };
+            int rc = poll(&fd,1,xs_stream_timeout((int)ms));
+            if (rc<0 && errno==EINTR) continue;
+            if (rc<=0 || !(fd.revents & POLLOUT)) goto fail;
+        }
     }
     st->tx_off += n;
     return 0;
+fail:
+    st->dead = 1;
+    return -1;
 }
 
 /* ---- приём ------------------------------------------------------------------ */
@@ -119,7 +156,7 @@ static int st_fill(struct xs_stream *st) {
 
 int xs_stream_peek(struct xs_stream *st, size_t n, const uint8_t **p) {
     if (st->dead) return -1;
-    if (!n || n > XS_STREAM_REC_MAX) return -1;
+    if (!n || n > XS_STREAM_REC_MAX || n > UINT64_MAX - st->rx_off) return -1;
     while (st->rn - st->roff < n) {
         int f = st_fill(st);
         if (f < 0) return -1;
@@ -150,7 +187,7 @@ int xs_stream_recv(struct xs_stream *st, const uint8_t **hdr, const uint8_t **bo
     /* Пустая запись (keepalive) это тег без нагрузки, то есть ровно XS_TAG. Меньше — не наша
      * запись; больше предела — тоже: восемь килобайт пишет в одну запись настоящий xhttp, и
      * принимать больше значило бы принимать то, чего сами не отправляем. */
-    if (n < XS_TAG || n > XS_MAX_RECORD + XS_TAG) return -2;
+    if (n < XS_TAG || n > XS_MAX_RECORD) return -2;
     rc = xs_stream_peek(st, XS_REC_HDR + n, &h);
     if (rc <= 0) return rc;
     *rel = st->rx_off;

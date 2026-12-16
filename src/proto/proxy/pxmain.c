@@ -15,8 +15,10 @@
 #include "evline.h"
 #include "jsonw.h"
 #include "pool.h"
+#include "poolstart.h"
 
 #include "pktun.h"
+#include "device_name.h"
 #include "pxcmd.h"
 
 #define LOG_W2 "steer[warn]: "
@@ -51,6 +53,7 @@ static enum px_proto proto_of_kind(const char *kind) {
 
 /* Выход — из {conf}: ключи вида проверены схемой манифеста, сочетания — pk_tun_check. */
 static struct pk_tun g_t;
+static const char *node_name_at(size_t i) { return g_nodes[i].name; }
 
 static int load_nodes(const struct pk_out *o, size_t *cnt, struct px_sub_stats *st) {
     char err[400];
@@ -65,7 +68,9 @@ static int load_nodes(const struct pk_out *o, size_t *cnt, struct px_sub_stats *
     vless_set_insecure(g_t.insecure);
     if (g_t.insecure)
         fprintf(stderr, LOG_W2 "выход %s: insecure — сертификат узлов security=tls НЕ проверяется\n", o->tun.name);
-    return load_nodes_file(g_t.sub_file, want, cnt, st);
+    int rc = load_nodes_file(g_t.sub_file, want, cnt, st);
+    if (!rc) pk_nodes_resolve(&g_t, *cnt, node_name_at);
+    return rc;
 }
 
 /* Метка сокетов к узлам — до соединения (как у vless): проба и туннель идут одним путём (over). */
@@ -105,7 +110,9 @@ static void node_json(const struct px_node *n, int index, const struct node_excl
 /* exclude, exclude_name (proxy_cfg.excl): исключённые уходят из кандидатов, номера не сдвигаются.
  * Одна функция на подъём и на `proxy-probe`. */
 /* Проверка узла наперегонки (pool_race_first, I-535). Рукопожатие в мс несёт строка why. */
+static struct pool_start_checks startup;
 static int px_race_probe(void *arg, int id, char *why, size_t n) {
+    pool_start_check(&startup);
     int hs = 0;
     int rc = px_probe(&((const struct px_node *)arg)[id], 8, why, n, &hs);
     if (rc == 0) snprintf(why, n, "рукопожатие %d мс", hs);
@@ -151,12 +158,13 @@ int cmd_proxy_nodes(const struct pk_out *po, const char *out_name, int insecure)
     jsonw_str(stdout, by_file ? "" : out_name);
     printf(",\"sub_file\":");
     jsonw_str(stdout, by_file ? out_name : o->sub_file);
-    size_t chosen_n = o ? o->nodes_n : 0;
-    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->nodes[0] : -1);
-    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->nodes[i]);
+    size_t chosen_n = o ? o->chosen_n : 0;
+    printf(",\"node\":%d,\"chosen\":[", chosen_n == 1 ? o->chosen[0] : -1);
+    for (size_t i = 0; i < chosen_n; i++) printf("%s%d", i ? "," : "", o->chosen[i]);
     printf("],\"usable\":%zu,\"skipped\":%zu,\"foreign\":%zu,\"nodes\":[", cnt, st.skipped, st.foreign);
     for (size_t i = 0; i < cnt; i++) { if (i) putchar(','); node_json(&g_nodes[i], (int)i, o ? &o->excl : NULL); }
     printf("]");
+    pk_missing_names(o, stdout, 1);
     skipped_json(&st);
     printf("}\n");
     return 0;
@@ -177,6 +185,7 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     if (!cnt) {
         printf("{\"ok\":false,\"error\":\"в подписке нет пригодных узлов\",\"skipped\":%zu,\"foreign\":%zu",
                st.skipped, st.foreign);
+        pk_missing_names(o, stdout, 1);
         skipped_json(&st);
         printf("}\n");
         return 1;
@@ -189,10 +198,15 @@ int cmd_proxy_probe(const struct pk_out *po, const char *out_name, int node, int
     else if (by_file) { for (size_t i = 0; i < cnt; i++) sel[sel_n++] = (int)i; }
     else {
         sel_n = pk_node_list(o, cnt, sel, cap);
-        if (!sel_n) { printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"}\n", cnt); return 1; }
+        if (!sel_n) {
+            printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, пригодных всего %zu\"", cnt);
+            pk_missing_names(o, stdout, 1); puts("}");
+            return 1;
+        }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
         if (!sel_n) {
-            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name или only\"}\n");
+            printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или only_name\"");
+            pk_missing_names(o, stdout, 1); puts("}");
             return 1;
         }
     }
@@ -250,8 +264,8 @@ static int px_pool_probe(const void *node, int timeout_s, char *why, size_t why_
 }
 static const char *px_pool_name(const void *node) { return ((const struct px_node *)node)->name; }
 
-static const char *g_race_out;
 static void px_race_start(void *arg, int id, size_t k, size_t n) {
+    startup.phase = POOL_START_LAUNCH;
     (void)arg; (void)id;
     px_probe_report("running", (int)k, (int)n);
     evline_emit("node", "n", EVLINE_INT, (long)k, "total", EVLINE_INT, (long)n, (const char *)NULL);
@@ -261,6 +275,8 @@ static void px_race_fail(void *arg, int id, const char *why) {
 }
 
 int cmd_proxy(const struct pk_out *po) {
+    if (device_name_reserved(po->tun.device))
+        pk_fail(DEVICE_RESERVED_MSG, po->tun.name, po->tun.device);
     evline_open();
     const char *out_name = po->tun.name;
     size_t cnt = 0;
@@ -279,6 +295,7 @@ int cmd_proxy(const struct pk_out *po) {
                      "сверяет — уберите ключ");
     }
     struct px_node *nodes = g_nodes;
+    pk_missing_names(o, stderr, 0);
     if (!cnt) {
         px_probe_report("failed", 0, 0);
         evline_emit("down", "why", EVLINE_STR, "в подписке нет пригодных узлов", (const char *)NULL);
@@ -293,8 +310,8 @@ int cmd_proxy(const struct pk_out *po) {
     int *sel = sel_alloc(o, cnt, &cap);
     size_t sel_n = pk_node_list(o, cnt, sel, cap);
     if (!sel_n) {
-        px_probe_report("no_such_node", o->nodes_n ? o->nodes[0] : -1, (int)cnt);
-        evline_emit("nonode", "node", EVLINE_INT, (long)(o->nodes_n ? o->nodes[0] : -1),
+        px_probe_report("no_such_node", o->chosen_n ? o->chosen[0] : -1, (int)cnt);
+        evline_emit("nonode", "node", EVLINE_INT, (long)(o->chosen_n ? o->chosen[0] : -1),
                     "total", EVLINE_INT, (long)cnt, (const char *)NULL);
         fprintf(stderr, LOG_W2 "выбранных узлов нет в подписке (пригодных всего %zu) — проверьте nodes\n", cnt);
         return 1;
@@ -304,8 +321,8 @@ int cmd_proxy(const struct pk_out *po) {
     if (!sel_n) {
         px_probe_report("all_excluded", 0, (int)before);
         evline_emit("excluded", "total", EVLINE_INT, (long)before, (const char *)NULL);
-        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name или only — проверьте "
+        evline_emit("down", "why", EVLINE_STR, "все узлы-кандидаты исключены exclude, exclude_name, only или only_name", (const char *)NULL);
+        fprintf(stderr, LOG_W2 "все %zu узлов-кандидатов исключены exclude, exclude_name, only или only_name — проверьте "
                         "исключение и подписку\n", before);
         return 1;
     }
@@ -314,7 +331,6 @@ int cmd_proxy(const struct pk_out *po) {
     else {
         /* Кандидаты — наперегонки (pool_race_first, I-535), как у VLESS. */
         char why[256];
-        g_race_out = out_name;
         struct pool_race pr = { .n = sel_n, .ids = sel, .probe = px_race_probe, .arg = nodes,
                                 .on_start = px_race_start, .on_fail = px_race_fail };
         chosen = pool_race_first(&pr, why, sizeof why);
@@ -322,8 +338,10 @@ int cmd_proxy(const struct pk_out *po) {
     }
     if (chosen < 0) {
         px_probe_report("failed", 0, (int)sel_n);
-        evline_emit("down", "why", EVLINE_STR, "ни один узел подписки не отвечает", (const char *)NULL);
-        fprintf(stderr, LOG_W2 "ни один узел подписки не отвечает\n");
+        char msg[POOL_START_REASON_CAP];
+        const char *reason = pool_start_down(&startup, sel_n, msg);
+        evline_emit("down", "why", EVLINE_STR, reason, (const char *)NULL);
+        fprintf(stderr, LOG_W2 "не удалось выбрать узел: %s\n", reason);
         return 1;
     }
     /* Пул узлов (src/tunnel/pool.c), как у vless: первый активный — выбранный здесь, остальные
