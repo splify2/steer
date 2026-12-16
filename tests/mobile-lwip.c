@@ -186,6 +186,19 @@ void mobile_lwip_peer(int fd,int v6,const uint8_t *data,size_t len) {
     for (size_t i=0;i<len;) {
         ssize_t n=lwip_recv(sock,buf,sizeof buf,0);
         assert(n>0 && (size_t)n<=len-i && !memcmp(buf,data+i,(size_t)n));
+#ifdef STEER_MOBILE_FLOW
+        if (i<len/2 && i+(size_t)n>=len/2) {
+            /* Pause the owner between packets of an established connection.
+             * A prior framework read returns after the wake notification. */
+            assert(!pthread_mutex_lock(&flow_lock));
+            uint64_t late=steer_packet_read_begin(flow);
+            uint64_t wake=steer_packet_flow_suspend(flow);
+            assert(late && wake && !steer_packet_flow_resume(flow,wake,1500));
+            assert(steer_packet_read_complete(flow,late,NULL,0)==STEER_PACKET_STALE);
+            assert(!pthread_mutex_unlock(&flow_lock));
+            printf("PASS packetFlow sleep/wake on established IPv%d TCP\n",v6?6:4);
+        }
+#endif
         i+=(size_t)n;
     }
     assert(!pthread_join(writer,NULL));

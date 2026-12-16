@@ -13,7 +13,7 @@ struct steer_packet_flow {
     struct slot incoming[STEER_MOBILE_BATCH], outgoing[STEER_MOBILE_BATCH];
     size_t mtu, first, received, pending;
     uint64_t serial, read, write;
-    int running;
+    enum { STOPPED, RUNNING, SUSPENDED } state;
 };
 static void wipe(void *ptr,size_t len) {
     volatile uint8_t *p=ptr;
@@ -35,33 +35,47 @@ static void store(struct slot *to,struct steer_mobile_packet p) {
     to->length=p.length;
     to->family=p.family;
 }
+static int valid_mtu(size_t mtu) { return mtu>=1280 && mtu<=STEER_MOBILE_MTU; }
 size_t steer_packet_flow_bytes(void) { return sizeof(struct steer_packet_flow); }
 struct steer_packet_flow *steer_packet_flow_create(size_t mtu) {
-    if (mtu<1280 || mtu>STEER_MOBILE_MTU) return NULL;
+    if (!valid_mtu(mtu)) return NULL;
     struct steer_packet_flow *f=calloc(1,sizeof *f);
     if (f) f->mtu=mtu;
     return f;
 }
 int steer_packet_flow_start(struct steer_packet_flow *f) {
     if (!f || f->serial==UINT64_MAX) return STEER_PACKET_INVALID;
-    if (f->running) return STEER_PACKET_BUSY;
-    f->running=1;
+    if (f->state!=STOPPED) return STEER_PACKET_BUSY;
+    f->state=RUNNING;
     return STEER_PACKET_OK;
 }
 void steer_packet_flow_stop(struct steer_packet_flow *f) {
     if (!f) return;
-    f->running=0;
+    f->state=STOPPED;
     wipe(f->incoming,sizeof f->incoming);
     wipe(f->outgoing,sizeof f->outgoing);
     f->read=f->write=0;
     f->first=f->received=f->pending=0;
+}
+uint64_t steer_packet_flow_suspend(struct steer_packet_flow *f) {
+    if (!f || f->state!=RUNNING || f->serial>=UINT64_MAX-1) return 0;
+    steer_packet_flow_stop(f);
+    f->state=SUSPENDED;
+    return ++f->serial;
+}
+int steer_packet_flow_resume(struct steer_packet_flow *f,uint64_t token,size_t mtu) {
+    if (!f || f->state!=SUSPENDED || !token || token!=f->serial) return STEER_PACKET_STALE;
+    if (!valid_mtu(mtu)) return STEER_PACKET_INVALID;
+    f->mtu=mtu;
+    f->state=RUNNING;
+    return STEER_PACKET_OK;
 }
 void steer_packet_flow_destroy(struct steer_packet_flow *f) {
     steer_packet_flow_stop(f);
     free(f);
 }
 uint64_t steer_packet_read_begin(struct steer_packet_flow *f) {
-    if (!f || !f->running || f->read || f->received || f->serial==UINT64_MAX) return 0;
+    if (!f || f->state!=RUNNING || f->read || f->received || f->serial==UINT64_MAX) return 0;
     return f->read=++f->serial;
 }
 int steer_packet_read_complete(struct steer_packet_flow *f,uint64_t token,
@@ -88,7 +102,7 @@ int steer_packet_read_vectors(struct steer_packet_flow *f,uint64_t token,
     return steer_packet_read_complete(f,token,count ? batch : NULL,count);
 }
 int steer_packet_pop(struct steer_packet_flow *f,uint8_t *out,size_t cap,size_t *len,int *family) {
-    if (!f || !f->running) return STEER_PACKET_STALE;
+    if (!f || f->state!=RUNNING) return STEER_PACKET_STALE;
     if (!f->received) return STEER_PACKET_BUSY;
     struct slot *s=&f->incoming[f->first];
     if (!out || !len || !family || cap<s->length) return STEER_PACKET_INVALID;
@@ -101,7 +115,7 @@ int steer_packet_pop(struct steer_packet_flow *f,uint8_t *out,size_t cap,size_t 
     return STEER_PACKET_OK;
 }
 int steer_packet_push(struct steer_packet_flow *f,struct steer_mobile_packet p) {
-    if (!f || !f->running) return STEER_PACKET_STALE;
+    if (!f || f->state!=RUNNING) return STEER_PACKET_STALE;
     if (f->write || f->pending==STEER_MOBILE_BATCH) return STEER_PACKET_BUSY;
     if (!packet_ok(p,f->mtu)) return STEER_PACKET_INVALID;
     store(&f->outgoing[f->pending++],p);
@@ -110,7 +124,7 @@ int steer_packet_push(struct steer_packet_flow *f,struct steer_mobile_packet p) 
 uint64_t steer_packet_write_begin(struct steer_packet_flow *f,
                                   struct steer_mobile_packet batch[STEER_MOBILE_BATCH],size_t *n) {
     if (n) *n=0;
-    if (!f || !f->running || !batch || !n || !f->pending || f->write || f->serial==UINT64_MAX) return 0;
+    if (!f || f->state!=RUNNING || !batch || !n || !f->pending || f->write || f->serial==UINT64_MAX) return 0;
     for (size_t i=0;i<f->pending;++i) {
         struct slot *s=&f->outgoing[i];
         batch[i]=(struct steer_mobile_packet){s->bytes,s->length,s->family};

@@ -4,6 +4,45 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+
+static void sleep_wake(struct steer_packet_flow *f, struct steer_mobile_packet small) {
+    uint8_t bytes[1500]={0x45,0,0x05,0xdc};
+    struct steer_mobile_packet full={bytes,sizeof bytes,AF_INET};
+    struct steer_mobile_packet batch[STEER_MOBILE_BATCH];
+    size_t count,length;
+    int family;
+    uint64_t read=steer_packet_read_begin(f);
+    assert(read && !steer_packet_push(f,full));
+    uint64_t write=steer_packet_write_begin(f,batch,&count);
+    assert(write && count==1);
+    uint64_t wake=steer_packet_flow_suspend(f);
+    assert(wake && !steer_packet_flow_suspend(f) && !steer_packet_read_begin(f));
+    assert(steer_packet_flow_start(f)==STEER_PACKET_BUSY);
+    assert(steer_packet_push(f,small)==STEER_PACKET_STALE);
+    assert(steer_packet_flow_resume(f,wake,1279)==STEER_PACKET_INVALID);
+    assert(!steer_packet_flow_resume(f,wake,1280));
+    assert(steer_packet_flow_resume(f,wake,1500)==STEER_PACKET_STALE);
+    assert(!steer_packet_write_begin(f,batch,&count) && count==0);
+    assert(steer_packet_push(f,full)==STEER_PACKET_INVALID);
+    assert(!steer_packet_push(f,small));
+    uint64_t current=steer_packet_write_begin(f,batch,&count);
+    uint64_t next=steer_packet_read_begin(f);
+    assert(next && current && count==1);
+    assert(steer_packet_write_complete(f,write,0)==STEER_PACKET_STALE);
+    assert(steer_packet_read_complete(f,read,&full,1)==STEER_PACKET_STALE);
+    assert(!steer_packet_write_complete(f,current,1));
+    assert(!steer_packet_read_complete(f,next,&small,1));
+    wake=steer_packet_flow_suspend(f);
+    assert(wake);
+    steer_packet_flow_stop(f);
+    assert(steer_packet_flow_resume(f,wake,1500)==STEER_PACKET_STALE);
+    assert(!steer_packet_flow_start(f));
+    uint64_t fresh=steer_packet_flow_suspend(f);
+    assert(fresh && steer_packet_flow_resume(f,wake,1500)==STEER_PACKET_STALE);
+    assert(!steer_packet_flow_resume(f,fresh,1500));
+    assert(steer_packet_pop(f,bytes,sizeof bytes,&length,&family)==STEER_PACKET_BUSY);
+}
+
 int main(void) {
     uint8_t v4[20]={0x45,0,0,20},v6[41]={0x60,0,0,0,0,1},out[2048];
     struct steer_mobile_packet a={v4,sizeof v4,AF_INET}, b={v6,sizeof v6,AF_INET6};
@@ -14,6 +53,7 @@ int main(void) {
     struct steer_packet_flow *f=steer_packet_flow_create(1500);
     assert(f && !steer_packet_read_begin(f) && !steer_packet_flow_start(f));
     for (int i=0;i<256;i++) {
+        sleep_wake(f,b);
         uint64_t read=steer_packet_read_begin(f);
         assert(read && !steer_packet_read_begin(f));
         batch[0]=a;
@@ -63,6 +103,6 @@ int main(void) {
         assert(!steer_packet_flow_start(f));
     }
     steer_packet_flow_destroy(f);
-    printf("PASS packet flow: 256 restarts, bounded batches, late callbacks and failed writes, %zu bytes\n",
+    printf("PASS packet flow: 256 sleep/wake cycles, MTU changes, restarts, stale callbacks, failed writes, %zu bytes\n",
            steer_packet_flow_bytes());
 }

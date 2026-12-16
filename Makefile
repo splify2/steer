@@ -1805,6 +1805,11 @@ windows-iocp-build:
 	    experimental/windows/iocp_endpoint.c experimental/windows/service.c experimental/windows/service_test.c \
 	    experimental/windows/iocp_test.c -lws2_32 -ladvapi32 -o "$(BUILD)/steer-windows-iocp-test.exe"
 
+.PHONY: windows-iocp-guest-test
+windows-iocp-guest-test: windows-iocp-build
+	@test -f "$(WINE_TEST_DISK)" || { echo 'Укажите WINE_TEST_DISK с Wine x86-64 для гостя'; exit 1; }
+	python3 -B tests/windows-iocp-guest.py "$(POWER_TEST_KERNEL)" "$(WINE_TEST_DISK)" "$(BUILD)/steer-windows-iocp-test.exe"
+
 .PHONY: mobile-channel-test
 mobile-channel-test: $(BUILD)/hosttcpmatch $(BUILD)/trdialmatch $(BUILD)/steer-android
 	$(CC) $(CFLAGS) -std=c11 -Werror experimental/mobile/android_channel.c \
