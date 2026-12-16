@@ -333,11 +333,6 @@ int h2_start_ex(struct h2 *h, const struct h2_io *io, const char *authority,
     return start_headers(h, io, authority, path, content_type, referer, method, end_stream, browser, NULL);
 }
 
-int h2_start_header_only(struct h2 *h, const struct h2_io *io, const char *authority,
-                         const char *path, int method, const struct h2_header *headers) {
-    return start_headers(h, io, authority, path, NULL, NULL, method, 1, 1, headers);
-}
-
 int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
              const char *path, const char *content_type, const char *referer) {
     /* Прежнее поведение слово в слово: POST с открытым телом. Так ходят grpc, xhttp в
@@ -347,7 +342,7 @@ int h2_start(struct h2 *h, const struct h2_io *io, const char *authority,
 
 static int next_headers(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method,
-                        const struct h2_header *headers) {
+                        int end_stream, const struct h2_header *headers) {
     if (!h->started) return H2_EPROTO;
     /* После GOAWAY сервер новых потоков не принимает (RFC 9113 §6.8): запрос ушёл бы в пустоту, а
      * ответ на него никогда не пришёл. Отказ сейчас — это переподключение сразу, а не по таймауту. */
@@ -383,7 +378,7 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
      * первый с теми же заголовками уходил. */
     static __thread unsigned char buf[H2_PACKET_HEADERS_MAX];
     struct wbuf b = { buf, 0, headers ? sizeof(buf) : 4096 };
-    if (put_headers(h, &b, authority, path, content_type, referer, method, headers != NULL, headers) != 0)
+    if (put_headers(h, &b, authority, path, content_type, referer, method, end_stream, headers) != 0)
         return H2_ETOOBIG;
     if (b.n > b.cap) return H2_ETOOBIG;
     return h->io.write(h->io.ctx, buf, b.n);
@@ -391,12 +386,13 @@ static int next_headers(struct h2 *h, const char *authority, const char *path,
 
 int h2_next(struct h2 *h, const char *authority, const char *path,
             const char *content_type, const char *referer, int method) {
-    return next_headers(h, authority, path, content_type, referer, method, NULL);
+    return next_headers(h, authority, path, content_type, referer, method, 0, NULL);
 }
 
-int h2_next_header_only(struct h2 *h, const char *authority, const char *path,
-                        int method, const struct h2_header *headers) {
-    return next_headers(h, authority, path, NULL, NULL, method, headers);
+int h2_packet(struct h2 *h, const struct h2_io *io, const char *authority, const char *path,
+              const char *referer, int method, int end_stream, const struct h2_header *headers) {
+    if (io) return start_headers(h, io, authority, path, NULL, referer, method, end_stream, 1, headers);
+    return next_headers(h, authority, path, NULL, referer, method, end_stream, headers);
 }
 
 int h2_end_stream(struct h2 *h) {

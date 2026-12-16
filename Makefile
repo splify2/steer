@@ -643,11 +643,17 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
+XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
-                    src/proto/tls/h2.h $(XHUPMATCH_SRC)
+                    src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/xhupmatch.c tests/trvenc-stub.c \
-		$(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
+		$(XH_SUB_SRC) $(XHUPMATCH_SRC) $(PLATFORM_SRC) -lpthread
+
+.PHONY: xhttp-wire-test
+test: xhttp-wire-test
+xhttp-wire-test: $(BUILD)/xhupmatch
+	python3 -B tests/xhttp-wire.py $<
 
 # Конец потока grpc от сервера (issue 39): данные, отданные вместе с концевыми HEADERS и RST_STREAM одной
 # записью, не теряются, а конец виден через transport_has_data. Тот же приём, что у xhupmatch: транспорт

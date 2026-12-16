@@ -91,11 +91,18 @@ TCP half-close доступен для VLESS без Vision и VLESS encryption �
 (одинаковые значения — один экземпляр); в списке узлов (`vless-nodes`) видны режим шифрования и признак
 `pqv`, ключи не выводятся.
 
-Для XHTTP `packet-up` Steer поддерживает конфигурацию Xray с `sessionIDPlacement: header`,
-`seqPlacement: query`, `uplinkDataPlacement: header` и `xPaddingObfsMode: true`.
-Набивка `tokenish` или `repeat-x` передаётся через `queryInHeader`. Используются имена полей
-из подписки и указанный метод `GET` или `POST`. На запрос приходится до 4000 байт до кодирования,
-с учётом меньшего лимита узла `scMaxEachPostBytes`. Диапазон набивки поддерживается до 1000 байт.
+Для XHTTP `packet-up` с `xPaddingObfsMode: true` поддержаны два сочетания (в Clash YAML имена настроек — через дефис):
+
+| Сессия | Номер пакета | Набивка | Данные пакета |
+|---|---|---|---|
+| `path` (умолчание) | `seqPlacement: query` | `xPaddingPlacement: query` | Тело `POST` без перекодирования. `scMaxEachPostBytes` ограничивает размер пакета, но не требует заполнить его до нижней границы. |
+| `sessionIDPlacement: header` | `seqPlacement: query` | `xPaddingPlacement: queryInHeader` | `uplinkDataPlacement: header`: Base64url без `=`, метод `GET` или `POST`, не более 4000 исходных байт на пакет и не более лимита узла. |
+
+В первом случае GET скачивания идёт на `/путь/<сессия>?x_padding=<набивка>`, а у POST на тот же путь
+добавляется `x_seq=0`, `x_seq=1` и т. д. Это имена по умолчанию в Steer; их можно заменить через
+`x-padding-key` и `seq-key`. Базовый путь этого профиля задаётся без собственной query-строки и фрагмента.
+В обоих сочетаниях набивка — `repeat-x` или `tokenish` (Base62, длина по таблице Хаффмана HPACK),
+до 1000 байт. Без обфускации используется обычный `Referer` с `x_padding`; `auto` при TLS выбирает `packet-up`.
 
 Какие из пригодных узлов брать в кандидаты, решает выход: `nodes` (номера), `transport` (транспорт
 узла), `exclude` (страна по флагу-эмодзи в имени), `only` (брать только узлы этих стран) и `exclude_name` (кусок имени) —

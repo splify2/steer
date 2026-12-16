@@ -99,20 +99,31 @@ void sl_post_range(struct vless_node *n, const char *v);
 int sl_xh_setting_bad(const char *key, const char *val);
 /* Для xhttp поле headers несёт проверенные настройки пакетной выгрузки. Строковая форма
  * сохраняет размер vless_node и ABI tr_node. Для ws/httpupgrade headers по-прежнему HTTP. */
+#define SL_XH_QUERY_PREFIX "#xhttp-query1 "
 #define SL_XH_HEADERS_PREFIX "#xhttp-header1 "
+enum sl_xh_layout { SL_XH_DEFAULT, SL_XH_HEADER, SL_XH_QUERY };
+static inline enum sl_xh_layout sl_xh_layout_of(const char *stored) {
+    if (stored && !strncmp(stored, SL_XH_QUERY_PREFIX, sizeof(SL_XH_QUERY_PREFIX) - 1)) return SL_XH_QUERY;
+    if (stored && !strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1)) return SL_XH_HEADER;
+    return SL_XH_DEFAULT;
+}
 struct sl_xh_headers {
     char session[32], seq[32], uplink[32], padding[32], padding_header[32];
     char method, pad_method;  /* g/p — GET/POST, t/x — tokenish/repeat-x */
 };
 static inline int sl_xh_headers_decode(const char *stored, struct sl_xh_headers *out) {
     char tail;
-    if (!stored || strncmp(stored, SL_XH_HEADERS_PREFIX, sizeof(SL_XH_HEADERS_PREFIX) - 1))
-        return 0;
+    enum sl_xh_layout layout = sl_xh_layout_of(stored);
+    if (layout == SL_XH_DEFAULT) return layout;
+    if (layout == SL_XH_QUERY)
+        return sscanf(stored + sizeof(SL_XH_QUERY_PREFIX) - 1, "%c %31s %31s %c",
+                      &out->pad_method, out->seq, out->padding, &tail) == 3 &&
+               (out->pad_method == 't' || out->pad_method == 'x') ? SL_XH_QUERY : -1;
     return sscanf(stored + sizeof(SL_XH_HEADERS_PREFIX) - 1, "%c%c %31s %31s %31s %31s %31s %c",
                   &out->method, &out->pad_method, out->session, out->seq, out->uplink,
                   out->padding, out->padding_header, &tail) == 7 &&
            (out->method == 'g' || out->method == 'p') &&
-           (out->pad_method == 't' || out->pad_method == 'x') ? 1 : -1;
+           (out->pad_method == 't' || out->pad_method == 'x') ? SL_XH_HEADER : -1;
 }
 void sl_parse_extra(struct vless_node *n, const char *extra);
 
