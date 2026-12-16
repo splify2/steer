@@ -6,6 +6,7 @@ LIBS2P_NET_1 {
   global:
     s2p_net_abi;
     s2p_SL_ECH_DNS;
+    s2p_SL_FULL;
     s2p_b64_decode;
     s2p_chello_parse;
     s2p_err_args_add;

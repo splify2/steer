@@ -227,6 +227,8 @@ int tls13_handshake_auth(struct tls13 *t, int fd,
 /* Почему именно не доказал — строкой, после TLS13_ECERT. Пустая строка, если отказа не
  * было. Значение живёт в потоке: рукопожатия идут в нескольких соединителях сразу. */
 const char *tls13_verify_reason(void);
+/* Перенос причины из потока рукопожатия в поток вызывающего. */
+void tls13_restore_verify_reason(const char *reason);
 
 int tls13_has_record(const struct tls13 *t);
 

@@ -18,6 +18,8 @@
 #include "plugkit.h"
 #include "pkjson.h"
 #include "platform.h"
+#include "vlcmd.h"
+#include "client.h"
 
 static int fails, passes;
 
@@ -258,6 +260,32 @@ void __wrap_free(void *p) {
     __real_free(p);
 }
 
+/* Проба файла без реального подключения. Память узлов принадлежит
+ * модулю, в счётчик включаем только временные списки самой команды. */
+struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_sub_stats *st) {
+    (void)path;
+    *cnt = 2;
+    memset(st, 0, sizeof *st);
+    return __real_calloc(*cnt, sizeof(struct vless_node));
+}
+void vless_set_insecure(int on) { (void)on; }
+void transport_set_sock_mark(uint32_t mark, int required) { (void)mark; (void)required; }
+int vless_probe_timed(const struct vless_node *node, int timeout, char *why, size_t size,
+                      int *hs, int *ttfb) {
+    (void)node; (void)timeout; (void)why; (void)size;
+    *hs = *ttfb = 1;
+    return 0;
+}
+
+static void t_probe(void) {
+    tracking = 1;
+    int rc = cmd_vless_probe(NULL, "/tmp/test-sub", -1, 1, 0);
+    tracking = 0;
+    check("vless-probe: найден рабочий узел", 0, rc);
+    check("vless-probe: после выхода из перебора список кандидатов освобождён", 0, held_n);
+    held_n = 0;
+}
+
 static void t_cleanup(void) {
     int *numbers = NULL;
     size_t count = 0;
@@ -340,6 +368,7 @@ int main(void) {
     t_names();
     t_conf(dir);
     t_main(dir);
+    t_probe();
     rmdir(dir);
     printf("pkmatch: %d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

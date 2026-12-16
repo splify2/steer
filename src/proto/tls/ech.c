@@ -170,7 +170,7 @@ int ech_hpke_seal(const struct ech_cfg *cfg, const uint8_t *eph,
     uint8_t suite[10] = { 'H', 'P', 'K', 'E', 0x00, 0x20, (uint8_t)(cfg->kdf_id >> 8), (uint8_t)cfg->kdf_id,
                           (uint8_t)(cfg->aead_id >> 8), (uint8_t)cfg->aead_id };
     uint8_t info[8 + 1024];
-    if (8 + cfg->raw_n > sizeof info) return ECH_ETOOBIG;
+    if (cfg->raw_n > sizeof info - 8) return ECH_ETOOBIG;
     memcpy(info, "tls ech", 7);
     info[7] = 0;
     memcpy(info + 8, cfg->raw, cfg->raw_n);
@@ -236,11 +236,17 @@ int ech_wrap(const struct ech_cfg *cfg, const uint8_t *hello, size_t hello_n,
     uint8_t ex[ECH_INNER_MAX], exi[ECH_INNER_MAX];         /* расширения Outer и Inner */
     size_t ex_n = 0, exi_n = 0, sni_len = 0;
     int have_sni = 0;
-    for (size_t q = ext_off; q + 4 <= bn;) {
+    for (size_t q = ext_off; q < bn;) {
+        if (bn - q < 4) return ECH_EPARSE;
         unsigned t = be16(b + q);
         size_t l = be16(b + q + 2);
         if (q + 4 + l > bn) return ECH_EPARSE;
-        if (t == 0 && l >= 5) { sni_len = be16(b + q + 5 + 2); have_sni = 1; }   /* список(2) тип(1) длина(2) */
+        if (t == 0) {
+            if (have_sni || l <= 5 || be16(b + q + 4) != l - 2 || b[q + 6] ||
+                be16(b + q + 7) != l - 5) return ECH_EPARSE;
+            sni_len = l - 5;
+            have_sni = 1;
+        }   /* список(2) тип(1) длина(2) */
         if (t != EXT_ECH) {
             if (ex_n + 4 + l > sizeof ex || exi_n + 4 + l > sizeof exi) return ECH_ETOOBIG;
             memcpy(ex + ex_n, b + q, 4 + l);

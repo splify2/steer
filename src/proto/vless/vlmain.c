@@ -282,6 +282,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
             printf("{\"ok\":false,\"error\":\"выбранных узлов нет в подписке, "
                    "пригодных всего %zu\"", cnt);
             pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
         sel_n = transport_filter(o, g_nodes, sel, sel_n);
@@ -289,6 +290,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
             printf("{\"ok\":false,\"error\":\"среди выбранных узлов нет узлов с транспортом "
                    "из transport\"");
             pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
         sel_n = exclude_filter(o, g_nodes, sel, sel_n);
@@ -296,6 +298,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
             printf("{\"ok\":false,\"error\":\"все выбранные узлы исключены exclude, exclude_name, only или "
                    "only_name\"");
             pk_missing_names(o, stdout, 1); puts("}");
+            free(sel);
             return 1;
         }
     }
@@ -322,6 +325,7 @@ int cmd_vless_probe(const struct pk_out *po, const char *out_name, int node, int
         if (pr == 0) { found = (int)i; if (node < 0) break; }
     }
     printf("],\"working\":%d}\n", found);
+    free(sel);
     return found >= 0 ? 0 : 1;
 }
 

@@ -94,12 +94,14 @@ static void vl_clear(void *sess) {
     struct vl_sess *s = sess;
     s->header_sent = 0;
     s->established = 0;
+    s->tail_error = 0;
     memset(&s->response, 0, sizeof(s->response));
     s->t.link.fd = -1;
     memset(&s->vis, 0, sizeof(s->vis));
     s->dg_want = s->dg_have = 0;
     s->dg_skip = 0;
     s->lenb_n = 0;
+    s->xudp = 0;
     s->xs = 0;
     s->xdiscard = 0;
     free(s->utail);
@@ -116,17 +118,12 @@ static int vl_fd(const void *sess) {
 
 static int vl_has_data(const void *sess) {
     const struct vl_sess *s = sess;
-    return transport_has_data(&s->t);
+    return s->tail_error || transport_has_data(&s->t);
 }
 
 static int vl_aux_fd(const void *sess) {
     const struct vl_sess *s = sess;
     return transport_aux_fd(&s->t);
-}
-
-static int vl_aux_drain(void *sess) {
-    struct vl_sess *s = sess;
-    return transport_aux_drain(&s->t);
 }
 
 static size_t vl_aux_pending(const void *sess) {
@@ -152,31 +149,32 @@ static void node_id_refused(const struct vless_node *node, const char *what) {
 }
 
 static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
-    (void)k;
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     s->header_sent = 0;
     s->established = 0;
+    s->tail_error = 0;
     memset(&s->response, 0, sizeof(s->response));
     if (vless_uuid_parse(node->uuid, s->uuid) != 0) {
         node_id_refused(node, udp ? "соединение UDP" : "соединение TCP");
         return -1;
     }
-    /* У UDP Vision заводим только для узла с flow: там UDP идёт командой Mux с рамками XUDP поверх
-     * потока Vision (vl_send). Без flow в запросе UDP flow не объявлен, кадров не будет ни в ту, ни
-     * в другую сторону. */
-    if (!udp || node->flow[0]) vision_init(&s->vis, s->uuid);
+    /* Xray, proxy/vless/outbound, singleXUDP. Порт назначения виден здесь,
+     * а при разборе ответа его уже нет. Явная кодировка важнее автовыбора. */
+    s->xudp = udp && (node->xudp == VLESS_UDP_XUDP ||
+              (node->xudp == VLESS_UDP_AUTO && (node->flow[0] || (k->dport != 53 && k->dport != 443))));
+    if (node->flow[0] && (!udp || s->xudp)) vision_init(&s->vis, s->uuid);
     return 0;
 }
 
 /* ---- XUDP: UDP по vision-записи (Mux.Cool, как клиент Xray) ---------------------------------------
  *
- * Сервер не принимает UDP-запрос (команда 2) к учётной записи с flow=xtls-rprx-vision: Xray-core
+ * Сервер не принимает UDP-запрос (команда 2) с дополнением flow=xtls-rprx-vision: Xray-core
  * отвечает «doesn't support UDP», sing-box сверяет flow с записью для любой команды и отвергает и
  * пустой, и vision. Собственный клиент Xray ходит иначе (proxy/vless/outbound/outbound.go: при
  * vision команда UDP заменяется на Mux со службой v1.mux.cool:666): поток Mux.Cool с рамками XUDP
  * (common/xudp), а весь поток обёрнут Vision, как у TCP. Так и здесь, для узлов с flow.
- * Узлы без flow остаются на команде 2: она проще, короче на проводе и принимается всеми серверами.
+ * У XUDP без flow рамки те же, без обёртки Vision. Команда 2 всегда идёт без flow и без рамок.
  *
  * Рамка (общий вид у Mux.Cool, common/mux/frame.go):
  *   [длина метаданных u16][идентификатор сессии u16 = 0][статус u8][опции u8][...]  [длина данных u16][данные]
@@ -281,6 +279,7 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
 /* Остаток записи, не вошедший в окно. 0 — ушёл или нечего слать; H2_EWINDOW — окно всё ещё закрыто;
  * иначе — ошибка транспорта. */
 static int vl_tail_flush(struct vl_sess *s) {
+    if (s->tail_error) return s->tail_error;
     while (s->utail_off < s->utail_n) {
         size_t m = s->utail_n - s->utail_off;
         if (m > VL_PIECE) m = VL_PIECE;
@@ -292,6 +291,25 @@ static int vl_tail_flush(struct vl_sess *s) {
     s->utail = NULL;
     s->utail_n = s->utail_off = 0;
     return 0;
+}
+
+/* WINDOW_UPDATE мог быть единственным событием. Досылаем остаток сразу
+ * после чтения с основной связи или со связи выгрузки XHTTP. */
+static int vl_resume_tail(struct vl_sess *s) {
+    if (!s->utail) return 0;
+    int rc = vl_tail_flush(s);
+    if (rc == H2_EWINDOW) return 0;
+    if (rc) {
+        s->tail_error = (int16_t)rc;
+        s->established |= 4u;
+    }
+    return rc;
+}
+
+static int vl_aux_drain(void *sess) {
+    struct vl_sess *s = sess;
+    int rc = transport_aux_drain(&s->t);
+    return rc ? rc : vl_resume_tail(s);
 }
 
 /* Запись узлу. Датаграмма крупнее VL_PIECE уходит кусками; первый кусок — всё или ничего (H2_EWINDOW —
@@ -422,16 +440,13 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     const unsigned char *body = data;
     size_t len = 0;
 
-    /* UDP к узлу с flow: рамки XUDP вместо датаграмм с длиной, см. блок XUDP выше. Данные, которые
-     * пришли обрамлёнными dgram_frame, переупаковываются в xb; дальше путь общий с TCP — Vision, запись. */
     if (udp && s->utail) {
         /* Хвост прошлой датаграммы обязан уйти первым: новая внутри него разрезала бы кадр. */
         int tr = vl_tail_flush(s);
         if (tr == H2_EWINDOW) return SEND_AGAIN;
         if (tr) return SEND_FATAL;
     }
-    const int xudp = udp && node->flow[0];
-    if (xudp) {
+    if (s->xudp) {
         static __thread unsigned char xb[VL_WBUF];
         size_t xn = xudp_frames(k, !s->header_sent, data, n, xb, sizeof xb);
         if (!xn) return SEND_FATAL;
@@ -448,15 +463,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     } else if (!s->header_sent) {
         /* Адрес назначения берём из пакета: имени у нас нет, клиент уже разрешил его сам
          * (или через наш резолвер, который вернул fake-IP и подменит адрес в DNAT). */
-        /* Поток UDP объявляется командой 2 и БЕЗ flow.
-         *
-         * Vision (xtls-rprx-vision) — это про TCP: он подменяет копирование потока после
-         * рукопожатия, а у датаграмм такого потока нет. Xray это и требует: аккаунту с
-         * flow=xtls-rprx-vision он запрещает vision на TCP-запросе без flow, но UDP-запрос
-         * с пустым flow принимает — именно так ходит UDP у самого Xray. Прислать здесь flow
-         * значило бы получить закрытый поток без внятной причины.
-         *
-         * dport уже в хостовом порядке — см. комментарий в tun.h. */
+        /* Для обычного UDP — команда 2 без flow. Порт в порядке хоста (tun.h). */
         len = vless_build_request_a(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
                                     NULL, flow_dst_bytes(k), flow_alen(k), k->dport,
                                     udp ? NULL : node->flow, out, sizeof(out));
@@ -483,7 +490,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
      *
      * Шестьдесят четыре байта копии против невоспроизводимой поломки протокола. */
     struct vision vis_before = s->vis;
-    if (node->flow[0] && !s->vis.sent_end && n) {
+    if (node->flow[0] && (!udp || s->xudp) && !s->vis.sent_end && n) {
         /* Длина кадра Vision — два байта: что не влезло (рамка XUDP крупной датаграммы), идёт следом
          * без обёртки, потому что после первого кадра end поток чистый. */
         size_t wn = n > 0xFFFF ? 0xFFFF : n;
@@ -561,17 +568,17 @@ static size_t vl_dgram_frame(const unsigned char *p, size_t n, unsigned char *ou
 static int vl_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data,
                    size_t *got) {
     struct vl_sess *s = sess;
-    if (s->utail) {
-        /* Окно могло открыться тем, что мы сейчас прочтём; хвост — до чтения, чтобы порядок не менялся. */
-        int tr = vl_tail_flush(s);
-        if (tr && tr != H2_EWINDOW) {s->established|=4u;return tr;}
+    if (s->tail_error) { *got = 0; return s->tail_error; }
+    int rc = transport_read_zc(&s->t, buf, cap, data, got);
+    if (!rc) {
+        /* Стек при отказе чтения пропускает deliver. Сначала отдаём принятый
+         * ответ, затем возвращаем сохранённую ошибку, не повторяя запись. */
+        int tr = vl_resume_tail(s);
+        return *got ? 0 : tr;
     }
-    int rc=transport_read_zc(&s->t, buf, cap, data, got);
-    if(rc) {
-        int partial_vision=s->vis.rx_data_left||s->vis.rx_pad_left||s->vis.rx_hdr_n||
-            (!s->vis.recv_uuid_seen && !s->vis.recv_done && s->vis.rx_pre_n);
-        s->established |= transport_read_end(&s->t,rc)==1 && (s->established & 1u) && !partial_vision?2u:4u;
-    }
+    int partial_vision=s->vis.rx_data_left||s->vis.rx_pad_left||s->vis.rx_hdr_n||
+        (!s->vis.recv_uuid_seen && !s->vis.recv_done && s->vis.rx_pre_n);
+    s->established |= transport_read_end(&s->t,rc)==1 && (s->established & 1u) && !partial_vision?2u:4u;
     return rc;
 }
 
@@ -672,12 +679,14 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
         }
         cur += skip;
         left -= skip;
-        s->established = 1;
+        s->established |= 1u;
         TR("заголовок ответа снят (%zu байт), осталось %zu\n", skip, left);
     }
 
-    /* UDP к узлу с flow: кадры Vision, а в них рамки XUDP. */
-    if (udp && node->flow[0]) {
+    if (udp && !s->xudp) return udp_downstream(s, cur, left, emit, arg);
+    if (udp && !node->flow[0]) return xudp_downstream(s, cur, left, emit, arg);
+    /* XUDP с flow: кадры Vision, а в них рамки XUDP. */
+    if (udp) {
         while (left) {
             size_t used = 0, pl_n = 0;
             const unsigned char *pl = NULL;
@@ -690,10 +699,6 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
         }
         return 0;
     }
-    /* Дальше пути расходятся: у TCP это поток в кадрах Vision, у UDP без flow — датаграммы с
-     * двухбайтовой длиной и без всякого Vision (его в запросе UDP мы не объявляли). */
-    if (udp)
-        return left ? udp_downstream(s, cur, left, emit, arg) : 0;
 
     while (left) {
         const unsigned char *p = cur;

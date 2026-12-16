@@ -61,7 +61,25 @@ static void compare(unsigned rr) {
 }
 static uint32_t seed = 0x6ab192d7;
 static uint32_t draw(void) { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; return seed; }
+static void discard(void *sess) { (void)sess; }
+static void reuse(void) {
+    static const struct dialer_ops ops = { .connect = record, .close = discard };
+    g_pl.in = &ops;
+    for (int failed = 0; failed <= 1; failed++) {
+        struct session a = {0};
+        setup(2);
+        assign(0, 2); assign(1, 2);
+        transport_rc = failed ? -73 : 0;
+        assert(pl_connect(&g_pl, &a.s, 1) == transport_rc && seen_node == nodes + 1);
+        if (!failed) pl_close(&a.s);
+        /* Стек использует тот же буфер запасной без flow_open и clear. */
+        assign(0, 1);
+        transport_rc = 0;
+        assert(!pl_connect(&g_pl, &a.s, 1) && seen_node == nodes && a.s.slot == 1);
+    }
+}
 static void functional(void) {
+    reuse();
     g_pl.in = &recording;
     setup(0); compare(0); compare(UINT_MAX); /* Empty fixture, no modulo or transport call. */
     for (int n = 1; n <= 7; ++n) {

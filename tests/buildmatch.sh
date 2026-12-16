@@ -1052,8 +1052,8 @@ print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
         "${CC:-cc}" -U__BYTE_ORDER__ -D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__ \
             $(for d in $(profile_var INC_DIRS); do printf -- '-I%s ' "$d"; done) -o "$n1fp/be" "$n1fp/fp.c"
         n1le="$("$n1fp/fp")"; n1be="$("$n1fp/be")"
-        check "net1: порядок байт, ABI 1.8 и прежний qc_cfg различаются" "4" \
-            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" e4b4d7d54aab128e | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
+        check "net1: порядок байт, ABI 1.8, прежние QUIC и XHTTP различаются" "5" \
+            "$(printf '%s\n' "$n1le" "$n1be" "$n1old" e4b4d7d54aab128e e4983fb090285882 | grep -E '^[0-9a-f]{16}$' | sort -u | grep -c .)"
         rm -rf "$n1fp"
     else
         echo "buildmatch: не x86_64 или нет компилятора — отпечаток net1 не сверен (ПРОПУСК)"
@@ -1109,6 +1109,12 @@ fi
 # Экспорт libsteer — version-script (не «всё видимое»): список порождён из кода, сверяет его
 # build/libs-exports.sh check (в tests/libs-test.sh), а здесь сторожится форма и то, что сборка его
 # читает. То же для libsteer-wolfssl.
+# В статических стендах эти ссылки разрешаются без карты. С разделяемыми
+# библиотеками их требуют urltls.c в steerd и sub.c в плагине VLESS.
+check "libsteer: ожидание данных TLS в steerd" "1" \
+    "$(grep -c '^    tls13_read_ref;$' build/libsteer.map)"
+check "net1: общий признак нехватки памяти при разборе подписки" "1" \
+    "$(grep -c '^    s2p_SL_FULL;$' build/net1/libs2p-net.map)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \

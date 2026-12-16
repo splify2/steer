@@ -96,7 +96,10 @@ DoQ, замер групп — по HTTPS (`urltls.c`), менеджер пла�
 
 В `net1` 1.10.0 (ABI 1.9) расширена структура `qc_cfg`. Добавлены потолки окон, верхняя
 граница периода прыжков, смена локального сокета, отключение PMTU и GSO, выбор Reno.
-При нулевых новых полях сохраняется прежний режим. На x86_64 отпечаток равен `e4983fb090285882`. Отпечаток учитывает смещения новых полей
+Для XHTTP в `vless_node` и `tr_node` добавлены ссылки на настройки соединений, скачивания и заголовки.
+В `xh_state` хранится результат работы общего владельца HTTP/2. Отпечаток учитывает размеры узла и статистики подписки.
+Плагин VLESS и библиотека используют общий признак ошибки выделения памяти `s2p_SL_FULL`.
+При нулевых новых полях сохраняется прежний режим. На x86_64 отпечаток равен `be0e6fbc4b5a613a`. Отпечаток учитывает смещения новых полей
 и различает порядок байт. Раньше в отпечаток всегда попадало
 число 2. Теперь little-endian даёт метку `0x0201`, big-endian — `0x0102`. На обеих архитектурах
 нужно обновить библиотеку вместе с `vless`, `hysteria2`, `proxy`, `xsteer` и `warpbox`
@@ -349,12 +352,13 @@ src/
               httpc и plughttp — HTTP-клиент, tlsprobe, urltls)
               transport/ (transport.h — struct transport_ops и security_ops; transport.c —
               сборка ярусов и транспорт tcp; trdial.c — сокет до узла; trsec.c — none, tls,
-              reality; trgrpc.c; trxhttp.c; trupgrade.c — запрос Upgrade по HTTP/1.1 и
-              httpupgrade; trws.c — кадры WebSocket; trpath.c — путь запроса Upgrade; trvenc.c —
+              reality; trgrpc.c; trxhttp.c и trxmux.c; trupgrade.c — запрос Upgrade по HTTP/1.1 и
+              httpupgrade; trws.c — кадры WebSocket; trpath.c — пути Upgrade и XHTTP; trvenc.c —
               VLESS encryption)
               vless/ (vlmain.c — подкоманды vless*, vldial.c — дайлер стека, client.c —
               vless_connect и проверка узла, vless_proto, vision, sub,
-              subfetch; sublink.c — ссылка узла и поля транспорта, общие с плагином proxy)
+              subfetch, subjson.h — общий разбор JSON конфигураций и extra,
+              sublink.c — ссылка узла и поля транспорта, общие с плагином proxy)
               proxy/ (trojan, shadowsocks, socks, http, vmess: pxwire, pxsub, pxdial, pxtrojan,
               pxss, pxsocks, pxhttp, pxvmess, pxmain — плагин proxy, docs/proxy.md)
               hysteria2/ (клиент hysteria2 на QUIC — плагин hysteria2, docs/hysteria2.md)
@@ -627,7 +631,7 @@ Steer не запускает лишнего ребёнка.
   слотами; адреса слотов и память заявок установщиков остаются на месте. Plain TCP не записывает буферы
   отключённых слоёв;
 - **дайлер** — протокол поверх транспорта: заголовок запроса, обёртки, разбор ответа, обрамление
-  датаграмм. Дайлеры — VLESS (`src/proto/vless/vldial.c`: заголовок VLESS, Vision, UDP командой 2) и
+  датаграмм. Дайлеры — VLESS (`src/proto/vless/vldial.c`: заголовок VLESS, Vision, UDP командой 2 или XUDP) и
   протоколы прокси (`src/proto/proxy`: trojan, shadowsocks, socks, http, vmess — по файлу на
   протокол; docs/proxy.md), а hysteria2 ходит своим путём (QUIC, `src/proto/hysteria2`). Подкоманды
   `steer vless*` / `steer proxy*` и выбор первого узла — в программе плагина (`vlmain.c`/`pxmain.c`),
@@ -686,6 +690,19 @@ struct security_ops {            /* none, tls, reality */
   рукопожатием — после него у tls и reality одни и те же записи TLS 1.3, — поэтому у
   `security_ops` одна функция, а поток после рукопожатия общий. Вторая связь xhttp (stream-up,
   packet-up) поднимается тем же `tr_link_open`, что и основная.
+  При заданных `xmux`, `downloadSettings` или `scMinPostsIntervalMs` физическими
+  связями ведает один цикл `trxmux.c` на процесс. Стек видит дескриптор локальной
+  сокетной пары на сеанс. Цикл сопоставляет кадры с запросами по номеру потока,
+  возвращает кредит соединения отдельно от кредита читателя и ждёт ближайший
+  срок POST или PING через `poll`. До четырёх установщиков параллельно выполняют
+  DNS и рукопожатия. Освобождение последней связи завершает цикл.
+  Владелец хранит на сеанс параметры запроса без копии соединения TLS.
+  На x86_64 сама структура сеанса занимает 928 байт. Память сокетов,
+  очередей, отдельных запросов и самих соединений учитывается отдельно.
+  У WS и HTTPUpgrade выбор HTTP/1.1 задаёт транспорт. Для остальных соединений
+  с TLS список ALPN берётся из `tr_node`, при отсутствии — из профиля ClientHello.
+  Параметры TLS `alpn` и REALITY `pbk` занимают одно место в узле. Форматы полей
+  перечислены в [таблице совместимости VLESS](vless-compat.md).
 - **У дайлера нет своих `open_tcp`/`open_udp`.** Узел у протокола один на соединение (у пула узлов —
   свой у каждого соединения, без пула — один на процесс), связь — одна на поток
   клиента, и открывает её установщик стека (`connect`); TCP и UDP различаются флагом в

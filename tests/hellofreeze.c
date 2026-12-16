@@ -256,13 +256,40 @@ int main(int argc, char **argv) {
     };
     int firefox_ok = profile_matches("firefox", 0x1301, firefox, sizeof(firefox) / sizeof(*firefox));
     int safari_ok = profile_matches("safari", 0x1302, safari, sizeof(safari) / sizeof(*safari));
+    if (!profile_matches("FireFox", 0x1301, firefox, sizeof firefox / sizeof *firefox) ||
+        !profile_matches("HelloFirefox_Auto", 0x1301, firefox, sizeof firefox / sizeof *firefox) ||
+        !profile_matches("HelloSafari_Auto", 0x1302, safari, sizeof safari / sizeof *safari) ||
+        !profile_matches("HelloSafari_26_3", 0x1302, safari, sizeof safari / sizeof *safari)) {
+        puts("ПРОВАЛ: регистр или полное имя профиля Xray");
+        fails++;
+    }
     struct reality_cfg cfg = CFG;
+    cfg.plain = 1;
+    cfg.alpn = "http/1.1,h2";
+    static const char pair[] = "\x00\x10\x00\x0e\x00\x0c\x08http/1.1\x02h2";
+    size_t count = build_cfg(&cfg, "aes", c, sizeof c);
+    int matched = 0;
+    for (size_t i = 0; i + sizeof pair - 1 <= count; i++)
+        if (!memcmp(c + i, pair, sizeof pair - 1)) matched = 1;
+    if (!matched) { puts("ПРОВАЛ: порядок ALPN в ClientHello"); fails++; }
+    cfg = CFG;
     cfg.fp = "unknown";
     size_t fallback = build_cfg(&cfg, "aes", c, sizeof(c));
     int fallback_ok = fallback == an && !memcmp(a, c, an);
     printf("Firefox ClientHello и гибридный key_share: %s\n", firefox_ok ? "ok" : "FAIL");
     printf("Safari ClientHello и гибридный key_share: %s\n", safari_ok ? "ok" : "FAIL");
     printf("Незнакомый fp сохраняет Chrome: %s\n", fallback_ok ? "ok" : "FAIL");
+    char long_sni[297];
+    memset(long_sni, 'a', sizeof long_sni - 1);
+    long_sni[sizeof long_sni - 1] = 0;
+    cfg.sni = long_sni;
+    if (build_cfg(&cfg, "aes", c, sizeof c)) { puts("ПРОВАЛ: собран Hello с неполным SNI"); fails++; }
+    cfg = CFG;
+    const char *bad_sid[] = { "12f", "0@", "0123456789abcdef01" };
+    for (size_t i = 0; i < sizeof bad_sid / sizeof *bad_sid; i++) {
+        cfg.sid = bad_sid[i];
+        if (build_cfg(&cfg, "aes", c, sizeof c)) { printf("ПРОВАЛ: принят sid %s\n", cfg.sid); fails++; }
+    }
     fails += !firefox_ok + !safari_ok + !fallback_ok;
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;

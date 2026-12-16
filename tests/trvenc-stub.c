@@ -22,3 +22,5 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
 int tr_venc_pending(const struct transport *t) { (void)t; return 0; }
 void tr_venc_close(struct transport *t) { (void)t; }
 const char *tr_venc_reason(void) { return ""; }
+
+void tls13_restore_verify_reason(const char *reason) { (void)reason; }

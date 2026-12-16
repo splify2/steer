@@ -11,6 +11,7 @@
 #include <strings.h>
 #include "vless.h"
 #include "sublink.h"
+#include "subjson.h"
 /* Ради tr_upgrade_target: путь ws и httpupgrade, на котором Xray споткнулся бы, отбраковывается
  * здесь тем же правилом, по которому транспорт собирает запрос (src/proto/transport/trpath.c —
  * чистые строки, без сети и библиотек). */
@@ -100,33 +101,7 @@ int sl_host_is_name(const char *h) {
     return 0;
 }
 
-static int pct_hex(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    c |= 32;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-static void pct_copy(char *dst, size_t cap, const char *src) {
-    if (!cap) return;
-    char *w = dst;
-    for (const char *r = src; *r && (size_t)(w - dst) < cap - 1; r++) {
-        if (*r == '%' && r[1] && r[2]) {
-            /* Только шестнадцатеричные цифры: прежняя арифметика считала «@» и «`» девяткой
-             * (0x40|32 = 0x60 → 9), и «%@@» в имени узла давал байт 0x99 — битый UTF-8. */
-            int hi = pct_hex(r[1]), lo = pct_hex(r[2]);
-            if (hi >= 0 && lo >= 0) {
-                *w++ = (char)((hi << 4) | lo);
-                r += 2;
-                continue;
-            }
-        }
-        *w++ = *r;
-    }
-    *w = '\0';
-}
-
-void sl_pct_decode(char *s) { pct_copy(s, SIZE_MAX, s); }
+void sl_pct_decode(char *s) { sl_pct_copy(s, SIZE_MAX, s, strlen(s)); }
 
 void sl_set_field(char *dst, size_t n, const char *src, size_t len) {
     if (len >= n) len = n - 1;
@@ -178,10 +153,10 @@ static size_t utf8_put(unsigned cp, char out[4]) {
 }
 
 /* Ровно n шестнадцатеричных цифр (строка оканчивается нулём, за него не читаем): -1, если их меньше. */
-static long hex_run(const char *p, int n) {
-    long v = 0;
+static int64_t hex_run(const char *p, int n) {
+    int64_t v = 0;
     for (int i = 0; i < n; i++) {
-        int h = pct_hex((unsigned char)p[i]);
+        int h = sl_pct_hex((unsigned char)p[i]);
         if (h < 0) return -1;
         v = v * 16 + h;
     }
@@ -199,7 +174,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
     case 'b': out[0] = '\b'; return 1;
     case 'f': out[0] = '\f'; return 1;
     case 'u': {
-        long u = hex_run(p + 1, 4);
+        int64_t u = hex_run(p + 1, 4);
         if (u < 0) break;
         size_t used = 5;
         if (u >= 0xD800 && u <= 0xDBFF) {
@@ -213,7 +188,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
     case 'U': case 'x': {
         if (!yaml) break;
         int nd = c == 'U' ? 8 : 2;
-        long u = hex_run(p + 1, nd);
+        int64_t u = hex_run(p + 1, nd);
         if (u < 0 || u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF)) break;
         *olen = utf8_put((unsigned)u, out);
         return (size_t)nd + 1;
@@ -226,7 +201,7 @@ size_t sl_unescape(const char *p, int yaml, char out[4], size_t *olen) {
 /* Лимит относится к байтам имени, а не к втрое более длинной записи %XX. */
 void sl_set_name(char *dst, size_t n, const char *src) {
     if (!n) return;
-    pct_copy(dst, n, src);
+    sl_pct_copy(dst, n, src, strlen(src));
     sl_utf8_trim_tail(dst);
 }
 
@@ -258,11 +233,8 @@ static int sl_range(const char *v, unsigned long max, unsigned long *from, unsig
     return 0;
 }
 
-/* «0» и «0-0» — объявленная набивка ноль (узел её отключил), а не «не объявлено»: pad_set отличает
- * их, и тогда trxhttp.c шлёт x_padding нулевой длины, а не умолчание 100…1000, за которое такой
- * узел отвечает 400. Что именно Xray принимает при длине 0, в репозитории не видно (только симптом
- * «400» с живой подписки) — здесь повторяется объявленное узлом. Для scMaxEachPostBytes (sl_post_range)
- * 0 по-прежнему отвергается: его клиент Xray по нулю не режет. */
+/* «0» и «0-0» сохраняем как явно заданное значение. В запросах это
+ * умолчание 100…1000 (GetNormalizedXPaddingBytes в Xray). */
 void sl_pad_range(struct vless_node *n, const char *v) {
     unsigned long a, b;
     if (sl_range(v, 65535, &a, &b) != 0) return;
@@ -280,17 +252,9 @@ void sl_post_range(struct vless_node *n, const char *v) {
     n->post_to = (uint32_t)b;
 }
 
-/* `extra` ссылки — это кусок настроек транспорта в JSON, и нас в нём занимает ровно одно
- * поле. Полного разбора здесь нет намеренно: остальное (xmux, сроки переиспользования
- * соединений) относится к мультиплексору, которого у нас нет, и разбирать его значило бы
- * читать чужие настройки, чтобы их выбросить.
- *
- * Поиск по имени поля, а не разбор объекта: `extra` приезжает уже раскодированным из
- * процентной формы, вложенность в нём одна, и вытащить одно число дешевле, чем заводить
- * второй разбор JSON рядом с тем, что уже есть в этом файле. */
 /* Настройки xhttp, меняющие запросы на проводе в форму, которой клиент не делает (имена Xray
  * 26.3): идентификатор сессии или seq не в пути, данные выгрузки в заголовках или куках,
- * tokenish-набивка, обфусцированная набивка, отдельный сервер скачивания. Узел с одной из них не
+ * tokenish-набивка, обфусцированная набивка. Узел с одной из них не
  * откроется, потому что сервер ждёт другого запроса, так что отсев сразу, с названной причиной,
  * ничего не теряет.
  *
@@ -299,7 +263,6 @@ void sl_post_range(struct vless_node *n, const char *v) {
  * поддержанные нестандартные сочетания проверяет xh_packet_settings. */
 int sl_xh_setting_bad(const char *key, const char *val) {
     if (!val || !val[0] || !strcmp(val, "null")) return 0;
-    if (!strcmp(key, "downloadSettings")) return 1;
     if (!strcmp(key, "sessionPlacement") || !strcmp(key, "sessionIDPlacement") ||
         !strcmp(key, "seqPlacement"))
         return strcmp(val, "path") != 0;
@@ -310,38 +273,56 @@ int sl_xh_setting_bad(const char *key, const char *val) {
     return 0;
 }
 
-/* Строки ключей этого профиля не могут содержать escape или пробелы. Остальные значения
- * нужны только как признак сформированного JSON-объекта или для проверки умолчаний. */
-static int xh_value(const char *json, const char *key, char *out, size_t cap) {
-    char field[48];
-    snprintf(field, sizeof(field), "\"%s\"", key);
-    const char *k = strstr(json, field);
-    if (!k) { out[0] = 0; return 0; }
-    k += strlen(field);
-    k += strspn(k, " \t\r\n");
-    if (*k++ != ':') return -1;
-    k += strspn(k, " \t\r\n");
-    size_t len;
-    if (*k == '"') {
-        const char *value = ++k;
-        while (*k && *k != '"' && *k != '\\' && (unsigned char)*k >= 0x20) k++;
-        if (*k != '"') return -1;
-        len = (size_t)(k - value);
-        k = value;
-    } else if (*k == '{' || *k == '[') {
-        len = 1;
-    } else {
-        len = strcspn(k, ",} \t\r\n");
-        if (!len) return -1;
+/* Сохраняем позиции только известных ключей верхнего уровня. В неизвестном
+ * объекте, например настройках панели, могут встретиться те же имена. */
+static const char *const xh_names[] = {
+    "sessionPlacement", "sessionIDPlacement", "seqPlacement",
+    "uplinkDataPlacement", "xPaddingMethod", "xPaddingObfsMode", "uplinkHTTPMethod",
+    "seqKey", "xPaddingKey", "xPaddingPlacement", "sessionIDKey", "uplinkDataKey",
+    "xPaddingHeader", "xPaddingBytes", "scMaxEachPostBytes", "noGRPCHeader"
+};
+#define XH_KEYS (sizeof xh_names / sizeof *xh_names)
+struct xh_opts { const char *at[XH_KEYS], *headers, *mux, *interval, *download; };
+
+static void xh_collect(struct xh_opts *opts, const char *raw) {
+    struct sj j = { .p = raw };
+    int first = 1;
+    char k[48];
+    while (sj_obj_key(&j, &first, k, sizeof k) == 0) {
+        if (!strcasecmp(k, "headers")) opts->headers = j.p;
+        else if (!strcasecmp(k, "xmux")) opts->mux = j.p;
+        else if (!strcasecmp(k, "downloadSettings")) opts->download = j.p;
+        else if (!strcasecmp(k, "scMinPostsIntervalMs")) opts->interval = j.p;
+        for (size_t i = 0; i < XH_KEYS; i++) {
+            if (!strcasecmp(k, xh_names[i])) {
+                opts->at[i] = j.p;
+                break;
+            }
+        }
+        sj_skip(&j);
     }
-    if (len >= cap) return -1;
-    memcpy(out, k, len);
-    out[len] = 0;
-    return 1;
 }
 
-static int xh_extra_bad(const char *json) {
-    static const char *const keys[] = { "downloadSettings", "sessionPlacement", "sessionIDPlacement",
+static int xh_value(const struct xh_opts *opts, const char *key, char *out, size_t cap) {
+    out[0] = 0;
+    for (size_t i = 0; i < XH_KEYS; i++) {
+        if (strcmp(key, xh_names[i])) continue;
+        const char *p = opts->at[i];
+        if (!p || !strncmp(p, "null", 4)) return 0;
+        if (*p == '"') {
+            struct sj j = { .p = p };
+            return sj_str(&j, out, cap) || j.cut ? -1 : 1;
+        }
+        size_t len = *p == '{' || *p == '[' ? 1 : strcspn(p, ",} \t\r\n");
+        if (!len || len >= cap) return -1;
+        sl_set_field(out, cap, p, len);
+        return 1;
+    }
+    return 0;
+}
+
+static int xh_extra_bad(const struct xh_opts *json) {
+    static const char *const keys[] = { "sessionPlacement", "sessionIDPlacement",
                                         "seqPlacement", "uplinkDataPlacement", "xPaddingMethod",
                                         "xPaddingObfsMode", "uplinkHTTPMethod" };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
@@ -352,12 +333,12 @@ static int xh_extra_bad(const char *json) {
     return 0;
 }
 
-static int xh_is_value(const char *json, const char *key, const char *value) {
+static int xh_is_value(const struct xh_opts *json, const char *key, const char *value) {
     char v[32];
     return xh_value(json, key, v, sizeof v) >= 0 && !strcmp(v, value);
 }
 
-static int xh_key(const char *json, const char *option, const char *fallback, char key[32], int header) {
+static int xh_key(const struct xh_opts *json, const char *option, const char *fallback, char key[32], int header) {
     if (xh_value(json, option, key, 32) < 0) return -1;
     if (!key[0]) snprintf(key, 32, "%s", fallback);
     for (char *p = key; *p; p++) {
@@ -371,20 +352,34 @@ static int xh_key(const char *json, const char *option, const char *fallback, ch
     return 0;
 }
 
-static int xh_header_forbidden(const char *name) {
-    const char *const forbidden[] = { "connection", "content-length", "host", "keep-alive",
-                                      "proxy-connection", "te", "transfer-encoding", "upgrade" };
-    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; i++)
-        if (!strcmp(name, forbidden[i])) return 1;
+/* Обычные пути сессии и номера пакета. Место набивки независимо от
+ * режима XHTTP. Обозначения r/h/q/c соответствуют четырём вариантам Xray. */
+static int xh_padding_settings(struct vless_node *n, const struct xh_opts *json,
+                               const struct sl_xh_headers *h) {
+    char v[32], header[32], place;
+    const char *path_keys[] = {"sessionIDPlacement", "sessionPlacement", "seqPlacement"};
+    for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
+        if (xh_value(json, path_keys[i], v, sizeof v) < 0 || (*v && strcmp(v, "path"))) return -1;
+    if (xh_value(json, "uplinkDataPlacement", v, sizeof v) < 0 ||
+        (*v && strcmp(v, "body") && strcmp(v, "auto")) || h->method != 'p') return -1;
+    if (xh_value(json, "xPaddingPlacement", v, sizeof v) < 0) return -1;
+    if (!*v || !strcmp(v, "queryInHeader")) place = 'r';
+    else if (!strcmp(v, "header")) place = 'h';
+    else if (!strcmp(v, "cookie")) place = 'c';
+    else if (!strcmp(v, "query")) place = 'q';
+    else return -1;
+    if (place == 'q' || place == 'c') strcpy(header, "cookie");
+    else if (xh_key(json, "xPaddingHeader", "x-padding", header, 1) ||
+             xh_header_forbidden(header) || !strcmp(header, "content-type") ||
+             !strcmp(header, "user-agent")) return -1;
+    snprintf(n->headers, sizeof n->headers, SL_XH_PAD_PREFIX "%c%c %s %s\n",
+             place, h->pad_method, h->padding, header);
     return 0;
 }
 
-static int xh_packet_settings(struct vless_node *n, const char *json) {
-    if (!xh_is_value(json, "xPaddingObfsMode", "true") || !xh_is_value(json, "seqPlacement", "query"))
-        return -1;
+static int xh_packet_settings(struct vless_node *n, const struct xh_opts *json) {
+    if (!xh_is_value(json, "xPaddingObfsMode", "true")) return -1;
     char v[32];
-    if (xh_value(json, "downloadSettings", v, sizeof v) < 0 || (v[0] && strcmp(v, "null")))
-        return -1;
     struct sl_xh_headers h;
     if (xh_value(json, "xPaddingMethod", v, sizeof v) < 0) return -1;
     if (!strcmp(v, "tokenish")) h.pad_method = 't';
@@ -396,6 +391,7 @@ static int xh_packet_settings(struct vless_node *n, const char *json) {
     else return -1;
     if (xh_key(json, "seqKey", "x_seq", h.seq, 0) ||
         xh_key(json, "xPaddingKey", "x_padding", h.padding, 0)) return -1;
+    if (!xh_is_value(json, "seqPlacement", "query")) return xh_padding_settings(n, json, &h);
     if (xh_is_value(json, "xPaddingPlacement", "query")) {
         const char *path_keys[] = { "sessionIDPlacement", "sessionPlacement" };
         for (size_t i = 0; i < sizeof path_keys / sizeof *path_keys; i++)
@@ -425,14 +421,185 @@ static int xh_packet_settings(struct vless_node *n, const char *json) {
     return len < 0 || (size_t)len >= sizeof(n->headers) ? -1 : 0;
 }
 
-void sl_parse_extra(struct vless_node *n, const char *extra) {
-    if (xh_extra_bad(extra) && xh_packet_settings(n, extra)) n->xh_extra = 1;
-    const char *k = strstr(extra, "\"xPaddingBytes\"");
-    if (k && (k = strchr(k + 15, ':'))) sl_pad_range(n, k + 1);
-    k = strstr(extra, "\"scMaxEachPostBytes\"");
-    if (k && (k = strchr(k + 20, ':'))) sl_post_range(n, k + 1);
+/* Сначала проверяем цифру, затем умножаем. На 32-битных машинах
+ * промежуточный результат для 2147483648 уже не помещается в int. */
+static int xh_limit(const char *p, struct xh_range *out, int keep) {
+    char text[32];
+    if (*p == '"') {
+        struct sj j = {.p = p};
+        if (sj_str(&j, text, sizeof text) || j.cut) return -1;
+        p = text;
+    } else {
+        size_t n = strcspn(p, ",} \t\r\n");
+        if (n >= sizeof text) return -1;
+        sl_set_field(text, sizeof text, p, n);
+        p = text;
+    }
+    int negative = keep && *p == '-';
+    if (negative) p++;
+    for (int i = 0; i < 2; i++) {
+        if (*p < '0' || *p > '9') return -1;
+        uint32_t v = 0;
+        do {
+            unsigned d = (unsigned)(*p++ - '0');
+            if (v > (INT32_MAX - d) / 10u) return -1;
+            v = v * 10u + d;
+        } while (*p >= '0' && *p <= '9');
+        if (!i) out->from = v;
+        out->to = v;
+        if (keep || *p != '-' || i) break;
+        p++;
+    }
+    if (*p || out->from > out->to) return -1;
+    return negative && out->to ? 1 : 0;
 }
 
+static int xh_limits(struct xh_config *x, const char *raw) {
+    struct sj j = {.p = raw};
+    int first = 1, rc;
+    char k[48];
+    while ((rc = sj_obj_key(&j, &first, k, sizeof k)) == 0) {
+        struct xh_range *r = NULL;
+        if (!strcasecmp(k, "maxConcurrency")) r = &x->concurrency;
+        else if (!strcasecmp(k, "maxConnections")) r = &x->connections;
+        else if (!strcasecmp(k, "cMaxReuseTimes")) r = &x->reuse;
+        else if (!strcasecmp(k, "hMaxRequestTimes")) r = &x->requests;
+        else if (!strcasecmp(k, "hMaxReusableSecs")) r = &x->seconds;
+        else if (!strcasecmp(k, "hKeepAlivePeriod")) {
+            struct xh_range tmp;
+            int sign = xh_limit(j.p, &tmp, 1);
+            if (sign < 0) return -1;
+            x->keepalive = sign ? -1 : (int32_t)tmp.to;
+        }
+        if (r && xh_limit(j.p, r, 0)) return -1;
+        sj_skip(&j);
+    }
+    if (rc != 1 || (x->concurrency.to && x->connections.to)) return -1;
+    if (!x->concurrency.to && !x->connections.to && !x->reuse.to &&
+        !x->requests.to && !x->seconds.to && !x->keepalive) {
+        x->connections = (struct xh_range){3, 3};
+        x->requests = (struct xh_range){600, 900};
+        x->seconds = (struct xh_range){1800, 3000};
+    }
+    return 0;
+}
+
+static void xh_parse(struct vless_node *n, const char *extra, int nested);
+
+/* У скачивания своя защита и свои HTTP-настройки. Секции могут
+ * предшествовать security. Отсутствие защиты означает none. */
+static const struct tr_node *xh_download(const char *raw) {
+    struct vless_node d = {0};
+    struct sj j = {.p = raw};
+    const char *tls = NULL, *reality = NULL, *settings = NULL, *split = NULL, *method = NULL;
+    int first = 1, rc;
+    char key[48];
+    while ((rc = sj_obj_key(&j, &first, key, sizeof key)) == 0) {
+        if (!strcasecmp(key, "address")) {
+            if (sj_str(&j, d.host, sizeof d.host)) return NULL;
+        } else if (!strcasecmp(key, "port")) {
+            struct xh_range port;
+            if (xh_limit(j.p, &port, 1) || !port.to || port.to > 65535) return NULL;
+            d.port = (uint16_t)port.to;
+            sj_skip(&j);
+        } else if (!strcasecmp(key, "network")) {
+            if (sj_str(&j, d.type, sizeof d.type)) return NULL;
+        } else if (!strcasecmp(key, "security")) {
+            if (sj_str(&j, d.security, sizeof d.security)) return NULL;
+        } else {
+            if (!strcasecmp(key, "method")) method = j.p;
+            if (!strcasecmp(key, "tlsSettings")) tls = j.p;
+            if (!strcasecmp(key, "realitySettings")) reality = j.p;
+            if (!strcasecmp(key, "xhttpSettings")) settings = j.p;
+            if (!strcasecmp(key, "splithttpSettings")) split = j.p;
+            sj_skip(&j);
+        }
+    }
+    if (rc != 1 || !d.port) return NULL;
+    if (method) {
+        j.p = method;
+        if (sj_str(&j, d.type, sizeof d.type)) return NULL;
+    }
+    sl_normalize_type(&d);
+    sl_lower(d.security);
+    if (strcmp(d.type, "xhttp")) return NULL;
+    const char *sec = !strcmp(d.security, "tls") ? tls : !strcmp(d.security, "reality") ? reality : NULL;
+    if (sec) {
+        j.p = sec;
+        if (*sec != '{') return NULL;
+        xray_security(&j, &d);
+    }
+    if (!settings) settings = split;
+    if (settings) {
+        if (*settings != '{') return NULL;
+        xh_parse(&d, xray_xhttp(&j, &d, settings), 1);
+    }
+    if (j.cut || d.skip_reason[0] || sl_link_usable_pre(&d) || sl_link_usable_post(&d)) return NULL;
+    /* Узлы копируются по значению. В общей таблице не должно остаться
+     * ни одного указателя на временные поля d или исходный JSON. */
+    struct tr_node t;
+    memset(&t, 0, sizeof t);
+    sl_tr_node(&d, &t);
+    const char **fields[] = {&t.host, &t.type, &t.security, &t.sni, &t.fp, &t.pbk, &t.sid,
+                             &t.path, &t.service, &t.mode, &t.http_host, &t.headers};
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+        const char *s = *fields[i];
+        *fields[i] = sl_intern(s, strlen(s));
+        if (*fields[i] == SL_FULL) return NULL;
+    }
+    const char *saved = sl_intern((const char *)&t, sizeof t);
+    return saved == SL_FULL ? NULL : (const void *)saved;
+}
+
+static int xh_configure(struct vless_node *n, const struct xh_opts *opts, int nested) {
+    struct xh_config x;
+    memset(&x, 0, sizeof x);
+    if (xh_limits(&x, opts->mux ? opts->mux : "{}"))
+        sl_mark_cut(n, "xhttp: неверные пределы xmux", 1);
+    else if (opts->interval && xh_limit(opts->interval, &x.interval, 0))
+        sl_mark_cut(n, "xhttp: неверный scMinPostsIntervalMs", 1);
+    else if (opts->download && (nested || !(x.download = xh_download(opts->download))))
+        n->xh_extra = 1;
+    if (n->trunc_what) return -1;
+    if (!x.interval.to) x.interval = (struct xh_range){30, 30};
+    const char *saved = sl_intern((const char *)&x, sizeof x);
+    if (saved == SL_FULL) { sl_mark_cut(n, "нет памяти под настройки xhttp", 1); return -1; }
+    n->xh = (const void *)saved;
+    return 0;
+}
+
+static void xh_parse(struct vless_node *n, const char *extra, int nested) {
+
+    struct xh_opts opts = {0};
+    xh_collect(&opts, extra);
+    if ((opts.mux || opts.interval || opts.download) && xh_configure(n, &opts, nested)) return;
+    if (xh_extra_bad(&opts) && xh_packet_settings(n, &opts)) n->xh_extra = 1;
+    if (xh_is_value(&opts, "noGRPCHeader", "true") && sl_xh_layout_of(n->headers) == SL_XH_DEFAULT) {
+        size_t used = strlen(n->headers);
+        if (used + sizeof(SL_XH_NO_GRPC) > sizeof n->headers) n->headers_bad = 1;
+        else memcpy(n->headers + used, SL_XH_NO_GRPC, sizeof(SL_XH_NO_GRPC));
+    }
+    if (opts.headers && !strcmp(n->type, "xhttp")) {
+        struct sj j = { .p = opts.headers };
+        int first = 1, rc;
+        char key[sizeof n->headers], value[sizeof n->headers];
+        while ((rc = sj_obj_key(&j, &first, key, sizeof key)) == 0) {
+            if (sj_str(&j, value, sizeof value) || j.cut || sl_xh_add_header(n, key, value)) {
+                n->headers_bad = 1;
+                break;
+            }
+        }
+        if (rc < 0) n->headers_bad = 1;
+    }
+    char v[32];
+    if (xh_value(&opts, "xPaddingBytes", v, sizeof v) > 0) sl_pad_range(n, v);
+    if (xh_value(&opts, "scMaxEachPostBytes", v, sizeof v) > 0) sl_post_range(n, v);
+}
+
+
+void sl_parse_extra(struct vless_node *n, const char *extra) {
+    xh_parse(n, extra, 0);
+}
 
 /* ---- длинные значения узла: encryption и pqv ---------------------------------------------------
  *
@@ -447,7 +614,10 @@ void sl_parse_extra(struct vless_node *n, const char *extra) {
  * непригодными («таблица полна»): подписка на 300 узлов с разными ключами теряла последние, и каждое
  * обновление с новыми ключами постепенно выбирало таблицу насовсем (I-526). Теперь таблица — открытая
  * хеш-таблица, растёт по надобности; рост ограничен памятью, а не константой. */
-static struct { const char **t; size_t cap, n; } g_intern;
+/* У двоичных настроек есть нулевые байты. Длину храним явно, память
+ * malloc сохраняет выравнивание и для структур с указателями. */
+struct intern_entry { const char *data; size_t len; };
+static struct { struct intern_entry *t; size_t cap, n; } g_intern;
 static volatile int g_intern_lock;
 /* Метки непригодных значений: разбор не удался, причина уже названа в node_usable. SL_FULL остаётся
  * ответом при нехватке памяти (таблицы больше нет). */
@@ -463,13 +633,13 @@ static size_t intern_hash(const char *v, size_t n) {
 /* Таблица удваивается, пока занято больше половины; строки переезжают указателями, не копиями. */
 static int intern_grow(void) {
     size_t nc = g_intern.cap ? g_intern.cap * 2 : 256;
-    const char **nt = calloc(nc, sizeof *nt);
+    struct intern_entry *nt = calloc(nc, sizeof *nt);
     if (!nt) return -1;
     for (size_t i = 0; i < g_intern.cap; i++) {
-        const char *s = g_intern.t[i];
-        if (!s) continue;
-        size_t k = intern_hash(s, strlen(s)) & (nc - 1);
-        while (nt[k]) k = (k + 1) & (nc - 1);
+        struct intern_entry s = g_intern.t[i];
+        if (!s.data) continue;
+        size_t k = intern_hash(s.data, s.len) & (nc - 1);
+        while (nt[k].data) k = (k + 1) & (nc - 1);
         nt[k] = s;
     }
     free(g_intern.t);
@@ -484,13 +654,13 @@ const char *sl_intern(const char *v, size_t n) {
     if ((g_intern.n + 1) * 2 > g_intern.cap && intern_grow() != 0 && !g_intern.cap) goto out;
     size_t k = intern_hash(v, n) & (g_intern.cap - 1);
     for (;;) {
-        const char *s = g_intern.t[k];
+        const char *s = g_intern.t[k].data;
         if (!s) {
             char *c = (g_intern.n + 1) * 2 <= g_intern.cap + g_intern.cap / 2 ? malloc(n + 1) : NULL;
-            if (c) { memcpy(c, v, n); c[n] = '\0'; g_intern.t[k] = c; g_intern.n++; r = c; }
+            if (c) { memcpy(c, v, n); c[n] = '\0'; g_intern.t[k] = (struct intern_entry){c, n}; g_intern.n++; r = c; }
             break;
         }
-        if (strlen(s) == n && !memcmp(s, v, n)) { r = s; break; }
+        if (g_intern.t[k].len == n && !memcmp(s, v, n)) { r = s; break; }
         k = (k + 1) & (g_intern.cap - 1);
     }
 out:
@@ -775,18 +945,21 @@ static int upg_node_bad(struct vless_node *n, int ws) {
  * параметров vless:// в sub.c; VLESS-своё (flow, encryption) разбирает own вызывающего. */
 int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if (klen == 4 && !strncmp(k, "type", 4)) {
-        SL_SET(n, type, v, vlen);
-        /* Те же вторые имена, что у конфига Xray (sub.c): raw — каноническое имя tcp с Xray 24.9.30,
-         * websocket — ws. Без этого ссылка с type=raw отсеивалась «транспорт raw не поддержан». */
-        if (!strcmp(n->type, "raw")) snprintf(n->type, sizeof(n->type), "tcp");
-        else if (!strcmp(n->type, "splithttp")) snprintf(n->type, sizeof(n->type), "xhttp");
-        else if (!strcmp(n->type, "websocket")) snprintf(n->type, sizeof(n->type), "ws");
+        SL_SET_PCT(n, type, v, vlen);
+        sl_normalize_type(n);
     }
-    else if (klen == 8 && !strncmp(k, "security", 8)) SL_SET(n, security, v, vlen);
-    else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET(n, sni, v, vlen);
-    else if (klen == 2 && !strncmp(k, "fp", 2)) sl_set_field(n->fp, sizeof(n->fp), v, vlen);   /* имя отпечатка: длинное незнакомое — умолчание, не отказ */
-    else if (klen == 3 && !strncmp(k, "pbk", 3)) SL_SET(n, pbk, v, vlen);
-    else if (klen == 3 && !strncmp(k, "sid", 3)) SL_SET(n, sid, v, vlen);
+    else if (klen == 8 && !strncmp(k, "security", 8)) {
+        SL_SET_PCT(n, security, v, vlen);
+        sl_lower(n->security);
+    }
+    else if (klen == 3 && !strncmp(k, "sni", 3)) SL_SET_PCT(n, sni, v, vlen);
+    else if (klen == 2 && !strncmp(k, "fp", 2)) {
+        char fp[48];
+        sl_pct_copy(fp, sizeof fp, v, vlen);
+        sl_set_fp(n, fp);
+    }   /* имя отпечатка: длинное незнакомое — умолчание, не отказ */
+    else if (klen == 3 && !strncmp(k, "pbk", 3)) SL_SET_PCT(n, pbk, v, vlen);
+    else if (klen == 3 && !strncmp(k, "sid", 3)) SL_SET_PCT(n, sid, v, vlen);
     else if (klen == 10 && !strncmp(k, "headerType", 10)) { if (vlen == 4 && !strncmp(v, "http", 4)) n->tcp_http = 1; }
     /* pqv — постквантовая часть Xray-core (паритет 26.9): проверка подписи ML-DSA-65 сертификата
      * Reality. Значение длинное — см. sl_intern. */
@@ -814,16 +987,30 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     }
     else if (klen == 4 && !strncmp(k, "path", 4)) SL_SET_PCT(n, path, v, vlen);
     else if (klen == 11 && !strncmp(k, "serviceName", 11)) SL_SET_PCT(n, service, v, vlen);
-    else if (klen == 4 && !strncmp(k, "mode", 4)) SL_SET(n, mode, v, vlen);
-    /* host — заголовок Host у ws и httpupgrade. У xhttp в ссылке он тоже бывает, но xhttp его не
-     * читает: :authority там — sni, как было. */
+    else if (klen == 4 && !strncmp(k, "mode", 4)) SL_SET_PCT(n, mode, v, vlen);
+    /* host — заголовок Host у ws и httpupgrade, :authority у xhttp. */
     else if (klen == 4 && !strncmp(k, "host", 4)) SL_SET_PCT(n, http_host, v, vlen);
     /* extra — настройки транспорта в JSON. Читается ради длины набивки: сервер её ПРОВЕРЯЕТ и на
      * чужую отвечает 400 (см. sl_pad_range). Буфер под ПРОЦЕНТНУЮ форму: она втрое длиннее текста,
      * и 256 байт обрезали JSON до раскодирования — xPaddingBytes дальше ~85 знаков пропадал молча. */
+    else if (klen == 15 && !strncmp(k, "x_padding_bytes", 15)) {
+        if (!n->pad_set && vlen < 64) {
+            char range[64];
+            sl_set_field(range, sizeof range, v, vlen);
+            sl_pct_decode(range);
+            sl_pad_range(n, range);
+        }
+    }
     else if (klen == 5 && !strncmp(k, "extra", 5)) {
-        char *ex = sl_param_dup(v, vlen);      /* по длине значения, а не 2048 байт с обрезкой */
-        if (ex) { sl_parse_extra(n, ex); free(ex); }
+        char *ex = malloc(vlen + 1);
+        if (ex) {
+            sl_set_field(ex, vlen + 1, v, vlen);
+            /* urlencode у Marzban пишет пробел как '+', сам плюс — как %2B. */
+            for (char *p = ex; *p; p++) if (*p == '+') *p = ' ';
+            sl_pct_decode(ex);
+            sl_parse_extra(n, ex);
+            free(ex);
+        }
         else sl_mark_cut(n, "extra", 1);
     }
     else return 0;
@@ -844,7 +1031,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     /* Протокол с собственной копией секрета (trojan: pass, длиннее uuid[64]) просит указатель — для него
      * эта копия справочная, и её обрезка узел не портит. Без указателя (vless) uuid и есть данные. */
     if (secret) sl_set_field(n->uuid, sizeof(n->uuid), p, (size_t)(at - p));
-    else SL_SET(n, uuid, p, (size_t)(at - p));
+    else SL_SET_PCT(n, uuid, p, (size_t)(at - p));
     if (secret) *secret = p;
     if (secret_n) *secret_n = (size_t)(at - p);
 
@@ -895,6 +1082,9 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     snprintf(n->type, sizeof(n->type), "tcp");
     if (qmark) {
         const char *end = hash && hash > qmark ? hash : qmark + strlen(qmark);
+        char alpn[sizeof n->alpn] = "";
+        const char *authority = NULL, *extra = NULL;
+        size_t authority_n = 0, extra_n = 0;
         const char *k = qmark + 1;
         while (k < end) {
             const char *amp = memchr(k, '&', (size_t)(end - k));
@@ -903,10 +1093,26 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
             if (eq) {
                 size_t klen = (size_t)(eq - k), vlen = (size_t)(stop - eq - 1);
                 const char *v = eq + 1;
-                if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
+                if (klen == 4 && !strncmp(k, "alpn", 4)) {
+                    sl_pct_copy(alpn, sizeof alpn, v, vlen);
+                } else if (klen == 9 && !strncmp(k, "authority", 9)) {
+                    authority = v;
+                    authority_n = vlen;
+                } else if (klen == 5 && !strncmp(k, "extra", 5)) {
+                    extra = v;
+                    extra_n = vlen;
+                } else if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
             }
             if (!amp) break;
             k = amp + 1;
+        }
+        if (!strcmp(n->security, "tls")) strcpy(n->alpn, alpn);
+        if (extra && !strcmp(n->type, "xhttp")) sl_link_param(n, "extra", 5, extra, extra_n);
+        /* type может стоять в конце. У gRPC за :authority отвечает только
+         * одноимённый параметр, host относится к другим транспортам. */
+        if (!strcmp(n->type, "grpc")) {
+            n->http_host[0] = 0;
+            if (authority) SL_SET_PCT(n, http_host, authority, authority_n);
         }
     }
 
@@ -920,6 +1126,8 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
  * причин у VLESS от этого не меняется. Поля, которых в ссылке не было, к этому моменту уже
  * заполнены умолчаниями: делает это первая строка. */
 int sl_link_usable_pre(struct vless_node *n) {
+    if (n->xh && n->xh->download && !strcmp(n->mode, "stream-one"))
+        sl_mark_cut(n, "downloadSettings несовместим с stream-one", 1);
     if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
 
     /* Значение не влезло в поле узла: обрезанное — уже другое (ключ, путь, имя сервера), и узел с ним
@@ -943,6 +1151,10 @@ int sl_link_usable_pre(struct vless_node *n) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "tcp headerType=http не поддержан");
         return 1;
     }
+    if (n->headers_bad && !strcmp(n->type, "xhttp")) {
+        snprintf(n->skip_reason, sizeof n->skip_reason, "негодные headers у xhttp");
+        return 1;
+    }
     enum sl_xh_layout layout = sl_xh_layout_of(n->headers);
     if (!strcmp(n->type, "xhttp") && layout != SL_XH_DEFAULT) {
         int packet = !strcmp(n->mode, "packet-up") ||
@@ -950,6 +1162,8 @@ int sl_link_usable_pre(struct vless_node *n) {
         if (!packet || n->pad_to > 1000 ||
             (layout == SL_XH_QUERY && strpbrk(n->path, "?#"))) n->xh_extra = 1;
     }
+    if (!strncmp(n->headers, SL_XH_PAD_PREFIX, sizeof(SL_XH_PAD_PREFIX) - 1) && n->pad_to > 1000)
+        n->xh_extra = 1;
     if (n->xh_extra && !strcmp(n->type, "xhttp")) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "xhttp: обфускация не поддержана");
         return 1;
@@ -1050,6 +1264,20 @@ int sl_link_usable_post(struct vless_node *n) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "vision поверх %s не бывает", n->type);
         return 1;
     }
+    if (!strcmp(n->type, "grpc")) {
+        for (const unsigned char *p = (const unsigned char *)n->headers; *p; p++) {
+            if (*p < 0x20 || *p == 0x7f) {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "негодный user_agent у grpc");
+                return 1;
+            }
+        }
+        for (const unsigned char *p = (const unsigned char *)n->http_host; *p; p++) {
+            if (*p <= 0x20 || *p == 0x7f) {
+                snprintf(n->skip_reason, sizeof n->skip_reason, "негодный authority у grpc");
+                return 1;
+            }
+        }
+    }
     if (upg && upg_node_bad(n, upg_ws)) return 1;
 
     /* Узел, который никуда не ведёт. Отдельная причина, а не «не подключился»: панели,
@@ -1088,12 +1316,12 @@ int sl_link_usable_post(struct vless_node *n) {
      *
      *   stream-one — один запрос POST, тело запроса наверх, тело ответа вниз. Дешевле
      *     всех, и его же выбирает сам Xray при reality с mode=auto, поэтому «auto» ведёт
-     *     сюда же;
+     *     сюда же, кроме случая с downloadSettings (stream-up);
      *   stream-up  — GET за загрузкой и длинный POST под выгрузку;
      *   packet-up  — GET за загрузкой и череда коротких POST по куску в каждом.
      *
      * Остаётся неподдержанным «stream-down» и всё незнакомое: у первого нет выгрузки
-     * вовсе, он половина связки с отдельным download-сервером, которой у нас нет. */
+     * вовсе, в downloadSettings скачивание выбирается автоматически. */
     if (!strcmp(n->type, "xhttp") && n->mode[0] &&
         strcmp(n->mode, "auto") != 0 && strcmp(n->mode, "stream-one") != 0 &&
         strcmp(n->mode, "stream-up") != 0 && strcmp(n->mode, "packet-up") != 0) {
@@ -1123,6 +1351,7 @@ void sl_skip_note(struct vless_sub_stats *st, const struct vless_node *n, const 
     if (n && n->name[0]) snprintf(s->example, sizeof(s->example), "%s", n->name);
     else if (n && n->host[0]) snprintf(s->example, sizeof(s->example), "%s:%u",
                                       vless_host_fmt(n->host).s, n->port);
+    sl_one_line(s->example);
     s->count = 1;
 }
 
