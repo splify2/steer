@@ -9,6 +9,7 @@
 #include "vless/inbound.h"
 #ifdef STEER_LAB_VLESS_D1
 #include "vless/datagram.h"
+#include "vless/mux.h"
 #endif
 #ifdef STEER_LAB_VLESS_TLS
 #include "lab_tls.h"
@@ -203,7 +204,7 @@ struct listener {
     int retiring;
 #endif
 };
-enum phase { HANDSHAKE, REPLY, DIALING, RELAY, CLOSING, UDP_CONTROL, VL_PACKETS };
+enum phase { HANDSHAKE, REPLY, DIALING, RELAY, CLOSING, UDP_CONTROL, VL_PACKETS, VL_MUX };
 struct client;
 struct direction {
     struct client *client;
@@ -329,6 +330,7 @@ struct client {
     struct s5_codec codec;
     struct vl_decoder vless;
 #ifdef STEER_LAB_VLESS_D1
+    struct lab_mux *mux;
     struct vl_datagrams packets;
     int packet_fd, packet_armed;
 #endif
@@ -394,11 +396,15 @@ static void wake_client(struct client *c)
     }
     loop_timer_set(h->work, 0);
 }
+#ifdef STEER_LAB_VLESS_D1
+static void mux_destroy(struct client *);
+#endif
 static void close_client(struct client *c)
 {
     if (!c->live || c->phase == CLOSING) return;
     c->phase = CLOSING;
 #ifdef STEER_LAB_VLESS_D1
+    mux_destroy(c);
     if (c->packet_armed) loop_fd_del(c->host->loop, c->packet_fd);
     if (c->packet_fd >= 0) close(c->packet_fd);
     c->packet_fd = -1;
@@ -689,6 +695,7 @@ static void monitor_control(struct client *c)
 }
 #endif
 #ifdef STEER_LAB_VLESS_D1
+#include "lab_mux.inc"
 /* One connected, loopback-only UDP socket per admitted lab stream. Only
  * the host sees the fd. No datagram or session is shared across clients. */
 static int vl_endpoint(struct client *c)
@@ -788,6 +795,9 @@ static void handshake(struct client *c)
             close_client(c); return;
         }
 #endif
+        if (result == VL_DONE && c->vless.request.command == 3 && getenv("STEER_LAB_MUX")) {
+            mux_start(c); return;
+        }
         if (result == VL_DONE && c->vless.request.command != 1) { vl_input(c); return; }
 #endif
         if (result < 0 || (result == VL_DONE && c->vless.request.command != 1)) {
@@ -891,6 +901,17 @@ static void advance(struct client *c)
             continue;
         }
 #ifdef STEER_LAB_VLESS_D1
+        if (c->phase == VL_MUX) {
+            loop_timer_set(c->deadline,30000);
+            if (!d->bytes) close_client(c);
+            else if (!i) {
+                c->input_length = d->offset+d->bytes;
+                mux_pump(c);
+            } else if (d->bytes < d->length)
+                (void)submit(d,c->down,1,d->offset+d->bytes,d->length-d->bytes);
+            else mux_pump(c);
+            continue;
+        }
         if (c->phase == VL_PACKETS) {
             loop_timer_set(c->deadline, 30000);
             if (!d->bytes) close_client(c);
@@ -917,6 +938,10 @@ static void advance(struct client *c)
                 c->phase = c->after_reply;
                 if (c->phase == RELAY) relay_start(c);
 #ifdef STEER_LAB_VLESS_D1
+                else if (c->phase == VL_MUX) {
+                    loop_timer_set(c->deadline,30000);
+                    mux_pump(c);
+                }
                 else if (c->phase == VL_PACKETS) {
                     loop_timer_set(c->deadline, 30000);
                     vl_watch(c);
@@ -1115,7 +1140,7 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             vl_decoder_init_vision(&c->vless,verify_uuid,c,
                 getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"),"1"));
 #endif
-        else if (getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"), "1"))
+        else if (getenv("STEER_LAB_MUX") || (getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"), "1")))
             vl_decoder_init_mux(&c->vless, verify_uuid, c);
 #endif
         else vl_decoder_init(&c->vless, verify_uuid, c);
@@ -1943,6 +1968,10 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
 #ifdef STEER_LAB_SOCKS_B2
     if (!vless && !socks_options(&h)) return 2;
     h.standalone_socks=!vless;
+#endif
+#ifdef STEER_LAB_VLESS_D1
+    if (getenv("STEER_LAB_MUX") && (strcmp(getenv("STEER_LAB_MUX"),"1") ||
+        getenv("STEER_LAB_VISION"))) return 2;
 #endif
 #ifdef STEER_LAB_VLESS_TLS
     if (getenv("STEER_LAB_VISION") && strcmp(getenv("STEER_LAB_VISION"),"1")) return 2;

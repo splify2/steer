@@ -9,6 +9,7 @@ import subprocess
 import ssl
 import uuid
 import tempfile
+import threading
 from named_tls_xray_test import certs
 import select
 import os
@@ -31,7 +32,7 @@ def public(key):
 
 
 @contextlib.contextmanager
-def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None):
+def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None, mux=False):
     with local_socket(socket.SOCK_STREAM, V4) as reserve:
         port = reserve.getsockname()[1]
     if sing:
@@ -60,6 +61,8 @@ def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identit
         config = dict(log=dict(loglevel="none"),
                       inbounds=[dict(listen=V4, port=port, protocol="socks", settings=dict(auth="noauth", udp=True, ip=V4))],
                       outbounds=[dict(protocol="vless", settings=dict(vnext=[node]), streamSettings=stream)])
+        if mux:
+            config["outbounds"][0]["mux"] = dict(enabled=True, concurrency=8, xudpConcurrency=8)
     with peer_process(binary, "-c" if sing else "-config", config, port) as proxy:
         yield proxy
 
@@ -142,9 +145,105 @@ def visions(args, reality, pbk, directory):
                     print(binary.name, mode, "Vision TCP, nested TLS and XUDP passed", flush=True)
 
 
+@contextlib.contextmanager
+def single_pipe(listener):
+    # The independent client can use only one transport connection. A
+    # second connect would remain queued, and is also checked explicitly.
+    with local_socket(socket.SOCK_STREAM, V4) as gate:
+        gate.listen()
+        gate.settimeout(4)
+        stop = threading.Event()
+        errors = []
+
+        def forward():
+            try:
+                with gate.accept()[0] as peer, connect(listener) as upstream:
+                    peer.settimeout(4)
+                    sockets = (peer, upstream)
+                    while not stop.is_set():
+                        for s in select.select(sockets, [], [], 0.1)[0]:
+                            data = s.recv(16384)
+                            if not data:
+                                return
+                            (upstream if s is peer else peer).sendall(data)
+            except OSError as exc:
+                if not stop.is_set():
+                    errors.append(exc)
+
+        worker = threading.Thread(target=forward)
+        worker.start()
+        try:
+            yield gate.getsockname()[1]
+            assert not select.select([gate], [], [], 0)[0], "extra TCP connection bypassed mux"
+        finally:
+            stop.set()
+            worker.join(6)
+            assert not worker.is_alive() and not errors, errors
+
+
+def multiplex(binary, xray, env, **settings):
+    with host(binary, extra_env=dict(env, STEER_LAB_MUX="1")) as listener, single_pipe(listener) as gate:
+        with client(xray, gate, mux=True, **settings) as proxy, server() as port, contextlib.ExitStack() as stack:
+            peers = []
+            for i in range(4):
+                s = stack.enter_context(connect(proxy))
+                login(s)
+                assert command(s, 1, address(V4, port))[0] == 0
+                s.sendall(bytes([i]))
+                assert exact(s, 1) == bytes([i])
+                peers.append(s)
+            for i in range(3):
+                blocks = [os.urandom(32000 + j) for j in range(len(peers))]
+                for s, body in zip(peers, blocks):
+                    s.sendall(body)
+                for s, body in reversed(list(zip(peers, blocks))):
+                    assert exact(s, len(body)) == body
+                peers.pop().close()
+    print("Xray Mux, four sessions on one transport", list(settings), flush=True)
+
+
+def mux_edges(binary):
+    def frame(i, status, dst=None, body=b"", udp=False):
+        meta = i.to_bytes(2, "big") + bytes((status, bool(body)))
+        if dst:
+            meta += bytes((2 if udp else 1,)) + dst.to_bytes(2,"big") + address(V4, dst)[:-2]
+        return len(meta).to_bytes(2,"big") + meta + (len(body).to_bytes(2,"big")+body if body else b"")
+
+    def recv(s):
+        head = exact(s, 6)
+        assert head[:2] == b"\0\4"
+        return (int.from_bytes(head[2:4], "big"), head[4], head[5],
+                exact(s, int.from_bytes(exact(s, 2), "big")) if head[5] == 1 else b"")
+
+    env = dict(ENV, STEER_LAB_MUX="1")
+    head = request(1, command=3)[:19]
+    with host(binary, extra_env=env) as l, server() as dst, connect(l) as s, echo(socket.SOCK_DGRAM) as (port, _):
+        s.sendall(head)
+        assert exact(s, 2) == bytes(2)
+        for i in range(1, 9):
+            for b in frame(i, 1, dst if i < 8 else port, bytes([i]), udp=i == 8):
+                s.sendall(bytes([b]))
+            assert recv(s) == (i, 2, 1, bytes([i]))
+        s.sendall(frame(9,1,dst,b"extra"))
+        assert recv(s) == (9,3,2,b"")
+        s.sendall(frame(2,3) + frame(10,1,dst,b"new") + frame(8,2,body=b"udp"))
+        assert {recv(s), recv(s)} == {(10,2,1,b"new"), (8,2,1,b"udp")}
+        s.sendall(frame(8,2,dst,b"wrong",udp=True))
+        assert recv(s) == (8,3,2,b"")
+        s.sendall(frame(1,2,body=b"live"))
+        assert recv(s) == (1,2,1,b"live")
+        s.sendall(frame(1,1,dst))
+        eof(s)
+    with host(binary, policy="block", extra_env=env) as l, local_socket(socket.SOCK_STREAM,V4) as sink, connect(l) as s:
+        sink.listen()
+        s.sendall(head+frame(1,1,sink.getsockname()[1],b"bad"))
+        assert exact(s, 2) == bytes(2) and recv(s) == (1,3,2,b"")
+        assert not select.select([sink],[],[],0.1)[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("tls", "xray", "sing", "legacy"):
+    for name in ("plain", "tls", "xray", "sing", "legacy"):
         parser.add_argument("--"+name, type=Path, required=True)
     args = parser.parse_args()
     for path, digest in [(args.xray, XRAY_SHA256), (args.sing, SING_SHA256)]:
@@ -155,6 +254,11 @@ def main():
                STEER_LAB_REALITY_ID=SID)
     with tempfile.TemporaryDirectory() as td:
         certs(Path(td))
+        mux_edges(args.plain)
+        multiplex(args.plain, args.xray, ENV)
+        multiplex(args.tls, args.xray, env, pbk=public(key))
+        multiplex(args.tls, args.xray, dict(ENV, STEER_LAB_CERT=td+"/leaf.pem", STEER_LAB_KEY=td+"/leaf.key"),
+                  ca=Path(td)/"good.pem")
         visions(args, env, public(key), Path(td))
     with host(args.tls, extra_env=env) as listener:
         for pq in (0, 1):

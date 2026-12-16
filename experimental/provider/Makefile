@@ -459,8 +459,8 @@ wg-recovery-guest-test: $(BUILD)/steer-prototype-wg-netns $(BUILD)/steer-prototy
 	$(PYTHON) -B wg_recovery_guest_test.py "$(POWER_TEST_KERNEL)" $^
 
 # D1. Isolated host-side TLS 1.3, explicit server-enabled wolfSSL only.
-D1_SRC = $(HOST_SRC) $(PROTOCOLS)/src/vless/datagram.c vless_loopback.c
-D1_HEADERS = $(wildcard *.h $(PROTOCOLS)/src/vless/*.h $(PROTOCOLS)/src/socks5/*.h)
+D1_SRC = $(HOST_SRC) $(PROTOCOLS)/src/vless/mux.c $(PROTOCOLS)/src/vless/datagram.c vless_loopback.c
+D1_HEADERS = lab_mux.inc $(wildcard *.h $(PROTOCOLS)/src/vless/*.h $(PROTOCOLS)/src/socks5/*.h)
 D1_LEGACY = $(PROTOCOLS)/legacy/vless/src/proto/vless
 $(BUILD)/vless-legacy-client: vless_legacy_client_test.c $(D1_LEGACY)/vless_proto.c $(D1_LEGACY)/vless_proto.h | $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -I$(D1_LEGACY) $< $(D1_LEGACY)/vless_proto.c $(LDFLAGS) -o $@
@@ -486,6 +486,6 @@ $(BUILD)/vless-reality-client: $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(WOLFSS
 	    $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
 
 .PHONY: lab-vless-variants-test
-lab-vless-variants-test: $(BUILD)/vless-loopback-tls $(BUILD)/vless-reality-client
-	$(PYTHON) -B vless_variants_test.py --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
+lab-vless-variants-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-reality-client
+	$(PYTHON) -B vless_variants_test.py --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
 	    --xray "$(XRAY)" --sing "$(SING_BOX)"
