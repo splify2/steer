@@ -37,14 +37,14 @@ def verify_release(root, manifest, public_key, signature):
 
 
 @contextmanager
-def process(root,argv):
+def process(root,argv,child_setup=None):
     with subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                          cwd=root,env={},close_fds=True) as proc:
+                          cwd=root,env={},close_fds=True,preexec_fn=child_setup) as proc:
         try:
             require(select.select([proc.stdout],[],[],6)[0],"candidate readiness timeout")
             line=os.read(proc.stdout.fileno(),8192)
             require(line.endswith(b"\n") and proc.poll() is None,"candidate startup failed")
-            yield line
+            yield proc,line
         finally:
             proc.terminate()
             try:
@@ -56,7 +56,7 @@ def process(root,argv):
         require(status==0,"candidate did not exit cleanly")
 
 
-def ui_check(port,token,doc):
+def ui_check(port,token,doc,revision=1):
     def call(method,path,headers):
         conn=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
         try:
@@ -70,7 +70,8 @@ def ui_check(port,token,doc):
                       "Origin":f"http://127.0.0.1:{port}","Content-Type":"application/json"})
     require(auth.get("authenticated") is True and cookie,"candidate login failed")
     config,_=call("GET","config",{"Cookie":cookie})
-    require(config.get("document")==doc and str(config.get("revision"))=="1","unexpected candidate state")
+    require(str(config.get("revision"))==str(revision) and
+            (revision!=1 or config.get("document")==doc),"unexpected candidate state")
 
 
 def receive(sock,count):
@@ -117,11 +118,11 @@ def smoke(root,code,state):
     config=state/"local.json"
     doc=decode(config.read_bytes())
     control=root/"core.sock"
-    with process(root,[code/"core","--config",config,"--control",control]) as ready:
+    with process(root,[code/"core","--config",config,"--control",control]) as (_,ready):
         require(ready.startswith(b"READY ") and decode(ready[6:]).get("runtimeReady") is True,
                 "candidate is not ready")
         with process(root,[code/"ui","--port","0","--assets",code/"assets",
-                           "--admin-file",auth,"--core-control",control]) as addr:
+                           "--admin-file",auth,"--core-control",control]) as (_,addr):
             match=re.fullmatch(rb"http://127\.0\.0\.1:(\d+)/\n",addr)
             require(match,"unexpected UI address")
             ui_check(int(match[1]),token,doc)

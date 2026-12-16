@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
+import signal
 import shutil
 import stat
 import socket
@@ -68,6 +70,44 @@ def smoke(root, software, state, port, apply=False, revision=1):
                     greeting(stream)
                     stream.sendall(request(target))
                     assert response(stream) != 0
+
+
+def supervised(root, pair, output, plan, candidate, revision, crash=False):
+    key = secrets.token_hex(32)
+    auth = root / 'service-admin'
+    auth.write_text(key)
+    auth.chmod(0o600)
+    command = [sys.executable, '-B', HERE/'pair_service.py', *pair[1:], '--candidate', candidate,
+               '--package-manifest', root/'package.json', '--signature', root/'signature',
+               '--public-key', root/'public', '--admin-file', auth, '--expected', plan['expected'],
+               '--prepared', output]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 12)[0]
+            line = proc.stdout.readline()
+            assert line and key.encode() not in line, proc.stderr.read()
+            ready = json.loads(line)
+            assert ready['generation'] == candidate and ready['revision'] == revision
+            assert ready['url'].startswith('http://127.0.0.1:')
+            url = ready['url'].rstrip('/')
+            cookie, _ = ui.login(url, key)
+            assert ui.request(url,'v1/config',200,cookie=cookie)[0]['revision'] == revision
+            run(*pair, 'rollback', '--candidate', candidate, '--candidate-manifest',
+                output/'manifest.json', reject=True)
+            assert proc.poll() is None
+            if crash:
+                os.kill(ready['ui'], signal.SIGKILL)
+            else:
+                proc.terminate()
+            out, errors = proc.communicate(timeout=10)
+            assert not out and key.encode() not in errors
+            assert proc.returncode == int(crash), errors
+            if crash:
+                assert b'a managed process exited' in errors
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
 
 
 def exercise(root, baseline, binary, host, assets):
@@ -176,6 +216,9 @@ def exercise(root, baseline, binary, host, assets):
     run(*retry,reject=True)
     assert run(*cli,'restore',*selection) == after
     smoke(root, prefix/after, state, port, revision=2)
+    supervised(root, pair, output, plan, after, 2, crash=True)
+    supervised(root, pair, output, plan, after, 2)
+    print('PASS signed service restart, revision 2, exclusion of concurrent rollback and child exit')
     revert = (*pair,'rollback','--candidate',after,'--candidate-manifest',manifest)
     spec.write_bytes(raw+b'\n')
     run(*revert,reject=True)
