@@ -19,6 +19,9 @@ struct steer_prototype_prepared_input {
 #endif
     uint64_t expected,serial,deadline_ms;
     unsigned control_index;
+#ifdef STEER_MANAGEMENT
+    char report[8192];
+#endif
     int validate,error; /* HTTP-style error;499 means cancelled, never published */
 };
 #ifdef STEER_PROTOTYPE_HY2

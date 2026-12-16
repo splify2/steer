@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #define _GNU_SOURCE
 #include "prototype_prepare.h"
+#ifdef STEER_MANAGEMENT
+#include "management_job.h"
+#endif
 #ifdef STEER_PROTOTYPE_HY2
 #include "hy2_tcp_client.h"
 #include "inbound_tls.h"
@@ -72,6 +75,13 @@ int steer_prototype_prepare_verified(const struct steer_prototype_stream_outboun
 static void prepare(struct job *job,const struct steer_prototype_socks_vpn_allowlist *socks_vpn) {
     struct steer_prototype_prepared_input *r=&job->result;
     r->error=interrupted(job);if(r->error)return;
+#ifdef STEER_MANAGEMENT
+    if(r->validate==STEER_JOB_REPORT){
+        r->error=steer_management_job(job->document,job->length,r->expected,r->report,sizeof r->report);
+        if(!r->error)r->error=interrupted(job);
+        return;
+    }
+#endif
     uint32_t code=steer_prototype_config_parse_with_vpn(job->document,job->length,job->generation,socks_vpn,&r->config).code;
     if(code) { r->error=code==STEER_PV1_RESOURCE_EXHAUSTED?503:422;return; }
 #ifdef STEER_PROTOTYPE_HY2

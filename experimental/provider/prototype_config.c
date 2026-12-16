@@ -572,6 +572,41 @@ static int v3_rule(const struct steer_spec_rule_view *r,const struct ynode *sour
     }
     return 1;
 }
+#ifdef STEER_MANAGEMENT
+/* A declared principal can only restrict a listener. Its credential references
+ * must match each use exactly. A missing user cannot silently enable one. */
+static int managed_principals(const struct ynode *root,struct steer_prototype_config *c){
+    const struct ynode *users=ynode_get(root,"users"),*in=ynode_get(root,"inbounds");
+    if(!users)return 1;
+    if(users->kind!=YN_MAP||users->len>STEER_PROTOTYPE_MAX_LISTENERS)return 0;
+    for(size_t i=0;i<users->len;i++){
+        const struct ynode *u=ynode_val_at(users,i),*refs=ynode_get(u,"credentials");
+        char name[65];
+        uint32_t enabled;
+        unsigned used=0;
+        if(!keys(u,"enabled credentials")||!id(ynode_key_at(users,i),name)||!flag(ynode_get(u,"enabled"),1,&enabled)||
+           !refs||refs->kind!=YN_MAP||!refs->len)return 0;
+        for(uint32_t j=0;j<c->listener_count;j++){
+            struct steer_prototype_listener *l=&c->listeners[j];
+            if(strcmp(l->principal_id,name))continue;
+            const struct ynode *opts=ynode_get(ynode_get(in,l->id),"options");
+            if(!l->auth||refs->len!=(l->auth==STEER_PROTOTYPE_AUTH_USERPASS?2u:1u))return 0;
+            for(size_t k=0;k<refs->len;k++){
+                const char *key=ynode_key_at(refs,k)->str;
+                const struct ynode *decl=v3_secret_id(ynode_val_at(refs,k));
+                const struct ynode *ref=v3_secret_id(ynode_get(opts,key));
+                if(!decl||!ref||strcmp(decl->str,ref->str))return 0;
+            }
+            if(!enabled)l->enabled=0;
+            used++;
+        }
+        if(!used)return 0;
+    }
+    for(uint32_t j=0;j<c->listener_count;j++)
+        if(c->listeners[j].auth&&!ynode_get(users,c->listeners[j].principal_id))return 0;
+    return 1;
+}
+#endif
 static struct steer_pv1_error parse_v3(const char *data,size_t length,const struct ynode *root,
     const struct steer_prototype_socks_vpn_allowlist *allow,struct steer_prototype_config *c){
     const struct ynode *remotes=ynode_get(root,"plugin_remotes"),*plugins=ynode_get(root,"plugins"),
@@ -579,6 +614,9 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
         *routing=ynode_get(root,"routing"),*rules=ynode_get(routing,"rules"),*secrets=ynode_get(root,"secrets");
     static const struct steer_spec_capability core[]={
         {"core.spec-v3.apply",STEER_SPEC_READY,NULL,NULL},
+#ifdef STEER_MANAGEMENT
+        {"core.principal.verified_identity",STEER_SPEC_READY,NULL,NULL},
+#endif
         {"core.outbound.direct",STEER_SPEC_READY,NULL,NULL},
         {"core.outbound.block",STEER_SPEC_READY,NULL,NULL},
         {"core.routing.action.route",STEER_SPEC_READY,NULL,NULL},
@@ -611,7 +649,11 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
     struct steer_policy_rule all[STEER_PROTOTYPE_MAX_RULES]={0},active[STEER_PROTOTYPE_MAX_RULES]={0};
     struct steer_pv1_error result=err(STEER_PV1_INVALID);
     uint32_t enabled=0,fallback;
-    if(!keys(root,"version plugin_remotes plugins inbounds outbounds routing secrets")||
+    if(!keys(root,"version plugin_remotes plugins inbounds outbounds routing secrets"
+#ifdef STEER_MANAGEMENT
+        " users"
+#endif
+        )||
         !remotes||remotes->kind!=YN_MAP||remotes->len>1||
         !plugins||plugins->kind!=YN_MAP||plugins->len>STEER_PROTOTYPE_MAX_LISTENERS||
         !inbounds||inbounds->kind!=YN_MAP||inbounds->len>STEER_PROTOTYPE_MAX_LISTENERS||
@@ -716,6 +758,9 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
         struct steer_spec_node_view node;
         if(!steer_spec_node(plan,i,&node))goto done;
         if(node.kind==STEER_SPEC_PLUGIN||node.kind==STEER_SPEC_SECRET)continue;
+#ifdef STEER_MANAGEMENT
+        if(node.kind==STEER_SPEC_USER)continue;
+#endif
         if(node.kind==STEER_SPEC_OUTBOUND){
 #ifdef STEER_PROTOTYPE_WG_NETNS
             if(node.flows&STEER_SPEC_FLOW_DEVICE)device_output=1;
@@ -795,6 +840,9 @@ static struct steer_pv1_error parse_v3(const char *data,size_t length,const stru
             if(!loopback_address(c->listeners[j].address)||
                (c->listeners[j].protocol==STEER_PROTOTYPE_HYSTERIA2&&!c->listeners[j].datagram_disabled))goto done;
     }
+#endif
+#ifdef STEER_MANAGEMENT
+    if(!managed_principals(root,c))goto done;
 #endif
     const struct ynode *target=ynode_get(routing,"default");
     if(!scalar(target)||!v3_named_action(c,outbounds,target->str,&fallback))goto done;

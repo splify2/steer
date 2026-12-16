@@ -1701,3 +1701,10 @@ managed-ui-test:
 	$(MAKE) -C experimental/provider build/steer-prototype SDK="$(abspath $(PROVIDER_SDK))" \
 	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
 	$(MAKE) -C "$(MANAGED_UI)" managed-test CORE="$(CURDIR)"
+
+.PHONY: managed-jobs-test
+MANAGER_DIR ?= $(abspath $(BUILD)/libs-host)
+managed-jobs-test:
+	$(MAKE) -C experimental/provider build/steer-prototype-managed SDK="$(abspath $(PROVIDER_SDK))" \
+	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
+	$(MAKE) -C "$(MANAGED_UI)" jobs-test CORE="$(CURDIR)" MANAGER_DIR="$(abspath $(MANAGER_DIR))"

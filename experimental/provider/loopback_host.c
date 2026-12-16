@@ -47,6 +47,9 @@
 #include "blake3.h"
 #include <steer/draft/device_v1.h>
 #endif
+#ifdef STEER_MANAGEMENT
+#include "management_job.h"
+#endif
 #include "prototype_prepare.h"
 #include "inbound_tls.h"
 #ifdef STEER_LAB_SOCKS_B2
@@ -2687,6 +2690,9 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
     }
 #endif
     n=snprintf(out+used,capacity-used,",\"capabilities\":{\"spec_v3_profile\":\"linked-socks-v1\",\"spec_v3_vless_tcp\":true,"
+#ifdef STEER_MANAGEMENT
+        "\"management_jobs\":true,"
+#endif
         "%s%s\"spec_v3_socks_tcp_userpass\":true,\"spec_v3_socks_vpn_bind\":{\"auth\":\"userpass\",\"addresses\":[",wg_cap,inbound_cap);
     if(n<0||(size_t)n>=capacity-used)return 0;
     used+=(size_t)n;
@@ -2923,6 +2929,14 @@ static void prepared_ready(void *user,struct steer_prototype_prepared_input *inp
     if(input->error||(uint64_t)loop_now_ms()>=input->deadline_ms) {
         control_error(c,input->error&&input->error!=499?input->error:408);return;
     }
+#ifdef STEER_MANAGEMENT
+    if(input->validate==STEER_JOB_REPORT){
+        if(h->split_fenced||h->durability_uncertain)control_error(c,503);
+        else if(input->expected!=h->current->number)control_error(c,409);
+        else control_response(c,200,input->report,strlen(input->report));
+        return;
+    }
+#endif
     /* CAS is rechecked after worker result, before any bind/route preparation. */
 #ifdef STEER_PROTOTYPE_WG_NETNS
     if(h->inbound_runtime&&h->split_fenced) { control_error(c,503);return; }
@@ -2975,6 +2989,11 @@ static int control_header(struct control *c)
     else if (!strncmp(header, "VALIDATE ", 9)) {
         p = header + 9; c->operation = 3;
         if (!decimal(&p, &length) || *p) return -1;
+#ifdef STEER_MANAGEMENT
+    } else if (!strncmp(header,"JOB ",4)) {
+        p=header+4;c->operation=5;
+        if(!decimal(&p,&c->expected)||*p++!=' '||!decimal(&p,&length)||*p)return -1;
+#endif
     } else if (!strncmp(header, "APPLY ", 6)) {
         p = header + 6; c->operation = 4;
         if (!decimal(&p, &c->expected) || *p++ != ' ' || !decimal(&p, &length) || *p) return -1;
@@ -3021,10 +3040,14 @@ static void control_execute(struct control *c)
             generation=h->wg_next;
         }
 #endif
-        if(c->operation==4&&c->expected!=h->current->number) { control_error(c,409);return; }
+        if(c->operation>=4&&c->expected!=h->current->number) { control_error(c,409);return; }
         if(!h->preparer||h->store_busy||steer_prototype_prepare_busy(h->preparer)) { control_error(c,503);return; }
+        int validate=c->operation==3;
+#ifdef STEER_MANAGEMENT
+        if(c->operation==5)validate=STEER_JOB_REPORT;
+#endif
         code=steer_prototype_prepare_submit(h->preparer,c->input+c->header_length,c->body_length,generation,
-            c->expected,(unsigned)(c-h->controls),c->serial,c->operation==3,c->deadline_ms);
+            c->expected,(unsigned)(c-h->controls),c->serial,validate,c->deadline_ms);
         if(code) { control_error(c,code);return; }
         c->waiting_prepare=1;
         /* The full request is already buffered. A peer may close only its
