@@ -1727,7 +1727,7 @@ managed-jobs-test:
 .PHONY: managed-recovery-test
 managed-recovery-test: managed-jobs-test
 	$(MAKE) -C "$(MANAGED_UI)" recovery-test CORE="$(CURDIR)"
-	$(MAKE) -C "$(MANAGED_UI)" observe-test CORE="$(CURDIR)"
+	$(MAKE) -C "$(MANAGED_UI)" observe-test lists-test CORE="$(CURDIR)"
 
 .PHONY: linux-pair-test
 linux-pair-test:
