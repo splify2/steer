@@ -20,6 +20,7 @@
 
 #define VM_REQ_LEN (16 + 18 + 8 + 61 + 16)   /* заголовок запроса целиком (vm_build_request) */
 #define VM_CHUNK 0x3FEF                 /* нагрузки в куске: < 0x3FFF - 16 */
+#define VM_CHUNK_LIMIT (UINT16_MAX + 1u) /* на один ключ тела, отдельно для каждого направления */
 enum { RH_LEN = 0, RH_HDR, RH_BODY };
 
 struct vmess_sess {
@@ -29,7 +30,8 @@ struct vmess_sess {
     uint8_t respv;
     uint8_t rx;
     uint8_t has_benc, has_bdec, has_smask, has_rmask;
-    uint16_t send_count, recv_count;
+    uint8_t exhausted;
+    uint32_t send_count, recv_count;      /* должны вмещать и 65536 — все nonce использованы */
     uint8_t dst[16]; uint8_t v6; uint16_t dport;
     unsigned char biv[16], riv[16];
     struct sc_aead benc, bdec;
@@ -62,6 +64,7 @@ static int vm_bodykey(uint8_t sec, const unsigned char k16[16], unsigned char ou
 static void vm_clear(void *sess) {
     struct vmess_sess *s = sess;
     s->header_sent = 0;
+    s->exhausted = 0;
     s->rx = RH_LEN;
     s->send_count = s->recv_count = 0;
     s->has_benc = s->has_bdec = s->has_smask = s->has_rmask = 0;
@@ -203,6 +206,13 @@ static size_t vm_build_request(const struct px_node *n, struct vmess_sess *s,
     return o;
 }
 
+/* Сменить ключ внутри потока нельзя. До закрытия стеком не пускаем данные в обе стороны. */
+static void vm_exhaust(struct vmess_sess *s, const char *direction) {
+    s->exhausted = 1;
+    fprintf(stderr, "steer[warn]: vmess: превышен предел %u записей тела %s — "
+            "соединение закрыто во избежание повтора nonce\n", VM_CHUNK_LIMIT, direction);
+}
+
 /* Один кусок тела в out. nonce = счётчик(2 BE) ‖ IV[2:12], длина XOR маска SHAKE. */
 static size_t vm_seal_chunk(struct vmess_sess *s, const unsigned char *p, size_t n,
                             unsigned char *out) {
@@ -225,7 +235,8 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     (void)k;
     struct vmess_sess *s = sess;
     static __thread unsigned char out[TUNNEL_BUF];
-    size_t o = 0;
+    if (s->exhausted) return SEND_FATAL;
+    size_t o = 0, chunks = 0;
     /* Сколько байт уйдёт на провод: заголовок запроса (если не ушёл) и куски тела (2 + L каждый).
      * Считаем до любой правки состояния: счётчик кусков и маска SHAKE двигаются при запечатывании
      * и назад не откатываются, а повтор после SEND_AGAIN обязан дать те же байты. Окно не вместило
@@ -237,13 +248,19 @@ static int vm_send(const void *ctx, void *sess, const struct flow_key *k, int ud
             size_t dl = ((size_t)p[0] << 8) | p[1];
             p += 2; left -= 2;
             if (dl > left || dl > VM_CHUNK) return SEND_FATAL;
+            chunks++;
             total += 2 + 16 + dl;
             p += dl; left -= dl;
         }
         if (left) return SEND_FATAL;
     } else {
-        size_t chunks = (n + VM_CHUNK - 1) / VM_CHUNK;
+        chunks = n / VM_CHUNK + (n % VM_CHUNK != 0);
         total += n + chunks * (2 + 16);
+    }
+    /* Проверяем всю пачку до первой записи в транспорт. */
+    if (chunks > VM_CHUNK_LIMIT - s->send_count) {
+        vm_exhaust(s, "запроса");
+        return SEND_FATAL;
     }
     if (total) {
         long room = transport_room(&s->t);
@@ -312,7 +329,13 @@ static int vm_deliver(const void *ctx, void *sess, int udp, const unsigned char 
                       dialer_emit_fn emit, void *arg) {
     (void)ctx; (void)udp;
     struct vmess_sess *s = sess;
+    if (s->exhausted) return -1;
     while (len) {
+        /* Следующий кусок может начаться в том же чтении, что и последний разрешённый. */
+        if (s->recv_count == VM_CHUNK_LIMIT) {
+            vm_exhaust(s, "ответа");
+            return -1;
+        }
         size_t need = s->want - s->acc_n;
         size_t take = len < need ? len : need;
         if (s->acc_n + take > sizeof s->acc) return -1;

@@ -31,6 +31,8 @@ static size_t g_tx_n;
 static long g_win = -1;
 static size_t g_win_base;
 static unsigned g_body_seals;           /* запечатанных кусков тела (AEAD без aad) */
+static unsigned g_opens;                /* вызовов расшифровки AEAD */
+static unsigned g_last_open_cnt;
 static long g_first_cnt = -1;           /* счётчик первого запечатанного куска */
 static const unsigned char *g_rx;    /* ответ сервера: отдаётся кусками по g_rx_chunk */
 static size_t g_rx_n, g_rx_off, g_rx_chunk = 4096;
@@ -113,7 +115,10 @@ int sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *a
 }
 int sc_aead_open(struct sc_aead *k, const unsigned char nonce[12], const void *aad, size_t aad_n,
                  unsigned char *buf, size_t n, const unsigned char tag[16]) {
-    (void)k; (void)nonce; (void)aad; (void)aad_n; (void)buf; (void)n; (void)tag; return 0;
+    (void)k; (void)aad; (void)aad_n; (void)buf; (void)n; (void)tag;
+    g_opens++;
+    g_last_open_cnt = (nonce[0] << 8) | nonce[1];
+    return 0;
 }
 int sc_shake128_init(struct sc_shake *s, const void *in, size_t n) {
     (void)in; (void)n; s->ready = !g_shake_fail; return g_shake_fail ? SC_ECRYPTO : 0;
@@ -361,16 +366,86 @@ static void test_vmess_key_fail(void) {
     free(sess);
 }
 
-/* Окно HTTP/2 закрылось (H2_EWINDOW): SEND_AGAIN — «ничего не ушло, повторить те же байты». Счётчик
- * кусков и маска SHAKE двигаться не вправе, иначе повтор уйдёт со следующим nonce и сервер порвёт поток. */
-static void *vm_open(const struct dialer_ops *ops, struct px_node *n, struct flow_key *k) {
+static void *vm_open_flow(const struct dialer_ops *ops, struct px_node *n, struct flow_key *k, int udp) {
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    ops->flow_open(n, sess, k, 0);
+    ops->flow_open(n, sess, k, udp);
     ops->connect(n, sess, 2);
     feed_reset(NULL, 0);
     g_first_cnt = -1; g_body_seals = 0; g_win = -1; g_win_base = 0;
     return sess;
+}
+
+static void *vm_open(const struct dialer_ops *ops, struct px_node *n, struct flow_key *k) {
+    return vm_open_flow(ops, n, k, 0);
+}
+
+/* Пройти все номера через дайлер. У заглушек маска нулевая, байт V виден в запросе. */
+static void test_vmess_limit(enum vmess_sec sec, int udp, int incoming) {
+    const struct dialer_ops *ops = &proxy_vmess_dialer;
+    struct px_node n = { .proto = PX_VMESS, .vmess_sec = sec };
+    struct flow_key k = {0};
+    void *s = vm_open_flow(ops, &n, &k, udp);
+    const unsigned char datagram[] = {0, 1, 'x'};
+    const unsigned char *msg = datagram + (udp ? 0 : 2);
+    size_t len = udp ? sizeof datagram : 1;
+    unsigned char hdr[38] = {0, 4}, chunk[19] = {0, 17, 'y'};
+    printf("vmess %s %s, предел %s\n", sec == VMESS_AUTO ? "auto" :
+           sec == VMESS_AES128_GCM ? "aes-128-gcm" : "chacha20-poly1305",
+           udp ? "UDP" : "TCP", incoming ? "ответа" : "запроса");
+    /* Для ответа расходуем один nonce запроса: у ответа должны остаться все 65536. */
+    check("vmess: начало запроса", SEND_OK, ops->send(&n, s, &k, udp, msg, incoming ? len : 0));
+    hdr[18] = g_tx[16 + 18 + 8 + 33];
+    check("vmess: заголовок ответа", 0, ops->deliver(&n, s, udp, hdr, sizeof hdr, emit, NULL));
+    g_opens = 0;
+    unsigned i;
+    g_tx_n = 0;
+    if (incoming) {
+        /* В UDP за последней разрешённой записью сразу приходит первый байт следующей. */
+        unsigned count = udp ? 65535 : 65536;
+        for (i = 0; i < count; i++)
+            if (ops->deliver(&n, s, udp, chunk, sizeof chunk, emit, NULL) || g_last_open_cnt != i) break;
+        check("vmess: nonce ответа по порядку", count, i);
+        unsigned char tail[sizeof chunk + 1] = {0, 17, 'y'};
+        check("vmess: запись 65537 — конец ответа", -1,
+              ops->deliver(&n, s, udp, tail, udp ? sizeof tail : sizeof chunk, emit, NULL));
+        check("vmess: последний nonce ответа", 65535, g_last_open_cnt);
+    } else {
+        for (i = 0; i < 65536; i++) {
+            g_tx_n = 0;
+            g_first_cnt = -1;
+            if (ops->send(&n, s, &k, udp, msg, len) != SEND_OK || g_first_cnt != (long)i) break;
+        }
+        check("vmess: все nonce запроса 0…65535 по порядку", 65536, i);
+        g_tx_n = 0;
+        check("vmess: запись 65537 — конец запроса", SEND_FATAL, ops->send(&n, s, &k, udp, msg, len));
+    }
+    check("vmess: после отказа сессия закрыта в обе стороны", 1,
+          ops->send(&n, s, &k, udp, msg, len) == SEND_FATAL &&
+          ops->deliver(&n, s, udp, chunk, 1, emit, NULL) == -1);
+    unsigned replies = incoming ? 65536 : 0;
+    check("vmess: повторного nonce у AEAD нет, лишних данных нет", 1,
+          g_body_seals == (incoming ? 1u : 65536u) && g_opens == replies && !g_tx_n && g_em_calls == replies);
+    ops->close(s); free(s);
+}
+
+static void test_vmess_limit_batch(int udp) {
+    const struct dialer_ops *ops = &proxy_vmess_dialer;
+    struct px_node n = { .proto = PX_VMESS, .vmess_sec = VMESS_AUTO };
+    struct flow_key k = {0};
+    void *s = vm_open_flow(ops, &n, &k, udp);
+    static const unsigned char stream[TUNNEL_BUF];
+    const unsigned char pair[] = {0, 1, 'a', 0, 1, 'b'};
+    for (unsigned i = 0; i < 65535; i++) {
+        g_tx_n = 0;
+        if (ops->send(&n, s, &k, udp, pair, udp ? 3 : 1) != SEND_OK) break;
+    }
+    g_tx_n = 0;
+    int rc = ops->send(&n, s, &k, udp, udp ? pair : stream, udp ? sizeof pair : sizeof stream);
+    check(udp ? "vmess: один nonce на две датаграммы — отказ до шифрования" :
+                "vmess: один nonce на два куска TCP — отказ до шифрования",
+          1, rc == SEND_FATAL && !g_tx_n && g_body_seals == 65535);
+    ops->close(s); free(s);
 }
 
 static void test_vmess_faults(void) {
@@ -416,6 +491,8 @@ static void test_vmess_faults(void) {
     ops->close(s); free(s);
 }
 
+/* Окно HTTP/2 закрылось (H2_EWINDOW): SEND_AGAIN — «ничего не ушло, повторить те же байты». Счётчик
+ * кусков и маска SHAKE двигаться не вправе, иначе повтор уйдёт со следующим nonce и сервер порвёт поток. */
 static void test_vmess_window(void) {
     const struct dialer_ops *ops = &proxy_vmess_dialer;
     struct px_node n; memset(&n, 0, sizeof n);
@@ -1310,6 +1387,13 @@ int main(void) {
     test_vmess_key_fail();
     test_vmess_faults();
     test_vmess_window();
+    test_vmess_limit_batch(0);
+    test_vmess_limit_batch(1);
+    const enum vmess_sec modes[] = { VMESS_AUTO, VMESS_AES128_GCM, VMESS_CHACHA20_POLY1305 };
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++)
+        for (int udp = 0; udp <= 1; udp++)
+            for (int incoming = 0; incoming <= 1; incoming++)
+                test_vmess_limit(modes[i], udp, incoming);
     test_http_early_bytes();
     test_trojan_udp();
     test_big_dgram();
