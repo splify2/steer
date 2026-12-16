@@ -53,12 +53,14 @@ static DWORD report(void *ctx,const SERVICE_STATUS *status) {
         f->error=status->dwWin32ExitCode;
     } else assert(!status->dwWin32ExitCode);
     if (state==SERVICE_RUNNING && f->mode==4) return ERROR_INVALID_HANDLE;
+    if (state==SERVICE_STOP_PENDING && f->mode==6) return ERROR_BROKEN_PIPE;
+    if (state==SERVICE_STOPPED && f->mode==7) return ERROR_NOT_READY;
     return NO_ERROR;
 }
 void service_test(struct steer_pv1_host *buffers) {
     const DWORD errors[]={0,ERROR_ADDRESS_ALREADY_ASSOCIATED,0,ERROR_READ_FAULT,
-                          ERROR_INVALID_HANDLE,ERROR_WRITE_FAULT};
-    for (unsigned i=0;i<6;i++) {
+                          ERROR_INVALID_HANDLE,ERROR_WRITE_FAULT,ERROR_BROKEN_PIPE,ERROR_NOT_READY};
+    for (unsigned i=0;i<sizeof errors/sizeof *errors;i++) {
         struct fixture f={.buffers=buffers,.listener=INVALID_SOCKET,.mode=i};
         struct steer_windows_worker worker={&f,start,step,drain};
         SOCKET busy=INVALID_SOCKET;
@@ -69,14 +71,21 @@ void service_test(struct steer_pv1_host *buffers) {
             assert(busy!=INVALID_SOCKET);
         }
         assert(steer_windows_service_run(&worker,f.stop,report,&f)==errors[i]);
-        assert(f.error==errors[i] && f.drains==1 && f.states[0]==SERVICE_START_PENDING);
+        assert(f.error==(i==7?0:errors[i]) && f.drains==1 && f.states[0]==SERVICE_START_PENDING);
         assert(f.count==((i==1||i==2)?3u:4u));
         if (f.count==4) assert(f.states[1]==SERVICE_RUNNING);
         assert(f.states[f.count-2]==SERVICE_STOP_PENDING && f.states[f.count-1]==SERVICE_STOPPED);
         if (busy!=INVALID_SOCKET) assert(!closesocket(busy));
+        /* Restart the actual worker on the identical endpoint with a fresh
+         * IOCP. A successful bind alone would miss stale stop/completion state. */
+        assert(ResetEvent(f.stop));
+        uint16_t same_port=f.number;
+        f=(struct fixture){.buffers=buffers,.listener=INVALID_SOCKET,.number=same_port,.stop=f.stop};
+        assert(!steer_windows_service_run(&worker,f.stop,report,&f));
+        assert(f.number==same_port && f.count==4 && !f.error && f.steps==2 && f.drains==1);
+        assert(f.states[0]==SERVICE_START_PENDING && f.states[1]==SERVICE_RUNNING);
+        assert(f.states[2]==SERVICE_STOP_PENDING && f.states[3]==SERVICE_STOPPED);
         assert(CloseHandle(f.stop));
-        SOCKET retry=steer_win_listen(AF_INET,&f.number);
-        assert(retry!=INVALID_SOCKET && !closesocket(retry));
     }
-    puts("PASS service: stop, failed start, early stop, dispatch, status and drain failures");
+    puts("PASS service: 8 shutdown paths and 8 worker restarts on the same port");
 }

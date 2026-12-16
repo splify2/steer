@@ -5,7 +5,18 @@
 #include <assert.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <unistd.h>
+
+/* Only set on the attached worker while inside Java protect(). */
+static _Thread_local struct steer_android_channel *current;
+
+JNIEXPORT void JNICALL Java_ChannelTest_revokeInsideProtect(JNIEnv *env,jobject service) {
+    (void)env;
+    (void)service;
+    assert(current && !steer_android_revoke(current));
+    assert(steer_android_joined(current)!=0);
+}
 
 static void *worker(void *user) {
     struct xs_fd_options *o=user;
@@ -14,6 +25,11 @@ static void *worker(void *user) {
     assert(o->protect(o->arg,fd)!=0); /* false */
     assert(o->protect(o->arg,fd)!=0); /* Java exception */
     assert(!o->protect(o->arg,fd));
+    current=o->arg;
+    assert(o->protect(o->arg,fd)!=0); /* true, but revoked inside protect */
+    current=NULL;
+    struct pollfd wake={o->stop,POLLIN,0};
+    assert(poll(&wake,1,0)==1 && (wake.revents&POLLIN));
     assert(!close(fd));
     return NULL;
 }
