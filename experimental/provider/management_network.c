@@ -5,6 +5,7 @@
 #include "management_job.h"
 #include "jsonw.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -70,7 +71,33 @@ static int counters(FILE *in,FILE *out,const char *name)
     return 0;
 }
 
-static int addresses(FILE *out,const struct ifaddrs *list,const char *name)
+/* Only classify Linux interfaces. A result never authorizes capture.
+ * If routes or bridge membership cannot be read, omit the candidate. */
+static int default_route(FILE *routes,const char *name)
+{
+    char line[1024],dev[IFNAMSIZ];
+    unsigned long dest,mask,flags;
+    if(!routes)return -1;
+    rewind(routes);
+    if(!fgets(line,sizeof line,routes))return -1;
+    while(fgets(line,sizeof line,routes)){
+        if(sscanf(line,"%15s %lx %*s %lx %*s %*s %*s %lx",dev,&dest,&flags,&mask)!=4)return -1;
+        if(!dest&&!mask&&(flags&1)&&!strcmp(dev,name))return 1;
+    }
+    return ferror(routes)?-1:0;
+}
+
+static int client_candidate(const struct ifaddrs *a,int route)
+{
+    char master[80];
+    struct stat status;
+    if(route||!(a->ifa_flags&IFF_UP)||(a->ifa_flags&IFF_LOOPBACK)||
+       !strcmp(a->ifa_name,".")||!strcmp(a->ifa_name,"..")||strchr(a->ifa_name,'/'))return 0;
+    snprintf(master,sizeof master,"/sys/class/net/%s/master",a->ifa_name);
+    return lstat(master,&status)<0&&errno==ENOENT;
+}
+
+static int addresses(FILE *out,const struct ifaddrs *list,const char *name,int nets)
 {
     int count=0;
     for(const struct ifaddrs *a=list;a;a=a->ifa_next){
@@ -78,9 +105,16 @@ static int addresses(FILE *out,const struct ifaddrs *list,const char *name)
         int af=a->ifa_addr->sa_family;
         if(af!=AF_INET&&af!=AF_INET6)continue;
         const void *address,*mask;
+        struct in_addr net;
+        if(nets&&af!=AF_INET)continue;
         if(af==AF_INET){
             address=&((struct sockaddr_in *)a->ifa_addr)->sin_addr;
             mask=&((struct sockaddr_in *)a->ifa_netmask)->sin_addr;
+            if(nets){
+                net.s_addr=((const struct in_addr *)address)->s_addr&
+                           ((const struct in_addr *)mask)->s_addr;
+                address=&net;
+            }
         }else{
             address=&((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
             mask=&((struct sockaddr_in6 *)a->ifa_netmask)->sin6_addr;
@@ -100,6 +134,7 @@ int steer_management_network(FILE *out)
     struct ifaddrs *list;
     if(getifaddrs(&list))return 503;
     FILE *in=fopen("/proc/net/dev","re");
+    FILE *routes=fopen("/proc/net/route","re");
     int rc=503;
     if(!in)goto done;
     fputs("\"devices\":[",out);
@@ -114,12 +149,18 @@ int steer_management_network(FILE *out)
                 a->ifa_flags&IFF_LOOPBACK?"true":"false");
         if(!counters(in,out,a->ifa_name))goto done;
         fputs(",\"addresses\":[",out);
-        if(addresses(out,list,a->ifa_name))goto done;
+        if(addresses(out,list,a->ifa_name,0))goto done;
+        unsigned type=((const struct sockaddr_ll *)a->ifa_addr)->sll_hatype;
+        int route=default_route(routes,a->ifa_name);
+        fprintf(out,"],\"tunnel\":%s,\"default_v4\":%s,\"client_nets\":[",
+                type==65534||type==768?"true":"false",route<0?"null":route?"true":"false");
+        if(client_candidate(a,route)&&addresses(out,list,a->ifa_name,1))goto done;
         fputs("]}",out);
     }
     fputs("],",out);
     rc=leases(out);
 done:
+    if(routes)fclose(routes);
     if(in)fclose(in);
     freeifaddrs(list);
     return rc;

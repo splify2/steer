@@ -1726,6 +1726,9 @@ managed-jobs-test:
 
 .PHONY: managed-recovery-test
 managed-recovery-test: managed-jobs-test
+	$(CC) $(CFLAGS) -Werror -Iexperimental/provider experimental/provider/management_network_test.c \
+	    src/lib/jsonw.c -o "$(BUILD)/steer-management-network-test"
+	"$(BUILD)/steer-management-network-test"
 	$(MAKE) -C "$(MANAGED_UI)" recovery-test CORE="$(CURDIR)"
 	$(MAKE) -C "$(MANAGED_UI)" observe-test lists-test CORE="$(CURDIR)"
 
