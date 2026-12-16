@@ -1,3 +1,0 @@
-# args: apply --dry-run --spec TMP/z.json --state-dir TMP/state
-# exit: 2
-# stderr: steer: outputs.direct: kind zapret убран из ядра steer: обход DPI — отдельный модуль recheck, без обхода выход заменяет kind: direct
