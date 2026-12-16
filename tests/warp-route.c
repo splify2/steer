@@ -10,7 +10,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-static int calls, fail, named, table, queue_on, lookups, lose_api;
+static int calls, fail, named, table, queue_on, lookups, lose_api, short_route;
 int __wrap_socket(int d, int t, int p) {
     assert(d == AF_NETLINK && (t & SOCK_NONBLOCK) && p == NETLINK_ROUTE);
     return 17;
@@ -48,6 +48,10 @@ ssize_t __wrap_recvfrom(int fd, void *b, size_t n, int f, struct sockaddr *sa, s
         .h = {.nlmsg_len = sizeof r, .nlmsg_type = RTM_NEWROUTE}, .rt = {.rtm_type = RTN_UNICAST},
         .a = {.rta_type = RTA_TABLE, .rta_len = RTA_LENGTH(4)}, .table = lose_api && lookups == 2 ? 254 : table};
     assert(fd == 17 && n >= sizeof r && ((struct sockaddr_nl *)sa)->nl_pid == 0);
+    if (short_route) {
+        r.h.nlmsg_len = NLMSG_HDRLEN;
+        r.rt.rtm_table = table;
+    }
     memcpy(b, &r, sizeof r);
     return sizeof r;
 }
@@ -111,6 +115,9 @@ int main(void) {
     assert(wb_reg_https(&q, &p, &r, why, sizeof why, &d) && !calls && !d.sent && lookups == 1);
     table = 201;
     lookups = 0;
+    short_route = 1;
+    assert(wb_reg_https(&q, &p, &r, why, sizeof why, &d) && !calls && !d.sent && lookups == 1);
+    short_route = lookups = 0;
     lose_api = 1;
     assert(wb_reg_https(&q, &p, &r, why, sizeof why, &d) && calls == 1 && !d.sent && lookups == 2);
     calls = lookups = lose_api = 0;

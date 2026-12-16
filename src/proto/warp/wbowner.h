@@ -20,6 +20,7 @@ struct member {
     unsigned recovery_refreshes;
     int owner_rollback;         /* finish replaying an interrupted automatic switch before a manual mutation */
     _Atomic int owner_active;   /* a manual change needs live; stop a concurrent health probe of this slot */
+    int64_t key_probe_at;       /* BOOTTIME, повторная проверка прежнего ключа при откате */
     int64_t recovery_retry;     /* BOOTTIME: окно для ручных действий после неудачной разведки */
     int64_t owner_retry;        /* BOOTTIME: one watchdog cycle after a manual action, under mutation */
     long long pin_since, retry_at;
@@ -46,7 +47,6 @@ struct member {
     int opt_base_rtt;
     struct wb_candidate key_point; /* reuse a proved endpoint during this owner run, without another scan */
     struct wb_shape key_shape;
-    int repair_missed;          /* failed repair cycle with transport down (not a geo rejection) */
     int replaced;               /* замен подряд без успеха */
     int pt_saved;               /* колония и страна точки записаны в .pt */
     int awg;                    /* член awg (transport: awg); иначе MASQUE */
@@ -73,10 +73,10 @@ struct member {
     unsigned bad_port;          /* у MASQUE снимается пара адрес:порт */
     struct wb_mq *mq;           /* туннель MASQUE (transport: masque) */
     long mq_set_ms;             /* когда туннелю дана точка: до WB_MQ_GRACE_S он «ещё поднимается» */
-    time_t bad_until;
+    int64_t bad_until;          /* BOOTTIME, без скачков настенных часов */
     const char *reg_error;
     char reg_reason[256];
-    time_t reg_retry;
+    int64_t reg_retry;          /* BOOTTIME */
 };
 
 struct wb {

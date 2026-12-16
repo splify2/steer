@@ -11,6 +11,7 @@
  * ключом; после сбоя известная регистрация продолжается с записанного шага, а потерянный
  * POST без сохранённого ответа не повторяется. 429 останавливает весь цикл. См. docs/warp-owner.md. */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,11 +95,14 @@ static int reg_fields(const char *doc, struct wb_reg *r) {
     if (wb_json_get(doc, "result.id", tmp, sizeof(tmp)) != 0)
         pfx[0] = '\0';
     char path[96];
-#define F(field, dst) (snprintf(path, sizeof(path), "%s" field, pfx), wb_json_get(doc, path, dst, sizeof(dst)))
+    unsigned char addr[16];
+#define F(field, dst) (snprintf(path, sizeof(path), "%s" field, pfx), wb_json_string(doc, path, dst, sizeof(dst)))
     if (F("id", r->id) || F("token", r->token) || F("config.peers.0.public_key", r->peer_pub) ||
-        F("config.interface.addresses.v4", r->v4))
+        F("config.interface.addresses.v4", r->v4) || !*r->id || !*r->token || !*r->peer_pub ||
+        inet_pton(AF_INET, r->v4, addr) != 1)
         return -1;
-    F("config.interface.addresses.v6", r->v6);
+    if (!F("config.interface.addresses.v6", r->v6) && *r->v6 && inet_pton(AF_INET6, r->v6, addr) != 1)
+        return -1;
     F("config.client_id", r->client_id);
 #undef F
     return 0;
@@ -126,6 +130,14 @@ static int cancelled(const struct cycle *x, char *why, size_t wn) {
 static int64_t now_ms(void) {
     struct timespec t;
     return clock_gettime(CLOCK_BOOTTIME, &t) ? -1 : (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int stopped(const struct cycle *x, char *why, size_t wn) {
+    if (cancelled(x, why, wn)) return 1;
+    int64_t now = now_ms();
+    if (now >= 0 && now < x->deadline_ms) return 0;
+    snprintf(why, wn, "%s", now < 0 ? "io_error" : "job_deadline");
+    return 1;
 }
 
 static void report_attempt(struct cycle *x, const char *outcome) {
@@ -447,6 +459,21 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
     return !bad && r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
 }
 
+/* В intent должна попасть именно та регистрация, по которой построен
+ * новый туннель. Сверяем уже прочитанный образ .rotate в формате wb_reg_save. */
+int wb_reg_matches_image(const char *data, size_t n, const struct wb_reg *r) {
+    if (!data) return 0;
+    for (size_t i = 0; i < sizeof FIELDS / sizeof *FIELDS; i++) {
+        const char *key = FIELDS[i].k, *value = (const char *)r + FIELDS[i].off;
+        size_t k = strlen(key), v = strlen(value), len = k + v + 2;
+        if (n < len || memcmp(data, key, k) || data[k] != '=' ||
+            memcmp(data + k + 1, value, v) || data[len - 1] != '\n') return 0;
+        data += len;
+        n -= len;
+    }
+    return !n;
+}
+
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r) {
     struct wb_reg disk;
     int same = !wb_reg_load(path, &disk);
@@ -627,6 +654,20 @@ out:
     return rc;
 }
 
+static int verify_profile(const struct cycle *x, const struct wb_reg_plan *plan, const struct wb_reg *r,
+                          wb_reg_guard guard, const void *owner, const char *path, char *why, size_t wn) {
+    int proof = plan->verify(plan->arg, r, x->deadline_ms);
+    if (cancelled(x, why, wn)) return -1;
+    /* Во время пробы этот ключ мог занять другой слот. */
+    if (guard && !guard(owner, path, r)) {
+        snprintf(why, wn, "register_outcome_unknown");
+        return -1;
+    }
+    if (stopped(x, why, wn)) return -1;
+    if (proof < 0) snprintf(why, wn, "verification_unavailable");
+    return proof;
+}
+
 /* Caller supplies private storage, never an API-selected host or a userspace URL. */
 int wb_provision_until(int64_t deadline, const char *etc, const char *path, const char *rotate, int masque,
                        const struct wb_route *route, struct wb_reg *r, char *why, size_t wn, wb_reg_guard guard,
@@ -638,7 +679,8 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         return -1;
     }
     int cached = !wb_reg_load(path, r);
-    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+    int recheck = plan && plan->verify_cached;
+    if (!rotate && cached && (!recheck || (!strcmp(r->verified, "1") && lstat(pending, &st) && errno == ENOENT)) &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0])))
         return 0;
     if (!cached && (!lstat(path, &st) || errno != ENOENT)) {
@@ -658,8 +700,9 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
                       .owner_stop = plan ? plan->owner_stop : NULL};
     if (cancelled(&x, why, wn)) return -1;
     if (deadline && deadline <= x.deadline_ms / 1000) x.deadline_ms = deadline * 1000;
+    if (stopped(&x, why, wn)) return -1;
     size_t pi = 0, start = 0, i = REG_COUNT;
-    int fresh = 1, keep = 0, rejected = 0, external_tried = 0, resume_uncertain = 0;
+    int fresh = 1, keep = 0, rejected = 0, external_tried = 0;
     struct wb_clock c;
     int64_t wait;
     if (wb_clock_read(&c)) {
@@ -682,41 +725,40 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         goto end;
     }
-    if (!rotate && cached && (!plan || !plan->verify_cached || !strcmp(r->verified, "1")) &&
+    if (!rotate && cached && (!recheck || (!staged && !strcmp(r->verified, "1"))) &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
         rc = 0;
         goto end;
     }
     int create_new = !staged && (!cached || rotate);
+    int proof_saved = 0;
+    char cached_id[sizeof r->id] = "";
+    if (cached && !rotate) strcpy(cached_id, r->id);
     if (staged && wb_reg_load(pending, r)) {
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
     }
-    if (!staged && !rotate && cached && plan && plan->verify_cached &&
+    if (!staged && !rotate && cached && recheck &&
         (masque < 0 || (masque ? wb_reg_has_masque(r) : !r->mq_priv[0]))) {
         if (guard && !guard(owner, path, r)) {
             snprintf(why, wn, "register_outcome_unknown");
             goto end;
         }
-        int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (cancelled(&x, why, wn)) goto end;
-        if (proof < 0 || now_ms() >= x.deadline_ms) {
-            snprintf(why, wn, "%s", proof < 0 ? "verification_unavailable" : "job_deadline");
-            goto end;
-        }
+        int proof = verify_profile(&x, plan, r, guard, owner, path, why, wn);
+        if (proof < 0) goto end;
         if (!proof) {
             strcpy(r->verified, "1");
             if (wb_reg_save(path, r)) goto io_error;
             rc = 0;
             goto end;
         }
-        if (unlink(path) || sync_parent(path)) goto io_error;
-        cached = 0;
+        /* Молчание транспорта бывает временным. До публикации замены
+         * оставляем старый профиль для повторной проверки после сбоя. */
         create_new = 1;
     }
     if (staged) {
-        resume_uncertain = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
-        x.unknown = resume_uncertain;
+        proof_saved = !*r->step && !*r->verified;
+        x.unknown = *r->uncertain || (plan && !strcmp(r->step, "enable_only"));
         keep = 1;
     }
     struct wb_reg_policy policy;
@@ -729,7 +771,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         goto end;
     }
     const char *rotate_ticket = create_new && !(plan && plan->reregister) ? rotate : NULL;
-    if (cancelled(&x, why, wn)) goto end;
+    if (stopped(&x, why, wn)) goto end;
     error = wb_budget_admit(&x.budget, create_new, rotate_ticket, policy.interval, policy.daily, &wait);
     if (error) {
         snprintf(why, wn, "%s", error);
@@ -743,8 +785,13 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
             snprintf(why, wn, "registration_failed");
             goto end;
         }
+        if (guard && !guard(owner, path, r)) {
+            snprintf(why, wn, "register_outcome_unknown");
+            goto end;
+        }
         x.attempt_host = wb_reg_api_host(r->api);
     }
+    if (plan && plan->on_admit && plan->on_admit(plan->arg)) goto io_error;
 next:
     if (plan) {
         const struct wb_reg_path *p = &plan->paths[pi];
@@ -757,7 +804,7 @@ next:
         if (made < 0) goto end;
         if (made > 0) goto advance;
     }
-    if (guard && !guard(owner, path, r)) {
+    if (!(plan && staged) && guard && !guard(owner, path, r)) {
         snprintf(why, wn, "register_outcome_unknown");
         goto end;
     }
@@ -775,7 +822,8 @@ next:
         if (enabled < 0) goto end;
         if (enabled > 0) {
             report_attempt(&x, NULL);
-            if (!strcmp(r->step, "enable_only")) goto failed;
+            /* У продолжения .pending нет новой квитанции на POST. */
+            if (staged || !strcmp(r->step, "enable_only")) goto failed;
             /* Preserve a known PATCH to resume after a crash. Never replay a POST. */
             strcpy(r->step, "enable_only");
             if (!r->pub[0] || wb_reg_save(pending, r)) goto io_error;
@@ -787,47 +835,44 @@ next:
             goto advance;
         }
         r->step[0] = 0;
-        if (wb_reg_save(pending, r)) goto io_error;
     }
     if ((masque == 1 && !wb_reg_has_masque(r)) || (!masque && r->mq_priv[0])) {
         /* При смене транспорта старое рукопожатие не подтверждает новый ключ. */
+        proof_saved = 0;
         r->verified[0] = 0;
         strcpy(r->step, "enrolling");
         if (wb_reg_save(pending, r)) goto io_error;
+        x.status = 0;
         if (masque ? enroll_masque(&x, r, why, wn) : enroll_wireguard(&x, r, why, wn)) {
-            if (!strcmp(why, "rate_limited") || !strcmp(why, "registration_failed") || !strcmp(why, WB_CANCEL_OWNER)) {
-                r->step[0] = 0;
-                if (wb_reg_save(pending, r)) goto io_error;
-            }
-            int definite = !strcmp(why, "registration_failed") ||
-                           (!strcmp(why, "enrollment_failed") && x.status >= 300 && x.status != 429);
-            if (!plan || (!create_new && !staged) || !definite) goto end;
-            goto reject;
+            /* Не повторяем PATCH после потери ответа или неполного успеха.
+             * При явном отказе можно продолжить смену тем же ключом. */
+            if (!strcmp(why, "register_outcome_unknown") || x.status / 100 == 2) goto end;
+            if (plan && create_new && (!strcmp(why, "registration_failed") ||
+                                       (x.status >= 300 && x.status != 429))) goto reject;
+            r->step[0] = 0;
+            if (wb_reg_save(pending, r)) goto io_error;
+            goto end;
         }
         r->step[0] = 0;
     }
 verify:
     if (plan && (create_new || staged || !cached || strcmp(r->verified, "1"))) {
-        /* Save the completed enrollment for retry after interruption, not as the active profile. */
-        if (wb_reg_save(pending, r)) goto io_error;
+        /* Пока проба не завершена, в .pending нет действующего подтверждения. */
+        r->verified[0] = 0;
+        if (!proof_saved && wb_reg_save(pending, r)) goto io_error;
         if (cancelled(&x, why, wn)) goto end;
         if (now_ms() + 1500 >= x.deadline_ms) {
             snprintf(why, wn, "job_deadline");
             goto end;
         }
-        int proof = plan->verify(plan->arg, r, x.deadline_ms);
-        if (cancelled(&x, why, wn)) goto end;
-        if (proof < 0) {
-            snprintf(why, wn, "verification_unavailable");
-            goto end;
-        }
-        if (now_ms() >= x.deadline_ms) {
-            snprintf(why, wn, "job_deadline");
-            goto end;
-        }
+        int proof = verify_profile(&x, plan, r, guard, owner, path, why, wn);
+        if (proof < 0) goto end;
         if (proof > 0) {
             rejected = 1;
             report_attempt(&x, "ключ не принят");
+            /* Устройство уже сменило транспорт у провайдера. Старая
+             * отметка verified не годится даже при возврате к нему. */
+            if (!create_new && *cached_id && !strcmp(cached_id, r->id)) goto failed;
             goto reject;
         }
         strcpy(r->verified, "1");
@@ -841,7 +886,7 @@ reject:
         if (wb_reg_save(pending, r)) goto io_error;
     } else if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) goto io_error;
     keep = 0;
-    if ((!create_new && !staged) || resume_uncertain || external_tried) goto failed;
+    if (!create_new || external_tried) goto failed;
     create_new = fresh = 1;
     start = i + 1;
     if (start < REG_COUNT) goto next;

@@ -96,7 +96,12 @@ def check_busy_state():
     assert status["selected"] == 1 and "блокировки через них не снимаются" in member(status)["reason_message"]
     print("PASS WARP status: typed country refusal, withdrawn endpoint, healthy Russian fallback warning")
     status = call("warp-status", "cf", context=dict(strict, state=rejected))
-    assert member(status)["reason"] == "key_rejected" and "Cloudflare не принимает ключ" in member(status)["reason_message"]
+    fix = status["repair"]["members"][0]
+    assert fix["state"] == "waiting" and fix["reason"] == "key_rejected", fix
+    assert 86390 <= fix["next_attempt_at"] - time.time() <= 86401, fix
+    assert member(status)["registration"] == {"via": None, "api": "edge-client-api.vercel.app", "verified": False}
+    assert member(status)["reason"] == "key_rejected"
+    assert "рукопожатия" in member(status)["reason_message"] and "warp-scan" in member(status)["reason_message"]
     assert status["repair"]["members"][0]["last_result"] == "key_rejected"
     status = call("warp-status", "cf", context=dict(single, state=reregistered))
     assert member(status)["reason"] is None and status["repair"]["members"][0]["last_result"] == "reregistered"

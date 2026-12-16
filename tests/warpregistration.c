@@ -17,7 +17,7 @@ int __wrap_wb_clock_read(struct wb_clock *c) {
     c->up = atoll(env("UP"));
     return 0;
 }
-static int late;
+static int late, proved;
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
     int rc = __real_clock_gettime(id, t);
@@ -76,6 +76,7 @@ int wb_https_tracked(const struct wb_req *q, const struct wb_route *rt, struct w
     if (relay && !strcmp(op, "POST"))
         body = "{\"id\":\"relay-id\",\"token\":\"relay-token\",\"config\":{\"peers\":[{\"public_key\":\"bb\"}],"
                "\"interface\":{\"addresses\":{\"v4\":\"10.0.0.3\"}}}}";
+    if (!strcmp(op, "POST") && *env("POST_BODY")) body = env("POST_BODY");
     int status = 200;
     static const char *script;
     if (!script)
@@ -118,6 +119,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
     printf("proof %s %s keygen=%d\n", *r->via ? r->via : "legacy", wb_reg_api_host(r->api) ?: "none", generated);
     fflush(stdout);
     if (!strcmp(env("HOLD"), "proof")) pause();
+    proved = 1;
     late = !!*env("LATE_PROOF");
     const char *rejected = env("REJECT");
     return !strcmp(rejected, "all") || !strcmp(rejected, *r->via ? r->via : "legacy");
@@ -125,6 +127,7 @@ static int verify(void *arg, const struct wb_reg *r, int64_t deadline) {
 void wb_resp_free(struct wb_resp *r) { free(r->body); }
 static int unique(const void *id, const char *path, const struct wb_reg *r) {
     (void)path;
+    if (proved && *env("ACTIVE_DURING_PROOF")) return 0;
     return !*(const char *)id || strcmp(id, r->id) != 0;
 }
 int main(int argc, char **argv) {
@@ -139,7 +142,7 @@ int main(int argc, char **argv) {
     if (!strcmp(env("PLAN"), "preferred")) { routes[0] = finka; routes[1] = direct; }
     struct wb_reg_plan plan = {.paths = routes, .n = sizeof routes / sizeof *routes, .verify = verify, .arg = argv[2],
                                .verify_cached = !!*env("RECHECK_CACHE")};
-    int rc = wb_provision_until(0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
+    int rc = wb_provision_until(*env("EXPIRED") ? 1 : 0, argv[1], argv[2], getenv("SLOT"), atoi(argv[3]), &rt, &r, why, sizeof why, unique,
                                 env("ACTIVE_ID"), *env("PLAN") ? &plan : NULL);
     puts(rc ? why : "ok");
     return !!rc;

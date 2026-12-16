@@ -45,6 +45,7 @@ struct wb_reg_plan {
     size_t n;
     int reregister;   /* dead-key recovery has a separate durable per-member limit */
     int verify_cached; /* legacy cached profile not serving an active slot */
+    int (*on_admit)(void *); /* под блокировкой бюджета до первого запроса */
     /* 0 = usable, 1 = no handshake, -1 = cannot test locally. */
     int (*verify)(void *, const struct wb_reg *, int64_t deadline_ms);
     void *arg;
@@ -74,6 +75,7 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
 int wb_reg_save(const char *path, const struct wb_reg *r);
 int wb_reg_load(const char *path, struct wb_reg *r);
 void wb_reg_wipe(struct wb_reg *r);
+int wb_reg_matches_image(const char *data, size_t n, const struct wb_reg *r);
 int wb_reg_matches_disk(const char *path, const struct wb_reg *r);
 /* Есть ли у регистрации всё для MASQUE. */
 int wb_reg_has_masque(const struct wb_reg *r);

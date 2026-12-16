@@ -13,12 +13,20 @@ static int trusted(int fd, int dir) {
     return !fstat(fd, &s) && s.st_uid == geteuid() && !(s.st_mode & 022) &&
            (dir ? S_ISDIR(s.st_mode) : S_ISREG(s.st_mode));
 }
+/* pkj_get возвращает первое вхождение. У лимита и разрешения на
+ * внешний ключ должно быть одно значение независимо от порядка. */
+static int repeated(const struct pkj *o, const char *key) {
+    int seen = 0;
+    for (size_t i = 0; o && o->t == PKJ_OBJ && i < o->n; i++)
+        if (!strcmp(o->k[i], key) && seen++) return 1;
+    return 0;
+}
 static int limit(const struct pkj *o, const char *k, int min, int max, int *v) {
     const struct pkj *j = pkj_get(o, k);
     long n;
     if (!j)
         return 0;
-    if (pkj_long(j, &n) || n < min || n > max)
+    if (repeated(o, k) || pkj_long(j, &n) || n < min || n > max)
         return -1;
     *v = (int)n;
     return 0;
@@ -51,7 +59,8 @@ int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
     struct pkj *j = pkj_parse(buf, n, why, sizeof why);
     const struct pkj *o = pkj_get(j, "registration_policy");
     int day = WB_DAY;
-    int rc = !j || j->t != PKJ_OBJ || (o && o->t != PKJ_OBJ) || limit(o, "router_max_24h", 1, WB_DAILY, &p->daily) ||
+    int rc = !j || j->t != PKJ_OBJ || (o && o->t != PKJ_OBJ) || repeated(j, "registration_policy") ||
+             repeated(o, "fallback") || limit(o, "router_max_24h", 1, WB_DAILY, &p->daily) ||
              limit(o, "min_interval_s", WB_INTERVAL, WB_DAY, &p->interval) ||
              limit(o, "member_rotate_min_s", WB_DAY, WB_DAY, &day);
     if (pkj_get(o, "fallback")) {

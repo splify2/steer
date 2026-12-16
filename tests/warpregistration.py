@@ -31,6 +31,18 @@ for custom in (False, True):
         assert call(d, 121, 'two', **env) == ['rate_limited']
         assert call(d, 601, 'two', **env)[-1] == 'ok'
 
+# Две настройки одного лимита нельзя свести к первой по порядку.
+for raw in ('{"registration_policy":{"min_interval_s":120,"min_interval_s":900}}',
+            '{"registration_policy":{},"registration_policy":{"router_max_24h":1}}',
+            '{"registration_policy":{"fallback":"allow_external_key","fallback":"local_key_only"}}'):
+    with router() as tmp:
+        d = Path(tmp)
+        folder = d / 'plugins/conf/warpbox'
+        folder.mkdir(parents=True)
+        (folder/'settings.json').write_text(raw)
+        seen = call(d, 1)
+        assert seen == ['io_error'], (raw, seen)
+
 # Even a successful POST is unsafe if it returns the active device's id.
 with router() as tmp:
     d = Path(tmp)

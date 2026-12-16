@@ -17,12 +17,15 @@ static int wait_since(const struct wb_clock *anchor, const struct wb_clock *c, i
 }
 int wf_wait(const struct wf_state *s, const struct wb_clock *c) { return wait_since(&s->anchor, c, s->wait); }
 int wf_key_wait(const struct wf_key *k, const struct wb_clock *c) {
-    return k->anchor.boot[0] ? wait_since(&k->anchor, c, WF_KEY_INTERVAL) : 0;
+    /* После трёх попыток — одна в сутки, без новой серии при перезапуске. */
+    int delay = k->attempts >= WF_KEY_MAX ? WB_DAY : WF_KEY_INTERVAL;
+    return k->anchor.boot[0] ? wait_since(&k->anchor, c, delay) : 0;
 }
 int wf_key_start(struct wf_key *k, const struct wb_clock *c) {
-    if (!k->rejected || k->attempts >= WF_KEY_MAX || wf_key_wait(k, c)) return 0;
+    if (!k->rejected || wf_key_wait(k, c)) return 0;
     k->anchor = *c;
-    return ++k->attempts;
+    if (k->attempts < WF_KEY_MAX) k->attempts++;
+    return k->attempts;
 }
 int wf_key_clear(struct wf_key *k) {
     int changed = k->rejected || k->attempts;

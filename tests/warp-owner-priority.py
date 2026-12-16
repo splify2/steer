@@ -60,6 +60,13 @@ def exercise(stage):
                 return ctl("warp-action", "cf", str(body), expected=expected)
 
             try:
+                if stage == "reset":
+                    assert action("repair_reset", rotate_id)["state"] == "queued"
+                    job = ctl("warp-job", "cf", rotate_id)
+                    assert job["results"][0]["state"] == "changed", job
+                    left.close()
+                    assert owner.wait(timeout=5) == 0, (root / "helper.log").read_text()
+                    return
                 scan_pid = None
                 if stage == "scan":
                     marker = root / "scan-pid"
@@ -102,6 +109,7 @@ def exercise(stage):
                     owner.wait()
 
 
+exercise("reset")
 exercise("scan")
 exercise("switch")
 

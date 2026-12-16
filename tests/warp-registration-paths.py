@@ -133,6 +133,123 @@ with tempfile.TemporaryDirectory() as tmp:
     lines, _ = run(d, LATE_PROOF='1')
     assert lines[-1].split(':')[0] == 'job_deadline', lines
     assert (d/'one.pending').exists() and not (d/'one').exists()
-    assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+    with (d/'one.pending').open('rb') as previous:
+        lines, _ = run(d, 121, LATE_PROOF='1')
+        assert lines[-1] == 'job_deadline'
+        assert os.fstat(previous.fileno()).st_ino == (d/'one.pending').stat().st_ino, 'лишняя запись .pending'
+    ledger = d/'warp-registration/ledger'
+    with ledger.open('rb') as previous:
+        assert run(d, 122)[0] == [f'proof direct {api} keygen=0', 'ok']
+        assert os.fstat(previous.fileno()).st_ino == ledger.stat().st_ino, 'лишняя запись бюджета при проверке'
+
+# Возобновление после срока задания не получает квитанции на создание.
+# При отказе PATCH или пробы новое устройство внутри этого вызова не создаём.
+for failure in ('enable', 'proof'):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, SLOT='cf.2', LATE_PROOF='1')[0][-1].startswith('job_deadline:')
+        receipt = d/'one.pending'
+        if failure == 'enable':
+            receipt.write_text(receipt.read_text().replace('step=\n', 'step=enable\n'))
+            opts = dict(SCRIPT='503')
+        else:
+            opts = dict(REJECT='all')
+        lines, _ = run(d, 2, SLOT='cf.2', **opts)
+        assert not posts(lines) and not (d/'one').exists(), (failure, lines)
+        if failure == 'enable':
+            assert lines[-1].startswith('registration_failed:') and receipt.exists(), lines
+            assert run(d, 3, SLOT='cf.2')[0][-1] == 'ok'
+        else:
+            assert lines[-1] == 'key_not_accepted' and not receipt.exists(), lines
+            assert run(d, 121, SLOT='cf.2')[0] == ['rate_limited']
+
+# Разведка со старым профилем не получила ответа. Общий лимит не дал
+# заменить профиль. После восстановления сети сработал прежний ключ.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d)[0][-1] == 'ok'
+    legacy = 'priv=old\npeer_pub=peer\nv4=10.0.0.9\napi=edge-client-api.vercel.app/v0a4005/reg\n'
+    (d/'one').write_text(legacy)
+    assert run(d, 2, RECHECK_CACHE='1', REJECT='all')[0][-1] == 'rate_limited'
+    assert (d/'one').exists() and (d/'one').read_text() == legacy
+    assert run(d, 3, RECHECK_CACHE='1')[0] == [f'proof legacy {relay} keygen=0', 'ok']
+    assert 'verified=1\n' in (d/'one').read_text()
+
+# Задание протухло ещё до допуска. Квитанцию слота расходовать нельзя.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    assert run(d, SLOT='cf.2', EXPIRED='1')[0] == ['job_deadline']
+    lines, _ = run(d, 2, SLOT='cf.2')
+    assert lines[-1] == 'ok' and len(posts(lines)) == 1, lines
+
+# Определённый ответ PATCH допускает повтор смены транспорта с тем же ключом.
+errors = []
+for initial, new in [('0', '1'), ('1', '0')]:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, MQ=initial)[0][-1] == 'ok'
+        before = (d/'one').read_bytes()
+        for up in (121, 122):
+            lines, _ = run(d, up, MQ=new, SCRIPT='503')
+            if len(lines) != 2 or ' enroll ' not in lines[0]:
+                errors.append((initial, up, lines))
+            assert (d/'one').read_bytes() == before and not posts(lines)
+        lines, _ = run(d, 123, MQ=new)
+        if ' enroll ' not in lines[0] or lines[1:] != [f'proof direct {api} keygen=0', 'ok']:
+            errors.append((initial, lines))
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d, MQ=initial)[0][-1] == 'ok'
+        assert run(d, 121, MQ=new, SCRIPT='0')[0][-1].startswith('register_outcome_unknown')
+        assert run(d, 122, MQ=new)[0] == ['register_outcome_unknown']
+assert not errors, errors
+
+# Пока ждали рукопожатия, ключ занял живой член. Не публикуем его для разведки.
+errors = []
+for legacy in (False, True):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        if legacy:
+            (d/'one').write_text('priv=old\npeer_pub=peer\nv4=10.0.0.9\n')
+        lines, _ = run(d, RECHECK_CACHE='1', ACTIVE_DURING_PROOF='1')
+        if not lines[-1].startswith('register_outcome_unknown'):
+            errors.append((legacy, lines))
+            continue
+        assert 'proof ' in lines[-2]
+        assert not (d/'one').exists() or 'verified=1' not in (d/'one').read_text()
+        lines, _ = run(d, 2, RECHECK_CACHE='1')
+        assert not posts(lines) and lines[-1] == 'ok'
+assert not errors, errors
+
+# После успешного PATCH старый verified относится к прежнему транспорту.
+# При возврате к AWG нужно сначала вернуть ключ у провайдера.
+errors = []
+for failure in (dict(LATE_PROOF='1'), dict(REJECT='all')):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert run(d)[0][-1] == 'ok'
+        lines, _ = run(d, 121, MQ='1', RECHECK_CACHE='1', **failure)
+        assert ' enroll ' in lines[0] and 'proof ' in lines[1] and lines[-1] != 'ok', lines
+        lines, _ = run(d, 122, RECHECK_CACHE='1')
+        if ' enroll ' not in lines[0] or lines[1:] != [f'proof direct {api} keygen=0', 'ok']:
+            errors.append((failure, lines))
+        else:
+            assert not (d/'one.pending').exists() and 'mq_priv=\n' in (d/'one').read_text()
+assert not errors, errors
+
+# Успех HTTP с неполным ответом не даёт права включать устройство или повторять POST.
+invalid = []
+for key, value in (('id', 'null'), ('id', '""'), ('v4', 'null'), ('v4', '"не адрес"'), ('public_key', 'null')):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        response = ('{"id":"device","token":"secret-fixture","config":{"peers":[{"public_key":"aa"}],'
+                    '"interface":{"addresses":{"v4":"10.0.0.3"}}}}')
+        old = dict(id='"device"', v4='"10.0.0.3"', public_key='"aa"')[key]
+        lines, _ = run(d, POST_BODY=response.replace(old, value))
+        if len(lines) != 2 or not lines[-1].startswith('register_outcome_unknown'):
+            invalid.append((key, value, lines))
+        else:
+            assert run(d, 121)[0] == ['register_outcome_unknown']
+assert not invalid, invalid
 
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

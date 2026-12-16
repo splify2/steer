@@ -122,13 +122,13 @@ static const char *budget_check(struct wb_budget *b, int create, const char *slo
         *wait = deadline - now;
         return "rate_limited";
     }
-    if (!reserve)
+    /* Проверка или PATCH старой квитанции не меняют бюджет.
+     * Новый ответ 429 и сброс серии ошибок записываются отдельно. */
+    if (!reserve || !create)
         return NULL;
-    if (create) {
-        struct wb_ticket *t = &l->tickets[l->used++];
-        t->at = now;
-        snprintf(t->slot, sizeof t->slot, "%s", slot ? slot : "");
-    }
+    struct wb_ticket *t = &l->tickets[l->used++];
+    t->at = now;
+    snprintf(t->slot, sizeof t->slot, "%s", slot ? slot : "");
     if (save(b))
         return "io_error";
     return NULL;
