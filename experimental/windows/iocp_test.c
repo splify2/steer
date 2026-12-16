@@ -108,6 +108,53 @@ static void exercise(struct steer_iocp *r,struct steer_pv1_host *h,int mode) {
     pool->release(h,b); pool->release(h,extra);
     closesocket(peer);
 }
+static int wait_endpoint(struct steer_iocp *r,SOCKET *fd,int listener,struct steer_pv1_stream_ref *ref) {
+    for (unsigned i=0;i<500;i++) {
+        int status=steer_win_ready(r,fd,listener,ref);
+        if (status) return status;
+        Sleep(5);
+    }
+    return 0;
+}
+static void endpoints(struct steer_pv1_host *h) {
+    struct steer_iocp *r=steer_iocp_create(h,2,2,16);
+    struct steer_pv1_stream_ref in={0},out={0};
+    uint16_t port=0;
+    SOCKET listener=steer_win_listen(&port);
+    assert(r && listener!=INVALID_SOCKET && port);
+    assert(steer_win_listen(&port)==INVALID_SOCKET);
+    assert(!steer_win_ready(r,&listener,1,&in));
+    assert(!closesocket(listener));
+    SOCKET failed=steer_win_dial(port);
+    if (failed!=INVALID_SOCKET) {
+        assert(wait_endpoint(r,&failed,0,&out)<0 && failed==INVALID_SOCKET);
+    }
+    listener=steer_win_listen(&port);
+    assert(listener!=INVALID_SOCKET);
+    for (int i=0;i<8;i++) {
+        SOCKET dial=steer_win_dial(port);
+        assert(dial!=INVALID_SOCKET);
+        assert(wait_endpoint(r,&dial,0,&out)==1 && dial==INVALID_SOCKET);
+        assert(wait_endpoint(r,&listener,1,&in)==1);
+        const struct steer_pv1_buffer_api *pool=steer_draft_buffers_api();
+        struct steer_pv1_buffer *b;
+        struct steer_pv1_mut_span view;
+        assert(!pool->allocate(h,8,&b).code && !pool->writable(h,b,&view).code);
+        memcpy(view.data,"ping",4);
+        struct event ev={.buffer=b};
+        reap(r,out.api->write(out.handle,b,0,4,handled,&ev),&ev,0,4);
+        ev.count=0;
+        reap(r,in.api->read(in.handle,b,4,4,handled,&ev),&ev,0,4);
+        assert(!pool->writable(h,b,&view).code && !memcmp(view.data+4,"ping",4));
+        pool->release(h,b);
+        in.api->close(in.handle);
+        out.api->close(out.handle);
+        assert(!in.api->release(in.handle).code && !out.api->release(out.handle).code);
+    }
+    assert(!closesocket(listener));
+    assert(!steer_iocp_destroy(r).code);
+    puts("PASS IOCP endpoints: port conflict, refusal, rebind, 8 accepted and dialled pairs");
+}
 int main(void) {
     WSADATA data;
     assert(!WSAStartup(MAKEWORD(2,2),&data));
@@ -120,6 +167,7 @@ int main(void) {
         for (int mode=0;mode<4;mode++) exercise(runtime,host,mode);
         assert(!steer_iocp_destroy(runtime).code);
     }
+    endpoints(host);
     assert(!steer_draft_buffers_destroy(host).code && !WSACleanup());
     puts("PASS IOCP: 16 TCP streams, half-close, deferred callbacks, cancel, close, budgets and teardown");
     return 0;
