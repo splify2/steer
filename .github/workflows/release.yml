@@ -245,6 +245,19 @@ jobs:
             echo "::error::стенды расширенной части в этом релизе не прогнаны до конца — смотрите лог шага"
             exit 1; }
 
+      - name: Проверить слияние с опубликованным индексом плагинов
+        if: ${{ !inputs.prerelease }}
+        run: |
+          set -eu
+          site="$RUNNER_TEMP/protocol-index-preflight"
+          mkdir -p "$site"
+          index_rev=$(git ls-remote --exit-code --heads https://github.com/splify2/plugins refs/heads/gh-pages | cut -f1)
+          test -n "$index_rev"
+          curl -fsSL --retry 3 -o "$site/index.json" "https://raw.githubusercontent.com/splify2/plugins/$index_rev/index.json"
+          INDEX_SLUG=splify2/plugins INDEX_ID=splify2 INDEX_NAME=splify2 \
+            INDEX_KEY="$S2P_KEY_INDEX" PUBS="$S2P_KEYS/sec/protocols.pub" \
+            ARCHIVES=out META=out/s2p-meta.json DRY_RUN="$site" sh .plugin-sdk/tools/publish-index.sh
+
       - name: Зафиксировать версию в репозитории
         id: release_source
         run: |
