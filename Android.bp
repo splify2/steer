@@ -109,6 +109,7 @@ cc_defaults {
         "src/dnsd/main.c",
         "src/daemon/failover.c",
         "src/tools/aggregate.c",
+        "src/tools/output_file.c",
         "src/cli/cli.c",
         "src/tools/srsread.c",
         "src/tools/hwid.c",

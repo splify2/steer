@@ -88,6 +88,41 @@ func TestAdapterChild(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func startAdapter(t *testing.T, d string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAdapterChild$")
+	cmd.Env = append(os.Environ(), "RECHECK_TEST_ROOT="+d, "PATH="+filepath.Join(d, "bin")+":"+os.Getenv("PATH"),
+		"STEER_HELPER_SPEC="+filepath.Join(d, "spec custom.yaml"))
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			timer := time.AfterFunc(3*time.Second, func() { cmd.Process.Kill() })
+			defer timer.Stop()
+			cmd.Process.Signal(syscall.SIGTERM)
+			cmd.Wait()
+		}
+	})
+	return cmd
+}
+
+func awaitReady(t *testing.T, d string, previous uint32) engineStatus {
+	t.Helper()
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+		var s engineStatus
+		b, _ := os.ReadFile(filepath.Join(d, "adaptive.status.json"))
+		if json.Unmarshal(b, &s) == nil && s.Ready && s.Epoch != previous && s.Interface == "lo" {
+			return s
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("нет подтверждённой эпохи")
+	return engineStatus{}
+}
+
 func TestLifecycle(t *testing.T) {
 	if _, err := os.Stat("/etc/init.d/recheck"); !os.IsNotExist(err) {
 		t.Skip("standalone service installed")
@@ -127,41 +162,8 @@ echo 'event=probe-evidence ms=14 host=video.example.net ip=192.0.2.1 port=443 af
 echo 'event=ready queue=4311'
 while :; do sleep .02; done
 `)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAdapterChild$")
-	cmd.Env = append(os.Environ(), "RECHECK_TEST_ROOT="+d, "PATH="+bin+":"+os.Getenv("PATH"),
-		"STEER_HELPER_SPEC="+filepath.Join(d, "spec custom.yaml"))
-	cmd.Stderr = os.Stderr
-	if e := cmd.Start(); e != nil {
-		t.Fatal(e)
-	}
-	done := false
-	defer func() {
-		if !done {
-			cmd.Process.Kill()
-			cmd.Wait()
-		}
-	}()
-	type status struct {
-		PID       int
-		Ready     bool
-		Epoch     uint32
-		Interface string
-	}
-	await := func(previous uint32) status {
-		t.Helper()
-		until := time.Now().Add(5 * time.Second)
-		for time.Now().Before(until) {
-			var s status
-			b, _ := os.ReadFile(filepath.Join(d, "adaptive.status.json"))
-			if json.Unmarshal(b, &s) == nil && s.Ready && s.Epoch != previous && s.Interface == "lo" {
-				return s
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatal("no acknowledged epoch")
-		return status{}
-	}
-	first := await(0)
+	cmd := startAdapter(t, d)
+	first := awaitReady(t, d, 0)
 	checkPanelRoundTrip(t, d, first.Epoch, first.PID, func(cmd string) string {
 		return callPanel(t, d, cmd, "adaptive", 0)
 	})
@@ -173,7 +175,7 @@ while :; do sleep .02; done
 	}
 	write("route", "default via 192.0.2.2 dev lo\n")
 	cmd.Process.Signal(syscall.SIGUSR1)
-	second := await(first.Epoch)
+	second := awaitReady(t, d, first.Epoch)
 	if second.PID != first.PID {
 		t.Fatal("restarted engine")
 	}
@@ -184,8 +186,65 @@ while :; do sleep .02; done
 	if e := cmd.Wait(); e != nil {
 		t.Fatal(e)
 	}
-	done = true
 	if _, e := os.Stat(filepath.Join(d, "adaptive.status.json")); !os.IsNotExist(e) {
 		t.Fatal("status survived exit")
+	}
+}
+
+// Унаследованный fd 3 можно заменить только с запуском новой пары адаптер — движок.
+// Повторный запуск в тесте делает ту же работу, что и супервизор steerd.
+func TestPanelTimeout(t *testing.T) {
+	if _, err := os.Stat("/etc/init.d/recheck"); !os.IsNotExist(err) {
+		t.Skip("установлена самостоятельная служба ReCheck")
+	}
+	requireUnixPanel(t)
+	d := t.TempDir()
+	bin := filepath.Join(d, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"acct":   "1\n",
+		"bin/ip": "#!/bin/sh\nexit 0\n",
+		"bin/steer-dpi-live": `#!/bin/sh
+echo 'event=ready queue=4311'
+op=$(dd bs=1 count=1 <&3 2>/dev/null)
+if [ "$op" = F ]; then
+    # Начало подтверждения без конца строки. Ждём закрытия канала,
+    # а если придёт ещё команда — запоздалый ответ уйдёт уже ей.
+    printf ok >&3
+    dd bs=1 count=1 <&3 >/dev/null 2>&1
+    echo >&3
+    exec sleep 30
+fi
+trap 'exit 0' TERM
+echo '17 2 3 4' >&3
+while :; do sleep .02; done
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := startAdapter(t, d)
+	first := awaitReady(t, d, 0)
+	begin := time.Now()
+	got := callPanel(t, d, "forget", "adaptive", 1)
+	var v result
+	if json.Unmarshal([]byte(got), &v) != nil || v.OK || v.Code != "unavailable" ||
+		!strings.Contains(v.Message, "не ответил") || time.Since(begin) >= 8*time.Second {
+		t.Fatalf("нет своевременного отказа: %s", got)
+	}
+	timer := time.AfterFunc(4*time.Second, func() { cmd.Process.Kill() })
+	err := cmd.Wait()
+	if !timer.Stop() || err == nil || syscall.Kill(first.PID, 0) != syscall.ESRCH {
+		t.Fatal("зависший движок не остановлен", err)
+	}
+	startAdapter(t, d)
+	second := awaitReady(t, d, 0)
+	got = callPanel(t, d, "info", "adaptive", 0)
+	var fresh info
+	if json.Unmarshal([]byte(got), &fresh) != nil || fresh.PID == first.PID || fresh.PID != second.PID || fresh.Counters.Prefix != 17 {
+		t.Fatalf("нет ответа нового движка: %s", got)
 	}
 }

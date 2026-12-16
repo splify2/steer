@@ -332,7 +332,7 @@ ext-test: all $(BUILD)/pkhooks
 # модули) на хосте — тем же build/build-libs.sh, что кладёт файлы в пакеты, и с теми же исходниками
 # wolfSSL, что ext-test. В `make test` не входит по той же причине, что ext-test (нужна
 # библиотека); ext-test зовёт этот стенд последним шагом. Вся логика — в tests/libs-test.sh.
-libs-test: all $(BUILD)/steer-android $(BUILD)/abihost
+libs-test: all $(BUILD)/steer-android $(BUILD)/abihost $(BUILD)/pkhooks
 	@BUILD=$(BUILD) CC="$(CC)" sh tests/libs-test.sh
 
 # Переписать списки экспорта libsteer.so и libsteer-wolfssl.so по коду (build/libs-exports.sh).

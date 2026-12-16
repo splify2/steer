@@ -15,7 +15,6 @@
  * выражает и это — поэтому, а не ради команды, набор теперь подключается к каналу сам. */
 #define _GNU_SOURCE
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +22,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "output_sync.h"
+#include "output_file.h"
 
 #include "srs.h"
 #include "srsread.h"
@@ -145,98 +144,6 @@ static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FI
     return 0;
 }
 
-struct output_file {
-    const char *name;       /* как указано пользователем */
-    char *resolved;         /* цель существующей символической ссылки */
-    const char *target;
-    char *temp;             /* только для обычного файла, рядом с target */
-    FILE *file;
-    mode_t mode;
-    struct stat previous;
-    int existed;
-    const char *published_dir;
-};
-
-static int open_output(struct output_file *out, mode_t create_mode) {
-    char *temp = NULL;
-    struct stat st;
-    const char *target = out->name;
-    int fd = -1;
-    if (lstat(target, &st) == 0 && S_ISLNK(st.st_mode)) {
-        out->resolved = realpath(target, NULL);
-        if (!out->resolved) goto fail;
-        target = out->resolved;
-    }
-    out->target = target;
-    if (lstat(target, &st) == 0) {
-        if (!S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode) && !S_ISFIFO(st.st_mode)) {
-            errno = EINVAL;
-            goto fail;
-        }
-        /* Не подменяем возможность писать в существующий файл правами на каталог. */
-        fd = open(target, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (fd < 0 || fstat(fd, &out->previous) != 0) goto fail;
-        if ((st.st_mode & S_IFMT) != (out->previous.st_mode & S_IFMT)) {
-            errno = EINVAL;
-            goto fail;
-        }
-        if (!S_ISREG(st.st_mode)) goto stream;
-        out->existed = 1;
-        out->mode = out->previous.st_mode & 0777;
-        int rc = close(fd);
-        fd = -1;
-        if (rc != 0) goto fail;
-    } else {
-        if (errno != ENOENT || out->resolved) goto fail;
-        out->mode = create_mode;
-    }
-    const char *slash = strrchr(target, '/');
-    int dir_len = slash ? (int)(slash + 1 - target) : 0;
-    if (asprintf(&temp, "%.*s.steer-srs.XXXXXX", dir_len, target) < 0) {
-        temp = NULL;
-        goto fail;
-    }
-    fd = mkstemp(temp);
-    if (fd < 0) goto fail;
-    out->temp = temp;
-    temp = NULL;
-stream:
-    out->file = fdopen(fd, "w");
-    if (out->file) return 0;
-fail:
-    fprintf(stderr, "steer: srs: не открыть %s: %s\n", out->name, strerror(errno));
-    if (fd >= 0) close(fd);
-    free(temp);
-    return -1;
-}
-
-/* Сброс/закрытие не скрывают отложенный отказ записи (например, ENOSPC). */
-static int finish_output(struct output_file *out, int check) {
-    FILE *file = out->file;
-    if (!file) return 0;
-    int error = 0;
-    if (check) {
-        if (fflush(file) != 0) error = errno;
-        if (!error && ferror(file)) error = EIO;
-        if (!error && out->temp) {
-            int fd = fileno(file);
-            if (out->existed) {
-                struct stat st;
-                if (fstat(fd, &st) != 0 ||
-                    ((st.st_uid != out->previous.st_uid || st.st_gid != out->previous.st_gid) &&
-                     fchown(fd, out->previous.st_uid, out->previous.st_gid) != 0))
-                    error = errno;
-            }
-            if (!error && (fchmod(fd, out->mode) != 0 || output_sync(fd) != 0)) error = errno;
-        }
-    }
-    if (file != stdout && fclose(file) != 0 && !error) error = errno;
-    if (!check || !error) return 0;
-    fprintf(stderr, "steer: srs: %s не записался до конца: %s\n",
-            out->name ? out->name : "stdout", strerror(error));
-    return -1;
-}
-
 int srs_dump(const char *path, const char *dom_path, const char *pfx_path,
              const char *meta_path) {
     const struct srs_set *s;
@@ -258,30 +165,29 @@ int srs_dump(const char *path, const char *dom_path, const char *pfx_path,
         { .file = dom_path && pfx_path ? NULL : stdout },
     };
     const size_t count = sizeof(out) / sizeof(*out);
-    mode_t mask = umask(0);
-    umask(mask);
     int rc = 1;
     for (size_t i = 0; i < count; i++)
-        if (out[i].name && open_output(&out[i], 0666 & ~mask) != 0) goto done;
+        if (out[i].name && output_open(&out[i], OUTPUT_SRS) != 0) {
+            fprintf(stderr, "steer: srs: не открыть %s: %s\n", out[i].name, strerror(errno));
+            goto done;
+        }
     rc = srs_dump_set(s, path, dom_path ? out[0].file : stdout,
                       pfx_path ? out[1].file : stdout, out[2].file);
 done:
     srs_release(s);
     for (size_t i = 0; i < count; i++)
-        if (finish_output(&out[i], rc == 0) != 0) rc = 1;
+        if (output_close(&out[i], rc == 0) != 0) {
+            fprintf(stderr, "steer: srs: %s не записался до конца: %s\n",
+                    out[i].name ? out[i].name : "stdout", strerror(errno));
+            rc = 1;
+        }
 
     /* Ничего не заменяем до конца чтения и записи всех потоков. Каждое имя
      * заменяется одним rename, но это не общая транзакция нескольких имён. */
     for (size_t i = 0; !rc && i < count; i++) {
-        if (!out[i].temp) continue;
-        if (rename(out[i].temp, out[i].target) != 0) {
+        if (output_publish(&out[i]) != 0) {
             fprintf(stderr, "steer: srs: не заменить %s: %s\n", out[i].name, strerror(errno));
             rc = 1;
-        } else {
-            /* Имя временного файла свободно. Оставляем в буфере только каталог. */
-            char *slash = strrchr(out[i].temp, '/');
-            if (slash) slash[1] = 0;
-            out[i].published_dir = slash ? out[i].temp : ".";
         }
     }
     for (size_t i = 0; i < count; i++) {
@@ -292,27 +198,12 @@ done:
         size_t j = 0;
         while (j < i && (!out[j].published_dir || strcmp(dir, out[j].published_dir))) j++;
         if (j < i) continue;
-        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        int error = 0;
-        if (fd < 0) {
-            /* В каталог можно иметь право записи без права чтения. */
-            if (errno != EACCES) error = errno;
-        } else {
-            if (output_sync(fd) != 0 && errno != EINVAL && errno != EOPNOTSUPP) error = errno;
-            if (close(fd) != 0 && !error) error = errno;
-        }
-        if (error) {
-            fprintf(stderr, "steer: srs: не сохранить изменения каталога %s: %s\n", dir, strerror(error));
+        if (output_sync_dir(dir) != 0) {
+            fprintf(stderr, "steer: srs: не сохранить изменения каталога %s: %s\n", dir, strerror(errno));
             rc = 1;
         }
     }
-    for (size_t i = 0; i < count; i++) {
-        if (out[i].temp) {
-            if (!out[i].published_dir) unlink(out[i].temp);
-            free(out[i].temp);
-        }
-        free(out[i].resolved);
-    }
+    for (size_t i = 0; i < count; i++) output_dispose(&out[i]);
     (void)sigaction(SIGPIPE, &previous, NULL);
     return rc;
 }

@@ -524,41 +524,65 @@ type result struct {
 var notRunning = result{false, "not_running", "Выход ReCheck не запущен"}
 var unavailable = result{false, "unavailable", "Не удалось получить ответ движка"}
 
-// One local client at a time; the packet loop receives one byte on its private
-// descriptor, never a path or a shell command. Disk reads stay off that loop.
-func (p *panel) serve(l net.Listener, engine io.ReadWriter, cfg config) {
+// Один клиент за раз. Движок получает только байт команды. Ошибка клиента
+// завершает его запрос, ошибка обмена с движком — всю сессию с этим fd 3.
+func (p *panel) serve(l net.Listener, engine net.Conn, cfg config) error {
 	r := bufio.NewReader(engine)
 	for {
 		c, e := l.Accept()
 		if e != nil {
-			return
+			return nil
 		}
-		c.SetDeadline(time.Now().Add(8 * time.Second))
-		v := p.handle(c, engine, r, cfg)
+		// В пределах восьми секунд оставляем время и на отправку ошибки клиенту.
+		now := time.Now()
+		c.SetReadDeadline(now.Add(2 * time.Second))
+		c.SetWriteDeadline(now.Add(8 * time.Second))
+		v, err := p.handle(c, engine, r, cfg)
+		if err != nil {
+			v = notRunning
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				v = result{false, "unavailable", "Движок ReCheck не ответил вовремя. Повторите после перезапуска"}
+			}
+		}
 		_ = json.NewEncoder(c).Encode(v)
 		c.Close()
+		if err != nil {
+			return err
+		}
 	}
 }
-func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg config) any {
+
+type engineWriter interface {
+	io.Writer
+	SetDeadline(time.Time) error
+}
+
+func (p *panel) handle(c io.Reader, engine engineWriter, r *bufio.Reader, cfg config) (any, error) {
 	var op [1]byte
 	if _, e := io.ReadFull(c, op[:]); e != nil || (op[0] != 'I' && op[0] != 'F') {
-		return unavailable
+		return unavailable, nil
 	}
 	p.mu.Lock()
 	status := p.status
 	p.mu.Unlock()
 	if !status.Ready {
-		return notRunning
+		return notRunning, nil
+	}
+	if e := engine.SetDeadline(time.Now().Add(5 * time.Second)); e != nil {
+		return nil, e
 	}
 	if _, e := engine.Write(op[:]); e != nil {
-		return notRunning
+		return nil, e
 	}
 	line, e := r.ReadString('\n')
-	at := time.Now()
 	if e != nil {
-		return notRunning
+		return nil, e
 	}
-	if op[0] == 'F' {
+	return p.reply(op[0], line, cfg), nil
+}
+
+func (p *panel) reply(op byte, line string, cfg config) any {
+	if op == 'F' {
 		switch line {
 		case "ok\n":
 			p.mu.Lock()
@@ -580,6 +604,7 @@ func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg confi
 			return result{false, "forget_failed", "Не удалось очистить checkpoint"}
 		}
 	}
+	at := time.Now()
 	v := info{Output: cfg.Output.Name, CountersAt: at.Unix()}
 	var probes []panelEvent
 	v.engineStatus, v.Events, probes = p.snapshot()
@@ -593,6 +618,7 @@ func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg confi
 			v.Presets = &presets
 		}
 	}
+	var e error
 	v.Sites, v.SavedAt, e = readSites(cfg.checkpoint(), v.Epoch, at)
 	if e != nil {
 		// A missing, old or rejected checkpoint must not hide live counters.

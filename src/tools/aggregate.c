@@ -38,7 +38,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "output_sync.h"
+#include "output_file.h"
 #include <arpa/inet.h>
 
 /* An inclusive address range. Everything downstream of parsing works in ranges
@@ -351,21 +351,26 @@ static void out_flush(FILE *f) {
     if (g_outbuf_n) { fwrite(g_outbuf, 1, g_outbuf_n, f); g_outbuf_n = 0; }
 }
 
-static int finish_output(FILE *f, const char *path, int named) {
-    int error = 0;
-    if (fflush(f) != 0) error = errno;
-    if (!error && ferror(f)) error = EIO;
-    if (named) {
-        if (!error) {
-            struct stat st;
-            int fd = fileno(f);
-            if (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && output_sync(fd) != 0)) error = errno;
-        }
-        if (fclose(f) != 0 && !error) error = errno;
-    }
-    if (!error) return 0;
-    fprintf(stderr, "steer fit: %s не записался до конца: %s\n", path, strerror(error));
-    return -1;
+static FILE *fit_open(struct output_file *out) {
+    if (output_open(out, OUTPUT_FIT) == 0) return out->file;
+    fprintf(stderr, "steer aggregate: %s: %s\n", out->name, strerror(errno));
+    output_dispose(out);
+    return NULL;
+}
+
+static int finish_output(struct output_file *out) {
+    const char *path = out->name ? out->name : (out->file == stdout ? "stdout" : "stderr");
+    int rc = -1;
+    if (output_close(out, 1) != 0)
+        fprintf(stderr, "steer fit: %s не записался до конца: %s\n", path, strerror(errno));
+    else if (output_publish(out) != 0)
+        fprintf(stderr, "steer fit: не заменить %s: %s\n", path, strerror(errno));
+    else if (out->published_dir && output_sync_dir(out->published_dir) != 0)
+        fprintf(stderr, "steer fit: не сохранить изменения каталога %s: %s\n", out->published_dir, strerror(errno));
+    else
+        rc = 0;
+    output_dispose(out);
+    return rc;
 }
 
 /* Место под самую длинную строку: два адреса, дефис и перевод строки — 32 байта с
@@ -697,11 +702,12 @@ int aggregate_main(int argc, char **argv) {
      * результат применять нельзя. Не выдаём основной список и JSON при отказе. */
     if (punch_path) {
         merge_lossless(&g_punch);
-        FILE *pf = fopen(punch_path, "w");
-        if (!pf) { fprintf(stderr, "steer aggregate: %s: %s\n", punch_path, strerror(errno)); goto done; }
+        struct output_file punch = { .name = punch_path };
+        FILE *pf = fit_open(&punch);
+        if (!pf) goto done;
         for (size_t i = 0; i < g_punch.n; i++) emit_range(pf, g_punch.v[i].lo, g_punch.v[i].hi);
         out_flush(pf);
-        if (finish_output(pf, punch_path, 1) != 0) goto done;
+        if (finish_output(&punch) != 0) goto done;
     }
 
     for (size_t i = 0; i < l.n; i++) emit_range(stdout, l.v[i].lo, l.v[i].hi);
@@ -716,13 +722,15 @@ int aggregate_main(int argc, char **argv) {
         fputc('\n', stdout);
         v6_out++;
     }
-    if (finish_output(stdout, "stdout", 0) != 0) goto done;
+    if (finish_output(&(struct output_file){ .file = stdout }) != 0) goto done;
 
-    FILE *rf = stderr;
+    struct output_file report = { .name = report_path };
     if (report_path) {
-        rf = fopen(report_path, "w");
-        if (!rf) { fprintf(stderr, "steer aggregate: %s: %s\n", report_path, strerror(errno)); goto done; }
+        if (!fit_open(&report)) goto done;
+    } else {
+        report.file = stderr;
     }
+    FILE *rf = report.file;
     fprintf(rf, "{\"source\":%zu,\"kept\":%zu,\"waste_addresses\":%" PRIu64
                 ",\"level\":%u,\"min_count\":%zu,\"malformed\":%lu,\"truncated\":%s",
             src_n, l.n, waste, used_level, min_count, bad, truncated ? "true" : "false");
@@ -735,8 +743,7 @@ int aggregate_main(int argc, char **argv) {
         fprintf(rf, ",\"covered_through\":\"%s\"", a);
     }
     fprintf(rf, "}\n");
-    if (finish_output(rf, report_path ? report_path : "stderr", rf != stderr) == 0)
-        rc = fits ? 0 : 1;
+    if (finish_output(&report) == 0) rc = fits ? 0 : 1;
 done:
     (void)sigaction(SIGPIPE, &previous, NULL);
     return rc;
