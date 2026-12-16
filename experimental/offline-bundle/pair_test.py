@@ -1,4 +1,4 @@
-"""Private, stopped v2.7.0 installation -> managed Linux pair -> offline recovery."""
+"""Private, stopped v2.7.x installation -> managed Linux pair -> offline recovery."""
 import copy
 import hashlib
 import json
@@ -81,45 +81,54 @@ def supervised(root, pair, output, plan, candidate, revision, crash=False):
                '--package-manifest', root/'package.json', '--signature', root/'signature',
                '--public-key', root/'public', '--admin-file', auth, '--expected', plan['expected'],
                '--prepared', output]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        try:
-            assert select.select([proc.stdout], [], [], 12)[0]
-            line = proc.stdout.readline()
-            assert line and key.encode() not in line, proc.stderr.read()
-            ready = json.loads(line)
-            assert ready['generation'] == candidate and ready['revision'] == revision
-            assert ready['url'].startswith('http://127.0.0.1:')
-            url = ready['url'].rstrip('/')
-            cookie, _ = ui.login(url, key)
-            assert ui.request(url,'v1/config',200,cookie=cookie)[0]['revision'] == revision
-            run(*pair, 'rollback', '--candidate', candidate, '--candidate-manifest',
-                output/'manifest.json', reject=True)
-            assert proc.poll() is None
-            if crash:
-                os.kill(ready['ui'], signal.SIGKILL)
-            else:
-                proc.terminate()
-            out, errors = proc.communicate(timeout=10)
-            assert not out and key.encode() not in errors
-            assert proc.returncode == int(crash), errors
-            if crash:
-                assert b'a managed process exited' in errors
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=10)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifications:
+        address = str(root/('notify-' + secrets.token_hex(4)))
+        notifications.bind(address)
+        notifications.settimeout(4)
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=dict(os.environ, NOTIFY_SOCKET=address)) as proc:
+            try:
+                assert select.select([proc.stdout], [], [], 12)[0]
+                line = proc.stdout.readline()
+                assert line and key.encode() not in line, proc.stderr.read()
+                assert notifications.recv(64) == b'READY=1'
+                ready = json.loads(line)
+                assert ready['generation'] == candidate and ready['revision'] == revision
+                assert ready['url'].startswith('http://127.0.0.1:')
+                url = ready['url'].rstrip('/')
+                cookie, _ = ui.login(url, key)
+                assert ui.request(url,'v1/config',200,cookie=cookie)[0]['revision'] == revision
+                run(*pair, 'rollback', '--candidate', candidate, '--candidate-manifest',
+                    output/'manifest.json', reject=True)
+                assert proc.poll() is None
+                if crash:
+                    os.kill(ready['ui'], signal.SIGKILL)
+                else:
+                    proc.terminate()
+                out, errors = proc.communicate(timeout=10)
+                assert notifications.recv(64) == b'STOPPING=1'
+                assert not out and key.encode() not in errors
+                assert proc.returncode == int(crash), errors
+                if crash:
+                    assert b'a managed process exited' in errors
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
 
 
 def exercise(root, baseline, binary, host, assets):
     meta = json.loads((baseline/'baseline.json').read_text())
     archive = baseline/'rollback.tar'
-    assert meta['commit'] == 'c635ca338fc07961d298f702c57d61bad4a58e23' and meta['rollback'] == digest(archive)
+    release = {'c635ca338fc07961d298f702c57d61bad4a58e23':'2.7.0',
+               '1510164aa0fcd1c9319c8d98608c44f8f37fbce7':'2.7.1'}[meta['commit']]
+    assert meta['tag'] == 'v'+release and meta['rollback'] == digest(archive)
     prefix, old, package, output = (root/name for name in ('prefix','gateway','package','staged'))
     prefix.mkdir(mode=0o700)
     (old/'state').mkdir(parents=True)
     with tarfile.open(archive) as tf:
         (old/'core').write_bytes(tf.extractfile('core/steerd').read())
-    (old/'state/FORMAT').write_bytes(b'steer-legacy-v2.7.0\n')
+    (old/'state/FORMAT').write_bytes(f'steer-legacy-v{release}\n'.encode())
     legacy = dict(version=2, lan=dict(devices=['br-lan']),
                   outputs=dict(allow=dict(kind='direct'), stop=dict(kind='block')),
                   rules=[dict(name='deny',enabled=False,to='all',out='stop'),
@@ -130,9 +139,9 @@ def exercise(root, baseline, binary, host, assets):
     shutil.copy(binary, package/'core')
     shutil.copy(host, package/'ui')
     shutil.copytree(assets, package/'assets')
-    original, release = root/'v27.json', root/'package.json'
+    original, package_manifest = root/'v27.json', root/'package.json'
     index(old, original)
-    index(package, release)
+    index(package, package_manifest)
     cli = (CLI,'--prefix',prefix)
     before = run(*cli,'install',old,'--manifest',original)
     spec = Path(run(*cli,'state-dir'))/'spec.json'
@@ -141,7 +150,7 @@ def exercise(root, baseline, binary, host, assets):
     pair = (PAIR,'--prefix',prefix,'--generation',before,'--manifest',original,'--port',str(port))
     plan = json.loads(run(*pair,'plan'))
     assert plan['spec'] == digest(spec) and plan['capture'] == 'retain-v2.7'
-    params = ('--package-manifest',release,'--out',output,'--expected',plan['expected'])
+    params = ('--package-manifest',package_manifest,'--out',output,'--expected',plan['expected'])
     run(*pair,'prepare','--package',package,*params)
     assert run(*cli,'status') == before
     staged = output/'files'
@@ -168,7 +177,7 @@ def exercise(root, baseline, binary, host, assets):
         subprocess.run(['openssl',*argv],check=True,capture_output=True,timeout=5)
     openssl('genpkey','-algorithm','ED25519','-out',signing)
     openssl('pkey','-in',signing,'-pubout','-outform','DER','-out',public)
-    openssl('pkeyutl','-sign','-inkey',signing,'-rawin','-in',release,'-out',signature)
+    openssl('pkeyutl','-sign','-inkey',signing,'-rawin','-in',package_manifest,'-out',signature)
     checked=(*pair,'activate-checked',*params,'--public-key',public,'--signature',signature)
     original_sig=signature.read_bytes()
     signature.write_bytes(bytes(64))
@@ -232,16 +241,18 @@ def exercise(root, baseline, binary, host, assets):
     assert (spec.stat().st_uid,spec.stat().st_gid,stat.S_IMODE(spec.stat().st_mode)) == (
         ownership.st_uid,ownership.st_gid,0o600)
     version = subprocess.check_output([prefix/'active/core','version','--json'], timeout=5)
-    assert json.loads(version)['core'] == '2.7.0'
+    assert json.loads(version)['core'] == release
     print('PASS 2.7 inventory, plan, retained gateway, failed/stale switch, activation replay, real Core/UI, remove, restore, revision 2 and offline rollback')
 
 
 def extended(root, baseline):
+    release = json.loads((baseline/'baseline.json').read_text())['tag'][1:]
+    runtime = bundle.NET1_BY_RELEASE[release]
     old = root / 'extended'
     prefix = root / 'prefix-extra'
     prefix.mkdir(mode=0o700)
     with tarfile.open(baseline / 'rollback.tar') as tf:
-        for name in sorted(bundle.NET1_FILES | {'core'}):
+        for name in sorted(runtime | {'core'}):
             src = {'core': 'core/steerd', bundle.NET1_LIBRARY: 'shared/libs2p-net.so.1'}.get(
                 name, name.replace('legacy/', 'shared/'))
             path = old / name
@@ -259,7 +270,7 @@ rules:
     to: all
     out: stop
 """
-    data = {'FORMAT': b'steer-legacy-v2.7.0\n', 'spec.yaml': raw, 'subs/default.txt': b'opaque',
+    data = {'FORMAT': f'steer-legacy-v{release}\n'.encode(), 'spec.yaml': raw, 'subs/default.txt': b'opaque',
             'lists/custom/demo.lst': b'example.test\n', 'plugins/state.json': b'{}', 'awg/wg0.conf': b'private'}
     for name, value in data.items():
         dest = old / 'state' / name
@@ -268,6 +279,20 @@ rules:
     original, out = root / 'extended.json', root / 'extended-stage'
     index(old, original)
     cli = (CLI, '--prefix', prefix)
+    mixed = json.loads(original.read_text())
+    for name in bundle.NET1_PATHS - runtime:
+        mixed[name] = '0' * 64
+    invalid_index = root/'mixed.json'
+    invalid_index.write_text(json.dumps(mixed))
+    run(*cli, 'install', old, '--manifest', invalid_index, reject=True)
+    other = next(tag for tag in bundle.NET1_BY_RELEASE if tag != release)
+    (old/'state/FORMAT').write_text(f'steer-legacy-v{other}\n')
+    index(old, invalid_index)
+    wrong = run(*cli, 'install', old, '--manifest', invalid_index)
+    run(PAIR, '--prefix', prefix, '--generation', wrong, '--manifest', invalid_index,
+        '--port', str(free_port()), 'plan', reject=True)
+    run(*cli, 'remove', '--generation', wrong, '--manifest', invalid_index)
+    (old/'state/FORMAT').write_bytes(data['FORMAT'])
     before = run(*cli, 'install', old, '--manifest', original)
     source = Path(run(*cli, 'state-dir'))
     pair = (PAIR, '--prefix', prefix, '--generation', before, '--manifest', original, '--port', str(free_port()))
@@ -279,7 +304,7 @@ rules:
     run(*pair, 'plan', reject=True)
     (source / 'spec.json').unlink()
     plan = json.loads(run(*pair, 'plan'))
-    assert set(plan['runtime']) == bundle.NET1_FILES and set(plan['retained']) == data.keys() - {'FORMAT','spec.yaml'}
+    assert set(plan['runtime']) == runtime and set(plan['retained']) == data.keys() - {'FORMAT','spec.yaml'}
     args = ('--package-manifest', root/'package.json', '--out', out, '--expected', plan['expected'])
     run(*pair, 'prepare', '--package', root/'package-offline', *args)
     checked = (*pair, 'activate-checked', *args, '--public-key', root/'public', '--signature', root/'signature')
@@ -295,7 +320,7 @@ rules:
     for name, value in data.items():
         if name != 'FORMAT':
             assert (backup/name).read_bytes() == value
-    for name in bundle.NET1_FILES:
+    for name in runtime:
         assert digest(prefix/after/name) == digest(old/name)
     rollback = (*pair, 'rollback', '--candidate', after, '--candidate-manifest', out/'manifest.json')
     (backup/'awg/wg0.conf').write_bytes(b'changed')
@@ -307,12 +332,87 @@ rules:
     print('PASS YAML, complete net1, retained state, signed block policy, stale inputs, resume, rollback')
 
 
+def retained(root, baseline):
+    release = json.loads((baseline/'baseline.json').read_text())['tag'][1:]
+    with tarfile.open(baseline/'rollback.tar') as tf:
+        engine = tf.extractfile('core/steerd').read()
+    v1 = {'schema':2,'lan_devices':['br-lan'],'outputs':{
+        'direct':{'kind':'direct'},'vpn':{'kind':'interface','device':'wg0','on_fail':'direct'}},
+        'channels':[{'name':'a','match':{'prefixes_file':'lists/custom/private.lst'},'out':'vpn'}]}
+    v2 = {'version':2, 'lan':{'devices':['br-lan']}, 'clients':{'tv':{'addr':['192.168.1.50']}},
+        'lists':{'work':{'domains_file':'lists/custom/private.lst'}},
+        'outputs':{'a':{'kind':'interface','device':'wg0','on_fail':'direct','ipv6':'off'},
+                   'b':{'kind':'interface','device':'wg1'},
+                   'pair':{'kind':'group','members':['b','a'],'pick':'manual','default':'b'},
+                   'hop':{'kind':'warp','over':'a'},'deny':{'kind':'block'}},
+        'dns':{'mode':'fakeip','export_map':False, 'bootstrap':['192.0.2.53'],
+               'upstream':'doh', 'other':'dot',
+               'upstreams':{'doh':{'url':'https://dns.test/dns-query','out':'a'},
+                            'dot':{'url':'tls://192.0.2.54'}}},
+        'rules':[{'name':'first','for':'tv','to':'work','out':'pair','resolve':'realip'},
+                 {'name':'last','to':'all','out':'deny'}]}
+    for syntax, spec in [('v1',v1),('v2',v2)]:
+        work = root/syntax
+        prefix, old, output = work/'prefix', work/'old', work/'stage'
+        prefix.mkdir(parents=True, mode=0o700)
+        state = old/'state'
+        (state/'lists/custom').mkdir(parents=True)
+        (old/'core').write_bytes(engine)
+        (state/'FORMAT').write_text(f'steer-legacy-v{release}\n')
+        (state/'spec.json').write_text(json.dumps(spec))
+        data = b'192.0.2.0/24\n' if syntax=='v1' else b'example.test\n'
+        item = 'lists/custom/private.lst'
+        (state/item).write_bytes(data)
+        for directory in ('rpcd','ui','splify2'):
+            (state/directory).mkdir()
+            (state/directory/'settings.json').write_bytes(b'{"private":"not-for-ui"}')
+        original = work/'old.json'
+        index(old, original)
+        cli = (CLI, '--prefix', prefix)
+        before = run(*cli, 'install', old, '--manifest', original)
+        source = Path(run(*cli,'state-dir'))
+        pair = (PAIR, '--prefix',prefix,'--generation',before,'--manifest',original,'--port',str(free_port()))
+        run(*pair, 'plan', reject=True)
+        pair += ('--retain-policy',)
+        (source/item).unlink()
+        run(*pair,'plan',reject=True)
+        (source/item).write_bytes(data)
+        plan = json.loads(run(*pair,'plan'))
+        assert plan['syntax']==syntax and plan['local_policy']=='block' and plan['dependencies']==[item]
+        assert plan['rules']==len(spec.get('rules',spec.get('channels')))
+        assert all(text not in str(plan) for text in ('example.test','not-for-ui','dns.test','192.0.2.53'))
+        if syntax=='v2':
+            assert plan['upstreams']==2 and plan['clients']==1 and plan['lists']==1
+        params = ('--package-manifest',root/'package.json','--out',output,'--expected',plan['expected'])
+        run(*pair,'prepare','--package',root/'package-offline',*params)
+        checked = (*pair,'activate-checked',*params,'--public-key',root/'public','--signature',root/'signature')
+        (source/item).write_bytes(b'changed')
+        run(*checked,reject=True)
+        assert run(*cli,'status')==before
+        (source/item).write_bytes(data)
+        run(*checked)
+        candidate = run(*cli,'status')
+        assert candidate!=before
+        local = Path(run(*cli,'state-dir'))
+        assert json.loads((local/'local.json').read_bytes())['routing']['default']=='deny'
+        assert (local/'legacy'/item).read_bytes()==data
+        assert run(*pair,'resume-activate',*params)==candidate
+        supervised(root,pair,output,plan,candidate,1)
+        run(*pair,'rollback','--candidate',candidate,'--candidate-manifest',output/'manifest.json')
+        assert run(*cli,'status')==before
+        for path in state.rglob('*'):
+            if path.is_file():
+                assert path.read_bytes()==(source/path.relative_to(state)).read_bytes()
+        print('PASS retained', release, syntax, 'canonical policy, paths, private UI state, signed smoke and rollback')
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as work:
         try:
             exercise(Path(work), *(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))
             extended(Path(work), Path(sys.argv[1]).resolve(strict=True))
+            retained(Path(work), Path(sys.argv[1]).resolve(strict=True))
         finally:
             for base, _, _ in os.walk(work):
                 os.chmod(base, 0o700)

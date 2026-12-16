@@ -1,4 +1,4 @@
-"""Plan a stopped v2.7.0 gateway and an opt-in local v3 management profile.
+"""Plan a stopped v2.7.x gateway and an opt-in local v3 management profile.
 
 Keep the gateway, LAN capture and source document together. Only mirror complete
 direct/block policies to the separate explicit SOCKS entry. Checked activation runs a temporary loopback smoke test.
@@ -15,9 +15,9 @@ import sys
 import tempfile
 
 import bundle
-from lan_profile import decode, encode, require, sha
+from lan_profile import decode, encode, require, sha, engine_env
 
-OLD = b'steer-legacy-v2.7.0\n'
+FORMATS = {('steer-legacy-v' + version + '\n').encode(): version for version in bundle.NET1_BY_RELEASE}
 PAIR = b'steer-linux-paired-v27-v3\n'
 
 
@@ -90,7 +90,7 @@ def parse_spec(raw, name):
 
 def retained(name):
     return name in {'select', 'sub.txt', 'sub.userinfo'} or re.fullmatch(
-        r'(?:subs|lists/custom|awg|xsteer|warp|plugins)(?:/[a-zA-Z0-9_][a-zA-Z0-9._-]{0,95}){1,5}', name)
+        r'(?:subs|lists|awg|xsteer|warp|plugins|rpcd|ui|splify2)(?:/[a-zA-Z0-9_][a-zA-Z0-9._-]{0,95}){1,5}', name)
 
 
 def private_copy(state, name, limit):
@@ -109,19 +109,25 @@ def snapshot(prefix, current, manifest_path):
     state = bundle.state_path(prefix, current)
     generation = prefix / current
     sources = {'spec.json', 'spec.yaml'} & {p.name for p in state.iterdir()}
-    require(len(sources) == 1 and bundle.read_file(state, 'FORMAT') == OLD, 'expected one v2.7 spec')
+    release = FORMATS.get(bundle.read_file(state, 'FORMAT'))
+    require(len(sources) == 1 and release, 'expected one v2.7 spec')
+    runtime_files = bundle.NET1_PATHS.intersection(expected)
+    require(not runtime_files or runtime_files == bundle.NET1_BY_RELEASE[release],
+            'ngtcp2 series does not match the legacy gateway')
     name = sources.pop()
     allowed = {'core', 'state/FORMAT', 'state/' + name}
-    require(allowed <= expected.keys() and all(path in allowed or path in bundle.NET1_FILES or
+    require(allowed <= expected.keys() and all(path in allowed or path in runtime_files or
             (path.startswith('state/') and retained(path[6:])) for path in expected), 'unsupported gateway')
     raw, spec = private_copy(state, name, 65536)
     inventory = {'generation': current, 'gateway': expected['core'], 'spec': sha(raw),
                  'uid': spec.st_uid, 'gid': spec.st_gid, 'mode': stat.S_IMODE(spec.st_mode)}
+    if release != '2.7.0':
+        inventory['release'] = release
     if name != 'spec.json':
         inventory['source'] = name
     files = {'state/legacy/' + name: raw}
     runtime = {}
-    for path in bundle.NET1_FILES & expected.keys():
+    for path in runtime_files:
         data = bundle.read_file(generation, path)
         require(sha(data) == expected[path], 'changed runtime')
         files[path] = data
@@ -136,7 +142,7 @@ def snapshot(prefix, current, manifest_path):
         if path in {'FORMAT', name}:
             continue
         if stat.S_ISDIR(p.lstat().st_mode):
-            require(path in {'lists', 'lists/custom', 'plugins', 'subs', 'awg', 'warp', 'xsteer'}
+            require(path in {'lists', 'plugins', 'subs', 'awg', 'warp', 'xsteer', 'rpcd', 'ui', 'splify2'}
                     or retained(path), 'unexpected state directory')
             bundle.private_dir(p)
             continue
@@ -150,34 +156,95 @@ def snapshot(prefix, current, manifest_path):
     return generation / 'core', raw, inventory, files
 
 
-def plan(prefix, current, manifest_path, port):
+def plan(prefix, current, manifest_path, port, retain=False):
     require(bundle.active(prefix) == current, 'stale gateway generation')
-    return derive(prefix, current, manifest_path, port)
+    return derive(prefix, current, manifest_path, port, retain)
 
 
-def derive(prefix, current, manifest_path, port):
-    gateway, raw, inventory, files = snapshot(prefix, current, manifest_path)
-    source = parse_spec(raw, inventory.get('source', 'spec.json'))
-    project(source, port)  # Reject any external paths or extra policy before invoking the gateway.
+def canonical(gateway, state, name, release):
+    # v1 relative files use cwd. For v2 they are relative to the spec.
+    # Here both are explicitly the root of the stopped private state.
     with tempfile.TemporaryDirectory() as td:
+        env = engine_env(td)
+        env['PATH'] = ''
         def run(*cmd):
-            result = subprocess.run([gateway, *cmd], input=raw, timeout=10,
-                                    cwd=td, env={'PATH': ''}, capture_output=True)
+            result = subprocess.run([gateway, *cmd], timeout=10, cwd=state, env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
             require(result.returncode == 0, 'gateway rejected the document')
             return decode(result.stdout)
-        require(run('version', '--json')['core'] == '2.7.0', 'gateway version mismatch')
-        effective = run('spec', 'convert', '--json', '--spec', '-')
+        version = run('version', '--json')
+        require(version['core'] == release and version['crypto'] == {'2.7.0':'2.2','2.7.1':'3.0'}[release],
+                'gateway version mismatch')
+        effective = run('spec', 'convert', '--json', '--spec', state / name)
+        require(effective.get('version') == 2, 'expected a canonical v2 document')
+        return effective
+
+
+def retained_policy(effective, state, inventory):
+    # Compare resolved paths with the actual retained files. No live external
+    # paths are admitted into the candidate by the private prefix adapter.
+    paths = set()
+    def normalize(value):
+        if isinstance(value, dict):
+            return {k: normalize(v) for k,v in value.items()}
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, str) and value.startswith('/'):
+            path = Path(value)
+            require(path.is_relative_to(state) and '..' not in path.parts,
+                    'absolute dependency outside the private state')
+            name = path.relative_to(state).as_posix()
+            require(name in inventory.get('retained', {}), 'missing retained file')
+            paths.add(name)
+            return {'state_file': name}
+        return value
+    doc = normalize(effective)
+    return {'policy': sha(encode(doc)), 'dependencies': sorted(paths),
+            'outbounds': len(doc.get('outputs', {})), 'rules': len(doc.get('rules', [])),
+            'clients': len(doc.get('clients', {})), 'lists': len(doc.get('lists', {})),
+            'upstreams': len(doc.get('dns', {}).get('upstreams', {}))}
+
+
+def check_retained(code, state, inventory):
+    if inventory.get('profile') != 'retain':
+        return
+    root = state / 'legacy'
+    candidate = canonical(code/'legacy-gateway-v2', root, inventory.get('source','spec.json'),
+                          inventory.get('release','2.7.0'))
+    require(all(inventory.get(k) == v for k,v in retained_policy(candidate, root, inventory).items()),
+            'candidate changed the legacy policy or file bindings')
+
+
+def derive(prefix, current, manifest_path, port, retain=False):
+    gateway, raw, inventory, files = snapshot(prefix, current, manifest_path)
+    name = inventory.get('source', 'spec.json')
+    source = parse_spec(raw, name)
+    if not retain:
+        project(source, port)
+    state = bundle.state_path(prefix, current)
+    effective = canonical(gateway, state, name, inventory.get('release','2.7.0'))
+    require(bundle.read_file(state, name) == raw, 'gateway changed during conversion')
+    if retain:
+        inventory.update(retained_policy(effective, state, inventory))
+        inventory.update(profile='retain', syntax='v2' if 'version' in source else 'v1',
+                         local_policy='block', path_base='state')
+        # LAN is executed by its pinned gateway. Never reinterpret LAN clients,
+        # DNS or groups as a permissive SOCKS policy.
+        policy = dict(version=2, lan={'devices':['br-lan']}, outputs={'deny':{'kind':'block'}},
+                      rules=[dict(name='isolate', to='all', out='deny')])
+    else:
         require(effective == source, 'gateway changed source semantics')
-    local = encode(project(effective, port))
+        policy = effective
+    local = encode(project(policy, port))
     inventory.update({'local': sha(local), 'listen': '127.0.0.1', 'port': port,
-                      'rules': len(effective['rules']), 'capture': 'retain-v2.7'})
+                      'rules': len(effective.get('rules', [])), 'capture': 'retain-v2.7'})
     files.update({'legacy-gateway-v2': gateway.read_bytes(), 'state/FORMAT': PAIR,
                   'state/local.json': local, 'state/inventory.json': encode(inventory)})
     return inventory, files
 
 
-def prepare(prefix, generation, manifest_path, port, package, signed, out, expected):
-    inventory, files = plan(prefix, generation, manifest_path, port)
+def prepare(prefix, generation, manifest_path, port, package, signed, out, expected, retain=False):
+    inventory, files = plan(prefix, generation, manifest_path, port, retain)
     require(sha(encode(inventory)) == expected, 'gateway changed after planning')
     require(all(p in ('core', 'ui') or p.startswith('assets/') for p in signed)
             and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'requires Core and UI only')
@@ -206,7 +273,7 @@ def prepare(prefix, generation, manifest_path, port, package, signed, out, expec
             os.fsync(f.fileno())
         for base, _, _ in os.walk(stage, topdown=False):
             bundle.syncdir(base)
-        require(plan(prefix, generation, manifest_path, port)[0] == inventory, 'gateway changed during conversion')
+        require(plan(prefix, generation, manifest_path, port, retain)[0] == inventory, 'gateway changed during conversion')
         stage.rename(out)
         bundle.syncdir(out.parent)
 
@@ -222,20 +289,22 @@ def candidate_manifest(inventory, files, signed, prepared, expected):
     return manifest
 
 
-def activate(prefix, generation, manifest_path, port, signed, prepared, expected):
-    inventory, files = plan(prefix, generation, manifest_path, port)
+def activate(prefix, generation, manifest_path, port, signed, prepared, expected, retain=False):
+    inventory, files = plan(prefix, generation, manifest_path, port, retain)
     manifest = candidate_manifest(inventory, files, signed, prepared, expected)
-    bundle.install(prefix, prepared / 'files', manifest)
+    bundle.install(prefix, prepared / 'files', manifest,
+                   before_switch=lambda code,state: check_retained(code,state,inventory))
 
 
-def resume_activate(prefix, generation, manifest_path, port, signed, prepared, expected):
+def resume_activate(prefix, generation, manifest_path, port, signed, prepared, expected, retain=False):
     # Explicit retry while stopped. Never treat a changed runtime state as a seed.
     current = bundle.active(prefix)
     require(current is not None, 'no selection to resume')
-    inventory, files = derive(prefix, generation, manifest_path, port)
+    inventory, files = derive(prefix, generation, manifest_path, port, retain)
     manifest = candidate_manifest(inventory, files, signed, prepared, expected)
     if current == generation:
-        bundle.install(prefix, prepared / 'files', manifest)
+        bundle.install(prefix, prepared / 'files', manifest,
+                       before_switch=lambda code,state: check_retained(code,state,inventory))
         current = bundle.active(prefix)
     bundle.verify_offline(prefix, current, manifest)
     require(bundle.read_file(prefix / current, '.previous') == generation.encode(),
@@ -254,6 +323,7 @@ def resume_activate(prefix, generation, manifest_path, port, signed, prepared, e
                 meta.st_uid == os.geteuid() and stat.S_IMODE(meta.st_mode) == mode and
                 bundle.read_file(state, name) == files['state/' + name],
                 'candidate state changed since activation')
+    check_retained(prefix / current, state, inventory)
     bundle.syncdir(prefix)
     return current
 
@@ -284,6 +354,7 @@ def main():
     parser.add_argument('--generation', required=True)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--retain-policy', action='store_true')
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('plan')
     stage = commands.add_parser('prepare')
@@ -306,7 +377,7 @@ def main():
     with bundle.locked(args.prefix):
         common = (args.prefix, args.generation, args.manifest, args.port)
         if args.operation == 'plan':
-            inventory, _ = plan(*common)
+            inventory, _ = plan(*common, retain=args.retain_policy)
             print(json.dumps(dict(inventory, expected=sha(encode(inventory)))))
         elif args.operation == 'activate-checked':
             import pair_checked
@@ -315,11 +386,11 @@ def main():
             rollback(*common[:3], args.candidate, args.candidate_manifest)
         elif args.operation in ('activate', 'resume-activate'):
             operation = activate if args.operation == 'activate' else resume_activate
-            selected = operation(*common, bundle.manifest(args.package_manifest), args.out, args.expected)
+            selected = operation(*common, bundle.manifest(args.package_manifest), args.out, args.expected, args.retain_policy)
             if selected:
                 print(selected)
         else:
-            prepare(*common, args.package, bundle.manifest(args.package_manifest), args.out, args.expected)
+            prepare(*common, args.package, bundle.manifest(args.package_manifest), args.out, args.expected, args.retain_policy)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,8 @@ import sys
 import tarfile
 import tempfile
 
+from baseline_pins import verified_tag
+
 import linux_test_guest
 import pair_guest  # include the Python guest's extension modules in initramfs
 
@@ -47,12 +49,12 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
 /usr/bin/python3 -BSu /pair_guest.py "$phase" || echo GUEST-FAIL
 '''
         archive = baseline/'rollback.tar'
-        meta = json.loads((baseline/'baseline.json').read_bytes())
-        assert meta['commit']=='c635ca338fc07961d298f702c57d61bad4a58e23'
-        assert hashlib.sha256(archive.read_bytes()).hexdigest()==meta['rollback']
+        tag = verified_tag(baseline)
+        (root/'tag').write_text(tag)
+        files['tag'] = root/'tag'
         with tarfile.open(archive) as tf:
             (root/'gateway').write_bytes(tf.extractfile('core/steerd').read())
-        tools = {'usr/bin/'+cmd:shutil.which(cmd) for cmd in ('ip','nft','nsenter')}
+        tools = {'usr/bin/'+cmd:shutil.which(cmd) for cmd in ('ip','nft','nsenter','openssl')}
         tools.update({'gateway':root/'gateway','package/core':binary,'package/ui':host})
         package = {'core':binary,'ui':host}
         for path in assets.rglob('*'):
@@ -63,7 +65,14 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
         (root/'package.json').write_text(json.dumps({n:hashlib.sha256(p.read_bytes()).hexdigest()
                                                     for n,p in package.items()}))
         files['package.json'] = root/'package.json'
-        for name in ('pair_guest','pair_v27','bundle','lan_profile'):
+        # Only the public key and signature enter the guest.
+        for args in (['genpkey','-algorithm','ED25519','-out','key'],
+                     ['pkey','-in','key','-pubout','-outform','DER','-out','public'],
+                     ['pkeyutl','-sign','-rawin','-inkey','key','-in','package.json','-out','signature']):
+            subprocess.run(['openssl',*args],cwd=root,check=True)
+        for name in ('public','signature'):
+            files[name] = root/name
+        for name in ('pair_guest','pair_v27','bundle','lan_profile','pair_gateway','pair_checked','pair_service'):
             files[name+'.py'] = HERE/(name+'.py')
         initrd = linux_test_guest.initramfs(root,init,('prototype_test','vless_loopback_test',
             'socks_loopback_test'),tools,files)

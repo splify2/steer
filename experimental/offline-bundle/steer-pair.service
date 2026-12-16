@@ -1,0 +1,24 @@
+[Unit]
+Description=Steer Core and UI with a dedicated 2.7 LAN gateway
+RequiresMountsFor=/var/lib/steer-pair
+ConditionPathExists=/run/netns/steer-pair
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/etc/steer-pair/generation
+NetworkNamespacePath=/run/netns/steer-pair
+TemporaryFileSystem=/etc/iproute2
+PrivateTmp=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -Bs /usr/lib/steer-pair/pair_service.py --gateway \
+    --prefix /var/lib/steer-pair/prefix --manifest /var/lib/steer-pair/original.json \
+    --package-manifest /var/lib/steer-pair/package.json --prepared /var/lib/steer-pair/staged \
+    --signature /var/lib/steer-pair/signature --public-key /etc/steer-pair/release.der \
+    --admin-file /etc/steer-pair/admin --generation ${PREVIOUS} --candidate ${CANDIDATE} \
+    --expected ${RECEIPT} --port ${SOCKS_PORT} --http-port ${HTTP_PORT}
+KillMode=mixed
+TimeoutStartSec=90
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5

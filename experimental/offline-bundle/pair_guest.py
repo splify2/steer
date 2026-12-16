@@ -8,6 +8,10 @@ import time
 
 import bundle
 import pair_v27
+import pair_service
+import ctypes
+import select
+import socket
 from lan_profile import engine_env, encode, sha
 from prototype_test import core
 from socks_loopback_test import connect, greeting, request, response
@@ -38,7 +42,7 @@ def setup():
     PREFIX.mkdir(mode=0o700)
     FIRST.mkdir()
     (FIRST/'state').mkdir()
-    files = {'core': Path('/gateway').read_bytes(), 'state/FORMAT': pair_v27.OLD,
+    files = {'core': Path('/gateway').read_bytes(), 'state/FORMAT': ('steer-legacy-'+Path('/tag').read_text()+'\n').encode(),
              'state/spec.json': encode(SPEC)}
     for name, data in files.items():
         put(FIRST/name, data)
@@ -59,6 +63,13 @@ def run(*args):
 
 def lan(binary, spec):
     # All interfaces and processes belong to the throw-away guest.
+    if binary.name == 'legacy-gateway-v2':
+        assert Path('/.pair-vm').exists() and ROOT.is_mount()
+        # Model NetworkNamespacePath and the private iproute2 mount in the unit.
+        assert ctypes.CDLL(None).unshare(0x40000000 | 0x00020000) == 0
+        run('mount', '-t', 'sysfs', 'sys', '/sys')
+        run('mount', '-t', 'tmpfs', 'tmpfs', '/etc/iproute2')
+        run('ip', 'link', 'set', 'lo', 'up')
     for name, device, segment in [('client','br-lan','192.0.2'), ('sink','wan0','198.51.100')]:
         run('ip','netns','add',name)
         run('ip','link','add',device,'type','veth','peer','name','eth0','netns',name)
@@ -93,6 +104,43 @@ except OSError:
         try:
             assert sink.stdout.readline() == b'ready\n'
             exchange(True)
+            if binary.name == 'legacy-gateway-v2':
+                auth = Path('/run/admin')
+                auth.write_text(os.urandom(32).hex())
+                command = [sys.executable, '-BS', '/pair_service.py', '--gateway',
+                           '--prefix', PREFIX, '--manifest', ORIGINAL, '--package-manifest', RELEASE,
+                           '--generation', (ROOT/'before').read_text(), '--candidate', bundle.active(PREFIX),
+                           '--expected', (ROOT/'receipt').read_text(), '--port', str(PORT),
+                           '--prepared', READY, '--admin-file', auth, '--public-key', '/public',
+                           '--signature', '/signature']
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifications:
+                    address = '/run/notify'
+                    notifications.bind(address)
+                    notifications.settimeout(4)
+                    with subprocess.Popen(command, stdout=subprocess.PIPE,
+                                          env=dict(os.environ, NOTIFY_SOCKET=address)) as proc:
+                        try:
+                            assert select.select([proc.stdout], [], [], 25)[0]
+                            info = json.loads(proc.stdout.readline())
+                            assert notifications.recv(64) == b'READY=1'
+                            assert info['revision'] == 1 and info['generation'] == bundle.active(PREFIX)
+                            assert len({info[name] for name in ('core','ui','gateway')}) == 3
+                            exchange(False)
+                            with connect(PORT) as sock:
+                                greeting(sock)
+                                sock.sendall(request(17888))
+                                assert response(sock) == 2
+                        finally:
+                            proc.terminate()
+                            try:
+                                rc = proc.wait(timeout=25)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                raise
+                        assert rc == 0 and notifications.recv(64) == b'STOPPING=1'
+                exchange(True)
+                print('PASS signed service, joint gateway, Core, UI and shutdown')
+                return
             state = Path('/run/engine')
             state.mkdir()
             env = engine_env('/tmp')
@@ -148,7 +196,7 @@ def interrupt(phase, before):
 
 
 def check_pair(target, first, manifest):
-    # No writers have been started on this state. Every byte must still match.
+    # The service journal is separate. Every seed byte must still match.
     bundle.verify_offline(PREFIX,target,manifest)
     assert bundle.read_file(PREFIX/target,'.previous') == first.encode()
     state = bundle.state_path(PREFIX,target)
@@ -169,6 +217,9 @@ def transition(phase):
         verify(False)
         return
     action, _, window = phase.partition('-')
+    if phase in ('remove-link', 'rollback-link'):
+        # The real service takes the generation lock itself.
+        verify(True)
     if window:
         interrupt(phase,current)
     else:
@@ -187,7 +238,6 @@ def transition(phase):
             check_pair(bundle.active(PREFIX),first,manifest)
         else:
             if phase == 'remove-link':
-                verify(True)
                 put(ROOT/'after',current.encode())
             after = (ROOT/'after').read_text()
             check_pair(after,first,manifest)
@@ -203,8 +253,6 @@ def transition(phase):
                 assert bundle.active(PREFIX) == after
             elif action == 'rollback':
                 assert current in (after,first)
-                if window:
-                    verify(True)
                 if current == after:
                     pair_v27.rollback(PREFIX,first,ORIGINAL,after,manifest)
                 assert bundle.active(PREFIX) == first

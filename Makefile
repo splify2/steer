@@ -1681,7 +1681,7 @@ net1-coexistence-test:
 	(cd "$(PROVIDER_SDK)" && go build -o "$$tmp/s2p" ./cmd/s2p); \
 	python3 -B tests/net1-coexistence.py "$(BASELINE)" "$(BUILD)/libs-host" "$(BUILD)/nano/steer-nano" "$$tmp/s2p"
 
-# §9 C2. Чистый экспорт ядра 2.7.0 с семействами из отдельного клона Protocols.
+# §9 C2. Чистый экспорт ядра 2.7.1 с семействами из отдельного клона Protocols.
 LEGACY_PROTOCOLS ?= $(abspath ../protocols-integration)
 LEGACY_WOLFSSL ?= $(abspath $(BUILD)/wolfssl-host/libwolfssl-cc.a)
 .PHONY: protocols-legacy-test
@@ -1754,7 +1754,7 @@ managed-recovery-test: managed-jobs-test
 	    src/lib/jsonw.c -o "$(BUILD)/steer-management-network-test"
 	"$(BUILD)/steer-management-network-test"
 	$(MAKE) -C "$(MANAGED_UI)" recovery-test CORE="$(CURDIR)"
-	$(MAKE) -C "$(MANAGED_UI)" observe-test lists-test CORE="$(CURDIR)"
+	$(MAKE) -C "$(MANAGED_UI)" observe-test lists-test splify2-test CORE="$(CURDIR)"
 
 .PHONY: linux-pair-test
 linux-pair-test:
@@ -1770,7 +1770,7 @@ linux-pair-test:
 .PHONY: linux-pair-power-test
 POWER_TEST_KERNEL ?= /boot/vmlinuz
 linux-pair-power-test: linux-pair-test
-	PYTHONPATH="$(CURDIR)/experimental/provider" python3 -B experimental/offline-bundle/pair_power_test.py \
+	PYTHONPATH="$(CURDIR)/experimental/provider:$(CURDIR)/tests" python3 -B experimental/offline-bundle/pair_power_test.py \
 	    "$(POWER_TEST_KERNEL)" "$(BASELINE)" experimental/provider/build/steer-prototype-managed \
 	    "$(MANAGED_UI)/build/steer-ui-managed" "$(MANAGED_UI)/assets"
 
