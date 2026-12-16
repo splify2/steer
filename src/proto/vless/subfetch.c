@@ -708,11 +708,15 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * причиной. */
     if (!usable && !st.foreign) {
         unlink(tmp); free(hdrs); free(jurl);
-        char why[192];
-        if (st.skipped)
-            snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — прежняя подписка оставлена",
-                     st.skipped);
-        else
+        char why[512];
+        if (st.skipped) {
+            /* Файл не попадёт в vless-nodes. Приведём один пример прямо в ответе,
+             * кроме оборванных ссылок, где пример может содержать часть ключа. */
+            const struct vless_skip *s = &st.reasons[0];
+            const char *name = strstr(s->example, "://") ? "" : s->example;
+            snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — "
+                     "прежняя подписка оставлена. %s%s%s", st.skipped, name, *name ? " — " : "", s->reason);
+        } else
             snprintf(why, sizeof why, "в ответе панели нет ни одного узла — прежняя подписка оставлена");
         printf("{\"ok\":false,\"error\":");
         jsonw_str(stdout, why);

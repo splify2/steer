@@ -650,6 +650,10 @@ static void t_empty(void) {
     out = cap(call_fetch);
     ck_true("только непригодные узлы — отказ с их числом", has(out, "\"ok\":false") && has(out, "непригодных: 1"));
     ck_true("  прежняя подписка не тронута", strstr(rd(g_out), "прежнее") != NULL);
+    fixture("main", "body", "vless://u@h:443?flow=old-flow#узел\n");
+    out = cap(call_fetch);
+    ck_true("при отказе всей подписке видны имя и flow, сохранён прежний файл",
+            g_rc == 1 && has(out, "узел") && has(out, "flow=old-flow") && has(rd(g_out), "прежнее"));
     fixture("main", "body", NULL);
     fixture("json", "body", NULL);
 }

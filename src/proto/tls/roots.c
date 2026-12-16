@@ -12,6 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 
 #include "platform.h"
@@ -56,7 +59,8 @@ static int android_roots_glue(const char *dir, const char *final) {
     DIR *d = opendir(dir);
     if (!d) return -1;
     char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.XXXXXX", final);
+    int len = snprintf(tmp, sizeof tmp, "%s.XXXXXX", final);
+    if (len < 0 || (size_t)len >= sizeof tmp) { closedir(d); return -1; }
     int fd = mkstemp(tmp);
     FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!out) {
@@ -64,26 +68,34 @@ static int android_roots_glue(const char *dir, const char *final) {
         closedir(d);
         return -1;
     }
-    int n = 0, bad = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
+    int have_data = 0, bad = 0;
+    while (!bad) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { bad = errno != 0; break; }
         if (e->d_name[0] == '.') continue;
-        char p[512];
-        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        FILE *in = fopen(p, "rb");
-        if (!in) continue;
+        int in = openat(dirfd(d), e->d_name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (in < 0) continue;
+        struct stat st;
+        if (fstat(in, &st) || !S_ISREG(st.st_mode)) { close(in); continue; }
+        /* Подкаталог и файл без данных не должны заслонить запасной
+         * каталог. При обрыве чтения не публикуем неполную склейку. */
         char buf[4096];
-        size_t got;
-        while ((got = fread(buf, 1, sizeof buf, in)) > 0)
-            if (fwrite(buf, 1, got, out) != got) bad = 1;
-        fputc('\n', out);
-        fclose(in);
-        n++;
+        int nonempty = 0;
+        for (;;) {
+            ssize_t got = read(in, buf, sizeof buf);
+            if (got < 0 && errno == EINTR) continue;
+            if (!got) break;
+            if (got < 0 || fwrite(buf, 1, (size_t)got, out) != (size_t)got) { bad = 1; break; }
+            nonempty = 1;
+        }
+        close(in);
+        if (nonempty) { have_data = 1; fputc('\n', out); }
     }
     closedir(d);
     if (ferror(out)) bad = 1;
     if (fclose(out) != 0) bad = 1;
-    if (bad || n == 0 || rename(tmp, final) != 0) { unlink(tmp); return -1; }
+    if (bad || !have_data || rename(tmp, final) != 0) { unlink(tmp); return -1; }
     return 0;
 }
 
@@ -97,7 +109,8 @@ static void android_roots_build(void) {
     const char *places[] = { steer_state_dir(), plat()->tmp_dir };
     for (size_t w = 0; w < sizeof places / sizeof places[0]; w++) {
         char final[512];
-        snprintf(final, sizeof final, "%s/ca-roots.pem", places[w]);
+        int len = snprintf(final, sizeof final, "%s/ca-roots.pem", places[w]);
+        if (len < 0 || (size_t)len >= sizeof final) continue;
         for (size_t k = 0; dirs[k]; k++)
             if (android_roots_glue(dirs[k], final) == 0) {
                 snprintf(g_android_roots, sizeof g_android_roots, "%s", final);

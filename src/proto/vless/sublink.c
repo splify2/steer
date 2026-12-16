@@ -1193,6 +1193,7 @@ void sl_skip_note(struct vless_sub_stats *st, const struct vless_node *n, const 
     if (n && n->name[0]) snprintf(s->example, sizeof(s->example), "%s", n->name);
     else if (n && n->host[0]) snprintf(s->example, sizeof(s->example), "%s:%u",
                                       vless_host_fmt(n->host).s, n->port);
+    sl_one_line(s->example);
     s->count = 1;
 }
 

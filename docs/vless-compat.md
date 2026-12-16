@@ -36,14 +36,23 @@
 |---|---|---|---|
 | `address`, `port`, `id` | `vless://id@host:port`, IPv6 в скобках. UUID или 1–30 байт для вывода UUID | Да, id без раскрытия | Да, включая `%40` в id |
 | `settings`, старое `vnext[].users[]` | Xray требует плоские настройки, `vnext` удалён | Обе формы | Обе формы для совместимости со старыми подписками |
-| `flow` | Пусто, `xtls-rprx-vision` или `xtls-rprx-vision-udp443` | Оба варианта Vision на TCP | Сохранены, суффикс снимается в запросе, работает процентная запись. Другой непустой `flow` на TCP тоже включает обработку Vision в Steer, Xray отвергает неизвестное имя |
-| UDP/443 | Клиент Xray отклоняет обычный Vision на UDP/443, суффикс разрешает | Решение у маршрутизатора | Без изменения. У обеих форм UDP через XUDP |
+| `flow` | Пусто, `xtls-rprx-vision` или `xtls-rprx-vision-udp443` | Любой непустой `flow` включал Vision на TCP | Только три перечисленные формы с учётом регистра. В ссылке раскрывается `%XX`, суффикс снимается в запросе. Неизвестное значение и имя узла видны в `skipped_reasons` |
+| UDP/443 | Клиент Xray отклоняет обычный Vision на UDP/443, суффикс разрешает | Решение у маршрутизатора | Без изменения. У обеих форм по умолчанию XUDP |
 | `encryption` | В актуальном JSON обязательно, `none` отключает. В ссылке часто опущено | Да | Да, опущенное и пустое по-прежнему означают `none` |
 | `mlkem768x25519plus` | `native`, `xorpub`, `random`, затем `1rtt`/`0rtt`, параметры набивки, ключи X25519 и ML-KEM-768 | Да | Да, в том числе цепочка реле и замена просроченного билета |
-| `packetEncoding` | В этом Xray такого ключа нет. Автовыбор XUDP при Vision или вне портов 53 и 443. В sing-box `packet_encoding` по умолчанию `xudp`, пустая строка отключает | Только с Vision | Явное `xudp` в ссылке и JSON, `packet_encoding` в sing-box и `packet-encoding` в YAML. Без указания и без Vision остаётся команда 2. `packetaddr` отсутствует, неизвестная кодировка не включает XUDP |
+| `packetEncoding` | В этом Xray такого ключа нет. Автовыбор XUDP при Vision или вне портов 53 и 443. В sing-box `packet_encoding` по умолчанию `xudp`, пустая строка отключает | Только с Vision | Правило Xray `singleXUDP` по порту назначения. Явное поле в ссылке и JSON, `packet_encoding` в sing-box и `packet-encoding` в YAML имеют приоритет. `xudp` всегда выбирает Mux, прочие строки (включая пустую) — команду 2 без `flow`. JSON `null` оставляет автовыбор. `packetaddr` не реализован |
 | `multiplex.maxInnerConns`, `xudpMaxInnerConns` | Нули отключают пулы. Старый `outbounds[].mux` с `enabled` и `concurrency` больше не управляет этим в Xray | Нет | Один поток на цель, запасные соединения Steer |
 | `multiplex.maxReuseTimes`, `xudpMaxReuseTimes`, `xudpProxyUDP443` | У включённого пула 1024, 1024, `reject`. Также `allow` и `skip` | Нет | Политика маршрутизации Steer, нет общей сессии Mux для разных целей |
 | `level`, `email`, `seed`, `reverse` (`tag`, `sniffing`), `testpre`, `testseed` | Метаданные и возможности процесса Xray. `seed` в этой ревизии в аккаунт не копируется | Нет | Не импортируются. Для предварительных соединений у Steer свой пул |
+
+Индексы в `nodes` и `vless-nodes` по-прежнему идут с нуля среди пригодных узлов.
+После отказа ранее принятому узлу последующие индексы сдвинутся. При выборе
+по номеру сверьте список после обновления. Имена из ссылок, YAML и `tag`
+сохраняются. Суффикс `remarks` считается по всем исходящим VLESS до отсева,
+поэтому после пропуска второго узла третий остаётся «Группа (3)».
+В `skipped_reasons` одинаковые причины сгруппированы, у каждой приведён первый
+пример. Если пригодных узлов нет и подписка отклонена, ответ об ошибке
+включает первую причину. Прежний файл сохраняется.
 
 ## Транспорты
 
@@ -127,7 +136,7 @@
 | Другие uTLS-профили | `ios`, `android`, `edge`, `360`, `qq`, `randomized`, `randomizednoalpn`, `hellogolang`, исторические версии и `unsafe` зависят от реализации Xray и типа защиты | Нет | Имена без отдельного профиля дают Chrome. Нет побайтовой эквивалентности всем версиям uTLS |
 | `pinnedPeerCertSha256` | `pcs`, SHA-256 DER в hex, через запятую. В YAML это `fingerprint` | Да | Да. Лист и удостоверяющий центр проверяются по-разному, см. [проверку сертификата](vless.md#проверка-сертификата-узла) |
 | `verifyPeerCertByName` | `vcn`, имена через запятую | Да | Да |
-| `pinnedPeerCertificateChainSha256` | Старое закрепление цепочки, отсутствует в текущем `TLSConfig` | Нет | Нет. Обычная проверка сертификата не обеспечивает такое закрепление. Не использовать это поле как гарантию проверки цепочки в Steer |
+| `pinnedPeerCertificateChainSha256` | Старое закрепление цепочки, отсутствует в текущем `TLSConfig` | Игнорировалось | Узел отклоняется с пояснением даже при наличии `pcs` или разрешённом `insecure`. Хеш цепочки не равен хешу сертификата или SPKI. У Xray проверяется только выбранная секция защиты |
 | `certificate_public_key_sha256` | sing-box, SHA-256 SPKI | Да | Да, отдельно от `pcs` |
 | `allowInsecure` | `allowInsecure`/`insecure`, `skip-cert-verify` в YAML. Xray удалил `allowInsecure: true` | Требует разрешения в спеке | Как прежде, подписка сама не отключает проверку |
 | `echConfigList` | `ech`, `ech-opts.config`, `tls.ech.config` | Готовый список base64 | Да, X25519, HKDF-SHA256 и AES-128-GCM либо ChaCha20-Poly1305. Нет DNS-загрузки, `echSockopt`, HRR с ECH и повтора с открытым именем |
@@ -138,7 +147,7 @@
 | `shortId` | `sid`, `short_id`, `short-id`. От 0 до 16 hex-цифр, чётная длина | Да | Также процентная запись. Формат проверяется при сборке ClientHello |
 | `mldsa65Verify` | `pqv`, в YAML `reality-opts.mldsa65-verify` или `pqv` | Да | Да. При наличии ключа обязательна корректная подпись ML-DSA-65 |
 | `spiderX` | `spx`, по умолчанию `/`. Относится к запасному посещению сайта при неудаче REALITY | Нет | Дополнительные HTTP-запросы к сайту не выполняются |
-| Сервер REALITY | `show`, `target`/`dest`, `type`, `xver`, `serverNames`, `privateKey`, `minClientVer`, `maxClientVer`, `maxTimeDiff`, `shortIds`, `mldsa65Seed`, `limitFallbackUpload`, `limitFallbackDownload` | — | Не импортируются. В версии клиента внутри рукопожатия сохранено 26.9.8. Сервер с более высоким `minClientVer` может отказать |
+| Сервер REALITY | `show`, `target`/`dest`, `type`, `xver`, `serverNames`, `privateKey`, `minClientVer`, `maxClientVer`, `maxTimeDiff`, `shortIds`, `mldsa65Seed`, `limitFallbackUpload`, `limitFallbackDownload` | — | Не импортируются. Версия клиента в `session_id` — 26.11.9. Проверено на локальном Xray с `minClientVer` и `maxClientVer`, равными 26.11.9 |
 
 ## Проверки на локальных серверах
 
@@ -165,3 +174,10 @@ python3 -B tests/transport_interop.py --probe build/transportprobe --sing-box "$
 проверяют отдельно по HPACK, проверку сертификатов и ECH — отдельные стенды.
 У `--padding-place` есть четыре значения из таблицы XHTTP. Параметр `--reality-mask`
 при `--network tcp --reality` принимает путь к серверу из `tests/transport_oracle.go`.
+В этом режиме Xray принимает только версию клиента 26.11.9. Обычный и
+гибридный ClientHello сверяются с образцами в `tests/hellofreeze.c`.
+
+Для UDP стенд `tests/xudp.sh` использует `xudpprobe` из `tests/ext-test.sh`.
+Порты назначения 53 и 443 Xray перенаправляет на местное эхо. Стенд сверяет
+команду по журналу Xray, поскольку при неверном выборе формата эхо тоже
+может вернуться. Для sing-box с Vision оставьте XUDP включённым.

@@ -279,9 +279,9 @@ int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_stat
          * стало бы отпечатком не хуже любого другого. */
         if (fill_random(sess, sizeof(sess)) != 0) return REALITY_ECRYPTO;
     } else {
-        /* Версия клиента Reality — из core.Version_{x,y,z} Xray. Сервер её не проверяет
-         * строго, но она входит в подписываемые 16 байт, так что должна быть осмысленной. */
-        sess[0] = 26; sess[1] = 9; sess[2] = 8; sess[3] = 0;
+        /* Версия клиента Xray входит в session_id. Сервер может ограничить
+         * её через minClientVer и maxClientVer (tests/transport_interop.py). */
+        sess[0] = 26; sess[1] = 11; sess[2] = 9; sess[3] = 0;
         uint32_t now = (uint32_t)time(NULL);
         sess[4] = (unsigned char)(now >> 24);
         sess[5] = (unsigned char)(now >> 16);

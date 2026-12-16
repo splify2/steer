@@ -115,7 +115,8 @@ inS python3 tests/fake-vless.py --port $PORT --uuid $UUID --mb $MB --bind $NODE 
     > "$WORK/srv.log" 2>&1 &
 sleep 1
 
-printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp#local" > "$WORK/sub.txt"
+# Эхо fake-vless.py разбирает только команду 2.
+printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp&packetEncoding=none#local" > "$WORK/sub.txt"
 spec() {   # $1 — строка via у выхода vl (пустая — без via)
     cat > "$WORK/spec.json" <<SPEC
 {"schema":2,"lan_devices":["$LAN_DEV"],

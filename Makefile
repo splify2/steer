@@ -645,7 +645,8 @@ $(BUILD)/h2match: tests/h2match.c src/proto/tls/h2.c src/proto/tls/h2.h src/prot
 XHUPMATCH_SRC = src/proto/tls/h2.c src/proto/transport/transport.c src/proto/transport/trsec.c \
                 src/proto/transport/trdial.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
                 src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c
-$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): src/proto/vless/subjson.h
+$(addprefix $(BUILD)/,submatch subpq subfetchmatch pxsubmatch xhupmatch): \
+    src/proto/vless/subjson.h src/proto/vless/sublink.h src/lib/utf8text.h
 XH_SUB_SRC = src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/vless_proto.c
 $(BUILD)/xhupmatch: tests/xhupmatch.c src/proto/transport/trxhttp.c src/proto/transport/transport.h \
                     src/proto/tls/h2.h src/proto/vless/sublink.h $(XH_SUB_SRC) $(XHUPMATCH_SRC)
@@ -1005,7 +1006,7 @@ vless-probe-stream-test: $(BUILD)/vlessprobematch
 	@$(BUILD)/vlessprobematch
 $(BUILD)/vlessprobematch: tests/vlessprobematch.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c $(wildcard src/proto/vless/*.h src/proto/transport/*.h)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=clock_gettime,--wrap=poll,--wrap=__poll_chk,--wrap=vless_uuid_parse -o $@ $(filter %.c,$^)
 
 .PHONY: dns-cache-generation-test
 dns-cache-generation-test: all

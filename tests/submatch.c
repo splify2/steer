@@ -1691,8 +1691,25 @@ int main(void) {
         };
         for (size_t i = 0; i < sizeof xudp / sizeof *xudp; i++) {
             n = vless_parse_sub(xudp[i], nodes, 4, &st);
-            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp && !nodes[0].flow[0]);
+            check_n("явный XUDP без Vision", 1, n == 1 && nodes[0].xudp == 1 && !nodes[0].flow[0]);
         }
+        const char *plain_udp[] = {
+            "vless://u@h:443?packetEncoding=",
+            "vless://u@h:443?packetEncoding=none",
+            "vless://u@h:443?packetEncoding=xudp2",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"h\",\"id\":\"u\",\"port\":443,\"packetEncoding\":\"none\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"packetEncoding\":\"\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,\"packet_encoding\":\"\"}]}",
+            "proxies:\n  - {server: h, port: 443, uuid: u, type: vless, packet-encoding: packetaddr}\n"
+        };
+        for (size_t i = 0; i < sizeof plain_udp / sizeof *plain_udp; i++) {
+            n = vless_parse_sub(plain_udp[i], nodes, 4, &st);
+            check_n("явное отключение XUDP отличается от автовыбора", 2, n ? nodes[0].xudp : -1);
+        }
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"uuid\":\"u\",\"server_port\":443,"
+                            "\"packet_encoding\":null}]}", nodes, 4, &st);
+        check_n("null оставляет автовыбор XUDP", 0, n ? nodes[0].xudp : -1);
         n = vless_parse_sub("vless://a%40b%2Bc@h:443?security=tls&sni=front%2Eexample", nodes, 4, &st);
         check("ссылка: короткий id в процентной форме", "a@b+c", n ? nodes[0].uuid : "");
         check("ссылка: SNI в процентной форме", "front.example", n ? nodes[0].sni : "");
@@ -1767,6 +1784,36 @@ int main(void) {
         const char bom[] = "\xef\xbb\xbf[]";
         check("UTF-8 BOM", "[]", vless_sub_text(bom, sizeof(bom)-1, dec, sizeof dec));
         check("base64 UTF-8 BOM", "[]", vless_sub_text("77u/W10=", 8, dec, sizeof dec));
+        /* Старое поле задавало отпечаток цепочки. Рабочий pcs и явное
+         * разрешение insecure не могут заменить эту проверку. */
+#define PIN64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        const char *chain[] = {
+            XO("{\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]},\"security\":\"tls\"}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":\"old\","
+               "\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+            XO("{\"security\":\"tls\",\"tlsSettings\":{\"pcs\":\"" PIN64 "\",\"PinnedPeerCertificateChainSha256\":[]}}"),
+            "vless://u@h:443?pinnedPeerCertificateChainSha256=old&security=tls&pcs=" PIN64,
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+            "\"tls\":{\"enabled\":true,\"pinnedPeerCertificateChainSha256\":[\"old\"]}}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: [old]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u, tls: true, pinnedPeerCertificateChainSha256: []}",
+        };
+        for (size_t i = 0; i < sizeof chain / sizeof *chain; i++) {
+            vless_set_insecure(i & 1);
+            n = vless_parse_sub(chain[i], nodes, 4, &st);
+            check_n("закрепление цепочки: явный отказ даже с pcs", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 &&
+                    strstr(st.reasons[0].reason, "pinnedPeerCertificateChainSha256") &&
+                    strstr(st.reasons[0].reason, "цепочк") && !strcmp(st.reasons[0].example, "h:443"));
+        }
+        vless_set_insecure(0);
+        n = vless_parse_sub(XO("{\"security\":\"tls\",\"tlsSettings\":{\"pinnedPeerCertSha256\":\"" PIN64 "\"}}"),
+                            nodes, 4, &st);
+        check("закрепление сертификата по-прежнему работает", PIN64, n && nodes[0].pcs ? nodes[0].pcs : "");
+        n = vless_parse_sub(XO("{\"security\":\"reality\",\"realitySettings\":{\"password\":\"k\"},"
+                               "\"tlsSettings\":{\"pinnedPeerCertificateChainSha256\":[\"old\"]}}"), nodes, 4, &st);
+        check_n("невыбранная секция TLS не влияет на REALITY", 1, n);
+#undef PIN64
 #undef XO
     }
     /* ---- ссылка: порт и границы имени --------------------------------------- */
@@ -1905,6 +1952,95 @@ int main(void) {
         check_n(fmt ? "sing-box JSON, 5 узлов: взяты все" : "Clash YAML, 5 узлов: взяты все", 5, (long)n);
         check_n("  пропущенных нет", 0, (long)st.skipped);
         free(nodes);
+    }
+
+    /* В массиве одно место. После первого узла идут только непригодные:
+     * расширение массива не должно понадобиться даже при чтении из файла. */
+    {
+        const char *subs[] = {
+            "{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\"},"
+            "{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old\"}]}",
+            "proxies:\n - {type: vless, server: h, port: 443, uuid: u}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: old}\n"
+        };
+        for (size_t i = 0; i < sizeof subs / sizeof *subs; i++) {
+            struct vless_node node;
+            struct vless_sub_stats st;
+            size_t n = vless_parse_sub(subs[i], &node, 1, &st);
+            check_n("полный массив не подменяет причину отказа", 1, n == 1 && st.skipped == 1 &&
+                    !st.overflow && strstr(st.reasons[0].reason, "flow=old"));
+            char path[] = "/tmp/submatch-cap-XXXXXX";
+            int fd = mkstemp(path);
+            if (fd < 0 || write(fd, subs[i], strlen(subs[i])) != (ssize_t)strlen(subs[i])) exit(2);
+            close(fd);
+            max_array = sizeof node;
+            struct vless_node *nodes = vless_load_sub(path, &n, &st);
+            max_array = 0;
+            unlink(path);
+            check_n("отказы не требуют памяти под дополнительные узлы", 1, nodes && n == 1 && st.skipped == 1);
+            free(nodes);
+        }
+    }
+
+    /* Xray сравнивает flow целиком и с учётом регистра, в том числе у старого vnext. */
+    {
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        const char *bad[] = {
+            "vless://u@h:443?flow=old%2Dflow#узел",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"address\":\"h\",\"port\":443,\"id\":\"u\",\"flow\":\"old-flow\"}}]}",
+            "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"узел\",\"settings\":{\"vnext\":[{\"address\":\"h\",\"port\":443,"
+            "\"users\":[{\"id\":\"u\",\"flow\":\"old-flow\"}]}]}}]}",
+            "{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"узел\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\",\"flow\":\"old-flow\"}]}",
+            "proxies:\n - {name: узел, type: vless, server: h, port: 443, uuid: u, flow: old-flow}"
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            size_t n = vless_parse_sub(bad[i], nodes, 4, &st);
+            check_n("неизвестный flow: узел пропущен один раз", 1,
+                    !n && st.skipped == 1 && st.reasons_n == 1 && st.reasons[0].count == 1);
+            check("неизвестный flow: причина со значением", "flow=old-flow не поддержан", st.reasons[0].reason);
+            check("неизвестный flow: имя узла", "узел", st.reasons[0].example);
+        }
+        const char *mixed = "{\"remarks\":\"Группа\",\"outbounds\":["
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"a\",\"port\":443,\"id\":\"u\",\"flow\":\"\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"b\",\"port\":443,\"id\":\"u\",\"flow\":\"XTLS-RPRX-VISION\"}},"
+            "{\"protocol\":\"vless\",\"settings\":{\"address\":\"c\",\"port\":443,\"id\":\"u\",\"flow\":\"xtls-rprx-vision-udp443\"}}]}";
+        size_t n = vless_parse_sub(mixed, nodes, 4, &st);
+        check_n("у пригодных плотные индексы, суффикс имени до отсева", 1,
+                n == 2 && !strcmp(nodes[0].name, "Группа") && !strcmp(nodes[1].name, "Группа (3)") &&
+                !strcmp(nodes[1].host, "c") && !strcmp(nodes[1].flow, "xtls-rprx-vision"));
+        check("имя отклонённого исходящего сохраняет номер", "Группа (2)", st.reasons[0].example);
+        check("регистр flow значим", "flow=XTLS-RPRX-VISION не поддержан", st.reasons[0].reason);
+        n = vless_parse_sub("vless://u@h:443?flow=bad%0Aflow#первый\nvless://u@h:443?flow=bad%0Aflow#второй", nodes, 4, &st);
+        check_n("отказы с одинаковым flow сгруппированы, причина в одну строку", 1,
+                !n && st.reasons_n == 1 && st.reasons[0].count == 2 && !strchr(st.reasons[0].reason, '\n'));
+        n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"server\":\"h\",\"server_port\":443,\"uuid\":\"u\","
+                            "\"flow\":false,\"tag\":\"после\"}]}", nodes, 4, &st);
+        check_n("flow не строка: отказ с именем, даже когда tag стоит после flow", 1,
+                !n && strstr(st.reasons[0].reason, "flow") && !strcmp(st.reasons[0].example, "после"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: \"xtls-rprx-vision\\u0000old\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: \"u\\x00v\"}\n"
+            " - {type: vless, server: h, port: 443, uuid: u, x-extra: \"a\\x00b\"}", nodes, 4, &st);
+        check_n("Clash: нулевой байт в поле узла не оставляет рабочий префикс", 1,
+                n == 1 && st.skipped == 2 && strstr(st.reasons[0].reason, "нулевой байт"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: '*old'}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow: \"*old\"\n", nodes, 4, &st);
+        check_n("Clash: звёздочка в кавычках — часть flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow=*old"));
+        n = vless_parse_sub("proxies:\n"
+            " - {type: vless, server: h, port: 443, uuid: u, flow: [old]}\n"
+            " - type: vless\n   server: h\n   port: 443\n   uuid: u\n   flow:\n    - old\n", nodes, 4, &st);
+        check_n("Clash: список вместо строки flow", 1,
+                !n && st.skipped == 2 && strstr(st.reasons[0].reason, "flow"));
+        n = vless_parse_sub("vless://u@h:443?flow=old#имя%0Aузла", nodes, 4, &st);
+        check("пример для журнала занимает одну строку", "имя?узла", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=%FFabc#Узел%80А", nodes, 4, &st);
+        check("значение flow в статусе остаётся UTF-8", "flow=?abc не поддержан", st.reasons[0].reason);
+        check("пример отказа в статусе остаётся UTF-8", "Узел?А", st.reasons[0].example);
+        n = vless_parse_sub("vless://u@h:443?flow=старый%FF#Узел", nodes, 4, &st);
+        check("последний неверный байт flow не теряется", "flow=старый? не поддержан", st.reasons[0].reason);
     }
 
     /* ---- Vision только поверх голого TCP: Xray отказывает на любом другом транспорте (I-479) ---

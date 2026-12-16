@@ -31,6 +31,15 @@
 /* Метка негодного encryption: разбор не удался, причина названа в node_usable. */
 static const char SUB_BAD_ENC[] = "!encryption";
 
+/* В старых конфигах Xray закрепляли всю цепочку. Подмена проверкой
+ * отдельного сертификата (pcs) меняла бы требование подписки. */
+#define CHAIN_PIN "pinnedPeerCertificateChainSha256"
+static void reject_chain_pin(struct vless_node *n) {
+    static const char why[] = CHAIN_PIN ": хеш цепочки не поддержан";
+    _Static_assert(sizeof why <= sizeof n->skip_reason, "причина отказа обрезана");
+    memcpy(n->skip_reason, why, sizeof why);
+}
+
 /* encryption узла. Пусто и «none» — шифрования нет. Остальное обязано разобраться по правилу Xray
  * (vencp.h): иначе узел помечается меткой и отбраковывается в node_usable. Значение приходит уже
  * раскодированным, с завершающим нулём. */
@@ -55,9 +64,11 @@ static int node_usable(struct vless_node *n);
  * (sl_link_param). */
 static int vless_own(struct vless_node *n, const char *k, size_t klen, const char *v, size_t vlen) {
     if (klen == 4 && !strncmp(k, "flow", 4)) SL_SET_PCT(n, flow, v, vlen);
+    else if (klen == sizeof CHAIN_PIN - 1 && !strncasecmp(k, CHAIN_PIN, klen)) reject_chain_pin(n);
     else if (klen == 14 && !strncmp(k, "packetEncoding", 14)) {
         char enc[5];
-        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp");
+        n->xudp = sl_pct_copy(enc, sizeof enc, v, vlen) == 4 && !strcmp(enc, "xudp")
+                  ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     }
     else if (klen == 10 && !strncmp(k, "encryption", 10)) {
         char *d = sl_param_dup(v, vlen);
@@ -92,11 +103,18 @@ int vless_parse_url(const char *url, struct vless_node *n) {
  * Поля, которых во ссылке не было, к этому моменту уже заполнены умолчаниями: делает это
  * первая же строка. */
 static int node_usable(struct vless_node *n) {
-    if (!n->security[0]) snprintf(n->security, sizeof(n->security), "none");
+    /* Ошибку поля запоминаем при чтении, но дочитываем узел ради имени. */
+    if (n->skip_reason[0]) return 1;
 
     /* В запросе Xray снимает суффикс -udp443. Для обоих вариантов Vision
-     * UDP идёт через XUDP, решение о пропуске UDP/443 остаётся у маршрутизатора. */
-    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) snprintf(n->flow, sizeof(n->flow), "xtls-rprx-vision");
+     * решение о пропуске UDP/443 остаётся у маршрутизатора. */
+    if (!strcmp(n->flow, "xtls-rprx-vision-udp443")) strcpy(n->flow, "xtls-rprx-vision");
+    if (n->flow[0] && strcmp(n->flow, "xtls-rprx-vision")) {
+        /* Значение попадёт и в однострочный журнал. */
+        sl_one_line(n->flow);
+        snprintf(n->skip_reason, sizeof n->skip_reason, "flow=%s не поддержан", n->flow);
+        return 1;
+    }
 
     if (n->encryption == SUB_BAD_ENC) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "encryption не поддержан");
@@ -140,6 +158,15 @@ static int node_usable(struct vless_node *n) {
     }
 
     return sl_link_usable_post(n);
+}
+
+/* Место в массиве требуется только пригодным узлам. По числу таких
+ * пропусков vless_load_sub решает, нужно ли повторно выделять память. */
+static void add_node(const struct vless_node *node, int rc, struct vless_node *out,
+                     size_t *count, size_t max, struct vless_sub_stats *st) {
+    if (rc) sl_skip_note(st, node, rc > 0 ? node->skip_reason : "ссылка не разобрана");
+    else if (*count >= max) sl_skip_note(st, node, VLESS_SKIP_OVERFLOW);
+    else out[(*count)++] = *node;
 }
 
 /* ---- подписка в виде конфига Xray -------------------------------------------
@@ -311,6 +338,7 @@ static void xray_security(struct sj *j, struct vless_node *n) {
         }
         else if (reality) sj_skip(j);
         else if (!strcmp(k2, "alpn")) json_alpn(j, n->alpn, sizeof n->alpn);
+        else if (ci_eq(k2, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
         else if (!strcmp(k2, "pinnedPeerCertSha256") || !strcmp(k2, "pcs")) {
             char pv[1100] = "";
             sj_str(j, pv, sizeof pv);
@@ -450,11 +478,17 @@ static void json_encryption(struct sj *j, struct vless_node *n) {
 static long sj_num(struct sj *j);
 static uint16_t port_of_num(long v);
 
+static void json_flow(struct sj *j, struct vless_node *n) {
+    if (!sj_str(j, n->flow, sizeof n->flow)) return;
+    strcpy(n->skip_reason, "flow должен быть строкой");
+    sj_skip(j);
+}
+
 static void json_packet_encoding(struct sj *j, struct vless_node *n) {
     char enc[16];
     sj_ws(j);
     if (*j->p != '"') { sj_skip(j); return; }
-    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp");
+    n->xudp = !sj_str_soft(j, enc, sizeof enc) && !strcmp(enc, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
 }
 
 static void xray_settings(struct sj *j, struct vless_node *n) {
@@ -465,7 +499,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
          * без vnext и users. */
         if (!strcmp(k, "address")) { sj_str(j, n->host, sizeof(n->host)); continue; }
         if (!strcmp(k, "id")) { sj_str(j, n->uuid, sizeof(n->uuid)); continue; }
-        if (!strcmp(k, "flow")) { sj_str(j, n->flow, sizeof(n->flow)); continue; }
+        if (ci_eq(k, "flow")) { json_flow(j, n); continue; }
         if (!strcmp(k, "packetEncoding")) { json_packet_encoding(j, n); continue; }
         if (!strcmp(k, "encryption")) { json_encryption(j, n); continue; }
         if (!strcmp(k, "port")) {
@@ -492,7 +526,7 @@ static void xray_settings(struct sj *j, struct vless_node *n) {
                         char k3[64];
                         while (sj_obj_key(j, &fu2, k3, sizeof(k3)) == 0) {
                             if (!strcmp(k3, "id")) sj_str(j, n->uuid, sizeof(n->uuid));
-                            else if (!strcmp(k3, "flow")) sj_str(j, n->flow, sizeof(n->flow));
+                            else if (ci_eq(k3, "flow")) json_flow(j, n);
                             else if (!strcmp(k3, "packetEncoding")) json_packet_encoding(j, n);
                             else if (!strcmp(k3, "encryption")) json_encryption(j, n);
                             else sj_skip(j);
@@ -584,6 +618,7 @@ static void sb_tls(struct sj *j, struct vless_node *n, int *enabled, int *realit
     char k[64], alpn[sizeof n->alpn] = "";
     while (sj_obj_key(j, &f, k, sizeof k) == 0) {
         if (!strcmp(k, "alpn")) json_alpn(j, alpn, sizeof alpn);
+        else if (ci_eq(k, CHAIN_PIN)) { reject_chain_pin(n); sj_skip(j); }
         else if (!strcmp(k, "enabled")) *enabled = sj_bool(j);
         else if (!strcmp(k, "server_name")) sj_str(j, n->sni, sizeof n->sni);
         else if (!strcmp(k, "insecure")) { if (sj_bool(j)) n->allow_insecure = 1; }
@@ -716,7 +751,7 @@ static void sb_outbound_body(struct sj *j, struct vless_node *n) {
         else if (!strcmp(k, "server")) sj_str(j, n->host, sizeof n->host);
         else if (!strcmp(k, "server_port")) n->port = port_of_num(sj_num(j));
         else if (!strcmp(k, "uuid")) sj_str(j, n->uuid, sizeof n->uuid);
-        else if (!strcmp(k, "flow")) sj_str(j, n->flow, sizeof n->flow);
+        else if (!strcmp(k, "flow")) json_flow(j, n);
         else if (!strcmp(k, "packet_encoding")) json_packet_encoding(j, n);
         else if (!strcmp(k, "tls")) sb_tls(j, n, &tls_on, &reality);
         else if (!strcmp(k, "transport")) sb_transport(j, n, &w, &u);
@@ -866,14 +901,7 @@ static size_t parse_xray(const char *text, struct vless_node *out, size_t max,
                  * нужно одно и то же слово — то, которое он видит в панели. */
                 if (remarks[0]) xray_name(&node, remarks, ord);
                 ord++;
-                if (n >= max) {
-                    /* Мест больше нет. Считаем как пропущенный, а не теряем молча: то же
-                     * обещание, что у списка ссылок — арифметика обязана сходиться. */
-                    sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                    continue;
-                }
-                if (node_usable(&node) == 0) out[n++] = node;
-                else sl_skip_note(st, &node, node.skip_reason);
+                add_node(&node, node_usable(&node), out, &n, max, st);
             }
         }
         if (wrapped) break;
@@ -906,22 +934,25 @@ static __thread size_t g_ycut;
 struct yflat {
     char *buf;
     size_t used, cap, n, kvcap;
-    struct yf_kv { size_t k, v; int cut; } *kv;
+    struct yf_kv { size_t k, v, cut; } *kv;
+    int flow_collection;
     int oom;                         /* не хватило памяти на запись: узел с неполным набором ключей */
 };
 
-static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = 0; }
+static void yf_reset(struct yflat *f) { f->n = 0; f->used = 0; f->oom = f->flow_collection = 0; }
 static void yf_free(struct yflat *f) { free(f->buf); free(f->kv); free(f); }
 static const char *yf_k(const struct yflat *f, size_t i) { return f->buf + f->kv[i].k; }
 static const char *yf_v(const struct yflat *f, size_t i) {
-    if (f->kv[i].cut) g_ycut = Y_SCALAR_CAP;
+    if (f->kv[i].cut) g_ycut = f->kv[i].cut;
     return f->buf + f->kv[i].v;
 }
 
 static void yf_add(struct yflat *f, const char *path, size_t pn, const char *val, size_t vn) {
-    if (f->oom) return;
-    int cut = vn == Y_SCALAR_CAP;
-    if (cut) vn = strlen(val);
+    if (f->oom || vn == SIZE_MAX) return;
+    if (!strncmp(path, "flow.", 5)) f->flow_collection = 1;
+    size_t cut = 0;
+    if (vn == Y_SCALAR_CAP) { cut = vn; vn = strlen(val); }
+    else if (memchr(val, 0, vn)) cut = SIZE_MAX;
     if (f->used + pn + vn + 2 > f->cap) {
         size_t nc = f->cap ? f->cap : 4096;
         while (nc < f->used + pn + vn + 2) nc *= 2;
@@ -959,7 +990,8 @@ static const char *yf_geti(const struct yflat *f, const char *path) {
 }
 
 /* Скаляр с p: в кавычках или простой. flow != 0 — простой кончается на , } ]. Возвращает указатель за
- * скаляром; значение — в out (раскавыченное), длина в *on. */
+ * скаляром; значение — в out (раскавыченное), длина в *on. SIZE_MAX означает
+ * ссылку на якорь. Звёздочка внутри кавычек — часть строки. */
 static const char *y_scalar(const char *p, const char *end, int flow, char *out, size_t cap, size_t *on) {
     size_t o = 0;
     int cut = 0;
@@ -990,6 +1022,7 @@ static const char *y_scalar(const char *p, const char *end, int flow, char *out,
             else cut = 1;
             p++;
         }
+        if (st0 < p && *st0 == '*') { *on = SIZE_MAX; out[0] = 0; return p; }
         while (o && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
     }
     out[o] = 0;
@@ -1006,12 +1039,16 @@ static const char *y_flow_val(struct yflat *f, const char *p, const char *end, c
     char v[Y_SCALAR_CAP];
     size_t vn;
     p = y_scalar(p, end, 1, v, sizeof v, &vn);
-    if (v[0] != '*') yf_add(f, path, pn, v, vn);
+    yf_add(f, path, pn, v, vn);
     return p;
 }
 
 static const char *y_flow(struct yflat *f, const char *p, const char *end, char *path, size_t pn, int depth) {
     if (depth > 6 || p >= end) return end;
+    /* Даже у пустой коллекции ключ задан, но при разворачивании в
+     * отдельные пары от неё не останется ни одной записи. */
+    if (!strcmp(path, "flow")) f->flow_collection = 1;
+    if (ci_eq(path, CHAIN_PIN)) yf_add(f, path, pn, "", 0);
     char open = *p++;
     unsigned idx = 0;
     for (;;) {
@@ -1079,7 +1116,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             y_scalar(s + 1, e, 0, v, sizeof v, &vn);
             char np[200];
             int n2 = snprintf(np, sizeof np, "%s.%u", lastkey, seq++);
-            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np && v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            if (lastkey[0] && n2 > 0 && n2 < (int)sizeof np) yf_add(f, np, (size_t)n2, v, vn);
             p = next;
             continue;
         }
@@ -1107,7 +1144,7 @@ static const char *y_item(struct yflat *f, const char *p, const char *end, size_
             char v[Y_SCALAR_CAP];
             size_t vn;
             y_scalar(c, e, 0, v, sizeof v, &vn);
-            if (v[0] != '*') yf_add(f, np, (size_t)n2, v, vn);
+            yf_add(f, np, (size_t)n2, v, vn);
         }
         p = next;
     }
@@ -1169,8 +1206,10 @@ static int clash_node(const struct yflat *f, struct vless_node *n) {
     if ((v = yf_get(f, "server"))) SL_SET(n, host, v, strlen(v));
     if ((v = yf_get(f, "port"))) n->port = sl_port_of(v);
     if ((v = yf_get(f, "uuid"))) SL_SET(n, uuid, v, strlen(v));
-    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp");
+    if ((v = yf_get(f, "packet-encoding"))) n->xudp = !strcmp(v, "xudp") ? VLESS_UDP_XUDP : VLESS_UDP_PLAIN;
     if ((v = yf_get(f, "flow"))) SL_SET(n, flow, v, strlen(v));
+    if (f->flow_collection) strcpy(n->skip_reason, "flow должен быть строкой");
+    if (yf_geti(f, CHAIN_PIN) || yf_geti(f, CHAIN_PIN ".0")) reject_chain_pin(n);
     if ((v = yf_get(f, "servername")) || (v = yf_get(f, "sni"))) SL_SET(n, sni, v, strlen(v));
     if ((v = yf_get(f, "client-fingerprint"))) sl_set_fp(n, v);
     /* Clash/mihomo: `fingerprint` — SHA-256 сертификата узла (то же, что pinnedPeerCertSha256 Xray),
@@ -1268,10 +1307,9 @@ static size_t parse_clash(const char *text, struct vless_node *out, size_t max, 
             struct vless_node node;
             if (!clash_node(f, &node)) { if (st) st->foreign++; continue; }
             if (f->oom) sl_mark_cut(&node, "нет памяти под узел Clash", 1);
+            else if (g_ycut == SIZE_MAX) sl_mark_cut(&node, "нулевой байт в значении", 1);
             else if (g_ycut) sl_mark_cut(&node, "значение", g_ycut);
-            if (n >= max) { sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW); continue; }
-            if (node_usable(&node) == 0) out[n++] = node;
-            else sl_skip_note(st, &node, node.skip_reason);
+            add_node(&node, node_usable(&node), out, &n, max, st);
             continue;
         }
         p = next;
@@ -1514,13 +1552,7 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                  * двоеточие оказывается внутри скобок, порт читается как 0, разбор
                  * возвращает -1. Заголовок этого файла обещает обратное: «в ней 26
                  * узлов, а steer видит 17» должно объясняться цифрой. */
-                /* Мест больше нет — считаем как пропущенный, а не бросаем остаток текста
-                 * непрочитанным: то же обещание, что у конфига Xray, — арифметика
-                 * usable + skipped + foreign обязана сходиться с числом ссылок. */
-                if (rc == 0 && n < max) out[n++] = node;
-                else if (rc == 0) sl_skip_note(st, &node, VLESS_SKIP_OVERFLOW);
-                else sl_skip_note(st, &node, rc > 0 ? node.skip_reason
-                                                 : "ссылка не разобрана");
+                add_node(&node, rc, out, &n, max, st);
             } else if (strstr(line, "://") && st) {
                 /* hy2, ss, trojan и прочее. Считаем, но не трогаем: подписка общая, а
                  * «26 узлов в подписке, 17 у steer» должно объясняться числом. */

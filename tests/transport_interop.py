@@ -116,6 +116,9 @@ with tempfile.TemporaryDirectory(prefix="steer-xhttp-interop-") as path,Server((
         stream["security"] = "reality"
         stream["realitySettings"] = {"target":"127.0.0.1:"+str(mask_port),
             "serverNames":["localhost"],"privateKey":private_key,"shortIds":["abcd"]}
+        if a.xray:
+            # Проверяем все три байта версии клиента внутри session_id.
+            stream["realitySettings"].update(minClientVer="26.11.9", maxClientVer="26.11.9")
     settings={"clients":[{"id":"00000000-0000-0000-0000-000000000001"}],"decryption":"none"}
     outbound={"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":str(echo.server_address[1])}]}}
     config={"log":{"loglevel":"debug" if os.environ.get("STEER_TEST_DEBUG") else "warning"},"inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless","settings":settings,"streamSettings":stream}],"outbounds":[outbound]}
