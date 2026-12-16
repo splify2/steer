@@ -102,7 +102,8 @@ done
 if STEER_PLUGIN_CRYPTO=4.0 steer plugin migrate --json > result; then exit 1; fi
 grep -q '"ok":false' result
 grep -Fq 'tgws' result
-grep -Fq 'требует steer-crypto ^3.0, у ядра 4.0' result
+# Ось tgws берётся из его манифеста и меняется вместе с библиотеками ядра — проверяем форму и ось ядра.
+grep -Eq 'требует steer-crypto \^[0-9]+\.[0-9]+, у ядра 4\.0' result
 sha256sum -c sums >/dev/null
 echo "$fmt: несовместимость названа, плагин сохранён"
 # Ничьи пустые каталоги остаются после снятия файлов пакета. Непустую ветку ключей надо сохранить.
