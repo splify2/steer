@@ -466,10 +466,11 @@ $(BUILD)/vless-legacy-client: vless_legacy_client_test.c $(D1_LEGACY)/vless_prot
 	$(CC) $(CFLAGS) -UNDEBUG -I$(D1_LEGACY) $< $(D1_LEGACY)/vless_proto.c $(LDFLAGS) -o $@
 $(BUILD)/vless-loopback-plain: $(D1_SRC) $(D1_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 $(D1_SRC) $(LDFLAGS) $(LDLIBS) -o $@
-$(BUILD)/vless-loopback-tls: $(D1_SRC) lab_tls.c inbound_tls.c $(D1_HEADERS) $(WOLFSSL_SERVER_LIB) | $(BUILD)
+D1_TLS = lab_tls.c lab_reality.c inbound_tls.c $(PROTOCOLS)/src/vless/reality.c $(BUILD)/named-tls-crypto.o
+$(BUILD)/vless-loopback-tls: $(D1_SRC) $(D1_TLS) $(D1_HEADERS) $(WOLFSSL_SERVER_LIB) | $(BUILD)
 	@test -s "$(WOLFSSL_SERVER_LIB).cflags"
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 -DSTEER_LAB_VLESS_TLS $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
-	    $(D1_SRC) lab_tls.c inbound_tls.c $(LDFLAGS) "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
+	    $(D1_SRC) $(D1_TLS) $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
 .PHONY: lab-vless-inbound-xray-test
 lab-vless-inbound-xray-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-legacy-client
 	$(PYTHON) -B vless_inbound_xray_test.py --plain $(BUILD)/vless-loopback-plain \
@@ -478,3 +479,13 @@ lab-vless-inbound-xray-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopba
 lab-vless-udp-guest-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls
 	$(PYTHON) -B vless_udp_guest_test.py --kernel "$(POWER_TEST_KERNEL)" --xray "$(XRAY)" \
 	    --plain $(BUILD)/vless-loopback-plain --tls $(BUILD)/vless-loopback-tls
+
+D1_CLIENT = vless_reality_client_test.c $(D1_LEGACY)/vless_proto.c $(addprefix ../../src/proto/tls/,tls13.c certverify.c reality.c chello.c ech.c)
+$(BUILD)/vless-reality-client: $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(WOLFSSL_SERVER_LIB) | $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -I$(D1_LEGACY) $(HY2_INC) -ffunction-sections -fdata-sections \
+	    $(D1_CLIENT) $(BUILD)/named-tls-crypto.o $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
+
+.PHONY: lab-vless-variants-test
+lab-vless-variants-test: $(BUILD)/vless-loopback-tls $(BUILD)/vless-reality-client
+	$(PYTHON) -B vless_variants_test.py --tls $(BUILD)/vless-loopback-tls --legacy $(BUILD)/vless-reality-client \
+	    --xray "$(XRAY)" --sing "$(SING_BOX)"

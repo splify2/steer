@@ -1666,8 +1666,8 @@ protocols-legacy-test:
 	python3 -B "$(LEGACY_PROTOCOLS)/tools/legacy.py" "$(CURDIR)" --wolfssl "$(LEGACY_WOLFSSL)"
 
 # §9 D1. Закреплённый Xray выступает клиентом. Используются только адреса loopback.
-.PHONY: vless-inbound-xray-test vless-udp-guest-test
-vless-inbound-xray-test vless-udp-guest-test:
+.PHONY: vless-inbound-xray-test vless-udp-guest-test vless-variants-test
+vless-inbound-xray-test vless-udp-guest-test vless-variants-test:
 	$(MAKE) -C experimental/provider lab-$@ \
 	    SDK="$(abspath $(PROVIDER_SDK))" PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))" \
-	    WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" XRAY="$(XRAY)"
+	    WOLFSSL_SERVER_LIB="$(abspath $(LEGACY_WOLFSSL))" XRAY="$(XRAY)" SING_BOX="$(SING_BOX)"
