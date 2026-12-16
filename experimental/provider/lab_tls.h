@@ -10,6 +10,10 @@ struct steer_pv1_stream;
 struct steer_lab_tls_server *steer_lab_tls_server_create(const char *cert, const char *key);
 void steer_lab_tls_server_free(struct steer_lab_tls_server *);
 int steer_lab_stream_tls(struct steer_pv1_stream *, struct steer_lab_tls_server *);
+/* Install the flow after the VLESS header. Compact any already-read
+ * payload in place, before submitting the first relay operation. */
+int steer_lab_stream_vision(struct steer_pv1_stream *, const uint8_t uuid[16], uint8_t *, uint32_t *);
+int steer_lab_tls_vision(struct steer_lab_tls *, const uint8_t uuid[16], uint8_t *, uint32_t *);
 struct steer_lab_tls *steer_lab_tls_open(struct steer_lab_tls_server *, int fd);
 void steer_lab_tls_close(struct steer_lab_tls *);
 int steer_lab_tls_shutdown(struct steer_lab_tls *);

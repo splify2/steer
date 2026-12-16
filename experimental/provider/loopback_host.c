@@ -317,7 +317,7 @@ struct client {
     struct socks_instance *socks; /* pins the instance and its parent generation */
     struct listener_identity identity;
     struct steer_pv1_stream_ref down, up;
-#ifdef STEER_PROTOTYPE_HY2
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_VLESS_TLS)
     struct steer_pv1_stream *ingress; /* borrowed until down.close, not a cached fd */
 #endif
     struct loop_timer *deadline;
@@ -774,11 +774,20 @@ static void handshake(struct client *c)
     enum s5_event event;
     if (!p) return;
     if (!c->socks) {
+#ifdef STEER_LAB_VLESS_D1
+        if (c->vless.result == VL_DONE) { vl_input(c); return; }
+#endif
         enum vl_result result = vl_decoder_feed(&c->vless, p + c->input_offset,
                                                 c->input_length, &consumed);
         c->input_offset += (uint32_t)consumed;
         c->input_length -= (uint32_t)consumed;
 #ifdef STEER_LAB_VLESS_D1
+#ifdef STEER_LAB_VLESS_TLS
+        if (result == VL_DONE && c->vless.require_vision &&
+            !steer_lab_stream_vision(c->ingress,c->identity.uuid,p+c->input_offset,&c->input_length)) {
+            close_client(c); return;
+        }
+#endif
         if (result == VL_DONE && c->vless.request.command != 1) { vl_input(c); return; }
 #endif
         if (result < 0 || (result == VL_DONE && c->vless.request.command != 1)) {
@@ -1083,7 +1092,7 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
             (void)steer_draft_stream_api()->release(native);
             close_client(c); continue;
         }
-#ifdef STEER_PROTOTYPE_HY2
+#if defined(STEER_PROTOTYPE_HY2) || defined(STEER_LAB_VLESS_TLS)
         c->ingress = native;
 #endif
         if (h->buffer_api->allocate(h->buffers, h->chunk, &c->directions[0].buffer).code ||
@@ -1101,6 +1110,11 @@ static void accept_clients(struct loop *l, int fd, uint32_t events, void *arg)
 #endif
         }
 #ifdef STEER_LAB_VLESS_D1
+#ifdef STEER_LAB_VLESS_TLS
+        else if (getenv("STEER_LAB_VISION"))
+            vl_decoder_init_vision(&c->vless,verify_uuid,c,
+                getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"),"1"));
+#endif
         else if (getenv("STEER_LAB_XUDP") && !strcmp(getenv("STEER_LAB_XUDP"), "1"))
             vl_decoder_init_mux(&c->vless, verify_uuid, c);
 #endif
@@ -1931,8 +1945,12 @@ int steer_lab_loopback_main(int argc, char **argv, int vless)
     h.standalone_socks=!vless;
 #endif
 #ifdef STEER_LAB_VLESS_TLS
+    if (getenv("STEER_LAB_VISION") && strcmp(getenv("STEER_LAB_VISION"),"1")) return 2;
     h.tls_server = steer_lab_tls_server_create(getenv("STEER_LAB_CERT"), getenv("STEER_LAB_KEY"));
     if (!h.tls_server) return 2;
+#elif defined(STEER_LAB_VLESS_D1)
+    if (getenv("STEER_LAB_VISION") || getenv("STEER_LAB_REALITY_KEY") ||
+        getenv("STEER_LAB_REALITY_ID") || getenv("STEER_LAB_REALITY_SNI")) return 2;
 #endif
     if (!initialize_cli(&h, clients)) goto cleanup;
 #ifdef STEER_LAB_VLESS_D1

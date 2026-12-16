@@ -6,14 +6,18 @@ import contextlib
 import hashlib
 import socket
 import subprocess
+import ssl
+import uuid
+import tempfile
+from named_tls_xray_test import certs
 import select
 import os
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from socks_loopback_test import host
+from socks_loopback_test import host, server, Echo, exact
 from socks_provider_test import V4, address, command, login, connect, local_socket, peer_process, echo, tcp
-from vless_loopback_test import ENV, UUID, eof
+from vless_loopback_test import ENV, UUID, eof, request
 from vless_inbound_xray_test import XRAY_SHA256, datagrams, addresses
 
 SING_SHA256 = "82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f"
@@ -27,11 +31,15 @@ def public(key):
 
 
 @contextlib.contextmanager
-def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID):
+def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identity=UUID, vision=False, ca=None):
     with local_socket(socket.SOCK_STREAM, V4) as reserve:
         port = reserve.getsockname()[1]
     if sing:
         out = dict(type="vless", server=V4, server_port=listener, uuid=identity, packet_encoding="xudp")
+        if vision:
+            out["flow"] = "xtls-rprx-vision"
+        if ca:
+            out["tls"] = dict(enabled=True, server_name=name, certificate_path=str(ca), min_version="1.3")
         if pbk:
             out["tls"] = dict(enabled=True, server_name=name, utls=dict(enabled=True, fingerprint="chrome"),
                               reality=dict(enabled=True, public_key=pbk, short_id=sid))
@@ -42,7 +50,13 @@ def client(binary, listener, *, sing=False, pbk=None, name=SNI, sid=SID, identit
         if pbk:
             stream.update(security="reality", realitySettings=dict(serverName=name, fingerprint="chrome",
                                                                   password=pbk, shortId=sid))
-        node = dict(address=V4, port=listener, users=[dict(id=identity, encryption="none")])
+        if ca:
+            stream.update(security="tls", tlsSettings=dict(serverName=name, minVersion="1.3",
+                          disableSystemRoot=True, certificates=[dict(usage="verify", certificateFile=str(ca))]))
+        user = dict(id=identity, encryption="none")
+        if vision:
+            user["flow"] = "xtls-rprx-vision"
+        node = dict(address=V4, port=listener, users=[user])
         config = dict(log=dict(loglevel="none"),
                       inbounds=[dict(listen=V4, port=port, protocol="socks", settings=dict(auth="noauth", udp=True, ip=V4))],
                       outbounds=[dict(protocol="vless", settings=dict(vnext=[node]), streamSettings=stream)])
@@ -64,6 +78,70 @@ def denied(binary, listener, **kwargs):
         assert not select.select([sink], [], [], 0.1)[0]
 
 
+def inner_tls(proxy, directory):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(directory/"leaf.pem", directory/"leaf.key")
+
+    class Target(Echo):
+        def handle(self):
+            with ctx.wrap_socket(self.request, server_side=True) as self.request:
+                super().handle()
+
+    with server(handler=Target) as port, connect(proxy) as s:
+        login(s)
+        assert command(s, 1, address(V4, port))[0] == 0
+        client_tls = ssl.create_default_context(cafile=str(directory/"good.pem"))
+        with client_tls.wrap_socket(s, server_hostname=SNI) as tunnel:
+            for n in (1, 8192, 16384, 131072, 11):
+                data = os.urandom(n)
+                tunnel.sendall(data)
+                assert exact(tunnel, n) == data
+
+
+def split_direct(listener, ca):
+    # The last bytes of padding belong to outer TLS. The next bytes are raw,
+    # even if they reach the host in the same TCP segment as that record.
+    ctx = ssl.create_default_context(cafile=str(ca))
+    ident = uuid.UUID(UUID).bytes
+    with server() as dst, connect(listener) as raw:
+        with ctx.wrap_socket(raw, server_hostname=SNI) as s:
+            header = request(dst, addon=b"\x0a\x10xtls-rprx-vision")
+            s.sendall(header + ident[:1])
+            s.sendall(ident[1:] + b"\x02\0\x03\0\x04abc12")
+            s.sendall(b"34")
+            fd = socket.socket(fileno=os.dup(s.fileno()))
+            with fd:
+                fd.settimeout(4)
+                fd.sendall(b"raw")
+                assert exact(s, 2) == bytes(2)
+                assert exact(s, 16) == ident
+                head = exact(s, 5)
+                assert head[0] == 1
+                body = exact(s, int.from_bytes(head[1:3], "big"))
+                exact(s, int.from_bytes(head[3:], "big"))
+                assert body + exact(s, 6-len(body)) == b"abcraw"
+                fd.sendall(b"again")
+                assert exact(s, 5) == b"again"
+
+
+def visions(args, reality, pbk, directory):
+    tls = dict(ENV, STEER_LAB_XUDP="1", STEER_LAB_CERT=str(directory/"leaf.pem"),
+               STEER_LAB_KEY=str(directory/"leaf.key"))
+    for mode, env, settings in (("REALITY", reality, dict(pbk=pbk)), ("TLS", tls, dict(ca=directory/"good.pem"))):
+        with host(args.tls, extra_env=dict(env, STEER_LAB_VISION="1")) as listener:
+            denied(args.xray, listener, **settings)
+            if mode == "TLS":
+                split_direct(listener, settings["ca"])
+            for binary in (args.xray, args.sing):
+                with client(binary, listener, sing=binary == args.sing, vision=True, **settings) as proxy:
+                    with echo(socket.SOCK_STREAM) as (dst, _):
+                        tcp(proxy, dst, strict=False)
+                    inner_tls(proxy, directory)
+                    datagrams(proxy)
+                    print(binary.name, mode, "Vision TCP, nested TLS and XUDP passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tls", "xray", "sing", "legacy"):
@@ -75,6 +153,9 @@ def main():
     key = os.urandom(32)
     env = dict(ENV, STEER_LAB_XUDP="1", STEER_LAB_REALITY_KEY=key.hex(), STEER_LAB_REALITY_SNI=SNI,
                STEER_LAB_REALITY_ID=SID)
+    with tempfile.TemporaryDirectory() as td:
+        certs(Path(td))
+        visions(args, env, public(key), Path(td))
     with host(args.tls, extra_env=env) as listener:
         for pq in (0, 1):
             with echo(socket.SOCK_STREAM) as (dst, _), connect(listener) as s:

@@ -62,6 +62,10 @@ static void disarm(struct steer_pv1_stream *s) {
     s->armed_events = 0;
 }
 #ifdef STEER_LAB_VLESS_TLS
+int steer_lab_stream_vision(struct steer_pv1_stream *s, const uint8_t uuid[16],
+                            uint8_t *buf, uint32_t *len) {
+    return s && s->tls && !s->live && steer_lab_tls_vision(s->tls,uuid,buf,len);
+}
 int steer_lab_stream_tls(struct steer_pv1_stream *s, struct steer_lab_tls_server *ctx) {
     if (!s || !ctx || s->tls || s->fd < 0 || s->live) return 0;
     s->tls = steer_lab_tls_open(ctx, s->fd);

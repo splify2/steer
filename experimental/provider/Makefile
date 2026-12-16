@@ -466,10 +466,10 @@ $(BUILD)/vless-legacy-client: vless_legacy_client_test.c $(D1_LEGACY)/vless_prot
 	$(CC) $(CFLAGS) -UNDEBUG -I$(D1_LEGACY) $< $(D1_LEGACY)/vless_proto.c $(LDFLAGS) -o $@
 $(BUILD)/vless-loopback-plain: $(D1_SRC) $(D1_HEADERS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 $(D1_SRC) $(LDFLAGS) $(LDLIBS) -o $@
-D1_TLS = lab_tls.c lab_reality.c inbound_tls.c $(PROTOCOLS)/src/vless/reality.c $(BUILD)/named-tls-crypto.o
+D1_TLS = $(D1_LEGACY)/vision.c lab_tls.c lab_reality.c inbound_tls.c $(PROTOCOLS)/src/vless/reality.c $(BUILD)/named-tls-crypto.o
 $(BUILD)/vless-loopback-tls: $(D1_SRC) $(D1_TLS) $(D1_HEADERS) $(WOLFSSL_SERVER_LIB) | $(BUILD)
 	@test -s "$(WOLFSSL_SERVER_LIB).cflags"
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 -DSTEER_LAB_VLESS_TLS $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DSTEER_LAB_VLESS_D1 -DSTEER_LAB_VLESS_TLS -I$(D1_LEGACY) $$(cat "$(WOLFSSL_SERVER_LIB).cflags") \
 	    $(D1_SRC) $(D1_TLS) $(LDFLAGS) -Wl,--gc-sections "$(WOLFSSL_SERVER_LIB)" $(LDLIBS) -lm -o $@
 .PHONY: lab-vless-inbound-xray-test
 lab-vless-inbound-xray-test: $(BUILD)/vless-loopback-plain $(BUILD)/vless-loopback-tls $(BUILD)/vless-legacy-client
