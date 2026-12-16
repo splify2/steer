@@ -131,6 +131,7 @@ struct helper {
     /* This PID only: expiry of the optional HY2 reselect hint. 0 = absent;
      * -1 = retired generation; never authorize its exit. */
     int64_t reselect_until_ms;
+    int hy2_reselect;             /* следующему процессу нужна полная гонка, включая lazy */
 
     /* Демон: труба событий (конец чтения; -1 — нет) и недочитанная строка. */
     char owner_run[80];

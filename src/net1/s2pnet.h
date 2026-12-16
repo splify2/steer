@@ -22,6 +22,7 @@
 #ifndef STEER_S2PNET_H
 #define STEER_S2PNET_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -35,7 +36,7 @@
 #include "quic.h"
 
 #define S2P_NET_ABI_MAJOR 1
-/* С 1.9 отпечаток различает порядок байт. Новый помощник требует эту сверку и при прямом запуске. */
+/* С 1.9 отпечаток различает порядок байт и раскладку расширения QUIC. Новый помощник требует эту сверку и при прямом запуске. */
 #define S2P_NET_ABI_MINOR 9
 /* Версия плагина net1 (plugins/net1/plugin.json, сверяет tests/buildmatch.sh): major = номер в id. */
 #define S2P_NET_VERSION "1.10.0"
@@ -70,6 +71,14 @@ static inline uint64_t s2p_net_fingerprint_calc(void) {
     S2P_FP_MIX(h, sizeof(struct tun_dev));
     S2P_FP_MIX(h, sizeof(struct qc_cfg));
     S2P_FP_MIX(h, sizeof(struct qc_ops));
+    /* Перестановка флагов не меняет sizeof, но меняет смысл настроек плагина. */
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, max_window));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, max_stream_window));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, hop_max_ms));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, hop_rebind));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, no_pmtud));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, reno));
+    S2P_FP_MIX(h, offsetof(struct qc_cfg, no_gso));
     return h;
 }
 

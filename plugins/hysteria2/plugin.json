@@ -4,7 +4,7 @@
   "version": "@VERSION@",
   "type": "plugin",
   "name": "hysteria2",
-  "description": "Туннели hysteria2 (QUIC, Brutal)",
+  "description": "Туннели hysteria2 (QUIC, Brutal, BBR, Reno)",
   "license": "GPL-3.0-only",
   "homepage": "https://github.com/splify2/steer",
   "compat": {

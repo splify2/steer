@@ -22,10 +22,15 @@ static struct steerd daemon_state;
 static struct supd *s;
 static struct supd_hy2_fixture f;
 static int writer = -1, terms, reap_during_stop;
+static int reselect;
 static pid_t last_pid = 10000;
 
 pid_t __wrap_fork(void) {
     assert(writer >= 0);
+    unsetenv("STEER_HY2_RESELECT");
+    helper_putenv(f.set->h);
+    const char *v = getenv("STEER_HY2_RESELECT");
+    reselect = v && !strcmp(v,"1");
     return ++last_pid; /* parent path of the real start_one */
 }
 int __wrap_kill(pid_t pid, int sig) {
@@ -60,6 +65,7 @@ static void setup_mode(int seam) {
     assert(f.timer);
     helpers_merge(f.set, &spec, 1);
     tick();
+    assert(!reselect);
     assert(slot()->pid == last_pid && slot()->st.running && !slot()->st.restarts);
 }
 static void setup(void) { setup_mode(0); }
@@ -115,6 +121,7 @@ static void orders(void) {
             assert(slot()->evfd == -1);
         } else send_text(WIN);
         reap(0, 0);
+        assert(reselect);
         assert(!strcmp(slot()->st.why_code, "supd.exited"));
         /* Previous hello/down/hint are not credentials of the replacement. */
         send_text(HELLO DOWN HINT "\n");
@@ -143,7 +150,8 @@ static void backoff(void) {
         send_bytes(filler+i, n); read_pipe(); i += n;
     }
     send_text(HINT "\n"); reap(0, HELPERS_DELAY_MS); teardown();
-    setup(); send_text(WIN); reap(1 << 8, HELPERS_DELAY_MS); teardown();
+    setup(); send_text(WIN); reap(1 << 8, HELPERS_DELAY_MS);
+    slot()->next_ms = 0; tick(); assert(!reselect); teardown();
     setup(); send_text(WIN); reap(SIGTERM, HELPERS_DELAY_MS);
     assert(!strcmp(slot()->st.why_code, "supd.killed")); teardown();
     setup(); send_text(WIN); read_pipe();
@@ -188,6 +196,7 @@ static void repeated(void) {
         reap(0, delay);
         slot()->next_ms = 0; /* advance past just the asserted deadline */
         tick();
+        assert(reselect);
     }
     slot()->started_ms -= HELPERS_STABLE_MS;
     send_text(WIN); reap(0, 0); /* this generation earned another fast restart */
@@ -227,6 +236,7 @@ static void reloads(void) {
         else helpers_merge(f.set, &fresh, 1);
         assert(terms == 1 && slot()->restart);
         reap(SIGTERM, 0);
+        assert(!reselect);
         assert(!strcmp(slot()->st.why_code, revive ? "supd.restart_unresponsive" : "supd.restart_params"));
         teardown();
     }

@@ -381,6 +381,9 @@ if [ "$(uname -m)" = x86_64 ]; then
 #define S2P_NET_ABI_MINOR 8
 #define s2p_net_fingerprint_calc() UINT64_C(0x$n1old)
 E
+    # Сборка до расширения qc_cfg уже называла свой ABI 1.9.
+    echo '#include "s2pnet.h"
+#define s2p_net_fingerprint_calc() UINT64_C(0xe4b4d7d54aab128e)' > draft.h
     echo 'int main(void) { return 3; }' > main.c
     (
         cd "$ROOT" || exit 1
@@ -390,6 +393,7 @@ E
         lib="$T/candidate/lib/libs2p-net.so.1"
         $CC "$@" -shared -fPIC src/net1/s2pnet.c -Wl,-soname,libs2p-net.so.1 -o "$lib" || exit 1
         $CC "$@" -include "$T/old.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/old" || exit 1
+        $CC "$@" -include "$T/draft.h" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/draft" || exit 1
         $CC "$@" src/net1/s2pcheck.c "$T/main.c" "$lib" -o "$T/new"
     ) || exit 1
     "$S2P" build candidate --arch x86_64 --key proto.sec -o . >/dev/null || exit 1
@@ -400,6 +404,10 @@ E
         "$rc $(printf '%s' "$o" | jq_ 'd.get("code","")+" "+d.get("args",{}).get("deps","")') $(jq_ 'd["version"]' < root/net1/plugin.json)"
     has "  причина и способ обновления" "у плагина $n1old" "$o"
     has "  обновление вместе" "steer plugin migrate" "$o"
+    cp draft root/foo/bin/foo
+    o="$(P install --file "net1-$n1ver-x86_64.s2p" --json 2>err.txt)"; rc=$?
+    check "net1: несовместимый qc_cfg при том же minor" "1 1.2.0" "$rc $(jq_ 'd["version"]' < root/net1/plugin.json)"
+    has "  причина — прежний отпечаток ABI 1.9" "у плагина e4b4d7d54aab128e" "$o"
     cp new root/foo/bin/foo
     P install --file "net1-$n1ver-x86_64.s2p" --json >out.txt 2>err.txt
     check "net1: с новым плагином обновление проходит" "0 $n1ver" "$? $(jq_ 'd["version"]' < root/net1/plugin.json)"

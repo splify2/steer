@@ -114,6 +114,8 @@ def exercise(tmp, kind, name, body, mode="tcp", delay=.08):
     sub.write_text(body)
     env = dict(os.environ, HY2_LOCAL_CA=str(tmp / "cert.pem"),
                STEER_TUN_TCP_HALFCLOSE="1" if mode == "fin" else "0")
+    if "lazy=1" in body:
+        env["HY2_LOCAL_LAZY"] = "1"
     with bound(socket.SOCK_DGRAM if mode == "udp" else socket.SOCK_STREAM) as listener:
         received = []
         if mode != "deny":
@@ -122,7 +124,7 @@ def exercise(tmp, kind, name, body, mode="tcp", delay=.08):
             worker = threading.Thread(target=respond, args=(listener, mode, delay, received), daemon=True)
             worker.start()
         p = sp.run([CLIENT, sub, str(listener.getsockname()[1]), mode], env=env,
-                   capture_output=True, text=True, timeout=16)
+                   capture_output=True, text=True, timeout=22)
         print(kind, name, p.stdout.strip(), flush=True)
         # Hysteria 2.14.0 закрывает обе стороны при первом EOF. Допускаем
         # также полный ответ на случай исправления на стороне сервера.
@@ -142,27 +144,33 @@ def relay(port):
     # Несколько портов перенаправляются в один сокет сервера, как при DNAT.
     with contextlib.ExitStack() as stack:
         ports = [stack.enter_context(bound()) for _ in range(8)]
-        remote = stack.enter_context(bound())
-        remote.connect((IP, port))
+        # Для каждого исходного адреса свой сокет. Сервер тоже видит смену порта.
+        remotes, routes = {}, {}
         stop = threading.Event()
         seen = []
 
         def run():
-            last = peer = None
             while not stop.is_set():
-                for s in select.select(ports + [remote], [], [], .1)[0]:
-                    if s is remote:
-                        last.sendto(s.recv(65535), peer)
+                for s in select.select(ports + list(routes), [], [], .1)[0]:
+                    if s in routes:
+                        local, peer = routes[s]
+                        local.sendto(s.recv(65535), peer)
                     else:
                         data, peer = s.recvfrom(65535)
-                        last = s
+                        if peer not in remotes:
+                            remote = stack.enter_context(bound())
+                            remote.connect((IP, port))
+                            remotes[peer] = remote
+                        routes[remotes[peer]] = (s, peer)
                         seen.append((time.monotonic(), ports.index(s)))
-                        remote.send(data)
+                        remotes[peer].send(data)
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         try:
             yield [s.getsockname()[1] for s in ports]
-            if not seen or seen[-1][0] - seen[0][0] < 5:
+            if len(remotes) < 3:
+                raise RuntimeError(f"за два прыжка использовано сокетов {len(remotes)}")
+            if not seen or seen[-1][0] - seen[0][0] < 10:
                 raise RuntimeError("нет обмена через диапазон после срока прыжка")
             # Повторный выбор того же порта допустим.
             print("Порты за время обмена", sorted({ports[i].getsockname()[1] for _, i in seen}))
@@ -177,6 +185,10 @@ def check(tmp, kind, pin):
         url = f"hy2://{auth}@{IP}:{port}/?sni=localhost&obfs=plain"
         exercise(tmp, kind, "TLS", url)
         exercise(tmp, kind, "UDP", url, "udp")
+        exercise(tmp, kind, "lazy TCP", url + "&lazy=1&disablePathMTUDiscovery=1&congestion=reno")
+        exercise(tmp, kind, "lazy UDP", url + "&lazy=1&disableGSO=true", "udp")
+        exercise(tmp, kind, "рост окон", url + "&initStreamReceiveWindow=16384&maxStreamReceiveWindow=65536"
+                 "&initConnReceiveWindow=16384&maxConnReceiveWindow=65536", "grow", 0)
         exercise(tmp, kind, "отказ в авторизации", url.replace(auth, "wrong"), "deny")
         exercise(tmp, kind, "отказ по pin", url + f"&insecure=1&pinSHA256={BAD},{BAD}", "deny")
         exercise(tmp, kind, "ротация и fastOpen", url + f"&pinSHA256={BAD},{pin}&fastOpen=true"
@@ -191,7 +203,7 @@ def check(tmp, kind, pin):
                   "idle_timeout": "4s", "keep_alive_period": "2s", "hop_interval": "5s",
                   "hop_interval_max": "6s", "up_mbps": 12, "down_mbps": 20}
             sb["network"] = "tcp"
-            exercise(tmp, kind, "sing-box, простой и прыжки", json.dumps({"outbounds": [sb]}), delay=6.5)
+            exercise(tmp, kind, "sing-box, простой и прыжки", json.dumps({"outbounds": [sb]}), delay=13.5)
         udp_only = {"type": "hysteria2", "server": IP, "server_port": port, "password": AUTH,
                     "network": ["udp"], "tls": {"enabled": True, "server_name": "localhost"}}
         exercise(tmp, kind, "sing-box только UDP", json.dumps(udp_only), "udp")

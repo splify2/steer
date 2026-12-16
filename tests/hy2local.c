@@ -9,7 +9,7 @@
 #include "hy2dial.h"
 #include "stack.h"
 
-static int sock = -1, ready, result, port, udp;
+static int sock = -1, ready, result, port, udp, grow;
 
 uint64_t stack_now_ns(void) { return 0; }
 int stack_loop_watch(int fd) { sock = fd; return 0; }
@@ -40,9 +40,14 @@ int stack_run_ex(const struct tun_out *o, const struct dialer *d, const struct s
     const struct hy2_node *node = d->ctx;
     struct hy2_flow f = {.dst={127,0,0,1}, .dport=(uint16_t)port, .udp=udp};
     struct hy2c_status st;
-    uint64_t until = now() + 12000;
+    uint64_t until = now() + 19000;
     hy2c_loop_start(0,1);
     hy2c_loop_poll(0);
+    if (getenv("HY2_LOCAL_LAZY")) {
+        if (pump()) return 11;
+        hy2c_status(&st);
+        if (!node->lazy || sock >= 0 || st.up || hy2c_loop_wait() != -1) return 11;
+    }
     if (node->no_tcp || node->no_udp) {
         struct hy2_flow denied = f;
         denied.udp = !udp;
@@ -50,6 +55,8 @@ int stack_run_ex(const struct tun_out *o, const struct dialer *d, const struct s
         ready = 0;
     }
     if (hy2c_connect(&f,4)) return 1;
+    /* Задаём первый RTT, иначе локальный обмен быстрее разрешения таймера. */
+    if (grow) poll(NULL, 0, 50);
     while (!ready && now() < until) if (pump()) return 1;
     hy2c_status(&st);
     if (ready != 1 || result || !st.up || st.udp_ok != !node->no_udp || st.brutal_bps != node->up_bps ||
@@ -64,7 +71,7 @@ int stack_run_ex(const struct tun_out *o, const struct dialer *d, const struct s
     if (e && (udp || !e->can_halfclose(NULL,d->ctx,&f) || e->shutdown_write(NULL,d->ctx,&f) != SEND_OK))
         return 4;
     size_t total = 0, expected = udp ? sizeof req : 131072;
-    int ended = 0;
+    int ended = 0, paused = 0;
     while (now() < until) {
         const unsigned char *data;
         size_t got;
@@ -73,6 +80,14 @@ int stack_run_ex(const struct tun_out *o, const struct dialer *d, const struct s
         for (size_t i = 0; i < got; i++) if (data[i] != (udp ? 'A' : 'B')) return 6;
         total += got;
         if (udp) break;
+        if (grow && !paused && total >= 49152) {
+            /* Без выдачи кредита оба окна должны пропустить больше начальных 16 КиБ. */
+            uint64_t end = now() + 250;
+            while (now() < end) if (pump()) return 12;
+            printf("очередь %zu, ", f.pend_n);
+            if (f.pend_n <= 16384 || f.pend_n > 65536) return 12;
+            paused = 1;
+        }
     }
     int aborted = hy2c_aborted(&f);
     printf("FIN=%d, получено %zu, EOF=%d, обрыв=%d\n",!!e,total,ended,aborted);
@@ -94,6 +109,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     port = atoi(argv[2]);
+    grow = !strcmp(argv[3],"grow");
     udp = !strcmp(argv[3],"udp");
     int rc;
     if (!strcmp(argv[3],"deny")) {

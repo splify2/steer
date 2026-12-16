@@ -73,7 +73,7 @@ void hy2c_set_mark(uint32_t mark, int required);
 void hy2c_set_idle(int silence_s);
 
 /* Запомнить узел (указатель живёт до конца процесса) и разрешить его адрес. Само соединение с узлом
- * поднимает каждый рабочий поток стека, когда встаёт (hy2c_loop_start), и держит, с потоками и без. 0 или -1. */
+ * поднимает каждый рабочий при старте (hy2c_loop_start), с lazy — по первому потоку. 0 или -1. */
 int hy2c_init(const struct hy2_node *node);
 /* Обновить адрес узла-имени, если разрешённый устарел. Зовёт поток состояния модуля: getaddrinfo блокирует, а
  * в цикле рабочего блокировать нечем. Адрес-литерал не трогает. */
@@ -106,7 +106,7 @@ const char *hy2c_strerror(int rc);
 struct hy2c_status {
     int up;                     /* QUIC поднят и авторизован */
     int udp_ok;                 /* сервер принимает UDP */
-    int brutal;                 /* работает Brutal (иначе BBR) */
+    int brutal;                 /* работает Brutal (иначе BBR или Reno) */
     uint64_t brutal_bps;
     uint32_t hs_ms;             /* рукопожатие + авторизация последнего подъёма, мс */
     uint64_t rtt_us;

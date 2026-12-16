@@ -27,13 +27,13 @@
 #include "hy2.h"
 #include "memcap.h"
 
-/* Файл стал короче между измерением и чтением. У fread с защитой
+/* Размер файла изменился между измерением и чтением. У fread с защитой
  * границ другое имя в libc, поэтому подменяем только измерение. */
-static int short_read;
+static int size_delta;
 long __real_ftell(FILE *);
 long __wrap_ftell(FILE *file) {
     long len = __real_ftell(file);
-    return short_read && len > 0 ? len + 1 : len;
+    return size_delta && len > 0 ? len + size_delta : len;
 }
 
 static int g_fail;
@@ -192,6 +192,21 @@ static void test_gecko(void) {
     uint8_t bad2[] = { 0x80, 0x23, 0x01, 0x00, 0x00, 'x' };        /* один кусок — не бывает */
     nb = hy2_salamander_tx_salt(&sm, salt, w0, bad2, sizeof bad2);
     CHECK(hy2_gecko_rx(&g, back, w0, nb) == 0);
+    hy2_gecko_free(&g);
+    CHECK(!hy2_gecko_init(&g, "geckopass", 0, 0));
+    /* Два вытеснения за миллисекунду. Должны остаться последние четыре пакета. */
+    for (unsigned id = 1; id <= HY2_GECKO_SLOTS + 2; id++) {
+        f0[1] = (uint8_t)id;
+        n0 = hy2_salamander_tx_salt(&sm, salt, w0, f0, sizeof f0);
+        CHECK(!hy2_gecko_rx(&g, back, w0, n0));
+        uint64_t stamp = 0;
+        for (int k = 0; k < HY2_GECKO_SLOTS; k++)
+            if (g.slot[k].msgid == id) stamp = g.slot[k].at_ms;
+        for (int k = 0; k < HY2_GECKO_SLOTS; k++) g.slot[k].at_ms = stamp;
+    }
+    f1[1] = HY2_GECKO_SLOTS + 1;
+    n1 = hy2_salamander_tx_salt(&sm, salt, w1, f1, sizeof f1);
+    CHECK(hy2_gecko_rx(&g, back, w1, n1) == 8 && !memcmp(back, "AAAABBBB", 8));
     hy2_gecko_free(&g);
 }
 
@@ -391,6 +406,27 @@ static void test_panels(void) {
     CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"udp\"]}",&n,1,&st)==1 && n.no_tcp && !n.no_udp);
     CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"network\":[]}",&n,1,&st)==1 && !n.no_udp && !n.no_tcp);
     CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"network\":[\"tcp\",\"udp\",\"sctp\"]}",&n,1,&st));
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":true}",&n,1,&st)
+          && n.no_pmtud && !n.no_gso && !n.reno);
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":\"yes!\"}",&n,1,&st));
+    CHECK(!hy2_parse_sub(SB "},\"server_port\":443,\"disable_path_mtu_discovery\":[]}",&n,1,&st));
+    CHECK(!hy2_parse_url("hy2://p@h?disablePathMTUDiscovery=1&disableGSO=true&congestion=reno",&n)
+          && n.no_pmtud && n.no_gso && n.reno);
+    CHECK(!hy2_parse_url("hy2://p@h?disablePathMTUDiscovery=false&congestion=bbr",&n)
+          && !n.no_pmtud && !n.no_gso && !n.reno);
+    CHECK(hy2_parse_url("hy2://p@h?disableGSO=typo",&n)==1);
+    CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, disable-mtu-discovery: true}]",&n,1,&st)
+          && n.no_pmtud);
+    CHECK(!hy2_parse_url("hy2://p@h?lazy=1",&n) && n.lazy);
+    CHECK(!hy2_parse_url("hy2://p@h?lazy=false",&n) && !n.lazy);
+    CHECK(!hy2_parse_url("hy2://p@h",&n) && !n.lazy);
+    CHECK(hy2_parse_url("hy2://p@h?lazy=typo",&n)==1);
+    CHECK(hy2_parse_sub(SB "},\"server_port\":443,\"lazy\":true}",&n,1,&st) && n.lazy);
+    CHECK(hy2_parse_sub("proxies: [{type: hy2, server: h, port: 443, lazy: true}]",&n,1,&st) && n.lazy);
+    char invalid_tag[512];
+    snprintf(invalid_tag, sizeof invalid_tag, SB "},\"tag\":\"%0126dя\"}", 1);
+    CHECK(!hy2_parse_sub(invalid_tag,&n,1,&st) && st.skipped==1 &&
+          strlen(st.reasons[0].example)==126);
     #undef SB
     #define XR "{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},\"streamSettings\":{" \
                "\"finalmask\":{\"quicParams\":"
@@ -407,6 +443,17 @@ static void test_panels(void) {
     CHECK(hy2_parse_url("hy2://p@h?maxIdleTimeout=121s",&n)==1);
     CHECK(hy2_parse_url("hy2://p@h?maxStreamReceiveWindow=4294967296",&n)==1);
     CHECK(hy2_parse_url("hy2://p@h?minHopInterval=12s&maxHopInterval=7s",&n)==1);
+    CHECK(hy2_parse_sub(XR "{\"brutalUp\":\"10 Mbps\",\"congestion\":\"reno\","
+                        "\"disablePathMTUDiscovery\":true,\"disableGSO\":true}}}}",&n,1,&st)
+          && n.reno && n.no_pmtud && n.no_gso && !n.up_bps);
+    CHECK(!hy2_parse_sub("{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443,"
+                         "\"version\":\"123я\"}}",&n,1,&st) &&
+          !strcmp(st.reasons[0].reason,"hysteria версии 123 не поддержан"));
+    CHECK(!hy2_parse_sub("{\"protocol\":\"hysteria\",\"settings\":{\"address\":\"s\",\"port\":443},"
+                         "\"streamSettings\":{\"finalmask\":{\"udp\":[{\"type\":\"1234567890123456789я\"}]}}}",
+                         &n,1,&st) && !strcmp(st.reasons[0].reason,"маска 1234567890123456789 не поддержана"));
+    CHECK(!hy2_parse_sub("hy2://p@h?obfs=1234567890123456789я",&n,1,&st) &&
+          !strcmp(st.reasons[0].reason,"obfs 1234567890123456789 не поддержан"));
     #undef XR
 }
 
@@ -647,11 +694,15 @@ static void test_limits(void) {
     if (f) fclose(f);
     struct hy2_sub_stats st;
     size_t n = 0;
-    short_read = 1;
+    size_delta = 1;
     struct hy2_node *partial = hy2_load_sub(path, &n, &st);
     CHECK(!partial && !n);
     free(partial);
-    short_read = 0;
+    size_delta = -1;
+    partial = hy2_load_sub(path, &n, &st);
+    CHECK(!partial && !n);
+    free(partial);
+    size_delta = 0;
     struct hy2_node *nodes = hy2_load_sub(path, &n, &st);
     unlink(path);
     CHECK(nodes && n == 500 && st.skipped == 0);
@@ -820,6 +871,18 @@ static void test_rasm(void) {
     for(unsigned i=0;i<20;i++) { rasm_msg(&m,(uint16_t)(100+i),0,2,p1,4);CHECK(!hy2_rasm_feed(&ras,&m,100+i,0,&tot)); }
     rasm_msg(&m,100,1,2,p3,2);got=hy2_rasm_feed(&ras,&m,130,0,&tot);CHECK(!got);free(got);
     rasm_msg(&m,119,1,2,p3,2);got=hy2_rasm_feed(&ras,&m,131,0,&tot);CHECK(got&&tot==6);free(got);
+    hy2_rasm_free(&ras);
+    /* За один виток стека все датаграммы получают одно время. */
+    for (unsigned i=1; i<=HY2_RASM_MAX+1; i++) {
+        rasm_msg(&m,i,0,2,p1,4);
+        CHECK(!hy2_rasm_feed(&ras,&m,140,0,&tot));
+    }
+    rasm_msg(&m,HY2_RASM_MAX,1,2,p3,2);
+    got=hy2_rasm_feed(&ras,&m,141,0,&tot);
+    CHECK(got && tot==6); free(got);
+    rasm_msg(&m,1,1,2,p3,2);
+    got=hy2_rasm_feed(&ras,&m,141,0,&tot);
+    CHECK(!got); free(got);
     hy2_rasm_free(&ras);
     /* Reject before allocating an oversized fragment or accumulating >65507. */
     static uint8_t oversized[65508];

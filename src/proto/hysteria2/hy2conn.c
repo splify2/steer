@@ -35,8 +35,9 @@
  * (клиент вышел за объявленное окно), ждёт в сессии (up) и досылается по ACK, а не теряется: потерянное
  * внутри окна клиент повторял бы по таймауту.
  *
- * ЖИЗНЬ СОЕДИНЕНИЯ. Открывается, когда рабочий встал, и держится, сколько живёт процесс, — с потоками и
- * без: PING QUIC (keepalive, quic.c) не даёт ему умереть по сроку простоя. Прежде соединение без единого
+ * ЖИЗНЬ СОЕДИНЕНИЯ. При lazy рабочий ждёт первого разрешённого потока и после обрыва снова
+ * ждёт трафика. По умолчанию подключается при старте и держит связь всё время. PING QUIC
+ * (keepalive, quic.c) не даёт ей оборваться по сроку простоя. Прежде соединение без единого
  * потока закрывалось через минуту, и это стоило дорого (живой роутер, туннель в группе, которая выбрала
  * другой выход): переподключение раз в 1,5–3 минуты, диагностика «соединение не поднято» у здорового узла,
  * а замер задержки группы ловил рукопожатие следующего потока и прыгал втрое, переключая группу между
@@ -91,8 +92,8 @@
 /* Окна приёма, которые мы выдаём серверу, — это и есть предел памяти под очереди к клиентам.
  *
  * Очередь к клиенту (flow.ph) копит ровно то, что сервер прислал, а клиент ещё не принял, и окно
- * продлевается только за принятое (qc_stream_consumed). Поэтому во всех очередях туннеля лежит не
- * больше RX_CONN_WIN байт, у одного потока — не больше RX_STREAM_WIN: сервер, соблюдающий
+ * продлевается только за принятое (qc_stream_consumed). Поэтому во всех очередях туннеля лежит по умолчанию не
+ * больше RX_CONN_WIN байт, у одного потока — до половины: сервер, соблюдающий
  * управление потоком, сверх окна не пришлёт ни байта, а несоблюдающего ngtcp2 закрывает ошибкой
  * управления потоком. Числа взяты не с потолка, а от двух вещей:
  *   • пропускная способность на длинном пути: окно обязано вмещать «скорость × задержка» с
@@ -155,7 +156,7 @@ static void udpx_free(struct hy2_udpx *x) {
 /* Соединение рабочего потока. Всё, кроме pub (под g_mu) и атомарных полей, — только поток рабочего. */
 struct hq {
     int worker, nworkers;
-    unsigned conn_win, stream_win;
+    unsigned stream_win;            /* потолок очереди одного потока после роста окна */
     struct qc *qc;
     struct qc_tls *tls;             /* корни проверки разобраны один раз на рабочего, а не на каждый подъём */
     int state;
@@ -182,7 +183,7 @@ struct hq {
     /* Для чтения из других потоков (hy2c_status, hy2c_alive). */
     struct hy2c_status st;          /* под g_mu */
     uint64_t tx_bytes, tx_prev;     /* отправлено вверх всего / к прошлому тику STATUS_MS (только поток рабочего) */
-    uint64_t cap_bps, cur_bps;      /* предел Brutal узла после ответа сервера (0 — BBR) / доля, что стоит сейчас */
+    uint64_t cap_bps, cur_bps;      /* предел Brutal узла после ответа сервера (0 — BBR или Reno) / доля, что стоит сейчас */
     int busy;                       /* учтён в g_nbusy */
     uint64_t rx_seen;               /* сколько пакетов принял QUIC этого соединения */
     uint64_t rx_at_ms;              /* последний пакет от узла: атомарно */
@@ -272,20 +273,23 @@ const char *hy2c_strerror(int rc) {
     return "ошибка";
 }
 
-/* net1 объявляет фиксированное окно. Если указаны обе границы, стартуем с
- * начальной. На нескольких рабочих делим бюджет, сохраняя минимум протокола. */
-static unsigned window_share(unsigned initial, unsigned max, unsigned fallback, unsigned workers) {
-    if (!initial && !max) return fallback;
-    unsigned share = (initial ? initial : max) / workers;
+/* Явные окна задаются на узел. Одно значение оставляет окно фиксированным,
+ * две разные границы разрешают ngtcp2 растить его по скорости возврата кредита. */
+static unsigned window_share(unsigned bytes, unsigned workers) {
+    unsigned share = bytes / workers;
     return share < 16384 ? 16384 : share;
 }
 
-static void win_for(const struct hy2_node *n, int nworkers, unsigned *conn, unsigned *stream) {
+static void win_for(const struct hy2_node *n, int nworkers, struct qc_cfg *c) {
     unsigned workers = nworkers > 0 ? (unsigned)nworkers : 1;
-    unsigned c = RX_CONN_WIN / workers;
-    if (c < WIN_FLOOR) c = WIN_FLOOR;
-    *conn = window_share(n->init_conn, n->max_conn, c, workers);
-    *stream = window_share(n->init_stream, n->max_stream, c / 2, workers);
+    unsigned base = RX_CONN_WIN / workers;
+    if (base < WIN_FLOOR) base = WIN_FLOOR;
+    unsigned conn = n->init_conn ? n->init_conn : n->max_conn;
+    unsigned stream = n->init_stream ? n->init_stream : n->max_stream;
+    c->max_data = conn ? window_share(conn, workers) : base;
+    c->max_stream_data = stream ? window_share(stream, workers) : base / 2;
+    if (n->max_conn > conn) c->max_window = window_share(n->max_conn, workers);
+    if (n->max_stream > stream) c->max_stream_window = window_share(n->max_stream, workers);
 }
 
 static int resolve_ip(const struct hy2_node *n, char *ip, size_t cap) {
@@ -341,6 +345,8 @@ void hy2c_refresh_addr(void) {
 
 int hy2c_init(const struct hy2_node *node) {
     g_node = node;
+    /* Сохранять последний адрес при сбое DNS можно лишь в пределах одного узла. */
+    g_ip.ip[0] = 0;
     g_down_warned = 0;
     if (addr_store() != 0)
         fprintf(stderr, LOG_W2 "hysteria2: адрес узла %s не разрешился — соединения не будет, пока он не "
@@ -361,7 +367,7 @@ struct obfs_state {
  * без неё сервер отверг бы как чужой трафик, и узел «молча не работал» без причины. */
 static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
                      struct obfs_state *ob, uint32_t mark, int mark_req,
-                     unsigned conn_win, unsigned stream_win, struct qc_tls *tls) {
+                     int nworkers, struct qc_tls *tls) {
     memset(c, 0, sizeof *c);
     c->host = ip;
     c->port = n->port;
@@ -380,16 +386,18 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     if (n->extra_n) c->insecure = 1;    /* сам список проверяем в auth_begin, до передачи пароля */
     else if (n->has_pin) c->pin_sha256 = n->pin;
     else c->tls = tls;                  /* с отпечатком цепочка не проверяется — свой контекст без корней */
-    /* Скорость: заданный up включает Brutal сразу, без него — BBR. Ответ сервера на авторизацию
-     * может это изменить (apply_cc). */
-    c->brutal_bps = n->up_bps;
-    c->bbr = n->up_bps == 0;
+    /* При выборе Reno начинаем с него: после /auth ngtcp2 умеет
+     * переключиться на Brutal, а обратно только на BBR. */
+    c->reno = n->reno;
+    c->brutal_bps = n->reno ? 0 : n->up_bps;
+    c->bbr = !n->reno && !n->up_bps;
+    c->no_pmtud = n->no_pmtud;
+    c->no_gso = n->no_gso;
     c->datagram_max = 1500;
     c->idle_ms = idle_ms(n);
     c->keepalive_ms = ping_ms(n);
     c->flow_manual = 1;
-    c->max_data = conn_win;
-    c->max_stream_data = stream_win;
+    win_for(n, nworkers, c);
     c->sock_mark = mark;
     c->mark_required = mark_req;
     memset(ob, 0, sizeof *ob);
@@ -409,12 +417,8 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     if (n->hop_n) {
         c->hop_n = n->hop_n;
         c->hop_ms = n->hop_s * 1000u;
-        if (n->hop_max_s > n->hop_s) {
-            /* В net1 интервал один на соединение. Рабочие выбирают его независимо. */
-            uint32_t r;
-            if (getrandom(&r, sizeof r, 0) == sizeof r)
-                c->hop_ms += r % ((n->hop_max_s - n->hop_s) * 1000u + 1);
-        }
+        c->hop_max_ms = n->hop_max_s * 1000u;
+        c->hop_rebind = 1;
         memcpy(c->hop, n->hop, sizeof c->hop);
     }
     return 0;
@@ -483,23 +487,19 @@ static int auth_feed(uint8_t *buf, size_t *used, size_t cap, const uint8_t *d, s
     return -1;
 }
 
-/* Применить ответ сервера к перегрузке. Возвращает скорость Brutal, с которой соединение работает
- * дальше (0 — BBR).
- *
- * Правило ядра hysteria2 (core/client/client.go): сервер ответил `auto` (у него ignoreClientBandwidth)
- * — BBR; иначе Brutal на меньшую из «своя скорость» и «предел приёма сервера», причём предел 0
- * значит «без предела» и остаётся своя скорость. При пределе 0 тот же
- * выбор у Xray-core (transport/internet/hysteria/dialer.go). Начинали
- * с Brutal на своём up или с BBR без up, поэтому меняем только при
- * расхождении. */
+/* При auto или без up остаётся алгоритм узла. Иначе выбираем меньшую из
+ * скоростей клиента и сервера, ноль у сервера означает отсутствие предела. */
 static uint64_t apply_cc(struct qc *q, const struct hy2_node *n, const struct hy2_auth_resp *r) {
-    if (!n->up_bps) return 0;                                /* уже BBR */
+    uint64_t start = n->reno ? 0 : n->up_bps;
     uint64_t want = r->rx_auto ? 0 : ((r->rx == 0 || r->rx > n->up_bps) ? n->up_bps : r->rx);
-    if (want == n->up_bps) return want;
+    if (want == start) return want;
     if (qc_set_cc(q, want) != 0) {
-        fprintf(stderr, LOG_W2 "hysteria2: сервер просит %s, а сменить перегрузку на ходу не вышло — "
-                        "остаётся Brutal на up узла\n", want ? "меньшую скорость" : "BBR");
-        return n->up_bps;
+        if (n->reno)
+            fprintf(stderr, LOG_W2 "hysteria2: перейти на Brutal после авторизации не вышло — остаётся Reno\n");
+        else
+            fprintf(stderr, LOG_W2 "hysteria2: сервер просит %s, а сменить перегрузку на ходу не вышло — "
+                            "остаётся Brutal на up узла\n", want ? "меньшую скорость" : "BBR");
+        return start;
     }
     return want;
 }
@@ -577,9 +577,7 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
     }
     struct obfs_state ob;
     struct qc_cfg c;
-    unsigned conn, stream;
-    win_for(n, 1, &conn, &stream);
-    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, conn, stream, NULL) != 0) {
+    if (make_cfg(n, ip, &c, &ob, g_mark, g_mark_req, 1, NULL) != 0) {
         snprintf(why, why_n, "обфускация Gecko: размеры пакетов заданы неверно (min %u, max %u)",
                  n->gecko_min, n->gecko_max);
         return -1;
@@ -615,8 +613,9 @@ static int probe(const struct hy2_node *n, int timeout_s, char *why, size_t why_
         ret = 0;
         if (hs_ms) *hs_ms = (int)(mono_ms() - t0);
     }
-    if (!ret) why[0] = '\0';
-    else snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
+    if (!ret) {
+        if (why_n) why[0] = '\0';
+    } else snprintf(why, why_n, "%s", pr->why[0] ? pr->why : "узел не ответил");
     if (!pr->closed) qc_close(pr->q, 0x100);
     qc_free(pr->q);
     hy2_gecko_free(&ob.gk);
@@ -1213,7 +1212,7 @@ static void auth_data(struct hq *h, const uint8_t *d, size_t n, int fin) {
     char who[24] = "";
     if (h->nworkers > 1) snprintf(who, sizeof who, " [рабочий %d]", h->worker);
     fprintf(stderr, LOG_I2 "hysteria2: узел %s принял авторизацию за %u мс (%s%s%s%s)%s\n",
-            g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : "BBR",
+            g_node->name, (unsigned)h->st.hs_ms, eff ? "Brutal" : g_node->reno ? "Reno" : "BBR",
             h->st.udp_ok ? ", UDP" : ", без UDP", g_node->obfs == 2 ? ", Gecko" : g_node->obfs ? ", Salamander" : "",
             g_node->hop_n ? ", прыжки по портам" : "", who);
     start_waiting(h);
@@ -1423,6 +1422,7 @@ static const struct qc_ops G_OPS = {
 /* Следующая попытка поднять соединение без потока: сразу после обрыва — через секунду, после
  * отказа подъёма — с удвоенной паузой, до BG_MAX_MS. */
 static void bg_schedule(struct hq *h, int failed) {
+    if (g_node->lazy) return;
     if (!failed) h->bg_ms = RETRY_MS;
     else h->bg_ms = h->bg_ms ? (h->bg_ms * 2 > BG_MAX_MS ? BG_MAX_MS : h->bg_ms * 2) : RETRY_MS;
     h->bg_try_ms = now_ms() + h->bg_ms;
@@ -1447,7 +1447,7 @@ static int connect_now(struct hq *h) {
     struct qc_cfg c;
     h->ob = calloc(1, sizeof *h->ob);
     if (!h->ob) { set_err(h, "нет памяти"); h->next_try_ms = now_ms() + RETRY_MS; bg_schedule(h, 1); return -1; }
-    if (make_cfg(g_node, ip, &c, h->ob, g_mark, g_mark_req, h->conn_win, h->stream_win, h->tls) != 0) {
+    if (make_cfg(g_node, ip, &c, h->ob, g_mark, g_mark_req, h->nworkers, h->tls) != 0) {
         set_err(h, "обфускация Gecko: размеры пакетов заданы неверно (min %u, max %u)",
                 g_node->gecko_min, g_node->gecko_max);
         ob_drop(h);
@@ -1455,6 +1455,7 @@ static int connect_now(struct hq *h) {
         bg_schedule(h, 1);
         return -1;
     }
+    h->stream_win = (unsigned)(c.max_stream_window ? c.max_stream_window : c.max_stream_data);
     h->dead = 0;
     h->dead_why[0] = '\0';
     h->hs_start_ms = now_ms();
@@ -1561,8 +1562,7 @@ void hy2c_loop_start(int worker, int nworkers) {
     }
     h->worker = worker;
     h->nworkers = nworkers;
-    win_for(g_node, nworkers, &h->conn_win, &h->stream_win);
-    h->want_up = 1;                     /* соединение — сразу: первый поток клиента не платит за рукопожатие */
+    h->want_up = !g_node->lazy;         /* при lazy первый разрешённый поток сам вызовет connect_now */
     h->bg_try_ms = 0;
     if (!g_node->has_pin) {
         h->tls = qc_tls_new(g_node->insecure, NULL, 0, tls_cert_roots());   /* корни — как в make_cfg */
@@ -1623,8 +1623,8 @@ void hy2c_loop_poll(int ready) {
             fprintf(stderr, LOG_W2 "hysteria2: узел %s не принял соединение: %s%s\n", g_node->name, why, who);
         teardown(h, why);
         /* Пауза перед повтором — только после провала подъёма или обрыва; своё закрытие
-         * поднятого соединения повтора не ждёт. Без потока соединение поднимается снова само
-         * (bg_schedule): туннель держит связь с узлом всё время, а не по первому потоку. */
+         * поднятого соединения повтора не ждёт. Фоновый повтор нужен только
+         * при выключенном lazy. */
         h->next_try_ms = (wasup && reason == QC_CLOSE_LOCAL) ? 0 : now + RETRY_MS;
         bg_schedule(h, !wasup);
         h->dead_why[0] = '\0';

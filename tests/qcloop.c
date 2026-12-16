@@ -40,7 +40,26 @@
 
 #ifdef QC_FAULT_TEST
 #include <sys/epoll.h>
+#include <sys/random.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <ngtcp2/ngtcp2.h>
+/* Снимаем настройки на входе в настоящую библиотеку. */
+static ngtcp2_settings settings;
+extern __typeof__(ngtcp2_conn_client_new_versioned) __real_ngtcp2_conn_client_new_versioned;
+int __wrap_ngtcp2_conn_client_new_versioned(
+    ngtcp2_conn **conn, const ngtcp2_cid *dcid, const ngtcp2_cid *scid, const ngtcp2_path *path,
+    uint32_t version, int cv, const ngtcp2_callbacks *cb, int sv, const ngtcp2_settings *st,
+    int pv, const ngtcp2_transport_params *tp, const ngtcp2_mem *mem, void *ud) {
+    settings = *st;
+    return __real_ngtcp2_conn_client_new_versioned(conn,dcid,scid,path,version,cv,cb,sv,st,pv,tp,mem,ud);
+}
+static int no_gso_fd = -1, gso_calls;
+extern __typeof__(sendmsg) __real_sendmsg;
+ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (fd == no_gso_fd && msg->msg_controllen) gso_calls++;
+    return __real_sendmsg(fd,msg,flags);
+}
 static int dg_error, count_filter_buffers;
 extern __typeof__(ngtcp2_conn_writev_datagram_versioned) __real_ngtcp2_conn_writev_datagram_versioned;
 ngtcp2_ssize __wrap_ngtcp2_conn_writev_datagram_versioned(
@@ -314,11 +333,18 @@ static void scenario_echo(const char *tag, uint64_t cli_brutal, int gso, int gro
     cfg_default(&cfg, port);
     cfg.datagram_max = 1200;
     cfg.brutal_bps = cli_brutal;
+    cfg.no_gso = gso == 0;
     rc = qc_open(&cfg, &cli_ops, &c, &c.q);
     snprintf(nm, sizeof nm, "%s: qc_open", tag);
     check(nm, 0, rc);
     if (rc) { qc_free(s.q); return; }
-    if (gso >= 0) { qc_io_force(c.q, gso, gro); qc_io_force(s.q, gso, gro); }
+    if (gso >= 0) {
+        if (gro >= 0) qc_io_force(c.q, gso, gro);
+        qc_io_force(s.q, gso, gro);
+    }
+#ifdef QC_FAULT_TEST
+    if (!gso && gro < 0) no_gso_fd = qc_fd(c.q);
+#endif
     snprintf(nm, sizeof nm, "%s: рукопожатие TLS 1.3 + ALPN + проверка сертификата", tag);
     check(nm, 1, pump(&s, &c, c_hs, 5000));
     snprintf(nm, sizeof nm, "%s: клиент знает, что рукопожатие завершено", tag);
@@ -457,8 +483,142 @@ static void close_on_hs(void *u) {
     check("CONNECTION_CLOSE отправляется после выхода из колбэка", 1, before.tx_calls == after.tx_calls);
 }
 
+#ifdef QC_FAULT_TEST
+/* До первого PTO успеваем проверить несколько смен порта без пауз и без
+ * зависимости от генератора. Оба сокета слушаем через внешний poll. */
+static int hop_fds[16], hop_count, hop_fail, hop_rx;
+static int hop_delay, hop_random = -1;
+extern __typeof__(clock_gettime) __real_clock_gettime;
+int __wrap_clock_gettime(clockid_t id, struct timespec *t) {
+    int rc = __real_clock_gettime(id,t);
+    if (!rc && id == CLOCK_MONOTONIC) {
+        t->tv_nsec += hop_delay * 1000000L;
+        if (t->tv_nsec >= 1000000000L) { t->tv_sec++; t->tv_nsec -= 1000000000L; }
+    }
+    return rc;
+}
+extern __typeof__(getrandom) __real_getrandom;
+ssize_t __wrap_getrandom(void *p, size_t n, unsigned flags) {
+    if (hop_random < 0 || n != 4) return __real_getrandom(p,n,flags);
+    uint32_t v = (uint32_t)hop_random;
+    memcpy(p,&v,sizeof v);
+    return sizeof v;
+}
+static int prepare_hop(void *ctx, int fd) {
+    (void)ctx;
+    if (hop_count < 16) hop_fds[hop_count++] = fd;
+    return hop_fail;
+}
+static size_t read_hop(void *ctx, uint8_t *dst, const uint8_t *d, size_t n) {
+    (void)ctx; (void)dst;
+    if (n == 1 && *d == 42) hop_rx++;
+    return 0;
+}
+static int hop_port(int fd) {
+    struct sockaddr_in a;
+    socklen_t len = sizeof a;
+    return getsockname(fd,(struct sockaddr *)&a,&len) ? -1 : ntohs(a.sin_port);
+}
+static void test_hop(void) {
+    struct srv s;
+    struct cli c = {0};
+    struct qc_cfg cfg;
+    uint16_t port;
+    if (start_srv(&s,0,0,&port)) exit(1);
+    cfg_default(&cfg,port);
+    cfg.hop_n = 1;
+    cfg.hop[0] = cfg.hop[1] = port;
+    cfg.hop_ms = 80;
+    cfg.hop_max_ms = 160;
+    cfg.hop_rebind = 1;
+    cfg.filter = &(struct qc_filter){.rx=read_hop};
+    qc_set_socket_prepare(prepare_hop,NULL);
+    hop_random = 0;
+    if (qc_open(&cfg,&cli_ops,&c,&c.q)) exit(1);
+    struct pollfd watch = {.fd=qc_fd(c.q),.events=POLLIN};
+    int old = hop_port(hop_fds[0]);
+    check("прыжок входит в срок ожидания QUIC", 1, qc_timeout_ms(c.q) <= 80);
+    hop_random = 80;
+    hop_delay = 85;
+    qc_on_timer(c.q);
+    check("таймер меняет сокет без отправки", 2, hop_count);
+    check("новый локальный порт", 1, hop_count == 2 && hop_port(hop_fds[1]) > 0 && hop_port(hop_fds[1]) != old);
+    check("дескриптор ожидания постоянный", watch.fd, qc_fd(c.q));
+    struct sockaddr_in a = {.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK),.sin_port=htons(old)};
+    if (sendto(qc_fd(s.q),"*",1,0,(struct sockaddr *)&a,sizeof a) != 1) exit(1);
+    check("предыдущий порт будит внешний цикл", 1, poll(&watch,1,100));
+    qc_on_readable(c.q);
+    check("поздний пакет принят один раз", 1, hop_rx);
+    check("готовность снята", 0, poll(&watch,1,0));
+    hop_delay = 180;
+    qc_on_timer(c.q);
+    check("второй период длиннее первого", 2, hop_count);
+    hop_delay = 250;
+    hop_random = 0;
+    qc_on_timer(c.q);
+    check("второй прыжок", 3, hop_count);
+    check("первый сокет больше не нужен", -1, hop_port(hop_fds[0]));
+    hop_fail = 1;
+    hop_delay = 335;
+    qc_on_timer(c.q);
+    check("третий интервал снова короткий", 4, hop_count);
+    check("отказ подготовки сохраняет текущий сокет", 1,
+          hop_count == 4 && hop_port(hop_fds[2]) > 0 && hop_port(hop_fds[3]) == -1);
+    hop_fail = 0;
+    fail_add = 1;
+    hop_delay = 420;
+    qc_on_timer(c.q);
+    fail_add = 0;
+    check("отказ epoll пропускает прыжок без утечки", 1,
+          hop_count == 5 && hop_port(hop_fds[2]) > 0 && hop_port(hop_fds[4]) == -1);
+    hop_delay = 505;
+    qc_run(c.q,0);
+    check("следующая попытка из qc_run", 6, hop_count);
+    qc_free(c.q);
+    for (int i = 0; i < hop_count; ++i) check("сокет закрыт", -1, fcntl(hop_fds[i],F_GETFD));
+    check("дескриптор ожидания закрыт", -1, fcntl(watch.fd,F_GETFD));
+    hop_random = -1;
+    hop_delay = 0;
+    qc_set_socket_prepare(NULL,NULL);
+    cfg.hop_max_ms = 1;
+    check("перевёрнутый диапазон интервалов", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+    qc_free(c.q);
+    qc_free(s.q);
+}
+#endif
+
 int main(void) {
 #ifdef QC_FAULT_TEST
+    test_hop();
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 65535, 0, &port)) return 1;
+        cfg_default(&cfg,port);
+        cfg.max_data = cfg.max_stream_data = 16384;
+        cfg.max_window = 20u << 20;
+        cfg.max_stream_window = 8u << 20;
+        cfg.reno = cfg.no_pmtud = 1;
+        cfg.datagram_max = 1500;
+        if (qc_open(&cfg,&cli_ops,&c,&c.q)) return 1;
+        check("ngtcp2: потолок окна соединения", 20u << 20, settings.max_window);
+        check("ngtcp2: потолок окна потока", 8u << 20, settings.max_stream_window);
+        check("ngtcp2: Reno", NGTCP2_CC_ALGO_RENO, settings.cc_algo);
+        check("ngtcp2: отключение проб MTU", 1, settings.no_pmtud);
+        check("рукопожатие с Reno", 1, pump(&s,&c,c_hs,3000));
+        check("без PMTU размер пути остаётся 1200", 1156, qc_datagram_max(c.q));
+        qc_free(c.q);
+        cfg.max_window = 16383;
+        check("потолок меньше начального окна", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        cfg.max_window = 0;
+        cfg.max_stream_window = UINT64_MAX;
+        check("потолок больше целого QUIC", QC_EINVAL, qc_open(&cfg,&cli_ops,&c,&c.q));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
     {
         struct srv s;
         struct cli c = {0};
@@ -498,6 +658,7 @@ int main(void) {
         check("ошибка ngtcp2 при отправке датаграммы закрывает соединение", QC_ECLOSED,
               qc_datagram_send(c.q, data, 32));
         check("закрытие сообщено приложению", 1, c.closed);
+        check("закрытое соединение не обещает места для датаграмм", 0, qc_datagram_max(c.q));
         dg_error = 0;
         qc_free(c.q);
         qc_free(s.q);
@@ -572,6 +733,9 @@ int main(void) {
         check("короткий файл корней не требует мегабайта", 1, tls != NULL);
         qc_tls_free(tls);
     }
+    scenario_echo("запрет GSO в настройках", 0, 0, -1);
+    check("с no_gso не запрашиваем UDP_SEGMENT", 0, gso_calls);
+    no_gso_fd = -1;
     fail_large_rx = 1;
     scenario_echo("GRO при нехватке памяти", 0, 1, 1);
     fail_large_rx = 0;
@@ -617,6 +781,21 @@ int main(void) {
         qc_free(c.q);
     }
 
+    /* Сервер разрешил датаграммы, клиент выключил. */
+    {
+        struct srv s;
+        struct cli c = {0};
+        struct qc_cfg cfg;
+        uint16_t port;
+        if (start_srv(&s, 1200, 0, &port)) return 1;
+        cfg_default(&cfg, port);
+        cfg.datagram_max = 0;
+        if (qc_open(&cfg, &cli_ops, &c, &c.q) || !pump(&s, &c, c_hs, 5000)) return 1;
+        check("клиент отключил датаграммы", 0, qc_datagram_max(c.q));
+        check("локальный запрет отправки", QC_ETOOBIG, qc_datagram_send(c.q, (const uint8_t *)"x", 1));
+        qc_free(c.q);
+        qc_free(s.q);
+    }
     /* Сервер без датаграмм. */
     {
         struct srv s;
