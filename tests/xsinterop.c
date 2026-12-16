@@ -23,14 +23,57 @@ int xs_interop_route(struct xs_session *, const struct xs_conf *, const uint8_t 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "отказ, строка %d\n", __LINE__); return 1; } } while (0)
 #ifdef XS_MEMORY
 #include <stdatomic.h>
+#include "xscmd.h"
 #include "xslink.h"
 extern int test_protect(void *,int);
 static struct xs_fd_control *ctl;
 static const char *destination;
 static int progress;
 static struct xs_fd_stats measured;
+static atomic_int path_seen;
+/* Проверяем согласованный режим, а не только успешную доставку пакета. */
+int __real_xs_upgrade(struct xs_stream *,struct xs_hs *,const struct xs_trust *,
+                      struct xs_channel *,struct tls13_keys *,struct tls13_keys *);
+int __wrap_xs_upgrade(struct xs_stream *st,struct xs_hs *hs,const struct xs_trust *t,
+                      struct xs_channel *ch,struct tls13_keys *tx,struct tls13_keys *rx) {
+    unsigned flags=hs->peer.flags;
+    int rc=__real_xs_upgrade(st,hs,t,ch,tx,rx);
+    const char *path=getenv("XS_TEST_PATH_BITS");
+    if (!rc && path && ch->mask==XS_TUN) {
+        if (ch->mode!=XS_PATH || (flags & (XS_FLAG_PATH|XS_FLAG_SWITCH|0x02))!=strtoul(path,NULL,0)
+            || ch->switches!=!!(flags & XS_FLAG_SWITCH)) {
+            fprintf(stderr,"IK: flags=%02x, mode=%d, XSW1=%d\n",flags,ch->mode,ch->switches);
+            abort();
+        }
+        path_seen=1;
+    }
+    return rc;
+}
+static int agreed(const char *feature) {
+    const char *off=getenv("XS_TEST_WITHOUT");
+    return !off || strcmp(off,feature)!=0;
+}
+int __real_xs_datagram_seal(struct xs_datagrams *,uint8_t *,size_t);
+int __wrap_xs_datagram_seal(struct xs_datagrams *d,uint8_t *p,size_t n) {
+    const char *mtu=getenv("XS_TEST_MTU");
+    if (mtu && d->service==1 && atoi(mtu)>1200) {
+        if (!agreed("DATAGRAM") || d->wide || !n || n>1100 ||
+            (p[16]>>4!=4 && (!agreed("classes") || p[16]!=8))) {
+            fprintf(stderr,"несогласованный DATAGRAM, длина %zu, тип %02x\n",n,n?p[16]:0);
+            abort();
+        }
+    }
+    return __real_xs_datagram_seal(d,p,n);
+}
 static void capture_stats(void *arg,const struct xs_fd_stats *s) {
     (void)arg;
+    const char *mtu=getenv("XS_TEST_MTU");
+    if (mtu && s->up && s->quic && (s->datagram!=agreed("DATAGRAM") ||
+        s->classes!=agreed("classes") || s->mtu!=atoi(mtu))) {
+        fprintf(stderr,"QUIC, MTU %d (ожидался %s), DATAGRAM %d, классы %d\n",
+                s->mtu,mtu,s->datagram,s->classes);
+        abort();
+    }
     measured=*s;
 }
 static _Atomic int saved;
@@ -63,11 +106,13 @@ static void observe(void *arg,const struct xs_fd_stats *s) {
     }
     if (!s->up || !s->mtu) return;
     if (progress==1 && !strcmp(s->node,"paris.test.xst")) {
-        if (s->requested) abort();
+        if (s->requested || strcmp(s->last_switch_reason,"manual") ||
+            !s->last_switch_ms || s->last_switch_conn || s->pinned) abort();
         if (s->channel_until<renewed-900) short_lived=1;
     }
     if (!s->classes || !s->certificate_until || s->quic) abort();
     if (!progress && s->requested==30000 && s->mode==2 && s->target==20000 && s->bulk) {
+        if (!s->pinned || s->last_switch_ms || *s->last_switch_reason) abort();
         renewed=s->certificate_until+900;
         if (!xs_fd_select(ctl,"ZZ") || xs_fd_select(ctl,"FR")) abort();
         progress=1;
@@ -99,7 +144,8 @@ static int chain(const char *file,const char *out) {
     REQUIRE(xs_fd_nodes(raw,n,visit_node,&seen)==2 && seen==3);
     struct xs_fd_events e={.stats=observe,.profile=persist,.log=journal,.cache_dir=getenv("XS_CACHE")};
     ctl=xs_fd_new();
-    REQUIRE(ctl && xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
+    REQUIRE(ctl && !xs_fd_initial(ctl,"home.test.xst"));
+    REQUIRE(xs_run_fd_ex(&o,raw,n,ctl,&e)==3 && progress==2 && saved);
     REQUIRE(short_lived && extended==1 && logged==1 && revoked);
     xs_fd_free(ctl);
     return 0;
@@ -107,6 +153,8 @@ static int chain(const char *file,const char *out) {
 #endif
 int main(int argc, char **argv) {
 #ifdef XS_MEMORY
+    if (argc==4 && !strcmp(argv[1],"revocations"))
+        return cmd_xsteer_service(argv[2],NULL,argv[3],1);
     if (argc==4 && !strcmp(argv[1],"chain")) return chain(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"guest")) {
         char link[XS_INVITE_MAX+2];
@@ -153,6 +201,7 @@ int main(int argc, char **argv) {
             REQUIRE(measured.drops.kernel==7 && measured.dropped==7);
 #endif
             REQUIRE(measured.resets==0);
+            REQUIRE(!getenv("XS_TEST_PATH_BITS") || path_seen);
         } else REQUIRE(!xs_run_fd(&options,raw,off+got));
         close(tun[0]);
         close(tun[1]);

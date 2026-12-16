@@ -81,6 +81,10 @@ src = src[:begin] + """
 src = src.replace('var runErr error', 'child.Close()\n var runErr error')
 src = src.replace("127.0.0.1:12345", "127.0.0.1:12346")
 src = src.replace('net.Dial("tcp", addr)', 'accept()')
+# Локальное эхо lossless заменено парой в service/lossless.go.
+begin = src.index('if side == "client" {', src.index('lossPort := 0'))
+end = src.index('resolverPort := 0', begin)
+src = src[:begin] + 'lossPort = 5355\n}\n' + src[end:]
 # Остановить цикл TUN после доставки пакета и первого отчёта xlink.
 src = src.replace('d.packets = append(d.packets, bytes.Clone(b))',
     """d.packets = append(d.packets, bytes.Clone(b))
@@ -151,6 +155,23 @@ func (p perfPacket) ReadFrom(b []byte)(int,net.Addr,error){
     n,e:=p.Read(b)
     return n,p.memoryPacket.LocalAddr(),e
 }
+// Вносим потери только во внешний QUIC, без подмены оценок или решений клиента.
+type lossyPacket struct { memoryPacket; in, out int }
+func (p *lossyPacket) ReadFrom(b []byte)(int,net.Addr,error){
+    for {
+        n,a,e:=p.memoryPacket.ReadFrom(b)
+        if e!=nil || n<1000 {return n,a,e}
+        p.in++
+        if p.in%67!=0 {return n,a,e}
+    }
+}
+func (p *lossyPacket) WriteTo(b []byte, a net.Addr)(int,error){
+    if len(b)>=1000 {
+        p.out++
+        if p.out%67==0 {return len(b),nil}
+    }
+    return p.memoryPacket.WriteTo(b,a)
+}
 type timedPacket struct { data []byte; due time.Time }
 type delayedPacket struct { memoryPacket; delay time.Duration; tx chan timedPacket; done chan struct{} }
 func (p delayedPacket) WriteTo(b []byte,_ net.Addr)(int,error) {
@@ -187,7 +208,9 @@ func init() {
         t.Cleanup(func(){parent.Close()})
         if quic {
             transport.TestSocket=memoryPacket{parent}
-            if delay>0 {
+            if os.Getenv("XS_PERF_XLOSS")=="loss" {
+                transport.TestSocket=&lossyPacket{memoryPacket:memoryPacket{parent}}
+            } else if delay>0 {
                 p:=delayedPacket{memoryPacket{parent},delay,make(chan timedPacket,4096),make(chan struct{})}
                 transport.TestSocket=p
                 t.Cleanup(func(){close(p.done)})
@@ -209,6 +232,41 @@ func init() {
                         '-run', os.environ.get('XS_PERF_RUN','^TestSteerPerf$'), './hub'], cwd=root, check=True)
         raise SystemExit(0)
 
+    # Через QUIC идут настоящие DATAGRAM. Только локальный UDP-сервер
+    # заменён эхом в памяти. Не меняем ни согласование, ни проверку кадров.
+    loss = root / 'service/lossless.go'
+    code = loss.read_text()
+    begin = code.index('a := &net.UDPAddr')
+    end = code.index('keys, e := s.Datagrams()', begin)
+    lsrc = path.with_name('lossless.go')
+    lsrc.write_text(code[:begin] + """
+    a,b := net.Pipe()
+    sock := echoSocket{a}
+    defer sock.Close()
+    go func() {
+        defer b.Close()
+        var buf [noise.DatagramMax]byte
+        for {
+            n,e:=b.Read(buf[:])
+            if e!=nil {return}
+            if _,e=b.Write(buf[:n]); e!=nil {return}
+        }
+    }()
+    """ + code[end:] + """
+type echoSocket struct { net.Conn }
+func (s echoSocket) WriteToUDP(p []byte, _ *net.UDPAddr) (int,error) { return s.Write(p) }
+func (s echoSocket) ReadFromUDP(p []byte) (int,*net.UDPAddr,error) {
+    n,e:=s.Read(p)
+    return n,nil,e
+}
+""")
+    mapping = json.loads(overlay.read_text())
+    mapping['Replace'][str(loss)] = str(lsrc)
+    mapping['Replace'][str(root / 'hub/steer_service_test.go')] = str(Path('tests/xsservice.go.in').resolve())
+    overlay.write_text(json.dumps(mapping))
+    subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
+                    '-run', '^TestLosslessAfterDenial$', './hub'], cwd=root, check=True)
+
     cases = 'ok|named|wrongname|meter|link|list|pending|down|foreign|revoke|intermediate|expired'
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInterop$/tcp/./^(' + cases + ')$', './hub'], cwd=root, check=True)
@@ -221,16 +279,53 @@ func init() {
     print("QUIC и QUIC DATAGRAM на пакетной паре",flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v', '-failfast',
                     '-run', '^TestInterop$/quic/./^(ok|named|wrongname|meter|probe|link|list|down|loss)$',
-                    '-skip', '^TestInterop$/quic/client/loss$', './hub'],cwd=root,
+                    './hub'],cwd=root,
                    env=dict(os.environ,XS_DG_STALL='1'),check=True)
 
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInteropRun$', './hub'],cwd=root,check=True)
 
+    stream = root / 'hub/stream.go'
+    wide = 'XLoss: true' in stream.read_text()
     print("xs_run_fd с хабом Go, TLS и QUIC DATAGRAM",flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',
                     '-run', '^TestInterop$/^(tcp|quic)$/client/^ok$', './hub'],
-                   cwd=root,env=dict(os.environ,XS_TEST_FD='1',XS_TEST_TLS='1'),check=True)
+                   cwd=root,env=dict(os.environ,XS_TEST_FD='1',XS_TEST_TLS='1',
+                                     XS_TEST_MTU='1200' if wide else '1439'),check=True)
+
+    # Отдельно исключаем каждую возможность ответа IK. Бит Path остаётся.
+    if wide:
+        hub = stream.read_text()
+        legacy = path.with_name('legacy.go')
+        settings = json.loads(overlay.read_text())
+        settings['Replace'][str(stream)] = str(legacy)
+        old = path.with_name('legacy.json')
+        old.write_text(json.dumps(settings))
+
+        def quic_variant(source, mtu, **options):
+            legacy.write_text(source)
+            subprocess.run(['go', 'test', '-overlay', str(old), '-count=1', '-v',
+                            '-run', '^TestInterop$/quic/client/^ok$', './hub'], cwd=root,
+                           env=dict(os.environ, XS_TEST_FD='1', XS_TEST_MTU=mtu,
+                                    **options), check=True)
+
+        for option, before, after in [
+            ('XLD1', 'XLoss: true', 'XLoss: false'),
+            ('classes', 'hs.ClassFlag = noise.FlagClasses', 'hs.ClassFlag = 0'),
+            ('DATAGRAM', 'TunDatagrams: outerUntil == 0', 'TunDatagrams: false && outerUntil == 0'),
+        ]:
+            print("xs_run_fd с хабом QUIC без", option, flush=True)
+            assert before in hub
+            quic_variant(hub.replace(before, after), '1439', XS_TEST_WITHOUT=option)
+
+        # Два прежних ответа IK. Не трогаем XLD1, классы или DATAGRAM.
+        offer = 'hs.PathFlag = noise.FlagPath | xlink.FlagSwitch'
+        if offer in hub:
+            for bits in ('0x40', '0x42'):
+                print('xs_run_fd, QUIC, Path без XSW1, маска', bits, flush=True)
+                source = hub.replace(offer, 'hs.PathFlag = ' + bits).replace(
+                    'hs.ReconnectIP = p.ip', '// only explicit flags in this test')
+                quic_variant(source, '1200', XS_TEST_PATH_BITS=bits)
 
     print("xs_run_fd в auto при отсутствии ответов UDP", flush=True)
     subprocess.run(['go', 'test', '-overlay', str(overlay), '-count=1', '-v',

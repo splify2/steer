@@ -90,17 +90,27 @@ struct xs_payload {
 #define XS_FLAG_SPLIT 0x08
 /* Только в ответе хаба. В запросе младшие биты задают номер соединения. */
 #define XS_FLAG_RECEIVE 0x01
+#define XS_FLAG_SWITCH 0x04
 #define XS_FLAG_PROVIDER 0x10
 #define XS_FLAG_DATAGRAM 0x20
-#define XS_FLAG_PATH 0x40
+#define XS_FLAG_PATH 0x40    /* только msg2 */
+#define XS_FLAG_XLOSS 0x40   /* только msg1 */
+#define XS_XLOSS_MTU 1200
 #define XS_FLAG_CLASSES 0x80
+
+/* 0x40 ответа остаётся Path. Резерв входит в проверенный транскрипт. */
+static inline int xs_xloss_agreed(int offered,const struct xs_payload *peer,const uint8_t *marker) {
+    const unsigned required=XS_FLAG_PROVIDER|XS_FLAG_DATAGRAM|XS_FLAG_CLASSES;
+    return offered && (peer->flags&required)==required && peer->mtu && peer->mtu<=XS_XLOSS_MTU &&
+           marker[0]=='X' && marker[1]=='L' && marker[2]=='D' && marker[3]=='1';
+}
 
 /* Объявил ли пир, что собирает разрезанные записи (XS_FLAG_SPLIT в его нагрузке). */
 static inline int xs_peer_splits(const struct xs_payload *p) { return (p->flags & XS_FLAG_SPLIT) != 0; }
 
 /* Состояние рукопожатия. Живёт от начала до Split и затирается сразу после. */
 struct xs_hs {
-    uint8_t provider_flag, path_flag;
+    uint8_t provider_flag, path_flag, xloss;
     uint8_t h[32];           /* транскрипт */
     uint8_t ck[32];          /* цепочка ключей */
     uint8_t k[32];           /* текущий ключ шага */

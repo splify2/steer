@@ -28,6 +28,7 @@ LIBSTEER_NGTCP2 {
     ngtcp2_conn_read_pkt_versioned;
     ngtcp2_conn_set_cc_brutal;
     ngtcp2_conn_set_keep_alive_timeout;
+    ngtcp2_conn_set_packet_observer;
     ngtcp2_conn_set_tls_native_handle;
     ngtcp2_conn_shutdown_stream;
     ngtcp2_conn_tls_early_data_rejected;

@@ -127,6 +127,12 @@ func perfDirection(t *testing.T, direction string) {
 		{"datagram", "quic", 1024, 2}, {"stream", "quic", 1360, 2}, {"tls", "tcp", 1360, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Опциональная проверка TCP в пределах XLD1, в том числе
+			// перехода на 0b при искусственной потере в пакетной паре.
+			xloss := tc.name == "stream" && os.Getenv("XS_PERF_XLOSS") != ""
+			if xloss {
+				tc.size = 1200
+			}
 			seconds := 3
 			if upload {
 				seconds = perfValue(t, "XS_PERF_SECONDS", 3, 1, 15)
@@ -153,7 +159,7 @@ func perfDirection(t *testing.T, direction string) {
 			addr := "127.0.0.1:12346"
 			if perfMemory != nil {
 				var delay time.Duration
-				if tc.name == "stream" {
+				if tc.name == "stream" && !(xloss && os.Getenv("XS_PERF_XLOSS") == "loss") {
 					delay = time.Duration(perfValue(t, "XS_PERF_DELAY_MS", 60, 0, 500)) * time.Millisecond
 					t.Logf("добавленная задержка хаб → клиент %v", delay)
 				}
@@ -213,7 +219,7 @@ AllowedIPs = 0.0.0.0/0
 			}
 			var source int
 			sink := &perfSink{size: tc.size, seen: make([]bool, total),
-				tcp: upload && tc.name != "datagram" && os.Getenv("XS_PERF_TCP") == "1"}
+				tcp: xloss || upload && tc.name != "datagram" && os.Getenv("XS_PERF_TCP") == "1"}
 			if upload {
 				pair, e := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 				check(e)
@@ -315,7 +321,8 @@ AllowedIPs = 0.0.0.0/0
 				elapsed := max(duration, last.Sub(start))
 				t.Logf("hub %d/%d missing=%d source_refused=%d %.2f Mbit/s", received, total, total-refused-received, refused, float64(received)*float64(tc.size*8)/elapsed.Seconds()/1e6)
 			}
-			if (sent > 0) != (tc.name == "datagram") {
+			wantDG := tc.name == "datagram" || xloss && perfMemory != nil && os.Getenv("XS_PERF_XLOSS") == "loss"
+			if (sent > 0) != wantDG {
 				t.Fatal("неожиданный носитель пакетов")
 			}
 			t.Logf("offered=%d Mbit/s, IP_proto=%d, duration=%v, hub_dropped=%d, datagram_bytes=%d", mbps, b[9], duration, hub.stats.dropped.Load(), sent)

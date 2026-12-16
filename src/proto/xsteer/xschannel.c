@@ -51,6 +51,7 @@ static int handshake(struct xs_session *s, struct xs_hs *hs, const struct xs_con
         int agreed=s->conn_id & hs->peer.flags;
         s->channel.classes=!!(agreed & XS_FLAG_CLASSES);
         s->datagram=!!(agreed & XS_FLAG_DATAGRAM);
+        s->xloss=hs->xloss;
         s->conn_id &= 7;
     }
     if (xs_upgrade(st, hs, &c->trust, &s->channel, &s->tx, &s->rx)) return -1;
@@ -184,7 +185,7 @@ int xs_datagrams_start(struct xs_datagrams *d, const struct xs_session *s) {
 /* Нагрузка начинается на смещении 16, за ней нужно место для тега. */
 int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n) {
     if ((uint64_t)time(NULL)>=d->until) return XS_DG_EXPIRED;
-    if (!n || n > 1100 || d->seq == UINT64_MAX) return XS_DG_INVALID;
+    if (!n || n > (d->wide && d->service==1 ? 1218u : 1100u) || d->seq == UINT64_MAX) return XS_DG_INVALID;
     d->seq++;
     for (int i = 0; i < 8; i++) packet[7-i] = (uint8_t)(d->seq >> (i*8));
     xs_frame_put(packet + 8, d->service, 1, 0);
@@ -192,7 +193,7 @@ int xs_datagram_seal(struct xs_datagrams *d, uint8_t *packet, size_t n) {
 }
 
 int xs_datagram_open(struct xs_datagrams *d, uint8_t *packet, size_t n) {
-    if (n <= 32 || n > 1132) return XS_DG_INVALID;
+    if (n <= 32 || n > (d->wide && d->service==1 ? 1250u : 1132u)) return XS_DG_INVALID;
     if ((uint64_t)time(NULL)>=d->until) return XS_DG_EXPIRED;
     uint64_t seq = 0;
     for (int i = 0; i < 8; i++) seq = (seq << 8) | packet[i];
@@ -214,4 +215,65 @@ int xs_datagram_open(struct xs_datagrams *d, uint8_t *packet, size_t n) {
     }
     d->seen[word%XS_DG_WORDS]|=bit;
     return 0;
+}
+
+/* Номера внутри 09/0a независимы от счётчика AEAD. */
+void xs_probe_make(struct xs_datagrams *d,uint8_t *probe,long long now) {
+    struct xs_xloss *p=&d->path;
+    memset(probe,0,1209);
+    probe[0]=9;
+    if (++p->probe-p->echo>4) p->blocked=1;
+    for (unsigned i=0;i<8;i++) probe[8-i]=(uint8_t)(p->probe>>(8*i));
+    p->due=now+500;
+}
+
+static uint16_t estimate_loss(struct xs_datagrams *d,long long now) {
+    struct xs_xloss *p=&d->path;
+    uint64_t span=d->top-p->last;
+    if (!p->started || now-p->since>3000) {
+        p->started=1;
+        p->since=now;
+        p->last=d->top;
+        p->delivered=p->estimate=0;
+    } else if (span>=128 && now-p->since>=500) {
+        uint64_t tail=span/4>1024 ? 1024 : span/4, carry=0;
+        for (uint64_t n=d->top;n>d->top-tail;n--)
+            carry+=(d->seen[n/64%XS_DG_WORDS]>>(n%64))&1;
+        span-=tail;
+        uint64_t got=p->delivered>carry ? p->delivered-carry : 0;
+        /* ceil(1000*got/span) без переполнения при скачке номера. */
+        uint16_t value=got>=span ? 1 : !got ? 1001 :
+            (uint16_t)(1000-((1000*got-1)/span));
+        p->estimate=p->estimate>1 ? (3*p->estimate+value)/4 : value;
+        p->last=d->top-tail;
+        p->delivered=carry;
+        p->since=now;
+    }
+    return p->estimate;
+}
+
+/* Вызывается ровно один раз после открытия каждой DATAGRAM XLD1.
+ * 0 — данные, 1 — эхо обработано, 2 — требуется отправить ответ. */
+int xs_probe_control(struct xs_datagrams *d,const uint8_t *b,size_t n,long long now,uint8_t *reply) {
+    struct xs_xloss *p=&d->path;
+    p->delivered++;
+    if (n==1209 && b[0]==9) {
+        uint16_t report=estimate_loss(d,now);
+        reply[0]=10;
+        memcpy(reply+1,b+1,8);
+        reply[9]=report>>8;
+        reply[10]=(uint8_t)report;
+        return 2;
+    }
+    if (n!=11 || b[0]!=10) return 0;
+    uint64_t id=0;
+    for (unsigned i=1;i<=8;i++) id=(id<<8)|b[i];
+    unsigned loss=256u*b[9]+b[10];
+    if (id>p->echo && id<=p->probe && p->probe-id<4 && loss<=1001) {
+        p->echo=id;
+        p->measured=loss;
+        p->blocked=0;
+        if (loss) p->initial_until=0;
+    }
+    return 1;
 }

@@ -14,13 +14,13 @@ mkdir -p "$out"
 if [ ! -f "$w/wolfssl/ssl.h" ]; then
     [ -z "${STEER_WOLFSSL:-}" ] && sh build/wolfssl/fetch.sh "$w" || exit 1
 fi
-if [ ! -f "$ng/lib/ngtcp2_brutal.c" ]; then
-    [ -z "${STEER_NGTCP2:-}" ] && sh build/ngtcp2/fetch.sh "$ng" || exit 1
+if [ -z "${STEER_NGTCP2:-}" ]; then
+    sh build/ngtcp2/fetch.sh "$ng"
 fi
 sh build/ngtcp2/build.sh list "$ng" | LC_ALL=C sort > "$out/ngtcp2.list"
 sed -n 's/^ *"\(.*\.c\)",$/\1/p' build/ngtcp2/Android.bp | LC_ALL=C sort > "$out/android.list"
 diff -u "$out/ngtcp2.list" "$out/android.list"
-api="awg_run_fd amnezia_import amnezia_free xs_run_fd xs_run_fd_ex xs_fd_bootstrap xs_fd_enroll xs_fd_nodes xs_fd_probe xs_fd_select xs_fd_refresh xs_fd_network_changed xs_fd_new xs_fd_free qc_open_prepared"
+api="awg_run_fd amnezia_import amnezia_free xs_run_fd xs_run_fd_ex xs_fd_bootstrap xs_fd_enroll xs_fd_nodes xs_fd_probe xs_fd_initial xs_fd_select xs_fd_refresh xs_fd_network_changed xs_fd_new xs_fd_free qc_open_prepared"
 keep=
 for sym in $api; do keep="$keep -Wl,-u,$sym"; done
 sh build/wolfssl/build.sh "$w" "$out/libwolfssl.a"

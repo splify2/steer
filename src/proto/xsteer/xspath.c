@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "xspath.h"
+#include "xsipc.h"
 #include "reality.h"
 #include "wipe.h"
 
@@ -68,7 +69,7 @@ int xp_decode(struct xp_report *r, const uint8_t *b, size_t n) {
     if (n != XP_SIZE) return -1;
     *r = (struct xp_report){ get64(b), {get32(b+8),get32(b+12),get32(b+16),get32(b+20)},
         get32(b+24),get32(b+28),get32(b+32),get32(b+36),get32(b+40),get32(b+44),get32(b+48),
-        get32(b+52),get32(b+56),get32(b+60),get32(b+64),get32(b+68) };
+        get32(b+52),get32(b+56),get32(b+60),get32(b+64),get32(b+68), {0} };
     return r->kind > 3 || r->confidence > 100 || r->loss > 1000 || r->port > 65535 ||
            r->transport > 2 || r->action > 3 ? -1 : 0;
 }
@@ -76,91 +77,160 @@ uint32_t xp_available(struct xp_cap c) {
     uint32_t up = c.limit ? c.limit : c.uplink;
     return up > c.busy ? min32(c.cpu, up - c.busy) : 0;
 }
-static int limited(struct xp_cap c, uint64_t hi) {
-    return (c.cpu && (uint64_t)c.cpu*9 <= hi*10) ||
-        (c.limit && (uint64_t)xp_available(c)*9 <= hi*10);
+static int saturated(struct xp_cap c, uint64_t rate) {
+    return (c.cpu && rate*10 >= (uint64_t)c.cpu*9) ||
+           (c.limit && (rate+c.busy)*10 >= (uint64_t)c.limit*9);
 }
-void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote) {
-    if (r->rtt && (!d->base || d->base > r->rtt)) d->base = r->rtt;
-    d->window[d->pos++ % 6] = (struct xp_sample){r->rate, r->rtt, r->loss};
-    uint32_t lo = UINT32_MAX, hi = 0, delay = 0, lost = 0;
-    for (int i = 0; i < 6; i++) {
-        struct xp_sample p = d->window[i];
-        lo = min32(lo,p.rate);
-        hi = max32(hi,p.rate);
-        delay = max32(delay,p.rtt);
-        lost += p.loss > 0;
+static int occupied(struct xp_cap c) {
+    return c.busy>=256 && (!c.limit || (uint64_t)c.busy*4>=c.limit);
+}
+
+/* В каждой двухсекундной ячейке остаётся последний пригодный RTT.
+ * Для третьей порядковой статистики достаточно трёх минимумов. */
+static uint32_t baseline(struct xp_detector *d, uint64_t now, uint32_t rtt) {
+    uint64_t tick=now/2000;
+    for (uint64_t i=d->at/2000+1;i<=tick;i++) d->rtt[i%150]=0;
+    if (rtt) d->rtt[tick%150]=rtt;
+    uint32_t a=0,b=0,c=0;
+    for (unsigned i=0;i<150;i++) {
+        uint32_t x=d->rtt[i];
+        if (!x) continue;
+        if (!a || x<a) { c=b; b=a; a=x; }
+        else if (!b || x<b) { c=b; b=x; }
+        else if (!c || x<c) c=x;
     }
-    unsigned next = XP_UNKNOWN, confidence = 0;
-    d->candidate = 0;
-    if (lo >= 256 && d->base) {
-        int flat = (uint64_t)hi*100 <= (uint64_t)lo*112;
-        int calm = delay <= (uint64_t)d->base + max32(5000,d->base/5);
-        if (limited(r->cap,hi) || limited(remote,hi)) {
-            next = XP_ENDPOINT;
-            confidence = 90;
-        } else if (!calm || (!flat && lost >= 2)) {
-            next = XP_CONGESTION;
-            confidence = 80;
-        } else if (flat) {
-            d->candidate = 1;
-            if (min32(xp_available(r->cap),xp_available(remote)) >= (uint64_t)hi*2 && lost >= 2) {
-                next = XP_SHELF;
-                confidence = lost >= 4 ? 95 : 80;
+    return c;
+}
+static int sustained(struct xp_series *s, uint64_t now, int bad) {
+    if (!bad) { *s=(struct xp_series){0}; return 0; }
+    if (!s->count) s->start=now;
+    if (s->count<12) s->count++;
+    return s->count>=12 && now-s->start>=30000;
+}
+uint64_t xp_series_start(const struct xp_detector *d) {
+    return d->reason==XP_LOSS ? d->loss.start : d->delay.start;
+}
+int xp_due(const struct xp_detector *d,uint64_t now,uint64_t chosen,uint64_t retry,int pinned) {
+    return !pinned && d->reason && now>=chosen && now-chosen>=60000 &&
+           now>=retry && now>=d->at && now-d->at<=6000;
+}
+uint64_t xp_retry(uint64_t now,uint32_t probe_ms) {
+    return now+max32(30000,probe_ms);
+}
+
+void xp_classify(struct xp_detector *d, struct xp_report *r, struct xp_cap remote, uint64_t now) {
+    if (now<d->at || now-d->at>6000) memset(d,0,sizeof *d);
+    if (!d->pos) d->at=now;
+    int limit=saturated(r->cap,r->rate) || saturated(remote,r->rate);
+    int busy=occupied(r->cap) || occupied(remote);
+    int clear=!limit && !busy;
+    uint32_t base=baseline(d,now,clear ? r->rtt : 0);
+    d->at=now;
+    int high=r->rtt>=180000 || (base && r->rtt>=(uint64_t)base+max32(40000,base/2));
+    int delay=sustained(&d->delay,now,clear && high);
+    int loss=sustained(&d->loss,now,clear && r->loss>=20 && r->rate>=32);
+    d->reason=loss ? XP_LOSS : delay ? XP_DELAY : XP_NONE;
+
+    d->window[d->pos++ % 6]=(struct xp_quality){r->rate,r->rtt,r->loss};
+    uint32_t lo=UINT32_MAX, hi=0, peak=0, lost=0, low=0;
+    for (unsigned i=0;i<6;i++) {
+        struct xp_quality p=d->window[i];
+        lo=min32(lo,p.rate);
+        hi=max32(hi,p.rate);
+        peak=max32(peak,p.rtt);
+        if (p.rtt && (!low || p.rtt<low)) low=p.rtt;
+        lost+=p.loss!=0;
+    }
+    unsigned next=XP_UNKNOWN, confidence=0;
+    if (lo>=256 && r->rtt) {
+        if (limit) {
+            next=XP_ENDPOINT;
+            confidence=90;
+        } else if (d->reason) {
+            next=XP_CONGESTION;
+            confidence=loss && delay ? 95 : 90;
+        } else if (!busy) {
+            if (!base) base=low;
+            if ((uint64_t)hi*100<=(uint64_t)lo*112 &&
+                peak<=(uint64_t)base+max32(5000,base/5) && lost>=2 &&
+                min32(xp_available(r->cap),xp_available(remote))>=(uint64_t)hi*2) {
+                next=XP_SHELF;
+                confidence=lost>=4 ? 95 : 80;
             }
         }
     }
-    d->flat_windows = d->candidate ? d->flat_windows+1 : 0;
-    d->candidate = d->flat_windows>=2;
-    d->streak = next == XP_SHELF ? d->streak+1 : 0;
-    if (next == XP_SHELF && d->streak < 2) next = XP_UNKNOWN;
+    d->streak=next==XP_SHELF ? d->streak+1 : 0;
+    if (next==XP_SHELF && d->streak<2) next=XP_UNKNOWN;
     if (next) {
-        d->kind = next;
-        d->confidence = confidence;
-        d->misses = 0;
-        d->shelf = next == XP_SHELF ? lo+(hi-lo)/2 : 0;
-    } else if (++d->misses >= 3) d->kind = d->confidence = d->shelf = 0;
-    r->kind = d->kind;
-    r->confidence = d->confidence;
-    r->shelf = d->shelf;
+        d->kind=next;
+        d->confidence=confidence;
+        d->misses=0;
+        d->shelf=next==XP_SHELF ? lo+(hi-lo)/2 : 0;
+    } else if (++d->misses>=3 || (d->kind==XP_CONGESTION && (busy || r->rate<256))) {
+        d->kind=d->confidence=d->shelf=0;
+    } else d->confidence/=2;
+    r->kind=d->kind;
+    r->confidence=d->confidence;
+    r->shelf=d->shelf;
+}
+
+uint32_t xp_stamp(struct xp_clock *c,uint64_t us) {
+    uint32_t id=++c->seq;
+    c->sent[id%8]=us;
+    return id;
+}
+int xp_rtt(struct xp_clock *c,uint32_t id,uint64_t us,uint32_t *rtt) {
+    if (id<=c->reply || id>c->seq) return -1;
+    c->reply=id;
+    uint64_t start=c->sent[id%8];
+    *rtt=c->seq-id<8 && us>=start ? max32(1,clamp32(us-start)) : 0;
+    return 0;
+}
+uint32_t xp_loss(struct xp_stats prev,struct xp_stats next) {
+    if (next.sent<=prev.sent || next.lost<=prev.lost) return 0;
+    return min32(1000,max32(1,clamp32((next.lost-prev.lost)*1000/(next.sent-prev.sent))));
 }
 void xp_measure(struct xp_meter *m, struct xp_report *r, uint64_t now, uint64_t ack,
                 uint64_t received, struct xp_stats stats) {
-    uint64_t ms = now - m->at;
-    r->received = received;
-    r->rate = r->loss = m->outgoing = 0;
-    if (m->at && ms && ms <= 6000 && ack >= m->ack && received >= m->received) {
-        uint64_t a = ack-m->ack, b = received-m->received;
-        m->outgoing = clamp32(a*8/ms);
-        r->rate = clamp32((a>b?a:b)*8/ms);
-        if (stats.sent > m->prev.sent && stats.lost > m->prev.lost)
-            r->loss = min32(1000,max32(1,clamp32((stats.lost-m->prev.lost)*1000/(stats.sent-m->prev.sent))));
-    }
-    m->at = now;
-    m->ack = ack;
-    m->received = received;
-    m->prev = stats;
-    r->rtt = stats.rtt;
-    if (++m->age > 150 || r->rate > m->peak) { m->peak = r->rate; m->age = 0; }
-    r->bottleneck = stats.estimate ? stats.estimate : m->peak;
+    uint64_t ms=now-m->at;
+    r->received=received;
+    r->rate=r->loss=0;
+    if (m->started && ms && ms<=6000 && ack>=m->ack && received>=m->received) {
+        uint64_t a=ack-m->ack, b=received-m->received;
+        m->outgoing=clamp32(a*8/ms);
+        r->rate=clamp32((a>b?a:b)*8/ms);
+        r->loss=xp_loss(m->prev,stats);
+    } else memset(m,0,sizeof *m);
+    m->started=1;
+    m->at=now;
+    m->ack=ack;
+    m->received=received;
+    m->prev=stats;
+    r->rtt=stats.rtt;
+    if (++m->age>=150 || r->rate>m->peak) { m->peak=r->rate; m->age=0; }
+    r->bottleneck=stats.estimate ? stats.estimate : m->peak;
 }
-void xp_capacity(struct xp_capacity *state,struct xp_cap *c,unsigned slot,uint32_t rate,uint64_t now) {
+void xp_capacity(struct xp_capacity *state,struct xp_cap *c,unsigned slot,uint32_t out,uint32_t rate,uint64_t now) {
     static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
     static struct xp_capacity hub;
     if (!state) state=&hub;
     if (slot>=XS_PEERS_MAX*XS_CONNS_MAX) return;
     pthread_mutex_lock(&lock);
+    state->path[slot].out=out;
     state->path[slot].rate=rate;
     state->path[slot].at=now;
-    uint64_t sum=0;
-    for (unsigned i=0;i<XS_PEERS_MAX*XS_CONNS_MAX;i++)
-        if (now<state->path[i].at+6000) sum+=state->path[i].rate;
-    if (sum>state->peak || now>state->at+300000) {
+    uint64_t sum=0,busy=0;
+    for (unsigned i=0;i<XS_PEERS_MAX*XS_CONNS_MAX;i++) {
+        if (now-state->path[i].at>=6000) continue;
+        sum+=state->path[i].out;
+        if (i!=slot) busy+=state->path[i].rate;
+    }
+    if (sum>state->peak || now-state->at>=300000) {
         state->peak=clamp32(sum);
         state->at=now;
     }
     c->uplink=state->peak;
-    c->busy=clamp32(sum-rate);
+    c->busy=clamp32(busy);
     pthread_mutex_unlock(&lock);
 }
 static int valid_sni(const char *name, size_t size) {
@@ -221,7 +291,6 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
     if (xs_revoked(t,t->root,now)) return -1;
     const uint8_t *p=b+20, *end=b+n-64, *zone=NULL;
     unsigned dn=0;
-    out->sni_n=0;
     memset(out,0,sizeof(*out));
     if (b[3]>='4') {
         memcpy(out->ca_hash,p,32);
@@ -262,6 +331,7 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
         dn=*p++;
         if (dn>247 || (size_t)(end-p)<=dn || !xs_labels(p,dn)) return -1;
         zone=p;
+        memcpy(out->zone,p,dn);
         p+=dn;
     }
     out->count=0;
@@ -318,6 +388,23 @@ int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_t
     return 0;
 }
 
+int xp_successor(const struct xp_list *old,const struct xp_list *next) {
+    return next->start>=old->start && next->serial>=old->serial &&
+           (!*old->zone || !strcmp(old->zone,next->zone)) &&
+           (!old->sni_n || (next->sni_n && next->pool==old->pool && next->plen==old->plen &&
+                             !memcmp(next->ca_hash,old->ca_hash,32)));
+}
+
+int xp_bind(struct xs_conf *c,const struct xp_node *v) {
+    if (!inet_ntop(AF_INET,&v->addr,c->peer->endpoint,sizeof c->peer->endpoint)) return -1;
+    strcpy(c->trust.expected,v->name);
+    memcpy(c->peer->pub,v->key,32);
+    c->peer->endpoint_port=v->port;
+    c->node_modes=v->modes;
+    c->node_kbps=v->rate;
+    return 0;
+}
+
 /* Адрес появляется только после проверки подписи корня. */
 int xs_bind_node(struct xs_conf *c) {
     struct xp_list *l=malloc(sizeof(*l));
@@ -334,6 +421,9 @@ int xs_bind_node(struct xs_conf *c) {
                 memcmp(hash,l->ca_hash,32)) { free(l); return -1; }
             if (l->legacy_sni & (1u<<j)) strcpy(c->sni,l->first_sni);
         }
+        /* XSN2 описывает в том числе только соседей статического пира. */
+        if (c->nodes[3]=='2' && !*c->trust.expected && pe->endpoint_port &&
+            !xs_revoked(&c->trust,pe->pub,(uint64_t)time(NULL))) rc=0;
         for (unsigned i=0; i<l->count; i++) {
             const struct xp_node *v=l->node+i;
             if (memcmp(v->key,pe->pub,32) || strcmp(v->name,c->trust.expected)) continue;
@@ -390,13 +480,16 @@ size_t xp_load(struct xp_list *out, uint8_t *b, const struct xs_conf *c) {
     close(fd);
     return ok && !xp_verify(out,b,(size_t)n,&c->trust,(uint64_t)time(NULL)) ? (size_t)n : 0;
 }
-static uint64_t score(struct xp_quality q) {
-    return (uint64_t)q.rate*100000/(100000+(uint64_t)q.rtt);
+uint64_t xp_cost(struct xp_quality q,uint32_t demand) {
+    uint64_t penalty=q.rate && q.rate<demand ? UINT64_C(25000)*(demand-q.rate)/demand : 0;
+    return q.rtt+UINT64_C(3000)*min32(q.loss,100)+penalty;
 }
-int xp_better(struct xp_quality q, struct xp_quality base, int home, uint32_t shelf) {
-    if (q.rate<256 || !q.rtt) return 0;
-    if (home) return (uint64_t)q.rate*2 >= (uint64_t)shelf*3 && score(q)*10 >= score(base)*9;
-    return (uint64_t)q.rate*4 >= (uint64_t)base.rate*5 && score(q)*5 >= score(base)*6;
+int xp_better(struct xp_quality q,struct xp_quality base,uint32_t demand) {
+    uint64_t a=xp_cost(q,demand), b=xp_cost(base,demand);
+    return base.rtt && q.rtt && q.rate && q.loss<10 && a+15000<=b && a*5<=b*4;
+}
+struct xp_quality xp_worst(struct xp_quality a,struct xp_quality b) {
+    return (struct xp_quality){min32(a.rate,b.rate),max32(a.rtt,b.rtt),max32(a.loss,b.loss)};
 }
 void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap remote) {
     static const char *why[] = {"Недостаточно данных об ограничении пути.", "",
@@ -406,9 +499,11 @@ void xp_describe(char *buf, size_t n, const struct xp_report *r, struct xp_cap r
         used=snprintf(buf,n,"Скорость упирается в ~%.1f Мбит/с, обе стороны могут ~%.1f. Похоже на ограничение пути (%u%%).",
             r->shelf/1000.,min32(xp_available(r->cap),xp_available(remote))/1000.,r->confidence);
     else used=snprintf(buf,n,"%s",why[r->kind]);
-    if (r->action && r->kind==XP_UNKNOWN && r->shelf)
-        used=snprintf(buf,n,"Прежняя полка ~%.1f Мбит/с.",r->shelf/1000.);
-    if (r->action && used>=0 && (size_t)used<n)
+    if (used<0 || (size_t)used>=n) return;
+    if (r->last.reason)
+        snprintf(buf+used,n-(size_t)used," Последняя смена пути — %s, %s.",
+                 xp_reason(r->last.reason),r->transport==2?"QUIC":"TCP");
+    else if (r->action)
         snprintf(buf+used,n-(size_t)used," %s, %s, проба %.1f Мбит/с, сейчас %.1f Мбит/с.",
             r->action==1?"Смена прямого пути":r->action==2?"Через входную ноду":"Возврат на основной путь",
             r->transport==2?"QUIC":"TCP",r->result/1000.,r->rate/1000.);
@@ -447,27 +542,215 @@ bad:
     return NULL;
 }
 
-/* По коду страны выбираем наименее загруженную ноду, при равенстве — меньший RTT.
- * auto снимает фильтр страны. Произвольные адреса в выбор не попадают. */
-int xs_select_node(struct xs_conf *c, const char *choice) {
-    struct xp_list *l=malloc(sizeof *l);
+/* Только успешные аутентифицированные пробы этого профиля. Подсказка
+ * каталога о плече хаб-хаб не является RTT от устройства. */
+static pthread_mutex_t probe_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct probe_result {
+    uint8_t root[32], key[32];
+    uint64_t at;
+    unsigned transport;
+    uint32_t rtt;
+    char ip[64];
+    int port;
+} probes[XP_NODES];
+
+void xp_note_probe(const struct xs_conf *c,unsigned transport,uint32_t rtt) {
+    if (!rtt) return;
+    pthread_mutex_lock(&probe_lock);
+    struct probe_result *slot=probes;
+    for (unsigned i=0;i<XP_NODES;i++) {
+        struct probe_result *v=probes+i;
+        if (!memcmp(v->root,c->trust.root,32) && !memcmp(v->key,c->peer->pub,32)) { slot=v; break; }
+        if (v->at<slot->at) slot=v;
+    }
+    memcpy(slot->root,c->trust.root,32);
+    memcpy(slot->key,c->peer->pub,32);
+    slot->at=xp_us();
+    slot->transport=transport;
+    slot->rtt=rtt;
+    slot->port=c->peer->endpoint_port;
+    strcpy(slot->ip,c->peer->endpoint);
+    pthread_mutex_unlock(&probe_lock);
+}
+static uint32_t initial_rtt(const struct xs_conf *c,const struct xp_node *v,unsigned modes) {
+    char ip[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET,&v->addr,ip,sizeof ip)) return 0;
+    uint32_t rtt=0;
+    pthread_mutex_lock(&probe_lock);
+    for (unsigned i=0;i<XP_NODES;i++) {
+        const struct probe_result *p=probes+i;
+        if (p->rtt && (p->transport&modes) && !memcmp(v->key,p->key,32) && !memcmp(c->trust.root,p->root,32) &&
+            p->port==v->port && !strcmp(p->ip,ip) && xp_us()-p->at<=900000000) { rtt=p->rtt; break; }
+    }
+    pthread_mutex_unlock(&probe_lock);
+    return rtt;
+}
+
+int xp_choose(struct xs_conf *c,const struct xp_list *l,const char *choice,int measured) {
     const struct xp_node *best=NULL;
-    int rc=-1;
-    if (!l || !*c->trust.expected || xp_verify(l,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL)))
-        goto done;
+    int automatic=!strcmp(choice,"auto"), country=strlen(choice)==2 && xp_country(choice);
+    uint32_t fastest=0;
+    unsigned modes=!strcmp(c->transport,"tcp") ? 1 : !strcmp(c->transport,"quic") ? 2 : 3;
     for (unsigned i=0;i<l->count;i++) {
         const struct xp_node *v=l->node+i;
-        if (!strcmp(c->transport,"tcp") && !(v->modes&1)) continue;
-        if (!strcmp(c->transport,"quic") && !(v->modes&2)) continue;
+        if (!(v->modes&modes) || !*v->name) continue;
         if (!strcmp(v->name,choice)) { best=v; break; }
-        if (strcmp(choice,"auto") && (!*v->country || strcmp(v->country,choice))) continue;
-        if (!best || v->load<best->load || (v->load==best->load && v->rtt<best->rtt)) best=v;
+        if (!automatic && (!country || strcmp(v->country,choice))) continue;
+        uint32_t rtt=measured ? initial_rtt(c,v,v->modes&modes) : 0;
+        if (!best || (rtt && (!fastest || rtt<fastest)) ||
+            (!fastest && !memcmp(c->peer->pub,v->key,32))) { best=v; fastest=rtt; }
     }
-    if (!best) goto done;
-    strcpy(c->trust.expected,best->name);
-    memcpy(c->peer->pub,best->key,32);
-    rc=xs_bind_node(c);
-done:
+    if (!best || xp_bind(c,best)) return -1;
+    c->pinned=!automatic && !country;
+    strcpy(c->country,country ? choice : "");
+    return 0;
+}
+int xp_select_node(struct xs_conf *c,const char *choice,int measured) {
+    struct xp_list *l=malloc(sizeof *l);
+    int rc=-1;
+    if (l && *c->trust.expected && !xp_verify(l,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL)))
+        rc=xp_choose(c,l,choice,measured);
     free(l);
     return rc;
+}
+
+const char *xp_reason(unsigned reason) {
+    return xsipc_reason(reason);
+}
+int xp_same_route(const struct xp_route *a,const struct xp_route *b) {
+    return a->entry==b->entry && a->port==b->port && a->transport==b->transport &&
+           a->exit==b->exit && a->exit_port==b->exit_port;
+}
+
+static void put32(uint8_t *p,uint32_t x) {
+    x=htonl(x);
+    memcpy(p,&x,4);
+}
+static void put64(uint8_t *p,uint64_t x) {
+    put32(p,(uint32_t)(x>>32));
+    put32(p+4,(uint32_t)x);
+}
+static void put_route(uint8_t *p,const struct xp_route *v) {
+    put32(p,v->entry);
+    p[4]=(uint8_t)(v->port>>8);
+    p[5]=(uint8_t)v->port;
+    put32(p+6,v->exit);
+    p[10]=(uint8_t)(v->exit_port>>8);
+    p[11]=(uint8_t)v->exit_port;
+    p[12]=v->transport;
+    put32(p+13,v->q.rate);
+    put32(p+17,v->q.rtt);
+    put32(p+21,v->q.loss);
+}
+static int read_route(struct xp_route *v,const uint8_t *p) {
+    v->entry=get32(p);
+    v->port=(uint16_t)(p[4]*256+p[5]);
+    v->exit=get32(p+6);
+    v->exit_port=(uint16_t)(p[10]*256+p[11]);
+    v->transport=p[12];
+    v->q=(struct xp_quality){get32(p+13),get32(p+17),get32(p+21)};
+    return !v->entry || !v->exit || IN_MULTICAST(v->entry) || IN_MULTICAST(v->exit) ||
+           !v->port || !v->exit_port || !v->transport || v->transport>2 || v->q.loss>1000;
+}
+
+/* Классы, Serial и заявка остаются в прежнем порядке. Длины старой
+ * части и тела с событием не пересекаются даже при отсутствии Serial. */
+size_t xp_report_body(uint8_t *b,const struct xp_report *r,const struct xs_channel *ch,
+                      const uint8_t *classes,uint64_t serial) {
+    xp_encode(b,r);
+    size_t n=XP_SIZE;
+    if (ch->classes) { memcpy(b+n,classes,XP_CLASSES_SIZE); n+=XP_CLASSES_SIZE; }
+    if (serial) { put64(b+n,serial); n+=8; }
+    const struct xp_switch *e=&r->last;
+    if (ch->mode==XS_PATH && ch->switches && e->reason) {
+        uint8_t *p=b+n;
+        memcpy(p,"XSW1",4);
+        put64(p+4,e->unix_ms);
+        p[12]=e->conn;
+        p[13]=e->reason;
+        put_route(p+14,&e->from);
+        put_route(p+39,&e->to);
+        n+=XP_SWITCH_SIZE;
+    }
+    if (ch->receive) { put32(b+n,ch->receive_kbps); n+=4; }
+    return n;
+}
+int xp_read_report(struct xp_report *r,const uint8_t *b,size_t n,const struct xs_channel *ch,unsigned conn) {
+    size_t base=XP_SIZE+(ch->classes ? XP_CLASSES_SIZE : 0);
+    if (n<base || xp_decode(r,b,XP_SIZE)) return -1;
+    if (ch->receive) {
+        if (n<base+4 || get32(b+n-4)>10000000) return -1;
+        n-=4;
+    }
+    if (n==base || n==base+8) return 0;
+    if (!ch->switches || ch->mode!=XS_PATH ||
+        (n!=base+XP_SWITCH_SIZE && n!=base+8+XP_SWITCH_SIZE)) return -1;
+    const uint8_t *p=b+n-XP_SWITCH_SIZE;
+    struct xp_switch *e=&r->last;
+    e->unix_ms=get64(p+4);
+    e->conn=p[12];
+    e->reason=p[13];
+    if (memcmp(p,"XSW1",4) || !e->unix_ms || e->unix_ms>INT64_MAX ||
+        e->conn!=conn || conn>=XS_CONNS_MAX || !*xp_reason(e->reason) ||
+        read_route(&e->from,p+14) || read_route(&e->to,p+39) || xp_same_route(&e->from,&e->to) ||
+        e->to.entry!=r->ip || e->to.port!=r->port || e->to.transport!=r->transport) return -1;
+    return 0;
+}
+
+void xp_remember(struct xp_history *h,const struct xp_switch *e) {
+    if (!e->reason) return;
+    for (unsigned i=0;i<h->count;i++) {
+        const struct xp_switch *v=h->events+i;
+        if (e->unix_ms==v->unix_ms && e->conn==v->conn && xp_same_route(&e->from,&v->from) &&
+            xp_same_route(&e->to,&v->to)) return;
+    }
+    h->events[h->next]=*e;
+    h->next=(h->next+1)%XP_HISTORY;
+    if (h->count<XP_HISTORY) h->count++;
+}
+void xp_route_json(FILE *f,const struct xp_route *v) {
+    if (!v->transport) { fputs("null",f); return; }
+    uint32_t a=v->entry,b=v->exit;
+    fprintf(f,"{\"entry\":\"%u.%u.%u.%u:%u\",\"exit\":\"%u.%u.%u.%u:%u\","
+              "\"transport\":\"%s\",\"rate_kbps\":%u,\"rtt_us\":%u,\"loss_permille\":%u}",
+            a>>24,(a>>16)&255,(a>>8)&255,a&255,v->port,
+            b>>24,(b>>16)&255,(b>>8)&255,b&255,v->exit_port,
+            v->transport==2 ? "quic" : "tcp",v->q.rate,v->q.rtt,v->q.loss);
+}
+void xp_switch_json(FILE *f,const struct xp_switch *e) {
+    if (!e->reason) { fputs("null",f); return; }
+    fprintf(f,"{\"unix_ms\":%llu,\"connection\":%u,\"reason\":\"%s\",\"from\":",
+            (unsigned long long)e->unix_ms,e->conn,xp_reason(e->reason));
+    xp_route_json(f,&e->from);
+    fputs(",\"to\":",f);
+    xp_route_json(f,&e->to);
+    fputc('}',f);
+}
+void xp_history_json(FILE *f,const struct xp_history *h,unsigned limit) {
+    unsigned n=min32(h->count,limit);
+    fputs("\"switches\":[",f);
+    for (unsigned i=0;i<n;i++) {
+        if (i) fputc(',',f);
+        xp_switch_json(f,&h->events[(h->next+XP_HISTORY-n+i)%XP_HISTORY]);
+    }
+    fputc(']',f);
+}
+
+/* Результат каждого обмена должен пройти пороги самостоятельно.
+ * Сочетание худших компонент может не пройти их даже после двух удач. */
+int xp_pick(unsigned count,xp_try probe,void *arg,struct xp_quality current,
+            uint32_t demand,struct xp_quality *best) {
+    int selected=-1;
+    for (unsigned i=0;i<count && i<3;i++) {
+        struct xp_quality a,b;
+        if (probe(arg,i,&a) || !xp_better(a,current,demand) ||
+            probe(arg,i,&b) || !xp_better(b,current,demand)) continue;
+        struct xp_quality q=xp_worst(a,b);
+        if (!xp_better(q,current,demand)) continue;
+        if (selected<0 || xp_cost(q,demand)<xp_cost(*best,demand)) {
+            selected=(int)i;
+            *best=q;
+        }
+    }
+    return selected;
 }

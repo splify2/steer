@@ -205,21 +205,27 @@ crypto_boundary_regression() {
 # Compatibility must reject the old init protocol before installing/loading it.
 before=""; [ ! -f root/cry/plugin.json ] || before="$(jq_ 'd["version"]' < root/cry/plugin.json)"
 mk cry 3.0.0 ''
+mk cry 3.1.0 ''
 mk cry 4.0.0 ''
-sed -i 's/"steer-api":"\^1.0"/"steer-api":"^1.0","steer-crypto":"^1.0"/' src/cry-3.0.0/plugin.json
-sed -i 's/"steer-api":"\^1.0"/"steer-api":"^1.0","steer-crypto":"^2.0"/' src/cry-4.0.0/plugin.json
-build src/cry-3.0.0 proto.sec
-build src/cry-4.0.0 proto.sec
+for pair in "3.0.0:1.0" "3.1.0:2.2" "4.0.0:$PM_EXPECT_CRYPTO"; do
+    pkg=${pair%:*}
+    axis=${pair#*:}
+    sed -i 's/"steer-api":"\^1.0"/"steer-api":"^1.0","steer-crypto":"^'"$axis"'"/' "src/cry-$pkg/plugin.json"
+    build "src/cry-$pkg" proto.sec
+done
 index
 P search --json >/dev/null 2>&1
 o="$(P install cry 3.0.0 --json 2>/dev/null)"; rc=$?
 check "crypto boundary: old ^1.x package rejected before install" "1" "$rc"
 has "crypto boundary: error identifies old protocol and current axis" "требует steer-crypto ^1.0, у ядра $PM_EXPECT_CRYPTO" "$o"
+o="$(P install cry 3.1.0 --json 2>/dev/null)"; rc=$?
+check "crypto boundary: ngtcp2 series 2 rejected before install" "1" "$rc"
+has "crypto boundary: previous release axis" "требует steer-crypto ^2.2, у ядра $PM_EXPECT_CRYPTO" "$o"
 o="$(P install cry 4.0.0 --json 2>/dev/null)"; rc=$?
-check "crypto boundary: new ^2.x package accepted" "0 4.0.0" "$rc $(printf '%s\n' "$o" | jq_ 'd["version"]')"
+check "crypto boundary: current ^$PM_EXPECT_CRYPTO package accepted" "0 4.0.0" "$rc $(printf '%s\n' "$o" | jq_ 'd["version"]')"
 P remove cry --json >/dev/null 2>&1
-rm -rf repo/cry/3.0.0 repo/cry/4.0.0
-rm -f dist/cry-3.0.0-all.s2p dist/cry-4.0.0-all.s2p
+rm -rf repo/cry/3.0.0 repo/cry/3.1.0 repo/cry/4.0.0
+rm -f dist/cry-3.0.0-all.s2p dist/cry-3.1.0-all.s2p dist/cry-4.0.0-all.s2p
 index
 P search --json >/dev/null 2>&1
 [ -z "$before" ] || P install cry "$before" --json >/dev/null 2>&1
@@ -310,7 +316,7 @@ o="$(P install cry --json 2>/dev/null)"
 check "install cry: взята 1.0.0 (2.0.0 требует библиотеки ядра steer-crypto ^9)" "1.0.0" "$(printf '%s\n' "$o" | jq_ 'd["version"]')"
 o="$(P install cry 2.0.0 --json 2>/dev/null)"; rc=$?
 check "install cry 2.0.0: отказ" "1" "$rc"
-has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра 2.2" "$o"
+has "  причина: ось и обе версии" "требует steer-crypto ^9.0, у ядра $PM_EXPECT_CRYPTO" "$o"
 o="$(STEER_PLUGIN_CRYPTO= P install cry 2.0.0 --json 2>/dev/null)"
 has "  ядро без библиотек (статическая сборка): «нет»" "требует steer-crypto ^9.0, у ядра нет" "$o"
 

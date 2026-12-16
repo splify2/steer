@@ -25,6 +25,7 @@ static size_t len;
 
 int __wrap_socket(int family, int type, int proto) {
     CHECK(family==AF_INET && (type&SOCK_STREAM) && !proto);
+    if (type&SOCK_NONBLOCK) CHECK(!fcntl(net[0],F_SETFL,O_NONBLOCK));
     return dup(net[0]);
 }
 int __wrap_connect(int fd, const struct sockaddr *a, socklen_t n) {
@@ -141,6 +142,25 @@ static void expiry(const char *path,const struct xs_conf *c,const struct xs_secr
     }
 }
 static void datagram(void) {
+    struct xs_payload peer={.ver=1,.flags=0xb8,.mtu=1200};
+    uint8_t marker[]="XLD1";
+    CHECK(xs_xloss_agreed(1,&peer,marker) && !xs_xloss_agreed(0,&peer,marker));
+    peer.flags|=XS_FLAG_PATH;
+    CHECK(xs_xloss_agreed(1,&peer,marker));
+    for (unsigned i=0;i<4;i++) {
+        marker[i]^=1;
+        CHECK(!xs_xloss_agreed(1,&peer,marker));
+        marker[i]^=1;
+    }
+    for (unsigned bit=16;bit<=128;bit*=2) {
+        peer.flags^=bit;
+        CHECK(xs_xloss_agreed(1,&peer,marker)==(bit==XS_FLAG_PATH));
+        peer.flags^=bit;
+    }
+    peer.mtu=1201;
+    CHECK(!xs_xloss_agreed(1,&peer,marker));
+    peer.mtu=0;
+    CHECK(!xs_xloss_agreed(1,&peer,marker));
     uint8_t key[32]={3}, first[33]={0}, copy[33], packet[33]={0};
     struct xs_datagrams d;
     CHECK(!xs_tun_datagrams(&d,key,key,TLS13_AEAD_AES128,UINT64_MAX));
@@ -156,7 +176,7 @@ static void datagram(void) {
     d.seq=XS_DG_WINDOW;
     CHECK(!xs_datagram_seal(&d,packet,1) && !xs_datagram_open(&d,packet,sizeof packet));
     memcpy(copy,first,sizeof first);
-    CHECK(!xs_datagram_open(&d,copy,sizeof copy)); /* top-4095 */
+    CHECK(!xs_datagram_open(&d,copy,sizeof copy)); /* top-8191 */
     CHECK(xs_datagram_open(&d,first,sizeof first)==XS_DG_DUPLICATE);
     CHECK(!xs_datagram_seal(&d,packet,1) && !xs_datagram_open(&d,packet,sizeof packet));
     CHECK(xs_datagram_open(&d,first,sizeof first)==XS_DG_LATE);
@@ -166,6 +186,41 @@ static void datagram(void) {
     CHECK(!xs_datagram_open(&d,copy,sizeof copy) && d.top==UINT64_MAX);
     d.until=0;
     CHECK(xs_datagram_open(&d,packet,sizeof packet)==XS_DG_EXPIRED);
+    xs_datagrams_stop(&d);
+
+    uint8_t wide[1250]={0}, reply[11], probe[1209];
+    CHECK(!xs_tun_datagrams(&d,key,key,TLS13_AEAD_AES128,UINT64_MAX));
+    CHECK(xs_datagram_seal(&d,wide,1101)==XS_DG_INVALID);
+    d.wide=1;
+    CHECK(xs_datagram_seal(&d,wide,1219)==XS_DG_INVALID);
+    CHECK(!xs_datagram_seal(&d,wide,1218) && !xs_datagram_open(&d,wide,sizeof wide));
+    xs_probe_make(&d,probe,0);
+    CHECK(!memcmp(probe,(uint8_t[1209]){9,[8]=1},sizeof probe));
+    CHECK(xs_probe_control(&d,probe,sizeof probe,0,reply)==2);
+    CHECK(!memcmp(reply,(uint8_t[11]){10,[8]=1},11));
+    for (unsigned i=2;i<=401;i++) {
+        if (i>=12 && i<=14) { d.seq++; continue; }
+        uint8_t data[33]={0};
+        CHECK(!xs_datagram_seal(&d,data,1) && !xs_datagram_open(&d,data,sizeof data));
+        if (i<401) CHECK(!xs_probe_control(&d,data+16,1,400,reply));
+    }
+    CHECK(xs_probe_control(&d,probe,sizeof probe,500,reply)==2 && reply[10]==11);
+    for (int i=1;i<=4;i++) {
+        CHECK(!d.path.blocked);
+        xs_probe_make(&d,probe,i*500);
+    }
+    CHECK(d.path.blocked && xs_probe_control(&d,reply,11,2010,probe)==1 && d.path.blocked);
+    reply[8]=2;
+    CHECK(xs_probe_control(&d,reply,11,2020,probe)==1 && !d.path.blocked && d.path.measured==11);
+    d.path.blocked=1;
+    CHECK(xs_probe_control(&d,reply,11,2030,probe)==1 && d.path.blocked);
+    reply[8]=5;
+    reply[9]=4;
+    CHECK(xs_probe_control(&d,reply,11,2040,probe)==1 && d.path.blocked);
+    CHECK(xs_probe_control(&d,probe,sizeof probe,3500,reply)==2 && reply[10]==11);
+    CHECK(xs_probe_control(&d,probe,sizeof probe,3501,reply)==2 && !reply[10] && !reply[9]);
+    d.service=5;
+    CHECK(xs_datagram_seal(&d,wide,1101)==XS_DG_INVALID);
     xs_datagrams_stop(&d);
 }
 static void update(char **argv) {

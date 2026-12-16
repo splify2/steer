@@ -72,14 +72,15 @@ int __wrap_socket(int family,int type,int proto) {
     if (family!=AF_INET || !(type&SOCK_STREAM) || proto) abort();
     if (!strcmp(pk_out()->tun.name,"backup")) {
         if (dial++) abort();
-        return dup(14);
+        return dup(19);
     }
-    if (++dial>10) abort();
+    if (++dial>15) abort();
     return dup(3+dial);
 }
 int __wrap_connect(int fd,const struct sockaddr *addr,socklen_t n) {
     (void)n;
-    if (dial==6 || !strcmp(pk_out()->tun.name,"offline")) { errno=ECONNREFUSED; return -1; }
+    /* После обрыва недоступны и прямой путь, и реле к прежнему выходу. */
+    if (dial==6 || dial==13 || dial==14 || !strcmp(pk_out()->tun.name,"offline")) { errno=ECONNREFUSED; return -1; }
     uint32_t header[]={htonl(getpid()),htonl(ntohs(((const struct sockaddr_in *)addr)->sin_port))};
     return write(fd,header,sizeof header)==sizeof header ? 0 : -1;
 }

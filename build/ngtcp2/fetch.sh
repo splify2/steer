@@ -40,7 +40,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # (заголовки, поля, функции). Входит в SONAME общей библиотеки ядра libsteer-ngtcp2.so.<версия>-<серия>
 # (build/build-libs.sh): плагин net1 прежней серии с ней не загрузится, а не прочтёт чужие поля. Сверяет
 # сумму патчей с записанной для серии build/wolfssl/crypto.lst (tests/buildmatch.sh).
-NGTCP2_PATCHLEVEL=2
+NGTCP2_PATCHLEVEL=3
 [ "${1:-}" = version ] && { echo "$NGTCP2_VERSION"; exit 0; }
 [ "${1:-}" = soname ] && { echo "$NGTCP2_VERSION-$NGTCP2_PATCHLEVEL"; exit 0; }
 DEST="${1:?нужен каталог, куда распаковать исходники}"

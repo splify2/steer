@@ -353,6 +353,9 @@ static int xs_hs_client_hello_impl(struct xs_hs *hs, const struct xs_secrets *se
     cc.pay.ver = XS_PROTO_VER;
     cc.pay.flags = (uint8_t)((conn_id & 0x07) | XS_FLAG_SPLIT | hs->provider_flag);
     if (sec->provider) cc.pay.flags |= conn_id & (XS_FLAG_DATAGRAM|XS_FLAG_CLASSES);
+    const int offer=XS_FLAG_DATAGRAM|XS_FLAG_CLASSES|XS_FLAG_XLOSS;
+    hs->xloss=sec->provider && (conn_id&offer)==offer;
+    if (hs->xloss) cc.pay.flags|=XS_FLAG_XLOSS;
     cc.pay.mtu = (uint16_t)mtu;
     cc.pay.stamp = (uint64_t)time(NULL);
 
@@ -545,7 +548,8 @@ static int xs_hs_server_write_impl(struct xs_hs *hs, int mtu, uint8_t *out, size
     if (o + XS_REC_HDR + body + XS_FIN_REC > cap) return XS_ESMALL;
     out[o++] = 0x17; out[o++] = 0x03; out[o++] = 0x03;
     out[o++] = (uint8_t)(body >> 8); out[o++] = (uint8_t)(body & 0xFF);
-    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT | hs->provider_flag | hs->path_flag, (uint16_t)mtu, (uint64_t)time(NULL) };
+    struct xs_payload mine = { XS_PROTO_VER, XS_FLAG_SPLIT | hs->provider_flag | hs->path_flag |
+        ((hs->path_flag & XS_FLAG_PATH) ? XS_FLAG_SWITCH : 0), (uint16_t)mtu, (uint64_t)time(NULL) };
     uint8_t plain[XS_SID_PLAIN];
     if (payload_pack(&mine, plain) != 0) return XS_ECRYPTO;
     if ((rc = encrypt_and_hash(hs, plain, XS_SID_PLAIN, out + o)) != 0) return rc;
@@ -655,6 +659,7 @@ static int xs_hs_client_finish_impl(struct xs_hs *hs, const uint8_t *in, size_t 
     memcpy(fin, in + i + XS_REC_HDR, flen);
     if (tls13_aead_open(rx, 0, hs->h, 32, fin, flen) != 0) return XS_EAUTH;
     if (memcmp(fin, hs->h, 32) != 0) return XS_EAUTH;
+    hs->xloss=xs_xloss_agreed(hs->xloss,&hs->peer,plain+12);
     i += XS_REC_HDR + flen;
 
     *consumed = i;

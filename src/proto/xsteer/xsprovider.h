@@ -16,6 +16,7 @@ struct xs_channel {
     int receive,classes;
     uint16_t mask;
     uint8_t mode;
+    uint8_t switches; /* XSW1, только в запросе 7 режима 3 */
     uint64_t until;
     struct xs_cert peer;
 };

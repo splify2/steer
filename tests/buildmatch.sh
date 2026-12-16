@@ -1283,7 +1283,7 @@ check "ngtcp2: образ сборщика берёт исходники чер�
     "$(grep -c 'COPY ngtcp2/patches' build/Dockerfile) $(grep -c 'ngtcp2/fetch.sh /opt/ngtcp2' build/Dockerfile)"
 check "ngtcp2: build-libs.sh и libs-exports.sh собирают её рецептом build/ngtcp2/build.sh" "2" \
     "$(grep -l 'build/ngtcp2/build.sh' build/build-libs.sh build/libs-exports.sh | wc -l | tr -d ' ')"
-check "ngtcp2: патчи (Brutal, смена перегрузки, version_information) — в build/ngtcp2/patches" "3" \
+check "ngtcp2: патчи (Brutal, смена перегрузки, version_information, исходы пакетов) — в build/ngtcp2/patches" "4" \
     "$(ls build/ngtcp2/patches/*.patch | wc -l | tr -d ' ')"
 
 # ---- слабые символы разбора спеки ------------------------------------------------------------------

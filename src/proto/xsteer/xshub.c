@@ -1922,6 +1922,7 @@ static void *worker_loop(void *arg) {
 #define V2_SLOTS (XS_PEERS_MAX * XS_CONNS_MAX)
 struct v2_peer {
     struct xp_meter meter;
+    uint32_t report_id;
     struct xp_report remote;
     struct xs_session s;
     long long seen;
@@ -1932,6 +1933,12 @@ struct v2_table {
     struct xs_route_cache cache;
     struct v2_peer *from;
 };
+/* Переподключение одного слота не стирает историю. Идентификатор
+ * слота составлен из номера проверенного ключа в g_conf и conn_id. */
+static struct {
+    struct xp_history history;
+    uint64_t at;
+} v2_paths[V2_SLOTS];
 static int v2_ready[2];
 static _Atomic int v2_pending;
 
@@ -1960,7 +1967,9 @@ static void *v2_accept(void *arg) {
         if (p->s.channel.mask == XS_TUN) {
             /* Не вытесняем прежний путь, пока клиент не начал передачу на новом. */
             const uint8_t *head;
-            if ((p->s.channel.mode==XS_PATH && xs_stream_wait(&p->s.stream,5,&head)) ||
+            if ((p->s.channel.mode==XS_PATH &&
+                 (xs_stream_wait(&p->s.stream,XS_REC_HDR,&head) ||
+                  xs_stream_wait(&p->s.stream,XS_REC_HDR+((size_t)head[3]<<8)+head[4],&head))) ||
                 send(v2_ready[1], &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p)) v2_close(p);
             break;
         }
@@ -2030,7 +2039,14 @@ static int v2_read(struct v2_table *t, struct v2_peer *p) {
         int rc = xs_session_recv(&p->s, &op, &id, &body, &n);
         if (rc <= 0) return rc;
         if (op==XP_REPORT && id && p->s.channel.mode==XS_PATH) {
-            if (xp_decode_report(&p->remote,body,n) || p->remote.received>p->s.stream.tx_off) return -1;
+            if (id<=p->report_id || xp_read_report(&p->remote,body,n,&p->s.channel,(unsigned)p->s.conn_id) ||
+                p->remote.received>p->s.stream.tx_off) return -1;
+            p->report_id=id;
+            int slot=p->s.peer*XS_CONNS_MAX+p->s.conn_id;
+            uint64_t now=xp_us()/1000;
+            if (now-v2_paths[slot].at>=300000) v2_paths[slot].history=(struct xp_history){0};
+            v2_paths[slot].at=now;
+            xp_remember(&v2_paths[slot].history,&p->remote.last);
             xp_reply(&p->s,&g_conf,&p->meter,&p->remote,id);
             p->seen=xs_now_ms();
             continue;
@@ -2056,11 +2072,18 @@ static void v2_status(const struct v2_table *t) {
     int comma=0;
     for (int i=0;i<V2_SLOTS;i++) {
         struct v2_peer *p=t->slot[i];
-        if (!p || !p->meter.at) continue;
+        uint64_t age=xp_us()/1000-v2_paths[i].at;
+        int fresh=p && p->meter.started && age<12000;
+        const struct xp_history *history=&v2_paths[i].history;
+        if (!fresh && (!history->count || age>=300000)) continue;
         char key[XS_KEY_B64+1];
-        xs_key_encode(p->s.key,key);
-        fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,p->s.conn_id);
-        xp_status(f,&p->remote,p->meter.local);
+        xs_key_encode(g_conf.peer[i/XS_CONNS_MAX].pub,key);
+        fprintf(f,"%s\"%s/%d\":{",comma?",":"",key,i%XS_CONNS_MAX);
+        if (fresh) {
+            xp_status(f,&p->remote,p->meter.local);
+            fputc(',',f);
+        }
+        xp_history_json(f,history,12);
         fputc('}',f);
         comma=1;
     }
@@ -2134,7 +2157,10 @@ static int v2_hub(struct tun_dev *tun) {
             struct v2_peer *p;
             if (recv(v2_ready[0], &p, sizeof(p), 0) == sizeof(p)) {
                 int peer = p->s.peer;
-                if (peer < 0 || p->s.conn_id >= XS_CONNS_MAX || p->s.stamp < g_last_stamp[peer]) {
+                /* Первая полная запись уже в буфере. Проверяем её под
+                 * новыми ключами до вытеснения действующего слота. */
+                if (peer < 0 || p->s.conn_id >= XS_CONNS_MAX || p->s.stamp < g_last_stamp[peer] ||
+                    (p->s.channel.mode==XS_PATH && v2_read(&t,p)<0)) {
                     v2_close(p);
                 } else {
                     int i = peer * XS_CONNS_MAX + p->s.conn_id;

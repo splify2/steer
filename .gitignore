@@ -98,7 +98,11 @@ build/outqmatch
 build/certrootsmatch
 build/tunnamematch
 build/xsconfmatch
+build/xlossless
+build/xsqosmatch
+build/xsquicmatch
 build/xsroutematch
+build/xsrouting
 build/chellomatch
 build/hellofreeze
 build/xsloop

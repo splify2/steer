@@ -27,6 +27,6 @@ cc -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections $(make -s print-i
 export XS_ROUTER="$router"
 testfile=$PWD/tests/xsprofile.go
 cd "${XSTEER_GO:-../xsteer-go}"
-go test -count=1 -run '^(TestReceiveProbe|TestScalePlateau|TestFlowQueues|TestShare|TestBrutalGuard|TestReadRateReport|TestDelivery|TestReportClasses|TestPathSelection|TestClassifier|TestLossModel|TestEntryOrder|TestEntryRankBounds|TestCatalogTransport|TestUpdatePinnedRoot|TestStreamRecord|TestReorderDeadline|TestOrderWrap|TestReorder|TestUpgradeStream|TestStreamBorrowedRecord|TestStreamFatalWrite|TestDatagramWindow)$' ./wire ./noise ./internal/qos ./client ./service ./xlink ./hub
+go test -count=1 -run '^(TestXlosslessVectors|TestReceiveProbe|TestScalePlateau|TestFlowQueues|TestShare|TestBrutalGuard|TestReadRateReport|TestDelivery|TestReportClasses|TestPathSelection|TestClassifier|TestLossModel|TestEntryOrder|TestEntryRankBounds|TestCatalogTransport|TestUpdatePinnedRoot|TestStreamRecord|TestReorderDeadline|TestOrderWrap|TestReorder|TestUpgradeStream|TestStreamBorrowedRecord|TestStreamFatalWrite|TestDatagramWindow)$' ./wire ./noise ./internal/qos ./client ./service ./xlink ./hub
 go run "$testfile" "$(dirname "$testfile")/xsfdchain.go" "$(dirname "$testfile")/xsrouter.go" \
     "$host/plugins/xsteer/bin/xsteer" "$host/xsfdmatch" "$host/../xsmemory"
