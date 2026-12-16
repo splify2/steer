@@ -23,21 +23,24 @@ struct loop;
 
 /* ---- запись latency ------------------------------------------------------------------------
  *
- * Строка на член: `группа ключ мс отметка`, у группы, меренной по обоим семействам, ещё
- * ` мс4 мс6`. мс — задержка, по которой выбирает сторож (-1 — не измерилась); отметка —
- * CLOCK_MONOTONIC в секундах; ключ — fog_lat_key (имя именованного члена, устройство
- * безымянного). */
+ * Строка на член: `группа ключ мс отметка мс4 мс6 @отпечаток`. мс — задержка для выбора
+ * (-1 — не измерилась), отметка — CLOCK_MONOTONIC в секундах. Старые строки без отпечатка
+ * цели нельзя связать с текущей спекой, их заменит ближайший замер. */
 struct folat_rec {
     int ms;
     int ms4, ms6;       /* -2 — по семействам не мерили */
     long at;
+    unsigned long long target;
 };
-/* Замер члена key группы out. 1 — есть, *r заполнен. */
-int folat_rec_get(struct fo_store *st, const char *out, const char *key, struct folat_rec *r);
+unsigned long long folat_target(const struct output *go, const char *dev);
+/* 1 — есть замер по текущему URL через dev. NULL вместо dev — спека до прохода:
+ * у вложенной группы берём активное устройство, у листа — устройство из спеки. */
+int folat_rec_get(struct fo_store *st, const struct output *go, const struct output *m,
+                  const char *dev, struct folat_rec *r);
 /* Замеры n членов m группы out — вместо прежних строк группы, остальные группы на месте.
- * keep_failed = 0 — член без замера (ms < 0) строки не получает (прежняя запись `steer failover`,
- * байт в байт); 1 — получает строку с -1: демон так помнит, что член мерили и он не ответил, и
- * проход не меряет его заново до срока расписания. */
+ * keep_failed = 0 — член без замера (ms < 0) строки не получает (`steer failover`).
+ * При 1 получает строку с -1. Так демон помнит, что член не ответил, и проход
+ * не меряет его заново до срока расписания. */
 void folat_rec_put(struct fo_store *st, const char *out, const struct output *const *m,
                    const struct folat_rec *r, size_t n, int keep_failed);
 

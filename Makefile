@@ -535,11 +535,11 @@ $(BUILD)/irmatch-android: tests/irmatch.c tests/unit.h $(COMPILE_SRC) $(MODEL_KI
 FAILOVERMATCH_SRC := src/daemon/failover.c src/daemon/wandev.c src/daemon/loop.c src/daemon/foprobe.c src/daemon/gaiw.c src/lib/rtnl.c \
                      src/lib/nftdump.c src/lib/procscan.c src/daemon/fogroup.c src/daemon/exitview.c src/daemon/urltest.c src/lib/nftvmap.c \
                      src/daemon/folat.c
-$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h \
+$(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/daemon.h src/daemon/fogroup.h src/daemon/folat.h \
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set,--wrap=fospawn_start -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
 # Пауза перезапуска, планы и остановка помощников. С утечками стенда и
 # полученного по трубе плана разбирается отдельный прогон LeakSanitizer.
@@ -556,7 +556,7 @@ $(BUILD)/helpersmatch: tests/helpersmatch.c src/daemon/helpers.c src/daemon/help
 # Выбор записей conntrack по интервалам наборов (src/daemon/conns.c, rr_keep) — conns.c целиком.
 $(BUILD)/rrkeepmatch: tests/rrkeepmatch.c src/daemon/daemon.h src/compile/groups.h src/model/spec.h src/daemon/conns.c src/daemon/rrkeep.h src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=ctnl_evict_mark,--wrap=ctnl_evict_mark_keep,--wrap=nfd_set_elems,--wrap=realloc,--wrap=free -o $@ tests/rrkeepmatch.c src/daemon/conns.c src/lib/ctnl.c src/lib/jsonw.c src/lib/nftdump.c $(PLATFORM_SRC) -lpthread
 
 # run()/run_quiet() — run.c целиком.
 $(BUILD)/runmatch: tests/runmatch.c src/lib/run.c src/lib/run.h

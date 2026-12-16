@@ -257,8 +257,20 @@ static long fake_step(void) { g_slept++; return 0; }
 #include "failover_int.h"
 #include "fogroup.h"
 #include "folat.h"
+#include "foprobe.h"
 #include "loop.h"
 #include "wandev.h"
+
+/* Срок фиксируем на границе запуска, команды на машине стенда не исполняем. */
+static int down_ms, up_ms;
+struct fospawn *__wrap_fospawn_start(struct loop *l, const char *const argv[], int timeout_ms,
+                                     fospawn_cb cb, void *arg, int *rc) {
+    (void)l; (void)cb; (void)arg;
+    if (!strcmp(argv[0], "ifdown")) down_ms = timeout_ms;
+    if (!strcmp(argv[0], "ifup")) up_ms = timeout_ms;
+    *rc = run_quiet(argv);
+    return NULL;
+}
 
 /* Виды туннелей стенда. В ядре видов протоколов нет — они приходят из манифестов плагинов (kinds/plugin.c);
  * сторожу важны только их свойства, и стенд держит записи с теми же свойствами, что у манифестов
@@ -744,6 +756,7 @@ static int lat_changed(const struct spec *sp, const struct output *o, const char
         if (lat_change == 1) strcpy(g_spec.out[1].grp.url, "http://localhost/new");
         if (lat_change == 2) g_spec.out[0].mark++;
         if (lat_change == 3) state_write("active", "wg lo2 0\nbackup lo 0\n");
+        if (lat_change == 4) strcpy(g_spec.out[0].device, "lo2");
         loop_stop(lat_loop, 0);
     }
     return lat_calls == 1 ? 250 : 5;
@@ -753,17 +766,67 @@ static void lat_expire(struct loop *l, struct loop_timer *t, void *arg) {
     loop_stop(l, 1);
 }
 
+static int cache_probe(const struct spec *sp, const struct output *o, const char *dev) {
+    (void)sp; (void)o; (void)dev;
+    return ++lat_calls == 1 ? 200 : 1;
+}
+
+/* Между проходами изменили только цель замера, сохранив имена группы и членов. */
+static void lat_after_apply(void) {
+    struct output *go = &g_spec.out[1], *backup = &g_spec.out[2];
+    unsigned char alive[] = {1, 1};
+    struct route_events ev = {0};
+    state_rm("select");
+    state_rm("latency");
+    g_latency_probe = cache_probe;
+    lat_calls = 0;
+    pin_pass(&ev);
+    pin_pass(&ev);
+    check("повторный проход без изменений берёт сохранённые замеры", lat_calls, 2);
+    check("до apply быстрее второй член", fog_pick_known(&g_spec, &fo_store_files, go, alive, -1), 1);
+    strcpy(go->grp.url, "http://localhost/changed");
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
+    check("новый URL — status без прежних замеров", go->grp.lat_ms[0] == -1 && go->grp.lat_ms[1] == -1, 1);
+    check("новый URL — подхват по порядку", fog_pick_known(&g_spec, &fo_store_files, go, alive, -1), 0);
+    lat_calls = 0;
+    pin_pass(&ev);
+    check("новый URL — свежий замер в первом проходе", lat_calls, 2);
+    strcpy(backup->device, "other0");
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
+    check("новое устройство — устарел только замер второго члена",
+          go->grp.lat_ms[0] == 200 && go->grp.lat_ms[1] == -1, 1);
+    check("новое устройство — подхват без старого победителя",
+          fog_pick_known(&g_spec, &fo_store_files, go, alive, -1), 0);
+    strcpy(backup->device, "lo");
+    go->grp.url[0] = 0;
+    g_latency_probe = NULL;
+}
+
+static void lat_seed(int first, int second) {
+    const struct output *go = &g_spec.out[1], *m[] = { &g_spec.out[0], &g_spec.out[2] };
+    struct folat_rec rec[2] = { { .ms = first }, { .ms = second } };
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    for (int i = 0; i < 2; i++) {
+        rec[i].at = (long)now.tv_sec;
+        rec[i].ms4 = rec[i].ms6 = -2;
+        rec[i].target = folat_target(go, m[i]->device);
+    }
+    folat_rec_put(&fo_store_files, go->name, m, rec, 2, 1);
+}
+
 /* Между ответами двух членов пришёл apply, имена остались прежними. */
 static void lat_during_apply(void) {
     static const char *const checks[] = {
         "обычный замер записан", "замер с двумя URL отброшен",
-        "замер со старой меткой отброшен", "замер с прежним активным устройством отброшен"
+        "замер со старой меткой отброшен", "замер с прежним активным устройством отброшен",
+        "смена устройства в спеке до обновления active отменяет замер"
     };
     struct group_cfg *g = &g_spec.out[1].grp;
     g_latency_probe = lat_changed;
     state_write("groups", "all wg wg,backup\n");
-    for (lat_change = 0; lat_change <= 3; lat_change++) {
-        state_write("latency", "all wg 1 11\nall backup 200 11\n");
+    for (lat_change = 0; lat_change <= 4; lat_change++) {
+        lat_seed(1, 200);
         state_write("active", "wg lo 0\nbackup lo 0\n");
         lat_loop = loop_new();
         struct folat_conf cf = {.l = lat_loop, .st = &fo_store_files, .spec = lat_spec};
@@ -778,15 +841,17 @@ static void lat_during_apply(void) {
         __real_loop_timer_set(lat_timer, 0);
         int rc = loop_run(lat_loop);
         struct folat_rec rec;
-        check(checks[lat_change], !rc && lat_calls && folat_rec_get(&fo_store_files, "all", "wg", &rec)
-              && rec.ms == (lat_change ? 1 : 250), 1);
+        g->url[0] = 0;  /* проверяем запись для исходной цели */
+        check(checks[lat_change], !rc && lat_calls &&
+              folat_rec_get(&fo_store_files, &g_spec.out[1], &g_spec.out[0], "lo", &rec) &&
+              rec.ms == (lat_change ? 1 : 250), 1);
         folat_stop(f);
         free(f);
         loop_free(lat_loop);
         lat_loop = NULL;
-        g->url[0] = 0;
         g->lat_interval_s = 0;
         g_spec.out[0].mark = 0x100000;
+        strcpy(g_spec.out[0].device, "lo");
     }
     g_latency_probe = NULL;
 }
@@ -804,14 +869,11 @@ static void pin_events(void) {
     g_rules = RULES_WITH "100: from all fwmark 0x200000/0xff00000 lookup 301\n"
                          "100: from all fwmark 0x300000/0xff00000 lookup 302\n";
     g_routes = "default dev lo scope link\nblackhole default metric 65535\n";
-    char spec[128], lat[96];
+    char spec[128];
     snprintf(spec, sizeof(spec), "%s/spec", g_dir);
     steer_set_keep_dir_of(spec);
     state_write("active", "wg lo 0\nbackup lo 0\n");
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    snprintf(lat, sizeof(lat), "all wg 1 %ld\nall backup 200 %ld\n", (long)now.tv_sec, (long)now.tv_sec);
-    state_write("latency", lat);
+    lat_seed(1, 200);
     strcpy(all_slot, "mark_300");   /* карту уже поставил apply */
     map_writes = 0;
     struct route_events ev = {0};
@@ -828,8 +890,7 @@ static void pin_events(void) {
           !strcmp(ev.why, "start") && !strcmp(ev.to, "lo") && !strcmp(ev.member, "wg") &&
           !strcmp(all_slot, "mark_300") && !touched(), 1);
     map_writes = 0;
-    snprintf(lat, sizeof(lat), "all wg 200 %ld\nall backup 1 %ld\n", (long)now.tv_sec, (long)now.tv_sec);
-    state_write("latency", lat);
+    lat_seed(200, 1);
     map_fault = 1;
     pin_pass(&ev);
     check("карта отказала — событие и смена члена ждут", ev.switched == 1 &&
@@ -865,7 +926,27 @@ static void pin_events(void) {
           !strcmp(ev.why, "down") && !ev.by[0] && !strcmp(all_slot, "mark_302") &&
           !cmd_seen("ctnl evict 2097152/") && !cmd_seen("ctnl evict 3145728/"), 1);
     g_spec.out[0].unavail = NULL;
+    lat_after_apply();
     lat_during_apply();
+
+    /* Вложенная группа прежде вела через other0. При apply её лист уже lo,
+     * а запись active обновится только по окончании прохода. */
+    backup->kind = OUT_GROUP;
+    group_cfg_init(&backup->grp);
+    backup->grp.pick = PICK_MANUAL;
+    if (group_members_alloc(&g_spec, &backup->grp, 1)) exit(1);
+    backup->grp.members[0] = 0;
+    backup->grp.members_n = 1;
+    struct err err = {0};
+    if (group_seal(&g_spec, backup, &err) || group_seal(&g_spec, group, &err)) exit(1);
+    strcpy(backup->device, "other0");
+    lat_seed(200, 1);
+    state_write("active", "wg lo 0\nbackup other0 0\n");
+    state_rm("groups");
+    outputs_adopt_active_st(&g_spec, &fo_store_files);
+    check("новый лист вложенной группы — status без прежнего замера",
+          !strcmp(backup->device, "lo") && group->grp.lat_ms[0] == 200 && group->grp.lat_ms[1] == -1, 1);
+    check("новый лист вложенной группы — выбор по свежему замеру", group->grp.cur, 0);
     state_rm("groups"); state_rm("select"); state_rm("latency"); state_rm("active");
     steer_set_keep_dir_of(NULL);
 }
@@ -1348,6 +1429,11 @@ int main(int argc, char **argv) {
           cmd_seen("ip rule del fwmark 0x00100000/0x0ff00000 table 300"), 1);
     check("мёртвый выход direct с правилом — выход отмечен «пущен напрямую»",
           cmd_seen("nft add element inet steer failopen { 0x00100000 }"), 1);
+    check("повторная сверка direct сохраняет соединения",
+          cmd_seen("ctnl evict") + cmd_seen("conntrack -D"), 0);
+    state_write("active", "vl nodev0\n");
+    tick(RULES_WITH, "");
+    check("первый отказ direct снимает соединения", cmd_seen("ctnl evict"), 1);
     /* То же при on_fail=drop: напрямую ничего не идёт, отметка снимается, а не ставится. */
     out_set("nodev0", FAIL_DROP);
     state_write("active", "vl -\n");
@@ -1361,6 +1447,7 @@ int main(int argc, char **argv) {
           cmd_seen("nft add element inet steer failopen"), 0);
     check("мёртвый выход drop — прежняя отметка снимается",
           cmd_seen("nft delete element inet steer failopen { 0x00100000 }"), 1);
+    check("повторная сверка drop снимает соединения", cmd_seen("ctnl evict"), 1);
 
     /* 9b. ПЕРЕПРИВЯЗКА БЕЗ ОКНА. Прежде bind_device делал `ip rule del` → `ip rule add` и
      *     `ip route flush` → `ip route add`: между командами у помеченного трафика не было ни
@@ -2246,7 +2333,11 @@ int main(int argc, char **argv) {
         tick(RULES_WITH, WG_ROUTES);
         check("серия: второй проход — выход не тронут", touched(), 0);
         check("серия: до приговора шагов ожидания нет", g_slept, 0);
+        g_cmd_hook = NULL;
         tick(RULES_WITH, WG_ROUTES);
+        g_cmd_hook = run_quiet;
+        check("срок ifdown, мс", down_ms, 25000);
+        check("срок ifup, мс", up_ms, 25000);
         check("серия: третий проход — интерфейс перезапущен",
               cmd_seen("ifdown lo") && cmd_seen("ifup lo"), 1);
         check("серия: ifdown раньше ifup", cmd_at("ifdown lo") < cmd_at("ifup lo"), 1);

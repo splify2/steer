@@ -70,8 +70,8 @@ int fog_groups_cur(struct fo_store *st, const struct spec *sp, const struct outp
 int fog_groups_alive(struct fo_store *st, const struct spec *sp, const struct output *g,
                      unsigned char *alive);
 
-/* Состояние групп для status (cur, alive, sel, lat_ms у struct group_cfg) — из записей `groups`,
- * `select` и `latency` хранилища st. */
+/* Выбор и живые члены из записей groups и select. Замеры для status добавляет
+ * outputs_adopt_active_st, когда известны устройства членов. */
 void fog_adopt(struct spec *sp, struct fo_store *st);
 
 /* Группа latency: замер дал ответ хотя бы у одного живого члена (none = 0) или не дал ни у одного

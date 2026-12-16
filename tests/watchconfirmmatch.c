@@ -13,6 +13,11 @@
 #include "failover_int.h"
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 void supd_fixture_event(struct steerd *, struct helper *, const char *line);
 
@@ -43,7 +48,8 @@ static void reset(int on, int hold, int running) {
 
 static void event(const char *line) { supd_fixture_event(&d, &h, line); }
 int ctl_fixture_commit(struct loop *, struct watchd *, struct recon_plan *);
-int ctl_fixture_auto(struct loop *);
+pid_t ctl_fixture_auto(struct loop *, const char *);
+void ctl_fixture_auto_restart(struct loop *);
 void ctl_fixture_status(struct spec *);
 struct fo_run **watchd_fixture_pass(struct watchd *);
 void fo_fixture_down(struct fo_run *);
@@ -125,7 +131,7 @@ static void commit_faults(void) {
     if (!l) abort();
     delay = -1;
     fail_reg = 1;
-    check("после отказа надзора фоновое обновление не занято навсегда", 0, ctl_fixture_auto(l));
+    check("после отказа надзора фоновое обновление не занято навсегда", 0, ctl_fixture_auto(l, "/bin/true"));
     check("после отказа надзора назначен повтор обновления", 600000, delay);
     fail_reg = 0;
     loop_free(l);
@@ -212,7 +218,85 @@ static void pool_device(void) {
     check("recovery clears said_down", 1, h.st.up && h.st.watch && !h.st.said_down);
 }
 
-int main(void) {
+/* Вместо менеджера — тот же стенд после exec. Продолжить транзакцию можно
+ * только после остановки демона и закрытия читающего конца журнала. */
+static int auto_worker(void) {
+    int fd = atoi(getenv("TEST_AUTO_FD"));
+    char ch;
+    if (read(fd, &ch, 1) != 0) return 1;
+    close(fd);
+    fprintf(stderr, "проверка здоровья плагина\n");
+    if (chdir(getenv("STEER_PLUGIN_ETC"))) return 1;
+    FILE *f = fopen("state.tmp", "w");
+    if (!f) return 1;
+    time_t next = time(NULL) + 3600;
+    char date[32];
+    strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%SZ", gmtime(&next));
+    fprintf(f, "{\"auto\":{\"next\":\"%s\"}}\n", date);
+    return fclose(f) || rename("state.tmp", "state.json");
+}
+
+static void auto_shutdown(void) {
+    char dir[] = "/tmp/watchauto.XXXXXX", buf[128];
+    int logfd[2], gate[2], saved = fcntl(2, F_DUPFD_CLOEXEC, 3);
+    if (!mkdtemp(dir) || saved < 0 || pipe(logfd) || pipe(gate) ||
+        fcntl(gate[1], F_SETFD, FD_CLOEXEC) || fcntl(logfd[0], F_SETFD, FD_CLOEXEC)) abort();
+    snprintf(buf, sizeof(buf), "%d", gate[0]);
+    setenv("TEST_AUTO_FD", buf, 1);
+    setenv("STEER_PLUGIN_DIR", dir, 1);
+    setenv("STEER_PLUGIN_ETC", dir, 1);
+    setenv("STEER_PLUGIN_AUTO", "1", 1);
+    steer_set_state_dir(dir);
+    struct loop *l = loop_new();
+    if (!l || dup2(logfd[1], 2) < 0) abort();
+    close(logfd[1]);
+    alarm(10);
+    pid_t pid = ctl_fixture_auto(l, "/proc/self/exe");
+    if (dup2(saved, 2) < 0 || pid <= 0) abort();
+    close(saved);
+    loop_free(l);
+    close(logfd[0]);
+    close(gate[0]);
+    /* Служба успела перезапуститься, а прежний менеджер ещё не записал срок. */
+    l = loop_new();
+    if (!l) abort();
+    ctl_fixture_auto_restart(l);
+    check("до записи срока действует первый таймер", 300000, delay);
+    snprintf(buf, sizeof(buf), "%s/.lock", dir);
+    int lock = open(buf, O_CREAT | O_RDWR, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) abort();
+    delay = -1;
+    pid_t extra = ctl_fixture_auto(l, "/bin/true");
+    if (extra > 0) waitpid(extra, NULL, 0);
+    check("менеджер ещё занят — таймер отложен без второго процесса", 1,
+          !extra && delay > 1000 && delay <= 60000);
+    close(gate[1]);
+    int st;
+    if (waitpid(pid, &st, 0) != pid) abort();
+    close(lock);
+    unlink(buf);
+    alarm(0);
+    check("обновление пережило остановку и закрытие журнала", 0,
+          WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+    delay = -1;
+    pid = ctl_fixture_auto(l, "/bin/true");
+    if (pid > 0) waitpid(pid, NULL, 0);
+    check("старый таймер учитывает новый срок без повторного запуска", 1,
+          !pid && delay > 3500000 && delay <= 3600000);
+    delay = -1;
+    ctl_fixture_auto_restart(l);
+    check("при следующем старте виден записанный менеджером срок", 1,
+          delay > 3500000 && delay <= 3600000);
+    loop_free(l);
+    steer_set_state_dir(NULL);
+    snprintf(buf, sizeof(buf), "%s/state.json", dir);
+    unlink(buf);
+    rmdir(dir);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "plugin") && !strcmp(argv[2], "update") &&
+        !strcmp(argv[3], "--auto") && getenv("TEST_AUTO_FD")) return auto_worker();
     plat_select("openwrt");
     why_text();
     pool_device();
@@ -220,5 +304,6 @@ int main(void) {
     hello_args();
     commit_faults();
     concurrent_apply();
+    auto_shutdown();
     return unit_done("watchconfirmmatch");
 }
