@@ -73,7 +73,8 @@ def select(work, runtime, old, s2p, helpers, tag):
     manager = (runtime / 'steerd', 'plugin')
     info = json.loads(invoke(*manager, 'ensure', 'nano-net1', '--json'))
     choices = [(p['id'], p['version'], p['from']) for p in info['installed']]
-    if choices != [('net1', '1.17.0', 'seed'), ('nano-net1', '0.1.0', 'seed')]:
+    current = json.loads((runtime / 'plugins/net1/plugin.json').read_bytes())['version']
+    if choices != [('net1', current, 'seed'), ('nano-net1', '0.1.0', 'seed')]:
         raise RuntimeError(f'wrong dependency selection: {info}')
     state = etc / 'state.json'
 
@@ -82,10 +83,12 @@ def select(work, runtime, old, s2p, helpers, tag):
                                      for p in installed.rglob('*') if p.is_file()})
 
     before = snapshot()
-    package('nano-net1', '0.2.0', '^1.18.0')
+    major, minor = map(int, current.split('.')[:2])
+    future = f'^{major}.{minor + 1}.0'
+    package('nano-net1', '0.2.0', future)
     error = json.loads(invoke(*manager, 'install', '--file', dist / 'nano-net1-0.2.0-all.s2p',
                               '--json', fail=True))
     if (error.get('code') != 'plugin.needs_plugin' or error['args']['dep'] != 'net1'
-            or error['args']['range'] != '^1.18.0' or before != snapshot()):
+            or error['args']['range'] != future or before != snapshot()):
         raise RuntimeError(f'incompatible update changed manager state or unexpected rejection: {error}')
-    print('s2p: signed seed selected net1 1.17.0 (ABI 1.16), rejected ^1.18.0 without changes')
+    print(f's2p: signed seed selected net1 {current}, rejected {future} without changes')
