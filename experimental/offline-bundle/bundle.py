@@ -16,7 +16,7 @@ import tempfile
 MAX_FILE = 128 * 1024 * 1024
 MAX_FILES = 1024
 
-# Optional, complete v2.7.0 net1 runtime. Leave the released helpers' RUNPATH
+# Optional, complete v2.7.x net1 runtime. Leave the released helpers' RUNPATH
 # intact. The caller supplies the library directory only to a legacy process.
 NET1_HELPERS = frozenset(f'legacy/plugins/{name}/bin/{name}'
                          for name in ('hysteria2', 'proxy', 'vless', 'warpbox', 'xsteer'))
@@ -26,6 +26,9 @@ NET1_FILES = NET1_HELPERS | {
     'legacy/libsteer-ngtcp2.so.1.25.0-2',
     'legacy/libsteer-wolfssl.so.5.9.4',
 }
+NET1_271 = frozenset(name.replace('1.25.0-2', '1.25.0-3') for name in NET1_FILES)
+NET1_BY_RELEASE = {'2.7.0': NET1_FILES, '2.7.1': NET1_271}
+NET1_PATHS = NET1_FILES | NET1_271
 EXECUTABLES = NET1_HELPERS | {'core', 'ui', 'legacy-gateway-v2'}
 
 
@@ -92,14 +95,15 @@ def manifest(path):
         p = PurePosixPath(name)
         if (not name or p.is_absolute() or str(p) != name or
                 any(x in ('.', '..') for x in name.split('/')) or
-                not (name in EXECUTABLES or name in NET1_FILES or name.startswith('assets/') or
+                not (name in EXECUTABLES or name in NET1_PATHS or name.startswith('assets/') or
                      name.startswith('state/')) or
                 not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
             fail('invalid manifest entry: ' + name)
     if 'core' not in obj:
         fail('manifest requires core')
-    if NET1_FILES.intersection(obj) and not NET1_FILES.issubset(obj):
-        fail('incomplete v2.7.0 net1 runtime')
+    runtime = NET1_PATHS.intersection(obj)
+    if runtime and runtime not in NET1_BY_RELEASE.values():
+        fail('incomplete or mixed v2.7 net1 runtime')
     has_ui = 'ui' in obj or any(name.startswith('assets/') for name in obj)
     if has_ui and not {'ui', 'assets/index.html'} <= obj.keys():
         fail('UI bundles require ui and assets/index.html')

@@ -13,13 +13,12 @@ import subprocess
 import tarfile
 import tempfile
 
+from baseline_pins import RELEASES
+
 ROOT = Path(__file__).resolve().parents[1]
-TAG = "v2.7.0"
-RELEASE = "c635ca338fc07961d298f702c57d61bad4a58e23"
 PINS = {
     "wolfssl": "7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57",
-    "ngtcp2": ("2a34d2484ba17847a5d11965704e9dd0fac4c6d8efc75ffe1ec7de66d8c6b6fb "
-               "243ba3ee39404fd483494849a619410acd9656d6050eafddd2c3c35cc68b707c"),
+    "ngtcp2": "2a34d2484ba17847a5d11965704e9dd0fac4c6d8efc75ffe1ec7de66d8c6b6fb",
 }
 MAPS = {
     "libsteer.so.*": "build/libsteer.map",
@@ -38,7 +37,8 @@ def inventory(directory):
             for p in sorted(directory.rglob("*")) if p.is_file()}
 
 
-def build(out, tmp, log, reference):
+def build(out, tmp, log, reference, tag):
+    release, crypto, patches = RELEASES[tag]
     os.umask(0o022)
     env = dict(PATH=os.environ["PATH"], LC_ALL="C", TZ="UTC", CC="cc", AR="ar",
                JOBS="4", LIBS="-lpthread -ldl -lm", HOME=str(tmp))
@@ -53,16 +53,18 @@ def build(out, tmp, log, reference):
         result.check_returncode()
         return result.stdout.strip()
 
-    commit = run("git", "rev-parse", TAG + "^{commit}", cwd=ROOT)
-    if commit != RELEASE:
-        raise ValueError(f"{TAG} points to {commit}, expected {RELEASE}")
-    env["SOURCE_DATE_EPOCH"] = run("git", "show", "-s", "--format=%ct", RELEASE, cwd=ROOT)
+    commit = run("git", "rev-parse", tag + "^{commit}", cwd=ROOT)
+    if commit != release:
+        raise ValueError(f"{tag} points to {commit}, expected {release}")
+    env["SOURCE_DATE_EPOCH"] = run("git", "show", "-s", "--format=%ct", release, cwd=ROOT)
     archive = tmp / "source.tar"
-    run("git", "archive", "-o", archive, RELEASE, cwd=ROOT)
+    run("git", "archive", "-o", archive, release, cwd=ROOT)
     with tarfile.open(archive) as tf:
         tf.extractall(src, filter="data")
     sources = {}
     for name, pin in PINS.items():
+        if name == "ngtcp2":
+            pin += " " + patches
         path = Path(os.environ.get("STEER_" + name.upper(), ROOT / "build" / (name+"-host") / "src")).resolve()
         if (path / (".steer-" + name)).read_text().strip() != pin:
             raise ValueError(f"unexpected {name} source or patch revision")
@@ -72,12 +74,12 @@ def build(out, tmp, log, reference):
             json.dumps(inventory(path), sort_keys=True).encode()).hexdigest())
     host = Path("/proc/cpuinfo").read_text().split("\n\n")[0]
     (out / "machine.txt").write_text(host + "\n" + Path("/proc/meminfo").read_text().splitlines()[0] + "\n")
-    meta = dict(commit=commit, tag=TAG, sources=sources, platform=platform.platform(),
+    meta = dict(commit=commit, tag=tag, sources=sources, platform=platform.platform(),
                 cpu=run("uname", "-m"), flags=env, cc=run("cc", "--version"),
                 linker=run("ld", "--version"), libc=run("ldd", "--version"),
                 make=run("make", "--version"))
-    run("make", "-j2", "REV="+TAG, "CFLAGS=-O2 -Wall -Wextra", "all")
-    run("sh", "build/build-libs.sh", "build/shared", TAG[1:], TAG)
+    run("make", "-j2", "REV="+tag, "CFLAGS=-O2 -Wall -Wextra", "all")
+    run("sh", "build/build-libs.sh", "build/shared", tag[1:], tag)
     files = tmp / "rollback"
     core, shared = files / "core", files / "shared"
     core.mkdir(parents=True)
@@ -159,7 +161,7 @@ def build(out, tmp, log, reference):
         version = json.loads(run(restored / profile / "steer", "version", "--json",
                                  cwd=restored / profile, **args))
         axes = [version[k] for k in ("core", "api", "abi", "crypto")]
-        if axes != ["2.7.0", "1.7", "1.0", "2.2"]:
+        if axes != [tag[1:], "1.7", "1.0", crypto]:
             raise ValueError(version)
         meta[profile] = version
     if reference:
@@ -176,8 +178,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for evidence and local rollback")
     parser.add_argument("--reference", type=Path, help="directory of a previous build to compare")
+    parser.add_argument("--tag", choices=RELEASES, default="v2.7.0")
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="steer-a2-") as work, (output / "commands.log").open("w") as log:
-        build(output, Path(work), log, args.reference)
+        build(output, Path(work), log, args.reference, args.tag)

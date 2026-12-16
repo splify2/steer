@@ -14,12 +14,17 @@ import tempfile
 import threading
 
 import net1_manager
+from baseline_pins import verified_tag
 
 TESTS = Path(__file__).resolve().parent
 INSTALLER = TESTS.parent / 'experimental/offline-bundle/bundle.py'
 HELPERS = ('vless', 'hysteria2', 'proxy', 'xsteer', 'warpbox')
 NET = Path('plugins/net1/lib/libs2p-net.so.1')
-LIBS = (NET, Path('libsteer-wolfssl.so.5.9.4'), Path('libsteer-ngtcp2.so.1.25.0-2'))
+
+
+def libraries(tag):
+    series = {'v2.7.0': 2, 'v2.7.1': 3}[tag]
+    return (NET, Path('libsteer-wolfssl.so.5.9.4'), Path(f'libsteer-ngtcp2.so.1.25.0-{series}'))
 
 
 def digest(path):
@@ -40,19 +45,19 @@ def helper(name):
     return Path('plugins') / name / 'bin' / name
 
 
-def prepare(root, core, runtime, old):
+def prepare(root, core, runtime, old, libraries):
     root.mkdir()
     run('strip', '--strip-unneeded', '-o', root / 'core', core)
-    for rel in (*LIBS, *map(helper, HELPERS)):
+    for rel in (*libraries, *map(helper, HELPERS)):
         dest = root / 'legacy' / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        source = runtime if rel in LIBS else old
+        source = runtime if rel in libraries else old
         # A2 stores its net1 DSO beside the other libraries.
         shutil.copyfile(source / (rel.name if source == old and rel == NET else rel), dest)
     return {p.relative_to(root).as_posix(): digest(p) for p in root.rglob('*') if p.is_file()}
 
 
-def check(generation, expected, spec, old):
+def check(generation, expected, spec, old, libraries):
     for name, sha in expected.items():
         path = generation / name
         executable = name == 'core' or '/bin/' in name
@@ -63,7 +68,7 @@ def check(generation, expected, spec, old):
     for name in HELPERS:
         binary = legacy / helper(name)
         if digest(binary) != digest(old / helper(name)):
-            raise RuntimeError(f'not an original v2.7.0 binary: {name}')
+            raise RuntimeError(f'not an original v2.7 binary: {name}')
         if '[$ORIGIN/../../net1/lib]' not in run('readelf', '-d', binary):
             raise RuntimeError(f'wrong RUNPATH: {name}')
         resolved = {}
@@ -71,7 +76,7 @@ def check(generation, expected, spec, old):
             if ' => ' in line:
                 key, value = line.strip().split(' => ', 1)
                 resolved[key] = Path(value.rsplit(' (', 1)[0]).resolve()
-        for lib in LIBS:
+        for lib in libraries:
             if resolved.get(lib.name) != legacy / lib:
                 raise RuntimeError(f'{name}: wrong {lib.name} from {resolved}')
         if 'подходит' not in run(binary, env=dict(env, STEER_LIB_PROBE='1')):
@@ -85,10 +90,8 @@ def check(generation, expected, spec, old):
 
 def exercise(root, args, spec):
     archive = args.baseline / 'rollback.tar'
-    info = json.loads((args.baseline / 'baseline.json').read_text())
-    if (info['commit'] != 'c635ca338fc07961d298f702c57d61bad4a58e23' or
-            digest(archive) != info['rollback']):
-        raise RuntimeError('wrong baseline or damaged rollback archive')
+    tag = verified_tag(args.baseline)
+    released, current_libs = libraries(tag), libraries('v2.7.1')
     with tarfile.open(archive) as tf:
         tf.extractall(root / 'v27', filter='data')
     prefix = root / 'prefix'
@@ -97,22 +100,22 @@ def exercise(root, args, spec):
     manifest = root / 'trusted.json'
     old = root / 'v27/shared'
     first, second = root / 'a', root / 'b'
-    a = prepare(first, root / 'v27/core/steerd', old, old)
-    b = prepare(second, args.nano, args.runtime, old)
+    a = prepare(first, root / 'v27/core/steerd', old, old, released)
+    b = prepare(second, args.nano, args.runtime, old, current_libs)
     manifest.write_text(json.dumps(a))
     previous = run(*cli, 'install', first, '--manifest', manifest)
     active = prefix / 'active'
-    size_a = check(active.resolve(), a, spec, old)
+    size_a = check(active.resolve(), a, spec, old, released)
     # Even a trusted but incomplete manifest must not select a partial runtime.
     partial = b.copy()
     del partial['legacy/' + str(NET)]
     manifest.write_text(json.dumps(partial))
-    run(*cli, 'install', second, '--manifest', manifest, reject='incomplete v2.7.0')
+    run(*cli, 'install', second, '--manifest', manifest, reject='incomplete or mixed v2.7')
     if run(*cli, 'status') != previous:
         raise RuntimeError('partial update became active')
     manifest.write_text(json.dumps(b))
     stage = root / 'manager'
-    net1_manager.select(stage, args.runtime, old, args.s2p.resolve(), HELPERS)
+    net1_manager.select(stage, args.runtime, old, args.s2p.resolve(), HELPERS, tag)
     update = (*cli, 'install', second, '--manifest', manifest, '--net1-stage', stage)
     run(*update, reject='exactly one external net1')
     (second / 'legacy' / NET).unlink()
@@ -134,7 +137,7 @@ def exercise(root, args, spec):
     shutil.rmtree(stage)
     if current == previous:
         raise RuntimeError('no generation change')
-    size_b = check(active.resolve(), b, spec, old)
+    size_b = check(active.resolve(), b, spec, old, current_libs)
     saved = prefix / previous
     idle = run(sys.executable, TESTS / 'managed-profile-idle-baseline.py',
                '--legacy-steerd', saved / 'core', '--managed-core', active.resolve() / 'core')
@@ -148,7 +151,7 @@ def exercise(root, args, spec):
         raise RuntimeError('damaged rollback became active')
     lib.write_bytes(contents)
     lib.chmod(0o400)
-    if run(*cli, 'rollback') != previous or check(active.resolve(), a, spec, old) != size_a:
+    if run(*cli, 'rollback') != previous or check(active.resolve(), a, spec, old, released) != size_a:
         raise RuntimeError('failed offline rollback')
     print(json.dumps({'v27_bytes': size_a, 'nano_bytes': size_b, 'idle': json.loads(idle)}))
     print('net1: 5 released helpers, 3 generations checked, offline rollback passed')

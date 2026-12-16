@@ -7,7 +7,7 @@ import shutil
 import subprocess
 
 
-def select(work, runtime, old, s2p, helpers):
+def select(work, runtime, old, s2p, helpers, tag):
     """The trusted bundle manifest independently pins the selected DSO bytes."""
     work.mkdir(mode=0o700)
     runtime = runtime.resolve()
@@ -43,10 +43,13 @@ def select(work, runtime, old, s2p, helpers):
     meta.write_text(json.dumps({'plugins': {p: {'key_role': 'protocols'} for p in ('nano-net1', 'net1')}}))
     package_dir = Path(__file__).resolve().parents[1] / 'experimental/offline-bundle/nano-net1'
     dependency = json.loads((package_dir / 'plugin.json').read_bytes())['requires']['plugins']['net1']
+    if dependency != '^1.17.0':
+        raise RuntimeError(f'unexpected candidate dependency: {dependency}')
+    released = {'v2.7.0': '^1.15.0', 'v2.7.1': '^1.17.0'}[tag]
     for helper in helpers:
         release = json.loads((old / 'plugins' / helper / 'plugin.json').read_bytes())
-        if release['requires']['plugins']['net1'] != dependency:
-            raise RuntimeError(f'{helper}: package range differs from {dependency}')
+        if release['requires']['plugins']['net1'] != released:
+            raise RuntimeError(f'{helper}: package range differs from {released}')
 
     def package(name, version=None, requirement=None):
         stage = work / (name + (version or ''))
@@ -62,7 +65,7 @@ def select(work, runtime, old, s2p, helpers):
                '--key', work / 'protocols.sec', '-o', dist)
 
     # Synthetic lower version, identical ABI. Only the package range can reject it.
-    package('net1', '1.14.0')
+    package('net1', '1.16.0')
     package('net1')
     package('nano-net1')
     invoke(s2p, 'index', dist, '-o', seed, '--repo', 'splify2', '--meta', meta,
@@ -70,7 +73,7 @@ def select(work, runtime, old, s2p, helpers):
     manager = (runtime / 'steerd', 'plugin')
     info = json.loads(invoke(*manager, 'ensure', 'nano-net1', '--json'))
     choices = [(p['id'], p['version'], p['from']) for p in info['installed']]
-    if choices != [('net1', '1.15.0', 'seed'), ('nano-net1', '0.1.0', 'seed')]:
+    if choices != [('net1', '1.17.0', 'seed'), ('nano-net1', '0.1.0', 'seed')]:
         raise RuntimeError(f'wrong dependency selection: {info}')
     state = etc / 'state.json'
 
@@ -79,10 +82,10 @@ def select(work, runtime, old, s2p, helpers):
                                      for p in installed.rglob('*') if p.is_file()})
 
     before = snapshot()
-    package('nano-net1', '0.2.0', '^1.16.0')
+    package('nano-net1', '0.2.0', '^1.18.0')
     error = json.loads(invoke(*manager, 'install', '--file', dist / 'nano-net1-0.2.0-all.s2p',
                               '--json', fail=True))
     if (error.get('code') != 'plugin.needs_plugin' or error['args']['dep'] != 'net1'
-            or error['args']['range'] != '^1.16.0' or before != snapshot()):
+            or error['args']['range'] != '^1.18.0' or before != snapshot()):
         raise RuntimeError(f'incompatible update changed manager state or unexpected rejection: {error}')
-    print('s2p: signed seed selected net1 1.15.0 (ABI 1.14), rejected ^1.16.0 without changes')
+    print('s2p: signed seed selected net1 1.17.0 (ABI 1.16), rejected ^1.18.0 without changes')
