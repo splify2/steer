@@ -1730,3 +1730,7 @@ linux-pair-power-test: linux-pair-test
 	PYTHONPATH="$(CURDIR)/experimental/provider" python3 -B experimental/offline-bundle/pair_power_test.py \
 	    "$(POWER_TEST_KERNEL)" "$(BASELINE)" experimental/provider/build/steer-prototype-managed \
 	    "$(MANAGED_UI)/build/steer-ui-managed" "$(MANAGED_UI)/assets"
+
+.PHONY: openwrt-retention-test
+openwrt-retention-test:
+	python3 -B tests/openwrt-retention.py "$(BASELINE)"
