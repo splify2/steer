@@ -2853,6 +2853,7 @@ static void mem_plugin_event(struct conn *c, struct cbuf *r) {
  * началу ночного окна, если есть обновления, и повтор плагинов pending). Демон этот срок читает
  * после каждого прохода. Нет каталога плагинов — таймера нет (стенды, телефон). */
 #define PLUGAUTO_FIRST_MS (5L * 60 * 1000)
+#define PLUGAUTO_RETRY_MS (10L * 60 * 1000)
 
 static const char *plugauto_root(void) {
     const char *v = getenv("STEER_PLUGIN_DIR");
@@ -2864,7 +2865,7 @@ static long plugauto_delay_ms(void) {
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s/state.json", etc && *etc ? etc : "/etc/steer/plugins");
     struct cbuf b = {0};
-    long ms = 24L * 3600 * 1000;
+    long ms = PLUGAUTO_FIRST_MS;
     if (ctl_read_file(p, &b, 64L * 1024 * 1024) == 1) {
         struct err e = {0};
         struct ydoc *d = ydoc_parse_buf(b.p, b.n, "state.json", &e);
@@ -2873,14 +2874,13 @@ static long plugauto_delay_ms(void) {
             struct tm tm = {0};
             if (strptime(nx->str, "%Y-%m-%dT%H:%M:%SZ", &tm)) {
                 time_t t = timegm(&tm), now = time(NULL);
-                ms = t > now ? (long)(t - now) * 1000L : 1000L;
+                /* Менеджер планирует максимум на 25 часов. После сброса часов
+                 * не ждать годами и не умножать такую разность в 32-битном long. */
+                if (t <= now) ms = 1000L;
+                else if (t - now <= 25 * 3600) ms = (long)(t - now) * 1000L;
             }
-        } else {
-            ms = PLUGAUTO_FIRST_MS;
         }
         if (d) ydoc_free(d);
-    } else {
-        ms = PLUGAUTO_FIRST_MS;
     }
     free(b.p);
     if (ms < 1000) ms = 1000;
@@ -2893,10 +2893,14 @@ static pid_t g_plugauto_pid;
 static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
     (void)l; (void)pid; (void)arg;
     g_plugauto_pid = 0;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    long ms = plugauto_delay_ms();
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        /* При занятом менеджере или ошибке записи auto.next остаётся в прошлом. */
+        if (ms < PLUGAUTO_RETRY_MS) ms = PLUGAUTO_RETRY_MS;
         fprintf(stderr, LOG_W "фоновое обновление плагинов не прошло (код %d) — подробности в steer plugin status\n",
                 WIFEXITED(status) ? WEXITSTATUS(status) : 128);
-    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms());
+    }
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, ms);
 }
 
 static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
@@ -2904,10 +2908,10 @@ static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
     (void)t;
     if (g_plugauto_pid) return;
     pid_t pid = fork();
-    if (pid < 0) { loop_timer_set(g_plugauto_tm, 600000L); return; }
+    if (pid < 0) { loop_timer_set(g_plugauto_tm, PLUGAUTO_RETRY_MS); return; }
     if (pid == 0) {
         setpgid(0, 0);
-        int nul = open("/dev/null", O_RDWR);
+        int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); }
         loop_child_reset();
         char *av[] = { s->cf.exe, "plugin", "update", "--auto", NULL };

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "pm.h"
 #include "httpc.h"
@@ -156,7 +157,8 @@ void pm_compat_err(struct pm_err *e, const char *id, const char *ver, const char
 }
 
 const char *pm_compat_why(const struct pm_target *t, const struct ynode *compat, char *buf, size_t n) {
-    cw_code[0] = 0;
+    cw_code[0] = cw_args[0] = 0;
+    if (compat && compat->kind != YN_MAP) return "поле compat должно быть объектом";
     for (size_t i = 0; i < ynode_len(compat); i++) {
         const char *axis = ynode_key_at(compat, i)->str;
         const struct ynode *rv = ynode_val_at(compat, i);
@@ -233,7 +235,8 @@ static struct ydoc *idx_verify(struct pm_repo *r, const char *body, size_t bn, c
     struct ydoc *d = pm_json_parse(body, bn, "index.json", e);
     if (!d) return NULL;
     const struct ynode *root = ydoc_root(d);
-    if (yn_long(root, "schema", -1) != 1) {
+    const struct ynode *plugins = ynode_get(root, "plugins");
+    if (yn_long(root, "schema", -1) != 1 || !plugins || plugins->kind != YN_MAP) {
         ydoc_free(d);
         pm_errc(e, "plugin.index_new_format", PMA("name", r->name), "индекс репозитория %s нового формата — обновите ядро", r->name);
         return NULL;
@@ -289,7 +292,7 @@ static int http_to_mem(const char *url, const char *etag, unsigned long long max
     struct http_resp rp = {0};
     int rc = http_get(&q, &rp, why, wn);
     *not_modified = 0;
-    if (rc == 0 && rp.not_modified) {
+    if (rc == 0 && etag && rp.not_modified) {
         *not_modified = 1;
         http_resp_free(&rp);
         unlink(dest);
@@ -303,7 +306,7 @@ static int http_to_mem(const char *url, const char *etag, unsigned long long max
     if (rc == 0) {
         *body = pm_read(dest, bn);
         if (!*body) { snprintf(why, wn, "не прочитать скачанное"); rc = -1; }
-        if (etag_out) *etag_out = rp.etag ? pm_strdup(rp.etag) : NULL;
+        else if (etag_out) *etag_out = rp.etag ? pm_strdup(rp.etag) : NULL;
     }
     http_resp_free(&rp);
     unlink(dest);
@@ -349,11 +352,39 @@ static int idx_from_seed(struct pm_repo *r, struct pm_err *e) {
     return 0;
 }
 
+/* search не держит блокировку во время загрузки. За это время репозиторий
+ * могли удалить или заменить через rename, а другой запрос — обновить индекс.
+ * В таком случае не возвращаем старый repos.d и не затираем новый кэш. */
+static void idx_store(struct pm_repo *r, const char *cd, const char *etag_p, const char *body, size_t bn,
+                      const char *sig, size_t sn, const char *netag, const char *gen) {
+    if (r->search) {
+        if (pm_lock() != 0) return;
+        struct stat st;
+        if (!r->ino || stat(r->file, &st) != 0 || r->ino != st.st_ino ||
+            r->changed.tv_sec != st.st_ctim.tv_sec || r->changed.tv_nsec != st.st_ctim.tv_nsec) {
+            pm_unlock();
+            return;
+        }
+    }
+    pm_mkdirs(cd);
+    char *ip = pm_path(cd, "index.json"), *sp = pm_path(cd, "index.json.sig");
+    unlink(etag_p);
+    if (pm_write_atomic(ip, body, bn, 0644) == 0 && pm_write_atomic(sp, sig, sn, 0644) == 0 && netag)
+        pm_write_atomic(etag_p, netag, strlen(netag), 0644);
+    free(ip); free(sp);
+    if (gen && (!r->last_generated || strcmp(gen, r->last_generated))) {
+        pm_inst_set(&r->last_generated, gen);
+        struct pm_err se = {0};
+        pm_repo_save(r, &se);
+    }
+    if (r->search) pm_unlock();
+}
+
 int pm_index_get(struct pm_repo *r, int refresh, struct pm_err *e) {
     if (r->iroot) return 0;
     /* Кэш и семя без сети уже не дали индекса: перечитывать и проверять подпись заново на каждый
      * плагин списка незачем — та же причина. Запрос с сетью пробует снова. */
-    if (!refresh && r->idx_miss) { *e = *r->idx_miss; return -1; }
+    if ((!refresh || r->refresh_tried) && r->idx_miss) { *e = *r->idx_miss; return -1; }
     if (r->seed) return idx_from_seed(r, e);
     struct pm_err ce = {0};
     char *cd = cache_dir(r);
@@ -367,6 +398,7 @@ int pm_index_get(struct pm_repo *r, int refresh, struct pm_err *e) {
     }
     char *net_err = NULL;
     if (refresh) {
+        r->refresh_tried = 1;
         size_t nb = 1 + r->nmirrors;
         for (size_t i = 0; i < nb; i++) {
             const char *base = i == 0 ? r->url : r->mirrors[i - 1];
@@ -416,24 +448,10 @@ int pm_index_get(struct pm_repo *r, int refresh, struct pm_err *e) {
                 free(net_err);
                 net_err = pm_strdup(e->msg);
                 free(body); free(sig); free(netag);
-                r->idx_err = pm_strdup(e->msg);
+                pm_inst_set(&r->idx_err, e->msg);
                 continue;
             }
-            /* Принят: кэш и last_generated. */
-            pm_mkdirs(cd);
-            char *ip = pm_path(cd, "index.json"), *sp = pm_path(cd, "index.json.sig");
-            pm_write_atomic(ip, body, bn, 0644);
-            pm_write_atomic(sp, sig, sn, 0644);
-            if (netag) pm_write_atomic(etag_p, netag, strlen(netag), 0644);
-            else unlink(etag_p);
-            free(ip); free(sp);
-            const char *gen = yn_str(ydoc_root(d), "generated");
-            if (gen && (!r->last_generated || strcmp(gen, r->last_generated))) {
-                free(r->last_generated);
-                r->last_generated = pm_strdup(gen);
-                struct pm_err se;
-                pm_repo_save(r, &se);
-            }
+            idx_store(r, cd, etag_p, body, bn, sig, sn, netag, yn_str(ydoc_root(d), "generated"));
             idx_set(r, d);
             r->idx_fresh = 1;
             free(body); free(sig); free(netag);
@@ -441,19 +459,13 @@ int pm_index_get(struct pm_repo *r, int refresh, struct pm_err *e) {
         }
     }
     /* Сеть не дала годного индекса: кэш, затем семя у официального. */
-    if (r->idx_err) {
-        /* Подпись не сошлась на всех зеркалах — кэшу и семени это не повод не верить, но человеку
-         * нужна причина. Кэш годен, если он подписан. */
-    }
     if (idx_from_cache(r, &ce) == 0) goto done;
     if (r->official && idx_from_seed(r, &ce) == 0) goto done;
     if (r->idx_err) pm_errc(e, "plugin.index_failed", PMA("name", r->name, "why", r->idx_err), "%s", r->idx_err);
     else if (net_err) pm_errc(e, "plugin.index_download", PMA("name", r->name, "why", net_err), "индекс репозитория %s не скачался: %s", r->name, net_err);
     else pm_errc(e, "plugin.index_missing", PMA("name", r->name, "why", ce.msg[0] ? ce.msg : "кэш пуст"), "индекса репозитория %s нет: %s", r->name, ce.msg[0] ? ce.msg : "кэш пуст");
-    if (!refresh) {
-        if (!r->idx_miss) r->idx_miss = pm_alloc(sizeof(*r->idx_miss));
-        *r->idx_miss = *e;
-    }
+    if (!r->idx_miss) r->idx_miss = pm_alloc(sizeof(*r->idx_miss));
+    *r->idx_miss = *e;
     free(net_err); free(etag); free(etag_p); free(cd);
     return -1;
 done:

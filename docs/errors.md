@@ -334,6 +334,7 @@
 | `plugin.dependency_cycle` | `chain` | цикл зависимостей: {chain} |
 | `plugin.dependency_failed` | `id`, `version`, `why` | {id} {version}: {why} |
 | `plugin.dir_mode` | `path`, `mode` | каталог {path}: режим {mode}, а нужен 0755 |
+| `plugin.duplicate_in_group` | `id` | плагин {id} повторён в группе установки |
 | `plugin.entry_mode_file` | `path`, `mode` | запись {path}: режим {mode}, а нужен 0644 |
 | `plugin.entry_not_file` | `path` | запись {path}: не файл и не каталог |
 | `plugin.entry_order` | `id`, `index`, `want`, `path` | архив {id}: запись {index} должна быть {want}, а это {path} |
@@ -347,6 +348,7 @@
 | `plugin.file_unreadable` | `path`, `why` | {path} не читается: {why} |
 | `plugin.files_missing` | `id` | файлов плагина {id} нет — поставьте его заново |
 | `plugin.group_health_failed` | `why` | группа плагинов не прошла проверку здоровья: {why} — возвращены прежние версии |
+| `plugin.group_rollback_failed` | `path` | откат группы не завершён — проверьте состояние плагинов и .prev в {path} |
 | `plugin.health_failed` | `id`, `version`, `why` | {id} {version} не прошёл проверку здоровья: {why} |
 | `plugin.health_failed_restored` | `id`, `version`, `why` | {id} {version} не прошёл проверку здоровья: {why} — возвращена прежняя версия |
 | `plugin.incompatible` | `id`, `version` | {id} {version} несовместим |
