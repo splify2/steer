@@ -59,20 +59,36 @@ def sink():
     dot = socket.socket()
     dot.bind(('198.51.100.2', 1853))
     dot.listen()
+    doh = socket.socket()
+    doh.bind(('198.51.100.2', 18443))
+    doh.listen()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain('/dot.crt','/dot.key')
+    context.set_alpn_protocols(['http/1.1'])
     print('ready', flush=True)
     while True:
-        for s in select.select([dns, dot, *listeners], [], [])[0]:
-            if s is dot:
-                raw,_ = dot.accept()
+        for s in select.select([dns, dot, doh, *listeners], [], [])[0]:
+            if s in (dot, doh):
+                raw,_ = s.accept()
                 raw.settimeout(4)
                 with raw, context.wrap_socket(raw, server_side=True) as conn, conn.makefile('rb') as stream:
-                    q = stream.read(int.from_bytes(stream.read(2), 'big'))
+                    if s is doh:
+                        assert conn.selected_alpn_protocol() == 'http/1.1'
+                        assert stream.readline(1024) == b'POST /dns-query HTTP/1.1\r\n'
+                        headers = http.client.parse_headers(stream)
+                        assert headers['Content-Type'] == 'application/dns-message'
+                        q = stream.read(int(headers['Content-Length']))
+                    else:
+                        q = stream.read(int.from_bytes(stream.read(2), 'big'))
                     end = q.index(b'\0', 12) + 5
                     answer = (q[:2] + bytes.fromhex('81800001000100000000') + q[12:end] +
-                              bytes.fromhex('c00c000100010000003c0004') + socket.inet_aton('198.51.100.4'))
-                    conn.sendall(len(answer).to_bytes(2,'big') + answer)
+                              bytes.fromhex('c00c000100010000003c0004') + socket.inet_aton(
+                                  '198.51.100.5' if s is doh else '198.51.100.4'))
+                    if s is doh:
+                        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n'
+                                     b'Connection: close\r\nContent-Length: %d\r\n\r\n' % len(answer) + answer)
+                    else:
+                        conn.sendall(len(answer).to_bytes(2,'big') + answer)
             elif s is dns:
                 q, client = s.recvfrom(2048)
                 end = q.index(b'\0', 12) + 5
@@ -113,6 +129,8 @@ def probe(active):
         assert resolve(b'real') == y
         if active == 'edited':
             assert resolve(b'dott') == '198.51.100.4'
+            assert resolve(b'dohh') == '198.51.100.5'
+            print('PASS LAN DoT and DoH over TLS after LAN edit', flush=True)
         fake = resolve(b'fake')
         assert fake.startswith(('198.18.', '198.19.')) and resolve(b'fake') == fake, fake
         assert exchange(a, fake, 17889), fake
@@ -216,11 +234,15 @@ def migrate():
     SPEC['lists']['secure'] = {'domains_file': 'lists/custom/dot.dom'}
     SPEC['dns']['upstreams']['secure'] = {'url':'tls://dns.test:1853', 'ips':['198.51.100.2']}
     SPEC['rules'].insert(-1, dict(name='dot', to='secure', out='allow', resolve='realip', dns='secure'))
+    SPEC['lists']['webdns'] = {'domains_file': 'lists/custom/doh.dom'}
+    SPEC['dns']['upstreams']['webdns'] = {'url':'https://dns.test:18443/dns-query', 'ips':['198.51.100.2']}
+    SPEC['rules'].insert(-1, dict(name='doh', to='webdns', out='allow', resolve='realip', dns='webdns'))
     PREFIX.mkdir(mode=0o700, parents=True)
     source = WORK/'old'
     data = {'core': Path('/gateway').read_bytes(),
             'state/FORMAT': ('steer-legacy-' + Path('/tag').read_text() + '\n').encode(),
             'state/spec.json': encode(SPEC), 'state/select': b'pair wan\n',
+            'state/lists/custom/doh.dom': b'dohh.test\n',
             'state/lists/custom/dot.dom': b'dott.test\n',
             'state/lists/custom/work.lst': b'198.51.100.2/32\n2001:db8:2::2/128\n',
             'state/lists/custom/real.dom': b'real.test\n', 'state/lists/custom/fake.dom': b'fake.test\n'}
@@ -240,7 +262,7 @@ def migrate():
               '--port', str(PORT)]
     pair = [sys.executable, '-BS', '/pair_v27.py', *common]
     receipt = json.loads(subprocess.check_output([*pair, 'plan'], timeout=10))
-    assert receipt['capture'] == 'linux-core' and len(receipt['dependencies']) == 4
+    assert receipt['capture'] == 'linux-core' and len(receipt['dependencies']) == 5
     inputs = ['--package-manifest', RELEASE, '--expected', receipt['expected']]
     trust = ['--public-key', '/public', '--signature', '/signature']
     run(*pair, 'prepare', '--package', PACKAGE, *inputs, '--out', READY)

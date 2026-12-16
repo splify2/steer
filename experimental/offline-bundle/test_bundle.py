@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import io
 import fcntl
 import json
 import os
@@ -12,6 +13,7 @@ import unittest
 from unittest import mock
 
 import bundle
+import pair_rules
 
 CLI = Path(__file__).with_name('bundle.py')
 
@@ -226,10 +228,67 @@ class OfflineTest(unittest.TestCase):
         self.cli('rollback', ok=False)
         self.assertEqual(self.cli('status'), second)
 
+    def test_pending_lan_owner_blocks_remove_and_rollback(self):
+        old, ma = self.fixture('old', 'steer-v2')
+        new, mb = self.fixture('new', 'steer-v3')
+        before = self.cli('install', old, '--manifest', ma)
+        current = self.cli('install', new, '--manifest', mb)
+        lease = bundle.state_path(self.prefix, current) / 'lan-owner.json'
+        lease.write_text('{}')
+        self.cli('rollback', ok=False)
+        self.cli('remove', '--generation', current, '--manifest', mb, ok=False)
+        self.assertEqual(self.cli('status'), current)
+        lease.unlink()
+        self.cli('rollback')
+        self.assertEqual(self.cli('status'), before)
+
     def test_busy_lock_fails_without_waiting(self):
         with (self.prefix / '.bundle.lock').open('w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.cli('status', ok=False)
+
+
+class LanCommitTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.seed = dict(outputs=dict(wan={}, deny={}),
+                         rules=[dict(name='tv', out='wan', to='private-list')])
+        self.digest = hashlib.sha256(json.dumps(self.seed).encode()).hexdigest()
+
+    def restart(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder/'policy').mkdir()
+            (folder/'policy/spec.json').write_text(json.dumps(self.seed))
+            rules = pair_rules.Rules(self.root, folder, dict(lan=self.digest))
+            return rules.revision, json.loads(rules.spec.read_bytes())['rules'][0]
+
+    def attempt(self, failure):
+        (self.root/'policy').mkdir()
+        (self.root/'policy/spec.json').write_text(json.dumps(self.seed))
+        rules = pair_rules.Rules(self.root, self.root, dict(lan=self.digest))
+        doc = json.loads(json.dumps(rules.document))
+        doc['routing']['rules'][0]['outbound'] = 'deny'
+        raw = json.dumps(doc).encode()
+        message = io.BytesIO(b'APPLY 1 %d\n' % len(raw) + raw)
+        with mock.patch.object(rules, 'apply') as apply, failure:
+            with self.assertRaisesRegex(RuntimeError, 'uncertain LAN commit'):
+                rules.request(message, lambda _: None)
+            apply.assert_called_once()
+            self.assertEqual(json.loads(apply.call_args.args[0])['rules'][0]['out'], 'deny')
+
+    def test_restart_after_failed_rename(self):
+        self.attempt(mock.patch.object(os, 'replace', side_effect=OSError(errno.EIO, 'rename')))
+        self.assertEqual(self.restart(), (1, self.seed['rules'][0]))
+
+    def test_restart_after_directory_sync_error(self):
+        self.attempt(mock.patch.object(bundle, 'syncdir', side_effect=OSError(errno.EIO, 'fsync')))
+        self.assertEqual(self.restart(), (2, dict(name='tv', out='deny', enabled=True, to='private-list')))
+        self.digest = '0'*64
+        with self.assertRaisesRegex(ValueError, 'wrong LAN revision'):
+            self.restart()
 
 
 if __name__ == '__main__':
