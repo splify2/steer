@@ -98,6 +98,18 @@ static int nodes(FILE *f,char *source){
     }
     fputc(']',f);return count?0:422;
 }
+/* splify2 backup v3 represents the default subscription as literal lines.
+ * Only accept a complete, single-section archive. A mixed backup could
+ * otherwise lose routing, provider data or private keys during migration. */
+static int subscription_input(FILE *f,char *data){
+    if(strncmp(data,"splify2-backup ",15))return nodes(f,data);
+    char *cursor=data;
+    if(strcmp(strsep(&cursor,"\n"),"splify2-backup 3"))return 422;
+    while(cursor&&cursor[0]=='#')strsep(&cursor,"\n");
+    if(!cursor||strcmp(strsep(&cursor,"\n"),"[sub]")||!cursor)return 422;
+    fputs("\"source\":\"splify2-backup-3\",",f);
+    return nodes(f,cursor);
+}
 static int subscription(FILE *f){
     const char *path=getenv("STEER_UI_SUBSCRIPTION");
     if(!path||*path!='/')return 503;
@@ -112,7 +124,7 @@ static int subscription(FILE *f){
     int rc=422;
     if(ok&&n==st.st_size&&!memchr(data,0,(size_t)n)){
         data[n]=0;
-        rc=nodes(f,data);
+        rc=subscription_input(f,data);
     }
     steer_wipe(data,sizeof data);
     return rc;

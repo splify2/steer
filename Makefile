@@ -1708,3 +1708,7 @@ managed-jobs-test:
 	$(MAKE) -C experimental/provider build/steer-prototype-managed SDK="$(abspath $(PROVIDER_SDK))" \
 	    PROTOCOLS="$(abspath $(LEGACY_PROTOCOLS))"
 	$(MAKE) -C "$(MANAGED_UI)" jobs-test CORE="$(CURDIR)" MANAGER_DIR="$(abspath $(MANAGER_DIR))"
+
+.PHONY: managed-recovery-test
+managed-recovery-test: managed-jobs-test
+	$(MAKE) -C "$(MANAGED_UI)" recovery-test CORE="$(CURDIR)"
