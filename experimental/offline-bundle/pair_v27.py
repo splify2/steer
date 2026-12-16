@@ -79,6 +79,10 @@ def snapshot(prefix, current, manifest_path):
 
 def plan(prefix, current, manifest_path, port):
     require(bundle.active(prefix) == current, 'stale gateway generation')
+    return derive(prefix, current, manifest_path, port)
+
+
+def derive(prefix, current, manifest_path, port):
     gateway, raw, inventory = snapshot(prefix, current, manifest_path)
     source = decode(raw)
     project(source, port)  # Reject any external paths or extra policy before invoking the gateway.
@@ -134,8 +138,7 @@ def prepare(prefix, generation, manifest_path, port, package, signed, out, expec
         bundle.syncdir(out.parent)
 
 
-def activate(prefix, generation, manifest_path, port, signed, prepared, expected):
-    inventory, files = plan(prefix, generation, manifest_path, port)
+def candidate_manifest(inventory, files, signed, prepared, expected):
     require(sha(encode(inventory)) == expected, 'gateway changed since validation')
     require(all(p in ('core', 'ui') or p.startswith('assets/') for p in signed)
             and {'core', 'ui', 'assets/index.html'} <= signed.keys(), 'requires Core and UI only')
@@ -143,7 +146,41 @@ def activate(prefix, generation, manifest_path, port, signed, prepared, expected
     digests.update(signed)
     manifest = prepared / 'manifest.json'
     require(bundle.manifest(manifest) == digests, 'candidate differs from the reviewed inputs')
+    return manifest
+
+
+def activate(prefix, generation, manifest_path, port, signed, prepared, expected):
+    inventory, files = plan(prefix, generation, manifest_path, port)
+    manifest = candidate_manifest(inventory, files, signed, prepared, expected)
     bundle.install(prefix, prepared / 'files', manifest)
+
+
+def resume_activate(prefix, generation, manifest_path, port, signed, prepared, expected):
+    # Explicit retry while stopped. Never treat a changed runtime state as a seed.
+    current = bundle.active(prefix)
+    require(current is not None, 'no selection to resume')
+    inventory, files = derive(prefix, generation, manifest_path, port)
+    manifest = candidate_manifest(inventory, files, signed, prepared, expected)
+    if current == generation:
+        bundle.install(prefix, prepared / 'files', manifest)
+        current = bundle.active(prefix)
+    bundle.verify_offline(prefix, current, manifest)
+    require(bundle.read_file(prefix / current, '.previous') == generation.encode(),
+            'candidate has a different predecessor')
+    state = bundle.state_path(prefix, current)
+    paths = {name[6:] for name in files if name.startswith('state/')}
+    require({p.relative_to(state).as_posix() for p in state.rglob('*')} == paths | {'legacy'},
+            'unexpected files in stopped candidate')
+    bundle.private_dir(state / 'legacy')
+    for name in paths:
+        meta = (state / name).lstat()
+        mode = 0o400 if name == 'FORMAT' else 0o600
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and
+                meta.st_uid == os.geteuid() and stat.S_IMODE(meta.st_mode) == mode and
+                bundle.read_file(state, name) == files['state/' + name],
+                'candidate state changed since activation')
+    bundle.syncdir(prefix)
+    return current
 
 
 def rollback(prefix, generation, manifest_path, candidate, candidate_manifest):
@@ -177,10 +214,11 @@ def main():
     stage.add_argument('--package-manifest', required=True, type=Path)
     stage.add_argument('--out', required=True, type=Path)
     stage.add_argument('--expected', required=True)
-    switch = commands.add_parser('activate')
-    switch.add_argument('--package-manifest', required=True, type=Path)
-    switch.add_argument('--out', required=True, type=Path)
-    switch.add_argument('--expected', required=True)
+    for action in ('activate', 'resume-activate'):
+        switch = commands.add_parser(action)
+        switch.add_argument('--package-manifest', required=True, type=Path)
+        switch.add_argument('--out', required=True, type=Path)
+        switch.add_argument('--expected', required=True)
     revert = commands.add_parser('rollback')
     revert.add_argument('--candidate', required=True)
     revert.add_argument('--candidate-manifest', required=True, type=Path)
@@ -192,8 +230,11 @@ def main():
             print(json.dumps(dict(inventory, expected=sha(encode(inventory)))))
         elif args.operation == 'rollback':
             rollback(*common[:3], args.candidate, args.candidate_manifest)
-        elif args.operation == 'activate':
-            activate(*common, bundle.manifest(args.package_manifest), args.out, args.expected)
+        elif args.operation in ('activate', 'resume-activate'):
+            operation = activate if args.operation == 'activate' else resume_activate
+            selected = operation(*common, bundle.manifest(args.package_manifest), args.out, args.expected)
+            if selected:
+                print(selected)
         else:
             prepare(*common, args.package, bundle.manifest(args.package_manifest), args.out, args.expected)
 

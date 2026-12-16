@@ -1,12 +1,17 @@
+import errno
 import hashlib
 import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import bundle
 
 CLI = Path(__file__).with_name('bundle.py')
 
@@ -72,6 +77,52 @@ class OfflineTest(unittest.TestCase):
             os.chmod(root, 0o500)
         os.symlink('generations/' + name, self.prefix / 'active')
         return 'generations/' + name
+
+    def test_upgrade_fsync_failure(self):
+        old, old_manifest = self.fixture('old','steer-v2')
+        new, new_manifest = self.fixture('new','steer-v3')
+        original = self.cli('install',old,'--manifest',old_manifest)
+        real_sync = os.fsync
+        executable = {'core','ui'}
+        writable = {'config.json','wg-linked-journal'}
+        # Check the final mode at each persistence barrier, and fail each one
+        # in turn, including the directory sync after replacing active.
+        for fail_at in range(1,64):
+            calls = 0
+
+            def fault(fd):
+                nonlocal calls
+                calls += 1
+                meta = os.fstat(fd)
+                name = Path(os.readlink(f'/proc/self/fd/{fd}')).name
+                if stat.S_ISREG(meta.st_mode):
+                    mode = 0o500 if name in executable else 0o600 if name in writable else 0o400
+                    self.assertEqual(stat.S_IMODE(meta.st_mode),mode,name)
+                if calls == fail_at:
+                    raise OSError(errno.EIO,'injected fsync failure')
+                real_sync(fd)
+
+            with self.subTest(fail_at=fail_at),bundle.locked(self.prefix):
+                with mock.patch.object(os,'fsync',fault),self.assertRaises(OSError) as exc:
+                    bundle.install(self.prefix,new,new_manifest)
+                self.assertEqual(exc.exception.errno,errno.EIO)
+                self.assertEqual(calls,fail_at)
+                current = bundle.active(self.prefix)
+                self.assertIsNotNone(current)
+                bundle.verify_offline(self.prefix,original,old_manifest)
+                expected = {Path(original).name,Path(current).name}
+                for folder in ('generations','states'):
+                    self.assertEqual({p.name for p in (self.prefix/folder).iterdir()},expected)
+                self.assertFalse(list(self.prefix.glob('.switch-*')))
+                if current != original:
+                    bundle.verify_offline(self.prefix,current,new_manifest)
+                    state = bundle.state_path(self.prefix,current)
+                    self.assertEqual((state/'config.json').read_bytes(),(new/'state/config.json').read_bytes())
+                    self.assertEqual((self.prefix/current/'.previous').read_text(),original)
+                    break
+        else:
+            self.fail('missed directory sync after selection')
+        self.assertEqual(self.cli('rollback'),original)
 
     def test_offline_remove_restore(self):
         tree, manifest = self.fixture('new', 'steer-v3')

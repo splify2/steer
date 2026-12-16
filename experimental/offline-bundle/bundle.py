@@ -175,11 +175,11 @@ def copy_state(prefix, generation_name, expected, bundle):
             with dest.open('xb') as f:
                 f.write(data)
                 f.flush()
+                os.fchmod(f.fileno(), 0o400 if relative == 'FORMAT' else 0o600)
                 os.fsync(f.fileno())
-            dest.chmod(0o400 if relative == 'FORMAT' else 0o600)
         for root, dirs, files in os.walk(target, topdown=False):
-            syncdir(root)
             os.chmod(root, 0o700)
+            syncdir(root)
         syncdir(state_root)
         fmt = read_file(target, 'FORMAT').decode('ascii')
         if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}\n?', fmt):
@@ -319,29 +319,29 @@ def install(prefix, bundle, manifest_path, net1_stage=None):
             with dest.open('xb') as f:
                 f.write(data)
                 f.flush()
+                os.fchmod(f.fileno(), 0o500 if name in EXECUTABLES else 0o400)
                 os.fsync(f.fileno())
-            dest.chmod(0o500 if name in EXECUTABLES else 0o400)
         meta = stage / '.previous'
         with meta.open('x') as f:
             f.write(previous or '')
             f.flush()
+            os.fchmod(f.fileno(), 0o400)
             os.fsync(f.fileno())
-        meta.chmod(0o400)
         state_meta = stage / '.state-format'
         with state_meta.open('x') as f:
             f.write(state_format)
             f.flush()
+            os.fchmod(f.fileno(), 0o400)
             os.fsync(f.fileno())
-        state_meta.chmod(0o400)
         with (stage / '.manifest').open('x') as f:
             json.dump(expected, f, sort_keys=True)
             f.flush()
+            os.fchmod(f.fileno(), 0o400)
             os.fsync(f.fileno())
-        (stage / '.manifest').chmod(0o400)
         # Flush directory entries before publishing the sole selection pointer.
         for root, dirs, files in os.walk(stage, topdown=False):
-            syncdir(root)
             os.chmod(root, 0o500)
+            syncdir(root)
         syncdir(gens)
         switch(prefix, 'generations/' + stage.name)
     except BaseException:

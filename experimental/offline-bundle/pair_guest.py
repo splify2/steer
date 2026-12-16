@@ -124,6 +124,96 @@ def verify(paired):
         lan(folder/'core', state/'spec.json')
 
 
+def cut(phase):
+    print('PAIR-CUT',phase,flush=True)
+    time.sleep(120)
+    raise RuntimeError('guest was not stopped')
+
+
+def interrupt(phase, before):
+    # Guest-only failpoints. Leave the installer suspended with its lock held.
+    original = bundle.syncdir
+
+    def sync(path):
+        path = Path(path)
+        if phase.endswith('-link') and path == PREFIX and bundle.active(PREFIX) != before:
+            cut(phase)  # rename/unlink has returned, directory fsync has not run
+        original(path)
+        if ((phase == 'upgrade-state' and path == PREFIX/'states') or
+                (phase == 'upgrade-ready' and path == PREFIX/'generations')):
+            assert bundle.active(PREFIX) == before
+            cut(phase)
+
+    bundle.syncdir = sync
+
+
+def check_pair(target, first, manifest):
+    # No writers have been started on this state. Every byte must still match.
+    bundle.verify_offline(PREFIX,target,manifest)
+    assert bundle.read_file(PREFIX/target,'.previous') == first.encode()
+    state = bundle.state_path(PREFIX,target)
+    for name,digest in bundle.manifest(manifest).items():
+        if name.startswith('state/'):
+            assert sha(bundle.read_file(state,name[6:])) == digest
+
+
+def transition(phase):
+    first = (ROOT/'before').read_text()
+    expected = (ROOT/'receipt').read_text()
+    manifest = READY/'manifest.json'
+    current = bundle.active(PREFIX)
+    bundle.verify_offline(PREFIX,first,ORIGINAL)
+    assert bundle.read_file(bundle.state_path(PREFIX,first),'spec.json') == encode(SPEC)
+    if phase == 'finish':
+        assert current == first
+        verify(False)
+        return
+    action, _, window = phase.partition('-')
+    if window:
+        interrupt(phase,current)
+    else:
+        print('PAIR-RECOVERY',action,current or 'removed',flush=True)
+    # Before directory fsync either complete selection is legal. Retry only
+    # when the pre-operation selection survived, then recheck the result.
+    with bundle.locked(PREFIX):
+        if action == 'upgrade':
+            if window:
+                assert current == first
+                pair_v27.activate(PREFIX,first,ORIGINAL,PORT,bundle.manifest(RELEASE),READY,expected)
+            else:
+                selected = pair_v27.resume_activate(PREFIX,first,ORIGINAL,PORT,
+                                                    bundle.manifest(RELEASE),READY,expected)
+                assert selected == bundle.active(PREFIX)
+            check_pair(bundle.active(PREFIX),first,manifest)
+        else:
+            if phase == 'remove-link':
+                verify(True)
+                put(ROOT/'after',current.encode())
+            after = (ROOT/'after').read_text()
+            check_pair(after,first,manifest)
+            if action == 'remove':
+                assert current in (after,None)
+                if current:
+                    bundle.remove(PREFIX,after,manifest)
+                assert bundle.active(PREFIX) is None
+            elif action == 'restore':
+                assert current in (after,None)
+                if not current:
+                    bundle.restore(PREFIX,after,manifest)
+                assert bundle.active(PREFIX) == after
+            elif action == 'rollback':
+                assert current in (after,first)
+                if window:
+                    verify(True)
+                if current == after:
+                    pair_v27.rollback(PREFIX,first,ORIGINAL,after,manifest)
+                assert bundle.active(PREFIX) == first
+            else:
+                raise ValueError(phase)
+        assert not window, 'missed required power cut'
+        bundle.syncdir(PREFIX)
+
+
 def main(phase):
     assert Path('/.pair-vm').exists() and ROOT.is_mount() and Path('/dev/vda').is_block_device()
     os.umask(0o077)
@@ -131,33 +221,8 @@ def main(phase):
         setup()
         verify(False)
     else:
-        first = (ROOT/'before').read_text()
-        expected = (ROOT/'receipt').read_text()
-        manifest = READY/'manifest.json'
-        if phase == 'upgrade':
-            with bundle.locked(PREFIX):
-                pair_v27.activate(PREFIX,first,ORIGINAL,PORT,bundle.manifest(RELEASE),READY,expected)
-        elif phase == 'remove':
-            verify(True)
-            after = bundle.active(PREFIX)
-            put(ROOT/'after',after.encode())
-            with bundle.locked(PREFIX):
-                bundle.remove(PREFIX,after,manifest)
-        elif phase == 'restore':
-            assert not bundle.active(PREFIX)
-            with bundle.locked(PREFIX):
-                bundle.restore(PREFIX,(ROOT/'after').read_text(),manifest)
-        elif phase == 'rollback':
-            verify(True)
-            with bundle.locked(PREFIX):
-                pair_v27.rollback(PREFIX,first,ORIGINAL,(ROOT/'after').read_text(),manifest)
-        elif phase == 'finish':
-            assert bundle.active(PREFIX) == first
-            verify(False)
-        else:
-            raise ValueError(phase)
-    print('PAIR-CUT',phase,flush=True)
-    time.sleep(120)
+        transition(phase)
+    cut(phase)
 
 
 if __name__ == '__main__':

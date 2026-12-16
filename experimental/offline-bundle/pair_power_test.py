@@ -1,4 +1,4 @@
-"""Cut a NIC-less QEMU guest after each stopped Linux bundle transition."""
+"""Cut a NIC-less QEMU guest during and after stopped Linux bundle transitions."""
 import hashlib
 import json
 from pathlib import Path
@@ -72,12 +72,14 @@ for token in $(cat /proc/cmdline); do case "$token" in phase=*) phase=${token#ph
             out.truncate(128*1024*1024)
         subprocess.run(['mkfs.ext4','-q','-F',disk],check=True)
         boots = set()
-        for phase in ('install','upgrade','remove','restore','rollback','finish'):
+        phases = ('install','upgrade-state','upgrade-ready','upgrade-link','upgrade',
+                  'remove-link','remove','restore-link','restore','rollback-link','rollback','finish')
+        for phase in phases:
             boot = linux_test_guest.boot(kernel,initrd,'PAIR-CUT '+phase,
                                          options='phase='+phase,disk=True)
             assert boot not in boots
             boots.add(boot)
-        print('PASS 6 cold boots, private ext4, real v2.7 forwarding policy before/after and offline rollback')
+        print(f'PASS {len(boots)} cold boots, six mid-operation cuts on private ext4, real v2.7 forwarding policy before/after and offline rollback')
 
 
 if __name__ == '__main__':

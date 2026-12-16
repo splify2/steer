@@ -125,10 +125,33 @@ def exercise(root, baseline, binary, host, assets):
     after = run(*cli,'status')
     assert after != before
     state = Path(run(*cli,'state-dir'))
+    retry = (*pair,'resume-activate',*params)
+    run(*pair,'activate',*params,reject=True)
+    assert run(*retry) == after
+    local = state/'local.json'
+    seed = local.read_bytes()
+    local.write_bytes(seed+b'\n')
+    run(*retry,reject=True)
+    assert local.read_bytes() == seed+b'\n' and run(*cli,'status') == after
+    local.write_bytes(seed)
+    spec.write_bytes(raw+b'\n')
+    run(*retry,reject=True)
+    spec.write_bytes(raw)
+    run(*retry[:-1],'a'*64,reject=True)
+    assert run(*retry) == after
+    # Exercise both possible post-crash pointers regardless of ext4 timing.
+    run(*pair,'rollback','--candidate',after,'--candidate-manifest',output/'manifest.json')
+    assert run(*cli,'status') == before
+    after = run(*retry)
+    assert run(*cli,'status') == after and after != before
+    assert run(*retry) == after
+    state = Path(run(*cli,'state-dir'))
     smoke(root, prefix/after, state, port, apply=True)
+    run(*retry,reject=True)
     manifest = output/'manifest.json'
     selection = ('--generation',after,'--manifest',manifest)
     assert run(*cli,'remove',*selection) == 'none'
+    run(*retry,reject=True)
     assert run(*cli,'restore',*selection) == after
     smoke(root, prefix/after, state, port, revision=2)
     revert = (*pair,'rollback','--candidate',after,'--candidate-manifest',manifest)
@@ -145,7 +168,7 @@ def exercise(root, baseline, binary, host, assets):
         ownership.st_uid,ownership.st_gid,0o600)
     version = subprocess.check_output([prefix/'active/core','version','--json'], timeout=5)
     assert json.loads(version)['core'] == '2.7.0'
-    print('PASS 2.7 inventory, plan, retained gateway, failed/stale switch, real Core/UI, remove, restore, revision 2 and offline rollback')
+    print('PASS 2.7 inventory, plan, retained gateway, failed/stale switch, activation replay, real Core/UI, remove, restore, revision 2 and offline rollback')
 
 
 if __name__ == '__main__':
