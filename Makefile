@@ -1734,3 +1734,11 @@ linux-pair-power-test: linux-pair-test
 .PHONY: openwrt-retention-test
 openwrt-retention-test:
 	python3 -B tests/openwrt-retention.py "$(BASELINE)"
+
+WINCC ?= x86_64-w64-mingw32-gcc
+.PHONY: windows-iocp-build
+windows-iocp-build:
+	mkdir -p "$(BUILD)"
+	$(WINCC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I"$(PROVIDER_SDK)/include" \
+	    -Iexperimental/provider experimental/windows/iocp_stream.c experimental/provider/buffers.c \
+	    experimental/windows/iocp_test.c -lws2_32 -o "$(BUILD)/steer-windows-iocp-test.exe"
