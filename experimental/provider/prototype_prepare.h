@@ -3,6 +3,9 @@
 #ifndef STEER_PROTOTYPE_PREPARE_H
 #define STEER_PROTOTYPE_PREPARE_H
 #include "prototype_config.h"
+#ifdef STEER_MANAGEMENT
+#include "management_job.h"
+#endif
 struct loop;
 struct steer_prototype_prepare;
 struct steer_prototype_prepared_input {
@@ -21,6 +24,7 @@ struct steer_prototype_prepared_input {
     unsigned control_index;
 #ifdef STEER_MANAGEMENT
     char report[8192];
+    struct steer_job_route route;
 #endif
     int validate,error; /* HTTP-style error;499 means cancelled, never published */
 };

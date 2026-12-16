@@ -77,7 +77,7 @@ static void prepare(struct job *job,const struct steer_prototype_socks_vpn_allow
     r->error=interrupted(job);if(r->error)return;
 #ifdef STEER_MANAGEMENT
     if(r->validate==STEER_JOB_REPORT){
-        r->error=steer_management_job(job->document,job->length,r->expected,r->report,sizeof r->report);
+        r->error=steer_management_job(job->document,job->length,r->expected,r->report,sizeof r->report,&r->route);
         if(!r->error)r->error=interrupted(job);
         return;
     }

@@ -3,6 +3,7 @@
  * path, resolver address, environment variable, executable or CLI action. */
 #define _GNU_SOURCE
 #include "management_job.h"
+#include "prototype_config.h"
 #include "dns_wire.h"
 #include "ynode.h"
 #include "jsonw.h"
@@ -208,13 +209,71 @@ static int inventory(FILE *f){
 done:
     ydoc_free(doc);steer_wipe(buf,sizeof buf);return rc;
 }
-int steer_management_job(const char *data,size_t len,uint64_t revision,char *out,size_t cap){
+static int route_query(const struct ynode *root,struct steer_job_route *q){
+    const char *id=text(ynode_get(root,"inbound")),*target=text(ynode_get(root,"target"));
+    const char *port=text(ynode_get(root,"port"));
+    if(!id||strlen(id)>=sizeof q->inbound||!target||strlen(target)>=sizeof q->target||
+       !port||strlen(port)>5||strspn(port,"0123456789")!=strlen(port))return 422;
+    long pn=strtol(port,NULL,10);
+    if(pn<1||pn>65535)return 422;
+    strcpy(q->inbound,id);strcpy(q->target,target);q->port=(uint16_t)pn;
+    return 0;
+}
+static struct steer_pv1_span span(const char *s){
+    return (struct steer_pv1_span){(const uint8_t *)s,(uint32_t)strlen(s)};
+}
+int steer_management_explain(const struct steer_prototype_config *cfg,const struct steer_policy *policy,
+    const struct steer_job_route *q,uint64_t revision,char *out,size_t cap){
+    if(!cfg||!policy||cfg->generation!=revision)return 409;
+    const struct steer_prototype_listener *entry=NULL;
+    for(uint32_t i=0;i<cfg->listener_count;i++){
+        const struct steer_prototype_listener *l=&cfg->listeners[i];
+        if(l->enabled&&!strcmp(l->id,q->inbound)){entry=l;break;}
+    }
+    if(!entry)return 422;
+    uint8_t address[16];
+    struct steer_pv1_endpoint dest={.size=sizeof dest,.version=STEER_PV1_DRAFT_LAYOUT,.port=q->port};
+    if(inet_pton(AF_INET,q->target,address)==1){
+        dest.tag=STEER_PV1_ENDPOINT_IPV4;
+        dest.address=(struct steer_pv1_span){address,4};
+    }else if(inet_pton(AF_INET6,q->target,address)==1){
+        dest.tag=STEER_PV1_ENDPOINT_IPV6;
+        dest.address=(struct steer_pv1_span){address,16};
+    }else{
+        dest.tag=STEER_PV1_ENDPOINT_DOMAIN;
+        dest.address=span(q->target);
+    }
+    struct steer_policy_input in={revision,span(entry->id),span(entry->principal_id),&dest};
+    struct steer_policy_decision decision;
+    if(steer_policy_evaluate(policy,&in,&decision).code)return 422;
+    const char *action="block",*outbound="";
+    if(decision.action==STEER_POLICY_DIRECT)action="direct";
+    else if(decision.action!=STEER_POLICY_BLOCK){
+        unsigned index=decision.action-STEER_POLICY_STREAM_BINDING_BASE;
+        if(index>=cfg->stream_outbound_count)return 503;
+        action="route";
+        outbound=cfg->stream_outbounds[index].id;
+        if(strspn(outbound,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.-")!=strlen(outbound))
+            return 503;
+    }
+    int n=snprintf(out,cap,"{\"revision\":\"%llu\",\"action\":\"%s\",\"outbound\":\"%s\",\"position\":%u}",
+                   (unsigned long long)revision,action,outbound,
+                   decision.rule_index==UINT32_MAX?0:decision.rule_index+1);
+    return n<0||(size_t)n>=cap?503:0;
+}
+int steer_management_job(const char *data,size_t len,uint64_t revision,char *out,size_t cap,struct steer_job_route *q){
+    q->port=0;
     if(len>512)return 422;
     struct err err={0};
     struct ydoc *doc=ydoc_parse_buf(data,len,"job",&err);
     if(!doc)return 422;
     const struct ynode *root=ydoc_root(doc);
     const char *kind=text(ynode_get(root,"kind"));
+    if(kind&&root->kind==YN_MAP&&!root->tag&&root->len==4&&!strcmp(kind,"explain")){
+        int status=route_query(root,q);
+        ydoc_free(doc);
+        return status;
+    }
     FILE *f=fmemopen(out,cap,"w");
     int rc=422;
     if(!f){ydoc_free(doc);return 503;}

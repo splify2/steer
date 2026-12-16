@@ -2691,7 +2691,7 @@ static size_t status_json(struct host *h, char *out, size_t capacity)
 #endif
     n=snprintf(out+used,capacity-used,",\"capabilities\":{\"spec_v3_profile\":\"linked-socks-v1\",\"spec_v3_vless_tcp\":true,"
 #ifdef STEER_MANAGEMENT
-        "\"management_jobs\":true,"
+        "\"management_jobs\":true,\"management_explain\":true,"
 #endif
         "%s%s\"spec_v3_socks_tcp_userpass\":true,\"spec_v3_socks_vpn_bind\":{\"auth\":\"userpass\",\"addresses\":[",wg_cap,inbound_cap);
     if(n<0||(size_t)n>=capacity-used)return 0;
@@ -2933,7 +2933,12 @@ static void prepared_ready(void *user,struct steer_prototype_prepared_input *inp
     if(input->validate==STEER_JOB_REPORT){
         if(h->split_fenced||h->durability_uncertain)control_error(c,503);
         else if(input->expected!=h->current->number)control_error(c,409);
-        else control_response(c,200,input->report,strlen(input->report));
+        else {
+            int rc=input->route.port?steer_management_explain(h->current->config,h->current->policy,
+                &input->route,input->expected,input->report,sizeof input->report):0;
+            if(rc)control_error(c,rc);
+            else control_response(c,200,input->report,strlen(input->report));
+        }
         return;
     }
 #endif
