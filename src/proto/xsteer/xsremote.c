@@ -49,7 +49,7 @@ struct rpair {
     long long expires;
     /* Заполняет этот процесс после проверенного первого сообщения; живёт до перезапуска. */
     uint8_t pub[32];
-    char sas[7];
+    char sas[7], dname[97];
     long long at;
     int pending;
 };
@@ -196,7 +196,9 @@ static void write_state(struct rm *m) {
         if (!p->pending) continue;
         char pub[48];
         xr_b64url(p->pub, 32, pub);
-        fprintf(f, "%s{\"id\":\"%s\",\"pub\":\"%s\",\"sas\":\"%s\",\"at\":%lld}", comma ? "," : "", p->id, pub, p->sas, p->at);
+        fprintf(f, "%s{\"id\":\"%s\",\"pub\":\"%s\",\"sas\":\"%s\",\"at\":%lld,\"name\":", comma ? "," : "", p->id, pub, p->sas, p->at);
+        jsonw_str(f, p->dname);
+        fputc('}', f);
         comma = 1;
     }
     fputs("]}\n", f);
@@ -263,7 +265,7 @@ static int load_devices(struct rm *m) {
         if (dev) snprintf(v.device, sizeof v.device, "%s", dev);
         v.expires = exp;
         for (int k = 0; k < nold; k++)
-            if (!strcmp(old[k].id, v.id) && old[k].pending) { memcpy(v.pub, old[k].pub, 32); memcpy(v.sas, old[k].sas, 7); v.at = old[k].at; v.pending = 1; }
+            if (!strcmp(old[k].id, v.id) && old[k].pending) { memcpy(v.pub, old[k].pub, 32); memcpy(v.sas, old[k].sas, 7); memcpy(v.dname, old[k].dname, sizeof v.dname); v.at = old[k].at; v.pending = 1; }
         m->pair[m->npair++] = v;
     }
     steer_wipe(old, sizeof old);
@@ -524,6 +526,8 @@ static void request(struct rm *m, struct rstream *s) {
     int object = j && j->t == PKJ_OBJ;
     pkj_free(j);
     if (!object) { reply_error(m, s, &q, -32700, "Parse error"); return; }
+    /* До подтверждения владельцем устройство не может ничего: канал привязки только ждёт. */
+    if (s->pairing) { reply_error(m, s, &q, -32001, "Not paired"); return; }
     if (m->qn >= R_QUEUE) { reply_error(m, s, &q, -32000, "Busy"); return; }
     if (m->hpid <= 0 && (m->next_helper > now_s() || helper_start(m))) {
         m->next_helper = now_s() + 1;
@@ -633,6 +637,14 @@ static void handshake(struct rm *m, struct rstream *s, const uint8_t *msg, size_
     long ts = 0, v = 0;
     struct pkj *j = pkj_parse((const char *)payload, pn, err, sizeof err);
     int ok = j && !pkj_long(pkj_get(j, "v"), &v) && v == 1 && !pkj_long(pkj_get(j, "ts"), &ts);
+    /* Имя устройства из заявки — только для показа владельцу: до 64 байт, без управляющих. */
+    char dname[97] = "";
+    const char *nm = j ? pkj_str(pkj_get(j, "name")) : NULL;
+    if (nm && strlen(nm) <= 64) {
+        size_t k = 0;
+        for (const unsigned char *c = (const unsigned char *)nm; *c && k < sizeof dname - 1; c++) dname[k++] = *c < 0x20 || *c == 0x7f ? ' ' : (char)*c;
+        dname[k] = 0;
+    }
     pkj_free(j);
     if (!ok || ts < now_s() - R_SKEW || ts > now_s() + R_SKEW) { rn_hs_wipe(&hs); denied(m, s, dev ? dev->id : NULL, "время рукопожатия"); return; }
     if (ecache_seen(m, hs.re)) { rn_hs_wipe(&hs); denied(m, s, dev ? dev->id : NULL, "повтор рукопожатия"); return; }
@@ -661,10 +673,11 @@ static void handshake(struct rm *m, struct rstream *s, const uint8_t *msg, size_
         } else {
             if (!pair->pending) {
                 memcpy(pair->pub, hs.rs, 32);
+                memcpy(pair->dname, dname, sizeof dname);
                 rn_sas(hs.h, pair->sas);
                 pair->at = now_s();
                 pair->pending = 1;
-                journal(m, "pair_wait", NULL, pair->name);
+                journal(m, "pair_wait", NULL, pair->dname[0] ? pair->dname : pair->name);
             }
             snprintf(reply, sizeof reply, "{\"v\":1,\"pair\":\"wait\",\"sas\":\"%s\"}", pair->sas);
         }
@@ -696,7 +709,6 @@ static void on_data(struct rm *m, uint32_t id, const uint8_t *p, size_t n) {
     }
     s->last = now_s();
     size_t k = n - RN_TAG - 1;
-    if (s->pairing) return; /* в канале привязки вызовов нет */
     if (s->mn + k > R_REQ_MAX) { denied(m, s, s->dev, "слишком большой запрос"); return; }
     uint8_t *b = realloc(s->msg, s->mn + k + 1);
     if (!b) { stream_free(m, s, 1, "память"); return; }
