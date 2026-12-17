@@ -103,7 +103,8 @@ for script, posts, patches, result in (
             assert call(d, 2) == ['ok']
             assert 'api=' + patches[-1] + '\n' in (d/'one').read_text()
         elif result.startswith('register_outcome_unknown'):
-            assert call(d, 100000) == ['register_outcome_unknown']
+            # Ответ на POST потерян: продолжать нечего, следующий цикл регистрирует заново.
+            assert call(d, 100000) == ['POST', 'enable', 'ok']
         elif patches:
             assert call(d, 2) == ['enable', 'ok']
         else:
@@ -116,7 +117,8 @@ with router() as tmp:
     assert call(d, 1, SCRIPT='0,429', RETRY='900') == [
         'POST', 'POST', f'rate_limited: {api}: нет ответа; {relay}: 429']
     assert call(d, 900, 'other') == ['rate_limited']
-    assert call(d, 901) == ['register_outcome_unknown']
+    # После паузы квитанция без ответа отбрасывается: новый ключ, новый POST.
+    assert call(d, 901) == ['POST', 'enable', 'ok']
 
 # The relay candidate gets the same owner check as the direct API candidate.
 with router() as tmp:
@@ -126,15 +128,17 @@ with router() as tmp:
     assert seen == ['POST', 'enable', 'POST', f'register_outcome_unknown: {api}: 200, PATCH 503; {relay}: 200']
     assert call(d, 500, **opts) == ['register_outcome_unknown']
 
-# An uncertain POST must not fall through to a provider that supplies a different key.
+# Потерянный ответ не запрещает запасной источник, если владелец его разрешил (как в Zapret-Manager:
+# Cloudflare, затем генератор santa-atmo.ru). Неполный ответ генератора не публикуется.
 with router() as tmp:
     d = Path(tmp)
     folder = d / 'plugins/conf/warpbox'
     folder.mkdir(parents=True)
     (folder/'settings.json').write_text('{"registration_policy":{"fallback":"allow_external_key"}}')
     seen = call(d, 1, SCRIPT='0,503')
-    assert seen == ['POST', 'POST', f'register_outcome_unknown: {api}: нет ответа; {relay}: 503']
-    assert call(d, 100000) == ['register_outcome_unknown']
+    assert seen == ['POST', 'POST', 'external',
+                    f'register_outcome_unknown: {api}: нет ответа; {relay}: 503; santa-atmo.ru: 200, неполный ответ'], seen
+    assert call(d, 100000) == ['POST', 'enable', 'ok']
 
 # Crash between sending the fallback POST and saving its reply. The original
 # id survives; even if PATCH fails again, neither POST may be replayed.
@@ -174,6 +178,9 @@ for held in ('POST','enable','enroll'):
             p.kill();p.wait()
         assert call(d, 20, 'concurrent')==['rate_limited']
         resumed=call(d, 500, mq=1)
-        assert 'POST' not in resumed and resumed[-1]==('register_outcome_unknown' if held in ('POST','enroll') else 'ok'),resumed
+        if held=='POST':  # убит до ответа: в .pending только ключ, регистрация идёт заново
+            assert resumed==['POST','enable','enroll','ok'],resumed
+        else:
+            assert 'POST' not in resumed and resumed[-1]==('register_outcome_unknown' if held=='enroll' else 'ok'),resumed
 
 print('offline registration: shared lock, path/host failover, rolling budgets, staged resume, kill and 429 on all steps OK')

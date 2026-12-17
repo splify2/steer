@@ -170,9 +170,22 @@ with tempfile.TemporaryDirectory() as tmp:
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
+    # 429 считается по адресу выхода: другое подключение снова пробует API, ReCheck (тот же WAN) — только реле.
     lines, _ = run(d, SCRIPT='429,-1,200,200')
-    assert posts(lines) == [f'via direct {paths[0]}', f'via direct {edge}', f'via finka {edge}'], lines
-    assert lines[-2:] == [f'proof finka {relay} keygen=1', 'ok']
+    assert posts(lines) == [f'via direct {paths[0]}', f'via direct {edge}', f'via finka {paths[0]}'], lines
+    assert lines[-2:] == [f'proof finka {api} keygen=1', 'ok']
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, SCRIPT='429,-1,-1,-1,200,200')
+    assert posts(lines) == [f'via direct {paths[0]}', f'via direct {edge}', f'via finka {paths[0]}',
+                            f'via finka {edge}', f'via recheck {edge}'], lines
+    assert lines[-2:] == [f'proof recheck {relay} keygen=1', 'ok']
+# После 429 на всех путях остаётся загрузочный туннель: у него другой адрес выхода.
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    lines, _ = run(d, SCRIPT='429,-1,-1,-1,-1,405,200,200', TUNNEL='1')
+    assert lines[-3:] == ['down', f'proof bootstrap {api} keygen=1', 'ok'], lines
+    assert run(d, 2)[0] == ['ok']
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
@@ -204,7 +217,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines[-1].startswith('register_outcome_unknown:'), lines
     assert not (d/'one').exists()
     assert 'relay-token' not in (d/'one.pending').read_text()  # only an ambiguity receipt remains
-    assert run(d, 121)[0] == ['register_outcome_unknown']
+    # Продолжать нечего: следующий цикл регистрирует заново новым ключом (как Zapret-Manager).
+    again, journal = run(d, 121)
+    assert posts(again)[:1] == [f'via direct {paths[0]}'] and again[-1] == 'ok', again
+    assert any('остался без ответа' in s for s in journal), journal
 
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
@@ -352,7 +368,7 @@ for failure in (dict(LATE_PROOF='1'), dict(REJECT='all')):
             assert not (d/'one.pending').exists() and 'mq_priv=\n' in (d/'one').read_text()
 assert not errors, errors
 
-# Успех HTTP с неполным ответом не даёт права включать устройство или повторять POST.
+# Успех HTTP с неполным ответом не даёт права включать устройство или повторять POST в этом цикле.
 invalid = []
 for key, value in (('id', 'null'), ('id', '""'), ('v4', 'null'), ('v4', '"не адрес"'), ('public_key', 'null')):
     with tempfile.TemporaryDirectory() as tmp:
@@ -364,7 +380,26 @@ for key, value in (('id', 'null'), ('id', '""'), ('v4', 'null'), ('v4', '"не �
         if len(lines) != 2 or not lines[-1].startswith('register_outcome_unknown'):
             invalid.append((key, value, lines))
         else:
-            assert run(d, 121)[0] == ['register_outcome_unknown']
+            # Ключ без ответа провайдера не продолжить: следующий цикл — новый ключ, новый POST.
+            again, _ = run(d, 121)
+            assert posts(again) and again[-1] == 'ok', again
 assert not invalid, invalid
+
+# Подключение, через которое шла регистрация, удалили из спеки (на роутере: .rotate.pending с
+# via=loc_9elh2c). Раньше такой .pending навсегда давал registration_failed без единого запроса.
+for step, expect in (('', [f'proof direct {api} keygen=0', 'ok']),
+                     ('enable', [f'via direct enable {paths[3]}/x1', f'proof direct {api} keygen=0', 'ok'])):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        key = base64.b64encode(bytes([1]) * 32).decode()
+        pub = base64.b64encode(bytes([2]) * 32).decode()
+        (d/'one.pending').write_text(
+            f'id=x1\ntoken=secret-fixture\npriv={key}\npub={pub}\npeer_pub=aa\nv4=10.0.0.2\nv6=\nclient_id=\n'
+            f'api={paths[3]}\nvia=loc_9elh2c\nverified=\nuncertain=\nstep={step}\nmq_priv=\nmq_peer=\nmq_ep4=\nmq_ep6=\n')
+        (d/'one.pending').chmod(0o600)
+        lines, journal = run(d, SLOT='warp.1')
+        assert lines == expect, (step, lines)
+        assert any('loc_9elh2c' in s and 'больше нет' in s for s in journal), journal
+        assert 'via=direct\n' in (d/'one').read_text() and not (d/'one.pending').exists()
 
 print('PASS WARP registration: marked paths, API order, verification, rejected cache, resume and shared 429')

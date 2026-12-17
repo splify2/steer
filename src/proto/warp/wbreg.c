@@ -8,8 +8,12 @@
  * разработки: 200 и warp_enabled=true, после чего туннель несёт данные.
  *
  * POST выдаётся только по долговечной квитанции роутера. В одном цикле адреса перебираются с тем же
- * ключом; после сбоя известная регистрация продолжается с записанного шага, а потерянный
- * POST без сохранённого ответа не повторяется. После 429 на POST API остаётся реле в этом цикле. */
+ * ключом; после сбоя известная регистрация продолжается с записанного шага. POST, ответ на который
+ * потерян, в следующем цикле не продолжается — продолжать нечего (нет id и token): ключ
+ * отбрасывается, и регистрация идёт заново новым ключом под тем же бюджетом. Так делает
+ * Zapret-Manager (_awg_cf_register): каждая попытка — новый ключ и все источники по очереди.
+ * После 429 на POST API этим путём остаётся реле; путь с другим адресом выхода (другое подключение,
+ * загрузочный туннель) снова пробует API: Cloudflare ограничивает частоту по адресу. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -120,7 +124,9 @@ struct cycle {
     const char *attempt_host;
     int status;
     int unknown;
-    int relay_only;
+    int relay_only; /* 429 от API на этом пути: дальше по нему только реле */
+    int throttled;  /* был 429 в этом цикле: итог rate_limited, серию ошибок не сбрасывать */
+    int wan_throttled; /* 429 пришёл на адрес WAN (напрямую или через ReCheck) */
     const char *last_host;
     char attempts[192];
 };
@@ -196,7 +202,8 @@ static enum delivery exchange(struct cycle *x, const struct wb_req *q, struct wb
         /* Квитанция и пауза уже записаны. Для PATCH устройство известно,
          * новую регистрацию вместо продолжения не начинаем. */
         if (!bad && !strcmp(q->method, "POST") && !strcmp(q->host, REG_HOSTS[0].host)) {
-            x->relay_only = 1;
+            x->relay_only = x->throttled = 1;
+            if (x->via && strcmp(x->via, WB_BOOT_VIA) && (!x->net || !x->net->table)) x->wan_throttled = 1;
             return THROTTLED;
         }
         return STOP;
@@ -466,9 +473,11 @@ int wb_reg_save(const char *path, const struct wb_reg *r) {
     return sync_parent(path);
 }
 
-/* Для загрузочного профиля отличаем отсутствие файла (1) от ошибки (-1). */
-static int reg_load(const char *path, struct wb_reg *r, int private_file) {
+/* Для загрузочного профиля отличаем отсутствие файла (1) от ошибки (-1).
+ * parsed: файл прочитан без ошибок, даже если запись неполная. */
+static int reg_read(const char *path, struct wb_reg *r, int private_file, int *parsed) {
     memset(r, 0, sizeof(*r));
+    if (parsed) *parsed = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return private_file && errno == ENOENT ? 1 : -1;
@@ -511,12 +520,27 @@ static int reg_load(const char *path, struct wb_reg *r, int private_file) {
     wipe(line, sizeof line);
     bad |= ferror(f) || bytes != (size_t)st.st_size; /* обрыв или нулевой байт внутри строки */
     fclose(f);
+    if (parsed) *parsed = !bad;
     /* identity_free сверяет и ключи незавершённых .pending без ответа провайдера. */
     return !bad && r->priv[0] && r->peer_pub[0] && r->v4[0] ? 0 : -1;
+}
+static int reg_load(const char *path, struct wb_reg *r, int private_file) {
+    return reg_read(path, r, private_file, NULL);
 }
 
 int wb_reg_load(const char *path, struct wb_reg *r) {
     return reg_load(path, r, 0);
+}
+
+/* .pending, в котором нет ответа провайдера: ключ записан до POST, ответ потерян (или запись
+ * очищена после отказа). Устройства с известным id нет — продолжать нечего. */
+int wb_reg_pending_abandoned(const char *path) {
+    struct wb_reg r;
+    int parsed;
+    reg_read(path, &r, 0, &parsed);
+    int abandoned = parsed && !r.id[0] && !r.token[0] && !r.peer_pub[0] && !r.v4[0] && !r.step[0] && !r.mq_priv[0];
+    wb_reg_wipe(&r);
+    return abandoned;
 }
 
 /* В файл AWG ключ идёт как есть. Проверяем тот же формат, что и key_from_b64:
@@ -814,6 +838,16 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         goto end;
     }
+    if (staged && wb_reg_pending_abandoned(pending)) {
+        /* Прошлый POST остался без ответа. Без id и token продолжать нечего, а ждать
+         * ответа, который уже не придёт, — значит не зарегистрировать туннель никогда. */
+        if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) {
+            snprintf(why, wn, "io_error");
+            goto end;
+        }
+        fprintf(stderr, "steer-warpbox: регистрация: прошлый запрос остался без ответа — регистрирую заново с новым ключом\n");
+        staged = 0;
+    }
     cached = !wb_reg_load(path, r);
     if (!cached && (!lstat(path, &st) || errno != ENOENT)) {
         snprintf(why, wn, "io_error");
@@ -877,8 +911,17 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         for (; pi < plan->n; pi++)
             if (!strcmp(plan->paths[pi].name, *r->via ? r->via : "direct")) break;
         if (pi == plan->n && !(bootstrap && !strcmp(r->via, WB_BOOT_VIA))) {
-            snprintf(why, wn, "registration_failed");
-            goto end;
+            /* Подключения, через которое шла регистрация, больше нет (выход удалён или
+             * переименован). id и token от пути не зависят: продолжаем первым путём. */
+            if (!plan->n) {
+                snprintf(why, wn, "registration_failed");
+                goto end;
+            }
+            fprintf(stderr, "steer-warpbox: регистрация: подключения «%s» больше нет — продолжаю через «%s»\n",
+                    *r->via ? r->via : "напрямую", plan->paths[0].name);
+            pi = 0;
+            snprintf(r->via, sizeof r->via, "%s", plan->paths[0].name);
+            if (wb_reg_save(pending, r)) goto io_error;
         }
         if (guard && !guard(owner, path, r)) {
             snprintf(why, wn, "register_outcome_unknown");
@@ -888,6 +931,9 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
     }
     if (plan && plan->on_admit && plan->on_admit(plan->arg)) goto io_error;
 next:
+    /* 429 считается по адресу выхода. Другой выход и загрузочный туннель снова пробуют API;
+     * ReCheck выходит тем же адресом WAN, у него остаётся только реле. */
+    if (plan) x.relay_only = pi < plan->n && !plan->paths[pi].table ? x.wan_throttled : 0;
     if (plan && pi == plan->n) {
         x.via = WB_BOOT_VIA;
         /* Полная запись ждёт только проверки собственного ключа. */
@@ -996,18 +1042,18 @@ reject:
         if (wb_reg_save(pending, r)) goto io_error;
     } else if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) goto io_error;
     keep = 0;
-    if (!create_new || external_tried || x.relay_only) goto failed;
+    if (!create_new || external_tried || x.throttled) goto failed;
     create_new = fresh = 1;
     start = i + 1;
     if (start < REG_COUNT) goto next;
 advance:
     boot_close(&x, plan);
-    if (plan && (pi + 1 < plan->n || (pi + 1 == plan->n && bootstrap && !x.relay_only && !x.unknown))) {
+    if (plan && (pi + 1 < plan->n || (pi + 1 == plan->n && bootstrap))) {
         pi++;
         start = 0;
         goto next;
     }
-    if (external && !x.unknown && !x.relay_only) {
+    if (external) {
         if (plan) {
             for (pi = 0; pi < plan->n && strcmp(plan->paths[pi].name, "direct"); pi++) {}
             if (pi == plan->n) goto failed;
@@ -1032,7 +1078,7 @@ advance:
     }
 failed:
     if (!keep && !x.unknown && create_new && unlink(pending) && errno != ENOENT) goto io_error;
-    snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" : x.relay_only ? "rate_limited" :
+    snprintf(why, wn, "%s", x.unknown ? "register_outcome_unknown" : x.throttled ? "rate_limited" :
                             rejected ? "key_not_accepted" : "registration_failed");
     goto end;
 io_error:
@@ -1042,7 +1088,7 @@ publish:
     if (!strcmp(r->via, WB_BOOT_VIA)) strcpy(r->via, "bootstrap");
     r->uncertain[0] = 0;
     if (wb_reg_save(pending, r) || rename(pending, path) || sync_parent(path) ||
-        (!x.relay_only && wb_budget_success(&x.budget))) {
+        (!x.throttled && wb_budget_success(&x.budget))) {
         snprintf(why, wn, "io_error");
         goto end;
     }

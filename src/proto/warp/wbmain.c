@@ -2531,6 +2531,8 @@ static const char *check_budget(struct member *m, enum budget_use use, int64_t *
     int create = lstat(path, &st) != 0;
     if (create && errno != ENOENT)
         e = "io_error";
+    else if (!create && wb_reg_pending_abandoned(path))
+        create = 1; /* ответ на прошлый POST потерян: wb_provision_until начнёт заново */
     else if (!create) {
         struct wb_reg pending;
         if (wb_reg_load(path, &pending) || !strcmp(pending.step, "enrolling"))

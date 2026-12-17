@@ -81,6 +81,8 @@ int wb_provision(const char *etc, const char *path, const char *rotate, int masq
 /* Кэш регистрации (0600, запись заменой). 0 — прочитан/записан. */
 int wb_reg_save(const char *path, const struct wb_reg *r);
 int wb_reg_load(const char *path, struct wb_reg *r);
+/* 1 — .pending без ответа провайдера (потерянный POST): продолжать нечего, регистрировать заново. */
+int wb_reg_pending_abandoned(const char *path);
 /* 0 — файл, 1 — встроенный профиль, -1 — загрузочный путь недоступен. */
 int wb_reg_boot_load(const char *path, struct wb_reg *r, int builtin);
 void wb_reg_wipe(struct wb_reg *r);
