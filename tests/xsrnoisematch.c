@@ -8,6 +8,11 @@
 #include "xsrnoise.h"
 
 int xc_random(unsigned char *out, size_t n) { return getrandom(out, n, 0) == (ssize_t)n ? 0 : -1; }
+/* Обёртки X25519 из reality.c (их отдаёт net1 плагину xsteer) — здесь прямо над слоем scrypto. */
+int xc_x25519_public(const unsigned char priv[32], unsigned char pub[32]) { return sc_x25519_base(pub, priv) == 0 ? 0 : -1; }
+int x25519_shared_ext(const unsigned char priv[32], const unsigned char peer[32], unsigned char out[32]) {
+    return sc_x25519(out, priv, peer) == 0 ? 0 : -1;
+}
 
 static int fails;
 #define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "xsrnoisematch: %s\n", m); fails++; } } while (0)

@@ -782,7 +782,7 @@ static int load_key(struct rm *m) {
     close(fd);
     if (n <= 0) return -1;
     b[strcspn(b, "\r\n")] = 0;
-    int rc = xr_unb64url(b, m->key, 32) || sc_x25519_base(m->pub, m->key) ? -1 : 0;
+    int rc = xr_unb64url(b, m->key, 32) || xc_x25519_public(m->key, m->pub) ? -1 : 0;
     steer_wipe(b, sizeof b);
     return rc;
 }
@@ -794,7 +794,7 @@ int cmd_xsteer_remote_key(const char *dir) {
     snprintf(path, sizeof path, "%s/router.key", dir);
     struct rm m = { .dir = dir };
     if (load_key(&m)) {
-        if (xc_random(key, 32) || sc_x25519_base(pub, key)) return 1;
+        if (xc_random(key, 32) || xc_x25519_public(key, pub)) return 1;
         xr_b64url(key, 32, b);
         snprintf(tmp, sizeof tmp, "%s.tmp", path);
         int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);

@@ -58,7 +58,7 @@ static int mix_key_and_hash(struct rn_hs *hs, const uint8_t *ikm, size_t n) {
 
 static int mix_dh(struct rn_hs *hs, const uint8_t priv[RN_KEY], const uint8_t pub[RN_KEY]) {
     uint8_t dh[RN_KEY];
-    int rc = sc_x25519(dh, priv, pub) ? -1 : mix_key(hs, dh, RN_KEY);
+    int rc = x25519_shared_ext(priv, pub, dh) ? -1 : mix_key(hs, dh, RN_KEY);
     steer_wipe(dh, sizeof dh);
     return rc;
 }
@@ -128,7 +128,7 @@ int rn_init(struct rn_hs *hs, enum rn_mode mode, int initiator, const uint8_t s[
     memcpy(hs->ck, hs->h, RN_HASH);
     mix_hash(hs, prologue, pn);
     memcpy(hs->s, s, RN_KEY);
-    if (sc_x25519_base(hs->s_pub, s)) return -1;
+    if (xc_x25519_public(s, hs->s_pub)) return -1;
     if (mode == RN_IKPSK1) {
         if (!psk) return -1;
         memcpy(hs->psk, psk, RN_KEY);
@@ -144,7 +144,7 @@ int rn_init(struct rn_hs *hs, enum rn_mode mode, int initiator, const uint8_t s[
 static int take_e(struct rn_hs *hs, const uint8_t e[RN_KEY]) {
     if (e) memcpy(hs->e, e, RN_KEY);
     else if (xc_random(hs->e, RN_KEY)) return -1;
-    return sc_x25519_base(hs->e_pub, hs->e) ? -1 : 0;
+    return xc_x25519_public(hs->e, hs->e_pub) ? -1 : 0;
 }
 
 static int token_e(struct rn_hs *hs, const uint8_t pub[RN_KEY]) {
