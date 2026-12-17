@@ -335,7 +335,7 @@ static void iptables_masq_drop_all(void) {
 }
 
 /* Каким инструментам нужен masquerade выхода: iptables — всем с устройством, кроме тех, кто наружу
- * ходит от своего имени (out_self_natting: у interface и awg он нужен, у vless и xsteer — нет);
+ * ходит от своего имени (out_self_natting: у interface, awg и xsteer он нужен, у vless — нет);
  * ip6tables — тем из них, у кого маршрут IPv6. */
 static int masq_tools(const struct output *o, const char *tools[2]) {
     if (!out_has_device(o) || out_self_natting(o)) return 0;

@@ -775,7 +775,8 @@ int main(void) {
         check("xsteer: один кандидат в devices", 1, cand_n(&g_spec.out[0]));
         check("xsteer: считается выходом с устройством", 1, out_has_device(&g_spec.out[0]));
         check("xsteer: устройство создаёт наш процесс", 1, out_engine_managed(&g_spec.out[0]));
-        check("xsteer: masquerade не нужен", 1, out_self_natting(&g_spec.out[0]));
+        /* Ноды xsteer принимают только адрес клиента: адреса LAN подменяет steer. */
+        check("xsteer: masquerade ставит steer", 0, out_self_natting(&g_spec.out[0]));
         /* Умолчание conf ({etc}/xsteer/<выход>.conf) — у программы плагина, а не в ключах. */
         check_str("xsteer: ключи вида пусты", "{}", out_plugin_keys(&g_spec.out[0]));
 #else

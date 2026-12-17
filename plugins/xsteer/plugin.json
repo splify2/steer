@@ -32,7 +32,7 @@
       "/dev/net/tun"
     ],
     "plugins": {
-      "net1": "^1.18.0"
+      "net1": "^1.18.1"
     }
   },
   "permissions": [
@@ -50,7 +50,6 @@
           "mark",
           "ctmark",
           "engine-owned",
-          "self-nat",
           "over"
         ],
         "helper": {
@@ -70,9 +69,6 @@
           "argv": [
             "check"
           ]
-        },
-        "texts": {
-          "selfnat_why": "masquerade не нужен и вреден: адреса клиентов уходят к хабу, а NAT скрыл бы, от какой пиры пришёл пакет"
         }
       }
     ],
