@@ -175,6 +175,8 @@ static void boundaries(void) {
     xp_capacity(&c,&cap,1,10,10,305999);
     CHECK(cap.uplink==10);
 }
+static uint8_t busy_first;
+static int busy_key(const uint8_t key[32]) { return key[0]==busy_first; }
 static void directory(void) {
     struct xs_conf c={0};
     struct xp_list l={.serial=1,.end=UINT64_MAX,.count=3};
@@ -193,6 +195,17 @@ static void directory(void) {
         strcpy(v->country,i==1 ? "FR" : "DE");
         snprintf(v->name,sizeof v->name,"%c.test.xst",'a'+i);
     }
+    CHECK(!xp_bind(&c,l.node));
+    /* Нода, занятая соседним выходом того же устройства: автомат и страна её обходят, явное имя —
+     * нет; если других подходящих нет, берётся занятая. */
+    xp_busy=busy_key;
+    busy_first=1;
+    CHECK(!xp_choose(&c,&l,"auto",0) && c.peer->pub[0]==2);
+    CHECK(!xp_choose(&c,&l,"DE",0) && c.peer->pub[0]==3 && !strcmp(c.country,"DE"));
+    CHECK(!xp_choose(&c,&l,"a.test.xst",0) && c.peer->pub[0]==1 && c.pinned);
+    busy_first=2;
+    CHECK(!xp_choose(&c,&l,"FR",0) && c.peer->pub[0]==2);
+    xp_busy=NULL;
     CHECK(!xp_bind(&c,l.node));
     CHECK(!xp_choose(&c,&l,"auto",1) && c.peer->pub[0]==1);
     CHECK(!xp_choose(&c,&l,"FR",1) && !c.pinned && c.peer->pub[0]==2);
