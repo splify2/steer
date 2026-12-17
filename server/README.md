@@ -6,10 +6,11 @@
 
 ## Установка
 
-Выберите архив `steer-obfs` для `x86_64` или `aarch64` в [релизе 2.7.2](https://github.com/splify2/steer/releases/tag/v2.7.2) или [ветке dist-vps](https://github.com/splify2/steer/tree/dist-vps). В примере входящий TCP-порт 4567, локальный UDP-порт WireGuard 51820.
+Выберите архив `steer-obfs` для `x86_64` или `aarch64` в [последнем релизе](https://github.com/splify2/steer/releases/latest) или [ветке dist-vps](https://github.com/splify2/steer/tree/dist-vps). В примере входящий TCP-порт 4567, локальный UDP-порт WireGuard 51820.
 
 ```sh
-tar -xzf steer-obfs-2.7.2-x86_64.tar.gz
+V=2.7.3   # версия скачанного архива
+tar -xzf steer-obfs-$V-x86_64.tar.gz
 cd obfs-x86_64
 sudo sh install.sh --port 4567 --forward 127.0.0.1:51820
 systemctl status steer-obfs

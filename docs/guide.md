@@ -47,13 +47,14 @@ opkg install /tmp/steer-core-2.7.2-1_x86_64.ipk
 ### SteerUI
 
 Для управления правилами через LuCI скачайте `luci-app-steer` из [steerui-dist](https://github.com/splify2/releases/tree/steerui-dist).
-Проверьте `VERSION` и `SHA256SUMS`, скопируйте файл в `/tmp`. Для версии `0.1.0-r43` выполните одну команду.
+Проверьте `VERSION` и `SHA256SUMS`, скопируйте файл в `/tmp` и выполните одну команду. `V` — содержимое `VERSION`, например `0.1.0-r49`.
 
 ```sh
+V=0.1.0-r49
 # apk
-apk add --allow-untrusted /tmp/luci-app-steer-0.1.0-r43.apk
+apk add --allow-untrusted /tmp/luci-app-steer-$V.apk
 # opkg
-opkg install /tmp/luci-app-steer_0.1.0-r43_all.ipk
+opkg install /tmp/luci-app-steer_${V}_all.ipk
 ```
 
 В LuCI откройте **Сервисы → SteerUI**. Пакет интерфейса устанавливается отдельно от `steer-core`.
@@ -589,10 +590,11 @@ N` (номер таблицы — в `/var/lib/steer/registry`): в таблиц
 
 ## Обфускация: WireGuard поверх TCP
 
-На роутере нужен плагин `obfs`, на VPS с WireGuard — сервер из [релиза Steer 2.7.2](https://github.com/splify2/steer/releases/tag/v2.7.2) или [ветки dist-vps](https://github.com/splify2/steer/tree/dist-vps). Выберите `x86_64` или `aarch64` для сервера.
+На роутере нужен плагин `obfs`, на VPS с WireGuard — сервер из [последнего релиза Steer](https://github.com/splify2/steer/releases/latest) или [ветки dist-vps](https://github.com/splify2/steer/tree/dist-vps). Выберите `x86_64` или `aarch64` для сервера.
 
 ```sh
-tar -xzf steer-obfs-2.7.2-x86_64.tar.gz
+V=2.7.3   # версия скачанного архива
+tar -xzf steer-obfs-$V-x86_64.tar.gz
 cd obfs-x86_64 && sudo sh install.sh --port 4567 --forward 127.0.0.1:51820
 ```
 
