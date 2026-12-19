@@ -31,11 +31,23 @@ for custom in (False, True):
         base = d / ('alternate' if custom else 'plugins')
         folder = base / 'conf/warpbox'
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'settings.json').write_text('{"registration_policy":{"min_interval_s":600}}')
+        (folder / 'settings.json').write_text('{"registration_policy":{"min_interval_s":600,"fallback":"local_key_only"}}')
         env = {'STEER_PLUGINS_ETC': str(base)} if custom else {}
         assert call(d, 1, **env)[-1] == 'ok'
         assert call(d, 121, 'two', **env) == ['rate_limited']
         assert call(d, 601, 'two', **env)[-1] == 'ok'
+
+# 2.7.8: исчерпанный лимит роутера не закрывает запас santa-atmo — тот не регистрирует устройство у
+# Cloudflare и лимит не тратит. Квитанция лимита при этом не пишется: следующий POST ждёт как раньше.
+with router() as tmp:
+    d = Path(tmp)
+    folder = d / 'plugins/conf/warpbox'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'settings.json').write_text('{"registration_policy":{"min_interval_s":600}}')
+    assert call(d, 1)[-1] == 'ok'
+    seen = call(d, 121, 'two')
+    assert seen[0] == 'external' and seen[-1].startswith('rate_limited: santa-atmo.ru'), seen
+    assert call(d, 601, 'two')[-1] == 'ok'
 
 # Две настройки одного лимита нельзя свести к первой по порядку.
 for raw in ('{"registration_policy":{"min_interval_s":120,"min_interval_s":900}}',
@@ -197,3 +209,31 @@ with router() as tmp:
     seen = call(d, 1, SCRIPT='0,503', default=True)
     assert seen[:3] == ['POST', 'POST', 'external'], seen
 print('PASS WARP default: external key fallback on without settings')
+
+# 2.7.8: 401 «Invalid public key» — ключ уже зарегистрирован прошлым POST без ответа. Новый ключ и тот же адрес,
+# а не перебор всех адресов и путей с тем же ключом (на роутере это было десять 401 подряд).
+with router() as tmp:
+    d = Path(tmp)
+    taken = '{"success":false,"errors":[{"code":1001,"message":"Invalid public key"}]}'
+    seen = call(d, 1, PLAN='1', SCRIPT='401,200,200', BODY_401=taken)
+    assert seen == ['via direct POST', 'via direct POST', 'via direct enable', 'proof direct api.cloudflareclient.com keygen=2', 'ok'], seen
+    # Другой 401 — обычный отказ, ключ не меняем.
+with router() as tmp:
+    d = Path(tmp)
+    seen = call(d, 1, PLAN='1', SCRIPT='401,401,401,401,401,401,401,401,401,401,401,401,401,401,401', BODY_401='{"errors":[{"code":10000,"message":"Authentication error"}]}')
+    assert not any('keygen=2' in x for x in seen) and seen[-1].startswith('registration_failed'), seen
+
+# 2.7.8: .pending, застрявший на PATCH «enrolling» (ответ потерян, повтора нет), держал туннель в
+# register_outcome_unknown навсегда. Свежий ещё ждём, старше часа — бросаем и регистрируем заново.
+with router() as tmp:
+    d = Path(tmp)
+    pending = d / 'one.pending'
+    pending.write_text('step=enrolling\n')
+    pending.chmod(0o600)
+    assert call(d, 1) == ['register_outcome_unknown'], call(d, 1)
+    old = time.time() - 3700
+    os.utime(pending, (old, old))
+    seen = call(d, 1)
+    assert seen[-1] == 'ok' and 'POST' in seen, seen
+    assert not pending.exists()
+print('PASS WARP 2.7.8: new key after 401 Invalid public key, stuck enrolling .pending dropped after an hour')

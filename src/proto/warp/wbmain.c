@@ -208,16 +208,34 @@ static const char *reg_error(const char *s) {
 static int identity_free(const void *, const char *, const struct wb_reg *);
 static int provision_member(struct member *m, int64_t deadline, const char *path, const char *rotate, struct wb *repair,
                             const char *ip, unsigned port, struct wb_pair pair, struct wb_reg *r, char *why, size_t wn);
+/* Регистрация отложена не из-за ответа Cloudflare, а из-за пути: раньше молча, и журнал с статусом
+ * ничего не объясняли. Пишем один раз на смену причины и не проверяем путь чаще раза в 30 с. */
+static int reg_held(struct member *m, const char *code, const char *prev) {
+    char text[sizeof m->reg_reason];
+    if (*m->over)
+        snprintf(text, sizeof text, "%s: путь через «%s» %s", code, m->over,
+                 !strcmp(code, "underlay_unavailable") && (!m->sock_mark || !m->probe_safe) ? "ещё не готов"
+                                                                                           : "не открывает Cloudflare (1.1.1.1)");
+    else
+        snprintf(text, sizeof text, "%s: нет связи с Cloudflare (1.1.1.1)", code);
+    if (strcmp(text, prev)) LOG("%s: регистрация ждёт — %s\n", m->name, text + strlen(code) + 2);
+    snprintf(m->reg_reason, sizeof m->reg_reason, "%s", text);
+    m->reg_error = code;
+    m->reg_retry = mono_s() + 30;
+    return -1;
+}
 static int member_reg(struct member *m) {
     char why[256] = "";
     if (cancel_reason()) return -1;
     if (mono_s() < m->reg_retry) return -1;
     if ((m->sock_req || m->over[0]) && (!m->sock_mark || !m->probe_safe))
-        return -1;
+        return reg_held(m, "underlay_unavailable", m->reg_reason);
     struct wb_reg r;
     /* Bootstrap only. Never convert/enroll an existing active device in place. */
     int cached = !wb_reg_load(m->reg_path, &r);
     int convert = cached && (m->owner->mq ? !wb_reg_has_masque(&r) : !!r.mq_priv[0]);
+    char prev[sizeof m->reg_reason];
+    snprintf(prev, sizeof prev, "%s", m->reg_reason);
     m->reg_error = NULL;
     m->reg_reason[0] = 0;
     if (convert && m != &m->owner->scan) {
@@ -226,10 +244,14 @@ static int member_reg(struct member *m) {
     }
     if (!cached || convert) {
         struct stat st;
-        if ((!cached && (!lstat(m->reg_path, &st) || errno != ENOENT)) || m->pin_since ||
-            ((m->sock_req || m->over[0]) && (m->reg_error = path_gate(m)))) {
+        if ((!cached && (!lstat(m->reg_path, &st) || errno != ENOENT)) || m->pin_since) {
             wb_reg_wipe(&r);
             return -1;
+        }
+        const char *gate = m->sock_req || m->over[0] ? path_gate(m) : NULL;
+        if (gate) {
+            wb_reg_wipe(&r);
+            return reg_held(m, gate, prev);
         }
     }
     if (provision_member(m, 0, m->reg_path, NULL, NULL, m->ip, m->port, m->pair, &r, why, sizeof why)) {
@@ -2005,6 +2027,14 @@ static void change_one(struct wb *w, struct member *m, const struct wb_work *wor
         r->error = "stale_candidate";
         return;
     }
+    if (!m->have_reg && act == WB_ROTATE && !reregister) {
+        /* Туннель ещё ни разу не зарегистрирован: сменить нечего, но «Новые ключи» значат «получи ключ
+         * сейчас». Фоновая регистрация ждала паузу WB_REG_RETRY_S — снимаем её, цикл начнёт сразу. */
+        m->reg_retry = 0;
+        r->state = "registration_started";
+        LOG("%s: регистрация запущена вручную\n", m->name);
+        return;
+    }
     if (!m->have_reg || !m->ip[0] || !m->port || !wb_reg_matches_disk(m->reg_path, &m->reg)) {
         r->error = "no_active_config";
         return;
@@ -2547,7 +2577,7 @@ static const char *check_budget(struct member *m, enum budget_use use, int64_t *
     int create = lstat(path, &st) != 0;
     if (create && errno != ENOENT)
         e = "io_error";
-    else if (!create && wb_reg_pending_abandoned(path))
+    else if (!create && (wb_reg_pending_abandoned(path) || wb_reg_pending_stuck(path)))
         create = 1; /* ответ на прошлый POST потерян: wb_provision_until начнёт заново */
     else if (!create) {
         struct wb_reg pending;
