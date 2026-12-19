@@ -174,6 +174,21 @@ static void check_table_adoption(void) {
     check("пустая таблица заменяет прежнюю", 0, (int)g_dch_n);
 }
 
+/* #47 steer: срок элемента real-ip — по границам кэша, и повторный ответ его не укорачивает. */
+static void check_realip_ttl(void) {
+    struct dcache_cfg saved = g_dcache_cfg;
+    g_dcache_cfg = (struct dcache_cfg){ .entries = 2048, .ttl_min = 3600, .ttl_max = 86400 };
+    check("realip ttl: первый ответ 275 → cache_ttl.min", 3600, realip_set_ttl(275));
+    check("realip ttl: выше max — max", 86400, realip_set_ttl(200000));
+    g_dcache_cfg.entries = 0;
+    check("realip ttl: без кэша — как ответ", 275, realip_set_ttl(275));
+    check("realip ttl: ноль не навечно", 1, realip_set_ttl(0));
+    g_dcache_cfg = saved;
+    check("realip ttl: новый элемент — свой срок", 600, realip_note("keep.test", 0xc6336401, 600, 0));
+    uint32_t t = realip_note("keep.test", 0xc6336401, 57, 0);
+    check("realip ttl: короткий ответ не укорачивает", 1, t >= 599 && t <= 600);
+}
+
 static void check_table_rules_transaction(void) {
     char path[] = "/tmp/dnsmatch-rules-XXXXXX";
     int fd = mkstemp(path);
@@ -181,6 +196,15 @@ static void check_table_rules_transaction(void) {
     if (write(fd, "old.example\n", 12) != 12) exit(2);
     close(fd);
     char table[1024];
+    /* Первая таблица процесса со списком, которого нет: прежней нет, и отказ оставил бы резолвер
+     * без каналов вовсе (SPL-16/17: dnsd выходил и перезапускался по кругу). Принимается без него. */
+    tabfmt_forget_loaded();
+    struct tabfmt_feed first = { .load_rules = 1 };
+    snprintf(table, sizeof(table), "2\nmissing|out|0|4|gone|/tmp/dnsmatch-no-such-list\nold|out|0|4|old|%s\n", path);
+    check("first table: принята без отсутствующего списка", 1, tabfmt_feed(&first, table, strlen(table)));
+    check("first table: остальные списки работают", 1,
+          g_dch_n == 2 && dch_matches(&g_dch[1], "old.example") && !dch_matches(&g_dch[0], "old.example"));
+    free(first.buf);
     struct tabfmt_feed feed = { .load_rules = 1 };
     snprintf(table, sizeof(table), "1\nold|out|0|4|old|%s\n", path);
     check("snapshot: первая таблица и правила", 1, tabfmt_feed(&feed, table, strlen(table)));
@@ -2319,6 +2343,7 @@ int main(void) {
     }
 
     check_dns_map();
+    check_realip_ttl();
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");
     return fails ? 1 : 0;
 }

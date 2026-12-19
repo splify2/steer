@@ -909,7 +909,22 @@ static void pin_events(void) {
     check("смена только слота по замеру — один switched", ev.switched == 3 && !strcmp(ev.from, "lo") &&
           !strcmp(ev.to, "lo") && !strcmp(ev.member, "backup") && !strcmp(ev.why, "latency") &&
           !ev.by[0] && !strcmp(all_slot, "mark_302") && !touched(), 1);
+    {   /* Строка выбора у группы, которой больше нет в спеке, снимается при следующем select. */
+        char sp_path[320];
+        snprintf(sp_path, sizeof(sp_path), "%s/select", steer_keep_dir());
+        FILE *sf = fopen(sp_path, "a");
+        if (sf) { fputs("man_gone wg\n", sf); fclose(sf); }
+    }
     check("ручное закрепление wg", fog_select(&g_spec, &fo_store_files, "all", "wg", 1, pin_event, &ev, stdout), 0);
+    {
+        char sp_path[320], got[256] = "";
+        snprintf(sp_path, sizeof(sp_path), "%s/select", steer_keep_dir());
+        FILE *sf = fopen(sp_path, "r");
+        size_t gn = sf ? fread(got, 1, sizeof(got) - 1, sf) : 0;
+        if (sf) fclose(sf);
+        got[gn] = '\0';
+        check("select снимает строку исчезнувшей группы", !strstr(got, "man_gone") && !!strstr(got, "all wg"), 1);
+    }
     check("select: метка и switched без смены устройства", ev.switched == 4 && !strcmp(ev.from, "lo") &&
           !strcmp(ev.to, "lo") && !strcmp(ev.member, "wg") && !strcmp(ev.why, "select") &&
           !strcmp(ev.by, "select") && !strcmp(all_slot, "mark_300") && !touched(), 1);

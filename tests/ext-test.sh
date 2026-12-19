@@ -109,6 +109,11 @@ echo "ext-test: собираю и прогоняю scryptomatch..."
 $CC -O2 -g -w $STEER_INC -Itests -o "$BUILD/scryptomatch" tests/scryptomatch.c $CRYPTO -lpthread
 "$BUILD/scryptomatch"
 
+# Сквозной канал удалённого доступа: вектор Noise, общий с эталоном на Python и PWA.
+echo "ext-test: собираю и прогоняю xsrnoisematch..."
+$CC -O2 -g -Wall -Wextra $STEER_INC -Itests -o "$BUILD/xsrnoisematch" tests/xsrnoisematch.c src/proto/xsteer/xsrnoise.c $CRYPTO -lpthread
+"$BUILD/xsrnoisematch"
+
 # Ed25519 (подпись пакетов плагинов, формат usign), распаковка ustar+gzip с настоящим SHA-256 слоя и
 # HTTPS клиента libsteer с настоящим TLS против python-сервера со своим корнем.
 echo "ext-test: собираю и прогоняю sigmatch..."

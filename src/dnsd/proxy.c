@@ -375,21 +375,33 @@ static int g_nk_open = -1;
  *
  * Тем же проходом возвращаются элементы real-ip со сроком (realip.c): настоящие адреса из
  * ответов, которые клиент ещё держит в кэше, — с оставшимся сроком. */
-static void reassert_routes(void) {
-    if (g_nk_open != 0) return;
-    if (g_fakeip.n) {
-        size_t routed = 0;
-        size_t restored = fakeip_rehydrate(g_nk_open, &routed);
-        if (restored || routed)
-            fprintf(stderr, "steer dnsd: fake-IP: %zu map, %zu routes re-asserted\n",
-                    restored, routed);
-        /* Карта ядра расходилась с памятью (засев из отставшего файла) — заменено по памяти. */
-        if (g_fakeip_fixed)
-            fprintf(stderr, "steer dnsd: fake-IP: в карте ядра у %zu имён стоял другой адрес — "
-                            "заменён на тот, что знает резолвер\n", g_fakeip_fixed);
-    }
+/* Проход идёт частями из цикла (reassert_step): по REASSERT_SLICE_MS между событиями, чтобы
+ * вопросы клиентов не ждали, пока он пройдёт тысячи имён. */
+#define REASSERT_SLICE_MS 25
+
+static void reassert_done(size_t restored, size_t routed) {
+    if (restored || routed)
+        fprintf(stderr, "steer dnsd: fake-IP: %zu map, %zu routes re-asserted\n",
+                restored, routed);
+    /* Карта ядра расходилась с памятью (засев из отставшего файла) — заменено по памяти. */
+    if (g_fakeip_fixed)
+        fprintf(stderr, "steer dnsd: fake-IP: в карте ядра у %zu имён стоял другой адрес — "
+                        "заменён на тот, что знает резолвер\n", g_fakeip_fixed);
     size_t ri = realip_reassert();
     if (ri) fprintf(stderr, "steer dnsd: real-ip: %zu element(s) re-asserted with remaining TTL\n", ri);
+}
+
+static void reassert_step(void) {
+    size_t restored = 0, routed = 0;
+    if (!fakeip_rehydrate_active()) return;
+    if (fakeip_rehydrate_step(REASSERT_SLICE_MS, &restored, &routed) == 0) reassert_done(restored, routed);
+}
+
+static void reassert_routes(void) {
+    if (g_nk_open != 0) return;
+    /* Новая таблица посреди прохода — проход начинается заново: наборы снова пересозданы. */
+    fakeip_rehydrate_begin(g_nk_open);
+    reassert_step();
 }
 
 /* Труба таблицы (--table-fd) стала читаемой: дочитать её до EAGAIN (неблокирующая, как и
@@ -1392,25 +1404,23 @@ static int upstream_answer(struct pending *p, uint8_t *buf, ssize_t n) {
         /* Каждый адрес ещё и запоминается со сроком (realip.c): замена набора правил
          * опустошает наборы, и после новой таблицы элементы возвращаются с оставшимся сроком,
          * а не ждут следующего ответа на это имя. */
+        /* Срок: зажатый кэшем (realip_set_ttl) и не короче, чем уже был у элемента (realip_note) —
+         * поэтому сначала запись в память, потом в наборы. */
         if (qtype == DNS_TYPE_A) {
-            for (size_t c = 0; c < g_dch_n; c++) {
-                if (!chm_has(sets, c) || !g_dch[c].realip) continue;
-                for (int k = 0; k < nips; k++)
-                    dch_add(c, qname, ntohl(ips[k].addr), set_ttl_clamp(ips[k].ttl));
+            for (int k = 0; k < nips; k++) {
+                uint32_t t = realip_note(qname, ntohl(ips[k].addr), realip_set_ttl(ips[k].ttl), hit);
+                for (size_t c = 0; c < g_dch_n; c++)
+                    if (chm_has(sets, c) && g_dch[c].realip) dch_add(c, qname, ntohl(ips[k].addr), t);
             }
-            for (int k = 0; k < nips; k++)
-                realip_note(qname, ntohl(ips[k].addr), set_ttl_clamp(ips[k].ttl), hit);
         }
         /* real-ip v6: настоящие AAAA — в парные наборы «<канал>6» с тем же сроком ответа.
          * Сюда доходит только имя, у всех каналов которого половина IPv6 есть (выше). */
         if (qtype == DNS_TYPE_AAAA) {
-            for (size_t c = 0; c < g_dch_n; c++) {
-                if (!chm_has(sets, c) || !g_dch[c].realip) continue;
-                for (int k = 0; k < n6; k++)
-                    dch_add6(c, qname, ips6[k].addr, set_ttl_clamp(ips6[k].ttl));
+            for (int k = 0; k < n6; k++) {
+                uint32_t t = realip_note6(qname, ips6[k].addr, realip_set_ttl(ips6[k].ttl), hit);
+                for (size_t c = 0; c < g_dch_n; c++)
+                    if (chm_has(sets, c) && g_dch[c].realip) dch_add6(c, qname, ips6[k].addr, t);
             }
-            for (int k = 0; k < n6; k++)
-                realip_note6(qname, ips6[k].addr, set_ttl_clamp(ips6[k].ttl), hit);
         }
         if (!quiet)
             reply_client(buf, (size_t)n, &p->client, p->client_len, &p->local, p->have_local);
@@ -2627,7 +2637,9 @@ int run_proxy(int listen_port, int upstream_port) {
             }
             if (timeout < 0 || timeout > (int)left * 1000) timeout = (int)left * 1000;
         }
+        if (fakeip_rehydrate_active()) timeout = 0; /* проход восстановления не кончен */
         int n = epoll_wait(g_epfd, events, 32, timeout);
+        reassert_step();
         if (n < 0) {
             if (errno == EINTR) continue;
             break;

@@ -265,6 +265,8 @@ cc_binary {
         "src/proto/xsteer/xsmesh.c",
         "src/proto/xsteer/xspath.c",
         "src/proto/xsteer/xsservice.c",
+        "src/proto/xsteer/xsremote.c",
+        "src/proto/xsteer/xsrnoise.c",
         "src/proto/xsteer/xsquic.c",
         "src/proto/quic/qcssl.c",
         "src/proto/quic/quic.c",

@@ -416,6 +416,15 @@ static int tabfmt_parse_inner(const char *buf, size_t len, struct tabfmt_snapsho
     return 0;
 }
 
+/* Принята ли уже хоть одна таблица со списками. До неё прежней конфигурации нет, и отказ из-за одного
+ * списка оставил бы резолвер без каналов вовсе: он выходил бы и перезапускался по кругу (2.2.0–2.7.6,
+ * «резолвер доменных каналов не запущен»). Первая таблица принимается и без незагрузившихся списков,
+ * замена — по-прежнему только целиком. */
+static int g_loaded_once;
+
+void tabfmt_forget_loaded(void) { g_loaded_once = 0; }
+void tabfmt_require_complete(void) { g_loaded_once = 1; }
+
 static int tabfmt_apply(const char *buf, size_t len, int load) {
     struct tabfmt_snapshot fresh = {0};
     if (tabfmt_parse_inner(buf, len, &fresh) != 0) {
@@ -423,13 +432,19 @@ static int tabfmt_apply(const char *buf, size_t len, int load) {
         return -1;
     }
     if (load) {
+        int missing = 0;
         for (size_t i = 0; i < fresh.n; i++) {
             struct dchan *d = &fresh.dch[i];
-            if (dch_rules_load(d, &d->rules, &d->parts, &d->parts_n, &d->composite)) {
-                snapshot_free(&fresh);
-                return -1;
-            }
+            missing += dch_rules_load(d, &d->rules, &d->parts, &d->parts_n, &d->composite) != 0;
         }
+        if (missing && g_loaded_once) {
+            fprintf(stderr, "steer dnsd: новая таблица не принята — действуют прежние правила DNS\n");
+            snapshot_free(&fresh);
+            return -1;
+        }
+        if (missing)
+            fprintf(stderr, "steer dnsd: таблица принята без незагрузившихся списков — имена из них идут прежним путём\n");
+        g_loaded_once = 1;
     }
     struct tabfmt_snapshot old = { g_dch, g_dch_n, g_dch_cap, g_dup_cfg,
                                    g_dup_cfg_n, g_dup_cfg_cap, g_dup_other, g_dcache_cfg, g_dmap_disabled };

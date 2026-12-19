@@ -551,6 +551,35 @@ void fog_adopt(struct spec *sp, struct fo_store *st) {
 
 /* ---- select ------------------------------------------------------------------------------- */
 
+/* Выбор у групп, которых в спеке больше нет. Группы панели называются по составу (man_<хэш>), и
+ * смена членов даёт новое имя: прежняя строка select оставалась навсегда — безвредно, но запись
+ * росла и путала человека, читающего файл. Снимаются только строки групп, которых нет в спеке
+ * вовсе: выбор у группы, которая есть, но сейчас не manual, не трогаем — он вернётся с pick. */
+static void select_prune(const struct spec *sp, struct fo_store *st) {
+    char *old = rec_read(st, "select");
+    if (!old) return;
+    char *buf = NULL;
+    size_t bn = 0;
+    FILE *out = open_memstream(&buf, &bn);
+    if (!out) { free(old); return; }
+    for (const char *ln = old; *ln; ) {
+        const char *end = strchr(ln, '\n');
+        size_t len = end ? (size_t)(end - ln) : strlen(ln);
+        const char *sp1 = memchr(ln, ' ', len);
+        size_t kl = sp1 ? (size_t)(sp1 - ln) : len;
+        int keep = 0;
+        for (size_t i = 0; len && i < sp->out_n && !keep; i++)
+            keep = out_group(&sp->out[i]) && strlen(sp->out[i].name) == kl && !strncmp(sp->out[i].name, ln, kl);
+        if (keep) { fwrite(ln, 1, len, out); fputc('\n', out); }
+        if (!end) break;
+        ln = end + 1;
+    }
+    if (fclose(out) == 0 && (bn != strlen(old) || memcmp(buf, old, bn) != 0))
+        st->ops->put(st, "select", buf, bn);
+    free(buf);
+    free(old);
+}
+
 int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const char *mname,
                int route, fo_event_fn ev, void *arg, FILE *out) {
     struct output *go = NULL;
@@ -581,6 +610,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
      * таблицу, которая на самом деле ведёт на другой член. Спеку команде дают свежей копией
      * (ctl.c, mem_select; cmd_select), так что устройства здесь переписывать можно. */
     outputs_adopt_active_st(sp, st);
+    select_prune(sp, st);
     char was[32];
     snprintf(was, sizeof(was), "%s", go->failed ? "-" : go->device);
     char line[80];

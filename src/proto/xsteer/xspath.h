@@ -118,6 +118,10 @@ int xs_bind_node(struct xs_conf *c);
 int xp_successor(const struct xp_list *old,const struct xp_list *next);
 void xp_note_probe(const struct xs_conf *,unsigned transport,uint32_t rtt);
 int xp_choose(struct xs_conf *,const struct xp_list *,const char *choice,int measured);
+/* Занята ли нода соседним выходом того же устройства (NULL — соседей не смотреть). */
+extern int (*xp_busy)(const uint8_t key[32]);
+/* Есть ли в каталоге другая подходящая незанятая нода. */
+int xp_has_free(const struct xs_conf *);
 int xp_bind(struct xs_conf *,const struct xp_node *);
 int xp_country(const char *code);
 int xp_verify(struct xp_list *out, const uint8_t *b, size_t n, const struct xs_trust *t, uint64_t now);

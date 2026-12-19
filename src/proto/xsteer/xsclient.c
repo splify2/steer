@@ -26,6 +26,7 @@
 #include "xslink.h"
 #include "xsinvite.h"
 #include <sys/stat.h>
+#include <dirent.h>
 #include "wipe.h"
 #include "xsepoch.h"
 #include "xshake.h"
@@ -156,13 +157,15 @@ static void *path_search(void *arg) {
     j->done=1;
     return NULL;
 }
+/* Номер экземпляра для рукопожатия с хабом key: 0 или XS_CONNS_MAX (см. sibling_busy ниже). */
+static int conn_base(const uint8_t key[32]);
 static void *prepare_path(void *arg) {
     struct path_job *j=arg;
     int fd=*j->stop || j->cancelled ? -1 : xp_dial_tun(&j->dial,&j->best,&j->dg,&j->tcp);
     if (fd>=0) {
         int offer=j->dg>=0 ? xs_quic_offer(fd) : 0;
         if (offer>=0) j->next=calloc(1,sizeof(*j->next));
-        int flags=j->conn_id | XS_FLAG_CLASSES | (offer>0 ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0);
+        int flags=(j->conn_id+conn_base(j->best.key)) | XS_FLAG_CLASSES | (offer>0 ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0);
         if (!j->next || xs_session_open(flags,j->next,fd,j->dial.conf,j->dial.sec,0,XS_TUN,j->mode)) {
             close(fd);
             free(j->next);
@@ -651,6 +654,110 @@ static void app_stats(struct spoke *s) {
     events->stats(s->app->arg,&out);
 }
 
+/* Соседние выходы одного устройства (один профиль на несколько выходов). Нода держит устройство
+ * одним набором соединений, поэтому двум выходам на ОДНОЙ ноде не ужиться: они занимают одни и те
+ * же места и выбивают друг друга. Кто кому уступает: закреплённый выход (нода или fixed_endpoint)
+ * сильнее выбранного по стране, тот сильнее автоматического, при равенстве — меньшее имя выхода.
+ * Соседей видно по их файлам состояния: устройство, нода, живой pid. */
+static const char *choice_kind(const struct xs_conf *c) {
+    return c->pinned || c->fixed_endpoint ? "node" : *c->country ? "country" : "auto";
+}
+static int choice_rank(const char *kind) {
+    return !strcmp(kind,"node") ? 0 : !strcmp(kind,"country") ? 1 : 2;
+}
+static struct { char device[12], out[64]; int rank; } g_self;
+static int status_field(const char *buf,const char *key,char *out,size_t n) {
+    char pat[40];
+    snprintf(pat,sizeof pat,"\"%s\":",key);
+    const char *p=strstr(buf,pat);
+    if (!p) return -1;
+    p+=strlen(pat);
+    size_t k=0;
+    if (*p=='"') { p++; while (*p && *p!='"' && k+1<n) out[k++]=*p++; if (*p!='"') return -1; }
+    else while (*p && *p!=',' && *p!='}' && k+1<n) out[k++]=*p++;
+    out[k]=0;
+    return 0;
+}
+static int sibling_busy(const uint8_t key[32]) {
+    const struct pk_out *po=pk_out();
+    if (!po || !po->status_path || !*g_self.device) return 0;
+    char dir[4096],fp[12];
+    if (snprintf(dir,sizeof dir,"%s",po->status_path)>=(int)sizeof dir) return 0;
+    char *slash=strrchr(dir,'/');
+    if (!slash) return 0;
+    *slash=0;
+    xs_key_fp(key,fp);
+    DIR *d=opendir(dir);
+    if (!d) return 0;
+    int busy=0;
+    struct dirent *e;
+    while (!busy && (e=readdir(d))) {
+        size_t n=strlen(e->d_name);
+        if (n<13 || strcmp(e->d_name+n-12,".status.json")) continue;
+        char path[4352],v[64],out[64],kind[16];
+        static char buf[65536];
+        if (snprintf(path,sizeof path,"%s/%s",dir,e->d_name)>=(int)sizeof path || !strcmp(path,po->status_path)) continue;
+        int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd<0) continue;
+        ssize_t got=read(fd,buf,sizeof buf-1);
+        close(fd);
+        if (got<=0) continue;
+        buf[got]=0;
+        if (status_field(buf,"device_id",v,sizeof v) || strcmp(v,g_self.device)) continue;
+        if (status_field(buf,"hub_key",v,sizeof v) || strcmp(v,fp)) continue;
+        if (status_field(buf,"up",v,sizeof v) || strcmp(v,"true")) continue;
+        if (status_field(buf,"out",out,sizeof out) || !strcmp(out,g_self.out)) continue;
+        if (status_field(buf,"pid",v,sizeof v)) continue;
+        long pid=strtol(v,NULL,10);
+        if (pid<=1 || pid==(long)getpid() || (kill((pid_t)pid,0) && errno!=EPERM)) continue;
+        int rank=status_field(buf,"choice",kind,sizeof kind) ? 2 : choice_rank(kind);
+        busy=rank<g_self.rank || (rank==g_self.rank && strcmp(out,g_self.out)<0);
+    }
+    closedir(d);
+    return busy;
+}
+/* Второй экземпляр устройства на ноде. Если более сильный сосед уже на этой ноде, мы называем
+ * номера соединений 4..7: нода (xsteer с экземплярами) держит их отдельной половиной ряда и
+ * отдаёт обратный трафик по потокам. Номер запоминается, чтобы заметить, что сосед пришёл позже. */
+static atomic_int g_base_used;
+static int conn_base(const uint8_t key[32]) {
+    int base=xp_busy && sibling_busy(key) ? XS_CONNS_MAX : 0;
+    atomic_store(&g_base_used,base);
+    return base;
+}
+static void self_init(const struct xs_conf *c,const char *out,const char *kind) {
+    const uint8_t *leaf=c->trust.enabled ? xs_leaf(&c->trust,NULL) : NULL;
+    if (!leaf || !out) return;
+    xs_key_fp(leaf+32,g_self.device);
+    snprintf(g_self.out,sizeof g_self.out,"%s",out);
+    g_self.rank=choice_rank(kind);
+    xp_busy=sibling_busy;
+}
+/* Выход на ноде более сильного соседа уступает. Автоматический — переезжает: завершается,
+ * супервизор поднимает его снова, и выбор при старте обходит занятую ноду (если свободная есть).
+ * Остальные остаются и переходят на второй экземпляр, если подключились первым: тоже через
+ * перезапуск, потому что номер соединения едет в рукопожатии. Две проверки подряд с паузой,
+ * чтобы сосед, который сам сейчас переезжает, не выгнал нас зря. */
+static void yield_check(struct spoke *s,int up) {
+    static uint64_t last;
+    static int strikes;
+    uint64_t now=xs_now_ms();
+    if (!xp_busy || !up) { strikes=0; return; }
+    if (now-last<15000) return;
+    last=now;
+    if (!sibling_busy(s->hub_pub)) { strikes=0; return; }
+    if (++strikes<2) return;
+    int automatic=g_self.rank==2 && !s->conf->pinned && !*s->conf->country && !s->conf->fixed_endpoint;
+    if (automatic && xp_has_free(s->conf)) {
+        fprintf(stderr, LOG_W "нода занята соседним выходом этого же устройства: перезапуск, чтобы выбрать другую\n");
+        exit(75);
+    }
+    if (!atomic_load(&g_base_used)) {
+        fprintf(stderr, LOG_W "на ноде соседний выход этого же устройства: перезапуск вторым экземпляром\n");
+        exit(75);
+    }
+}
+
 static void state_write(struct spoke *s) {
     stats_publish(s);
     if (s->app) { app_stats(s); return; }
@@ -751,8 +858,8 @@ static void state_write(struct spoke *s) {
         pthread_mutex_unlock(&s->run->lock);
         const struct xp_switch *last=&history.events[(history.next+XP_HISTORY-1)%XP_HISTORY];
         switched=last->unix_ms;
-        fprintf(f,",\"device_id\":\"%s\",\"pinned\":%s,\"last_switch_reason\":\"%s\",\"route\":",
-                device,s->conf->pinned ? "true" : "false",xp_reason(last->reason));
+        fprintf(f,",\"device_id\":\"%s\",\"pinned\":%s,\"choice\":\"%s\",\"last_switch_reason\":\"%s\",\"route\":",
+                device,s->conf->pinned ? "true" : "false",choice_kind(s->conf),xp_reason(last->reason));
         xp_route_json(f,&s->path.route);
         fputc(',',f);
         xp_history_json(f,&history,XP_HISTORY);
@@ -813,6 +920,7 @@ static void state_write(struct spoke *s) {
             } else unlink(tmp);
         }
         free(buf);
+        yield_check(s, any_up);
         return;
     }
     char tmp[336];
@@ -923,7 +1031,7 @@ static int do_handshake(struct spoke *s) {
     /* В рукопожатие уходит НАШ ПРЕДЕЛ, а не текущий MTU устройства: согласовывать надо
      * возможности сторон, а не то, что случайно стоит на интерфейсе прямо сейчас. */
     int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni,
-                               s->mtu_limit ? s->mtu_limit : s->mtu, s->conn_id,
+                               s->mtu_limit ? s->mtu_limit : s->mtu, s->conn_id+conn_base(s->hub_pub),
                                s->txb, sizeof(s->txb), &hn);
     if (rc != 0) { fprintf(stderr, LOG_W "рукопожатие не собралось: %d\n", rc); return rc; }
     /* Hello уезжает ПО СЕГМЕНТАМ, как у браузера: с постквантовым обменом он больше одного
@@ -1340,6 +1448,8 @@ static int xs_load_out(const struct pk_out *po, const char *path, struct xs_conf
         }
         strcpy(conf->transport, path_mode);
     }
+    if (conf==&g_cf && sec->provider)
+        self_init(conf,po->tun.name,fixed || (node && strlen(node)!=2) ? "node" : node ? "country" : "auto");
     if (((node || fixed || receive>=0) && !sec->provider) || receive>10000000 ||
         (node && xs_select_node(conf,node))) {
         snprintf(err,errlen,"проверьте профиль провайдера, транспорт и имя ноды или код страны");
@@ -1348,6 +1458,10 @@ static int xs_load_out(const struct pk_out *po, const char *path, struct xs_conf
     }
     if (receive>=0) conf->receive_kbps=(uint32_t)receive;
     conf->fixed_endpoint=fixed;
+    if (conf==&g_cf && sec->provider) {
+        /* Автоматический выход не садится на ноду, занятую соседом того же устройства. */
+        if (!node && !fixed && xp_busy && xp_busy(conf->peer->pub) && xp_has_free(conf)) xs_select_node(conf,"auto");
+    }
     conf->probe_ms=(uint32_t)pk_key_long(po,"probe_ms",XP_RETRY_MS);
     return 0;
 }
@@ -2295,7 +2409,7 @@ static int stream_handshake(struct spoke *s, const char *dev) {
     int offer=s->flows && s->quic && s->dg>=0 ? xs_quic_offer(s->st->fd) : 0;
     if (offer<0) return -1;
     int rc = xs_hs_client_hello(&hs, s->sec, s->hub_pub, s->conf->sni, say,
-                                s->conn_id | (s->flows ? XS_FLAG_CLASSES : 0) |
+                                (s->conn_id+conn_base(s->hub_pub)) | (s->flows ? XS_FLAG_CLASSES : 0) |
                                 (offer ? XS_FLAG_DATAGRAM|XS_FLAG_XLOSS : 0),
                                 s->txb, sizeof(s->txb), &hn);
     if (rc != 0) {
@@ -2938,10 +3052,13 @@ static int path_restore(struct spoke *s) {
     struct xs_conf *next=malloc(sizeof *next);
     if (!next) return -1;
     int rc=-1;
+    /* Сначала ноды, свободные от соседних выходов этого устройства, потом остальные. */
+    for (int pass=0;pass<2 && rc;pass++)
     for (unsigned i=0;i<p->list.count && !run->stop && s->generation==run->generation;i++) {
         const struct xp_node *v=p->list.node+i;
         if (v->load==100 || !memcmp(v->key,old->peer->pub,32) ||
-            (*old->country && strcmp(old->country,v->country))) continue;
+            (*old->country && strcmp(old->country,v->country)) ||
+            (xp_busy && xp_busy(v->key))!=pass) continue;
         *next=*old;
         if (xp_bind(next,v)) continue;
         s->conf=next;

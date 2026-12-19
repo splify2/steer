@@ -17,6 +17,7 @@
 #include "xscmd.h"
 #include "xshook.h"
 #include "xsinvite.h"
+#include "xsremote.h"
 #include "wipe.h"
 
 static int r_bootstrap(const struct pk_args *a) {
@@ -148,6 +149,12 @@ static int r_nodes(const struct pk_args *a) { return show_profile(a,1); }
 static int r_revocations(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], NULL, a->pos[1], 1); }
 static int r_fetch(const struct pk_args *a) { return cmd_xsteer_service(a->pos[0], a->pos[1], a->pos[2], 0); }
 static int r_hook(const struct pk_args *a) { (void)a; return xs_check_hook(); }
+static int r_remote(const struct pk_args *a) {
+    const char *dir = pk_opt(a, "dir"), *run = pk_opt(a, "run"), *helper = pk_opt(a, "exec");
+    return cmd_xsteer_remote(a->pos[0], dir ? dir : "/etc/steer/remote", run ? run : "/var/run/steer-remote",
+                             helper ? helper : "/usr/libexec/steer-ui-remote-exec");
+}
+static int r_remote_key(const struct pk_args *a) { return cmd_xsteer_remote_key(a->npos ? a->pos[0] : "/etc/steer/remote"); }
 
 static const struct pk_cmd CMDS[] = {
     { "xsteer", "[<выход>]", 0, 1, "config: device: stream no-stream stream-port:",
@@ -167,6 +174,8 @@ static const struct pk_cmd CMDS[] = {
     { "xsteer-key", "", 0, 0, "", "новый ключ клиента", 0, r_key },
     { "xsteer-check", "", 0, 0, "config:", "проверить файл настройки", 0, r_check },
     { "xsteer-link", "[<файл|ссылка|->]", 0, 1, "config: name:", "ссылка на настройку", 0, r_link },
+    { "xsteer-remote", "ПРОФИЛЬ", 1, 1, "dir: run: exec:", "удалённый доступ к роутеру через ноду: служебная сессия xlink", 0, r_remote },
+    { "xsteer-remote-key", "[КАТАЛОГ]", 0, 1, "", "ключ роутера для удалённого доступа (создать и показать открытый)", 0, r_remote_key },
     { "check", "", 0, 0, "", "хук check вида xsteer", 0, r_hook },
 };
 

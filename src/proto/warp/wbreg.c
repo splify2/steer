@@ -339,6 +339,15 @@ static size_t next_host(size_t i) {
 
 /* Before the first POST record the key alone. During failover keep the known
  * enable_only receipt on disk until another complete registration replaces it. */
+static int reg_body(const struct wb_reg *r, char *body, size_t n) {
+    char tos[40];
+    time_t now = time(NULL);
+    strftime(tos, sizeof(tos), "%Y-%m-%dT%H:%M:%S.000Z", gmtime(&now));
+    return snprintf(body, n,
+                    "{\"key\":\"%s\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"%s\","
+                    "\"model\":\"PC\",\"type\":\"Android\",\"locale\":\"en_US\"}",
+                    r->pub, tos);
+}
 static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, int keep, char *why, size_t wn) {
     if (fresh) {
         if (new_key(r, why, wn))
@@ -350,14 +359,8 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, in
         *r = key;
         wb_reg_wipe(&key);
     }
-    char tos[40];
-    time_t now = time(NULL);
-    strftime(tos, sizeof(tos), "%Y-%m-%dT%H:%M:%S.000Z", gmtime(&now));
     char body[400];
-    int bn = snprintf(body, sizeof(body),
-                      "{\"key\":\"%s\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"%s\","
-                      "\"model\":\"PC\",\"type\":\"Android\",\"locale\":\"en_US\"}",
-                      r->pub, tos);
+    int bn = reg_body(r, body, sizeof body), renewed = 0;
     if (now_ms() >= x->deadline_ms) {
         if (!keep && !x->unknown) unlink(x->pending);
         snprintf(why, wn, "job_deadline");
@@ -397,6 +400,9 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, in
         }
         int status = res.status;
         int ok = status / 100 == 2 && !reg_fields(res.body, r);
+        /* 401 «Invalid public key» (код 1001): этот ключ уже зарегистрирован прошлым POST, ответ на
+         * который потерялся. Повторно Cloudflare его не примет ни по одному адресу и пути. */
+        int taken = status == 401 && res.body && strstr(res.body, "Invalid public key");
         wb_resp_free(&res);
         if (ok) {
             snprintf(r->api, sizeof r->api, "%s%s", q.host, q.path);
@@ -413,6 +419,19 @@ static int create(struct cycle *x, struct wb_reg *r, size_t start, int fresh, in
             note(x, &q, 0, "неполный ответ");
             snprintf(why, wn, "register_outcome_unknown");
             return -1;
+        }
+        if (taken && !renewed) {
+            report_attempt(x, "ключ уже зарегистрирован, беру новый");
+            renewed = 1;
+            if (new_key(r, why, wn)) return -1;
+            bn = reg_body(r, body, sizeof body);
+            /* Прежняя регистрация осиротела. В .pending — новый ключ, без отметки о потерянном ответе. */
+            x->unknown = 0;
+            if (wb_reg_save(x->pending, r)) {
+                snprintf(why, wn, "io_error");
+                return -1;
+            }
+            continue;
         }
         report_attempt(x, NULL);
         i++;
@@ -534,6 +553,20 @@ int wb_reg_load(const char *path, struct wb_reg *r) {
 
 /* .pending, в котором нет ответа провайдера: ключ записан до POST, ответ потерян (или запись
  * очищена после отказа). Устройства с известным id нет — продолжать нечего. */
+/* .pending, который сам уже не продвинется: нечитаемая запись или PATCH «enrolling», ответ на который
+ * потерян (его не повторяют). Раньше такой файл держал туннель в register_outcome_unknown навсегда.
+ * Через час считаем регистрацию брошенной: устройство у Cloudflare осиротеет, туннель получит новое. */
+int wb_reg_pending_stuck(const char *path) {
+    struct stat st;
+    time_t now = time(NULL);
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || now < st.st_mtime || now - st.st_mtime < WB_PENDING_STUCK_S)
+        return 0;
+    struct wb_reg r;
+    int stuck = wb_reg_load(path, &r) != 0;
+    if (!stuck) stuck = !strcmp(r.step, "enrolling");
+    wb_reg_wipe(&r);
+    return stuck;
+}
 int wb_reg_pending_abandoned(const char *path) {
     struct wb_reg r;
     int parsed;
@@ -838,7 +871,7 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
         snprintf(why, wn, "io_error");
         goto end;
     }
-    if (staged && wb_reg_pending_abandoned(pending)) {
+    if (staged && (wb_reg_pending_abandoned(pending) || wb_reg_pending_stuck(pending))) {
         /* Прошлый POST остался без ответа. Без id и token продолжать нечего, а ждать
          * ответа, который уже не придёт, — значит не зарегистрировать туннель никогда. */
         if ((unlink(pending) && errno != ENOENT) || sync_parent(pending)) {
@@ -900,13 +933,21 @@ int wb_provision_until(int64_t deadline, const char *etc, const char *path, cons
     }
     const char *rotate_ticket = create_new && !(plan && plan->reregister) ? rotate : NULL;
     if (stopped(&x, why, wn)) goto end;
+    int external = !rotate && policy.external && masque != 1;
+    int bootstrap = plan && plan->boot_path && plan->boot_next && plan->boot_close;
     error = wb_budget_admit(&x.budget, create_new, rotate_ticket, policy.interval, policy.daily, &wait);
+    if (error && !strcmp(error, "rate_limited") && external && create_new && !staged) {
+        /* Готовый ключ santa-atmo не регистрирует устройство у Cloudflare и лимит роутера не тратит.
+         * Раньше исчерпанный лимит останавливал регистрацию до этого запаса. */
+        fprintf(stderr, "steer-warpbox: регистрация: лимит роутера исчерпан (ещё %llds), пробую готовый ключ santa-atmo.ru\n",
+                (long long)wait);
+        x.throttled = 1;
+        goto external_key;
+    }
     if (error) {
         snprintf(why, wn, "%s", error);
         goto end;
     }
-    int external = !rotate && policy.external && masque != 1;
-    int bootstrap = plan && plan->boot_path && plan->boot_next && plan->boot_close;
     if (plan && staged) {
         for (; pi < plan->n; pi++)
             if (!strcmp(plan->paths[pi].name, *r->via ? r->via : "direct")) break;
@@ -1053,6 +1094,7 @@ advance:
         start = 0;
         goto next;
     }
+external_key:
     if (external) {
         if (plan) {
             for (pi = 0; pi < plan->n && strcmp(plan->paths[pi].name, "direct"); pi++) {}

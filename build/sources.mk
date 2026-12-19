@@ -242,7 +242,7 @@ PKMAIN_SRC := src/plugkit/pkmain.c
 # PLUGINS_EMBED — плагины, вкомпилированные в бинарник телефона вместе с манифестами (PKEMBED_SRC — его
 # пишет build/pkembed.sh из plugins/<id>/): реестр ядра видит их и без каталога плагинов (О-13).
 PLUGINS_EMBED := vless xsteer obfs tgws
-PK_STATIC_SRC := $(PLUGKIT_SRC) src/modules/main_vless.c src/modules/main_xsteer.c src/proto/xsteer/xshook.c $(OBFS_MOD_SRC) src/modules/main_obfs.c \
+PK_STATIC_SRC := $(PLUGKIT_SRC) src/modules/main_vless.c src/modules/main_xsteer.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xshook.c $(OBFS_MOD_SRC) src/modules/main_obfs.c \
                  src/modules/main_tgws.c
 
 PROFILE_base     := $(CORE_SRC)
@@ -341,7 +341,7 @@ VLESS_MODULE_SRC := $(VLESS_MOD_SRC) src/proto/vless/sub.c src/proto/vless/subfe
                     src/proto/tls/tlsprobe.c src/modules/main_vless.c
 XSTEER_MODULE_SRC := src/proto/xsteer/xsclient.c src/proto/xsteer/xsqos.c src/proto/xsteer/xswire.c src/proto/xsteer/xsconf.c \
                      src/proto/xsteer/xslink.c src/proto/xsteer/xsroute.c src/proto/xsteer/xsconn.c \
-                     src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
+                     src/proto/xsteer/xscert.c src/proto/xsteer/xsquic.c src/proto/xsteer/xsprovider.c src/proto/xsteer/xschannel.c src/proto/xsteer/xsmesh.c src/proto/xsteer/xspath.c src/proto/xsteer/xsservice.c src/proto/xsteer/xsremote.c src/proto/xsteer/xsrnoise.c src/proto/xsteer/xsstream.c src/proto/xsteer/xsepoch.c src/proto/xsteer/xshake.c \
                      src/proto/xsteer/xsinvite.c src/proto/xsteer/xsbootstrap.c src/proto/xsteer/xsadmin.c src/proto/xsteer/xshook.c src/modules/main_xsteer.c
 OBFS_MODULE_SRC := $(OBFS_MOD_SRC) src/modules/main_obfs.c
 # Мост Telegram (плагин tgws): код моста, хук check и TLS 1.3/1.2 с обликом Chrome — своя копия TLS и

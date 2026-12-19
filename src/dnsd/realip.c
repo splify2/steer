@@ -1,4 +1,5 @@
 #include "dnsd_int.h"
+#include "nftnl.h"
 
 /* ---- real-ip: память выданных элементов со сроком -------------------------------------------
  *
@@ -78,7 +79,7 @@ static void ri_purge(time_t now) {
 
 /* Запомнить элемент (qname — уже нижним регистром, proxy.c). ttl — тот, с которым элемент лёг
  * в набор (set_ttl_clamp). Повторный ответ продлевает срок — клиент получил тот же адрес заново. */
-static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl, int hit) {
+static uint32_t ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl, int hit) {
     size_t alen = v6 ? 16 : 4;
     uint32_t h = sidx_hash(qname);
     time_t now = ri_mono();
@@ -90,7 +91,7 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
                 e->hit = hit;
                 e->rules_gen = g_rules_gen;
                 if (exp > e->expires) e->expires = exp;
-                return;
+                return (uint32_t)(e->expires - now);
             }
         }
     } else {
@@ -100,7 +101,7 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
                 e->hit = hit;
                 e->rules_gen = g_rules_gen;
                 if (exp > e->expires) e->expires = exp;
-                return;
+                return (uint32_t)(e->expires - now);
             }
         }
     }
@@ -108,13 +109,13 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
     if (g_ri_n == g_ri_cap) {
         size_t c = g_ri_cap ? g_ri_cap * 2 : 64;
         struct realip_ent *q = realloc(g_ri, c * sizeof(*q));
-        if (!q) return;
+        if (!q) return ttl;
         g_ri = q;
         g_ri_cap = c;
         ri_reindex();
     }
     char *d = strdup(qname);
-    if (!d) return;
+    if (!d) return ttl;
     struct realip_ent *e = &g_ri[g_ri_n++];
     memset(e, 0, sizeof(*e));
     e->domain = d;
@@ -129,15 +130,27 @@ static void ri_note(const char *qname, int v6, const uint8_t *addr, uint32_t ttl
         while (g_ri_ix[k]) k = (k + 1) & (g_ri_ixn - 1);
         g_ri_ix[k] = (uint32_t)g_ri_n;
     }
+    return ttl;
 }
 
-void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit) {
+/* Возвращает срок, с которым элемент должен лечь в набор: не меньше того, что у него уже был по
+ * прежнему ответу (#47 steer: попадание в кэш с остатком min − возраст или короткий ответ другого
+ * клиента укорачивали timeout элемента в наборе для всех — продлевать можно, укорачивать нет). */
+uint32_t realip_set_ttl(uint32_t ttl) {
+    if (g_dcache_cfg.entries > 0) {
+        if (g_dcache_cfg.ttl_min > 0 && ttl < (uint32_t)g_dcache_cfg.ttl_min) ttl = (uint32_t)g_dcache_cfg.ttl_min;
+        if (g_dcache_cfg.ttl_max > 0 && ttl > (uint32_t)g_dcache_cfg.ttl_max) ttl = (uint32_t)g_dcache_cfg.ttl_max;
+    }
+    return set_ttl_clamp(ttl);
+}
+
+uint32_t realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit) {
     uint32_t n = htonl(addr_host);
-    ri_note(qname, 0, (const uint8_t *)&n, ttl, hit);
+    return ri_note(qname, 0, (const uint8_t *)&n, ttl, hit);
 }
 
-void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit) {
-    ri_note(qname, 1, addr, ttl, hit);
+uint32_t realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit) {
+    return ri_note(qname, 1, addr, ttl, hit);
 }
 
 /* Заимствование до следующего оборота цикла. Чтение не чистит и не переставляет записи. */

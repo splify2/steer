@@ -281,6 +281,10 @@ int dnsd_main(int argc, char **argv, int (*retire)(pid_t)) {
     if (g_table_fd >= 0) {
         table_ack_reset(g_table_fd);
         g_table_feed.load_rules = 1;
+        /* Замена работающего резолвера (обновление пакета): прежний отвечает по полной таблице, и
+         * неполная первая таблица его не сменяет — как замена таблицы на ходу. Без прежнего
+         * резолвера неполная таблица лучше, чем никакой (tabfmt.c, g_loaded_once). */
+        if (replace) tabfmt_require_complete();
         if (tabfmt_read_first(g_table_fd, &g_table_feed) != 0) {
             fprintf(stderr, "steer dnsd: труба таблицы (--table-fd %d) закрылась или испортилась "
                             "до первой таблицы — резолверу без демона отвечать не на что\n",

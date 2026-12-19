@@ -328,7 +328,7 @@ int dch_rules_load(const struct dchan *d, struct ruleset *main, struct dpart **p
     *parts = NULL;
     *parts_n = 0;
     *composite = 0;
-    int missing = 0;
+    int missing = 0, reported = 0;
     for (size_t k = 0; k < d->rules_n; k++) {
         const char *src = d->rules_path[k];
         if (!strncmp(src, "srs:", 4)) {
@@ -347,6 +347,14 @@ int dch_rules_load(const struct dchan *d, struct ruleset *main, struct dpart **p
                 missing++;
         } else if (load_rules_into(src, main) != 0) {
             missing++;
+        }
+        /* Какой список не загрузился — главное, что нужно человеку: без этой строки резолвер
+         * просто «не запущен», и неясно, какой файл скачать заново. */
+        if (missing > reported) {
+            const char *shown = !strncmp(src, "srs:", 4) || !strncmp(src, "cl:", 3) ? strchr(strchr(src, ':') + 1, ':') : NULL;
+            fprintf(stderr, "steer dnsd: канал %s: список %s не загрузился (нет файла или он испорчен)\n",
+                    d->chan[0] ? d->chan : d->set, shown ? shown + 1 : src);
+            reported = missing;
         }
     }
     return missing;

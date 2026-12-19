@@ -586,16 +586,38 @@ static uint32_t initial_rtt(const struct xs_conf *c,const struct xp_node *v,unsi
     return rtt;
 }
 
+/* Нода держит устройство одним набором соединений: второй выход того же профиля на ТОЙ ЖЕ
+ * ноде занимает те же места и выбивает первый. Ноды, занятые соседними выходами устройства,
+ * автоматический выбор обходит; если свободных нет — берёт любую, как раньше. */
+int (*xp_busy)(const uint8_t key[32]);
+static int busy_node(const struct xp_node *v) { return xp_busy && xp_busy(v->key); }
+
+int xp_has_free(const struct xs_conf *c) {
+    struct xp_list *l=malloc(sizeof *l);
+    unsigned modes=!strcmp(c->transport,"tcp") ? 1 : !strcmp(c->transport,"quic") ? 2 : 3;
+    int rc=0;
+    if (l && *c->trust.expected && !xp_verify(l,c->nodes,c->nodes_n,&c->trust,(uint64_t)time(NULL)))
+        for (unsigned i=0;i<l->count && !rc;i++) {
+            const struct xp_node *v=l->node+i;
+            rc=(v->modes&modes) && *v->name && v->load<100 && memcmp(v->key,c->peer->pub,32) &&
+               (!*c->country || !strcmp(c->country,v->country)) && !busy_node(v);
+        }
+    free(l);
+    return rc;
+}
+
 int xp_choose(struct xs_conf *c,const struct xp_list *l,const char *choice,int measured) {
     const struct xp_node *best=NULL;
     int automatic=!strcmp(choice,"auto"), country=strlen(choice)==2 && xp_country(choice);
     uint32_t fastest=0;
     unsigned modes=!strcmp(c->transport,"tcp") ? 1 : !strcmp(c->transport,"quic") ? 2 : 3;
+    for (int pass=0;pass<2 && !best;pass++)
     for (unsigned i=0;i<l->count;i++) {
         const struct xp_node *v=l->node+i;
         if (!(v->modes&modes) || !*v->name) continue;
         if (!strcmp(v->name,choice)) { best=v; break; }
         if (!automatic && (!country || strcmp(v->country,choice))) continue;
+        if (!pass && busy_node(v)) continue;
         uint32_t rtt=measured ? initial_rtt(c,v,v->modes&modes) : 0;
         if (!best || (rtt && (!fastest || rtt<fastest)) ||
             (!fastest && !memcmp(c->peer->pub,v->key,32))) { best=v; fastest=rtt; }

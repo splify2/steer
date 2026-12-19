@@ -15,6 +15,11 @@ edge = f'{relay}/v0a4005/reg'
 
 
 def run(d, up=1, **opts):
+    # С 2.7.7 santa-atmo.ru по умолчанию включён; эти стенды о путях Cloudflare — без него.
+    own = Path(d)/'plugins/conf/warpbox/settings.json'
+    if not own.exists():
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text('{"registration_policy":{"fallback":"local_key_only"}}')
     p = sp.run([binary, d, d/'one', opts.pop('MQ', '0')],
                env=dict(os.environ, PLAN=opts.pop('PLAN', '1'), UP=str(up), TRACE='1', **opts),
                text=True, capture_output=True, timeout=5)
@@ -46,7 +51,7 @@ for file, builtin, expected in [
         d = Path(tmp)
         if builtin is not None:
             folder = d / 'plugins/conf/warpbox'
-            folder.mkdir(parents=True)
+            folder.mkdir(parents=True, exist_ok=True)
             (folder/'settings.json').write_text(json.dumps({'registration_policy': {'builtin_bootstrap': builtin}}))
         path = d/'bootstrap.reg'
         if file == 'link':
@@ -96,7 +101,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pending = d/'one.pending'
     receipt = pending.read_bytes()
     settings = d/'plugins/conf/warpbox/settings.json'
-    settings.parent.mkdir(parents=True)
+    settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text('{"registration_policy":{"builtin_bootstrap":false}}')
     lines, _ = run(d, 901, TUNNEL='1', SCRIPT='405,200')
     assert lines == ['registration_failed'] and pending.read_bytes() == receipt, lines
@@ -114,7 +119,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     folder = d / 'plugins/conf/warpbox'
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder/'settings.json').write_text('{"registration_policy":{"fallback":"allow_external_key"}}')
     lines, _ = run(d, TUNNEL='1', SCRIPT=miss + '-1,-1,403')
     assert lines[-3:-1] == ['down', 'via direct external santa-atmo.ru/warp/warp.php'], lines
