@@ -32,7 +32,9 @@ static int limit(const struct pkj *o, const char *k, int min, int max, int *v) {
     return 0;
 }
 int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
-    *p = (struct wb_reg_policy){.interval = WB_INTERVAL, .daily = WB_DAILY, .builtin_bootstrap = 1};
+    /* Запас santa-atmo.ru с 2.7.7 включён по умолчанию: из России api.cloudflareclient.com недоступен,
+     * и без него первичная регистрация AWG у части людей не проходила вовсе. */
+    *p = (struct wb_reg_policy){.interval = WB_INTERVAL, .daily = WB_DAILY, .builtin_bootstrap = 1, .external = 1};
     if (!etc) return 0; /* warp-caps без каталога роутера показывает умолчания. */
     const char *base = getenv("STEER_PLUGINS_ETC");
     int custom = base && *base;
@@ -71,7 +73,9 @@ int wb_read_policy(const char *etc, struct wb_reg_policy *p) {
         const char *v = pkj_str(pkj_get(o, "fallback"));
         if (v && !strcmp(v, "allow_external_key"))
             p->external = 1;
-        else if (!v || strcmp(v, "local_key_only"))
+        else if (v && !strcmp(v, "local_key_only"))
+            p->external = 0;
+        else
             rc = 1;
     }
     pkj_free(j);

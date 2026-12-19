@@ -1315,78 +1315,110 @@ static void route_reassert6(struct fakeip_entry *e, chm_t want) {
  * больше не отвечают, как и прежде). */
 size_t g_fakeip_fixed;
 
-size_t fakeip_rehydrate(int nk_open, size_t *routed_out) {
-    size_t restored = 0, routed = 0;
-    g_fakeip_fixed = 0;
-    /* ТАБЛИЦЫ НЕТ — В ЯДРО НЕ ХОДИТЬ. Резолвер, поднятый вместе с движком (steer restart, запуск
-     * коннектора), стартует раньше, чем демон загрузил набор правил: таблицы ещё нет, и каждая
-     * запись давала по нескольку отказов ENOENT. На роутере это было почти десять секунд (сотня
-     * имён), и всё это время резолвер не слушал ни DNS, ни свой управляющий сокет, а загрузчик
-     * набора правил ждал его засева по таймауту. ENOENT при добавлении в карту fake-IP значит
-     * «карты нет», а карта есть всегда, когда есть таблица с доменными каналами, — и остальные
-     * записи идут как без netlink: «знаем» остаётся, «стоит в ядре» — нет. Вернёт их этот же
-     * проход, когда демон загрузит таблицу (reassert после загрузки). Отдельный набор канала,
-     * которого нет (а таблица есть), таблицу отсутствующей не делает: он пропускается сам
-     * (g_dch_missing). */
-    int absent = 0;
-    g_dch_missing = g_dch_missing6 = 0;
-    for (size_t i = 0; i < g_fakeip.n; i++) {
-        struct fakeip_entry *e = &g_fakeip.entries[i];
-        chm_t all = 0, m = 0;
-        if (nk_open == 0 && !absent) {
-            /* Re-derive the channels for the stored domain and re-assert the permanent route
-             * elements — БЕЗ дросселя и во все каналы, а не только в новые (route_reassert ниже):
-             * этот проход зовут и после замены набора правил, когда наборы в ядре пересозданы
-             * пустыми, а память резолвера помнит элементы «уже стоящими». */
-            all = dch_match_mask(e->domain);
-            m = dch_fakeip_only(all);
-            if (m || e->sets) route_reassert(e, m);
-            if (m) routed++;
-        }
-        int kern = nk_open == 0 && !absent;
-        if (!kern && absent) { e->sets = 0; e->sets6 = 0; }
-        uint32_t want = e->real_host ? e->real_host : e->real_saved;
-        if (want) {
-            /* Что стоит в ядре, память не знает (засев из файла, карта, пережившая резолвер) —
-             * спрашивается само ядро (см. выше, «ПО ЯДРУ»). Отказ гасит только «стоит в ядре»;
-             * real_saved остаётся. */
-            int mrc = kern ? nft_map_ensure_element(g_fakeip_map, e->addr, want) : -1;
-            /* Добавление в карту отвечает ENOENT, только если карты нет. */
-            if (kern && mrc == -ENOENT) absent = 1;
-            if (mrc >= 0) {
-                e->real_host = e->real_saved = want;
-                restored++;
-                if (mrc > 0) g_fakeip_fixed++;
-            } else {
-                e->real_saved = want;
-                e->real_host = 0;
-            }
-        }
-        if (e->has_real6) e->has_real6_saved = 1;
-        if (!kern) {
-            e->has_real6 = 0;
-            continue;
-        }
-        /* Половина IPv6 — тем же порядком. Поддельный IPv6 ложится в наборы, только если он у имени
-         * был выдан (есть настоящий IPv6) и все совпавшие каналы по-прежнему несут IPv6; иначе
-         * прежние элементы IPv6 снимаются — на AAAA такого имени адресом больше не отвечают.
-         * Настоящий IPv6 остаётся у записи, только если ядро приняло элемент карты fakeip6; иначе
-         * быстрый путь AAAA закрыт до нового ответа, и элементы IPv6 снимаются тоже. */
-        chm_t m6 = e->has_real6_saved && m && dch_all_v6(all) ? m : 0;
-        if (m6 || e->sets6) route_reassert6(e, m6);
-        if (e->has_real6_saved) {
-            uint8_t f6[16];
-            fakeip6_of(e->addr, f6);
-            int mrc = nft_map_ensure_element6(g_fakeip6_map, f6, e->real6);
-            if (mrc < 0) {
-                e->has_real6 = 0;             /* «знаем» (has_real6_saved) остаётся */
-                if (e->sets6) route_reassert6(e, 0);
-            } else {
-                e->has_real6 = 1;
-                if (mrc > 0) g_fakeip_fixed++;
-            }
+/* ТАБЛИЦЫ НЕТ — В ЯДРО НЕ ХОДИТЬ. Резолвер, поднятый вместе с движком (steer restart, запуск
+ * коннектора), стартует раньше, чем демон загрузил набор правил: таблицы ещё нет, и каждая
+ * запись давала по нескольку отказов ENOENT. На роутере это было почти десять секунд (сотня
+ * имён), и всё это время резолвер не слушал ни DNS, ни свой управляющий сокет, а загрузчик
+ * набора правил ждал его засева по таймауту. ENOENT при добавлении в карту fake-IP значит
+ * «карты нет», а карта есть всегда, когда есть таблица с доменными каналами, — и остальные
+ * записи идут как без netlink: «знаем» остаётся, «стоит в ядре» — нет. Вернёт их этот же
+ * проход, когда демон загрузит таблицу (reassert после загрузки). Отдельный набор канала,
+ * которого нет (а таблица есть), таблицу отсутствующей не делает: он пропускается сам
+ * (g_dch_missing). */
+/* Проход восстановления — по частям. Целиком он стоит по нескольку транзакций netlink на имя, и с
+ * парой тысяч имён после apply резолвер на роутере не отвечал на DNS больше минуты (2.7.6: dnsd в D
+ * на sendmsg, порт 5300 молчал ~72 с). Теперь цикл резолвера (proxy.c) зовёт шаг с бюджетом
+ * времени между событиями: вопросы клиентов обслуживаются и пока проход идёт. */
+struct rehydrate_pass {
+    size_t pos, restored, routed;
+    int nk_open, absent, active;
+};
+static struct rehydrate_pass g_pass;
+
+static void rehydrate_one(struct rehydrate_pass *p, struct fakeip_entry *e) {
+    chm_t all = 0, m = 0;
+    if (p->nk_open == 0 && !p->absent) {
+        /* Re-derive the channels for the stored domain and re-assert the permanent route
+         * elements — БЕЗ дросселя и во все каналы, а не только в новые (route_reassert ниже):
+         * этот проход зовут и после замены набора правил, когда наборы в ядре пересозданы
+         * пустыми, а память резолвера помнит элементы «уже стоящими». */
+        all = dch_match_mask(e->domain);
+        m = dch_fakeip_only(all);
+        if (m || e->sets) route_reassert(e, m);
+        if (m) p->routed++;
+    }
+    int kern = p->nk_open == 0 && !p->absent;
+    if (!kern && p->absent) { e->sets = 0; e->sets6 = 0; }
+    uint32_t want = e->real_host ? e->real_host : e->real_saved;
+    if (want) {
+        /* Что стоит в ядре, память не знает (засев из файла, карта, пережившая резолвер) —
+         * спрашивается само ядро (см. выше, «ПО ЯДРУ»). Отказ гасит только «стоит в ядре»;
+         * real_saved остаётся. */
+        int mrc = kern ? nft_map_ensure_element(g_fakeip_map, e->addr, want) : -1;
+        /* Добавление в карту отвечает ENOENT, только если карты нет. */
+        if (kern && mrc == -ENOENT) p->absent = 1;
+        if (mrc >= 0) {
+            e->real_host = e->real_saved = want;
+            p->restored++;
+            if (mrc > 0) g_fakeip_fixed++;
+        } else {
+            e->real_saved = want;
+            e->real_host = 0;
         }
     }
-    if (routed_out) *routed_out = routed;
+    if (e->has_real6) e->has_real6_saved = 1;
+    if (!kern) {
+        e->has_real6 = 0;
+        return;
+    }
+    /* Половина IPv6 — тем же порядком. Поддельный IPv6 ложится в наборы, только если он у имени
+     * был выдан (есть настоящий IPv6) и все совпавшие каналы по-прежнему несут IPv6; иначе
+     * прежние элементы IPv6 снимаются — на AAAA такого имени адресом больше не отвечают.
+     * Настоящий IPv6 остаётся у записи, только если ядро приняло элемент карты fakeip6; иначе
+     * быстрый путь AAAA закрыт до нового ответа, и элементы IPv6 снимаются тоже. */
+    chm_t m6 = e->has_real6_saved && m && dch_all_v6(all) ? m : 0;
+    if (m6 || e->sets6) route_reassert6(e, m6);
+    if (e->has_real6_saved) {
+        uint8_t f6[16];
+        fakeip6_of(e->addr, f6);
+        int mrc = nft_map_ensure_element6(g_fakeip6_map, f6, e->real6);
+        if (mrc < 0) {
+            e->has_real6 = 0;             /* «знаем» (has_real6_saved) остаётся */
+            if (e->sets6) route_reassert6(e, 0);
+        } else {
+            e->has_real6 = 1;
+            if (mrc > 0) g_fakeip_fixed++;
+        }
+    }
+}
+
+void fakeip_rehydrate_begin(int nk_open) {
+    g_pass = (struct rehydrate_pass){ .nk_open = nk_open, .active = 1 };
+    g_fakeip_fixed = 0;
+    g_dch_missing = g_dch_missing6 = 0;
+}
+
+int fakeip_rehydrate_step(long budget_ms, size_t *restored, size_t *routed) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (g_pass.active && g_pass.pos < g_fakeip.n) {
+        rehydrate_one(&g_pass, &g_fakeip.entries[g_pass.pos++]);
+        if (budget_ms < 0 || (g_pass.pos & 7)) continue;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >= budget_ms) break;
+    }
+    if (restored) *restored = g_pass.restored;
+    if (routed) *routed = g_pass.routed;
+    if (g_pass.active && g_pass.pos < g_fakeip.n) return 1;
+    g_pass.active = 0;
+    return 0;
+}
+
+int fakeip_rehydrate_active(void) { return g_pass.active; }
+
+size_t fakeip_rehydrate(int nk_open, size_t *routed_out) {
+    size_t restored = 0;
+    fakeip_rehydrate_begin(nk_open);
+    fakeip_rehydrate_step(-1, &restored, routed_out);
     return restored;
 }

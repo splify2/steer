@@ -782,6 +782,22 @@ static int reg_verify(void *arg, const struct wb_reg *r, int64_t end) {
         sc.shape = &shape;
     }
     int rc = wb_scan_reg_proof(&sc, p->ip, p->port);
+    /* Молчат все точки — это ещё не «ключ не принят»: провайдер мог резать рукопожатие с этой маской.
+     * Загрузочный туннель перебирает маски 0, 4 и 1, и на роутерах, где отвечала только одна из них,
+     * каждый новый ключ (свой, через реле, santa-atmo) объявлялся отвергнутым, а бюджет регистраций
+     * сгорал впустую. Проверка повторяется с другими масками, пока есть время. */
+    static const int masks[] = {0, 4, 1};
+    for (size_t i = 0; rc > 0 && p->obfs && i < sizeof masks / sizeof *masks && !cancel_reason(); i++) {
+        if (masks[i] == (int)shape.pair.mask) continue;
+        struct wb_shape alt = {0};
+        const char *name;
+        alt.pair = shape.pair;
+        alt.pair.mask = masks[i];
+        if (!wb_mask(masks[i], alt.i1, sizeof alt.i1, &name)) continue;
+        sc.shape = &alt;
+        int again = wb_scan_reg_proof(&sc, p->ip, p->port);
+        if (again == 0) rc = 0;
+    }
     close(ns);
     return rc;
 }

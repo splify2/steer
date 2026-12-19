@@ -531,6 +531,11 @@ uint32_t fakeip_entry_known_real(const char *domain);
 void fakeip_entry_set_real(const char *domain, uint32_t real_host, time_t now);
 void fakeip_route_set(const char *domain, chm_t want);
 size_t fakeip_rehydrate(int nk_open, size_t *routed_out);
+/* Тот же проход по частям (цикл резолвера): begin — начать заново, step — до budget_ms мс (<0 — до
+ * конца), 1 — осталось ещё; active — проход начат и не кончен. */
+void fakeip_rehydrate_begin(int nk_open);
+int fakeip_rehydrate_step(long budget_ms, size_t *restored, size_t *routed);
+int fakeip_rehydrate_active(void);
 /* fake-IP v6: настоящий адрес под элементом карты fakeip6 (NULL — не знаем), его запись и
  * постоянный элемент поддельного IPv6 в наборах «<канал>6» из want. */
 const uint8_t *fakeip_entry_get_real6(const char *domain);
@@ -577,8 +582,11 @@ struct realip_ent {
     uint8_t addr[16];           /* IPv4 — первые 4 байта, порядок сети */
     time_t expires;             /* CLOCK_MONOTONIC, секунды */
 };
-void realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit);
-void realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit);
+uint32_t realip_note(const char *qname, uint32_t addr_host, uint32_t ttl, int hit);
+uint32_t realip_note6(const char *qname, const uint8_t addr[16], uint32_t ttl, int hit);
+/* Срок элемента real-ip в наборе из TTL ответа: зажат между dns.cache_ttl.min и .max, если кэш
+ * включён, — как у записи кэша (#47 steer: первый ответ с TTL апстрима выпадал из набора раньше). */
+uint32_t realip_set_ttl(uint32_t ttl);
 const struct realip_ent *realip_at(size_t i);
 size_t realip_reassert(void);
 size_t realip_count(void);

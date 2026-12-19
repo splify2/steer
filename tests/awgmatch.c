@@ -469,6 +469,12 @@ int main(void) {
     check_str("замена детерминирована", d, d2);
     awg_default_ifname("AWG-nl", d2, sizeof d2);
     check("регистр не спасает: AWG-nl заменено", 1, strncmp(d2, "if", 2) == 0);
+    awg_default_ifname("all", d2, sizeof d2);
+    check("«all» ядро не даёт (SPL-6) — имя заменено", 1, strncmp(d2, "if", 2) == 0);
+    awg_default_ifname("default", d2, sizeof d2);
+    check("«default» тоже заменено", 1, strncmp(d2, "if", 2) == 0);
+    awg_default_ifname("allow", d2, sizeof d2);
+    check_str("«allow» годно как есть", "allow", d2);
     awg_default_ifname("a-very-long-output-name", d2, sizeof d2);
     check("длинное имя — не усечение, а хэш (≤15)", 1, strlen(d2) <= 15 && !strncmp(d2, "if", 2));
     const char *bad[] = { "tun0", "tap1", "ppp0", "vpn", "ipsec0", "utun3", "wireguard1", "awg0", "wg" };

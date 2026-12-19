@@ -9,7 +9,13 @@ import time
 
 binpath = Path(sys.argv[1]).resolve()
 
-def call(d, at, name='one', mq=0, **env):
+def call(d, at, name='one', mq=0, default=False, **env):
+    # С 2.7.7 запас santa-atmo.ru по умолчанию включён; стенды ниже проверяют путь без него и
+    # потому пишут local_key_only, если сами не положили настройку (default=True — не писать).
+    own = d/'plugins/conf/warpbox/settings.json'
+    if not default and not own.exists():
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text('{"registration_policy":{"fallback":"local_key_only"}}')
     proc = sp.run([binpath, d, d/name, str(mq)], text=True, capture_output=True,
                   env=dict(UP=str(at), **env), timeout=5)
     assert proc.returncode in (0, 1), proc.stderr
@@ -24,7 +30,7 @@ for custom in (False, True):
         d = Path(tmp)
         base = d / ('alternate' if custom else 'plugins')
         folder = base / 'conf/warpbox'
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         (folder / 'settings.json').write_text('{"registration_policy":{"min_interval_s":600}}')
         env = {'STEER_PLUGINS_ETC': str(base)} if custom else {}
         assert call(d, 1, **env)[-1] == 'ok'
@@ -40,7 +46,7 @@ for raw in ('{"registration_policy":{"min_interval_s":120,"min_interval_s":900}}
     with router() as tmp:
         d = Path(tmp)
         folder = d / 'plugins/conf/warpbox'
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         (folder/'settings.json').write_text(raw)
         seen = call(d, 1)
         assert seen == ['io_error'], (raw, seen)
@@ -133,7 +139,7 @@ with router() as tmp:
 with router() as tmp:
     d = Path(tmp)
     folder = d / 'plugins/conf/warpbox'
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder/'settings.json').write_text('{"registration_policy":{"fallback":"allow_external_key"}}')
     seen = call(d, 1, SCRIPT='0,503')
     assert seen == ['POST', 'POST', 'external',
@@ -184,3 +190,10 @@ for held in ('POST','enable','enroll'):
             assert 'POST' not in resumed and resumed[-1]==('register_outcome_unknown' if held=='enroll' else 'ok'),resumed
 
 print('offline registration: shared lock, path/host failover, rolling budgets, staged resume, kill and 429 on all steps OK')
+
+# Без настройки запас включён: после отказа Cloudflare и зеркала ключ берётся у santa-atmo.ru.
+with router() as tmp:
+    d = Path(tmp)
+    seen = call(d, 1, SCRIPT='0,503', default=True)
+    assert seen[:3] == ['POST', 'POST', 'external'], seen
+print('PASS WARP default: external key fallback on without settings')
