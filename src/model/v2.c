@@ -1030,10 +1030,6 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
                             kd->name);
             if (str_of(x, v, w, &sv)) return -1;
             if (!name_ok(sv)) return fail(x, v, "spec.device_bad_name", "%s: «%s» — имя устройства негодного состава", w, sv);
-            /* all и default ядро Linux устройству не даёт (/proc/sys/net/ipv4/conf/all, default). */
-            if (!strcmp(sv, "all") || !strcmp(sv, "default"))
-                return fail(x, v, "spec.device_reserved", "%s: «%s» — это имя ядро Linux устройству не даёт; "
-                            "назовите иначе или уберите device", w, sv);
             if (copy_to(x, v, w, sv, o.device, sizeof(o.device))) return -1;
             continue;
         }

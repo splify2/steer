@@ -238,15 +238,8 @@ static inline int awg_ifname_conspicuous(const char *s) {
     return 0;
 }
 
-/* Имена, которые ядро Linux устройству не даёт (TUNSETIFF и ip link — EINVAL): их занимают
- * /proc/sys/net/ipv{4,6}/conf/all и default. Выход с таким именем (SPL-6: выход «all» у vless)
- * получал бы «устройство all не создалось: Invalid argument» и перезапуск по кругу. */
-static inline int awg_ifname_reserved(const char *s) {
-    return !strcmp(s, "all") || !strcmp(s, "default") || !strcmp(s, ".") || !strcmp(s, "..");
-}
-
 static inline void awg_default_ifname(const char *out_name, char *dst, size_t n) {
-    if (strlen(out_name) <= 15 && !awg_ifname_conspicuous(out_name) && !awg_ifname_reserved(out_name)) {
+    if (strlen(out_name) <= 15 && !awg_ifname_conspicuous(out_name)) {
         snprintf(dst, n, "%s", out_name);
         return;
     }
