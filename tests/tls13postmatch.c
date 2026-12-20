@@ -12,15 +12,12 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include "../src/proto/tls/tls13.h"
-#include "../src/proto/tls/tls13_engine.h"
 #include "../src/proto/vless/vision.h"
 #include "tls13serverhello.h"
 void tls13_test_post_init(struct tls13 *,const unsigned char *,const unsigned char *);
 int tls13_test_traffic_update(struct tls13 *,int);
-struct tls13_engine *tls13_test_engine_post(void *,size_t,struct tls13 *);
-/* The engine feed object also references the handshake helper; this unit links
- * the real primitive without the ClientHello builder, and never enters that
- * handshake phase through its explicit post-Finished test seam. */
+/* The handshake helper references this primitive; the unit links it without the
+ * ClientHello builder. */
 int x25519_shared_ext(const unsigned char private_key[32],const unsigned char peer[32],unsigned char shared[32]) {
     return sc_x25519(shared,private_key,peer);
 }
@@ -275,56 +272,16 @@ static void terminal_record_errors(void) {
         failed_closed(&t,TLS13_EBADREC);tls13_free(&t);
     }
 }
-static void feed_record(struct tls13_engine *e,int fd) {
-    unsigned char wire[512];size_t have=0,want=5;
-    while(have<want){ssize_t n=read(fd,wire+have,want-have);assert(n>0);have+=(size_t)n;}
-    want=5+((size_t)wire[3]<<8)+wire[4];assert(want<=sizeof(wire));
-    while(have<want){ssize_t n=read(fd,wire+have,want-have);assert(n>0);have+=(size_t)n;}
-    size_t consumed=0;assert(!tls13_engine_feed(e,wire,have,&consumed)&&consumed==have);
-}
-static void engine_finish_control_order(int suite) {
-    int sv[2];struct tls13 t,peer;assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sv));
-    init(&t,-1,suite);init(&peer,-1,suite);
-    void *storage=malloc(tls13_engine_storage_size());assert(storage);
-    struct tls13_engine *e=tls13_test_engine_post(storage,tls13_engine_storage_size(),&t);assert(e);
-    size_t accepted=0,length;const unsigned char *bytes;unsigned char app[64],close_record[64];
-    assert(!tls13_engine_write(e,(const unsigned char *)"before",6,&accepted)&&accepted==6);
-    assert(!tls13_engine_output(e,&bytes,&length)&&length==28);memcpy(app,bytes,length);
-    assert(!tls13_aead_open(&peer.wr,0,app,5,app+5,length-5));assert(!memcmp(app+5,"before\27",7));
-    assert(!tls13_engine_finish_write(e)); /* barrier accepted with held application ciphertext */
-    assert(tls13_engine_write(e,(const unsigned char *)"forbidden",9,&accepted)==TLS13_ESTATE&&!accepted);
-    assert(!tls13_engine_output_consume(e,3));
-    unsigned char update[5]={24,0,0,1,1};record(sv[1],&peer,22,update,sizeof(update));feed_record(e,sv[0]);
-    assert(!traffic_update(&peer,0));
-    assert(!tls13_engine_output(e,&bytes,&length)&&length==25);assert(!tls13_engine_output_consume(e,length));
-    assert(!tls13_engine_local_finished(e));
-    /* No reply can leapfrog/starve closure: the next old-key record is exactly
-     * close_notify, not KeyUpdate. Existing data remains complete and ordered. */
-    assert(!tls13_engine_output(e,&bytes,&length)&&length==24);memcpy(close_record,bytes,length);
-    assert(!tls13_aead_open(&peer.wr,1,close_record,5,close_record+5,length-5));
-    assert(!memcmp(close_record+5,"\1\0\25",3));
-    assert(!tls13_engine_output_consume(e,23)&&!tls13_engine_local_finished(e));
-    assert(!tls13_engine_output_consume(e,1)&&tls13_engine_local_finished(e));
-    record(sv[1],&peer,22,update,sizeof(update));feed_record(e,sv[0]);assert(!traffic_update(&peer,0));
-    assert(!tls13_engine_output(e,&bytes,&length)&&!length); /* no app follows local close */
-    record(sv[1],&peer,23,"after",5);feed_record(e,sv[0]);
-    assert(!tls13_engine_plaintext(e,&bytes,&length)&&length==5&&!memcmp(bytes,"after",5));
-    assert(!tls13_engine_plaintext_consume(e,length));
-    const unsigned char alert[2]={1,0};record(sv[1],&peer,21,alert,sizeof(alert));feed_record(e,sv[0]);
-    assert(tls13_engine_peer_finished(e)&&!tls13_engine_eof(e));
-    tls13_engine_destroy(e);free(storage);tls13_free(&peer);close(sv[0]);close(sv[1]);
-}
 static volatile sig_atomic_t got_pipe;
 static void count_pipe(int signo) { (void)signo; got_pipe = 1; }
 
 static void closed_socket(void) {
     void (*old)(int) = signal(SIGPIPE, count_pipe);
-    for (int v12 = 0; v12 <= 1; v12++) {
+    {
         struct tls13 t;
         int sv[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
         init(&t, sv[0], 0);
-        t.v12 = v12;
         close(sv[1]);
         assert(tls13_write(&t, (const unsigned char *)"abc", 3) == TLS13_EIO);
         assert(!got_pipe);
@@ -339,7 +296,7 @@ int main(void) {
     oversized_records();
     server_hello_bounds();
     terminal_record_errors();
-    for(int i=0;i<3;i++){keyupdates(i);tls_halfclose(i);engine_finish_control_order(i);}
+    for(int i=0;i<3;i++){keyupdates(i);tls_halfclose(i);}
     direct_fragment();
     blocked_reply();
     blocked_close();

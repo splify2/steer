@@ -16,8 +16,8 @@ a = p.parse_args()
 lib = pathlib.Path(a.wolfssl_library).resolve()
 flags = shlex.split(pathlib.Path(str(lib) + ".cflags").read_text())
 cc = shlex.split(os.environ.get("CC", "cc"))
-includes = ["-Isrc/lib", "-Isrc/proto/tls", "-Isrc/proto/vless"]
-base = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-ffunction-sections", "-fdata-sections"]
+includes = ["-Isrc/lib", "-Isrc/proto/tls", "-Isrc/proto/vless", "-Isrc/tunnel"]
+base = ["-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-ffunction-sections", "-fdata-sections"]
 san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if a.sanitize else []
 def run(args, **kw):
     subprocess.run(args, cwd=root, check=True, timeout=90, **kw)

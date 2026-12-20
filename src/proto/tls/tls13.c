@@ -32,7 +32,6 @@
 #include "certverify.h"
 #include "tls13.h"
 #include "tls13_offered.h"
-#include "tls13_engine.h"
 #include "wipe.h"
 #include "rxdrain.h"
 
@@ -355,7 +354,7 @@ static int write_all_fd(int fd, const unsigned char *p, size_t n);
 
 /* Sans-IO negotiation state: only public transcript metadata; no socket,
  * borrowed auth retention or crypto-context ownership transfer. Shared helper
- * for the legacy handshake and forthcoming incremental engine. */
+ * for the handshake. */
 struct hs_negotiated {
     enum sc_hash md;
     size_t hash_n, server_hello_n;
@@ -1026,134 +1025,7 @@ size_t tls13_take_pending(struct tls13 *t, unsigned char *out, size_t cap) {
     return have;
 }
 
-/* Incremental companion storage is private; struct tls13 and its published
- * offsets remain unchanged. Handshake workspace is independently admitted and
- * returned to the owner only after all derived secrets have been erased. */
-struct engine_handshake {
-    struct hs_secrets secrets;
-    struct hs_negotiated negotiated;
-    struct hs_messages messages;
-    struct tls13_offered offered;
-    struct tls13_engine_limits limits;
-    uint64_t read_sequence;
-    uint32_t records;
-    unsigned char private_key[32];
-    char reason[192];
-};
-struct tls13_engine {
-    struct tls13 *tls;
-    struct engine_handshake *handshake;
-    void *workspace;
-    size_t workspace_length;
-    enum tls13_engine_state state;
-    int error,finish_requested;
-    unsigned char output[TLS13_MAX_REC + 5], header[5];
-    size_t output_length, output_offset, header_length, record_length, record_have;
-    size_t plaintext_length, plaintext_offset;
-};
-size_t tls13_engine_storage_size(void) { return sizeof(struct tls13_engine); }
-int tls13_engine_workspace_size(const struct tls13_engine_options *o, size_t *length) {
-    if (!length) return TLS13_ESTATE;
-    *length = 0;
-    if (!o || !o->client_hello || !o->x25519_private || o->client_hello_length < 48 ||
-        o->client_hello_length > TLS13_MAX_REC + 5 ||
-        !o->limits.max_records || o->limits.max_records > 64 ||
-        !o->limits.max_messages || o->limits.max_messages > 64 ||
-        o->limits.max_handshake_message < 4 || o->limits.max_handshake_message > 40960 ||
-        o->limits.max_certificate < 4 || o->limits.max_certificate > 40960)
-        return TLS13_ESTATE;
-    /* Every summand has a small explicit maximum, including on ILP32. */
-    *length = sizeof(struct engine_handshake) + o->client_hello_length +
-              o->limits.max_handshake_message + o->limits.max_certificate;
-    return 0;
-}
-static int engine_overlaps(const void *a, size_t an, const void *b, size_t bn) {
-    uintptr_t av = (uintptr_t)a, bv = (uintptr_t)b;
-    if (an > UINTPTR_MAX - av || bn > UINTPTR_MAX - bv) return 1;
-    return av < bv + bn && bv < av + an;
-}
-static void engine_release_workspace(struct tls13_engine *e) {
-    if (e->workspace) steer_wipe(e->workspace, e->workspace_length);
-    e->workspace = NULL; e->workspace_length = 0; e->handshake = NULL;
-}
-static int engine_failure(struct tls13_engine *e, int error) {
-    tls13_free(e->tls);
-    steer_wipe(e->tls->rbuf, sizeof(e->tls->rbuf));
-    steer_wipe(e->output, sizeof(e->output));
-    engine_release_workspace(e);
-    e->output_length = e->output_offset = e->plaintext_length = e->plaintext_offset = 0;
-    e->state = TLS13_ENGINE_FAILED; e->error = error;
-    return error;
-}
-int tls13_engine_init(void *storage, size_t storage_length, struct tls13 *tls,
-                      void *workspace, size_t workspace_length,
-                      const struct tls13_engine_options *options, struct tls13_engine **out) {
-    if (!out) return TLS13_ESTATE;
-    *out = NULL; size_t needed = 0;
-    int rc = tls13_engine_workspace_size(options, &needed);
-    if (rc) return rc;
-    if (!storage || !tls || !workspace || storage_length < sizeof(struct tls13_engine) ||
-        workspace_length < needed || (uintptr_t)storage % _Alignof(struct tls13_engine) ||
-        (uintptr_t)workspace % _Alignof(struct engine_handshake) ||
-        engine_overlaps(storage, sizeof(struct tls13_engine), workspace, needed) ||
-        engine_overlaps(storage, sizeof(struct tls13_engine), tls, sizeof(*tls)) ||
-        engine_overlaps(workspace, needed, tls, sizeof(*tls)) ||
-        engine_overlaps(storage, sizeof(struct tls13_engine), options->client_hello, options->client_hello_length) ||
-        engine_overlaps(workspace, needed, options->client_hello, options->client_hello_length) ||
-        engine_overlaps(tls, sizeof(*tls), options->client_hello, options->client_hello_length) ||
-        engine_overlaps(storage, sizeof(struct tls13_engine), options->x25519_private, 32) ||
-        engine_overlaps(workspace, needed, options->x25519_private, 32) ||
-        engine_overlaps(tls, sizeof(*tls), options->x25519_private, 32)) return TLS13_ESTATE;
-    struct tls13_engine_options o = *options;
-    if (o.client_hello[0] != 22 || offer_u16(o.client_hello + 3) != o.client_hello_length - 5)
-        return TLS13_EBADREC;
-    struct tls13_offered offered;
-    rc = parse_client_offer(o.client_hello + 5, o.client_hello_length - 5, &offered);
-    if (rc) return rc;
-    /* This first capability is explicitly X25519. A prepared profile must not
-     * offer another real group whose private state this engine does not own. */
-    int x25519 = 0;
-    for (size_t at = 0; at < offered.shares_n; at += 4 + offer_u16(offered.shares + at + 2)) {
-        unsigned group = (unsigned)offer_u16(offered.shares + at);
-        if (group == 29) {
-            static const unsigned char basepoint[32] = {9};
-            unsigned char public_key[32];
-            if (offer_u16(offered.shares + at + 2) != 32 ||
-                x25519_shared_ext(o.x25519_private, basepoint, public_key) ||
-                memcmp(public_key, offered.shares + at + 4, 32)) return TLS13_ESTATE;
-            x25519 = 1;
-        } else if ((group >> 8) != (group & 255) || (group & 0x0f0f) != 0x0a0a)
-            return TLS13_ENOKEYSHARE;
-    }
-    if (!x25519) return TLS13_ENOKEYSHARE;
-    struct tls13_engine *e = storage;
-    memset(e, 0, sizeof(*e)); memset(workspace, 0, needed); memset(tls, 0, sizeof(*tls));
-    e->tls = tls; tls->fd = -1;
-    e->workspace = workspace; e->workspace_length = needed; e->handshake = workspace;
-    struct engine_handshake *h = e->handshake;
-    h->limits = o.limits; memcpy(h->private_key, o.x25519_private, 32);
-    unsigned char *hello = (unsigned char *)(h + 1);
-    memcpy(hello, o.client_hello, o.client_hello_length);
-    rc = parse_client_offer(hello + 5, o.client_hello_length - 5, &h->offered);
-    if (rc) { engine_failure(e, rc); return rc; }
-    h->messages.offered = &h->offered;
-    h->messages.buffer = hello + o.client_hello_length;
-    h->messages.capacity = o.limits.max_handshake_message;
-    h->messages.certificate = h->messages.buffer + h->messages.capacity;
-    h->messages.certificate_capacity = o.limits.max_certificate;
-    h->messages.reason = h->reason; h->messages.reason_capacity = sizeof(h->reason);
-    h->messages.max_count = o.limits.max_messages;
-    if (tr_init(tls) || tr_add(tls, hello + 5, o.client_hello_length - 5))
-        return engine_failure(e, TLS13_ECRYPTO);
-    memcpy(e->output, hello, o.client_hello_length); e->output_length = o.client_hello_length;
-    e->state = TLS13_ENGINE_HANDSHAKE; *out = e; return 0;
-}
-enum tls13_engine_state tls13_engine_state(const struct tls13_engine *e) { return e->state; }
-int tls13_engine_error(const struct tls13_engine *e) { return e->error; }
-int tls13_engine_workspace_in_use(const struct tls13_engine *e) { return e && e->workspace != NULL; }
-
 /* ---- обмен данными --------------------------------------------------------- */
-static int tls12_write(struct tls13 *t, const unsigned char *data, size_t n);
 
 static int traffic_update(struct tls13 *t, int writing) {
     struct tls13_keys *keys = writing ? &t->wr : &t->rd;
@@ -1246,7 +1118,7 @@ int tls13_flush(struct tls13 *t) {
     return rc;
 }
 int tls13_shutdown_write(struct tls13 *t) {
-    if(t->v12 || !post_active(t))return 2;
+    if(!post_active(t))return 2;
     if(t->post.error)return t->post.error;
     if(!t->ready)return TLS13_ESTATE;
     if(t->post.write_closed==2)return 0;
@@ -1305,7 +1177,6 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
     if (post_active(t) && t->post.error) return t->post.error;
     if (!t->ready) return TLS13_ESTATE;
     if (post_active(t) && t->post.write_closed) return TLS13_ESTATE;
-    if (t->v12) return tls12_write(t, data, n);
     control = key_update_reply(t);
     if (control) return control;
     if (!t->live && outq_pending(&t->oq)) {
@@ -1353,8 +1224,6 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
 /* Общее тело обоих чтений: разобрать одну запись и оставить открытый текст ТАМ, ГДЕ ОН
  * ЛЕЖИТ — в буфере соединения. Копию делает только tls13_read, и только потому, что его
  * вызывающему нужен свой буфер. */
-static int tls12_read_rec(struct tls13 *t, unsigned char type, unsigned char *rec, size_t n,
-                          const unsigned char **body, size_t *body_n);
 
 /* Socket-free application-epoch record consumer. Input is mutable ciphertext;
  * authenticated plaintext remains borrowed in that same caller-owned buffer. */
@@ -1403,211 +1272,6 @@ int tls13_test_decode_bounds(struct tls13 *t, unsigned char *record, size_t leng
 }
 #endif
 
-static int engine_emit_control(struct tls13_engine *e) {
-    if (e->output_length != e->output_offset) return 0;
-    e->output_length = e->output_offset = 0;
-    if (e->state != TLS13_ENGINE_READY) return 0;
-    size_t length = 0;
-    int rc;
-    if (e->finish_requested) {
-        /* No later Application Data is permitted. A KU reply is therefore not
-         * required before closing; a peer cannot starve accepted finish by
-         * continually requesting another reply behind held ciphertext. */
-        e->tls->post.key_update_pending = 0;
-        rc = encode_close_notify(e->tls, e->output, sizeof(e->output), &length);
-    } else rc = encode_key_update_reply(e->tls, e->output, sizeof(e->output), &length);
-    if (rc) return engine_failure(e, rc);
-    e->output_length = length; return 0;
-}
-static int engine_handshake_record(struct tls13_engine *e, unsigned char type, size_t n) {
-    struct engine_handshake *h = e->handshake; struct tls13 *t = e->tls;
-    unsigned char *record = t->rbuf;
-    if (++h->records > h->limits.max_records) return TLS13_ETOOBIG;
-    if (type == 20) {
-        if (n != 1 || record[0] != 1 || h->messages.have) return TLS13_EBADREC;
-        return 0;
-    }
-    if (!h->negotiated.hash_n) {
-        if (type != 22 || !n) return TLS13_EBADREC;
-        if (h->messages.have > h->messages.capacity ||
-            n > h->messages.capacity - h->messages.have) return TLS13_ETOOBIG;
-        memcpy(h->messages.buffer + h->messages.have, record, n); h->messages.have += n;
-        if (h->messages.have < 4) return 0;
-        unsigned char *hello = h->messages.buffer;
-        size_t length = ((size_t)hello[1] << 16) | ((size_t)hello[2] << 8) | hello[3];
-        if (length > h->messages.capacity - 4) return TLS13_ETOOBIG;
-        if (h->messages.have < length + 4) return 0;
-        if (h->messages.have != length + 4) return TLS13_EBADREC;
-        if (tr_add(t, hello, h->messages.have)) return TLS13_ECRYPTO;
-        int rc = negotiate_server_hello(&h->secrets, t, hello, h->messages.have,
-                                        h->private_key, NULL, &h->offered, &h->negotiated);
-        if (rc) return rc;
-        h->messages.have = 0; return 0;
-    }
-    if (type != 23 || n < 17 || h->read_sequence == UINT64_MAX) return TLS13_EBADREC;
-    int rc = aead_open_once(&h->secrets.s_hk, h->read_sequence++, e->header, 5, record, n);
-    if (rc) return rc;
-    size_t plaintext = n - 16;
-    while (plaintext && !record[plaintext - 1]) plaintext--;
-    if (!plaintext || record[--plaintext] != 22) return TLS13_EBADREC;
-    if (plaintext > TLS13_MAX_PLAIN) return TLS13_ETOOBIG;
-    /* Standard TLS always requires a certificate proof, even if the external
-     * prepared policy deliberately omits chain verification in a lab. */
-    static const struct tls13_auth standard = {.host = "engine"};
-    rc = consume_handshake_messages(&h->secrets, t, &h->messages, &standard, record, plaintext);
-    if (!rc && h->messages.finished) e->state = TLS13_ENGINE_AUTH_PENDING;
-    return rc;
-}
-int tls13_engine_feed(struct tls13_engine *e, const unsigned char *data, size_t length, size_t *consumed) {
-    if (!consumed) return TLS13_ESTATE;
-    *consumed = 0;
-    if (!e || !e->tls || (length && !data)) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->state == TLS13_ENGINE_AUTH_PENDING || e->state == TLS13_ENGINE_FINISH_DRAIN ||
-        (e->state == TLS13_ENGINE_HANDSHAKE && e->output_length != e->output_offset) ||
-        e->plaintext_length != e->plaintext_offset) return TLS13_EAGAIN;
-    if (e->state == TLS13_ENGINE_READY && e->tls->post.read_closed) return TLS13_ESTATE;
-    if (!length) return TLS13_EAGAIN;
-    if (e->header_length < 5) {
-        size_t take = 5 - e->header_length; if (take > length) take = length;
-        memcpy(e->header + e->header_length, data, take);
-        e->header_length += take; data += take; length -= take; *consumed += take;
-        if (e->header_length != 5) return 0;
-        e->record_length = offer_u16(e->header + 3);
-        if (e->header[1] != 3 || e->header[2] != 3 || !e->record_length ||
-            e->record_length > TLS13_MAX_REC) return engine_failure(e, TLS13_EBADREC);
-    }
-    size_t take = e->record_length - e->record_have; if (take > length) take = length;
-    if (take) memcpy(e->tls->rbuf + e->record_have, data, take);
-    e->record_have += take; *consumed += take;
-    if (e->record_have != e->record_length) return 0;
-    int rc;
-    if (e->state == TLS13_ENGINE_HANDSHAKE)
-        rc = engine_handshake_record(e, e->header[0], e->record_length);
-    else {
-        const unsigned char *body = NULL; size_t body_length = 0;
-        if (e->header[0] != 23) return engine_failure(e, TLS13_EBADREC);
-        rc = decode_cipher_record(e->tls, 23, e->tls->rbuf, e->record_length, &body, &body_length, 0);
-        if (rc == TLS13_ECLOSED) rc = 0;
-        if (!rc && body_length) { e->plaintext_offset = 0; e->plaintext_length = body_length; }
-    }
-    if (rc) return engine_failure(e, rc);
-    e->header_length = e->record_length = e->record_have = 0;
-    return engine_emit_control(e);
-}
-int tls13_engine_output(const struct tls13_engine *e, const unsigned char **data, size_t *length) {
-    if (!data || !length) return TLS13_ESTATE;
-    *data = NULL; *length = 0;
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->output_length != e->output_offset) {
-        *data = e->output + e->output_offset; *length = e->output_length - e->output_offset;
-    }
-    return 0;
-}
-int tls13_engine_output_consume(struct tls13_engine *e, size_t length) {
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (length > e->output_length - e->output_offset) return TLS13_ESTATE;
-    e->output_offset += length;
-    if (e->output_length != e->output_offset) return 0;
-    steer_wipe(e->output, e->output_length); e->output_length = e->output_offset = 0;
-    if (e->state == TLS13_ENGINE_FINISH_DRAIN) {
-        e->tls->ready = 1; e->state = TLS13_ENGINE_READY; engine_release_workspace(e);
-    }
-    return engine_emit_control(e);
-}
-int tls13_engine_auth_snapshot(const struct tls13_engine *e, struct tls13_engine_auth *out) {
-    if (!out) return TLS13_ESTATE;
-    memset(out, 0, sizeof(*out));
-    if (!e || e->state != TLS13_ENGINE_AUTH_PENDING || !e->handshake) return TLS13_ESTATE;
-    const struct hs_messages *m = &e->handshake->messages;
-    out->certificate = m->certificate; out->certificate_length = m->certificate_n;
-    out->certificate_verify = m->verify; out->certificate_verify_length = m->verify_n;
-    out->transcript = m->transcript; out->transcript_length = m->transcript_n;
-    return 0;
-}
-int tls13_engine_auth_complete(struct tls13_engine *e, int verification_error) {
-    if (!e || e->state != TLS13_ENGINE_AUTH_PENDING || !e->handshake) return TLS13_ESTATE;
-    if (verification_error) return engine_failure(e, TLS13_ECERT);
-    struct engine_handshake *h = e->handshake;
-    int rc = encode_client_finished(&h->secrets, e->tls, e->output, sizeof(e->output), &e->output_length);
-    if (rc) return engine_failure(e, rc);
-    rc = install_application_keys(&h->secrets, e->tls, &h->negotiated);
-    if (rc) return engine_failure(e, rc);
-    e->output_offset = 0; e->state = TLS13_ENGINE_FINISH_DRAIN; return 0;
-}
-int tls13_engine_plaintext(const struct tls13_engine *e, const unsigned char **data, size_t *length) {
-    if (!data || !length) return TLS13_ESTATE;
-    *data = NULL; *length = 0;
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->state != TLS13_ENGINE_READY) return TLS13_EAGAIN;
-    if (e->plaintext_length != e->plaintext_offset) {
-        *data = e->tls->rbuf + e->plaintext_offset; *length = e->plaintext_length - e->plaintext_offset;
-    }
-    return 0;
-}
-int tls13_engine_plaintext_consume(struct tls13_engine *e, size_t length) {
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->state != TLS13_ENGINE_READY) return TLS13_ESTATE;
-    if (length > e->plaintext_length - e->plaintext_offset) return TLS13_ESTATE;
-    if (length) steer_wipe(e->tls->rbuf + e->plaintext_offset, length);
-    e->plaintext_offset += length;
-    if (e->plaintext_offset == e->plaintext_length) e->plaintext_offset = e->plaintext_length = 0;
-    return 0;
-}
-int tls13_engine_write(struct tls13_engine *e, const unsigned char *data, size_t length, size_t *accepted) {
-    if (!accepted) return TLS13_ESTATE;
-    *accepted = 0;
-    if (!e || !e->tls || (length && !data)) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->state != TLS13_ENGINE_READY || e->finish_requested || e->tls->post.write_closed) return TLS13_ESTATE;
-    if (e->output_length != e->output_offset) return TLS13_EAGAIN;
-    int rc = engine_emit_control(e); if (rc) return rc;
-    if (e->output_length) return TLS13_EAGAIN;
-    if (!length) return 0;
-    if (length > TLS13_MAX_PLAIN) length = TLS13_MAX_PLAIN;
-    rc = encode_cipher_record(e->tls, 23, data, length, e->output, sizeof(e->output), &e->output_length);
-    if (rc) return engine_failure(e, rc);
-    *accepted = length; return 0;
-}
-int tls13_engine_finish_write(struct tls13_engine *e) {
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->state != TLS13_ENGINE_READY) return TLS13_ESTATE;
-    e->finish_requested = 1;
-    return engine_emit_control(e);
-}
-int tls13_engine_local_finished(const struct tls13_engine *e) {
-    return e && e->state == TLS13_ENGINE_READY && e->finish_requested &&
-           e->tls->post.write_closed && e->output_length == e->output_offset;
-}
-int tls13_engine_peer_finished(const struct tls13_engine *e) {
-    return e && e->state == TLS13_ENGINE_READY && e->tls->post.read_closed;
-}
-int tls13_engine_eof(struct tls13_engine *e) {
-    if (!e || !e->tls) return TLS13_ESTATE;
-    if (e->error) return e->error;
-    if (e->plaintext_length != e->plaintext_offset) return TLS13_EAGAIN;
-    if (e->header_length || e->record_have || !tls13_engine_peer_finished(e))
-        return engine_failure(e, TLS13_EIO);
-    return 0;
-}
-void tls13_engine_destroy(struct tls13_engine *e) {
-    if (!e || !e->tls) return;
-    tls13_free(e->tls); steer_wipe(e->tls->rbuf, sizeof(e->tls->rbuf));
-    engine_release_workspace(e); steer_wipe(e, sizeof(*e));
-}
-#ifdef STEER_TLS13_TEST
-/* Deliberate test-only entry into an already seeded post-handshake AEAD epoch.
- * Production cannot bypass authentication/Finished through this seam. */
-struct tls13_engine *tls13_test_engine_post(void *storage,size_t length,struct tls13 *tls) {
-    if(!storage||length<sizeof(struct tls13_engine)||!tls||!tls->ready||!post_active(tls))return NULL;
-    struct tls13_engine *e=storage;memset(e,0,sizeof(*e));e->tls=tls;e->state=TLS13_ENGINE_READY;return e;
-}
-#endif
 static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n) {
     *body = NULL;
     *body_n = 0;
@@ -1628,7 +1292,6 @@ static int read_one(struct tls13 *t, const unsigned char **body, size_t *body_n)
         if (post_active(t)) return post_failure(t, rc == TLS13_ECLOSED ? TLS13_EIO : rc); /* TLS truncation */
         return rc;
     }
-    if (t->v12) return tls12_read_rec(t, type, rec, n, body, body_n);
     return decode_cipher_record(t, type, rec, n, body, body_n, 1);
 }
 
@@ -1649,58 +1312,6 @@ int tls13_read_ref(struct tls13 *t, const unsigned char **body, size_t *body_n) 
 }
 
 
-/* ==== TLS 1.2 ============================================================================
- *
- * Ровно столько, сколько нужно точке веб-клиента Telegram (см. tls12_handshake в tls13.h):
- * ECDHE_RSA с X25519, AES_128_GCM_SHA256 или CHACHA20_POLY1305_SHA256, без возобновления,
- * без расширенного мастер-секрета (мы его не предлагаем), без проверки сертификата.
- *
- * Nonce совпадает по устройству с 1.3, если держать iv правильно: у GCM iv = salt(4) и
- * восемь нулей, и тогда aead_nonce(iv, n) = salt || n — ровно salt || явная часть, когда
- * явная часть равна номеру записи (так пишем мы). У ChaCha iv — все двенадцать байт, и
- * nonce = iv XOR номер, как и в 1.3. Читая, явную часть GCM берём из записи: сервер вправе
- * выбирать её сам. */
-
-#define TLS12_GCM      0xC02F   /* TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 */
-#define TLS12_CHACHA   0xCCA8   /* TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 */
-
-int xc_random(unsigned char *out, size_t n);
-int xc_x25519_keypair(unsigned char priv[32], unsigned char pub[32]);
-
-/* PRF TLS 1.2 (RFC 5246 §5): P_SHA256(secret, label || seed). */
-static int tls12_prf(const unsigned char *secret, size_t secret_n, const char *label,
-                     const unsigned char *seed, size_t seed_n, unsigned char *out, size_t out_n) {
-    unsigned char ls[128], a[32], tmp[32];
-    size_t ll = strlen(label);
-    if (ll + seed_n > sizeof(ls)) return TLS13_ECRYPTO;
-    memcpy(ls, label, ll);
-    memcpy(ls + ll, seed, seed_n);
-    size_t lsn = ll + seed_n;
-    /* A(1) = HMAC(secret, label||seed), дальше A(i) = HMAC(secret, A(i-1)). */
-    if (sc_hmac(SC_SHA256, secret, secret_n, ls, lsn, a)) return TLS13_ECRYPTO;
-    size_t off = 0;
-    while (off < out_n) {
-        /* HMAC(secret, A(i) || label || seed) — двумя кусками, без склейки в буфер. */
-        if (sc_hmac2(SC_SHA256, secret, secret_n, a, 32, ls, lsn, tmp)) return TLS13_ECRYPTO;
-        size_t take = out_n - off < 32 ? out_n - off : 32;
-        memcpy(out + off, tmp, take);
-        off += take;
-        if (sc_hmac(SC_SHA256, secret, secret_n, a, 32, a)) return TLS13_ECRYPTO;
-    }
-    return 0;
-}
-
-static void put16(unsigned char *p, size_t v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
-static void put24(unsigned char *p, size_t v) {
-    p[0] = (unsigned char)(v >> 16); p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)v;
-}
-
-static void tls12_aad(unsigned char aad[13], uint64_t seq, unsigned char type, size_t len) {
-    for (int i = 0; i < 8; i++) aad[i] = (unsigned char)(seq >> (56 - 8 * i));
-    aad[8] = type; aad[9] = 0x03; aad[10] = 0x03;
-    put16(aad + 11, len);
-}
-
 static int write_all_fd(int fd, const unsigned char *p, size_t n) {
     size_t sent = 0;
     while (sent < n) {
@@ -1709,241 +1320,4 @@ static int write_all_fd(int fd, const unsigned char *p, size_t n) {
         sent += (size_t)w;
     }
     return 0;
-}
-
-/* Одна зашифрованная запись: тип, открытый текст. Ключ — постоянный контекст t->wr. */
-static int tls12_seal_rec(struct tls13 *t, unsigned char type, const unsigned char *data,
-                          size_t chunk, unsigned char *out, size_t *out_n) {
-    int gcm = t->wr.aead != TLS13_AEAD_CHACHA;
-    size_t ex = gcm ? 8 : 0;
-    size_t total = ex + chunk + 16;
-    uint64_t seq = t->wr_seq++;
-    out[0] = type; out[1] = 0x03; out[2] = 0x03;
-    put16(out + 3, total);
-    if (gcm) for (int i = 0; i < 8; i++) out[5 + i] = (unsigned char)(seq >> (56 - 8 * i));
-    memcpy(out + 5 + ex, data, chunk);
-    unsigned char aad[13];
-    tls12_aad(aad, seq, type, chunk);
-    if (tls13_aead_seal(&t->wr, seq, aad, 13, out + 5 + ex, chunk, out + 5 + ex + chunk) != 0)
-        return TLS13_ECRYPTO;
-    *out_n = 5 + total;
-    return 0;
-}
-
-static int tls12_write(struct tls13 *t, const unsigned char *data, size_t n) {
-    while (n) {
-        size_t chunk = n > TLS13_MAX_PLAIN ? TLS13_MAX_PLAIN : n;
-        unsigned char out[TLS13_MAX_REC + 5];
-        size_t on = 0;
-        int rc = tls12_seal_rec(t, 0x17, data, chunk, out, &on);
-        if (rc) return rc;
-        rc = write_all_fd(t->fd, out, on);
-        if (rc) return rc;
-        data += chunk;
-        n -= chunk;
-    }
-    return 0;
-}
-
-/* Расшифровать запись на месте. Открытый текст — body/body_n; тип — снаружи записи. */
-static int tls12_open_rec(struct tls13 *t, unsigned char type, unsigned char *rec, size_t n,
-                          unsigned char **pt, size_t *pt_n) {
-    int gcm = t->rd.aead != TLS13_AEAD_CHACHA;
-    size_t ex = gcm ? 8 : 0;
-    if (n < ex + 16) return TLS13_EBADREC;
-    uint64_t nonce_seq = t->rd_seq;
-    if (gcm) {
-        nonce_seq = 0;
-        for (int i = 0; i < 8; i++) nonce_seq = (nonce_seq << 8) | rec[i];
-    }
-    size_t len = n - ex - 16;
-    unsigned char aad[13];
-    tls12_aad(aad, t->rd_seq, type, len);
-    int rc = tls13_aead_open(&t->rd, nonce_seq, aad, 13, rec + ex, n - ex);
-    if (rc) return rc;
-    t->rd_seq++;
-    *pt = rec + ex;
-    *pt_n = len;
-    return 0;
-}
-
-static int tls12_read_rec(struct tls13 *t, unsigned char type, unsigned char *rec, size_t n,
-                          const unsigned char **body, size_t *body_n) {
-    unsigned char *pt;
-    size_t pt_n;
-    if (type != 0x17 && type != 0x15 && type != 0x16) return TLS13_EBADREC;
-    int rc = tls12_open_rec(t, type, rec, n, &pt, &pt_n);
-    if (rc) return rc;
-    if (type == 0x15) return TLS13_ECLOSED;     /* alert — в том числе close_notify */
-    if (type == 0x16) return 0;                 /* HelloRequest и прочее — не просили, молчим */
-    if (!pt_n) return 0;
-    *body = pt;
-    *body_n = pt_n;
-    return 0;
-}
-
-int tls12_handshake(struct tls13 *t, int fd, const char *sni) {
-    memset(t, 0, sizeof(*t));
-    t->fd = fd;
-    t->v12 = 1;
-    struct sc_hash_ctx tr;
-    if (sc_hash_init(&tr, SC_SHA256) != 0) return TLS13_ECRYPTO;
-    int rc = TLS13_ESTATE;
-
-    unsigned char cr[32], sr[32], priv[32], pub[32], sid[32];
-    if (xc_random(cr, 32) || xc_random(sid, 32) || xc_x25519_keypair(priv, pub))
-        { rc = TLS13_ECRYPTO; goto out; }
-
-    /* ---- ClientHello ---- */
-    static __thread unsigned char buf[16384];
-    size_t sl = strlen(sni);
-    if (sl > 200) { rc = TLS13_ETOOBIG; goto out; }
-    unsigned char *h = buf + 5, *p = h + 4;
-    *p++ = 0x03; *p++ = 0x03;
-    memcpy(p, cr, 32); p += 32;
-    *p++ = 32; memcpy(p, sid, 32); p += 32;
-    /* ChaCha первым: на роутере без ускорения AES он заметно быстрее; сервер всё равно
-     * выбирает по своему порядку. */
-    put16(p, 4); p += 2;
-    put16(p, TLS12_CHACHA); p += 2;
-    put16(p, TLS12_GCM); p += 2;
-    *p++ = 1; *p++ = 0;                             /* без сжатия */
-    unsigned char *ext = p; p += 2;
-    /* server_name */
-    put16(p, 0x0000); put16(p + 2, sl + 5); put16(p + 4, sl + 3); p[6] = 0; put16(p + 7, sl);
-    memcpy(p + 9, sni, sl); p += 9 + sl;
-    /* supported_groups: только X25519 */
-    put16(p, 0x000a); put16(p + 2, 4); put16(p + 4, 2); put16(p + 6, 0x001d); p += 8;
-    /* ec_point_formats: uncompressed */
-    put16(p, 0x000b); put16(p + 2, 2); p[4] = 1; p[5] = 0; p += 6;
-    /* signature_algorithms: RSA-PSS и PKCS#1 — подпись мы не проверяем, но без списка
-     * сервер вправе отказать. */
-    static const unsigned char sa[] = { 0x08,0x04, 0x08,0x05, 0x08,0x06, 0x04,0x01, 0x05,0x01, 0x06,0x01 };
-    put16(p, 0x000d); put16(p + 2, sizeof(sa) + 2); put16(p + 4, sizeof(sa));
-    memcpy(p + 6, sa, sizeof(sa)); p += 6 + sizeof(sa);
-    /* ALPN: только http/1.1 — поверх идёт апгрейд веб-сокета по HTTP/1.1 */
-    put16(p, 0x0010); put16(p + 2, 11); put16(p + 4, 9); p[6] = 8; memcpy(p + 7, "http/1.1", 8); p += 15;
-    /* renegotiation_info: пустое, как у всех современных клиентов */
-    put16(p, 0xff01); put16(p + 2, 1); p[4] = 0; p += 5;
-    put16(ext, (size_t)(p - ext - 2));
-    size_t hl = (size_t)(p - h);
-    h[0] = 0x01; put24(h + 1, hl - 4);
-    buf[0] = 0x16; buf[1] = 0x03; buf[2] = 0x01; put16(buf + 3, hl);
-    sc_hash_update(&tr, h, hl);
-    if ((rc = write_all_fd(fd, buf, 5 + hl))) goto out;
-
-    /* ---- ответ сервера: ServerHello … ServerHelloDone ---- */
-    static __thread unsigned char hs[40960];
-    size_t hs_n = 0, off = 0;
-    unsigned suite = 0;
-    unsigned char spub[32];
-    int have_ske = 0, done = 0;
-    for (int guard = 0; guard < 64 && !done; guard++) {
-        unsigned char type;
-        size_t n;
-        rc = read_record_fd(fd, &type, buf, sizeof(buf), &n);
-        if (rc) goto out;
-        if (type == 0x15) { rc = TLS13_ECLOSED; goto out; }
-        if (type != 0x16) { rc = TLS13_EBADREC; goto out; }
-        if (hs_n + n > sizeof(hs)) { rc = TLS13_ETOOBIG; goto out; }
-        memcpy(hs + hs_n, buf, n);
-        hs_n += n;
-        while (off + 4 <= hs_n) {
-            unsigned char mt = hs[off];
-            size_t ml = ((size_t)hs[off + 1] << 16) | ((size_t)hs[off + 2] << 8) | hs[off + 3];
-            if (off + 4 + ml > hs_n) break;
-            const unsigned char *m = hs + off + 4;
-            if (mt == 0x02) {                               /* ServerHello */
-                if (ml < 38 || m[0] != 3 || m[1] != 3) { rc = TLS13_EBADREC; goto out; }
-                memcpy(sr, m + 2, 32);
-                size_t q = 34 + 1 + m[34];
-                if (q + 3 > ml) { rc = TLS13_EBADREC; goto out; }
-                suite = ((unsigned)m[q] << 8) | m[q + 1];
-                if (suite != TLS12_GCM && suite != TLS12_CHACHA) { rc = TLS13_EBADSUITE; goto out; }
-            } else if (mt == 0x0c) {                        /* ServerKeyExchange */
-                if (ml < 4 + 32 || m[0] != 3 || m[1] != 0x00 || m[2] != 0x1d || m[3] != 32)
-                    { rc = TLS13_ENOKEYSHARE; goto out; }
-                memcpy(spub, m + 4, 32);
-                have_ske = 1;
-            } else if (mt == 0x0d) {                        /* CertificateRequest — не наш случай */
-                rc = TLS13_EBADREC; goto out;
-            } else if (mt == 0x0e) {                        /* ServerHelloDone */
-                done = 1;
-            }
-            /* Certificate (0x0b) и прочее — только в транскрипт. */
-            sc_hash_update(&tr, hs + off, 4 + ml);
-            off += 4 + ml;
-            if (done) break;
-        }
-    }
-    if (!done || !suite || !have_ske) { rc = TLS13_EBADREC; goto out; }
-
-    /* ---- ключи ---- */
-    unsigned char pms[32], ms[48], seed[64], kb[88];
-    if (x25519_shared_ext(priv, spub, pms)) { rc = TLS13_ECRYPTO; goto out; }
-    memcpy(seed, cr, 32); memcpy(seed + 32, sr, 32);
-    if ((rc = tls12_prf(pms, 32, "master secret", seed, 64, ms, 48))) goto out;
-    memcpy(seed, sr, 32); memcpy(seed + 32, cr, 32);
-    int chacha = suite == TLS12_CHACHA;
-    size_t kn = chacha ? 32 : 16, ivn = chacha ? 12 : 4;
-    if ((rc = tls12_prf(ms, 48, "key expansion", seed, 64, kb, 2 * kn + 2 * ivn))) goto out;
-    t->wr.aead = t->rd.aead = chacha ? TLS13_AEAD_CHACHA : TLS13_AEAD_AES128;
-    t->wr.key_n = t->rd.key_n = kn;
-    memcpy(t->wr.key, kb, kn);
-    memcpy(t->rd.key, kb + kn, kn);
-    memcpy(t->wr.iv, kb + 2 * kn, ivn);         /* у GCM остальные восемь — нули (см. выше) */
-    memcpy(t->rd.iv, kb + 2 * kn + ivn, ivn);
-    if ((rc = tls13_keys_setup(&t->wr)) || (rc = tls13_keys_setup(&t->rd))) goto out;
-
-    /* ---- ClientKeyExchange, ChangeCipherSpec, Finished ---- */
-    unsigned char cke[4 + 33];
-    cke[0] = 0x10; put24(cke + 1, 33); cke[4] = 32; memcpy(cke + 5, pub, 32);
-    sc_hash_update(&tr, cke, sizeof(cke));
-    buf[0] = 0x16; buf[1] = 0x03; buf[2] = 0x03; put16(buf + 3, sizeof(cke));
-    memcpy(buf + 5, cke, sizeof(cke));
-    size_t bn = 5 + sizeof(cke);
-    static const unsigned char ccs[6] = { 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 };
-    memcpy(buf + bn, ccs, 6); bn += 6;
-
-    unsigned char th[32], fin[16];
-    struct sc_hash_ctx tc;
-    if (sc_hash_clone(&tc, &tr) != 0) { rc = TLS13_ECRYPTO; goto out; }
-    sc_hash_final(&tc, th);
-    sc_hash_free(&tc);
-    fin[0] = 0x14; put24(fin + 1, 12);
-    if ((rc = tls12_prf(ms, 48, "client finished", th, 32, fin + 4, 12))) goto out;
-    sc_hash_update(&tr, fin, 16);
-    size_t fn = 0;
-    if ((rc = tls12_seal_rec(t, 0x16, fin, 16, buf + bn, &fn))) goto out;
-    bn += fn;
-    if ((rc = write_all_fd(fd, buf, bn))) goto out;
-
-    /* ---- ChangeCipherSpec и Finished сервера ---- */
-    unsigned char want[12];
-    if (sc_hash_clone(&tc, &tr) != 0) { rc = TLS13_ECRYPTO; goto out; }
-    sc_hash_final(&tc, th);
-    sc_hash_free(&tc);
-    if ((rc = tls12_prf(ms, 48, "server finished", th, 32, want, 12))) goto out;
-    int got_ccs = 0;
-    for (int guard = 0; guard < 8; guard++) {
-        unsigned char type;
-        size_t n;
-        rc = read_record_fd(fd, &type, buf, sizeof(buf), &n);
-        if (rc) goto out;
-        if (type == 0x15) { rc = TLS13_ECLOSED; goto out; }
-        if (type == 0x14) { got_ccs = 1; continue; }
-        if (type != 0x16 || !got_ccs) { rc = TLS13_EBADREC; goto out; }
-        unsigned char *pt;
-        size_t pn;
-        if ((rc = tls12_open_rec(t, 0x16, buf, n, &pt, &pn))) goto out;
-        if (pn != 16 || pt[0] != 0x14 || memcmp(pt + 4, want, 12)) { rc = TLS13_EFINISHED; goto out; }
-        t->ready = 1;
-        rc = 0;
-        goto out;
-    }
-    rc = TLS13_EBADREC;
-out:
-    sc_hash_free(&tr);
-    if (rc) { tls13_keys_free(&t->wr); tls13_keys_free(&t->rd); t->ready = 0; }
-    return rc;
 }

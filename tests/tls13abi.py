@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="steer-tls-abi-") as td:
             source += 'puts("");\n'
         source += 'puts("");return 0;}\n'
         (td / "probe.c").write_text(source)
-        subprocess.run(["cc", "-std=c11", "-Werror", "-I" + str(root / "src/lib"),"-I" + str(root / "src/proto/tls"), str(td / "probe.c"), "-o", str(td / "probe")], check=True)
+        subprocess.run(["cc", "-std=c11", "-D_GNU_SOURCE", "-Werror", "-I" + str(root / "src/lib"),"-I" + str(root / "src/proto/tls"), str(td / "probe.c"), "-o", str(td / "probe")], check=True)
         results.append(subprocess.check_output([td / "probe"]))
     assert results[0] == results[1], (results[0], results[1])
     print("TLS/H2/link/transport legacy sizeof/align/all offsets PASS:\n"+results[1].decode().strip())

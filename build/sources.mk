@@ -367,14 +367,16 @@ TRANSPORT_ONLY_SRC := src/proto/transport/transport.c src/proto/transport/trdial
                       src/proto/transport/trws.c src/proto/transport/trpath.c src/proto/transport/trvenc.c
 # TLS и всё, на чём он стоит, — ДВАЖДЫ: в ядре (для себя) и в net1 (для протоколов). Исходник один.
 TLS_CORE_SRC := src/proto/tls/chello.c src/proto/tls/tls13.c src/proto/tls/certverify.c \
-                src/proto/tls/reality.c src/proto/tls/h2.c src/proto/tls/ech.c src/proto/tls/roots.c \
+                src/proto/tls/reality.c src/proto/tls/ech.c src/proto/tls/roots.c \
                 src/proto/tls/httpc.c $(CRYPTO_SRC)
+# HTTP/2 — только транспорты протоколов (gRPC, xhttp, xmux): ядру он не нужен, поэтому только в net1.
+NET1_H2_SRC := src/proto/tls/h2.c
 NET1_QUIC_SRC := src/proto/quic/quic.c src/proto/quic/qcssl.c
 # Свой файл net1: версия ABI и отпечаток раскладки (src/net1/s2pnet.h).
 NET1_OWN_SRC := src/net1/s2pnet.c
 # HTTPS и JSON для плагинов (wbhttps.c, wbjson.c): экспорт net1 1.x (s2p_wb_*), ядру не нужны.
 NET1_WB_SRC := src/proto/tls/wbhttps.c src/proto/tls/wbjson.c
-PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_QUIC_SRC) \
+PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_H2_SRC) $(NET1_QUIC_SRC) \
                 $(NET1_BASE_SRC) $(NET1_OWN_SRC) $(NET1_WB_SRC)
 # Ядро 2.1. Множество — прежний LIBSTEER_SRC без стека, транспортов и sublink.c (tests/buildmatch.sh).
 PROFILE_libsteer := $(AWG_WIRE_SRC) src/proto/awg/awgworker.c $(LIBSTEER_BASE_SRC) \
