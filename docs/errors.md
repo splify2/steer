@@ -316,6 +316,8 @@
 | `plugin.compat_unknown_axis_panel` | `axis` | неизвестная ось совместимости {axis} — обновите панель splify2 |
 | `plugin.core_impl_kind` | `id`, `kind` | {id}: вида {kind} ядро не знает — impl: core для него нельзя |
 | `plugin.core_impl_official` | `id` | {id}: impl: core принимается только из официального репозитория |
+| `plugin.core_library` | `id` | {id} входит в пакет steer-core: ставится, обновляется и снимается вместе с ним |
+| `plugin.core_library_version` | `id`, `range`, `have` | нужен {id} {range}, а ядро несёт {id} {have} — обновите steer-core |
 | `plugin.dependency_cycle` | `chain` | цикл зависимостей: {chain} |
 | `plugin.dependency_failed` | `id`, `version`, `why` | {id} {version}: {why} |
 | `plugin.dir_mode` | `path`, `mode` | каталог {path}: режим {mode}, а нужен 0755 |

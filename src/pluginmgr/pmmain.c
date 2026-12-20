@@ -768,6 +768,11 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
     char **errs = NULL;
     size_t nerr = 0;
     struct pm_err first_err = {0};     /* первый отказ целиком — его код и подстановки уходят в ответ */
+    if (id && pm_core_lib_version(id)) {
+        pm_errc(&first_err, "plugin.core_library", PMA("id", id), "%s входит в пакет steer-core: ставится, обновляется и снимается вместе с ним", id);
+        return fail_e(x, &first_err);
+    }
+    if (pm_core_lib_drop(x, &first_err) < 0) return fail_e(x, &first_err);
     if (!auto_ && pm_bad_clear_group(&x->st, id)) {
         if (pm_state_save(&x->st, &first_err) != 0) return fail_e(x, &first_err);
         pm_progress(x, "повторная проверка версий после общего отката по тайм-ауту выхода");
@@ -912,6 +917,7 @@ static int cmd_update(struct pm_ctx *x, const char *id, int auto_, int if_stale)
  * (migration-2.1.md, 3.3). 0 — готов; иначе причина в e. */
 static int ensure_one(struct pm_ctx *x, const char *id, struct pm_result *all, char ***present, size_t *np,
                       struct pm_err *e) {
+    if (pm_core_lib_version(id)) return 0;      /* библиотека ядра (net1): стоит вместе с ним */
     struct pm_inst *p = pm_state_find(&x->st, id);
     if (pm_inst_ready(p)) {
         for (size_t k = 0; k < *np; k++)
@@ -972,6 +978,8 @@ static int cmd_ensure(struct pm_ctx *x, char **ids, size_t n) {
     struct pm_result all = {0};
     char **present = NULL;
     size_t np = 0;
+    struct pm_err de = {0};
+    if (pm_core_lib_drop(x, &de) < 0) return fail_e(x, &de);
     for (size_t i = 0; i < n; i++) {
         struct pm_err e = {0};
         if (ensure_one(x, ids[i], &all, &present, &np, &e) != 0) {
@@ -1200,6 +1208,8 @@ static int cmd_migrate(struct pm_ctx *x) {
     struct pm_err e = {0};
     /* Новое ядро — новая проверка: пометки «ядро не перечитало плагины» прежних версий снимаются. */
     if (pm_bad_clear_reload(&x->st)) pm_state_save(&x->st, &e);
+    /* net1 прежних версий стоял отдельным плагином из семени; с 2.8 он — часть пакета steer-core. */
+    if (pm_core_lib_drop(x, &e) < 0) return fail_e(x, &e);
     struct idset want = {0};
     int have_spec = 0;
     char *ip = pm_path(pm_seed(), "index.json");

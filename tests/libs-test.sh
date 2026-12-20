@@ -82,10 +82,11 @@ if command -v nm >/dev/null 2>&1; then
     # Раскладка 2.1: стек протоколов ушёл из ядра в net1 (build/sources.mk, «РАСКЛАДКА 2.1»).
     check "в libsteer нет стека TUN, транспортов и разбора ссылок узлов" "0" \
         "$(printf '%s\n' "$have" | grep -c '^pool_run$\|^stack_run$\|^transport_open$\|^tun_open$\|^sl_link_parse$')"
-    # h2_read снаружи libsteer больше не зовут (коннектор — статическая программа плагина, de3593c): в карте его нет,
-    # HTTP/2 ядро держит внутри для DoH2 — снаружи от него виден клиент HTTP (http_get).
-    check "  а TLS, QUIC и HTTP для себя ядро держит" "4" \
+    # С 2.8 TLS, QUIC и клиент HTTP у ядра — из net1 (одна копия на ядро и плагины, build/sources.mk).
+    check "  TLS, QUIC и HTTP в libsteer не собраны" "0" \
         "$(printf '%s\n' "$have" | grep -c '^tls13_read$\|^qc_open$\|^http_get$\|^tls_cert_roots$')"
+    check "  их ядро берёт у net1" "4" \
+        "$(nm -D --defined-only "$N1SO" | grep -c ' s2p_tls13_read@\| s2p_qc_open@\| s2p_http_get@\| s2p_tls_cert_roots@')"
     n1want="$(sed -n 's/^ *\([A-Za-z_0-9]*\);$/\1/p' build/net1/libs2p-net.map | sort)"
     n1have="$(nm -D --defined-only "$N1SO" | awk '$2 ~ /^[TDBRVW]$/ {sub(/@.*/, "", $3); print $3}' | sort)"
     check "в .dynsym net1 — ровно карта build/net1/libs2p-net.map" "$n1want" "$n1have"
@@ -103,20 +104,20 @@ if command -v readelf >/dev/null 2>&1; then
         "$(readelf -d "$SO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p')"
     check "SONAME libsteer-wolfssl — по версии wolfSSL" "libsteer-wolfssl.so.$WVER" \
         "$(readelf -d "$WSO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p')"
-    check "libsteer зависит от libsteer-ngtcp2 и libsteer-wolfssl" "$(basename "$NGSO") libsteer-wolfssl.so.$WVER" \
-        "$(readelf -d "$SO" | sed -n 's/.*Shared library: \[\(libsteer[^]]*\)\]/\1/p' | tr '\n' ' ' | sed 's/ $//')"
+    check "libsteer зависит только от net1 (криптография ядра — через неё)" "libs2p-net.so.1" \
+        "$(readelf -d "$SO" | sed -n 's/.*Shared library: \[\(lib\(steer\|s2p\)[^]]*\)\]/\1/p' | tr '\n' ' ' | sed 's/ $//')"
     check "SONAME libsteer-ngtcp2 — по версии ngtcp2 и серии патчей; она — от libsteer-wolfssl" \
         "$(basename "$NGSO") libsteer-wolfssl.so.$WVER" \
         "$(readelf -d "$NGSO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p') $(readelf -d "$NGSO" | sed -n 's/.*Shared library: \[\(libsteer[^]]*\)\]/\1/p')"
     ours() { readelf -d "$1" | sed -n 's/.*Shared library: \[\(lib\(steer\|s2p\)[^]]*\)\]/\1/p' | tr '\n' ' ' | sed 's/ $//'; }
-    check "steerd: из нашего только libsteer.so.$VER" "libsteer.so.$VER" "$(ours "$L/steerd")"
+    check "steerd: из нашего только libsteer.so.$VER и net1" "libsteer.so.$VER libs2p-net.so.1" "$(ours "$L/steerd")"
     check "SONAME net1 — по major ABI" "libs2p-net.so.1" \
         "$(readelf -d "$N1SO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p')"
     check "  net1 из нашего связана только с библиотеками криптографии ядра (ось steer-crypto)" \
         "$(basename "$NGSO") libsteer-wolfssl.so.$WVER" "$(ours "$N1SO")"
     for m in vless hysteria2 proxy xsteer; do
-        check "плагин $m: из нашего только libs2p-net.so.1, RUNPATH \$ORIGIN/../../net1/lib" \
-            'libs2p-net.so.1|$ORIGIN/../../net1/lib' \
+        check "плагин $m: из нашего только libs2p-net.so.1, без RUNPATH (net1 — в /usr/lib ядра)" \
+            'libs2p-net.so.1|' \
             "$(ours "$L/plugins/$m/bin/$m")|$(readelf -d "$L/plugins/$m/bin/$m" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p')"
     done
 fi
@@ -397,7 +398,7 @@ check "программа плагина чужой команды не берё
 # библиотека иной сборки (иные опции — иные размеры структур). Собирается из того же архива wolfSSL.
 bad="$L/badabi"
 mkdir -p "$bad"
-cp "$L"/libsteer.so.* "$NGSO" "$bad/"
+cp "$L"/libsteer.so.* "$NGSO" "$N1SO" "$bad/"
 cat > "$bad/abi.c" <<'EOF'
 __attribute__((visibility("default")))
 const unsigned long steer_wolfssl_abi[13] = { 0x05009004, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
@@ -415,9 +416,9 @@ check "  и строка называет причину и лечение" "1" 
 # net1 связана с той же библиотекой ядра (2.1.4) и сверяют её сами: программа плагина на net1 с
 # библиотекой другой сборки не стартует, а строка начинается с «steer: библиотека» — её узнаёт проба менеджера
 # плагинов (src/pluginmgr/pminst.c, ABI_MARK).
-o="$(STEER_LIB_PROBE=1 LD_LIBRARY_PATH="$bad:$L/plugins/net1/lib" "$L/plugins/vless/bin/vless" 2>&1)"; r=$?
+o="$(STEER_LIB_PROBE=1 LD_LIBRARY_PATH="$bad" "$L/plugins/vless/bin/vless" 2>&1)"; r=$?
 check "libsteer-wolfssl другой сборки под net1: код 3 и строка для пробы менеджера" "3 1" \
-    "$r $(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so ядра другой сборки, чем net1.*steer plugin migrate')"
+    "$r $(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer.*переустановите пакет steer-core')"
 # Настоящая библиотека — проходит.
 o="$("$L/steerd" version 2>&1)"
 check "настоящая libsteer-wolfssl: сверка молчит" "0" "$(printf '%s' "$o" | grep -c 'другой сборки')"
@@ -509,8 +510,10 @@ fi
 # ext-test (собран на статической wolfSSL стенда, с сервером TLS): две разные сборки wolfSSL по
 # разные стороны провода — как в жизни.
 if [ -x "$BUILD/qcserver" ]; then
-    $CC -O2 -w -Isrc/proto/quic -Itests -o "$L/qcbench" tests/qcbench.c "$SO" -Wl,-rpath,"$L" -lpthread
-    check "стенд-потребитель QUIC слинковался с libsteer.so" "0" "$?"
+    # С 2.8 QUIC — в net1 (имена s2p_*): потребитель — с тем же заголовком переименования, что у ядра.
+    $CC -O2 -w -include "$L/obj/s2p-names.h" -Isrc/proto/quic -Itests -o "$L/qcbench" tests/qcbench.c "$N1SO" \
+        -Wl,-rpath,"$L" -Wl,-rpath,"$(dirname "$N1SO")" -lpthread
+    check "стенд-потребитель QUIC слинковался с net1" "0" "$?"
     for mode in "cubic" "brutal 6250000"; do
         "$BUILD/qcserver" --port 0 --idle 15 > "$L/qcsrv.out" 2>/dev/null &
         spid=$!
@@ -518,7 +521,7 @@ if [ -x "$BUILD/qcserver" ]; then
         while ! grep -q '^listening' "$L/qcsrv.out" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
         port="$(sed -n 's/^listening //p' "$L/qcsrv.out")"
         o="$("$L/qcbench" 127.0.0.1 "${port:-1}" 1 $mode 2>&1)"
-        check "QUIC через libsteer.so и libsteer-wolfssl.so ($mode): рукопожатие и передача, сервер ответил" "1" \
+        check "QUIC через net1 и libsteer-wolfssl.so ($mode): рукопожатие и передача, сервер ответил" "1" \
             "$(printf '%s' "$o" | grep -c 'replied=1')"
         kill "$spid" 2>/dev/null
         wait "$spid" 2>/dev/null
@@ -535,7 +538,7 @@ fi
 if [ -x "$BUILD/steer" ] && [ -x "$BUILD/steer-android" ]; then
     core="$L/core"
     mkdir -p "$core"
-    cp "$L/steerd" "$L"/libsteer.so.* "$L"/libsteer-wolfssl.so.* "$L"/libsteer-ngtcp2.so.* "$core/"
+    cp "$L/steerd" "$L"/libsteer.so.* "$L"/libsteer-wolfssl.so.* "$L"/libsteer-ngtcp2.so.* "$N1SO" "$core/"
     cp "$BUILD/steer" "$core/steer"
     # env -u: STEER_WOLFSSL (путь к исходникам библиотеки) — тоже STEER_*, и снимок записал бы его.
     o="$(env -u STEER_WOLFSSL -u STEER_NGTCP2 LD_LIBRARY_PATH="$core" STEER="$core/steer" sh tests/snapshot.sh 2>&1 | tail -1)"

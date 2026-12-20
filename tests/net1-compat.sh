@@ -10,10 +10,10 @@ old_path="$OLD/plugins/net1/lib:$OLD"
 new_path="$NEW/plugins/net1/lib:$NEW"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
-version="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)"
+version="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pver.h)"
 abi="$(awk -v v="$version" '$1 == v {print $2}' build/net1/abi.lst)"
 fp="$(awk -v v="$version" '$1 == v {print $3}' build/net1/abi.lst)"
-old_version="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' "$SRC/src/net1/s2pnet.h")"
+old_version="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' "$SRC/src/net1/s2pver.h" 2>/dev/null || sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' "$SRC/src/net1/s2pnet.h")"
 old_abi="$(awk -v v="$old_version" '$1 == v {print $2}' build/net1/abi.lst)"
 # Старый помощник узнаёт новую библиотеку по отпечатку ещё до входа в main.
 reject_new() {

@@ -1134,5 +1134,40 @@ else
     echo "pluginmgrmatch: блок с демоном ПРОПУЩЕН — нужен root и unshare (сеть демона и reload)"
 fi
 
+# 2.8: net1 — библиотека пакета steer-core (/usr/lib/libs2p-net.so.1). Менеджер её не ставит и не снимает,
+# зависимость requires.plugins.net1 удовлетворяет версия ядра, отдельную установку прежних версий снимает.
+P install net1 --json >/dev/null 2>&1
+mkdir -p "$T/sys28/usr/lib" && : > "$T/sys28/usr/lib/libs2p-net.so.1"
+export STEER_PLUGIN_SYSROOT="$T/sys28"
+check "net1 в ядре: прежняя установка на месте до перехода" "yes" "$([ -f root/net1/plugin.json ] && echo yes)"
+o="$(P install net1 --json 2>/dev/null)"; rc=$?
+check "net1 в ядре: install отказывает" "1 plugin.core_library" "$rc $(printf '%s\n' "$o" | jq_ 'd.get("code","")')"
+o="$(P install --file repo/net1/1.2.0/net1-1.2.0-all.s2p --json 2>/dev/null)"; rc=$?
+check "net1 в ядре: install --file отказывает" "1 plugin.core_library" "$rc $(printf '%s\n' "$o" | jq_ 'd.get("code","")')"
+o="$(P update net1 --json 2>/dev/null)"; rc=$?
+check "net1 в ядре: update net1 отказывает" "1 plugin.core_library" "$rc $(printf '%s\n' "$o" | jq_ 'd.get("code","")')"
+o="$(P remove net1 --json 2>/dev/null)"; rc=$?
+check "net1 в ядре: remove отказывает" "1 plugin.core_library" "$rc $(printf '%s\n' "$o" | jq_ 'd.get("code","")')"
+o="$(P ensure foo --json 2>err.txt)"; rc=$?
+check "net1 в ядре: ensure снимает отдельную net1, foo на месте" "0 no no yes" \
+    "$rc $([ -d root/net1 ] && echo yes || echo no) $(jq_ '"yes" if "net1" in d["plugins"] else "no"' < etc/state.json) $([ -f root/foo/plugin.json ] && echo yes)"
+has "  и говорит почему" "входит в пакет steer-core" "$(cat err.txt)"
+o="$(P update foo --json 2>err.txt)"; rc=$?
+check "net1 в ядре: update foo (requires net1 ^1.2) без плагина net1" "0" "$rc"
+check "  net1 не вернулась" "no" "$([ -d root/net1 ] && echo yes || echo no)"
+# Семя 2.8 (build/pack-s2p.sh): архива net1 в нём нет, meta его по-прежнему называет. migrate ставит foo,
+# которому нужен net1 ^1.2, — зависимость удовлетворяет ядро.
+mkdir -p s28-in
+cp repo/foo/1.3.0/foo-1.3.0-all.s2p s28-in/
+"$S2P" index s28-in -o seed28 --repo splify2 --name splify2 --pub proto.pub --key idx.sec \
+    --mirror https://127.0.0.1:1/ --meta meta.json >/dev/null 2>idx28.err
+check "семя 2.8 без net1: s2p index собирает" "0 no" "$? $(jq_ '"yes" if "net1" in d["plugins"] else "no"' < seed28/index.json)"
+P remove foo --force --json >/dev/null 2>&1
+printf 'version: 2\noutputs:\n  f: { kind: "tunnel:foo" }\n' > spec28.yaml
+o="$(STEER_PLUGIN_SEED="$T/seed28" STEER_SPEC="$T/spec28.yaml" P migrate --json 2>err.txt)"; rc=$?
+check "семя 2.8 без net1: migrate ставит foo" "0 yes no" \
+    "$rc $([ -f root/foo/plugin.json ] && echo yes) $([ -d root/net1 ] && echo yes || echo no)"
+unset STEER_PLUGIN_SYSROOT
+
 printf '\npluginmgrmatch: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

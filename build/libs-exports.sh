@@ -61,6 +61,7 @@ for f in $(profile_var PROFILE_libsteer); do
 done
 comp "$W/lib" $LIB_SRC
 for f in $QUIC_ALL; do
+    case " $(profile_var PROFILE_libsteer) " in *" $f "*) ;; *) continue ;; esac
     # shellcheck disable=SC2086
     $CC $F $NGCFLAGS -c "$f" -o "$W/lib/$(echo "$f" | tr / _).o"
 done
@@ -85,19 +86,6 @@ nm -g --defined-only "$W"/lib/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/defs"
 nm -u "$W"/app/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/undef"
 comm -12 "$W/defs" "$W/undef" > "$W/need"
 # Все, что определено в libsteer, а снаружи не зовётся, остаётся скрытым.
-# wolfSSL, нужная libsteer: слой примитивов, обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
-# архива берутся все члены, а не достижимые: сборщик выбросит лишнее, а список экспорта от этого
-# зависеть не должен (nm на образе сборщика нет — список считается здесь, один на все архитектуры).
-# Слой примитивов на 32-битном MIPS идёт своей веткой ChaCha20-Poly1305 (SC_CP_OWN в scrypto.c) и зовёт
-# другие функции wolfSSL (wc_Chacha_SetIV, wc_Chacha_Process), чем на остальных целях
-# (wc_ChaCha20Poly1305_*_ex): символы «не зависят от архитектуры» только если взять оба набора.
-# shellcheck disable=SC2086
-$CC $F -DSTEER_CP_OWN -c $CRYPTO -o "$W/scrypto-own.o"
-{
-    nm -u "$W/lib/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/lib/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
-    nm -u "$W/libngtcp2.a"
-} | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
-
 # ---- net1: libs2p-net.so.1 -------------------------------------------------------------------
 # Экспорт net1 — то, что плагины протоколов на ней (PLUGINS_NET1) берут из её исходников; имена — с
 # приставкой s2p_ (build/build-libs.sh переименовывает их заголовком из этой же карты). Плюс родная
@@ -114,8 +102,24 @@ for f in $(profile_var NET1_QUIC_SRC); do
 done
 for _pl in $(profile_var PLUGINS_NET1); do profile_var "PROFILE_plug_$_pl"; done | tr ' ' '\n' | sort -u | grep -v '^$' > "$W/plug.lst"
 comp "$W/plug" $(cat "$W/plug.lst")
+# wolfSSL, нужная net1 (с 2.8 слой примитивов и обёртка QUIC ядра — тоже в ней): слой примитивов, обёртка QUIC (qcssl.c) и криптобэкенд ngtcp2. Из
+# архива берутся все члены, а не достижимые: сборщик выбросит лишнее, а список экспорта от этого
+# зависеть не должен (nm на образе сборщика нет — список считается здесь, один на все архитектуры).
+# Слой примитивов на 32-битном MIPS идёт своей веткой ChaCha20-Poly1305 (SC_CP_OWN в scrypto.c) и зовёт
+# другие функции wolfSSL (wc_Chacha_SetIV, wc_Chacha_Process), чем на остальных целях
+# (wc_ChaCha20Poly1305_*_ex): символы «не зависят от архитектуры» только если взять оба набора.
+# shellcheck disable=SC2086
+$CC $F -DSTEER_CP_OWN -c $CRYPTO -o "$W/scrypto-own.o"
+{
+    nm -u "$W/net1/$(echo "$CRYPTO" | tr / _).o" "$W/scrypto-own.o" "$W/net1/$(echo "$(profile_var QUIC_SSL_SRC)" | tr / _).o"
+    nm -u "$W/libngtcp2.a"
+} | awk '$1=="U" && ($2 ~ /^(wc_|wolf)/) {print $2}' | sort -u > "$W/wneed"
+
 nm -g --defined-only "$W"/net1/*.o | awk 'NF==3 {print $3}' | sort -u > "$W/n1defs"
 nm -u "$W"/plug/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1undef"
+# С 2.8 net1 берёт и само ядро — libsteer и steerd (общий код у ядра только в net1). Их нужды, которых нет у
+# плагинов, — отдельный узел LIBS2P_NET_CORE: это не договор с плагинами, ядро и net1 ставятся одним пакетом.
+nm -u "$W"/lib/*.o "$W"/app/*.o | awk '$1=="U" || $1=="w" {print $2}' | sort -u > "$W/n1coreundef"
 # Сохраняем ранее опубликованные имена даже после миграции текущих потребителей.
 sed '/^s2p_net_abi$/d; s/^s2p_//' build/net1/exports.lst > "$W/n1published"
 comm -23 "$W/n1published" "$W/n1defs" > "$W/n1missing"
@@ -126,6 +130,7 @@ if [ -s "$W/n1missing" ]; then
 fi
 { comm -12 "$W/n1defs" "$W/n1undef"; cat "$W/n1published"; } |
     grep -v '^s2p_' | sort -u > "$W/n1need"
+comm -12 "$W/n1defs" "$W/n1coreundef" | grep -v '^s2p_' | comm -23 - "$W/n1need" > "$W/n1core"
 
 # ---- libsteer-ngtcp2.so -----------------------------------------------------------------------
 # Что берут из ngtcp2 обёртки QUIC libsteer и net1 (исходник один, но net1 собирает свой набор NET1_QUIC_SRC).
@@ -149,6 +154,11 @@ emit_net1() {
     echo "  local:"
     echo "    *;"
     echo "};"
+    echo "/* Только для ядра (libsteer, steerd): не договор с плагинами, меняется вместе с ядром. */"
+    echo "LIBS2P_NET_CORE {"
+    echo "  global:"
+    sed 's/^/    s2p_/; s/$/;/' "$W/n1core"
+    echo "} LIBS2P_NET_1;"
 }
 
 emit_libsteer() {
@@ -192,7 +202,7 @@ emit_libsteer > "$W/libsteer.map"
 emit_ngtcp2 > "$W/libsteer-ngtcp2.map"
 emit_wolfssl > "$W/libsteer-wolfssl.map"
 emit_net1 > "$W/libs2p-net.map"
-sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
+sed -n '/^LIBS2P_NET_1 {/,/^};/s/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$W/libs2p-net.map" | sort -u > "$W/exports.lst"
 
 case "$MODE" in
 gen)
@@ -202,7 +212,7 @@ gen)
     mkdir -p build/net1
     cp "$W/libs2p-net.map" build/net1/libs2p-net.map
     cp "$W/exports.lst" build/net1/exports.lst
-    echo "libs-exports: libsteer.map — $(wc -l < "$W/need") символов, libsteer-wolfssl.map — $(wc -l < "$W/wneed"), libsteer-ngtcp2.map — $(wc -l < "$W/ngneed"), libs2p-net.map — $(($(wc -l < "$W/n1need") + 1))"
+    echo "libs-exports: libsteer.map — $(wc -l < "$W/need") символов, libsteer-wolfssl.map — $(wc -l < "$W/wneed"), libsteer-ngtcp2.map — $(wc -l < "$W/ngneed"), libs2p-net.map — $(($(wc -l < "$W/n1need") + 1)) и ядру $(wc -l < "$W/n1core")"
     ;;
 check)
     bad=0

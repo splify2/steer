@@ -1,13 +1,15 @@
 #!/bin/sh
 # Архивы .s2p плагинов протоколов и net1 под ОДНУ архитектуру и семя steer-core из них (раскладка 2.1,
-# build/sources.mk; plugin-sdk/docs/s2p.md, migration-2.1.md, раздел 5).
+# build/sources.mk; plugin-sdk/docs/s2p.md, migration-2.1.md, раздел 5). С 2.8 net1 — библиотека пакета
+# steer-core (/usr/lib/libs2p-net.so.1): в семя её архив не идёт, а собирается для репозитория — им
+# обновляют плагины ядра 2.1–2.7, у которых своей net1 нет.
 #
 #     sh build/pack-s2p.sh КАТАЛОГ_LIBS АРХ ВЕРСИЯ ВЫХОД_S2P [КАТАЛОГ_СЕМЕНИ]
 #
 # КАТАЛОГ_LIBS — выход build/build-libs.sh (plugins/<id>/bin/<id>, plugins/net1/lib/libs2p-net.so.1).
 # Манифесты и схемы ключей — plugins/<id>/ дерева; `@VERSION@` в plugin.json протоколов становится
 # ВЕРСИЕЙ сборки (hello помощника сверяется с ядром: supd.c, пока реестр плагинов не снял сверку), у
-# net1 версия своя (src/net1/s2pnet.h, S2P_NET_VERSION; сверяет tests/buildmatch.sh).
+# net1 версия своя (src/net1/s2pver.h, S2P_NET_VERSION; сверяет tests/buildmatch.sh).
 #
 # Инструмент — s2p из plugin-sdk: $S2P, `s2p` в PATH или ../plugin-sdk/bin/s2p (раскладка хаба). Ключ
 # подписи — $S2P_KEY (ключ роли protocols, секрет CI); без него — ТЕСТОВЫЙ ключ build/s2p-testkey/test.sec
@@ -42,7 +44,6 @@ if [ -z "$KEY" ]; then
     TESTKEY=1
 fi
 IKEY="${S2P_KEY_INDEX:-$KEY}"
-N1VER="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)"
 
 ST="build/s2p-stage/$ARCH"
 rm -rf "$ST"
@@ -57,7 +58,7 @@ stage() {  # ID ФАЙЛ-В-LIBS ПУТЬ-В-АРХИВЕ
     chmod 0755 "$_d/$3"
     "$S2P_BIN" build "$_d" --arch "$ARCH" --key "$KEY" -o "$DIST" >/dev/null
 }
-stage net1 plugins/net1/lib/libs2p-net.so.1 lib/libs2p-net.so.1
+stage net1 libs2p-net.so.1 lib/libs2p-net.so.1
 for _p in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC); do
     stage "$_p" "plugins/$_p/bin/$_p" "bin/$_p"
 done
@@ -73,7 +74,8 @@ sed -i "s/\"@VERSION@\"/\"$VERSION\"/" "$_d/plugin.json"
 # Семя: индекс тех же архивов (migration-2.1.md, раздел 5). Срок индекса семени — десять лет
 # (S2P_SEED_EXPIRES): семя читают без сети спустя месяцы после выпуска, обычные 30 дней сделали бы его
 # негодным раньше, чем им воспользуются. default — протоколы (их ставит migrate при
-# первой установке), net1 тянется по requires.plugins.
+# первой установке); requires.plugins.net1 ядро 2.8 удовлетворяет само (src/pluginmgr/pminst.c,
+# pm_core_lib_version).
 # Поля индекса вне манифестов — и для семени, и для индекса репозитория splify2/plugins (release.yml берёт
 # $DIST/s2p-meta.json: у всех архитектур он одинаковый).
 _meta="$DIST/s2p-meta.json"
@@ -94,7 +96,7 @@ if [ -n "$SEED" ]; then
     mkdir -p "$SEED"
     _in="$ST/seed-in"
     mkdir -p "$_in"
-    cp "$DIST/net1-$N1VER-$ARCH.s2p" "$DIST/awg-$VERSION-all.s2p" "$_in/"
+    cp "$DIST/awg-$VERSION-all.s2p" "$_in/"
     for _p in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC); do cp "$DIST/$_p-$VERSION-$ARCH.s2p" "$_in/"; done
     "$S2P_BIN" index "$_in" -o "$SEED" --repo splify2 --name splify2 --meta "$_meta" \
         --pub "${KEY%.sec}.pub" --key "$IKEY" --mirror https://splify2.github.io/plugins/ --expires "${S2P_SEED_EXPIRES:-3650d}" >/dev/null

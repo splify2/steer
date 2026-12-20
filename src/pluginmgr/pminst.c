@@ -32,6 +32,7 @@
 #include <linux/rtnetlink.h>
 
 #include "pm.h"
+#include "../net1/s2pver.h"
 #include "pmkind.h"
 #include "httpc.h"
 #include "untar.h"
@@ -512,6 +513,16 @@ static int pkg_add(const char *name, char **why, struct pm_err *e) {
 
 /* Одной записи в реестре недостаточно: файлы могли снять вручную,
  * а pending ещё ждёт завершения установки. */
+/* net1 — часть ядра там, где ядро её несёт: пакет steer-core 2.8 кладёт libs2p-net.so.1 в /usr/lib (корень
+ * системы — STEER_PLUGIN_SYSROOT, как у остальных системных путей). Нет файла — прежний плагин-библиотека. */
+const char *pm_core_lib_version(const char *id) {
+    if (!id || strcmp(id, "net1")) return NULL;
+    char *p = pm_fmt("%s/usr/lib/libs2p-net.so.1", pm_sysroot());
+    int here = access(p, F_OK) == 0;
+    free(p);
+    return here ? S2P_NET_VERSION : NULL;
+}
+
 int pm_inst_ready(const struct pm_inst *p) {
     if (!p || !p->version || (p->state && (!strcmp(p->state, "failed") || !strcmp(p->state, "pending"))))
         return 0;
@@ -615,6 +626,15 @@ static int resolve(struct pm_ctx *x, struct plan *p, const char *id, const char 
         pm_errc(e, "plugin.dependency_cycle", PMA("chain", chain), "цикл зависимостей: %s", chain);
         free(chain);
         return -1;
+    }
+    const char *core = pm_core_lib_version(id);
+    if (core) {
+        if (is_root)
+            return pm_errc(e, "plugin.core_library", PMA("id", id), "%s входит в пакет steer-core: ставится, обновляется и снимается вместе с ним", id);
+        if (range && pm_range_match(range, core) <= 0)
+            return pm_errc(e, "plugin.core_library_version", PMA("id", id, "range", range, "have", core),
+                           "нужен %s %s, а ядро несёт %s %s — обновите steer-core", id, range, id, core);
+        return 0;
     }
     struct item *have = plan_find(p, id);
     if (have) {
@@ -2170,6 +2190,10 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         pm_errc(e, "plugin.bad_id_version", NULL, "недопустимые id или version в архиве");
         goto out_stage;
     }
+    if (pm_core_lib_version(mid)) {
+        pm_errc(e, "plugin.core_library", PMA("id", mid), "%s входит в пакет steer-core: ставится, обновляется и снимается вместе с ним", mid);
+        goto out_stage;
+    }
     if (!s->c) {
         /* Файл: заголовок MANIFEST и id из plugin.json должны совпасть (проверка в unpack шла с пустым id). */
         char *real = pm_fmt("%s/.stage/%s-%s", pm_root(), mid, mver);
@@ -2219,6 +2243,15 @@ static int install_one(struct pm_ctx *x, const struct src *s, const char *want_i
         for (size_t i = 0; i < ynode_len(deps); i++) {
             const char *did = ynode_key_at(deps, i)->str;
             const struct ynode *dr = ynode_val_at(deps, i);
+            const char *core = pm_core_lib_version(did);
+            if (core) {
+                if (yn_is_str(dr) && pm_range_match(dr->str, core) <= 0) {
+                    pm_errc(e, "plugin.core_library_version", PMA("id", did, "range", dr->str, "have", core),
+                            "нужен %s %s, а ядро несёт %s %s — обновите steer-core", did, dr->str, did, core);
+                    goto out_stage;
+                }
+                continue;
+            }
             struct pm_inst *d = pm_state_find(&x->st, did);
             if (!pm_inst_ready(d) || (yn_is_str(dr) && pm_range_match(dr->str, d->version) <= 0)) {
                 pm_errc(e, "plugin.needs_plugin", PMA("id", id, "dep", did, "range", yn_is_str(dr) ? dr->str : ""), "%s требует плагин %s %s — поставьте его", id, did, yn_is_str(dr) ? dr->str : "");
@@ -2743,8 +2776,23 @@ static char *spec_needs(const struct ynode *kinds) {
     return r;
 }
 
+int pm_core_lib_drop(struct pm_ctx *x, struct pm_err *e) {
+    const char *id = "net1";
+    if (!pm_core_lib_version(id)) return 0;     /* ядро без своей net1: прежняя установка нужна */
+    char *dir = pm_path(pm_root(), id);
+    int here = pm_state_find(&x->st, id) || pm_is_dir(dir);
+    free(dir);
+    if (!here) return 0;
+    if (pm_remove(x, id, 1, 0, e) != 0) return -1;
+    pm_progress(x, "%s: отдельная установка снята — с 2.8 библиотека входит в пакет steer-core", id);
+    return 1;
+}
+
 int pm_remove(struct pm_ctx *x, const char *id, int force, int purge, struct pm_err *e) {
     struct pm_inst *inst = pm_state_find(&x->st, id);
+    /* Отдельный net1 прежних версий снимает migrate (pm_core_lib_drop); человеку снимать библиотеку ядра нечего. */
+    if (pm_core_lib_version(id) && !force)
+        return pm_errc(e, "plugin.core_library", PMA("id", id), "%s входит в пакет steer-core: ставится, обновляется и снимается вместе с ним", id);
     char *dir = pm_path(pm_root(), id);
     if (!inst && !pm_is_dir(dir)) { free(dir); return pm_errc(e, "plugin.not_installed", PMA("id", id), "плагин %s не установлен", id); }
     struct ydoc *man = pm_manifest(id);

@@ -369,11 +369,11 @@ for spec in $ISAS; do
             'sh /src/build/build-libs.sh "$1" "$2" "$3"; rc=$?; rm -rf "$1/obj"; chown -R "$4" "$1"; exit $rc' _ \
             "/src/$libs" "$VERSION" "$REV" "$(id -u):$(id -g)" \
             >"build/$arch-libs.log" 2>"build/$arch-libs.err"; then
-        echo "libsteer $(stat -c %s "$libs"/libsteer.so.*) + wolfssl $(stat -c %s "$libs"/libsteer-wolfssl.so.*)" \
+        echo "libsteer $(stat -c %s "$libs"/libsteer.so.*) + net1 $(stat -c %s "$libs/libs2p-net.so.1") + wolfssl $(stat -c %s "$libs"/libsteer-wolfssl.so.*)" \
              "+ ngtcp2 $(stat -c %s "$libs"/libsteer-ngtcp2.so.*)" \
              "+ steerd $(stat -c %s "$libs/steerd") bytes"
-        printf '  %-26s net1 %s' "" "$(stat -c %s "$libs/plugins/net1/lib/libs2p-net.so.1")"
-        for _p in $PLUGS; do printf ' + %s %s' "$_p" "$(stat -L -c %s "$libs/plugins/$_p/bin/$_p")"; done
+        printf '  %-26s плагины' ""
+        for _p in $PLUGS; do printf ' %s %s' "$_p" "$(stat -L -c %s "$libs/plugins/$_p/bin/$_p")"; done
         echo " bytes"
         warn_report "build/$arch-libs.err"
     else
@@ -392,7 +392,8 @@ for spec in $ISAS; do
     # Один пакет на архитектуру (docs/architecture.md, «Сборки»):
     #
     #   steer-core         ядро и общая крипта: steerd на общих библиотеках, клиент steer,
-    #                      libsteer.so.<версия> (модель, виды, TLS, слой криптографии),
+    #                      libsteer.so.<версия> (модель, виды), libs2p-net.so.1 (net1: платформа, TLS,
+    #                      QUIC, слой криптографии — общий у ядра и плагинов протоколов, с 2.8 в ядре),
     #                      libsteer-wolfssl.so.<версия wolfSSL> (наша wolfSSL, QUIC включён заранее,
     #                      см. build/wolfssl), init-скрипт, обработчик обхода, hotplug, keep.d, семя
     #                      плагинов протоколов. dnsd — подкоманда steerd, своего файла у него нет.
@@ -420,7 +421,8 @@ for spec in $ISAS; do
              "$root/lib/upgrade/keep.d" "$root/etc/hotplug.d/iface"
     # Обе библиотеки — часть ядра (см. комментарий к раскладке выше): steerd и каждый модуль
     # находят их по SONAME в /usr/lib.
-    cp "$libs"/libsteer.so.* "$libs"/libsteer-wolfssl.so.* "$libs"/libsteer-ngtcp2.so.* "$root/usr/lib/"
+    cp "$libs"/libsteer.so.* "$libs"/libsteer-wolfssl.so.* "$libs"/libsteer-ngtcp2.so.* \
+       "$libs/libs2p-net.so.1" "$root/usr/lib/"
     # Три имени (docs/architecture.md, раздел 4а): steerd — движок целиком, steer — клиент сокета,
     # steer-tools — ссылка на steerd, под этим именем движок отвечает только на инструменты.
     cp "$libs/steerd" "$root/usr/sbin/steerd"

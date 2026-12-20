@@ -27,17 +27,18 @@
 # где musl ищет по умолчанию.
 #
 # РАСКЛАДКА 2.1 (единственная; build/sources.mk, «РАСКЛАДКА 2.1»): libsteer без стека протоколов,
-# steerd, плагин-библиотека net1 и программы плагинов (модулей ядра больше нет):
+# steerd, net1 (с 2.8 — библиотека ядра) и программы плагинов (модулей ядра больше нет):
 #
 #     ВЫХОД/libsteer.so.<версия> libsteer-wolfssl.so.<версия> steerd
-#     ВЫХОД/plugins/net1/lib/libs2p-net.so.1
+#     ВЫХОД/libs2p-net.so.1                (и ссылка ВЫХОД/plugins/net1/lib/libs2p-net.so.1)
 #     ВЫХОД/plugins/<id>/bin/<id>          vless hysteria2 proxy xsteer warpbox obfs tgws
 #
 # tgws — плагин репозитория splify2-extended-plugins (PLUGINS_EXTENDED): программу собирает это дерево,
 # архив .s2p — тот репозиторий.
 #
-# Плагины ищут net1 по RUNPATH $ORIGIN/../../net1/lib — раскладка каталога плагинов на роутере
-# (/usr/lib/steer/plugins/<id>/bin) та же, что здесь. Прежней раскладки 2.0 (модули steer-<m> на
+# net1 в раскладке лежит по-прежнему в plugins/net1/lib (стенды и тесты), на роутере — в /usr/lib рядом с
+# libsteer (пакет steer-core, build.sh). Плагины RUNPATH не несут: SONAME libs2p-net.so.1 находится в /usr/lib,
+# и забытый каталог плагина net1 прежних версий подложить им старую библиотеку не может. Прежней раскладки 2.0 (модули steer-<m> на
 # libsteer со стеком) больше нет: виды и подкоманды протоколов ядро берёт только у плагинов.
 set -eu
 
@@ -95,6 +96,17 @@ mkdir -p "$OBJ/lib" "$OBJ/steerd" "$OBJ/mod"
     printf '#define STEER_REV "%s"\n' "$REV"
 } > "$OBJ/steer_version.h"
 
+N1MAP=build/net1/libs2p-net.map
+# Заголовок переименования: по строке `#define имя s2p_имя` на каждое имя карты, кроме родных
+# s2p_net_* (src/net1/s2pnet.h). Подключается ключом -include и к net1, и к плагинам на ней: те и
+# другие видят одни и те же имена, а исходники не меняются.
+N1H="$OBJ/s2p-names.h"
+{
+    echo "/* Порождён build/build-libs.sh из $N1MAP — не править. */"
+    sed -n 's/^ *s2p_\([A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | grep -v '^net_' |
+        awk '{print "#define " $1 " s2p_" $1}'
+} > "$N1H"
+
 # ---- wolfSSL: статический архив С -fPIC и общая библиотека ---------------------------------------
 # Архив собирает тот же рецепт, что для статических бинарников (build/wolfssl/build.sh), но -fPIC
 # и в свой каталог: объекты без PIC в общую библиотеку не влезают. -ffunction-sections и
@@ -147,8 +159,10 @@ NGCFLAGS="$(cat "$NGLIB.cflags")"
 # заранее о локальности символов; её возвращают -fno-semantic-interposition (вызовы внутри
 # библиотеки не идут через PLT) и -Bsymbolic-functions при компоновке.
 LIBF="$NOUNW -fPIC -fno-semantic-interposition -ftls-model=initial-exec -ffunction-sections -fdata-sections \
-      -DSTEER_LIBSTEER -Wall -Wextra -include $OBJ/steer_version.h $STEER_INC $THIRD_DEFS"
-APPF="$NOUNW -Wall -Wextra -include $OBJ/steer_version.h $STEER_INC $THIRD_DEFS -ffunction-sections -fdata-sections"
+      -DSTEER_LIBSTEER -Wno-address -Wall -Wextra -include $OBJ/steer_version.h -include $N1H $STEER_INC $THIRD_DEFS"
+# Программы ядра и плагины на net1 — с тем же заголовком переименования (s2p_*), что у net1: имена общего кода
+# у всех одни.
+APPF="$NOUNW -Wno-address -Wall -Wextra -include $OBJ/steer_version.h -include $N1H $STEER_INC $THIRD_DEFS -ffunction-sections -fdata-sections"
 
 # optf ФАЙЛ — ключ оптимизации файла: -O2 горячему пути (HOT_SRC), -Os остальному (STEER_OPT — выше).
 optf() {
@@ -208,11 +222,10 @@ for f in $(profile_var "$LIB_PROFILE"); do
 done
 # shellcheck disable=SC2086
 compile "$LIBF" "$OBJ/lib" $LIB_SRC
-# Слой примитивов — с ключами wolfSSL, остальным они ничего не значат.
-# shellcheck disable=SC2086
-$CC $(optf "$CRYPTO") $LIBF $WCFLAGS -c "$CRYPTO" -o "$OBJ/lib/$(echo "$CRYPTO" | tr / _).o"
-# Обёртка QUIC: заголовки ngtcp2 — обоим файлам, wolfSSL — только тому, что ему положено (QUIC_SSL_SRC).
+# Слой примитивов и обёртка QUIC — в net1 (выше); у ядра из QUIC только шов DoQ резолвера (qcdoq.c).
+# Заголовки ngtcp2 — файлам QUIC, wolfSSL — только тому, что ему положено (QUIC_SSL_SRC).
 for f in $QUIC_ALL; do
+    case " $(profile_var "$LIB_PROFILE") " in *" $f "*) ;; *) continue ;; esac
     case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
     # shellcheck disable=SC2086
     $CC $(optf "$f") $LIBF $NGCFLAGS $_wc -c "$f" -o "$OBJ/lib/$(echo "$f" | tr / _).o"
@@ -254,9 +267,56 @@ $CC -shared -o "$NGSO" $MEMOPS -Wl,--whole-archive "$NGLIB" -Wl,--no-whole-archi
     -Wl,-soname,"libsteer-ngtcp2.so.$NGTAG" -Wl,--version-script=build/ngtcp2/libsteer-ngtcp2.map \
     -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 
+# ---- net1: libs2p-net.so.1 (2.8 — библиотека ядра) ---------------------------------------------
+# Раньше libsteer: ядро (libsteer, steerd) берёт у net1 общее — платформу, ошибки, JSON, линию событий,
+# AmneziaWG, TLS, слой примитивов и QUIC (PROFILE_libsteer в build/sources.mk этих файлов не несёт). Файл лежит
+# в корне раскладки рядом с libsteer, как в /usr/lib пакета steer-core (build.sh): стендам хватает
+# LD_LIBRARY_PATH=<раскладка>. plugins/net1/lib/libs2p-net.so.1 — ссылка на него для стендов прежней раскладки.
+N1DIR="$OUT"
+mkdir -p "$OUT/plugins/net1/lib" "$OBJ/net1"
+# Флаги — как у libsteer (тот же стек, тот же горячий путь), без STEER_LIBSTEER: реестра видов в
+# net1 нет. Видимость задаёт карта (local: *). wolfSSL и ngtcp2 с 2.1.4 — не копией внутри, а общие
+# библиотеки ядра (libsteer-wolfssl.so, libsteer-ngtcp2.so, DT_NEEDED): net1 их имён не экспортирует и
+# не переименовывает — в процессе steerd это те же самые библиотеки, что у libsteer. Какая сборка ядра
+# годится, net1 объявляет осью compat.steer-crypto (plugins/net1/plugin.json, build/wolfssl/crypto.lst);
+# SC_ABI_NET1 — строка отказа сверки размеров (scrypto.c, sc_abi_check) называет net1.
+# -Wno-address: src/lib/sockmark.h спрашивает слабую `plat` (стенды без платформы), а под
+# переименованием это уже сильная s2p_plat — проверка верна, но gcc предупреждает о ней.
+# TLS — модель по умолчанию (global-dynamic), а НЕ initial-exec, как у libsteer: net1 грузят не
+# только программы протоколов при запуске (DT_NEEDED), но и steerd dlopen'ом — вместе с .so-плагином
+# ядра, которому net1 нужен (steer-abi). У библиотеки, загруженной dlopen, места в статическом блоке
+# TLS процесса нет (__thread net1 — десятки КиБ: буферы рукопожатия TLS), и initial-exec там — отказ
+# загрузчика «cannot allocate memory in static TLS block» (glibc) или порча (musl). Цена невелика:
+# __thread в net1 — static, и для них компилятор берёт local-dynamic (одна база модуля на функцию,
+# дальше смещения), а таблицы потока стека и без того — указатели в куче (src/tunnel/stack.c).
+# Проверка — tests/libs-test.sh, «net1 в процессе steerd».
+N1F="-Wno-address $NOUNW -fPIC -fno-semantic-interposition -ffunction-sections -fdata-sections \
+     -Wall -Wextra -include $OBJ/steer_version.h -include $N1H $STEER_INC $THIRD_DEFS"
+N1_PLAIN=""
+for f in $(profile_var PROFILE_net1); do
+    case " $CRYPTO $QUIC_ALL " in *" $f "*) ;; *) N1_PLAIN="$N1_PLAIN $f" ;; esac
+done
+# shellcheck disable=SC2086
+compile "$N1F" "$OBJ/net1" $N1_PLAIN
+# shellcheck disable=SC2086
+$CC $(optf "$CRYPTO") $N1F $WCFLAGS -c "$CRYPTO" -o "$OBJ/net1/$(echo "$CRYPTO" | tr / _).o"
+for f in $(profile_var NET1_QUIC_SRC); do
+    case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
+    # shellcheck disable=SC2086
+    $CC $(optf "$f") $N1F $NGCFLAGS $_wc -c "$f" -o "$OBJ/net1/$(echo "$f" | tr / _).o"
+done
+N1SO="$N1DIR/libs2p-net.so.1"
+# wolfSSL и ngtcp2 — общими библиотеками ядра (DT_NEEDED, ищутся в /usr/lib). -z defs: ссылки наружу —
+# только libc и они.
+# shellcheck disable=SC2086
+$CC -shared -o "$N1SO" "$OBJ"/net1/*.o $MEMOPS "$NGSO" "$WSO" \
+    -Wl,-soname,libs2p-net.so.1 -Wl,--version-script="$N1MAP" \
+    -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
+ln -sf ../../../libs2p-net.so.1 "$OUT/plugins/net1/lib/libs2p-net.so.1"
+
 SO="$OUT/libsteer.so.$VERSION"
 # shellcheck disable=SC2086
-$CC -shared -o "$SO" "$OBJ"/lib/*.o $MEMOPS "$NGSO" "$WSO" \
+$CC -shared -o "$SO" "$OBJ"/lib/*.o $MEMOPS "$N1SO" "$NGSO" "$WSO" $RPL \
     -Wl,-soname,"libsteer.so.$VERSION" -Wl,--version-script="$LIB_MAP" \
     -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 
@@ -309,7 +369,8 @@ link_app() {  # ИМЯ КЛАСС-ФЛАГИ СПИСОК-ПРОФИЛЯ
     _ldi=""
     [ -z "$INTERP" ] || _ldi="-Wl,--dynamic-linker=$INTERP"
     # shellcheck disable=SC2086
-    link_exe "$OUT/$_n" "$_od"/*.o "$OBJ/modcmd.o" $MEMOPS "$SO" $_ldi $RPL -Wl,--gc-sections -Wl,--as-needed
+    link_exe "$OUT/$_n" "$_od"/*.o "$OBJ/modcmd.o" $MEMOPS "$SO" "$N1SO" $_ldi $RPL \
+        -Wl,--gc-sections -Wl,--as-needed
 }
 
 # shellcheck disable=SC2086
@@ -323,59 +384,9 @@ fi
 
 # ---- net1 и плагины протоколов (раскладка 2.1) ----------------------------------------------------
 if [ -z "${STEER_EXT_ONLY:-}" ]; then
-    N1MAP=build/net1/libs2p-net.map
-    # Заголовок переименования: по строке `#define имя s2p_имя` на каждое имя карты, кроме родных
-    # s2p_net_* (src/net1/s2pnet.h). Подключается ключом -include и к net1, и к плагинам на ней: те и
-    # другие видят одни и те же имена, а исходники не меняются.
-    N1H="$OBJ/s2p-names.h"
-    {
-        echo "/* Порождён build/build-libs.sh из $N1MAP — не править. */"
-        sed -n 's/^ *s2p_\([A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | grep -v '^net_' |
-            awk '{print "#define " $1 " s2p_" $1}'
-    } > "$N1H"
-    N1DIR="$OUT/plugins/net1/lib"
-    mkdir -p "$N1DIR" "$OBJ/net1"
-    # Флаги — как у libsteer (тот же стек, тот же горячий путь), без STEER_LIBSTEER: реестра видов в
-    # net1 нет. Видимость задаёт карта (local: *). wolfSSL и ngtcp2 с 2.1.4 — не копией внутри, а общие
-    # библиотеки ядра (libsteer-wolfssl.so, libsteer-ngtcp2.so, DT_NEEDED): net1 их имён не экспортирует и
-    # не переименовывает — в процессе steerd это те же самые библиотеки, что у libsteer. Какая сборка ядра
-    # годится, net1 объявляет осью compat.steer-crypto (plugins/net1/plugin.json, build/wolfssl/crypto.lst);
-    # SC_ABI_NET1 — строка отказа сверки размеров (scrypto.c, sc_abi_check) называет net1.
-    # -Wno-address: src/lib/sockmark.h спрашивает слабую `plat` (стенды без платформы), а под
-    # переименованием это уже сильная s2p_plat — проверка верна, но gcc предупреждает о ней.
-    # TLS — модель по умолчанию (global-dynamic), а НЕ initial-exec, как у libsteer: net1 грузят не
-    # только программы протоколов при запуске (DT_NEEDED), но и steerd dlopen'ом — вместе с .so-плагином
-    # ядра, которому net1 нужен (steer-abi). У библиотеки, загруженной dlopen, места в статическом блоке
-    # TLS процесса нет (__thread net1 — десятки КиБ: буферы рукопожатия TLS), и initial-exec там — отказ
-    # загрузчика «cannot allocate memory in static TLS block» (glibc) или порча (musl). Цена невелика:
-    # __thread в net1 — static, и для них компилятор берёт local-dynamic (одна база модуля на функцию,
-    # дальше смещения), а таблицы потока стека и без того — указатели в куче (src/tunnel/stack.c).
-    # Проверка — tests/libs-test.sh, «net1 в процессе steerd».
-    N1F="-Wno-address -DSC_ABI_NET1 $NOUNW -fPIC -fno-semantic-interposition -ffunction-sections -fdata-sections \
-         -Wall -Wextra -include $OBJ/steer_version.h -include $N1H $STEER_INC $THIRD_DEFS"
-    N1_PLAIN=""
-    for f in $(profile_var PROFILE_net1); do
-        case " $CRYPTO $QUIC_ALL " in *" $f "*) ;; *) N1_PLAIN="$N1_PLAIN $f" ;; esac
-    done
-    # shellcheck disable=SC2086
-    compile "$N1F" "$OBJ/net1" $N1_PLAIN
-    # shellcheck disable=SC2086
-    $CC $(optf "$CRYPTO") $N1F $WCFLAGS -c "$CRYPTO" -o "$OBJ/net1/$(echo "$CRYPTO" | tr / _).o"
-    for f in $(profile_var NET1_QUIC_SRC); do
-        case " $QUIC_SSL " in *" $f "*) _wc="$WCFLAGS" ;; *) _wc="" ;; esac
-        # shellcheck disable=SC2086
-        $CC $(optf "$f") $N1F $NGCFLAGS $_wc -c "$f" -o "$OBJ/net1/$(echo "$f" | tr / _).o"
-    done
-    N1SO="$N1DIR/libs2p-net.so.1"
-    # wolfSSL и ngtcp2 — общими библиотеками ядра (DT_NEEDED, ищутся в /usr/lib). -z defs: ссылки наружу —
-    # только libc и они.
-    # shellcheck disable=SC2086
-    $CC -shared -o "$N1SO" "$OBJ"/net1/*.o $MEMOPS "$NGSO" "$WSO" \
-        -Wl,-soname,libs2p-net.so.1 -Wl,--version-script="$N1MAP" \
-        -Wl,-Bsymbolic -Wl,--gc-sections $ZDEFS -Wl,-z,relro $LDX $STRIPF $LIBS
 
     # plug ИМЯ — плагин протокола: код протокола и разбор спеки статически, стек — из net1.
-    # RUNPATH ставит компоновщик ($ORIGIN/../../net1/lib, plugin-sdk/docs/manifest.md, «libs»).
+    # RUNPATH нет: net1 — в /usr/lib, вместе с ядром (2.8).
     _ldi=""
     [ -z "$INTERP" ] || _ldi="-Wl,--dynamic-linker=$INTERP"
     # Вид: 1 — на net1; 0 — статически без TLS; tls — свой TLS статически, wolfSSL — общая библиотека ядра
@@ -384,7 +395,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
         _n="$1"; _net="$2"
         _od="$OBJ/plug-$_n"; _pd="$OUT/plugins/$_n/bin"
         mkdir -p "$_od" "$_pd"
-        if [ "$_net" = 1 ]; then _pf="$APPF -Wno-address -DSTEER_NET1_PLUGIN_$_n -include $N1H"; else _pf="$APPF"; fi
+        if [ "$_net" = 1 ]; then _pf="$APPF -DSTEER_NET1_PLUGIN_$_n"; else _pf="$APPF"; fi
         _ps=""
         for f in $(profile_var "PROFILE_plug_$_n"); do
             [ "$_net" = tls ] && [ "$f" = "$CRYPTO" ] && continue
@@ -399,7 +410,7 @@ if [ -z "${STEER_EXT_ONLY:-}" ]; then
             link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$WSO" $_ldi $RPL -Wl,--gc-sections -Wl,--as-needed
         elif [ "$_net" = 1 ]; then
             # shellcheck disable=SC2086
-            link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$N1SO" '-Wl,-rpath,$ORIGIN/../../net1/lib' $_ldi $RPL \
+            link_exe "$_pd/$_n" "$_od"/*.o $MEMOPS "$N1SO" $_ldi $RPL \
                 -Wl,--gc-sections -Wl,--as-needed
         else
             # shellcheck disable=SC2086

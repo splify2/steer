@@ -122,6 +122,9 @@ int pm_id_ok(const char *s);                                /* имя плаги
 /* Версия v в диапазоне r (npm: = ^ ~ >= > <= < пробел «и», || «или», * x). -1 — диапазон не
  * разобрался. */
 int pm_range_match(const char *r, const char *v);
+/* Библиотека, которую с 2.8 несёт само ядро (net1 — пакет steer-core): её версия, иначе NULL. Такой плагин
+ * не ставится, не обновляется и не снимается; зависимость от него удовлетворяет ядро. */
+const char *pm_core_lib_version(const char *id);
 long pm_ver_major(const char *v);
 
 /* ---- состояние (pmstate.c) ---- */
@@ -290,6 +293,9 @@ int pm_install_pending(struct pm_err *e);
 /* Восстановить незавершённую установку, если её можно безопасно отменить. Только под pm_lock. */
 int pm_install_recover(struct pm_ctx *x, struct pm_err *e);
 int pm_remove(struct pm_ctx *x, const char *id, int force, int purge, struct pm_err *e);
+/* Снять отдельную установку такой библиотеки (net1 из семени 2.1–2.7): каталог и запись реестра. 1 — сняла,
+ * 0 — нечего снимать, -1 — отказ в e. */
+int pm_core_lib_drop(struct pm_ctx *x, struct pm_err *e);
 /* Стоящие плагины, несовместимые по ABI со стоящими библиотеками (проба программ, pminst.c), кроме skip: их ids
  * в *bad, библиотеки — в *libs (NULL — не нужны), строка первого отказа — в *first_why (NULL — не нужна; куча). */
 void pm_abi_broken(struct pm_ctx *x, char *const *skip, size_t nskip, char ***bad, size_t *nbad, char ***libs,

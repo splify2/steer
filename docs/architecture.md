@@ -44,31 +44,38 @@ xsteer — [docs/xsteer.md](xsteer.md).
 `libsteer.so.<версия ядра steer>`. Экспорт `libsteer-wolfssl.so` — `build/wolfssl/libsteer-wolfssl.map`,
 `libsteer-ngtcp2.so` — `build/ngtcp2/libsteer-ngtcp2.map` (оба порождает тот же `build/libs-exports.sh`).
 Ядро и `libsteer` собираются `-fPIC` и `-ftls-model=initial-exec`; `net1` — без него (модель
-global-dynamic): её загружают и dlopen'ом, вслед за .so-плагином `steerd`, а места в статическом блоке TLS
-процесса для неё нет. Видимость задаёт version-script. Загрузчик musl задаётся на каждую архитектуру
+global-dynamic): её __thread-буферы рукопожатия велики, а модель библиотеки не должна зависеть от того, кто её
+загрузил. Видимость задаёт version-script. Загрузчик musl задаётся на каждую архитектуру
 (`interp_of` в `build/arches.sh`).
 
 ### Раскладка 2.1: ядро, `net1` и протоколы-плагины
 
-С 2.1 протоколы — плагины, обновляются отдельно от ядра, а общий для них сетевой стек — один
-плагин-библиотека `net1` (plugin-sdk: `docs/steer-abi.md`, «Сервисы протоколам»).
-Раскладка 2.1 — единственная у `build/build-libs.sh`.
+С 2.1 протоколы — плагины, обновляются отдельно от ядра, а общий для них сетевой стек — библиотека
+`net1` (plugin-sdk: `docs/steer-abi.md`, «Сервисы протоколам»). С 2.8 `net1` — часть ядра: пакет `steer-core`
+кладёт `libs2p-net.so.1` в `/usr/lib`, и на ней же стоят `libsteer` и `steerd` (раньше у ядра была своя копия
+TLS, QUIC, платформы и основы стека). Раскладка 2.1 — единственная у `build/build-libs.sh`.
 
 | Файл | Список | Что в нём |
 |---|---|---|
-| `libsteer.so.<версия>` | `PROFILE_libsteer` | модель, виды, разбор команд, линия событий, слой примитивов, TLS 1.3, REALITY, HTTP/2, ECH, корни, HTTP-клиент (`httpc.c`, `wbhttps.c`), подпись и распаковка плагинов, обёртка QUIC и DoQ. Стека TUN (`src/tunnel`), транспортов (`src/proto/transport`), разбора ссылок узлов (`sublink.c`) и обфускатора (`obfs.c`) нет |
+| `libsteer.so.<версия>` | `PROFILE_libsteer` | модель, виды, разбор команд, импорт AmneziaWG, рабочий AWG, HTTP-запрос плагинов (`plughttp.c`), DoQ; всё общее (платформа, линия событий, TLS 1.3, REALITY, корни, HTTP-клиент, слой примитивов, QUIC) — из `net1` (`DT_NEEDED libs2p-net.so.1`, узел `LIBS2P_NET_CORE`) |
 | `libsteer-wolfssl.so.<версия wolfSSL>` | `build/wolfssl/build.sh` | wolfSSL с нашими опциями и отпечаток сборки `steer_wolfssl_abi`; одна на ядро, net1 и мост tgws |
 | `libsteer-ngtcp2.so.<версия>-<серия>` | `build/ngtcp2/build.sh` | ngtcp2 с патчами Brutal и криптобэкендом wolfSSL (2.1.4); одна на резолвер ядра и net1 |
-| `plugins/net1/lib/libs2p-net.so.1` | `PROFILE_net1` | стек TUN, пул узлов, гео, транспорты, разбор ссылок, вторая копия TLS/REALITY/HTTP/2 и обёртки QUIC, основа стека (платформа, профиль, линия событий, `run`, JSON, `err`); wolfSSL и ngtcp2 — общие библиотеки ядра (`DT_NEEDED`, ось `compat.steer-crypto`, ниже) |
-| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` с `RUNPATH $ORIGIN/../../net1/lib` |
+| `plugins/net1/lib/libs2p-net.so.1` (в пакете — `/usr/lib`) | `PROFILE_net1` | стек TUN, пул узлов, гео, транспорты, разбор ссылок, TLS/REALITY/HTTP/2, QUIC, основа стека (платформа, профиль, линия событий, `run`, JSON, `err`); wolfSSL и ngtcp2 — общие библиотеки ядра (`DT_NEEDED`, ось `compat.steer-crypto`, ниже) |
+| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` без RUNPATH (с 2.8 net1 — в `/usr/lib`) |
 | `steerd` | `PROFILE_steerd` | демон, компилятор, резолвер, менеджер плагинов на `libsteer` |
 | `sing-box` плагина `box-connector` | `EXT_TLS_SRC` + исходники коннектора (`build/ext-build.sh --static`) | sing-box для podkop и forkop (репозиторий `steer-box-connector`): статически со своей копией TLS 1.3, REALITY, HTTP/2, корней, разбора `.srs` и wolfSSL, без `libsteer.so.<версия>` — плагину нельзя быть привязанным к версии ядра |
 
-**Что ядро держит само и почему.** TLS/QUIC и wolfSSL у ядра свои: резолвер ходит по DoH, DoH3 и
-DoQ, замер групп — по HTTPS (`urltls.c`), менеджер плагинов качает индекс и архивы (`httpc.c`,
-`wbhttps.c`) и проверяет подпись (`sigverify.c`). Всё это должно работать без единого плагина и не падать, когда `net1`
-обновляется в фоне. Исходник у TLS один, собирается он дважды: в ядро — со своими именами, в `net1` —
-с приставкой.
+**net1 в ядре (2.8).** Резолвер ходит по DoH, DoH3 и DoQ, замер групп — по HTTPS (`urltls.c`), менеджер
+плагинов качает индекс и архивы (`httpc.c`, `wbhttps.c`) и проверяет подпись (`sigverify.c`). До 2.8 для этого
+у ядра была своя копия TLS, QUIC и основы стека, чтобы всё работало без плагинов и не падало, когда `net1`
+обновлялась в фоне. С 2.8 `net1` выходит вместе с ядром, и копия убрана: исходник собирается один раз, с
+приставкой `s2p_`, а `libsteer` и `steerd` подключают тот же заголовок переименования, что и плагины.
+Имена, которые нужны только ядру, лежат в узле `LIBS2P_NET_CORE` карты; ABI плагинов — узел `LIBS2P_NET_1`,
+и только он входит в записанный экспорт (`build/net1/abi.lst`, `exports.lst`). Менеджер плагинов считает
+`net1` библиотекой ядра, если есть `/usr/lib/libs2p-net.so.1` (`pm_core_lib_version`, `src/pluginmgr/pminst.c`):
+`requires.plugins.net1` удовлетворяет версия ядра, ставить, обновлять и снимать `net1` нельзя, а отдельную
+установку прежних версий снимают `migrate`, `ensure` и `update`. Архив `net1` по-прежнему собирается для
+репозитория — им обновляют плагины ядра 2.1–2.7, — но в семя не идёт.
 
 **Общие библиотеки криптографии (2.1.4).** Сами wolfSSL и ngtcp2 с 2.1.4 — по одной копии на роутер:
 `libsteer-wolfssl.so.<версия wolfSSL>` и `libsteer-ngtcp2.so.<версия ngtcp2>-<серия патчей>` лежат в `steer-core`, а
@@ -170,10 +177,8 @@ memfd. Состояние программа пишет в `<state>/plugin/<id>/
 через туннель) — 24,4 → 24,7 мс процессора помощника на МБ (по три прогона, разброс ±0,5), 267 Мбит/с (упор — slirp
 стенда). SUnreclaim до и после подъёма туннеля и закачки — в пределах 0,1–0,4 МБ у обеих сборок.
 
-Что ещё общее у ядра и net1 — TLS 1.3, REALITY, HTTP-клиент, обёртка QUIC, слой `scrypto.c`: в libsteer 86 КБ (mipsel)
-и 57 КБ (aarch64), в net1 то же семейство с HTTP/2 и ECH — 135 и 82 КБ. Убрать копию ядра нельзя (менеджер
-плагинов и резолвер работают без плагинов), а вынос в общую библиотеку ядра привязал бы исправления TLS и REALITY к
-выпускам ядра: net1 перестала бы обновляться отдельно. Решение — за владельцем.
+Общее у ядра и net1 (TLS 1.3, REALITY, HTTP-клиент, обёртка QUIC, слой `scrypto.c`, основа стека) с 2.8 не
+дублируется: net1 вошла в ядро (выше, «net1 в ядре»). Цена — исправления TLS и REALITY выходят выпуском ядра.
 
 ## 2. Устройство
 

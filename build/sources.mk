@@ -135,8 +135,9 @@ DNSD_SRC := src/lib/sindex.c src/lib/nftnl.c src/lib/ctnl.c \
 # плагинов (kinds/plugin.c) — без плагина такой выход недоступен (unavail), остальное работает
 # (plugin-sdk/docs/steer-api.md, 3.5).
 # Состав проверяет tests/buildmatch.sh.
-KINDS_BASE_SRC := src/kinds/kind.c src/kinds/direct.c src/kinds/block.c src/kinds/group.c src/kinds/grpurl.c src/kinds/interface.c \
-                  src/kinds/awg.c src/lib/awgconf.c src/lib/awgparams.c src/kinds/awgdev.c src/kinds/plugin.c src/kinds/plugalloc.c
+KINDS_OWN_SRC := src/kinds/kind.c src/kinds/direct.c src/kinds/block.c src/kinds/group.c src/kinds/grpurl.c src/kinds/interface.c \
+                 src/kinds/awg.c src/kinds/awgdev.c src/kinds/plugin.c src/kinds/plugalloc.c
+KINDS_BASE_SRC := $(KINDS_OWN_SRC) src/lib/awgconf.c src/lib/awgparams.c
 
 # src/daemon/steer.c нарезан на модули (docs/architecture.md, раздел 2, «Слои и каталоги»):
 # компиляция спеки в правила — в src/compile, остальное ядро — в src/daemon, порядок ниже
@@ -162,8 +163,10 @@ DAEMON_SRC := src/compile/groups.c src/compile/generate.c src/compile/balance.c 
               src/daemon/conns.c src/daemon/loop.c src/daemon/state.c src/daemon/watchd.c src/daemon/exitwatch.c src/daemon/recon.c src/daemon/rulewd.c src/daemon/wandev.c \
               src/daemon/foprobe.c src/daemon/gaiw.c src/daemon/urltest.c src/daemon/fogroup.c src/daemon/exitview.c src/lib/nftvmap.c \
               src/daemon/folat.c src/daemon/plugso.c $(MODCMD_SRC)
-LIBSTEER_BASE_SRC := src/lib/run.c src/lib/jsonw.c src/lib/evline.c $(MODEL_SRC) \
-                     src/cli/cli.c src/cli/azimport.c src/lib/amnezia.c src/tools/hwid.c src/lib/ctlcall.c $(KINDS_BASE_SRC)
+LIBSTEER_OWN_SRC := $(MODEL_SPEC_SRC) src/cli/cli.c src/cli/azimport.c src/lib/amnezia.c src/tools/hwid.c src/lib/ctlcall.c \
+                    $(KINDS_OWN_SRC)
+LIBSTEER_BASE_SRC := src/lib/run.c src/lib/jsonw.c src/lib/evline.c $(PLATFORM_SRC) src/lib/err.c src/lib/jsonr.c \
+                     $(LIBSTEER_OWN_SRC) src/lib/awgconf.c src/lib/awgparams.c
 CORE_SRC := $(DAEMON_SRC) $(LIBSTEER_BASE_SRC)
 
 # Слой криптографических примитивов (src/lib/scrypto.h, docs/architecture.md, «Криптография»):
@@ -378,9 +381,12 @@ NET1_OWN_SRC := src/net1/s2pnet.c
 NET1_WB_SRC := src/proto/tls/wbhttps.c src/proto/tls/wbjson.c
 PROFILE_net1 := $(AWG_WIRE_SRC) src/lib/awgconf.c src/lib/awgparams.c $(TUNNEL_SRC) $(TRANSPORT_ONLY_SRC) $(SUBLINK_SRC) $(TLS_CORE_SRC) $(NET1_H2_SRC) $(NET1_QUIC_SRC) \
                 $(NET1_BASE_SRC) $(NET1_OWN_SRC) $(NET1_WB_SRC)
-# Ядро 2.1. Множество — прежний LIBSTEER_SRC без стека, транспортов и sublink.c (tests/buildmatch.sh).
-PROFILE_libsteer := $(AWG_WIRE_SRC) src/proto/awg/awgworker.c $(LIBSTEER_BASE_SRC) \
-                    $(TLS_CORE_SRC) src/proto/tls/plughttp.c $(PLUGIN_PRIM_SRC) $(QUIC_SRC)
+# Ядро 2.8: только своё. Общее с net1 — платформа, ошибки, JSON, линия событий, AmneziaWG, TLS, слой
+# примитивов и QUIC — ядро берёт из net1 (libs2p-net.so.1 — библиотека пакета steer-core, DT_NEEDED у libsteer
+# и steerd; имена — с приставкой s2p_, тот же заголовок переименования, что у плагинов). До 2.8 эти файлы
+# собирались дважды: в libsteer для ядра и в net1 для протоколов.
+PROFILE_libsteer := src/proto/awg/awgworker.c $(LIBSTEER_OWN_SRC) src/proto/tls/plughttp.c $(PLUGIN_PRIM_SRC) \
+                    src/proto/quic/qcdoq.c
 # Проверка ABI net1 при запуске помощника (src/net1/s2pcheck.c) — в каждом плагине на net1.
 NET1_CHECK_SRC := src/net1/s2pcheck.c
 PROFILE_plug_vless     := $(VLESS_MODULE_SRC) $(PLUGKIT_SRC) $(PKMAIN_SRC) src/tools/hwid.c src/lib/gz.c src/lib/puff.c $(NET1_CHECK_SRC)

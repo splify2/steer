@@ -366,8 +366,8 @@ check "build.sh: других пакетов нет (раскладки 2.0 и �
 # (иначе у ядра и у библиотек снова было бы по имени, которое надо держать в одной версии).
 check "отдельных пакетов библиотек нет" "0" \
     "$(grep -c '^ *pack libsteer' build.sh)"
-check "библиотеки ядра (libsteer, wolfSSL, ngtcp2) кладутся в корень steer-core" "1" \
-    "$(grep -c 'cp "\$libs"/libsteer.so.\* "\$libs"/libsteer-wolfssl.so.\* "\$libs"/libsteer-ngtcp2.so.\* "\$root/usr/lib/"' build.sh)"
+check "библиотеки ядра (libsteer, wolfSSL, ngtcp2, с 2.8 и net1) кладутся в корень steer-core" "1 1" \
+    "$(grep -c 'cp "\$libs"/libsteer.so.\* "\$libs"/libsteer-wolfssl.so.\* "\$libs"/libsteer-ngtcp2.so.\* \\$' build.sh) $(grep -c '^ *"\$libs/libs2p-net.so.1" "\$root/usr/lib/"$' build.sh)"
 # Миграция со старых пакетов: provides и replaces имени steer, конфликт с steer, libsteer и
 # libsteer-wolfssl — в обоих форматах (apk: `!имя` в depends, opkg: Conflicts).
 check "steer-core заменяет и вытесняет steer, libsteer, libsteer-wolfssl" "1 1" \
@@ -975,9 +975,9 @@ check "  и добавляет только точки входа програм
 bl="$(grep -v '^[[:space:]]*#' build/build-libs.sh)"
 check "build-libs.sh: net1 линкуется без libsteer, с картой, SONAME libs2p-net.so.1 и -z defs" "0 1 1 1" \
     "$(printf '%s\n' "$bl" | sed -n '/-o "\$N1SO"/,/\$LIBS$/p' | grep -c '"\$SO"\|libsteer') $(printf '%s\n' "$bl" | grep -c 'version-script="\$N1MAP"') $(printf '%s\n' "$bl" | grep -c -- '-soname,libs2p-net.so.1') $(printf '%s\n' "$bl" | sed -n '/-o "\$N1SO"/,/\$LIBS$/p' | grep -c 'ZDEFS')"
-check "build-libs.sh: плагины линкуются с net1 и RUNPATH \$ORIGIN/../../net1/lib, без libsteer" "1 0" \
-    "$(printf '%s\n' "$bl" | grep -c "\"\$N1SO\" '-Wl,-rpath,\$ORIGIN/../../net1/lib'") $(printf '%s\n' "$bl" | sed -n '/^    plug() {/,/^    }/p' | grep -c '"\$SO"')"
-check "build-libs.sh: заголовок переименования — к net1 и к плагинам на ней" "2" \
+check "build-libs.sh: плагины линкуются с net1 без RUNPATH и без libsteer" "1 0" \
+    "$(printf '%s\n' "$bl" | grep -c '"\$_od"/\*.o \$MEMOPS "\$N1SO" \$_ldi \$RPL') $(printf '%s\n' "$bl" | sed -n '/^    plug() {/,/^    }/p' | grep -c '"\$SO"')"
+check "build-libs.sh: заголовок переименования — к net1, к ядру на ней (libsteer, steerd) и к плагинам" "3" \
     "$(printf '%s\n' "$bl" | grep -c -- '-include \$N1H')"
 rm -rf "$sd"
 
@@ -990,7 +990,7 @@ check "  все имена с приставкой s2p_ (wolfSSL и имена �
 check "  родная s2p_net_abi экспортируется" "1" "$(grep -c '^    s2p_net_abi;$' "$N1MAP")"
 n1maj="$(sed -n 's/^#define S2P_NET_ABI_MAJOR \([0-9]*\)$/\1/p' src/net1/s2pnet.h)"
 n1min="$(sed -n 's/^#define S2P_NET_ABI_MINOR \([0-9]*\)$/\1/p' src/net1/s2pnet.h)"
-n1ver="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)"
+n1ver="$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pver.h)"
 jget() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$@" 2>/dev/null; }
 if command -v python3 >/dev/null 2>&1; then
     check "plugins/net1/plugin.json: версия = S2P_NET_VERSION, major версии = номер в id" "$n1ver net1" \
@@ -1011,7 +1011,9 @@ import sys
 v = [l.strip() for l in sys.stdin if l.strip()]
 k = [tuple(int(p) for p in x.split(".")) for x in v]
 print("" if len(set(v)) == len(v) and k == sorted(k) else " ".join(v))')"
-    n1exp="$(sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | sha256sum | cut -c1-16)"
+    # Только узел LIBS2P_NET_1 — ABI плагинов. Узел LIBS2P_NET_CORE (2.8) — имена для ядра того же пакета
+    # steer-core: они меняются вместе с ним и версии net1 не касаются.
+    n1exp="$(sed -n '/^LIBS2P_NET_1 {$/,/^};$/s/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | sha256sum | cut -c1-16)"
     check "abi.lst: экспорт карты = записанному для $n1ver (изменился — новая версия net1 и строка)" \
         "$(printf '%s' "$n1row" | awk '{print $4}')" "$n1exp"
     if [ "$(uname -m)" = x86_64 ] && command -v "${CC:-cc}" >/dev/null 2>&1; then
@@ -1087,8 +1089,8 @@ fi
 # читает. То же для libsteer-wolfssl.
 # В статических стендах эти ссылки разрешаются без карты. С разделяемыми
 # библиотеками их требуют steerd и программы плагинов.
-check "libsteer: ожидание данных TLS в steerd" "1" \
-    "$(grep -c '^    tls13_read_ref;$' build/libsteer.map)"
+check "net1 (узел ядра): ожидание данных TLS в steerd" "1" \
+    "$(sed -n '/^LIBS2P_NET_CORE {$/,/^}/p' build/net1/libs2p-net.map | grep -c '^    s2p_tls13_read_ref;$')"
 check "net1: общий признак нехватки памяти при разборе подписки" "1" \
     "$(grep -c '^    s2p_SL_FULL;$' build/net1/libs2p-net.map)"
 check "libsteer: чтение строк списков в компиляторе steerd" "1" \
@@ -1096,7 +1098,7 @@ check "libsteer: чтение строк списков в компилятор�
 check "net1: чтение строковых полей регистрации warpbox" "1" \
     "$(grep -c '^    s2p_wb_json_string;$' "$N1MAP")"
 check "net1: список опубликованных имён совпадает с картой" "1" \
-    "$(sed -n 's/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | cmp -s - build/net1/exports.lst && echo 1)"
+    "$(sed -n '/^LIBS2P_NET_1 {$/,/^};$/s/^    \(s2p_[A-Za-z0-9_]*\);$/\1/p' "$N1MAP" | LC_ALL=C sort | cmp -s - build/net1/exports.lst && echo 1)"
 check "libsteer.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/libsteer.map)"
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \

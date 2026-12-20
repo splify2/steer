@@ -950,17 +950,11 @@ __attribute__((constructor)) static void sc_abi_check(void) {
     for (int i = 0; i < SC_ABI_N; i++) {
         if (steer_wolfssl_abi[i] == want[i]) continue;
         /* Начало строки — «steer: библиотека »: по нему менеджер плагинов узнаёт отказ ABI в выводе пробы
-         * (src/pluginmgr/pminst.c, ABI_MARK). У net1 (SC_ABI_NET1, build/build-libs.sh)
-         * лечение — их сборка под это ядро: библиотека ядра стоит та, что пришла с ним. */
-#ifdef SC_ABI_NET1
-        static const char msg[] =
-            "steer: библиотека libsteer-wolfssl.so ядра другой сборки, чем net1 (версия wolfSSL или размеры "
-            "структур не совпали) — net1 нужна сборка под это ядро: steer plugin migrate\n";
-#else
+         * (src/pluginmgr/pminst.c, ABI_MARK). С 2.8 слой живёт в net1, а net1 — часть пакета steer-core,
+         * поэтому лечение одно и для ядра, и для плагинов. */
         static const char msg[] =
             "steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer (версия wolfSSL или размеры "
             "структур не совпали) — переустановите пакет steer-core\n";
-#endif
         (void)!write(2, msg, sizeof(msg) - 1);
         _exit(3);
     }
