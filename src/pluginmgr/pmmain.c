@@ -1212,8 +1212,7 @@ static int cmd_migrate(struct pm_ctx *x) {
         free(want.v);
         return failc(x, "plugin.seed_no_index", NULL, "в семени нет индекса: нечего ставить");
     }
-    /* Плагины по выходам спеки: протоколы — по provides.kinds семени, виды ядра — по правилу pmkind.c
-     * (obfs — только выходу interface с ключом obfs, а не всякому interface). */
+    /* Плагины по выходам спеки: протоколы — по provides.kinds семени, виды ядра — по правилу pmkind.c. */
     const char *sp = getenv("STEER_SPEC");
     if (sp) spec_plugins(sp, plugins, &want, &have_spec);
     else {

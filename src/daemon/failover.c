@@ -236,7 +236,7 @@ static int files_xsdev(struct fo_hsrc *s, const char *dev, int *up, int *fresh) 
 }
 
 static const struct fo_hsrc_ops files_hops = {
-    files_state, files_xsdev, NULL, "процесс туннеля должен подняться заново через procd",
+    files_state, files_xsdev, "процесс туннеля должен подняться заново через procd",
 };
 struct fo_hsrc fo_hsrc_files = { &files_hops };
 
@@ -2148,7 +2148,7 @@ enum fo_state {
     S_START, S_OUT, S_SCAN, S_SCAN_R, S_LAT, S_LAT_M, S_LAT_M_R, S_LAT_C, S_LAT_CUR_R,
     S_LAT_PICK, S_LAT_PICK_R, S_HYST, S_HYST_R, S_REV0, S_REV, S_REV_R, S_FIN, S_END,
     S_PROBE_ONLY, S_PROBE_ONLY_R, S_REVIVE_ONLY, S_REVIVE_ONLY_R,
-    RV_START, RV_UBUS_R, RV_PAUSE, RV_DOWN, RV_DOWN_R, RV_UP_R, RV_WAIT_INIT, RV_WAIT_ARM,
+    RV_START, RV_DOWN, RV_DOWN_R, RV_UP_R, RV_WAIT_INIT, RV_WAIT_ARM,
     RV_WAITING, RV_WAIT_PROBE, RV_WAIT_R, RV_EV_PROBE, RV_EV_R, RV_KIND, RV_KIND_GO,
 };
 
@@ -2483,10 +2483,6 @@ static void rv_timer(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct fo_run *r = arg;
     switch (r->s) {
-    case RV_PAUSE:                    /* пауза после сигнала помощнику */
-        r->s = RV_DOWN;
-        fo_step(r);
-        return;
     case RV_WAITING:                  /* шаг ожидания кончился — проба */
         r->rv.i++;
         r->s = RV_WAIT_PROBE;
@@ -3655,60 +3651,11 @@ static void fo_step(struct fo_run *r) {
                 continue;
             }
             fprintf(stderr, LOG_W "%s: не отвечает — перезапускаю интерфейс\n", dev);
-            /* Сначала помощник выхода (обфускатор), потом интерфейс, и порядок здесь — не
-             * вкусовщина.
-             *
-             * У выхода с obfs датаграммы WireGuard идут не в сеть, а в свой процесс, и если
-             * молчит он, то поднимать заново интерфейс бессмысленно: рукопожатие уйдёт в тот
-             * же тупик. Обфускатор умеет чинить себя сам (тишина при активной отправке —
-             * признак мёртвого пути), но узнаёт об этом только по факту отправки, а пока
-             * туннель лежит, отправлять нечего. Отсюда явный сигнал: procd поднимет процесс
-             * заново, и уже после этого ifdown/ifup даст WireGuard свежую попытку.
-             *
-             * Через ubus, а не kill: экземпляром владеет procd, и он же обязан поднять замену
-             * (экземпляр зовётся «<помощник>_<выход>», как его заводит init-скрипт). Отказ
-             * игнорируем. Помощника спрашиваем у вида: сюда доходит только устройство netifd,
-             * то есть interface, а у него помощник — ровно обфускатор, когда obfs настроен. */
-            struct kind_helper hp = { .sig = KIND_SIG_INIT };
-            const struct kind_ops *hk = kind_of(ro);
-            /* Помощник — ребёнок демона (--supervise): перезапускает его сам демон, без ubus
-             * и procd (источник здоровья, fostate.h). Пауза на подъём и ifdown/ifup — те же. */
-            int have_hp = hk->helper && hk->helper(sp, ro, &hp) == 0;
-            if (have_hp && r->hs->ops->restart &&
-                r->hs->ops->restart(r->hs, ro->name, hp.cmd) == 0) {
-                kind_helper_free(&hp);
-                r->s = RV_UBUS_R;
-                continue;
-            }
-            if (have_hp) {
-                /* С запасом: имя выхода до 24 символов плюс обрамление JSON — иначе
-                 * -Wformat-truncation справедливо ругается, а сборка здесь обязана быть без
-                 * предупреждений (I-007). */
-                char inst[112];
-                snprintf(inst, sizeof(inst), "{\"name\":\"steer\",\"instance\":\"%.7s_%.24s\","
-                                             "\"signal\":15}", hp.cmd, ro->name);
-                const char *sig[] = { "ubus", "call", "service", "signal", inst, NULL };
-                kind_helper_free(&hp);
-                r->s = RV_UBUS_R;
-                if (cmd_start(r, sig, UBUS_MAX_MS)) return;
-                continue;
-            }
-            kind_helper_free(&hp);
             r->s = RV_DOWN;
             continue;
         }
 
-        case RV_UBUS_R:
-            /* Секунда процессу помощника на подъём — таймером, а не sleep. */
-            r->s = RV_PAUSE;
-            rv_arm(r);
-            return;
-
-        case RV_PAUSE:
-            return;                   /* ждём таймер (rv_timer) */
-
         case RV_DOWN: {
-            /* За ожидание помощника (RV_PAUSE) default мог переехать сюда. */
             if (restart_protected(r->rv.dev)) { rv_done(r, 0); continue; }
             const char *down[] = { "ifdown", r->rv.dev, NULL };
             r->s = RV_DOWN_R;

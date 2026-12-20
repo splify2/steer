@@ -16,7 +16,7 @@ xsteer — [docs/xsteer.md](xsteer.md).
 | Профиль | Состав | Что в сборке |
 |---|---|---|
 | `base` | `CORE_SRC` | ядро: модель спеки, компилятор, демон, резолвер, виды `direct`, `interface`, `awg`, `block` и группы; криптографии нет |
-| `extended` | ядро, `XS_COMMON_SRC`, `EXT_ROUTER_SRC`, `PK_STATIC_SRC` | статическая полная сборка (телефон, стенды): ещё программы плагинов vless, xsteer, obfs и tgws (мост Telegram), стек туннеля, подписка, TLS на wolfSSL; на роутере те же файлы разложены по ядру и плагинам (ниже) |
+| `extended` | ядро, `XS_COMMON_SRC`, `EXT_ROUTER_SRC`, `PK_STATIC_SRC` | статическая полная сборка (телефон, стенды): ещё программы плагинов vless и xsteer, стек туннеля, подписка, TLS на wolfSSL; на роутере те же файлы разложены по ядру и плагинам (ниже) |
 | `server` | ядро, `XS_COMMON_SRC`, `EXT_SERVER_SRC` | хаб xsteer |
 | `android` | как `extended` | та же сборка с умолчанием платформы «телефон» (`-DSTEER_DEFAULT_PLATFORM=android`) |
 
@@ -60,7 +60,7 @@ global-dynamic): её загружают и dlopen'ом, вслед за .so-п�
 | `libsteer-wolfssl.so.<версия wolfSSL>` | `build/wolfssl/build.sh` | wolfSSL с нашими опциями и отпечаток сборки `steer_wolfssl_abi`; одна на ядро, net1 и мост tgws |
 | `libsteer-ngtcp2.so.<версия>-<серия>` | `build/ngtcp2/build.sh` | ngtcp2 с патчами Brutal и криптобэкендом wolfSSL (2.1.4); одна на резолвер ядра и net1 |
 | `plugins/net1/lib/libs2p-net.so.1` | `PROFILE_net1` | стек TUN, пул узлов, гео, транспорты, разбор ссылок, вторая копия TLS/REALITY/HTTP/2 и обёртки QUIC, основа стека (платформа, профиль, линия событий, `run`, JSON, `err`); wolfSSL и ngtcp2 — общие библиотеки ядра (`DT_NEEDED`, ось `compat.steer-crypto`, ниже) |
-| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer`, `warpbox` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` с `RUNPATH $ORIGIN/../../net1/lib`; `obfs` стека не берёт и с библиотеками steer не связан; `tgws` (мост Telegram, `PLUGINS_TLS`) — свой TLS 1.3/1.2 статически, wolfSSL — `libsteer-wolfssl.so` ядра (ось `steer-crypto`): net1 не отдаёт TLS-соединение, а стек туннелей мосту не нужен |
+| `plugins/<id>/bin/<id>` | `PROFILE_plug_<id>` | `vless`, `hysteria2`, `proxy`, `xsteer` — код протокола на `src/plugkit` (сторона плагина в API: {conf}, точка входа, файл состояния; модели спеки ядра нет) и `DT_NEEDED libs2p-net.so.1` с `RUNPATH $ORIGIN/../../net1/lib` |
 | `steerd` | `PROFILE_steerd` | демон, компилятор, резолвер, менеджер плагинов на `libsteer` |
 | `sing-box` плагина `box-connector` | `EXT_TLS_SRC` + исходники коннектора (`build/ext-build.sh --static`) | sing-box для podkop и forkop (репозиторий `steer-box-connector`): статически со своей копией TLS 1.3, REALITY, HTTP/2, корней, разбора `.srs` и wolfSSL, без `libsteer.so.<версия>` — плагину нельзя быть привязанным к версии ядра |
 
@@ -123,9 +123,8 @@ memfd. Состояние программа пишет в `<state>/plugin/<id>/
 **Упаковка.** Манифесты и схемы ключей — `plugins/<id>/` дерева; `build/pack-s2p.sh` собирает `.s2p` под
 архитектуру (`s2p build`, подпись — ключ `S2P_KEY`, без него тестовый) и семя
 `/usr/share/steer/seed/` в `steer-core` (`s2p index`): `net1`, `awg` (без файлов, `--arch all`) и
-плагины `PLUGINS_NET1` и `PLUGINS_STATIC` — `vless`, `hysteria2`, `proxy`, `xsteer`, `warpbox`, `obfs`.
-`tgws` (`PLUGINS_EXTENDED`) это дерево собирает, но в семя он не входит: архив собирает и подписывает
-репозиторий `splify2-extended-plugins`.
+плагины `PLUGINS_NET1` — `vless`, `hysteria2`, `proxy`, `xsteer`. `PLUGINS_STATIC`, `PLUGINS_TLS` и
+`PLUGINS_EXTENDED` с 2.8 пусты: `obfs`, `warpbox`, `recheck` и `tgws` убраны.
 
 **Семя после установки (2.1.4).** Архив семени нужен, пока плагина нет. После `install`, `update`, `ensure` и
 `migrate` менеджер снимает архивы тех плагинов, что стоят версией не ниже семени (`seed_prune`,
@@ -254,7 +253,7 @@ procd
        ├─ супервизор детей
        ├─ steer dnsd --table-fd 3                  ребёнок: файл steerd, argv[0] «…/steer»
        ├─ <id> <выход> --conf {conf}               ребёнок: программа плагина
-       │                                            (plugins/<id>/bin/<id>: vless, xsteer, obfs, tgws…)
+       │                                            (plugins/<id>/bin/<id>: vless, hysteria2, proxy, xsteer)
 steer <команда>          клиент: команды демона — в сокет; остальное и всё без демона — execv steerd
 steer-tools <команда>    ссылка на steerd: отвечает только на инструменты
 ```
@@ -338,9 +337,8 @@ src/
               программы плагина; pktun.c — ключи туннеля по подписке; pkjson.c — разбор JSON;
               pkembed.c — манифесты плагинов, вкомпилированных в бинарник телефона (порождает
               build/pkembed.sh). Модели спеки ядра в программах плагинов нет
-  modules/    main_vless.c, main_xsteer.c, main_obfs.c, main_hysteria2.c, main_proxy.c, main_warpbox.c,
-              main_tgws.c — таблицы подкоманд программ плагинов (PK_PROGRAM); мост tgws выпускает
-              репозиторий splify2-extended-plugins, его исходник здесь (plugins/tgws)
+  modules/    main_vless.c, main_xsteer.c, main_hysteria2.c, main_proxy.c — таблицы подкоманд программ
+              плагинов (PK_PROGRAM)
   net1/       s2pnet.c и s2pnet.h (версия ABI и отпечаток раскладки библиотеки net1), s2pcheck.c (сверка
               в программе плагина при запуске)
   tools/      aggregate.c (fit), srsread.c, output_file.c (запись результатов), hwid.c
@@ -367,8 +365,8 @@ src/
               hysteria2/ (клиент hysteria2 на QUIC — плагин hysteria2, docs/hysteria2.md)
               quic/ (quic.c, qcssl.c — обёртка над ngtcp2; qcdoq.c — шов DoQ резолвера)
               xsteer/ (xswire, xshake, xsepoch, xsconf, xslink, xsconn, xsroute, xsstream,
-              xsclient, xshook, xshub, xsadmin)   obfs/ (WG поверх поддельного TCP:
-              obfs.c — обфускатор, obfsmain.c — помощник и obfs-server)
+              xsclient, xshook, xshub, xsadmin)   obfs/ (obfs.c — поддельный TCP транспорта xsteer:
+              сборка и разбор сегментов, сырой сокет, правило против RST)
   third_party/libyaml (разбор YAML; файлы не правятся — суммы в UPSTREAM сверяет buildmatch)
 ```
 
@@ -380,7 +378,7 @@ src/
 `libsteer.so`; `src/daemon`, `src/dnsd`, `src/compile`, `src/pluginmgr`, `tools/aggregate.c`,
 `tools/srsread.c`, `tools/output_file.c`, `tls/urltls.c` — в `steerd`; `src/tunnel`, `src/proto/transport`, `sublink.c` и вторая
 копия TLS и QUIC — в `net1`; код протоколов (`proto/vless` с `tls/tlsprobe.c`, `proto/hysteria2`,
-`proto/proxy`, `proto/xsteer` без `xshub.c`, `proto/warp`, `proto/obfs`, `proto/tgws`) — в программы
+`proto/proxy`, `proto/xsteer` без `xshub.c`, `proto/obfs`) — в программы
 плагинов; `xshub.c` — только в хаб на VPS.
 
 Файлы `reality.c`, `tls13.c`, `vision.c`, `vless_proto.c`, `xswire.c`, `xshake.c`, `xsepoch.c`,
@@ -1061,7 +1059,7 @@ rules:                                # сверху вниз, выше — си
 - **Неизвестный ключ и ключ чужого вида — отказ**, каждый отказ — `файл:строка:столбец`. Ссылки по
   именам проверяются, круг в группах и в `over` — отказ.
 - **Ключи видов ядра** разбирает сам вид (`kind_ops.parse` над `struct out_keys` — один разбор на оба
-  формата): `conf` у awg; `obfs: { mode, server, listen }` у interface; `strategy` у вида DPI recheck
+  формата): `conf` у awg; `strategy` у вида DPI recheck
   (v1 `opts_file`); `ipv6` и `prefix` у выходов с IPv6 (раздел 4б). **Ключи видов плагинов** проверяются
   по схеме вида из манифеста (`steer.kinds[].keys`, например `plugins/vless/kinds/vless.schema.json`):
   у `kind: tunnel, protocol: vless` — `subscription` (v1 `sub_file`), `nodes`, `transport`; у xsteer —

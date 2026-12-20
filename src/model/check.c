@@ -48,41 +48,6 @@ int port_range_parse(const char *s, struct port_range *r) {
     return 0;
 }
 
-/* ---- обфускация ----------------------------------------------------------------------------
- *
- * `listen` обязателен и должен совпадать с `Endpoint` пира в /etc/config/network: это
- * единственное место, где две настройки обязаны знать друг о друге, и вывести одну из другой
- * движок не может — ключи и пиры не его. Несовпадение молчаливо: WireGuard шлёт в никуда, туннель
- * не поднимается, и причина не видна ниоткуда, кроме tcpdump. */
-int obfs_set(const char *name, const char *mode, const char *server, const char *listen,
-             struct out_obfs *ob, struct err *e) {
-    /* Отсутствующий mode — это сегодняшний единственный режим: спека, написанная до появления
-     * второго, обязана значить то же, что значила. Неизвестный — отказ, а не молчаливое
-     * «наверное, тот самый»: обфускация, которой нет, выглядит как рабочий выход, из которого
-     * не выходит ни один пакет. */
-    if (mode[0] && strcmp(mode, "wg-over-tcp") != 0)
-        return err_setc(e, "spec.obfs_mode", "outputs.%s: неизвестный obfs.mode (сейчас есть только wg-over-tcp)", name);
-    if (!server[0]) return err_setc(e, "spec.obfs_no_server", "outputs.%s: obfs нужен server вида адрес:порт", name);
-    if (obfs_split_hostport(server, ob->server, sizeof(ob->server), &ob->server_port) != 0)
-        return err_setc(e, "spec.obfs_server_form", "outputs.%s: obfs.server должен быть вида адрес:порт", name);
-    /* Имя, а не адрес — отказ. Имя пришлось бы разрешать, и разрешать его через тот самый DNS,
-     * который может идти в туннель, который поднимается через этот самый сервер. Управляющий
-     * слой резолвит один раз и кладёт сюда адрес — то же правило, что со списками: движок
-     * читает то, что ему положили. */
-    struct in_addr tmp;
-    if (inet_pton(AF_INET, ob->server, &tmp) != 1)
-        return err_setc(e, "spec.obfs_server_name", "outputs.%s: obfs.server должен быть адресом, а не именем", name);
-
-    if (!listen[0]) return err_setc(e, "spec.obfs_no_listen", "outputs.%s: obfs нужен listen — тот же адрес и порт, что в "
-                        "Endpoint пира WireGuard", name);
-    if (obfs_split_hostport(listen, ob->listen, sizeof(ob->listen), &ob->listen_port) != 0)
-        return err_setc(e, "spec.obfs_listen_form", "outputs.%s: obfs.listen должен быть вида адрес:порт", name);
-    if (inet_pton(AF_INET, ob->listen, &tmp) != 1)
-        return err_setc(e, "spec.obfs_listen_name", "outputs.%s: obfs.listen должен быть адресом, а не именем", name);
-    ob->on = 1;
-    return 0;
-}
-
 /* ---- подложка: `over` (v1: `via`) ---------------------------------------------------------
  *
  * Смысл поля — в блоке «подложка» в spec.h. Здесь — то, что обязано быть отказом, а не
@@ -171,7 +136,7 @@ static int over_check_run(const struct spec *sp, const char *w, int *bad, struct
         if (!out_over_capable(o)) {
             return err_setf(e, "spec.over_incapable",
                      "выход %.31s: %s есть только у выходов со своим соединением с сервером — "
-                     "туннели со своим сокетом, awg и interface с obfs; у kind=%s соединение открывает не ядро steer, "
+                     "туннели со своим сокетом и awg; у kind=%s соединение открывает не ядро steer, "
                      "и пустить его через другой выход нечем", o->name, w,
                      kind_of(o)->novia ? kind_of(o)->novia : out_kind_name(o));
         }

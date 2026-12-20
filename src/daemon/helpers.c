@@ -333,7 +333,6 @@ void helpers_merge(struct helper_set *s, const struct helper *fresh, size_t fn) 
         h[i].gone = 0;
         if (!changed || gone) continue;
         h[i].hy2_reselect = 0;
-        h[i].revive = 0;
         if (h[i].pid && !h[i].restart) {
             h[i].restart = 1;
             kill(h[i].pid, SIGTERM);
@@ -352,17 +351,15 @@ struct helper *helpers_exited(struct helper_set *s, pid_t pid, int st) {
         int64_t reselect_until = h->reselect_until_ms;
         h->reselect_until_ms = 0;
         h->pid = 0;
-        /* Погашен нами ради новых параметров (или по просьбе сторожа, supd_restart) — поднять
-         * сразу: это не падение, и ни пауза, ни её рост к нему не относятся. */
+        /* Погашен нами ради новых параметров — поднять сразу: это не падение, и ни пауза, ни её
+         * рост к нему не относятся. */
         if (h->restart) {
-            int rv = h->revive;
-            h->restart = h->revive = 0;
+            h->restart = 0;
             h->delay_ms = HELPERS_DELAY_MS;
             h->next_ms = 0;
             if (!h->gone)
                 fprintf(stderr, "steer[info] supervise: %s — %s, поднимаю заново\n",
-                        hname(h, nb, sizeof(nb)),
-                        rv ? "выход не отвечает" : "параметры выхода изменились");
+                        hname(h, nb, sizeof(nb)), "параметры выхода изменились");
             return h;
         }
         /* Проработал дольше минуты — пауза снова пять секунд. Эта пауза и ждётся сейчас, а

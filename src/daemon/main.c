@@ -360,9 +360,9 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < cfg.out_n; i++) {
             const char *k = out_kind_name(&cfg.out[i]);
             if (a.kind && strcmp(a.kind, k) != 0) continue;
-            /* --obfs — отдельный признак, а не вид: обфускация есть свойство выхода,
-             * и init-скрипту нужен именно список тех, кому поднимать процесс. */
-            if (a.obfs && !iface_obfs(&cfg.out[i])) continue;
+            /* --obfs — выходы с обфускацией WireGuard (ключ obfs у interface). Ключа с 2.8 нет, и список
+             * пуст; флаг принимается, потому что его зовёт splify2. */
+            if (a.obfs) continue;
             if (a.via) {
                 if (cfg.out[i].over[0]) printf("%s\t%s\n", cfg.out[i].name, cfg.out[i].over);
                 continue;

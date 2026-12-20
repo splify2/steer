@@ -10,7 +10,6 @@
  * котором плагин нужен (helper.when его манифеста); NULL — нужен всякому выходу вида. */
 static const struct { const char *kind, *key, *plugin; } CORE_EXT[] = {
     { "awg",       NULL,   "awg"  },   /* допуск, зависимости и UI вида awg */
-    { "interface", "obfs", "obfs" },   /* обфускатор WireGuard выходу interface с obfs */
 };
 #define CORE_EXT_N (sizeof(CORE_EXT) / sizeof(CORE_EXT[0]))
 
@@ -52,8 +51,11 @@ int pm_spec_plugins(const char *buf, size_t n, const char *name, const struct yn
         const struct ynode *o = ynode_val_at(outs, i);
         const char *k = str_of(ynode_get(o, "kind"));
         if (!k) continue;
-        /* Вид ядра: плагин — по правилу перечня, provides.kinds тут не в счёт (obfs записан там видом
-         * interface, но выходу interface без ключа obfs он не нужен). */
+        /* Вид ядра без плагина: provides.kinds семени тут не в счёт (семя 2.7 пишет видом interface
+         * плагин obfs, которого с 2.8 нет). */
+        if (!strcmp(k, "interface") || !strcmp(k, "direct") || !strcmp(k, "block") || !strcmp(k, "group"))
+            continue;
+        /* Вид ядра, который дополняет плагин: по правилу перечня. */
         if (pm_core_ext_kind(k)) {
             for (size_t j = 0; j < CORE_EXT_N; j++)
                 if (!strcmp(CORE_EXT[j].kind, k) && (!CORE_EXT[j].key || ynode_get(o, CORE_EXT[j].key)))

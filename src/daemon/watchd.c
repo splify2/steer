@@ -87,8 +87,7 @@
  * ЗДОРОВЬЕ ПОМОЩНИКОВ (демон ещё и с --supervise). Помощники — дети демона, и их состояние он
  * знает по событиям из трубы (helpers.h, helper_state_of). Проход берёт его отсюда — источник
  * здоровья помощника в памяти (fostate.h), — а не из файлов probe-* и xsteer-*.json, которые
- * помощники с трубой событий и не пишут; обфускатор выхода interface оживляется перезапуском в
- * супервизоре демона (supd_restart), а не сигналом экземпляру procd через ubus. Смена состояния
+ * помощники с трубой событий и не пишут. Смена состояния
  * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход без ожидания
  * стабилизации сети: упавший туннель не ждёт периода. Клиент vless, следящий за
  * узлом сам (up с watch), говорит down и о потерянном узле — и выход уходит в отказ или группа на
@@ -297,12 +296,8 @@ static int hmem_xsdev(struct fo_hsrc *hs, const char *dev, int *up, int *fresh) 
     return fo_hsrc_files.ops->xsdev(&fo_hsrc_files, dev, up, fresh);
 }
 
-static int hmem_restart(struct fo_hsrc *hs, const char *out, const char *cmd) {
-    return supd_restart(((struct fo_hmem *)hs)->d->sup, out, cmd);
-}
-
 static const struct fo_hsrc_ops hmem_ops = {
-    hmem_state, hmem_xsdev, hmem_restart, "процесс туннеля поднимет заново демон",
+    hmem_state, hmem_xsdev, "процесс туннеля поднимет заново демон",
 };
 
 

@@ -497,12 +497,6 @@ static struct jn *variant_node(const struct kind_ops *kd, int group, const char 
             jset_str(n, "const", proto);
             jset_str(n, "description", "Протокол туннеля.");
         }
-        /* interface носит подложку только с obfs: ключ имеет смысл, когда obfs записан. */
-        if (k->who == W_OVER && !(kd->caps & KC_OVER)) {
-            struct jn *a = jarr();
-            jpush_str(a, "obfs");
-            jset(n, "x-when-set", a);
-        }
         jset(props, k->key, n);
         int need = (k->flags & VF_REQUIRED) != 0;
         for (size_t r = 0; r < sizeof(KIND_RULE) / sizeof(KIND_RULE[0]); r++)

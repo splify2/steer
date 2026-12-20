@@ -150,13 +150,6 @@
 | `spec.no_version` | — | нет version: 2 |
 | `spec.no_version_yaml` | — | нет version: 2 — спека steer начинается с version: 2 (docs/spec-v2.md) |
 | `spec.not_prepared` | `1` | {1}: плагин ещё не подготовил выход. Примените конфигурацию заново (steer apply) |
-| `spec.obfs_listen_form` | `1` | outputs.{1}: obfs.listen должен быть вида адрес:порт |
-| `spec.obfs_listen_name` | `1` | outputs.{1}: obfs.listen должен быть адресом, а не именем |
-| `spec.obfs_mode` | `1` | outputs.{1}: неизвестный obfs.mode (сейчас есть только wg-over-tcp) |
-| `spec.obfs_no_listen` | `1` | outputs.{1}: obfs нужен listen — тот же адрес и порт, что в Endpoint пира WireGuard |
-| `spec.obfs_no_server` | `1` | outputs.{1}: obfs нужен server вида адрес:порт |
-| `spec.obfs_server_form` | `1` | outputs.{1}: obfs.server должен быть вида адрес:порт |
-| `spec.obfs_server_name` | `1` | outputs.{1}: obfs.server должен быть адресом, а не именем |
 | `spec.on_fail_bad` | `1`, `2` | {1}: «{2}» — нужен drop или direct |
 | `spec.on_fail_bad_zapret` | `1`, `2` | {1}: «{2}» — нужен drop, direct или zapret |
 | `spec.on_fail_phone` | `1` | {1}: zapret на телефоне нет — нужен drop или direct |
@@ -565,7 +558,6 @@
 | `supd.no_hello` | `plugin` | плагин {plugin} не назвал версию (первое сообщение — не hello, steer-api.md 2.1) |
 | `supd.no_plugin_program` | `1` | нет программы плагина {1} — переставить плагин |
 | `supd.out_removed` | — | выход убран из спеки |
-| `supd.restart_unresponsive` | — | перезапуск: выход не отвечает |
 | `supd.restart_params` | — | перезапуск: параметры выхода изменились |
 | `supd.exited` | `1` | процесс вышел (код {1}) |
 | `supd.killed` | `1` | процесс убит (сигнал {1}) |

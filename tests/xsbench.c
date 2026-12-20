@@ -50,6 +50,7 @@ int run_quiet(const char *const argv[]);
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
 #include "../src/proto/obfs/obfs.c"
+#define TH_PSH 0x08   /* убран из obfs.c вместе с клиентом obfs; стенд строит сегменты сам */
 #include "../src/proto/xsteer/xswire.h"
 #include "../src/proto/tls/tls13.h"
 

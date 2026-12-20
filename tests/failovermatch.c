@@ -296,18 +296,6 @@ static const struct kind_ops kind_t_vless = {
 #define OUT_XSTEER (&kind_t_xsteer)
 #define OUT_VLESS (&kind_t_vless)
 
-static int helper_allocs;
-static int test_helper(const struct spec *sp, const struct output *o, struct kind_helper *h) {
-    (void)sp; (void)o;
-    if (kind_helper_cmd(h, "obfs") || kind_helper_arg(h, "lo")) abort();
-    helper_allocs++;
-    return 0;
-}
-void __real_kind_helper_free(struct kind_helper *);
-void __wrap_kind_helper_free(struct kind_helper *h) {
-    if (h->cmd && !strcmp(h->cmd, "obfs")) helper_allocs--;
-    __real_kind_helper_free(h);
-}
 
 /* Спека — значение, а не глобалы (правило 6, docs/architecture.md, раздел 2): один экземпляр
  * на весь стенд, ровно как в других стендах модели. load_spec/registry_assign здесь мокнуты —
@@ -2383,14 +2371,11 @@ int main(int argc, char **argv) {
         state_read("restart-lo", rec, sizeof(rec));
         check("оживление: не ставим отметку перезапуска за супервизор", rec[0], 0);
 
-        struct kind_ops iface = *OUT_INTERFACE;
-        iface.helper = test_helper;
         out_set_wg("lo");
-        g_spec.out[0].kind = &iface;
+        g_spec.out[0].kind = OUT_INTERFACE;
         WG_RESET("wg -\n");
         tick(RULES_WITH, "blackhole default\n");
-        check("оживление: обфускатор перезапущен", cmd_seen("ubus call service"), 1);
-        check("оживление: параметры обфускатора освобождены", helper_allocs, 0);
+        check("оживление interface: помощника нет, ubus не зовётся", cmd_seen("ubus call service"), 0);
         /* То же, но после перезапуска туннель отвечает: выход остаётся на устройстве, запрета
          * нет, а маршрут в таблице цел — соединения не снимаются. */
         out_set_wg("lo");

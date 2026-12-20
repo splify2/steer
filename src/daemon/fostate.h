@@ -172,9 +172,6 @@ struct fo_hsrc_ops {
      * необязательны). Такой клиент — не ребёнок демона ни в каком режиме, и спрашивается его
      * файл xsteer-<устройство>.json у обоих источников. */
     int (*xsdev)(struct fo_hsrc *s, const char *dev, int *up, int *fresh);
-    /* Перезапустить помощника cmd выхода out (оживление обфускатора). 0 — перезапуск заказан;
-     * NULL или -1 — нечем, прежний путь: сигнал экземпляру procd через ubus. */
-    int (*restart)(struct fo_hsrc *s, const char *out, const char *cmd);
     /* Кто поднимет упавший процесс туннеля — для строки журнала при ожидании. */
     const char *respawn;
 };

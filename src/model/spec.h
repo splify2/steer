@@ -137,35 +137,12 @@ enum on_fail { FAIL_DROP, FAIL_DIRECT, FAIL_ZAPRET };
  * арене спеки ровно на members_n записей (group_members_alloc, kinds/group.c). Член группы —
  * именованный выход спеки: номер в group_cfg.members — его позиция в sp->out. */
 
-/* Обфускация транспорта выхода: WireGuard поверх поддельного TCP (см. obfs.c).
- *
- * Не отдельный вид выхода, а свойство существующего, и это не вкусовщина. Неизвестный
- * `kind` старый движок отвергает целиком (parse_outputs), то есть спека, записанная
- * новым интерфейсом, положила бы маршрутизацию на не обновлённом роутере; неизвестный
- * КЛЮЧ он пропускает (js_skip). Плюс по смыслу выход остаётся тем же интерфейсом —
- * меняется только то, чем его эндпоинт доставляется до сервера.
- *
- * Ключами WireGuard движок не владеет и владеть не должен: они живут в
- * /etc/config/network, а здесь лежит ровно то, что нужно обфускатору. */
-struct out_obfs {
-    int on;
-    char server[64];        /* адрес сервера обфускации, только литерал (см. obfs_set в check.c) */
-    int server_port;
-    /* Куда смотрит `Endpoint` пира WireGuard. По умолчанию 127.0.0.1: наружу этот порт
-     * торчать не должен — трафик к нему уже расшифрован для WireGuard. */
-    char listen[64];
-    int listen_port;
-};
-
 /* НАСТРОЙКИ ВИДОВ — по структуре на вид, в union внутри struct output (docs/architecture.md,
  * «Вид выхода»). Прежде все поля всех видов лежали рядом, и поле одного вида читал другой (путь
  * `conf` у awg жил в поле xsteer): у каждого вида теперь своё, и заполняет его только разбор его
  * модуля (src/kinds/<вид>.c). Читать поле чужого вида нельзя — там настройка того, чей это выход;
- * помощники видов ядра спрашивают свою настройку у вида (iface_obfs в kind.h). Вид плагина держит ключи по схеме
- * манифеста (struct plugin_out), а его помощник читает их из {conf}. */
-struct iface_cfg {
-    struct out_obfs obfs;
-};
+ * помощники видов ядра спрашивают свою настройку у вида. Вид плагина держит ключи по схеме
+ * манифеста (struct plugin_out), а его помощник читает их из {conf}. У interface своих ключей нет. */
 
 enum awg_mode { AWG_AUTO, AWG_USER, AWG_KERNEL };
 struct awg_cfg {
@@ -260,7 +237,6 @@ struct group_cfg {
  * YAML, — вид получает готовые значения (kind_ops.parse) и решает, что они значат; общий разбор
  * по битам kind_ops.keys отказывает ключу чужого вида. */
 struct out_keys {
-    struct out_obfs obfs;       /* obfs.on — ключ задан и разобран */
     char sub_file[256];
     char conf[256];
     char userspace[16];
@@ -378,7 +354,6 @@ struct output {
     const char *unavail_plugin;
     /* Настройка вида — ровно одна из этих, по kind. */
     union {
-        struct iface_cfg iface;
         struct awg_cfg awg;
         struct zapret_cfg zp;
         struct group_cfg grp;
@@ -1391,11 +1366,10 @@ void outputs_adopt_active(struct spec *sp);
 #define MAX_OVER_DEPTH 3
 
 /* Выход, у которого ЕСТЬ СВОЙ СОКЕТ НАВЕРХ, — только ему `over` и имеет смысл: метку ставит тот,
- * кто открывает соединение с сервером. vless и xsteer — наш процесс; interface с obfs — наш
- * обфускатор (его сырой сокет к серверу обфускации несёт UDP WireGuard); awg — ядро WireGuard,
+ * кто открывает соединение с сервером. vless и xsteer — наш процесс; awg — ядро WireGuard,
  * но настраивает его движок, и метку сокета туннеля он задаёт сам (WGDEVICE_A_FWMARK, src/kinds/awg.c).
  * Обычный interface — НЕТ: его сокет открывает ядро WireGuard по настройке netifd, и метку ему
- * ставить не нам. Бит KC_OVER: у interface он зависит от obfs и приходит из caps_of вида. */
+ * ставить не нам. */
 static inline int out_over_capable(const struct output *o) { return out_has_cap(o, KC_OVER); }
 
 /* Годится ли выход в подложки `over`: у него должны быть устройство и таблица маршрутизации, иначе

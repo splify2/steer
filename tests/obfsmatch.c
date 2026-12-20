@@ -268,26 +268,6 @@ int main(void) {
               (long)obfs_next_ack(0x10u, 0xFFFFFFF0u, 10));
     }
 
-    /* ---- разбор «адрес:порт» -------------------------------------------------- */
-    {
-        char host[64];
-        int port = 0;
-        check("адрес:порт разобран", 0, obfs_split_hostport("203.0.113.10:4567", host,
-                                                            sizeof(host), &port));
-        check_str("адрес:порт — адрес", "203.0.113.10", host);
-        check("адрес:порт — порт", 4567, port);
-        check("адрес без порта — отказ", -1,
-              obfs_split_hostport("203.0.113.10", host, sizeof(host), &port));
-        check("порт 0 — отказ", -1,
-              obfs_split_hostport("203.0.113.10:0", host, sizeof(host), &port));
-        check("порт больше 65535 — отказ", -1,
-              obfs_split_hostport("203.0.113.10:70000", host, sizeof(host), &port));
-        check("мусор вместо порта — отказ", -1,
-              obfs_split_hostport("203.0.113.10:80x", host, sizeof(host), &port));
-        check("пустой адрес — отказ", -1,
-              obfs_split_hostport(":4567", host, sizeof(host), &port));
-    }
-
     /* ---- опции в SYN: MSS и масштаб окна -------------------------------------
      *
      * Масштаб окна — не украшение. Без него conntrack по дороге ограничивает поток 64 КиБ в

@@ -613,24 +613,6 @@ uint32_t fakeip6_to4(const uint8_t a[16]) {
     return (v & FAKEIP_POOL_MASK) == FAKEIP_POOL_BASE ? v : 0;
 }
 
-/* «адрес:порт» → адрес и порт. Живёт здесь, а не в obfs.c, потому что нужен обоим:
- * парсеру спеки при чтении и обфускатору при разборе своих аргументов, а линкуются
- * они всегда вместе. Порт по последнему двоеточию — чтобы форма не мешала будущему
- * IPv6-литералу. */
-int obfs_split_hostport(const char *s, char *host, size_t hn, int *port) {
-    const char *colon = strrchr(s, ':');
-    if (!colon || colon == s) return -1;
-    size_t hl = (size_t)(colon - s);
-    if (hl + 1 > hn) return -1;
-    memcpy(host, s, hl);
-    host[hl] = '\0';
-    char *end = NULL;
-    long p = strtol(colon + 1, &end, 10);
-    if (!end || *end || p < 1 || p > 65535) return -1;
-    *port = (int)p;
-    return 0;
-}
-
 static int spec_defaults(struct spec *s) {
     /* Прежняя загрузка в этот же экземпляр (цикл демона) отдаётся здесь, а не оставляется на
      * вызывающего: спека владеет своими массивами (spec.h, «память спеки»). */

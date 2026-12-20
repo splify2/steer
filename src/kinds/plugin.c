@@ -418,7 +418,7 @@ static struct plugin_kind *kind_load(const struct plugin *pl, const struct ynode
         k->helper_cmd = strdup(cmd ? cmd : name);
         k->helper_argv_set = ynode_get(hn, "argv") != NULL;
         /* helper.when (manifest.md, kinds[]): помощник только у выходов, где записан этот ключ вида —
-         * так плагин даёт помощника виду ядра (impl: core): обфускатор выходу interface с obfs. */
+         * так плагин даёт помощника виду ядра (impl: core). */
         k->helper_when = xdup(m_str(hn, "when"));
         if (k->helper_when && !k->impl_core) {
             snprintf(why, wn, "вид %s: helper.when — только у вида ядра (impl: core); у своего вида помощник "
@@ -1899,16 +1899,7 @@ char *plugin_conf_json(const struct spec *sp, const struct output *o, const stru
     sb_str(&b, ",\"keys\":");
     const char *kj = out_plugin_keys(o);
     if (!kj && self_owned) kj = o->owner_keys;
-    char *ck = NULL;
-    size_t ckn = 0;
-    /* У выхода вида ядра (помощник от плагина, impl: core) ключи вида печатает сам вид. */
-    if (!kj && kind_of(o)->conf_keys) {
-        FILE *m = open_memstream(&ck, &ckn);
-        if (m) { kind_of(o)->conf_keys(m, o); fclose(m); }
-        kj = ck;
-    }
     sb_str(&b, kj && *kj ? kj : "{}");
-    free(ck);
     sb_str(&b, ",\"device\":");
     const char *device = out_has_device(o) ? o->device : "";
     if (self_owned && o->canonical_members) {
@@ -2130,20 +2121,6 @@ int plugin_svc_helper(const struct plugin_svc *sv, const struct spec *sp, struct
         if (kind_helper_env(h, be) != 0) return -1;
     }
     return 0;
-}
-
-const struct plugin_kind *plugin_core_ext(const char *kind, const char *key) {
-    ensure();
-    for (size_t i = 0; i < current.n; i++) {
-        if (!current.pl[i].enabled) continue;
-        for (size_t j = 0; j < current.pl[i].kind_n; j++) {
-            const struct plugin_kind *k = current.pl[i].kind[j];
-            if (k->impl_core && k->helper.prog && k->helper_when && !strcmp(k->name, kind) &&
-                !strcmp(k->helper_when, key))
-                return k;
-        }
-    }
-    return NULL;
 }
 
 static int plg_helper(const struct spec *sp, const struct output *o, struct kind_helper *h) {

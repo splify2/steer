@@ -385,9 +385,9 @@ $(BUILD)/specmatch-ext: tests/specmatch.c $(MODEL_KINDS) src/kinds/awg.c src/mod
 # Поддельный TCP проверяется в памяти: сборка и разбор сегмента, контрольные суммы и
 # арифметика номеров — чистые функции без сокетов, поэтому стенд не требует ни сети, ни
 # прав root. Циклы клиента и сервера сюда не входят намеренно — см. заголовок файла.
-$(BUILD)/obfsmatch: tests/obfsmatch.c src/proto/obfs/obfs.c src/proto/obfs/obfs.h src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS) src/model/spec.h
+$(BUILD)/obfsmatch: tests/obfsmatch.c src/proto/obfs/obfs.c src/proto/obfs/obfs.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c src/lib/jsonw.c src/lib/evline.c $(MODEL_KINDS)
+	$(CC) $(CFLAGS) -o $@ tests/obfsmatch.c
 
 $(BUILD)/awgconf-test.o: src/lib/awgconf.c tests/awgconf-test.h src/kinds/awg.h
 	@mkdir -p $(BUILD)
@@ -494,7 +494,7 @@ $(BUILD)/failovermatch: tests/failovermatch.c $(FAILOVERMATCH_SRC) src/daemon/da
                         src/daemon/failover_int.h src/daemon/fostate.h src/daemon/foprobe.h src/daemon/gaiw.h \
                         src/daemon/loop.h src/lib/rtnl.h src/model/spec.h src/lib/err.c $(FAILOVERMATCH_KINDS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=kind_helper_free,--wrap=loop_timer_set,--wrap=fospawn_start -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
+	$(CC) $(CFLAGS) -Wl,--wrap=rtnl_device_path,--wrap=rtnl_put_path,--wrap=rtnl_default_devs,--wrap=nfv_map_read,--wrap=nfv_map_write,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=loop_now_ms,--wrap=rtnl_main6_routes,--wrap=nfv_ifnames_write,--wrap=strdup,--wrap=loop_timer_set,--wrap=fospawn_start -o $@ tests/failovermatch.c $(FAILOVERMATCH_SRC) src/lib/err.c $(FAILOVERMATCH_KINDS) $(PLATFORM_SRC) -lpthread
 
 # Пауза перезапуска, планы и остановка помощников. С утечками стенда и
 # полученного по трубе плана разбирается отдельный прогон LeakSanitizer.

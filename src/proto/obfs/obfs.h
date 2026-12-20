@@ -75,7 +75,6 @@ uint32_t obfs_next_ack(uint32_t have, uint32_t seq, size_t plen);
 
 
 /* «адрес:порт» → адрес и порт. 0 — разобрано. */
-int obfs_split_hostport(const char *s, char *host, size_t hn, int *port);
 
 
 /* ---- сырой сокет, фильтры и правило против RST -----------------------------

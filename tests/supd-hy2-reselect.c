@@ -287,16 +287,13 @@ static void reloads(void) {
     teardown();
 
     /* Admin restarts already have their own reasons and do not require exit 0. */
-    for (int revive = 0; revive < 2; revive++) {
-        setup(); send_text(WIN); read_pipe();
-        if (revive) assert(!supd_restart(s, "hy", "hysteria2"));
-        else helpers_merge(f.set, &fresh, 1);
-        assert(terms == 1 && slot()->restart);
-        reap(SIGTERM, 0);
-        assert(!reselect);
-        assert(!strcmp(slot()->st.why_code, revive ? "supd.restart_unresponsive" : "supd.restart_params"));
-        teardown();
-    }
+    setup(); send_text(WIN); read_pipe();
+    helpers_merge(f.set, &fresh, 1);
+    assert(terms == 1 && slot()->restart);
+    reap(SIGTERM, 0);
+    assert(!reselect);
+    assert(!strcmp(slot()->st.why_code, "supd.restart_params"));
+    teardown();
     for (int readd = 0; readd < 2; readd++) {
         setup(); send_text(WIN); read_pipe();
         helpers_merge(f.set, NULL, 0);

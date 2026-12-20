@@ -25,10 +25,7 @@
  * каждого запуска: события прежнего экземпляра не спутать с событиями нового.
  *
  * СТОРОЖУ (демон ещё и с --watch) это состояние — источник здоровья выходов vless и xsteer
- * (fostate.h, watchd.c): смена up/down будит его внеочередным проходом (watchd_helper_changed), а
- * обфускатор выхода interface он оживляет не сигналом procd, а просьбой сюда — supd_restart:
- * помощник гасится и поднимается сразу, без паузы падения, с причиной «перезапуск: выход не
- * отвечает» у helper-down. Ход перебора узлов vless отсюда же берут status демона (в процессе,
+ * (fostate.h, watchd.c): смена up/down будит его внеочередным проходом (watchd_helper_changed). Ход перебора узлов vless отсюда же берут status демона (в процессе,
  * probe_source) и его дети (переменная STEER_PROBE_MEM) — файлов probe-* клиенты с трубой не пишут.
  *
  * РЕЗОЛВЕР НА ТАБЛИЦЕ. `steer dnsd --table-fd N`: спеку он не читает — таблицу доменных каналов
@@ -1854,8 +1851,6 @@ static void child_cb(struct loop *l, pid_t pid, int status, void *arg) {
             /* причина уже записана приговором модулю (mod_reject), а не «убит SIGTERM» */
         } else if (h->gone)
             why_set(&h->st, "supd.out_removed", NULL, "выход убран из спеки");
-        else if (h->restart && h->revive)
-            why_set(&h->st, "supd.restart_unresponsive", NULL, "перезапуск: выход не отвечает");
         else if (h->restart)
             why_set(&h->st, "supd.restart_params", NULL, "перезапуск: параметры выхода изменились");
         else if (WIFEXITED(status))
@@ -2163,29 +2158,6 @@ const struct helper_state *helper_state_of(const struct steerd *d, const char *o
         if (!h->table && !h->service && !h->gone && !strcmp(h->name, out)) return &h->st;
     }
     return NULL;
-}
-
-int supd_restart(struct supd *s, const char *out, const char *cmd) {
-    if (!s || s->stopping || !out || !cmd) return -1;
-    for (size_t i = 0; i < s->set.n; i++) {
-        struct helper *h = &s->set.h[i];
-        if (h->table || h->service || h->gone || strcmp(h->name, out) || strcmp(h->cmd, cmd)) continue;
-        if (h->pid) {
-            /* Уже гасится (новые параметры или прошлая просьба) — поднимется сразу и так. */
-            if (!h->restart) {
-                h->restart = 1;
-                h->revive = 1;
-                kill(h->pid, SIGTERM);
-            }
-        } else {
-            /* Ждёт паузы после падения — сторожу ждать её незачем: подъём сейчас. */
-            h->delay_ms = HELPERS_DELAY_MS;
-            h->next_ms = 0;
-            supd_kick(s);
-        }
-        return 0;
-    }
-    return -1;
 }
 
 /* ---- ход перебора узлов из памяти (probe.h) --------------------------------------------- */

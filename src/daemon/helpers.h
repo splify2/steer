@@ -13,7 +13,7 @@
  * его события демон держит по выходу в struct helper_state и рассылает подписчикам (helper-up,
  * helper-down, node — docs/ctl.md). Сторож демона (--watch вместе с --supervise) берёт здоровье
  * выходов vless и xsteer отсюда, а не из файлов probe-* и xsteer-*.json (helper_state_of, источник
- * здоровья помощника в fostate.h), и оживляет обфускатор перезапуском отсюда же (supd_restart). */
+ * здоровья помощника в fostate.h). */
 #ifndef STEER_HELPERS_H
 #define STEER_HELPERS_H
 
@@ -127,7 +127,6 @@ struct helper {
     long delay_ms;        /* пауза следующего перезапуска */
     int gone;             /* выход убран из спеки: не перезапускать */
     int restart;          /* погашен ради новых параметров: поднять сразу, без паузы */
-    int revive;           /* ...и не ради параметров, а по просьбе сторожа (supd_restart) */
     /* This PID only: expiry of the optional HY2 reselect hint. 0 = absent;
      * -1 = retired generation; never authorize its exit. */
     int64_t reselect_until_ms;
@@ -303,7 +302,6 @@ int supd_member_verdict(const struct steerd *d, const char *out);
 /* Сторож оживляет выход: перезапустить помощника cmd выхода out сразу, без паузы (живого — SIGTERM
  * и подъём, как выйдет; ждущего паузы — подъём сейчас). 0 — заказано; -1 — такого помощника у
  * демона нет. */
-int supd_restart(struct supd *s, const char *out, const char *cmd);
 
 /* Живое состояние помощников выхода name одной строкой JSON на помощника (команда сокета helper,
  * docs/ctl.md): процесс, up, причина последнего отказа, перезапуски; у vless — узел, у tgws —

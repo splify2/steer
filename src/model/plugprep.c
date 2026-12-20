@@ -209,8 +209,7 @@ static int plugin_conf_write_kind(const struct spec *sp, const struct output *o,
 }
 
 int plugin_conf_write(const struct spec *sp, const struct output *o) {
-    const struct plugin_kind *pk = iface_helper_kind(o);
-    return plugin_conf_write_kind(sp, o, pk ? pk : plugin_helper_kind(o));
+    return plugin_conf_write_kind(sp, o, plugin_helper_kind(o));
 }
 
 /* ---- подкоманды плагинов (steer-api.md, 4.3; manifest.md, commands[]) ------------------------------ */

@@ -1,10 +1,8 @@
 /* Виды ядра под impl: core и плагины выходов спеки для `steer plugin migrate` (src/pluginmgr/pmkind.c).
  *
- * Переход 2.0.5 → 2.1.0: манифест obfs объявляет вид ядра interface с impl: core (помощник по ключу obfs,
- * helper.when), а менеджер принимал impl: core только у awg — установка obfs отказывала «вида interface
- * ядро не знает». И migrate ставил obfs всякой спеке с выходом interface: индекс семени пишет obfs в
- * provides.kinds видом interface. Здесь — оба случая: манифесты дерева (plugins/<id>/plugin.json)
- * проходят проверку impl: core, а плагин obfs migrate берёт только выходу interface с obfs. */
+ * impl: core есть только у awg (плагин obfs с помощником вида interface убран в 2.8). migrate ставит
+ * плагин по виду выхода: awg — всякому awg, interface — ничего, даже если в индексе семени у
+ * какого-то плагина записан вид interface. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +58,8 @@ static const char *want_for(const struct ynode *plugins, const char *spec) {
     return a.s;
 }
 
-/* Индекс семени — как его пишет s2p index: у obfs вид interface в provides.kinds. */
+/* Индекс семени — как его пишет s2p index. Старый obfs с видом interface — для проверки, что interface
+ * плагина не тянет. */
 static const char SEED[] =
     "{\"plugins\":{"
     "\"awg\":{\"versions\":[{\"version\":\"2.1.0\",\"provides\":{\"kinds\":[\"awg\"]}}]},"
@@ -73,7 +72,7 @@ static const char SEED[] =
 int main(void) {
     /* ---- impl: core: какие виды плагин может дополнить ---- */
     check("impl: core у awg", 1, pm_core_ext_kind("awg"));
-    check("impl: core у interface (помощник obfs)", 1, pm_core_ext_kind("interface"));
+    check("impl: core у interface — нельзя (obfs убран)", 0, pm_core_ext_kind("interface"));
     check("impl: core у direct — нельзя", 0, pm_core_ext_kind("direct"));
     check("impl: core у протокола tunnel:vless — нельзя", 0, pm_core_ext_kind("tunnel:vless"));
     check("impl: core у неизвестного вида — нельзя", 0, pm_core_ext_kind("nosuch"));
@@ -113,11 +112,8 @@ int main(void) {
     check("индекс семени разобран", 1, sd != NULL);
     const struct ynode *plugins = ynode_get(ydoc_root(sd), "plugins");
 
-    check_str("interface без obfs — obfs не нужен", "",
+    check_str("interface — плагин не нужен", "",
               want_for(plugins, "version: 2\noutputs:\n  wg0: { kind: interface, device: wg0 }\n"));
-    check_str("interface с obfs — obfs", "obfs",
-              want_for(plugins, "version: 2\noutputs:\n  wg0:\n    kind: interface\n    device: wg0\n"
-                                "    obfs: { server: 192.0.2.1:443, listen: 127.0.0.1:51821 }\n"));
     check_str("awg — плагин awg", "awg", want_for(plugins, "version: 2\noutputs:\n  a: { kind: awg, conf: /etc/a.conf }\n"));
     check_str("tunnel по протоколу — из provides.kinds", "vless,proxy",
               want_for(plugins, "version: 2\noutputs:\n  v: { kind: tunnel, protocol: vless, subscription: /x }\n"
@@ -131,9 +127,9 @@ int main(void) {
               want_for(plugins, "version: 2\noutputs:\n  t: { kind: tgws, domain: ex.co.uk }\n"));
     check_str("direct и block — ничего", "",
               want_for(plugins, "version: 2\noutputs:\n  d: { kind: direct }\n  b: { kind: block }\n"));
-    check_str("спека JSON: interface без obfs и с obfs", "obfs",
+    check_str("спека JSON: awg и interface", "awg",
               want_for(plugins, "{\"version\":2,\"outputs\":{\"a\":{\"kind\":\"interface\",\"device\":\"wg0\"},"
-                                "\"b\":{\"kind\":\"interface\",\"device\":\"wg1\",\"obfs\":{\"server\":\"192.0.2.1:443\"}}}}"));
+                                "\"b\":{\"kind\":\"awg\",\"conf\":\"/etc/b.conf\"}}}"));
     check_str("неизвестный вид без плагина — ничего", "", want_for(plugins, "version: 2\noutputs:\n  x: { kind: nosuch }\n"));
     check_str("спека не разобралась — отказ", "<отказ разбора>", want_for(plugins, "outputs: [\n"));
     ydoc_free(sd);

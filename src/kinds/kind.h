@@ -24,7 +24,6 @@ struct output;
 struct spec;
 struct err;
 struct out_keys;
-struct out_obfs;
 struct group_cfg;
 struct plugin_kind;
 /* Дерево ruleset (src/lib/ir.h). Объявлено ради поля emit ниже: заголовок дерева подключают
@@ -68,7 +67,6 @@ enum kind_cap {
  * расширенного вида у чужого выхода («stream есть только у kind=xsteer»). Бит говорит, чей ключ:
  * у выхода другого вида такой ключ — отказ. */
 enum kind_key {
-    KK_OBFS   = 1 << 0,
     KK_STREAM = 1 << 1,
     KK_OPTS   = 1 << 2,
     KK_NODES  = 1 << 4,
@@ -79,7 +77,7 @@ enum kind_key {
 };
 
 /* Помощник выхода — процесс, который поднимает супервизор (daemon/helpers.c: `steer supervise` и
- * демон с --supervise). cmd — подкоманда движка («vless», «xsteer», «obfs», «tgws») или имя
+ * демон с --supervise). cmd — подкоманда движка («vless», «xsteer») или имя
  * помощника-программы, sig — подпись того, что помощник читает из спеки при
  * старте: супервизор кладёт в неё начальное значение FNV, вид подмешивает свои поля
  * (kind_sig_mix), общий код — цель `via`. */
@@ -149,8 +147,8 @@ struct kind_ops {
      * «outputs.<имя>: »). У такой записи остальные поля пусты. */
     const char *absent;
 
-    /* Свойства, которые зависят не только от вида, но и от настройки выхода (interface с obfs
-     * умеет via). Складываются с caps. */
+    /* Свойства, которые зависят не только от вида, но и от настройки выхода (группа — от членов).
+     * Складываются с caps. */
     unsigned (*caps_of)(const struct output *);
 
     /* ---- тексты, которые общий код печатает о виде ---- */
@@ -216,9 +214,6 @@ struct kind_ops {
     /* ---- помощник ---- */
     /* 0 — выходу нужен помощник, h заполнен; -1 — не нужен. */
     int (*helper)(const struct spec *sp, const struct output *o, struct kind_helper *h);
-    /* Ключи вида объектом JSON — для {conf} помощника, которого виду ядра даёт плагин (impl: core,
-     * steer-api.md, 1.4: output.keys). NULL — ключей в {conf} нет. */
-    void (*conf_keys)(FILE *f, const struct output *o);
 };
 
 /* ---- реестр (kind.c) ---- */
@@ -259,7 +254,7 @@ int out_is_block(const struct output *o);
 /* ИМЕНА ВИДОВ ДЛЯ СТЕНДОВ — только для стендов (tests/specmatch.c, tests/failovermatch.c), которым
  * нужно собрать выход конкретного вида, не читая спеку: `g_spec.out[0].kind = OUT_INTERFACE`.
  * Общий код вида не сравнивает — он спрашивает kind_of(o)->caps или конкретную функцию вида
- * (iface_obfs и соседи ниже). Вне src/kinds и стендов эти имена ловит
+ * (iface_missing_gateway и соседи ниже). Вне src/kinds и стендов эти имена ловит
  * tests/buildmatch.sh. */
 #define OUT_DIRECT    (&kind_direct)
 #define OUT_INTERFACE (&kind_interface)
@@ -399,9 +394,5 @@ const char *group_why_name(int why);
 int iface_missing_gateway(const struct output *o, int fam);
 /* Выход interface на устройстве с ARP — трафик через шлюз из main, есть он сейчас или нет. */
 int iface_via_gateway(const struct output *o);
-
-/* interface: обфускация транспорта или NULL, если её нет (или выход не interface). */
-const struct out_obfs *iface_obfs(const struct output *o);
-const struct plugin_kind *iface_helper_kind(const struct output *o);
 
 #endif

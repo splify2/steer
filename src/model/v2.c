@@ -732,23 +732,6 @@ static int tags_match(struct tag_list a, struct tag_list b) {
 
 /* ---- outputs ------------------------------------------------------------------------------ */
 
-static int p_obfs(struct v2 *x, const struct ynode *n, const char *name, struct out_obfs *ob) {
-    char where[64];
-    snprintf(where, sizeof(where), "outputs.%s.obfs", name);
-    if (want_map(x, n, where) || keys_known(x, n, where, V2S_OBFS)) return -1;
-    const char *v[3] = { "", "", "" };
-    /* mode, server, listen — в порядке таблицы ключей (obfs_set берёт их в этом порядке). */
-    for (size_t i = 0; i < 3; i++) {
-        const char *kn = v2key_name_at(V2S_OBFS, i);
-        const struct ynode *it = ynode_get(n, kn);
-        char w[96];
-        snprintf(w, sizeof(w), "%s.%s", where, kn);
-        if (it && str_of(x, it, w, &v[i])) return -1;
-        if (strlen(v[i]) > 79) return fail(x, it, "spec.too_long_79", "%s: длиннее 79 байт", w);
-    }
-    if (obfs_set(name, v[0], v[1], v[2], ob, x->e) != 0) return wrap(x, n);
-    return 0;
-}
 
 /* Место в семи массивах узлов выходов на n выходов; -1 — нехватка памяти. */
 static int v2_room(struct v2 *x, size_t n) {
@@ -1126,9 +1109,7 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
         }
         if (!v2key_applies(kkey, kd, group))
             return fail(x, kk, "spec.key_owner_only", "%s: ключ %s есть только у %s", where, ks, kkey->owner);
-        if (!strcmp(ks, "obfs")) {
-            if (p_obfs(x, v, o.name, &k.obfs)) return -1;
-        } else if (!strcmp(ks, "userspace")) {
+        if (!strcmp(ks, "userspace")) {
             if (str_of(x, v, w, &sv)) return -1;
             if (strlen(sv) >= sizeof k.userspace || !*sv)
                 return fail(x, v, "spec.awg_mode", "%s: нужен auto, required или off", w);

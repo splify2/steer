@@ -121,20 +121,12 @@ static const struct v2key T[] = {
       .pat = CC_PAT, .when = "pick=latency|order", .who = W_GROUP, .owner = "kind: group" },
 
     /* ---- outputs: ключи видов (KK_*) ---------------------------------------------------- */
-    { V2S_OUT, "obfs", VT_OBJ, 0, "WireGuard поверх поддельного TCP.", NULL, "{\"server\": \"192.0.2.1:443\", \"listen\": \"127.0.0.1:51821\"}",
-      .sub = V2S_OBFS, .who = W_KK, .kk = KK_OBFS, .owner = "kind: interface" },
     { V2S_OUT, "userspace", VT_STR, 0, "Исполнение туннеля. auto выбирает доступный модуль, на Android всегда userspace.",
       "\"auto\"", "\"required\"", "auto|required|off", .who = W_KK, .kk = KK_USERSPACE, .owner = "kind: awg" },
     { V2S_OUT, "conf", VT_STR, VF_PATH, "Файл настройки в стиле wg; без ключа {etc}/<вид>/<имя>.conf.", NULL,
       "\"awg/x.conf\"", .who = W_KK, .kk = KK_CONF, .owner = "kind: awg" },
     { V2S_OUT, "strategy", VT_STR, VF_PATH, "Файл стратегии обхода DPI.", NULL, "\"recheck/strategy.json\"",
       .who = W_KK, .kk = KK_OPTS, .owner = "kind: recheck" },
-
-    /* ---- obfs --------------------------------------------------------------------------- */
-    { V2S_OBFS, "mode", VT_STR, 0, "Режим: WireGuard поверх поддельного TCP.", "\"wg-over-tcp\"", "\"wg-over-tcp\"",
-      "wg-over-tcp" },
-    { V2S_OBFS, "server", VT_STR, VF_REQUIRED, "Сервер обфускации: адрес:порт литералом.", NULL, "\"192.0.2.1:443\"" },
-    { V2S_OBFS, "listen", VT_STR, VF_REQUIRED, "Локальный адрес:порт обфускатора литералом: тот же, что в Endpoint пира WireGuard.", NULL, "\"127.0.0.1:51821\"" },
 
     /* ---- dns ---------------------------------------------------------------------------- */
     { V2S_DNS, "mode", VT_STR, 0, "Режим доменных правил без своего resolve: поддельные адреса или настоящие.",
@@ -243,8 +235,7 @@ int v2key_applies(const struct v2key *k, const struct kind_ops *kd, int group) {
     case W_FAIL: return group || (caps & (KC_DEVICE | KC_MARK)) != 0;
     case W_IPV6: return group || (caps & KC_IPV6) != 0;
     case W_PREFIX: return !group && (caps & KC_IPV6) && (caps & KC_DEVICE) && !(caps & KC_TCP_REDIR);
-    /* interface несёт подложку только с obfs (kind_ops.caps_of): ключ ему принадлежит, а смысл
-     * имеет при obfs. */
+    /* Вид, у которого подложка зависит от настройки выхода (kind_ops.caps_of), ключ принимает. */
     case W_OVER: return !group && ((caps & KC_OVER) || kd->caps_of);
     case W_DEVICE: return !group && (caps & KC_DEVICE) != 0;
     case W_GROUP: return group;

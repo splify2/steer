@@ -11,7 +11,7 @@
  * которого нет, — «недоступный» (kind_unavail): его выход живёт по on_fail, остальное работает
  * (steer-api.md, 3.5); apply и check отказывают с причиной «нужен плагин X» (X — из индекса семени).
  * Виды ядра (interface, awg…) плагин может дополнить: допуск (impl: core) и помощник по ключу вида
- * (helper.when — обфускатор у interface с obfs).
+ * (helper.when).
  *
  * Поиск читает последнее опубликованное поколение. Ранее выданные указатели (в том числе
  * plugin_out.pk из живой спеки) остаются годными до конца процесса и после перечитывания. */
@@ -239,9 +239,6 @@ void plugin_owner_status(FILE *out, const struct output *o);
 /* Помощник выхода от вида плагина pk: программа плагина с раскрытым argv, {conf} и подпись. 0 / -1. */
 int plugin_kind_helper(const struct plugin_kind *pk, const struct spec *sp, const struct output *o,
                        struct kind_helper *h);
-/* Помощник, которого плагин даёт виду ЯДРА (kinds[] с impl: core и helper.when, manifest.md): запись
- * включённого плагина для вида kind и ключа key; NULL — такого плагина нет. */
-const struct plugin_kind *plugin_core_ext(const char *kind, const char *key);
 
 /* Службы включённых плагинов в порядке реестра (по id плагина, затем по порядку манифеста). */
 size_t plugin_svc_n(void);

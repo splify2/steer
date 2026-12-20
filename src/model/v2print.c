@@ -391,17 +391,6 @@ static int output_flow(FILE *f, struct err *e, const struct output *o, const str
         if (kk.userspace[0]) fs(&w, "userspace", kk.userspace);
         if (kk.conf[0]) fpath(&w, "conf", kk.conf);
         if (kk.opts_file[0]) fpath(&w, "strategy", kk.opts_file);
-        if (kk.obfs.on) {
-            char sv[96], lv[96];
-            snprintf(sv, sizeof(sv), "%s:%d", kk.obfs.server, kk.obfs.server_port);
-            snprintf(lv, sizeof(lv), "%s:%d", kk.obfs.listen, kk.obfs.listen_port);
-            fk(&w, "obfs");
-            struct flow ow = { f, 0 };
-            fputs("{ ", f);
-            fs(&ow, "server", sv);
-            fs(&ow, "listen", lv);
-            fputs(" }", f);
-        }
     }
     if (o->over[0]) fs(&w, "over", o->over);
     if (o->on_fail != FAIL_DROP) fs(&w, "on_fail", on_fail_name(o->on_fail));
