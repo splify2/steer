@@ -75,7 +75,6 @@ LIBSTEER_1 {
     group_latency_score;
     group_latency_why;
     group_mark_chain;
-    group_named;
     group_pick_name;
     group_set_name;
     group_set_name_extra;

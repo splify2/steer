@@ -12,7 +12,7 @@
  *   autoupdate <id> on|off
  *   repo list | repo add <url> <номер ключа> [--key-file F] (иначе ключ — stdin) | repo del <имя>
  *   ensure <id>…                     поставить недостающие (без сети — из семени)
- *   migrate                          плагины по спеке и по прежним пакетам модулей, из семени (переход на 2.1)
+ *   migrate                          плагины по спеке из семени (postinst ядра; без спеки — default: true)
  *   job <номер>                      ход и итог задания (install/update с --job)
  *
  * Ответ с --json — объект в stdout; отказ — {"ok":false,"error":…} в stdout, те же слова в stderr, код 1.
@@ -1194,32 +1194,14 @@ static void seed_prune(struct pm_ctx *x) {
     ydoc_free(d);
 }
 
-/* `steer plugin migrate`: плагины, которых требует спека человека, и те, что стояли пакетами
- * (migrate.json, его пишет pre-upgrade/preinst steer-core 2.1); при первой установке — все `default: true`
- * индекса семени. Работает без демона; неудача одного плагина остальные не останавливает. */
+/* `steer plugin migrate`: плагины, которых требует спека человека; без спеки (первая установка) — все
+ * `default: true` индекса семени. Работает без демона; неудача одного плагина остальные не останавливает. */
 static int cmd_migrate(struct pm_ctx *x) {
     struct pm_err e = {0};
     /* Новое ядро — новая проверка: пометки «ядро не перечитало плагины» прежних версий снимаются. */
     if (pm_bad_clear_reload(&x->st)) pm_state_save(&x->st, &e);
     struct idset want = {0};
     int have_spec = 0;
-    char *mj = pm_path(pm_etc(), "migrate.json");
-    int have_mj = 0;
-    struct ydoc *md = pm_json_load(mj, &e);
-    if (md) {
-        have_mj = 1;
-        const struct ynode *pk = ynode_get(ydoc_root(md), "packages");
-        for (size_t i = 0; i < ynode_len(pk); i++) {
-            const struct ynode *c = ynode_at(pk, i);
-            if (!yn_is_str(c) || strncmp(c->str, "steer-", 6)) continue;
-            const char *m = c->str + 6;
-            /* obfs, tgws и warpbox с 2.8 не выпускаются: прежние пакеты их — не повод ставить плагин. */
-            if (!strcmp(m, "extended")) { idset_add(&want, "vless"); idset_add(&want, "xsteer"); }
-            else if (strcmp(m, "tgws") && strcmp(m, "obfs") && strcmp(m, "warpbox") && strcmp(m, "core") &&
-                     strcmp(m, "box-connector")) idset_add(&want, m);
-        }
-        ydoc_free(md);
-    }
     char *ip = pm_path(pm_seed(), "index.json");
     struct ydoc *idx = pm_json_load(ip, &e);
     free(ip);
@@ -1228,7 +1210,6 @@ static int cmd_migrate(struct pm_ctx *x) {
         if (idx) ydoc_free(idx);
         for (size_t i = 0; i < want.n; i++) free(want.v[i]);
         free(want.v);
-        free(mj);
         return failc(x, "plugin.seed_no_index", NULL, "в семени нет индекса: нечего ставить");
     }
     /* Плагины по выходам спеки: протоколы — по provides.kinds семени, виды ядра — по правилу pmkind.c
@@ -1239,7 +1220,7 @@ static int cmd_migrate(struct pm_ctx *x) {
         spec_plugins("/etc/steer/spec.yaml", plugins, &want, &have_spec);
         spec_plugins("/etc/steer/spec.json", plugins, &want, &have_spec);
     }
-    if (!have_spec && !have_mj)
+    if (!have_spec)
         for (size_t i = 0; i < ynode_len(plugins); i++)
             if (yn_bool(ynode_val_at(plugins, i), "default", 0)) idset_add(&want, ynode_key_at(plugins, i)->str);
     /* Только то, что есть в индексе семени. Плагин, которого выходам спеки не хватает, а в семени нет
@@ -1299,12 +1280,6 @@ static int cmd_migrate(struct pm_ctx *x) {
     free(bad.v);
     for (size_t i = 0; i < want.n; i++) free(want.v[i]);
     free(want.v);
-    if (have_mj && !nfail && !x->install_degraded) {
-        char *dn = pm_path(pm_etc(), "migrate.done.json");
-        rename(mj, dn);
-        free(dn);
-    }
-    free(mj);
     present_free(present, np);
     pm_result_free(&all);
     ydoc_free(idx);

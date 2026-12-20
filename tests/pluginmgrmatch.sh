@@ -789,9 +789,8 @@ check "снятый плагин без сети: архива в семени �
 has "  причина: нужна сеть" "нужна сеть" "$o"
 # Новый пакет ядра кладёт семя заново (seed_put): переход ниже идёт по нему.
 seed_put() { cp repo/index.json repo/index.json.sig seed/; cp repo/net1/1.2.0/net1-1.2.0-all.s2p repo/foo/1.3.0/foo-1.3.0-all.s2p seed/; }
-# migrate (переход 2.0.x → 2.1, migration-2.1.md, 3.3): плагины — по видам выходов спеки и по прежним пакетам модулей
-# (migrate.json), из семени без сети; `steer-tgws` пакетом остаётся и плагином не ставится; готовый переход
-# получает имя migrate.done.json.
+# migrate (postinst ядра): плагины — по видам выходов спеки, из семени без сети. Список прежних пакетов модулей
+# (migrate.json перехода 2.0 → 2.1) с 2.8 не читается.
 P remove foo --force --json >/dev/null 2>&1; P remove net1 --force --json >/dev/null 2>&1
 seed_put
 printf 'version: 2\noutputs:\n  d: { kind: direct }\n  f: { kind: tunnel, protocol: foo, subscription: /x }\n' > mspec.yaml
@@ -801,24 +800,21 @@ check "migrate по спеке: плагин вида tunnel:foo и его net1 
 P remove foo --force --json >/dev/null 2>&1; P remove net1 --force --json >/dev/null 2>&1
 seed_put
 printf 'version: 2\noutputs:\n  d: { kind: direct }\n' > mspec0.yaml
-printf '{"packages":["steer-foo","steer-tgws"]}\n' > etc/migrate.json
+printf '{"packages":["steer-foo"]}\n' > etc/migrate.json
 o="$(STEER_SPEC="$T/mspec0.yaml" P migrate --json 2>err.txt)"; rc=$?
-check "migrate по прежним пакетам: steer-foo → плагин foo, steer-tgws пропущен" "0 net1:seed,foo:seed" \
-    "$rc $(printf '%s\n' "$o" | jq_ '",".join(x["id"]+":"+x["from"] for x in d["installed"])')"
-check "  готовый переход: migrate.done.json есть, migrate.json нет" "yes no" \
-    "$([ -f etc/migrate.done.json ] && echo yes || echo no) $([ -f etc/migrate.json ] && echo yes || echo no)"
+check "migrate: migrate.json прежних пакетов не читается — спеке плагины не нужны" "0 []" \
+    "$rc $(printf '%s\n' "$o" | jq_ 'str(d["installed"])')"
+rm -f etc/migrate.json
+o="$(STEER_SPEC="$T/mspec.yaml" P migrate --json 2>/dev/null)"
 o="$(STEER_SPEC="$T/mspec.yaml" P migrate --json 2>/dev/null)"
 check "повторный migrate ничего не ставит" "[] ['foo', 'net1']" "$(printf '%s\n' "$o" | jq_ 'str(d["installed"])+" "+str(d["present"])')"
 # Выход вида официального плагина, которого в семени нет (tgws — из репозитория splify2-extended-plugins): migrate
 # его не ставит (переход идёт без сети), неудачей не считает и говорит, что сделать; переход завершается.
 printf 'version: 2\noutputs:\n  d: { kind: direct }\n  tg: { kind: tgws, domain: ex.co.uk, on_fail: drop }\n' > mspec_tg.yaml
-printf '{"packages":["steer-tgws"]}\n' > etc/migrate.json
 o="$(STEER_SPEC="$T/mspec_tg.yaml" P migrate --json 2>err.txt)"; rc=$?
 check "migrate: выход tgws без плагина в семени — не неудача, ставить нечего" "0 []" \
     "$rc $(printf '%s\n' "$o" | jq_ 'str(d["installed"])')"
 check "  и говорит, что сделать" "1" "$(grep -c 'поставьте плагин tgws (steer plugin install tgws, нужна сеть)' err.txt)"
-check "  переход завершён" "yes no" \
-    "$([ -f etc/migrate.done.json ] && echo yes || echo no) $([ -f etc/migrate.json ] && echo yes || echo no)"
 # migrate обновляет стоящие плагины из семени: версия семени выше стоящей — ставится (net1 1.2.0 → 1.3.0), та же —
 # нет; плагин из чужого репозитория не трогается.
 mk net1 1.3.0 ''
@@ -854,7 +850,6 @@ PY
 STEER_SPEC="$T/mspec.yaml" P migrate --json >/dev/null 2>&1
 check "migrate: пометка с ошибкой перечитывания снята, чужая осталась" "['9.9.8']" \
     "$(jq_ 'str(sorted(d["plugins"]["foo"].get("bad_versions", {})))' < etc/state.json)"
-rm -f etc/migrate.done.json
 check "migrate: семя обновлённой net1 снято после установки" "no" "$([ -e seed/net1-1.3.0-all.s2p ] && echo yes || echo no)"
 cp repo/foo/1.3.0/foo-1.3.0-all.s2p seed/
 printf 'X' | dd of=seed/foo-1.3.0-all.s2p bs=1 seek=200 conv=notrunc 2>/dev/null

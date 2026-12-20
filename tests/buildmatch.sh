@@ -358,40 +358,34 @@ check "выпуск без ключей из секретов не начина�
 # их никто не обновит. Пакет собирается в обоих форматах из одного дерева файлов, и
 # забыть один формат легко — он ничего не ломает в сборке, просто половина устройств
 # остаётся без пакета. Поэтому оба вида упаковки сверяются здесь по составу.
-# Пакетов на архитектуру семь (steer-core, пять модулей и мета-пакет steer-extended), и обе
-# упаковки для всех идут через ОДНУ функцию pack в build.sh (apk mkpkg и mk_ipk из одного
-# дерева): забыть формат у одного пакета из семи нельзя, не забыв его у всех. Поэтому
-# сверяется, что каждый пакет упаковывается и что функция зовёт оба формата.
-for pkg in steer-core steer-extended; do
-    check "build.sh упаковывает $pkg" "1" "$(grep -c "^ *pack $pkg " build.sh)"
-done
+# Пакет на архитектуру один (steer-core), обе упаковки идут через функцию pack в build.sh (apk
+# mkpkg и mk_ipk из одного дерева). Сверяется, что он упаковывается и что функция зовёт оба формата.
+check "build.sh упаковывает steer-core" "1" "$(grep -c "^ *pack steer-core " build.sh)"
+check "build.sh: других пакетов нет (раскладки 2.0 и мета-пакета steer-extended нет)" "1" "$(grep -c '^ *pack ' build.sh)"
 # Раскладка: библиотеки — внутри steer-core, отдельных пакетов libsteer и libsteer-wolfssl нет
 # (иначе у ядра и у библиотек снова было бы по имени, которое надо держать в одной версии).
 check "отдельных пакетов библиотек нет" "0" \
     "$(grep -c '^ *pack libsteer' build.sh)"
 check "библиотеки ядра (libsteer, wolfSSL, ngtcp2) кладутся в корень steer-core" "1" \
     "$(grep -c 'cp "\$libs"/libsteer.so.\* "\$libs"/libsteer-wolfssl.so.\* "\$libs"/libsteer-ngtcp2.so.\* "\$root/usr/lib/"' build.sh)"
-check "модуль не несёт библиотек ядра" "0" \
-    "$(sed -n '/^    for m in \$_modlist/,/^    done/p' build.sh | grep -c 'libsteer')"
 # Миграция со старых пакетов: provides и replaces имени steer, конфликт с steer, libsteer и
 # libsteer-wolfssl — в обоих форматах (apk: `!имя` в depends, opkg: Conflicts).
 check "steer-core заменяет и вытесняет steer, libsteer, libsteer-wolfssl" "1 1" \
     "$(grep -c '^    _old="steer libsteer libsteer-wolfssl"$' build.sh) $(grep -c 'steer "\$_old" "\$_old \$_mods" "\$_mods"$' build.sh)"
-# Раскладка 2.1: steer-core берёт имена прежних пакетов протоколов, моста steer-tgws и мета-пакета
-# (migration-2.1.md, 2): мост — плагин tgws.
-check "steer-core 2.1 заменяет пакеты протоколов, steer-tgws и steer-extended" "1" \
-    "$(grep -c '_mods="steer-vless steer-hysteria2 steer-proxy steer-xsteer steer-obfs steer-warpbox steer-tgws steer-extended"' build.sh)"
+# steer-core держит имена прежних пакетов протоколов, моста steer-tgws и мета-пакета (migration-2.1.md, 2):
+# в /etc/apk/world роутера, где они стояли, имена остаются навсегда, и без provides apk не сошёлся бы.
+check "steer-core держит имена пакетов протоколов, steer-tgws и steer-extended" "1" \
+    "$(grep -c '^    _mods="steer-vless steer-hysteria2 steer-proxy steer-xsteer steer-obfs steer-warpbox steer-tgws steer-extended"' build.sh)"
 # provides — на каждое имя «заменяет» (open.md, О-23), а не на первое.
 check "pack: provides на каждое имя «заменяет» (О-23)" "1 0" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'for _n1 in \$_rp; do _pv=') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c '_pv="\${_rp%% \*}"')"
 check "steer-core 2.1 несёт семя из build/pack-s2p.sh" "1" \
     "$(grep -c 'sh build/pack-s2p.sh "\$libs" "\$arch" "\$VERSION" "\$OUT" "\$root/usr/share/steer/seed"' build.sh)"
-# Переход 2.0.5 → 2.1.0 на настоящем apk (migration-2.1.md, разделы 2-4): ядро держит kmod-tun (apk снимает
-# осиротевшую зависимость прежних модулей), preinst запоминает пакеты модулей по world, postinst ставит плагины.
-check "steer-core 2.1 держит kmod-tun (иначе apk снимает его вместе с модулями)" "1" \
-    "$(grep -c '^    \[ "\$LAYOUT" = 2.0 \] || deps="\$deps \$(pkg_deps "" tun)"$' build.sh)"
-check "steer.preinst читает /etc/apk/world и пропускает уже сделанный переход" "1 1" \
-    "$(grep -c 'grep -Eq "^steer-\$_m(><.\*)?\\\$" /etc/apk/world' build.sh) $(grep -c 'migrate.done.json \] && exit 0' build.sh)"
+# Ядро держит kmod-tun (протоколы-плагины создают TUN); postinst ставит плагины по спеке из семени.
+check "steer-core держит kmod-tun" "1" \
+    "$(grep -c '^    deps="\$deps \$(pkg_deps "" tun)"$' build.sh)"
+check "steer.preinst не пишет migrate.json (переход с пакетов модулей 2.0 снят в 2.8)" "0" \
+    "$(grep -c 'migrate.json' build.sh)"
 check "steer.postinst зовёт steer plugin migrate до перезапуска службы" "yes" \
     "$(awk '/plugin migrate/ { if (!m) m = NR } /init.d\/steer enable/ { if (!r) r = NR } END { print (m && r && m < r) ? "yes" : "no" }' build.sh)"
 check "pack передаёт pre-install и pre-upgrade, если есть preinst" "1" \
@@ -402,28 +396,10 @@ check "pack пишет конфликты как !имя (apk) и Conflicts (opk
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c '_dall="\$_dall !\$_c"') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c "Conflicts: ")"
 check "pack пишет Replaces и Provides в обоих форматах" "1 1 1 1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--info replaces:') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c -- '--info provides:') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'Replaces: ') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'Provides: ')"
-check "build.sh: в 2.1 пакетов модулей нет, 2.0 — прежние четыре" "1 1 1 1" \
-    "$(grep -c '^ *pack "steer-\$m" ' build.sh) $(grep -c '^    _modlist=""$' build.sh) $(grep -c '_modlist="vless xsteer hysteria2 proxy"' build.sh) $(grep -c '^    for m in \$_modlist; do' build.sh)"
 check "pack зовёт apk mkpkg и mk_ipk из одного дерева" "1 1" \
     "$(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'apk mkpkg') $(sed -n '/^    pack() {/,/^    }/p' build.sh | grep -c 'mk_ipk ')"
-# Мета-пакет steer-extended ставит ядро и три модуля (имя ждёт splify2, пакет устарел), а
-# модули зависят от ядра. Системные зависимости 1.5.x он повторяет, иначе opkg при переходе с
-# steer-extended 1.5.x снимает ip-full, conntrack, kmod-nft-queue и kmod-tun как осиротевшие.
-check "steer-extended зависит от ядра и двух модулей" "1" \
-    "$(grep -c 'pack steer-extended "\$xroot" "steer-core steer-vless steer-xsteer ' build.sh)"
-check "steer-extended повторяет системные зависимости ядра и модуля с TUN" "1" \
-    "$(grep 'pack steer-extended' build.sh | grep -c 'pkg_deps "" core) $(pkg_deps "" tun)')"
-check "steer-extended помечен устаревшим в описании" "1" \
-    "$(grep -A1 'pack steer-extended' build.sh | grep -c 'steer-extended (устарел')"
-# steer-hysteria2 — отдельный пакет: мета-пакет его не ставит (решение владельца), и вид без модуля
-# отвечает «требует пакет steer-hysteria2», а не отсылкой к steer-extended.
-check "steer-extended не включает steer-hysteria2" "0" \
-    "$(grep 'pack steer-extended' build.sh | grep -c hysteria2)"
-check "steer-extended не включает steer-proxy" "0" \
-    "$(grep 'pack steer-extended' build.sh | grep -c steer-proxy)"
-check "модули зависят от steer-core" "1" "$(grep -c 'mdeps="steer-core \$(pkg_deps' build.sh)"
-check "список наших пакетов — новая раскладка (steer-core, модули, мета)" "1" \
-    "$(grep -c '^OURS=" steer-core steer-vless steer-xsteer steer-obfs steer-hysteria2 steer-proxy steer-warpbox steer-extended "$' build.sh)"
+check "список наших пакетов — только steer-core" "1" \
+    "$(grep -c '^OURS=" steer-core "$' build.sh)"
 # Зависимости между нашими пакетами — точной версии (формат линии событий и ABI libsteer между
 # выпусками не обещаны).
 check "наши пакеты зависят друг от друга точной версией (apk и opkg)" "1 1" \
@@ -1126,7 +1102,7 @@ check "libsteer.map: экспорт списком, остальное лока�
 check "libsteer-wolfssl.map: экспорт списком, остальное локально" "1" \
     "$(grep -c '^  local:$' build/wolfssl/libsteer-wolfssl.map)"
 check "build-libs.sh линкует libsteer с version-script и SONAME по версии движка" "1 1" \
-    "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c 'LIB_MAP=build/libsteer.map ;;') \
+    "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c 'LIB_MAP=build/libsteer.map$') \
 $(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -c -- '-soname,"libsteer.so.$VERSION"')"
 check "build-libs.sh берёт списки файлов из манифеста, а не перечисляет сам" "" \
     "$(grep -v '^[[:space:]]*#' build/build-libs.sh | grep -oE 'src/[a-z0-9_/]+\.c' | tr '\n' ' ')"

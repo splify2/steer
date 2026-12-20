@@ -201,11 +201,7 @@ fi
 CRYPTO="$(profile_var CRYPTO_SRC)"
 QUIC_ALL="$(profile_var QUIC_SRC)"
 QUIC_SSL="$(profile_var QUIC_SSL_SRC)"
-LAYOUT="${STEER_LAYOUT:-2.1}"
-case "$LAYOUT" in
-    2.1) LIB_PROFILE=PROFILE_libsteer; LIB_MAP=build/libsteer.map ;;
-    *) echo "build-libs: STEER_LAYOUT — только 2.1 (раскладка 2.0 с модулями протоколов снята), а не «$LAYOUT»" >&2; exit 2 ;;
-esac
+LIB_PROFILE=PROFILE_libsteer; LIB_MAP=build/libsteer.map
 LIB_SRC=""
 for f in $(profile_var "$LIB_PROFILE"); do
     case " $CRYPTO $QUIC_ALL " in *" $f "*) ;; *) LIB_SRC="$LIB_SRC $f" ;; esac

@@ -240,7 +240,7 @@ pkg_deps() {  # ФАЙЛ_БИНАРНИКА ВИД (core|mod|tun) -> "nftables i
 # обновить один, оставив другой (apk — `имя=версия`, opkg — `имя (= версия)`). Чужие пакеты
 # (nftables, kmod-…) остаются без версии. Демон дополнительно проверяет версию при запуске модуля
 # (hello, docs/ctl.md) — на случай установки файлами мимо менеджера.
-OURS=" steer-core steer-vless steer-xsteer steer-obfs steer-hysteria2 steer-proxy steer-warpbox steer-extended "
+OURS=" steer-core "
 dep_apk() {  # ИМЕНА через пробел -> "имя=версия ..." для наших
     for _d in $1; do
         case "$OURS" in *" $_d "*) printf '%s=%s-r1 ' "$_d" "$VERSION" ;; *) printf '%s ' "$_d" ;; esac
@@ -300,11 +300,10 @@ mk_ipk() {
     rm -rf "$ipk_root/CONTROL"
 }
 
-# Раскладка роутера: 2.1 (умолчание) — ядро без стека протоколов, net1 и протоколы плагинами (.s2p и семя
-# в steer-core, build/pack-s2p.sh); 2.0 — прежние пакеты steer-<m> на libsteer (STEER_LAYOUT=2.0).
-LAYOUT="${STEER_LAYOUT:-2.1}"
+# Раскладка роутера — ядро без стека протоколов, net1 и протоколы плагинами (.s2p и семя в steer-core,
+# build/pack-s2p.sh).
 PLUGS="$(profile_var PLUGINS_NET1)"
-echo "steer $VERSION (раскладка $LAYOUT)"
+echo "steer $VERSION"
 for spec in $ISAS; do
     arch=${spec%%:*}; rest=${spec#*:}
     target=${rest%%:*}; mcpu=${rest#*:}
@@ -366,18 +365,16 @@ for spec in $ISAS; do
     # root, и на машине без root (GitHub Actions) `rm -rf obj` снаружи падал «Permission denied».
     if docker run --rm -v "$PWD:/src" -w /src --entrypoint sh \
             -e CC="zig cc -target $target -mcpu=$mcpu" -e AR="zig ar" -e ZIG=1 \
-            -e INTERP="$(interp_of "$target" "$mcpu")" -e STEER_LAYOUT="$LAYOUT" "$IMAGE" -c \
+            -e INTERP="$(interp_of "$target" "$mcpu")" "$IMAGE" -c \
             'sh /src/build/build-libs.sh "$1" "$2" "$3"; rc=$?; rm -rf "$1/obj"; chown -R "$4" "$1"; exit $rc' _ \
             "/src/$libs" "$VERSION" "$REV" "$(id -u):$(id -g)" \
             >"build/$arch-libs.log" 2>"build/$arch-libs.err"; then
         echo "libsteer $(stat -c %s "$libs"/libsteer.so.*) + wolfssl $(stat -c %s "$libs"/libsteer-wolfssl.so.*)" \
              "+ ngtcp2 $(stat -c %s "$libs"/libsteer-ngtcp2.so.*)" \
              "+ steerd $(stat -c %s "$libs/steerd") bytes"
-        if [ "$LAYOUT" = 2.1 ]; then
-            printf '  %-26s net1 %s' "" "$(stat -c %s "$libs/plugins/net1/lib/libs2p-net.so.1")"
-            for _p in $PLUGS; do printf ' + %s %s' "$_p" "$(stat -L -c %s "$libs/plugins/$_p/bin/$_p")"; done
-            echo " bytes"
-        fi
+        printf '  %-26s net1 %s' "" "$(stat -c %s "$libs/plugins/net1/lib/libs2p-net.so.1")"
+        for _p in $PLUGS; do printf ' + %s %s' "$_p" "$(stat -L -c %s "$libs/plugins/$_p/bin/$_p")"; done
+        echo " bytes"
         warn_report "build/$arch-libs.err"
     else
         rm_libs "$libs" || echo "    (не удалось снять $libs)"
@@ -392,7 +389,7 @@ for spec in $ISAS; do
 
     # ---- пакеты ---------------------------------------------------------------------------
     #
-    # Раскладка 2.1 — один пакет на архитектуру (docs/architecture.md, «Сборки»):
+    # Один пакет на архитектуру (docs/architecture.md, «Сборки»):
     #
     #   steer-core         ядро и общая крипта: steerd на общих библиотеках, клиент steer,
     #                      libsteer.so.<версия> (модель, виды, TLS, слой криптографии),
@@ -400,9 +397,8 @@ for spec in $ISAS; do
     #                      см. build/wolfssl), init-скрипт, обработчик обхода, hotplug, keep.d, семя
     #                      плагинов протоколов. dnsd — подкоманда steerd, своего файла у него нет.
     #
-    # Протоколы и мост Telegram — плагины (.s2p), пакетов steer-<модуль> больше нет: steer-core 2.1
-    # заменяет их все (steer-tgws в том числе). Прежняя раскладка 2.0 (пакеты модулей и мета-пакет
-    # steer-extended) ниже осталась под LAYOUT=2.0, но build/build-libs.sh её уже не собирает.
+    # Протоколы — плагины (.s2p), пакетов steer-<модуль> нет с 2.1. Их имена steer-core держит в provides
+    # (см. ниже), иначе /etc/apk/world роутера, где они когда-то стояли, не сошёлся бы.
     #
     # Библиотеки лежат в steer-core, отдельных пакетов libsteer и libsteer-wolfssl нет. Довод:
     # ядру крипта нужна и без модулей — steerd сам ходит по HTTPS (замер групп, urltls) и
@@ -479,10 +475,9 @@ for spec in $ISAS; do
         find "$root/usr/share/steer/keys" -type d -exec chmod 0755 {} +
         find "$root/usr/share/steer/keys" -type f -exec chmod 0644 {} +
     fi
-    # Семя (раскладка 2.1, plugin-sdk/docs/migration-2.1.md, раздел 5): подписанные .s2p протоколов и net1
-    # под эту архитектуру и index.json с подписью — переход и первая установка без сети. Архивы же
-    # кладутся в $OUT рядом с пакетами (их публикует репозиторий плагинов).
-    if [ "$LAYOUT" = 2.1 ]; then
+    # Семя: подписанные .s2p протоколов и net1 под эту архитектуру и index.json с подписью — первая
+    # установка без сети. Архивы же кладутся в $OUT рядом с пакетами (их публикует репозиторий плагинов).
+    {
         _seedrc=0
         sh build/pack-s2p.sh "$libs" "$arch" "$VERSION" "$OUT" "$root/usr/share/steer/seed" \
             > "build/$arch-s2p.log" 2>&1 || _seedrc=$?
@@ -494,7 +489,7 @@ for spec in $ISAS; do
             *) echo "    FAILED — .s2p: $(grep -m1 -i 'error\|ошиб\|отказ' "build/$arch-s2p.log" || tail -1 "build/$arch-s2p.log")"
                fails=$((fails + 1)) ;;
         esac
-    fi
+    }
     chmod 0755 "$root/usr/sbin/steerd" "$root/usr/sbin/steer" \
                "$root/etc/init.d/steer" "$root/etc/hotplug.d/iface/95-steer"
     chmod 0644 "$root/lib/upgrade/keep.d/steer"
@@ -505,16 +500,11 @@ for spec in $ISAS; do
     # second package with "trying to overwrite .post-install owned by steer". The
     # script belongs to --script, not to the payload.
     #
-    # Скрипты пакетов — три вида (файлы build/scripts/<вид>.<хук>, apk и opkg берут их же):
-    #   steer  ядро: включить и перезапустить службу при установке, остановить и выключить при
-    #          удалении;
-    #   mod    модуль: перезапустить службу при установке и после удаления — реестр видов и
-    #          состав помощников зависят от того, какие модули лежат рядом с движком, и демон
-    #          видит их, только стартуя заново; службу не включает и не выключает — это дело ядра;
-    #   noop   библиотеки и мета-пакет: делать нечего.
+    # Скрипты пакета ядра — build/scripts/steer.<хук> (apk и opkg берут их же): включить и
+    # перезапустить службу при установке, остановить и выключить при удалении.
     #
     # При steer-box-connector движок ведёт коннектор (sing-box) своим экземпляром, и служба steer
-    # рядом с ним делила бы таблицы маршрутизации и поле метки. Поэтому ядро и модули проверяют,
+    # рядом с ним делила бы таблицы маршрутизации и поле метки. Поэтому ядро проверяет,
     # чья служба /etc/init.d/sing-box: при коннекторе службу steer не включают и не запускают, а
     # перезапускают запущенный sing-box. Без этой проверки обновление ядра на роутере с
     # коннектором поднимало службу steer по оставшейся спеке (так было 2026-10-01 на 10.8.1.1:
@@ -523,14 +513,6 @@ for spec in $ISAS; do
     # установки: в одной транзакции ядро встаёт раньше коннектора, и /etc/init.d/sing-box ещё
     # чужой; метку ставит install.sh тестового набора на время установки.
     mkdir -p build/scripts
-    # preinst/pre-upgrade ядра: какие модули стояли пакетами (steer-vless…, раскладка 2.0). Решатель
-    # apk снимает их РАНЬШЕ, чем зовёт pre-upgrade нового ядра (проверено на 3.0.5: «Purging steer-vless»
-    # идёт первым), так что бинарников уже нет — остаётся /etc/apk/world: имена пакетов в нём стоят,
-    # их закрывает provides ядра. У opkg preinst идёт до снятия, там виден и бинарник. Список отдаёт
-    # `steer plugin migrate` в postinst (migration-2.1.md, 3.1), и тот ставит плагины из семени. tgws в
-    # список не входит: плагин моста — из репозитория splify2-extended-plugins, в семени его нет. После первого перехода (есть migrate.done.json) имена в
-    # world остаются навсегда и решать ими уже нельзя: человек мог снять плагин. Пишется в
-    # /etc/steer/plugins: keep.d переносит его через sysupgrade.
     # Спека v1 (JSON со schema) с 2.8 не читается: её переводит в v2 прежний бинарник, пока он ещё
     # стоит (у opkg preinst и у apk pre-upgrade идут до распаковки нового пакета). Перевод — в
     # spec.yaml рядом, прежний файл остаётся spec.json.v1 (обе сразу ядро не читает). Прежнего
@@ -551,24 +533,13 @@ if [ -f "$_s" ] && [ ! -e /etc/steer/spec.yaml ] && grep -q '"schema"' "$_s" && 
 	fi
 	rm -f /tmp/steer-convert.err
 fi
-[ -e /etc/steer/plugins/migrate.done.json ] && exit 0
-_pk=""
-for _m in vless hysteria2 proxy xsteer; do
-	if [ -e "/usr/sbin/steer-$_m" ] || grep -Eq "^steer-$_m(><.*)?\$" /etc/apk/world 2>/dev/null; then
-		_pk="$_pk${_pk:+,}\"steer-$_m\""
-	fi
-done
-[ -n "$_pk" ] || exit 0
-mkdir -p /etc/steer/plugins
-printf '{"packages":[%s]}\n' "$_pk" > /etc/steer/plugins/migrate.json
 exit 0
 EOF
     cat > build/scripts/steer.postinst <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 [ -x /sbin/fw4 ] && fw4 -q reload 2>/dev/null
-# Плагины протоколов — по спеке и по прежним пакетам модулей, из семени без сети (раскладка 2.1);
-# в прежней раскладке команды нет — отказ молчит. До перезапуска службы: демон встаёт с плагинами.
+# Плагины протоколов — по спеке, из семени без сети. До перезапуска службы: демон встаёт с плагинами.
 # kmod-tun ставит та же транзакция (зависимость steer-core), но в базе его до её конца нет — менеджер считает его стоящим.
 env STEER_PLUGIN_TXN=kmod-tun /usr/sbin/steer plugin migrate 2>&1 | sed 's/^/steer: /'
 if grep -q steer-box-connector /etc/init.d/sing-box 2>/dev/null || [ -e /var/run/steer-box-installing ]; then
@@ -597,23 +568,6 @@ EOF
         printf '/etc/init.d/steer stop 2>/dev/null\n/etc/init.d/steer disable 2>/dev/null\n'
         printf '[ ! -x /usr/lib/steer/fw4-torrent ] || /usr/lib/steer/fw4-torrent disable || echo "steer: не удалось снять включение torrent в fw4" >&2\nexit 0\n'
     } > build/scripts/steer.prerm
-    # Модуль: при коннекторе — перезапуск запущенного sing-box; иначе — службы steer, только если
-    # она включена (restart поднимает и выключенную).
-    cat > build/scripts/mod.postinst <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
-if grep -q steer-box-connector /etc/init.d/sing-box 2>/dev/null || [ -e /var/run/steer-box-installing ]; then
-	/etc/init.d/sing-box running 2>/dev/null && /etc/init.d/sing-box restart 2>/dev/null
-elif [ -x /etc/init.d/steer ] && /etc/init.d/steer enabled 2>/dev/null; then
-	/etc/init.d/steer restart 2>/dev/null
-fi
-exit 0
-EOF
-    cp build/scripts/mod.postinst build/scripts/mod.postrm
-    printf '#!/bin/sh\nexit 0\n' > build/scripts/mod.prerm
-    printf '#!/bin/sh\nexit 0\n' > build/scripts/noop.postinst
-    cp build/scripts/noop.postinst build/scripts/noop.prerm
-    cp build/scripts/noop.postinst build/scripts/noop.postrm
     # Включение входа fw4 (usr/share/nftables.d) уходит с пакетом — fw4 перечитывает набор без него.
     # opkg --force-reinstall исполняет postrm remove СТАРОГО пакета ещё до preinst нового.
     # Только после транзакции отсутствие steerd отличает удаление ядра от его замены.
@@ -716,58 +670,17 @@ EOF
     # модулей тянули kmod-tun и при переходе снимаются в той же транзакции — apk тут же удаляет и
     # осиротевший kmod-tun (проверено на apk 3.0.5), а менеджер плагинов из postinst пакет поставить не
     # может: база заперта. Без этой зависимости плагины встали бы без TUN (migration-2.1.md, раздел 4).
-    [ "$LAYOUT" = 2.0 ] || deps="$deps $(pkg_deps "" tun)"
+    deps="$deps $(pkg_deps "" tun)"
     # Раскладка 2.1: протоколы и мост Telegram — плагины, steer-core берёт на себя имена всех прежних пакетов
     # модулей (с steer-tgws: мост — плагин tgws) и мета-пакета (migration-2.1.md, раздел 2) — конфликтует с
     # ними и заменяет, так что установка ядра 2.1 снимает их в той же транзакции.
     _old="steer libsteer libsteer-wolfssl"
-    _mods=""
-    [ "$LAYOUT" = 2.0 ] || _mods="steer-vless steer-hysteria2 steer-proxy steer-xsteer steer-obfs steer-warpbox steer-tgws steer-extended"
+    _mods="steer-vless steer-hysteria2 steer-proxy steer-xsteer steer-obfs steer-warpbox steer-tgws steer-extended"
     pack steer-core "$root" "$deps" "steer-core: ядро маршрутизации по политике (каналы на входе, nftables на выходе) и общая крипта" \
         steer "$_old" "$_old $_mods" "$_mods"
 
-    # Модули: по одному бинарнику в usr/sbin рядом со steerd, где их находит движок (src/lib/
-    # module.c). Зависимость от steer-core — точной версии: ядро и модуль общаются линией событий,
-    # формат которой между выпусками не обещан (hello в docs/ctl.md).
-    # steer-hysteria2 и steer-proxy — тоже модули, но в steer-extended они НЕ входят: отдельные пакеты,
-    # которые ставят сознательно (см. мета-пакет ниже).
-    _modlist=""
-    [ "$LAYOUT" = 2.0 ] && _modlist="vless xsteer hysteria2 proxy"
-    for m in $_modlist; do
-        mroot="build/pkg/$arch-$m"
-        rm -rf "$mroot"
-        mkdir -p "$mroot/usr/sbin"
-        cp "$libs/steer-$m" "$mroot/usr/sbin/steer-$m"
-        chmod 0755 "$mroot/usr/sbin/steer-$m"
-        case "$m" in
-            vless)  md="steer-vless: клиент VLESS/Reality для steer (модуль)"; mk=tun ;;
-            xsteer) md="steer-xsteer: клиент звезды xsteer для steer (модуль)"; mk=tun ;;
-            hysteria2) md="steer-hysteria2: клиент hysteria2 (QUIC, Brutal) для steer (модуль)"; mk=tun ;;
-            proxy)  md="steer-proxy: клиенты trojan, shadowsocks, socks, http, vmess для steer (модуль)"; mk=tun ;;
-        esac
-        mdeps="steer-core $(pkg_deps "$mroot/usr/sbin/steer-$m" "$mk")"
-        pack "steer-$m" "$mroot" "$mdeps" "$md" mod
-    done
-
     # steer-box-connector — свой репозиторий (github.com/splify2/steer-box-connector).
 
-    # Мета-пакет steer-extended (устарел, оставлен на переход): ядро и модули vless, xsteer;
-    # hysteria2 не входит. Пустой пакет менеджеры не любят, поэтому в нём один маленький
-    # файл-метка. Имя сохранено ради splify2, который ставит его по имени.
-    [ "$LAYOUT" = 2.0 ] || continue
-    xroot="build/pkg/$arch-extended"
-    rm -rf "$xroot"
-    mkdir -p "$xroot/usr/lib/steer"
-    printf 'steer-extended %s: мета-пакет — steer-core, steer-vless, steer-xsteer\n' \
-        "$VERSION" > "$xroot/usr/lib/steer/extended"
-    # Системные зависимости 1.5.x (nftables ip-full conntrack kmod-nft-queue kmod-tun) мета-пакет
-    # повторяет нарочно. opkg (OpenWrt 24.10 и старше) при обновлении steer-extended 1.5.x до этого
-    # мета-пакета считает их осиротевшими раньше, чем доходит до зависимостей steer-core и модулей,
-    # и снимает: после `opkg install ./*-2.0.0-1_<арх>.ipk` на роутере не оставалось ip-full,
-    # conntrack, kmod-nft-queue и (без hysteria2) kmod-tun. apk решает транзакцию целиком и этого
-    # не делает, но зависимости общие для обоих форматов.
-    pack steer-extended "$xroot" "steer-core steer-vless steer-xsteer $(pkg_deps "" core) $(pkg_deps "" tun)" \
-        "steer-extended (устарел, взамен — steer-core и нужные модули): ядро, VLESS/Reality, xsteer" noop
 done
 
 # ---- хаб xsteer: архив для VPS -----------------------------------------------

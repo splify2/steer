@@ -1,16 +1,16 @@
 #!/bin/sh
 # Разделяемая раскладка роутера на хосте (build/build-libs.sh): собирается то же, что кладёт в пакеты
-# build.sh, — libsteer-wolfssl.so, libsteer.so, steerd, net1 и программы плагинов (с мостом tgws), —
+# build.sh, — libsteer-wolfssl.so, libsteer.so, steerd, net1 и программы плагинов, —
 # только хостовым компилятором, и проверяется как устроенное целое:
 #
 #   • списки экспорта (build/libsteer.map, build/wolfssl/libsteer-wolfssl.map, build/ngtcp2/libsteer-ngtcp2.map,
 #     build/net1/libs2p-net.map) сходятся с кодом, а в .dynsym библиотек лежит ровно то, что в списках;
-#   • SONAME, NEEDED и RUNPATH: плагины — только с net1, net1 и мост tgws — только с библиотеками криптографии
+#   • SONAME, NEEDED и RUNPATH: плагины — только с net1, net1 — только с библиотеками криптографии
 #     ядра (libsteer-wolfssl, libsteer-ngtcp2; ось steer-crypto), не с libsteer;
 #   • команды протоколов — из манифестов плагинов: без плагина команды нет, с плагином steerd
 #     запускает его программу и отвечает ровно тем же (вывод и код); вид без плагина — «нужен плагин»;
 #   • hello: первое сообщение программы плагина — api, версия сборки и id;
-#   • ABI между библиотеками: libsteer, net1 и tgws при загрузке сверяют отпечаток libsteer-wolfssl.so, и
+#   • ABI между библиотеками: libsteer и net1 при загрузке сверяют отпечаток libsteer-wolfssl.so, и
 #     библиотека другой сборки — отказ со строкой, а не порча памяти;
 #   • снимок генератора динамическим steerd (139 снимков) — ядро в раскладке пакета ведёт себя
 #     так же, как статическое.
@@ -91,7 +91,7 @@ if command -v nm >/dev/null 2>&1; then
     check "в .dynsym net1 — ровно карта build/net1/libs2p-net.map" "$n1want" "$n1have"
     check "  и все имена — s2p_*: ни wolfSSL, ни ngtcp2, ни имён ядра" "0" \
         "$(printf '%s\n' "$n1have" | grep -vc '^s2p_')"
-    for m in vless hysteria2 proxy xsteer warpbox obfs; do
+    for m in vless hysteria2 proxy xsteer; do
         check "плагин $m: в нём нет failover.c (маршрут ставит демон)" "0" \
             "$(nm "$L/plugins/$m/bin/$m" 2>/dev/null | grep -c ' bind_device$\| table_bind$')"
     done
@@ -110,17 +110,15 @@ if command -v readelf >/dev/null 2>&1; then
         "$(readelf -d "$NGSO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p') $(readelf -d "$NGSO" | sed -n 's/.*Shared library: \[\(libsteer[^]]*\)\]/\1/p')"
     ours() { readelf -d "$1" | sed -n 's/.*Shared library: \[\(lib\(steer\|s2p\)[^]]*\)\]/\1/p' | tr '\n' ' ' | sed 's/ $//'; }
     check "steerd: из нашего только libsteer.so.$VER" "libsteer.so.$VER" "$(ours "$L/steerd")"
-    check "модуля steer-tgws в раскладке нет (мост — плагин tgws)" "no" "$([ -e "$L/steer-tgws" ] && echo yes || echo no)"
     check "SONAME net1 — по major ABI" "libs2p-net.so.1" \
         "$(readelf -d "$N1SO" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p')"
     check "  net1 из нашего связана только с библиотеками криптографии ядра (ось steer-crypto)" \
         "$(basename "$NGSO") libsteer-wolfssl.so.$WVER" "$(ours "$N1SO")"
-    for m in vless hysteria2 proxy xsteer warpbox; do
+    for m in vless hysteria2 proxy xsteer; do
         check "плагин $m: из нашего только libs2p-net.so.1, RUNPATH \$ORIGIN/../../net1/lib" \
             'libs2p-net.so.1|$ORIGIN/../../net1/lib' \
             "$(ours "$L/plugins/$m/bin/$m")|$(readelf -d "$L/plugins/$m/bin/$m" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p')"
     done
-    check "плагин obfs ни с чем нашим не связан" "" "$(ours "$L/plugins/obfs/bin/obfs")"
 fi
 
 # ---- команды протоколов — из манифестов плагинов ------------------------------------------------
@@ -139,7 +137,7 @@ STEER_PLUGINS_ROOT="$L/plugins" STEER_PLUGINS_ETC="$L/plugetc" \
     python3 -B tests/amnezia-import.py "$BUILD/steer" "$L/steerd" || exit 1
 empty="$L/nomods"
 mkdir -p "$empty"
-for c in "vless-nodes v" "sub-fetch http://x --out /dev/null" "tls-probe x" "xsteer-key" "hysteria2-nodes x" "obfs-server" "tgws-probe media"; do
+for c in "vless-nodes v" "sub-fetch http://x --out /dev/null" "tls-probe x" "xsteer-key" "hysteria2-nodes x"; do
     o="$(STEER_PLUGINS_ROOT="$empty" "$L/steerd" $c 2>&1)"; r=$?
     check "без плагина: steerd $c — код 2, «нет такой команды»" "2 1" \
         "$r $(printf '%s' "$o" | grep -c 'нет такой команды')"
@@ -385,18 +383,13 @@ check "steerd vless-nodes /файл отвечает как сама прогр�
 
 # ---- hello ------------------------------------------------------------------------------------
 # Первое сообщение программы плагина — hello с её steer-api, версией сборки и id (steer-api.md, 2.1).
-for m in vless obfs hysteria2 tgws; do
+for m in vless hysteria2 proxy xsteer; do
     h="$(STEER_EVENT_FD=3 "$L/plugins/$m/bin/$m" "$m" x --conf /nonexistent 3>&1 >/dev/null 2>&1 | head -1)"
     check "первое сообщение программы $m — hello с api, версией и id" \
         "{\"ev\":\"hello\",\"api\":\"1.1\",\"ver\":\"$VER\",\"mod\":\"$m\"}" "$h"
 done
-out="$("$L/plugins/obfs/bin/obfs" vless x 2>&1)"
-check "программа плагина чужой команды не берёт" "steer: obfs: подкоманды vless нет" "$out"
-# Мост Telegram (плагин tgws — статическая программа со своим TLS): стенд вида и программы — tests/tgwsmatch.sh.
-o="$(TGWS_PROG="$L/plugins/tgws/bin/tgws" BUILD="$BUILD" sh tests/tgwsmatch.sh 2>&1 | tail -1)"
-check "плагин tgws: стенд tests/tgwsmatch.sh с программой раскладки" "1" "$(printf '%s' "$o" | grep -c ' 0 fail$')"
-[ "$(printf '%s' "$o" | grep -c ' 0 fail$')" = 1 ] || printf '    %s\n' "$o"
-check "плагин tgws: свой TLS статически, из нашего — только libsteer-wolfssl (ось steer-crypto)" "libsteer-wolfssl.so.$WVER" "$(ours "$L/plugins/tgws/bin/tgws")"
+out="$("$L/plugins/hysteria2/bin/hysteria2" vless x 2>&1)"
+check "программа плагина чужой команды не берёт" "steer: hysteria2: подкоманды vless нет" "$out"
 
 # ---- ABI между библиотеками ---------------------------------------------------------------------
 # Подложная libsteer-wolfssl.so с чужим отпечатком: то же имя (SONAME) и те же символы (иначе
@@ -414,19 +407,17 @@ $CC -shared -fPIC -o "$bad/libsteer-wolfssl.so.$WVER" "$bad/abi.c" \
     -Wl,--whole-archive "$WLIB" -Wl,--no-whole-archive -Wl,-soname,"libsteer-wolfssl.so.$WVER" \
     -Wl,--version-script=build/wolfssl/libsteer-wolfssl.map -Wl,--gc-sections \
     -lpthread -lm > "$bad/build.log" 2>&1
-# Протоколы и мост с libsteer не связаны — сверку показывает сам steerd.
+# Протоколы с libsteer не связаны — сверку показывает сам steerd.
 o="$(LD_LIBRARY_PATH="$bad" "$L/steerd" version 2>&1)"; r=$?
 check "libsteer-wolfssl другой сборки: процесс не стартует, код 3" "3" "$r"
 check "  и строка называет причину и лечение" "1" \
     "$(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer.*переустановите пакет steer-core')"
-# net1 (и мост tgws) связаны с той же библиотекой ядра (2.1.4) и сверяют её сами: программа плагина на net1 с
+# net1 связана с той же библиотекой ядра (2.1.4) и сверяют её сами: программа плагина на net1 с
 # библиотекой другой сборки не стартует, а строка начинается с «steer: библиотека» — её узнаёт проба менеджера
 # плагинов (src/pluginmgr/pminst.c, ABI_MARK).
 o="$(STEER_LIB_PROBE=1 LD_LIBRARY_PATH="$bad:$L/plugins/net1/lib" "$L/plugins/vless/bin/vless" 2>&1)"; r=$?
 check "libsteer-wolfssl другой сборки под net1: код 3 и строка для пробы менеджера" "3 1" \
     "$r $(printf '%s' "$o" | grep -c '^steer: библиотека libsteer-wolfssl.so ядра другой сборки, чем net1.*steer plugin migrate')"
-o="$(LD_LIBRARY_PATH="$bad" "$L/plugins/tgws/bin/tgws" 2>&1)"; r=$?
-check "  и под мостом tgws" "3 1" "$r $(printf '%s' "$o" | grep -c 'другой сборки, чем мост tgws')"
 # Настоящая библиотека — проходит.
 o="$("$L/steerd" version 2>&1)"
 check "настоящая libsteer-wolfssl: сверка молчит" "0" "$(printf '%s' "$o" | grep -c 'другой сборки')"
@@ -461,7 +452,7 @@ check "настоящая net1: сверка молчит" "0" "$(printf '%s' "$
 o="$(STEER_LIB_PROBE=1 "$L/plugins/vless/bin/vless" 2>&1)"; r=$?
 check "проба: настоящая net1 — код 0 и «подходит», до main" "0 1 0" \
     "$r $(printf '%s' "$o" | grep -c "^steer: net1 .* подходит$") $(printf '%s' "$o" | grep -c 'подкоманд')"
-o="$(STEER_LIB_PROBE=1 LD_PRELOAD="$L/n1abi/fp.so" "$L/plugins/warpbox/bin/warpbox" 2>&1)"; r=$?
+o="$(STEER_LIB_PROBE=1 LD_PRELOAD="$L/n1abi/fp.so" "$L/plugins/proxy/bin/proxy" 2>&1)"; r=$?
 check "проба: net1 другой раскладки — код 2 и строка «steer: библиотека»" "2 1" \
     "$r $(printf '%s' "$o" | grep -c '^steer: библиотека net1 .*другой раскладкой структур')"
 
@@ -491,7 +482,7 @@ SDK="${PLUGIN_SDK:-../plugin-sdk}"
 [ -f "$SDK/tests/compat/steer-2.1/host.py" ] || SDK=/home/yo1nk/splicicd/plugin-sdk
 if [ -f "$SDK/tests/compat/steer-2.1/host.py" ] && command -v python3 >/dev/null 2>&1; then
     # Версия API заглушки и нижняя граница compat.steer-api плагина: плагин, которому нужен более новый
-    # API (warpbox — команды WARP steer-api 1.6), со старым ядром не ставится вовсе — гонять его на
+    # API, со старым ядром не ставится вовсе — гонять его на
     # заглушке незачем; пропуск называется вслух.
     hostapi="$(sed -n 's/^API = (\([0-9]*\), *\([0-9]*\)).*/\1.\2/p' "$SDK/tests/compat/steer-2.1/host.py")"
     for q in $(profile_var PLUGINS_NET1) $(profile_var PLUGINS_STATIC) $(profile_var PLUGINS_TLS); do
@@ -504,16 +495,6 @@ sys.exit(0 if v(sys.argv[1]) > v(sys.argv[2]) else 1)' "$need" "$hostapi"; then
             continue
         fi
         o="$(sh "$SDK/tests/compat/run.sh" --steer "$L/plugins/$q" 2>&1)"; r=$?
-        # tgws: домен выхода может прийти из настроек плагина (domains, default_domains), поэтому в
-        # схеме вида он необязателен; заглушка берёт только обязательные ключи и settings.json не пишет —
-        # хук обязан отказать (без домена и настроек моста нет). Этот отказ — ожидаемый; прочие — нет.
-        if [ "$q" = tgws ] && [ "$r" != 0 ] &&
-           [ "$(printf '%s\n' "$o" | grep -c '^FAIL')" = 1 ] &&
-           printf '%s\n' "$o" | grep -q '^FAIL вид tgws: хук check принимает годные ключи {}$' &&
-           printf '%s\n' "$o" | grep -q 'нужен domain, непустой domains или default_domains'; then
-            echo "libs-test: tgws на заглушке без настроек плагина: check({}) отказывает по задумке (нужен домен)"
-            r=0
-        fi
         check "SDK steer-2.1: плагин $q совместим с ядром (tests/compat/run.sh --steer)" "0" "$r"
         [ "$r" = 0 ] || printf '%s\n' "$o" | grep -A1 '^FAIL' | sed 's/^/    /'
     done
@@ -577,11 +558,13 @@ case "$o" in
 esac
 # Долгие соединения через вложенную группу с туннелями hysteria2 (демон раскладки, мост, fake-IP,
 # IPv6; клиент управляющего сокета — build/steer): то же условие пропуска.
-o="$(LIBS="$L" sh tests/nestlong.sh 2>&1 | tail -1)"
+nl_full="$(LIBS="$L" sh tests/nestlong.sh 2>&1)"
+o="$(printf '%s\n' "$nl_full" | tail -n 1)"
 case "$o" in
     *пропуск*) echo "libs-test: $o" ;;
     *) check "долгие соединения через вложенную группу: стенд tests/nestlong.sh" "1" \
-           "$(printf '%s' "$o" | grep -c '^nestlong: [0-9]* ok, 0 fail$')" ;;
+           "$(printf '%s' "$o" | grep -c '^nestlong: [0-9]* ok, 0 fail$')"
+       printf '%s\n' "$o" | grep -q ', 0 fail$' || printf '%s\n' "$nl_full" | grep -v '^ok ' | tail -n 20 | sed 's/^/    nestlong: /' ;;
 esac
 
 # Модуль туннеля переживает закрытие соединений узлом на скорости (SIGPIPE выключен у модульных команд,
