@@ -398,6 +398,12 @@ static int make_cfg(const struct hy2_node *n, const char *ip, struct qc_cfg *c,
     c->keepalive_ms = ping_ms(n);
     c->flow_manual = 1;
     win_for(n, nworkers, c);
+    /* Буфер отправки потока — по окну приёма потока. Умолчание обёртки 1 МиБ держало выгрузку одного
+     * потока на «1 МиБ / RTT»: 140 Мбит/с против 355 у официального клиента при RTT 50 мс (стенд
+     * compare/bench/stand-hy2.sh). Память та же, что уже названа для приёма (win_for): буфер занят
+     * только неподтверждённым и очередью, пока клиент отдаёт быстрее сети. */
+    c->send_buf = c->max_stream_window ? c->max_stream_window : c->max_stream_data;
+    if (c->send_buf < (1u << 20)) c->send_buf = 1u << 20;
     c->sock_mark = mark;
     c->mark_required = mark_req;
     memset(ob, 0, sizeof *ob);
