@@ -1,25 +1,17 @@
-/* Поддельный TCP: проверка того, что уезжает на провод.
+/* Поддельный TCP (src/proto/obfs/obfs.c, транспорт xsteer): проверка того, что уезжает на провод.
  *
- * Зачем отдельным стендом. Обфускатор — единственное место в движке, которое САМО
- * собирает заголовки и само же их разбирает. Ошибка в контрольной сумме или в
- * арифметике номеров не видна как сбой: сегмент уходит, вторая сторона молча его
- * отбрасывает (или отбрасывает conntrack по дороге, пометив поток недействительным), и
- * снаружи это выглядит как «туннель не поднимается» без единой строки в журнале.
- * Поэтому проверяется именно провод, а не поведение цикла.
+ * Зачем отдельным стендом. Это единственное место, которое САМО собирает заголовки TCP и само же их
+ * разбирает. Ошибка в контрольной сумме или в арифметике номеров не видна как сбой: сегмент уходит,
+ * вторая сторона молча его отбрасывает (или отбрасывает conntrack по дороге), и снаружи это выглядит
+ * как «туннель не поднимается» без единой строки в журнале.
  *
- * ГРАНИЦА СТЕНДА. Сюда входит всё, что чистое: сборка сегмента, разбор, контрольные
- * суммы, движение ack, разбор «адрес:порт». Циклов клиента и сервера здесь нет
- * намеренно — им нужны сырые сокеты, то есть root и живая сеть, а пространства имён в
- * среде агента запрещены. Их проверка — стенд на живом роутере, и это записано прямо
- * здесь, чтобы «зелёный make test» не читался как «обфускация проверена целиком».
+ * Сюда входит всё чистое: сборка сегмента, разбор, контрольные суммы, движение ack, разбор
+ * «адрес:порт», фильтр BPF и имя цепочки правила против RST. Сырые сокеты и само правило проверяют
+ * стенды xsteer.
  *
- * Исходник включается напрямую (как в dnsmatch.c и specmatch.c): половина проверяемого
- * — статические функции, и добавлять ради них подкоманду в движок было бы хуже. Из-за
- * этого в тест приезжают и сетевые части файла, но ни одна из них не вызывается.
+ * Исходник включается напрямую (как в dnsmatch.c и specmatch.c): часть проверяемого — статические
+ * функции.
  */
-/* До любых системных заголовков: obfs.c объявляет _GNU_SOURCE у себя, но здесь его
- * включают ПОСЛЕ stdio, и тогда объявление опаздывает — recvmmsg/sendmmsg исчезают,
- * а компилятор советует sendmsg. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -30,50 +22,12 @@
  * ради одного символа сторожа с его сокетами значило бы проверять не то. */
 int run_quiet(const char *const argv[]) { (void)argv; return 0; }
 
-#include <poll.h>
 #include <errno.h>
 #include <unistd.h>
-
-/* Для проверки цикла без CAP_NET_RAW подаём IP-пакеты из локальной пары сокетов. */
-static int test_rx = -1, test_tx = -1, test_step;
-static int test_client, raw_fd, tx_count;
-static unsigned char syn_buf[40];
-static ssize_t model_send(int fd, const void *buf, size_t n, int flags) {
-    (void)flags;
-    if (fd == raw_fd && test_client) {
-        if (n <= sizeof syn_buf && (((const uint8_t *)buf)[13] & 2)) {
-            memcpy(syn_buf, buf, n);
-        } else tx_count++;
-    }
-    return (ssize_t)n;
-}
-static int model_sendmmsg(int fd, struct mmsghdr *mm, unsigned n, int flags) {
-    (void)fd; (void)mm; (void)flags;
-    tx_count += (int)n;
-    return (int)n;
-}
-static int model_socket(int af, int type, int proto) {
-    if (type != SOCK_RAW || test_step < 0) return socket(af, type, proto);
-    if (test_client) return raw_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (test_rx >= 0) return socket(AF_INET, SOCK_DGRAM, 0);
-    int sp[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp)) return -1;
-    test_tx = sp[1];
-    return test_rx = sp[0];
-}
-static int model_poll(struct pollfd *fd, nfds_t n, int ms);
-static int model_recv(int, struct mmsghdr *, unsigned, int, struct timespec *);
-#define recvmmsg model_recv
-#define send model_send
-#define sendmmsg model_sendmmsg
-#define socket model_socket
-#define poll model_poll
 #include "../src/proto/obfs/obfs.c"
-#undef poll
-#undef socket
-#undef send
-#undef sendmmsg
-#undef recvmmsg
+
+#define TH_PSH 0x08
+#define OBFS_PKT_MAX ((int)sizeof(struct ip4_hdr) + 60 + OBFS_MAX_PAYLOAD)
 
 static int fails;
 
@@ -110,124 +64,7 @@ static size_t wrap_ip(uint8_t *pkt, uint32_t saddr, uint32_t daddr,
     return sizeof(*ip) + seglen;
 }
 
-static int model_recv(int fd, struct mmsghdr *mm, unsigned n, int flags, struct timespec *timeout) {
-    if (!test_client && fd != test_rx) {
-        tx_count++;
-        errno = ECONNREFUSED;
-        return -1;
-    }
-    if (!test_client) return recvmmsg(fd, mm, n, flags, timeout);
-    if (fd != raw_fd) {
-        if (test_step == 4) {
-            tx_count++;
-            errno = ECONNREFUSED;
-            return -1;
-        }
-        mm[0].msg_len = OBFS_MAX_PAYLOAD;
-        mm[0].msg_hdr.msg_flags = MSG_TRUNC;
-        mm[1].msg_len = 8;
-        return 2;
-    }
-    uint8_t seg[64];
-    uint32_t lo = htonl(INADDR_LOOPBACK);
-    struct tcp_hdr init;
-    memcpy(&init, syn_buf, sizeof init);
-    size_t sn = obfs_build(seg, lo, lo, 4443, ntohs(init.sport), 100,
-                           ntohl(init.seq) + (test_step == 1 ? 0 : 1), TH_SYN | TH_ACK, 0, NULL, 0);
-    mm[0].msg_len = (unsigned)wrap_ip(mm[0].msg_hdr.msg_iov->iov_base, lo, lo, seg, sn);
-    return 1;
-}
-
-static int model_poll(struct pollfd *fd, nfds_t n, int ms) {
-    if (test_client) {
-        switch (test_step++) {
-        case 0: fd[1].revents = POLLIN; return 1;
-        case 1:
-            check("клиент: чужой SYN-ACK не подтверждается", 0, tx_count);
-            fd[1].revents = POLLIN;
-            return 1;
-        case 2:
-            check("клиент: верный SYN-ACK подтверждён", 1, tx_count);
-            tx_count = 0;
-            fd[0].revents = POLLIN;
-            return 1;
-        case 3:
-            check("клиент: из пачки ушла только целая датаграмма", 1, tx_count);
-            tx_count = 0;
-            fd[0].revents = POLLERR;
-            return 1;
-        default:
-            check("клиент: снята ошибка сокета UDP", 1, tx_count);
-            errno = EIO;
-            return -1;
-        }
-    }
-    (void)n; (void)ms;
-    uint32_t lo = htonl(INADDR_LOOPBACK);
-    struct sess *ss = g_sess_cap ? &g_sess[0] : NULL;
-    uint32_t ack = ss ? ss->c.seq : 0;
-    int syn = 0;
-    uint32_t dst = lo;
-    switch (test_step++) {
-    case 0: syn = 1; break;
-    case 1:
-        check("сервер: ждём подтверждения", 1, g_half_n);
-        ack--;
-        break;
-    case 2:
-        check("сервер: чужой ACK не устанавливает сессию", 1, g_half_n);
-        break;
-    case 3:
-        check("сервер: верный ACK устанавливает сессию", ST_EST, ss->c.state);
-        syn = 1;
-        break;
-    case 4:
-        check("сервер: дубликат SYN не снимает установленную сессию", ST_EST, ss->c.state);
-        syn = 1;
-        dst = htonl(0x7f000002);
-        break;
-    case 5:
-        tx_count = 0;
-        fd[1].revents = POLLERR;
-        return 1;
-    default:
-        check("сервер: снята ошибка сокета UDP", 1, tx_count);
-        check("сервер: два локальных адреса — две сессии", 2, g_sess_n);
-        errno = EIO;
-        return -1;
-    }
-    uint8_t seg[64], pkt[128];
-    size_t sn = obfs_build(seg, lo, dst, 40000, 4443, syn ? 100 : 101, syn ? 0 : ack,
-                           syn ? TH_SYN : TH_ACK, 0, NULL, 0);
-    size_t pn = wrap_ip(pkt, lo, dst, seg, sn);
-    if (send(test_tx, pkt, pn, 0) != (ssize_t)pn) abort();
-    fd[0].revents = POLLIN;
-    return 1;
-}
-
-static void test_server(void) {
-    int fd = open("/dev/null", O_RDONLY);
-    close(fd);
-    obfs_server(4443, "127.0.0.1", 51820);
-    close(test_tx);
-    int after = open("/dev/null", O_RDONLY);
-    check("сервер: после ошибки poll сокеты закрыты", fd, after);
-    close(after);
-    check("сервер: после ошибки poll сессий нет", 0, g_sess_n);
-    test_client = 1;
-    test_step = 0;
-    tx_count = 0;
-    fd = open("/dev/null", O_RDONLY);
-    close(fd);
-    obfs_client("test", "127.0.0.1", 4443, "127.0.0.1", 0);
-    after = open("/dev/null", O_RDONLY);
-    check("клиент: после ошибки poll сокеты закрыты", fd, after);
-    close(after);
-    test_step = -1;
-}
-
 int main(void) {
-    test_server();
     uint32_t A = inet_addr("192.0.2.1");        /* «мы» */
     uint32_t B = inet_addr("203.0.113.10");     /* сервер обфускации */
     uint8_t seg[60 + OBFS_MAX_PAYLOAD], pkt[OBFS_PKT_MAX];
@@ -543,82 +380,6 @@ int main(void) {
             o += seg[o + 1];
         }
         check("SYN нашего повтора: масштаб окна среди опций", 1, ws);
-    }
-
-    /* ---- мёртвый путь: по нагрузке этой сессии, не по счётчику процесса ------- */
-    {
-        struct fconn c;
-        memset(&c, 0, sizeof(c));
-        c.state = ST_EST;
-        long long t = 1000000;
-        c.last_rx = t - 70000; c.last_data_tx = t - 120000;
-        check("покой: ничего не отправляли после приёма — жив", 0, conn_dead(&c, t));
-        c.last_rx = t - 70000; c.last_tx = t - 69000; c.last_data_tx = t - 120000;
-        check("покой с голым ACK после приёма — жив", 0, conn_dead(&c, t));
-        c.last_rx = t - 70000; c.last_data_tx = t - 65000;
-        check("нагрузка после приёма и минута тишины — мёртв", 1, conn_dead(&c, t));
-        c.last_rx = t - 30000; c.last_data_tx = t - 20000;
-        check("нагрузка после приёма, тишина короче срока — жив", 0, conn_dead(&c, t));
-        c.state = ST_SYN_SENT;
-        c.last_rx = t - 70000; c.last_data_tx = t - 65000;
-        check("не установлено — не судим", 0, conn_dead(&c, t));
-    }
-
-    /* Номер подтверждения без подписи — только в объявленном окне (аудит 2.1.0): серия из четырёх сегментов с
-     * шагом 2^30 сводила ack к известному числу при любом прежнем, и RST по нему снимал сессию. */
-    {
-        uint32_t win = (uint32_t)OBFS_WIN << OBFS_WSCALE;
-        uint32_t a = 1000;
-        check("ack в окне: сегмент впереди двигает", 1, obfs_ack_take(&a, 1000, 100));
-        check("  на конец сегмента", 1100, (long)a);
-        check("ack в окне: повтор не двигает", 0, obfs_ack_take(&a, 1000, 100));
-        check("ack в окне: конец на краю окна двигает", 1, obfs_ack_take(&a, 1100 + win - 10, 10));
-        a = 5000;
-        check("ack в окне: за окном не двигает", 0, obfs_ack_take(&a, 5000 + win, 10));
-        check("ack в окне: перескок через ноль в окне двигает", 1,
-              ({ uint32_t z = 0xFFFFFFF0u; int r = obfs_ack_take(&z, 0xFFFFFFF8u, 32); r && z == 0x18u; }));
-        unsigned moved = 0;
-        for (uint64_t A = 0; A < (1ull << 32); A += 0x10001357ull) {
-            uint32_t ack = (uint32_t)A, X = 0x11111111u;
-            for (int i = 0; i < 4; i++) obfs_ack_take(&ack, X + (uint32_t)i * 0x40000000u, 1);
-            if (ack == X + 3u * 0x40000000u + 1) moved++;
-        }
-        check("слепая серия из четырёх сегментов не сводит ack к своему числу (16 исходных)", 0, (long)moved);
-    }
-
-    /* Сервер: SYN не вытесняет установленные сессии, полуоткрытых — не больше HALF_MAX, таблица растёт сверх
-     * прежних 64 (аудит 2.1.0, F5). Нужны сырые сокеты — под root; иначе громкий пропуск. */
-    int raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
-    if (raw < 0 && (errno == EPERM || errno == EACCES)) {
-        printf("  (сервер: нет права на сырой сокет — таблица сессий не проверяется)\n");
-    } else if (raw < 0) {
-        perror("сервер: сырой сокет");
-        fails++;
-    } else {
-        close(raw);
-        uint32_t lo = htonl(INADDR_LOOPBACK), fwd = htonl(INADDR_LOOPBACK);
-        enum { EST = 100, FLOOD = HALF_MAX + 50 };
-        int made = 0;
-        for (int i = 0; i < EST; i++) {
-            struct sess *x = sess_alloc(lo, (uint16_t)(20000 + i), lo, 4443, fwd, 51820);
-            if (x) { sess_est(x); made++; }
-        }
-        for (int i = 0; i < FLOOD; i++) sess_alloc(lo, (uint16_t)(30000 + i), lo, 4443, fwd, 51820);
-        int est_alive = 0;
-        for (int i = 0; i < EST; i++) {
-            struct sess *x = sess_find(lo, (uint16_t)(20000 + i), lo);
-            if (x && x->c.state == ST_EST) est_alive++;
-        }
-        printf("  сессий %d (установленных %d из %d), полуоткрытых %d, уступило %llu\n", g_sess_n, est_alive, made,
-               g_half_n, g_half_evicted);
-        check("сервер: таблица больше прежних 64 — все 100 установленных заведены", EST, made);
-        check("сервер: лавина SYN ни одной установленной не вытеснила", EST, est_alive);
-        check("сервер: полуоткрытых не больше HALF_MAX", HALF_MAX, g_half_n);
-        check("сервер: уступили давние полуоткрытые, вытеснение сосчитано", 50, (long)g_half_evicted);
-        check("сервер: давняя полуоткрытая ушла, свежая на месте", 1,
-              !sess_find(lo, 30000, lo) && sess_find(lo, (uint16_t)(30000 + FLOOD - 1), lo) != NULL);
-        for (int i = 0; i < g_sess_cap; i++) if (g_sess[i].used) sess_free(&g_sess[i]);
-        check("сервер: после освобождения сессий ноль", 0, g_sess_n + g_half_n);
     }
 
     printf("\n%s\n", fails ? "ЕСТЬ ПРОВАЛЫ" : "все проверки прошли");

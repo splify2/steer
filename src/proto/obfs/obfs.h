@@ -1,9 +1,8 @@
-/* WireGuard поверх поддельного TCP — внешний интерфейс обфускатора.
+/* Поддельный TCP — библиотека транспорта xsteer (src/proto/obfs/obfs.c).
  *
- * Разделено на две части нарочно. Сборка и разбор сегмента — чистые функции без сокетов
- * и без времени, поэтому их можно проверить стендом (tests/obfsmatch.c) без сети и без
- * прав root. Циклы клиента и сервера сокетов требуют, и проверяются они уже на живом
- * стенде — см. tests/obfsmatch.c про границу.
+ * Сборка и разбор сегмента — чистые функции без сокетов и без времени: их проверяет стенд
+ * tests/obfsmatch.c без сети и без прав root. Сокеты, фильтры и правило против RST проверяются
+ * стендами xsteer.
  */
 #ifndef STEER_OBFS_H
 #define STEER_OBFS_H
@@ -74,19 +73,10 @@ uint16_t obfs_tcp_csum(uint32_t saddr, uint32_t daddr, const void *seg, size_t l
 /* Куда сдвинуть ack, приняв сегмент. Только вперёд, с учётом переполнения uint32. */
 uint32_t obfs_next_ack(uint32_t have, uint32_t seq, size_t plen);
 
-/* То же для сегмента без подписи (obfs): номер двигается, только если конец сегмента впереди и не дальше
- * объявленного окна (OBFS_WIN << OBFS_WSCALE). 1 — сдвинут. У xsteer сегмент проверен тегом записи, и ему
- * хватает obfs_next_ack (xs_conn_rx_ok). */
-int obfs_ack_take(uint32_t *ack, uint32_t seq, size_t plen);
 
 /* «адрес:порт» → адрес и порт. 0 — разобрано. */
 int obfs_split_hostport(const char *s, char *host, size_t hn, int *port);
 
-/* Циклы. Возвращают ненулевой код: выход из них — всегда отказ, подъём заново — дело
- * procd (клиент) или systemd (сервер). */
-int obfs_client(const char *out_name, const char *server, int server_port,
-                const char *listen_addr, int listen_port);
-int obfs_server(int listen_port, const char *forward, int forward_port);
 
 /* ---- сырой сокет, фильтры и правило против RST -----------------------------
  *

@@ -1147,10 +1147,9 @@ for f in src/proto/xsteer/xsclient.c src/proto/xsteer/xshub.c; do
         "$(grep -nE '(\.|->)mtu = ' "$f" | grep -E 'g_cf|g_conf|conf->' | grep -v xs_mtu_clamp; true)"
 done
 
-# Оба SYN обфускатора — первый и повтор — уходят с одним набором опций (OBFS_SYN_OPTS): повтор
-# шёл с одним MSS, и потеря первого SYN оставляла сессию без масштаба окна (I-292).
-check "src/proto/obfs/obfs.c: оба SYN с OBFS_SYN_OPTS" "2" "$(grep -c 'TH_SYN, NULL, 0, OBFS_SYN_OPTS)' src/proto/obfs/obfs.c)"
-check "src/proto/obfs/obfs.c: SYN с голым MSS не осталось" "0" "$(grep -c 'TH_SYN, NULL, 0, 1)' src/proto/obfs/obfs.c)"
+# Оба SYN xsteer — первый и повтор — уходят с одним набором опций (масштаб окна): повтор шёл с одним
+# MSS, и потеря первого SYN оставляла сессию без масштаба окна (I-292).
+check "src/proto/xsteer/xsconn.c: оба SYN с масштабом окна" "2" "$(grep -c 'TH_SYN, NULL, 0, OBFS_OPT_SCALE)' src/proto/xsteer/xsconn.c)"
 
 # ---- правило 2 (docs/architecture.md, раздел 2): платформа — модуль, выбираемый при запуске ----
 #
