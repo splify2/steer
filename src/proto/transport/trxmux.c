@@ -70,7 +70,10 @@ struct session {
     struct xh_config cfg, down_cfg;
     struct conn *down, *up;
     struct request *writer, *blocked;
-    unsigned char first;
+    /* Остаток тела POST packet-up, который не влез в окно при открытии (blocked): досылается по мере
+     * WINDOW_UPDATE, как тело POST у клиента Xray. Куча, не больше post_max, только пока POST открыт. */
+    unsigned char *rest;
+    size_t rest_n, rest_off;
     unsigned posts;
     struct outq out;
 };
@@ -262,14 +265,25 @@ static int request(struct session *s, enum xh_request_kind kind, const unsigned 
         x->seq++;          /* номер занят с отправкой HEADERS, даже при нулевом окне */
         c->requests_left--;
         if (sl_xh_layout_of(x->node.headers) != SL_XH_HEADER) {
-            if (!r->h.send_win) {
+            /* Тело — сколько пускают окна потока и соединения, остальное — позже (post_resume). Прежде
+             * POST нёс не больше окна соединения на момент отправки, и между тиками scMinPostsIntervalMs
+             * канал простаивал: 127 Мбит/с против 143 у Xray при RTT 50 мс. */
+            r->h.send_win_conn = c->ctl.send_win_conn;
+            long w = h2_room(&r->h);
+            size_t now_n = w <= 0 ? 0 : (size_t)w < n ? (size_t)w : n;
+            if (now_n < n) {
+                s->rest = malloc(n - now_n);
+                if (!s->rest) { c->failure = TR_ESOCK; return TR_ESOCK; }
+                memcpy(s->rest, data + now_n, n - now_n);
+                s->rest_n = n - now_n;
+                s->rest_off = 0;
                 s->blocked = r;
-                s->first = *data;
-                return 0;
             }
-            rc = h2_write(&r->h, data, n);
-            c->ctl.send_win_conn = r->h.send_win_conn;
-            if (!rc) rc = h2_end_stream(&r->h);
+            if (now_n) {
+                rc = h2_write(&r->h, data, now_n);
+                c->ctl.send_win_conn = r->h.send_win_conn;
+            }
+            if (!rc && !s->blocked) rc = h2_end_stream(&r->h);
             if (rc) c->failure = rc;
         }
     } else if (kind == XH_UP || x->mode == XH_STREAM_ONE) s->writer = r;
@@ -282,6 +296,9 @@ static void remove_request(struct conn *c, struct request **pp) {
     r->s->posts &= ~r->post_bit;
     if (r == r->s->blocked) {
         r->s->blocked = NULL;
+        free(r->s->rest);
+        r->s->rest = NULL;
+        r->s->rest_n = r->s->rest_off = 0;
         if (!r->s->error) r->s->error = H2_ERESET;
     }
     if (r == r->s->writer) r->s->writer = NULL;
@@ -526,6 +543,7 @@ static void release(struct session *s) {
     outq_free(&s->out);
     free_download(s);
     free(s->x.node_mem);
+    free(s->rest);
     free(s);
 }
 
@@ -583,7 +601,8 @@ static long room(struct session *s, int64_t now) {
     if (!reusable(c, now)) return 1;    /* открывать новую связь, только если есть данные */
     if (c->streams + c->reserved >= c->peer_max) return s->posts ? 0 : 1;
     if (sl_xh_layout_of(s->x.node.headers) == SL_XH_HEADER) return s->x.post_max;
-    return c->ctl.send_win_conn;
+    /* Тело больше окна соединения досылается (blocked), поэтому предел — размер POST, а не окно. */
+    return s->x.post_max ? (long)s->x.post_max : 65535;
 }
 
 static int finish_upload(struct session *s) {
@@ -614,8 +633,27 @@ static int upload(struct session *s, int64_t now) {
         s->fin_pending = n > 0;
         return 0;
     }
-    unsigned char buf[65535];
-    if (cap > (long)sizeof buf) cap = sizeof buf;
+    /* POST packet-up несёт до post_max (scMaxEachPostBytes, по умолчанию 1 МБ), как у клиента Xray. Прежний
+     * предел — буфер на стеке в 64 КиБ — при паузе между POST в 30 мс (scMinPostsIntervalMs) держал выгрузку
+     * на 64 КиБ / 30 мс = 17 Мбит/с против 143 у Xray (стенд compare/bench/stand.sh, RTT 50 мс). */
+    unsigned char sbuf[65535], *buf = sbuf;
+    size_t bcap = sizeof sbuf;
+    if (packet) {
+        size_t want = s->x.post_max ? s->x.post_max : (1u << 20);
+        if (want > (4u << 20)) want = 4u << 20;
+        /* Буфер один на поток-владелец (upload зовёт только owner, он один), а не на сессию: request
+         * копирует тело в очередь связи сразу, и сотня сессий не держит сотню мегабайт. */
+        static unsigned char *pbuf;
+        static size_t pcap;
+        if ((size_t)cap > sizeof sbuf && want > sizeof sbuf) {
+            if (pcap < want) {
+                unsigned char *nb = realloc(pbuf, want);
+                if (nb) { pbuf = nb; pcap = want; }
+            }
+            if (pbuf) { buf = pbuf; bcap = pcap; }
+        }
+    }
+    if (cap > (long)bcap) cap = (long)bcap;
     int body = packet && sl_xh_layout_of(s->x.node.headers) != SL_XH_HEADER;
     if (packet) {
         struct xh_range size = {s->x.post_min, s->x.post_max};
@@ -690,11 +728,19 @@ static void *owner(void *arg) {
             if (s->blocked && !s->error && !s->ended) {
                 struct h2 *h = &s->blocked->h;
                 h->send_win_conn = s->up->ctl.send_win_conn;
-                if (h2_room(h)) {
-                    s->error = h2_write(h, &s->first, 1);
+                long w = h2_room(h);
+                if (w > 0 && tr_link_pending(&s->up->link) < TR_OUT_HIWAT) {
+                    size_t left = s->rest_n - s->rest_off, k = (size_t)w < left ? (size_t)w : left;
+                    s->error = h2_write(h, s->rest + s->rest_off, k);
                     s->up->ctl.send_win_conn = h->send_win_conn;
-                    if (!s->error) s->error = h2_end_stream(h);
-                    s->blocked = NULL;
+                    s->rest_off += k;
+                    if (!s->error && s->rest_off == s->rest_n) {
+                        s->error = h2_end_stream(h);
+                        s->blocked = NULL;
+                        free(s->rest);
+                        s->rest = NULL;
+                        s->rest_n = s->rest_off = 0;
+                    }
                 }
             }
             if (s->error || s->ended) {
@@ -844,6 +890,17 @@ static int xm_open(struct transport *t, const struct tr_node *n, int timeout) {
     char id[40] = "";
     int rc = xh_prepare(&s->x, n, t->xh.req.mode, id);
     s->x.node.xh = &s->cfg;
+    /* packet-up: между POST пауза (scMinPostsIntervalMs, по умолчанию 30 мс), и всё, что туннель запишет за
+     * неё, обязано поместиться в пару — иначе POST несёт лишь буфер пары. При 32 КиБ (ядро удваивает до 64)
+     * это 64 КиБ / 30 мс = 17 Мбит/с против 143 у Xray, который копит POST до scMaxEachPostBytes (1 МБ).
+     * Буфер отправителя пары — до post_max; ядро тратит его, только пока данные лежат. SO_SNDBUFFORCE
+     * обходит net.core.wmem_max (у роутера 208 КиБ), без прав — обычный SO_SNDBUF. */
+    if (!rc && s->x.mode == XH_PACKET_UP && s->x.post_max > 65536) {
+        /* Вдвое: ядро считает в буфере и служебное (truesize), а туннель пишет и пока уходит прошлый POST. */
+        int want = (int)(s->x.post_max > (2u << 20) ? (4u << 20) : 2 * s->x.post_max);
+        if (setsockopt(pair[0], SOL_SOCKET, SO_SNDBUFFORCE, &want, sizeof want))
+            setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &want, sizeof want);
+    }
     if (!rc && cfg->download) {
         const struct tr_node *d = cfg->download;
         s->download = calloc(1, sizeof *s->download);
