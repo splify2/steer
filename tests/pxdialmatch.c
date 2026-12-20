@@ -194,7 +194,7 @@ static void trojan_deliver_bytes(const unsigned char *pkt, size_t n, size_t step
     struct px_node node; memset(&node, 0, sizeof node);
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&node, sess, &k, 1);
     feed_reset(NULL, 0);
     for (size_t o = 0; o < n; o += step)
@@ -207,7 +207,7 @@ static void test_trojan_udp(void) {
     {
         const struct dialer_ops *ops = &proxy_trojan_dialer;
         struct px_node node = {0};
-        struct flow_key k = { .v6 = 1 };
+        struct flow_key k = { .v6 = 1, .dport = 53 };
         void *s = calloc(1, ops->sess_size);
         ops->clear(s);
         g_hash_fail = 1;
@@ -256,7 +256,7 @@ static void test_trojan_udp(void) {
         struct px_node node; memset(&node, 0, sizeof node);
         void *sess = calloc(1, ops->sess_size);
         ops->clear(sess);
-        struct flow_key k; memset(&k, 0, sizeof k);
+        struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
         ops->flow_open(&node, sess, &k, 1);
         static const unsigned char bad[] = { 9, 0, 0, 0, 0, 0, 0, 0x00, 0x02, '\r', '\n', 'x', 'y' };
         check("trojan udp: неизвестный ATYP — конец соединения", -1,
@@ -281,7 +281,7 @@ static int http_connect_with(const struct px_node *n, const char *resp, size_t r
     const struct dialer_ops *ops = &proxy_http_dialer;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     inet_pton(AF_INET, "1.2.3.4", &k.dst); k.dport = 443;
     ops->flow_open(n, sess, &k, 0);
     feed_reset((const unsigned char *)resp, resp_n);
@@ -344,7 +344,7 @@ static void test_vmess_key_fail(void) {
     n.proto = PX_VMESS; n.vmess_sec = VMESS_AES128_GCM;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     ops->connect(&n, sess, 2);
     feed_reset(NULL, 0);
@@ -384,7 +384,7 @@ static void *vm_open(const struct dialer_ops *ops, struct px_node *n, struct flo
 static void test_vmess_limit(enum vmess_sec sec, int udp, int incoming) {
     const struct dialer_ops *ops = &proxy_vmess_dialer;
     struct px_node n = { .proto = PX_VMESS, .vmess_sec = sec };
-    struct flow_key k = {0};
+    struct flow_key k = { .dport = 53 };
     void *s = vm_open_flow(ops, &n, &k, udp);
     const unsigned char datagram[] = {0, 1, 'x'};
     const unsigned char *msg = datagram + (udp ? 0 : 2);
@@ -432,7 +432,7 @@ static void test_vmess_limit(enum vmess_sec sec, int udp, int incoming) {
 static void test_vmess_limit_batch(int udp) {
     const struct dialer_ops *ops = &proxy_vmess_dialer;
     struct px_node n = { .proto = PX_VMESS, .vmess_sec = VMESS_AUTO };
-    struct flow_key k = {0};
+    struct flow_key k = { .dport = 53 };
     void *s = vm_open_flow(ops, &n, &k, udp);
     static const unsigned char stream[TUNNEL_BUF];
     const unsigned char pair[] = {0, 1, 'a', 0, 1, 'b'};
@@ -451,7 +451,7 @@ static void test_vmess_limit_batch(int udp) {
 static void test_vmess_faults(void) {
     const struct dialer_ops *ops = &proxy_vmess_dialer;
     struct px_node n = { .proto = PX_VMESS, .vmess_sec = VMESS_AES128_GCM };
-    struct flow_key k = {0};
+    struct flow_key k = { .dport = 53 };
     const unsigned char msg[] = "abc";
     int failures[] = {F_SEAL, F_SHAKE, F_MD5, F_KDF, F_AES, F_OKAY};
     for (size_t i = 0; i < sizeof failures / sizeof *failures; i++) {
@@ -497,7 +497,7 @@ static void test_vmess_window(void) {
     const struct dialer_ops *ops = &proxy_vmess_dialer;
     struct px_node n; memset(&n, 0, sizeof n);
     n.proto = PX_VMESS; n.vmess_sec = VMESS_AES128_GCM;
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     static unsigned char big[40000];
     memset(big, 'x', sizeof big);
 
@@ -558,7 +558,7 @@ static void test_ss2022_big_chunk(void) {
     n.proto = PX_SS; n.ss_method = SS_2022_AES128; n.ss_key_n = 16;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     ops->connect(&n, sess, 2);
     feed_reset(NULL, 0);
@@ -661,7 +661,7 @@ static void ss_down_case(const char *name, int method, int is2022, int nch, size
     n.proto = PX_SS; n.ss_method = method; n.ss_key_n = 16;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     ops->connect(&n, sess, 2);
     feed_reset(NULL, 0);
@@ -699,7 +699,7 @@ static void test_vmess_down_room(void) {
     n.proto = PX_VMESS; n.vmess_sec = VMESS_AES128_GCM;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     ops->connect(&n, sess, 2);
     feed_reset(NULL, 0);
@@ -829,7 +829,9 @@ static void test_udp_partial(const char *who, const struct dialer_ops *ops, stru
     char t[160];
     static unsigned char batch[3 * (2 + 4)];
     for (int i = 0; i < 3; i++) { batch[i * 6] = 0; batch[i * 6 + 1] = 4; memset(batch + i * 6 + 2, 'u' + i, 4); }
-    struct flow_key k; memset(&k, 0, sizeof k);
+    /* Порт назначения не 0: ключ с нулевым портом — сессия по источнику (DC_UDP_CONE), где адрес
+     * едет в каждой датаграмме, а здесь датаграммы голые. */
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
     g_udp_fd = FAKE_UDP_FD;
@@ -874,7 +876,7 @@ static int socks_try_rep(const unsigned char *rep, size_t rep_n, int with_user, 
     if (with_user) { snprintf(n.user, sizeof n.user, "u"); snprintf(n.pass, sizeof n.pass, "p"); }
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     int rc = ops->connect(&n, sess, 2);
     ops->close(sess); free(sess);
@@ -931,7 +933,7 @@ static void test_socks_udp_short(void) {
 static void test_udp_read(int socks, int port) {
     const struct dialer_ops *ops = socks ? &proxy_socks_dialer : &proxy_ss_dialer;
     struct px_node n = { .proto = socks ? PX_SOCKS : PX_SS, .socks_ver = 5, .ss_method = SS_NONE };
-    struct flow_key k = {0};
+    struct flow_key k = { .dport = 53 };
     int dg[2], sp[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dg) || socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) abort();
     unsigned char rep[] = { 5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, (unsigned char)port };
@@ -1036,7 +1038,7 @@ static void test_big_dgram(void) {
     static unsigned char big[2 + 40000];
     big[0] = 40000 >> 8; big[1] = 40000 & 255;
     for (size_t i = 0; i < 40000; i++) big[2 + i] = (unsigned char)(i * 7 + 3);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     static unsigned char fr[UDP_DGRAM_ABS + 64];
     check("dgram_max: trojan — UDP_DGRAM_ABS", 1, proxy_trojan_dialer.dgram_max == UDP_DGRAM_ABS);
     check("dgram_max: vmess — один кусок тела (0x3FEF)", 1, proxy_vmess_dialer.dgram_max == 0x3FEF);
@@ -1130,7 +1132,7 @@ static void test_socks_live(void) {
     n.proto = PX_SOCKS; n.socks_ver = 5;
     void *sess = calloc(1, ops->sess_size);
     ops->clear(sess);
-    struct flow_key k; memset(&k, 0, sizeof k);
+    struct flow_key k; memset(&k, 0, sizeof k); k.dport = 53;
     ops->flow_open(&n, sess, &k, 0);
     int rc = ops->connect(&n, sess, 2);
     g_tcp_fd = -1;
