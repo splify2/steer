@@ -23,6 +23,7 @@
 struct socks_sess {
     uint8_t header_sent;
     uint8_t udp;
+    uint8_t cone;                /* UDP по источнику (DC_UDP_CONE): адрес — в каждой датаграмме */
     int cfd;                     /* TCP: поток; UDP: управляющее соединение */
     int udpfd;                   /* UDP: сокет к ретранслятору; TCP: -1 */
     uint8_t dst[16]; uint8_t v6; uint16_t dport;
@@ -51,6 +52,7 @@ static int sk_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     const struct px_node *n = ctx;
     struct socks_sess *s = sess;
     s->udp = (uint8_t)udp;
+    s->cone = (uint8_t)(udp && dialer_cone_key(k));
     s->v6 = k->v6;
     memcpy(s->dst, flow_dst_bytes(k), flow_alen(k));
     s->dport = k->dport;
@@ -263,7 +265,9 @@ static int sk_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         if (!pkt) return SEND_FATAL;
         size_t o = 0;
         pkt[o++] = 0; pkt[o++] = 0; pkt[o++] = 0;    /* RSV RSV FRAG */
-        o += px_socks_addr(pkt + o, s->v6, s->dst, s->dport);
+        /* По источнику адрес уже в начале датаграммы — тот же адрес SOCKS5, что ждёт ретранслятор. */
+        if (!s->cone) o += px_socks_addr(pkt + o, s->v6, s->dst, s->dport);
+        else if (!dialer_cone_alen(p, dl)) return SEND_FATAL;
         memcpy(pkt + o, p, dl); o += dl;
         ssize_t w = send(s->udpfd, pkt, o, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -309,7 +313,8 @@ static int sk_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
 
 static int sk_deliver(const void *ctx, void *sess, int udp, const unsigned char *rx, size_t got,
                       dialer_emit_fn emit, void *arg) {
-    (void)ctx; (void)sess;
+    (void)ctx;
+    const struct socks_sess *s = sess;
     if (!udp) return got ? emit(arg, rx, got) : 0;
     /* RSV(2) FRAG(1) и тип адреса (1): короче — не датаграмма. «got < 3» пропускал got == 3 и читал
      * rx[3] за концом принятого. */
@@ -321,6 +326,8 @@ static int sk_deliver(const void *ctx, void *sess, int udp, const unsigned char 
     else if (rx[o] == 3) { if (got < o + 2 || !rx[o + 1]) return 0; al = 2 + rx[o + 1] + 2; }
     else return 0;
     if (got < o + al) return 0;
+    /* По источнику: адрес отдаём стеку вместе с данными (DC_UDP_CONE); имя он не возьмёт. */
+    if (s->cone) return dialer_cone_alen(rx + o, got - o) ? emit(arg, rx + o, got - o) : 0;
     return emit(arg, rx + o + al, got - o - al);
 }
 
@@ -348,7 +355,7 @@ static int sk_out_flush(const void *ctx, void *sess) {
 
 const struct dialer_ops proxy_socks_dialer = {
     .name = "socks",
-    .caps = DC_UDP_OWN,
+    .caps = DC_UDP_OWN | DC_UDP_CONE,
     .sess_size = sizeof(struct socks_sess),
     .peer = sk_peer, .describe = sk_describe, .strerror = px_strerror,
     .connect = sk_connect, .take = sk_take, .close = sk_close, .clear = sk_clear,

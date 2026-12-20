@@ -28,7 +28,7 @@ BASE=$((26000 + $$ % 20000))
 HP=$BASE; UP=$((BASE+1))
 TR=$((BASE+2)); SS=$((BASE+3)); SS22=$((BASE+4)); SK=$((BASE+5)); HT=$((BASE+6)); VM=$((BASE+7))
 VMC=$((BASE+8)); SS22C=$((BASE+9)); SSN=$((BASE+10)); SK4=$((BASE+11)); VMWS=$((BASE+12)); SSMU=$((BASE+13))
-SINK=$((BASE+14))
+SINK=$((BASE+14)); UP2=$((BASE+15))
 U=00000000-0000-0000-0000-000000000abc
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$W/k.pem" -out "$W/c.pem" \
@@ -43,13 +43,15 @@ class H(http.server.BaseHTTPRequestHandler):
 socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 PIDS="$PIDS $!"
-python3 - "$UP" <<'PY' &
+for p in "$UP" "$UP2"; do
+python3 - "$p" <<'PY' &
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", int(sys.argv[1])))
 while True:
     d, a = s.recvfrom(65535); s.sendto(b"echo:" + d, a)
 PY
 PIDS="$PIDS $!"
+done
 
 # Медленный приёмник: читает понемногу (буферы по дороге заполняются — отправка клиента упирается
 # в полный сокет), счёт байт — в ответ «GOT n», когда пришло 4 МБ. Начало «05 01 00» — он же сам
@@ -177,6 +179,12 @@ BURST=1 run "trojan udp: пачка и 1400 байт" "trojan://tp@localhost:$TR
 BURST=1 run "ss udp: пачка и 1400 байт" "ss://aes-256-gcm:sspass@localhost:$SS" udp $UP
 BURST=1 run "socks5 udp: пачка и 1400 байт" "socks5://su:sp@localhost:$SK" udp $UP
 BURST=1 run "vmess udp: пачка и 1400 байт" "$(vmess_url $VM tcp '' aes-128-gcm)" udp $UP
+
+# NAT по источнику (DC_UDP_CONE): одна сессия без назначения, датаграммы попеременно к двум эхо; у каждого
+# ответа впереди адрес отправителя, и он тот, кому слали.
+CONE=$UP2 run "trojan udp по источнику: два назначения" "trojan://tp@localhost:$TR?security=tls&sni=test.example&pcs=$PCS" udp $UP
+CONE=$UP2 run "ss udp по источнику: два назначения" "ss://aes-256-gcm:sspass@localhost:$SS" udp $UP
+CONE=$UP2 run "socks5 udp по источнику: два назначения" "socks5://su:sp@localhost:$SK" udp $UP
 
 # Исправная связь и неверное содержимое не должны давать зелёный результат.
 for proto in tcp udp; do

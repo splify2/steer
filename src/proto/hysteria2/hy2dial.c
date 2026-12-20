@@ -42,6 +42,7 @@ static int h2_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     struct hy2_flow *f = sess;
     memset(f, 0, sizeof *f);
     f->udp = (uint8_t)udp;
+    f->cone = (uint8_t)(udp && dialer_cone_key(k));
     f->v6 = k->v6;
     memcpy(f->dst, flow_dst_bytes(k), flow_alen(k));
     f->dport = k->dport;
@@ -137,7 +138,7 @@ const struct dialer_ops hy2_dialer = {
     /* DC_INLOOP: QUIC живёт в цикле рабочего потока, у соединения клиента нет ни дескриптора, ни потока,
      * ни пары сокетов. Окно клиента — место в буфере потока QUIC (room): подтверждать нечем и незачем
      * придерживать, оно само растёт по ACK узла. */
-    .caps = DC_INLOOP | DC_WAIT_US,
+    .caps = DC_INLOOP | DC_WAIT_US | DC_UDP_CONE,
     .sess_size = sizeof(struct hy2_flow),
     .peer = h2_peer,
     .describe = h2_describe,

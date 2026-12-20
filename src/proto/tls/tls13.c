@@ -34,6 +34,9 @@
 #include "tls13_offered.h"
 #include "tls13_engine.h"
 #include "wipe.h"
+#include "rxdrain.h"
+
+RXDRAIN_DEFINE;
 
 /* Из reality.c: тот же X25519, но со вторым множителем из ServerHello. Общая функция, а
  * не копия, потому что копия крипто-кода — это два места, где может разойтись прижатие
@@ -152,7 +155,7 @@ static int rbuf_fill(struct tls13 *t) {
     while (r < 0 && errno == EINTR);
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_EAGAIN;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) { g_rx_eagain = 1; return TLS13_EAGAIN; }
         return TLS13_EIO;
     }
     t->rbuf_n += (size_t)r;

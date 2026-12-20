@@ -47,6 +47,8 @@
 
 #include "tun.h"
 #include "rtx.h"
+#include "rxdrain.h"
+#include <sys/types.h>
 #include "spsc.h"
 #include <sys/syscall.h>
 /* Ожидание с точностью до микросекунды (epoll_pwait2, Linux 5.11+). Ядро без вызова отвечает ENOSYS
@@ -321,6 +323,8 @@ struct conn {
     /* Заявка этого соединения учтена в доле источника (src_pend_take): снять её надо ровно один раз —
      * при разборе готовности, при снятии заявок на выходе или при закрытии (pend_release). */
     uint8_t pend_acct;
+    /* Поток UDP по источнику (DC_UDP_CONE): ключ без назначения, адрес — в каждой датаграмме. */
+    uint8_t cone;
 };
 
 /* Горячая запись обязана оставаться маленькой — в этом весь смысл разделения. Проверка
@@ -457,7 +461,10 @@ static uint32_t client_ring_cap(size_t needed) {
     return cap;
 }
 
+static inline int spl_dn_full(const struct conn *c);
 static int client_can_take_record(const struct conn *c) {
+    /* splice: pipe к клиенту полон — у узла не читаем, ждём EPOLLOUT клиента. */
+    if (spl_dn_full(c)) return 0;
     if (RTX_CAP - c->rtx.len < CLIENT_ROOM_RESERVE) return 0;
     if (c->rtx.cap - c->rtx.len >= CLIENT_ROOM_RESERVE) return 1;
     return mem_room(&c->key, client_ring_cap(c->rtx.len + CLIENT_ROOM_RESERVE) - c->rtx.cap);
@@ -623,6 +630,57 @@ static int conn_halfclose(const struct conn *c) {
 /* Дайлер живёт в цикле рабочего (DC_INLOOP): у соединения клиента нет дескриптора, а установщика нет вовсе.
  * Задаётся в stack_setup вместе с g_dl. */
 static int g_inloop;
+
+/* ---- прямое копирование splice (DC_RAW_FD) ------------------------------------------------------------
+ *
+ * Когда связь с узлом в обе стороны идёт как есть (Vision direct) и ни у дайлера, ни у нас ничего не лежит,
+ * соединение — это просто два сокета TCP. Байты между ними переносит ядро: сокет → pipe → сокет (splice),
+ * без копии в память процесса и обратно. Так делает Xray; замер до этого (стенд compare/bench/stand-vision.sh):
+ * процессор клиента на скачивании 0,60 против 0,24 с/ГиБ. Состояние — указатель в хвосте сессии (g_sp_off),
+ * горячая запись conn не растёт; pipe заводятся только у таких соединений. Остаток в pipe — то же, что
+ * кольцо клиента (rtx) или ранние данные (early): закрытие половины ждёт, пока он уйдёт. */
+struct spl {
+    int pu[2], pd[2];          /* вверх (клиент → узел) и вниз */
+    uint32_t un, dn;           /* сколько лежит в pipe */
+    uint32_t cap;              /* ёмкость каждого pipe (F_SETPIPE_SZ) */
+    int off;                   /* pipe не дались: больше не пробовать */
+};
+static size_t g_sp_off;        /* смещение указателя в шаге сессии; 0 — дайлер без DC_RAW_FD */
+/* NAT UDP по источнику (DC_UDP_CONE): сессия UDP — на адрес и порт клиента, назначение — в каждой датаграмме.
+ * STEER_TUN_NOCONE=1 — по сессии на назначение, как прежде. */
+static int g_udp_cone;
+/* Ключ поиска и сессии UDP при DC_UDP_CONE: без назначения. DNS (порт 53) — прежним ключом: вопрос — одна
+ * датаграмма, и его сессия закрывается за секунды (DNS_IDLE_S), а общей с другими назначениями жила бы срок UDP. */
+static inline const struct flow_key *cone_key(const struct flow_key *k, struct flow_key *tmp) {
+    if (!g_udp_cone || k->proto != 17 || k->dport == 53) return k;
+    *tmp = *k;
+    memset(tmp->dst6, 0, sizeof tmp->dst6);
+    tmp->dport = 0;
+    return tmp;
+}
+static inline struct spl **spl_slot(const struct conn *c) {
+    return (struct spl **)((unsigned char *)SESS(c) + g_sp_off);
+}
+static inline struct spl *conn_spl(const struct conn *c) {
+    struct spl *p = g_sp_off ? *spl_slot(c) : NULL;
+    return p && !p->off ? p : NULL;
+}
+static inline uint32_t spl_un(const struct conn *c) { struct spl *p = conn_spl(c); return p ? p->un : 0; }
+static inline uint32_t spl_dn(const struct conn *c) { struct spl *p = conn_spl(c); return p ? p->dn : 0; }
+/* pipe полон: у источника не читать, пока приёмник не заберёт. */
+static inline int spl_up_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && p->un >= p->cap; }
+static inline int spl_dn_full(const struct conn *c) { struct spl *p = conn_spl(c); return p && p->dn >= p->cap; }
+static void spl_free(struct conn *c) {
+    if (!g_sp_off) return;
+    struct spl *p = *spl_slot(c);
+    if (!p) return;
+    for (int i = 0; i < 2; i++) {
+        if (p->pu[i] >= 0) close(p->pu[i]);
+        if (p->pd[i] >= 0) close(p->pd[i]);
+    }
+    free(p);
+    *spl_slot(c) = NULL;
+}
 /* Сколько рабочих запрошено (stack_run до запуска потоков): дайлер с DC_INLOOP делит по ним то, что у него
  * общее на процесс (loop_start). */
 static int g_workers_plan = 1;
@@ -2337,6 +2395,7 @@ static void conn_drop(struct conn *c) {
             free(host_tcp(c)->rx);
             free(host_tcp(c)->tx);
         }
+        spl_free(c);
         g_dl->ops->close(SESS(c));
         conn_unlink(c);
         g_freelist[g_free_n++] = (uint32_t)(c - g_conns);
@@ -2594,9 +2653,22 @@ static size_t dgram_limit(void) {
  *
  * Запас в 64 байта под обрамление: у VLESS оно два байта длины, но буфер стека не должен
  * знать, чьё именно. */
-static int udp_send_dgram(struct conn *c, const unsigned char *p, size_t n) {
+static int udp_send_dgram(struct conn *c, const struct flow_key *k, const unsigned char *p, size_t n) {
     static __thread unsigned char fr[UDP_DGRAM_ABS + 64];
+    static __thread unsigned char ab[DIALER_CONE_AMAX + UDP_DGRAM_ABS];
     if (n > dgram_limit()) return SEND_FATAL;
+    if (c->cone) {
+        /* Назначение — в датаграмме (DC_UDP_CONE): адрес SOCKS5 и нагрузка одним куском. */
+        size_t al = 0;
+        ab[al++] = k->v6 ? 4 : 1;
+        memcpy(ab + al, flow_dst_bytes(k), flow_alen(k));
+        al += flow_alen(k);
+        ab[al++] = (unsigned char)(k->dport >> 8);
+        ab[al++] = (unsigned char)k->dport;
+        memcpy(ab + al, p, n);
+        p = ab;
+        n += al;
+    }
     size_t fn = g_dl->ops->dgram_frame(p, n, fr, sizeof(fr));
     if (!fn) return SEND_FATAL;
     /* Сессия ещё устанавливается: писать в неё нельзя — в ней работает установщик, — а
@@ -2620,13 +2692,96 @@ struct emit_ctx {
     size_t total;
 };
 
+/* Пачка датаграмм к клиенту (USO, udp_write_batch): подряд идущие датаграммы одного потока одного размера
+ * (последняя может быть короче) копятся и уходят одной записью — в конце прохода чтения соединения
+ * (drain_conn_reads), при смене потока или размера. Копится копия адресов, а не указатель на соединение:
+ * сброс не трогает слот. Одна пачка на поток цикла. */
+#define UCO_SEGS 64
+struct ucoal {
+    const struct tun_dev *tun;
+    uint8_t v6, short_tail;
+    uint8_t from[16], to[16];
+    uint16_t fport, tport;
+    uint32_t seg, cnt;
+    size_t n;
+    unsigned char d[UDP_DGRAM_ABS];
+};
+static __thread struct ucoal *g_uc;
+
+static void ucoal_flush(void) {
+    struct ucoal *u = g_uc;
+    if (!u || !u->cnt) return;
+    int r = udp_write_batch(u->tun, u->v6, u->from, u->to, u->fport, u->tport, u->d, u->n, u->seg,
+                            u->v6 ? ip6_id_next() : ip_id_next());
+    if (r == -2) {
+        /* Ядро пачек не принимает: по одной, прежним путём. */
+        for (size_t off = 0; off < u->n; off += u->seg) {
+            size_t k = u->n - off < u->seg ? u->n - off : u->seg;
+            if (u->v6) (void)udp_write_to_client6(u->tun, u->from, u->to, u->fport, u->tport, u->d + off, k, ip6_id_next());
+            else {
+                uint32_t f4, t4;
+                memcpy(&f4, u->from, 4);
+                memcpy(&t4, u->to, 4);
+                (void)udp_write_to_client(u->tun, f4, t4, u->fport, u->tport, u->d + off, k, ip_id_next());
+            }
+        }
+    }
+    u->cnt = 0;
+    u->n = 0;
+    u->short_tail = 0;
+}
+
+/* Положить датаграмму в пачку. 1 — легла; 0 — пачкой не пойдёт (пишется как прежде). */
+static int ucoal_add(const struct tun_dev *tun, int v6, const uint8_t *from, uint16_t fport, const uint8_t *to,
+                     uint16_t tport, const unsigned char *p, size_t n) {
+    size_t al = v6 ? 16 : 4;
+    /* Кусок с заголовками обязан влезть в MTU: больше — фрагменты, их режем сами. */
+    if (!n || n > (v6 ? UDP6_MTU_PAYLOAD : UDP_MTU_PAYLOAD) - 8 || !tun_udp_uso(tun)) { ucoal_flush(); return 0; }
+    if (!g_uc && !(g_uc = calloc(1, sizeof *g_uc))) return 0;
+    struct ucoal *u = g_uc;
+    if (u->cnt && (u->tun != tun || u->v6 != v6 || u->fport != fport || u->tport != tport || u->short_tail ||
+                   n > u->seg || u->cnt >= UCO_SEGS || u->n + n > UDP_DGRAM_ABS ||
+                   memcmp(u->from, from, al) || memcmp(u->to, to, al)))
+        ucoal_flush();
+    if (!u->cnt) {
+        u->tun = tun;
+        u->v6 = (uint8_t)v6;
+        memcpy(u->from, from, al);
+        memcpy(u->to, to, al);
+        u->fport = fport;
+        u->tport = tport;
+        u->seg = (uint32_t)n;
+    }
+    memcpy(u->d + u->n, p, n);
+    u->n += n;
+    u->cnt++;
+    if (n < u->seg) u->short_tail = 1;
+    return 1;
+}
+
 /* Целая датаграмма от узла — клиенту. */
 static int emit_dgram(void *arg, const unsigned char *p, size_t n) {
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
-    int wr = c->key.v6 ? udp_write_to_client6(e->tun, c->key.dst6, c->key.src6, c->key.dport, c->key.sport,
+    const unsigned char *from = c->key.v6 ? c->key.dst6 : (const unsigned char *)&c->key.dst;
+    uint16_t fport = c->key.dport;
+    if (c->cone) {
+        /* Сессия по источнику: от кого датаграмма — в её начале (DC_UDP_CONE). Чужое семейство или имя вместо
+         * адреса клиенту не отдать — молча мимо, как потерю UDP. */
+        size_t al = dialer_cone_alen(p, n);
+        if (!al || (al == 19) != !!c->key.v6) return 0;
+        from = p + 1;
+        fport = (uint16_t)(p[al - 2] << 8 | p[al - 1]);
+        p += al;
+        n -= al;
+    }
+    uint32_t from4;
+    memcpy(&from4, from, 4);
+    const uint8_t *to = c->key.v6 ? c->key.src6 : (const uint8_t *)&c->key.src;
+    int wr = ucoal_add(e->tun, c->key.v6, from, fport, to, c->key.sport, p, n) ? 0 :
+             c->key.v6 ? udp_write_to_client6(e->tun, from, c->key.src6, fport, c->key.sport,
                                               p, n, ip6_id_next())
-                       : udp_write_to_client(e->tun, c->key.dst, c->key.src, c->key.dport, c->key.sport,
+                       : udp_write_to_client(e->tun, from4, c->key.src, fport, c->key.sport,
                                              p, n, ip_id_next());
     if (wr != 0) return -1;
     TR("клиенту датаграмма %zu байт\n", n);
@@ -2700,6 +2855,8 @@ static __thread unsigned g_overemit;
  * что считал всегда, — сколько байт пришло от узла за порцию (DRAIN_MAX_BYTES) и сколько
  * времени ушло на само чтение (STEER_TUN_STATS), — и эти числа не должны зависеть от того,
  * сколько стоит разбор протокола. */
+RXDRAIN_DEFINE;
+static __thread int g_read_eagain;
 static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx_n) {
     /* Статический, а не на стеке: буфер размером с запись TLS — это шестнадцать килобайт
      * стека на каждый вызов, а поток обработки здесь один. */
@@ -2710,7 +2867,10 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, size_t *rx
     TR("чтение conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
     uint64_t r0 = g_stats ? now_ns() : 0;
     const unsigned char *rx = buf;
+    g_rx_eagain = 0;
     int rc = g_dl->ops->read(s, buf, sizeof(buf), &rx, &got);
+    /* Пустое чтение кончилось на EAGAIN у сокета узла — он пуст, poll после него не нужен (rxdrain.h). */
+    g_read_eagain = !got && g_rx_eagain;
     *rx_n = got;
     if (g_stats) g_st.recv_ns += now_ns() - r0;
     g_rx_total += got;
@@ -3057,7 +3217,11 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
      * заголовка, и неполной датаграммы здесь быть не может. Проверка всё равно стоит —
      * отправить серверу обрубок под видом целой датаграммы хуже, чем потерять её. */
     if (k->frag || !dn) return;
-    if (dn > dgram_limit()) {
+    /* Порт 0 — не назначение (и ключ сессии по источнику, DC_UDP_CONE): такого пакета честный клиент не шлёт. */
+    if (!k->dport) return;
+    /* У сессии по источнику в датаграмме едет ещё и адрес (до DIALER_CONE_AMAX). */
+    size_t dlim = dgram_limit() - (g_udp_cone && k->dport != 53 ? DIALER_CONE_AMAX : 0);
+    if (dn > dlim) {
         /* Крупнее, чем несёт дайлер, — потеря, и молчать о ней нельзя: снаружи это «QUIC/DNS через туннель
          * иногда не работает». Счётчик общий (потоков цикла несколько), сообщение — раз в десять секунд. */
         unsigned long long tot = __atomic_add_fetch(&g_udp_toobig, 1, __ATOMIC_RELAXED);
@@ -3065,7 +3229,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         if (g_now_s - said_big >= 10) {
             said_big = g_now_s;
             fprintf(stderr, LOG_W "датаграмма UDP %zu байт больше предела протокола %s (%zu) — отброшена; "
-                            "всего отброшено %llu\n", dn, g_dl->ops->name, dgram_limit(), tot);
+                            "всего отброшено %llu\n", dn, g_dl->ops->name, dlim, tot);
         }
         return;
     }
@@ -3101,7 +3265,9 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         c->used = 1;
         c->born_turn = g_turn;
         c->is_udp = 1;
-        c->key = *k;
+        struct flow_key ck;
+        c->key = *cone_key(k, &ck);
+        c->cone = c->key.dport == 0;
         c->fd = -1;
         c->aux = -1;
         conn_link(c);                               /* после ключа: хэш считается по нему */
@@ -3113,7 +3279,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
             return;
         }
         /* Отказ дайлер называет сам (у VLESS — негодный UUID узла, I-097). */
-        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), k, 1) != 0) {
+        if (g_dl->ops->flow_open(g_dl->ctx, SESS(c), &c->key, 1) != 0) {
             conn_drop(c);
             return;
         }
@@ -3146,6 +3312,12 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         spare_refill();
     }
 
+    /* Сессия по источнику: политика хоста — на каждое назначение, а не только на первое. */
+    if (c->cone && flow_rejected(k, 1)) {
+        udp_refuse(tun, pkt, n);
+        return;
+    }
+
     c->last = g_now_s;
 
     /* Хвост ранних датаграмм, не уместившийся в окно h2 при готовности потока, обязан уйти
@@ -3164,7 +3336,7 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
         }
     }
 
-    int sr = udp_send_dgram(c, pkt + off, dn);
+    int sr = udp_send_dgram(c, k, pkt + off, dn);
     if (sr == SEND_OK) {
         TR("датаграмма клиента %zu байт -> серверу\n", dn);
         return;
@@ -3672,7 +3844,8 @@ static void handle_packet_one(const struct tun_dev *tun, const unsigned char *pk
         return;
     }
 
-    struct conn *c = conn_find(&k);
+    struct flow_key ck;
+    struct conn *c = conn_find(cone_key(&k, &ck));
 
     if (k.proto == 17) {
         /* Длина UDP проверена в ip_parse. Лишние байты IP не принадлежат датаграмме. */
@@ -3857,13 +4030,157 @@ static void aux_event(int ep, struct conn *c) {
 
 static void drain_conn_reads(struct conn *c, const struct tun_dev *tun);
 
+/* pipe растим до SPL_PIPE (по умолчанию он 64 КиБ). 1 МиБ — как у Go (internal/poll, maxSpliceSize): за вызов
+ * переносится больше, вызовов на ГиБ меньше. Страницы pipe не свои — это страницы пакетов, которые ядро держало
+ * бы и так; занятыми они бывают, только пока клиент медленнее узла. Порция за вызов — SPL_BUDGET. */
+#define SPL_PIPE   (1024 * 1024)
+#define SPL_BUDGET (1024 * 1024)
+
+/* Перейти на splice, если можно: сокет клиента, поток TCP, дайлер отдал сокет узла, а у нас пусто (кольцо
+ * клиента, ранние данные) и обе половины открыты. Переход навсегда. */
+static void spl_try(struct conn *c) {
+    if (!g_sp_off || !c->cfd1 || c->is_udp || c->pending || c->fd < 0 || g_inloop || g_host_tun) return;
+    if (*spl_slot(c)) return;
+    /* tx_fin 2 — только «закрытие половины узлу не поддерживается», а не конец потока. */
+    if (c->rtx.len || c->early || c->client_fin || c->srv_closed || c->tx_fin == 1 || c->rx_fin_sent) return;
+    int fd = g_dl->ops->raw_fd(g_dl->ctx, SESS(c));
+    if (fd < 0 || fd != c->fd) return;
+    struct spl *p = calloc(1, sizeof *p);
+    if (!p) return;
+    p->pu[0] = p->pu[1] = p->pd[0] = p->pd[1] = -1;
+    *spl_slot(c) = p;
+    if (pipe2(p->pu, O_NONBLOCK | O_CLOEXEC) || pipe2(p->pd, O_NONBLOCK | O_CLOEXEC)) {
+        p->off = 1;                     /* дескрипторов нет — остаёмся на копии */
+        return;
+    }
+    int a = fcntl(p->pu[1], F_SETPIPE_SZ, SPL_PIPE), b = fcntl(p->pd[1], F_SETPIPE_SZ, SPL_PIPE);
+    if (a <= 0) a = fcntl(p->pu[1], F_GETPIPE_SZ);
+    if (b <= 0) b = fcntl(p->pd[1], F_GETPIPE_SZ);
+    p->cap = (uint32_t)(a > 0 && (b <= 0 || a < b) ? a : b > 0 ? b : 65536);
+    /* Сокет узла дальше читаем и пишем только мы и только без ожидания. */
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    TR("conn#%ld: splice\n", (long)(c - g_conns));
+}
+
+/* Узел → клиент. Узел читаем, пока в pipe есть место, — и тогда, когда клиент занят: иначе приём шёл бы рывками,
+ * а окно TCP узла схлопывалось бы на каждом полном сокете клиента. */
+static void spl_down(struct conn *c) {
+    struct spl *p = conn_spl(c);
+    size_t moved = 0;
+    int cfull = 0, nempty = 0;
+    for (;;) {
+        int prog = 0;
+        if (p->dn && !cfull) {
+            ssize_t w = splice(p->pd[0], NULL, conn_cfd(c), NULL, p->dn, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (w > 0) {
+                p->dn -= (uint32_t)w;
+                c->last = g_now_s;
+                if (c->srv_closed) c->closed_at = g_now_ns;
+                prog = 1;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                c->carmed &= (uint8_t)~CWR;
+                cfull = 1;
+            } else {
+                c->client_gone = 1;
+                return;
+            }
+        }
+        if (!c->srv_closed && !nempty && p->dn < p->cap) {
+            if (moved >= SPL_BUDGET) { c->rx_ready = 1; return; }
+            ssize_t r = splice(c->fd, NULL, p->pd[1], NULL, p->cap - p->dn, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (r > 0) {
+                p->dn += (uint32_t)r;
+                moved += (size_t)r;
+                g_rx_total += (uint64_t)r;
+                c->path_ms = g_path_ms;
+                c->resume_check = 0;
+                prog = 1;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                c->rx_ready = 0;
+                nempty = 1;
+            } else {
+                /* Конец потока узла (или обрыв): дальше — прежний путь закрытия после сервера. */
+                c->srv_closed = 1;
+                c->closed_at = g_now_ns;
+                c->rx_ready = 0;
+                if (r < 0) { conn_node_lost(c); c->aborted = 1; }
+            }
+        } else if (!c->srv_closed && p->dn >= p->cap) {
+            c->rx_ready = 1;            /* pipe полон: дочитаем, когда клиент заберёт (EPOLLOUT) */
+        }
+        if (!prog) return;
+    }
+}
+
+/* Клиент → узел, так же: клиента читаем, пока в pipe есть место. */
+static void spl_up(struct conn *c) {
+    struct spl *p = conn_spl(c);
+    size_t moved = 0;
+    int nfull = 0;
+    for (;;) {
+        int prog = 0;
+        if (p->un && !nfull) {
+            ssize_t w = splice(p->pu[0], NULL, c->fd, NULL, p->un, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (w > 0) {
+                p->un -= (uint32_t)w;
+                c->path_ms = g_path_ms;
+                c->sent_any = 1;
+                prog = 1;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                nfull = 1;              /* ждём EPOLLOUT узла (ARM_OUT) */
+            } else {
+                conn_node_lost(c);
+                c->srv_closed = 1;
+                c->closed_at = g_now_ns;
+                c->aborted = 1;
+                return;
+            }
+        }
+        if ((c->carmed & CRD) && !c->client_fin && p->un < p->cap && moved < SPL_BUDGET) {
+            ssize_t r = splice(conn_cfd(c), NULL, p->pu[1], NULL, p->cap - p->un, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (r > 0) {
+                p->un += (uint32_t)r;
+                moved += (size_t)r;
+                c->last = g_now_s;
+                prog = 1;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                c->carmed &= (uint8_t)~CRD;
+            } else {
+                c->last = g_now_s;
+                c->carmed &= (uint8_t)~CRD;
+                if (r == 0) c->client_fin = 1;
+                else c->client_gone = 1;
+            }
+        }
+        if (!prog) return;
+    }
+}
+
 static void drain_conn(struct conn *c, const struct tun_dev *tun) {
     drain_conn_reads(c, tun);
     if (c->cfd1 && c->rtx.len) sock_flush(c);
+    if (g_sp_off && c->used && c->cfd1 && !c->rtx.len) spl_try(c);
 }
 
+static void drain_conn_reads_(struct conn *c, const struct tun_dev *tun);
 static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
+    drain_conn_reads_(c, tun);
+    /* Пачка датаграмм этого прохода — клиенту (USO): до ожидания у цикла ничего не копится. */
+    if (c->is_udp) ucoal_flush();
+}
+
+static void drain_conn_reads_(struct conn *c, const struct tun_dev *tun) {
     conn_flow_init(c);
+    if (conn_spl(c)) { spl_down(c); return; }
     const struct dialer_ops *d = g_dl->ops;
     void *s = SESS(c);
     int reads = 0;
@@ -3914,6 +4231,9 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
          * загрузки из пяти). Поэтому пустое чтение проверяется poll'ом: готов сокет — читаем дальше. */
         if (!rx_n) {
             if (g_inloop) return;       /* дескриптора нет, а всё пришедшее лежит в сессии (has_data выше) */
+            /* Чтение само дошло до EAGAIN: сокет пуст, спрашивать ядро ещё раз незачем (вызов на каждое
+             * пробуждение — замер на UDP вниз: пятый системный вызов на две датаграммы). */
+            if (g_read_eagain) return;
             struct pollfd sp = { .fd = c->fd, .events = POLLIN, .revents = 0 };
             if (poll(&sp, 1, 0) <= 0 || !(sp.revents & (POLLIN | POLLHUP | POLLERR))) return;
         }
@@ -4076,7 +4396,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     /* FIN follows every accepted application byte, including an early tail. */
-    if (c->client_fin && !c->early && conn_halfclose(c) && !c->tx_fin) {
+    if (c->client_fin && !c->early && !spl_un(c) && conn_halfclose(c) && !c->tx_fin) {
         if (!c->sent_any) {
             int sr = upstream_send(c, NULL, 0);
             if (sr == SEND_AGAIN) goto housekeeping;
@@ -4114,7 +4434,11 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
      * Чистый FIN допустим только после передачи ВСЕГО кольца ядру клиента. */
     if (c->srv_closed) {
         if (c->cfd1 && c->rtx.len && sock_flush(c) < 0) { conn_reset(c, tun); return 1; }
-        int drained = c->rtx.len == 0;
+        if (spl_dn(c)) {
+            spl_down(c);
+            if (c->client_gone) { conn_reset(c, tun); return 1; }
+        }
+        int drained = c->rtx.len == 0 && !spl_dn(c);
         if (!drained && (now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
         if (!drained) {
             TR("conn#%ld: клиенту не дописано %u байт за %d мс, закрываю\n",
@@ -4127,7 +4451,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
                 if (shutdown(conn_cfd(c), SHUT_WR) != 0) { conn_reset(c, tun); return 1; }
                 c->rx_fin_sent = 1;
             }
-            if (!c->client_fin || !c->tx_fin || c->early || conn_out_pending(c) ||
+            if (!c->client_fin || !c->tx_fin || c->early || spl_un(c) || conn_out_pending(c) ||
                 (g_dl->ops->aux_pending && g_dl->ops->aux_pending(SESS(c)))) goto housekeeping;
         }
         conn_drop(c);                       /* FIN клиенту посылает само закрытие сокета */
@@ -4583,6 +4907,7 @@ static int kaccept(int lfd, const struct tun_dev *tun) {
  * уходили двумя записями TLS и двумя write (122 вызова write на МБ против 64 у пути через TUN). */
 static void sock_read(struct conn *c, const struct tun_dev *tun) {
     conn_flow_init(c);
+    if (conn_spl(c)) { spl_up(c); return; }
     static __thread unsigned char buf[SOCK_READ_MAX];
     size_t got = 0;
     while (got < SOCK_READ_BUDGET && c->used && (c->carmed & CRD) && !c->early && !c->client_fin &&
@@ -4604,7 +4929,11 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
                 if (sr != SEND_OK) break;
                 off += m;
             }
-            if (sr == SEND_OK) continue;
+            if (sr == SEND_OK) {
+                /* Первая отправка после перехода вверх (Vision direct) могла открыть splice. */
+                if (g_sp_off && !c->rtx.len) { spl_try(c); if (conn_spl(c)) { spl_up(c); return; } }
+                continue;
+            }
             if (sr == SEND_AGAIN) {
                 size_t rest = (size_t)n - off;
                 c->early = malloc(rest);
@@ -4635,7 +4964,8 @@ static void sock_read(struct conn *c, const struct tun_dev *tun) {
 
 /* Читать ли сокет клиента сейчас: фронт не дочитан, узел принимает, обе стороны открыты. */
 static inline int sock_want_read(const struct conn *c) {
-    return (c->carmed & CRD) && !c->early && !c->client_fin && (!c->srv_closed || conn_halfclose(c)) && conn_room(c) != 0;
+    return (c->carmed & CRD) && !c->early && !c->client_fin && (!c->srv_closed || conn_halfclose(c)) && conn_room(c) != 0 &&
+           !spl_up_full(c);
 }
 
 struct worker {
@@ -4855,7 +5185,8 @@ static void *worker_loop(void *arg) {
              * нечего ставить: события потока приходят из loop_poll (stack_sess_rx). EPOLLOUT (по уровню) — только
              * пока узел не принял данные клиента сокета: SEND_AGAIN у дайлера без своего окна (room -1, сокет
              * узла полон) ждёт записи узла событием, а не опросом (R-152). */
-            unsigned arm = ARM_IN | (((!c->is_udp && (early_pending(c) || (c->client_fin && conn_halfclose(c) && !c->tx_fin)) && conn_room(c) < 0) || outp) ? ARM_OUT : 0u);
+            unsigned arm = ARM_IN | (((!c->is_udp && (early_pending(c) || (c->client_fin && conn_halfclose(c) && !c->tx_fin)) && conn_room(c) < 0) || outp ||
+                                      spl_un(c)) ? ARM_OUT : 0u);
             if (!g_inloop && arm != c->armed) {
                 struct epoll_event e = { .events = EPOLLIN | EPOLLET | (arm & ARM_OUT ? EPOLLOUT : 0u),
                                          .data = { .u32 = (uint32_t)(c - g_conns) } };
@@ -5125,6 +5456,9 @@ static void *worker_loop(void *arg) {
                 if (c->pending) continue;
                 if ((c->carmed & CWR) && c->rtx.len &&
                     sock_flush(c) == 0 && c->rx_ready && client_can_take_record(c)) rx_dirty = 1;
+                /* splice: клиент снова принимает — дослать pipe и читать узел дальше. */
+                if ((c->carmed & CWR) && spl_dn(c)) spl_down(c);
+                if (c->client_gone) continue;
                 if (sock_want_read(c)) sock_read(c, &tun);
                 continue;
             }
@@ -5149,6 +5483,8 @@ static void *worker_loop(void *arg) {
                 /* Очередь сошла ниже порога — недочитанное у узла читает проход ниже, в этом же витке. */
                 if (c->rx_ready && !conn_node_backlog(c)) rx_dirty = 1;
             }
+            /* splice: узел снова принимает — дослать pipe вверх и читать клиента дальше. */
+            if ((evs[i].events & EPOLLOUT) && spl_un(c)) spl_up(c);
             /* Только запись: узел снова принимает — ранние данные досылает проход сроков (conn_deadlines). */
             if (!(evs[i].events & ~(uint32_t)EPOLLOUT)) continue;
             /* Уже прочитанное разбирает второй проход ниже — здесь пропускаем, чтобы одно
@@ -5417,6 +5753,16 @@ static void stack_setup(const struct dialer *d) {
     g_dl = d;
     g_inloop = (d->ops->caps & DC_INLOOP) != 0;
     g_sess_stride = (d->ops->sess_size + SESS_ALIGN - 1) & ~(size_t)(SESS_ALIGN - 1);
+    /* Указатель на состояние splice — сразу за сессией дайлера (до хвоста host_tcp). */
+    /* STEER_TUN_NOSPLICE=1 — копия через процесс, как до splice (сравнение на стенде). */
+    const char *ns = getenv("STEER_TUN_NOSPLICE");
+    g_sp_off = 0;
+    const char *nc = getenv("STEER_TUN_NOCONE");
+    g_udp_cone = (d->ops->caps & DC_UDP_CONE) && !(nc && *nc == '1');
+    if ((d->ops->caps & DC_RAW_FD) && d->ops->raw_fd && !(ns && *ns == '1')) {
+        g_sp_off = g_sess_stride;
+        g_sess_stride += SESS_ALIGN;
+    }
     if (g_host_tun) g_sess_stride += (sizeof(struct host_tcp) + SESS_ALIGN - 1) & ~(size_t)(SESS_ALIGN - 1);
     if (!(d->ops->caps & DC_PRECONNECT)) g_spare_want = 0;
     if (g_spare_want <= 0) return;

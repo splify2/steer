@@ -144,6 +144,8 @@ struct udg {
 /* Что нужно только потоку UDP: адрес назначения для заголовка, счётчик пакетов и сборки фрагментов. */
 struct hy2_udpx {
     char addr[64];              /* «хост:порт» назначения, у IPv6 «[хост]:порт» */
+    /* По источнику (DC_UDP_CONE): адрес SOCKS5 последней датаграммы вверх, по которому собран addr. */
+    uint8_t last[DIALER_CONE_AMAX], last_n;
     uint16_t pkt;               /* счётчик пакетов UDP */
     struct hy2_rasm *ras;         /* сборки фрагментов от сервера (hy2wire.h) */
 };
@@ -924,9 +926,57 @@ static int up_append(struct hy2_flow *f, const uint8_t *d, size_t n) {
 }
 
 /* Сколько датаграмм не влезло и их пришлось потерять — слать: нечем. UDP клиента — датаграммами QUIC. */
+/* Адрес SOCKS5 (DC_UDP_CONE) → «хост:порт», как его ждёт сервер hysteria2. */
+static int cone_addr_str(const uint8_t *a, size_t al, char *out, size_t cap) {
+    char host[INET6_ADDRSTRLEN];
+    int v6 = al == 19;
+    if (!inet_ntop(v6 ? AF_INET6 : AF_INET, a + 1, host, sizeof host)) return -1;
+    unsigned port = (unsigned)a[al - 2] << 8 | a[al - 1];
+    int w = snprintf(out, cap, v6 ? "[%s]:%u" : "%s:%u", host, port);
+    return w > 0 && (size_t)w < cap ? 0 : -1;
+}
+
+/* «хост:порт» от сервера → адрес SOCKS5 (DC_UDP_CONE); 0 — имя или брак: такую датаграмму стеку не отдать. */
+static size_t cone_addr_bin(const char *s, uint8_t *out) {
+    char host[INET6_ADDRSTRLEN + 2];
+    const char *colon = strrchr(s, ':');
+    if (!colon || colon == s) return 0;
+    size_t hl = (size_t)(colon - s);
+    if (s[0] == '[') {
+        if (hl < 3 || s[hl - 1] != ']') return 0;
+        s++; hl -= 2;
+    }
+    if (hl >= sizeof host) return 0;
+    memcpy(host, s, hl);
+    host[hl] = 0;
+    char *end;
+    unsigned long port = strtoul(colon + 1, &end, 10);
+    if (*end || !colon[1] || port > 65535) return 0;
+    size_t al;
+    if (inet_pton(AF_INET, host, out + 1) == 1) { out[0] = 1; al = 7; }
+    else if (inet_pton(AF_INET6, host, out + 1) == 1) { out[0] = 4; al = 19; }
+    else return 0;
+    out[al - 2] = (uint8_t)(port >> 8);
+    out[al - 1] = (uint8_t)port;
+    return al;
+}
+
 static int udp_send(struct hy2_flow *f, const uint8_t *d, size_t n) {
     struct hq *h = f->q;
     uint8_t msg[1600];
+    if (f->cone) {
+        /* Назначение — в начале датаграммы: заголовок hysteria2 несёт его строкой, собираем её, когда оно
+         * сменилось (у большинства потоков — один раз). */
+        size_t al = dialer_cone_alen(d, n);
+        if (!al) return SEND_OK;
+        if (al != f->ux->last_n || memcmp(f->ux->last, d, al)) {
+            if (cone_addr_str(d, al, f->ux->addr, sizeof f->ux->addr) != 0) return SEND_OK;
+            memcpy(f->ux->last, d, al);
+            f->ux->last_n = (uint8_t)al;
+        }
+        d += al;
+        n -= al;
+    }
     size_t dmax = qc_datagram_max(h->qc);
     size_t hl = hy2_udp_header(msg, sizeof msg, f->usid, 0, 0, 1, f->ux->addr);
     if (!hl || dmax <= hl) return SEND_OK;                  /* сервер датаграмм не принимает */
@@ -1400,14 +1450,31 @@ static void on_datagram(void *u, const uint8_t *d, size_t n) {
     if (hy2_udp_parse(d, n, &m) != 0) return;
     struct hy2_flow *f = usid_find(h, m.sid);
     if (!f || f->state != FL_OPEN) return;
-    if (m.nfrag == 1) { udg_push(f, m.data, m.n); return; }
+    /* По источнику (DC_UDP_CONE) впереди датаграммы — адрес отправителя; имя вместо адреса — мимо. */
+    uint8_t ca[DIALER_CONE_AMAX];
+    size_t al = 0;
+    if (f->cone && !(al = cone_addr_bin(m.addr, ca))) return;
+    if (m.nfrag == 1) {
+        if (!al) { udg_push(f, m.data, m.n); return; }
+        struct udg *u = malloc(sizeof *u + al + m.n);
+        if (!u) return;
+        u->next = NULL;
+        u->len = (uint32_t)(al + m.n);
+        memcpy(u->d, ca, al);
+        memcpy(u->d + al, m.data, m.n);
+        if (f->ut) f->ut->next = u; else f->uh = u;
+        f->ut = u;
+        stack_sess_rx(f);
+        return;
+    }
     /* Фрагмент датаграммы: сборка ведётся по packet id, их может идти несколько вперемешку (hy2wire.c). */
     size_t tot = 0;
-    uint8_t *blk = hy2_rasm_feed(&f->ux->ras, &m, now_ms(), offsetof(struct udg, d), &tot);
+    uint8_t *blk = hy2_rasm_feed(&f->ux->ras, &m, now_ms(), offsetof(struct udg, d) + al, &tot);
     if (!blk) return;
     struct udg *ug = (struct udg *)blk;
     ug->next = NULL;
-    ug->len = (uint32_t)tot;
+    memcpy(ug->d, ca, al);
+    ug->len = (uint32_t)(tot + al);
     if (f->ut) f->ut->next = ug; else f->uh = ug;
     f->ut = ug;
     stack_sess_rx(f);

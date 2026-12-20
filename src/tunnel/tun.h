@@ -313,6 +313,14 @@ void tun_gro_flush(const struct tun_dev *d, struct tun_gro *g);
 int udp_write_to_client(const struct tun_dev *d, uint32_t src, uint32_t dst,
                         uint16_t sport, uint16_t dport,
                         const unsigned char *data, size_t n, uint16_t ip_id);
+/* Пачка датаграмм одного потока к клиенту одной записью (USO, tun.c): total байт нагрузки, все куски по seg,
+ * последний может быть короче; каждый кусок с заголовками влезает в MTU. src и dst — 4 или 16 байт (v6).
+ * 0 — ушла; -2 — ядро пачек не принимает (склейка выключена, отправить по одной); -1 — не ушла.
+ * tun_udp_uso — можно ли так писать в это устройство. */
+int tun_udp_uso(const struct tun_dev *d);
+int udp_write_batch(const struct tun_dev *d, int v6, const uint8_t *src, const uint8_t *dst,
+                    uint16_t sport, uint16_t dport, const unsigned char *data, size_t total, size_t seg,
+                    uint32_t ip_id);
 /* То же для IPv6: адреса — по шестнадцать байт в сетевом порядке, датаграмма больше MTU нарезается
  * заголовком фрагментации (RFC 8200), frag_id — его 32-битный номер. */
 int udp_write_to_client6(const struct tun_dev *d, const uint8_t src[16], const uint8_t dst[16],

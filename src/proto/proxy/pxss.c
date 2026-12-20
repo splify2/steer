@@ -31,6 +31,7 @@ enum { RS_SALT = 0, RS_FIXED, RS_LEN, RS_PAY };
 struct ss_sess {
     uint8_t header_sent;
     uint8_t udp;
+    uint8_t cone;                /* UDP по источнику (DC_UDP_CONE): адрес — в каждой датаграмме */
     int udpfd;                   /* UDP-own: сокет к узлу; TCP: -1 */
     struct transport t;
 
@@ -87,6 +88,7 @@ static int ss_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     const struct px_node *n = ctx;
     struct ss_sess *s = sess;
     s->udp = (uint8_t)udp;
+    s->cone = (uint8_t)(udp && dialer_cone_key(k));
     s->v6 = k->v6;
     memcpy(s->dst, flow_dst_bytes(k), flow_alen(k));
     s->dport = k->dport;
@@ -317,7 +319,9 @@ static int ss_send_udp(const struct px_node *n, struct ss_sess *s, const unsigne
         p += 2; left -= 2;
         if (dl > left) return SEND_FATAL;
         unsigned char addr[PX_ADDR_MAX];
-        size_t al = px_socks_addr(addr, s->v6, s->dst, s->dport);
+        /* По источнику: адрес SOCKS5 уже в начале датаграммы — пакет SS UDP и есть [адрес][данные]. */
+        size_t al = s->cone ? 0 : px_socks_addr(addr, s->v6, s->dst, s->dport);
+        if (s->cone && !dialer_cone_alen(p, dl)) return SEND_FATAL;
         /* Пакет собирается в буфере потока, а не на стеке: датаграмма до SS_DGRAM_MAX (I-528). */
         unsigned char *pkt = px_scratch(1, 32 + al + dl + 16);
         if (!pkt) return SEND_FATAL;
@@ -454,6 +458,8 @@ static int ss_udp_down(const struct px_node *n, struct ss_sess *s, const unsigne
     }
     size_t al = skip_socks_addr(body, bn);
     if (!al || al > bn) return 0;
+    /* По источнику: стек сам берёт адрес из начала (DC_UDP_CONE); имя вместо адреса он не возьмёт. */
+    if (s->cone) return dialer_cone_alen(body, bn) ? emit(arg, body, bn) : 0;
     return emit(arg, body + al, bn - al);
 }
 
@@ -554,7 +560,7 @@ static int ss_out_flush(const void *ctx, void *sess) {
 
 const struct dialer_ops proxy_ss_dialer = {
     .name = "shadowsocks",
-    .caps = DC_UDP_OWN,
+    .caps = DC_UDP_OWN | DC_UDP_CONE,
     .sess_size = sizeof(struct ss_sess),
     .peer = ss_peer, .describe = ss_describe, .strerror = px_strerror,
     .connect = ss_connect, .take = ss_take, .close = ss_close, .clear = ss_clear,

@@ -35,8 +35,21 @@ static int g_got, mismatch, is_udp, burst;
 static unsigned burst_seen;
 static unsigned char reply[8192];
 static size_t reply_n;
+/* CONE=порт2 (DC_UDP_CONE): сессия без назначения, датаграммы по очереди к двум эхо — у каждого ответа
+ * впереди адрес SOCKS5 отправителя, и он обязан быть тем, кому слали. */
+static int cone;
+static uint16_t cone_want;
 static int emit(void *arg, const unsigned char *p, size_t n) {
     (void)arg;
+    if (cone) {
+        size_t al = dialer_cone_alen(p, n);
+        uint16_t port = al ? (uint16_t)(p[al - 2] << 8 | p[al - 1]) : 0;
+        if (al != 7 || p[1] != 127 || p[4] != 1 || port != cone_want) {
+            printf("  ответ не от того: atyp=%u порт %u, ждали %u\n", n ? p[0] : 0, port, cone_want);
+            mismatch = 1;
+        }
+        if (al) { p += al; n -= al; }
+    }
     if (expect && burst) {
         size_t prefix = strlen(expect);
         unsigned bit = 0;
@@ -106,6 +119,14 @@ int main(int argc, char **argv) {
     k.sport = 40000;
     k.dport = (uint16_t)atoi(argv[4]);
     int cnt = argc > 5 ? atoi(argv[5]) : 3;
+    uint16_t port2 = getenv("CONE") ? (uint16_t)atoi(getenv("CONE")) : 0;
+    struct flow_key dk = k;               /* назначение первой датаграммы */
+    if (udp && port2) {
+        if (!(ops->caps & DC_UDP_CONE)) { printf("дайлер без DC_UDP_CONE\n"); return 2; }
+        cone = 1;
+        k.dst = 0;
+        k.dport = 0;
+    }
 
     void *sess = calloc(1, ops->sess_size);
     if (!sess) return 2;
@@ -176,7 +197,18 @@ int main(int argc, char **argv) {
     for (int d = 0; d < cnt; d++) {
         char msg[32];
         int ml = snprintf(msg, sizeof msg, "ping-%d", d);
-        unsigned char fr[64];
+        unsigned char fr[64], cm[64];
+        if (cone) {
+            /* Адрес назначения — в датаграмме; чётные к первому эхо, нечётные ко второму. */
+            cone_want = d & 1 ? port2 : dk.dport;
+            cm[0] = 1;
+            memcpy(cm + 1, &dk.dst, 4);
+            cm[5] = (unsigned char)(cone_want >> 8);
+            cm[6] = (unsigned char)cone_want;
+            memcpy(cm + 7, msg, (size_t)ml);
+            memcpy(msg, cm, (size_t)ml + 7);
+            ml += 7;
+        }
         size_t fn = ops->dgram_frame((unsigned char *)msg, (size_t)ml, fr, sizeof fr);
         if (!fn || ops->send(&n, sess, &k, 1, fr, fn) != SEND_OK) return finish(ops, sess, 0);
         want++;

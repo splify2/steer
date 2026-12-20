@@ -64,6 +64,7 @@ struct vnet_hdr {
 #define VNET_F_NEEDS_CSUM 1
 #define VNET_GSO_NONE     0
 #define VNET_GSO_TCPV4    1
+#define VNET_GSO_UDP_L4   5     /* нарезка UDP (USO): ядро 6.2+ (virtio_net_hdr_to_skb) */
 /* Признак ECN приезжает в старшем бите типа разгрузки: на сам разбор он не влияет, но сравнивать
  * тип с ним нельзя — иначе склеенное с ECN мы бы отвергли как незнакомое. */
 #define VNET_GSO_ECN      0x80
@@ -1340,6 +1341,86 @@ int udp_write_to_client6(const struct tun_dev *d, const uint8_t src[16], const u
         off += chunk;
     }
     return 0;
+}
+
+/* ---- пачка датаграмм одной записью (USO) -------------------------------------------------------
+ *
+ * Датаграммы одного потока к клиенту одного размера (последняя может быть меньше) — одним пакетом с пометкой
+ * «нарежь по seg» (VNET_GSO_UDP_L4): ядро режет его само, и сумму UDP каждого куска считает оно или сетевая
+ * карта (NEEDS_CSUM). Скачивание по QUIC — это сотни датаграмм по 1200-1350 байт подряд, и вместо записи на
+ * каждую — одна на пачку до 64: замер на роутере, 32 в пачке, — 4,2 против 9,4 с процессора на ГиБ.
+ *
+ * Ядро до 6.2 пометку UDP не знает и отвечает EINVAL: тогда склейка выключается на весь процесс (один раз,
+ * с записью в журнал), а пачка уходит по одной датаграмме. STEER_TUN_NOUSO=1 — выключить сразу. */
+static int g_uso_off = -1;            /* -1 — не решено, 0 — пишем пачками, 1 — нет */
+
+int tun_udp_uso(const struct tun_dev *d) {
+    int off = __atomic_load_n(&g_uso_off, __ATOMIC_RELAXED);
+    if (off < 0) {
+        const char *e = getenv("STEER_TUN_NOUSO");
+        off = e && *e == '1';
+        __atomic_store_n(&g_uso_off, off, __ATOMIC_RELAXED);
+    }
+    return d->gso && !off;
+}
+
+int udp_write_batch(const struct tun_dev *d, int v6, const uint8_t *src, const uint8_t *dst,
+                    uint16_t sport, uint16_t dport, const unsigned char *data, size_t total, size_t seg,
+                    uint32_t ip_id) {
+    size_t ihl = v6 ? 40 : 20, udp_len = 8 + total;
+    if (!d->gso || !seg || udp_len > 65535 - (v6 ? 0 : 20) || ihl + 8 + seg > TUN_MTU) return -1;
+    unsigned char h[48];
+    if (v6) {
+        memset(h, 0, 40);
+        h[0] = 0x60;
+        h[4] = (unsigned char)(udp_len >> 8);
+        h[5] = (unsigned char)udp_len;
+        h[6] = 17;
+        h[7] = 64;
+        memcpy(h + 8, src, 16);
+        memcpy(h + 24, dst, 16);
+    } else {
+        uint32_t s4, d4;
+        memcpy(&s4, src, 4);
+        memcpy(&d4, dst, 4);
+        ip4_hdr(h, 20 + udp_len, s4, d4, 17, (uint16_t)ip_id, 0, 0);
+    }
+    unsigned char *u = h + ihl;
+    u[0] = (unsigned char)(sport >> 8); u[1] = (unsigned char)sport;
+    u[2] = (unsigned char)(dport >> 8); u[3] = (unsigned char)dport;
+    u[4] = (unsigned char)(udp_len >> 8); u[5] = (unsigned char)udp_len;
+    /* Сумма — только псевдозаголовка, без дополнения: остальное досчитает ядро (NEEDS_CSUM), а при нарезке оно
+     * же поправит длину в ней для каждого куска (__udp_gso_segment). */
+    uint32_t ps;
+    if (v6) ps = pseudo6_sum(src, dst, udp_len, 17);
+    else {
+        uint32_t s4, d4;
+        memcpy(&s4, src, 4);
+        memcpy(&d4, dst, 4);
+        ps = udp_pseudo_sum(s4, d4, udp_len);
+    }
+    uint16_t partial = (uint16_t)~csum_fin(ps);
+    u[6] = (unsigned char)(partial >> 8);
+    u[7] = (unsigned char)partial;
+
+    struct vnet_hdr vh;
+    memset(&vh, 0, sizeof vh);
+    vh.flags = VNET_F_NEEDS_CSUM;
+    vh.csum_start = (uint16_t)ihl;
+    vh.csum_offset = 6;
+    vh.hdr_len = (uint16_t)(ihl + 8);
+    /* Одна датаграмма — без нарезки: ядро отвергает пометку, если резать нечего. */
+    int gso = total > seg;
+    if (gso) {
+        vh.gso_type = VNET_GSO_UDP_L4;
+        vh.gso_size = (uint16_t)seg;
+    }
+    struct iovec iov[3] = { { &vh, sizeof vh }, { h, ihl + 8 }, { (void *)(uintptr_t)data, total } };
+    if (tun_writev(d, iov, 3) == 0) return 0;
+    if (gso && errno == EINVAL && !__atomic_exchange_n(&g_uso_off, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "steer[info] tunnel: ядро не принимает пачки UDP в устройство (USO, нужно 6.2+) — "
+                        "датаграммы клиенту по одной\n");
+    return gso && errno == EINVAL ? -2 : -1;
 }
 
 /* ---- программа раздачи в ядре (R-146) ------------------------------------------------------------

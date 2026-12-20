@@ -1718,6 +1718,13 @@ static size_t pl_up_max(const void *ctx, void *sess) {
     return s->node ? g_pl.in->up_max(s->node, INNER(s)) : 0;
 }
 
+/* Таблица старого модуля короче: raw_fd читается только при DC_RAW_FD (dialer.h). */
+static int pl_raw_fd(const void *ctx, void *sess) {
+    (void)ctx;
+    struct pl_sess *s = sess;
+    return s->node ? g_pl.in->raw_fd(s->node, INNER(s)) : -1;
+}
+
 static size_t pl_dgram_frame(const unsigned char *p, size_t n, unsigned char *out, size_t cap) {
     return g_pl.in->dgram_frame(p, n, out, cap);
 }
@@ -1942,6 +1949,8 @@ static const struct dialer *pool_setup_watch(const struct pool_cfg *pc,
     g_pl_ops.out_pending = g_pl.in->out_pending ? pl_out_pending : NULL;
     g_pl_ops.out_flush = g_pl.in->out_flush ? pl_out_flush : NULL;
     g_pl_ops.up_max = g_pl.in->up_max ? pl_up_max : NULL;
+    g_pl_ops.raw_fd = (g_pl.in->caps & DC_RAW_FD) && g_pl.in->raw_fd ? pl_raw_fd : NULL;
+    if (!g_pl_ops.raw_fd) g_pl_ops.caps &= ~(unsigned)DC_RAW_FD;
     g_pl_ops.dgram_frame = pl_dgram_frame;
     g_pl_ops.read = pl_read;
     g_pl_ops.deliver = pl_deliver;

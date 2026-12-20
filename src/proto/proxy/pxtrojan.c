@@ -22,6 +22,9 @@ enum { TJ_ADDR = 0, TJ_LEN, TJ_CRLF, TJ_DATA, TJ_SKIP, TJ_SKIPD };
 
 struct trojan_sess {
     uint8_t header_sent;
+    uint8_t cone;                /* UDP по источнику (DC_UDP_CONE): адрес — в каждой датаграмме */
+    uint8_t ab_n;                /* адрес источника текущего пакета вниз: сколько байт в ab; 0 — имя */
+    unsigned char ab[DIALER_CONE_AMAX];
     uint8_t rx;                  /* TJ_* — состояние разбора UDP вниз */
     uint8_t alen;                /* сколько байт адреса ещё ждём (после первого байта ATYP) */
     uint8_t ahdr;               /* первый байт адреса (ATYP) прочитан */
@@ -80,21 +83,23 @@ static int tj_fd(const void *sess) { return transport_fd(&((const struct trojan_
 static int tj_has_data(const void *sess) { return transport_has_data(&((const struct trojan_sess *)sess)->t); }
 
 static int tj_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
-    (void)k; (void)udp;
     struct trojan_sess *s = sess;
     s->header_sent = 0;
+    s->cone = (uint8_t)(udp && dialer_cone_key(k));
     return pw_hex(((const struct px_node *)ctx)->pass, s->pwhex);
 }
 
 /* Собрать заголовок запроса (hex пароля + CRLF + CMD + адрес + CRLF). */
 static size_t tj_header(struct trojan_sess *s, const struct flow_key *k, int udp,
-                        unsigned char *out, size_t cap) {
+                        const unsigned char *addr, size_t al, unsigned char *out, size_t cap) {
     if (cap < 56 + 2 + 1 + PX_ADDR_MAX + 2) return 0;
     size_t o = 0;
     memcpy(out, s->pwhex, 56); o += 56;
     out[o++] = '\r'; out[o++] = '\n';
     out[o++] = udp ? 3 : 1;
-    o += px_socks_addr(out + o, k->v6, flow_dst_bytes(k), k->dport);
+    /* По источнику назначения у сессии нет: в запросе — адрес первой датаграммы (так делает и mihomo). */
+    if (addr) { memcpy(out + o, addr, al); o += al; }
+    else o += px_socks_addr(out + o, k->v6, flow_dst_bytes(k), k->dport);
     out[o++] = '\r'; out[o++] = '\n';
     return o;
 }
@@ -112,8 +117,8 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         int rc = transport_write(&s->t, data, n);
         return rc == H2_EWINDOW ? SEND_AGAIN : rc ? SEND_FATAL : SEND_OK;
     }
-    /* В пачке каждая датаграмма получает свой адрес и CRLF. */
-    size_t al = k->v6 ? 19 : 7;
+    /* В пачке каждая датаграмма получает свой адрес и CRLF. По источнику адрес уже в датаграмме. */
+    size_t al = s->cone ? 0 : k->v6 ? 19 : 7;
     if (udp) {
         size_t need = s->header_sent ? 0 : 80;
         for (size_t i = 0; i < n; ) {
@@ -130,7 +135,14 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         }
     }
     if (!s->header_sent) {
-        len = tj_header(s, k, udp, out, cap);
+        const unsigned char *ha = NULL;
+        size_t hl = 0;
+        if (udp && s->cone) {
+            hl = n >= 2 ? dialer_cone_alen(data + 2, n - 2) : 0;
+            if (!hl) { free(heap); return SEND_FATAL; }
+            ha = data + 2;
+        }
+        len = tj_header(s, k, udp, ha, hl, out, cap);
         if (!len) { free(heap); return SEND_FATAL; }
     }
     if (!udp) {
@@ -154,11 +166,20 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
             if (dl > left) { free(heap); return SEND_FATAL; }
             size_t need = al + 2 + 2 + dl;       /* адрес + длина + CRLF + данные */
             if (len + need > cap) { free(heap); return SEND_FATAL; }
-            len += px_socks_addr(out + len, k->v6, flow_dst_bytes(k), k->dport);
-            out[len++] = (unsigned char)(dl >> 8);
-            out[len++] = (unsigned char)dl;
+            const unsigned char *pl = p;
+            size_t pn = dl;
+            if (s->cone) {
+                size_t ca = dialer_cone_alen(p, dl);
+                if (!ca) { free(heap); return SEND_FATAL; }
+                memcpy(out + len, p, ca); len += ca;
+                pl += ca; pn -= ca;
+            } else {
+                len += px_socks_addr(out + len, k->v6, flow_dst_bytes(k), k->dport);
+            }
+            out[len++] = (unsigned char)(pn >> 8);
+            out[len++] = (unsigned char)pn;
             out[len++] = '\r'; out[len++] = '\n';
-            memcpy(out + len, p, dl); len += dl;
+            memcpy(out + len, pl, pn); len += pn;
             p += dl; left -= dl;
         }
         if (left) { free(heap); return SEND_FATAL; }
@@ -184,6 +205,16 @@ static int tj_read(void *sess, unsigned char *buf, size_t cap, const unsigned ch
     return transport_read_zc(&((struct trojan_sess *)sess)->t, buf, cap, data, got);
 }
 
+/* Датаграмма вниз — стеку. По источнику (DC_UDP_CONE) впереди адрес отправителя; имя вместо адреса — мимо. */
+static int tj_emit(struct trojan_sess *s, const unsigned char *d, size_t n, dialer_emit_fn emit, void *arg) {
+    if (!s->cone) return emit(arg, d, n);
+    static __thread unsigned char cb[DIALER_CONE_AMAX + UDP_DGRAM_ABS];
+    if (!dialer_cone_alen(s->ab, s->ab_n) || n > UDP_DGRAM_ABS) return 0;
+    memcpy(cb, s->ab, s->ab_n);
+    memcpy(cb + s->ab_n, d, n);
+    return emit(arg, cb, s->ab_n + n);
+}
+
 /* Разбор потока UDP-пакетов trojan вниз: [адрес][длина(2)][CRLF][данные]. */
 static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
                        dialer_emit_fn emit, void *arg) {
@@ -193,6 +224,8 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             if (!s->ahdr) {
                 unsigned atyp = d[0];
                 if (atyp != 1 && atyp != 3 && atyp != 4) return -1;   /* границ дальше не найти */
+                s->ab[0] = (unsigned char)atyp;
+                s->ab_n = atyp == 3 ? 0 : 1;          /* имя стеку не отдать (DC_UDP_CONE) */
                 d++; n--;
                 s->ahdr = 1;
                 s->alen = atyp == 1 ? 4 + 2 : atyp == 4 ? 16 + 2 : 0;
@@ -202,6 +235,10 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             if (s->ahdr == 2) { s->dg_skip = (uint32_t)d[0] + 2; d++; n--; s->ahdr = 1; s->rx = TJ_SKIP; break; }
             {
                 size_t take = s->alen < n ? s->alen : n;
+                if (s->ab_n && s->ab_n + take <= sizeof s->ab) {
+                    memcpy(s->ab + s->ab_n, d, take);
+                    s->ab_n = (uint8_t)(s->ab_n + take);
+                }
                 d += take; n -= take; s->alen = (uint8_t)(s->alen - take);
                 if (!s->alen) { s->rx = TJ_LEN; s->lenb_n = 0; s->ahdr = 0; }
             }
@@ -236,7 +273,7 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             d += take; n -= take; s->alen = (uint8_t)(s->alen - take);
             if (!s->alen) {
                 s->rx = s->dg_want ? TJ_DATA : TJ_ADDR;
-                if (!s->dg_want && emit(arg, s->dg, 0)) return -1;
+                if (!s->dg_want && tj_emit(s, s->dg, 0, emit, arg)) return -1;
             }
             break;
         }
@@ -248,7 +285,7 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             s->dg_have = (uint16_t)(s->dg_have + take);
             d += take; n -= take;
             if (s->dg_have < s->dg_want) return 0;
-            if (emit(arg, dg, s->dg_want) != 0) return -1;
+            if (tj_emit(s, dg, s->dg_want, emit, arg) != 0) return -1;
             s->rx = TJ_ADDR; s->ahdr = 0; s->dg_want = s->dg_have = 0;
             break;
         }
@@ -283,7 +320,7 @@ static int tj_out_flush(const void *ctx, void *sess) {
 
 const struct dialer_ops proxy_trojan_dialer = {
     .name = "trojan",
-    .caps = DC_PRECONNECT,
+    .caps = DC_PRECONNECT | DC_UDP_CONE,
     .sess_size = sizeof(struct trojan_sess),
     .peer = tj_peer, .describe = tj_describe, .strerror = px_strerror,
     .connect = tj_connect, .take = tj_take, .close = tj_close, .clear = tj_clear,

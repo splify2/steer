@@ -842,6 +842,15 @@ static size_t vl_out_pending(const void *ctx, void *sess) {
     (void)ctx;
     return transport_out_pending(&((struct vl_sess *)sess)->t);
 }
+/* Прямое копирование в обе стороны (Vision direct) и пусто у нас: сокет — стеку под splice. */
+static int vl_raw_fd(const void *ctx, void *sess) {
+    (void)ctx;
+    struct vl_sess *s = sess;
+    if (!s->t.link.rx_direct || !s->t.link.tx_direct || s->t.link.plain || s->t.enc || s->utail_n ||
+        transport_has_data(&s->t) || transport_out_pending(&s->t))
+        return -1;
+    return s->t.link.fd;
+}
 static int vl_out_flush(const void *ctx, void *sess) {
     (void)ctx;
     return transport_out_flush(&((struct vl_sess *)sess)->t);
@@ -849,7 +858,7 @@ static int vl_out_flush(const void *ctx, void *sess) {
 
 const struct dialer_ops vless_dialer = {
     .name = "vless",
-    .caps = DC_PRECONNECT,
+    .caps = DC_PRECONNECT | DC_RAW_FD,
     .sess_size = sizeof(struct vl_sess),
     .peer = vl_peer,
     .describe = vl_describe,
@@ -863,6 +872,7 @@ const struct dialer_ops vless_dialer = {
     .aux_fd = vl_aux_fd,
     .aux_drain = vl_aux_drain,
     .aux_pending = vl_aux_pending,
+    .raw_fd = vl_raw_fd,
     .flow_open = vl_flow_open,
     .send = vl_send,
     .room = vl_room,

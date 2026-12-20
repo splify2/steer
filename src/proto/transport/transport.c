@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <sys/socket.h>
 
+#include "rxdrain.h"
 #include "transport.h"
 #include "trxmux.h"
 #include "reality.h"
@@ -96,6 +97,8 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
  * узла блокирующий и со сроком (trdial.c), и обычный read на пустом ждал бы до его конца — восьми секунд
  * на весь цикл туннеля. Поэтому цикл (stack.c, drain_conn_reads) прежде каждого чтения спрашивал poll;
  * теперь чтение само не ждёт, и спрашивать незачем: один вызов вместо двух на каждое чтение у узла. */
+RXDRAIN_DEFINE;
+
 int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
     *got = 0;
     /* С EPOLLET нового события после прерванного чтения может уже не быть. */
@@ -103,7 +106,7 @@ int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
     do r = recv(fd, d, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
     if (r > 0) { *got = (size_t)r; return 0; }
     if (r == 0) return TR_ECLOSED;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) { g_rx_eagain = 1; return 0; }
     return TR_EIO;
 }
 

@@ -1327,8 +1327,8 @@ static void t_udp_early_bounds(void) {
     static unsigned char d[3000];
     memset(d, 0x5a, sizeof d);
     g_es_n = 0;
-    int ok = udp_send_dgram(c, d, 1000) == SEND_OK && udp_send_dgram(c, d, 2300) == SEND_OK &&
-             udp_send_dgram(c, d, 3000) == SEND_OK;
+    int ok = udp_send_dgram(c, &c->key, d, 1000) == SEND_OK && udp_send_dgram(c, &c->key, d, 2300) == SEND_OK &&
+             udp_send_dgram(c, &c->key, d, 3000) == SEND_OK;
     check(ok && g_es_n == 0, "UDP до готовности потока: три датаграммы придержаны");
     c->pending = 0;
     int fr = early_flush(c);
@@ -1576,12 +1576,12 @@ static void t_udp_big(void) {
     conn_link(k);
     g_dl = &small_dl;
     g_es_n = 0;
-    int r1 = udp_send_dgram(k, dg, 4096), r2 = udp_send_dgram(k, dg, 4097);
+    int r1 = udp_send_dgram(k, &k->key, dg, 4096), r2 = udp_send_dgram(k, &k->key, dg, 4097);
     check(r1 == SEND_OK && r2 == SEND_FATAL,
           "дайлер без dgram_max: 4096 байт уходят, 4097 — отказ (прежнее поведение)");
     g_dl = &big_dl;
-    int r3 = udp_send_dgram(k, dg, 4097), r4 = udp_send_dgram(k, dg, UDP_DGRAM_ABS),
-        r5 = udp_send_dgram(k, dg, UDP_DGRAM_ABS + 1);
+    int r3 = udp_send_dgram(k, &k->key, dg, 4097), r4 = udp_send_dgram(k, &k->key, dg, UDP_DGRAM_ABS),
+        r5 = udp_send_dgram(k, &k->key, dg, UDP_DGRAM_ABS + 1);
     check(r3 == SEND_OK && r4 == SEND_OK && r5 == SEND_FATAL && g_es_len[2] == UDP_DGRAM_ABS,
           "дайлер с dgram_max: 4097 и 65507 байт уходят целиком, 65508 — отказ");
     g_dl = save;
@@ -1597,15 +1597,15 @@ static void t_udp_big(void) {
     e->is_udp = 1; e->pending = 1;
     conn_link(e);
     g_es_n = 0;
-    int h1 = udp_send_dgram(e, dg, 60000);
-    int h2 = udp_send_dgram(e, dg, 20000);
+    int h1 = udp_send_dgram(e, &e->key, dg, 60000);
+    int h2 = udp_send_dgram(e, &e->key, dg, 20000);
     e->pending = 0;
     int fl = early_flush(e);
     check(h1 == SEND_OK && h2 == SEND_AGAIN && fl == 0 && g_es_n == 1 && g_es_len[0] == 60000 &&
               e->early == NULL && e->early_cap == 0,
           "ранние данные: первая датаграмма 60000 байт придержана и ушла целиком, вторая крупная — отказ");
     e->pending = 1;
-    int h3 = udp_send_dgram(e, dg, 1000), h4 = udp_send_dgram(e, dg, 20000);
+    int h3 = udp_send_dgram(e, &e->key, dg, 1000), h4 = udp_send_dgram(e, &e->key, dg, 20000);
     check(h3 == SEND_OK && h4 == SEND_AGAIN,
           "ранние данные: крупная после мелкой в буфере — отказ (растёт только пустой буфер)");
     e->pending = 0;
