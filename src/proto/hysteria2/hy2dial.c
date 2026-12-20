@@ -137,7 +137,7 @@ const struct dialer_ops hy2_dialer = {
     /* DC_INLOOP: QUIC живёт в цикле рабочего потока, у соединения клиента нет ни дескриптора, ни потока,
      * ни пары сокетов. Окно клиента — место в буфере потока QUIC (room): подтверждать нечем и незачем
      * придерживать, оно само растёт по ACK узла. */
-    .caps = DC_INLOOP,
+    .caps = DC_INLOOP | DC_WAIT_US,
     .sess_size = sizeof(struct hy2_flow),
     .peer = h2_peer,
     .describe = h2_describe,

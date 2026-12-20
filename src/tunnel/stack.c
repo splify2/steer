@@ -48,6 +48,23 @@
 #include "tun.h"
 #include "rtx.h"
 #include "spsc.h"
+#include <sys/syscall.h>
+/* Ожидание с точностью до микросекунды (epoll_pwait2, Linux 5.11+). Ядро без вызова отвечает ENOSYS
+ * один раз — дальше прежнее ожидание в миллисекундах, округлённых вверх (ms). */
+static int ep_wait_us(int ep, struct epoll_event *evs, int n, long us, int ms) {
+#ifdef SYS_epoll_pwait2
+    static int no_pwait2;
+    if (!__atomic_load_n(&no_pwait2, __ATOMIC_RELAXED)) {
+        struct timespec ts = { .tv_sec = us / 1000000, .tv_nsec = (us % 1000000) * 1000 };
+        long r = syscall(SYS_epoll_pwait2, ep, evs, n, &ts, NULL, 0);
+        if (r >= 0 || errno != ENOSYS) return (int)r;
+        __atomic_store_n(&no_pwait2, 1, __ATOMIC_RELAXED);
+    }
+#else
+    (void)us;
+#endif
+    return epoll_wait(ep, evs, n, ms);
+}
 #include "dialer.h"
 #include "stack.h"
 #include "spec.h"
@@ -4882,9 +4899,15 @@ static void *worker_loop(void *arg) {
          * epoll о нём не скажет (tun_buffered). Не спим — разбираем дальше в этом же витке. */
         if (own_tun && tun_buffered(&tun)) wait_ms = 0;
         /* Дайлер в цикле: доделать накопленное витком и сказать, когда ему нужен следующий (таймер QUIC). */
+        long wait_us = -1;              /* точный срок дайлера (DC_WAIT_US), если он ближе wait_ms */
         if (g_inloop) {
             int dw = g_dl->ops->loop_wait();
-            if (dw >= 0 && dw < wait_ms) wait_ms = dw;
+            if (dw >= 0 && (g_dl->ops->caps & DC_WAIT_US)) {
+                if ((long)dw < (long)wait_ms * 1000) {
+                    wait_us = dw;
+                    wait_ms = (int)((dw + 999) / 1000);
+                }
+            } else if (dw >= 0 && dw < wait_ms) wait_ms = dw;
         }
 
         /* Событий за виток может прийти на одно больше, чем соединений: TUN и побудка — тоже
@@ -4926,7 +4949,9 @@ static void *worker_loop(void *arg) {
             if (own_tun) epoll_ctl(ep, EPOLL_CTL_MOD, tun_fd, &oe);
             else epoll_ctl(ep, want_out ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, tun_fd, &oe);
         }
-        int r = epoll_wait(ep, evs, EV_BATCH, wait_ms);
+        int r = wait_us >= 0 && wait_ms > 0 && (long)wait_ms * 1000 > wait_us
+                    ? ep_wait_us(ep, evs, EV_BATCH, wait_us, wait_ms)
+                    : epoll_wait(ep, evs, EV_BATCH, wait_ms);
         if (sleeping) spsc_sleep_end(&rw->ring);
         g_turn++;
         uint64_t after_poll = now_ns();

@@ -27,7 +27,8 @@ static uint64_t now(void) {
 
 static int pump(void) {
     struct pollfd fd = { .fd = sock, .events = POLLIN };
-    int t = hy2c_loop_wait();
+    int t = hy2c_loop_wait();          /* микросекунды (DC_WAIT_US) */
+    if (t > 0) t = (t + 999) / 1000;
     int r = poll(&fd, 1, t < 0 || t > 50 ? 50 : t);
     if (r < 0) return -1;
     hy2c_loop_poll(r);

@@ -82,6 +82,7 @@ int qc_on_readable(struct qc *q) {
     return 0;
 }
 int qc_timeout_ms(struct qc *q) { (void)q; return 100; }
+uint64_t qc_timeout_ns(struct qc *q) { (void)q; return 100000000ull; }
 void qc_flush_credit(struct qc *q) { (void)q; }
 int qc_on_timer(struct qc *q) { (void)q; return 0; }
 void qc_stats_get(struct qc *q, struct qc_stats *s) { (void)q; memset(s, 0, sizeof *s); s->dg_dropped = drops; s->pkt_recv = received; }

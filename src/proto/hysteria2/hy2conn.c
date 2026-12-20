@@ -166,7 +166,7 @@ struct hq {
     char dead_why[160];
     uint64_t state_at_ms, next_try_ms, bg_try_ms;
     unsigned bg_ms;                 /* текущая пауза попыток поднять упавшее: растёт при отказах, 0 — после подъёма */
-    uint64_t timer_due_ms;          /* срок таймера QUIC, снятый перед ожиданием; 0 — нет */
+    uint64_t timer_due_ns;          /* срок таймера QUIC, снятый перед ожиданием; 0 — нет */
     uint64_t open_at_ms, status_at_ms, dg_seen, dg_log_ms, rasm_at_ms;
     struct obfs_state *ob;          /* обфускация текущего соединения (make_cfg) */
     int64_t auth_sid;
@@ -221,6 +221,13 @@ static uint64_t mono_ms(void) {
 static uint64_t now_ms(void) {
     uint64_t ns = stack_now_ns();
     return ns ? ns / 1000000ull : mono_ms();
+}
+static uint64_t now_ns_(void) {
+    uint64_t ns = stack_now_ns();
+    if (ns) return ns;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 void hy2c_set_mark(uint32_t mark, int required) {
@@ -1499,7 +1506,7 @@ static void teardown(struct hq *h, const char *why) {
     ob_drop(h);
     h->state = S_IDLE;
     h->dead = 0;
-    h->timer_due_ms = 0;
+    h->timer_due_ns = 0;
     h->dg_seen = h->rx_seen = 0;
     set_err(h, "%s", why);
     for (struct hy2_flow *f = h->fl, *nx; f; f = nx) {
@@ -1610,8 +1617,8 @@ void hy2c_loop_poll(int ready) {
         ev = 1;
     }
     /* Срок таймера QUIC снят перед ожиданием (hy2c_loop_wait): виток без пакета и без срока QUIC не трогает. */
-    if (h->qc && !h->dead && h->timer_due_ms && now >= h->timer_due_ms) {
-        h->timer_due_ms = 0;
+    if (h->qc && !h->dead && h->timer_due_ns && now_ns_() >= h->timer_due_ns) {
+        h->timer_due_ns = 0;
         if (qc_on_timer(h->qc) == QC_ECLOSED && !h->dead) h->dead = 1;
         ev = 1;
     }
@@ -1662,25 +1669,27 @@ void hy2c_loop_poll(int ready) {
 /* Перед ожиданием: окна, которые продлили hy2c_read и закрытие потоков за виток, уходят одним пакетом —
  * сервер, остановленный окном, о них иначе не узнает до следующего события QUIC. Возвращает, через сколько
  * миллисекунд нужен виток (-1 — сроков нет). */
+/* Срок — в микросекундах (DC_WAIT_US): пейсинг ngtcp2 ставит сроки короче миллисекунды. */
 int hy2c_loop_wait(void) {
     struct hq *h = H;
     if (!h) return -1;
-    int tmo = -1;
+    long tmo = -1;
     if (h->qc && !h->dead) {
         qc_flush_credit(h->qc);
-        int t = qc_timeout_ms(h->qc);
-        h->timer_due_ms = 0;
-        if (t >= 0) {
-            tmo = t > 1000 ? 1000 : t;
-            h->timer_due_ms = now_ms() + (uint64_t)t;
+        uint64_t ns = qc_timeout_ns(h->qc);
+        h->timer_due_ns = 0;
+        if (ns != UINT64_MAX) {
+            uint64_t us = ns / 1000 + !!(ns % 1000);
+            tmo = us > 1000000 ? 1000000 : (long)us;
+            h->timer_due_ns = now_ns_() + ns;
         }
     } else if (h->want_up) {
         uint64_t t = now_ms();
-        tmo = h->bg_try_ms <= t ? 0 : (h->bg_try_ms - t > 1000 ? 1000 : (int)(h->bg_try_ms - t));
+        tmo = h->bg_try_ms <= t ? 0 : (h->bg_try_ms - t > 1000 ? 1000000 : (long)(h->bg_try_ms - t) * 1000);
     }
     if (h->dead) tmo = 0;
-    if (h->nopen && (tmo < 0 || tmo > OPEN_TICK_MS)) tmo = OPEN_TICK_MS;
-    return tmo;
+    if (h->nopen && (tmo < 0 || tmo > OPEN_TICK_MS * 1000)) tmo = OPEN_TICK_MS * 1000;
+    return (int)tmo;
 }
 
 #ifdef STEER_HY2_CONN_TEST
