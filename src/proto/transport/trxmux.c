@@ -294,8 +294,11 @@ static uint32_t u32(const unsigned char *p) {
 }
 
 static int credit_stream(struct conn *c, struct request *r) {
-    if (r->h.recv_credit > H2_MUX_WINDOW) return H2_EWINDOW;
-    if (r->h.recv_credit < H2_MUX_WINDOW / 2 || r->h.done || outq_pending(&r->s->out)) return 0;
+    /* Пополняем по восьмой части окна, а не по половине: пополнение на половине держит в пути в среднем
+     * три четверти окна, и потолок скорости падал на треть. */
+    uint32_t win = h2_stream_window();
+    if ((uint32_t)r->h.recv_credit > win) return H2_EWINDOW;
+    if ((uint32_t)r->h.recv_credit < win / 8 || r->h.done || outq_pending(&r->s->out)) return 0;
     int rc = h2_mux_control(&c->ctl, WINDOW, r->h.sid, r->h.recv_credit);
     r->h.recv_credit = 0;
     return rc;
@@ -341,7 +344,7 @@ static int frame(struct conn *c) {
     if (type == SETTINGS || type == PING || type == 5) return H2_EPROTO;
     /* Даже запоздалый DATA отменённого потока расходует общее окно.
      * Окно самого потока возвращаем лишь после слива очереди в пару. */
-    if (type == DATA && (c->credit += n) >= H2_MUX_WINDOW / 2) {
+    if (type == DATA && (c->credit += n) >= h2_stream_window() / 8) {
         if (h2_mux_control(&c->ctl, WINDOW, 0, c->credit)) return H2_EIO;
         c->credit = 0;
     }

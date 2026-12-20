@@ -58,7 +58,22 @@
  * требуют обмена WINDOW_UPDATE, и на канале с задержкой 100 мс это режет скорость до
  * ~5 Мбит независимо от полосы. Мегабайт стоит нам ничего — это лишь разрешение серверу
  * присылать, память под данные мы не держим. */
-#define OUR_WINDOW       (1024 * 1024)
+#include <sys/sysinfo.h>
+uint32_t h2_stream_window(void) {
+    static uint32_t w;
+    uint32_t v = __atomic_load_n(&w, __ATOMIC_RELAXED);
+    if (v) return v;
+    struct sysinfo si;
+    uint64_t ram = sysinfo(&si) == 0 ? (uint64_t)si.totalram * (si.mem_unit ? si.mem_unit : 1) : 0;
+    uint64_t x = ram ? ram / 128 : (1u << 20);
+    if (x > (4u << 20)) x = 4u << 20;
+    if (x < (512u << 10)) x = 512u << 10;
+    v = (uint32_t)(x & ~(uint64_t)0xffff);
+    __atomic_store_n(&w, v, __ATOMIC_RELAXED);
+    return v;
+}
+uint32_t h2_conn_window(void) { return h2_stream_window() * 16; }
+#define OUR_WINDOW       h2_stream_window()
 /* Когда пополнять: раз в 32 КБ, а не на каждый кадр. Пополнение на каждый кадр — это
  * лишняя запись TLS на каждые 16 КБ данных, то есть заметный признак в потоке. */
 #define WINDOW_REFILL    (32 * 1024)
@@ -315,7 +330,7 @@ static void h2_preface(struct wbuf *b, uint32_t stream_window) {
      * на 64 килобайтах». */
     {
         unsigned char wu[4];
-        put32(wu, OUR_WINDOW - 65535);
+        put32(wu, h2_conn_window() - 65535);
         unsigned char hdr[9] = { 0, 0, 4, FR_WINDOW_UPDATE, 0, 0, 0, 0, 0 };
         wb(b, hdr, 9);
         wb(b, wu, 4);
@@ -327,7 +342,7 @@ static void h2_preface(struct wbuf *b, uint32_t stream_window) {
 int h2_mux_begin(struct h2 *h, const struct h2_io *io) {
     unsigned char buf[64];
     struct wbuf b = {buf, 0, sizeof buf};
-    h2_preface(&b, H2_MUX_WINDOW);
+    h2_preface(&b, h2_stream_window());
     *h = (struct h2){.io = *io, .started = 1, .sid = UINT32_MAX,
                      .send_win = 65535, .send_win_conn = 65535, .peer_init_win = 65535};
     return b.n > b.cap ? H2_ETOOBIG : io->write(io->ctx, buf, b.n);

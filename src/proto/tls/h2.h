@@ -203,7 +203,14 @@ int h2_read(struct h2 *h, unsigned char *out, size_t cap, size_t *got);
 
 /* Внутренний интерфейс владельца XHTTP. В feed передаётся ровно
  * один кадр с заголовком, out вмещает H2_MIN_READ_CAP. */
-#define H2_MUX_WINDOW 65535
+/* Окно приёма потока, которое мы объявляем серверу (SETTINGS_INITIAL_WINDOW_SIZE), и окно соединения.
+ * Потолок скорости потока — «окно / RTT»: при 64 КиБ общего XHTTP это 10 Мбит/с на 50 мс, при прежнем
+ * мегабайте — 168. Клиент Go (x/net/http2, им ходят Xray и mihomo) объявляет 4 МиБ на поток и 1 ГиБ на
+ * соединение. Берём 4 МиБ, но не больше 1/128 памяти устройства (на 128 МБ — 1 МиБ, не меньше 512 КиБ):
+ * память тратит только медленный читатель — кредит потоку возвращается по мере слива его очереди.
+ * Окно соединения — 16 окон потока. */
+uint32_t h2_stream_window(void);
+uint32_t h2_conn_window(void);
 int h2_mux_begin(struct h2 *h, const struct h2_io *io);
 int h2_mux_feed(struct h2 *h, const unsigned char *frame, size_t len,
                 unsigned char *out, size_t *got);
