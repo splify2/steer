@@ -60,6 +60,9 @@
  * присылать, память под данные мы не держим. */
 #include <sys/sysinfo.h>
 uint32_t h2_stream_window(void) {
+#ifdef H2_TEST_WINDOW
+    return H2_TEST_WINDOW;          /* стенды tests/xhttp-mux.py: пороги пополнения не зависят от памяти машины */
+#endif
     static uint32_t w;
     uint32_t v = __atomic_load_n(&w, __ATOMIC_RELAXED);
     if (v) return v;
