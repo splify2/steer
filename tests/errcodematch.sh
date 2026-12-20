@@ -49,11 +49,9 @@ check "выход в локальное устройство: spec.device_is_lan
 printf 'version: 2\noutputs:\n  a: { kind: direct, bogus_key: 1 }\nrules: []\n' > "$T/s6.yaml"
 check "лишний ключ: spec.unknown_key" "spec.unknown_key bogus_key" "$(js "$T/s6.yaml" | pj 'd["code"]+" "+d["args"]["1"]')"
 
-# Спека v1 (JSON schema: 1): отказ без своего слова — spec.v1_error, текст в подстановке 1.
+# Спека v1 (JSON schema: 1) с 2.8 не читается: spec.v1_removed, место — ключ schema.
 printf '{"schema": 1, "outputs": {"a": {"kind": "bogus"}}}\n' > "$T/v1.json"
-o="$(js "$T/v1.json")"
-check "спека v1: spec.v1_error, текст отказа в подстановке 1" "spec.v1_error yes" \
-    "$(printf '%s' "$o" | pj 'd["code"]+" "+("yes" if d["args"]["1"] and d["args"]["1"] in d["error"] else "no")')"
+check "спека v1: spec.v1_removed" "spec.v1_removed 1" "$(js "$T/v1.json" | pj 'd["code"]+" "+d["args"]["line"]')"
 
 # Нет файла: у отказа слова нет — JSON без code, error есть.
 o="$(STEER_ERR_JSON=1 "$BIN" apply --dry-run --spec "$T/нет.yaml" 2>&1 >/dev/null | tail -n 1)"

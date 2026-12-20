@@ -891,8 +891,7 @@ static void rel_note(unsigned mark, int port) {
  * отвечала на поиск по устройству первой — и метки группы и её члена вели на её порт: TCP клиентов получал
  * отказ, а reload и restart ничего не меняли (спека из подписки с vless и hysteria2, группа первой). */
 static int redir_owner(const struct output *o) {
-    const struct group_cfg *g = out_group(o);
-    if (g && group_named(g)) return 0;
+    if (out_group(o)) return 0;
     return o->mark && o->device[0] && out_has_cap(o, KC_TCP_REDIR);
 }
 
@@ -1850,41 +1849,31 @@ void outputs_adopt_active_st(struct spec *sp, struct fo_store *st) {
             g->lat4_ms[k] = rc.ms4;
             g->lat6_ms[k] = rc.ms6;
         }
-        if (group_named(g)) {
-            /* Приговор члена — его проход в том же обходе, и член стоит в порядке раньше группы:
-             * его failed и device (у вложенной группы — её лист) выше уже подхвачены. Живые —
-             * байты прямо в g->alive (длина members_n): маска в 32 бита ограничивала группу
-             * тридцатью двумя членами. */
-            unsigned char *alive = g->alive;
-            for (size_t k = 0; k < mn; k++)
-                alive[k] = !M(k)->failed && device_present(M(k)->device) && fog_cc_allowed(o, exit_leaf(sp,views,M(k),NULL));
-            /* Несущий член — как у прохода: по записи groups, пока группа не в отказе; записи
-             * groups нет — по устройству из active. */
-            int cur = -1;
-            if (rec[0] && strcmp(rec, "-") != 0) {
-                cur = g->cur;
-                for (size_t k = 0; k < mn && cur < 0; k++)
-                    if (!strcmp(M(k)->device, rec)) cur = (int)k;
-            }
-            int k = fog_pick_known(sp, st, o, alive, cur);
-            g->cur = k;
-            o->failed = k < 0;
-            /* В отказе устройство — то, о котором status и diag скажут «не отвечает»: у manual —
-             * лист выбранного члена (трафик группы ждёт именно его), у остальных — первый
-             * существующий член, как прежде. */
-            if (k < 0 && g->pick == PICK_MANUAL) k = fog_manual_pick(sp, st, o);
-            for (size_t j = 0; j < mn && k < 0; j++)
-                if (device_present(M(j)->device)) k = (int)j;
-            if (k >= 0 && (size_t)k < mn) snprintf(o->device, sizeof(o->device), "%s", M(k)->device);
-            continue;
+        /* Приговор члена — его проход в том же обходе, и член стоит в порядке раньше группы:
+         * его failed и device (у вложенной группы — её лист) выше уже подхвачены. Живые —
+         * байты прямо в g->alive (длина members_n): маска в 32 бита ограничивала группу
+         * тридцатью двумя членами. */
+        unsigned char *alive = g->alive;
+        for (size_t k = 0; k < mn; k++)
+            alive[k] = !M(k)->failed && device_present(M(k)->device) && fog_cc_allowed(o, exit_leaf(sp,views,M(k),NULL));
+        /* Несущий член — как у прохода: по записи groups, пока группа не в отказе; записи
+         * groups нет — по устройству из active. */
+        int cur = -1;
+        if (rec[0] && strcmp(rec, "-") != 0) {
+            cur = g->cur;
+            for (size_t k = 0; k < mn && cur < 0; k++)
+                if (!strcmp(M(k)->device, rec)) cur = (int)k;
         }
-        const char *pick = NULL;
-        if (rec[0] && strcmp(rec, "-") != 0 && device_present(rec))
-            for (size_t k = 0; k < mn && !pick; k++)
-                if (!strcmp(M(k)->device, rec)) pick = M(k)->device;
-        for (size_t k = 0; k < mn && !pick; k++)
-            if (device_present(M(k)->device)) pick = M(k)->device;
-        if (pick) snprintf(o->device, sizeof(o->device), "%s", pick);
+        int k = fog_pick_known(sp, st, o, alive, cur);
+        g->cur = k;
+        o->failed = k < 0;
+        /* В отказе устройство — то, о котором status и diag скажут «не отвечает»: у manual —
+         * лист выбранного члена (трафик группы ждёт именно его), у остальных — первый
+         * существующий член, как прежде. */
+        if (k < 0 && g->pick == PICK_MANUAL) k = fog_manual_pick(sp, st, o);
+        for (size_t j = 0; j < mn && k < 0; j++)
+            if (device_present(M(j)->device)) k = (int)j;
+        if (k >= 0 && (size_t)k < mn) snprintf(o->device, sizeof(o->device), "%s", M(k)->device);
 #undef M
     }
     exit_views_free(views,sp->out_n);
@@ -2225,7 +2214,7 @@ struct fo_run {
     /* Сколько выбранных замером оказались неживыми и были отброшены (S_LAT_PICK_R), и стоит ли
      * замер группы на паузе без трафика (idle_timeout) — тогда «замера нет» не неудача. */
     int lat_dropped, lat_idle;
-    /* Группа v2 (именованные члены, group_named): здоровье члена — приговор его прохода (alive),
+    /* Группа (named — выход это группа): здоровье члена — приговор его прохода (alive),
      * своих проб и оживления у группы нет (fogroup.c, шапка). pk — номер выбранного члена, galive —
      * живые члены; по выходам — для записи groups в конце прохода. */
     int named;
@@ -2770,8 +2759,6 @@ static int upstream_now(const struct spec *sp) {
     if (rc != 0) return -1;
     for (size_t i = 0; i < sp->out_n; i++)
         if (out_has_device(&sp->out[i]) && !strcmp(sp->out[i].device, dev)) return -1;
-    for (size_t i = 0; i < sp->anon_n; i++)
-        if (!strcmp(sp->anon[i].device, dev)) return -1;
     return device_present(dev) ? 1 : 0;
 }
 
@@ -2854,10 +2841,10 @@ static int doubt_judge(struct fo_run *r, const struct output *o, int up) {
 /* Выход o — член группы спеки v2 (именованные члены)? */
 static int named_member(const struct spec *sp, const struct output *o) {
     size_t idx = spec_out_idx(sp, o);
-    if (idx == (size_t)-1) return 0;        /* безымянный член пула v1 — не член группы v2 */
+    if (idx == (size_t)-1) return 0;
     for (size_t j = 0; j < sp->out_n; j++) {
         const struct group_cfg *g = out_group(&sp->out[j]);
-        if (!g || !group_named(g)) continue;
+        if (!g) continue;
         for (size_t k = 0; k < g->members_n; k++)
             if (g->members[k] == idx) return 1;
     }
@@ -3111,7 +3098,7 @@ static void fo_step(struct fo_run *r) {
              * устройство цели. Ответ «цель жива» сторож и так получает в этом же проходе —
              * нужно лишь спросить цель ПЕРВОЙ. Поэтому сначала выходы без via, затем те, чья
              * цель без via, и так до MAX_OVER_DEPTH: спека круги и цепочки длиннее не
-             * пропускает (over_check в model/v1.c), так что каждый выход получает место ровно один
+             * пропускает (over_check в model/check.c), так что каждый выход получает место ровно один
              * раз. Порядок внутри одного слоя — прежний, спековый: у спек без via обход тот
              * же, что был, до последнего прохода.
              *
@@ -3158,7 +3145,7 @@ static void fo_step(struct fo_run *r) {
                 if (!strcmp(r->cand[k]->device, r->active[r->i].dev)) { r->cur = (int)k; break; }
             /* Группа v2: несущий член — по записи groups (устройство листа у вложенных групп могут
              * делить два члена, а у вложенной лист меняется, пока член тот же). */
-            r->named = group_named(out_group(o));
+            r->named = out_group(o) != NULL;
             r->pk = -1;
             memset(r->galive, 0, r->maxm);
             if (r->named) {

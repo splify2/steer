@@ -96,10 +96,8 @@ static void restore_rules(struct nft_table *t, struct nft_chain *c, const struct
     const struct group_cfg *gc = out_group(g);
     for (size_t k = 0; !t->rs->oom && gc && k < gc->members_n; k++) {
         unsigned idx = gc->members[k];
-        if (spec_is_named(idx)) {
-            if (seen[idx]) continue;
-            seen[idx] = 1;
-        }
+        if (seen[idx]) continue;
+        seen[idx] = 1;
         const struct output *m = spec_out(sp, idx);
         if (is_balance(m)) {
             restore_rules(t, c, sp, m, seen);

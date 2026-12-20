@@ -61,7 +61,7 @@ static void *worker(void *unused) {
     return NULL;
 }
 static int device_path(const struct output *o, const struct ifaddrs *ifa, struct path *p) {
-    if (o->failed || (out_group(o) && !out_group(o)->shown)) return 0;
+    if (o->failed || out_group(o)) return 0;
     const char *kind=out_kind_name(o);
     int iface=!strcmp(kind,"interface"), direct=!strcmp(kind,"direct");
     if (!direct && !iface && strcmp(kind,"awg") && strcmp(kind,"xsteer") && strcmp(kind,"plugin-device")) return 0;

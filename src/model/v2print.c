@@ -2,18 +2,13 @@
  *
  * Печатает модель — какой бы спекой она ни была прочитана — спекой v2 в стиле примера раздела 3:
  * разделы в том же порядке (version, lan, clients, lists, outputs, dns, rules), сущность — одной
- * строкой в потоковой записи `имя: { ключ: значение }`, имена выровнены. Главное назначение —
- * перевод v1: модель, собранная переводчиком v1 (model/v1.c), печатается так, что разбор v2
- * (model/v2.c) даёт из напечатанного тот же набор правил до байта (стенд tests/v2match.sh).
- *
- * ЧТО ПРИДУМЫВАЕТСЯ ПРИ ПЕРЕВОДЕ. У v1 клиенты и списки безымянные (по одному на канал), а пул
- * `devices` — группа из безымянных членов. В v2 всё названо, поэтому:
- *   - клиент и список канала получают имя канала, если оно годится в идентификатор (name_ok, до
- *     24 байт), иначе `rule<N>`; совпадение имён — суффикс `-2`, `-3`…;
+ * строкой в потоковой записи `имя: { ключ: значение }`, имена выровнены. Назначение — нормальная
+ * форма спеки: разбор v2 (model/v2.c) даёт из напечатанного тот же набор правил до байта (стенд
+ * tests/v2match.sh). Что придумывается при печати:
+ *   - клиент и список без своего имени (записанные прямо в правиле) получают имя правила, если оно
+ *     годится в идентификатор (name_ok, до 24 байт), иначе `rule<N>`; совпадение имён — суффикс
+ *     `-2`, `-3`…;
  *   - список «весь трафик» без сужения печатается как `to: all`, с сужением — списком `all: true`;
- *   - член пула становится выходом kind: interface с именем `<группа>.<устройство>`. Такие выходы
- *     печатаются ПОСЛЕ всех выходов спеки: реестр раздаёт метки по порядку выходов, и прежние
- *     выходы сохраняют прежние метки;
  *   - ключи видов печатает вид (kind_ops.keys_of — обратное его разбору), выведенные из имени
  *     умолчания (путь conf, имя устройства) не печатаются. */
 #define _GNU_SOURCE
@@ -94,11 +89,10 @@ static void fseq_s(struct flow *w, const char *key, const char *base, size_t str
     fputc(']', w->f);
 }
 
-/* Имена выходов по номеру, каким его хранит модель: именованные — [0, named), безымянные члены
- * пулов (SPEC_ANON_BASE + k) — следом. */
+/* Имена выходов по номеру, каким его хранит модель. */
 struct onames { const char (*v)[32]; size_t named; };
 static const char *oname_of(const struct onames *on, size_t idx) {
-    return on->v[idx >= SPEC_ANON_BASE ? on->named + (idx - SPEC_ANON_BASE) : idx];
+    return on->v[idx];
 }
 
 /* Апстрим DNS одним отображением `{ url: …, out: …, ips: […], bootstrap: […] }`, группа серверов —
@@ -391,7 +385,6 @@ static int output_flow(FILE *f, struct err *e, const struct output *o, const str
     } else {
         struct out_keys kk;
         memset(&kk, 0, sizeof(kk));
-        kk.v2 = 1;
         if (k->keys_of) k->keys_of(o, &kk);
         fs(&w, "kind", k->name);
         if (out_has_device(o) && o->device[0] && !kk.device_derived) fs(&w, "device", o->device);
@@ -428,13 +421,11 @@ static int output_flow(FILE *f, struct err *e, const struct output *o, const str
     return 0;
 }
 
-/* Рабочие таблицы печати: имена всех сущностей модели — выходы (именованные и безымянные члены),
- * клиенты, списки. По числу сущностей спеки, а не на предельное число. */
+/* Рабочие таблицы печати: имена всех сущностей модели — выходы, клиенты, списки. По числу сущностей спеки, а не на предельное число. */
 struct pv2 {
     char (*oname)[32], (*cname)[32], (*lname)[32];
     unsigned char *cshow, *lshow;
     struct names on, cn, ln;
-    size_t *anon_order;
 };
 
 static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, struct pv2 *pv);
@@ -442,18 +433,17 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
 int spec_print_v2(FILE *f, const struct spec *s, struct err *e) {
     struct pv2 pv;
     memset(&pv, 0, sizeof(pv));
-    pv.oname = calloc(s->out_n + s->anon_n + 1, sizeof(*pv.oname));
+    pv.oname = calloc(s->out_n + 1, sizeof(*pv.oname));
     pv.cname = calloc(s->client_n + 1, sizeof(*pv.cname));
     pv.lname = calloc(s->list_n + 1, sizeof(*pv.lname));
     pv.cshow = calloc(s->client_n + 1, 1);
     pv.lshow = calloc(s->list_n + 1, 1);
-    pv.anon_order = calloc(s->anon_n + 1, sizeof(*pv.anon_order));
     int rc = -1;
-    if (pv.oname && pv.cname && pv.lname && pv.cshow && pv.lshow && pv.anon_order)
+    if (pv.oname && pv.cname && pv.lname && pv.cshow && pv.lshow)
         rc = spec_print_v2_body(f, s, e, &pv);
     else if (e) err_set(e, "%s", "недостаточно памяти для печати спеки");
     free(pv.oname); free(pv.cname); free(pv.lname); free(pv.cshow); free(pv.lshow);
-    free(pv.anon_order); free(pv.on.v); free(pv.cn.v); free(pv.ln.v);
+    free(pv.on.v); free(pv.cn.v); free(pv.ln.v);
     return rc;
 }
 
@@ -461,34 +451,12 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
     char (*oname)[32] = pv->oname, (*cname)[32] = pv->cname, (*lname)[32] = pv->lname;
     unsigned char *cshow = pv->cshow, *lshow = pv->lshow;
     struct names *on = &pv->on, *cn = &pv->cn, *ln = &pv->ln;
-    size_t *anon_order = pv->anon_order;
     struct onames onm = { (const char (*)[32])oname, s->out_n };
 
     for (size_t i = 0; i < s->out_n; i++) {
         const char *origin = out_derived_from(&s->out[i]);
         if (origin) snprintf(oname[i], sizeof oname[i], "%s", origin);
         else name_take(on, s->out[i].name, NULL, oname[i]);
-    }
-    /* Члены пулов — после именованных, в порядке групп. Имя члена лежит в oname за именованными
-     * (oname_of): позиция = out_n + номер в sp->anon. */
-    size_t anon_n = 0;
-    for (size_t i = 0; i < s->out_n; i++) {
-        const struct group_cfg *g = out_group(&s->out[i]);
-        for (size_t k = 0; g && k < g->members_n; k++) {
-            size_t m = g->members[k];
-            if (spec_is_named(m)) continue;
-            size_t slot = s->out_n + (m - SPEC_ANON_BASE);
-            if (oname[slot][0]) continue;
-            char base[64];
-            snprintf(base, sizeof(base), "%.15s.%.15s", s->out[i].name, spec_out(s, m)->device);
-            if (!name_ok(base)) {
-                if (e) err_set(e, "выход %s: имя члена группы не складывается из имени и устройства",
-                               s->out[i].name);
-                return -1;
-            }
-            name_take(on, base, NULL, oname[slot]);
-            anon_order[anon_n++] = slot;
-        }
     }
     /* Клиенты и списки: свои имена (спека v2) или имя правила, которое на них ссылается первым. */
     for (size_t i = 0; i < s->client_n; i++)
@@ -568,19 +536,11 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
 
     if (s->out_n) {
         size_t ow = width(oname, s->out_n, NULL);
-        for (size_t i = 0; i < anon_n; i++)
-            if (yq_len(oname[anon_order[i]]) > ow) ow = yq_len(oname[anon_order[i]]);
         fputs("\noutputs:\n", f);
         for (size_t i = 0; i < s->out_n; i++) {
             if (out_derived_from(&s->out[i]) || out_owned_by(&s->out[i], NULL, NULL)) continue;     /* выход плагина (разворот его хука expand) — часть записи владельца */
             key_pad(f, oname[i], ow);
             if (output_flow(f, e, &s->out[i], &onm)) return -1;
-            fputc('\n', f);
-        }
-        for (size_t i = 0; i < anon_n; i++) {
-            const struct output *m = spec_out(s, SPEC_ANON_BASE + (anon_order[i] - s->out_n));
-            key_pad(f, oname[anon_order[i]], ow);
-            if (output_flow(f, e, m, &onm)) return -1;
             fputc('\n', f);
         }
     }

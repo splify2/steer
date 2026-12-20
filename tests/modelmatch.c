@@ -199,8 +199,7 @@ static void t_v2(void) {
         "  - { to: v, out: wg0, resolve: fakeip, enabled: false }\n"
         "  - { name: all, for: lan, to: all, out: wg1 }\n"));
     if (g_msg[0]) printf("     %s\n", g_msg);
-    check("v2: выходы — именованные, без безымянных", 3, (long)g_spec.out_n);
-    check("v2: безымянных нет", 0, (long)g_spec.anon_n);
+    check("v2: выходы — три именованных", 3, (long)g_spec.out_n);
     const struct output *g = out_by_name(&g_spec, "res");
     const struct group_cfg *gc = g ? out_group(g) : NULL;
     check("v2: res — группа", 1, gc != NULL);
@@ -263,7 +262,7 @@ static void t_groups_v2(void) {
     check("вложенная группа — член внешней, у внешней устройство (свойство членов)", 1,
           top && out_has_device(top) && out_needs_mark(top));
     check_str("активное устройство внешней — лист первого члена (вложенной)", "wg0", top ? top->device : "");
-    check("manual: default — номер члена", 1, man && out_group(man)->def == 1 && group_named(out_group(man)));
+    check("manual: default — номер члена", 1, man && out_group(man)->def == 1);
     check("balance: веса по членам", 31, bal ? out_group(bal)->weight[0] * 10 + out_group(bal)->weight[1] : 0);
     check_str("latency: url", "http://example.net:8080/x", lat ? out_group(lat)->url : "");
     check("latency: idle_timeout", 90, lat ? out_group(lat)->idle_timeout_s : -1);

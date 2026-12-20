@@ -531,9 +531,26 @@ for spec in $ISAS; do
     # список не входит: плагин моста — из репозитория splify2-extended-plugins, в семени его нет. После первого перехода (есть migrate.done.json) имена в
     # world остаются навсегда и решать ими уже нельзя: человек мог снять плагин. Пишется в
     # /etc/steer/plugins: keep.d переносит его через sysupgrade.
+    # Спека v1 (JSON со schema) с 2.8 не читается: её переводит в v2 прежний бинарник, пока он ещё
+    # стоит (у opkg preinst и у apk pre-upgrade идут до распаковки нового пакета). Перевод — в
+    # spec.yaml рядом, прежний файл остаётся spec.json.v1 (обе сразу ядро не читает). Прежнего
+    # бинарника нет или перевод не удался — спека не трогается, а ядро скажет spec.v1_removed.
     cat > build/scripts/steer.preinst <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+_s=/etc/steer/spec.json
+if [ -f "$_s" ] && [ ! -e /etc/steer/spec.yaml ] && grep -q '"schema"' "$_s" && ! grep -q '"version"' "$_s" &&
+   [ -x /usr/sbin/steer ]; then
+	if /usr/sbin/steer spec convert --spec "$_s" > /etc/steer/spec.yaml.new 2>/tmp/steer-convert.err &&
+	   [ -s /etc/steer/spec.yaml.new ]; then
+		mv "$_s" "$_s.v1" && mv /etc/steer/spec.yaml.new /etc/steer/spec.yaml &&
+			echo "steer: спека v1 переведена в /etc/steer/spec.yaml (прежняя — spec.json.v1)"
+	else
+		rm -f /etc/steer/spec.yaml.new
+		echo "steer: спеку v1 перевести не удалось ($(head -n 1 /tmp/steer-convert.err)); переведите её steer spec convert версии 2.7" >&2
+	fi
+	rm -f /tmp/steer-convert.err
+fi
 [ -e /etc/steer/plugins/migrate.done.json ] && exit 0
 _pk=""
 for _m in vless hysteria2 proxy xsteer; do

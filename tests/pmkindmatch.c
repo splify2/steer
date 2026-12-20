@@ -129,8 +129,6 @@ int main(void) {
      * и не будет ставить из семени (offkinds.h, cmd_migrate). */
     check_str("tgws не в семени — всё равно tgws", "tgws",
               want_for(plugins, "version: 2\noutputs:\n  t: { kind: tgws, domain: ex.co.uk }\n"));
-    check_str("спека v1: kind vless — плагин vless", "vless",
-              want_for(plugins, "{\"schema\":1,\"outputs\":{\"v\":{\"kind\":\"vless\",\"sub_file\":\"/x\"}}}"));
     check_str("direct и block — ничего", "",
               want_for(plugins, "version: 2\noutputs:\n  d: { kind: direct }\n  b: { kind: block }\n"));
     check_str("спека JSON: interface без obfs и с obfs", "obfs",

@@ -1852,8 +1852,7 @@ static char *subst(const struct plugin *pl, const struct spec *sp, const struct 
 /* Свойства, которые зависят от настройки выхода, у вида плагина не бывают: caps из манифеста. */
 
 static int plg_parse(struct output *o, const struct out_keys *k, struct err *e) {
-    if (k->devices_n)
-        return err_set(e, "outputs.%s: у kind плагина нет списка устройств", o->name);
+    (void)k; (void)e;
     /* Устройство — ключ `device` (общий) или выведенное по правилу awg: имя не должно выдавать
      * туннель. */
     if ((kind_of(o)->caps & KC_DEVICE) && !o->device[0])

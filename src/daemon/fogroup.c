@@ -9,8 +9,7 @@
  * метка, таблица и свой проход в том же обходе (раньше группы — fog_order). Поэтому группа своих
  * устройств не пробует и не оживляет: жив ли член — это приговор его собственного прохода (тот же
  * via, та же проба, то же оживление), а лист члена — устройство, которое его проход выбрал (у
- * вложенной группы — её текущий лист). Пул v1 (безымянные члены) идёт прежним путём: пробы
- * устройств самим пулом, и его поведение не меняется ни в чём, кроме меры задержки.
+ * вложенной группы — её текущий лист).
  *
  * ЗАПИСИ ХРАНИЛИЩА (тексты, как файлы каталога состояния; у демона — в памяти, с копией на диск):
  *   select  — `группа член` по строке: выбор человека у pick: manual. Переживает перезапуск и
@@ -175,7 +174,7 @@ int fog_manual_pick(const struct spec *sp, struct fo_store *st, const struct out
 }
 
 const char *fog_lat_key(const struct output *m) {
-    return m->name[0] ? m->name : m->device;
+    return m->name;
 }
 
 /* ОДНО РЕШЕНИЕ НА ПРОХОД И НА СТАРТ.
@@ -239,7 +238,7 @@ static int pick_known(const struct spec *sp, struct fo_store *st, const struct o
 int fog_pick_known(const struct spec *sp, struct fo_store *st, const struct output *go,
                    const unsigned char *alive, int cur) {
     const struct group_cfg *g = out_group(go);
-    int pin = g && g->pick != PICK_BALANCE && group_named(g) ? fog_manual_pick(sp,st,go) : -1;
+    int pin = g && g->pick != PICK_BALANCE ? fog_manual_pick(sp,st,go) : -1;
     return pick_known(sp,st,go,alive,cur,pin);
 }
 
@@ -429,14 +428,14 @@ void fog_groups_save(struct fo_store *st, const struct spec *sp, const int *cur,
     size_t wcap = 1;
     for (size_t i = 0; i < sp->out_n; i++) {
         const struct group_cfg *g = out_group(&sp->out[i]);
-        if (group_named(g)) wcap += 96 + g->members_n * 33;
+        if (g) wcap += 96 + g->members_n * 33;
     }
     char *want = malloc(wcap);
     if (!want) return;
     size_t wn = 0;
     for (size_t i = 0; i < sp->out_n; i++) {
         const struct group_cfg *g = out_group(&sp->out[i]);
-        if (!group_named(g)) continue;
+        if (!g) continue;
         char *al = alive_csv(sp, g, alive[i]);
         if (!al) { free(want); return; }
         int w = snprintf(want + wn, wcap - wn, "%s %s %s\n", sp->out[i].name,
@@ -591,7 +590,7 @@ int fog_select(struct spec *sp, struct fo_store *st, const char *gname, const ch
     }
     const struct group_cfg *g = out_group(go);
     int automatic = !strcmp(mname,"--auto");
-    if (g->pick == PICK_BALANCE || !group_named(g) || (automatic && g->pick == PICK_MANUAL)) {
+    if (g->pick == PICK_BALANCE || (automatic && g->pick == PICK_MANUAL)) {
         fprintf(stderr, "steer: select: у группы %s pick: %s — выбирает сторож, а не команда; "
                         "закрепление — для manual, latency и order; --auto — для latency и order\n", gname, group_pick_name(g->pick));
         return 2;

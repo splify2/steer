@@ -37,7 +37,7 @@
 
 Поле `code` может отсутствовать при ошибке разбора командной строки или вызове подкоманд протоколов (`vless-nodes`, `proxy-probe`, `dns-probe` и других, кроме `xsteer-link`). Сообщения внешних библиотек и плагинов приходят строкой в `why`.
 
-Для формата v1 (`spec.v1_error`), построения правил (`compile.error`) и подготовки конфигурации (`plugprep.error`) текст ошибки целиком передаётся в параметре `1`.
+Для построения правил (`compile.error`) и подготовки конфигурации (`plugprep.error`) текст ошибки целиком передаётся в параметре `1`.
 
 Событие `spec-error` и ответы `check`, `apply`, `reload`, `status` при ошибке чтения конфигурации содержат `code` и `args`. У `helper-down` и `last_down` код есть только для ошибок демона (`supd.*`). Если причину сбоя сообщает сам процесс плагина, `last_down` приходит без `last_down_code`.
 
@@ -59,7 +59,6 @@
 |---|---|---|
 | `spec.address_too_long` | `1` | {1}: адрес слишком длинный |
 | `spec.awg_conf_path` | `1` | outputs.{1}: conf должен быть абсолютным путём без кавычек |
-| `spec.awg_one_device` | `1` | outputs.{1}: у kind awg одно устройство — его заводит ядро steer; пул собирается выходом kind=interface |
 | `spec.bad_address` | `1`, `2` | {1}: «{2}» — не адрес IPv4 или IPv6, не подсеть и не диапазон |
 | `spec.bad_country` | `1`, `2` | {1}: «{2}» — код страны: две заглавные латинские буквы (ISO 3166-1), например RU |
 | `spec.bad_mac` | `1`, `2` | {1}: «{2}» — не MAC-адрес (шесть пар шестнадцатеричных цифр через двоеточие) |
@@ -68,7 +67,6 @@
 | `spec.bad_uid` | `1`, `2` | {1}: «{2}» — не UID приложения (нужно N или N-M) |
 | `spec.balance_members` | `1`, `2`, `3`, `4` | outputs.{1}: у группы pick: balance членов не больше {2} (в карте ядра {3} слотов, у каждого члена нужен хотя бы один), а их {4} |
 | `spec.balance_nested` | `1`, `2`, `3` | outputs.{1}: {2} — группа pick: balance, а членом группы pick: {3} она быть не может: у такой группы трафик идёт в одно устройство, а у balance устройство на каждое соединение своё |
-| `spec.both_formats` | — | в спеке и version, и schema — это два формата (version: 2 — спека v2, schema — v1); оставьте одно |
 | `spec.by_bad` | `1`, `2` | {1}: «{2}» — нужен connection, site или site_client |
 | `spec.by_balance_only` | `1` | {1}: by — как раздавать соединения, он есть только у pick: balance |
 | `spec.cache_ttl` | `1`, `2` | dns.cache_ttl: min ({1}) больше max ({2}) |
@@ -150,7 +148,7 @@
 | `spec.no_tls_build` | `1` | {1}: https:// в этой сборке нет (сборка без TLS) — нужен пакет steer-core или адрес http:// |
 | `spec.no_url` | `1` | {1}: нет url |
 | `spec.no_version` | — | нет version: 2 |
-| `spec.no_version_yaml` | — | нет version: 2 — спека YAML — это спека v2 (docs/spec-v2.md); спека v1 — JSON-объект со schema |
+| `spec.no_version_yaml` | — | нет version: 2 — спека steer начинается с version: 2 (docs/spec-v2.md) |
 | `spec.not_prepared` | `1` | {1}: плагин ещё не подготовил выход. Примените конфигурацию заново (steer apply) |
 | `spec.obfs_listen_form` | `1` | outputs.{1}: obfs.listen должен быть вида адрес:порт |
 | `spec.obfs_listen_name` | `1` | outputs.{1}: obfs.listen должен быть адресом, а не именем |
@@ -233,9 +231,7 @@
 | `spec.upstream_twice` | `1`, `2` | {1}: сервер «{2}» указан дважды |
 | `spec.url_and_servers` | `1` | {1}: url и servers вместе — это либо сервер (url), либо группа серверов (servers) |
 | `spec.url_rejected` | `1`, `2`, `3` | {1}: «{2}» — {3} |
-| `spec.v1_error` | `1` | {1} (спека формата v1: текст отказа целиком) |
-| `spec.source_needs_v2` | — | `spec source` принимает только v2; для перевода v1 используйте `spec convert` |
-| `spec.v1_in_yaml` | — | спека v1 пишется JSON-объектом ({"schema": 1, …}); спека YAML — это v2, и начинается она с version: 2 |
+| `spec.v1_removed` | — | спека v1 (schema) с steer 2.8 не читается: переведите её в v2 командой steer spec convert версии 2.7 (установка пакета делает это сама) |
 | `spec.version_unsupported` | `1` | version {1} не поддерживается (эта сборка понимает 2) |
 | `spec.want_bool` | `1` | {1} — true или false |
 | `spec.want_int` | `1` | {1} — целое число без кавычек |

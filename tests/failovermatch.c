@@ -29,7 +29,6 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <dirent.h>
 #include <errno.h>
 #include "platform.h"
 #include "nftvmap.h"
@@ -482,37 +481,47 @@ static void facts_cases(void) {
 /* ---- поведение прохода ------------------------------------------------------ */
 static char g_dir[64];
 
-/* Сбросить выходы спеки — и именованные, и безымянных членов групп. */
+/* Сбросить выходы спеки. */
 static void outs_reset(void) {
     spec_release(&g_spec);
     if (spec_reserve_out(&g_spec, 8) != 0) { perror("outs_reset"); exit(1); }
 }
 
-/* Пул устройств выхода — группа pick: order из безымянных членов (модель v2, «4в»), собранная тем
- * же group_of_devices, каким её собирает перевод спеки v1 из `devices`. */
-static void out_pool(struct output *o, const char *d0, const char *d1) {
-    char devs[2][32];
-    snprintf(devs[0], sizeof(devs[0]), "%s", d0);
-    snprintf(devs[1], sizeof(devs[1]), "%s", d1);
-    struct err e = {0};
-    if (group_of_devices(&g_spec, o, (const char (*)[32])devs, 2, &e) != 0) {
-        fprintf(stderr, "out_pool: %s\n", e.msg);
-        exit(1);
+/* Пул устройств выхода — группа pick: order из именованных членов kind=interface, по члену на
+ * устройство (`<группа>.<устройство>`, своя метка и таблица — следующие за группой). Имя, метка,
+ * таблица и on_fail остаются у группы; активное устройство — первого члена. */
+static void out_pool_n(struct output *o, const char *const *devs, size_t n) {
+    size_t gi = (size_t)(o - g_spec.out);
+    if (spec_reserve_out(&g_spec, g_spec.out_n + n) != 0) { perror("out_pool"); exit(1); }
+    o = &g_spec.out[gi];
+    size_t first = g_spec.out_n;
+    for (size_t i = 0; i < n; i++) {
+        struct output *m = &g_spec.out[g_spec.out_n++];
+        memset(m, 0, sizeof(*m));
+        snprintf(m->name, sizeof(m->name), "%.15s.%.15s", o->name, devs[i]);
+        m->kind = OUT_INTERFACE;
+        snprintf(m->device, sizeof(m->device), "%s", devs[i]);
+        m->on_fail = o->on_fail;
+        m->mark = o->mark + 0x100000u * (unsigned)(i + 1);
+        m->table = o->table + (int)i + 1;
     }
+    o->kind = &kind_group;
+    group_cfg_init(&o->grp);
+    struct err e = {0};
+    if (group_members_alloc(&g_spec, &o->grp, n) != 0) { perror("out_pool"); exit(1); }
+    for (size_t i = 0; i < n; i++) o->grp.members[o->grp.members_n++] = (unsigned)(first + i);
+    snprintf(o->device, sizeof(o->device), "%s", devs[0]);
+    if (group_seal(&g_spec, o, &e) != 0) { fprintf(stderr, "out_pool: %s\n", e.msg); exit(1); }
 }
-
+static void out_pool(struct output *o, const char *d0, const char *d1) {
+    const char *devs[] = { d0, d1 };
+    out_pool_n(o, devs, 2);
+}
 /* То же из трёх устройств — стенду выбора по замеру, где у самого быстрого должен быть «второй по
  * скорости» запас. */
 static void out_pool3(struct output *o, const char *d0, const char *d1, const char *d2) {
-    char devs[3][32];
-    snprintf(devs[0], sizeof(devs[0]), "%s", d0);
-    snprintf(devs[1], sizeof(devs[1]), "%s", d1);
-    snprintf(devs[2], sizeof(devs[2]), "%s", d2);
-    struct err e = {0};
-    if (group_of_devices(&g_spec, o, (const char (*)[32])devs, 3, &e) != 0) {
-        fprintf(stderr, "out_pool3: %s\n", e.msg);
-        exit(1);
-    }
+    const char *devs[] = { d0, d1, d2 };
+    out_pool_n(o, devs, 3);
 }
 
 /* Настройка группы выхода o — для правки pick и допуска в стенде. */
@@ -597,13 +606,6 @@ static void out_set_wg_group(void) {
 static int touched(void) {
     return cmd_seen("ifdown") + cmd_seen("ifup") + cmd_seen("ctnl evict") +
            cmd_seen("conntrack -D") + cmd_seen("ip route replace");
-}
-
-/* Здоровье пула «lo + ещё одно существующее устройство»: lo молчит, второе отвечает. */
-static char g_spare_dev[32];
-static int spare_health(const struct spec *sp, const struct output *o, const char *dev) {
-    (void)sp; (void)o;
-    return !strcmp(dev, g_spare_dev);
 }
 
 /* Пул разнородных выходов: устройство создаёт и обслуживает выход-владелец (здесь
@@ -2481,44 +2483,6 @@ int main(int argc, char **argv) {
         check("устройства нет: on_fail в том же проходе",
               cmd_seen("ip route replace blackhole default table 300"), 1);
         state_rm("restart-nodev0");
-        /* Пул: текущее устройство существует и молчит, запасное отвечает — уход на запасное в
-         * том же проходе, без серии и без перезапуска. Запасным служит любое второе поднятое
-         * устройство машины (команды только записываются); нет такого — проверка пропускается. */
-        g_spare_dev[0] = '\0';
-        {
-            DIR *d = opendir("/sys/class/net");
-            struct dirent *de;
-            while (d && (de = readdir(d)) != NULL)
-                if (de->d_name[0] != '.' && strcmp(de->d_name, "lo") != 0 &&
-                    strlen(de->d_name) < sizeof(g_spare_dev) && device_present(de->d_name)) {
-                    snprintf(g_spare_dev, sizeof(g_spare_dev), "%s", de->d_name);
-                    break;
-                }
-            if (d) closedir(d);
-        }
-        if (g_spare_dev[0]) {
-            outs_reset();
-            g_spec.out_n = 1;
-            snprintf(g_spec.out[0].name, sizeof(g_spec.out[0].name), "%s", "wg");
-            g_spec.out[0].kind = OUT_INTERFACE;
-            g_spec.out[0].on_fail = FAIL_DROP;
-            g_spec.out[0].mark = 0x100000;
-            g_spec.out[0].table = 300;
-            out_pool(&g_spec.out[0], "lo", g_spare_dev);
-            WG_RESET("wg lo 0\n");
-            g_health_probe = spare_health;
-            tick(RULES_WITH, WG_ROUTES);
-            g_health_probe = NULL;
-            active_get("wg", dev, sizeof(dev));
-            check("пул: молчащее текущее, живое запасное — уход сразу", !strcmp(dev, g_spare_dev), 1);
-            check("пул: уход на запасное — без перезапуска интерфейса",
-                  cmd_seen("ifdown") + cmd_seen("ifup"), 0);
-            state_read("doubt-wg", rec, sizeof(rec));
-            check("пул: уход на запасное — серии нет", rec[0] == '\0', 1);
-        } else {
-            fprintf(stderr, "failovermatch: второго поднятого устройства нет — проверка ухода пула "
-                            "на запасное при сомнении пропущена\n");
-        }
 
         /* (е) Группа v2 из одного члена: член в сомнении — группа держится за него (уйти не на
          *     кого), её таблица не получает запрет, соединения группы не снимаются. Приговор
@@ -2635,7 +2599,7 @@ int main(int argc, char **argv) {
             snprintf(g->device, sizeof(g->device), "%s", "zmv_vless");
             g->grp.caps = kind_t_vless.caps;
             check("  у группы устройство члена и способность перенаправления (условие дефекта)",
-                  !strcmp(g->device, "zmv_vless") && out_has_cap(g, KC_TCP_REDIR) && group_named(&g->grp), 1);
+                  !strcmp(g->device, "zmv_vless") && out_has_cap(g, KC_TCP_REDIR), 1);
             tcp_redir_learn(&g_spec);
             check("группа раньше членов: порт устройства первого члена — порт члена, а не группы",
                   tcp_redir_port_of("zmv_vless"), out_tcp_port(m1));

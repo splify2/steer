@@ -31,8 +31,7 @@
  * медленный или глухой по IPv6, половине соединений клиента хуже того, кто ровен по обоим, а
  * выбор «по лучшему» или «по IPv4» отдал бы группу именно ему. Если по IPv6 не ответил никто
  * (у адреса проверки нет AAAA, туннели не выпускают IPv6 наружу) — выбор по IPv4: мерить нечем, и
- * наказывать за это всех членов незачем. Пул v1 (безымянные члены без своей метки) меряется, как
- * прежде, только по IPv4: привязка сокета к устройству ведёт IPv6 по main, а не по таблице члена.
+ * наказывать за это всех членов незачем.
  * status показывает обе задержки (latency4, latency6) рядом с той, по которой выбирают. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -113,8 +112,7 @@ void folat_rec_put(struct fo_store *st, const char *out, const struct output *co
         }
         fclose(old);
     }
-    /* Ключ члена — устройство у безымянного члена пула v1 (как было) и имя у именованного члена
-     * группы v2: у вложенной группы устройство листа меняется, а член — нет (fog_lat_key). */
+    /* Ключ члена — его имя: у вложенной группы устройство листа меняется, а член — нет (fog_lat_key). */
     for (size_t k = 0; k < n; k++) {
         if (r[k].ms == -2 || (r[k].ms < 0 && !keep_failed)) continue;
         fprintf(f, "%s %s %d %ld %d %d @%016llx\n", out, fog_lat_key(m[k]),
@@ -128,7 +126,7 @@ void folat_rec_put(struct fo_store *st, const char *out, const struct output *co
 
 int folat_want_v6(const struct spec *sp, const struct output *go, const unsigned char *alive) {
     const struct group_cfg *g = out_group(go);
-    if (!g || !group_named(g) || !alive) return 0;
+    if (!g || !alive) return 0;
     int any = 0;
     for (size_t k = 0; k < g->members_n; k++)
         if (alive[k]) {
@@ -248,7 +246,7 @@ struct folat_m *folat_member(struct loop *l, const struct spec *sp, const struct
     /* И туннель xsteer, поднятый netifd, — по тому же доводу, что у вида xsteer: мерить его нечем,
      * а число из пробы наружу означало бы не задержку туннеля, а наличие интернета у хаба. */
     if (hs && hs->ops->xsdev(hs, dev, NULL, NULL)) { *ms6 = -2; return NULL; }
-    if (!mark) {                        /* безымянный член пула v1 — только IPv4 (шапка) */
+    if (!mark) {                        /* без метки (стенды) — только IPv4: IPv6 привязкой к устройству ушёл бы по main */
         v6 = 0;
         *ms6 = -2;
     }
@@ -403,7 +401,7 @@ static void fl_abort(struct fl_grp *g) {
 static void fl_device(const struct fl_grp *g, const struct output *go, const struct output *m,
                       char *dev, size_t n) {
     dev[0] = 0;
-    if (group_named(out_group(go))) active_get_st(g->f->c.st, m->name, dev, n);
+    if (out_group(go)) active_get_st(g->f->c.st, m->name, dev, n);
     if (!dev[0]) snprintf(dev, n, "%s", m->device);
 }
 
@@ -441,10 +439,9 @@ static void fl_finish(struct fl_grp *g) {
     folat_score(g->ms4, g->ms6, g->n, g->v6, score);
     long now = mono_s();
     /* Неудавшийся круг — у живого члена не ответил проверочный узел по IPv4 (у xsteer мерить нечем
-     * вовсе, и такой круг повторяется с нарастающим сроком до самого interval — как обычный). У
-     * пула v1 кандидаты мерятся все, живы они или нет, и мёртвый запас не повод повторять круг. */
+     * вовсе, и такой круг повторяется с нарастающим сроком до самого interval — как обычный). */
     int bad = 0;
-    for (size_t k = 0; group_named(gc) && k < g->n; k++)
+    for (size_t k = 0; gc && k < g->n; k++)
         if (g->todo[k] && g->ms4[k] < 0) bad++;
     g->fails = bad ? (g->fails < 30 ? g->fails + 1 : g->fails) : 0;
     for (size_t k = 0; k < g->n; k++) {
@@ -464,12 +461,7 @@ static void fl_finish(struct fl_grp *g) {
     char dev[32];
     active_get_st(f->c.st, go->name, dev, sizeof(dev));
     if (dev[0] && strcmp(dev, "-") != 0) {
-        if (group_named(gc)) {
-            cur = fog_groups_cur(f->c.st, sp, go);
-        } else {
-            for (size_t k = 0; k < g->n && cur < 0; k++)
-                if (!strcmp(cand[k]->device, dev)) cur = (int)k;
-        }
+        cur = fog_groups_cur(f->c.st, sp, go);
     }
     int tol = group_tolerance_ms(gc);
     int best = -1;
@@ -547,7 +539,7 @@ static void fl_timer(struct loop *l, struct loop_timer *t, void *arg) {
     const struct output **cand = fl_cands(sp, go, &cn);
     if (!cand || fl_alloc(g, cn) != 0) { free(cand); fl_rearm(g, go); return; }
     g->n = cn;
-    if (group_named(out_group(go))) {
+    if (out_group(go)) {
         /* Живые — по последнему проходу; сторож группу ещё не проходил — мерить некого. */
         int any = 0;
         if (!fog_groups_alive(f->c.st, sp, go, g->todo)) { free(cand); fl_rearm(g, go); return; }
@@ -602,13 +594,12 @@ static struct fl_grp *fl_slot(struct folat *f) {
 }
 
 /* У живого члена группы (по записи groups последнего прохода) нет удачного замера: записи нет или
- * в ней «не ответил». Только у группы v2: у пула v1 живость членов в записи не хранится, и мёртвый
- * кандидат давал бы «нет замера» всегда. И только у группы, что мерится всегда: с паузой замера без
+ * в ней «не ответил». Только у группы, что мерится всегда: с паузой замера без
  * трафика (idle_timeout, умолчание телефона) замера нет не из-за неудачи, а потому что трафика нет, и
  * будить ради повтора незачем. */
 static int fl_unmeasured(struct folat *f, const struct spec *sp, const struct output *go) {
     size_t n = out_members_n(sp, go);
-    if (!n || !group_named(out_group(go)) || fog_idle_limit(go) > 0) return 0;
+    if (!n || !out_group(go) || fog_idle_limit(go) > 0) return 0;
     unsigned char *al = calloc(n, 1);
     if (!al) return 0;
     int bad = 0;

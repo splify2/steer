@@ -2,11 +2,11 @@
  * for why this is shared): состав имён, имена наборов nftables, что такое строка списка и «кто»
  * на самом телефоне, поиск выхода по имени и точка входа load_spec.
  *
- * Разбор ФОРМАТА — не здесь. Спека v1 (JSON со `schema: 1` или `2`, до 2.0.0) разбирается и
- * переводится в модель v2 в model/v1.c; спека v2 (YAML или JSON с `version: 2`) — в model/v2.c
- * (docs/spec-v2.md). load_spec читает файл, узнаёт формат по содержимому и отдаёт текст нужному
- * разборщику, а всё остальное в движке видит только модель: правила, списки, клиенты, выходы и
- * группы. */
+ * Разбор ФОРМАТА — не здесь: спека v2 (YAML или JSON с `version: 2`) разбирается в model/v2.c
+ * (docs/spec-v2.md). load_spec читает файл и отдаёт текст разборщику, а всё остальное в движке
+ * видит только модель: правила, списки, клиенты, выходы и группы. Спека v1 (JSON со `schema`,
+ * до 2.0.0) с 2.8 не читается: её переводит в v2 установка пакета (`steer spec convert` прежней
+ * версии), а ядро отвечает на неё отказом spec.v1_removed. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +18,6 @@
 #include "plugin.h"
 #include "srsplan.h"
 #include "ynode.h"
-#include "v1.h"
 #include "v2.h"
 
 /* Список правила без списков — весь трафик (rule_list в spec.h). Один на процесс: правило
@@ -632,27 +631,6 @@ int obfs_split_hostport(const char *s, char *host, size_t hn, int *port) {
     return 0;
 }
 
-/* Есть ли на верхнем уровне JSON-объекта ключ key. Читается только верхний уровень (значения
- * пропускаются js_skip), до первой неувязки: на битом тексте ответ — «что успели увидеть». Нужна
- * выбору формата, и дешевле разбора в дерево: v1 читают на каждый status. */
-static int json_top_key(const char *text, const char *key) {
-    struct err scratch = {0};
-    struct js j = { text };
-    if (js_lit(&j, '{') != 0) return 0;
-    js_ws(&j);
-    while (*j.p && *j.p != '}') {
-        char k[64];
-        if (js_str(&j, k, sizeof(k), &scratch) != 0 || js_lit(&j, ':') != 0) return 0;
-        if (!strcmp(k, key)) return 1;
-        if (js_skip(&j, &scratch) != 0) return 0;
-        js_ws(&j);
-        if (*j.p != ',') return 0;
-        j.p++;
-        js_ws(&j);
-    }
-    return 0;
-}
-
 static int spec_defaults(struct spec *s) {
     /* Прежняя загрузка в этот же экземпляр (цикл демона) отдаётся здесь, а не оставляется на
      * вызывающего: спека владеет своими массивами (spec.h, «память спеки»). */
@@ -671,20 +649,18 @@ static int load_v2(const char *buf, size_t n, const char *name, struct spec *s, 
     if (!d) return -1;
     const struct ynode *root = ydoc_root(d);
     int rc;
-    if (root && root->kind == YN_MAP && !ynode_get(root, "version") && ynode_get(root, "schema"))
+    if (root && root->kind == YN_MAP && ynode_get(root, "schema"))
         {
             struct err t;
-            if (source) err_setc(&t, "spec.source_needs_v2", "%s",
-                                 "spec source читает только v2; для перевода v1 используйте spec convert");
-            else err_setc(&t, "spec.v1_in_yaml", "%s", "спека v1 пишется JSON-объектом "
-                     "({\"schema\": 1, …}); спека YAML — это v2, и начинается она с version: 2");
+            err_setc(&t, "spec.v1_removed", "%s", "спека v1 (schema) с steer 2.8 не читается: переведите "
+                     "её в v2 командой steer spec convert версии 2.7 (установка пакета делает это сама)");
             rc = ynode_errc(e, d, ynode_get(root, "schema"), &t);
         }
     else if (root && root->kind == YN_MAP && !ynode_get(root, "version"))
         {
             struct err t;
-            err_setc(&t, "spec.no_version_yaml", "%s", "нет version: 2 — спека YAML — это спека v2 "
-                     "(docs/spec-v2.md); спека v1 — JSON-объект со schema");
+            err_setc(&t, "spec.no_version_yaml", "%s", "нет version: 2 — спека steer начинается с version: 2 "
+                     "(docs/spec-v2.md)");
             rc = ynode_errc(e, d, root, &t);
         }
     else if (source && ydoc_track_text(d, e) < 0) rc = -1;
@@ -843,38 +819,9 @@ int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags) {
 }
 
 static int load_text(char *buf, size_t n, const char *path, struct spec *s, struct err *e) {
-    /* ФОРМАТ — ПО СОДЕРЖИМОМУ, а не по имени файла: ctl apply кладёт тело в тот файл, который
-     * сейчас спека, каким бы форматом тело ни было записано.
-     *
-     *   - текст начинается с `{` (JSON-объект) или пуст: ключ `version` наверху — спека v2
-     *     (JSON тоже YAML); иначе — спека v1, с прежними отказами разбора v1 слово в слово
-     *     (их сверяет снимок генератора). И `version`, и `schema` — отказ: это два формата;
-     *   - всё остальное — YAML, то есть спека v2.
-     * Одна поблажка: потоковый YAML `{version: 2, …}` (ключи без кавычек) начинается со скобки,
-     * а JSON-разбор его не прочтёт. Если v1 отказал, `schema` наверху нет, а слово version в
-     * тексте есть, — ответ даёт разбор v2. */
-    const char *p = buf;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    /* Формат один — v2: YAML, и JSON читается им же (JSON — подмножество YAML). ctl apply кладёт
+     * тело в тот файл, который сейчас спека, каким бы из двух синтаксисов тело ни было записано. */
     const char *name = strcmp(path, "-") ? path : "stdin";
-    if (*p == '{' || !*p) {
-        int ver = json_top_key(p, "version"), sch = json_top_key(p, "schema");
-        if (ver && sch)
-            return err_setc(e, "spec.both_formats", "в спеке и version, и schema — это два формата (version: 2 — спека v2, "
-                           "schema — v1); оставьте одно", NULL);
-        if (!ver) {
-            if (memchr(buf, 0, n)) return err_setc(e, "spec.v1_error", "%s", "нулевой байт в тексте спеки v1");
-            int rc = spec_parse_v1(buf, s, e);
-            if (rc == 0 || sch || !strstr(buf, "version")) return rc;
-            int lf = s->load_flags, pr = s->prepared;
-            char pk[65];
-            memcpy(pk, s->prepared_key, sizeof(pk));
-            if (spec_defaults(s) != 0) return err_set(e, "%s", "недостаточно памяти для спеки");
-            s->load_flags = lf;
-            s->prepared = pr;
-            memcpy(s->prepared_key, pk, sizeof(pk));
-            e->msg[0] = '\0';
-        }
-    }
     return load_v2(buf, n, name, s, e, NULL);
 }
 

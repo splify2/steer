@@ -414,9 +414,8 @@ $(BUILD)/awgmatch-android: tests/awgmatch.c $(BUILD)/awgconf-test.o src/kinds/aw
 # YAML_SRC: реестр плагинов (kinds/plugin.c) читает манифесты и схемы тем же разбором, что спеку.
 FAILOVERMATCH_KINDS := $(filter-out src/kinds/awg.c src/kinds/awgdev.c,$(KINDS_BASE_SRC)) src/lib/ir.c src/lib/module.c $(YAML_SRC)
 
-# Модель v2 и перевод спеки v1 (src/model/v1.c, src/kinds/group.c): каналы → правила, списки,
-# клиенты; пул devices → группа — модулями модели, без движка: см. шапку tests/modelmatch.c. С
-# awg.c — как у specmatch: перевод отвечает и за отказ пула у kind=awg.
+# Модель v2 (src/model/v2.c, src/kinds/group.c): правила, списки, клиенты, группы — модулями
+# модели, без движка: см. шапку tests/modelmatch.c. С awg.c — как у specmatch.
 $(BUILD)/modelmatch: tests/modelmatch.c tests/unit.h tests/memcap.h $(MODEL_KINDS) src/kinds/awg.c $(CORE_HDR)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Wl,--wrap=spec_check_outputs -o $@ tests/modelmatch.c $(MODEL_KINDS) src/kinds/awg.c

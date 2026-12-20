@@ -423,10 +423,10 @@ static int apply_routing_one(const struct output *o, int watch_start) {
      * проход, и это решение — on_fail. Ставится сразу и тем же кодом, что у прохода, а не
      * устройство, которое проход через секунды сменит на запрет: иначе после старта (или
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
-     * выбирал. В остальных случаях у одиночки и пула v1 apply по-прежнему привязывает
-     * устройство: `failed` у них — прошлый приговор пробы. */
+     * выбирал. У одиночки apply по-прежнему привязывает устройство: `failed` у неё — прошлый
+     * приговор пробы. */
     int waiting_instance = out_derived_from(o) && (o->unavail || !device_present(o->device));
-    if (waiting_instance || o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
+    if (waiting_instance || o->verdict_ttl || (o->failed && out_group(o))) {
         return fo_fail_apply(o);
     }
     char table[16];
@@ -1005,8 +1005,7 @@ static int fnv_write_bsd(void *c, const char *buf, int n) {
 #endif
 
 /* Подпись маршрутизации выхода — то, что apply ставит в ip rule и таблицу выхода и что
- * настраивает у выхода kind=awg: вид (каким он виден снаружи — у группы из пула v1 это
- * interface), метка, таблица, режим отказа, устройства кандидатов (у группы — членов; не
+ * настраивает у выхода kind=awg: вид (каким он виден снаружи), метка, таблица, режим отказа, устройства кандидатов (у группы — членов; не
  * выбранное сторожем устройство: его смену сторож и так уже поставил в ядро), файл awg целиком.
  * Изменилась — выход привязывается заново; нет — его правило и таблица не трогаются. */
 static unsigned long long out_route_sig(const struct spec *sp, const struct output *o, int *awg) {

@@ -134,19 +134,8 @@ enum on_fail { FAIL_DROP, FAIL_DIRECT, FAIL_ZAPRET };
 
 /* Членов группы (kind: group) в порядке предпочтения: у `pick: order` первый живой побеждает.
  * Число членов константой не ограничено: массивы членов (номера, веса, замеры, «жив») лежат в
- * арене спеки ровно на members_n записей (group_members_alloc, kinds/group.c). Пул устройств
- * выхода v1 (`devices`) — та же группа (docs/architecture.md, «4в») и тоже любой длины.
- *
- * Безымянные члены — выходы, которые рождает перевод v1 из `devices` (по выходу на устройство).
- * Они лежат НЕ в sp->out, а в sp->anon, и номер безымянного члена в group_cfg.members — это
- * SPEC_ANON_BASE + позиция в sp->anon. Раздельные массивы, а не хвост за out_n, по двум
- * причинам. Первая: любой обход «выходов спеки» (реестр меток, status, помощники, правила
- * видов) — это обход [0, out_n), и безымянный член в него не попадает сам, без проверки в
- * каждом из двадцати мест. Вторая: у безымянных нет ни метки, ни таблицы, и их число не
- * связано с полем метки — растут они отдельно от именованных. Доступ по номеру члена — только
- * spec_out(). Номер члена — unsigned, база 2^30: именованных выходов при любой раскладке
- * метки на порядки меньше, безымянных — миллиард. */
-#define SPEC_ANON_BASE (1u << 30)
+ * арене спеки ровно на members_n записей (group_members_alloc, kinds/group.c). Член группы —
+ * именованный выход спеки: номер в group_cfg.members — его позиция в sp->out. */
 
 /* Обфускация транспорта выхода: WireGuard поверх поддельного TCP (см. obfs.c).
  *
@@ -221,8 +210,7 @@ struct group_cfg {
     size_t explicit_n;
     enum group_pick pick;
     /* Арена спеки (group_members_alloc): members, weight, alive, lat_ms, lat4_ms, lat6_ms — все
-     * на members_n записей. Номер члена < SPEC_ANON_BASE — именованный выход, иначе безымянный
-     * (spec_out). */
+     * на members_n записей. Номер члена — позиция выхода в sp->out (spec_out). */
     unsigned *members;
     size_t members_n;
     /* manual: номер члена по умолчанию — выбор до первой команды select; -1 — первый. */
@@ -261,18 +249,14 @@ struct group_cfg {
     int sel;
     int *lat_ms;
     int *lat4_ms, *lat6_ms;
-    /* Свойства группы — пересечение свойств её членов (group_seal в src/kinds/group.c): у пула
-     * интерфейсов это ровно свойства интерфейса. Считаются один раз, когда члены известны, —
-     * вопрос out_caps приходит без спеки, и спросить членов ему нечем. */
+    /* Свойства группы — пересечение свойств её членов (group_seal в src/kinds/group.c).
+     * Считаются один раз, когда члены известны, — вопрос out_caps приходит без спеки, и
+     * спросить членов ему нечем. */
     unsigned caps;
-    /* Вид, которым группа видна снаружи (status, `outputs --kind`, подписи сверки). Перевод v1
-     * ставит сюда вид прежнего выхода — interface, — и всё видимое снаружи остаётся прежним до
-     * контракта v2 (шаг 3). NULL — «group». */
-    const struct kind_ops *shown;
 };
 
 /* Что спека написала в ключах видов — до того, как известен вид (ключ `kind` может стоять в
- * объекте последним). Заполняет их читатель формата — model/v1.c из JSON, model/v2.c из дерева
+ * объекте последним). Заполняет их разбор v2 — model/v2.c из дерева
  * YAML, — вид получает готовые значения (kind_ops.parse) и решает, что они значат; общий разбор
  * по битам kind_ops.keys отказывает ключу чужого вида. */
 struct out_keys {
@@ -287,20 +271,9 @@ struct out_keys {
     size_t nodes_n, nodes_cap;  /* nodes_cap ведёт spec_push у читателя формата */
     /* Какой из двух форм записан выбор узлов: `node` (сокращение) или `nodes` (список). */
     int node_one, node_many;
-    /* `devices` спеки v1 — кандидаты в порядке предпочтения. В модели поля нет: пул устройств —
-     * это группа (kind: group), её собирает перевод v1 (model/v1.c), а вид выхода только
-     * решает, принимает ли он такой список вообще (KK_DEVICES — у interface). */
-    char (*devices)[32];        /* арена спеки, devices_n записей */
-    size_t devices_n, devices_cap;
-    /* Ключи записаны спекой v2 (model/v2.c): отказ вида называет ключ именем v2 (out_key). */
-    int v2;
     /* keys_of: устройство выхода — то, что parse вывел бы сам (из имени), писать его незачем. */
     int device_derived;
 };
-/* Имя ключа для отказа вида: у v1 и v2 оно местами разное (`opts_file`/`strategy`). */
-static inline const char *out_key(const struct out_keys *k, const char *v1, const char *v2) {
-    return k->v2 ? v2 : v1;
-}
 
 /* ---- IPv6 ОТ ХОСТА (шаг 8 выпуска 1.10; docs/spec-v2.md, «ipv6 у выхода») ---------------------
  *
@@ -433,16 +406,15 @@ struct output {
 /* ---- МОДЕЛЬ v2: кто → что → куда (docs/architecture.md, «4в») -------------------------------
  *
  * Правило связывает клиентов (кто), списки (что) и выход или группу (куда). Спека v2 пишет их
- * именованными и ссылается на имена; спека v1 (JSON, до 2.0.0) переводится в ту же модель
- * (model/v1.c): канал становится правилом с безымянными клиентом и списком. Движок внутри один —
- * компилятор, резолвер, сторож и status читают только эти сущности.
+ * именованными и ссылается на имена. Движок внутри один — компилятор, резолвер, сторож и status
+ * читают только эти сущности.
  *
  * Имена структур с приставкой spec_: `struct rule` занят правилом имени у резолвера
  * (dnsd_int.h), `struct list` — списком подсетей у `steer fit` (aggregate.c). */
 
 /* КТО: клиенты правила. */
 struct spec_client {
-    char name[32];                  /* пусто — безымянный (перевод v1) */
+    char name[32];                  /* пусто — безымянный (записан прямо в правиле) */
     const char *owner_plugin;       /* добавлен хуком pre_apply плагина (арена спеки); NULL — клиент человека */
     /* Адреса, подсети и MAC — как на роутере; на телефоне ещё «self» и «uid:N[-M]» (см.
      * from_is_local). Адреса и MAC в одном клиенте нельзя: nft не умеет «или» внутри правила. */
@@ -452,7 +424,7 @@ struct spec_client {
 
 /* ЧТО: назначения правила. */
 struct spec_list {
-    char name[32];                  /* пусто — безымянный (перевод v1) */
+    char name[32];                  /* пусто — безымянный (записан прямо в правиле) */
     const char *owner_plugin;       /* добавлен хуком pre_apply плагина (арена спеки); NULL — список человека */
     /* Пути — указатели на копии строк в арене спеки, а сами массивы указателей — тоже куски
      * арены ровно на *_n записей: число файлов в списке константой не ограничено. */
@@ -683,10 +655,6 @@ struct spec {
      * (spec_outputs_max), больше ничем. */
     struct output *out;
     size_t out_n, out_cap;
-    /* Безымянные члены групп, которых рождает перевод v1 из `devices`; номер в
-     * group_cfg.members — SPEC_ANON_BASE + позиция здесь. Обращаться — spec_out(). */
-    struct output *anon;
-    size_t anon_n, anon_cap;
     struct spec_rule *rule;
     size_t rule_n, rule_cap;
     struct spec_list *list;
@@ -857,20 +825,16 @@ static inline void spec_release(struct spec *s) {
         free(s->mem);
     }
     free(s->out);
-    free(s->anon);
     free(s->own);
     memset(s, 0, sizeof(*s));
 }
 
-/* Выход по номеру, каким его хранит group_cfg.members и о каком говорит rule.out: меньше
- * SPEC_ANON_BASE — именованный (sp->out), иначе безымянный член (sp->anon). */
+/* Выход по номеру, каким его хранит group_cfg.members и о каком говорит rule.out. */
 static inline struct output *spec_out(const struct spec *s, size_t idx) {
-    return idx >= SPEC_ANON_BASE ? &s->anon[idx - SPEC_ANON_BASE] : &s->out[idx];
+    return &s->out[idx];
 }
-static inline int spec_is_named(size_t idx) { return idx < SPEC_ANON_BASE; }
-/* Номер именованного выхода по указателю; (size_t)-1 — указатель не в sp->out (безымянный член
- * пула, копия на стеке). Вычитание указателей из разных массивов было бы неопределённым, поэтому
- * сравнение идёт по адресам. */
+/* Номер выхода по указателю; (size_t)-1 — указатель не в sp->out (копия на стеке). Вычитание
+ * указателей из разных массивов было бы неопределённым, поэтому сравнение идёт по адресам. */
 static inline size_t spec_out_idx(const struct spec *s, const struct output *o) {
     uintptr_t a = (uintptr_t)o, b = (uintptr_t)s->out;
     if (!s->out || a < b || a >= b + s->out_n * sizeof(*s->out)) return (size_t)-1;
@@ -904,25 +868,17 @@ static inline int spec_clone(struct spec *d, const struct spec *s) {
     spec_release(d);
     *d = *s;
     if (d->mem) d->mem->refs++;
-    d->out = d->anon = NULL;
-    d->out_cap = d->anon_cap = 0;
+    d->out = NULL;
+    d->out_cap = 0;
     d->own = NULL;
     size_t members = 0;
     for (size_t i = 0; i < s->out_n; i++)
         if (out_group(&s->out[i])) members += s->out[i].grp.members_n;
-    for (size_t i = 0; i < s->anon_n; i++)
-        if (out_group(&s->anon[i])) members += s->anon[i].grp.members_n;
     if (s->out_n) {
         d->out = (struct output *)malloc(s->out_n * sizeof(*d->out));
         if (!d->out) goto fail;
         memcpy(d->out, s->out, s->out_n * sizeof(*d->out));
         d->out_cap = s->out_n;
-    }
-    if (s->anon_n) {
-        d->anon = (struct output *)malloc(s->anon_n * sizeof(*d->anon));
-        if (!d->anon) goto fail;
-        memcpy(d->anon, s->anon, s->anon_n * sizeof(*d->anon));
-        d->anon_cap = s->anon_n;
     }
     if (members) {
         /* alive (байт) и три массива int на члена — одним куском. */
@@ -932,23 +888,19 @@ static inline int spec_clone(struct spec *d, const struct spec *s) {
         d->own = blk;
         int *iv = (int *)blk;               /* выровнено: сначала int-массивы */
         unsigned char *bv = (unsigned char *)(iv + 3 * members);
-        for (int pass = 0; pass < 2; pass++) {
-            size_t n = pass ? d->anon_n : d->out_n;
-            struct output *arr = pass ? d->anon : d->out;
-            for (size_t i = 0; i < n; i++) {
-                if (!out_group(&arr[i])) continue;
-                struct group_cfg *g = &arr[i].grp;
-                size_t m = g->members_n;
-                if (!m) continue;
-                memcpy(iv, g->lat_ms, m * sizeof(int));
-                g->lat_ms = iv; iv += m;
-                memcpy(iv, g->lat4_ms, m * sizeof(int));
-                g->lat4_ms = iv; iv += m;
-                memcpy(iv, g->lat6_ms, m * sizeof(int));
-                g->lat6_ms = iv; iv += m;
-                memcpy(bv, g->alive, m);
-                g->alive = bv; bv += m;
-            }
+        for (size_t i = 0; i < d->out_n; i++) {
+            if (!out_group(&d->out[i])) continue;
+            struct group_cfg *g = &d->out[i].grp;
+            size_t m = g->members_n;
+            if (!m) continue;
+            memcpy(iv, g->lat_ms, m * sizeof(int));
+            g->lat_ms = iv; iv += m;
+            memcpy(iv, g->lat4_ms, m * sizeof(int));
+            g->lat4_ms = iv; iv += m;
+            memcpy(iv, g->lat6_ms, m * sizeof(int));
+            g->lat6_ms = iv; iv += m;
+            memcpy(bv, g->alive, m);
+            g->alive = bv; bv += m;
         }
     }
     return 0;
@@ -1466,7 +1418,7 @@ static inline const struct output *out_over(const struct spec *sp, const struct 
 
 /* Сколько переходов over от выхода до выхода без подложки: 0 — туннель идёт напрямую. Нужна тем, кто
  * обходит выходы в порядке зависимостей (сторож, супервизор помощников): цель — раньше
- * зависящего. Спека круги и цепочки длиннее MAX_OVER_DEPTH отвергает (over_check в v1.c);
+ * зависящего. Спека круги и цепочки длиннее MAX_OVER_DEPTH отвергает (over_check в model/check.c);
  * предел здесь — только чтобы стенд, собирающий выходы в обход парсера, не зациклился. */
 static inline int out_over_depth(const struct spec *sp, const struct output *o) {
     int d = 0;

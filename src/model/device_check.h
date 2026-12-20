@@ -11,9 +11,8 @@ static inline int out_report_reserved_devices(const struct spec *sp, const struc
     if (!out_has_device(o) || out_unavail(o)) return 0;
     const struct group_cfg *g = out_group(o);
     const struct plugin_kind *pk = out_plugin_kind(o);
-    /* До expand имя ещё не окончательное. У группы v2 устройство принадлежит именованному
-     * члену; только у пула v1 (shown) могут быть свой device и безымянные кандидаты. */
-    if ((g && !g->shown) || (pk && pk->expand.prog && !sp->prepared)) return 0;
+    /* До expand имя ещё не окончательное. У группы устройство принадлежит её члену. */
+    if (g || (pk && pk->expand.prog && !sp->prepared)) return 0;
     int n = 0;
     if (device_name_reserved(o->device)) {
         report(o->name, o->device);

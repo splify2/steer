@@ -67,9 +67,9 @@ const struct exit_view *exit_leaf(const struct spec *sp,const struct exit_view *
         size_t i=spec_out_idx(sp,m);
         if (i>=sp->out_n) break;
         const struct group_cfg *g=out_group(m);
-        if (!g || g->shown) return v+i;
+        if (!g) return v+i;
         int k=cur ? cur[i] : g->cur;
-        if (k<0 || (size_t)k>=g->members_n || (!cur && !g->alive[k]) || !spec_is_named(g->members[k])) break;
+        if (k<0 || (size_t)k>=g->members_n || (!cur && !g->alive[k])) break;
         m=spec_out(sp,g->members[k]);
     }
     return NULL;

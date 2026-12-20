@@ -81,8 +81,8 @@ LIBYAML_SRC := src/third_party/libyaml/api.c src/third_party/libyaml/reader.c \
                src/third_party/libyaml/scanner.c src/third_party/libyaml/parser.c
 YAML_SRC := src/lib/ynode.c $(LIBYAML_SRC)
 
-# Разбор спеки: parse.c (общее и выбор формата), v1.c (перевод v1), v2.c и v2print.c (спека v2 и
-# её печать — `steer spec convert`), check.c (сквозные проверки, общие для обоих форматов).
+# Разбор спеки: parse.c (общее, чтение файла), v2.c и v2print.c (спека v2 и её печать — `steer
+# spec convert`), check.c (сквозные проверки).
 #
 # lib/nftdump.c, lib/rtnl.c, lib/procscan.c — вопросы к ядру (nf_tables и rtnetlink) и обход /proc
 # без процессов: их задают status и diag, но и виды (interface — маршрут к серверу обфускации и
@@ -98,7 +98,7 @@ YAML_SRC := src/lib/ynode.c $(LIBYAML_SRC)
 #
 # MODEL_SPEC_SRC — модель без платформы, lib/err.c и lib/jsonr.c (их net1 берёт себе отдельно,
 # NET1_BASE_SRC ниже). Программам плагинов модель спеки не нужна вовсе: о выходе им говорит {conf}.
-MODEL_SPEC_SRC := src/lib/module.c src/lib/tmpfile.c src/lib/ir.c src/model/parse.c src/model/v1.c \
+MODEL_SPEC_SRC := src/lib/module.c src/lib/tmpfile.c src/lib/ir.c src/model/parse.c \
                   src/model/check.c src/model/v2.c src/model/v2keys.c src/model/v2schema.c src/model/v2print.c src/model/registry.c \
                   src/model/probe.c src/model/plugprep.c src/compile/nftcompat.c src/lib/puff.c src/lib/gz.c src/model/srs.c src/model/srsplan.c \
                   src/lib/nftdump.c src/lib/rtnl.c src/lib/procscan.c $(YAML_SRC)

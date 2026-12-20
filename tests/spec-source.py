@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert source('spec.yaml') == text
     assert run('spec convert --json', 'plugin.yaml') == run('spec convert --json', 'spec.yaml')
 
-    for body, error in [('{"schema":1}', 'spec.source_needs_v2'), ('version: 3', 'spec.version_unsupported'),
+    for body, error in [('{"schema":1}', 'spec.v1_removed'), ('version: 3', 'spec.version_unsupported'),
                         ('version: "2"', 'spec.version_unsupported'), ('version: 2\nbogus: 1', 'spec.unknown_key'),
                         ('version: 2\nrules: [{to: all, out: missing}]', 'spec.rule_output_missing'),
                         ('version: 2\nversion: 2', 'yaml.duplicate_key'), ('version: &v 2', 'yaml.anchor'),

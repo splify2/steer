@@ -2,12 +2,11 @@
  * docs/spec-v2.md).
  *
  * Спека v2 — YAML (или JSON: libyaml читает и его) с `version: 2` наверху. Дерево строит
- * src/lib/ynode.c, этот файл обходит его и собирает ту же модель, что перевод v1 (model/v1.c):
- * правила, списки, клиенты, выходы и группы. Остальной движок формата не видит.
+ * src/lib/ynode.c, этот файл обходит его и собирает модель: правила, списки, клиенты, выходы и
+ * группы. Остальной движок формата не видит.
  *
- * ЧЕМ ОТЛИЧАЕТСЯ ОТ v1 ПО ПОВЕДЕНИЮ РАЗБОРА:
- *   - НЕИЗВЕСТНЫЙ КЛЮЧ — ОТКАЗ. v1 пропускал незнакомые ключи ради совместимости вперёд внутри
- *     мажора, и цена этого известна: опечатка в ключе молча не действовала. У v2 совместимость
+ * ПОВЕДЕНИЕ РАЗБОРА:
+ *   - НЕИЗВЕСТНЫЙ КЛЮЧ — ОТКАЗ: опечатка в ключе не должна молча не действовать. Совместимость
  *     вперёд держит `version`, а опечатка называется строкой и столбцом;
  *   - ключ чужого вида — тоже отказ, по битам kind_ops.keys, с тем же доводом;
  *   - все отказы — «файл:строка:столбец: …» (ynode_err): спеку v2 пишет человек руками, и
@@ -16,8 +15,7 @@
  *     же: несуществующее имя и круг в группах — отказ.
  *
  * КЛЮЧИ ВИДОВ разбирает не этот файл, а сам вид: здесь значения ключей раскладываются в struct
- * out_keys (то же, что делает v1.c из JSON), и kind_ops.parse проверяет и толкует их одинаково для
- * обоих форматов. Отказ вида приходит без места в тексте — его дополняет место выхода.
+ * out_keys, и kind_ops.parse проверяет и толкует их. Отказ вида приходит без места в тексте — его дополняет место выхода.
  *
  * ЧЕГО ДВИЖОК ЕЩЁ НЕ УМЕЕТ, разбор принимает, проверяет и хранит в модели, но спеку отвергает
  * отказом «ещё не поддерживается в этой версии движка: …» — ПОСЛЕ всех настоящих проверок, чтобы
@@ -406,9 +404,9 @@ static int p_lan(struct v2 *x, const struct ynode *n) {
                 return -1;
         }
     }
-    /* Клиентов по умолчанию описывают ЛИБО адреса, либо устройства — довод у той же проверки в
-     * v1.c (from_default рядом с несколькими lan_devices). Одно устройство рядом с адресами —
-     * законно: адреса выбирают клиентов, устройство тогда не участвует. */
+    /* Клиентов по умолчанию описывают ЛИБО адреса, либо устройства: при нескольких устройствах
+     * адреса описали бы клиентов дважды. Одно устройство рядом с адресами — законно: адреса
+     * выбирают клиентов, устройство тогда не участвует. */
     if (s->lan.from_n && s->lan_dev_n > 1)
         return fail(x, ad, "spec.lan_addr_and_devices", "lan: клиенты описаны дважды — и addr, и несколько devices. Уберите "
                     "addr — устройства опишут клиентов точнее");
@@ -667,8 +665,7 @@ static int p_list(struct v2 *x, const struct ynode *key, const struct ynode *val
     int files = l->srs_n || l->prefixes_n || l->domains_n;
     if (l->all && (files || inl))
         return fail(x, val, "spec.list_all_alone", "%s: all — весь трафик; источники рядом с ним ничего не значат", where);
-    /* Порты источником совпадения не являются (довод — у той же проверки в v1.c): правило без
-     * набора адресов безусловно, и «udp 50000-65535» ко всему интернету уехало бы в выход. */
+    /* Порты источником совпадения не являются: правило без набора адресов безусловно, и «udp 50000-65535» ко всему интернету уехало бы в выход. */
     if (!l->all && !files && !inl)
         return fail(x, val, "spec.list_no_source", "%s: у списка нет источника — нужен srs, prefixes_file, domains_file или "
                     "all: true", where);
@@ -897,7 +894,6 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
 
     struct out_keys k;
     memset(&k, 0, sizeof(k));
-    k.v2 = 1;
     /* Ключи группы, у которых свой pick: tolerance, interval, url, idle_timeout — latency; weights —
      * balance. Какой pick, известно только после всех ключей (pick может стоять последним). */
     const struct ynode *lat_key = NULL, *w_key = NULL, *by_key = NULL, *cc_key = NULL;
@@ -1225,7 +1221,7 @@ static int group_cycle(const struct spec *s, int at, int *state, int *path, int 
     const struct group_cfg *g = out_group(&s->out[at]);
     for (size_t i = 0; g && i < g->members_n; i++) {
         int m = g->members[i];
-        if (!spec_is_named((unsigned)m) || !out_group(&s->out[m])) continue;   /* безымянные — не группы */
+        if (!out_group(&s->out[m])) continue;
         if (state[m] == 1) { path[depth + 1] = m; *len = depth + 2; return 1; }
         if (!state[m] && group_cycle(s, m, state, path, depth + 1, len)) return 1;
     }
@@ -1489,7 +1485,7 @@ static int p_outputs_links_tail(struct v2 *x, int *state, int *path, unsigned ch
             int ready = 1;
             for (size_t k = 0; k < o->grp.members_n; k++) {
                 size_t m = o->grp.members[k];
-                if (spec_is_named(m) && out_group(&s->out[m]) && !sealed[m]) ready = 0;
+                if (out_group(&s->out[m]) && !sealed[m]) ready = 0;
             }
             if (!ready) continue;
             if (group_seal(s, o, x->e) != 0) return wrap(x, x->out_key[i]);
@@ -2097,8 +2093,8 @@ static int p_rule(struct v2 *x, const struct ynode *n, size_t no) {
         if (!srs && (r->quic_block || r->torrent) && rule_list_clone(x, r, r->quic_block ? qn : trn, rn)) return -1;
     }
 
-    /* Выключенное правило не проверяем по смыслу (довод — в v1.c: иначе сломанное правило нельзя
-     * выключить, только удалить). Имена в нём всё равно обязаны существовать: ссылка хранится
+    /* Выключенное правило не проверяем по смыслу: иначе сломанное правило нельзя выключить,
+     * только удалить. Имена в нём всё равно обязаны существовать: ссылка хранится
      * номером. */
     if (!r->disabled) {
         /* Правило на устройство — приоритет ОДНОМУ хозяину, см. dev_scope в spec.h. */

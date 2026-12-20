@@ -2316,18 +2316,18 @@ static void emit_nat(struct nft_table *t, const struct nat_dev *devs, size_t n, 
         ir_family(r, fam);
         ir_counter(r, 0, 0);
         ir_x(r, "masquerade");
-        ir_comment(r, "steer-nat%d:%s", fam, o->name[0] ? o->name : o->device);
+        ir_comment(r, "steer-nat%d:%s", fam, o->name);
     }
 }
 
 static void build_nat(struct nft_table *t, const struct spec *sp, nat_probe_fn probe, void *ctx) {
     if (!plat()->fw4) return;
-    size_t count = sp->out_n + sp->anon_n, n = 0;
+    size_t count = sp->out_n, n = 0;
     if (!count) return;
     struct nat_dev *devs = calloc(count, sizeof(*devs));
     if (!devs) { t->rs->oom = 1; return; }
     for (size_t i = 0; i < count; i++) {
-        const struct output *o = i < sp->out_n ? &sp->out[i] : &sp->anon[i - sp->out_n];
+        const struct output *o = &sp->out[i];
         if (!out_nat4_by_steer(o)) continue;
         size_t k = 0;
         while (k < n && strcmp(devs[k].v4->device, o->device)) k++;
