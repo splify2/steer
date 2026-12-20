@@ -44,9 +44,9 @@ for policy in drop direct; do
     mkdir -p /tmp/state
     nft delete table inet steer_fixture 2>/dev/null || :
     cat > /tmp/spec.json <<EOF
-{"schema":2,"from_default":["192.168.1.0/24"],
+{"version":2,"lan":{"addr":["192.168.1.0/24"]},
  "outputs":{"vpn":{"kind":"interface","device":"missing0","on_fail":"$policy"}},
- "channels":[{"name":"all","match":{"any":true,"allow_all":true},"out":"vpn"}]}
+ "rules":[{"name":"all","to":"all","out":"vpn"}]}
 EOF
     STEER_NFT_TABLE=steer_fixture /run/apply-fixture/steerd apply --spec /tmp/spec.json \
         --state-dir /tmp/state >"/tmp/$policy.log" 2>&1
@@ -82,9 +82,19 @@ ip link add v4only type dummy || exit 2
 ip link set v4only up || exit 2
 printf 1 > /proc/sys/net/ipv6/conf/v4only/disable_ipv6 || exit 2
 cat >/tmp/spec.json <<'EOF'
-{"schema":2,"from_default":["192.168.1.0/24"],
- "outputs":{"vpn":{"kind":"interface","device":"v4only","on_fail":"drop"}},
- "channels":[{"name":"all","match":{"any":true,"allow_all":true},"out":"vpn"}]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "v4only"}
+  },
+  "rules": [
+    {"name": "all", "to": "all", "out": "vpn"}
+  ]
+}
 EOF
 STEER_NFT_TABLE=steer_fixture /run/apply-fixture/steerd apply --spec /tmp/spec.json \
     --state-dir /tmp/state >/tmp/v4only.log 2>&1

@@ -12,11 +12,9 @@
  *
  * Модули линкуются (Makefile: MODEL_SRC и COMPILE_SRC), не подключаются #include.
  * Собирается дважды: роутер и телефон (-DSTEER_DEFAULT_PLATFORM=android — платформа телефона,
- * цепочки на output; выхода tgws у телефона нет, поэтому случаи с ним — только на
- * роутере). Какие случаи гонять, решает выбранная платформа, а не ключ сборки.
+ * цепочки на output). Какие случаи гонять, решает выбранная платформа, а не ключ сборки.
  *
- * Мост Telegram (kind tgws) — вид плагина tgws: стенд кладёт себе каталог плагинов с манифестом, схемой
- * ключей и шаблоном nft из plugins/tgws дерева (без программы — хуков спека v1 не зовёт). */
+ * Каталог плагинов стенда пуст: виды здесь — только виды ядра. */
 #include <errno.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -72,35 +70,14 @@ static void put(const char *name, const char *text) {
     fclose(f);
 }
 
-/* Файл дерева src в каталог стенда dst (относительно g_tmp); «@VERSION@» — версией стенда. */
-static void copy_in(const char *src, const char *dst) {
-    FILE *in = fopen(src, "r");
-    if (!in) { perror(src); exit(2); }
-    char p[512];
-    snprintf(p, sizeof(p), "%s/%s", g_tmp, dst);
-    FILE *out = fopen(p, "w");
-    if (!out) { perror(p); exit(2); }
-    char line[1024];
-    while (fgets(line, sizeof(line), in)) {
-        char *v = strstr(line, "@VERSION@");
-        if (v) { fwrite(line, 1, (size_t)(v - line), out); fputs("2.1.0", out); fputs(v + 9, out); }
-        else fputs(line, out);
-    }
-    fclose(in);
-    fclose(out);
-}
-
-/* Каталог плагинов стенда: плагин tgws дерева (манифест, схема ключей, шаблон nft). */
+/* Каталог плагинов стенда — пустой: плагины системы стенду не нужны. */
 static void plugroot(void) {
     char p[512];
-    const char *dirs[] = { "plugins", "plugins/tgws", "plugins/tgws/kinds", "plugins/tgws/nft", "plugetc" };
+    const char *dirs[] = { "plugins", "plugetc" };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         snprintf(p, sizeof(p), "%s/%s", g_tmp, dirs[i]);
         if (mkdir(p, 0755) != 0) { perror(p); exit(2); }
     }
-    copy_in("plugins/tgws/plugin.json", "plugins/tgws/plugin.json");
-    copy_in("plugins/tgws/kinds/tgws.schema.json", "plugins/tgws/kinds/tgws.schema.json");
-    copy_in("plugins/tgws/nft/tgws.nft", "plugins/tgws/nft/tgws.nft");
     snprintf(p, sizeof(p), "%s/plugins", g_tmp);
     setenv("STEER_PLUGINS_ROOT", p, 1);
     snprintf(p, sizeof(p), "%s/plugetc", g_tmp);
@@ -313,12 +290,14 @@ static void t_router_basic(void) {
     printf("\n-- адресные каналы, современная раскладка --\n");
     put("a.lst", "203.0.113.0/24\n198.51.100.5\n");
     put("b.lst", "198.51.100.5\n");
-    if (load("{ \"schema\": 1, \"from_default\": [\"192.168.1.0/24\"],"
+    if (load("{ \"version\": 2, \"lan\": { \"addr\": [\"192.168.1.0/24\"] },"
+             "  \"lists\": { \"keep\": { \"prefixes_file\": [\"TMP/b.lst\"] },"
+             "             \"blocked\": { \"prefixes_file\": [\"TMP/a.lst\"] } },"
              "  \"outputs\": { \"direct\": { \"kind\": \"direct\" },"
              "               \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" } },"
-             "  \"channels\": ["
-             "    { \"name\": \"keep\", \"match\": { \"prefixes_file\": \"TMP/b.lst\" }, \"out\": \"direct\" },"
-             "    { \"name\": \"blocked\", \"match\": { \"prefixes_file\": \"TMP/a.lst\" }, \"out\": \"vpn\" } ] }")) {
+             "  \"rules\": ["
+             "    { \"name\": \"keep\", \"to\": [\"keep\"], \"out\": \"direct\" },"
+             "    { \"name\": \"blocked\", \"to\": [\"blocked\"], \"out\": \"vpn\" } ] }")) {
         check("спека разобрана", 0, 1);
         return;
     }
@@ -366,7 +345,7 @@ static void t_router_basic(void) {
     nft_rs_free(&rs);
 }
 
-/* ---- 2. домены, tgws: обе раскладки -------------------------------------------- */
+/* ---- 2. домены и адреса в одном правиле ------------------------------------------ */
 static int nat_chains(const struct nft_table *t) {
     int n = 0;
     for (struct nft_obj *o = t ? t->objs : NULL; o; o = o->next) {
@@ -377,15 +356,13 @@ static int nat_chains(const struct nft_table *t) {
 }
 
 static const char *mixed =
-    "{ \"schema\": 2, \"from_default\": [\"192.168.1.0/24\"],"
-    "  \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" },"
-    "               \"tg\": { \"kind\": \"tgws\", \"domain\": \"ex.co.uk\" } },"
-    "  \"channels\": ["
-    "    { \"name\": \"dom\", \"match\": { \"domains_files\": [\"TMP/d.lst\"], \"prefixes_files\": [\"TMP/a.lst\"] }, \"out\": \"vpn\" },"
-    "    { \"name\": \"t\", \"match\": { \"prefixes_file\": \"TMP/b.lst\" }, \"out\": \"tg\" } ] }";
+    "{ \"version\": 2, \"lan\": { \"addr\": [\"192.168.1.0/24\"] },"
+    "  \"lists\": { \"dom\": { \"domains_file\": [\"TMP/d.lst\"], \"prefixes_file\": [\"TMP/a.lst\"] } },"
+    "  \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" } },"
+    "  \"rules\": [ { \"name\": \"dom\", \"to\": [\"dom\"], \"out\": \"vpn\" } ] }";
 
 static void t_mixed_modern(void) {
-    printf("\n-- домены и tgws, современная раскладка --\n");
+    printf("\n-- домены и адреса, современная раскладка --\n");
     if (load(mixed)) { check("спека разобрана", 0, 1); return; }
     const struct group *dg = group_of("vpn", 1);
     check("доменная группа есть", 1, dg != NULL);
@@ -408,14 +385,8 @@ static void t_mixed_modern(void) {
     check("правило fakeip — dnat по карте", 1, ir_expr_find(r, NFT_X_DNAT) != NULL);
     check("и помечено IPv4", 4, r ? r->fam : 0);
 
-    struct nft_chain *tg = ir_chain_find(t, "plugin_prerouting-dnat");
-    check_str("перехват Telegram — слот плагина prerouting-dnat, nat", "nat", ctype(tg));
-    check("после трансляции адресов: dstnat + 1 = -99", -99, cprio(tg));
-    check("в слоте — переход в цепочку плагина", 1, ir_rule_has(ir_rule_find(tg, NULL), "jump plugin_tgws_prerouting-dnat"));
-    r = ir_rule_find(ir_chain_find(t, "plugin_tgws_prerouting-dnat"), "steer:plugin:tgws:tg");
-    check("правило моста есть", 1, r != NULL);
-    check("  по метке выхода на порт моста", 1, ir_rule_has(r, "tcp dport { 443, 80, 5222 } counter redirect to :10480"));
-    check("nat-цепочек в inet четыре (слот tgws, dns, dnat, подмена IPv4 ядра у interface)", 4, nat_chains(t));
+    check("слота плагинов нет: в каталоге плагинов стенда пусто", 1, ir_chain_find(t, "plugin_prerouting-dnat") == NULL);
+    check("nat-цепочек в inet три (dns, dnat, подмена IPv4 ядра у interface)", 3, nat_chains(t));
     struct nft_chain *n4 = ir_chain_find(t, "postrouting_nat4");
     check("postrouting_nat4: masquerade на устройстве выхода interface", 1,
           n4 && ir_rule_find(n4, "steer-nat4:vpn") && ir_rule_has(ir_rule_find(n4, "steer-nat4:vpn"), "masquerade"));
@@ -460,11 +431,14 @@ static void t_auto_nat(void) {
 
 /* ---- 3. каналы на сам телефон ------------------------------------------------------------ */
 static const char *phone =
-    "{ \"schema\": 2, \"lan_devices\": [\"rndis0\"],"
+    "{ \"version\": 2, \"lan\": { \"devices\": [\"rndis0\"] },"
+    "  \"clients\": { \"s\": { \"self\": true }, \"d\": { \"uid\": [\"10124\"] } },"
+    "  \"lists\": { \"s\": { \"all\": true, \"proto\": \"udp\", \"ports\": [\"50000-65535\"] },"
+    "             \"d\": { \"domains_file\": [\"TMP/d.lst\"] } },"
     "  \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" } },"
-    "  \"channels\": ["
-    "    { \"name\": \"s\", \"from\": [\"self\"], \"match\": { \"any\": true, \"allow_all\": true, \"proto\": \"udp\", \"ports\": [\"50000-65535\"] }, \"out\": \"vpn\" },"
-    "    { \"name\": \"d\", \"from\": [\"uid:10124\"], \"match\": { \"domains_files\": [\"TMP/d.lst\"] }, \"out\": \"vpn\" } ] }";
+    "  \"rules\": ["
+    "    { \"name\": \"s\", \"for\": [\"s\"], \"to\": [\"s\"], \"out\": \"vpn\" },"
+    "    { \"name\": \"d\", \"for\": [\"d\"], \"to\": [\"d\"], \"out\": \"vpn\" } ] }";
 
 static void t_phone(void) {
     printf("\n-- каналы на сам телефон --\n");
@@ -538,25 +512,26 @@ static void t_phone_counter6(void) {
  *
  * Строки IPv6 списков — в парный набор «<имя>6» (ipv6_addr), у правила — v6-двойник с тем же
  * именем; клиенты по умолчанию из подсетей IPv4 — для IPv6 по устройству; клиент с адресом IPv6 —
- * `ip6 saddr`; direct — двойник без метки; выход без IPv6 (tgws) — двойник метит, а forward_v6
+ * `ip6 saddr`; direct — двойник без метки; выход без IPv6 (ipv6: off) — двойник метит, а forward_v6
  * отвергает IPv6 с его меткой (fail-closed); список без строк IPv6 — ни набора, ни двойника. */
 static void t_router_v6(void) {
     printf("\n-- IPv6 правил на роутере --\n");
     put("v6a.lst", "203.0.113.0/24\n2001:db8:1::/48\n2001:db8:2::1-2001:db8:2::9\n");
     put("v6b.lst", "198.51.100.0/24\n");
     put("v6c.lst", "2001:db8:3::/48\n");
-    if (load("{ \"schema\": 2, \"from_default\": [\"192.168.1.0/24\"],"
+    if (load("{ \"version\": 2, \"lan\": { \"addr\": [\"192.168.1.0/24\"] },"
+             "  \"clients\": { \"b\": { \"addr\": [\"192.168.1.7\"] }, \"t\": { \"addr\": [\"192.168.1.9\", \"fd00::9\"] } },"
+             "  \"lists\": { \"d\": { \"prefixes_file\": [\"TMP/v6c.lst\"] }, \"a\": { \"prefixes_file\": [\"TMP/v6a.lst\"] },"
+             "             \"b\": { \"prefixes_file\": [\"TMP/v6b.lst\"] }, \"t\": { \"prefixes_file\": [\"TMP/v6c.lst\"] } },"
              "  \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" },"
-             "               \"tg\": { \"kind\": \"tgws\", \"domain\": \"example.com\" },"
+             "               \"tg\": { \"kind\": \"interface\", \"device\": \"wg9\", \"ipv6\": \"off\" },"
              "               \"dir\": { \"kind\": \"direct\" } },"
-             "  \"channels\": ["
-             "    { \"name\": \"d\", \"match\": { \"prefixes_file\": \"TMP/v6c.lst\" }, \"out\": \"dir\" },"
-             "    { \"name\": \"a\", \"match\": { \"prefixes_file\": \"TMP/v6a.lst\" }, \"out\": \"vpn\" },"
-             "    { \"name\": \"b\", \"match\": { \"prefixes_file\": \"TMP/v6b.lst\" }, \"out\": \"vpn\","
-             "      \"from\": [\"192.168.1.7\"] },"
-             "    { \"name\": \"t\", \"match\": { \"prefixes_file\": \"TMP/v6c.lst\" }, \"out\": \"tg\","
-             "      \"from\": [\"192.168.1.9\", \"fd00::9\"] },"
-             "    { \"name\": \"all\", \"match\": { \"any\": true, \"allow_all\": true }, \"out\": \"vpn\" } ] }")) {
+             "  \"rules\": ["
+             "    { \"name\": \"d\", \"to\": [\"d\"], \"out\": \"dir\" },"
+             "    { \"name\": \"a\", \"to\": [\"a\"], \"out\": \"vpn\" },"
+             "    { \"name\": \"b\", \"for\": [\"b\"], \"to\": [\"b\"], \"out\": \"vpn\" },"
+             "    { \"name\": \"t\", \"for\": [\"t\"], \"to\": [\"t\"], \"out\": \"tg\" },"
+             "    { \"name\": \"all\", \"to\": \"all\", \"out\": \"vpn\" } ] }")) {
         check("спека разобрана", 0, 1);
         return;
     }
@@ -606,7 +581,7 @@ static void t_router_v6(void) {
     check("  и с return", 1, ir_rule_has(rd6, "return"));
     struct nft_chain *pd = ir_chain_find(t, "postrouting_down");
     check("скачанное по IPv6 — тем же именем", 2, (long)ir_rule_count(pd, "steer-down:vpn_ip"));
-    /* Выход без IPv6 (tgws): IPv6 его правила отвергается в forward, а не уходит напрямую. */
+    /* Выход без IPv6 (ipv6: off): IPv6 его правила отвергается в forward, а не уходит напрямую. */
     struct nft_chain *fw = ir_chain_find(t, "forward_v6");
     check_str("forward_v6 — filter", "filter", ctype(fw));
     check_str("  на хуке forward", "forward", chook(fw));
@@ -622,8 +597,9 @@ static void t_router_v6(void) {
     nft_rs_free(&rs);
 
     /* Спека без IPv6 и без выходов без IPv6 — ни одного объекта IPv6. */
-    if (load("{ \"schema\": 1, \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" } },"
-             "  \"channels\": [ { \"name\": \"b\", \"match\": { \"prefixes_file\": \"TMP/v6b.lst\" }, \"out\": \"vpn\" } ] }")) {
+    if (load("{ \"version\": 2, \"lists\": { \"b\": { \"prefixes_file\": [\"TMP/v6b.lst\"] } },"
+             "  \"outputs\": { \"vpn\": { \"kind\": \"interface\", \"device\": \"wg0\" } },"
+             "  \"rules\": [ { \"name\": \"b\", \"to\": [\"b\"], \"out\": \"vpn\" } ] }")) {
         check("спека без IPv6 разобрана", 0, 1);
         return;
     }
@@ -672,20 +648,6 @@ static int nested_groups(void *arg) {
              plat()->local_channels ? "clients: {me: {self: true}}\n" : "",
              plat()->local_channels ? ", for: me" : "");
     if (load(spec)) return -1;
-    if (arg == &g_gr) {
-        struct plugin pl = {.id = "warpbox", .dir = "/tmp", .version = "1"};
-        struct plugin_kind pk = {.owner = &pl};
-        for (int bad = 0; bad < 2; bad++) {
-            if (bad) out_by_name(&g_spec, "g0")->owner_plugin = "warpbox";
-            char *json = plugin_conf_json(&g_spec, oname("up"), &pk);
-            const char *paths = json ? strstr(json, "\"registration_paths\":[") : NULL;
-            int ok = paths && strstr(paths, "\"name\":\"g1\"") &&
-                     (!!strstr(paths, "\"name\":\"g41\"") != bad);
-            free(json);
-            if (!ok) return -1;
-        }
-        return 0;
-    }
     if (arg) {
         struct output *up = out_by_name(&g_spec, "up");
         up->kind = &kind_plugin_device;
@@ -966,7 +928,6 @@ int main(void) {
           memcap_run(nested_groups, NULL, 32, 3) >= 0);
     check("общие подгруппы: подложка и петля через её устройство", 1,
           memcap_run(nested_groups, &g_spec, 32, 3) >= 0);
-    check("общие подгруппы: пути регистрации WARP", 1, memcap_run(nested_groups, &g_gr, 32, 3) >= 0);
     t_tree();
     t_router_basic();
     if (!plat()->local_channels) {

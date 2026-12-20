@@ -192,10 +192,6 @@ if python3 -c 'import json, sys; assert [r["name"] for r in json.load(open(sys.a
     ok
 else bad "имена с цифрами в JSON" "$(cat "$tmp/num.json")"; fi
 
-printf '%s\n' '{"schema":1,"outputs":{"d":{"kind":"direct"}},"channels":[{"name":"a","from":["a:b:c:d:e:f"],"out":"d","match":{"any":true,"allow_all":true}}]}' > "$tmp/mac.json"
-if "$BIN" spec convert --spec "$tmp/mac.json" > "$tmp/mac.yaml" &&
-   "$BIN" spec convert --spec "$tmp/mac.yaml" > "$tmp/again" 2>"$tmp/why" &&
-   grep -q '0a:0b:0c:0d:0e:0f' "$tmp/again"; then ok; else bad "короткий MAC v1 стал полным в v2"; fi
 
 y <<'EOF'
 version: 2
@@ -1041,9 +1037,9 @@ refused "два донора IPv6" "outputs.wg1.ipv6: routed уже у выхо�
 y <<'EOF'
 version: 2
 outputs:
-  tg: { kind: tgws, domain: example.com, ipv6: off }
+  d: { kind: direct, ipv6: off }
 EOF
-refused "ipv6 у вида без IPv6" "kind: tgws IPv6 не несёт" 3:42
+refused "ipv6 у вида без IPv6" "kind: direct IPv6 не несёт" 3:22
 y <<'EOF'
 version: 2
 outputs:

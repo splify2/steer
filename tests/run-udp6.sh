@@ -41,9 +41,20 @@ NODE=10.66.3.1
 # Эхо fake-vless.py разбирает только команду 2.
 printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp&packetEncoding=none#local" > "$WORK/sub.txt"
 cat > "$WORK/spec.json" <<SPEC
-{"schema":1,
- "outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$WORK/sub.txt","node":0}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "vl": {
+      "kind": "tunnel",
+      "protocol": "vless",
+      "subscription": "$WORK/sub.txt",
+      "nodes": [0]
+    }
+  }
+}
 SPEC
 
 ip netns delete "$NS" 2>/dev/null || true

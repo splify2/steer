@@ -62,9 +62,28 @@ inc ip route add default via 10.99.0.1
 
 # ---- набор правил ----------------------------------------------------------------------------
 cat > "$tmp/spec.json" <<EOF
-{ "schema": 1, "from_default": ["10.99.0.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "veth0" } },
-  "channels": [ { "name": "mixed", "match": { "srs_file": "$FIX/mixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.99.0.0/24"]
+  },
+  "lists": {
+    "mixed": {
+      "srs": ["$FIX/mixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "veth0"}
+  },
+  "rules": [
+    {
+      "name": "mixed",
+      "to": ["mixed"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 # Проба ядра — без подсказок окружения: движок сам спрашивает, примет ли ядро составной набор.
 env -u STEER_NFT_CONCAT "$BIN" apply --dry-run --spec "$tmp/spec.json" \
@@ -118,9 +137,28 @@ check "explain: адрес без сужения — без строки о су
 # ---- резолвер: имена набора в составной набор по netlink --------------------------------------
 nft delete table inet steer 2>/dev/null
 cat > "$tmp/dspec.json" <<EOF
-{ "schema": 1, "from_default": ["10.99.0.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "veth0" } },
-  "channels": [ { "name": "names", "match": { "srs_file": "$FIX/dnsmixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.99.0.0/24"]
+  },
+  "lists": {
+    "names": {
+      "srs": ["$FIX/dnsmixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "veth0"}
+  },
+  "rules": [
+    {
+      "name": "names",
+      "to": ["names"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/dspec.json" --state-dir "$tmp/st2" \
     > "$tmp/drs.nft" 2>/dev/null
@@ -192,10 +230,29 @@ kill "$DPID" "$UPID" 2>/dev/null; wait "$DPID" "$UPID" 2>/dev/null
 python3 "$tmp/upstream.py" "$UPORT" 100.64.0.7 & UPID=$!
 nft delete table inet steer 2>/dev/null
 cat > "$tmp/rspec.json" <<EOF
-{ "schema": 1, "from_default": ["10.99.0.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "veth0" } },
-  "channels": [ { "name": "names", "match": { "srs_file": "$FIX/dnsmixed.srs", "mode": "realip" },
-                  "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.99.0.0/24"]
+  },
+  "lists": {
+    "names": {
+      "srs": ["$FIX/dnsmixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "veth0"}
+  },
+  "rules": [
+    {
+      "name": "names",
+      "to": ["names"],
+      "out": "vpn",
+      "resolve": "realip"
+    }
+  ]
+}
 EOF
 STEER_NFT_CONCAT=1 "$BIN" apply --dry-run --spec "$tmp/rspec.json" --state-dir "$tmp/st3" \
     > "$tmp/rrs.nft" 2>/dev/null

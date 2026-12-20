@@ -116,9 +116,8 @@ chmod 600 "$WORK"/*.conf
 # проверяет туннель, а не маршрутизацию по правилам.
 spec() {   # $1 — имя выхода, $2 — путь к конфигурации, $3 — куда писать
     cat > "$3" <<EOF
-{"schema":1,"lan_device":"lo","from_default":["10.77.0.0/24"],
- "outputs":{"$1":{"kind":"xsteer","conf":"$2"}},
- "channels":[]}
+{"version":2,"lan":{"devices":["lo"],"addr":["10.77.0.0/24"]},
+ "outputs":{"$1":{"kind":"xsteer","conf":"$2"}}}
 EOF
 }
 spec vpna "$WORK/a.conf" "$WORK/a.json"

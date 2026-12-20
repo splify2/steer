@@ -22,7 +22,7 @@ fi
 
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/st"
-# Помощника obfs выходу interface даёт плагин obfs (каталог плагинов стенда, tests/plugroot.sh).
+# Помощника выходу socks даёт плагин proxy (каталог плагинов стенда, tests/plugroot.sh).
 sh tests/plugroot.sh "$tmp/plugins" "$(dirname "$BIN")" || { echo "pluginlimits: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 D="" SUBS=""
@@ -49,14 +49,14 @@ while :; do sleep 0.1; done
 H
 chmod +x "$tmp/helper"
 
-python3 - "$tmp/spec.json" "$N" <<'PY'
+printf 'socks5://127.0.0.1:1080#n\n' > "$tmp/o.sub"
+python3 - "$tmp/spec.json" "$N" "$tmp/o.sub" <<'PY'
 import json, sys
 n = int(sys.argv[2])
 out = {}
 for i in range(n):
-    out["o%d" % i] = {"kind": "interface", "device": "wgp%d" % i,
-        "obfs": {"mode": "wg-over-tcp", "server": "10.99.0.3:4443", "listen": "127.0.0.1:%d" % (5200 + i)}}
-json.dump({"schema": 2, "from_default": ["127.0.0.0/8"], "outputs": out, "channels": []}, open(sys.argv[1], "w"))
+    out["o%d" % i] = {"kind": "tunnel", "protocol": "socks", "subscription": sys.argv[3]}
+json.dump({"version": 2, "lan": {"addr": ["127.0.0.0/8"]}, "outputs": out}, open(sys.argv[1], "w"))
 PY
 
 ARGS=""
@@ -70,9 +70,9 @@ ARGS="$ARGS --allow-uid $(id -u)"
 STEER_SUPERVISE_EXE="$tmp/helper" "$BIN" daemon --supervise $ARGS --socket "$tmp/s.sock" \
     --spec "$tmp/spec.json" --state-dir "$tmp/st" 2>"$tmp/d.err" &
 D=$!
-wait_for '[ -S "$tmp/s.sock" ] && [ "$(grep -c "^obfs " "$tmp/log" 2>/dev/null)" = '$N' ]' 20
-check "помощников поднято по числу выходов ($N)" "$N" "$(grep -c '^obfs ' "$tmp/log" 2>/dev/null)"
-check "  и все разные" "$N" "$(grep '^obfs ' "$tmp/log" | awk '{print $2}' | sort -u | wc -l | tr -d ' ')"
+wait_for '[ -S "$tmp/s.sock" ] && [ "$(grep -c "^proxy " "$tmp/log" 2>/dev/null)" = '$N' ]' 20
+check "помощников поднято по числу выходов ($N)" "$N" "$(grep -c '^proxy ' "$tmp/log" 2>/dev/null)"
+check "  и все разные" "$N" "$(grep '^proxy ' "$tmp/log" | awk '{print $2}' | sort -u | wc -l | tr -d ' ')"
 check "  демон принял сорок флагов и двадцать uid (не отказал при разборе)" "yes" \
     "$(kill -0 $D 2>/dev/null && echo yes || echo no)"
 DN="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
@@ -113,7 +113,7 @@ check "сорок подписчиков одновременно: у всех �
 "$BIN" ctl --socket "$tmp/s.sock" reload >/dev/null 2>&1
 wait_for '[ -e "$tmp/subs.ev" ]' 20
 check "  и каждый получает событие applied от reload" "40" "$(cat "$tmp/subs.ev" 2>/dev/null)"
-check "  демон жив и помощники не перезапускались" "$N" "$(grep -c '^obfs ' "$tmp/log")"
+check "  демон жив и помощники не перезапускались" "$N" "$(grep -c '^proxy ' "$tmp/log")"
 
 printf '\npluginlimits: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

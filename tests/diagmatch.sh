@@ -66,9 +66,9 @@ check() {
 # проверок больше» превращалось в «4 больше 0» — истинное при любом поведении движка.
 spec() {
     if [ "$2" = "vless" ]; then
-        outdef='"vpn": { "kind": "vless", "sub_file": "/etc/steer/sub.json", "on_fail": "drop" }'
+        outdef='"vpn": { "kind": "tunnel", "protocol": "vless", "subscription": "/etc/steer/sub.json", "on_fail": "drop" }'
     else
-        outdef='"vpn": { "kind": "interface", "devices": ["wg0"], "on_fail": "drop" }'
+        outdef='"vpn": { "kind": "interface", "device": "wg0", "on_fail": "drop" }'
     fi
     # Локальное устройство здесь `lo`, а не `br-lan`, и это не описка. diag проверяет
     # перечисленные устройства по /sys/class/net, и `br-lan` в окружении стенда не
@@ -77,13 +77,11 @@ spec() {
     # сборки. Сама проверка «устройства нет» стоит отдельным блоком в конце файла.
     cat > "$tmp/$1.json" <<EOF
 {
-  "schema": 1,
-  "lan_device": "lo",
-  "from_default": ["192.168.1.0/24"],
+  "version": 2,
+  "lan": { "devices": ["lo"], "addr": ["192.168.1.0/24"] },
+  "lists": { "cloudflare": { "prefixes_file": ["$tmp/cf.lst"] } },
   "outputs": { $outdef, "direct": { "kind": "direct" } },
-  "channels": [
-    { "name": "cloudflare", "match": { "prefixes_files": ["$tmp/cf.lst"] }, "out": "vpn" }
-  ]
+  "rules": [ { "name": "cloudflare", "to": ["cloudflare"], "out": "vpn" } ]
 }
 EOF
 }
@@ -133,13 +131,13 @@ outri="$($DIAG diag --spec "$tmp/iface.json" 2>/dev/null)"
 check "выход interface: про резолвер молчим" "" "$(printf '%s' "$outri" | verdict resolver)"
 
 # С доменными правилами есть перенаправление DNS, и цену платят только клиенты вне
-# from_default. Приговор тот же note, но текст другой — проверяем, что он про перенаправление.
+# lan.addr. Приговор тот же note, но текст другой — проверяем, что он про перенаправление.
 echo 'example.com' > "$tmp/dom.lst"
-sed 's#"prefixes_files": \["'"$tmp"'/cf.lst"\]#"prefixes_files": ["'"$tmp"'/cf.lst"], "domains_files": ["'"$tmp"'/dom.lst"]#' \
+sed 's#"prefixes_file": \["'"$tmp"'/cf.lst"\]#"prefixes_file": ["'"$tmp"'/cf.lst"], "domains_file": ["'"$tmp"'/dom.lst"]#' \
     "$tmp/vless.json" > "$tmp/vless-dom.json"
 outrd="$($DIAG diag --spec "$tmp/vless-dom.json" 2>/dev/null)"
 check "есть редирект DNS: он и назван" "1" \
-      "$(printf '%s' "$outrd" | grep -c 'from_default прикрывает' || true)"
+      "$(printf '%s' "$outrd" | grep -c 'прикрывает перенаправление DNS' || true)"
 
 # Список без резолверов — молчим: иначе метка станет постоянной.
 grep -v '^1\.1\.1\.0/24$' "$tmp/cf.lst" > "$tmp/cf-clean.lst"
@@ -292,12 +290,11 @@ check "status: у выхода-интерфейса поля нет" "0" \
 # diag, и вот чем именно.
 cat > "$tmp/lan.json" <<EOF
 {
-  "schema": 1,
-  "lan_devices": ["lo", "нетакого0"],
-  "outputs": { "vpn": { "kind": "interface", "devices": ["wg0"] }, "direct": { "kind": "direct" } },
-  "channels": [
-    { "name": "cloudflare", "match": { "prefixes_files": ["$tmp/cf.lst"] }, "out": "vpn" }
-  ]
+  "version": 2,
+  "lan": { "devices": ["lo", "нетакого0"] },
+  "lists": { "cloudflare": { "prefixes_file": ["$tmp/cf.lst"] } },
+  "outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "direct": { "kind": "direct" } },
+  "rules": [ { "name": "cloudflare", "to": ["cloudflare"], "out": "vpn" } ]
 }
 EOF
 # Имя с кириллицей до /sys/class/net не доходит: состав имени проверяется при загрузке
@@ -339,12 +336,26 @@ check "status перечисляет локальные устройства" "1
 # контейнере сборки нельзя, а приговор обязан стеречься так же, как остальные.
 cat > "$tmp/nobr.json" <<EOF
 {
-  "schema": 1,
-  "lan_device": "lo",
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "devices": ["wg0"] }, "direct": { "kind": "direct" } },
-  "channels": [
-    { "name": "cloudflare", "match": { "prefixes_files": ["$tmp/cf-clean.lst"] }, "out": "vpn" }
+  "version": 2,
+  "lan": {
+    "devices": ["lo"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "cloudflare": {
+      "prefixes_file": ["$tmp/cf-clean.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"},
+    "direct": {"kind": "direct"}
+  },
+  "rules": [
+    {
+      "name": "cloudflare",
+      "to": ["cloudflare"],
+      "out": "vpn"
+    }
   ]
 }
 EOF
@@ -389,16 +400,32 @@ nft add chain inet fw4 forward_lan
 nft add rule inet fw4 forward_lan oifname '"lo"' accept
 cat > "$tmp/pool.json" <<EOF
 {
-  "schema": 1,
-  "lan_devices": ["zt7bcxxxxx"],
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "loc": { "kind": "vless", "sub_file": "/etc/steer/sub.json", "device": "lo" },
-    "pool": { "kind": "interface", "devices": ["lo"], "on_fail": "drop" },
-    "direct": { "kind": "direct" }
+  "version": 2,
+  "lan": {
+    "devices": ["zt7bcxxxxx"],
+    "addr": ["192.168.1.0/24"]
   },
-  "channels": [
-    { "name": "cloudflare", "match": { "prefixes_files": ["$tmp/cf.lst"] }, "out": "pool" }
+  "lists": {
+    "cloudflare": {
+      "prefixes_file": ["$tmp/cf.lst"]
+    }
+  },
+  "outputs": {
+    "loc": {
+      "kind": "tunnel",
+      "protocol": "vless",
+      "device": "lo",
+      "subscription": "/etc/steer/sub.json"
+    },
+    "pool": {"kind": "interface", "device": "lo"},
+    "direct": {"kind": "direct"}
+  },
+  "rules": [
+    {
+      "name": "cloudflare",
+      "to": ["cloudflare"],
+      "out": "pool"
+    }
   ]
 }
 EOF
@@ -411,64 +438,38 @@ check "пул: masquerade не требуется" "0" \
 check "владелец устройства: masquerade не требуется" "1" \
       "$(printf '%s' "$outp" | grep -c '"what":"выход loc: устройство lo в зоне"')"
 
-# ---- пул судится по устройству, которое НЕСЁТ ТРАФИК, а не по первому в списке ----
-#
-# Тот же пул, но кандидатов два, и основной на роутере отсутствует: сторож увёл трафик на
-# запасное устройство и записал это в `active`. Без чтения этой записи diag выносил приговор
-# первому кандидату — «выход pool: устройства nodev0 нет», fail, — то есть рисовал поломку
-# на работающем выходе, а вместе с ней и вечное «нет masquerade» из-за того, что владелец
-# спрашивался про не то устройство.
-mkdir -p "$tmp/state"
-cat > "$tmp/pool2.json" <<EOF
-{
-  "schema": 1,
-  "lan_devices": ["zt7bcxxxxx"],
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "loc": { "kind": "vless", "sub_file": "/etc/steer/sub.json", "device": "lo" },
-    "pool": { "kind": "interface", "devices": ["nodev0", "lo"], "on_fail": "drop" },
-    "direct": { "kind": "direct" }
-  },
-  "channels": [
-    { "name": "cloudflare", "match": { "prefixes_files": ["$tmp/cf.lst"] }, "out": "pool" }
-  ]
-}
-EOF
-printf 'pool lo\n' > "$tmp/state/active"
-outp2="$($DIAG diag --spec "$tmp/pool2.json" --state-dir "$tmp/state" 2>/dev/null)"
-check "пул: приговор про активное устройство" "1" \
-      "$(printf '%s' "$outp2" | grep -c '"what":"выход pool: устройство lo в зоне"')"
-check "пул: про отсутствующий первый кандидат молчим" "0" \
-      "$(printf '%s' "$outp2" | grep -c 'устройства nodev0 нет')"
-check "пул: masquerade не требуется и здесь" "0" \
-      "$(printf '%s' "$outp2" | grep -c 'нет masquerade')"
-
-# Записи сторожа нет вовсе (он ещё не проходил): берётся первый СУЩЕСТВУЮЩИЙ кандидат — то
-# же самое устройство, к которому привяжет таблицу apply. Связывать выход с отсутствующим
-# устройством, когда рядом есть существующее, незачем ни в маршрутизации, ни в отчёте.
-rm -f "$tmp/state/active"
-outp3="$($DIAG diag --spec "$tmp/pool2.json" --state-dir "$tmp/state" 2>/dev/null)"
-check "пул без записи сторожа: первый существующий кандидат" "1" \
-      "$(printf '%s' "$outp3" | grep -c '"what":"выход pool: устройство lo в зоне"')"
-
 # ---- выход в отказе: сторож поставил on_fail --------------------------------------
 #
 # Запись «-» в active — сторож не нашёл живого устройства и поставил on_fail. Устройство при этом
 # может быть на месте и поднято (lo здесь — «поднято»), и раньше status отдавал `up: true`, а diag
 # — «устройство в зоне»: интерфейс рисовал живым выход, чей трафик стоит.
-printf 'pool - 0\n' > "$tmp/state/active"
-stf="$($DIAG status --spec "$tmp/pool2.json" --state-dir "$tmp/state" 2>/dev/null)"
+mkdir -p "$tmp/state"
+cat > "$tmp/fail.json" <<EOF
+{
+  "version": 2,
+  "lan": { "devices": ["zt7bcxxxxx"], "addr": ["192.168.1.0/24"] },
+  "lists": { "cloudflare": { "prefixes_file": ["$tmp/cf.lst"] } },
+  "outputs": {
+    "loc": { "kind": "tunnel", "protocol": "vless", "device": "lo", "subscription": "/etc/steer/sub.json" },
+    "vpn": { "kind": "interface", "device": "lo", "on_fail": "drop" },
+    "direct": { "kind": "direct" }
+  },
+  "rules": [ { "name": "cloudflare", "to": ["cloudflare"], "out": "vpn" } ]
+}
+EOF
+printf 'vpn - 0\n' > "$tmp/state/active"
+stf="$($DIAG status --spec "$tmp/fail.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "отказ: status — up false и failed true у выхода" "1" \
-      "$(printf '%s' "$stf" | grep -c '"pool":{"kind":"interface","device":"lo","up":false,"failed":true,')"
+      "$(printf '%s' "$stf" | grep -c '"vpn":{"kind":"interface","device":"lo","up":false,"failed":true,')"
 check "отказ: у соседнего выхода failed нет" "0" \
       "$(printf '%s' "$stf" | grep -c '"loc":{[^}]*"failed"')"
 check "отказ: умение названо" "1" "$(printf '%s' "$stf" | grep -o '"features":\[[^]]*\]' | grep -c '"failed"')"
-dgf="$($DIAG diag --spec "$tmp/pool2.json" --state-dir "$tmp/state" 2>/dev/null)"
+dgf="$($DIAG diag --spec "$tmp/fail.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "отказ: diag — fail, трафик канала остановлен" "1" \
-      "$(printf '%s' "$dgf" | grep -c '{"id":"output","verdict":"fail","what":"выход pool: lo не отвечает, трафик канала остановлен"')"
+      "$(printf '%s' "$dgf" | grep -c '{"id":"output","verdict":"fail","what":"выход vpn: lo не отвечает, трафик канала остановлен"')"
 rm -f "$tmp/state/active"
 check "без отказа: failed нет" "0" \
-      "$($DIAG status --spec "$tmp/pool2.json" --state-dir "$tmp/state" 2>/dev/null | grep -c '"failed":true')"
+      "$($DIAG status --spec "$tmp/fail.json" --state-dir "$tmp/state" 2>/dev/null | grep -c '"failed":true')"
 
 # ---- число адресов в наборе — у ядра, столько же, сколько у nft ---------------------
 nft add element inet steer vpn_ip '{ 104.16.0.0/13, 1.1.1.0/24, 9.9.9.9 }'

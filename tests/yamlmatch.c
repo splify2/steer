@@ -6,7 +6,7 @@
  *     в нём написаны (копия ниже — для проверок по значениям; сам блок из документа читается тоже,
  *     но только на «разобрался и это version 2»: документ правят, и стенд не должен падать от
  *     правки примера);
- *   - JSON спек v1 (тексты из tests/gen.sh) читается той же функцией, и дерево совпадает по смыслу
+ *   - спека JSON читается той же функцией, и дерево совпадает по смыслу
  *     с той же спекой, записанной блочным YAML: строки — строками, числа — числами;
  *   - сообщения об ошибках называют файл, строку и столбец;
  *   - отказы: алиасы и якоря, глубина, размер, число узлов, повторный ключ, составной ключ,
@@ -274,39 +274,45 @@ static void test_doc_block(void) {
     ydoc_free(d);
 }
 
-/* ---- JSON спек v1 ---------------------------------------------------------------------- */
-/* Тексты из tests/gen.sh ($tmp заменён путём). Первый — как есть, второй — сжатый без пробелов
- * (так пишет JSON splify2: `"a":1`, без пробела после двоеточия — у YAML 1.1 это место спорное,
- * libyaml 0.2.5 принимает его после ключа в кавычках). */
-static const char v1_dspec[] =
-"{ \"schema\": 1, \"from_default\": [\"192.168.1.0/24\"], \"lan_device\": \"br-lan\",\n"
+/* ---- JSON спек ------------------------------------------------------------------------- */
+/* Спека JSON и та же блочным YAML. Первый — как есть, второй — сжатый без пробелов (так пишет
+ * JSON интерфейс: `"a":1`, без пробела после двоеточия — у YAML 1.1 это место спорное, libyaml
+ * 0.2.5 принимает его после ключа в кавычках). */
+static const char js_dspec[] =
+"{ \"version\": 2, \"lan\": { \"addr\": [\"192.168.1.0/24\"], \"devices\": [\"br-lan\"] },\n"
+"  \"lists\": { \"dom\": { \"domains_file\": \"/tmp/x/d.lst\" } },\n"
 "  \"outputs\": { \"geo\": { \"kind\": \"interface\", \"device\": \"tun0\" } },\n"
-"  \"channels\": [ { \"name\": \"dom\", \"match\": { \"domains_file\": \"/tmp/x/d.lst\" }, \"out\": \"geo\" } ] }\n";
-static const char v1_dspec_yaml[] =
-"schema: 1\n"
-"from_default:\n"
-"  - 192.168.1.0/24\n"
-"lan_device: br-lan\n"
+"  \"rules\": [ { \"name\": \"dom\", \"to\": [\"dom\"], \"out\": \"geo\" } ] }\n";
+static const char js_dspec_yaml[] =
+"version: 2\n"
+"lan:\n"
+"  addr:\n"
+"    - 192.168.1.0/24\n"
+"  devices:\n"
+"    - br-lan\n"
+"lists:\n"
+"  dom:\n"
+"    domains_file: /tmp/x/d.lst\n"
 "outputs:\n"
 "  geo:\n"
 "    kind: interface\n"
 "    device: tun0\n"
-"channels:\n"
+"rules:\n"
 "  - name: dom\n"
-"    match:\n"
-"      domains_file: /tmp/x/d.lst\n"
+"    to: [dom]\n"
 "    out: geo\n";
-static const char v1_mix_compact[] =
-"{\"schema\":1,\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},"
-"\"channels\":[{\"name\":\"mix\",\"from\":[\"192.168.1.5\",\"a4:83:e7:2c:11:0f\"],"
-"\"match\":{\"prefixes_file\":\"/tmp/x/a.lst\"},\"out\":\"vpn\"}]}";
-static const char v1_mix_yaml[] =
-"schema: 1\n"
+static const char js_mix_compact[] =
+"{\"version\":2,\"clients\":{\"mix\":{\"addr\":[\"192.168.1.5\"],\"mac\":[\"a4:83:e7:2c:11:0f\"]}},"
+"\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},"
+"\"rules\":[{\"name\":\"mix\",\"for\":[\"mix\"],\"to\":[\"a\"],\"out\":\"vpn\"}]}";
+static const char js_mix_yaml[] =
+"version: 2\n"
+"clients: { mix: { addr: [192.168.1.5], mac: [a4:83:e7:2c:11:0f] } }\n"
 "outputs: { vpn: { kind: interface, device: wg0 } }\n"
-"channels:\n"
+"rules:\n"
 "  - name: mix\n"
-"    from: [192.168.1.5, a4:83:e7:2c:11:0f]\n"
-"    match: { prefixes_file: /tmp/x/a.lst }\n"
+"    for: [mix]\n"
+"    to: [a]\n"
 "    out: vpn\n";
 
 static void same_as(const char *what, const char *json, const char *yaml) {
@@ -328,16 +334,17 @@ static void same_as(const char *what, const char *json, const char *yaml) {
 }
 
 static void test_json(void) {
-    same_as("v1: dspec из gen.sh — JSON и блочный YAML совпадают по смыслу", v1_dspec, v1_dspec_yaml);
-    same_as("v1: mix без пробелов («\"a\":1») — совпадает с YAML", v1_mix_compact, v1_mix_yaml);
+    same_as("JSON и блочный YAML одной спеки совпадают по смыслу", js_dspec, js_dspec_yaml);
+    same_as("JSON без пробелов («\"a\":1») — совпадает с YAML", js_mix_compact, js_mix_yaml);
 
     struct err e;
-    struct ydoc *d = parse(v1_dspec, &e);
+    struct ydoc *d = parse(js_dspec, &e);
     const struct ynode *r = ydoc_root(d);
     long s = 0;
-    check("v1: schema — число без кавычек", 0, ynode_long(ynode_get(r, "schema"), &s));
-    check("v1: у строки JSON стиль «двойные кавычки»", YS_DOUBLE, ynode_get(r, "lan_device")->style);
-    check("v1: channels[0].match — со строки 3", 3, (long)ynode_get(ynode_at(ynode_get(r, "channels"), 0), "match")->line);
+    check("json: version — число без кавычек", 0, ynode_long(ynode_get(r, "version"), &s));
+    check("json: у строки JSON стиль «двойные кавычки»", YS_DOUBLE,
+          ynode_get(ynode_get(ynode_get(r, "outputs"), "geo"), "kind")->style);
+    check("json: rules[0].out — со строки 4", 4, (long)ynode_get(ynode_at(ynode_get(r, "rules"), 0), "out")->line);
     ydoc_free(d);
 
     /* Всё, что JSON умеет, а YAML-автору не придёт в голову: экранирования (в том числе \/ и

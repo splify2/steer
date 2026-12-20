@@ -41,9 +41,20 @@ trap cleanup EXIT INT TERM
 
 printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp#local" > "$WORK/sub.txt"
 cat > "$WORK/spec.json" <<SPEC
-{"schema":1,
- "outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$WORK/sub.txt","node":0}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "vl": {
+      "kind": "tunnel",
+      "protocol": "vless",
+      "subscription": "$WORK/sub.txt",
+      "nodes": [0]
+    }
+  }
+}
 SPEC
 
 ip netns delete "$NS" 2>/dev/null || true

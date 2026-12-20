@@ -31,11 +31,36 @@ check() {
 printf '203.0.113.0/24\n' > "$tmp/a.lst"
 printf 'example.com\n' > "$tmp/d.lst"
 cat > "$tmp/spec.json" <<EOF2
-{ "schema": 2, "lan_devices": ["rndis0"],
-  "outputs": { "direct": { "kind": "direct" },
-               "vpn": { "kind": "interface", "device": "wg0", "on_fail": "direct" } },
-  "channels": [ { "name": "a", "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" },
-                { "name": "d", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["rndis0"]
+  },
+  "lists": {
+    "a": {
+      "prefixes_file": ["$tmp/a.lst"]
+    },
+    "d": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0", "on_fail": "direct"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "vpn"
+    },
+    {
+      "name": "d",
+      "to": ["d"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF2
 S="--spec $tmp/spec.json --state-dir $tmp/state"
 
@@ -62,10 +87,10 @@ check "состояние по умолчанию — /data/misc/steer/state" "1
     "$(printf '%s\n' "$help" | grep -c '/data/misc/steer/state')"
 check "и ни слова про /etc/steer" "0" "$(printf '%s\n' "$help" | grep -c '/etc/steer')"
 
-sed 's/"kind": "direct" }/"kind": "zapret" }/' "$tmp/spec.json" > "$tmp/z.json"
+sed 's/{"kind": "direct"}/{"kind": "zapret"}/' "$tmp/spec.json" > "$tmp/z.json"
 "$BIN" apply --dry-run --spec "$tmp/z.json" --state-dir "$tmp/state" >/dev/null 2>"$tmp/z.err"
 check "kind zapret — отказ спеки" "2" "$?"
-check "  и причина названа" "1" "$(grep -c 'recheck' "$tmp/z.err")"
+check "  и причина названа" "1" "$(grep -c 'kind zapret убран' "$tmp/z.err")"
 sed 's/"on_fail": "direct"/"on_fail": "zapret"/' "$tmp/spec.json" > "$tmp/zf.json"
 "$BIN" apply --dry-run --spec "$tmp/zf.json" --state-dir "$tmp/state" >/dev/null 2>"$tmp/zf.err"
 check "on_fail zapret — отказ спеки" "2" "$?"
@@ -74,36 +99,40 @@ check "on_fail zapret — отказ спеки" "2" "$?"
 # tests/local49.sh на стенде vm49; здесь — что генератор ставит их на output, а спека
 # отвергает то, чего быть не может.
 cat > "$tmp/local.json" <<EOF2
-{ "schema": 2, "lan_devices": ["rndis0"],
+{ "version": 2, "lan": { "devices": ["rndis0"] },
+  "clients": { "a": { "uid": ["10123"] } },
+  "lists": { "a": { "prefixes_file": ["$tmp/a.lst"] } },
   "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "a", "from": ["uid:10123"], "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" } ] }
+  "rules": [ { "name": "a", "for": ["a"], "to": ["a"], "out": "vpn" } ] }
 EOF2
 lo="$("$BIN" apply --dry-run --spec "$tmp/local.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "канал по UID: правило на output со skuid" "1" \
     "$(printf '%s\n' "$lo" | grep -c 'meta skuid 10123 ct direction original ip daddr @vpn_ip_c0 meta mark set')"
 check "канал по UID: на prerouting его нет" "0" \
     "$(printf '%s\n' "$lo" | sed -n '/chain prerouting_mark/,/}/p' | grep -c skuid)"
-bad() {   # bad ИМЯ FROM ТЕКСТ — спека с таким «кому» отвергается кодом 2 и называет причину
-    sed "s|\"from\": \[\"uid:10123\"\]|\"from\": $2|" "$tmp/local.json" > "$tmp/bad.json"
+bad() {   # bad ИМЯ КЛИЕНТ ТЕКСТ — спека с таким клиентом a отвергается кодом 2 и называет причину
+    sed "s|\"a\": { \"uid\": \[\"10123\"\] }|\"a\": $2|" "$tmp/local.json" > "$tmp/bad.json"
     "$BIN" apply --dry-run --spec "$tmp/bad.json" --state-dir "$tmp/state" >/dev/null 2>"$tmp/bad.err"
     check "$1" "2" "$?"
     check "  причина: $3" "1" "$(grep -c "$3" "$tmp/bad.err")"
 }
-bad "смешаны телефон и клиенты — отказ" '["self", "192.168.43.5"]' 'смешаны сам телефон и клиенты'
-bad "self вместе с uid — отказ" '["self", "uid:10123"]' 'уже включает все приложения'
-bad "uid:0 (root) — отказ" '["uid:0"]' 'это root'
-bad "не UID — отказ" '["uid:abc"]' 'не UID приложения'
-bad "обратный диапазон — отказ" '["uid:10200-10100"]' 'не UID приложения'
+bad "смешаны телефон и клиенты — отказ" '{ "self": true, "addr": ["192.168.43.5"] }' 'разные пути пакета'
+bad "self вместе с uid — отказ" '{ "self": true, "uid": ["10123"] }' 'уже включает все приложения'
+bad "uid 0 (root) — отказ" '{ "uid": ["0"] }' 'это root'
+bad "не UID — отказ" '{ "uid": ["abc"] }' 'не UID приложения'
+bad "обратный диапазон — отказ" '{ "uid": ["10200-10100"] }' 'не UID приложения'
 
 # Вид правил на output. Спека с «self» + весь трафик и сужением, с приложениями списком и
 # диапазоном, с доменным каналом телефона.
 cat > "$tmp/loc2.json" <<EOF2
-{ "schema": 2, "lan_devices": ["rndis0"],
+{ "version": 2, "lan": { "devices": ["rndis0"] },
+  "clients": { "s": { "self": true }, "u": { "uid": ["10123", "1010200-1010300"] }, "d": { "uid": ["10124"] } },
+  "lists": { "s": { "all": true, "proto": "udp", "ports": ["50000-65535"] },
+             "u": { "prefixes_file": ["$tmp/a.lst"] }, "d": { "domains_file": ["$tmp/d.lst"] } },
   "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "s", "from": ["self"], "match": { "any": true, "allow_all": true, "proto": "udp", "ports": ["50000-65535"] }, "out": "vpn" },
-    { "name": "u", "from": ["uid:10123", "uid:1010200-1010300"], "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" },
-    { "name": "d", "from": ["uid:10124"], "match": { "domains_files": ["$tmp/d.lst"] }, "out": "vpn" } ] }
+  "rules": [ { "name": "s", "for": ["s"], "to": ["s"], "out": "vpn" },
+             { "name": "u", "for": ["u"], "to": ["u"], "out": "vpn" },
+             { "name": "d", "for": ["d"], "to": ["d"], "out": "vpn" } ] }
 EOF2
 m2="$("$BIN" apply --dry-run --spec "$tmp/loc2.json" --state-dir "$tmp/state" 2>/dev/null)"
 c() { printf '%s\n' "$1" | grep -c -- "$2"; }
@@ -147,26 +176,16 @@ spec_bad() {   # spec_bad ИМЯ ТЕКСТ — спека из stdin отвер
     check "$1" "2" "$?"
     check "  причина: $2" "1" "$(grep -c "$2" "$tmp/sb.err")"
 }
-# Мост Telegram — вид плагина tgws: стенду — каталог плагинов дерева (tests/plugroot.sh).
-sh tests/plugroot.sh "$tmp/plugins" "${BUILD:-build}" || { echo "androidmatch: каталог плагинов не собран"; exit 2; }
-STEER_PLUGINS_ROOT="$tmp/plugins" STEER_PLUGINS_ETC="$tmp/plugetc" \
-spec_bad "канал телефона с выходом tgws — отказ" 'только для клиентов раздачи' <<EOF2
-{ "schema": 2, "outputs": { "tg": { "kind": "tgws", "domain": "ex.co.uk" } },
-  "channels": [ { "name": "t", "from": ["uid:10123"], "match": { "prefixes_file": "$tmp/a.lst" }, "out": "tg" } ] }
-EOF2
-spec_bad "self в from_default — отказ, даже если у каналов свой from" 'сам телефон, а не клиенты' <<EOF2
-{ "schema": 2, "from_default": ["self"], "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "a", "from": ["uid:10123"], "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" } ] }
-EOF2
-spec_bad "диапазон UID в правиле на устройство — отказ" 'одно приложение' <<EOF2
-{ "schema": 2, "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "a", "scope": "device", "from": ["uid:10100-10200"], "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" } ] }
+spec_bad "диапазон UID в правиле на устройство — отказ" 'только одиночных хозяев' <<EOF2
+{ "version": 2, "clients": { "u": { "uid": ["10100-10200"] } }, "lists": { "a": { "prefixes_file": ["$tmp/a.lst"] } },
+  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
+  "rules": [ { "name": "a", "scope": "device", "for": ["u"], "to": ["a"], "out": "vpn" } ] }
 EOF2
 # Туннель через via: его сокет несёт метку цели плюс бит «собственный трафик туннеля»
 # (STEER_TUNNEL_BIT, 0x10000000), и заворот DNS приложений обязан его пропускать — иначе туннель
 # с сервером на 53-м порту (UDP или TCP) уходил бы к нашему резолверу и не вставал. Условие
 # пишется только в спеке с via: без via текст правил прежний побайтно (проверки выше).
-sed 's|"outputs": { "vpn": { "kind": "interface", "device": "wg0" } }|"outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "nl": { "kind": "awg", "conf": "/nonexistent/nl.conf", "via": "vpn" } }|' \
+sed 's|"outputs": { "vpn": { "kind": "interface", "device": "wg0" } }|"outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "nl": { "kind": "awg", "conf": "/nonexistent/nl.conf", "over": "vpn" } }|' \
     "$tmp/loc2.json" > "$tmp/via.json"
 mv3="$("$BIN" apply --dry-run --spec "$tmp/via.json" --state-dir "$tmp/state" 2>/dev/null)"
 vdns='meta mark and 0x0fc00000 != 0x0fc00000 meta mark and 0x10000000 == 0x00000000 udp dport 53 ct mark set mark counter redirect to :5300'

@@ -4,7 +4,7 @@
 #
 # Демон — `steer daemon --supervise` в своём сетевом пространстве (и со своим /sys, если его
 # удаётся смонтировать) с настоящим nft; помощники —
-# заглушка через шов STEER_SUPERVISE_EXE (пишет «obfs выход pid»), резолвер — настоящий, на
+# заглушка через шов STEER_SUPERVISE_EXE (пишет «proxy выход pid»), резолвер — настоящий, на
 # таблице от демона. nft и ip — обёртки в PATH, которые записывают каждый запуск.
 #
 # Что проверяется.
@@ -33,8 +33,7 @@
 #     тронуты; резолверу — та же таблица ещё раз (вернуть элементы fake-IP в новые наборы); адрес
 #     из ответа DNS канала real-ip, лежавший в наборе со сроком, снова в новом наборе — со сроком.
 #  4. Изменился режим отказа одного выхода: привязан заново только он.
-#  5. Изменился сервер обфускации одного выхода: перезапущен только его помощник, маршруты не
-#     тронуты.
+#  5. Изменилась подписка одного выхода: перезапущен только его помощник, маршруты не тронуты.
 #  6. Изменился состав доменного канала: резолверу — новая таблица, процесс тот же.
 #  7. Отказ ядра (адрес, который форму проходит, а ядро отвергает): прежняя спека возвращена,
 #     прежняя таблица в ядре на месте; следующий apply применяет всё заново.
@@ -64,10 +63,10 @@ for d in wga wgb; do "$real_ip" link add $d type dummy && "$real_ip" link set $d
 
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/st" "$tmp/st2" "$tmp/bin"
-# interface/obfs is a core kind whose helper is supplied by the obfs plugin.
-# Give this isolated test its real manifest instead of relying on system plugins.
-mkdir -p "$tmp/plugins/obfs" "$tmp/plugins-etc"
-cp "$(dirname "$0")/../plugins/obfs/plugin.json" "$tmp/plugins/obfs/plugin.json"
+# Выходы — socks плагина proxy на устройствах-заглушках wga и wgb: каталог плагинов дерева.
+sh "$(dirname "$0")/plugroot.sh" "$tmp/plugins" "$(dirname "$BIN")" >/dev/null ||
+    { echo "reconmatch: каталог плагинов не собран"; exit 2; }
+mkdir -p "$tmp/plugins-etc"
 STEER_PLUGINS_ROOT="$tmp/plugins"
 STEER_PLUGINS_ETC="$tmp/plugins-etc"
 export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
@@ -167,30 +166,32 @@ except socket.timeout:
 PY
 python3 "$tmp/up.py" 15475 &
 UPR=$!
-# spec ФАЙЛ СПИСОК_P ON_FAIL_A СЕРВЕР_B ДОМЕННЫЕ_ФАЙЛЫ
+printf 'socks5://127.0.0.1:1080#n\n' > "$tmp/s1.sub"
+printf 'socks5://127.0.0.1:1081#n\n' > "$tmp/s2.sub"
+# spec ФАЙЛ СПИСОК_P ON_FAIL_A ПОДПИСКА_B ДОМЕННЫЕ_ФАЙЛЫ
 spec() {
     cat > "$tmp/$1" <<EOF
-{"schema":2,"from_default":["192.168.1.0/24"],"outputs":{
- "a":{"kind":"interface","device":"wga","on_fail":"$3",
-      "obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5101"}},
- "b":{"kind":"interface","device":"wgb",
-      "obfs":{"mode":"wg-over-tcp","server":"$4","listen":"127.0.0.1:5102"}}},
- "channels":[{"name":"p","match":{"prefixes_file":"$tmp/$2"},"out":"a"},
-             {"name":"d","match":{"domains_files":[$5]},"out":"b"},
-             {"name":"r","match":{"domains_files":["$tmp/r.lst"],"mode":"realip"},"out":"b"}]}
+{"version":2,"lan":{"addr":["192.168.1.0/24"]},
+ "lists":{"p":{"prefixes_file":["$tmp/$2"]},"d":{"domains_file":[$5]},"r":{"domains_file":["$tmp/r.lst"]}},
+ "outputs":{
+ "a":{"kind":"tunnel","protocol":"socks","subscription":"$tmp/s1.sub","device":"wga","on_fail":"$3"},
+ "b":{"kind":"tunnel","protocol":"socks","subscription":"$tmp/$4.sub","device":"wgb"}},
+ "rules":[{"name":"p","to":["p"],"out":"a"},
+          {"name":"d","to":["d"],"out":"b"},
+          {"name":"r","to":["r"],"out":"b","resolve":"realip"}]}
 EOF
 }
 D1="\"$tmp/d1.lst\"" D12="\"$tmp/d1.lst\",\"$tmp/d2.lst\""
-spec S1.json p1.lst direct 10.99.0.3:4443 "$D1"
-spec S2.json p2.lst direct 10.99.0.3:4443 "$D1"
-spec S3.json p2.lst drop 10.99.0.3:4443 "$D1"
-spec S4.json p2.lst drop 10.99.0.4:4443 "$D1"
-spec S5.json p2.lst drop 10.99.0.4:4443 "$D12"
-spec S6.json p3.lst drop 10.99.0.4:4443 "$D12"
+spec S1.json p1.lst direct s1 "$D1"
+spec S2.json p2.lst direct s1 "$D1"
+spec S3.json p2.lst drop s1 "$D1"
+spec S4.json p2.lst drop s2 "$D1"
+spec S5.json p2.lst drop s2 "$D12"
+spec S6.json p3.lst drop s2 "$D12"
 cp "$tmp/S1.json" "$tmp/spec.json"
 
-pid_of() { grep "^obfs $1 " "$tmp/log" | tail -1 | cut -d' ' -f3; }
-helper_conf_of() { grep "^obfs $1 " "$tmp/log" | tail -1 | awk '{print $4}'; }
+pid_of() { grep "^proxy $1 " "$tmp/log" | tail -1 | cut -d' ' -f3; }
+helper_conf_of() { grep "^proxy $1 " "$tmp/log" | tail -1 | awk '{print $4}'; }
 handle() { "$real_nft" -a list table inet steer 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
 dnsd_pid() { grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | tail -1 | grep -o '[0-9]*$'; }
 tabs() { grep -c 'steer dnsd: таблица от демона: [0-9][0-9]* доменных канал' "$tmp/d.err" || true; }
@@ -482,10 +483,10 @@ check "  изменилось итоговое состояние только �
     "$TA" "$(route_state_changes)"
 PA="$(pid_of a)"
 
-# ---- 5. сервер обфускации выхода b ----------------------------------------------------------
+# ---- 5. подписка выхода b ------------------------------------------------------------------
 fresh
 r="$(ctl apply < "$tmp/S4.json")"
-check "сменился сервер обфускации b: перезапущен только его помощник" "[] [b]" \
+check "сменилась подписка b: перезапущен только его помощник" "[] [b]" \
     "$(ch "$r" | awk '{print $2, $3}')"
 wait_for '[ "$(pid_of b)" != "$PB" ]' 5
 check "  помощник b — новый процесс, a — прежний" "yes $PA" \
@@ -549,7 +550,7 @@ while True:
 PY
 python3 "$tmp/feed.py" "$tmp/big.fifo" "$tmp/big.lst" "$tmp/go" &
 W=$!
-printf '{"schema":2,"from_default":["192.168.1.0/24"],"outputs":{"a":{"kind":"interface","device":"wga"}},"channels":[{"name":"p","match":{"prefixes_file":"%s"},"out":"a"}]}\n' \
+printf '{"version":2,"lan":{"addr":["192.168.1.0/24"]},"lists":{"p":{"prefixes_file":["%s"]}},"outputs":{"a":{"kind":"interface","device":"wga"}},"rules":[{"name":"p","to":["p"],"out":"a"}]}\n' \
     "$tmp/big.fifo" > "$tmp/big.json"
 cp "$tmp/S1.json" "$tmp/spec2.json"
 STEER_CTL_ENABLED=0 "$BIN" daemon --socket "$tmp/s2.sock" --spec "$tmp/spec2.json" \

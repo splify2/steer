@@ -163,7 +163,7 @@ static int spec_str(const char *body) {
     int fd = mkstemp(path);
     if (fd < 0) return -1;
     FILE *f = fdopen(fd, "w");
-    fprintf(f, "{\"schema\":1,%s}", body);
+    fprintf(f, "{\"version\":2,%s}", body);
     fclose(f);
     struct err e = {0};
     int rc = load_spec(path, &g_spec, &e) < 0 ? 2 : 0;
@@ -479,7 +479,7 @@ int main(void) {
 
     /* ---- 8. спека ------------------------------------------------------------------------- */
     check("kind awg без conf — годен", 0,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"on_fail\":\"drop\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"on_fail\":\"drop\"}}"));
     check_str("  устройство — имя выхода", "nl", g_spec.out[0].device);
     {
         char want[256];
@@ -492,34 +492,35 @@ int main(void) {
     check_str("  вид печатается как awg", "awg", kind_of(&g_spec.out[0])->name);
     check("userspace по умолчанию", AWG_AUTO, g_spec.out[0].awg.mode);
     check("обязательный userspace", 0,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"required\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"required\"}}"));
     check("режим userspace", AWG_USER, g_spec.out[0].awg.mode);
     check("неизвестный режим", 2,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"test\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"test\"}}"));
     check("только модуль допустим на роутере", !strcmp(plat()->name,"android")?2:0,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"off\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"userspace\":\"off\"}}"));
     check("kind awg c именем wg0 — годен", 0,
-          spec_str("\"outputs\":{\"wg0\":{\"kind\":\"awg\",\"conf\":\"/data/misc/steer/awg/a.conf\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"wg0\":{\"kind\":\"awg\",\"conf\":\"/data/misc/steer/awg/a.conf\"}}"));
     check("  устройство не «wg0»", 1, strcmp(g_spec.out[0].device, "wg0") != 0 && !strncmp(g_spec.out[0].device, "if", 2));
     check("device «tun1» явно — отказ", 2,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"device\":\"tun1\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"device\":\"tun1\"}}"));
     check("device нейтральный явно — годен", 0,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"device\":\"rt5\"}},\"channels\":[]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"device\":\"rt5\"}}"));
     check_str("  взят как есть", "rt5", g_spec.out[0].device);
-    check("devices списком из двух — отказ", 2,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"devices\":[\"a1\",\"a2\"]}},\"channels\":[]"));
-    check("conf относительный — отказ", 2,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"conf\":\"a.conf\"}},\"channels\":[]"));
+    check("devices у awg (ключа нет в v2) — отказ", 2,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"devices\":[\"a1\",\"a2\"]}}"));
+    check("conf относительный — от каталога спеки", 0,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"conf\":\"a.conf\"}}"));
+    check_str("  путь полный", "/tmp/a.conf", g_spec.out[0].awg.conf);
     check("stream у awg — отказ", 2,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"stream\":true}},\"channels\":[]"));
-    check("канал в выход awg — годен", 0,
-          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\"}},"
-                   "\"channels\":[{\"name\":\"c\",\"out\":\"nl\",\"match\":{\"prefixes_file\":\"/tmp/x\"}}]"));
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\",\"stream\":true}}"));
+    check("правило в выход awg — годно", 0,
+          spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\"}},\"lists\":{\"c\":{\"prefixes_file\":[\"/tmp/x\"]}},"
+                   "\"rules\":[{\"name\":\"c\",\"to\":[\"c\"],\"out\":\"nl\"}]"));
 
     /* ---- 9. метка сокета туннеля ----------------------------------------------------- */
     {
         spec_str("\"outputs\":{\"nl\":{\"kind\":\"awg\"},\"up\":{\"kind\":\"interface\",\"device\":\"eth9\"},"
-                 "\"d\":{\"kind\":\"direct\"}},\"channels\":[]");
+                 "\"d\":{\"kind\":\"direct\"}}");
         g_spec.out[1].mark = 0x00300000;
         uint32_t mk = 0xdead;
         uint32_t self = STEER_SELF_MARK;          /* платформы: на роутере 0 */

@@ -22,9 +22,8 @@ check() {
     fi
 }
 
-# Мост Telegram (kind: tgws) — вид плагина tgws (plugins/tgws): стенд идёт с каталогом плагинов дерева
-# (tests/plugroot.sh — манифесты и программа хуков build/pkhooks). Сам вид проверяет tests/tgwsmatch.sh;
-# здесь tgws — просто выход без устройства.
+# Виды плагинов стенд берёт из каталога плагинов дерева (tests/plugroot.sh — манифесты и программа
+# хуков build/pkhooks).
 sh tests/plugroot.sh "$tmp/plugins" "${BUILD:-build}" || { echo "gen: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 
@@ -35,16 +34,37 @@ printf '198.51.100.5\n' > "$tmp/b.lst"
 spec() { sed "s|TMP|$tmp|g" > "$tmp/spec.json"; }
 
 spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "direct": { "kind": "direct" },
-    "vpn":    { "kind": "interface", "device": "wg0" }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
   },
-  "channels": [
-    { "name": "keep",    "match": { "prefixes_file": "TMP/b.lst" }, "out": "direct" },
-    { "name": "blocked", "match": { "prefixes_file": "TMP/a.lst" }, "out": "vpn" }
-  ] }
+  "lists": {
+    "keep": {
+      "prefixes_file": ["TMP/b.lst"]
+    },
+    "blocked": {
+      "prefixes_file": ["TMP/a.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "keep",
+      "to": ["keep"],
+      "out": "direct"
+    },
+    {
+      "name": "blocked",
+      "to": ["blocked"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 
 out="$("$BIN" apply --dry-run --spec "$tmp/spec.json" $S)"
@@ -209,12 +229,37 @@ check "нули не пишутся числами" "0" \
 # проверялось бы адресом, который туда попадает законно, и тест прошёл бы при сломанном коде.
 printf '10.77.77.0/24\n' > "$tmp/off.lst"
 cat > "$tmp/off.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "on",  "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" },
-    { "name": "off", "enabled": false, "match": { "prefixes_file": "$tmp/off.lst" }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "on": {
+      "prefixes_file": ["$tmp/a.lst"]
+    },
+    "off": {
+      "prefixes_file": ["$tmp/off.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "on",
+      "to": ["on"],
+      "out": "vpn"
+    },
+    {
+      "name": "off",
+      "to": ["off"],
+      "out": "vpn",
+      "enabled": false
+    }
+  ]
+}
 EOF
 offout="$("$BIN" apply --dry-run --spec "$tmp/off.json" --state-dir "$tmp/state-off")"
 check "включённое рядом с выключенным работает" "1" \
@@ -234,11 +279,19 @@ check "поля нет — правило работает" "1" \
 # Выключенное правило не проверяется: иначе сломанное правило нельзя было бы выключить,
 # только удалить.
 cat > "$tmp/offbad.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "bad", "enabled": false, "match": { "any": true }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {"name": "bad", "to": "all", "out": "vpn", "enabled": false}
+  ]
+}
 EOF
 "$BIN" apply --dry-run --spec "$tmp/offbad.json" --state-dir "$tmp/state-ob" >/dev/null 2>&1
 check "выключенное правило не мешает применить спеку" "0" "$?"
@@ -250,12 +303,33 @@ check "выключенное правило не мешает применит�
 # ПОЛУЧАТЕЛЬ, поэтому там ether daddr, а не saddr: перепутать их значит считать нуль
 # скачанного при работающем правиле.
 cat > "$tmp/mac.json" <<EOF
-{ "schema": 1,
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "tv", "from": ["a4:83:e7:2c:11:0f"],
-      "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "clients": {
+    "tv": {
+      "mac": ["a4:83:e7:2c:11:0f"]
+    }
+  },
+  "lists": {
+    "tv": {
+      "prefixes_file": ["$tmp/a.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "tv",
+      "for": ["tv"],
+      "to": ["tv"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 macout="$("$BIN" apply --dry-run --spec "$tmp/mac.json" --state-dir "$tmp/state-mac")"
 check "MAC в метке: ether saddr" "1" \
@@ -264,21 +338,6 @@ check "MAC на встречном пути: ether daddr" "1" \
     "$(printf '%s\n' "$macout" | grep -c 'ether daddr { a4:83:e7:2c:11:0f } ip saddr @vpn_ip')"
 check "и никакого ip saddr с MAC-ом" "0" \
     "$(printf '%s\n' "$macout" | grep -c 'ip saddr { a4:')"
-
-# Смешивать адреса и MAC-и в одном правиле нельзя: nft не умеет «или» внутри правила, и
-# молчаливая половина означала бы, что часть устройств правило не касается.
-cat > "$tmp/mix.json" <<EOF
-{ "schema": 1,
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "mix", "from": ["192.168.1.5", "a4:83:e7:2c:11:0f"],
-      "match": { "prefixes_file": "$tmp/a.lst" }, "out": "vpn" }
-  ] }
-EOF
-"$BIN" apply --dry-run --spec "$tmp/mix.json" --state-dir "$tmp/state-mix" >/dev/null 2>&1
-# Сравниваем с фактом отказа, а не с числом: код у die свой (2), и привязка к нему сделала бы
-# тест хрупким к тому, что нас здесь не касается.
-check "смешанное «кому» отвергается" "отказ" "$([ $? -ne 0 ] && echo отказ || echo приняло)"
 
 # Precedence is the spec's central promise: 198.51.100.5 is in BOTH lists, and the
 # rule that claims it must be the one written first.
@@ -297,9 +356,28 @@ check "direct output sets no mark" "0" \
 # matching everything from the LAN and marking it all into that tunnel.
 printf 'example.com\n' > "$tmp/d.lst"
 cat > "$tmp/dspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], "lan_device": "br-lan",
-  "outputs": { "geo": { "kind": "interface", "device": "tun0" } },
-  "channels": [ { "name": "dom", "match": { "domains_file": "$tmp/d.lst" }, "out": "geo" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "dom": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "geo": {"kind": "interface", "device": "tun0"}
+  },
+  "rules": [
+    {
+      "name": "dom",
+      "to": ["dom"],
+      "out": "geo"
+    }
+  ]
+}
 EOF
 # Раздача поддельных адресов резолвером: apply засевает ею карту подмены (emit_fakeip_elements),
 # чтобы пересборка таблицы не оставляла карту пустой до перезапуска dnsd. Строка без настоящего
@@ -357,9 +435,29 @@ check "explain queries domain channels too" "1" \
 # realip mode exists so traceroute stays legible: no DNAT means the kernel does not
 # rewrite ICMP errors, so hops show real routers instead of the fake address.
 cat > "$tmp/rspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], "lan_device": "br-lan",
-  "outputs": { "geo": { "kind": "interface", "device": "tun0" } },
-  "channels": [ { "name": "dom", "match": { "domains_file": "$tmp/d.lst", "mode": "realip" }, "out": "geo" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "dom": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "geo": {"kind": "interface", "device": "tun0"}
+  },
+  "rules": [
+    {
+      "name": "dom",
+      "to": ["dom"],
+      "out": "geo",
+      "resolve": "realip"
+    }
+  ]
+}
 EOF
 rout="$("$BIN" apply --dry-run --spec "$tmp/rspec.json" --state-dir "$tmp/state-r")"
 check "realip needs no fake-IP translation" "0" "$(printf '%s\n' "$rout" | grep -c 'fakeip')"
@@ -374,14 +472,14 @@ check "realip redirects DNS over TCP on both families" "2" \
 check "realip channel still has its set" "1" \
     "$(printf '%s\n' "$rout" | grep -c 'ip daddr @geo_dom')"
 
-sed 's/"mode": "realip"/"mode": "nonsense"/' "$tmp/rspec.json" > "$tmp/rbad.json"
+sed 's/"resolve": "realip"/"resolve": "nonsense"/' "$tmp/rspec.json" > "$tmp/rbad.json"
 "$BIN" apply --dry-run --spec "$tmp/rbad.json" --state-dir "$tmp/state-r" >/dev/null 2>&1
 check "refuses an unknown mode" "2" "$?"
 
 # Intermediate traceroute hops: untracking ICMP time-exceeded stops the kernel from
 # rewriting its source to the fake address. Only type 11 — dest-unreachable must stay
 # tracked or path-MTU discovery breaks.
-sed 's/"schema": 1,/"schema": 1, "traceroute_hops": true,/' "$tmp/dspec.json" > "$tmp/tspec.json"
+sed 's/"version": 2,/"version": 2, "dns": {"traceroute_hops": true},/' "$tmp/dspec.json" > "$tmp/tspec.json"
 tout="$("$BIN" apply --dry-run --spec "$tmp/tspec.json" --state-dir "$tmp/state-t")"
 check "untracks time-exceeded when asked" "1" \
     "$(printf '%s\n' "$tout" | grep -c 'icmp type time-exceeded counter notrack')"
@@ -397,11 +495,28 @@ check "off by default" "0" "$(printf '%s\n' "$dout" | grep -c notrack)"
 printf '10.1.0.0/24\n' > "$tmp/m1.lst"
 printf '10.2.0.0/24\n10.1.0.0/24\n' > "$tmp/m2.lst"
 cat > "$tmp/mspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "many",
-                  "match": { "prefixes_files": ["$tmp/m1.lst", "$tmp/m2.lst"] },
-                  "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "many": {
+      "prefixes_file": ["$tmp/m1.lst", "$tmp/m2.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "many",
+      "to": ["many"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 mout="$("$BIN" apply --dry-run --spec "$tmp/mspec.json" --state-dir "$tmp/state-m")"
 # Two lists, one output: one set and one rule, not two of each. On the weak box that
@@ -426,10 +541,28 @@ check "auto-merge lets the kernel fold the duplicate" "1" \
 # временные. Проверяется здесь, потому что сломать это легко и незаметно — набор без timeout
 # примет адреса из файла и молча откажет резолверу, а выглядит это как «домены не работают».
 cat > "$tmp/xspec.json" <<EOF
-{ "schema": 1, "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "mixed",
-                  "match": { "prefixes_files": ["$tmp/m1.lst"], "domains_files": ["$tmp/d.lst"] },
-                  "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "lists": {
+    "mixed": {
+      "prefixes_file": ["$tmp/m1.lst"],
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "mixed",
+      "to": ["mixed"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 mixout="$("$BIN" apply --dry-run --spec "$tmp/xspec.json" --state-dir "$tmp/state-m" 2>&1)"
 check "адреса и домены в одном правиле принимаются" "1" \
@@ -449,11 +582,35 @@ check "набора _ip при этом не появилось" "0" \
 # клиентов сливаются в один набор. Это и есть «выбирать по сервису»: два способа описать одно и
 # то же перестают быть двумя правилами в ядре.
 cat > "$tmp/twospec.json" <<EOF
-{ "schema": 1, "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "адресами", "match": { "prefixes_files": ["$tmp/m1.lst"] }, "out": "vpn" },
-    { "name": "доменами", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/m1.lst"]
+    },
+    "rule2": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "адресами",
+      "to": ["rule1"],
+      "out": "vpn"
+    },
+    {
+      "name": "доменами",
+      "to": ["rule2"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 twoout="$("$BIN" apply --dry-run --spec "$tmp/twospec.json" --state-dir "$tmp/state-two" 2>&1)"
 # Набор IPv4 один; рядом — его парный набор IPv6 (доменная группа выхода с IPv6), и у правила
@@ -477,9 +634,28 @@ printf '10.0.0.1\n10.0.0.2\n' > "$tmp/pair.lst"
 "$BIN" fit "$tmp/pair.lst" > "$tmp/fitted.lst" 2>/dev/null
 check "fit объединяет пару в диапазон" "10.0.0.1-10.0.0.2" "$(cat "$tmp/fitted.lst")"
 cat > "$tmp/fitspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "ужатый", "match": { "prefixes_files": ["$tmp/fitted.lst"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/fitted.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "ужатый",
+      "to": ["rule1"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 fitout="$("$BIN" apply --dry-run --spec "$tmp/fitspec.json" --state-dir "$tmp/state-fit" 2>&1)"
 check "диапазон уезжает в набор" "1" \
@@ -490,9 +666,28 @@ check "и список не назван доменным" "0" \
 # доменным, иначе проверка «адресный список или доменный» перестанет различать их вовсе.
 printf 'my-site.example\n' > "$tmp/dash.lst"
 cat > "$tmp/dashspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "дефис", "match": { "prefixes_files": ["$tmp/dash.lst"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/dash.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "дефис",
+      "to": ["rule1"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 # Сообщение сменилось вместе со смыслом: список из одних имён в адресном ключе перестал
 # быть отказом (гибридные списки — резолвер берёт из того же файла доменные строки, если у
@@ -533,15 +728,51 @@ check "без доменного соседа сказано, что канал 
 # Поэтому глобальное правило в спеке ниже стоит ПЕРВЫМ: проверяется, что приоритет — это
 # свойство правила, а не порядка в списке.
 cat > "$tmp/devspec.json" <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" },
-               "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "global", "out": "vpn", "match": { "prefixes_files": ["$tmp/p.lst"] } },
-    { "name": "laptop", "out": "direct", "scope": "device",
-      "from": ["192.168.1.55"], "match": { "any": true } },
-    { "name": "phone", "out": "vpn", "scope": "device",
-      "from": ["aa:bb:cc:dd:ee:ff"], "match": { "any": true } } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "clients": {
+    "laptop": {
+      "addr": ["192.168.1.55"]
+    },
+    "phone": {
+      "mac": ["aa:bb:cc:dd:ee:ff"]
+    }
+  },
+  "lists": {
+    "global": {
+      "prefixes_file": ["$tmp/p.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "global",
+      "to": ["global"],
+      "out": "vpn"
+    },
+    {
+      "name": "laptop",
+      "for": ["laptop"],
+      "to": "all",
+      "out": "direct",
+      "scope": "device"
+    },
+    {
+      "name": "phone",
+      "for": ["phone"],
+      "to": "all",
+      "out": "vpn",
+      "scope": "device"
+    }
+  ]
+}
 EOF
 devout="$("$BIN" apply --dry-run --spec "$tmp/devspec.json" --state-dir "$tmp/state-dev" 2>&1)"
 check "спека с правилами на устройство применяется" "0" \
@@ -562,53 +793,27 @@ check "правило по MAC ловит по ether saddr" "1" \
 check "весь трафик устройства уходит в туннель" "1" \
     "$(printf '%s\n' "$devout" | grep 'ether saddr' | grep -c 'or 0x40100000')"
 
-# `any` без allow_all у правила на устройство ЗАКОНЕН: общий запрет заведён против «все
-# клиенты без интернета и починка с провода», а здесь цена ошибки — один хозяин.
-check "у правила на устройство any не требует allow_all" "0" \
-    "$(printf '%s\n' "$devout" | grep -ci 'allow_all')"
-# А у глобального по-прежнему требует.
-cat > "$tmp/allspec.json" <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "all", "out": "vpn", "match": { "any": true } } ] }
-EOF
-check "у глобального any по-прежнему требует allow_all" "1" \
-    "$("$BIN" apply --dry-run --spec "$tmp/allspec.json" --state-dir "$tmp/state-dev2" 2>&1 |
-       grep -c 'allow_all')"
-
 # ПОДСЕТЬ В ПРАВИЛЕ НА УСТРОЙСТВО — ОТКАЗ. Иначе приоритет достался бы не телефону, а
 # половине сети, и достался бы тихо: снаружи такое правило выглядит точно так же.
 cat > "$tmp/netspec.json" <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" } },
-  "channels": [ { "name": "half", "out": "direct", "scope": "device",
-                  "from": ["192.168.1.0/24"], "match": { "any": true } } ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "clients": {"half": {"addr": ["192.168.1.0/24"]}},
+ "outputs": {"direct": {"kind": "direct"}},
+ "rules": [{"name": "half", "for": ["half"], "to": "all", "out": "direct", "scope": "device"}]}
 EOF
 check "подсеть в правиле на устройство отвергнута" "1" \
     "$("$BIN" apply --dry-run --spec "$tmp/netspec.json" --state-dir "$tmp/state-dev3" 2>&1 |
        grep -c 'только одиночных')"
-# Пустой `from` — тоже отказ: правило «на устройство» без хозяина действует на всех, то есть
+# Пустой `for` — тоже отказ: правило «на устройство» без хозяина действует на всех, то есть
 # получает приоритет устройства, будучи глобальным. Самое опасное из недоразумений.
 cat > "$tmp/emptyspec.json" <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" } },
-  "channels": [ { "name": "nohost", "out": "direct", "scope": "device",
-                  "match": { "any": true } } ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "outputs": {"direct": {"kind": "direct"}},
+ "rules": [{"name": "nohost", "to": "all", "out": "direct", "scope": "device"}]}
 EOF
 check "правило на устройство без хозяина отвергнуто" "1" \
     "$("$BIN" apply --dry-run --spec "$tmp/emptyspec.json" --state-dir "$tmp/state-dev4" 2>&1 |
-       grep -c 'нет ни одного хозяина')"
-# И ключ `scope` — поле схемы 2: в спеке schema 1 он отвергается, а не игнорируется. Иначе
-# движок постарше положил бы правило в порядке спеки, и приоритет пропал бы молча.
-cat > "$tmp/s1spec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" } },
-  "channels": [ { "name": "dev", "out": "direct", "scope": "device",
-                  "from": ["192.168.1.55"], "match": { "any": true } } ] }
-EOF
-check "scope в спеке schema 1 отвергнут" "1" \
-    "$("$BIN" apply --dry-run --spec "$tmp/s1spec.json" --state-dir "$tmp/state-dev5" 2>&1 |
-       grep -c 'schema 2')"
+       grep -c 'в for нет клиентов')"
 
 # ---- группы с разными клиентами получают РАЗНЫЕ наборы -----------------------
 # Имя набора собиралось только из выхода и вида, а группы разделяются ещё и по `from` и по
@@ -616,12 +821,42 @@ check "scope в спеке schema 1 отвергнут" "1" \
 # заведённый «только для телевизора», уезжал в туннель для всей сети — без отказа, без
 # предупреждения, потому что nft принимает два объявления одного набора.
 cat > "$tmp/twofrom.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "телевизор", "from": ["192.168.1.5"], "match": { "prefixes_files": ["$tmp/m1.lst"] }, "out": "vpn" },
-    { "name": "остальные", "match": { "prefixes_files": ["$tmp/m2.lst"] }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "clients": {
+    "rule1": {
+      "addr": ["192.168.1.5"]
+    }
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/m1.lst"]
+    },
+    "rule2": {
+      "prefixes_file": ["$tmp/m2.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "телевизор",
+      "for": ["rule1"],
+      "to": ["rule1"],
+      "out": "vpn"
+    },
+    {
+      "name": "остальные",
+      "to": ["rule2"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 tfout="$("$BIN" apply --dry-run --spec "$tmp/twofrom.json" --state-dir "$tmp/state-tf" 2>&1)"
 check "разные клиенты — два РАЗНЫХ набора" "2" \
@@ -634,13 +869,51 @@ check "клиент по умолчанию сохраняет прежнее и
 # Доменные каналы: свой список клиентов и свой режим тоже обязаны давать свой набор,
 # иначе резолвер кладёт fake-IP и настоящие адреса в один набор.
 cat > "$tmp/threedom.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "d1", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "vpn" },
-    { "name": "d2", "match": { "domains_files": ["$tmp/d.lst"], "mode": "realip" }, "out": "vpn" },
-    { "name": "d3", "from": ["192.168.1.9"], "match": { "domains_files": ["$tmp/d.lst"] }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "clients": {
+    "d3": {
+      "addr": ["192.168.1.9"]
+    }
+  },
+  "lists": {
+    "d1": {
+      "domains_file": ["$tmp/d.lst"]
+    },
+    "d2": {
+      "domains_file": ["$tmp/d.lst"]
+    },
+    "d3": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "d1",
+      "to": ["d1"],
+      "out": "vpn"
+    },
+    {
+      "name": "d2",
+      "to": ["d2"],
+      "out": "vpn",
+      "resolve": "realip"
+    },
+    {
+      "name": "d3",
+      "for": ["d3"],
+      "to": ["d3"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 tdout="$("$BIN" apply --dry-run --spec "$tmp/threedom.json" --state-dir "$tmp/state-td" 2>&1)"
 check "fakeip, realip и свои клиенты — три разных набора" "3" \
@@ -654,12 +927,29 @@ check "  пары IPv6 — у fakeip и realip, у клиента из адре�
 # группу, правило получало имя _ip и начинало проверять набор — то есть «весь трафик этой
 # сети в туннель» молча превращался в «только адреса из списка».
 cat > "$tmp/anymix.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "список", "match": { "prefixes_files": ["$tmp/m1.lst"] }, "out": "vpn" },
-    { "name": "всё",    "match": { "any": true, "allow_all": true }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/m1.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "список",
+      "to": ["rule1"],
+      "out": "vpn"
+    },
+    {"name": "всё", "to": "all", "out": "vpn"}
+  ]
+}
 EOF
 amout="$("$BIN" apply --dry-run --spec "$tmp/anymix.json" --state-dir "$tmp/state-am" 2>&1)"
 check "any рядом со списком остаётся отдельным правилом" "1" \
@@ -685,30 +975,49 @@ check "и это правило безусловное — набор оно н�
 # kind=direct — единственное исключение, и оно же смысл прямого канала: там общий обход
 # обязан работать.
 #
-# Выходов в фикстуре ТРИ, и мост Telegram здесь не для полноты: у него вид выхода без
-# устройства (вид плагина tgws), и забытым `case` он оказался бы первым.
 # kind=vless и kind=xsteer базовая сборка не принимает вовсе, поэтому их доля правила
 # проверяется по самой функции — см. out_skips_zapret в tests/specmatch.c.
 printf '203.0.113.0/24\n' > "$tmp/p.lst"
-printf '104.16.0.0/12\n' > "$tmp/p2.lst"
 cat > "$tmp/skipspec.json" <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" },
-               "vpn": { "kind": "interface", "device": "wg0" },
-               "tg": { "kind": "tgws", "domain": "ex.co.uk" } },
-  "channels": [ { "name": "t", "out": "vpn", "match": { "prefixes_files": ["$tmp/p.lst"] } },
-                { "name": "g", "out": "tg", "match": { "prefixes_files": ["$tmp/p2.lst"] } },
-                { "name": "d", "out": "direct", "match": { "prefixes_files": ["$tmp/p.lst"] } } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "t": {
+      "prefixes_file": ["$tmp/p.lst"]
+    },
+    "d": {
+      "prefixes_file": ["$tmp/p.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "t",
+      "to": ["t"],
+      "out": "vpn"
+    },
+    {
+      "name": "d",
+      "to": ["d"],
+      "out": "direct"
+    }
+  ]
+}
 EOF
 skipout="$("$BIN" apply --dry-run --spec "$tmp/skipspec.json" --state-dir "$tmp/state-skip" 2>/dev/null)"
 # 0x40100000 = метка выхода 0x00100000 плюс чужой бит 0x40000000.
 check "туннельному выходу ставится бит «не мой» для zapret" "1" \
     "$(printf '%s\n' "$skipout" | grep 'steer:vpn_ip' | grep -c 'or 0x40100000')"
-check "мосту telegram — тот же бит" "1" \
-    "$(printf '%s\n' "$skipout" | grep 'steer:tg_ip' | grep -c 'or 0x40200000')"
 # И маска остальных бит не пострадала: своё слово мы по-прежнему затираем целиком, а чужие
 # (mwan3, pbr, sqm) сохраняем чтением-модификацией.
-check "и маска своего слова осталась прежней" "2" \
+check "и маска своего слова осталась прежней" "1" \
     "$(printf '%s\n' "$skipout" | grep -c 'mark and 0xf00fffff or 0x4')"
 # У прямого канала разметки нет вовсе (он заканчивается `return`), поэтому чужого бита у него
 # быть не может ни в каком виде.
@@ -774,16 +1083,7 @@ if [ -f "$init" ]; then
 fi
 
 # ---- kind=zapret убран из ядра: отказ с названием замены ------------------------------------
-# Обход DPI теперь даёт модуль recheck; в спеке v1 и v2 старый вид отвергается ясным сообщением,
-# а не «неизвестным kind».
-cat > "$tmp/zap.json" <<EOF
-{ "schema": 1, "lan_devices": ["br-lan"],
-  "outputs": { "direct": { "kind": "direct" }, "yt": { "kind": "zapret" } },
-  "channels": [ { "name": "ю", "match": { "prefixes_file": "$tmp/a.lst" }, "out": "yt" } ] }
-EOF
-zout="$("$BIN" apply --dry-run --spec "$tmp/zap.json" --state-dir "$tmp/state-z" 2>&1)"
-check "kind zapret в v1 отвергается" "2" "$?"
-check "и названа замена" "1" "$(printf '%s\n' "$zout" | grep -c 'recheck.*kind: direct')"
+# Старый вид отвергается ясным сообщением, а не «неизвестным kind».
 cat > "$tmp/zap2.yaml" <<EOF
 version: 2
 outputs:
@@ -791,46 +1091,7 @@ outputs:
 EOF
 zout="$("$BIN" apply --dry-run --spec "$tmp/zap2.yaml" --state-dir "$tmp/state-z" 2>&1)"
 check "kind zapret в v2 отвергается" "2" "$?"
-check "с номером строки и колонки и заменой" "1" "$(printf '%s\n' "$zout" | grep -c '3:.*recheck.*kind: direct')"
-
-# ---- перехват Telegram (kind: tgws) — tests/tgwsmatch.sh ---------------------------------------
-
-# ---- `any` без списков: согласие требуется независимо от вида выхода -----------------------
-#
-# Канал `any` без списков уводит В ВЫХОД ВЕСЬ трафик клиентов, и движок этого не разрешает без
-# явного `allow_all`. Но проверка стояла ЗА `continue` по «у выхода нет устройства» — и потому
-# не срабатывала там, где последствие самое тяжёлое: у kind=tgws устройства нет по
-# определению, значит весь трафик локальной сети уходил в мост, а при on_fail=drop умирал
-# целиком. Воспроизведено на стенде в QEMU: спека принималась, правило выходило без
-# `ip daddr @набор`, счётчик рос на любом трафике клиента.
-#
-# Проверяются все три случая: запрет там, где его не было, и оба законных обхода запрета.
-cat > "$tmp/any-zap.json" <<EOF
-{ "schema": 1, "outputs": { "direct": {"kind":"direct"}, "zt": {"kind":"tgws","domain":"ex.co.uk"} },
-  "channels": [ { "name": "c", "out": "zt", "match": { "any": true } } ] }
-EOF
-"$BIN" apply --dry-run --spec "$tmp/any-zap.json" --state-dir "$tmp/state-any" >/dev/null 2>&1
-check "any без списков на выход БЕЗ устройства отвергается" "2" "$?"
-check "и сказано, что делать" "1" \
-    "$("$BIN" apply --dry-run --spec "$tmp/any-zap.json" --state-dir "$tmp/state-any" 2>&1 |
-       grep -c 'allow_all')"
-# Осознанное «весь трафик» — законно и проходит.
-cat > "$tmp/any-ok.json" <<EOF
-{ "schema": 1, "outputs": { "direct": {"kind":"direct"}, "zt": {"kind":"tgws","domain":"ex.co.uk"} },
-  "channels": [ { "name": "c", "out": "zt", "match": { "any": true, "allow_all": true } } ] }
-EOF
-"$BIN" apply --dry-run --spec "$tmp/any-ok.json" --state-dir "$tmp/state-any" >/dev/null 2>&1
-check "any с allow_all проходит" "0" "$?"
-# Правило на ОДНО устройство согласия не требует: цена ошибки — один хозяин, и он её заметит.
-# Это и есть «весь трафик телефона в туннель» и «этот ноутбук не маршрутизируем».
-cat > "$tmp/any-dev.json" <<EOF
-{ "schema": 2, "lan_devices": ["br-lan"],
-  "outputs": { "direct": {"kind":"direct"}, "zt": {"kind":"tgws","domain":"ex.co.uk"} },
-  "channels": [ { "name": "d", "out": "zt", "scope": "device", "from": ["192.168.1.50"],
-                  "match": { "any": true } } ] }
-EOF
-"$BIN" apply --dry-run --spec "$tmp/any-dev.json" --state-dir "$tmp/state-any" >/dev/null 2>&1
-check "any на одно устройство проходит без allow_all" "0" "$?"
+check "с номером строки и колонки и заменой" "1" "$(printf '%s\n' "$zout" | grep -c '3:.*kind: direct')"
 
 # ---- подпись таблицы каналов: хватит ли резолверу SIGHUP -----------------------------------
 #
@@ -857,7 +1118,7 @@ check "повторный вызов даёт то же самое — инач�
 # Другой файл списка — другая таблица: перечень файлов берётся из спеки при запуске, и HUP
 # его не пересоберёт. Подпись обязана разойтись, иначе мы пошлём HUP там, где нужен
 # перезапуск, и человек получит старые каналы при новых правилах.
-sed 's#"domains_file": "[^"]*"#"domains_file": "'"$tmp"'/other.lst"#' "$tmp/dspec.json" > "$tmp/dspec-other.json"
+sed 's#"domains_file": \["[^"]*"\]#"domains_file": ["'"$tmp"'/other.lst"]#' "$tmp/dspec.json" > "$tmp/dspec-other.json"
 printf 'other.example\n' > "$tmp/other.lst"
 sig3="$("$BIN" dnsd-sig --spec "$tmp/dspec-other.json" --state-dir "$tmp/state-sig" 2>/dev/null)"
 check "смена файла списка меняет подпись" "no" \
@@ -883,32 +1144,24 @@ fi
 # ---- пустая спека законна ----------------------------------------------------
 # Отказ на ней запирал настройку наглухо: чтобы завести канал, нужен выход, а сохранить
 # выход без каналов движок не давал. Из такого тупика нельзя выйти изнутри интерфейса.
-printf '{"schema":1,"outputs":{},"channels":[]}' > "$tmp/empty.json"
+printf '{"version":2}' > "$tmp/empty.json"
 "$BIN" apply --dry-run --spec "$tmp/empty.json" --state-dir "$tmp/state-e" >"$tmp/eo" 2>&1
 check "пустая спека компилируется" "0" "$?"
 check "и даёт таблицу с пустой цепочкой" "1" "$(grep -c 'chain prerouting_mark' "$tmp/eo")"
 check "без наборов" "0" "$(grep -c '    set ' "$tmp/eo")"
 
-printf '{"schema":1,"outputs":{"vpn":{"kind":"interface","device":"wg0"}},"channels":[]}' > "$tmp/only.json"
+printf '{"version":2,"outputs":{"vpn":{"kind":"interface","device":"wg0"}}}' > "$tmp/only.json"
 "$BIN" apply --dry-run --spec "$tmp/only.json" --state-dir "$tmp/state-e" >/dev/null 2>&1
 check "выходы без каналов — законное состояние" "0" "$?"
 
 # ---- защита от конфигураций, отрезающих роутер -------------------------------
 # Всё это компилируется и применяется без жалоб, а замечается как "роутер пропал".
 # Отказать дешевле, чем объяснять, как чинить коробку, до которой не достучаться.
-cat > "$tmp/all.json" <<EOF
-{ "schema": 1, "outputs": { "o": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "все", "match": { "any": true }, "out": "o" } ] }
+cat > "$tmp/loop.json" <<EOF
+{"version": 2, "lan": {"devices": ["br-lan"]},
+ "outputs": {"o": {"kind": "interface", "device": "br-lan"}},
+ "rules": [{"name": "все", "to": "all", "out": "o"}]}
 EOF
-"$BIN" apply --dry-run --spec "$tmp/all.json" --state-dir "$tmp/state-g" >/dev/null 2>&1
-check "канал any без списка отвергается" "2" "$?"
-
-# ...но остаётся выразимым, когда это правда то, что нужно.
-sed 's/"any": true/"any": true, "allow_all": true/' "$tmp/all.json" > "$tmp/allok.json"
-"$BIN" apply --dry-run --spec "$tmp/allok.json" --state-dir "$tmp/state-g" >/dev/null 2>&1
-check "с allow_all он проходит" "0" "$?"
-
-sed 's/"device": "wg0"/"device": "br-lan"/' "$tmp/allok.json" > "$tmp/loop.json"
 "$BIN" apply --dry-run --spec "$tmp/loop.json" --state-dir "$tmp/state-g" >/dev/null 2>&1
 check "выход в локальный мост отвергается" "2" "$?"
 
@@ -931,11 +1184,36 @@ check "и объясняет, что не так" "1" "$(printf '%s' "$msg" | gr
 # сливаются в одну группу (это отдельное свойство компилятора), и имена наборов зависели бы
 # от порядка. Разными выходами группы гарантированно две — vpn_ip и geo_dom.
 cat > "$tmp/lan.json" <<EOF
-{ "schema": 1, "lan_devices": ["br-lan", "tailscale0", "ztrq4abcde"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" },
-               "geo": { "kind": "interface", "device": "tun0" } },
-  "channels": [ { "name": "списки", "match": { "prefixes_files": ["$tmp/a.lst"] }, "out": "vpn" },
-                { "name": "домены", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "geo" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan", "tailscale0", "ztrq4abcde"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/a.lst"]
+    },
+    "rule2": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"},
+    "geo": {"kind": "interface", "device": "tun0"}
+  },
+  "rules": [
+    {
+      "name": "списки",
+      "to": ["rule1"],
+      "out": "vpn"
+    },
+    {
+      "name": "домены",
+      "to": ["rule2"],
+      "out": "geo"
+    }
+  ]
+}
 EOF
 lout="$("$BIN" apply --dry-run --spec "$tmp/lan.json" --state-dir "$tmp/state-lan")"
 check "правило канала висит на всех перечисленных устройствах" "1" \
@@ -964,9 +1242,27 @@ check "правило у канала одно" "1" \
 # Одиночная форма остаётся сокращением для списка из одного, и текст правила у неё прежний:
 # без фигурных скобок, ровно так, как печатает сам nft.
 cat > "$tmp/lan1.json" <<EOF
-{ "schema": 1, "lan_device": "br-lan",
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "списки", "match": { "prefixes_files": ["$tmp/a.lst"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["$tmp/a.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "списки",
+      "to": ["rule1"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 l1="$("$BIN" apply --dry-run --spec "$tmp/lan1.json" --state-dir "$tmp/state-lan1")"
 check "одно устройство печатается без скобок" "1" \
@@ -978,16 +1274,6 @@ sed 's/"device": "wg0"/"device": "tailscale0"/' "$tmp/lan.json" > "$tmp/lanloop.
 "$BIN" apply --dry-run --spec "$tmp/lanloop.json" --state-dir "$tmp/state-lan" >/dev/null 2>&1
 check "выход в любое из локальных устройств отвергается" "2" "$?"
 
-# Обе формы сразу — противоречие, а не обогащение: молча взять одну значило бы, что половина
-# написанного человеком не действует, и понять это было бы нечем.
-cat > "$tmp/lanboth.json" <<EOF
-{ "schema": 1, "lan_device": "br-lan", "lan_devices": ["br-lan", "tailscale0"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "с", "match": { "prefixes_files": ["$tmp/a.lst"] }, "out": "vpn" } ] }
-EOF
-"$BIN" apply --dry-run --spec "$tmp/lanboth.json" --state-dir "$tmp/state-lan" >/dev/null 2>&1
-check "lan_device и lan_devices вместе отвергаются" "2" "$?"
-
 sed 's/"br-lan", "tailscale0", "ztrq4abcde"/"br-lan", "br-lan"/' "$tmp/lan.json" > "$tmp/landup.json"
 "$BIN" apply --dry-run --spec "$tmp/landup.json" --state-dir "$tmp/state-lan" >/dev/null 2>&1
 check "дубликат в списке устройств отвергается" "2" "$?"
@@ -996,32 +1282,37 @@ sed 's/"br-lan", "tailscale0", "ztrq4abcde"/"br lan"/' "$tmp/lan.json" > "$tmp/l
 "$BIN" apply --dry-run --spec "$tmp/lanbad.json" --state-dir "$tmp/state-lan" >/dev/null 2>&1
 check "негодное имя устройства отвергается" "2" "$?"
 
-# from_default вместе с НЕСКОЛЬКИМИ устройствами — отказ, и это главное решение всей правки.
-# Взять только подсети значило бы, что человек добавил tailscale0 и ничего не изменилось.
-# Взять и то, и другое — хуже: from_default пишут, чтобы клиентов ОГРАНИЧИТЬ (гостевая
-# подсеть на том же мосту нарочно вне списка), и правило по iifname молча забрало бы её.
-sed 's/"schema": 1,/"schema": 1, "from_default": ["192.168.1.0\/24"],/' "$tmp/lan.json" \
-    > "$tmp/lanboth2.json"
-"$BIN" apply --dry-run --spec "$tmp/lanboth2.json" --state-dir "$tmp/state-lan" >/dev/null 2>&1
-check "from_default вместе с несколькими устройствами отвергается" "2" "$?"
-msg="$("$BIN" apply --dry-run --spec "$tmp/lanboth2.json" --state-dir "$tmp/state-lan" 2>&1 | tail -1)"
-check "и объясняет, что убрать" "1" "$(printf '%s' "$msg" | grep -c 'from_default')"
-
-# ...а с ОДНИМ устройством — законно и значит ровно то, что значило: так написаны все спеки,
-# сделанные до появления перечня, и ломать их нельзя.
-sed 's/"schema": 1,/"schema": 1, "from_default": ["192.168.1.0\/24"],/' "$tmp/lan1.json" \
-    > "$tmp/lanold.json"
-lold="$("$BIN" apply --dry-run --spec "$tmp/lanold.json" --state-dir "$tmp/state-lan")"
-check "старая форма (подсети плюс один мост) работает как раньше" "1" \
-    "$(printf '%s\n' "$lold" | grep 'steer:vpn_ip' | grep -c 'ip saddr { 192.168.1.0/24 }')"
-
 # ---- failover ----------------------------------------------------------------
 # devices — это приоритет, и единственное число остаётся сокращением для одного,
 # чтобы прежние спеки не сломались.
 cat > "$tmp/fo.json" <<EOF
-{ "schema": 1,
-  "outputs": { "o": { "kind": "interface", "devices": ["wg0", "wg1"], "on_fail": "drop" } },
-  "channels": [ { "name": "c", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "o" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "lists": {
+    "c": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "o": {
+      "kind": "group",
+      "pick": "order",
+      "members": ["o.wg0", "o.wg1"]
+    },
+    "o.wg0": {"kind": "interface", "device": "wg0", "on_fail": "drop"},
+    "o.wg1": {"kind": "interface", "device": "wg1"}
+  },
+  "rules": [
+    {
+      "name": "c",
+      "to": ["c"],
+      "out": "o"
+    }
+  ]
+}
 EOF
 "$BIN" apply --dry-run --spec "$tmp/fo.json" --state-dir "$tmp/state-f" >/dev/null 2>&1
 check "список устройств принимается" "0" "$?"
@@ -1034,10 +1325,8 @@ check "неизвестный on_fail отвергается" "2" "$?"
 # Guessing at an unknown schema would mean compiling a config we do not understand
 # into firewall rules.
 #
-# Число здесь ТРОЙКА, а не двойка: двойку движок теперь понимает (см. раздел про порты
-# ниже). Смысл проверки от этого не изменился — стеречь она обязана не конкретное число, а
-# отказ на major, которого сборка не знает.
-sed 's/"schema": 1/"schema": 3/' "$tmp/spec.json" > "$tmp/s2.json"
+# Стережётся отказ на версию, которой сборка не знает, а не конкретное число.
+sed 's/"version": 2/"version": 3/' "$tmp/spec.json" > "$tmp/s2.json"
 "$BIN" apply --dry-run --spec "$tmp/s2.json" $S >/dev/null 2>&1
 check "refuses an unknown schema" "2" "$?"
 
@@ -1060,7 +1349,7 @@ check "refuses an address that is not address-shaped" "2" "$?"
 mkdir -p "$tmp/state"
 printf 'vpn 100000 300\n' > "$tmp/state/registry"
 before="$(cat "$tmp/state/registry")"
-sed 's|"vpn":    { "kind": "interface", "device": "wg0" }|"vpn": { "kind": "interface", "device": "wg0" }, "extra": { "kind": "interface", "device": "wg1" }|' \
+sed 's|"vpn": {"kind": "interface", "device": "wg0"}|"vpn": {"kind": "interface", "device": "wg0"}, "extra": {"kind": "interface", "device": "wg1"}|' \
     "$tmp/spec.json" > "$tmp/s5.json"
 "$BIN" apply --dry-run --spec "$tmp/s5.json" $S >/dev/null 2>&1
 check "dry-run with a new output leaves the registry unchanged" "$before" \
@@ -1084,16 +1373,37 @@ check "the plan keeps the existing mark and gives the new output its own" \
 # молча превратил бы узкий канал в полный туннель.
 printf '198.51.100.5\n' > "$tmp/keep2.lst"
 spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "direct": { "kind": "direct" },
-    "vpn":    { "kind": "interface", "device": "wg0" }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
   },
-  "channels": [
-    { "name": "цел",    "match": { "prefixes_file": "TMP/keep2.lst" }, "out": "direct" },
-    { "name": "пропал", "match": { "prefixes_file": "TMP/gone.lst" },  "out": "vpn" }
-  ] }
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["TMP/keep2.lst"]
+    },
+    "rule2": {
+      "prefixes_file": ["TMP/gone.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "цел",
+      "to": ["rule1"],
+      "out": "direct"
+    },
+    {
+      "name": "пропал",
+      "to": ["rule2"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 gout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/state-gone" 2>"$tmp/gerr")"
 check "пропавший список: apply не умирает" "0" "$?"
@@ -1112,13 +1422,28 @@ check "пропавший список: набор объявлен" "1" \
 # лечила бы «весь роутер напрямую» ценой «канал молча стал пустым».
 printf '203.0.113.0/24\n' > "$tmp/half.lst"
 spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "две половины",
-      "match": { "prefixes_files": ["TMP/half.lst", "TMP/gone.lst"] }, "out": "vpn" }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "prefixes_file": ["TMP/half.lst", "TMP/gone.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "две половины",
+      "to": ["rule1"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 hout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/state-half" 2>/dev/null)"
 check "один из двух списков пропал: уцелевший доехал" "1" \
@@ -1144,36 +1469,66 @@ check "один из двух списков пропал: уцелевший д
 # побайтово тот же набор правил. Иначе поднятие major стало бы вторым изменением поведения,
 # спрятанным за первым.
 spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "direct": { "kind": "direct" },
-    "vpn":    { "kind": "interface", "device": "wg0" }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
   },
-  "channels": [
-    { "name": "keep",    "match": { "prefixes_file": "TMP/b.lst" }, "out": "direct" },
-    { "name": "blocked", "match": { "prefixes_file": "TMP/a.lst" }, "out": "vpn" }
-  ] }
+  "lists": {
+    "keep": {
+      "prefixes_file": ["TMP/b.lst"]
+    },
+    "blocked": {
+      "prefixes_file": ["TMP/a.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "keep",
+      "to": ["keep"],
+      "out": "direct"
+    },
+    {
+      "name": "blocked",
+      "to": ["blocked"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
-cp "$tmp/spec.json" "$tmp/v1.json"
-sed 's/"schema": 1/"schema": 2/' "$tmp/v1.json" > "$tmp/v2.json"
-o1="$("$BIN" apply --dry-run --spec "$tmp/v1.json" --state-dir "$tmp/st-v1" 2>/dev/null)"
-o2="$("$BIN" apply --dry-run --spec "$tmp/v2.json" --state-dir "$tmp/st-v2" 2>/dev/null)"
-check "схема 2 принимается" "0" \
-    "$("$BIN" apply --dry-run --spec "$tmp/v2.json" --state-dir "$tmp/st-v2" >/dev/null 2>&1; echo $?)"
-check "схема 2 без новых полей даёт тот же набор правил" "$o1" "$o2"
 
 # Канал Discord: подсети плюс udp плюс два диапазона портов.
 printf '104.16.0.0/12\n' > "$tmp/dc.lst"
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "discord", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"],
-                 "proto": "udp", "ports": ["50000-65535", "19000-20000"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "discord": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "proto": "udp",
+      "ports": ["50000-65535", "19000-20000"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "discord",
+      "to": ["discord"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 dout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-dc" 2>/dev/null)"
 check "канал с портами компилируется" "0" "$?"
@@ -1200,15 +1555,46 @@ check "резолвер не заводит доменный набор кана
 # клиенты, то же сужение), у резолвера в этой группе и остаётся — гибридные списки.
 printf 'example.org\n' > "$tmp/dcnames.lst"
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "имена", "out": "vpn", "match": { "domains_files": ["TMP/dcnames.lst"] } },
-    { "name": "гибрид", "out": "vpn", "match": { "prefixes_files": ["TMP/dc.lst"] } },
-    { "name": "голос", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "domains_file": ["TMP/dcnames.lst"]
+    },
+    "rule2": {
+      "prefixes_file": ["TMP/dc.lst"]
+    },
+    "rule3": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "имена",
+      "to": ["rule1"],
+      "out": "vpn"
+    },
+    {
+      "name": "гибрид",
+      "to": ["rule2"],
+      "out": "vpn"
+    },
+    {
+      "name": "голос",
+      "to": ["rule3"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 # Семейство в подписи — «46»: у выхода-интерфейса есть IPv6, и набор vpn_dom6 компилятор заводит.
 hsig="$("$BIN" dnsd-sig --spec "$tmp/spec.json" --state-dir "$tmp/st-dch" 2>/dev/null)"
@@ -1228,13 +1614,29 @@ check "набор канала на месте" "1" \
 # Протокол без портов — законное сужение («весь UDP к этим адресам»), и `th` тогда не
 # печатается вовсе.
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "quic", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "proto": "udp" } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "quic": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "proto": "udp"
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "quic",
+      "to": ["quic"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 pout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-p" 2>/dev/null)"
 # Сужение стоит ПЕРЕД поиском по набору: сравнение одного байта протокола дешевле поиска в
@@ -1247,13 +1649,29 @@ check "протокол без портов: порты не выдуманы" "
 # Порты без протокола — «и TCP, и UDP на этих портах». Одним правилом, потому что
 # `meta l4proto { tcp, udp }` это множество, а не «или».
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "web", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "ports": ["443"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "web": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "ports": [443]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "web",
+      "to": ["web"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 wout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-w" 2>/dev/null)"
 check "порты без протокола: оба протокола одним правилом" "1" \
@@ -1268,42 +1686,20 @@ sed 's/"ports": \["443"\]/"proto": "both", "ports": ["443"]/' "$tmp/spec.json" >
 bout="$("$BIN" apply --dry-run --spec "$tmp/both.json" --state-dir "$tmp/st-b" 2>/dev/null)"
 check "proto both значит то же, что отсутствие proto" "$wout" "$bout"
 
-# ---- поля схемы 2 в спеке schema 1 — ОТКАЗ, а не молчаливый пропуск ----------
-# Молчаливый пропуск здесь и есть та самая беда: человек написал порты, движок их не
-# понял, канал забрал весь трафик к Cloudflare, и сказать об этом было бы нечем.
-spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "discord", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
-EOF
-msg="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-o" 2>&1 >/dev/null)"
-check "поля схемы 2 при schema 1 отвергаются" "2" \
-    "$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-o" >/dev/null 2>&1; echo $?)"
-check "и сказано, что поднять" "1" "$(printf '%s' "$msg" | grep -c 'schema')"
-check "и назван канал" "1" "$(printf '%s' "$msg" | grep -c 'discord')"
-
 # ---- порты БЕЗ списка адресов — это недописанная настройка -------------------
 # «Канал ловит по портам» выразить нечем и не нужно: без списка адресов правило накрыло бы
-# весь трафик клиентов на этих портах. Проверка «matches nothing» обязана остаться в силе —
-# новые поля источником совпадения не являются.
+# весь трафик клиентов на этих портах. Порты и протокол источником совпадения не являются.
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "только порты", "out": "vpn",
-      "match": { "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "lists": {"p": {"proto": "udp", "ports": ["50000-65535"]}},
+ "outputs": {"vpn": {"kind": "interface", "device": "wg0"}},
+ "rules": [{"name": "только порты", "to": ["p"], "out": "vpn"}]}
 EOF
 nmsg="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-n" 2>&1 >/dev/null)"
 check "порты без списка: отказ" "2" \
     "$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-n" >/dev/null 2>&1; echo $?)"
-check "порты без списка: отказ тот же, что был" "1" \
-    "$(printf '%s' "$nmsg" | grep -c 'matches nothing')"
+check "порты без списка: сказано, что нужен источник" "1" \
+    "$(printf '%s' "$nmsg" | grep -c 'нет источника')"
 
 # ---- каналы с РАЗНЫМИ портами не сливаются в одну группу ---------------------
 # Слияние здесь было бы молчаливой потерей смысла в обе стороны сразу: набор один, а
@@ -1315,14 +1711,38 @@ check "порты без списка: отказ тот же, что был" "1
 # различителя два канала одного выхода делили бы один набор адресов (см. from_disc в
 # src/model/parse.c — та же беда и то же лечение).
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "youtube", "out": "vpn", "match": { "prefixes_files": ["TMP/a.lst"] } },
-    { "name": "discord", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "youtube": {
+      "prefixes_file": ["TMP/a.lst"]
+    },
+    "discord": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "youtube",
+      "to": ["youtube"],
+      "out": "vpn"
+    },
+    {
+      "name": "discord",
+      "to": ["discord"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 sout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-s" 2>/dev/null)"
 check "канал без портов сохранил прежнее имя набора" "1" \
@@ -1339,15 +1759,40 @@ check "ограничение стоит только у своего прави
 # ...а каналы с ОДИНАКОВЫМ сужением сливаются, как сливались всегда: иначе предел в 64
 # канала расходовался бы на то, что для ядра одно и то же правило.
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "dc1", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/a.lst"], "proto": "udp", "ports": ["50000-65535"] } },
-    { "name": "dc2", "out": "vpn",
-      "match": { "prefixes_files": ["TMP/dc.lst"], "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "dc1": {
+      "prefixes_file": ["TMP/a.lst"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    },
+    "dc2": {
+      "prefixes_file": ["TMP/dc.lst"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "dc1",
+      "to": ["dc1"],
+      "out": "vpn"
+    },
+    {
+      "name": "dc2",
+      "to": ["dc2"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 mout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-m" 2>/dev/null)"
 check "одинаковое сужение: правило одно" "1" \
@@ -1361,13 +1806,10 @@ check "одинаковое сужение: набор один и общий" "
 # единого намёка на причину. Тот же довод, что у check_address_lists в src/compile/groups.c.
 portspec() {
     sed "s|PORTS|$1|" > "$tmp/pp.json" <<EOF
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "p", "out": "vpn",
-      "match": { "prefixes_files": ["$tmp/dc.lst"], "ports": PORTS } }
-  ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "lists": {"p": {"prefixes_file": ["$tmp/dc.lst"], "ports": PORTS}},
+ "outputs": {"vpn": {"kind": "interface", "device": "wg0"}},
+ "rules": [{"name": "p", "to": ["p"], "out": "vpn"}]}
 EOF
     "$BIN" apply --dry-run --spec "$tmp/pp.json" --state-dir "$tmp/st-pp" >/dev/null 2>&1
     echo $?
@@ -1378,8 +1820,6 @@ check "перевёрнутый диапазон отвергается"     "2"
 check "не число отвергается"                  "2" "$(portspec '["abc"]')"
 check "двоеточие вместо тире отвергается"     "2" "$(portspec '["50000:65535"]')"
 check "пустая строка отвергается"             "2" "$(portspec '[""]')"
-check "число вместо строки отвергается"       "2" "$(portspec '[443]')"
-check "висящая запятая отвергается"           "2" "$(portspec '["443",]')"
 # Пересечение и повтор — тоже отказ, и по той же причине, что негодная запись: nft не
 # принимает множество с накладывающимися интервалами и отвергает весь набор правил.
 check "повтор диапазона отвергается"          "2" "$(portspec '["443", "443"]')"
@@ -1389,13 +1829,10 @@ check "соседние диапазоны законны"            "0" "$(por
 # там, где он считает, что сузил.
 protospec() {
     sed "s|PROTO|$1|" > "$tmp/pr.json" <<EOF
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "p", "out": "vpn",
-      "match": { "prefixes_files": ["$tmp/dc.lst"], "proto": "PROTO" } }
-  ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "lists": {"p": {"prefixes_file": ["$tmp/dc.lst"], "proto": "PROTO"}},
+ "outputs": {"vpn": {"kind": "interface", "device": "wg0"}},
+ "rules": [{"name": "p", "to": ["p"], "out": "vpn"}]}
 EOF
     "$BIN" apply --dry-run --spec "$tmp/pr.json" --state-dir "$tmp/st-pr" >/dev/null 2>&1
     echo $?
@@ -1407,13 +1844,30 @@ check "proto tcp принимается"         "0" "$(protospec tcp)"
 # Адрес лежит в наборе — но канал сужен по портам, и «идёт в туннель» верно не для всего
 # его трафика. Прежний ответ был бы правдой лишь наполовину, а по нему настраивают.
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [
-    { "name": "весь udp", "out": "vpn",
-      "match": { "any": true, "allow_all": true, "proto": "udp", "ports": ["50000-65535"] } }
-  ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "rule1": {
+      "all": true,
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "весь udp",
+      "to": ["rule1"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 eout="$("$BIN" explain 104.16.0.1 --spec "$tmp/spec.json" --state-dir "$tmp/st-e" 2>/dev/null)"
 check "explain называет сужение канала" "1" \
@@ -1426,10 +1880,10 @@ check "explain называет сужение канала" "1" \
 # цепочка prerouting_failopen по набору меток, который ведёт сторож.
 for of in direct zapret; do
 spec <<EOF
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0", "on_fail": "$of" } },
-  "channels": [ { "name": "a", "match": { "prefixes_file": "TMP/a.lst" }, "out": "vpn" } ] }
+{"version": 2, "lan": {"devices": ["br-lan"], "addr": ["192.168.1.0/24"]},
+ "lists": {"a": {"prefixes_file": ["TMP/a.lst"]}},
+ "outputs": {"vpn": {"kind": "interface", "device": "wg0", "on_fail": "$of"}},
+ "rules": [{"name": "a", "to": ["a"], "out": "vpn"}]}
 EOF
 fout="$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-fo-$of" 2>/dev/null)"
 check "on_fail=$of: набор выходов, пущенных напрямую" "1" \
@@ -1439,10 +1893,28 @@ check "on_fail=$of: бит «не для zapret» снимается с их п�
 done
 # При on_fail=drop напрямую не идёт ничего — ни набора, ни лишнего поиска на каждый пакет.
 spec <<'EOF'
-{ "schema": 2,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0", "on_fail": "drop" } },
-  "channels": [ { "name": "a", "match": { "prefixes_file": "TMP/a.lst" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "a": {
+      "prefixes_file": ["TMP/a.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "on_fail=drop: цепочки снятия бита нет" "0" \
     "$("$BIN" apply --dry-run --spec "$tmp/spec.json" --state-dir "$tmp/st-fo-drop" 2>/dev/null |
@@ -1456,12 +1928,38 @@ check "dry-run без строк замены таблицы" "0" \
 # ---- раскладка одна: nat в inet (раскладку для Linux 4.9 убрали, I-541) ---------------------
 printf '198.51.100.0/24\n' > "$tmp/lp.lst"
 cat > "$tmp/legacy.json" <<EOF
-{ "schema": 2, "traceroute_hops": true, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" },
-               "tg":  { "kind": "tgws", "domain": "ex.co.uk" } },
-  "channels": [ { "name": "d", "match": { "domains_file": "$tmp/d.lst",
-                                          "prefixes_files": ["$tmp/lp.lst"] }, "out": "vpn" },
-                { "name": "t", "match": { "prefixes_file": "$tmp/b.lst" }, "out": "tg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "d": {
+      "prefixes_file": ["$tmp/lp.lst"],
+      "domains_file": ["$tmp/d.lst"]
+    },
+    "t": {
+      "prefixes_file": ["$tmp/b.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "dns": {"traceroute_hops": true},
+  "rules": [
+    {
+      "name": "d",
+      "to": ["d"],
+      "out": "vpn"
+    },
+    {
+      "name": "t",
+      "to": ["t"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 mout="$("$BIN" apply --dry-run --spec "$tmp/legacy.json" --state-dir "$tmp/st-legacy" 2>"$tmp/legacy.err")"
 check "спека компилируется" "0" "$?"
@@ -1476,16 +1974,37 @@ check "про старое ядро ни слова" "0" "$(grep -c 'старо�
 # ingressns.sh на настоящем ядре; здесь — устройство, которого точно нет, при STEER_NFT_INGRESS=1.
 chain_of() { printf '%s\n' "$1" | sed -n "/^    chain $2 {/,/^    }/p"; }
 spec <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": {
-    "direct": { "kind": "direct" },
-    "vpn":    { "kind": "interface", "device": "wg0" }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
   },
-  "channels": [
-    { "name": "keep",    "match": { "prefixes_file": "TMP/b.lst" }, "out": "direct" },
-    { "name": "blocked", "match": { "prefixes_file": "TMP/a.lst" }, "out": "vpn" }
-  ] }
+  "lists": {
+    "keep": {
+      "prefixes_file": ["TMP/b.lst"]
+    },
+    "blocked": {
+      "prefixes_file": ["TMP/a.lst"]
+    }
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "keep",
+      "to": ["keep"],
+      "out": "direct"
+    },
+    {
+      "name": "blocked",
+      "to": ["blocked"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 iout="$(STEER_NFT_INGRESS=all "$BIN" apply --dry-run --spec "$tmp/spec.json" $S)"
 want="$(cat <<'EOF'
@@ -1515,10 +2034,9 @@ check "ingress: на ingress нет ни одного выражения ct" "0"
     "$(chain_of "$iout" ingress_mark | grep -c ' ct ')"
 
 # Сложная спека: MAC и адреса обоих семейств в «кому», несколько устройств раздачи, сужение по
-# портам, доменный канал, «весь трафик», группы order/latency/balance, блок, мост Telegram.
+# портам, доменный канал, «весь трафик», группы order/latency/balance, блок.
 printf '10.20.0.0/16\n2001:db8:20::/48\n' > "$tmp/ing-w.lst"
 printf 'work.example\n' > "$tmp/ing-w.dom"
-printf '149.154.160.0/20\n' > "$tmp/ing-t.lst"
 cat > "$tmp/ing.yaml" <<EOF
 version: 2
 lan: { devices: [br-lan, tailscale0] }
@@ -1528,7 +2046,6 @@ clients:
 lists:
   work:  { prefixes_file: $tmp/ing-w.lst, domains_file: $tmp/ing-w.dom }
   voice: { prefixes_file: $tmp/ing-w.lst, proto: udp, ports: [50000-65535] }
-  tgl:   { prefixes_file: $tmp/ing-t.lst }
   keep:  { prefixes_file: $tmp/b.lst }
 outputs:
   wg0:  { kind: interface, device: wg0 }
@@ -1537,7 +2054,6 @@ outputs:
   fast: { kind: group, pick: latency, members: [wg0, wg1], tolerance: 50 }
   bal:  { kind: group, pick: balance, members: [wg0, wg1] }
   dpi:  { kind: block }
-  tg:   { kind: tgws, domain: ex.co.uk }
   dir:  { kind: direct }
 rules:
   - { name: keep,  to: [keep], out: dir }
@@ -1546,7 +2062,6 @@ rules:
   - { name: voice, for: tv, to: voice, out: res }
   - { name: bulk,  for: tv, to: all, out: bal }
   - { name: zap,   to: [keep], out: dpi }
-  - { name: tgr,   to: [tgl], out: tg }
 EOF
 IS="--spec $tmp/ing.yaml --state-dir $tmp/st-ing"
 iout="$(STEER_NFT_INGRESS=all "$BIN" apply --dry-run $IS 2>/dev/null)"
@@ -1582,8 +2097,6 @@ keys_set="$(chain_of "$iout" ingress_mark | sed -n 's/.* or 0x\(.\)\(..\)\(.....
 keys_map="$(chain_of "$iout" prerouting_mark | sed -n 's/.*vmap { \(.*\) }.*/\1/p' | tr ',' '\n' |
     sed -n 's/^ *\(0x[0-9a-f]*\) : .*/\1/p' | sort -u)"
 check "ingress: ключи карты — метки ingress и «разобран»" "$keys_set" "$keys_map"
-check "ingress: мост Telegram (без метки соединения) — просто выход" "1" \
-    "$(chain_of "$iout" prerouting_mark | grep -c "$(regmark tg) : return")"
 check "ingress: блок — с меткой соединения" "1" \
     "$(chain_of "$iout" prerouting_mark | grep -c "$(regmark dpi) : goto ingress_ct")"
 

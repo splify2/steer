@@ -50,7 +50,7 @@ nft add map inet steer fakeip '{ type ipv4_addr : ipv4_addr; }'
 
 tmp="$(mktemp -d)"
 trap 'kill ${DPID:-0} ${UPID:-0} ${MPID:-0} ${DPID6:-0} ${UPID6:-0} ${DPID8:-0} ${DPID11:-0} 2>/dev/null; rm -rf "$tmp"' EXIT
-# Выход без IPv6 в фикстурах — мост Telegram (kind: tgws), вид плагина tgws: каталог плагинов дерева.
+# Выход без IPv6 в фикстурах — interface с ipv6: off. Виды плагинов — из каталога плагинов дерева.
 sh tests/plugroot.sh "$tmp/plugins" "${BUILD:-build}" >/dev/null || { echo "dnsnft: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 
@@ -109,9 +109,9 @@ PY
 
 printf 'example.com\nmoved.net\nfail.io\nstay.org\nperm.io\nwin.io\nwin2.io\n' > "$tmp/d.lst"
 printf 'bind.io\nidle.io\nzero.io\nheal.io\nvictim.io\npre.io\npa.io\npb.io\npc.io\npc2.io\n' >> "$tmp/d.lst"
-printf '{"schema":1,"from_default":["127.0.0.0/8"],'\
+printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":{"c":{"domains_file":["%s/d.lst"]}},'\
 '"outputs":{"direct":{"kind":"direct"},"vpn":{"kind":"interface","device":"lo"}},'\
-'"channels":[{"name":"c","match":{"domains_files":["%s/d.lst"],"mode":"fakeip"},"out":"vpn"}]}' \
+'"rules":[{"name":"c","to":["c"],"out":"vpn"}]}' \
     "$tmp" > "$tmp/spec.json"
 
 echo 203.0.113.1 > "$tmp/ip"
@@ -249,7 +249,6 @@ kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
 #  f. Набор правил заменён, затем HUP — поддельные адреса обоих семейств снова в наборах каналов.
 #  g. То же для real-ip: настоящие адреса обоих семейств снова в наборах канала — со сроком, и срок
 #     — оставшийся, а не TTL ответа заново (память резолвера, src/dnsd/realip.c).
-#  h. Та же спека записью v1 — на AAAA имён правил пустой ответ (всё выше — спека v2).
 nft add table inet steer
 nft add map inet steer fakeip '{ type ipv4_addr : ipv4_addr; }'
 nft add map inet steer fakeip6 '{ type ipv6_addr : ipv6_addr; }'
@@ -292,21 +291,14 @@ PY
 printf 'v6.io\nv6b.io\n' > "$tmp/d6.lst"
 printf 'r6.io\n' > "$tmp/r6.lst"
 printf 't4.io\n' > "$tmp/t4.lst"
-# Та же спека записью v1 — ниже, в «h»: ответы те же (перевод v1 → v2 IPv6 не отнимает).
 printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},'\
 '"lists":{"c6":{"domains_file":"%s/d6.lst"},"r6":{"domains_file":"%s/r6.lst"},'\
 '"t4":{"domains_file":"%s/t4.lst"}},'\
-'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"tgws","domain":"example.com"}},'\
+'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"interface","device":"lo","ipv6":"off"}},'\
 '"rules":[{"name":"c6","to":"c6","out":"vpn"},'\
 '{"name":"r6","to":"r6","out":"vpn","resolve":"realip"},'\
 '{"name":"t4","to":"t4","out":"tg"}]}' \
     "$tmp" "$tmp" "$tmp" > "$tmp/spec6.json"
-printf '{"schema":1,"from_default":["127.0.0.0/8"],'\
-'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"tgws","domain":"example.com"}},'\
-'"channels":[{"name":"c6","match":{"domains_files":["%s/d6.lst"]},"out":"vpn"},'\
-'{"name":"r6","match":{"domains_files":["%s/r6.lst"],"mode":"realip"},"out":"vpn"},'\
-'{"name":"t4","match":{"domains_files":["%s/t4.lst"]},"out":"tg"}]}' \
-    "$tmp" "$tmp" "$tmp" > "$tmp/spec6v1.json"
 tab6="$("$BIN" dnsd-table --spec "$tmp/spec6.json" 2>/dev/null)"
 set_c6="$(printf '%s\n' "$tab6" | awk -F'|' '$5 == "c6" { print $1 }')"
 set_r6="$(printf '%s\n' "$tab6" | awk -F'|' '$5 == "r6" { print $1 }')"
@@ -401,23 +393,6 @@ check "g. после HUP адрес IPv4 снова в наборе, срок о
     "$(left_of "$set_r6" 203.0.113.71 | grep -qx '[1-5]\{0,1\}[0-9]s' && echo yes || echo "no:$(left_of "$set_r6" 203.0.113.71)")"
 check "g. и адрес IPv6 — в наборе «<канал>6», срок оставшийся" "yes" \
     "$(left_of "${set_r6}6" 2001:db8:77::7 | grep -qx '[1-5]\{0,1\}[0-9]s' && echo yes || echo "no:$(left_of "${set_r6}6" 2001:db8:77::7)")"
-
-# h. Та же спека записью v1: перевод в модель IPv6 не отнимает — в таблице те же семейства, и на AAAA
-#    fake-IP- и real-ip-правила в выход с IPv6 отвечают, как у v2. Свой резолвер на своём порту и
-#    со своим каталогом состояния, рядом с первым.
-check "h. спека v1: в таблице те же семейства, что у v2" "46 46 4" \
-    "$("$BIN" dnsd-table --spec "$tmp/spec6v1.json" 2>/dev/null | awk -F'|' 'NF > 4 { printf "%s%s", s, $4; s = " " }')"
-LPORT7=15321
-mkdir -p "$tmp/state7"
-"$BIN" dnsd --spec "$tmp/spec6v1.json" --state-dir "$tmp/state7" \
-    --listen-port "$LPORT7" --upstream-port "$UPORT6" >> "$tmp/log7" 2>&1 & DPID7=$!
-sleep 1
-check "h. спека v1: AAAA fake-IP-правила — поддельный IPv6 из пула" "fdfe:dcba:9876::c612" \
-    "$(python3 "$tmp/client6.py" "$LPORT7" v6.io | sed 's/:[0-9a-f]*$//')"
-check "h. спека v1: AAAA real-ip-правила — настоящий адрес" "2001:db8:77::7" "$(python3 "$tmp/client6.py" "$LPORT7" r6.io)"
-check "h. спека v1: имя вне правил — настоящий AAAA" "2001:db8:77::7" \
-    "$(python3 "$tmp/client6.py" "$LPORT7" out.io)"
-kill "$DPID7" 2>/dev/null; wait "$DPID7" 2>/dev/null
 
 # --- 8. Привязка поддельного адреса к настоящему ---------------------------------------------
 # Свой резолвер: срок «адреса нет в ответах» — по умолчанию (полчаса), срок простоя имени — 2 с

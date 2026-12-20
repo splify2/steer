@@ -3,12 +3,12 @@
 #
 # Помощники здесь не настоящие: шов STEER_SUPERVISE_EXE подставляет скрипт, который
 # записывает «команда выход pid» и спит. Так видно ровно то, что делает супервизор, без сети,
-# туннелей и root. Выходы — с obfs: их помощника заводит плагин obfs (вид interface, помощник при obfs;
-# каталог плагинов стенда — tests/plugroot.sh).
+# туннелей и root. Выходы — socks плагина proxy: их помощника заводит плагин (каталог плагинов стенда —
+# tests/plugroot.sh).
 #
 # Что проверяется: по помощнику на выход с процессом; убитый помощник перезапускается; SIGHUP
 # после удаления выхода из спеки гасит его помощника и не трогает остальных; SIGHUP с
-# новым выходом поднимает его; SIGHUP со сменой параметров выхода (сервер обфускации)
+# новым выходом поднимает его; SIGHUP со сменой параметров выхода (подписка)
 # перезапускает его помощника сразу и не трогает соседей, а SIGHUP без изменений не трогает
 # никого; SIGTERM гасит всех и завершает супервизор; смена МЕТКИ цели via (цель пересоздана с тем
 # же именем) перезапускает помощника выхода через неё, а помощник получает каталог состояния
@@ -34,19 +34,20 @@ trap 'echo "stop \$2 \$\$" >> "$tmp/log"; sleep 2; exit 0' TERM
 while :; do sleep 1; done
 H
 chmod +x "$tmp/helper"
-spec() {   # spec ВЫХОД... — выходы с obfs; у выхода $CHG другой сервер обфускации
-    printf '{"schema":2,"from_default":["192.168.1.0/24"],"outputs":{' > "$tmp/spec.json"
+spec() {   # spec ВЫХОД... — выходы socks плагина proxy; у выхода $CHG другая подписка
+    printf 'socks5://127.0.0.1:1080#n\n' > "$tmp/s1.sub"
+    printf 'socks5://127.0.0.1:1081#n\n' > "$tmp/s2.sub"
+    printf '{"version":2,"lan":{"addr":["192.168.1.0/24"]},"outputs":{' > "$tmp/spec.json"
     sep=""
     for o in "$@"; do
-        srv=10.99.0.3:4443
-        [ "$o" = "${CHG:-}" ] && srv=10.99.0.4:4443
-        printf '%s"%s":{"kind":"interface","device":"wg%s","obfs":{"mode":"wg-over-tcp","server":"%s","listen":"127.0.0.1:5%s"}}' \
-            "$sep" "$o" "${#o}" "$srv" "$(printf '%04d' "${#o}")" >> "$tmp/spec.json"
+        sub="$tmp/s1.sub"
+        [ "$o" = "${CHG:-}" ] && sub="$tmp/s2.sub"
+        printf '%s"%s":{"kind":"tunnel","protocol":"socks","subscription":"%s"}' "$sep" "$o" "$sub" >> "$tmp/spec.json"
         sep=","
     done
-    printf '},"channels":[]}\n' >> "$tmp/spec.json"
+    printf '}}\n' >> "$tmp/spec.json"
 }
-running() { grep -c "^obfs $1 " "$tmp/log" 2>/dev/null; }
+running() { grep -c "^proxy $1 " "$tmp/log" 2>/dev/null; }
 # wait_for УСЛОВИЕ СЕК — ждать, пока shell-условие не станет истинным (вместо sleep на глаз:
 # под нагрузкой помощник гасится позже, чем через секунду).
 wait_for() {
@@ -58,7 +59,7 @@ wait_for() {
     return 1
 }
 alive() {  # alive ВЫХОД — жив ли его последний помощник
-    p="$(grep "^obfs $1 " "$tmp/log" | tail -1 | cut -d' ' -f3)"
+    p="$(grep "^proxy $1 " "$tmp/log" | tail -1 | cut -d' ' -f3)"
     [ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo yes || echo no
 }
 
@@ -69,12 +70,12 @@ sleep 1
 check "поднят помощник выхода a" "1" "$(running a)"
 check "поднят помощник выхода bb" "1" "$(running bb)"
 
-kill -KILL "$(grep '^obfs a ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
+kill -KILL "$(grep '^proxy a ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
 sleep 4
 check "убитый помощник: за 4 с ещё не перезапущен (пауза 5 с)" "1" "$(running a)"
 wait_for '[ "$(running a)" = 2 ]' 4
 check "убитый помощник перезапущен через 5 с" "2" "$(running a)"
-check "  и о перезапуске сказано" "1" "$(grep -c 'supervise: obfs a вышел' "$tmp/sup.err")"
+check "  и о перезапуске сказано" "1" "$(grep -c 'supervise: proxy a вышел' "$tmp/sup.err")"
 
 spec bb ccc
 kill -HUP $SUP
@@ -95,14 +96,14 @@ spec bb ccc
 kill -HUP $SUP
 sleep 0.3
 live=0
-for pid in $(grep '^obfs ccc ' "$tmp/log" | cut -d' ' -f3); do kill -0 "$pid" 2>/dev/null && live=$((live + 1)); done
+for pid in $(grep '^proxy ccc ' "$tmp/log" | cut -d' ' -f3); do kill -0 "$pid" 2>/dev/null && live=$((live + 1)); done
 check "возвращённый выход, пока прежний гаснет, — не второй экземпляр рядом" "1" "$live"
 wait_for '[ "$(running ccc)" = 2 ] && [ "$(alive ccc)" = yes ]' 10
 check "  и после выхода прежнего поднят заново" "2 yes" "$(running ccc) $(alive ccc)"
 
 # Сменился сервер обфускации у bb: его помощник перезапускается — сразу после выхода прежнего
 # (тот гаснет две секунды), а не через пятисекундную паузу упавшего; ccc не тронут.
-bb_pid="$(grep '^obfs bb ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
+bb_pid="$(grep '^proxy bb ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
 CHG=bb spec bb ccc
 kill -HUP $SUP
 wait_for '[ "$(running bb)" = 2 ]' 4
@@ -110,7 +111,7 @@ check "SIGHUP: параметры bb изменились — помощник �
     "$(running bb) $(alive bb)"
 check "  прежний помощник bb погашен" "no" "$(kill -0 "$bb_pid" 2>/dev/null && echo yes || echo no)"
 check "  ccc не тронут" "2 yes" "$(running ccc) $(alive ccc)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: obfs bb — параметры выхода изменились' "$tmp/sup.err")"
+check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy bb — параметры выхода изменились' "$tmp/sup.err")"
 # Та же спека ещё раз: подпись та же — никого не трогать.
 kill -HUP $SUP
 sleep 3
@@ -133,9 +134,9 @@ spec d
 STEER_SUPERVISE_EXE="$tmp/crash" "$BIN" supervise --spec "$tmp/spec.json" --state-dir "$tmp/st0" 2>"$tmp/crash.err" &
 SUP=$!
 sleep 12
-check "падающий сразу: к 12-й секунде два запуска (0 и 5 с)" "2" "$(grep -c '^obfs d ' "$tmp/crash.log")"
+check "падающий сразу: к 12-й секунде два запуска (0 и 5 с)" "2" "$(grep -c '^proxy d ' "$tmp/crash.log")"
 sleep 5
-check "  третий — через 10 с после второго" "3" "$(grep -c '^obfs d ' "$tmp/crash.log")"
+check "  третий — через 10 с после второго" "3" "$(grep -c '^proxy d ' "$tmp/crash.log")"
 check "  и пауза растёт в журнале: 5, затем 10 с" "1 1" \
     "$(grep -c 'через 5 с' "$tmp/crash.err") $(grep -c 'через 10 с' "$tmp/crash.err")"
 kill -TERM $SUP; wait $SUP 2>/dev/null
@@ -147,11 +148,17 @@ kill -TERM $SUP; wait $SUP 2>/dev/null
 st="$tmp/st"
 mkdir -p "$st"
 cat > "$tmp/via.json" <<EOF
-{"schema":2,"from_default":["192.168.1.0/24"],"outputs":{
- "t":{"kind":"interface","device":"wgt"},
- "a":{"kind":"interface","device":"wga","via":"t",
-      "obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5101"}}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "outputs": {
+    "t": {"kind": "interface", "device": "wgt"},
+    "a": {"kind": "tunnel", "protocol": "socks", "subscription": "$tmp/s1.sub", "over": "t"}
+  }
+}
 EOF
 : > "$tmp/log"
 STEER_SUPERVISE_EXE="$tmp/helper" "$BIN" supervise --spec "$tmp/via.json" --state-dir "$st" \
@@ -160,11 +167,11 @@ SUP=$!
 wait_for '[ "$(running a)" = 1 ]' 5
 check "via: помощник выхода a поднят" "1" "$(running a)"
 check "via: метки — из реестра каталога состояния супервизора" "1" "$(grep -c '^t ' "$st/registry" 2>/dev/null)"
-p="$(grep '^obfs a ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
+p="$(grep '^proxy a ' "$tmp/log" | tail -1 | cut -d' ' -f3)"
 # Помощник плагина узнаёт каталоги из {conf} (steer-api.md, 1.4): файл лежит в каталоге состояния
 # супервизора.
 check "via: помощник получил {conf} в каталоге состояния супервизора" "1" \
-    "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -c -- "--conf $st/plugin/obfs/a.json")"
+    "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -c -- "--conf $st/plugin/proxy/a.json")"
 kill -HUP $SUP
 sleep 2
 check "via: SIGHUP без изменений — помощник не перезапущен" "1 yes" "$(running a) $(alive a)"
@@ -172,7 +179,7 @@ sed -i 's/^t .*/t 500000 304/' "$st/registry"
 kill -HUP $SUP
 wait_for '[ "$(running a)" = 2 ] && [ "$(alive a)" = yes ]' 8
 check "via: у цели другая метка — помощник перезапущен" "2 yes" "$(running a) $(alive a)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: obfs a — параметры выхода изменились' "$tmp/via.err")"
+check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy a — параметры выхода изменились' "$tmp/via.err")"
 kill -TERM $SUP; wait $SUP 2>/dev/null
 
 rm -rf "$tmp"

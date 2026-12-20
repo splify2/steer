@@ -140,7 +140,20 @@ CONF
     set -- "$BIN" vless vl --conf "$W/vl.json"
 else
     cat > "$W/spec.json" <<SPEC
-{"schema":1,"outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$W/sub.txt","node":0}},"channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "vl": {
+      "kind": "tunnel",
+      "protocol": "vless",
+      "subscription": "$W/sub.txt",
+      "nodes": [0]
+    }
+  }
+}
 SPEC
     set -- "$BIN" vless vl --spec "$W/spec.json" --state-dir "$W/state"
 fi

@@ -48,9 +48,19 @@ elif [ "$RULE_TEST_MODE" = blackhole4 ]; then
     exec python3 -Bu /run/fixture/apply-blackhole4.py
 fi
 cat >/tmp/spec.json <<'EOF'
-{"schema":2,"from_default":["192.168.1.0/24"],
- "outputs":{"vpn":{"kind":"interface","device":"vpn0","on_fail":"drop","ipv6":"off"}},
- "channels":[{"name":"all","match":{"any":true,"allow_all":true},"out":"vpn"}]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "vpn0"}
+  },
+  "rules": [
+    {"name": "all", "to": "all", "out": "vpn"}
+  ]
+}
 EOF
 export STEER_NFT_TABLE=steer_fixture STEER_TEST_RULE_FAULT=/tmp/fault
 STEER_RULE_PREF=200 /run/fixture/steerd apply --spec /tmp/spec.json --state-dir /tmp/state \

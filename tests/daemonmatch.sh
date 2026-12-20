@@ -175,7 +175,7 @@ D="" DU="" SUB="" UP="" RPID=""
 trap 'kill $SUB $UP $RPID 2>/dev/null; [ -n "$D" ] && kill $D 2>/dev/null; rm -rf "$tmp"' EXIT
 
 # Ответчик: соседнее сетевое пространство, на lo — цели пробы сторожа (1.1.1.1, 8.8.8.8), к нему
-# три пары veth. sw1/sw2 — пул выхода vpn, sw3 — устройство выхода o с обфускацией.
+# три пары veth. sw1/sw2 — члены группы vpn, sw3 — свободное (выход o — туннель socks плагина proxy).
 unshare -n sleep 600 & RPID=$!
 sleep 0.3
 R() { nsenter -t "$RPID" -n "$@"; }
@@ -203,7 +203,9 @@ try:
     path = args[args.index("--conf") + 1]
     with open(path) as f:
         conf = json.load(f)
-    print(pid, conf["output"]["name"], conf["output"]["keys"]["obfs"]["server"], flush=True)
+    with open(conf["output"]["keys"]["subscription"]) as f:
+        server = f.readline().split("://", 1)[1].split("#", 1)[0]
+    print(pid, conf["output"]["name"], server, flush=True)
 except (ValueError, IndexError, OSError, KeyError, json.JSONDecodeError) as e:
     print("helper: cannot read --conf:", e, file=sys.stderr)
     sys.exit(1)
@@ -278,7 +280,8 @@ spec() {
         printf '  d: { domains_file: %s/d1.lst }\n' "$tmp"
         [ -n "${2:-}" ] && printf '  q: { prefixes_file: %s/p2.lst }\n'  "$tmp"
         printf 'outputs:\n  vpn: { kind: group, pick: order, members: [vpn.sw1, vpn.sw2] }\n'
-        printf '  o: { kind: interface, device: sw3, obfs: { server: %s, listen: 127.0.0.1:5101 } }\n' "$1"
+        printf 'socks5://%s#n\n' "$1" > "$tmp/o-$1.sub"
+        printf '  o: { kind: tunnel, protocol: socks, subscription: %s/o-%s.sub }\n' "$tmp" "$1"
         printf '  vpn.sw1: { kind: interface, device: sw1 }\n  vpn.sw2: { kind: interface, device: sw2 }\n'
         printf 'rules:\n  - { name: p, to: p, out: vpn }\n  - { name: d, to: d, out: o }\n'
         [ -n "${2:-}" ] && printf '  - { name: q, to: q, out: vpn }\n'
@@ -291,13 +294,13 @@ export STEER_SOCKET
 c() { "$BIN" "$@" $S; }                                  # клиент к демону стенда
 # Движок без демона — в своём /sys, как демон: иначе /sys/class/net показывал бы устройства хоста.
 local_status() { STEER_SOCKET="$tmp/nobody.sock" unshare -m sh -c "mount -t sysfs sysfs /sys && exec \"$BIN\" status $S"; }
-runs() { grep -c "^obfs $1 " "$tmp/log" 2>/dev/null || [ "$?" = 1 ]; }
-pid_of() { grep "^obfs $1 " "$tmp/log" 2>/dev/null | tail -1 | cut -d' ' -f3; }
+runs() { grep -c "^proxy $1 " "$tmp/log" 2>/dev/null || [ "$?" = 1 ]; }
+pid_of() { grep "^proxy $1 " "$tmp/log" 2>/dev/null | tail -1 | cut -d' ' -f3; }
 alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 helper_conf() {
     python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
-print(d["output"]["name"], d["output"]["keys"]["obfs"]["server"])' "$tmp/st/plugin/obfs/o.json" 2>/dev/null
+print(d["output"]["name"], open(d["output"]["keys"]["subscription"]).readline().split("://", 1)[1].split("#", 1)[0])' "$tmp/st/plugin/proxy/o.json" 2>/dev/null
 }
 helper_receipt() { awk -v pid="$1" '$1 == pid { n++; line=$0 } END { if (n == 1) print line }' "$tmp/helper-receipts" 2>/dev/null; }
 dev() { c status | j outputs.vpn.device; }
@@ -332,7 +335,7 @@ wait_for '[ "$(runs o)" = 1 ]' 5
 check "помощник-заглушка поднят демоном" "1" "$(runs o)"
 initial_pid="$(pid_of o)"
 check "  помощник жив и получил путь своей конфигурации" "yes" \
-    "$(alive "$initial_pid" && tr '\0' ' ' < "/proc/$initial_pid/cmdline" | grep -q -- "--conf $tmp/st/plugin/obfs/o.json" && echo yes || echo no)"
+    "$(alive "$initial_pid" && tr '\0' ' ' < "/proc/$initial_pid/cmdline" | grep -q -- "--conf $tmp/st/plugin/proxy/o.json" && echo yes || echo no)"
 check "  конфигурация помощника соответствует первому серверу" "o 10.99.0.3:4443" "$(helper_conf)"
 check "  первый помощник прочитал свой сервер при старте" "$initial_pid o 10.99.0.3:4443" \
     "$(helper_receipt "$initial_pid")"
@@ -409,7 +412,7 @@ wait_for '! alive "$po"' 5
 check "  старый PID остановлен, новый жив и отличается" "yes" \
     "$([ -n "$po" ] && [ -n "$pn" ] && [ "$po" != "$pn" ] && ! alive "$po" && alive "$pn" && echo yes || echo no)"
 check "  новый помощник получил конфигурацию нового сервера" "yes" \
-    "$(alive "$pn" && tr '\0' ' ' < "/proc/$pn/cmdline" | grep -q -- "--conf $tmp/st/plugin/obfs/o.json" && [ "$(helper_conf)" = 'o 10.99.0.4:4443' ] && echo yes || echo no)"
+    "$(alive "$pn" && tr '\0' ' ' < "/proc/$pn/cmdline" | grep -q -- "--conf $tmp/st/plugin/proxy/o.json" && [ "$(helper_conf)" = 'o 10.99.0.4:4443' ] && echo yes || echo no)"
 check "  новый помощник прочитал свой сервер при старте" "$pn o 10.99.0.4:4443" \
     "$(helper_receipt "$pn")"
 

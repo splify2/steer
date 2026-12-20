@@ -152,17 +152,19 @@ printf 'example.com\n' > "$tmp/d1.lst"
 printf 'example.org\n' > "$tmp/d2.lst"
 # spec ИМЯ [файл подсетей] [файлы доменов через запятую] — спека с выходом vpn на lo.
 spec() {
-    ch='{"name":"p","match":{"prefixes_files":["'"$2"'"]},"out":"vpn"}'
+    ls='"p":{"prefixes_file":["'"$2"'"]}'
+    ru='{"name":"p","to":["p"],"out":"vpn"}'
     if [ -n "${3:-}" ]; then
         dl=""; for f in $(echo "$3" | tr ',' ' '); do dl="$dl${dl:+,}\"$f\""; done
-        ch="$ch"',{"name":"'"${4:-d}"'","match":{"domains_files":['"$dl"'],"mode":"fakeip"},"out":"vpn"}'
+        ls="$ls"',"d":{"domains_file":['"$dl"']}'
+        ru="$ru"',{"name":"'"${4:-d}"'","to":["d"],"out":"vpn"}'
     fi
-    printf '{"schema":1,"from_default":["127.0.0.0/8"],"outputs":{"direct":{"kind":"direct"},'\
-'"vpn":{"kind":"interface","device":"lo"}},"channels":[%s]}\n' "$ch" > "$tmp/$1"
+    printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":{%s},"outputs":{"direct":{"kind":"direct"},'\
+'"vpn":{"kind":"interface","device":"lo"}},"rules":[%s]}\n' "$ls" "$ru" > "$tmp/$1"
 }
 spec A.json "$tmp/p1.lst"
 spec B.json "$tmp/p2.lst"
-printf '{"schema":1,"outputs":{"x":{"kind":"bogus"}},"channels":[]}\n' > "$tmp/bad.json"
+printf '{"version":2,"outputs":{"x":{"kind":"bogus"}}}\n' > "$tmp/bad.json"
 cp "$tmp/A.json" "$tmp/spec.json"
 
 # Без root стенд сам — чужой uid для сервера: пускаем его явно, как пустили бы отладку.
@@ -241,7 +243,7 @@ timeout 3 sh -c 'echo ok > "$1"' sh "$tmp/gate"
 wait "$qpid"
 mv "$tmp/bin/nft.orig" "$tmp/bin/nft"
 
-sed 's/"kind":"interface","device":"lo"/"kind":"vless","sub_file":"\/tmp\/fixture.json"/' "$tmp/A.json" > "$tmp/spec.json"
+sed 's/"kind":"interface","device":"lo"/"kind":"tunnel","protocol":"vless","subscription":"\/tmp\/fixture.json"/' "$tmp/A.json" > "$tmp/spec.json"
 serve 0
 mv "$tmp/p1.lst" "$tmp/p1.save"
 mkfifo "$tmp/p1.lst"
@@ -415,29 +417,29 @@ trap 'exit 0' TERM
 while :; do sleep 1; done
 H
 chmod +x "$tmp/helper"
-obfs_spec() {   # obfs_spec ВЫХОД... — спека супервизора с obfs у каждого выхода
-    printf '{"schema":2,"from_default":["192.168.1.0/24"],"outputs":{' > "$tmp/sup.json"
+helper_spec() {   # helper_spec ВЫХОД... — спека супервизора с помощником (socks плагина proxy) у каждого выхода
+    printf 'socks5://127.0.0.1:1080#n\n' > "$tmp/sup.sub"
+    printf '{"version":2,"lan":{"addr":["192.168.1.0/24"]},"outputs":{' > "$tmp/sup.json"
     sep=""
     for o in "$@"; do
-        printf '%s"%s":{"kind":"interface","device":"wg%s","obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5%s"}}' \
-            "$sep" "$o" "${#o}" "$(printf '%04d' "${#o}")" >> "$tmp/sup.json"
+        printf '%s"%s":{"kind":"tunnel","protocol":"socks","subscription":"%s"}' "$sep" "$o" "$tmp/sup.sub" >> "$tmp/sup.json"
         sep=","
     done
-    printf '},"channels":[]}\n' >> "$tmp/sup.json"
+    printf '}}\n' >> "$tmp/sup.json"
 }
 r="$(ctl reload)"
 check "reload без резолвера и супервизора: трогать некого" "0 none none" \
     "$(printf '%s' "$r" | j code) $(printf '%s' "$r" | j reload.dnsd) $(printf '%s' "$r" | j reload.outputs)"
-obfs_spec a
+helper_spec a
 STEER_SUPERVISE_EXE="$tmp/helper" "$BIN" supervise --spec "$tmp/sup.json" --state-dir "$tmp/state" 2>"$tmp/sup.err" &
 SUP=$!
-wait_for 'grep -q "^obfs a " "$tmp/helper.log" 2>/dev/null' 5
-obfs_spec a bb
+wait_for 'grep -q "^proxy a " "$tmp/helper.log" 2>/dev/null' 5
+helper_spec a bb
 r="$(ctl reload)"
 check "reload: супервизору послан SIGHUP" "hup" "$(printf '%s' "$r" | j reload.outputs)"
-wait_for 'grep -q "^obfs bb " "$tmp/helper.log" 2>/dev/null' 5
-check "  и он поднял выход, добавленный в спеку" "1" "$(grep -c '^obfs bb ' "$tmp/helper.log")"
-check "  а прежний не тронул" "1" "$(grep -c '^obfs a ' "$tmp/helper.log")"
+wait_for 'grep -q "^proxy bb " "$tmp/helper.log" 2>/dev/null' 5
+check "  и он поднял выход, добавленный в спеку" "1" "$(grep -c '^proxy bb ' "$tmp/helper.log")"
+check "  а прежний не тронул" "1" "$(grep -c '^proxy a ' "$tmp/helper.log")"
 kill "$SUP"; wait "$SUP" 2>/dev/null; SUP=""
 
 # ---- 7. файлы списков -------------------------------------------------------------------
@@ -572,13 +574,13 @@ wait_for 'grep -q "\"by\":\"reload\"" "$tmp/sub1.out"' 5
 check "subscribe: после reload — applied от reload" "1" \
     "$(grep -c '"ev":"applied","by":"reload"' "$tmp/sub1.out")"
 cp "$tmp/spec.json" "$tmp/spec.good"
-printf '{"schema":1,' > "$tmp/spec.json"
+printf '{"version":2,' > "$tmp/spec.json"
 r="$(ctl reload)"
 wait_for 'grep -q "spec-error" "$tmp/sub1.out"' 5
 check "reload негодной спеки: spec-error с причиной" "1" \
     "$(grep -c '^{"v":1,"ev":"spec-error","by":"reload","message":".\+"' "$tmp/sub1.out")"
-check "  и со словом отказа: code spec.v1_error и args" "1" \
-    "$(grep -c '^{"v":1,"ev":"spec-error","by":"reload","message":".\+","code":"spec.v1_error","args":{"1":".\+"}}$' "$tmp/sub1.out")"
+check "  и со словом отказа: code yaml.syntax и args" "1" \
+    "$(grep -c '^{"v":1,"ev":"spec-error","by":"reload","message":".\+","code":"yaml.syntax","args":{.\+}}$' "$tmp/sub1.out")"
 check "  а status отвечает по последней годной" "0 1" \
     "$(ctl status | j code) $(ctl status | j stdout | grep -c '"lists":1')"
 cp "$tmp/spec.good" "$tmp/spec.json"
@@ -823,8 +825,8 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
              ip route replace 198.51.101.0/24 via 10.9.2.2 dev sw2 2>/dev/null; }
     swgw
     mkdir -p "$tmp/wstate"
-    printf '{"schema":1,"outputs":{"vpn":{"kind":"interface","devices":["sw1","sw2"],"on_fail":"drop"}},'\
-'"channels":[{"name":"p","match":{"prefixes_files":["%s"]},"out":"vpn"}]}\n' "$tmp/p1.lst" > "$tmp/w.json"
+    printf '{"version":2,"lists":{"p":{"prefixes_file":["%s"]}},"outputs":{"vpn":{"kind":"group","pick":"order","members":["vpn.sw1","vpn.sw2"],"on_fail":"drop"},'\
+'"vpn.sw1":{"kind":"interface","device":"sw1"},"vpn.sw2":{"kind":"interface","device":"sw2"}},"rules":[{"name":"p","to":["p"],"out":"vpn"}]}\n' "$tmp/p1.lst" > "$tmp/w.json"
     WD="" WU="" WSUB=""
     # wserve ПЕРИОД [pid] — поднять демона-сторожа заново. С «pid» — ещё и в своём пространстве
     # PID: там номера процессов идут подряд, и по ним видно, запускал ли демон кого-нибудь.
@@ -870,14 +872,17 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
 
     # Устройство упало — событие netlink, через пять секунд внеочередной проход.
     ip link set sw1 down
-    wait_for 'grep -q "\"ev\":\"switched\"" "$tmp/wsub.out"' 12
-    check "сторож: устройство упало — подписчику switched с причиной" \
-        '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down"}' \
-        "$(grep '"ev":"switched"' "$tmp/wsub.out")"
+    wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\"" "$tmp/wsub.out"' 12
+    check "сторож: член упал — подписчику failed члена" \
+        '{"v":1,"ev":"failed","out":"vpn.sw1","from":"sw1","on_fail":"drop","why":"down"}' \
+        "$(grep '"ev":"failed","out":"vpn.sw1"' "$tmp/wsub.out")"
+    check "  и switched группы на запасного с причиной" \
+        '{"v":1,"ev":"switched","out":"vpn","from":"sw1","to":"sw2","why":"down","member":"vpn.sw2"}' \
+        "$(grep '"ev":"switched","out":"vpn"' "$tmp/wsub.out")"
     check "  status из памяти демона — новое устройство" "sw2" "$(wdev)"
     check "  таблица выхода — на новом устройстве" "default via 10.9.2.2 dev sw2 onlink" "$(wtbl | sed 's/ *$//')"
-    check "  выбор отражён в файл active (его читают подкоманды) — прежним форматом" "vpn sw2 0" \
-        "$(cat "$tmp/wstate/active")"
+    check "  выбор отражён в файл active (его читают подкоманды)" "vpn sw2 0" \
+        "$(grep '^vpn ' "$tmp/wstate/active")"
     check "  замеры и отметки оживлений на диск не пишутся" "" \
         "$(ls "$tmp/wstate" | grep '^latency\|^restart-')"
 
@@ -897,30 +902,24 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     ip link del sw3
     sleep 0.5
 
-    # Упало и второе. У упавшего sw1 линк снял маршрут через шлюз: Ethernet-выход без шлюза ждёт
-    # маршрут в main и устройство не оживляет — сразу failed. Линк и шлюз вернулись — recovered.
+    # Упало и второе: живых членов нет — failed группы с её on_fail, в таблице группы запрет.
     ip link set sw2 down
-    wait_for 'grep -q "\"ev\":\"failed\"" "$tmp/wsub.out"' 12
-    check "сторож: у запасного нет шлюза — failed без оживления" \
+    wait_for 'grep -q "\"ev\":\"failed\",\"out\":\"vpn\"," "$tmp/wsub.out"' 12
+    check "сторож: живых членов нет — failed группы с применённым on_fail" \
         '{"v":1,"ev":"failed","out":"vpn","from":"sw2","on_fail":"drop","why":"down"}' \
-        "$(grep '"ev":"failed"' "$tmp/wsub.out")"
+        "$(grep '"ev":"failed","out":"vpn",' "$tmp/wsub.out")"
+    check "  в таблице группы запрет" "blackhole default" "$(wtbl | sed 's/ *$//')"
     check "  оживления не было" "" "$(grep '"ev":"revived"' "$tmp/wsub.out")"
+
+    # У упавшего sw1 линк снял маршрут через шлюз: Ethernet-выход без шлюза ждёт маршрут в main.
+    # Линк и шлюз вернулись — член recovered, группа снова на нём.
     ip link set sw1 up
     swgw
-    wait_for '[ "$(grep -c "\"ev\":\"switched\"" "$tmp/wsub.out")" -ge 2 ]' 12
-    check "  шлюз вернулся — switched на него" \
-        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"sw1","why":"recovered"}' \
-        "$(grep '"ev":"switched"' "$tmp/wsub.out" | tail -n 1)"
+    wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\",\"from\":null" "$tmp/wsub.out"' 12
+    check "  шлюз вернулся — группа switched на член" \
+        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"sw1","why":"recovered","member":"vpn.sw1"}' \
+        "$(grep '"ev":"switched","out":"vpn","from":null' "$tmp/wsub.out" | tail -n 1)"
     check "  status — снова первое" "sw1" "$(wdev)"
-
-    # Живых нет: sw1 упал, у sw2 нет шлюза — отказ с on_fail=drop.
-    ip link set sw1 down
-    wait_for '[ "$(grep -c "\"ev\":\"failed\"" "$tmp/wsub.out")" -ge 2 ]' 25
-    check "сторож: живых устройств нет — failed с применённым on_fail" \
-        '{"v":1,"ev":"failed","out":"vpn","from":"sw1","on_fail":"drop","why":"down"}' \
-        "$(grep '"ev":"failed"' "$tmp/wsub.out" | tail -n 1)"
-    check "  в таблице запрет" "blackhole default" "$(wtbl | sed 's/ *$//')"
-    check "  status: устройства нет" "vpn - 0" "$(cat "$tmp/wstate/active")"
 
     # Тишина при периоде 60: проход кончился, событий нет — демон спит.
     sleep 1
@@ -940,7 +939,7 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     # Смена operstate приходит от linkwatch с задержкой до секунды — пусть придёт прежнему демону,
     # а не новому: иначе его первый период съело бы внеочередное успокоение.
     sleep 2
-    printf 'vpn sw1 0\n' > "$tmp/wstate/active"
+    printf 'vpn sw1 0\nvpn.sw1 sw1 0\nvpn.sw2 sw2 0\n' > "$tmp/wstate/active"
     ip route replace default dev sw1 table "$(awk '$1 == "vpn" { print $3 }' "$tmp/wstate/registry")"
     outs=$(wc -l < "$tmp/w.out")
     e0=$(echos)
@@ -953,8 +952,9 @@ if [ "${CTLMATCH_INNER:-}" = 1 ] && command -v nsenter >/dev/null 2>&1 &&
     check "сторож: после перезапуска демона выход не перепривязан" "0" \
         "$(tail -n +$((outs + 1)) "$tmp/w.out" | grep -c 'выход vpn')"
     n=$((e1 - e0))
-    check "  проходы — по периоду, не чаще (эхо-проб за 7 с при периоде 2)" "ok" \
-        "$([ "$n" -ge 3 ] && [ "$n" -le 5 ] && echo ok || echo "n=$n")"
+    # Проход пробует каждого из двух членов: эхо-проб вдвое больше проходов.
+    check "  проходы — по периоду, не чаще (эхо-проб за 7 с при периоде 2, по две на проход)" "ok" \
+        "$([ "$n" -ge 6 ] && [ "$n" -le 10 ] && echo ok || echo "n=$n")"
     check "  процессов на проход нет (новых PID в пространстве демона за 6 с, кроме своих)" "0" \
         "$(( p1 - p0 - 1 ))"
     check "  журнал сторожа — с уровнем" "0" \

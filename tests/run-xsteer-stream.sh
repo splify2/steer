@@ -116,9 +116,16 @@ chmod 600 "$WORK"/*.conf
 # Режим потока задан В СПЕКЕ, а не ключом: так проверяется и разбор поля, и путь, которым
 # туннель поднимает procd на роутере. Ключ --stream проверяется отдельно, ниже.
 cat > "$WORK/a.json" <<EOF
-{"schema":1,"lan_device":"lo","from_default":["10.79.0.0/24"],
- "outputs":{"vpna":{"kind":"xsteer","conf":"$WORK/a.conf","stream":true}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["lo"],
+    "addr": ["10.79.0.0/24"]
+  },
+  "outputs": {
+    "vpna": {"kind": "xsteer", "conf": "$WORK/a.conf", "stream": true}
+  }
+}
 EOF
 
 # ---- запуск ------------------------------------------------------------------

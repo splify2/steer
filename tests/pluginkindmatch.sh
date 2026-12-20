@@ -317,9 +317,6 @@ check "  apply-plan без --start (apply из интерфейса): строг
 dg="$(tgenv "$BIN" diag --spec "$tmp/tgu.yaml" --state-dir "$ST" 2>&1)"
 has "  diag: выход недоступен с причиной" "$dg" '"what":"выход tg недоступен: нужен плагин tgws — поставить"'
 has "  diag: действие — поставить плагин" "$dg" "поставьте плагин tgws (steer plugin install tgws); до тех пор трафик канала остановлен"
-printf '{"schema":1,"outputs":{"tg":{"kind":"tgws","domain":"ex.co.uk","on_fail":"drop"},"d":{"kind":"direct"}},"channels":[]}\n' > "$tmp/tgu1.json"
-st="$(tgenv "$BIN" status --spec "$tmp/tgu1.json" --state-dir "$ST" 2>&1)"
-has "спека v1, kind: tgws без плагина — unavail, а не отказ всей спеки" "$st" '"unavail":{"why":"нужен плагин tgws — поставить","plugin":"tgws"}'
 spec tgtypo '  tg: { kind: tgwss, domain: ex.co.uk }'
 has "описка в виде — по-прежнему «неизвестный kind»" "$(tgenv "$BIN" apply --dry-run --spec "$tmp/tgtypo.yaml" 2>&1)" "неизвестный kind «tgwss»"
 out="$(STEER_PLUGINS_ROOT="$tmp/none" "$BIN" apply --dry-run --spec "$tmp/ok.yaml" 2>&1)"

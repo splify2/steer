@@ -39,14 +39,21 @@ check() {
 
 cat > "$tmp/spec.json" <<EOF
 {
-  "schema": 1,
-  "lan_devices": ["tailscale0", "zt7bcxxxxx"],
-  "outputs": {
-    "loc": { "kind": "vless", "sub_file": "$tmp/sub.txt", "device": "lo" },
-    "pool": { "kind": "interface", "devices": ["nodev0", "lo"], "on_fail": "drop" },
-    "direct": { "kind": "direct" }
+  "version": 2,
+  "lan": {
+    "devices": ["tailscale0", "zt7bcxxxxx"]
   },
-  "channels": []
+  "outputs": {
+    "loc": {"kind": "tunnel", "protocol": "vless", "device": "lo", "subscription": "$tmp/sub.txt"},
+    "pool": {
+      "kind": "group",
+      "pick": "order",
+      "members": ["pool.nodev0", "pool.lo"]
+    },
+    "direct": {"kind": "direct"},
+    "pool.nodev0": {"kind": "interface", "device": "nodev0"},
+    "pool.lo": {"kind": "interface", "device": "lo"}
+  }
 }
 EOF
 
@@ -92,41 +99,36 @@ printf '{"pid":%d,"exits":[{"node":"первый","ip":"203.0.113.1","cc":"DE","
 outp="$("$BIN" status --spec "$tmp/spec.json" --state-dir "$tmp/state")"
 check "общий status: оба узла, адрес не из endpoint, время из наблюдения" '203.0.113.1 DE 77 2 2001:db8::8' \
     "$(printf '%s' "$outp" | python3 -c 'import json,sys; o=json.load(sys.stdin)["outputs"]["loc"]; print(o["exit_ip"],o["exit_cc"],o["exit_at"],len(o["exits"]),o["exits"][1]["ip"])')"
-# У вложенной группы адрес берётся у выбранного листа; у warp — у члена, не из endpoint.
+# У вложенной группы адрес берётся у выбранного листа.
 cat > "$tmp/nested.yaml" <<EOF
 version: 2
 outputs:
   loc: {kind: tunnel, protocol: vless, subscription: ./sub.txt, device: lo}
   g: {kind: group, members: [loc]}
   outer: {kind: group, members: [g], only: DE}
-  cf: {kind: warp, count: 2}
 EOF
-mkdir -p "$tmp/state/plugin/warpbox"
-printf '{"pid":%d,"members":[{"out":"cf.1","ip":"192.0.2.1","geo":{"ip":"198.51.100.1","seen_country":"FR","observed_at":80}}]}\n' "$$" > "$tmp/state/plugin/warpbox/cf.status.json"
 "${STEER:-./build/steer}" apply --dry-run --spec "$tmp/nested.yaml" --state-dir "$tmp/state" >/dev/null
-check "подготовлена спека с вложенной группой и WARP" 0 "$?"
+check "подготовлена спека с вложенной группой" 0 "$?"
 "$BIN" status --spec "$tmp/nested.yaml" --state-dir "$tmp/state" | python3 -c '
 import sys,json
 o=json.load(sys.stdin)["outputs"]
 assert o["outer"]["exit_ip"] == o["loc"]["exit_ip"] == "203.0.113.1"
 assert [(r["member"],r["node"]) for r in o["outer"]["exits"]] == [("g","первый"),("g","другой")]
-assert o["cf.1"]["exits"] == [{"node":"cf.1","ip":"198.51.100.1","cc":"FR","at":80}]
-assert o["outer"]["group"]["countries"]["sources"] == {"g":"exit"}
-assert o["cf.2"]["exits"] == [] and "exit_ip" not in o["cf.2"]'
-check "условия выбора IP группы и членов WARP" 0 "$?"
+assert o["outer"]["group"]["countries"]["sources"] == {"g":"exit"}'
+check "условия выбора IP вложенной группы" 0 "$?"
 printf '{"pid":999999999,"active":[]}\n' > "$tmp/state/plugin/vless/loc.status.json"
 outp="$($BIN status --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)"
 check "  файл мёртвого процесса не печатается" "0" "$(printf '%s' "$outp" | grep -c '"vless":{')"
 rm -rf "$tmp/state/plugin"
 
 # ---- устройство выхода: то, что несёт трафик СЕЙЧАС ---------------------------
-# Сторож увёл пул на запасное устройство и записал это в active. Без чтения записи status
+# Сторож увёл группу на запасного члена и записал это в active. Без чтения записи status
 # отдавал первого кандидата — отсутствующий nodev0 с "up":false, то есть рисовал поломку на
 # работающем выходе.
 printf 'pool lo\n' > "$tmp/state/active"
 outa="$($BIN status --spec "$tmp/spec.json" --state-dir "$tmp/state" 2>/dev/null)"
-check "пул назван активным устройством" "1" \
-      "$(printf '%s' "$outa" | grep -c '"pool":{"kind":"interface","device":"lo","up":true')"
+check "группа названа активным устройством" "1" \
+      "$(printf '%s' "$outa" | grep -c '"pool":{"kind":"group","device":"lo","up":true')"
 check "список кандидатов при этом прежний" "1" \
       "$(printf '%s' "$outa" | grep -c '"devices":\["nodev0","lo"\]')"
 
@@ -198,7 +200,15 @@ check "и памятью такой ответ не помечен" "0" \
 # Один снимок помощника даёт сведения и для status, и для diag.
 mkdir -p "$tmp/state/plugin/xsteer"
 cat > "$tmp/xs.json" <<EOF_SPEC
-{"schema":1,"outputs":{"xm":{"kind":"xsteer","conf":"$tmp/xm.conf","device":"xs-home","on_fail":"direct"}},"channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "xm": {"kind": "xsteer", "device": "xs-home", "conf": "$tmp/xm.conf", "on_fail": "direct"}
+  }
+}
 EOF_SPEC
 printf '%s\n' '{"schema":1,"protocol":2,"node":"0123456789ab","token_label":"Ноутбук","device_until":1893456000}' > "$tmp/state/plugin/xsteer/xm.status.json"
 xs="$($BIN status --spec "$tmp/xs.json" --state-dir "$tmp/state" 2>/dev/null)"

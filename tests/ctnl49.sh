@@ -67,9 +67,27 @@ rm -f "$T/conntrack.calls"
 
 printf '203.0.113.0/24\n' > "$W/p.lst"
 cat > "$W/ct.json" <<J
-{ "schema": 2, "lan_devices": ["br-lan"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg9", "on_fail": "direct" } },
-  "channels": [ { "name": "lan", "match": { "prefixes_files": ["$W/p.lst"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "lists": {
+    "lan": {
+      "prefixes_file": ["$W/p.lst"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg9", "on_fail": "direct"}
+  },
+  "rules": [
+    {
+      "name": "lan",
+      "to": ["lan"],
+      "out": "vpn"
+    }
+  ]
+}
 J
 S="--spec $W/ct.json --state-dir $T/st"
 

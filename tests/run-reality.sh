@@ -72,9 +72,20 @@ CFG
 
 printf '%s\n' "vless://$UUID@10.90.0.1:18443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=chrome#local" > "$W/sub.txt"
 cat > "$W/spec.json" <<SPEC
-{"schema":1,
- "outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$W/sub.txt","node":0}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "vl": {
+      "kind": "tunnel",
+      "protocol": "vless",
+      "subscription": "$W/sub.txt",
+      "nodes": [0]
+    }
+  }
+}
 SPEC
 
 "$SB" run -c "$W/server.json" > "$W/srv.log" 2>&1 &

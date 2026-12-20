@@ -106,9 +106,9 @@ if [ "$MODE" = router ]; then
     ip netns exec $C ip link set eth0 up
     ip netns exec $C ip route add default via 10.73.0.1
     inA sysctl -qw net.ipv4.ip_forward=1
-    FROM='"10.73.0.2"'
+    CLIENT='{"addr":["10.73.0.2"]}'
 else
-    FROM="\"uid:$APP_UID\""
+    CLIENT="{\"uid\":[\"$APP_UID\"]}"
 fi
 
 inS python3 tests/fake-vless.py --port $PORT --uuid $UUID --mb $MB --bind $NODE --udp-relay \
@@ -119,11 +119,11 @@ sleep 1
 printf '%s\n' "vless://$UUID@$NODE:$PORT?security=none&type=tcp&packetEncoding=none#local" > "$WORK/sub.txt"
 spec() {   # $1 — строка via у выхода vl (пустая — без via)
     cat > "$WORK/spec.json" <<SPEC
-{"schema":2,"lan_devices":["$LAN_DEV"],
+{"version":2,"lan":{"devices":["$LAN_DEV"]},"clients":{"c":$CLIENT},
  "outputs":{
    "vx":{"kind":"interface","device":"vx0","on_fail":"drop"},
-   "vl":{"kind":"vless","sub_file":"$WORK/sub.txt","node":0$1}},
- "channels":[{"name":"all","out":"vl","scope":"device","from":[$FROM],"match":{"any":true}}]}
+   "vl":{"kind":"tunnel","protocol":"vless","subscription":"$WORK/sub.txt","node":0$1}},
+ "rules":[{"name":"all","out":"vl","scope":"device","for":["c"],"to":"all"}]}
 SPEC
 }
 
@@ -191,7 +191,7 @@ fetch() {
 echo "run-via: режим $MODE"
 
 # ---- 1. vl через vx -----------------------------------------------------------------
-spec ',"via":"vx"'
+spec ',"over":"vx"'
 if inA "$BIN" apply --spec "$WORK/spec.json" --state-dir "$WORK/state" > "$WORK/apply.log" 2>&1
 then ok "apply со спекой via"; else bad "apply со спекой via"; sed 's/^/    /' "$WORK/apply.log"; fi
 start_vless && ok "устройство vl поднялось через vx" || { bad "устройство vl не поднялось"; sed 's/^/    /' "$WORK/tun.log"; }
@@ -292,12 +292,12 @@ AllowedIPs = 0.0.0.0/0
 CONF
     chmod 600 "$WORK/nl.conf"
     cat > "$WORK/spec.json" <<SPEC
-{"schema":2,"lan_devices":["$LAN_DEV"],
+{"version":2,"lan":{"devices":["$LAN_DEV"]},"clients":{"c":$CLIENT},
  "outputs":{
    "vx":{"kind":"interface","device":"vx0","on_fail":"drop"},
-   "vl":{"kind":"vless","sub_file":"$WORK/sub.txt","node":0,"via":"vx"},
-   "nl":{"kind":"awg","conf":"$WORK/nl.conf","device":"nl","via":"vl","on_fail":"drop"}},
- "channels":[{"name":"all","out":"vl","scope":"device","from":[$FROM],"match":{"any":true}}]}
+   "vl":{"kind":"tunnel","protocol":"vless","subscription":"$WORK/sub.txt","node":0,"over":"vx"},
+   "nl":{"kind":"awg","conf":"$WORK/nl.conf","device":"nl","over":"vl","on_fail":"drop"}},
+ "rules":[{"name":"all","out":"vl","scope":"device","for":["c"],"to":"all"}]}
 SPEC
     inA nft add rule inet viacnt post oifname '"vl"' udp dport 51820 counter comment '"wg-vl"'
     if inA "$BIN" apply --spec "$WORK/spec.json" --state-dir "$WORK/state" > "$WORK/apply3.log" 2>&1
@@ -336,12 +336,13 @@ if [ "$MODE" = android ]; then
     printf '%s\n' "vless://$UUID@$NODE:53?security=none&type=tcp#p53" > "$WORK/sub53.txt"
     printf 'example.com\n' > "$WORK/d.lst"
     cat > "$WORK/spec.json" <<SPEC
-{"schema":2,"lan_devices":["$LAN_DEV"],
+{"version":2,"lan":{"devices":["$LAN_DEV"]},"clients":{"c":$CLIENT},
+ "lists":{"d":{"domains_file":["$WORK/d.lst"]}},
  "outputs":{
    "vx":{"kind":"interface","device":"vx0","on_fail":"drop"},
-   "vl":{"kind":"vless","sub_file":"$WORK/sub53.txt","node":0,"via":"vx"}},
- "channels":[{"name":"d","out":"vx","from":[$FROM],"match":{"domains_files":["$WORK/d.lst"]}},
-             {"name":"all","out":"vl","scope":"device","from":[$FROM],"match":{"any":true}}]}
+   "vl":{"kind":"tunnel","protocol":"vless","subscription":"$WORK/sub53.txt","node":0,"over":"vx"}},
+ "rules":[{"name":"d","out":"vx","for":["c"],"to":["d"]},
+          {"name":"all","out":"vl","scope":"device","for":["c"],"to":"all"}]}
 SPEC
     inA nft add rule inet viacnt post oifname '"vx0"' ip daddr $NODE tcp dport 53 counter comment '"node53-vx0"'
     if inA "$BIN" apply --spec "$WORK/spec.json" --state-dir "$WORK/state" > "$WORK/apply5.log" 2>&1

@@ -36,9 +36,15 @@ for i in 1 2 3 4; do
 done
 printf '%s\n' "vless://$UUID@$LIVE:$PORT?security=none&type=tcp#live" >> "$WORK/sub.txt"
 cat > "$WORK/spec.json" <<SPEC
-{"schema":1,
- "outputs":{"vl":{"name":"vl","kind":"vless","sub_file":"$WORK/sub.txt"}},
- "channels":[]}
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"]
+  },
+  "outputs": {
+    "vl": {"kind": "tunnel", "protocol": "vless", "subscription": "$WORK/sub.txt"}
+  }
+}
 SPEC
 
 ip netns delete "$NS" 2>/dev/null || true

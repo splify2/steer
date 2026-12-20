@@ -121,10 +121,20 @@ check "--spec доходит до команды" "1" \
     "$("$BIN" apply --spec "$tmp/нет.json" 2>&1 >/dev/null | grep -c "$tmp/нет.json")"
 
 cat > "$tmp/spec.json" <<'EOF'
-{ "schema": 1,
-  "from_default": ["192.168.1.0/24"],
-  "outputs": { "direct": { "kind": "direct" }, "vpn": { "kind": "interface", "device": "wg0" } },
-  "channels": [ { "name": "c", "match": { "any": true, "allow_all": true }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "outputs": {
+    "direct": {"kind": "direct"},
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {"name": "c", "to": "all", "out": "vpn"}
+  ]
+}
 EOF
 S="--spec $tmp/spec.json --state-dir $tmp/state"
 check "outputs без отбора" "direct
@@ -214,7 +224,6 @@ reach "splify2: sub-fetch <ссылка> --out --info доходит до про
 reach "splify2: sub-quota <ссылка> --info доходит до программы плагина" vless sub-quota -- \
     $WITHP "$BIN" sub-quota https://p.example/s --info "$tmp/sub.userinfo"
 reach "xsteer-link доходит до программы плагина" xsteer xsteer-link -- $WITHP "$BIN" xsteer-link -
-reach "warp-reg доходит до программы плагина" warpbox warp-reg -- $WITHP "$BIN" warp-reg "$tmp/w.reg"
 check "help vless-nodes с плагином — справка из манифеста" "1" \
     "$($WITHP "$BIN" help vless-nodes 2>/dev/null | grep -c 'Команда плагина vless')"
 code "--insecure у команды ядра — отказ разбора" 2 -- "$BIN" status --insecure
@@ -237,13 +246,10 @@ code "status не принимает --out" 2 -- "$BIN" status --out /dev/null
 accepted "splify2: fit --budget --report ФАЙЛ" -- \
     "$BIN" fit --budget 100 --report "$tmp/rep.json" /dev/null
 
-# Мост Telegram — плагин tgws (plugins/tgws): у ядра своей команды tgws-probe нет. Без плагина — неизвестная
-# команда; с плагином она в справке под его именем и доходит до его программы (разбор её слов и отказы —
-# tests/tgwsmatch.sh, программа плагина).
-code "без плагина tgws команды tgws-probe нет" 2 -- "$BIN" tgws-probe media
-check "  и ядро не называет пакет модуля" "0" "$("$BIN" tgws-probe media 2>&1 | grep -c 'steer-tgws\|steer-extended')"
-check "с плагином tgws-probe — команда плагина в справке" "1" \
-    "$($WITHP "$BIN" help 2>/dev/null | grep -c '^  tgws-probe .*\[tgws\]$')"
+# Команда плагина в общей справке — под его именем; без плагина её там нет.
+check "без плагина vless-nodes в справке нет" "0" "$("$BIN" help 2>/dev/null | grep -c '^  vless-nodes ')"
+check "с плагином vless-nodes — команда плагина в справке" "1" \
+    "$($WITHP "$BIN" help 2>/dev/null | grep -c '^  vless-nodes .*\[vless\]$')"
 
 printf '\n%d проверок пройдено' "$pass"
 if [ "$fail" -gt 0 ]; then printf ', %d ПРОВАЛЕНО\n' "$fail"; exit 1; fi

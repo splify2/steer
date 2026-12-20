@@ -216,8 +216,8 @@ def main():
         nofile=4096, tcp_client_limit=1024, levels=[1,100,1000], control_n=40, affinity=sorted(os.sched_getaffinity(0)))
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
-        (tmp/"spec").write_text('{"schema":1,"from_default":["127.0.0.0/8"],'
-                                '"outputs":{"direct":{"kind":"direct"}},"channels":[]}\n')
+        (tmp/"spec").write_text('{"version":2,"lan":{"addr":["127.0.0.0/8"]},'
+                                '"outputs":{"direct":{"kind":"direct"}}}\n')
         for level in (1,100,1000):
             run_level(binary, level, fixture, tmp)
     log(result="PASS", fixture_responses=fixture.hits)

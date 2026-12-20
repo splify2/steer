@@ -28,13 +28,13 @@ def planned(text):
 
 
 def spec(*names, list_path=None):
-    channels = [] if list_path is None else [
-        {"name": f"ch{i}", "out": name, "match": {"prefixes_files": [str(list_path)]}}
-        for i, name in enumerate(names)
+    lists = {} if list_path is None else {"l": {"prefixes_file": [str(list_path)]}}
+    rules = [] if list_path is None else [
+        {"name": f"ch{i}", "to": ["l"], "out": name} for i, name in enumerate(names)
     ]
     return json.dumps({
-        "schema": 1, "from_default": ["192.0.2.0/24"],
-        "outputs": {name: {"kind": "block"} for name in names}, "channels": channels,
+        "version": 2, "lan": {"addr": ["192.0.2.0/24"]}, "lists": lists,
+        "outputs": {name: {"kind": "block"} for name in names}, "rules": rules,
     }).encode()
 
 

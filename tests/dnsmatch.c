@@ -99,9 +99,13 @@ static void check_plan_oom(void) {
     if (fd < 0) exit(2);
     FILE *f = fdopen(fd, "w");
     if (!f) exit(2);
-    fputs("{\"schema\":1,\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
-          "\"channels\":[{\"name\":\"n\",\"match\":{\"srs_file\":\"tests/srs/dnsmixed.srs\"},\"out\":\"vl\"},"
-          "{\"name\":\"m\",\"match\":{\"domains_file\":\"tests/srs/dnsmixed.json\"},\"out\":\"vl\"}]}\n", f);
+    /* Пути спеки v2 считаются от её каталога: файлы стенда — полными путями. */
+    char srs[PATH_MAX], js[PATH_MAX];
+    if (!realpath("tests/srs/dnsmixed.srs", srs) || !realpath("tests/srs/dnsmixed.json", js)) exit(2);
+    fprintf(f, "{\"version\":2,\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
+            "\"lists\":{\"n\":{\"srs\":[\"%s\"]},\"m\":{\"domains_file\":[\"%s\"]}},"
+            "\"rules\":[{\"name\":\"n\",\"to\":[\"n\"],\"out\":\"vl\"},{\"name\":\"m\",\"to\":[\"m\"],\"out\":\"vl\"}]}\n",
+            srs, js);
     fclose(f);
     static struct spec cfg;
     struct err e = {0};
@@ -1454,11 +1458,11 @@ int main(void) {
             if (sf >= 0) {
                 FILE *ws = fdopen(sf, "w");
                 fprintf(ws,
-                        "{\"schema\":1,"
+                        "{\"version\":2,"
                         "\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
-                        "\"channels\":["
-                        "{\"name\":\"off\",\"enabled\":false,"
-                        "\"match\":{\"domains_files\":[\"%s\"]},\"out\":\"vl\"}"
+                        "\"lists\":{\"off\":{\"domains_file\":[\"%s\"]}},"
+                        "\"rules\":["
+                        "{\"name\":\"off\",\"enabled\":false,\"to\":[\"off\"],\"out\":\"vl\"}"
                         "]}\n", lst);
                 fclose(ws);
 
@@ -1579,8 +1583,7 @@ int main(void) {
             fputs("web.example\n", w1); fclose(w1);
             fputs("srv.example\nother.example\n", w2); fclose(w2);
 
-            /* Спека v2 (JSON с `version`): поле семейства «46» — у выхода с IPv6; те же каналы
-             * спекой v1 (ниже) дают то же семейство. */
+            /* Спека v2 (JSON с `version`): поле семейства «46» — у выхода с IPv6. */
             char sp[] = "/tmp/dnsmatch-tab-spec.XXXXXX";
             int sf = mkstemp(sp);
             if (sf >= 0) {
@@ -1747,42 +1750,6 @@ int main(void) {
                 unlink(sp);
             }
 
-            /* Те же два канала спекой v1: выход тот же, клиенты те же — и семейство то же, что у
-             * v2, «46» у обоих (перевод v1 → v2 IPv6 не отнимает). */
-            char sp1[] = "/tmp/dnsmatch-tab-v1.XXXXXX";
-            int sf1 = mkstemp(sp1);
-            if (sf1 >= 0) {
-                FILE *ws = fdopen(sf1, "w");
-                fprintf(ws,
-                        "{\"schema\":1,"
-                        "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
-                        "\"channels\":["
-                        "{\"name\":\"web\",\"match\":{\"domains_files\":[\"%s\"]},\"out\":\"vpn\"},"
-                        "{\"name\":\"srv\",\"match\":{\"domains_files\":[\"%s\",\"%s\"],"
-                        "\"mode\":\"realip\"},\"out\":\"vpn\"}"
-                        "]}\n", l1, l2, l1);
-                fclose(ws);
-                static struct spec cfg1;
-                struct err e = {0};
-                if (load_spec(sp1, &cfg1, &e) < 0) err_die(&e);
-                char *text = NULL;
-                size_t textlen = 0;
-                FILE *mem = open_memstream(&text, &textlen);
-                tabfmt_build(&cfg1, mem);
-                fclose(mem);
-                check("спека v1: два канала", 2, (int)g_dch_n);
-                for (size_t i = 0; i < g_dch_n; i++)
-                    check("спека v1: канал выхода с IPv6 — IPv4 и IPv6", DCH_V4 | DCH_V6, g_dch[i].fam);
-                check("спека v1: строки каналов несут «|46|» (fake-IP и real-ip)", 1,
-                      text && strstr(text, "|0|46|web") != NULL && strstr(text, "|1|46|srv") != NULL);
-                free(text);
-                /* g_dch держит указатели внутрь cfg1 — обнулить руками, как перед разбором
-                 * выше, чтобы следующий tabfmt_parse не освобождал чужие строки. */
-                for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);
-                memset(g_dch, 0, g_dch_cap * sizeof(*g_dch));
-                g_dch_n = 0;
-                unlink(sp1);
-            }
             unlink(l1);
             unlink(l2);
         }
@@ -2071,11 +2038,12 @@ int main(void) {
         int sf = mkstemp(sp);
         if (sf >= 0) {
             FILE *ws = fdopen(sf, "w");
-            fprintf(ws, "{\"schema\":1,"
+            char srs[PATH_MAX];
+            if (!realpath("tests/srs/dnsmixed.srs", srs)) exit(2);
+            fprintf(ws, "{\"version\":2,"
                         "\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
-                        "\"channels\":["
-                        "{\"name\":\"n\",\"match\":{\"srs_file\":\"tests/srs/dnsmixed.srs\"},"
-                        "\"out\":\"vl\"}]}\n");
+                        "\"lists\":{\"n\":{\"srs\":[\"%s\"]}},"
+                        "\"rules\":[{\"name\":\"n\",\"to\":[\"n\"],\"out\":\"vl\"}]}\n", srs);
             fclose(ws);
             static struct spec cfg;
             struct err e = {0};
@@ -2084,8 +2052,9 @@ int main(void) {
             dch_build(&cfg);
             check("srs: канал резолвера один (составной набор)", 1, (int)g_dch_n);
             check_str("srs: имя набора — составное", "vl_dom_c0_m", g_dch_n ? g_dch[0].set : "");
-            check_str("srs: источник — клаузы имён с сужением",
-                      "srs:0=udp/50000-65535,1=-,2=-:tests/srs/dnsmixed.srs",
+            char want[PATH_MAX + 64];
+            snprintf(want, sizeof(want), "srs:0=udp/50000-65535,1=-,2=-:%s", srs);
+            check_str("srs: источник — клаузы имён с сужением", want,
                       g_dch_n && g_dch[0].rules_n ? g_dch[0].rules_path[0] : "");
             if (g_dch_n) {
                 struct ruleset m;
@@ -2121,8 +2090,8 @@ int main(void) {
             srs_concat_override = 0;
             dch_build(&cfg);
             check("srs без составных наборов: по каналу на сужение", 2, (int)g_dch_n);
-            check_str("… первый — с сужением набора",
-                      "srs:0:tests/srs/dnsmixed.srs", g_dch_n ? g_dch[0].rules_path[0] : "");
+            snprintf(want, sizeof(want), "srs:0:%s", srs);
+            check_str("… первый — с сужением набора", want, g_dch_n ? g_dch[0].rules_path[0] : "");
             srs_concat_override = -1;
             for (size_t i = 0; i < g_dch_n; i++) free(g_dch[i].rules_path);
             g_dch_n = 0;
@@ -2142,11 +2111,12 @@ int main(void) {
         int sf = mkstemp(sp);
         if (sf >= 0) {
             FILE *ws = fdopen(sf, "w");
-            fprintf(ws, "{\"schema\":1,"
+            char srs[PATH_MAX];
+            if (!realpath("tests/srs/adguard.srs", srs)) exit(2);
+            fprintf(ws, "{\"version\":2,"
                         "\"outputs\":{\"vl\":{\"kind\":\"interface\",\"device\":\"lo\"}},"
-                        "\"channels\":["
-                        "{\"name\":\"a\",\"match\":{\"srs_file\":\"tests/srs/adguard.srs\"},"
-                        "\"out\":\"vl\"}]}\n");
+                        "\"lists\":{\"a\":{\"srs\":[\"%s\"]}},"
+                        "\"rules\":[{\"name\":\"a\",\"to\":[\"a\"],\"out\":\"vl\"}]}\n", srs);
             fclose(ws);
             static struct spec cfg;
             struct err e = {0};

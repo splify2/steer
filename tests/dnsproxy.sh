@@ -21,7 +21,7 @@ command -v python3 >/dev/null 2>&1 || { echo "dnsproxy: python3 нет — пр�
 
 tmp="$(mktemp -d)"
 trap 'kill ${DPID:-0} ${UPID:-0} ${DPID2:-0} ${DPID3:-0} ${UPID3:-0} 2>/dev/null; exec 3>&- 2>/dev/null; rm -rf "$tmp"' EXIT
-# Выход без IPv6 в фикстурах — мост Telegram (kind: tgws), вид плагина tgws: каталог плагинов дерева.
+# Выход без IPv6 в фикстурах — interface с ipv6: off. Виды плагинов — из каталога плагинов дерева.
 sh tests/plugroot.sh "$tmp/plugins" "${BUILD:-build}" >/dev/null || { echo "dnsproxy: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 
@@ -219,9 +219,9 @@ elif what == 'idle':
 PY
 
 printf 'example.com\n' > "$tmp/d.lst"
-printf '{"schema":1,"from_default":["127.0.0.0/8"],'\
+printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":{"c":{"domains_file":["%s/d.lst"]}},'\
 '"outputs":{"direct":{"kind":"direct"},"vpn":{"kind":"interface","device":"lo"}},'\
-'"channels":[{"name":"c","match":{"domains_files":["%s/d.lst"],"mode":"realip"},"out":"vpn"}]}' \
+'"rules":[{"name":"c","to":["c"],"out":"vpn","resolve":"realip"}]}' \
     "$tmp" > "$tmp/spec.json"
 
 python3 "$tmp/upstream.py" "$UPORT" "$tmp/up.txt" & UPID=$!
@@ -346,11 +346,14 @@ printf 'swap.test\n' > "$tmp/tab.lst"
 # резолвер живёт по НОВОЙ таблице целиком, а не донашивает старую с обновлёнными файлами.
 mk_tabspec() {  # "1" — канал с swap.test в списке; "" — каналов нет вовсе
     f="$tmp/tabspec-$1.json"
-    chans='[]'
-    [ -n "$1" ] && chans="[{\"name\":\"c\",\"match\":{\"domains_files\":[\"$tmp/tab.lst\"]},\"out\":\"vpn\"}]"
-    printf '{"schema":1,"from_default":["127.0.0.0/8"],'\
+    lists='{}' rules='[]'
+    if [ -n "$1" ]; then
+        lists="{\"c\":{\"domains_file\":[\"$tmp/tab.lst\"]}}"
+        rules='[{"name":"c","to":["c"],"out":"vpn"}]'
+    fi
+    printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":%s,'\
 '"outputs":{"direct":{"kind":"direct"},"vpn":{"kind":"interface","device":"lo"}},'\
-'"channels":%s}' "$chans" > "$f"
+'"rules":%s}' "$lists" "$rules" > "$f"
     printf '%s' "$f"
 }
 tabspec_on="$(mk_tabspec 1)"
@@ -435,26 +438,19 @@ check "table-fd: нового демона нет за срок — резолв
 #        «<канал>6», которого на этой машине нет: вставка отказывает, ответ от этого не зависит);
 #   f6 — fake-IP в выход с IPv6: поддельный IPv6 выдаётся только после ack ядра по карте fakeip6,
 #        а её здесь нет — ответ пустой, а не настоящий AAAA мимо выхода (сам fake6 — dnsnft.sh);
-#   t4 — выход без IPv6 (tgws): пустой ответ сразу, клиент идёт по IPv4;
-# имя вне правил — настоящий AAAA как есть. Всё это — спека v2; та же спека записью v1 отвечает на
-# AAAA тем же, что у v2 (перевод v1 → v2 IPv6 не отнимает) — проверка в конце.
+#   t4 — выход без IPv6 (ipv6: off): пустой ответ сразу, клиент идёт по IPv4;
+# имя вне правил — настоящий AAAA как есть.
 LPORT3=15302
 UPORT3=15365
 for n in r6 f6 t4; do printf '%s.test\n' "$n" > "$tmp/$n.lst"; done
 printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},'\
 '"lists":{"r6":{"domains_file":"%s/r6.lst"},"f6":{"domains_file":"%s/f6.lst"},'\
 '"t4":{"domains_file":"%s/t4.lst"}},'\
-'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"tgws","domain":"example.com"}},'\
+'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"interface","device":"lo","ipv6":"off"}},'\
 '"rules":[{"name":"r6","to":"r6","out":"vpn","resolve":"realip"},'\
 '{"name":"f6","to":"f6","out":"vpn"},'\
 '{"name":"t4","to":"t4","out":"tg"}]}' \
     "$tmp" "$tmp" "$tmp" > "$tmp/spec6.json"
-printf '{"schema":1,"from_default":["127.0.0.0/8"],'\
-'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"tgws","domain":"example.com"}},'\
-'"channels":[{"name":"r6","match":{"domains_files":["%s/r6.lst"],"mode":"realip"},"out":"vpn"},'\
-'{"name":"f6","match":{"domains_files":["%s/f6.lst"]},"out":"vpn"},'\
-'{"name":"t4","match":{"domains_files":["%s/t4.lst"]},"out":"tg"}]}' \
-    "$tmp" "$tmp" "$tmp" > "$tmp/spec6v1.json"
 tab6="$(STEER_NFT_INGRESS=1 "$BIN" dnsd-table --spec "$tmp/spec6.json" 2>/dev/null)"
 python3 "$tmp/upstream-aaaa.py" "$UPORT3" & UPID3=$!
 sleep 1
@@ -469,16 +465,6 @@ a_f6="$(python3 "$tmp/qaaaa.py" "$LPORT3" f6.test)"
 a_t4="$(python3 "$tmp/qaaaa.py" "$LPORT3" t4.test)"
 a_out="$(python3 "$tmp/qaaaa.py" "$LPORT3" out.test)"
 kill "$DPID3" 2>/dev/null; wait "$DPID3" 2>/dev/null
-# Спека v1 с теми же каналами — тот же апстрим, свой резолвер: ответы те же, что у спеки v2.
-LPORT4=15303
-tab6v1="$(STEER_NFT_INGRESS=1 "$BIN" dnsd-table --spec "$tmp/spec6v1.json" 2>/dev/null)"
-STEER_NFT_INGRESS=1 "$BIN" dnsd --spec "$tmp/spec6v1.json" --state-dir "$tmp/state4" \
-    --listen-port "$LPORT4" --upstream-port "$UPORT3" > "$tmp/log4" 2>&1 & DPID4=$!
-sleep 1
-v1_r6="$(python3 "$tmp/qaaaa.py" "$LPORT4" r6.test)"
-v1_f6="$(python3 "$tmp/qaaaa.py" "$LPORT4" f6.test)"
-v1_out="$(python3 "$tmp/qaaaa.py" "$LPORT4" out.test)"
-kill "$DPID4" 2>/dev/null; wait "$DPID4" 2>/dev/null
 kill "$UPID3" 2>/dev/null; wait "$UPID3" 2>/dev/null
 
 check "таблица: правила в выход с IPv6 — семейства 4 и 6" "2" \
@@ -489,12 +475,6 @@ check "AAAA: real-ip в выход с IPv6 — настоящий адрес (AN
 check "AAAA: fake-IP без карты fakeip6 в ядре — пустой ответ, не настоящий AAAA" "0" "$a_f6"
 check "AAAA: правило в выход без IPv6 — пустой ответ" "0" "$a_t4"
 check "AAAA: имя вне правил — настоящий адрес" "1" "$a_out"
-check "спека v1: семейства в таблице те же, что у v2" \
-    "$(printf '%s\n' "$tab6" | awk -F'|' 'NF > 4 { printf "%s%s", s, $4; s = " " }')" \
-    "$(printf '%s\n' "$tab6v1" | awk -F'|' 'NF > 4 { printf "%s%s", s, $4; s = " " }')"
-check "спека v1: AAAA real-ip в выход с IPv6 — как у v2 (настоящий адрес)" "$a_r6" "$v1_r6"
-check "спека v1: AAAA fake-IP без карты fakeip6 — как у v2 (пустой ответ)" "$a_f6" "$v1_f6"
-check "спека v1: имя вне правил — настоящий адрес" "1" "$v1_out"
 
 # ---- политика семейства правила (R-154, docs/spec-v2.md: family, on_family_unavailable) -------
 # Тот же апстрим (на всё — настоящая запись), четыре правила real-ip (ядро резолверу не нужно):
@@ -528,7 +508,7 @@ for n in p4 p6 pf pk; do printf '%s.test\n' "$n" > "$tmp/$n.lst"; done
 printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},'\
 '"lists":{"p4":{"domains_file":"%s/p4.lst"},"p6":{"domains_file":"%s/p6.lst"},'\
 '"pf":{"domains_file":"%s/pf.lst"},"pk":{"domains_file":"%s/pk.lst"}},'\
-'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"tgws","domain":"example.com"}},'\
+'"outputs":{"vpn":{"kind":"interface","device":"lo"},"tg":{"kind":"interface","device":"lo","ipv6":"off"}},'\
 '"rules":[{"name":"p4","to":"p4","out":"vpn","resolve":"realip","family":"4"},'\
 '{"name":"p6","to":"p6","out":"vpn","resolve":"realip","family":"6"},'\
 '{"name":"pf","to":"pf","out":"tg","resolve":"realip","family":"6"},'\

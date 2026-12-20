@@ -80,8 +80,8 @@ int main(void) {
     check("impl: core без имени — нельзя", 0, pm_core_ext_kind(NULL));
 
     /* Манифесты дерева: каждый вид с impl: core проходит ту же проверку, что у менеджера (pminst.c). */
-    static const char *const ids[] = { "awg", "obfs", "vless", "hysteria2", "proxy", "warpbox", "xsteer", "net1", "tgws" };
-    int ncore = 0, obfs_iface = 0;
+    static const char *const ids[] = { "awg", "vless", "hysteria2", "proxy", "xsteer", "net1" };
+    int ncore = 0;
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         char path[128];
         snprintf(path, sizeof(path), "plugins/%s/plugin.json", ids[i]);
@@ -103,12 +103,10 @@ int main(void) {
             snprintf(what, sizeof(what), "%s: вид %s с impl: core принимается", path, kn);
             check(what, 1, pm_core_ext_kind(kn));
             ncore++;
-            if (!strcmp(ids[i], "obfs") && !strcmp(kn, "interface")) obfs_iface = 1;
         }
         ydoc_free(d);
     }
-    check("в дереве есть виды impl: core (awg, obfs)", 1, ncore >= 2);
-    check("obfs объявляет interface с impl: core", 1, obfs_iface);
+    check("в дереве есть виды impl: core (awg)", 1, ncore >= 1);
 
     /* ---- migrate: какие плагины нужны выходам спеки ---- */
     struct ydoc *sd = parse(SEED);

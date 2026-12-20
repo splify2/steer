@@ -1,20 +1,10 @@
-/* Стенд модели v2 и перевода спеки v1 (src/model/v1.c, src/kinds/group.c; docs/architecture.md,
- * «4в»).
+/* Стенд модели спеки v2 (src/model/v2.c, src/kinds/group.c; docs/architecture.md, «4в»).
  *
- * Что проверяется: спека v1 из текста превращается ровно в те правила, списки, клиенты, выходы и
- * группы, какие обещает перевод:
- *   - канал → правило с безымянными клиентом и списком; без своего `from` — без клиента, «кто» по
- *     умолчанию (sp->lan, прежний from_default);
- *   - `any` без списков — список «весь трафик», со списками ничего не значит;
- *   - `scope: device`, `mode: realip`, `enabled: false`, proto/ports — на своих местах;
- *   - выход с `devices` — группа pick: order (latency при `prefer: latency`) из безымянных
- *     членов-интерфейсов по одному на устройство; имя, метка, таблица, on_fail — у группы, и
- *     снаружи она видна прежним видом (interface); у безымянных членов меток нет;
- *   - один `devices` — прежний выход, не группа; `via` — `over`;
- *   - то, что перевод отвергает (пул с obfs, `kind: group` в v1, пулов больше MAX_ANON), и
- *     решения выбора группы (замер с допуском, гистерезис).
- * Что НЕ проверяется здесь: что v1 через модель даёт тот же ruleset — это снимок генератора
- * (tests/snapshot.sh), 118 вызовов apply --dry-run байт в байт.
+ * Что проверяется: спека v2 из текста превращается в те правила, списки, клиенты, выходы и группы,
+ * какие обещает разбор; имена наборов (клиенты, сужения, части группы, двойники IPv6); решения
+ * выбора группы (замер с допуском, гистерезис); имена и пути из спеки, которые не должны стать
+ * текстом набора правил; реестр меток и таблиц.
+ * Что НЕ проверяется здесь: текст набора правил — это снимок генератора (tests/snapshot.sh).
  *
  * Модель линкуется отдельными объектами (MODEL_KINDS + awg.c, как у specmatch), без #include
  * чужого .c. */
@@ -58,8 +48,8 @@ static int load(const char *tmpl) {
     return 0;
 }
 
-/* Второй разбор начинается, когда первый уже прочитал каналы, но ещё
- * не проверил их allow_all. Контексты не должны освобождать друг друга. */
+/* Второй разбор начинается посреди первого (сверка выходов). Контексты не должны освобождать
+ * друг друга. */
 static int nested;
 int __real_spec_check_outputs(const struct spec *, const char *, int *, struct err *);
 int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad, struct err *e) {
@@ -82,11 +72,10 @@ int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad,
     return __real_spec_check_outputs(sp, word, bad, e);
 }
 
-static int nested_v1(void *arg) {
+static int nested_parse(void *arg) {
     (void)arg;
     nested = 1;
-    int rc = load("{\"schema\":1,\"outputs\":{\"d\":{\"kind\":\"direct\"}},"
-                  "\"channels\":[{\"name\":\"a\",\"out\":\"d\",\"match\":{\"any\":true,\"allow_all\":true}}]}");
+    int rc = load("version: 2\noutputs: { d: { kind: direct } }\nrules: [ { name: a, to: all, out: d } ]\n");
     return rc || nested ? -1 : 0;
 }
 
@@ -116,10 +105,6 @@ static void t_reserved_device(void) {
                "  pool: { kind: group, pick: order, members: [vpn] }\n"));
     check("  группа не дублирует предупреждение члена", 1, reserved_devices());
     check_str("  отдельно названы выход и устройство", "vpn/default", g_reserved);
-    check("v1: зарезервированный кандидат не ломает пул devices", 0,
-          load("{\"schema\":2,\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"all\"]}}}"));
-    check("  предупреждение и для не первого кандидата", 1, reserved_devices());
-    check_str("  назван выход пула и кандидат", "vpn/all", g_reserved);
     check("v2: важен device, а не имя выхода; сравнение точное", 0,
           load("version: 2\noutputs:\n  all: { kind: awg, device: All }\n"
                "  default: { kind: interface, device: default0 }\n"));
@@ -133,60 +118,22 @@ static void t_reserved_device(void) {
     check("  предупреждений нет", 0, reserved_devices());
 }
 
-/* ---- каналы → правила, списки, клиенты ------------------------------------------------ */
+/* ---- имена наборов -------------------------------------------------------------------------- */
 
 static void t_rules(void) {
-    check("каналы v1 разобраны", 0, load(
-        "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
-        "\"outputs\":{\"direct\":{\"kind\":\"direct\"},\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},"
-        "\"channels\":["
-        " {\"name\":\"yt\",\"match\":{\"domains_file\":\"TMP/yt.lst\"},\"out\":\"vpn\"},"
-        " {\"name\":\"tv\",\"from\":[\"192.168.1.50\"],\"match\":{\"prefixes_files\":[\"TMP/a.lst\",\"TMP/b.lst\"],"
-        "  \"mode\":\"realip\"},\"out\":\"direct\"},"
-        " {\"name\":\"phone\",\"scope\":\"device\",\"from\":[\"aa:bb:cc:dd:ee:01\"],\"match\":{\"any\":true},\"out\":\"vpn\"},"
-        " {\"name\":\"all\",\"match\":{\"any\":true,\"allow_all\":true,\"proto\":\"udp\",\"ports\":[\"50000-65535\"]},\"out\":\"vpn\"},"
-        " {\"name\":\"off\",\"enabled\":false,\"match\":{\"any\":true,\"srs_file\":\"TMP/x.srs\"},\"out\":\"vpn\"}"
-        "]}"));
+    check("спека с клиентом правила разобрана", 0, load(
+        "version: 2\n"
+        "lan: { addr: [192.168.1.0/24] }\n"
+        "clients: { tv: { addr: [192.168.1.50] } }\n"
+        "lists:\n"
+        "  yt: { domains_file: [TMP/yt.lst] }\n"
+        "  tv: { prefixes_file: [TMP/a.lst, TMP/b.lst] }\n"
+        "outputs: { direct: { kind: direct }, vpn: { kind: interface, device: wg0 } }\n"
+        "rules:\n"
+        "  - { name: yt, to: [yt], out: vpn }\n"
+        "  - { name: tv, for: [tv], to: [tv], out: direct, resolve: realip }\n"));
     if (g_msg[0]) printf("     %s\n", g_msg);
-    check("правил — по каналу", 5, (long)g_spec.rule_n);
-    check("списков — по каналу", 5, (long)g_spec.list_n);
-    check("клиентов — только у каналов со своим from", 2, (long)g_spec.client_n);
-
-    const struct spec_rule *r = &g_spec.rule[0];
-    check_str("правило 0: имя канала", "yt", r->name);
-    check_str("правило 0: выход по номеру", "vpn", rule_out(&g_spec, r)->name);
-    check("правило 0: своего клиента нет", 0, (long)r->clients_n);
-    check("правило 0: «кто» — клиенты по умолчанию", 1, rule_who(&g_spec, r) == &g_spec.lan);
-    check_str("клиенты по умолчанию — from_default", "192.168.1.0/24",
-              g_spec.lan.from_n ? g_spec.lan.from[0] : "");
-    check("правило 0: один безымянный список", 1, r->lists_n == 1 && !rule_list(&g_spec, r)->name[0]);
-    check("правило 0: доменный файл в списке", 1, rule_list(&g_spec, r)->domains_n == 1 &&
-          strstr(rule_list(&g_spec, r)->domains_files[0], "yt.lst") != NULL);
-    check("правило 0: не весь трафик", 0, rule_list(&g_spec, r)->all);
-
-    r = &g_spec.rule[1];
-    check("правило 1: свой безымянный клиент", 1, r->clients_n == 1 && rule_client(&g_spec, r) &&
-          !rule_client(&g_spec, r)->name[0]);
-    check_str("правило 1: адрес клиента", "192.168.1.50", rule_who(&g_spec, r)->from[0]);
-    check("правило 1: два адресных файла", 2, (long)rule_list(&g_spec, r)->prefixes_n);
-    check("правило 1: realip", 1, r->realip);
-    check_str("правило 1: выход direct", "direct", rule_out(&g_spec, r)->name);
-
-    r = &g_spec.rule[2];
-    check("правило 2: на устройство", 1, r->dev_scope);
-    check("правило 2: any без списков — весь трафик", 1, rule_list(&g_spec, r)->all);
-
-    r = &g_spec.rule[3];
-    check("правило 3: весь трафик с сужением", 1, rule_list(&g_spec, r)->all);
-    check("правило 3: сужение udp", CH_PROTO_UDP, rule_list(&g_spec, r)->l4.proto);
-    check("правило 3: порты 50000-65535", 1, rule_list(&g_spec, r)->l4.ports_n == 1 &&
-          rule_list(&g_spec, r)->l4.ports[0].lo == 50000 &&
-          rule_list(&g_spec, r)->l4.ports[0].hi == 65535);
-
-    r = &g_spec.rule[4];
-    check("правило 4: выключено", 1, r->disabled);
-    check("правило 4: any рядом с набором — не весь трафик", 0, rule_list(&g_spec, r)->all);
-    check("правило 4: набор .srs в списке", 1, (long)rule_list(&g_spec, r)->srs_n);
+    check_str("клиент правила tv — его адрес", "192.168.1.50", rule_who(&g_spec, &g_spec.rule[1])->from[0]);
 
     /* Имена наборов считаются по правилам: клиенты по умолчанию — без суффикса, свой клиент —
      * номер различного списка клиентов в порядке правил (у tv — второй, c1). */
@@ -227,151 +174,9 @@ static void t_rules(void) {
         if (strlen(sl) + 2 > 31) lmax = 0;
     }
     check("имя части длинного выхода с буквой семейства и «6» — не длиннее 31", 1, lmax);
-
-    check("allow_all спеки v1 по-прежнему нужен", -1, load(
-        "{\"schema\":1,\"from_default\":[\"192.168.1.0/24\"],"
-        "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},"
-        "\"channels\":[{\"name\":\"all\",\"match\":{\"any\":true},\"out\":\"vpn\"}]}"));
-    check("… с прежним текстом", 1, has("allow_all"));
 }
 
-/* ---- выходы: пул → группа, via → over --------------------------------------------------- */
-
-static void t_groups(void) {
-    check("пул устройств разобран", 0, load(
-        "{\"schema\":1,\"from_default\":[\"192.168.1.0/24\"],"
-        "\"outputs\":{\"direct\":{\"kind\":\"direct\"},"
-        " \"pool\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"],\"on_fail\":\"direct\"},"
-        " \"one\":{\"kind\":\"interface\",\"devices\":[\"wg2\"]},"
-        " \"fast\":{\"kind\":\"interface\",\"devices\":[\"wg3\",\"wg4\",\"wg5\"],\"prefer\":\"latency\","
-        "  \"latency_tolerance_ms\":20,\"latency_interval_s\":60},"
-        " \"odd\":{\"kind\":\"interface\",\"device\":\"wg6\",\"devices\":[\"wg7\"]}},"
-        "\"channels\":[{\"name\":\"c\",\"match\":{\"prefixes_file\":\"TMP/a.lst\"},\"out\":\"pool\"}]}"));
-    if (g_msg[0]) printf("     %s\n", g_msg);
-    check("именованных выходов — как в спеке", 5, (long)g_spec.out_n);
-    check("безымянных членов — по устройству в пулах", 6, (long)g_spec.anon_n);
-
-    struct output *p = &g_spec.out[1];
-    const struct group_cfg *g = out_group(p);
-    check_str("имя группы — прежнее имя выхода", "pool", p->name);
-    check("пул стал группой", 1, g != NULL);
-    check_str("снаружи — прежний вид", "interface", out_kind_name(p));
-    check("pick: order", PICK_ORDER, g ? (long)g->pick : -1);
-    check("членов два", 2, g ? (long)g->members_n : -1);
-    size_t mn = out_members_n(&g_spec, p);
-    const struct output *m[2] = { mn > 0 ? out_member(&g_spec, p, 0) : NULL,
-                                  mn > 1 ? out_member(&g_spec, p, 1) : NULL };
-    check("кандидаты группы — её члены", 2, (long)mn);
-    check_str("член 0 — устройство wg0", "wg0", mn > 0 ? m[0]->device : "");
-    check_str("член 1 — устройство wg1", "wg1", mn > 1 ? m[1]->device : "");
-    check("члены безымянные", 1, mn == 2 && !m[0]->name[0] && !m[1]->name[0]);
-    check_str("члены — интерфейсы", "interface", mn ? out_kind_name(m[0]) : "");
-    check("члены лежат отдельно от именованных (sp->anon)", 1,
-          mn == 2 && m[0] >= g_spec.anon && m[0] < g_spec.anon + g_spec.anon_n);
-    check_str("активное до сторожа — первое устройство", "wg0", p->device);
-    check("on_fail — у группы", FAIL_DIRECT, p->on_fail);
-    check("у группы есть устройство (свойство членов)", 1, out_has_device(p));
-    check("у группы метка", 1, out_needs_mark(p) && p->mark != 0);
-    check("у группы таблица", 1, p->table != 0);
-    check("у безымянных членов меток нет", 1, mn == 2 && !m[0]->mark && !m[1]->mark);
-    check("своего сокета наверх у группы нет", 0, out_over_capable(p));
-    check("процесса у группы нет", 0, out_engine_managed(p));
-    check("выход по имени — группа", 1, out_by_name(&g_spec, "pool") == p);
-
-    struct output *one = &g_spec.out[2];
-    check("один devices — не группа", 1, out_group(one) == NULL);
-    check_str("… устройство из devices", "wg2", one->device);
-    mn = out_members_n(&g_spec, one);
-    check("… кандидат — он сам", 1, mn == 1 && out_member(&g_spec, one, 0) == one);
-
-    const struct group_cfg *f = out_group(&g_spec.out[3]);
-    check("prefer: latency — pick: latency", PICK_LATENCY, f ? (long)f->pick : -1);
-    check("… допуск", 20, f ? f->lat_tolerance_ms : -1);
-    check("… интервал", 60, f ? f->lat_interval_s : -1);
-    check("… членов три", 3, f ? (long)f->members_n : -1);
-    check("допуск не задан — «не задан» (-1), умолчание 50 даёт group_tolerance_ms", 1,
-          g && g->lat_tolerance_ms == -1 && group_tolerance_ms(g) == GROUP_TOL_DEFAULT_MS &&
-          f && group_tolerance_ms(f) == 20);
-    check("интервал не задан — умолчание 180", GROUP_INT_DEFAULT_S, g ? group_interval_s(g) : -1);
-
-    struct output *odd = &g_spec.out[4];
-    check("device и другое devices — группа", 1, out_group(odd) != NULL);
-    check_str("… активное — названное device", "wg6", odd->device);
-    mn = out_members_n(&g_spec, odd);
-    check_str("… член — из devices", "wg7", mn ? out_member(&g_spec, odd, 0)->device : "");
-
-    check("прямому выходу выбирать не из чего", 0, (long)out_members_n(&g_spec, &g_spec.out[0]));
-
-    /* Ноль допуска законен («переключаться на любое улучшение», model/v1.c) и остаётся нулём: прежде
-     * он читался как «не задан» и подменялся умолчанием 50 — group_tolerance_ms. */
-    check("v1: latency_tolerance_ms 0 разобран", 0, load(
-        "{\"schema\":1,\"from_default\":[\"192.168.1.0/24\"],"
-        "\"outputs\":{\"fast\":{\"kind\":\"interface\",\"devices\":[\"wg3\",\"wg4\"],"
-        "\"prefer\":\"latency\",\"latency_tolerance_ms\":0}},\"channels\":[]}"));
-    const struct group_cfg *z = g_spec.out_n ? out_group(&g_spec.out[0]) : NULL;
-    check("… нулевой допуск остаётся нулём", 0, z ? group_tolerance_ms(z) : -1);
-
-    check("via → over", 0, load(
-        "{\"schema\":1,\"from_default\":[\"192.168.1.0/24\"],"
-        "\"outputs\":{\"wg\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"]},"
-        " \"ob\":{\"kind\":\"interface\",\"device\":\"wg2\",\"via\":\"wg\","
-        "  \"obfs\":{\"server\":\"203.0.113.10:4567\",\"listen\":\"127.0.0.1:51820\"}}},"
-        "\"channels\":[]}"));
-    if (g_msg[0]) printf("     %s\n", g_msg);
-    check_str("… подложка названа", "wg", g_spec.out[1].over);
-    check("… и найдена: группа", 1, out_over(&g_spec, &g_spec.out[1]) == &g_spec.out[0]);
-    check("… глубина 1", 1, out_over_depth(&g_spec, &g_spec.out[1]));
-    check("… метка подложки — метка группы", 1,
-          out_underlay_mark(&g_spec, &g_spec.out[1]) == (g_spec.out[0].mark | STEER_TUNNEL_BIT));
-
-    check("дубликат устройства в пуле — отказ", -1, load(
-        "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg0\"]}},"
-        "\"channels\":[]}"));
-    check("… прежним текстом", 1, has("указано дважды"));
-    check("запасное устройство пула ведёт в LAN — отказ", -1, load(
-        "{\"schema\":2,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"br-lan\"]}}}"));
-    check("… названы выход и запасное устройство", 1,
-          !strcmp(g_code, "spec.device_is_lan") && has("p ведёт в br-lan"));
-
-    check("пул с obfs — отказ", -1, load(
-        "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"],"
-        "\"obfs\":{\"server\":\"203.0.113.10:4567\",\"listen\":\"127.0.0.1:51820\"}}},"
-        "\"channels\":[]}"));
-    check("… сказано про obfs", 1, has("obfs"));
-
-    check("kind group в спеке v1 — неизвестный вид", -1, load(
-        "{\"schema\":1,\"outputs\":{\"g\":{\"kind\":\"group\"}},\"channels\":[]}"));
-    check("… прежним текстом", 1, has("неизвестный kind"));
-
-    check("awg с пулом — прежний отказ", -1, load(
-        "{\"schema\":1,\"outputs\":{\"a\":{\"kind\":\"awg\",\"devices\":[\"x0\",\"x1\"]}},"
-        "\"channels\":[]}"));
-    check("… прежним текстом", 1, has("у kind awg одно устройство"));
-
-    /* Пул из ста устройств и пять пулов по шестнадцать: безымянных членов сколько написано (раньше
-     * «не больше 16 в пуле и 64 на спеку»). */
-    {
-        char *big = malloc(65536), *o = big;
-        o += sprintf(o, "{\"schema\":1,\"outputs\":{");
-        for (int i = 0; i < 5; i++) {
-            o += sprintf(o, "%s\"p%d\":{\"kind\":\"interface\",\"devices\":[", i ? "," : "", i);
-            for (int k = 0; k < 16; k++) o += sprintf(o, "%s\"d%d_%d\"", k ? "," : "", i, k);
-            o += sprintf(o, "]}");
-        }
-        o += sprintf(o, ",\"big\":{\"kind\":\"interface\",\"devices\":[");
-        for (int k = 0; k < 100; k++) o += sprintf(o, "%s\"e%d\"", k ? "," : "", k);
-        sprintf(o, "]}},\"channels\":[]}");
-        check("пулы на 80 + 100 устройств — принимаются", 0, load(big));
-        check("безымянных членов 180", 180, (long)g_spec.anon_n);
-        const struct output *bg = out_by_name(&g_spec, "big");
-        check("в пуле из ста устройств сто кандидатов", 100, bg ? (long)out_members_n(&g_spec, bg) : -1);
-        check_str("последний кандидат сотого пула — e99", "e99",
-                  bg ? out_member(&g_spec, bg, 99)->device : "");
-        free(big);
-    }
-}
-
-/* ---- спека v2 → та же модель (src/model/v2.c) --------------------------------------------- */
+/* ---- спека v2 → модель (src/model/v2.c) --------------------------------------------------- */
 
 static void t_v2(void) {
     check("v2: разобрана", 0, load(
@@ -679,11 +484,13 @@ static void t_pick(void) {
  * получают хвост «x»; остальные имена — как были (от них зависит перенос счётчиков). */
 static void t_set_name_twin(void) {
     char spec[8192], *o = spec;
-    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
-                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"channels\":[");
-    o += sprintf(o, "{\"name\":\"k0\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}");
+    o += sprintf(o, "{\"version\":2,\"lan\":{\"addr\":[\"192.168.1.0/24\"]},\"clients\":{");
+    for (int i = 1; i <= 16; i++) o += sprintf(o, "%s\"k%d\":{\"addr\":[\"10.0.0.%d\"]}", i > 1 ? "," : "", i, i);
+    o += sprintf(o, "},\"lists\":{\"a\":{\"prefixes_file\":[\"TMP/a.lst\"]}},"
+                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"rules\":[");
+    o += sprintf(o, "{\"name\":\"k0\",\"to\":[\"a\"],\"out\":\"vpn\"}");
     for (int i = 1; i <= 16; i++)
-        o += sprintf(o, ",{\"name\":\"k%d\",\"from\":[\"10.0.0.%d\"],\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}", i, i);
+        o += sprintf(o, ",{\"name\":\"k%d\",\"for\":[\"k%d\"],\"to\":[\"a\"],\"out\":\"vpn\"}", i, i);
     sprintf(o, "]}");
     check("17 списков клиентов разобраны", 0, load(spec));
     if (g_msg[0]) printf("     %s\n", g_msg);
@@ -701,11 +508,13 @@ static void t_set_name_twin(void) {
     check_str("клиенты 15: имя прежнее", "vpn_ip_c15", a);
 
     o = spec;
-    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
-                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"channels\":[");
+    o += sprintf(o, "{\"version\":2,\"lan\":{\"addr\":[\"192.168.1.0/24\"]},\"lists\":{");
     for (int i = 1; i <= 16; i++)
-        o += sprintf(o, "%s{\"name\":\"p%d\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"],\"proto\":\"udp\",\"ports\":[\"%d\"]},\"out\":\"vpn\"}",
+        o += sprintf(o, "%s\"p%d\":{\"prefixes_file\":[\"TMP/a.lst\"],\"proto\":\"udp\",\"ports\":[\"%d\"]}",
                      i > 1 ? "," : "", i, 1000 + i);
+    o += sprintf(o, "},\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"rules\":[");
+    for (int i = 1; i <= 16; i++)
+        o += sprintf(o, "%s{\"name\":\"p%d\",\"to\":[\"p%d\"],\"out\":\"vpn\"}", i > 1 ? "," : "", i, i);
     sprintf(o, "]}");
     check("16 сужений разобраны", 0, load(spec));
     if (g_msg[0]) printf("     %s\n", g_msg);
@@ -721,12 +530,14 @@ static void t_set_name_twin(void) {
     /* Соседа нет — имя прежнее: список клиентов 1 ведёт в другой выход, и «vpn_ip_c16» ни с чьим
      * двойником IPv6 не совпадает. Переименование выпущенных наборов обнулило бы им счётчики. */
     o = spec;
-    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
+    o += sprintf(o, "{\"version\":2,\"lan\":{\"addr\":[\"192.168.1.0/24\"]},\"clients\":{");
+    for (int i = 1; i <= 16; i++) o += sprintf(o, "%s\"k%d\":{\"addr\":[\"10.0.0.%d\"]}", i > 1 ? "," : "", i, i);
+    o += sprintf(o, "},\"lists\":{\"a\":{\"prefixes_file\":[\"TMP/a.lst\"]}},"
                     "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"},"
-                    "\"other\":{\"kind\":\"interface\",\"device\":\"wg1\"}},\"channels\":[");
-    o += sprintf(o, "{\"name\":\"k0\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}");
+                    "\"other\":{\"kind\":\"interface\",\"device\":\"wg1\"}},\"rules\":[");
+    o += sprintf(o, "{\"name\":\"k0\",\"to\":[\"a\"],\"out\":\"vpn\"}");
     for (int i = 1; i <= 16; i++)
-        o += sprintf(o, ",{\"name\":\"k%d\",\"from\":[\"10.0.0.%d\"],\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"%s\"}",
+        o += sprintf(o, ",{\"name\":\"k%d\",\"for\":[\"k%d\"],\"to\":[\"a\"],\"out\":\"%s\"}",
                      i, i, i == 1 ? "other" : "vpn");
     sprintf(o, "]}");
     check("17 списков клиентов, первый — в другой выход, разобраны", 0, load(spec));
@@ -755,11 +566,6 @@ static void t_overlap(void) {
     strcpy(from[1][0], "uid:10011-10020");
     seg = rule_segs(&s);
     check("соседние диапазоны UID — одна группа A", 0, seg ? seg[2] : -1);
-    free(seg);
-    strcpy(from[0][0], "a:b:c:d:e:f");
-    strcpy(from[1][0], "0A:0B:0C:0D:0E:0F");
-    seg = rule_segs(&s);
-    check("короткая и полная запись одного MAC v1 — правила A разделены", 1, seg ? seg[2] : -1);
     free(seg);
 }
 
@@ -820,32 +626,21 @@ static void t_names(void) {
     check("путь: с переводом строки — нет", 0, spec_path_ok("/tmp/a.lst\n1|x"));
     check("путь: относительный с «dns:» — нет", 0, spec_path_ok("dns:9"));
 
-    /* Спека v1: from и from_default уходят в текст набора как есть — проверяются, как у v2. */
-    #define V1(body) "{\"schema\":2," body ",\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}}," \
-                     "\"channels\":[{\"name\":\"a\",%s\"match\":{\"prefixes_files\":[\"%s\"]},\"out\":\"vpn\"}]}"
-    char spec[2048];
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"), "", "TMP/a.lst");
-    check("v1: обычная спека читается", 0, load(spec));
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24 } accept; ip saddr { 1.1.1.1\"]"), "", "TMP/a.lst");
-    check("v1: from_default с текстом nft — отказ", -1, load(spec));
-    check("  назван", 1, has("from_default") && has("не адрес"));
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/33\"]"), "", "TMP/a.lst");
-    check("v1: from_default с длиной префикса 33 — отказ", -1, load(spec));
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\",\"fd00::/8\"]"),
-             "\"from\":[\"192.168.1.5\",\"192.168.1.9-192.168.1.20\",\"fd00::5\"],", "TMP/a.lst");
-    check("v1: адрес, диапазон и IPv6 в from — читается", 0, load(spec));
+    /* lan.addr и адреса клиентов уходят в текст набора как есть — разбор берёт только адреса. */
+    #define V2(lan, cl) "version: 2\nlan: { addr: [" lan "] }\nclients: { c: { addr: [" cl "] } }\n" \
+                        "lists: { a: { prefixes_file: [TMP/a.lst] } }\n" \
+                        "outputs: { vpn: { kind: interface, device: wg0 } }\n" \
+                        "rules: [ { name: a, for: [c], to: [a], out: vpn } ]\n"
+    check("v2: обычная спека читается", 0, load(V2("192.168.1.0/24", "192.168.1.5")));
+    check("v2: lan.addr с текстом nft — отказ", -1, load(V2("'192.168.1.0/24 } accept; ip saddr { 1.1.1.1'", "192.168.1.5")));
+    check("  назван", 1, has("lan.addr") && has("не адрес"));
+    check("v2: lan.addr с длиной префикса 33 — отказ", -1, load(V2("192.168.1.0/33", "192.168.1.5")));
+    check("v2: адрес, диапазон и IPv6 у клиента — читается", 0,
+          load(V2("192.168.1.0/24, 'fd00::/8'", "192.168.1.5, 192.168.1.9-192.168.1.20, 'fd00::5'")));
     if (g_msg[0]) printf("     %s\n", g_msg);
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"),
-             "\"from\":[\"aa:bb:cc:dd:ee:ff\"],", "TMP/a.lst");
-    check("v1: MAC в from — читается", 0, load(spec));
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"),
-             "\"from\":[\"10.0.0.1, 10.0.0.2 } drop comment x {\"],", "TMP/a.lst");
-    check("v1: from с текстом nft — отказ", -1, load(spec));
-    check("  назван", 1, has("from:") && has("не адрес"));
-    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"), "", "TMP/a.lst|/etc/hostname|dns:9");
-    check("v1: путь списка с «|» — отказ", -1, load(spec));
-    check("  назван", 1, has("путь списка"));
-    #undef V1
+    check("v2: адрес клиента с текстом nft — отказ", -1, load(V2("192.168.1.0/24", "'10.0.0.1, 10.0.0.2 } drop comment x {'")));
+    check("  назван", 1, has("clients.c.addr") && has("не адрес"));
+    #undef V2
     check("v2: путь списка с «|» — отказ", -1,
           load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  vpn: { kind: interface, device: wg0 }\n"
                "lists:\n  d: { domains_file: 'TMP/a.lst|/etc/hostname|dns:9' }\n"
@@ -912,14 +707,13 @@ int main(void) {
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
     steer_set_rt_tables_dir(g_tmp);
-    check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
+    check("независимые контексты разбора", 1, memcap_run(nested_parse, NULL, 32, 4) >= 0);
     nested = 2;
     check("второй разбор v2 сохраняет отложенный отказ первого", 1,
           load("version: 2\nlists: {a: {domains: [a.example]}}\n") == -1 &&
           !strcmp(g_code, "spec.unsup_inline_list") && !nested);
     t_reserved_device();
     t_rules();
-    t_groups();
     t_set_name_twin();
     t_overlap();
     t_v2();

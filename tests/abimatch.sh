@@ -66,7 +66,7 @@ if [ "$(uname -m)" = x86_64 ]; then
     n1cur=$(sed -n 's/^#define S2P_NET_VERSION "\(.*\)"$/\1/p' src/net1/s2pnet.h)
     has "net1: отпечаток из реестра" "$report" "$(awk -v v="$n1cur" '$1==v {print $3}' build/net1/abi.lst)) подходит"
     # У net.o правильные версия и отпечаток, но нет новых экспортов net1.
-    for entry in vless:SL_FULL warpbox:wb_json_string; do
+    for entry in vless:SL_FULL; do
         name=${entry%:*}
         sym=${entry#*:}
         cc $inc -DSTEER_NET1_PLUGIN_"$name" -D"$sym=s2p_$sym" src/net1/s2pcheck.c \
@@ -268,7 +268,7 @@ if [ -x "$STEERD" ]; then
     mkdir -p "$tmp/bin" "$tmp/d"
     printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/nft"
     chmod +x "$tmp/bin/nft"
-    printf '{"schema":1,"from_default":["127.0.0.0/8"],"outputs":{"direct":{"kind":"direct"}},"channels":[]}\n' > "$tmp/d/spec.json"
+    printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"outputs":{"direct":{"kind":"direct"}}}\n' > "$tmp/d/spec.json"
     uid_flag="--allow-uid $(id -u)"
     daemon() {   # daemon ФАЙЛ-.so — поднять steerd с плагином в so.load, ждать сокет; $SRVPID
         rm -rf "$tmp/d/state"

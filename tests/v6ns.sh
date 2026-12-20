@@ -40,7 +40,7 @@ cleanup() {
     [ -n "$tmp" ] && rm -rf "$tmp"
 }
 trap cleanup EXIT
-# Выход без IPv6 в фикстурах — мост Telegram (kind: tgws), вид плагина tgws: каталог плагинов дерева.
+# Выход без IPv6 в фикстурах — interface tg0 с ipv6: off.
 sh tests/plugroot.sh "$tmp/plugins" "${BUILD:-build}" >/dev/null || { echo "v6ns: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 pass=0 fail=0
@@ -94,6 +94,8 @@ $IT ip addr add 8.8.8.8/32 dev dum0
 $IT ip -6 route add fd00:1::/64 via fd00:2::1
 $IW ip link add dum0 type dummy
 $IW ip link set dum0 up
+ip link add tg0 type dummy
+ip link set tg0 up
 $IW ip addr add 2001:db8:9::1/128 dev dum0
 $IW ip addr add 2001:db8:5::1/128 dev dum0
 # Адрес из списка туннеля, который знает только провайдер: ответ на него — это утечка напрямую.
@@ -104,17 +106,42 @@ ping6c() { $IC ping -6 -c 1 -W 2 "$1" >/dev/null 2>&1 && echo ok || echo нет;
 check "без движка: адрес за туннелем недостижим (его знает только туннель)" "нет" \
     "$(ping6c 2001:db8:1::1)"
 check "без движка: адрес провайдера достижим" "ok" "$(ping6c 2001:db8:9::1)"
-check "без движка: адрес правила tgws достижим напрямую" "ok" "$(ping6c 2001:db8:5::1)"
+check "без движка: адрес правила выхода без IPv6 достижим напрямую" "ok" "$(ping6c 2001:db8:5::1)"
 check "без движка: адрес списка у провайдера достижим напрямую" "ok" "$(ping6c 2001:db8:1::77)"
 
 printf '203.0.113.0/24\n2001:db8:1::/48\n' > "$tmp/a.lst"
 printf '2001:db8:5::/48\n' > "$tmp/t.lst"
 cat > "$tmp/spec.json" <<EOF
-{ "schema": 2, "lan_devices": ["r0"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0", "on_fail": "drop" },
-               "tg": { "kind": "tgws", "domain": "example.com" } },
-  "channels": [ { "name": "a", "match": { "prefixes_file": "$tmp/a.lst" }, "out": "wg" },
-                { "name": "t", "match": { "prefixes_file": "$tmp/t.lst" }, "out": "tg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["r0"]
+  },
+  "lists": {
+    "a": {
+      "prefixes_file": ["$tmp/a.lst"]
+    },
+    "t": {
+      "prefixes_file": ["$tmp/t.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"},
+    "tg": {"kind": "interface", "device": "tg0", "ipv6": "off"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "wg"
+    },
+    {
+      "name": "t",
+      "to": ["t"],
+      "out": "tg"
+    }
+  ]
+}
 EOF
 S="--spec $tmp/spec.json --state-dir $tmp/st"
 "$BIN" apply $S >"$tmp/apply.out" 2>&1
@@ -130,7 +157,7 @@ check "  в таблице IPv6 выхода — default в t0" "1" \
 # Запрет в таблице IPv6 — prohibit (с 1.10): отказ приходит клиенту сразу, а не по таймауту.
 check "  и запасной запрет (prohibit)" "1" \
     "$(ip -6 route show table "$tbl" | grep -c '^prohibit default.*metric 65535')"
-check "  у выхода без IPv6 (tgws) правила IPv6 нет" "0" \
+check "  у выхода без IPv6 (ipv6: off) правила IPv6 нет" "0" \
     "$(ip -6 rule show | grep -c "fwmark 0x$(awk '$1 == "tg" { print $2 }' "$tmp/st/registry")/")"
 
 check "клиент: подсеть IPv6 из списка — в туннель (ответил туннель)" "ok" \
@@ -224,7 +251,7 @@ wait "$D" 2>/dev/null
 #            v6-двойник пометило поддельный адрес (набор «<канал>6»), а dnat по карте fakeip6
 #            перевёл его в настоящий, и маршрут метки увёл пакет в туннель;
 #   real-ip: получает настоящий адрес, он лежит в наборе «<канал>6» со сроком, пинг — в туннель.
-# Та же спека записью v1 (dspec.json) даёт тот же набор правил и те же ответы на AAAA — это
+# Та же спека записью JSON (dspec.json) даёт тот же набор правил и те же ответы на AAAA — это
 # проверяется вторым резолвером в конце раздела.
 if command -v python3 >/dev/null 2>&1; then
     $IT ip addr add 2001:db8:7::1/128 dev t1 nodad
@@ -243,7 +270,7 @@ lists:
   r: { domains_file: $tmp/r.lst }
 outputs:
   wg: { kind: interface, device: t0, on_fail: drop }
-  tg: { kind: tgws, domain: example.com }
+  tg: { kind: interface, device: tg0, ipv6: off }
 rules:
   - { name: a, to: a, out: wg }
   - { name: t, to: t, out: tg }
@@ -251,14 +278,53 @@ rules:
   - { name: r, to: r, out: wg, resolve: realip }
 EOF
     cat > "$tmp/dspec.json" <<EOF
-{ "schema": 2, "lan_devices": ["r0"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0", "on_fail": "drop" },
-               "tg": { "kind": "tgws", "domain": "example.com" } },
-  "channels": [ { "name": "a", "match": { "prefixes_file": "$tmp/a.lst" }, "out": "wg" },
-                { "name": "t", "match": { "prefixes_file": "$tmp/t.lst" }, "out": "tg" },
-                { "name": "f", "match": { "domains_files": ["$tmp/f.lst"] }, "out": "wg" },
-                { "name": "r", "match": { "domains_files": ["$tmp/r.lst"], "mode": "realip" },
-                  "out": "wg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["r0"]
+  },
+  "lists": {
+    "a": {
+      "prefixes_file": ["$tmp/a.lst"]
+    },
+    "t": {
+      "prefixes_file": ["$tmp/t.lst"]
+    },
+    "f": {
+      "domains_file": ["$tmp/f.lst"]
+    },
+    "r": {
+      "domains_file": ["$tmp/r.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"},
+    "tg": {"kind": "interface", "device": "tg0", "ipv6": "off"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "wg"
+    },
+    {
+      "name": "t",
+      "to": ["t"],
+      "out": "tg"
+    },
+    {
+      "name": "f",
+      "to": ["f"],
+      "out": "wg"
+    },
+    {
+      "name": "r",
+      "to": ["r"],
+      "out": "wg",
+      "resolve": "realip"
+    }
+  ]
+}
 EOF
     DS="--spec $tmp/dspec.yaml --state-dir $tmp/st"
     "$BIN" apply $DS >"$tmp/apply-d.out" 2>&1
@@ -351,26 +417,26 @@ PY
         "$("$BIN" explain 2001:db8:9::1 $DS 2>/dev/null | grep -c '^2001:db8:9::1 -> no channel matches -> direct')"
     check "explain IPv6 правила в выход без IPv6 — отбрасывается" "1" \
         "$("$BIN" explain 2001:db8:5::1 $DS 2>/dev/null | grep -c 'выход без IPv6')"
-    # Спека v1 с теми же каналами: набор правил тот же до байта (с «<канал>6» и v6-двойниками),
+    # Та же спека JSON: набор правил тот же до байта (с «<канал>6» и v6-двойниками),
     # и таблица резолвера с теми же семействами («46» у обоих каналов), и на AAAA — те же ответы.
     # Свой резолвер на своём порту и со своим каталогом состояния, рядом с первым. Сверка наборов
     # правил — в третьем, чистом каталоге: в $tmp/st уже лежит файл fake-IP, а apply засевает из
     # него карты, и разница была бы в состоянии, а не в спеке.
     D1="--spec $tmp/dspec.json --state-dir $tmp/st1"
-    check "спека v1: тот же набор правил, что у v2" "same" \
+    check "спека JSON: тот же набор правил, что у v2" "same" \
         "$("$BIN" apply --dry-run --spec "$tmp/dspec.yaml" --state-dir "$tmp/stc" 2>/dev/null > "$tmp/r2.nft"
            "$BIN" apply --dry-run --spec "$tmp/dspec.json" --state-dir "$tmp/stc" 2>/dev/null > "$tmp/r1.nft"
            cmp -s "$tmp/r1.nft" "$tmp/r2.nft" && grep -q "set ${set_f}6 {" "$tmp/r1.nft" &&
            echo same || echo differ)"
-    check "спека v1: в таблице резолвера оба канала — IPv4 и IPv6" "46 46" \
+    check "спека JSON: в таблице резолвера оба канала — IPv4 и IPv6" "46 46" \
         "$("$BIN" dnsd-table $D1 2>/dev/null | awk -F'|' 'NF > 4 { printf "%s%s", s, $4; s = " " }')"
     mkdir -p "$tmp/st1"
     "$BIN" dnsd $D1 --listen-port 15391 --upstream-port 15393 >"$tmp/dnsd1.out" 2>&1 & DN1=$!
     pids="$pids $DN1"
     sleep 1
-    check "спека v1: AAAA имени fake-IP — поддельный IPv6 из пула" "fdfe:dcba:9876::c612" \
+    check "спека JSON: AAAA имени fake-IP — поддельный IPv6 из пула" "fdfe:dcba:9876::c612" \
         "$($IC python3 "$tmp/q6.py" fd00:1::1 15391 fake.test | sed 's/:[0-9a-f]*$//')"
-    check "спека v1: AAAA имени real-ip — настоящий адрес" "2001:db8:8::1" \
+    check "спека JSON: AAAA имени real-ip — настоящий адрес" "2001:db8:8::1" \
         "$($IC python3 "$tmp/q6.py" fd00:1::1 15391 real.test)"
     kill "$DN" "$DN1" "$UP" 2>/dev/null
     wait "$DN" 2>/dev/null

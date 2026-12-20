@@ -29,8 +29,7 @@
 # без пробы TCP (через его устройство-заглушку она бы не прошла), его down переключает выход-пул
 # внеочередным проходом (период сторожа — 600 с), status показывает node_down с причиной, diag —
 # «узел перестал отвечать», а up возвращает пул; ход перебора узлов vless status берёт из памяти демона;
-# оживление обфускатора — перезапуск помощника демоном (helper-down с причиной, helper-up), ubus
-# не зовётся.
+# ubus не зовётся.
 #
 # Под root стенд уходит в своё сетевое пространство (unshare -n); без root — петля хоста и
 # высокие порты. Без python3 — пропуск (заглушка апстрима и запросы DNS).
@@ -45,7 +44,7 @@ fi
 [ "${SUPD_INNER:-}" = 1 ] && ip link set lo up 2>/dev/null
 
 tmp="$(mktemp -d)"
-# Помощника obfs выходу interface даёт плагин obfs (вид interface, helper.when obfs): каталог плагинов стенда.
+# Помощника выходу socks даёт плагин proxy: каталог плагинов стенда.
 sh tests/plugroot.sh "$tmp/plugins" "$(dirname "$BIN")" || { echo "supdmatch: каталог плагинов не собран"; exit 2; }
 STEER_PLUGINS_ROOT="$tmp/plugins"; STEER_PLUGINS_ETC="$tmp/plugetc"; export STEER_PLUGINS_ROOT STEER_PLUGINS_ETC
 mkdir -p "$tmp/st"
@@ -171,24 +170,28 @@ wait_for '[ -s "$tmp/ports" ]' 5 || { echo "supdmatch: апстрим не за�
 read -r UPORT LPORT LPORT5 LPORT6 LPORT6O < "$tmp/ports" || exit 2
 
 printf 'swap.test\n' > "$tmp/swap.lst"
-# spec [chan] — выходы с obfs: a идёт через t (via), b сам по себе; порядок в спеке — a, t, b.
-# $BSRV — сервер обфускации выхода b. chan=1 — доменный канал swap.test → t.
+printf 'socks5://127.0.0.1:1080#n\n' > "$tmp/s1.sub"
+printf 'socks5://127.0.0.1:1081#n\n' > "$tmp/s2.sub"
+# spec [chan] — выходы socks: a идёт через t (over), b сам по себе; порядок в спеке — a, t, b.
+# $BSUB — подписка выхода b (s1 или s2). chan=1 — ещё и доменное правило swap.test → t. Правило по
+# адресам ведёт на t всегда: выход без правил — другой {conf} (trace_used), то есть перезапуск.
+printf '198.51.100.0/24\n' > "$tmp/t.lst"
 spec() {
-    chans='[]'
-    [ -n "${1:-}" ] && chans="[{\"name\":\"c\",\"match\":{\"domains_files\":[\"$tmp/swap.lst\"]},\"out\":\"t\"}]"
+    lists="{\"p\":{\"prefixes_file\":[\"$tmp/t.lst\"]}}" rules='[{"name":"p","to":["p"],"out":"t"}]'
+    if [ -n "${1:-}" ]; then
+        lists="{\"p\":{\"prefixes_file\":[\"$tmp/t.lst\"]},\"c\":{\"domains_file\":[\"$tmp/swap.lst\"]}}"
+        rules='[{"name":"p","to":["p"],"out":"t"},{"name":"c","to":["c"],"out":"t"}]'
+    fi
     cat > "$tmp/spec.json" <<EOF
-{"schema":2,"from_default":["127.0.0.0/8"],"outputs":{
- "a":{"kind":"interface","device":"wga","via":"t",
-      "obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5101"}},
- "t":{"kind":"interface","device":"wgt",
-      "obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5102"}},
- "b":{"kind":"interface","device":"wgb",
-      "obfs":{"mode":"wg-over-tcp","server":"${BSRV:-10.99.0.3:4443}","listen":"127.0.0.1:5103"}}},
- "channels":$chans}
+{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":$lists,"outputs":{
+ "a":{"kind":"tunnel","protocol":"socks","subscription":"$tmp/s1.sub","over":"t"},
+ "t":{"kind":"tunnel","protocol":"socks","subscription":"$tmp/s1.sub"},
+ "b":{"kind":"tunnel","protocol":"socks","subscription":"$tmp/${BSUB:-s1}.sub"}},
+ "rules":$rules}
 EOF
 }
-pid_of() { grep "^obfs $1 " "$tmp/log" | tail -1 | cut -d' ' -f3; }
-runs() { grep -c "^obfs $1 " "$tmp/log" 2>/dev/null; }
+pid_of() { grep "^proxy $1 " "$tmp/log" | tail -1 | cut -d' ' -f3; }
+runs() { grep -c "^proxy $1 " "$tmp/log" 2>/dev/null; }
 alive() { p="$(pid_of "$1")"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo yes || echo no; }
 self_uid="--allow-uid $(id -u)"
 ctl() { "$BIN" ctl --socket "$tmp/s.sock" "$@"; }
@@ -202,9 +205,9 @@ D=$!
 wait_for '[ -S "$tmp/s.sock" ] && [ "$(runs a)" = 1 ] && [ "$(runs b)" = 1 ]' 5
 check "поднято по помощнику на выход" "1 1 1" "$(runs a) $(runs t) $(runs b)"
 check "  в порядке via: цель t раньше a, идущего через неё (b — в порядке спеки)" "t b a" \
-    "$(grep -o 'supervise: obfs [a-z]* запущен' "$tmp/d.err" | awk '{print $3}' | tr '\n' ' ' | sed 's/ $//')"
+    "$(grep -o 'supervise: proxy [a-z]* запущен' "$tmp/d.err" | awk '{print $3}' | tr '\n' ' ' | sed 's/ $//')"
 check "  каждому — своя труба событий (STEER_EVENT_FD)" "3" \
-    "$(grep '^obfs ' "$tmp/log" | awk '$4 != "-"' | wc -l | tr -d ' ')"
+    "$(grep '^proxy ' "$tmp/log" | awk '$4 != "-"' | wc -l | tr -d ' ')"
 DN="$(grep -o 'supervise: dnsd запущен (pid [0-9]*' "$tmp/d.err" | grep -o '[0-9]*$')"
 check "резолвер поднят демоном — на таблице" "1" \
     "$(tr '\0' ' ' < "/proc/$DN/cmdline" 2>/dev/null | grep -c -- ' dnsd --table-fd ')"
@@ -215,18 +218,18 @@ wait_for 'grep -q "\"cmd\":\"subscribe\"" "$tmp/sub.out" 2>/dev/null' 5
 touch "$tmp/go"
 wait_for '[ "$(grep -c "\"ev\":\"helper-up\"" "$tmp/sub.out")" = 3 ] && grep -q "\"ev\":\"node\"" "$tmp/sub.out"' 5
 check "up из трубы — подписчику helper-up по каждому выходу" \
-'{"v":1,"ev":"helper-up","out":"a","helper":"obfs"}
-{"v":1,"ev":"helper-up","out":"b","helper":"obfs"}
-{"v":1,"ev":"helper-up","out":"t","helper":"obfs"}' "$(grep '"ev":"helper-up"' "$tmp/sub.out" | sort)"
+'{"v":1,"ev":"helper-up","out":"a","helper":"proxy"}
+{"v":1,"ev":"helper-up","out":"b","helper":"proxy"}
+{"v":1,"ev":"helper-up","out":"t","helper":"proxy"}' "$(grep '"ev":"helper-up"' "$tmp/sub.out" | sort)"
 check "node из трубы — подписчику node" '{"v":1,"ev":"node","out":"a","n":2,"total":5}' \
     "$(grep '"ev":"node"' "$tmp/sub.out")"
 
-# health (мост отставил путь до ДЦ; у стенда его пишет заглушка обфускатора — моста в сборке нет):
+# health (мост отставил путь до ДЦ; у стенда его пишет заглушка помощника — моста в сборке нет):
 # подписчику — событие health, в status выхода и в ответе helper — paths_down до конца срока.
 touch "$tmp/health.b"
 wait_for 'grep -q "\"ev\":\"health\"" "$tmp/sub.out"' 5
 check "health из трубы — подписчику health" \
-    '{"v":1,"ev":"health","out":"b","helper":"obfs","dc":2,"media":true,"domain":"kws2.example","cool":300}' \
+    '{"v":1,"ev":"health","out":"b","helper":"proxy","dc":2,"media":true,"domain":"kws2.example","cool":300}' \
     "$(grep '"ev":"health"' "$tmp/sub.out")"
 pdown() { python3 -c 'import json,sys
 d = json.loads(sys.stdin.read())
@@ -264,27 +267,27 @@ wait_for '[ "$(python3 "$tmp/qaaaa.py" "$LPORT" other.test)" = 1 ]' 5
 check "резолвер: канал из таблицы демона забрал swap.test, чужое имя — наверх" "0 1" \
     "$(python3 "$tmp/qaaaa.py" "$LPORT" swap.test) $(python3 "$tmp/qaaaa.py" "$LPORT" other.test)"
 
-# reload без изменений — никого не трогать; со сменой сервера обфускации b — только b.
+# reload без изменений — никого не трогать; со сменой подписки b — только b.
 pa="$(pid_of a)" pt="$(pid_of t)" pb="$(pid_of b)"
 r="$(ctl reload)"
 check "reload с --supervise: резолверу таблица, помощников сверяет демон" "table daemon" \
     "$(printf '%s' "$r" | python3 -c 'import json,sys; d=json.load(sys.stdin)["reload"]; print(d["dnsd"], d["outputs"])')"
 sleep 1
 check "  без изменений спеки — никто не перезапущен" "$pa $pt $pb" "$(pid_of a) $(pid_of t) $(pid_of b)"
-BSRV=10.99.0.4:4443 spec 1
+BSUB=s2 spec 1
 ctl reload >/dev/null
 wait_for '[ "$(runs b)" = 2 ] && [ "$(alive b)" = yes ]' 5
 check "reload со сменой параметров b: b поднят заново" "2 yes" "$(runs b) $(alive b)"
 check "  прежний b погашен" "no" "$(kill -0 "$pb" 2>/dev/null && echo yes || echo no)"
 check "  a и t не тронуты" "$pa $pt" "$(pid_of a) $(pid_of t)"
-check "  и о причине сказано" "1" "$(grep -c 'supervise: obfs b — параметры выхода изменились' "$tmp/d.err")"
+check "  и о причине сказано" "1" "$(grep -c 'supervise: proxy b — параметры выхода изменились' "$tmp/d.err")"
 
 check "  подписчику — helper-down с нашей причиной" \
-    '{"v":1,"ev":"helper-down","out":"b","helper":"obfs","why":"перезапуск: параметры выхода изменились","code":"supd.restart_params","args":{}}' \
+    '{"v":1,"ev":"helper-down","out":"b","helper":"proxy","why":"перезапуск: параметры выхода изменились","code":"supd.restart_params","args":{}}' \
     "$(grep '"ev":"helper-down"' "$tmp/sub.out")"
 
 # Смена спеки меняет поведение резолвера без перезапуска: канала больше нет.
-BSRV=10.99.0.4:4443 spec ""
+BSUB=s2 spec ""
 ctl reload >/dev/null
 sleep 1
 check "резолвер: после reload без канала swap.test уходит наверх" "1" \
@@ -296,25 +299,25 @@ check "  и новую таблицу он принял" "1" "$(grep -c 'таб�
 touch "$tmp/crash.b"
 wait_for 'grep -q "стенд: отказ" "$tmp/sub.out"' 5
 check "down из трубы — подписчику helper-down с причиной" \
-    '{"v":1,"ev":"helper-down","out":"b","helper":"obfs","why":"стенд: отказ"}' \
+    '{"v":1,"ev":"helper-down","out":"b","helper":"proxy","why":"стенд: отказ"}' \
     "$(grep '"ev":"helper-down"' "$tmp/sub.out" | grep 'стенд')"
-check "  в журнале — выход и пауза 5 с" "1" "$(grep -c 'supervise: obfs b вышел (код 3) — перезапуск через 5 с' "$tmp/d.err")"
+check "  в журнале — выход и пауза 5 с" "1" "$(grep -c 'supervise: proxy b вышел (код 3) — перезапуск через 5 с' "$tmp/d.err")"
 sleep 4
 check "  за 4 с ещё не перезапущен" "2" "$(runs b)"
 wait_for '[ "$(runs b)" = 3 ]' 4
 check "  через 5 с перезапущен" "3" "$(runs b)"
 wait_for '[ "$(grep -c "\"ev\":\"helper-up\"" "$tmp/sub.out")" -ge 5 ]' 3
 touch "$tmp/crash.b"
-wait_for 'grep -q "supervise: obfs b вышел (код 3) — перезапуск через 10 с" "$tmp/d.err"' 5
+wait_for 'grep -q "supervise: proxy b вышел (код 3) — перезапуск через 10 с" "$tmp/d.err"' 5
 check "  упал снова сразу — пауза растёт до 10 с" "1" \
-    "$(grep -c 'supervise: obfs b вышел (код 3) — перезапуск через 10 с' "$tmp/d.err")"
+    "$(grep -c 'supervise: proxy b вышел (код 3) — перезапуск через 10 с' "$tmp/d.err")"
 
 # Молча убитый после up — тоже helper-down: причина — сигнал.
 kill -KILL "$(pid_of t)"
-wait_for 'grep -q "\"out\":\"t\",\"helper\":\"obfs\",\"why\"" "$tmp/sub.out"' 5
+wait_for 'grep -q "\"out\":\"t\",\"helper\":\"proxy\",\"why\"" "$tmp/sub.out"' 5
 check "помощник убит молча после up — helper-down с причиной" \
-    '{"v":1,"ev":"helper-down","out":"t","helper":"obfs","why":"процесс убит (сигнал 9)","code":"supd.killed","args":{"1":"9"}}' \
-    "$(grep '"out":"t","helper":"obfs","why"' "$tmp/sub.out")"
+    '{"v":1,"ev":"helper-down","out":"t","helper":"proxy","why":"процесс убит (сигнал 9)","code":"supd.killed","args":{"1":"9"}}' \
+    "$(grep '"out":"t","helper":"proxy","why"' "$tmp/sub.out")"
 wait_for '[ "$(runs t)" = 2 ] && [ "$(alive t)" = yes ]' 8
 wait_for '[ "$(runs b)" -ge 4 ] && [ "$(alive b)" = yes ]' 12
 
@@ -374,8 +377,8 @@ mkdir -p "$tmp/st5"
 printf 'swap.test\n' > "$tmp/l5a.lst"
 printf 'swap.test\nnew.test\n' > "$tmp/l5b.lst"
 spec5() {
-    printf '{"schema":2,"from_default":["127.0.0.0/8"],"outputs":{"t":{"kind":"interface","device":"wgt"}},'\
-'"channels":[{"name":"c","match":{"domains_files":["%s"]},"out":"t"}]}\n' "$1" > "$tmp/spec5.json"
+    printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"lists":{"c":{"domains_file":["%s"]}},'\
+'"outputs":{"t":{"kind":"interface","device":"wgt"}},"rules":[{"name":"c","to":["c"],"out":"t"}]}\n' "$1" > "$tmp/spec5.json"
 }
 d5() {   # d5 ЖУРНАЛ [СПЕКА] — демон стенда в фоне, pid — в $!
     "${D5_BIN:-$BIN}" daemon --supervise $self_uid --socket "$tmp/s5.sock" --spec "${2:-$tmp/spec5.json}" \
@@ -515,10 +518,9 @@ while :; do sleep 0.1 8>&- 9>&-; done
 H
 chmod +x "$tmp/h6"
 mkdir -p "$tmp/st6" "$tmp/st6o"
-spec6() {   # spec6 ФАЙЛ ВЫХОД ПОРТ — один выход с обфускатором
-    printf '{"schema":2,"from_default":["127.0.0.0/8"],"outputs":{"%s":{"kind":"interface",'\
-'"device":"wg%s","obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:%s"}}}}\n' \
-        "$2" "$2" "$3" > "$1"
+spec6() {   # spec6 ФАЙЛ ВЫХОД — один выход socks
+    printf '{"version":2,"lan":{"addr":["127.0.0.0/8"]},"outputs":{"%s":{"kind":"tunnel",'\
+'"protocol":"socks","subscription":"%s"}}}\n' "$2" "$tmp/s1.sub" > "$1"
 }
 d6() {   # d6 ЖУРНАЛ СПЕКА КАТАЛОГ ПОРТ-РЕЗОЛВЕРА — демон стенда в фоне, pid — в $!
     STEER_SUPERVISE_EXE="$tmp/h6" "$BIN" daemon --supervise $self_uid --socket "$3/s.sock" --spec "$2" \
@@ -526,10 +528,10 @@ d6() {   # d6 ЖУРНАЛ СПЕКА КАТАЛОГ ПОРТ-РЕЗОЛВЕРА
         --dnsd-flag --listen-port --dnsd-flag "$4" --dnsd-flag --upstream-port --dnsd-flag "$UPORT" \
         --dnsd-flag --orphan-timeout --dnsd-flag 2 2>"$tmp/$1" &
 }
-pid6() { grep "^obfs $1 " "$tmp/log6" | tail -1 | cut -d' ' -f3; }
-runs6() { grep -c "^obfs $1 " "$tmp/log6" 2>/dev/null; }
-spec6 "$tmp/spec6.json" v 5106
-spec6 "$tmp/spec6o.json" w 5107
+pid6() { grep "^proxy $1 " "$tmp/log6" | tail -1 | cut -d' ' -f3; }
+runs6() { grep -c "^proxy $1 " "$tmp/log6" 2>/dev/null; }
+spec6 "$tmp/spec6.json" v
+spec6 "$tmp/spec6o.json" w
 d6 d6o.err "$tmp/spec6o.json" "$tmp/st6o" "$LPORT6O"; DO6=$!
 d6 d6a.err "$tmp/spec6.json" "$tmp/st6" "$LPORT6"; D=$!
 wait_for '[ "$(runs6 v)" = 1 ] && [ "$(runs6 w)" = 1 ]' 5
@@ -752,52 +754,17 @@ fi
 # Выход-пул vpn из устройств xa и xb — устройств выходов kind=xsteer, чьи помощники (заглушки) пишут
 # up или down по файлу down.<выход>. Устройства — dummy: их наличие сторож видит в своём /sys, а
 # живость решает событие помощника. vl — выход vless, чей помощник застрял на переборе узлов (node
-# 2 из 5). wo — interface с обфускатором;
-# у его устройства нет адреса, проба ICMP его не находит, и сторож его оживляет. ubus, ifdown и
-# ifup — заглушки в PATH демона: ubus записывает вызов, ifdown/ifup отказывают.
+# 2 из 5). ubus, ifdown и ifup — заглушки в PATH демона: ubus записывает вызов, ifdown/ifup отказывают.
 XK="$(dirname "$BIN")/steerd"
 [ -x "$XK" ] || { echo "supdmatch: настоящий steerd не собран: $XK" >&2; exit 2; }
 if [ "${SUPD_INNER:-}" = 1 ] && command -v unshare >/dev/null 2>&1 &&
    unshare -m sh -c 'mount --make-rprivate / && mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys' 2>/dev/null &&
    ip link add xa type dummy 2>/dev/null && ip link add xb type dummy 2>/dev/null &&
-   ip link add wo type dummy 2>/dev/null && ip link add va type dummy 2>/dev/null &&
+   ip link add va type dummy 2>/dev/null &&
    ip link add vb type dummy 2>/dev/null; then
-    for dv in xa xb wo va vb; do ip link set "$dv" addrgenmode none 2>/dev/null; ip link set "$dv" up; done
+    for dv in xa xb va vb; do ip link set "$dv" addrgenmode none 2>/dev/null; ip link set "$dv" up; done
     W="$tmp/w"
     mkdir -p "$W/st" "$W/bin"
-    cat > "$W/event-check.py" <<'PY'
-import json, sys
-
-expected = {"v": 1, "ev": "helper-down", "out": "wo", "helper": "obfs",
-            "why": "перезапуск: выход не отвечает",
-            "code": "supd.restart_unresponsive", "args": {}}
-
-def valid(events):
-    selected = [e for e in events if isinstance(e, dict)
-                and e.get("ev") == "helper-down" and e.get("out") == "wo"]
-    return len(selected) == 1 and all(type(selected[0].get(k)) is type(v) and selected[0][k] == v
-                                      for k, v in expected.items())
-
-if sys.argv[1] == "--selftest":
-    assert valid([dict(expected, future="allowed")])
-    assert not valid([])
-    assert not valid([expected, expected])
-    for key in expected:
-        changed = dict(expected)
-        changed[key] = {"bad": 1} if key == "args" else "wrong"
-        assert not valid([changed]), key
-    assert not valid([dict(expected, v=True)])
-    print("yes")
-else:
-    try:
-        with open(sys.argv[1]) as f:
-            events = [json.loads(line) for line in f if line.strip()]
-        print("yes" if valid(events) else "no")
-    except (OSError, ValueError, TypeError):
-        print("no")
-PY
-    check "оракул helper-down допускает новые поля, но отвергает неверные поля и повторы" "yes" \
-        "$(python3 "$W/event-check.py" --selftest)"
     printf '#!/bin/sh\necho "ubus $*" >> "%s/ubus.log"\nexit 0\n' "$W" > "$W/bin/ubus"
     printf '#!/bin/sh\nexit 1\n' > "$W/bin/ifdown"
     printf '#!/bin/sh\nexit 1\n' > "$W/bin/ifup"
@@ -827,21 +794,17 @@ done
 H
     chmod +x "$W/helper"
     : > "$W/sub.txt"
-    # wspec [wo] — с «wo» ещё и выход с обфускатором.
     wspec() {
-        wo=""
-        [ -n "${1:-}" ] && wo=',"wo":{"kind":"interface","device":"wo","obfs":{"mode":"wg-over-tcp","server":"10.99.0.3:4443","listen":"127.0.0.1:5111"}}'
         cat > "$W/spec.json" <<EOF
-{"schema":2,"from_default":["127.0.0.0/8"],"outputs":{
+{"version":2,"lan":{"addr":["127.0.0.0/8"]},"outputs":{
  "xa":{"kind":"xsteer","conf":"/etc/xa.conf","on_fail":"direct"},
  "xb":{"kind":"xsteer","conf":"/etc/xb.conf","on_fail":"direct"},
- "vpn":{"kind":"interface","devices":["xa","xb"],"on_fail":"drop"},
- "vl":{"kind":"vless","sub_file":"$W/sub.txt","on_fail":"direct"},
- "vx":{"kind":"vless","sub_file":"$W/sub.txt","on_fail":"direct"},
- "va":{"kind":"vless","sub_file":"$W/sub.txt","on_fail":"direct"},
- "vb":{"kind":"vless","sub_file":"$W/sub.txt","on_fail":"direct"},
- "vv":{"kind":"interface","devices":["va","vb"],"on_fail":"drop"}$wo},
- "channels":[]}
+ "vpn":{"kind":"group","pick":"order","members":["xa","xb"],"on_fail":"drop"},
+ "vl":{"kind":"tunnel","protocol":"vless","subscription":"$W/sub.txt","on_fail":"direct"},
+ "vx":{"kind":"tunnel","protocol":"vless","subscription":"$W/sub.txt","on_fail":"direct"},
+ "va":{"kind":"tunnel","protocol":"vless","subscription":"$W/sub.txt","on_fail":"direct"},
+ "vb":{"kind":"tunnel","protocol":"vless","subscription":"$W/sub.txt","on_fail":"direct"},
+ "vv":{"kind":"group","pick":"order","members":["va","vb"],"on_fail":"drop"}}}
 EOF
     }
     wruns() { grep -c "^$1 $2 " "$W/log" 2>/dev/null; }
@@ -867,7 +830,7 @@ EOF
     # встаёт на первое устройство, когда его помощник поднялся (vl ждётся до конца — перебор).
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\"" "$W/sub.out"' 40
     check "сторож с супервизором: помощник поднялся — выход-пул на первом устройстве" \
-        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"xa","why":"start"}' \
+        '{"v":1,"ev":"switched","out":"vpn","from":null,"to":"xa","why":"start","member":"xa"}' \
         "$(grep '"ev":"switched","out":"vpn"' "$W/sub.out")"
     check "  status из памяти — оно же" '"xa"' "$(wst '["outputs"]["vpn"]["device"]')"
     check "  status: перебор узлов vless — из памяти демона" \
@@ -908,7 +871,7 @@ EOF
     touch "$W/down.xa"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\",\"from\":\"xa\"" "$W/sub.out"' 40
     check "помощник xa пишет down — выход переключён на следующее устройство" \
-        '{"v":1,"ev":"switched","out":"vpn","from":"xa","to":"xb","why":"down"}' \
+        '{"v":1,"ev":"switched","out":"vpn","from":"xa","to":"xb","why":"down","member":"xb"}' \
         "$(grep '"ev":"switched","out":"vpn","from":"xa"' "$W/sub.out")"
     check "  status — новое устройство" '"xb"' "$(wst '["outputs"]["vpn"]["device"]')"
     # down помощника — решает сторож, как прежде: у xa on_fail=direct, правило снято, таблица
@@ -920,7 +883,7 @@ EOF
     rm -f "$W/down.xa"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vpn\",\"from\":\"xb\"" "$W/sub.out"' 40
     check "помощник xa пишет up — возврат на него" \
-        '{"v":1,"ev":"switched","out":"vpn","from":"xb","to":"xa","why":"preferred"}' \
+        '{"v":1,"ev":"switched","out":"vpn","from":"xb","to":"xa","why":"preferred","member":"xa"}' \
         "$(grep '"ev":"switched","out":"vpn","from":"xb"' "$W/sub.out")"
     # Снова up того же процесса: маршрут возвращает проход сторожа (was «-» → устройство), а
     # демон по up второй раз не привязывает — привязка одна на подъём устройства.
@@ -935,7 +898,7 @@ EOF
     # устройства va и vb (dummy без адреса в пространстве без маршрутов) соединение TCP не уходит
     # вовсе — проба сторожа признала бы их мёртвыми, а выход-пул vv стоит на va.
     check "клиент vless с watch: пул на первом устройстве, хотя проба TCP через него не прошла бы" \
-        '{"v":1,"ev":"switched","out":"vv","from":null,"to":"va","why":"start"}' \
+        '{"v":1,"ev":"switched","out":"vv","from":null,"to":"va","why":"start","member":"va"}' \
         "$(grep '"ev":"switched","out":"vv"' "$W/sub.out" | head -1)"
     check "  соединение TCP через va и правда не уходит" "no" \
         "$(python3 -c 'import socket
@@ -954,7 +917,7 @@ print(d.get("failed", False), n.get("why", "-"), n.get("since", 0) > 0, sep="|")
     touch "$W/down.va"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vv\",\"from\":\"va\"" "$W/sub.out"' 40
     check "клиент vless пишет down — пул переключён без прохода по периоду" \
-        '{"v":1,"ev":"switched","out":"vv","from":"va","to":"vb","why":"down"}' \
+        '{"v":1,"ev":"switched","out":"vv","from":"va","to":"vb","why":"down","member":"vb"}' \
         "$(grep '"ev":"switched","out":"vv","from":"va"' "$W/sub.out")"
     check "  за секунды, а не за период" "yes" "$([ $(($(date +%s) - t0)) -lt 60 ] && echo yes)"
     check "  подписчику — helper-down с причиной клиента" \
@@ -964,33 +927,24 @@ print(d.get("failed", False), n.get("why", "-"), n.get("since", 0) > 0, sep="|")
     check "  status va — отказ и причина от клиента (node_down)" "True|стенд: узел молчит|True" \
         "$(vast)"
     check "  diag va — узел перестал отвечать, с причиной клиента" \
-        "fail|выход va: узел перестал отвечать, трафик канала идёт напрямую|стенд: узел молчит; выход вернётся сам, когда узел ответит" \
+        "warn|выход va: узел перестал отвечать — группа vv работает через vb|стенд: узел молчит; выход вернётся сам, когда узел ответит" \
         "$(wctl diag | python3 -c 'import json,sys
 d = json.loads(json.load(sys.stdin)["stdout"])
 for c in d["checks"]:
     if c["id"] == "output" and c["what"].startswith("выход va:"): print(c["verdict"], c["what"], c["why"], sep="|")' 2>&1)"
-    check "  оживлять нечего — в журнале, что клиент ищет узел сам" "yes" \
-        "$(grep -q 'va: узел не отвечает — клиент ищет узел сам; жду его сообщения' "$W/d.err" && echo yes)"
+    # Член группы с живым клиентом: группа уходит на соседа, а клиент ищет узел сам — его не оживляют.
+    check "  оживлять нечего — процесс va демон не перезапускал" "0" \
+        "$(grep -c 'va — выход не отвечает, поднимаю заново\|va: не отвечает — перезапускаю' "$W/d.err")"
     # Узел нашёлся: up с watch — возврат, и никаких следов отказа.
     rm -f "$W/down.va"
     wait_for 'grep -q "\"ev\":\"switched\",\"out\":\"vv\",\"from\":\"vb\"" "$W/sub.out"' 40
     check "клиент vless пишет up — пул вернулся на va" \
-        '{"v":1,"ev":"switched","out":"vv","from":"vb","to":"va","why":"preferred"}' \
+        '{"v":1,"ev":"switched","out":"vv","from":"vb","to":"va","why":"preferred","member":"va"}' \
         "$(grep '"ev":"switched","out":"vv","from":"vb"' "$W/sub.out")"
     wait_for '[ "$(vast)" = "False|-|False" ]' 10
     check "  status va — снова в строю, node_down нет" "False|-|False" "$(vast)"
     check "  файлов probe-* по-прежнему нет" "" "$(nofiles)"
 
-    # Выход с обфускатором: его устройство не отвечает — оживление перезапуском помощника в демоне.
-    wspec wo
-    wctl reload >/dev/null
-    wait_for '[ "$(wruns obfs wo)" = 2 ] && grep -q "\"ev\":\"helper-up\",\"out\":\"wo\"" "$W/sub.out" &&
-              [ "$(grep -c "\"ev\":\"helper-up\",\"out\":\"wo\"" "$W/sub.out")" = 2 ]' 40
-    check "оживление обфускатора: помощник перезапущен демоном" "2" "$(wruns obfs wo)"
-    check "  подписчику — helper-down с причиной" \
-        "yes" "$(python3 "$W/event-check.py" "$W/sub.out")"
-    check "  и helper-up после подъёма" "2" "$(grep -c '"ev":"helper-up","out":"wo"' "$W/sub.out")"
-    check "  в журнале — почему" "1" "$(grep -c 'supervise: obfs wo — выход не отвечает, поднимаю заново' "$W/d.err")"
     check "  ubus не звался" "" "$(cat "$W/ubus.log" 2>/dev/null)"
     check "  файлов probe-* и xsteer-*.json по-прежнему нет" "" "$(nofiles)"
     check "  журнал демона — с уровнем" "0" \
@@ -1000,9 +954,9 @@ for c in d["checks"]:
     kill -TERM $WD 2>/dev/null
     wait_for '! kill -0 $WD 2>/dev/null' 15
     WD=""
-    ip link del xa; ip link del xb; ip link del wo; ip link del va; ip link del vb
+    ip link del xa; ip link del xb; ip link del va; ip link del vb
 else
-    echo "supdmatch: нужны root, своё сетевое пространство, mount/unshare, sysfs и пять dummy — сторож с супервизором пропущен"
+    echo "supdmatch: нужны root, своё сетевое пространство, mount/unshare, sysfs и четыре dummy — сторож с супервизором пропущен"
 fi
 
 printf '\nsupdmatch: %s passed, %s failed\n' "$pass" "$fail"

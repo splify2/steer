@@ -50,15 +50,18 @@ printf '203.0.113.0/24\n' > $W/p.lst
 printf '198.51.100.0/24\n' > $W/q.lst
 printf 'example.com\n' > $W/d.lst
 cat > $W/local.json <<J
-{ "schema": 2, "lan_devices": ["rndis0"],
+{ "version": 2, "lan": { "devices": ["rndis0"] },
+  "clients": { "app": { "uid": ["10123"] }, "self": { "self": true }, "full": { "uid": ["10500-10510"] } },
+  "lists": { "p": { "prefixes_file": ["$W/p.lst"] }, "q": { "prefixes_file": ["$W/q.lst"] },
+             "d": { "domains_file": ["$W/d.lst"] } },
   "outputs": { "vpn": { "kind": "interface", "device": "wg9", "on_fail": "drop" },
                "vpn2": { "kind": "interface", "device": "wg8", "on_fail": "direct" } },
-  "channels": [
-    { "name": "app", "from": ["uid:10123"], "match": { "prefixes_files": ["$W/p.lst"] }, "out": "vpn" },
-    { "name": "all", "from": ["self"], "match": { "prefixes_files": ["$W/q.lst"] }, "out": "vpn2" },
-    { "name": "full", "from": ["uid:10500-10510"], "match": { "any": true, "allow_all": true }, "out": "vpn" },
-    { "name": "lan", "match": { "prefixes_files": ["$W/p.lst"] }, "out": "vpn2" },
-    { "name": "dom", "from": ["uid:10123"], "match": { "domains_files": ["$W/d.lst"] }, "out": "vpn" } ] }
+  "rules": [
+    { "name": "app", "for": ["app"], "to": ["p"], "out": "vpn" },
+    { "name": "all", "for": ["self"], "to": ["q"], "out": "vpn2" },
+    { "name": "full", "for": ["full"], "to": "all", "out": "vpn" },
+    { "name": "lan", "to": ["p"], "out": "vpn2" },
+    { "name": "dom", "for": ["app"], "to": ["d"], "out": "vpn" } ] }
 J
 printf 'example.com\n' > $W/d.lst
 S="--spec $W/local.json --state-dir /tmp/st"

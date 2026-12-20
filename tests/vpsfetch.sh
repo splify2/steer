@@ -106,7 +106,6 @@ check "названа третья" "1" "$(printf '%s\n' "$out" | grep -c 'не 
 WF=.github/workflows/release.yml
 check "релиз выкладывает сборки VPS в ветку dist-vps" "1" "$(grep -c 'DIST_VPS: dist-vps' "$WF")"
 check "и кладёт туда именно архивы хаба" "1" "$(grep -c 'out/steer-hub-\*\.tar\.gz /tmp/dist-vps/' "$WF")"
-check "и архивы обфускатора" "1" "$(grep -c 'out/steer-obfs-\*\.tar\.gz /tmp/dist-vps/' "$WF")"
 # Пакеты роутера сюда не едут и не должны: их ветка dist качается роутером ЦЕЛИКОМ, и лишние
 # два мегабайта сборок для VPS платил бы каждый роутер.
 check "пакеты роутера в ветку VPS не попадают" "0" \

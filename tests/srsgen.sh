@@ -38,19 +38,58 @@ run() {
 }
 cmp_nft() { diff "$tmp/$1.nft" "$tmp/$2.nft" > "$tmp/$1-$2.diff" 2>&1 && echo same || { head -20 "$tmp/$1-$2.diff"; echo differ; }; }
 
-OUT='"outputs": { "vpn": { "kind": "interface", "device": "wg0" } }'
 
 # ---- 1. telegram: имена и подсети в одном наборе --------------------------------------------
 "$BIN" srs-read "$FIX/telegram.srs" --out "$tmp/tg.dom" --prefixes-out "$tmp/tg.pfx" 2>/dev/null
 run tg_srs env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "tg", "match": { "srs_file": "FIX/telegram.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "tg": {
+      "srs": ["FIX/telegram.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "tg",
+      "to": ["tg"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "telegram: принят" 0 "$rc"
 run tg_lst env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "tg", "match": { "domains_file": "TMP/tg.dom",
-                                           "prefixes_file": "TMP/tg.pfx" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "tg": {
+      "prefixes_file": ["TMP/tg.pfx"],
+      "domains_file": ["TMP/tg.dom"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "tg",
+      "to": ["tg"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "telegram: тот же набор правил, что с разложенными списками" same "$(cmp_nft tg_srs tg_lst)"
 check "telegram: без предупреждений" "" "$(cat "$tmp/tg_srs.err")"
@@ -58,26 +97,107 @@ check "telegram: без предупреждений" "" "$(cat "$tmp/tg_srs.err
 # ---- 2. youtube: одни имена ------------------------------------------------------------------
 "$BIN" srs-read "$FIX/youtube.srs" --out "$tmp/yt.dom" 2>/dev/null
 run yt_srs env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "yt", "match": { "srs_files": ["FIX/youtube.srs"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "yt": {
+      "srs": ["FIX/youtube.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "yt",
+      "to": ["yt"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 run yt_lst env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "yt", "match": { "domains_files": ["TMP/yt.dom"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "yt": {
+      "domains_file": ["TMP/yt.dom"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "yt",
+      "to": ["yt"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "youtube: тот же набор правил" same "$(cmp_nft yt_srs yt_lst)"
 
 # ---- 3. одно сужение у всего набора — обычная группа с сужением -----------------------------
 printf '198.51.100.0/24\n192.0.2.0/24\n' > "$tmp/uni.pfx"
 run uni_srs env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "voice", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "voice": {
+      "srs": ["FIX/uniform.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "voice",
+      "to": ["voice"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
-check "одно сужение: принят (schema 1 — сужение из набора, не из спеки)" 0 "$rc"
+check "одно сужение: принят (сужение из набора, не из спеки)" 0 "$rc"
 run uni_lst env <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "voice", "match": { "prefixes_file": "TMP/uni.pfx", "proto": "udp",
-                                              "ports": ["50000-65535"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "voice": {
+      "prefixes_file": ["TMP/uni.pfx"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "voice",
+      "to": ["voice"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "одно сужение: тот же текст, что канал с proto/ports" same "$(cmp_nft uni_srs uni_lst)"
 check "… и правило с сужением" yes "$(has "$(cat "$tmp/uni_srs.nft")" 'meta l4proto udp th dport 50000-65535 ip daddr @vpn_ip_c0_p1')"
@@ -85,13 +205,47 @@ check "… и правило с сужением" yes "$(has "$(cat "$tmp/uni_sr
 # ---- 4. смешанное сужение без составных наборов — по группе на вариант ----------------------
 printf '203.0.113.8\n' > "$tmp/later.pfx"
 run order env <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "wg0" }, "dir": { "kind": "direct" } },
-  "channels": [
-    { "name": "first", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" },
-    { "name": "middle", "match": { "prefixes_file": "TMP/later.pfx" }, "out": "dir" },
-    { "name": "last", "match": { "prefixes_file": "TMP/later.pfx", "proto": "udp",
-                                  "ports": ["50000-65535"] }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "first": {
+      "srs": ["FIX/uniform.srs"]
+    },
+    "middle": {
+      "prefixes_file": ["TMP/later.pfx"]
+    },
+    "last": {
+      "prefixes_file": ["TMP/later.pfx"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"},
+    "dir": {"kind": "direct"}
+  },
+  "rules": [
+    {
+      "name": "first",
+      "to": ["first"],
+      "out": "vpn"
+    },
+    {
+      "name": "middle",
+      "to": ["middle"],
+      "out": "dir"
+    },
+    {
+      "name": "last",
+      "to": ["last"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "сужение из .srs совпало с явным: среднее правило осталось раньше последнего" \
     "vpn_ip_c0_p1 dir_ip vpn_ip_c0_p1_s2" \
@@ -99,10 +253,37 @@ check "сужение из .srs совпало с явным: среднее п�
 
 # Имя работающего набора не зависит от содержимого выключенного.
 run off env <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [
-    { "name": "off", "enabled": false, "match": { "srs_file": "FIX/logic.srs" }, "out": "vpn" },
-    { "name": "on", "match": { "srs_file": "FIX/uniform.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "off": {
+      "srs": ["FIX/logic.srs"]
+    },
+    "on": {
+      "srs": ["FIX/uniform.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "off",
+      "to": ["off"],
+      "out": "vpn",
+      "enabled": false
+    },
+    {
+      "name": "on",
+      "to": ["on"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "выключенный .srs не сдвигает номер сужения" same "$(cmp_nft uni_srs off)"
 
@@ -111,24 +292,108 @@ printf '198.51.100.0/24\n203.0.113.0/25\n' > "$tmp/mx1.pfx"
 printf '192.0.2.0/24\n' > "$tmp/mx2.pfx"
 printf '198.51.100.128/25\n' > "$tmp/mx0.pfx"
 run mx_split env STEER_NFT_CONCAT=0 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "mixed", "match": { "srs_file": "FIX/mixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "mixed": {
+      "srs": ["FIX/mixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "mixed",
+      "to": ["mixed"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "смешанное, деление: принят" 0 "$rc"
 run mx_manual env STEER_NFT_CONCAT=0 <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [
-    { "name": "m-dom", "match": { "domains_file": "TMP/mx.dom" }, "out": "vpn" },
-    { "name": "m-v1", "match": { "prefixes_file": "TMP/mx1.pfx", "proto": "udp", "ports": ["50000-65535"] }, "out": "vpn" },
-    { "name": "m-v2", "match": { "prefixes_file": "TMP/mx2.pfx", "proto": "udp", "ports": ["19000-20000"] }, "out": "vpn" },
-    { "name": "m-all", "match": { "prefixes_file": "TMP/mx0.pfx" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "m-dom": {
+      "domains_file": ["TMP/mx.dom"]
+    },
+    "m-v1": {
+      "prefixes_file": ["TMP/mx1.pfx"],
+      "proto": "udp",
+      "ports": ["50000-65535"]
+    },
+    "m-v2": {
+      "prefixes_file": ["TMP/mx2.pfx"],
+      "proto": "udp",
+      "ports": ["19000-20000"]
+    },
+    "m-all": {
+      "prefixes_file": ["TMP/mx0.pfx"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "m-dom",
+      "to": ["m-dom"],
+      "out": "vpn"
+    },
+    {
+      "name": "m-v1",
+      "to": ["m-v1"],
+      "out": "vpn"
+    },
+    {
+      "name": "m-v2",
+      "to": ["m-v2"],
+      "out": "vpn"
+    },
+    {
+      "name": "m-all",
+      "to": ["m-all"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "смешанное, деление: тот же текст, что каналы по вариантам сужения" same "$(cmp_nft mx_split mx_manual)"
 
 # ---- 5. смешанное сужение, составной набор ---------------------------------------------------
 run mx_comp env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "mixed", "match": { "srs_file": "FIX/mixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "mixed": {
+      "srs": ["FIX/mixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "mixed",
+      "to": ["mixed"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 T="$(cat "$tmp/mx_comp.nft")"
 check "составной: принят" 0 "$rc"
@@ -155,19 +420,68 @@ check "отдельного x_l4 у правила нет" no "$(has "$T" 'meta 
 # 0-255 × 0-65535), и пересечение с подсетями набора снова разложено.
 printf '198.51.100.0/24\n' > "$tmp/own.pfx"
 run mx_own env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "mixed", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/own.pfx" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "mixed": {
+      "srs": ["FIX/mixed.srs"],
+      "prefixes_file": ["TMP/own.pfx"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "mixed",
+      "to": ["mixed"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "свои списки + набор: адреса своего списка без сужения накрывают подсеть набора" yes \
     "$(has "$(cat "$tmp/mx_own.nft")" '192.0.2.0/24 . 17 . 19000-20000, 198.51.100.0/24 . 0-255 . 0-65535, 203.0.113.0/25 . 17 . 50000-65535')"
 
 printf '203.0.113.200\n2001:db8::8\n' > "$tmp/second.pfx"
 run missing env <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [
-    { "name": "first", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/absent" }, "out": "vpn" },
-    { "name": "second", "match": { "srs_file": "FIX/mixed.srs", "prefixes_file": "TMP/second.pfx",
-                                    "proto": "udp" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "first": {
+      "srs": ["FIX/mixed.srs"],
+      "prefixes_file": ["TMP/absent"]
+    },
+    "second": {
+      "srs": ["FIX/mixed.srs"],
+      "prefixes_file": ["TMP/second.pfx"],
+      "proto": "udp"
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "first",
+      "to": ["first"],
+      "out": "vpn"
+    },
+    {
+      "name": "second",
+      "to": ["second"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 for addr in 203.0.113.200 2001:db8::8; do
     check "список перед $addr исчез — осталось сужение своего списка" yes \
@@ -176,30 +490,112 @@ done
 
 # discord.srs — тот же случай на настоящем файле издателя.
 run dc env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "discord", "match": { "srs_file": "FIX/discord.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "discord": {
+      "srs": ["FIX/discord.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "discord",
+      "to": ["discord"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "discord: 104.16.0.0/12 — два сужения у одного адреса, двумя ящиками" yes \
     "$(has "$(cat "$tmp/dc.nft")" '104.16.0.0/12 . 17 . 19000-20000, 104.16.0.0/12 . 17 . 50000-65535')"
 
 # ---- 6. сужение канала против сужения набора -------------------------------------------------
 run conflict env <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "discord", "match": { "srs_file": "FIX/discord.srs", "proto": "tcp" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "discord": {
+      "srs": ["FIX/discord.srs"],
+      "proto": "tcp"
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "discord",
+      "to": ["discord"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "канал tcp + набор udp: отказ кодом 2" 2 "$rc"
 check "… и сказано, что не пересекаются и что убрать" yes "$(has "$(cat "$tmp/conflict.err")" 'не пересекаются')"
 run agree env STEER_NFT_CONCAT=0 <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "discord", "match": { "srs_file": "FIX/discord.srs", "proto": "udp" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "discord": {
+      "srs": ["FIX/discord.srs"],
+      "proto": "udp"
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "discord",
+      "to": ["discord"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "канал udp + набор udp: принят" 0 "$rc"
 check "… имена получили сужение канала" yes "$(has "$(cat "$tmp/agree.nft")" 'meta l4proto udp ip daddr @vpn_dom_c0_p1')"
 
 # ---- 7. доп. условия набора: клиент, исключения, приложения ---------------------------------
 run logic env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "logic", "match": { "srs_file": "FIX/logic.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "logic": {
+      "srs": ["FIX/logic.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "logic",
+      "to": ["logic"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 L="$(cat "$tmp/logic.nft")"; E="$(cat "$tmp/logic.err")"
 check "логика: принят" 0 "$rc"
@@ -213,8 +609,28 @@ check "предупреждения с уровнем steer[warn]" 0 "$(grep -vc
 
 # ---- 8. IPv6 и пропавший файл ----------------------------------------------------------------
 run v6 env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "v6", "match": { "srs_file": "FIX/v6.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "v6": {
+      "srs": ["FIX/v6.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "v6",
+      "to": ["v6"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "IPv6 в наборе: принят" 0 "$rc"
 # С 1.9 подсети IPv6 набора — в парный набор группы, у правила — v6-двойник (docs/architecture.md, «4б»).
@@ -223,8 +639,28 @@ check "… v4 на месте" yes "$(has "$(cat "$tmp/v6.nft")" 'elements = { 1
 check "… v6 — в парном наборе" yes "$(has "$(cat "$tmp/v6.nft")" 'elements = { 2001:db8::/32, 2001:db9::1/128 }')"
 check "… и v6-двойник правила" yes "$(has "$(cat "$tmp/v6.nft")" 'iifname "br-lan" ip6 daddr @vpn_ip6')"
 run gone env <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "gone", "match": { "srs_file": "TMP/nope.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "gone": {
+      "srs": ["TMP/nope.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "gone",
+      "to": ["gone"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "набора нет: apply не отказывает" 0 "$rc"
 check "… говорит о нём" yes "$(has "$(cat "$tmp/gone.err")" 'nope.srs')"
@@ -233,8 +669,11 @@ check "… и правило остаётся с пустым набором, а
 # ---- 9. телефон: package_name → UID приложения -----------------------------------------------
 printf 'org.telegram.messenger 10123 0 /data/user/0/org.telegram.messenger default:targetSdkVersion=34 3003\ncom.example.app 10200 0 /data/x default 3003\n' > "$tmp/packages.list"
 run phone env STEER_PLATFORM=android STEER_PACKAGES_LIST="$tmp/packages.list" STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 2, $OUT,
-  "channels": [ { "name": "tg", "from": ["self"], "match": { "srs_file": "FIX/logic.srs" }, "out": "vpn", "scope": "global" } ] }
+{"version": 2, "lan": {"devices": ["br-lan"]},
+ "clients": {"tg": {"self": true}},
+ "lists": {"tg": {"srs": ["FIX/logic.srs"]}},
+ "outputs": {"vpn": {"kind": "interface", "device": "wg0"}},
+ "rules": [{"name": "tg", "for": ["tg"], "to": ["tg"], "out": "vpn"}]}
 EOF
 P="$(cat "$tmp/phone.nft")"
 check "телефон: принят" 0 "$rc"
@@ -249,7 +688,7 @@ check "битые UID в packages.list не ломают сборку" 0 "$rc"
 check "битые UID не задают клиентов" yes "$(has "$(cat "$tmp/bad_uid.err")" 'на устройстве нет (2)')"
 
 # ---- 11. таблица резолвера: выбор клауз и сужение -------------------------------------------
-# Семейство «46»: выход-интерфейс несёт IPv6, перевод v1 в модель его не отнимает.
+# Семейство «46»: выход-интерфейс несёт IPv6.
 tab="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/mx_comp.json" 2>/dev/null)"
 check "таблица резолвера: составной набор — клаузы с сужением" yes "$(has "$tab" "vpn_dom_c0_m|vpn|0|46|mixed|srs:0=-:$FIX/mixed.srs")"
 tab="$(STEER_NFT_CONCAT=1 "$BIN" dnsd-table --spec "$tmp/mx_own.json" 2>/dev/null)"
@@ -270,16 +709,56 @@ PY
     python3 "$tmp/big.py" "$tmp/big.json" "$tmp/big6.json"
     python3 "$FIX/mksrs.py" "$tmp/big.json" "$tmp/big.srs"
     run big env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "big", "match": { "srs_file": "TMP/big.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "big": {
+      "srs": ["TMP/big.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "big",
+      "to": ["big"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
     check "большой смешанный список: принят" 0 "$rc"
     check "… составного набора нет" no "$(has "$(cat "$tmp/big.nft")" 'inet_proto')"
     check "… и сказано почему" yes "$(has "$(cat "$tmp/big.err")" 'элементов 17001 (больше 16384)')"
     python3 "$FIX/mksrs.py" "$tmp/big6.json" "$tmp/big6.srs"
     run big6 env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "big", "match": { "srs_file": "TMP/big6.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "big": {
+      "srs": ["TMP/big6.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "big",
+      "to": ["big"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
     check "IPv6 тоже входит в предел составного набора" yes "$(has "$(cat "$tmp/big6.err")" 'элементов 17001 (больше 16384)')"
     check "… и разбиение сохранило IPv6" yes "$(has "$(cat "$tmp/big6.nft")" '2001:db8::84ce')"
@@ -295,8 +774,28 @@ json.dump({"rules": rules}, open(sys.argv[1], "w"))
 PY
 python3 "$FIX/mksrs.py" "$tmp/many.json" "$tmp/many.srs"
 run many env STEER_NFT_CONCAT=1 <<EOF
-{ "schema": 1, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "many", "match": { "srs_file": "TMP/many.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "many": {
+      "srs": ["TMP/many.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "many",
+      "to": ["many"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "300 сужений: принят" 0 "$rc"
 M="$(cat "$tmp/many.nft")"
@@ -313,8 +812,28 @@ json.dump(rules, open(sys.argv[1], "w"))
 PY
 python3 "$FIX/mksrs.py" "$tmp/twins.json" "$tmp/twins.srs"
 run twins env STEER_NFT_CONCAT=0 <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "a", "match": { "srs_file": "TMP/twins.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "a": {
+      "srs": ["TMP/twins.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 check "IPv6 первого сужения .srs не совпадает с IPv4 шестнадцатого" 1 "$(grep -c 'set vpn_ip_c0_p16 {' "$tmp/twins.nft")"
 check "шестнадцатое сужение получило своё имя" yes "$(has "$(cat "$tmp/twins.nft")" 'set vpn_ip_c0_p16x {')"
@@ -323,8 +842,29 @@ check "шестнадцатое сужение получило своё имя"
 printf '#%0510d192.0.3.88\n192.0.3.92\000хвост\n2001:db8::/ 64\nbad.example\n192.0.3.96 \t\r\n2001:db8::9 \r\n' 0 > "$tmp/lines.pfx"
 for mode in 0 1; do
     run "lines$mode" env STEER_NFT_CONCAT="$mode" <<EOF
-{ "schema": 2, "from_default": ["192.168.1.0/24"], $OUT,
-  "channels": [ { "name": "lines", "match": { "prefixes_file": "TMP/lines.pfx", "srs_file": "FIX/mixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["192.168.1.0/24"]
+  },
+  "lists": {
+    "lines": {
+      "srs": ["FIX/mixed.srs"],
+      "prefixes_file": ["TMP/lines.pfx"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "wg0"}
+  },
+  "rules": [
+    {
+      "name": "lines",
+      "to": ["lines"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
     L="$(cat "$tmp/lines$mode.nft")"
     check "длинный комментарий не даёт адреса ($mode)" no "$(has "$L" '192.0.3.88')"

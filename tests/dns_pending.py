@@ -190,7 +190,7 @@ dns:
                 port.close()
                 with tempfile.TemporaryDirectory() as d:
                     cfg = Path(d, "spec")
-                    cfg.write_text('{"schema":1,"outputs":{"direct":{"kind":"direct"}},"channels":[]}')
+                    cfg.write_text('{"version":2,"outputs":{"direct":{"kind":"direct"}}}')
                     with subprocess.Popen([BINARY, "--listen-port", str(dst[1]), "--state-dir", d,
                                            "--spec", str(cfg)], env=dict(os.environ, DNS_TEST_ADD=slot),
                                           stderr=subprocess.PIPE) as p:

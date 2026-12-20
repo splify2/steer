@@ -107,14 +107,47 @@ printf 'both.test\n' > "$tmp/t1/b.lst"
 printf 'rip.test\n' > "$tmp/t1/r.lst"
 printf '203.0.113.0/24\n' > "$tmp/t1/p.lst"
 cat > "$tmp/t1/spec.json" <<EOF
-{ "schema": 1, "from_default": ["10.77.1.0/24"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0" },
-               "wg2": { "kind": "interface", "device": "t0" } },
-  "channels": [
-    { "name": "a", "match": { "domains_files": ["$tmp/t1/a.lst"],
-                              "prefixes_files": ["$tmp/t1/p.lst"] }, "out": "wg" },
-    { "name": "b", "match": { "domains_files": ["$tmp/t1/b.lst"] }, "out": "wg2" },
-    { "name": "r", "match": { "domains_files": ["$tmp/t1/r.lst"], "mode": "realip" }, "out": "wg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.77.1.0/24"]
+  },
+  "lists": {
+    "a": {
+      "prefixes_file": ["$tmp/t1/p.lst"],
+      "domains_file": ["$tmp/t1/a.lst"]
+    },
+    "b": {
+      "domains_file": ["$tmp/t1/b.lst"]
+    },
+    "r": {
+      "domains_file": ["$tmp/t1/r.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"},
+    "wg2": {"kind": "interface", "device": "t0"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "wg"
+    },
+    {
+      "name": "b",
+      "to": ["b"],
+      "out": "wg2"
+    },
+    {
+      "name": "r",
+      "to": ["r"],
+      "out": "wg",
+      "resolve": "realip"
+    }
+  ]
+}
 EOF
 mkdir -p "$tmp/t1/st"
 printf 'seed.test\t198.18.0.1\t203.0.113.10\nx.seed.test\t198.18.0.2\nboth.test\t198.18.0.5\t203.0.113.11\nrip.test\t198.18.0.6\t203.0.113.12\nnone.example\t198.18.0.7\t203.0.113.13\n' \
@@ -149,9 +182,28 @@ check "  отпечаток плана — тот же, что без файла
 # Составной набор (tests/srs/dnsmixed.srs): имя с сужением — с ним, соседние адреса не слиты,
 # исключённое имя не засеяно. Ядро такой набор принимает (nft -f ниже, часть 2 — своя таблица).
 cat > "$tmp/t1/cspec.json" <<EOF
-{ "schema": 1, "from_default": ["10.77.1.0/24"],
-  "outputs": { "vpn": { "kind": "interface", "device": "t0" } },
-  "channels": [ { "name": "names", "match": { "srs_file": "$FIX/dnsmixed.srs" }, "out": "vpn" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.77.1.0/24"]
+  },
+  "lists": {
+    "names": {
+      "srs": ["$FIX/dnsmixed.srs"]
+    }
+  },
+  "outputs": {
+    "vpn": {"kind": "interface", "device": "t0"}
+  },
+  "rules": [
+    {
+      "name": "names",
+      "to": ["names"],
+      "out": "vpn"
+    }
+  ]
+}
 EOF
 mkdir -p "$tmp/t1/cst"
 printf 'a.voice.example\t198.18.0.1\t203.0.113.20\nb.voice.example\t198.18.0.2\t203.0.113.21\nwww.plain.example\t198.18.0.5\t203.0.113.22\nno.excl.example\t198.18.0.7\t203.0.113.23\nwww.excl.example\t198.18.0.8\t203.0.113.24\n' \
@@ -294,10 +346,27 @@ printf 's19.test\n' > "$tmp/d.lst"
 # (generate.c, «разметка на ingress»); без неё (STEER_NFT_INGRESS=0) — prerouting_mark. Засев и
 # правило без подмены от этого не зависят — ниже проверяется и то, и другое.
 cat > "$tmp/spec.json" <<EOF
-{ "schema": 2, "lan_devices": ["r0"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0", "on_fail": "drop" } },
-  "channels": [ { "name": "s", "match": { "domains_files": ["$tmp/d.lst"], "mode": "fakeip" },
-                  "out": "wg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["r0"]
+  },
+  "lists": {
+    "s": {
+      "domains_file": ["$tmp/d.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"}
+  },
+  "rules": [
+    {
+      "name": "s",
+      "to": ["s"],
+      "out": "wg"
+    }
+  ]
+}
 EOF
 mkdir -p "$tmp/st"
 printf 's19.test\t198.18.0.1\t203.0.113.10\n' > "$tmp/st/fakeip.state"
@@ -478,11 +547,37 @@ rm -f "$tmp/order-phase"
 printf 'x1.a.test\nx2.a.test\nx3.a.test\n' > "$tmp/a.lst"
 printf 'zz.b.test\n' > "$tmp/b.lst"
 cat > "$tmp/cspec.json" <<EOF
-{ "schema": 1, "from_default": ["10.77.1.0/24"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0" },
-               "dm": { "kind": "interface", "device": "dm0" } },
-  "channels": [ { "name": "a", "match": { "domains_files": ["$tmp/a.lst"] }, "out": "wg" },
-                { "name": "b", "match": { "domains_files": ["$tmp/b.lst"] }, "out": "dm" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.77.1.0/24"]
+  },
+  "lists": {
+    "a": {
+      "domains_file": ["$tmp/a.lst"]
+    },
+    "b": {
+      "domains_file": ["$tmp/b.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"},
+    "dm": {"kind": "interface", "device": "dm0"}
+  },
+  "rules": [
+    {
+      "name": "a",
+      "to": ["a"],
+      "out": "wg"
+    },
+    {
+      "name": "b",
+      "to": ["b"],
+      "out": "dm"
+    }
+  ]
+}
 EOF
 mkdir -p "$tmp/cst"
 printf 'x1.a.test\t198.18.0.1\t203.0.113.31\nx2.a.test\t198.18.0.2\t203.0.113.32\nx3.a.test\t198.18.0.3\t203.0.113.33\n' \
@@ -526,11 +621,37 @@ wait "$DN" 2>/dev/null
 # ---- 6. real-ip: резолвер возвращает элементы сразу после загрузки ----------------------------
 printf 'rip.test\n' > "$tmp/r.lst"
 cat > "$tmp/rspec.json" <<EOF
-{ "schema": 1, "from_default": ["10.77.1.0/24"],
-  "outputs": { "wg": { "kind": "interface", "device": "t0", "on_fail": "drop" } },
-  "channels": [ { "name": "s", "match": { "domains_files": ["$tmp/d.lst"] }, "out": "wg" },
-                { "name": "r", "match": { "domains_files": ["$tmp/r.lst"], "mode": "realip" },
-                  "out": "wg" } ] }
+{
+  "version": 2,
+  "lan": {
+    "devices": ["br-lan"],
+    "addr": ["10.77.1.0/24"]
+  },
+  "lists": {
+    "s": {
+      "domains_file": ["$tmp/d.lst"]
+    },
+    "r": {
+      "domains_file": ["$tmp/r.lst"]
+    }
+  },
+  "outputs": {
+    "wg": {"kind": "interface", "device": "t0"}
+  },
+  "rules": [
+    {
+      "name": "s",
+      "to": ["s"],
+      "out": "wg"
+    },
+    {
+      "name": "r",
+      "to": ["r"],
+      "out": "wg",
+      "resolve": "realip"
+    }
+  ]
+}
 EOF
 mkdir -p "$tmp/rst"
 printf 's19.test\t198.18.0.1\t203.0.113.10\n' > "$tmp/rst/fakeip.state"
