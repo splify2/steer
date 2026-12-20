@@ -153,7 +153,9 @@ set -- $mods
 check "демон поднял два модуля vless" "2" "$#"
 [ "$#" -eq 2 ] || exit 1
 M1="$1"; M2="$2"
-dnsd="$(pgrep -P "$D" -x steerd | head -n 1)"
+# Резолвер демон запускает через /proc/self/exe — имя процесса у него «exe», а не steerd: искать по строке
+# запуска («… dnsd …»), а не по имени.
+dnsd="$(pgrep -P "$D" -f ' dnsd( |$)' | head -n 1)"
 fds() { ls "/proc/$1/fd" 2>/dev/null | wc -l; }
 # SIGPIPE — сигнал 13, бит 12 маски SigIgn (0x1000).
 pipe_ignored() { m="$(awk '/^SigIgn:/ { print $2 }' "/proc/$1/status" 2>/dev/null)"; [ -n "$m" ] && echo $(( (0x$m >> 12) & 1 )) || echo "?"; }
