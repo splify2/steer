@@ -292,6 +292,8 @@ int transport_big_write(const struct transport *c) { (void)c; return g_big_write
 void transport_close(struct transport *c) { c->link.fd = -1; }   /* канал общий — не закрываем */
 void transport_moved(struct transport *c) { (void)c; }
 void transport_direct(struct transport *c) { c->link.rx_direct = 1; }
+int transport_can_direct_tx(const struct transport *c) { (void)c; return 0; }
+void transport_direct_tx(struct transport *c) { c->link.tx_direct = 1; }
 const char *vless_strerror(int rc) { (void)rc; return "подмена"; }
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
     (void)node; (void)timeout_s; (void)why; (void)why_n; return -1;

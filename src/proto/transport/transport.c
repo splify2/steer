@@ -71,8 +71,12 @@ int transport_read_end(const struct transport *t,int result) {
 
 int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
     struct tr_link *l = ctx;
-    if (l->plain) {
-        if (l->live) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
+    if (l->tx_direct && !l->plain) {
+        if (l->live) return outq_send(l->fd, &l->tls.oq, d, n) == 0 ? 0 : TR_EIO;
+        if (tls13_pending(&l->tls) && tls13_flush(&l->tls) < 0) return TR_EIO;
+    }
+    if (l->plain || l->tx_direct) {
+        if (l->live && l->plain) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
         size_t sent = 0;
         while (sent < n) {
             /* При обрыве возвращаем ошибку даже в процессе с обычной обработкой SIGPIPE. */
@@ -126,11 +130,15 @@ void tr_link_live(struct tr_link *l) {
 }
 
 size_t tr_link_pending(const struct tr_link *l) {
+    /* После перехода вверх своих записей TLS больше нет: ответ на KeyUpdate сервера не шлётся (запись
+     * TLS посреди сырого потока его испортила бы), и в очереди только байты. */
+    if (l->tx_direct && !l->plain) return outq_pending(&l->tls.oq);
     return l->plain ? outq_pending(&l->oq) : tls13_pending(&l->tls);
 }
 
 int tr_link_flush(struct tr_link *l) {
     if (l->fd < 0) return -1;
+    if (l->tx_direct && !l->plain) return outq_flush(l->fd, &l->tls.oq);
     return l->plain ? outq_flush(l->fd, &l->oq) : tls13_flush(&l->tls);
 }
 
@@ -160,7 +168,7 @@ static int tcp_read(struct transport *t, unsigned char *d, size_t cap, size_t *g
 }
 
 /* Plain TCP writes directly to the live socket/outq, with no record framing. */
-static int tcp_big_write(const struct transport *t) { return t->link.plain; }
+static int tcp_big_write(const struct transport *t) { return t->link.plain || t->link.tx_direct; }
 
 const struct transport_ops tr_tcp = {
     .big_write = tcp_big_write,
@@ -344,6 +352,17 @@ int transport_has_data(const struct transport *t) {
 }
 
 void transport_direct(struct transport *t) { t->link.rx_direct = 1; }
+int transport_can_direct_tx(const struct transport *t) {
+    return t->fr == &tr_tcp && !t->enc && !t->link.plain && !t->link.tx_direct && !t->link.tls.v12 &&
+           t->link.tls.post.phase == TLS13_POST_PHASE && !t->link.tls.post.key_update_pending &&
+           !t->link.tls.post.write_closed;
+}
+/* Запись TLS помечается закрытой: ответ на KeyUpdate сервера и close_notify при закрытии половины
+ * (tls13_shutdown_write) после перехода не пишутся — запись TLS посреди сырого потока его испортила бы. */
+void transport_direct_tx(struct transport *t) {
+    t->link.tx_direct = 1;
+    t->link.tls.post.write_closed = 1;
+}
 
 int transport_aux_fd(const struct transport *t) {
     if (!t->fr || !t->fr->aux_fd) return -1;

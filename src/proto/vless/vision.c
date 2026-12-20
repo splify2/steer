@@ -16,11 +16,13 @@
  *   набивка   M случайных байт
  *
  * Команда `end` говорит серверу, что набивка на этом закончилась и дальше идёт чистый
- * поток. `direct` — переход в режим прямого копирования (мы его не используем: он ускоряет
- * ценой того, что длины записей снова становятся честными).
+ * поток. `direct` — переход в режим прямого копирования: дальше поток идёт в сокет без нашего TLS.
  *
- * Мы всегда шлём `end` на первом же кадре с данными: набивка нужна, чтобы скрыть ЗАГОЛОВОК
- * VLESS, а дальше поток и так неотличим — внутри TLS видны только зашифрованные записи.
+ * Поток TCP (vision_wrap_stream) — как у клиента Xray: набивка (continue) на каждой записи, пока в
+ * выгрузке не появится внутренняя запись данных TLS; с ней — direct, если внутри TLS 1.3, иначе end.
+ * Прежде end уходил на первом же кадре: длины внутреннего рукопожатия TLS были видны снаружи, а
+ * выгрузка шифровалась дважды (0,86 против 0,62 с процессора на ГиБ у Xray, стенд
+ * compare/bench/stand-vision.sh). XUDP (vision_wrap) — по-прежнему end на первом кадре.
  */
 #define _GNU_SOURCE
 #include <string.h>
@@ -58,6 +60,51 @@ void vision_init(struct vision *v, const unsigned char uuid[16]) {
     memset(v, 0, sizeof(*v));
     memcpy(v->uuid, uuid, 16);
     v->need_uuid = 1;
+    v->filter_left = 8;
+}
+
+/* XtlsFilterTls из proxy.go Xray, по одному пакету. */
+void vision_filter(struct vision *v, const unsigned char *b, size_t n) {
+    if (v->filter_left <= 0) return;
+    v->filter_left--;
+    if (n >= 6) {
+        if (b[0] == 0x16 && b[1] == 0x03 && b[2] == 0x03 && b[5] == 0x02) {
+            v->sh_left = (long)(((size_t)b[3] << 8) | b[4]) + 5;
+            v->tls12plus = 1;
+            v->is_tls = 1;
+        } else if (b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01) {
+            v->is_tls = 1;
+        }
+    }
+    if (v->sh_left > 0) {
+        size_t end = (size_t)v->sh_left < n ? (size_t)v->sh_left : n;
+        v->sh_left -= (long)n;
+        static const unsigned char tls13[6] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+        int found = 0;
+        for (size_t i = 0; i + sizeof tls13 <= end; i++)
+            if (!memcmp(b + i, tls13, sizeof tls13)) { found = 1; break; }
+        if (found) {
+            /* Набор шифров ServerHello: за случайным числом (6+32) и идентификатором сессии. */
+            unsigned cs = 0;
+            if (n >= 44 && (size_t)44 + b[43] + 2 <= n) cs = ((unsigned)b[44 + b[43]] << 8) | b[45 + b[43]];
+            if (cs != 0x1305) v->enable_xtls = 1;
+            v->filter_left = 0;
+        } else if (v->sh_left <= 0) {
+            v->filter_left = 0;         /* TLS 1.2: direct нельзя */
+        }
+    }
+}
+
+/* Записи TLS в буфере целые (IsCompleteRecord Xray): direct ставится только на границе записей. */
+static int complete_records(const unsigned char *b, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        if (n - i < 5 || b[i + 1] != 0x03) return 0;
+        size_t len = ((size_t)b[i + 3] << 8) | b[i + 4];
+        if (len > 16384 + 256 || n - i - 5 < len) return 0;
+        i += 5 + len;
+    }
+    return 1;
 }
 
 /* Обернуть данные в кадр. Возвращает длину кадра или 0, если не влез в буфер.
@@ -114,6 +161,87 @@ size_t vision_wrap(struct vision *v, const unsigned char *data, size_t n,
     v->sent_frames++;
     v->sent_end = 1;
     return i;
+}
+
+/* Один кадр с заданной командой и набивкой (XtlsPadding Xray). long_pad — длинная набивка до 900–1400
+ * байт для коротких данных, иначе до 256. */
+static size_t frame_out(struct vision *v, const unsigned char *data, size_t n, unsigned char cmd,
+                        int long_pad, unsigned char *out, size_t cap) {
+    unsigned pad = n < PAD_SHORT_THRESHOLD && long_pad
+        ? (unsigned)(rnd_below(PAD_LONG_RANGE) + PAD_LONG_BASE - n) : rnd_below(PAD_SHORT_RANGE);
+    size_t head = (v->need_uuid ? 16u : 0u) + 5u;
+    /* Кадр не больше буфера Xray (8192): сервер его читает своим буфером. */
+    if (head + n + pad > 8192) pad = 8192 > head + n ? (unsigned)(8192 - head - n) : 0;
+    if (head + n + pad > cap) {
+        if (head + n > cap) return 0;
+        pad = (unsigned)(cap - head - n);
+    }
+    size_t i = 0;
+    if (v->need_uuid) { memcpy(out, v->uuid, 16); i = 16; }
+    out[i++] = cmd;
+    out[i++] = (unsigned char)(n >> 8);
+    out[i++] = (unsigned char)n;
+    out[i++] = (unsigned char)(pad >> 8);
+    out[i++] = (unsigned char)pad;
+    if (n) { memcpy(out + i, data, n); i += n; }
+    if (pad) {
+        if (rnd_bytes(out + i, pad) != 0) return 0;
+        i += pad;
+    }
+    v->need_uuid = 0;
+    v->sent_frames++;
+    return i;
+}
+
+#define VISION_CHUNK (8192 - 21)
+
+size_t vision_wrap_stream(struct vision *v, const unsigned char *data, size_t n,
+                          unsigned char *out, size_t cap, int can_direct) {
+    if (v->sent_end) {
+        if (n > cap) return 0;
+        memcpy(out, data, n);
+        return n;
+    }
+    if (v->filter_left > 0) vision_filter(v, data, n);
+    int long_pad = v->is_tls;
+    size_t o = 0, off = 0;
+    /* Запись внутреннего TLS с данными: на ней набивка кончается. */
+    if (v->is_tls && n >= 6 && data[0] == 0x17 && data[1] == 0x03 && data[2] == 0x03 &&
+        complete_records(data, n)) {
+        unsigned char cmd = v->enable_xtls && can_direct ? VISION_CMD_DIRECT : VISION_CMD_END;
+        while (off < n) {
+            size_t k = n - off > VISION_CHUNK ? VISION_CHUNK : n - off;
+            int last = off + k == n;
+            size_t f = frame_out(v, data + off, k, last ? cmd : VISION_CMD_CONTINUE, 1, out + o, cap - o);
+            if (!f) return 0;
+            o += f;
+            off += k;
+        }
+        v->sent_end = 1;
+        v->sent_direct = cmd == VISION_CMD_DIRECT;
+        return o;
+    }
+    /* Не TLS (или TLS старше 1.2): набивку кончаем на предпоследнем пакете фильтра, как Xray. */
+    unsigned char cmd = !v->tls12plus && v->filter_left <= 1 ? VISION_CMD_END : VISION_CMD_CONTINUE;
+    do {
+        size_t k = n - off > VISION_CHUNK ? VISION_CHUNK : n - off;
+        if (cmd == VISION_CMD_END) k = n - off;         /* после end — поток как есть */
+        if (k > 0xFFFF) k = 0xFFFF;
+        size_t f = frame_out(v, data + off, k, cmd, long_pad, out + o, cap - o);
+        if (!f) return 0;
+        o += f;
+        off += k;
+        if (cmd == VISION_CMD_END) {
+            v->sent_end = 1;
+            if (off < n) {
+                if (cap - o < n - off) return 0;
+                memcpy(out + o, data + off, n - off);
+                o += n - off;
+                off = n;
+            }
+        }
+    } while (off < n);
+    return o;
 }
 
 /* Развернуть кадр из входящего потока.

@@ -128,6 +128,10 @@ struct tr_link {
      * записи TLS, а поток целевого соединения как есть. Ставится извне — тем, кто разбирает
      * кадры Vision (transport_direct), потому что команда живёт в них. */
     int rx_direct;
+    /* Мы перешли на прямое копирование ВВЕРХ (свой кадр Vision с командой direct ушёл): дальше пишем в
+     * сокет поток как есть, без своих записей TLS. Порядок сохраняется: сырые байты встают в ту же
+     * очередь связи (tls.oq) за уже зашифрованными. */
+    int tx_direct;
     /* 1 — в этом рукопожатии гибрид X25519MLKEM768 не предлагать (короткий ClientHello). Ставит
      * tr_link_open: после таймаута длинного Hello и на узле, для которого уже решено, что нужен короткий. */
     int nopq;
@@ -432,6 +436,11 @@ int transport_has_data(const struct transport *t);
 /* Сервер объявил прямое копирование (Vision): дальше в сокете не записи TLS, а поток как
  * есть. Зовёт тот, кто разбирает кадры протокола. */
 void transport_direct(struct transport *t);
+/* Можно ли перейти на прямое копирование вверх: голый TCP с TLS/REALITY, без VLESS encryption и без
+ * ожидающего KeyUpdate (его запись после перехода испортила бы поток). */
+int transport_can_direct_tx(const struct transport *t);
+/* Перейти: следующая запись уходит в сокет без шифрования. Зовётся ПОСЛЕ записи кадра direct. */
+void transport_direct_tx(struct transport *t);
 
 /* Структура переехала в памяти — поправить указатели на саму себя (transport_ops.moved). */
 void transport_moved(struct transport *t);

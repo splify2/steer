@@ -138,9 +138,11 @@ s2p_transport_aux_drain
 s2p_transport_aux_fd
 s2p_transport_aux_pending
 s2p_transport_big_write
+s2p_transport_can_direct_tx
 s2p_transport_can_halfclose
 s2p_transport_close
 s2p_transport_direct
+s2p_transport_direct_tx
 s2p_transport_has_data
 s2p_transport_live
 s2p_transport_moved

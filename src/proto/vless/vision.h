@@ -54,11 +54,28 @@ struct vision {
     int rx_end_after;        /* 0 / VISION_CMD_END / VISION_CMD_DIRECT */
 
     unsigned long sent_frames;
+
+    /* Автомат набивки, как у Xray (proxy.go: XtlsFilterTls, VisionWriter). Выгрузка набивается кадрами
+     * continue, пока в ней не появится внутренняя запись данных TLS (17 03 03); с ней уходит direct, если
+     * внутри TLS 1.3 (виден по ServerHello в загрузке) и связь умеет писать мимо своего TLS, иначе end.
+     * Нетлсовый поток кончает набивку, когда счётчик пакетов фильтра дошёл до одного. */
+    int filter_left;          /* пакетов, которые ещё смотрит фильтр (обе стороны), с 8 */
+    int is_tls;               /* увиден ClientHello или ServerHello */
+    int tls12plus;            /* увиден ServerHello */
+    int enable_xtls;          /* внутри TLS 1.3 не с TLS_AES_128_CCM_8: можно direct */
+    long sh_left;             /* сколько байт ServerHello ещё смотреть */
+    int sent_direct;          /* наш кадр direct ушёл: дальше выгрузка мимо своего TLS */
 };
 
 void vision_init(struct vision *v, const unsigned char uuid[16]);
 size_t vision_wrap(struct vision *v, const unsigned char *data, size_t n,
                    unsigned char *out, size_t cap);
+/* Фильтр TLS одного пакета (выгрузки или уже развёрнутой загрузки). */
+void vision_filter(struct vision *v, const unsigned char *b, size_t n);
+/* Обернуть запись выгрузки потока TCP по автомату Xray: кадры не больше 8171 байт данных, команда
+ * continue / end / direct. can_direct — связь умеет писать мимо своего TLS. Возврат — длина или 0. */
+size_t vision_wrap_stream(struct vision *v, const unsigned char *data, size_t n,
+                          unsigned char *out, size_t cap, int can_direct);
 int vision_unwrap(struct vision *v, const unsigned char *in, size_t n,
                   size_t *consumed, const unsigned char **payload, size_t *payload_n);
 #endif

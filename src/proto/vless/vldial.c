@@ -494,9 +494,14 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         /* Длина кадра Vision — два байта: что не влезло (рамка XUDP крупной датаграммы), идёт следом
          * без обёртки, потому что после первого кадра end поток чистый. */
         size_t wn = n > 0xFFFF ? 0xFFFF : n;
-        size_t fn = vision_wrap(&s->vis, data, wn, out + len, sizeof(out) - len);
+        /* Поток TCP — полный автомат Xray (набивка до внутренней записи данных TLS, затем direct или
+         * end); XUDP — прежний end на первом кадре. */
+        size_t fn = !udp ? vision_wrap_stream(&s->vis, data, n, out + len, sizeof(out) - len,
+                                              transport_can_direct_tx(&s->t))
+                         : vision_wrap(&s->vis, data, wn, out + len, sizeof(out) - len);
         if (!fn) return SEND_FATAL;
         len += fn;
+        if (!udp) wn = n;
         if (wn < n) {
             if (len + n - wn > sizeof(out)) return SEND_FATAL;
             memcpy(out + len, data + wn, n - wn);
@@ -539,6 +544,12 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         }
     }
     if (rc) return SEND_FATAL;
+    /* Наш кадр direct ушёл целиком в записи TLS: дальше выгрузка пишется в сокет как есть, как у
+     * клиента Xray (UplinkWriterDirectCopy) — без второго шифрования поверх внутреннего TLS. */
+    if (s->vis.sent_direct && !s->t.link.tx_direct) {
+        transport_direct_tx(&s->t);
+        TR("наш кадр direct ушёл — выгрузка мимо своего TLS\n");
+    }
     /* Заголовок отмечаем отправленным только теперь: пометить раньше значило бы, что
      * повторная попытка уйдёт без него, и сервер не поймёт, куда соединять. */
     s->header_sent = 1;
@@ -733,6 +744,8 @@ static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned ch
             pn = pl_n;
             cur += used;
             left -= used;
+            /* ServerHello внутреннего TLS решает, можно ли direct вверх (XtlsFilterTls). */
+            if (pn && s->vis.filter_left > 0) vision_filter(&s->vis, p, pn);
 
         } else {
             cur += left;
@@ -817,7 +830,9 @@ static long vl_room(const void *ctx, void *sess) {
 static size_t vl_up_max(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
-    if (node->flow[0] || !s->header_sent) return 0;
+    if (!s->header_sent) return 0;
+    /* С flow — только после перехода вверх (direct): набивки больше нет, и запись идёт в сокет как есть. */
+    if (node->flow[0] && !(s->vis.sent_end && s->t.link.tx_direct)) return 0;
     return transport_big_write(&s->t) ? TUNNEL_GATHER_MAX : 0;
 }
 
